@@ -1,43 +1,22 @@
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { beforeEach, test } from 'node:test';
-import { runInNewContext } from 'node:vm';
-import { compile } from 'svelte/compiler';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
-import ts from 'typescript';
-import * as actionLabelsMod from '../src/lib/action-labels.ts';
-import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
-import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
-import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
-import * as butlerMod from '../src/lib/butler.ts';
-import * as butlerChatMod from '../src/lib/butler-chat.ts';
-import * as syncMod from '../src/lib/client-sync.ts';
-import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
-import * as coverUploadMod from '../src/lib/cover-upload.ts';
-import * as dataMod from '../src/lib/data.ts';
-import * as discoveryMod from '../src/lib/discovery.ts';
-import * as domainMod from '../src/lib/domain.ts';
-import * as formValidationMod from '../src/lib/form-validation.ts';
-import * as guestMod from '../src/lib/guest-storage.ts';
-import * as importSessionMod from '../src/lib/import-session.ts';
-import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
-import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
-import * as plannerMod from '../src/lib/planner.ts';
-import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
-import * as coverMod from '../src/lib/recipe-cover.ts';
-import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
-import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
-import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
-import * as scraperMod from '../src/lib/recipe-scraper.ts';
-import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
-import * as voiceConfigMod from '../src/lib/voice-config.ts';
 import type { VoiceProvider } from '../src/lib/voice-config.ts';
+import {
+	compileSvelteClientScript,
+	createPageModulePreset,
+	defaultMotionStub,
+	injectScriptHook,
+	loadSvelteClientComponent,
+	makeMemoryStorage,
+	readRepoFile,
+	svelteClient
+} from './helpers/svelte-vm-registry.ts';
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 const {
 	transcribeVoice,
@@ -1563,15 +1542,6 @@ test('probeLocalWhisper isolates caller AbortSignals without aborting shared pro
 	assert.equal(fetcherInvocations, 1);
 });
 
-const nodeRequire = createRequire(import.meta.url);
-const svelteClient = nodeRequire('svelte/internal/client') as {
-	effect_root: (fn: () => void) => () => void;
-	flush: (fn?: () => void) => void;
-	untrack: <T>(fn: () => T) => T;
-};
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
-
 type VoicePageHarnessApi = {
 	user: User | null;
 	modal: string;
@@ -1598,12 +1568,9 @@ type VoicePageHarnessApi = {
 	seedRetainedVoiceCapture: (capture: unknown, target: 'pantry' | 'import' | 'shopping') => void;
 };
 
-function injectVoicePageHook(svelteSource: string): string {
-	const instanceStart = svelteSource.indexOf('<script lang="ts">');
-	assert.notEqual(instanceStart, -1);
-	const instanceEnd = svelteSource.indexOf('</script>', instanceStart);
-	assert.notEqual(instanceEnd, -1);
-	const hook = `
+const hookedVoicePageSource = injectScriptHook(
+	readRepoFile('src/routes/+page.svelte'),
+	`
 	(globalThis as any).__onVoicePageInit?.({
 		get user() { return user; },
 		set user(value: User | null) { user = value; },
@@ -1645,31 +1612,13 @@ function injectVoicePageHook(svelteSource: string): string {
 			voiceRetained = true;
 		}
 	});
-`;
-	return svelteSource.slice(0, instanceEnd) + hook + svelteSource.slice(instanceEnd);
-}
-
-const hookedVoicePageSource = injectVoicePageHook(rawPageSource);
-const hookedScriptEnd =
-	hookedVoicePageSource.indexOf('</script>', hookedVoicePageSource.indexOf('<script lang="ts">')) +
-	'</script>'.length;
-const voicePageClientJs = ts.transpileModule(
-	compile(hookedVoicePageSource.slice(0, hookedScriptEnd), {
-		filename: 'src/routes/+page.svelte',
-		generate: 'client'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
-
-function makeMemoryStorage() {
-	const store = new Map<string, string>();
-	return {
-		getItem: (key: string) => store.get(key) ?? null,
-		setItem: (key: string, value: string) => void store.set(key, value),
-		removeItem: (key: string) => void store.delete(key),
-		clear: () => store.clear()
-	};
-}
+`,
+	'src/routes/+page.svelte'
+);
+const voicePageClientJs = compileSvelteClientScript(
+	hookedVoicePageSource,
+	'src/routes/+page.svelte'
+);
 
 function createVoicePageHarness(options: {
 	fetchImpl: typeof fetch;
@@ -1677,136 +1626,75 @@ function createVoicePageHarness(options: {
 	initialStorage?: Record<string, string>;
 	VoiceCaptureImpl?: unknown;
 }) {
-	const noopComponent = () => {};
-	const iconProxy = new Proxy({}, { get: () => noopComponent });
-	const modMap: Record<string, unknown> = {
-		svelte: { ...svelte, untrack: svelteClient.untrack },
-		'svelte/animate': svelteAnimate,
-		'svelte/internal/client': svelteClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': {},
-		'svelte/internal/server': svelteServer,
-		'@lucide/svelte': iconProxy,
-		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/cover-upload.ts': coverUploadMod,
-		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': {
-			activeFocusedElement: () => null,
-			focusTrap: () => ({}),
-			busyAction: () => ({}),
-			focusHandoff: () => ({})
-		},
-		'#lib/form-validation.ts': formValidationMod,
-		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
-		'#lib/motion.ts': {
-			backdropMotion: () => ({}),
-			dialogMotion: () => ({}),
-			revealMotion: () => ({}),
-			fadeMotion: () => ({}),
-			motionDuration: () => 0,
-			prefersReducedMotion: () => true
-		},
-		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/aria-labels.ts': ariaLabelsMod,
-		'#lib/planner.ts': plannerMod,
-		'#lib/data.ts': dataMod,
-		'#lib/domain.ts': domainMod,
-		'#lib/import-session.ts': importSessionMod,
-		'#lib/kitchen-workflows.ts': workflowsMod,
-		'#lib/discovery.ts': discoveryMod,
-		'#lib/recipe-collection.ts': recipeCollectionMod,
-		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/recipe-subflows.ts': recipeSubflowsMod,
-		'#lib/butler.ts': butlerMod,
-		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/status.ts': statusMod,
-		'#lib/voice-capture.ts': {
-			...voiceCaptureMod,
-			VoiceCapture: options.VoiceCaptureImpl ?? class {}
-		},
-		'#lib/voice-config.ts': voiceConfigMod,
-		'#lib/ai-connections.ts': aiConnectionsMod,
-		'#lib/client-workflows.ts': clientWorkflowsMod,
-		'#lib/guest-storage.ts': guestMod,
-		'#lib/kitchen-export.ts': kitchenExportMod,
-		'#lib/client-sync.ts': syncMod,
-		'#lib/recipe-scraper.ts': scraperMod,
-		'#lib/state-schema.ts': stateSchemaMod,
-		'#lib/components/RecipeImport.svelte': {
-			__esModule: true,
-			default: noopComponent,
-			emptyImportSession: importSessionMod.emptyImportSession
-		}
-	};
-	const storage = makeMemoryStorage();
-	for (const [key, value] of Object.entries(options.initialStorage ?? {})) {
-		storage.setItem(key, value);
-	}
-	const exports: { default?: any } = {};
+	const storage = makeMemoryStorage(options.initialStorage ?? {});
 	let api!: VoicePageHarnessApi;
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			throw new Error(`Unexpected page dependency ${id}`);
-		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		TypeError,
-		RangeError,
-		DOMException,
-		HTMLElement: class {},
-		AbortSignal,
-		...(options.includeAbortController !== false ? { AbortController } : {}),
-		CSS: { escape: (value: string) => value },
-		Blob,
-		File,
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		console,
-		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		localStorage: storage,
-		navigator: { onLine: true },
-		document: {
-			documentElement: { dataset: {}, classList: { toggle: () => {} } },
-			getElementById: () => null,
-			querySelector: () => null
-		},
-		window: {
-			location: { assign: () => {}, reload: () => {} },
-			scrollTo: () => {}
-		},
-		fetch: options.fetchImpl
-	};
-	sandbox.globalThis = sandbox;
-	sandbox.__onVoicePageInit = (instance: VoicePageHarnessApi) => {
-		api = instance;
-	};
 	statusMod.resetStatus();
-	runInNewContext(voicePageClientJs, sandbox);
+	const PageClient = loadSvelteClientComponent(voicePageClientJs, {
+		allowlist: createPageModulePreset({
+			svelte: { ...svelte, untrack: svelteClient.untrack },
+			'svelte/animate': svelteAnimate,
+			'#lib/motion.ts': {
+				...defaultMotionStub,
+				prefersReducedMotion: () => true
+			},
+			'#lib/voice-capture.ts': {
+				...voiceCaptureMod,
+				VoiceCapture: options.VoiceCaptureImpl ?? class {}
+			}
+		}),
+		globals: {
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			TypeError,
+			RangeError,
+			DOMException,
+			HTMLElement: class {},
+			AbortSignal,
+			AbortController: options.includeAbortController !== false ? AbortController : undefined,
+			CSS: { escape: (value: string) => value },
+			Blob,
+			File,
+			Promise,
+			URL,
+			Response,
+			Request,
+			crypto,
+			console,
+			setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			localStorage: storage,
+			navigator: { onLine: true },
+			document: {
+				documentElement: { dataset: {}, classList: { toggle: () => {} } },
+				getElementById: () => null,
+				querySelector: () => null
+			},
+			window: {
+				location: { assign: () => {}, reload: () => {} },
+				scrollTo: () => {}
+			},
+			fetch: options.fetchImpl,
+			__onVoicePageInit: (instance: VoicePageHarnessApi) => {
+				api = instance;
+			}
+		},
+		label: 'src/routes/+page.svelte'
+	});
 	const disposeEffect = svelteClient.effect_root(() => {
-		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+		PageClient(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
 	svelteClient.flush();
 	const dispose = () => {

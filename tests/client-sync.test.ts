@@ -1,10 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { runInNewContext } from 'node:vm';
-import ts from 'typescript';
-import { compile } from 'svelte/compiler';
 import * as svelte from 'svelte';
 import { createInitialState, createNewUserState, seedRecipes } from '../src/lib/data.ts';
 import {
@@ -21,6 +16,16 @@ import {
 	writePendingJournal,
 	type KitchenTransport
 } from '../src/lib/offline-sync.ts';
+import {
+	compileSvelteClientScript,
+	createPageModulePreset,
+	defaultMotionStub,
+	injectScriptHook,
+	loadSvelteClientComponent,
+	makeMemoryStorage,
+	readRepoFile,
+	svelteClient
+} from './helpers/svelte-vm-registry.ts';
 
 function requireValidState(state: AppState): AppState {
 	const parsed = validateKitchenState(state);
@@ -28,23 +33,7 @@ function requireValidState(state: AppState): AppState {
 	return parsed;
 }
 
-function memoryStorage() {
-	const values = new Map<string, string>();
-	return {
-		values,
-		get length() {
-			return values.size;
-		},
-		key: (index: number) => [...values.keys()][index] ?? null,
-		getItem: (key: string) => values.get(key) ?? null,
-		setItem: (key: string, value: string) => {
-			values.set(key, value);
-		},
-		removeItem: (key: string) => {
-			values.delete(key);
-		}
-	};
-}
+const memoryStorage = () => makeMemoryStorage();
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -65,7 +54,9 @@ const makeUser = (id = 'user-a', householdId = 'home-a'): User => ({
 
 function harness(args: {
 	user: User | null;
-	storage?: ReturnType<typeof memoryStorage>;
+	storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> & {
+		readonly values: Map<string, string>;
+	};
 	sessionStorage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null;
 	writerId?: string;
 	now?: () => number;
@@ -2758,29 +2749,12 @@ test('visibility and storage changes invalidate the fast path and reconcile pend
 });
 
 test('+page.svelte lease lifecycle skips guest leases, leaves startup auth recovery untouched, and reconciles sibling writes on visibility change', async () => {
-	const nodeRequire = createRequire(import.meta.url);
-	const svelteClient = nodeRequire('svelte/internal/client') as {
-		effect_root: (fn: () => void) => () => void;
-	};
-	const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
-	const scriptEnd =
-		rawPageSource.indexOf('</script>', rawPageSource.indexOf('<script lang="ts">')) +
-		'</script>'.length;
-	const instanceEnd = rawPageSource.lastIndexOf('</script>', scriptEnd);
-	const hookedScript =
-		rawPageSource.slice(0, instanceEnd) +
-		`\n;(globalThis as any).__capturePageSync?.({ get user() { return user; }, get syncReady() { return syncReady; }, get pendingSync() { return pendingSync; }, seedVerifiedTab: (u: any, s: any) => { user = u; kitchen = s; kitchenSync?.initialize(u, s, 'v1'); }, stageOffline: (v: any) => { kitchen = v; kitchenSync?.stage(v); } });\n` +
-		rawPageSource.slice(instanceEnd, scriptEnd);
-	const clientScriptJs = ts.transpileModule(
-		compile(hookedScript, {
-			filename: 'src/routes/+page.svelte',
-			generate: 'client'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-
-	const noopComponent = Object.assign(() => {}, { __esModule: true, default: () => {} });
-	const iconProxy = new Proxy({}, { get: () => noopComponent });
+	const hookedPageSource = injectScriptHook(
+		readRepoFile('src/routes/+page.svelte'),
+		`;(globalThis as any).__capturePageSync?.({ get user() { return user; }, get syncReady() { return syncReady; }, get pendingSync() { return pendingSync; }, seedVerifiedTab: (u: any, s: any) => { user = u; kitchen = s; kitchenSync?.initialize(u, s, 'v1'); }, stageOffline: (v: any) => { kitchen = v; kitchenSync?.stage(v); } });`,
+		'src/routes/+page.svelte'
+	);
+	const clientScriptJs = compileSvelteClientScript(hookedPageSource, 'src/routes/+page.svelte');
 
 	function mountPageHarness(opts: {
 		onLine: boolean;
@@ -2808,124 +2782,99 @@ test('+page.svelte lease lifecycle skips guest leases, leaves startup auth recov
 				mountCallbacks.push(fn);
 			}
 		};
-		const exports: { default?: (...args: unknown[]) => unknown } = {};
-		const sandbox: Record<string, unknown> = {
-			exports,
-			require: (id: string) => {
-				if (id === 'svelte') return customSvelte;
-				if (id === 'svelte/internal/client') return svelteClient;
-				if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations') {
-					return {};
+		const PageClient = loadSvelteClientComponent(clientScriptJs, {
+			allowlist: createPageModulePreset({
+				svelte: customSvelte,
+				'#lib/motion.ts': {
+					...defaultMotionStub,
+					prefersReducedMotion: () => true
 				}
-				if (id === '@lucide/svelte') return iconProxy;
-				if (id === '#lib/focus.ts') {
-					return { focusTrap: () => ({}), busyAction: () => ({}), focusHandoff: () => ({}) };
-				}
-				if (id === '#lib/motion.ts') {
-					return {
-						backdropMotion: () => ({}),
-						dialogMotion: () => ({}),
-						revealMotion: () => ({}),
-						fadeMotion: () => ({}),
-						motionDuration: () => 0,
-						prefersReducedMotion: () => true
-					};
-				}
-				if (id === '#lib/components/RecipeImport.svelte') {
-					const importMod = nodeRequire('#lib/import-session.ts');
-					return {
-						__esModule: true,
-						default: noopComponent,
-						emptyImportSession: importMod.emptyImportSession
-					};
-				}
-				if (id.endsWith('.svelte')) return noopComponent;
-				return nodeRequire(id);
-			},
-			Date,
-			Intl,
-			Map,
-			Set,
-			Number,
-			String,
-			Boolean,
-			Array,
-			Object,
-			Math,
-			JSON,
-			RegExp,
-			Error,
-			TypeError,
-			RangeError,
-			DOMException,
-			Promise,
-			URL,
-			Response,
-			Request,
-			Headers,
-			AbortController,
-			AbortSignal,
-			crypto,
-			console,
-			queueMicrotask,
-			setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
-			clearTimeout,
-			setInterval: (fn: () => void) => {
-				intervals.push(fn);
-				return intervals.length;
-			},
-			clearInterval: () => {},
-			localStorage: storage,
-			sessionStorage: sessionStore,
-			navigator: { onLine: opts.onLine },
-			document: {
-				get visibilityState() {
-					return visibilityState;
-				},
-				documentElement: { dataset: {}, classList: { toggle: () => {} } },
-				querySelector: () => null,
-				getElementById: () => null,
-				addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
-					if (!documentListeners.has(type)) documentListeners.set(type, new Set());
-					documentListeners.get(type)!.add(fn);
-				},
-				removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
-					documentListeners.get(type)?.delete(fn);
-				}
-			},
-			window: {
-				localStorage: storage,
-				sessionStorage: sessionStore,
-				location: { href: 'http://127.0.0.1:5173/', assign: () => {}, reload: () => {} },
-				history: { replaceState: () => {} },
-				scrollTo: () => {},
+			}),
+			globals: {
+				Date,
+				Intl,
+				Map,
+				Set,
+				Number,
+				String,
+				Boolean,
+				Array,
+				Object,
+				Math,
+				JSON,
+				RegExp,
+				Error,
+				TypeError,
+				RangeError,
+				DOMException,
+				Promise,
+				URL,
+				Response,
+				Request,
+				Headers,
+				AbortController,
+				AbortSignal,
+				crypto,
+				console,
+				queueMicrotask,
+				setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
+				clearTimeout,
 				setInterval: (fn: () => void) => {
 					intervals.push(fn);
 					return intervals.length;
 				},
-				matchMedia: () => ({
-					matches: false,
-					addEventListener: () => {},
-					removeEventListener: () => {}
-				}),
-				addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
-					if (!windowListeners.has(type)) windowListeners.set(type, new Set());
-					windowListeners.get(type)!.add(fn);
+				clearInterval: () => {},
+				localStorage: storage,
+				sessionStorage: sessionStore,
+				navigator: { onLine: opts.onLine },
+				document: {
+					get visibilityState() {
+						return visibilityState;
+					},
+					documentElement: { dataset: {}, classList: { toggle: () => {} } },
+					querySelector: () => null,
+					getElementById: () => null,
+					addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+						if (!documentListeners.has(type)) documentListeners.set(type, new Set());
+						documentListeners.get(type)!.add(fn);
+					},
+					removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+						documentListeners.get(type)?.delete(fn);
+					}
 				},
-				removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
-					windowListeners.get(type)?.delete(fn);
+				window: {
+					localStorage: storage,
+					sessionStorage: sessionStore,
+					location: { href: 'http://127.0.0.1:5173/', assign: () => {}, reload: () => {} },
+					history: { replaceState: () => {} },
+					scrollTo: () => {},
+					setInterval: (fn: () => void) => {
+						intervals.push(fn);
+						return intervals.length;
+					},
+					matchMedia: () => ({
+						matches: false,
+						addEventListener: () => {},
+						removeEventListener: () => {}
+					}),
+					addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+						if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+						windowListeners.get(type)!.add(fn);
+					},
+					removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+						windowListeners.get(type)?.delete(fn);
+					}
+				},
+				fetch: opts.fetch,
+				__capturePageSync: (captured: typeof pageApi) => {
+					pageApi = captured;
 				}
 			},
-			fetch: opts.fetch
-		};
-		sandbox.globalThis = sandbox;
-		sandbox.__capturePageSync = (captured: typeof pageApi) => {
-			pageApi = captured;
-		};
-		runInNewContext(clientScriptJs, sandbox);
+			label: 'src/routes/+page.svelte'
+		});
 		const cleanups: Array<() => void> = [];
 		const dispose = svelteClient.effect_root(() => {
-			exports.default!(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+			PageClient(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 			for (const fn of mountCallbacks) {
 				const cleanup = fn();
 				if (typeof cleanup === 'function') cleanups.push(cleanup);

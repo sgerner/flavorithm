@@ -1,25 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { runInNewContext } from 'node:vm';
-import ts from 'typescript';
-import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
-import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
-import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
-import * as butlerMod from '../src/lib/butler.ts';
+import type * as butlerMod from '../src/lib/butler.ts';
 import { ButlerCommandSchema, applyButlerCommands } from '../src/lib/butler.ts';
-import * as butlerChatMod from '../src/lib/butler-chat.ts';
-import * as syncMod from '../src/lib/client-sync.ts';
-import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
-import * as coverUploadMod from '../src/lib/cover-upload.ts';
-import * as dataMod from '../src/lib/data.ts';
 import { createInitialState, createNewUserState, seedRecipes } from '../src/lib/data.ts';
-import * as discoveryMod from '../src/lib/discovery.ts';
 import {
 	DIET_OPTIONS,
 	evaluateRecipeConflicts,
@@ -28,17 +15,12 @@ import {
 	rankPantryRecipes,
 	rankRecipes
 } from '../src/lib/discovery.ts';
-import * as domainMod from '../src/lib/domain.ts';
 import {
 	buildShoppingList,
 	normalizeName as normalizeDomainName,
 	unitInfo as domainUnitInfo
 } from '../src/lib/domain.ts';
-import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
-import * as importSessionMod from '../src/lib/import-session.ts';
-import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
-import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import {
 	activeMealPlanScopes,
 	activeWeeklyScopes,
@@ -107,18 +89,9 @@ import {
 	weekStartForDate,
 	type ShoppingFilter
 } from '../src/lib/kitchen-workflows.ts';
-import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import { mergeKitchenStates } from '../src/lib/offline-sync.ts';
-import * as plannerMod from '../src/lib/planner.ts';
-import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
-import * as coverMod from '../src/lib/recipe-cover.ts';
-import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
-import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
-import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
-import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import { validateAppState } from '../src/lib/server/db.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
-import * as statusMod from '../src/lib/status.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -128,8 +101,21 @@ import type {
 	ShoppingItem,
 	User
 } from '../src/lib/types.ts';
-import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
-import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import {
+	compileSvelteClientScript,
+	compileSvelteServer,
+	componentModule,
+	createPageModulePreset,
+	defaultFocusStub,
+	defaultMotionStub,
+	iconProxy,
+	injectScriptHook,
+	loadSvelteClientComponent,
+	loadSvelteServerComponent,
+	makeMemoryStorage,
+	readRepoFile,
+	svelteClient
+} from './helpers/svelte-vm-registry.ts';
 
 function recipe(overrides: Partial<Recipe> = {}): Recipe {
 	return {
@@ -4243,20 +4229,10 @@ type ShoppingHarnessApi = {
 	setEditingDraftName: (name: string) => void;
 };
 
-const shoppingNodeRequire = createRequire(import.meta.url);
-const shoppingSvelteClient = shoppingNodeRequire('svelte/internal/client') as {
-	effect_root: (fn: () => void) => () => void;
-};
-const shoppingSvelteServer = shoppingNodeRequire('svelte/internal/server') as Record<
-	string,
-	unknown
->;
-
 function createShoppingPageHarness() {
-	const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
-	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
-	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
-	const hook = `
+	const hookedSource = injectScriptHook(
+		readRepoFile('src/routes/+page.svelte'),
+		`
 	(globalThis as any).__onShoppingPageInit?.({
 		get kitchen() { return kitchen; },
 		set kitchen(value: AppState) { kitchen = value; },
@@ -4288,183 +4264,119 @@ function createShoppingPageHarness() {
 			if (editingShoppingDraft) editingShoppingDraft.name = nextName;
 		}
 	});
-`;
-	const hookedSource =
-		rawPageSource.slice(0, instanceEnd) + hook + rawPageSource.slice(instanceEnd);
-	const serverJs = ts.transpileModule(
-		compile(hookedSource, { filename: 'src/routes/+page.svelte', generate: 'server' }).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-	const scriptEnd =
-		hookedSource.indexOf('</script>', hookedSource.indexOf('<script lang="ts">')) +
-		'</script>'.length;
-	const clientScriptJs = ts.transpileModule(
-		compile(hookedSource.slice(0, scriptEnd), {
-			filename: 'src/routes/+page.svelte',
-			generate: 'client'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
+`,
+		'src/routes/+page.svelte'
+	);
+	const serverJs = compileSvelteServer(hookedSource, 'src/routes/+page.svelte');
+	const clientScriptJs = compileSvelteClientScript(hookedSource, 'src/routes/+page.svelte');
 
-	const noopComponent = () => {};
-	const iconProxy = new Proxy({}, { get: () => noopComponent });
-	const modMap: Record<string, unknown> = {
+	const motionOverride = { ...defaultMotionStub, prefersReducedMotion: () => true };
+	const DialogCloseButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/DialogCloseButton.svelte'),
+			'src/lib/components/DialogCloseButton.svelte'
+		),
+		{
+			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod
+		},
+		{},
+		'DialogCloseButton.svelte'
+	);
+	const MobileDrawerServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/MobileDrawer.svelte'),
+			'src/lib/components/MobileDrawer.svelte'
+		),
+		{
+			'@lucide/svelte': iconProxy,
+			'#lib/focus.ts': defaultFocusStub,
+			'#lib/motion.ts': motionOverride
+		},
+		{},
+		'MobileDrawer.svelte'
+	);
+	const ModalDialogServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/ModalDialog.svelte'),
+			'src/lib/components/ModalDialog.svelte'
+		),
+		{
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/components/DialogCloseButton.svelte': componentModule(DialogCloseButtonServer),
+			'#lib/focus.ts': defaultFocusStub,
+			'#lib/motion.ts': motionOverride
+		},
+		{},
+		'ModalDialog.svelte'
+	);
+
+	const ssrAllowlist = createPageModulePreset(
+		{
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'#lib/motion.ts': motionOverride,
+			'#lib/components/MobileDrawer.svelte': componentModule(MobileDrawerServer),
+			'#lib/components/ModalDialog.svelte': componentModule(ModalDialogServer)
+		},
+		{ mode: 'server' }
+	);
+	const clientAllowlist = createPageModulePreset({
 		svelte,
 		'svelte/animate': svelteAnimate,
-		'svelte/internal/client': shoppingSvelteClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': {},
-		'svelte/internal/server': shoppingSvelteServer,
-		'@lucide/svelte': iconProxy,
-		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/cover-upload.ts': coverUploadMod,
-		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': {
-			activeFocusedElement: () => null,
-			focusTrap: () => ({}),
-			busyAction: () => ({}),
-			focusHandoff: () => ({})
-		},
-		'#lib/form-validation.ts': formValidationMod,
-		'#lib/components/FormField.svelte': { default: noopComponent },
-		'#lib/motion.ts': {
-			backdropMotion: () => ({}),
-			dialogMotion: () => ({}),
-			revealMotion: () => ({}),
-			fadeMotion: () => ({}),
-			motionDuration: () => 0,
-			prefersReducedMotion: () => true
-		},
-		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/planner.ts': plannerMod,
-		'#lib/data.ts': dataMod,
-		'#lib/domain.ts': domainMod,
-		'#lib/import-session.ts': importSessionMod,
-		'#lib/kitchen-workflows.ts': workflowsMod,
-		'#lib/discovery.ts': discoveryMod,
-		'#lib/recipe-collection.ts': recipeCollectionMod,
-		'#lib/recipe-subflows.ts': recipeSubflowsMod,
-		'#lib/aria-labels.ts': ariaLabelsMod,
-		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/butler.ts': butlerMod,
-		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/status.ts': statusMod,
-		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
-		'#lib/voice-config.ts': voiceConfigMod,
-		'#lib/ai-connections.ts': aiConnectionsMod,
-		'#lib/client-workflows.ts': clientWorkflowsMod,
-		'#lib/guest-storage.ts': guestMod,
-		'#lib/kitchen-export.ts': kitchenExportMod,
-		'#lib/client-sync.ts': syncMod,
-		'#lib/recipe-scraper.ts': scraperMod,
-		'#lib/state-schema.ts': stateSchemaMod,
-		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
-		'#lib/components/ButlerChat.svelte': { default: noopComponent },
-		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
-		'#lib/components/SyncStatus.svelte': { default: noopComponent },
-		'#lib/components/AIConnection.svelte': { default: noopComponent },
-		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
-		'#lib/components/RecipeImport.svelte': {
-			default: noopComponent,
-			emptyImportSession: importSessionMod.emptyImportSession
-		}
-	};
-	const ssrModMap: Record<string, unknown> = { ...modMap };
-	const compileSsrChild = (filename: string) => {
-		const childJs = ts.transpileModule(
-			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
-			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-		).outputText;
-		const childExports: Record<string, unknown> = {};
-		const childSandbox: Record<string, unknown> = {
-			exports: childExports,
-			Boolean,
-			require: (id: string) => {
-				if (id in ssrModMap) return ssrModMap[id];
-				throw new Error(`Unexpected child SSR dependency ${id} in ${filename}`);
-			}
-		};
-		childSandbox.globalThis = childSandbox;
-		runInNewContext(childJs, childSandbox);
-		return childExports;
-	};
-	ssrModMap['#lib/components/DialogCloseButton.svelte'] = compileSsrChild(
-		'src/lib/components/DialogCloseButton.svelte'
-	);
-	ssrModMap['#lib/components/MobileDrawer.svelte'] = compileSsrChild(
-		'src/lib/components/MobileDrawer.svelte'
-	);
-	ssrModMap['#lib/components/ModalDialog.svelte'] = compileSsrChild(
-		'src/lib/components/ModalDialog.svelte'
-	);
+		'#lib/motion.ts': motionOverride
+	});
 
-	const makeStorage = () => {
-		const store = new Map<string, string>();
-		return {
-			getItem: (key: string) => store.get(key) ?? null,
-			setItem: (key: string, value: string) => void store.set(key, value),
-			removeItem: (key: string) => void store.delete(key),
-			clear: () => store.clear()
-		};
-	};
 	const renderShoppingHtml = (setup: (api: ShoppingHarnessApi) => void) => {
-		const exports: { default?: any } = {};
 		let captured!: ShoppingHarnessApi;
-		const sandbox: Record<string, unknown> = {
-			exports,
-			require: (id: string) => {
-				if (id in ssrModMap) return ssrModMap[id];
-				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-					return { __esModule: true, default: noopComponent };
+		const PageServer = loadSvelteServerComponent(
+			serverJs,
+			ssrAllowlist,
+			{
+				Date,
+				Intl,
+				Map,
+				Set,
+				Number,
+				String,
+				Boolean,
+				Array,
+				Object,
+				Math,
+				JSON,
+				RegExp,
+				Error,
+				RangeError,
+				Promise,
+				URL,
+				Response,
+				Request,
+				AbortController,
+				AbortSignal,
+				crypto,
+				console,
+				setTimeout,
+				clearTimeout,
+				setInterval,
+				clearInterval,
+				localStorage: makeMemoryStorage(),
+				window: { location: { assign: () => {}, reload: () => {} } },
+				navigator: { onLine: true },
+				__onShoppingPageInit: (api: ShoppingHarnessApi) => {
+					captured = api;
+					api.page = 'shopping';
+					setup(api);
 				}
-				throw new Error(`Unexpected shopping SSR dependency ${id}`);
 			},
-			Date,
-			Intl,
-			Map,
-			Set,
-			Number,
-			String,
-			Boolean,
-			Array,
-			Object,
-			Math,
-			JSON,
-			RegExp,
-			Error,
-			RangeError,
-			Promise,
-			URL,
-			Response,
-			Request,
-			AbortController,
-			AbortSignal,
-			crypto,
-			console,
-			setTimeout,
-			clearTimeout,
-			setInterval,
-			clearInterval,
-			localStorage: makeStorage(),
-			window: { location: { assign: () => {}, reload: () => {} } },
-			navigator: { onLine: true }
-		};
-		sandbox.globalThis = sandbox;
-		sandbox.__onShoppingPageInit = (api: ShoppingHarnessApi) => {
-			captured = api;
-			api.page = 'shopping';
-			setup(api);
-		};
-		runInNewContext(serverJs, sandbox);
-		const rendered = render(exports.default, {
+			'src/routes/+page.svelte'
+		);
+		const rendered = render(PageServer, {
 			props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
 		});
 		return { html: rendered.body, api: captured };
 	};
 
 	const createReactiveShopping = () => {
-		const exports: { default?: any } = {};
 		let api!: ShoppingHarnessApi;
 		const sharedPayloads: Array<{ title?: string; text?: string }> = [];
 		const copiedTexts: string[] = [];
@@ -4505,85 +4417,79 @@ function createShoppingPageHarness() {
 				revokeObjectURL: () => {}
 			}
 		);
-		const sandbox: Record<string, unknown> = {
-			exports,
-			require: (id: string) => {
-				if (id in modMap) return modMap[id];
-				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-					return { __esModule: true, default: noopComponent };
+		const PageClient = loadSvelteClientComponent(clientScriptJs, {
+			allowlist: clientAllowlist,
+			globals: {
+				Date,
+				Intl,
+				Map,
+				Set,
+				Number,
+				String,
+				Boolean,
+				Array,
+				Object,
+				Math,
+				JSON,
+				RegExp,
+				Error,
+				TypeError,
+				RangeError,
+				DOMException,
+				AbortController,
+				AbortSignal,
+				Blob: RecordedBlob,
+				CSS: { escape: (value: string) => value },
+				structuredClone,
+				Promise,
+				URL: customUrl,
+				Response,
+				Request,
+				crypto,
+				console,
+				setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
+				clearTimeout,
+				setInterval,
+				clearInterval,
+				localStorage: makeMemoryStorage(),
+				navigator: navigatorState,
+				document: {
+					documentElement: { dataset: {}, classList: { toggle: () => {} } },
+					querySelector: () => null,
+					createElement: (tag: string) => {
+						const anchor = {
+							tag,
+							href: '',
+							download: '',
+							click: () => {
+								const payload = blobUrls.get(anchor.href);
+								downloads.push({
+									filename: anchor.download,
+									content: payload?.content ?? '',
+									type: payload?.type ?? ''
+								});
+							}
+						};
+						return anchor;
+					}
+				},
+				window: {
+					location: { assign: () => {}, reload: () => {} },
+					scrollTo: () => {}
+				},
+				fetch: async () =>
+					new Response(JSON.stringify({ ok: true }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					}),
+				__onShoppingPageInit: (instance: ShoppingHarnessApi) => {
+					api = instance;
 				}
-				throw new Error(`Unexpected shopping client dependency ${id}`);
 			},
-			Date,
-			Intl,
-			Map,
-			Set,
-			Number,
-			String,
-			Boolean,
-			Array,
-			Object,
-			Math,
-			JSON,
-			RegExp,
-			Error,
-			TypeError,
-			RangeError,
-			DOMException,
-			AbortController,
-			AbortSignal,
-			Blob: RecordedBlob,
-			CSS: { escape: (value: string) => value },
-			structuredClone,
-			Promise,
-			URL: customUrl,
-			Response,
-			Request,
-			crypto,
-			console,
-			setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
-			clearTimeout,
-			setInterval,
-			clearInterval,
-			localStorage: makeStorage(),
-			navigator: navigatorState,
-			document: {
-				documentElement: { dataset: {}, classList: { toggle: () => {} } },
-				querySelector: () => null,
-				createElement: (tag: string) => {
-					const anchor = {
-						tag,
-						href: '',
-						download: '',
-						click: () => {
-							const payload = blobUrls.get(anchor.href);
-							downloads.push({
-								filename: anchor.download,
-								content: payload?.content ?? '',
-								type: payload?.type ?? ''
-							});
-						}
-					};
-					return anchor;
-				}
-			},
-			window: {
-				location: { assign: () => {}, reload: () => {} },
-				scrollTo: () => {}
-			},
-			fetch: async () =>
-				new Response(JSON.stringify({ ok: true }), {
-					status: 200,
-					headers: { 'content-type': 'application/json' }
-				})
-		};
-		sandbox.globalThis = sandbox;
-		sandbox.__onShoppingPageInit = (instance: ShoppingHarnessApi) => {
-			api = instance;
-		};
-		runInNewContext(clientScriptJs, sandbox);
-		const dispose = shoppingSvelteClient.effect_root(() => {
-			exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+			label: 'src/routes/+page.svelte'
+		});
+		const dispose = svelteClient.effect_root(() => {
+			PageClient(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 		});
 		return { api, navigatorState, sharedPayloads, copiedTexts, downloads, dispose };
 	};

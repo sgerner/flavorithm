@@ -34,6 +34,19 @@ import {
 } from '../src/lib/kitchen-workflows.ts';
 import { createDraftBaseline } from '../src/lib/recipe-draft.ts';
 import type { AppState, Preferences, Recipe, User } from '../src/lib/types.ts';
+import * as svelte from 'svelte';
+import * as svelteAnimate from 'svelte/animate';
+import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
+import {
+	compileSvelteClientScript,
+	createPageModulePreset,
+	defaultMotionStub,
+	injectScriptHook,
+	loadSvelteClientComponent,
+	makeMemoryStorage,
+	readRepoFile,
+	svelteClient
+} from './helpers/svelte-vm-registry.ts';
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -45,22 +58,7 @@ function deferred<T>() {
 	return { promise, resolve, reject };
 }
 
-function memoryStorage() {
-	const values = new Map<string, string>();
-	return {
-		get length() {
-			return values.size;
-		},
-		key: (index: number) => [...values.keys()][index] ?? null,
-		getItem: (key: string) => values.get(key) ?? null,
-		setItem: (key: string, value: string) => {
-			values.set(key, value);
-		},
-		removeItem: (key: string) => {
-			values.delete(key);
-		}
-	};
-}
+const memoryStorage = () => makeMemoryStorage();
 
 test('signed-in startup dispatches /api/state and /api/connections/chatgpt concurrently and reconciles preferences after adoptKitchen', async () => {
 	const stateDeferred = deferred<{ state: AppState }>();
@@ -1166,64 +1164,9 @@ test('runConcurrentModelCatalog skips fetchPublicCatalog when skipPublicCatalog 
 	assert.deepEqual(observedAccountModels, ['acct-entitled-gpt']);
 });
 
-let cachedSettingsClientScriptJs: string | null = null;
-
-async function createSettingsWorkflowHarness() {
-	const { readFileSync } = await import('node:fs');
-	const { createRequire } = await import('node:module');
-	const { runInNewContext } = await import('node:vm');
-	const svelte = await import('svelte');
-	const svelteAnimate = await import('svelte/animate');
-	const actionLabelsMod = await import('../src/lib/action-labels.ts');
-	const ariaLabelsMod = await import('../src/lib/aria-labels.ts');
-	const aiConnectionsMod = await import('../src/lib/ai-connections.ts');
-	const aiContinuationMod = await import('../src/lib/ai-continuation.ts');
-	const butlerMod = await import('../src/lib/butler.ts');
-	const butlerChatMod = await import('../src/lib/butler-chat.ts');
-	const syncMod = await import('../src/lib/client-sync.ts');
-	const clientWorkflowsMod = await import('../src/lib/client-workflows.ts');
-	const coverUploadMod = await import('../src/lib/cover-upload.ts');
-	const dataMod = await import('../src/lib/data.ts');
-	const discoveryMod = await import('../src/lib/discovery.ts');
-	const domainMod = await import('../src/lib/domain.ts');
-	const formValidationMod = await import('../src/lib/form-validation.ts');
-	const guestMod = await import('../src/lib/guest-storage.ts');
-	const importSessionMod = await import('../src/lib/import-session.ts');
-	const kitchenExportMod = await import('../src/lib/kitchen-export.ts');
-	const workflowsMod = await import('../src/lib/kitchen-workflows.ts');
-	const plannerMod = await import('../src/lib/planner.ts');
-	const recipeCollectionMod = await import('../src/lib/recipe-collection.ts');
-	const coverMod = await import('../src/lib/recipe-cover.ts');
-	const recipeDetailMod = await import('../src/lib/recipe-detail.ts');
-	const recipeDraftMod = await import('../src/lib/recipe-draft.ts');
-	const scraperMod = await import('../src/lib/recipe-scraper.ts');
-	const stateSchemaMod = await import('../src/lib/state-schema.ts');
-	const voiceCaptureMod = await import('../src/lib/voice-capture.ts');
-	const voiceConfigMod = await import('../src/lib/voice-config.ts');
-
-	const nodeRequire = createRequire(import.meta.url);
-	const svelteClient = nodeRequire('svelte/internal/client') as {
-		effect_root: (fn: () => void) => () => void;
-	};
-	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-
-	let optionBuilds = 0;
-	const wrappedBuildConnectionOptions: typeof aiConnectionsMod.buildConnectionOptions = (
-		providers
-	) => {
-		if (providers.length > 0) optionBuilds += 1;
-		return aiConnectionsMod.buildConnectionOptions(providers);
-	};
-
-	if (!cachedSettingsClientScriptJs) {
-		const ts = (await import('typescript')).default;
-		const { compile } = await import('svelte/compiler');
-		const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
-		const instanceStart = rawPageSource.indexOf('<script lang="ts">');
-		const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
-		const hookedPageSource =
-			rawPageSource.slice(0, instanceEnd) +
-			`
+const settingsHookedPageSource = injectScriptHook(
+	readRepoFile('src/routes/+page.svelte'),
+	`
 		(globalThis as any).__onSettingsWorkflowInit?.({
 			get user() { return user; },
 			set user(v: User | null) { user = v; },
@@ -1246,23 +1189,24 @@ async function createSettingsWorkflowHarness() {
 			clearAIConnectionState,
 			closeDialog
 		});
-		` +
-			rawPageSource.slice(instanceEnd);
-		const scriptEnd =
-			hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
-			'</script>'.length;
-		cachedSettingsClientScriptJs = ts.transpileModule(
-			compile(hookedPageSource.slice(0, scriptEnd), {
-				filename: 'src/routes/+page.svelte',
-				generate: 'client'
-			}).js.code,
-			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-		).outputText;
-	}
-	const clientScriptJs = cachedSettingsClientScriptJs;
+	`,
+	'src/routes/+page.svelte'
+);
 
-	const noopComponent = () => {};
-	const iconProxy = new Proxy({}, { get: () => noopComponent });
+async function createSettingsWorkflowHarness() {
+	let optionBuilds = 0;
+	const wrappedBuildConnectionOptions: typeof aiConnectionsMod.buildConnectionOptions = (
+		providers
+	) => {
+		if (providers.length > 0) optionBuilds += 1;
+		return aiConnectionsMod.buildConnectionOptions(providers);
+	};
+
+	const clientScriptJs = compileSvelteClientScript(
+		settingsHookedPageSource,
+		'src/routes/+page.svelte'
+	);
+
 	let publicCatalogRequests = 0;
 	let catalogParses = 0;
 	let chatgptStatusRequests = 0;
@@ -1337,73 +1281,6 @@ async function createSettingsWorkflowHarness() {
 
 	let api!: HarnessApi;
 	const storage = memoryStorage();
-	const modMap: Record<string, unknown> = {
-		svelte,
-		'svelte/animate': svelteAnimate,
-		'svelte/internal/client': svelteClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': {},
-		'svelte/internal/server': svelteServer,
-		'@lucide/svelte': iconProxy,
-		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/aria-labels.ts': ariaLabelsMod,
-		'#lib/cover-upload.ts': coverUploadMod,
-		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': {
-			activeFocusedElement: () => null,
-			focusTrap: () => ({}),
-			busyAction: () => ({}),
-			focusHandoff: () => ({})
-		},
-		'#lib/form-validation.ts': formValidationMod,
-		'#lib/components/FormField.svelte': { default: noopComponent },
-		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
-		'#lib/motion.ts': {
-			backdropMotion: () => ({}),
-			dialogMotion: () => ({}),
-			revealMotion: () => ({}),
-			fadeMotion: () => ({}),
-			motionDuration: () => 0,
-			prefersReducedMotion: () => true
-		},
-		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/planner.ts': plannerMod,
-		'#lib/data.ts': dataMod,
-		'#lib/domain.ts': domainMod,
-		'#lib/import-session.ts': importSessionMod,
-		'#lib/kitchen-workflows.ts': workflowsMod,
-		'#lib/discovery.ts': discoveryMod,
-		'#lib/recipe-collection.ts': recipeCollectionMod,
-		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/butler.ts': butlerMod,
-		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
-		'#lib/voice-config.ts': voiceConfigMod,
-		'#lib/ai-connections.ts': {
-			...aiConnectionsMod,
-			buildConnectionOptions: wrappedBuildConnectionOptions
-		},
-		'#lib/client-workflows.ts': clientWorkflowsMod,
-		'#lib/guest-storage.ts': guestMod,
-		'#lib/kitchen-export.ts': kitchenExportMod,
-		'#lib/client-sync.ts': syncMod,
-		'#lib/recipe-scraper.ts': scraperMod,
-		'#lib/state-schema.ts': stateSchemaMod,
-		'#lib/components/ModalDialog.svelte': { default: noopComponent },
-		'#lib/components/MobileDrawer.svelte': { default: noopComponent },
-		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
-		'#lib/components/ButlerChat.svelte': { default: noopComponent },
-		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
-		'#lib/components/SyncStatus.svelte': { default: noopComponent },
-		'#lib/components/ToggleButton.svelte': { default: noopComponent },
-		'#lib/components/AIConnection.svelte': { default: noopComponent },
-		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
-		'#lib/components/RecipeImport.svelte': {
-			default: noopComponent,
-			emptyImportSession: importSessionMod.emptyImportSession
-		}
-	};
 
 	const mockFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = String(input);
@@ -1467,64 +1344,62 @@ async function createSettingsWorkflowHarness() {
 		throw new Error(`Unexpected fetch URL: ${url}`);
 	};
 
-	const exportsObj: { default?: (anchor: unknown, props: unknown) => void } = {};
-	const sandbox = {
-		module: { exports: exportsObj },
-		exports: exportsObj,
-		require: (spec: string) => {
-			if (spec in modMap) return modMap[spec];
-			if (spec.startsWith('#lib/components/') && spec.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
+	const PageClient = loadSvelteClientComponent(clientScriptJs, {
+		allowlist: createPageModulePreset({
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'#lib/motion.ts': {
+				...defaultMotionStub,
+				prefersReducedMotion: () => true
+			},
+			'#lib/ai-connections.ts': {
+				...aiConnectionsMod,
+				buildConnectionOptions: wrappedBuildConnectionOptions
 			}
-			if (spec.startsWith('#lib/') && spec.endsWith('.ts')) {
-				return nodeRequire(`../src/lib/${spec.slice('#lib/'.length)}`);
-			}
-			throw new Error(`Unmapped module in Settings harness: ${spec}`);
-		},
-		globalThis: null as unknown,
-		window: null as unknown,
-		localStorage: storage,
-		navigator: { onLine: true },
-		document: {
-			hidden: false,
-			documentElement: { dataset: {}, style: {} },
-			addEventListener: () => {},
-			removeEventListener: () => {},
-			getElementById: () => null
-		},
-		fetch: mockFetch,
-		Headers,
-		Response,
-		URL,
-		URLSearchParams,
-		AbortController,
-		AbortSignal,
-		setTimeout,
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		structuredClone,
-		__onSettingsWorkflowInit: (initialized: HarnessApi) => {
-			api = initialized;
-		}
-	};
-	sandbox.globalThis = sandbox;
-	sandbox.window = {
-		location: { href: 'https://flavorithm.example/', search: '', pathname: '/' },
-		history: { replaceState: () => {} },
-		matchMedia: () => ({
-			matches: false,
-			addEventListener: () => {},
-			removeEventListener: () => {}
 		}),
-		addEventListener: () => {},
-		removeEventListener: () => {},
-		scrollTo: () => {}
-	};
-	runInNewContext(clientScriptJs, sandbox);
+		globals: {
+			window: {
+				location: { href: 'https://flavorithm.example/', search: '', pathname: '/' },
+				history: { replaceState: () => {} },
+				matchMedia: () => ({
+					matches: false,
+					addEventListener: () => {},
+					removeEventListener: () => {}
+				}),
+				addEventListener: () => {},
+				removeEventListener: () => {},
+				scrollTo: () => {}
+			},
+			localStorage: storage,
+			navigator: { onLine: true },
+			document: {
+				hidden: false,
+				documentElement: { dataset: {}, style: {} },
+				addEventListener: () => {},
+				removeEventListener: () => {},
+				getElementById: () => null
+			},
+			fetch: mockFetch,
+			Headers,
+			Response,
+			URL,
+			URLSearchParams,
+			AbortController,
+			AbortSignal,
+			setTimeout,
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			structuredClone,
+			__onSettingsWorkflowInit: (initialized: HarnessApi) => {
+				api = initialized;
+			}
+		},
+		label: 'src/routes/+page.svelte'
+	});
 
 	const cleanup = svelteClient.effect_root(() => {
-		exportsObj.default?.(null, {
+		PageClient(null, {
 			data: { authMode: 'local', loginUrl: null, logoutUrl: null }
 		});
 	});

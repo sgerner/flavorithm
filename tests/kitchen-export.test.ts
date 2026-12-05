@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
-import ts from 'typescript';
-import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
-import * as svelte from 'svelte';
+import {
+	compileSvelteServer,
+	defaultFocusStub,
+	iconProxy,
+	injectScriptHook,
+	loadSvelteServerComponent,
+	makeMemoryStorage,
+	noopComponentModule,
+	readRepoFile
+} from './helpers/svelte-vm-registry.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 
@@ -30,27 +34,15 @@ const exportRoute = await import('../src/routes/api/export/+server.ts');
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
 import type { AppState, User } from '../src/lib/types.ts';
 
-const nodeRequire = createRequire(import.meta.url);
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-const noopComponent = () => {};
-const iconProxy = new Proxy({}, { get: () => noopComponent });
-
-const rawSyncStatusSource = readFileSync('src/lib/components/SyncStatus.svelte', 'utf8');
-const syncStatusScriptEnd = rawSyncStatusSource.indexOf(
-	'</script>',
-	rawSyncStatusSource.indexOf('<script lang="ts">')
+const hookedSyncStatusSource = injectScriptHook(
+	readRepoFile('src/lib/components/SyncStatus.svelte'),
+	`\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; } });`,
+	'src/lib/components/SyncStatus.svelte'
 );
-const hookedSyncStatusSource =
-	rawSyncStatusSource.slice(0, syncStatusScriptEnd) +
-	`\n\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; } });\n` +
-	rawSyncStatusSource.slice(syncStatusScriptEnd);
-const syncStatusServerJs = ts.transpileModule(
-	compile(hookedSyncStatusSource, {
-		filename: 'src/lib/components/SyncStatus.svelte',
-		generate: 'server'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
+const syncStatusServerJs = compileSvelteServer(
+	hookedSyncStatusSource,
+	'src/lib/components/SyncStatus.svelte'
+);
 
 function renderSyncStatusHtml(props: {
 	kitchen: AppState;
@@ -62,35 +54,28 @@ function renderSyncStatusHtml(props: {
 	error?: string;
 	review?: boolean;
 }): string {
-	const exports: { default?: any } = {};
-	const modMap: Record<string, unknown> = {
-		svelte,
-		'svelte/internal/server': svelteServer,
-		'svelte/internal/disclose-version': {},
-		'@lucide/svelte': iconProxy,
-		'#lib/motion.ts': { revealMotion: () => ({}) },
-		'#lib/components/DisclosureButton.svelte': noopComponent
-	};
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			throw new Error(`Unexpected SyncStatus dependency ${id}`);
+	const SyncStatusServer = loadSvelteServerComponent(
+		syncStatusServerJs,
+		{
+			'@lucide/svelte': iconProxy,
+			'#lib/focus.ts': defaultFocusStub,
+			'#lib/components/DisclosureButton.svelte': noopComponentModule
 		},
-		Map,
-		Object,
-		Array,
-		String,
-		Boolean,
-		RegExp,
-		__onSyncStatusInit: (api: { setReview: (v: boolean) => void }) => {
-			if (props.review) api.setReview(true);
-		}
-	};
-	sandbox.globalThis = sandbox;
-	runInNewContext(syncStatusServerJs, sandbox);
+		{
+			Map,
+			Object,
+			Array,
+			String,
+			Boolean,
+			RegExp,
+			__onSyncStatusInit: (api: { setReview: (v: boolean) => void }) => {
+				if (props.review) api.setReview(true);
+			}
+		},
+		'SyncStatus.svelte'
+	);
 	const { review: _review, ...componentProps } = props;
-	return render(exports.default, {
+	return render(SyncStatusServer, {
 		props: {
 			...componentProps,
 			retry: () => {},
@@ -100,23 +85,7 @@ function renderSyncStatusHtml(props: {
 	}).body;
 }
 
-function memoryStorage() {
-	const values = new Map<string, string>();
-	return {
-		values,
-		get length() {
-			return values.size;
-		},
-		key: (index: number) => [...values.keys()][index] ?? null,
-		getItem: (key: string) => values.get(key) ?? null,
-		setItem: (key: string, value: string) => {
-			values.set(key, value);
-		},
-		removeItem: (key: string) => {
-			values.delete(key);
-		}
-	};
-}
+const memoryStorage = () => makeMemoryStorage();
 
 const fixedNow = new Date('2026-11-22T07:30:00.000Z');
 
