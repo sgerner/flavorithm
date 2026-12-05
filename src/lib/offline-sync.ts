@@ -1078,6 +1078,9 @@ export function jsonEqual(a: unknown, b: unknown): boolean {
 	return jsonEqualInner(a, b, isObjectPrototypeClean());
 }
 
+/** Compare JSON-compatible values structurally without sensitivity to object key order. */
+export const canonicalEqual = jsonEqual;
+
 const equal = jsonEqual;
 const object = (value: unknown): value is Record<string, unknown> =>
 	!!value && typeof value === 'object' && !Array.isArray(value);

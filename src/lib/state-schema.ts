@@ -10,7 +10,8 @@ function isPublicHttpsUrl(value: string): boolean {
 	try {
 		const url = new URL(value);
 		const valid = url.protocol === 'https:' && !url.username && !url.password;
-		if (valid && validPublicHttpsUrls.size < 1_024) {
+		if (valid) {
+			if (validPublicHttpsUrls.size >= 1_024) validPublicHttpsUrls.clear();
 			validPublicHttpsUrls.add(value);
 		}
 		return valid;
@@ -86,9 +87,9 @@ export const preferencesSchema = z.object({
 			budgetTokens: z.number().int().min(0).max(32_768).optional()
 		})
 		.optional(),
+	ratings: z.record(z.string().min(1).max(100), z.number().min(0).max(5)).optional(),
 	chatgptAccountId: z.string().max(100).optional(),
-	usePersonalAI: z.boolean().optional(),
-	ratings: z.record(z.string().min(1).max(100), z.number().min(0).max(5)).optional()
+	usePersonalAI: z.boolean().optional()
 });
 
 export const appStateSchema = z.object({
@@ -734,15 +735,31 @@ function cloneNormalizedState(state: AppState): AppState {
 		})),
 		shopping: state.shopping.map((item) => ({ ...item })),
 		preferences: {
-			...state.preferences,
+			diet: state.preferences.diet,
+			allergies: state.preferences.allergies,
+			maxTime: state.preferences.maxTime,
+			complexity: state.preferences.complexity,
 			...(state.preferences.cuisines !== undefined
 				? { cuisines: state.preferences.cuisines.slice() }
 				: {}),
+			...(state.preferences.onboardingStatus !== undefined
+				? { onboardingStatus: state.preferences.onboardingStatus }
+				: {}),
+			theme: state.preferences.theme,
+			dark: state.preferences.dark,
+			provider: state.preferences.provider,
+			model: state.preferences.model,
 			...(state.preferences.reasoning !== undefined
 				? { reasoning: { ...state.preferences.reasoning } }
 				: {}),
 			...(state.preferences.ratings !== undefined
 				? { ratings: { ...state.preferences.ratings } }
+				: {}),
+			...(state.preferences.chatgptAccountId !== undefined
+				? { chatgptAccountId: state.preferences.chatgptAccountId }
+				: {}),
+			...(state.preferences.usePersonalAI !== undefined
+				? { usePersonalAI: state.preferences.usePersonalAI }
 				: {})
 		}
 	};

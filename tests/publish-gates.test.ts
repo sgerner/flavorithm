@@ -2021,3 +2021,69 @@ test('verify-github-configs rejects missing files, misplaced packages: write, an
 		rmSync(tempRoot, { recursive: true, force: true });
 	}
 });
+
+test('verifyPublishGates arms request timeouts after synchronous fetch initialization so cold dispatch does not spuriously retry', async () => {
+	const { verifyPublishGates } = await import('../scripts/verify-publish-gates.mjs');
+	let calls = 0;
+	const coldFetchImpl: typeof fetch = (input, init) => {
+		calls += 1;
+		if (calls === 1) {
+			const end = Date.now() + 45;
+			while (Date.now() < end) {
+				// Simulate Node 24's synchronous lazyUndici() cold-start module load before dispatch.
+			}
+		}
+		if (init?.signal?.aborted) {
+			return Promise.reject(init.signal.reason);
+		}
+		const url = String(input);
+		const buildResponse = (): Response => {
+			if (url.includes('/actions/runs')) {
+				return new Response(
+					JSON.stringify({
+						total_count: 2,
+						workflow_runs: [makeRun('CI'), makeRun('Security')]
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (url.includes('/token')) {
+				return new Response(JSON.stringify({ token: testRegistryToken }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' }
+				});
+			}
+			return new Response(JSON.stringify({ errors: [{ code: 'MANIFEST_UNKNOWN' }] }), {
+				status: 404,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		};
+		return new Promise<Response>((resolveResponse, rejectResponse) => {
+			const onAbort = () => rejectResponse(init?.signal?.reason);
+			init?.signal?.addEventListener('abort', onAbort, { once: true });
+			setTimeout(() => {
+				init?.signal?.removeEventListener('abort', onAbort);
+				if (init?.signal?.aborted) {
+					rejectResponse(init.signal.reason);
+					return;
+				}
+				resolveResponse(buildResponse());
+			}, 2);
+		});
+	};
+
+	const result = await verifyPublishGates({
+		env: {
+			GITHUB_TOKEN: testGithubToken,
+			GITHUB_REPOSITORY: defaultRepository,
+			GITHUB_ACTOR: 'sgerner',
+			GITHUB_EVENT_NAME: 'workflow_run',
+			PUBLISH_GATE_REQUEST_TIMEOUT_MS: '25',
+			PUBLISH_GATE_RETRY_BASE_DELAY_MS: '5'
+		},
+		event: buildEvent(),
+		fetchImpl: coldFetchImpl
+	});
+	assert.equal(result.ready, true);
+	assert.equal(calls, 3, 'cold synchronous fetch setup must not consume requestTimeoutMs');
+});
