@@ -8,7 +8,9 @@
 		apiKey = $bindable(''),
 		localAvailable,
 		checking = false,
-		userId
+		userId,
+		managedAuth = false,
+		onsignin
 	}: {
 		provider: VoiceProvider;
 		model: string;
@@ -16,6 +18,8 @@
 		localAvailable: boolean;
 		checking?: boolean;
 		userId?: string;
+		managedAuth?: boolean;
+		onsignin?: () => void;
 	} = $props();
 	let selected = $derived(voiceProviders.find((item) => item.id === provider)!);
 	let showLocalMissing = $derived(provider === 'local' && !localAvailable);
@@ -52,8 +56,13 @@
 	{/snippet}
 </FormField>
 {#if !userId}<p class="field-help" id="voice-signin-help">
-		Sign in to configure voice transcription. Browser dictation remains available.
-	</p>{/if}
+		{managedAuth
+			? 'Sign in through your organization to configure voice transcription. Browser dictation remains available.'
+			: 'Sign in to configure voice transcription. Browser dictation remains available.'}
+	</p>
+	{#if !managedAuth}<button type="button" class="secondary" onclick={onsignin}
+			>Sign in to connect</button
+		>{/if}{/if}
 <p
 	id={provider === 'auto'
 		? 'voice-auto-help'
@@ -118,6 +127,9 @@
 	</div>{/if}
 
 <style>
+	#voice-settings-heading {
+		scroll-margin-top: 16px;
+	}
 	a {
 		display: inline-flex;
 		align-items: center;

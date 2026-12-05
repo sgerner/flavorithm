@@ -284,13 +284,20 @@
 	} from '#lib/status.ts';
 	import {
 		appendDictatedText,
+		captureVoiceContinuation,
+		formatVoiceSessionIdentity,
 		isVoiceDialog,
 		isVoiceTargetActive,
 		parseQuickShoppingItems,
+		planRetainedVoiceTrigger,
 		planVoiceRetry,
 		planVoiceStart,
+		resolveClosedDialog,
+		resolveClosedVoiceContinuation,
+		resolveVoicePostAuth,
 		VoiceCapture,
 		type ResumeDialog,
+		type VoiceContinuation,
 		type VoiceRetryPlan,
 		type VoiceStartPlan,
 		type VoiceState,
@@ -739,6 +746,12 @@
 		'Middle Eastern',
 		'American'
 	];
+	let onboardingFromSettings = $state(false);
+	$effect(() => {
+		if (modal !== 'onboarding' && onboardingFromSettings) {
+			onboardingFromSettings = false;
+		}
+	});
 	function openModal(nextModal: string, trigger: HTMLElement | null = activeFocusedElement()) {
 		if (nextModal && !modal) modalReturnFocus = trigger;
 		else if (!nextModal) modalReturnFocus = null;
@@ -775,6 +788,12 @@
 	function openOnboarding(eventOrTrigger?: Event | HTMLElement | null) {
 		const trigger =
 			eventOrTrigger && 'focus' in eventOrTrigger ? eventOrTrigger : activeFocusedElement();
+		const fromSettings = modal === 'settings';
+		onboardingFromSettings = fromSettings;
+		if (!fromSettings && modal !== 'auth' && modal !== 'recover') {
+			resumeDialog = '';
+			pendingVoiceContinuation = null;
+		}
 		quizTime = normalizeCookingTimeOption(kitchen.preferences.maxTime);
 		quizComplexity = normalizeComplexityOption(kitchen.preferences.complexity);
 		quizCuisines = [...(kitchen.preferences.cuisines ?? [])];
@@ -890,10 +909,12 @@
 	}
 	function clearManagedIdentity() {
 		cancelAllAIWorkflows();
-		clearVoiceSession();
+		resetVoiceAccountState();
 		pantryInput = '';
 		importSession = emptyImportSession();
+		shoppingText = '';
 		resumeDialog = '';
+		pendingVoiceContinuation = null;
 		clearOnlineSearchState();
 		clearPendingAIState();
 		clearAIConnectionState();
@@ -989,8 +1010,15 @@
 	let voiceStarting = $state(false);
 	let voiceRetained = $state(false);
 	let voiceError = $state('');
+	let activeVoiceProvider = $state<Exclude<VoiceProvider, 'auto'> | ''>('');
 	let voiceBusy = $derived(voiceStarting || voiceState !== 'idle');
+	let voiceBlocking = $derived(
+		voiceStarting ||
+			voiceState === 'transcribing' ||
+			(voiceState === 'recording' && activeVoiceProvider !== 'browser')
+	);
 	let voiceTarget = $state<VoiceTarget | ''>('');
+	let confirmingVoiceReplaceTarget = $state<VoiceTarget | ''>('');
 	let shoppingVoiceInput = $state(false);
 	let shoppingMicButton = $state<HTMLButtonElement>();
 	let pantryVoiceButton = $state<HTMLButtonElement>();
@@ -998,9 +1026,18 @@
 	let voiceStopButton = $state<HTMLButtonElement>();
 	let voiceCancelButton = $state<HTMLButtonElement>();
 	let voiceRetryButton = $state<HTMLButtonElement>();
+	let voiceKeepRecordingButton = $state<HTMLButtonElement>();
 	let voiceReturnFocus: HTMLElement | null = null;
+	type VoiceSessionBinding = {
+		ownerId: string;
+		householdId: string;
+		sessionIdentity: string;
+		importSession: ImportSession | null;
+	};
 	let voiceCapture: VoiceCapture | undefined;
-	let activeVoiceImportSession: ImportSession | undefined;
+	let voiceBinding: VoiceSessionBinding | null = null;
+	let activeVoiceAccountId = '';
+	let activeVoiceHouseholdId = '';
 	let voiceOwner = $derived(user?.id ?? '');
 	let probedVoiceOwner = $state('');
 	let shouldProbeLocalVoice = $derived(
@@ -1008,36 +1045,170 @@
 			probedVoiceOwner !== voiceOwner &&
 			(voiceProvider === 'auto' || voiceProvider === 'local' || modal === 'settings')
 	);
-	$effect(() => {
-		const owner = voiceOwner;
-		if (typeof window === 'undefined') return;
-		untrack(() => {
+	function hasRetainedVoiceForSession(
+		candidateUser: Pick<User, 'id' | 'householdId'> | null | undefined
+	): boolean {
+		if (!candidateUser?.id) return false;
+		return Boolean(
+			(voiceRetained || voiceCapture?.hasRetainedAudio) &&
+			voiceBinding?.ownerId === candidateUser.id &&
+			voiceBinding.sessionIdentity === formatVoiceSessionIdentity(candidateUser)
+		);
+	}
+	function hasGuestRetainedVoice(): boolean {
+		return Boolean(
+			(voiceRetained || voiceCapture?.hasRetainedAudio) &&
+			voiceBinding &&
+			!voiceBinding.ownerId &&
+			!activeVoiceAccountId
+		);
+	}
+	function loadSavedVoicePreferences(owner: string) {
+		voiceProvider = 'auto';
+		voiceModel = '';
+		const store = safeBrowserStorage('localStorage');
+		if (!owner || !store) return;
+		try {
+			const saved = JSON.parse(store.getItem(`flavorithm-voice:${owner}`) || '{}');
+			const spec = voiceProviders.find((item) => item.id === saved.provider);
+			if (spec) {
+				voiceProvider = spec.id;
+				voiceModel =
+					'models' in spec
+						? (spec.models as readonly string[]).includes(saved.model)
+							? saved.model
+							: spec.models[0]
+						: '';
+			}
+		} catch {}
+	}
+	function resetVoiceAccountState(restoreFocus = true) {
+		clearVoiceSession(restoreFocus);
+		activeVoiceAccountId = '';
+		activeVoiceHouseholdId = '';
+		shoppingVoiceInput = false;
+		voiceApiKey = '';
+		voiceProvider = 'auto';
+		voiceModel = '';
+		localVoiceAvailable = false;
+		probedVoiceOwner = '';
+	}
+	function syncVoiceUser(nextUser: User | null): {
+		preservedRetained: boolean;
+		switchedAccount: boolean;
+		switchedHousehold: boolean;
+	} {
+		const nextId = nextUser?.id ?? '';
+		const nextHouseholdId = nextUser?.householdId ?? '';
+		const nextSessionIdentity = formatVoiceSessionIdentity(nextUser);
+		const hasRetained = Boolean(voiceRetained || voiceCapture?.hasRetainedAudio);
+		if (!nextId) {
+			localVoiceAvailable = false;
+			probedVoiceOwner = '';
+			if (hasRetained && voiceBinding?.ownerId && !managedAuth) {
+				activeVoiceAccountId = voiceBinding.ownerId;
+				activeVoiceHouseholdId = voiceBinding.householdId;
+				return { preservedRetained: true, switchedAccount: false, switchedHousehold: false };
+			}
+			if (activeVoiceAccountId) {
+				clearVoiceSession(false);
+				shoppingVoiceInput = false;
+				voiceApiKey = '';
+				voiceProvider = 'auto';
+				voiceModel = '';
+				activeVoiceAccountId = '';
+				activeVoiceHouseholdId = '';
+			}
+			return { preservedRetained: false, switchedAccount: false, switchedHousehold: false };
+		}
+
+		const foreignRetained = Boolean(voiceBinding?.ownerId && voiceBinding.ownerId !== nextId);
+		const switchedAccount = Boolean(
+			(activeVoiceAccountId && activeVoiceAccountId !== nextId) || foreignRetained
+		);
+		if (switchedAccount) {
 			clearVoiceSession(false);
 			shoppingVoiceInput = false;
 			voiceApiKey = '';
-			voiceProvider = 'auto';
-			voiceModel = '';
 			localVoiceAvailable = false;
 			localVoiceChecking = false;
 			probedVoiceOwner = '';
-		});
-		if (owner) {
-			try {
-				const saved = JSON.parse(localStorage.getItem(`flavorithm-voice:${owner}`) || '{}');
-				const spec = voiceProviders.find((item) => item.id === saved.provider);
-				if (spec) {
-					voiceProvider = spec.id;
-					voiceModel =
-						'models' in spec
-							? (spec.models as readonly string[]).includes(saved.model)
-								? saved.model
-								: spec.models[0]
-							: '';
-				}
-			} catch {}
+			activeVoiceAccountId = nextId;
+			activeVoiceHouseholdId = nextHouseholdId;
+			loadSavedVoicePreferences(nextId);
+			return { preservedRetained: false, switchedAccount: true, switchedHousehold: false };
 		}
-		return () => untrack(() => clearVoiceSession(false));
+
+		const foreignHouseholdRetained = Boolean(
+			voiceBinding?.ownerId === nextId && voiceBinding.sessionIdentity !== nextSessionIdentity
+		);
+		const switchedHousehold = Boolean(
+			(activeVoiceAccountId === nextId &&
+				activeVoiceHouseholdId &&
+				activeVoiceHouseholdId !== nextHouseholdId) ||
+			foreignHouseholdRetained
+		);
+		if (switchedHousehold) {
+			clearVoiceSession(false);
+			shoppingVoiceInput = false;
+			activeVoiceAccountId = nextId;
+			activeVoiceHouseholdId = nextHouseholdId;
+			return { preservedRetained: false, switchedAccount: false, switchedHousehold: true };
+		}
+
+		if (hasRetainedVoiceForSession(nextUser)) {
+			activeVoiceAccountId = nextId;
+			activeVoiceHouseholdId = nextHouseholdId;
+			return { preservedRetained: true, switchedAccount: false, switchedHousehold: false };
+		}
+
+		if (hasGuestRetainedVoice() && voiceBinding) {
+			voiceBinding = {
+				...voiceBinding,
+				ownerId: nextId,
+				householdId: nextHouseholdId,
+				sessionIdentity: nextSessionIdentity
+			};
+			localVoiceAvailable = false;
+			probedVoiceOwner = '';
+			activeVoiceAccountId = nextId;
+			activeVoiceHouseholdId = nextHouseholdId;
+			if (!voiceApiKey && voiceProvider === 'auto' && !voiceModel) {
+				loadSavedVoicePreferences(nextId);
+			}
+			return { preservedRetained: true, switchedAccount: false, switchedHousehold: false };
+		}
+
+		if (activeVoiceAccountId !== nextId) {
+			if (
+				(voiceBusy || Boolean(voiceError)) &&
+				(!voiceBinding?.ownerId || voiceBinding.sessionIdentity !== nextSessionIdentity)
+			) {
+				clearVoiceSession(false);
+			}
+			localVoiceAvailable = false;
+			probedVoiceOwner = '';
+			activeVoiceAccountId = nextId;
+			activeVoiceHouseholdId = nextHouseholdId;
+			loadSavedVoicePreferences(nextId);
+			return { preservedRetained: false, switchedAccount: false, switchedHousehold: false };
+		}
+
+		activeVoiceHouseholdId = nextHouseholdId;
+		return {
+			preservedRetained: hasRetained,
+			switchedAccount: false,
+			switchedHousehold: false
+		};
+	}
+	$effect(() => {
+		const currentUser = user;
+		if (typeof window === 'undefined') return;
+		untrack(() => {
+			syncVoiceUser(currentUser);
+		});
 	});
+	$effect(() => () => untrack(() => clearVoiceSession(false)));
 	$effect(() => {
 		const owner = voiceOwner;
 		if (!shouldProbeLocalVoice || typeof window === 'undefined') return;
@@ -1194,6 +1365,7 @@
 	let prompt = $state('');
 	let importSession = $state<ImportSession>(emptyImportSession());
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
+	let pendingVoiceContinuation = $state<VoiceContinuation | null>(null);
 	let stagedScanFile = $state<File | null>(null);
 	let scanPickerOwner: string | undefined;
 	let stagedScanPreview = $state('');
@@ -1480,13 +1652,41 @@
 			) ||
 			Boolean(modeChanged && managedAuth && nextUser);
 		if (modeChanged && managedAuth) clearManagedIdentity();
+		const preserveVoiceRecovery =
+			changedIdentity &&
+			!(modeChanged && managedAuth) &&
+			!managedAuth &&
+			((previousUser !== null && nextUser === null && hasRetainedVoiceForSession(previousUser)) ||
+				(previousUser === null &&
+					nextUser !== null &&
+					(hasRetainedVoiceForSession(nextUser) || hasGuestRetainedVoice())));
+		const sameAccountHouseholdSwitch = Boolean(
+			nextUser &&
+			!(modeChanged && managedAuth) &&
+			((previousUser &&
+				previousUser.id === nextUser.id &&
+				previousUser.householdId !== nextUser.householdId) ||
+				(!previousUser &&
+					activeVoiceAccountId === nextUser.id &&
+					activeVoiceHouseholdId &&
+					activeVoiceHouseholdId !== nextUser.householdId))
+		);
 		if (changedIdentity) {
 			cancelAllAIWorkflows();
 			kitchenSync?.clearContext();
-			clearVoiceSession();
-			pantryInput = '';
-			importSession = emptyImportSession();
-			resumeDialog = '';
+			if (!preserveVoiceRecovery) {
+				if (sameAccountHouseholdSwitch) {
+					clearVoiceSession(false);
+					shoppingVoiceInput = false;
+				} else {
+					resetVoiceAccountState(false);
+				}
+				pantryInput = '';
+				importSession = emptyImportSession();
+				shoppingText = '';
+				resumeDialog = '';
+				pendingVoiceContinuation = null;
+			}
 			clearOnlineSearchState();
 			clearPendingAIState();
 			clearAIConnectionState();
@@ -1496,6 +1696,7 @@
 			if (nextUser) kitchen = createNewUserState();
 		}
 		user = nextUser;
+		syncVoiceUser(nextUser);
 		if (changedIdentity) syncStatusOwner(true);
 		if (managedAuth && !user) {
 			clearManagedIdentity();
@@ -2124,21 +2325,42 @@
 	}
 	let statusOwner = $derived(`${user?.id ?? 'guest'}:${user?.householdId ?? ''}`);
 	let lastPantryOwner = '';
+	let preservedPantryOwner = '';
 	function syncStatusOwner(resetState = false) {
 		if (resetState) statusStore.reset();
 		statusStore.setOwner(statusOwner);
 	}
 	$effect.pre(() => {
-		statusStore.setOwner(statusOwner);
-		if (lastPantryOwner && lastPantryOwner !== statusOwner) {
-			if (lastPantryOwner !== 'guest:') {
-				if (scanBusy) cancelScan(true);
-				pantryInput = '';
-				if (modal === 'pantry') modal = '';
-			}
-			scanReviewOwner = '';
+		const nextOwner = statusOwner;
+		statusStore.setOwner(nextOwner);
+		if (lastPantryOwner && lastPantryOwner !== nextOwner) {
+			untrack(() => {
+				const effectivePreviousOwner =
+					lastPantryOwner === 'guest:' && preservedPantryOwner
+						? preservedPantryOwner
+						: lastPantryOwner;
+				if (effectivePreviousOwner !== 'guest:') {
+					const preservingExpiredVoicePantry =
+						nextOwner === 'guest:' &&
+						!managedAuth &&
+						Boolean(voiceRetained || voiceCapture?.hasRetainedAudio) &&
+						voiceBinding?.sessionIdentity === effectivePreviousOwner;
+					if (preservingExpiredVoicePantry) {
+						if (scanBusy) cancelScan(true);
+						preservedPantryOwner = effectivePreviousOwner;
+					} else if (effectivePreviousOwner !== nextOwner) {
+						if (scanBusy) cancelScan(true);
+						pantryInput = '';
+						if (modal === 'pantry') modal = '';
+						preservedPantryOwner = '';
+					} else {
+						preservedPantryOwner = '';
+					}
+				}
+				scanReviewOwner = '';
+			});
 		}
-		lastPantryOwner = statusOwner;
+		lastPantryOwner = nextOwner;
 	});
 	function notify(
 		message: string,
@@ -2952,7 +3174,7 @@
 	}
 	async function addIngredients(event?: SubmitEvent) {
 		event?.preventDefault();
-		if (scanBusy || voiceBusy || busy) return;
+		if (scanBusy || voiceBlocking || busy || (voiceBusy && !pantryInput.trim())) return;
 		const boundedInput = pantryInput.slice(0, 20_000);
 		const { items: parsed, rejectedCount: rejectedInput } = parseIngredientBatch(boundedInput);
 		if (!parsed.length) {
@@ -2961,6 +3183,7 @@
 			focusFirstInvalid(dialogFormEl);
 			return;
 		}
+		stopActiveDictation();
 		formSubmitted = false;
 		commitInlineEdits();
 		const { accepted, skippedCapacity } = gatePantryIntake(kitchen.pantry, parsed, {
@@ -2990,6 +3213,7 @@
 		pruneEditingShoppingState();
 		const appliedPantry = JSON.stringify(kitchen.pantry);
 		const appliedShopping = JSON.stringify(kitchen.shopping);
+		if (voiceTarget === 'pantry') clearVoiceSession(false);
 		pantryInput = '';
 		stagedScanFile = null;
 		scanReviewOwner = '';
@@ -3057,7 +3281,15 @@
 					if (previousOwner !== nextOwner && pendingAIContinuation?.kind !== 'scan' && scanBusy) {
 						cancelScan(true);
 					}
-					if (
+					const voiceTransition = syncVoiceUser(nextUser);
+					if (voiceTransition.switchedAccount || voiceTransition.switchedHousehold) {
+						scanReviewOwner = '';
+						pantryInput = '';
+						importSession = emptyImportSession();
+						shoppingText = '';
+						resumeDialog = '';
+						pendingVoiceContinuation = null;
+					} else if (
 						(scanReviewOwner && scanReviewOwner !== nextOwner) ||
 						(previousUser && previousOwner !== nextOwner)
 					) {
@@ -3108,10 +3340,19 @@
 				void loadModelCatalog();
 			}
 			const nextStep = resolvePostSetupAction(pendingAIContinuation, isAIReady());
+			const voiceNextStep = resolveVoicePostAuth(pendingVoiceContinuation);
 			if (nextStep === 'settings') {
 				await openSettings(true);
 			} else if (nextStep === 'resume') {
 				restoreAIContinuation();
+			} else if (voiceNextStep.action === 'settings') {
+				pendingVoiceContinuation = voiceNextStep.continuation;
+				resumeDialog = '';
+				await openSettings('voice');
+			} else if (voiceNextStep.action === 'surface') {
+				pendingVoiceContinuation = voiceNextStep.continuation;
+				resumeDialog = '';
+				restoreVoiceSurface(voiceNextStep.surface);
 			} else if (resumeDialog) {
 				const target = resumeDialog;
 				resumeDialog = '';
@@ -3156,10 +3397,12 @@
 		members = [];
 		householdInvites = [];
 		canManageHousehold = false;
-		clearVoiceSession();
+		resetVoiceAccountState();
 		pantryInput = '';
 		importSession = emptyImportSession();
+		shoppingText = '';
 		resumeDialog = '';
+		pendingVoiceContinuation = null;
 		clearOnlineSearchState();
 		clearPendingAIState();
 		resetPantryFilters();
@@ -3460,9 +3703,10 @@
 	) {
 		mobileNav = false;
 		if (modal === 'import') autoStartImport = false;
-		if (!focusTarget && !isVoiceDialog(modal) && modal !== 'settings') {
+		if (!focusTarget && !isVoiceDialog(modal) && modal !== 'settings' && modal !== 'onboarding') {
 			resumeDialog = '';
 			pendingAIContinuation = null;
+			pendingVoiceContinuation = null;
 		}
 		openModal('settings', trigger);
 		error = '';
@@ -3486,7 +3730,11 @@
 				? async () => {
 						if (modal !== 'settings') return;
 						await tick();
-						document.getElementById(headingId)?.focus();
+						await Promise.resolve();
+						if (modal !== 'settings') return;
+						const heading = document.getElementById(headingId);
+						heading?.scrollIntoView?.({ block: 'start', behavior: 'instant' });
+						heading?.focus({ preventScroll: true });
 					}
 				: undefined,
 			onAuthError: (e) => {
@@ -3794,6 +4042,7 @@
 	function recordAIContinuation(continuation: PendingAIContinuation) {
 		if (modal === 'auth' || modal === 'settings') {
 			resumeDialog = '';
+			pendingVoiceContinuation = null;
 			pendingAIContinuation = continuation;
 			return true;
 		}
@@ -3920,10 +4169,26 @@
 		}
 	}
 	function completePostSetupSurface() {
-		const next = resolvePostSetupAction(pendingAIContinuation, isAIReady());
-		if (next === 'settings') void openSettings(true);
-		else if (next === 'resume') restoreAIContinuation();
-		else openModal('');
+		const returnToSettings = onboardingFromSettings;
+		onboardingFromSettings = false;
+		const next = resolvePostSetupAction(pendingAIContinuation, isAIReady(), returnToSettings);
+		if (next === 'settings') {
+			void openSettings(returnToSettings ? false : true);
+		} else if (next === 'resume') {
+			restoreAIContinuation();
+		} else {
+			const voiceClosed = resolveClosedVoiceContinuation(modal, pendingVoiceContinuation);
+			pendingVoiceContinuation = voiceClosed.continuation;
+			if (voiceClosed.handled) {
+				resumeDialog = '';
+				openModal(voiceClosed.modal);
+				if (voiceClosed.navigateShopping && page !== 'shopping') navigate('shopping');
+			} else {
+				const closed = resolveClosedDialog(modal, resumeDialog);
+				resumeDialog = closed.resumeDialog;
+				openModal(closed.modal);
+			}
+		}
 	}
 	async function needAI() {
 		const trigger = activeFocusedElement();
@@ -4031,17 +4296,26 @@
 	);
 	$effect(() => {
 		if (!voiceTarget) return;
-		if (
-			voiceBusy &&
-			!isVoiceTargetActive(voiceTarget, {
-				modal,
-				page,
-				overlay: voiceOverlay,
-				reviewingDraft: isReviewingImportDraft(importSession)
-			})
-		) {
-			clearVoiceSession();
-		} else if (voiceTarget === 'shopping' && page !== 'shopping') {
+		const targetActive = isVoiceTargetActive(voiceTarget, {
+			modal,
+			page,
+			overlay: voiceOverlay,
+			reviewingDraft: isReviewingImportDraft(importSession)
+		});
+		if (voiceRetained) {
+			if (!targetActive) {
+				confirmingVoiceReplaceTarget = '';
+				if (voiceBusy) {
+					voiceCapture?.abortUpload();
+					voiceStarting = false;
+					voiceState = 'idle';
+					activeVoiceProvider = '';
+					voiceRetained = true;
+				}
+			}
+			return;
+		}
+		if (!targetActive) {
 			clearVoiceSession();
 		}
 	});
@@ -4438,7 +4712,8 @@
 		}
 	}
 	function openPantryPhotoScan() {
-		if (scanBusy || busy || voiceBusy || !imageInput) return;
+		if (scanBusy || busy || voiceBlocking || !imageInput) return;
+		stopActiveDictation();
 		scanPickerOwner = statusOwner;
 		imageInput.click();
 	}
@@ -4450,7 +4725,8 @@
 		const startedOwner = scanPickerOwner;
 		scanPickerOwner = undefined;
 		if (startedOwner !== undefined && startedOwner !== statusOwner) return;
-		if (!file || scanBusy || busy || voiceBusy) return;
+		if (!file || scanBusy || busy || voiceBlocking) return;
+		stopActiveDictation();
 		if (!isSupportedScanPhotoType(file.type)) {
 			notify('Choose a JPG, PNG, or WebP photo.');
 			return;
@@ -4463,7 +4739,8 @@
 		openModal('pantry');
 	}
 	async function scanPantryPhoto(file: File, fromContinuation = false) {
-		if (scanBusy || busy || voiceBusy) return;
+		if (scanBusy || busy || voiceBlocking) return;
+		stopActiveDictation();
 		const startedInPantryModal = modal === 'pantry';
 		const owner = statusOwner;
 		stagedScanFile = file;
@@ -4482,7 +4759,7 @@
 		if (owner !== statusOwner) return;
 		if (!usingHostAI) {
 			await ensureModelCatalog();
-			if (scanBusy || busy || voiceBusy || owner !== statusOwner) return;
+			if (scanBusy || busy || voiceBlocking || owner !== statusOwner) return;
 			if (!usingHostAI && connectionModel.selectedModel?.vision === false) {
 				await openSettings(true);
 				recordAIContinuation({
@@ -4640,6 +4917,7 @@
 			if (
 				voiceBusy ||
 				voiceRetained ||
+				Boolean(voiceError) ||
 				!isVoiceTargetActive(endedTarget, {
 					modal,
 					page,
@@ -4670,6 +4948,22 @@
 			}
 		});
 	}
+	function stopActiveDictation() {
+		if (!voiceBusy || voiceBlocking) return;
+		const current = voiceCapture;
+		voiceCapture = undefined;
+		voiceBinding = null;
+		voiceStarting = false;
+		voiceState = 'idle';
+		voiceTarget = '';
+		confirmingVoiceReplaceTarget = '';
+		voiceReturnFocus = null;
+		activeVoiceProvider = '';
+		current?.stop();
+	}
+	function stopFinalizingDictation() {
+		if (voiceCapture?.isStopping) stopActiveDictation();
+	}
 	function clearVoiceSession(restoreFocus = true) {
 		const { endedTarget, restoreEl, shouldRestore } = untrack(() => {
 			const target = voiceTarget;
@@ -4682,28 +4976,117 @@
 		});
 		const current = voiceCapture;
 		voiceCapture = undefined;
+		voiceBinding = null;
 		current?.cancel();
 		voiceStarting = false;
 		voiceState = 'idle';
 		voiceRetained = false;
 		voiceError = '';
 		voiceTarget = '';
+		confirmingVoiceReplaceTarget = '';
 		voiceReturnFocus = null;
-		activeVoiceImportSession = undefined;
+		activeVoiceProvider = '';
 		if (shouldRestore) {
 			scheduleVoiceIdleFocus(endedTarget, restoreEl);
 		}
 	}
-	function openVoiceSettings() {
+	function clearImportVoiceAudio(restoreFocus = false) {
+		if (voiceTarget !== 'import') return;
+		voiceCapture?.discard();
+		clearVoiceSession(restoreFocus);
+	}
+	function restoreVoiceSurface(surface: VoiceTarget | '') {
+		if (surface === 'pantry') {
+			mobileNav = false;
+			error = '';
+			openModal('pantry');
+		} else if (surface === 'import') {
+			openImport();
+		} else if (surface === 'shopping') {
+			mobileNav = false;
+			error = '';
+			openModal('');
+			if (page !== 'shopping') navigate('shopping');
+		} else {
+			openModal('');
+		}
+	}
+	function recordVoiceContinuation(reopenSettings: boolean, fallbackTarget: VoiceTarget | '' = '') {
 		pendingAIContinuation = null;
-		if (isVoiceDialog(modal)) resumeDialog = modal;
-		else if (isVoiceDialog(voiceTarget)) resumeDialog = voiceTarget;
-		else resumeDialog = '';
-		void openSettings('voice');
+		const fallbackSurface = fallbackTarget || (isVoiceDialog(resumeDialog) ? resumeDialog : '');
+		pendingVoiceContinuation = captureVoiceContinuation({
+			modal,
+			page,
+			voiceTarget: voiceTarget || fallbackSurface,
+			existing: pendingVoiceContinuation,
+			reopenSettings
+		});
+		resumeDialog = isVoiceDialog(pendingVoiceContinuation.surface)
+			? pendingVoiceContinuation.surface
+			: '';
+	}
+	function needsVoiceSettingsAfterAuth(): boolean {
+		return (voiceProvider === 'groq' || voiceProvider === 'deepgram') && !voiceApiKey.trim();
+	}
+	function openVoiceSettings() {
+		confirmingVoiceReplaceTarget = '';
+		if (voiceTarget === 'import' && importSession.reviewingDraft) {
+			importSession.reviewingDraft = false;
+		}
+		recordVoiceContinuation(false);
+		if (!voiceRetained && voiceError) {
+			clearVoiceSession(false);
+		}
+		return openSettings('voice');
+	}
+	function openVoiceSignIn() {
+		confirmingVoiceReplaceTarget = '';
+		if (voiceTarget === 'import' && importSession.reviewingDraft) {
+			importSession.reviewingDraft = false;
+		}
+		const reopenSettings =
+			modal === 'settings' || !voiceRetained ? true : needsVoiceSettingsAfterAuth();
+		recordVoiceContinuation(reopenSettings);
+		if (!voiceRetained && voiceError) {
+			clearVoiceSession(false);
+		}
+		openAuthentication();
 	}
 	function discardVoiceRecording() {
+		confirmingVoiceReplaceTarget = '';
 		voiceCapture?.discard();
 		clearVoiceSession();
+	}
+	function cancelVoiceReplace() {
+		confirmingVoiceReplaceTarget = '';
+		void tick().then(() => {
+			voiceRetryButton?.focus({ preventScroll: true });
+		});
+	}
+	function confirmVoiceReplace() {
+		const nextTarget = confirmingVoiceReplaceTarget || voiceTarget;
+		confirmingVoiceReplaceTarget = '';
+		if (nextTarget) return startDictation(nextTarget, true);
+	}
+	function reopenRetainedVoiceSurface() {
+		if (!voiceTarget) return;
+		confirmingVoiceReplaceTarget = '';
+		if (voiceTarget === 'import') {
+			importSession.reviewingDraft = false;
+			if (modal !== 'import') openImport();
+		} else if (voiceTarget === 'pantry') {
+			mobileNav = false;
+			error = '';
+			openModal('pantry');
+		} else if (voiceTarget === 'shopping') {
+			mobileNav = false;
+			error = '';
+			openModal('');
+			if (page !== 'shopping') navigate('shopping');
+		}
+		void tick().then(() => {
+			voiceRetryButton?.focus({ preventScroll: true });
+		});
 	}
 	function voicePlanInput() {
 		return {
@@ -4715,10 +5098,18 @@
 		};
 	}
 	function redirectVoicePlan(
-		plan: VoiceStartPlan | VoiceRetryPlan
+		plan: VoiceStartPlan | VoiceRetryPlan,
+		fallbackTarget: VoiceTarget,
+		options?: { exitCurrentImportReview?: boolean }
 	): plan is Extract<VoiceStartPlan | VoiceRetryPlan, { action: 'auth' | 'settings' }> {
 		if (plan.action !== 'auth' && plan.action !== 'settings') return false;
-		pendingAIContinuation = null;
+		if (options?.exitCurrentImportReview && importSession.reviewingDraft) {
+			importSession.reviewingDraft = false;
+		}
+		recordVoiceContinuation(
+			plan.action === 'auth' ? needsVoiceSettingsAfterAuth() : false,
+			fallbackTarget
+		);
 		resumeDialog = plan.resumeDialog;
 		if (plan.action === 'auth') openAuthentication();
 		else void openSettings('voice');
@@ -4726,21 +5117,47 @@
 		return true;
 	}
 	async function retryVoiceTranscription() {
-		if (scanBusy || voiceBusy || !voiceCapture?.hasRetainedAudio || !voiceTarget) return;
+		if (scanBusy || voiceBusy || !voiceCapture?.hasRetainedAudio || !voiceTarget || !voiceBinding)
+			return;
+		if (voiceBinding.ownerId && user) {
+			if (user.id !== voiceBinding.ownerId) {
+				resetVoiceAccountState(false);
+				syncVoiceUser(user);
+				return;
+			}
+			if (formatVoiceSessionIdentity(user) !== voiceBinding.sessionIdentity) {
+				clearVoiceSession(false);
+				shoppingVoiceInput = false;
+				syncVoiceUser(user);
+				return;
+			}
+		}
+		if (
+			voiceTarget === 'import' &&
+			(!voiceBinding.importSession || importSession !== voiceBinding.importSession)
+		) {
+			clearImportVoiceAudio(false);
+			return;
+		}
+		confirmingVoiceReplaceTarget = '';
 		const plan = planVoiceRetry({
 			...voicePlanInput(),
 			voiceTarget
 		});
-		if (redirectVoicePlan(plan)) return;
+		if (redirectVoicePlan(plan, voiceTarget)) return;
 		if (plan.action === 'error') {
 			voiceError = plan.message;
 			notify(plan.message);
 			return;
 		}
 		voiceError = '';
+		activeVoiceProvider = plan.provider;
 		if (voiceTarget === 'import') {
 			importSession.reviewingDraft = false;
-			activeVoiceImportSession = importSession;
+			voiceBinding = {
+				...voiceBinding,
+				importSession
+			};
 		}
 		await voiceCapture.retry({
 			provider: plan.provider,
@@ -4749,30 +5166,57 @@
 		});
 	}
 	function dictate() {
-		if (scanBusy || voiceBusy) return;
+		if (scanBusy || busy || voiceBusy) return;
 		void startDictation('pantry');
 	}
 	function dictateRecipe() {
-		if (scanBusy || voiceBusy) return;
+		if (scanBusy || busy || voiceBusy) return;
 		void startDictation('import');
 	}
 	function dictateShopping() {
 		if (scanBusy || voiceBusy) return;
 		void startDictation('shopping');
 	}
-	async function startDictation(target: VoiceTarget) {
+	async function startDictation(target: VoiceTarget, confirmedReplace = false) {
 		if (scanBusy || voiceBusy) return;
+		const retainedTrigger = planRetainedVoiceTrigger({
+			hasRetainedAudio: Boolean(voiceRetained || voiceCapture?.hasRetainedAudio),
+			retainedTarget: voiceTarget,
+			target,
+			confirmedReplace,
+			modal,
+			page,
+			overlay: voiceOverlay,
+			reviewingDraft: isReviewingImportDraft(importSession)
+		});
+		if (retainedTrigger === 'reopen') {
+			reopenRetainedVoiceSurface();
+			return;
+		}
+		if (retainedTrigger === 'confirm-replace') {
+			confirmingVoiceReplaceTarget = target;
+			void tick().then(() => {
+				voiceKeepRecordingButton?.focus({ preventScroll: true });
+			});
+			return;
+		}
 		const plan = planVoiceStart({
 			...voicePlanInput(),
 			target
 		});
-		if (redirectVoicePlan(plan)) return;
+		if (
+			redirectVoicePlan(plan, target, {
+				exitCurrentImportReview: target === 'import' && modal === 'import'
+			})
+		)
+			return;
 		const activeEl =
 			typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
 				? document.activeElement
 				: null;
 		clearVoiceSession(false);
 		resumeDialog = '';
+		pendingVoiceContinuation = null;
 		voiceReturnFocus = target === 'shopping' ? (shoppingMicButton ?? activeEl) : activeEl;
 		if (target === 'import') {
 			importSession.reviewingDraft = false;
@@ -4789,14 +5233,20 @@
 		}
 		voiceStarting = true;
 		voiceTarget = target;
-		activeVoiceImportSession = importSession;
-		const owner = user?.id;
+		activeVoiceProvider = plan.provider;
+		voiceBinding = {
+			ownerId: user?.id ?? '',
+			householdId: user?.householdId ?? '',
+			sessionIdentity: formatVoiceSessionIdentity(user),
+			importSession: target === 'import' ? importSession : null
+		};
 		const capture = new VoiceCapture({
 			state: (value) => {
 				if (voiceCapture !== capture) return;
 				const focusInVoiceUi = isFocusManagedByVoice();
 				voiceState = value;
 				if (value === 'recording') {
+					voiceStarting = false;
 					if (focusInVoiceUi) {
 						void tick().then(() => {
 							if (voiceCapture === capture && voiceState === 'recording') {
@@ -4805,6 +5255,7 @@
 						});
 					}
 				} else if (value === 'transcribing') {
+					voiceStarting = false;
 					if (focusInVoiceUi) {
 						void tick().then(() => {
 							if (voiceCapture === capture && voiceState === 'transcribing') {
@@ -4814,10 +5265,21 @@
 					}
 				} else if (value === 'idle') {
 					voiceStarting = false;
+					activeVoiceProvider = '';
 					if (capture.hasRetainedAudio) {
 						if (focusInVoiceUi) {
 							void tick().then(() => {
 								if (voiceCapture === capture && voiceRetained) {
+									voiceRetryButton?.focus();
+								}
+							});
+						}
+					} else if (Boolean(voiceError)) {
+						voiceCapture = undefined;
+						voiceBinding = null;
+						if (focusInVoiceUi) {
+							void tick().then(() => {
+								if (Boolean(voiceError) && !voiceBusy && !voiceRetained) {
 									voiceRetryButton?.focus();
 								}
 							});
@@ -4828,6 +5290,8 @@
 							endedTarget === 'shopping'
 								? (shoppingMicButton ?? voiceReturnFocus)
 								: voiceReturnFocus;
+						voiceCapture = undefined;
+						voiceBinding = null;
 						voiceTarget = '';
 						voiceReturnFocus = null;
 						if (focusInVoiceUi) {
@@ -4837,11 +5301,22 @@
 				}
 			},
 			retained: (value) => {
-				if (voiceCapture === capture) voiceRetained = value;
+				if (voiceCapture === capture) {
+					voiceRetained = value;
+					if (value && voiceBinding && !voiceBinding.ownerId && user?.id) {
+						voiceBinding = {
+							...voiceBinding,
+							ownerId: user.id,
+							householdId: user.householdId ?? '',
+							sessionIdentity: formatVoiceSessionIdentity(user)
+						};
+					}
+				}
 			},
 			text: (text) => {
 				if (
 					voiceCapture !== capture ||
+					!voiceBinding ||
 					voiceTarget !== target ||
 					!isVoiceTargetActive(target, {
 						modal,
@@ -4851,37 +5326,39 @@
 					})
 				)
 					return;
+				if (formatVoiceSessionIdentity(user) !== voiceBinding.sessionIdentity) return;
 				if (target === 'import') {
 					if (
-						!activeVoiceImportSession ||
+						!voiceBinding.importSession ||
 						!canAppendImportTranscript({
 							modal,
 							currentSession: importSession,
-							startedSession: activeVoiceImportSession,
+							startedSession: voiceBinding.importSession,
 							currentUserId: user?.id,
-							startedUserId: owner
+							startedUserId: voiceBinding.ownerId || undefined
 						})
 					)
 						return;
 					voiceError = '';
 					importSession.text = appendDictatedText('import', importSession.text, text);
 				} else if (target === 'pantry') {
-					if (user?.id !== owner) return;
 					voiceError = '';
 					pantryInput = appendDictatedText('pantry', pantryInput, text).slice(0, 20000);
 					notify('Review your ingredients, then add them.');
 				} else {
-					if (user?.id !== owner) return;
 					voiceError = '';
 					shoppingText = appendDictatedText('shopping', shoppingText, text);
 					shoppingVoiceInput = true;
 					notify('Review your items, then add them.');
 				}
 			},
-			error: (message) => {
+			error: (message, status) => {
 				if (voiceCapture === capture) {
 					voiceError = message;
 					notify(message);
+					if (status === 401 && user) {
+						void refreshAuth().catch(() => {});
+					}
 				}
 			}
 		});
@@ -4898,14 +5375,23 @@
 			if (voiceCapture === capture) {
 				const focusInVoiceUi = isFocusManagedByVoice();
 				voiceStarting = false;
-				if (voiceState === 'idle' && !capture.hasRetainedAudio) {
-					const endedTarget = voiceTarget;
-					const restoreEl =
-						endedTarget === 'shopping' ? (shoppingMicButton ?? voiceReturnFocus) : voiceReturnFocus;
-					voiceTarget = '';
-					voiceReturnFocus = null;
-					if (focusInVoiceUi) {
-						scheduleVoiceIdleFocus(endedTarget, restoreEl);
+				if (voiceState === 'idle') {
+					activeVoiceProvider = '';
+					if (!capture.hasRetainedAudio) {
+						voiceCapture = undefined;
+						voiceBinding = null;
+						if (!voiceError) {
+							const endedTarget = voiceTarget;
+							const restoreEl =
+								endedTarget === 'shopping'
+									? (shoppingMicButton ?? voiceReturnFocus)
+									: voiceReturnFocus;
+							voiceTarget = '';
+							voiceReturnFocus = null;
+							if (focusInVoiceUi) {
+								scheduleVoiceIdleFocus(endedTarget, restoreEl);
+							}
+						}
 					}
 				}
 			}
@@ -5302,6 +5788,7 @@
 		}
 	}
 	function addShoppingQuickItem() {
+		if (voiceBlocking) return;
 		const raw = shoppingText.trim();
 		if (!raw) return;
 		const parsed = parseQuickShoppingItems(raw, { split: shoppingVoiceInput });
@@ -5311,6 +5798,7 @@
 		}
 		const additions = parsed.items;
 		if (!additions.length) return;
+		stopActiveDictation();
 		if (kitchen.shopping.length >= 1_000) {
 			notify('Your shopping list can hold up to 1,000 items.');
 			return;
@@ -6028,6 +6516,13 @@
 					statusStore.reset();
 					options?.beforeClearContext?.();
 					kitchenSync?.clearContext();
+					clearVoiceSession(false);
+					shoppingVoiceInput = false;
+					pantryInput = '';
+					importSession = emptyImportSession();
+					shoppingText = '';
+					resumeDialog = '';
+					pendingVoiceContinuation = null;
 					clearOnlineSearchState();
 					clearPendingAIState();
 					clearAIConnectionState();
@@ -6265,9 +6760,18 @@
 				importFromSearch = false;
 				autoStartImport = false;
 			}
-			resumeDialog = next.resumeDialog;
-			if (next.onboardingStatus) kitchen.preferences.onboardingStatus = next.onboardingStatus;
-			openModal(next.modal);
+			const voiceClosed = resolveClosedVoiceContinuation(closingModal, pendingVoiceContinuation);
+			pendingVoiceContinuation = voiceClosed.continuation;
+			if (voiceClosed.handled) {
+				resumeDialog = '';
+				if (next.onboardingStatus) kitchen.preferences.onboardingStatus = next.onboardingStatus;
+				openModal(voiceClosed.modal);
+				if (voiceClosed.navigateShopping && page !== 'shopping') navigate('shopping');
+			} else {
+				resumeDialog = next.resumeDialog;
+				if (next.onboardingStatus) kitchen.preferences.onboardingStatus = next.onboardingStatus;
+				openModal(next.modal);
+			}
 		}
 	}
 	function closeDialog() {
@@ -6396,7 +6900,7 @@
 		error = '';
 	}
 	function returnFromImportToSearch() {
-		if (voiceTarget === 'import') clearVoiceSession();
+		clearImportVoiceAudio(false);
 		importFromSearch = false;
 		autoStartImport = false;
 		resumeDialog = '';
@@ -6412,7 +6916,7 @@
 		autoStartImport = Boolean(options?.autoCapture);
 		resumeDialog = '';
 		if (text !== undefined) {
-			if (voiceTarget === 'import') clearVoiceSession();
+			clearImportVoiceAudio(false);
 			invalidateImportSessionUndo(importSession);
 			importSession = { ...emptyImportSession(), text };
 		}
@@ -6423,7 +6927,7 @@
 		openModal('import');
 	}
 	function importRecipe(url: string) {
-		if (voiceTarget === 'import') clearVoiceSession();
+		clearImportVoiceAudio(false);
 		const launchedFromSearch = modal === 'search' || searchResults.length > 0;
 		const replacedOwner = statusOwner;
 		invalidateImportSessionUndo(importSession);
@@ -6453,7 +6957,7 @@
 					notify('Your import changed again. Review the current input before continuing.');
 					return;
 				}
-				if (voiceTarget === 'import') clearVoiceSession();
+				clearImportVoiceAudio(false);
 				importFromSearch = false;
 				autoStartImport = false;
 				importSession = rolledBack.session;
@@ -6584,7 +7088,7 @@
 			recipe
 		);
 		kitchen.recipes = applied.nextRecipes;
-		if (voiceTarget === 'import') clearVoiceSession();
+		clearImportVoiceAudio(false);
 		const returnTarget = modalReturnFocus;
 		invalidateImportSessionUndo(importSession);
 		importSession = applied.nextSession;
@@ -6612,7 +7116,7 @@
 					notify('Your kitchen changed again. Review the current values before editing.');
 					return;
 				}
-				if (voiceTarget === 'import') clearVoiceSession();
+				clearImportVoiceAudio(false);
 				replaceKitchen(rolledBack.kitchen);
 				if (selectedId === applied.saved.id) {
 					openRecipeDetail(null);
@@ -6742,10 +7246,12 @@
 			members = [];
 			householdInvites = [];
 			canManageHousehold = false;
-			clearVoiceSession();
+			resetVoiceAccountState();
 			pantryInput = '';
 			importSession = emptyImportSession();
+			shoppingText = '';
 			resumeDialog = '';
+			pendingVoiceContinuation = null;
 			clearOnlineSearchState();
 			clearPendingAIState();
 			clearAIConnectionState();
@@ -7088,9 +7594,53 @@
 			<p class="voice-error-copy" role="alert">
 				{voiceError || 'Voice transcription failed. Your recording is ready to retry.'}
 			</p>
-			<p class="voice-recovery-note">
-				Your recording is kept in this tab so you can retry without speaking again.
-			</p>
+			{#if confirmingVoiceReplaceTarget}<p class="voice-recovery-note" role="status">
+					Replace your saved recording and start a new one?
+				</p>
+				<div class="dialog-actions voice-recovery-actions">
+					<button
+						bind:this={voiceKeepRecordingButton}
+						class="secondary"
+						type="button"
+						onclick={cancelVoiceReplace}>Keep saved recording</button
+					><button class="primary" type="button" onclick={confirmVoiceReplace}
+						>Replace recording</button
+					>
+				</div>{:else}<p class="voice-recovery-note">
+					Your recording is kept in this tab so you can retry without speaking again.
+				</p>
+				<div class="dialog-actions voice-recovery-actions">
+					<button
+						bind:this={voiceRetryButton}
+						class="primary"
+						type="button"
+						use:busyAction={scanBusy || voiceBusy}
+						use:focusHandoff={{
+							target: '.voice-session button',
+							fallback: '.dialog-close, #kitchen-content'
+						}}
+						onclick={() => {
+							void retryVoiceTranscription();
+						}}><RefreshCw size={16} /> Retry transcription</button
+					><button class="secondary" type="button" onclick={openVoiceSettings}
+						><Settings size={16} /> Open Settings</button
+					>{#if !user && !managedAuth}<button
+							class="secondary"
+							type="button"
+							onclick={openVoiceSignIn}>Sign in</button
+						>{/if}<button
+						class="text-button"
+						type="button"
+						use:focusHandoff={{ fallback: '.dialog-close, #kitchen-content' }}
+						onclick={discardVoiceRecording}>Discard recording</button
+					>
+				</div>{/if}
+		</div>{:else if voiceError}<div
+			class="voice-session voice-recovery"
+			bind:this={voiceSessionEl}
+			in:revealMotion
+		>
+			<p class="voice-error-copy" role="alert">{voiceError}</p>
 			<div class="dialog-actions voice-recovery-actions">
 				<button
 					bind:this={voiceRetryButton}
@@ -7102,15 +7652,19 @@
 						fallback: '.dialog-close, #kitchen-content'
 					}}
 					onclick={() => {
-						void retryVoiceTranscription();
-					}}><RefreshCw size={16} /> Retry transcription</button
+						if (voiceTarget) void startDictation(voiceTarget, true);
+					}}><RefreshCw size={16} /> Try again</button
 				><button class="secondary" type="button" onclick={openVoiceSettings}
 					><Settings size={16} /> Open Settings</button
-				><button
+				>{#if !user && !managedAuth}<button
+						class="secondary"
+						type="button"
+						onclick={openVoiceSignIn}>Sign in</button
+					>{/if}<button
 					class="text-button"
 					type="button"
 					use:focusHandoff={{ fallback: '.dialog-close, #kitchen-content' }}
-					onclick={discardVoiceRecording}>Discard recording</button
+					onclick={() => clearVoiceSession()}>Dismiss</button
 				>
 			</div>
 		</div>{/if}
@@ -7193,7 +7747,7 @@
 	aria-label={scanIngredientsLabel(scanBusy)}
 	bind:this={imageInput}
 	onchange={scan}
-	disabled={scanBusy || busy || voiceBusy}
+	disabled={scanBusy || busy || voiceBlocking}
 />
 <a
 	class="skip-link"
@@ -7405,7 +7959,7 @@
 							type="button"
 							aria-label={scanIngredientsLabel(scanBusy)}
 							aria-busy={scanBusy}
-							use:busyAction={scanBusy || busy || voiceBusy}
+							use:busyAction={scanBusy || busy || voiceBlocking}
 							onclick={openPantryPhotoScan}><Camera size={19} aria-hidden="true" /></button
 						>
 						<button
@@ -7433,7 +7987,7 @@
 									type="button"
 									aria-label={scanIngredientsLabel(scanBusy)}
 									aria-busy={scanBusy}
-									use:busyAction={scanBusy || busy || voiceBusy}
+									use:busyAction={scanBusy || busy || voiceBlocking}
 									onclick={openPantryPhotoScan}><Camera size={20} aria-hidden="true" /></button
 								><button
 									class="banner-icon"
@@ -8080,7 +8634,7 @@
 							class="secondary"
 							type="button"
 							aria-busy={scanBusy}
-							use:busyAction={scanBusy || busy || voiceBusy}
+							use:busyAction={scanBusy || busy || voiceBlocking}
 							onclick={openPantryPhotoScan}
 							><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
 						><button
@@ -8627,7 +9181,7 @@
 									>{/each}
 							</div>
 						{/if}
-						{#if voiceTarget === 'shopping' && !modal && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
+						{#if voiceTarget === 'shopping' && !modal && (voiceBusy || voiceRetained || Boolean(voiceError))}{@render voiceSession()}{/if}
 						<form
 							class="inline-add"
 							onsubmit={(e) => {
@@ -8641,6 +9195,7 @@
 								maxlength="2000"
 								bind:value={shoppingText}
 								oninput={() => {
+									stopFinalizingDictation();
 									if (!shoppingText.trim()) shoppingVoiceInput = false;
 								}}
 							/><button
@@ -8651,7 +9206,12 @@
 								aria-disabled={scanBusy || voiceBusy || undefined}
 								use:busyAction={scanBusy || voiceBusy}
 								onclick={dictateShopping}><Mic size={18} /></button
-							><button type="submit" class="text-button">Add</button>
+							><button
+								type="submit"
+								class="text-button"
+								disabled={voiceBusy && !shoppingText.trim()}
+								use:busyAction={voiceBlocking}>Add</button
+							>
 						</form>
 						{#each visibleShopping as item (item.id)}<div
 								class:checked={item.checked}
@@ -8894,7 +9454,7 @@
 		onclose={closeDialog}
 	>
 		{#snippet header()}
-			{#if modal === voiceTarget && (voiceTarget !== 'import' || !isReviewingImportDraft(importSession)) && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
+			{#if modal === voiceTarget && (voiceTarget !== 'import' || !isReviewingImportDraft(importSession)) && (voiceBusy || voiceRetained || Boolean(voiceError))}{@render voiceSession()}{/if}
 		{/snippet}
 		{#if modal === 'import'}<RecipeImport
 				bind:this={recipeImport}
@@ -8905,6 +9465,7 @@
 				save={saveImportedRecipe}
 				dictate={dictateRecipe}
 				openSettings={openImportAISettings}
+				clearVoice={() => clearImportVoiceAudio(true)}
 				notify={(message, undo) => {
 					const replacedSession = importSession;
 					const replacedOwner = statusOwner;
@@ -8923,15 +9484,19 @@
 										);
 										return;
 									}
-									if (voiceTarget === 'import') clearVoiceSession();
+									clearImportVoiceAudio(false);
 									resumeDialog = '';
 									error = '';
-									modal = 'import';
+									openModal('import');
 								}
 							: undefined
 					);
 				}}
 				{voiceBusy}
+				{voiceBlocking}
+				voiceRetained={voiceRetained && voiceTarget === 'import'}
+				stopVoice={stopActiveDictation}
+				onedit={stopFinalizingDictation}
 				{scanBusy}
 				canUploadCover={Boolean(user) && online}
 				autoCapture={autoStartImport}
@@ -9046,6 +9611,7 @@
 					{#snippet children(field)}
 						<textarea
 							bind:value={pantryInput}
+							oninput={stopFinalizingDictation}
 							maxlength="20000"
 							placeholder={'Tomatoes, spinach, 200 g pasta, 2 eggs…'}
 							rows="5"
@@ -9067,26 +9633,29 @@
 								class="secondary"
 								type="button"
 								aria-busy={scanBusy}
-								use:busyAction={scanBusy || busy || voiceBusy}
+								use:busyAction={scanBusy || busy || voiceBlocking}
 								use:focusHandoff={{
 									target: '#pantry-ingredients',
 									fallback: '.dialog-actions button'
 								}}
 								onclick={() => {
-									if (!scanBusy && !busy && !voiceBusy && stagedScanFile) {
+									if (!scanBusy && !busy && !voiceBlocking && stagedScanFile) {
 										void scanPantryPhoto(stagedScanFile);
 									}
 								}}>{scanIngredientsLabel(scanBusy)}</button
 							><button
 								class="text-button"
 								type="button"
-								use:busyAction={scanBusy || busy || voiceBusy}
+								use:busyAction={scanBusy || busy || voiceBlocking}
 								use:focusHandoff={{
 									target: '#pantry-ingredients',
 									fallback: '.dialog-actions button'
 								}}
 								onclick={() => {
-									if (!scanBusy && !busy && !voiceBusy) stagedScanFile = null;
+									if (!scanBusy && !busy && !voiceBlocking) {
+										stopActiveDictation();
+										stagedScanFile = null;
+									}
 								}}>Remove</button
 							>
 						</div>
@@ -9103,10 +9672,14 @@
 						type="button"
 						class="secondary"
 						aria-busy={scanBusy}
-						use:busyAction={scanBusy || busy || voiceBusy}
+						use:busyAction={scanBusy || busy || voiceBlocking}
 						onclick={openPantryPhotoScan}
 						><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
-					><button type="submit" class="primary" use:busyAction={scanBusy || voiceBusy || busy}
+					><button
+						type="submit"
+						class="primary"
+						disabled={voiceBusy && !pantryInput.trim()}
+						use:busyAction={scanBusy || voiceBlocking || busy}
 						>{ACTION_LABELS.addIngredients} <ArrowRight size={17} aria-hidden="true" /></button
 					>
 				</div>
@@ -9533,6 +10106,8 @@
 					localAvailable={localVoiceAvailable}
 					checking={localVoiceChecking}
 					userId={user?.id}
+					{managedAuth}
+					onsignin={openVoiceSignIn}
 				/>
 			</div>
 			<div class="settings-section intelligence-settings">
