@@ -583,6 +583,9 @@ function injectContinuationHook(svelteSource: string): string {
 		set error(value: string) { error = value; },
 		get busy() { return busy; },
 		set busy(value: boolean) { busy = value; },
+		get generateBusy() { return generateBusy; },
+		get nutritionBusy() { return nutritionBusy; },
+		get searchBusy() { return searchBusy; },
 		get householdBusy() { return householdBusy; },
 		set householdBusy(value: boolean) { householdBusy = value; },
 		get syncing() { return syncing; },
@@ -748,6 +751,9 @@ type PageContinuationApi = {
 	readonly editingShoppingId: string;
 	error: string;
 	busy: boolean;
+	readonly generateBusy: boolean;
+	readonly nutritionBusy: boolean;
+	readonly searchBusy: boolean;
 	householdBusy: boolean;
 	readonly syncing: boolean;
 	formSubmitted: boolean;
@@ -4450,6 +4456,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchedQuery, '');
 		assert.equal(api.searchResults.length, 0);
 
+		api.openOnlineSearch();
 		api.searchQuery = 'enchiladas';
 		await api.internetSearch();
 		assert.equal(api.searchResults.length, 1);
@@ -4461,6 +4468,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchedQuery, '');
 		assert.equal(api.searchResults.length, 0);
 
+		api.openOnlineSearch();
 		api.searchQuery = 'enchiladas';
 		await api.internetSearch();
 		assert.equal(api.searchResults.length, 1);
@@ -4469,6 +4477,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchedQuery, '');
 		assert.equal(api.searchResults.length, 0);
 
+		api.openOnlineSearch();
 		api.searchQuery = 'enchiladas';
 		await api.internetSearch();
 		assert.equal(api.searchResults.length, 1);
@@ -4478,6 +4487,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchedQuery, '');
 		assert.equal(api.searchResults.length, 0);
 
+		api.openOnlineSearch();
 		api.searchQuery = 'enchiladas';
 		await api.internetSearch();
 		assert.equal(api.searchResults.length, 1);
@@ -4486,6 +4496,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchedQuery, '');
 		assert.equal(api.searchResults.length, 0);
 
+		api.openOnlineSearch();
 		api.searchQuery = 'enchiladas';
 		await api.internetSearch();
 		assert.equal(api.searchResults.length, 1);
@@ -5138,7 +5149,8 @@ test('refreshAuth identity switch during an in-flight AI request aborts the requ
 
 		const generatePromise = api.generate();
 		await new Promise((resolve) => setTimeout(resolve, 0));
-		assert.equal(api.busy, true);
+		assert.equal(api.generateBusy, true);
+		assert.equal(api.busy, false);
 
 		// Session expires passively via refreshAuth while generate() is still in flight
 		currentAuthUser = null;
@@ -5147,6 +5159,7 @@ test('refreshAuth identity switch during an in-flight AI request aborts the requ
 		void rejectInFlightAI;
 
 		assert.equal(api.user, null);
+		assert.equal(api.generateBusy, false);
 		assert.equal(api.busy, false);
 		assert.equal(api.pendingAIContinuation, null);
 	} finally {
