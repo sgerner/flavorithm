@@ -205,6 +205,8 @@
 		type DietValue
 	} from '#lib/discovery.ts';
 	import {
+		applyRecipeBadgeFilter,
+		applyRecipeFacetOption,
 		buildRecipeFacetPickerOptions,
 		createBlankRecipe,
 		createDuplicateRecipeDraft,
@@ -216,19 +218,23 @@
 		hasActiveRecipeFilters,
 		hasZeroNutrition,
 		insertRecipes,
+		isRecipeCuisineActive,
+		isRecipeTagActive,
 		MAX_RECIPES,
 		measureFilterTabsOverflow,
 		normalizeRecipeFacetKey,
 		observeFilterTabsOverflow,
 		RECIPE_SORT_OPTIONS,
 		recipeShareFilename,
+		removeRecipeTagFilter,
 		resetRecipeFilterState,
+		resolveRecipeBrowseView,
+		resolveRecipeFacetPickerDisplay,
 		scrollActiveFilterTab,
 		sharePlainText,
 		sortRecipes,
-		toggleRecipeCuisineFilter,
-		toggleRecipeTagFilter,
-		visibleRecipesForView,
+		toggleSavedRecipe,
+		type RecipeFilterState,
 		type RecipeSortMode,
 		type RecipeView,
 		type RecipeViewSortState
@@ -460,8 +466,7 @@
 			});
 		});
 	}
-	function resetRecipeFilters() {
-		const next = resetRecipeFilterState();
+	function applyRecipeFilterState(next: RecipeFilterState) {
 		lastActivePill = 'filter';
 		priorityPantryIds = [];
 		filter = next.filter;
@@ -470,73 +475,87 @@
 		selectedTags = next.tags;
 		selectedCuisine = next.cuisine;
 		hideConflictingRecipes = Boolean(next.hideConflictingRecipes);
+	}
+	function resetRecipeFilters() {
+		applyRecipeFilterState(resetRecipeFilterState());
 		announceRecipeFilter(false);
 	}
 	function ensureRecipeBrowseView(fallbackView: RecipeView = 'discover') {
-		if (page !== 'discover' && page !== 'saved') {
-			page = fallbackView;
-		}
+		page = resolveRecipeBrowseView(page, fallbackView);
 	}
 	function selectFacetOption(optionId: string) {
-		if (optionId === 'all') {
-			selectedTags = [];
-			selectedCuisine = '';
-			announceRecipeFilter(false);
-			return;
+		const next = applyRecipeFacetOption(facetPickerOptions, optionId, {
+			tags: selectedTags,
+			cuisine: selectedCuisine
+		});
+		if (!next.changed) return;
+		selectedTags = next.tags;
+		selectedCuisine = next.cuisine;
+		announceRecipeFilter(false);
+	}
+	function applyRecipeBadge(kind: 'tag' | 'cuisine', value: string, fromDetail = false) {
+		const closingDetail = fromDetail || selected !== null;
+		const wasHidden = Boolean(selected?.hidden);
+		if (closingDetail) {
+			closeRecipeDetail();
 		}
-		const match = facetPickerOptions.find((item) => item.id === optionId);
-		if (!match) return;
-		if (optionId.startsWith('cuisine:')) {
-			selectedCuisine = toggleRecipeCuisineFilter(selectedCuisine, match.label, true);
-		} else if (optionId.startsWith('tag:')) {
-			selectedTags = toggleRecipeTagFilter(selectedTags, match.label, true);
+		const next = applyRecipeBadgeFilter({
+			page,
+			state: {
+				filter,
+				query,
+				showHiddenRecipes,
+				tags: selectedTags,
+				cuisine: selectedCuisine,
+				hideConflictingRecipes
+			},
+			kind,
+			value,
+			fromDetail: closingDetail,
+			recipeHidden: wasHidden,
+			fallbackView: 'discover'
+		});
+		page = next.view;
+		if (next.crossedViews) {
+			lastActivePill = 'filter';
+			priorityPantryIds = [];
 		}
+		filter = next.state.filter;
+		query = next.state.query;
+		showHiddenRecipes = next.state.showHiddenRecipes;
+		selectedTags = next.state.tags;
+		selectedCuisine = next.state.cuisine;
+		hideConflictingRecipes = next.state.hideConflictingRecipes;
 		announceRecipeFilter(false);
 	}
 	function applyTagBadge(tag: string, fromDetail = false) {
-		const closingDetail = fromDetail || selected !== null;
-		const wasHidden = Boolean(selected?.hidden);
-		if (closingDetail) {
-			closeRecipeDetail();
-			ensureRecipeBrowseView('discover');
-			if (wasHidden) showHiddenRecipes = true;
-			selectedTags = toggleRecipeTagFilter(selectedTags, tag, false);
-			announceRecipeFilter(false);
-			return;
-		}
-		ensureRecipeBrowseView('discover');
-		selectedTags = toggleRecipeTagFilter(selectedTags, tag, true);
-		announceRecipeFilter(false);
+		applyRecipeBadge('tag', tag, fromDetail);
 	}
 	function applyCuisineBadge(cuisine: string, fromDetail = false) {
-		const closingDetail = fromDetail || selected !== null;
-		const wasHidden = Boolean(selected?.hidden);
-		if (closingDetail) {
-			closeRecipeDetail();
-			ensureRecipeBrowseView('discover');
-			if (wasHidden) showHiddenRecipes = true;
-			selectedCuisine = toggleRecipeCuisineFilter(selectedCuisine, cuisine, false);
-			announceRecipeFilter(false);
-			return;
-		}
-		ensureRecipeBrowseView('discover');
-		selectedCuisine = toggleRecipeCuisineFilter(selectedCuisine, cuisine, true);
-		announceRecipeFilter(false);
+		applyRecipeBadge('cuisine', cuisine, fromDetail);
 	}
 	function removeTagFilter(tag: string) {
-		const targetKey = normalizeRecipeFacetKey(tag);
-		selectedTags = selectedTags.filter((entry) => normalizeRecipeFacetKey(entry) !== targetKey);
+		selectedTags = removeRecipeTagFilter(selectedTags, tag);
+		announceRecipeFilter(false);
+	}
+	function clearCuisineFilter() {
+		selectedCuisine = '';
 		announceRecipeFilter(false);
 	}
 	function isTagActive(tag: string): boolean {
-		const targetKey = normalizeRecipeFacetKey(tag);
-		return Boolean(
-			targetKey && selectedTags.some((entry) => normalizeRecipeFacetKey(entry) === targetKey)
-		);
+		return isRecipeTagActive(selectedTags, tag);
 	}
 	function isCuisineActive(cuisine: string): boolean {
-		const targetKey = normalizeRecipeFacetKey(cuisine);
-		return Boolean(targetKey && normalizeRecipeFacetKey(selectedCuisine) === targetKey);
+		return isRecipeCuisineActive(selectedCuisine, cuisine);
+	}
+	function resolveRecipeDetailFallbackFocus(): HTMLElement | null {
+		if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
+			return null;
+		}
+		return (
+			document.querySelector<HTMLElement>('.active-filter-chip') ??
+			document.querySelector<HTMLElement>('.search-box input')
+		);
 	}
 	bindFilterTabsStrip({
 		getContainer: () => filterTabs,
@@ -1596,67 +1615,69 @@
 	);
 	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
 	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
-	let visibleViewRecipes = $derived(
-		visibleRecipesForView(kitchen.recipes, activeView, showHiddenRecipes)
+	let baseFilteredRecipes = $derived.by(() => {
+		const shouldHideConflicts =
+			page === 'discover' && hideConflictingRecipes && hasDietaryRestrictions;
+		return filterRecipes(
+			kitchen.recipes,
+			activeView,
+			{
+				filter,
+				query,
+				showHiddenRecipes,
+				tags: selectedTags,
+				cuisine: selectedCuisine,
+				hideConflictingRecipes: shouldHideConflicts
+			},
+			{
+				hasConflict: (recipe) => evaluateRecipeConflicts(recipe, kitchen.preferences).hasConflict
+			}
+		);
+	});
+	let rankedPantryMatches = $derived(
+		filter === PANTRY_FILTER
+			? rankPantryRecipes(
+					baseFilteredRecipes,
+					kitchen.pantry,
+					kitchen.preferences,
+					activePriorityPantry.length ? activePriorityPantry : undefined
+				)
+			: []
 	);
+	let matchingRecipes = $derived.by(() => {
+		if (filter !== PANTRY_FILTER) return baseFilteredRecipes;
+		const pantryIds = new Set(rankedPantryMatches.map((item) => item.id));
+		return baseFilteredRecipes.filter((item) => pantryIds.has(item.id));
+	});
 	let facetPickerOptions = $derived(
-		buildRecipeFacetPickerOptions(visibleViewRecipes, {
+		buildRecipeFacetPickerOptions(matchingRecipes, {
 			tags: selectedTags,
 			cuisine: selectedCuisine
 		})
 	);
-	let activeFacetCount = $derived((selectedCuisine.trim() ? 1 : 0) + selectedTags.length);
-	let facetPickerValue = $derived(
-		activeFacetCount === 1
-			? selectedCuisine.trim()
-				? `cuisine:${normalizeRecipeFacetKey(selectedCuisine)}`
-				: `tag:${normalizeRecipeFacetKey(selectedTags[0] ?? '')}`
-			: ''
+	let facetPickerDisplay = $derived(
+		resolveRecipeFacetPickerDisplay({
+			tags: selectedTags,
+			cuisine: selectedCuisine
+		})
 	);
-	let facetPickerFallback = $derived(
-		activeFacetCount > 1 ? `${activeFacetCount} filters active` : ''
-	);
+	let facetPickerValue = $derived(facetPickerDisplay.value);
+	let facetPickerFallback = $derived(facetPickerDisplay.fallback);
 	let rankedPickerRecipes = $derived(
 		rankRecipes(kitchen.recipes, kitchen.pantry, kitchen.preferences, new Date(), {
 			includeConflicts: true
 		})
 	);
 	let recipes = $derived.by(() => {
-		const shouldHideConflicts =
-			page === 'discover' && hideConflictingRecipes && hasDietaryRestrictions;
-		const baseMatches = filterRecipes(kitchen.recipes, activeView, {
-			filter,
-			query,
-			showHiddenRecipes,
-			tags: selectedTags,
-			cuisine: selectedCuisine
-		});
-		const matches = shouldHideConflicts
-			? baseMatches.filter(
-					(recipe) => !evaluateRecipeConflicts(recipe, kitchen.preferences).hasConflict
-				)
-			: baseMatches;
-		if (filter === PANTRY_FILTER) {
-			const rankedPantry = rankPantryRecipes(
-				matches,
-				kitchen.pantry,
-				kitchen.preferences,
-				activePriorityPantry.length ? activePriorityPantry : undefined
-			);
-			if (activeSort === 'recommended') return rankedPantry;
-			const pantryIds = new Set(rankedPantry.map((item) => item.id));
-			return sortRecipes(
-				matches.filter((item) => pantryIds.has(item.id)),
-				activeSort,
-				{ preferences: kitchen.preferences }
-			);
+		if (filter === PANTRY_FILTER && activeSort === 'recommended') {
+			return rankedPantryMatches;
 		}
 		if (activeSort === 'recommended') {
-			return rankRecipes(matches, kitchen.pantry, kitchen.preferences, new Date(), {
+			return rankRecipes(matchingRecipes, kitchen.pantry, kitchen.preferences, new Date(), {
 				includeConflicts: true
 			});
 		}
-		return sortRecipes(matches, activeSort, {
+		return sortRecipes(matchingRecipes, activeSort, {
 			preferences: kitchen.preferences
 		});
 	});
@@ -4421,10 +4442,7 @@
 			resetGenerateDraft();
 			openModal('');
 			page = 'discover';
-			priorityPantryIds = [];
-			filter = 'For you';
-			selectedTags = [];
-			selectedCuisine = '';
+			applyRecipeFilterState(resetRecipeFilterState());
 			notify('Recipes generated.');
 		} catch (e) {
 			if (
@@ -4917,12 +4935,10 @@
 	}
 
 	function saveRecipe(r: Recipe) {
-		const live = recipesById.get(r.id);
-		if (!live) return;
-		live.saved = !live.saved;
-		delete live.sampleSaved;
-		kitchen.recipes = [...kitchen.recipes];
-		notify(live.saved ? 'Saved to your collection.' : 'Removed from your collection.');
+		const next = toggleSavedRecipe(kitchen.recipes, r.id);
+		if (!next) return;
+		kitchen.recipes = next.recipes;
+		notify(next.saved ? 'Saved to your collection.' : 'Removed from your collection.');
 	}
 	function toggleRecipeHidden(recipe: Recipe) {
 		cancelNutrition();
@@ -7535,6 +7551,7 @@
 										onclick={() => {
 											lastActivePill = 'hide-conflicts';
 											hideConflictingRecipes = !hideConflictingRecipes;
+											announceRecipeFilter(false);
 										}}>Hide conflicts</ToggleButton
 									>{/if}
 								<ToggleButton
@@ -7612,7 +7629,7 @@
 										fallback:
 											'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
 									}}
-									onclick={() => (selectedCuisine = '')}
+									onclick={clearCuisineFilter}
 									><span>Cuisine: {selectedCuisine}</span><X size={14} aria-hidden="true" /></button
 								>{/if}
 							{#each selectedTags as activeTag (normalizeRecipeFacetKey(activeTag))}<button
@@ -8833,6 +8850,7 @@
 			preferences={kitchen.preferences}
 			initialServings={selectedMealServings ?? selected.servings}
 			returnFocus={detailReturnFocus}
+			fallbackFocus={resolveRecipeDetailFallbackFocus}
 			focusRating={focusCookedRecipeRating}
 			bind:tab={selectedDetailTab}
 			bind:completedSteps={

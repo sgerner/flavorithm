@@ -818,6 +818,12 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		set kitchen(v: AppState) { kitchen = v; },
 		set page(v: string) { page = v; },
 		set showHiddenRecipes(v: boolean) { showHiddenRecipes = v; },
+		set hideConflictingRecipes(v: boolean) { hideConflictingRecipes = v; },
+		set filter(v: string) { filter = v; },
+		set query(v: string) { query = v; },
+		set selectedCuisine(v: string) { selectedCuisine = v; },
+		set selectedTags(v: string[]) { selectedTags = v; },
+		set selectedId(v: string | null) { selectedId = v; },
 		set modal(v: string) { modal = v; },
 		set pantryQuery(v: string) { pantryQuery = v; },
 		set pantryDraft(v: typeof pantryDraft) { pantryDraft = v; }
@@ -831,6 +837,12 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		kitchen: AppState;
 		page: string;
 		showHiddenRecipes: boolean;
+		hideConflictingRecipes: boolean;
+		filter: string;
+		query: string;
+		selectedCuisine: string;
+		selectedTags: string[];
+		selectedId: string | null;
 		modal: string;
 		pantryQuery: string;
 		pantryDraft: {
@@ -842,6 +854,29 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			expires: string;
 		} | null;
 	};
+
+	const SearchPickerServer = loadServerComponent(
+		compileServerComponent(
+			readRepoFile('src/lib/components/SearchPicker.svelte'),
+			'SearchPicker.svelte'
+		),
+		{ ...baseModMap, '#lib/search-picker.ts': searchPickerMod }
+	);
+	const RecipeDetailPageServer = loadServerComponent(
+		compileServerComponent(
+			readRepoFile('src/lib/components/RecipeDetail.svelte'),
+			'RecipeDetail.svelte'
+		),
+		{
+			...baseModMap,
+			'#lib/recipe-cover.ts': coverMod,
+			'#lib/recipe-draft.ts': recipeDraftMod,
+			'#lib/recipe-detail.ts': recipeDetailMod,
+			'#lib/discovery.ts': discoveryMod,
+			'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
+			'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
+		}
+	);
 
 	const renderPage = (setup: (api: PageHarness) => void) => {
 		const PageServer = loadServerComponent(
@@ -875,19 +910,16 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer },
 				'#lib/components/SearchPicker.svelte': {
 					__esModule: true,
-					default: loadServerComponent(
-						compileServerComponent(
-							readRepoFile('src/lib/components/SearchPicker.svelte'),
-							'SearchPicker.svelte'
-						),
-						{ ...baseModMap, '#lib/search-picker.ts': searchPickerMod }
-					)
+					default: SearchPickerServer
 				},
 				'#lib/components/DisclosureButton.svelte': {
 					__esModule: true,
 					default: DisclosureButtonServer
 				},
-				'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
+				'#lib/components/RecipeDetail.svelte': {
+					__esModule: true,
+					default: RecipeDetailPageServer
+				},
 				'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
@@ -1147,4 +1179,100 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		{ type: 'text', visibleLabel: 'Category', accessibleLabel: 'Category for Olive oil' },
 		{ type: 'date', visibleLabel: 'Best before', accessibleLabel: 'Best before for Olive oil' }
 	]);
+
+	// 3. Discover with multi-filter SearchPicker and open RecipeDetail mounted simultaneously
+	const multiFilterDetailDoc = renderPage((api) => {
+		const baseRecipe = structuredClone(dataMod.seedRecipes[0]!);
+		api.page = 'discover';
+		api.kitchen.preferences.allergies = 'shellfish';
+		api.kitchen.recipes = [
+			{
+				...baseRecipe,
+				id: 'med-quick',
+				title: 'Mediterranean Chickpea Skillet',
+				cuisine: 'Mediterranean',
+				tags: ['vegetarian', 'quick'],
+				time: 20,
+				ingredients: [{ name: 'chickpeas', quantity: 2, unit: 'cup' }]
+			},
+			{
+				...baseRecipe,
+				id: 'med-slow',
+				title: 'Slow Roasted Eggplant',
+				cuisine: 'Mediterranean',
+				tags: ['vegetarian', 'sunday'],
+				time: 55,
+				ingredients: [{ name: 'eggplant', quantity: 2, unit: 'each' }]
+			},
+			{
+				...baseRecipe,
+				id: 'med-conflict',
+				title: 'Garlic Shrimp Orzo',
+				cuisine: 'Mediterranean',
+				tags: ['vegetarian', 'seafood'],
+				time: 18,
+				ingredients: [{ name: 'shrimp', quantity: 250, unit: 'g' }]
+			}
+		];
+		api.filter = 'Quick & easy';
+		api.hideConflictingRecipes = true;
+		api.selectedCuisine = 'Mediterranean';
+		api.selectedTags = ['vegetarian'];
+		api.selectedId = 'med-quick';
+	});
+	const detailIds = assertUniqueIds(multiFilterDetailDoc);
+
+	const multiFilterCombobox = queryAll(
+		multiFilterDetailDoc,
+		(el) => el.tag === 'input' && el.attrs.get('role') === 'combobox'
+	)[0];
+	assert.ok(multiFilterCombobox, 'expected SearchPicker combobox in Discover toolbar');
+	assert.equal(multiFilterCombobox.attrs.get('placeholder'), '2 filters active');
+	assert.equal(multiFilterCombobox.attrs.get('value') ?? '', '');
+
+	const activeChips = queryAll(
+		multiFilterDetailDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'active-filter-chip')
+	);
+	assert.deepEqual(
+		activeChips.map((chip) => accessibleName(chip, detailIds)),
+		['Cuisine: Mediterranean, remove filter', 'Tag: vegetarian, remove filter']
+	);
+
+	const hideConflictsBtn = queryAll(
+		multiFilterDetailDoc,
+		(el) => el.tag === 'button' && el.attrs.get('data-filter') === 'hide-conflicts'
+	)[0];
+	assert.ok(hideConflictsBtn, 'expected Hide conflicts ToggleButton');
+	assert.equal(hideConflictsBtn.attrs.get('aria-pressed'), 'true');
+
+	const detailDialog = queryAll(
+		multiFilterDetailDoc,
+		(el) => el.attrs.get('role') === 'dialog' && hasClass(el, 'recipe-dialog')
+	)[0];
+	assert.ok(detailDialog, 'expected mounted RecipeDetail dialog');
+	assert.equal(accessibleName(detailDialog, detailIds), 'Mediterranean Chickpea Skillet');
+
+	const detailCuisineBadge = queryAll(
+		detailDialog,
+		(el) => el.tag === 'button' && hasClass(el, 'cuisine-badge')
+	)[0];
+	assert.ok(detailCuisineBadge, 'expected .cuisine-badge button inside RecipeDetail');
+	assert.equal(detailCuisineBadge.attrs.get('aria-pressed'), 'true');
+	assert.equal(accessibleName(detailCuisineBadge, detailIds), 'Mediterranean');
+
+	const detailTagBadges = queryAll(
+		detailDialog,
+		(el) => el.tag === 'button' && hasClass(el, 'recipe-badge')
+	);
+	assert.deepEqual(
+		detailTagBadges.map((badge) => ({
+			name: accessibleName(badge, detailIds),
+			pressed: badge.attrs.get('aria-pressed')
+		})),
+		[
+			{ name: 'vegetarian', pressed: 'true' },
+			{ name: 'quick', pressed: 'false' }
+		]
+	);
 });
