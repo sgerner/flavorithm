@@ -42,6 +42,7 @@
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import {
 		applyPastedIngredientLines,
+		applyPastedSteps,
 		createDraftBaseline,
 		DRAFT_ADD_INGREDIENT_LABEL,
 		DRAFT_ADD_INGREDIENT_ROW_LABEL,
@@ -120,6 +121,9 @@
 	let pasteIngredientsOpen = $state(false);
 	let pasteIngredientsText = $state('');
 	let pasteIngredientsError = $state('');
+	let pasteStepsOpen = $state(false);
+	let pasteStepsText = $state('');
+	let pasteStepsError = $state('');
 	let tagsText = $state(untrack(() => (session.draft ? session.draft.tags.join(', ') : '')));
 	let quantityInputs = $state(
 		untrack(() =>
@@ -144,6 +148,7 @@
 	let photoInput = $state<HTMLInputElement>();
 	let coverInput = $state<HTMLInputElement>();
 	let pasteIngredientsEl = $state<HTMLTextAreaElement>();
+	let pasteStepsEl = $state<HTMLTextAreaElement>();
 	let heading = $state<HTMLHeadingElement>();
 	let captureFormEl = $state<HTMLFormElement>();
 	let draftFormEl = $state<HTMLFormElement>();
@@ -185,10 +190,14 @@
 		pasteIngredientsOpen = false;
 		pasteIngredientsText = '';
 		pasteIngredientsError = '';
+		pasteStepsOpen = false;
+		pasteStepsText = '';
+		pasteStepsError = '';
 	}
 	export function hasUnappliedInput(): boolean {
 		if (busy || reading || uploadingCover) return true;
 		if (pasteIngredientsText.trim() !== '') return true;
+		if (pasteStepsText.trim() !== '') return true;
 		if (session.draft) {
 			if (tagsText !== session.draft.tags.join(', ')) return true;
 			if (
@@ -259,6 +268,50 @@
 		const row =
 			draftFormEl?.querySelectorAll<HTMLElement>('.draft-ingredient')[applied.firstInsertedIndex];
 		scrollAndFocus(row, row?.querySelector<HTMLInputElement>('.ingredient-name'));
+	}
+	async function commitPastedSteps() {
+		const draft = session.draft;
+		if (!draft) return;
+		const applied = applyPastedSteps(draft.steps, pasteStepsText, {
+			stepSections: draft.stepSections ?? []
+		});
+		if (!applied.ok) {
+			pasteStepsError = applied.error;
+			pasteStepsOpen = true;
+			await tick();
+			if (!alive) return;
+			pasteStepsEl?.focus({ preventScroll: true });
+			return;
+		}
+		draft.steps = applied.steps;
+		draft.stepSections = applied.stepSections;
+		pasteStepsText = '';
+		pasteStepsError = '';
+		pasteStepsOpen = false;
+		await tick();
+		if (!alive) return;
+		const row =
+			draftFormEl?.querySelectorAll<HTMLElement>('.draft-step')[applied.firstInsertedIndex];
+		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('textarea'));
+	}
+	async function handleStepPaste(event: ClipboardEvent, index: number) {
+		const draft = session.draft;
+		if (!draft) return;
+		const text = event.clipboardData?.getData('text/plain') ?? '';
+		if (!/[\r\n]/.test(text)) return;
+		const applied = applyPastedSteps(draft.steps, text, {
+			replaceIndex: index,
+			stepSections: draft.stepSections ?? []
+		});
+		if (!applied.ok) return;
+		event.preventDefault();
+		draft.steps = applied.steps;
+		draft.stepSections = applied.stepSections;
+		await tick();
+		if (!alive) return;
+		const row =
+			draftFormEl?.querySelectorAll<HTMLElement>('.draft-step')[applied.firstInsertedIndex];
+		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('textarea'));
 	}
 	async function postCoverBlob(body: Blob): Promise<string> {
 		const response = await fetch('/api/recipe-covers', {
@@ -829,6 +882,33 @@
 			pasteIngredientsError = '';
 			pasteIngredientsOpen = false;
 		}
+		if (pasteStepsText.trim()) {
+			const applied = applyPastedSteps(draft.steps, pasteStepsText, {
+				stepSections: draft.stepSections ?? []
+			});
+			if (!applied.ok) {
+				const check = validateRecipeDraftFields(draft, {
+					tagsText,
+					checkImage: true,
+					coverPathPattern: COVER_PATH
+				});
+				pasteStepsError = applied.error;
+				pasteStepsOpen = true;
+				if (check.hasDetailErrors) moreDetailsOpen = true;
+				if (check.hasNutritionErrors) nutritionOpen = true;
+				draftSubmitted = true;
+				await tick();
+				if (alive && !focusFirstInvalid(draftFormEl)) {
+					scrollAndFocus(undefined, pasteStepsEl);
+				}
+				return;
+			}
+			draft.steps = applied.steps;
+			draft.stepSections = applied.stepSections;
+			pasteStepsText = '';
+			pasteStepsError = '';
+			pasteStepsOpen = false;
+		}
 		const check = validateRecipeDraftFields(draft, {
 			tagsText,
 			checkImage: true,
@@ -865,7 +945,7 @@
 			const photo = targetSession.photo;
 			const startedOwner = owner;
 			const draftInputs = () =>
-				JSON.stringify([draft, tagsText, quantityInputs, pasteIngredientsText]);
+				JSON.stringify([draft, tagsText, quantityInputs, pasteIngredientsText, pasteStepsText]);
 			const submittedInputs = draftInputs();
 			uploadingCover = true;
 			try {
@@ -1106,8 +1186,8 @@
 				}}>Return to reviewed draft</button
 			>{/if}
 		<p class="field-help" id="import-source-help">
-			Structured recipe links work without AI; unstructured pages, text, and photos require a
-			connected model. You’ll review quantities and steps before saving.
+			Structured recipe text and recipe links work without AI; unstructured pages, rough notes, and
+			photos require a connected model. You’ll review quantities and steps before saving.
 		</p>
 	</form>
 {:else}
@@ -1325,6 +1405,34 @@
 				onclick={() => void addStep()}><Plus size={17} />Add</button
 			>
 		</div>
+		<details class="import-notes" bind:open={pasteStepsOpen}>
+			<summary>Paste steps</summary>
+			<FormField
+				id="import-paste-steps"
+				label="Cooking steps"
+				help="One step per line; section headings and leading step numbers are stripped automatically."
+				error={pasteStepsError}
+			>
+				{#snippet children(field)}
+					<textarea
+						bind:this={pasteStepsEl}
+						bind:value={pasteStepsText}
+						oninput={() => (pasteStepsError = '')}
+						maxlength="20000"
+						rows="4"
+						placeholder={'1. Whisk dry ingredients together.\n2. Fold in wet ingredients until smooth.'}
+						{...field}></textarea>
+				{/snippet}
+			</FormField>
+			<div class="paste-steps-actions">
+				<button
+					class="secondary"
+					type="button"
+					disabled={draft.steps.length >= MAX_DRAFT_STEPS}
+					onclick={() => void commitPastedSteps()}>Add steps</button
+				>
+			</div>
+		</details>
 		{#if draftValidation.stepsList}<p class="error" id="import-steps-error">
 				{draftValidation.stepsList}
 			</p>{/if}
@@ -1349,6 +1457,7 @@
 					/><textarea
 						aria-label={`Step ${i + 1}`}
 						bind:value={draft.steps[i]}
+						onpaste={(event) => void handleStepPaste(event, i)}
 						maxlength="10000"
 						rows="2"
 						{...stepAria.props}></textarea>
@@ -1579,10 +1688,15 @@
 			</p>{:else}<p class="field-help">
 				{draft.provenance === 'web-import'
 					? 'Imported from a recipe webpage.'
-					: 'AI-generated from your input — no recipe webpage was fetched.'}
+					: draft.provenance === 'manual'
+						? 'Imported locally from your pasted recipe text — no webpage or AI model was used.'
+						: 'AI-generated from your input — no recipe webpage was fetched.'}
 			</p>{/if}
-		{#if error || pasteIngredientsError || draftValidation.summary}<p class="error" role="alert">
-				{error || pasteIngredientsError || draftValidation.summary}
+		{#if error || pasteIngredientsError || pasteStepsError || draftValidation.summary}<p
+				class="error"
+				role="alert"
+			>
+				{error || pasteIngredientsError || pasteStepsError || draftValidation.summary}
 			</p>{/if}
 		<div class="draft-footer">
 			<button
@@ -1591,6 +1705,7 @@
 				use:focusHandoff={{ target: '.recipe-dropzone textarea' }}
 				onclick={() => {
 					session.reviewingDraft = false;
+					pasteStepsError = '';
 					draftSubmitted = false;
 					error = '';
 					needsAISettings = false;
@@ -1617,7 +1732,8 @@
 		font-size: 13px;
 		margin-top: 10px;
 	}
-	.paste-ingredients-actions {
+	.paste-ingredients-actions,
+	.paste-steps-actions {
 		margin-bottom: 16px;
 	}
 	.import-notes :global(p.error) {

@@ -10,19 +10,29 @@ import {
 	normalizeName,
 	reconcileShoppingList,
 	recipeForEdit,
+	refreshRecipeShopping,
+	upsertMeal,
 	upsertRecipe
 } from '../src/lib/kitchen-workflows.ts';
+import { formatRecipeShareText } from '../src/lib/recipe-collection.ts';
 import {
+	applyPastedSteps,
 	createDraftBaseline,
+	parseDraftIngredientQuantity,
 	shouldOpenDraftNutrition,
 	validateRecipeDraft
 } from '../src/lib/recipe-draft.ts';
 import {
+	containsEmbeddedUrlScheme,
 	buildStructuredRecipeDraft,
 	extractRecipeUrlFromText,
+	isSectionHeaderLine,
 	isStandaloneRecipeUrl,
+	isStepsSectionHeading,
+	normalizeSteps,
 	parseRecipeIngredientLine,
 	parseRecipeServings,
+	parseStructuredRecipeText,
 	stripDuplicateRecipeTitles
 } from '../src/lib/recipe-scraper.ts';
 import {
@@ -109,6 +119,12 @@ function createRouteEvent(options: {
 }
 
 test('isStandaloneRecipeUrl and extractRecipeUrlFromText scan tokens linearly for share strings, wrappers, and multi-link inputs', () => {
+	assert.equal(containsEmbeddedUrlScheme('Source:https://example.com/recipe'), true);
+	assert.equal(containsEmbeddedUrlScheme('<a href="https://example.com/recipe">Source</a>'), true);
+	assert.equal(containsEmbeddedUrlScheme('Source: Grandma Rose'), false);
+	assert.equal(containsEmbeddedUrlScheme('Source:ftp://example.com/recipe'), true);
+	assert.equal(containsEmbeddedUrlScheme('Nutrition data:'), false);
+	assert.equal(containsEmbeddedUrlScheme('Data:image/png;base64,abc'), true);
 	assert.equal(isStandaloneRecipeUrl('https://www.seriouseats.com/lemon-pasta-recipe'), true);
 	assert.equal(isStandaloneRecipeUrl('  https://example.com/recipes/soup?print=1  '), true);
 	assert.equal(isStandaloneRecipeUrl('Make soup from https://example.com/recipes/soup'), false);
@@ -3762,6 +3778,359 @@ test('POST /api/recipe-import preserves #100 host-AI opt-in and #127 guarded AI 
 		if (prevShared === undefined) delete process.env.FLAVORITHM_HOST_AI_SHARED;
 		else process.env.FLAVORITHM_HOST_AI_SHARED = prevShared;
 	}
+});
+
+test('parseStructuredRecipeText extracts structured recipe text locally without network or AI and returns null on freeform prompts, single ingredients, or URLs', () => {
+	const headedText = [
+		'Crispy Smashed Potatoes with Herbed Yogurt',
+		'Golden baby potatoes over lemony garlic yogurt.',
+		'Servings: 6',
+		'Total Time: 1 hr 15 min',
+		'',
+		'Ingredients:',
+		'- 1 1/2 lb baby potatoes',
+		'- 1/2 cup Greek yogurt',
+		'- ½ tsp sea salt',
+		'- 2 cloves garlic, minced',
+		'',
+		'Instructions:',
+		'1. Boil potatoes until fork-tender.',
+		'2) Smash on an oiled sheet pan and roast until crisp.',
+		'3. Spoon over garlic yogurt and serve.'
+	].join('\n');
+
+	const extracted = parseStructuredRecipeText(headedText);
+	assert.ok(extracted);
+	assert.equal(extracted.recipe.title, 'Crispy Smashed Potatoes with Herbed Yogurt');
+	assert.equal(extracted.recipe.description, 'Golden baby potatoes over lemony garlic yogurt.');
+	assert.equal(extracted.recipe.servings, 6);
+	assert.equal(extracted.recipe.time, 75);
+	assert.equal(extracted.recipe.provenance, 'manual');
+	assert.equal(extracted.recipe.saved, false);
+	assert.equal(extracted.recipe.nutritionStale, true);
+	assert.deepEqual(extracted.recipe.ingredients, [
+		{ name: 'baby potatoes', quantity: 1.5, unit: 'lb' },
+		{ name: 'Greek yogurt', quantity: 0.5, unit: 'cup' },
+		{ name: 'sea salt', quantity: 0.5, unit: 'tsp' },
+		{ name: 'garlic', quantity: 2, unit: 'clove', note: 'minced' }
+	]);
+	assert.deepEqual(extracted.recipe.steps, [
+		'Boil potatoes until fork-tender.',
+		'Smash on an oiled sheet pan and roast until crisp.',
+		'Spoon over garlic yogurt and serve.'
+	]);
+	assert.ok(
+		backend.validateAppState({
+			...createNewUserState(),
+			recipes: [{ ...extracted.recipe, saved: true }]
+		})
+	);
+
+	const headerlessNumbered = [
+		'Quick Garlic Couscous',
+		'1 cup dry couscous',
+		'1 1/4 cups vegetable broth',
+		'1 tbsp olive oil',
+		'1. Bring broth and olive oil to a boil.',
+		'2. Stir in couscous, cover, and steam 5 minutes.'
+	].join('\n');
+	const extractedHeaderless = parseStructuredRecipeText(headerlessNumbered);
+	assert.ok(extractedHeaderless);
+	assert.equal(extractedHeaderless.recipe.title, 'Quick Garlic Couscous');
+	assert.equal(extractedHeaderless.recipe.ingredients.length, 3);
+	assert.equal(extractedHeaderless.recipe.steps.length, 2);
+	assert.equal(extractedHeaderless.recipe.provenance, 'manual');
+
+	for (const nonStructured of [
+		'',
+		'   ',
+		'Make a cozy autumn dinner with sweet potatoes and sage',
+		'2 cups all-purpose flour',
+		'https://recipes.example.com/herbed-soup',
+		'https://recipes.example.com/herbed-soup\nhalve the garlic and skip cilantro',
+		'1 cup lentils, simmer 20 min',
+		'x'.repeat(24_001)
+	]) {
+		assert.equal(parseStructuredRecipeText(nonStructured), null);
+	}
+
+	const withBareSourceUrl = parseStructuredRecipeText(
+		[
+			'https://recipes.example.com/herbed-soup',
+			'Herbed Water Broth',
+			'Prep: 15 min · Whisk herbs into warm water.',
+			'Ingredients:',
+			'1 cup water',
+			'1 pinch sea salt',
+			'Steps:',
+			'1. Boil gently.'
+		].join('\n')
+	);
+	assert.ok(withBareSourceUrl);
+	assert.equal(withBareSourceUrl.recipe.title, 'Herbed Water Broth');
+	assert.equal(withBareSourceUrl.recipe.description, 'Prep: 15 min · Whisk herbs into warm water.');
+	assert.equal(withBareSourceUrl.recipe.time, 30);
+	assert.equal(withBareSourceUrl.recipe.source, 'https://recipes.example.com/herbed-soup');
+
+	const sharedText = formatRecipeShareText({
+		id: 'shared-1',
+		title: 'Lemon Herb Orzo',
+		description: 'Bright weeknight skillet orzo.',
+		image: '',
+		time: 25,
+		servings: 3,
+		cuisine: 'Mediterranean',
+		difficulty: 'Easy',
+		tags: ['weeknight', 'vegetarian'],
+		ingredients: [
+			{ name: 'orzo', quantity: 1.5, unit: 'cup' },
+			{ name: 'lemon juice', quantity: 2, unit: 'tbsp' }
+		],
+		steps: ['Toast orzo in olive oil.', 'Simmer with broth and finish with lemon juice.'],
+		nutrition: {
+			calories: 320,
+			fat: 8,
+			saturatedFat: 1,
+			sodium: 410,
+			carbs: 52,
+			fiber: 3,
+			sugar: 2,
+			protein: 9
+		},
+		source: 'https://recipes.example.com/lemon-orzo',
+		sourceName: 'Grandma Rose',
+		saved: true
+	});
+	const roundTrippedShare = parseStructuredRecipeText(sharedText);
+	assert.ok(roundTrippedShare);
+	assert.equal(roundTrippedShare.recipe.title, 'Lemon Herb Orzo');
+	assert.equal(roundTrippedShare.recipe.description, 'Bright weeknight skillet orzo.');
+	assert.equal(roundTrippedShare.recipe.time, 25);
+	assert.equal(roundTrippedShare.recipe.servings, 3);
+	assert.equal(roundTrippedShare.recipe.cuisine, 'Mediterranean');
+	assert.equal(roundTrippedShare.recipe.difficulty, 'Easy');
+	assert.deepEqual(roundTrippedShare.recipe.tags, ['weeknight', 'vegetarian']);
+	assert.equal(roundTrippedShare.recipe.source, 'https://recipes.example.com/lemon-orzo');
+	assert.equal(roundTrippedShare.recipe.sourceName, 'Grandma Rose');
+	assert.deepEqual(roundTrippedShare.recipe.ingredients, [
+		{ name: 'orzo', quantity: 1.5, unit: 'cup' },
+		{ name: 'lemon juice', quantity: 2, unit: 'tbsp' }
+	]);
+	assert.deepEqual(roundTrippedShare.recipe.steps, [
+		'Toast orzo in olive oil.',
+		'Simmer with broth and finish with lemon juice.'
+	]);
+
+	const sectionedShareText = formatRecipeShareText({
+		id: 'shared-sectioned',
+		title: 'Sunday Cinnamon Rolls',
+		description: 'Soft brioche rolls with cream cheese glaze.',
+		image: '',
+		time: 90,
+		servings: 8,
+		cuisine: 'American',
+		difficulty: 'Medium',
+		tags: ['baking'],
+		ingredients: [
+			{ name: 'all-purpose flour', quantity: 3.5, unit: 'cup', note: 'sifted', section: 'Dough' },
+			{ name: 'cream cheese', quantity: 4, unit: 'oz', note: 'softened', section: 'Frosting' }
+		],
+		steps: ['Knead dough until smooth.', 'Bake rolls and spread frosting warm.'],
+		stepSections: ['Dough', 'Bake & Frost'],
+		nutrition: {
+			calories: 380,
+			fat: 11,
+			saturatedFat: 6,
+			sodium: 290,
+			carbs: 62,
+			fiber: 2,
+			sugar: 21,
+			protein: 7
+		},
+		saved: true
+	});
+	const roundTrippedSectioned = parseStructuredRecipeText(sectionedShareText);
+	assert.ok(roundTrippedSectioned);
+	assert.deepEqual(roundTrippedSectioned.recipe.ingredients, [
+		{ name: 'all-purpose flour', quantity: 3.5, unit: 'cup', note: 'sifted', section: 'Dough' },
+		{ name: 'cream cheese', quantity: 4, unit: 'oz', note: 'softened', section: 'Frosting' }
+	]);
+	assert.deepEqual(roundTrippedSectioned.recipe.steps, [
+		'Knead dough until smooth.',
+		'Bake rolls and spread frosting warm.'
+	]);
+	assert.deepEqual(roundTrippedSectioned.recipe.stepSections, ['Dough', 'Bake & Frost']);
+});
+
+test('parseStructuredRecipeText honors #177 colon headers, yield container rules, and #226 bracketed category markers in linear time', () => {
+	assert.equal(isSectionHeaderLine('For the glaze:'), true);
+	assert.equal(isSectionHeaderLine('[Produce]'), true);
+	assert.equal(isSectionHeaderLine('- [Dairy, eggs]'), true);
+	assert.equal(isSectionHeaderLine('[]'), true);
+	assert.equal(isStepsSectionHeading('Directions:'), true);
+	assert.deepEqual(normalizeSteps(['1. Simmer gently.', 'Step 2: Plate.', '• Garnish.']), [
+		'Simmer gently.',
+		'Plate.',
+		'Garnish.'
+	]);
+
+	const bracketAndColonRecipe = [
+		'Avocado Cheddar Melt',
+		'Yield: 1 loaf',
+		'Ingredients:',
+		'[Produce]',
+		'- 2 avocados [Produce]',
+		'For the filling:',
+		'- [Dairy, eggs]',
+		'[]',
+		'- 1/2 lb sharp cheddar [Dairy, eggs]',
+		'- 1 pinch chili flakes [spices [smoked]]',
+		'Directions:',
+		'[Assembly]',
+		'1. Mash avocados with chili flakes.',
+		'2. Melt cheddar over toast.'
+	].join('\n');
+
+	const loafParsed = parseStructuredRecipeText(bracketAndColonRecipe);
+	assert.ok(loafParsed);
+	assert.equal(loafParsed.recipe.servings, 4);
+	assert.equal(loafParsed.recipe.nutritionStale, true);
+	assert.equal(
+		shouldOpenDraftNutrition(loafParsed.recipe, createDraftBaseline(loafParsed.recipe)),
+		true
+	);
+	assert.ok(loafParsed.assumptions.some((note) => /Servings were not listed/i.test(note)));
+	assert.deepEqual(loafParsed.recipe.ingredients, [
+		{ name: 'avocados', quantity: 2, unit: 'each' },
+		{ name: 'sharp cheddar', quantity: 0.5, unit: 'lb', section: 'For the filling' },
+		{
+			name: 'chili flakes [spices [smoked]]',
+			quantity: 1,
+			unit: 'pinch',
+			section: 'For the filling'
+		}
+	]);
+	assert.deepEqual(loafParsed.recipe.steps, [
+		'Mash avocados with chili flakes.',
+		'Melt cheddar over toast.'
+	]);
+
+	const slicedLoafParsed = parseStructuredRecipeText(
+		bracketAndColonRecipe.replace('Yield: 1 loaf', 'Yield: 1 loaf, 12 slices')
+	);
+	assert.ok(slicedLoafParsed);
+	assert.equal(slicedLoafParsed.recipe.servings, 12);
+	assert.equal(
+		slicedLoafParsed.assumptions.some((note) => /Servings were not listed/i.test(note)),
+		false
+	);
+
+	const allColonHeadersText = [
+		'Two-Part Pastry',
+		'Servings: 4',
+		'Ingredients:',
+		'Batter:',
+		'Glaze:',
+		'Steps:',
+		'1. Bake batter and brush glaze.'
+	].join('\n');
+	const allColonParsed = parseStructuredRecipeText(allColonHeadersText);
+	assert.ok(allColonParsed);
+	assert.deepEqual(
+		allColonParsed.recipe.ingredients.map((item) => item.name),
+		['Batter', 'Glaze']
+	);
+
+	const pathologicalLine = `1 cup flour ${'['.repeat(20_000)}`;
+	const startedAt = performance.now();
+	const parsedPathological = parseRecipeIngredientLine(pathologicalLine);
+	const elapsedMs = performance.now() - startedAt;
+	assert.equal(parsedPathological.ingredient.quantity, 1);
+	assert.equal(parsedPathological.ingredient.unit, 'cup');
+	assert.ok(elapsedMs < 50, `expected linear bracket scan under 50ms, took ${elapsedMs}ms`);
+});
+
+test('#160 culinary shopping units and #97 meal planning with opt-in fractional pantry deductions compose with #211 quantity parser, step paste, and local text import', () => {
+	const extracted = parseStructuredRecipeText(
+		[
+			'Herbed Chickpea Skillet',
+			'Servings: 4',
+			'Time: 25 min',
+			'Ingredients:',
+			'1/2 cup olive oil [Oils]',
+			'2 cloves garlic',
+			'Instructions:',
+			'1. Warm oil.'
+		].join('\n')
+	);
+	assert.ok(extracted);
+
+	const draft = structuredClone(extracted.recipe);
+	const baseline = createDraftBaseline(draft);
+	const updatedQty = parseDraftIngredientQuantity('1/3');
+	assert.equal(updatedQty, 0.333333);
+	draft.ingredients[0].quantity = updatedQty!;
+
+	const pastedSteps = applyPastedSteps(draft.steps, '1. Simmer garlic in olive oil.\n2. Serve.');
+	assert.equal(pastedSteps.ok, true);
+	if (!pastedSteps.ok) return;
+	draft.steps = pastedSteps.steps;
+
+	const validated = validateRecipeDraft(draft, { baseline, assumptions: extracted.assumptions });
+	assert.equal(validated.ok, true);
+	if (!validated.ok) return;
+
+	const now = new Date('2026-12-05T18:30:00.000Z');
+	let state = createNewUserState();
+	state.pantry = [
+		{ id: 'p-oil', name: 'olive oil', quantity: 1, unit: 'cup', category: 'Oils' },
+		{ id: 'p-garlic', name: 'garlic', quantity: 5, unit: 'clove', category: 'Produce' }
+	];
+	const savedRecipe = { ...validated.recipe, saved: true };
+	state.recipes = [savedRecipe];
+
+	state = upsertMeal(
+		state,
+		{
+			id: 'meal-skillet',
+			date: '2026-12-05',
+			slot: 'Dinner',
+			recipeId: savedRecipe.id,
+			servings: 6
+		},
+		now
+	);
+	state = refreshRecipeShopping(state, savedRecipe.id, now, { force: true });
+
+	const directShopping = buildShoppingList([savedRecipe], [], state.meals, now);
+	assert.deepEqual(
+		directShopping.map((item) => ({ name: item.name, unit: item.unit, quantity: item.quantity })),
+		[
+			{ name: 'garlic', unit: 'clove', quantity: 3 },
+			{ name: 'olive oil', unit: 'cup', quantity: 0.5 }
+		]
+	);
+
+	// Completing without pantry deduction leaves pantry untouched.
+	const withoutDeduction = completeMeal(
+		state,
+		'meal-skillet',
+		{ deductPantry: false, leftoverServings: 0 },
+		now
+	);
+	assert.equal(withoutDeduction.pantry[0].quantity, 1);
+	assert.equal(withoutDeduction.pantry[1].quantity, 5);
+
+	// Completing with opt-in pantry deduction subtracts scaled fractional quantities with 6-decimal precision (1 - 0.333333 * 1.5 = 0.500001).
+	const withDeduction = completeMeal(
+		state,
+		'meal-skillet',
+		{ deductPantry: true, leftoverServings: 0 },
+		now
+	);
+	assert.equal(withDeduction.pantry[0].quantity, 0.500001);
+	assert.equal(withDeduction.pantry[1].quantity, 2);
+	assert.ok(backend.validateAppState(withDeduction));
 });
 
 test('importRecipeFromUrl retains credential-free HTTPS og:image covers up to 4,000 chars when JSON-LD lacks an image', async () => {
