@@ -10,6 +10,7 @@
 		filterPickerOptions,
 		focusPickerState,
 		inputPickerState,
+		resolvePickerPlaceholder,
 		resolvePickerValue,
 		stepPickerActive,
 		type PickerOption
@@ -96,7 +97,7 @@
 			aria-describedby={describedBy}
 			aria-invalid="false"
 			value={resolvePickerValue({ options, value, fallback, query, filtering })}
-			{placeholder}
+			placeholder={resolvePickerPlaceholder({ placeholder, value, fallback })}
 			{disabled}
 			autocomplete="off"
 			spellcheck="false"

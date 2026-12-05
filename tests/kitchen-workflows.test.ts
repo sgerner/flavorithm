@@ -6438,3 +6438,46 @@ test('custom range refreshes retain full restock floors while checked purchases 
 		)
 	);
 });
+
+test('upsertRecipe and Basil recipe.upsert prepend brand-new recipes for Recently added order while updating existing recipes in place', () => {
+	const existingOlder = recipe({ id: 'older-recipe', title: 'Older Soup', saved: true });
+	const existingMiddle = recipe({ id: 'middle-recipe', title: 'Middle Salad', saved: true });
+	const baseState = state({ recipes: [existingOlder, existingMiddle] });
+
+	const brandNew = recipe({ id: 'basil-creation', title: 'Basil Lemon Risotto', saved: true });
+	const afterCreate = upsertRecipe(baseState, brandNew);
+	assert.deepEqual(
+		afterCreate.recipes.map((item) => item.id),
+		['basil-creation', 'older-recipe', 'middle-recipe']
+	);
+	assert.deepEqual(
+		recipeCollectionMod.sortRecipes(afterCreate.recipes, 'recent').map((item) => item.id),
+		['basil-creation', 'older-recipe', 'middle-recipe']
+	);
+
+	// Updating an existing recipe preserves array order
+	const afterEdit = upsertRecipe(afterCreate, {
+		...existingMiddle,
+		title: 'Updated Middle Salad'
+	});
+	assert.deepEqual(
+		afterEdit.recipes.map((item) => item.id),
+		['basil-creation', 'older-recipe', 'middle-recipe']
+	);
+	assert.equal(afterEdit.recipes[2]?.title, 'Updated Middle Salad');
+
+	// Basil recipe.upsert command uses upsertRecipe and prepends brand-new creations
+	const basilApplied = applyButlerCommands(afterEdit, [
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...recipe({ id: 'basil-second', title: 'Basil Herb Flatbread' }),
+				saved: true
+			}
+		}
+	]);
+	assert.deepEqual(
+		basilApplied.state.recipes.map((item) => item.id),
+		['basil-second', 'basil-creation', 'older-recipe', 'middle-recipe']
+	);
+});
