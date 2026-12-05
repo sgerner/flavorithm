@@ -43,6 +43,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -373,6 +374,7 @@ function compileServerModule(
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/discovery.ts': discoveryMod,
@@ -1655,6 +1657,7 @@ const hookedPageSource = injectScriptHook(rawPageSource, pageHookCode);
 const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPageSource, {
 	...dialogPrimitivesMap,
 	'#lib/components/FormField.svelte': formFieldMod,
+	'#lib/components/BasilAvatar.svelte': { default: noopComponent },
 	'#lib/components/ToggleButton.svelte': noopComponent,
 	'#lib/components/DisclosureButton.svelte': noopComponent,
 	'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
@@ -2148,6 +2151,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
@@ -2169,6 +2173,8 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/client-sync.ts': syncMod,
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/components/BasilAvatar.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
@@ -2872,7 +2878,10 @@ function compileClientScriptModule(
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/status.ts': statusMod,
 		'#lib/aria-labels.ts': ariaLabelsMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/BasilAvatar.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
@@ -3685,6 +3694,10 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/components/StatusRegion.svelte': { default: noopComponent },
 		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/BasilAvatar.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
@@ -3724,6 +3737,7 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },

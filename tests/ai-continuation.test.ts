@@ -39,6 +39,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
@@ -531,6 +532,7 @@ function injectContinuationHook(svelteSource: string): string {
 		set voiceTarget(value: any) { voiceTarget = value; },
 		setVoiceCapture(value: any) { voiceCapture = value; },
 		setRecipeEditor(value: any) { recipeEditor = value; },
+		setRecipeImportComponent(value: any) { RecipeImportComponent = value; },
 		addIngredients,
 		startPantryEdit,
 		savePantryEdit,
@@ -696,6 +698,7 @@ type PageContinuationApi = {
 		handleEscape?: (event: KeyboardEvent) => void;
 		requestCancel?: () => Promise<void> | void;
 	}) => void;
+	setRecipeImportComponent: (value: unknown) => void;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
 	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
@@ -828,6 +831,7 @@ function createReactivePage(options?: {
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
@@ -3281,6 +3285,7 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -3316,6 +3321,7 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/recipe-scraper.ts': scraperMod
 	};
 	const compileSsrComponent = (filename: string) => {
@@ -3470,9 +3476,18 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		assert.match(stackedOverEditorHtml, /<div inert(?:\s|>|=)/);
 		assert.match(stackedOverEditorHtml, /3 cloves garlic/);
 
-		// RecipeImport inside modal === 'import' renders Use voice alongside scanBusy prop
+		// RecipeImport inside modal === 'import' renders lazy status before load and Use voice alongside scanBusy prop once loaded
+		const importFallbackHtml = renderPageHtml((api) => {
+			api.user = { ...userA };
+			api.modal = 'import';
+			api.scanBusy = true;
+		});
+		assert.match(importFallbackHtml, /Opening recipe import…/);
 		const importBusyHtml = renderPageHtml((api) => {
 			api.user = { ...userA };
+			api.setRecipeImportComponent(
+				(scanSsrModMap['#lib/components/RecipeImport.svelte'] as { default: unknown }).default
+			);
 			api.modal = 'import';
 			api.scanBusy = true;
 		});

@@ -27,6 +27,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -2740,6 +2741,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
@@ -2758,6 +2760,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/status.ts': statusMod,
 		'#lib/components/ModalDialog.svelte': { default: noop },
 		'#lib/components/DialogCloseButton.svelte': { default: noop },
+		'#lib/components/BasilAvatar.svelte': { default: noop },
 		'#lib/components/MobileDrawer.svelte': { default: noop },
 		'#lib/components/FormField.svelte': { default: noop },
 		'#lib/components/RecipeDetail.svelte': { default: noop },
@@ -2923,6 +2926,14 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		pressEscape();
 		await flushMicrotasks();
 		assert.equal(butlerClosed, 1);
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.mobileNav, true);
+
+		// 5b. Window Escape before ButlerChat loads dismisses the fallback Basil panel while keeping mobileNav open.
+		api.butlerChat = undefined;
+		api.butlerOpen = true;
+		pressEscape();
+		await flushMicrotasks();
 		assert.equal(api.butlerOpen, false);
 		assert.equal(api.mobileNav, true);
 

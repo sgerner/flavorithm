@@ -25,6 +25,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -918,7 +919,7 @@ test('browser dictation stays active across pauses and appends multiple phrases 
 test('voice dialog context helpers preserve pantry/import across Settings and Sign-in redirects and open import for recipe dictation', () => {
 	// Pantry missing cloud key -> redirects to Settings and restores pantry on close
 	const pantryPlan = planVoiceStart({
-		forRecipe: false,
+		target: 'pantry',
 		modal: 'pantry',
 		provider: 'groq',
 		localAvailable: false,
@@ -938,7 +939,7 @@ test('voice dialog context helpers preserve pantry/import across Settings and Si
 
 	// Recipe dictation started with no dialog open -> targets and remembers import
 	const recipeNoModal = planVoiceStart({
-		forRecipe: true,
+		target: 'import',
 		modal: '',
 		provider: 'deepgram',
 		localAvailable: false,
@@ -958,7 +959,7 @@ test('voice dialog context helpers preserve pantry/import across Settings and Si
 
 	// Signed-out cloud voice redirects to auth and restores originating dialog
 	const authRedirect = planVoiceStart({
-		forRecipe: false,
+		target: 'pantry',
 		modal: 'pantry',
 		provider: 'groq',
 		localAvailable: false,
@@ -1007,6 +1008,7 @@ test('voice dialog context helpers preserve pantry/import across Settings and Si
 	shoppingText = appendDictatedText('shopping', shoppingText, '2 lemons.');
 	shoppingText = appendDictatedText('shopping', shoppingText, 'olive oil.');
 	assert.equal(shoppingText, '2 lemons, olive oil.');
+	assert.equal(appendVoiceTranscript('milk;', '2 avocados'), 'milk, 2 avocados');
 
 	let importText = '1 tbsp olive oil\n';
 	importText = appendDictatedText('import', importText, '2 cloves garlic');
@@ -1713,6 +1715,7 @@ function createVoicePageHarness(options: {
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,

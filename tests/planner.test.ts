@@ -25,6 +25,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import {
 	calendarDayScrollLeft,
@@ -194,6 +195,9 @@ function injectPlannerHook(svelteSource: string): string {
 		deleteAccount,
 		leaveHousehold,
 		refreshAuth,
+		warmModal,
+		warmSettings,
+		applyButler,
 		get editingRecipeMode() { return editingRecipeMode; },
 		set editingRecipeMode(value: 'create' | 'edit') { editingRecipeMode = value; },
 		setRecipeEditor: (value: { requestCancel: () => void | Promise<void> } | undefined) => {
@@ -203,6 +207,8 @@ function injectPlannerHook(svelteSource: string): string {
 		set resumeDialog(value: string) { resumeDialog = value as any; },
 		get butlerOpen() { return butlerOpen; },
 		set butlerOpen(value: boolean) { butlerOpen = value; },
+		get pinnedButlerRecipeId() { return pinnedButlerRecipeId; },
+		askBasilFromRecipe,
 		setButlerChat: (value: { close: () => void | Promise<void> } | undefined) => {
 			butlerChat = value as any;
 		},
@@ -259,7 +265,6 @@ function injectPlannerHook(svelteSource: string): string {
 		openDuplicateRecipe,
 		openRecipeEditor,
 		refreshNutrition,
-		applyButler,
 		get busy() { return busy; },
 		set hostAIModel(model: string | null) {
 			chatGPT = {
@@ -512,10 +517,15 @@ type PlannerHarnessApi = {
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
 	leaveHousehold: () => Promise<void>;
 	refreshAuth: () => Promise<unknown>;
+	warmModal: (key: string) => void;
+	warmSettings: () => void;
+	applyButler: (commands: unknown[], expectedSnapshot: string) => Promise<string>;
 	editingRecipeMode: 'create' | 'edit';
 	setRecipeEditor: (value: { requestCancel: () => void | Promise<void> } | undefined) => void;
 	resumeDialog: string;
 	butlerOpen: boolean;
+	readonly pinnedButlerRecipeId: string | undefined;
+	askBasilFromRecipe: (recipe: Recipe, servings: number) => void;
 	setButlerChat: (value: { close: () => void | Promise<void> } | undefined) => void;
 	mobileNav: boolean;
 	pantryDraft: workflowsMod.PantryDraft | null;
@@ -565,7 +575,6 @@ type PlannerHarnessApi = {
 	openDuplicateRecipe: (recipe: Recipe, servings?: number) => void;
 	openRecipeEditor: (recipe: Recipe) => void;
 	refreshNutrition: () => Promise<void>;
-	applyButler: (commands: unknown[], expectedSnapshot: string) => string;
 	readonly busy: boolean;
 	hostAIModel: string | null;
 	exportList: () => Promise<void>;
@@ -780,11 +789,12 @@ function createModuleMap() {
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
-		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
@@ -807,6 +817,7 @@ function createModuleMap() {
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/state-schema.ts': stateSchemaMod,
+		'#lib/components/BasilAvatar.svelte': noopComponentModule,
 		'#lib/components/ModalDialog.svelte': modalDialogModule,
 		'#lib/components/MobileDrawer.svelte': noopComponentModule,
 		'#lib/components/ToggleButton.svelte': noopComponentModule,
@@ -823,7 +834,7 @@ function createModuleMap() {
 		'#lib/components/RecipeImport.svelte': {
 			__esModule: true,
 			default: noopComponent,
-			emptyImportSession: importSessionMod.emptyImportSession
+			...importSessionMod
 		}
 	} as Record<string, unknown>;
 }
@@ -2486,6 +2497,261 @@ test('calendarDayScrollLeft aligns tablet cards inside border-left and clamps at
 	);
 });
 
+test('+page.svelte warmModal, warmSettings, offline idle reschedule, and applyButler chunk failure handling', async () => {
+	const modMap = createModuleMap();
+	const chunkLoads: string[] = [];
+	let failButlerChunk = true;
+	let mountCleanup: (() => void) | undefined;
+	modMap.svelte = {
+		...svelte,
+		onMount: (fn: () => (() => void) | void) => {
+			mountCleanup = fn() ?? undefined;
+		}
+	};
+
+	const trackedChunks = new Set([
+		'#lib/components/RecipeDetail.svelte',
+		'#lib/components/RecipeImport.svelte',
+		'#lib/components/ButlerChat.svelte',
+		'#lib/components/AIConnection.svelte',
+		'#lib/components/VoiceSettings.svelte',
+		'#lib/components/RecipeEditor.svelte',
+		'#lib/butler.ts',
+		'#lib/voice-capture.ts'
+	]);
+
+	const navState: {
+		onLine: boolean;
+		connection: { saveData: boolean; effectiveType?: string };
+	} = {
+		onLine: true,
+		connection: { saveData: true, effectiveType: '4g' }
+	};
+	const idleScheduled = new Map<number, () => void>();
+	const idleCancelled: number[] = [];
+	let nextIdleId = 1;
+	const windowListeners = new Map<string, Set<() => void>>();
+
+	const exports: { default?: any } = {};
+	let api!: PlannerHarnessApi;
+	let initialized = false;
+	const storage = makeMemoryStorage() as unknown as Storage;
+	storage.setItem('flavorithm-started', 'yes');
+
+	const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (initialized && trackedChunks.has(id)) {
+				chunkLoads.push(id);
+				if (id === '#lib/butler.ts' && failButlerChunk) {
+					throw new TypeError('Failed to fetch dynamically imported module: butler.js');
+				}
+			}
+			if (id in modMap) return modMap[id];
+			throw new Error(`Unexpected planner dependency ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		TypeError,
+		Promise,
+		URL,
+		Response,
+		Request,
+		AbortController,
+		AbortSignal,
+		crypto,
+		console,
+		setTimeout: (fn: () => void, ms?: number) => {
+			const handle = setTimeout(() => {
+				pendingTimers.delete(handle);
+				fn();
+			}, ms);
+			pendingTimers.add(handle);
+			return handle;
+		},
+		clearTimeout: (handle: ReturnType<typeof setTimeout>) => {
+			pendingTimers.delete(handle);
+			clearTimeout(handle);
+		},
+		setInterval: (fn: (...args: unknown[]) => void, ms?: number) => setInterval(fn, ms).unref(),
+		clearInterval,
+		requestIdleCallback: (cb: () => void) => {
+			const id = nextIdleId++;
+			idleScheduled.set(id, cb);
+			return id;
+		},
+		cancelIdleCallback: (id: number) => {
+			idleCancelled.push(id);
+			idleScheduled.delete(id);
+		},
+		localStorage: storage,
+		navigator: navState,
+		document: {
+			documentElement: {
+				dataset: {},
+				style: { setProperty: () => {}, removeProperty: () => {} },
+				classList: { toggle: () => {} }
+			},
+			visibilityState: 'visible',
+			activeElement: null,
+			getElementById: () => null,
+			addEventListener: () => {},
+			removeEventListener: () => {}
+		},
+		window: {
+			location: {
+				href: 'http://127.0.0.1:4173/',
+				assign: () => {},
+				reload: () => {}
+			},
+			history: { replaceState: () => {} },
+			scrollTo: () => {},
+			setInterval: (fn: (...args: unknown[]) => void, ms?: number) => setInterval(fn, ms).unref(),
+			clearInterval,
+			addEventListener: (type: string, fn: () => void) => {
+				if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+				windowListeners.get(type)!.add(fn);
+			},
+			removeEventListener: (type: string, fn: () => void) => {
+				windowListeners.get(type)?.delete(fn);
+			}
+		},
+		fetch: async (input: unknown) => {
+			const url = String(input);
+			if (url === '/api/auth') {
+				return new Response(
+					JSON.stringify({
+						user: null,
+						authMode: 'local',
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	};
+	sandbox.globalThis = sandbox;
+	sandbox.__onPlannerInit = (instance: PlannerHarnessApi) => {
+		api = instance;
+	};
+	runInNewContext(clientScriptJs, sandbox);
+	const dispose = svelteClient.effect_root(() => {
+		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+	});
+	initialized = true;
+
+	try {
+		// 1. With saveData = true (or effectiveType = 2g), neither initial idle nor hover/focus warms chunks.
+		assert.equal(idleScheduled.size, 0);
+		api.warmModal('recipeDetail');
+		api.warmSettings();
+		navState.connection = { saveData: false, effectiveType: '2g' };
+		api.warmModal('recipeImport');
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.deepEqual([...chunkLoads], []);
+
+		// 2. With saveData = false and 4g, hover/focus warms and deduplicates.
+		navState.connection = { saveData: false, effectiveType: '4g' };
+		api.warmModal('recipeDetail');
+		api.warmModal('recipeDetail');
+		api.warmSettings();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.deepEqual(
+			[...chunkLoads],
+			[
+				'#lib/components/RecipeDetail.svelte',
+				'#lib/components/VoiceSettings.svelte',
+				'#lib/components/AIConnection.svelte'
+			]
+		);
+
+		// 3. Online/offline window events schedule, cancel on offline, and reschedule remaining chunks on online.
+		for (const fn of windowListeners.get('online') ?? []) fn();
+		assert.equal(idleScheduled.size, 1);
+		// Run first idle slice (recipeDetail is already cached, so 0 new loads; next slice queues recipeImport).
+		const [[firstId, firstCb]] = idleScheduled.entries();
+		idleScheduled.delete(firstId);
+		firstCb();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		const [[secondId, secondCb]] = idleScheduled.entries();
+		idleScheduled.delete(secondId);
+		secondCb();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(chunkLoads.includes('#lib/components/RecipeImport.svelte'), true);
+		assert.equal(idleScheduled.size, 1);
+
+		const pendingBeforeOffline = [...idleScheduled.keys()][0];
+		navState.onLine = false;
+		for (const fn of windowListeners.get('offline') ?? []) fn();
+		assert.equal(idleCancelled.includes(pendingBeforeOffline), true);
+		assert.equal(idleScheduled.size, 0);
+
+		navState.onLine = true;
+		for (const fn of windowListeners.get('online') ?? []) fn();
+		assert.equal(idleScheduled.size, 1);
+
+		// 4. applyButler maps dynamic butlerCommands chunk failures to a friendly message, then retries cleanly.
+		const command = {
+			type: 'shopping.upsert',
+			item: { id: 'shop-lemons', name: 'lemons', quantity: 2, unit: 'piece', checked: false }
+		};
+		const snapshot = JSON.stringify(api.kitchen);
+		await assert.rejects(() => api.applyButler([command], snapshot), {
+			message: 'Could not load Basil’s kitchen actions. Check your connection and try again.'
+		});
+		assert.equal(JSON.stringify(api.kitchen), snapshot);
+
+		failButlerChunk = false;
+		const nextSnapshot = await api.applyButler([command], snapshot);
+		assert.notEqual(nextSnapshot, snapshot);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.name.toLowerCase() === 'lemons'),
+			true
+		);
+
+		// 5. Cold Ask Basil handoff from RecipeDetail opens lazy ButlerChat and Escape on fallback restores pinned recipe.
+		const handoffRecipe = api.kitchen.recipes[0]!;
+		const readSelected = (): Recipe | null => api.selected;
+		api.selected = handoffRecipe;
+		api.selectedDetailTab = 'nutrition';
+		api.askBasilFromRecipe(handoffRecipe, 5);
+		assert.equal(readSelected(), null);
+		assert.equal(api.butlerOpen, true);
+		assert.equal(api.pinnedButlerRecipeId, handoffRecipe.id);
+		api.handleWindowKeydown({ key: 'Escape', defaultPrevented: false } as KeyboardEvent);
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+		assert.equal(readSelected()?.id, handoffRecipe.id);
+		assert.equal(api.selectedMealServings, 5);
+		assert.equal(api.selectedDetailTab, 'nutrition');
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(chunkLoads.includes('#lib/components/ButlerChat.svelte'), true);
+		assert.equal(api.butlerOpen, false);
+	} finally {
+		mountCleanup?.();
+		dispose();
+		for (const handle of pendingTimers) clearTimeout(handle);
+		statusMod.resetStatus();
+	}
+});
+
 test('page notify scopes undo toasts to userId:householdId and suppresses undo across account, household, logout, and deleteAccount changes', async () => {
 	statusMod.resetStatus();
 	const currentToast = () => statusMod.statusStore.state.toast;
@@ -3417,7 +3683,7 @@ test('+page.svelte duplicates saved and unsaved recipes non-destructively, enfor
 
 		// 5. Basil applyButler executes recipe.duplicate and recipe.share effects after confirmation
 		const snapshotBeforeButler = JSON.stringify(api.kitchen);
-		api.applyButler(
+		await api.applyButler(
 			[{ type: 'recipe.duplicate', id: unsavedDiscovery.id, servings: 6 }],
 			snapshotBeforeButler
 		);
@@ -3429,7 +3695,7 @@ test('+page.svelte duplicates saved and unsaved recipes non-destructively, enfor
 		api.editingRecipe = null;
 
 		const snapshotBeforeButlerShare = JSON.stringify(api.kitchen);
-		api.applyButler(
+		await api.applyButler(
 			[{ type: 'recipe.share', id: unsavedDiscovery.id, servings: 4 }],
 			snapshotBeforeButlerShare
 		);
