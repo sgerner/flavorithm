@@ -304,6 +304,12 @@ const NON_HTTP_COLON_SCHEMES = [
 	'about:'
 ];
 
+export function containsEmbeddedUrlScheme(value: string): boolean {
+	return (
+		value.includes('://') || /\b(?:javascript|data|vbscript|mailto|tel|blob|about):\S/i.test(value)
+	);
+}
+
 function isScannerWhitespace(code: number): boolean {
 	return (
 		code <= 32 ||
