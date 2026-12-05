@@ -4292,6 +4292,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchedQuery, '');
 		assert.equal(api.searchResults.length, 0);
 
+		api.openOnlineSearch();
 		api.searchQuery = 'enchiladas';
 		await api.internetSearch();
 		assert.equal(api.searchResults.length, 1);
@@ -4303,6 +4304,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchedQuery, '');
 		assert.equal(api.searchResults.length, 0);
 
+		api.openOnlineSearch();
 		api.searchQuery = 'enchiladas';
 		await api.internetSearch();
 		assert.equal(api.searchResults.length, 1);
@@ -4311,6 +4313,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchedQuery, '');
 		assert.equal(api.searchResults.length, 0);
 
+		api.openOnlineSearch();
 		api.searchQuery = 'enchiladas';
 		await api.internetSearch();
 		assert.equal(api.searchResults.length, 1);
@@ -4320,6 +4323,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchedQuery, '');
 		assert.equal(api.searchResults.length, 0);
 
+		api.openOnlineSearch();
 		api.searchQuery = 'enchiladas';
 		await api.internetSearch();
 		assert.equal(api.searchResults.length, 1);
@@ -4328,6 +4332,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		assert.equal(api.searchedQuery, '');
 		assert.equal(api.searchResults.length, 0);
 
+		api.openOnlineSearch();
 		api.searchQuery = 'enchiladas';
 		await api.internetSearch();
 		assert.equal(api.searchResults.length, 1);
