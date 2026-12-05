@@ -7,6 +7,7 @@ const validPublicHttpsUrls = new Set<string>();
 
 function isPublicHttpsUrl(value: string): boolean {
 	if (!value || validPublicHttpsUrls.has(value)) return true;
+	if (!/^[\u0000-\u0020]*https:/i.test(value)) return false;
 	try {
 		const url = new URL(value);
 		const valid = url.protocol === 'https:' && !url.username && !url.password;
@@ -142,6 +143,9 @@ export const appStateSchema = z.object({
 				checked: z.boolean(),
 				category: z.string().max(100).optional(),
 				sourceKey: z.string().max(200).optional(),
+				requirementKey: z.string().max(260).optional(),
+				requirementQuantity: z.number().min(0).max(10_000_000_000).optional(),
+				customized: z.boolean().optional(),
 				sample: z.boolean().optional(),
 				restockQuantity: z.number().positive().max(1_000_000).optional(),
 				restockUnit: z.string().max(40).optional(),
@@ -149,6 +153,13 @@ export const appStateSchema = z.object({
 			})
 		)
 		.max(1_000),
+	dismissedShopping: z
+		.record(z.string().min(1).max(200), z.record(z.string().min(1).max(260), z.boolean()))
+		.refine((scopes) => Object.keys(scopes).length <= 200)
+		.refine((scopes) =>
+			Object.values(scopes).every((entries) => Object.keys(entries).length <= 1_000)
+		)
+		.optional(),
 	preferences: preferencesSchema
 });
 
@@ -258,6 +269,27 @@ function isFastValidRecipe(recipe: unknown): boolean {
 	return true;
 }
 
+function isFastValidDismissedShopping(value: unknown): boolean {
+	if (!isPlainObject(value)) return false;
+	const scopeKeys = Object.keys(value);
+	if (scopeKeys.length > 200) return false;
+	for (let i = 0; i < scopeKeys.length; i += 1) {
+		const scopeKey = scopeKeys[i];
+		if (!isBoundedString(scopeKey, 1, 200)) return false;
+		const entries = value[scopeKey];
+		if (!isPlainObject(entries)) return false;
+		const entryKeys = Object.keys(entries);
+		if (entryKeys.length > 1_000) return false;
+		for (let j = 0; j < entryKeys.length; j += 1) {
+			const entryKey = entryKeys[j];
+			if (!isBoundedString(entryKey, 1, 260) || typeof entries[entryKey] !== 'boolean') {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 function isFastValidKitchenState(value: unknown): boolean {
 	if (!isPlainObject(value)) return false;
 	if (!Array.isArray(value.pantry) || value.pantry.length > 1_000) return false;
@@ -328,6 +360,10 @@ function isFastValidKitchenState(value: unknown): boolean {
 			typeof item.checked !== 'boolean' ||
 			(item.category !== undefined && !isBoundedString(item.category, 0, 100)) ||
 			(item.sourceKey !== undefined && !isBoundedString(item.sourceKey, 0, 200)) ||
+			(item.requirementKey !== undefined && !isBoundedString(item.requirementKey, 0, 260)) ||
+			(item.requirementQuantity !== undefined &&
+				!isBoundedNumber(item.requirementQuantity, 0, 10_000_000_000)) ||
+			(item.customized !== undefined && typeof item.customized !== 'boolean') ||
 			(item.sample !== undefined && typeof item.sample !== 'boolean') ||
 			(item.restockQuantity !== undefined &&
 				!(isBoundedNumber(item.restockQuantity, 0, 1_000_000) && item.restockQuantity > 0)) ||
@@ -336,6 +372,12 @@ function isFastValidKitchenState(value: unknown): boolean {
 		) {
 			return false;
 		}
+	}
+	if (
+		value.dismissedShopping !== undefined &&
+		!isFastValidDismissedShopping(value.dismissedShopping)
+	) {
+		return false;
 	}
 	const prefs = value.preferences;
 	if (
@@ -428,6 +470,7 @@ function hasExactOptionalKeys(
 }
 
 const ROOT_KEYS = ['pantry', 'recipes', 'meals', 'shopping', 'preferences'] as const;
+const ROOT_OPT = ['dismissedShopping'] as const;
 const PANTRY_REQ = ['id', 'name', 'quantity', 'unit', 'category'] as const;
 const PANTRY_OPT = ['expires', 'sample', 'restockQuantity'] as const;
 const RECIPE_REQ = [
@@ -473,6 +516,9 @@ const SHOPPING_REQ = ['id', 'name', 'quantity', 'unit', 'checked'] as const;
 const SHOPPING_OPT = [
 	'category',
 	'sourceKey',
+	'requirementKey',
+	'requirementQuantity',
+	'customized',
 	'sample',
 	'restockQuantity',
 	'restockUnit',
@@ -501,7 +547,7 @@ const EMPTY_KEYS: readonly string[] = [];
 
 function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState {
 	const cleanProto = isObjectPrototypeClean();
-	if (!isPlainObject(value) || !hasExactOptionalKeys(value, ROOT_KEYS, EMPTY_KEYS, cleanProto))
+	if (!isPlainObject(value) || !hasExactOptionalKeys(value, ROOT_KEYS, ROOT_OPT, cleanProto))
 		return false;
 	if (!Array.isArray(value.pantry) || value.pantry.length > 1_000) return false;
 	for (let i = 0; i < value.pantry.length; i += 1) {
@@ -651,6 +697,10 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			typeof item.checked !== 'boolean' ||
 			(item.category !== undefined && !isBoundedString(item.category, 0, 100)) ||
 			(item.sourceKey !== undefined && !isBoundedString(item.sourceKey, 0, 200)) ||
+			(item.requirementKey !== undefined && !isBoundedString(item.requirementKey, 0, 260)) ||
+			(item.requirementQuantity !== undefined &&
+				!isBoundedNumber(item.requirementQuantity, 0, 10_000_000_000)) ||
+			(item.customized !== undefined && typeof item.customized !== 'boolean') ||
 			(item.sample !== undefined && typeof item.sample !== 'boolean') ||
 			(item.restockQuantity !== undefined &&
 				!(isBoundedNumber(item.restockQuantity, 0, 1_000_000) && item.restockQuantity > 0)) ||
@@ -659,6 +709,12 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 		) {
 			return false;
 		}
+	}
+	if (
+		value.dismissedShopping !== undefined &&
+		!isFastValidDismissedShopping(value.dismissedShopping)
+	) {
+		return false;
 	}
 	const prefs = value.preferences;
 	if (
@@ -733,6 +789,16 @@ function cloneNormalizedState(state: AppState): AppState {
 				: {})
 		})),
 		shopping: state.shopping.map((item) => ({ ...item })),
+		...(state.dismissedShopping !== undefined
+			? {
+					dismissedShopping: Object.fromEntries(
+						Object.entries(state.dismissedShopping).map(([scopeKey, entries]) => [
+							scopeKey,
+							{ ...entries }
+						])
+					)
+				}
+			: {}),
 		preferences: {
 			...state.preferences,
 			...(state.preferences.cuisines !== undefined
