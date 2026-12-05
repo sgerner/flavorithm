@@ -53,6 +53,7 @@ import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import type { ResumeDialog } from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
 
 const userA: User = {
 	id: 'user-a',
@@ -525,11 +526,15 @@ function injectContinuationHook(svelteSource: string): string {
 		dictate,
 		dictateRecipe,
 		dictateShopping,
-		startDictation,
-		retryVoiceTranscription,
-		get voiceTarget() { return voiceTarget; },
-		set voiceTarget(value: any) { voiceTarget = value; },
-		setVoiceCapture(value: any) { voiceCapture = value; },
+		startDictation: (target: any) => voiceController.start(target),
+		retryVoiceTranscription: () => voiceController.retry(),
+		get voiceTarget() { return voice.target; },
+		set voiceTarget(value: any) {
+			voiceController.setStateForTest({ target: value, retained: Boolean(value) });
+		},
+		setVoiceCapture(value: any) {
+			voiceController.setStateForTest({ capture: value });
+		},
 		setRecipeEditor(value: any) { recipeEditor = value; },
 		addIngredients,
 		startPantryEdit,
@@ -834,6 +839,7 @@ function createReactivePage(options?: {
 		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
@@ -850,6 +856,7 @@ function createReactivePage(options?: {
 		'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
 			__esModule: true,
@@ -3311,6 +3318,7 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,

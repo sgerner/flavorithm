@@ -55,6 +55,7 @@ import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
 
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
@@ -387,6 +388,7 @@ function compileServerModule(
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
 		'#lib/aria-labels.ts': ariaLabelsMod,
@@ -715,6 +717,11 @@ const voiceSettingsSsrMod = compileServerModule(
 	'src/lib/components/VoiceSettings.svelte',
 	readFileSync('src/lib/components/VoiceSettings.svelte', 'utf8'),
 	{ './FormField.svelte': formFieldMod }
+).exports;
+
+const voiceSessionBannerSsrMod = compileServerModule(
+	'src/lib/components/VoiceSessionBanner.svelte',
+	readFileSync('src/lib/components/VoiceSessionBanner.svelte', 'utf8')
 ).exports;
 
 const hostAIDefaultSsrMod = compileServerModule(
@@ -1655,6 +1662,7 @@ const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPag
 	'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
 	'#lib/components/SyncStatus.svelte': syncStatusSsrMod,
 	'#lib/components/AIConnection.svelte': aiConnectionSsrMod,
+	'#lib/components/VoiceSessionBanner.svelte': voiceSessionBannerSsrMod,
 	'#lib/components/VoiceSettings.svelte': voiceSettingsSsrMod,
 	'#lib/components/RecipeImport.svelte': {
 		__esModule: true,
@@ -2153,6 +2161,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
 		'#lib/aria-labels.ts': ariaLabelsMod,
@@ -2171,6 +2180,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/StatusRegion.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/VoiceSessionBanner.svelte': { default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
 			default: noopComponent,
@@ -2856,6 +2866,7 @@ function compileClientScriptModule(
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
@@ -2873,6 +2884,7 @@ function compileClientScriptModule(
 		'#lib/components/StatusRegion.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
 			default: noopComponent,
@@ -3711,6 +3723,7 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
@@ -3721,6 +3734,7 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
 			default: noopComponent,

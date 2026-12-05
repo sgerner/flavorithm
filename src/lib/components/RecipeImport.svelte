@@ -71,6 +71,7 @@
 		capture,
 		save,
 		dictate,
+		clearVoice,
 		openSettings,
 		notify,
 		voiceBusy = false,
@@ -89,6 +90,7 @@
 		) => Promise<{ recipe: Recipe; assumptions: string[] } | null>;
 		save: (recipe: Recipe) => void;
 		dictate: () => void;
+		clearVoice?: () => void;
 		openSettings?: () => void;
 		notify?: (message: string, undo?: () => boolean | void) => void;
 		voiceBusy?: boolean;
@@ -887,6 +889,38 @@
 			error = (e as Error).message;
 		}
 	}
+	function clearSource() {
+		if (busy || reading || voiceBusy) return;
+		activeDraftUndo?.invalidate();
+		activeDraftUndo = null;
+		clearImportSourceInPlace(session);
+		clearVoice?.();
+		visionBlocked = false;
+		error = '';
+		needsAISettings = false;
+		captureSubmitted = false;
+		draftSubmitted = false;
+		moreDetailsOpen = false;
+		nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
+		retryAvailable = false;
+		if (photoInput) photoInput.value = '';
+	}
+	function discardDraft() {
+		activeDraftUndo?.invalidate();
+		activeDraftUndo = null;
+		clearVoice?.();
+		session = emptyImportSession();
+		visionBlocked = false;
+		error = '';
+		needsAISettings = false;
+		uploadingCover = false;
+		captureSubmitted = false;
+		draftSubmitted = false;
+		moreDetailsOpen = false;
+		syncDraftInputs(null);
+		nutritionOpen = false;
+		retryAvailable = false;
+	}
 </script>
 
 <div class:draft-heading={isReviewingImportDraft(session)}>
@@ -987,21 +1021,7 @@
 						class="text-button"
 						use:busyAction={busy || reading || voiceBusy}
 						use:focusHandoff={{ within: '.recipe-dropzone', target: 'textarea' }}
-						onclick={() => {
-							if (busy || reading || voiceBusy) return;
-							activeDraftUndo?.invalidate();
-							activeDraftUndo = null;
-							clearImportSourceInPlace(session);
-							visionBlocked = false;
-							error = '';
-							needsAISettings = false;
-							captureSubmitted = false;
-							draftSubmitted = false;
-							moreDetailsOpen = false;
-							nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
-							retryAvailable = false;
-							if (photoInput) photoInput.value = '';
-						}}>Clear</button
+						onclick={clearSource}>Clear</button
 					>{/if}
 			</div>
 			{#if session.photo}<div class="capture-photo" in:revealMotion>
@@ -1489,21 +1509,7 @@
 			class="text-button"
 			type="button"
 			use:focusHandoff={{ target: '.recipe-dropzone textarea' }}
-			onclick={() => {
-				activeDraftUndo?.invalidate();
-				activeDraftUndo = null;
-				session = emptyImportSession();
-				visionBlocked = false;
-				error = '';
-				needsAISettings = false;
-				uploadingCover = false;
-				captureSubmitted = false;
-				draftSubmitted = false;
-				moreDetailsOpen = false;
-				syncDraftInputs(null);
-				nutritionOpen = false;
-				retryAvailable = false;
-			}}>Discard draft</button
+			onclick={discardDraft}>Discard draft</button
 		>
 		{#if draftSourceUrl || draftSourceName}<p class="field-help">
 				{#if draftSourceName}Source: {draftSourceName}{#if draftSourceUrl}
