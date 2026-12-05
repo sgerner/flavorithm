@@ -23,6 +23,7 @@
 		accountModels,
 		chatGPT,
 		activeAccount,
+		userId,
 		signedIn,
 		managedAuth,
 		busy,
@@ -53,6 +54,7 @@
 			accounts: Account[];
 		};
 		activeAccount?: Account;
+		userId?: string;
 		signedIn: boolean;
 		managedAuth: boolean;
 		busy: boolean;
@@ -63,7 +65,7 @@
 		oncancel: () => void;
 		oncopycode: () => void;
 		onselect: (id: string) => void;
-		onaccount: () => void;
+		onaccount: (id: string) => void;
 		onconnect: (id?: string, reconsent?: boolean) => void;
 		ondisconnect: () => void;
 		onrefresh: () => void;
@@ -73,11 +75,28 @@
 	let hostError = $state('');
 	let hostBusy = $state(false);
 	let sawCatalogLoading = $state(false);
+	let lastHostUserId = $state<string | undefined>(undefined);
+	let personalAccounts = $derived(chatGPT.accounts.filter((a) => a.id !== HOST_CONNECTION_ID));
+	let selectedHostAccount = $derived(
+		signedIn && activeAccount && activeAccount.id !== HOST_CONNECTION_ID
+			? personalAccounts.find((a) => a.id === activeAccount.id && a.connected)
+			: undefined
+	);
 	$effect(() => {
 		if (loading) sawCatalogLoading = true;
 	});
+	$effect(() => {
+		if (userId !== lastHostUserId) {
+			lastHostUserId = userId;
+			hostError = '';
+			hostBusy = false;
+		}
+	});
 	async function setHost(enabled: boolean) {
-		if (hostBusy || busy) return;
+		if (hostBusy || busy || !signedIn || (userId !== undefined && !userId)) return;
+		const targetAccountId = enabled ? selectedHostAccount?.id : undefined;
+		if (enabled && (!targetAccountId || !preferences.model.trim())) return;
+		const owner = userId;
 		hostError = '';
 		hostBusy = true;
 		try {
@@ -86,18 +105,19 @@
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
 					action: 'host',
-					...(enabled ? { accountId: activeAccount?.id, model: preferences.model } : {})
+					...(enabled ? { accountId: targetAccountId, model: preferences.model } : {})
 				})
 			});
+			if (userId !== owner || !signedIn) return;
 			if (!response.ok) throw new Error((await response.json()).error);
 			onrefresh();
 		} catch (error) {
+			if (userId !== owner || !signedIn) return;
 			hostError = (error as Error).message;
 		} finally {
-			hostBusy = false;
+			if (userId === owner) hostBusy = false;
 		}
 	}
-	let personalAccounts = $derived(chatGPT.accounts.filter((a) => a.id !== HOST_CONNECTION_ID));
 	let usingHost = $derived(Boolean(chatGPT.host && !preferences.usePersonalAI));
 	let subscription = $derived(preferences.provider === 'chatgpt');
 	let resolved = $derived(resolveConnectionModel(preferences, providers, accountModels));
@@ -168,10 +188,7 @@
 			</p>
 			<button
 				class="secondary"
-				disabled={!subscription ||
-					!activeAccount?.connected ||
-					activeAccount.id === HOST_CONNECTION_ID ||
-					!preferences.model}
+				disabled={!subscription || !selectedHostAccount || !preferences.model.trim()}
 				use:busyAction={busy || hostBusy}
 				use:focusHandoff={{ within: '.device-login', target: 'button' }}
 				onclick={() => setHost(true)}>Use selected connection for this host</button
@@ -279,8 +296,8 @@
 					<FormField id="ai-chatgpt-account" label="ChatGPT account">
 						{#snippet children(field)}
 							<select
-								bind:value={preferences.chatgptAccountId}
-								onchange={onaccount}
+								value={activeAccount?.id ?? ''}
+								onchange={(event) => onaccount(event.currentTarget.value)}
 								disabled={busy}
 								{...field}
 							>

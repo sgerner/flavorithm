@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { formatRetryWait, HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { createNewUserState } from '#lib/data.ts';
-import { appStateSchema, validateKitchenState } from '#lib/state-schema.ts';
+import { appStateSchema, preferencesSchema, validateKitchenState } from '#lib/state-schema.ts';
 import type { AppState, Preferences, User } from '#lib/types.ts';
 
 export { formatRetryWait };
@@ -1250,9 +1250,21 @@ export function consumeRateLimit(key: string, limit: number, windowMs: number): 
 }
 
 function sanitizePersonalPreferences(preferences: Preferences): Preferences {
-	if (preferences.chatgptAccountId !== HOST_CONNECTION_ID) return preferences;
+	const parsed = preferencesSchema.safeParse(preferences);
+	if (parsed.success) return parsed.data;
+	const trimmedAccountId =
+		typeof preferences.chatgptAccountId === 'string' && preferences.chatgptAccountId.trim()
+			? preferences.chatgptAccountId.trim().slice(0, 100)
+			: undefined;
+	if (trimmedAccountId && trimmedAccountId !== HOST_CONNECTION_ID) {
+		return trimmedAccountId === preferences.chatgptAccountId
+			? preferences
+			: { ...preferences, chatgptAccountId: trimmedAccountId };
+	}
 	const { chatgptAccountId: _hostAccountId, ...rest } = preferences;
-	return rest.provider === 'chatgpt' ? { ...rest, model: '' } : rest;
+	return trimmedAccountId === HOST_CONNECTION_ID && rest.provider === 'chatgpt'
+		? { ...rest, model: '' }
+		: rest;
 }
 
 export function getState(user: User): AppState | null {
@@ -1271,16 +1283,19 @@ export function getState(user: User): AppState | null {
 				? (JSON.parse(preferenceRow.preferences_json) as Preferences)
 				: DEFAULT_PREFERENCES
 		);
-		const ratings = preferences.ratings ?? {};
+		const rawRatings =
+			preferences.ratings && typeof preferences.ratings === 'object' ? preferences.ratings : {};
 		const recipes = shared.recipes.map((recipe) => {
 			const { rating: _householdRating, ...householdRecipe } = recipe;
-			const personalRating = ratings[recipe.id];
+			const rawScore = typeof recipe.id === 'string' ? rawRatings[recipe.id] : undefined;
+			const personalRating =
+				typeof rawScore === 'number' && Number.isFinite(rawScore) ? rawScore : undefined;
 			return personalRating === undefined
 				? householdRecipe
 				: { ...householdRecipe, rating: personalRating };
 		});
 		const parsed = appStateSchema.safeParse({ ...shared, recipes, preferences });
-		return parsed.success ? (parsed.data as AppState) : null;
+		return parsed.success ? parsed.data : null;
 	} catch {
 		return null;
 	}
@@ -1350,9 +1365,11 @@ export function saveStateWithEtag(
 	value: AppState,
 	conditions: { ifMatch: string | null; ifNoneMatch: string | null }
 ): { state: AppState; etag: string } {
+	const canonical = validateKitchenState(value) ?? value;
+	const { preferences, ...stateWithoutPreferences } = canonical;
 	let hasRatings = false;
 	const ratings: Record<string, number> = {};
-	const sharedRecipes = value.recipes.map((recipe) => {
+	const sharedRecipes = stateWithoutPreferences.recipes.map((recipe) => {
 		const { rating, ...sharedRecipe } = recipe;
 		if (rating !== undefined) {
 			ratings[recipe.id] = rating;
@@ -1361,16 +1378,17 @@ export function saveStateWithEtag(
 		return sharedRecipe;
 	});
 	const shared = {
-		pantry: value.pantry,
+		pantry: stateWithoutPreferences.pantry,
 		recipes: sharedRecipes,
-		meals: value.meals,
-		shopping: value.shopping
+		meals: stateWithoutPreferences.meals,
+		shopping: stateWithoutPreferences.shopping
 	};
-	const sanitizedPreferences = sanitizePersonalPreferences(value.preferences);
-	const { ratings: _ignoredRatings, ...preferencesWithoutRatings } = sanitizedPreferences;
-	const personalPreferences: Preferences = hasRatings
-		? { ...preferencesWithoutRatings, ratings }
-		: preferencesWithoutRatings;
+	const sanitizedPreferences = sanitizePersonalPreferences(preferences);
+	const { ratings: existingRatings, ...preferencesWithoutRatings } = sanitizedPreferences;
+	const personalPreferences: Preferences =
+		hasRatings || existingRatings !== undefined
+			? { ...preferencesWithoutRatings, ratings }
+			: preferencesWithoutRatings;
 	const sharedJson = JSON.stringify(shared);
 	const personalPreferencesJson = JSON.stringify(personalPreferences);
 	const now = Date.now();
@@ -1437,7 +1455,7 @@ export function saveStateWithEtag(
 				: snapshot.preferences_version + (Number(preferencesResult.changes) > 0 ? 1 : 0);
 		db.exec('COMMIT');
 		return {
-			state: { ...value, preferences: sanitizedPreferences },
+			state: { ...canonical, preferences: personalPreferences },
 			etag: formatStateEtag(user.householdId, user.id, nextHouseholdVersion, nextPreferencesVersion)
 		};
 	} catch (error) {

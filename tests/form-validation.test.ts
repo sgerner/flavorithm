@@ -726,7 +726,12 @@ const hostAIDefaultSsrMod = compileServerModule(
 const rawAIConnectionSource = readFileSync('src/lib/components/AIConnection.svelte', 'utf8');
 const hookedAIConnectionSource = injectScriptHook(
 	rawAIConnectionSource,
-	`(globalThis as any).__onAIConnectionInit?.({ togglePersonalOverride });`
+	`(globalThis as any).__onAIConnectionInit?.({
+		togglePersonalOverride,
+		setHost,
+		get selectedHostAccount() { return selectedHostAccount; },
+		get hostError() { return hostError; }
+	});`
 );
 const aiConnectionCompiled = compileServerModule(
 	'src/lib/components/AIConnection.svelte',
@@ -1188,6 +1193,47 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		}).body,
 		'AIConnection api-key with catalog error'
 	);
+	const derivedAccountPrefs = {
+		...structuredClone(createInitialState().preferences),
+		provider: 'chatgpt',
+		chatgptAccountId: 'stale-removed-account'
+	};
+	const derivedAccounts = [
+		{ id: 'acct-secondary', label: 'Secondary', connected: false, planEnabled: false },
+		{ id: 'acct-entitled', label: 'Entitled Personal', connected: true, planEnabled: true }
+	];
+	const resolvedDerivedAccount = clientWorkflowsMod.resolveChatGPTAccount(
+		derivedAccountPrefs,
+		derivedAccounts
+	);
+	const derivedMenuHtml = render(aiConnectionSsrMod.default, {
+		props: {
+			preferences: derivedAccountPrefs,
+			apiKey: '',
+			providers: [],
+			accountModels: [{ id: 'gpt-5', name: 'GPT-5', vision: true }],
+			chatGPT: { configured: true, mode: 'popup', accounts: derivedAccounts },
+			activeAccount: resolvedDerivedAccount,
+			signedIn: true,
+			managedAuth: false,
+			busy: false,
+			loading: false,
+			catalogError: '',
+			authorizationUrl: '',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => {},
+			onrefresh: () => {},
+			onsignin: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(derivedMenuHtml, 'AIConnection derived personal account');
+	assert.equal(derivedAccountPrefs.chatgptAccountId, 'stale-removed-account');
+	assert.match(derivedMenuHtml, /<option[^>]*value="acct-entitled"[^>]*selected/);
 
 	let capturedToggle: ((enabled: boolean) => void) | undefined;
 	const togglePrefs = structuredClone(createInitialState().preferences);
@@ -1285,7 +1331,6 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		getTagById(aiHostSignedOutTags, 'ai-host-connection')?.attrs['aria-describedby'],
 		'ai-signin-help ai-host-help'
 	);
-
 	assertValidRenderedAccessibility(
 		render(aiConnectionSsrMod.default, {
 			props: {
@@ -2786,6 +2831,181 @@ test('Recipe preferences, Generate recipes, and Settings share unified preferenc
 		settingsHtml,
 		/Dietary style:\s+Dairy-free[\s\S]*?·[\s\S]*?Allergies:\s+salmon, sesame, soy, chicken/
 	);
+});
+
+test('AIConnection keeps host account selection strictly scoped to the current user personal accounts', async () => {
+	const basePrefs = {
+		...structuredClone(createInitialState().preferences),
+		provider: 'chatgpt',
+		model: 'gpt-5-codex'
+	};
+	const postedBodies: unknown[] = [];
+	let refreshCalls = 0;
+	aiConnectionCompiled.sandbox.fetch = async (_url: string, init?: { body?: string }) => {
+		postedBodies.push(init?.body ? JSON.parse(init.body) : null);
+		return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+	};
+
+	let capturedApi:
+		| {
+				setHost: (enabled: boolean) => Promise<void>;
+				readonly selectedHostAccount: { id: string } | undefined;
+				readonly hostError: string;
+		  }
+		| undefined;
+	aiConnectionCompiled.sandbox.__onAIConnectionInit = (api: typeof capturedApi) => {
+		capturedApi = api;
+	};
+
+	const selectedHostId = () => capturedApi?.selectedHostAccount?.id;
+
+	try {
+		// Foreign/stale activeAccount not in current user's chatGPT.accounts cannot be selected for host sharing.
+		const foreignHtml = render(aiConnectionSsrMod.default, {
+			props: {
+				preferences: structuredClone(basePrefs),
+				apiKey: '',
+				providers: [],
+				accountModels: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', vision: true }],
+				chatGPT: {
+					configured: true,
+					mode: 'device',
+					hostAdmin: true,
+					host: null,
+					accounts: [
+						{ id: 'acct-admin-own', label: 'Admin Own', connected: true, planEnabled: true }
+					]
+				},
+				activeAccount: {
+					id: 'acct-foreign-user',
+					label: 'Foreign User',
+					connected: true,
+					planEnabled: true
+				},
+				userId: 'admin-user',
+				signedIn: true,
+				managedAuth: false,
+				busy: false,
+				loading: false,
+				catalogError: '',
+				authorizationUrl: '',
+				device: null,
+				oncancel: () => {},
+				oncopycode: () => {},
+				onselect: () => {},
+				onaccount: () => {},
+				onconnect: () => {},
+				ondisconnect: () => {},
+				onrefresh: () => {
+					refreshCalls += 1;
+				},
+				onsignin: () => {}
+			}
+		}).body;
+		assertValidRenderedAccessibility(foreignHtml, 'AIConnection foreign activeAccount');
+		assert.equal(selectedHostId(), undefined);
+		assert.match(
+			foreignHtml,
+			/<button[^>]*disabled[^>]*>Use selected connection for this host<\/button>/
+		);
+		await capturedApi!.setHost(true);
+		assert.equal(postedBodies.length, 0);
+
+		// Synthetic host-chatgpt account cannot be selected for host sharing either.
+		render(aiConnectionSsrMod.default, {
+			props: {
+				preferences: structuredClone(basePrefs),
+				apiKey: '',
+				providers: [],
+				accountModels: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', vision: true }],
+				chatGPT: {
+					configured: true,
+					mode: 'device',
+					hostAdmin: true,
+					host: null,
+					accounts: [{ id: 'host-chatgpt', label: 'Host', connected: true, planEnabled: true }]
+				},
+				activeAccount: { id: 'host-chatgpt', label: 'Host', connected: true, planEnabled: true },
+				userId: 'admin-user',
+				signedIn: true,
+				managedAuth: false,
+				busy: false,
+				loading: false,
+				catalogError: '',
+				authorizationUrl: '',
+				device: null,
+				oncancel: () => {},
+				oncopycode: () => {},
+				onselect: () => {},
+				onaccount: () => {},
+				onconnect: () => {},
+				ondisconnect: () => {},
+				onrefresh: () => {
+					refreshCalls += 1;
+				},
+				onsignin: () => {}
+			}
+		});
+		assert.equal(selectedHostId(), undefined);
+		await capturedApi!.setHost(true);
+		assert.equal(postedBodies.length, 0);
+
+		// Current user's own connected personal account enables host sharing and posts exact accountId.
+		const ownedAccount = {
+			id: 'acct-admin-own',
+			label: 'Admin Own',
+			connected: true,
+			planEnabled: true
+		};
+		const ownedHtml = render(aiConnectionSsrMod.default, {
+			props: {
+				preferences: structuredClone(basePrefs),
+				apiKey: '',
+				providers: [],
+				accountModels: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', vision: true }],
+				chatGPT: {
+					configured: true,
+					mode: 'device',
+					hostAdmin: true,
+					host: null,
+					accounts: [ownedAccount]
+				},
+				activeAccount: ownedAccount,
+				userId: 'admin-user',
+				signedIn: true,
+				managedAuth: false,
+				busy: false,
+				loading: false,
+				catalogError: '',
+				authorizationUrl: '',
+				device: null,
+				oncancel: () => {},
+				oncopycode: () => {},
+				onselect: () => {},
+				onaccount: () => {},
+				onconnect: () => {},
+				ondisconnect: () => {},
+				onrefresh: () => {
+					refreshCalls += 1;
+				},
+				onsignin: () => {}
+			}
+		}).body;
+		assertValidRenderedAccessibility(ownedHtml, 'AIConnection owned activeAccount');
+		assert.equal(selectedHostId(), 'acct-admin-own');
+		assert.doesNotMatch(
+			ownedHtml,
+			/<button[^>]*disabled[^>]*>Use selected connection for this host<\/button>/
+		);
+		await capturedApi!.setHost(true);
+		assert.deepEqual(postedBodies, [
+			{ action: 'host', accountId: 'acct-admin-own', model: 'gpt-5-codex' }
+		]);
+		assert.equal(refreshCalls, 1);
+	} finally {
+		aiConnectionCompiled.sandbox.__onAIConnectionInit = undefined;
+		delete aiConnectionCompiled.sandbox.fetch;
+	}
 });
 
 function compileClientScriptModule(

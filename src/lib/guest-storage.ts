@@ -79,8 +79,7 @@ function clampString(value: unknown, max: number, fallback = ''): string {
 }
 
 function sanitizeId(value: unknown, prefix: string, index: number, usedIds: Set<string>): string {
-	const base =
-		(typeof value === 'string' ? value.trim().slice(0, 100) : '') || `${prefix}-${index + 1}`;
+	const base = (typeof value === 'string' ? value.slice(0, 100) : '') || `${prefix}-${index + 1}`;
 	let candidate = base;
 	let suffix = 2;
 	while (usedIds.has(candidate)) {
@@ -122,7 +121,7 @@ function sanitizePantry(value: unknown, fallback: Ingredient[]): Ingredient[] {
 		const quantity = clampNumber(raw.quantity, 0, 1_000_000, 0);
 		const unit = (typeof raw.unit === 'string' ? raw.unit.trim().slice(0, 40) : '') || 'piece';
 		const category =
-			typeof raw.category === 'string' ? raw.category.slice(0, 100) || 'Pantry' : 'Pantry';
+			(typeof raw.category === 'string' ? raw.category.trim().slice(0, 100) : '') || 'Pantry';
 		const expires = typeof raw.expires === 'string' ? raw.expires.trim().slice(0, 50) : '';
 		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
 		const parsedRestock = parseFiniteNumber(raw.restockQuantity);
@@ -259,7 +258,7 @@ function sanitizeRecipes(value: unknown, fallback: Recipe[]): Recipe[] {
 
 function sanitizePantryDeduction(value: unknown): PantryDeduction | null {
 	if (!isRecord(value)) return null;
-	const pantryId = typeof value.pantryId === 'string' ? value.pantryId.trim().slice(0, 100) : '';
+	const pantryId = typeof value.pantryId === 'string' ? value.pantryId.slice(0, 100) : '';
 	const name = typeof value.name === 'string' ? value.name.trim().slice(0, 200) : '';
 	if (!pantryId || !name) return null;
 	return {
@@ -334,7 +333,7 @@ function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingIte
 				: undefined;
 		const sourceKey =
 			typeof raw.sourceKey === 'string' && raw.sourceKey.trim()
-				? raw.sourceKey.trim().slice(0, 200)
+				? raw.sourceKey.slice(0, 200)
 				: undefined;
 		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
 		const parsedRestock = parseFiniteNumber(raw.restockQuantity);
@@ -391,8 +390,8 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 	const dark = typeof value.dark === 'boolean' ? value.dark : fallback.dark;
 	const provider = clampString(value.provider, 100, fallback.provider);
 	const rawChatgptAccountId =
-		typeof value.chatgptAccountId === 'string' && value.chatgptAccountId
-			? value.chatgptAccountId.slice(0, 100)
+		typeof value.chatgptAccountId === 'string' && value.chatgptAccountId.trim()
+			? value.chatgptAccountId.trim().slice(0, 100)
 			: undefined;
 	const isHostAccount = rawChatgptAccountId === HOST_CONNECTION_ID;
 	const chatgptAccountId = isHostAccount ? undefined : rawChatgptAccountId;
@@ -426,7 +425,7 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 	if (isRecord(value.ratings)) {
 		ratings = {};
 		for (const [rawKey, rawScore] of Object.entries(value.ratings)) {
-			const key = rawKey.trim().slice(0, 100);
+			const key = rawKey.slice(0, 100);
 			const parsed = parseFiniteNumber(rawScore);
 			if (!key || parsed === undefined) continue;
 			ratings[key] = Math.min(5, Math.max(0, parsed));

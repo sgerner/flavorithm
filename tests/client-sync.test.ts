@@ -18,6 +18,7 @@ import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
 import {
 	jsonEqual,
 	mergeKitchenStates,
+	readPendingJournal,
 	writePendingJournal,
 	type KitchenTransport
 } from '../src/lib/offline-sync.ts';
@@ -5117,6 +5118,127 @@ test('initialize records reviewedEtag on conflicts and blocks stale resolution i
 	assert.equal(writes, 0);
 	assert.equal(reconnected.statuses.at(-1)?.reviewedEtag, 'etag-3');
 	assert.match(reconnected.statuses.at(-1)?.error || '', /updated|review/i);
+});
+
+test('un-normalized cached baselines and remote /api/state payloads normalize on adopt and send 1 PUT on single-field edit', async () => {
+	const user = makeUser('canon-u', 'canon-h');
+	const storage = memoryStorage();
+	const rawServerState = createInitialState();
+	rawServerState.pantry[0].id = '  pantry-eggs  ';
+	rawServerState.pantry[0].unit = '   ';
+	rawServerState.pantry[0].category = '';
+	rawServerState.pantry[0].expires = '   ';
+	rawServerState.recipes[0].id = '  recipe-1  ';
+	rawServerState.recipes[0].image = '  https://example.com/cover.jpg  ';
+	rawServerState.recipes[0].source = '';
+	rawServerState.meals[0].id = '  meal-1  ';
+	rawServerState.meals[0].recipeId = '  recipe-1  ';
+	rawServerState.meals[0].completedAt = '';
+	rawServerState.shopping.push(
+		{
+			id: '  shop-1  ',
+			name: 'milk',
+			quantity: 1,
+			unit: '',
+			checked: false,
+			sourceKey: '   '
+		},
+		{
+			id: '  shop-recipe-1  ',
+			name: 'garlic',
+			quantity: 2,
+			unit: 'clove',
+			checked: false,
+			sourceKey: 'recipe:  recipe-1  '
+		}
+	);
+	rawServerState.preferences.theme = '   ';
+	rawServerState.preferences.reasoning = {};
+	rawServerState.preferences.chatgptAccountId = '';
+	rawServerState.preferences.ratings = { '  recipe-1  ': 5 };
+
+	// Seed confirmed cache with raw un-normalized state to verify readConfirmed normalizes cached baselines.
+	storage.setItem(
+		`flavorithm-confirmed:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}`,
+		JSON.stringify({
+			userId: user.id,
+			householdId: user.householdId,
+			state: rawServerState,
+			etag: 'etag-1',
+			updatedAt: 100
+		})
+	);
+
+	let serverState = structuredClone(rawServerState);
+	let serverEtag = 'etag-1';
+	let putRequests = 0;
+
+	const sync = harness({
+		user,
+		storage,
+		reactiveStage: true,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(serverState),
+				etag: serverEtag,
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (state, etag) => {
+				assert.equal(etag, serverEtag);
+				putRequests += 1;
+				const validated = requireValidState(state);
+				serverState = structuredClone(validated);
+				serverEtag = `etag-${putRequests + 1}`;
+				const unnormalizedPutReply = structuredClone(rawServerState);
+				unnormalizedPutReply.preferences.maxTime = validated.preferences.maxTime;
+				return { state: unnormalizedPutReply, etag: serverEtag };
+			}
+		})
+	});
+
+	// Cached baseline prepare + online initialize stage 0 phantom entries and send 0 PUTs.
+	assert.equal(sync.controller.prepare(user), true);
+	await Promise.resolve();
+	await Promise.resolve();
+	assert.equal(sync.statuses.at(-1)?.pending, false);
+	assert.equal(sync.controller.snapshot(), null);
+
+	sync.controller.initialize(user, structuredClone(rawServerState), 'etag-1');
+	await Promise.resolve();
+	await Promise.resolve();
+	assert.equal(sync.statuses.at(-1)?.pending, false);
+	assert.equal(sync.controller.snapshot(), null);
+	assert.equal(putRequests, 0);
+
+	// Edit a single preference with un-normalized whitespace and sync: canonical viewState avoids duplicate journal writes and 1 PUT settles cleanly with 0 follow-up pending entries.
+	const singleEdit = structuredClone(sync.state);
+	singleEdit.preferences.maxTime = 25;
+	singleEdit.preferences.theme = '  saffron  ';
+	sync.controller.stage(singleEdit);
+	const firstWriteId = readPendingJournal(storage, user).records[0]?.pending.writeId;
+	assert.ok(firstWriteId);
+	assert.equal(sync.statuses.at(-1)?.pending, true);
+	sync.controller.stage(requireValidState(singleEdit), { echo: true });
+	assert.equal(readPendingJournal(storage, user).records[0]?.pending.writeId, firstWriteId);
+
+	await sync.controller.sync();
+	await Promise.resolve();
+	await Promise.resolve();
+	assert.equal(putRequests, 1);
+	assert.equal(sync.statuses.at(-1)?.pending, false);
+	assert.equal(sync.controller.snapshot(), null);
+	assert.equal(sync.state.preferences.maxTime, 25);
+	assert.equal(sync.state.pantry[0]?.id, '  pantry-eggs  ');
+	assert.equal(sync.state.recipes[0]?.id, '  recipe-1  ');
+	assert.equal(sync.state.meals[0]?.id, '  meal-1  ');
+	assert.equal(sync.state.meals[0]?.recipeId, '  recipe-1  ');
+	assert.equal(
+		sync.state.shopping.find((item) => item.id === '  shop-recipe-1  ')?.sourceKey,
+		'recipe:  recipe-1  '
+	);
+	assert.equal(sync.state.preferences.ratings?.['  recipe-1  '], 5);
 });
 
 function createReloadRng(seed: number): () => number {

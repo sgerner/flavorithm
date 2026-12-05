@@ -9,11 +9,13 @@ import {
 	weekStartForDate
 } from '#lib/kitchen-workflows.ts';
 import {
+	isCanonicallyEqual,
 	isKitchenState,
 	isKitchenStateShape,
 	isKitchenValidationSpied,
 	isStrictlyNormalizedKitchenState,
-	validatedImmutableRecipes
+	validatedImmutableRecipes,
+	validateKitchenState
 } from '#lib/state-schema.ts';
 import type {
 	AppState,
@@ -83,14 +85,19 @@ export function repairLegacyKitchenState(
 	value: unknown,
 	referenceBase?: AppState | null
 ): AppState | null {
-	if (isKitchenState(value)) return value;
+	const validated = validateKitchenState(value);
+	if (validated) return validated;
 	if (!isKitchenStateShape(value)) return null;
-	if (!referenceBase || !isKitchenStateShape(referenceBase) || isKitchenState(referenceBase)) {
+	if (
+		!referenceBase ||
+		!isKitchenStateShape(referenceBase) ||
+		validateKitchenState(referenceBase) !== null
+	) {
 		return null;
 	}
 	const sanitizedBase = sanitizeKitchenState(referenceBase);
 	const candidate = mergeKitchenStates(referenceBase, value, sanitizedBase, 'local').state;
-	return isKitchenState(candidate) ? candidate : null;
+	return validateKitchenState(candidate);
 }
 
 function listQuarantinedKeys(
@@ -238,19 +245,33 @@ function parsePending(value: unknown, user: User): PendingKitchen | null {
 		return null;
 	}
 	const candidate = value as PendingKitchen;
-	if (isKitchenState(candidate.base) && isKitchenState(candidate.local)) {
+	if (
+		!isKitchenValidationSpied() &&
+		isStrictlyNormalizedKitchenState(candidate.base) &&
+		isStrictlyNormalizedKitchenState(candidate.local)
+	) {
 		return candidate;
 	}
-	const repairedLocal = repairLegacyKitchenState(candidate.local, candidate.base);
+	const validatedBase = validateKitchenState(candidate.base);
+	const validatedLocal = validateKitchenState(candidate.local);
+	if (
+		validatedBase !== null &&
+		validatedLocal !== null &&
+		isCanonicallyEqual(validatedBase, candidate.base) &&
+		isCanonicallyEqual(validatedLocal, candidate.local)
+	) {
+		return candidate;
+	}
+	const repairedLocal = validatedLocal ?? repairLegacyKitchenState(candidate.local, candidate.base);
 	if (!repairedLocal) return null;
 	return {
 		...candidate,
-		base: isKitchenState(candidate.base) ? candidate.base : sanitizeKitchenState(candidate.base),
+		base: validatedBase ?? sanitizeKitchenState(candidate.base),
 		local: repairedLocal
 	};
 }
 
-const MAX_PARSED_PENDING_CACHE = 4;
+const MAX_PARSED_PENDING_CACHE = 32;
 const parsedPendingCache = new Map<string, { pending: PendingKitchen; validated: boolean }>();
 const immutableRecipesJsonCache = new WeakMap<readonly unknown[], string>();
 
@@ -1265,7 +1286,16 @@ function cloneInner<T>(value: T, cleanProto: boolean): T {
 		for (const prop in source) {
 			const child = source[prop];
 			if (child && typeof child === 'object') {
-				out[prop] = cloneInner(child, cleanProto);
+				if (prop === '__proto__') {
+					Object.defineProperty(out, prop, {
+						value: cloneInner(child, cleanProto),
+						enumerable: true,
+						configurable: true,
+						writable: true
+					});
+				} else {
+					out[prop] = cloneInner(child, cleanProto);
+				}
 			}
 		}
 		return out as T;
@@ -1276,7 +1306,16 @@ function cloneInner<T>(value: T, cleanProto: boolean): T {
 		const prop = keys[i];
 		const child = source[prop];
 		if (child && typeof child === 'object') {
-			out[prop] = cloneInner(child, cleanProto);
+			if (prop === '__proto__') {
+				Object.defineProperty(out, prop, {
+					value: cloneInner(child, cleanProto),
+					enumerable: true,
+					configurable: true,
+					writable: true
+				});
+			} else {
+				out[prop] = cloneInner(child, cleanProto);
+			}
 		}
 	}
 	return out as T;
@@ -3098,7 +3137,10 @@ export function derivePostHandoffBase(
 		return b1 === undefined ? undefined : cloneKitchenValue(b1);
 	};
 	const derived = derive(ownBase, ownLocal, viewState, nextLocal, 'kitchen') as AppState;
-	const base = isKitchenState(derived) ? derived : sanitizeKitchenState(derived);
+	const base =
+		(!isKitchenValidationSpied() && isStrictlyNormalizedKitchenState(derived)
+			? derived
+			: validateKitchenState(derived)) ?? sanitizeKitchenState(derived);
 	return { base, needsPeerSupersede };
 }
 
@@ -3926,7 +3968,11 @@ export function mergePendingKitchenJournalForSync(
 }
 
 function prepareMergedStateForPut(mergedState: AppState, remoteState: AppState): AppState {
-	if (isKitchenState(mergedState)) return mergedState;
+	if (!isKitchenValidationSpied() && isStrictlyNormalizedKitchenState(mergedState)) {
+		return mergedState;
+	}
+	const validated = validateKitchenState(mergedState);
+	if (validated) return validated;
 	return repairLegacyKitchenState(mergedState, remoteState) ?? sanitizeKitchenState(mergedState);
 }
 
@@ -3971,20 +4017,21 @@ export async function syncPendingKitchenJournal(
 		const remote = await transport.get();
 		assertSameSyncIdentity(identity, remote);
 		assertSameSyncIdentity(identity, transport.identity);
+		const remoteState = validateKitchenState(remote.state) ?? remote.state;
 		const writersMatch =
 			reviewedWriters === undefined || matchesReviewedJournalWriters(records, reviewedWriters);
 		if (typeof expectedEtag !== 'string' || remote.etag !== expectedEtag || !writersMatch) {
-			const recomputed = mergePendingKitchenJournal(records, remote.state);
+			const recomputed = mergePendingKitchenJournal(records, remoteState);
 			return {
 				state: recomputed.state,
 				etag: remote.etag,
 				conflicts: recomputed.conflicts,
 				saved: false,
 				staleEtag: true,
-				remoteState: cloneKitchenValue(remote.state)
+				remoteState: cloneKitchenValue(remoteState)
 			};
 		}
-		const resolved = mergePendingKitchenJournal(records, remote.state, prefer);
+		const resolved = mergePendingKitchenJournal(records, remoteState, prefer);
 		try {
 			const result = await transport.put(
 				prepareMergedStateForPut(resolved.state, remote.state),
@@ -3996,14 +4043,15 @@ export async function syncPendingKitchenJournal(
 			const latest = await transport.get();
 			assertSameSyncIdentity(identity, latest);
 			assertSameSyncIdentity(identity, transport.identity);
-			const recomputed = mergePendingKitchenJournal(records, latest.state);
+			const latestState = validateKitchenState(latest.state) ?? latest.state;
+			const recomputed = mergePendingKitchenJournal(records, latestState);
 			return {
 				state: recomputed.state,
 				etag: latest.etag,
 				conflicts: recomputed.conflicts,
 				saved: false,
 				staleEtag: true,
-				remoteState: cloneKitchenValue(latest.state)
+				remoteState: cloneKitchenValue(latestState)
 			};
 		}
 	}
@@ -4011,14 +4059,15 @@ export async function syncPendingKitchenJournal(
 		const remote = await transport.get();
 		assertSameSyncIdentity(identity, remote);
 		assertSameSyncIdentity(identity, transport.identity);
-		const merged = mergePendingKitchenJournal(records, remote.state);
+		const remoteState = validateKitchenState(remote.state) ?? remote.state;
+		const merged = mergePendingKitchenJournal(records, remoteState);
 		if (merged.conflicts.length) {
 			return {
 				state: merged.state,
 				etag: remote.etag,
 				conflicts: merged.conflicts,
 				saved: false,
-				remoteState: cloneKitchenValue(remote.state)
+				remoteState: cloneKitchenValue(remoteState)
 			};
 		}
 		try {

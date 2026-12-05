@@ -152,7 +152,11 @@ export function sanitizeExportUser(user: User | null | undefined): User | undefi
 }
 
 function sanitizePreferences(preferences: Preferences): Preferences {
-	const isHostAccount = preferences.chatgptAccountId === HOST_CONNECTION_ID;
+	const trimmedAccountId =
+		typeof preferences.chatgptAccountId === 'string' && preferences.chatgptAccountId.trim()
+			? preferences.chatgptAccountId.trim().slice(0, 100)
+			: undefined;
+	const isHostAccount = trimmedAccountId === HOST_CONNECTION_ID;
 	const sanitized: Preferences = {
 		diet: preferences.diet,
 		allergies: preferences.allergies,
@@ -162,7 +166,7 @@ function sanitizePreferences(preferences: Preferences): Preferences {
 		...(preferences.onboardingStatus === 'completed' || preferences.onboardingStatus === 'skipped'
 			? { onboardingStatus: preferences.onboardingStatus }
 			: {}),
-		theme: preferences.theme,
+		theme: (typeof preferences.theme === 'string' ? preferences.theme.trim() : '') || 'nosh',
 		dark: Boolean(preferences.dark),
 		provider: preferences.provider,
 		model: isHostAccount && preferences.provider === 'chatgpt' ? '' : preferences.model
@@ -181,18 +185,21 @@ function sanitizePreferences(preferences: Preferences): Preferences {
 		};
 		if (Object.keys(reasoning).length > 0) sanitized.reasoning = reasoning;
 	}
-	if (preferences.ratings && typeof preferences.ratings === 'object') {
-		const ratings: Record<string, number> = {};
-		for (const [recipeId, score] of Object.entries(preferences.ratings)) {
-			if (typeof score === 'number' && Number.isFinite(score)) ratings[recipeId] = score;
-		}
-		sanitized.ratings = ratings;
-	}
-	if (typeof preferences.chatgptAccountId === 'string' && !isHostAccount) {
-		sanitized.chatgptAccountId = preferences.chatgptAccountId;
+	if (trimmedAccountId && !isHostAccount) {
+		sanitized.chatgptAccountId = trimmedAccountId;
 	}
 	if (typeof preferences.usePersonalAI === 'boolean') {
 		sanitized.usePersonalAI = preferences.usePersonalAI;
+	}
+	if (preferences.ratings && typeof preferences.ratings === 'object') {
+		const ratings: Record<string, number> = {};
+		for (const [recipeId, score] of Object.entries(preferences.ratings)) {
+			const key = recipeId.slice(0, 100);
+			if (key && typeof score === 'number' && Number.isFinite(score)) {
+				ratings[key] = score;
+			}
+		}
+		sanitized.ratings = ratings;
 	}
 	return sanitized;
 }
