@@ -7,30 +7,36 @@
 	let {
 		kitchen,
 		online,
-		ready,
+		ready = true,
 		pending,
 		syncing,
 		conflicts,
 		retry,
 		resolve,
 		exportPending,
+		sessionExpired = false,
+		signIn,
 		error = ''
 	}: {
 		kitchen: AppState;
 		online: boolean;
-		ready: boolean;
+		ready?: boolean;
 		pending: boolean;
 		syncing: boolean;
 		conflicts: SyncConflict[];
 		retry: () => void;
 		resolve: (choice: 'local' | 'remote') => void;
 		exportPending: () => void;
+		sessionExpired?: boolean;
+		signIn?: () => void;
 		error?: string;
 	} = $props();
 	const reviewPanelId = $props.id();
 	let review = $state(false);
-	let saved = $derived(online && ready && !pending && !syncing && !conflicts.length && !error);
-	let reviewOpen = $derived(review && conflicts.length > 0);
+	let saved = $derived(
+		online && ready && !sessionExpired && !pending && !syncing && !conflicts.length && !error
+	);
+	let reviewOpen = $derived(!sessionExpired && review && conflicts.length > 0);
 	let conflictLabels = $derived.by(() => {
 		const counts = new Map<string, number>();
 		return conflicts.map((conflict) => {
@@ -134,7 +140,16 @@
 		{#if saved}
 			<span>Kitchen saved</span>
 		{:else if !online}<CloudOff size={18} aria-hidden="true" /><span
-				>Offline{pending ? ' · Changes pending on this device' : ''}</span
+				>Offline{pending
+					? ' · Changes pending on this device'
+					: sessionExpired
+						? ' · Session expired'
+						: ''}</span
+			>
+		{:else if sessionExpired}<span
+				>{pending
+					? 'Session expired. Your changes are saved on this device — sign in to sync.'
+					: 'Session expired. Sign in again to sync your kitchen.'}</span
 			>
 		{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
 		{:else if syncing}<RefreshCw size={18} aria-hidden="true" /><span>Syncing your kitchen…</span>
@@ -153,8 +168,15 @@
 		{:else}<span>Kitchen sync has not finished. Retry sync to load your kitchen.</span>{/if}
 	</div>
 	{#if !saved}
-		{#if error}<p class="error" role="alert">{error}</p>{/if}
-		{#if conflicts.length}
+		{#if error && (!sessionExpired || error !== 'Authentication required')}<p
+				class="error"
+				role="alert"
+			>
+				{error}
+			</p>{/if}
+		{#if sessionExpired && signIn}
+			<button class="primary" type="button" onclick={signIn}>Sign in</button>
+		{:else if conflicts.length}
 			<DisclosureButton
 				class="secondary"
 				expanded={reviewOpen}
@@ -167,7 +189,7 @@
 				use:focusHandoff={{ fallback: '#kitchen-content' }}
 				onclick={retry}>Retry sync</button
 			>{/if}
-		{#if (pending || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
+		{#if !sessionExpired && (pending || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
 			<button class="secondary" type="button" onclick={exportPending}
 				><Download size={16} /> Back up my changes</button
 			>

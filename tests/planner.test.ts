@@ -334,6 +334,8 @@ function injectPlannerHook(svelteSource: string): string {
 		addIngredients,
 		get toast() { return statusStore.state.toast?.message ?? ''; },
 		get toastActionLabel() { return statusStore.state.toast?.actionLabel ?? 'Undo'; },
+		get sessionExpired() { return sessionExpired; },
+		set sessionExpired(value: boolean) { sessionExpired = value; },
 		get online() { return online; },
 		set online(value: boolean) { online = value; },
 		get ready() { return ready; },
@@ -629,6 +631,7 @@ type PlannerHarnessApi = {
 	cancelChatGPTDevice: () => Promise<void>;
 	readonly toast: string;
 	readonly toastActionLabel: string;
+	sessionExpired: boolean;
 	online: boolean;
 	ready: boolean;
 	kitchenLoaded: boolean;
@@ -2927,7 +2930,7 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		assert.equal(accountEnvelope.state.shopping[0]?.id, 'cilantro');
 		assert.match(api.toast, /merged account and kitchen data exported/i);
 
-		// 3. Expired session (401) while online via exportPendingChanges: no retry, distinct session-expired toast.
+		// 3. Expired session (401) while online via exportPendingChanges: no retry, locks household view, and gates export until re-authenticated.
 		let auth401Calls = 0;
 		setFetch((async () => {
 			auth401Calls += 1;
@@ -2940,11 +2943,15 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		await new Promise((resolve) => setImmediate(resolve));
 
 		assert.equal(auth401Calls, 1);
-		assert.equal(downloads.length, 3);
-		const expiredEnvelope = JSON.parse(downloads[2].content);
-		assert.equal(expiredEnvelope.source, 'offline');
-		assert.match(api.toast, /session expired/i);
+		assert.equal(downloads.length, 2);
+		assert.equal(api.sessionExpired, true);
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.toast, guestMod.HOUSEHOLD_LOCKED_EXPORT_MESSAGE);
 		assert.doesNotMatch(api.toast, /offline device kitchen data/i);
+
+		// Restore active session state for active-session timeout and offline export checks.
+		api.sessionExpired = false;
+		api.modal = '';
 
 		// 4. Slow/timed-out /api/export retries once and shows distinct timeout toast on fallback.
 		let timeoutAttempts = 0;
@@ -2956,8 +2963,8 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 
 		await api.exportKitchen();
 		assert.equal(timeoutAttempts, 2);
-		assert.equal(downloads.length, 4);
-		assert.equal(JSON.parse(downloads[3].content).source, 'offline');
+		assert.equal(downloads.length, 3);
+		assert.equal(JSON.parse(downloads[2].content).source, 'offline');
 		assert.match(api.toast, /took too long/i);
 
 		// 5. Offline mode skips network calls and shows offline backup toast.
@@ -2970,8 +2977,8 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 
 		await api.exportKitchen();
 		assert.equal(offlineCalls, 0);
-		assert.equal(downloads.length, 5);
-		assert.equal(JSON.parse(downloads[4].content).source, 'offline');
+		assert.equal(downloads.length, 4);
+		assert.equal(JSON.parse(downloads[3].content).source, 'offline');
 		assert.match(api.toast, /offline device kitchen data/i);
 	} finally {
 		harness.dispose();
@@ -3759,8 +3766,9 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 			);
 		}
 
-		// 4. Even if fetch resolves right as identity changes via refreshAuth(), owner guard blocks recipe insertion and guest storage leak.
+		// 4. Even if fetch resolves right as local session expires via refreshAuth(), session lock + workflow cancel block recipe insertion and guest storage leak.
 		api.user = { ...signedInUser };
+		api.sessionExpired = false;
 		api.kitchen.preferences.provider = 'openai';
 		api.kitchen.preferences.model = 'gpt-4o-mini';
 		api.apiKey = 'sk-test-key';
@@ -3796,7 +3804,8 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 		assert.equal(aiSignals[4]?.aborted, true);
 		releaseLateResponse();
 		await run5;
-		assert.equal(api.user, null);
+		assert.equal(api.sessionExpired, true);
+		assert.equal(api.user?.id, signedInUser.id);
 		assert.equal(api.page, 'planner');
 		assert.equal(
 			api.kitchen.recipes.some((recipe) => recipe.id === 'private-generated-recipe'),
@@ -3812,6 +3821,7 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 		}
 
 		// 5. deleteAccount() and leaveHousehold() also abort active generate() requests.
+		api.sessionExpired = false;
 		api.user = { ...signedInUser };
 		api.kitchen.preferences.provider = 'openai';
 		api.kitchen.preferences.model = 'gpt-4o-mini';
