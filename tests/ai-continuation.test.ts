@@ -5166,3 +5166,150 @@ test('refreshAuth identity switch during an in-flight AI request aborts the requ
 		harness.dispose();
 	}
 });
+
+test('captureImport keeps #204 link-and-notes route ahead of local text extraction, extracts photo-free structured recipe text locally without AI, and gates freeform prompts on needAI()', async () => {
+	const recipeImportCalls: Array<{ url: string; notes?: string }> = [];
+	let aiEndpointCalls = 0;
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/recipe-import')) {
+				const body = JSON.parse(String(init?.body ?? '{}')) as { url: string; notes?: string };
+				recipeImportCalls.push(body);
+				return new Response(
+					JSON.stringify({
+						recipe: {
+							...makeRecipe('web-imported', 'Web Imported Soup'),
+							saved: false,
+							provenance: 'web-import'
+						},
+						assumptions: []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/ai')) {
+				aiEndpointCalls += 1;
+				return new Response(JSON.stringify({ error: 'Unexpected /api/ai call' }), {
+					status: 500,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		const structuredNotesText = [
+			'Weeknight Garlic Noodles',
+			'Servings: 2',
+			'Ingredients:',
+			'- 1/2 lb spaghetti',
+			'- 3 cloves garlic',
+			'- 2 tbsp butter',
+			'Steps:',
+			'1. Boil pasta until al dente.',
+			'2. Toss with garlic butter and pasta water.'
+		].join('\n');
+
+		// 1. #204 link-and-notes priority: when input.url or an embedded share URL is present alongside structured notes,
+		//    captureImport takes the #204 URL route first (prompting auth for guests and calling /api/recipe-import for signed-in users)
+		//    instead of intercepting with local text extraction.
+		api.user = null;
+		api.modal = 'import';
+		const guestUrlPlusNotes = await api.captureImport(
+			{
+				url: 'https://recipes.example.com/garlic-noodles',
+				prompt: structuredNotesText
+			},
+			new AbortController().signal
+		);
+		assert.equal(guestUrlPlusNotes, null);
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.resumeDialog, 'import');
+		assert.equal(recipeImportCalls.length, 0);
+
+		api.user = { ...userA };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = '';
+		assert.equal(api.isAIReady(), false);
+		api.modal = 'import';
+
+		const urlPlusNotes = (await api.captureImport(
+			{
+				url: 'https://recipes.example.com/garlic-noodles',
+				prompt: structuredNotesText
+			},
+			new AbortController().signal
+		)) as { recipe: Recipe } | null;
+		assert.ok(urlPlusNotes);
+		assert.equal(urlPlusNotes.recipe.provenance, 'web-import');
+		assert.equal(recipeImportCalls.length, 1);
+		assert.equal(recipeImportCalls[0].url, 'https://recipes.example.com/garlic-noodles');
+		assert.equal(recipeImportCalls[0].notes, structuredNotesText);
+
+		// Share string with embedded URL inside prompt also takes #204's link-and-notes route first.
+		const shareStringResult = (await api.captureImport(
+			{
+				prompt: `https://recipes.example.com/garlic-noodles\n${structuredNotesText}`
+			},
+			new AbortController().signal
+		)) as { recipe: Recipe } | null;
+		assert.ok(shareStringResult);
+		assert.equal(shareStringResult.recipe.provenance, 'web-import');
+		assert.equal(recipeImportCalls.length, 2);
+		assert.equal(recipeImportCalls[1].url, 'https://recipes.example.com/garlic-noodles');
+		assert.equal(recipeImportCalls[1].notes, structuredNotesText);
+
+		// 2. Guest (api.user = null) pasting photo-free, link-free structured recipe text extracts locally without auth or network.
+		api.user = null;
+		api.modal = 'import';
+		const guestLocal = (await api.captureImport(
+			{ prompt: structuredNotesText },
+			new AbortController().signal
+		)) as { recipe: Recipe; assumptions: string[] } | null;
+		assert.ok(guestLocal);
+		assert.equal(guestLocal.recipe.title, 'Weeknight Garlic Noodles');
+		assert.equal(guestLocal.recipe.provenance, 'manual');
+		assert.equal(guestLocal.recipe.servings, 2);
+		assert.equal(api.modal, 'import');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(recipeImportCalls.length, 2);
+		assert.equal(aiEndpointCalls, 0);
+
+		// 3. Signed-in household without AI extracts structured recipe text locally, while freeform prompts still gate on needAI().
+		api.user = { ...userA };
+		assert.equal(api.isAIReady(), false);
+
+		const nonAiLocal = (await api.captureImport(
+			{ prompt: structuredNotesText },
+			new AbortController().signal
+		)) as { recipe: Recipe } | null;
+		assert.ok(nonAiLocal);
+		assert.equal(nonAiLocal.recipe.provenance, 'manual');
+		assert.equal(api.modal, 'import');
+		assert.equal(api.pendingAIContinuation, null);
+
+		const freeformBlocked = await api.captureImport(
+			{ prompt: 'Invent a smoky chipotle bean soup for four' },
+			new AbortController().signal
+		);
+		assert.equal(freeformBlocked, null);
+		assert.equal(api.modal, 'settings');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
+		assert.equal(aiEndpointCalls, 0);
+	} finally {
+		harness.dispose();
+	}
+});

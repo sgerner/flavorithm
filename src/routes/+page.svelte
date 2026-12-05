@@ -308,6 +308,10 @@
 		CHATGPT_OAUTH_TTL_MS,
 		HOST_CONNECTION_ID,
 		buildAIPayload,
+		buildCookFromPantryPrompt,
+		buildUseFirstPrompt,
+		normalizeGenerateContext,
+		normalizeSearchPrompt,
 		formatRetryWait,
 		hasReasoningControls,
 		parseRetryAfter,
@@ -349,7 +353,11 @@
 		emptyImportSession,
 		type ImportSession
 	} from '#lib/components/RecipeImport.svelte';
-	import { extractRecipeUrlFromText } from '#lib/recipe-scraper.ts';
+	import {
+		containsEmbeddedUrlScheme,
+		extractRecipeUrlFromText,
+		parseStructuredRecipeText
+	} from '#lib/recipe-scraper.ts';
 	import {
 		applyImportedRecipeSave,
 		canAppendImportTranscript,
@@ -3999,22 +4007,18 @@
 		const isPlan = kitchen.preferences.provider === 'chatgpt';
 		if (!hasPersonalAIReady()) {
 			if (isActive && !isActive()) return false;
-			const openedForUser = user.id;
 			if (continuation) {
 				resumeDialog = '';
 				pendingAIContinuation = continuation;
 			} else if (modal === 'pantry' || modal === 'import') {
 				resumeDialog = modal;
 			}
-			await openSettings(true, trigger);
-			error = '';
-			if (user?.id === openedForUser && modal === 'settings') {
-				notify(
-					isPlan
-						? 'Connect your ChatGPT plan and choose an available model.'
-						: 'Connect a model in Settings to generate recipes.'
-				);
-			}
+			void openSettings(true, trigger);
+			notify(
+				isPlan
+					? 'Connect your ChatGPT plan and choose an available model.'
+					: 'Connect a model in Settings to generate recipes.'
+			);
 			return false;
 		}
 		if (connectionModel.modelOmitted) {
@@ -4039,9 +4043,6 @@
 	) {
 		const isSearch = action === 'search';
 		const useHost = !isSearch && Boolean(chatGPT.host && !kitchen.preferences.usePersonalAI);
-		const activePantry = kitchen.pantry.filter(
-			(item) => item.quantity > 0 && expiryStatus(item.expires) !== 'expired'
-		);
 		const buildPayload = (hostMode: boolean) => {
 			const effectivePreferences = generateDraftOverrides
 				? mergeGeneratePreferences(kitchen.preferences, generateDraftOverrides)
@@ -4049,16 +4050,33 @@
 						...kitchen.preferences,
 						diet: normalizeDiet(kitchen.preferences.diet)
 					};
+			const generateContext =
+				action === 'generate'
+					? normalizeGenerateContext(
+							{
+								pantry: kitchen.pantry,
+								preferences: effectivePreferences,
+								recipes: kitchen.recipes
+							},
+							prompt,
+							priorityPantryIds
+						)
+					: undefined;
 			return buildAIPayload(action, {
 				preferences: effectivePreferences,
 				apiKey,
 				selectedModel: hostMode ? undefined : connectionModel.selectedModel,
 				hostModel: hostMode && chatGPT.host ? chatGPT.host.model : undefined,
 				usePersonalAI: !hostMode,
-				pantry: activePantry,
-				recipes: kitchen.recipes,
-				prompt,
-				extra
+				prompt: generateContext?.prompt,
+				extra: generateContext
+					? {
+							pantry: generateContext.pantry,
+							preferences: generateContext.preferences,
+							recipes: generateContext.recipes,
+							...extra
+						}
+					: extra
 			});
 		};
 		try {
@@ -5894,10 +5912,7 @@
 		);
 		if (!targets.length) return;
 		const names = targets.map((item) => item.name.trim());
-		const prefix = 'Use these ingredients first, prioritizing them because they are expiring: ';
-		const suffix =
-			'. Build a practical recipe that uses as much of them as possible while following my preferences.';
-		prompt = `${prefix}${names.join(', ').slice(0, 2000 - prefix.length - suffix.length)}${suffix}`;
+		prompt = buildUseFirstPrompt(names);
 		priorityPantryIds = targets.map((item) => item.id);
 		query = '';
 		selectedTags = [];
@@ -5918,16 +5933,7 @@
 					item.name.trim()
 			)
 			.map((item) => item.name.trim());
-		if (stockedNames.length) {
-			const prefix = 'Build practical recipes around what is currently in my pantry: ';
-			const suffix = '.';
-			prompt = `${prefix}${stockedNames
-				.slice(0, 12)
-				.join(', ')
-				.slice(0, 2000 - prefix.length - suffix.length)}${suffix}`;
-		} else {
-			prompt = '';
-		}
+		prompt = buildCookFromPantryPrompt(stockedNames);
 		priorityPantryIds = [];
 		query = '';
 		selectedTags = [];
@@ -6692,6 +6698,20 @@
 				throw err;
 			}
 		}
+		if (
+			!input.image &&
+			!explicitUrl &&
+			trimmedPrompt &&
+			!extractedPrompt?.urlCount &&
+			!extractedPrompt?.hasUnsupportedScheme &&
+			!containsEmbeddedUrlScheme(trimmedPrompt)
+		) {
+			const localDraft = parseStructuredRecipeText(trimmedPrompt);
+			if (localDraft) {
+				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+				return localDraft;
+			}
+		}
 		const continuation: PendingAIContinuation = { kind: 'import' };
 		if (!(await needAI(continuation))) {
 			return null;
@@ -7166,7 +7186,7 @@
 			searchResults = [];
 			hasSearchedOnline = false;
 		}
-		const effectivePrompt = (trimmedQuery || 'seasonal weeknight recipes').slice(0, 2000);
+		const effectivePrompt = normalizeSearchPrompt(trimmedQuery);
 		const attempt = searchWorkflow.start(owner, undefined);
 		if (!attempt) return;
 		error = '';
