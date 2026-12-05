@@ -1850,7 +1850,7 @@ function expiryPriority(expires: string | undefined, now: Date): number {
 	return dateOrdinal(expiry) - dateOrdinal(today);
 }
 
-const MAX_MEALS = 1_000;
+export const MAX_MEALS = 1_000;
 
 function localCalendarKey(date: Date): string {
 	return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
@@ -2227,6 +2227,7 @@ export function upsertMeal(
 ): AppState {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const previous = state.meals.find((item) => item.id === meal.id);
+	if (!previous && state.meals.length >= MAX_MEALS) return state;
 	const sourceMeal = options?.preserveSample ? meal : promoteSampleMeal(meal);
 	const {
 		completedAt: _completedAt,

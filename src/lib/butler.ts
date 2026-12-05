@@ -14,6 +14,7 @@ import {
 	deleteRecipe,
 	expiryStatus,
 	formatRangeScopeKey,
+	MAX_MEALS,
 	normalizeName,
 	parseMealPlanScope,
 	promoteSampleIngredient,
@@ -598,6 +599,11 @@ export function applyButlerCommands(
 			case 'meal.upsert': {
 				requireId(state.recipes, command.meal.recipeId);
 				const previous = state.meals.find((item) => item.id === command.meal.id);
+				if (!previous && state.meals.length >= MAX_MEALS) {
+					throw new Error(
+						'This proposal exceeds the kitchen storage limit. Please make room first.'
+					);
+				}
 				if (!previous?.completedAt) {
 					recordAffectedDates(previous ? [previous.date, command.meal.date] : [command.meal.date]);
 				}

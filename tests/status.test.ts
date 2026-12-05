@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
 	createStatusStore,
 	formatPantryStatus,
+	formatPlannerWeekStatus,
 	formatRecipeStatus,
 	formatShoppingStatus,
 	formatUndoAnnouncement,
@@ -289,6 +290,26 @@ test('formats recipe, pantry, online search, and Undo status messages clearly', 
 		'No online recipes found. Try another search or import a link.'
 	);
 	assert.equal(formatWebSearchStatus(3), '3 online recipes found.');
+
+	assert.equal(
+		formatPlannerWeekStatus('2026-11-16', '2026-11-22', 0, true),
+		'This week, November 16 – 22. No planned meals.'
+	);
+	assert.equal(
+		formatPlannerWeekStatus('2026-11-30', '2026-12-06', 1, false),
+		'Showing November 30 – Dec 6. 1 planned meal.'
+	);
+	assert.equal(
+		formatPlannerWeekStatus(
+			new Date('2026-12-07T12:00:00'),
+			new Date('2026-12-13T12:00:00'),
+			4,
+			false
+		),
+		'Showing December 7 – 13. 4 planned meals.'
+	);
+	assert.equal(formatPlannerWeekStatus('2026-12-07', '2026-12-13'), 'Showing December 7 – 13.');
+	assert.equal(formatPlannerWeekStatus('invalid', '2026-12-13', 2), '');
 });
 
 test('status store tracks --toast-clearance, restores focus when dismissing or undoing from inside .toast, and clears return focus on owner change', () => {

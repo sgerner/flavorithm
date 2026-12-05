@@ -118,6 +118,42 @@ export function formatWebSearchStatus(count: number): string {
 	return `${count} online recipe${count === 1 ? '' : 's'} found.`;
 }
 
+function toLocalCalendarDate(value: Date | string): Date | null {
+	if (value instanceof Date) {
+		return Number.isNaN(value.getTime()) ? null : value;
+	}
+	const trimmed = value.trim();
+	if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return null;
+	const parsed = new Date(`${trimmed}T12:00:00`);
+	return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+export function formatPlannerWeekStatus(
+	weekStart: Date | string,
+	weekEnd: Date | string,
+	plannedMealCount?: number,
+	isCurrentWeek = false
+): string {
+	const start = toLocalCalendarDate(weekStart);
+	const end = toLocalCalendarDate(weekEnd);
+	if (!start || !end) return '';
+	const startLabel = start.toLocaleDateString('en', { month: 'long', day: 'numeric' });
+	const endLabel = end.toLocaleDateString('en', {
+		month: start.getMonth() !== end.getMonth() ? 'short' : undefined,
+		day: 'numeric'
+	});
+	const prefix = isCurrentWeek
+		? `This week, ${startLabel} – ${endLabel}`
+		: `Showing ${startLabel} – ${endLabel}`;
+	if (typeof plannedMealCount === 'number' && Number.isFinite(plannedMealCount)) {
+		const count = Math.max(0, Math.trunc(plannedMealCount));
+		const mealSummary =
+			count === 0 ? 'No planned meals' : `${count} planned meal${count === 1 ? '' : 's'}`;
+		return `${prefix}. ${mealSummary}.`;
+	}
+	return `${prefix}.`;
+}
+
 export function createStatusStore(options?: {
 	toastDurationMs?: number;
 	initialOwner?: string;
