@@ -1106,6 +1106,36 @@ test('isKitchenState shares the server appState schema without drift', async () 
 		assert.equal(validateAppState(badSourceName), null);
 	}
 
+	const validNotedSectioned = structuredClone(valid);
+	validNotedSectioned.recipes[0].ingredients[0] = {
+		...validNotedSectioned.recipes[0].ingredients[0],
+		note: 'finely minced',
+		section: 'For the base'
+	};
+	validNotedSectioned.recipes[0].stepSections = ['Prep', 'Simmer'];
+	assert.equal(isKitchenState(validNotedSectioned), true);
+	const parsedNoted = validateKitchenState(validNotedSectioned)!;
+	assert.deepEqual(parsedNoted, validNotedSectioned);
+	assert.deepEqual(validateAppState(validNotedSectioned), validNotedSectioned);
+	assert.notEqual(parsedNoted.recipes[0].stepSections, validNotedSectioned.recipes[0].stepSections);
+	assert.equal(jsonEqual(parsedNoted, validNotedSectioned), true);
+	assert.equal(jsonEqual(parsedNoted, valid), false);
+
+	const badIngredientNote = structuredClone(validNotedSectioned);
+	badIngredientNote.recipes[0].ingredients[0].note = 'a'.repeat(201);
+	assert.equal(isKitchenState(badIngredientNote), false);
+	assert.equal(validateAppState(badIngredientNote), null);
+
+	const badIngredientSection = structuredClone(validNotedSectioned);
+	badIngredientSection.recipes[0].ingredients[0].section = 'a'.repeat(101);
+	assert.equal(isKitchenState(badIngredientSection), false);
+	assert.equal(validateAppState(badIngredientSection), null);
+
+	const badStepSection = structuredClone(validNotedSectioned);
+	badStepSection.recipes[0].stepSections = ['a'.repeat(101)];
+	assert.equal(isKitchenState(badStepSection), false);
+	assert.equal(validateAppState(badStepSection), null);
+
 	const badEffort = structuredClone(valid);
 	badEffort.preferences.reasoning = { effort: 'x-high' };
 	assert.equal(isKitchenState(badEffort), false);

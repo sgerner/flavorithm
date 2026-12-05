@@ -1,7 +1,20 @@
 import { prefixSafeLabel } from '#lib/aria-labels.ts';
 import { COVER_PATH } from '#lib/cover-upload.ts';
-import { parseIngredientLines } from '#lib/domain.ts';
-import { isSectionHeaderLine, isStepsSectionHeading, normalizeSteps } from '#lib/recipe-scraper.ts';
+import {
+	parseIngredientLine,
+	parseIngredientLines,
+	splitIngredientSegments,
+	unitInfo
+} from '#lib/domain.ts';
+import {
+	classifyIngredientSourceLine,
+	classifyStepSourceLine,
+	isSectionHeaderLine,
+	isStepsSectionHeading,
+	normalizeSteps,
+	normalizeStepsAndSections,
+	parseRecipeIngredientLine
+} from '#lib/recipe-scraper.ts';
 import type { Recipe, RecipeIngredient } from '#lib/types.ts';
 
 export const MAX_SERVINGS = 10_000;
@@ -12,6 +25,8 @@ export const MAX_SHOPPING_QUANTITY = 1_000_000;
 export const MAX_NUTRITION_VALUE = 1_000_000;
 export const MAX_DRAFT_INGREDIENTS = 60;
 export const MAX_DRAFT_STEPS = 40;
+export const MAX_INGREDIENT_NOTE_LENGTH = 200;
+export const MAX_RECIPE_SECTION_LENGTH = 100;
 export const MAX_RECIPE_SOURCE_NAME_LENGTH = 200;
 export const MAX_RECIPE_SOURCE_URL_LENGTH = 4_000;
 
@@ -93,18 +108,54 @@ export function formatDraftQuantityInput(quantity: number | null | undefined): s
 	return typeof quantity === 'number' && Number.isFinite(quantity) ? String(quantity) : '';
 }
 
+function stripTrailingCategoryBracket(segment: string, parsedName: string): string {
+	const trimmed = segment.trim();
+	if (!trimmed.endsWith(']') || parsedName.endsWith(']')) return trimmed;
+	const openIdx = trimmed.lastIndexOf('[');
+	if (openIdx <= 0 || trimmed.slice(openIdx + 1, -1).includes('[')) return trimmed;
+	return trimmed.slice(0, openIdx).trim();
+}
+
 export function parseDraftIngredientLines(input: string): RecipeIngredient[] {
-	return parseIngredientLines(input.slice(0, 20_000)).map((item) => ({
-		name: item.name,
-		quantity: item.quantity,
-		unit: item.unit
-	}));
+	const bounded = input.slice(0, 20_000);
+	const results: RecipeIngredient[] = [];
+	let currentSection = '';
+	for (const rawLine of bounded.split(/\r?\n/)) {
+		const classified = classifyIngredientSourceLine(rawLine);
+		if (classified.kind === 'skip') continue;
+		if (classified.kind === 'section') {
+			currentSection = classified.section;
+			continue;
+		}
+		for (const rawSegment of splitIngredientSegments(classified.line)) {
+			const domainParsed = parseIngredientLine(rawSegment);
+			if (!domainParsed) continue;
+			const cleanSegment = stripTrailingCategoryBracket(rawSegment, domainParsed.name);
+			const { ingredient } = parseRecipeIngredientLine(cleanSegment);
+			const sameUnit = unitInfo(ingredient.unit).display === unitInfo(domainParsed.unit).display;
+			const quantity =
+				sameUnit && Math.abs(ingredient.quantity - domainParsed.quantity) < 0.001
+					? domainParsed.quantity
+					: ingredient.quantity;
+			const note = ingredient.note?.trim();
+			results.push({
+				name: ingredient.name,
+				quantity,
+				unit: ingredient.unit,
+				...(note ? { note } : {}),
+				...(currentSection ? { section: currentSection } : {})
+			});
+		}
+	}
+	return results;
 }
 
 function isBlankDefaultIngredient(item: RecipeIngredient): boolean {
 	const unit = item.unit.trim();
 	return (
 		item.name.trim() === '' &&
+		!(item.note ?? '').trim() &&
+		!(item.section ?? '').trim() &&
 		item.quantity === 1 &&
 		(unit === 'piece' || unit === 'each' || unit === '')
 	);
@@ -133,10 +184,15 @@ export function applyPastedIngredientLines(
 	if (options?.replaceIndex !== undefined) {
 		const idx = options.replaceIndex;
 		if (idx >= 0 && idx < existing.length) {
-			const replaceTarget = existing[idx].name.trim() === '';
+			const target = existing[idx];
+			const replaceTarget = target.name.trim() === '' && !(target.note ?? '').trim();
+			const inheritedSection = replaceTarget ? target.section?.trim() : undefined;
+			const inserted = inheritedSection
+				? parsed.map((item) => (item.section ? item : { ...item, section: inheritedSection }))
+				: parsed;
 			const before = existing.slice(0, replaceTarget ? idx : idx + 1);
 			const after = existing.slice(idx + 1);
-			const combined = [...before, ...parsed, ...after];
+			const combined = [...before, ...inserted, ...after];
 			if (combined.length > MAX_DRAFT_INGREDIENTS) {
 				return {
 					ok: false,
@@ -166,7 +222,8 @@ export function applyPastedIngredientLines(
 }
 
 export type PasteStepsResult =
-	{ ok: true; steps: string[]; firstInsertedIndex: number } | { ok: false; error: string };
+	| { ok: true; steps: string[]; stepSections?: string[]; firstInsertedIndex: number }
+	| { ok: false; error: string };
 
 export function parsePastedSteps(rawText: string): string[] {
 	const lines = rawText
@@ -176,20 +233,51 @@ export function parsePastedSteps(rawText: string): string[] {
 	return normalizeSteps(lines, Number.MAX_SAFE_INTEGER);
 }
 
+function parsePastedStepsAndSections(rawText: string): {
+	steps: string[];
+	stepSections: string[];
+} {
+	const rawSteps: string[] = [];
+	const rawSections: string[] = [];
+	let currentSection = '';
+	for (const line of rawText.slice(0, 20_000).split(/\r?\n/)) {
+		const classified = classifyStepSourceLine(line);
+		if (classified.kind === 'skip') continue;
+		if (classified.kind === 'section') {
+			currentSection = classified.section;
+			continue;
+		}
+		rawSteps.push(classified.line);
+		rawSections.push(currentSection);
+	}
+	const normalized = normalizeStepsAndSections(rawSteps, rawSections, Number.MAX_SAFE_INTEGER);
+	return {
+		steps: normalized.steps,
+		stepSections: Array.from(
+			{ length: normalized.steps.length },
+			(_, i) => normalized.stepSections?.[i] ?? ''
+		)
+	};
+}
+
 export function applyPastedSteps(
 	existing: readonly string[],
 	rawText: string,
-	options?: { limit?: number; replaceIndex?: number }
+	options?: { limit?: number; replaceIndex?: number; stepSections?: readonly string[] }
 ): PasteStepsResult {
 	const limit = options?.limit ?? MAX_DRAFT_STEPS;
 	const bounded = rawText.slice(0, 20_000);
 	if (!bounded.trim()) {
 		return { ok: false, error: 'Enter at least one cooking step to add.' };
 	}
-	const parsed = parsePastedSteps(bounded);
+	const { steps: parsed, stepSections: parsedSections } = parsePastedStepsAndSections(bounded);
 	if (parsed.length === 0) {
 		return { ok: false, error: 'Enter at least one cooking step to add.' };
 	}
+	const trackSections = options?.stepSections !== undefined;
+	const existingSections = trackSections
+		? padStepSections(options.stepSections, existing.length)
+		: undefined;
 	if (options?.replaceIndex !== undefined) {
 		const idx = options.replaceIndex;
 		if (idx >= 0 && idx < existing.length) {
@@ -200,9 +288,25 @@ export function applyPastedSteps(
 			if (combined.length > limit) {
 				return { ok: false, error: `Use ${limit} steps or fewer.` };
 			}
+			let combinedSections: string[] | undefined;
+			if (existingSections) {
+				const inherited = replaceTarget ? existingSections[idx].trim() : '';
+				const insertedSections = inherited
+					? parsedSections.map((sec) => sec || inherited)
+					: parsedSections;
+				const nextSections = [
+					...existingSections.slice(0, replaceTarget ? idx : idx + 1),
+					...insertedSections,
+					...existingSections.slice(idx + 1)
+				];
+				if (nextSections.some((entry) => entry.length > 0)) {
+					combinedSections = nextSections;
+				}
+			}
 			return {
 				ok: true,
 				steps: combined,
+				...(combinedSections ? { stepSections: combinedSections } : {}),
 				firstInsertedIndex: before.length
 			};
 		}
@@ -214,9 +318,22 @@ export function applyPastedSteps(
 	if (combined.length > limit) {
 		return { ok: false, error: `Use ${limit} steps or fewer.` };
 	}
+	let combinedSections: string[] | undefined;
+	if (existingSections) {
+		const starterSection =
+			replaceStarter && existing.length === 1 ? existingSections[0].trim() : '';
+		const insertedSections = starterSection
+			? parsedSections.map((sec) => sec || starterSection)
+			: parsedSections;
+		const nextSections = [...(replaceStarter ? [] : existingSections), ...insertedSections];
+		if (nextSections.some((entry) => entry.length > 0)) {
+			combinedSections = nextSections;
+		}
+	}
 	return {
 		ok: true,
 		steps: combined,
+		...(combinedSections ? { stepSections: combinedSections } : {}),
 		firstInsertedIndex: base.length
 	};
 }
@@ -246,6 +363,108 @@ export function moveDraftItem<T>(
 	const next = [...items];
 	[next[index], next[targetIndex]] = [next[targetIndex], next[index]];
 	return { items: next, index: targetIndex };
+}
+
+function padStepSections(stepSections: readonly string[] | undefined, stepCount: number): string[] {
+	return Array.from({ length: stepCount }, (_, i) =>
+		typeof stepSections?.[i] === 'string' ? stepSections[i] : ''
+	);
+}
+
+export function setDraftStepSection(
+	stepSections: readonly string[] | undefined,
+	stepCount: number,
+	index: number,
+	value: string
+): string[] | undefined {
+	if (index < 0 || index >= stepCount) return stepSections ? [...stepSections] : undefined;
+	const next = padStepSections(stepSections, stepCount);
+	next[index] = value;
+	return next.some((entry) => entry.length > 0) ? next : undefined;
+}
+
+export function insertDraftStep(
+	steps: readonly string[],
+	stepSections: readonly string[] | undefined,
+	afterIndex: number,
+	limit = MAX_DRAFT_STEPS
+): { steps: string[]; stepSections?: string[]; index: number } | null {
+	const inserted = insertDraftItem(steps, afterIndex, '', limit);
+	if (!inserted) return null;
+	if (!stepSections?.some((entry) => entry.length > 0)) {
+		return { steps: inserted.items, index: inserted.index };
+	}
+	const nextSections = padStepSections(stepSections, steps.length);
+	nextSections.splice(inserted.index, 0, '');
+	return { steps: inserted.items, stepSections: nextSections, index: inserted.index };
+}
+
+export function moveDraftStep(
+	steps: readonly string[],
+	stepSections: readonly string[] | undefined,
+	index: number,
+	direction: -1 | 1
+): { steps: string[]; stepSections?: string[]; index: number } | null {
+	const moved = moveDraftItem(steps, index, direction);
+	if (!moved) return null;
+	if (!stepSections?.some((entry) => entry.length > 0)) {
+		return { steps: moved.items, index: moved.index };
+	}
+	const nextSections = padStepSections(stepSections, steps.length);
+	[nextSections[index], nextSections[moved.index]] = [
+		nextSections[moved.index],
+		nextSections[index]
+	];
+	return { steps: moved.items, stepSections: nextSections, index: moved.index };
+}
+
+export function removeDraftStep(
+	steps: readonly string[],
+	stepSections: readonly string[] | undefined,
+	index: number
+): { steps: string[]; stepSections?: string[] } {
+	const nextSteps = steps.filter((_, i) => i !== index);
+	if (!stepSections?.length) return { steps: nextSteps };
+	const nextSections = padStepSections(stepSections, steps.length).filter((_, i) => i !== index);
+	return {
+		steps: nextSteps,
+		...(nextSections.some((entry) => entry.length > 0) ? { stepSections: nextSections } : {})
+	};
+}
+
+export function normalizeDraftIngredients(
+	ingredients: readonly RecipeIngredient[]
+): RecipeIngredient[] {
+	return ingredients.map(({ note, section, ...item }) => {
+		const cleanNote = typeof note === 'string' ? note.trim() : '';
+		const cleanSection = typeof section === 'string' ? section.trim() : '';
+		return {
+			...item,
+			name: typeof item.name === 'string' ? item.name.trim() : '',
+			unit: typeof item.unit === 'string' ? item.unit.trim() : '',
+			...(cleanNote ? { note: cleanNote } : {}),
+			...(cleanSection ? { section: cleanSection } : {})
+		};
+	});
+}
+
+export function normalizeDraftStepsAndSections(
+	rawSteps: readonly string[],
+	rawStepSections?: readonly string[]
+): { steps: string[]; stepSections?: string[] } {
+	const steps: string[] = [];
+	const sections: string[] = [];
+	for (let i = 0; i < rawSteps.length; i += 1) {
+		const step = typeof rawSteps[i] === 'string' ? rawSteps[i].trim() : '';
+		if (!step) continue;
+		steps.push(step);
+		const section = typeof rawStepSections?.[i] === 'string' ? rawStepSections[i].trim() : '';
+		sections.push(section);
+	}
+	return {
+		steps,
+		...(sections.some(Boolean) ? { stepSections: sections } : {})
+	};
 }
 
 export type RecipeEditorSnapshot = {
@@ -285,13 +504,22 @@ export function hasRecipeEditorChanges(
 		if (
 			left.name !== right.name ||
 			!Object.is(left.quantity, right.quantity) ||
-			left.unit !== right.unit
+			left.unit !== right.unit ||
+			(left.note ?? '') !== (right.note ?? '') ||
+			(left.section ?? '') !== (right.section ?? '')
 		) {
 			return true;
 		}
 	}
-	for (let i = 0; i < a.steps.length; i++) {
-		if (a.steps[i] !== b.steps[i]) return true;
+	const stepSectionSlots = Math.max(
+		a.steps.length,
+		b.steps.length,
+		a.stepSections?.length ?? 0,
+		b.stepSections?.length ?? 0
+	);
+	for (let i = 0; i < stepSectionSlots; i++) {
+		if (i < a.steps.length && a.steps[i] !== b.steps[i]) return true;
+		if ((a.stepSections?.[i] ?? '') !== (b.stepSections?.[i] ?? '')) return true;
 	}
 	for (const [key] of NUTRITION_FIELDS) {
 		if (!Object.is(a.nutrition[key], b.nutrition[key])) return true;
@@ -495,15 +723,20 @@ export function validateRecipeDraft(
 					]
 				: [];
 	const ingredients = Array.isArray(draft.ingredients)
-		? draft.ingredients.map((item) => ({
-				...item,
-				name: typeof item.name === 'string' ? item.name.trim() : '',
-				unit: typeof item.unit === 'string' ? item.unit.trim() : ''
-			}))
+		? normalizeDraftIngredients(draft.ingredients)
 		: [];
-	const steps = Array.isArray(draft.steps)
-		? draft.steps.map((step) => (typeof step === 'string' ? step.trim() : '')).filter(Boolean)
-		: [];
+	const rawSteps = Array.isArray(draft.steps) ? draft.steps : [];
+	const rawStepSections = Array.isArray(draft.stepSections) ? draft.stepSections : undefined;
+	const { steps, stepSections } = normalizeDraftStepsAndSections(rawSteps, rawStepSections);
+	const rawStepSectionsValid =
+		rawStepSections === undefined ||
+		rawSteps.every((_, index) => {
+			const entry = rawStepSections[index];
+			return (
+				entry === undefined ||
+				(typeof entry === 'string' && entry.trim().length <= MAX_RECIPE_SECTION_LENGTH)
+			);
+		});
 	const nutritionValid = isValidNutrition(draft.nutrition);
 	const rawSourceName = typeof draft.sourceName === 'string' ? draft.sourceName.trim() : '';
 	const sourceNameValid =
@@ -539,6 +772,8 @@ export function validateRecipeDraft(
 				item.name.length <= 100 &&
 				item.unit.length >= 1 &&
 				item.unit.length <= 40 &&
+				(item.note === undefined || item.note.length <= MAX_INGREDIENT_NOTE_LENGTH) &&
+				(item.section === undefined || item.section.length <= MAX_RECIPE_SECTION_LENGTH) &&
 				typeof item.quantity === 'number' &&
 				Number.isFinite(item.quantity) &&
 				item.quantity >= MIN_INGREDIENT_QUANTITY &&
@@ -546,7 +781,8 @@ export function validateRecipeDraft(
 		) &&
 		steps.length >= 1 &&
 		steps.length <= MAX_DRAFT_STEPS &&
-		steps.every((step) => step.length <= 10_000);
+		steps.every((step) => step.length <= 10_000) &&
+		rawStepSectionsValid;
 
 	if (!coreValid || !nutritionValid || !sourceNameValid || !sourceUrlValid) {
 		const error =
@@ -567,7 +803,12 @@ export function validateRecipeDraft(
 	}
 
 	const nutritionStale = isDraftNutritionStale({ ...draft, ingredients }, options?.baseline);
-	const { source: _rawSource, sourceName: _rawSourceName, ...restDraft } = draft;
+	const {
+		stepSections: _ignoredStepSections,
+		source: _rawSource,
+		sourceName: _rawSourceName,
+		...restDraft
+	} = draft;
 	return {
 		ok: true,
 		recipe: {
@@ -580,6 +821,7 @@ export function validateRecipeDraft(
 			tags,
 			ingredients,
 			steps,
+			...(stepSections ? { stepSections } : {}),
 			nutrition: { ...draft.nutrition },
 			...(source ? { source } : {}),
 			...(rawSourceName ? { sourceName: rawSourceName } : {}),

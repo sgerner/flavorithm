@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState, seedRecipes } from '#lib/data.ts';
+import type { Recipe } from '#lib/types.ts';
 import {
 	buildRecipeFacetPickerOptions,
 	COPY_RECIPE_SUFFIX,
@@ -973,4 +974,63 @@ test('formatRecipeShareText and sharePlainText format scaled plain text, omit pr
 	assert.deepEqual(downloads, [
 		{ content: text, filename: 'flavorithm-sesame-ginger-noodles.txt', type: 'text/plain' }
 	]);
+});
+
+test('createDuplicateRecipeDraft, finalizeManualRecipe, and formatRecipeShareText preserve ingredient notes and recipe sections', () => {
+	const source: Recipe = {
+		...structuredClone(seedRecipes[0]),
+		id: 'sectioned-source',
+		title: 'Braised Chickpea Flatbreads',
+		servings: 2,
+		ingredients: [
+			{
+				name: 'chickpeas',
+				quantity: 1,
+				unit: 'can',
+				note: '15-ounce, drained and rinsed',
+				section: 'For the braise'
+			},
+			{
+				name: 'plain yogurt',
+				quantity: 0.5,
+				unit: 'cup',
+				note: 'room temperature',
+				section: 'For serving'
+			}
+		],
+		steps: ['Simmer chickpeas with spices.', 'Spoon over warm flatbreads with yogurt.'],
+		stepSections: ['Braise', 'Serve']
+	};
+
+	const duplicated = createDuplicateRecipeDraft(source, { id: 'sectioned-copy', servings: 4 });
+	assert.equal(duplicated.title, 'Braised Chickpea Flatbreads (Copy)');
+	assert.deepEqual(duplicated.ingredients, [
+		{
+			name: 'chickpeas',
+			quantity: 2,
+			unit: 'can',
+			note: '15-ounce, drained and rinsed',
+			section: 'For the braise'
+		},
+		{
+			name: 'plain yogurt',
+			quantity: 1,
+			unit: 'cup',
+			note: 'room temperature',
+			section: 'For serving'
+		}
+	]);
+	assert.deepEqual(duplicated.stepSections, ['Braise', 'Serve']);
+
+	const finalized = finalizeManualRecipe(duplicated);
+	assert.equal(finalized.saved, true);
+	assert.equal(finalized.provenance, 'manual');
+	assert.deepEqual(finalized.ingredients, duplicated.ingredients);
+	assert.deepEqual(finalized.stepSections, ['Braise', 'Serve']);
+
+	const shareText = formatRecipeShareText(finalized, 4);
+	assert.match(shareText, /For the braise:\n- 2 can chickpeas, 15-ounce, drained and rinsed/);
+	assert.match(shareText, /For serving:\n- 1 cup plain yogurt, room temperature/);
+	assert.match(shareText, /Braise:\n1\. Simmer chickpeas with spices\./);
+	assert.match(shareText, /Serve:\n2\. Spoon over warm flatbreads with yogurt\./);
 });
