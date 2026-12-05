@@ -1582,15 +1582,15 @@
 		'vox',
 		'wintry'
 	];
+	function isStockedPantryLot(item: AppState['pantry'][number]) {
+		if (!Number.isFinite(item.quantity) || item.quantity <= 0) return false;
+		const expiry = expiryStatus(item.expires);
+		return expiry !== 'expired' && !(Boolean(item.expires?.trim()) && expiry === 'unknown');
+	}
 	let activePriorityPantry = $derived(
 		priorityPantryIds.length
 			? kitchen.pantry.filter(
-					(item) =>
-						priorityPantryIds.includes(item.id) &&
-						Number.isFinite(item.quantity) &&
-						item.quantity > 0 &&
-						expiryStatus(item.expires) !== 'expired' &&
-						!(Boolean(item.expires?.trim()) && expiryStatus(item.expires) === 'unknown')
+					(item) => priorityPantryIds.includes(item.id) && isStockedPantryLot(item)
 				)
 			: []
 	);
@@ -1863,25 +1863,21 @@
 		}
 		if (!restoreFocus) return true;
 		if (!visiblePantry.length) announcePantryFilter();
+		await focusPantryEditButton(editedId);
+		return true;
+	}
+	async function focusPantryEditButton(id: string) {
 		await tick();
 		document
 			.querySelector<HTMLButtonElement>(
-				`.pantry-row:not([inert]) [data-pantry-edit="${CSS.escape(editedId)}"]`
+				`.pantry-row:not([inert]) [data-pantry-edit="${CSS.escape(id)}"]`
 			)
 			?.focus();
-		return true;
 	}
 	async function cancelPantryEdit() {
 		const editedId = pantryDraft?.id;
 		pantryDraft = null;
-		if (editedId) {
-			await tick();
-			document
-				.querySelector<HTMLButtonElement>(
-					`.pantry-row:not([inert]) [data-pantry-edit="${CSS.escape(editedId)}"]`
-				)
-				?.focus();
-		}
+		if (editedId) await focusPantryEditButton(editedId);
 	}
 	function handlePantryInputKeydown(event: KeyboardEvent) {
 		if (event.key === 'Escape') {
@@ -1950,13 +1946,7 @@
 	let availablePantryNames = $derived(
 		new Set(
 			kitchen.pantry
-				.filter(
-					(item) =>
-						Number.isFinite(item.quantity) &&
-						item.quantity > 0 &&
-						expiryStatus(item.expires) !== 'expired' &&
-						!(Boolean(item.expires?.trim()) && expiryStatus(item.expires) === 'unknown')
-				)
+				.filter(isStockedPantryLot)
 				.map((item) => normalizeName(item.name))
 				.filter(Boolean)
 		)
@@ -2256,6 +2246,40 @@
 			clearEditingShoppingState();
 		shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 	}
+	function applyPantryShoppingMutation(options: {
+		mutate: (previousPantry: AppState['pantry']) => {
+			pantry: AppState['pantry'];
+			shopping: AppState['shopping'];
+			message: string;
+		} | null;
+		staleMessage: string;
+		afterApply?: () => void;
+		afterUndo?: () => void;
+	}) {
+		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
+		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
+		const outcome = options.mutate(previousPantry);
+		if (!outcome) return;
+		kitchen.pantry = outcome.pantry;
+		kitchen.shopping = outcome.shopping;
+		pruneEditingShoppingState();
+		const appliedPantry = JSON.stringify(kitchen.pantry);
+		const appliedShopping = JSON.stringify(kitchen.shopping);
+		options.afterApply?.();
+		notify(outcome.message, () => {
+			if (
+				JSON.stringify(kitchen.pantry) === appliedPantry &&
+				JSON.stringify(kitchen.shopping) === appliedShopping
+			) {
+				kitchen.pantry = previousPantry;
+				kitchen.shopping = previousShopping;
+				options.afterUndo?.();
+				pruneEditingShoppingState();
+			} else {
+				notify(options.staleMessage);
+			}
+		});
+	}
 	async function startEditingShoppingItem(item: AppState['shopping'][number]) {
 		if (editingShoppingId && editingShoppingId !== item.id) {
 			const active = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
@@ -2274,12 +2298,15 @@
 			.querySelector<HTMLInputElement>(`[data-shopping-name="${CSS.escape(item.id)}"]`)
 			?.focus();
 	}
+	async function focusShoppingEditButton(id: string) {
+		await tick();
+		document.querySelector<HTMLButtonElement>(`[data-shopping-edit="${CSS.escape(id)}"]`)?.focus();
+	}
 	async function finishEditingShoppingItem(item: AppState['shopping'][number]) {
 		const id = item.id;
 		applyShoppingEdit(item);
 		clearEditingShoppingState();
-		await tick();
-		document.querySelector<HTMLButtonElement>(`[data-shopping-edit="${CSS.escape(id)}"]`)?.focus();
+		await focusShoppingEditButton(id);
 	}
 	async function cancelEditingShoppingItem() {
 		const id = editingShoppingId;
@@ -2287,8 +2314,7 @@
 		const active = kitchen.shopping.find((entry) => entry.id === id);
 		if (active && editingShoppingSnapshot) revertShoppingItem(active, editingShoppingSnapshot);
 		clearEditingShoppingState();
-		await tick();
-		document.querySelector<HTMLButtonElement>(`[data-shopping-edit="${CSS.escape(id)}"]`)?.focus();
+		await focusShoppingEditButton(id);
 	}
 	function removeShoppingItem(item: AppState['shopping'][number]) {
 		if (editingShoppingId === item.id) clearEditingShoppingState();
@@ -2978,8 +3004,6 @@
 			);
 			return;
 		}
-		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
-		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
 		const additions: AppState['shopping'] = accepted.map((item) => ({
 			id: crypto.randomUUID(),
 			name: item.name,
@@ -2988,16 +3012,6 @@
 			category: item.category.slice(0, 100),
 			checked: true
 		}));
-		const updated = addPantryItems(kitchen, additions);
-		kitchen.pantry = updated.pantry;
-		kitchen.shopping = updated.shopping;
-		pruneEditingShoppingState();
-		const appliedPantry = JSON.stringify(kitchen.pantry);
-		const appliedShopping = JSON.stringify(kitchen.shopping);
-		pantryInput = '';
-		stagedScanFile = null;
-		scanReviewOwner = '';
-		openModal('');
 		const acceptedCount = additions.length;
 		const suffix =
 			skippedCapacity > 0
@@ -3005,20 +3019,26 @@
 				: rejectedInput > 0
 					? ` (${rejectedInput} invalid ${rejectedInput === 1 ? 'entry' : 'entries'} skipped)`
 					: '';
-		notify(
-			`${acceptedCount} ingredient${acceptedCount === 1 ? '' : 's'} added to your pantry${suffix}.`,
-			() => {
-				if (
-					JSON.stringify(kitchen.pantry) === appliedPantry &&
-					JSON.stringify(kitchen.shopping) === appliedShopping
-				) {
-					kitchen.pantry = previousPantry;
-					kitchen.shopping = previousShopping;
-					if (!pantryInput.trim()) pantryInput = boundedInput;
-					pruneEditingShoppingState();
-				} else notify('Your pantry changed again. Review the current quantities before editing.');
-			}
-		);
+		applyPantryShoppingMutation({
+			mutate: () => {
+				const updated = addPantryItems(kitchen, additions);
+				return {
+					pantry: updated.pantry,
+					shopping: updated.shopping,
+					message: `${acceptedCount} ingredient${acceptedCount === 1 ? '' : 's'} added to your pantry${suffix}.`
+				};
+			},
+			afterApply: () => {
+				pantryInput = '';
+				stagedScanFile = null;
+				scanReviewOwner = '';
+				openModal('');
+			},
+			afterUndo: () => {
+				if (!pantryInput.trim()) pantryInput = boundedInput;
+			},
+			staleMessage: 'Your pantry changed again. Review the current quantities before editing.'
+		});
 	}
 
 	async function authenticate(event: SubmitEvent) {
@@ -5349,29 +5369,17 @@
 			);
 			return;
 		}
-		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
-		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
-		const updated = movePurchasesToPantry(kitchen);
-		kitchen.pantry = updated.pantry;
-		kitchen.shopping = updated.shopping;
-		pruneEditingShoppingState();
-		const appliedPantry = JSON.stringify(kitchen.pantry);
-		const appliedShopping = JSON.stringify(kitchen.shopping);
-		notify(
-			`${accepted.length} purchased item${accepted.length === 1 ? '' : 's'} moved to your pantry.`,
-			() => {
-				if (
-					JSON.stringify(kitchen.pantry) === appliedPantry &&
-					JSON.stringify(kitchen.shopping) === appliedShopping
-				) {
-					kitchen.pantry = previousPantry;
-					kitchen.shopping = previousShopping;
-					pruneEditingShoppingState();
-				} else {
-					notify('Your kitchen changed again. Review the current values before editing.');
-				}
-			}
-		);
+		applyPantryShoppingMutation({
+			mutate: () => {
+				const updated = movePurchasesToPantry(kitchen);
+				return {
+					pantry: updated.pantry,
+					shopping: updated.shopping,
+					message: `${accepted.length} purchased item${accepted.length === 1 ? '' : 's'} moved to your pantry.`
+				};
+			},
+			staleMessage: 'Your kitchen changed again. Review the current values before editing.'
+		});
 	}
 	function shoppingFor(
 		items: Recipe[],
@@ -5781,36 +5789,28 @@
 	}
 	function restockPantryItems(selectedIds?: string[]) {
 		commitInlineEdits();
-		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
-		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
-		const result = restockDepletedPantryItems(kitchen.pantry, kitchen.shopping, selectedIds);
-		if (!result.restockedCount) return;
-		kitchen.pantry = result.pantry;
-		kitchen.shopping = result.shopping;
-		const appliedPantry = JSON.stringify(kitchen.pantry);
-		const appliedShopping = JSON.stringify(kitchen.shopping);
-		const singleName =
-			selectedIds?.length === 1
-				? previousPantry.find((item) => item.id === selectedIds[0])?.name
-				: undefined;
-		const message = singleName
-			? result.addedCount
-				? `${singleName} added to your shopping list.`
-				: `${singleName} is already on your shopping list.`
-			: result.addedCount
-				? `${result.addedCount} depleted item${result.addedCount === 1 ? '' : 's'} added to your shopping list.`
-				: 'Depleted items are already on your shopping list.';
-		notify(message, () => {
-			if (
-				JSON.stringify(kitchen.pantry) === appliedPantry &&
-				JSON.stringify(kitchen.shopping) === appliedShopping
-			) {
-				kitchen.pantry = previousPantry;
-				kitchen.shopping = previousShopping;
-				pruneEditingShoppingState();
-			} else {
-				notify('Your kitchen changed again. Review the current items before editing.');
-			}
+		applyPantryShoppingMutation({
+			mutate: (previousPantry) => {
+				const result = restockDepletedPantryItems(kitchen.pantry, kitchen.shopping, selectedIds);
+				if (!result.restockedCount) return null;
+				const singleName =
+					selectedIds?.length === 1
+						? previousPantry.find((item) => item.id === selectedIds[0])?.name
+						: undefined;
+				const message = singleName
+					? result.addedCount
+						? `${singleName} added to your shopping list.`
+						: `${singleName} is already on your shopping list.`
+					: result.addedCount
+						? `${result.addedCount} depleted item${result.addedCount === 1 ? '' : 's'} added to your shopping list.`
+						: 'Depleted items are already on your shopping list.';
+				return {
+					pantry: result.pantry,
+					shopping: result.shopping,
+					message
+				};
+			},
+			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
 		});
 	}
 	function useFirstIngredients(items: AppState['pantry']) {
@@ -5838,14 +5838,7 @@
 	function cookFromPantry() {
 		commitInlineEdits();
 		const stockedNames = kitchen.pantry
-			.filter(
-				(item) =>
-					Number.isFinite(item.quantity) &&
-					item.quantity > 0 &&
-					expiryStatus(item.expires) !== 'expired' &&
-					!(Boolean(item.expires?.trim()) && expiryStatus(item.expires) === 'unknown') &&
-					item.name.trim()
-			)
+			.filter((item) => isStockedPantryLot(item) && item.name.trim())
 			.map((item) => item.name.trim());
 		prompt = buildCookFromPantryPrompt(stockedNames);
 		priorityPantryIds = [];
@@ -7167,6 +7160,18 @@
 	</FormField>
 {/snippet}
 
+{#snippet scanStatusBanner(target: string, fallback: string)}
+	<div class="scan-status" in:revealMotion>
+		<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
+		<button
+			class="secondary"
+			type="button"
+			use:focusHandoff={{ target, fallback }}
+			onclick={() => cancelScan()}>Cancel</button
+		>
+	</div>
+{/snippet}
+
 {#if ready}
 	<div inert={!!modal || !!selected || !!editingRecipe || mobileDrawerOpen}>
 		<ButlerChat
@@ -7343,21 +7348,10 @@
 						}}><X size={13} /></button
 					>
 				</div>{/if}
-			{#if scanBusy && modal !== 'pantry'}<div class="scan-status" in:revealMotion>
-					<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-					<button
-						class="secondary"
-						type="button"
-						use:focusHandoff={{
-							target: `button[aria-label="${ACTION_LABELS.scanIngredients}"], .pantry-summary div button`,
-							fallback: '#kitchen-content'
-						}}
-						onclick={() => cancelScan()}>Cancel</button
-					>
-				</div>{:else if scanReviewReady && modal !== 'pantry'}<div
-					class="scan-status"
-					in:revealMotion
-				>
+			{#if scanBusy && modal !== 'pantry'}{@render scanStatusBanner(
+					`button[aria-label="${ACTION_LABELS.scanIngredients}"], .pantry-summary div button`,
+					'#kitchen-content'
+				)}{:else if scanReviewReady && modal !== 'pantry'}<div class="scan-status" in:revealMotion>
 					<span
 						><Sparkles size={17} aria-hidden="true" />Scanned ingredients are ready to review.</span
 					>
@@ -8798,25 +8792,21 @@
 									<Check size={16} />All {checkedCount}
 									{checkedCount === 1 ? 'item' : 'items'} purchased.
 								</p>
-								<button
-									class="text-button"
-									use:focusHandoff={{
-										target: '.empty-state button',
-										fallback: '.inline-add input'
-									}}
-									onclick={movePurchasedToPantry}
-									>Put purchased items in my pantry <ArrowRight size={16} /></button
-								>
+								{@render shoppingTransferButton()}
 							</div>{/if}
-						{#if visibleShopping.length}<button
-								class="text-button shopping-transfer"
+						{#snippet shoppingTransferButton(transfer = false)}
+							<button
+								class="text-button"
+								class:shopping-transfer={transfer}
 								use:focusHandoff={{
 									target: '.empty-state button',
 									fallback: '.inline-add input'
 								}}
 								onclick={movePurchasedToPantry}
 								>Put purchased items in my pantry <ArrowRight size={16} /></button
-							>{/if}
+							>
+						{/snippet}
+						{#if visibleShopping.length}{@render shoppingTransferButton(true)}{/if}
 					</div>
 				</div>
 			{/if}
@@ -9041,18 +9031,10 @@
 			</form>
 		{:else if modal === 'pantry'}<span class="dialog-spark">✳</span>
 			<h2>Add ingredients</h2>
-			{#if scanBusy}<div class="scan-status" in:revealMotion>
-					<span><RefreshCw size={17} class="scan-spin" />Scanning photo for ingredients…</span>
-					<button
-						class="secondary"
-						type="button"
-						use:focusHandoff={{
-							target: '.dialog-actions button:nth-child(2)',
-							fallback: 'textarea'
-						}}
-						onclick={() => cancelScan()}>Cancel</button
-					>
-				</div>{/if}
+			{#if scanBusy}{@render scanStatusBanner(
+					'.dialog-actions button:nth-child(2)',
+					'textarea'
+				)}{/if}
 			<form novalidate bind:this={dialogFormEl} onsubmit={addIngredients}>
 				<FormField
 					id="pantry-ingredients"
