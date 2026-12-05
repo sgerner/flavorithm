@@ -439,6 +439,7 @@
 				{#if activeAccount?.id !== HOST_CONNECTION_ID}
 					<div class="connection-actions">
 						<button
+							type="button"
 							class="primary"
 							disabled={!signedIn || !chatGPT.configured}
 							aria-busy={busy}
@@ -453,7 +454,17 @@
 									? 'Reconnect with ChatGPT'
 									: 'Continue with ChatGPT'}<ArrowUpRight size={17} />
 						</button>
+						{#if busy && !device}<button
+								type="button"
+								class="secondary cancel-action"
+								use:focusHandoff={{
+									within: '.connection-setup',
+									target: '.connection-actions button'
+								}}
+								onclick={oncancel}>Cancel</button
+							>{/if}
 						{#if activeAccount}<button
+								type="button"
 								class="secondary"
 								disabled={!signedIn || !chatGPT.configured}
 								use:busyAction={busy}
@@ -462,6 +473,7 @@
 								}}>Add account</button
 							>{/if}
 						{#if activeAccount?.connected && !activeAccount.planEnabled}<button
+								type="button"
 								class="secondary"
 								disabled={!chatGPT.configured}
 								use:busyAction={busy}
@@ -488,7 +500,8 @@
 								target="_blank"
 								rel="noopener noreferrer">Open ChatGPT <ArrowUpRight size={17} /></a
 							><button
-								class="secondary"
+								type="button"
+								class="secondary cancel-action"
 								use:focusHandoff={{
 									within: '.connection-setup',
 									target: '.connection-actions button'
@@ -775,6 +788,10 @@
 	}
 	.auth-fallback {
 		margin-top: 14px;
+	}
+	.cancel-action {
+		min-width: 44px;
+		min-height: 44px;
 	}
 	.catalog-credit {
 		color: var(--muted);
