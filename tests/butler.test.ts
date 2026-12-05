@@ -2809,6 +2809,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		set selectedDetailTab(v: 'recipe' | 'nutrition') { selectedDetailTab = v; },
 		get editingRecipe() { return editingRecipe; },
 		get busy() { return busy; },
+		get nutritionBusy() { return nutritionBusy; },
 		get butlerOpen() { return butlerOpen; },
 		set butlerOpen(v: boolean) { butlerOpen = v; },
 		get pinnedButlerRecipeId() { return pinnedButlerRecipeId; },
@@ -3102,15 +3103,17 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		assert.equal(api.selectedMealServings, 6);
 		assert.deepEqual(api.cookingSteps[sessionKey], [0, 1]);
 
-		// 1b. In-flight RecipeDetail nutrition AI request (#127) cancels cleanly on Ask Basil handoff, and Escape (#151) restores RecipeDetail
+		// 1b. In-flight RecipeDetail nutrition AI request (#127/#222) cancels cleanly on Ask Basil handoff, and Escape (#151) restores RecipeDetail
 		holdNextNutritionRequest = true;
 		const pendingNutrition = api.refreshNutrition();
 		await Promise.resolve();
 		await Promise.resolve();
-		assert.equal(api.busy, true);
+		assert.equal(api.nutritionBusy, true);
+		assert.equal(api.busy, false);
 		api.askBasilFromRecipe(api.selected, 6);
 		await pendingNutrition;
 		assert.equal(abortedSignals, 1);
+		assert.equal(api.nutritionBusy, false);
 		assert.equal(api.busy, false);
 		assert.equal(api.selected, null);
 		assert.equal(api.butlerOpen, true);
@@ -3570,4 +3573,57 @@ test('Basil rating proposals preserve sibling ratings, update recipe stars, clea
 	} finally {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	}
+});
+
+test('meal.complete keeps deductPantry explicit and meal.upsert preserves pantryDeductions on cooked meals', () => {
+	const now = new Date('2026-10-23T18:00:00Z');
+	const current = createInitialState();
+	const meal = current.meals[0];
+	const recipe = current.recipes.find((item) => item.id === meal.recipeId)!;
+	recipe.servings = 2;
+	recipe.ingredients = [{ name: 'garlic', quantity: 2, unit: 'clove' }];
+	current.pantry = [
+		{ id: 'garlic', name: 'garlic', quantity: 6, unit: 'clove', category: 'Produce' }
+	];
+
+	assert.throws(() => applyButlerCommands(current, [{ type: 'meal.complete', id: meal.id }], now));
+
+	const cookedNoDeduct = applyButlerCommands(
+		current,
+		[{ type: 'meal.complete', id: meal.id, deductPantry: false, leftoverServings: 1 }],
+		now
+	).state;
+	assert.equal(cookedNoDeduct.meals[0].pantryDeductions, undefined);
+
+	const cookedWithDeduct = applyButlerCommands(
+		current,
+		[{ type: 'meal.complete', id: meal.id, deductPantry: true, leftoverServings: 1 }],
+		now
+	).state;
+	assert.deepEqual(cookedWithDeduct.meals[0].pantryDeductions, [
+		{ pantryId: 'garlic', name: 'garlic', quantity: 2, unit: 'clove' }
+	]);
+
+	const afterUpsert = applyButlerCommands(
+		cookedWithDeduct,
+		[
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: meal.id,
+					date: meal.date,
+					slot: 'Lunch',
+					recipeId: meal.recipeId,
+					servings: 2,
+					leftoverServings: 5
+				}
+			}
+		],
+		now
+	).state;
+	assert.equal(afterUpsert.meals[0].completedAt, now.toISOString());
+	assert.equal(afterUpsert.meals[0].leftoverServings, 2);
+	assert.deepEqual(afterUpsert.meals[0].pantryDeductions, [
+		{ pantryId: 'garlic', name: 'garlic', quantity: 2, unit: 'clove' }
+	]);
 });
