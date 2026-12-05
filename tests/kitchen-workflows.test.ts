@@ -48,6 +48,7 @@ import {
 	affectedMealPlanScopes,
 	backfillSampleData,
 	canonicalizePantryCategory,
+	clampLeftoverServings,
 	clearSampleData,
 	completeMeal,
 	completeRecipe,
@@ -1376,6 +1377,93 @@ test('learned time affinity favors candidates near a single rated favorite', () 
 	assert.ok(
 		ranked.findIndex((item) => item.id === 'near') < ranked.findIndex((item) => item.id === 'far')
 	);
+});
+
+test('transferring merged weekly purchases moves only the checked quantity and links meal deductions safely', () => {
+	const pastaRecipe = recipe({
+		id: 'pasta',
+		servings: 2,
+		ingredients: [{ name: 'olive oil', quantity: 2, unit: 'tbsp' }]
+	});
+	const base = state({
+		pantry: [pantry('olive oil', 0.5, 'cup')],
+		recipes: [pastaRecipe],
+		meals: [{ id: 'wed', date: '2026-10-21', slot: 'Dinner', recipeId: 'pasta', servings: 10 }]
+	});
+	base.shopping = reconcileShoppingList(
+		[],
+		buildShoppingList(base.recipes, base.pantry, base.meals),
+		'week:2026-10-19'
+	);
+	assert.equal(base.shopping.length, 1);
+	assert.equal(base.shopping[0].unit, 'tbsp');
+	assert.equal(base.shopping[0].quantity, 2);
+
+	const shopper = structuredClone(base);
+	shopper.shopping[0].checked = true;
+
+	const planner = structuredClone(base);
+	planner.meals[0].servings = 16;
+	planner.shopping = reconcileShoppingList(
+		planner.shopping,
+		buildShoppingList(planner.recipes, planner.pantry, planner.meals),
+		'week:2026-10-19'
+	);
+
+	const merged = mergeKitchenStates(base, shopper, planner);
+	const transferred = transferPurchasedItemsToPantry(
+		merged.state.pantry,
+		merged.state.shopping,
+		() => 'unused'
+	);
+	assert.equal(transferred.length, 1);
+	assert.ok(Math.abs(transferred[0].quantity - 0.625) < 0.001);
+
+	assert.equal(clampLeftoverServings(5, 3), 3);
+	assert.equal(clampLeftoverServings(-2, 3), 0);
+	assert.equal(clampLeftoverServings(Number.NaN, 3), 0);
+
+	const cookedWithDeduction = completeMeal(
+		base,
+		'wed',
+		{ deductPantry: true, leftoverServings: 2 },
+		new Date('2026-10-21T18:00:00.000Z')
+	);
+	assert.deepEqual(cookedWithDeduction.meals[0].pantryDeductions, [
+		{ pantryId: 'olive oil-cup', name: 'olive oil', quantity: 0.5, unit: 'cup' }
+	]);
+
+	const cookedWithPurchase = completeMeal(
+		shopper,
+		'wed',
+		{ deductPantry: true, leftoverServings: 2 },
+		new Date('2026-10-21T18:00:00.000Z')
+	);
+	assert.deepEqual(cookedWithPurchase.meals[0].pantryDeductions, [
+		{ pantryId: 'olive oil-cup', name: 'olive oil', quantity: 0.5, unit: 'cup' }
+	]);
+	assert.deepEqual(cookedWithPurchase.shopping, []);
+
+	const restockedRemote = structuredClone(shopper);
+	restockedRemote.pantry[0].quantity = 1.5;
+	const mergedWithRestock = mergeKitchenStates(shopper, cookedWithPurchase, restockedRemote);
+	assert.deepEqual(mergedWithRestock.conflicts, []);
+	assert.equal(mergedWithRestock.state.pantry[0].quantity, 1);
+	assert.deepEqual(mergedWithRestock.state.shopping, []);
+
+	const baseWithStrayDeduction = structuredClone(base);
+	baseWithStrayDeduction.meals[0].pantryDeductions = [
+		{ pantryId: 'olive oil-cup', name: 'olive oil', quantity: 0.5, unit: 'cup' }
+	];
+	const cookedWithoutDeduction = completeMeal(
+		baseWithStrayDeduction,
+		'wed',
+		{ deductPantry: false, leftoverServings: 2 },
+		new Date('2026-10-21T18:00:00.000Z')
+	);
+	assert.equal(cookedWithoutDeduction.meals[0].pantryDeductions, undefined);
+	assert.equal('pantryDeductions' in cookedWithoutDeduction.meals[0], false);
+	assert.equal(cookedWithoutDeduction.pantry[0].quantity, base.pantry[0].quantity);
 });
 
 test('normalizes diet values case-insensitively across all canonical lowercase options', () => {
@@ -3703,6 +3791,66 @@ test('singular and plural count-scoped containers and herbs reconcile across sho
 	assert.equal(afterDirectSizedCook.pantry.find((item) => item.id === 'tofu-16-only')?.quantity, 2);
 });
 
+test('upsertRecipe preserves omitted source and sourceName while saveEditedRecipe clears blank values to undefined for clean offline-sync retirement and export compatibility', async () => {
+	const { isDeepStrictEqual } = await import('node:util');
+	const { mergeKitchenStates } = await import('#lib/offline-sync.ts');
+	const { sanitizeKitchenState: sanitizeExportState } = await import('#lib/kitchen-export.ts');
+	process.env.FLAVORITHM_DB_PATH = ':memory:';
+	const { validateAppState } = await import('#lib/server/db.ts');
+	const now = new Date('2026-11-29T12:00:00Z');
+
+	const baseRecipe = recipe({
+		id: 'family-ragu',
+		title: 'Sunday Ragu',
+		source: 'https://www.seriouseats.com/slow-cooked-bolognese-sauce-recipe',
+		sourceName: 'Nonna Rosa',
+		saved: true
+	});
+	const initial = state({ recipes: [baseRecipe] });
+
+	// 1. Omitted source & sourceName in upsertRecipe preserve existing attribution.
+	const partialUpdate = structuredClone(baseRecipe);
+	delete partialUpdate.source;
+	delete partialUpdate.sourceName;
+	partialUpdate.servings = 6;
+	const afterUpsert = upsertRecipe(initial, partialUpdate, now);
+	assert.equal(
+		afterUpsert.recipes[0].source,
+		'https://www.seriouseats.com/slow-cooked-bolognese-sauce-recipe'
+	);
+	assert.equal(afterUpsert.recipes[0].sourceName, 'Nonna Rosa');
+	assert.ok(validateAppState(afterUpsert));
+
+	// 2. Clearing source & sourceName in saveEditedRecipe omits both keys (undefined, never "").
+	const clearedInEditor = saveEditedRecipe(
+		afterUpsert,
+		{ ...afterUpsert.recipes[0], source: '   ', sourceName: '' },
+		now
+	);
+	assert.equal(clearedInEditor.recipes[0].source, undefined);
+	assert.equal(clearedInEditor.recipes[0].sourceName, undefined);
+	assert.equal('source' in clearedInEditor.recipes[0], false);
+	assert.equal('sourceName' in clearedInEditor.recipes[0], false);
+	assert.ok(validateAppState(clearedInEditor));
+
+	// 3. Offline sync matches server-round-tripped JSON cleanly with zero conflicts.
+	const serverRoundTripped = JSON.parse(JSON.stringify(validateAppState(clearedInEditor)));
+	assert.equal(isDeepStrictEqual(clearedInEditor, serverRoundTripped), true);
+	const merged = mergeKitchenStates(afterUpsert, clearedInEditor, serverRoundTripped);
+	assert.deepEqual(merged.conflicts, []);
+	assert.equal('source' in merged.state.recipes[0], false);
+	assert.equal('sourceName' in merged.state.recipes[0], false);
+
+	// 4. Existing household snapshots without sourceName and new snapshots with sourceName export cleanly.
+	const exportedKitchen = sanitizeExportState(afterUpsert);
+	const exportedRagu = exportedKitchen.recipes.find((r) => r.id === 'family-ragu');
+	assert.equal(exportedRagu?.sourceName, 'Nonna Rosa');
+	assert.equal(
+		exportedRagu?.source,
+		'https://www.seriouseats.com/slow-cooked-bolognese-sauce-recipe'
+	);
+});
+
 test('parsed pantry lines with thousands commas, prep clauses, multipliers, and container units match explicit deductPantry', () => {
 	const now = new Date('2026-10-20T18:00:00Z');
 	const parsed = parseIngredientLines(
@@ -4292,6 +4440,8 @@ function createShoppingPageHarness() {
 			URL,
 			Response,
 			Request,
+			AbortController,
+			AbortSignal,
 			crypto,
 			console,
 			setTimeout,
@@ -4382,6 +4532,7 @@ function createShoppingPageHarness() {
 			TypeError,
 			RangeError,
 			DOMException,
+			AbortController,
 			AbortSignal,
 			Blob: RecordedBlob,
 			CSS: { escape: (value: string) => value },

@@ -262,6 +262,33 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 	const validated = validateAppState(sanitized);
 	assert.ok(validated, 'validateAppState should accept any state produced by sanitizeKitchenState');
 	assert.ok(validateAppState(legacyPrefs));
+
+	const withCompletedMealAndManualRecipe = createInitialState();
+	withCompletedMealAndManualRecipe.recipes[0].provenance = 'manual';
+	withCompletedMealAndManualRecipe.meals.push({
+		id: 'cooked-meal',
+		date: '2026-11-22',
+		slot: 'Dinner',
+		recipeId: withCompletedMealAndManualRecipe.recipes[0].id,
+		servings: 2,
+		completedAt: '2026-11-22T18:30:00.000Z',
+		leftoverServings: 1,
+		pantryDeductions: [
+			{
+				pantryId: withCompletedMealAndManualRecipe.pantry[0].id,
+				name: withCompletedMealAndManualRecipe.pantry[0].name,
+				quantity: 0.5,
+				unit: withCompletedMealAndManualRecipe.pantry[0].unit
+			}
+		]
+	});
+	const sanitizedCompleted = sanitizeKitchenState(withCompletedMealAndManualRecipe);
+	assert.deepEqual(sanitizedCompleted, withCompletedMealAndManualRecipe);
+	assert.equal(
+		JSON.stringify(sanitizeKitchenState(sanitizedCompleted)),
+		JSON.stringify(sanitizedCompleted)
+	);
+	assert.ok(validateAppState(sanitizedCompleted));
 });
 
 test('signup preparation sanitizes guest state while preserving sample flags for selective cleanup', () => {
@@ -353,6 +380,42 @@ test('sanitizeKitchenState preserves manual recipe provenance and sample flags o
 	const manualAfterCleanup = cleaned.recipes.find((item) => item.id === 'manual-pasta');
 	assert.equal(manualAfterCleanup?.saved, true);
 	assert.equal(manualAfterCleanup?.provenance, 'manual');
+});
+
+test('sanitizeKitchenState preserves valid sourceName and public HTTPS source URLs while clamping or omitting invalid values', () => {
+	const guest = createInitialState();
+	const base = structuredClone(guest.recipes[0]);
+	guest.recipes = [
+		{
+			...base,
+			id: 'valid-both',
+			source: '  https://www.seriouseats.com/chili  ',
+			sourceName: '  Grandma’s Recipe Box  '
+		},
+		{
+			...base,
+			id: 'clamped-and-dropped',
+			source: 'https://user:pass@recipes.example/secret',
+			sourceName: `  ${'C'.repeat(240)}  `
+		},
+		{
+			...base,
+			id: 'blank-and-overlong',
+			source: `https://recipes.example/${'p'.repeat(4_000)}`,
+			sourceName: '    '
+		}
+	];
+
+	const sanitized = sanitizeKitchenState(guest);
+	assert.ok(validateAppState(sanitized));
+	assert.equal(sanitized.recipes[0].source, 'https://www.seriouseats.com/chili');
+	assert.equal(sanitized.recipes[0].sourceName, 'Grandma’s Recipe Box');
+	assert.equal(sanitized.recipes[1].source, undefined);
+	assert.equal('source' in sanitized.recipes[1], false);
+	assert.equal(sanitized.recipes[1].sourceName?.length, 200);
+	assert.equal(sanitized.recipes[2].source, undefined);
+	assert.equal(sanitized.recipes[2].sourceName, undefined);
+	assert.equal('sourceName' in sanitized.recipes[2], false);
 });
 
 test('sanitizeKitchenState and validateAppState preserve shopping categories, sample flags, and restock baselines without undefined keys', () => {

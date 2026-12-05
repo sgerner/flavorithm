@@ -34,6 +34,7 @@ export type Recipe = {
 		protein: number;
 	};
 	source?: string;
+	sourceName?: string;
 	provenance?: 'web-import' | 'ai-generated' | 'manual';
 	importNotes?: string[];
 	nutritionStale?: boolean;
@@ -41,6 +42,12 @@ export type Recipe = {
 	saved?: boolean;
 	sampleSaved?: boolean;
 	hidden?: boolean;
+};
+export type PantryDeduction = {
+	pantryId: string;
+	name: string;
+	quantity: number;
+	unit: string;
 };
 export type Meal = {
 	id: string;
@@ -50,6 +57,7 @@ export type Meal = {
 	servings: number;
 	completedAt?: string;
 	leftoverServings?: number;
+	pantryDeductions?: PantryDeduction[];
 	sample?: boolean;
 };
 export type ShoppingItem = {
