@@ -2119,6 +2119,7 @@ export function expiryStatus(expires?: string, now: Date = new Date()): ExpirySt
 
 export type IndexedPantryLot = {
 	pantryIndex: number;
+	quantity: number;
 	unitFactor: number;
 	quantityBase: number;
 	expiry: Exclude<ExpiryStatus, 'expired'>;
@@ -2157,6 +2158,7 @@ export function indexUsablePantry(pantry: Ingredient[], now: Date = new Date()):
 		const lots = index.get(key) ?? [];
 		lots.push({
 			pantryIndex,
+			quantity: item.quantity,
 			unitFactor: unit.factor,
 			quantityBase: item.quantity * unit.factor,
 			expiry,
@@ -2174,6 +2176,8 @@ export function indexUsablePantry(pantry: Ingredient[], now: Date = new Date()):
 type WorkingLot = {
 	pantryIndex: number;
 	unitFactor: number;
+	initialQuantity: number;
+	remainingQuantity: number;
 	initialBase: number;
 	remainingBase: number;
 	expiry: Exclude<ExpiryStatus, 'expired'>;
@@ -2213,7 +2217,12 @@ function allocateRecipePantry(
 	const remainingByBucket = new Map<string, WorkingLot[]>();
 	const buckets = new Map<
 		string,
-		{ requiredBase: number; allocatedBase: number; expiringBase: number }
+		{
+			requiredBase: number;
+			allocatedBase: number;
+			expiringBase: number;
+			uncoveredBase: number;
+		}
 	>();
 	let matchedCount = 0;
 
@@ -2222,59 +2231,86 @@ function allocateRecipePantry(
 		if (!normalizedName) continue;
 		const unit = unitInfo(ingredient.unit);
 		const key = `${normalizedName}\u0000${unit.dimension}`;
-		const requiredBase = ingredient.quantity * scale * unit.factor;
+		const scaledNeed = ingredient.quantity * scale;
+		const requiredBase = scaledNeed * unit.factor;
 		let lots = remainingByBucket.get(key);
 		if (!lots) {
-			lots = (index.get(key) ?? []).map((lot) => ({
-				pantryIndex: lot.pantryIndex,
-				unitFactor: lot.unitFactor,
-				initialBase: lot.quantityBase,
-				remainingBase: lot.quantityBase,
-				expiry: lot.expiry
-			}));
+			lots = (index.get(key) ?? []).map((lot) => {
+				const initialQuantity = Number.isFinite(lot.quantity)
+					? lot.quantity
+					: lot.quantityBase / lot.unitFactor;
+				return {
+					pantryIndex: lot.pantryIndex,
+					unitFactor: lot.unitFactor,
+					initialQuantity,
+					remainingQuantity: initialQuantity,
+					initialBase: lot.quantityBase,
+					remainingBase: lot.quantityBase,
+					expiry: lot.expiry
+				};
+			});
 			remainingByBucket.set(key, lots);
 		}
 
-		let need = requiredBase;
+		let needInUnit = scaledNeed;
 		let allocatedBase = 0;
 		let expiringBase = 0;
 		for (const lot of lots) {
-			if (need <= 0) break;
-			if (!(lot.remainingBase > 0)) continue;
-			if (need >= lot.remainingBase) {
-				const used = lot.remainingBase;
+			if (!(needInUnit > 0)) break;
+			if (!(lot.remainingQuantity > 0) || !(lot.unitFactor > 0)) continue;
+			const availableInUnit =
+				lot.unitFactor === unit.factor
+					? lot.remainingQuantity
+					: (lot.remainingQuantity * lot.unitFactor) / unit.factor;
+			if (!(availableInUnit > 0)) continue;
+			if (needInUnit >= availableInUnit) {
+				const usedBase = lot.remainingBase;
+				lot.remainingQuantity = 0;
 				lot.remainingBase = 0;
-				need = Math.max(0, need - used);
-				allocatedBase += used;
-				if (lot.expiry === 'soon') expiringBase += used;
+				needInUnit = Math.max(0, needInUnit - availableInUnit);
+				allocatedBase += usedBase;
+				if (lot.expiry === 'soon') expiringBase += usedBase;
 			} else {
-				const used = need;
-				lot.remainingBase -= used;
-				need = 0;
-				allocatedBase += used;
-				if (lot.expiry === 'soon') expiringBase += used;
+				const usedInUnit = needInUnit;
+				const usedBase = usedInUnit * unit.factor;
+				const remainingInUnit = availableInUnit - usedInUnit;
+				lot.remainingQuantity =
+					lot.unitFactor === unit.factor
+						? Math.max(0, remainingInUnit)
+						: Math.max(0, (remainingInUnit * unit.factor) / lot.unitFactor);
+				lot.remainingBase = lot.remainingQuantity * lot.unitFactor;
+				needInUnit = 0;
+				allocatedBase += usedBase;
+				if (lot.expiry === 'soon') expiringBase += usedBase;
 			}
 		}
 		if (allocatedBase > 0) matchedCount++;
 
-		const bucket = buckets.get(key) ?? { requiredBase: 0, allocatedBase: 0, expiringBase: 0 };
+		const bucket = buckets.get(key) ?? {
+			requiredBase: 0,
+			allocatedBase: 0,
+			expiringBase: 0,
+			uncoveredBase: 0
+		};
 		bucket.requiredBase += requiredBase;
 		bucket.allocatedBase += allocatedBase;
 		bucket.expiringBase += expiringBase;
+		if (needInUnit > 0) bucket.uncoveredBase += needInUnit * unit.factor;
 		buckets.set(key, bucket);
 	}
 
 	const consumedLots: WorkingLot[] = [];
 	for (const lots of remainingByBucket.values()) {
 		for (const lot of lots) {
-			if (lot.remainingBase < lot.initialBase) consumedLots.push(lot);
+			if (lot.remainingQuantity < lot.initialQuantity || lot.remainingBase < lot.initialBase) {
+				consumedLots.push(lot);
+			}
 		}
 	}
 
 	const uncoveredByBucket = new Map<string, number>();
 	for (const [key, bucket] of buckets) {
-		const uncoveredBase = Math.max(0, bucket.requiredBase - bucket.allocatedBase);
-		if (uncoveredBase > 0) uncoveredByBucket.set(key, uncoveredBase);
+		if (bucket.uncoveredBase > 0) uncoveredByBucket.set(key, bucket.uncoveredBase);
 	}
 
 	if (!buckets.size) {
@@ -2283,7 +2319,8 @@ function allocateRecipePantry(
 	let availabilitySum = 0;
 	let expiringSum = 0;
 	for (const bucket of buckets.values()) {
-		availabilitySum += Math.min(1, bucket.allocatedBase / bucket.requiredBase);
+		availabilitySum +=
+			bucket.uncoveredBase === 0 ? 1 : Math.min(1, bucket.allocatedBase / bucket.requiredBase);
 		expiringSum += Math.min(1, bucket.expiringBase / bucket.requiredBase);
 	}
 	return {
@@ -2339,7 +2376,7 @@ export function consumeRecipeFromPantry(
 		);
 		remaining[lot.pantryIndex] = {
 			...item,
-			quantity: roundLotQuantity(Math.max(0, lot.remainingBase / lot.unitFactor)),
+			quantity: roundLotQuantity(Math.max(0, lot.remainingQuantity)),
 			...(baseline > 0 ? { restockQuantity: baseline } : {})
 		};
 	}

@@ -2305,3 +2305,26 @@ test('explicitly sized packages canonicalize equivalent spellings, strip non-qua
 	assert.equal(byId.get('tofu-16')?.quantity, 1);
 	assert.equal(byId.get('tofu-14')?.quantity, 0);
 });
+
+test('consumeRecipeFromPantry preserves 6-decimal fractional deduction precision without base-unit factor drift', () => {
+	const fractionalSkillet = recipe({
+		id: 'fractional-skillet',
+		title: 'Fractional Olive Oil Skillet',
+		servings: 4,
+		ingredients: [
+			{ name: 'extra-virgin olive oil', quantity: 0.333333, unit: 'cups' },
+			{ name: 'unsalted butter', quantity: 0.25, unit: 'cup' }
+		]
+	});
+	const initialPantry = [
+		{ ...pantry('extra-virgin olive oil', 1, 'cup'), id: 'lot-oil' },
+		{ ...pantry('unsalted butter', 16, 'tbsp'), id: 'lot-butter' }
+	];
+	const now = new Date('2026-12-05T18:30:00.000Z');
+	const consumed = consumeRecipeFromPantry(initialPantry, fractionalSkillet, 6, now);
+	assert.equal(consumed.uncoveredByBucket.size, 0);
+	assert.equal(consumed.pantry[0].quantity, 0.500001);
+	assert.equal(consumed.pantry[0].restockQuantity, 1);
+	assert.equal(consumed.pantry[1].quantity, 10);
+	assert.equal(consumed.pantry[1].restockQuantity, 16);
+});
