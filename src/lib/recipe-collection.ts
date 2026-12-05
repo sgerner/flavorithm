@@ -3,6 +3,7 @@ import { formatRecipeQuantity } from '#lib/domain.ts';
 import { validateRecipeDraftFields } from '#lib/form-validation.ts';
 import { prefersReducedMotion } from '#lib/motion.ts';
 import {
+	applyRecipeRating,
 	formatScaledIngredientQuantity,
 	isValidServings,
 	resolveServingsFallback,
@@ -455,6 +456,109 @@ export function observeFilterTabsOverflow(
 	};
 }
 
+export type RecipeFieldConflict = {
+	field: string;
+	label: string;
+	draft: unknown;
+	household: unknown;
+};
+
+export type RecipeMergePreference = 'draft' | 'household';
+
+export type RecipeMergeOptions = {
+	prefer?: RecipeMergePreference;
+	resave?: boolean;
+};
+
+export type RecipeEditorSaveResult =
+	| { status: 'saved' }
+	| { status: 'conflict'; conflicts: RecipeFieldConflict[] }
+	| { status: 'unsaved' | 'deleted'; conflicts?: RecipeFieldConflict[] }
+	| { status: 'error'; error: string };
+
+export type MergedRecipeResult =
+	| {
+			status: 'merged';
+			recipe: Recipe;
+			conflicts: [];
+			nutritionNeedsRefresh: boolean;
+	  }
+	| {
+			status: 'conflict';
+			recipe: Recipe;
+			conflicts: RecipeFieldConflict[];
+			nutritionNeedsRefresh: boolean;
+	  }
+	| {
+			status: 'unsaved' | 'deleted';
+			recipe: Recipe;
+			conflicts: RecipeFieldConflict[];
+			nutritionNeedsRefresh: boolean;
+	  };
+
+const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+export function cloneRecipe(recipe: Recipe): Recipe {
+	return {
+		...recipe,
+		tags: [...recipe.tags],
+		ingredients: recipe.ingredients.map((item) => ({ ...item })),
+		steps: [...recipe.steps],
+		nutrition: { ...recipe.nutrition },
+		...(recipe.importNotes ? { importNotes: [...recipe.importNotes] } : {})
+	};
+}
+
+function normalizeRecipeSource(value: string | undefined): string | undefined {
+	const trimmed = typeof value === 'string' ? value.trim() : '';
+	return trimmed ? trimmed : undefined;
+}
+
+function normalizeRecipeSourceName(value: string | undefined): string | undefined {
+	const trimmed = typeof value === 'string' ? value.trim().slice(0, 200) : '';
+	return trimmed ? trimmed : undefined;
+}
+
+function normalizeEditorComparable(recipe: Recipe) {
+	return {
+		title: recipe.title.trim(),
+		description: recipe.description.trim().slice(0, 10000),
+		image: recipe.image.trim(),
+		source: normalizeRecipeSource(recipe.source),
+		sourceName: normalizeRecipeSourceName(recipe.sourceName),
+		time: recipe.time,
+		servings: recipe.servings,
+		difficulty: recipe.difficulty.trim().slice(0, 80),
+		cuisine: recipe.cuisine.trim().slice(0, 100),
+		tags: [
+			...new Set(
+				recipe.tags
+					.join(', ')
+					.split(',')
+					.map((tag) => tag.trim())
+					.filter(Boolean)
+			)
+		],
+		ingredients: recipe.ingredients.map((item) => ({
+			...item,
+			name: item.name.trim(),
+			unit: item.unit.trim()
+		})),
+		steps: recipe.steps.map((step) => step.trim()).filter(Boolean),
+		nutrition: { ...recipe.nutrition }
+	};
+}
+
+const nutritionConflictLabels: [keyof Recipe['nutrition'], string][] = [
+	['calories', 'Calories'],
+	['fat', 'Fat'],
+	['saturatedFat', 'Saturated fat'],
+	['sodium', 'Sodium'],
+	['carbs', 'Carbohydrates'],
+	['fiber', 'Fiber'],
+	['sugar', 'Sugar'],
+	['protein', 'Protein']
+];
 export function hasZeroNutrition(nutrition: Recipe['nutrition']): boolean {
 	return (
 		nutrition.calories === 0 &&
@@ -653,8 +757,8 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 		sourceName: rawSourceName,
 		...clean
 	} = draft;
-	const source = typeof rawSource === 'string' ? rawSource.trim() : '';
-	const sourceName = typeof rawSourceName === 'string' ? rawSourceName.trim().slice(0, 200) : '';
+	const source = normalizeRecipeSource(rawSource);
+	const sourceName = normalizeRecipeSourceName(rawSourceName);
 	const ingredients = draft.ingredients.map((item) => ({
 		...item,
 		name: item.name.trim(),
@@ -663,8 +767,8 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 	const steps = draft.steps.map((step) => step.trim()).filter(Boolean);
 	return {
 		...clean,
-		...(source ? { source } : {}),
-		...(sourceName ? { sourceName } : {}),
+		...(source !== undefined ? { source } : {}),
+		...(sourceName !== undefined ? { sourceName } : {}),
 		title: draft.title.trim(),
 		description: draft.description.trim().slice(0, 10_000),
 		image: draft.image.trim(),
@@ -858,4 +962,411 @@ export function insertRecipes(existing: Recipe[], incoming: Recipe[]): Recipe[] 
 		);
 	}
 	return recipes;
+}
+
+/**
+ * Three-way merge an open RecipeEditor draft against its immutable opening baseline and the
+ * current live recipe in kitchen.recipes, keeping live household values for untouched fields.
+ */
+export function mergeEditedRecipe(
+	base: Recipe,
+	draft: Recipe,
+	live: Recipe | undefined,
+	options?: RecipeMergeOptions | RecipeMergePreference
+): MergedRecipeResult {
+	const resolved: RecipeMergeOptions =
+		typeof options === 'string' ? { prefer: options } : (options ?? {});
+	const draftSource = normalizeRecipeSource(draft.source);
+	const draftSourceName = normalizeRecipeSourceName(draft.sourceName);
+
+	if (!live) {
+		const nutritionNeedsRefresh =
+			base.servings !== draft.servings || !equal(base.ingredients, draft.ingredients);
+		const nutritionChanged = !equal(base.nutrition, draft.nutrition);
+		const zeroNutrition = hasZeroNutrition(draft.nutrition);
+		const provenance =
+			base.provenance === 'manual' || draft.provenance === 'manual'
+				? 'manual'
+				: (draft.provenance ?? base.provenance);
+		const nutritionStale = nutritionNeedsRefresh
+			? true
+			: provenance === 'manual' && zeroNutrition
+				? true
+				: nutritionChanged && !zeroNutrition
+					? false
+					: base.nutritionStale;
+		const { source: _baseSource, sourceName: _baseSourceName, ...restBase } = base;
+		const { source: _draftSource, sourceName: _draftSourceName, ...restDraft } = draft;
+		const candidate = cloneRecipe({
+			...restBase,
+			...restDraft,
+			...(draftSource !== undefined ? { source: draftSource } : {}),
+			...(draftSourceName !== undefined ? { sourceName: draftSourceName } : {}),
+			saved: true,
+			...(provenance !== undefined ? { provenance } : {}),
+			...(nutritionStale !== undefined ? { nutritionStale } : {})
+		});
+		delete candidate.sampleSaved;
+		if (provenance === undefined) delete candidate.provenance;
+		if (nutritionStale === undefined) delete candidate.nutritionStale;
+		if (!resolved.resave) {
+			return {
+				status: 'deleted',
+				recipe: candidate,
+				conflicts: [],
+				nutritionNeedsRefresh
+			};
+		}
+		return {
+			status: 'merged',
+			recipe: candidate,
+			conflicts: [],
+			nutritionNeedsRefresh
+		};
+	}
+
+	const normalizedBase = normalizeEditorComparable(base);
+	const conflicts: RecipeFieldConflict[] = [];
+
+	function mergeField<T>(
+		field: string,
+		label: string,
+		oldVal: T,
+		normalizedOldVal: T,
+		draftVal: T,
+		liveVal: T,
+		cloneVal: (val: T) => T
+	): T {
+		if (equal(draftVal, liveVal)) return cloneVal(liveVal);
+		if (equal(draftVal, oldVal) || equal(draftVal, normalizedOldVal)) return cloneVal(liveVal);
+		if (equal(liveVal, oldVal)) return cloneVal(draftVal);
+		conflicts.push({
+			field,
+			label,
+			draft: cloneVal(draftVal),
+			household: cloneVal(liveVal)
+		});
+		return cloneVal(resolved.prefer === 'household' ? liveVal : draftVal);
+	}
+
+	const title = mergeField(
+		'title',
+		'Title',
+		base.title,
+		normalizedBase.title,
+		draft.title,
+		live.title,
+		(v) => v
+	);
+	const description = mergeField(
+		'description',
+		'Description',
+		base.description,
+		normalizedBase.description,
+		draft.description,
+		live.description,
+		(v) => v
+	);
+	const image = mergeField(
+		'image',
+		'Cover photo',
+		base.image,
+		normalizedBase.image,
+		draft.image,
+		live.image,
+		(v) => v
+	);
+	const source = mergeField(
+		'source',
+		'Source link',
+		base.source,
+		normalizedBase.source,
+		draftSource,
+		live.source,
+		(v) => v
+	);
+	const sourceName = mergeField(
+		'sourceName',
+		'Source',
+		base.sourceName,
+		normalizedBase.sourceName,
+		draftSourceName,
+		live.sourceName,
+		(v) => v
+	);
+	const time = mergeField(
+		'time',
+		'Cooking time',
+		base.time,
+		normalizedBase.time,
+		draft.time,
+		live.time,
+		(v) => v
+	);
+	const servings = mergeField(
+		'servings',
+		'Servings',
+		base.servings,
+		normalizedBase.servings,
+		draft.servings,
+		live.servings,
+		(v) => v
+	);
+	const difficulty = mergeField(
+		'difficulty',
+		'Difficulty',
+		base.difficulty,
+		normalizedBase.difficulty,
+		draft.difficulty,
+		live.difficulty,
+		(v) => v
+	);
+	const cuisine = mergeField(
+		'cuisine',
+		'Cuisine',
+		base.cuisine,
+		normalizedBase.cuisine,
+		draft.cuisine,
+		live.cuisine,
+		(v) => v
+	);
+	const tags = mergeField(
+		'tags',
+		'Tags',
+		base.tags,
+		normalizedBase.tags,
+		draft.tags,
+		live.tags,
+		(v) => [...v]
+	);
+	const ingredients = mergeField(
+		'ingredients',
+		'Ingredients',
+		base.ingredients,
+		normalizedBase.ingredients,
+		draft.ingredients,
+		live.ingredients,
+		(v) => v.map((item) => ({ ...item }))
+	);
+	const steps = mergeField(
+		'steps',
+		'Steps',
+		base.steps,
+		normalizedBase.steps,
+		draft.steps,
+		live.steps,
+		(v) => [...v]
+	);
+
+	const nutrition = { ...live.nutrition };
+	for (const [key, label] of nutritionConflictLabels) {
+		nutrition[key] = mergeField(
+			`nutrition.${key}`,
+			label,
+			base.nutrition[key],
+			normalizedBase.nutrition[key],
+			draft.nutrition[key],
+			live.nutrition[key],
+			(v) => v
+		);
+	}
+
+	const changedFromLive = live.servings !== servings || !equal(live.ingredients, ingredients);
+	const changedFromBaseWithoutNewNutrition =
+		(base.servings !== servings || !equal(base.ingredients, ingredients)) &&
+		equal(nutrition, base.nutrition);
+	const nutritionNeedsRefresh = changedFromLive || changedFromBaseWithoutNewNutrition;
+	const nutritionChanged =
+		!equal(live.nutrition, nutrition) || !equal(base.nutrition, draft.nutrition);
+	const zeroNutrition = hasZeroNutrition(nutrition);
+	const provenance =
+		live.provenance === 'manual' || base.provenance === 'manual' || draft.provenance === 'manual'
+			? 'manual'
+			: (live.provenance ?? draft.provenance ?? base.provenance);
+	const nutritionStale = nutritionNeedsRefresh
+		? true
+		: provenance === 'manual' && zeroNutrition
+			? true
+			: nutritionChanged && !zeroNutrition
+				? false
+				: live.nutritionStale;
+
+	const merged: Recipe = cloneRecipe({
+		...live,
+		id: live.id,
+		title,
+		description,
+		image,
+		time,
+		servings,
+		difficulty,
+		cuisine,
+		tags,
+		ingredients,
+		steps,
+		nutrition,
+		saved: true
+	});
+	delete merged.sampleSaved;
+	if (source !== undefined) merged.source = source;
+	else delete merged.source;
+	if (sourceName !== undefined) merged.sourceName = sourceName;
+	else delete merged.sourceName;
+	if (provenance !== undefined) merged.provenance = provenance;
+	else delete merged.provenance;
+	if (nutritionStale !== undefined) merged.nutritionStale = nutritionStale;
+	else delete merged.nutritionStale;
+
+	if (base.saved && !live.saved && !resolved.resave) {
+		return {
+			status: 'unsaved',
+			recipe: merged,
+			conflicts,
+			nutritionNeedsRefresh: Boolean(nutritionStale)
+		};
+	}
+
+	if (conflicts.length && !resolved.prefer) {
+		return {
+			status: 'conflict',
+			recipe: merged,
+			conflicts,
+			nutritionNeedsRefresh: Boolean(nutritionStale)
+		};
+	}
+
+	return {
+		status: 'merged',
+		recipe: merged,
+		conflicts: [],
+		nutritionNeedsRefresh: Boolean(nutritionStale)
+	};
+}
+
+export function applyEditedRecipe(
+	recipes: Recipe[],
+	base: Recipe,
+	draft: Recipe,
+	options?: RecipeMergeOptions | RecipeMergePreference
+): MergedRecipeResult & { recipes: Recipe[] } {
+	const live = recipes.find((item) => item.id === draft.id);
+	const result = mergeEditedRecipe(base, draft, live, options);
+	if (result.status !== 'merged') {
+		return { ...result, recipes };
+	}
+	const nextRecipes = !live
+		? insertRecipes(recipes, [result.recipe])
+		: recipes.map((item) => (item.id === result.recipe.id ? result.recipe : item));
+	return { ...result, recipes: nextRecipes };
+}
+
+export function toggleSavedRecipe(
+	recipes: Recipe[],
+	recipeId: string
+): { recipes: Recipe[]; saved: boolean } | null {
+	const current = recipes.find((item) => item.id === recipeId);
+	if (!current) return null;
+	const saved = !current.saved;
+	return {
+		recipes: recipes.map((item) => {
+			if (item.id !== recipeId) return item;
+			const { sampleSaved: _sampleSaved, ...rest } = item;
+			return { ...rest, saved };
+		}),
+		saved
+	};
+}
+
+export function rateRecipeById(
+	recipes: Recipe[],
+	preferences: Preferences,
+	recipeId: string,
+	rating: number | undefined
+): { recipes: Recipe[]; preferences: Preferences } | null {
+	const current = recipes.find((item) => item.id === recipeId);
+	if (!current) return null;
+	const nextRecipe = { ...current };
+	const nextRatings = applyRecipeRating(nextRecipe, preferences.ratings, rating);
+	const nextPreferences: Preferences = { ...preferences };
+	if (nextRatings === undefined) delete nextPreferences.ratings;
+	else nextPreferences.ratings = nextRatings;
+	return {
+		recipes: recipes.map((item) => (item.id === recipeId ? nextRecipe : item)),
+		preferences: nextPreferences
+	};
+}
+
+export type AppliedNutritionRefresh = {
+	recipes: Recipe[];
+	applied: boolean;
+	nutritionStale: boolean;
+	reason?: 'quantities-changed' | 'nutrition-changed';
+};
+
+/**
+ * Apply a completed per-serving nutrition refresh by recipe ID.
+ *
+ * Compares `servings`, `ingredients`, `nutrition`, and `nutritionStale` on the live recipe
+ * against the `requested` snapshot captured when the AI request started:
+ * - If `nutrition` values changed (or only the `nutritionStale` flag changed), keeps the
+ *   household's newer `nutrition` and `nutritionStale` untouched (`applied: false`,
+ *   `reason: 'nutrition-changed'`).
+ * - Otherwise, if `servings` or `ingredients` changed while the request was in flight, discards
+ *   the stale AI estimate, keeps `latest.nutrition` untouched, and sets `nutritionStale: true`
+ *   (`applied: false`, `reason: 'quantities-changed'`).
+ * - Otherwise, writes the refreshed `nutrition` and sets `nutritionStale: false` (`applied: true`).
+ */
+export function applyNutritionRefresh(
+	recipes: Recipe[],
+	recipeId: string,
+	requested: Pick<Recipe, 'servings' | 'ingredients' | 'nutrition' | 'nutritionStale'>,
+	nutrition: Recipe['nutrition']
+): AppliedNutritionRefresh | null {
+	const latest = recipes.find((item) => item.id === recipeId);
+	if (!latest) return null;
+	const quantitiesChanged =
+		latest.servings !== requested.servings || !equal(latest.ingredients, requested.ingredients);
+	const nutritionValuesChanged = !equal(latest.nutrition, requested.nutrition);
+	const staleFlagChanged = Boolean(latest.nutritionStale) !== Boolean(requested.nutritionStale);
+	if (nutritionValuesChanged || (!quantitiesChanged && staleFlagChanged)) {
+		return {
+			recipes,
+			applied: false,
+			nutritionStale: Boolean(latest.nutritionStale),
+			reason: 'nutrition-changed'
+		};
+	}
+	if (quantitiesChanged) {
+		const nextRecipes =
+			latest.nutritionStale === true
+				? recipes
+				: recipes.map((item) =>
+						item.id === recipeId
+							? {
+									...item,
+									nutrition: { ...item.nutrition },
+									nutritionStale: true
+								}
+							: item
+					);
+		return {
+			recipes: nextRecipes,
+			applied: false,
+			nutritionStale: true,
+			reason: 'quantities-changed'
+		};
+	}
+	return {
+		recipes: recipes.map((item) =>
+			item.id === recipeId
+				? {
+						...item,
+						nutrition: { ...nutrition },
+						nutritionStale: false
+					}
+				: item
+		),
+		applied: true,
+		nutritionStale: false
+	};
 }
