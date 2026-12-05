@@ -69,6 +69,7 @@ import {
 	hasSampleData,
 	inferIngredientCategory,
 	listPantryCategories,
+	MAX_MEALS,
 	MAX_SHOPPING_RANGE_DAYS,
 	movePurchasesToPantry,
 	normalizeIngredientName,
@@ -6437,4 +6438,78 @@ test('custom range refreshes retain full restock floors while checked purchases 
 			(item) => item.id === 'checked-pasta' && item.checked && item.quantity === 400
 		)
 	);
+});
+
+test('upsertMeal and applyButlerCommands enforce MAX_MEALS when inserting a 1,001st meal while allowing updates to existing meals', () => {
+	assert.equal(MAX_MEALS, 1_000);
+	const pasta = recipe({
+		id: 'cap-pasta',
+		servings: 2,
+		ingredients: [{ name: 'pasta', quantity: 200, unit: 'g' }]
+	});
+	const fullMeals: Meal[] = Array.from({ length: MAX_MEALS }, (_, index) => ({
+		id: `m-${index}`,
+		date: '2026-12-05',
+		slot: 'Dinner',
+		recipeId: pasta.id,
+		servings: 2,
+		...(index > 0 ? { completedAt: '2026-11-01T18:00:00.000Z' } : {})
+	}));
+	const atCap = state({
+		recipes: [pasta],
+		meals: fullMeals
+	});
+
+	// Inserting a new 1,001st meal returns the existing state reference unchanged without mutating shopping.
+	const overflowAttempt = upsertMeal(atCap, {
+		id: 'm-overflow',
+		date: '2026-12-06',
+		slot: 'Lunch',
+		recipeId: pasta.id,
+		servings: 4
+	});
+	assert.equal(overflowAttempt, atCap);
+	assert.equal(overflowAttempt.meals.length, MAX_MEALS);
+
+	// Updating an existing meal at the 1,000-meal cap still succeeds.
+	const updatedExisting = upsertMeal(atCap, {
+		...fullMeals[0]!,
+		servings: 6
+	});
+	assert.equal(updatedExisting.meals.length, MAX_MEALS);
+	assert.equal(updatedExisting.meals[0]?.servings, 6);
+
+	// Butler meal.upsert rejects a 1,001st new meal with the storage limit error, while allowing existing meal edits.
+	assert.throws(
+		() =>
+			applyButlerCommands(atCap, [
+				{
+					type: 'meal.upsert',
+					meal: {
+						id: 'm-butler-overflow',
+						date: '2026-12-06',
+						slot: 'Lunch',
+						recipeId: pasta.id,
+						servings: 2
+					}
+				}
+			]),
+		/exceeds the kitchen storage limit/
+	);
+
+	const butlerEdited = applyButlerCommands(atCap, [
+		{
+			type: 'meal.upsert',
+			meal: {
+				id: 'm-0',
+				date: '2026-12-05',
+				slot: 'Breakfast',
+				recipeId: pasta.id,
+				servings: 4
+			}
+		}
+	]);
+	assert.equal(butlerEdited.state.meals.length, MAX_MEALS);
+	assert.equal(butlerEdited.state.meals[0]?.slot, 'Breakfast');
+	assert.equal(butlerEdited.state.meals[0]?.servings, 4);
 });
