@@ -458,6 +458,28 @@ const MobileDrawerServer = loadServerComponent(
 	primitiveModMap
 );
 
+const dialogChildModMap: Record<string, unknown> = {
+	...primitiveModMap,
+	'./FormField.svelte': { __esModule: true, default: FormFieldServer },
+	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer }
+};
+
+const AccountDialogsServer = loadServerComponent(
+	compileServerComponent(
+		readRepoFile('src/lib/components/AccountDialogs.svelte'),
+		'src/lib/components/AccountDialogs.svelte'
+	),
+	dialogChildModMap
+);
+
+const HouseholdDialogsServer = loadServerComponent(
+	compileServerComponent(
+		readRepoFile('src/lib/components/HouseholdDialogs.svelte'),
+		'src/lib/components/HouseholdDialogs.svelte'
+	),
+	dialogChildModMap
+);
+
 const baseModMap: Record<string, unknown> = {
 	...primitiveModMap,
 	'./FormField.svelte': { __esModule: true, default: FormFieldServer },
@@ -468,6 +490,8 @@ const baseModMap: Record<string, unknown> = {
 	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
 	'#lib/components/MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
 	'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer },
+	'#lib/components/AccountDialogs.svelte': { __esModule: true, default: AccountDialogsServer },
+	'#lib/components/HouseholdDialogs.svelte': { __esModule: true, default: HouseholdDialogsServer },
 	'#lib/components/RecipeImport.svelte': {
 		__esModule: true,
 		default: noopComponent,
