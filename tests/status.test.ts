@@ -281,8 +281,20 @@ test('formats recipe, pantry, online search, and Undo status messages clearly', 
 
 	assert.equal(formatShoppingStatus(0, 0, 0, 'all'), 'Your shopping list is empty.');
 	assert.equal(formatShoppingStatus(0, 3, 3, 'unpurchased'), 'All 3 items purchased.');
+	assert.equal(
+		formatShoppingStatus(0, 2, 2, 'unpurchased', 'Lemon chickpea orzo'),
+		'All 2 items purchased in Lemon chickpea orzo.'
+	);
 	assert.equal(formatShoppingStatus(2, 4, 2, 'unpurchased'), '2 unpurchased items shown.');
+	assert.equal(
+		formatShoppingStatus(2, 3, 1, 'unpurchased', 'Week of Dec 7'),
+		'2 unpurchased items shown for Week of Dec 7.'
+	);
 	assert.equal(formatShoppingStatus(4, 4, 2, 'all'), '4 shopping items shown.');
+	assert.equal(
+		formatShoppingStatus(3, 3, 1, 'all', 'Added by you'),
+		'3 shopping items shown for Added by you.'
+	);
 
 	assert.equal(
 		formatWebSearchStatus(0),
