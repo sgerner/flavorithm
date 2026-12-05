@@ -262,6 +262,33 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 	const validated = validateAppState(sanitized);
 	assert.ok(validated, 'validateAppState should accept any state produced by sanitizeKitchenState');
 	assert.ok(validateAppState(legacyPrefs));
+
+	const withCompletedMealAndManualRecipe = createInitialState();
+	withCompletedMealAndManualRecipe.recipes[0].provenance = 'manual';
+	withCompletedMealAndManualRecipe.meals.push({
+		id: 'cooked-meal',
+		date: '2026-11-22',
+		slot: 'Dinner',
+		recipeId: withCompletedMealAndManualRecipe.recipes[0].id,
+		servings: 2,
+		completedAt: '2026-11-22T18:30:00.000Z',
+		leftoverServings: 1,
+		pantryDeductions: [
+			{
+				pantryId: withCompletedMealAndManualRecipe.pantry[0].id,
+				name: withCompletedMealAndManualRecipe.pantry[0].name,
+				quantity: 0.5,
+				unit: withCompletedMealAndManualRecipe.pantry[0].unit
+			}
+		]
+	});
+	const sanitizedCompleted = sanitizeKitchenState(withCompletedMealAndManualRecipe);
+	assert.deepEqual(sanitizedCompleted, withCompletedMealAndManualRecipe);
+	assert.equal(
+		JSON.stringify(sanitizeKitchenState(sanitizedCompleted)),
+		JSON.stringify(sanitizedCompleted)
+	);
+	assert.ok(validateAppState(sanitizedCompleted));
 });
 
 test('signup preparation sanitizes guest state while preserving sample flags for selective cleanup', () => {
@@ -526,7 +553,6 @@ test('server validation, SQLite state retrieval, and client sanitization produce
 				title: '  Roasted Tomato Soup  ',
 				image: '  https://example.com/soup.jpg  ',
 				source: '   ', // blank -> omitted
-				sourceName: '   ', // blank -> omitted
 				provenance: 'manual',
 				rating: 4,
 				sampleSaved: true
@@ -557,7 +583,15 @@ test('server validation, SQLite state retrieval, and client sanitization produce
 				slot: 'Dinner',
 				recipeId: '  recipe-soup  ',
 				servings: 2,
-				completedAt: '   ', // blank -> omitted
+				completedAt: '   ', // blank -> omitted (along with pantryDeductions)
+				pantryDeductions: [
+					{
+						pantryId: '  pantry-alpha  ',
+						name: 'olive oil',
+						quantity: 1,
+						unit: 'bottle'
+					}
+				],
 				sample: true
 			},
 			{
@@ -566,7 +600,15 @@ test('server validation, SQLite state retrieval, and client sanitization produce
 				slot: 'Lunch',
 				recipeId: 'recipe-soup',
 				servings: 2,
-				completedAt: '  2026-05-02T12:30:00Z  '
+				completedAt: '  2026-05-02T12:30:00Z  ',
+				pantryDeductions: [
+					{
+						pantryId: '  pantry-alpha  ',
+						name: '  olive oil  ',
+						quantity: -0,
+						unit: 'bottle'
+					}
+				]
 			}
 		],
 		shopping: [
@@ -621,6 +663,20 @@ test('server validation, SQLite state retrieval, and client sanitization produce
 	assert.equal(schemaValidated.recipes[1]?.id, 'recipe-soup');
 	assert.equal(schemaValidated.meals[0]?.id, '  meal-mon  ');
 	assert.equal(schemaValidated.meals[0]?.recipeId, '  recipe-soup  ');
+	assert.equal(schemaValidated.meals[0]?.pantryDeductions, undefined);
+	assert.deepEqual(schemaValidated.meals[1]?.pantryDeductions, [
+		{
+			pantryId: '  pantry-alpha  ',
+			name: 'olive oil',
+			quantity: 0,
+			unit: 'bottle'
+		}
+	]);
+	const withBlankSourceName = structuredClone(rawUnnormalized);
+	withBlankSourceName.recipes[0].sourceName = '   ';
+	assert.equal(validateKitchenState(withBlankSourceName), null);
+	assert.equal(backend.validateAppState(withBlankSourceName), null);
+	assert.equal(sanitizeKitchenState(withBlankSourceName).recipes[0]?.sourceName, undefined);
 	assert.equal(schemaValidated.shopping[0]?.id, '  shop-tomatoes  ');
 	assert.equal(schemaValidated.shopping[1]?.sourceKey, 'recipe:  recipe-soup  ');
 	assert.deepEqual(schemaValidated.preferences.ratings, {
