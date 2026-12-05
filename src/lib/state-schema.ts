@@ -145,7 +145,16 @@ export const appStateSchema = z.object({
 				sample: z.boolean().optional(),
 				restockQuantity: z.number().positive().max(1_000_000).optional(),
 				restockUnit: z.string().max(40).optional(),
-				restockSample: z.boolean().optional()
+				restockSample: z.boolean().optional(),
+				requirementKey: z
+					.string()
+					.trim()
+					.min(1)
+					.max(260)
+					.regex(/^[^\u0000-\u001f\u007f-\u009f]+$/)
+					.optional(),
+				requirementQuantity: z.number().min(0).max(10_000_000_000).optional(),
+				customized: z.boolean().optional()
 			})
 		)
 		.max(1_000),
@@ -158,6 +167,13 @@ export function validateKitchenState(value: unknown): AppState | null {
 }
 
 const REASONING_EFFORT_RE = /^[a-z_]{1,24}$/;
+const SHOPPING_REQUIREMENT_KEY_RE = /^[^\u0000-\u001f\u007f-\u009f]+$/;
+
+function isValidRequirementKey(value: unknown): value is string {
+	if (typeof value !== 'string') return false;
+	const trimmed = value.trim();
+	return trimmed.length >= 1 && trimmed.length <= 260 && SHOPPING_REQUIREMENT_KEY_RE.test(trimmed);
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return !!value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
@@ -332,7 +348,11 @@ function isFastValidKitchenState(value: unknown): boolean {
 			(item.restockQuantity !== undefined &&
 				!(isBoundedNumber(item.restockQuantity, 0, 1_000_000) && item.restockQuantity > 0)) ||
 			(item.restockUnit !== undefined && !isBoundedString(item.restockUnit, 0, 40)) ||
-			(item.restockSample !== undefined && typeof item.restockSample !== 'boolean')
+			(item.restockSample !== undefined && typeof item.restockSample !== 'boolean') ||
+			(item.requirementKey !== undefined && !isValidRequirementKey(item.requirementKey)) ||
+			(item.requirementQuantity !== undefined &&
+				!isBoundedNumber(item.requirementQuantity, 0, 10_000_000_000)) ||
+			(item.customized !== undefined && typeof item.customized !== 'boolean')
 		) {
 			return false;
 		}
@@ -476,7 +496,10 @@ const SHOPPING_OPT = [
 	'sample',
 	'restockQuantity',
 	'restockUnit',
-	'restockSample'
+	'restockSample',
+	'requirementKey',
+	'requirementQuantity',
+	'customized'
 ] as const;
 const PREFS_REQ = [
 	'diet',
@@ -655,7 +678,13 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			(item.restockQuantity !== undefined &&
 				!(isBoundedNumber(item.restockQuantity, 0, 1_000_000) && item.restockQuantity > 0)) ||
 			(item.restockUnit !== undefined && !isBoundedString(item.restockUnit, 0, 40)) ||
-			(item.restockSample !== undefined && typeof item.restockSample !== 'boolean')
+			(item.restockSample !== undefined && typeof item.restockSample !== 'boolean') ||
+			(item.requirementKey !== undefined &&
+				(!isAlreadyTrimmedString(item.requirementKey, 1, 260) ||
+					!SHOPPING_REQUIREMENT_KEY_RE.test(item.requirementKey))) ||
+			(item.requirementQuantity !== undefined &&
+				!isBoundedNumber(item.requirementQuantity, 0, 10_000_000_000)) ||
+			(item.customized !== undefined && typeof item.customized !== 'boolean')
 		) {
 			return false;
 		}
@@ -732,7 +761,24 @@ function cloneNormalizedState(state: AppState): AppState {
 				? { pantryDeductions: meal.pantryDeductions.map((ded) => ({ ...ded })) }
 				: {})
 		})),
-		shopping: state.shopping.map((item) => ({ ...item })),
+		shopping: state.shopping.map((item) => ({
+			id: item.id,
+			name: item.name,
+			quantity: item.quantity,
+			unit: item.unit,
+			checked: item.checked,
+			...(item.category !== undefined ? { category: item.category } : {}),
+			...(item.sourceKey !== undefined ? { sourceKey: item.sourceKey } : {}),
+			...(item.sample !== undefined ? { sample: item.sample } : {}),
+			...(item.restockQuantity !== undefined ? { restockQuantity: item.restockQuantity } : {}),
+			...(item.restockUnit !== undefined ? { restockUnit: item.restockUnit } : {}),
+			...(item.restockSample !== undefined ? { restockSample: item.restockSample } : {}),
+			...(item.requirementKey !== undefined ? { requirementKey: item.requirementKey } : {}),
+			...(item.requirementQuantity !== undefined
+				? { requirementQuantity: item.requirementQuantity }
+				: {}),
+			...(item.customized !== undefined ? { customized: item.customized } : {})
+		})),
 		preferences: {
 			...state.preferences,
 			...(state.preferences.cuisines !== undefined

@@ -820,7 +820,9 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		set showHiddenRecipes(v: boolean) { showHiddenRecipes = v; },
 		set modal(v: string) { modal = v; },
 		set pantryQuery(v: string) { pantryQuery = v; },
-		set pantryDraft(v: typeof pantryDraft) { pantryDraft = v; }
+		set pantryDraft(v: typeof pantryDraft) { pantryDraft = v; },
+		set editingShoppingId(v: string) { editingShoppingId = v; },
+		set editingShoppingDraft(v: typeof editingShoppingDraft) { editingShoppingDraft = v; }
 	});
 ` +
 		rawPageSource.slice(instanceEnd);
@@ -840,6 +842,13 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			unit: string;
 			category: string;
 			expires: string;
+		} | null;
+		editingShoppingId: string;
+		editingShoppingDraft: {
+			id: string;
+			name: string;
+			quantity: number | null;
+			unit: string;
 		} | null;
 	};
 
@@ -1146,5 +1155,104 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		{ type: 'text', visibleLabel: 'Unit', accessibleLabel: 'Unit for Olive oil' },
 		{ type: 'text', visibleLabel: 'Category', accessibleLabel: 'Category for Olive oil' },
 		{ type: 'date', visibleLabel: 'Best before', accessibleLabel: 'Best before for Olive oil' }
+	]);
+
+	// 3. Shopping view (read-only & inline editing): unique ids, Done + Cancel + Remove controls, and labeled inputs
+	const shoppingEditDoc = renderPage((api) => {
+		api.page = 'shopping';
+		api.kitchen.shopping = [
+			{
+				id: 'avocado#week',
+				name: 'Avocado',
+				quantity: 2,
+				unit: 'each',
+				checked: false,
+				sourceKey: 'week:2026-10-19'
+			},
+			{
+				id: 'potato#week',
+				name: 'Baby potatoes',
+				quantity: 2,
+				unit: 'lb',
+				checked: true,
+				sourceKey: 'week:2026-10-19',
+				requirementKey: 'baby potato::mass',
+				requirementQuantity: 907.18474,
+				customized: true
+			}
+		];
+		api.editingShoppingId = 'avocado#week';
+		api.editingShoppingDraft = {
+			id: 'avocado#week',
+			name: 'Avocado',
+			quantity: 3,
+			unit: 'bag'
+		};
+	});
+	const shoppingIds = assertUniqueIds(shoppingEditDoc);
+
+	const shoppingForm = queryAll(shoppingEditDoc, (el) => hasClass(el, 'shopping-edit-form'))[0];
+	assert.ok(shoppingForm, 'expected .shopping-edit-form');
+	const doneBtn = queryAll(shoppingForm, (el) => hasClass(el, 'shopping-done-button'))[0];
+	const cancelBtn = queryAll(shoppingForm, (el) => hasClass(el, 'shopping-cancel-button'))[0];
+	const removeBtn = queryAll(shoppingForm, (el) => hasClass(el, 'shopping-remove-button'))[0];
+	assert.ok(doneBtn && accessibleName(doneBtn, shoppingIds) === 'Done');
+	assert.ok(cancelBtn && accessibleName(cancelBtn, shoppingIds) === 'Cancel');
+	assert.ok(removeBtn && accessibleName(removeBtn, shoppingIds) === 'Remove Avocado');
+
+	const shoppingFieldsGroup = queryAll(
+		shoppingForm,
+		(el) => hasClass(el, 'shopping-edit-fields') && el.attrs.get('role') === 'group'
+	)[0];
+	assert.ok(shoppingFieldsGroup, 'expected .shopping-edit-fields[role="group"]');
+	assert.equal(accessibleName(shoppingFieldsGroup, shoppingIds), 'Avocado');
+
+	const shoppingLabelsByFor = new Map<string, HtmlElement[]>();
+	for (const label of queryAll(shoppingEditDoc, (el) => el.tag === 'label')) {
+		const target = label.attrs.get('for');
+		if (!target) continue;
+		const list = shoppingLabelsByFor.get(target) ?? [];
+		list.push(label);
+		shoppingLabelsByFor.set(target, list);
+	}
+	const shoppingInputs = queryAll(shoppingFieldsGroup, (el) => el.tag === 'input').map((input) => {
+		const inputId = input.attrs.get('id');
+		assert.ok(inputId, 'each shopping edit input must have an id');
+		const matching = shoppingLabelsByFor.get(inputId) ?? [];
+		assert.equal(matching.length, 1);
+		return {
+			type: input.attrs.get('type'),
+			visibleLabel: visibleText(matching[0]!),
+			accessibleLabel: accessibleText(matching[0]!),
+			dataName: input.attrs.get('data-shopping-name'),
+			dataQuantity: input.attrs.get('data-shopping-quantity'),
+			dataUnit: input.attrs.get('data-shopping-unit')
+		};
+	});
+	assert.deepEqual(shoppingInputs, [
+		{
+			type: 'text',
+			visibleLabel: 'Item',
+			accessibleLabel: 'Item name for Avocado',
+			dataName: 'avocado#week',
+			dataQuantity: undefined,
+			dataUnit: undefined
+		},
+		{
+			type: 'number',
+			visibleLabel: 'Quantity',
+			accessibleLabel: 'Quantity of Avocado',
+			dataName: undefined,
+			dataQuantity: 'avocado#week',
+			dataUnit: undefined
+		},
+		{
+			type: 'text',
+			visibleLabel: 'Unit',
+			accessibleLabel: 'Unit for Avocado',
+			dataName: undefined,
+			dataQuantity: undefined,
+			dataUnit: 'avocado#week'
+		}
 	]);
 });

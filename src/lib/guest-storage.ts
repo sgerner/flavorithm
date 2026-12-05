@@ -350,6 +350,22 @@ function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingIte
 			restockQuantity !== undefined && typeof raw.restockSample === 'boolean'
 				? raw.restockSample
 				: undefined;
+		const cleanedRequirementKey =
+			typeof raw.requirementKey === 'string'
+				? raw.requirementKey
+						.replace(/\u0000/g, '::')
+						.replace(/[\u0001-\u001f\u007f-\u009f]+/g, ' ')
+						.trim()
+						.slice(0, 260)
+						.trim()
+				: '';
+		const requirementKey = cleanedRequirementKey || undefined;
+		const parsedRequirementQuantity = parseFiniteNumber(raw.requirementQuantity);
+		const requirementQuantity =
+			parsedRequirementQuantity !== undefined
+				? Math.min(10_000_000_000, Math.max(0, parsedRequirementQuantity))
+				: undefined;
+		const customized = typeof raw.customized === 'boolean' ? raw.customized : undefined;
 		result.push({
 			id,
 			name,
@@ -361,7 +377,10 @@ function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingIte
 			...(sample !== undefined ? { sample } : {}),
 			...(restockQuantity !== undefined ? { restockQuantity } : {}),
 			...(restockUnit !== undefined ? { restockUnit } : {}),
-			...(restockSample !== undefined ? { restockSample } : {})
+			...(restockSample !== undefined ? { restockSample } : {}),
+			...(requirementKey !== undefined ? { requirementKey } : {}),
+			...(requirementQuantity !== undefined ? { requirementQuantity } : {}),
+			...(customized !== undefined ? { customized } : {})
 		});
 	}
 	return result;

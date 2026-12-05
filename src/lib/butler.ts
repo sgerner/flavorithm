@@ -17,11 +17,14 @@ import {
 	normalizeName,
 	parseMealPlanScope,
 	promoteSampleIngredient,
+	recipeNeedsNutritionRefresh,
 	refreshMealPlanScope,
 	refreshMealPlanScopes,
 	refreshRecipeShopping,
 	resolvePantryRestockBaseline,
 	retireCheckedShoppingItems,
+	shoppingRequirementKey,
+	toCanonicalShoppingItem,
 	unitInfo,
 	upsertMeal,
 	upsertRecipe,
@@ -189,7 +192,16 @@ const shopping = z.object({
 	sample: z.boolean().optional(),
 	restockQuantity: z.number().positive().max(1000000).optional(),
 	restockUnit: z.string().max(40).optional(),
-	restockSample: z.boolean().optional()
+	restockSample: z.boolean().optional(),
+	requirementKey: z
+		.string()
+		.trim()
+		.min(1)
+		.max(260)
+		.regex(/^[^\u0000-\u001f\u007f-\u009f]+$/)
+		.optional(),
+	requirementQuantity: z.number().nonnegative().max(10000000000).optional(),
+	customized: z.boolean().optional()
 });
 const preferences = z
 	.object({
@@ -489,23 +501,25 @@ export function applyButlerCommands(
 	for (const command of commands) {
 		switch (command.type) {
 			case 'recipe.upsert': {
-				recordAffectedDates(
-					state.meals
-						.filter((meal) => !meal.completedAt && meal.recipeId === command.recipe.id)
-						.map((meal) => meal.date)
-				);
-				touchedRecipes.add(command.recipe.id);
-				const exists = state.recipes.some((item) => item.id === command.recipe.id);
+				const previousRecipe = state.recipes.find((item) => item.id === command.recipe.id);
 				const pendingRating = pendingBatchRatings.get(command.recipe.id);
 				pendingBatchRatings.delete(command.recipe.id);
 				const normalizedRecipe = normalizeButlerRecipeAttribution(command.recipe);
 				const nextRecipe = {
 					...normalizedRecipe,
-					...(!exists && command.recipe.saved === undefined ? { saved: true } : {}),
+					...(!previousRecipe && command.recipe.saved === undefined ? { saved: true } : {}),
 					...(command.recipe.rating === undefined && pendingRating !== undefined
 						? { rating: pendingRating }
 						: {})
 				};
+				if (!previousRecipe || recipeNeedsNutritionRefresh(previousRecipe, nextRecipe)) {
+					recordAffectedDates(
+						state.meals
+							.filter((meal) => !meal.completedAt && meal.recipeId === command.recipe.id)
+							.map((meal) => meal.date)
+					);
+					touchedRecipes.add(command.recipe.id);
+				}
 				state = upsertRecipe(state, nextRecipe, safeNow);
 				recordShoppingScopes(state);
 				break;
@@ -651,8 +665,47 @@ export function applyButlerCommands(
 				break;
 			}
 			case 'shopping.upsert': {
+				const existingItem = state.shopping.find((item) => item.id === command.item.id);
 				const { sample: _sample, restockSample: _restockSample, ...cleanItem } = command.item;
-				state = { ...state, shopping: upsert(state.shopping, cleanItem) };
+				const sourceKey = cleanItem.sourceKey ?? existingItem?.sourceKey;
+				const sameScopeExisting =
+					sourceKey && existingItem?.sourceKey === sourceKey ? existingItem : undefined;
+				const changed = Boolean(
+					sameScopeExisting &&
+					(sameScopeExisting.name !== cleanItem.name ||
+						sameScopeExisting.quantity !== cleanItem.quantity ||
+						sameScopeExisting.unit !== cleanItem.unit)
+				);
+				const shouldCustomize = Boolean(
+					sourceKey && (changed || cleanItem.customized || sameScopeExisting?.customized)
+				);
+				const requirementKey =
+					cleanItem.requirementKey ??
+					sameScopeExisting?.requirementKey ??
+					(shouldCustomize
+						? shoppingRequirementKey(
+								sameScopeExisting?.name ?? cleanItem.name,
+								sameScopeExisting?.unit ?? cleanItem.unit
+							)
+						: undefined);
+				const requirementQuantity =
+					cleanItem.requirementQuantity ?? sameScopeExisting?.requirementQuantity;
+				const restockQuantity = cleanItem.restockQuantity ?? existingItem?.restockQuantity;
+				const restockUnit =
+					restockQuantity !== undefined
+						? (cleanItem.restockUnit ?? existingItem?.restockUnit)
+						: undefined;
+				const nextItem = toCanonicalShoppingItem({
+					...cleanItem,
+					category: cleanItem.category ?? existingItem?.category,
+					sourceKey,
+					restockQuantity,
+					restockUnit,
+					requirementKey,
+					requirementQuantity,
+					...(shouldCustomize ? { customized: true } : {})
+				});
+				state = { ...state, shopping: upsert(state.shopping, nextItem) };
 				recordShoppingScopes(state);
 				break;
 			}
@@ -675,23 +728,23 @@ export function applyButlerCommands(
 					const validated = validateShoppingDateRange(command.startDate, command.endDate);
 					if (!validated.ok) throw new Error(validated.error);
 					touchedScopes.add(validated.sourceKey);
-					state = refreshMealPlanScope(state, validated.sourceKey, safeNow);
+					state = refreshMealPlanScope(state, validated.sourceKey, safeNow, { resetEdits: true });
 				} else if (command.weekStart !== undefined) {
 					const scopeKey = `week:${command.weekStart}`;
 					touchedScopes.add(scopeKey);
-					state = refreshMealPlanScope(state, scopeKey, safeNow);
+					state = refreshMealPlanScope(state, scopeKey, safeNow, { resetEdits: true });
 				} else {
 					const activeScopes = activeMealPlanScopes(state.shopping);
 					if (activeScopes.length > 0) {
 						for (const scopeKey of activeScopes) touchedScopes.add(scopeKey);
-						state = refreshMealPlanScopes(state, activeScopes, safeNow);
+						state = refreshMealPlanScopes(state, activeScopes, safeNow, { resetEdits: true });
 					} else {
 						const todayKey = localDateKey(safeNow);
 						const mondayKey = weekStartForDate(todayKey);
 						const sundayKey = addDaysToCalendarKey(mondayKey, 6) || todayKey;
 						const scopeKey = formatRangeScopeKey(todayKey, sundayKey);
 						touchedScopes.add(scopeKey);
-						state = refreshMealPlanScope(state, scopeKey, safeNow);
+						state = refreshMealPlanScope(state, scopeKey, safeNow, { resetEdits: true });
 					}
 				}
 				break;

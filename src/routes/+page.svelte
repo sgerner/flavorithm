@@ -2243,6 +2243,7 @@
 			dismissToast();
 		}
 	}
+	type ShoppingEditField = 'name' | 'quantity' | 'unit';
 	function applyShoppingEdit(item: AppState['shopping'][number]) {
 		normalizeShoppingItem(item, editingShoppingDraft?.id === item.id ? editingShoppingDraft : null);
 	}
@@ -2256,7 +2257,10 @@
 			clearEditingShoppingState();
 		shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 	}
-	async function startEditingShoppingItem(item: AppState['shopping'][number]) {
+	async function startEditingShoppingItem(
+		item: AppState['shopping'][number],
+		field: ShoppingEditField = 'quantity'
+	) {
 		if (editingShoppingId && editingShoppingId !== item.id) {
 			const active = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
 			if (active) applyShoppingEdit(active);
@@ -2271,7 +2275,7 @@
 		};
 		await tick();
 		document
-			.querySelector<HTMLInputElement>(`[data-shopping-name="${CSS.escape(item.id)}"]`)
+			.querySelector<HTMLInputElement>(`[data-shopping-${field}="${CSS.escape(item.id)}"]`)
 			?.focus();
 	}
 	async function finishEditingShoppingItem(item: AppState['shopping'][number]) {
@@ -2279,7 +2283,10 @@
 		applyShoppingEdit(item);
 		clearEditingShoppingState();
 		await tick();
-		document.querySelector<HTMLButtonElement>(`[data-shopping-edit="${CSS.escape(id)}"]`)?.focus();
+		const editButton = document.querySelector<HTMLButtonElement>(
+			`[data-shopping-edit="${CSS.escape(id)}"]`
+		);
+		if (editButton && !editButton.inert && !editButton.closest?.('[inert]')) editButton.focus();
 	}
 	async function cancelEditingShoppingItem() {
 		const id = editingShoppingId;
@@ -2288,14 +2295,29 @@
 		if (active && editingShoppingSnapshot) revertShoppingItem(active, editingShoppingSnapshot);
 		clearEditingShoppingState();
 		await tick();
-		document.querySelector<HTMLButtonElement>(`[data-shopping-edit="${CSS.escape(id)}"]`)?.focus();
+		const editButton = document.querySelector<HTMLButtonElement>(
+			`[data-shopping-edit="${CSS.escape(id)}"]`
+		);
+		if (editButton && !editButton.inert && !editButton.closest?.('[inert]')) editButton.focus();
+	}
+	function handleShoppingInputKeydown(event: KeyboardEvent, item: AppState['shopping'][number]) {
+		if (event.key === 'Escape') {
+			event.preventDefault();
+			event.stopPropagation();
+			void cancelEditingShoppingItem();
+		} else if (event.key === 'Enter') {
+			event.preventDefault();
+			void finishEditingShoppingItem(item);
+		}
 	}
 	function removeShoppingItem(item: AppState['shopping'][number]) {
+		const snapshot = editingShoppingId === item.id ? editingShoppingSnapshot : null;
+		const rawRemoved = structuredClone($state.snapshot(item));
+		const removed = snapshot ? revertShoppingItem(rawRemoved, snapshot) : rawRemoved;
 		if (editingShoppingId === item.id) clearEditingShoppingState();
-		const removed = structuredClone($state.snapshot(item));
 		kitchen.shopping = deleteShoppingItem(kitchen, removed.id);
 		pruneEditingShoppingState();
-		notify(`${item.name} removed.`, () => {
+		notify(`${removed.name} removed.`, () => {
 			if (editingShoppingId === removed.id) clearEditingShoppingState();
 			kitchen.shopping = restoreShoppingItem(kitchen, removed);
 			pruneEditingShoppingState();
@@ -5457,13 +5479,18 @@
 			todayKey
 		);
 		const sourceKey = formatRangeScopeKey(startDate, endDate);
+		const legacyWeekKey = `week:${visibleWeekStart}`;
 		const meals = kitchen.meals.filter(
 			(m) => !m.completedAt && m.date >= startDate && m.date <= endDate
 		);
 		const hasExistingUnchecked = kitchen.shopping.some(
 			(item) => item.sourceKey === sourceKey && !item.checked
 		);
-		if (!meals.length && !hasExistingUnchecked) {
+		const hasLegacyWeekUnchecked =
+			!meals.length &&
+			!hasExistingUnchecked &&
+			kitchen.shopping.some((item) => item.sourceKey === legacyWeekKey && !item.checked);
+		if (!meals.length && !hasExistingUnchecked && !hasLegacyWeekUnchecked) {
 			const hasSkippedEarlierMeals =
 				startDate > visibleWeekStart &&
 				kitchen.meals.some(
@@ -5481,7 +5508,7 @@
 		shoppingFor(
 			kitchen.recipes.filter((r) => meals.some((m) => m.recipeId === r.id)),
 			meals,
-			sourceKey,
+			hasLegacyWeekUnchecked ? legacyWeekKey : sourceKey,
 			now
 		);
 	}
@@ -8671,39 +8698,19 @@
 								onclick={dictateShopping}><Mic size={18} /></button
 							><button type="submit" class="text-button">Add</button>
 						</form>
-						{#each visibleShopping as item (item.id)}<div
+						{#each visibleShopping as item (item.id)}{@const itemDomId = encodeURIComponent(
+								item.id
+							)}{@const editingRow =
+								editingShoppingId === item.id && editingShoppingDraft?.id === item.id}
+							<div
 								class:checked={item.checked}
+								class:editing={editingRow}
 								class="shopping-row"
 								animate:flip={{ duration: motionDuration(200) }}
 								in:revealMotion|global={{ y: 8, duration: 200 }}
 								out:fadeMotion={{ duration: 120 }}
 							>
-								<button
-									type="button"
-									role="checkbox"
-									aria-checked={item.checked}
-									class="check-box"
-									class:checked={item.checked}
-									aria-label={`Mark ${item.name} ${item.checked ? 'needed' : 'purchased'}`}
-									use:focusHandoff={{
-										row: '.shopping-row',
-										target: '.check-box',
-										fallback: '.shopping-complete button'
-									}}
-									onclick={() => {
-										setShoppingItemChecked(item);
-										if (
-											shoppingFilter === 'unpurchased' &&
-											item.checked &&
-											editingShoppingId === item.id
-										) {
-											applyShoppingEdit(item);
-											clearEditingShoppingState();
-										}
-									}}
-									>{#if item.checked}<Check size={16} />{/if}</button
-								>
-								{#if editingShoppingId === item.id && editingShoppingDraft?.id === item.id}<form
+								{#if editingRow && editingShoppingDraft}<form
 										class="shopping-edit-form"
 										novalidate
 										onsubmit={(e) => {
@@ -8711,48 +8718,163 @@
 											void finishEditingShoppingItem(item);
 										}}
 									>
-										<div class="shopping-item-edit">
-											<input
-												class="shopping-name"
-												data-shopping-name={item.id}
-												aria-label="Shopping item name"
-												bind:value={editingShoppingDraft.name}
-												maxlength="200"
-												onblur={() => {
-													if (editingShoppingId === item.id) applyShoppingEdit(item);
-												}}
-											/><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
+										<div class="shopping-edit-header">
+											<div class="shopping-edit-identity">
+												<button
+													type="button"
+													role="checkbox"
+													aria-checked={item.checked}
+													class="check-box"
+													class:checked={item.checked}
+													aria-label={`Mark ${item.name} ${item.checked ? 'needed' : 'purchased'}`}
+													use:focusHandoff={{
+														row: '.shopping-row',
+														target: '.check-box',
+														fallback: '.shopping-complete button'
+													}}
+													onclick={() => {
+														setShoppingItemChecked(item);
+														if (shoppingFilter === 'unpurchased' && item.checked) {
+															applyShoppingEdit(item);
+															clearEditingShoppingState();
+														}
+													}}
+													>{#if item.checked}<Check size={16} />{/if}</button
+												>
+												<div class="shopping-edit-meta">
+													<b id={`shopping-item-${itemDomId}`} class="shopping-edit-title"
+														>{item.name}</b
+													><small class="shopping-source"
+														>{shoppingSourceLabel(item.sourceKey)}</small
+													>
+												</div>
+											</div>
+											<div class="shopping-edit-controls">
+												<div class="shopping-edit-actions">
+													<button
+														type="submit"
+														class="primary shopping-done-button"
+														use:focusHandoff={{
+															row: '.shopping-row',
+															target: '[data-shopping-edit]',
+															fallback:
+																'.shopping-complete button, .empty-state button, .inline-add input'
+														}}>Done</button
+													><button
+														type="button"
+														class="secondary shopping-cancel-button"
+														use:focusHandoff={{
+															row: '.shopping-row',
+															target: '[data-shopping-edit]',
+															fallback:
+																'.shopping-complete button, .empty-state button, .inline-add input'
+														}}
+														onclick={() => void cancelEditingShoppingItem()}>Cancel</button
+													>
+												</div>
+												<button
+													type="button"
+													class="icon-button shopping-remove-button"
+													aria-label={`Remove ${item.name}`}
+													use:focusHandoff={{
+														row: '.shopping-row',
+														target: '.shopping-remove-button',
+														fallback:
+															'.shopping-complete button, .empty-state button, .inline-add input'
+													}}
+													onclick={() => removeShoppingItem(item)}
+													><X size={16} aria-hidden="true" /></button
+												>
+											</div>
 										</div>
-										<span class="shopping-quantity"
-											><input
-												aria-label={`Quantity of ${item.name}`}
-												type="number"
-												min="0.000001"
-												max="1000000"
-												step="any"
-												bind:value={editingShoppingDraft.quantity}
-												onblur={() => {
-													if (editingShoppingId === item.id) applyShoppingEdit(item);
-												}}
-											/><input
-												aria-label={`Unit for ${item.name}`}
-												bind:value={editingShoppingDraft.unit}
-												maxlength="40"
-												onblur={() => {
-													if (editingShoppingId === item.id) applyShoppingEdit(item);
-												}}
-											/></span
+										<div
+											class="shopping-edit-fields"
+											role="group"
+											aria-labelledby={`shopping-item-${itemDomId}`}
 										>
-										<button
-											type="submit"
-											class="text-button"
-											use:focusHandoff={{
-												within: '.shopping-row',
-												target: '.shopping-quantity button'
-											}}>Done</button
-										>
+											<div class="shopping-field shopping-field-name">
+												<label class="shopping-field-label" for={`shopping-name-${itemDomId}`}
+													><span>Item</span><span class="visually-hidden"
+														>{` name for ${item.name}`}</span
+													></label
+												><input
+													id={`shopping-name-${itemDomId}`}
+													class="shopping-name"
+													type="text"
+													data-shopping-name={item.id}
+													bind:value={editingShoppingDraft.name}
+													maxlength="200"
+													use:focusHandoff={{
+														row: '.shopping-row',
+														target: '[data-shopping-edit]',
+														fallback:
+															'.shopping-complete button, .empty-state button, .inline-add input'
+													}}
+													onkeydown={(event) => handleShoppingInputKeydown(event, item)}
+												/>
+											</div>
+											<div class="shopping-field">
+												<label class="shopping-field-label" for={`shopping-quantity-${itemDomId}`}
+													><span>Quantity</span><span class="visually-hidden"
+														>{` of ${item.name}`}</span
+													></label
+												><input
+													id={`shopping-quantity-${itemDomId}`}
+													type="number"
+													data-shopping-quantity={item.id}
+													min="0.000001"
+													max="1000000"
+													step="any"
+													bind:value={editingShoppingDraft.quantity}
+													use:focusHandoff={{
+														row: '.shopping-row',
+														target: '[data-shopping-edit]',
+														fallback:
+															'.shopping-complete button, .empty-state button, .inline-add input'
+													}}
+													onkeydown={(event) => handleShoppingInputKeydown(event, item)}
+												/>
+											</div>
+											<div class="shopping-field">
+												<label class="shopping-field-label" for={`shopping-unit-${itemDomId}`}
+													><span>Unit</span><span class="visually-hidden"
+														>{` for ${item.name}`}</span
+													></label
+												><input
+													id={`shopping-unit-${itemDomId}`}
+													type="text"
+													data-shopping-unit={item.id}
+													bind:value={editingShoppingDraft.unit}
+													maxlength="40"
+													use:focusHandoff={{
+														row: '.shopping-row',
+														target: '[data-shopping-edit]',
+														fallback:
+															'.shopping-complete button, .empty-state button, .inline-add input'
+													}}
+													onkeydown={(event) => handleShoppingInputKeydown(event, item)}
+												/>
+											</div>
+										</div>
 									</form>
 								{:else}
+									<button
+										type="button"
+										role="checkbox"
+										aria-checked={item.checked}
+										class="check-box"
+										class:checked={item.checked}
+										aria-label={`Mark ${item.name} ${item.checked ? 'needed' : 'purchased'}`}
+										use:focusHandoff={{
+											row: '.shopping-row',
+											target: '.check-box',
+											fallback: '.shopping-complete button'
+										}}
+										onclick={() => {
+											setShoppingItemChecked(item);
+										}}
+										>{#if item.checked}<Check size={16} />{/if}</button
+									>
 									<div class="shopping-item-edit">
 										<button
 											type="button"
@@ -8769,23 +8891,24 @@
 											aria-label={`Edit ${item.name}`}
 											use:focusHandoff={{
 												within: '.shopping-row',
-												target: 'input.shopping-name'
+												target: 'input[type="number"]'
 											}}
-											onclick={() => void startEditingShoppingItem(item)}>Edit</button
+											onclick={() => void startEditingShoppingItem(item, 'quantity')}>Edit</button
 										></span
 									>
+									<button
+										type="button"
+										class="icon-button shopping-remove-button"
+										aria-label={`Remove ${item.name}`}
+										use:focusHandoff={{
+											row: '.shopping-row',
+											target: '.shopping-remove-button',
+											fallback: '.shopping-complete button, .empty-state button, .inline-add input'
+										}}
+										onclick={() => removeShoppingItem(item)}
+										><X size={15} aria-hidden="true" /></button
+									>
 								{/if}
-								<button
-									type="button"
-									class="icon-button"
-									aria-label={`Remove ${item.name}`}
-									use:focusHandoff={{
-										row: '.shopping-row',
-										target: ':scope > .icon-button',
-										fallback: '.inline-add input'
-									}}
-									onclick={() => removeShoppingItem(item)}><X size={15} /></button
-								>
 							</div>{/each}{#if !kitchen.shopping.length}<div class="empty-state">
 								<ShoppingBasket size={40} />
 								<h2>Your shopping list is empty</h2>
@@ -10789,8 +10912,96 @@
 		min-height: 44px;
 		padding: 8px 14px;
 	}
+	.shopping-row.editing {
+		display: block;
+	}
 	.shopping-edit-form {
-		display: contents;
+		display: flex;
+		flex-direction: column;
+		gap: 12px;
+		width: 100%;
+	}
+	.shopping-edit-header {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		flex-wrap: wrap;
+	}
+	.shopping-edit-identity {
+		display: flex;
+		align-items: center;
+		gap: 12px;
+		flex: 1 1 160px;
+		min-width: 0;
+	}
+	.shopping-edit-meta {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		min-width: 0;
+	}
+	.shopping-edit-title {
+		overflow-wrap: anywhere;
+	}
+	.shopping-edit-meta .shopping-source {
+		padding-left: 0;
+	}
+	.shopping-edit-controls {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		margin-left: auto;
+	}
+	.shopping-edit-actions {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+	}
+	.shopping-done-button,
+	.shopping-cancel-button {
+		min-width: 44px;
+		min-height: 44px;
+		padding: 8px 12px;
+		font-size: 14px;
+	}
+	.shopping-remove-button {
+		display: grid;
+		place-items: center;
+		width: 44px;
+		min-width: 44px;
+		height: 44px;
+		min-height: 44px;
+	}
+	.shopping-edit-controls .shopping-remove-button {
+		margin-left: 2px;
+	}
+	.shopping-edit-fields {
+		display: grid;
+		grid-template-columns: minmax(180px, 1.8fr) minmax(96px, 0.7fr) minmax(110px, 0.9fr);
+		gap: 10px;
+	}
+	.shopping-field {
+		display: flex;
+		flex-direction: column;
+		align-items: stretch;
+		gap: 4px;
+		min-width: 0;
+		font-size: 12px;
+		font-weight: 500;
+		color: var(--muted);
+	}
+	.shopping-field input {
+		width: 100%;
+		max-width: none;
+		min-width: 0;
+		min-height: 44px;
+		padding: 7px 9px;
+		font-size: 14px;
+		font-weight: 400;
+		color: var(--ink);
+		background: var(--surface);
+		border: 1px solid var(--control-border);
 	}
 	.shopping-item-edit {
 		min-width: 100px;
@@ -10814,14 +11025,8 @@
 		color: var(--muted);
 	}
 	input.shopping-name {
-		width: 100%;
-		min-width: 0;
-		min-height: 44px;
-		padding: 7px 5px;
-		border: 1px solid var(--control-border);
-		background: var(--surface);
-		font-size: 16px;
 		font-weight: 500;
+		text-decoration: none;
 	}
 	.shopping-source {
 		padding-left: 5px;
@@ -10834,20 +11039,6 @@
 		align-items: center;
 		gap: 5px;
 		white-space: nowrap;
-	}
-	.shopping-quantity input {
-		min-width: 0;
-		min-height: 44px;
-		width: 72px;
-		padding: 7px 5px;
-		border: 1px solid var(--control-border);
-		background: var(--surface);
-		text-align: right;
-		font-size: 16px;
-	}
-	.shopping-quantity input:last-child {
-		width: 70px;
-		text-align: left;
 	}
 	.calendar-meal-actions {
 		min-height: 34px;
@@ -11078,9 +11269,43 @@
 			padding: 8px;
 			font-size: 16px;
 		}
-		.shopping-row {
+		.shopping-row:not(.editing) {
 			flex-wrap: wrap;
 			align-items: center;
+		}
+		.shopping-row.editing {
+			padding: 12px 0;
+		}
+		.shopping-edit-form {
+			gap: 10px;
+		}
+		.shopping-edit-header {
+			gap: 8px;
+		}
+		.shopping-edit-identity {
+			gap: 8px;
+			flex: 1 1 120px;
+		}
+		.shopping-edit-controls {
+			gap: 8px;
+		}
+		.shopping-done-button,
+		.shopping-cancel-button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 8px 10px;
+		}
+		.shopping-edit-fields {
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+			gap: 8px 10px;
+		}
+		.shopping-field-name {
+			grid-column: 1 / -1;
+		}
+		.shopping-field input {
+			min-height: 44px;
+			padding: 8px;
+			font-size: 16px;
 		}
 		.shopping-item-edit {
 			flex-basis: calc(100% - 66px);
@@ -11127,10 +11352,23 @@
 		}
 		.pantry-sort-select,
 		.pantry-name-input,
-		.pantry-field input {
+		.pantry-field input,
+		.shopping-field input {
 			min-height: 44px;
 			padding: 8px;
 			font-size: 16px;
+		}
+		.shopping-done-button,
+		.shopping-cancel-button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 8px 10px;
+		}
+		.shopping-remove-button {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
 		}
 		.calendar-meal-actions .text-button {
 			min-width: 44px;

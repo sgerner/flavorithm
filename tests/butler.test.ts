@@ -1634,6 +1634,205 @@ test('meal.complete rejects omitted deductPantry and keeps pantry unchanged when
 	assert.equal(withoutDeduction.pantry[0].quantity, 6);
 });
 
+test('applyButlerCommands preserves pinned shopping edits and restock floor metadata across background commands and resets unchecked pins on shopping.generate including empty weeks', () => {
+	const now = new Date('2026-10-20T12:00:00Z');
+	const current = createInitialState();
+	const recipe = structuredClone(current.recipes[0]);
+	recipe.id = 'taco-bowl';
+	recipe.servings = 2;
+	recipe.ingredients = [
+		{ name: 'avocado', quantity: 2, unit: 'each' },
+		{ name: 'baby potatoes', quantity: 2, unit: 'lb' },
+		{ name: 'lime', quantity: 2, unit: 'each' }
+	];
+	current.recipes = [recipe];
+	current.pantry = [];
+	current.meals = [
+		{ id: 'm-taco', date: '2026-10-21', slot: 'Dinner', recipeId: 'taco-bowl', servings: 2 }
+	];
+	current.shopping = [];
+
+	// Generate initial weekly list via shopping.generate
+	const generated = applyButlerCommands(
+		current,
+		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
+		now
+	).state;
+	const avo = generated.shopping.find((item) => item.name === 'avocado')!;
+	const potato = generated.shopping.find((item) => item.name === 'baby potatoes')!;
+	const lime = generated.shopping.find((item) => item.name === 'lime')!;
+	assert.equal(avo.requirementKey, 'avocado::count');
+	assert.equal(avo.requirementQuantity, 2);
+	assert.equal('customized' in avo, false);
+
+	// Attach restock floor metadata (#257) to avocado before editing via shopping.upsert
+	avo.category = 'Produce';
+	avo.restockQuantity = 4;
+	avo.restockUnit = 'each';
+	avo.restockSample = false;
+
+	// Reject non-printable or oversized requirementKey or negative requirementQuantity in ButlerCommandSchema
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.upsert',
+			item: { ...avo, customized: true, requirementKey: 'bad\u0000origin' }
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.upsert',
+			item: { ...avo, customized: true, requirementKey: 'x'.repeat(261) }
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.upsert',
+			item: { ...avo, customized: true, requirementQuantity: -1 }
+		}).success,
+		false
+	);
+
+	// Edit avocado -> 0.123456 bag (six-decimal quantity, preserving restock floor metadata), customize lime -> 1 bag organic limes (no restock floor), and rename checked baby potatoes -> fresh baby potatoes
+	const afterBackground = applyButlerCommands(
+		generated,
+		[
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: avo.id,
+					name: avo.name,
+					quantity: 0.123456,
+					unit: 'bag',
+					checked: false,
+					sourceKey: avo.sourceKey
+				}
+			},
+			{
+				type: 'shopping.upsert',
+				item: { ...lime, name: 'organic limes', quantity: 1, unit: 'bag' }
+			},
+			{
+				type: 'shopping.upsert',
+				item: { ...potato, name: 'fresh baby potatoes', checked: true }
+			},
+			{
+				type: 'pantry.upsert',
+				item: { id: 'p-salt', name: 'salt', quantity: 1, unit: 'cup', category: 'Spices' }
+			},
+			{
+				type: 'recipe.upsert',
+				recipe: { ...recipe, title: 'Crispy Taco Bowl' }
+			}
+		],
+		now
+	).state;
+
+	const pinnedAvo = afterBackground.shopping.find((item) => item.id === avo.id);
+	assert.ok(pinnedAvo);
+	assert.equal(pinnedAvo.quantity, 0.123456);
+	assert.equal(pinnedAvo.unit, 'bag');
+	assert.equal(pinnedAvo.category, 'Produce');
+	assert.equal(pinnedAvo.restockQuantity, 4);
+	assert.equal(pinnedAvo.restockUnit, 'each');
+	assert.equal('restockSample' in pinnedAvo, false);
+	assert.equal(pinnedAvo.requirementKey, 'avocado::count');
+	assert.equal(pinnedAvo.requirementQuantity, 2);
+	assert.equal(pinnedAvo.customized, true);
+	assert.equal(
+		afterBackground.shopping.filter((item) => /potato/i.test(item.name)).length,
+		1,
+		'renamed checked row never duplicates baby potatoes'
+	);
+
+	// Deleting the only planned meal in the week keeps customized edits and checked purchases
+	const afterMealDelete = applyButlerCommands(
+		afterBackground,
+		[{ type: 'meal.delete', id: 'm-taco' }],
+		now
+	).state;
+	assert.equal(afterMealDelete.meals.length, 0);
+	assert.ok(
+		afterMealDelete.shopping.some(
+			(item) => item.id === avo.id && item.customized === true && item.quantity === 0.123456
+		),
+		'automatic empty-week refresh keeps customized unchecked avocado edit'
+	);
+	assert.ok(
+		afterMealDelete.shopping.some(
+			(item) => item.id === lime.id && item.customized === true && item.name === 'organic limes'
+		),
+		'automatic empty-week refresh keeps customized unchecked lime edit'
+	);
+	assert.ok(
+		afterMealDelete.shopping.some(
+			(item) => item.name === 'fresh baby potatoes' && item.checked === true
+		),
+		'automatic empty-week refresh keeps checked purchases'
+	);
+
+	// Explicit shopping.generate on the empty week resets unchecked weekly pins (dropping organic limes and demoting avocado's uncovered 4 each restock floor to unscoped) while keeping checked purchases
+	const afterEmptyExplicitGenerate = applyButlerCommands(
+		afterMealDelete,
+		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
+		now
+	).state;
+	assert.deepEqual(
+		afterEmptyExplicitGenerate.shopping.map((item) => ({
+			name: item.name,
+			quantity: item.quantity,
+			unit: item.unit,
+			checked: item.checked,
+			sourceKey: item.sourceKey,
+			customized: item.customized
+		})),
+		[
+			{
+				name: 'avocado',
+				quantity: 4,
+				unit: 'each',
+				checked: false,
+				sourceKey: undefined,
+				customized: undefined
+			},
+			{
+				name: 'fresh baby potatoes',
+				quantity: 2,
+				unit: 'lb',
+				checked: true,
+				sourceKey: 'week:2026-10-19',
+				customized: true
+			}
+		]
+	);
+
+	// Explicit shopping.generate when meals remain clears unchecked pins and recalculates avocado (raised to its 4 each restock floor) and lime (2 each)
+	const afterExplicitGenerate = applyButlerCommands(
+		afterBackground,
+		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
+		now
+	).state;
+	const recalculatedAvo = afterExplicitGenerate.shopping.find((item) => item.name === 'avocado');
+	assert.ok(recalculatedAvo);
+	assert.equal(recalculatedAvo.quantity, 4);
+	assert.equal(recalculatedAvo.unit, 'each');
+	assert.equal(recalculatedAvo.restockQuantity, 4);
+	assert.equal(recalculatedAvo.restockUnit, 'each');
+	assert.equal(recalculatedAvo.requirementKey, 'avocado::count');
+	assert.equal(recalculatedAvo.requirementQuantity, 2);
+	assert.equal('customized' in recalculatedAvo, false);
+	const recalculatedLime = afterExplicitGenerate.shopping.find((item) => item.name === 'lime');
+	assert.ok(recalculatedLime);
+	assert.equal(recalculatedLime.quantity, 2);
+	assert.equal(recalculatedLime.unit, 'each');
+	assert.equal('customized' in recalculatedLime, false);
+	assert.equal(
+		afterExplicitGenerate.shopping.filter((item) => /potato/i.test(item.name)).length,
+		1
+	);
+});
+
 test('Butler recipe.upsert maps plain-text source to sourceName, preserves omitted attribution, and rejects unsafe URL schemes', async () => {
 	process.env.FLAVORITHM_DB_PATH = ':memory:';
 	const { validateAppState } = await import('#lib/server/db.ts');

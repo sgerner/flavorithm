@@ -72,6 +72,9 @@ export type ShoppingItem = {
 	restockQuantity?: number;
 	restockUnit?: string;
 	restockSample?: boolean;
+	requirementKey?: string;
+	requirementQuantity?: number;
+	customized?: boolean;
 };
 export type Preferences = {
 	diet: string;

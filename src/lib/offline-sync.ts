@@ -2458,7 +2458,9 @@ function mergeKitchenStatesDetailed(
 					if (equal(remoteItem, oldItem)) return localItem;
 					if (
 						!remoteItem ||
-						(!remoteItem.checked && remoteItem.sourceKey === localItem.sourceKey)
+						(!remoteItem.checked &&
+							!remoteItem.customized &&
+							remoteItem.sourceKey === localItem.sourceKey)
 					) {
 						refreshedMealPlanScopes.set(localItem.sourceKey, 'remote');
 						return localItem;
@@ -2466,7 +2468,12 @@ function mergeKitchenStatesDetailed(
 				}
 				if (remoteItem?.checked && isMealPlanScopeKey(remoteItem.sourceKey)) {
 					if (equal(localItem, oldItem)) return remoteItem;
-					if (!localItem || (!localItem.checked && localItem.sourceKey === remoteItem.sourceKey)) {
+					if (
+						!localItem ||
+						(!localItem.checked &&
+							!localItem.customized &&
+							localItem.sourceKey === remoteItem.sourceKey)
+					) {
 						refreshedMealPlanScopes.set(remoteItem.sourceKey, 'local');
 						return remoteItem;
 					}
@@ -2487,7 +2494,21 @@ function mergeKitchenStatesDetailed(
 					)
 				)
 			) {
-				return prefer === 'local' ? localItem : (remoteItem ?? localItem);
+				const localCustomized = Boolean(localItem?.customized);
+				const remoteCustomized = Boolean(remoteItem?.customized);
+				if (!localCustomized && !remoteCustomized) {
+					return prefer === 'local' ? localItem : (remoteItem ?? localItem);
+				}
+				const localPlanningChanged =
+					getLocalMealsChanged() || getLocalPantryChanged() || getLocalRecipesChanged();
+				const remotePlanningChanged =
+					getRemoteMealsChanged() || getRemotePantryChanged() || getRemoteRecipesChanged();
+				if (localCustomized && !remoteCustomized && remotePlanningChanged) {
+					return localItem;
+				}
+				if (remoteCustomized && !localCustomized && localPlanningChanged) {
+					return remoteItem;
+				}
 			}
 			return conflict(path, segments, localItem, remoteItem);
 		}
