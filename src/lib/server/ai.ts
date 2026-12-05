@@ -127,7 +127,7 @@ const RecipeInputSchema = z.object({
 	hidden: z.boolean().optional()
 });
 
-const AIRequestSchema = z
+export const AIRequestSchema = z
 	.object({
 		action: z.enum(['generate', 'vision', 'nutrition', 'search', 'capture', 'chat']),
 		provider: z
@@ -579,17 +579,134 @@ function isReasoningActive(
 	);
 }
 
-export function parseAIRequest(input: unknown, signal?: AbortSignal): AIRequest {
+type DeepReadonly<T> = T extends (...args: never[]) => unknown
+	? T
+	: T extends readonly (infer U)[]
+		? readonly DeepReadonly<U>[]
+		: T extends object
+			? { readonly [K in keyof T]: DeepReadonly<T[K]> }
+			: T;
+
+export type ParsedDataImage = Readonly<{
+	mediaType: string;
+	base64: string;
+	dataUrl: string;
+	byteLength: number;
+}>;
+
+export type ParsedAIRequest = DeepReadonly<AIRequest>;
+export type ValidatedAIRequest = ParsedAIRequest & {
+	readonly parsedImage?: ParsedDataImage;
+};
+
+const parsedAIRequests = new WeakSet<ParsedAIRequest>();
+const validatedAIRequests = new WeakSet<ValidatedAIRequest>();
+
+function isParsedAIRequest(input: unknown): input is ParsedAIRequest {
+	return Boolean(
+		input &&
+		typeof input === 'object' &&
+		Object.isFrozen(input) &&
+		parsedAIRequests.has(input as ParsedAIRequest)
+	);
+}
+
+function isValidatedAIRequest(input: unknown): input is ValidatedAIRequest {
+	return Boolean(
+		input &&
+		typeof input === 'object' &&
+		Object.isFrozen(input) &&
+		validatedAIRequests.has(input as ValidatedAIRequest)
+	);
+}
+
+function deepFreeze<T>(value: T): DeepReadonly<T> {
+	if (!value || typeof value !== 'object') {
+		return value as DeepReadonly<T>;
+	}
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i += 1) {
+			deepFreeze(value[i]);
+		}
+	} else {
+		for (const key of Object.keys(value)) {
+			deepFreeze((value as Record<string, unknown>)[key]);
+		}
+	}
+	return Object.freeze(value) as DeepReadonly<T>;
+}
+
+export function parseAIRequest(input: unknown, signal?: AbortSignal): ParsedAIRequest {
+	if (isParsedAIRequest(input)) {
+		assertRequestActive(signal);
+		return input;
+	}
+	if (isValidatedAIRequest(input)) {
+		assertRequestActive(signal);
+		const { parsedImage: _parsedImage, ...rest } = input;
+		const base = Object.freeze(rest) as ParsedAIRequest;
+		parsedAIRequests.add(base);
+		return base;
+	}
 	const parsed = AIRequestSchema.safeParse(input);
 	if (!parsed.success) throw new AIRequestError('Invalid AI request.');
 	assertRequestActive(signal);
-	return parsed.data;
+	const frozen = deepFreeze(parsed.data);
+	parsedAIRequests.add(frozen);
+	return frozen;
+}
+
+export function withHostAIOverride(
+	input: unknown,
+	host: { model: string; accountId: string },
+	signal?: AbortSignal
+): ParsedAIRequest {
+	const base = parseAIRequest(input, signal);
+	if (typeof host?.model !== 'string' || typeof host?.accountId !== 'string') {
+		throw new AIRequestError('Invalid AI request.');
+	}
+	const model = host.model.trim();
+	if (model.length > 200 || host.accountId.length > 100) {
+		throw new AIRequestError('Invalid AI request.');
+	}
+	assertRequestActive(signal);
+	const { reasoning: _reasoning, apiKey: _apiKey, usePersonalAI: _usePersonalAI, ...rest } = base;
+	const overridden: ParsedAIRequest = Object.freeze({
+		...rest,
+		provider: 'chatgpt',
+		model,
+		connectionId: host.accountId
+	});
+	parsedAIRequests.add(overridden);
+	return overridden;
 }
 
 export function validateAIRequest(
 	input: unknown,
 	options?: { signal?: AbortSignal; requireRouteConnectionId?: boolean }
-): AIRequest {
+): ValidatedAIRequest {
+	if (isValidatedAIRequest(input)) {
+		assertRequestActive(options?.signal);
+		if (input.action === 'search') {
+			const searchKey =
+				typeof process !== 'undefined' ? process.env.BRAVE_SEARCH_API_KEY : undefined;
+			if (!searchKey) {
+				throw new AIRequestError(
+					'Recipe search is not configured on this installation. Ask the server operator to enable online recipe search.',
+					503
+				);
+			}
+		} else if (options?.requireRouteConnectionId && input.provider === 'chatgpt') {
+			if (!input.connectionId?.trim()) {
+				throw new AIRequestError('Select a connected ChatGPT account.');
+			}
+			if (!input.model?.trim()) {
+				throw new AIRequestError('A provider, model, and API key are required.');
+			}
+		}
+		return input;
+	}
+
 	const request = parseAIRequest(input, options?.signal);
 
 	if (request.action === 'search') {
@@ -601,8 +718,12 @@ export function validateAIRequest(
 				503
 			);
 		}
-		return request;
+		const snapshot: ValidatedAIRequest = Object.freeze({ ...request });
+		validatedAIRequests.add(snapshot);
+		return snapshot;
 	}
+
+	let parsedImage: ParsedDataImage | undefined;
 
 	if (request.action === 'capture') {
 		const explicitUrl = request.url?.trim() || undefined;
@@ -611,7 +732,7 @@ export function validateAIRequest(
 			throw new AIRequestError('Add recipe text, a photo, or a recipe URL to create a draft.');
 		}
 		if (request.image) {
-			const image = parseDataImage(request.image);
+			const image = aiValidation.parseDataImage(request.image);
 			if (image.byteLength > MAX_CAPTURE_IMAGE_BYTES) {
 				throw new AIRequestError('Recipe photos must be 5 MB or smaller.', 413);
 			}
@@ -621,6 +742,7 @@ export function validateAIRequest(
 					413
 				);
 			}
+			parsedImage = image;
 		}
 		const promptText = request.prompt ?? '';
 		if (explicitUrl) {
@@ -676,7 +798,7 @@ export function validateAIRequest(
 	}
 
 	if (request.action === 'vision') {
-		const image = parseDataImage(request.image);
+		const image = aiValidation.parseDataImage(request.image);
 		if (image.byteLength > MAX_CAPTURE_IMAGE_BYTES) {
 			throw new AIRequestError('Ingredient photos must be 5 MB or smaller.', 413);
 		}
@@ -686,6 +808,7 @@ export function validateAIRequest(
 				413
 			);
 		}
+		parsedImage = image;
 	} else if (request.action === 'chat') {
 		if (!request.messages?.length || request.messages.at(-1)?.role !== 'user' || !request.context) {
 			throw new AIRequestError(
@@ -702,7 +825,17 @@ export function validateAIRequest(
 		}
 	}
 
-	return request;
+	const frozenImage = parsedImage
+		? Object.isFrozen(parsedImage)
+			? parsedImage
+			: Object.freeze({ ...parsedImage })
+		: undefined;
+	const snapshot: ValidatedAIRequest = Object.freeze({
+		...request,
+		...(frozenImage ? { parsedImage: frozenImage } : {})
+	});
+	validatedAIRequests.add(snapshot);
+	return snapshot;
 }
 
 export type ChatGPTConnectionContext = {
@@ -724,7 +857,10 @@ export async function runAIRequest(
 	onValidated?: () => void,
 	connectionRunner?: ChatGPTConnectionRunner
 ) {
-	const request = validateAIRequest(input, { signal: requestSignal });
+	assertRequestActive(requestSignal);
+	const request = isValidatedAIRequest(input)
+		? input
+		: validateAIRequest(input, { signal: requestSignal });
 	const requestFetcher = withRequestSignal(fetcher, requestSignal);
 	let validatedNotified = false;
 	const notifyValidated = () => {
@@ -797,7 +933,6 @@ export async function runAIRequest(
 					requestSignal,
 					notifyValidated
 				);
-				request.reasoning = validatedCapture.reasoning;
 				notifyValidated();
 				assertRequestActive(requestSignal);
 				return callProvider(
@@ -829,11 +964,13 @@ export async function runAIRequest(
 		requestSignal,
 		notifyValidated
 	);
-	request.reasoning = validated.reasoning;
-	const { provider, selectedModel, selectedApiKey, reasoningActive } = validated;
+	const { provider, selectedModel, selectedApiKey, reasoning, reasoningActive } = validated;
 
 	const prompt = buildPrompt(request);
-	const image = request.action === 'vision' ? parseDataImage(request.image) : undefined;
+	const image =
+		request.action === 'vision'
+			? (request.parsedImage ?? aiValidation.parseDataImage(request.image))
+			: undefined;
 	if (image && image.byteLength > MAX_CAPTURE_IMAGE_BYTES) {
 		throw new AIRequestError('Ingredient photos must be 5 MB or smaller.', 413);
 	}
@@ -847,7 +984,7 @@ export async function runAIRequest(
 		prompt,
 		image,
 		requestFetcher,
-		request.reasoning,
+		reasoning,
 		reasoningActive,
 		requestSignal
 	);
@@ -1020,7 +1157,7 @@ async function validateProviderAndReasoning(
 	return { provider, selectedModel, selectedApiKey, reasoning, reasoningActive };
 }
 
-function buildPrompt(request: AIRequest): string {
+function buildPrompt(request: ParsedAIRequest): string {
 	switch (request.action) {
 		case 'chat': {
 			if (!request.messages?.length || request.messages.at(-1)?.role !== 'user' || !request.context)
@@ -1081,7 +1218,9 @@ function buildPrompt(request: AIRequest): string {
 	}
 }
 
-function projectPantry(pantry: Array<Omit<Ingredient, 'id'>>): Omit<Ingredient, 'id'>[] {
+function projectPantry(
+	pantry: ReadonlyArray<DeepReadonly<Omit<Ingredient, 'id'>>>
+): Omit<Ingredient, 'id'>[] {
 	return pantry.slice(0, 300).map(({ name, quantity, unit, category, expires }) => ({
 		name,
 		quantity,
@@ -1091,13 +1230,13 @@ function projectPantry(pantry: Array<Omit<Ingredient, 'id'>>): Omit<Ingredient, 
 	}));
 }
 
-function projectPreferences(preferences: Preferences): Preferences {
+function projectPreferences(preferences: DeepReadonly<Preferences>): Preferences {
 	return {
 		diet: preferences.diet,
 		allergies: preferences.allergies,
 		maxTime: preferences.maxTime,
 		complexity: preferences.complexity,
-		cuisines: preferences.cuisines ?? [],
+		cuisines: preferences.cuisines ? [...preferences.cuisines] : [],
 		theme: preferences.theme,
 		dark: preferences.dark,
 		provider: preferences.provider,
@@ -1105,9 +1244,18 @@ function projectPreferences(preferences: Preferences): Preferences {
 	};
 }
 
-function projectRecipe(
-	recipe: Omit<Recipe, 'id'> & { id?: string }
-): Omit<Recipe, 'id' | 'image' | 'source' | 'rating' | 'saved'> {
+function projectRecipe(recipe: DeepReadonly<Omit<Recipe, 'id'> & { id?: string }>): {
+	title: string;
+	description: string;
+	time: number;
+	servings: number;
+	difficulty: string;
+	cuisine: string;
+	tags: readonly string[];
+	ingredients: ReadonlyArray<DeepReadonly<Recipe['ingredients'][number]>>;
+	steps: readonly string[];
+	nutrition: DeepReadonly<Recipe['nutrition']>;
+} {
 	return {
 		title: recipe.title,
 		description: recipe.description,
@@ -1122,27 +1270,56 @@ function projectRecipe(
 	};
 }
 
-function parseDataImage(image: string | undefined) {
+function decodeBase64Sextet(code: number): number {
+	if (code >= 65 && code <= 90) return code - 65;
+	if (code >= 97 && code <= 122) return code - 71;
+	if (code >= 48 && code <= 57) return code + 4;
+	if (code === 43) return 62;
+	if (code === 47) return 63;
+	return -1;
+}
+
+export function parseDataImage(image: string | undefined): ParsedDataImage {
 	if (!image) throw new AIRequestError('An image is required for ingredient recognition.');
 	if (image.length > MAX_IMAGE_DATA_LENGTH) throw new AIRequestError('Image is too large.');
-	const match = /^data:image\/(png|jpe?g|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(image);
-	if (!match)
+	const headerMatch = /^data:image\/(png|jpe?g|webp|gif);base64,/i.exec(image.slice(0, 24));
+	if (!headerMatch) {
 		throw new AIRequestError('Image must be a base64 data URL for PNG, JPEG, WebP, or GIF.');
-	const decodedImage = Buffer.from(match[2], 'base64');
+	}
+	const base64 = image.slice(headerMatch[0].length);
+	let padLength = 0;
+	if (base64.endsWith('==')) padLength = 2;
+	else if (base64.endsWith('=')) padLength = 1;
+	const unpaddedLength = base64.length - padLength;
 	if (
-		!decodedImage.byteLength ||
-		decodedImage.toString('base64').replace(/=+$/, '') !== match[2].replace(/=+$/, '')
+		unpaddedLength === 0 ||
+		/[^A-Za-z0-9+/]/.test(padLength > 0 ? base64.slice(0, unpaddedLength) : base64)
 	) {
+		throw new AIRequestError('Image must be a base64 data URL for PNG, JPEG, WebP, or GIF.');
+	}
+	const remainder = unpaddedLength % 4;
+	if (remainder === 1 || (padLength > 0 && base64.length % 4 !== 0)) {
 		throw new AIRequestError('Image data is not valid base64.');
 	}
-	const mediaType = match[1].toLowerCase().replace('jpg', 'jpeg');
-	return {
+	if (remainder === 2 && (decodeBase64Sextet(base64.charCodeAt(unpaddedLength - 1)) & 0x0f) !== 0) {
+		throw new AIRequestError('Image data is not valid base64.');
+	}
+	if (remainder === 3 && (decodeBase64Sextet(base64.charCodeAt(unpaddedLength - 1)) & 0x03) !== 0) {
+		throw new AIRequestError('Image data is not valid base64.');
+	}
+	const rawMediaType = headerMatch[1].toLowerCase();
+	const mediaType = rawMediaType === 'jpg' ? 'jpeg' : rawMediaType;
+	return Object.freeze({
 		mediaType: `image/${mediaType}`,
-		base64: match[2],
+		base64,
 		dataUrl: image,
-		byteLength: decodedImage.byteLength
-	};
+		byteLength: Math.floor((unpaddedLength * 3) / 4)
+	});
 }
+
+export const aiValidation = {
+	parseDataImage
+};
 
 const underlyingFetchers = new WeakMap<Fetcher, Fetcher>();
 
@@ -1923,6 +2100,21 @@ function invalidProviderResult() {
 	);
 }
 
+export function normalizeRecipeSearchQuery(rawPrompt: string): string {
+	const terms = rawPrompt
+		.slice(0, 2000)
+		.trim()
+		.replace(/^use these ingredients first, prioritizing them because they are expiring:\s*/i, '')
+		.replace(/^build practical recipes around what is currently in my pantry:\s*(.*?)\.?$/is, '$1')
+		.replace(
+			/\.\s*build a practical recipe that uses as much of them as possible while following my preferences\.?$/i,
+			''
+		)
+		.trim();
+	if (!terms) return 'seasonal weeknight recipes';
+	return /\brecipes?\b/i.test(terms) ? terms : `${terms} recipe`;
+}
+
 async function searchRecipes(prompt: string, fetcher: Fetcher, requestSignal?: AbortSignal) {
 	const searchKey = typeof process !== 'undefined' ? process.env.BRAVE_SEARCH_API_KEY : undefined;
 	if (!searchKey) {
@@ -1932,7 +2124,7 @@ async function searchRecipes(prompt: string, fetcher: Fetcher, requestSignal?: A
 		);
 	}
 	const url = new URL('https://api.search.brave.com/res/v1/web/search');
-	url.searchParams.set('q', /\brecipes?\b/i.test(prompt) ? prompt : `${prompt} recipe`);
+	url.searchParams.set('q', normalizeRecipeSearchQuery(prompt));
 	url.searchParams.set('count', '8');
 	url.searchParams.set('safesearch', 'moderate');
 	const body = await fetchJsonUpstream(
@@ -2327,7 +2519,7 @@ export function shouldFallbackFromRecipeWebpageFailure(
 }
 
 async function captureRecipe(
-	request: AIRequest,
+	request: ValidatedAIRequest,
 	pageFetcher: SecureRecipePageFetcher,
 	executeModelCall: (
 		prompt: string,
@@ -2335,7 +2527,8 @@ async function captureRecipe(
 	) => Promise<unknown>,
 	requestSignal?: AbortSignal
 ) {
-	const image = request.image ? parseDataImage(request.image) : undefined;
+	const image =
+		request.parsedImage ?? (request.image ? aiValidation.parseDataImage(request.image) : undefined);
 	if (image && image.byteLength > MAX_CAPTURE_IMAGE_BYTES) {
 		throw new AIRequestError('Recipe photos must be 5 MB or smaller.', 413);
 	}
@@ -5237,4 +5430,5 @@ export function getCompactPublicModelCatalogJson(
 /** Clear the shared catalog cache so injected-fetch tests remain isolated. */
 export function resetPublicModelCatalogCache(): void {
 	publicCatalogCache = new WeakMap();
+	cachedReasoningModels.clear();
 }

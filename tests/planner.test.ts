@@ -194,6 +194,8 @@ function injectPlannerHook(svelteSource: string): string {
 		logout,
 		set deletePassword(value: string) { deletePassword = value; },
 		deleteAccount,
+		leaveHousehold,
+		refreshAuth,
 		get editingRecipeMode() { return editingRecipeMode; },
 		set editingRecipeMode(value: 'create' | 'edit') { editingRecipeMode = value; },
 		setRecipeEditor: (value: { requestCancel: () => void | Promise<void> } | undefined) => {
@@ -296,10 +298,41 @@ function injectPlannerHook(svelteSource: string): string {
 		setPantryDraftQuantity: (value: string) => {
 			if (pantryDraft) pantryDraft.quantity = value;
 		},
+		get prompt() { return prompt; },
+		set prompt(value: string) { prompt = value; },
+		get error() { return error; },
+		set error(value: string) { error = value; },
 		get pantryInput() { return pantryInput; },
 		set pantryInput(value: string) { pantryInput = value; },
 		get stagedScanFile() { return stagedScanFile; },
 		set stagedScanFile(value: File | null) { stagedScanFile = value; },
+		get apiKey() { return apiKey; },
+		set apiKey(value: string) { apiKey = value; },
+		get generateBusy() { return generateBusy; },
+		set generateBusy(value: boolean) { generateBusy = value; },
+		get nutritionBusy() { return nutritionBusy; },
+		set nutritionBusy(value: boolean) { nutritionBusy = value; },
+		get searchBusy() { return searchBusy; },
+		set searchBusy(value: boolean) { searchBusy = value; },
+		get searchResults() { return searchResults; },
+		get capabilities() { return capabilities; },
+		set capabilities(value: { emailDelivery: boolean; recipeSearch: boolean }) { capabilities = value; },
+		get guestPersistenceReady() { return guestPersistenceReady; },
+		set guestPersistenceReady(value: boolean) { guestPersistenceReady = value; },
+		get chatGPT() { return chatGPT; },
+		set chatGPT(value: typeof chatGPT) { chatGPT = value; },
+		get connectionBusy() { return connectionBusy; },
+		get connectionActive() { return connectionActive; },
+		get chatGPTAuthorizationUrl() { return chatGPTAuthorizationUrl; },
+		generate,
+		cancelGenerate,
+		cancelNutrition,
+		internetSearch,
+		cancelSearch,
+		confirmDeleteRecipe,
+		connectChatGPT,
+		cancelChatGPTDevice,
+		openImport,
 		addIngredients,
 		get toast() { return statusStore.state.toast?.message ?? ''; },
 		get toastActionLabel() { return statusStore.state.toast?.actionLabel ?? 'Undo'; },
@@ -481,6 +514,8 @@ type PlannerHarnessApi = {
 	logout: () => Promise<void>;
 	deletePassword: string;
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
+	leaveHousehold: () => Promise<void>;
+	refreshAuth: () => Promise<unknown>;
 	editingRecipeMode: 'create' | 'edit';
 	setRecipeEditor: (value: { requestCancel: () => void | Promise<void> } | undefined) => void;
 	resumeDialog: string;
@@ -558,9 +593,44 @@ type PlannerHarnessApi = {
 	setShoppingEditingForSsr: (item: AppState['shopping'][number]) => void;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
 	setPantryDraftQuantity: (value: string) => void;
+	prompt: string;
+	error: string;
 	pantryInput: string;
 	stagedScanFile: File | null;
+	apiKey: string;
+	generateBusy: boolean;
+	nutritionBusy: boolean;
+	searchBusy: boolean;
+	readonly searchResults: Array<{ title: string; url: string; description: string }>;
+	capabilities: { emailDelivery: boolean; recipeSearch: boolean };
+	guestPersistenceReady: boolean;
+	chatGPT: {
+		hostAdmin?: boolean;
+		host?: { model: string } | null;
+		configured: boolean;
+		mode: string;
+		safeReason?: string;
+		accounts: Array<{
+			id: string;
+			label: string;
+			planEnabled: boolean;
+			connected: boolean;
+			updatedAt?: number;
+		}>;
+	};
+	readonly connectionBusy: boolean;
+	readonly connectionActive: boolean;
+	readonly chatGPTAuthorizationUrl: string;
+	generate: (event?: SubmitEvent) => Promise<void>;
+	cancelGenerate: () => void;
+	cancelNutrition: () => void;
+	internetSearch: (event?: SubmitEvent) => Promise<void>;
+	cancelSearch: () => void;
+	openImport: (text?: string) => void;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
+	confirmDeleteRecipe: () => void;
+	connectChatGPT: (accountId?: string, reconsent?: boolean) => Promise<void>;
+	cancelChatGPTDevice: () => Promise<void>;
 	readonly toast: string;
 	readonly toastActionLabel: string;
 	online: boolean;
@@ -610,6 +680,66 @@ const noopComponentModule = Object.assign(noopComponent, {
 });
 const iconProxy = new Proxy({}, { get: () => noopComponent });
 
+const dialogCloseButtonServerJs = ts.transpileModule(
+	compile(readFileSync('src/lib/components/DialogCloseButton.svelte', 'utf8'), {
+		filename: 'src/lib/components/DialogCloseButton.svelte',
+		generate: 'server'
+	}).js.code,
+	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+).outputText;
+const dialogCloseButtonExports: { default?: (...args: unknown[]) => unknown } = {};
+const dialogCloseButtonDeps: Record<string, unknown> = {
+	'svelte/internal/server': svelteServer,
+	'@lucide/svelte': iconProxy,
+	'#lib/action-labels.ts': actionLabelsMod
+};
+runInNewContext(dialogCloseButtonServerJs, {
+	exports: dialogCloseButtonExports,
+	require: (id: string) => {
+		if (id in dialogCloseButtonDeps) return dialogCloseButtonDeps[id];
+		throw new Error(`Unexpected DialogCloseButton dependency ${id}`);
+	},
+	Boolean,
+	Object
+});
+const dialogCloseButtonModule = Object.assign(dialogCloseButtonExports.default!, {
+	__esModule: true,
+	default: dialogCloseButtonExports.default!
+});
+
+const modalDialogServerJs = ts.transpileModule(
+	compile(readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'), {
+		filename: 'src/lib/components/ModalDialog.svelte',
+		generate: 'server'
+	}).js.code,
+	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+).outputText;
+const modalDialogExports: { default?: (...args: unknown[]) => unknown } = {};
+const modalDialogDeps: Record<string, unknown> = {
+	'svelte/internal/server': svelteServer,
+	'@lucide/svelte': iconProxy,
+	'#lib/action-labels.ts': actionLabelsMod,
+	'#lib/components/DialogCloseButton.svelte': dialogCloseButtonModule,
+	'#lib/focus.ts': { focusTrap: () => ({}) },
+	'#lib/motion.ts': {
+		backdropMotion: () => ({}),
+		dialogMotion: () => ({})
+	}
+};
+runInNewContext(modalDialogServerJs, {
+	exports: modalDialogExports,
+	require: (id: string) => {
+		if (id in modalDialogDeps) return modalDialogDeps[id];
+		throw new Error(`Unexpected ModalDialog dependency ${id}`);
+	},
+	Boolean,
+	Object
+});
+const modalDialogModule = Object.assign(modalDialogExports.default!, {
+	__esModule: true,
+	default: modalDialogExports.default!
+});
+
 function createModuleMap() {
 	return {
 		svelte,
@@ -640,7 +770,7 @@ function createModuleMap() {
 		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': noopComponentModule,
-		'#lib/components/DialogCloseButton.svelte': noopComponentModule,
+		'#lib/components/DialogCloseButton.svelte': dialogCloseButtonModule,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
 			dialogMotion: () => ({}),
@@ -681,7 +811,7 @@ function createModuleMap() {
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/state-schema.ts': stateSchemaMod,
-		'#lib/components/ModalDialog.svelte': noopComponentModule,
+		'#lib/components/ModalDialog.svelte': modalDialogModule,
 		'#lib/components/MobileDrawer.svelte': noopComponentModule,
 		'#lib/components/ToggleButton.svelte': noopComponentModule,
 		'#lib/components/DisclosureButton.svelte': noopComponentModule,
@@ -702,7 +832,7 @@ function createModuleMap() {
 	} as Record<string, unknown>;
 }
 
-function makeMemoryStorage() {
+function makeMemoryStorage(): Storage & Record<string, string> {
 	const store = new Map<string, string>();
 	return new Proxy(store, {
 		get(target, prop) {
@@ -722,7 +852,7 @@ function makeMemoryStorage() {
 			}
 			return undefined;
 		}
-	});
+	}) as unknown as Storage & Record<string, string>;
 }
 
 function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
@@ -752,25 +882,8 @@ function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
 	};
 }
 
-const modalDialogServerJs = ts.transpileModule(
-	compile(readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'), {
-		filename: 'src/lib/components/ModalDialog.svelte',
-		generate: 'server'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
-
 function renderPlannerHtml(setup: (api: PlannerHarnessApi) => void, customDate?: unknown) {
 	const modMap = createModuleMap();
-	const modalDialogExports: { default?: any } = {};
-	runInNewContext(modalDialogServerJs, {
-		exports: modalDialogExports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			throw new Error(`Unexpected ModalDialog dependency ${id}`);
-		}
-	});
-	modMap['#lib/components/ModalDialog.svelte'] = modalDialogExports;
 	const exports: { default?: any } = {};
 	let captured!: PlannerHarnessApi;
 	const sandbox: Record<string, unknown> = {
@@ -838,6 +951,7 @@ function createReactivePlanner(options?: {
 	const exports: { default?: any } = {};
 	let api!: PlannerHarnessApi;
 	const assignedUrls: string[] = [];
+	const popups: Array<{ location: { href: string }; closed: boolean; close: () => void }> = [];
 	const downloads: Array<{ filename: string; content: string; type: string }> = [];
 	const blobUrls = new Map<string, { content: string; type: string }>();
 	const storage = makeMemoryStorage();
@@ -981,6 +1095,19 @@ function createReactivePlanner(options?: {
 				assign: (url: string) => assignedUrls.push(url),
 				reload: () => {}
 			},
+			open: (url: string) => {
+				const popup = {
+					location: { href: url },
+					closed: false,
+					close() {
+						popup.closed = true;
+					}
+				};
+				popups.push(popup);
+				return popup;
+			},
+			addEventListener: () => {},
+			removeEventListener: () => {},
 			scrollTo: () => {},
 			matchMedia: (query: string) => ({
 				matches: mobileViewport && (query.includes('900px') || query.includes('650px')),
@@ -1011,6 +1138,7 @@ function createReactivePlanner(options?: {
 	return {
 		api,
 		assignedUrls,
+		popups,
 		downloads,
 		navigatorState,
 		setFetch: (next: typeof fetch) => {
@@ -3397,11 +3525,12 @@ test('+page.svelte duplicates saved and unsaved recipes non-destructively, enfor
 		api.selected = originalSaved;
 		const pendingNutrition = api.refreshNutrition();
 		await new Promise((resolve) => setImmediate(resolve));
-		assert.equal(api.busy, true);
+		assert.equal(api.nutritionBusy, true);
+		assert.equal(api.busy, false);
 
 		api.openDuplicateRecipe(originalSaved, 4);
 		assert.equal(abortedSignal, true);
-		assert.equal(api.busy, false);
+		assert.equal(api.nutritionBusy, false);
 		const guardedDraft = cloneRecipe(api.editingRecipe!);
 		guardedDraft.ingredients.push({ name: 'Lemon zest', quantity: 1, unit: 'tsp' });
 		api.saveEditedRecipe(guardedDraft);
@@ -3547,6 +3676,712 @@ test('recipe views default Discover to Recommended and Saved to Title (A-Z), kee
 			Array.from(api.recipes, (r) => r.id),
 			['ziti']
 		);
+	} finally {
+		harness.dispose();
+	}
+});
+
+function createAbortPendingResponse(signal?: AbortSignal) {
+	let resolveResponse!: (response: Response) => void;
+	const promise = new Promise<Response>((resolve, reject) => {
+		resolveResponse = resolve;
+		const onAbort = () => {
+			reject(new DOMException('The operation was aborted.', 'AbortError'));
+		};
+		if (signal?.aborted) {
+			onAbort();
+			return;
+		}
+		signal?.addEventListener('abort', onAbort, { once: true });
+	});
+	return { promise, resolveResponse };
+}
+
+test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps pantry additions unblocked, and prevents post-logout guest leaks', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api, setFetch, storage } = harness;
+		const signedInUser: User = {
+			id: 'user-gen',
+			householdId: 'home-gen',
+			name: 'Ada Lovelace',
+			email: 'ada@example.test'
+		};
+		api.user = { ...signedInUser };
+		api.ready = true;
+		api.kitchenLoaded = true;
+		api.guestPersistenceReady = true;
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-test-key';
+
+		const aiSignals: AbortSignal[] = [];
+		let pendingAI: ReturnType<typeof createAbortPendingResponse> | null = null;
+		setFetch((async (input, init) => {
+			const url = String(input);
+			if (url === '/api/ai') {
+				assert.ok(init?.signal, 'expected AbortSignal forwarded to /api/ai');
+				aiSignals.push(init.signal);
+				pendingAI = createAbortPendingResponse(init.signal);
+				return pendingAI.promise;
+			}
+			if (url === '/api/auth') {
+				return Response.json({ authMode: 'local', user: null });
+			}
+			if (url === '/api/household') {
+				return Response.json({ ok: true, members: [], invites: [], canManage: true });
+			}
+			if (url === '/api/state') {
+				return Response.json({ state: dataMod.createInitialState() });
+			}
+			if (url.startsWith('/api/models')) {
+				return Response.json({ providers: [] });
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch);
+
+		// 1. Cancel button aborts request, preserves prompt, suppresses error/toast, and never blocks pantry entry.
+		api.page = 'pantry';
+		api.modal = 'generate';
+		api.prompt = 'Herby lemon couscous';
+		const run1 = api.generate();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(api.generateBusy, true);
+		assert.equal(api.busy, false);
+		assert.equal(aiSignals.length, 1);
+		assert.equal(aiSignals[0]?.aborted, false);
+
+		// Manual pantry addition succeeds while generate() is in flight!
+		api.pantryInput = '2 lemons';
+		await api.addIngredients();
+		assert.equal(
+			api.kitchen.pantry.some((item) => /lemon/i.test(item.name)),
+			true
+		);
+
+		// Restore modal = 'generate' for explicit Cancel check if addIngredients closed dialog;
+		// note addIngredients set modal = '' which already triggered abort-on-dismiss!
+		await run1;
+		assert.equal(aiSignals[0]?.aborted, true);
+		assert.equal(api.generateBusy, false);
+		assert.equal(api.prompt, 'Herby lemon couscous');
+		assert.equal(api.error, '');
+
+		// Explicit Cancel click inside open Generate modal keeps prompt and suppresses errors.
+		api.modal = 'generate';
+		const run2 = api.generate();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(api.generateBusy, true);
+		api.cancelGenerate();
+		await run2;
+		assert.equal(aiSignals[1]?.aborted, true);
+		assert.equal(api.generateBusy, false);
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.prompt, 'Herby lemon couscous');
+		assert.equal(api.error, '');
+
+		// 2. closeDialog() aborts pending generate(), preserves prompt, and keeps current page.
+		api.page = 'shopping';
+		api.modal = 'generate';
+		const run3 = api.generate();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(api.generateBusy, true);
+		api.closeDialog();
+		await run3;
+		assert.equal(aiSignals[2]?.aborted, true);
+		assert.equal(api.generateBusy, false);
+		assert.equal(api.modal, '');
+		assert.equal(api.page, 'shopping');
+		assert.equal(api.prompt, 'Herby lemon couscous');
+		assert.equal(api.error, '');
+
+		// 3. logout() mid-request aborts /api/ai, prevents view hijack, and keeps signed-in recipes out of guest storage.
+		storage.removeItem('flavorithm-guest-kitchen');
+		api.page = 'planner';
+		api.modal = 'generate';
+		const run4 = api.generate();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(api.generateBusy, true);
+		await api.logout();
+		await run4;
+		assert.equal(aiSignals[3]?.aborted, true);
+		assert.equal(api.user, null);
+		assert.equal(api.page, 'planner');
+		const guestSnapshot = storage.getItem('flavorithm-guest-kitchen');
+		if (guestSnapshot) {
+			const parsedGuest = JSON.parse(guestSnapshot) as AppState;
+			assert.equal(
+				parsedGuest.recipes.some((recipe) => recipe.id === 'private-generated-recipe'),
+				false
+			);
+		}
+
+		// 4. Even if fetch resolves right as identity changes via refreshAuth(), owner guard blocks recipe insertion and guest storage leak.
+		api.user = { ...signedInUser };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-test-key';
+		api.modal = 'generate';
+		api.page = 'planner';
+		storage.removeItem('flavorithm-guest-kitchen');
+		let releaseLateResponse!: () => void;
+		setFetch((async (input, init) => {
+			const url = String(input);
+			if (url === '/api/ai') {
+				aiSignals.push(init!.signal!);
+				return new Promise<Response>((resolve) => {
+					releaseLateResponse = () =>
+						resolve(
+							Response.json({
+								recipes: [makeRecipe('private-generated-recipe', 'Secret Household Stew')]
+							})
+						);
+				});
+			}
+			if (url === '/api/auth') {
+				return Response.json({ authMode: 'local', user: null });
+			}
+			if (url.startsWith('/api/models')) {
+				return Response.json({ providers: [] });
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch);
+
+		const run5 = api.generate();
+		await new Promise((resolve) => setImmediate(resolve));
+		await api.refreshAuth();
+		assert.equal(aiSignals[4]?.aborted, true);
+		releaseLateResponse();
+		await run5;
+		assert.equal(api.user, null);
+		assert.equal(api.page, 'planner');
+		assert.equal(
+			api.kitchen.recipes.some((recipe) => recipe.id === 'private-generated-recipe'),
+			false
+		);
+		const afterRefreshGuest = storage.getItem('flavorithm-guest-kitchen');
+		if (afterRefreshGuest) {
+			const parsed = JSON.parse(afterRefreshGuest) as AppState;
+			assert.equal(
+				parsed.recipes.some((recipe) => recipe.id === 'private-generated-recipe'),
+				false
+			);
+		}
+
+		// 5. deleteAccount() and leaveHousehold() also abort active generate() requests.
+		api.user = { ...signedInUser };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-test-key';
+		api.modal = 'generate';
+		setFetch((async (input, init) => {
+			const url = String(input);
+			if (url === '/api/ai') {
+				aiSignals.push(init!.signal!);
+				return createAbortPendingResponse(init!.signal!).promise;
+			}
+			if (url === '/api/household') {
+				return Response.json({ ok: true, members: [], invites: [], canManage: true });
+			}
+			if (url === '/api/auth') {
+				const body = init?.body ? JSON.parse(String(init.body)) : null;
+				if (body?.action === 'deleteAccount') return Response.json({ ok: true });
+				return Response.json({
+					authMode: 'local',
+					user: { ...signedInUser, householdId: 'home-solo' }
+				});
+			}
+			if (url === '/api/state') {
+				return Response.json({ state: dataMod.createInitialState() });
+			}
+			if (url.startsWith('/api/models')) {
+				return Response.json({ providers: [] });
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch);
+
+		const runLeave = api.generate();
+		await new Promise((resolve) => setImmediate(resolve));
+		await api.leaveHousehold();
+		await runLeave;
+		assert.equal(aiSignals[5]?.aborted, true);
+		assert.equal(api.generateBusy, false);
+
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-test-key';
+		api.modal = 'generate';
+		const runDelete = api.generate();
+		await new Promise((resolve) => setImmediate(resolve));
+		api.deletePassword = 'valid-delete-password';
+		await api.deleteAccount({ preventDefault() {} } as SubmitEvent);
+		await runDelete;
+		assert.equal(aiSignals[6]?.aborted, true);
+		assert.equal(api.generateBusy, false);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('refreshNutrition() aborts on RecipeDetail close, recipe switch, or delete without TypeError toasts or cross-recipe overwrites', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api, setFetch } = harness;
+		api.user = {
+			id: 'user-nutr',
+			householdId: 'home-nutr',
+			name: 'Grace Hopper',
+			email: 'grace@example.test'
+		};
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-test-key';
+
+		const recipeA = makeRecipe('focaccia', 'Rosemary Focaccia');
+		recipeA.nutrition.calories = 310;
+		recipeA.nutritionStale = true;
+		const recipeB = makeRecipe('lentil-soup', 'Red Lentil Soup');
+		recipeB.nutrition.calories = 240;
+		recipeB.nutritionStale = false;
+		api.kitchen.recipes = [recipeA, recipeB];
+
+		const signals: AbortSignal[] = [];
+		let currentPending: ReturnType<typeof createAbortPendingResponse> | null = null;
+		setFetch((async (input, init) => {
+			if (String(input) === '/api/ai') {
+				signals.push(init!.signal!);
+				currentPending = createAbortPendingResponse(init!.signal!);
+				return currentPending.promise;
+			}
+			if (String(input).startsWith('/api/models')) {
+				return Response.json({ providers: [] });
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch);
+
+		// 1. Closing RecipeDetail aborts nutrition call with zero TypeError toast.
+		api.modal = '';
+		api.selected = recipeA;
+		const closeRun = api.refreshNutrition();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(api.nutritionBusy, true);
+		assert.equal(api.busy, false);
+
+		api.cancelNutrition();
+		api.selected = null;
+		await closeRun;
+		assert.equal(signals[0]?.aborted, true);
+		assert.equal(api.nutritionBusy, false);
+		assert.equal(api.toast, '');
+		assert.equal(api.kitchen.recipes[0]?.nutrition.calories, 310);
+
+		// 2. Switching selected to a second recipe aborts pending nutrition refresh and leaves second recipe untouched.
+		api.selected = recipeA;
+		const switchRun = api.refreshNutrition();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(api.nutritionBusy, true);
+		api.selected = recipeB;
+		await new Promise((resolve) => setImmediate(resolve));
+		await switchRun;
+		assert.equal(signals[1]?.aborted, true);
+		assert.equal(api.nutritionBusy, false);
+		assert.equal(api.toast, '');
+		assert.equal(api.selected?.id, 'lentil-soup');
+		assert.equal(api.kitchen.recipes[1]?.nutrition.calories, 240);
+
+		// 3. Deleting the recipe aborts pending nutrition refresh cleanly.
+		api.selected = recipeA;
+		const deleteRun = api.refreshNutrition();
+		await new Promise((resolve) => setImmediate(resolve));
+		api.askDeleteRecipe(recipeA);
+		api.confirmDeleteRecipe();
+		await deleteRun;
+		assert.equal(signals[2]?.aborted, true);
+		assert.equal(api.nutritionBusy, false);
+		assert.doesNotMatch(api.toast, /cannot set properties|typeerror/i);
+
+		// 4. Completing while target recipe remains open updates only that recipe and clears nutritionStale.
+		const freshA = makeRecipe('focaccia-2', 'Olive Focaccia');
+		freshA.nutritionStale = true;
+		api.kitchen.recipes = [freshA, recipeB];
+		api.modal = '';
+		api.selected = freshA;
+		const successRun = api.refreshNutrition();
+		await new Promise((resolve) => setImmediate(resolve));
+		currentPending!.resolveResponse(
+			Response.json({
+				nutrition: {
+					calories: 455,
+					fat: 16,
+					saturatedFat: 2,
+					sodium: 390,
+					carbs: 62,
+					fiber: 4,
+					sugar: 3,
+					protein: 11
+				}
+			})
+		);
+		await successRun;
+		assert.equal(api.nutritionBusy, false);
+		assert.equal(api.selected?.nutrition.calories, 455);
+		assert.equal(api.selected?.nutritionStale, false);
+		assert.equal(api.kitchen.recipes[1]?.nutrition.calories, 240);
+		assert.equal(api.toast, 'Nutrition estimate refreshed, per serving.');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('internetSearch() and non-device connectChatGPT() cancel cleanly on Cancel and dialog dismiss', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api, popups, setFetch } = harness;
+		api.user = {
+			id: 'user-search',
+			householdId: 'home-search',
+			name: 'Katherine Johnson',
+			email: 'kj@example.test'
+		};
+		api.capabilities = { emailDelivery: false, recipeSearch: true };
+
+		const searchSignals: AbortSignal[] = [];
+		let connectionPollCalls = 0;
+		setFetch((async (input, init) => {
+			const url = String(input);
+			if (url === '/api/ai') {
+				searchSignals.push(init!.signal!);
+				return createAbortPendingResponse(init!.signal!).promise;
+			}
+			if (url === '/api/connections/chatgpt') {
+				const body = init?.body ? JSON.parse(String(init.body)) : null;
+				if (body?.action === 'start') {
+					return Response.json({
+						kind: 'browser',
+						authorizationUrl: 'http://127.0.0.1:1455/oauth/authorize',
+						expiresAt: Date.now() + 60_000
+					});
+				}
+				connectionPollCalls += 1;
+				return Response.json({
+					configured: true,
+					mode: 'local',
+					accounts: []
+				});
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch);
+
+		// 1. internetSearch() Cancel button and closeDialog() abort request, preserve prompt, and suppress error.
+		api.modal = 'search';
+		api.prompt = 'crispy tofu noodles';
+		const search1 = api.internetSearch();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(api.searchBusy, true);
+		assert.equal(api.busy, false);
+		api.cancelSearch();
+		await search1;
+		assert.equal(searchSignals[0]?.aborted, true);
+		assert.equal(api.searchBusy, false);
+		assert.equal(api.prompt, 'crispy tofu noodles');
+		assert.equal(api.error, '');
+
+		const search2 = api.internetSearch();
+		await new Promise((resolve) => setImmediate(resolve));
+		api.closeDialog();
+		await search2;
+		assert.equal(searchSignals[1]?.aborted, true);
+		assert.equal(api.searchBusy, false);
+		assert.equal(api.modal, '');
+		assert.equal(api.prompt, 'crispy tofu noodles');
+		assert.equal(api.error, '');
+
+		// 2. Non-device connectChatGPT() starts local browser polling and cancelChatGPTDevice() stops polling, closes popup, and resets connectionBusy.
+		api.modal = 'settings';
+		api.chatGPT = { configured: true, mode: 'local', accounts: [] };
+		await api.connectChatGPT();
+		assert.equal(api.connectionBusy, true);
+		assert.equal(api.connectionActive, true);
+		assert.equal(api.chatGPTAuthorizationUrl, 'http://127.0.0.1:1455/oauth/authorize');
+		assert.equal(popups.length, 1);
+		assert.equal(popups[0]?.closed, false);
+
+		await api.cancelChatGPTDevice();
+		assert.equal(api.connectionBusy, false);
+		assert.equal(api.connectionActive, false);
+		assert.equal(api.chatGPTAuthorizationUrl, '');
+		assert.equal(popups[0]?.closed, true);
+		const callsAtCancel = connectionPollCalls;
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		assert.equal(connectionPollCalls, callsAtCancel);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('SSR renders aria-busy="true", loading copy, and Cancel buttons across generate, search, RecipeDetail nutrition, and non-device AIConnection', () => {
+	// 1. +page.svelte Generate dialog busy state
+	const { html: generateHtml } = renderPlannerHtml((api) => {
+		api.modal = 'generate';
+		api.generateBusy = true;
+	});
+	assert.match(generateHtml, /aria-busy="true"[^>]*>[\s\S]*?Generating recipes…/);
+	assert.match(generateHtml, /class="secondary cancel-workflow-button[^"]*"[^>]*>Cancel<\/button>/);
+
+	// 2. +page.svelte Search dialog busy state
+	const { html: searchHtml } = renderPlannerHtml((api) => {
+		api.modal = 'search';
+		api.capabilities = { emailDelivery: false, recipeSearch: true };
+		api.searchBusy = true;
+	});
+	assert.match(searchHtml, /aria-busy="true"[^>]*>[\s\S]*?Looking for something good…/);
+	assert.match(searchHtml, /class="secondary cancel-workflow-button[^"]*"[^>]*>Cancel<\/button>/);
+
+	// 3. RecipeDetail.svelte Nutrition tab busy state
+	const detailSource = readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8');
+	const detailServerJs = ts.transpileModule(
+		compile(detailSource, {
+			filename: 'src/lib/components/RecipeDetail.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const detailExports: { default?: any } = {};
+	const modMap = createModuleMap();
+	const detailSandbox: Record<string, unknown> = {
+		exports: detailExports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+				return { __esModule: true, default: noopComponent };
+			}
+			throw new Error(`Unexpected RecipeDetail dependency ${id}`);
+		},
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math
+	};
+	detailSandbox.globalThis = detailSandbox;
+	runInNewContext(detailServerJs, detailSandbox);
+	const detailRendered = render(detailExports.default, {
+		props: {
+			recipe: makeRecipe('focaccia', 'Rosemary Focaccia'),
+			tab: 'nutrition',
+			busy: true,
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			cancelNutrition: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {}
+		}
+	}).body;
+	assert.match(detailRendered, /aria-busy="true"[^>]*>Refreshing nutrition estimate…<\/button>/);
+	assert.match(
+		detailRendered,
+		/class="secondary nutrition-cancel-button[^"]*"[^>]*>Cancel<\/button>/
+	);
+	const detailLegacyCancelRendered = render(detailExports.default, {
+		props: {
+			recipe: makeRecipe('focaccia', 'Rosemary Focaccia'),
+			tab: 'nutrition',
+			busy: true,
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			oncancel: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {}
+		}
+	}).body;
+	assert.match(
+		detailLegacyCancelRendered,
+		/class="secondary nutrition-cancel-button[^"]*"[^>]*>Cancel<\/button>/
+	);
+	const detailWithoutCancelRendered = render(detailExports.default, {
+		props: {
+			recipe: makeRecipe('focaccia', 'Rosemary Focaccia'),
+			tab: 'nutrition',
+			busy: true,
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {}
+		}
+	}).body;
+	assert.doesNotMatch(detailWithoutCancelRendered, /nutrition-cancel-button/);
+
+	// 4. AIConnection.svelte non-device busy state renders Cancel beside Connecting…
+	const aiConnSource = readFileSync('src/lib/components/AIConnection.svelte', 'utf8');
+	const aiConnServerJs = ts.transpileModule(
+		compile(aiConnSource, {
+			filename: 'src/lib/components/AIConnection.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const aiConnExports: { default?: any } = {};
+	const aiConnSandbox: Record<string, unknown> = {
+		exports: aiConnExports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			if (id.startsWith('./') && id.endsWith('.svelte')) {
+				return { __esModule: true, default: noopComponent };
+			}
+			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+				return { __esModule: true, default: noopComponent };
+			}
+			throw new Error(`Unexpected AIConnection dependency ${id}`);
+		},
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math
+	};
+	aiConnSandbox.globalThis = aiConnSandbox;
+	runInNewContext(aiConnServerJs, aiConnSandbox);
+	const aiConnRendered = render(aiConnExports.default, {
+		props: {
+			preferences: { ...dataMod.defaultPreferences, provider: 'chatgpt', usePersonalAI: true },
+			apiKey: '',
+			providers: [],
+			accountModels: [],
+			chatGPT: { configured: true, mode: 'local', accounts: [] },
+			activeAccount: undefined,
+			signedIn: true,
+			managedAuth: false,
+			busy: true,
+			loading: false,
+			catalogError: '',
+			authorizationUrl: 'http://127.0.0.1:1455/oauth/authorize',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => {},
+			onrefresh: () => {},
+			onsignin: () => {}
+		}
+	}).body;
+	assert.match(aiConnRendered, /aria-busy="true"[^>]*>[\s\S]*?Connecting…/);
+	assert.match(aiConnRendered, /class="secondary cancel-action[^"]*"[^>]*>Cancel<\/button>/);
+});
+
+test('ai() preserves Host AI fallback when active but short-circuits fallback and Settings if cancelled during refreshConnections()', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api, setFetch } = harness;
+		api.user = {
+			id: 'user-host-fallback',
+			householdId: 'home-host-fallback',
+			name: 'Barbara Liskov',
+			email: 'liskov@example.test'
+		};
+		api.ready = true;
+		api.kitchenLoaded = true;
+		api.chatGPT = {
+			configured: true,
+			mode: 'local',
+			host: { model: 'gpt-5-mini' },
+			accounts: []
+		};
+		api.kitchen.preferences.usePersonalAI = false;
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-personal-fallback';
+
+		let aiCalls = 0;
+		let releaseRefreshConnections!: () => void;
+		setFetch((async (input, init) => {
+			const url = String(input);
+			if (url === '/api/ai') {
+				aiCalls += 1;
+				if (aiCalls === 1) {
+					return Response.json(
+						{ error: 'Shared Host AI is unavailable.', code: 'host_ai_unavailable' },
+						{ status: 503 }
+					);
+				}
+				const body = init?.body ? JSON.parse(String(init.body)) : {};
+				assert.equal(body.provider, 'openai');
+				assert.equal(body.apiKey, 'sk-personal-fallback');
+				return Response.json({
+					recipes: [makeRecipe('fallback-skillet', 'Personal Fallback Skillet')]
+				});
+			}
+			if (url === '/api/connections/chatgpt') {
+				return new Promise<Response>((resolve) => {
+					releaseRefreshConnections = () =>
+						resolve(
+							Response.json({
+								configured: true,
+								mode: 'local',
+								host: null,
+								accounts: []
+							})
+						);
+				});
+			}
+			if (url.startsWith('/api/models')) {
+				return Response.json({ providers: [] });
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch);
+
+		// 1. Cancelling while refreshConnections() is probing Host AI status suppresses personal-AI retry and Settings popup.
+		api.modal = 'generate';
+		api.prompt = 'Quick chickpea curry';
+		const cancelledRun = api.generate();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(aiCalls, 1);
+		api.cancelGenerate();
+		releaseRefreshConnections();
+		await cancelledRun;
+		assert.equal(aiCalls, 1, 'must not retry with personal AI after cancellation');
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.prompt, 'Quick chickpea curry');
+		assert.equal(api.error, '');
+
+		// 2. Non-cancelled Host AI unavailability still falls back to ready personal AI and clears custom prompt on success (#100/#127).
+		aiCalls = 0;
+		api.chatGPT = {
+			configured: true,
+			mode: 'local',
+			host: { model: 'gpt-5-mini' },
+			accounts: []
+		};
+		const fallbackRun = api.generate();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(aiCalls, 1);
+		releaseRefreshConnections();
+		await fallbackRun;
+		assert.equal(aiCalls, 2, 'expected fallback retry with personal AI when not cancelled');
+		assert.equal(
+			api.kitchen.recipes.some((recipe) => recipe.id === 'fallback-skillet'),
+			true
+		);
+		assert.equal(api.prompt, '');
+		assert.equal(api.modal, '');
 	} finally {
 		harness.dispose();
 	}
