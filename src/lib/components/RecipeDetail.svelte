@@ -66,6 +66,7 @@
 		activeCuisine = '',
 		onaskbasil,
 		busy,
+		readOnly = false,
 		cancelNutrition,
 		oncancel,
 		initialServings,
@@ -95,6 +96,7 @@
 		activeCuisine?: string;
 		onaskbasil?: (servings: number) => void;
 		busy: boolean;
+		readOnly?: boolean;
 		cancelNutrition?: () => void;
 		oncancel?: () => void;
 		initialServings?: number;
@@ -175,6 +177,7 @@
 	}
 
 	function handleRatingKeydown(event: KeyboardEvent, currentStar: number) {
+		if (readOnly) return;
 		const nextStar = nextRatingStarForKey(currentStar, event.key);
 		if (nextStar === undefined) return;
 		event.preventDefault();
@@ -249,30 +252,30 @@
 		<div class="detail-actions">
 			<button
 				class="primary"
-				disabled={!validServings}
+				disabled={readOnly || !validServings}
 				aria-describedby={!validServings
 					? describeBy('servings-help', servingsError ? servingsAria.errorId : undefined)
 					: undefined}
 				onclick={() => {
-					if (isValidServings(servingCount)) cook(servingCount);
+					if (!readOnly && isValidServings(servingCount)) cook(servingCount);
 				}}><Check size={17} /> Mark cooked</button
 			><button
 				class="secondary"
-				disabled={!validServings}
+				disabled={readOnly || !validServings}
 				aria-describedby={!validServings
 					? describeBy('servings-help', servingsError ? servingsAria.errorId : undefined)
 					: undefined}
 				onclick={() => {
-					if (isValidServings(servingCount)) plan(servingCount);
+					if (!readOnly && isValidServings(servingCount)) plan(servingCount);
 				}}><CalendarPlus size={17} /> Plan a meal</button
 			><button
 				class="secondary"
-				disabled={!validServings}
+				disabled={readOnly || !validServings}
 				aria-describedby={!validServings
 					? describeBy('servings-help', servingsError ? servingsAria.errorId : undefined)
 					: undefined}
 				onclick={() => {
-					if (isValidServings(servingCount)) shop(servingCount);
+					if (!readOnly && isValidServings(servingCount)) shop(servingCount);
 				}}><ShoppingBasket size={17} /> Shopping list</button
 			><button
 				class="secondary recipe-manage-button"
@@ -285,12 +288,12 @@
 				}}><Share2 size={17} /> Share</button
 			><button
 				class="secondary recipe-manage-button"
-				disabled={!validServings}
+				disabled={readOnly || !validServings}
 				aria-describedby={!validServings
 					? describeBy('servings-help', servingsError ? servingsAria.errorId : undefined)
 					: undefined}
 				onclick={() => {
-					if (isValidServings(servingCount)) duplicate(servingCount);
+					if (!readOnly && isValidServings(servingCount)) duplicate(servingCount);
 				}}><Copy size={17} /> Duplicate</button
 			><button
 				type="button"
@@ -300,16 +303,22 @@
 			><button
 				class:active={recipe.saved}
 				class="icon-button"
+				disabled={readOnly}
 				onclick={save}
 				aria-pressed={Boolean(recipe.saved)}
 				aria-label={bookmarkLabel(recipe.saved)}
 				><Bookmark size={19} fill={recipe.saved ? 'currentColor' : 'none'} /></button
 			>
-			<button class="secondary recipe-manage-button" onclick={toggleHidden}
+			<button class="secondary recipe-manage-button" disabled={readOnly} onclick={toggleHidden}
 				>{recipe.hidden ? 'Restore' : 'Hide'}</button
 			>
-			{#if recipe.saved}<button class="secondary recipe-manage-button" onclick={edit}>Edit</button
-				><button class="text-button recipe-manage-button" onclick={remove}>Delete</button>{/if}
+			{#if recipe.saved}<button
+					class="secondary recipe-manage-button"
+					disabled={readOnly}
+					onclick={edit}>Edit</button
+				><button class="text-button recipe-manage-button" disabled={readOnly} onclick={remove}
+					>Delete</button
+				>{/if}
 		</div>
 		<p class="field-help" id="servings-help">
 			Enter 1–{MAX_SERVINGS.toLocaleString('en-US')} whole servings to scale ingredients, cook, plan,
@@ -513,10 +522,11 @@
 					<button
 						type="button"
 						class="text-button full nutrition-refresh-button"
+						disabled={readOnly}
 						aria-busy={busy}
 						use:busyAction={busy}
 						onclick={() => {
-							if (!busy) nutrition();
+							if (!busy && !readOnly) nutrition();
 						}}
 						>{busy
 							? 'Refreshing nutrition estimate…'
@@ -544,8 +554,11 @@
 							bind:this={starButtons[index]}
 							type="button"
 							role="radio"
+							disabled={readOnly}
 							tabindex={ratingTabIndex(recipe.rating, n)}
-							data-dialog-initial-focus={focusRating && ratingTabIndex(recipe.rating, n) === 0
+							data-dialog-initial-focus={!readOnly &&
+							focusRating &&
+							ratingTabIndex(recipe.rating, n) === 0
 								? ''
 								: undefined}
 							aria-checked={recipe.rating === n}
@@ -558,6 +571,7 @@
 				{#if recipe.rating !== undefined}<button
 						type="button"
 						class="text-button clear-rating"
+						disabled={readOnly}
 						onclick={() => {
 							rate(undefined);
 							starButtons[0]?.focus();

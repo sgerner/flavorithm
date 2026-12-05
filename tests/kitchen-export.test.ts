@@ -10,14 +10,17 @@ import * as svelte from 'svelte';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 
-const { createInitialState, createNewUserState } = await import('../src/lib/data.ts');
+const { createInitialState, createNewUserState, createUnhydratedState } =
+	await import('../src/lib/data.ts');
 const { formatRecipeQuantity } = await import('../src/lib/domain.ts');
 const { createKitchenSync } = await import('../src/lib/client-sync.ts');
-const { writePendingJournal } = await import('../src/lib/offline-sync.ts');
+const { detachHouseholdStorage, readDetachedHouseholdRecovery, writePendingJournal } =
+	await import('../src/lib/offline-sync.ts');
 const {
 	ACCOUNT_EXPORT_MAX_ATTEMPTS,
 	ACCOUNT_EXPORT_TIMEOUT_MS,
 	KITCHEN_EXPORT_FILENAME,
+	KitchenExportError,
 	exportFallbackNotice,
 	exportKitchenArchive,
 	exportNoticeForSource,
@@ -59,6 +62,8 @@ function renderSyncStatusHtml(props: {
 	pending: boolean;
 	syncing: boolean;
 	conflicts: SyncConflict[];
+	detachedRecovery?: boolean;
+	discardRecovery?: () => void;
 	error?: string;
 	review?: boolean;
 }): string {
@@ -68,6 +73,7 @@ function renderSyncStatusHtml(props: {
 		'svelte/internal/server': svelteServer,
 		'svelte/internal/disclose-version': {},
 		'@lucide/svelte': iconProxy,
+		'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}), focusTrap: () => ({}) },
 		'#lib/motion.ts': { revealMotion: () => ({}) },
 		'#lib/components/DisclosureButton.svelte': noopComponent
 	};
@@ -429,7 +435,7 @@ test('online export merges provisional #121 edits staged before initial load com
 			throw new Error('Unused transport');
 		}
 	});
-	sync.prepare(user);
+	sync.prepare(user, { newAccountBaseline: createNewUserState() });
 	sync.failLoad('Could not load your kitchen.');
 
 	const provisionalEdit = structuredClone(currentState);
@@ -861,6 +867,326 @@ test('exportKitchenArchive and SyncStatus preserve quarantined journal entries i
 	assert.match(quarantinedUnloadedHtml, /Back up my changes/);
 });
 
+test('exportKitchenArchive blocks unhydrated zero-pantry offline fallback downloads while allowing cached confirmed baselines and new-account guest signups', async () => {
+	const user: User = {
+		id: 'unhydrated-cook',
+		name: 'Unhydrated Cook',
+		email: 'unhydrated@example.test',
+		householdId: 'unhydrated-home'
+	};
+	const emptyStorage = memoryStorage();
+	const unhydratedState = createUnhydratedState();
+
+	// 1. Offline signed-in session without confirmed baseline, pending edits, or quarantined entries throws instead of downloading an empty archive.
+	await assert.rejects(
+		() =>
+			exportKitchenArchive({
+				user,
+				state: unhydratedState,
+				online: false,
+				confirmed: false,
+				hasPendingSync: false,
+				storage: emptyStorage,
+				now: fixedNow
+			}),
+		(err: unknown) =>
+			err instanceof KitchenExportError &&
+			err.reason === 'offline' &&
+			/has not loaded on this device yet/i.test(err.message)
+	);
+
+	// 2. Online signed-in session whose /api/export fails (network error / 401) while unhydrated also blocks empty fallback downloads.
+	await assert.rejects(
+		() =>
+			exportKitchenArchive({
+				user,
+				state: unhydratedState,
+				online: true,
+				confirmed: false,
+				hasPendingSync: false,
+				storage: emptyStorage,
+				now: fixedNow,
+				fetcher: (async () => {
+					throw new TypeError('Failed to fetch');
+				}) as typeof fetch
+			}),
+		(err: unknown) =>
+			err instanceof KitchenExportError &&
+			err.reason === 'network-error' &&
+			/retry sync before exporting/i.test(err.message)
+	);
+
+	await assert.rejects(
+		() =>
+			exportKitchenArchive({
+				user,
+				state: unhydratedState,
+				online: true,
+				confirmed: false,
+				hasPendingSync: false,
+				storage: emptyStorage,
+				now: fixedNow,
+				fetcher: (async () =>
+					Response.json({ error: 'Authentication required' }, { status: 401 })) as typeof fetch
+			}),
+		(err: unknown) =>
+			err instanceof KitchenExportError &&
+			err.reason === 'session-expired' &&
+			/expired before your kitchen loaded/i.test(err.message)
+	);
+
+	// 3. Cached confirmed baseline on device (even with zero pending edits) permits offline backup.
+	const confirmedStorage = memoryStorage();
+	const confirmedKitchen = createNewUserState();
+	confirmedKitchen.pantry.push({
+		id: 'cached-rice',
+		name: 'Basmati rice',
+		quantity: 3,
+		unit: 'cup',
+		category: 'Grains'
+	});
+	let liveConfirmed = structuredClone(confirmedKitchen);
+	const confirmedSync = createKitchenSync({
+		storage: confirmedStorage,
+		getUser: () => user,
+		getState: () => liveConfirmed,
+		setState: (next) => {
+			liveConfirmed = structuredClone(next);
+		},
+		onStatus: () => {},
+		transport: () => {
+			throw new Error('Unused transport');
+		}
+	});
+	confirmedSync.initialize(user, confirmedKitchen, 'etag-confirmed-1');
+
+	const offlineConfirmedBackup = await exportKitchenArchive({
+		user,
+		state: createUnhydratedState(),
+		online: false,
+		confirmed: false,
+		hasPendingSync: false,
+		storage: confirmedStorage,
+		now: fixedNow
+	});
+	assert.equal(offlineConfirmedBackup.envelope.source, 'offline');
+	assert.equal(offlineConfirmedBackup.envelope.state.pantry[0]?.id, 'cached-rice');
+
+	// 4. Offline new-account registration with staged guest items permits offline backup.
+	const signupStorage = memoryStorage();
+	let signupState = createNewUserState();
+	const signupSync = createKitchenSync({
+		storage: signupStorage,
+		getUser: () => user,
+		getState: () => signupState,
+		setState: (next) => {
+			signupState = structuredClone(next);
+		},
+		onStatus: () => {},
+		transport: () => {
+			throw new Error('Unused transport');
+		}
+	});
+	signupSync.prepare(user, { newAccountBaseline: createNewUserState() });
+	signupState = structuredClone(signupState);
+	signupState.pantry.push({
+		id: 'signup-chickpeas',
+		name: 'Chickpeas',
+		quantity: 2,
+		unit: 'can',
+		category: 'Canned goods'
+	});
+	signupSync.stage(signupState);
+
+	const signupBackup = await exportKitchenArchive({
+		user,
+		state: signupState,
+		online: false,
+		confirmed: false,
+		pendingSnapshot: signupSync.snapshot(),
+		hasPendingSync: true,
+		storage: signupStorage,
+		now: fixedNow
+	});
+	assert.equal(signupBackup.envelope.source, 'offline');
+	assert.equal(signupBackup.envelope.hasPendingChanges, true);
+	assert.equal(signupBackup.envelope.state.pantry[0]?.id, 'signup-chickpeas');
+
+	// 5. Hydrated session whose user cleared all collections and updated preferences exports live activeState (not stale confirmedBaseline).
+	const clearedHydratedState = createUnhydratedState();
+	clearedHydratedState.preferences.diet = 'Vegan';
+	const hydratedClearedBackup = await exportKitchenArchive({
+		user,
+		state: clearedHydratedState,
+		online: false,
+		confirmed: true,
+		hasPendingSync: false,
+		storage: confirmedStorage,
+		now: fixedNow
+	});
+	assert.equal(hydratedClearedBackup.envelope.state.pantry.length, 0);
+	assert.equal(hydratedClearedBackup.envelope.state.preferences.diet, 'Vegan');
+
+	// 6. Online export with in-memory hasPendingSync (no stored baseline or journal) still merges local edits onto serverState (#126/#121).
+	const memoryPendingLocal = createNewUserState();
+	memoryPendingLocal.shopping.push({
+		id: 'memory-lemons',
+		name: 'Lemons',
+		quantity: 4,
+		unit: 'piece',
+		checked: false
+	});
+	const serverForMerge = createNewUserState();
+	serverForMerge.pantry.push({
+		id: 'server-tahini',
+		name: 'Tahini',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Condiments'
+	});
+	const mergedMemoryExport = await exportKitchenArchive({
+		user,
+		state: memoryPendingLocal,
+		online: true,
+		confirmed: false,
+		hasPendingSync: true,
+		storage: emptyStorage,
+		now: fixedNow,
+		fetchAccountExport: async () => ({ user, state: serverForMerge })
+	});
+	assert.equal(mergedMemoryExport.envelope.source, 'account');
+	assert.equal(mergedMemoryExport.envelope.hasPendingChanges, true);
+	assert.equal(mergedMemoryExport.envelope.state.pantry[0]?.id, 'server-tahini');
+	assert.equal(mergedMemoryExport.envelope.state.shopping[0]?.id, 'memory-lemons');
+});
+
+test('exportKitchenArchive and SyncStatus surface identity-scoped detached former-household recovery without merging into active kitchen state', async () => {
+	const oldUser: User = {
+		id: 'switch-export-cook',
+		name: 'Switch Export Cook',
+		email: 'switch-export@example.test',
+		householdId: 'home-export-old'
+	};
+	const newUser: User = {
+		...oldUser,
+		householdId: 'home-export-new'
+	};
+	const otherUser: User = {
+		id: 'other-export-cook',
+		name: 'Other Cook',
+		email: 'other-export@example.test',
+		householdId: 'home-other-old'
+	};
+	const storage = memoryStorage();
+
+	const oldBase = createNewUserState();
+	oldBase.preferences.provider = 'chatgpt';
+	oldBase.preferences.model = 'gpt-5';
+	oldBase.preferences.chatgptAccountId = 'host-chatgpt';
+	const oldLocal = structuredClone(oldBase);
+	oldLocal.pantry.push({
+		id: 'old-cardamom',
+		name: 'Green cardamom',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Spices'
+	});
+	writePendingJournal(storage, {
+		userId: oldUser.id,
+		householdId: oldUser.householdId,
+		base: oldBase,
+		local: oldLocal,
+		etag: 'etag-old-export',
+		updatedAt: 500,
+		writerId: 'writer-old'
+	});
+	storage.setItem(
+		`flavorithm-quarantined-journal:v1:${encodeURIComponent(oldUser.id)}:${encodeURIComponent(oldUser.householdId)}:corrupt-old`,
+		'{"corruptOld":1'
+	);
+	detachHouseholdStorage(storage, oldUser, { now: 600 });
+
+	// Seed a foreign user's detached recovery in the same browser storage to verify userId isolation.
+	storage.setItem(
+		`flavorithm-quarantined-journal:v1:${encodeURIComponent(otherUser.id)}:${encodeURIComponent(otherUser.householdId)}:corrupt-other`,
+		'{"corruptOther":1'
+	);
+	detachHouseholdStorage(storage, otherUser, { now: 650 });
+
+	const newServerState = createNewUserState();
+	newServerState.pantry.push({
+		id: 'new-basmati',
+		name: 'Basmati rice',
+		quantity: 2,
+		unit: 'bag',
+		category: 'Grains'
+	});
+
+	// Online export in the new household includes detachedHouseholds separately without polluting state.
+	const onlineArchive = await exportKitchenArchive({
+		user: newUser,
+		state: newServerState,
+		online: true,
+		confirmed: true,
+		hasPendingSync: false,
+		storage,
+		now: fixedNow,
+		fetchAccountExport: async () => ({ user: newUser, state: newServerState })
+	});
+	assert.equal(onlineArchive.envelope.source, 'account');
+	assert.equal(onlineArchive.envelope.hasPendingChanges, false);
+	assert.deepEqual(
+		onlineArchive.envelope.state.pantry.map((item) => item.id),
+		['new-basmati']
+	);
+	assert.equal(onlineArchive.envelope.detachedHouseholds?.length, 1);
+	assert.equal(onlineArchive.envelope.detachedHouseholds?.[0]?.userId, newUser.id);
+	assert.equal(onlineArchive.envelope.detachedHouseholds?.[0]?.householdId, 'home-export-old');
+	assert.deepEqual(
+		onlineArchive.envelope.detachedHouseholds?.[0]?.pending?.local.pantry.map((item) => item.id),
+		['old-cardamom']
+	);
+	assert.equal(
+		onlineArchive.envelope.detachedHouseholds?.[0]?.pending?.local.preferences.chatgptAccountId,
+		undefined
+	);
+	assert.equal(onlineArchive.envelope.detachedHouseholds?.[0]?.quarantined[0]?.slot, 'corrupt-old');
+
+	// Offline unhydrated new-household fallback still allows backing up detached former-household data.
+	const unhydratedOfflineArchive = await exportKitchenArchive({
+		user: newUser,
+		state: createUnhydratedState(),
+		online: false,
+		confirmed: false,
+		hasPendingSync: false,
+		storage,
+		now: fixedNow
+	});
+	assert.equal(unhydratedOfflineArchive.envelope.source, 'offline');
+	assert.deepEqual(unhydratedOfflineArchive.envelope.state.pantry, []);
+	assert.equal(unhydratedOfflineArchive.envelope.detachedHouseholds?.length, 1);
+	assert.equal(
+		unhydratedOfflineArchive.envelope.detachedHouseholds?.[0]?.householdId,
+		'home-export-old'
+	);
+
+	// SyncStatus surfaces Back up my changes + Discard recovery data without showing misleading Retry sync.
+	const recoveryBannerHtml = renderSyncStatusHtml({
+		kitchen: newServerState,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		detachedRecovery: true,
+		discardRecovery: () => {}
+	});
+	assert.match(recoveryBannerHtml, /Back up my changes/);
+	assert.match(recoveryBannerHtml, /Discard recovery data/);
+	assert.doesNotMatch(recoveryBannerHtml, /Retry sync/);
+	assert.doesNotMatch(recoveryBannerHtml, /Kitchen saved/);
+});
+
 test('SyncStatus preserves full stored precision for scalar and object quantity conflicts even when values round to the same display quantity', () => {
 	assert.equal(formatRecipeQuantity(1.001), '1');
 	assert.equal(formatRecipeQuantity(1.004), '1');
@@ -963,4 +1289,32 @@ test('SyncStatus preserves full stored precision for scalar and object quantity 
 	assert.match(reviewHtml, /1\.001 tsp<\/pre>/);
 	assert.match(reviewHtml, /1\.004 tsp<\/pre>/);
 	assert.match(reviewHtml, /Your value: 4<\/div>/);
+});
+
+test('detaching a ninth household retains every detached recovery entry', () => {
+	const user: User = {
+		id: 'recovery-retention-cook',
+		name: 'Recovery Retention Cook',
+		email: 'recovery-retention@example.test',
+		householdId: ''
+	};
+	const storage = memoryStorage();
+	const householdIds = Array.from({ length: 9 }, (_, index) => `home-recovery-${index + 1}`);
+
+	for (const [index, householdId] of householdIds.entries()) {
+		const former = { ...user, householdId };
+		storage.setItem(
+			`flavorithm-quarantined-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(householdId)}:corrupt`,
+			`{"recovery":${index}}`
+		);
+		assert.ok(detachHouseholdStorage(storage, former, { now: index + 1 }));
+	}
+
+	const recoveries = readDetachedHouseholdRecovery(storage, user);
+	assert.deepEqual(
+		recoveries.map((entry) => entry.householdId),
+		householdIds,
+		'Adding a new recovery must not silently discard the oldest saved household'
+	);
+	assert.equal(recoveries[0]?.quarantined[0]?.raw, '{"recovery":0}');
 });

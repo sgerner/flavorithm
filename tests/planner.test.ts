@@ -113,7 +113,6 @@ function injectPlannerHook(svelteSource: string): string {
 		mealSlotKey,
 		formatCompletedDate,
 		openRecipeDetail,
-		adoptKitchen,
 		replaceKitchen,
 		editSavedRecipe,
 		closeRecipeEditor,
@@ -228,6 +227,18 @@ function injectPlannerHook(svelteSource: string): string {
 		},
 		exportKitchen,
 		exportPendingChanges,
+		discardRecoveryData,
+		refreshAuth,
+		reconnectKitchen,
+		retrySync,
+		openOnboarding,
+		join,
+		leaveHousehold,
+		set joinCode(value: string) { joinCode = value; },
+		get unhydratedReadOnly() { return unhydratedReadOnly; },
+		get syncEditable() { return syncEditable; },
+		get syncErrors() { return syncErrors; },
+		get hasDetachedRecovery() { return hasDetachedRecovery; },
 		savePantryEdit,
 		cancelPantryEdit,
 		setPantryDraftFields: (patch: Record<string, unknown>) => {
@@ -340,6 +351,7 @@ function injectPlannerHook(svelteSource: string): string {
 		set ready(value: boolean) { ready = value; },
 		get kitchenLoaded() { return kitchenLoaded; },
 		set kitchenLoaded(value: boolean) { kitchenLoaded = value; },
+		adoptKitchen,
 		get recipes() { return recipes; },
 		get facetPickerOptions() { return facetPickerOptions; },
 		get selectedTags() { return selectedTags; },
@@ -372,13 +384,23 @@ function injectPlannerHook(svelteSource: string): string {
 		shopPlannerDefault,
 		submitShoppingRange,
 		shoppingSourceLabel,
-		initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag = 'etag-test') => {
-			kitchenSync = createKitchenSync({
+		initKitchenSyncForTest: (
+			initialUser: User,
+			baseline: AppState | null,
+			etag = 'etag-test',
+			loadError = '',
+			useFetchTransport = false
+		) => {
+			const syncController = createKitchenSync({
 				storage: localStorage,
 				getUser: () => user,
 				getState: () => sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))),
 				setState: (state) => {
-					kitchen = sanitizeKitchenState(state);
+					const sanitized = sanitizeKitchenState(state);
+					const serialized = JSON.stringify(sanitized);
+					pendingSyncEchoJson = serialized;
+					unmodifiedSyncEchoJson = serialized;
+					kitchen = sanitized;
 				},
 				onStatus: (status) => {
 					syncReady = status.ready;
@@ -387,12 +409,65 @@ function injectPlannerHook(svelteSource: string): string {
 					conflicts = status.conflicts;
 					reviewedEtag = status.reviewedEtag;
 					syncErrors = status.error;
+					syncEditable = syncController.canEdit();
+					syncHasConfirmedBaseline = syncController.hasConfirmedBaseline();
+					hasDetachedRecovery = Boolean(syncController.hasDetachedRecovery());
 				},
-				transport: () => {
-					throw new Error('Unused transport in export test');
+				transport: (owner) => {
+					if (!useFetchTransport) {
+						throw new Error('Unused transport in export test');
+					}
+					return {
+						identity: { userId: owner.id, householdId: owner.householdId },
+						get: async () => {
+							const response = await fetch('/api/state');
+							const data = await response.json();
+							if (!response.ok) {
+								throw Object.assign(new Error(data.error || 'Could not load your kitchen.'), {
+									status: response.status
+								});
+							}
+							return {
+								state: data.state || createNewUserState(),
+								etag: response.headers.get('etag') || '',
+								userId: data.userId,
+								householdId: data.householdId
+							};
+						},
+						put: async (state, nextEtag) => {
+							const response = await fetch('/api/state', {
+								method: 'PUT',
+								headers: {
+									'Content-Type': 'application/json',
+									...(nextEtag ? { 'If-Match': nextEtag } : { 'If-None-Match': '*' })
+								},
+								body: JSON.stringify({
+									state,
+									expectedUserId: owner.id,
+									expectedHouseholdId: owner.householdId
+								})
+							});
+							const data = await response.json();
+							if (!response.ok) {
+								throw Object.assign(new Error(data.error || 'Could not sync your kitchen.'), {
+									status: response.status
+								});
+							}
+							return { state: data.state, etag: response.headers.get('etag') || '' };
+						}
+					};
 				}
 			});
-			kitchenSync.initialize(initialUser, baseline, etag);
+			kitchenSync = syncController;
+			if (baseline) {
+				syncController.initialize(initialUser, baseline, etag);
+			} else {
+				syncController.prepare(initialUser);
+				if (loadError) syncController.failLoad(loadError);
+			}
+			syncEditable = syncController.canEdit();
+			syncHasConfirmedBaseline = syncController.hasConfirmedBaseline();
+			hasDetachedRecovery = Boolean(syncController.hasDetachedRecovery());
 		}
 	});
 `;
@@ -453,7 +528,6 @@ type PlannerHarnessApi = {
 		fallback?: string
 	) => string;
 	openRecipeDetail: (id: string | null, servings?: number) => void;
-	adoptKitchen: (state: AppState) => void;
 	replaceKitchen: (state: AppState) => void;
 	editSavedRecipe: (recipe: Recipe) => void;
 	closeRecipeEditor: () => void;
@@ -510,8 +584,6 @@ type PlannerHarnessApi = {
 	logout: () => Promise<void>;
 	deletePassword: string;
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
-	leaveHousehold: () => Promise<void>;
-	refreshAuth: () => Promise<unknown>;
 	editingRecipeMode: 'create' | 'edit';
 	setRecipeEditor: (value: { requestCancel: () => void | Promise<void> } | undefined) => void;
 	resumeDialog: string;
@@ -534,7 +606,19 @@ type PlannerHarnessApi = {
 	setPantryVoiceButton: (el: HTMLButtonElement | undefined) => void;
 	exportKitchen: () => Promise<void>;
 	exportPendingChanges: () => void;
-	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
+	discardRecoveryData: () => void;
+	refreshAuth: (options?: { hydrate?: boolean }) => Promise<unknown>;
+	reconnectKitchen: () => Promise<void>;
+	retrySync: (prefer?: 'local' | 'remote', expectedEtag?: string | null) => Promise<void>;
+	openOnboarding: () => void;
+	join: (eventOrConfirm?: SubmitEvent | boolean) => Promise<void>;
+	leaveHousehold: () => Promise<void>;
+	joinCode: string;
+	readonly unhydratedReadOnly: boolean;
+	readonly syncEditable: boolean;
+	readonly syncErrors: string;
+	readonly hasDetachedRecovery: boolean;
+	savePantryEdit: (restoreFocus?: boolean) => Promise<boolean>;
 	cancelPantryEdit: () => Promise<void>;
 	setPantryDraftFields: (patch: Record<string, unknown>) => void;
 	pantryQuery: string;
@@ -632,6 +716,7 @@ type PlannerHarnessApi = {
 	online: boolean;
 	ready: boolean;
 	kitchenLoaded: boolean;
+	adoptKitchen: (state: AppState, etagOverride?: string | null) => void;
 	readonly recipes: Recipe[];
 	readonly facetPickerOptions: Array<{
 		id: string;
@@ -666,7 +751,13 @@ type PlannerHarnessApi = {
 	shopPlannerDefault: (now?: Date) => void;
 	submitShoppingRange: (event?: SubmitEvent, now?: Date) => void;
 	shoppingSourceLabel: (sourceKey?: string) => string;
-	initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag?: string) => void;
+	initKitchenSyncForTest: (
+		initialUser: User,
+		baseline: AppState | null,
+		etag?: string,
+		loadError?: string,
+		useFetchTransport?: boolean
+	) => void;
 };
 
 const noopComponent = () => {};
@@ -832,6 +923,8 @@ function makeMemoryStorage(): Storage & Record<string, string> {
 	const store = new Map<string, string>();
 	return new Proxy(store, {
 		get(target, prop) {
+			if (prop === 'length') return target.size;
+			if (prop === 'key') return (index: number) => [...target.keys()][index] ?? null;
 			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
 			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
 			if (prop === 'removeItem') return (key: string) => void target.delete(key);
@@ -2976,6 +3069,528 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 	} finally {
 		harness.dispose();
 		statusMod.resetStatus();
+	}
+});
+
+test('+page.svelte unhydrated signed-in sessions block mutations, onboarding, last-account writes, and zero-pantry exports until hydrated', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api, downloads, navigatorState, storage } = harness;
+		const unhydratedUser: User = {
+			id: 'unhydrated-page-user',
+			name: 'Unhydrated Page User',
+			email: 'unhydrated-page@example.test',
+			householdId: 'unhydrated-page-home'
+		};
+
+		api.user = unhydratedUser;
+		api.online = true;
+		navigatorState.onLine = true;
+		api.kitchenLoaded = false;
+		api.initKitchenSyncForTest(unhydratedUser, null, '', 'Could not load your kitchen.');
+		api.ready = true;
+
+		assert.equal(api.unhydratedReadOnly, true);
+		assert.equal(api.syncEditable, false);
+		assert.equal(api.kitchen.recipes.length, 0);
+		assert.equal(api.syncErrors, 'Could not load your kitchen.');
+		assert.equal(storage.getItem('flavorithm-last-account'), null);
+
+		// openOnboarding and recipe picker mutations are blocked with retry-sync notice.
+		api.openOnboarding();
+		assert.equal(api.modal, '');
+		assert.match(api.toast, /retry sync/i);
+
+		api.openRecipePicker({ date: '2026-11-29', slot: 'Dinner' });
+		assert.equal(api.modal, '');
+
+		api.toggleShoppingRangePicker();
+		assert.equal(api.shoppingRangeOpen, false);
+		api.shopPlannerDefault();
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.match(api.toast, /retry sync/i);
+
+		// Offline export when unhydrated blocks zero-pantry file download and keeps alert active.
+		navigatorState.onLine = false;
+		api.online = false;
+		await api.exportKitchen();
+		assert.equal(downloads.length, 0);
+		assert.match(api.toast, /has not loaded on this device yet/i);
+		assert.equal(api.syncErrors, 'Could not load your kitchen.');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte join and leaveHousehold adopt bundled state in one request and retain quarantine-only recovery until backed up or discarded', async () => {
+	const requests: string[] = [];
+	const putBodies: Array<Record<string, unknown>> = [];
+	const memberBefore: User = {
+		id: 'hh-member',
+		name: 'Household Switcher',
+		email: 'switcher@example.test',
+		householdId: 'home-solo-before'
+	};
+	const memberJoined: User = {
+		...memberBefore,
+		householdId: 'home-shared-after'
+	};
+	const memberLeft: User = {
+		...memberBefore,
+		householdId: 'home-solo-after'
+	};
+	const memberRejoined: User = {
+		...memberBefore,
+		householdId: 'home-shared-clean'
+	};
+	let joinTarget = memberJoined;
+	const sharedState = dataMod.createNewUserState();
+	sharedState.pantry = [
+		{ id: 'shared-miso', name: 'White miso', quantity: 1, unit: 'tub', category: 'Condiments' }
+	];
+	const freshSoloState = dataMod.createNewUserState();
+
+	const harness = createReactivePlanner({
+		fetch: (async (input, init) => {
+			const url = String(input);
+			if (url === '/api/voice') {
+				return Response.json({ available: false });
+			}
+			requests.push(`${init?.method || 'GET'} ${url}`);
+			if (url === '/api/state' && (!init?.method || init.method === 'GET')) {
+				return Response.json(
+					{
+						state: sharedState,
+						etag: 'etag-joined-1',
+						userId: memberJoined.id,
+						householdId: memberJoined.householdId
+					},
+					{ headers: { ETag: 'etag-joined-1' } }
+				);
+			}
+			if (url === '/api/state' && init?.method === 'PUT') {
+				const parsed = JSON.parse(String(init.body || '{}')) as Record<string, unknown>;
+				putBodies.push(parsed);
+				return Response.json(
+					{ state: parsed.state },
+					{ headers: { ETag: 'etag-put-after-transition' } }
+				);
+			}
+			if (url === '/api/export') {
+				return Response.json({
+					exportedAt: '2026-11-29T18:00:00.000Z',
+					user: memberJoined,
+					state: sharedState
+				});
+			}
+			if (url === '/api/household') {
+				const body = JSON.parse(String(init?.body || '{}'));
+				if (body.action === 'join') {
+					return Response.json(
+						{
+							user: joinTarget,
+							state: sharedState,
+							etag: 'etag-joined-1',
+							members: [joinTarget],
+							invites: [],
+							canManage: false
+						},
+						{ headers: { ETag: 'etag-joined-1' } }
+					);
+				}
+				if (body.action === 'leave') {
+					return Response.json(
+						{
+							user: memberLeft,
+							state: freshSoloState,
+							etag: 'etag-left-1',
+							members: [memberLeft],
+							invites: [],
+							canManage: true
+						},
+						{ headers: { ETag: 'etag-left-1' } }
+					);
+				}
+			}
+			throw new Error(`Unexpected request during bundled household transition: ${url}`);
+		}) as typeof fetch
+	});
+
+	try {
+		const { api, downloads, navigatorState, storage } = harness;
+		const soloBaseline = dataMod.createNewUserState();
+		soloBaseline.pantry = [
+			{ id: 'old-solo-garlic', name: 'Garlic', quantity: 2, unit: 'bulb', category: 'Produce' }
+		];
+		api.user = memberBefore;
+		api.online = true;
+		navigatorState.onLine = true;
+		api.kitchenLoaded = true;
+		api.initKitchenSyncForTest(memberBefore, soloBaseline, 'etag-solo-0', '', true);
+		api.ready = true;
+
+		// Seed quarantine-only entry under home-solo-before (no active pending records).
+		storage.setItem(
+			`flavorithm-quarantined-journal:v1:${memberBefore.id}:${memberBefore.householdId}:bad`,
+			'{"raw":"quarantine-before-join"'
+		);
+
+		api.joinCode = 'ABCD-EFGH-JKLM';
+		await api.join();
+
+		assert.deepEqual(requests, ['POST /api/household']);
+		assert.equal(api.user?.householdId, 'home-shared-after');
+		assert.deepEqual(
+			api.kitchen.pantry.map((item) => item.id),
+			['shared-miso']
+		);
+		assert.equal(api.hasDetachedRecovery, true);
+		assert.equal(
+			JSON.parse(storage.getItem('flavorithm-last-account') || 'null')?.householdId,
+			'home-shared-after'
+		);
+		// Active keys for home-solo-before are detached; only identity-scoped detached recovery remains.
+		for (let i = 0; i < storage.length; i += 1) {
+			const key = storage.key(i) || '';
+			if (key.includes('home-solo-before')) {
+				assert.equal(
+					key.startsWith(`flavorithm-detached-recovery:v1:${memberBefore.id}:`),
+					true,
+					`Unexpected active former-household key after join: ${key}`
+				);
+			}
+		}
+
+		// Syncing an edit in the joined household never leaks or sends former-household data.
+		api.kitchen = {
+			...api.kitchen,
+			shopping: [
+				{ id: 'joined-scallions', name: 'Scallions', quantity: 1, unit: 'bunch', checked: false }
+			]
+		};
+		await new Promise((resolve) => setImmediate(resolve));
+		await api.retrySync();
+		assert.equal(putBodies.length, 1);
+		assert.equal(putBodies[0].expectedHouseholdId, 'home-shared-after');
+		assert.deepEqual(
+			(putBodies[0].state as AppState).pantry.map((item) => item.id),
+			['shared-miso']
+		);
+
+		// Backing up exports the quarantined recovery under detachedHouseholds while retaining recovery until explicit discard.
+		requests.length = 0;
+		await api.exportKitchen();
+		assert.equal(downloads.length, 1);
+		const backupEnvelope = JSON.parse(downloads[0].content);
+		assert.equal(backupEnvelope.detachedHouseholds?.length, 1);
+		assert.equal(backupEnvelope.detachedHouseholds[0].householdId, 'home-solo-before');
+		assert.equal(backupEnvelope.detachedHouseholds[0].pending, undefined);
+		assert.equal(
+			backupEnvelope.detachedHouseholds[0].quarantined[0].raw,
+			'{"raw":"quarantine-before-join"'
+		);
+		assert.equal(api.hasDetachedRecovery, true);
+		assert.notEqual(
+			storage.getItem(
+				`flavorithm-detached-recovery:v1:${encodeURIComponent(memberBefore.id)}:home-solo-before`
+			),
+			null
+		);
+
+		// Seed quarantine-only entry under home-shared-after, leaveHousehold, and verify explicit discard removes all retained entries.
+		storage.setItem(
+			`flavorithm-quarantined-journal:v1:${memberJoined.id}:${memberJoined.householdId}:bad-leave`,
+			'{"raw":"quarantine-before-leave"'
+		);
+		requests.length = 0;
+		await api.leaveHousehold();
+
+		assert.deepEqual(requests, ['POST /api/household']);
+		assert.equal(api.user?.householdId, 'home-solo-after');
+		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(api.hasDetachedRecovery, true);
+		assert.deepEqual(
+			JSON.parse(
+				storage.getItem(
+					`flavorithm-detached-recovery-index:v1:${encodeURIComponent(memberBefore.id)}:list`
+				) ?? '[]'
+			),
+			['home-solo-before', 'home-shared-after']
+		);
+
+		api.discardRecoveryData();
+		assert.equal(api.hasDetachedRecovery, false);
+		assert.match(api.toast, /discarded/i);
+		for (let i = 0; i < storage.length; i += 1) {
+			const key = storage.key(i) || '';
+			assert.equal(key.includes('home-solo-before'), false, `Undiscarded recovery key: ${key}`);
+			assert.equal(key.includes('home-shared-after'), false, `Undiscarded recovery key: ${key}`);
+		}
+
+		// Clean transition (neither pending nor quarantine) leaves zero former-household keys immediately.
+		joinTarget = memberRejoined;
+		requests.length = 0;
+		api.joinCode = 'WXYZ-2345-6789';
+		await api.join();
+		assert.deepEqual(requests, ['POST /api/household']);
+		assert.equal(api.user?.householdId, 'home-shared-clean');
+		assert.equal(api.hasDetachedRecovery, false);
+		for (let i = 0; i < storage.length; i += 1) {
+			const key = storage.key(i) || '';
+			assert.equal(key.includes('home-solo-after'), false, `Leaked clean transition key: ${key}`);
+		}
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte refreshAuth remote household switch retains pending and quarantined records for backup or discard without leaking into or syncing to the new household', async () => {
+	const memberOld: User = {
+		id: 'remote-switch-user',
+		name: 'Remote Switch Cook',
+		email: 'remote-switch@example.test',
+		householdId: 'home-remote-old'
+	};
+	const memberNew: User = {
+		...memberOld,
+		householdId: 'home-remote-new'
+	};
+	const memberThird: User = {
+		...memberOld,
+		householdId: 'home-remote-third'
+	};
+	let authUser: User = memberNew;
+	const newRemoteState = dataMod.createNewUserState();
+	newRemoteState.pantry = [
+		{ id: 'new-chickpeas', name: 'Chickpeas', quantity: 2, unit: 'can', category: 'Canned goods' }
+	];
+	let currentRemoteState = structuredClone(newRemoteState);
+	const putPayloads: Array<Record<string, unknown>> = [];
+
+	const harness = createReactivePlanner({
+		fetch: (async (input, init) => {
+			const url = String(input);
+			if (url === '/api/voice') return Response.json({ available: false });
+			if (url.startsWith('/api/auth')) {
+				return Response.json({
+					authMode: 'local',
+					user: authUser,
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				});
+			}
+			if (url === '/api/state' && (!init?.method || init.method === 'GET')) {
+				return Response.json(
+					{
+						state: currentRemoteState,
+						etag: 'etag-remote-new-1',
+						userId: authUser.id,
+						householdId: authUser.householdId
+					},
+					{ headers: { ETag: 'etag-remote-new-1' } }
+				);
+			}
+			if (url === '/api/state' && init?.method === 'PUT') {
+				const body = JSON.parse(String(init.body || '{}')) as Record<string, unknown>;
+				putPayloads.push(body);
+				currentRemoteState = structuredClone(body.state as AppState);
+				return Response.json(
+					{ state: currentRemoteState, etag: 'etag-remote-new-2' },
+					{ headers: { ETag: 'etag-remote-new-2' } }
+				);
+			}
+			if (url === '/api/export') {
+				return Response.json({
+					exportedAt: '2026-11-29T18:30:00.000Z',
+					user: authUser,
+					state: currentRemoteState
+				});
+			}
+			throw new Error(`Unexpected request in remote switch test: ${url}`);
+		}) as typeof fetch
+	});
+
+	try {
+		const { api, downloads, navigatorState, storage } = harness;
+		const oldBaseline = dataMod.createNewUserState();
+		oldBaseline.pantry = [
+			{ id: 'old-lentils', name: 'Red lentils', quantity: 1, unit: 'bag', category: 'Grains' }
+		];
+
+		// Start offline in home-remote-old so local edits stay pending in the journal.
+		api.user = memberOld;
+		api.online = false;
+		navigatorState.onLine = false;
+		api.kitchenLoaded = true;
+		api.initKitchenSyncForTest(memberOld, oldBaseline, 'etag-remote-old-1', '', true);
+		api.ready = true;
+
+		api.kitchen = {
+			...api.kitchen,
+			pantry: [
+				...api.kitchen.pantry,
+				{
+					id: 'old-pistachios',
+					name: 'Pistachios',
+					quantity: 1,
+					unit: 'cup',
+					category: 'Nuts & seeds'
+				}
+			],
+			shopping: [{ id: 'old-sumac', name: 'Sumac', quantity: 1, unit: 'jar', checked: false }]
+		};
+		// Let reactive staging write the pending journal entry for home-remote-old, plus seed quarantine.
+		await new Promise((resolve) => setImmediate(resolve));
+		storage.setItem(
+			`flavorithm-quarantined-journal:v1:${memberOld.id}:${memberOld.householdId}:corrupt-slot`,
+			'{"corrupt":"remote-old-quarantine"'
+		);
+
+		// Reconnect online after another device switched this account to home-remote-new.
+		api.online = true;
+		navigatorState.onLine = true;
+		await api.reconnectKitchen();
+
+		assert.equal(api.user?.householdId, 'home-remote-new');
+		assert.deepEqual(
+			api.kitchen.pantry.map((item) => item.id),
+			['new-chickpeas']
+		);
+		assert.deepEqual(api.kitchen.shopping, []);
+		assert.equal(api.hasDetachedRecovery, true);
+		assert.equal(putPayloads.length, 0);
+
+		// Active storage keys for home-remote-old are detached; only detached recovery remains.
+		for (let i = 0; i < storage.length; i += 1) {
+			const key = storage.key(i) || '';
+			if (key.includes('home-remote-old')) {
+				assert.equal(
+					key.startsWith(`flavorithm-detached-recovery:v1:${memberOld.id}:`),
+					true,
+					`Leaked active key for home-remote-old: ${key}`
+				);
+			}
+		}
+
+		// Edit and sync in home-remote-new: PUT must target home-remote-new and never include old records.
+		api.kitchen = {
+			...api.kitchen,
+			shopping: [{ id: 'new-tahini', name: 'Tahini', quantity: 1, unit: 'jar', checked: false }]
+		};
+		await new Promise((resolve) => setImmediate(resolve));
+		await api.retrySync();
+
+		assert.equal(putPayloads.length, 1);
+		assert.equal(putPayloads[0].expectedHouseholdId, 'home-remote-new');
+		assert.deepEqual(
+			(putPayloads[0].state as AppState).pantry.map((item) => item.id),
+			['new-chickpeas']
+		);
+		assert.deepEqual(
+			(putPayloads[0].state as AppState).shopping.map((item) => item.id),
+			['new-tahini']
+		);
+		// Detached recovery remains intact after syncing new household changes.
+		assert.equal(api.hasDetachedRecovery, true);
+
+		// Back up via exportPendingChanges -> downloads archive with detachedHouseholds and retires recovery.
+		api.exportPendingChanges();
+		await new Promise((resolve) => setImmediate(resolve));
+		await new Promise((resolve) => setImmediate(resolve));
+
+		assert.equal(downloads.length, 1);
+		const archive = JSON.parse(downloads[0].content);
+		assert.equal(archive.source, 'account');
+		assert.deepEqual(
+			archive.state.pantry.map((item: { id: string }) => item.id),
+			['new-chickpeas']
+		);
+		assert.deepEqual(
+			archive.state.shopping.map((item: { id: string }) => item.id),
+			['new-tahini']
+		);
+		assert.equal(archive.detachedHouseholds?.length, 1);
+		assert.equal(archive.detachedHouseholds[0].householdId, 'home-remote-old');
+		assert.deepEqual(
+			archive.detachedHouseholds[0].pending.local.pantry.map((item: { id: string }) => item.id),
+			['old-lentils', 'old-pistachios']
+		);
+		assert.deepEqual(
+			archive.detachedHouseholds[0].pending.local.shopping.map((item: { id: string }) => item.id),
+			['old-sumac']
+		);
+		assert.equal(
+			archive.detachedHouseholds[0].quarantined[0].raw,
+			'{"corrupt":"remote-old-quarantine"'
+		);
+		assert.equal(api.hasDetachedRecovery, true);
+		assert.notEqual(
+			storage.getItem(
+				`flavorithm-detached-recovery:v1:${encodeURIComponent(memberOld.id)}:home-remote-old`
+			),
+			null
+		);
+
+		// Second remote switch (home-remote-new -> home-remote-third) with pending + quarantined records,
+		// followed by explicit discard clearing all retained recoveries.
+		api.online = false;
+		navigatorState.onLine = false;
+		api.kitchen = {
+			...api.kitchen,
+			pantry: [
+				...api.kitchen.pantry,
+				{
+					id: 'unsynced-walnuts',
+					name: 'Walnuts',
+					quantity: 1,
+					unit: 'bag',
+					category: 'Nuts & seeds'
+				}
+			]
+		};
+		await new Promise((resolve) => setImmediate(resolve));
+		storage.setItem(
+			`flavorithm-quarantined-journal:v1:${memberNew.id}:${memberNew.householdId}:corrupt-second`,
+			'{"corrupt":"second-switch"'
+		);
+
+		authUser = memberThird;
+		currentRemoteState = structuredClone(newRemoteState);
+		api.online = true;
+		navigatorState.onLine = true;
+		await api.refreshAuth();
+
+		assert.equal(api.user?.householdId, 'home-remote-third');
+		assert.equal(api.hasDetachedRecovery, true);
+		assert.deepEqual(
+			JSON.parse(
+				storage.getItem(
+					`flavorithm-detached-recovery-index:v1:${encodeURIComponent(memberOld.id)}:list`
+				) ?? '[]'
+			),
+			['home-remote-old', 'home-remote-new']
+		);
+		assert.deepEqual(
+			api.kitchen.pantry.map((item) => item.id),
+			['new-chickpeas']
+		);
+
+		api.discardRecoveryData();
+		assert.equal(api.hasDetachedRecovery, false);
+		for (let i = 0; i < storage.length; i += 1) {
+			const key = storage.key(i) || '';
+			assert.equal(
+				key.includes('home-remote-old'),
+				false,
+				`Undiscarded key after discardRecoveryData: ${key}`
+			);
+			assert.equal(
+				key.includes('home-remote-new'),
+				false,
+				`Undiscarded key after discardRecoveryData: ${key}`
+			);
+		}
+	} finally {
+		harness.dispose();
 	}
 });
 

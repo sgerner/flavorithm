@@ -6,10 +6,16 @@ import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { compile } from 'svelte/compiler';
 import * as svelte from 'svelte';
-import { createInitialState, createNewUserState, seedRecipes } from '../src/lib/data.ts';
+import {
+	createInitialState,
+	createNewUserState,
+	createUnhydratedState,
+	seedRecipes
+} from '../src/lib/data.ts';
 import {
 	createKitchenSync,
 	MAX_SYNC_CONTINUATIONS,
+	purgeHouseholdStorage,
 	type SyncStatus
 } from '../src/lib/client-sync.ts';
 import { MAX_RECIPES } from '../src/lib/recipe-collection.ts';
@@ -4466,7 +4472,10 @@ test('prepare, failLoad, and clearContext keep ready false until baseline confir
 	});
 	const sync = harness({ user, initial: staleGuest });
 	assert.equal(sync.controller.prepare(user), true);
-	assert.deepEqual(sync.state, createNewUserState());
+	assert.deepEqual(sync.state, createUnhydratedState());
+	assert.equal(sync.state.recipes.length, 0);
+	assert.equal(sync.controller.canEdit(), false);
+	assert.equal(sync.controller.hasConfirmedBaseline(), false);
 	assert.deepEqual(sync.statuses.at(-1), {
 		ready: false,
 		pending: false,
@@ -4507,7 +4516,7 @@ test('prepare, failLoad, and clearContext keep ready false until baseline confir
 	});
 });
 
-test('unconfirmed edits stage against createNewUserState, export via snapshot, and merge with remote state', async () => {
+test('unconfirmed sessions enter empty read-only mode, reject stage mutations with zero journal records, keep load error active, and hydrate cleanly on retry', async () => {
 	const user = makeUser('user-join', 'shared-home');
 	const priorHouseholdState = createNewUserState();
 	priorHouseholdState.pantry.push({
@@ -4529,6 +4538,7 @@ test('unconfirmed edits stage against createNewUserState, export via snapshot, a
 
 	const storage = memoryStorage();
 	let server = structuredClone(remoteHouseholdState);
+	let putCalls = 0;
 	const sync = harness({
 		user,
 		storage,
@@ -4542,6 +4552,7 @@ test('unconfirmed edits stage against createNewUserState, export via snapshot, a
 				householdId: user.householdId
 			}),
 			put: async (next) => {
+				putCalls += 1;
 				server = structuredClone(next);
 				return { state: structuredClone(server), etag: 'shared-v2' };
 			}
@@ -4550,51 +4561,50 @@ test('unconfirmed edits stage against createNewUserState, export via snapshot, a
 
 	sync.controller.prepare(user);
 	assert.equal(sync.state.pantry.length, 0);
+	assert.equal(sync.state.recipes.length, 0);
+	assert.equal(sync.controller.canEdit(), false);
+	assert.equal(sync.controller.hasConfirmedBaseline(), false);
 	sync.controller.failLoad('503 Service Unavailable');
 	assert.equal(sync.statuses.at(-1)?.ready, false);
+	assert.equal(sync.statuses.at(-1)?.error, '503 Service Unavailable');
 
-	const provisionalEdit = structuredClone(sync.state);
-	provisionalEdit.shopping.push({
+	const rejectedEdit = structuredClone(sync.state);
+	rejectedEdit.shopping.push({
 		id: 'new-milk',
 		name: 'oat milk',
 		quantity: 1,
 		unit: 'carton',
 		checked: false
 	});
-	provisionalEdit.preferences.maxTime = 25;
-	sync.controller.stage(provisionalEdit);
+	rejectedEdit.preferences.maxTime = 25;
+	sync.state = rejectedEdit;
+	sync.controller.stage(rejectedEdit);
 
 	const journalKeys = [...storage.values.keys()].filter((key) =>
 		key.startsWith(
 			`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:`
 		)
 	);
-	assert.equal(journalKeys.length, 1);
-
-	const exported = sync.controller.snapshot();
-	assert.ok(exported);
-	assert.equal(exported.etag, null);
-	assert.deepEqual(exported.base, createNewUserState());
-	assert.deepEqual(
-		exported.local.shopping.map((item) => item.id),
-		['new-milk']
-	);
+	assert.equal(journalKeys.length, 0);
+	assert.equal(sync.controller.snapshot(), null);
+	assert.deepEqual(sync.state, createUnhydratedState());
+	assert.equal(sync.statuses.at(-1)?.ready, false);
+	assert.equal(sync.statuses.at(-1)?.pending, false);
+	assert.equal(sync.statuses.at(-1)?.error, '503 Service Unavailable');
 
 	await sync.controller.sync();
+	assert.equal(putCalls, 0);
 	assert.equal(sync.statuses.at(-1)?.ready, true);
 	assert.equal(sync.statuses.at(-1)?.pending, false);
 	assert.equal(sync.statuses.at(-1)?.error, '');
-	assert.equal(sync.controller.snapshot(), null);
+	assert.equal(sync.controller.canEdit(), true);
+	assert.equal(sync.controller.hasConfirmedBaseline(), true);
 	assert.deepEqual(
-		server.pantry.map((item) => item.id),
+		sync.state.pantry.map((item) => item.id),
 		['shared-beans']
 	);
-	assert.deepEqual(
-		server.shopping.map((item) => item.id),
-		['new-milk']
-	);
-	assert.equal(server.preferences.allergies, 'shellfish');
-	assert.equal(server.preferences.maxTime, 25);
+	assert.equal(sync.state.preferences.allergies, 'shellfish');
+	assert.equal(sync.state.preferences.maxTime, remoteHouseholdState.preferences.maxTime);
 });
 
 test('guest signup staged into a provisional context keeps all guest items when GET /api/state fails', async () => {
@@ -4637,7 +4647,9 @@ test('guest signup staged into a provisional context keeps all guest items when 
 		})
 	});
 
-	signupTab.controller.prepare(user);
+	signupTab.controller.prepare(user, { newAccountBaseline: createNewUserState() });
+	assert.equal(signupTab.controller.canEdit(), true);
+	assert.equal(signupTab.controller.hasConfirmedBaseline(), false);
 	signupTab.state = guestKitchen;
 	signupTab.controller.stage(guestKitchen);
 	signupTab.controller.failLoad('Could not load your kitchen.');
@@ -4682,7 +4694,10 @@ test('proxy-wrapped user objects and conflicting initialize loads preserve local
 	const storage = memoryStorage();
 	const sync = harness({ user: proxyUser, storage });
 
-	assert.equal(sync.controller.prepare(proxyUser), true);
+	assert.equal(
+		sync.controller.prepare(proxyUser, { newAccountBaseline: createNewUserState() }),
+		true
+	);
 	const localEdit = createNewUserState();
 	localEdit.preferences.maxTime = 15;
 	localEdit.shopping.push({
@@ -5117,6 +5132,454 @@ test('initialize records reviewedEtag on conflicts and blocks stale resolution i
 	assert.equal(writes, 0);
 	assert.equal(reconnected.statuses.at(-1)?.reviewedEtag, 'etag-3');
 	assert.match(reconnected.statuses.at(-1)?.error || '', /updated|review/i);
+});
+
+test('returning offline device with cached confirmed baseline restores editable state and purges cleanly across household transitions', () => {
+	const formerUser = makeUser('user-hh', 'home-old');
+	const otherUser = makeUser('user-other', 'home-other');
+	const storage = memoryStorage();
+
+	// Seed confirmed baseline + pending edit + quarantined entry for former household, plus unrelated user data.
+	const oldBase = createNewUserState();
+	oldBase.pantry.push({
+		id: 'old-cumin',
+		name: 'cumin',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Spices'
+	});
+	const tab1 = harness({ user: formerUser, storage });
+	tab1.controller.initialize(formerUser, oldBase, 'etag-old-1');
+
+	// Reload offline without pending edits: cached confirmed baseline keeps session editable.
+	const offlineReload = harness({ user: formerUser, storage });
+	assert.equal(offlineReload.controller.restore(formerUser), true);
+	assert.equal(offlineReload.controller.canEdit(), true);
+	assert.equal(offlineReload.controller.hasConfirmedBaseline(), true);
+	assert.deepEqual(
+		offlineReload.state.pantry.map((item) => item.id),
+		['old-cumin']
+	);
+
+	const offlineEdit = structuredClone(offlineReload.state);
+	offlineEdit.shopping.push({
+		id: 'old-garlic',
+		name: 'garlic',
+		quantity: 2,
+		unit: 'bulb',
+		checked: false
+	});
+	offlineReload.state = offlineEdit;
+	offlineReload.controller.stage(offlineEdit);
+	assert.ok(offlineReload.controller.snapshot());
+
+	storage.setItem(
+		`flavorithm-quarantined-journal:v1:${formerUser.id}:${formerUser.householdId}:bad-slot`,
+		JSON.stringify({
+			key: `flavorithm-quarantined-journal:v1:${formerUser.id}:${formerUser.householdId}:bad-slot`,
+			slot: 'bad-slot',
+			reason: 'unparseable-json',
+			raw: '{bad',
+			quarantinedAt: 100
+		})
+	);
+	storage.setItem(
+		`flavorithm-pending:${formerUser.id}:${formerUser.householdId}`,
+		'{"legacy":true}'
+	);
+
+	const otherTab = harness({ user: otherUser, storage });
+	otherTab.controller.initialize(otherUser, createNewUserState(), 'etag-other-1');
+
+	// Purge former household via controller.purgeHousehold / purgeHouseholdStorage.
+	offlineReload.controller.purgeHousehold(formerUser);
+	purgeHouseholdStorage(storage, formerUser);
+
+	const remainingOldKeys = [...storage.values.keys()].filter((key) => key.includes('home-old'));
+	assert.deepEqual(remainingOldKeys, []);
+	assert.equal(offlineReload.controller.quarantined().length, 0);
+
+	// Other user's confirmed baseline remains untouched.
+	const otherReload = harness({ user: otherUser, storage });
+	assert.equal(otherReload.controller.restore(otherUser), true);
+	assert.equal(otherReload.controller.hasConfirmedBaseline(), true);
+});
+
+test('remote household switch detaches former household pending and quarantined records into identity-scoped recovery without leaking into or syncing to the new household', async () => {
+	const formerUser = makeUser('user-remote-switch', 'home-old');
+	const switchedUser = makeUser('user-remote-switch', 'home-new');
+	const otherUser = makeUser('user-bystander', 'home-bystander');
+	const storage = memoryStorage();
+	let now = 10_000;
+
+	const oldBase = createNewUserState();
+	oldBase.pantry.push({
+		id: 'old-cumin',
+		name: 'Cumin',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Spices'
+	});
+	const tabOld = harness({ user: formerUser, storage, now: () => now });
+	tabOld.controller.initialize(formerUser, oldBase, 'etag-old-1');
+
+	const oldEdited = structuredClone(tabOld.state);
+	oldEdited.pantry.push({
+		id: 'old-saffron',
+		name: 'Saffron',
+		quantity: 2,
+		unit: 'gram',
+		category: 'Spices'
+	});
+	oldEdited.shopping.push({
+		id: 'old-garlic',
+		name: 'Garlic',
+		quantity: 3,
+		unit: 'bulb',
+		checked: false
+	});
+	now += 50;
+	tabOld.state = oldEdited;
+	tabOld.controller.stage(oldEdited);
+	assert.ok(tabOld.controller.snapshot());
+
+	const corruptKey = `flavorithm-quarantined-journal:v1:${encodeURIComponent(formerUser.id)}:${encodeURIComponent(formerUser.householdId)}:corrupt-tab`;
+	storage.setItem(corruptKey, '{"corrupt":"old-household-edit"');
+
+	// Seed another user's confirmed + detached recovery data to verify strict userId isolation.
+	const otherTab = harness({ user: otherUser, storage, now: () => now });
+	otherTab.controller.initialize(otherUser, createNewUserState(), 'etag-bystander-1');
+	storage.setItem(
+		`flavorithm-quarantined-journal:v1:${encodeURIComponent(otherUser.id)}:home-bystander-prev:slot-1`,
+		'{"bystander":true'
+	);
+	otherTab.controller.detachHousehold({ id: otherUser.id, householdId: 'home-bystander-prev' });
+
+	// Clone storage before explicit detach so we also test cold-boot automatic sweep on activate().
+	const coldBootStorage = memoryStorage();
+	for (const [k, v] of storage.values.entries()) {
+		coldBootStorage.setItem(k, v);
+	}
+
+	now += 100;
+	const detached = tabOld.controller.detachHousehold(formerUser);
+	assert.ok(detached);
+	assert.equal(detached.userId, formerUser.id);
+	assert.equal(detached.householdId, 'home-old');
+	assert.deepEqual(
+		detached.pending?.local.pantry.map((item) => item.id),
+		['old-cumin', 'old-saffron']
+	);
+	assert.deepEqual(
+		detached.pending?.local.shopping.map((item) => item.id),
+		['old-garlic']
+	);
+	assert.equal(detached.quarantined.length, 1);
+	assert.equal(detached.quarantined[0]?.slot, 'corrupt-tab');
+	assert.equal(detached.quarantined[0]?.raw, '{"corrupt":"old-household-edit"');
+
+	// Active confirmed, pending, and quarantine keys for home-old must be completely detached.
+	const activeOldKeys = [...storage.values.keys()].filter(
+		(k) => k.includes('home-old') && !k.startsWith('flavorithm-detached-recovery:')
+	);
+	assert.deepEqual(activeOldKeys, []);
+
+	// Activate new household and verify old records never appear in state or sync via PUT.
+	const newRemote = createNewUserState();
+	newRemote.pantry.push({
+		id: 'new-olive-oil',
+		name: 'Olive oil',
+		quantity: 1,
+		unit: 'bottle',
+		category: 'Pantry'
+	});
+	const putPayloads: Array<{ state: AppState; etag: string | null }> = [];
+	let serverNew = structuredClone(newRemote);
+	const tabNew = harness({
+		user: switchedUser,
+		storage,
+		now: () => now,
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => ({
+				state: structuredClone(serverNew),
+				etag: 'etag-new-1',
+				userId: switchedUser.id,
+				householdId: switchedUser.householdId
+			}),
+			put: async (state, etag) => {
+				assert.equal(owner.householdId, 'home-new');
+				putPayloads.push({ state: structuredClone(state), etag });
+				serverNew = structuredClone(state);
+				return { state: structuredClone(serverNew), etag: 'etag-new-2' };
+			}
+		})
+	});
+	tabNew.controller.initialize(switchedUser, newRemote, 'etag-new-1');
+
+	assert.deepEqual(
+		tabNew.state.pantry.map((item) => item.id),
+		['new-olive-oil']
+	);
+	assert.deepEqual(tabNew.state.shopping, []);
+	assert.equal(tabNew.controller.snapshot(), null);
+	assert.deepEqual(tabNew.controller.quarantined(), []);
+	assert.equal(tabNew.statuses.at(-1)?.ready, true);
+	assert.equal(tabNew.statuses.at(-1)?.pending, false);
+	assert.equal(tabNew.statuses.at(-1)?.error, '');
+	assert.equal(tabNew.controller.hasDetachedRecovery(), true);
+
+	// Stage and sync an edit in the new household: PUT must never include former-household records.
+	const newEdited = structuredClone(tabNew.state);
+	newEdited.shopping.push({
+		id: 'new-lemons',
+		name: 'Lemons',
+		quantity: 4,
+		unit: 'piece',
+		checked: false
+	});
+	now += 50;
+	tabNew.state = newEdited;
+	tabNew.controller.stage(newEdited);
+	await tabNew.controller.sync();
+
+	assert.equal(putPayloads.length, 1);
+	assert.deepEqual(
+		putPayloads[0].state.pantry.map((item) => item.id),
+		['new-olive-oil']
+	);
+	assert.deepEqual(
+		putPayloads[0].state.shopping.map((item) => item.id),
+		['new-lemons']
+	);
+
+	// Old household data remains recoverable across reloads and via exportBackup().
+	const backup = tabNew.controller.exportBackup();
+	assert.ok(backup && 'detachedHouseholds' in backup);
+	assert.equal(backup.detachedHouseholds?.length, 1);
+	assert.equal(backup.detachedHouseholds?.[0]?.householdId, 'home-old');
+	assert.deepEqual(
+		backup.detachedHouseholds?.[0]?.pending?.local.pantry.map((item) => item.id),
+		['old-cumin', 'old-saffron']
+	);
+	assert.equal(backup.detachedHouseholds?.[0]?.quarantined[0]?.slot, 'corrupt-tab');
+
+	// Bystander user never sees switchedUser's detached recovery, and vice versa.
+	assert.deepEqual(
+		otherTab.controller.detachedRecovery().map((entry) => entry.householdId),
+		['home-bystander-prev']
+	);
+	assert.deepEqual(
+		tabNew.controller.detachedRecovery().map((entry) => entry.householdId),
+		['home-old']
+	);
+
+	// Cold-boot activation on switchedUser without prior explicit detachHousehold also sweeps & retains recovery.
+	const coldTab = harness({ user: switchedUser, storage: coldBootStorage, now: () => now });
+	coldTab.controller.initialize(switchedUser, newRemote, 'etag-new-1');
+	assert.equal(coldTab.controller.hasDetachedRecovery(), true);
+	assert.equal(coldTab.controller.detachedRecovery()[0]?.householdId, 'home-old');
+	assert.equal(coldTab.controller.detachedRecovery()[0]?.quarantined.length, 1);
+	assert.deepEqual(
+		coldTab.state.pantry.map((item) => item.id),
+		['new-olive-oil']
+	);
+
+	// Retiring after backup clears switchedUser's recovery while preserving bystander's recovery.
+	tabNew.controller.clearDetachedRecovery(['home-old'], tabNew.controller.detachedRecovery());
+	assert.equal(tabNew.controller.hasDetachedRecovery(), false);
+	assert.equal(tabNew.controller.exportBackup(), null);
+	assert.equal(
+		[...storage.values.keys()].some((k) => k.includes('home-old')),
+		false
+	);
+	assert.equal(otherTab.controller.hasDetachedRecovery(), true);
+});
+
+test('local household transition with quarantine only retains quarantined recovery until discarded and leaves clean transitions with zero keys', async () => {
+	const beforeUser = makeUser('user-local-transition', 'home-solo-before');
+	const joinedUser = makeUser('user-local-transition', 'home-shared-after');
+	const leftUser = makeUser('user-local-transition', 'home-solo-final');
+	const storage = memoryStorage();
+	let now = 20_000;
+
+	const soloBase = createNewUserState();
+	soloBase.pantry.push({
+		id: 'solo-rice',
+		name: 'Jasmine rice',
+		quantity: 2,
+		unit: 'bag',
+		category: 'Grains'
+	});
+	const tab = harness({
+		user: beforeUser,
+		storage,
+		now: () => now,
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => ({
+				state: createNewUserState(),
+				etag: 'etag-1',
+				userId: owner.id,
+				householdId: owner.householdId
+			}),
+			put: async () => {
+				throw new Error('Quarantine-only transition must not PUT');
+			}
+		})
+	});
+	tab.controller.initialize(beforeUser, soloBase, 'etag-solo-1');
+
+	// Seed quarantine-only entry (no active pending journal records).
+	storage.setItem(
+		`flavorithm-quarantined-journal:v1:${encodeURIComponent(beforeUser.id)}:${encodeURIComponent(beforeUser.householdId)}:legacy-main`,
+		'{"corruptQuarantineOnly":true'
+	);
+	await tab.controller.sync();
+	assert.equal(tab.controller.snapshot(), null);
+	assert.equal(tab.controller.quarantined().length, 1);
+
+	// Local transition: detach former household and initialize joined household.
+	now += 100;
+	const detached = tab.controller.detachHousehold(beforeUser);
+	assert.ok(detached);
+	assert.equal(detached.pending, undefined);
+	assert.equal(detached.quarantined.length, 1);
+	assert.equal(detached.quarantined[0]?.raw, '{"corruptQuarantineOnly":true');
+
+	let currentUser = joinedUser;
+	const sharedState = createNewUserState();
+	sharedState.pantry.push({
+		id: 'shared-beans',
+		name: 'Cannellini beans',
+		quantity: 3,
+		unit: 'can',
+		category: 'Canned goods'
+	});
+	const joinedTab = harness({
+		user: currentUser,
+		storage,
+		now: () => now
+	});
+	joinedTab.controller.initialize(joinedUser, sharedState, 'etag-shared-1');
+	assert.deepEqual(
+		joinedTab.state.pantry.map((item) => item.id),
+		['shared-beans']
+	);
+	assert.deepEqual(joinedTab.controller.quarantined(), []);
+	assert.equal(joinedTab.controller.hasDetachedRecovery(), true);
+	assert.equal(joinedTab.controller.detachedRecovery()[0]?.householdId, 'home-solo-before');
+	assert.equal(joinedTab.controller.detachedRecovery()[0]?.quarantined.length, 1);
+
+	// Explicit discard removes the quarantine-only recovery entry.
+	joinedTab.controller.discardDetachedRecovery();
+	assert.equal(joinedTab.controller.hasDetachedRecovery(), false);
+	assert.equal(
+		[...storage.values.keys()].some((k) => k.includes('home-solo-before')),
+		false
+	);
+
+	// Subsequent clean transition (no pending, no quarantine) leaves zero keys for home-shared-after.
+	now += 100;
+	assert.equal(joinedTab.controller.detachHousehold(joinedUser), null);
+	currentUser = leftUser;
+	const leftTab = harness({ user: currentUser, storage, now: () => now });
+	leftTab.controller.initialize(leftUser, createNewUserState(), 'etag-left-1');
+	assert.equal(leftTab.controller.hasDetachedRecovery(), false);
+	assert.equal(
+		[...storage.values.keys()].some((k) => k.includes('home-shared-after')),
+		false
+	);
+});
+
+test('unhydrated sessions preserve #129 quarantined journal alerts across failLoad/sync and #121 offline base across reloads', async () => {
+	const user = makeUser('user-quarantine-unhydrated', 'home-quarantine-unhydrated');
+	const corruptStorage = memoryStorage();
+	corruptStorage.setItem(
+		`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:corrupt-writer`,
+		'{not-valid-json'
+	);
+
+	let serverAvailable = false;
+	const recoveredRemote = createNewUserState();
+	recoveredRemote.pantry.push({
+		id: 'server-lentils',
+		name: 'Red lentils',
+		quantity: 2,
+		unit: 'cup',
+		category: 'Grains'
+	});
+	const unhydratedTab = harness({
+		user,
+		storage: corruptStorage,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => {
+				if (!serverAvailable) throw new Error('503 Service Unavailable');
+				return {
+					state: structuredClone(recoveredRemote),
+					etag: 'etag-recovered-1',
+					userId: user.id,
+					householdId: user.householdId
+				};
+			},
+			put: async () => {
+				throw new Error('Unexpected put');
+			}
+		})
+	});
+
+	assert.equal(unhydratedTab.controller.prepare(user), true);
+	assert.equal(unhydratedTab.controller.canEdit(), false);
+	assert.equal(unhydratedTab.controller.quarantined().length, 1);
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+
+	unhydratedTab.controller.failLoad('Could not load your kitchen.');
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /Could not load your kitchen\./);
+	assert.ok(unhydratedTab.controller.exportBackup());
+
+	// Repeated prepare/failLoad cycles (such as reconnectKitchen -> refreshAuth) keep quarantined alerts active.
+	assert.equal(unhydratedTab.controller.prepare(user), true);
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+	unhydratedTab.controller.failLoad('Gateway Timeout');
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /Gateway Timeout/);
+
+	await unhydratedTab.controller.sync();
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /503 Service Unavailable/);
+
+	serverAvailable = true;
+	await unhydratedTab.controller.sync();
+	assert.equal(unhydratedTab.statuses.at(-1)?.ready, true);
+	assert.equal(unhydratedTab.controller.canEdit(), true);
+	assert.equal(unhydratedTab.state.pantry[0]?.id, 'server-lentils');
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+	assert.ok(unhydratedTab.controller.exportBackup());
+
+	// Verify #121 offline base and provisionalBase are preserved across repeated prepare() and reloads.
+	const signupStorage = memoryStorage();
+	const signupTab = harness({ user, storage: signupStorage });
+	signupTab.controller.prepare(user, { newAccountBaseline: createNewUserState() });
+	assert.equal(signupTab.controller.prepare(user), true);
+	assert.equal(signupTab.controller.canEdit(), true);
+	const guestEdit = createNewUserState();
+	guestEdit.pantry.push({
+		id: 'guest-olive-oil',
+		name: 'Olive oil',
+		quantity: 1,
+		unit: 'bottle',
+		category: 'Pantry'
+	});
+	signupTab.state = guestEdit;
+	signupTab.controller.stage(guestEdit);
+	signupTab.controller.releaseLease();
+
+	const reloadedTab = harness({ user, storage: signupStorage });
+	assert.equal(reloadedTab.controller.restore(user), true);
+	assert.equal(reloadedTab.controller.canEdit(), true);
+	assert.deepEqual(reloadedTab.controller.snapshot()?.base, createNewUserState());
 });
 
 function createReloadRng(seed: number): () => number {
