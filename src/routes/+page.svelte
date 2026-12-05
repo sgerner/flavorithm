@@ -138,10 +138,12 @@
 		completeMeal,
 		completeRecipe,
 		countRemainingShoppingItems,
+		createShoppingAttributionIndex,
 		deleteMeal,
 		restoreDeletedMeal,
 		deleteRecipe,
 		deleteShoppingItem,
+		deriveShoppingItemAttribution,
 		expiryStatus,
 		filterPantryItems,
 		filterShoppingItems,
@@ -151,6 +153,7 @@
 		groupPantryByCategory,
 		hasSampleData,
 		listPantryCategories,
+		listShoppingSourceScopes,
 		MAX_SHOPPING_RANGE_DAYS,
 		movePurchasesToPantry,
 		normalizePantryDraft,
@@ -158,9 +161,11 @@
 		normalizeShoppingItem,
 		recipeForEdit,
 		recipeNeedsNutritionRefresh,
+		reconcileShoppingList,
 		refreshMealPlanScopes,
 		resolvePantryRestockBaseline,
 		resolveShoppingFilter,
+		resolveShoppingSourceFilter,
 		restockDepletedPantryItems,
 		restoreShoppingItem,
 		revertShoppingItem,
@@ -177,6 +182,7 @@
 		type PantryDraft,
 		type PantrySort,
 		type PantryStockFilter,
+		type ShoppingDishLink,
 		type ShoppingFilter,
 		type ShoppingItemDraft,
 		type ShoppingItemSnapshot
@@ -848,6 +854,7 @@
 		pantryDraft = null;
 		clearEditingShoppingState();
 		shoppingFilter = 'all';
+		shoppingSourceFilter = 'all';
 		hideConflictingRecipes = false;
 		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
 		pendingSyncEchoJson = null;
@@ -1318,9 +1325,12 @@
 			: undefined
 	);
 	let shoppingFilter = $state<ShoppingFilter>('all');
+	let shoppingSourceFilter = $state('all');
 	$effect(() => {
 		const next = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 		if (shoppingFilter !== next) shoppingFilter = next;
+		const nextSource = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
+		if (shoppingSourceFilter !== nextSource) shoppingSourceFilter = nextSource;
 	});
 	let shoppingText = $state('');
 	let editingShoppingId = $state('');
@@ -1987,14 +1997,24 @@
 	}
 	let remainingShoppingCount = $derived(countRemainingShoppingItems(kitchen.shopping));
 	let checkedCount = $derived(kitchen.shopping.length - remainingShoppingCount);
-	let visibleShopping = $derived(filterShoppingItems(kitchen.shopping, shoppingFilter));
+	let scopedShoppingItems = $derived(
+		filterShoppingItems(kitchen.shopping, 'all', shoppingSourceFilter)
+	);
+	let scopedRemainingCount = $derived(countRemainingShoppingItems(scopedShoppingItems));
+	let scopedCheckedCount = $derived(scopedShoppingItems.length - scopedRemainingCount);
+	let visibleShopping = $derived(
+		filterShoppingItems(kitchen.shopping, shoppingFilter, shoppingSourceFilter)
+	);
 	function announceShoppingFilter() {
+		const sourceLabel =
+			shoppingSourceFilter !== 'all' ? activeShoppingScopeOption?.shortLabel : undefined;
 		announce(
 			formatShoppingStatus(
 				visibleShopping.length,
 				kitchen.shopping.length,
-				checkedCount,
-				shoppingFilter
+				shoppingSourceFilter !== 'all' ? scopedCheckedCount : checkedCount,
+				shoppingFilter,
+				sourceLabel
 			)
 		);
 	}
@@ -2023,6 +2043,37 @@
 		).length;
 	});
 	let recipesById = $derived(new Map(kitchen.recipes.map((recipe) => [recipe.id, recipe])));
+	let shoppingSourceOptions = $derived(listShoppingSourceScopes(kitchen.shopping, recipesById));
+	let activeShoppingScopeOption = $derived(
+		shoppingSourceOptions.find((option) => option.key === shoppingSourceFilter) ??
+			shoppingSourceOptions[0]
+	);
+	let shoppingAttributionIndex = $derived(
+		createShoppingAttributionIndex(kitchen.shopping, recipesById, kitchen.meals)
+	);
+	let visibleShoppingRows = $derived.by(() => {
+		const nextDishLabel = createLabelDisambiguator();
+		return visibleShopping.map((item) => {
+			const attribution = deriveShoppingItemAttribution(
+				item,
+				recipesById,
+				kitchen.meals,
+				shoppingAttributionIndex
+			);
+			const isEditing = editingShoppingId === item.id && editingShoppingDraft?.id === item.id;
+			const dishes = isEditing
+				? []
+				: attribution.dishes.map((dish) => ({
+						...dish,
+						ariaLabel: nextDishLabel(prefixSafeLabel(dish.title, undefined, `for ${item.name}`))
+					}));
+			return {
+				item,
+				attribution,
+				dishes
+			};
+		});
+	});
 	let selected = $derived(selectedId ? (recipesById.get(selectedId) ?? null) : null);
 	let recipeToDelete = $derived(
 		recipeToDeleteId ? (recipesById.get(recipeToDeleteId) ?? null) : null
@@ -2255,6 +2306,7 @@
 		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
 			clearEditingShoppingState();
 		shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
+		shoppingSourceFilter = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
 	}
 	async function startEditingShoppingItem(item: AppState['shopping'][number]) {
 		if (editingShoppingId && editingShoppingId !== item.id) {
@@ -2813,6 +2865,7 @@
 			saveLastAccount(snapshotUser);
 		} else replaceKitchen(sanitized);
 		shoppingFilter = resolveShoppingFilter(sanitized.shopping, shoppingFilter);
+		shoppingSourceFilter = resolveShoppingSourceFilter(sanitized.shopping, shoppingSourceFilter);
 	}
 	async function retrySync(prefer?: 'local' | 'remote', expectedEtag?: string | null) {
 		if (!online || !user || !kitchenSync) return;
@@ -2923,6 +2976,7 @@
 				pantryDraft = null;
 				resetPantryFilters();
 				shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
+				shoppingSourceFilter = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
 			},
 			onUndoRestore: (restored) => {
 				pantryDraft = null;
@@ -5292,10 +5346,59 @@
 			`${recipe.title} deleted, along with ${impactedMealCount} planned meal${impactedMealCount === 1 ? '' : 's'}.`
 		);
 	}
+	function selectShoppingSourceFilter(nextSource: string) {
+		const resolved = resolveShoppingSourceFilter(kitchen.shopping, nextSource);
+		if (editingShoppingId) {
+			const stillVisible = filterShoppingItems(kitchen.shopping, shoppingFilter, resolved).some(
+				(entry) => entry.id === editingShoppingId
+			);
+			if (!stillVisible) {
+				const active = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
+				if (active) applyShoppingEdit(active);
+				clearEditingShoppingState();
+			}
+		}
+		shoppingSourceFilter = resolved;
+		announceShoppingFilter();
+	}
 	function shoppingSourceLabel(sourceKey?: string) {
-		if (sourceKey?.startsWith('recipe:')) return 'Recipe';
-		if (sourceKey?.startsWith('week:') || sourceKey?.startsWith('range:')) return 'Meal plan';
+		if (!sourceKey) return 'Added by you';
+		if (sourceKey.startsWith('week:') || sourceKey.startsWith('range:')) return 'Meal plan';
+		if (sourceKey.startsWith('recipe:')) return 'Recipe';
 		return 'Added by you';
+	}
+	function clearActiveShoppingScope() {
+		commitInlineEdits();
+		const activeScope = activeShoppingScopeOption;
+		if (!activeScope?.clearable) return;
+		const clearedScopeKey = activeScope.key;
+		const clearedLabel = activeScope.shortLabel || shoppingSourceLabel(clearedScopeKey);
+		const removedCount = kitchen.shopping.filter(
+			(item) => item.sourceKey === clearedScopeKey && !item.checked
+		).length;
+		if (!removedCount) return;
+		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
+		kitchen.shopping = reconcileShoppingList(kitchen.shopping, [], clearedScopeKey);
+		pruneEditingShoppingState();
+		const appliedShopping = JSON.stringify(kitchen.shopping);
+		notify(
+			`Cleared ${removedCount} ${removedCount === 1 ? 'item' : 'items'} from ${clearedLabel}.`,
+			() => {
+				if (JSON.stringify(kitchen.shopping) === appliedShopping) {
+					commitInlineEdits();
+					kitchen.shopping = JSON.parse(JSON.stringify(previousShopping)) as AppState['shopping'];
+					shoppingSourceFilter = resolveShoppingSourceFilter(kitchen.shopping, clearedScopeKey);
+					pruneEditingShoppingState();
+				} else {
+					notify('Your shopping list changed again. Review the current items before editing.');
+				}
+			}
+		);
+	}
+	function openShoppingAttributionRecipe(dish: ShoppingDishLink) {
+		commitInlineEdits();
+		if (!recipesById.has(dish.id)) return;
+		openRecipeDetail(dish.id, dish.servings);
 	}
 	function commitInlineEdits() {
 		if (pantryDraft) void savePantryEdit(false);
@@ -8624,25 +8727,54 @@
 									style={`width:${kitchen.shopping.length ? (checkedCount / kitchen.shopping.length) * 100 : 0}%`}
 								></span>
 							</div>
-							<div class="shopping-filters" role="group" aria-label="Filter shopping list">
-								{#each [{ id: 'all' as const, label: 'Show all', count: kitchen.shopping.length }, { id: 'unpurchased' as const, label: 'Hide purchased', count: remainingShoppingCount }] as option}<button
-										type="button"
-										class:active={shoppingFilter === option.id}
-										aria-pressed={shoppingFilter === option.id}
-										onclick={() => {
-											if (option.id === 'unpurchased' && editingShoppingId) {
-												const active = kitchen.shopping.find(
-													(entry) => entry.id === editingShoppingId
-												);
-												if (active?.checked) {
-													applyShoppingEdit(active);
-													clearEditingShoppingState();
+							<div class="shopping-filter-bar">
+								<div class="shopping-filters" role="group" aria-label="Filter shopping list">
+									{#each [{ id: 'all' as const, label: 'Show all', count: scopedShoppingItems.length }, { id: 'unpurchased' as const, label: 'Hide purchased', count: scopedRemainingCount }] as option}<button
+											type="button"
+											class:active={shoppingFilter === option.id}
+											aria-pressed={shoppingFilter === option.id}
+											onclick={() => {
+												if (option.id === 'unpurchased' && editingShoppingId) {
+													const active = kitchen.shopping.find(
+														(entry) => entry.id === editingShoppingId
+													);
+													if (active?.checked) {
+														applyShoppingEdit(active);
+														clearEditingShoppingState();
+													}
 												}
-											}
-											shoppingFilter = option.id;
-											announceShoppingFilter();
-										}}>{option.label}<span class="filter-count">{option.count}</span></button
-									>{/each}
+												shoppingFilter = option.id;
+												announceShoppingFilter();
+											}}>{option.label}<span class="filter-count">{option.count}</span></button
+										>{/each}
+								</div>
+								<div class="shopping-scope-controls">
+									<select
+										id="shopping-source-select"
+										class="shopping-source-select"
+										aria-label="Filter shopping list by source"
+										value={shoppingSourceFilter}
+										onchange={(event) => selectShoppingSourceFilter(event.currentTarget.value)}
+									>
+										{#each shoppingSourceOptions as option (option.key)}<option value={option.key}
+												>{option.optionLabel}</option
+											>{/each}
+									</select>
+									{#if activeShoppingScopeOption?.clearable}<button
+											type="button"
+											class="text-button shopping-clear-scope"
+											disabled={!activeShoppingScopeOption.uncheckedCount}
+											aria-label={prefixSafeLabel(
+												'Clear scope',
+												activeShoppingScopeOption.shortLabel
+											)}
+											use:focusHandoff={{
+												target: '#shopping-source-select, .shopping-filters button.active',
+												fallback: '.inline-add input'
+											}}
+											onclick={clearActiveShoppingScope}>Clear scope</button
+										>{/if}
+								</div>
 							</div>
 						{/if}
 						{#if voiceTarget === 'shopping' && !modal && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
@@ -8671,7 +8803,8 @@
 								onclick={dictateShopping}><Mic size={18} /></button
 							><button type="submit" class="text-button">Add</button>
 						</form>
-						{#each visibleShopping as item (item.id)}<div
+						{#each visibleShoppingRows as row (row.item.id)}{@const item = row.item}
+							<div
 								class:checked={item.checked}
 								class="shopping-row"
 								animate:flip={{ duration: motionDuration(200) }}
@@ -8721,7 +8854,7 @@
 												onblur={() => {
 													if (editingShoppingId === item.id) applyShoppingEdit(item);
 												}}
-											/><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
+											/><small class="shopping-source">{row.attribution.label}</small>
 										</div>
 										<span class="shopping-quantity"
 											><input
@@ -8759,7 +8892,21 @@
 											tabindex="-1"
 											class="shopping-name"
 											onclick={() => setShoppingItemChecked(item)}>{item.name}</button
-										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
+										><small class="shopping-source"
+											>{#if row.attribution.kind === 'recipe' && row.dishes.length > 0}Recipe · <button
+													type="button"
+													class="shopping-dish-link"
+													aria-label={row.dishes[0].ariaLabel}
+													onclick={() => openShoppingAttributionRecipe(row.dishes[0])}
+													>{row.dishes[0].title}</button
+												>{:else if row.attribution.kind === 'meal-plan' && row.dishes.length > 0}{row
+													.attribution.dateLabel} · From {#each row.dishes as dish, idx (dish.id)}{#if idx > 0}{', '}{/if}<button
+														type="button"
+														class="shopping-dish-link"
+														aria-label={dish.ariaLabel}
+														onclick={() => openShoppingAttributionRecipe(dish)}>{dish.title}</button
+													>{/each}{:else}{row.attribution.label}{/if}</small
+										>
 									</div>
 									<span class="shopping-quantity"
 										>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}<button
@@ -8795,8 +8942,14 @@
 								>
 							</div>{:else if !visibleShopping.length}<div class="shopping-complete">
 								<p>
-									<Check size={16} />All {checkedCount}
-									{checkedCount === 1 ? 'item' : 'items'} purchased.
+									<Check size={16} />All {shoppingSourceFilter !== 'all'
+										? scopedCheckedCount
+										: checkedCount}
+									{(shoppingSourceFilter !== 'all' ? scopedCheckedCount : checkedCount) === 1
+										? 'item'
+										: 'items'} purchased{shoppingSourceFilter !== 'all' && activeShoppingScopeOption
+										? ` in ${activeShoppingScopeOption.shortLabel}`
+										: ''}.
 								</p>
 								<button
 									class="text-button"
@@ -10823,10 +10976,83 @@
 		font-size: 16px;
 		font-weight: 500;
 	}
+	.shopping-layout > div {
+		min-width: 0;
+	}
+	.shopping-filter-bar {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 8px;
+		margin: 0 0 6px;
+		min-width: 0;
+	}
+	.shopping-filter-bar .shopping-filters {
+		margin: 0;
+	}
+	.shopping-scope-controls {
+		display: flex;
+		align-items: center;
+		flex: 1 1 180px;
+		gap: 8px;
+		min-width: 0;
+		max-width: 100%;
+	}
+	.shopping-source-select {
+		flex: 0 1 210px;
+		width: auto;
+		min-height: 44px;
+		min-width: 130px;
+		max-width: 100%;
+		padding: 8px 28px 8px 10px;
+		border: 1px solid var(--control-border);
+		background: var(--surface);
+		color: var(--ink);
+		font-size: 13px;
+		text-overflow: ellipsis;
+	}
+	.shopping-clear-scope {
+		margin-left: auto;
+		min-height: 44px;
+		min-width: 44px;
+		padding: 8px 4px;
+		font-size: 13px;
+		color: var(--muted);
+		white-space: nowrap;
+	}
+	.shopping-clear-scope:hover:not(:disabled),
+	.shopping-clear-scope:focus-visible {
+		color: var(--ink);
+		text-decoration: underline;
+		text-underline-offset: 2px;
+	}
+	.shopping-clear-scope:disabled {
+		opacity: 0.55;
+		cursor: not-allowed;
+	}
 	.shopping-source {
 		padding-left: 5px;
 		color: var(--muted);
 		font-size: 12px;
+		line-height: 1.5;
+		overflow-wrap: anywhere;
+	}
+	.shopping-dish-link {
+		display: inline;
+		padding: 1px 0;
+		border: 0;
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		text-decoration: underline;
+		text-underline-offset: 2px;
+		cursor: pointer;
+		overflow-wrap: anywhere;
+	}
+	.shopping-dish-link:hover,
+	.shopping-dish-link:focus-visible {
+		color: var(--ink);
 	}
 	.shopping-row .shopping-quantity {
 		margin-left: auto;
@@ -11078,6 +11304,26 @@
 			padding: 8px;
 			font-size: 16px;
 		}
+		.shopping-filter-bar {
+			flex-direction: column;
+			align-items: stretch;
+			gap: 8px;
+			margin: 0 0 4px;
+		}
+		.shopping-filter-bar .shopping-filters {
+			width: 100%;
+		}
+		.shopping-scope-controls {
+			width: 100%;
+		}
+		.shopping-source-select {
+			flex: 1 1 0;
+			width: 0;
+			min-width: 0;
+			max-width: 100%;
+			min-height: 44px;
+			font-size: 16px;
+		}
 		.shopping-row {
 			flex-wrap: wrap;
 			align-items: center;
@@ -11126,11 +11372,23 @@
 			min-height: 44px;
 		}
 		.pantry-sort-select,
+		.shopping-source-select,
 		.pantry-name-input,
 		.pantry-field input {
 			min-height: 44px;
 			padding: 8px;
 			font-size: 16px;
+		}
+		.shopping-clear-scope {
+			min-width: 44px;
+			min-height: 44px;
+		}
+		.shopping-dish-link {
+			display: inline-flex;
+			align-items: center;
+			min-width: 44px;
+			min-height: 44px;
+			padding: 6px 2px;
 		}
 		.calendar-meal-actions .text-button {
 			min-width: 44px;
