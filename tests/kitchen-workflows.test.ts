@@ -4222,6 +4222,9 @@ test('pure shopping helpers compute remaining counts, filter rows, format export
 type ShoppingHarnessApi = {
 	kitchen: AppState;
 	page: string;
+	modal: string;
+	scanBusy: boolean;
+	pantryInput: string;
 	user: User | null;
 	shoppingFilter: ShoppingFilter;
 	shoppingText: string;
@@ -4229,9 +4232,13 @@ type ShoppingHarnessApi = {
 	readonly checkedCount: number;
 	readonly remainingShoppingCount: number;
 	readonly visibleShopping: ShoppingItem[];
+	readonly toast: string;
+	readonly toastUndo: (() => void) | null;
+	addIngredients: (event?: SubmitEvent) => Promise<void>;
 	addShoppingQuickItem: () => void;
 	exportList: () => Promise<void>;
 	movePurchasedToPantry: () => void;
+	restockPantryItems: (selectedIds?: string[]) => void;
 	removeShoppingItem: (item: ShoppingItem) => void;
 	freshKitchen: () => void;
 	clearHouseholdViewState: () => void;
@@ -4262,6 +4269,12 @@ function createShoppingPageHarness() {
 		set kitchen(value: AppState) { kitchen = value; },
 		get page() { return page; },
 		set page(value: string) { page = value; },
+		get modal() { return modal; },
+		set modal(value: string) { modal = value; },
+		get scanBusy() { return scanBusy; },
+		set scanBusy(value: boolean) { scanBusy = value; },
+		get pantryInput() { return pantryInput; },
+		set pantryInput(value: string) { pantryInput = value; },
 		get user() { return user; },
 		set user(value: User | null) { user = value; },
 		get shoppingFilter() { return shoppingFilter; },
@@ -4273,9 +4286,13 @@ function createShoppingPageHarness() {
 		get checkedCount() { return checkedCount; },
 		get remainingShoppingCount() { return remainingShoppingCount; },
 		get visibleShopping() { return visibleShopping; },
+		get toast() { return statusStore.state.toast?.message ?? ''; },
+		get toastUndo() { return statusStore.state.toast?.undo ?? null; },
+		addIngredients,
 		addShoppingQuickItem,
 		exportList,
 		movePurchasedToPantry,
+		restockPantryItems,
 		removeShoppingItem,
 		freshKitchen,
 		clearHouseholdViewState,
@@ -4326,7 +4343,7 @@ function createShoppingPageHarness() {
 			focusHandoff: () => ({})
 		},
 		'#lib/form-validation.ts': formValidationMod,
-		'#lib/components/FormField.svelte': { default: noopComponent },
+		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
 			dialogMotion: () => ({}),
@@ -4626,6 +4643,10 @@ test('+page.svelte shopping view renders remaining counts, gates 100% completion
 	assert.match(completedHidden.html, /Hide purchased<span class="filter-count">0<\/span>/);
 	assert.match(completedHidden.html, /<button[^>]*disabled[^>]*>[\s\S]*?Share list<\/button>/);
 	assert.match(completedHidden.html, /class="shopping-complete"/);
+	assert.match(
+		completedHidden.html,
+		/<div class="shopping-complete">[\s\S]*?<button class="text-button">Put purchased items in my pantry/
+	);
 	assert.doesNotMatch(completedHidden.html, /class="text-button shopping-transfer"/);
 
 	// 3. 100% completion under Show all: Share list remains enabled and .shopping-transfer stays mounted
@@ -4655,6 +4676,24 @@ test('+page.svelte shopping view renders remaining counts, gates 100% completion
 		/<div class="empty-state">[\s\S]*?<h2>Your shopping list is empty<\/h2>/
 	);
 	assert.doesNotMatch(empty.html, /<h3>Your shopping list is empty<\/h3>/);
+
+	// 5. Shared scanStatusBanner renders one .scan-status banner in Discover, Pantry, Shopping, and modal === 'pantry'
+	for (const view of ['discover', 'pantry', 'shopping'] as const) {
+		const viewScan = renderShoppingHtml((api) => {
+			api.page = view;
+			api.modal = '';
+			api.scanBusy = true;
+		});
+		assert.equal((viewScan.html.match(/class="scan-status\b[^"]*"/g) ?? []).length, 1);
+		assert.match(viewScan.html, /Scanning photo for ingredients…/);
+	}
+	const modalScan = renderShoppingHtml((api) => {
+		api.page = 'pantry';
+		api.modal = 'pantry';
+		api.scanBusy = true;
+	});
+	assert.equal((modalScan.html.match(/class="scan-status\b[^"]*"/g) ?? []).length, 1);
+	assert.match(modalScan.html, /Scanning photo for ingredients…/);
 });
 
 test('+page.svelte exportList serializes visibleShopping, gates empty views, and resets shoppingFilter when emptied', async () => {
@@ -4772,8 +4811,70 @@ test('+page.svelte exportList serializes visibleShopping, gates empty views, and
 		api.shoppingFilter = 'unpurchased';
 		api.clearHouseholdViewState();
 		assert.equal(api.shoppingFilter, 'all');
+
+		// restockPantryItems undo restores pantry/shopping snapshots and prunes shoppingFilter, while stale undo preserves all 3 warnings
+		const readToast = () => api.toast;
+		const readToastUndo = () => api.toastUndo;
+		const readShoppingFilter = () => api.shoppingFilter;
+
+		api.kitchen = state({
+			pantry: [
+				{
+					id: 'dep-oats',
+					name: 'Rolled oats',
+					quantity: 0,
+					restockQuantity: 3,
+					unit: 'cups',
+					category: 'Grains'
+				}
+			],
+			shopping: []
+		});
+		api.restockPantryItems();
+		assert.equal(readToast(), '1 depleted item added to your shopping list.');
+		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(api.kitchen.shopping.length, 1);
+		api.shoppingFilter = 'unpurchased';
+		const undoRestock = readToastUndo();
+		assert.ok(undoRestock);
+		undoRestock();
+		assert.equal(api.kitchen.pantry.length, 1);
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.equal(readShoppingFilter(), 'all');
+
+		api.restockPantryItems(['dep-oats']);
+		const staleRestockUndo = readToastUndo();
+		assert.ok(staleRestockUndo);
+		api.kitchen.shopping[0] = { ...api.kitchen.shopping[0]!, checked: true };
+		staleRestockUndo();
+		assert.equal(
+			readToast(),
+			'Your kitchen changed again. Review the current items before editing.'
+		);
+
+		api.movePurchasedToPantry();
+		const staleMoveUndo = readToastUndo();
+		assert.ok(staleMoveUndo);
+		api.kitchen.pantry[0] = { ...api.kitchen.pantry[0]!, quantity: 6 };
+		staleMoveUndo();
+		assert.equal(
+			readToast(),
+			'Your kitchen changed again. Review the current values before editing.'
+		);
+
+		api.pantryInput = '1 bunch cilantro';
+		await api.addIngredients();
+		const staleAddUndo = readToastUndo();
+		assert.ok(staleAddUndo);
+		api.kitchen.pantry[0] = { ...api.kitchen.pantry[0]!, quantity: 9 };
+		staleAddUndo();
+		assert.equal(
+			readToast(),
+			'Your pantry changed again. Review the current quantities before editing.'
+		);
 	} finally {
 		harness.dispose();
+		statusMod.resetStatus();
 	}
 });
 
