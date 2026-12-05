@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { COVER_PATH, prepareCover } from '#lib/cover-upload.ts';
+	import { identityHeaders, type TabIdentity } from '#lib/identity-headers.ts';
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { tick, untrack } from 'svelte';
 	import { busyAction, focusHandoff, type FocusTrapOptions } from '#lib/focus.ts';
@@ -36,6 +37,7 @@
 		recipe,
 		mode = 'edit',
 		canUploadCover = false,
+		identity = null,
 		returnFocus,
 		fallbackFocus,
 		cancel,
@@ -44,6 +46,7 @@
 		recipe: Recipe;
 		mode?: 'create' | 'edit';
 		canUploadCover?: boolean;
+		identity?: TabIdentity | null;
 		returnFocus?: FocusTrapOptions['returnFocus'];
 		fallbackFocus?: FocusTrapOptions['fallbackFocus'];
 		cancel: () => void;
@@ -342,7 +345,7 @@
 			const body = await prepareCover(file);
 			const response = await fetch('/api/recipe-covers', {
 				method: 'POST',
-				headers: { 'Content-Type': 'image/jpeg' },
+				headers: { 'Content-Type': 'image/jpeg', ...identityHeaders(identity) },
 				body
 			});
 			const result = await response.json();

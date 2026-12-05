@@ -1,6 +1,12 @@
 import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { createNewUserState } from '#lib/data.ts';
 import {
+	IDENTITY_MISMATCH_CODE,
+	identityHeaders,
+	isIdentityMismatch,
+	type TabIdentity
+} from '#lib/identity-headers.ts';
+import {
 	mergeKitchenStates,
 	mergePendingKitchenJournal,
 	readPendingJournal,
@@ -55,6 +61,7 @@ export type KitchenExportOptions = {
 	storage?: StorageReader | null;
 	fetcher?: typeof fetch;
 	fetchAccountExport?: (signal?: AbortSignal) => Promise<ServerExportPayload | null>;
+	onIdentityMismatch?: () => void;
 	timeoutMs?: number;
 	maxAttempts?: number;
 	now?: Date;
@@ -390,11 +397,14 @@ function classifyExportError(error: unknown): KitchenExportFallbackReason {
 	if (typeof Response !== 'undefined' && error instanceof Response) {
 		if (error.status === 401 || error.status === 403) return 'session-expired';
 		if (error.status === 408) return 'timeout';
+		if (error.status === 409) return 'invalid-server-state';
 	}
 	const status =
 		error && typeof error === 'object' && typeof (error as { status?: unknown }).status === 'number'
 			? (error as { status: number }).status
 			: undefined;
+	const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+	if (status === 409 || code === IDENTITY_MISMATCH_CODE) return 'invalid-server-state';
 	if (status === 401 || status === 403) return 'session-expired';
 	if (status === 408 || isTimeoutError(error)) return 'timeout';
 	if (error instanceof Error) {
@@ -432,6 +442,8 @@ function createExportTimeout(timeoutMs: number): { signal: AbortSignal; clear: (
 export async function fetchAccountExportPayload(
 	fetcher: typeof fetch,
 	options?: {
+		user?: TabIdentity | null;
+		onIdentityMismatch?: () => void;
 		timeoutMs?: number;
 		maxAttempts?: number;
 	}
@@ -454,7 +466,7 @@ export async function fetchAccountExportPayload(
 			let response: Response;
 			try {
 				response = await fetcher('/api/export', {
-					headers: { Accept: 'application/json' },
+					headers: { Accept: 'application/json', ...identityHeaders(options?.user) },
 					redirect: 'manual',
 					signal
 				});
@@ -479,6 +491,23 @@ export async function fetchAccountExportPayload(
 					'session-expired',
 					`Authentication required (${response.status || 401})`,
 					response.status || 401
+				);
+			}
+
+			if (response.status === 409) {
+				const body = (await response.json().catch(() => null)) as {
+					error?: unknown;
+					code?: unknown;
+				} | null;
+				if (isIdentityMismatch(response.status, body?.code) || response.status === 409) {
+					options?.onIdentityMismatch?.();
+				}
+				throw new KitchenExportError(
+					'invalid-server-state',
+					typeof body?.error === 'string' && body.error.trim()
+						? body.error
+						: 'Server export identity mismatch',
+					409
 				);
 			}
 
@@ -560,6 +589,8 @@ export async function exportKitchenArchive(
 		(options.fetcher
 			? () =>
 					fetchAccountExportPayload(options.fetcher!, {
+						user: clientUser,
+						onIdentityMismatch: options.onIdentityMismatch,
 						timeoutMs: options.timeoutMs,
 						maxAttempts: options.maxAttempts
 					})
@@ -602,7 +633,23 @@ export async function exportKitchenArchive(
 						? new KitchenExportError('timeout', 'Account export request timed out')
 						: error;
 					const reason = classifyExportError(lastAttemptError);
-					if (reason === 'session-expired' || attempt >= attempts) {
+					if (
+						lastAttemptError &&
+						typeof lastAttemptError === 'object' &&
+						isIdentityMismatch(
+							typeof (lastAttemptError as { status?: unknown }).status === 'number'
+								? (lastAttemptError as { status: number }).status
+								: 409,
+							(lastAttemptError as { code?: unknown }).code
+						)
+					) {
+						options.onIdentityMismatch?.();
+					}
+					if (
+						reason === 'session-expired' ||
+						reason === 'invalid-server-state' ||
+						attempt >= attempts
+					) {
 						throw lastAttemptError;
 					}
 				} finally {

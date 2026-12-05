@@ -5,6 +5,7 @@
 	import SearchPicker from './SearchPicker.svelte';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import { describeBy } from '#lib/form-validation.ts';
+	import { identityHeaders, isIdentityMismatch, type TabIdentity } from '#lib/identity-headers.ts';
 	import { revealMotion } from '#lib/motion.ts';
 	import type { Preferences } from '#lib/types.ts';
 	import {
@@ -38,7 +39,9 @@
 		ondisconnect,
 		onrefresh,
 		onsignin,
-		onoverride
+		onoverride,
+		identity = null,
+		onidentitymismatch
 	}: {
 		preferences: Preferences;
 		apiKey: string;
@@ -69,6 +72,8 @@
 		onrefresh: () => void;
 		onsignin: () => void;
 		onoverride?: (enabled: boolean) => void;
+		identity?: TabIdentity | null;
+		onidentitymismatch?: () => void;
 	} = $props();
 	let hostError = $state('');
 	let hostBusy = $state(false);
@@ -83,13 +88,17 @@
 		try {
 			const response = await fetch('/api/connections/chatgpt', {
 				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', ...identityHeaders(identity) },
 				body: JSON.stringify({
 					action: 'host',
 					...(enabled ? { accountId: activeAccount?.id, model: preferences.model } : {})
 				})
 			});
-			if (!response.ok) throw new Error((await response.json()).error);
+			if (!response.ok) {
+				const data = await response.json();
+				if (isIdentityMismatch(response.status, data?.code)) onidentitymismatch?.();
+				throw new Error(data.error);
+			}
 			onrefresh();
 		} catch (error) {
 			hostError = (error as Error).message;

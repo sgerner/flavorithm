@@ -6,6 +6,11 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { formatRetryWait, HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { createNewUserState } from '#lib/data.ts';
+import {
+	IDENTITY_MISMATCH_CODE,
+	IDENTITY_MISMATCH_MESSAGE,
+	hasIdentityPreconditionMismatch
+} from '#lib/identity-headers.ts';
 import { appStateSchema, validateKitchenState } from '#lib/state-schema.ts';
 import type { AppState, Preferences, User } from '#lib/types.ts';
 
@@ -295,9 +300,28 @@ function getCurrentUser(userId: string): DbUserRow | undefined {
 function assertCurrentHousehold(user: User): DbUserRow {
 	const current = getCurrentUser(user.id);
 	if (!current) throw new ApiError(401, 'Authentication required');
-	if (current.household_id !== user.householdId)
-		throw new ApiError(409, 'Your household changed. Reload the latest kitchen and try again.');
+	if (current.household_id !== user.householdId) {
+		throw new ApiError(
+			409,
+			'Your household changed. Reload the latest kitchen and try again.',
+			IDENTITY_MISMATCH_CODE
+		);
+	}
 	return current;
+}
+
+export function assertIdentityPreconditions(
+	user: Pick<User, 'id'> & { householdId?: string },
+	input?: {
+		request?: Request;
+		url?: URL;
+		body?: unknown;
+		checkHousehold?: boolean;
+	}
+): void {
+	if (hasIdentityPreconditionMismatch(user, input)) {
+		throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
+	}
 }
 
 type SessionAuthSource = 'local' | 'oidc' | 'proxy';

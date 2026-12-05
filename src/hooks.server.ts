@@ -1,4 +1,9 @@
 import type { Handle } from '@sveltejs/kit/hooks';
+import {
+	IDENTITY_MISMATCH_CODE,
+	IDENTITY_MISMATCH_MESSAGE,
+	hasIdentityPreconditionMismatch
+} from '#lib/identity-headers.ts';
 import { getUserFromSession } from '#lib/server/db.ts';
 import {
 	SESSION_COOKIE,
@@ -32,6 +37,13 @@ function isHostedChatGPTCallbackRequest(request: Request, pathname: string): boo
 	return pathname === '/api/connections/chatgpt/callback' && request.method === 'GET';
 }
 
+function isCoverDownloadRequest(request: Request, pathname: string): boolean {
+	return (
+		pathname.startsWith('/api/recipe-covers/') &&
+		(request.method === 'GET' || request.method === 'HEAD')
+	);
+}
+
 function isFrameworkAsset(pathname: string): boolean {
 	return (
 		pathname.startsWith('/_app/') ||
@@ -50,6 +62,13 @@ function unauthorizedApiResponse(): Response {
 	return Response.json(
 		{ error: 'Authentication required', code: 'session_expired' },
 		{ status: 401 }
+	);
+}
+
+function identityMismatchApiResponse(): Response {
+	return Response.json(
+		{ error: IDENTITY_MISMATCH_MESSAGE, code: IDENTITY_MISMATCH_CODE },
+		{ status: 409 }
 	);
 }
 
@@ -212,6 +231,17 @@ export const handle: Handle = async ({ event, resolve }) => {
 
 		if (api && !publicRequest && !event.locals.user) {
 			response = unauthorizedApiResponse();
+		} else if (
+			api &&
+			event.locals.user &&
+			!publicRequest &&
+			!isCoverDownloadRequest(event.request, path) &&
+			hasIdentityPreconditionMismatch(event.locals.user, {
+				request: event.request,
+				url: event.url
+			})
+		) {
+			response = identityMismatchApiResponse();
 		} else if (
 			!event.locals.user &&
 			!publicRequest &&

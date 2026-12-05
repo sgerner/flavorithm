@@ -25,6 +25,7 @@ const {
 	sanitizeKitchenState
 } = await import('../src/lib/kitchen-export.ts');
 const backend = await import('../src/lib/server/db.ts');
+const { handle } = await import('../src/hooks.server.ts');
 const exportRoute = await import('../src/routes/api/export/+server.ts');
 
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
@@ -859,6 +860,93 @@ test('exportKitchenArchive and SyncStatus preserve quarantined journal entries i
 		error: 'A saved offline journal entry could not be read safely and was quarantined.'
 	});
 	assert.match(quarantinedUnloadedHtml, /Back up my changes/);
+});
+
+test('exportKitchenArchive attaches identity headers, does not retry 409 mismatches, leaks zero foreign allergies on the wire, and falls back to offline export', async () => {
+	process.env.FLAVORITHM_AUTH_MODE = 'local';
+	const accountA = await backend.registerUser(
+		'Export Tab A',
+		'export-tab-a@example.test',
+		'very secure export tab a'
+	);
+	const accountB = await backend.registerUser(
+		'Export Tab B',
+		'export-tab-b@example.test',
+		'very secure export tab b'
+	);
+
+	const stateB = backend.getState(accountB.user)!;
+	stateB.preferences.allergies = 'Cashews, sesame, crustaceans';
+	stateB.pantry = [
+		{ id: 'secret-item', name: 'Private Saffron', quantity: 2, unit: 'jar', category: 'Spices' }
+	];
+	backend.saveState(accountB.user, stateB, {
+		ifMatch: backend.getStateEtag(accountB.user),
+		ifNoneMatch: null
+	});
+
+	const localStateA = createNewUserState();
+	localStateA.preferences.allergies = 'None';
+	localStateA.pantry = [
+		{ id: 'tahini', name: 'Tahini', quantity: 1, unit: 'jar', category: 'Pantry' }
+	];
+
+	let exportAttempts = 0;
+	let mismatchNotified = 0;
+	const wireBodies: string[] = [];
+	const observedHeaders: Array<{ userId: string | null; householdId: string | null }> = [];
+
+	const hookedFetcher: typeof fetch = async (input, init) => {
+		exportAttempts += 1;
+		const url = new URL(String(input), 'https://flavorithm.example');
+		const req = new Request(url, init);
+		observedHeaders.push({
+			userId: req.headers.get('X-Flavorithm-User-Id'),
+			householdId: req.headers.get('X-Flavorithm-Household-Id')
+		});
+		const response = await handle({
+			event: {
+				request: req,
+				url,
+				cookies: {
+					get: (name: string) => (name === 'flavorithm_session' ? accountB.token : undefined)
+				},
+				locals: { user: null, authMode: 'invalid' }
+			},
+			resolve: async (resolvedEvent: Record<string, unknown>) =>
+				exportRoute.GET(resolvedEvent as never)
+		} as never);
+		const cloneText = await response.clone().text();
+		wireBodies.push(cloneText);
+		return response;
+	};
+
+	const result = await exportKitchenArchive({
+		user: accountA.user,
+		state: localStateA,
+		online: true,
+		maxAttempts: 2,
+		fetcher: hookedFetcher,
+		onIdentityMismatch: () => {
+			mismatchNotified += 1;
+		},
+		now: fixedNow
+	});
+
+	assert.equal(exportAttempts, 1);
+	assert.equal(mismatchNotified, 1);
+	assert.deepEqual(observedHeaders, [
+		{ userId: accountA.user.id, householdId: accountA.user.householdId }
+	]);
+	assert.equal(wireBodies.length, 1);
+	assert.doesNotMatch(
+		wireBodies[0],
+		/Cashews|crustaceans|Private Saffron|export-tab-b@example\.test/i
+	);
+	assert.equal(result.fallbackReason, 'invalid-server-state');
+	assert.equal(result.envelope.source, 'offline');
+	assert.equal(result.envelope.user?.id, accountA.user.id);
+	assert.equal(result.envelope.state.pantry[0]?.name, 'Tahini');
 });
 
 test('SyncStatus preserves full stored precision for scalar and object quantity conflicts even when values round to the same display quantity', () => {
