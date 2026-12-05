@@ -135,11 +135,14 @@
 		affectedMealPlanScopes,
 		backfillSampleData,
 		CANONICAL_PANTRY_CATEGORIES,
+		canReopenMeal,
 		completeMeal,
 		completeRecipe,
 		countRemainingShoppingItems,
 		deleteMeal,
+		reopenMeal,
 		restoreDeletedMeal,
+		restoreReopenedMeal,
 		deleteRecipe,
 		deleteShoppingItem,
 		expiryStatus,
@@ -2008,8 +2011,9 @@
 			return date;
 		});
 	});
-	let visibleWeekStart = $derived(dateKey(week[0]));
-	let visibleWeekEnd = $derived(dateKey(week[6]));
+	let weekDayKeys = $derived(week.map((day) => dateKey(day)));
+	let visibleWeekStart = $derived(weekDayKeys[0]!);
+	let visibleWeekEnd = $derived(weekDayKeys[6]!);
 	let shoppingRangeCheck = $derived(
 		shoppingRangeStart || shoppingRangeEnd
 			? validateShoppingDateRange(shoppingRangeStart, shoppingRangeEnd)
@@ -2074,11 +2078,44 @@
 		completedMeals.filter((meal) => recipesById.has(meal.recipeId))
 	);
 	let visibleCompletedMeals = $derived(renderableCompletedMeals.slice(0, cookedHistoryLimit));
+	let calendarMealLabels = $derived.by(() => {
+		const disambiguateReopen = createLabelDisambiguator();
+		const disambiguateRemoveCooked = createLabelDisambiguator();
+		const map = new Map<
+			string,
+			{
+				reopen?: string;
+				removeCooked: string;
+			}
+		>();
+		for (const dayKey of weekDayKeys) {
+			for (const slot of MEAL_SLOTS) {
+				for (const meal of mealsByDateSlot.get(mealSlotKey(dayKey, slot)) ?? []) {
+					if (!meal.completedAt) continue;
+					const recipe = recipesById.get(meal.recipeId);
+					if (!recipe) continue;
+					const title = normalizeLabelPart(recipe.title) || 'Untitled recipe';
+					const slotDate = `${slot} ${dayKey}`;
+					map.set(meal.id, {
+						reopen: canReopenMeal(meal)
+							? disambiguateReopen(prefixSafeLabel('Reopen', title, slotDate))
+							: undefined,
+						removeCooked: disambiguateRemoveCooked(
+							prefixSafeLabel('Remove cooked meal', title, slotDate)
+						)
+					});
+				}
+			}
+		}
+		return map;
+	});
 	let cookedHistoryLabels = $derived.by(() => {
 		const disambiguateOpen = createLabelDisambiguator();
 		const disambiguateUse = createLabelDisambiguator();
 		const disambiguateClear = createLabelDisambiguator();
 		const disambiguateRating = createLabelDisambiguator();
+		const disambiguateReopen = createLabelDisambiguator();
+		const disambiguateRemove = createLabelDisambiguator();
 		const map = new Map<
 			string,
 			{
@@ -2087,6 +2124,8 @@
 				useLeftover?: string;
 				clearLeftovers?: string;
 				rating: string;
+				reopen?: string;
+				remove: string;
 			}
 		>();
 		for (const meal of visibleCompletedMeals) {
@@ -2107,7 +2146,11 @@
 				clearLeftovers: hasLeftovers
 					? disambiguateClear(prefixSafeLabel('Clear leftovers', title, completedDate))
 					: undefined,
-				rating: disambiguateRating(prefixSafeLabel(ratingPrefix, title, completedDate))
+				rating: disambiguateRating(prefixSafeLabel(ratingPrefix, title, completedDate)),
+				reopen: canReopenMeal(meal)
+					? disambiguateReopen(prefixSafeLabel('Reopen', title, completedDate))
+					: undefined,
+				remove: disambiguateRemove(prefixSafeLabel('Remove', title, completedDate))
 			});
 		}
 		return map;
@@ -2332,7 +2375,7 @@
 	function removePlannedMeal(meal: Meal) {
 		const current = kitchen.meals.find((entry) => entry.id === meal.id);
 		if (!current) return;
-		const removed = structuredClone($state.snapshot(current));
+		const removed = JSON.parse(JSON.stringify(current)) as Meal;
 		kitchen = deleteMeal(kitchen, meal.id);
 		pruneEditingShoppingState();
 		notify(removed.completedAt ? 'Cooked meal removed.' : 'Planned meal removed.', () => {
@@ -2343,6 +2386,40 @@
 			}
 			kitchen = restored;
 			pruneEditingShoppingState();
+		});
+	}
+	function reopenCookedMeal(meal: Meal) {
+		const current = kitchen.meals.find((entry) => entry.id === meal.id);
+		if (!current || !canReopenMeal(current)) return;
+		const previousMeal = JSON.parse(JSON.stringify(current)) as Meal;
+		const nextKitchen = reopenMeal(kitchen, current.id);
+		if (nextKitchen === kitchen) return;
+		kitchen = nextKitchen;
+		const reopened = kitchen.meals.find((entry) => entry.id === previousMeal.id);
+		const appliedSnapshot: Meal | null = reopened
+			? (JSON.parse(JSON.stringify(reopened)) as Meal)
+			: null;
+		pruneEditingShoppingState();
+		notify('Meal reopened.', () => {
+			const latest = kitchen.meals.find((entry) => entry.id === previousMeal.id);
+			if (
+				appliedSnapshot &&
+				mealMatchesSnapshot(latest, appliedSnapshot) &&
+				kitchen.recipes.some((recipe) => recipe.id === previousMeal.recipeId)
+			) {
+				const restored = restoreReopenedMeal(
+					kitchen,
+					JSON.parse(JSON.stringify(previousMeal)) as Meal
+				);
+				if (restored === kitchen) {
+					notify('Meal plan changed again. Review the current schedule before editing.');
+					return;
+				}
+				kitchen = restored;
+				pruneEditingShoppingState();
+			} else {
+				notify('Meal plan changed again. Review the current schedule before editing.');
+			}
 		});
 	}
 	async function request(
@@ -5736,6 +5813,9 @@
 		const returnTarget = modalReturnFocus;
 		const targetServings = scheduledMeal ? scheduledMeal.servings : Math.round(cookingServings!);
 		const mealToComplete = scheduledMeal ?? plannedTarget.meal;
+		const previousMeals = JSON.parse(JSON.stringify(kitchen.meals)) as AppState['meals'];
+		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
+		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
 
 		if (mealToComplete) {
 			let nextKitchen = kitchen;
@@ -5764,6 +5844,10 @@
 			}
 		}
 
+		const appliedMeals = JSON.stringify(kitchen.meals);
+		const appliedPantry = JSON.stringify(kitchen.pantry);
+		const appliedShopping = JSON.stringify(kitchen.shopping);
+
 		pruneEditingShoppingState();
 		cookingSteps[sessionKeyForRecipe(recipeId)] = [];
 		resetMealDialogState();
@@ -5777,7 +5861,28 @@
 		} else {
 			openRecipeDetail(null);
 		}
-		notify(recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.');
+		notify(
+			recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.',
+			() => {
+				if (
+					JSON.stringify(kitchen.meals) === appliedMeals &&
+					JSON.stringify(kitchen.pantry) === appliedPantry &&
+					JSON.stringify(kitchen.shopping) === appliedShopping &&
+					(!mealToComplete ||
+						kitchen.recipes.some((existing) => existing.id === mealToComplete.recipeId))
+				) {
+					kitchen = {
+						...kitchen,
+						meals: JSON.parse(JSON.stringify(previousMeals)) as AppState['meals'],
+						pantry: JSON.parse(JSON.stringify(previousPantry)) as AppState['pantry'],
+						shopping: JSON.parse(JSON.stringify(previousShopping)) as AppState['shopping']
+					};
+					pruneEditingShoppingState();
+				} else {
+					notify('Your kitchen changed again. Review the current values before editing.');
+				}
+			}
+		);
 	}
 	function restockPantryItems(selectedIds?: string[]) {
 		commitInlineEdits();
@@ -8461,7 +8566,7 @@
 						onscroll={recordCalendarScroll}
 						in:revealMotion|global={{ y: 8, duration: 220 }}
 					>
-						{#each week as day}{@const dayKey = dateKey(day)}
+						{#each week as day, dayIndex}{@const dayKey = weekDayKeys[dayIndex]!}
 							<div data-date={dayKey} class:today={dayKey === todayKey} class="calendar-day">
 								<div class="day-heading">
 									<span>{weekdayFormatter.format(day)}</span><b>{day.getDate()}</b>
@@ -8490,9 +8595,20 @@
 																meal.completedAt,
 																cookedBadgeFormatter,
 																''
-															)}<small class="cooked-badge"
+															)}{@const calendarLabels = calendarMealLabels.get(meal.id)}<small
+																class="cooked-badge"
 																>{cookedDate ? `Cooked ${cookedDate}` : 'Cooked'}</small
-															>{:else}<button
+															>{#if calendarLabels?.reopen}<button
+																	type="button"
+																	class="text-button calendar-reopen"
+																	aria-label={calendarLabels.reopen}
+																	use:focusHandoff={{
+																		within: '.calendar-meal-actions',
+																		target: 'button',
+																		fallback: '.meal-open'
+																	}}
+																	onclick={() => reopenCookedMeal(meal)}>Reopen</button
+																>{/if}{:else}<button
 																class="text-button"
 																onclick={() => editPlannedMeal(meal)}>Edit</button
 															><button class="text-button" onclick={() => openCookDialog(meal)}
@@ -8501,7 +8617,8 @@
 														<button
 															class="remove-meal"
 															aria-label={meal.completedAt
-																? 'Remove cooked meal'
+																? (calendarMealLabels.get(meal.id)?.removeCooked ??
+																	'Remove cooked meal')
 																: 'Remove planned meal'}
 															use:focusHandoff={{
 																row: '.calendar-meal',
@@ -8573,11 +8690,33 @@
 													}}
 													onclick={() => clearMealLeftovers(meal)}
 													>Clear leftovers <Check size={15} /></button
+												>{/if}{#if historyLabels?.reopen}<button
+													type="button"
+													class="text-button history-reopen"
+													aria-label={historyLabels.reopen}
+													use:focusHandoff={{
+														row: '.cooked-history-row',
+														target: '.history-reopen, .history-remove, button',
+														within: '.cooked-history',
+														fallback: '#kitchen-content'
+													}}
+													onclick={() => reopenCookedMeal(meal)}>Reopen</button
 												>{/if}<button
 												class="text-button"
 												aria-label={historyLabels?.rating}
 												onclick={() => openCookedRecipe(recipe, meal.servings, true)}
 												>{recipe.rating ? 'View rating' : 'Rate recipe'} <Star size={15} /></button
+											><button
+												type="button"
+												class="text-button history-remove"
+												aria-label={historyLabels?.remove}
+												use:focusHandoff={{
+													row: '.cooked-history-row',
+													target: '.history-remove, button',
+													within: '.cooked-history',
+													fallback: '#kitchen-content'
+												}}
+												onclick={() => removePlannedMeal(meal)}>Remove</button
 											>
 										</div>
 									</article>{/if}{/each}
@@ -10862,6 +11001,9 @@
 		padding: 3px 2px;
 		font-size: 12px;
 	}
+	.calendar-meal-actions .calendar-reopen {
+		margin-left: auto;
+	}
 	.calendar-meal-actions .remove-meal {
 		position: static;
 		min-width: 30px;
@@ -10933,6 +11075,13 @@
 		align-items: center;
 		gap: 5px;
 		min-height: 44px;
+	}
+	.cooked-history-actions .history-remove {
+		color: var(--muted);
+	}
+	.cooked-history-actions .history-remove:hover,
+	.cooked-history-actions .history-remove:focus-visible {
+		color: var(--ink);
 	}
 	.history-empty {
 		margin-top: 12px;
@@ -11142,6 +11291,11 @@
 			min-width: 44px;
 			height: 44px;
 			min-height: 44px;
+		}
+		.cooked-history-actions button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 6px 8px;
 		}
 	}
 	.household-members {

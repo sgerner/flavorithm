@@ -372,6 +372,22 @@ test('portrait, household, and settings controls reach 44x44px minimums', () => 
 		);
 	}
 
+	for (const selector of [
+		'.calendar-meal-actions .text-button',
+		'.calendar-meal-actions .remove-meal',
+		'.cooked-history-actions button'
+	]) {
+		const decls = mergedMediaDeclarations(pageRules, '@media (pointer: coarse)', selector);
+		assert.ok(
+			parsePx(decls.get('min-width')) >= 44,
+			`Expected >= 44px coarse-pointer min-width on "${selector}"`
+		);
+		assert.ok(
+			parsePx(decls.get('min-height')) >= 44,
+			`Expected >= 44px coarse-pointer min-height on "${selector}"`
+		);
+	}
+
 	for (const [name, rules] of [
 		['VoiceSettings.svelte', voiceRules],
 		['AIConnection.svelte', aiRules]
