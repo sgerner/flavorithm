@@ -811,6 +811,7 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		set page(v: string) { page = v; },
 		set user(v: User | null) { user = v; },
 		set scanBusy(v: boolean) { scanBusy = v; },
+		set generateBusy(v: boolean) { generateBusy = v; },
 		set busy(v: boolean) { busy = v; },
 		set stagedScanFile(v: File | null) { stagedScanFile = v; },
 		set selectedCuisine(v: string) { selectedCuisine = v; },
@@ -829,6 +830,7 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		page: string;
 		user: User | null;
 		scanBusy: boolean;
+		generateBusy: boolean;
 		busy: boolean;
 		stagedScanFile: File | null;
 		selectedCuisine: string;
@@ -1010,7 +1012,7 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		const { doc, idMap } = renderPage((api) => {
 			api.page = 'discover';
 			api.modal = 'generate';
-			api.busy = busy;
+			api.generateBusy = busy;
 		});
 		assertLabelInName(doc, idMap);
 		const dialog = queryAll(doc, (el) => hasClass(el, 'flavor-dialog'))[0]!;
