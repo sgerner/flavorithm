@@ -1,7 +1,4 @@
 import { spawnSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 export const DEFAULT_TEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_TEST_GLOB = 'tests/**/*.test.ts';
@@ -156,21 +153,7 @@ export function buildNodeTestArgs(rawArgs = []) {
 	return args;
 }
 
-/**
- * @returns {boolean}
- */
-function isDirectExecution() {
-	const entry = process.argv[1];
-	if (!entry) return false;
-	const modulePath = fileURLToPath(import.meta.url);
-	try {
-		return realpathSync(resolve(entry)) === realpathSync(modulePath);
-	} catch {
-		return resolve(entry) === modulePath;
-	}
-}
-
-if (isDirectExecution()) {
+if (import.meta.main) {
 	const childEnv = { ...process.env };
 	delete childEnv.NODE_TEST_CONTEXT;
 	delete childEnv.NODE_TEST_WORKER_ID;

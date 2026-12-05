@@ -1,6 +1,4 @@
 import { appendFileSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 
 /**
  * @typedef {{
@@ -713,7 +711,7 @@ async function main() {
 	console.log(`ready=${result.ready} (${result.reason})`);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (import.meta.main) {
 	main().catch((error) => {
 		const rawMessage = error instanceof Error ? error.message : String(error);
 		console.error(redactSecret(rawMessage, process.env.GITHUB_TOKEN?.trim() ?? ''));
