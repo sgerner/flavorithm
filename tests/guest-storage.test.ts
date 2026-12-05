@@ -12,6 +12,7 @@ import {
 	hasSampleData,
 	promoteSampleIngredient
 } from '../src/lib/kitchen-workflows.ts';
+import { isKitchenState, isStrictlyNormalizedKitchenState } from '../src/lib/state-schema.ts';
 import type { AppState } from '../src/lib/types.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
@@ -262,6 +263,33 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 	const validated = validateAppState(sanitized);
 	assert.ok(validated, 'validateAppState should accept any state produced by sanitizeKitchenState');
 	assert.ok(validateAppState(legacyPrefs));
+
+	const withCompletedMealAndManualRecipe = createInitialState();
+	withCompletedMealAndManualRecipe.recipes[0].provenance = 'manual';
+	withCompletedMealAndManualRecipe.meals.push({
+		id: 'cooked-meal',
+		date: '2026-11-22',
+		slot: 'Dinner',
+		recipeId: withCompletedMealAndManualRecipe.recipes[0].id,
+		servings: 2,
+		completedAt: '2026-11-22T18:30:00.000Z',
+		leftoverServings: 1,
+		pantryDeductions: [
+			{
+				pantryId: withCompletedMealAndManualRecipe.pantry[0].id,
+				name: withCompletedMealAndManualRecipe.pantry[0].name,
+				quantity: 0.5,
+				unit: withCompletedMealAndManualRecipe.pantry[0].unit
+			}
+		]
+	});
+	const sanitizedCompleted = sanitizeKitchenState(withCompletedMealAndManualRecipe);
+	assert.deepEqual(sanitizedCompleted, withCompletedMealAndManualRecipe);
+	assert.equal(
+		JSON.stringify(sanitizeKitchenState(sanitizedCompleted)),
+		JSON.stringify(sanitizedCompleted)
+	);
+	assert.ok(validateAppState(sanitizedCompleted));
 });
 
 test('signup preparation sanitizes guest state while preserving sample flags for selective cleanup', () => {
@@ -385,6 +413,26 @@ test('sanitizeKitchenState enforces integer servings, trims blank pantry categor
 	assert.equal(salt?.category, 'Pantry');
 	assert.equal(JSON.stringify(sanitizedA), JSON.stringify(sanitizedB));
 	assert.ok(validateAppState(sanitizedA));
+	assert.equal(isKitchenState(sanitizedA), true);
+	assert.equal(isStrictlyNormalizedKitchenState(sanitizedA), true);
+
+	const fractionalRecipeServings = structuredClone(sanitizedA);
+	fractionalRecipeServings.recipes[0] = {
+		...fractionalRecipeServings.recipes[0]!,
+		servings: 2.5
+	};
+	assert.equal(validateAppState(fractionalRecipeServings), null);
+	assert.equal(isKitchenState(fractionalRecipeServings), false);
+	assert.equal(isStrictlyNormalizedKitchenState(fractionalRecipeServings), false);
+
+	const fractionalMealServings = structuredClone(sanitizedA);
+	fractionalMealServings.meals[0] = {
+		...fractionalMealServings.meals[0]!,
+		servings: 1.5
+	};
+	assert.equal(validateAppState(fractionalMealServings), null);
+	assert.equal(isKitchenState(fractionalMealServings), false);
+	assert.equal(isStrictlyNormalizedKitchenState(fractionalMealServings), false);
 });
 
 test('sanitizeKitchenState preserves valid sourceName and public HTTPS source URLs while clamping or omitting invalid values', () => {

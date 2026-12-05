@@ -1146,6 +1146,9 @@ test('meal.complete explicit deductPantry (true and false) preserves canonical s
 	);
 	assert.equal(kitchen.meals.find((meal) => meal.id === 'friday-dinner')?.leftoverServings, 1);
 	assert.ok(
+		(kitchen.meals.find((meal) => meal.id === 'friday-dinner')?.pantryDeductions?.length ?? 0) > 0
+	);
+	assert.ok(
 		(kitchen.pantry.find((item) => item.id === 'pantry-spinach')?.quantity ?? 0) < preDeductSpinach
 	);
 
@@ -1159,6 +1162,10 @@ test('meal.complete explicit deductPantry (true and false) preserves canonical s
 	toastBox.undo();
 	assert.equal(matchesButlerSnapshot(baselineSnapshot, kitchen), true);
 	assert.equal(kitchen.meals.find((meal) => meal.id === 'friday-dinner')?.completedAt, undefined);
+	assert.equal(
+		kitchen.meals.find((meal) => meal.id === 'friday-dinner')?.pantryDeductions,
+		undefined
+	);
 	assert.deepEqual(kitchen.pantry, baselinePantry);
 	assert.equal(kitchen.shopping.find((item) => item.id === 'checked-beans')?.quantity, 2);
 	assert.equal(deductMsg.actions![0]!.status, 'pending');
