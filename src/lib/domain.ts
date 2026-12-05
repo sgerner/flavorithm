@@ -1230,7 +1230,7 @@ function computeBalancedParenMask(text: string): Uint8Array {
 	return mask;
 }
 
-function extractTrailingCategoryBracket(text: string): { body: string; category?: string } {
+export function extractTrailingCategoryBracket(text: string): { body: string; category?: string } {
 	if (!text.endsWith(']')) return { body: text };
 	let openBracket = -1;
 	for (let i = text.length - 2; i >= 0; i -= 1) {
@@ -1585,7 +1585,7 @@ function stripTrailingPreparationClauses(text: string): string {
 	return head || text;
 }
 
-function isBracketOnlySegment(value: string): boolean {
+export function isBracketOnlySegment(value: string): boolean {
 	return (
 		value.startsWith('[') &&
 		value.endsWith(']') &&

@@ -347,7 +347,11 @@
 		emptyImportSession,
 		type ImportSession
 	} from '#lib/components/RecipeImport.svelte';
-	import { extractRecipeUrlFromText } from '#lib/recipe-scraper.ts';
+	import {
+		containsEmbeddedUrlScheme,
+		extractRecipeUrlFromText,
+		parseStructuredRecipeText
+	} from '#lib/recipe-scraper.ts';
 	import {
 		applyImportedRecipeSave,
 		canAppendImportTranscript,
@@ -6553,6 +6557,20 @@
 					}
 				}
 				throw err;
+			}
+		}
+		if (
+			!input.image &&
+			!explicitUrl &&
+			trimmedPrompt &&
+			!extractedPrompt?.urlCount &&
+			!extractedPrompt?.hasUnsupportedScheme &&
+			!containsEmbeddedUrlScheme(trimmedPrompt)
+		) {
+			const localDraft = parseStructuredRecipeText(trimmedPrompt);
+			if (localDraft) {
+				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+				return localDraft;
 			}
 		}
 		if (!(await needAI())) {
