@@ -47,6 +47,7 @@ import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
@@ -443,6 +444,7 @@ const baseModMap: Record<string, unknown> = {
 	'@lucide/svelte': iconProxy,
 	'#lib/action-labels.ts': actionLabelsMod,
 	'#lib/focus.ts': {
+		activeFocusedElement: () => null,
 		focusTrap: () => ({}),
 		busyAction: () => ({}),
 		focusHandoff: () => ({})
@@ -809,6 +811,7 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		set page(v: string) { page = v; },
 		set user(v: User | null) { user = v; },
 		set scanBusy(v: boolean) { scanBusy = v; },
+		set generateBusy(v: boolean) { generateBusy = v; },
 		set busy(v: boolean) { busy = v; },
 		set stagedScanFile(v: File | null) { stagedScanFile = v; },
 		set selectedCuisine(v: string) { selectedCuisine = v; },
@@ -827,6 +830,7 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		page: string;
 		user: User | null;
 		scanBusy: boolean;
+		generateBusy: boolean;
 		busy: boolean;
 		stagedScanFile: File | null;
 		selectedCuisine: string;
@@ -854,6 +858,7 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 				'#lib/kitchen-workflows.ts': workflowsMod,
 				'#lib/discovery.ts': discoveryMod,
 				'#lib/recipe-collection.ts': recipeCollectionMod,
+				'#lib/recipe-subflows.ts': recipeSubflowsMod,
 				'#lib/recipe-detail.ts': recipeDetailMod,
 				'#lib/recipe-draft.ts': recipeDraftMod,
 				'#lib/recipe-scraper.ts': scraperMod,
@@ -1007,7 +1012,7 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		const { doc, idMap } = renderPage((api) => {
 			api.page = 'discover';
 			api.modal = 'generate';
-			api.busy = busy;
+			api.generateBusy = busy;
 		});
 		assertLabelInName(doc, idMap);
 		const dialog = queryAll(doc, (el) => hasClass(el, 'flavor-dialog'))[0]!;

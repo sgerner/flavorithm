@@ -12,6 +12,7 @@
 	import {
 		RATING_STARS,
 		bookmarkLabel,
+		cleanRecipeSourceName,
 		formatScaledIngredientQuantity,
 		isValidServings,
 		nextRatingStarForKey,
@@ -22,6 +23,7 @@
 		ratingTabIndex,
 		resolveActiveServings,
 		resolveServingsFallback,
+		safeRecipeSourceUrl,
 		scaleNutritionValue,
 		starRatingLabel,
 		stepServings,
@@ -55,7 +57,6 @@
 		duplicate = () => {},
 		rate,
 		nutrition,
-		oncancel,
 		edit,
 		remove,
 		toggleHidden,
@@ -65,6 +66,8 @@
 		activeCuisine = '',
 		onaskbasil,
 		busy,
+		cancelNutrition,
+		oncancel,
 		initialServings,
 		focusRating = false,
 		preferences,
@@ -83,7 +86,6 @@
 		duplicate?: (servings: number) => void;
 		rate: (n: number | undefined) => void;
 		nutrition: () => void;
-		oncancel?: () => void;
 		edit: () => void;
 		remove: () => void;
 		toggleHidden: () => void;
@@ -93,6 +95,8 @@
 		activeCuisine?: string;
 		onaskbasil?: (servings: number) => void;
 		busy: boolean;
+		cancelNutrition?: () => void;
+		oncancel?: () => void;
 		initialServings?: number;
 		focusRating?: boolean;
 		preferences?: Pick<Preferences, 'diet' | 'allergies'>;
@@ -102,6 +106,7 @@
 		tab?: RecipeTab;
 	} = $props();
 	let nutritionMode = $state<NutritionMode>('serving');
+	let cancelHandler = $derived(cancelNutrition ?? oncancel);
 	let completed = $derived(
 		completedSteps.filter(
 			(step) => Number.isInteger(step) && step >= 0 && step < recipe.steps.length
@@ -137,6 +142,8 @@
 		fieldAria('recipe-servings', { helpIds: ['servings-help'], error: servingsError })
 	);
 	let activeServings = $derived(resolveActiveServings(servingCount, lastValidServings));
+	let sourceName = $derived(cleanRecipeSourceName(recipe.sourceName));
+	let sourceUrl = $derived(safeRecipeSourceUrl(recipe.source));
 	let nutritionMultiplier = $derived(
 		nutritionMultiplierFor(nutritionMode, recipe.servings, activeServings)
 	);
@@ -502,22 +509,29 @@
 						analysis.
 					</p>
 				</div>
-				{#if busy && oncancel}<button
-						class="secondary full"
+				<div class="nutrition-actions">
+					<button
 						type="button"
-						use:focusHandoff={{ within: '.nutrition-panel', target: 'button.full' }}
-						onclick={oncancel}>Cancel nutrition refresh</button
-					>{:else}<button
-						class="text-button full"
+						class="text-button full nutrition-refresh-button"
+						aria-busy={busy}
 						use:busyAction={busy}
-						use:focusHandoff={{ within: '.nutrition-panel', target: 'button.full' }}
 						onclick={() => {
 							if (!busy) nutrition();
 						}}
 						>{busy
 							? 'Refreshing nutrition estimate…'
 							: 'Refresh nutrition estimate with AI'}</button
-					>{/if}
+					>
+					{#if busy && cancelHandler}<button
+							type="button"
+							class="secondary nutrition-cancel-button"
+							use:focusHandoff={{
+								within: '.nutrition-actions',
+								target: '.nutrition-refresh-button'
+							}}
+							onclick={cancelHandler}>Cancel</button
+						>{/if}
+				</div>
 			</div>{/if}
 		<div class="rating-box">
 			<div>
@@ -551,7 +565,8 @@
 					>{/if}
 			</div>
 		</div>
-		{#if recipe.source}<a class="source-link" href={recipe.source} target="_blank" rel="noreferrer"
+		{#if sourceName}<p class="muted recipe-source-credit">Source: {sourceName}</p>{/if}
+		{#if sourceUrl}<a class="source-link" href={sourceUrl} target="_blank" rel="noreferrer"
 				>View original recipe <ArrowUpRight size={15} /></a
 			>{/if}
 		<StatusRegion modal />
@@ -577,6 +592,38 @@
 		background: var(--wash);
 		color: var(--muted);
 		font-size: 14px;
+	}
+	.recipe-source-credit {
+		margin: 20px 0 0;
+		font-size: 14px;
+		overflow-wrap: anywhere;
+	}
+	.recipe-source-credit + .source-link {
+		margin-top: 8px;
+	}
+	.nutrition-actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 10px;
+		margin-top: 14px;
+	}
+	.nutrition-refresh-button {
+		flex: 1 1 220px;
+		width: auto;
+		min-height: 44px;
+		margin-top: 0;
+		justify-content: flex-start;
+	}
+	.nutrition-cancel-button {
+		min-width: 44px;
+		min-height: 44px;
+		flex: 0 0 auto;
+	}
+	@media (max-width: 650px) {
+		.nutrition-cancel-button {
+			flex: 1 1 100%;
+		}
 	}
 	.conflict-banner {
 		padding: 14px 16px;

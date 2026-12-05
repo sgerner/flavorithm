@@ -399,6 +399,7 @@ const primitiveModMap: Record<string, unknown> = {
 	'@lucide/svelte': iconProxy,
 	'#lib/action-labels.ts': actionLabelsMod,
 	'#lib/focus.ts': {
+		activeFocusedElement: () => null,
 		focusTrap: () => ({}),
 		busyAction: () => ({}),
 		focusHandoff: () => ({})

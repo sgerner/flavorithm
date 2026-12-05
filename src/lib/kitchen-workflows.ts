@@ -1,4 +1,12 @@
-import type { AppState, Ingredient, Meal, Preferences, Recipe, ShoppingItem } from './types';
+import type {
+	AppState,
+	Ingredient,
+	Meal,
+	PantryDeduction,
+	Preferences,
+	Recipe,
+	ShoppingItem
+} from './types.ts';
 import {
 	CANONICAL_PANTRY_CATEGORIES,
 	buildShoppingList,
@@ -1853,12 +1861,12 @@ function consumePantryDetailed(
 	recipe: Recipe,
 	servings: number,
 	now: Date = new Date()
-): { pantry: Ingredient[]; uncoveredByBucket: Map<string, number> } {
+): { pantry: Ingredient[]; deductions: PantryDeduction[]; uncoveredByBucket: Map<string, number> } {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const remaining = pantry.map((item) => ({ ...item }));
 	const uncoveredByBucket = new Map<string, number>();
 	if (!Number.isFinite(servings) || !(servings > 0)) {
-		return { pantry: remaining, uncoveredByBucket };
+		return { pantry: remaining, deductions: [], uncoveredByBucket };
 	}
 	const scale =
 		Number.isFinite(recipe.servings) && recipe.servings > 0 ? servings / recipe.servings : 1;
@@ -1918,7 +1926,33 @@ function consumePantryDetailed(
 		}
 	}
 
-	return { pantry: remaining, uncoveredByBucket };
+	const deductions: PantryDeduction[] = [];
+	for (let index = 0; index < pantry.length; index += 1) {
+		const before = pantry[index];
+		const after = remaining[index];
+		const deducted = roundPantryQuantity(before.quantity - after.quantity);
+		if (Number.isFinite(deducted) && deducted > 0) {
+			deductions.push({
+				pantryId: before.id,
+				name: before.name,
+				quantity: deducted,
+				unit: before.unit
+			});
+		}
+	}
+
+	return { pantry: remaining, deductions, uncoveredByBucket };
+}
+
+/** Clamp leftover servings between 0 and the meal's valid serving count. */
+export function clampLeftoverServings(
+	leftoverServings: number | undefined,
+	servings: number
+): number {
+	const servingsLimit = Number.isFinite(servings) ? Math.max(0, servings) : 0;
+	return Number.isFinite(leftoverServings)
+		? roundQuantity(Math.min(servingsLimit, Math.max(0, leftoverServings as number)))
+		: 0;
 }
 
 /** Deduct compatible non-expired pantry stock for a recipe scaled to cooked servings. */
@@ -2038,6 +2072,7 @@ function withPreferencesRatings(
 function stripUndefinedRecipeOptionals(recipe: Recipe): Recipe {
 	for (const key of [
 		'source',
+		'sourceName',
 		'provenance',
 		'importNotes',
 		'nutritionStale',
@@ -2068,9 +2103,6 @@ export function upsertRecipe(
 		if (recipe.saved === undefined && previous.saved !== undefined) {
 			updated.saved = previous.saved;
 		}
-		if (!options?.replaceSource && recipe.source === undefined && previous.source !== undefined) {
-			updated.source = previous.source;
-		}
 		if (recipe.importNotes === undefined && previous.importNotes !== undefined) {
 			updated.importNotes = [...previous.importNotes];
 		}
@@ -2081,6 +2113,22 @@ export function upsertRecipe(
 	if (previous?.provenance === 'manual') updated.provenance = 'manual';
 	else if (updated.provenance === undefined && previous?.provenance) {
 		updated.provenance = previous.provenance;
+	}
+	if (recipe.source === undefined) {
+		if (!options?.replaceSource && previous?.source) updated.source = previous.source;
+		else delete updated.source;
+	} else {
+		const trimmedSource = recipe.source.trim();
+		if (trimmedSource) updated.source = trimmedSource;
+		else delete updated.source;
+	}
+	if (recipe.sourceName === undefined) {
+		if (!options?.replaceSource && previous?.sourceName) updated.sourceName = previous.sourceName;
+		else delete updated.sourceName;
+	} else {
+		const trimmedSourceName = recipe.sourceName.trim().slice(0, 200);
+		if (trimmedSourceName) updated.sourceName = trimmedSourceName;
+		else delete updated.sourceName;
 	}
 	const nutritionNeedsRefresh = recipeNeedsNutritionRefresh(previous, updated);
 	const nutritionChanged = Boolean(
@@ -2183,19 +2231,20 @@ export function upsertMeal(
 	const {
 		completedAt: _completedAt,
 		leftoverServings: requestedLeftovers,
+		pantryDeductions: _pantryDeductions,
 		...baseMeal
 	} = sourceMeal;
 	if (previous?.completedAt) {
 		const rawLeftovers = requestedLeftovers ?? previous.leftoverServings;
-		const servingsLimit = Number.isFinite(baseMeal.servings) ? Math.max(0, baseMeal.servings) : 0;
 		const leftoverServings =
 			rawLeftovers === undefined || !Number.isFinite(rawLeftovers)
 				? undefined
-				: roundQuantity(Math.min(servingsLimit, Math.max(0, rawLeftovers)));
+				: clampLeftoverServings(rawLeftovers, baseMeal.servings);
 		const nextMeal: Meal = {
 			...baseMeal,
 			completedAt: previous.completedAt,
-			...(leftoverServings !== undefined ? { leftoverServings } : {})
+			...(leftoverServings !== undefined ? { leftoverServings } : {}),
+			...(previous.pantryDeductions ? { pantryDeductions: previous.pantryDeductions } : {})
 		};
 		const meals = state.meals.map((item) => (item.id === nextMeal.id ? nextMeal : item));
 		return { ...state, meals };
@@ -2253,15 +2302,7 @@ export function completeMeal(
 
 	const recipe = recipeForMeal(state, target);
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
-	const servingsLimit = Number.isFinite(target.servings) ? Math.max(0, target.servings) : 0;
-	const leftoverServings = Number.isFinite(options.leftoverServings)
-		? roundQuantity(Math.min(servingsLimit, Math.max(0, options.leftoverServings)))
-		: 0;
-	const meals = state.meals.map((meal) => {
-		if (meal.id !== mealId) return meal;
-		const { sample: _sample, ...userMeal } = meal;
-		return { ...userMeal, completedAt: safeNow.toISOString(), leftoverServings };
-	});
+	const leftoverServings = clampLeftoverServings(options.leftoverServings, target.servings);
 
 	const targetDate = target.date.trim();
 	const scopesToRefresh = [
@@ -2271,6 +2312,7 @@ export function completeMeal(
 
 	let pantry = state.pantry;
 	let shopping = state.shopping;
+	let deductions: PantryDeduction[] = [];
 
 	// Intentionally gate meal-plan checked-row retirement alongside pantry deduction:
 	// checked rows represent unconsumed groceries on hand, and uncovered demand is only
@@ -2279,6 +2321,7 @@ export function completeMeal(
 	if (options.deductPantry && recipe) {
 		const consumed = consumePantryDetailed(state.pantry, recipe, target.servings, safeNow);
 		pantry = consumed.pantry;
+		deductions = consumed.deductions;
 		if (isExactCalendarKey(targetDate) && consumed.uncoveredByBucket.size > 0) {
 			const budgetsByScope = new Map<string, Map<string, number>>();
 			shopping = retireCheckedByScopeBudget(shopping, (scopeKey) => {
@@ -2293,6 +2336,17 @@ export function completeMeal(
 			});
 		}
 	}
+
+	const meals = state.meals.map((meal) => {
+		if (meal.id !== mealId) return meal;
+		const { sample: _sample, pantryDeductions: _pantryDeductions, ...userMeal } = meal;
+		return {
+			...userMeal,
+			completedAt: safeNow.toISOString(),
+			leftoverServings,
+			...(options.deductPantry && deductions.length ? { pantryDeductions: deductions } : {})
+		};
+	});
 
 	return refreshMealPlanScopes({ ...state, meals, pantry, shopping }, scopesToRefresh, safeNow);
 }
