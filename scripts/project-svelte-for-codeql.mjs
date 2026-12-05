@@ -5,13 +5,11 @@ import {
 	mkdirSync,
 	readFileSync,
 	readdirSync,
-	realpathSync,
 	rmdirSync,
 	unlinkSync,
 	writeFileSync
 } from 'node:fs';
 import { dirname, isAbsolute, posix, relative, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parse } from 'svelte/compiler';
 
 export const DEFAULT_SOURCE_DIR = 'src';
@@ -1259,21 +1257,7 @@ export function parseCliArgs(argv) {
 	return parsed;
 }
 
-/**
- * @returns {boolean}
- */
-function isDirectExecution() {
-	const entry = process.argv[1];
-	if (!entry) return false;
-	const modulePath = fileURLToPath(import.meta.url);
-	try {
-		return realpathSync(resolve(entry)) === realpathSync(modulePath);
-	} catch {
-		return resolve(entry) === modulePath;
-	}
-}
-
-if (isDirectExecution()) {
+if (import.meta.main) {
 	const cliOptions = parseCliArgs(process.argv.slice(2));
 	const { outputFiles } = projectSvelteDirectory(cliOptions);
 	console.log(`Projected ${outputFiles.length} Svelte component(s) for CodeQL.`);
