@@ -14,7 +14,10 @@
 		retry,
 		resolve,
 		exportPending,
-		error = ''
+		error = '',
+		sessionExpired = false,
+		quarantined = false,
+		signIn = undefined
 	}: {
 		kitchen: AppState;
 		online: boolean;
@@ -26,11 +29,16 @@
 		resolve: (choice: 'local' | 'remote') => void;
 		exportPending: () => void;
 		error?: string;
+		sessionExpired?: boolean;
+		quarantined?: boolean;
+		signIn?: () => void;
 	} = $props();
 	const reviewPanelId = $props.id();
 	let review = $state(false);
-	let saved = $derived(online && ready && !pending && !syncing && !conflicts.length && !error);
-	let reviewOpen = $derived(review && conflicts.length > 0);
+	let saved = $derived(
+		online && ready && !pending && !syncing && !conflicts.length && !error && !sessionExpired
+	);
+	let reviewOpen = $derived(review && conflicts.length > 0 && !sessionExpired);
 	let conflictLabels = $derived.by(() => {
 		const counts = new Map<string, number>();
 		return conflicts.map((conflict) => {
@@ -136,6 +144,11 @@
 		{:else if !online}<CloudOff size={18} aria-hidden="true" /><span
 				>Offline{pending ? ' · Changes pending on this device' : ''}</span
 			>
+		{:else if sessionExpired}<span
+				>{pending
+					? 'Session expired · Changes saved on this device'
+					: 'Session expired · Sign in again to sync'}</span
+			>
 		{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
 		{:else if syncing}<RefreshCw size={18} aria-hidden="true" /><span>Syncing your kitchen…</span>
 		{:else if pending}<span
@@ -154,7 +167,9 @@
 	</div>
 	{#if !saved}
 		{#if error}<p class="error" role="alert">{error}</p>{/if}
-		{#if conflicts.length}
+		{#if sessionExpired && signIn}
+			<button class="primary" type="button" onclick={signIn}>Sign in to unlock</button>
+		{:else if conflicts.length}
 			<DisclosureButton
 				class="secondary"
 				expanded={reviewOpen}
@@ -167,7 +182,7 @@
 				use:focusHandoff={{ fallback: '#kitchen-content' }}
 				onclick={retry}>Retry sync</button
 			>{/if}
-		{#if (pending || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
+		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
 			<button class="secondary" type="button" onclick={exportPending}
 				><Download size={16} /> Back up my changes</button
 			>

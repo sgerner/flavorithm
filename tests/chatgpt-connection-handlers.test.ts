@@ -130,8 +130,10 @@ type ConnectionHarnessApi = {
 		assumptions: string[];
 	};
 	readonly toast: string;
+	readonly sessionExpired: boolean;
 	clearPendingAIState: () => void;
 	clearAIConnectionState: () => void;
+	startSessionRenewal: () => void;
 	refreshConnections: () => Promise<void>;
 	refreshAISettings: () => Promise<void>;
 	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
@@ -192,8 +194,10 @@ function injectConnectionHook(svelteSource: string): string {
 		set resumeDialog(value: ResumeDialog) { resumeDialog = value; },
 		get importSession() { return importSession; },
 		get toast() { return statusStore.state.toast?.message ?? ''; },
+		get sessionExpired() { return sessionExpired; },
 		clearPendingAIState,
 		clearAIConnectionState,
+		startSessionRenewal,
 		refreshConnections,
 		refreshAISettings,
 		openSettings,
@@ -1227,7 +1231,7 @@ test('managed-auth session vs provider errors and blocked-popup OAuth preserve #
 		assert.equal(blockedHarness.api.connectionPoll?.active, false);
 	}
 
-	// 3. True 401 session_expired under managedAuth clears identity, stops poll, closes popup, and reloads once
+	// 3. True 401 session_expired under managedAuth stops poll, closes popup, retains tab identity/drafts until manual renewal, then clears identity and reloads once
 	const popupHarness = createConnectionHarness({
 		authMode: 'proxy',
 		fetch: async (req) => {
@@ -1248,18 +1252,26 @@ test('managed-auth session vs provider errors and blocked-popup OAuth preserve #
 
 	popupHarness.api.user = TEST_USER;
 	popupHarness.api.modal = 'settings';
+	popupHarness.api.importSession.url = 'https://recipes.example/focaccia';
 	popupHarness.api.chatGPT = { configured: true, mode: 'oauth', accounts: [] };
 
 	await popupHarness.api.connectChatGPT();
 	const sessionPopup = popupHarness.popups[0]!;
 	await popupHarness.pollEnv.tickAll();
-	assert.equal(popupHarness.api.user, null);
-	assert.equal(popupHarness.reloads, 1);
+	assert.equal(popupHarness.api.user?.id, TEST_USER.id);
+	assert.equal(popupHarness.api.sessionExpired, true);
+	assert.equal(popupHarness.api.importSession.url, '');
+	assert.equal(popupHarness.reloads, 0);
 	assert.equal(sessionPopup.closeCalls, 1);
 	assert.equal(popupHarness.api.connectionPopup, null);
 	assert.equal(popupHarness.api.connectionPoll, undefined);
 	assert.equal(popupHarness.pollEnv.intervals.size, 0);
 	assert.equal(popupHarness.pollEnv.listeners.size, 0);
+
+	popupHarness.api.startSessionRenewal();
+	assert.equal(popupHarness.api.user, null);
+	assert.equal(popupHarness.api.sessionExpired, false);
+	assert.equal(popupHarness.reloads, 1);
 });
 
 test('connectChatGPT preserves #104 hidden-tab pause, visibility-return check, post-expiry completion, and modal-exit cleanup', async (t) => {

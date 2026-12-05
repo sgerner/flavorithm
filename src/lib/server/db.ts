@@ -310,12 +310,17 @@ function cleanupExpiredSessions(now: number): void {
 	lastSessionCleanupAt = now;
 }
 
+export const OIDC_MAX_SESSION_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
 function findSessionUser(
 	token: string | undefined,
-	scope: { source: 'local' } | { source: 'oidc'; issuer: string; clientId: string }
+	scope:
+		{ source: 'local' } | { source: 'oidc'; issuer: string; clientId: string; maxAgeMs: number }
 ): User | null {
 	const now = Date.now();
-	cleanupExpiredSessions(now);
+	if (scope.source === 'local') {
+		cleanupExpiredSessions(now);
+	}
 	if (!token || token.length > 200) return null;
 	const baseSql = `SELECT users.id, users.name, users.email, users.household_id, users.email_verified_at
 		FROM sessions JOIN users ON users.id = sessions.user_id
@@ -323,8 +328,17 @@ function findSessionUser(
 	const row = (
 		scope.source === 'oidc'
 			? db
-					.prepare(`${baseSql} AND sessions.issuer = ? AND sessions.client_id = ?`)
-					.get(hashToken(token), now, scope.source, scope.issuer, scope.clientId)
+					.prepare(
+						`${baseSql} AND sessions.created_at > ? AND sessions.issuer = ? AND sessions.client_id = ?`
+					)
+					.get(
+						hashToken(token),
+						now,
+						scope.source,
+						now - scope.maxAgeMs,
+						scope.issuer,
+						scope.clientId
+					)
 			: db.prepare(baseSql).get(hashToken(token), now, scope.source)
 	) as DbUserRow | undefined;
 	return row ? toUser(row) : null;
@@ -337,9 +351,61 @@ export function getUserFromSession(token: string | undefined): User | null {
 export function getUserFromOidcSession(
 	token: string | undefined,
 	issuer: string,
-	clientId: string
+	clientId: string,
+	maxAgeMs = OIDC_MAX_SESSION_AGE_MS
 ): User | null {
-	return findSessionUser(token, { source: 'oidc', issuer, clientId });
+	return findSessionUser(token, { source: 'oidc', issuer, clientId, maxAgeMs });
+}
+
+export function refreshOidcSession(
+	token: string | undefined,
+	issuer: string,
+	clientId: string,
+	ttlMs: number,
+	maxAgeMs = OIDC_MAX_SESSION_AGE_MS,
+	allowRenew = true
+): { user: User; token: string; expiresAt: number; setCookie: boolean } | null {
+	if (!token || token.length > 200) return null;
+	const now = Date.now();
+	const tokenHash = hashToken(token);
+	const row = db
+		.prepare(
+			`SELECT users.id, users.name, users.email, users.household_id, users.email_verified_at,
+			        sessions.expires_at, sessions.created_at
+			 FROM sessions JOIN users ON users.id = sessions.user_id
+			 WHERE sessions.token_hash = ? AND sessions.expires_at > ?
+			   AND sessions.auth_source = 'oidc' AND sessions.issuer = ? AND sessions.client_id = ?`
+		)
+		.get(tokenHash, now, issuer, clientId) as
+		(DbUserRow & { expires_at: number; created_at: number }) | undefined;
+	if (!row) return null;
+	const maxExpiresAt = row.created_at + maxAgeMs;
+	if (maxExpiresAt <= now) return null;
+	const effectiveExpiresAt = Math.min(row.expires_at, maxExpiresAt);
+	const user = toUser(row);
+	if (!allowRenew || effectiveExpiresAt - now >= ttlMs / 2) {
+		return { user, token, expiresAt: effectiveExpiresAt, setCookie: false };
+	}
+	const nextExpiresAt = Math.min(now + ttlMs, maxExpiresAt);
+	if (nextExpiresAt <= row.expires_at) {
+		return { user, token, expiresAt: effectiveExpiresAt, setCookie: false };
+	}
+	const updated = db
+		.prepare(
+			`UPDATE sessions SET expires_at = MAX(expires_at, ?)
+			 WHERE token_hash = ? AND auth_source = 'oidc' AND issuer = ? AND client_id = ?
+			   AND expires_at > ? AND created_at > ?
+			 RETURNING expires_at`
+		)
+		.get(nextExpiresAt, tokenHash, issuer, clientId, now, now - maxAgeMs) as
+		{ expires_at: number } | undefined;
+	if (!updated) return null;
+	return {
+		user,
+		token,
+		expiresAt: Math.min(updated.expires_at, maxExpiresAt),
+		setCookie: true
+	};
 }
 
 /** Return the stored hash for a live session without exposing its bearer token. */
@@ -356,6 +422,7 @@ export function getSessionBinding(token: string | undefined): string | null {
 					? 'proxy'
 					: null;
 	if (!source) return null;
+	const now = Date.now();
 	const binding = hashToken(token);
 	let oidcIssuer = '';
 	if (source === 'oidc') {
@@ -368,10 +435,11 @@ export function getSessionBinding(token: string | undefined): string | null {
 	const query =
 		source === 'oidc'
 			? {
-					sql: 'SELECT 1 AS active FROM sessions WHERE token_hash = ? AND expires_at > ? AND auth_source = ? AND issuer = ? AND client_id = ?',
+					sql: 'SELECT 1 AS active FROM sessions WHERE token_hash = ? AND expires_at > ? AND created_at > ? AND auth_source = ? AND issuer = ? AND client_id = ?',
 					parameters: [
 						binding,
-						Date.now(),
+						now,
+						now - OIDC_MAX_SESSION_AGE_MS,
 						source,
 						oidcIssuer,
 						process.env.FLAVORITHM_OIDC_CLIENT_ID?.trim() ?? ''
@@ -382,14 +450,14 @@ export function getSessionBinding(token: string | undefined): string | null {
 						sql: 'SELECT 1 AS active FROM sessions WHERE token_hash = ? AND expires_at > ? AND auth_source = ? AND issuer = ?',
 						parameters: [
 							binding,
-							Date.now(),
+							now,
 							source,
 							process.env.FLAVORITHM_PROXY_ISSUER?.trim() || 'flavorithm:proxy'
 						]
 					}
 				: {
 						sql: 'SELECT 1 AS active FROM sessions WHERE token_hash = ? AND expires_at > ? AND auth_source = ?',
-						parameters: [binding, Date.now(), source]
+						parameters: [binding, now, source]
 					};
 	const row = db.prepare(query.sql).get(...query.parameters) as { active: number } | undefined;
 	return row ? binding : null;
