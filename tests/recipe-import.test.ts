@@ -1506,7 +1506,11 @@ test('importRecipeFromUrl skips unsupported per-100g nutrition and coerces zero-
 	assert.equal(scraped.recipe.time, 90);
 	assert.equal(scraped.recipe.nutrition.calories, 0);
 	assert.equal(scraped.recipe.nutritionStale, true);
-	assert.ok(scraped.assumptions.some((note) => /Skipped page nutrition.*100 g/i.test(note)));
+	assert.ok(
+		scraped.assumptions.includes(
+			'Skipped page nutrition for serving size "100 g" because values were not per single serving; defaulted to 0 for review.'
+		)
+	);
 
 	const unstructuredHtml =
 		'<!doctype html><html><body><article><h1>Pan Steak</h1><p>Sear steak with salt to taste.</p></article></body></html>';
@@ -1560,6 +1564,236 @@ test('importRecipeFromUrl skips unsupported per-100g nutrition and coerces zero-
 	);
 	assert.ok(fallback.recipe.ingredients.every((item) => item.quantity > 0));
 	assert.ok(fallback.assumptions.some((note) => /kosher salt/i.test(note)));
+});
+
+test('importRecipeFromUrl preserves exact skipped-nutrition notes across JSON-LD and microdata structured recipes', async (t) => {
+	const per100gHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Single-Pass Focaccia',
+		recipeYield: '6 servings',
+		totalTime: 'PT45M',
+		recipeIngredient: ['500 g bread flour', '380 ml warm water'],
+		recipeInstructions: ['Mix dough and proof.', 'Dimple with olive oil and bake.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '100 g',
+			calories: '260 kcal',
+			proteinContent: '8 g'
+		}
+	});
+
+	const originalJsonParse = JSON.parse;
+	let nameReads = 0;
+	t.mock.method(
+		JSON,
+		'parse',
+		(text: string, reviver?: (key: string, value: unknown) => unknown) => {
+			const parsed = originalJsonParse(text, reviver);
+			if (
+				parsed &&
+				typeof parsed === 'object' &&
+				!Array.isArray(parsed) &&
+				parsed['@type'] === 'Recipe'
+			) {
+				const recipeName = parsed.name;
+				Object.defineProperty(parsed, 'name', {
+					enumerable: true,
+					configurable: true,
+					get() {
+						nameReads += 1;
+						return recipeName;
+					}
+				});
+			}
+			return parsed;
+		}
+	);
+
+	const originalWeakSetAdd = WeakSet.prototype.add;
+	let skippedNutritionWeakSetAdds = 0;
+	t.mock.method(WeakSet.prototype, 'add', function (this: WeakSet<object>, value: object) {
+		if (
+			value &&
+			typeof value === 'object' &&
+			(value as { title?: unknown }).title === 'Single-Pass Focaccia'
+		) {
+			skippedNutritionWeakSetAdds += 1;
+		}
+		return originalWeakSetAdd.call(this, value);
+	});
+
+	const singlePassResult = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/single-pass-focaccia' },
+		async () => new Response(per100gHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+
+	t.mock.restoreAll();
+
+	assert.equal(nameReads, 1);
+	assert.equal(skippedNutritionWeakSetAdds, 1);
+	assert.ok(
+		singlePassResult.assumptions.includes(
+			'Skipped page nutrition for serving size "100 g" because values were not per single serving; defaulted to 0 for review.'
+		)
+	);
+
+	const mismatchedServingsHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Oatmeal Cookies',
+		recipeYield: '4 servings, makes 12 cookies',
+		totalTime: 'PT25M',
+		recipeIngredient: ['2 cups rolled oats', '1 cup flour'],
+		recipeInstructions: ['Mix dough.', 'Bake cookies for 12 minutes.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 cookie',
+			calories: '150 kcal',
+			proteinContent: '3 g'
+		}
+	});
+	const mismatchedResult = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/oatmeal-cookies' },
+		async () =>
+			new Response(mismatchedServingsHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.equal(mismatchedResult.recipe.servings, 4);
+	assert.equal(mismatchedResult.recipe.nutrition.calories, 0);
+	assert.ok(
+		mismatchedResult.assumptions.includes(
+			'Skipped page nutrition for "1 cookie" because the draft uses 4 servings; defaulted to 0 for review.'
+		)
+	);
+
+	const wholeRecipeNutritionHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Sunday Pot Roast',
+		recipeYield: '6 servings',
+		totalTime: 'PT180M',
+		recipeIngredient: ['3 lb chuck roast', '2 cups beef broth'],
+		recipeInstructions: ['Sear roast.', 'Braise until tender.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 serving',
+			calories: '2400 kcal for the whole recipe',
+			proteinContent: '180 g per recipe'
+		}
+	});
+	const wholeRecipeResult = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/pot-roast' },
+		async () =>
+			new Response(wholeRecipeNutritionHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.equal(wholeRecipeResult.recipe.nutrition.calories, 0);
+	assert.ok(
+		wholeRecipeResult.assumptions.includes(
+			'Skipped page nutrition because values were not per single serving; defaulted to 0 for review.'
+		)
+	);
+
+	const inferredYieldHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Skillet Cornbread',
+		recipeYield: '1 skillet',
+		totalTime: 'PT30M',
+		recipeIngredient: ['1.5 cups cornmeal', '1 cup buttermilk'],
+		recipeInstructions: ['Preheat skillet.', 'Pour batter and bake.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 serving',
+			calories: '1800 kcal',
+			proteinContent: '36 g'
+		}
+	});
+	const inferredYieldResult = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/skillet-cornbread' },
+		async () =>
+			new Response(inferredYieldHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.equal(inferredYieldResult.recipe.nutrition.calories, 0);
+	assert.equal(inferredYieldResult.recipe.nutritionStale, true);
+	assert.ok(
+		inferredYieldResult.assumptions.includes(
+			'Skipped page nutrition because yield "1 skillet" does not state a serving count; defaulted to 0 for review.'
+		)
+	);
+
+	const missingYieldHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Simple Vinaigrette',
+		totalTime: 'PT5M',
+		recipeIngredient: ['3 tbsp olive oil', '1 tbsp red wine vinegar'],
+		recipeInstructions: ['Whisk until emulsified.'],
+		nutrition: {
+			'@type': 'NutritionInformation',
+			servingSize: '1 serving',
+			calories: '360 kcal',
+			fatContent: '40 g'
+		}
+	});
+	const missingYieldResult = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/simple-vinaigrette' },
+		async () =>
+			new Response(missingYieldHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.equal(missingYieldResult.recipe.nutrition.calories, 0);
+	assert.equal(missingYieldResult.recipe.nutritionStale, true);
+	assert.ok(
+		missingYieldResult.assumptions.includes(
+			'Skipped page nutrition because servings were not listed on the page; defaulted to 0 for review.'
+		)
+	);
+
+	const microdataInferredYieldHtml = `<!doctype html>
+<html>
+  <body>
+    <article itemscope itemtype="https://schema.org/Recipe">
+      <h1 itemprop="name">Microdata Loaf</h1>
+      <meta itemprop="recipeYield" content="1 loaf">
+      <ul>
+        <li itemprop="recipeIngredient">3 cups bread flour</li>
+        <li itemprop="recipeIngredient">1.25 cups water</li>
+      </ul>
+      <div itemprop="recipeInstructions">Mix, proof, and bake until golden.</div>
+      <div itemprop="nutrition" itemscope itemtype="https://schema.org/NutritionInformation">
+        <meta itemprop="servingSize" content="1 serving">
+        <span itemprop="calories">1,600 calories</span>
+      </div>
+    </article>
+  </body>
+</html>`;
+	const microdataSkippedResult = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/microdata-loaf', notes: 'Add sesame seeds on top' },
+		async () =>
+			new Response(microdataInferredYieldHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.equal(microdataSkippedResult.recipe.nutrition.calories, 0);
+	assert.equal(microdataSkippedResult.recipe.nutritionStale, true);
+	assert.ok(
+		microdataSkippedResult.assumptions.includes(
+			'Skipped page nutrition because yield "1 loaf" does not state a serving count; defaulted to 0 for review.'
+		)
+	);
+	assert.ok(microdataSkippedResult.assumptions.includes('Add sesame seeds on top'));
 });
 
 test('importing colon headings and HowToSection instructions sets sections without bogus Frosting rows and matches pantry stock', async () => {
