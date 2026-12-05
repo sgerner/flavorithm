@@ -534,7 +534,7 @@ type PlannerHarnessApi = {
 	setPantryVoiceButton: (el: HTMLButtonElement | undefined) => void;
 	exportKitchen: () => Promise<void>;
 	exportPendingChanges: () => void;
-	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
+	savePantryEdit: (restoreFocus?: boolean) => Promise<boolean>;
 	cancelPantryEdit: () => Promise<void>;
 	setPantryDraftFields: (patch: Record<string, unknown>) => void;
 	pantryQuery: string;
@@ -565,7 +565,7 @@ type PlannerHarnessApi = {
 	openDuplicateRecipe: (recipe: Recipe, servings?: number) => void;
 	openRecipeEditor: (recipe: Recipe) => void;
 	refreshNutrition: () => Promise<void>;
-	applyButler: (commands: unknown[], expectedSnapshot: string) => string;
+	applyButler: (commands: unknown[], expectedSnapshot: string, onUndo?: () => void) => string;
 	readonly busy: boolean;
 	hostAIModel: string | null;
 	exportList: () => Promise<void>;
@@ -5531,6 +5531,275 @@ test('saveMealChanges rejects recipe and servings edits after a remote completio
 		api.editPlannedMeal(staleUncompletedCopy);
 		assert.equal(api.modal, '');
 		assert.equal(api.editingMealId, '');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte applyButler coordinates canonical snapshot comparison, owner-scoped Undo, disjoint household edits, and inline draft commits', async () => {
+	const flushEffects = () => new Promise<void>((resolve) => setImmediate(resolve));
+	const harness = createReactivePlanner();
+	const { api } = harness;
+	const readToastUndo = () => api.toastUndo;
+	try {
+		const pasta = { ...makeRecipe('pasta', 'Lemon Garlic Pasta'), image: '' };
+		const stew = { ...makeRecipe('stew', 'Herb Bean Stew'), image: '' };
+		const baseline: AppState = {
+			...dataMod.createNewUserState(),
+			pantry: [
+				{
+					id: 'olive-oil',
+					name: 'olive oil',
+					quantity: 2,
+					unit: 'tbsp',
+					category: 'Oils & vinegars'
+				}
+			],
+			recipes: [pasta],
+			meals: [],
+			shopping: [
+				{
+					id: 'shop-garlic',
+					name: 'garlic',
+					quantity: 1,
+					unit: 'bulb',
+					checked: false
+				}
+			]
+		};
+		const testUser: User = {
+			id: 'user-1',
+			name: 'Alex',
+			email: 'alex@example.com',
+			householdId: 'house-1'
+		};
+		api.user = testUser;
+		api.kitchen = structuredClone(baseline);
+		api.ready = true;
+		api.kitchenLoaded = true;
+		await flushEffects();
+
+		// 1. Navigation-only Basil effect commits active pantryDraft without raising a false Basil Undo toast
+		api.page = 'pantry';
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.setPantryDraftQuantity('5');
+		await flushEffects();
+
+		api.applyButler([{ type: 'navigate', page: 'planner' }], JSON.stringify(api.kitchen));
+		await flushEffects();
+		assert.equal(api.page, 'planner');
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'olive-oil')?.quantity, 5);
+		assert.equal(readToastUndo(), null);
+
+		// 2. Combined Basil mutation + navigate preserves inline shopping draft edit AND disjoint household edits across Undo
+		api.page = 'shopping';
+		await api.startEditingShoppingItem(api.kitchen.shopping[0]!);
+		api.setShoppingDraftQuantity(4);
+		await flushEffects();
+
+		let undoCallbacks = 0;
+		const reorderedSnapshot = JSON.stringify({
+			shopping: api.kitchen.shopping,
+			meals: api.kitchen.meals,
+			recipes: api.kitchen.recipes,
+			pantry: api.kitchen.pantry,
+			preferences: api.kitchen.preferences
+		});
+		api.applyButler(
+			[
+				{ type: 'recipe.upsert', recipe: stew },
+				{
+					type: 'pantry.upsert',
+					item: {
+						id: 'basil-thyme',
+						name: 'thyme',
+						quantity: 1,
+						unit: 'bunch',
+						category: 'Produce'
+					}
+				},
+				{ type: 'navigate', page: 'saved' }
+			],
+			reorderedSnapshot,
+			() => {
+				undoCallbacks += 1;
+			}
+		);
+		await flushEffects();
+
+		assert.equal(api.page, 'saved');
+		assert.equal(api.toast, 'Basil’s changes applied.');
+		const undoCombined = readToastUndo();
+		assert.equal(typeof undoCombined, 'function');
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 'shop-garlic')?.quantity, 4);
+
+		// Simulate a household partner syncing disjoint pantry + rating edits while Undo is still pending
+		api.kitchen = {
+			...api.kitchen,
+			pantry: [
+				...api.kitchen.pantry,
+				{
+					id: 'partner-capers',
+					name: 'capers',
+					quantity: 1,
+					unit: 'jar',
+					category: 'Pantry'
+				}
+			],
+			recipes: api.kitchen.recipes.map((recipe) =>
+				recipe.id === pasta.id ? { ...recipe, rating: 5 } : recipe
+			),
+			preferences: {
+				...api.kitchen.preferences,
+				ratings: { [pasta.id]: 5 }
+			}
+		};
+		await flushEffects();
+
+		undoCombined!();
+		await flushEffects();
+
+		assert.equal(undoCallbacks, 1);
+		assert.equal(
+			api.kitchen.recipes.some((recipe) => recipe.id === stew.id),
+			false
+		);
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'basil-thyme'),
+			false
+		);
+		// Disjoint household edits and inline shopping draft edit both survive Undo!
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'partner-capers'),
+			true
+		);
+		assert.equal(api.kitchen.recipes.find((recipe) => recipe.id === pasta.id)?.rating, 5);
+		assert.equal(api.kitchen.preferences.ratings?.[pasta.id], 5);
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 'shop-garlic')?.quantity, 4);
+
+		// 3. End-to-end createButlerChat + +page.svelte applyButler + statusStore Undo resets card & history, preserves disjoint household edit, and enforces owner guard
+		let chatDraft = '';
+		let chatMessages: butlerChatMod.ButlerChatMessage[] = [];
+		let chatRecipeDrafts: Recipe[] = [];
+		let chatBusy = false;
+		let chatApplying = '';
+		let chatError = '';
+		let chatFailedPrompt = '';
+		const chat = butlerChatMod.createButlerChat({
+			getKitchen: () => api.kitchen,
+			getOwner: () => (api.user ? `${api.user.id}:${api.user.householdId}` : 'guest:'),
+			isWorking: () => chatBusy || Boolean(chatApplying),
+			getDraft: () => chatDraft,
+			setDraft: (value) => {
+				chatDraft = value;
+			},
+			getMessages: () => chatMessages,
+			setMessages: (value) => {
+				chatMessages = value;
+			},
+			getRecipeDrafts: () => chatRecipeDrafts,
+			setRecipeDrafts: (value) => {
+				chatRecipeDrafts = value;
+			},
+			setBusy: (value) => {
+				chatBusy = value;
+			},
+			setApplying: (value) => {
+				chatApplying = value;
+			},
+			setError: (value) => {
+				chatError = value;
+			},
+			getFailedPrompt: () => chatFailedPrompt,
+			setFailedPrompt: (value) => {
+				chatFailedPrompt = value;
+			},
+			apply: (commands, expectedSnapshot, onUndo) =>
+				api.applyButler(commands, expectedSnapshot, onUndo),
+			request: async () => ({
+				reply: 'Here is the herb bean stew proposal.',
+				commands: [{ type: 'recipe.upsert', recipe: stew }]
+			})
+		});
+
+		await chat.send('Propose the herb bean stew');
+		await flushEffects();
+		const chatTurn = chatMessages.at(-1)!;
+		assert.equal(chatTurn.actions?.[0]?.status, 'pending');
+		assert.equal(
+			chatRecipeDrafts.some((entry) => entry.id === stew.id),
+			true
+		);
+
+		await chat.applyAction(chatTurn, chatTurn.actions![0]!);
+		await flushEffects();
+		assert.equal(chatError, '');
+		assert.equal(chatTurn.actions![0]!.status, 'applied');
+		assert.equal(
+			chatRecipeDrafts.some((entry) => entry.id === stew.id),
+			false
+		);
+		assert.match(
+			butlerChatMod.pairButlerHistory(chatMessages, butlerChatMod.formatButlerMessage)[1]
+				?.content ?? '',
+			/\[User applied:/
+		);
+
+		// Partner adds a disjoint shopping item before Undo is clicked
+		api.kitchen = {
+			...api.kitchen,
+			shopping: [
+				...api.kitchen.shopping,
+				{
+					id: 'partner-lemons',
+					name: 'lemons',
+					quantity: 3,
+					unit: 'each',
+					checked: false
+				}
+			]
+		};
+		await flushEffects();
+
+		const chatToastUndo = readToastUndo();
+		assert.equal(typeof chatToastUndo, 'function');
+		chatToastUndo!();
+		await flushEffects();
+
+		assert.equal(
+			api.kitchen.recipes.some((entry) => entry.id === stew.id),
+			false
+		);
+		assert.equal(
+			api.kitchen.shopping.some((entry) => entry.id === 'partner-lemons'),
+			true
+		);
+		assert.equal(chatTurn.actions![0]!.status, 'pending');
+		assert.equal(
+			chatRecipeDrafts.some((entry) => entry.id === stew.id),
+			true
+		);
+		assert.doesNotMatch(
+			butlerChatMod.pairButlerHistory(chatMessages, butlerChatMod.formatButlerMessage)[1]
+				?.content ?? '',
+			/\[User applied:/
+		);
+
+		// Switching account/household owner invalidates pending Undo across both statusStore and ButlerChat
+		await chat.send('Propose the stew once more');
+		await flushEffects();
+		const secondTurn = chatMessages.at(-1)!;
+		await chat.applyAction(secondTurn, secondTurn.actions![0]!);
+		await flushEffects();
+		assert.equal(secondTurn.actions![0]!.status, 'applied');
+		api.user = {
+			id: 'user-2',
+			name: 'Blair',
+			email: 'blair@example.com',
+			householdId: 'house-2'
+		};
+		await flushEffects();
+		assert.equal(readToastUndo(), null);
 	} finally {
 		harness.dispose();
 	}

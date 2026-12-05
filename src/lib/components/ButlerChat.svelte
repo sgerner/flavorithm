@@ -22,6 +22,7 @@
 	import { previewButlerCommand } from '#lib/butler-actions.ts';
 	import {
 		createButlerChat,
+		matchesButlerSnapshot,
 		type ButlerChatAction as Action,
 		type ButlerChatMessage as Message,
 		type ButlerChatResult,
@@ -60,7 +61,11 @@
 			signal?: AbortSignal,
 			recipeDrafts?: Recipe[]
 		) => Promise<ButlerChatResult | null>;
-		apply: (commands: unknown[], expectedSnapshot: string) => string | Promise<string>;
+		apply: (
+			commands: unknown[],
+			expectedSnapshot: string,
+			onUndo?: () => void
+		) => string | Promise<string>;
 	} = $props();
 	let recipeDrafts = $state<Recipe[]>([]);
 	let viewportStyle = $state('');
@@ -174,6 +179,9 @@
 		setBusy: (value) => {
 			busy = value;
 		},
+		setApplying: (value) => {
+			applying = value;
+		},
 		setError: (value) => {
 			error = value;
 		},
@@ -182,6 +190,9 @@
 			failedPrompt = value;
 		},
 		request: (prompt, history, signal, drafts) => request(prompt, history, signal, drafts),
+		apply: (commands, expectedSnapshot, onUndo) => apply(commands, expectedSnapshot, onUndo),
+		beforeApply: () => tick(),
+		onApplied: () => react('pleased', 2200),
 		timeoutMs: 100_000,
 		onSpeak: (duration) => react('speaking', duration),
 		onResetReaction: resetReaction,
@@ -266,32 +277,8 @@
 		await tick();
 		input?.focus();
 	}
-	async function applyAction(message: Message, action: Action) {
-		if (working || action.status !== 'pending' || !message.snapshot) return;
-		const token = chat.generation;
-		const activeOwner = owner;
-		applying = `${message.id}:${action.id}`;
-		error = '';
-		await tick();
-		if (!chat.alive || token !== chat.generation || activeOwner !== owner) return;
-		try {
-			if (message.snapshot !== JSON.stringify(kitchen))
-				throw new Error('Your kitchen changed. Ask Basil for an updated proposal.');
-			const snapshot = await apply(action.commands, message.snapshot);
-			if (!chat.alive || token !== chat.generation) return;
-			message.snapshot = snapshot;
-			const savedIds = action.commands.flatMap((command) =>
-				command.type === 'recipe.upsert' ? [command.recipe.id] : []
-			);
-			recipeDrafts = recipeDrafts.filter((recipe) => !savedIds.includes(recipe.id));
-			action.status = 'applied';
-			react('pleased', 2200);
-		} catch (e) {
-			if (chat.alive && token === chat.generation)
-				error = e instanceof Error ? e.message : 'The changes could not be applied.';
-		} finally {
-			if (chat.alive && token === chat.generation) applying = '';
-		}
+	function applyAction(message: Message, action: Action) {
+		return chat.applyAction(message, action);
 	}
 	function preview(command: unknown, batch: unknown[] = []): string {
 		return previewButlerCommand(command, kitchen, batch);
@@ -455,7 +442,7 @@
 												class="butler-primary action-button"
 												class:destructive={action.destructive}
 												onclick={() => applyAction(message, action)}
-												disabled={message.snapshot !== JSON.stringify(kitchen)}
+												disabled={!matchesButlerSnapshot(message.snapshot, kitchen)}
 												use:busyAction={working}
 												use:focusHandoff={{ target: '#butler-message' }}
 											>
@@ -492,7 +479,7 @@
 										>{/if}
 								</section>
 							{/each}
-							{#if message.actions.some((action) => action.status === 'pending') && message.snapshot !== JSON.stringify(kitchen)}<p
+							{#if message.actions.some((action) => action.status === 'pending') && !matchesButlerSnapshot(message.snapshot, kitchen)}<p
 									class="stale-proposal"
 								>
 									Kitchen changed. Ask Basil to update these actions.

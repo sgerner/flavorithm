@@ -10,7 +10,8 @@ function isPublicHttpsUrl(value: string): boolean {
 	try {
 		const url = new URL(value);
 		const valid = url.protocol === 'https:' && !url.username && !url.password;
-		if (valid && validPublicHttpsUrls.size < 1_024) {
+		if (valid) {
+			if (validPublicHttpsUrls.size >= 1_024) validPublicHttpsUrls.clear();
 			validPublicHttpsUrls.add(value);
 		}
 		return valid;
@@ -47,7 +48,7 @@ export const recipeSchema = z.object({
 	description: z.string().max(10_000),
 	image: z.union([publicUrlSchema, z.string().regex(COVER_PATH)]),
 	time: z.number().min(0).max(100_000),
-	servings: z.number().min(1).max(10_000),
+	servings: z.number().int().min(1).max(10_000),
 	difficulty: z.string().max(80),
 	cuisine: z.string().max(100),
 	tags: z.array(z.string().max(100)).max(100),
@@ -86,9 +87,9 @@ export const preferencesSchema = z.object({
 			budgetTokens: z.number().int().min(0).max(32_768).optional()
 		})
 		.optional(),
+	ratings: z.record(z.string().min(1).max(100), z.number().min(0).max(5)).optional(),
 	chatgptAccountId: z.string().max(100).optional(),
-	usePersonalAI: z.boolean().optional(),
-	ratings: z.record(z.string().min(1).max(100), z.number().min(0).max(5)).optional()
+	usePersonalAI: z.boolean().optional()
 });
 
 export const appStateSchema = z.object({
@@ -114,7 +115,7 @@ export const appStateSchema = z.object({
 				date: z.string().max(50),
 				slot: z.string().max(100),
 				recipeId: z.string().max(100),
-				servings: z.number().min(1).max(10_000),
+				servings: z.number().int().min(1).max(10_000),
 				completedAt: z.string().max(50).optional(),
 				leftoverServings: z.number().min(0).max(10_000).optional(),
 				pantryDeductions: z
@@ -191,6 +192,7 @@ function isFastValidRecipe(recipe: unknown): boolean {
 		!(isFastPublicUrl(recipe.image) || COVER_PATH.test(recipe.image)) ||
 		!isBoundedNumber(recipe.time, 0, 100_000) ||
 		!isBoundedNumber(recipe.servings, 1, 10_000) ||
+		!Number.isInteger(recipe.servings) ||
 		!isBoundedString(recipe.difficulty, 0, 80) ||
 		!isBoundedString(recipe.cuisine, 0, 100)
 	) {
@@ -294,6 +296,7 @@ function isFastValidKitchenState(value: unknown): boolean {
 			!isBoundedString(meal.slot, 0, 100) ||
 			!isBoundedString(meal.recipeId, 0, 100) ||
 			!isBoundedNumber(meal.servings, 1, 10_000) ||
+			!Number.isInteger(meal.servings) ||
 			(meal.completedAt !== undefined && !isBoundedString(meal.completedAt, 0, 50)) ||
 			(meal.leftoverServings !== undefined && !isBoundedNumber(meal.leftoverServings, 0, 10_000)) ||
 			(meal.sample !== undefined && typeof meal.sample !== 'boolean')
@@ -536,6 +539,7 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 				!(isFastPublicUrl(recipe.image) || COVER_PATH.test(recipe.image)) ||
 				!isBoundedNumber(recipe.time, 0, 100_000) ||
 				!isBoundedNumber(recipe.servings, 1, 10_000) ||
+				!Number.isInteger(recipe.servings) ||
 				!isBoundedString(recipe.difficulty, 0, 80) ||
 				!isBoundedString(recipe.cuisine, 0, 100)
 			) {
@@ -615,6 +619,7 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			!isBoundedString(meal.slot, 0, 100) ||
 			!isBoundedString(meal.recipeId, 0, 100) ||
 			!isBoundedNumber(meal.servings, 1, 10_000) ||
+			!Number.isInteger(meal.servings) ||
 			(meal.completedAt !== undefined && !isBoundedString(meal.completedAt, 0, 50)) ||
 			(meal.leftoverServings !== undefined && !isBoundedNumber(meal.leftoverServings, 0, 10_000)) ||
 			(meal.sample !== undefined && typeof meal.sample !== 'boolean')

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { COVER_PATH } from './cover-upload.ts';
 import type { AppState, Ingredient } from './types.ts';
 import { MAX_RECIPES } from './recipe-collection.ts';
 import { applyRecipeRating } from './recipe-detail.ts';
@@ -52,6 +53,8 @@ function isPublicHttpsButlerUrl(value: string): boolean {
 	}
 }
 
+const recipeImagePattern = /^(?:$|\/api\/recipe-covers\/[a-f0-9]{64}$|https:\/\/\S+$)/;
+
 export function isAllowedButlerSource(value: string): boolean {
 	const trimmed = value.trim();
 	if (!trimmed) return true;
@@ -98,23 +101,22 @@ function normalizeButlerRecipeAttribution(
 		...(sourceName !== undefined ? { sourceName } : {})
 	};
 }
+
 const recipe = z.object({
 	id,
 	title: z.string().trim().min(1).max(200),
 	description: text,
 	image: z
 		.string()
+		.trim()
 		.max(4000)
+		.regex(recipeImagePattern, 'Use a public HTTPS image URL or an uploaded recipe cover.')
 		.refine(
-			(value) =>
-				!value ||
-				value.startsWith('/recipe-covers/') ||
-				value.startsWith('/api/recipe-covers/') ||
-				/^https?:\/\//.test(value),
-			'Use an HTTP image URL or a recipe cover.'
+			(value) => !value || COVER_PATH.test(value) || isPublicHttpsButlerUrl(value),
+			'Use a public HTTPS image URL or an uploaded recipe cover.'
 		),
-	time: quantity,
-	servings: z.number().min(1).max(10000),
+	time: z.number().nonnegative().max(100000),
+	servings: z.number().int().min(1).max(10000),
 	difficulty: z.string().max(80),
 	cuisine: z.string().max(100),
 	tags: z.array(z.string().max(100)).max(100),
@@ -153,8 +155,8 @@ const pantry = z.object({
 	id,
 	name: z.string().trim().min(1).max(200),
 	quantity,
-	unit: z.string().max(40),
-	category: z.string().max(80),
+	unit: z.string().trim().min(1).max(40),
+	category: z.string().trim().min(1).max(100),
 	expires: z.union([date, z.literal('')]).optional(),
 	sample: z.boolean().optional(),
 	restockQuantity: z.number().positive().max(1000000).optional()
@@ -164,7 +166,7 @@ const meal = z.object({
 	date,
 	slot: z.enum(['Breakfast', 'Lunch', 'Dinner']),
 	recipeId: id,
-	servings: z.number().min(1).max(10000),
+	servings: z.number().int().min(1).max(10000),
 	completedAt: z.iso
 		.datetime()
 		.optional()

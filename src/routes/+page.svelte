@@ -256,7 +256,9 @@
 	import { applyButlerCommands } from '#lib/butler.ts';
 	import {
 		BUTLER_HISTORY_LIMIT,
+		matchesButlerSnapshot,
 		pairButlerHistory,
+		snapshotButlerKitchen,
 		type ButlerChatResult
 	} from '#lib/butler-chat.ts';
 	import RecipeEditor from '#lib/components/RecipeEditor.svelte';
@@ -318,11 +320,14 @@
 	} from '#lib/ai-connections.ts';
 	import {
 		applyScopedNutritionResult,
+		canonicalEqual,
 		clearSessionResetToken,
 		consumeHostAIDefaultNotice,
 		createScopedWorkflow,
 		entitledChatGPTAccountId,
+		hasKitchenUndoDelta,
 		isConnectivityLogoutError,
+		mergeKitchenUndo,
 		reconcileChatGPTPreferences,
 		resolveInitialResetToken,
 		runConcurrentModelCatalog,
@@ -4215,15 +4220,42 @@
 			throw new Error('The active kitchen changed. Ask Basil again.');
 		return result as ButlerChatResult;
 	}
-	function applyButler(commands: unknown[], expectedSnapshot: string) {
-		if (JSON.stringify(kitchen) !== expectedSnapshot) {
+	function applyButler(commands: unknown[], expectedSnapshot: string, onUndo?: () => void) {
+		if (!matchesButlerSnapshot(expectedSnapshot, kitchen)) {
 			throw new Error(
 				'Your kitchen changed since this proposal. Ask Basil for an updated proposal.'
 			);
 		}
 		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
-		const result = applyButlerCommands(JSON.parse(JSON.stringify(kitchen)), commands);
+		const result = applyButlerCommands(JSON.parse(JSON.stringify(previousKitchen)), commands);
+		const commandAppliedState = JSON.parse(JSON.stringify(result.state)) as AppState;
 		replaceKitchen(result.state);
+		if (pantryDraft) {
+			const prevPantryItem = previousKitchen.pantry.find((item) => item.id === pantryDraft!.id);
+			const nextPantryItem = kitchen.pantry.find((item) => item.id === pantryDraft!.id);
+			if (!nextPantryItem || !canonicalEqual(prevPantryItem, nextPantryItem)) {
+				pantryDraft = null;
+				pantryEditSubmitted = false;
+			}
+		}
+		if (editingShoppingId) {
+			const prevShoppingItem = previousKitchen.shopping.find(
+				(entry) => entry.id === editingShoppingId
+			);
+			const nextShoppingItem = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
+			if (!nextShoppingItem || !canonicalEqual(prevShoppingItem, nextShoppingItem)) {
+				clearEditingShoppingState();
+			}
+		}
+		if (
+			modal === 'cookMeal' &&
+			(cookingMealId
+				? !kitchen.meals.some((item) => item.id === cookingMealId && !item.completedAt)
+				: !cookingRecipeId || !kitchen.recipes.some((entry) => entry.id === cookingRecipeId))
+		) {
+			resetMealDialogState();
+			openModal('');
+		}
 		for (const effect of result.effects) {
 			if (effect.type === 'navigate') navigate(effect.page);
 			else if (effect.type === 'recipe.open') {
@@ -4279,12 +4311,47 @@
 				openButlerControl(effect.action);
 			}
 		}
-		const appliedSnapshot = JSON.stringify(kitchen);
-		notify('Basil’s changes applied.', () => {
-			if (JSON.stringify(kitchen) === appliedSnapshot) {
-				replaceKitchen(previousKitchen);
-			} else notify('Your kitchen changed again. Review the current values before editing.');
-		});
+		const appliedSnapshot = snapshotButlerKitchen(kitchen);
+		if (hasKitchenUndoDelta(previousKitchen, commandAppliedState)) {
+			notify('Basil’s changes applied.', () => {
+				const beforeUndoKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+				const reverted = mergeKitchenUndo(commandAppliedState, previousKitchen, beforeUndoKitchen);
+				if (reverted) {
+					replaceKitchen(reverted);
+					if (pantryDraft) {
+						const beforePantryItem = beforeUndoKitchen.pantry.find(
+							(item) => item.id === pantryDraft!.id
+						);
+						const afterPantryItem = kitchen.pantry.find((item) => item.id === pantryDraft!.id);
+						if (!afterPantryItem || !canonicalEqual(beforePantryItem, afterPantryItem)) {
+							pantryDraft = null;
+							pantryEditSubmitted = false;
+						}
+					}
+					if (editingShoppingId) {
+						const beforeShoppingItem = beforeUndoKitchen.shopping.find(
+							(entry) => entry.id === editingShoppingId
+						);
+						const afterShoppingItem = kitchen.shopping.find(
+							(entry) => entry.id === editingShoppingId
+						);
+						if (!afterShoppingItem || !canonicalEqual(beforeShoppingItem, afterShoppingItem)) {
+							clearEditingShoppingState();
+						}
+					}
+					if (
+						modal === 'cookMeal' &&
+						(cookingMealId
+							? !kitchen.meals.some((item) => item.id === cookingMealId && !item.completedAt)
+							: !cookingRecipeId || !kitchen.recipes.some((entry) => entry.id === cookingRecipeId))
+					) {
+						resetMealDialogState();
+						openModal('');
+					}
+					onUndo?.();
+				} else notify('Your kitchen changed again. Review the current values before editing.');
+			});
+		}
 		return appliedSnapshot;
 	}
 	function openButlerControl(target: string) {

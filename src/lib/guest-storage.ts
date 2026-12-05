@@ -122,7 +122,7 @@ function sanitizePantry(value: unknown, fallback: Ingredient[]): Ingredient[] {
 		const quantity = clampNumber(raw.quantity, 0, 1_000_000, 0);
 		const unit = (typeof raw.unit === 'string' ? raw.unit.trim().slice(0, 40) : '') || 'piece';
 		const category =
-			typeof raw.category === 'string' ? raw.category.slice(0, 100) || 'Pantry' : 'Pantry';
+			typeof raw.category === 'string' ? raw.category.trim().slice(0, 100) || 'Pantry' : 'Pantry';
 		const expires = typeof raw.expires === 'string' ? raw.expires.trim().slice(0, 50) : '';
 		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
 		const parsedRestock = parseFiniteNumber(raw.restockQuantity);
@@ -168,7 +168,7 @@ function sanitizeRecipes(value: unknown, fallback: Recipe[]): Recipe[] {
 		const description = clampString(raw.description, 10_000);
 		const image = sanitizeImage(raw.image);
 		const time = clampNumber(raw.time, 0, 100_000, 0);
-		const servings = clampNumber(raw.servings, 1, 10_000, 2);
+		const servings = Math.round(clampNumber(raw.servings, 1, 10_000, 2));
 		const difficulty = clampString(raw.difficulty, 80);
 		const cuisine = clampString(raw.cuisine, 100);
 		const tags = Array.isArray(raw.tags)
@@ -281,7 +281,7 @@ function sanitizeMeals(value: unknown, fallback: Meal[]): Meal[] {
 		const date = clampString(raw.date, 50);
 		const slot = clampString(raw.slot, 100, 'Dinner');
 		const recipeId = clampString(raw.recipeId, 100);
-		const servings = clampNumber(raw.servings, 1, 10_000, 2);
+		const servings = Math.round(clampNumber(raw.servings, 1, 10_000, 2));
 		const completedAt =
 			typeof raw.completedAt === 'string' && raw.completedAt.trim()
 				? raw.completedAt.trim().slice(0, 50)
@@ -424,13 +424,15 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 
 	let ratings: Record<string, number> | undefined;
 	if (isRecord(value.ratings)) {
-		ratings = {};
+		const entries: Array<[string, number]> = [];
 		for (const [rawKey, rawScore] of Object.entries(value.ratings)) {
 			const key = rawKey.trim().slice(0, 100);
 			const parsed = parseFiniteNumber(rawScore);
 			if (!key || parsed === undefined) continue;
-			ratings[key] = Math.min(5, Math.max(0, parsed));
+			entries.push([key, Math.min(5, Math.max(0, parsed))]);
 		}
+		entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+		ratings = Object.fromEntries(entries);
 	}
 
 	return {
@@ -445,9 +447,9 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 		provider,
 		model,
 		...(reasoning !== undefined ? { reasoning } : {}),
+		...(ratings !== undefined ? { ratings } : {}),
 		...(chatgptAccountId !== undefined ? { chatgptAccountId } : {}),
-		...(usePersonalAI !== undefined ? { usePersonalAI } : {}),
-		...(ratings !== undefined ? { ratings } : {})
+		...(usePersonalAI !== undefined ? { usePersonalAI } : {})
 	};
 }
 
