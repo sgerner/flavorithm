@@ -113,7 +113,12 @@ type ConnectionHarnessApi = {
 	readonly connectionPoll: ConnectionPollHandle | undefined;
 	readonly connectionPopup: MockPopup | null;
 	readonly connectionAttempt: number;
-	readonly aiController: AbortController | undefined;
+	readonly generateBusy: boolean;
+	readonly nutritionBusy: boolean;
+	readonly searchBusy: boolean;
+	readonly generateWorkflow: clientWorkflowsMod.ScopedWorkflow;
+	readonly nutritionWorkflow: clientWorkflowsMod.ScopedWorkflow<string>;
+	readonly searchWorkflow: clientWorkflowsMod.ScopedWorkflow;
 	pendingAIContinuation: PendingAIContinuation | null;
 	resumeDialog: ResumeDialog;
 	readonly importSession: {
@@ -128,7 +133,6 @@ type ConnectionHarnessApi = {
 	readonly toast: string;
 	clearPendingAIState: () => void;
 	clearAIConnectionState: () => void;
-	startAIRequest: () => AbortController;
 	refreshConnections: () => Promise<void>;
 	refreshAISettings: () => Promise<void>;
 	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
@@ -177,7 +181,12 @@ function injectConnectionHook(svelteSource: string): string {
 		get connectionPoll() { return connectionPoll; },
 		get connectionPopup() { return connectionPopup; },
 		get connectionAttempt() { return connectionAttempt; },
-		get aiController() { return aiController; },
+		get generateBusy() { return generateBusy; },
+		get nutritionBusy() { return nutritionBusy; },
+		get searchBusy() { return searchBusy; },
+		get generateWorkflow() { return generateWorkflow; },
+		get nutritionWorkflow() { return nutritionWorkflow; },
+		get searchWorkflow() { return searchWorkflow; },
 		get pendingAIContinuation() { return pendingAIContinuation; },
 		set pendingAIContinuation(value: PendingAIContinuation | null) { pendingAIContinuation = value; },
 		get resumeDialog() { return resumeDialog; },
@@ -186,7 +195,6 @@ function injectConnectionHook(svelteSource: string): string {
 		get toast() { return statusStore.state.toast?.message ?? ''; },
 		clearPendingAIState,
 		clearAIConnectionState,
-		startAIRequest,
 		refreshConnections,
 		refreshAISettings,
 		openSettings,
@@ -684,14 +692,26 @@ test('reset and cancel helpers teardown polls, popups, and pending device logins
 	assert.equal(readApi().connectionPoll?.active, true);
 	assert.equal(harness.popups[0]?.closeCalls, 0);
 
-	// 4. clearAIConnectionState stops poll, closes popup, and aborts active aiController while keeping clearPendingAIState separate
+	// 4. clearAIConnectionState stops poll, closes popup, and aborts active scoped workflows while keeping clearPendingAIState separate
 	harness.api.apiKey = 'sk-secret';
-	const activeController = harness.api.startAIRequest();
-	assert.equal(activeController.signal.aborted, false);
-	assert.equal(readApi().aiController, activeController);
+	const owner = { userId: 'user-1', householdId: 'house-1' };
+	const genAttempt = harness.api.generateWorkflow.start(owner, undefined);
+	const nutAttempt = harness.api.nutritionWorkflow.start(owner, 'recipe-1');
+	const searchAttempt = harness.api.searchWorkflow.start(owner, undefined);
+	assert.ok(genAttempt && nutAttempt && searchAttempt);
+	assert.equal(genAttempt.signal.aborted, false);
+	assert.equal(nutAttempt.signal.aborted, false);
+	assert.equal(searchAttempt.signal.aborted, false);
+	assert.equal(readApi().generateBusy, true);
+	assert.equal(readApi().nutritionBusy, true);
+	assert.equal(readApi().searchBusy, true);
 	harness.api.clearAIConnectionState();
-	assert.equal(activeController.signal.aborted, true);
-	assert.equal(readApi().aiController, undefined);
+	assert.equal(genAttempt.signal.aborted, true);
+	assert.equal(nutAttempt.signal.aborted, true);
+	assert.equal(searchAttempt.signal.aborted, true);
+	assert.equal(readApi().generateBusy, false);
+	assert.equal(readApi().nutritionBusy, false);
+	assert.equal(readApi().searchBusy, false);
 	assert.equal(readApi().connectionAttempt, attemptDuringOAuth + 1);
 	assert.equal(readApi().connectionActive, false);
 	assert.equal(readApi().connectionBusy, false);
