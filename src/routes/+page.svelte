@@ -249,7 +249,7 @@
 		normalizeLabelPart,
 		prefixSafeLabel
 	} from '#lib/aria-labels.ts';
-	import { applyRecipeRating, bookmarkLabel } from '#lib/recipe-detail.ts';
+	import { applyRecipeRating, bookmarkLabel, parseNutritionEstimate } from '#lib/recipe-detail.ts';
 	import RecipeDetail from '#lib/components/RecipeDetail.svelte';
 	import SearchPicker from '#lib/components/SearchPicker.svelte';
 	import ButlerChat from '#lib/components/ButlerChat.svelte';
@@ -317,7 +317,6 @@
 		type ConnectionPollHandle
 	} from '#lib/ai-connections.ts';
 	import {
-		applyScopedNutritionResult,
 		clearSessionResetToken,
 		consumeHostAIDefaultNotice,
 		createScopedWorkflow,
@@ -353,15 +352,23 @@
 		parseStructuredRecipeText
 	} from '#lib/recipe-scraper.ts';
 	import {
+		applyApprovedNutrition,
+		applyGeneratedBatchSave,
 		applyImportedRecipeSave,
 		canAppendImportTranscript,
+		emptyGeneratedBatch,
 		invalidateImportSessionUndo,
+		isReviewingGeneratedBatch,
 		isReviewingImportDraft,
 		registerImportSessionUndo,
-		replaceImportSessionWithUrl
+		replaceImportSessionWithUrl,
+		stageGeneratedRecipes,
+		toggleGeneratedCandidate,
+		type GeneratedRecipeBatch
 	} from '#lib/import-session.ts';
 	import {
 		createDraftBaseline,
+		hasIngredientsOrServingsChanged,
 		isValidServings,
 		MAX_SERVINGS,
 		type RecipeDraftBaseline
@@ -617,19 +624,24 @@
 		if (imageInput) imageInput.value = '';
 		if (!silent && wasBusy) notify('Photo scan cancelled.');
 	}
-	function cancelGenerate() {
+	let generatedBatch = $state<GeneratedRecipeBatch>(emptyGeneratedBatch());
+	let generateReviewHeading = $state<HTMLHeadingElement>();
+	let pendingNutrition = $state<{ recipeId: string; nutrition: Recipe['nutrition'] } | null>(null);
+	function cancelGenerate(clearBatch: boolean | Event = false) {
 		if (generateWorkflow.cancel() && modal === 'generate') error = '';
+		if (clearBatch === true) generatedBatch = emptyGeneratedBatch();
 	}
-	function cancelNutrition() {
+	function cancelNutrition(clearStaged: boolean | Event = true) {
 		nutritionWorkflow.cancel();
+		if (clearStaged !== false) pendingNutrition = null;
 	}
 	function cancelSearch() {
 		if (searchWorkflow.cancel() && modal === 'search') error = '';
 	}
 	function cancelAllAIWorkflows() {
 		cancelScan(true);
-		generateWorkflow.cancel();
-		nutritionWorkflow.cancel();
+		cancelGenerate(true);
+		cancelNutrition(true);
 		searchWorkflow.cancel();
 	}
 	let mobileNav = $state(false);
@@ -723,14 +735,24 @@
 		}
 	});
 	$effect(() => {
+		const detailInert = isRecipeDetailInert(modal, editingRecipe);
 		if (
 			nutritionBusy &&
 			(!selected ||
 				selected.id !== nutritionRecipeId ||
-				Boolean(modal) ||
+				detailInert ||
 				!kitchen.recipes.some((recipe) => recipe.id === nutritionRecipeId))
 		) {
 			nutritionWorkflow.cancel();
+		}
+		const stagedRecipeId = pendingNutrition?.recipeId;
+		if (
+			stagedRecipeId &&
+			(!selected ||
+				selected.id !== stagedRecipeId ||
+				!kitchen.recipes.some((recipe) => recipe.id === stagedRecipeId))
+		) {
+			pendingNutrition = null;
 		}
 	});
 	const cuisineChoices = [
@@ -761,7 +783,7 @@
 		selectedId = id;
 	}
 	function closeRecipeDetail() {
-		cancelNutrition();
+		cancelNutrition(true);
 		openRecipeDetail(null);
 	}
 	function startRecipeEditor(draft: Recipe, mode: 'create' | 'edit') {
@@ -823,6 +845,7 @@
 		nutritionWorkflow.cancel();
 		const cleared = clearRecipeSubflowState();
 		if (!preserveSelected) {
+			cancelNutrition(true);
 			detailReturnFocus = null;
 			selectedId = cleared.selectedId;
 			selectedMealServings = cleared.selectedMealServings;
@@ -2137,6 +2160,8 @@
 		if (lastPantryOwner && lastPantryOwner !== statusOwner) {
 			if (lastPantryOwner !== 'guest:') {
 				if (scanBusy) cancelScan(true);
+				cancelGenerate(true);
+				cancelNutrition(true);
 				pantryInput = '';
 				if (modal === 'pantry') modal = '';
 			}
@@ -2198,10 +2223,23 @@
 		}
 		if (modal && modal !== 'pantry') {
 			if (modal === 'generate') {
-				generateWorkflow.cancel();
-				prompt = '';
+				const wasGenerating = generateWorkflow.cancel();
+				if (!wasGenerating && generatedBatch.candidates.length === 0) {
+					prompt = '';
+				}
+			} else if (modal === 'search') {
+				searchWorkflow.cancel();
+				if (searchResults.length > 0) {
+					searchQuery = searchedQuery;
+				} else {
+					searchQuery = '';
+					searchedQuery = '';
+					hasSearchedOnline = false;
+				}
 			}
-			if (modal === 'search') searchWorkflow.cancel();
+			if (nutritionBusy) {
+				cancelNutrition(modal === 'plan');
+			}
 			if (
 				modal === 'settings' &&
 				(connectionActive ||
@@ -2220,7 +2258,8 @@
 			) {
 				resetMealDialogState();
 			}
-			if (modal === 'deleteRecipe') recipeToDelete = null;
+			if (modal === 'plan') plannedRecipeId = null;
+			if (modal === 'deleteRecipe') recipeToDeleteId = null;
 			if (modal === 'removeMember') memberToRemove = null;
 			if (modal === 'generate') resetGenerateDraft();
 			if (modal === 'household') clearActiveInvite();
@@ -2235,7 +2274,7 @@
 		formSubmitted = false;
 		error = '';
 		mobileNav = false;
-		modal = 'pantry';
+		openModal('pantry');
 	}
 	function dismissScanReview() {
 		scanReviewOwner = '';
@@ -3061,6 +3100,10 @@
 					if (previousOwner !== nextOwner && pendingAIContinuation?.kind !== 'scan' && scanBusy) {
 						cancelScan(true);
 					}
+					if (previousOwner !== nextOwner) {
+						cancelGenerate(true);
+						cancelNutrition(true);
+					}
 					if (
 						(scanReviewOwner && scanReviewOwner !== nextOwner) ||
 						(previousUser && previousOwner !== nextOwner)
@@ -3251,6 +3294,8 @@
 	}
 
 	function clearPendingAIState() {
+		cancelGenerate(true);
+		cancelNutrition(true);
 		pendingAIContinuation = null;
 		generateDraftReady = false;
 		stagedScanFile = null;
@@ -4006,7 +4051,7 @@
 		try {
 			return await request('/api/ai', buildPayload(useHost), 'POST', signal);
 		} catch (err) {
-			if (signal?.aborted) throw err;
+			if (signal?.aborted || (err as { name?: string })?.name === 'AbortError') throw err;
 			const status = (err as { status?: number })?.status;
 			const code = (err as { code?: string })?.code;
 			if (useHost && (status === 400 || code === 'host_ai_unavailable')) {
@@ -4091,7 +4136,7 @@
 		return targetServings;
 	}
 	function askBasilFromRecipe(recipe: Recipe, servings: number) {
-		cancelNutrition();
+		cancelNutrition(true);
 		pinnedButlerRecipeId = recipe.id;
 		resumeSelectedServings = servings;
 		pinnedButlerBaseServings = recipe.servings;
@@ -4416,30 +4461,95 @@
 			) {
 				return;
 			}
-			kitchen.recipes = insertRecipes(kitchen.recipes, result.recipes);
-			prompt = '';
-			resetGenerateDraft();
-			openModal('');
-			page = 'discover';
-			priorityPantryIds = [];
-			filter = 'For you';
-			selectedTags = [];
-			selectedCuisine = '';
-			notify('Recipes generated.');
+			const incoming = Array.isArray(result?.recipes) ? (result.recipes as Recipe[]) : [];
+			if (!incoming.length) {
+				throw new Error('The AI provider did not return any recipes to review.');
+			}
+			generatedBatch = stageGeneratedRecipes(incoming);
+			if (pendingAIContinuation?.kind === 'generate') pendingAIContinuation = null;
+			await tick();
+			generateReviewHeading?.focus();
 		} catch (e) {
 			if (
 				!generateWorkflow.isCurrent(attempt, user) ||
+				(e as { name?: string })?.name === 'AbortError' ||
 				(startedInGenerateModal && modal !== 'generate')
 			) {
 				return;
 			}
-			error = (e as Error).message;
+			error = (e as Error).message || 'Could not generate recipes.';
 			notify(error);
-			await tick();
-			if (modal === 'generate') focusFirstInvalid(dialogFormEl);
+			if (modal === 'generate') {
+				await tick();
+				focusFirstInvalid(dialogFormEl);
+			}
 		} finally {
 			generateWorkflow.finish(attempt.id);
 		}
+	}
+	function discardGeneratedBatch() {
+		generatedBatch = emptyGeneratedBatch();
+		error = '';
+	}
+	function saveGeneratedBatch() {
+		error = '';
+		let applied: ReturnType<typeof applyGeneratedBatchSave>;
+		try {
+			applied = applyGeneratedBatchSave(
+				$state.snapshot(kitchen),
+				$state.snapshot(generatedBatch),
+				prompt
+			);
+		} catch (e) {
+			error = (e as Error).message;
+			return;
+		}
+		const savedDraft = generateDraftReady
+			? {
+					maxTime: generateMaxTime,
+					diet: generateDiet,
+					allergies: generateAllergies
+				}
+			: null;
+		kitchen.recipes = applied.nextRecipes;
+		generatedBatch = applied.nextBatch;
+		prompt = '';
+		if (pendingAIContinuation?.kind === 'generate') pendingAIContinuation = null;
+		resetGenerateDraft();
+		resumeDialog = '';
+		openModal('');
+		const savedCount = applied.savedRecipes.length;
+		const savedIds = new Set(applied.savedRecipes.map((recipe) => recipe.id));
+		notify(
+			savedCount === 1
+				? '1 recipe saved to your collection.'
+				: `${savedCount} recipes saved to your collection.`,
+			() => {
+				const rolledBack = applied.rollback($state.snapshot(kitchen));
+				if (!rolledBack.ok) {
+					notify('Your kitchen changed again. Review the current values before editing.');
+					return;
+				}
+				kitchen = rolledBack.kitchen;
+				if (selectedId && savedIds.has(selectedId)) {
+					openRecipeDetail(null);
+				}
+				if (editingRecipeMode === 'edit' && editingRecipe && savedIds.has(editingRecipe.id)) {
+					closeRecipeEditor();
+				}
+				generatedBatch = rolledBack.batch;
+				prompt = rolledBack.prompt;
+				if (savedDraft) {
+					generateMaxTime = savedDraft.maxTime;
+					generateDiet = savedDraft.diet;
+					generateAllergies = savedDraft.allergies;
+					generateDraftReady = true;
+				}
+				resumeDialog = '';
+				error = '';
+				openModal('generate');
+			}
+		);
 	}
 	function openPantryPhotoScan() {
 		if (scanBusy || busy || voiceBusy || !imageInput) return;
@@ -4939,9 +5049,9 @@
 	}
 	function openNewRecipe() {
 		const trigger = activeFocusedElement();
-		generateWorkflow.cancel();
+		cancelGenerate(false);
 		searchWorkflow.cancel();
-		cancelNutrition();
+		cancelNutrition(true);
 		const blank = createBlankRecipe();
 		mobileNav = false;
 		resetMealDialogState();
@@ -4956,9 +5066,9 @@
 		editingRecipe = blank;
 	}
 	function openDuplicateRecipe(recipe: Recipe, servings?: number) {
-		generateWorkflow.cancel();
+		cancelGenerate(false);
 		searchWorkflow.cancel();
-		cancelNutrition();
+		cancelNutrition(true);
 		const source = kitchen.recipes.find((item) => item.id === recipe.id) ?? recipe;
 		const existingIds = new Set(kitchen.recipes.map((item) => item.id));
 		let nextId = crypto.randomUUID();
@@ -4977,7 +5087,7 @@
 	function openRecipeEditor(recipe: Recipe) {
 		const draft = recipeForEdit(kitchen, recipe.id);
 		if (!draft) return;
-		cancelNutrition();
+		cancelNutrition(true);
 		if (selectedId && selectedId !== recipe.id) openRecipeDetail(null);
 		clearPinnedButlerRecipe();
 		editingRecipeBaseline = null;
@@ -6150,7 +6260,7 @@
 		if (
 			!nutritionWorkflow.isReserved(reservedAttempt) ||
 			selected?.id !== targetId ||
-			Boolean(modal)
+			isRecipeDetailInert(modal, editingRecipe)
 		) {
 			nutritionWorkflow.cancel();
 			return;
@@ -6167,41 +6277,79 @@
 			if (
 				!nutritionWorkflow.isCurrent(attempt, user) ||
 				selected?.id !== targetId ||
-				Boolean(modal)
+				isRecipeDetailInert(modal, editingRecipe)
 			) {
 				return;
 			}
-			const updated = applyScopedNutritionResult({
-				recipes: kitchen.recipes,
-				selected,
-				targetRecipeId: targetId,
-				nutrition: result,
-				baseline
-			});
-			if (updated.invalid) {
-				throw new Error('The AI provider returned invalid nutrition values.');
+			const live = recipesById.get(targetId);
+			if (
+				!live ||
+				hasIngredientsOrServingsChanged(live, baseline) ||
+				hasIngredientsOrServingsChanged(selected, baseline)
+			) {
+				return;
 			}
-			if (!updated.applied) return;
-			kitchen.recipes = updated.recipes;
-			notify('Nutrition estimate refreshed, per serving.');
+			const parsed = parseNutritionEstimate(result);
+			if (!parsed) {
+				throw new Error('The AI nutrition estimate did not match the expected format.');
+			}
+			pendingNutrition = {
+				recipeId: targetId,
+				nutrition: parsed
+			};
+			if (pendingAIContinuation?.kind === 'nutrition') pendingAIContinuation = null;
 		} catch (e) {
 			if (
 				!nutritionWorkflow.isCurrent(attempt, user) ||
+				(e as { name?: string })?.name === 'AbortError' ||
 				selected?.id !== targetId ||
-				Boolean(modal)
+				isRecipeDetailInert(modal, editingRecipe)
 			) {
 				return;
 			}
-			notify((e as Error).message);
+			notify((e as Error).message || 'Could not estimate nutrition.');
 		} finally {
 			nutritionWorkflow.finish(attempt.id);
 		}
+	}
+	function discardStagedNutrition() {
+		pendingNutrition = null;
+	}
+	function applyStagedNutrition() {
+		if (!pendingNutrition) return;
+		const { recipeId, nutrition } = $state.snapshot(pendingNutrition);
+		let applied: ReturnType<typeof applyApprovedNutrition>;
+		try {
+			applied = applyApprovedNutrition($state.snapshot(kitchen), recipeId, nutrition);
+		} catch (e) {
+			notify((e as Error).message);
+			return;
+		}
+		kitchen.recipes = applied.nextRecipes;
+		pendingNutrition = null;
+		notify('Nutrition estimate updated, per serving.', () => {
+			const rolledBack = applied.rollback($state.snapshot(kitchen));
+			if (!rolledBack.ok) {
+				notify('Your kitchen changed again. Review the current values before editing.');
+				return;
+			}
+			kitchen = rolledBack.kitchen;
+			if (selectedId === recipeId && kitchen.recipes.some((item) => item.id === recipeId)) {
+				pendingNutrition = {
+					recipeId,
+					nutrition: { ...rolledBack.nutrition }
+				};
+			}
+		});
 	}
 	let recipeImport = $state<RecipeImport>();
 	function applyClosedModalState(next: ReturnType<typeof closeModalDialog<HouseholdMember>>) {
 		const closingModal = modal;
 		if (closingModal === 'generate') {
-			if (!generateWorkflow.cancel()) prompt = '';
+			const wasGenerating = generateWorkflow.cancel();
+			if (!wasGenerating && generatedBatch.candidates.length === 0) {
+				prompt = '';
+			}
 		} else if (closingModal === 'search') {
 			searchWorkflow.cancel();
 			if (searchResults.length > 0) {
@@ -6211,6 +6359,9 @@
 				searchedQuery = '';
 				hasSearchedOnline = false;
 			}
+		}
+		if (nutritionBusy) {
+			cancelNutrition(closingModal === 'plan');
 		}
 		if (
 			closingModal === 'settings' &&
@@ -6717,6 +6868,8 @@
 			return;
 		}
 		formSubmitted = false;
+		cancelGenerate(true);
+		cancelNutrition(true);
 		busy = true;
 		try {
 			syncing = true;
@@ -8855,7 +9008,12 @@
 			duplicate={(servings) => openDuplicateRecipe(selected!, servings)}
 			onaskbasil={(servings) => askBasilFromRecipe(selected!, servings)}
 			nutrition={refreshNutrition}
-			{cancelNutrition}
+			cancelNutrition={() => cancelNutrition(false)}
+			pendingNutrition={pendingNutrition?.recipeId === selected.id
+				? pendingNutrition.nutrition
+				: null}
+			applyNutrition={applyStagedNutrition}
+			discardNutrition={discardStagedNutrition}
 			edit={() => openRecipeEditor(selected!)}
 			remove={() => askDeleteRecipe(selected!)}
 			toggleHidden={() => toggleRecipeHidden(selected!)}
@@ -8863,7 +9021,7 @@
 			filterByCuisine={(cuisine) => applyCuisineBadge(cuisine, true)}
 			activeTags={selectedTags}
 			activeCuisine={selectedCuisine}
-			busy={nutritionBusy && nutritionRecipeId === selected.id}
+			busy={nutritionBusy && (!nutritionRecipeId || nutritionRecipeId === selected.id)}
 			rate={(n) => {
 				if (!selected) return;
 				kitchen.preferences.ratings = applyRecipeRating(selected, kitchen.preferences.ratings, n);
@@ -8901,7 +9059,8 @@
 				modal === 'pickRecipe' ||
 				modal === 'import' ||
 				modal === 'editMeal' ||
-				modal === 'cookMeal') &&
+				modal === 'cookMeal' ||
+				(modal === 'generate' && isReviewingGeneratedBatch(generatedBatch))) &&
 				'wide',
 			modal === 'import' && 'capture-dialog'
 		]
@@ -9243,93 +9402,212 @@
 					? 'Already have a kitchen? Sign in'
 					: 'New around here? Create an account'}</button
 			>
-		{:else if modal === 'generate'}<span class="dialog-spark">✴</span>
-			<h2>Generate recipes</h2>
-			<p class="muted">
-				Uses your pantry and preferences. Recipes may include additional ingredients.
-			</p>
-			<form novalidate bind:this={dialogFormEl} onsubmit={generate}>
-				<FormField
-					id="generate-prompt"
-					label="What are you in the mood for?"
-					helpIds={[
-						!usingHostAI && connectionModel.modelOmitted ? 'generate-omitted-model-help' : undefined
-					]}
-					errorId={error ? 'generate-form-error' : undefined}
-					invalid={Boolean(error)}
+		{:else if modal === 'generate'}{#if !isReviewingGeneratedBatch(generatedBatch)}<span
+					class="dialog-spark">✴</span
 				>
-					{#snippet children(field)}
-						<textarea
-							rows="3"
-							maxlength="2000"
-							bind:value={prompt}
-							placeholder="e.g. a spicy vegetarian dinner in 30 minutes"
-							{...field}></textarea>
-					{/snippet}
-				</FormField>
-				<div class="two-fields">
-					<FormField id="generate-time" label="Time to cook">
+				<h2>Generate recipes</h2>
+				<p class="muted">
+					Uses your pantry and preferences. Recipes may include additional ingredients.
+				</p>
+				<form novalidate bind:this={dialogFormEl} onsubmit={generate}>
+					<FormField
+						id="generate-prompt"
+						label="What are you in the mood for?"
+						helpIds={[
+							!usingHostAI && connectionModel.modelOmitted
+								? 'generate-omitted-model-help'
+								: undefined
+						]}
+						errorId={error ? 'generate-form-error' : undefined}
+						invalid={Boolean(error)}
+					>
 						{#snippet children(field)}
-							<select bind:value={generateMaxTime} {...field}
-								>{#each COOKING_TIME_OPTIONS as option}<option value={option.value}
-										>{option.label}</option
-									>{/each}</select
-							>
+							<textarea
+								rows="3"
+								maxlength="2000"
+								bind:value={prompt}
+								disabled={generateBusy}
+								placeholder="e.g. a spicy vegetarian dinner in 30 minutes"
+								{...field}></textarea>
 						{/snippet}
 					</FormField>
-					<FormField id="generate-diet" label="Dietary style">
+					<div class="two-fields">
+						<FormField id="generate-time" label="Time to cook">
+							{#snippet children(field)}
+								<select bind:value={generateMaxTime} disabled={generateBusy} {...field}
+									>{#each COOKING_TIME_OPTIONS as option}<option value={option.value}
+											>{option.label}</option
+										>{/each}</select
+								>
+							{/snippet}
+						</FormField>
+						<FormField id="generate-diet" label="Dietary style">
+							{#snippet children(field)}
+								<select bind:value={generateDiet} disabled={generateBusy} {...field}
+									>{#each DIET_OPTIONS as option}<option value={option.value}>{option.label}</option
+										>{/each}</select
+								>
+							{/snippet}
+						</FormField>
+					</div>
+					<FormField
+						id="generate-allergies"
+						label="Allergies & ingredients to avoid"
+						help="Checks ingredients and tags only (not steps or notes). Verify all ingredients, substitutions, and package labels before cooking."
+					>
 						{#snippet children(field)}
-							<select bind:value={generateDiet} {...field}
-								>{#each DIET_OPTIONS as option}<option value={option.value}>{option.label}</option
-									>{/each}</select
-							>
+							<input
+								bind:value={generateAllergies}
+								disabled={generateBusy}
+								maxlength={MAX_ALLERGIES_LENGTH}
+								placeholder="e.g. peanuts, shellfish"
+								{...field}
+							/>
 						{/snippet}
 					</FormField>
-				</div>
-				<FormField
-					id="generate-allergies"
-					label="Allergies & ingredients to avoid"
-					help="Checks ingredients and tags only (not steps or notes). Verify all ingredients, substitutions, and package labels before cooking."
-				>
-					{#snippet children(field)}
-						<input
-							bind:value={generateAllergies}
-							maxlength={MAX_ALLERGIES_LENGTH}
-							placeholder="e.g. peanuts, shellfish"
-							{...field}
-						/>
-					{/snippet}
-				</FormField>
-				{#if !usingHostAI && connectionModel.modelOmitted}<p
-						class="field-help"
-						id="generate-omitted-model-help"
-						role="status"
-					>
-						Model “{kitchen.preferences.model}” is not in the loaded catalog. Choose an available
-						model in Settings if generation fails.
-					</p>{/if}
-				{#if error}<p class="error" id="generate-form-error" role="alert">
-						{error}
-					</p>{/if}
-				<div class="dialog-submit-actions">
-					<button
-						type="submit"
-						class="primary full"
-						use:busyAction={generateBusy}
-						aria-busy={generateBusy}
-						><Sparkles size={18} aria-hidden="true" />{generateRecipesLabel(generateBusy)}</button
-					>
-					{#if generateBusy}<button
+					{#if !usingHostAI && connectionModel.modelOmitted}<p
+							class="field-help"
+							id="generate-omitted-model-help"
+							role="status"
+						>
+							Model “{kitchen.preferences.model}” is not in the loaded catalog. Choose an available
+							model in Settings if generation fails.
+						</p>{/if}
+					{#if error}<p class="error" id="generate-form-error" role="alert">
+							{error}
+						</p>{/if}
+					<div class="dialog-submit-actions">
+						<button
+							type="submit"
+							class="primary full"
+							use:busyAction={generateBusy}
+							aria-busy={generateBusy}
+							><Sparkles size={18} aria-hidden="true" />{generateRecipesLabel(generateBusy)}</button
+						>
+						{#if generateBusy}<button
+								type="button"
+								class="secondary cancel-workflow-button"
+								use:focusHandoff={{
+									within: '.dialog-submit-actions',
+									target: 'button[type="submit"]'
+								}}
+								onclick={() => cancelGenerate(false)}>Cancel</button
+							>{/if}
+					</div>
+					{#if generatedBatch.candidates.length > 0 && !generateBusy}<button
 							type="button"
-							class="secondary cancel-workflow-button"
-							use:focusHandoff={{
-								within: '.dialog-submit-actions',
-								target: 'button[type="submit"]'
-							}}
-							onclick={cancelGenerate}>Cancel</button
+							class="text-button generate-return"
+							use:focusHandoff={{ target: '#generate-review-heading', fallback: '.dialog-close' }}
+							onclick={() => {
+								error = '';
+								generatedBatch.reviewing = true;
+							}}>Return to generated recipes ({generatedBatch.candidates.length})</button
 						>{/if}
-				</div>
-			</form>
+				</form>
+			{:else}{@const selectedCount = generatedBatch.candidates.filter((item) =>
+					generatedBatch.selectedIds.includes(item.id)
+				).length}
+				<div class="generate-review" in:revealMotion>
+					<span class="dialog-spark">✴</span>
+					<div class="generate-review-header">
+						<div>
+							<h2 id="generate-review-heading" bind:this={generateReviewHeading} tabindex="-1">
+								Review generated recipes
+							</h2>
+							<p class="muted">
+								Choose the recipes you want to save to your collection ({selectedCount} of {generatedBatch
+									.candidates.length} selected).
+							</p>
+						</div>
+						<button
+							type="button"
+							class="secondary generate-discard"
+							use:focusHandoff={{ target: '#generate-prompt', fallback: '.dialog-close' }}
+							onclick={discardGeneratedBatch}>Discard</button
+						>
+					</div>
+					<div class="generated-candidates">
+						{#each generatedBatch.candidates as candidate, index (candidate.id)}{@const checkboxId = `generated-recipe-${index}`}{@const checked =
+								generatedBatch.selectedIds.includes(candidate.id)}
+							<article class="generated-candidate" class:unselected={!checked}>
+								<div class="generated-candidate-top">
+									<div>
+										{#if candidate.cuisine || candidate.difficulty}<div class="eyebrow">
+												{[candidate.cuisine, candidate.difficulty].filter(Boolean).join(' · ')}
+											</div>{/if}
+										<h3>{candidate.title}</h3>
+										{#if candidate.description}<p class="muted generated-candidate-desc">
+												{candidate.description}
+											</p>{/if}
+									</div>
+									<label class="generated-select-toggle" for={checkboxId}
+										><input
+											id={checkboxId}
+											type="checkbox"
+											{checked}
+											aria-invalid="false"
+											onchange={() => {
+												error = '';
+												generatedBatch.selectedIds = toggleGeneratedCandidate(
+													generatedBatch.selectedIds,
+													candidate.id
+												);
+											}}
+										/><span>{checked ? 'Selected' : 'Select'}</span></label
+									>
+								</div>
+								<div class="detail-meta">
+									<span><Clock size={15} aria-hidden="true" />{candidate.time} min</span><span
+										><Users size={15} aria-hidden="true" />{candidate.servings} servings</span
+									>
+								</div>
+								{#if candidate.tags.length}<ul class="recipe-tags">
+										{#each candidate.tags as tag}<li class="recipe-badge">{tag}</li>{/each}
+									</ul>{/if}
+								<div class="generated-candidate-columns">
+									<div>
+										<h4>Ingredients</h4>
+										<ul class="generated-ingredients">
+											{#each candidate.ingredients as item}<li>
+													<span>{formatRecipeQuantity(item.quantity)} {item.unit}</span>
+													{item.name}
+												</li>{/each}
+										</ul>
+									</div>
+									<div>
+										<h4>Steps</h4>
+										<ol class="generated-steps">
+											{#each candidate.steps as step}<li>{step}</li>{/each}
+										</ol>
+									</div>
+								</div>
+							</article>{/each}
+					</div>
+					{#if error}<p class="error" id="generate-review-error" role="alert">
+							{error}
+						</p>{/if}
+					<div class="draft-footer">
+						<button
+							type="button"
+							class="secondary"
+							use:focusHandoff={{ target: '#generate-prompt', fallback: '.dialog-close' }}
+							onclick={() => {
+								error = '';
+								generatedBatch.reviewing = false;
+							}}><ChevronLeft size={18} aria-hidden="true" />Back</button
+						><button
+							type="button"
+							class="primary"
+							disabled={selectedCount === 0}
+							onclick={saveGeneratedBatch}
+							><Check size={18} aria-hidden="true" />{selectedCount === 1
+								? 'Save 1 recipe'
+								: selectedCount > 1
+									? `Save ${selectedCount} recipes`
+									: 'Select recipes to save'}</button
+						>
+					</div>
+				</div>{/if}
 		{:else if modal === 'settings'}
 			<h2>Settings</h2>
 			<div class="settings-section">
@@ -11283,6 +11561,113 @@
 		.cancel-workflow-button {
 			flex: 1 1 100%;
 		}
+	}
+	.generate-return {
+		min-width: 44px;
+		min-height: 44px;
+		margin-top: 8px;
+	}
+	.generate-review-header {
+		display: flex;
+		align-items: flex-start;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 12px;
+		margin-bottom: 14px;
+	}
+	.generate-review-header h2 {
+		margin-bottom: 4px;
+	}
+	.generate-review-header p {
+		margin: 0;
+	}
+	.generate-discard {
+		min-width: 44px;
+		min-height: 44px;
+	}
+	.generated-candidates {
+		display: grid;
+		gap: 14px;
+		margin-bottom: 14px;
+	}
+	.generated-candidate {
+		padding: 16px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+		display: grid;
+		gap: 10px;
+	}
+	.generated-candidate.unselected {
+		opacity: 0.72;
+	}
+	.generated-candidate-top {
+		display: flex;
+		align-items: flex-start;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 12px;
+	}
+	.generated-candidate-top > div {
+		flex: 1 1 190px;
+		min-width: 0;
+	}
+	.generated-candidate-top h3 {
+		margin: 0 0 4px;
+		font-size: 18px;
+	}
+	.generated-candidate-desc {
+		margin: 0;
+		font-size: 14px;
+	}
+	.generated-select-toggle {
+		display: inline-flex;
+		flex: 0 0 auto;
+		width: fit-content;
+		align-items: center;
+		gap: 8px;
+		min-width: 44px;
+		min-height: 44px;
+		padding: 8px 12px;
+		background: var(--surface);
+		border: 1px solid var(--control-border);
+		color: var(--ink);
+		font-size: 14px;
+		font-weight: 600;
+		cursor: pointer;
+		white-space: nowrap;
+	}
+	.generated-select-toggle input {
+		width: 18px;
+		height: 18px;
+		margin: 0;
+	}
+	.generated-candidate-columns {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+		gap: 14px;
+		padding-top: 8px;
+		border-top: 1px solid var(--line);
+	}
+	.generated-candidate-columns h4 {
+		margin: 0 0 6px;
+		font-size: 14px;
+	}
+	.generated-ingredients,
+	.generated-steps {
+		margin: 0;
+		padding-left: 18px;
+		display: grid;
+		gap: 4px;
+		font-size: 14px;
+		color: var(--ink);
+	}
+	.generated-ingredients {
+		list-style: none;
+		padding-left: 0;
+	}
+	.generated-ingredients span {
+		color: var(--muted);
+		font-variant-numeric: tabular-nums;
 	}
 	@media (forced-colors: active) {
 		.pantry-section-heading :global(.pantry-section-toggle) {
