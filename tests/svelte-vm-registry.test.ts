@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { parse } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import ts from 'typescript';
 import {
@@ -21,11 +22,19 @@ import {
 	svelteClient
 } from './helpers/svelte-vm-registry.ts';
 
-function extractRuntimeImportsFromSvelte(svelteSource: string): string[] {
-	const scriptBlocks = Array.from(
-		svelteSource.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g),
-		(match) => match[1] ?? ''
-	);
+function extractRuntimeImportsFromSvelte(
+	svelteSource: string,
+	filename = 'Component.svelte'
+): string[] {
+	const ast = parse(svelteSource, { filename, modern: true });
+	const scriptBlocks: string[] = [];
+	for (const scriptNode of [ast.module, ast.instance]) {
+		if (!scriptNode) continue;
+		const range = scriptNode.content as { start?: number; end?: number };
+		if (typeof range.start === 'number' && typeof range.end === 'number') {
+			scriptBlocks.push(svelteSource.slice(range.start, range.end));
+		}
+	}
 	const specifiers = new Set<string>();
 	for (const block of scriptBlocks) {
 		const sf = ts.createSourceFile('component.ts', block, ts.ScriptTarget.ES2022, true);
@@ -60,9 +69,28 @@ function extractRuntimeImportsFromSvelte(svelteSource: string): string[] {
 
 test('createPageModulePreset matches src/routes/+page.svelte runtime imports without stale entries', () => {
 	const pageSource = readRepoFile('src/routes/+page.svelte');
-	const actualRuntimeImports = extractRuntimeImportsFromSvelte(pageSource);
+	const actualRuntimeImports = extractRuntimeImportsFromSvelte(
+		pageSource,
+		'src/routes/+page.svelte'
+	);
 	const preset = createPageModulePreset();
 	const presetKeys = Object.keys(preset).sort();
+
+	assert.deepEqual(
+		extractRuntimeImportsFromSvelte(
+			`<!-- <script>import '#lib/commented-out.ts';</script> -->
+<script module lang="ts">
+	import type { Recipe } from '#lib/types.ts';
+	import { emptyImportSession } from '#lib/import-session.ts';
+</script>
+<script lang="ts">
+	import { type User, defaultKitchen } from '#lib/data.ts';
+</script>
+<p>{emptyImportSession.mode}</p>`,
+			'SampleImports.svelte'
+		),
+		['#lib/data.ts', '#lib/import-session.ts']
+	);
 
 	assert.equal(
 		'#lib/state-schema.ts' in preset,
