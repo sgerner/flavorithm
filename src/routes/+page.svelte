@@ -2529,9 +2529,13 @@
 						throw Object.assign(new Error(data.error || 'Could not load your kitchen.'), {
 							status: response.status
 						});
+					const nextEtag = response.headers.get('etag') || '';
+					if (user?.id === owner.id && user?.householdId === owner.householdId) {
+						stateEtag = data.state ? nextEtag || null : null;
+					}
 					return {
 						state: data.state || createNewUserState(),
-						etag: response.headers.get('etag') || '',
+						etag: nextEtag,
 						userId: data.userId,
 						householdId: data.householdId
 					};
@@ -2554,7 +2558,11 @@
 						throw Object.assign(new Error(data.error || 'Could not sync your kitchen.'), {
 							status: response.status
 						});
-					return { state: data.state, etag: response.headers.get('etag') || '' };
+					const nextEtag = response.headers.get('etag') || '';
+					if (user?.id === owner.id && user?.householdId === owner.householdId) {
+						stateEtag = data.state ? nextEtag || null : null;
+					}
+					return { state: data.state, etag: nextEtag };
 				}
 			})
 		});

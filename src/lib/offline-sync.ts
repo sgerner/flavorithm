@@ -201,7 +201,7 @@ export function readQuarantinedJournal(
 	return entries;
 }
 
-function isFoldedJournalRef(value: unknown): value is FoldedJournalRef {
+export function isFoldedJournalRef(value: unknown): value is FoldedJournalRef {
 	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
 	const ref = value as Partial<FoldedJournalRef>;
 	return (
@@ -2780,7 +2780,7 @@ function assertSameSyncIdentity(
 	}
 }
 
-function matchesFoldedRef(record: PendingJournalRecord, ref: FoldedJournalRef): boolean {
+export function matchesFoldedRef(record: PendingJournalRecord, ref: FoldedJournalRef): boolean {
 	if (record.writerId !== ref.writerId) return false;
 	if (ref.writeId !== undefined || record.pending.writeId !== undefined) {
 		return Boolean(ref.writeId && record.pending.writeId && ref.writeId === record.pending.writeId);
@@ -3930,6 +3930,21 @@ function prepareMergedStateForPut(mergedState: AppState, remoteState: AppState):
 	return repairLegacyKitchenState(mergedState, remoteState) ?? sanitizeKitchenState(mergedState);
 }
 
+export type KitchenSyncBaseline = {
+	state: AppState;
+	etag: string | null;
+};
+
+export type KitchenSyncOptions = {
+	baseline?: KitchenSyncBaseline | null;
+	reviewedState?: AppState | null;
+	reviewedWriters?: readonly FoldedJournalRef[] | null;
+};
+
+function hasNonEmptyEtag(etag: string | null | undefined): etag is string {
+	return typeof etag === 'string' && etag.trim().length > 0;
+}
+
 export function captureJournalWriterRefs(records: PendingJournalRecord[]): FoldedJournalRef[] {
 	return filterUnfoldedJournalRecords(records).map((record) => ({
 		writerId: record.writerId,
@@ -3949,14 +3964,22 @@ export function matchesReviewedJournalWriters(
 	return unfolded.every((record) => reviewedWriters.some((ref) => matchesFoldedRef(record, ref)));
 }
 
-/** Reconcile every account-scoped writer delta against current server state before the write. */
+/** Reconcile account-scoped writer deltas using optimistic conditional writes when a baseline is confirmed. */
 export async function syncPendingKitchenJournal(
 	records: PendingJournalRecord[],
 	transport: KitchenTransport,
 	prefer?: 'local' | 'remote',
 	reviewedEtag?: string | null,
-	reviewedWriters?: readonly FoldedJournalRef[] | null
+	optionsOrReviewedWriters?: KitchenSyncOptions | readonly FoldedJournalRef[] | null
 ): Promise<KitchenSyncResult> {
+	const options: KitchenSyncOptions | undefined =
+		optionsOrReviewedWriters && !Array.isArray(optionsOrReviewedWriters)
+			? (optionsOrReviewedWriters as KitchenSyncOptions)
+			: undefined;
+	const reviewedWriters: readonly FoldedJournalRef[] | null | undefined =
+		optionsOrReviewedWriters === null || Array.isArray(optionsOrReviewedWriters)
+			? optionsOrReviewedWriters
+			: options?.reviewedWriters;
 	const identity = { ...transport.identity };
 	if (!records.length) throw new Error('There are no offline changes to sync.');
 	for (const record of records) {
@@ -3965,15 +3988,50 @@ export async function syncPendingKitchenJournal(
 			householdId: record.pending.householdId
 		});
 	}
+	const unfoldedRecords = filterUnfoldedJournalRecords(records);
 	if (prefer) {
+		const firstActive = unfoldedRecords.length
+			? orderPendingJournalRecords(unfoldedRecords)[0]
+			: records[0];
 		const expectedEtag =
-			reviewedEtag !== undefined ? reviewedEtag : (records[0]?.pending.etag ?? null);
+			reviewedEtag !== undefined ? reviewedEtag : (firstActive?.pending.etag ?? null);
+		const reviewedState = options?.reviewedState ?? null;
+		const initialWritersMatch =
+			reviewedWriters === undefined || matchesReviewedJournalWriters(records, reviewedWriters);
+		if (hasNonEmptyEtag(expectedEtag) && reviewedState && initialWritersMatch) {
+			const resolved = mergePendingKitchenJournal(records, reviewedState, prefer);
+			assertSameSyncIdentity(identity, transport.identity);
+			try {
+				const result = await transport.put(
+					prepareMergedStateForPut(resolved.state, reviewedState),
+					expectedEtag
+				);
+				assertSameSyncIdentity(identity, transport.identity);
+				return { ...result, conflicts: [], saved: true };
+			} catch (error) {
+				if ((error as { status?: number }).status !== 412) throw error;
+				assertSameSyncIdentity(identity, transport.identity);
+				const latest = await transport.get();
+				assertSameSyncIdentity(identity, latest);
+				assertSameSyncIdentity(identity, transport.identity);
+				const recomputed = mergePendingKitchenJournal(records, latest.state);
+				return {
+					state: recomputed.state,
+					etag: latest.etag,
+					conflicts: recomputed.conflicts,
+					saved: false,
+					staleEtag: true,
+					remoteState: cloneKitchenValue(latest.state)
+				};
+			}
+		}
+		assertSameSyncIdentity(identity, transport.identity);
 		const remote = await transport.get();
 		assertSameSyncIdentity(identity, remote);
 		assertSameSyncIdentity(identity, transport.identity);
 		const writersMatch =
 			reviewedWriters === undefined || matchesReviewedJournalWriters(records, reviewedWriters);
-		if (typeof expectedEtag !== 'string' || remote.etag !== expectedEtag || !writersMatch) {
+		if (!hasNonEmptyEtag(expectedEtag) || remote.etag !== expectedEtag || !writersMatch) {
 			const recomputed = mergePendingKitchenJournal(records, remote.state);
 			return {
 				state: recomputed.state,
@@ -3986,13 +4044,16 @@ export async function syncPendingKitchenJournal(
 		}
 		const resolved = mergePendingKitchenJournal(records, remote.state, prefer);
 		try {
+			assertSameSyncIdentity(identity, transport.identity);
 			const result = await transport.put(
 				prepareMergedStateForPut(resolved.state, remote.state),
 				expectedEtag
 			);
+			assertSameSyncIdentity(identity, transport.identity);
 			return { ...result, conflicts: [], saved: true };
 		} catch (error) {
 			if ((error as { status?: number }).status !== 412) throw error;
+			assertSameSyncIdentity(identity, transport.identity);
 			const latest = await transport.get();
 			assertSameSyncIdentity(identity, latest);
 			assertSameSyncIdentity(identity, transport.identity);
@@ -4007,7 +4068,40 @@ export async function syncPendingKitchenJournal(
 			};
 		}
 	}
+	const baseline = options?.baseline ?? null;
+	const baselineEtag = baseline?.etag;
+	const activeRecords = unfoldedRecords.length ? unfoldedRecords : records;
+	const canAttemptOptimisticPut =
+		baseline !== null &&
+		hasNonEmptyEtag(baselineEtag) &&
+		activeRecords.every((record) => hasNonEmptyEtag(record.pending.etag));
+	const optimisticMerge =
+		canAttemptOptimisticPut && baseline
+			? mergePendingKitchenJournal(records, baseline.state)
+			: null;
+	const useOptimisticAttempt = Boolean(optimisticMerge && !optimisticMerge.conflicts.length);
 	for (let attempt = 0; attempt < 3; attempt += 1) {
+		if (
+			attempt === 0 &&
+			useOptimisticAttempt &&
+			baseline &&
+			hasNonEmptyEtag(baselineEtag) &&
+			optimisticMerge
+		) {
+			assertSameSyncIdentity(identity, transport.identity);
+			try {
+				const result = await transport.put(
+					prepareMergedStateForPut(optimisticMerge.state, baseline.state),
+					baselineEtag
+				);
+				assertSameSyncIdentity(identity, transport.identity);
+				return { ...result, conflicts: [], saved: true };
+			} catch (error) {
+				if ((error as { status?: number }).status !== 412) throw error;
+				continue;
+			}
+		}
+		assertSameSyncIdentity(identity, transport.identity);
 		const remote = await transport.get();
 		assertSameSyncIdentity(identity, remote);
 		assertSameSyncIdentity(identity, transport.identity);
@@ -4022,10 +4116,12 @@ export async function syncPendingKitchenJournal(
 			};
 		}
 		try {
+			assertSameSyncIdentity(identity, transport.identity);
 			const result = await transport.put(
 				prepareMergedStateForPut(merged.state, remote.state),
 				remote.etag
 			);
+			assertSameSyncIdentity(identity, transport.identity);
 			return { ...result, conflicts: [], saved: true };
 		} catch (error) {
 			if ((error as { status?: number }).status !== 412 || attempt === 2) throw error;
