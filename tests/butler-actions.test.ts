@@ -1530,3 +1530,62 @@ test('cooking does not approve a surplus increase to an existing consumed pantry
 	const afterCook = applyButlerCommands(kitchen, actions[1].commands).state;
 	assert.equal(afterCook.pantry.find((item) => item.id === existingBeans.id)?.quantity, 0);
 });
+
+test('meal.reopen formats action cards and previews, groups with recipe updates, and updates simulated state', () => {
+	const now = new Date('2026-10-23T18:00:00Z');
+	const base = createInitialState();
+	const meal = base.meals[0]!;
+	const recipe = base.recipes.find((entry) => entry.id === meal.recipeId)!;
+	const cookedKitchen = applyButlerCommands(
+		base,
+		[{ type: 'meal.complete', id: meal.id, deductPantry: false, leftoverServings: 1 }],
+		now
+	).state;
+
+	const [single] = buildButlerActions([{ type: 'meal.reopen', id: meal.id }], cookedKitchen, now);
+	assert.equal(single.label, 'Reopen meal');
+	assert.equal(single.title, recipe.title);
+	assert.equal(single.summary, `${meal.slot} · ${meal.date} · Pantry stock unchanged`);
+	assert.equal(single.destructive, false);
+
+	const preview = previewButlerCommand(single.commands[0], cookedKitchen, single.commands);
+	assert.equal(
+		preview,
+		`${recipe.title}\nMeal: ${meal.slot} · ${meal.date} · ${meal.servings} servings\nPantry stock: Unchanged`
+	);
+
+	// Joins with recipe.upsert touching the meal's recipe
+	const groupedWithRecipe = buildButlerActions(
+		[
+			{ type: 'recipe.upsert', recipe: { ...recipe, title: `${recipe.title} (Revised)` } },
+			{ type: 'meal.reopen', id: meal.id }
+		],
+		cookedKitchen,
+		now
+	);
+	assert.equal(groupedWithRecipe.length, 1);
+
+	// Simulated kitchen clears completedAt on meal.reopen so a subsequent meal.complete in the batch sees dependent stock
+	const simKitchen = structuredClone(cookedKitchen);
+	simKitchen.pantry = [];
+	const dependentStock = {
+		type: 'pantry.upsert' as const,
+		item: {
+			id: 'fresh-beans',
+			name: recipe.ingredients[0]!.name,
+			quantity: recipe.ingredients[0]!.quantity,
+			unit: recipe.ingredients[0]!.unit,
+			category: 'Pantry'
+		}
+	};
+	const reopenThenComplete = buildButlerActions(
+		[
+			dependentStock,
+			{ type: 'meal.reopen', id: meal.id },
+			{ type: 'meal.complete', id: meal.id, deductPantry: true }
+		],
+		simKitchen,
+		now
+	);
+	assert.equal(reopenThenComplete.length, 1);
+});

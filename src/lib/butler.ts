@@ -20,6 +20,7 @@ import {
 	refreshMealPlanScope,
 	refreshMealPlanScopes,
 	refreshRecipeShopping,
+	reopenMeal,
 	resolvePantryRestockBaseline,
 	retireCheckedShoppingItems,
 	unitInfo,
@@ -260,6 +261,14 @@ export const ButlerCommandSchema = z.discriminatedUnion('type', [
 				)
 		})
 		.describe('Mark an uncompleted planned meal cooked and optionally deduct pantry stock.'),
+	z
+		.object({
+			type: z.literal('meal.reopen'),
+			id: id.describe('ID of the completed scheduled meal in kitchen.meals to reopen as planned.')
+		})
+		.describe(
+			'Reopen a completed scheduled meal back onto the meal plan without changing pantry stock.'
+		),
 	z.object({ type: z.literal('shopping.upsert'), item: shopping }),
 	z.object({ type: z.literal('shopping.delete'), id }),
 	z
@@ -610,6 +619,25 @@ export function applyButlerCommands(
 				const removed = state.meals.find((item) => item.id === command.id);
 				if (removed && !removed.completedAt) recordAffectedDates([removed.date]);
 				state = deleteMeal(state, command.id, safeNow);
+				recordShoppingScopes(state);
+				break;
+			}
+			case 'meal.reopen': {
+				requireId(state.meals, command.id);
+				const targetMeal = state.meals.find((item) => item.id === command.id);
+				if (
+					targetMeal &&
+					targetMeal.slot !== 'Breakfast' &&
+					targetMeal.slot !== 'Lunch' &&
+					targetMeal.slot !== 'Dinner'
+				) {
+					throw new Error('Unscheduled cooked meals cannot be reopened onto the meal plan.');
+				}
+				if (targetMeal?.completedAt) {
+					recordShoppingScopes(state);
+					recordAffectedDates([targetMeal.date]);
+				}
+				state = reopenMeal(state, command.id, safeNow);
 				recordShoppingScopes(state);
 				break;
 			}

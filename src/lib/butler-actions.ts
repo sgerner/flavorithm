@@ -78,6 +78,7 @@ export function buildButlerActions(
 				break;
 			case 'meal.delete':
 			case 'meal.complete':
+			case 'meal.reopen':
 				share(index, `meal:${command.id}`);
 				break;
 			case 'shopping.upsert':
@@ -130,7 +131,8 @@ export function buildButlerActions(
 				({ command }) =>
 					(command.type === 'meal.upsert' ||
 						command.type === 'meal.delete' ||
-						command.type === 'meal.complete') &&
+						command.type === 'meal.complete' ||
+						command.type === 'meal.reopen') &&
 					(command.type === 'meal.upsert' ? command.meal.id : command.id) === meal.id
 			);
 		for (const { index } of touching) {
@@ -288,6 +290,28 @@ function stepSimulatedKitchen(
 		case 'meal.delete':
 			meals = meals.filter((item) => item.id !== entry.id);
 			break;
+		case 'meal.reopen': {
+			const targetMeal = meals.find((item) => item.id === entry.id);
+			if (
+				targetMeal?.completedAt &&
+				(targetMeal.slot === 'Breakfast' ||
+					targetMeal.slot === 'Lunch' ||
+					targetMeal.slot === 'Dinner')
+			) {
+				meals = meals.map((item) => {
+					if (item.id !== entry.id) return item;
+					const {
+						completedAt: _completedAt,
+						leftoverServings: _leftoverServings,
+						pantryDeductions: _pantryDeductions,
+						sample: _sample,
+						...reopened
+					} = item;
+					return reopened;
+				});
+			}
+			break;
+		}
 		case 'meal.complete': {
 			const targetMeal = meals.find((item) => item.id === entry.id);
 			if (targetMeal && !targetMeal.completedAt) {
@@ -629,6 +653,20 @@ export function previewButlerCommand(
 			.filter(Boolean)
 			.join('\n');
 	}
+	if (type === 'meal.reopen') {
+		const mealId = typeof record?.id === 'string' ? record.id : undefined;
+		const meal = findMeal(mealId, kitchen, batch);
+		const title = findRecipe(meal?.recipeId, kitchen, batch)?.title ?? 'Meal';
+		return [
+			title,
+			meal
+				? `Meal: ${meal.slot} · ${meal.date} · ${meal.servings} servings`
+				: 'Reopen planned meal',
+			'Pantry stock: Unchanged'
+		]
+			.filter(Boolean)
+			.join('\n');
+	}
 	if (type === 'recipe.duplicate') {
 		const recipeId = typeof record?.id === 'string' ? record.id : undefined;
 		const recipe = findRecipe(recipeId, kitchen, batch);
@@ -753,6 +791,17 @@ function describe(
 				label: 'Remove meal',
 				title,
 				summary: meal ? `${meal.slot} · ${meal.date}` : 'Remove from meal plan.'
+			};
+		}
+		case 'meal.reopen': {
+			const meal = findMeal(command.id, kitchen, batch);
+			const title = findRecipe(meal?.recipeId, kitchen, batch)?.title ?? 'Meal';
+			return {
+				label: 'Reopen meal',
+				title,
+				summary: meal
+					? `${meal.slot} · ${meal.date} · Pantry stock unchanged`
+					: 'Return to meal plan.'
 			};
 		}
 		case 'meal.complete': {

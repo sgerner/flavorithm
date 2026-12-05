@@ -396,8 +396,14 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 
 	const commandVariants = observedSchema.properties.commands.items.anyOf as any[];
 	assert.equal(observedSchema.properties.commands.items.oneOf, undefined);
-	assert.equal(commandVariants.length, 17);
+	assert.equal(commandVariants.length, 18);
 	assert.equal(commandVariants.length, ButlerCommandSchema.options.length);
+	const mealReopenVariant = commandVariants.find(
+		(variant) => variant.properties?.type?.const === 'meal.reopen'
+	);
+	assert.ok(mealReopenVariant);
+	assert.equal(mealReopenVariant.additionalProperties, false);
+	assert.deepEqual(mealReopenVariant.required, ['type', 'id']);
 	const recipeCompleteVariant = commandVariants.find(
 		(variant) => variant.properties?.type?.const === 'recipe.complete'
 	);
@@ -587,4 +593,43 @@ test('butler chat prompt resolves selectedRecipeId references and preserves reci
 	assert.equal(applied.recipes.length, kitchen.recipes.length);
 	assert.ok(updated.tags.includes('Vegan'));
 	assert.ok(updated.ingredients.some((item) => item.name === 'crushed red pepper'));
+});
+
+test('butler chat prompt documents meal.reopen and cascade-drops meal.reopen on invalid meal.upsert', async () => {
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const kitchen = createInitialState();
+	const meal = kitchen.meals[0]!;
+
+	const chatResult = (await runAIRequest(
+		{
+			...request,
+			messages: [{ role: 'user', content: 'Reopen tonight’s dinner on the meal plan.' }],
+			context: JSON.stringify({ ...kitchen, today: '2026-10-23' })
+		},
+		provider(
+			{
+				reply: 'I have prepared to return dinner to your meal plan without altering the pantry.',
+				commands: [
+					{
+						type: 'meal.upsert',
+						meal: {
+							id: 'bad-meal',
+							date: 'not-a-date',
+							slot: 'Dinner',
+							recipeId: meal.recipeId,
+							servings: 2
+						}
+					},
+					{ type: 'meal.reopen', id: 'bad-meal' },
+					{ type: 'meal.reopen', id: meal.id }
+				]
+			},
+			(body) => {
+				const system = String(body.messages[0].content);
+				assert.match(system, /meal\.reopen/);
+			}
+		)
+	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
+	assert.equal(chatResult.droppedCommands, 1);
+	assert.deepEqual(chatResult.commands, [{ type: 'meal.reopen', id: meal.id }]);
 });

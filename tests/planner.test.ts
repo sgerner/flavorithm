@@ -128,6 +128,12 @@ function injectPlannerHook(svelteSource: string): string {
 		openCookDialog,
 		openRecipeCookDialog,
 		markMealCooked,
+		removePlannedMeal,
+		reopenCookedMeal,
+		get leftoverServings() { return leftoverServings; },
+		set leftoverServings(value: number | null) { leftoverServings = value; },
+		get cookingServings() { return cookingServings; },
+		set cookingServings(value: number | null) { cookingServings = value; },
 		showMoreHistory: () => { cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE; },
 		editPlannedMeal,
 		saveMealChanges,
@@ -473,6 +479,10 @@ type PlannerHarnessApi = {
 	openCookDialog: (meal: Meal) => void;
 	openRecipeCookDialog: (recipe: Recipe, servings?: number) => void;
 	markMealCooked: (event?: SubmitEvent) => Promise<void>;
+	removePlannedMeal: (meal: Meal) => void;
+	reopenCookedMeal: (meal: Meal) => void;
+	leftoverServings: number | null;
+	cookingServings: number | null;
 	showMoreHistory: () => void;
 	editPlannedMeal: (meal: Meal) => void;
 	saveMealChanges: (event?: SubmitEvent) => Promise<void>;
@@ -5763,4 +5773,286 @@ test('+page.svelte planner shopping omits past uncompleted meals on Saturday, bu
 	});
 	assert.match(shoppingHtml, /baby spinach/);
 	assert.match(shoppingHtml, /Meal plan/);
+});
+
+test('markMealCooked exposes snapshot Undo restoring meals, pantry, and shopping from planner and RecipeDetail, while blocking stale Undo after intervening edits', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		api.page = 'planner';
+		const now = new Date();
+		const todayKey = api.dateKey(now);
+		const sundayKey = api.dateKey(api.week[6]!);
+		const rangeKey = workflowsMod.formatRangeScopeKey(todayKey, sundayKey);
+
+		const chili = makeRecipe('chili', 'Weeknight Chili');
+		chili.servings = 2;
+		chili.ingredients = [
+			{ name: 'black beans', quantity: 2, unit: 'can' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' }
+		];
+
+		api.kitchen = workflowsMod.refreshRangeShopping(
+			{
+				...dataMod.createNewUserState(),
+				recipes: [chili],
+				pantry: [
+					{ id: 'p-beans', name: 'black beans', quantity: 1, unit: 'can', category: 'Pantry' }
+				],
+				meals: [
+					{
+						id: 'm-today',
+						date: todayKey,
+						slot: 'Dinner',
+						recipeId: chili.id,
+						servings: 2
+					}
+				],
+				shopping: [
+					{
+						id: 'checked-garlic',
+						name: 'garlic',
+						quantity: 2,
+						unit: 'clove',
+						checked: true,
+						sourceKey: rangeKey
+					}
+				]
+			},
+			todayKey,
+			sundayKey,
+			now
+		);
+
+		const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+		const beforeMeals = clone(api.kitchen.meals);
+		const beforePantry = clone(api.kitchen.pantry);
+		const beforeShopping = clone(api.kitchen.shopping);
+		assert.equal(
+			beforeShopping.some(
+				(item) => item.name === 'black beans' && !item.checked && item.quantity === 1
+			),
+			true
+		);
+
+		// 1. Complete scheduled meal from planner with pantry deduction + leftovers, then Undo immediately
+		api.openCookDialog(api.kitchen.meals[0]!);
+		api.deductPantry = true;
+		api.leftoverServings = 1;
+		await api.markMealCooked();
+
+		assert.match(api.toast, /Marked cooked\. How did you like Weeknight Chili\?/);
+		assert.ok(api.toastUndo, 'expected Undo callback on markMealCooked toast');
+		assert.ok(api.kitchen.meals[0]?.completedAt);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-beans')?.quantity, 0);
+		assert.equal(api.kitchen.shopping.length, 0);
+
+		// Rating the recipe in RecipeDetail does not block reverting the meal completion snapshot
+		api.rateRecipe(api.kitchen.recipes[0]!, 5);
+		api.toastUndo();
+
+		assert.deepEqual(api.kitchen.meals, beforeMeals);
+		assert.deepEqual(api.kitchen.pantry, beforePantry);
+		assert.deepEqual(api.kitchen.shopping, beforeShopping);
+		assert.equal(api.kitchen.recipes[0]?.rating, 5);
+
+		// 2. Complete unscheduled recipe from RecipeDetail and Undo restores pre-cook state
+		api.openRecipeCookDialog(api.kitchen.recipes[0]!, 2);
+		api.setCompleteTodaysPlan(false);
+		api.deductPantry = true;
+		api.leftoverServings = 1;
+		await api.markMealCooked();
+		assert.equal(api.kitchen.meals.length, 2);
+		assert.ok(api.kitchen.meals.some((meal) => meal.slot === 'Unscheduled'));
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-beans')?.quantity, 0);
+		assert.ok(api.toastUndo);
+		api.toastUndo();
+		assert.deepEqual(api.kitchen.meals, beforeMeals);
+		assert.deepEqual(api.kitchen.pantry, beforePantry);
+		assert.deepEqual(api.kitchen.shopping, beforeShopping);
+
+		// 3. Stale-state guard blocks Undo when meals, pantry, or shopping change after completion
+		for (const mutateKind of ['meals', 'pantry', 'shopping'] as const) {
+			api.kitchen = {
+				...api.kitchen,
+				meals: clone(beforeMeals),
+				pantry: clone(beforePantry),
+				shopping: clone(beforeShopping)
+			};
+			api.openCookDialog(api.kitchen.meals[0]!);
+			api.deductPantry = true;
+			api.leftoverServings = 1;
+			await api.markMealCooked();
+			const completionUndo: (() => void) | null = api.toastUndo;
+			assert.ok(completionUndo);
+
+			if (mutateKind === 'meals') {
+				api.kitchen.meals[0]!.leftoverServings = 0;
+			} else if (mutateKind === 'pantry') {
+				api.kitchen.pantry[0]!.quantity = 3;
+			} else {
+				api.shoppingText = 'Olive oil';
+				api.addShoppingQuickItem();
+			}
+			const snapshotAfterInterveningEdit = {
+				meals: clone(api.kitchen.meals),
+				pantry: clone(api.kitchen.pantry),
+				shopping: clone(api.kitchen.shopping)
+			};
+			completionUndo();
+			assert.equal(
+				api.toast,
+				'Your kitchen changed again. Review the current values before editing.'
+			);
+			assert.deepEqual(api.kitchen.meals, snapshotAfterInterveningEdit.meals);
+			assert.deepEqual(api.kitchen.pantry, snapshotAfterInterveningEdit.pantry);
+			assert.deepEqual(api.kitchen.shopping, snapshotAfterInterveningEdit.shopping);
+		}
+	} finally {
+		harness.dispose();
+		statusMod.resetStatus();
+	}
+});
+
+test('reopenCookedMeal and Cooked history Remove keep pantry stock intact, update Shop this week, and guard Undo with meal snapshots', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		api.page = 'planner';
+		const now = new Date();
+		const todayKey = api.dateKey(now);
+
+		const savedRecipe = makeRecipe('saved-stew', 'Lentil Stew');
+		savedRecipe.saved = true;
+		savedRecipe.servings = 2;
+		savedRecipe.ingredients = [{ name: 'lentils', quantity: 200, unit: 'g' }];
+
+		const unsavedRecipe = makeRecipe('unsaved-noodles', 'Sesame Noodles');
+		unsavedRecipe.saved = false;
+		unsavedRecipe.servings = 2;
+		unsavedRecipe.ingredients = [{ name: 'sesame oil', quantity: 2, unit: 'tbsp' }];
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [savedRecipe, unsavedRecipe],
+			pantry: [
+				{ id: 'p-lentils', name: 'lentils', quantity: 50, unit: 'g', category: 'Grains' },
+				{ id: 'p-sesame', name: 'sesame oil', quantity: 2, unit: 'tbsp', category: 'Pantry' }
+			],
+			meals: [
+				{
+					id: 'm-scheduled',
+					date: todayKey,
+					slot: 'Dinner',
+					recipeId: savedRecipe.id,
+					servings: 2
+				}
+			],
+			shopping: []
+		};
+
+		// Mark scheduled meal cooked with pantry deduction + leftovers, plus log an unscheduled unsaved recipe
+		api.openCookDialog(api.kitchen.meals[0]!);
+		api.deductPantry = true;
+		api.leftoverServings = 1;
+		await api.markMealCooked();
+
+		api.openRecipeCookDialog(unsavedRecipe, 2);
+		api.setCompleteTodaysPlan(false);
+		api.deductPantry = true;
+		api.leftoverServings = 1;
+		await api.markMealCooked();
+
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-lentils')?.quantity, 0);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-sesame')?.quantity, 0);
+
+		// SSR check: scheduled meal renders Reopen + Remove in Cooked history and Reopen on calendar card; Unscheduled renders Remove without Reopen
+		const ssrSnapshot = JSON.parse(JSON.stringify(api.kitchen)) as AppState;
+		const { html: cookedSsr } = renderPlannerHtml((ssrApi) => {
+			ssrApi.page = 'planner';
+			ssrApi.kitchen = ssrSnapshot;
+		});
+		assert.match(cookedSsr, /class="text-button calendar-reopen[^"]*"[^>]*>Reopen<\/button>/);
+		assert.equal((cookedSsr.match(/class="text-button history-reopen[\s"]/g) ?? []).length, 1);
+		assert.equal((cookedSsr.match(/class="text-button history-remove[\s"]/g) ?? []).length, 2);
+
+		// While m-scheduled is completed, Shop this week finds no planned meals
+		api.page = 'planner';
+		api.shopPlannerDefault(now);
+		assert.equal(api.page, 'planner');
+		assert.equal(api.toast, 'Plan a meal first to build your weekly shopping list.');
+
+		// Reopening m-scheduled clears completedAt/leftoverServings/pantryDeductions, keeps pantry at 0, and enables Shop this week
+		const cookedScheduled = api.kitchen.meals.find((meal) => meal.id === 'm-scheduled')!;
+		api.reopenCookedMeal(cookedScheduled);
+		assert.equal(api.toast, 'Meal reopened.');
+		const reopenUndo: (() => void) | null = api.toastUndo;
+		assert.ok(reopenUndo);
+
+		const reopened = api.kitchen.meals.find((meal) => meal.id === 'm-scheduled')!;
+		assert.equal(reopened.completedAt, undefined);
+		assert.equal(reopened.leftoverServings, undefined);
+		assert.equal(reopened.pantryDeductions, undefined);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-lentils')?.quantity, 0);
+
+		// Undo on Meal reopened restores completedAt, leftoverServings, and pantryDeductions without touching pantry
+		reopenUndo();
+		const undoneReopen = api.kitchen.meals.find((meal) => meal.id === 'm-scheduled')!;
+		assert.equal(undoneReopen.completedAt, cookedScheduled.completedAt);
+		assert.equal(undoneReopen.leftoverServings, 1);
+		assert.deepEqual(undoneReopen.pantryDeductions, cookedScheduled.pantryDeductions);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-lentils')?.quantity, 0);
+
+		// Reopen again, build Shop this week (adds 200g lentils), then reopen once more and mutate the meal while the toast is active to verify mealMatchesSnapshot blocks stale Undo
+		api.reopenCookedMeal(undoneReopen);
+		api.shopPlannerDefault(now);
+		assert.equal(api.page, 'shopping');
+		assert.equal(api.kitchen.shopping.find((item) => item.name === 'lentils')?.quantity, 200);
+
+		api.page = 'planner';
+		api.openCookDialog(api.kitchen.meals.find((meal) => meal.id === 'm-scheduled')!);
+		api.deductPantry = false;
+		api.leftoverServings = 0;
+		await api.markMealCooked();
+
+		api.reopenCookedMeal(api.kitchen.meals.find((meal) => meal.id === 'm-scheduled')!);
+		assert.equal(api.toast, 'Meal reopened.');
+		const staleReopenUndo: (() => void) | null = api.toastUndo;
+		assert.ok(staleReopenUndo);
+		api.kitchen.meals.find((meal) => meal.id === 'm-scheduled')!.servings = 4;
+		staleReopenUndo();
+		assert.equal(api.toast, 'Meal plan changed again. Review the current schedule before editing.');
+		assert.equal(
+			api.kitchen.meals.find((meal) => meal.id === 'm-scheduled')?.completedAt,
+			undefined
+		);
+		assert.equal(api.kitchen.meals.find((meal) => meal.id === 'm-scheduled')?.servings, 4);
+
+		// Removing Unscheduled cooked log keeps unsaved recipe & pantry intact and restores completedAt/leftoverServings/pantryDeductions on Undo
+		const unscheduledMeal = api.kitchen.meals.find((meal) => meal.slot === 'Unscheduled')!;
+		assert.ok(unscheduledMeal);
+		api.reopenCookedMeal(unscheduledMeal); // no-op on Unscheduled
+		assert.ok(api.kitchen.meals.find((meal) => meal.id === unscheduledMeal.id)?.completedAt);
+
+		api.removePlannedMeal(unscheduledMeal);
+		assert.equal(api.toast, 'Cooked meal removed.');
+		assert.equal(
+			api.kitchen.meals.some((meal) => meal.id === unscheduledMeal.id),
+			false
+		);
+		assert.equal(
+			api.kitchen.recipes.some((recipe) => recipe.id === unsavedRecipe.id && !recipe.saved),
+			true
+		);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-sesame')?.quantity, 0);
+
+		assert.ok(api.toastUndo);
+		api.toastUndo();
+		const restoredUnscheduled = api.kitchen.meals.find((meal) => meal.id === unscheduledMeal.id)!;
+		assert.deepEqual(restoredUnscheduled, unscheduledMeal);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-sesame')?.quantity, 0);
+	} finally {
+		harness.dispose();
+		statusMod.resetStatus();
+	}
 });

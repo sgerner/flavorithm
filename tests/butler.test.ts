@@ -202,7 +202,11 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 	assert.equal(schema.properties.commands.maxItems, 50);
 
 	const variants = schema.properties.commands.items.oneOf as Array<Record<string, any>>;
-	assert.equal(variants.length, 17);
+	assert.equal(variants.length, 18);
+
+	const mealReopen = variants.find((item) => item.properties.type.const === 'meal.reopen')!;
+	assert.ok(mealReopen);
+	assert.deepEqual(mealReopen.required, ['type', 'id']);
 
 	const recipeComplete = variants.find((item) => item.properties.type.const === 'recipe.complete')!;
 	assert.ok(recipeComplete);
@@ -3192,4 +3196,87 @@ test('meal.complete keeps deductPantry explicit and meal.upsert preserves pantry
 	assert.deepEqual(afterUpsert.meals[0].pantryDeductions, [
 		{ pantryId: 'garlic', name: 'garlic', quantity: 2, unit: 'clove' }
 	]);
+});
+
+test('meal.reopen returns completed scheduled meals to the meal plan without changing pantry stock and rejects Unscheduled logs', () => {
+	const now = new Date('2026-10-23T18:00:00Z');
+	let current = createInitialState();
+	const meal = current.meals[0]!;
+	current.meals = [meal];
+	const recipe = current.recipes.find((item) => item.id === meal.recipeId)!;
+	recipe.servings = 2;
+	recipe.ingredients = [{ name: 'garlic', quantity: 4, unit: 'clove' }];
+	current.pantry = [
+		{ id: 'garlic', name: 'garlic', quantity: 2, unit: 'clove', category: 'Produce' }
+	];
+	const rangeKey = `range:${meal.date}..${meal.date}`;
+	current.shopping = [
+		{
+			id: 'checked-oil',
+			name: 'olive oil',
+			quantity: 1,
+			unit: 'tbsp',
+			checked: true,
+			sourceKey: rangeKey
+		}
+	];
+	current = applyButlerCommands(
+		current,
+		[{ type: 'shopping.generate', startDate: meal.date, endDate: meal.date }],
+		now
+	).state;
+	assert.equal(current.shopping.find((item) => item.name === 'garlic')?.quantity, 2);
+
+	// Complete with pantry deduction: garlic drops from 2 -> 0 and unchecked shopping deficit clears while checked purchase stays
+	const completed = applyButlerCommands(
+		current,
+		[{ type: 'meal.complete', id: meal.id, deductPantry: true, leftoverServings: 1 }],
+		now
+	).state;
+	assert.equal(completed.pantry.find((item) => item.id === 'garlic')?.quantity, 0);
+	assert.equal(
+		completed.shopping.some((item) => !item.checked),
+		false
+	);
+
+	// Reopening clears completion metadata, keeps pantry stock at 0, and refreshes the covering range scope
+	const reopened = applyButlerCommands(
+		completed,
+		[{ type: 'meal.reopen', id: meal.id }],
+		now
+	).state;
+	const reopenedMeal = reopened.meals.find((item) => item.id === meal.id)!;
+	assert.equal(reopenedMeal.completedAt, undefined);
+	assert.equal(reopenedMeal.leftoverServings, undefined);
+	assert.equal(reopenedMeal.pantryDeductions, undefined);
+	assert.equal(reopened.pantry.find((item) => item.id === 'garlic')?.quantity, 0);
+	assert.deepEqual(
+		reopened.shopping
+			.filter((item) => !item.checked)
+			.map(({ name, quantity, unit, sourceKey }) => ({
+				name,
+				quantity,
+				unit,
+				sourceKey
+			})),
+		[{ name: 'garlic', quantity: 4, unit: 'clove', sourceKey: rangeKey }]
+	);
+
+	// Unscheduled cooked entries cannot be reopened onto the calendar
+	const withUnscheduled = applyButlerCommands(
+		reopened,
+		[{ type: 'recipe.complete', id: recipe.id, servings: 2, deductPantry: false }],
+		now
+	).state;
+	const unscheduledMeal = withUnscheduled.meals.find((entry) => entry.slot === 'Unscheduled')!;
+	assert.ok(unscheduledMeal);
+	assert.throws(
+		() =>
+			applyButlerCommands(withUnscheduled, [{ type: 'meal.reopen', id: unscheduledMeal.id }], now),
+		/Unscheduled cooked meals cannot be reopened/
+	);
+	assert.throws(
+		() => applyButlerCommands(withUnscheduled, [{ type: 'meal.reopen', id: 'missing-meal' }], now),
+		/no longer exists/i
+	);
 });
