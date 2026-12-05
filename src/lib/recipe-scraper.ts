@@ -1,4 +1,10 @@
-import { lookupUnitInfo, unitInfo } from './domain.ts';
+import {
+	extractTrailingCategoryBracket,
+	isBracketOnlySegment,
+	lookupUnitInfo,
+	parseIngredientLine,
+	unitInfo
+} from './domain.ts';
 import { clampSubTimesWithinMax, recipeHandsOnTime } from './recipe-draft.ts';
 import type { Recipe, RecipeIngredient } from './types.ts';
 
@@ -10,7 +16,9 @@ export type ScrapedRecipeMetadata = {
 	time: number;
 	prepTime?: number;
 	cookTime?: number;
+	difficulty?: string;
 	cuisine?: string;
+	sourceName?: string;
 	tags?: string[];
 	ingredients: string[];
 	steps: string[];
@@ -298,6 +306,12 @@ const NON_HTTP_COLON_SCHEMES = [
 	'blob:',
 	'about:'
 ];
+
+export function containsEmbeddedUrlScheme(value: string): boolean {
+	return (
+		value.includes('://') || /\b(?:javascript|data|vbscript|mailto|tel|blob|about):\S/i.test(value)
+	);
+}
 
 function isScannerWhitespace(code: number): boolean {
 	return (
@@ -834,8 +848,26 @@ function normalizeFractions(input: string): string {
 	return result.replace(/\s+/g, ' ').trim();
 }
 
+const QUANTITY_SENTINEL = 'itemtoken';
+
+function evaluateQuantityToken(token: string): number | undefined {
+	const parsed = parseIngredientLine(`${token} ${QUANTITY_SENTINEL}`);
+	if (
+		parsed &&
+		parsed.name === QUANTITY_SENTINEL &&
+		parsed.unit === 'each' &&
+		Number.isFinite(parsed.quantity) &&
+		parsed.quantity > 0
+	) {
+		return parsed.quantity;
+	}
+	return undefined;
+}
+
 function parseLeadingNumber(text: string): { value: number; rest: string } | undefined {
-	const trimmed = text.trim().replace(/^(?:about|approx\.?|approximately)\s+(?=\d|\.)/i, '');
+	const trimmed = normalizeFractions(text)
+		.trim()
+		.replace(/^(?:about|approx\.?|approximately)\s+(?=\d|\.)/i, '');
 
 	const mixed = /^(\d+)(?:\s+|-)(?:(\d+)\s*\/\s*(\d+))(?=\s|[-–—/]|[a-zA-Z(]|$)/.exec(trimmed);
 	if (mixed) {
@@ -843,8 +875,10 @@ function parseLeadingNumber(text: string): { value: number; rest: string } | und
 		const num = Number(mixed[2]);
 		const den = Number(mixed[3]);
 		if (den > 0 && num < den) {
+			const value =
+				evaluateQuantityToken(`${mixed[1]} ${mixed[2]}/${mixed[3]}`) ?? whole + num / den;
 			return {
-				value: whole + num / den,
+				value,
 				rest: stripRangeContinuation(trimmed.slice(mixed[0].length))
 			};
 		}
@@ -855,8 +889,9 @@ function parseLeadingNumber(text: string): { value: number; rest: string } | und
 		const num = Number(fraction[1]);
 		const den = Number(fraction[2]);
 		if (den > 0) {
+			const value = num === 0 ? 0 : (evaluateQuantityToken(fraction[0]) ?? num / den);
 			return {
-				value: num / den,
+				value,
 				rest: stripRangeContinuation(trimmed.slice(fraction[0].length))
 			};
 		}
@@ -870,8 +905,9 @@ function parseLeadingNumber(text: string): { value: number; rest: string } | und
 		const raw = decimalOrThousands[0];
 		const isDecimalComma = /^\d+,\d{1,2}$/.test(raw);
 		const normalized = isDecimalComma ? raw.replace(',', '.') : raw.replace(/,/g, '');
-		const value = Number(normalized);
-		if (Number.isFinite(value)) {
+		const numeric = Number(normalized);
+		if (Number.isFinite(numeric)) {
+			const value = numeric === 0 ? 0 : (evaluateQuantityToken(normalized) ?? numeric);
 			return {
 				value,
 				rest: stripRangeContinuation(trimmed.slice(raw.length))
@@ -1091,16 +1127,21 @@ function cleanIngredientName(raw: string, fallback: string): string {
 function clampPositiveQuantity(value: number): number {
 	if (!Number.isFinite(value) || value <= 0) return 1;
 	const clamped = Math.min(1_000_000, value);
-	const rounded = Math.round(clamped * 1000) / 1000;
-	return rounded > 0 ? rounded : Number(clamped.toFixed(6)) || 0.01;
+	const rounded = Math.round(clamped * 1_000_000) / 1_000_000;
+	return rounded > 0 ? rounded : 0.01;
 }
 
 export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine {
-	const decoded = decodeRecipeText(rawLine)
+	let decoded = decodeRecipeText(rawLine)
 		.replace(/\s+/g, ' ')
 		.trim()
 		.replace(/^[•*▪◦\-–—]+\s*/, '')
 		.trim();
+	const withoutTrailingPunct = decoded.replace(/[.,;:]$/, '').trim();
+	const bracketExtracted = extractTrailingCategoryBracket(withoutTrailingPunct);
+	if (bracketExtracted.body !== withoutTrailingPunct) {
+		decoded = bracketExtracted.body;
+	}
 	const normalized = normalizeFractions(decoded);
 	const toTaste = /\bto taste\b/i.test(decoded);
 
@@ -1547,15 +1588,42 @@ export function isSectionHeaderLine(line: string): boolean {
 	if (!trimmed) return true;
 	if (/^[-–—*=_\s#]+$/.test(trimmed)) return true;
 
+	const withoutBullets = trimmed.replace(/^[•*▪◦\-–—]+\s*/, '').trim();
+	if (!withoutBullets) return true;
+	const withoutBulletPunct = withoutBullets.replace(/[.,;:]$/, '').trim();
+	if (isBracketOnlySegment(trimmed) || isBracketOnlySegment(withoutBulletPunct)) return true;
+
 	// Markdown headings without a leading quantity (e.g. "## Sauce", "### For the dressing")
 	const mdHeading = /^#{1,6}\s+(.+)$/.exec(trimmed);
 	if (mdHeading && !parseLeadingNumber(normalizeFractions(mdHeading[1]))) return true;
 
-	const withoutBullets = trimmed.replace(/^[•*▪◦\-–—]+\s*/, '').trim();
-	if (!withoutBullets) return true;
+	// Rule-wrapped section headings (e.g. "-- Sauce --", "== Glaze ==")
+	if (
+		trimmed.length <= 80 &&
+		(trimmed.startsWith('--') ||
+			trimmed.startsWith('––') ||
+			trimmed.startsWith('——') ||
+			trimmed.startsWith('==')) &&
+		(trimmed.endsWith('--') ||
+			trimmed.endsWith('––') ||
+			trimmed.endsWith('——') ||
+			trimmed.endsWith('=='))
+	) {
+		let start = 0;
+		let end = trimmed.length;
+		while (start < end && '-–—='.includes(trimmed[start])) start += 1;
+		while (end > start && '-–—='.includes(trimmed[end - 1])) end -= 1;
+		const inner = trimmed.slice(start, end).trim();
+		if (inner.length >= 2 && inner.length <= 50 && !/\d/.test(inner) && /\p{L}/u.test(inner)) {
+			if (/^[\p{L}\s'’&-]+$/u.test(inner)) return true;
+		}
+	}
+
+	const unwrapped = unwrapHeadingText(withoutBullets);
+	if (/^(?:recipe\s+)?ingredients?$/i.test(unwrapped)) return true;
 
 	// Standalone group labels ending with a colon (e.g. "Sauce:", "For the soup:", "Peanut Dressing:")
-	const normalized = normalizeFractions(withoutBullets);
+	const normalized = normalizeFractions(unwrapped);
 	if (normalized.endsWith(':') && normalized.length <= 80) {
 		const heading = normalized.slice(0, -1).trim();
 		if (
@@ -1611,20 +1679,20 @@ export function isSectionHeaderLine(line: string): boolean {
 	return false;
 }
 
-function normalizeSteps(rawSteps: string[]): string[] {
+export function normalizeSteps(rawSteps: string[], maxSteps: number = 40): string[] {
 	const expanded =
-		rawSteps.length === 1 && rawSteps[0].includes('\n') ? rawSteps[0].split(/\n+/) : rawSteps;
+		rawSteps.length === 1 && /\r?\n/.test(rawSteps[0]) ? rawSteps[0].split(/\r?\n+/) : rawSteps;
 	const cleaned = expanded
 		.map((step) =>
 			decodeRecipeText(step)
 				.replace(/\s+/g, ' ')
 				.trim()
-				.replace(/^(?:step\s*\d+\s*[:.)-]|\d+\s*[.)])\s+/i, '')
+				.replace(/^(?:step\s*\d+\s*[:.)\-–—]?|\(\d+\)|\d+\s*[:.)]|[•*▪◦\-–—]+)\s+/i, '')
 				.trim()
 				.slice(0, 10_000)
 		)
 		.filter(Boolean)
-		.slice(0, 40);
+		.slice(0, maxSteps);
 	return cleaned;
 }
 
@@ -1657,8 +1725,15 @@ const NUTRITION_KEYS: Array<keyof Recipe['nutrition']> = [
 
 export function buildStructuredRecipeDraft(
 	source: ScrapedRecipeMetadata,
-	sourceUrl: string
+	sourceUrl: string,
+	options?: {
+		provenance?: Recipe['provenance'];
+		sourceLabel?: 'on the page' | 'in the pasted text';
+		extraAssumptions?: string[];
+	}
 ): { recipe: Recipe; assumptions: string[] } {
+	const sourceLabel = options?.sourceLabel ?? 'on the page';
+	const provenance = options?.provenance ?? 'web-import';
 	const title = decodeRecipeText(source.title).replace(/\s+/g, ' ').trim().slice(0, 200);
 	const description = decodeRecipeText(source.description)
 		.replace(/\s+/g, ' ')
@@ -1679,7 +1754,7 @@ export function buildStructuredRecipeDraft(
 		.map((entry) => entry.inferredNote)
 		.filter((note): note is string => Boolean(note));
 
-	const notes: string[] = [];
+	const notes: string[] = [...(options?.extraAssumptions ?? [])];
 
 	const { prepTime, cookTime } = clampSubTimesWithinMax(source.prepTime, source.cookTime);
 	const combinedSubTimes =
@@ -1689,7 +1764,7 @@ export function buildStructuredRecipeDraft(
 	const time = effectiveRawTime > 0 ? Math.min(100_000, effectiveRawTime) : DEFAULT_TIME_MINUTES;
 	if (effectiveRawTime <= 0) {
 		notes.push(
-			`Cooking time was not listed on the page; defaulted to ${DEFAULT_TIME_MINUTES} minutes.`
+			`Cooking time was not listed ${sourceLabel}; defaulted to ${DEFAULT_TIME_MINUTES} minutes.`
 		);
 	}
 
@@ -1699,7 +1774,7 @@ export function buildStructuredRecipeDraft(
 		notes.push(
 			cleanedYield
 				? `Servings were not listed for yield "${cleanedYield.slice(0, 80)}"; defaulted to ${DEFAULT_SERVINGS} servings.`
-				: `Servings were not listed on the page; defaulted to ${DEFAULT_SERVINGS} servings.`
+				: `Servings were not listed ${sourceLabel}; defaulted to ${DEFAULT_SERVINGS} servings.`
 		);
 	}
 
@@ -1733,15 +1808,15 @@ export function buildStructuredRecipeDraft(
 			inferredServings && hasSourceNutrition
 				? trimmedYield
 					? `Skipped page nutrition because yield "${trimmedYield}" does not state a serving count; defaulted to 0 for review.`
-					: 'Skipped page nutrition because servings were not listed on the page; defaulted to 0 for review.'
+					: `Skipped page nutrition because servings were not listed ${sourceLabel}; defaulted to 0 for review.`
 				: undefined;
 		notes.push(
 			source.nutritionNote ??
 				ambiguousYieldNote ??
-				'Per-serving nutrition was not listed on the page; values defaulted to 0 for review.'
+				`Per-serving nutrition was not listed ${sourceLabel}; values defaulted to 0 for review.`
 		);
 	} else if (providedNutritionCount < NUTRITION_KEYS.length) {
-		notes.push('Some nutrition fields were not listed on the page and defaulted to 0.');
+		notes.push(`Some nutrition fields were not listed ${sourceLabel} and defaulted to 0.`);
 	}
 
 	const cuisine =
@@ -1765,7 +1840,15 @@ export function buildStructuredRecipeDraft(
 		tags,
 		steps
 	});
-	const difficulty = inferDifficulty(handsOnMinutes, steps.length, ingredients.length);
+	const difficulty =
+		decodeRecipeText(source.difficulty ?? '')
+			.replace(/\s+/g, ' ')
+			.trim()
+			.slice(0, 80) || inferDifficulty(handsOnMinutes, steps.length, ingredients.length);
+	const sourceName = decodeRecipeText(source.sourceName ?? '')
+		.replace(/\s+/g, ' ')
+		.trim()
+		.slice(0, 200);
 
 	const uniqueIngredientNotes = [...new Set(ingredientNotes)];
 	const availableIngredientSlots = Math.max(0, MAX_ASSUMPTIONS - notes.length);
@@ -1806,9 +1889,486 @@ export function buildStructuredRecipeDraft(
 			nutrition,
 			...(nutritionStale ? { nutritionStale: true } : {}),
 			...(sourceUrl ? { source: sourceUrl } : {}),
+			...(sourceName ? { sourceName } : {}),
 			saved: false,
-			provenance: 'web-import'
+			provenance
 		},
 		assumptions
 	};
+}
+
+function unwrapHeadingText(line: string): string {
+	let text = line.trim();
+	while (text.startsWith('#')) text = text.slice(1);
+	text = text.trim();
+	while (
+		(text.startsWith('*') && text.endsWith('*') && text.length > 2) ||
+		(text.startsWith('_') && text.endsWith('_') && text.length > 2)
+	) {
+		text = text.slice(1, -1).trim();
+	}
+	return text;
+}
+
+function isIngredientsSectionHeading(line: string): boolean {
+	const heading = unwrapHeadingText(line).replace(/:$/, '').trim().toLowerCase();
+	return heading === 'ingredient' || heading === 'ingredients' || heading === 'recipe ingredients';
+}
+
+export function isStepsSectionHeading(line: string): boolean {
+	const heading = unwrapHeadingText(line).replace(/:$/, '').trim().toLowerCase();
+	return (
+		heading === 'direction' ||
+		heading === 'directions' ||
+		heading === 'instruction' ||
+		heading === 'instructions' ||
+		heading === 'step' ||
+		heading === 'steps' ||
+		heading === 'method' ||
+		heading === 'preparation' ||
+		heading === 'cooking directions' ||
+		heading === 'cooking instructions' ||
+		heading === 'how to make' ||
+		heading === 'how to make it'
+	);
+}
+
+function isNotesOrNutritionHeading(line: string): boolean {
+	const heading = unwrapHeadingText(line).replace(/:$/, '').trim().toLowerCase();
+	return (
+		heading === 'note' ||
+		heading === 'notes' ||
+		heading === 'tip' ||
+		heading === 'tips' ||
+		heading === "cook's notes" ||
+		heading === 'cooks notes' ||
+		heading === 'nutrition' ||
+		heading === 'nutrition facts' ||
+		heading === 'nutrition information'
+	);
+}
+
+function isNumberedStepLine(line: string): boolean {
+	return /^(?:step\s*\d+\s*[:.)\-–—]?|\(\d+\)|\d+\s*[.)])\s+\S/i.test(line.trim());
+}
+
+function looksLikeMeasuredIngredientLine(line: string): boolean {
+	const trimmed = line.trim();
+	if (!trimmed || trimmed.length > 160 || trimmed.endsWith('.')) return false;
+	const withoutBullet = trimmed.replace(/^[•*▪◦\-–—]+\s*/, '').trim();
+	const normalized = normalizeFractions(withoutBullet);
+	const leading = parseLeadingNumber(normalized);
+	if (leading && leading.value > 0 && leading.rest.length > 0) return true;
+	const articleMatch = /^(?:a|an)\s+(.+)$/i.exec(normalized);
+	if (articleMatch && matchLeadingUnit(articleMatch[1], false)) return true;
+	return false;
+}
+
+function parseOptionalDurationMinutes(value: string): number | undefined {
+	const trimmed = value.trim().slice(0, 120);
+	if (!trimmed) return undefined;
+	let total = 0;
+	let matched = false;
+	const hourMatch = /(?<!\d)(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|hr|h)\b/i.exec(trimmed);
+	if (hourMatch) {
+		const hours = Number(hourMatch[1]);
+		if (Number.isFinite(hours) && hours >= 0) {
+			total += hours * 60;
+			matched = true;
+		}
+	}
+	const minMatch = /(?<!\d)(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|min|m)\b/i.exec(trimmed);
+	if (minMatch) {
+		const mins = Number(minMatch[1]);
+		if (Number.isFinite(mins) && mins >= 0) {
+			total += mins;
+			matched = true;
+		}
+	}
+	return matched ? Math.min(100_000, Math.round(total)) : undefined;
+}
+
+function parseDurationMinutes(value: string): number {
+	const parsed = parseOptionalDurationMinutes(value);
+	return parsed !== undefined && parsed > 0 ? parsed : 0;
+}
+
+type ExtractedTextMeta = {
+	yieldText: string;
+	totalMinutes: number;
+	prepMinutes?: number;
+	cookMinutes?: number;
+	difficulty: string;
+	cuisine: string;
+	tags: string[];
+	sourceUrl: string;
+	sourceName: string;
+};
+
+const BARE_DIFFICULTY_PATTERN = /^(?:easy|medium|hard|beginner|intermediate|advanced)$/i;
+const LEADING_STEP_VERB_PATTERN =
+	/^(?:whisk|mix|stir|bake|cook|heat|add|combine|pour|preheat|season|bring|simmer|boil|roast|fry|saute|sauté|chop|slice|dice|mince|fold|beat|toss|serve|let|set|place|transfer|remove|drain|rinse)\b/i;
+
+function consumeMetadataLine(line: string, meta: ExtractedTextMeta): boolean {
+	const unwrapped = unwrapHeadingText(line);
+	if (!unwrapped || unwrapped.length > 240) return false;
+	const sourceMatch = /^source(\s+url)?\s*:\s*(\S.*)$/i.exec(unwrapped);
+	if (sourceMatch) {
+		const urlOnlyLabel = Boolean(sourceMatch[1]);
+		const rawVal = sourceMatch[2].trim();
+		const directUrl = safeHttpsImage(rawVal);
+		if (directUrl) {
+			if (!meta.sourceUrl) meta.sourceUrl = directUrl;
+			return true;
+		}
+		if (!urlOnlyLabel) {
+			const nameAndUrl = /^(.+?)\s*\((\S+)\)$/.exec(rawVal);
+			if (nameAndUrl) {
+				const parenUrl = safeHttpsImage(nameAndUrl[2]);
+				if (parenUrl) {
+					if (!meta.sourceName) meta.sourceName = nameAndUrl[1].trim().slice(0, 200);
+					if (!meta.sourceUrl) meta.sourceUrl = parenUrl;
+					return true;
+				}
+			}
+			if (!meta.sourceName) meta.sourceName = rawVal.slice(0, 200);
+			return true;
+		}
+	}
+	if (isStandaloneRecipeUrl(unwrapped)) {
+		const candidate = safeHttpsImage(unwrapped);
+		if (candidate && !meta.sourceUrl) meta.sourceUrl = candidate;
+		return true;
+	}
+	const tagsLineMatch = /^tags?\s*:\s*(\S.*)$/i.exec(unwrapped);
+	if (tagsLineMatch) {
+		const parsedTags = tagsLineMatch[1]
+			.split(',')
+			.map((tag) => tag.trim())
+			.filter(Boolean);
+		if (parsedTags.length > 0) {
+			meta.tags.push(...parsedTags);
+			return true;
+		}
+	}
+	const segments = unwrapped
+		.split(/[|•·]/)
+		.map((part) => part.trim())
+		.filter(Boolean);
+	if (segments.length === 0) return false;
+
+	let stagedYield = '';
+	let stagedTotalMinutes = 0;
+	let stagedPrepMinutes: number | undefined;
+	let stagedCookMinutes: number | undefined;
+	let stagedDifficulty = '';
+	let stagedCuisine = '';
+	const stagedTags: string[] = [];
+	const bareCuisines: string[] = [];
+	let hasTimeOrYield = false;
+	let matchedCount = 0;
+
+	for (const segment of segments) {
+		const cuisineMatch = /^cuisine\s*:\s*(\S.*)$/i.exec(segment);
+		if (cuisineMatch) {
+			if (!stagedCuisine) stagedCuisine = cuisineMatch[1].trim();
+			matchedCount += 1;
+			continue;
+		}
+		const difficultyMatch = /^(?:difficulty|skill(?:\s+level)?)\s*:\s*(\S.*)$/i.exec(segment);
+		if (difficultyMatch) {
+			if (!stagedDifficulty) stagedDifficulty = difficultyMatch[1].trim();
+			matchedCount += 1;
+			continue;
+		}
+		const segTagsMatch = /^tags?\s*:\s*(\S.*)$/i.exec(segment);
+		if (segTagsMatch) {
+			stagedTags.push(
+				...segTagsMatch[1]
+					.split(',')
+					.map((tag) => tag.trim())
+					.filter(Boolean)
+			);
+			matchedCount += 1;
+			continue;
+		}
+		if (/^(?:course|category|author)\s*:\s*\S.*$/i.test(segment)) {
+			matchedCount += 1;
+			continue;
+		}
+		const yieldMatch =
+			/^(?:servings?|serves?|yields?|makes|portions?)(?:\s*[:\-–—]\s*|\s+)(\S.*)$/i.exec(segment);
+		if (yieldMatch) {
+			const candidate = yieldMatch[1].trim();
+			if (!parseRecipeServings(candidate).inferred || parseLeadingNumber(candidate) !== undefined) {
+				if (!stagedYield) stagedYield = candidate;
+				hasTimeOrYield = true;
+				matchedCount += 1;
+				continue;
+			}
+		}
+		if (/^\d+(?:\s*(?:[-–—]|to)\s*\d+)?\s+(?:servings?|portions?)$/i.test(segment)) {
+			if (!stagedYield) stagedYield = segment;
+			hasTimeOrYield = true;
+			matchedCount += 1;
+			continue;
+		}
+		const prepMatch = /^prep(?:\s+time)?(?:\s*[:\-–—]\s*|\s+)(\S.*)$/i.exec(segment);
+		if (prepMatch) {
+			const mins = parseOptionalDurationMinutes(prepMatch[1]);
+			if (mins !== undefined) {
+				stagedPrepMinutes = Math.min(100_000, (stagedPrepMinutes ?? 0) + mins);
+				hasTimeOrYield = true;
+				matchedCount += 1;
+				continue;
+			}
+		}
+		const cookMatch = /^cook(?:\s+time)?(?:\s*[:\-–—]\s*|\s+)(\S.*)$/i.exec(segment);
+		if (cookMatch) {
+			const mins = parseOptionalDurationMinutes(cookMatch[1]);
+			if (mins !== undefined) {
+				stagedCookMinutes = Math.min(100_000, (stagedCookMinutes ?? 0) + mins);
+				hasTimeOrYield = true;
+				matchedCount += 1;
+				continue;
+			}
+		}
+		const totalMatch = /^(?:total(?:\s+time)?|time|ready\s+in)(?:\s*[:\-–—]\s*|\s+)(\S.*)$/i.exec(
+			segment
+		);
+		if (totalMatch) {
+			const mins = parseDurationMinutes(totalMatch[1]);
+			if (mins > 0) {
+				stagedTotalMinutes = mins;
+				hasTimeOrYield = true;
+				matchedCount += 1;
+				continue;
+			}
+		}
+		const bareDuration = parseDurationMinutes(segment);
+		if (
+			bareDuration > 0 &&
+			/^(?:\d+(?:\.\d+)?\s*(?:hours?|hrs?|hr|h)\s*)?(?:\d+(?:\.\d+)?\s*(?:minutes?|mins?|min|m))?$/i.test(
+				segment
+			)
+		) {
+			if (!stagedTotalMinutes) stagedTotalMinutes = bareDuration;
+			hasTimeOrYield = true;
+			matchedCount += 1;
+			continue;
+		}
+		if (segments.length >= 2 && BARE_DIFFICULTY_PATTERN.test(segment)) {
+			if (!stagedDifficulty) {
+				stagedDifficulty = `${segment[0].toUpperCase()}${segment.slice(1).toLowerCase()}`;
+			}
+			matchedCount += 1;
+			continue;
+		}
+		if (
+			segments.length >= 2 &&
+			segment.length <= 40 &&
+			!/\d/.test(segment) &&
+			/\p{L}/u.test(segment) &&
+			/^[\p{L}\s'’&-]+$/u.test(segment) &&
+			segment.split(/\s+/).length <= 3 &&
+			!LEADING_STEP_VERB_PATTERN.test(segment)
+		) {
+			bareCuisines.push(segment);
+		}
+	}
+
+	if (hasTimeOrYield && bareCuisines.length <= 1) {
+		matchedCount += bareCuisines.length;
+		if (bareCuisines.length === 1 && !stagedCuisine) {
+			stagedCuisine = bareCuisines[0];
+		}
+	}
+
+	if (matchedCount !== segments.length) return false;
+
+	if (stagedYield && !meta.yieldText) meta.yieldText = stagedYield;
+	if (stagedTotalMinutes > 0 && !meta.totalMinutes) meta.totalMinutes = stagedTotalMinutes;
+	if (stagedPrepMinutes !== undefined) {
+		meta.prepMinutes = Math.min(100_000, (meta.prepMinutes ?? 0) + stagedPrepMinutes);
+	}
+	if (stagedCookMinutes !== undefined) {
+		meta.cookMinutes = Math.min(100_000, (meta.cookMinutes ?? 0) + stagedCookMinutes);
+	}
+	if (stagedDifficulty && !meta.difficulty) meta.difficulty = stagedDifficulty;
+	if (stagedCuisine && !meta.cuisine) meta.cuisine = stagedCuisine;
+	if (stagedTags.length > 0) meta.tags.push(...stagedTags);
+	return true;
+}
+
+export function parseStructuredRecipeText(
+	rawText: string
+): { recipe: Recipe; assumptions: string[] } | null {
+	const bounded = rawText.slice(0, 20_000);
+	const lines = bounded
+		.split(/\r?\n/)
+		.map((line) => decodeRecipeText(line).replace(/\s+/g, ' ').trim().slice(0, 2_000));
+
+	if (lines.filter(Boolean).length < 3) return null;
+
+	const meta: ExtractedTextMeta = {
+		yieldText: '',
+		totalMinutes: 0,
+		difficulty: '',
+		cuisine: '',
+		tags: [],
+		sourceUrl: '',
+		sourceName: ''
+	};
+
+	let hasIngredientsHeading = false;
+	let hasStepsHeading = false;
+	for (const line of lines) {
+		if (!line) continue;
+		if (isIngredientsSectionHeading(line)) hasIngredientsHeading = true;
+		else if (isStepsSectionHeading(line)) hasStepsHeading = true;
+	}
+
+	const preambleLines: string[] = [];
+	let ingredientLines: string[] = [];
+	let stepLines: string[] = [];
+
+	if (hasIngredientsHeading || hasStepsHeading) {
+		let section: 'preamble' | 'ingredients' | 'steps' | 'notes' = 'preamble';
+		for (const line of lines) {
+			if (!line) continue;
+			if (isIngredientsSectionHeading(line)) {
+				section = 'ingredients';
+				continue;
+			}
+			if (isStepsSectionHeading(line)) {
+				section = 'steps';
+				continue;
+			}
+			if (isNotesOrNutritionHeading(line)) {
+				section = 'notes';
+				continue;
+			}
+			if (consumeMetadataLine(line, meta)) continue;
+			if (section === 'preamble') preambleLines.push(line);
+			else if (section === 'ingredients') ingredientLines.push(line);
+			else if (section === 'steps') stepLines.push(line);
+		}
+
+		if (hasIngredientsHeading && !hasStepsHeading) {
+			const firstNumberedIdx = ingredientLines.findIndex((line) => isNumberedStepLine(line));
+			if (
+				firstNumberedIdx > 0 &&
+				ingredientLines.length - firstNumberedIdx >= 2 &&
+				ingredientLines.slice(firstNumberedIdx).every((line) => isNumberedStepLine(line))
+			) {
+				stepLines = ingredientLines.slice(firstNumberedIdx);
+				ingredientLines = ingredientLines.slice(0, firstNumberedIdx);
+			} else {
+				return null;
+			}
+		} else if (!hasIngredientsHeading && hasStepsHeading) {
+			if (preambleLines.length < 2) return null;
+			let firstIngredientIdx = preambleLines.findIndex((line, idx) =>
+				idx > 0 ? looksLikeMeasuredIngredientLine(line) : false
+			);
+			if (firstIngredientIdx === -1 && looksLikeMeasuredIngredientLine(preambleLines[0])) {
+				firstIngredientIdx = 0;
+			}
+			if (firstIngredientIdx === -1 || preambleLines.length - firstIngredientIdx < 2) {
+				return null;
+			}
+			ingredientLines = preambleLines.splice(firstIngredientIdx);
+		}
+	} else {
+		const nonEmpty: string[] = [];
+		for (const line of lines) {
+			if (!line) continue;
+			if (isNotesOrNutritionHeading(line)) break;
+			if (consumeMetadataLine(line, meta)) continue;
+			nonEmpty.push(line);
+		}
+		let stepStart = nonEmpty.length;
+		while (stepStart > 0 && isNumberedStepLine(nonEmpty[stepStart - 1])) {
+			stepStart -= 1;
+		}
+		const trailingStepCount = nonEmpty.length - stepStart;
+		if (trailingStepCount < 2 || stepStart < 2) return null;
+
+		stepLines = nonEmpty.slice(stepStart);
+		const beforeSteps = nonEmpty.slice(0, stepStart);
+		let firstIngredientIdx = beforeSteps.findIndex((line) => looksLikeMeasuredIngredientLine(line));
+		if (firstIngredientIdx === -1) return null;
+		if (firstIngredientIdx > 2) return null;
+		preambleLines.push(...beforeSteps.slice(0, firstIngredientIdx));
+		ingredientLines = beforeSteps.slice(firstIngredientIdx);
+		const measuredCount = ingredientLines.filter((line) =>
+			looksLikeMeasuredIngredientLine(line)
+		).length;
+		if (ingredientLines.length < 2 || measuredCount < 2) return null;
+	}
+
+	const nonHeaderIngredientLines = ingredientLines.filter((line) => !isSectionHeaderLine(line));
+	const colonFallbackLines =
+		nonHeaderIngredientLines.length === 0 && hasIngredientsHeading && hasStepsHeading
+			? ingredientLines.filter((line) => {
+					const trimmed = line.trim();
+					if (!trimmed || /^[-–—*=_\s]+$/.test(trimmed)) return false;
+					const withoutBullet = trimmed
+						.replace(/^[•*▪◦\-–—]+\s+/, '')
+						.replace(/[.,;:]$/, '')
+						.trim();
+					if (isBracketOnlySegment(trimmed) || isBracketOnlySegment(withoutBullet)) return false;
+					return !isIngredientsSectionHeading(trimmed);
+				})
+			: [];
+	const filteredIngredientLines =
+		nonHeaderIngredientLines.length > 0 ? nonHeaderIngredientLines : colonFallbackLines;
+	const filteredStepLines = stepLines.filter(
+		(line) => !isSectionHeaderLine(line) && !isStepsSectionHeading(line)
+	);
+	const normalizedSteps = normalizeSteps(filteredStepLines);
+	if (filteredIngredientLines.length === 0 || normalizedSteps.length === 0) {
+		return null;
+	}
+
+	const extraAssumptions: string[] = [];
+	let title = preambleLines.length > 0 ? unwrapHeadingText(preambleLines[0]) : '';
+	const descriptionLines = preambleLines.length > 1 ? preambleLines.slice(1) : [];
+	if (!title) {
+		title = 'Imported recipe';
+		extraAssumptions.push(
+			'Recipe title was not listed in the pasted text; defaulted to "Imported recipe".'
+		);
+	}
+	const combinedSubMinutes = (meta.prepMinutes ?? 0) + (meta.cookMinutes ?? 0);
+	const time =
+		meta.totalMinutes > 0
+			? meta.totalMinutes
+			: combinedSubMinutes > 0
+				? Math.min(100_000, combinedSubMinutes)
+				: 0;
+
+	return buildStructuredRecipeDraft(
+		{
+			title,
+			description: descriptionLines.join(' '),
+			image: '',
+			yield: meta.yieldText,
+			time,
+			...(meta.prepMinutes !== undefined ? { prepTime: meta.prepMinutes } : {}),
+			...(meta.cookMinutes !== undefined ? { cookTime: meta.cookMinutes } : {}),
+			...(meta.difficulty ? { difficulty: meta.difficulty } : {}),
+			...(meta.cuisine ? { cuisine: meta.cuisine } : {}),
+			...(meta.sourceName ? { sourceName: meta.sourceName } : {}),
+			...(meta.tags.length > 0 ? { tags: meta.tags } : {}),
+			ingredients: filteredIngredientLines,
+			steps: normalizedSteps
+		},
+		meta.sourceUrl,
+		{
+			provenance: 'manual',
+			sourceLabel: 'in the pasted text',
+			extraAssumptions
+		}
+	);
 }

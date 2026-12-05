@@ -18,6 +18,7 @@
 		DRAFT_ADD_STEP_LABEL,
 		DRAFT_ADD_STEP_ROW_LABEL,
 		applyPastedIngredientLines,
+		applyPastedSteps,
 		formatDraftQuantityInput,
 		hasRecipeEditorChanges,
 		insertDraftItem,
@@ -75,6 +76,9 @@
 	let pasteIngredientsOpen = $state(false);
 	let pasteIngredientsText = $state('');
 	let pasteIngredientsError = $state('');
+	let pasteStepsOpen = $state(false);
+	let pasteStepsText = $state('');
+	let pasteStepsError = $state('');
 	const isBlankNewDraft = untrack(
 		() =>
 			mode === 'create' &&
@@ -101,6 +105,7 @@
 	let nutritionOpen = $state(untrack(() => !isValidNutrition(draft.nutrition)));
 	let photoInput = $state<HTMLInputElement>();
 	let pasteIngredientsEl = $state<HTMLTextAreaElement>();
+	let pasteStepsEl = $state<HTMLTextAreaElement>();
 	let formEl = $state<HTMLFormElement>();
 	let cancelButton = $state<HTMLButtonElement>();
 	let keepEditingButton = $state<HTMLButtonElement>();
@@ -162,6 +167,36 @@
 		const row =
 			formEl?.querySelectorAll<HTMLElement>('.draft-ingredient')[applied.firstInsertedIndex];
 		scrollAndFocus(row, row?.querySelector<HTMLInputElement>('.ingredient-name'));
+	}
+	async function commitPastedSteps() {
+		confirmingDiscard = false;
+		const applied = applyPastedSteps(draft.steps, pasteStepsText);
+		if (!applied.ok) {
+			pasteStepsError = applied.error;
+			pasteStepsOpen = true;
+			await tick();
+			pasteStepsEl?.focus({ preventScroll: true });
+			return;
+		}
+		draft.steps = applied.steps;
+		pasteStepsText = '';
+		pasteStepsError = '';
+		pasteStepsOpen = false;
+		await tick();
+		const row = formEl?.querySelectorAll<HTMLElement>('.draft-step')[applied.firstInsertedIndex];
+		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('textarea'));
+	}
+	async function handleStepPaste(event: ClipboardEvent, index: number) {
+		const text = event.clipboardData?.getData('text/plain') ?? '';
+		if (!/[\r\n]/.test(text)) return;
+		const applied = applyPastedSteps(draft.steps, text, { replaceIndex: index });
+		if (!applied.ok) return;
+		event.preventDefault();
+		confirmingDiscard = false;
+		draft.steps = applied.steps;
+		await tick();
+		const row = formEl?.querySelectorAll<HTMLElement>('.draft-step')[applied.firstInsertedIndex];
+		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('textarea'));
 	}
 	async function addIngredient(afterIndex?: number) {
 		const after = afterIndex ?? draft.ingredients.length - 1;
@@ -266,8 +301,8 @@
 	export async function requestCancel() {
 		if (
 			!hasRecipeEditorChanges(
-				{ draft: initialDraft, tagsText: initialTagsText, pasteText: '' },
-				{ draft, tagsText, pasteText: pasteIngredientsText }
+				{ draft: initialDraft, tagsText: initialTagsText, pasteText: '', pasteStepsText: '' },
+				{ draft, tagsText, pasteText: pasteIngredientsText, pasteStepsText }
 			)
 		) {
 			cancel();
@@ -349,6 +384,29 @@
 			pasteIngredientsText = '';
 			pasteIngredientsError = '';
 			pasteIngredientsOpen = false;
+		}
+		if (pasteStepsText.trim()) {
+			const applied = applyPastedSteps(draft.steps, pasteStepsText);
+			if (!applied.ok) {
+				const check = validateRecipeDraftFields(draft, {
+					tagsText,
+					checkImage: true,
+					coverPathPattern: COVER_PATH
+				});
+				pasteStepsError = applied.error;
+				pasteStepsOpen = true;
+				if (check.hasNutritionErrors) nutritionOpen = true;
+				submitted = true;
+				await tick();
+				if (!focusFirstInvalid(formEl)) {
+					scrollAndFocus(undefined, pasteStepsEl);
+				}
+				return;
+			}
+			draft.steps = applied.steps;
+			pasteStepsText = '';
+			pasteStepsError = '';
+			pasteStepsOpen = false;
 		}
 		const check = validateRecipeDraftFields(draft, {
 			tagsText,
@@ -748,6 +806,34 @@
 				onclick={() => void addStep()}><Plus size={17} />Add</button
 			>
 		</div>
+		<details class="import-notes" bind:open={pasteStepsOpen}>
+			<summary>Paste steps</summary>
+			<FormField
+				id="editor-paste-steps"
+				label="Cooking steps"
+				help="One step per line; section headings and leading step numbers are stripped automatically."
+				error={pasteStepsError}
+			>
+				{#snippet children(field)}
+					<textarea
+						bind:this={pasteStepsEl}
+						bind:value={pasteStepsText}
+						oninput={() => (pasteStepsError = '')}
+						maxlength="20000"
+						rows="4"
+						placeholder={'1. Whisk dry ingredients together.\n2. Fold in wet ingredients until smooth.'}
+						{...field}></textarea>
+				{/snippet}
+			</FormField>
+			<div class="paste-steps-actions">
+				<button
+					class="secondary"
+					type="button"
+					disabled={draft.steps.length >= MAX_DRAFT_STEPS}
+					onclick={() => void commitPastedSteps()}>Add steps</button
+				>
+			</div>
+		</details>
 		{#if validation.stepsList}<p class="error" id="editor-steps-error">
 				{validation.stepsList}
 			</p>{/if}
@@ -758,6 +844,7 @@
 					<span>{i + 1}</span><textarea
 						aria-label={`Step ${i + 1}`}
 						bind:value={draft.steps[i]}
+						onpaste={(event) => void handleStepPaste(event, i)}
 						maxlength="10000"
 						rows="2"
 						{...stepAria.props}></textarea>
@@ -827,8 +914,11 @@
 					</FormField>{/each}
 			</div>
 		</details>
-		{#if uploadError || pasteIngredientsError || validation.summary}<p class="error" role="alert">
-				{uploadError || pasteIngredientsError || validation.summary}
+		{#if uploadError || pasteIngredientsError || pasteStepsError || validation.summary}<p
+				class="error"
+				role="alert"
+			>
+				{uploadError || pasteIngredientsError || pasteStepsError || validation.summary}
 			</p>{/if}
 		<div class="draft-footer" class:confirming-discard={confirmingDiscard}>
 			{#if confirmingDiscard}
@@ -872,7 +962,8 @@
 		font-size: 13px;
 		margin-top: 10px;
 	}
-	.paste-ingredients-actions {
+	.paste-ingredients-actions,
+	.paste-steps-actions {
 		margin-bottom: 16px;
 	}
 	.import-notes :global(p.error) {

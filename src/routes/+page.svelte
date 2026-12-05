@@ -302,6 +302,10 @@
 		CHATGPT_OAUTH_TTL_MS,
 		HOST_CONNECTION_ID,
 		buildAIPayload,
+		buildCookFromPantryPrompt,
+		buildUseFirstPrompt,
+		normalizeGenerateContext,
+		normalizeSearchPrompt,
 		formatRetryWait,
 		hasReasoningControls,
 		parseRetryAfter,
@@ -343,7 +347,11 @@
 		emptyImportSession,
 		type ImportSession
 	} from '#lib/components/RecipeImport.svelte';
-	import { extractRecipeUrlFromText } from '#lib/recipe-scraper.ts';
+	import {
+		containsEmbeddedUrlScheme,
+		extractRecipeUrlFromText,
+		parseStructuredRecipeText
+	} from '#lib/recipe-scraper.ts';
 	import {
 		applyImportedRecipeSave,
 		canAppendImportTranscript,
@@ -3967,9 +3975,14 @@
 		const isSearch = action === 'search';
 		const activePreferences = preferencesOverride ?? kitchen.preferences;
 		const useHost = !isSearch && Boolean(chatGPT.host && !activePreferences.usePersonalAI);
-		const activePantry = kitchen.pantry.filter(
-			(item) => item.quantity > 0 && expiryStatus(item.expires) !== 'expired'
-		);
+		const generateContext =
+			action === 'generate'
+				? normalizeGenerateContext(
+						{ pantry: kitchen.pantry, preferences: activePreferences, recipes: kitchen.recipes },
+						prompt,
+						priorityPantryIds
+					)
+				: undefined;
 		const buildPayload = (hostMode: boolean) =>
 			buildAIPayload(action, {
 				preferences: {
@@ -3980,10 +3993,15 @@
 				selectedModel: hostMode ? undefined : connectionModel.selectedModel,
 				hostModel: hostMode && chatGPT.host ? chatGPT.host.model : undefined,
 				usePersonalAI: !hostMode,
-				pantry: activePantry,
-				recipes: kitchen.recipes,
-				prompt,
-				extra
+				prompt: generateContext?.prompt,
+				extra: generateContext
+					? {
+							pantry: generateContext.pantry,
+							preferences: generateContext.preferences,
+							recipes: generateContext.recipes,
+							...extra
+						}
+					: extra
 			});
 		try {
 			return await request('/api/ai', buildPayload(useHost), 'POST', signal);
@@ -5808,10 +5826,7 @@
 		);
 		if (!targets.length) return;
 		const names = targets.map((item) => item.name.trim());
-		const prefix = 'Use these ingredients first, prioritizing them because they are expiring: ';
-		const suffix =
-			'. Build a practical recipe that uses as much of them as possible while following my preferences.';
-		prompt = `${prefix}${names.join(', ').slice(0, 2000 - prefix.length - suffix.length)}${suffix}`;
+		prompt = buildUseFirstPrompt(names);
 		priorityPantryIds = targets.map((item) => item.id);
 		query = '';
 		selectedTags = [];
@@ -5832,16 +5847,7 @@
 					item.name.trim()
 			)
 			.map((item) => item.name.trim());
-		if (stockedNames.length) {
-			const prefix = 'Build practical recipes around what is currently in my pantry: ';
-			const suffix = '.';
-			prompt = `${prefix}${stockedNames
-				.slice(0, 12)
-				.join(', ')
-				.slice(0, 2000 - prefix.length - suffix.length)}${suffix}`;
-		} else {
-			prompt = '';
-		}
+		prompt = buildCookFromPantryPrompt(stockedNames);
 		priorityPantryIds = [];
 		query = '';
 		selectedTags = [];
@@ -6553,6 +6559,20 @@
 				throw err;
 			}
 		}
+		if (
+			!input.image &&
+			!explicitUrl &&
+			trimmedPrompt &&
+			!extractedPrompt?.urlCount &&
+			!extractedPrompt?.hasUnsupportedScheme &&
+			!containsEmbeddedUrlScheme(trimmedPrompt)
+		) {
+			const localDraft = parseStructuredRecipeText(trimmedPrompt);
+			if (localDraft) {
+				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+				return localDraft;
+			}
+		}
 		if (!(await needAI())) {
 			recordAIContinuation({ kind: 'import' });
 			return null;
@@ -7017,7 +7037,7 @@
 			searchResults = [];
 			hasSearchedOnline = false;
 		}
-		const effectivePrompt = (trimmedQuery || 'seasonal weeknight recipes').slice(0, 2000);
+		const effectivePrompt = normalizeSearchPrompt(trimmedQuery);
 		const attempt = searchWorkflow.start(owner, undefined);
 		if (!attempt) return;
 		error = '';

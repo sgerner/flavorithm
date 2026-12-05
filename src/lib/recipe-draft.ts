@@ -1,6 +1,7 @@
 import { prefixSafeLabel } from '#lib/aria-labels.ts';
 import { COVER_PATH } from '#lib/cover-upload.ts';
 import { parseIngredientLines } from '#lib/domain.ts';
+import { isSectionHeaderLine, isStepsSectionHeading, normalizeSteps } from '#lib/recipe-scraper.ts';
 import type { Recipe, RecipeIngredient } from '#lib/types.ts';
 
 export const MAX_SERVINGS = 10_000;
@@ -271,6 +272,62 @@ export function applyPastedIngredientLines(
 	};
 }
 
+export type PasteStepsResult =
+	{ ok: true; steps: string[]; firstInsertedIndex: number } | { ok: false; error: string };
+
+export function parsePastedSteps(rawText: string): string[] {
+	const lines = rawText
+		.slice(0, 20_000)
+		.split(/\r?\n/)
+		.filter((line) => !isSectionHeaderLine(line) && !isStepsSectionHeading(line));
+	return normalizeSteps(lines, Number.MAX_SAFE_INTEGER);
+}
+
+export function applyPastedSteps(
+	existing: readonly string[],
+	rawText: string,
+	options?: { limit?: number; replaceIndex?: number }
+): PasteStepsResult {
+	const limit = options?.limit ?? MAX_DRAFT_STEPS;
+	const bounded = rawText.slice(0, 20_000);
+	if (!bounded.trim()) {
+		return { ok: false, error: 'Enter at least one cooking step to add.' };
+	}
+	const parsed = parsePastedSteps(bounded);
+	if (parsed.length === 0) {
+		return { ok: false, error: 'Enter at least one cooking step to add.' };
+	}
+	if (options?.replaceIndex !== undefined) {
+		const idx = options.replaceIndex;
+		if (idx >= 0 && idx < existing.length) {
+			const replaceTarget = existing[idx].trim() === '';
+			const before = existing.slice(0, replaceTarget ? idx : idx + 1);
+			const after = existing.slice(idx + 1);
+			const combined = [...before, ...parsed, ...after];
+			if (combined.length > limit) {
+				return { ok: false, error: `Use ${limit} steps or fewer.` };
+			}
+			return {
+				ok: true,
+				steps: combined,
+				firstInsertedIndex: before.length
+			};
+		}
+	}
+	const replaceStarter =
+		existing.length === 0 || (existing.length === 1 && existing[0].trim() === '');
+	const base = replaceStarter ? [] : [...existing];
+	const combined = [...base, ...parsed];
+	if (combined.length > limit) {
+		return { ok: false, error: `Use ${limit} steps or fewer.` };
+	}
+	return {
+		ok: true,
+		steps: combined,
+		firstInsertedIndex: base.length
+	};
+}
+
 export function insertDraftItem<T>(
 	items: readonly T[],
 	afterIndex: number,
@@ -302,6 +359,7 @@ export type RecipeEditorSnapshot = {
 	draft: Recipe;
 	tagsText: string;
 	pasteText?: string;
+	pasteStepsText?: string;
 };
 
 export function hasRecipeEditorChanges(
@@ -324,6 +382,7 @@ export function hasRecipeEditorChanges(
 		(a.sourceName ?? '') !== (b.sourceName ?? '') ||
 		initial.tagsText !== current.tagsText ||
 		(initial.pasteText ?? '').trim() !== (current.pasteText ?? '').trim() ||
+		(initial.pasteStepsText ?? '').trim() !== (current.pasteStepsText ?? '').trim() ||
 		a.ingredients.length !== b.ingredients.length ||
 		a.steps.length !== b.steps.length
 	) {

@@ -2644,27 +2644,18 @@ async function captureRecipe(
 		const selectedUrl = validateCaptureRecipeUrl(inputUrl);
 		assertRequestActive(requestSignal);
 		try {
-			const response = await pageFetcher(selectedUrl.href, requestSignal);
-			assertRequestActive(requestSignal);
-			if (!response.ok) {
-				throw new AIRequestError(`Recipe page returned status ${response.status}.`, 502);
-			}
-			const contentType = response.headers.get('content-type') ?? '';
-			if (!/^text\/html\b|^application\/xhtml\+xml\b/i.test(contentType)) {
-				throw new AIRequestError('The selected page did not return HTML.', 415);
-			}
-			const html = await decodeRecipePageHtml(response, contentType, requestSignal);
-			sourceRecipe = extractJsonLdRecipe(html);
-			metaImage = extractMetaRecipeImage(html, selectedUrl);
-			sourceUrl = canonicalRecipeUrl(html, selectedUrl, validateCaptureRecipeUrl, true);
+			const loadedPage = await fetchDecodedRecipePage(selectedUrl, pageFetcher, requestSignal);
+			sourceRecipe = extractJsonLdRecipe(loadedPage.html);
+			metaImage = loadedPage.metaImage;
+			sourceUrl = loadedPage.sourceUrl;
 			if (userText) {
 				userText = stripDuplicateRecipeTitles(userText, [
 					sourceRecipe?.title ?? '',
-					...extractHtmlPageTitles(html)
+					...extractHtmlPageTitles(loadedPage.html)
 				]).join('\n');
 			}
 			if (!sourceRecipe) {
-				pageText = htmlToRecipeText(html);
+				pageText = htmlToRecipeText(loadedPage.html);
 				if (!pageText) {
 					throw new AIRequestError(
 						'The selected page does not contain readable recipe content.',
@@ -2703,56 +2694,19 @@ async function captureRecipe(
 	});
 	assertRequestActive(requestSignal);
 	const modelResult = await executeModelCall(prompt, image);
-	const parsed = CapturedRecipeDraftSchema.safeParse(modelResult);
-	if (!parsed.success) throw invalidProviderResult();
-	const { assumptions: rawModelAssumptions, ...rawDraft } = parsed.data;
-	const draft = normalizeDraftDurations(rawDraft);
-	const modelAssumptions = skippedUnreadWebpage
-		? rawModelAssumptions.filter((item) => item.trim() !== UNFETCHED_LINK_WARNING)
-		: rawModelAssumptions;
-	const serverAssumptions: string[] = [];
-	const ingredients = draft.ingredients.map((ingredient) => {
-		const coerced = coerceCaptureIngredient(ingredient);
-		if (coerced.assumption) serverAssumptions.push(coerced.assumption);
-		return coerced.ingredient;
-	});
-	const captureAdaptation = { userText, hasImage: Boolean(image) };
-	const mergeNutrition = canMergeSourceNutrition(sourceRecipe, draft.servings, captureAdaptation);
-	const skippedNutritionNote = skippedCaptureNutritionNote(
-		sourceRecipe,
-		draft.servings,
-		mergeNutrition,
-		captureAdaptation
-	);
-	if (skippedNutritionNote) serverAssumptions.push(skippedNutritionNote);
-	const prefixAssumptions = skippedUnreadWebpage
-		? [FALLBACK_UNREAD_WEBPAGE_ASSUMPTION]
-		: !sourceUrl && containsRecipeUrl(userText)
+	const prefixAssumptions =
+		!skippedUnreadWebpage && !sourceUrl && containsRecipeUrl(userText)
 			? [UNFETCHED_LINK_WARNING]
 			: [];
-	const boundedAssumptions = mergeCaptureAssumptions(
-		modelAssumptions,
-		serverAssumptions,
+	return buildCapturedRecipeDraft(modelResult, {
+		sourceUrl,
+		fallbackSourceUrl,
+		skippedUnreadWebpage,
+		sourceRecipe,
+		metaImage,
+		captureAdaptation: { userText, hasImage: Boolean(image) },
 		prefixAssumptions
-	);
-	const nutrition = mergeNutrition
-		? mergeRecipeNutrition(draft.nutrition, sourceRecipe?.nutrition)
-		: draft.nutrition;
-	const effectiveSourceUrl = sourceUrl ?? fallbackSourceUrl;
-	return {
-		recipe: {
-			id: crypto.randomUUID(),
-			...draft,
-			ingredients,
-			nutrition,
-			...(isAllZeroNutrition(nutrition) ? { nutritionStale: true } : {}),
-			image: safeHttpsUrl(sourceRecipe?.image ?? '', 4_000) ?? metaImage,
-			...(effectiveSourceUrl ? { source: effectiveSourceUrl } : {}),
-			saved: false,
-			provenance: sourceUrl ? ('web-import' as const) : ('ai-generated' as const)
-		},
-		assumptions: boundedAssumptions
-	};
+	});
 }
 
 export type RecipeUrlImportFallback = {
@@ -2828,6 +2782,103 @@ async function decodeRecipePageHtml(
 	}
 }
 
+async function fetchDecodedRecipePage(
+	selectedUrl: URL,
+	pageFetcher: SecureRecipePageFetcher,
+	requestSignal?: AbortSignal
+): Promise<{ html: string; sourceUrl: string; metaImage: string }> {
+	assertRequestActive(requestSignal);
+	const response = await pageFetcher(selectedUrl.href, requestSignal);
+	assertRequestActive(requestSignal);
+	if (!response.ok) {
+		throw new AIRequestError(`Recipe page returned status ${response.status}.`, 502);
+	}
+	const contentType = response.headers.get('content-type') ?? '';
+	if (!/^text\/html\b|^application\/xhtml\+xml\b/i.test(contentType)) {
+		throw new AIRequestError('The selected page did not return HTML.', 415);
+	}
+	const html = await decodeRecipePageHtml(response, contentType, requestSignal);
+	const sourceUrl = canonicalRecipeUrl(html, selectedUrl, validateCaptureRecipeUrl, true);
+	const metaImage = extractMetaRecipeImage(html, selectedUrl);
+	return { html, sourceUrl, metaImage };
+}
+
+type CaptureAdaptationOptions = {
+	userText?: string;
+	hasImage?: boolean;
+};
+
+function buildCapturedRecipeDraft(
+	modelResult: unknown,
+	options: {
+		sourceUrl?: string;
+		fallbackSourceUrl?: string;
+		skippedUnreadWebpage?: boolean;
+		sourceRecipe?: ImportedRecipeData;
+		metaImage?: string;
+		captureAdaptation?: CaptureAdaptationOptions;
+		prefixAssumptions?: string[];
+		provenance?: 'web-import' | 'ai-generated';
+	} = {}
+): { recipe: Recipe; assumptions: string[] } {
+	const parsed = CapturedRecipeDraftSchema.safeParse(modelResult);
+	if (!parsed.success) throw invalidProviderResult();
+	const { assumptions: rawModelAssumptions, ...rawDraft } = parsed.data;
+	const draft = normalizeDraftDurations(rawDraft);
+	const {
+		sourceUrl,
+		fallbackSourceUrl,
+		skippedUnreadWebpage = false,
+		sourceRecipe,
+		metaImage = '',
+		captureAdaptation,
+		prefixAssumptions = []
+	} = options;
+	const modelAssumptions = skippedUnreadWebpage
+		? rawModelAssumptions.filter((item) => item.trim() !== UNFETCHED_LINK_WARNING)
+		: rawModelAssumptions;
+	const serverAssumptions: string[] = [];
+	const ingredients = draft.ingredients.map((ingredient) => {
+		const coerced = coerceCaptureIngredient(ingredient);
+		if (coerced.assumption) serverAssumptions.push(coerced.assumption);
+		return coerced.ingredient;
+	});
+	const mergeNutrition = canMergeSourceNutrition(sourceRecipe, draft.servings, captureAdaptation);
+	const skippedNutritionNote = skippedCaptureNutritionNote(
+		sourceRecipe,
+		draft.servings,
+		mergeNutrition,
+		captureAdaptation
+	);
+	if (skippedNutritionNote) serverAssumptions.push(skippedNutritionNote);
+	const effectivePrefixAssumptions = skippedUnreadWebpage
+		? [FALLBACK_UNREAD_WEBPAGE_ASSUMPTION, ...prefixAssumptions]
+		: prefixAssumptions;
+	const boundedAssumptions = mergeCaptureAssumptions(
+		modelAssumptions,
+		serverAssumptions,
+		effectivePrefixAssumptions
+	);
+	const nutrition = mergeNutrition
+		? mergeRecipeNutrition(draft.nutrition, sourceRecipe?.nutrition)
+		: draft.nutrition;
+	const effectiveSourceUrl = sourceUrl ?? fallbackSourceUrl;
+	return {
+		recipe: {
+			id: crypto.randomUUID(),
+			...draft,
+			ingredients,
+			nutrition,
+			...(isAllZeroNutrition(nutrition) ? { nutritionStale: true } : {}),
+			image: safeHttpsUrl(sourceRecipe?.image ?? '', 4_000) ?? metaImage,
+			...(effectiveSourceUrl ? { source: effectiveSourceUrl } : {}),
+			saved: false,
+			provenance: options.provenance ?? (sourceUrl ? 'web-import' : 'ai-generated')
+		},
+		assumptions: boundedAssumptions
+	};
+}
+
 export async function importRecipeFromUrl(
 	input: {
 		url: string;
@@ -2856,21 +2907,11 @@ export async function importRecipeFromUrl(
 	let effectiveNotes = combinedNotes;
 	let skippedUnreadWebpage = false;
 	try {
-		assertRequestActive(requestSignal);
-		const response = await pageFetcher(selectedUrl.href, requestSignal);
-		assertRequestActive(requestSignal);
-		if (!response.ok) {
-			throw new AIRequestError(`Recipe page returned status ${response.status}.`, 502);
-		}
-		const contentType = response.headers.get('content-type') ?? '';
-		if (!/^text\/html\b|^application\/xhtml\+xml\b/i.test(contentType)) {
-			throw new AIRequestError('The selected page did not return HTML.', 415);
-		}
-		const html = await decodeRecipePageHtml(response, contentType, requestSignal);
-		sourceUrl = canonicalRecipeUrl(html, selectedUrl, validateCaptureRecipeUrl, true);
-		metaImage = extractMetaRecipeImage(html, selectedUrl);
-		const pageTitles = combinedNotes ? extractHtmlPageTitles(html) : [];
-		const structured = extractScrapedRecipe(html);
+		const loadedPage = await fetchDecodedRecipePage(selectedUrl, pageFetcher, requestSignal);
+		sourceUrl = loadedPage.sourceUrl;
+		metaImage = loadedPage.metaImage;
+		const pageTitles = combinedNotes ? extractHtmlPageTitles(loadedPage.html) : [];
+		const structured = extractScrapedRecipe(loadedPage.html);
 		if (structured) {
 			const structuredImage = safeHttpsUrl(structured.image, 4_000) ?? metaImage;
 			const result = buildStructuredRecipeDraft(
@@ -2885,7 +2926,7 @@ export async function importRecipeFromUrl(
 				: result;
 		}
 
-		pageText = htmlToRecipeText(html);
+		pageText = htmlToRecipeText(loadedPage.html);
 		if (!pageText) {
 			throw new AIRequestError('The selected page does not contain readable recipe content.', 422);
 		}
@@ -2955,34 +2996,12 @@ export async function importRecipeFromUrl(
 			reasoningActive,
 			requestSignal
 		);
-		const parsed = CapturedRecipeDraftSchema.safeParse(modelResult);
-		if (!parsed.success) throw invalidProviderResult();
-		const { assumptions: rawModelAssumptions, ...rawFallbackDraft } = parsed.data;
-		const draft = normalizeDraftDurations(rawFallbackDraft);
-		const modelAssumptions = skippedUnreadWebpage
-			? rawModelAssumptions.filter((item) => item.trim() !== UNFETCHED_LINK_WARNING)
-			: rawModelAssumptions;
-		const serverAssumptions: string[] = [];
-		const ingredients = draft.ingredients.map((ingredient) => {
-			const coerced = coerceCaptureIngredient(ingredient);
-			if (coerced.assumption) serverAssumptions.push(coerced.assumption);
-			return coerced.ingredient;
+		return buildCapturedRecipeDraft(modelResult, {
+			sourceUrl,
+			fallbackSourceUrl,
+			skippedUnreadWebpage,
+			metaImage
 		});
-		const prefixAssumptions = skippedUnreadWebpage ? [FALLBACK_UNREAD_WEBPAGE_ASSUMPTION] : [];
-		const effectiveSourceUrl = sourceUrl ?? fallbackSourceUrl;
-		return {
-			recipe: {
-				id: crypto.randomUUID(),
-				...draft,
-				ingredients,
-				...(isAllZeroNutrition(draft.nutrition) ? { nutritionStale: true } : {}),
-				image: metaImage,
-				...(effectiveSourceUrl ? { source: effectiveSourceUrl } : {}),
-				saved: false,
-				provenance: sourceUrl ? ('web-import' as const) : ('ai-generated' as const)
-			},
-			assumptions: mergeCaptureAssumptions(modelAssumptions, serverAssumptions, prefixAssumptions)
-		};
 	};
 
 	if (input.runFallback) {
@@ -3075,35 +3094,49 @@ function coerceCaptureIngredient(ingredient: Recipe['ingredients'][number]): {
 	};
 }
 
-function skippedCaptureNutritionNote(
+function buildSkippedNutritionNote(
 	sourceRecipe: ImportedRecipeData | undefined,
 	servings: number,
 	mergeNutrition: boolean,
-	options?: { userText?: string; hasImage?: boolean }
+	mode: 'capture' | 'scraped',
+	options?: CaptureAdaptationOptions
 ): string | undefined {
 	if (!sourceRecipe || mergeNutrition) return undefined;
 	if (options?.userText || options?.hasImage) return undefined;
 	if (!skippedStructuredNutrition.has(sourceRecipe) && !sourceRecipe.nutrition) return undefined;
+	const suffix =
+		mode === 'capture' ? ', and estimated values per serving.' : '; defaulted to 0 for review.';
 	const reason = skippedNutritionReason(sourceRecipe, servings);
 	if (reason === 'unsupported_serving_size' && sourceRecipe.servingSize) {
 		return normalizeCaptureAssumption(
-			`Skipped page nutrition for serving size "${sourceRecipe.servingSize}" and estimated values per serving.`
+			mode === 'capture'
+				? `Skipped page nutrition for serving size "${sourceRecipe.servingSize}" and estimated values per serving.`
+				: `Skipped page nutrition for serving size "${sourceRecipe.servingSize}" because values were not per single serving; defaulted to 0 for review.`
 		);
 	}
 	if (reason === 'servings_mismatch' && sourceRecipe.servingSize) {
 		return normalizeCaptureAssumption(
-			`Skipped page nutrition for "${sourceRecipe.servingSize}" because the draft uses ${servings} servings, and estimated values per serving.`
+			`Skipped page nutrition for "${sourceRecipe.servingSize}" because the draft uses ${servings} servings${suffix}`
 		);
 	}
 	if (reason === 'inferred_yield') {
 		const trimmedYield = sourceRecipe.yield.replace(/\s+/g, ' ').trim();
 		return trimmedYield
 			? normalizeCaptureAssumption(
-					`Skipped page nutrition because yield "${trimmedYield}" does not state a serving count, and estimated values per serving.`
+					`Skipped page nutrition because yield "${trimmedYield}" does not state a serving count${suffix}`
 				)
-			: 'Skipped page nutrition because servings were not listed on the page, and estimated values per serving.';
+			: `Skipped page nutrition because servings were not listed on the page${suffix}`;
 	}
-	return 'Skipped page nutrition because values were not per single serving, and estimated values per serving.';
+	return `Skipped page nutrition because values were not per single serving${suffix}`;
+}
+
+function skippedCaptureNutritionNote(
+	sourceRecipe: ImportedRecipeData | undefined,
+	servings: number,
+	mergeNutrition: boolean,
+	options?: CaptureAdaptationOptions
+): string | undefined {
+	return buildSkippedNutritionNote(sourceRecipe, servings, mergeNutrition, 'capture', options);
 }
 
 function normalizeCaptureAssumption(note: string): string {
@@ -3640,28 +3673,7 @@ function skippedScrapedNutritionNote(
 	servings: number,
 	mergeNutrition: boolean
 ): string | undefined {
-	if (mergeNutrition) return undefined;
-	if (!skippedStructuredNutrition.has(sourceRecipe) && !sourceRecipe.nutrition) return undefined;
-	const reason = skippedNutritionReason(sourceRecipe, servings);
-	if (reason === 'unsupported_serving_size' && sourceRecipe.servingSize) {
-		return normalizeCaptureAssumption(
-			`Skipped page nutrition for serving size "${sourceRecipe.servingSize}" because values were not per single serving; defaulted to 0 for review.`
-		);
-	}
-	if (reason === 'servings_mismatch' && sourceRecipe.servingSize) {
-		return normalizeCaptureAssumption(
-			`Skipped page nutrition for "${sourceRecipe.servingSize}" because the draft uses ${servings} servings; defaulted to 0 for review.`
-		);
-	}
-	if (reason === 'inferred_yield') {
-		const trimmedYield = sourceRecipe.yield.replace(/\s+/g, ' ').trim();
-		return trimmedYield
-			? normalizeCaptureAssumption(
-					`Skipped page nutrition because yield "${trimmedYield}" does not state a serving count; defaulted to 0 for review.`
-				)
-			: 'Skipped page nutrition because servings were not listed on the page; defaulted to 0 for review.';
-	}
-	return 'Skipped page nutrition because values were not per single serving; defaulted to 0 for review.';
+	return buildSkippedNutritionNote(sourceRecipe, servings, mergeNutrition, 'scraped');
 }
 
 function findJsonLdRecipeRecord(
