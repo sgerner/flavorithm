@@ -445,7 +445,7 @@ test('RecipeDetail Nutrition facts tab renders Cancel while busy and stages curr
 			pendingNutrition: pendingEstimate
 		}
 	}).body;
-	assert.match(busyHtml, /Estimating nutrition…/);
+	assert.match(busyHtml, /Refreshing nutrition estimate…/);
 	assert.match(busyHtml, />Cancel<\/button>/);
 	assert.doesNotMatch(busyHtml, /Review AI nutrition estimate/);
 

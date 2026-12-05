@@ -69,6 +69,7 @@
 		onaskbasil,
 		busy,
 		cancelNutrition,
+		oncancel,
 		pendingNutrition = null,
 		applyNutrition,
 		discardNutrition,
@@ -100,6 +101,7 @@
 		onaskbasil?: (servings: number) => void;
 		busy: boolean;
 		cancelNutrition?: () => void;
+		oncancel?: () => void;
 		pendingNutrition?: Recipe['nutrition'] | null;
 		applyNutrition?: () => void;
 		discardNutrition?: () => void;
@@ -112,6 +114,7 @@
 		tab?: RecipeTab;
 	} = $props();
 	let nutritionMode = $state<NutritionMode>('serving');
+	let cancelHandler = $derived(cancelNutrition ?? oncancel);
 	let completed = $derived(
 		completedSteps.filter(
 			(step) => Number.isInteger(step) && step >= 0 && step < recipe.steps.length
@@ -496,7 +499,7 @@
 								class="primary"
 								use:focusHandoff={{
 									within: '.nutrition-panel',
-									target: '.nutrition-actions button.full'
+									target: '.nutrition-refresh-button'
 								}}
 								onclick={applyNutrition}>Apply estimate</button
 							><button
@@ -504,7 +507,7 @@
 								class="secondary"
 								use:focusHandoff={{
 									within: '.nutrition-panel',
-									target: '.nutrition-actions button.full'
+									target: '.nutrition-refresh-button'
 								}}
 								onclick={discardNutrition}>Discard</button
 							>
@@ -565,17 +568,24 @@
 				<div class="nutrition-actions">
 					<button
 						type="button"
-						class="text-button full"
-						use:busyAction={busy}
+						class="text-button full nutrition-refresh-button"
 						aria-busy={busy}
+						use:busyAction={busy}
 						onclick={() => {
 							if (!busy) nutrition();
-						}}>{busy ? 'Estimating nutrition…' : 'Refresh nutrition estimate with AI'}</button
-					>{#if busy && cancelNutrition}<button
+						}}
+						>{busy
+							? 'Refreshing nutrition estimate…'
+							: 'Refresh nutrition estimate with AI'}</button
+					>
+					{#if busy && cancelHandler}<button
 							type="button"
-							class="secondary"
-							use:focusHandoff={{ within: '.nutrition-actions', target: 'button.full' }}
-							onclick={cancelNutrition}>Cancel</button
+							class="secondary nutrition-cancel-button"
+							use:focusHandoff={{
+								within: '.nutrition-actions',
+								target: '.nutrition-refresh-button'
+							}}
+							onclick={cancelHandler}>Cancel</button
 						>{/if}
 				</div>
 			</div>{/if}
@@ -694,20 +704,6 @@
 		flex: 1 1 140px;
 		justify-content: center;
 	}
-	.nutrition-actions {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 8px;
-		align-items: center;
-		margin-top: 8px;
-	}
-	.nutrition-actions button {
-		min-width: 44px;
-		min-height: 44px;
-	}
-	.nutrition-actions .full {
-		flex: 1 1 220px;
-	}
 	.recipe-source-credit {
 		margin: 20px 0 0;
 		font-size: 14px;
@@ -715,6 +711,30 @@
 	}
 	.recipe-source-credit + .source-link {
 		margin-top: 8px;
+	}
+	.nutrition-actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 10px;
+		margin-top: 14px;
+	}
+	.nutrition-refresh-button {
+		flex: 1 1 220px;
+		width: auto;
+		min-height: 44px;
+		margin-top: 0;
+		justify-content: flex-start;
+	}
+	.nutrition-cancel-button {
+		min-width: 44px;
+		min-height: 44px;
+		flex: 0 0 auto;
+	}
+	@media (max-width: 650px) {
+		.nutrition-cancel-button {
+			flex: 1 1 100%;
+		}
 	}
 	.conflict-banner {
 		padding: 14px 16px;
