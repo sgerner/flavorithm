@@ -2442,6 +2442,7 @@ test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-fli
 			sync: async () => {
 				events.push('sync:flush');
 			},
+			hasPending: () => Boolean(pendingSyncSnapshot),
 			snapshot: () => pendingSyncSnapshot,
 			clearContext: () => {
 				events.push('sync:clearContext');
