@@ -172,6 +172,7 @@ export function readCachedAccount(storage: StorageLike): User | null {
 			name: parsed.name,
 			email: parsed.email,
 			householdId: parsed.householdId,
+			...(typeof parsed.householdName === 'string' ? { householdName: parsed.householdName } : {}),
 			...(typeof parsed.emailVerified === 'boolean' ? { emailVerified: parsed.emailVerified } : {})
 		};
 	} catch {

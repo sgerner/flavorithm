@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { getDatabase } from '#lib/server/db.ts';
+import { evictChatGPTModelCatalog } from './chatgpt-inference.ts';
 
 export type OAuthMode = 'local' | 'hosted';
 
@@ -559,6 +560,7 @@ export function saveChatGPTAccount(input: {
 		existing?.created_at ?? now,
 		now
 	);
+	evictChatGPTModelCatalog(input.userId, accountId);
 	const saved = db
 		.prepare(
 			`SELECT ${selectColumns} FROM chatgpt_oauth_accounts WHERE user_id = ? AND client_id = ? AND subject = ?`
@@ -603,7 +605,9 @@ export function persistRefreshedChatGPTCredentials(input: {
 			input.userId,
 			input.leaseToken
 		);
-	return Number(result.changes) === 1;
+	const changed = Number(result.changes) === 1;
+	if (changed) evictChatGPTModelCatalog(input.userId, input.accountId);
+	return changed;
 }
 
 export function claimChatGPTRefreshLease(
@@ -674,7 +678,9 @@ export function clearChatGPTCredentials(
 	`
 		)
 		.run(Date.now(), userId, accountId, leaseToken ?? null, leaseToken ?? null);
-	return Number(result.changes) === 1;
+	const cleared = Number(result.changes) === 1;
+	if (cleared) evictChatGPTModelCatalog(userId, accountId);
+	return cleared;
 }
 
 export function ensureChatGPTHostId(): string {

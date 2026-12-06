@@ -77,6 +77,15 @@ export type StageOptions = {
 export type RefreshLeaseOptions = {
 	reconcileDurable?: boolean;
 };
+export type RevalidateOptions = {
+	force?: boolean;
+	canReplaceState?: () => boolean;
+};
+export type RevalidateResult = {
+	checked: boolean;
+	updated: boolean;
+	deferred: boolean;
+};
 export type SyncStatus = {
 	ready: boolean;
 	pending: boolean;
@@ -94,6 +103,7 @@ export type KitchenBackupPayload =
 	  };
 export const MAX_SYNC_CONTINUATIONS = 3;
 export const DEFAULT_WRITER_LEASE_TTL_MS = 120_000;
+export const DEFAULT_REVALIDATE_COOLDOWN_MS = 15_000;
 
 type ConfirmedKitchen = {
 	userId: string;
@@ -156,6 +166,16 @@ type QueuedSyncPass = {
 	promise: Promise<void>;
 	resolve: () => void;
 };
+type DeferredRemoteState = {
+	state: AppState;
+	rawState: AppState;
+	etag: string;
+};
+type InFlightRevalidate = {
+	promise: Promise<RevalidateResult>;
+	forceReplace: boolean;
+	canReplaceState?: () => boolean;
+};
 type ActiveContext = {
 	user: User;
 	identity: Identity;
@@ -170,6 +190,11 @@ type ActiveContext = {
 	viewState: AppState | null;
 	pending?: PendingKitchen | null;
 	hasPendingRecords: boolean;
+	viewEtag: string | null;
+	lastCheckedAt: number | null;
+	lastRevalidatedAt: number | null;
+	deferredRemote: DeferredRemoteState | null;
+	inFlightRevalidate: InFlightRevalidate | null;
 	pendingDurable: boolean;
 	blockedByStorage: boolean;
 	syncing: boolean;
@@ -536,6 +561,9 @@ export function createKitchenSync(options: {
 	writerId?: string;
 	now?: () => number;
 	leaseTtlMs?: number;
+	revalidateCooldownMs?: number;
+	canReplaceState?: () => boolean;
+	onChecked?: (checkedAt: number | null, etag?: string | null) => void;
 	getUser: () => User | null;
 	getState: () => AppState;
 	setState: (state: AppState) => void;
@@ -546,6 +574,10 @@ export function createKitchenSync(options: {
 	let generation = 0;
 	const nowOf = () => options.now?.() ?? Date.now();
 	const leaseTtlMs = Math.max(1_000, options.leaseTtlMs ?? DEFAULT_WRITER_LEASE_TTL_MS);
+	const revalidateCooldownMs = Math.max(
+		0,
+		options.revalidateCooldownMs ?? DEFAULT_REVALIDATE_COOLDOWN_MS
+	);
 	const ownerId = randomId();
 	const slotCache = getSharedSlotCache(options.storage);
 	const confirmedCache = getSharedConfirmedCache(options.storage);
@@ -951,6 +983,19 @@ export function createKitchenSync(options: {
 		isSameIdentity(options.getUser(), context.identity);
 	const emitStatus = (context: ActiveContext) => {
 		if (isActive(context)) options.onStatus(statusOf(context));
+	};
+	const recordChecked = (
+		context: ActiveContext,
+		checkedAt: number | null,
+		etag?: string | null
+	) => {
+		context.lastCheckedAt = checkedAt;
+		if (checkedAt !== null) {
+			context.lastRevalidatedAt = checkedAt;
+		}
+		if (isActive(context)) {
+			options.onChecked?.(checkedAt, etag ?? context.baseline?.etag ?? null);
+		}
 	};
 	const setContextState = (context: ActiveContext, state: AppState) => {
 		if (isActive(context)) {
@@ -1535,6 +1580,12 @@ export function createKitchenSync(options: {
 			loadError: '',
 			viewState: null,
 			hasPendingRecords: false,
+			viewEtag: null,
+			lastCheckedAt: null,
+			lastRevalidatedAt: null,
+			deferredRemote: null,
+			inFlightRevalidate: null,
+			pending: null,
 			pendingDurable: false,
 			blockedByStorage: false,
 			syncing: false,
@@ -1707,6 +1758,7 @@ export function createKitchenSync(options: {
 			context.blockedByStorage = loaded.blocked;
 			setContextState(context, seed);
 		}
+		options.onChecked?.(null, baseline?.etag ?? null);
 		emitStatus(context);
 		return true;
 	}
@@ -1786,7 +1838,9 @@ export function createKitchenSync(options: {
 			: null;
 		if (!baselineError && !retireError) refreshVerifiedStorageSnapshot(context);
 		else context.verifiedStorageSnapshot = null;
+		context.viewEtag = loaded.records.length ? null : etag;
 		setContextState(context, merged.state);
+		recordChecked(context, nowOf(), etag);
 		emitStatus(context);
 	}
 
@@ -1826,10 +1880,12 @@ export function createKitchenSync(options: {
 			context.reviewedStateConfirmed = false;
 			context.reviewedWriters = null;
 			context.viewState = clone(baseline.state);
+			context.viewEtag = baseline.etag;
 			context.error = loaded.error || context.storageAlert;
 			context.blockedByStorage = loaded.blocked;
 			refreshVerifiedStorageSnapshot(context);
 			setContextState(context, baseline.state);
+			options.onChecked?.(baseline.updatedAt || null, baseline.etag);
 			emitStatus(context);
 			return true;
 		}
@@ -1839,10 +1895,12 @@ export function createKitchenSync(options: {
 		context.reviewedStateConfirmed = false;
 		context.reviewedWriters = null;
 		context.viewState = clone(unhydrated);
+		context.viewEtag = null;
 		context.error = loaded.error || context.storageAlert;
 		context.blockedByStorage = loaded.blocked;
 		refreshVerifiedStorageSnapshot(context);
 		setContextState(context, unhydrated);
+		options.onChecked?.(null, null);
 		emitStatus(context);
 		return false;
 	}
@@ -2551,6 +2609,7 @@ export function createKitchenSync(options: {
 				(!(plan.anchoredToBaseline && !!latestBaseline) &&
 					(equal(next, plan.base) || (validatedNext !== next && equal(validatedNext, plan.base)))));
 		if (matchesBaseline) {
+			context.deferredRemote = null;
 			context.ownDurable = null;
 			const toRetire = [
 				...(own ? [own] : []),
@@ -2648,7 +2707,9 @@ export function createKitchenSync(options: {
 			writeId: randomId(),
 			...(foldedFrom ? { foldedFrom } : {})
 		};
+		context.deferredRemote = null;
 		context.viewState = next;
+		context.viewEtag = null;
 		let durable = false;
 		let persistenceError = '';
 		try {
@@ -3097,6 +3158,7 @@ export function createKitchenSync(options: {
 					: null
 			: undefined;
 		context.captured = captured;
+		context.deferredRemote = null;
 		context.syncing = true;
 		context.error = '';
 		emitStatus(context);
@@ -3104,6 +3166,7 @@ export function createKitchenSync(options: {
 		let saved = false;
 		let staleChoiceRejected = false;
 		let putSent = false;
+		let checkedRemote = false;
 		let savedEtag: string | null = null;
 		let savedState: AppState | null = null;
 		try {
@@ -3126,6 +3189,7 @@ export function createKitchenSync(options: {
 					const result = await raw.get();
 					if (!isActive(context))
 						throw Object.assign(new Error('Kitchen account changed.'), { status: 409 });
+					checkedRemote = true;
 					if (prefer && pinnedWriters !== undefined) {
 						const latestLoaded = loadJournal(context);
 						if (!matchesReviewedJournalWriters(latestLoaded.records, pinnedWriters)) {
@@ -3305,6 +3369,7 @@ export function createKitchenSync(options: {
 			const merged = updateAggregate(context, remaining, result.state);
 			if (remaining.records.length) {
 				context.viewState = clone(merged.state);
+				context.viewEtag = null;
 				context.error = afterSaveError || remaining.error;
 				setContextState(context, merged.state);
 				const hasNewerRecords = remaining.records.some(
@@ -3331,12 +3396,14 @@ export function createKitchenSync(options: {
 				context.blockedByStorage = !!remaining.error;
 				context.conflicts = [];
 				context.viewState = clone(result.state);
+				context.viewEtag = result.etag;
 				context.error = afterSaveError || remaining.error;
 				if (!readQuarantinedJournal(options.storage, context.user).length) {
 					sessionBackups.delete(context.key);
 				}
 				setContextState(context, result.state);
 			}
+			recordChecked(context, nowOf(), result.etag);
 			if (!afterSaveError && !shouldContinue) refreshVerifiedStorageSnapshot(context);
 			else context.verifiedStorageSnapshot = null;
 		} catch (error) {
@@ -3417,6 +3484,8 @@ export function createKitchenSync(options: {
 					context.reviewedWriters = context.conflicts.length
 						? captureJournalWriterRefs(loadJournal(context).records)
 						: null;
+				} else if (checkedRemote) {
+					recordChecked(context, nowOf(), context.baseline?.etag ?? null);
 				}
 				context.syncing = false;
 				emitStatus(context);
@@ -3471,12 +3540,292 @@ export function createKitchenSync(options: {
 		return runSync(prefer, expectedEtag, 0);
 	}
 
+	function applyConfirmedRemote(
+		context: ActiveContext,
+		rawRemote: AppState,
+		normalizedRemote: AppState,
+		etag: string,
+		checkedAt: number
+	): void {
+		let baselineError = '';
+		try {
+			saveBaseline(context, rawRemote, etag);
+		} catch {
+			baselineError = 'The confirmed kitchen could not be saved for offline use.';
+		}
+		if (normalizedRemote !== rawRemote) context.legacyReference = clone(rawRemote);
+		context.confirmed = true;
+		context.loading = false;
+		context.loadError = '';
+		context.deferredRemote = null;
+		context.pending = null;
+		context.pendingDurable = false;
+		context.conflicts = [];
+		context.reviewedEtag = null;
+		context.reviewedState = null;
+		context.reviewedWriters = null;
+		context.viewState = clone(normalizedRemote);
+		context.viewEtag = etag;
+		const preservedAlert =
+			context.storageAlert && context.storageAlert !== STAGE_QUOTA_ALERT
+				? context.storageAlert
+				: '';
+		context.storageAlert = baselineError || preservedAlert;
+		context.error = context.storageAlert;
+		if (!baselineError) refreshVerifiedStorageSnapshot(context);
+		else context.verifiedStorageSnapshot = null;
+		setContextState(context, normalizedRemote);
+		recordChecked(context, checkedAt, etag);
+		emitStatus(context);
+	}
+
+	function flushDeferredOnContext(context: ActiveContext, canReplaceFn?: () => boolean): boolean {
+		if (!context.deferredRemote || !isActive(context) || context.syncing || context.loading) {
+			return false;
+		}
+		const canReplace = canReplaceFn ?? options.canReplaceState;
+		if (canReplace && !canReplace()) return false;
+		const loaded = loadJournal(context);
+		if (
+			loaded.records.length > 0 ||
+			(context.conflicts.length > 0 && context.reviewedEtag !== null)
+		) {
+			context.deferredRemote = null;
+			return false;
+		}
+		const deferred = context.deferredRemote;
+		context.deferredRemote = null;
+		applyConfirmedRemote(
+			context,
+			deferred.rawState,
+			deferred.state,
+			deferred.etag,
+			context.lastCheckedAt ?? nowOf()
+		);
+		return true;
+	}
+
+	function flushDeferredRevalidation(flushOptions?: { canReplaceState?: () => boolean }): boolean {
+		if (!active || !isActive(active)) return false;
+		return flushDeferredOnContext(active, flushOptions?.canReplaceState);
+	}
+
+	function lastCheckedAt(): number | null {
+		if (!active || !isActive(active)) return null;
+		return active.lastCheckedAt;
+	}
+
+	async function revalidate(revalidateOptions?: RevalidateOptions): Promise<RevalidateResult> {
+		const context = active;
+		if (!context || !isActive(context) || context.loading) {
+			return { checked: false, updated: false, deferred: false };
+		}
+		const force = Boolean(revalidateOptions?.force);
+		const canReplaceFn = revalidateOptions?.canReplaceState ?? options.canReplaceState;
+		if (context.inFlightRevalidate) {
+			if (force) context.inFlightRevalidate.forceReplace = true;
+			if (revalidateOptions?.canReplaceState) {
+				context.inFlightRevalidate.canReplaceState = revalidateOptions.canReplaceState;
+			}
+			return context.inFlightRevalidate.promise;
+		}
+		if (context.syncing) {
+			if (force) {
+				const loadedDuringSync = loadJournal(context);
+				if (
+					loadedDuringSync.records.length > 0 &&
+					!(context.conflicts.length > 0 && context.reviewedEtag !== null)
+				) {
+					await runSync();
+					return { checked: true, updated: true, deferred: false };
+				}
+			}
+			return { checked: false, updated: false, deferred: false };
+		}
+		const nowBefore = nowOf();
+		if (
+			!force &&
+			context.confirmed &&
+			context.lastRevalidatedAt !== null &&
+			nowBefore - context.lastRevalidatedAt < revalidateCooldownMs
+		) {
+			if (context.deferredRemote && flushDeferredOnContext(context, canReplaceFn)) {
+				return { checked: false, updated: true, deferred: false };
+			}
+			return {
+				checked: false,
+				updated: false,
+				deferred: Boolean(context.deferredRemote)
+			};
+		}
+		acquireOrRefreshLease();
+		const fastCleanSnapshot =
+			isVerifiedStorageSnapshotUnchanged(context) &&
+			context.pending === null &&
+			context.verifiedStorageSnapshot?.journalKeys.size === 0 &&
+			context.verifiedStorageSnapshot?.legacyRaw === null &&
+			(memoryRecords.get(context.key)?.size ?? 0) === 0;
+		const baselineBefore = fastCleanSnapshot ? context.baseline : refreshBaseline(context);
+		const loadedBefore: LoadedJournal = fastCleanSnapshot
+			? { records: [], durable: true, blocked: false, error: '' }
+			: loadJournal(context);
+		if (loadedBefore.error) context.storageAlert ||= loadedBefore.error;
+		if (
+			loadedBefore.records.length > 0 &&
+			context.conflicts.length > 0 &&
+			context.reviewedEtag !== null
+		) {
+			return { checked: false, updated: false, deferred: false };
+		}
+		if (loadedBefore.records.length > 0) {
+			const allowReplace = force || !canReplaceFn || canReplaceFn();
+			if (!allowReplace) {
+				return { checked: false, updated: false, deferred: true };
+			}
+			const prevEtag = baselineBefore?.etag ?? null;
+			await runSync();
+			const afterBaseline = active === context ? refreshBaseline(context) : null;
+			return {
+				checked: true,
+				updated: Boolean(afterBaseline && afterBaseline.etag !== prevEtag),
+				deferred: false
+			};
+		}
+
+		const tracker: InFlightRevalidate = {
+			promise: Promise.resolve({ checked: false, updated: false, deferred: false }),
+			forceReplace: force,
+			canReplaceState: revalidateOptions?.canReplaceState
+		};
+		const runPull = async (): Promise<RevalidateResult> => {
+			try {
+				const raw = options.transport({ ...context.user });
+				if (
+					raw.identity.userId !== context.identity.userId ||
+					raw.identity.householdId !== context.identity.householdId
+				) {
+					throw Object.assign(
+						new Error('The sync connection belongs to a different account or household.'),
+						{ status: 409 }
+					);
+				}
+				const remote = await raw.get();
+				if (!isActive(context)) {
+					return { checked: false, updated: false, deferred: false };
+				}
+				if (
+					remote.userId !== context.identity.userId ||
+					remote.householdId !== context.identity.householdId
+				) {
+					throw Object.assign(
+						new Error('The sync connection belongs to a different account or household.'),
+						{ status: 409 }
+					);
+				}
+				const checkedNow = nowOf();
+				const fastCleanAfter =
+					isVerifiedStorageSnapshotUnchanged(context) &&
+					context.pending === null &&
+					context.verifiedStorageSnapshot?.journalKeys.size === 0 &&
+					context.verifiedStorageSnapshot?.legacyRaw === null &&
+					(memoryRecords.get(context.key)?.size ?? 0) === 0;
+				const latestBaseline = fastCleanAfter ? context.baseline : refreshBaseline(context);
+				const latestLoaded: LoadedJournal = fastCleanAfter
+					? { records: [], durable: true, blocked: false, error: '' }
+					: loadJournal(context);
+				if (latestLoaded.error) context.storageAlert ||= latestLoaded.error;
+				if (latestLoaded.records.length > 0) {
+					if (context.conflicts.length > 0 && context.reviewedEtag !== null) {
+						return { checked: false, updated: false, deferred: false };
+					}
+					const effectiveCanReplace = tracker.canReplaceState ?? options.canReplaceState;
+					if (!tracker.forceReplace && effectiveCanReplace && !effectiveCanReplace()) {
+						return { checked: false, updated: false, deferred: true };
+					}
+					const prevEtag = latestBaseline?.etag ?? null;
+					await runSync();
+					const syncedBaseline = isActive(context) ? refreshBaseline(context) : null;
+					return {
+						checked: true,
+						updated: Boolean(syncedBaseline && syncedBaseline.etag !== prevEtag),
+						deferred: false
+					};
+				}
+
+				const viewMatchesBaseline =
+					latestBaseline !== null &&
+					context.confirmed &&
+					(context.viewEtag === latestBaseline.etag ||
+						(context.viewState !== null && equal(context.viewState, latestBaseline.state)));
+				if (
+					latestBaseline &&
+					Boolean(remote.etag) &&
+					remote.etag === latestBaseline.etag &&
+					viewMatchesBaseline
+				) {
+					context.deferredRemote = null;
+					context.viewEtag = latestBaseline.etag;
+					const hadTransientError = Boolean(
+						context.error && !context.storageAlert && !context.validationError
+					);
+					if (hadTransientError) context.error = '';
+					recordChecked(context, checkedNow, remote.etag);
+					if (hadTransientError) emitStatus(context);
+					return { checked: true, updated: false, deferred: false };
+				}
+
+				const rawRemote = clone(remote.state);
+				const normalizedRemote =
+					isKitchenState(rawRemote) || !isKitchenStateShape(rawRemote)
+						? rawRemote
+						: sanitizeKitchenState(rawRemote);
+				const effectiveCanReplace = tracker.canReplaceState ?? options.canReplaceState;
+				if (!tracker.forceReplace && effectiveCanReplace && !effectiveCanReplace()) {
+					context.deferredRemote = {
+						state: normalizedRemote,
+						rawState: rawRemote,
+						etag: remote.etag
+					};
+					recordChecked(context, checkedNow, latestBaseline?.etag ?? null);
+					return { checked: true, updated: false, deferred: true };
+				}
+
+				applyConfirmedRemote(context, rawRemote, normalizedRemote, remote.etag, checkedNow);
+				return { checked: true, updated: true, deferred: false };
+			} catch (error) {
+				const status = (error as { status?: number })?.status;
+				if (status === 401 || status === 409) {
+					throw error;
+				}
+				if (tracker.forceReplace && isActive(context)) {
+					const message = error instanceof Error ? error.message : 'Could not load your kitchen.';
+					context.error = message;
+					emitStatus(context);
+					throw error;
+				}
+				return { checked: false, updated: false, deferred: false };
+			} finally {
+				if (context.inFlightRevalidate === tracker) {
+					context.inFlightRevalidate = null;
+				}
+			}
+		};
+		tracker.promise = runPull();
+		context.inFlightRevalidate = tracker;
+		return tracker.promise;
+	}
+
 	function clearContext(): void {
 		const previousQueued = active ? takeQueuedSync(active) : null;
+		if (active) {
+			active.deferredRemote = null;
+			active.inFlightRevalidate = null;
+		}
 		generation += 1;
 		active = null;
 		releaseLease();
 		previousQueued?.resolve();
+		options.onChecked?.(null, null);
 		options.onStatus({
 			ready: false,
 			pending: false,
@@ -3833,6 +4182,7 @@ export function createKitchenSync(options: {
 
 		if (active && active.key === targetKey) {
 			const previousQueued = takeQueuedSync(active);
+			active.deferredRemote = null;
 			active.ownDurable = null;
 			active.retiredRecords = [];
 			active.captured = null;
@@ -3866,6 +4216,9 @@ export function createKitchenSync(options: {
 		stage,
 		sync,
 		hasPending,
+		revalidate,
+		flushDeferredRevalidation,
+		lastCheckedAt,
 		snapshot,
 		quarantined,
 		detachedRecovery,

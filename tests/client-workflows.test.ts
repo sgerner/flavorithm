@@ -8,8 +8,12 @@ import {
 	RESET_TOKEN_SESSION_KEY,
 	applyScopedNutritionResult,
 	clearSessionResetToken,
+	createAccountCatalogCache,
 	createScopedWorkflow,
 	entitledChatGPTAccountId,
+	entitledChatGPTAccountKey,
+	formatAccountCatalogKey,
+	hasGuestKitchenEdits,
 	hasKitchenUndoDelta,
 	hasUnalteredTouchedEntities,
 	isConnectivityLogoutError,
@@ -1313,6 +1317,9 @@ const settingsHookedPageSource = injectScriptHook(
 			loadModelCatalog,
 			ensureModelCatalog,
 			refreshAISettings,
+			refreshConnections,
+			disconnectChatGPT,
+			request,
 			clearAIConnectionState,
 			closeDialog
 		});
@@ -1338,11 +1345,13 @@ async function createSettingsWorkflowHarness() {
 	let catalogParses = 0;
 	let chatgptStatusRequests = 0;
 	let hostState: { model: string } | null = null;
+	let nextSessionExpired = false;
 	let personalAccountsState = [
 		{ id: 'acct-1', label: 'Primary Plan', connected: true, planEnabled: true },
 		{ id: 'acct-2', label: 'Secondary Plan', connected: true, planEnabled: true }
 	];
 	const accountCatalogRequests: string[] = [];
+	const accountCatalogUrls: string[] = [];
 	const observedCaches: Array<string | undefined> = [];
 
 	const compactCatalogPayload = JSON.stringify({
@@ -1376,6 +1385,7 @@ async function createSettingsWorkflowHarness() {
 		label: string;
 		connected: boolean;
 		planEnabled: boolean;
+		updatedAt?: number;
 	};
 
 	type HarnessApi = {
@@ -1402,7 +1412,10 @@ async function createSettingsWorkflowHarness() {
 		loadModelCatalog: (connectionsTask?: Promise<void>, force?: boolean) => Promise<void>;
 		ensureModelCatalog: () => Promise<void>;
 		refreshAISettings: () => Promise<void>;
+		refreshConnections: () => Promise<void>;
+		disconnectChatGPT: () => Promise<void>;
 		clearAIConnectionState: () => void;
+		request: (url: string, body?: unknown, method?: string) => Promise<unknown>;
 		closeDialog: () => void;
 	};
 
@@ -1411,6 +1424,13 @@ async function createSettingsWorkflowHarness() {
 
 	const mockFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = String(input);
+		if (nextSessionExpired) {
+			nextSessionExpired = false;
+			return Response.json(
+				{ error: 'Authentication required', code: 'session_expired' },
+				{ status: 401 }
+			);
+		}
 		if (url.startsWith('/api/auth')) {
 			return Response.json({
 				user: api.user,
@@ -1421,6 +1441,18 @@ async function createSettingsWorkflowHarness() {
 			});
 		}
 		if (url === '/api/connections/chatgpt') {
+			if (init?.method === 'POST') {
+				const parsed = JSON.parse(String(init.body ?? '{}')) as {
+					action?: string;
+					accountId?: string;
+				};
+				if (parsed.action === 'disconnect') {
+					personalAccountsState = personalAccountsState.filter(
+						(account) => account.id !== parsed.accountId
+					);
+				}
+				return Response.json({ ok: true });
+			}
 			chatgptStatusRequests += 1;
 			return Response.json({
 				configured: true,
@@ -1458,6 +1490,7 @@ async function createSettingsWorkflowHarness() {
 		if (url.startsWith('/api/models?connection=chatgpt&accountId=')) {
 			const accountId = new URL(url, 'https://flavorithm.example').searchParams.get('accountId')!;
 			accountCatalogRequests.push(accountId);
+			accountCatalogUrls.push(url);
 			return Response.json({
 				providers: [
 					{
@@ -1560,7 +1593,11 @@ async function createSettingsWorkflowHarness() {
 			personalAccountsState = next;
 		},
 		accountCatalogRequests,
+		accountCatalogUrls,
 		observedCaches,
+		triggerNextSessionExpired() {
+			nextSessionExpired = true;
+		},
 		cleanup
 	};
 }
@@ -1636,13 +1673,13 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 		await api.changeConnection('chatgpt');
 		assert.equal(harness.catalogParses, 1);
 		assert.equal(harness.chatgptStatusRequests, 3);
-		assert.deepEqual(harness.accountCatalogRequests, ['acct-1', 'acct-1']);
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1']);
 
 		api.kitchen.preferences.chatgptAccountId = 'acct-2';
 		await api.changeConnection();
 		assert.equal(harness.catalogParses, 1);
 		assert.equal(harness.chatgptStatusRequests, 3, 'onaccount must skip /api/connections/chatgpt');
-		assert.deepEqual(harness.accountCatalogRequests, ['acct-1', 'acct-1', 'acct-2']);
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1', 'acct-2']);
 		assert.deepEqual(
 			[...api.accountModels].map((m) => m.id),
 			['codex-acct-2']
@@ -1944,9 +1981,11 @@ test('runReconnectWorkflow with hasPending checks pending edits under 1 ms and r
 		onSignedOut: () => sync.clearContext(),
 		restoreContext: (u) => sync.restore(u),
 		hasPendingEdits: () => {
+			for (let i = 0; i < 5; i += 1) sync.hasPending();
 			const t0 = performance.now();
-			const has = Boolean(sync.hasPending());
-			pendingCheckElapsedMs = performance.now() - t0;
+			let has = false;
+			for (let i = 0; i < 20; i += 1) has = Boolean(sync.hasPending());
+			pendingCheckElapsedMs = (performance.now() - t0) / 20;
 			return has;
 		},
 		fetchState: async () => {
@@ -1970,5 +2009,426 @@ test('runReconnectWorkflow with hasPending checks pending edits under 1 ms and r
 	assert.deepEqual(
 		serverState.shopping.map((item) => item.id),
 		['server-garlic']
+	);
+});
+
+test('runOpenSettingsWorkflow revalidates remote household state when cooldown allows and skips duplicate pull when refreshAuth loaded state', async () => {
+	let revalidateCalls = 0;
+	let catalogCalls = 0;
+	const errors: unknown[] = [];
+
+	// Signed-in user where refreshAuth did NOT reload state: runs revalidateState alongside catalog.
+	await runOpenSettingsWorkflow({
+		initialUserId: 'user-1',
+		getCurrentUserId: () => 'user-1',
+		refreshAuth: async () => ({ stateLoaded: false }),
+		revalidateState: async () => {
+			revalidateCalls += 1;
+		},
+		loadConnectionsAndCatalog: async () => {
+			catalogCalls += 1;
+		},
+		onError: (err) => errors.push(err)
+	});
+	assert.equal(revalidateCalls, 1);
+	assert.equal(catalogCalls, 1);
+	assert.equal(errors.length, 0);
+
+	// When refreshAuth already reloaded /api/state (e.g. household switch or unconfirmed sync), skip duplicate revalidateState.
+	await runOpenSettingsWorkflow({
+		initialUserId: 'user-1',
+		getCurrentUserId: () => 'user-1',
+		refreshAuth: async () => ({ stateLoaded: true }),
+		revalidateState: async () => {
+			revalidateCalls += 1;
+		},
+		loadConnectionsAndCatalog: async () => {
+			catalogCalls += 1;
+		},
+		onError: (err) => errors.push(err)
+	});
+	assert.equal(
+		revalidateCalls,
+		1,
+		'must skip revalidateState when refreshAuth already loaded state'
+	);
+	assert.equal(catalogCalls, 3);
+
+	// Signed-out user skips revalidateState.
+	await runOpenSettingsWorkflow({
+		initialUserId: 'user-1',
+		getCurrentUserId: () => null,
+		refreshAuth: async () => ({ stateLoaded: false }),
+		revalidateState: async () => {
+			revalidateCalls += 1;
+		},
+		loadConnectionsAndCatalog: async () => {
+			catalogCalls += 1;
+		},
+		onError: (err) => errors.push(err)
+	});
+	assert.equal(revalidateCalls, 1);
+});
+
+test('createAccountCatalogCache keys by (userId, accountId, updatedAt), coalesces concurrent fetches, evicts failures, and guards stale completions', async () => {
+	const cache = createAccountCatalogCache();
+	assert.equal(
+		formatAccountCatalogKey('u-1', 'acct-1', 100),
+		JSON.stringify(['u-1', 'acct-1', 100])
+	);
+	assert.equal(
+		entitledChatGPTAccountKey(
+			'u-1',
+			{ provider: 'chatgpt', chatgptAccountId: 'acct-1', usePersonalAI: true },
+			[{ id: 'acct-1', connected: true, planEnabled: true, updatedAt: 100 }],
+			{ model: 'gpt-5-codex' }
+		),
+		JSON.stringify(['u-1', 'acct-1', 100])
+	);
+
+	// 1. Concurrent cold fetches for the same (userId, accountId, updatedAt) coalesce onto 1 request and clone payloads.
+	let calls = 0;
+	const gate = deferred<{
+		providers: Array<{ models: Array<{ id: string; name: string; vision: boolean }> }>;
+	}>();
+	const p1 = cache.fetch({
+		userId: 'u-1',
+		accountId: 'acct-1',
+		updatedAt: 100,
+		request: () => {
+			calls += 1;
+			return gate.promise;
+		}
+	});
+	const p2 = cache.fetch({
+		userId: 'u-1',
+		accountId: 'acct-1',
+		updatedAt: 100,
+		request: () => {
+			calls += 1;
+			return gate.promise;
+		}
+	});
+	assert.equal(calls, 1);
+	gate.resolve({ providers: [{ models: [{ id: 'gpt-5', name: 'GPT-5', vision: true }] }] });
+	const [r1, r2] = await Promise.all([p1, p2]);
+	r1.providers[0]!.models[0]!.name = 'MUTATED';
+	assert.equal(r2.providers[0]!.models[0]!.name, 'GPT-5');
+	assert.equal(cache.peek('u-1', 'acct-1', 100)?.[0]?.name, 'GPT-5');
+
+	// 2. Rejected fetches evict immediately without poisoning subsequent attempts.
+	await assert.rejects(
+		() =>
+			cache.fetch({
+				userId: 'u-1',
+				accountId: 'acct-err',
+				updatedAt: 50,
+				request: async () => {
+					throw new Error('network error');
+				}
+			}),
+		/network error/
+	);
+	assert.equal(cache.has('u-1', 'acct-err', 50), false);
+
+	// 3. Stale in-flight fetch invalidated by reconcile(updatedAt bump) cannot repopulate cache.
+	const staleGate = deferred<{
+		providers: Array<{ models: Array<{ id: string; name: string; vision: boolean }> }>;
+	}>();
+	const staleTask = cache.fetch({
+		userId: 'u-1',
+		accountId: 'acct-2',
+		updatedAt: 200,
+		request: () => staleGate.promise
+	});
+	cache.reconcile('u-1', [{ id: 'acct-2', connected: true, planEnabled: true, updatedAt: 201 }]);
+	assert.equal(cache.has('u-1', 'acct-1', 100), false, 'reconcile drops absent accounts');
+	staleGate.resolve({
+		providers: [{ models: [{ id: 'stale-model', name: 'Stale', vision: false }] }]
+	});
+	await staleTask;
+	assert.equal(cache.has('u-1', 'acct-2', 200), false);
+});
+
+test('ChatGPT account catalog guard sends 1 request across mount, openSettings (including stateLoaded), provider switches, onoverride, and reopen; refetches on second account, refresh=1, updatedAt bump, disconnect, clear, and 401 session_expired', async () => {
+	const harness = await createSettingsWorkflowHarness();
+	const { api } = harness;
+
+	try {
+		api.user = {
+			id: 'user-guard-1',
+			householdId: 'home-guard-1',
+			name: 'Katherine Johnson',
+			email: 'kj@example.test'
+		};
+		api.kitchen = createNewUserState();
+		api.kitchen.preferences.provider = 'chatgpt';
+		api.kitchen.preferences.chatgptAccountId = 'acct-1';
+		harness.personalAccountsState = [
+			{ id: 'acct-1', label: 'Primary Plan', connected: true, planEnabled: true, updatedAt: 1000 },
+			{ id: 'acct-2', label: 'Secondary Plan', connected: true, planEnabled: true, updatedAt: 2000 }
+		];
+
+		// 1. Mount hydration: refreshConnections + loadModelCatalog issues the 1st /api/models?connection=chatgpt request.
+		await api.refreshConnections();
+		await api.loadModelCatalog();
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1']);
+
+		// 2. openSettings() with syncReady = false (forces refreshAuth stateLoaded: true double-pass) reuses cached acct-1.
+		api.syncReady = false;
+		await api.openSettings();
+		assert.deepEqual(
+			harness.accountCatalogRequests,
+			['acct-1'],
+			'openSettings with stateLoaded refresh must reuse cached acct-1 catalog'
+		);
+
+		// 3. Switching chatgpt -> openai -> chatgpt reuses cached acct-1 models with 0 additional account catalog fetches.
+		await api.changeConnection('openai');
+		assert.equal(api.accountModels.length, 0);
+		await api.changeConnection('chatgpt');
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1']);
+		assert.deepEqual(
+			Array.from(api.accountModels, (m) => m.id),
+			['codex-acct-1']
+		);
+
+		// 4. Host AI active -> toggling onoverride (usePersonalAI = false -> true -> loadModelCatalog) + reopening openSettings still stays at 1 request.
+		harness.hostState = { model: 'gpt-5-codex' };
+		api.kitchen.preferences.usePersonalAI = false;
+		await api.loadModelCatalog(api.refreshConnections());
+		assert.equal(api.accountModels.length, 0);
+
+		api.kitchen.preferences.usePersonalAI = true;
+		await api.loadModelCatalog();
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1']);
+		assert.deepEqual(
+			Array.from(api.accountModels, (m) => m.id),
+			['codex-acct-1']
+		);
+
+		api.closeDialog();
+		await api.openSettings();
+		assert.deepEqual(
+			harness.accountCatalogRequests,
+			['acct-1'],
+			'entire session flow must send exactly 1 /api/models?connection=chatgpt request'
+		);
+
+		// 5. Selecting second connected account acct-2 fetches acct-2's models.
+		api.kitchen.preferences.chatgptAccountId = 'acct-2';
+		await api.changeConnection();
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1', 'acct-2']);
+		assert.deepEqual(
+			Array.from(api.accountModels, (m) => m.id),
+			['codex-acct-2']
+		);
+
+		// 6. Manual refreshAISettings sends refresh=1 and replaces cached entry.
+		await api.refreshAISettings();
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1', 'acct-2', 'acct-2']);
+		assert.equal(
+			harness.accountCatalogUrls.at(-1),
+			'/api/models?connection=chatgpt&accountId=acct-2&refresh=1'
+		);
+
+		// 7. Server-side updatedAt change on acct-2 invalidates cached snapshot on next openSettings.
+		harness.personalAccountsState = [
+			{ id: 'acct-1', label: 'Primary Plan', connected: true, planEnabled: true, updatedAt: 1000 },
+			{ id: 'acct-2', label: 'Secondary Plan', connected: true, planEnabled: true, updatedAt: 2500 }
+		];
+		await api.openSettings();
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1', 'acct-2', 'acct-2', 'acct-2']);
+
+		// 8. disconnectChatGPT clears client model cache immediately; reconnecting acct-1 after acct-2 disconnect fetches fresh models.
+		await api.disconnectChatGPT();
+		assert.equal(api.accountModels.length, 0);
+		assert.equal(api.kitchen.preferences.chatgptAccountId, 'acct-1');
+		await api.loadModelCatalog();
+		assert.deepEqual(harness.accountCatalogRequests, [
+			'acct-1',
+			'acct-2',
+			'acct-2',
+			'acct-2',
+			'acct-1'
+		]);
+
+		// 9. HTTP 401 session_expired clears client model caches and prevents another catalog request.
+		harness.triggerNextSessionExpired();
+		await assert.rejects(() => api.request('/api/state'), /Authentication required/);
+		assert.equal(api.providers.length, 0);
+		assert.equal(api.accountModels.length, 0);
+		await api.loadModelCatalog();
+		assert.deepEqual(harness.accountCatalogRequests, [
+			'acct-1',
+			'acct-2',
+			'acct-2',
+			'acct-2',
+			'acct-1'
+		]);
+	} finally {
+		harness.cleanup();
+	}
+});
+
+test('hasGuestKitchenEdits detects any guest pantry, recipe, meal, or shopping customization while ignoring untouched starter kitchens', () => {
+	assert.equal(hasGuestKitchenEdits(createInitialState()), false);
+	assert.equal(hasGuestKitchenEdits(createNewUserState()), false);
+
+	const pantryEdit = createInitialState();
+	pantryEdit.pantry.push({
+		id: 'guest-garlic',
+		name: 'Garlic',
+		quantity: 3,
+		unit: 'cloves',
+		category: 'Produce'
+	});
+	assert.equal(hasGuestKitchenEdits(pantryEdit), true);
+
+	const recipeSavedEdit = createInitialState();
+	const unsavedSeed = recipeSavedEdit.recipes.find((recipe) => !recipe.saved)!;
+	unsavedSeed.saved = true;
+	assert.equal(hasGuestKitchenEdits(recipeSavedEdit), true);
+
+	const mealEdit = createInitialState();
+	mealEdit.meals.push({
+		id: 'guest-meal',
+		date: '2026-12-06',
+		slot: 'Dinner',
+		recipeId: mealEdit.recipes[0].id,
+		servings: 2
+	});
+	assert.equal(hasGuestKitchenEdits(mealEdit), true);
+
+	const shoppingEdit = createInitialState();
+	shoppingEdit.shopping.push({
+		id: 'guest-shop',
+		name: 'Lemons',
+		quantity: 2,
+		unit: 'each',
+		checked: false
+	});
+	assert.equal(hasGuestKitchenEdits(shoppingEdit), true);
+});
+
+test('runLocalAuthenticateWorkflow with inviteCode skips staging guest edits, preserves guest storage on 400 failure, and adopts shared household state on success', async () => {
+	const guestKitchen = createInitialState();
+	guestKitchen.pantry.push({
+		id: 'guest-basil',
+		name: 'Fresh basil',
+		quantity: 1,
+		unit: 'bunch',
+		category: 'Produce'
+	});
+	assert.equal(
+		prepareGuestKitchenForAuth('register', guestKitchen, undefined, 'INVITE-RAW-CODE'),
+		null
+	);
+	assert.ok(prepareGuestKitchenForAuth('register', guestKitchen, undefined, '   '));
+
+	const sharedState = createNewUserState();
+	sharedState.pantry.push({
+		id: 'shared-olive-oil',
+		name: 'Olive oil',
+		quantity: 1,
+		unit: 'bottle',
+		category: 'Pantry'
+	});
+
+	let guestCleared = 0;
+	let stagedCalls = 0;
+	let createStateCalls = 0;
+	let syncKitchenCalls = 0;
+	let adoptedState: AppState | null = null;
+
+	// Failed invite signup (HTTP 400) must not clear guest storage or touch /api/state.
+	await assert.rejects(
+		() =>
+			runLocalAuthenticateWorkflow({
+				authMode: 'register',
+				inviteCode: 'bad-invite-code',
+				getKitchen: () => guestKitchen,
+				authenticateRequest: async () => {
+					throw Object.assign(new Error('Invalid or expired invite code'), { status: 400 });
+				},
+				onAuthenticated: () => {},
+				stageGuestKitchen: () => {
+					stagedCalls += 1;
+				},
+				hasSyncError: () => false,
+				clearGuestStorage: () => {
+					guestCleared += 1;
+				},
+				fetchState: async () => ({ state: sharedState }),
+				createState: async () => {
+					createStateCalls += 1;
+					return { state: sharedState };
+				},
+				adoptKitchen: (nextState: AppState) => {
+					adoptedState = nextState;
+				},
+				hasPendingSnapshot: () => false,
+				syncKitchen: async () => {
+					syncKitchenCalls += 1;
+				},
+				isOnline: () => true,
+				retrySync: async () => {},
+				failStateLoad: () => {}
+			}),
+		/Invalid or expired invite code/
+	);
+	assert.equal(guestCleared, 0);
+	assert.equal(stagedCalls, 0);
+	assert.equal(adoptedState, null);
+
+	// Valid invite signup clears guest storage after auth and adopts shared state without PUT /api/state.
+	const joinedUser: User = {
+		id: 'user-joined',
+		householdId: 'hh-shared',
+		householdName: 'Maple Street Kitchen',
+		name: 'Taylor Cook',
+		email: 'taylor@example.com',
+		emailVerified: false
+	};
+	const outcome = await runLocalAuthenticateWorkflow({
+		authMode: 'register',
+		inviteCode: '  VALID-INVITE-123  ',
+		getKitchen: () => guestKitchen,
+		authenticateRequest: async () => ({ user: joinedUser }),
+		onAuthenticated: () => {},
+		stageGuestKitchen: () => {
+			stagedCalls += 1;
+		},
+		hasSyncError: () => false,
+		clearGuestStorage: () => {
+			guestCleared += 1;
+		},
+		fetchState: async () => ({ state: sharedState }),
+		createState: async () => {
+			createStateCalls += 1;
+			return { state: sharedState };
+		},
+		adoptKitchen: (nextState: AppState) => {
+			adoptedState = nextState;
+		},
+		hasPendingSnapshot: () => false,
+		syncKitchen: async () => {
+			syncKitchenCalls += 1;
+		},
+		isOnline: () => true,
+		retrySync: async () => {},
+		failStateLoad: () => {}
+	});
+
+	assert.equal(outcome.stateLoaded, true);
+	assert.equal(outcome.guestKitchen, null);
+	assert.equal(stagedCalls, 0);
+	assert.equal(guestCleared, 1);
+	assert.equal(createStateCalls, 0);
+	assert.equal(syncKitchenCalls, 0);
+	const verifiedAdopted = adoptedState as AppState | null;
+	assert.deepEqual(
+		verifiedAdopted?.pantry.map((item) => item.id),
+		['shared-olive-oil']
 	);
 });

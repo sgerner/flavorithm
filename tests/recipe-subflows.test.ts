@@ -15,7 +15,8 @@ import {
 	isRecipeDetailInert,
 	pickRecipeForPlan,
 	resolveSelectedRecipe,
-	type EscapeLayerState
+	type EscapeLayerState,
+	type ParentModal
 } from '../src/lib/recipe-subflows.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 
@@ -546,6 +547,60 @@ test('settings, onboarding, resumeDialog, and identity reset helpers preserve or
 	assert.equal(closedPantry.resumeDialog, '');
 	assert.equal(closedPantry.selectedId, activeRecipe.id);
 
+	// Unauthenticated dismissal of auth, recover, settings, or onboarding clears resumeDialog === 'household'.
+	const guestClosedAuth = closeModalDialog(
+		makeEscapeState({
+			modal: 'auth',
+			resumeDialog: 'household',
+			signedIn: false
+		})
+	);
+	assert.equal(guestClosedAuth.modal, '');
+	assert.equal(guestClosedAuth.resumeDialog, '');
+
+	const guestEscapeAuth = dismissEscapeLayer(
+		{ key: 'Escape' },
+		makeEscapeState({
+			modal: 'auth',
+			resumeDialog: 'household',
+			signedIn: false
+		})
+	);
+	assert.equal(guestEscapeAuth.dismissed, 'modal');
+	assert.equal(guestEscapeAuth.state.modal, '');
+	assert.equal(guestEscapeAuth.state.resumeDialog, '');
+
+	const guestClosedRecover = closeModalDialog(
+		makeEscapeState({
+			modal: 'recover',
+			resumeDialog: 'household',
+			signedIn: false
+		})
+	);
+	assert.equal(guestClosedRecover.modal, '');
+	assert.equal(guestClosedRecover.resumeDialog, '');
+
+	const guestClosedOnboarding = closeModalDialog(
+		makeEscapeState({
+			modal: 'onboarding',
+			resumeDialog: 'household',
+			signedIn: false
+		})
+	);
+	assert.equal(guestClosedOnboarding.modal, '');
+	assert.equal(guestClosedOnboarding.resumeDialog, '');
+
+	// Signed-in close of auth resumes household.
+	const signedInClosedAuth = closeModalDialog(
+		makeEscapeState({
+			modal: 'auth',
+			resumeDialog: 'household',
+			signedIn: true
+		})
+	);
+	assert.equal(signedInClosedAuth.modal, 'household');
+	assert.equal(signedInClosedAuth.resumeDialog, '');
+
 	// Account, household, and freshKitchen reset helper clears all transient recipe state.
 	assert.deepEqual(clearRecipeSubflowState(), {
 		selectedId: null,
@@ -667,4 +722,47 @@ test('layered Escape ignores defaultPrevented and dismisses modal, editingRecipe
 	// 9th Escape with nothing open is a no-op.
 	step = dismissEscapeLayer({ key: 'Escape' }, state);
 	assert.equal(step.dismissed, 'none');
+});
+
+test('closeModalDialog and dismissEscapeLayer restore parentModal on onboarding, delete, confirmJoin, removeMember, and leave exits', () => {
+	const cases: Array<{
+		modal: string;
+		parentModal: ParentModal;
+		expectedModal: string;
+	}> = [
+		{ modal: 'onboarding', parentModal: 'settings', expectedModal: 'settings' },
+		{ modal: 'onboarding', parentModal: 'taste', expectedModal: 'taste' },
+		{ modal: 'onboarding', parentModal: '', expectedModal: '' },
+		{ modal: 'delete', parentModal: 'settings', expectedModal: 'settings' },
+		{ modal: 'delete', parentModal: '', expectedModal: '' },
+		{ modal: 'confirmJoin', parentModal: 'household', expectedModal: 'household' },
+		{ modal: 'confirmJoin', parentModal: '', expectedModal: '' },
+		{ modal: 'removeMember', parentModal: 'household', expectedModal: 'household' },
+		{ modal: 'removeMember', parentModal: '', expectedModal: '' },
+		{ modal: 'leave', parentModal: 'household', expectedModal: 'household' },
+		{ modal: 'leave', parentModal: '', expectedModal: '' }
+	];
+
+	for (const { modal, parentModal, expectedModal } of cases) {
+		const initial = makeEscapeState({
+			modal,
+			parentModal,
+			memberToRemove: modal === 'removeMember' ? { id: 'member-2', name: 'Sam' } : null,
+			onboardingStatus: modal === 'onboarding' ? undefined : 'completed'
+		});
+		const closed = closeModalDialog(initial);
+		assert.equal(closed.modal, expectedModal, `${modal} with parentModal=${parentModal}`);
+		assert.equal(closed.parentModal, '');
+		if (modal === 'removeMember') {
+			assert.equal(closed.memberToRemove, null);
+		}
+		if (modal === 'onboarding') {
+			assert.equal(closed.onboardingStatus, 'skipped');
+		}
+
+		const escaped = dismissEscapeLayer({ key: 'Escape' }, initial);
+		assert.equal(escaped.dismissed, 'modal');
+		assert.equal(escaped.state.modal, expectedModal);
+		assert.equal(escaped.state.parentModal, '');
+	}
 });

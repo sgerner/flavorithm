@@ -242,6 +242,7 @@ export type AuthServerErrorTargets = {
 	name: boolean;
 	email: boolean;
 	password: boolean;
+	inviteCode?: boolean;
 };
 
 export function classifyAuthServerError(
@@ -265,9 +266,13 @@ export function classifyAuthServerError(
 	if (status && status >= 403) {
 		return none;
 	}
+	const mentionsInvite = /\binvite\b|\binvitation\b/i.test(trimmed);
 	const mentionsEmail = /\bemail\b/i.test(trimmed);
 	const mentionsPassword = /\bpassword\b/i.test(trimmed);
 	const mentionsName = /\bname\b/i.test(trimmed);
+	if (mentionsInvite && !mentionsEmail && !mentionsPassword && !mentionsName) {
+		return { name: false, email: false, password: false, inviteCode: true };
+	}
 	if (mentionsPassword && !mentionsEmail && !mentionsName) {
 		return { name: false, email: false, password: true };
 	}
@@ -286,6 +291,14 @@ export function validateRegistrationName(value: string): string {
 	const trimmed = value.trim();
 	if (trimmed.length < 2 || trimmed.length > 80) {
 		return 'Enter your name (2 to 80 characters).';
+	}
+	return '';
+}
+
+export function validateHouseholdName(value: string): string {
+	const trimmed = value.trim();
+	if (trimmed.length < 2 || trimmed.length > 80) {
+		return 'Enter a household name (2 to 80 characters).';
 	}
 	return '';
 }

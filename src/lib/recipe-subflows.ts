@@ -12,8 +12,11 @@ export type RecipeSubflowReset = {
 	plannedRecipeId: null;
 };
 
+export type ParentModal = '' | 'settings' | 'taste' | 'household';
+
 export type ModalDialogState<TMember = unknown> = {
 	modal: string;
+	parentModal?: ParentModal;
 	selectedId: string | null;
 	selectedMealServings?: number;
 	plannedRecipeId: string | null;
@@ -24,6 +27,7 @@ export type ModalDialogState<TMember = unknown> = {
 	inviteCode: string;
 	currentInviteId: string;
 	resumeDialog: ResumeDialog;
+	signedIn?: boolean;
 	onboardingStatus?: 'completed' | 'skipped';
 };
 
@@ -305,6 +309,7 @@ export function closeModalDialog<TMember = unknown>(
 	state: ModalDialogState<TMember>
 ): ModalDialogState<TMember> {
 	const next: ModalDialogState<TMember> = { ...state };
+	const parentModal: ParentModal = state.parentModal ?? '';
 	if (state.modal === 'plan') next.plannedRecipeId = null;
 	if (state.modal === 'editMeal') next.editingMealId = '';
 	if (state.modal === 'cookMeal') next.cookingMealId = '';
@@ -314,11 +319,20 @@ export function closeModalDialog<TMember = unknown>(
 		next.inviteCode = '';
 		next.currentInviteId = '';
 	}
+	next.parentModal = '';
 	if (state.modal === 'onboarding') {
 		if (!next.onboardingStatus) next.onboardingStatus = 'skipped';
-		next.modal = '';
+		if (next.resumeDialog === 'household' && !state.signedIn) next.resumeDialog = '';
+		next.modal = parentModal;
+	} else if (
+		state.modal === 'delete' ||
+		state.modal === 'confirmJoin' ||
+		state.modal === 'removeMember' ||
+		state.modal === 'leave'
+	) {
+		next.modal = parentModal;
 	} else {
-		const resolved = resolveClosedDialog(state.modal, state.resumeDialog);
+		const resolved = resolveClosedDialog(state.modal, state.resumeDialog, Boolean(state.signedIn));
 		next.resumeDialog = resolved.resumeDialog;
 		next.modal = resolved.modal;
 	}
