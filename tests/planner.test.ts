@@ -9419,3 +9419,195 @@ test('VoiceCapture attaches tab identity headers on POST /api/voice and triggers
 		globalThis.fetch = originalFetch;
 	}
 });
+
+test('unsaved recipes support edit promotion, askDeleteRecipe dialog copy, 250-recipe slot recovery, and starter deletion persistence', async () => {
+	// 1. SSR deleteRecipe dialog copy distinguishes unsaved kitchen removal from saved collection removal
+	const unsavedTarget = {
+		...makeRecipe('r-unsaved-del', 'Charred Broccoli Noodle Bowl'),
+		saved: false,
+		provenance: 'ai-generated' as const
+	};
+	const savedTarget = {
+		...makeRecipe('r-saved-del', 'Heirloom Tomato Galette'),
+		saved: true
+	};
+	const { html: unsavedDeleteHtml } = renderPlannerHtml((api) => {
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [unsavedTarget, savedTarget],
+			meals: [
+				{
+					id: 'm-unsaved-del',
+					date: '2026-11-24',
+					slot: 'Dinner',
+					recipeId: unsavedTarget.id,
+					servings: 2
+				}
+			]
+		};
+		api.askDeleteRecipe(unsavedTarget);
+	});
+	assert.match(unsavedDeleteHtml, /<h2>Delete recipe\?<\/h2>/);
+	assert.match(
+		unsavedDeleteHtml,
+		/Charred Broccoli Noodle Bowl will be removed from your kitchen\. This also removes 1 planned or cooked meal entries and your personal rating\./
+	);
+
+	const { html: savedDeleteHtml } = renderPlannerHtml((api) => {
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [unsavedTarget, savedTarget]
+		};
+		api.askDeleteRecipe(savedTarget);
+	});
+	assert.match(savedDeleteHtml, /<h2>Delete saved recipe\?<\/h2>/);
+	assert.match(savedDeleteHtml, /Heirloom Tomato Galette will be removed from your collection\./);
+
+	// 2. Reactive edit/delete at MAX_RECIPES = 250 and starter deletion persistence
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const initialStarterState = dataMod.createInitialState();
+		const starterUnsaved = initialStarterState.recipes.find((r) => !r.saved)!;
+		assert.ok(starterUnsaved);
+
+		// Build a 250-recipe kitchen containing starter recipes + unsaved AI entries up to MAX_RECIPES
+		const fillerCount = MAX_RECIPES - initialStarterState.recipes.length - 1;
+		const fillers = Array.from({ length: fillerCount }, (_, idx) => ({
+			...makeRecipe(`filler-${idx}`, `Filler Recipe ${idx}`),
+			saved: idx % 2 === 0
+		}));
+		const aiUnsaved: Recipe = {
+			...makeRecipe('ai-cap-250', 'Crispy Miso Eggplant'),
+			saved: false,
+			provenance: 'ai-generated',
+			rating: 4
+		};
+		api.kitchen = {
+			...initialStarterState,
+			recipes: [...initialStarterState.recipes, ...fillers, aiUnsaved],
+			meals: [
+				{
+					id: 'm-ai-cap',
+					date: '2026-11-25',
+					slot: 'Dinner',
+					recipeId: aiUnsaved.id,
+					servings: 2
+				}
+			],
+			shopping: [
+				{
+					id: 'shop-ai-unchecked',
+					name: 'eggplant',
+					quantity: 2,
+					unit: 'each',
+					checked: false,
+					sourceKey: `recipe:${aiUnsaved.id}`
+				}
+			],
+			preferences: {
+				...initialStarterState.preferences,
+				ratings: { [aiUnsaved.id]: 4 }
+			}
+		};
+		assert.equal(api.kitchen.recipes.length, MAX_RECIPES);
+		assert.throws(
+			() =>
+				recipeCollectionMod.insertRecipes(api.kitchen.recipes, [
+					makeRecipe('overflow-251', 'Overflow Dish')
+				]),
+			/250 recipes/
+		);
+
+		// Canceling editSavedRecipe on an unsaved starter recipe leaves it unsaved; saving promotes in place at 250
+		api.openRecipeDetail(starterUnsaved.id);
+		api.editSavedRecipe(starterUnsaved);
+		assert.equal(api.editingRecipe?.id, starterUnsaved.id);
+		api.closeRecipeEditor();
+		assert.equal(api.kitchen.recipes.find((r) => r.id === starterUnsaved.id)?.saved, false);
+
+		api.editSavedRecipe(starterUnsaved);
+		const promoteResult = api.saveEditedRecipe({
+			...starterUnsaved,
+			title: `${starterUnsaved.title} (Tweaked)`
+		});
+		assert.equal(promoteResult.status, 'saved');
+		assert.equal(api.kitchen.recipes.length, MAX_RECIPES);
+		assert.equal(api.kitchen.recipes.find((r) => r.id === starterUnsaved.id)?.saved, true);
+
+		// Pin Basil context to aiUnsaved, open deleteRecipe modal, verify unsaved reconciliation keeps modal open
+		await api.askBasilFromRecipe(aiUnsaved, 2);
+		assert.equal(api.pinnedButlerRecipeId, aiUnsaved.id);
+		api.openRecipeDetail(aiUnsaved.id);
+		api.askDeleteRecipe(aiUnsaved);
+		assert.equal(api.modal, 'deleteRecipe');
+		assert.equal(api.recipeToDelete?.id, aiUnsaved.id);
+
+		api.replaceKitchen({ ...api.kitchen, recipes: [...api.kitchen.recipes] });
+		svelteClient.flush();
+		assert.equal(api.modal, 'deleteRecipe');
+		assert.equal(api.recipeToDelete?.id, aiUnsaved.id);
+
+		// Confirming deletion clears meals, ratings, recipe: shopping scope, pinned Basil context, and frees slot #250
+		api.confirmDeleteRecipe();
+		assert.equal(api.modal, '');
+		assert.equal(api.selectedId, null);
+		assert.equal(api.recipeToDelete, null);
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+		assert.equal(api.kitchen.recipes.length, MAX_RECIPES - 1);
+		assert.equal(
+			api.kitchen.recipes.some((r) => r.id === aiUnsaved.id),
+			false
+		);
+		assert.equal(
+			api.kitchen.meals.some((m) => m.recipeId === aiUnsaved.id),
+			false
+		);
+		assert.equal(
+			api.kitchen.shopping.some((s) => s.sourceKey === `recipe:${aiUnsaved.id}`),
+			false
+		);
+		assert.equal(api.kitchen.preferences.ratings?.[aiUnsaved.id], undefined);
+
+		const refilled = recipeCollectionMod.insertRecipes(api.kitchen.recipes, [
+			{
+				...makeRecipe('recovered-slot', 'Fresh Ginger Congee'),
+				saved: false,
+				provenance: 'ai-generated'
+			}
+		]);
+		assert.equal(refilled.length, MAX_RECIPES);
+		assert.equal(refilled[0]?.id, 'recovered-slot');
+
+		// Deleting another unsaved starter recipe persists across sanitizeKitchenState and backfillSampleData
+		const secondStarterUnsaved = api.kitchen.recipes.find(
+			(r) => !r.saved && initialStarterState.recipes.some((seed) => seed.id === r.id)
+		)!;
+		assert.ok(secondStarterUnsaved);
+		api.askDeleteRecipe(secondStarterUnsaved);
+		api.confirmDeleteRecipe();
+		assert.equal(
+			api.kitchen.recipes.some((r) => r.id === secondStarterUnsaved.id),
+			false
+		);
+
+		const sanitizedReload = guestMod.sanitizeKitchenState(JSON.parse(JSON.stringify(api.kitchen)));
+		assert.equal(
+			sanitizedReload.recipes.some((r) => r.id === secondStarterUnsaved.id),
+			false
+		);
+		const legacyUntagged = {
+			...sanitizedReload,
+			pantry: sanitizedReload.pantry.map(({ sample: _sample, ...rest }) => rest),
+			meals: sanitizedReload.meals.map(({ sample: _sample, ...rest }) => rest),
+			recipes: sanitizedReload.recipes.map(({ sampleSaved: _sampleSaved, ...rest }) => rest)
+		};
+		const backfilled = workflowsMod.backfillSampleData(legacyUntagged);
+		assert.equal(
+			backfilled.recipes.some((r) => r.id === secondStarterUnsaved.id),
+			false
+		);
+	} finally {
+		harness.dispose();
+	}
+});

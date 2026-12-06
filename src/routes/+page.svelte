@@ -1247,7 +1247,7 @@
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
 		}
-		if (recipeToDeleteId && !byId.get(recipeToDeleteId)?.saved) {
+		if (recipeToDeleteId && !byId.has(recipeToDeleteId)) {
 			recipeToDeleteId = null;
 			if (modal === 'deleteRecipe') openModal('');
 		}
@@ -2687,7 +2687,7 @@
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
 		}
-		if (recipeToDeleteId && !recipesById.get(recipeToDeleteId)?.saved) {
+		if (recipeToDeleteId && !recipesById.has(recipeToDeleteId)) {
 			recipeToDeleteId = null;
 			if (modal === 'deleteRecipe') openModal('');
 		}
@@ -6455,7 +6455,7 @@
 		startRecipeEditor(draft, 'edit');
 	}
 	function editSavedRecipe(recipe: Recipe) {
-		if (!recipesById.get(recipe.id)?.saved) return;
+		if (!recipesById.has(recipe.id)) return;
 		openRecipeEditor(recipe);
 	}
 	function saveEditedRecipe(updated: Recipe, options?: RecipeMergeOptions): RecipeEditorSaveResult {
@@ -11510,9 +11510,11 @@
 				>
 			</div>
 		{:else if modal === 'deleteRecipe'}<span class="dialog-spark">✳</span>
-			<h2>Delete saved recipe?</h2>
+			<h2>{recipeToDelete?.saved ? 'Delete saved recipe?' : 'Delete recipe?'}</h2>
 			<p class="muted">
-				{recipeToDelete?.title} will be removed from your collection. This also removes {kitchen.meals.filter(
+				{recipeToDelete?.title} will be removed from {recipeToDelete?.saved
+					? 'your collection'
+					: 'your kitchen'}. This also removes {kitchen.meals.filter(
 					(meal) => meal.recipeId === recipeToDelete?.id
 				).length} planned or cooked meal entries and your personal rating.
 			</p>
