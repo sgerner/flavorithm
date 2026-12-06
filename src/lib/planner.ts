@@ -1,4 +1,4 @@
-import { parseCalendarDate } from './domain.ts';
+import { formatRecipeQuantity, parseCalendarDate } from './domain.ts';
 import {
 	validateLeftoverServings,
 	validateMealDate,
@@ -14,7 +14,7 @@ import {
 	weekStartForDate
 } from './kitchen-workflows.ts';
 import { isValidServings, MAX_SERVINGS } from './recipe-draft.ts';
-import type { AppState, Ingredient, Meal, ShoppingItem } from './types.ts';
+import type { AppState, Ingredient, Meal, Recipe, ShoppingItem } from './types.ts';
 
 export const MEAL_STORAGE_LIMIT_MESSAGE =
 	'This proposal exceeds the kitchen storage limit. Please make room first.';
@@ -60,13 +60,332 @@ export type MealSnapshotShape = {
 	id: string;
 	date: string;
 	slot: string;
-	recipeId: string;
-	servings: number;
+	recipeId?: string;
+	servings?: number;
+	note?: string;
 	sample?: boolean;
 	completedAt?: string;
 	leftoverServings?: number;
 };
 export type PlannerRangePreset = 'upcoming' | 'next7' | 'nextWeek' | 'visibleWeek';
+
+export type MealPlanRecipeInfo = Pick<Recipe, 'id' | 'title'> &
+	Partial<Pick<Recipe, 'time' | 'description' | 'source' | 'sourceName'>>;
+
+export type MealPlanEntry = Pick<Meal, 'id' | 'date' | 'slot' | 'recipeId' | 'servings'> &
+	Partial<Pick<Meal, 'completedAt'>>;
+
+export type MealPlanFormatInput = {
+	weekStart: string;
+	meals: ReadonlyArray<MealPlanEntry>;
+	recipes: ReadonlyArray<MealPlanRecipeInfo> | ReadonlyMap<string, MealPlanRecipeInfo>;
+};
+
+export type MealPlanIcsInput = MealPlanFormatInput & {
+	dtstamp?: Date | string;
+};
+
+export type ScheduledWeekMeal = {
+	meal: MealPlanEntry;
+	recipe: MealPlanRecipeInfo;
+	date: string;
+	slot: string;
+	title: string;
+	servings: number;
+};
+
+const ICS_MAX_LINE_OCTETS = 75;
+const utf8Encoder = new TextEncoder();
+const shareMonthDayFormatter = new Intl.DateTimeFormat('en-US', {
+	timeZone: 'UTC',
+	month: 'short',
+	day: 'numeric'
+});
+const shareMonthDayYearFormatter = new Intl.DateTimeFormat('en-US', {
+	timeZone: 'UTC',
+	month: 'short',
+	day: 'numeric',
+	year: 'numeric'
+});
+const shareDayHeadingFormatter = new Intl.DateTimeFormat('en-US', {
+	timeZone: 'UTC',
+	weekday: 'long',
+	month: 'short',
+	day: 'numeric'
+});
+
+function parseExactCalendarKeyUtcNoon(value: string): Date | undefined {
+	const trimmed = value.trim();
+	if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed) || addDaysToCalendarKey(trimmed, 0) !== trimmed) {
+		return undefined;
+	}
+	const year = Number(trimmed.slice(0, 4));
+	const month = Number(trimmed.slice(5, 7));
+	const day = Number(trimmed.slice(8, 10));
+	return new Date(Date.UTC(year, month - 1, day, 12, 0, 0, 0));
+}
+
+function slotSortRank(slot: string): number {
+	switch (slot) {
+		case 'Breakfast':
+			return 0;
+		case 'Lunch':
+			return 1;
+		case 'Dinner':
+			return 2;
+		default:
+			return 3;
+	}
+}
+
+function isSafeHttpsUrl(value: string | undefined): value is string {
+	if (!value || value.length > 4_000) return false;
+	try {
+		const parsed = new URL(value);
+		return parsed.protocol === 'https:' && !parsed.username && !parsed.password;
+	} catch {
+		return false;
+	}
+}
+
+function formatWeekRangeHeading(weekStart: string, weekEnd: string): string {
+	const start = parseExactCalendarKeyUtcNoon(weekStart);
+	const end = parseExactCalendarKeyUtcNoon(weekEnd);
+	if (!start || !end) return weekStart;
+	const startYear = start.getUTCFullYear();
+	const endYear = end.getUTCFullYear();
+	if (startYear !== endYear) {
+		return `${shareMonthDayYearFormatter.format(start)} – ${shareMonthDayYearFormatter.format(end)}`;
+	}
+	if (start.getUTCMonth() !== end.getUTCMonth()) {
+		return `${shareMonthDayFormatter.format(start)} – ${shareMonthDayFormatter.format(end)}, ${endYear}`;
+	}
+	return `${shareMonthDayFormatter.format(start)} – ${end.getUTCDate()}, ${endYear}`;
+}
+
+function formatUtcIcsTimestamp(value?: Date | string): string {
+	const candidate =
+		value instanceof Date
+			? value
+			: typeof value === 'string' && value.trim()
+				? new Date(value)
+				: new Date();
+	const date = Number.isFinite(candidate.getTime()) ? candidate : new Date();
+	const pad = (n: number, width = 2) => String(n).padStart(width, '0');
+	return (
+		`${pad(date.getUTCFullYear(), 4)}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}T` +
+		`${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`
+	);
+}
+
+function sanitizeIcsUidToken(raw: string): string {
+	let out = '';
+	let prevDash = false;
+	for (let i = 0; i < raw.length && out.length < 120; i++) {
+		const code = raw.charCodeAt(i);
+		const isAlphaNum =
+			(code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+		if (isAlphaNum || code === 46 || code === 95 || code === 45) {
+			out += raw.charAt(i);
+			prevDash = code === 45;
+		} else if (!prevDash && out.length > 0) {
+			out += '-';
+			prevDash = true;
+		}
+	}
+	while (out.endsWith('-')) out = out.slice(0, -1);
+	return out || 'meal';
+}
+
+/** Collect scheduled meals for a 7-day week starting on `weekStart`, skipping `'Unscheduled'` logs and missing recipes. */
+export function scheduledMealsForWeek(input: MealPlanFormatInput): ScheduledWeekMeal[] {
+	const startKey = input.weekStart.trim();
+	if (!parseExactCalendarKeyUtcNoon(startKey)) return [];
+	const dayRank = new Map<string, number>();
+	for (let offset = 0; offset < 7; offset++) {
+		const dayKey = addDaysToCalendarKey(startKey, offset);
+		if (!dayKey) return [];
+		dayRank.set(dayKey, offset);
+	}
+	const recipeLookup: (id: string) => MealPlanRecipeInfo | undefined =
+		typeof (input.recipes as ReadonlyMap<string, MealPlanRecipeInfo>).get === 'function'
+			? (id) => (input.recipes as ReadonlyMap<string, MealPlanRecipeInfo>).get(id)
+			: (() => {
+					const byId = new Map<string, MealPlanRecipeInfo>();
+					for (const recipe of input.recipes as ReadonlyArray<MealPlanRecipeInfo>) {
+						byId.set(recipe.id, recipe);
+					}
+					return (id: string) => byId.get(id);
+				})();
+
+	const indexed: Array<{ entry: ScheduledWeekMeal; dayIndex: number; order: number }> = [];
+	for (let index = 0; index < input.meals.length; index++) {
+		const meal = input.meals[index]!;
+		const date = meal.date.trim();
+		const dayIndex = dayRank.get(date);
+		if (dayIndex === undefined) continue;
+		const slot = meal.slot.trim();
+		if (!slot || slot.toLowerCase() === 'unscheduled') continue;
+		if (meal.recipeId === undefined) continue;
+		const recipe = recipeLookup(meal.recipeId);
+		if (!recipe) continue;
+		const title = recipe.title.trim() || 'Recipe';
+		const servings =
+			typeof meal.servings === 'number' && Number.isFinite(meal.servings) && meal.servings > 0
+				? Math.round(meal.servings * 100) / 100
+				: 1;
+		indexed.push({
+			entry: { meal, recipe, date, slot, title, servings },
+			dayIndex,
+			order: index
+		});
+	}
+	indexed.sort(
+		(a, b) =>
+			a.dayIndex - b.dayIndex ||
+			slotSortRank(a.entry.slot) - slotSortRank(b.entry.slot) ||
+			a.order - b.order
+	);
+	return indexed.map((item) => item.entry);
+}
+
+/** Build a stable plain-text filename for a weekly meal plan. */
+export function mealPlanShareFilename(weekStart: string): string {
+	const trimmed = weekStart.trim();
+	return parseExactCalendarKeyUtcNoon(trimmed)
+		? `flavorithm-meal-plan-${trimmed}.txt`
+		: 'flavorithm-meal-plan.txt';
+}
+
+/** Format scheduled weekly meals grouped by day with dish titles and servings for plain-text sharing. */
+export function formatMealPlanShareText(input: MealPlanFormatInput): string {
+	const scheduled = scheduledMealsForWeek(input);
+	if (scheduled.length === 0) return '';
+	const startKey = input.weekStart.trim();
+	const endKey = addDaysToCalendarKey(startKey, 6) || startKey;
+	const sections: string[] = [`Meal plan · ${formatWeekRangeHeading(startKey, endKey)}`];
+
+	const byDate = new Map<string, ScheduledWeekMeal[]>();
+	for (const entry of scheduled) {
+		const bucket = byDate.get(entry.date);
+		if (bucket) bucket.push(entry);
+		else byDate.set(entry.date, [entry]);
+	}
+
+	for (const [date, entries] of byDate) {
+		const dayDate = parseExactCalendarKeyUtcNoon(date);
+		const dayHeading = dayDate ? shareDayHeadingFormatter.format(dayDate) : date;
+		const lines = entries.map((entry) => {
+			const qty = formatRecipeQuantity(entry.servings);
+			const unitLabel = entry.servings === 1 ? 'serving' : 'servings';
+			return `- ${entry.slot}: ${entry.title} (${qty} ${unitLabel})`;
+		});
+		sections.push(`${dayHeading}\n${lines.join('\n')}`);
+	}
+
+	return sections.join('\n\n');
+}
+
+/** Build a stable `.ics` filename for a weekly meal plan. */
+export function mealPlanIcsFilename(weekStart: string): string {
+	const trimmed = weekStart.trim();
+	return parseExactCalendarKeyUtcNoon(trimmed)
+		? `flavorithm-meal-plan-${trimmed}.ics`
+		: 'flavorithm-meal-plan.ics';
+}
+
+/** Escape RFC 5545 TEXT property characters (`\\`, `;`, `,`, and newlines). */
+export function escapeIcsText(value: string): string {
+	return value
+		.replace(/\r\n?/g, '\n')
+		.replace(/\\/g, '\\\\')
+		.replace(/;/g, '\\;')
+		.replace(/,/g, '\\,')
+		.replace(/\n/g, '\\n');
+}
+
+/** Fold an iCalendar content line at 75 UTF-8 octets using CRLF + SPACE without splitting multi-byte code points. */
+export function foldIcsLine(line: string): string {
+	const sanitized = line.replace(/\r\n?/g, '');
+	if (utf8Encoder.encode(sanitized).byteLength <= ICS_MAX_LINE_OCTETS) return sanitized;
+	const segments: string[] = [];
+	let current = '';
+	let currentBytes = 0;
+	for (const char of sanitized) {
+		const charBytes = utf8Encoder.encode(char).byteLength;
+		if (current.length > 0 && currentBytes + charBytes > ICS_MAX_LINE_OCTETS) {
+			segments.push(current);
+			current = ` ${char}`;
+			currentBytes = 1 + charBytes;
+		} else {
+			current += char;
+			currentBytes += charBytes;
+		}
+	}
+	if (current.length > 0) segments.push(current);
+	return segments.join('\r\n');
+}
+
+/** Serialize scheduled weekly meals as an RFC 5545 `VCALENDAR` document with all-day `VEVENT` entries. */
+export function formatMealPlanIcs(input: MealPlanIcsInput): string {
+	const scheduled = scheduledMealsForWeek(input);
+	const dtstamp = formatUtcIcsTimestamp(input.dtstamp);
+	const lines: string[] = [
+		'BEGIN:VCALENDAR',
+		'VERSION:2.0',
+		'PRODID:-//Flavorithm//Meal Planner//EN',
+		'CALSCALE:GREGORIAN',
+		'X-WR-CALNAME:Flavorithm Meal Plan'
+	];
+
+	const usedUids = new Set<string>();
+	for (const entry of scheduled) {
+		const baseToken = sanitizeIcsUidToken(`${entry.meal.id}-${entry.date}`);
+		let uidToken = baseToken;
+		let ordinal = 2;
+		while (usedUids.has(uidToken)) {
+			uidToken = `${baseToken}-${ordinal}`;
+			ordinal += 1;
+		}
+		usedUids.add(uidToken);
+
+		const startDate = entry.date.replace(/-/g, '');
+		const nextDateKey = addDaysToCalendarKey(entry.date, 1) || entry.date;
+		const endDate = nextDateKey.replace(/-/g, '');
+
+		const qty = formatRecipeQuantity(entry.servings);
+		const descriptionParts: string[] = [`${qty} ${entry.servings === 1 ? 'serving' : 'servings'}`];
+		if (
+			typeof entry.recipe.time === 'number' &&
+			Number.isFinite(entry.recipe.time) &&
+			entry.recipe.time > 0
+		) {
+			descriptionParts.push(`Time: ${Math.round(entry.recipe.time)} min`);
+		}
+		const recipeDescription = entry.recipe.description?.trim();
+		if (recipeDescription) descriptionParts.push(recipeDescription);
+		const trimmedSource = entry.recipe.source?.trim();
+		if (isSafeHttpsUrl(trimmedSource)) {
+			descriptionParts.push(`Source: ${trimmedSource}`);
+		}
+
+		lines.push(
+			'BEGIN:VEVENT',
+			`UID:${uidToken}@flavorithm`,
+			`DTSTAMP:${dtstamp}`,
+			`DTSTART;VALUE=DATE:${startDate}`,
+			`DTEND;VALUE=DATE:${endDate}`,
+			'TRANSP:TRANSPARENT',
+			`SUMMARY:${escapeIcsText(`${entry.slot}: ${entry.title}`)}`,
+			`DESCRIPTION:${escapeIcsText(descriptionParts.join('\n'))}`,
+			`CATEGORIES:${escapeIcsText(entry.slot)}`,
+			'END:VEVENT'
+		);
+	}
+
+	lines.push('END:VCALENDAR');
+	return `${lines.map((line) => foldIcsLine(line)).join('\r\n')}\r\n`;
+}
 
 /** Compute the integer week offset between two YYYY-MM-DD Monday date keys. */
 export function weekOffsetFromStarts(targetWeekStart: string, currentWeekStart: string): number {
@@ -129,6 +448,7 @@ export function mealMatchesSnapshot(
 		current.date === expected.date &&
 		current.slot === expected.slot &&
 		current.servings === expected.servings &&
+		current.note === expected.note &&
 		Boolean(current.sample) === Boolean(expected.sample) &&
 		current.completedAt === expected.completedAt &&
 		current.leftoverServings === expected.leftoverServings
@@ -136,18 +456,20 @@ export function mealMatchesSnapshot(
 }
 /**
  * Compute the default planner shopping window for a visible Monday-through-Sunday week:
- * starts at `todayKey` when viewing the current week (excluding uncompleted past meals),
- * clamps past weeks before `todayKey` to `todayKey`, and uses the full visible week
- * when viewing a future week.
+ * starts at `todayKey` when viewing the current week, or uses the full visible week
+ * when viewing a past or future week.
  */
 export function defaultPlannerShoppingRange(
 	visibleWeekStart: string,
 	visibleWeekEnd: string,
 	todayKey: string
 ): { startDate: string; endDate: string } {
-	const startDate = visibleWeekStart < todayKey ? todayKey : visibleWeekStart;
-	const endDate = visibleWeekEnd < todayKey ? todayKey : visibleWeekEnd;
-	return { startDate, endDate: endDate < startDate ? startDate : endDate };
+	const monday = weekStartForDate(visibleWeekStart) || visibleWeekStart;
+	const sunday = addDaysToCalendarKey(monday, 6) || visibleWeekEnd;
+	if (todayKey >= monday && todayKey <= sunday) {
+		return { startDate: todayKey, endDate: sunday };
+	}
+	return { startDate: monday, endDate: sunday };
 }
 
 /**
@@ -179,8 +501,11 @@ export function resolvePlannerShoppingPreset(
 			const nextSunday = addDaysToCalendarKey(nextMonday, 6) || nextMonday;
 			return { startDate: nextMonday, endDate: nextSunday };
 		}
-		case 'visibleWeek':
-			return { startDate: visibleWeekStart, endDate: visibleWeekEnd };
+		case 'visibleWeek': {
+			const monday = weekStartForDate(visibleWeekStart) || visibleWeekStart;
+			const sunday = addDaysToCalendarKey(monday, 6) || visibleWeekEnd;
+			return { startDate: monday, endDate: sunday };
+		}
 	}
 }
 
@@ -382,7 +707,8 @@ export function undoEditedMeal(
 	const current = state.meals.find((entry) => entry.id === previousMeal.id);
 	if (
 		!mealMatchesSnapshot(current, appliedSnapshot) ||
-		!state.recipes.some((recipe) => recipe.id === previousMeal.recipeId)
+		(previousMeal.recipeId !== undefined &&
+			!state.recipes.some((recipe) => recipe.id === previousMeal.recipeId))
 	) {
 		return null;
 	}
@@ -421,6 +747,7 @@ export function undoCookCompletion(state: AppState, snapshot: CookUndoSnapshot):
 	if (JSON.stringify(state.shopping) !== snapshot.appliedShopping) return null;
 	if (
 		snapshot.previousMeal &&
+		snapshot.previousMeal.recipeId !== undefined &&
 		!state.recipes.some((recipe) => recipe.id === snapshot.previousMeal!.recipeId)
 	) {
 		return null;

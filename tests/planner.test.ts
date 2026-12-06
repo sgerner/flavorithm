@@ -28,11 +28,18 @@ import {
 	calendarDayScrollLeft,
 	defaultPlannerRangePreset,
 	defaultPlannerShoppingRange,
+	escapeIcsText,
+	foldIcsLine,
+	formatMealPlanIcs,
+	formatMealPlanShareText,
 	isPastPlannerWeek,
 	maxPlannerShoppingEndDate,
+	mealPlanIcsFilename,
+	mealPlanShareFilename,
 	plannerShoppingRangeInvalidFields,
 	plannerWeekShopLabel,
 	resolvePlannerShoppingPreset,
+	scheduledMealsForWeek,
 	syncPlannerShoppingRange,
 	weekOffsetFromStarts,
 	type PlannerRangePreset
@@ -44,6 +51,7 @@ import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
+import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
@@ -98,6 +106,8 @@ function injectPlannerHook(svelteSource: string): string {
 		set weekOffset(value: number) { weekOffset = value; },
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
+		get mobileCalendar() { return mobileCalendar; },
+		set mobileCalendar(value: boolean) { mobileCalendar = value; },
 		get selectedId() { return selectedId; },
 		set selectedId(value: string | null) { selectedId = value; },
 		get selected() { return selected; },
@@ -143,6 +153,9 @@ function injectPlannerHook(svelteSource: string): string {
 		askDeleteRecipe,
 		handleWindowKeydown,
 		openRecipePicker,
+		get pickerQuery() { return pickerQuery; },
+		set pickerQuery(value: string) { pickerQuery = value; },
+		addPickerNote,
 		choosePickedRecipe,
 		planRecipe,
 		addMeal,
@@ -180,6 +193,9 @@ function injectPlannerHook(svelteSource: string): string {
 		get mealDateError() { return mealDateError; },
 		get mealSlot() { return mealSlot; },
 		set mealSlot(value: string) { mealSlot = value; },
+		get planningNote() { return planningNote; },
+		get mealNote() { return mealNote; },
+		set mealNote(value: string) { mealNote = value; },
 		get plannedServings() { return plannedServings; },
 		set plannedServings(value: number | null) { plannedServings = value; },
 		get editingMealRecipeId() { return editingMealRecipeId; },
@@ -473,7 +489,9 @@ function injectPlannerHook(svelteSource: string): string {
 		closeShoppingRangePicker,
 		applyShoppingRangePreset,
 		shopPlannerDefault,
+		get shoppingRangeMealCount() { return shoppingRangeMealCount; },
 		submitShoppingRange,
+		shareMealPlan,
 		shoppingSourceLabel,
 		get cookingMealId() { return cookingMealId; },
 		get cookingServingsError() { return cookingServingsError; },
@@ -531,6 +549,7 @@ type PlannerHarnessApi = {
 	readonly week: Date[];
 	weekOffset: number;
 	modal: string;
+	mobileCalendar: boolean;
 	selectedId: string | null;
 	selected: Recipe | null;
 	editingRecipe: Recipe | null;
@@ -575,6 +594,8 @@ type PlannerHarnessApi = {
 		}
 	) => void;
 	openRecipePicker: (slotTarget?: { date: string; slot: string }) => void;
+	pickerQuery: string;
+	addPickerNote: (event?: SubmitEvent) => Promise<void>;
 	choosePickedRecipe: (recipe: Recipe) => void;
 	planRecipe: (recipe: Recipe, servings?: number, initialDate?: string) => void;
 	addMeal: (event?: SubmitEvent) => Promise<void>;
@@ -598,6 +619,8 @@ type PlannerHarnessApi = {
 	mealDate: string;
 	readonly mealDateError: string;
 	mealSlot: string;
+	readonly planningNote: boolean;
+	mealNote: string;
 	plannedServings: number | null;
 	editingMealRecipeId: string;
 	pickingForSlot: boolean;
@@ -825,7 +848,9 @@ type PlannerHarnessApi = {
 	closeShoppingRangePicker: (restoreFocus?: boolean) => void;
 	applyShoppingRangePreset: (preset: PlannerRangePreset, now?: Date) => void;
 	shopPlannerDefault: (now?: Date) => void;
+	readonly shoppingRangeMealCount: number;
 	submitShoppingRange: (event?: SubmitEvent, now?: Date) => void | Promise<void>;
+	shareMealPlan: () => Promise<void>;
 	shoppingSourceLabel: (sourceKey?: string) => string;
 	readonly cookingMealId: string;
 	readonly cookingServingsError: string;
@@ -6169,7 +6194,7 @@ test('+page.svelte formats pantry and shopping quantities, renders sub-cent shop
 	await editInitPromise;
 	assert.match(
 		shoppingEditRender.html,
-		/<input[^>]*type="number"[^>]*data-shopping-quantity="s1"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
+		/<input[^>]*aria-label="Quantity of Saffron, Added by you, 0\.0025 tsp"[^>]*type="number"[^>]*data-shopping-quantity="s1"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
 	);
 
 	const allPurchasedHiddenRender = renderPlannerHtml((api) => {
@@ -6295,7 +6320,7 @@ test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp an
 	});
 	assert.match(
 		renderedEdit.html,
-		/<input[^>]*type="number"[^>]*data-shopping-quantity="milk-cup"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
+		/<input[^>]*aria-label="Quantity of milk, Meal plan, 0\.58 cup"[^>]*type="number"[^>]*data-shopping-quantity="milk-cup"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
 	);
 
 	const harness = createReactivePlanner();
@@ -7304,10 +7329,10 @@ test('defaultPlannerShoppingRange and resolvePlannerShoppingPreset compute upcom
 		endDate: '2026-11-01'
 	});
 
-	// Past week (Mon 2026-10-12 .. Sun 2026-10-18) viewed on Saturday 2026-10-24 clamps to todayKey
+	// A past visible week keeps its full Monday-through-Sunday boundaries.
 	assert.deepEqual(defaultPlannerShoppingRange('2026-10-12', '2026-10-18', '2026-10-24'), {
-		startDate: '2026-10-24',
-		endDate: '2026-10-24'
+		startDate: '2026-10-12',
+		endDate: '2026-10-18'
 	});
 	assert.equal(isPastPlannerWeek('2026-10-18', '2026-10-24'), true);
 	assert.equal(isPastPlannerWeek('2026-10-25', '2026-10-24'), false);
@@ -9922,6 +9947,726 @@ test('VoiceCapture attaches tab identity headers on POST /api/voice and triggers
 		assert.match(errors[0] ?? '', /changed in another tab/i);
 	} finally {
 		globalThis.fetch = originalFetch;
+	}
+});
+
+test('planner share text and .ics serializers handle empty weeks, Unscheduled exclusion, multi-slot ordering, escaping, and 75-octet UTF-8 CRLF folding', () => {
+	const encoder = new TextEncoder();
+	const decoder = new TextDecoder('utf-8', { fatal: true });
+
+	assert.equal(mealPlanShareFilename('2026-12-07'), 'flavorithm-meal-plan-2026-12-07.txt');
+	assert.equal(mealPlanShareFilename('not-a-date'), 'flavorithm-meal-plan.txt');
+	assert.equal(mealPlanIcsFilename('2026-12-07'), 'flavorithm-meal-plan-2026-12-07.ics');
+	assert.equal(mealPlanIcsFilename('2026-02-30'), 'flavorithm-meal-plan.ics');
+
+	const recipes: Recipe[] = [
+		makeRecipe('r-oats', 'Spiced Berry Oats'),
+		{
+			...makeRecipe('r-paella', 'Paella Valenciana 🥘 — Saffron, Peppers; Peas\\ Chorizo'),
+			time: 45,
+			description: 'Crisp socarrat, smoky paprika; lemon wedges\r\nServe family-style, hot.',
+			source: 'https://recipes.example.com/paella'
+		},
+		makeRecipe('r-salad', 'Citrus Fennel Salad')
+	];
+
+	// Empty week or week with only Unscheduled cooked history / out-of-range / orphan meals
+	const emptyMeals: Meal[] = [
+		{
+			id: 'm-unscheduled',
+			date: '2026-12-07',
+			slot: 'Unscheduled',
+			recipeId: 'r-oats',
+			servings: 2,
+			completedAt: '2026-12-07T18:00:00.000Z'
+		},
+		{
+			id: 'm-other-week',
+			date: '2026-12-14',
+			slot: 'Dinner',
+			recipeId: 'r-oats',
+			servings: 2
+		},
+		{
+			id: 'm-orphan',
+			date: '2026-12-08',
+			slot: 'Lunch',
+			recipeId: 'r-missing',
+			servings: 2
+		}
+	];
+	assert.equal(
+		scheduledMealsForWeek({ weekStart: '2026-12-07', meals: emptyMeals, recipes }).length,
+		0
+	);
+	assert.equal(
+		formatMealPlanShareText({ weekStart: '2026-12-07', meals: emptyMeals, recipes }),
+		''
+	);
+	const emptyIcs = formatMealPlanIcs({
+		weekStart: '2026-12-07',
+		meals: emptyMeals,
+		recipes,
+		dtstamp: '2026-12-06T08:00:00.000Z'
+	});
+	assert.match(emptyIcs, /^BEGIN:VCALENDAR\r\n/);
+	assert.equal(emptyIcs.includes('BEGIN:VEVENT'), false);
+	assert.match(emptyIcs, /END:VCALENDAR\r\n$/);
+
+	// Multi-slot week (out-of-order input sorted by date then Breakfast -> Lunch -> Dinner, skipping Unscheduled)
+	const weekMeals: Meal[] = [
+		...emptyMeals,
+		{
+			id: 'm-mon-dinner',
+			date: '2026-12-07',
+			slot: 'Dinner',
+			recipeId: 'r-paella',
+			servings: 4
+		},
+		{
+			id: 'm-sun-lunch',
+			date: '2026-12-13',
+			slot: 'Lunch',
+			recipeId: 'r-salad',
+			servings: 1
+		},
+		{
+			id: 'm-mon-breakfast',
+			date: '2026-12-07',
+			slot: 'Breakfast',
+			recipeId: 'r-oats',
+			servings: 2
+		}
+	];
+
+	const shareText = formatMealPlanShareText({
+		weekStart: '2026-12-07',
+		meals: weekMeals,
+		recipes
+	});
+	assert.equal(
+		shareText,
+		[
+			'Meal plan · Dec 7 – 13, 2026',
+			[
+				'Monday, Dec 7',
+				'- Breakfast: Spiced Berry Oats (2 servings)',
+				'- Dinner: Paella Valenciana 🥘 — Saffron, Peppers; Peas\\ Chorizo (4 servings)'
+			].join('\n'),
+			['Sunday, Dec 13', '- Lunch: Citrus Fennel Salad (1 serving)'].join('\n')
+		].join('\n\n')
+	);
+
+	// Cross-year week range header formatting
+	const crossYearText = formatMealPlanShareText({
+		weekStart: '2026-12-28',
+		meals: [
+			{
+				id: 'm-nye',
+				date: '2026-12-31',
+				slot: 'Dinner',
+				recipeId: 'r-paella',
+				servings: 6
+			}
+		],
+		recipes
+	});
+	assert.match(crossYearText, /^Meal plan · Dec 28, 2026 – Jan 3, 2027\n\nThursday, Dec 31\n/);
+
+	// Direct RFC 5545 escaping & UTF-8 75-octet folding checks (2-byte é, 3-byte 日/—, 4-byte 🥘)
+	assert.equal(
+		escapeIcsText('Back\\slash; semi, comma\r\nNext\nLine'),
+		'Back\\\\slash\\; semi\\, comma\\nNext\\nLine'
+	);
+	const multibyteLine = `SUMMARY:${'🥘é日—'.repeat(25)}`;
+	const foldedMultibyte = foldIcsLine(multibyteLine);
+	const physicalLines = foldedMultibyte.split('\r\n');
+	assert.ok(physicalLines.length > 2, 'expected long UTF-8 line to fold across multiple lines');
+	for (const segment of physicalLines) {
+		const bytes = encoder.encode(segment);
+		assert.ok(
+			bytes.byteLength <= 75,
+			`expected physical .ics line <= 75 UTF-8 octets, got ${bytes.byteLength}`
+		);
+		// Fatal UTF-8 decode proves no multi-byte sequence was split across CRLF boundaries
+		assert.equal(decoder.decode(bytes), segment);
+	}
+	assert.equal(foldedMultibyte.replace(/\r\n /g, ''), multibyteLine);
+
+	// Full VCALENDAR output verification
+	const ics = formatMealPlanIcs({
+		weekStart: '2026-12-07',
+		meals: weekMeals,
+		recipes,
+		dtstamp: new Date('2026-12-06T08:15:30.000Z')
+	});
+	assert.equal(ics.endsWith('\r\n'), true);
+	// Every CRLF-delimited line must be <= 75 UTF-8 octets and valid UTF-8
+	for (const rawLine of ics.slice(0, -2).split('\r\n')) {
+		const bytes = encoder.encode(rawLine);
+		assert.ok(bytes.byteLength <= 75, `line exceeded 75 octets: ${bytes.byteLength}`);
+		assert.equal(decoder.decode(bytes), rawLine);
+	}
+	const unfolded = ics.replace(/\r\n /g, '');
+	const unfoldedLines = unfolded.trimEnd().split('\r\n');
+	assert.equal(unfoldedLines[0], 'BEGIN:VCALENDAR');
+	assert.equal(unfoldedLines.includes('VERSION:2.0'), true);
+	assert.equal(unfoldedLines.includes('PRODID:-//Flavorithm//Meal Planner//EN'), true);
+	assert.equal(unfoldedLines.includes('CALSCALE:GREGORIAN'), true);
+	assert.equal(unfoldedLines.at(-1), 'END:VCALENDAR');
+	assert.equal(unfoldedLines.filter((l) => l === 'BEGIN:VEVENT').length, 3);
+	assert.equal(unfoldedLines.includes('DTSTAMP:20261206T081530Z'), true);
+	assert.equal(unfoldedLines.includes('DTSTART;VALUE=DATE:20261207'), true);
+	assert.equal(unfoldedLines.includes('DTEND;VALUE=DATE:20261208'), true);
+	assert.equal(unfoldedLines.includes('DTSTART;VALUE=DATE:20261213'), true);
+	assert.equal(unfoldedLines.includes('DTEND;VALUE=DATE:20261214'), true);
+	assert.equal(
+		unfoldedLines.includes(
+			'SUMMARY:Dinner: Paella Valenciana 🥘 — Saffron\\, Peppers\\; Peas\\\\ Chorizo'
+		),
+		true
+	);
+	assert.equal(
+		unfoldedLines.includes(
+			'DESCRIPTION:4 servings\\nTime: 45 min\\nCrisp socarrat\\, smoky paprika\\; lemon wedges\\nServe family-style\\, hot.\\nSource: https://recipes.example.com/paella'
+		),
+		true
+	);
+});
+
+test('+page.svelte wires planner share/calendar toolbar ARIA labels, disabled empty states, sharePlainText fallbacks, inline edit commits, and Basil ui dispatch', async () => {
+	const recipeA = makeRecipe('r-herb-pasta', 'Lemon Herb Pasta');
+	const recipeB = makeRecipe('r-miso-soup', 'Miso Tofu Soup');
+
+	// 1. SSR checks: disabled when week has 0 scheduled meals (even with Unscheduled history), enabled with prefixSafeLabel ARIA names when populated
+	const emptyRender = renderPlannerHtml((api) => {
+		const mondayKey = api.dateKey(api.week[0]);
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [recipeA],
+			meals: [
+				{
+					id: 'm-unscheduled-only',
+					date: mondayKey,
+					slot: 'Unscheduled',
+					recipeId: recipeA.id,
+					servings: 2,
+					completedAt: '2026-12-05T19:00:00.000Z'
+				}
+			]
+		};
+	});
+	assert.match(
+		emptyRender.html,
+		/<button[^>]*disabled[^>]*aria-label="Share meal plan, [^"]+"[^>]*>[\s\S]*?Share meal plan<\/button>/
+	);
+	assert.match(
+		emptyRender.html,
+		/<button[^>]*disabled[^>]*aria-label="Export calendar, [^"]+"[^>]*>[\s\S]*?Export calendar<\/button>/
+	);
+
+	const populatedRender = renderPlannerHtml((api) => {
+		const mondayKey = api.dateKey(api.week[0]);
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [recipeA],
+			meals: [
+				{
+					id: 'm-planned-1',
+					date: mondayKey,
+					slot: 'Dinner',
+					recipeId: recipeA.id,
+					servings: 3
+				}
+			]
+		};
+	});
+	const shareBtnMatch = populatedRender.html.match(
+		/<button[^>]*aria-label="(Share meal plan, [^"]+)"[^>]*>/
+	);
+	const exportBtnMatch = populatedRender.html.match(
+		/<button[^>]*aria-label="(Export calendar, [^"]+)"[^>]*>/
+	);
+	assert.ok(shareBtnMatch, 'expected Share meal plan button with prefixSafeLabel aria-label');
+	assert.ok(exportBtnMatch, 'expected Export calendar button with prefixSafeLabel aria-label');
+	assert.equal(shareBtnMatch[0].includes('disabled'), false);
+	assert.equal(exportBtnMatch[0].includes('disabled'), false);
+	assert.equal(
+		ariaLabelsMod.startsWithVisibleLabel(shareBtnMatch[1]!, actionLabelsMod.SHARE_MEAL_PLAN_LABEL),
+		true
+	);
+	assert.equal(
+		ariaLabelsMod.startsWithVisibleLabel(exportBtnMatch[1]!, actionLabelsMod.EXPORT_CALENDAR_LABEL),
+		true
+	);
+
+	// 2. Reactive runtime: empty week guards, inline edit commit, Web Share -> AbortError -> Clipboard -> .txt fallback, .ics download, and Basil dispatch
+	const harness = createReactivePlanner();
+	try {
+		const { api, downloads, navigatorState } = harness;
+		const mondayKey = api.dateKey(api.week[0]);
+		const wednesdayKey = api.dateKey(api.week[2]);
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [recipeA, recipeB],
+			pantry: [{ id: 'p-1', name: 'Garlic', quantity: 2, unit: 'cloves', category: 'Produce' }],
+			meals: [
+				{
+					id: 'm-unscheduled',
+					date: mondayKey,
+					slot: 'Unscheduled',
+					recipeId: recipeA.id,
+					servings: 2,
+					completedAt: '2026-12-05T19:00:00.000Z'
+				}
+			]
+		};
+
+		// Empty visible week via Basil ui actions notifies without downloading or sharing
+		api.page = 'discover';
+		await api.applyButler([{ type: 'ui', action: 'share-plan' }], JSON.stringify(api.kitchen));
+		assert.equal(api.page, 'planner');
+		assert.equal(api.toast, 'There are no meals planned for this week.');
+		assert.equal(downloads.length, 0);
+
+		api.page = 'discover';
+		await api.applyButler([{ type: 'ui', action: 'export-calendar' }], JSON.stringify(api.kitchen));
+		assert.equal(api.page, 'planner');
+		assert.equal(api.toast, 'There are no meals planned for this week.');
+		assert.equal(downloads.length, 0);
+
+		// Populate scheduled meals in the visible week
+		api.kitchen = {
+			...api.kitchen,
+			meals: [
+				...api.kitchen.meals,
+				{
+					id: 'm-mon-dinner',
+					date: mondayKey,
+					slot: 'Dinner',
+					recipeId: recipeA.id,
+					servings: 4
+				},
+				{
+					id: 'm-wed-lunch',
+					date: wednesdayKey,
+					slot: 'Lunch',
+					recipeId: recipeB.id,
+					servings: 2
+				}
+			]
+		};
+
+		// Commit inline pantry edit before sharing via Web Share
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.setPantryDraftQuantity('5');
+		const sharedPayloads: Array<{ title?: string; text?: string }> = [];
+		navigatorState.canShare = () => true;
+		navigatorState.share = async (payload) => {
+			sharedPayloads.push(payload);
+		};
+		await api.shareMealPlan();
+		assert.equal(api.kitchen.pantry[0]?.quantity, 5, 'shareMealPlan commits active inline edits');
+		assert.equal(sharedPayloads.length, 1);
+		assert.match(sharedPayloads[0]!.title ?? '', /^Meal plan \(/);
+		assert.match(sharedPayloads[0]!.text ?? '', /- Dinner: Lemon Herb Pasta \(4 servings\)/);
+		assert.match(sharedPayloads[0]!.text ?? '', /- Lunch: Miso Tofu Soup \(2 servings\)/);
+		assert.equal((sharedPayloads[0]!.text ?? '').includes('Unscheduled'), false);
+		assert.equal(downloads.length, 0);
+
+		// AbortError cancels silently without falling back to clipboard or download
+		let clipboardText = '';
+		navigatorState.share = async () => {
+			const abort = new Error('User cancelled');
+			abort.name = 'AbortError';
+			throw abort;
+		};
+		navigatorState.clipboard = {
+			writeText: async (text) => {
+				clipboardText = text;
+			}
+		};
+		await api.shareMealPlan();
+		assert.equal(clipboardText, '');
+		assert.equal(downloads.length, 0);
+
+		// Clipboard copy fallback notifies 'Meal plan copied.'
+		delete navigatorState.share;
+		delete navigatorState.canShare;
+		await api.shareMealPlan();
+		assert.match(clipboardText, /Lemon Herb Pasta \(4 servings\)/);
+		assert.equal(api.toast, 'Meal plan copied.');
+		assert.equal(downloads.length, 0);
+
+		// Download .txt fallback when clipboard throws, plus Basil 'share-plan' dispatch
+		navigatorState.clipboard = {
+			writeText: async () => {
+				throw new Error('Clipboard unavailable');
+			}
+		};
+		api.page = 'discover';
+		await api.applyButler([{ type: 'ui', action: 'share-plan' }], JSON.stringify(api.kitchen));
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(api.page, 'planner');
+		assert.equal(downloads.length, 1);
+		assert.equal(downloads[0]!.filename, `flavorithm-meal-plan-${mondayKey}.txt`);
+		assert.equal(downloads[0]!.type, 'text/plain');
+		assert.match(downloads[0]!.content, /- Dinner: Lemon Herb Pasta \(4 servings\)/);
+
+		// Calendar .ics export commits inline edits and works directly + via Basil 'export-calendar'
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.setPantryDraftQuantity('7');
+		api.page = 'saved';
+		await api.applyButler([{ type: 'ui', action: 'export-calendar' }], JSON.stringify(api.kitchen));
+		assert.equal(api.page, 'planner');
+		assert.equal(api.kitchen.pantry[0]?.quantity, 7, 'exportMealPlanCalendar commits inline edits');
+		assert.equal(downloads.length, 2);
+		assert.equal(downloads[1]!.filename, `flavorithm-meal-plan-${mondayKey}.ics`);
+		assert.equal(downloads[1]!.type, 'text/calendar;charset=utf-8');
+		assert.match(downloads[1]!.content, /^BEGIN:VCALENDAR\r\n/);
+		assert.match(downloads[1]!.content, /SUMMARY:Dinner: Lemon Herb Pasta\r\n/);
+		assert.match(downloads[1]!.content, /SUMMARY:Lunch: Miso Tofu Soup\r\n/);
+		assert.equal(downloads[1]!.content.includes('Unscheduled'), false);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('planner shopping canonicalizes Monday-Sunday spans to week:<monday>, supersedes consecutive-day overlapping scopes without multiplying deficits, and shares pantry stock across split custom ranges', () => {
+	// Pure preset canonicalization on Monday and skewed bounds
+	assert.deepEqual(defaultPlannerShoppingRange('2026-12-07', '2026-12-13', '2026-12-07'), {
+		startDate: '2026-12-07',
+		endDate: '2026-12-13'
+	});
+	assert.equal(workflowsMod.formatRangeScopeKey('2026-12-07', '2026-12-13'), 'week:2026-12-07');
+	assert.deepEqual(
+		resolvePlannerShoppingPreset('visibleWeek', '2026-12-09', '2026-12-11', '2026-12-08'),
+		{ startDate: '2026-12-07', endDate: '2026-12-13' }
+	);
+
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		api.page = 'planner';
+
+		const visibleMonday = api.dateKey(api.week[0]);
+		const visibleTuesday = api.dateKey(api.week[1]);
+		const visibleWednesday = api.dateKey(api.week[2]);
+		const visibleThursday = api.dateKey(api.week[3]);
+		const visibleFriday = api.dateKey(api.week[4]);
+		const visibleSunday = api.dateKey(api.week[6]);
+		const nextMonday = workflowsMod.addDaysToCalendarKey(visibleTuesday, 6);
+
+		const mondayNow = new Date(`${visibleMonday}T09:00:00`);
+		const tuesdayNow = new Date(`${visibleTuesday}T09:00:00`);
+		const wednesdayNow = new Date(`${visibleWednesday}T09:00:00`);
+
+		const garlicPasta = makeRecipe('r-garlic-pasta', 'Friday Garlic Pasta');
+		garlicPasta.image = '';
+		garlicPasta.servings = 2;
+		garlicPasta.ingredients = [{ name: 'garlic', quantity: 4, unit: 'clove' }];
+
+		const brothSoup = makeRecipe('r-broth-soup', 'Winter Broth Soup');
+		brothSoup.image = '';
+		brothSoup.servings = 2;
+		brothSoup.ingredients = [{ name: 'broth', quantity: 2, unit: 'cup' }];
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [garlicPasta, brothSoup],
+			pantry: [],
+			meals: [
+				{
+					id: 'm-fri-garlic',
+					date: visibleFriday,
+					slot: 'Dinner',
+					recipeId: garlicPasta.id,
+					servings: 2
+				}
+			],
+			shopping: [
+				{
+					id: 'recipe-standalone-garlic',
+					name: 'garlic',
+					quantity: 2,
+					unit: 'clove',
+					checked: false,
+					sourceKey: `recipe:${garlicPasta.id}`
+				},
+				{
+					id: 'manual-bread',
+					name: 'sourdough bread',
+					quantity: 1,
+					unit: 'loaf',
+					checked: false
+				}
+			]
+		};
+
+		// 1. Monday Shop this week canonicalizes to week:<monday>
+		api.shopPlannerDefault(mondayNow);
+		let mealPlanRows = api.kitchen.shopping.filter((item) =>
+			Boolean(workflowsMod.parseMealPlanScope(item.sourceKey))
+		);
+		assert.equal(mealPlanRows.length, 1);
+		assert.equal(mealPlanRows[0].sourceKey, `week:${visibleMonday}`);
+		assert.equal(mealPlanRows[0].quantity, 4);
+		assert.equal(api.shoppingSourceLabel(mealPlanRows[0].sourceKey), 'Meal plan');
+
+		// 2. Tuesday Shop this week (Tue..Sun) supersedes week:<monday> -> still ONE 4-clove Meal plan deficit
+		api.page = 'planner';
+		api.shopPlannerDefault(tuesdayNow);
+		mealPlanRows = api.kitchen.shopping.filter((item) =>
+			Boolean(workflowsMod.parseMealPlanScope(item.sourceKey))
+		);
+		assert.equal(mealPlanRows.length, 1);
+		assert.equal(mealPlanRows[0].sourceKey, `range:${visibleTuesday}..${visibleSunday}`);
+		assert.equal(mealPlanRows[0].quantity, 4);
+
+		// 3. Wednesday Shop this week + Next 7 days supersedes previous range -> still ONE 4-clove Meal plan deficit
+		api.page = 'planner';
+		api.shopPlannerDefault(wednesdayNow);
+		api.page = 'planner';
+		api.toggleShoppingRangePicker(tuesdayNow);
+		api.applyShoppingRangePreset('next7', tuesdayNow);
+		api.submitShoppingRange(undefined, tuesdayNow);
+		mealPlanRows = api.kitchen.shopping.filter((item) =>
+			Boolean(workflowsMod.parseMealPlanScope(item.sourceKey))
+		);
+		assert.equal(mealPlanRows.length, 1);
+		assert.equal(mealPlanRows[0].sourceKey, `range:${visibleTuesday}..${nextMonday}`);
+		assert.equal(mealPlanRows[0].quantity, 4);
+
+		// Standalone recipe:<id> and manual unscoped rows stayed untouched
+		assert.equal(
+			api.kitchen.shopping.find((item) => item.id === 'recipe-standalone-garlic')?.quantity,
+			2
+		);
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 'manual-bread')?.quantity, 1);
+
+		// 4. Visible week preset canonicalizes back to week:<monday> and supersedes Next 7 days
+		api.page = 'planner';
+		api.toggleShoppingRangePicker(tuesdayNow);
+		api.applyShoppingRangePreset('visibleWeek', tuesdayNow);
+		api.submitShoppingRange(undefined, tuesdayNow);
+		mealPlanRows = api.kitchen.shopping.filter((item) =>
+			Boolean(workflowsMod.parseMealPlanScope(item.sourceKey))
+		);
+		assert.equal(mealPlanRows.length, 1);
+		assert.equal(mealPlanRows[0].sourceKey, `week:${visibleMonday}`);
+		assert.equal(mealPlanRows[0].quantity, 4);
+
+		// 5. Split non-overlapping ranges (Mon..Wed and Thu..Sun) share 2 cups pantry broth once chronologically -> one 2-cup deficit
+		api.kitchen = {
+			...api.kitchen,
+			pantry: [{ id: 'p-broth', name: 'broth', quantity: 2, unit: 'cup', category: 'Pantry' }],
+			meals: [
+				{
+					id: 'm-tue-soup',
+					date: visibleTuesday,
+					slot: 'Dinner',
+					recipeId: brothSoup.id,
+					servings: 2
+				},
+				{
+					id: 'm-fri-soup',
+					date: visibleFriday,
+					slot: 'Dinner',
+					recipeId: brothSoup.id,
+					servings: 2
+				}
+			],
+			shopping: []
+		};
+		api.page = 'planner';
+		api.toggleShoppingRangePicker(mondayNow);
+		api.shoppingRangeStart = visibleMonday;
+		api.shoppingRangeEnd = visibleWednesday;
+		api.submitShoppingRange(undefined, mondayNow);
+		assert.equal(api.kitchen.shopping.length, 0);
+
+		api.page = 'planner';
+		api.toggleShoppingRangePicker(mondayNow);
+		api.shoppingRangeStart = visibleThursday;
+		api.shoppingRangeEnd = visibleSunday;
+		api.submitShoppingRange(undefined, mondayNow);
+		assert.deepEqual(
+			api.kitchen.shopping.map(({ name, quantity, unit, sourceKey }) => ({
+				name,
+				quantity,
+				unit,
+				sourceKey
+			})),
+			[
+				{
+					name: 'broth',
+					quantity: 2,
+					unit: 'cup',
+					sourceKey: `range:${visibleThursday}..${visibleSunday}`
+				}
+			]
+		);
+		assert.notEqual(
+			stateSchemaMod.validateKitchenState(JSON.parse(JSON.stringify(api.kitchen))),
+			null
+		);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('planner meal notes support search-and-note picker, scheduling, editing, removal with undo, desktop/mobile rendering, and zero shopping items', async () => {
+	const chili = makeRecipe('r-chili', 'Weeknight Chili');
+	chili.ingredients = [{ name: 'black beans', quantity: 2, unit: 'cans' }];
+	const risotto = makeRecipe('r-risotto', 'Mushroom Risotto');
+	risotto.ingredients = [{ name: 'arborio rice', quantity: 1, unit: 'cup' }];
+
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		api.page = 'planner';
+		const todayKey = api.dateKey(new Date());
+		const tomorrowDate = new Date();
+		tomorrowDate.setDate(tomorrowDate.getDate() + 1);
+		const tomorrowKey = api.dateKey(tomorrowDate);
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [chili, risotto],
+			meals: [],
+			shopping: []
+		};
+
+		// 1. pickRecipe search filters rankedPickerRecipes; one-tap slot note schedules immediately with Undo
+		api.openRecipePicker({ date: todayKey, slot: 'Dinner' });
+		assert.equal(api.modal, 'pickRecipe');
+		assert.equal(api.rankedPickerRecipes.length, 2);
+
+		api.pickerQuery = 'Risotto';
+		assert.deepEqual(
+			api.rankedPickerRecipes.map((r) => r.id),
+			['r-risotto']
+		);
+
+		api.pickerQuery = '  Thai takeout  ';
+		assert.equal(api.rankedPickerRecipes.length, 0);
+		await api.addPickerNote();
+
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(api.kitchen.meals[0]?.note, 'Thai takeout');
+		assert.equal('recipeId' in api.kitchen.meals[0]!, false);
+		assert.equal('servings' in api.kitchen.meals[0]!, false);
+		assert.equal(api.toast, 'Note scheduled.');
+		assert.equal(typeof api.toastUndo, 'function');
+
+		// Undo removes the scheduled note; re-schedule to continue testing edit/remove/shopping
+		api.toastUndo?.();
+		assert.equal(api.kitchen.meals.length, 0);
+
+		// 2. Plan a meal header picker -> Schedule note opens modal === 'plan' with planningNote === true
+		api.openRecipePicker();
+		api.pickerQuery = 'Thai takeout';
+		await api.addPickerNote();
+		assert.equal(api.modal, 'plan');
+		assert.equal(api.planningNote, true);
+		assert.equal(api.mealNote, 'Thai takeout');
+		api.mealDate = todayKey;
+		api.mealSlot = 'Dinner';
+		await api.addMeal();
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.meals.length, 1);
+		const createdNote = api.kitchen.meals[0]!;
+		assert.equal(createdNote.note, 'Thai takeout');
+
+		// 3. Weekly and date-range shopping ignore note-only meals and add zero grocery items
+		api.shoppingRangeStart = todayKey;
+		api.shoppingRangeEnd = tomorrowKey;
+		assert.equal(api.shoppingRangeMealCount, 0);
+		api.shopPlannerDefault(new Date());
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.equal(api.page, 'planner');
+		assert.equal(api.toast, 'Plan a meal first to build your weekly shopping list.');
+
+		api.submitShoppingRange(undefined, new Date());
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.equal(api.toast, 'Plan a meal in this date range first to build a shopping list.');
+
+		// 4. Editing a note reschedules slot/date and updates text with snapshot-guarded Undo
+		api.editPlannedMeal(createdNote);
+		assert.equal(api.modal, 'editMeal');
+		api.mealNote = 'Dinner at Sam’s';
+		api.mealDate = tomorrowKey;
+		api.mealSlot = 'Lunch';
+		await api.saveMealChanges();
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.meals[0]?.note, 'Dinner at Sam’s');
+		assert.equal(api.kitchen.meals[0]?.date, tomorrowKey);
+		assert.equal(api.kitchen.meals[0]?.slot, 'Lunch');
+		assert.equal(api.toast, 'Planned note updated.');
+
+		// Undo restores Thai takeout on today Dinner
+		api.toastUndo?.();
+		assert.equal(api.kitchen.meals[0]?.note, 'Thai takeout');
+		assert.equal(api.kitchen.meals[0]?.date, todayKey);
+		assert.equal(api.kitchen.meals[0]?.slot, 'Dinner');
+
+		// 5. Removing a note supports Undo via restoreDeletedMeal
+		api.removePlannedMeal(api.kitchen.meals[0]!);
+		assert.equal(api.kitchen.meals.length, 0);
+		assert.equal(api.toast, 'Planned note removed.');
+		api.toastUndo?.();
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(api.kitchen.meals[0]?.note, 'Thai takeout');
+	} finally {
+		harness.dispose();
+	}
+
+	// 6. SSR verifies note cards render on desktop and mobile without cover images, servings, or Cooked buttons, and omit notes from Cooked history
+	for (const mobile of [false, true]) {
+		const { html } = renderPlannerHtml((planner) => {
+			planner.mobileCalendar = mobile;
+			const todayKey = planner.dateKey(new Date());
+			planner.kitchen = {
+				...dataMod.createNewUserState(),
+				recipes: [chili],
+				meals: [
+					{
+						id: 'note-breakfast',
+						date: todayKey,
+						slot: 'Breakfast',
+						note: 'Coffee & croissants'
+					},
+					{
+						id: 'note-lunch',
+						date: todayKey,
+						slot: 'Lunch',
+						note: 'Thai takeout'
+					},
+					{
+						id: 'note-dinner',
+						date: todayKey,
+						slot: 'Dinner',
+						note: 'Dinner at Sam’s'
+					}
+				]
+			};
+		});
+		assert.match(html, /class="calendar-meal calendar-note"/);
+		assert.match(html, /Coffee &amp; croissants/);
+		assert.match(html, /Thai takeout/);
+		assert.match(html, /Dinner at Sam’s/);
+		const noteCardStart = html.indexOf('class="calendar-meal calendar-note"');
+		const noteCardEnd = html.indexOf('</div></div>', noteCardStart);
+		const noteCardSlice = html.slice(noteCardStart, noteCardEnd + 12);
+		assert.doesNotMatch(noteCardSlice, /<img\b/);
+		assert.doesNotMatch(noteCardSlice, /servings/);
+		assert.doesNotMatch(noteCardSlice, />Cooked</);
+		assert.match(noteCardSlice, />Edit</);
+		assert.match(noteCardSlice, /Remove planned note/);
+		assert.match(html, /0 meals/);
+		assert.doesNotMatch(html, /class="cooked-history-row"/);
 	}
 });
 
