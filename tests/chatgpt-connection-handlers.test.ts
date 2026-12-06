@@ -1238,3 +1238,419 @@ test('connectChatGPT preserves #104 hidden-tab pause, visibility-return check, p
 	assert.equal(harness.pollEnv.intervals.size, 0);
 	assert.equal(harness.pollEnv.listeners.size, 0);
 });
+
+test('AIConnection stages inline confirmations for personal disconnect and host disable, preserves state on cancel/prop changes, and invokes disconnectChatGPT or setHost(false) only on confirm', async (t) => {
+	let connectedAccounts: ChatGPTAccountFixture[] = [
+		{ id: 'acct-1', label: 'Ada Personal', planEnabled: true, connected: true, updatedAt: 10 },
+		{ id: 'acct-2', label: 'Ada Team', planEnabled: true, connected: true, updatedAt: 20 }
+	];
+	let hostState: { model: string } | null = { model: 'gpt-5-codex' };
+	let failHostDisable: string | null = null;
+	const hostPayloads: Array<Record<string, unknown>> = [];
+	const disconnectPayloads: Array<Record<string, unknown>> = [];
+
+	const harness = createConnectionHarness({
+		fetch: async (req) => {
+			if (req.url === '/api/connections/chatgpt' && req.body?.action === 'disconnect') {
+				disconnectPayloads.push(req.body);
+				const targetId = String(req.body.accountId ?? '');
+				connectedAccounts = connectedAccounts.map((acct) =>
+					acct.id === targetId ? { ...acct, connected: false } : acct
+				);
+				return jsonResponse({ ok: true, remoteRevoked: true });
+			}
+			if (req.url === '/api/connections/chatgpt' && req.body?.action === 'host') {
+				hostPayloads.push(req.body);
+				if (failHostDisable) return jsonResponse({ error: failHostDisable }, 500);
+				hostState = req.body.model ? { model: String(req.body.model) } : null;
+				return jsonResponse({ ok: true, host: hostState });
+			}
+			if (req.url === '/api/connections/chatgpt' && req.method === 'GET') {
+				return jsonResponse({
+					configured: true,
+					mode: 'device',
+					hostAdmin: true,
+					host: hostState,
+					accounts: connectedAccounts
+				});
+			}
+			if (req.url === '/api/models') return jsonResponse({ providers: [] });
+			if (req.url.startsWith('/api/models?connection=chatgpt')) {
+				return jsonResponse({
+					providers: [{ models: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', vision: true }] }]
+				});
+			}
+			return jsonResponse({ ok: true });
+		}
+	});
+	t.after(() => harness.dispose());
+
+	const rawAiSource = readFileSync('src/lib/components/AIConnection.svelte', 'utf8');
+	const aiInstanceStart = rawAiSource.indexOf('<script lang="ts">');
+	const aiInstanceEnd = rawAiSource.indexOf('</script>', aiInstanceStart);
+	const hookedAiSource =
+		rawAiSource.slice(0, aiInstanceEnd) +
+		`
+	(globalThis as any).__onAIConnectionTestInit?.({
+		get confirmingDisconnect() { return confirmingDisconnect; },
+		set confirmingDisconnect(v: boolean) { confirmingDisconnect = v; },
+		get confirmingHostDisable() { return confirmingHostDisable; },
+		set confirmingHostDisable(v: boolean) { confirmingHostDisable = v; },
+		get hostBusy() { return hostBusy; },
+		get hostError() { return hostError; },
+		setHost
+	});
+` +
+		rawAiSource.slice(aiInstanceEnd);
+
+	// 1. Verify rendered SSR banners and focusHandoff target/fallback contracts in AIConnection.svelte
+	const ssrFocusTargets: Array<Record<string, unknown>> = [];
+	const aiSsrJs = ts.transpileModule(
+		compile(hookedAiSource, {
+			filename: 'src/lib/components/AIConnection.svelte',
+			generate: 'server'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+	const aiSsrExports: { default?: any } = {};
+	const aiSsrModMap: Record<string, unknown> = {
+		svelte,
+		'svelte/internal/server': svelteServer,
+		'svelte/internal/disclose-version': {},
+		'@lucide/svelte': iconProxy,
+		'#lib/ai-connections.ts': aiConnectionsMod,
+		'#lib/focus.ts': focusMod,
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/motion.ts': { revealMotion: () => ({}) },
+		'./FormField.svelte': { __esModule: true, default: noopComponent },
+		'./HostAIDefault.svelte': { __esModule: true, default: noopComponent },
+		'./SearchPicker.svelte': { __esModule: true, default: noopComponent }
+	};
+	const aiSsrSandbox: Record<string, unknown> = {
+		exports: aiSsrExports,
+		require: (id: string) => {
+			if (id in aiSsrModMap) return aiSsrModMap[id];
+			throw new Error(`Unexpected AIConnection SSR module ${id}`);
+		},
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error
+	};
+	aiSsrSandbox.globalThis = aiSsrSandbox;
+	runInNewContext(aiSsrJs, aiSsrSandbox);
+	const { render } = nodeRequire('svelte/server') as typeof import('svelte/server');
+
+	aiSsrSandbox.__onAIConnectionTestInit = (ai: {
+		confirmingDisconnect: boolean;
+		confirmingHostDisable: boolean;
+	}) => {
+		ai.confirmingDisconnect = true;
+		ai.confirmingHostDisable = true;
+	};
+	const stagedHtml = render(aiSsrExports.default, {
+		props: {
+			preferences: {
+				...dataMod.createInitialState().preferences,
+				provider: 'chatgpt',
+				chatgptAccountId: 'acct-1',
+				model: 'gpt-5-codex',
+				usePersonalAI: true
+			},
+			apiKey: '',
+			providers: [],
+			accountModels: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', vision: true }],
+			chatGPT: {
+				configured: true,
+				mode: 'device',
+				hostAdmin: true,
+				host: { model: 'gpt-5-codex' },
+				accounts: connectedAccounts
+			},
+			activeAccount: connectedAccounts[0],
+			signedIn: true,
+			managedAuth: false,
+			busy: false,
+			loading: false,
+			catalogError: '',
+			authorizationUrl: '',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => {},
+			onrefresh: () => {},
+			onsignin: () => {}
+		}
+	}).body;
+	aiSsrSandbox.__onAIConnectionTestInit = undefined;
+	assert.match(stagedHtml, /class="unsynced-exit-confirm" role="status"/);
+	assert.match(
+		stagedHtml,
+		/Disable the host ChatGPT connection\? Stored host credentials will be removed/
+	);
+	assert.match(stagedHtml, /Keep host connection/);
+	assert.match(
+		stagedHtml,
+		/Disconnect Ada Personal\? Stored ChatGPT\s+credentials will be removed/
+	);
+	assert.match(stagedHtml, /Keep connection/);
+	assert.match(stagedHtml, /Disconnect account/);
+
+	assert.match(
+		rawAiSource,
+		/within:\s*'\.device-login',\s*target:\s*'\.unsynced-exit-actions \.secondary',\s*fallback:\s*'#ai-connection-heading'/
+	);
+	assert.match(
+		rawAiSource,
+		/within:\s*'\.connection-setup',\s*target:\s*'\.connection-actions button\.danger',\s*fallback:\s*'\.connection-actions button'/
+	);
+	assert.match(
+		rawAiSource,
+		/within:\s*'\.connection-setup',\s*target:\s*'\.connection-actions button',\s*fallback:\s*'#ai-connection-heading'/
+	);
+	void ssrFocusTargets;
+
+	// 2. Reactive AIConnection script state resets confirmingDisconnect / confirmingHostDisable when props change and executes mutations on confirm
+	const aiScriptEnd = hookedAiSource.indexOf('</script>', aiInstanceStart) + '</script>'.length;
+	const aiClientJs = ts.transpileModule(
+		compile(hookedAiSource.slice(0, aiScriptEnd), {
+			filename: 'src/lib/components/AIConnection.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	type AIClientApi = {
+		confirmingDisconnect: boolean;
+		confirmingHostDisable: boolean;
+		readonly hostBusy: boolean;
+		readonly hostError: string;
+		setHost: (enabled: boolean) => Promise<void>;
+	};
+	let aiApi!: AIClientApi;
+	const aiClientExports: { default?: any } = {};
+	const aiClientModMap: Record<string, unknown> = {
+		svelte,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
+		'@lucide/svelte': iconProxy,
+		'#lib/ai-connections.ts': aiConnectionsMod,
+		'#lib/focus.ts': focusMod,
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/motion.ts': { revealMotion: () => ({}) },
+		'./FormField.svelte': { __esModule: true, default: noopComponent },
+		'./HostAIDefault.svelte': { __esModule: true, default: noopComponent },
+		'./SearchPicker.svelte': { __esModule: true, default: noopComponent }
+	};
+	const aiClientSandbox: Record<string, unknown> = {
+		exports: aiClientExports,
+		require: (id: string) => {
+			if (id in aiClientModMap) return aiClientModMap[id];
+			throw new Error(`Unexpected AIConnection client module ${id}`);
+		},
+		fetch: async (url: string, init?: RequestInit) => {
+			const body = init?.body
+				? (JSON.parse(String(init.body)) as Record<string, unknown>)
+				: undefined;
+			hostPayloads.push(body ?? {});
+			if (failHostDisable) return jsonResponse({ error: failHostDisable }, 500);
+			hostState = body?.model ? { model: String(body.model) } : null;
+			return jsonResponse({ ok: true, host: hostState });
+		},
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error
+	};
+	aiClientSandbox.globalThis = aiClientSandbox;
+	aiClientSandbox.__onAIConnectionTestInit = (captured: AIClientApi) => {
+		aiApi = captured;
+	};
+	runInNewContext(aiClientJs, aiClientSandbox);
+
+	harness.api.user = TEST_USER;
+	harness.api.modal = 'settings';
+	harness.api.chatGPT = {
+		configured: true,
+		mode: 'device',
+		hostAdmin: true,
+		host: hostState,
+		accounts: connectedAccounts
+	};
+	harness.api.kitchen.preferences.provider = 'chatgpt';
+	harness.api.kitchen.preferences.chatgptAccountId = 'acct-1';
+	harness.api.kitchen.preferences.model = 'gpt-5-codex';
+	harness.api.kitchen.preferences.reasoning = { effort: 'high' };
+	harness.api.kitchen.preferences.usePersonalAI = true;
+
+	const svelteInternal = nodeRequire('svelte/internal/client') as {
+		proxy: <T>(v: T) => T;
+		get: <T>(s: unknown) => T;
+		set: (s: unknown, v: unknown) => void;
+		state: <T>(v: T) => unknown;
+		effect_root: (fn: () => void) => () => void;
+		flush: (fn?: () => void) => void;
+	};
+	const signedInSignal = svelteInternal.state(true);
+	const activeAccountSignal = svelteInternal.state<ChatGPTAccountFixture | undefined>(
+		connectedAccounts[0]
+	);
+	const chatGPTSignal = svelteInternal.state<ChatGPTStateFixture>({
+		configured: true,
+		mode: 'device',
+		hostAdmin: true,
+		host: hostState,
+		accounts: connectedAccounts
+	});
+	const prefsProxy = svelteInternal.proxy({
+		...dataMod.createInitialState().preferences,
+		provider: 'chatgpt',
+		chatgptAccountId: 'acct-1',
+		model: 'gpt-5-codex',
+		reasoning: { effort: 'high' },
+		usePersonalAI: true
+	});
+
+	const disposeAi = svelteInternal.effect_root(() => {
+		const props = {
+			get preferences() {
+				return prefsProxy;
+			},
+			set preferences(v) {
+				Object.assign(prefsProxy, v);
+			},
+			apiKey: '',
+			providers: [],
+			accountModels: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', vision: true }],
+			get chatGPT() {
+				return svelteInternal.get(chatGPTSignal);
+			},
+			get activeAccount() {
+				return svelteInternal.get(activeAccountSignal);
+			},
+			get signedIn() {
+				return svelteInternal.get(signedInSignal);
+			},
+			managedAuth: false,
+			get busy() {
+				return harness.api.connectionBusy;
+			},
+			loading: false,
+			catalogError: '',
+			authorizationUrl: '',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => harness.api.disconnectChatGPT(),
+			onrefresh: () => void harness.api.refreshAISettings(),
+			onsignin: () => {}
+		};
+		aiClientExports.default({}, props);
+	});
+	t.after(() => disposeAi());
+	svelteInternal.flush();
+
+	// Staging and cancelling keeps credentials, model, and reasoning intact with zero network mutations
+	aiApi.confirmingDisconnect = true;
+	aiApi.confirmingHostDisable = true;
+	svelteInternal.flush();
+	assert.equal(aiApi.confirmingDisconnect, true);
+	assert.equal(aiApi.confirmingHostDisable, true);
+	assert.equal(disconnectPayloads.length, 0);
+	assert.equal(hostPayloads.length, 0);
+
+	aiApi.confirmingDisconnect = false;
+	aiApi.confirmingHostDisable = false;
+	svelteInternal.flush();
+	assert.equal(harness.api.kitchen.preferences.model, 'gpt-5-codex');
+	assert.deepEqual(JSON.parse(JSON.stringify(harness.api.kitchen.preferences.reasoning)), {
+		effort: 'high'
+	});
+
+	// Switching ChatGPT accounts resets confirmingDisconnect
+	aiApi.confirmingDisconnect = true;
+	svelteInternal.flush();
+	assert.equal(aiApi.confirmingDisconnect, true);
+	svelteInternal.set(activeAccountSignal, connectedAccounts[1]);
+	svelteInternal.flush();
+	assert.equal(aiApi.confirmingDisconnect, false);
+
+	// Switching back and changing provider resets confirmingDisconnect
+	svelteInternal.set(activeAccountSignal, connectedAccounts[0]);
+	svelteInternal.flush();
+	aiApi.confirmingDisconnect = true;
+	svelteInternal.flush();
+	prefsProxy.provider = 'openai';
+	svelteInternal.flush();
+	assert.equal(aiApi.confirmingDisconnect, false);
+	prefsProxy.provider = 'chatgpt';
+	svelteInternal.flush();
+
+	// Signing out resets both confirmingDisconnect and confirmingHostDisable
+	aiApi.confirmingDisconnect = true;
+	aiApi.confirmingHostDisable = true;
+	svelteInternal.flush();
+	svelteInternal.set(signedInSignal, false);
+	svelteInternal.flush();
+	assert.equal(aiApi.confirmingDisconnect, false);
+	assert.equal(aiApi.confirmingHostDisable, false);
+	svelteInternal.set(signedInSignal, true);
+	svelteInternal.flush();
+
+	// Host disable failure keeps confirmingHostDisable open and surfaces hostError; confirmed retry clears host
+	aiApi.confirmingHostDisable = true;
+	failHostDisable = 'Host credential store busy.';
+	await aiApi.setHost(false);
+	svelteInternal.flush();
+	assert.equal(hostPayloads.length, 1);
+	assert.equal(aiApi.hostError, 'Host credential store busy.');
+	assert.equal(aiApi.confirmingHostDisable, true);
+
+	failHostDisable = null;
+	await aiApi.setHost(false);
+	await flushAsync();
+	svelteInternal.set(chatGPTSignal, {
+		configured: true,
+		mode: 'device',
+		hostAdmin: true,
+		host: null,
+		accounts: connectedAccounts
+	});
+	svelteInternal.flush();
+	assert.equal(hostPayloads.length, 2);
+	assert.equal(aiApi.hostError, '');
+	assert.equal(aiApi.confirmingHostDisable, false);
+	assert.equal(harness.api.chatGPT.host, null);
+
+	// Confirmed personal disconnect revokes credentials, clears preferences.model and preferences.reasoning, and resets confirmingDisconnect
+	aiApi.confirmingDisconnect = true;
+	svelteInternal.flush();
+	await harness.api.disconnectChatGPT();
+	svelteInternal.set(
+		activeAccountSignal,
+		connectedAccounts.find((a) => a.id === 'acct-1')
+	);
+	svelteInternal.flush();
+	assert.equal(disconnectPayloads.length, 1);
+	assert.equal(disconnectPayloads[0]?.accountId, 'acct-1');
+	assert.equal(harness.api.kitchen.preferences.model, '');
+	assert.equal(harness.api.kitchen.preferences.reasoning, undefined);
+	assert.equal(aiApi.confirmingDisconnect, false);
+});

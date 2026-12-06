@@ -734,6 +734,8 @@ function injectContinuationHook(svelteSource: string): string {
 		set inviteCode(value: string) { inviteCode = value; },
 		get currentInviteId() { return currentInviteId; },
 		set currentInviteId(value: string) { currentInviteId = value; },
+		get confirmingInviteId() { return confirmingInviteId; },
+		set confirmingInviteId(value: string) { confirmingInviteId = value; },
 		get joinCode() { return joinCode; },
 		set joinCode(value: string) { joinCode = value; },
 		get pendingUnsyncedExit() { return pendingUnsyncedExit; },
@@ -819,6 +821,8 @@ function injectContinuationHook(svelteSource: string): string {
 		refreshHousehold,
 		household,
 		invite,
+		askRevokeInvite,
+		cancelRevokeInvite,
 		revokeInvite,
 		askRemoveMember,
 		confirmRemoveMember,
@@ -913,6 +917,7 @@ type PageContinuationApi = {
 	memberToRemove: { id: string; name: string; email: string; role: string } | null;
 	inviteCode: string;
 	currentInviteId: string;
+	confirmingInviteId: string;
 	joinCode: string;
 	readonly pendingUnsyncedExit: null | {
 		kind: 'logout' | 'join' | 'leave';
@@ -1008,6 +1013,8 @@ type PageContinuationApi = {
 	refreshHousehold: () => Promise<unknown>;
 	household: () => Promise<void>;
 	invite: () => Promise<void>;
+	askRevokeInvite: (inviteId: string) => void;
+	cancelRevokeInvite: () => void;
 	revokeInvite: (inviteId: string) => Promise<void>;
 	askRemoveMember: (member: { id: string; name: string; email: string; role: string }) => void;
 	confirmRemoveMember: () => Promise<void>;
@@ -3797,27 +3804,91 @@ test('household roster mutations, openLeaveHousehold, and clearActiveInvite pres
 		assert.equal(api.inviteCode, 'CODE-2');
 		assert.equal(api.householdInvites.length, 2);
 
-		// 3. revokeInvite() preserves active invite when revoking another invite, and clears via clearActiveInvite when matching
-		await api.revokeInvite(firstInviteId);
+		// 3. Staged invite confirmation (askRevokeInvite / cancelRevokeInvite) preserves invites on cancel/Escape/close and clears confirmingInviteId on revoke
+		api.error = 'Previous error';
+		api.askRevokeInvite('inv-nonexistent');
+		assert.equal(api.confirmingInviteId, '');
+		assert.equal(api.error, 'Previous error');
+
+		api.askRevokeInvite(firstInviteId);
+		assert.equal(api.confirmingInviteId, firstInviteId);
+		assert.equal(api.error, '');
+		assert.equal(api.householdInvites.length, 2);
+
+		api.householdBusy = true;
+		api.cancelRevokeInvite();
+		assert.equal(api.confirmingInviteId, firstInviteId);
+		api.householdBusy = false;
+
+		api.cancelRevokeInvite();
+		assert.equal(api.confirmingInviteId, '');
+		assert.equal(api.householdInvites.length, 2);
 		assert.equal(api.inviteCode, 'CODE-2');
-		assert.equal(api.currentInviteId, secondInviteId);
-		assert.equal(api.householdInvites.length, 1);
+
+		// Escape and closeDialog clear confirmingInviteId without revoking active invitations
+		api.modal = 'household';
+		api.askRevokeInvite(firstInviteId);
+		assert.equal(api.confirmingInviteId, firstInviteId);
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		assert.equal(api.modal, '');
+		assert.equal(api.confirmingInviteId, '');
+		assert.equal(api.householdInvites.length, 2);
+
+		await api.invite();
+		const thirdInviteId = api.currentInviteId;
+		assert.equal(api.inviteCode, 'CODE-3');
+		assert.equal(api.householdInvites.length, 3);
+
+		// Failed revokeInvite preserves confirmingInviteId so inline confirmation stays mounted; confirmed revokeInvite clears it
+		api.modal = 'household';
+		api.askRevokeInvite(firstInviteId);
+		failPostAction = { revokeInvite: 'Unable to revoke invitation right now.' };
+		await api.revokeInvite(firstInviteId);
+		assert.equal(api.error, 'Unable to revoke invitation right now.');
+		assert.equal(api.confirmingInviteId, firstInviteId);
+		assert.equal(api.householdInvites.length, 3);
+
+		failPostAction = {};
+		await api.revokeInvite(firstInviteId);
+		assert.equal(api.confirmingInviteId, '');
+		assert.equal(api.inviteCode, 'CODE-3');
+		assert.equal(api.currentInviteId, thirdInviteId);
+		assert.equal(api.householdInvites.length, 2);
 		assert.equal(api.toastMessage, 'Invitation revoked.');
 
+		api.askRevokeInvite(secondInviteId);
 		await api.revokeInvite(secondInviteId);
+		assert.equal(api.confirmingInviteId, '');
+		assert.equal(api.inviteCode, 'CODE-3');
+		assert.equal(api.householdInvites.length, 1);
+
+		api.askRevokeInvite(thirdInviteId);
+		await api.revokeInvite(thirdInviteId);
+		assert.equal(api.confirmingInviteId, '');
 		assert.equal(api.inviteCode, '');
 		assert.equal(api.currentInviteId, '');
 		assert.equal(api.householdInvites.length, 0);
 
-		// 4. applyHouseholdRoster clears stale currentInviteId/inviteCode when server no longer lists it
+		// 4. applyHouseholdRoster clears stale currentInviteId/inviteCode and confirmingInviteId when server no longer lists it or canManage drops
 		await api.invite();
-		assert.equal(api.inviteCode, 'CODE-3');
+		const fourthInviteId = api.currentInviteId;
+		assert.equal(api.inviteCode, 'CODE-4');
+		api.askRevokeInvite(fourthInviteId);
+		assert.equal(api.confirmingInviteId, fourthInviteId);
 		api.applyHouseholdRoster({
 			members: rosterMembers,
 			invites: rosterInvites,
 			canManage: true
 		});
-		assert.equal(api.inviteCode, 'CODE-3');
+		assert.equal(api.inviteCode, 'CODE-4');
+		assert.equal(api.confirmingInviteId, fourthInviteId);
+
+		api.applyHouseholdRoster({
+			members: rosterMembers,
+			invites: rosterInvites,
+			canManage: false
+		});
+		assert.equal(api.confirmingInviteId, '');
 
 		api.applyHouseholdRoster({
 			members: rosterMembers,
@@ -3827,15 +3898,18 @@ test('household roster mutations, openLeaveHousehold, and clearActiveInvite pres
 		assert.equal(api.inviteCode, '');
 		assert.equal(api.currentInviteId, '');
 
-		// 5. closeDialog() on modal === 'household' clears active invite via clearActiveInvite()
+		// 5. closeDialog() on modal === 'household' clears active invite and confirmingInviteId
 		rosterInvites = [];
 		await api.invite();
-		assert.equal(api.inviteCode, 'CODE-4');
+		assert.equal(api.inviteCode, 'CODE-5');
 		api.modal = 'household';
+		api.askRevokeInvite(api.currentInviteId);
+		assert.equal(api.confirmingInviteId, api.currentInviteId);
 		api.closeDialog();
 		assert.equal(api.modal, '');
 		assert.equal(api.inviteCode, '');
 		assert.equal(api.currentInviteId, '');
+		assert.equal(api.confirmingInviteId, '');
 
 		// 6. askRemoveMember and confirmRemoveMember guard owner/self, record errors on failure, and clear memberToRemove on success
 		api.askRemoveMember(ownerMember);

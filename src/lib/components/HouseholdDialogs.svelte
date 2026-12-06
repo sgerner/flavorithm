@@ -40,6 +40,7 @@
 		householdBusy = false,
 		busy = false,
 		inviteCode = '',
+		confirmingInviteId = $bindable(''),
 		memberToRemove = null,
 		joinCodeError = '',
 		error = '',
@@ -72,6 +73,7 @@
 		householdBusy?: boolean;
 		busy?: boolean;
 		inviteCode?: string;
+		confirmingInviteId?: string;
 		memberToRemove?: HouseholdMemberItem | null;
 		joinCodeError?: string;
 		error?: string;
@@ -129,6 +131,16 @@
 		}
 		return map;
 	});
+
+	$effect(() => {
+		if (
+			confirmingInviteId &&
+			(!canManageHousehold ||
+				!householdInvites.some((invite) => invite.inviteId === confirmingInviteId))
+		) {
+			confirmingInviteId = '';
+		}
+	});
 </script>
 
 {#if modal === 'household'}
@@ -167,22 +179,79 @@
 				<div class="invite-list">
 					{#each householdInvites as invite (invite.inviteId)}
 						{@const inviteLabel = householdInviteLabels.get(invite.inviteId)}
-						<div class="invite-row">
+						{@const confirmingRevoke = confirmingInviteId === invite.inviteId}
+						<div class="invite-row" class:confirming={confirmingRevoke}>
 							<span
 								>Expires {inviteLabel?.expiryText ??
 									inviteExpiryFormatter.format(invite.expiresAt)}</span
-							><button
-								class="text-button danger"
-								aria-label={inviteLabel?.revoke}
-								use:busyAction={householdBusy}
-								use:focusHandoff={{
-									row: '.invite-row',
-									target: 'button',
-									within: '.household-invites',
-									fallback: 'button.primary'
-								}}
-								onclick={() => onRevokeInvite(invite.inviteId)}>Revoke</button
-							>
+							>{#if confirmingRevoke}
+								<div class="unsynced-exit-confirm" role="status">
+									<p>
+										Revoke this invitation? Anyone with this one-time code will no longer be able to
+										join your household.
+									</p>
+									<div class="unsynced-exit-actions">
+										<button
+											type="button"
+											class="secondary"
+											use:busyAction={householdBusy}
+											use:focusHandoff={{
+												within: '.invite-row',
+												target: 'button',
+												fallback: 'button.primary'
+											}}
+											onkeydown={(event) => {
+												if (event.key === 'Escape' && !householdBusy) {
+													event.preventDefault();
+													event.stopPropagation();
+													confirmingInviteId = '';
+												}
+											}}
+											onclick={() => {
+												if (!householdBusy) confirmingInviteId = '';
+											}}>Keep invitation</button
+										><button
+											type="button"
+											class="primary danger-action"
+											aria-label={inviteLabel?.revoke}
+											aria-busy={householdBusy}
+											use:busyAction={householdBusy}
+											use:focusHandoff={{
+												row: '.invite-row',
+												target: 'button',
+												within: '.household-invites',
+												fallback: 'button.primary'
+											}}
+											onkeydown={(event) => {
+												if (event.key === 'Escape' && !householdBusy) {
+													event.preventDefault();
+													event.stopPropagation();
+													confirmingInviteId = '';
+												}
+											}}
+											onclick={() => {
+												if (!householdBusy) onRevokeInvite(invite.inviteId);
+											}}>Revoke invitation</button
+										>
+									</div>
+								</div>
+							{:else}<button
+									type="button"
+									class="text-button danger"
+									aria-label={inviteLabel?.revoke}
+									use:busyAction={householdBusy}
+									use:focusHandoff={{
+										within: '.invite-row',
+										target: '.unsynced-exit-actions .secondary',
+										fallback: 'button.primary'
+									}}
+									onclick={() => {
+										if (!householdBusy) {
+											onClearError();
+											confirmingInviteId = invite.inviteId;
+										}
+									}}>Revoke</button
+								>{/if}
 						</div>
 					{/each}
 				</div>
@@ -470,6 +539,7 @@
 	}
 	.invite-row {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
 		gap: 12px;
@@ -477,9 +547,18 @@
 		border-bottom: 1px solid var(--line);
 		font-size: 14px;
 	}
+	.invite-row.confirming {
+		padding-block: 10px 2px;
+	}
+	.invite-row :global(.unsynced-exit-confirm) {
+		flex: 1 1 100%;
+		margin: 2px 0 10px;
+	}
 	.invite-row button {
 		min-width: 44px;
 		min-height: 44px;
+	}
+	.invite-row .text-button {
 		padding-inline: 6px;
 	}
 </style>

@@ -89,6 +89,8 @@
 	} = $props();
 	let hostError = $state('');
 	let hostBusy = $state(false);
+	let confirmingDisconnect = $state(false);
+	let confirmingHostDisable = $state(false);
 	let sawCatalogLoading = $state(false);
 	let lastHostUserId = $state<string | undefined>(undefined);
 	let personalAccounts = $derived(chatGPT.accounts.filter((a) => a.id !== HOST_CONNECTION_ID));
@@ -97,6 +99,8 @@
 			? personalAccounts.find((a) => a.id === activeAccount.id && a.connected)
 			: undefined
 	);
+	let prevDisconnectContext: string | undefined;
+	let prevHostContext: string | undefined;
 	$effect(() => {
 		if (loading) sawCatalogLoading = true;
 	});
@@ -106,6 +110,30 @@
 			hostError = '';
 			hostBusy = false;
 		}
+		const nextDisconnectContext = `${signedIn}:${preferences.provider}:${Boolean(preferences.usePersonalAI)}:${activeAccount?.id ?? ''}:${Boolean(activeAccount?.connected)}`;
+		if (
+			(prevDisconnectContext !== undefined && nextDisconnectContext !== prevDisconnectContext) ||
+			!signedIn ||
+			preferences.provider !== 'chatgpt' ||
+			Boolean(chatGPT.host && !preferences.usePersonalAI) ||
+			!activeAccount?.connected ||
+			activeAccount.id === HOST_CONNECTION_ID
+		) {
+			confirmingDisconnect = false;
+		}
+		prevDisconnectContext = nextDisconnectContext;
+	});
+	$effect(() => {
+		const nextHostContext = `${signedIn}:${Boolean(chatGPT.hostAdmin)}:${chatGPT.host?.model ?? ''}`;
+		if (
+			(prevHostContext !== undefined && nextHostContext !== prevHostContext) ||
+			!signedIn ||
+			!chatGPT.hostAdmin ||
+			!chatGPT.host
+		) {
+			confirmingHostDisable = false;
+		}
+		prevHostContext = nextHostContext;
 	});
 	async function setHost(enabled: boolean) {
 		if (hostBusy || busy || !signedIn || (userId !== undefined && !userId)) return;
@@ -128,6 +156,7 @@
 				if (isIdentityMismatch(response.status, data?.code)) onidentitymismatch?.();
 				throw new Error(data.error);
 			}
+			if (!enabled) confirmingHostDisable = false;
 			onrefresh();
 		} catch (error) {
 			if (userId !== owner || !signedIn) return;
@@ -322,12 +351,73 @@
 			<code>FLAVORITHM_HOST_AI_SHARED=true</code>.
 		</p>
 		{#if chatGPT.host}<p>Host connection enabled · {chatGPT.host.model}</p>
-			<button
-				class="secondary"
-				use:busyAction={busy || hostBusy}
-				use:focusHandoff={{ within: '.device-login', target: 'button' }}
-				onclick={() => setHost(false)}>Disable host connection</button
-			>
+			{#if confirmingHostDisable}
+				<div class="unsynced-exit-confirm" role="status">
+					<p>
+						Disable the host ChatGPT connection? Stored host credentials will be removed and
+						accounts using the host default will need another AI connection.
+					</p>
+					<div class="unsynced-exit-actions">
+						<button
+							type="button"
+							class="secondary"
+							use:busyAction={busy || hostBusy}
+							use:focusHandoff={{
+								within: '.device-login',
+								target: 'button',
+								fallback: '#ai-connection-heading'
+							}}
+							onkeydown={(event) => {
+								if (event.key === 'Escape' && !busy && !hostBusy) {
+									event.preventDefault();
+									event.stopPropagation();
+									confirmingHostDisable = false;
+								}
+							}}
+							onclick={() => {
+								if (!busy && !hostBusy) confirmingHostDisable = false;
+							}}>Keep host connection</button
+						><button
+							type="button"
+							class="primary danger-button"
+							aria-busy={hostBusy}
+							use:busyAction={busy || hostBusy}
+							use:focusHandoff={{
+								within: '.device-login',
+								target: 'button',
+								fallback: '#ai-connection-heading'
+							}}
+							onkeydown={(event) => {
+								if (event.key === 'Escape' && !busy && !hostBusy) {
+									event.preventDefault();
+									event.stopPropagation();
+									confirmingHostDisable = false;
+								}
+							}}
+							onclick={() => {
+								if (!busy && !hostBusy) void setHost(false);
+							}}>Disable host connection</button
+						>
+					</div>
+				</div>
+			{:else}
+				<button
+					type="button"
+					class="secondary"
+					use:busyAction={busy || hostBusy}
+					use:focusHandoff={{
+						within: '.device-login',
+						target: '.unsynced-exit-actions .secondary',
+						fallback: '#ai-connection-heading'
+					}}
+					onclick={() => {
+						if (!busy && !hostBusy) {
+							hostError = '';
+							confirmingHostDisable = true;
+						}
+					}}>Disable host connection</button
+				>
+			{/if}
 		{:else}<p class="muted">
 				Connect ChatGPT with a device code below and choose its model, then enable sharing.
 			</p>
@@ -562,18 +652,72 @@
 							target="_blank"
 							rel="noreferrer">Manage plan usage <ArrowUpRight size={15} /></a
 						>
-						<button
-							class="text-button danger"
-							use:busyAction={busy}
-							use:focusHandoff={{
-								within: '.connection-setup',
-								target: '.connection-actions button'
-							}}
-							onclick={() => {
-								if (!busy) ondisconnect();
-							}}>Disconnect</button
-						>
+						{#if !confirmingDisconnect}
+							<button
+								type="button"
+								class="text-button danger"
+								use:busyAction={busy}
+								use:focusHandoff={{
+									within: '.connection-setup',
+									target: '.unsynced-exit-actions .secondary',
+									fallback: '.connection-actions button'
+								}}
+								onclick={() => {
+									if (!busy) confirmingDisconnect = true;
+								}}>Disconnect</button
+							>
+						{/if}
 					</div>
+					{#if confirmingDisconnect}
+						<div class="unsynced-exit-confirm" role="status">
+							<p>
+								Disconnect {activeAccount.label || 'this ChatGPT account'}? Stored ChatGPT
+								credentials will be removed and your selected model will be cleared.
+							</p>
+							<div class="unsynced-exit-actions">
+								<button
+									type="button"
+									class="secondary"
+									use:busyAction={busy}
+									use:focusHandoff={{
+										within: '.connection-setup',
+										target: '.connection-actions button.danger',
+										fallback: '.connection-actions button'
+									}}
+									onkeydown={(event) => {
+										if (event.key === 'Escape' && !busy) {
+											event.preventDefault();
+											event.stopPropagation();
+											confirmingDisconnect = false;
+										}
+									}}
+									onclick={() => {
+										if (!busy) confirmingDisconnect = false;
+									}}>Keep connection</button
+								><button
+									type="button"
+									class="primary danger-button"
+									aria-busy={busy}
+									use:busyAction={busy}
+									use:focusHandoff={{
+										within: '.connection-setup',
+										target: '.connection-actions button',
+										fallback: '#ai-connection-heading'
+									}}
+									onkeydown={(event) => {
+										if (event.key === 'Escape' && !busy) {
+											event.preventDefault();
+											event.stopPropagation();
+											confirmingDisconnect = false;
+										}
+									}}
+									onclick={() => {
+										if (!busy) ondisconnect();
+									}}>Disconnect account</button
+								>
+							</div>
+						</div>
+					{/if}
 				{/if}
 			{:else if provider?.supported || catalogOutage}
 				<FormField

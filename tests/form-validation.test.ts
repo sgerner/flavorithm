@@ -5171,6 +5171,14 @@ test('AccountDialogs and HouseholdDialogs render valid labels, descriptions, and
 	};
 	for (const [label, props] of [
 		[
+			'HouseholdDialogs(household+confirmingInvite)',
+			{
+				...baseHouseholdProps,
+				modal: 'household',
+				confirmingInviteId: 'inv-1'
+			}
+		],
+		[
 			'HouseholdDialogs(household+unsyncedJoin)',
 			{
 				...baseHouseholdProps,
