@@ -1,14 +1,17 @@
 # GitHub automation
 
-CI checks Svelte/TypeScript types (including the service worker, `server.mjs`,
-and `scripts/*.mjs`), unit tests, the production build, the `flavorithm:ci` and
-`flavorithm-updater:ci` container builds, both HTTP and SSO smoke tests against
-the hardened `flavorithm:ci` container, and a hardened `deploy/skynet/update.sh`
-smoke test inside `flavorithm-updater:ci` on pushes and pull requests. Runs use
-Ubuntu 24.04 and Node 24, have a 20-minute timeout, and cancel superseded
-pull-request runs while letting `main`, manual, and scheduled runs finish.
-Workflows pin GitHub Actions to full 40-character commit SHAs with `# vX.Y.Z`
-version comments.
+CI (`.github/workflows/ci.yml`) checks Svelte/TypeScript types (including the
+service worker, `server.mjs`, and `scripts/*.mjs`), unit tests, the production
+build, host HTTP and SSO smoke checks (`npm run test:smoke` and
+`npm run test:sso` against `./build/handler.js` before `docker build`), the
+`flavorithm:ci` and `flavorithm-updater:ci` container builds, both HTTP and SSO
+smoke tests against the hardened `flavorithm:ci` container via
+`FLAVORITHM_SMOKE_URL`, and a hardened `deploy/skynet/update.sh` smoke test
+inside `flavorithm-updater:ci` on pushes and pull requests. Runs use Ubuntu
+24.04 and Node 24, have a 20-minute timeout, and cancel superseded pull-request
+runs while letting `main`, manual, and scheduled runs finish. Workflows pin
+GitHub Actions to full 40-character commit SHAs with `# vX.Y.Z` version
+comments.
 
 Dependabot checks npm packages, GitHub Actions, `Dockerfile`,
 `deploy/skynet/Dockerfile.updater`, and `deploy/skynet/compose.override.yml`
@@ -25,10 +28,10 @@ The Security workflow runs CodeQL for JavaScript/TypeScript and Actions, plus
 a full lockfile dependency audit (including bundled dependencies), on pull
 requests, main pushes, and weekly. Because CodeQL's `build-mode: none`
 extractor omits `.svelte` files, the `codeql` job sets up Node 24, runs
-`npm ci --ignore-scripts`, and executes `node scripts/project-svelte-for-codeql.mjs`
-before `github/codeql-action/init` to project every `src/**/*.svelte` component
-into disposable unminified TypeScript modules under `codeql-svelte/src/` for
-client-side taint analysis. CodeQL results appear under GitHub's Security tab.
+`npm ci --ignore-scripts` and `npx svelte-kit sync`, and executes
+`node scripts/project-svelte-for-codeql.mjs` before `github/codeql-action/init`
+to project every `src/**/*.svelte` component into disposable unminified
+TypeScript modules under `codeql-svelte/src/` for client-side taint analysis. CodeQL results appear under GitHub's Security tab.
 The audit fails for high or critical vulnerabilities across the full lockfile.
 
 After both the CI and Security push runs on main succeed for a commit, Publish
