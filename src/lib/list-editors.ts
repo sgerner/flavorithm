@@ -4,12 +4,15 @@ import {
 	countRemainingShoppingItems,
 	expiryStatus,
 	filterShoppingItems,
+	formatMealPlanScopeDateLabel,
 	MIN_SHOPPING_QUANTITY,
 	normalizePantryDraft,
 	normalizeShoppingItem,
+	parseMealPlanScope,
 	promoteSampleIngredient,
 	resolvePantryRestockBaseline,
 	resolveShoppingFilter,
+	resolveShoppingRecipeScope,
 	snapshotShoppingItem,
 	type ExpiryStatus,
 	type PantryCategoryOption,
@@ -22,7 +25,7 @@ import {
 	type ShoppingItemSnapshot
 } from './kitchen-workflows.ts';
 import { MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
-import type { Ingredient, ShoppingItem } from './types.ts';
+import type { Ingredient, Recipe, ShoppingItem } from './types.ts';
 import { parseQuickShoppingItems } from './voice-capture.ts';
 
 export {
@@ -224,9 +227,21 @@ export function shoppingProgressPercent(checkedCount: number, totalCount: number
 	return totalCount > 0 ? (checkedCount / totalCount) * 100 : 0;
 }
 
-export function shoppingSourceLabel(sourceKey?: string): string {
-	if (sourceKey?.startsWith('recipe:')) return 'Recipe';
-	if (sourceKey?.startsWith('week:') || sourceKey?.startsWith('range:')) return 'Meal plan';
+export function shoppingSourceLabel(
+	sourceKey?: string,
+	recipesById?: ReadonlyMap<string, Pick<Recipe, 'id' | 'title'>>
+): string {
+	if (!sourceKey) return 'Added by you';
+	if (sourceKey.startsWith('recipe:')) {
+		const resolved = recipesById ? resolveShoppingRecipeScope(sourceKey, recipesById) : undefined;
+		const title = resolved?.title.trim();
+		return title ? `Recipe · ${title}` : 'Recipe';
+	}
+	const scope = parseMealPlanScope(sourceKey);
+	if (scope) {
+		return `Meal plan · ${formatMealPlanScopeDateLabel(scope)}`;
+	}
+	if (sourceKey.startsWith('week:') || sourceKey.startsWith('range:')) return 'Meal plan';
 	return 'Added by you';
 }
 

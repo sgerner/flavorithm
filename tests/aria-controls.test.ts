@@ -1057,7 +1057,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			dataUnit: undefined
 		},
 		{
-			type: 'number',
+			type: 'text',
 			visibleLabel: 'Quantity',
 			accessibleLabel: 'Quantity of Avocado',
 			dataName: undefined,

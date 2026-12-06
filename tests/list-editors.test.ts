@@ -238,7 +238,7 @@ test('resolveNextSurvivingRowId and focus helpers select next or previous surviv
 	assert.equal(hasLostFocus(focusedDoc), false);
 });
 
-test('ShoppingView SSR renders min="0.000001" and step="any" on inline quantity inputs', () => {
+test('ShoppingView SSR renders text fraction quantity input, Cancel button, and formatted source labels', () => {
 	const source = readFileSync('src/lib/components/ShoppingView.svelte', 'utf8');
 	const compiled = compile(source, {
 		filename: 'src/lib/components/ShoppingView.svelte',
@@ -313,7 +313,7 @@ test('ShoppingView SSR renders min="0.000001" and step="any" on inline quantity 
 			editingShoppingDraft: {
 				id: 'salt-1',
 				name: 'Kosher salt',
-				quantity: 0.005,
+				quantity: '1/2',
 				unit: 'tsp'
 			},
 			voiceBusy: false,
@@ -328,8 +328,11 @@ test('ShoppingView SSR renders min="0.000001" and step="any" on inline quantity 
 
 	assert.equal(html.includes('0.125'), false);
 	assert.match(html, /0\.13\s+cup/);
-	assert.match(html, /type="number"[^>]*min="0\.000001"/);
-	assert.match(html, /type="number"[^>]*step="any"/);
+	assert.match(
+		html,
+		/<input[^>]*id="shopping-quantity-salt-1"[^>]*type="text"[^>]*inputmode="decimal"[^>]*data-shopping-quantity="salt-1"[^>]*value="1\/2"/
+	);
+	assert.match(html, /class="text-button shopping-cancel-button"[^>]*>Cancel<\/button>/);
 });
 
 test('PantryView SSR renders inline name input, search-clear button, and scrollable category count pills', () => {
@@ -828,4 +831,41 @@ test('+page.svelte auto-saves pantryDraft on startPantryEdit row switch and befo
 	} finally {
 		cleanup();
 	}
+});
+
+test('shoppingSourceLabel formats Recipe titles and Meal plan date windows with safe fallbacks, and ShoppingView omits input blur commits', () => {
+	const recipes = new Map([
+		['r-risotto', { id: 'r-risotto', title: '  Mushroom Risotto  ' }],
+		['r-blank', { id: 'r-blank', title: '   ' }]
+	]);
+	assert.equal(
+		listEditorsMod.shoppingSourceLabel('recipe:r-risotto', recipes),
+		'Recipe · Mushroom Risotto'
+	);
+	assert.equal(listEditorsMod.shoppingSourceLabel('recipe:r-blank', recipes), 'Recipe');
+	assert.equal(listEditorsMod.shoppingSourceLabel('recipe:unknown', recipes), 'Recipe');
+	assert.equal(listEditorsMod.shoppingSourceLabel('recipe:r-risotto'), 'Recipe');
+	assert.equal(
+		listEditorsMod.shoppingSourceLabel('week:2026-12-07', recipes),
+		`Meal plan · ${workflowsMod.formatMealPlanScopeDateLabel(workflowsMod.parseMealPlanScope('week:2026-12-07')!)}`
+	);
+	assert.equal(
+		listEditorsMod.shoppingSourceLabel('range:2026-12-05..2026-12-06', recipes),
+		`Meal plan · ${workflowsMod.formatMealPlanScopeDateLabel(workflowsMod.parseMealPlanScope('range:2026-12-05..2026-12-06')!)}`
+	);
+	assert.equal(listEditorsMod.shoppingSourceLabel('week:bad-date', recipes), 'Meal plan');
+	assert.equal(
+		listEditorsMod.shoppingSourceLabel('range:2026-12-10..2026-12-01', recipes),
+		'Meal plan'
+	);
+	assert.equal(listEditorsMod.shoppingSourceLabel(undefined, recipes), 'Added by you');
+	assert.equal(listEditorsMod.shoppingSourceLabel('custom:other', recipes), 'Added by you');
+
+	const shoppingViewSource = readFileSync('src/lib/components/ShoppingView.svelte', 'utf8');
+	const formStart = shoppingViewSource.indexOf('class="shopping-edit-form"');
+	const formEnd = shoppingViewSource.indexOf('</form>', formStart);
+	assert.notEqual(formStart, -1);
+	assert.notEqual(formEnd, -1);
+	const editFormMarkup = shoppingViewSource.slice(formStart, formEnd);
+	assert.equal(editFormMarkup.includes('onblur'), false);
 });

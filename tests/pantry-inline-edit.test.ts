@@ -79,6 +79,9 @@ function injectPantryHook(svelteSource: string): string {
 		startPantryEdit,
 		savePantryEdit,
 		cancelPantryEdit,
+		removePantryItem,
+		clearDepletedPantryItems,
+		shoppingFor,
 		handlePantryInputKeydown
 	});
 `;
@@ -113,6 +116,14 @@ type PantryTestApi = {
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
 	savePantryEdit: (restoreFocus?: boolean) => Promise<boolean>;
 	cancelPantryEdit: () => Promise<void>;
+	removePantryItem: (item: AppState['pantry'][number]) => void;
+	clearDepletedPantryItems: () => void;
+	shoppingFor: (
+		items: Recipe[],
+		meals: AppState['meals'] | undefined,
+		sourceKey: string,
+		now?: Date
+	) => void;
 	handlePantryInputKeydown: (event: KeyboardEvent) => void;
 };
 
@@ -499,6 +510,189 @@ test('syncPantryCategoryOverflow updates left/right cues and auto-scrolls active
 		scrollLeft = 280;
 		api.syncPantryCategoryOverflow();
 		assert.deepEqual(api.pantryCategoryOverflow, { left: true, right: false });
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('inline pantry edits, lot deletions, and depleted clears retire checked rows on positive stock increases and sync active meal and recipe:* scopes while skipping checked-only historical scopes', async () => {
+	const harness = createPantryHarness();
+	try {
+		const { api } = harness;
+		const risotto: Recipe = {
+			...structuredClone(dataMod.seedRecipes[0]!),
+			id: 'risotto',
+			title: 'Mushroom Risotto',
+			servings: 2,
+			ingredients: [
+				{ name: 'arborio rice', quantity: 2, unit: 'cup' },
+				{ name: 'broth', quantity: 4, unit: 'cup' }
+			],
+			saved: true
+		};
+		const archivedSoup: Recipe = {
+			...structuredClone(dataMod.seedRecipes[0]!),
+			id: 'archived-soup',
+			title: 'Archived Soup',
+			servings: 2,
+			ingredients: [{ name: 'arborio rice', quantity: 3, unit: 'cup' }],
+			saved: true
+		};
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [risotto, archivedSoup],
+			pantry: [
+				{ id: 'p-rice', name: 'arborio rice', quantity: 0.5, unit: 'cup', category: 'Grains' },
+				{ id: 'p-broth', name: 'broth', quantity: 4, unit: 'cup', category: 'Canned & jarred' }
+			],
+			meals: [
+				{
+					id: 'm-risotto',
+					date: '2099-12-09',
+					slot: 'Dinner',
+					recipeId: 'risotto',
+					servings: 2
+				}
+			],
+			shopping: [
+				{
+					id: 'checked-week-rice',
+					name: 'arborio rice',
+					quantity: 1,
+					unit: 'cup',
+					checked: true,
+					sourceKey: 'week:2099-12-07'
+				},
+				{
+					id: 'unchecked-week-rice',
+					name: 'arborio rice',
+					quantity: 0.5,
+					unit: 'cup',
+					checked: false,
+					sourceKey: 'week:2099-12-07'
+				},
+				{
+					id: 'checked-rec-rice',
+					name: 'arborio rice',
+					quantity: 1,
+					unit: 'cup',
+					checked: true,
+					sourceKey: 'recipe:risotto'
+				},
+				{
+					id: 'unchecked-rec-rice',
+					name: 'arborio rice',
+					quantity: 0.5,
+					unit: 'cup',
+					checked: false,
+					sourceKey: 'recipe:risotto'
+				},
+				// Checked-only historical scopes must remain archived across pantry mutations
+				{
+					id: 'hist-recipe-checked',
+					name: 'garlic',
+					quantity: 2,
+					unit: 'clove',
+					checked: true,
+					sourceKey: 'recipe:archived-soup'
+				},
+				{
+					id: 'hist-week-checked',
+					name: 'onion',
+					quantity: 1,
+					unit: 'each',
+					checked: true,
+					sourceKey: 'week:2025-05-05'
+				},
+				{
+					id: 'hist-range-checked',
+					name: 'celery',
+					quantity: 1,
+					unit: 'bunch',
+					checked: true,
+					sourceKey: 'range:2025-05-12..2025-05-15'
+				}
+			]
+		};
+
+		// 1. Positive inline pantry edit (+1.5 cup -> 2.0 cup) retires 1 cup checked rows per scope and clears unchecked rice in both week and recipe:risotto scopes
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.pantryDraft!.quantity = 2;
+		assert.equal(await api.savePantryEdit(false), true);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.id === 'checked-week-rice'),
+			false
+		);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.id === 'checked-rec-rice'),
+			false
+		);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.sourceKey === 'week:2099-12-07' && !item.checked),
+			false
+		);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.sourceKey === 'recipe:risotto' && !item.checked),
+			false
+		);
+
+		// 2. Depleting rice to 0 and calling clearDepletedPantryItems restores 2-cup deficits in both active scopes while keeping checked-only historical scopes untouched
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.pantryDraft!.quantity = 0;
+		assert.equal(await api.savePantryEdit(false), true);
+		assert.equal(
+			api.kitchen.shopping.find(
+				(item) => item.sourceKey === 'week:2099-12-07' && item.name === 'arborio rice'
+			)?.quantity,
+			2
+		);
+		assert.equal(
+			api.kitchen.shopping.find(
+				(item) => item.sourceKey === 'recipe:risotto' && item.name === 'arborio rice'
+			)?.quantity,
+			2
+		);
+
+		api.clearDepletedPantryItems();
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'p-rice'),
+			false
+		);
+
+		// 3. Deleting broth lot via removePantryItem immediately adds 4 cups broth to both active week and recipe:risotto scopes
+		api.removePantryItem(api.kitchen.pantry.find((item) => item.id === 'p-broth')!);
+		assert.equal(
+			api.kitchen.shopping.find(
+				(item) => item.sourceKey === 'week:2099-12-07' && item.name === 'broth' && !item.checked
+			)?.quantity,
+			4
+		);
+		assert.equal(
+			api.kitchen.shopping.find(
+				(item) => item.sourceKey === 'recipe:risotto' && item.name === 'broth' && !item.checked
+			)?.quantity,
+			4
+		);
+
+		// Checked-only historical recipe:*, week:*, and range:* scopes never sprouted unchecked rows
+		assert.deepEqual(
+			api.kitchen.shopping
+				.filter((item) => item.sourceKey === 'recipe:archived-soup')
+				.map((item) => item.id),
+			['hist-recipe-checked']
+		);
+		assert.deepEqual(
+			api.kitchen.shopping
+				.filter((item) => item.sourceKey === 'week:2025-05-05')
+				.map((item) => item.id),
+			['hist-week-checked']
+		);
+		assert.deepEqual(
+			api.kitchen.shopping
+				.filter((item) => item.sourceKey === 'range:2025-05-12..2025-05-15')
+				.map((item) => item.id),
+			['hist-range-checked']
+		);
 	} finally {
 		harness.dispose();
 	}

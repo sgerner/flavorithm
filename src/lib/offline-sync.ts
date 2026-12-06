@@ -4,10 +4,12 @@ import {
 	clampLeftoverServings,
 	convertCompatibleQuantity,
 	dismissedKeysForScope,
+	mealPlanScopesOverlap,
 	parseMealPlanScope,
 	reconcileShoppingList,
 	scopeCoversDate,
-	weekStartForDate
+	weekStartForDate,
+	type MealPlanScope
 } from '#lib/kitchen-workflows.ts';
 import {
 	isKitchenState,
@@ -2923,26 +2925,35 @@ function mergeKitchenStatesDetailed(
 			bothBranchesDiverged
 		) {
 			const affectedScopes = new Set<string>();
-			let hasRangeScope = false;
+			const existingScopes: MealPlanScope[] = [];
+			const rangeScopes: MealPlanScope[] = [];
 			for (const item of [...base.shopping, ...local.shopping, ...remote.shopping]) {
 				const parsed = parseValidMealPlanScope(item.sourceKey);
-				if (parsed) {
+				if (parsed && !affectedScopes.has(parsed.sourceKey)) {
 					affectedScopes.add(parsed.sourceKey);
-					if (parsed.kind === 'range') hasRangeScope = true;
+					existingScopes.push(parsed);
+					if (parsed.kind === 'range') rangeScopes.push(parsed);
 				}
 			}
 			const localPlanningChanged =
 				getLocalMealsChanged() || getLocalPantryChanged() || getLocalRecipesChanged();
 			const remotePlanningChanged =
 				getRemoteMealsChanged() || getRemotePantryChanged() || getRemoteRecipesChanged();
-			if (localPlanningChanged && remotePlanningChanged && !hasRangeScope) {
+			if (localPlanningChanged && remotePlanningChanged) {
 				for (const meal of state.meals) {
 					if (meal.completedAt) continue;
 					const previous = baseMealsById.get(meal.id);
 					if (!previous || !equal(previous, meal)) {
-						const startDate = weekStartForDate(meal.date.trim());
+						const mealDate = meal.date.trim();
+						if (existingScopes.some((scope) => scopeCoversDate(scope, mealDate))) continue;
+						const startDate = weekStartForDate(mealDate);
 						const weekScope = startDate ? parseMealPlanScope(`week:${startDate}`) : undefined;
-						if (weekScope) affectedScopes.add(weekScope.sourceKey);
+						if (
+							weekScope &&
+							!rangeScopes.some((rangeScope) => mealPlanScopesOverlap(weekScope, rangeScope))
+						) {
+							affectedScopes.add(weekScope.sourceKey);
+						}
 					}
 				}
 			}

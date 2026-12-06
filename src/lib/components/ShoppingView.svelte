@@ -27,8 +27,6 @@
 	} from '#lib/kitchen-workflows.ts';
 	import {
 		addQuickShoppingItems,
-		MIN_SHOPPING_QUANTITY,
-		MAX_SHOPPING_QUANTITY,
 		resolveNextSurvivingRowId,
 		shoppingFocusSelectors,
 		shoppingProgressPercent,
@@ -138,11 +136,16 @@
 	let visibleShopping = $derived(
 		filterShoppingItems(kitchen.shopping, shoppingFilter, shoppingSourceFilter)
 	);
+	let recipesById = $derived(new Map(kitchen.recipes.map((recipe) => [recipe.id, recipe])));
 	let visibleRows = $derived(
 		visibleShoppingRows ??
 			visibleShopping.map((item) => ({
 				item,
-				attribution: { kind: 'manual' as const, label: shoppingSourceLabel(), dishes: [] },
+				attribution: {
+					kind: 'manual' as const,
+					label: shoppingSourceLabel(item.sourceKey, recipesById),
+					dishes: []
+				},
 				dishes: []
 			}))
 	);
@@ -461,9 +464,6 @@
 										}
 									}
 									maxlength="200"
-									onblur={() => {
-										if (editingShoppingId === item.id) applyShoppingEdit(item);
-									}}
 								/>
 							</div>
 							<div class="shopping-edit-field">
@@ -473,20 +473,19 @@
 								>
 								<input
 									id={`shopping-quantity-${item.id}`}
-									type="number"
+									type="text"
+									inputmode="decimal"
 									data-shopping-quantity={item.id}
-									min={MIN_SHOPPING_QUANTITY}
-									max={MAX_SHOPPING_QUANTITY}
-									step="any"
 									bind:value={
-										() => editingShoppingDraft?.quantity ?? null,
+										() =>
+											editingShoppingDraft?.quantity === null ||
+											editingShoppingDraft?.quantity === undefined
+												? ''
+												: String(editingShoppingDraft.quantity),
 										(value) => {
 											if (editingShoppingDraft) editingShoppingDraft.quantity = value;
 										}
 									}
-									onblur={() => {
-										if (editingShoppingId === item.id) applyShoppingEdit(item);
-									}}
 								/>
 							</div>
 							<div class="shopping-edit-field">
@@ -505,9 +504,6 @@
 										}
 									}
 									maxlength="40"
-									onblur={() => {
-										if (editingShoppingId === item.id) applyShoppingEdit(item);
-									}}
 								/>
 							</div>
 						</div>
@@ -653,14 +649,24 @@
 		cursor: not-allowed;
 	}
 	.shopping-edit-form {
-		display: contents;
+		flex: 1 1 0;
+		min-width: 0;
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto;
+		align-items: end;
+		gap: 6px 12px;
 	}
 	.shopping-edit-fields {
-		flex: 1 1 320px;
+		grid-column: 1;
+		grid-row: 1;
 		min-width: 0;
 		display: flex;
 		align-items: end;
 		gap: 8px;
+	}
+	.shopping-edit-form .shopping-source {
+		grid-column: 1 / -1;
+		grid-row: 2;
 	}
 	.shopping-edit-field {
 		min-width: 70px;
@@ -679,6 +685,8 @@
 		font-size: 11px;
 	}
 	.shopping-edit-actions {
+		grid-column: 2;
+		grid-row: 1;
 		display: flex;
 		align-items: center;
 		gap: 4px;
@@ -784,6 +792,14 @@
 		.shopping-row {
 			flex-wrap: wrap;
 			align-items: center;
+		}
+		.shopping-edit-form {
+			flex: 1 1 320px;
+			grid-template-columns: minmax(0, 1fr);
+		}
+		.shopping-edit-actions {
+			grid-column: 1;
+			grid-row: 3;
 		}
 		.shopping-item-edit {
 			flex-basis: calc(100% - 66px);
