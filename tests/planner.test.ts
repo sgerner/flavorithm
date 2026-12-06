@@ -7310,10 +7310,10 @@ test('defaultPlannerShoppingRange and resolvePlannerShoppingPreset compute upcom
 		endDate: '2026-11-01'
 	});
 
-	// Past week (Mon 2026-10-12 .. Sun 2026-10-18) viewed on Saturday 2026-10-24 clamps to todayKey
+	// A past visible week keeps its full Monday-through-Sunday boundaries.
 	assert.deepEqual(defaultPlannerShoppingRange('2026-10-12', '2026-10-18', '2026-10-24'), {
-		startDate: '2026-10-24',
-		endDate: '2026-10-24'
+		startDate: '2026-10-12',
+		endDate: '2026-10-18'
 	});
 	assert.equal(isPastPlannerWeek('2026-10-18', '2026-10-24'), true);
 	assert.equal(isPastPlannerWeek('2026-10-25', '2026-10-24'), false);
@@ -10116,6 +10116,189 @@ test('+page.svelte wires planner share/calendar toolbar ARIA labels, disabled em
 		assert.match(downloads[1]!.content, /SUMMARY:Dinner: Lemon Herb Pasta\r\n/);
 		assert.match(downloads[1]!.content, /SUMMARY:Lunch: Miso Tofu Soup\r\n/);
 		assert.equal(downloads[1]!.content.includes('Unscheduled'), false);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('planner shopping canonicalizes Monday-Sunday spans to week:<monday>, supersedes consecutive-day overlapping scopes without multiplying deficits, and shares pantry stock across split custom ranges', () => {
+	// Pure preset canonicalization on Monday and skewed bounds
+	assert.deepEqual(defaultPlannerShoppingRange('2026-12-07', '2026-12-13', '2026-12-07'), {
+		startDate: '2026-12-07',
+		endDate: '2026-12-13'
+	});
+	assert.equal(workflowsMod.formatRangeScopeKey('2026-12-07', '2026-12-13'), 'week:2026-12-07');
+	assert.deepEqual(
+		resolvePlannerShoppingPreset('visibleWeek', '2026-12-09', '2026-12-11', '2026-12-08'),
+		{ startDate: '2026-12-07', endDate: '2026-12-13' }
+	);
+
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		api.page = 'planner';
+
+		const visibleMonday = api.dateKey(api.week[0]);
+		const visibleTuesday = api.dateKey(api.week[1]);
+		const visibleWednesday = api.dateKey(api.week[2]);
+		const visibleThursday = api.dateKey(api.week[3]);
+		const visibleFriday = api.dateKey(api.week[4]);
+		const visibleSunday = api.dateKey(api.week[6]);
+		const nextMonday = workflowsMod.addDaysToCalendarKey(visibleTuesday, 6);
+
+		const mondayNow = new Date(`${visibleMonday}T09:00:00`);
+		const tuesdayNow = new Date(`${visibleTuesday}T09:00:00`);
+		const wednesdayNow = new Date(`${visibleWednesday}T09:00:00`);
+
+		const garlicPasta = makeRecipe('r-garlic-pasta', 'Friday Garlic Pasta');
+		garlicPasta.image = '';
+		garlicPasta.servings = 2;
+		garlicPasta.ingredients = [{ name: 'garlic', quantity: 4, unit: 'clove' }];
+
+		const brothSoup = makeRecipe('r-broth-soup', 'Winter Broth Soup');
+		brothSoup.image = '';
+		brothSoup.servings = 2;
+		brothSoup.ingredients = [{ name: 'broth', quantity: 2, unit: 'cup' }];
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [garlicPasta, brothSoup],
+			pantry: [],
+			meals: [
+				{
+					id: 'm-fri-garlic',
+					date: visibleFriday,
+					slot: 'Dinner',
+					recipeId: garlicPasta.id,
+					servings: 2
+				}
+			],
+			shopping: [
+				{
+					id: 'recipe-standalone-garlic',
+					name: 'garlic',
+					quantity: 2,
+					unit: 'clove',
+					checked: false,
+					sourceKey: `recipe:${garlicPasta.id}`
+				},
+				{
+					id: 'manual-bread',
+					name: 'sourdough bread',
+					quantity: 1,
+					unit: 'loaf',
+					checked: false
+				}
+			]
+		};
+
+		// 1. Monday Shop this week canonicalizes to week:<monday>
+		api.shopPlannerDefault(mondayNow);
+		let mealPlanRows = api.kitchen.shopping.filter((item) =>
+			Boolean(workflowsMod.parseMealPlanScope(item.sourceKey))
+		);
+		assert.equal(mealPlanRows.length, 1);
+		assert.equal(mealPlanRows[0].sourceKey, `week:${visibleMonday}`);
+		assert.equal(mealPlanRows[0].quantity, 4);
+		assert.equal(api.shoppingSourceLabel(mealPlanRows[0].sourceKey), 'Meal plan');
+
+		// 2. Tuesday Shop this week (Tue..Sun) supersedes week:<monday> -> still ONE 4-clove Meal plan deficit
+		api.page = 'planner';
+		api.shopPlannerDefault(tuesdayNow);
+		mealPlanRows = api.kitchen.shopping.filter((item) =>
+			Boolean(workflowsMod.parseMealPlanScope(item.sourceKey))
+		);
+		assert.equal(mealPlanRows.length, 1);
+		assert.equal(mealPlanRows[0].sourceKey, `range:${visibleTuesday}..${visibleSunday}`);
+		assert.equal(mealPlanRows[0].quantity, 4);
+
+		// 3. Wednesday Shop this week + Next 7 days supersedes previous range -> still ONE 4-clove Meal plan deficit
+		api.page = 'planner';
+		api.shopPlannerDefault(wednesdayNow);
+		api.page = 'planner';
+		api.toggleShoppingRangePicker(tuesdayNow);
+		api.applyShoppingRangePreset('next7', tuesdayNow);
+		api.submitShoppingRange(undefined, tuesdayNow);
+		mealPlanRows = api.kitchen.shopping.filter((item) =>
+			Boolean(workflowsMod.parseMealPlanScope(item.sourceKey))
+		);
+		assert.equal(mealPlanRows.length, 1);
+		assert.equal(mealPlanRows[0].sourceKey, `range:${visibleTuesday}..${nextMonday}`);
+		assert.equal(mealPlanRows[0].quantity, 4);
+
+		// Standalone recipe:<id> and manual unscoped rows stayed untouched
+		assert.equal(
+			api.kitchen.shopping.find((item) => item.id === 'recipe-standalone-garlic')?.quantity,
+			2
+		);
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 'manual-bread')?.quantity, 1);
+
+		// 4. Visible week preset canonicalizes back to week:<monday> and supersedes Next 7 days
+		api.page = 'planner';
+		api.toggleShoppingRangePicker(tuesdayNow);
+		api.applyShoppingRangePreset('visibleWeek', tuesdayNow);
+		api.submitShoppingRange(undefined, tuesdayNow);
+		mealPlanRows = api.kitchen.shopping.filter((item) =>
+			Boolean(workflowsMod.parseMealPlanScope(item.sourceKey))
+		);
+		assert.equal(mealPlanRows.length, 1);
+		assert.equal(mealPlanRows[0].sourceKey, `week:${visibleMonday}`);
+		assert.equal(mealPlanRows[0].quantity, 4);
+
+		// 5. Split non-overlapping ranges (Mon..Wed and Thu..Sun) share 2 cups pantry broth once chronologically -> one 2-cup deficit
+		api.kitchen = {
+			...api.kitchen,
+			pantry: [{ id: 'p-broth', name: 'broth', quantity: 2, unit: 'cup', category: 'Pantry' }],
+			meals: [
+				{
+					id: 'm-tue-soup',
+					date: visibleTuesday,
+					slot: 'Dinner',
+					recipeId: brothSoup.id,
+					servings: 2
+				},
+				{
+					id: 'm-fri-soup',
+					date: visibleFriday,
+					slot: 'Dinner',
+					recipeId: brothSoup.id,
+					servings: 2
+				}
+			],
+			shopping: []
+		};
+		api.page = 'planner';
+		api.toggleShoppingRangePicker(mondayNow);
+		api.shoppingRangeStart = visibleMonday;
+		api.shoppingRangeEnd = visibleWednesday;
+		api.submitShoppingRange(undefined, mondayNow);
+		assert.equal(api.kitchen.shopping.length, 0);
+
+		api.page = 'planner';
+		api.toggleShoppingRangePicker(mondayNow);
+		api.shoppingRangeStart = visibleThursday;
+		api.shoppingRangeEnd = visibleSunday;
+		api.submitShoppingRange(undefined, mondayNow);
+		assert.deepEqual(
+			api.kitchen.shopping.map(({ name, quantity, unit, sourceKey }) => ({
+				name,
+				quantity,
+				unit,
+				sourceKey
+			})),
+			[
+				{
+					name: 'broth',
+					quantity: 2,
+					unit: 'cup',
+					sourceKey: `range:${visibleThursday}..${visibleSunday}`
+				}
+			]
+		);
+		assert.notEqual(
+			stateSchemaMod.validateKitchenState(JSON.parse(JSON.stringify(api.kitchen))),
+			null
+		);
 	} finally {
 		harness.dispose();
 	}

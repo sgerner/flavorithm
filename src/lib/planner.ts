@@ -453,18 +453,20 @@ export function mealMatchesSnapshot(
 }
 /**
  * Compute the default planner shopping window for a visible Monday-through-Sunday week:
- * starts at `todayKey` when viewing the current week (excluding uncompleted past meals),
- * clamps past weeks before `todayKey` to `todayKey`, and uses the full visible week
- * when viewing a future week.
+ * starts at `todayKey` when viewing the current week, or uses the full visible week
+ * when viewing a past or future week.
  */
 export function defaultPlannerShoppingRange(
 	visibleWeekStart: string,
 	visibleWeekEnd: string,
 	todayKey: string
 ): { startDate: string; endDate: string } {
-	const startDate = visibleWeekStart < todayKey ? todayKey : visibleWeekStart;
-	const endDate = visibleWeekEnd < todayKey ? todayKey : visibleWeekEnd;
-	return { startDate, endDate: endDate < startDate ? startDate : endDate };
+	const monday = weekStartForDate(visibleWeekStart) || visibleWeekStart;
+	const sunday = addDaysToCalendarKey(monday, 6) || visibleWeekEnd;
+	if (todayKey >= monday && todayKey <= sunday) {
+		return { startDate: todayKey, endDate: sunday };
+	}
+	return { startDate: monday, endDate: sunday };
 }
 
 /**
@@ -496,8 +498,11 @@ export function resolvePlannerShoppingPreset(
 			const nextSunday = addDaysToCalendarKey(nextMonday, 6) || nextMonday;
 			return { startDate: nextMonday, endDate: nextSunday };
 		}
-		case 'visibleWeek':
-			return { startDate: visibleWeekStart, endDate: visibleWeekEnd };
+		case 'visibleWeek': {
+			const monday = weekStartForDate(visibleWeekStart) || visibleWeekStart;
+			const sunday = addDaysToCalendarKey(monday, 6) || visibleWeekEnd;
+			return { startDate: monday, endDate: sunday };
+		}
 	}
 }
 

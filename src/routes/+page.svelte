@@ -202,6 +202,7 @@
 		matchRecipePantry,
 		MAX_MEALS,
 		MAX_SHOPPING_RANGE_DAYS,
+		mealPlanScopesIntersect,
 		movePurchasesToPantry,
 		msUntilNextLocalMidnight,
 		normalizePantryDraft,
@@ -225,6 +226,7 @@
 		schedulePlannedMeal,
 		setShoppingItemChecked,
 		shopForScope,
+		shopMealPlanScope,
 		shoppingDismissalLimitMessage,
 		snapshotShoppingItem,
 		sortPantryItems,
@@ -1274,7 +1276,10 @@
 		}
 	}
 	function replaceKitchen(nextKitchen: AppState) {
-		trackedScopes = activeMealPlanScopes(nextKitchen.shopping);
+		trackedScopes = activeMealPlanScopes(nextKitchen.shopping, {
+			meals: nextKitchen.meals,
+			now: currentCalendarNow()
+		});
 		kitchen = nextKitchen;
 		pruneEditingShoppingState();
 		reconcileRecipeSelection(nextKitchen.recipes);
@@ -3202,7 +3207,12 @@
 		const previousPantry = JSON.stringify(kitchen.pantry);
 		const customizedBefore = customizedMealPlanIds(kitchen.shopping);
 		kitchen = deleteMeal(kitchen, meal.id);
-		refreshActiveScopes(affectedMealPlanScopes(previousShopping, [removed.date]));
+		refreshActiveScopes(
+			affectedMealPlanScopes(previousShopping, [removed.date], {
+				meals: previousMeals,
+				now: currentCalendarNow()
+			})
+		);
 		pruneEditingShoppingState();
 		const retired = countRetiredIds(customizedBefore, kitchen.shopping);
 		const appliedMeals = JSON.stringify(kitchen.meals);
@@ -3223,7 +3233,10 @@
 			) {
 				kitchen.meals = previousMeals;
 				kitchen.shopping = previousShopping;
-				trackedScopes = activeMealPlanScopes(previousShopping);
+				trackedScopes = activeMealPlanScopes(previousShopping, {
+					meals: previousMeals,
+					now: currentCalendarNow()
+				});
 			} else {
 				const restored = restoreDeletedMeal(kitchen, removed);
 				if (restored === kitchen) {
@@ -3480,7 +3493,10 @@
 			getState: () => getSanitizedKitchen(),
 			setState: (state) => {
 				const sanitized = sanitizeKitchenState(state);
-				trackedScopes = activeMealPlanScopes(sanitized.shopping);
+				trackedScopes = activeMealPlanScopes(sanitized.shopping, {
+					meals: sanitized.meals,
+					now: currentCalendarNow()
+				});
 				const serialized = JSON.stringify(sanitized);
 				replaceKitchen(sanitized);
 				markKitchenClean();
@@ -3952,7 +3968,10 @@
 	function adoptKitchen(state: AppState, etag?: string | null) {
 		const sanitized = sanitizeKitchenState(state);
 		if (etag !== undefined) stateEtag = etag;
-		trackedScopes = activeMealPlanScopes(sanitized.shopping);
+		trackedScopes = activeMealPlanScopes(sanitized.shopping, {
+			meals: sanitized.meals,
+			now: currentCalendarNow()
+		});
 		if (user && kitchenSync) {
 			const snapshotUser = $state.snapshot(user);
 			kitchenSync.initialize(snapshotUser, sanitized, etag || stateEtag || '');
@@ -4312,7 +4331,10 @@
 					showStarter = false;
 					clearHouseholdViewState();
 					stateEtag = null;
-					trackedScopes = activeMealPlanScopes(initialKitchen.shopping);
+					trackedScopes = activeMealPlanScopes(initialKitchen.shopping, {
+						meals: initialKitchen.meals,
+						now: currentCalendarNow()
+					});
 					kitchen = initialKitchen;
 					markKitchenClean();
 					user = nextUser;
@@ -4332,7 +4354,10 @@
 				},
 				stageGuestKitchen: (cleanedGuest) => {
 					kitchenPersistence?.cancel();
-					trackedScopes = activeMealPlanScopes(cleanedGuest.shopping);
+					trackedScopes = activeMealPlanScopes(cleanedGuest.shopping, {
+						meals: cleanedGuest.meals,
+						now: currentCalendarNow()
+					});
 					kitchen = cleanedGuest;
 					markKitchenClean();
 					kitchenSync?.stage(cleanedGuest);
@@ -6637,10 +6662,28 @@
 		recipeToDeleteId = next.recipeToDeleteId;
 		openModal(next.modal);
 	}
-	function trackMealPlanScope(sourceKey: string) {
+	function trackMealPlanScope(sourceKey: string, replaceIntersecting = false) {
 		const parsed = parseMealPlanScope(sourceKey);
-		if (parsed && !trackedScopes.includes(parsed.sourceKey)) {
-			trackedScopes = [...trackedScopes, parsed.sourceKey];
+		if (!parsed) return;
+		const canonicalKey =
+			parsed.kind === 'range'
+				? formatRangeScopeKey(parsed.startDate, parsed.endDate)
+				: parsed.sourceKey;
+		const targetScope = parseMealPlanScope(canonicalKey) ?? parsed;
+		const filtered = replaceIntersecting
+			? trackedScopes.filter((existingKey) => {
+					const existingScope = parseMealPlanScope(existingKey);
+					return (
+						!existingScope ||
+						existingScope.sourceKey === targetScope.sourceKey ||
+						!mealPlanScopesIntersect(existingScope, targetScope)
+					);
+				})
+			: trackedScopes;
+		if (!filtered.includes(targetScope.sourceKey)) {
+			trackedScopes = [...filtered, targetScope.sourceKey];
+		} else if (filtered.length !== trackedScopes.length) {
+			trackedScopes = filtered;
 		}
 	}
 	function weekOffsetForDate(value: string, today = new Date()) {
@@ -6877,7 +6920,9 @@
 				.filter((item) => item.sourceKey === scopeKey && !item.checked && item.customized)
 				.map((item) => item.id)
 		);
-		const next = refreshMealPlanScope(kitchen, scopeKey);
+		const next = refreshMealPlanScope(kitchen, scopeKey, currentCalendarNow(), {
+			activeScopes: trackedScopes
+		});
 		if (next === kitchen) return 0;
 		trackMealPlanScope(scopeKey);
 		kitchen.shopping = next.shopping;
@@ -6885,14 +6930,20 @@
 		return countRetiredIds(customizedBefore, next.shopping);
 	}
 	function refreshActiveScopes(extraScopes: Iterable<string> = []): number {
+		const now = currentCalendarNow();
 		const scopes = new Set([
-			...activeMealPlanScopes(kitchen.shopping),
+			...activeMealPlanScopes(kitchen.shopping, { meals: kitchen.meals, now }),
 			...trackedScopes,
 			...extraScopes
 		]);
-		let retired = 0;
-		for (const scopeKey of scopes) retired += refreshSingleMealPlanScope(scopeKey);
-		return retired;
+		if (scopes.size === 0) return 0;
+		const customizedBefore = customizedMealPlanIds(kitchen.shopping);
+		const next = refreshMealPlanScopes(kitchen, scopes, now, { activeScopes: trackedScopes });
+		if (next === kitchen) return 0;
+		for (const scopeKey of scopes) trackMealPlanScope(scopeKey);
+		kitchen.shopping = next.shopping;
+		pruneEditingShoppingState();
+		return countRetiredIds(customizedBefore, next.shopping);
 	}
 	function validatePlannedCookTarget(
 		meals: Meal[],
@@ -7107,11 +7158,26 @@
 			return;
 		}
 		commitInlineEdits();
-		trackMealPlanScope(sourceKey);
-		setDismissedShopping(clearScopeDismissals(kitchen.dismissedShopping, sourceKey));
-		const additions = buildShoppingList(items, kitchen.pantry, meals, now);
-		const { shopping, uncheckedCount } = shopForScope(kitchen.shopping, additions, sourceKey);
-		kitchen.shopping = shopping;
+		let uncheckedCount: number;
+		const mealScope = parseMealPlanScope(sourceKey);
+		if (mealScope) {
+			trackMealPlanScope(sourceKey, true);
+			const shopped = shopMealPlanScope(kitchen, sourceKey, now, {
+				activeScopes: trackedScopes
+			});
+			setDismissedShopping(shopped.state.dismissedShopping);
+			kitchen.shopping = shopped.state.shopping;
+			if (shopped.supersededScopes.includes(shoppingSourceFilter)) {
+				shoppingSourceFilter = resolveShoppingSourceFilter(kitchen.shopping, shopped.sourceKey);
+			}
+			uncheckedCount = shopped.uncheckedCount;
+		} else {
+			setDismissedShopping(clearScopeDismissals(kitchen.dismissedShopping, sourceKey));
+			const additions = buildShoppingList(items, kitchen.pantry, meals, now);
+			const shopped = shopForScope(kitchen.shopping, additions, sourceKey);
+			kitchen.shopping = shopped.shopping;
+			uncheckedCount = shopped.uncheckedCount;
+		}
 		pruneEditingShoppingState();
 		if (page === 'planner') {
 			recordCalendarScroll();
@@ -7166,6 +7232,15 @@
 		syncShoppingRangeToVisibleWeek(now);
 		shoppingRangeOpen = true;
 	}
+	function hasUncheckedInIntersectingMealPlanScope(sourceKey: string): boolean {
+		const targetScope = parseMealPlanScope(sourceKey);
+		return kitchen.shopping.some((item) => {
+			if (item.checked) return false;
+			if (item.sourceKey === sourceKey) return true;
+			const itemScope = parseMealPlanScope(item.sourceKey);
+			return Boolean(targetScope && itemScope && mealPlanScopesIntersect(itemScope, targetScope));
+		});
+	}
 	function shopPlannerDefault(now: Date = new Date()) {
 		const todayKey = dateKey(now);
 		if (isPastPlannerWeek(visibleWeekEnd, todayKey)) {
@@ -7181,9 +7256,7 @@
 		const meals = kitchen.meals.filter(
 			(m) => !m.completedAt && m.date >= startDate && m.date <= endDate
 		);
-		const hasExistingUnchecked = kitchen.shopping.some(
-			(item) => item.sourceKey === sourceKey && !item.checked
-		);
+		const hasExistingUnchecked = hasUncheckedInIntersectingMealPlanScope(sourceKey);
 		if (!meals.length && !hasExistingUnchecked) {
 			const hasSkippedEarlierMeals =
 				startDate > visibleWeekStart &&
@@ -7227,9 +7300,7 @@
 		const meals = kitchen.meals.filter(
 			(m) => !m.completedAt && m.date >= validated.startDate && m.date <= validated.endDate
 		);
-		const hasExistingUnchecked = kitchen.shopping.some(
-			(item) => item.sourceKey === validated.sourceKey && !item.checked
-		);
+		const hasExistingUnchecked = hasUncheckedInIntersectingMealPlanScope(validated.sourceKey);
 		if (!meals.length && !hasExistingUnchecked) {
 			notify('Plan a meal in this date range first to build a shopping list.');
 			return;
@@ -7405,7 +7476,12 @@
 		}
 		formSubmitted = false;
 		kitchen = result.state;
-		refreshActiveScopes(affectedMealPlanScopes(previousShopping, [previousMeal.date, updatedDate]));
+		refreshActiveScopes(
+			affectedMealPlanScopes(previousShopping, [previousMeal.date, updatedDate], {
+				meals: [...previousMeals, ...kitchen.meals],
+				now: currentCalendarNow()
+			})
+		);
 		const savedMeal = kitchen.meals.find((item) => item.id === previousMeal.id);
 		const appliedSnapshot: Meal | null = savedMeal ? { ...$state.snapshot(savedMeal) } : null;
 		const appliedMeals = JSON.stringify(kitchen.meals);
@@ -7426,7 +7502,10 @@
 				) {
 					kitchen.meals = previousMeals;
 					kitchen.shopping = previousShopping;
-					trackedScopes = activeMealPlanScopes(previousShopping);
+					trackedScopes = activeMealPlanScopes(previousShopping, {
+						meals: previousMeals,
+						now: currentCalendarNow()
+					});
 				} else {
 					kitchen = restored;
 					refreshActiveScopes();
@@ -7575,7 +7654,12 @@
 				deductPantry,
 				leftoverServings: Math.round(leftoverServings as number)
 			});
-			refreshActiveScopes(affectedMealPlanScopes(previousShopping, [mealToComplete.date]));
+			refreshActiveScopes(
+				affectedMealPlanScopes(previousShopping, [mealToComplete.date], {
+					meals: nextKitchen.meals,
+					now: currentCalendarNow()
+				})
+			);
 		} else {
 			formSubmitted = false;
 			try {
@@ -7615,7 +7699,10 @@
 						const restored = undoCookCompletion(kitchen, cookUndoSnapshot);
 						if (restored) {
 							kitchen = restored;
-							trackedScopes = activeMealPlanScopes(restored.shopping);
+							trackedScopes = activeMealPlanScopes(restored.shopping, {
+								meals: restored.meals,
+								now: currentCalendarNow()
+							});
 							pruneEditingShoppingState();
 						} else {
 							notify(KITCHEN_CHANGED_MESSAGE);
