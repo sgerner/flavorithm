@@ -5700,7 +5700,24 @@ test('resolveChatGPTModelCatalog caches raw account models by transport and hash
 	assert.equal(siwcModelsCalls, 2);
 	assert.equal(warmAfterRefresh.providers[0]?.models[0]?.name, 'SIWC v2');
 
-	// 6. evictChatGPTModelCatalog and resetPublicModelCatalogCache clear cached account entries immediately.
+	// 6. Distinct accessToken with identical (userId, accountId, transport) derives a distinct salted HKDF cache key.
+	modelVersion = 'v3';
+	const rotatedTokenCatalog = await resolveChatGPTModelCatalog(
+		'secret-token-2',
+		baseFetch,
+		loadPublic,
+		undefined,
+		undefined,
+		{
+			userId: 'user-1',
+			accountId: 'acct-1',
+			codex: false
+		}
+	);
+	assert.equal(siwcModelsCalls, 3);
+	assert.equal(rotatedTokenCatalog.providers[0]?.models[0]?.name, 'SIWC v3');
+
+	// 7. evictChatGPTModelCatalog and resetPublicModelCatalogCache clear cached account entries immediately.
 	evictChatGPTModelCatalog('user-1', 'acct-1');
 	await resolveChatGPTModelCatalog(
 		'secret-token-1',
@@ -5722,7 +5739,7 @@ test('resolveChatGPTModelCatalog caches raw account models by transport and hash
 		accountId: 'acct-1',
 		codex: false
 	});
-	assert.equal(siwcModelsCalls, 3);
+	assert.equal(siwcModelsCalls, 4);
 });
 
 test('runAIRequest with ChatGPT reasoning overrides validates basics before catalog calls, coalesces 5 concurrent cold lookups, and isolates caller aborts', async () => {

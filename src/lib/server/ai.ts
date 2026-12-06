@@ -7,7 +7,7 @@ import {
 	unwrapCatalogFetcher,
 	type WrappedCatalogTransport
 } from './chatgpt-inference.ts';
-import { createHash } from 'node:crypto';
+import { hkdfSync, randomBytes } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 
 export { evictChatGPTModelCatalog };
@@ -1133,6 +1133,7 @@ type ChatGPTCatalogCacheEntry = {
 
 const CHATGPT_MODEL_CATALOG_TTL_MS = 15 * 60 * 1000;
 const CHATGPT_MODEL_CATALOG_MAX_ENTRIES = 256;
+let chatgptCatalogKeySalt = randomBytes(32);
 let chatgptCatalogCache = new WeakMap<Fetcher, Map<string, ChatGPTCatalogCacheEntry>>();
 const activeChatGPTCatalogMaps = new Set<WeakRef<Map<string, ChatGPTCatalogCacheEntry>>>();
 
@@ -1143,6 +1144,7 @@ function clearChatGPTCatalogEntries(userId?: string, accountId?: string): void {
 		}
 		activeChatGPTCatalogMaps.clear();
 		chatgptCatalogCache = new WeakMap();
+		chatgptCatalogKeySalt = randomBytes(32);
 		return;
 	}
 	for (const ref of activeChatGPTCatalogMaps) {
@@ -1223,10 +1225,16 @@ function buildChatGPTCatalogCacheKey(
 	transportId: string,
 	accessToken: string
 ): string {
-	const credentialFingerprint = createHash('sha256')
-		.update(`${transportId}\0${accessToken}`)
-		.digest('hex');
-	return JSON.stringify([userId ?? '', accountId ?? '', transportId, credentialFingerprint]);
+	const credentialTag = Buffer.from(
+		hkdfSync(
+			'sha256',
+			accessToken,
+			chatgptCatalogKeySalt,
+			`flavorithm:chatgpt-catalog\0${transportId}`,
+			32
+		)
+	).toString('hex');
+	return JSON.stringify([userId ?? '', accountId ?? '', transportId, credentialTag]);
 }
 
 function pruneChatGPTCatalogMap(map: Map<string, ChatGPTCatalogCacheEntry>, now: number): void {
@@ -1444,9 +1452,9 @@ async function validateProviderAndReasoning(
 		onBeforeCatalogFetch?.();
 		const baseCatalogFetcher = unwrapBaseFetcher(connection?.catalogFetcher ?? requestFetcher);
 		const catalog = await awaitWithRequestSignal(
-			provider === 'chatgpt'
+			provider === 'chatgpt' && connection?.accessToken
 				? resolveChatGPTModelCatalog(
-						selectedApiKey,
+						connection.accessToken,
 						requestFetcher,
 						() =>
 							getPublicModelCatalog(baseCatalogFetcher, requestSignal).catch((error) =>
@@ -1457,9 +1465,9 @@ async function validateProviderAndReasoning(
 						selectedModel,
 						requestSignal,
 						{
-							userId: connection?.userId,
-							accountId: connection?.accountId,
-							codex: connection?.codex
+							userId: connection.userId,
+							accountId: connection.accountId,
+							codex: connection.codex
 						}
 					)
 				: getPublicModelCatalog(baseCatalogFetcher, requestSignal),
