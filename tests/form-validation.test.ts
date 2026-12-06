@@ -55,6 +55,13 @@ import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import {
+	assertUniqueIds,
+	buildIdMap,
+	collectText,
+	parseHtml,
+	queryAll
+} from './helpers/html-aria.ts';
 
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
@@ -463,215 +470,46 @@ type ParsedTag = {
 	attrs: Record<string, string>;
 };
 
-type HtmlToken =
-	| { kind: 'open'; tag: string; attrs: Record<string, string>; selfClosing: boolean }
-	| { kind: 'close'; tag: string }
-	| { kind: 'text'; text: string };
-
-const VOID_HTML_TAGS = new Set(['input', 'img', 'br', 'hr', 'meta', 'link', 'source']);
-
-function isAsciiAlpha(ch: string | undefined): boolean {
-	if (!ch) return false;
-	const code = ch.charCodeAt(0);
-	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
-}
-
-function isTagNameChar(ch: string | undefined): boolean {
-	if (!ch) return false;
-	if (isAsciiAlpha(ch)) return true;
-	const code = ch.charCodeAt(0);
-	return (code >= 48 && code <= 57) || ch === '-';
-}
-
-function isWhitespaceChar(ch: string | undefined): boolean {
-	return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
-}
-
-function tokenizeHtml(html: string): HtmlToken[] {
-	const tokens: HtmlToken[] = [];
-	let i = 0;
-	while (i < html.length) {
-		if (html.startsWith('<!--', i)) {
-			const endComment = html.indexOf('-->', i + 4);
-			i = endComment === -1 ? html.length : endComment + 3;
-			continue;
-		}
-		if (html[i] === '<') {
-			if (html[i + 1] === '/' && isAsciiAlpha(html[i + 2])) {
-				const closeGt = html.indexOf('>', i + 2);
-				if (closeGt === -1) break;
-				const closeName = html
-					.slice(i + 2, closeGt)
-					.trim()
-					.toLowerCase();
-				tokens.push({ kind: 'close', tag: closeName });
-				i = closeGt + 1;
-				continue;
-			}
-			if (isAsciiAlpha(html[i + 1])) {
-				let cursor = i + 1;
-				while (cursor < html.length && isTagNameChar(html[cursor])) cursor += 1;
-				const tag = html.slice(i + 1, cursor).toLowerCase();
-				const attrs: Record<string, string> = {};
-				let selfClosing = false;
-				while (cursor < html.length) {
-					while (cursor < html.length && isWhitespaceChar(html[cursor])) cursor += 1;
-					if (cursor >= html.length) break;
-					if (html[cursor] === '>') {
-						cursor += 1;
-						break;
-					}
-					if (html[cursor] === '/' && html[cursor + 1] === '>') {
-						selfClosing = true;
-						cursor += 2;
-						break;
-					}
-					const nameStart = cursor;
-					while (
-						cursor < html.length &&
-						!isWhitespaceChar(html[cursor]) &&
-						html[cursor] !== '=' &&
-						html[cursor] !== '>' &&
-						html[cursor] !== '/'
-					) {
-						cursor += 1;
-					}
-					if (cursor === nameStart) {
-						cursor += 1;
-						continue;
-					}
-					const attrName = html.slice(nameStart, cursor).toLowerCase();
-					while (cursor < html.length && isWhitespaceChar(html[cursor])) cursor += 1;
-					let attrValue = '';
-					if (html[cursor] === '=') {
-						cursor += 1;
-						while (cursor < html.length && isWhitespaceChar(html[cursor])) cursor += 1;
-						const quote = html[cursor];
-						if (quote === '"' || quote === "'") {
-							cursor += 1;
-							const valStart = cursor;
-							const closeQuote = html.indexOf(quote, cursor);
-							if (closeQuote === -1) {
-								attrValue = html.slice(valStart);
-								cursor = html.length;
-							} else {
-								attrValue = html.slice(valStart, closeQuote);
-								cursor = closeQuote + 1;
-							}
-						} else {
-							const valStart = cursor;
-							while (
-								cursor < html.length &&
-								!isWhitespaceChar(html[cursor]) &&
-								html[cursor] !== '>'
-							) {
-								cursor += 1;
-							}
-							attrValue = html.slice(valStart, cursor);
-						}
-					}
-					attrs[attrName] = attrValue;
-				}
-				tokens.push({ kind: 'open', tag, attrs, selfClosing });
-				i = cursor;
-				continue;
-			}
-			tokens.push({ kind: 'text', text: '<' });
-			i += 1;
-			continue;
-		}
-		const nextLt = html.indexOf('<', i);
-		const end = nextLt === -1 ? html.length : nextLt;
-		tokens.push({ kind: 'text', text: html.slice(i, end) });
-		i = end;
-	}
-	return tokens;
-}
-
-function parseOpeningTags(html: string): ParsedTag[] {
-	const tags: ParsedTag[] = [];
-	for (const token of tokenizeHtml(html)) {
-		if (token.kind === 'open') {
-			tags.push({ tag: token.tag, attrs: token.attrs });
-		}
-	}
-	return tags;
-}
-
-function findElementTextById(html: string, targetId: string): string | null {
-	const tokens = tokenizeHtml(html);
-	const startIdx = tokens.findIndex(
-		(token) => token.kind === 'open' && token.attrs.id === targetId
-	);
-	if (startIdx === -1) return null;
-	const openToken = tokens[startIdx];
-	if (openToken.kind !== 'open') return null;
-	if (openToken.selfClosing || VOID_HTML_TAGS.has(openToken.tag)) return '';
-
-	let depth = 1;
-	const chunks: string[] = [];
-	for (let idx = startIdx + 1; idx < tokens.length; idx += 1) {
-		const token = tokens[idx];
-		if (token.kind === 'open') {
-			if (!token.selfClosing && !VOID_HTML_TAGS.has(token.tag) && token.tag === openToken.tag) {
-				depth += 1;
-			}
-		} else if (token.kind === 'close') {
-			if (token.tag === openToken.tag) {
-				depth -= 1;
-				if (depth === 0) {
-					return chunks.join(' ').replace(/\s+/g, ' ').trim();
-				}
-			}
-		} else {
-			chunks.push(token.text);
-		}
-	}
-	return null;
-}
-
 function getTagById(tags: ParsedTag[], id: string): ParsedTag | undefined {
 	return tags.find((entry) => entry.attrs.id === id);
 }
 
 function assertValidRenderedAccessibility(html: string, contextLabel: string): ParsedTag[] {
-	const tags = parseOpeningTags(html);
-	const ids = new Set<string>();
-	for (const entry of tags) {
-		if ('id' in entry.attrs) {
-			assert.notEqual(entry.attrs.id.trim(), '', `${contextLabel}: encountered empty id attribute`);
-			assert.equal(
-				ids.has(entry.attrs.id),
-				false,
-				`${contextLabel}: duplicate id="${entry.attrs.id}" in rendered HTML`
-			);
-			ids.add(entry.attrs.id);
-		}
-	}
+	const doc = parseHtml(html);
+	const idMap = assertUniqueIds(doc, contextLabel);
+	const elements = queryAll(doc, () => true);
+	const tags: ParsedTag[] = elements.map((el) => ({
+		tag: el.tag,
+		attrs: Object.fromEntries(el.attrs)
+	}));
 
 	const controlTags = new Set(['input', 'select', 'textarea']);
-	for (const entry of tags) {
-		if (entry.tag === 'label' && entry.attrs.for) {
-			const target = getTagById(tags, entry.attrs.for);
-			assert.ok(
-				target && controlTags.has(target.tag),
-				`${contextLabel}: <label for="${entry.attrs.for}"> did not resolve to a rendered form control`
-			);
+	for (const el of elements) {
+		if (el.tag === 'label') {
+			const forId = el.attrs.get('for');
+			if (forId) {
+				const target = idMap.get(forId);
+				assert.ok(
+					target && controlTags.has(target.tag),
+					`${contextLabel}: <label for="${forId}"> did not resolve to a rendered form control`
+				);
+			}
 		}
-		if ('aria-describedby' in entry.attrs) {
-			const tokens = entry.attrs['aria-describedby'].trim().split(/\s+/).filter(Boolean);
+		if (el.attrs.has('aria-describedby')) {
+			const tokens = el.attrs.get('aria-describedby')!.trim().split(/\s+/).filter(Boolean);
 			assert.ok(
 				tokens.length > 0,
-				`${contextLabel}: empty aria-describedby on <${entry.tag} id="${entry.attrs.id ?? ''}">`
+				`${contextLabel}: empty aria-describedby on <${el.tag} id="${el.attrs.get('id') ?? ''}">`
 			);
 			for (const token of tokens) {
+				const target = idMap.get(token);
 				assert.ok(
-					ids.has(token),
-					`${contextLabel}: aria-describedby token "${token}" on <${entry.tag} id="${entry.attrs.id ?? ''}"> did not resolve to any rendered id`
+					target,
+					`${contextLabel}: aria-describedby token "${token}" on <${el.tag} id="${el.attrs.get('id') ?? ''}"> did not resolve to any rendered id`
 				);
-				const text = findElementTextById(html, token);
+				const text = collectText(target).replace(/\s+/g, ' ').trim();
 				assert.ok(
-					text !== null && text.length > 0,
+					text.length > 0,
 					`${contextLabel}: aria-describedby target #${token} had empty text`
 				);
 			}
@@ -1954,10 +1792,9 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		getTagById(stalePlanTags, 'cook-todays-plan')?.attrs['aria-describedby'],
 		'cook-todays-plan-help cook-todays-plan-error'
 	);
-	assert.match(
-		findElementTextById(stalePlanCookHtml, 'cook-todays-plan-error') ?? '',
-		/already marked cooked/i
-	);
+	const stalePlanError = buildIdMap(parseHtml(stalePlanCookHtml)).get('cook-todays-plan-error');
+	assert.ok(stalePlanError);
+	assert.match(collectText(stalePlanError).replace(/\s+/g, ' ').trim(), /already marked cooked/i);
 
 	const householdHtml = renderPageModal((api) => {
 		api.modal = 'household';
@@ -2008,8 +1845,10 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		'search-query-help search-guest-help'
 	);
 	assert.doesNotMatch(guestEnabledSearchHtml, /BRAVE_SEARCH_API_KEY/);
+	const guestSearchHelp = buildIdMap(parseHtml(guestEnabledSearchHtml)).get('search-guest-help');
+	assert.ok(guestSearchHelp);
 	assert.match(
-		findElementTextById(guestEnabledSearchHtml, 'search-guest-help') ?? '',
+		collectText(guestSearchHelp).replace(/\s+/g, ' ').trim(),
 		/Sign in or create an account to search recipes online/
 	);
 
@@ -2333,8 +2172,10 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 			'auth-password-help auth-form-error'
 		);
 		assert.equal(getTagById(serverErrorTags, 'auth-form-error')?.attrs.role, 'alert');
+		const serverAuthError = buildIdMap(parseHtml(serverLoginErrorHtml)).get('auth-form-error');
+		assert.ok(serverAuthError);
 		assert.equal(
-			findElementTextById(serverLoginErrorHtml, 'auth-form-error'),
+			collectText(serverAuthError).replace(/\s+/g, ' ').trim(),
 			'Invalid email or password.'
 		);
 
@@ -2868,8 +2709,10 @@ test('RecipeEditor, RecipeImport, and RecipeDetail validate Source and Source UR
 		}
 	}).body;
 	assertValidRenderedAccessibility(captureErrorHtml, 'RecipeImport blocked link help');
+	const importLinkHelp = buildIdMap(parseHtml(captureErrorHtml)).get('import-link-help');
+	assert.ok(importLinkHelp);
 	assert.match(
-		findElementTextById(captureErrorHtml, 'import-link-help') ?? '',
+		collectText(importLinkHelp).replace(/\s+/g, ' ').trim(),
 		/keep its HTTPS link in Recipe link.*paste the recipe text or attach a screenshot/i
 	);
 

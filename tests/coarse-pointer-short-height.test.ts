@@ -311,7 +311,7 @@ test('short-height landscape collapses sidebar, hides inspiration banner, stacks
 
 	assert.equal(
 		shortDialog.get('scroll-padding-bottom'),
-		'calc(5.5rem + env(safe-area-inset-bottom))'
+		'calc(5.5rem + env(safe-area-inset-bottom) + var(--toast-clearance, 0px))'
 	);
 	assert.ok(shortDialog.get('padding')?.startsWith('24px 16px'));
 	assert.equal(shortFooter.get('bottom'), '-20px');
