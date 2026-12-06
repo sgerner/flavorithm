@@ -12,6 +12,7 @@ import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
+import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
@@ -388,6 +389,590 @@ test('validateRecipeDraftFields reports per-field errors including nutrition and
 	assert.match(sourceResult.source, /HTTPS source link/);
 });
 
+test('meal, leftover, pantry, invite, and auth validators enforce exact bounds', () => {
+	assert.equal(validateMealDate('2026-11-22'), '');
+	assert.equal(validateMealDate('2026-11-28', '2026-11-28'), '');
+	assert.equal(validateMealDate('2026-12-01', '2026-11-28'), '');
+	assert.match(validateMealDate('2026-11-10', '2026-11-28'), /today or a later date/i);
+	assert.match(validateMealDate(''), /Choose a date/);
+	assert.match(validateMealDate('not-a-date'), /Choose a date/);
+
+	assert.equal(validatePlannedServings(1), '');
+	assert.equal(validatePlannedServings(24), '');
+	assert.equal(validatePlannedServings(10_000), '');
+	assert.match(validatePlannedServings(0), /1 to 10,000/);
+	assert.match(validatePlannedServings(10_001), /1 to 10,000/);
+	assert.match(validatePlannedServings(2.5), /1 to 10,000/);
+	assert.match(validatePlannedServings(null), /1 to 10,000/);
+
+	assert.equal(validateLeftoverServings(0, 4), '');
+	assert.equal(validateLeftoverServings(4, 4), '');
+	assert.match(validateLeftoverServings(-1, 4), /0 to 4/);
+	assert.match(validateLeftoverServings(5, 4), /0 to 4/);
+	assert.match(validateLeftoverServings(1.5, 4), /0 to 4/);
+
+	assert.equal(validateRecipeLink(''), '');
+	assert.equal(validateRecipeLink('https://example.com/recipe'), '');
+	assert.match(validateRecipeLink('http://example.com/recipe'), /public https/i);
+	assert.equal(
+		validateRecipeLink('Crispy Smashed Potatoes https://recipes.example.com/smashed-potatoes'),
+		''
+	);
+	assert.equal(validateRecipeLink('[Lemon Pasta](https://recipes.example.com/lemon-pasta)'), '');
+	assert.match(validateRecipeLink('ftp://invalid.example/recipe'), /public https:\/\//i);
+	assert.match(validateRecipeLink('javascript:alert(1)'), /public https:\/\//i);
+	assert.match(validateRecipeLink('not-a-link'), /public https:\/\//i);
+	assert.match(
+		validateRecipeLink('https://example.com/one https://example.com/two'),
+		/single public https:\/\/ recipe link/i
+	);
+	assert.match(
+		validateRecipeLink(`https://example.com/${'a'.repeat(2_040)}`),
+		/under 2,048 characters/
+	);
+
+	assert.equal(validateRegistrationName('Ada Lovelace'), '');
+	assert.match(validateRegistrationName('A'), /2 to 80/);
+
+	// Strict email check applies to register and recover, while login only requires non-empty input.
+	assert.equal(validateEmail('cook@example.com'), '');
+	assert.equal(validateEmail('cook@example.com', 'register'), '');
+	assert.equal(validateEmail('cook@example.com', 'recover'), '');
+	assert.match(validateEmail('invalid-email'), /valid email/);
+	assert.match(validateEmail('chef@localhost', 'register'), /valid email/);
+	assert.match(validateEmail('chef@localhost', 'recover'), /valid email/);
+	assert.equal(validateEmail('chef@localhost', 'login'), '');
+	assert.equal(validateEmail('legacy_account@internal', 'login'), '');
+	assert.match(validateEmail('   ', 'login'), /Enter your email address/);
+
+	assert.equal(validatePassword('tencharpwd', 'register'), '');
+	assert.equal(validatePassword('tencharpwd', 'reset'), '');
+	assert.match(validatePassword('short1234', 'register'), /10 and 128/);
+	assert.match(validatePassword('short1234', 'reset'), /10 and 128/);
+	assert.equal(validatePassword('short', 'login'), '');
+	assert.match(validatePassword('', 'login'), /Enter your password/);
+	assert.match(validatePassword('', 'delete'), /confirm account deletion/);
+
+	assert.equal(validatePantryInput('2 eggs, spinach'), '');
+	assert.equal(validatePantryInput('1 1/2 cups milk [Dairy, Eggs]'), '');
+	assert.equal(validatePantryInput('1,000 ml milk'), '');
+	assert.equal(validatePantryInput('1,500 g flour, sifted [Baking]'), '');
+	assert.equal(validatePantryInput('0 g flour, [Produce], 2 eggs []'), '');
+	assert.match(validatePantryInput(' , \n ; '), /at least one ingredient/);
+	assert.match(validatePantryInput(`${' '.repeat(20_000)}2 eggs`), /at least one ingredient/);
+	assert.match(validatePantryInput('0 g flour'), /quantity above zero/);
+	assert.match(validatePantryInput('0,000 ml milk'), /quantity above zero/);
+	assert.match(validatePantryInput('0-2 eggs'), /quantity above zero/);
+	assert.match(validatePantryInput('0 g flour, finely chopped'), /quantity above zero/);
+	assert.match(validatePantryInput('[Produce], [], 1/0 cup milk'), /quantity above zero/);
+	assert.match(validatePantryInput('[,]'), /quantity above zero/);
+
+	// Worst-case 20,000-char bracketed delimiter inputs stay linear (< 50 ms)
+	const bracketedBulk = '2 cups rolled oats [Pantry, Grains]\n'.repeat(600).slice(0, 20_000);
+	const delimiterBeforeClose = `${','.repeat(19_999)}]`;
+	const bracketOnlyDelimiters = `[Produce${','.repeat(19_990)}]`;
+	const invalidThenBracketOnly = `0 g flour, [Dairy${';'.repeat(19_975)}]`;
+	const perfStart = performance.now();
+	assert.equal(validatePantryInput(bracketedBulk), '');
+	assert.equal(validatePantryInput(delimiterBeforeClose), '');
+	assert.match(validatePantryInput(bracketOnlyDelimiters), /quantity above zero/);
+	assert.match(validatePantryInput(invalidThenBracketOnly), /quantity above zero/);
+	const perfElapsedMs = performance.now() - perfStart;
+	assert.ok(
+		perfElapsedMs < 50,
+		`expected 20k-char bracketed pantry validations under 50ms, got ${perfElapsedMs.toFixed(2)}ms`
+	);
+
+	assert.equal(validateInviteCode('INV-123'), '');
+	assert.match(validateInviteCode('   '), /invitation code/);
+});
+
+test('validateRecipeDraftFields, RecipeEditor, and RecipeImport validate prepTime, cookTime, and total >= prep + cook', () => {
+	const base = structuredClone(createInitialState().recipes[0]);
+
+	// Cleared null/undefined optional sub-times pass cleanly.
+	const cleared = validateRecipeDraftFields({
+		...structuredClone(base),
+		prepTime: null as unknown as number,
+		cookTime: undefined
+	});
+	assert.equal(cleared.hasErrors, false);
+
+	// Out-of-range or fractional prepTime and cookTime report field errors.
+	const badSubTimes = validateRecipeDraftFields({
+		...structuredClone(base),
+		prepTime: -5,
+		cookTime: 12.5,
+		time: 40
+	});
+	assert.equal(badSubTimes.hasErrors, true);
+	assert.match(badSubTimes.prepTime, /prep time between 0 and 100,000/);
+	assert.match(badSubTimes.cookTime, /cook time between 0 and 100,000/);
+	assert.equal(badSubTimes.time, '');
+
+	// Rejects total time smaller than prepTime + cookTime.
+	const mismatch = validateRecipeDraftFields({
+		...structuredClone(base),
+		prepTime: 20,
+		cookTime: 15,
+		time: 25
+	});
+	assert.equal(mismatch.hasErrors, true);
+	assert.equal(mismatch.prepTime, '');
+	assert.equal(mismatch.cookTime, '');
+	assert.match(mismatch.time, /at least 35 minutes/);
+
+	// Rejects prepTime + cookTime > 100,000 on prep/cook fields instead of asking for > 100,000 total time.
+	const combinedOverflow = validateRecipeDraftFields({
+		...structuredClone(base),
+		prepTime: 60_000,
+		cookTime: 50_000,
+		time: 100_000
+	});
+	assert.equal(combinedOverflow.hasErrors, true);
+	assert.match(combinedOverflow.prepTime, /under 100,000 minutes/);
+	assert.match(combinedOverflow.cookTime, /under 100,000 minutes/);
+	assert.equal(combinedOverflow.time, '');
+
+	// Rendered RecipeEditor and RecipeImport expose accessible prep/cook/total error states.
+	const hookedEditor = injectScriptHook(
+		readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8'),
+		`(globalThis as any).__onEditorPrepInit?.({ markSubmitted() { submitted = true; } });`
+	);
+	const editorCompiled = compileServerModule(
+		'src/lib/components/RecipeEditor.svelte',
+		hookedEditor,
+		{ './FormField.svelte': formFieldMod, ...dialogPrimitivesMap }
+	);
+	editorCompiled.sandbox.__onEditorPrepInit = (api: { markSubmitted: () => void }) =>
+		api.markSubmitted();
+	const invalidRecipe = { ...structuredClone(base), prepTime: 20, cookTime: 20, time: 30 };
+	const editorHtml = render(editorCompiled.exports.default, {
+		props: {
+			recipe: invalidRecipe,
+			mode: 'edit',
+			canUploadCover: false,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	const editorTags = assertValidRenderedAccessibility(editorHtml, 'RecipeEditor prep+cook > time');
+	assert.equal(getTagById(editorTags, 'editor-prep-time')?.attrs['aria-invalid'], 'false');
+	assert.equal(getTagById(editorTags, 'editor-cook-time')?.attrs['aria-invalid'], 'false');
+	assert.equal(getTagById(editorTags, 'editor-time')?.attrs['aria-invalid'], 'true');
+
+	const hookedImport = injectScriptHook(
+		readFileSync('src/lib/components/RecipeImport.svelte', 'utf8'),
+		`(globalThis as any).__onImportPrepInit?.({ markSubmitted() { draftSubmitted = true; } });`
+	);
+	const importCompiled = compileServerModule(
+		'src/lib/components/RecipeImport.svelte',
+		hookedImport,
+		{ './FormField.svelte': formFieldMod }
+	);
+	importCompiled.sandbox.__onImportPrepInit = (api: { markSubmitted: () => void }) =>
+		api.markSubmitted();
+	const importHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				draft: { ...structuredClone(base), prepTime: -1, cookTime: 25, time: 20 },
+				reviewingDraft: true
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const importTags = assertValidRenderedAccessibility(importHtml, 'RecipeImport prepTime invalid');
+	assert.equal(getTagById(importTags, 'import-prep-time')?.attrs['aria-invalid'], 'true');
+	assert.equal(getTagById(importTags, 'import-cook-time')?.attrs['aria-invalid'], 'false');
+});
+
+test('RecipeEditor and RecipeImport validate note/section caps, wire aria-describedby, track dirty edits, and persist normalized optional fields', async () => {
+	const base = structuredClone(createInitialState().recipes[0]);
+	base.ingredients[0] = {
+		...base.ingredients[0],
+		note: 'n'.repeat(201),
+		section: 's'.repeat(101)
+	};
+	base.stepSections = ['h'.repeat(101)];
+
+	const overLimit = validateRecipeDraftFields(base, {
+		tagsText: base.tags.join(', '),
+		checkImage: true,
+		coverPathPattern: COVER_PATH
+	});
+	assert.equal(overLimit.hasErrors, true);
+	assert.match(overLimit.ingredients[0].note ?? '', /200 characters/i);
+	assert.match(overLimit.ingredients[0].section ?? '', /100 characters/i);
+	assert.match(overLimit.stepSections[0] ?? '', /100 characters/i);
+
+	const rawEditor = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
+	const hookedEditorSsr = injectScriptHook(
+		rawEditor,
+		`(globalThis as any).__onEditorNoteTest?.({ markSubmitted() { submitted = true; } });`
+	);
+	const editorSsr = compileServerModule('src/lib/components/RecipeEditor.svelte', hookedEditorSsr, {
+		...dialogPrimitivesMap,
+		'./FormField.svelte': formFieldMod
+	});
+	editorSsr.sandbox.__onEditorNoteTest = (api: { markSubmitted: () => void }) =>
+		api.markSubmitted();
+	const editorInvalidHtml = render(editorSsr.exports.default, {
+		props: {
+			recipe: base,
+			mode: 'edit',
+			canUploadCover: true,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	const editorInvalidTags = assertValidRenderedAccessibility(
+		editorInvalidHtml,
+		'RecipeEditor note/section caps'
+	);
+	assert.equal(
+		getTagById(editorInvalidTags, 'editor-ingredient-0-note')?.attrs['aria-invalid'],
+		'true'
+	);
+	assert.equal(
+		getTagById(editorInvalidTags, 'editor-ingredient-0-note')?.attrs['aria-describedby'],
+		'editor-ingredient-0-note-error'
+	);
+	assert.equal(
+		getTagById(editorInvalidTags, 'editor-ingredient-0-section')?.attrs['aria-describedby'],
+		'editor-ingredient-0-section-error'
+	);
+	assert.equal(
+		getTagById(editorInvalidTags, 'editor-step-0-section')?.attrs['aria-describedby'],
+		'editor-step-0-section-error'
+	);
+
+	const rawImport = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const hookedImportSsr = injectScriptHook(
+		rawImport,
+		`(globalThis as any).__onImportNoteTest?.({ markSubmitted() { draftSubmitted = true; } });`
+	);
+	const importSsr = compileServerModule('src/lib/components/RecipeImport.svelte', hookedImportSsr, {
+		'./FormField.svelte': formFieldMod
+	});
+	importSsr.sandbox.__onImportNoteTest = (api: { markSubmitted: () => void }) =>
+		api.markSubmitted();
+	const importInvalidHtml = render(importSsr.exports.default, {
+		props: {
+			session: {
+				...importSsr.exports.emptyImportSession(),
+				draft: structuredClone(base),
+				reviewingDraft: true
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const importInvalidTags = assertValidRenderedAccessibility(
+		importInvalidHtml,
+		'RecipeImport note/section caps'
+	);
+	assert.equal(
+		getTagById(importInvalidTags, 'import-ingredient-0-note')?.attrs['aria-invalid'],
+		'true'
+	);
+	assert.equal(
+		getTagById(importInvalidTags, 'import-ingredient-0-note')?.attrs['aria-describedby'],
+		'import-ingredient-0-note-error'
+	);
+	assert.equal(
+		getTagById(importInvalidTags, 'import-ingredient-0-section')?.attrs['aria-describedby'],
+		'import-ingredient-0-section-error'
+	);
+	assert.equal(
+		getTagById(importInvalidTags, 'import-step-0-section')?.attrs['aria-describedby'],
+		'import-step-0-section-error'
+	);
+
+	// Client reactivity check for RecipeEditor dirty-state tracking, step synchronization, and save
+	const hookedEditorClientSource = injectScriptHook(
+		rawEditor,
+		`(globalThis as any).__onEditorClientInit?.({
+			get draft() { return draft; },
+			get hasChanges() {
+				return hasRecipeEditorChanges(
+					{ draft: initialDraft, tagsText: initialTagsText, pasteText: '' },
+					{ draft, tagsText, pasteText: pasteIngredientsText }
+				);
+			},
+			get confirmingDiscard() { return confirmingDiscard; },
+			updateIngredientNote,
+			updateIngredientSection,
+			updateStepSection,
+			addStep,
+			moveStep,
+			removeStep,
+			requestCancel,
+			saveDraft
+		});`
+	);
+	const editorScriptEnd =
+		hookedEditorClientSource.indexOf(
+			'</script>',
+			hookedEditorClientSource.indexOf('<script lang="ts">')
+		) + '</script>'.length;
+	const editorClientJs = ts.transpileModule(
+		compile(hookedEditorClientSource.slice(0, editorScriptEnd), {
+			filename: 'src/lib/components/RecipeEditor.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const clientModMap: Record<string, unknown> = {
+		svelte: { ...svelte, onDestroy: () => {} },
+		'svelte/animate': svelteAnimate,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
+		'svelte/internal/server': svelteServer,
+		'@lucide/svelte': iconProxy,
+		'./FormField.svelte': { default: noopComponent },
+		'./StatusRegion.svelte': { default: noopComponent },
+		'#lib/components/ModalDialog.svelte': { default: noopComponent },
+		'#lib/components/StatusRegion.svelte': { default: noopComponent },
+		'#lib/aria-labels.ts': ariaLabelsMod,
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/recipe-collection.ts': recipeCollectionMod,
+		'#lib/motion.ts': {
+			backdropMotion: () => ({}),
+			dialogMotion: () => ({}),
+			revealMotion: () => ({}),
+			fadeMotion: () => ({}),
+			motionDuration: () => 0,
+			prefersReducedMotion: () => true
+		},
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-scraper.ts': scraperMod
+	};
+
+	let editorApi: any;
+	let savedEditorRecipe: Recipe | null = null;
+	let editorCancelled = 0;
+	const editorExports: { default?: any } = {};
+	const editorSandbox: Record<string, unknown> = {
+		exports: editorExports,
+		require: (id: string) => {
+			if (id in clientModMap) return clientModMap[id];
+			throw new Error(`Unexpected editor module ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		Promise,
+		URL,
+		crypto,
+		console,
+		setTimeout,
+		clearTimeout
+	};
+	editorSandbox.globalThis = editorSandbox;
+	editorSandbox.__onEditorClientInit = (captured: any) => {
+		editorApi = captured;
+	};
+	runInNewContext(editorClientJs, editorSandbox);
+
+	const initialRecipe = structuredClone(createInitialState().recipes[0]);
+	const disposeEditor = svelteClient.effect_root(() => {
+		editorExports.default(
+			{},
+			{
+				recipe: initialRecipe,
+				mode: 'edit',
+				canUploadCover: true,
+				cancel: () => {
+					editorCancelled += 1;
+				},
+				save: (next: Recipe) => {
+					savedEditorRecipe = next;
+				}
+			}
+		);
+	});
+	try {
+		assert.equal(editorApi.hasChanges, false);
+		editorApi.draft.ingredients[0].note = '  finely grated  ';
+		await svelte.tick();
+		assert.equal(editorApi.hasChanges, true);
+
+		editorApi.requestCancel();
+		await svelte.tick();
+		assert.equal(editorCancelled, 0);
+		assert.equal(editorApi.confirmingDiscard, true);
+
+		editorApi.draft.ingredients[0].section = '  For the sauce  ';
+		editorApi.updateStepSection(0, '  Prep  ');
+		editorApi.addStep();
+		editorApi.draft.steps[editorApi.draft.steps.length - 1] = 'Garnish before serving.';
+		editorApi.updateStepSection(editorApi.draft.steps.length - 1, '  Finish  ');
+		await svelte.tick();
+
+		editorApi.saveDraft({ preventDefault: () => {} } as SubmitEvent);
+		assert.ok(savedEditorRecipe);
+		const persisted = savedEditorRecipe as Recipe;
+		assert.equal(persisted.ingredients[0].note, 'finely grated');
+		assert.equal(persisted.ingredients[0].section, 'For the sauce');
+		assert.equal('note' in persisted.ingredients[1], false);
+		assert.equal(persisted.stepSections?.[0], 'Prep');
+		assert.equal(persisted.stepSections?.[persisted.steps.length - 1], 'Finish');
+
+		// Round-trip edited noted recipe through upsertRecipe -> reload -> #84 completeRecipe & completeMeal
+		const now = new Date('2026-12-04T18:00:00Z');
+		const baselineState = createInitialState();
+		baselineState.recipes = [structuredClone(initialRecipe)];
+		baselineState.pantry = initialRecipe.ingredients.map((ing, idx) => ({
+			id: `p-lot-${idx}`,
+			name: ing.name,
+			quantity: ing.quantity * 2,
+			unit: ing.unit,
+			category: 'Pantry'
+		}));
+		baselineState.meals = [
+			{
+				id: 'm-roundtrip',
+				date: '2026-12-04',
+				slot: 'Dinner',
+				recipeId: initialRecipe.id,
+				servings: initialRecipe.servings
+			}
+		];
+		baselineState.shopping = [];
+
+		const savedKitchen = workflowsMod.upsertRecipe(structuredClone(baselineState), persisted, now);
+		const reloadedKitchen = guestMod.sanitizeKitchenState(JSON.parse(JSON.stringify(savedKitchen)));
+		assert.equal(reloadedKitchen.recipes[0].ingredients[0].note, 'finely grated');
+		assert.equal(reloadedKitchen.recipes[0].ingredients[0].section, 'For the sauce');
+		assert.deepEqual(reloadedKitchen.recipes[0].stepSections, persisted.stepSections);
+
+		const baselineDirectCook = workflowsMod.completeRecipe(
+			structuredClone(baselineState),
+			initialRecipe.id,
+			{ servings: initialRecipe.servings, deductPantry: true },
+			now
+		);
+		const notedDirectCook = workflowsMod.completeRecipe(
+			structuredClone(reloadedKitchen),
+			initialRecipe.id,
+			{ servings: initialRecipe.servings, deductPantry: true },
+			now
+		);
+		assert.deepEqual(notedDirectCook.pantry, baselineDirectCook.pantry);
+
+		const baselineMealCook = workflowsMod.completeMeal(
+			structuredClone(baselineState),
+			'm-roundtrip',
+			{ deductPantry: true, leftoverServings: 0 },
+			now
+		);
+		const notedMealCook = workflowsMod.completeMeal(
+			structuredClone(reloadedKitchen),
+			'm-roundtrip',
+			{ deductPantry: true, leftoverServings: 0 },
+			now
+		);
+		assert.deepEqual(notedMealCook.pantry, baselineMealCook.pantry);
+	} finally {
+		disposeEditor();
+	}
+
+	// Client reactivity check for RecipeImport draft review persistence
+	const hookedImportClientSource = injectScriptHook(
+		rawImport,
+		`(globalThis as any).__onImportClientInit?.({
+			get session() { return session; },
+			updateStepSection,
+			addStep,
+			saveDraft
+		});`
+	);
+	const importScriptEnd =
+		hookedImportClientSource.indexOf(
+			'</script>',
+			hookedImportClientSource.indexOf('<script lang="ts">')
+		) + '</script>'.length;
+	const importClientJs = ts.transpileModule(
+		compile(hookedImportClientSource.slice(0, importScriptEnd), {
+			filename: 'src/lib/components/RecipeImport.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	let importApi: any;
+	let savedImportRecipe: Recipe | null = null;
+	const importExports: { default?: any } = {};
+	const importSandbox: Record<string, unknown> = {
+		...editorSandbox,
+		exports: importExports
+	};
+	importSandbox.globalThis = importSandbox;
+	importSandbox.__onImportClientInit = (captured: any) => {
+		importApi = captured;
+	};
+	runInNewContext(importClientJs, importSandbox);
+
+	const importSession = {
+		...importSessionMod.emptyImportSession(),
+		draft: structuredClone(createInitialState().recipes[0]),
+		reviewingDraft: true
+	};
+	const disposeImport = svelteClient.effect_root(() => {
+		importExports.default(
+			{},
+			{
+				session: importSession,
+				capture: async () => null,
+				save: (next: Recipe) => {
+					savedImportRecipe = next;
+				},
+				dictate: () => {}
+			}
+		);
+	});
+	try {
+		importApi.session.draft.ingredients[0].note = '  15-ounce, rinsed  ';
+		importApi.session.draft.ingredients[0].section = '  For the filling  ';
+		importApi.updateStepSection(0, '  Make the filling  ');
+		await svelte.tick();
+		importApi.saveDraft({ preventDefault: () => {} } as SubmitEvent);
+		assert.ok(savedImportRecipe);
+		const persistedImport = savedImportRecipe as Recipe;
+		assert.equal(persistedImport.ingredients[0].note, '15-ounce, rinsed');
+		assert.equal(persistedImport.ingredients[0].section, 'For the filling');
+		assert.equal('note' in persistedImport.ingredients[1], false);
+		assert.equal(persistedImport.stepSections?.[0], 'Make the filling');
+	} finally {
+		disposeImport();
+	}
+});
+
 test('focusFirstInvalid expands closed ancestor details disclosures, scrolls the field row, and focuses with preventScroll', () => {
 	let focusedOptions: FocusOptions | undefined;
 	let scrolledBlock: ScrollLogicalPosition | undefined;
@@ -501,6 +1086,7 @@ function compileServerModule(
 		'#lib/status.ts': statusMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/voice-controller.ts': voiceControllerMod,
@@ -2433,6 +3019,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/status.ts': statusMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
@@ -2736,6 +3323,7 @@ test('registration server errors follow W3C ARIA21 field scoping and editing inp
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/status.ts': statusMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
@@ -3774,6 +4362,7 @@ function compileClientScriptModule(
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
@@ -4640,6 +5229,7 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
