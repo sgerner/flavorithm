@@ -2227,6 +2227,125 @@ test(
 );
 
 test(
+	'focusableControls, getFocusableControls, and isFocusable preserve edge-case parity across details boundaries, disabled, detached, .inert, and client rects',
+	withMockDOM(async (doc) => {
+		// 1. <details> boundary: focusableControls bounds closed-<details> walks at node;
+		// getFocusableControls and isFocusable walk ancestors outside root.
+		const outerDetails = doc.el('details');
+		const outerSummary = doc.el('summary');
+		const innerScope = doc.el('div');
+		const innerBtn = doc.el('button');
+		innerScope.append(innerBtn);
+		outerDetails.append(outerSummary, innerScope);
+		doc.body.append(outerDetails);
+
+		assert.deepEqual(focusableControls(innerScope as unknown as HTMLElement), [innerBtn]);
+		assert.deepEqual(getFocusableControls(innerScope as unknown as ParentNode), []);
+		assert.equal(isFocusable(innerBtn as unknown as Element), false);
+		assert.equal(isFocusable(outerSummary as unknown as Element), true);
+
+		outerDetails.setAttribute('open', '');
+		assert.deepEqual(focusableControls(innerScope as unknown as HTMLElement), [innerBtn]);
+		assert.deepEqual(getFocusableControls(innerScope as unknown as ParentNode), [innerBtn]);
+		assert.equal(isFocusable(innerBtn as unknown as Element), true);
+
+		// Closed <details> without any <summary> hides all descendants in both helpers.
+		const summarylessDetails = doc.el('details');
+		const summarylessInput = doc.el('input');
+		summarylessDetails.append(summarylessInput);
+		doc.body.append(summarylessDetails);
+		assert.deepEqual(focusableControls(summarylessDetails as unknown as HTMLElement), []);
+		assert.deepEqual(getFocusableControls(summarylessDetails as unknown as ParentNode), []);
+		assert.equal(isFocusable(summarylessInput as unknown as Element), false);
+
+		// 2. disabled & negative tabindex controls: standard <button disabled> is excluded everywhere;
+		// explicit [tabindex="0"][disabled] and [tabindex="-2"] are filtered by getFocusableControls/isFocusable.
+		const disabledScope = doc.el('div');
+		const plainDisabledBtn = doc.el('button', { disabled: '' });
+		const tabbableDisabledBtn = doc.el('button', { disabled: '', tabindex: '0' });
+		const negativeTabDiv = doc.el('div', { tabindex: '-2' });
+		const enabledBtn = doc.el('button');
+		disabledScope.append(plainDisabledBtn, tabbableDisabledBtn, negativeTabDiv, enabledBtn);
+		doc.body.append(disabledScope);
+
+		assert.equal(isFocusable(plainDisabledBtn as unknown as Element), false);
+		assert.equal(isFocusable(tabbableDisabledBtn as unknown as Element), false);
+		assert.equal(isFocusable(negativeTabDiv as unknown as Element), false);
+		assert.deepEqual(focusableControls(disabledScope as unknown as HTMLElement), [
+			tabbableDisabledBtn,
+			negativeTabDiv,
+			enabledBtn
+		]);
+		assert.deepEqual(getFocusableControls(disabledScope as unknown as ParentNode), [enabledBtn]);
+
+		// 3. Detached subtrees (isConnected === false): focusableControls inspects detached nodes;
+		// getFocusableControls and isFocusable require DOM connection.
+		const detachedScope = doc.el('div');
+		const detachedBtn = doc.el('button');
+		detachedScope.append(detachedBtn);
+		assert.equal(detachedBtn.isConnected, false);
+		assert.deepEqual(focusableControls(detachedScope as unknown as HTMLElement), [detachedBtn]);
+		assert.deepEqual(getFocusableControls(detachedScope as unknown as ParentNode), []);
+		assert.equal(isFocusable(detachedBtn as unknown as Element), false);
+
+		// 4. .inert property vs [inert] attribute: [inert] attribute/ancestor excludes in both;
+		// property-only .inert without attribute is rejected by isFocusable/getFocusableControls.
+		const inertScope = doc.el('div');
+		const attrInertBtn = doc.el('button');
+		attrInertBtn.inert = true;
+		const propOnlyInertBtn = doc.el('button');
+		Object.defineProperty(propOnlyInertBtn, 'inert', {
+			value: true,
+			configurable: true
+		});
+		inertScope.append(attrInertBtn, propOnlyInertBtn);
+		doc.body.append(inertScope);
+
+		assert.equal(attrInertBtn.hasAttribute('inert'), true);
+		assert.equal(propOnlyInertBtn.hasAttribute('inert'), false);
+		assert.equal(isFocusable(attrInertBtn as unknown as Element), false);
+		assert.equal(isFocusable(propOnlyInertBtn as unknown as Element), false);
+		assert.deepEqual(focusableControls(inertScope as unknown as HTMLElement), [propOnlyInertBtn]);
+		assert.deepEqual(getFocusableControls(inertScope as unknown as ParentNode), []);
+
+		// 5. Layout & client-rect cases: position:fixed with null offsetParent is visible everywhere;
+		// null offsetParent with non-empty getClientRects() is accepted by isFocusable/getFocusableControls;
+		// undefined offsetParent without client rects is accepted only by focusableControls.
+		const layoutScope = doc.el('div');
+		const fixedBtn = doc.el('button');
+		fixedBtn.offsetParent = null;
+		fixedBtn.style.position = 'fixed';
+
+		const clientRectBtn = doc.el('button');
+		clientRectBtn.offsetParent = null;
+		clientRectBtn.getClientRects = () => [{}];
+
+		const zeroRectBtn = doc.el('button');
+		zeroRectBtn.offsetParent = null;
+
+		const undefinedOffsetBtn = doc.el('button');
+		(undefinedOffsetBtn as { offsetParent: unknown }).offsetParent = undefined;
+		undefinedOffsetBtn.getClientRects = () => [];
+
+		layoutScope.append(fixedBtn, clientRectBtn, zeroRectBtn, undefinedOffsetBtn);
+		doc.body.append(layoutScope);
+
+		assert.equal(isFocusable(fixedBtn as unknown as Element), true);
+		assert.equal(isFocusable(clientRectBtn as unknown as Element), true);
+		assert.equal(isFocusable(zeroRectBtn as unknown as Element), false);
+		assert.equal(isFocusable(undefinedOffsetBtn as unknown as Element), false);
+		assert.deepEqual(focusableControls(layoutScope as unknown as HTMLElement), [
+			fixedBtn,
+			undefinedOffsetBtn
+		]);
+		assert.deepEqual(getFocusableControls(layoutScope as unknown as ParentNode), [
+			fixedBtn,
+			clientRectBtn
+		]);
+	})
+);
+
+test(
 	'busyAction toggles aria-disabled and blocks duplicate click, keydown, and form submit',
 	withMockDOM(async (doc) => {
 		const form = doc.el('form');
