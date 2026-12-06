@@ -100,6 +100,7 @@ export function buildAIPayload(
 	options: {
 		preferences: Preferences;
 		apiKey: string;
+		connectionId?: string;
 		selectedModel?: ConnectionModel;
 		hostModel?: string;
 		usePersonalAI?: boolean;
@@ -109,12 +110,25 @@ export function buildAIPayload(
 		extra?: Record<string, unknown>;
 	}
 ): Record<string, unknown> {
-	const { preferences, apiKey, selectedModel, hostModel, usePersonalAI, extra = {} } = options;
+	const {
+		preferences,
+		apiKey,
+		connectionId,
+		selectedModel,
+		hostModel,
+		usePersonalAI,
+		extra = {}
+	} = options;
 	if (action === 'search') {
 		return { action, ...extra };
 	}
 	const reasoning =
 		preferences.reasoning ?? (hasReasoningControls(selectedModel?.reasoning) ? {} : undefined);
+	const rawPersonalConnectionId = connectionId ?? preferences.chatgptAccountId;
+	const personalConnectionId =
+		rawPersonalConnectionId?.trim() && rawPersonalConnectionId.trim() !== HOST_CONNECTION_ID
+			? rawPersonalConnectionId.trim()
+			: undefined;
 	const base: Record<string, unknown> = hostModel
 		? {
 				action,
@@ -127,7 +141,7 @@ export function buildAIPayload(
 				action,
 				...(usePersonalAI !== undefined ? { usePersonalAI } : {}),
 				...(preferences.provider === 'chatgpt'
-					? { connectionId: preferences.chatgptAccountId }
+					? { connectionId: personalConnectionId }
 					: { apiKey }),
 				provider: preferences.provider,
 				model: preferences.model,

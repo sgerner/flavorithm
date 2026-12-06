@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
-import ts from 'typescript';
-import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
-import * as svelte from 'svelte';
+import { handle } from '../src/hooks.server.ts';
+import {
+	compileSvelteServer,
+	defaultFocusStub,
+	iconProxy,
+	injectScriptHook,
+	loadSvelteServerComponent,
+	makeMemoryStorage,
+	noopComponentModule,
+	readRepoFile
+} from './helpers/svelte-vm-registry.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 
@@ -30,27 +36,15 @@ const exportRoute = await import('../src/routes/api/export/+server.ts');
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
 import type { AppState, User } from '../src/lib/types.ts';
 
-const nodeRequire = createRequire(import.meta.url);
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-const noopComponent = () => {};
-const iconProxy = new Proxy({}, { get: () => noopComponent });
-
-const rawSyncStatusSource = readFileSync('src/lib/components/SyncStatus.svelte', 'utf8');
-const syncStatusScriptEnd = rawSyncStatusSource.indexOf(
-	'</script>',
-	rawSyncStatusSource.indexOf('<script lang="ts">')
+const hookedSyncStatusSource = injectScriptHook(
+	readRepoFile('src/lib/components/SyncStatus.svelte'),
+	`\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; } });`,
+	'src/lib/components/SyncStatus.svelte'
 );
-const hookedSyncStatusSource =
-	rawSyncStatusSource.slice(0, syncStatusScriptEnd) +
-	`\n\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; } });\n` +
-	rawSyncStatusSource.slice(syncStatusScriptEnd);
-const syncStatusServerJs = ts.transpileModule(
-	compile(hookedSyncStatusSource, {
-		filename: 'src/lib/components/SyncStatus.svelte',
-		generate: 'server'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
+const syncStatusServerJs = compileSvelteServer(
+	hookedSyncStatusSource,
+	'src/lib/components/SyncStatus.svelte'
+);
 
 function renderSyncStatusHtml(props: {
 	kitchen: AppState;
@@ -62,38 +56,33 @@ function renderSyncStatusHtml(props: {
 	lastCheckedAt?: number | null;
 	now?: number;
 	revalidating?: boolean;
+	sessionExpired?: boolean;
+	signIn?: () => void;
 	error?: string;
 	review?: boolean;
 }): string {
-	const exports: { default?: any } = {};
-	const modMap: Record<string, unknown> = {
-		svelte,
-		'svelte/internal/server': svelteServer,
-		'svelte/internal/disclose-version': {},
-		'@lucide/svelte': iconProxy,
-		'#lib/motion.ts': { revealMotion: () => ({}) },
-		'#lib/components/DisclosureButton.svelte': noopComponent
-	};
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			throw new Error(`Unexpected SyncStatus dependency ${id}`);
+	const SyncStatusServer = loadSvelteServerComponent(
+		syncStatusServerJs,
+		{
+			'@lucide/svelte': iconProxy,
+			'#lib/focus.ts': defaultFocusStub,
+			'#lib/components/DisclosureButton.svelte': noopComponentModule
 		},
-		Map,
-		Object,
-		Array,
-		String,
-		Boolean,
-		RegExp,
-		__onSyncStatusInit: (api: { setReview: (v: boolean) => void }) => {
-			if (props.review) api.setReview(true);
-		}
-	};
-	sandbox.globalThis = sandbox;
-	runInNewContext(syncStatusServerJs, sandbox);
+		{
+			Map,
+			Object,
+			Array,
+			String,
+			Boolean,
+			RegExp,
+			__onSyncStatusInit: (api: { setReview: (v: boolean) => void }) => {
+				if (props.review) api.setReview(true);
+			}
+		},
+		'SyncStatus.svelte'
+	);
 	const { review: _review, ...componentProps } = props;
-	return render(exports.default, {
+	return render(SyncStatusServer, {
 		props: {
 			...componentProps,
 			retry: () => {},
@@ -103,23 +92,7 @@ function renderSyncStatusHtml(props: {
 	}).body;
 }
 
-function memoryStorage() {
-	const values = new Map<string, string>();
-	return {
-		values,
-		get length() {
-			return values.size;
-		},
-		key: (index: number) => [...values.keys()][index] ?? null,
-		getItem: (key: string) => values.get(key) ?? null,
-		setItem: (key: string, value: string) => {
-			values.set(key, value);
-		},
-		removeItem: (key: string) => {
-			values.delete(key);
-		}
-	};
-}
+const memoryStorage = () => makeMemoryStorage();
 
 const fixedNow = new Date('2026-11-22T07:30:00.000Z');
 
@@ -411,15 +384,16 @@ test('online export with no pending snapshot, journal, or confirmed baseline use
 	assert.equal(result.notice, exportNoticeForSource('account'));
 });
 
-test('online export merges provisional #121 edits staged before initial load completes onto server state', async () => {
+test('online export merges confirmed pending edits onto server state', async () => {
 	const user: User = {
-		id: 'cook-provisional',
-		name: 'Provisional Cook',
-		email: 'provisional@example.test',
-		householdId: 'home-provisional'
+		id: 'cook-pending-export',
+		name: 'Pending Export Cook',
+		email: 'pending-export@example.test',
+		householdId: 'home-pending-export'
 	};
 	const storage = memoryStorage();
-	let currentState = createNewUserState();
+	const baseline = createNewUserState();
+	let currentState = structuredClone(baseline);
 	const sync = createKitchenSync({
 		storage,
 		getUser: () => user,
@@ -432,19 +406,18 @@ test('online export merges provisional #121 edits staged before initial load com
 			throw new Error('Unused transport');
 		}
 	});
-	sync.prepare(user);
-	sync.failLoad('Could not load your kitchen.');
+	sync.initialize(user, baseline, 'etag-export-baseline');
 
-	const provisionalEdit = structuredClone(currentState);
-	provisionalEdit.pantry.push({
+	const pendingEdit = structuredClone(currentState);
+	pendingEdit.pantry.push({
 		id: 'shallots',
 		name: 'Shallots',
 		quantity: 5,
 		unit: 'piece',
 		category: 'Produce'
 	});
-	currentState = provisionalEdit;
-	sync.stage(provisionalEdit);
+	currentState = pendingEdit;
+	sync.stage(pendingEdit);
 
 	const serverState = createNewUserState();
 	serverState.pantry.push({
@@ -804,7 +777,7 @@ test('server GET /api/export enforces HTTP 401 for guests and returns confirmed 
 
 	const registered = await backend.registerUser(
 		'Server Export User',
-		'server-export@example.test',
+		`server-export-${randomUUID()}@example.test`,
 		'very secure export password'
 	);
 	const authenticated = await exportRoute.GET({ locals: { user: registered.user } } as never);
@@ -1086,4 +1059,108 @@ test('SyncStatus renders last-checked copy and a Sync now button that disables w
 		conflicts: []
 	});
 	assert.match(revalidatingHtml, /<button[^>]*disabled[^>]*>Sync now<\/button>/);
+
+	const expiredHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		sessionExpired: true,
+		signIn: () => {},
+		conflicts: [],
+		lastCheckedAt: baseTime,
+		now: baseTime + 10_000
+	});
+	assert.match(expiredHtml, /Session expired/);
+	assert.doesNotMatch(expiredHtml, /Sync now/);
+	assert.doesNotMatch(expiredHtml, /Checked /);
+});
+
+test('exportKitchenArchive attaches identity headers, does not retry 409 mismatches, leaks zero foreign allergies on the wire, and falls back to offline export', async () => {
+	process.env.FLAVORITHM_AUTH_MODE = 'local';
+	const exportRunId = randomUUID();
+	const accountA = await backend.registerUser(
+		'Export Tab A',
+		`export-tab-a-${exportRunId}@example.test`,
+		'very secure export tab a'
+	);
+	const accountB = await backend.registerUser(
+		'Export Tab B',
+		`export-tab-b-${exportRunId}@example.test`,
+		'very secure export tab b'
+	);
+
+	const stateB = backend.getState(accountB.user)!;
+	stateB.preferences.allergies = 'Cashews, sesame, crustaceans';
+	stateB.pantry = [
+		{ id: 'secret-item', name: 'Private Saffron', quantity: 2, unit: 'jar', category: 'Spices' }
+	];
+	backend.saveState(accountB.user, stateB, {
+		ifMatch: backend.getStateEtag(accountB.user),
+		ifNoneMatch: null
+	});
+
+	const localStateA = createNewUserState();
+	localStateA.preferences.allergies = 'None';
+	localStateA.pantry = [
+		{ id: 'tahini', name: 'Tahini', quantity: 1, unit: 'jar', category: 'Pantry' }
+	];
+
+	let exportAttempts = 0;
+	let mismatchNotified = 0;
+	const wireBodies: string[] = [];
+	const observedHeaders: Array<{ userId: string | null; householdId: string | null }> = [];
+
+	const hookedFetcher: typeof fetch = async (input, init) => {
+		exportAttempts += 1;
+		const url = new URL(String(input), 'https://flavorithm.example');
+		const req = new Request(url, init);
+		observedHeaders.push({
+			userId: req.headers.get('X-Flavorithm-User-Id'),
+			householdId: req.headers.get('X-Flavorithm-Household-Id')
+		});
+		const response = await handle({
+			event: {
+				request: req,
+				url,
+				cookies: {
+					get: (name: string) => (name === 'flavorithm_session' ? accountB.token : undefined)
+				},
+				locals: { user: null, authMode: 'invalid' }
+			},
+			resolve: async (resolvedEvent: Record<string, unknown>) =>
+				exportRoute.GET(resolvedEvent as never)
+		} as never);
+		const cloneText = await response.clone().text();
+		wireBodies.push(cloneText);
+		return response;
+	};
+
+	const result = await exportKitchenArchive({
+		user: accountA.user,
+		state: localStateA,
+		online: true,
+		maxAttempts: 2,
+		fetcher: hookedFetcher,
+		onIdentityMismatch: () => {
+			mismatchNotified += 1;
+		},
+		now: fixedNow
+	});
+
+	assert.equal(exportAttempts, 1);
+	assert.equal(mismatchNotified, 1);
+	assert.deepEqual(observedHeaders, [
+		{ userId: accountA.user.id, householdId: accountA.user.householdId }
+	]);
+	assert.equal(wireBodies.length, 1);
+	assert.doesNotMatch(
+		wireBodies[0],
+		/Cashews|crustaceans|Private Saffron|export-tab-b-[a-f0-9-]+@example\.test/i
+	);
+	assert.equal(result.fallbackReason, 'invalid-server-state');
+	assert.equal(result.envelope.source, 'offline');
+	assert.equal(result.envelope.user?.id, accountA.user.id);
+	assert.equal(result.envelope.state.pantry[0]?.name, 'Tahini');
 });

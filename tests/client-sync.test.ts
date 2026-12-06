@@ -1,17 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { runInNewContext } from 'node:vm';
-import ts from 'typescript';
-import { compile } from 'svelte/compiler';
 import * as svelte from 'svelte';
-import { createInitialState, createNewUserState, seedRecipes } from '../src/lib/data.ts';
+import {
+	createInitialState,
+	createNewUserState,
+	createUnhydratedState,
+	seedRecipes
+} from '../src/lib/data.ts';
 import {
 	createKitchenPersistence,
 	createKitchenSync,
 	DEFAULT_REVALIDATE_COOLDOWN_MS,
 	MAX_SYNC_CONTINUATIONS,
+	purgeHouseholdStorage,
 	type SyncStatus
 } from '../src/lib/client-sync.ts';
 import {
@@ -23,6 +24,7 @@ import {
 	toggleSavedRecipe
 } from '../src/lib/recipe-collection.ts';
 import { appStateSchema, validateKitchenState } from '../src/lib/state-schema.ts';
+import { emptyImportSession } from '../src/lib/import-session.ts';
 import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
 import {
 	jsonEqual,
@@ -30,6 +32,16 @@ import {
 	writePendingJournal,
 	type KitchenTransport
 } from '../src/lib/offline-sync.ts';
+import {
+	compileSvelteClientScript,
+	createPageModulePreset,
+	defaultMotionStub,
+	injectScriptHook,
+	loadSvelteClientComponent,
+	makeMemoryStorage,
+	readRepoFile,
+	svelteClient
+} from './helpers/svelte-vm-registry.ts';
 
 function requireValidState(state: AppState): AppState {
 	const parsed = validateKitchenState(state);
@@ -37,23 +49,7 @@ function requireValidState(state: AppState): AppState {
 	return parsed;
 }
 
-function memoryStorage() {
-	const values = new Map<string, string>();
-	return {
-		values,
-		get length() {
-			return values.size;
-		},
-		key: (index: number) => [...values.keys()][index] ?? null,
-		getItem: (key: string) => values.get(key) ?? null,
-		setItem: (key: string, value: string) => {
-			values.set(key, value);
-		},
-		removeItem: (key: string) => {
-			values.delete(key);
-		}
-	};
-}
+const memoryStorage = () => makeMemoryStorage();
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -74,7 +70,9 @@ const makeUser = (id = 'user-a', householdId = 'home-a'): User => ({
 
 function harness(args: {
 	user: User | null;
-	storage?: ReturnType<typeof memoryStorage>;
+	storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> & {
+		readonly values: Map<string, string>;
+	};
 	sessionStorage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null;
 	writerId?: string;
 	now?: () => number;
@@ -143,7 +141,10 @@ function transportFor(user: User, state: AppState, etag = 'v1'): KitchenTranspor
 			userId: user.id,
 			householdId: user.householdId
 		}),
-		put: async (next, _ifMatch) => {
+		put: async (next, ifMatch) => {
+			if (ifMatch !== currentEtag) {
+				throw Object.assign(new Error('Precondition failed'), { status: 412 });
+			}
 			current = structuredClone(next);
 			currentEtag = `${currentEtag}-saved`;
 			return { state: structuredClone(current), etag: currentEtag };
@@ -163,9 +164,11 @@ test('a failed network sync keeps a durable queue that restores after reload', a
 		transport: () => ({
 			identity: { userId: user.id, householdId: user.householdId },
 			get: async () => {
-				throw new Error('Network unavailable');
+				throw new Error('Unexpected GET during optimistic save');
 			},
-			put: async (state) => ({ state, etag: 'unused' })
+			put: async () => {
+				throw new Error('Network unavailable');
+			}
 		})
 	});
 	first.controller.initialize(user, base, 'v1');
@@ -205,7 +208,8 @@ test('switching accounts while a GET is in flight prevents the stale callback fr
 					}
 				: transportFor(userB, baseB)
 	});
-	sync.controller.initialize(userA, baseA, 'a1');
+	// Empty ETag keeps this legacy GET-path test independent from optimistic saves.
+	sync.controller.initialize(userA, baseA, '');
 	sync.controller.stage(localA);
 	const inFlight = sync.controller.sync();
 	await Promise.resolve();
@@ -438,7 +442,7 @@ test('double-toggling back to serverState during an in-flight PUT retires the sl
 		await new Promise((resolve) => setTimeout(resolve, 0));
 	}
 
-	assert.equal(getCount, 1);
+	assert.equal(getCount, 0);
 	assert.equal(putCount, 1);
 	assert.equal(sync.state.shopping[0]?.checked, true);
 	assert.equal(server.shopping[0]?.checked, true);
@@ -477,7 +481,7 @@ test('reverting to baseline during an in-flight GET error or conflict retires ow
 			}
 		})
 	});
-	getErrorSync.controller.initialize(user, base, 'v1');
+	getErrorSync.controller.initialize(user, base, '');
 	getErrorSync.state = edited;
 	getErrorSync.controller.stage(edited);
 	const inFlightGetError = getErrorSync.controller.sync();
@@ -523,7 +527,7 @@ test('reverting to baseline during an in-flight GET error or conflict retires ow
 			}
 		})
 	});
-	conflictSync.controller.initialize(user, base, 'v1');
+	conflictSync.controller.initialize(user, base, '');
 	conflictSync.state = edited;
 	conflictSync.controller.stage(edited);
 	const inFlightConflict = conflictSync.controller.sync();
@@ -613,7 +617,10 @@ test('reverting to baseline during sync(remote) rebases onto previous local stat
 					userId: user.id,
 					householdId: user.householdId
 				}),
-				put: async (state) => {
+				put: async (state, ifMatch) => {
+					if (ifMatch !== currentEtag) {
+						throw Object.assign(new Error('Precondition failed'), { status: 412 });
+					}
 					putCount += 1;
 					server = requireValidState(state);
 					if (putCount === 1) return firstPut.promise;
@@ -714,7 +721,7 @@ test('in-flight reverts on compacted journals retire folded ancestors on GET fai
 	};
 
 	const tabOne = harness({ user, storage: stickyAncestorStorage, now: () => clock });
-	tabOne.controller.initialize(user, base, 'v1');
+	tabOne.controller.initialize(user, base, '');
 	tabOne.state = stepOne;
 	tabOne.controller.stage(stepOne);
 	tabOne.controller.releaseLease();
@@ -1087,7 +1094,10 @@ test('unresolved conflicts retain the queue until an explicit resolution is chos
 			const transport = transportFor(user, remote, 'v2');
 			return {
 				...transport,
-				put: async (state) => {
+				put: async (state, ifMatch) => {
+					if (ifMatch !== 'v2') {
+						throw Object.assign(new Error('Precondition failed.'), { status: 412 });
+					}
 					writes += 1;
 					return { state, etag: 'v3' };
 				}
@@ -1162,7 +1172,7 @@ test('storage quota failure keeps edits pending in memory for backup and online 
 	assert.equal(sync.controller.snapshot()?.local.preferences.maxTime, 20);
 
 	await sync.controller.sync();
-	assert.equal(reads, 1);
+	assert.equal(reads, 0);
 	assert.equal(writes, 1);
 	assert.equal(savedStates.at(-1)?.preferences.maxTime, 20);
 	assert.equal(sync.controller.snapshot(), null);
@@ -1297,13 +1307,8 @@ test('an acknowledgement retires only captured journal versions, preserving a pe
 	const editB = structuredClone(base);
 	editB.pantry.push({ id: 'peer', name: 'oats', quantity: 1, unit: 'bag', category: 'Pantry' });
 	const firstPut = deferred<{ state: AppState; etag: string }>();
-	const secondGet = deferred<{
-		state: AppState;
-		etag: string;
-		userId: string;
-		householdId: string;
-	}>();
 	let server = structuredClone(base);
+	let currentEtag = 'v1';
 	let getCount = 0;
 	let putCount = 0;
 	const transport = () => ({
@@ -1313,11 +1318,10 @@ test('an acknowledgement retires only captured journal versions, preserving a pe
 			if (getCount === 1)
 				return {
 					state: structuredClone(server),
-					etag: 'v1',
+					etag: currentEtag,
 					userId: user.id,
 					householdId: user.householdId
 				};
-			if (getCount === 2) return secondGet.promise;
 			return {
 				state: structuredClone(server),
 				etag: 'v2',
@@ -1325,11 +1329,20 @@ test('an acknowledgement retires only captured journal versions, preserving a pe
 				householdId: user.householdId
 			};
 		},
-		put: async (state: AppState) => {
+		put: async (state: AppState, ifMatch: string) => {
+			if (ifMatch !== currentEtag) {
+				throw Object.assign(new Error('Precondition failed'), { status: 412 });
+			}
 			putCount += 1;
-			if (putCount === 1) return firstPut.promise;
+			if (putCount === 1) {
+				const result = await firstPut.promise;
+				server = structuredClone(result.state);
+				currentEtag = result.etag;
+				return result;
+			}
 			server = structuredClone(state);
-			return { state: structuredClone(server), etag: 'v3' };
+			currentEtag = 'v3';
+			return { state: structuredClone(server), etag: currentEtag };
 		}
 	});
 	const tabA = harness({ user, storage, transport });
@@ -1348,20 +1361,11 @@ test('an acknowledgement retires only captured journal versions, preserving a pe
 	firstPut.resolve({ state: structuredClone(editA), etag: 'v2' });
 	server = structuredClone(editA);
 	await inFlight;
-	for (let attempt = 0; attempt < 20 && getCount < 2; attempt += 1) {
-		await new Promise((resolve) => setTimeout(resolve, 0));
-	}
-	assert.equal(getCount, 2);
+	assert.equal(getCount, 0, 'the confirmed baseline allows both writes without a GET');
 	assert.ok(
 		storage.getItem(peerKey),
 		'the peer journal entry must survive the older acknowledgement'
 	);
-	secondGet.resolve({
-		state: structuredClone(server),
-		etag: 'v2',
-		userId: user.id,
-		householdId: user.householdId
-	});
 	for (let attempt = 0; attempt < 30 && tabA.controller.snapshot(); attempt += 1) {
 		await new Promise((resolve) => setTimeout(resolve, 0));
 	}
@@ -2767,29 +2771,12 @@ test('visibility and storage changes invalidate the fast path and reconcile pend
 });
 
 test('+page.svelte lease lifecycle skips guest leases, leaves startup auth recovery untouched, and reconciles sibling writes on visibility change', async () => {
-	const nodeRequire = createRequire(import.meta.url);
-	const svelteClient = nodeRequire('svelte/internal/client') as {
-		effect_root: (fn: () => void) => () => void;
-	};
-	const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
-	const scriptEnd =
-		rawPageSource.indexOf('</script>', rawPageSource.indexOf('<script lang="ts">')) +
-		'</script>'.length;
-	const instanceEnd = rawPageSource.lastIndexOf('</script>', scriptEnd);
-	const hookedScript =
-		rawPageSource.slice(0, instanceEnd) +
-		`\n;(globalThis as any).__capturePageSync?.({ get user() { return user; }, get syncReady() { return syncReady; }, get pendingSync() { return pendingSync; }, seedVerifiedTab: (u: any, s: any) => { user = u; kitchen = s; kitchenSync?.initialize(u, s, 'v1'); }, stageOffline: (v: any) => { kitchen = v; kitchenSync?.stage(v); } });\n` +
-		rawPageSource.slice(instanceEnd, scriptEnd);
-	const clientScriptJs = ts.transpileModule(
-		compile(hookedScript, {
-			filename: 'src/routes/+page.svelte',
-			generate: 'client'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-
-	const noopComponent = Object.assign(() => {}, { __esModule: true, default: () => {} });
-	const iconProxy = new Proxy({}, { get: () => noopComponent });
+	const hookedPageSource = injectScriptHook(
+		readRepoFile('src/routes/+page.svelte'),
+		`;(globalThis as any).__capturePageSync?.({ get user() { return user; }, get syncReady() { return syncReady; }, get pendingSync() { return pendingSync; }, seedVerifiedTab: (u: any, s: any) => { user = u; kitchen = s; kitchenSync?.initialize(u, s, 'v1'); }, stageOffline: (v: any) => { kitchen = v; kitchenSync?.stage(v); } });`,
+		'src/routes/+page.svelte'
+	);
+	const clientScriptJs = compileSvelteClientScript(hookedPageSource, 'src/routes/+page.svelte');
 
 	function mountPageHarness(opts: {
 		onLine: boolean;
@@ -2817,129 +2804,99 @@ test('+page.svelte lease lifecycle skips guest leases, leaves startup auth recov
 				mountCallbacks.push(fn);
 			}
 		};
-		const exports: { default?: (...args: unknown[]) => unknown } = {};
-		const sandbox: Record<string, unknown> = {
-			exports,
-			require: (id: string) => {
-				if (id === 'svelte') return customSvelte;
-				if (id === 'svelte/internal/client') return svelteClient;
-				if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations') {
-					return {};
+		const PageClient = loadSvelteClientComponent(clientScriptJs, {
+			allowlist: createPageModulePreset({
+				svelte: customSvelte,
+				'#lib/motion.ts': {
+					...defaultMotionStub,
+					prefersReducedMotion: () => true
 				}
-				if (id === '@lucide/svelte') return iconProxy;
-				if (id === '#lib/focus.ts') {
-					return {
-						activeFocusedElement: () => null,
-						focusTrap: () => ({}),
-						busyAction: () => ({}),
-						focusHandoff: () => ({})
-					};
-				}
-				if (id === '#lib/motion.ts') {
-					return {
-						backdropMotion: () => ({}),
-						dialogMotion: () => ({}),
-						revealMotion: () => ({}),
-						fadeMotion: () => ({}),
-						motionDuration: () => 0,
-						prefersReducedMotion: () => true
-					};
-				}
-				if (id === '#lib/components/RecipeImport.svelte') {
-					const importMod = nodeRequire('#lib/import-session.ts');
-					return {
-						__esModule: true,
-						default: noopComponent,
-						emptyImportSession: importMod.emptyImportSession
-					};
-				}
-				if (id.endsWith('.svelte')) return noopComponent;
-				return nodeRequire(id);
-			},
-			Date,
-			Intl,
-			Map,
-			Set,
-			Number,
-			String,
-			Boolean,
-			Array,
-			Object,
-			Math,
-			JSON,
-			RegExp,
-			Error,
-			TypeError,
-			RangeError,
-			DOMException,
-			Promise,
-			URL,
-			Response,
-			Request,
-			Headers,
-			AbortController,
-			AbortSignal,
-			crypto,
-			console,
-			queueMicrotask,
-			setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
-			clearTimeout,
-			setInterval: (fn: () => void) => {
-				intervals.push(fn);
-				return intervals.length;
-			},
-			clearInterval: () => {},
-			localStorage: storage,
-			sessionStorage: sessionStore,
-			navigator: { onLine: opts.onLine },
-			document: {
-				get visibilityState() {
-					return visibilityState;
-				},
-				documentElement: { dataset: {}, classList: { toggle: () => {} } },
-				querySelector: () => null,
-				getElementById: () => null,
-				addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
-					if (!documentListeners.has(type)) documentListeners.set(type, new Set());
-					documentListeners.get(type)!.add(fn);
-				},
-				removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
-					documentListeners.get(type)?.delete(fn);
-				}
-			},
-			window: {
-				localStorage: storage,
-				sessionStorage: sessionStore,
-				location: { href: 'http://127.0.0.1:5173/', assign: () => {}, reload: () => {} },
-				history: { replaceState: () => {} },
-				scrollTo: () => {},
+			}),
+			globals: {
+				Date,
+				Intl,
+				Map,
+				Set,
+				Number,
+				String,
+				Boolean,
+				Array,
+				Object,
+				Math,
+				JSON,
+				RegExp,
+				Error,
+				TypeError,
+				RangeError,
+				DOMException,
+				Promise,
+				URL,
+				Response,
+				Request,
+				Headers,
+				AbortController,
+				AbortSignal,
+				crypto,
+				console,
+				queueMicrotask,
+				setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
+				clearTimeout,
 				setInterval: (fn: () => void) => {
 					intervals.push(fn);
 					return intervals.length;
 				},
-				matchMedia: () => ({
-					matches: false,
-					addEventListener: () => {},
-					removeEventListener: () => {}
-				}),
-				addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
-					if (!windowListeners.has(type)) windowListeners.set(type, new Set());
-					windowListeners.get(type)!.add(fn);
+				clearInterval: () => {},
+				localStorage: storage,
+				sessionStorage: sessionStore,
+				navigator: { onLine: opts.onLine },
+				document: {
+					get visibilityState() {
+						return visibilityState;
+					},
+					documentElement: { dataset: {}, classList: { toggle: () => {} } },
+					querySelector: () => null,
+					getElementById: () => null,
+					addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+						if (!documentListeners.has(type)) documentListeners.set(type, new Set());
+						documentListeners.get(type)!.add(fn);
+					},
+					removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+						documentListeners.get(type)?.delete(fn);
+					}
 				},
-				removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
-					windowListeners.get(type)?.delete(fn);
+				window: {
+					localStorage: storage,
+					sessionStorage: sessionStore,
+					location: { href: 'http://127.0.0.1:5173/', assign: () => {}, reload: () => {} },
+					history: { replaceState: () => {} },
+					scrollTo: () => {},
+					setInterval: (fn: () => void) => {
+						intervals.push(fn);
+						return intervals.length;
+					},
+					matchMedia: () => ({
+						matches: false,
+						addEventListener: () => {},
+						removeEventListener: () => {}
+					}),
+					addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+						if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+						windowListeners.get(type)!.add(fn);
+					},
+					removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+						windowListeners.get(type)?.delete(fn);
+					}
+				},
+				fetch: opts.fetch,
+				__capturePageSync: (captured: typeof pageApi) => {
+					pageApi = captured;
 				}
 			},
-			fetch: opts.fetch
-		};
-		sandbox.globalThis = sandbox;
-		sandbox.__capturePageSync = (captured: typeof pageApi) => {
-			pageApi = captured;
-		};
-		runInNewContext(clientScriptJs, sandbox);
+			label: 'src/routes/+page.svelte'
+		});
 		const cleanups: Array<() => void> = [];
 		const dispose = svelteClient.effect_root(() => {
-			exports.default!(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+			PageClient(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 			for (const fn of mountCallbacks) {
 				const cleanup = fn();
 				if (typeof cleanup === 'function') cleanups.push(cleanup);
@@ -3368,6 +3325,7 @@ test('compacted reverts remove the writer journal entry when matching baseline a
 
 	const server = structuredClone(base);
 	server.pantry[0].quantity = 2;
+	let serverEtag = 'v2';
 	let puts = 0;
 	const secondReload = harness({
 		user,
@@ -3376,14 +3334,18 @@ test('compacted reverts remove the writer journal entry when matching baseline a
 			identity: { userId: user.id, householdId: user.householdId },
 			get: async () => ({
 				state: structuredClone(server),
-				etag: 'v2',
+				etag: serverEtag,
 				userId: user.id,
 				householdId: user.householdId
 			}),
-			put: async (state) => {
+			put: async (state, ifMatch) => {
+				if (ifMatch !== serverEtag) {
+					throw Object.assign(new Error('Precondition failed.'), { status: 412 });
+				}
 				puts += 1;
 				server.pantry = structuredClone(state.pantry);
-				return { state: structuredClone(server), etag: 'v3' };
+				serverEtag = 'v3';
+				return { state: structuredClone(server), etag: serverEtag };
 			}
 		})
 	});
@@ -3410,20 +3372,25 @@ test('chained reload edits detect intermediate household collisions and honor sy
 	const server = structuredClone(base);
 	server.meals[0].servings = 4;
 	server.pantry[0].quantity = 3;
+	let serverEtag = 'v2';
 	let puts = 0;
 	const transport = () => ({
 		identity: { userId: user.id, householdId: user.householdId },
 		get: async () => ({
 			state: structuredClone(server),
-			etag: 'v2',
+			etag: serverEtag,
 			userId: user.id,
 			householdId: user.householdId
 		}),
-		put: async (state: AppState) => {
+		put: async (state: AppState, ifMatch: string) => {
+			if (ifMatch !== serverEtag) {
+				throw Object.assign(new Error('Precondition failed.'), { status: 412 });
+			}
 			puts += 1;
 			server.meals = structuredClone(state.meals);
 			server.pantry = structuredClone(state.pantry);
-			return { state: structuredClone(server), etag: 'v3' };
+			serverEtag = 'v3';
+			return { state: structuredClone(server), etag: serverEtag };
 		}
 	});
 
@@ -3783,19 +3750,24 @@ test('partial retire failure when removeItem throws keeps leftover ancestors fol
 	};
 
 	let server = structuredClone(base);
+	let currentEtag = 'v1';
 	let puts = 0;
 	const transport = () => ({
 		identity: { userId: user.id, householdId: user.householdId },
 		get: async () => ({
 			state: structuredClone(server),
-			etag: 'v1',
+			etag: currentEtag,
 			userId: user.id,
 			householdId: user.householdId
 		}),
-		put: async (state: AppState) => {
+		put: async (state: AppState, ifMatch: string) => {
+			if (ifMatch !== currentEtag) {
+				throw Object.assign(new Error('Precondition failed'), { status: 412 });
+			}
 			puts += 1;
 			server = structuredClone(state);
-			return { state: structuredClone(server), etag: 'v2' };
+			currentEtag = 'v2';
+			return { state: structuredClone(server), etag: currentEtag };
 		}
 	});
 
@@ -3845,6 +3817,7 @@ test('partial retire failure when removeItem throws keeps leftover ancestors fol
 
 	// Server changed flour to 2; syncing after removeItem recovers must commit flour = 2 + rice with 0 conflicts and retire all keys.
 	server.pantry[0].quantity = 2;
+	currentEtag = 'v2';
 	blockJournalRemove = false;
 	await tab3.controller.sync();
 	assert.equal(puts, 1);
@@ -4486,7 +4459,10 @@ test('ID-keyed recipe actions and three-way editor merge persist cleanly after s
 				userId: user.id,
 				householdId: user.householdId
 			}),
-			put: async (next) => {
+			put: async (next, ifMatch) => {
+				if (ifMatch !== etag) {
+					throw Object.assign(new Error('Precondition failed'), { status: 412 });
+				}
 				server = requireValidState(structuredClone(next));
 				etag = `${etag}-next`;
 				return { state: structuredClone(server), etag };
@@ -4568,7 +4544,10 @@ test('prepare, failLoad, and clearContext keep ready false until baseline confir
 	});
 	const sync = harness({ user, initial: staleGuest });
 	assert.equal(sync.controller.prepare(user), true);
-	assert.deepEqual(sync.state, createNewUserState());
+	assert.deepEqual(sync.state, createUnhydratedState());
+	assert.equal(sync.state.recipes.length, 0);
+	assert.equal(sync.controller.canEdit(), false);
+	assert.equal(sync.controller.hasConfirmedBaseline(), false);
 	assert.deepEqual(sync.statuses.at(-1), {
 		ready: false,
 		pending: false,
@@ -4609,7 +4588,7 @@ test('prepare, failLoad, and clearContext keep ready false until baseline confir
 	});
 });
 
-test('unconfirmed edits stage against createNewUserState, export via snapshot, and merge with remote state', async () => {
+test('unconfirmed sessions enter empty read-only mode, reject stage mutations with zero journal records, keep load error active, and hydrate cleanly on retry', async () => {
 	const user = makeUser('user-join', 'shared-home');
 	const priorHouseholdState = createNewUserState();
 	priorHouseholdState.pantry.push({
@@ -4631,6 +4610,7 @@ test('unconfirmed edits stage against createNewUserState, export via snapshot, a
 
 	const storage = memoryStorage();
 	let server = structuredClone(remoteHouseholdState);
+	let putCalls = 0;
 	const sync = harness({
 		user,
 		storage,
@@ -4644,6 +4624,7 @@ test('unconfirmed edits stage against createNewUserState, export via snapshot, a
 				householdId: user.householdId
 			}),
 			put: async (next) => {
+				putCalls += 1;
 				server = structuredClone(next);
 				return { state: structuredClone(server), etag: 'shared-v2' };
 			}
@@ -4652,51 +4633,50 @@ test('unconfirmed edits stage against createNewUserState, export via snapshot, a
 
 	sync.controller.prepare(user);
 	assert.equal(sync.state.pantry.length, 0);
+	assert.equal(sync.state.recipes.length, 0);
+	assert.equal(sync.controller.canEdit(), false);
+	assert.equal(sync.controller.hasConfirmedBaseline(), false);
 	sync.controller.failLoad('503 Service Unavailable');
 	assert.equal(sync.statuses.at(-1)?.ready, false);
+	assert.equal(sync.statuses.at(-1)?.error, '503 Service Unavailable');
 
-	const provisionalEdit = structuredClone(sync.state);
-	provisionalEdit.shopping.push({
+	const rejectedEdit = structuredClone(sync.state);
+	rejectedEdit.shopping.push({
 		id: 'new-milk',
 		name: 'oat milk',
 		quantity: 1,
 		unit: 'carton',
 		checked: false
 	});
-	provisionalEdit.preferences.maxTime = 25;
-	sync.controller.stage(provisionalEdit);
+	rejectedEdit.preferences.maxTime = 25;
+	sync.state = rejectedEdit;
+	sync.controller.stage(rejectedEdit);
 
 	const journalKeys = [...storage.values.keys()].filter((key) =>
 		key.startsWith(
 			`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:`
 		)
 	);
-	assert.equal(journalKeys.length, 1);
-
-	const exported = sync.controller.snapshot();
-	assert.ok(exported);
-	assert.equal(exported.etag, null);
-	assert.deepEqual(exported.base, createNewUserState());
-	assert.deepEqual(
-		exported.local.shopping.map((item) => item.id),
-		['new-milk']
-	);
+	assert.equal(journalKeys.length, 0);
+	assert.equal(sync.controller.snapshot(), null);
+	assert.deepEqual(sync.state, createUnhydratedState());
+	assert.equal(sync.statuses.at(-1)?.ready, false);
+	assert.equal(sync.statuses.at(-1)?.pending, false);
+	assert.equal(sync.statuses.at(-1)?.error, '503 Service Unavailable');
 
 	await sync.controller.sync();
+	assert.equal(putCalls, 0);
 	assert.equal(sync.statuses.at(-1)?.ready, true);
 	assert.equal(sync.statuses.at(-1)?.pending, false);
 	assert.equal(sync.statuses.at(-1)?.error, '');
-	assert.equal(sync.controller.snapshot(), null);
+	assert.equal(sync.controller.canEdit(), true);
+	assert.equal(sync.controller.hasConfirmedBaseline(), true);
 	assert.deepEqual(
-		server.pantry.map((item) => item.id),
+		sync.state.pantry.map((item) => item.id),
 		['shared-beans']
 	);
-	assert.deepEqual(
-		server.shopping.map((item) => item.id),
-		['new-milk']
-	);
-	assert.equal(server.preferences.allergies, 'shellfish');
-	assert.equal(server.preferences.maxTime, 25);
+	assert.equal(sync.state.preferences.allergies, 'shellfish');
+	assert.equal(sync.state.preferences.maxTime, remoteHouseholdState.preferences.maxTime);
 });
 
 test('guest signup staged into a provisional context keeps all guest items when GET /api/state fails', async () => {
@@ -4739,7 +4719,9 @@ test('guest signup staged into a provisional context keeps all guest items when 
 		})
 	});
 
-	signupTab.controller.prepare(user);
+	signupTab.controller.prepare(user, { newAccountBaseline: createNewUserState() });
+	assert.equal(signupTab.controller.canEdit(), true);
+	assert.equal(signupTab.controller.hasConfirmedBaseline(), false);
 	signupTab.state = guestKitchen;
 	signupTab.controller.stage(guestKitchen);
 	signupTab.controller.failLoad('Could not load your kitchen.');
@@ -4784,7 +4766,10 @@ test('proxy-wrapped user objects and conflicting initialize loads preserve local
 	const storage = memoryStorage();
 	const sync = harness({ user: proxyUser, storage });
 
-	assert.equal(sync.controller.prepare(proxyUser), true);
+	assert.equal(
+		sync.controller.prepare(proxyUser, { newAccountBaseline: createNewUserState() }),
+		true
+	);
 	const localEdit = createNewUserState();
 	localEdit.preferences.maxTime = 15;
 	localEdit.shopping.push({
@@ -4834,6 +4819,9 @@ test('advancing server ETag during review blocks sync(local) from writing and re
 				householdId: user.householdId
 			}),
 			put: async (state, etag) => {
+				if (etag !== currentEtag) {
+					throw Object.assign(new Error('Precondition failed'), { status: 412 });
+				}
 				putCalls.push({ etag, state: structuredClone(state) });
 				remote = structuredClone(state);
 				currentEtag = 'etag-4';
@@ -4898,7 +4886,10 @@ test('partner editing an independent field at etag-3 halts sync(remote), keeps l
 				userId: user.id,
 				householdId: user.householdId
 			}),
-			put: async (state) => {
+			put: async (state, ifMatch) => {
+				if (ifMatch !== currentEtag) {
+					throw Object.assign(new Error('Precondition failed'), { status: 412 });
+				}
 				writes += 1;
 				return { state, etag: 'etag-4' };
 			}
@@ -4977,7 +4968,7 @@ test('a 412 on PUT during conflict resolution does not retry against newer ETags
 	assert.equal(sync.statuses.at(-1)?.reviewedEtag, 'etag-2');
 
 	await sync.controller.sync('local');
-	assert.deepEqual(attemptedPutEtags, ['etag-2']);
+	assert.deepEqual(attemptedPutEtags, ['etag-1', 'etag-2']);
 	assert.ok(sync.controller.snapshot());
 	assert.equal(sync.statuses.at(-1)?.reviewedEtag, 'etag-3');
 	assert.match(sync.statuses.at(-1)?.error || '', /updated|review/i);
@@ -5019,7 +5010,10 @@ test('staging an edit during sync(local) or sync(remote) isolates the follow-up 
 						householdId: user.householdId
 					};
 				},
-				put: async (state) => {
+				put: async (state, ifMatch) => {
+					if (ifMatch !== currentEtag) {
+						throw Object.assign(new Error('Precondition failed'), { status: 412 });
+					}
 					putCount += 1;
 					if (putCount === 1) {
 						server = structuredClone(state);
@@ -5048,8 +5042,10 @@ test('staging an edit during sync(local) or sync(remote) isolates the follow-up 
 
 		const savedFirst = structuredClone(base);
 		savedFirst.preferences.maxTime = choice === 'local' ? 20 : 60;
-		server = structuredClone(savedFirst);
-		currentEtag = 'etag-3';
+		const partnerUpdated = structuredClone(savedFirst);
+		partnerUpdated.preferences.allergies = 'peanuts';
+		server = structuredClone(partnerUpdated);
+		currentEtag = 'etag-4';
 		firstPut.resolve({ state: structuredClone(savedFirst), etag: 'etag-3' });
 		await resolving;
 
@@ -5058,11 +5054,7 @@ test('staging an edit during sync(local) or sync(remote) isolates the follow-up 
 		}
 		assert.equal(getCount, 3);
 
-		// Partner concurrently updates allergies on the server at etag-4; follow-up sync must pause!
-		const partnerUpdated = structuredClone(savedFirst);
-		partnerUpdated.preferences.allergies = 'peanuts';
-		server = structuredClone(partnerUpdated);
-		currentEtag = 'etag-4';
+		// Partner concurrently updates allergies at etag-4; the conditional follow-up must pause.
 		followUpGet.resolve({
 			state: structuredClone(partnerUpdated),
 			etag: 'etag-4',
@@ -5206,7 +5198,10 @@ test('initialize records reviewedEtag on conflicts and blocks stale resolution i
 				userId: user.id,
 				householdId: user.householdId
 			}),
-			put: async (state) => {
+			put: async (state, ifMatch) => {
+				if (ifMatch !== 'etag-3') {
+					throw Object.assign(new Error('Precondition failed'), { status: 412 });
+				}
 				writes += 1;
 				return { state, etag: 'etag-4' };
 			}
@@ -5221,6 +5216,454 @@ test('initialize records reviewedEtag on conflicts and blocks stale resolution i
 	assert.equal(writes, 0);
 	assert.equal(reconnected.statuses.at(-1)?.reviewedEtag, 'etag-3');
 	assert.match(reconnected.statuses.at(-1)?.error || '', /updated|review/i);
+});
+
+test('returning offline device with cached confirmed baseline restores editable state and purges cleanly across household transitions', () => {
+	const formerUser = makeUser('user-hh', 'home-old');
+	const otherUser = makeUser('user-other', 'home-other');
+	const storage = memoryStorage();
+
+	// Seed confirmed baseline + pending edit + quarantined entry for former household, plus unrelated user data.
+	const oldBase = createNewUserState();
+	oldBase.pantry.push({
+		id: 'old-cumin',
+		name: 'cumin',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Spices'
+	});
+	const tab1 = harness({ user: formerUser, storage });
+	tab1.controller.initialize(formerUser, oldBase, 'etag-old-1');
+
+	// Reload offline without pending edits: cached confirmed baseline keeps session editable.
+	const offlineReload = harness({ user: formerUser, storage });
+	assert.equal(offlineReload.controller.restore(formerUser), true);
+	assert.equal(offlineReload.controller.canEdit(), true);
+	assert.equal(offlineReload.controller.hasConfirmedBaseline(), true);
+	assert.deepEqual(
+		offlineReload.state.pantry.map((item) => item.id),
+		['old-cumin']
+	);
+
+	const offlineEdit = structuredClone(offlineReload.state);
+	offlineEdit.shopping.push({
+		id: 'old-garlic',
+		name: 'garlic',
+		quantity: 2,
+		unit: 'bulb',
+		checked: false
+	});
+	offlineReload.state = offlineEdit;
+	offlineReload.controller.stage(offlineEdit);
+	assert.ok(offlineReload.controller.snapshot());
+
+	storage.setItem(
+		`flavorithm-quarantined-journal:v1:${formerUser.id}:${formerUser.householdId}:bad-slot`,
+		JSON.stringify({
+			key: `flavorithm-quarantined-journal:v1:${formerUser.id}:${formerUser.householdId}:bad-slot`,
+			slot: 'bad-slot',
+			reason: 'unparseable-json',
+			raw: '{bad',
+			quarantinedAt: 100
+		})
+	);
+	storage.setItem(
+		`flavorithm-pending:${formerUser.id}:${formerUser.householdId}`,
+		'{"legacy":true}'
+	);
+
+	const otherTab = harness({ user: otherUser, storage });
+	otherTab.controller.initialize(otherUser, createNewUserState(), 'etag-other-1');
+
+	// Purge former household via controller.purgeHousehold / purgeHouseholdStorage.
+	offlineReload.controller.purgeHousehold(formerUser);
+	purgeHouseholdStorage(storage, formerUser);
+
+	const remainingOldKeys = [...storage.values.keys()].filter((key) => key.includes('home-old'));
+	assert.deepEqual(remainingOldKeys, []);
+	assert.equal(offlineReload.controller.quarantined().length, 0);
+
+	// Other user's confirmed baseline remains untouched.
+	const otherReload = harness({ user: otherUser, storage });
+	assert.equal(otherReload.controller.restore(otherUser), true);
+	assert.equal(otherReload.controller.hasConfirmedBaseline(), true);
+});
+
+test('remote household switch detaches former household pending and quarantined records into identity-scoped recovery without leaking into or syncing to the new household', async () => {
+	const formerUser = makeUser('user-remote-switch', 'home-old');
+	const switchedUser = makeUser('user-remote-switch', 'home-new');
+	const otherUser = makeUser('user-bystander', 'home-bystander');
+	const storage = memoryStorage();
+	let now = 10_000;
+
+	const oldBase = createNewUserState();
+	oldBase.pantry.push({
+		id: 'old-cumin',
+		name: 'Cumin',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Spices'
+	});
+	const tabOld = harness({ user: formerUser, storage, now: () => now });
+	tabOld.controller.initialize(formerUser, oldBase, 'etag-old-1');
+
+	const oldEdited = structuredClone(tabOld.state);
+	oldEdited.pantry.push({
+		id: 'old-saffron',
+		name: 'Saffron',
+		quantity: 2,
+		unit: 'gram',
+		category: 'Spices'
+	});
+	oldEdited.shopping.push({
+		id: 'old-garlic',
+		name: 'Garlic',
+		quantity: 3,
+		unit: 'bulb',
+		checked: false
+	});
+	now += 50;
+	tabOld.state = oldEdited;
+	tabOld.controller.stage(oldEdited);
+	assert.ok(tabOld.controller.snapshot());
+
+	const corruptKey = `flavorithm-quarantined-journal:v1:${encodeURIComponent(formerUser.id)}:${encodeURIComponent(formerUser.householdId)}:corrupt-tab`;
+	storage.setItem(corruptKey, '{"corrupt":"old-household-edit"');
+
+	// Seed another user's confirmed + detached recovery data to verify strict userId isolation.
+	const otherTab = harness({ user: otherUser, storage, now: () => now });
+	otherTab.controller.initialize(otherUser, createNewUserState(), 'etag-bystander-1');
+	storage.setItem(
+		`flavorithm-quarantined-journal:v1:${encodeURIComponent(otherUser.id)}:home-bystander-prev:slot-1`,
+		'{"bystander":true'
+	);
+	otherTab.controller.detachHousehold({ id: otherUser.id, householdId: 'home-bystander-prev' });
+
+	// Clone storage before explicit detach so we also test cold-boot automatic sweep on activate().
+	const coldBootStorage = memoryStorage();
+	for (const [k, v] of storage.values.entries()) {
+		coldBootStorage.setItem(k, v);
+	}
+
+	now += 100;
+	const detached = tabOld.controller.detachHousehold(formerUser);
+	assert.ok(detached);
+	assert.equal(detached.userId, formerUser.id);
+	assert.equal(detached.householdId, 'home-old');
+	assert.deepEqual(
+		detached.pending?.local.pantry.map((item) => item.id),
+		['old-cumin', 'old-saffron']
+	);
+	assert.deepEqual(
+		detached.pending?.local.shopping.map((item) => item.id),
+		['old-garlic']
+	);
+	assert.equal(detached.quarantined.length, 1);
+	assert.equal(detached.quarantined[0]?.slot, 'corrupt-tab');
+	assert.equal(detached.quarantined[0]?.raw, '{"corrupt":"old-household-edit"');
+
+	// Active confirmed, pending, and quarantine keys for home-old must be completely detached.
+	const activeOldKeys = [...storage.values.keys()].filter(
+		(k) => k.includes('home-old') && !k.startsWith('flavorithm-detached-recovery:')
+	);
+	assert.deepEqual(activeOldKeys, []);
+
+	// Activate new household and verify old records never appear in state or sync via PUT.
+	const newRemote = createNewUserState();
+	newRemote.pantry.push({
+		id: 'new-olive-oil',
+		name: 'Olive oil',
+		quantity: 1,
+		unit: 'bottle',
+		category: 'Pantry'
+	});
+	const putPayloads: Array<{ state: AppState; etag: string | null }> = [];
+	let serverNew = structuredClone(newRemote);
+	const tabNew = harness({
+		user: switchedUser,
+		storage,
+		now: () => now,
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => ({
+				state: structuredClone(serverNew),
+				etag: 'etag-new-1',
+				userId: switchedUser.id,
+				householdId: switchedUser.householdId
+			}),
+			put: async (state, etag) => {
+				assert.equal(owner.householdId, 'home-new');
+				putPayloads.push({ state: structuredClone(state), etag });
+				serverNew = structuredClone(state);
+				return { state: structuredClone(serverNew), etag: 'etag-new-2' };
+			}
+		})
+	});
+	tabNew.controller.initialize(switchedUser, newRemote, 'etag-new-1');
+
+	assert.deepEqual(
+		tabNew.state.pantry.map((item) => item.id),
+		['new-olive-oil']
+	);
+	assert.deepEqual(tabNew.state.shopping, []);
+	assert.equal(tabNew.controller.snapshot(), null);
+	assert.deepEqual(tabNew.controller.quarantined(), []);
+	assert.equal(tabNew.statuses.at(-1)?.ready, true);
+	assert.equal(tabNew.statuses.at(-1)?.pending, false);
+	assert.equal(tabNew.statuses.at(-1)?.error, '');
+	assert.equal(tabNew.controller.hasDetachedRecovery(), true);
+
+	// Stage and sync an edit in the new household: PUT must never include former-household records.
+	const newEdited = structuredClone(tabNew.state);
+	newEdited.shopping.push({
+		id: 'new-lemons',
+		name: 'Lemons',
+		quantity: 4,
+		unit: 'piece',
+		checked: false
+	});
+	now += 50;
+	tabNew.state = newEdited;
+	tabNew.controller.stage(newEdited);
+	await tabNew.controller.sync();
+
+	assert.equal(putPayloads.length, 1);
+	assert.deepEqual(
+		putPayloads[0].state.pantry.map((item) => item.id),
+		['new-olive-oil']
+	);
+	assert.deepEqual(
+		putPayloads[0].state.shopping.map((item) => item.id),
+		['new-lemons']
+	);
+
+	// Old household data remains recoverable across reloads and via exportBackup().
+	const backup = tabNew.controller.exportBackup();
+	assert.ok(backup && 'detachedHouseholds' in backup);
+	assert.equal(backup.detachedHouseholds?.length, 1);
+	assert.equal(backup.detachedHouseholds?.[0]?.householdId, 'home-old');
+	assert.deepEqual(
+		backup.detachedHouseholds?.[0]?.pending?.local.pantry.map((item) => item.id),
+		['old-cumin', 'old-saffron']
+	);
+	assert.equal(backup.detachedHouseholds?.[0]?.quarantined[0]?.slot, 'corrupt-tab');
+
+	// Bystander user never sees switchedUser's detached recovery, and vice versa.
+	assert.deepEqual(
+		otherTab.controller.detachedRecovery().map((entry) => entry.householdId),
+		['home-bystander-prev']
+	);
+	assert.deepEqual(
+		tabNew.controller.detachedRecovery().map((entry) => entry.householdId),
+		['home-old']
+	);
+
+	// Cold-boot activation on switchedUser without prior explicit detachHousehold also sweeps & retains recovery.
+	const coldTab = harness({ user: switchedUser, storage: coldBootStorage, now: () => now });
+	coldTab.controller.initialize(switchedUser, newRemote, 'etag-new-1');
+	assert.equal(coldTab.controller.hasDetachedRecovery(), true);
+	assert.equal(coldTab.controller.detachedRecovery()[0]?.householdId, 'home-old');
+	assert.equal(coldTab.controller.detachedRecovery()[0]?.quarantined.length, 1);
+	assert.deepEqual(
+		coldTab.state.pantry.map((item) => item.id),
+		['new-olive-oil']
+	);
+
+	// Retiring after backup clears switchedUser's recovery while preserving bystander's recovery.
+	tabNew.controller.clearDetachedRecovery(['home-old'], tabNew.controller.detachedRecovery());
+	assert.equal(tabNew.controller.hasDetachedRecovery(), false);
+	assert.equal(tabNew.controller.exportBackup(), null);
+	assert.equal(
+		[...storage.values.keys()].some((k) => k.includes('home-old')),
+		false
+	);
+	assert.equal(otherTab.controller.hasDetachedRecovery(), true);
+});
+
+test('local household transition with quarantine only retains quarantined recovery until discarded and leaves clean transitions with zero keys', async () => {
+	const beforeUser = makeUser('user-local-transition', 'home-solo-before');
+	const joinedUser = makeUser('user-local-transition', 'home-shared-after');
+	const leftUser = makeUser('user-local-transition', 'home-solo-final');
+	const storage = memoryStorage();
+	let now = 20_000;
+
+	const soloBase = createNewUserState();
+	soloBase.pantry.push({
+		id: 'solo-rice',
+		name: 'Jasmine rice',
+		quantity: 2,
+		unit: 'bag',
+		category: 'Grains'
+	});
+	const tab = harness({
+		user: beforeUser,
+		storage,
+		now: () => now,
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => ({
+				state: createNewUserState(),
+				etag: 'etag-1',
+				userId: owner.id,
+				householdId: owner.householdId
+			}),
+			put: async () => {
+				throw new Error('Quarantine-only transition must not PUT');
+			}
+		})
+	});
+	tab.controller.initialize(beforeUser, soloBase, 'etag-solo-1');
+
+	// Seed quarantine-only entry (no active pending journal records).
+	storage.setItem(
+		`flavorithm-quarantined-journal:v1:${encodeURIComponent(beforeUser.id)}:${encodeURIComponent(beforeUser.householdId)}:legacy-main`,
+		'{"corruptQuarantineOnly":true'
+	);
+	await tab.controller.sync();
+	assert.equal(tab.controller.snapshot(), null);
+	assert.equal(tab.controller.quarantined().length, 1);
+
+	// Local transition: detach former household and initialize joined household.
+	now += 100;
+	const detached = tab.controller.detachHousehold(beforeUser);
+	assert.ok(detached);
+	assert.equal(detached.pending, undefined);
+	assert.equal(detached.quarantined.length, 1);
+	assert.equal(detached.quarantined[0]?.raw, '{"corruptQuarantineOnly":true');
+
+	let currentUser = joinedUser;
+	const sharedState = createNewUserState();
+	sharedState.pantry.push({
+		id: 'shared-beans',
+		name: 'Cannellini beans',
+		quantity: 3,
+		unit: 'can',
+		category: 'Canned goods'
+	});
+	const joinedTab = harness({
+		user: currentUser,
+		storage,
+		now: () => now
+	});
+	joinedTab.controller.initialize(joinedUser, sharedState, 'etag-shared-1');
+	assert.deepEqual(
+		joinedTab.state.pantry.map((item) => item.id),
+		['shared-beans']
+	);
+	assert.deepEqual(joinedTab.controller.quarantined(), []);
+	assert.equal(joinedTab.controller.hasDetachedRecovery(), true);
+	assert.equal(joinedTab.controller.detachedRecovery()[0]?.householdId, 'home-solo-before');
+	assert.equal(joinedTab.controller.detachedRecovery()[0]?.quarantined.length, 1);
+
+	// Explicit discard removes the quarantine-only recovery entry.
+	joinedTab.controller.discardDetachedRecovery();
+	assert.equal(joinedTab.controller.hasDetachedRecovery(), false);
+	assert.equal(
+		[...storage.values.keys()].some((k) => k.includes('home-solo-before')),
+		false
+	);
+
+	// Subsequent clean transition (no pending, no quarantine) leaves zero keys for home-shared-after.
+	now += 100;
+	assert.equal(joinedTab.controller.detachHousehold(joinedUser), null);
+	currentUser = leftUser;
+	const leftTab = harness({ user: currentUser, storage, now: () => now });
+	leftTab.controller.initialize(leftUser, createNewUserState(), 'etag-left-1');
+	assert.equal(leftTab.controller.hasDetachedRecovery(), false);
+	assert.equal(
+		[...storage.values.keys()].some((k) => k.includes('home-shared-after')),
+		false
+	);
+});
+
+test('unhydrated sessions preserve #129 quarantined journal alerts across failLoad/sync and #121 offline base across reloads', async () => {
+	const user = makeUser('user-quarantine-unhydrated', 'home-quarantine-unhydrated');
+	const corruptStorage = memoryStorage();
+	corruptStorage.setItem(
+		`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:corrupt-writer`,
+		'{not-valid-json'
+	);
+
+	let serverAvailable = false;
+	const recoveredRemote = createNewUserState();
+	recoveredRemote.pantry.push({
+		id: 'server-lentils',
+		name: 'Red lentils',
+		quantity: 2,
+		unit: 'cup',
+		category: 'Grains'
+	});
+	const unhydratedTab = harness({
+		user,
+		storage: corruptStorage,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => {
+				if (!serverAvailable) throw new Error('503 Service Unavailable');
+				return {
+					state: structuredClone(recoveredRemote),
+					etag: 'etag-recovered-1',
+					userId: user.id,
+					householdId: user.householdId
+				};
+			},
+			put: async () => {
+				throw new Error('Unexpected put');
+			}
+		})
+	});
+
+	assert.equal(unhydratedTab.controller.prepare(user), true);
+	assert.equal(unhydratedTab.controller.canEdit(), false);
+	assert.equal(unhydratedTab.controller.quarantined().length, 1);
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+
+	unhydratedTab.controller.failLoad('Could not load your kitchen.');
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /Could not load your kitchen\./);
+	assert.ok(unhydratedTab.controller.exportBackup());
+
+	// Repeated prepare/failLoad cycles (such as reconnectKitchen -> refreshAuth) keep quarantined alerts active.
+	assert.equal(unhydratedTab.controller.prepare(user), true);
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+	unhydratedTab.controller.failLoad('Gateway Timeout');
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /Gateway Timeout/);
+
+	await unhydratedTab.controller.sync();
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /503 Service Unavailable/);
+
+	serverAvailable = true;
+	await unhydratedTab.controller.sync();
+	assert.equal(unhydratedTab.statuses.at(-1)?.ready, true);
+	assert.equal(unhydratedTab.controller.canEdit(), true);
+	assert.equal(unhydratedTab.state.pantry[0]?.id, 'server-lentils');
+	assert.match(unhydratedTab.statuses.at(-1)?.error || '', /quarantined/i);
+	assert.ok(unhydratedTab.controller.exportBackup());
+
+	// Verify #121 offline base and provisionalBase are preserved across repeated prepare() and reloads.
+	const signupStorage = memoryStorage();
+	const signupTab = harness({ user, storage: signupStorage });
+	signupTab.controller.prepare(user, { newAccountBaseline: createNewUserState() });
+	assert.equal(signupTab.controller.prepare(user), true);
+	assert.equal(signupTab.controller.canEdit(), true);
+	const guestEdit = createNewUserState();
+	guestEdit.pantry.push({
+		id: 'guest-olive-oil',
+		name: 'Olive oil',
+		quantity: 1,
+		unit: 'bottle',
+		category: 'Pantry'
+	});
+	signupTab.state = guestEdit;
+	signupTab.controller.stage(guestEdit);
+	signupTab.controller.releaseLease();
+
+	const reloadedTab = harness({ user, storage: signupStorage });
+	assert.equal(reloadedTab.controller.restore(user), true);
+	assert.equal(reloadedTab.controller.canEdit(), true);
+	assert.deepEqual(reloadedTab.controller.snapshot()?.base, createNewUserState());
 });
 
 function eventBus() {
@@ -5311,8 +5754,11 @@ test('rapid edits stage durably per tick, coalesce multi-section schedule() call
 		}
 	});
 
-	// Provisional context (#121): edits before /api/state resolves are durably staged immediately.
+	// Bare unhydrated prepare() blocks writes until hydrated, while #121 provisional context stages durably.
 	assert.equal(controller.prepare(user), true);
+	assert.equal(controller.canEdit(), false);
+	assert.equal(controller.prepare(user, { newAccountBaseline: createNewUserState() }), true);
+	assert.equal(controller.canEdit(), true);
 	currentState.shopping.push({
 		id: 'provisional-item',
 		name: 'Blueberries',
@@ -5768,7 +6214,9 @@ test('sync() arriving during an in-flight pass queues one follow-up pass so fail
 				};
 			},
 			put: async (state, etag) => {
-				assert.equal(etag, 'etag-conflict');
+				if (etag !== 'etag-conflict') {
+					throw Object.assign(new Error('Precondition failed'), { status: 412 });
+				}
 				conflictServer = structuredClone(state);
 				return { state: structuredClone(conflictServer), etag: 'etag-resolved' };
 			}
@@ -6174,7 +6622,10 @@ test('sibling initialize with a newer server ETag retains unsynced ownDurable ed
 			userId: user.id,
 			householdId: user.householdId
 		}),
-		put: async (state: AppState) => {
+		put: async (state: AppState, ifMatch: string) => {
+			if (ifMatch !== currentEtag) {
+				throw Object.assign(new Error('Precondition failed'), { status: 412 });
+			}
 			server = requireValidState(state);
 			currentEtag = currentEtag === 'etag-2' ? 'etag-3' : 'etag-4';
 			return { state: structuredClone(server), etag: currentEtag };
@@ -6313,7 +6764,10 @@ test('staging a conflicting edit in a sibling tab after conflict preview halts s
 				householdId: user.householdId
 			};
 		},
-		put: async (state: AppState) => {
+		put: async (state: AppState, ifMatch: string) => {
+			if (ifMatch !== currentEtag) {
+				throw Object.assign(new Error('Precondition failed'), { status: 412 });
+			}
 			putCount += 1;
 			server = requireValidState(state);
 			currentEtag = 'etag-3';
@@ -6452,6 +6906,7 @@ test('property: offline reload compaction chains for meals and shopping match si
 		const expectedResolved = mergeKitchenStates(s0, expectedLocal, remote, choice);
 
 		let server = structuredClone(remote);
+		let serverEtag = 'etag-remote';
 		const finalTab = harness({
 			user,
 			storage,
@@ -6460,13 +6915,17 @@ test('property: offline reload compaction chains for meals and shopping match si
 				identity: { userId: user.id, householdId: user.householdId },
 				get: async () => ({
 					state: structuredClone(server),
-					etag: 'etag-remote',
+					etag: serverEtag,
 					userId: user.id,
 					householdId: user.householdId
 				}),
-				put: async (state) => {
+				put: async (state, ifMatch) => {
+					if (ifMatch !== serverEtag) {
+						throw Object.assign(new Error('Precondition failed'), { status: 412 });
+					}
 					server = requireValidState(state);
-					return { state: structuredClone(server), etag: 'etag-final' };
+					serverEtag = 'etag-final';
+					return { state: structuredClone(server), etag: serverEtag };
 				}
 			})
 		});
@@ -6529,7 +6988,10 @@ test('property: multi-tab handoffs, partial creations, offline reverts, wakes, E
 				userId: user.id,
 				householdId: user.householdId
 			}),
-			put: async (state: AppState) => {
+			put: async (state: AppState, ifMatch: string) => {
+				if (ifMatch !== currentEtag) {
+					throw Object.assign(new Error('Precondition failed'), { status: 412 });
+				}
 				puts += 1;
 				server = requireValidState(state);
 				currentEtag = `etag-${puts + 2}`;
@@ -6756,7 +7218,10 @@ test('in-flight revert during reviewedWriters conflict resolution retires folded
 				householdId: user.householdId
 			};
 		},
-		put: async (state: AppState) => {
+		put: async (state: AppState, ifMatch: string) => {
+			if (ifMatch !== currentEtag) {
+				throw Object.assign(new Error('Precondition failed'), { status: 412 });
+			}
 			putCount += 1;
 			server = requireValidState(state);
 			currentEtag = `etag-${putCount + 2}`;
@@ -6980,6 +7445,572 @@ test('discardPending removes pending and quarantined entries only for the depart
 	assert.equal(otherUserTab.controller.snapshot()?.local.pantry[0]?.id, 'user2-rice');
 });
 
+test('unconfirmed edits stay read-only until a remote baseline is confirmed', async () => {
+	const user = makeUser('user-join', 'shared-home');
+	const priorHouseholdState = createNewUserState();
+	priorHouseholdState.pantry.push({
+		id: 'old-home-item',
+		name: 'saffron',
+		quantity: 1,
+		unit: 'pinch',
+		category: 'Spices'
+	});
+	const remoteHouseholdState = createNewUserState();
+	remoteHouseholdState.pantry.push({
+		id: 'shared-beans',
+		name: 'black beans',
+		quantity: 2,
+		unit: 'can',
+		category: 'Canned goods'
+	});
+	remoteHouseholdState.preferences.allergies = 'shellfish';
+
+	const storage = memoryStorage();
+	let server = structuredClone(remoteHouseholdState);
+	const sync = harness({
+		user,
+		storage,
+		initial: priorHouseholdState,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(server),
+				etag: 'shared-v1',
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (next) => {
+				server = structuredClone(next);
+				return { state: structuredClone(server), etag: 'shared-v2' };
+			}
+		})
+	});
+
+	sync.controller.prepare(user);
+	assert.equal(sync.state.pantry.length, 0);
+	sync.controller.failLoad('503 Service Unavailable');
+	assert.equal(sync.statuses.at(-1)?.ready, false);
+
+	const provisionalEdit = structuredClone(sync.state);
+	provisionalEdit.shopping.push({
+		id: 'new-milk',
+		name: 'oat milk',
+		quantity: 1,
+		unit: 'carton',
+		checked: false
+	});
+	provisionalEdit.preferences.maxTime = 25;
+	sync.controller.stage(provisionalEdit);
+
+	const journalKeys = [...storage.values.keys()].filter((key) =>
+		key.startsWith(
+			`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:`
+		)
+	);
+	assert.equal(journalKeys.length, 0);
+
+	const exported = sync.controller.snapshot();
+	assert.equal(exported, null);
+
+	await sync.controller.sync();
+	assert.equal(sync.statuses.at(-1)?.ready, true);
+	assert.equal(sync.statuses.at(-1)?.pending, false);
+	assert.equal(sync.statuses.at(-1)?.error, '');
+	assert.equal(sync.controller.snapshot(), null);
+	assert.deepEqual(
+		server.pantry.map((item) => item.id),
+		['shared-beans']
+	);
+	assert.deepEqual(server.shopping, []);
+	assert.equal(server.preferences.allergies, 'shellfish');
+	assert.equal(server.preferences.maxTime, createNewUserState().preferences.maxTime);
+});
+
+test('pagehide lease release compacts 6 reloads to 1 slot (~0.90 MiB on 308.32 KiB state) without adopting sessionStorage writerId while isolating duplicated tabs', async () => {
+	const user = makeUser('reload-user', 'reload-home');
+	const largeBase = createNewUserState();
+	largeBase.pantry = Array.from({ length: 250 }, (_, i) => ({
+		id: `pantry-${i}`,
+		name: `Pantry lot ${i}`,
+		quantity: (i % 8) + 1,
+		unit: 'cup',
+		category: 'Pantry'
+	}));
+	largeBase.recipes = Array.from({ length: 32 }, (_, r) => ({
+		...largeBase.recipes[0],
+		id: `recipe-${r}`,
+		title: `Recipe ${r}`,
+		description: 'Hearty winter meal '.repeat(410)
+	}));
+	const initialBytes = Buffer.byteLength(JSON.stringify(largeBase), 'utf8');
+	if (initialBytes < 315_720) {
+		largeBase.recipes[0].description += 'x'.repeat(315_720 - initialBytes);
+	}
+	requireValidState(largeBase);
+
+	const storage = memoryStorage();
+	const tabASession = memoryStorage();
+	let serverState = structuredClone(largeBase);
+	let putCount = 0;
+	const transport = () => ({
+		identity: { userId: user.id, householdId: user.householdId },
+		get: async () => ({
+			state: structuredClone(serverState),
+			etag: 'etag-1',
+			userId: user.id,
+			householdId: user.householdId
+		}),
+		put: async (next: AppState) => {
+			putCount += 1;
+			serverState = requireValidState(next);
+			return { state: structuredClone(serverState), etag: 'etag-2' };
+		}
+	});
+
+	// Legacy sessionStorage writer-id entries are scrubbed and never adopted.
+	tabASession.setItem('flavorithm-writer-id:v1', 'legacy-shared-writer');
+	let activeTab = harness({ user, storage, sessionStorage: tabASession, transport });
+	assert.equal(tabASession.getItem('flavorithm-writer-id:v1'), null);
+	activeTab.controller.initialize(user, largeBase, 'etag-1');
+	const firstEdit = structuredClone(largeBase);
+	firstEdit.pantry[0].quantity = 50;
+	activeTab.controller.stage(firstEdit);
+
+	const journalPrefix = `flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:`;
+	const initialSlots = [...storage.values.keys()].filter((k) => k.startsWith(journalPrefix));
+	assert.equal(initialSlots.length, 1);
+	assert.notEqual(
+		decodeURIComponent(initialSlots[0].slice(journalPrefix.length)),
+		'legacy-shared-writer'
+	);
+
+	// 6 offline pagehide reloads: releasing the advisory lease lets sequential compaction fold and
+	// retire the prior reload's slot while minting a fresh per-instance writerId each reload.
+	const seenSlotKeys = new Set(initialSlots);
+	for (let reload = 1; reload <= 6; reload += 1) {
+		activeTab.controller.releaseLease();
+		assert.equal(tabASession.getItem('flavorithm-writer-id:v1'), null);
+		activeTab = harness({ user, storage, sessionStorage: tabASession, transport });
+		assert.equal(activeTab.controller.restore(user), true);
+		const nextEdit = structuredClone(activeTab.state);
+		nextEdit.pantry[reload].quantity = 50 + reload;
+		activeTab.controller.stage(nextEdit);
+		const currentSlots = [...storage.values.keys()].filter((k) => k.startsWith(journalPrefix));
+		assert.equal(currentSlots.length, 1);
+		seenSlotKeys.add(currentSlots[0]);
+	}
+
+	assert.equal(seenSlotKeys.size, 7);
+	const afterSixReloadSlots = [...storage.values.keys()].filter((k) => k.startsWith(journalPrefix));
+	assert.equal(afterSixReloadSlots.length, 1);
+
+	let totalStorageBytes = 0;
+	for (const [k, v] of storage.values) {
+		totalStorageBytes += Buffer.byteLength(k, 'utf8') + Buffer.byteLength(v, 'utf8');
+	}
+	const storageMiB = totalStorageBytes / (1024 * 1024);
+	assert.ok(
+		storageMiB > 0.85 && storageMiB < 1.0,
+		`Expected ~0.90 MiB localStorage across 6 reloads, got ${storageMiB.toFixed(2)} MiB`
+	);
+
+	// Verify bfcache pagehide + pageshow refreshes the lease without touching sessionStorage,
+	// and a duplicated tab with cloned sessionStorage allocates its own isolated slot.
+	activeTab.controller.releaseLease();
+	activeTab.controller.refreshLease();
+	assert.equal(tabASession.getItem('flavorithm-writer-id:v1'), null);
+
+	const clonedSessionForDuplicate = memoryStorage();
+	clonedSessionForDuplicate.setItem(
+		'flavorithm-writer-id:v1',
+		decodeURIComponent(afterSixReloadSlots[0].slice(journalPrefix.length))
+	);
+	const duplicatedTab = harness({
+		user,
+		storage,
+		sessionStorage: clonedSessionForDuplicate,
+		transport
+	});
+	assert.equal(clonedSessionForDuplicate.getItem('flavorithm-writer-id:v1'), null);
+	assert.equal(duplicatedTab.controller.restore(user), true);
+	const dupEdit = structuredClone(duplicatedTab.state);
+	dupEdit.shopping.push({
+		id: 'dup-lemons',
+		name: 'lemons',
+		quantity: 4,
+		unit: 'piece',
+		checked: false
+	});
+	duplicatedTab.controller.stage(dupEdit);
+
+	const slotsAfterDuplicate = [...storage.values.keys()].filter((k) => k.startsWith(journalPrefix));
+	assert.equal(slotsAfterDuplicate.length, 2);
+
+	// Reloading activeTab while duplicatedTab still holds its foreign lease retains the ancestor slot
+	// that duplicatedTab.base depends on alongside duplicatedTab and activeTab's new post-reload slot,
+	// and sync() reconciles and retires all 3 slots in one pass.
+	activeTab.controller.releaseLease();
+	activeTab = harness({ user, storage, sessionStorage: tabASession, transport });
+	assert.equal(activeTab.controller.restore(user), true);
+	assert.deepEqual(
+		activeTab.state.shopping.map((item) => item.id),
+		['dup-lemons']
+	);
+	const postRestoreEdit = structuredClone(activeTab.state);
+	postRestoreEdit.preferences.maxTime = 22;
+	activeTab.controller.stage(postRestoreEdit);
+
+	const slotsAfterPostRestoreEdit = [...storage.values.keys()].filter((k) =>
+		k.startsWith(journalPrefix)
+	);
+	assert.equal(slotsAfterPostRestoreEdit.length, 3);
+	assert.ok(slotsAfterPostRestoreEdit.includes(afterSixReloadSlots[0]));
+
+	await activeTab.controller.sync();
+	assert.equal(putCount, 1);
+	assert.equal(serverState.pantry[0].quantity, 50);
+	assert.equal(serverState.pantry[6].quantity, 56);
+	assert.equal(serverState.preferences.maxTime, 22);
+	assert.deepEqual(
+		serverState.shopping.map((item) => item.id),
+		['dup-lemons']
+	);
+	assert.equal(activeTab.controller.hasPending(), false);
+});
+
+test('hasPending finishes in under 1 ms without merging states and stage/snapshot/sync reuse memoized aggregates', async () => {
+	const user = makeUser('memo-user', 'memo-home');
+	const base = createNewUserState();
+	base.pantry = Array.from({ length: 200 }, (_, i) => ({
+		id: `item-${i}`,
+		name: `Ingredient ${i}`,
+		quantity: 2,
+		unit: 'cup',
+		category: 'Pantry'
+	}));
+
+	const storage = memoryStorage();
+
+	let serverState = structuredClone(base);
+	const tabA = harness({
+		user,
+		storage,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(serverState),
+				etag: 'etag-1',
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (next) => {
+				serverState = structuredClone(next);
+				return { state: structuredClone(serverState), etag: 'etag-2' };
+			}
+		})
+	});
+	const tabB = harness({ user, storage });
+	tabA.controller.initialize(user, base, 'etag-1');
+	tabB.controller.initialize(user, base, 'etag-1');
+	assert.equal(tabA.controller.hasPending(), false);
+
+	const editB = structuredClone(base);
+	editB.shopping.push({ id: 'peer-tea', name: 'tea', quantity: 1, unit: 'box', checked: false });
+	tabB.controller.stage(editB);
+
+	const editA = structuredClone(base);
+	editA.pantry[0].quantity = 9;
+	tabA.controller.stage(editA);
+
+	// Warm & measure hasPending() latency: must finish well under 1 ms without merging states.
+	assert.equal(tabA.controller.hasPending(), true);
+	const checkStart = performance.now();
+	for (let iter = 0; iter < 20; iter += 1) {
+		assert.equal(tabA.controller.hasPending(), true);
+	}
+	const avgPendingMs = (performance.now() - checkStart) / 20;
+	assert.ok(
+		avgPendingMs < 1,
+		`Expected hasPending() under 1 ms, got ${avgPendingMs.toFixed(3)} ms`
+	);
+
+	// Repeated snapshot() calls reuse the memoized aggregate and immediately reflect peer edits.
+	const snap1 = tabA.controller.snapshot();
+	const snap2 = tabA.controller.snapshot();
+	assert.equal(snap1?.local.pantry[0].quantity, 9);
+	assert.deepEqual(
+		snap2?.local.shopping.map((item) => item.id),
+		['peer-tea']
+	);
+
+	const editB2 = structuredClone(editB);
+	editB2.preferences.maxTime = 18;
+	tabB.controller.stage(editB2);
+	assert.equal(tabA.controller.snapshot()?.local.preferences.maxTime, 18);
+
+	await tabA.controller.sync();
+	assert.equal(tabA.controller.hasPending(), false);
+});
+
+test('in-flight sync coalesces concurrent sync calls into one bounded follow-up pass while preserving failure, conflict, and stale-etag semantics', async () => {
+	const user = makeUser('followup-user', 'followup-home');
+	const base = createNewUserState();
+	base.pantry = [{ id: 'flour', name: 'flour', quantity: 4, unit: 'cup', category: 'Pantry' }];
+
+	// 1. Concurrent sync() calls during an in-flight save coalesce into one follow-up pass that
+	//    flushes newly staged edits before resolving awaited sync() promises.
+	let serverState = structuredClone(base);
+	let serverEtag = 'etag-1';
+	let getCount = 0;
+	let putCount = 0;
+	let releaseFirstPut: (() => void) | null = null;
+	const firstPutStarted = new Promise<void>((resolve) => {
+		releaseFirstPut = resolve;
+	});
+	let unblockFirstPut!: () => void;
+	const firstPutGate = new Promise<void>((resolve) => {
+		unblockFirstPut = resolve;
+	});
+
+	const coalesced = harness({
+		user,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => {
+				getCount += 1;
+				return {
+					state: structuredClone(serverState),
+					etag: serverEtag,
+					userId: user.id,
+					householdId: user.householdId
+				};
+			},
+			put: async (next, ifMatch) => {
+				if (ifMatch !== serverEtag) {
+					throw Object.assign(new Error('Precondition failed'), { status: 412 });
+				}
+				putCount += 1;
+				if (putCount === 1) {
+					releaseFirstPut?.();
+					await firstPutGate;
+				}
+				serverState = requireValidState(next);
+				serverEtag = `etag-${putCount + 1}`;
+				return { state: structuredClone(serverState), etag: serverEtag };
+			}
+		})
+	});
+
+	coalesced.controller.initialize(user, base, 'etag-1');
+	const editOne = structuredClone(base);
+	editOne.pantry[0].quantity = 6;
+	coalesced.controller.stage(editOne);
+
+	const passOne = coalesced.controller.sync();
+	await firstPutStarted;
+
+	const editTwo = structuredClone(editOne);
+	editTwo.preferences.maxTime = 25;
+	coalesced.controller.stage(editTwo);
+	const followUpA = coalesced.controller.sync();
+	const editThree = structuredClone(editTwo);
+	editThree.shopping.push({
+		id: 'milk',
+		name: 'milk',
+		quantity: 1,
+		unit: 'carton',
+		checked: false
+	});
+	coalesced.controller.stage(editThree);
+	const followUpB = coalesced.controller.sync();
+	assert.equal(followUpA, followUpB);
+
+	unblockFirstPut();
+	await Promise.all([passOne, followUpA, followUpB]);
+
+	assert.equal(putCount, 2, 'three concurrent sync requests must execute only 1 follow-up PUT');
+	assert.equal(getCount, 0);
+	assert.equal(coalesced.controller.hasPending(), false);
+	assert.equal(serverState.pantry[0].quantity, 6);
+	assert.equal(serverState.preferences.maxTime, 25);
+	assert.deepEqual(
+		serverState.shopping.map((item) => item.id),
+		['milk']
+	);
+
+	// 2. Concurrent sync() calls during a failing pass remain bounded at 1 follow-up and keep the error visible.
+	let failAttempts = 0;
+	let releaseFailPut: (() => void) | null = null;
+	const failPutStarted = new Promise<void>((resolve) => {
+		releaseFailPut = resolve;
+	});
+	let unblockFailPut!: () => void;
+	const failPutGate = new Promise<void>((resolve) => {
+		unblockFailPut = resolve;
+	});
+
+	const failing = harness({
+		user,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(base),
+				etag: 'etag-1',
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async () => {
+				failAttempts += 1;
+				if (failAttempts === 1) {
+					releaseFailPut?.();
+					await failPutGate;
+					throw new Error('Stale offline socket');
+				}
+				throw new Error('Gateway timeout');
+			}
+		})
+	});
+	failing.controller.initialize(user, base, 'etag-1');
+	const offlineEdit = structuredClone(base);
+	offlineEdit.pantry[0].quantity = 9;
+	failing.controller.stage(offlineEdit);
+
+	const failingFirst = failing.controller.sync();
+	await failPutStarted;
+	const failingQueuedOne = failing.controller.sync();
+	const failingQueuedTwo = failing.controller.sync();
+	unblockFailPut();
+	await Promise.all([failingFirst, failingQueuedOne, failingQueuedTwo]);
+
+	assert.equal(failAttempts, 2, 'bounded at one follow-up pass on persistent failure');
+	assert.equal(failing.statuses.at(-1)?.error, 'Gateway timeout');
+	assert.equal(failing.controller.hasPending(), true);
+
+	// 3. Stale-ETag rejection during prefer sync is never overwritten by a queued unpreferred sync(),
+	//    while an explicit sync('local') queued during an automatic sync pins reviewedEtag at call time.
+	let conflictServer = structuredClone(base);
+	conflictServer.pantry[0].quantity = 1;
+	let conflictEtag = 'etag-2';
+	let releaseStaleCheck: (() => void) | null = null;
+	const staleCheckStarted = new Promise<void>((resolve) => {
+		releaseStaleCheck = resolve;
+	});
+	let unblockStaleCheck!: () => void;
+	const staleCheckGate = new Promise<void>((resolve) => {
+		unblockStaleCheck = resolve;
+	});
+	let staleGets = 0;
+
+	const staleGuard = harness({
+		user,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => {
+				staleGets += 1;
+				if (staleGets === 2) {
+					releaseStaleCheck?.();
+					await staleCheckGate;
+				}
+				return {
+					state: structuredClone(conflictServer),
+					etag: conflictEtag,
+					userId: user.id,
+					householdId: user.householdId
+				};
+			},
+			put: async (next, ifMatch) => {
+				if (ifMatch !== conflictEtag) {
+					throw Object.assign(new Error('Precondition failed'), { status: 412 });
+				}
+				conflictServer = requireValidState(next);
+				conflictEtag = 'etag-saved';
+				return { state: structuredClone(conflictServer), etag: conflictEtag };
+			}
+		})
+	});
+	staleGuard.controller.initialize(user, base, 'etag-1');
+	const localConflictEdit = structuredClone(base);
+	localConflictEdit.pantry[0].quantity = 8;
+	staleGuard.controller.stage(localConflictEdit);
+	await staleGuard.controller.sync();
+	assert.equal(staleGuard.statuses.at(-1)?.reviewedEtag, 'etag-2');
+
+	// Server advances to etag-3 while user's stale prefer choice is in flight alongside an automatic sync().
+	conflictEtag = 'etag-3';
+	const stalePreferSync = staleGuard.controller.sync('local', 'etag-2');
+	await staleCheckStarted;
+	const concurrentBackgroundSync = staleGuard.controller.sync();
+	unblockStaleCheck();
+	await Promise.all([stalePreferSync, concurrentBackgroundSync]);
+
+	assert.equal(staleGets, 2, 'unpreferred follow-up must not overwrite stale-ETag rejection');
+	assert.match(staleGuard.statuses.at(-1)?.error || '', /updated while you were reviewing/i);
+	assert.equal(staleGuard.statuses.at(-1)?.reviewedEtag, 'etag-3');
+
+	// clearContext() resolves any queued sync promise cleanly without hanging.
+	let holdClearGet!: () => void;
+	const clearGetStarted = new Promise<void>((resolve) => {
+		holdClearGet = resolve;
+	});
+	let releaseClearGet!: () => void;
+	const clearGetGate = new Promise<void>((resolve) => {
+		releaseClearGet = resolve;
+	});
+	const clearing = harness({
+		user,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => {
+				holdClearGet();
+				await clearGetGate;
+				return { state: base, etag: 'etag-1', userId: user.id, householdId: user.householdId };
+			},
+			put: async () => {
+				throw Object.assign(new Error('Precondition failed'), { status: 412 });
+			}
+		})
+	});
+	clearing.controller.initialize(user, base, 'etag-1');
+	clearing.controller.stage(localConflictEdit);
+	const inFlightBeforeClear = clearing.controller.sync();
+	await clearGetStarted;
+	const queuedBeforeClear = clearing.controller.sync();
+	clearing.controller.clearContext();
+	await queuedBeforeClear;
+	releaseClearGet();
+	await inFlightBeforeClear;
+	assert.equal(clearing.statuses.at(-1)?.ready, false);
+});
+
+test('provisional revert restores loadError and hasPending surfaces corrupt-slot quarantine alerts', () => {
+	const user = makeUser('prov-user', 'prov-home');
+	const provisional = harness({ user });
+	assert.equal(provisional.controller.prepare(user), true);
+	provisional.controller.failLoad('Could not reach kitchen server.');
+	assert.equal(provisional.statuses.at(-1)?.error, 'Could not reach kitchen server.');
+
+	const edited = createNewUserState();
+	edited.preferences.maxTime = 20;
+	provisional.controller.stage(edited);
+	assert.equal(provisional.statuses.at(-1)?.error, 'Could not reach kitchen server.');
+	assert.equal(provisional.controller.hasPending(), false);
+
+	provisional.controller.stage(createNewUserState());
+	assert.equal(provisional.controller.hasPending(), false);
+	assert.equal(provisional.statuses.at(-1)?.error, 'Could not reach kitchen server.');
+
+	// Corrupt uncached slot discovered first by hasPending() is quarantined and surfaces storageAlert.
+	const corruptStorage = memoryStorage();
+	const corruptSlotKey = `flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:bad-slot`;
+	const guard = harness({ user, storage: corruptStorage });
+	guard.controller.initialize(user, createNewUserState(), 'etag-1');
+	corruptStorage.setItem(corruptSlotKey, '{corrupt-json');
+
+	assert.equal(guard.controller.hasPending(), false);
+	assert.match(guard.statuses.at(-1)?.error || '', /quarantined/i);
+	assert.equal(guard.controller.quarantined().length, 1);
+});
+
 test('revalidate enforces 15s cooldown, skips setState on matching ETag, coalesces concurrent pulls, and honors force', async () => {
 	assert.equal(DEFAULT_REVALIDATE_COOLDOWN_MS, 15_000);
 	const user = makeUser('rev-u', 'rev-h');
@@ -7025,7 +8056,10 @@ test('revalidate enforces 15s cooldown, skips setState on matching ETag, coalesc
 					householdId: user.householdId
 				};
 			},
-			put: async (next) => {
+			put: async (next, ifMatch) => {
+				if (ifMatch && ifMatch !== serverEtag) {
+					throw Object.assign(new Error('Precondition failed'), { status: 412 });
+				}
 				serverState = structuredClone(next);
 				serverEtag = `"etag-${getCount + 10}"`;
 				return { state: structuredClone(serverState), etag: serverEtag };
@@ -7133,7 +8167,9 @@ test('revalidate reconciles pending journal entries without losing local edits a
 				};
 			},
 			put: async (next, ifMatch) => {
-				assert.equal(ifMatch, serverEtag);
+				if (ifMatch !== serverEtag) {
+					throw Object.assign(new Error('Precondition failed'), { status: 412 });
+				}
 				putCount += 1;
 				serverState = structuredClone(next);
 				serverEtag = `"v${putCount + 10}"`;
@@ -7305,22 +8341,9 @@ test('six 30-second foreground ticks synchronize two idle household devices whil
 	assert.equal(deviceB.state.shopping.length, 3);
 
 	// Verify +page.svelte lifecycle/navigation coalescing, draft deferral, and Sync now inline commit.
-	const nodeRequire = createRequire(import.meta.url);
-	const svelteClient = nodeRequire('svelte/internal/client') as {
-		effect_root: (fn: () => void) => () => void;
-		flushSync?: (fn?: () => void) => void;
-	};
-	const importSessionMod = nodeRequire(
-		'#lib/import-session.ts'
-	) as typeof import('../src/lib/import-session.ts');
-	const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
-	const scriptEnd =
-		rawPageSource.indexOf('</script>', rawPageSource.indexOf('<script lang="ts">')) +
-		'</script>'.length;
-	const instanceEnd = rawPageSource.lastIndexOf('</script>', scriptEnd);
-	const hookedScript =
-		rawPageSource.slice(0, instanceEnd) +
-		`\n;(globalThis as any).__captureForegroundSyncPage?.({
+	const hookedPageSource = injectScriptHook(
+		readRepoFile('src/routes/+page.svelte'),
+		`;(globalThis as any).__captureForegroundSyncPage?.({
 			get kitchen() { return kitchen; },
 			get pantryDraft() { return pantryDraft; },
 			set pantryDraft(v) { pantryDraft = v; },
@@ -7338,18 +8361,11 @@ test('six 30-second foreground ticks synchronize two idle household devices whil
 			syncKitchenNow: () => syncKitchenNow(),
 			startEditingShoppingItem: (item: any) => startEditingShoppingItem(item),
 			startPantryEdit: (item: any) => startPantryEdit(item)
-		});\n` +
-		rawPageSource.slice(instanceEnd, scriptEnd);
-	const clientScriptJs = ts.transpileModule(
-		compile(hookedScript, {
-			filename: 'src/routes/+page.svelte',
-			generate: 'client'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
+		});`,
+		'src/routes/+page.svelte'
+	);
+	const clientScriptJs = compileSvelteClientScript(hookedPageSource, 'src/routes/+page.svelte');
 
-	const noopComponent = Object.assign(() => {}, { __esModule: true, default: () => {} });
-	const iconProxy = new Proxy({}, { get: () => noopComponent });
 	const storage = memoryStorage();
 	const sessionStore = memoryStorage();
 	const windowListeners = new Map<string, Set<(...args: unknown[]) => void>>();
@@ -7385,7 +8401,7 @@ test('six 30-second foreground ticks synchronize two idle household devices whil
 		editingShoppingId: string;
 		editingShoppingDraft: any;
 		editingRecipe: Recipe | null;
-		importSession: ReturnType<typeof importSessionMod.emptyImportSession>;
+		importSession: ReturnType<typeof emptyImportSession>;
 		readonly revalidatingSync: boolean;
 		readonly lastSyncCheckedAt: number | null;
 		navigate: (id: string) => void;
@@ -7413,181 +8429,156 @@ test('six 30-second foreground ticks synchronize two idle household devices whil
 			mountCallbacks.push(fn);
 		}
 	};
-	const exportsObj: { default?: (...args: unknown[]) => unknown } = {};
-	const sandbox: Record<string, unknown> = {
-		exports: exportsObj,
-		require: (id: string) => {
-			if (id === 'svelte') return customSvelte;
-			if (id === 'svelte/internal/client') return svelteClient;
-			if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations') {
-				return {};
+	const PageClient = loadSvelteClientComponent(clientScriptJs, {
+		allowlist: createPageModulePreset({
+			svelte: customSvelte,
+			'#lib/motion.ts': {
+				...defaultMotionStub,
+				prefersReducedMotion: () => true
 			}
-			if (id === '@lucide/svelte') return iconProxy;
-			if (id === '#lib/focus.ts') {
-				return {
-					...nodeRequire('#lib/focus.ts'),
-					activeFocusedElement: () => null,
-					focusTrap: () => ({}),
-					busyAction: () => ({}),
-					focusHandoff: () => ({}),
-					focusFirstMatching: () => false,
-					focusFirstInvalid: () => false
-				};
-			}
-			if (id === '#lib/motion.ts') {
-				return {
-					backdropMotion: () => ({}),
-					dialogMotion: () => ({}),
-					revealMotion: () => ({}),
-					fadeMotion: () => ({}),
-					motionDuration: () => 0,
-					prefersReducedMotion: () => true
-				};
-			}
-			if (id === '#lib/components/RecipeImport.svelte') {
-				return {
-					__esModule: true,
-					default: noopComponent,
-					emptyImportSession: importSessionMod.emptyImportSession
-				};
-			}
-			if (id.endsWith('.svelte')) return noopComponent;
-			return nodeRequire(id);
-		},
-		Date: FakeDate,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		TypeError,
-		RangeError,
-		DOMException,
-		Promise,
-		URL,
-		Response,
-		Request,
-		Headers,
-		AbortController,
-		AbortSignal,
-		crypto,
-		console,
-		queueMicrotask,
-		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
-		clearTimeout,
-		setInterval: (fn: () => void) => {
-			intervals.push(fn);
-			return intervals.length;
-		},
-		clearInterval: () => {},
-		localStorage: storage,
-		sessionStorage: sessionStore,
-		navigator: { onLine: true },
-		document: {
-			get hidden() {
-				return visibilityState === 'hidden';
+		}),
+		globals: {
+			__captureForegroundSyncPage: (captured: typeof pageApi) => {
+				pageApi = captured;
 			},
-			get visibilityState() {
-				return visibilityState;
-			},
-			documentElement: { dataset: {}, classList: { toggle: () => {} } },
-			querySelector: () => null,
-			getElementById: () => null,
-			addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
-				if (!documentListeners.has(type)) documentListeners.set(type, new Set());
-				documentListeners.get(type)!.add(fn);
-			},
-			removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
-				documentListeners.get(type)?.delete(fn);
-			}
-		},
-		window: {
-			localStorage: storage,
-			sessionStorage: sessionStore,
-			location: { href: 'http://127.0.0.1:5173/', assign: () => {}, reload: () => {} },
-			history: { replaceState: () => {} },
-			scrollTo: () => {},
+			Date: FakeDate,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			TypeError,
+			RangeError,
+			DOMException,
+			Promise,
+			URL,
+			Response,
+			Request,
+			Headers,
+			AbortController,
+			AbortSignal,
+			crypto,
+			console,
+			queueMicrotask,
+			setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
+			clearTimeout,
 			setInterval: (fn: () => void) => {
 				intervals.push(fn);
 				return intervals.length;
 			},
-			matchMedia: () => ({
-				matches: false,
-				addEventListener: () => {},
-				removeEventListener: () => {}
-			}),
-			addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
-				if (!windowListeners.has(type)) windowListeners.set(type, new Set());
-				windowListeners.get(type)!.add(fn);
+			clearInterval: () => {},
+			localStorage: storage,
+			sessionStorage: sessionStore,
+			navigator: { onLine: true },
+			document: {
+				get hidden() {
+					return visibilityState === 'hidden';
+				},
+				get visibilityState() {
+					return visibilityState;
+				},
+				documentElement: { dataset: {}, classList: { toggle: () => {} } },
+				querySelector: () => null,
+				getElementById: () => null,
+				addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+					if (!documentListeners.has(type)) documentListeners.set(type, new Set());
+					documentListeners.get(type)!.add(fn);
+				},
+				removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+					documentListeners.get(type)?.delete(fn);
+				}
 			},
-			removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
-				windowListeners.get(type)?.delete(fn);
-			}
-		},
-		fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
-			const pathname =
-				input instanceof URL
-					? input.pathname
-					: new URL(typeof input === 'string' ? input : input.url, 'http://127.0.0.1:5173')
-							.pathname;
-			if (pathname === '/api/auth') {
-				return new Response(
-					JSON.stringify({ user: sharedUser, authMode: 'local', capabilities: {} }),
-					{ status: 200, headers: { 'content-type': 'application/json' } }
-				);
-			}
-			if (pathname === '/api/state') {
-				if ((init?.method ?? 'GET') === 'PUT') {
-					statePuts += 1;
-					const parsed = JSON.parse(String(init?.body ?? '{}'));
-					pageServer = structuredClone(parsed.state);
-					pageEtag = `"page-put-${statePuts}"`;
-					return new Response(JSON.stringify({ state: pageServer }), {
+			window: {
+				localStorage: storage,
+				sessionStorage: sessionStore,
+				location: { href: 'http://127.0.0.1:5173/', assign: () => {}, reload: () => {} },
+				history: { replaceState: () => {} },
+				scrollTo: () => {},
+				setInterval: (fn: () => void) => {
+					intervals.push(fn);
+					return intervals.length;
+				},
+				matchMedia: () => ({
+					matches: false,
+					addEventListener: () => {},
+					removeEventListener: () => {}
+				}),
+				addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+					if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+					windowListeners.get(type)!.add(fn);
+				},
+				removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+					windowListeners.get(type)?.delete(fn);
+				}
+			},
+			fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+				const pathname =
+					input instanceof URL
+						? input.pathname
+						: new URL(typeof input === 'string' ? input : input.url, 'http://127.0.0.1:5173')
+								.pathname;
+				if (pathname === '/api/auth') {
+					return new Response(
+						JSON.stringify({ user: sharedUser, authMode: 'local', capabilities: {} }),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					);
+				}
+				if (pathname === '/api/state') {
+					if ((init?.method ?? 'GET') === 'PUT') {
+						const reqHeaders = new Headers(init?.headers);
+						const ifMatch = reqHeaders.get('If-Match');
+						if (ifMatch && ifMatch !== pageEtag) {
+							return new Response(JSON.stringify({ error: 'Precondition failed' }), {
+								status: 412,
+								headers: { 'content-type': 'application/json' }
+							});
+						}
+						statePuts += 1;
+						const parsed = JSON.parse(String(init?.body ?? '{}'));
+						pageServer = structuredClone(parsed.state);
+						pageEtag = `"page-put-${statePuts}"`;
+						return new Response(JSON.stringify({ state: pageServer }), {
+							status: 200,
+							headers: { 'content-type': 'application/json', etag: pageEtag }
+						});
+					}
+					stateGets += 1;
+					return new Response(
+						JSON.stringify({
+							state: pageServer,
+							userId: sharedUser.id,
+							householdId: sharedUser.householdId
+						}),
+						{ status: 200, headers: { 'content-type': 'application/json', etag: pageEtag } }
+					);
+				}
+				if (pathname === '/api/models') {
+					return new Response(JSON.stringify({ providers: [] }), {
 						status: 200,
-						headers: { 'content-type': 'application/json', etag: pageEtag }
+						headers: { 'content-type': 'application/json' }
 					});
 				}
-				stateGets += 1;
 				return new Response(
-					JSON.stringify({
-						state: pageServer,
-						userId: sharedUser.id,
-						householdId: sharedUser.householdId
-					}),
-					{ status: 200, headers: { 'content-type': 'application/json', etag: pageEtag } }
+					JSON.stringify({ configured: false, mode: 'unavailable', accounts: [] }),
+					{
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					}
 				);
 			}
-			if (pathname === '/api/models') {
-				return new Response(JSON.stringify({ providers: [] }), {
-					status: 200,
-					headers: { 'content-type': 'application/json' }
-				});
-			}
-			return new Response(
-				JSON.stringify({ configured: false, mode: 'unavailable', accounts: [] }),
-				{
-					status: 200,
-					headers: { 'content-type': 'application/json' }
-				}
-			);
 		}
-	};
-	sandbox.globalThis = sandbox;
-	sandbox.__captureForegroundSyncPage = (captured: typeof pageApi) => {
-		pageApi = captured;
-	};
-	runInNewContext(clientScriptJs, sandbox);
+	});
 
 	const cleanups: Array<() => void> = [];
 	const dispose = svelteClient.effect_root(() => {
-		exportsObj.default!(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+		PageClient(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 		for (const fn of mountCallbacks) {
 			const cleanup = fn();
 			if (typeof cleanup === 'function') cleanups.push(cleanup);
@@ -7637,10 +8628,10 @@ test('six 30-second foreground ticks synchronize two idle household devices whil
 		pageApi.editingRecipe = structuredClone(seedRecipes[0]);
 		pageApi.editingRecipe.title = 'Unsaved Chef Draft';
 		pageApi.importSession = {
-			...importSessionMod.emptyImportSession(),
+			...emptyImportSession(),
 			text: '2 cups flour\n1 tsp salt'
 		};
-		svelteClient.flushSync?.();
+		svelteClient.flush();
 
 		fakeNow += 30_000;
 		pageServer = structuredClone(pageServer);
@@ -7668,8 +8659,8 @@ test('six 30-second foreground ticks synchronize two idle household devices whil
 		// Clearing non-inline drafts and clicking Sync now commits inline edits (pantryDraft + editingShoppingDraft)
 		// and reconciles them with the partner's Tahini update!
 		pageApi.editingRecipe = null;
-		pageApi.importSession = importSessionMod.emptyImportSession();
-		svelteClient.flushSync?.();
+		pageApi.importSession = emptyImportSession();
+		svelteClient.flush();
 
 		const manualPromise = pageApi.syncKitchenNow();
 		await manualPromise;

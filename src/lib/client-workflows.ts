@@ -3,7 +3,7 @@ import {
 	type CatalogProvider,
 	type ConnectionModel
 } from '#lib/ai-connections.ts';
-import { createNewUserState, defaultPreferences } from '#lib/data.ts';
+import { createNewUserState, createUnhydratedState, defaultPreferences } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { clearSampleData, hasSampleData } from '#lib/kitchen-workflows.ts';
 import { canonicalEqual, mergeKitchenStates } from '#lib/offline-sync.ts';
@@ -29,17 +29,6 @@ export type ChatGPTConnectionSummary = {
 	accounts: ChatGPTAccountSummary[];
 };
 
-export type SettledValue<T> =
-	{ status: 'fulfilled'; value: T } | { status: 'rejected'; reason: unknown };
-
-function settle<T>(promise: Promise<T>): Promise<SettledValue<T>> {
-	return promise.then(
-		(value) => ({ status: 'fulfilled' as const, value }),
-		(reason) => ({ status: 'rejected' as const, reason })
-	);
-}
-
-/** Reconcile saved AI preferences against the latest server ChatGPT connection status. */
 export function reconcileChatGPTPreferences(
 	preferences: Preferences,
 	chatGPT: ChatGPTConnectionSummary
@@ -62,6 +51,42 @@ export function reconcileChatGPTPreferences(
 	}
 }
 
+export type SettledValue<T> =
+	{ status: 'fulfilled'; value: T } | { status: 'rejected'; reason: unknown };
+
+function settle<T>(promise: Promise<T>): Promise<SettledValue<T>> {
+	return promise.then(
+		(value) => ({ status: 'fulfilled' as const, value }),
+		(reason) => ({ status: 'rejected' as const, reason })
+	);
+}
+
+/** Resolve the active or fallback personal ChatGPT account without mutating saved preferences. */
+export function resolveChatGPTAccount<T extends ChatGPTAccountSummary>(
+	preferences: Pick<Preferences, 'chatgptAccountId'>,
+	accounts: readonly T[]
+): T | undefined {
+	const personalAccounts = accounts.filter((account) => account.id !== HOST_CONNECTION_ID);
+	if (!personalAccounts.length) return undefined;
+	const preferredId = preferences.chatgptAccountId?.trim();
+	if (preferredId && preferredId !== HOST_CONNECTION_ID) {
+		const matching = personalAccounts.find((account) => account.id === preferredId);
+		if (matching) return matching;
+	}
+	return (
+		personalAccounts.find((account) => account.connected && account.planEnabled) ??
+		personalAccounts[0]
+	);
+}
+
+/** Return the resolved personal ChatGPT account ID without mutating saved preferences. */
+export function resolveChatGPTAccountId(
+	preferences: Pick<Preferences, 'chatgptAccountId'>,
+	accounts: readonly ChatGPTAccountSummary[]
+): string | undefined {
+	return resolveChatGPTAccount(preferences, accounts)?.id;
+}
+
 const fallbackNotifiedUsers = new Set<string>();
 
 /** True when a user has saved non-default personal AI settings beyond starter defaults or sanitized host state. */
@@ -69,7 +94,8 @@ export function hasSavedPersonalAIConfig(
 	preferences: Pick<Preferences, 'provider' | 'model' | 'chatgptAccountId' | 'reasoning'>,
 	chatGPT?: ChatGPTConnectionSummary
 ): boolean {
-	if (preferences.chatgptAccountId && preferences.chatgptAccountId !== HOST_CONNECTION_ID) {
+	const preferredId = preferences.chatgptAccountId?.trim();
+	if (preferredId && preferredId !== HOST_CONNECTION_ID) {
 		return true;
 	}
 	if (
@@ -147,12 +173,14 @@ export function entitledChatGPTAccountId(
 	host?: { model: string } | null
 ): string | null {
 	if (host && !preferences.usePersonalAI) return null;
-	const accountId = preferences.chatgptAccountId;
-	if (preferences.provider !== 'chatgpt' || !accountId || accountId === HOST_CONNECTION_ID) {
+	if (
+		preferences.provider !== 'chatgpt' ||
+		preferences.chatgptAccountId?.trim() === HOST_CONNECTION_ID
+	) {
 		return null;
 	}
-	const account = accounts.find((candidate) => candidate.id === accountId);
-	return account?.connected && account.planEnabled ? accountId : null;
+	const account = resolveChatGPTAccount(preferences, accounts);
+	return account?.connected && account.planEnabled ? account.id : null;
 }
 
 /**
@@ -163,6 +191,7 @@ export function entitledChatGPTAccountId(
  */
 export async function runSignedInHydration<TState, TConnections>(options: {
 	returnFromChatGPT: boolean;
+	bundledState?: TState | null;
 	fetchState: () => Promise<TState>;
 	fetchConnections: () => Promise<TConnections>;
 	adoptState: (saved: TState) => void;
@@ -171,7 +200,10 @@ export async function runSignedInHydration<TState, TConnections>(options: {
 	onConnectionsError: (error: unknown) => void;
 }): Promise<void> {
 	const connectionsTask = options.returnFromChatGPT ? null : settle(options.fetchConnections());
-	const saved = await options.fetchState();
+	const saved =
+		options.bundledState !== undefined && options.bundledState !== null
+			? options.bundledState
+			: await options.fetchState();
 	options.adoptState(saved);
 	if (options.returnFromChatGPT) {
 		await options.openSettings();
@@ -249,7 +281,7 @@ export async function runConcurrentModelCatalog(options: {
 export async function runOpenSettingsWorkflow(options: {
 	initialUserId: string | null;
 	getCurrentUserId: () => string | null;
-	refreshAuth: () => Promise<{ stateLoaded?: boolean }>;
+	refreshAuth: () => Promise<{ stateLoaded?: boolean; sessionExpired?: boolean }>;
 	revalidateState?: () => Promise<unknown> | void;
 	loadConnectionsAndCatalog: () => Promise<void>;
 	onReadyToFocus?: () => Promise<void>;
@@ -271,6 +303,7 @@ export async function runOpenSettingsWorkflow(options: {
 	}
 	const currentUserId = options.getCurrentUserId();
 	if (!currentUserId) return;
+	if (authResult.status === 'fulfilled' && Boolean(authResult.value.sessionExpired)) return;
 
 	const authReloadedState =
 		authResult.status === 'fulfilled' && Boolean(authResult.value.stateLoaded);
@@ -319,6 +352,9 @@ export async function runOpenSettingsWorkflow(options: {
  */
 export async function runHouseholdTransition<
 	TRoster extends {
+		user?: User | null;
+		state?: AppState | null;
+		etag?: string | null;
 		members?: unknown[];
 		invites?: unknown[];
 		canManage?: boolean;
@@ -326,15 +362,28 @@ export async function runHouseholdTransition<
 	TState
 >(options: {
 	mutateHousehold: () => Promise<TRoster>;
-	onMutated: () => void;
+	onMutated: (roster: TRoster) => void;
+	adoptBundledTransition?: (transition: {
+		user: User;
+		state: AppState;
+		etag: string | null;
+	}) => void;
 	refreshAuth: () => Promise<{ stateLoaded?: boolean }>;
 	fetchState: () => Promise<TState>;
 	adoptState: (state: TState) => void;
 	applyRoster: (roster: TRoster) => void;
 }): Promise<void> {
 	const roster = await options.mutateHousehold();
-	options.onMutated();
+	options.onMutated(roster);
 	options.applyRoster(roster);
+	if (roster.user && 'state' in roster && options.adoptBundledTransition) {
+		options.adoptBundledTransition({
+			user: roster.user,
+			state: roster.state || createNewUserState(),
+			etag: typeof roster.etag === 'string' && roster.etag ? roster.etag : null
+		});
+		return;
+	}
 	const auth = await options.refreshAuth();
 	if (!auth.stateLoaded) {
 		const state = await options.fetchState();
@@ -348,7 +397,7 @@ export async function runHouseholdTransition<
  */
 export async function runReconnectWorkflow<TState = { state?: AppState | null }>(options: {
 	hadPreviousUser: boolean;
-	refreshAuth: () => Promise<{ stateLoaded?: boolean }>;
+	refreshAuth: () => Promise<{ stateLoaded?: boolean; sessionExpired?: boolean }>;
 	getCurrentUser: () => User | null;
 	onSignedOut: () => void;
 	restoreContext: (user: User) => void;
@@ -358,6 +407,7 @@ export async function runReconnectWorkflow<TState = { state?: AppState | null }>
 	retrySync: () => Promise<void>;
 }): Promise<void> {
 	const auth = await options.refreshAuth();
+	if (auth.sessionExpired) return;
 	const currentUser = options.getCurrentUser();
 	if (!currentUser) {
 		options.onSignedOut();
@@ -444,14 +494,18 @@ export function prepareGuestKitchenForAuth(
 export async function runLocalAuthenticateWorkflow(options: {
 	authMode: string;
 	getKitchen: () => AppState;
-	authenticateRequest: () => Promise<{ user: User }>;
-	onAuthenticated: (user: User, initialKitchen: AppState) => void;
-	stageGuestKitchen: (guestKitchen: AppState) => void;
+	authenticateRequest: () => Promise<{
+		user: User;
+		state?: AppState | null;
+		etag?: string | null;
+	}>;
+	onAuthenticated: (user: User, initialKitchen: AppState, newAccountBaseline?: AppState) => void;
+	stageGuestKitchen: (guestKitchen: AppState, newAccountBaseline: AppState) => void;
 	hasSyncError: () => boolean;
 	clearGuestStorage: () => void;
-	fetchState: () => Promise<{ state?: AppState | null }>;
-	createState: (state: AppState) => Promise<{ state?: AppState | null }>;
-	adoptKitchen: (state: AppState) => void;
+	fetchState: () => Promise<{ state?: AppState | null; etag?: string | null }>;
+	createState: (state: AppState) => Promise<{ state?: AppState | null; etag?: string | null }>;
+	adoptKitchen: (state: AppState, etag?: string | null) => void;
 	hasPendingSnapshot: () => boolean;
 	syncKitchen: () => Promise<void>;
 	isOnline: () => boolean;
@@ -464,33 +518,41 @@ export async function runLocalAuthenticateWorkflow(options: {
 		options.getKitchen(),
 		options.now
 	);
+	const newAccountBaseline = guestKitchen ? createNewUserState() : undefined;
 	const result = await options.authenticateRequest();
 	const authenticatedUser = result.user;
-	options.onAuthenticated(authenticatedUser, guestKitchen ?? createNewUserState());
-	if (guestKitchen) {
-		options.stageGuestKitchen(guestKitchen);
+	options.onAuthenticated(
+		authenticatedUser,
+		guestKitchen ?? createUnhydratedState(),
+		newAccountBaseline
+	);
+	if (guestKitchen && newAccountBaseline) {
+		options.stageGuestKitchen(guestKitchen, newAccountBaseline);
 		if (!options.hasSyncError()) {
 			options.clearGuestStorage();
 		}
 	}
 	let stateLoaded = false;
 	try {
-		const saved = await options.fetchState();
+		const saved =
+			result.state !== undefined
+				? { state: result.state, etag: result.etag ?? null }
+				: await options.fetchState();
 		if (guestKitchen) {
-			options.adoptKitchen(saved.state || createNewUserState());
+			options.adoptKitchen(saved.state || newAccountBaseline!, saved.etag);
 			if (!saved.state && !options.hasPendingSnapshot()) {
 				const created = await options.createState(guestKitchen);
-				options.adoptKitchen(created.state || guestKitchen);
+				options.adoptKitchen(created.state || guestKitchen, created.etag);
 			} else {
 				await options.syncKitchen();
 			}
 		} else if (saved.state) {
-			options.adoptKitchen(saved.state);
+			options.adoptKitchen(saved.state, saved.etag);
 			if (options.isOnline() && options.hasPendingSnapshot()) await options.retrySync();
 		} else {
 			const initial = createNewUserState();
 			const created = await options.createState(initial);
-			options.adoptKitchen(created.state || initial);
+			options.adoptKitchen(created.state || initial, created.etag);
 			if (options.isOnline() && options.hasPendingSnapshot()) await options.retrySync();
 		}
 		stateLoaded = true;

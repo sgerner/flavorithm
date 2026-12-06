@@ -7,7 +7,7 @@
 	let {
 		kitchen,
 		online,
-		ready,
+		ready = true,
 		pending,
 		syncing,
 		conflicts,
@@ -18,11 +18,16 @@
 		lastCheckedAt = null,
 		now,
 		revalidating = false,
-		error = ''
+		sessionExpired = false,
+		signIn,
+		discardRecovery,
+		detachedRecovery = false,
+		error = '',
+		quarantined = false
 	}: {
 		kitchen: AppState;
 		online: boolean;
-		ready: boolean;
+		ready?: boolean;
 		pending: boolean;
 		syncing: boolean;
 		conflicts: SyncConflict[];
@@ -33,15 +38,31 @@
 		lastCheckedAt?: number | null;
 		now?: number;
 		revalidating?: boolean;
+		sessionExpired?: boolean;
+		signIn?: () => void;
+		discardRecovery?: () => void;
+		detachedRecovery?: boolean;
 		error?: string;
+		quarantined?: boolean;
 	} = $props();
 	const reviewPanelId = $props.id();
 	let review = $state(false);
-	let saved = $derived(online && ready && !pending && !syncing && !conflicts.length && !error);
+	let saved = $derived(
+		online &&
+			ready &&
+			!sessionExpired &&
+			!pending &&
+			!syncing &&
+			!conflicts.length &&
+			!error &&
+			!detachedRecovery
+	);
 	let busySyncing = $derived(syncing || revalidating);
-	let showSyncNow = $derived(ready && !conflicts.length && !error);
+	let showSyncNow = $derived(
+		ready && !sessionExpired && !conflicts.length && !error && !detachedRecovery
+	);
 	let lastCheckedCopy = $derived.by(() => {
-		if (lastCheckedAt === null || lastCheckedAt === undefined) return '';
+		if (sessionExpired || lastCheckedAt === null || lastCheckedAt === undefined) return '';
 		const referenceNow =
 			now !== undefined ? now : typeof Date !== 'undefined' ? Date.now() : lastCheckedAt;
 		const elapsedMs = referenceNow > lastCheckedAt ? referenceNow - lastCheckedAt : 0;
@@ -54,7 +75,7 @@
 		const elapsedDays = (elapsedHours / 24) | 0;
 		return `Checked ${elapsedDays}d ago`;
 	});
-	let reviewOpen = $derived(review && conflicts.length > 0);
+	let reviewOpen = $derived(!sessionExpired && review && conflicts.length > 0);
 	let conflictLabels = $derived.by(() => {
 		const counts = new Map<string, number>();
 		return conflicts.map((conflict) => {
@@ -163,7 +184,16 @@
 			{#if saved}
 				<span>Kitchen saved</span>
 			{:else if !online}<CloudOff size={18} aria-hidden="true" /><span
-					>Offline{pending ? ' · Changes pending on this device' : ''}</span
+					>Offline{pending
+						? ' · Changes pending on this device'
+						: detachedRecovery
+							? ' · Previous household recovery data saved on this device'
+							: ''}</span
+				>
+			{:else if sessionExpired}<span
+					>{pending
+						? 'Session expired · Changes saved on this device'
+						: 'Session expired · Sign in again to sync'}</span
 				>
 			{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
 			{:else if syncing}<RefreshCw size={18} aria-hidden="true" /><span>Syncing your kitchen…</span>
@@ -179,7 +209,11 @@
 							? 'Kitchen sync failed. No pending changes are queued.'
 							: 'Kitchen storage or sync needs attention. No pending changes are queued.'}</span
 				>
-			{:else}<span>Kitchen sync has not finished. Retry sync to load your kitchen.</span>{/if}
+			{:else if !ready}<span>Kitchen sync has not finished. Retry sync to load your kitchen.</span>
+			{:else}<span
+					>Unsynced data from a previous household is saved on this device. Back it up or discard it
+					when ready.</span
+				>{/if}
 		</div>
 		{#if lastCheckedCopy}
 			<span class="sync-last-checked muted">· {lastCheckedCopy}</span>
@@ -197,23 +231,41 @@
 		>
 	{/if}
 	{#if !saved}
-		{#if error}<p class="error" role="alert">{error}</p>{/if}
-		{#if conflicts.length}
+		{#if error && (!sessionExpired || error !== 'Authentication required')}<p
+				class="error"
+				role="alert"
+			>
+				{error}
+			</p>{/if}
+		{#if sessionExpired && signIn}
+			<button class="primary" type="button" onclick={signIn}>Sign in to unlock</button>
+		{:else if conflicts.length}
 			<DisclosureButton
 				class="secondary"
 				expanded={reviewOpen}
 				controls={reviewOpen ? reviewPanelId : undefined}
 				onclick={() => (review = !review)}>Review changes</DisclosureButton
 			>
-		{:else if !showSyncNow && online && !syncing}<button
+		{:else if !showSyncNow && online && !syncing && (!ready || pending || Boolean(error))}<button
 				class="secondary"
 				type="button"
 				use:focusHandoff={{ fallback: '#kitchen-content' }}
 				onclick={retry}>Retry sync</button
 			>{/if}
-		{#if (pending || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
-			<button class="secondary" type="button" onclick={exportPending}
-				><Download size={16} /> Back up my changes</button
+		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (ready && Boolean(error)) || (Boolean(error) && error !== 'Could not load your kitchen.')) && !reviewOpen}
+			<button
+				class="secondary"
+				type="button"
+				use:focusHandoff={{ fallback: '#kitchen-content' }}
+				onclick={exportPending}><Download size={16} /> Back up my changes</button
+			>
+		{/if}
+		{#if !sessionExpired && detachedRecovery && discardRecovery && !reviewOpen}
+			<button
+				class="secondary"
+				type="button"
+				use:focusHandoff={{ fallback: '#kitchen-content' }}
+				onclick={discardRecovery}>Discard recovery data</button
 			>
 		{/if}
 		{#if reviewOpen}
