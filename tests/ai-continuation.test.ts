@@ -38,7 +38,6 @@ import * as dataMod from '../src/lib/data.ts';
 import { defaultPreferences } from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
-import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
@@ -46,7 +45,6 @@ import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
-import * as listEditorsMod from '../src/lib/list-editors.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -55,13 +53,25 @@ import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
-import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import type { ResumeDialog } from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
 import * as voiceControllerMod from '../src/lib/voice-controller.ts';
+import * as focusMod from '../src/lib/focus.ts';
+import type { StagedPantryItem } from '../src/lib/kitchen-workflows.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
+import * as stateSchemaMod from '../src/lib/state-schema.ts';
+
+function stagedPantrySummary(items: StagedPantryItem[]) {
+	return Array.from(items, ({ name, quantity, unit, category }) => ({
+		name,
+		quantity,
+		unit,
+		category
+	}));
+}
 
 const userA: User = {
 	id: 'user-a',
@@ -624,6 +634,7 @@ function injectContinuationHook(svelteSource: string): string {
 		set pendingAIContinuation(value: PendingAIContinuation | null) { pendingAIContinuation = value; },
 		get stagedScanFile() { return stagedScanFile; },
 		set stagedScanFile(value: File | null) { stagedScanFile = value; },
+		get stagedScanItems() { return stagedScanItems; },
 		get pantryInput() { return pantryInput; },
 		set pantryInput(value: string) { pantryInput = value; },
 		get pantryDraft() { return pantryDraft; },
@@ -852,6 +863,7 @@ type PageContinuationApi = {
 	};
 	pendingAIContinuation: PendingAIContinuation | null;
 	stagedScanFile: File | null;
+	stagedScanItems: StagedPantryItem[];
 	pantryInput: string;
 	pantryDraft: PantryDraft | null;
 	importSession: importSessionMod.ImportSession;
@@ -1141,15 +1153,13 @@ function createReactivePage(options?: {
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
-		'#lib/state-schema.ts': stateSchemaMod,
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/HostAIDefault.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/AccountDialogs.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/HouseholdDialogs.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/SearchPicker.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
@@ -1157,8 +1167,6 @@ function createReactivePage(options?: {
 		'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/PantryView.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/ShoppingView.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
@@ -1422,7 +1430,9 @@ test('finishSettings resumes all five AI workflows when ready while closeDialog 
 		assert.equal(api.modal, 'pantry');
 		assert.equal(api.stagedScanFile, null);
 		assert.equal(api.pendingAIContinuation, null);
-		assert.match(api.pantryInput, /4 each Roma tomatoes \[Produce\]/);
+		assert.deepEqual(stagedPantrySummary(api.stagedScanItems), [
+			{ name: 'Roma tomatoes', quantity: 4, unit: 'each', category: 'Produce' }
+		]);
 
 		// 5. nutrition continuation via finishSettings (Done) restores RecipeDetail on Nutrition facts tab
 		api.selected = null;
@@ -2564,7 +2574,6 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/focus.ts': {
 			...focusMod,
-			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -4452,10 +4461,10 @@ test('scanPantryPhoto wraps custom units, addIngredients counts rejected segment
 		// 1. Vision scan wraps custom unit in parentheses while keeping registered units unwrapped
 		const photo = new File([new Uint8Array([1, 2, 3])], 'fridge.png', { type: 'image/png' });
 		await api.scanPantryPhoto(photo);
-		assert.equal(
-			api.pantryInput,
-			'2 (punnet) strawberries [Produce]\n3 jar marinara sauce [Pantry]'
-		);
+		assert.deepEqual(stagedPantrySummary(api.stagedScanItems), [
+			{ name: 'strawberries', quantity: 2, unit: 'punnet', category: 'Produce' },
+			{ name: 'marinara sauce', quantity: 3, unit: 'jar', category: 'Pantry' }
+		]);
 		await api.addIngredients();
 		const berries = api.kitchen.pantry.find((item) => item.name === 'strawberries');
 		const marinara = api.kitchen.pantry.find((item) => item.name === 'marinara sauce');
@@ -4563,6 +4572,7 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			...focusMod,
 			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
@@ -4584,6 +4594,7 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
@@ -4602,10 +4613,15 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/modal-preloader.ts': modalPreloaderMod,
-		'#lib/recipe-scraper.ts': scraperMod,
-		'#lib/list-editors.ts': listEditorsMod,
-		'#lib/search-picker.ts': searchPickerMod,
-		'#lib/state-schema.ts': stateSchemaMod
+		'#lib/recipe-scraper.ts': scraperMod
+	};
+	scanSsrModMap['#lib/components/DisclosureButton.svelte'] = {
+		__esModule: true,
+		default: noopComponent
+	};
+	scanSsrModMap['#lib/components/ToggleButton.svelte'] = {
+		__esModule: true,
+		default: noopComponent
 	};
 	const compileSsrComponent = (filename: string) => {
 		const childJs = ts.transpileModule(
@@ -4615,9 +4631,6 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		const childExports: Record<string, unknown> = {};
 		const childSandbox: Record<string, unknown> = {
 			exports: childExports,
-			Date,
-			JSON,
-			encodeURIComponent,
 			Boolean,
 			Number,
 			String,
@@ -4644,6 +4657,12 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 	const formFieldSsr = compileSsrComponent('src/lib/components/FormField.svelte');
 	scanSsrModMap['#lib/components/FormField.svelte'] = formFieldSsr;
 	scanSsrModMap['./FormField.svelte'] = formFieldSsr;
+	scanSsrModMap['#lib/components/PantryView.svelte'] = compileSsrComponent(
+		'src/lib/components/PantryView.svelte'
+	);
+	scanSsrModMap['#lib/components/ShoppingView.svelte'] = compileSsrComponent(
+		'src/lib/components/ShoppingView.svelte'
+	);
 	const dialogCloseSsr = compileSsrComponent('src/lib/components/DialogCloseButton.svelte');
 	scanSsrModMap['#lib/components/DialogCloseButton.svelte'] = dialogCloseSsr;
 	scanSsrModMap['./DialogCloseButton.svelte'] = dialogCloseSsr;
@@ -4660,16 +4679,6 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 	);
 	scanSsrModMap['#lib/components/RecipeImport.svelte'] = compileSsrComponent(
 		'src/lib/components/RecipeImport.svelte'
-	);
-	const toggleButtonSsr = compileSsrComponent('src/lib/components/ToggleButton.svelte');
-	scanSsrModMap['#lib/components/ToggleButton.svelte'] = toggleButtonSsr;
-	const disclosureButtonSsr = compileSsrComponent('src/lib/components/DisclosureButton.svelte');
-	scanSsrModMap['#lib/components/DisclosureButton.svelte'] = disclosureButtonSsr;
-	scanSsrModMap['#lib/components/PantryView.svelte'] = compileSsrComponent(
-		'src/lib/components/PantryView.svelte'
-	);
-	scanSsrModMap['#lib/components/ShoppingView.svelte'] = compileSsrComponent(
-		'src/lib/components/ShoppingView.svelte'
 	);
 
 	const renderPageHtml = (setup: (api: PageContinuationApi) => void) => {
@@ -4904,7 +4913,9 @@ test('scan completion behind RecipeEditor, RecipeDetail, ButlerChat, other modal
 		await api.scanPantryPhoto(photo);
 		assert.equal(api.modal, '');
 		assert.equal(api.editingRecipe?.id, 'ramen');
-		assert.equal(api.pantryInput, '250 g shiitake mushrooms [Produce]');
+		assert.deepEqual(stagedPantrySummary(api.stagedScanItems), [
+			{ name: 'shiitake mushrooms', quantity: 250, unit: 'g', category: 'Produce' }
+		]);
 		assert.equal(api.scanReviewReady, true);
 		assert.equal(api.toastMessage, 'Ingredients spotted. Review them when you’re ready.');
 		assert.equal(api.toastActionLabel, 'Review ingredients');
@@ -5105,7 +5116,7 @@ test('in-flight and completed background scans stay strictly scoped to the origi
 		unblockVision();
 		await inFlight;
 		assert.equal(api.user?.householdId, 'house-b');
-		assert.equal(api.pantryInput, '');
+		assert.equal(api.stagedScanItems.length, 0);
 		assert.equal(api.scanReviewReady, false);
 		assert.notEqual(api.toastActionLabel, 'Review ingredients');
 
@@ -5117,7 +5128,9 @@ test('in-flight and completed background scans stay strictly scoped to the origi
 		api.apiKey = 'sk-ready';
 		api.butlerOpen = true;
 		await api.scanPantryPhoto(photo);
-		assert.equal(api.pantryInput, '5 each heirloom carrots [Produce]');
+		assert.deepEqual(stagedPantrySummary(api.stagedScanItems), [
+			{ name: 'heirloom carrots', quantity: 5, unit: 'each', category: 'Produce' }
+		]);
 		assert.equal(api.scanReviewReady, true);
 		assert.equal(api.toastActionLabel, 'Review ingredients');
 		const staleReviewCallback = api.toastUndo;
@@ -5126,7 +5139,7 @@ test('in-flight and completed background scans stay strictly scoped to the origi
 		api.joinCode = 'INVITE-JOIN-1234';
 		await api.join(true);
 		assert.equal(api.user?.householdId, 'house-joined');
-		assert.equal(api.pantryInput, '');
+		assert.equal(api.stagedScanItems.length, 0);
 		assert.equal(api.scanReviewReady, false);
 		assert.notEqual(api.toastActionLabel, 'Review ingredients');
 
@@ -5134,7 +5147,7 @@ test('in-flight and completed background scans stay strictly scoped to the origi
 		staleReviewCallback!();
 		api.openScanReview(`${userA.id}:house-b`);
 		assert.notEqual(api.modal, 'pantry');
-		assert.equal(api.pantryInput, '');
+		assert.equal(api.stagedScanItems.length, 0);
 
 		// 3. Leaving household and signing out also clear completed background scan review state
 		api.kitchen.preferences.provider = 'openai';
@@ -5145,7 +5158,7 @@ test('in-flight and completed background scans stay strictly scoped to the origi
 		assert.equal(api.scanReviewReady, true);
 		await api.leaveHousehold();
 		assert.equal(api.user?.householdId, 'house-solo');
-		assert.equal(api.pantryInput, '');
+		assert.equal(api.stagedScanItems.length, 0);
 		assert.equal(api.scanReviewReady, false);
 
 		api.kitchen.preferences.provider = 'openai';
@@ -5156,7 +5169,7 @@ test('in-flight and completed background scans stay strictly scoped to the origi
 		assert.equal(api.scanReviewReady, true);
 		await api.logout();
 		assert.equal(api.user, null);
-		assert.equal(api.pantryInput, '');
+		assert.equal(api.stagedScanItems.length, 0);
 		assert.equal(api.scanReviewReady, false);
 	} finally {
 		harness.dispose();
@@ -5330,6 +5343,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 				'@lucide/svelte': iconProxy,
 				'#lib/cover-upload.ts': coverUploadMod,
 				'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}) },
+				...focusMod,
 				'#lib/form-validation.ts': formValidationMod,
 				'#lib/import-session.ts': importSessionMod,
 				'#lib/motion.ts': { revealMotion: () => ({}) },
@@ -5699,6 +5713,7 @@ test('RecipeImport autoCapture starts extraction immediately, supports instant C
 				'@lucide/svelte': iconProxy,
 				'#lib/cover-upload.ts': coverUploadMod,
 				'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}) },
+				...focusMod,
 				'#lib/form-validation.ts': formValidationMod,
 				'#lib/import-session.ts': importSessionMod,
 				'#lib/motion.ts': { revealMotion: () => ({}) },
@@ -5885,7 +5900,9 @@ test('authenticate clears busy before resuming staged photo scan and preserves #
 		assert.equal(aiPayloads[0].action, 'vision');
 		assert.equal(api.modal, 'pantry');
 		assert.equal(api.stagedScanFile, null);
-		assert.match(api.pantryInput, /200 g Baby spinach \[Produce\]/);
+		assert.deepEqual(stagedPantrySummary(api.stagedScanItems), [
+			{ name: 'Baby spinach', quantity: 200, unit: 'g', category: 'Produce' }
+		]);
 
 		// 2. Guest buffers Generate filters (#210), navigates Forgot password -> Escape back to Sign in, then signs in without Host AI -> Settings -> Done -> Generate
 		await api.logout();
@@ -6166,7 +6183,9 @@ test('host AI 400 and 503 fallbacks redirect cleanly to Settings with continuati
 		await new Promise((resolve) => setTimeout(resolve, 10));
 		assert.equal(api.modal, 'pantry');
 		assert.equal(api.stagedScanFile, null);
-		assert.match(api.pantryInput, /3 each Carrots \[Produce\]/);
+		assert.deepEqual(stagedPantrySummary(api.stagedScanItems), [
+			{ name: 'Carrots', quantity: 3, unit: 'each', category: 'Produce' }
+		]);
 
 		// 4. Non-URL captureImport & refreshNutrition under 503 host_ai_unavailable redirect cleanly to Settings
 		api.apiKey = '';

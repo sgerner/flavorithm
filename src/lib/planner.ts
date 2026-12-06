@@ -1,4 +1,33 @@
-import { addDaysToCalendarKey, weekStartForDate } from './kitchen-workflows.ts';
+import {
+	validateLeftoverServings,
+	validateMealDate,
+	validatePlannedServings
+} from './form-validation.ts';
+import {
+	addDaysToCalendarKey,
+	deleteMeal,
+	MAX_MEALS,
+	upsertMeal,
+	weekStartForDate
+} from './kitchen-workflows.ts';
+import { isValidServings, MAX_SERVINGS } from './recipe-draft.ts';
+import type { AppState, Ingredient, Meal, ShoppingItem } from './types.ts';
+
+export const MEAL_STORAGE_LIMIT_MESSAGE =
+	'This proposal exceeds the kitchen storage limit. Please make room first.';
+export const MEAL_PLAN_CHANGED_MESSAGE =
+	'Meal plan changed again. Review the current schedule before editing.';
+export const KITCHEN_CHANGED_MESSAGE =
+	'Your kitchen changed again. Review the current values before editing.';
+
+export type CookUndoSnapshot = {
+	completedMeal: Meal;
+	previousMeal?: Meal;
+	previousPantry: Ingredient[];
+	previousShopping: ShoppingItem[];
+	appliedPantry: string;
+	appliedShopping: string;
+};
 
 export type CalendarScrollMetrics = {
 	dayLeft: number;
@@ -143,4 +172,155 @@ export function resolvePlannerShoppingPreset(
 		case 'visibleWeek':
 			return { startDate: visibleWeekStart, endDate: visibleWeekEnd };
 	}
+}
+
+/** Return true when a YYYY-MM-DD slot date precedes the minimum selectable scheduling date. */
+export function isPastPlannerDate(date: string, todayKey: string): boolean {
+	return Boolean(date) && date < minPlannerMealDate(todayKey);
+}
+
+/** Check whether the kitchen has room for an additional meal entry under the 1,000-meal cap. */
+export function hasPlannerMealCapacity(mealCount: number, maxMeals = MAX_MEALS): boolean {
+	return mealCount < maxMeals;
+}
+
+/** Validate a direct calendar slot pick against minimum date and 1,000-meal capacity bounds. */
+export function validatePlannerSlotPick(input: {
+	date: string;
+	todayKey: string;
+	mealCount: number;
+	maxMeals?: number;
+}): string {
+	const dateError = validateMealDate(input.date, minPlannerMealDate(input.todayKey));
+	if (dateError) return dateError;
+	if (!hasPlannerMealCapacity(input.mealCount, input.maxMeals)) {
+		return MEAL_STORAGE_LIMIT_MESSAGE;
+	}
+	return '';
+}
+
+/** Filter hidden recipes from planner pickers and edit selects while keeping an already-assigned recipe. */
+export function visiblePlannerRecipes<T extends { id: string; hidden?: boolean }>(
+	recipes: ReadonlyArray<T>,
+	assignedRecipeId?: string
+): T[] {
+	return recipes.filter(
+		(recipe) => !recipe.hidden || (Boolean(assignedRecipeId) && recipe.id === assignedRecipeId)
+	);
+}
+
+/** Resolve the upper bound for leftover servings from cooked servings or a meal fallback. */
+export function resolveCookMaxServings(
+	cookingServings: unknown,
+	fallbackServings?: number
+): number {
+	if (typeof cookingServings === 'number' && isValidServings(cookingServings)) {
+		return cookingServings;
+	}
+	if (typeof fallbackServings === 'number' && isValidServings(fallbackServings)) {
+		return fallbackServings;
+	}
+	return MAX_SERVINGS;
+}
+
+/** Validate cooked servings, optional planned-target check, and leftover servings for markMealCooked. */
+export function validateCookCompletionForm(input: {
+	cookingServings: unknown;
+	leftoverServings: unknown;
+	plannedTargetError?: string;
+	fallbackServings?: number;
+}): boolean {
+	if (validatePlannedServings(input.cookingServings) || typeof input.cookingServings !== 'number') {
+		return false;
+	}
+	if (input.plannedTargetError) return false;
+	const maxLeftovers = resolveCookMaxServings(input.cookingServings, input.fallbackServings);
+	if (
+		validateLeftoverServings(input.leftoverServings, maxLeftovers) ||
+		typeof input.leftoverServings !== 'number'
+	) {
+		return false;
+	}
+	return true;
+}
+
+/** Undo a newly scheduled meal only when its post-schedule snapshot remains unchanged. */
+export function undoScheduledMeal(
+	state: AppState,
+	appliedSnapshot: Meal | null | undefined,
+	now?: Date
+): AppState | null {
+	if (!appliedSnapshot) return null;
+	const existing = state.meals.find((entry) => entry.id === appliedSnapshot.id);
+	if (!mealMatchesSnapshot(existing, appliedSnapshot)) return null;
+	return deleteMeal(state, appliedSnapshot.id, now);
+}
+
+/** Undo an edited planned meal only when its post-edit snapshot and previous recipe remain intact. */
+export function undoEditedMeal(
+	state: AppState,
+	previousMeal: Meal,
+	appliedSnapshot: Meal | null | undefined,
+	now?: Date
+): AppState | null {
+	if (!appliedSnapshot) return null;
+	const current = state.meals.find((entry) => entry.id === previousMeal.id);
+	if (
+		!mealMatchesSnapshot(current, appliedSnapshot) ||
+		!state.recipes.some((recipe) => recipe.id === previousMeal.recipeId)
+	) {
+		return null;
+	}
+	return upsertMeal(state, previousMeal, now, { preserveSample: true });
+}
+
+/** Capture meal, pantry, and shopping snapshots before and after completing a meal or recipe. */
+export function captureCookUndoSnapshot(
+	before: Pick<AppState, 'meals' | 'pantry' | 'shopping'>,
+	after: Pick<AppState, 'meals' | 'pantry' | 'shopping'>,
+	targetMealId?: string
+): CookUndoSnapshot | null {
+	const previousMeal = targetMealId
+		? before.meals.find((meal) => meal.id === targetMealId)
+		: undefined;
+	const existingIds = targetMealId ? undefined : new Set(before.meals.map((meal) => meal.id));
+	const completedMeal = targetMealId
+		? after.meals.find((meal) => meal.id === targetMealId)
+		: after.meals.find((meal) => !existingIds?.has(meal.id));
+	if (!completedMeal) return null;
+	return {
+		completedMeal: JSON.parse(JSON.stringify(completedMeal)) as Meal,
+		...(previousMeal ? { previousMeal: JSON.parse(JSON.stringify(previousMeal)) as Meal } : {}),
+		previousPantry: JSON.parse(JSON.stringify(before.pantry)) as Ingredient[],
+		previousShopping: JSON.parse(JSON.stringify(before.shopping)) as ShoppingItem[],
+		appliedPantry: JSON.stringify(after.pantry),
+		appliedShopping: JSON.stringify(after.shopping)
+	};
+}
+
+/** Restore a completed meal, pantry stock, and retired shopping rows if none changed afterward. */
+export function undoCookCompletion(state: AppState, snapshot: CookUndoSnapshot): AppState | null {
+	const currentMeal = state.meals.find((meal) => meal.id === snapshot.completedMeal.id);
+	if (!mealMatchesSnapshot(currentMeal, snapshot.completedMeal)) return null;
+	if (JSON.stringify(state.pantry) !== snapshot.appliedPantry) return null;
+	if (JSON.stringify(state.shopping) !== snapshot.appliedShopping) return null;
+	if (
+		snapshot.previousMeal &&
+		!state.recipes.some((recipe) => recipe.id === snapshot.previousMeal!.recipeId)
+	) {
+		return null;
+	}
+	const meals = snapshot.previousMeal
+		? state.meals.map((meal) =>
+				meal.id === snapshot.completedMeal.id
+					? (JSON.parse(JSON.stringify(snapshot.previousMeal)) as Meal)
+					: meal
+			)
+		: state.meals.filter((meal) => meal.id !== snapshot.completedMeal.id);
+	return {
+		...state,
+		meals,
+		pantry: JSON.parse(JSON.stringify(snapshot.previousPantry)) as Ingredient[],
+		shopping: JSON.parse(JSON.stringify(snapshot.previousShopping)) as ShoppingItem[]
+	};
 }

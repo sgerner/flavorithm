@@ -23,7 +23,6 @@ import * as dataMod from '../src/lib/data.ts';
 import { createInitialState } from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
-import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import {
 	MAX_THINKING_BUDGET_TOKENS,
@@ -48,7 +47,6 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
-import * as listEditorsMod from '../src/lib/list-editors.ts';
 import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
@@ -70,6 +68,8 @@ import {
 	parseHtml,
 	queryAll
 } from './helpers/html-aria.ts';
+import * as focusMod from '../src/lib/focus.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
@@ -1057,7 +1057,6 @@ function compileServerModule(
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
-			...focusMod,
 			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
@@ -1107,6 +1106,9 @@ function compileServerModule(
 		exports,
 		require: (id: string) => {
 			if (id in modMap) return modMap[id];
+			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+				return { __esModule: true, default: noopComponent };
+			}
 			throw new Error(`Unexpected module import ${id} while compiling ${filename}`);
 		},
 		Date,
@@ -2521,8 +2523,6 @@ const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPag
 	'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
 	'#lib/components/SyncStatus.svelte': syncStatusSsrMod,
 	'#lib/components/AIConnection.svelte': aiConnectionSsrMod,
-	'#lib/components/PantryView.svelte': { default: noopComponent },
-	'#lib/components/ShoppingView.svelte': { default: noopComponent },
 	'#lib/components/VoiceSessionBanner.svelte': voiceSessionBannerSsrMod,
 	'#lib/components/VoiceSettings.svelte': voiceSettingsSsrMod,
 	'#lib/components/RecipeImport.svelte': {
@@ -2996,7 +2996,6 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
-			...focusMod,
 			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
@@ -3056,8 +3055,6 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/StatusRegion.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
-		'#lib/components/PantryView.svelte': { default: noopComponent },
-		'#lib/components/ShoppingView.svelte': { default: noopComponent },
 		'#lib/components/VoiceSessionBanner.svelte': { default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
@@ -3303,7 +3300,6 @@ test('registration server errors follow W3C ARIA21 field scoping and editing inp
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
-			...focusMod,
 			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
@@ -3349,10 +3345,7 @@ test('registration server errors follow W3C ARIA21 field scoping and editing inp
 		'#lib/client-sync.ts': syncMod,
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/BasilAvatar.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
-		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/DisclosureButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
@@ -3363,9 +3356,6 @@ test('registration server errors follow W3C ARIA21 field scoping and editing inp
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
-		'#lib/components/PantryView.svelte': { default: noopComponent },
-		'#lib/components/ShoppingView.svelte': { default: noopComponent },
-		'#lib/components/VoiceSessionBanner.svelte': { default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
 			default: noopComponent,
@@ -4351,7 +4341,6 @@ function compileClientScriptModule(
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
-			...focusMod,
 			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
@@ -4409,8 +4398,6 @@ function compileClientScriptModule(
 		'#lib/components/StatusRegion.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
-		'#lib/components/PantryView.svelte': { default: noopComponent },
-		'#lib/components/ShoppingView.svelte': { default: noopComponent },
 		'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
@@ -5223,7 +5210,6 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
-			...focusMod,
 			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
@@ -5271,8 +5257,6 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
-		'#lib/components/PantryView.svelte': { default: noopComponent },
-		'#lib/components/ShoppingView.svelte': { default: noopComponent },
 		'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {

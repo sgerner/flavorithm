@@ -63,6 +63,7 @@
 		collapsedPantryCategories = $bindable<Record<string, boolean>>({}),
 		pantryCategoryTabs = $bindable<HTMLDivElement | null>(null),
 		pantryCategoryOverflow = $bindable(measureFilterTabsOverflow(null)),
+		now = new Date(),
 		hasSampleRecords,
 		scanBusy,
 		busy,
@@ -73,6 +74,8 @@
 		onAnnounceFilter,
 		onAddIngredients,
 		onRestock,
+		onRemoveItem,
+		onClearDepleted,
 		onFreshKitchen,
 		onScanClick,
 		onDictate,
@@ -95,6 +98,7 @@
 		collapsedPantryCategories?: Record<string, boolean>;
 		pantryCategoryTabs?: HTMLDivElement | null;
 		pantryCategoryOverflow?: { left: boolean; right: boolean };
+		now?: Date;
 		hasSampleRecords: boolean;
 		scanBusy: boolean;
 		busy: boolean;
@@ -105,6 +109,8 @@
 		onAnnounceFilter?: (debounced?: boolean) => void;
 		onAddIngredients: () => void;
 		onRestock: (selectedIds?: string[]) => void | Promise<void>;
+		onRemoveItem?: (item: AppState['pantry'][number]) => void | Promise<void>;
+		onClearDepleted?: () => void | Promise<void>;
 		onFreshKitchen: () => void;
 		onScanClick: () => void;
 		onDictate: () => void;
@@ -126,12 +132,16 @@
 	let pantryStockSummary = $derived(summarizePantryStock(pantry));
 	let stockOptions = $derived(buildPantryStockOptions(pantryStockSummary));
 	let filteredPantry = $derived(
-		filterPantryItems(pantry, {
-			query: pantryQuery,
-			category: pantryCategory,
-			expiry: pantryFilter,
-			stock: pantryStock
-		})
+		filterPantryItems(
+			pantry,
+			{
+				query: pantryQuery,
+				category: pantryCategory,
+				expiry: pantryFilter,
+				stock: pantryStock
+			},
+			now
+		)
 	);
 	let visiblePantry = $derived(sortPantryItems(filteredPantry, pantrySort));
 	let shouldGroupPantry = $derived(pantrySort === 'category' && pantryCategory === 'all');
@@ -152,7 +162,7 @@
 			const name = normalizeLabelPart(item.name) || 'ingredient';
 			const editing = pantryDraft?.id === item.id;
 			const depleted = Number.isFinite(item.quantity) && item.quantity <= 0;
-			const expiry = expiryStatus(item.expires);
+			const expiry = expiryStatus(item.expires, now);
 			const expiresText = item.expires?.trim();
 			const amountText =
 				`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`.trim();
@@ -172,7 +182,7 @@
 	});
 	let pantryCategories = $derived(listPantryCategories(pantry, pantryCategory));
 	let pantryCategorySuggestions = $derived(buildPantryCategorySuggestions(pantryCategories));
-	let expiryOptions = $derived(buildPantryExpiryOptions(pantry));
+	let expiryOptions = $derived(buildPantryExpiryOptions(pantry, now));
 
 	function togglePantryCategorySection(key: string) {
 		if (collapsedPantryCategories[key]) {
@@ -238,12 +248,16 @@
 
 	function computeSurvivingIds(nextPantry: AppState['pantry']): string[] {
 		return sortPantryItems(
-			filterPantryItems(nextPantry, {
-				query: pantryQuery,
-				category: pantryCategory,
-				expiry: pantryFilter,
-				stock: pantryStock
-			}),
+			filterPantryItems(
+				nextPantry,
+				{
+					query: pantryQuery,
+					category: pantryCategory,
+					expiry: pantryFilter,
+					stock: pantryStock
+				},
+				now
+			),
 			pantrySort
 		).map((entry) => entry.id);
 	}
@@ -328,6 +342,18 @@
 	}
 
 	async function removePantryItem(item: AppState['pantry'][number]) {
+		if (onRemoveItem) {
+			await onRemoveItem(item);
+			const survivingIds = computeSurvivingIds(pantry);
+			const nextRowId = resolveNextSurvivingRowId(
+				visiblePantry.map((entry) => entry.id),
+				item.id,
+				survivingIds
+			);
+			await tick();
+			focusFirstMatching(pantryFocusSelectors(nextRowId, 'remove'), activeFocusDoc());
+			return;
+		}
 		const previousIds = visiblePantry.map((entry) => entry.id);
 		if (pantryDraft?.id === item.id) {
 			pantryDraft = null;
@@ -343,6 +369,19 @@
 	}
 
 	async function clearDepletedItems() {
+		if (onClearDepleted) {
+			const previousIds = visiblePantry.map((entry) => entry.id);
+			const firstDepletedId =
+				visiblePantry.find((item) => Number.isFinite(item.quantity) && item.quantity <= 0)?.id ??
+				'';
+			await onClearDepleted();
+			const survivingIds = computeSurvivingIds(pantry);
+			const nextRowId = resolveNextSurvivingRowId(previousIds, firstDepletedId, survivingIds);
+			await tick();
+			const doc = activeFocusDoc();
+			if (hasLostFocus(doc)) focusFirstMatching(pantryFocusSelectors(nextRowId, 'edit'), doc);
+			return;
+		}
 		commitInlineEdits();
 		const previousIds = visiblePantry.map((entry) => entry.id);
 		const firstDepletedId =
@@ -372,7 +411,7 @@
 </script>
 
 {#snippet pantryRowContent(item: AppState['pantry'][number])}
-	{@const expiry = expiryStatus(item.expires)}{@const itemDomId = encodeURIComponent(
+	{@const expiry = expiryStatus(item.expires, now)}{@const itemDomId = encodeURIComponent(
 		item.id
 	)}{@const depleted = Number.isFinite(item.quantity) && item.quantity <= 0}{@const rowLabels =
 		pantryRowLabels.get(item.id)}

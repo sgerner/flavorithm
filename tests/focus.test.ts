@@ -27,7 +27,6 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
-import * as listEditorsMod from '../src/lib/list-editors.ts';
 import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
@@ -42,6 +41,7 @@ import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
 import * as voiceControllerMod from '../src/lib/voice-controller.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 
 const {
 	HANDOFF_FOCUSABLE_SELECTOR,
@@ -2919,8 +2919,6 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/components/ToggleButton.svelte': { default: noop },
 		'#lib/components/DisclosureButton.svelte': { default: noop },
 		'#lib/components/AIConnection.svelte': { default: noop },
-		'#lib/components/PantryView.svelte': { default: noop },
-		'#lib/components/ShoppingView.svelte': { default: noop },
 		'#lib/components/VoiceSessionBanner.svelte': { default: noop },
 		'#lib/components/VoiceSettings.svelte': { default: noop },
 		'#lib/components/RecipeImport.svelte': {

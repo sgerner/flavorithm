@@ -885,12 +885,13 @@ try {
 	// Check 0.125 cup input validity
 	await cdp.eval(`document.querySelector('[data-shopping-edit="s-cream"]').click()`);
 	await cdp.waitFor(
-		`Boolean(document.querySelector('input[aria-label="Quantity of Heavy cream"]'))`,
+		`Boolean(document.querySelector('input[data-shopping-quantity="s-cream"]'))`,
 		'Heavy cream quantity input'
 	);
 	const creamValidity = await cdp.eval(`(() => {
-		const input = document.querySelector('input[aria-label="Quantity of Heavy cream"]');
+		const input = document.querySelector('input[data-shopping-quantity="s-cream"]');
 		return {
+			label: input.labels?.[0]?.textContent?.replace(/\\s+/g, ' ').trim() ?? '',
 			valid: input.validity.valid,
 			min: input.getAttribute('min'),
 			step: input.getAttribute('step'),
@@ -898,6 +899,7 @@ try {
 		};
 	})()`);
 	assert.deepEqual(creamValidity, {
+		label: 'Quantity of Heavy cream',
 		valid: true,
 		min: '0.000001',
 		step: 'any',
@@ -918,11 +920,11 @@ try {
 	// Check 0.005 tsp input validity, blur, Done, Escape, and cleared fallback
 	await cdp.eval(`document.querySelector('[data-shopping-edit="s-salt"]').click()`);
 	await cdp.waitFor(
-		`Boolean(document.querySelector('input[aria-label="Quantity of Fine sea salt"]'))`,
+		`Boolean(document.querySelector('input[data-shopping-quantity="s-salt"]'))`,
 		'Fine sea salt quantity input'
 	);
 	const saltAfterBlur = await cdp.eval(`(() => {
-		const input = document.querySelector('input[aria-label="Quantity of Fine sea salt"]');
+		const input = document.querySelector('input[data-shopping-quantity="s-salt"]');
 		const validBefore = input.validity.valid;
 		input.dispatchEvent(new Event('blur', { bubbles: true }));
 		return { validBefore, validAfter: input.validity.valid, value: input.value };
@@ -945,11 +947,11 @@ try {
 	// Re-open 0.005 tsp, edit to 4, press Escape -> must revert to 0.005 tsp and restore focus
 	await cdp.eval(`document.querySelector('[data-shopping-edit="s-salt"]').click()`);
 	await cdp.waitFor(
-		`Boolean(document.querySelector('input[aria-label="Quantity of Fine sea salt"]'))`,
+		`Boolean(document.querySelector('input[data-shopping-quantity="s-salt"]'))`,
 		'Fine sea salt re-edit for Escape'
 	);
 	await cdp.eval(`(() => {
-		const input = document.querySelector('input[aria-label="Quantity of Fine sea salt"]');
+		const input = document.querySelector('input[data-shopping-quantity="s-salt"]');
 		input.focus();
 		input.value = '4';
 		input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -969,11 +971,11 @@ try {
 	// Re-open 0.005 tsp, clear quantity input completely, click Done -> must fall back to 0.005 (not 1)
 	await cdp.eval(`document.querySelector('[data-shopping-edit="s-salt"]').click()`);
 	await cdp.waitFor(
-		`Boolean(document.querySelector('input[aria-label="Quantity of Fine sea salt"]'))`,
+		`Boolean(document.querySelector('input[data-shopping-quantity="s-salt"]'))`,
 		'Fine sea salt re-edit for clear fallback'
 	);
 	await cdp.eval(`(() => {
-		const input = document.querySelector('input[aria-label="Quantity of Fine sea salt"]');
+		const input = document.querySelector('input[data-shopping-quantity="s-salt"]');
 		input.value = '';
 		input.dispatchEvent(new Event('input', { bubbles: true }));
 		document.querySelector('.shopping-row form button[type="submit"]').click();
