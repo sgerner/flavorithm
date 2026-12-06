@@ -52,8 +52,13 @@ export type PendingKitchen = {
 	/** Exact ancestor journal versions already folded into this compacted snapshot. */
 	foldedFrom?: FoldedJournalRef[];
 };
-type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> &
-	Partial<Pick<Storage, 'key' | 'length'>>;
+type StorageLike = {
+	getItem(key: string): string | null;
+	setItem(key: string, value: string): void;
+	removeItem(key: string): void;
+	key?(index: number): string | null;
+	readonly length?: number;
+};
 const key = (user: Pick<User, 'id' | 'householdId'>) =>
 	`flavorithm-pending:${user.id}:${user.householdId}`;
 const confirmedStorageKey = (user: Pick<User, 'id' | 'householdId'>) =>

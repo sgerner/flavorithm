@@ -2829,6 +2829,23 @@ export function buildShoppingList(
 	return finalizeShoppingBuckets(buckets.values());
 }
 
+export const MAX_COVER_BYTES = 300_000;
+export const COVER_PATH = /^\/api\/recipe-covers\/[a-f0-9]{64}$/;
+export const MAX_RECIPES = 250;
+
+export function hasZeroNutrition(nutrition: Recipe['nutrition']): boolean {
+	return (
+		nutrition.calories === 0 &&
+		nutrition.fat === 0 &&
+		nutrition.saturatedFat === 0 &&
+		nutrition.sodium === 0 &&
+		nutrition.carbs === 0 &&
+		nutrition.fiber === 0 &&
+		nutrition.sugar === 0 &&
+		nutrition.protein === 0
+	);
+}
+
 /** Turn saved recipe ratings into a compact preference note for future suggestions. */
 export function preferenceSummary(recipes: Recipe[]): string {
 	const rated = recipes.filter(
