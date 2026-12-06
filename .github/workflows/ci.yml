@@ -238,10 +238,14 @@ jobs:
           case "${1:-}" in
             inspect)
               case "${3:-}" in
+                *State.Status*Health*) printf 'running|healthy\n' ;;
                 *Health*) printf 'healthy\n' ;;
                 *Image*) cat /mock-state/current-image ;;
                 *) exit 1 ;;
               esac
+              ;;
+            logs)
+              exit 0
               ;;
             tag)
               exit 0

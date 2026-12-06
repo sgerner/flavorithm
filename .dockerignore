@@ -25,6 +25,8 @@ Dockerfile
 AGENTS.md
 README.md
 compose.yml
+tsconfig.scripts.json
+tsconfig.server.json
 .env
 .env.*
 **/*.sqlite
