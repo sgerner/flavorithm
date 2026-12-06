@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import {
+	chmodSync,
+	copyFileSync,
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	symlinkSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -243,15 +251,18 @@ test('scripts/reset-password.mjs runs standalone without src/ in a read-only scr
 	const dataDir = join(sandboxRoot, 'data');
 	const databasePath = join(dataDir, 'flavorithm.sqlite');
 	const standaloneScript = join(readOnlyAppDir, 'reset-password.mjs');
+	const symlinkScript = join(sandboxRoot, 'reset-password-link.mjs');
 
 	try {
 		spawnSync('mkdir', ['-p', readOnlyAppDir, dataDir]);
 		copyFileSync(resetScriptPath, standaloneScript);
+		symlinkSync(standaloneScript, symlinkScript);
 		chmodSync(standaloneScript, 0o444);
 		chmodSync(readOnlyAppDir, 0o555);
 
 		const initialPassword = 'before-standalone-reset-pass';
 		const replacementPassword = 'after-standalone-reset-pass';
+		const symlinkReplacementPassword = 'after-symlink-reset-password';
 		const setup = runInlineWithDb(
 			databasePath,
 			`
@@ -285,6 +296,18 @@ test('scripts/reset-password.mjs runs standalone without src/ in a read-only scr
 		assert.equal(result.status, 0, result.stderr);
 		assert.match(result.stdout, /Reset local password for operator@example\.test/);
 
+		const symlinkResult = spawnSync(
+			process.execPath,
+			[symlinkScript, '--email', 'operator@example.test', '--db', databasePath, '--password-stdin'],
+			{
+				cwd: readOnlyAppDir,
+				encoding: 'utf8',
+				input: `${symlinkReplacementPassword}\n`
+			}
+		);
+		assert.equal(symlinkResult.status, 0, symlinkResult.stderr);
+		assert.match(symlinkResult.stdout, /Reset local password for operator@example\.test/);
+
 		const verify = runInlineWithDb(
 			databasePath,
 			`
@@ -294,7 +317,8 @@ test('scripts/reset-password.mjs runs standalone without src/ in a read-only scr
 			assert.equal((db.prepare('SELECT COUNT(*) AS count FROM sessions').get()).count, 0);
 			assert.equal((db.prepare('SELECT COUNT(*) AS count FROM password_reset_tokens').get()).count, 0);
 			await assert.rejects(() => loginUser('operator@example.test', ${JSON.stringify(initialPassword)}), { status: 401 });
-			const fresh = await loginUser('operator@example.test', ${JSON.stringify(replacementPassword)});
+			await assert.rejects(() => loginUser('operator@example.test', ${JSON.stringify(replacementPassword)}), { status: 401 });
+			const fresh = await loginUser('operator@example.test', ${JSON.stringify(symlinkReplacementPassword)});
 			assert.equal(fresh.user.email, 'operator@example.test');
 			db.close();
 			`

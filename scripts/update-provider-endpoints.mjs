@@ -1,7 +1,5 @@
-import { realpathSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
-import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as prettier from 'prettier';
 
@@ -158,21 +156,7 @@ export async function updateCompatibleProviderEndpoints(options = {}) {
 	return { endpoints, source };
 }
 
-/**
- * @returns {boolean}
- */
-function isDirectExecution() {
-	const entry = process.argv[1];
-	if (!entry) return false;
-	const modulePath = fileURLToPath(import.meta.url);
-	try {
-		return realpathSync(resolve(entry)) === realpathSync(modulePath);
-	} catch {
-		return resolve(entry) === modulePath;
-	}
-}
-
-if (isDirectExecution()) {
+if (import.meta.main) {
 	const { endpoints } = await updateCompatibleProviderEndpoints();
 	console.log(`Updated ${endpoints.length} compatible provider endpoints.`);
 }
