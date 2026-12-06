@@ -420,8 +420,10 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 			try {
 				const res = await fetch(`http://127.0.0.1:${cdpPort}/json`);
 				if (res.ok) {
+					const rawTargets = await res.json();
+					if (!Array.isArray(rawTargets)) continue;
 					/** @type {Array<{ type?: string; url?: string; webSocketDebuggerUrl?: string }>} */
-					const targets = await res.json();
+					const targets = rawTargets;
 					const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
 					if (pageTarget?.webSocketDebuggerUrl) {
 						pageWsUrl = pageTarget.webSocketDebuggerUrl;

@@ -320,6 +320,8 @@ test('.dockerignore excludes backups, secrets, databases, and non-build files wh
 		'AGENTS.md',
 		'README.md',
 		'compose.yml',
+		'tsconfig.scripts.json',
+		'tsconfig.server.json',
 		'.DS_Store',
 		'npm-debug.log'
 	];
@@ -347,7 +349,8 @@ test('.dockerignore excludes backups, secrets, databases, and non-build files wh
 		'static/favicon.svg',
 		'static/manifest.webmanifest',
 		'vite.config.ts',
-		'tsconfig.json'
+		'tsconfig.json',
+		'tsconfig.service-worker.json'
 	];
 
 	for (const candidate of retainedPaths) {

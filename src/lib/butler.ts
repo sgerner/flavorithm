@@ -1,7 +1,6 @@
 import { z } from 'zod';
 import type { AppState, Ingredient, ShoppingItem } from './types.ts';
-import { COVER_PATH } from './cover-upload.ts';
-import { MAX_RECIPES } from './recipe-collection.ts';
+import { COVER_PATH, MAX_RECIPES } from './domain.ts';
 import { applyRecipeRating } from './recipe-detail.ts';
 import { MAX_SERVINGS } from './recipe-draft.ts';
 import {

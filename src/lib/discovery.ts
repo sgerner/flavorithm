@@ -63,17 +63,26 @@ export type RecipeConflictReport = {
 	summary: string;
 };
 
+const NON_ASCII_RE = /[^\u0000-\u007f]/;
+const NON_SINGLE_SPACE_RE = /[^\S ]|  /;
+
 function foldAscii(value: string): string {
-	return value
-		.normalize('NFD')
-		.replace(/[\u0300-\u036f]/g, '')
-		.toLowerCase()
-		.replace(/[\u2018\u2019\u02bc\u2032]/g, "'")
-		.replace(/\bza'atar\b/g, 'zaatar')
-		.replace(/\b([a-z]+)'s\b/g, '$1')
-		.replace(/\b([a-z]+)'(m|re|ve|ll|d|t)\b/g, '$1$2')
-		.trim()
-		.replace(/\s+/g, ' ');
+	if (!value) return '';
+	let text = NON_ASCII_RE.test(value)
+		? value
+				.normalize('NFD')
+				.replace(/[\u0300-\u036f]/g, '')
+				.toLowerCase()
+				.replace(/[\u2018\u2019\u02bc\u2032]/g, "'")
+		: value.toLowerCase();
+	if (text.includes("'")) {
+		text = text
+			.replace(/\bza'atar\b/g, 'zaatar')
+			.replace(/\b([a-z]+)'s\b/g, '$1')
+			.replace(/\b([a-z]+)'(m|re|ve|ll|d|t)\b/g, '$1$2');
+	}
+	text = text.trim();
+	return NON_SINGLE_SPACE_RE.test(text) ? text.replace(/\s+/g, ' ') : text;
 }
 
 const NONE_DIET_ALIASES = new Set([
@@ -298,51 +307,139 @@ function phraseTokens(phrase: string): { raw: string[]; singular: string[] } {
 	return { raw, singular: raw.map(singularizeWord) };
 }
 
-function buildTokenVariants(rawText: string): { canonical: string; tokenSets: string[][] } {
-	const raw = foldAscii(rawText);
-	const canonical = foldAscii(normalizeName(rawText));
-	const rawWords = raw.split(/[^a-z0-9]+/).filter(Boolean);
-	const canonicalWords = canonical.split(/[^a-z0-9]+/).filter(Boolean);
-	return {
-		canonical,
-		tokenSets: [
-			rawWords,
-			rawWords.map(singularizeWord),
-			canonicalWords,
-			canonicalWords.map(singularizeWord)
-		]
-	};
-}
+type TokenSequence = {
+	raw: readonly string[];
+	singular: readonly string[];
+	lastFreeIndex: number;
+};
 
 type ParsedPhrase = {
 	raw: string[];
 	singular: string[];
 };
 
-function stripSpanFromTokens(
-	tokens: readonly string[],
-	parsedSpans: readonly ParsedPhrase[]
-): string[] {
-	if (!tokens.length || !parsedSpans.length) return [...tokens];
-	const out: string[] = [];
+type CompiledPhraseIndex = {
+	size: number;
+	byFirstSingular: ReadonlyMap<string, readonly ParsedPhrase[]>;
+};
+
+const EMPTY_PHRASE_INDEX: CompiledPhraseIndex = {
+	size: 0,
+	byFirstSingular: new Map()
+};
+
+function tokensEqual(left: readonly string[], right: readonly string[]): boolean {
+	if (left.length !== right.length) return false;
+	for (let index = 0; index < left.length; index++) {
+		if (left[index] !== right[index]) return false;
+	}
+	return true;
+}
+
+function singularizeTokens(words: readonly string[]): {
+	singular: string[];
+	changed: boolean;
+} {
+	let changed = false;
+	const singular = new Array<string>(words.length);
+	for (let index = 0; index < words.length; index++) {
+		const word = words[index];
+		const sing = singularizeWord(word);
+		singular[index] = sing;
+		if (sing !== word) changed = true;
+	}
+	return { singular, changed };
+}
+
+function createTokenSequence(raw: readonly string[], singular: readonly string[]): TokenSequence {
+	return {
+		raw,
+		singular,
+		lastFreeIndex: raw.lastIndexOf('free')
+	};
+}
+
+function buildTokenVariants(rawText: string): TokenSequence[] {
+	const raw = foldAscii(rawText);
+	const canonical = foldAscii(normalizeName(rawText));
+	const rawWords = raw ? raw.split(/[^a-z0-9]+/).filter(Boolean) : [];
+	const variants: TokenSequence[] = [];
+	let rawSingular: string[] = [];
+	if (rawWords.length > 0) {
+		const singularized = singularizeTokens(rawWords);
+		rawSingular = singularized.singular;
+		variants.push(createTokenSequence(rawWords, rawSingular));
+		if (singularized.changed) {
+			variants.push(createTokenSequence(rawSingular, rawSingular));
+		}
+	}
+	if (canonical && canonical !== raw) {
+		const canonicalWords = canonical.split(/[^a-z0-9]+/).filter(Boolean);
+		if (
+			canonicalWords.length > 0 &&
+			!tokensEqual(canonicalWords, rawWords) &&
+			!tokensEqual(canonicalWords, rawSingular)
+		) {
+			const singularized = singularizeTokens(canonicalWords);
+			const canonicalSingular = singularized.singular;
+			variants.push(createTokenSequence(canonicalWords, canonicalSingular));
+			if (
+				singularized.changed &&
+				!tokensEqual(canonicalSingular, rawWords) &&
+				!tokensEqual(canonicalSingular, rawSingular)
+			) {
+				variants.push(createTokenSequence(canonicalSingular, canonicalSingular));
+			}
+		}
+	}
+	return variants;
+}
+
+function stripSpanFromTokens(seq: TokenSequence, parsedSpans: CompiledPhraseIndex): TokenSequence {
+	const rawTokens = seq.raw;
+	if (!rawTokens.length || !parsedSpans.size) return seq;
+	const singularTokens = seq.singular;
+	let outRaw: string[] | null = null;
+	let outSingular: string[] | null = null;
+	let outLastFreeIndex = -1;
 	let index = 0;
-	while (index < tokens.length) {
-		const skipLength = matchCompiledPhraseAt(tokens, index, parsedSpans);
+	while (index < rawTokens.length) {
+		const skipLength = matchCompiledPhraseAt(rawTokens, singularTokens, index, parsedSpans);
 		if (skipLength > 0) {
+			if (outRaw === null) {
+				outRaw = rawTokens.slice(0, index);
+				outSingular = singularTokens.slice(0, index);
+				outLastFreeIndex =
+					seq.lastFreeIndex < index ? seq.lastFreeIndex : outRaw.lastIndexOf('free');
+			}
 			index += skipLength;
 		} else {
-			out.push(tokens[index]);
+			if (outRaw !== null) {
+				if (rawTokens[index] === 'free') outLastFreeIndex = outRaw.length;
+				outRaw.push(rawTokens[index]);
+				outSingular!.push(singularTokens[index]);
+			}
 			index += 1;
 		}
 	}
-	return out;
+	if (outRaw === null) return seq;
+	return { raw: outRaw, singular: outSingular!, lastFreeIndex: outLastFreeIndex };
 }
 
 function stripExemptSpans(
-	tokenSets: readonly (readonly string[])[],
-	parsedSpans: readonly ParsedPhrase[]
-): string[][] {
-	return tokenSets.map((tokens) => stripSpanFromTokens(tokens, parsedSpans));
+	tokenSets: readonly TokenSequence[],
+	parsedSpans: CompiledPhraseIndex
+): readonly TokenSequence[] {
+	if (!parsedSpans.size || !tokenSets.length) return tokenSets;
+	let out: TokenSequence[] | null = null;
+	for (let index = 0; index < tokenSets.length; index++) {
+		const stripped = stripSpanFromTokens(tokenSets[index], parsedSpans);
+		if (stripped !== tokenSets[index] && out === null) {
+			out = tokenSets.slice(0, index);
+		}
+		if (out !== null) out.push(stripped);
+	}
+	return out ?? tokenSets;
 }
 
 const FISH_TERMS = [
@@ -2100,13 +2197,29 @@ function parseClauseTokens(clause: string): string[] {
 	return mapped;
 }
 
-function parseAllergyInput(value: string | undefined | null): {
-	allergens: string[];
-	emptyStopwordSegments: string[];
-} {
+type ParsedAllergyInput = {
+	readonly allergens: readonly string[];
+	readonly emptyStopwordSegments: readonly string[];
+};
+
+const EMPTY_PARSED_ALLERGY_INPUT: ParsedAllergyInput = {
+	allergens: [],
+	emptyStopwordSegments: []
+};
+
+let lastParsedAllergyInput: {
+	rawValue: string | undefined | null;
+	result: ParsedAllergyInput;
+} | null = null;
+
+function parseAllergyInput(value: string | undefined | null): ParsedAllergyInput {
+	if (lastParsedAllergyInput && lastParsedAllergyInput.rawValue === value) {
+		return lastParsedAllergyInput.result;
+	}
 	const raw = typeof value === 'string' ? value.trim() : '';
 	if (!raw || isExplicitNoneEntry(raw)) {
-		return { allergens: [], emptyStopwordSegments: [] };
+		lastParsedAllergyInput = { rawValue: value, result: EMPTY_PARSED_ALLERGY_INPUT };
+		return EMPTY_PARSED_ALLERGY_INPUT;
 	}
 
 	const primarySegments = raw.split(/[,;\r\n/|•&]+/);
@@ -2150,17 +2263,24 @@ function parseAllergyInput(value: string | undefined | null): {
 		}
 	}
 
-	return { allergens, emptyStopwordSegments };
+	const result: ParsedAllergyInput = { allergens, emptyStopwordSegments };
+	lastParsedAllergyInput = { rawValue: value, result };
+	return result;
 }
 
 /** Parse full free-text allergies (never truncated) across delimiters, parentheticals, stopwords, and synonyms. */
 export function parseAllergies(value: string | undefined | null): string[] {
-	return parseAllergyInput(value).allergens;
+	return [...parseAllergyInput(value).allergens];
 }
 
 type CompiledScopedModifier = {
 	label: ParsedPhrase;
-	domainPhrases: readonly ParsedPhrase[];
+	domainPhrases: CompiledPhraseIndex;
+};
+
+type CompiledScopedModifierIndex = {
+	size: number;
+	byFirstSingular: ReadonlyMap<string, readonly CompiledScopedModifier[]>;
 };
 
 const CLAUSE_CONNECTOR_WORDS = new Set([
@@ -2341,7 +2461,7 @@ const GENERIC_PRODUCT_HEAD_WORDS = new Set([
 	'breadcrumb'
 ]);
 
-function compilePhraseList(phrases: readonly string[]): ParsedPhrase[] {
+function compilePhraseList(phrases: readonly string[]): CompiledPhraseIndex {
 	const seen = new Set<string>();
 	const compiled: ParsedPhrase[] = [];
 	for (const phrase of phrases) {
@@ -2352,8 +2472,16 @@ function compilePhraseList(phrases: readonly string[]): ParsedPhrase[] {
 		seen.add(key);
 		compiled.push(parsed);
 	}
+	if (!compiled.length) return EMPTY_PHRASE_INDEX;
 	compiled.sort((a, b) => b.raw.length - a.raw.length);
-	return compiled;
+	const byFirstSingular = new Map<string, ParsedPhrase[]>();
+	for (const parsed of compiled) {
+		const first = parsed.singular[0];
+		const bucket = byFirstSingular.get(first);
+		if (bucket) bucket.push(parsed);
+		else byFirstSingular.set(first, [parsed]);
+	}
+	return { size: compiled.length, byFirstSingular };
 }
 
 const CHICKEN_DOMAIN_TERMS = ['chicken', 'hen', 'cornish hen', 'chicken broth', 'chicken stock'];
@@ -2400,7 +2528,7 @@ const ANIMAL_TERM_LOOKUP = new Set<string>(
 	})
 );
 
-const MODIFIER_DOMAIN_PHRASES: Record<string, readonly ParsedPhrase[]> = (() => {
+const MODIFIER_DOMAIN_PHRASES: Record<string, CompiledPhraseIndex> = (() => {
 	const rawDomains: Record<string, readonly string[]> = {
 		vegan: NEGATABLE_ANIMAL_PRODUCT_TERMS,
 		vegetarian: MEAT_POULTRY_SEAFOOD_TERMS,
@@ -2444,7 +2572,7 @@ const MODIFIER_DOMAIN_PHRASES: Record<string, readonly ParsedPhrase[]> = (() => 
 		'lupin free': ALLERGEN_EXPANSIONS.lupin.terms,
 		'celery free': ALLERGEN_EXPANSIONS.celery.terms
 	};
-	const compiled: Record<string, readonly ParsedPhrase[]> = {};
+	const compiled: Record<string, CompiledPhraseIndex> = {};
 	for (const [key, terms] of Object.entries(rawDomains)) {
 		compiled[key] = compilePhraseList(terms);
 	}
@@ -2453,8 +2581,8 @@ const MODIFIER_DOMAIN_PHRASES: Record<string, readonly ParsedPhrase[]> = (() => 
 
 function compileScopedModifiers(
 	labels: readonly string[],
-	fallbackDomain: readonly ParsedPhrase[]
-): CompiledScopedModifier[] {
+	fallbackDomain: CompiledPhraseIndex
+): CompiledScopedModifierIndex {
 	const seen = new Set<string>();
 	const out: CompiledScopedModifier[] = [];
 	for (const rawLabel of labels) {
@@ -2469,7 +2597,14 @@ function compileScopedModifiers(
 		});
 	}
 	out.sort((a, b) => b.label.raw.length - a.label.raw.length);
-	return out;
+	const byFirstSingular = new Map<string, CompiledScopedModifier[]>();
+	for (const mod of out) {
+		const first = mod.label.singular[0];
+		const bucket = byFirstSingular.get(first);
+		if (bucket) bucket.push(mod);
+		else byFirstSingular.set(first, [mod]);
+	}
+	return { size: out.length, byFirstSingular };
 }
 
 function matchExemptionQualifierAt(
@@ -2505,10 +2640,39 @@ function matchExemptionQualifierAt(
 	return 0;
 }
 
-function isPureExemptionQualifier(segment: string): boolean {
-	const words = foldAscii(segment)
-		.split(/[^a-z0-9]+/)
-		.filter(Boolean);
+const POTENTIAL_PURE_QUALIFIER_STARTS = new Set([
+	...STANDALONE_QUALIFIER_IGNORE,
+	...SINGLE_WORD_EXEMPTION_QUALIFIERS,
+	'non',
+	'plant',
+	'low',
+	'tree'
+]);
+
+function readFirstAlphaNumWord(text: string): string {
+	let start = 0;
+	while (start < text.length) {
+		const code = text.charCodeAt(start);
+		if ((code >= 97 && code <= 122) || (code >= 48 && code <= 57)) break;
+		start += 1;
+	}
+	if (start >= text.length) return '';
+	let end = start + 1;
+	while (end < text.length) {
+		const code = text.charCodeAt(end);
+		if (!((code >= 97 && code <= 122) || (code >= 48 && code <= 57))) break;
+		end += 1;
+	}
+	return text.slice(start, end);
+}
+
+function isPureExemptionQualifierFolded(foldedSegment: string): boolean {
+	if (!foldedSegment) return false;
+	if (!foldedSegment.includes('free')) {
+		const firstWord = readFirstAlphaNumWord(foldedSegment);
+		if (!firstWord || !POTENTIAL_PURE_QUALIFIER_STARTS.has(firstWord)) return false;
+	}
+	const words = foldedSegment.split(/[^a-z0-9]+/).filter(Boolean);
 	if (!words.length) return false;
 	let matchedLabel = false;
 	let index = 0;
@@ -2532,6 +2696,10 @@ function isPureExemptionQualifier(segment: string): boolean {
 }
 
 function normalizeHyphenatedConnectors(segment: string): string {
+	if (!segment.includes('-')) {
+		const trimmed = segment.trim();
+		return NON_SINGLE_SPACE_RE.test(trimmed) ? trimmed.replace(/\s+/g, ' ') : trimmed;
+	}
 	const rawTokens = segment.split(/\s+/).filter(Boolean);
 	const normalizedTokens: string[] = [];
 	for (const token of rawTokens) {
@@ -2583,6 +2751,7 @@ function readCoordinatedFreeSubject(
 }
 
 function expandCoordinatedFreeLabels(text: string): string {
+	if (!text.includes('free') && !text.includes('-')) return text;
 	const tokens = text.split(/\s+/).filter(Boolean);
 	if (tokens.length < 3) return text;
 	const out: string[] = [];
@@ -2623,16 +2792,19 @@ function expandCoordinatedFreeLabels(text: string): string {
 	return out.join(' ');
 }
 
+const NON_LOWER_ALNUM_OR_HYPHEN_RE = /[^a-z0-9-]/;
+const MAJOR_CLAUSE_DELIMITER_RE = /[;\r\n/|•&+]+/;
+
 function splitConnectorClauses(segment: string): string[] {
 	const expanded = expandCoordinatedFreeLabels(normalizeHyphenatedConnectors(segment));
-	const rawParts = expanded.split(/\s+/).filter(Boolean);
-	if (!rawParts.length) return [];
+	if (!expanded) return [];
+	const rawParts = expanded.split(' ');
 	const clauses: string[] = [];
 	let current: string[] = [];
 	for (const part of rawParts) {
-		const alpha = part.replace(/[^a-z0-9-]/g, '');
-		const plain = alpha.replace(/-/g, '');
-		if (!alpha.includes('-') && CLAUSE_CONNECTOR_WORDS.has(plain)) {
+		if (!part) continue;
+		const alpha = NON_LOWER_ALNUM_OR_HYPHEN_RE.test(part) ? part.replace(/[^a-z0-9-]/g, '') : part;
+		if (!alpha.includes('-') && CLAUSE_CONNECTOR_WORDS.has(alpha)) {
 			if (current.length) {
 				clauses.push(current.join(' '));
 				current = [];
@@ -2642,14 +2814,25 @@ function splitConnectorClauses(segment: string): string[] {
 		}
 	}
 	if (current.length) clauses.push(current.join(' '));
-	return clauses.map((clause) => clause.replace(/\bhalfandhalf\b/g, 'half and half'));
+	return expanded.includes('halfandhalf')
+		? clauses.map((clause) => clause.replace(/\bhalfandhalf\b/g, 'half and half'))
+		: clauses;
 }
+
+const EMPTY_CLAUSE_LIST: readonly string[] = [];
 
 function extractParentheticalParts(part: string): {
 	mainText: string;
-	pureQualifiers: string[];
-	extraSegments: string[];
+	pureQualifiers: readonly string[];
+	extraSegments: readonly string[];
 } {
+	if (!part.includes('(') && !part.includes('[')) {
+		return {
+			mainText: part.trim(),
+			pureQualifiers: EMPTY_CLAUSE_LIST,
+			extraSegments: EMPTY_CLAUSE_LIST
+		};
+	}
 	let mainText = '';
 	const pureQualifiers: string[] = [];
 	const extraSegments: string[] = [];
@@ -2662,7 +2845,7 @@ function extractParentheticalParts(part: string): {
 			while (end < part.length && part[end] !== closeChar) end += 1;
 			const inner = part.slice(index + 1, end).trim();
 			if (inner) {
-				if (isPureExemptionQualifier(inner)) {
+				if (isPureExemptionQualifierFolded(inner)) {
 					pureQualifiers.push(inner);
 				} else {
 					extraSegments.push(inner);
@@ -2679,22 +2862,29 @@ function extractParentheticalParts(part: string): {
 }
 
 function splitIntoScopedClauses(rawText: string): string[] {
-	const protectedText = foldAscii(rawText).replace(/\bhalf[\s-]+and[\s-]+half\b/g, 'halfandhalf');
-	if (!protectedText) return [];
-	const majorBlocks = protectedText
-		.split(/[;\r\n/|•&+]+/)
-		.map((block) => block.trim())
-		.filter(Boolean);
+	const folded = foldAscii(rawText);
+	if (!folded) return [];
+	const protectedText = folded.includes('half')
+		? folded.replace(/\bhalf[\s-]+and[\s-]+half\b/g, 'halfandhalf')
+		: folded;
+	const majorBlocks = MAJOR_CLAUSE_DELIMITER_RE.test(protectedText)
+		? protectedText
+				.split(MAJOR_CLAUSE_DELIMITER_RE)
+				.map((block) => block.trim())
+				.filter(Boolean)
+		: [protectedText];
 	const allClauses: string[] = [];
 	for (const block of majorBlocks) {
-		const commaParts = block
-			.split(',')
-			.map((piece) => piece.trim())
-			.filter(Boolean);
+		const commaParts = block.includes(',')
+			? block
+					.split(',')
+					.map((piece) => piece.trim())
+					.filter(Boolean)
+			: [block];
 		const blockClauses: string[] = [];
 		let pendingPrefixQualifier = '';
 		for (const commaPart of commaParts) {
-			if (isPureExemptionQualifier(commaPart)) {
+			if (isPureExemptionQualifierFolded(commaPart)) {
 				if (blockClauses.length > 0) {
 					blockClauses[blockClauses.length - 1] =
 						`${commaPart} ${blockClauses[blockClauses.length - 1]}`;
@@ -2728,39 +2918,53 @@ function splitIntoScopedClauses(rawText: string): string[] {
 	return allClauses;
 }
 
-function matchCompiledPhraseAt(
-	tokens: readonly string[],
+function matchSinglePhraseAt(
+	rawTokens: readonly string[],
+	singularTokens: readonly string[],
 	startIndex: number,
-	phrases: readonly ParsedPhrase[]
+	phrase: ParsedPhrase
 ): number {
-	for (const phrase of phrases) {
-		const len = phrase.raw.length;
-		if (startIndex + len > tokens.length) continue;
-		let rawMatch = true;
-		let singularMatch = true;
-		for (let offset = 0; offset < len; offset++) {
-			const tok = tokens[startIndex + offset];
-			if (tok !== phrase.raw[offset]) rawMatch = false;
-			if (singularizeWord(tok) !== phrase.singular[offset]) singularMatch = false;
-			if (!rawMatch && !singularMatch) break;
-		}
-		if (rawMatch || singularMatch) return len;
+	const len = phrase.raw.length;
+	if (startIndex + len > rawTokens.length) return 0;
+	let rawMatch = true;
+	let singularMatch = true;
+	for (let offset = 0; offset < len; offset++) {
+		if (rawTokens[startIndex + offset] !== phrase.raw[offset]) rawMatch = false;
+		if (singularTokens[startIndex + offset] !== phrase.singular[offset]) singularMatch = false;
+		if (!rawMatch && !singularMatch) return 0;
+	}
+	return len;
+}
+
+function matchCompiledPhraseAt(
+	rawTokens: readonly string[],
+	singularTokens: readonly string[],
+	startIndex: number,
+	phrases: CompiledPhraseIndex
+): number {
+	if (!phrases.size || startIndex >= singularTokens.length) return 0;
+	const bucket = phrases.byFirstSingular.get(singularTokens[startIndex]);
+	if (!bucket) return 0;
+	for (const phrase of bucket) {
+		const matchedLen = matchSinglePhraseAt(rawTokens, singularTokens, startIndex, phrase);
+		if (matchedLen > 0) return matchedLen;
 	}
 	return 0;
 }
 
 function consumeModifiedDomainSpan(
-	tokens: readonly string[],
+	rawTokens: readonly string[],
+	singularTokens: readonly string[],
 	afterLabelIndex: number,
-	domainPhrases: readonly ParsedPhrase[]
+	domainPhrases: CompiledPhraseIndex
 ): number {
 	let scan = afterLabelIndex;
 	let skippedDescriptors = 0;
-	while (scan < tokens.length && skippedDescriptors <= 4) {
-		if (tokens[scan] === 'not' || tokens[scan] === 'non') {
-			if (!(tokens[scan] === 'non' && tokens[scan + 1] === 'dairy')) break;
+	while (scan < rawTokens.length && skippedDescriptors <= 4) {
+		if (rawTokens[scan] === 'not' || rawTokens[scan] === 'non') {
+			if (!(rawTokens[scan] === 'non' && rawTokens[scan + 1] === 'dairy')) break;
 		}
-		const qualifierLen = matchExemptionQualifierAt(tokens, scan, {
+		const qualifierLen = matchExemptionQualifierAt(rawTokens, scan, {
 			allowLowCarb: false,
 			rejectDisqualifiers: false,
 			preferFreeSuffix: true
@@ -2769,13 +2973,13 @@ function consumeModifiedDomainSpan(
 			scan += qualifierLen;
 			continue;
 		}
-		const domainLen = matchCompiledPhraseAt(tokens, scan, domainPhrases);
-		if (domainLen > 0 && tokens[scan + domainLen] !== 'free') {
+		const domainLen = matchCompiledPhraseAt(rawTokens, singularTokens, scan, domainPhrases);
+		if (domainLen > 0 && rawTokens[scan + domainLen] !== 'free') {
 			scan += domainLen;
 			while (
-				scan < tokens.length &&
-				tokens[scan + 1] !== 'free' &&
-				GENERIC_PRODUCT_HEAD_WORDS.has(singularizeWord(tokens[scan]))
+				scan < rawTokens.length &&
+				rawTokens[scan + 1] !== 'free' &&
+				GENERIC_PRODUCT_HEAD_WORDS.has(singularTokens[scan])
 			) {
 				scan += 1;
 			}
@@ -2788,89 +2992,140 @@ function consumeModifiedDomainSpan(
 }
 
 function stripScopedNegationsFromTokens(
-	tokens: readonly string[],
-	modifiers: readonly CompiledScopedModifier[],
-	targetPhrases: readonly ParsedPhrase[]
-): string[] {
-	if (!tokens.length) return [];
-	const out: string[] = [];
+	seq: TokenSequence,
+	modifiers: CompiledScopedModifierIndex,
+	targetPhrases: CompiledPhraseIndex
+): TokenSequence {
+	const rawTokens = seq.raw;
+	if (!rawTokens.length) return seq;
+	const singularTokens = seq.singular;
+	let outRaw: string[] | null = null;
+	let outSingular: string[] | null = null;
+	let outLastFreeIndex = -1;
 	let index = 0;
-	while (index < tokens.length) {
+	while (index < rawTokens.length) {
 		const precededByNegator =
-			index > 0 && (tokens[index - 1] === 'not' || tokens[index - 1] === 'non');
+			index > 0 && (rawTokens[index - 1] === 'not' || rawTokens[index - 1] === 'non');
 
+		let nextIndex = -1;
 		if (!precededByNegator) {
-			let matchedModifier: { labelLen: number; domainPhrases: readonly ParsedPhrase[] } | null =
-				null;
-			for (const mod of modifiers) {
-				const len = mod.label.raw.length;
-				if (index + len > tokens.length) continue;
-				if (matchCompiledPhraseAt(tokens, index, [mod.label]) === len) {
-					matchedModifier = { labelLen: len, domainPhrases: mod.domainPhrases };
-					break;
+			if (modifiers.size > 0) {
+				const modBucket = modifiers.byFirstSingular.get(singularTokens[index]);
+				if (modBucket) {
+					for (const mod of modBucket) {
+						const len = matchSinglePhraseAt(rawTokens, singularTokens, index, mod.label);
+						if (len > 0) {
+							nextIndex = consumeModifiedDomainSpan(
+								rawTokens,
+								singularTokens,
+								index + len,
+								mod.domainPhrases
+							);
+							break;
+						}
+					}
 				}
 			}
-			if (matchedModifier) {
-				index = consumeModifiedDomainSpan(
-					tokens,
-					index + matchedModifier.labelLen,
-					matchedModifier.domainPhrases
+
+			if (nextIndex < 0 && index < seq.lastFreeIndex) {
+				const targetLen = matchCompiledPhraseAt(rawTokens, singularTokens, index, targetPhrases);
+				if (targetLen > 0 && rawTokens[index + targetLen] === 'free') {
+					const rawSlice = rawTokens.slice(index, index + targetLen);
+					const singularSlice = singularTokens.slice(index, index + targetLen);
+					const singleDomain: CompiledPhraseIndex = {
+						size: 1,
+						byFirstSingular: new Map([
+							[singularSlice[0], [{ raw: rawSlice, singular: singularSlice }]]
+						])
+					};
+					nextIndex = consumeModifiedDomainSpan(
+						rawTokens,
+						singularTokens,
+						index + targetLen + 1,
+						singleDomain
+					);
+				}
+			}
+
+			if (nextIndex < 0 && (rawTokens[index] === 'no' || rawTokens[index] === 'without')) {
+				const negatedLen = matchCompiledPhraseAt(
+					rawTokens,
+					singularTokens,
+					index + 1,
+					targetPhrases
 				);
-				continue;
-			}
-
-			const targetLen = matchCompiledPhraseAt(tokens, index, targetPhrases);
-			if (targetLen > 0 && tokens[index + targetLen] === 'free') {
-				const singleDomain = compilePhraseList([tokens.slice(index, index + targetLen).join(' ')]);
-				index = consumeModifiedDomainSpan(tokens, index + targetLen + 1, singleDomain);
-				continue;
-			}
-
-			if (tokens[index] === 'no' || tokens[index] === 'without') {
-				const negatedLen = matchCompiledPhraseAt(tokens, index + 1, targetPhrases);
 				if (negatedLen > 0) {
-					index += 1 + negatedLen;
-					continue;
+					nextIndex = index + 1 + negatedLen;
 				}
 			}
 
 			if (
-				tokens[index] === 'free' &&
-				(tokens[index + 1] === 'of' || tokens[index + 1] === 'from')
+				nextIndex < 0 &&
+				rawTokens[index] === 'free' &&
+				(rawTokens[index + 1] === 'of' || rawTokens[index + 1] === 'from')
 			) {
-				const negatedLen = matchCompiledPhraseAt(tokens, index + 2, targetPhrases);
+				const negatedLen = matchCompiledPhraseAt(
+					rawTokens,
+					singularTokens,
+					index + 2,
+					targetPhrases
+				);
 				if (negatedLen > 0) {
-					index += 2 + negatedLen;
-					continue;
+					nextIndex = index + 2 + negatedLen;
 				}
 			}
 		}
 
-		out.push(tokens[index]);
+		if (nextIndex >= 0) {
+			if (outRaw === null) {
+				outRaw = rawTokens.slice(0, index);
+				outSingular = singularTokens.slice(0, index);
+				outLastFreeIndex =
+					seq.lastFreeIndex < index ? seq.lastFreeIndex : outRaw.lastIndexOf('free');
+			}
+			index = nextIndex;
+			continue;
+		}
+
+		if (outRaw !== null) {
+			if (rawTokens[index] === 'free') outLastFreeIndex = outRaw.length;
+			outRaw.push(rawTokens[index]);
+			outSingular!.push(singularTokens[index]);
+		}
 		index += 1;
 	}
-	return out;
+	if (outRaw === null) return seq;
+	return { raw: outRaw, singular: outSingular!, lastFreeIndex: outLastFreeIndex };
 }
 
 function matchesAnyCompiledPhrase(
-	tokenSets: readonly (readonly string[])[],
-	phrases: readonly ParsedPhrase[]
+	tokenSets: readonly TokenSequence[],
+	phrases: CompiledPhraseIndex
 ): boolean {
-	for (const tokens of tokenSets) {
-		for (let index = 0; index < tokens.length; index++) {
-			if (matchCompiledPhraseAt(tokens, index, phrases) > 0) return true;
+	if (!phrases.size) return false;
+	for (const seq of tokenSets) {
+		const rawTokens = seq.raw;
+		const singularTokens = seq.singular;
+		for (let index = 0; index < rawTokens.length; index++) {
+			if (matchCompiledPhraseAt(rawTokens, singularTokens, index, phrases) > 0) return true;
 		}
 	}
 	return false;
 }
 
 type CompiledRuleMatcher = {
-	spanExemptions: readonly ParsedPhrase[];
-	modifiers: readonly CompiledScopedModifier[];
-	targetPhrases: readonly ParsedPhrase[];
-	tagModifiers: readonly CompiledScopedModifier[];
-	tagNegatablePhrases: readonly ParsedPhrase[];
-	tagTargetPhrases: readonly ParsedPhrase[];
+	spanExemptions: CompiledPhraseIndex;
+	modifiers: CompiledScopedModifierIndex;
+	targetPhrases: CompiledPhraseIndex;
+	tagModifiers: CompiledScopedModifierIndex;
+	tagNegatablePhrases: CompiledPhraseIndex;
+	tagTargetPhrases: CompiledPhraseIndex;
+};
+
+type CompiledAllergenMatcher = {
+	spanExemptions: CompiledPhraseIndex;
+	modifiers: CompiledScopedModifierIndex;
+	targetPhrases: CompiledPhraseIndex;
 };
 
 const COMPILED_CATEGORY_MATCHERS: Record<DietConflictCategory, CompiledRuleMatcher> = (() => {
@@ -2896,39 +3151,47 @@ const COMPILED_CATEGORY_MATCHERS: Record<DietConflictCategory, CompiledRuleMatch
 	return result;
 })();
 
-const COMPILED_ALLERGEN_MATCHERS = new Map<
-	string,
-	{
-		spanExemptions: readonly ParsedPhrase[];
-		modifiers: readonly CompiledScopedModifier[];
-		targetPhrases: readonly ParsedPhrase[];
-	}
->();
+const MAX_COMPILED_ALLERGEN_MATCHERS = 1_024;
+const COMPILED_ALLERGEN_MATCHERS = new Map<string, CompiledAllergenMatcher>();
 
-function getCompiledAllergenMatcher(allergen: string) {
+function cacheCompiledAllergenMatcher(
+	allergen: string,
+	compiled: CompiledAllergenMatcher
+): CompiledAllergenMatcher {
+	if (COMPILED_ALLERGEN_MATCHERS.size >= MAX_COMPILED_ALLERGEN_MATCHERS) {
+		const oldestKey = COMPILED_ALLERGEN_MATCHERS.keys().next().value;
+		if (oldestKey !== undefined) {
+			COMPILED_ALLERGEN_MATCHERS.delete(oldestKey);
+		}
+	}
+	COMPILED_ALLERGEN_MATCHERS.set(allergen, compiled);
+	return compiled;
+}
+
+function getCompiledAllergenMatcher(allergen: string): CompiledAllergenMatcher {
 	const cached = COMPILED_ALLERGEN_MATCHERS.get(allergen);
-	if (cached) return cached;
+	if (cached) {
+		COMPILED_ALLERGEN_MATCHERS.delete(allergen);
+		COMPILED_ALLERGEN_MATCHERS.set(allergen, cached);
+		return cached;
+	}
 	const expansion = ALLERGEN_EXPANSIONS[allergen];
 	if (expansion) {
 		const targetPhrases = compilePhraseList([allergen, ...expansion.terms]);
 		const labels = [`${allergen} free`, ...(expansion.labelExemptions ?? [])];
-		const compiled = {
+		return cacheCompiledAllergenMatcher(allergen, {
 			spanExemptions: compilePhraseList(expansion.spanExemptions ?? []),
 			modifiers: compileScopedModifiers(labels, targetPhrases),
 			targetPhrases
-		};
-		COMPILED_ALLERGEN_MATCHERS.set(allergen, compiled);
-		return compiled;
+		});
 	}
 	const targetPhrases = compilePhraseList([allergen]);
 	const extraAnimalLabels = ANIMAL_TERM_LOOKUP.has(allergen) ? ['vegan', 'plant based'] : [];
-	const compiled = {
-		spanExemptions: [],
+	return cacheCompiledAllergenMatcher(allergen, {
+		spanExemptions: EMPTY_PHRASE_INDEX,
 		modifiers: compileScopedModifiers([`${allergen} free`, ...extraAnimalLabels], targetPhrases),
 		targetPhrases
-	};
-	COMPILED_ALLERGEN_MATCHERS.set(allergen, compiled);
-	return compiled;
+	});
 }
 
 const COMPILED_GLUTEN_LABEL_CHECKS = GLUTEN_LABEL_CHECK_RULES.map((rule) => ({
@@ -2936,90 +3199,115 @@ const COMPILED_GLUTEN_LABEL_CHECKS = GLUTEN_LABEL_CHECK_RULES.map((rule) => ({
 	phrases: compilePhraseList(rule.terms)
 }));
 
+const GLUTEN_CHECK_FIRST_SINGULARS: ReadonlySet<string> = new Set(
+	COMPILED_GLUTEN_LABEL_CHECKS.flatMap((check) => [...check.phrases.byFirstSingular.keys()])
+);
+
+const COMPILED_GLUTEN_ALL_PHRASES = compilePhraseList(GLUTEN_ALL_TERMS);
 const COMPILED_GLUTEN_CHECK_MODIFIERS = compileScopedModifiers(
 	CATEGORY_RULES.gluten.labelExemptions,
-	compilePhraseList(GLUTEN_ALL_TERMS)
+	COMPILED_GLUTEN_ALL_PHRASES
 );
-const COMPILED_GLUTEN_ALL_PHRASES = compilePhraseList(GLUTEN_ALL_TERMS);
 
-function clauseMatchesRule(
-	clause: string,
-	spanExemptions: readonly ParsedPhrase[],
-	modifiers: readonly CompiledScopedModifier[],
-	negatablePhrases: readonly ParsedPhrase[],
-	positivePhrases: readonly ParsedPhrase[]
+type TokenizedClause = readonly TokenSequence[];
+const EMPTY_TOKENIZED_CLAUSES: readonly TokenizedClause[] = [];
+const MAX_TOKENIZED_CLAUSE_CACHE = 4_096;
+const TOKENIZED_SCOPED_CLAUSE_CACHE = new Map<string, readonly TokenizedClause[]>();
+
+function tokenizeScopedClauses(rawText: string): readonly TokenizedClause[] {
+	if (!rawText) return EMPTY_TOKENIZED_CLAUSES;
+	const canCache = rawText.length <= 512;
+	if (canCache) {
+		const cached = TOKENIZED_SCOPED_CLAUSE_CACHE.get(rawText);
+		if (cached) {
+			TOKENIZED_SCOPED_CLAUSE_CACHE.delete(rawText);
+			TOKENIZED_SCOPED_CLAUSE_CACHE.set(rawText, cached);
+			return cached;
+		}
+	}
+	const clauses = splitIntoScopedClauses(rawText);
+	let result: readonly TokenizedClause[] = EMPTY_TOKENIZED_CLAUSES;
+	if (clauses.length > 0) {
+		const out: TokenizedClause[] = [];
+		for (const clause of clauses) {
+			const variants = buildTokenVariants(clause);
+			if (variants.length) out.push(variants);
+		}
+		if (out.length) result = out;
+	}
+	if (canCache) {
+		if (TOKENIZED_SCOPED_CLAUSE_CACHE.size >= MAX_TOKENIZED_CLAUSE_CACHE) {
+			const oldestKey = TOKENIZED_SCOPED_CLAUSE_CACHE.keys().next().value;
+			if (oldestKey !== undefined) {
+				TOKENIZED_SCOPED_CLAUSE_CACHE.delete(oldestKey);
+			}
+		}
+		TOKENIZED_SCOPED_CLAUSE_CACHE.set(rawText, result);
+	}
+	return result;
+}
+
+function stripScopedNegationsFromSet(
+	tokenSets: readonly TokenSequence[],
+	modifiers: CompiledScopedModifierIndex,
+	negatablePhrases: CompiledPhraseIndex
+): readonly TokenSequence[] {
+	let out: TokenSequence[] | null = null;
+	for (let index = 0; index < tokenSets.length; index++) {
+		const stripped = stripScopedNegationsFromTokens(tokenSets[index], modifiers, negatablePhrases);
+		if (stripped !== tokenSets[index] && out === null) {
+			out = tokenSets.slice(0, index);
+		}
+		if (out !== null) out.push(stripped);
+	}
+	return out ?? tokenSets;
+}
+
+function tokenizedClausesMatchRule(
+	tokenizedClauses: readonly TokenizedClause[],
+	spanExemptions: CompiledPhraseIndex,
+	modifiers: CompiledScopedModifierIndex,
+	negatablePhrases: CompiledPhraseIndex,
+	positivePhrases: CompiledPhraseIndex
 ): boolean {
-	const variants = buildTokenVariants(clause);
-	const afterSpans = spanExemptions.length
-		? stripExemptSpans(variants.tokenSets, spanExemptions)
-		: variants.tokenSets;
-	const afterNegations = afterSpans.map((tokens) =>
-		stripScopedNegationsFromTokens(tokens, modifiers, negatablePhrases)
-	);
-	return matchesAnyCompiledPhrase(afterNegations, positivePhrases);
+	if (!positivePhrases.size || !tokenizedClauses.length) return false;
+	for (const variants of tokenizedClauses) {
+		const afterSpans = spanExemptions.size ? stripExemptSpans(variants, spanExemptions) : variants;
+		const afterNegations = stripScopedNegationsFromSet(afterSpans, modifiers, negatablePhrases);
+		if (matchesAnyCompiledPhrase(afterNegations, positivePhrases)) return true;
+	}
+	return false;
 }
 
-function ingredientMatchesCategory(rawText: string, category: DietConflictCategory): boolean {
-	const matcher = COMPILED_CATEGORY_MATCHERS[category];
-	const clauses = splitIntoScopedClauses(rawText);
-	return clauses.some((clause) =>
-		clauseMatchesRule(
-			clause,
-			matcher.spanExemptions,
-			matcher.modifiers,
-			matcher.targetPhrases,
-			matcher.targetPhrases
-		)
-	);
+function clausesContainAnyFirstSingular(
+	tokenizedClauses: readonly TokenizedClause[],
+	firstSingulars: ReadonlySet<string>
+): boolean {
+	for (const variants of tokenizedClauses) {
+		for (const seq of variants) {
+			for (let index = 0; index < seq.singular.length; index++) {
+				if (firstSingulars.has(seq.singular[index])) return true;
+			}
+		}
+	}
+	return false;
 }
 
-function tagMatchesCategory(tag: string, category: DietConflictCategory): boolean {
-	const cleaned = foldAscii(tag);
-	if (!cleaned) return false;
-	const matcher = COMPILED_CATEGORY_MATCHERS[category];
-	const clauses = splitIntoScopedClauses(cleaned);
-	return clauses.some((clause) =>
-		clauseMatchesRule(
-			clause,
-			matcher.spanExemptions,
-			matcher.tagModifiers,
-			matcher.tagNegatablePhrases,
-			matcher.tagTargetPhrases
-		)
-	);
-}
-
-function ingredientMatchesAllergen(rawText: string, allergen: string): boolean {
-	const matcher = getCompiledAllergenMatcher(allergen);
-	const clauses = splitIntoScopedClauses(rawText);
-	return clauses.some((clause) =>
-		clauseMatchesRule(
-			clause,
-			matcher.spanExemptions,
-			matcher.modifiers,
-			matcher.targetPhrases,
-			matcher.targetPhrases
-		)
-	);
-}
-
-function tagMatchesAllergen(tag: string, allergen: string): boolean {
-	const cleaned = foldAscii(tag);
-	if (!cleaned) return false;
-	return ingredientMatchesAllergen(cleaned, allergen);
-}
-
-function ingredientGlutenLabelChecks(rawText: string): string[] {
-	const clauses = splitIntoScopedClauses(rawText);
+function tokenizedIngredientGlutenLabelChecks(
+	tokenizedClauses: readonly TokenizedClause[]
+): readonly string[] {
+	if (
+		!tokenizedClauses.length ||
+		!clausesContainAnyFirstSingular(tokenizedClauses, GLUTEN_CHECK_FIRST_SINGULARS)
+	) {
+		return EMPTY_CLAUSE_LIST;
+	}
 	const found: string[] = [];
-	for (const clause of clauses) {
-		const variants = buildTokenVariants(clause);
-		const afterNegations = variants.tokenSets.map((tokens) =>
-			stripScopedNegationsFromTokens(
-				tokens,
-				COMPILED_GLUTEN_CHECK_MODIFIERS,
-				COMPILED_GLUTEN_ALL_PHRASES
-			)
+	for (const variants of tokenizedClauses) {
+		const afterNegations = stripScopedNegationsFromSet(
+			variants,
+			COMPILED_GLUTEN_CHECK_MODIFIERS,
+			COMPILED_GLUTEN_ALL_PHRASES
 		);
 		for (const check of COMPILED_GLUTEN_LABEL_CHECKS) {
 			if (!found.includes(check.label) && matchesAnyCompiledPhrase(afterNegations, check.phrases)) {
@@ -3030,21 +3318,214 @@ function ingredientGlutenLabelChecks(rawText: string): string[] {
 	return found;
 }
 
-/** Evaluate recipe ingredients and tags deterministically against active diet and full allergy preferences. */
-export function evaluateRecipeConflicts(
-	recipe: Recipe,
+type CompiledCategoryEntry = {
+	order: number;
+	category: DietConflictCategory;
+	matcher: CompiledRuleMatcher;
+};
+
+type CompiledAllergenEntry = {
+	order: number;
+	allergen: string;
+	matcher: CompiledAllergenMatcher;
+	checkGlutenLabels: boolean;
+	isKnownCulinaryTerm: boolean;
+};
+
+type CompiledConflictPreferences = {
+	rawDiet: string | undefined | null;
+	rawAllergies: string | undefined | null;
+	diet: string;
+	resolvedDietLabel: string;
+	disallowedCategories: readonly DietConflictCategory[];
+	disallowsGluten: boolean;
+	disallowsCarb: boolean;
+	parsedAllergens: readonly string[];
+	emptyStopwordSegments: readonly string[];
+	categoryEntries: readonly CompiledCategoryEntry[];
+	allergenEntries: readonly CompiledAllergenEntry[];
+	categoriesByFirstSingular: ReadonlyMap<string, readonly CompiledCategoryEntry[]>;
+	tagCategoriesByFirstSingular: ReadonlyMap<string, readonly CompiledCategoryEntry[]>;
+	allergensByFirstSingular: ReadonlyMap<string, readonly CompiledAllergenEntry[]>;
+	checkGlutenLabelCrossContact: boolean;
+	hasActiveRules: boolean;
+};
+
+function indexRuleEntriesByFirstSingular<T extends { order: number }>(
+	entries: readonly T[],
+	selectPhrases: (entry: T) => CompiledPhraseIndex
+): ReadonlyMap<string, readonly T[]> {
+	const map = new Map<string, T[]>();
+	for (const entry of entries) {
+		for (const firstSingular of selectPhrases(entry).byFirstSingular.keys()) {
+			const bucket = map.get(firstSingular);
+			if (bucket) bucket.push(entry);
+			else map.set(firstSingular, [entry]);
+		}
+	}
+	return map;
+}
+
+const EMPTY_CANDIDATE_LIST: readonly never[] = [];
+
+function collectCandidateEntries<T extends { order: number }>(
+	tokenizedClauses: readonly TokenizedClause[],
+	byFirstSingular: ReadonlyMap<string, readonly T[]>
+): readonly T[] {
+	if (!byFirstSingular.size || !tokenizedClauses.length) return EMPTY_CANDIDATE_LIST;
+	let candidates: T[] | null = null;
+	let seenOrders: Set<number> | null = null;
+	for (const variants of tokenizedClauses) {
+		for (const seq of variants) {
+			const singularTokens = seq.singular;
+			for (let index = 0; index < singularTokens.length; index++) {
+				const hits = byFirstSingular.get(singularTokens[index]);
+				if (!hits) continue;
+				for (const hit of hits) {
+					if (candidates === null) {
+						candidates = [hit];
+						continue;
+					}
+					if (seenOrders !== null) {
+						if (!seenOrders.has(hit.order)) {
+							seenOrders.add(hit.order);
+							candidates.push(hit);
+						}
+					} else if (!candidates.includes(hit)) {
+						candidates.push(hit);
+						if (candidates.length > 8) {
+							seenOrders = new Set(candidates.map((item) => item.order));
+						}
+					}
+				}
+			}
+		}
+	}
+	if (candidates === null) return EMPTY_CANDIDATE_LIST;
+	if (candidates.length > 1) {
+		candidates.sort((a, b) => a.order - b.order);
+	}
+	return candidates;
+}
+
+let lastCompiledConflictPreferences: CompiledConflictPreferences | null = null;
+
+function compileConflictPreferences(
 	preferences: Pick<Preferences, 'diet' | 'allergies'>
-): RecipeConflictReport {
+): CompiledConflictPreferences {
+	if (
+		lastCompiledConflictPreferences &&
+		lastCompiledConflictPreferences.rawDiet === preferences.diet &&
+		lastCompiledConflictPreferences.rawAllergies === preferences.allergies
+	) {
+		return lastCompiledConflictPreferences;
+	}
+
 	const diet = normalizeDiet(preferences.diet);
 	const resolvedDietLabel = dietLabel(diet);
 	const disallowedCategories = DIET_EXCLUDED_CATEGORIES[diet] ?? [];
+	const disallowsGluten = disallowedCategories.includes('gluten');
+	const disallowsCarb = disallowedCategories.includes('carb');
 	const { allergens: parsedAllergens, emptyStopwordSegments } = parseAllergyInput(
 		preferences.allergies
 	);
 
-	const checkGlutenLabelCrossContact =
-		disallowedCategories.includes('gluten') ||
-		parsedAllergens.some((allergen) => Boolean(ALLERGEN_EXPANSIONS[allergen]?.checkGlutenLabels));
+	const categoryEntries: CompiledCategoryEntry[] = disallowedCategories.map((category, order) => ({
+		order,
+		category,
+		matcher: COMPILED_CATEGORY_MATCHERS[category]
+	}));
+
+	let allergenChecksGlutenLabels = false;
+	const allergenEntries: CompiledAllergenEntry[] = parsedAllergens.map((allergen, order) => {
+		const checkGlutenLabels = Boolean(ALLERGEN_EXPANSIONS[allergen]?.checkGlutenLabels);
+		if (checkGlutenLabels) allergenChecksGlutenLabels = true;
+		return {
+			order,
+			allergen,
+			matcher: getCompiledAllergenMatcher(allergen),
+			checkGlutenLabels,
+			isKnownCulinaryTerm: KNOWN_CULINARY_TERMS.has(allergen)
+		};
+	});
+
+	const checkGlutenLabelCrossContact = disallowsGluten || allergenChecksGlutenLabels;
+	const hasActiveRules =
+		categoryEntries.length > 0 ||
+		allergenEntries.length > 0 ||
+		checkGlutenLabelCrossContact ||
+		emptyStopwordSegments.length > 0;
+
+	const compiled: CompiledConflictPreferences = {
+		rawDiet: preferences.diet,
+		rawAllergies: preferences.allergies,
+		diet,
+		resolvedDietLabel,
+		disallowedCategories,
+		disallowsGluten,
+		disallowsCarb,
+		parsedAllergens,
+		emptyStopwordSegments,
+		categoryEntries,
+		allergenEntries,
+		categoriesByFirstSingular: indexRuleEntriesByFirstSingular(
+			categoryEntries,
+			(entry) => entry.matcher.targetPhrases
+		),
+		tagCategoriesByFirstSingular: indexRuleEntriesByFirstSingular(
+			categoryEntries,
+			(entry) => entry.matcher.tagTargetPhrases
+		),
+		allergensByFirstSingular: indexRuleEntriesByFirstSingular(
+			allergenEntries,
+			(entry) => entry.matcher.targetPhrases
+		),
+		checkGlutenLabelCrossContact,
+		hasActiveRules
+	};
+
+	lastCompiledConflictPreferences = compiled;
+	return compiled;
+}
+
+const LOW_CARB_TAG_RE = /^(?:low[\s-]carb|keto)$/i;
+
+function evaluateRecipeConflictsWithCompiled(
+	recipe: Recipe,
+	compiledPrefs: CompiledConflictPreferences
+): RecipeConflictReport {
+	const {
+		diet,
+		resolvedDietLabel,
+		disallowedCategories,
+		disallowsGluten,
+		disallowsCarb,
+		parsedAllergens,
+		emptyStopwordSegments,
+		categoryEntries,
+		allergenEntries,
+		categoriesByFirstSingular,
+		tagCategoriesByFirstSingular,
+		allergensByFirstSingular,
+		checkGlutenLabelCrossContact,
+		hasActiveRules
+	} = compiledPrefs;
+
+	if (!hasActiveRules) {
+		return {
+			hasConflict: false,
+			diet,
+			dietLabel: resolvedDietLabel,
+			dietCategories: [],
+			allergenMatches: [],
+			labelCheckItems: [],
+			unrecognizedAllergens: [],
+			matchingIngredientIndices: [],
+			ingredientReasons: {},
+			badge: '',
+			summary: ''
+		};
+	}
 
 	const matchedCategories = new Set<DietConflictCategory>();
 	const matchedAllergens = new Set<string>();
@@ -3057,61 +3538,132 @@ export function evaluateRecipeConflicts(
 		ingredientReasons[index] = list;
 	};
 
-	const recipeHasLowCarbTag = recipe.tags.some((tag) =>
-		/^(?:low[\s-]carb|keto)$/i.test(tag.trim())
-	);
+	if (categoryEntries.length > 0 || allergenEntries.length > 0 || checkGlutenLabelCrossContact) {
+		for (let index = 0; index < recipe.ingredients.length; index++) {
+			const tokenizedIngredient = tokenizeScopedClauses(recipe.ingredients[index].name);
+			if (!tokenizedIngredient.length) continue;
 
-	recipe.ingredients.forEach((ingredient, index) => {
-		let matchedHardGlutenOnRow = false;
-		for (const category of disallowedCategories) {
-			if (ingredientMatchesCategory(ingredient.name, category)) {
-				matchedCategories.add(category);
-				addIngredientReason(index, category);
-				if (category === 'gluten') matchedHardGlutenOnRow = true;
+			let matchedHardGlutenOnRow = false;
+
+			const candidateCategories = collectCandidateEntries(
+				tokenizedIngredient,
+				categoriesByFirstSingular
+			);
+			for (const entry of candidateCategories) {
+				if (
+					tokenizedClausesMatchRule(
+						tokenizedIngredient,
+						entry.matcher.spanExemptions,
+						entry.matcher.modifiers,
+						entry.matcher.targetPhrases,
+						entry.matcher.targetPhrases
+					)
+				) {
+					matchedCategories.add(entry.category);
+					addIngredientReason(index, entry.category);
+					if (entry.category === 'gluten') matchedHardGlutenOnRow = true;
+				}
 			}
-		}
-		for (const allergen of parsedAllergens) {
-			if (ingredientMatchesAllergen(ingredient.name, allergen)) {
-				matchedAllergens.add(allergen);
-				addIngredientReason(index, `avoided: ${allergen}`);
-				if (ALLERGEN_EXPANSIONS[allergen]?.checkGlutenLabels) {
-					matchedHardGlutenOnRow = true;
+
+			const candidateAllergens = collectCandidateEntries(
+				tokenizedIngredient,
+				allergensByFirstSingular
+			);
+			for (const entry of candidateAllergens) {
+				if (
+					tokenizedClausesMatchRule(
+						tokenizedIngredient,
+						entry.matcher.spanExemptions,
+						entry.matcher.modifiers,
+						entry.matcher.targetPhrases,
+						entry.matcher.targetPhrases
+					)
+				) {
+					matchedAllergens.add(entry.allergen);
+					addIngredientReason(index, `avoided: ${entry.allergen}`);
+					if (entry.checkGlutenLabels) {
+						matchedHardGlutenOnRow = true;
+					}
+				}
+			}
+
+			if (checkGlutenLabelCrossContact && !matchedHardGlutenOnRow) {
+				for (const labelCheck of tokenizedIngredientGlutenLabelChecks(tokenizedIngredient)) {
+					matchedLabelChecks.add(labelCheck);
+					addIngredientReason(index, `check label: ${labelCheck}`);
 				}
 			}
 		}
-		if (checkGlutenLabelCrossContact && !matchedHardGlutenOnRow) {
-			for (const labelCheck of ingredientGlutenLabelChecks(ingredient.name)) {
-				matchedLabelChecks.add(labelCheck);
-				addIngredientReason(index, `check label: ${labelCheck}`);
+	}
+
+	let unmatchedCategoryCount = categoryEntries.length - matchedCategories.size;
+	let unmatchedAllergenCount = allergenEntries.length - matchedAllergens.size;
+	if ((unmatchedCategoryCount > 0 || unmatchedAllergenCount > 0) && recipe.tags.length > 0) {
+		for (const tag of recipe.tags) {
+			const cleaned = foldAscii(tag);
+			if (!cleaned) continue;
+			const tokenizedTag = tokenizeScopedClauses(cleaned);
+			if (!tokenizedTag.length) continue;
+
+			if (unmatchedCategoryCount > 0) {
+				const candidateTagCategories = collectCandidateEntries(
+					tokenizedTag,
+					tagCategoriesByFirstSingular
+				);
+				for (const entry of candidateTagCategories) {
+					if (matchedCategories.has(entry.category)) continue;
+					if (
+						tokenizedClausesMatchRule(
+							tokenizedTag,
+							entry.matcher.spanExemptions,
+							entry.matcher.tagModifiers,
+							entry.matcher.tagNegatablePhrases,
+							entry.matcher.tagTargetPhrases
+						)
+					) {
+						matchedCategories.add(entry.category);
+						unmatchedCategoryCount -= 1;
+					}
+				}
 			}
-		}
-	});
 
-	for (const category of disallowedCategories) {
-		if (recipe.tags.some((tag) => tagMatchesCategory(tag, category))) {
-			matchedCategories.add(category);
+			if (unmatchedAllergenCount > 0) {
+				const candidateTagAllergens = collectCandidateEntries(
+					tokenizedTag,
+					allergensByFirstSingular
+				);
+				for (const entry of candidateTagAllergens) {
+					if (matchedAllergens.has(entry.allergen)) continue;
+					if (
+						tokenizedClausesMatchRule(
+							tokenizedTag,
+							entry.matcher.spanExemptions,
+							entry.matcher.modifiers,
+							entry.matcher.targetPhrases,
+							entry.matcher.targetPhrases
+						)
+					) {
+						matchedAllergens.add(entry.allergen);
+						unmatchedAllergenCount -= 1;
+					}
+				}
+			}
+
+			if (unmatchedCategoryCount === 0 && unmatchedAllergenCount === 0) break;
 		}
 	}
 
-	for (const allergen of parsedAllergens) {
-		if (recipe.tags.some((tag) => tagMatchesAllergen(tag, allergen))) {
-			matchedAllergens.add(allergen);
-		}
-	}
-
-	if (
-		disallowedCategories.includes('carb') &&
-		!recipeHasLowCarbTag &&
-		Number.isFinite(recipe.nutrition?.carbs)
-	) {
+	if (disallowsCarb && !matchedCategories.has('carb') && Number.isFinite(recipe.nutrition?.carbs)) {
 		const netCarbs = Math.max(0, recipe.nutrition.carbs - (recipe.nutrition.fiber || 0));
-		if (netCarbs > 30) matchedCategories.add('carb');
+		if (netCarbs > 30 && !recipe.tags.some((tag) => LOW_CARB_TAG_RE.test(tag.trim()))) {
+			matchedCategories.add('carb');
+		}
 	}
 
 	const unrecognizedAllergens: string[] = [...emptyStopwordSegments];
-	for (const allergen of parsedAllergens) {
-		if (!matchedAllergens.has(allergen) && !KNOWN_CULINARY_TERMS.has(allergen)) {
-			unrecognizedAllergens.push(allergen);
+	for (const entry of allergenEntries) {
+		if (!matchedAllergens.has(entry.allergen) && !entry.isKnownCulinaryTerm) {
+			unrecognizedAllergens.push(entry.allergen);
 		}
 	}
 
@@ -3132,10 +3684,9 @@ export function evaluateRecipeConflicts(
 	const hasAllergenSignal =
 		allergenMatches.length > 0 ||
 		unrecognizedAllergens.length > 0 ||
-		(labelCheckItems.length > 0 && !disallowedCategories.includes('gluten'));
+		(labelCheckItems.length > 0 && !disallowsGluten);
 	const hasDietSignal =
-		dietCategories.length > 0 ||
-		(labelCheckItems.length > 0 && disallowedCategories.includes('gluten'));
+		dietCategories.length > 0 || (labelCheckItems.length > 0 && disallowsGluten);
 
 	if (hasDietSignal && hasAllergenSignal) {
 		badge = 'Diet & allergen alert';
@@ -3173,6 +3724,14 @@ export function evaluateRecipeConflicts(
 		badge,
 		summary: summaryParts.join(' · ')
 	};
+}
+
+/** Evaluate recipe ingredients and tags deterministically against active diet and full allergy preferences. */
+export function evaluateRecipeConflicts(
+	recipe: Recipe,
+	preferences: Pick<Preferences, 'diet' | 'allergies'>
+): RecipeConflictReport {
+	return evaluateRecipeConflictsWithCompiled(recipe, compileConflictPreferences(preferences));
 }
 
 const CUISINE_SUFFIX_TOKENS = new Set([
@@ -3651,13 +4210,14 @@ export function rankPantryRecipes(
 		targetIngredients !== undefined ? indexUsablePantry(targetIngredients, safeNow) : pantryIndex;
 	if (!matchIndex.size) return [];
 	let rated: RatedSignalIndex | undefined;
+	const compiledPrefs = compileConflictPreferences(preferences);
 
 	return recipes
 		.flatMap((recipe, index) => {
 			const targetMatch = pantryScores(recipe, matchIndex, safeNow);
 			if (targetMatch.available <= 0) return [];
 			rated ??= ratedSignals(recipes, preferences);
-			const report = evaluateRecipeConflicts(recipe, preferences);
+			const report = evaluateRecipeConflictsWithCompiled(recipe, compiledPrefs);
 			const score =
 				targetMatch.available * 18 +
 				targetMatch.expiring * 8 +
@@ -3683,9 +4243,10 @@ export function rankRecipes(
 	const includeConflicts = Boolean(options?.includeConflicts);
 	let rated: RatedSignalIndex | undefined;
 	const pantryIndex = indexUsablePantry(pantry, safeNow);
+	const compiledPrefs = compileConflictPreferences(preferences);
 	return recipes
 		.flatMap((recipe, index) => {
-			const report = evaluateRecipeConflicts(recipe, preferences);
+			const report = evaluateRecipeConflictsWithCompiled(recipe, compiledPrefs);
 			if (!includeConflicts && report.hasConflict) return [];
 			rated ??= ratedSignals(recipes, preferences);
 			return [
