@@ -25,6 +25,7 @@ import {
 import {
 	containsEmbeddedUrlScheme,
 	buildStructuredRecipeDraft,
+	decodeRecipeText,
 	extractRecipeUrlFromText,
 	isSectionHeaderLine,
 	isStandaloneRecipeUrl,
@@ -189,6 +190,108 @@ test('isStandaloneRecipeUrl and extractRecipeUrlFromText scan tokens linearly fo
 	assert.equal(extracted.urlCount, 1);
 	assert.equal(malformedResult.urlCount, 2);
 	assert.equal(malformedResult.url, null);
+});
+
+test('decodeRecipeText strips HTML tags linearly across namespaces, whitespace, entities, unclosed tags, and truncated 40-step URL imports', async () => {
+	assert.equal(decodeRecipeText('<p>Simmer <strong>gently</strong>.</p>'), ' Simmer  gently . ');
+	assert.equal(
+		decodeRecipeText(
+			'<recipe-step data-step="1">Whisk</recipe-step><svg:path d="M0 0">ok</svg:path>'
+		),
+		' Whisk  ok '
+	);
+	assert.equal(
+		decodeRecipeText('Line 1<br>Line 2<br/>Line 3<BR   />Line 4'),
+		'Line 1\nLine 2\nLine 3\nLine 4'
+	);
+	assert.equal(
+		decodeRecipeText(
+			'9&Prime; pan &amp; 1&frac12; tsp at 176&#176;F / 80&#x00B0;C &prime; &unknown; &#0; &#x110000;'
+		),
+		'9″ pan & 1½ tsp at 176°F / 80°C ′ &unknown; &#0; &#x110000;'
+	);
+	assert.equal(
+		decodeRecipeText('Keep &lt;b&gt;literal&lt;/b&gt; tags'),
+		'Keep <b>literal</b> tags'
+	);
+	assert.equal(decodeRecipeText('Chill < 200°F and > 35°F'), 'Chill < 200°F and > 35°F');
+	assert.equal(decodeRecipeText('<div@bad>keep'), '<div@bad>keep');
+	assert.equal(decodeRecipeText('<div\x00attr>keep'), '<div\x00attr>keep');
+	assert.equal(
+		decodeRecipeText(
+			'<span\u00a0class="note">nbsp</span><div\u2003id="em">em</div><p\ufeffdata-x="1">bom</p>'
+		),
+		' nbsp  em  bom '
+	);
+	assert.equal(decodeRecipeText('Fold in <span class="herb"'), 'Fold in <span class="herb"');
+	assert.equal(decodeRecipeText('Tail <div'), 'Tail <div');
+	assert.equal(decodeRecipeText('Heat <div attr= <p>gently</p>'), 'Heat <div attr=  gently ');
+
+	const unclosed20k = `<div ${' '.repeat(19_995)}`;
+	const decodeStart = performance.now();
+	const decodedUnclosed = decodeRecipeText(unclosed20k);
+	assert.ok(performance.now() - decodeStart < 200, 'expected linear-time unclosed HTML tag scan');
+	assert.equal(decodedUnclosed, unclosed20k);
+
+	const oversizedStepHtml = `<div class="step-wrapper" data-pad="${' '.repeat(10_020)}">Simmer gently.</div>`;
+	const truncatedStepsPage = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Truncated HTML Steps Stew',
+		recipeYield: '4 servings',
+		totalTime: 'PT35M',
+		recipeIngredient: ['2 cups vegetable broth', '1 lb carrots'],
+		recipeInstructions: Array.from({ length: 40 }, (_, idx) => ({
+			'@type': 'HowToStep',
+			text: `Step ${idx + 1}: ${oversizedStepHtml}`
+		}))
+	});
+	const importStart = performance.now();
+	const imported = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/truncated-steps-stew' },
+		async () =>
+			new Response(truncatedStepsPage, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.ok(
+		performance.now() - importStart < 1_000,
+		'expected linear-time importRecipeFromUrl on 40 truncated 10,000-character HTML steps'
+	);
+	assert.equal(imported.recipe.steps.length, 40);
+	assert.ok(imported.recipe.steps[0].startsWith('<div class="step-wrapper"'));
+
+	const OriginalRegExp = globalThis.RegExp;
+	let dynamicRegExpCount = 0;
+	const sixtyIngredientPaste = [
+		'Harvest Stew',
+		'Servings: 6 servings',
+		'Ingredients:',
+		...Array.from({ length: 60 }, (_, idx) => `1½ us fluid ounces stock-${idx + 1} / 45 ml`),
+		'Instructions:',
+		'1. Simmer gently.',
+		'2. Serve warm.'
+	].join('\n');
+	globalThis.RegExp = new Proxy(OriginalRegExp, {
+		construct(target, args, newTarget) {
+			dynamicRegExpCount += 1;
+			return Reflect.construct(target, args, newTarget);
+		},
+		apply(target, thisArg, args) {
+			dynamicRegExpCount += 1;
+			return Reflect.apply(target, thisArg, args);
+		}
+	}) as RegExpConstructor;
+	try {
+		const parsedSixty = parseStructuredRecipeText(sixtyIngredientPaste);
+		assert.ok(parsedSixty);
+		assert.equal(parsedSixty.recipe.ingredients.length, 60);
+		assert.equal(parsedSixty.recipe.servings, 6);
+	} finally {
+		globalThis.RegExp = OriginalRegExp;
+	}
+	assert.equal(dynamicRegExpCount, 0, 'expected zero per-call dynamic RegExp allocations');
 });
 
 test('parseRecipeIngredientLine produces positive quantities, canonical units, and shopping-compatible names', () => {

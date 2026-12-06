@@ -58,6 +58,13 @@ const VULGAR_FRACTIONS: Record<string, string> = {
 	'⅒': '1/10'
 };
 
+const VULGAR_FRACTION_PATTERNS = Object.entries(VULGAR_FRACTIONS).map(([glyph, ascii]) => ({
+	afterDigitRe: new RegExp(`(\\d)\\s*${glyph}`, 'g'),
+	afterDigitReplacement: `$1 ${ascii}`,
+	bareRe: new RegExp(glyph, 'g'),
+	ascii
+}));
+
 const SUPERSCRIPT_DIGITS: Record<string, string> = {
 	'⁰': '0',
 	'¹': '1',
@@ -236,6 +243,17 @@ const MULTI_WORD_UNITS = [
 	'medium head',
 	'large head'
 ];
+
+const MULTI_WORD_UNIT_PATTERNS = MULTI_WORD_UNITS.map((phrase) => {
+	const escaped = phrase.replace(/\./g, '\\.?').replace(/\s+/g, '(?:\\s+|-)');
+	return {
+		secondaryRe: new RegExp(`^(${escaped})\\.?(?:$|\\s+([\\s\\S]*)|(?=\\s*\\/))`, 'i'),
+		leadingRe: new RegExp(
+			`^(${escaped})\\.?(?:\\s+([\\s\\S]+)|\\s*(?=\\/\\s*(?:\\d|\\.))([\\s\\S]+)|$)$`,
+			'i'
+		)
+	};
+});
 
 const SIZE_ADJECTIVE_UNITS = new Set(['small', 'medium', 'large']);
 const UNIT_MODIFIER_ADVERBS = new Set(['firmly', 'lightly', 'loosely', 'tightly']);
@@ -894,10 +912,100 @@ const YIELD_BATCH_OR_CONTAINER_WORDS = new Set([
 const YIELD_DIMENSION_OR_MEASUREMENT_RE =
 	/^(?:inch|inches|in|cm|centimeter|centimeters|centimetre|centimetres|mm|millimeter|millimeters|millimetre|millimetres|g|gr|grm|gram|grams|kg|kgm|kilo|kilos|kilogram|kilograms|mg|mgm|milligram|milligrams|ug|µg|μg|mc|mcg|microgram|micrograms|oz|onz|ounce|ounces|lb|lbs|lbr|pound|pounds|ml|mlt|milliliter|milliliters|millilitre|millilitres|cl|clt|centiliter|centiliters|centilitre|centilitres|dl|dlt|deciliter|deciliters|decilitre|decilitres|l|ltr|liter|liters|litre|litres|tsp|g25|tsps|teaspoon|teaspoons|tbsp|g24|tbs|tbsps|tablespoon|tablespoons|cup|cups|g21|fl\s*oz|oza|fluid\s+oz|fluid\s+ounce|fluid\s+ounces|pt|pti|pint|pints|qt|qti|quart|quarts|gal|gll|gallon|gallons)$/i;
 
+function isEcmaScriptWhitespace(code: number): boolean {
+	return (
+		code === 0x20 ||
+		(code >= 0x09 && code <= 0x0d) ||
+		code === 0x00a0 ||
+		code === 0x1680 ||
+		(code >= 0x2000 && code <= 0x200a) ||
+		code === 0x2028 ||
+		code === 0x2029 ||
+		code === 0x202f ||
+		code === 0x205f ||
+		code === 0x3000 ||
+		code === 0xfeff
+	);
+}
+
+function isHtmlTagNameChar(code: number): boolean {
+	return isAsciiSchemeAlpha(code) || (code >= 48 && code <= 57) || code === 45 || code === 58;
+}
+
+function stripHtmlTagsLinearly(input: string): string {
+	let ltIdx = input.indexOf('<');
+	if (ltIdx === -1) return input;
+
+	const len = input.length;
+	let out = '';
+	let cursor = 0;
+
+	while (ltIdx !== -1) {
+		if (ltIdx > cursor) {
+			out += input.slice(cursor, ltIdx);
+		}
+		let pos = ltIdx + 1;
+		if (pos < len && input.charCodeAt(pos) === 47) {
+			pos += 1;
+		}
+		if (pos >= len || !isAsciiSchemeAlpha(input.charCodeAt(pos))) {
+			out += input.slice(ltIdx, pos);
+			cursor = pos;
+			ltIdx = input.indexOf('<', cursor);
+			continue;
+		}
+		pos += 1;
+		while (pos < len && isHtmlTagNameChar(input.charCodeAt(pos))) {
+			pos += 1;
+		}
+		if (pos >= len) {
+			out += input.slice(ltIdx);
+			cursor = len;
+			break;
+		}
+		const afterName = input.charCodeAt(pos);
+		if (afterName === 62) {
+			out += ' ';
+			cursor = pos + 1;
+			ltIdx = input.indexOf('<', cursor);
+			continue;
+		}
+		if (!isEcmaScriptWhitespace(afterName)) {
+			out += input.slice(ltIdx, pos);
+			cursor = pos;
+			ltIdx = afterName === 60 ? pos : input.indexOf('<', cursor);
+			continue;
+		}
+		let scan = pos + 1;
+		while (scan < len) {
+			const ch = input.charCodeAt(scan);
+			if (ch === 62 || ch === 60) break;
+			scan += 1;
+		}
+		if (scan >= len) {
+			out += input.slice(ltIdx);
+			cursor = len;
+			break;
+		}
+		if (input.charCodeAt(scan) === 62) {
+			out += ' ';
+			cursor = scan + 1;
+			ltIdx = input.indexOf('<', cursor);
+		} else {
+			out += input.slice(ltIdx, scan);
+			cursor = scan;
+			ltIdx = scan;
+		}
+	}
+
+	if (cursor < len) {
+		out += input.slice(cursor);
+	}
+	return out;
+}
+
 export function decodeRecipeText(value: string): string {
-	const withoutTags = value
-		.replace(/<br\s*\/?>/gi, '\n')
-		.replace(/<\/?[a-z][a-z0-9:-]*(?:\s+[^<>]*)?>/gi, ' ');
+	const withoutTags = stripHtmlTagsLinearly(value.replace(/<br\s*\/?>/gi, '\n'));
 	return withoutTags.replace(/&(#x[\da-f]+|#\d+|[a-z0-9]+);/gi, (full, rawEntity: string) => {
 		if (rawEntity === 'Prime') return '″';
 		const entity = rawEntity.toLowerCase();
@@ -958,10 +1066,8 @@ function normalizeFractions(input: string): string {
 			return ` ${num}/${den} `;
 		}
 	);
-	for (const [glyph, ascii] of Object.entries(VULGAR_FRACTIONS)) {
-		result = result
-			.replace(new RegExp(`(\\d)\\s*${glyph}`, 'g'), `$1 ${ascii}`)
-			.replace(new RegExp(glyph, 'g'), ascii);
+	for (const { afterDigitRe, afterDigitReplacement, bareRe, ascii } of VULGAR_FRACTION_PATTERNS) {
+		result = result.replace(afterDigitRe, afterDigitReplacement).replace(bareRe, ascii);
 	}
 	return result.replace(/\s+/g, ' ').trim();
 }
@@ -1120,10 +1226,8 @@ function consumeSecondaryUnitToken(text: string): { unit: string; rest: string }
 	const trimmed = text.trim().replace(/^[-–—]+\s*(?=[a-zA-Z])/, '');
 	if (!trimmed) return undefined;
 
-	for (const phrase of MULTI_WORD_UNITS) {
-		const escaped = phrase.replace(/\./g, '\\.?').replace(/\s+/g, '(?:\\s+|-)');
-		const regex = new RegExp(`^(${escaped})\\.?(?:$|\\s+([\\s\\S]*)|(?=\\s*\\/))`, 'i');
-		const match = regex.exec(trimmed);
+	for (const { secondaryRe } of MULTI_WORD_UNIT_PATTERNS) {
+		const match = secondaryRe.exec(trimmed);
 		if (match) {
 			const unit = canonicalUnit(match[1]);
 			if (unit) return { unit, rest: (match[2] ?? '').trim() };
@@ -1183,13 +1287,8 @@ function matchLeadingUnit(
 	if (!trimmed) return undefined;
 	const effectiveAllowAttached = allowAttachedUnit || hasLeadingHyphen;
 
-	for (const phrase of MULTI_WORD_UNITS) {
-		const escaped = phrase.replace(/\./g, '\\.?').replace(/\s+/g, '(?:\\s+|-)');
-		const regex = new RegExp(
-			`^(${escaped})\\.?(?:\\s+([\\s\\S]+)|\\s*(?=\\/\\s*(?:\\d|\\.))([\\s\\S]+)|$)$`,
-			'i'
-		);
-		const match = regex.exec(trimmed);
+	for (const { leadingRe } of MULTI_WORD_UNIT_PATTERNS) {
+		const match = leadingRe.exec(trimmed);
 		if (match) {
 			const unit = canonicalUnit(match[1]);
 			if (!unit) continue;
@@ -1790,27 +1889,31 @@ function isBatchOrMeasurementYieldLabel(label: string): boolean {
 	return words.some((word) => YIELD_BATCH_OR_CONTAINER_WORDS.has(word));
 }
 
-export function parseRecipeServings(rawYield: string): { servings: number; inferred: boolean } {
-	const cleaned = normalizeFractions(decodeRecipeText(rawYield)).replace(/\s+/g, ' ').trim();
-	if (!cleaned) return { servings: DEFAULT_SERVINGS, inferred: true };
+const YIELD_NUM_TOKEN =
+	'(?:\\d+(?:\\s+|-)\\d+\\s*\\/\\s*\\d+|\\d+\\s*\\/\\s*\\d+|\\d+(?:\\.\\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)';
+const YIELD_RANGE_TAIL = `(?:\\s*(?:[-–—]|to|or)\\s*${YIELD_NUM_TOKEN})?`;
+const YIELD_SERVING_ADJ =
+	'(?:(?:generous|small|large|medium|hearty|main|side|adult|individual|full|light|main-course|side-dish)\\s+)?';
 
-	const numToken =
-		'(?:\\d+(?:\\s+|-)\\d+\\s*\\/\\s*\\d+|\\d+\\s*\\/\\s*\\d+|\\d+(?:\\.\\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)';
-	const rangeTail = `(?:\\s*(?:[-–—]|to|or)\\s*${numToken})?`;
-	const servingAdj =
-		'(?:(?:generous|small|large|medium|hearty|main|side|adult|individual|full|light|main-course|side-dish)\\s+)?';
+const suffixServingRe = new RegExp(
+	`\\b(${YIELD_NUM_TOKEN})${YIELD_RANGE_TAIL}\\s+${YIELD_SERVING_ADJ}(?:servings?|portions?|people|persons|guests)\\b`,
+	'i'
+);
+const prefixServingRe = new RegExp(
+	`\\b(?:serves?|servings?)\\s*(?:[:=-]\\s*)?(?:about\\s+|approx\\.?\\s+|approximately\\s+)?(${YIELD_NUM_TOKEN})${YIELD_RANGE_TAIL}\\b`,
+	'i'
+);
+const clauseRe = new RegExp(
+	`^(?:makes?|yields?|produces?|for)?\\s*(?:[:=-]\\s*)?(?:about\\s+|approx\\.?\\s+|approximately\\s+)?(${YIELD_NUM_TOKEN}|a|an)${YIELD_RANGE_TAIL}(?:\\s+(dozen))?(?:\\s+([a-zA-Z][a-zA-Z\\s'-]{0,40}))?$`,
+	'i'
+);
+
+function parseDecodedRecipeServings(decodedYield: string): { servings: number; inferred: boolean } {
+	const cleaned = normalizeFractions(decodedYield).replace(/\s+/g, ' ').trim();
+	if (!cleaned) return { servings: DEFAULT_SERVINGS, inferred: true };
 
 	// Tier 1: Explicit serving phrases anywhere in multi-part or punctuated yields
 	// e.g. "6 to 8 servings", "1 pan (Serves: 8)", "Servings: 4-6"
-	const suffixServingRe = new RegExp(
-		`\\b(${numToken})${rangeTail}\\s+${servingAdj}(?:servings?|portions?|people|persons|guests)\\b`,
-		'i'
-	);
-	const prefixServingRe = new RegExp(
-		`\\b(?:serves?|servings?)\\s*(?:[:=-]\\s*)?(?:about\\s+|approx\\.?\\s+|approximately\\s+)?(${numToken})${rangeTail}\\b`,
-		'i'
-	);
-
 	const suffixMatch = suffixServingRe.exec(cleaned);
 	const prefixMatch = prefixServingRe.exec(cleaned);
 	const explicitMatch =
@@ -1840,11 +1943,6 @@ export function parseRecipeServings(rawYield: string): { servings: number; infer
 
 	let bareNumericCandidate: number | undefined;
 	let sawRejectedUnitClause = false;
-
-	const clauseRe = new RegExp(
-		`^(?:makes?|yields?|produces?|for)?\\s*(?:[:=-]\\s*)?(?:about\\s+|approx\\.?\\s+|approximately\\s+)?(${numToken}|a|an)${rangeTail}(?:\\s+(dozen))?(?:\\s+([a-zA-Z][a-zA-Z\\s'-]{0,40}))?$`,
-		'i'
-	);
 
 	for (const rawClause of rawClauses) {
 		const hadDimension = rawClause !== stripYieldDimensions(rawClause);
@@ -1926,6 +2024,10 @@ export function parseRecipeServings(rawYield: string): { servings: number; infer
 	return { servings: DEFAULT_SERVINGS, inferred: true };
 }
 
+export function parseRecipeServings(rawYield: string): { servings: number; inferred: boolean } {
+	return parseDecodedRecipeServings(decodeRecipeText(rawYield));
+}
+
 function containsDigit(value: string): boolean {
 	for (let i = 0; i < value.length; i += 1) {
 		const ch = value[i];
@@ -1973,13 +2075,12 @@ function extractRuleWrappedHeading(value: string): string | undefined {
 	return undefined;
 }
 
-export function classifyIngredientSourceLine(
-	rawLine: string
+function classifyDecodedIngredientSourceLine(
+	decoded: string
 ):
 	| { kind: 'skip' }
 	| { kind: 'section'; section: string; fallbackLine: string }
 	| { kind: 'ingredient'; line: string } {
-	const decoded = collapseWhitespace(decodeRecipeText(rawLine));
 	if (!decoded || isDividerOnly(decoded)) return { kind: 'skip' };
 
 	if (decoded.startsWith('#')) {
@@ -2056,14 +2157,22 @@ export function classifyIngredientSourceLine(
 	return { kind: 'ingredient', line: stripped };
 }
 
+export function classifyIngredientSourceLine(
+	rawLine: string
+):
+	| { kind: 'skip' }
+	| { kind: 'section'; section: string; fallbackLine: string }
+	| { kind: 'ingredient'; line: string } {
+	return classifyDecodedIngredientSourceLine(collapseWhitespace(decodeRecipeText(rawLine)));
+}
+
 export function isSectionHeaderLine(line: string): boolean {
 	return classifyIngredientSourceLine(line).kind !== 'ingredient';
 }
 
-export function classifyStepSourceLine(
-	rawLine: string
+function classifyDecodedStepSourceLine(
+	decoded: string
 ): { kind: 'skip' } | { kind: 'section'; section: string } | { kind: 'step'; line: string } {
-	const decoded = collapseWhitespace(decodeRecipeText(rawLine));
 	if (!decoded || isDividerOnly(decoded) || isStepsSectionHeading(decoded)) {
 		return { kind: 'skip' };
 	}
@@ -2071,13 +2180,19 @@ export function classifyStepSourceLine(
 	if (!stripped || isDividerOnly(stripped) || isStepsSectionHeading(stripped)) {
 		return { kind: 'skip' };
 	}
-	const classified = classifyIngredientSourceLine(rawLine);
+	const classified = classifyDecodedIngredientSourceLine(decoded);
 	if (classified.kind === 'skip') return { kind: 'skip' };
 	if (classified.kind === 'section') {
 		if (isStepsSectionHeading(classified.section)) return { kind: 'skip' };
 		return { kind: 'section', section: classified.section };
 	}
 	return { kind: 'step', line: decoded };
+}
+
+export function classifyStepSourceLine(
+	rawLine: string
+): { kind: 'skip' } | { kind: 'section'; section: string } | { kind: 'step'; line: string } {
+	return classifyDecodedStepSourceLine(collapseWhitespace(decodeRecipeText(rawLine)));
 }
 
 function stripLeadingStepMarker(collapsed: string): string {
@@ -2092,6 +2207,37 @@ function stripLeadingStepMarker(collapsed: string): string {
 	return collapsed.replace(/^(?:step ?\d+ ?[:.)\-–—]?|\(\d+\)|\d+ ?[:.)]) /i, '').trim();
 }
 
+function normalizeDecodedStepText(decoded: string): string {
+	return stripLeadingStepMarker(decoded).slice(0, 10_000);
+}
+
+function normalizeDecodedSectionText(decoded: string): string {
+	return trimEdgePunctuation(decoded).slice(0, MAX_SECTION_CHARS);
+}
+
+export function parseStepSourceLines(
+	rawLines: readonly string[],
+	maxSteps: number = Number.MAX_SAFE_INTEGER
+): { steps: string[]; stepSections: string[] } {
+	const steps: string[] = [];
+	const stepSections: string[] = [];
+	let currentSection = '';
+	for (let i = 0; i < rawLines.length && steps.length < maxSteps; i += 1) {
+		const decoded = collapseWhitespace(decodeRecipeText(rawLines[i]));
+		const classified = classifyDecodedStepSourceLine(decoded);
+		if (classified.kind === 'skip') continue;
+		if (classified.kind === 'section') {
+			currentSection = normalizeDecodedSectionText(classified.section);
+			continue;
+		}
+		const cleanedStep = normalizeDecodedStepText(classified.line);
+		if (!cleanedStep) continue;
+		steps.push(cleanedStep);
+		stepSections.push(currentSection);
+	}
+	return { steps, stepSections };
+}
+
 export function normalizeStepsAndSections(
 	rawSteps: string[],
 	rawSections?: string[],
@@ -2101,27 +2247,21 @@ export function normalizeStepsAndSections(
 	const expandedSteps = shouldExpandSingle ? rawSteps[0].split(/\r?\n+/) : rawSteps;
 	const singleSection =
 		shouldExpandSingle && rawSections?.[0]
-			? trimEdgePunctuation(collapseWhitespace(decodeRecipeText(rawSections[0]))).slice(
-					0,
-					MAX_SECTION_CHARS
-				)
+			? normalizeDecodedSectionText(collapseWhitespace(decodeRecipeText(rawSections[0])))
 			: '';
 
 	const steps: string[] = [];
 	const stepSections: string[] = [];
 	for (let i = 0; i < expandedSteps.length && steps.length < maxSteps; i += 1) {
-		const cleanedStep = stripLeadingStepMarker(
+		const cleanedStep = normalizeDecodedStepText(
 			collapseWhitespace(decodeRecipeText(expandedSteps[i]))
-		).slice(0, 10_000);
+		);
 		if (!cleanedStep) continue;
 		steps.push(cleanedStep);
 		const sectionCandidate = shouldExpandSingle
 			? singleSection
 			: rawSections && typeof rawSections[i] === 'string'
-				? trimEdgePunctuation(collapseWhitespace(decodeRecipeText(rawSections[i]))).slice(
-						0,
-						MAX_SECTION_CHARS
-					)
+				? normalizeDecodedSectionText(collapseWhitespace(decodeRecipeText(rawSections[i])))
 				: '';
 		stepSections.push(sectionCandidate);
 	}
@@ -2230,7 +2370,7 @@ export function buildStructuredRecipeDraft(
 	}
 
 	const cleanedYield = decodeRecipeText(source.yield).replace(/\s+/g, ' ').trim();
-	const { servings, inferred: inferredServings } = parseRecipeServings(source.yield);
+	const { servings, inferred: inferredServings } = parseDecodedRecipeServings(cleanedYield);
 	if (inferredServings) {
 		notes.push(
 			cleanedYield
@@ -2264,11 +2404,10 @@ export function buildStructuredRecipeDraft(
 		}
 	}
 	if (providedNutritionCount === 0) {
-		const trimmedYield = decodeRecipeText(source.yield).replace(/\s+/g, ' ').trim();
 		const ambiguousYieldNote =
 			inferredServings && hasSourceNutrition
-				? trimmedYield
-					? `Skipped page nutrition because yield "${trimmedYield}" does not state a serving count; defaulted to 0 for review.`
+				? cleanedYield
+					? `Skipped page nutrition because yield "${cleanedYield}" does not state a serving count; defaulted to 0 for review.`
 					: `Skipped page nutrition because servings were not listed ${sourceLabel}; defaulted to 0 for review.`
 				: undefined;
 		notes.push(
