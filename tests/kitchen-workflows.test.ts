@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { performance } from 'node:perf_hooks';
 import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
@@ -9631,4 +9632,635 @@ test('+page.svelte pantry and shopping mutations share undo snapshots and reject
 		harness.dispose();
 		statusMod.resetStatus();
 	}
+});
+
+test('restockDepletedPantryItems preserves first-match duplicate buckets, container units, live multi-lot updates, blank guards, and MAX_SHOPPING_ITEMS', () => {
+	const now = new Date('2026-10-23T12:00:00Z');
+
+	// Zero-lookup path clones rows without mutating inputs when no depleted lot reaches bucket lookup.
+	const stockedOnlyPantry: Ingredient[] = [
+		{ id: 'stocked-rice', name: 'jasmine rice', quantity: 2, unit: 'cup', category: 'Grains' },
+		{
+			id: 'covered-pasta',
+			name: 'pasta',
+			quantity: 0,
+			unit: 'g',
+			category: 'Grains',
+			restockQuantity: 500
+		}
+	];
+	const checkedCoverageShopping: ShoppingItem[] = [
+		{ id: 'checked-pasta', name: 'pasta', quantity: 500, unit: 'g', checked: true },
+		{ id: 'unchecked-milk', name: 'milk', quantity: 1, unit: 'qt', checked: false }
+	];
+	const zeroLookup = restockDepletedPantryItems(
+		stockedOnlyPantry,
+		checkedCoverageShopping,
+		undefined,
+		() => 'unused',
+		now
+	);
+	assert.equal(zeroLookup.restockedCount, 1);
+	assert.equal(zeroLookup.addedCount, 0);
+	assert.equal(zeroLookup.pantry.length, 1);
+	assert.notEqual(zeroLookup.pantry[0], stockedOnlyPantry[0]);
+	assert.notEqual(zeroLookup.shopping[0], checkedCoverageShopping[1]);
+
+	// Duplicate unscoped rows, multi-scope rows, container units, blank names, and empty 'piece' units.
+	const existingShopping: ShoppingItem[] = [
+		{ id: 'blank-row', name: '   ', quantity: 1, unit: '', checked: false },
+		{
+			id: 'unscoped-beans-1',
+			name: 'garbanzo beans',
+			quantity: 1,
+			unit: 'can (15 oz)',
+			checked: false,
+			category: 'Pantry',
+			sample: true
+		},
+		{
+			id: 'unscoped-beans-2',
+			name: 'chickpeas',
+			quantity: 3,
+			unit: 'can (15 oz)',
+			checked: false,
+			category: 'Pantry',
+			sample: true
+		},
+		{
+			id: 'scoped-beans',
+			name: 'chickpeas',
+			quantity: 2,
+			unit: 'can (15 oz)',
+			checked: false,
+			sourceKey: 'week:2026-10-19'
+		},
+		{
+			id: 'scoped-tomato-week',
+			name: 'tomato',
+			quantity: 200,
+			unit: 'g',
+			checked: false,
+			sourceKey: 'week:2026-10-19',
+			category: 'Pantry'
+		},
+		{
+			id: 'scoped-tomato-recipe',
+			name: 'tomatoes',
+			quantity: 150,
+			unit: 'g',
+			checked: false,
+			sourceKey: 'recipe:chili',
+			category: 'Pantry'
+		},
+		{
+			id: 'bought-salt',
+			name: 'kosher salt',
+			quantity: 1,
+			unit: 'box',
+			checked: true
+		}
+	];
+	const snapshotBefore = JSON.stringify(existingShopping);
+
+	const depletedLots: Ingredient[] = [
+		{ id: 'blank-lot', name: '   ', quantity: 0, unit: 'cup', category: 'Pantry' },
+		{
+			id: 'beans-15-sample',
+			name: 'chickpeas',
+			quantity: 0,
+			unit: 'can (15 oz)',
+			category: 'Pantry',
+			sample: true,
+			restockQuantity: 2
+		},
+		{
+			id: 'beans-15-real',
+			name: 'chickpeas',
+			quantity: 0,
+			unit: 'cans (15 oz)',
+			category: 'Canned goods',
+			restockQuantity: 4
+		},
+		{
+			id: 'beans-28',
+			name: 'chickpeas',
+			quantity: 0,
+			unit: 'can (28 oz)',
+			category: 'Canned goods',
+			restockQuantity: 2
+		},
+		{
+			id: 'tomato-lot-1',
+			name: 'tomato',
+			quantity: 0,
+			unit: 'g',
+			category: 'Pantry',
+			sample: true,
+			restockQuantity: 300
+		},
+		{
+			id: 'tomato-lot-2',
+			name: 'tomatoes',
+			quantity: 0,
+			unit: 'kg',
+			category: 'Produce',
+			restockQuantity: 1
+		},
+		{
+			id: 'avocado-lot-1',
+			name: 'avocado',
+			quantity: 0,
+			unit: '',
+			category: 'Pantry',
+			sample: true,
+			restockQuantity: 2
+		},
+		{
+			id: 'avocado-lot-2',
+			name: 'avocados',
+			quantity: 0,
+			unit: '   ',
+			category: 'Produce',
+			restockQuantity: 5
+		},
+		{
+			id: 'literal-shopping-item',
+			name: 'shopping item',
+			quantity: 0,
+			unit: '',
+			category: 'Misc',
+			restockQuantity: 3
+		}
+	];
+
+	let seq = 0;
+	const restocked = restockDepletedPantryItems(
+		depletedLots,
+		existingShopping,
+		depletedLots.map((item) => item.id),
+		() => `added-${++seq}`,
+		now
+	);
+
+	// Input array was never mutated.
+	assert.equal(JSON.stringify(existingShopping), snapshotBefore);
+	// Blank pantry lot remained in pantry; all 8 named depleted lots were restocked and 3 new buckets were added.
+	assert.deepEqual(
+		restocked.pantry.map((item) => item.id),
+		['blank-lot']
+	);
+	assert.equal(restocked.restockedCount, 8);
+	assert.equal(restocked.addedCount, 3);
+
+	// First unscoped 15 oz row updated; second duplicate unscoped row and scoped 15 oz row stayed untouched.
+	const beans1 = restocked.shopping.find((item) => item.id === 'unscoped-beans-1')!;
+	const beans2 = restocked.shopping.find((item) => item.id === 'unscoped-beans-2')!;
+	const scopedBeans = restocked.shopping.find((item) => item.id === 'scoped-beans')!;
+	assert.equal(beans1.category, 'Canned goods');
+	assert.equal('sample' in beans1, false);
+	assert.equal(beans2.category, 'Pantry');
+	assert.equal(beans2.sample, true);
+	assert.equal(scopedBeans.restockQuantity, undefined);
+
+	// First scoped tomato row observed both depleted lots live (300 g sample -> 1 kg non-sample), leaving recipe scope separate.
+	const weekTomato = restocked.shopping.find((item) => item.id === 'scoped-tomato-week')!;
+	const recipeTomato = restocked.shopping.find((item) => item.id === 'scoped-tomato-recipe')!;
+	assert.equal(weekTomato.quantity, 1000);
+	assert.equal(weekTomato.restockQuantity, 1);
+	assert.equal(weekTomato.restockUnit, 'kg');
+	assert.equal(weekTomato.category, 'Produce');
+	assert.equal('restockSample' in weekTomato, false);
+	assert.equal(recipeTomato.quantity, 150);
+	assert.equal(recipeTomato.restockQuantity, undefined);
+
+	// Added rows precede checked rows; 28 oz container stays distinct; empty units normalize to 'piece'; blank row wasn't matched.
+	assert.equal(restocked.shopping.at(-1)?.id, 'bought-salt');
+	const addedBeans28 = restocked.shopping.find((item) => item.id === 'added-1')!;
+	assert.deepEqual(addedBeans28, {
+		id: 'added-1',
+		name: 'chickpeas',
+		quantity: 2,
+		unit: 'can (28 oz)',
+		checked: false,
+		category: 'Canned goods'
+	});
+	const addedAvocado = restocked.shopping.find((item) => item.id === 'added-2')!;
+	assert.deepEqual(addedAvocado, {
+		id: 'added-2',
+		name: 'avocado',
+		quantity: 5,
+		unit: 'piece',
+		checked: false,
+		category: 'Produce'
+	});
+	const addedShoppingItem = restocked.shopping.find((item) => item.id === 'added-3')!;
+	assert.deepEqual(addedShoppingItem, {
+		id: 'added-3',
+		name: 'shopping item',
+		quantity: 3,
+		unit: 'piece',
+		checked: false,
+		category: 'Misc'
+	});
+
+	// MAX_SHOPPING_ITEMS (1,000) ceiling allows merging into the 1,000th bucket while keeping a 1,001st bucket in pantry.
+	const nearCapShopping: ShoppingItem[] = Array.from({ length: 999 }, (_, index) => ({
+		id: `cap-${index}`,
+		name: `existing item ${index}`,
+		quantity: 1,
+		unit: 'each',
+		checked: false
+	}));
+	const capPantry: Ingredient[] = [
+		{
+			id: 'fit-1',
+			name: 'quinoa',
+			quantity: 0,
+			unit: 'g',
+			category: 'Pantry',
+			restockQuantity: 250
+		},
+		{
+			id: 'fit-merge',
+			name: 'quinoa',
+			quantity: 0,
+			unit: 'kg',
+			category: 'Grains',
+			restockQuantity: 1
+		},
+		{
+			id: 'overflow-1',
+			name: 'farro',
+			quantity: 0,
+			unit: 'g',
+			category: 'Grains',
+			restockQuantity: 500
+		}
+	];
+	const capped = restockDepletedPantryItems(
+		capPantry,
+		nearCapShopping,
+		undefined,
+		() => 'slot-1000',
+		now
+	);
+	assert.equal(capped.shopping.length, 1_000);
+	assert.equal(capped.addedCount, 1);
+	assert.equal(capped.restockedCount, 2);
+	assert.deepEqual(capped.shopping.at(-1), {
+		id: 'slot-1000',
+		name: 'quinoa',
+		quantity: 1000,
+		unit: 'g',
+		checked: false,
+		category: 'Grains'
+	});
+	assert.deepEqual(
+		capped.pantry.map((item) => item.id),
+		['overflow-1']
+	);
+});
+
+test('reconcileShoppingList indexes first-match retained unscoped buckets for uncovered restock floors across container and compatible units', () => {
+	const existing: ShoppingItem[] = [
+		{
+			id: 'u-beans-1',
+			name: 'garbanzo beans',
+			quantity: 1,
+			unit: 'can (15 oz)',
+			checked: false,
+			category: 'Pantry'
+		},
+		{
+			id: 'u-beans-2',
+			name: 'chickpeas',
+			quantity: 1,
+			unit: 'can (15 oz)',
+			checked: false,
+			category: 'Pantry'
+		},
+		{
+			id: 'u-pasta-1',
+			name: 'pasta',
+			quantity: 300,
+			unit: 'g',
+			checked: false,
+			category: 'Pantry',
+			sample: true
+		},
+		{
+			id: 'u-pasta-2',
+			name: 'pasta',
+			quantity: 200,
+			unit: 'g',
+			checked: false,
+			category: 'Pantry',
+			sample: true
+		},
+		{
+			id: 'u-lemon-1',
+			name: 'lemons',
+			quantity: 1,
+			unit: '   ',
+			checked: false
+		},
+		{
+			id: 'other-scope-beans',
+			name: 'chickpeas',
+			quantity: 1,
+			unit: 'can (15 oz)',
+			checked: false,
+			sourceKey: 'recipe:hummus'
+		},
+		{
+			id: 'wk-beans-15',
+			name: 'chickpeas',
+			quantity: 3,
+			unit: 'can (15 oz)',
+			checked: false,
+			sourceKey: 'week:2026-10-19',
+			restockQuantity: 3,
+			restockUnit: 'can (15 oz)',
+			category: 'Canned goods'
+		},
+		{
+			id: 'wk-beans-28',
+			name: 'chickpeas',
+			quantity: 2,
+			unit: 'can (28 oz)',
+			checked: false,
+			sourceKey: 'week:2026-10-19',
+			restockQuantity: 2,
+			restockUnit: 'can (28 oz)',
+			category: 'Canned goods'
+		},
+		{
+			id: 'wk-pasta',
+			name: 'pasta',
+			quantity: 1,
+			unit: 'kg',
+			checked: false,
+			sourceKey: 'week:2026-10-19',
+			restockQuantity: 1,
+			restockUnit: 'kg',
+			category: 'Grains'
+		},
+		{
+			id: 'wk-lemon',
+			name: 'lemon',
+			quantity: 4,
+			unit: '',
+			checked: false,
+			sourceKey: 'week:2026-10-19',
+			restockQuantity: 4,
+			restockUnit: ''
+		}
+	];
+	const beforeJson = JSON.stringify(existing);
+
+	const reconciled = reconcileShoppingList(existing, [], 'week:2026-10-19');
+	assert.equal(JSON.stringify(existing), beforeJson);
+
+	// First matching retained unscoped rows were updated; duplicates and other scopes remained untouched.
+	assert.deepEqual(
+		reconciled.find((item) => item.id === 'u-beans-1'),
+		{
+			id: 'u-beans-1',
+			name: 'garbanzo beans',
+			quantity: 3,
+			unit: 'can (15 oz)',
+			checked: false,
+			category: 'Canned goods'
+		}
+	);
+	assert.deepEqual(
+		reconciled.find((item) => item.id === 'u-beans-2'),
+		existing[1]
+	);
+	assert.deepEqual(
+		reconciled.find((item) => item.id === 'u-pasta-1'),
+		{
+			id: 'u-pasta-1',
+			name: 'pasta',
+			quantity: 1000,
+			unit: 'g',
+			checked: false,
+			category: 'Grains'
+		}
+	);
+	assert.deepEqual(
+		reconciled.find((item) => item.id === 'u-pasta-2'),
+		existing[3]
+	);
+	assert.deepEqual(
+		reconciled.find((item) => item.id === 'u-lemon-1'),
+		{
+			id: 'u-lemon-1',
+			name: 'lemons',
+			quantity: 4,
+			unit: '   ',
+			checked: false
+		}
+	);
+	assert.deepEqual(
+		reconciled.find((item) => item.id === 'other-scope-beans'),
+		existing[5]
+	);
+	// Unmatched 28 oz container floor became a fallback unscoped row preserving its floor id.
+	assert.deepEqual(
+		reconciled.find((item) => item.id === 'wk-beans-28'),
+		{
+			id: 'wk-beans-28',
+			name: 'chickpeas',
+			quantity: 2,
+			unit: 'can (28 oz)',
+			checked: false,
+			category: 'Canned goods'
+		}
+	);
+});
+
+test('+page.svelte restock undo snapshots round-trip exact JSON state across duplicate, scoped, and added buckets', async () => {
+	const { createReactiveShopping } = createShoppingPageHarness();
+	const harness = createReactiveShopping();
+	try {
+		const { api } = harness;
+		const initialKitchen = state({
+			pantry: [
+				{
+					id: 'dep-beans',
+					name: 'chickpeas',
+					quantity: 0,
+					unit: 'can (15 oz)',
+					category: 'Canned goods',
+					restockQuantity: 2
+				},
+				{
+					id: 'dep-pasta',
+					name: 'pasta',
+					quantity: 0,
+					unit: 'g',
+					category: 'Grains',
+					restockQuantity: 500
+				},
+				{
+					id: 'dep-garlic',
+					name: 'garlic',
+					quantity: 0,
+					unit: 'cloves',
+					category: 'Produce',
+					restockQuantity: 6
+				}
+			],
+			shopping: [
+				{
+					id: 'u-beans-first',
+					name: 'garbanzo beans',
+					quantity: 1,
+					unit: 'can (15 oz)',
+					checked: false,
+					category: 'Pantry',
+					sample: true
+				},
+				{
+					id: 'u-beans-second',
+					name: 'chickpeas',
+					quantity: 2,
+					unit: 'can (15 oz)',
+					checked: false,
+					category: 'Pantry',
+					sample: true
+				},
+				{
+					id: 'wk-pasta',
+					name: 'pasta',
+					quantity: 250,
+					unit: 'g',
+					checked: false,
+					sourceKey: 'week:2026-10-19'
+				},
+				{
+					id: 'checked-oil',
+					name: 'olive oil',
+					quantity: 1,
+					unit: 'cup',
+					checked: true
+				}
+			]
+		});
+		const preRestockPantry = JSON.stringify(initialKitchen.pantry);
+		const preRestockShopping = JSON.stringify(initialKitchen.shopping);
+		api.kitchen = initialKitchen;
+
+		await api.restockPantryItems();
+		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(api.kitchen.shopping.length, 5);
+		assert.equal(api.kitchen.shopping.at(-1)?.id, 'checked-oil');
+		assert.equal(api.kitchen.shopping[0]?.category, 'Canned goods');
+		assert.equal(api.kitchen.shopping[1]?.sample, true);
+		assert.equal(api.kitchen.shopping[2]?.restockQuantity, 500);
+
+		const undo = api.toastUndo;
+		assert.ok(undo);
+		undo();
+		assert.equal(JSON.stringify(api.kitchen.pantry), preRestockPantry);
+		assert.equal(JSON.stringify(api.kitchen.shopping), preRestockShopping);
+	} finally {
+		harness.dispose();
+		statusMod.resetStatus();
+	}
+});
+
+test('restockDepletedPantryItems and reconcileShoppingList scale linearly at 1,000-item state ceilings', () => {
+	const units = ['g', 'oz', 'cup', 'tbsp', 'each', 'can (15 oz)', 'lb', 'ml'];
+	const pantry1000: Ingredient[] = Array.from({ length: 1_000 }, (_, index) => ({
+		id: `p-${index}`,
+		name: `depleted pantry ingredient ${index}`,
+		quantity: 0,
+		unit: units[index % units.length]!,
+		category: 'Canned goods',
+		restockQuantity: 2
+	}));
+	const shopping1000: ShoppingItem[] = Array.from({ length: 1_000 }, (_, index) => ({
+		id: `s-${index}`,
+		name: index < 500 ? `depleted pantry ingredient ${index}` : `separate shopping entry ${index}`,
+		quantity: 1,
+		unit: units[index % units.length]!,
+		checked: false,
+		...(index % 2 === 1 ? { sourceKey: 'week:2026-10-19' } : {})
+	}));
+
+	const validatedState = stateSchemaMod.validateKitchenState(
+		state({ pantry: pantry1000, shopping: shopping1000 })
+	);
+	assert.ok(validatedState);
+
+	// Warm up JIT once on a small slice before timing 1,000-item ceiling runs.
+	restockDepletedPantryItems(pantry1000.slice(0, 10), shopping1000.slice(0, 10));
+	reconcileShoppingList(shopping1000.slice(0, 10), [], 'week:2026-10-19');
+
+	let idSeq = 0;
+	const createId = () => `scaled-${++idSeq}`;
+
+	const tRestockAdded0 = performance.now();
+	const addedAll = restockDepletedPantryItems(pantry1000, [], undefined, createId);
+	const restockAddedMs = performance.now() - tRestockAdded0;
+	assert.equal(addedAll.restockedCount, 1_000);
+	assert.equal(addedAll.addedCount, 1_000);
+	assert.equal(addedAll.shopping.length, 1_000);
+	assert.ok(
+		restockAddedMs < 250,
+		`Expected 1,000-item added-bucket restock < 250ms, took ${restockAddedMs.toFixed(2)}ms`
+	);
+
+	const tRestockMixed0 = performance.now();
+	const mixed = restockDepletedPantryItems(
+		pantry1000,
+		shopping1000,
+		pantry1000.map((item) => item.id),
+		createId
+	);
+	const restockMixedMs = performance.now() - tRestockMixed0;
+	// First 500 depleted lots match indexed unscoped/scoped rows; remaining 500 stay in pantry because shopping is at MAX_SHOPPING_ITEMS (1,000).
+	assert.equal(mixed.restockedCount, 500);
+	assert.equal(mixed.addedCount, 0);
+	assert.equal(mixed.pantry.length, 500);
+	assert.equal(mixed.shopping.length, 1_000);
+	assert.ok(
+		restockMixedMs < 250,
+		`Expected 1,000x1,000 indexed restock < 250ms, took ${restockMixedMs.toFixed(2)}ms`
+	);
+
+	const floorShopping1000: ShoppingItem[] = [
+		...Array.from({ length: 500 }, (_, index) => ({
+			id: `u-${index}`,
+			name: `retained manual item ${index}`,
+			quantity: 1,
+			unit: units[index % units.length]!,
+			checked: false
+		})),
+		...Array.from({ length: 500 }, (_, index) => ({
+			id: `f-${index}`,
+			name: index < 250 ? `retained manual item ${index}` : `uncovered floor item ${index}`,
+			quantity: 3,
+			unit: units[index % units.length]!,
+			checked: false,
+			sourceKey: 'week:2026-10-19',
+			restockQuantity: 3,
+			restockUnit: units[index % units.length]!,
+			category: 'Grains'
+		}))
+	];
+
+	const tFloor0 = performance.now();
+	const reconciledFloors = reconcileShoppingList(floorShopping1000, [], 'week:2026-10-19');
+	const floorMs = performance.now() - tFloor0;
+	assert.equal(reconciledFloors.length, 750);
+	assert.equal(reconciledFloors[0]?.quantity, 3);
+	assert.equal(reconciledFloors[0]?.category, 'Grains');
+	assert.ok(
+		floorMs < 250,
+		`Expected 500-floor x 500-retained reconcile < 250ms, took ${floorMs.toFixed(2)}ms`
+	);
 });
