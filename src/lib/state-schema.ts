@@ -88,50 +88,75 @@ function trimmedNonEmptyString(maxLength: number) {
 const rawRecipeIngredientSchema = z.object({
 	name: trimmedNonEmptyString(200),
 	quantity: z.number().min(0).max(1_000_000),
-	unit: z.string().max(40)
+	unit: z.string().max(40),
+	note: z.string().max(200).optional(),
+	section: z.string().max(100).optional()
 });
 
 function normalizeRecipeIngredient(
 	ingredient: z.output<typeof rawRecipeIngredientSchema>
 ): RecipeIngredient {
+	const note = ingredient.note?.trim() || undefined;
+	const section = ingredient.section?.trim() || undefined;
 	return {
 		name: ingredient.name.trim(),
 		quantity: normalizeZero(ingredient.quantity),
-		unit: ingredient.unit
+		unit: ingredient.unit,
+		...(note !== undefined ? { note } : {}),
+		...(section !== undefined ? { section } : {})
 	};
 }
 
 export const recipeIngredientSchema =
 	rawRecipeIngredientSchema.transform(normalizeRecipeIngredient);
 
-const rawRecipeSchema = z.object({
-	id: z.string().min(1).max(100),
-	title: trimmedNonEmptyString(200),
-	description: z.string().max(10_000),
-	image: z
-		.string()
-		.max(4_000)
-		.refine(isValidRecipeImage, 'Only public HTTPS URLs or recipe cover paths are allowed'),
-	time: z.number().min(0).max(100_000),
-	servings: z.number().min(1).max(10_000),
-	difficulty: z.string().max(80),
-	cuisine: z.string().max(100),
-	tags: z.array(z.string().max(100)).max(100),
-	ingredients: z.array(rawRecipeIngredientSchema).max(250),
-	steps: z.array(z.string().max(10_000)).max(200),
-	nutrition: rawNutritionSchema,
-	source: rawPublicUrlSchema.optional(),
-	sourceName: trimmedNonEmptyString(200).optional(),
-	provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
-	importNotes: z.array(trimmedNonEmptyString(300)).max(30).optional(),
-	nutritionStale: z.boolean().optional(),
-	rating: z.number().min(0).max(5).optional(),
-	saved: z.boolean().optional(),
-	sampleSaved: z.boolean().optional(),
-	hidden: z.boolean().optional()
-});
+const rawRecipeSchema = z
+	.object({
+		id: z.string().min(1).max(100),
+		title: trimmedNonEmptyString(200),
+		description: z.string().max(10_000),
+		image: z
+			.string()
+			.max(4_000)
+			.refine(isValidRecipeImage, 'Only public HTTPS URLs or recipe cover paths are allowed'),
+		time: z.number().min(0).max(100_000),
+		prepTime: z.number().int().min(0).max(100_000).optional(),
+		cookTime: z.number().int().min(0).max(100_000).optional(),
+		servings: z.number().int().min(1).max(10_000),
+		difficulty: z.string().max(80),
+		cuisine: z.string().max(100),
+		tags: z.array(z.string().max(100)).max(100),
+		ingredients: z.array(rawRecipeIngredientSchema).max(250),
+		steps: z.array(z.string().max(10_000)).max(200),
+		stepSections: z.array(z.string().max(100)).max(200).optional(),
+		nutrition: rawNutritionSchema,
+		source: rawPublicUrlSchema.optional(),
+		sourceName: trimmedNonEmptyString(200).optional(),
+		provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
+		importNotes: z.array(trimmedNonEmptyString(300)).max(30).optional(),
+		nutritionStale: z.boolean().optional(),
+		rating: z.number().min(0).max(5).optional(),
+		saved: z.boolean().optional(),
+		sampleSaved: z.boolean().optional(),
+		hidden: z.boolean().optional()
+	})
+	.refine(
+		(recipe) =>
+			(recipe.prepTime ?? 0) + (recipe.cookTime ?? 0) <= 100_000 &&
+			recipe.time >= (recipe.prepTime ?? 0) + (recipe.cookTime ?? 0),
+		'Recipe total time must cover prep and cook time within 100,000 minutes.'
+	);
 
 function normalizeRecipe(raw: z.output<typeof rawRecipeSchema>): Recipe {
+	let stepSections: string[] | undefined;
+	if (raw.stepSections !== undefined && raw.steps.length > 0) {
+		const normalizedSections = raw.stepSections
+			.slice(0, raw.steps.length)
+			.map((entry) => entry.trim());
+		if (normalizedSections.some(Boolean)) {
+			stepSections = normalizedSections;
+		}
+	}
 	const source = raw.source?.trim() || undefined;
 	const sourceName = raw.sourceName?.trim() || undefined;
 	return {
@@ -140,12 +165,15 @@ function normalizeRecipe(raw: z.output<typeof rawRecipeSchema>): Recipe {
 		description: raw.description,
 		image: raw.image.trim(),
 		time: normalizeZero(raw.time),
+		...(raw.prepTime !== undefined ? { prepTime: normalizeZero(raw.prepTime) } : {}),
+		...(raw.cookTime !== undefined ? { cookTime: normalizeZero(raw.cookTime) } : {}),
 		servings: normalizeZero(raw.servings),
 		difficulty: raw.difficulty,
 		cuisine: raw.cuisine,
 		tags: raw.tags,
 		ingredients: raw.ingredients.map(normalizeRecipeIngredient),
 		steps: raw.steps,
+		...(stepSections !== undefined ? { stepSections } : {}),
 		nutrition: normalizeNutrition(raw.nutrition),
 		...(source !== undefined ? { source } : {}),
 		...(sourceName !== undefined ? { sourceName } : {}),
@@ -185,9 +213,9 @@ export const preferencesSchema = z
 				budgetTokens: z.number().int().min(0).max(32_768).optional()
 			})
 			.optional(),
+		ratings: z.record(z.string().min(1).max(100), z.number().min(0).max(5)).optional(),
 		chatgptAccountId: z.string().max(100).optional(),
-		usePersonalAI: z.boolean().optional(),
-		ratings: z.record(z.string().min(1).max(100), z.number().min(0).max(5)).optional()
+		usePersonalAI: z.boolean().optional()
 	})
 	.transform((raw): Preferences => {
 		const theme = raw.theme.trim() || 'nosh';
@@ -210,10 +238,12 @@ export const preferencesSchema = z
 
 		let ratings: Record<string, number> | undefined;
 		if (raw.ratings !== undefined) {
-			ratings = {};
-			for (const [key, score] of Object.entries(raw.ratings)) {
-				ratings[key] = normalizeZero(score);
-			}
+			const entries = Object.entries(raw.ratings).map(([key, score]): [string, number] => [
+				key,
+				normalizeZero(score)
+			]);
+			entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+			ratings = Object.fromEntries(entries);
 		}
 
 		return {
@@ -228,9 +258,9 @@ export const preferencesSchema = z
 			provider: raw.provider,
 			model,
 			...(reasoning !== undefined ? { reasoning } : {}),
+			...(ratings !== undefined ? { ratings } : {}),
 			...(chatgptAccountId !== undefined ? { chatgptAccountId } : {}),
-			...(raw.usePersonalAI !== undefined ? { usePersonalAI: raw.usePersonalAI } : {}),
-			...(ratings !== undefined ? { ratings } : {})
+			...(raw.usePersonalAI !== undefined ? { usePersonalAI: raw.usePersonalAI } : {})
 		};
 	});
 
@@ -257,7 +287,7 @@ const rawMealSchema = z.object({
 	date: z.string().max(50),
 	slot: z.string().max(100),
 	recipeId: z.string().max(100),
-	servings: z.number().min(1).max(10_000),
+	servings: z.number().int().min(1).max(10_000),
 	completedAt: z.string().max(50).optional(),
 	leftoverServings: z.number().min(0).max(10_000).optional(),
 	pantryDeductions: z.array(rawPantryDeductionSchema).max(250).optional(),
@@ -465,6 +495,27 @@ function isCanonicalNumber(value: unknown, min: number, max: number): value is n
 	);
 }
 
+function isCanonicalInt(value: unknown, min: number, max: number): value is number {
+	return (
+		typeof value === 'number' &&
+		Number.isInteger(value) &&
+		!Object.is(value, -0) &&
+		value >= min &&
+		value <= max
+	);
+}
+
+function isArrayIndexKey(key: string): boolean {
+	if (key.length === 0 || key.length > 10) return false;
+	const first = key.charCodeAt(0);
+	if (first < 48 || first > 57) return false;
+	if (first === 48) return key.length === 1;
+	const parsed = Number(key);
+	return (
+		Number.isInteger(parsed) && parsed >= 0 && parsed < 4_294_967_295 && String(parsed) === key
+	);
+}
+
 function isCanonicalRecipeImage(value: unknown): value is string {
 	if (typeof value !== 'string' || value.length > 4_000 || value.trim() !== value) return false;
 	return value === '' || COVER_PATH.test(value) || isPublicHttpsUrl(value);
@@ -553,6 +604,9 @@ const RECIPE_REQ = [
 	'nutrition'
 ] as const;
 const RECIPE_OPT = [
+	'prepTime',
+	'cookTime',
+	'stepSections',
 	'source',
 	'sourceName',
 	'provenance',
@@ -564,6 +618,7 @@ const RECIPE_OPT = [
 	'hidden'
 ] as const;
 const ING_REQ = ['name', 'quantity', 'unit'] as const;
+const ING_OPT = ['note', 'section'] as const;
 const NUTRITION_REQ = [
 	'calories',
 	'fat',
@@ -600,9 +655,9 @@ const PREFS_OPT = [
 	'cuisines',
 	'onboardingStatus',
 	'reasoning',
+	'ratings',
 	'chatgptAccountId',
-	'usePersonalAI',
-	'ratings'
+	'usePersonalAI'
 ] as const;
 const REASONING_OPT = ['effort', 'enabled', 'budgetTokens'] as const;
 const EMPTY_KEYS: readonly string[] = [];
@@ -644,12 +699,16 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 				!isBoundedString(recipe.description, 0, 10_000) ||
 				!isCanonicalRecipeImage(recipe.image) ||
 				!isCanonicalNumber(recipe.time, 0, 100_000) ||
-				!isCanonicalNumber(recipe.servings, 1, 10_000) ||
+				(recipe.prepTime !== undefined && !isCanonicalInt(recipe.prepTime, 0, 100_000)) ||
+				(recipe.cookTime !== undefined && !isCanonicalInt(recipe.cookTime, 0, 100_000)) ||
+				!isCanonicalInt(recipe.servings, 1, 10_000) ||
 				!isBoundedString(recipe.difficulty, 0, 80) ||
 				!isBoundedString(recipe.cuisine, 0, 100)
 			) {
 				return false;
 			}
+			const combinedSubTimes = (recipe.prepTime ?? 0) + (recipe.cookTime ?? 0);
+			if (combinedSubTimes > 100_000 || recipe.time < combinedSubTimes) return false;
 			if (!Array.isArray(recipe.tags) || recipe.tags.length > 100) return false;
 			for (let j = 0; j < recipe.tags.length; j += 1) {
 				if (!isBoundedString(recipe.tags[j], 0, 100)) return false;
@@ -659,10 +718,12 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 				const ing = recipe.ingredients[j];
 				if (
 					!isPlainObject(ing) ||
-					!hasExactOptionalKeys(ing, ING_REQ, EMPTY_KEYS, cleanProto) ||
+					!hasExactOptionalKeys(ing, ING_REQ, ING_OPT, cleanProto) ||
 					!isAlreadyTrimmedString(ing.name, 1, 200) ||
 					!isCanonicalNumber(ing.quantity, 0, 1_000_000) ||
-					!isBoundedString(ing.unit, 0, 40)
+					!isBoundedString(ing.unit, 0, 40) ||
+					(ing.note !== undefined && !isAlreadyTrimmedString(ing.note, 1, 200)) ||
+					(ing.section !== undefined && !isAlreadyTrimmedString(ing.section, 1, 100))
 				) {
 					return false;
 				}
@@ -670,6 +731,23 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			if (!Array.isArray(recipe.steps) || recipe.steps.length > 200) return false;
 			for (let j = 0; j < recipe.steps.length; j += 1) {
 				if (!isBoundedString(recipe.steps[j], 0, 10_000)) return false;
+			}
+			if (recipe.stepSections !== undefined) {
+				if (
+					recipe.steps.length === 0 ||
+					!Array.isArray(recipe.stepSections) ||
+					recipe.stepSections.length === 0 ||
+					recipe.stepSections.length > recipe.steps.length
+				) {
+					return false;
+				}
+				let hasNonEmptySection = false;
+				for (let j = 0; j < recipe.stepSections.length; j += 1) {
+					const sec = recipe.stepSections[j];
+					if (!isAlreadyTrimmedString(sec, 0, 100)) return false;
+					if (sec.length > 0) hasNonEmptySection = true;
+				}
+				if (!hasNonEmptySection) return false;
 			}
 			const n = recipe.nutrition;
 			if (
@@ -725,7 +803,7 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			!isBoundedString(meal.date, 0, 50) ||
 			!isBoundedString(meal.slot, 0, 100) ||
 			!isBoundedString(meal.recipeId, 0, 100) ||
-			!isCanonicalNumber(meal.servings, 1, 10_000) ||
+			!isCanonicalInt(meal.servings, 1, 10_000) ||
 			(meal.completedAt !== undefined && !isAlreadyTrimmedString(meal.completedAt, 1, 50)) ||
 			(meal.leftoverServings !== undefined &&
 				!isCanonicalNumber(meal.leftoverServings, 0, 10_000)) ||
@@ -823,21 +901,19 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			(r.effort !== undefined &&
 				(typeof r.effort !== 'string' || !REASONING_EFFORT_RE.test(r.effort))) ||
 			(r.enabled !== undefined && typeof r.enabled !== 'boolean') ||
-			(r.budgetTokens !== undefined &&
-				(!isCanonicalNumber(r.budgetTokens, 0, 32_768) || !Number.isInteger(r.budgetTokens)))
+			(r.budgetTokens !== undefined && !isCanonicalInt(r.budgetTokens, 0, 32_768))
 		) {
 			return false;
 		}
 	}
 	if (prefs.ratings !== undefined) {
 		if (!isPlainObject(prefs.ratings)) return false;
-		if (cleanProto) {
-			for (const k in prefs.ratings) {
-				if (!isBoundedString(k, 1, 100) || !isCanonicalNumber(prefs.ratings[k], 0, 5)) return false;
-			}
-		} else {
-			for (const [k, v] of Object.entries(prefs.ratings)) {
-				if (!isBoundedString(k, 1, 100) || !isCanonicalNumber(v, 0, 5)) return false;
+		let prevNonIndexKey: string | undefined;
+		for (const [k, v] of Object.entries(prefs.ratings)) {
+			if (!isBoundedString(k, 1, 100) || !isCanonicalNumber(v, 0, 5)) return false;
+			if (!isArrayIndexKey(k)) {
+				if (prevNonIndexKey !== undefined && k < prevNonIndexKey) return false;
+				prevNonIndexKey = k;
 			}
 		}
 	}
@@ -862,6 +938,8 @@ function cloneNormalizedState(state: AppState): AppState {
 			description: recipe.description,
 			image: recipe.image,
 			time: recipe.time,
+			...(recipe.prepTime !== undefined ? { prepTime: recipe.prepTime } : {}),
+			...(recipe.cookTime !== undefined ? { cookTime: recipe.cookTime } : {}),
 			servings: recipe.servings,
 			difficulty: recipe.difficulty,
 			cuisine: recipe.cuisine,
@@ -869,9 +947,12 @@ function cloneNormalizedState(state: AppState): AppState {
 			ingredients: recipe.ingredients.map((ing) => ({
 				name: ing.name,
 				quantity: ing.quantity,
-				unit: ing.unit
+				unit: ing.unit,
+				...(ing.note !== undefined ? { note: ing.note } : {}),
+				...(ing.section !== undefined ? { section: ing.section } : {})
 			})),
 			steps: recipe.steps.slice(),
+			...(recipe.stepSections !== undefined ? { stepSections: recipe.stepSections.slice() } : {}),
 			nutrition: {
 				calories: recipe.nutrition.calories,
 				fat: recipe.nutrition.fat,
@@ -955,14 +1036,14 @@ function cloneNormalizedState(state: AppState): AppState {
 						}
 					}
 				: {}),
+			...(state.preferences.ratings !== undefined
+				? { ratings: { ...state.preferences.ratings } }
+				: {}),
 			...(state.preferences.chatgptAccountId !== undefined
 				? { chatgptAccountId: state.preferences.chatgptAccountId }
 				: {}),
 			...(state.preferences.usePersonalAI !== undefined
 				? { usePersonalAI: state.preferences.usePersonalAI }
-				: {}),
-			...(state.preferences.ratings !== undefined
-				? { ratings: { ...state.preferences.ratings } }
 				: {})
 		}
 	};

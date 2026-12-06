@@ -1367,28 +1367,24 @@ export function saveStateWithEtag(
 ): { state: AppState; etag: string } {
 	const canonical = validateKitchenState(value) ?? value;
 	const { preferences, ...stateWithoutPreferences } = canonical;
-	let hasRatings = false;
-	const ratings: Record<string, number> = {};
+	const rawRatings: Array<[string, number]> = [];
 	const sharedRecipes = stateWithoutPreferences.recipes.map((recipe) => {
 		const { rating, ...sharedRecipe } = recipe;
-		if (rating !== undefined) {
-			ratings[recipe.id] = rating;
-			hasRatings = true;
-		}
+		if (rating !== undefined) rawRatings.push([recipe.id, rating]);
 		return sharedRecipe;
 	});
+	rawRatings.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+	const ratings: Record<string, number> = Object.fromEntries(rawRatings);
 	const shared = {
 		pantry: stateWithoutPreferences.pantry,
 		recipes: sharedRecipes,
 		meals: stateWithoutPreferences.meals,
 		shopping: stateWithoutPreferences.shopping
 	};
-	const sanitizedPreferences = sanitizePersonalPreferences(preferences);
-	const { ratings: existingRatings, ...preferencesWithoutRatings } = sanitizedPreferences;
-	const personalPreferences: Preferences =
-		hasRatings || existingRatings !== undefined
-			? { ...preferencesWithoutRatings, ratings }
-			: preferencesWithoutRatings;
+	const { ratings: _ignoredRatings, ...preferencesWithoutRatings } = preferences;
+	const personalPreferences = sanitizePersonalPreferences(
+		rawRatings.length > 0 ? { ...preferencesWithoutRatings, ratings } : preferencesWithoutRatings
+	);
 	const sharedJson = JSON.stringify(shared);
 	const personalPreferencesJson = JSON.stringify(personalPreferences);
 	const now = Date.now();

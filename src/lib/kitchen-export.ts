@@ -185,21 +185,22 @@ function sanitizePreferences(preferences: Preferences): Preferences {
 		};
 		if (Object.keys(reasoning).length > 0) sanitized.reasoning = reasoning;
 	}
+	if (preferences.ratings && typeof preferences.ratings === 'object') {
+		const entries: Array<[string, number]> = [];
+		for (const [recipeId, score] of Object.entries(preferences.ratings)) {
+			const key = recipeId.slice(0, 100);
+			if (key && typeof score === 'number' && Number.isFinite(score)) {
+				entries.push([key, Object.is(score, -0) ? 0 : score]);
+			}
+		}
+		entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+		sanitized.ratings = Object.fromEntries(entries);
+	}
 	if (trimmedAccountId && !isHostAccount) {
 		sanitized.chatgptAccountId = trimmedAccountId;
 	}
 	if (typeof preferences.usePersonalAI === 'boolean') {
 		sanitized.usePersonalAI = preferences.usePersonalAI;
-	}
-	if (preferences.ratings && typeof preferences.ratings === 'object') {
-		const ratings: Record<string, number> = {};
-		for (const [recipeId, score] of Object.entries(preferences.ratings)) {
-			const key = recipeId.slice(0, 100);
-			if (key && typeof score === 'number' && Number.isFinite(score)) {
-				ratings[key] = score;
-			}
-		}
-		sanitized.ratings = ratings;
 	}
 	return sanitized;
 }
