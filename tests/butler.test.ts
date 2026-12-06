@@ -5277,6 +5277,697 @@ test('applyButlerCommands preserves pinned shopping edits and restock floor meta
 	);
 });
 
+test('ButlerCommandSchema accepts share-plan and export-calendar ui actions without mutating kitchen state', () => {
+	const kitchen = createInitialState();
+	assert.equal(ButlerCommandSchema.options.length, 18);
+
+	for (const action of ['share-plan', 'export-calendar'] as const) {
+		const parsed = ButlerCommandSchema.safeParse({ type: 'ui', action });
+		assert.equal(parsed.success, true, `expected ui action ${action} to parse`);
+	}
+
+	const applied = applyButlerCommands(kitchen, [
+		{ type: 'ui', action: 'share-plan' },
+		{ type: 'ui', action: 'export-calendar' }
+	]);
+	assert.deepEqual(applied.state, kitchen);
+	assert.deepEqual(applied.effects, [
+		{ type: 'ui', action: 'share-plan' },
+		{ type: 'ui', action: 'export-calendar' }
+	]);
+});
+
+test('shopping.generate with recipeId validates bounds, reconciles recipe:<id> via shopForScope with zero duplicates, and preserves scaled servings across batch pantry edits', () => {
+	const now = new Date('2026-10-21T12:00:00Z');
+	for (const valid of [
+		{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 6 },
+		{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 1 },
+		{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 10_000 },
+		{ type: 'shopping.generate', recipeId: 'herb-risotto' }
+	]) {
+		assert.equal(ButlerCommandSchema.safeParse(valid).success, true);
+	}
+
+	for (const invalid of [
+		{ type: 'shopping.generate', servings: 6 },
+		{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 0 },
+		{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 10_001 },
+		{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 2.5 },
+		{ type: 'shopping.generate', recipeId: 'herb-risotto', weekStart: '2026-10-19' },
+		{ type: 'shopping.generate', recipeId: 'herb-risotto', startDate: '2026-10-20' },
+		{ type: 'shopping.generate', recipeId: 'herb-risotto', endDate: '2026-10-22' },
+		{
+			type: 'shopping.generate',
+			recipeId: 'herb-risotto',
+			startDate: '2026-10-20',
+			endDate: '2026-10-22'
+		}
+	]) {
+		assert.equal(ButlerCommandSchema.safeParse(invalid).success, false);
+	}
+
+	const base = createInitialState();
+	const risotto = {
+		...structuredClone(base.recipes[0]!),
+		id: 'herb-risotto',
+		title: 'Herb Risotto',
+		servings: 2,
+		ingredients: [
+			{ name: 'Arborio rice', quantity: 1, unit: 'cup' },
+			{ name: 'Olive oil', quantity: 1, unit: 'tbsp' },
+			{ name: 'Vegetable broth', quantity: 4, unit: 'cup' }
+		]
+	};
+	base.recipes = [risotto];
+	base.meals = [];
+	base.pantry = [
+		{
+			id: 'pantry-oil',
+			name: 'Olive oil',
+			quantity: 2,
+			unit: 'tbsp',
+			category: 'Pantry'
+		},
+		{
+			id: 'pantry-expired-broth',
+			name: 'Vegetable broth',
+			quantity: 4,
+			unit: 'cup',
+			category: 'Pantry',
+			expires: '2026-10-01'
+		}
+	];
+	base.shopping = [
+		{
+			id: 'manual-bread',
+			name: 'Sourdough loaf',
+			quantity: 1,
+			unit: 'each',
+			category: 'Bakery',
+			checked: false
+		},
+		{
+			id: 'week-spinach',
+			name: 'Spinach',
+			quantity: 1,
+			unit: 'bag',
+			category: 'Produce',
+			checked: false,
+			sourceKey: 'week:2026-10-19'
+		}
+	];
+	base.dismissedShopping = {
+		'recipe:herb-risotto': { 'arborio rice::volume': true },
+		'week:2026-10-19': { 'garlic::count': true }
+	};
+
+	assert.throws(() =>
+		applyButlerCommands(
+			base,
+			[{ type: 'shopping.generate', recipeId: 'missing-recipe', servings: 4 }],
+			now
+		)
+	);
+
+	// First run at 6 servings (3x scale): clears recipe:herb-risotto dismissals, subtracts 2 tbsp usable oil, ignores expired broth
+	const firstRun = applyButlerCommands(
+		base,
+		[{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 6 }],
+		now
+	).state;
+	assert.equal(firstRun.dismissedShopping?.['recipe:herb-risotto'], undefined);
+	assert.deepEqual(firstRun.dismissedShopping?.['week:2026-10-19'], { 'garlic::count': true });
+
+	const recipeRows = firstRun.shopping.filter((item) => item.sourceKey === 'recipe:herb-risotto');
+	assert.equal(recipeRows.length, 3);
+	assert.equal(recipeRows.find((item) => /arborio rice/i.test(item.name))?.quantity, 3);
+	assert.equal(recipeRows.find((item) => /olive oil/i.test(item.name))?.quantity, 1);
+	assert.equal(recipeRows.find((item) => /vegetable broth/i.test(item.name))?.quantity, 12);
+	// Isolated from manual and weekly scopes
+	assert.equal(
+		firstRun.shopping.some((item) => item.id === 'manual-bread'),
+		true
+	);
+	assert.equal(
+		firstRun.shopping.some((item) => item.id === 'week-spinach'),
+		true
+	);
+
+	// Repeat run produces zero duplicate rows
+	const repeatRun = applyButlerCommands(
+		firstRun,
+		[{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 6 }],
+		now
+	).state;
+	assert.equal(
+		repeatRun.shopping.filter((item) => item.sourceKey === 'recipe:herb-risotto').length,
+		3
+	);
+	assert.equal(repeatRun.shopping.length, firstRun.shopping.length);
+
+	// Batch pantry edit after shopping.generate preserves 6-serving scale via activeRecipeScopes
+	const withBatchPantry = applyButlerCommands(
+		base,
+		[
+			{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 6 },
+			{
+				type: 'pantry.upsert',
+				item: {
+					id: 'pantry-fresh-broth',
+					name: 'Vegetable broth',
+					quantity: 5,
+					unit: 'cup',
+					category: 'Pantry'
+				}
+			}
+		],
+		now
+	).state;
+	const updatedBroth = withBatchPantry.shopping.find(
+		(item) => item.sourceKey === 'recipe:herb-risotto' && /vegetable broth/i.test(item.name)
+	);
+	assert.ok(updatedBroth);
+	assert.equal(updatedBroth.quantity, 7);
+
+	// Hoists recipe.upsert when shopping.generate precedes it in the same batch
+	const newDish = {
+		...risotto,
+		id: 'garlic-polenta',
+		title: 'Garlic Polenta',
+		servings: 2,
+		ingredients: [{ name: 'Cornmeal', quantity: 1, unit: 'cup' }]
+	};
+	const hoisted = applyButlerCommands(
+		base,
+		[
+			{ type: 'shopping.generate', recipeId: 'garlic-polenta', servings: 4 },
+			{ type: 'recipe.upsert', recipe: newDish }
+		],
+		now
+	).state;
+	const polentaRow = hoisted.shopping.find((item) => item.sourceKey === 'recipe:garlic-polenta');
+	assert.ok(polentaRow);
+	assert.equal(polentaRow.quantity, 2);
+});
+
+test('ButlerChat .butler-context-bar renders active serving count and completed step progress as read-only text', async () => {
+	const { readFileSync } = await import('node:fs');
+	const { createRequire } = await import('node:module');
+	const { runInNewContext } = await import('node:vm');
+	const svelte = await import('svelte');
+	const { compile } = await import('svelte/compiler');
+	const { render } = await import('svelte/server');
+	const ts = (await import('typescript')).default;
+
+	const nodeRequire = createRequire(import.meta.url);
+	const svelteClient = nodeRequire('svelte/internal/client');
+	const svelteServer = nodeRequire('svelte/internal/server');
+	const noopComponent = () => {};
+	const iconProxy = new Proxy({}, { get: () => noopComponent });
+
+	function loadServerComponent(relativePath: string, extraMods: Record<string, unknown> = {}): any {
+		const source = readFileSync(relativePath, 'utf8');
+		const compiled = compile(source, { filename: relativePath, generate: 'server' });
+		const js = ts.transpileModule(compiled.js.code, {
+			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+		}).outputText;
+		const exports: { default?: any } = {};
+		const sandbox: Record<string, unknown> = {
+			exports,
+			require: (id: string) => {
+				if (id in extraMods) return extraMods[id];
+				if (id === 'svelte') return svelte;
+				if (id === 'svelte/internal/client') return svelteClient;
+				if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations')
+					return {};
+				if (id === 'svelte/internal/server') return svelteServer;
+				if (id === '@lucide/svelte') return iconProxy;
+				if (id === '#lib/focus.ts') {
+					return {
+						activeFocusedElement: () => null,
+						focusTrap: () => ({}),
+						busyAction: () => ({}),
+						focusHandoff: () => ({})
+					};
+				}
+				if (id.startsWith('./') && id.endsWith('.svelte')) {
+					return { __esModule: true, default: noopComponent };
+				}
+				if (id.startsWith('#lib/')) {
+					return nodeRequire(
+						new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
+					);
+				}
+				throw new Error(`Unexpected SSR dependency ${id}`);
+			},
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			Promise,
+			URL,
+			crypto,
+			structuredClone,
+			console,
+			setTimeout,
+			clearTimeout
+		};
+		sandbox.globalThis = sandbox;
+		runInNewContext(js, sandbox);
+		return exports.default;
+	}
+
+	const DialogCloseButtonServer = loadServerComponent(
+		'src/lib/components/DialogCloseButton.svelte'
+	);
+	const ToggleButtonServer = loadServerComponent('src/lib/components/ToggleButton.svelte');
+	const ButlerChatServer = loadServerComponent('src/lib/components/ButlerChat.svelte', {
+		'#lib/components/DialogCloseButton.svelte': {
+			__esModule: true,
+			default: DialogCloseButtonServer
+		},
+		'#lib/components/ToggleButton.svelte': {
+			__esModule: true,
+			default: ToggleButtonServer
+		}
+	});
+
+	const kitchen = createInitialState();
+	const recipe = {
+		...structuredClone(kitchen.recipes[0]!),
+		id: 'herb-risotto',
+		title: 'Herb Risotto',
+		servings: 2,
+		steps: ['Warm broth.', 'Toast rice.', 'Ladle stock.', 'Stir herbs.', 'Rest and serve.']
+	};
+
+	const html = render(ButlerChatServer, {
+		props: {
+			kitchen,
+			owner: 'user-1:house-1',
+			open: true,
+			activeRecipe: recipe,
+			activeRecipeServings: 6,
+			activeRecipeCompletedSteps: [0, 2],
+			request: async () => ({ reply: 'At once.', commands: [] }),
+			apply: () => snapshotButlerKitchen(kitchen)
+		}
+	}).body;
+
+	assert.match(
+		html,
+		/<span class="butler-context-meta[^"]*">6 servings · 2 of 5 steps done<\/span>/
+	);
+	const contextCopyMatch = html.match(/<div class="butler-context-copy[^"]*">([\s\S]*?)<\/div>/);
+	assert.ok(contextCopyMatch);
+	assert.doesNotMatch(contextCopyMatch[1], /<button|<input|<select/);
+});
+
+test('+page.svelte Ask Basil handoff serializes servings and steps and handles navigate, duplicate, share, and Open recipe exits cleanly', async () => {
+	const { readFileSync } = await import('node:fs');
+	const { createRequire } = await import('node:module');
+	const { runInNewContext } = await import('node:vm');
+	const svelte = await import('svelte');
+	const svelteAnimate = await import('svelte/animate');
+	const { compile } = await import('svelte/compiler');
+	const ts = (await import('typescript')).default;
+	const importSessionMod = await import('../src/lib/import-session.ts');
+
+	const nodeRequire = createRequire(import.meta.url);
+	const svelteClient = nodeRequire('svelte/internal/client') as {
+		effect_root: (fn: () => void) => () => void;
+	};
+	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+	const noopComponent = () => {};
+	const iconProxy = new Proxy({}, { get: () => noopComponent });
+
+	const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
+	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
+	const hookedPageSource =
+		rawPageSource.slice(0, instanceEnd) +
+		`
+	(globalThis as any).__onButlerExitPageInit?.({
+		get kitchen() { return kitchen; },
+		set kitchen(v: typeof kitchen) { kitchen = v; },
+		get user() { return user; },
+		set user(v: typeof user) { user = v; },
+		get page() { return page; },
+		set page(v: string) { page = v; },
+		get modal() { return modal; },
+		set modal(v: string) { modal = v; },
+		get apiKey() { return apiKey; },
+		set apiKey(v: string) { apiKey = v; },
+		get selected() { return selected; },
+		set selected(v: typeof selected) { selectedId = v?.id ?? null; },
+		get selectedMealServings() { return selectedMealServings; },
+		set selectedMealServings(v: number | undefined) { selectedMealServings = v; },
+		get editingRecipe() { return editingRecipe; },
+		set editingRecipe(v: typeof editingRecipe) { editingRecipe = v; },
+		get butlerOpen() { return butlerOpen; },
+		set butlerOpen(v: boolean) { butlerOpen = v; },
+		get pinnedButlerRecipeId() { return pinnedButlerRecipeId; },
+		get resumeSelectedServings() { return resumeSelectedServings; },
+		get activeButlerRecipe() { return activeButlerRecipe; },
+		get cookingSteps() { return cookingSteps; },
+		set cookingSteps(v: Record<string, number[]>) { cookingSteps = v; },
+		setButlerChat(v: any) { butlerChat = v; },
+		openInstalledRecipeFromBasil(recipeId: string) {
+			const recipe = recipesById.get(recipeId);
+			if (!recipe) return;
+			clearPinnedButlerRecipe();
+			butlerOpen = false;
+			generateWorkflow.cancel();
+			searchWorkflow.cancel();
+			openModal('');
+			openRecipeDetail(recipe.id);
+		},
+		askBasilFromRecipe,
+		restorePinnedButlerRecipe,
+		clearPinnedButlerRecipe,
+		askButler,
+		applyButler
+	});
+` +
+		rawPageSource.slice(instanceEnd);
+
+	const scriptEnd =
+		hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
+		'</script>'.length;
+	const clientScriptJs = ts.transpileModule(
+		compile(hookedPageSource.slice(0, scriptEnd), {
+			filename: 'src/routes/+page.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const aiPayloads: Array<Record<string, any>> = [];
+	const sharedPayloads: Array<{ title?: string; text?: string }> = [];
+	const closeCalls: Array<{ restoreRecipe?: boolean } | undefined> = [];
+	let api: any;
+	const store = new Map<string, string>();
+	const storage = new Proxy(store, {
+		get(target, prop) {
+			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
+			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
+			if (prop === 'removeItem') return (key: string) => void target.delete(key);
+			if (prop === 'clear') return () => target.clear();
+			if (typeof prop === 'string') return target.get(prop);
+			return undefined;
+		}
+	});
+
+	const exports: { default?: any } = {};
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id === 'svelte') return svelte;
+			if (id === 'svelte/animate') return svelteAnimate;
+			if (id === 'svelte/internal/client') return svelteClient;
+			if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations')
+				return {};
+			if (id === 'svelte/internal/server') return svelteServer;
+			if (id === '@lucide/svelte') return iconProxy;
+			if (id === '#lib/focus.ts') {
+				return {
+					activeFocusedElement: () => null,
+					focusTrap: () => ({}),
+					busyAction: () => ({}),
+					focusHandoff: () => ({})
+				};
+			}
+			if (id === '#lib/motion.ts') {
+				return {
+					backdropMotion: () => ({}),
+					dialogMotion: () => ({}),
+					revealMotion: () => ({}),
+					fadeMotion: () => ({}),
+					motionDuration: () => 0,
+					prefersReducedMotion: () => true
+				};
+			}
+			if (id === '#lib/voice-capture.ts') {
+				const voiceMod = nodeRequire(
+					new URL('../src/lib/voice-capture.ts', import.meta.url).pathname
+				);
+				return { ...voiceMod, VoiceCapture: class {} };
+			}
+			if (id === '#lib/components/RecipeImport.svelte') {
+				return {
+					__esModule: true,
+					default: noopComponent,
+					emptyImportSession: importSessionMod.emptyImportSession
+				};
+			}
+			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+				return { __esModule: true, default: noopComponent };
+			}
+			if (id.startsWith('#lib/')) {
+				return nodeRequire(
+					new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
+				);
+			}
+			throw new Error(`Unexpected page dependency ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		DOMException,
+		AbortController,
+		CSS: { escape: (value: string) => value },
+		File,
+		Blob,
+		Promise,
+		URL,
+		Response,
+		Request,
+		crypto,
+		structuredClone,
+		console,
+		setTimeout,
+		clearTimeout,
+		setInterval,
+		clearInterval,
+		localStorage: storage,
+		navigator: {
+			onLine: true,
+			canShare: () => true,
+			share: async (payload: { title?: string; text?: string }) => {
+				sharedPayloads.push(payload);
+			}
+		},
+		document: { getElementById: () => null, querySelector: () => null },
+		window: {
+			location: { assign: () => {}, reload: () => {} },
+			scrollTo: () => {},
+			matchMedia: () => ({
+				matches: false,
+				addEventListener: () => {},
+				removeEventListener: () => {}
+			})
+		},
+		fetch: async (input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				const parsed = JSON.parse(String(init?.body ?? '{}'));
+				aiPayloads.push(parsed);
+				return new Response(JSON.stringify({ reply: 'At your service.', commands: [] }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.endsWith('/api/auth')) {
+				return new Response(
+					JSON.stringify({ ok: true, user: api?.user ?? null, authMode: 'local' }),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/state')) {
+				return new Response(JSON.stringify({ state: api?.kitchen ?? null }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		},
+		__onButlerExitPageInit: (instance: any) => {
+			api = instance;
+		}
+	};
+	sandbox.globalThis = sandbox;
+	runInNewContext(clientScriptJs, sandbox);
+
+	const dispose = svelteClient.effect_root(() => {
+		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+	});
+
+	try {
+		api.setButlerChat({
+			close: async (options?: { restoreRecipe?: boolean }) => {
+				closeCalls.push(options ? { ...options } : options);
+				api.butlerOpen = false;
+				if (options?.restoreRecipe !== false) api.restorePinnedButlerRecipe();
+			},
+			reopen: async () => {
+				api.butlerOpen = true;
+			}
+		});
+
+		const user = {
+			id: 'user-ada',
+			householdId: 'house-ada',
+			name: 'Ada',
+			email: 'ada@example.test'
+		};
+		api.user = user;
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-test-key';
+
+		const initialPlain = createInitialState();
+		const baseRecipe = {
+			...structuredClone(initialPlain.recipes[0]!),
+			id: 'herb-risotto',
+			title: 'Herb Risotto',
+			servings: 2,
+			ingredients: [{ name: 'Arborio rice', quantity: 1, unit: 'cup' }],
+			steps: ['Warm broth.', 'Toast rice.', 'Ladle stock.', 'Stir herbs.', 'Serve warm.']
+		};
+		const secondRecipe = {
+			...structuredClone(initialPlain.recipes[1]!),
+			id: 'sesame-noodles',
+			title: 'Sesame Noodles',
+			servings: 2,
+			ingredients: [{ name: 'Noodles', quantity: 8, unit: 'oz' }]
+		};
+		api.kitchen.recipes = [baseRecipe, secondRecipe];
+
+		// 1. Pinned recipe at 6 servings with 2 checked steps serializes both in askButler context
+		const sessionKey = `${user.id}:${user.householdId}:${baseRecipe.id}`;
+		api.cookingSteps[sessionKey] = [2, 0, 99, -1, 2];
+		api.selected = baseRecipe;
+		api.askBasilFromRecipe(baseRecipe, 6);
+		await api.askButler('What step is next and how much stock do I need?', []);
+		const pinnedContext = JSON.parse(aiPayloads[0].context);
+		assert.equal(pinnedContext.selectedRecipeId, 'herb-risotto');
+		assert.equal(pinnedContext.selectedRecipeServings, 6);
+		assert.deepEqual(pinnedContext.selectedRecipeCompletedSteps, [0, 2]);
+
+		// 2. navigate clears pinned recipe so closing Basil leaves Pantry active without reopening RecipeDetail
+		await api.applyButler(
+			[{ type: 'navigate', page: 'pantry' }],
+			snapshotButlerKitchen(api.kitchen)
+		);
+		assert.equal(api.page, 'pantry');
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+		api.restorePinnedButlerRecipe();
+		assert.equal(api.page, 'pantry');
+		assert.equal(api.selected, null);
+
+		// 3. recipe.duplicate on a 6-serving pinned recipe closes chat with { restoreRecipe: false } and opens a 6-serving draft without mounting RecipeDetail
+		api.selected = baseRecipe;
+		api.askBasilFromRecipe(baseRecipe, 6);
+		closeCalls.length = 0;
+		await api.applyButler(
+			[{ type: 'recipe.duplicate', id: 'herb-risotto' }],
+			snapshotButlerKitchen(api.kitchen)
+		);
+		assert.deepEqual(closeCalls, [{ restoreRecipe: false }]);
+		assert.equal(api.selected, null);
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+		assert.equal(api.editingRecipe?.servings, 6);
+		assert.equal(api.editingRecipe?.ingredients[0].quantity, 3);
+		api.editingRecipe = null;
+
+		// 4. Cross-recipe recipe.share closes chat with { restoreRecipe: false } and does not reopen the pinned recipe
+		api.selected = baseRecipe;
+		api.askBasilFromRecipe(baseRecipe, 6);
+		closeCalls.length = 0;
+		sharedPayloads.length = 0;
+		await api.applyButler(
+			[{ type: 'recipe.share', id: 'sesame-noodles' }],
+			snapshotButlerKitchen(api.kitchen)
+		);
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.deepEqual(closeCalls, [{ restoreRecipe: false }]);
+		assert.equal(api.selected, null);
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+		assert.equal(sharedPayloads.length, 1);
+		assert.equal(sharedPayloads[0].title, 'Sesame Noodles');
+		assert.match(sharedPayloads[0].text ?? '', /2 servings/);
+		assert.match(sharedPayloads[0].text ?? '', /- 8 oz Noodles/);
+
+		// 5. Pinned recipe.share without explicit servings shares scaled text for resumeSelectedServings (6)
+		api.selected = baseRecipe;
+		api.askBasilFromRecipe(baseRecipe, 6);
+		closeCalls.length = 0;
+		sharedPayloads.length = 0;
+		await api.applyButler(
+			[{ type: 'recipe.share', id: 'herb-risotto' }],
+			snapshotButlerKitchen(api.kitchen)
+		);
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(api.selected?.id, 'herb-risotto');
+		assert.equal(api.selectedMealServings, 6);
+		assert.equal(sharedPayloads.length, 1);
+		assert.match(sharedPayloads[0].text ?? '', /6 servings/);
+		assert.match(sharedPayloads[0].text ?? '', /- 3 cup Arborio rice/);
+
+		// 6. Opening an applied recipe.upsert card clears pinned context and opens the saved recipe in RecipeDetail
+		api.askBasilFromRecipe(baseRecipe, 6);
+		const createdRecipe = {
+			...baseRecipe,
+			id: 'roasted-cauliflower',
+			title: 'Roasted Cauliflower'
+		};
+		await api.applyButler(
+			[{ type: 'recipe.upsert', recipe: createdRecipe }],
+			snapshotButlerKitchen(api.kitchen)
+		);
+		api.openInstalledRecipeFromBasil('roasted-cauliflower');
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.selected?.id, 'roasted-cauliflower');
+	} finally {
+		dispose();
+		(
+			nodeRequire(new URL('../src/lib/status.ts', import.meta.url).pathname) as {
+				resetStatus: () => void;
+			}
+		).resetStatus();
+	}
+});
+
 test('shopping.generate ignores checked-only historical range:* rows on dateless requests, canonicalizes Monday-Sunday ranges to week:<monday>, and shares pantry stock across disjoint ranges', () => {
 	const now = new Date('2026-12-07T12:00:00Z');
 	const soup: Recipe = {
@@ -5361,4 +6052,105 @@ test('shopping.generate ignores checked-only historical range:* rows on dateless
 	assert.equal(brothDeficits.length, 1);
 	assert.equal(brothDeficits[0].quantity, 2);
 	assert.equal(brothDeficits[0].sourceKey, 'range:2026-12-10..2026-12-13');
+});
+
+test('Butler meal.upsert supports optional note-only entries, keeps 18 command variants, and rejects entries lacking recipeId and note', () => {
+	assert.equal(ButlerCommandSchema.options.length, 18);
+
+	// Valid note-only meal.upsert
+	const validNoteCmd = ButlerCommandSchema.safeParse({
+		type: 'meal.upsert',
+		meal: {
+			id: 'note-fri-dinner',
+			date: '2026-12-11',
+			slot: 'Dinner',
+			note: '  Thai takeout  '
+		}
+	});
+	assert.equal(validNoteCmd.success, true);
+
+	// Rejects meal.upsert missing both recipeId and note
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'meal.upsert',
+			meal: {
+				id: 'empty-meal',
+				date: '2026-12-11',
+				slot: 'Dinner'
+			}
+		}).success,
+		false
+	);
+
+	// Rejects recipe meal.upsert missing integer servings
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'meal.upsert',
+			meal: {
+				id: 'recipe-no-servings',
+				date: '2026-12-11',
+				slot: 'Dinner',
+				recipeId: 'r-1'
+			}
+		}).success,
+		false
+	);
+
+	// Rejects note > 200 characters
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'meal.upsert',
+			meal: {
+				id: 'overlong-note',
+				date: '2026-12-11',
+				slot: 'Dinner',
+				note: 'n'.repeat(201)
+			}
+		}).success,
+		false
+	);
+
+	// applyButlerCommands creates/updates note-only entries without generating shopping items and ignores meal.complete on notes
+	const now = new Date('2026-12-06T12:00:00Z');
+	const initial = createNewUserState();
+	initial.recipes = [structuredClone(createInitialState().recipes[0]!)];
+	const applied = applyButlerCommands(
+		initial,
+		[
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: 'note-fri-dinner',
+					date: '2026-12-11',
+					slot: 'Dinner',
+					note: 'Thai takeout'
+				}
+			},
+			{
+				type: 'shopping.generate',
+				startDate: '2026-12-07',
+				endDate: '2026-12-13'
+			}
+		],
+		now
+	);
+	assert.deepEqual(applied.state.meals, [
+		{
+			id: 'note-fri-dinner',
+			date: '2026-12-11',
+			slot: 'Dinner',
+			note: 'Thai takeout'
+		}
+	]);
+	assert.equal(applied.state.shopping.length, 0);
+
+	assert.throws(
+		() =>
+			applyButlerCommands(
+				applied.state,
+				[{ type: 'meal.complete', id: 'note-fri-dinner', deductPantry: false }],
+				now
+			),
+		/Calendar notes cannot be marked cooked/
+	);
 });

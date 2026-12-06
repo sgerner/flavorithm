@@ -2608,8 +2608,17 @@ export function buildScopedShoppingLists(
 		for (const meal of meals) {
 			const identity = getMealIdentity(meal);
 			if (allocationsByMeal.has(identity)) continue;
+			if (
+				meal.recipeId === undefined ||
+				meal.servings === undefined ||
+				!Number.isFinite(meal.servings) ||
+				meal.servings <= 0
+			) {
+				allocationsByMeal.set(identity, []);
+				continue;
+			}
 			const recipe = recipesById.get(meal.recipeId);
-			if (!recipe || !Number.isFinite(meal.servings) || !(meal.servings > 0)) {
+			if (!recipe) {
 				allocationsByMeal.set(identity, []);
 				continue;
 			}
@@ -2737,14 +2746,23 @@ export function buildShoppingList(
 					mealOrdinal: todayOrdinal
 				}))
 			: meals.flatMap((meal) => {
+					if (!meal.recipeId) return [];
 					const recipe = recipesById.get(meal.recipeId);
-					if (!recipe || !Number.isFinite(meal.servings) || !(meal.servings > 0)) return [];
+					const servings = meal.servings;
+					if (
+						!recipe ||
+						typeof servings !== 'number' ||
+						!Number.isFinite(servings) ||
+						!(servings > 0)
+					) {
+						return [];
+					}
 					const trimmedDate = meal.date.trim();
 					const parsedMealDate = trimmedDate ? parseCalendarDate(trimmedDate) : undefined;
 					return [
 						{
 							recipe,
-							servings: meal.servings,
+							servings,
 							mealOrdinal: trimmedDate
 								? parsedMealDate
 									? Math.max(todayOrdinal, dateOrdinal(parsedMealDate))

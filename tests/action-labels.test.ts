@@ -9,11 +9,13 @@ import {
 	CLOSE_DIALOG_LABEL,
 	DICTATE_INGREDIENTS_LABEL,
 	EDIT_RECIPE_PREFERENCES_LABEL,
+	EXPORT_CALENDAR_LABEL,
 	GENERATE_RECIPES_LABEL,
 	GENERATING_RECIPES_LABEL,
 	MY_HOUSEHOLD_LABEL,
 	SCAN_INGREDIENTS_LABEL,
 	SCANNING_INGREDIENTS_LABEL,
+	SHARE_MEAL_PLAN_LABEL,
 	accountControlCopy,
 	generateRecipesLabel,
 	scanIngredientsLabel
@@ -224,7 +226,9 @@ test('action-labels exports canonical labels and state helpers', () => {
 		editRecipePreferences: 'Edit recipe preferences',
 		closeDialog: 'Close dialog',
 		basilChat: 'Basil kitchen chat',
-		myHousehold: 'My household'
+		myHousehold: 'My household',
+		shareMealPlan: 'Share meal plan',
+		exportCalendar: 'Export calendar'
 	});
 
 	assert.equal(scanIngredientsLabel(false), SCAN_INGREDIENTS_LABEL);
@@ -523,8 +527,8 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		return { doc, idMap: buildIdMap(doc), api: capturedApi };
 	};
 
-	// 1. Discover (empty pantry & populated pantry) + Saved + My pantry + Shopping
-	for (const view of ['discover', 'saved', 'pantry', 'shopping'] as const) {
+	// 1. Discover (empty pantry & populated pantry) + Saved + My pantry + Shopping + Planner
+	for (const view of ['discover', 'saved', 'pantry', 'shopping', 'planner'] as const) {
 		const { doc, idMap } = renderPage((api) => {
 			api.page = view;
 			if (view === 'discover') api.kitchen.pantry = [];
@@ -605,6 +609,21 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 				accessibleName(btn, idMap)
 			);
 			assert.equal(btnNames.includes('Dictate shopping items'), true);
+		}
+		if (view === 'planner') {
+			const shopActions = queryAll(doc, (el) => hasClass(el, 'calendar-shop-actions'))[0]!;
+			assert.ok(shopActions, 'expected .calendar-shop-actions in planner toolbar');
+			const toolbarBtns = queryAll(shopActions, (el) => el.tag === 'button');
+			for (const btn of toolbarBtns) assertStartsWithVisible(btn, idMap);
+			const toolbarNames = toolbarBtns.map((btn) => accessibleName(btn, idMap));
+			assert.equal(
+				toolbarNames.some((name) => name.startsWith(`${SHARE_MEAL_PLAN_LABEL}, `)),
+				true
+			);
+			assert.equal(
+				toolbarNames.some((name) => name.startsWith(`${EXPORT_CALENDAR_LABEL}, `)),
+				true
+			);
 		}
 	}
 

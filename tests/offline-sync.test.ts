@@ -148,6 +148,7 @@ function mutateMealsAndShoppingStep(
 			const target = pick(next.meals, rng);
 			const kind = Math.floor(rng() * 3);
 			if (kind === 0) {
+				if (target.servings === undefined) continue;
 				target.servings = 1 + ((target.servings % 6) + 1);
 			} else if (kind === 1) {
 				target.slot = pick(PROPERTY_SLOTS, rng);
@@ -254,6 +255,7 @@ function assertSameIdCollection(
 function assertNoOrphanedMeals(state: AppState): void {
 	const recipeIds = new Set(state.recipes.map((recipe) => recipe.id));
 	for (const meal of state.meals) {
+		if (meal.recipeId === undefined) continue;
 		assert.ok(
 			recipeIds.has(meal.recipeId),
 			`Meal ${meal.id} references missing recipe ${meal.recipeId}`
@@ -4322,4 +4324,134 @@ test('mergeKitchenStatesForSync ignores prior-month checked-only range:* rows wh
 	assert.equal(brothRows[0].quantity, 2);
 	assert.equal(brothRows[0].sourceKey, 'range:2026-12-10..2026-12-13');
 	assert.notEqual(validateKitchenState(mergedSplit.state), null);
+});
+
+test('note-only meals merge without orphanedMeal conflicts and retire synced pending journals cleanly', async () => {
+	const base: AppState = {
+		...createNewUserState(),
+		recipes: [structuredClone(createInitialState().recipes[0]!)],
+		meals: [],
+		shopping: []
+	};
+
+	const local: AppState = {
+		...structuredClone(base),
+		meals: [
+			{
+				id: 'note-thu',
+				date: '2026-12-10',
+				slot: 'Dinner',
+				note: 'Thai takeout'
+			}
+		]
+	};
+	const remote: AppState = {
+		...structuredClone(base),
+		recipes: [],
+		meals: [
+			{
+				id: 'note-fri',
+				date: '2026-12-11',
+				slot: 'Lunch',
+				note: 'Team lunch downtown'
+			}
+		]
+	};
+
+	const merged = mergeKitchenStates(base, local, remote);
+	assert.equal(merged.conflicts.length, 0);
+	assert.equal(merged.state.meals.length, 2);
+	for (const meal of merged.state.meals) {
+		assert.equal('recipeId' in meal, false);
+		assert.equal('servings' in meal, false);
+	}
+	assert.equal(isStrictlyNormalizedKitchenState(merged.state), true);
+	assert.ok(validateKitchenState(merged.state));
+
+	// Verify pending journal merge and client-sync retirement when server echoes normalized note meal
+	const values = new Map<string, string>();
+	const storage = {
+		get length() {
+			return values.size;
+		},
+		key: (index: number) => [...values.keys()][index] ?? null,
+		getItem: (key: string) => values.get(key) ?? null,
+		setItem: (key: string, value: string) => {
+			values.set(key, value);
+		},
+		removeItem: (key: string) => {
+			values.delete(key);
+		}
+	};
+	const user = {
+		id: 'u-note',
+		householdId: 'hh-note',
+		name: 'Note Chef',
+		email: 'note@example.test'
+	};
+	const acknowledgedRemote: AppState = {
+		...structuredClone(base),
+		meals: [{ id: 'sync-note-1', date: '2026-12-12', slot: 'Dinner', note: 'Dinner at Sam’s' }]
+	};
+	writePendingJournal(storage, {
+		userId: user.id,
+		householdId: user.householdId,
+		writerId: 'tab-note',
+		writeId: 'write-note-1',
+		base: structuredClone(base),
+		local: structuredClone(acknowledgedRemote),
+		etag: 'v1',
+		createdAt: 1,
+		updatedAt: 2
+	});
+
+	const journalBeforeAck = readPendingJournal(storage, user).records;
+	assert.equal(journalBeforeAck.length, 1);
+	const mergedFromJournal = mergePendingKitchenJournal(journalBeforeAck, acknowledgedRemote);
+	assert.equal(mergedFromJournal.conflicts.length, 0);
+	assert.equal(jsonEqual(mergedFromJournal.state, acknowledgedRemote), true);
+
+	let currentState = createNewUserState();
+	let latestPending = true;
+	let puts = 0;
+	const sync = createKitchenSync({
+		storage,
+		sessionStorage: null,
+		getUser: () => user,
+		getState: () => currentState,
+		setState: (next) => {
+			currentState = next;
+		},
+		onStatus: (status) => {
+			latestPending = status.pending;
+		},
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(acknowledgedRemote),
+				etag: 'v2',
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (state) => {
+				puts += 1;
+				return { state: structuredClone(state), etag: 'v3' };
+			}
+		})
+	});
+
+	sync.initialize(user, structuredClone(acknowledgedRemote), 'v2');
+	assert.equal(readPendingJournal(storage, user).records.length, 0);
+	assert.equal(latestPending, false);
+	await sync.sync();
+	assert.equal(puts, 0);
+	assert.deepEqual(currentState.meals, [
+		{
+			id: 'sync-note-1',
+			date: '2026-12-12',
+			slot: 'Dinner',
+			note: 'Dinner at Sam’s'
+		}
+	]);
+	sync.releaseLease();
 });
