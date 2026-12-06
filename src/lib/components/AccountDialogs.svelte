@@ -37,6 +37,7 @@
 		onCancelInviteSignup = () => {},
 		onExportKitchen = () => {},
 		onDeleteAccount,
+		onCancelDelete = () => {},
 		onRecover,
 		onOpenRecover,
 		onReopenReset = () => {},
@@ -79,6 +80,7 @@
 		onCancelInviteSignup?: () => void;
 		onExportKitchen?: () => void;
 		onDeleteAccount: (event: SubmitEvent) => void;
+		onCancelDelete?: () => void;
 		onRecover: (event: SubmitEvent) => void;
 		onOpenRecover: () => void;
 		onReopenReset?: () => void;
@@ -293,9 +295,18 @@
 		{#if error}
 			<p class="error" id="delete-form-error" role="alert">{error}</p>
 		{/if}
-		<button type="submit" class="primary danger-button full" use:busyAction={busy}
-			>Permanently delete my account</button
-		>
+		<div class="dialog-actions">
+			<button
+				type="button"
+				class="secondary"
+				use:busyAction={busy}
+				onclick={() => {
+					if (!busy) onCancelDelete();
+				}}>Cancel</button
+			><button type="submit" class="primary danger-button" use:busyAction={busy}
+				>Permanently delete my account</button
+			>
+		</div>
 	</form>
 {:else if (modal === 'recover' || modal === 'reset') && !managedAuth}
 	<span class="dialog-spark">✳</span>

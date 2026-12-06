@@ -993,13 +993,19 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	assert.equal(searchDialogNames.includes('Import recipe Sesame Noodles'), true);
 	assert.equal(searchDialogNames.includes('Import recipe Crispy Tofu Bowl (2)'), true);
 
-	// 5. Household modal with members and same-day invitations
-	const inviteTsA = Date.UTC(2026, 11, 5, 14, 0, 0);
+	// 5. Household modal with members and invitations (including same-minute disambiguation)
+	const inviteTsA = Date.UTC(2026, 11, 5, 14, 0, 5);
+	const inviteTsA2 = Date.UTC(2026, 11, 5, 14, 0, 45);
 	const inviteTsB = Date.UTC(2026, 11, 5, 18, 0, 0);
-	const expectedInviteExpiry = new Intl.DateTimeFormat('en', {
-		month: 'short',
-		day: 'numeric'
-	}).format(inviteTsA);
+	const formatInviteTs = (ts: number) =>
+		new Intl.DateTimeFormat('en', {
+			month: 'short',
+			day: 'numeric',
+			hour: 'numeric',
+			minute: '2-digit'
+		}).format(ts);
+	const expectedInviteExpiryA = formatInviteTs(inviteTsA);
+	const expectedInviteExpiryB = formatInviteTs(inviteTsB);
 
 	const householdDoc = renderPage((api) => {
 		api.page = 'discover';
@@ -1013,7 +1019,8 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		];
 		api.householdInvites = [
 			{ inviteId: 'inv-1', expiresAt: inviteTsA },
-			{ inviteId: 'inv-2', expiresAt: inviteTsB }
+			{ inviteId: 'inv-2', expiresAt: inviteTsA2 },
+			{ inviteId: 'inv-3', expiresAt: inviteTsB }
 		];
 	});
 	const householdIds = buildIdMap(householdDoc);
@@ -1026,9 +1033,16 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	);
 	assert.equal(householdNames.includes('Remove Sam Baker, sam@example.com'), true);
 	assert.equal(householdNames.includes('Remove Jordan Lee, jordan@example.com'), true);
-	assert.equal(householdNames.includes(`Revoke invitation, expires ${expectedInviteExpiry}`), true);
 	assert.equal(
-		householdNames.includes(`Revoke invitation, expires ${expectedInviteExpiry} (2)`),
+		householdNames.includes(`Revoke invitation, expires ${expectedInviteExpiryA}`),
+		true
+	);
+	assert.equal(
+		householdNames.includes(`Revoke invitation, expires ${expectedInviteExpiryA} (2)`),
+		true
+	);
+	assert.equal(
+		householdNames.includes(`Revoke invitation, expires ${expectedInviteExpiryB}`),
 		true
 	);
 });

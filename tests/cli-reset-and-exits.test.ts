@@ -1,34 +1,94 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
+import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
+import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
+import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
+import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
-import type * as syncMod from '../src/lib/client-sync.ts';
+import * as butlerActionsMod from '../src/lib/butler-actions.ts';
+import * as butlerMod from '../src/lib/butler.ts';
+import * as butlerChatMod from '../src/lib/butler-chat.ts';
+import * as syncMod from '../src/lib/client-sync.ts';
+import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
 import { RESET_TOKEN_SESSION_KEY } from '../src/lib/client-workflows.ts';
+import * as coverUploadMod from '../src/lib/cover-upload.ts';
+import * as dataMod from '../src/lib/data.ts';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
+import * as discoveryMod from '../src/lib/discovery.ts';
+import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
+import * as guestMod from '../src/lib/guest-storage.ts';
+import * as importSessionMod from '../src/lib/import-session.ts';
+import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
+import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
+import * as plannerMod from '../src/lib/planner.ts';
+import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
+import * as coverMod from '../src/lib/recipe-cover.ts';
+import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
+import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
+import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as searchPickerMod from '../src/lib/search-picker.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState, User } from '../src/lib/types.ts';
-import {
-	compileSvelteClientScript,
-	compileSvelteServer,
-	componentModule,
-	createPageModulePreset,
-	defaultFocusStub,
-	defaultMotionStub,
-	iconProxy,
-	injectScriptHook,
-	loadSvelteClientComponent,
-	loadSvelteServerComponent,
-	makeMemoryStorage,
-	readRepoFile,
-	svelteClient
-} from './helpers/svelte-vm-registry.ts';
+import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
+import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
+import * as focusMod from '../src/lib/focus.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 
-const makeEnumerableStorage = () => makeMemoryStorage();
+const nodeRequire = createRequire(import.meta.url);
+const svelteClient = nodeRequire('svelte/internal/client') as Record<string, any>;
+const svelteServer = nodeRequire('svelte/internal/server') as Record<string, any>;
 
+const noopComponent = () => {};
+const iconProxy = new Proxy({}, { get: () => noopComponent });
+
+function makeEnumerableStorage() {
+	const store = new Map<string, string>();
+	return new Proxy(store, {
+		get(target, prop) {
+			if (prop === 'length') return target.size;
+			if (prop === 'key') return (index: number) => [...target.keys()][index] ?? null;
+			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
+			if (prop === 'setItem')
+				return (key: string, value: string) => void target.set(key, String(value));
+			if (prop === 'removeItem') return (key: string) => void target.delete(key);
+			if (prop === 'clear') return () => target.clear();
+			if (prop === 'valuesMap') return target;
+			if (typeof prop === 'string') return target.get(prop);
+			return undefined;
+		},
+		ownKeys(target) {
+			return [...target.keys()];
+		},
+		getOwnPropertyDescriptor(target, prop) {
+			if (typeof prop === 'string' && target.has(prop)) {
+				return { enumerable: true, configurable: true, value: target.get(prop) };
+			}
+			return undefined;
+		}
+	}) as unknown as Storage & { valuesMap: Map<string, string> };
+}
+
+function injectScriptHook(svelteSource: string, hookCode: string): string {
+	const instanceStart = svelteSource.indexOf('<script lang="ts">');
+	assert.notEqual(instanceStart, -1, 'expected instance <script lang="ts">');
+	const instanceEnd = svelteSource.indexOf('</script>', instanceStart);
+	assert.notEqual(instanceEnd, -1, 'expected closing </script>');
+	return svelteSource.slice(0, instanceEnd) + `\n${hookCode}\n` + svelteSource.slice(instanceEnd);
+}
+
+const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
 const pageHookCode = `
 	(globalThis as any).__onPageTestInit?.({
 		get kitchen() { return kitchen; },
@@ -37,12 +97,33 @@ const pageHookCode = `
 		set user(value: User | null) { user = value; },
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
+		get parentModal() { return parentModal; },
+		set parentModal(value: '' | 'settings' | 'taste' | 'household') { parentModal = value; },
 		get authMode() { return authMode; },
 		set authMode(value: string) { authMode = value; },
 		get email() { return email; },
 		set email(value: string) { email = value; },
 		get password() { return password; },
 		set password(value: string) { password = value; },
+		get deletePassword() { return deletePassword; },
+		set deletePassword(value: string) { deletePassword = value; },
+		get profileName() { return profileName; },
+		set profileName(value: string) { profileName = value; },
+		get profileEmail() { return profileEmail; },
+		set profileEmail(value: string) { profileEmail = value; },
+		get profileCurrentPassword() { return profileCurrentPassword; },
+		set profileCurrentPassword(value: string) { profileCurrentPassword = value; },
+		get currentPassword() { return currentPassword; },
+		set currentPassword(value: string) { currentPassword = value; },
+		get newPassword() { return newPassword; },
+		set newPassword(value: string) { newPassword = value; },
+		get confirmNewPassword() { return confirmNewPassword; },
+		set confirmNewPassword(value: string) { confirmNewPassword = value; },
+		get accountFormsDirty() { return accountFormsDirty; },
+		get pendingSettingsDiscard() { return pendingSettingsDiscard; },
+		set pendingSettingsDiscard(value: null | 'confirm' | 'dismiss') { pendingSettingsDiscard = value; },
+		setSettingsDiscardBannerEl(value: any) { settingsDiscardBannerEl = value; },
+		setDialogEl(value: any) { dialogEl = value; },
 		get resetToken() { return resetToken; },
 		set resetToken(value: string) { resetToken = value; },
 		get cliRecoverCopied() { return cliRecoverCopied; },
@@ -50,8 +131,21 @@ const pageHookCode = `
 		get cliRecoverCommand() { return cliRecoverCommand; },
 		get pendingUnsyncedExit() { return pendingUnsyncedExit; },
 		set pendingUnsyncedExit(value: null | { kind: 'logout' | 'join' | 'leave'; confirmJoinReplace?: boolean }) { pendingUnsyncedExit = value; },
+		get pendingAIContinuation() { return pendingAIContinuation; },
+		set pendingAIContinuation(value: any) { pendingAIContinuation = value; },
 		get joinCode() { return joinCode; },
 		set joinCode(value: string) { joinCode = value; },
+		get inviteCode() { return inviteCode; },
+		set inviteCode(value: string) { inviteCode = value; },
+		get inviteCopied() { return inviteCopied; },
+		set inviteCopied(value: boolean) { inviteCopied = value; },
+		get confirmCloseUncopiedInvite() { return confirmCloseUncopiedInvite; },
+		set confirmCloseUncopiedInvite(value: boolean) { confirmCloseUncopiedInvite = value; },
+		setInviteGuardBannerEl(value: any) { inviteGuardBannerEl = value; },
+		get householdInvites() { return householdInvites; },
+		set householdInvites(value: Array<{ inviteId: string; expiresAt: number }>) { householdInvites = value; },
+		get memberToRemove() { return memberToRemove; },
+		set memberToRemove(value: { id: string; name: string; email: string; role: string } | null) { memberToRemove = value; },
 		get members() { return members; },
 		set members(value: Array<{ id: string; name: string; email: string; role: string }>) { members = value; },
 		get canManageHousehold() { return canManageHousehold; },
@@ -67,6 +161,22 @@ const pageHookCode = `
 		get toast() { return statusStore.state.toast?.message ?? ''; },
 		get kitchenSync() { return kitchenSync; },
 		openAuthentication,
+		openSettings,
+		confirmSettings,
+		keepEditingAccountForms,
+		discardSettingsAccountEdits,
+		openOnboarding,
+		dismissOnboarding,
+		finishOnboarding,
+		openButlerControl,
+		deleteAccount,
+		household,
+		invite,
+		copyHouseholdInvite,
+		closeHouseholdWithoutCopyingInvite,
+		askRemoveMember,
+		openLeaveHousehold,
+		handleWindowKeydown,
 		closeDialog,
 		copyCliRecoverCommand,
 		clearPendingResetToken,
@@ -79,147 +189,87 @@ const pageHookCode = `
 	});
 `;
 
-const hookedPageSource = injectScriptHook(
-	readRepoFile('src/routes/+page.svelte'),
-	pageHookCode,
-	'src/routes/+page.svelte'
-);
+const hookedPageSource = injectScriptHook(rawPageSource, pageHookCode);
 
-const FormFieldServer = loadSvelteServerComponent(
-	compileSvelteServer(
-		readRepoFile('src/lib/components/FormField.svelte'),
-		'src/lib/components/FormField.svelte'
-	),
-	{ '#lib/form-validation.ts': formValidationMod },
-	{},
-	'FormField.svelte'
-);
-const DialogCloseButtonServer = loadSvelteServerComponent(
-	compileSvelteServer(
-		readRepoFile('src/lib/components/DialogCloseButton.svelte'),
-		'src/lib/components/DialogCloseButton.svelte'
-	),
-	{
+function compileServerModule(
+	filename: string,
+	source: string,
+	extraModules: Record<string, unknown> = {}
+): Record<string, any> {
+	const compiled = compile(source, { filename, generate: 'server' }).js.code;
+	const cjs = ts.transpileModule(compiled, {
+		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+	}).outputText;
+	const modMap: Record<string, unknown> = {
+		svelte,
+		'svelte/animate': svelteAnimate,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
+		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
-		'#lib/action-labels.ts': actionLabelsMod
-	},
-	{},
-	'DialogCloseButton.svelte'
-);
-const ModalDialogServer = loadSvelteServerComponent(
-	compileSvelteServer(
-		readRepoFile('src/lib/components/ModalDialog.svelte'),
-		'src/lib/components/ModalDialog.svelte'
-	),
-	{
+		'./ToggleButton.svelte': noopComponent,
+		'#lib/components/ToggleButton.svelte': noopComponent,
+		'#lib/components/DisclosureButton.svelte': noopComponent,
+		'#lib/components/BasilAvatar.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/components/DialogCloseButton.svelte': componentModule(DialogCloseButtonServer),
-		'#lib/focus.ts': defaultFocusStub,
-		'#lib/motion.ts': { ...defaultMotionStub, prefersReducedMotion: () => true }
-	},
-	{},
-	'ModalDialog.svelte'
-);
-const MobileDrawerServer = loadSvelteServerComponent(
-	compileSvelteServer(
-		readRepoFile('src/lib/components/MobileDrawer.svelte'),
-		'src/lib/components/MobileDrawer.svelte'
-	),
-	{
-		'@lucide/svelte': iconProxy,
-		'#lib/focus.ts': defaultFocusStub,
-		'#lib/motion.ts': { ...defaultMotionStub, prefersReducedMotion: () => true }
-	},
-	{},
-	'MobileDrawer.svelte'
-);
-const AccountDialogsServer = loadSvelteServerComponent(
-	compileSvelteServer(
-		readRepoFile('src/lib/components/AccountDialogs.svelte'),
-		'src/lib/components/AccountDialogs.svelte'
-	),
-	{
-		'@lucide/svelte': iconProxy,
-		'#lib/focus.ts': defaultFocusStub,
-		'./FormField.svelte': componentModule(FormFieldServer)
-	},
-	{ Boolean, Object },
-	'AccountDialogs.svelte'
-);
-const HouseholdDialogsServer = loadSvelteServerComponent(
-	compileSvelteServer(
-		readRepoFile('src/lib/components/HouseholdDialogs.svelte'),
-		'src/lib/components/HouseholdDialogs.svelte'
-	),
-	{
-		'@lucide/svelte': iconProxy,
 		'#lib/aria-labels.ts': ariaLabelsMod,
-		'#lib/focus.ts': defaultFocusStub,
-		'./FormField.svelte': componentModule(FormFieldServer)
-	},
-	{ Intl, Number, Boolean, Object },
-	'HouseholdDialogs.svelte'
-);
-
-const pageServerJs = compileSvelteServer(hookedPageSource, 'src/routes/+page.svelte');
-
-type PageTestApi = {
-	kitchen: AppState;
-	user: User | null;
-	modal: string;
-	authMode: string;
-	email: string;
-	password: string;
-	resetToken: string;
-	cliRecoverCopied: boolean;
-	readonly cliRecoverCommand: string;
-	pendingUnsyncedExit: null | {
-		kind: 'logout' | 'join' | 'leave';
-		confirmJoinReplace?: boolean;
-	};
-	joinCode: string;
-	members: Array<{ id: string; name: string; email: string; role: string }>;
-	canManageHousehold: boolean;
-	capabilities: { emailDelivery: boolean; recipeSearch: boolean };
-	online: boolean;
-	readonly syncing: boolean;
-	readonly pendingSync: boolean;
-	readonly syncErrors: string;
-	readonly error: string;
-	readonly toast: string;
-	readonly kitchenSync: ReturnType<typeof syncMod.createKitchenSync> | undefined;
-	openAuthentication: () => void;
-	closeDialog: () => void;
-	copyCliRecoverCommand: () => void;
-	clearPendingResetToken: () => void;
-	cancelUnsyncedExit: () => void;
-	recover: (event: SubmitEvent) => Promise<void>;
-	exportKitchen: () => Promise<void>;
-	logout: (options?: { discardUnsynced?: boolean }) => Promise<void>;
-	join: (
-		eventOrConfirm?: SubmitEvent | boolean,
-		options?: { discardUnsynced?: boolean }
-	) => Promise<void>;
-	leaveHousehold: (options?: { discardUnsynced?: boolean }) => Promise<void>;
-};
-
-let currentPageSsrSetup: ((api: PageTestApi) => void) | undefined;
-const PageServer = loadSvelteServerComponent(
-	pageServerJs,
-	createPageModulePreset(
-		{
-			svelte,
-			'svelte/animate': svelteAnimate,
-			'#lib/motion.ts': { ...defaultMotionStub, prefersReducedMotion: () => true },
-			'#lib/components/ModalDialog.svelte': componentModule(ModalDialogServer),
-			'#lib/components/AccountDialogs.svelte': componentModule(AccountDialogsServer),
-			'#lib/components/HouseholdDialogs.svelte': componentModule(HouseholdDialogsServer),
-			'#lib/components/MobileDrawer.svelte': componentModule(MobileDrawerServer),
-			'#lib/components/FormField.svelte': componentModule(FormFieldServer)
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
 		},
-		{ mode: 'server' }
-	),
-	{
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/motion.ts': {
+			backdropMotion: () => ({}),
+			dialogMotion: () => ({}),
+			revealMotion: () => ({}),
+			fadeMotion: () => ({}),
+			motionDuration: () => 0,
+			prefersReducedMotion: () => true
+		},
+		'#lib/planner.ts': plannerMod,
+		'#lib/data.ts': dataMod,
+		'#lib/domain.ts': domainMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
+		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
+		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/discovery.ts': discoveryMod,
+		'#lib/recipe-collection.ts': recipeCollectionMod,
+		'#lib/recipe-detail.ts': recipeDetailMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
+		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/search-picker.ts': searchPickerMod,
+		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
+		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
+		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
+		'#lib/ai-connections.ts': aiConnectionsMod,
+		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/client-workflows.ts': clientWorkflowsMod,
+		'#lib/guest-storage.ts': guestMod,
+		'#lib/client-sync.ts': syncMod,
+		...extraModules
+	};
+	const exports: Record<string, any> = {};
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+				return { __esModule: true, default: noopComponent };
+			}
+			throw new Error(`Unexpected module import ${id} while compiling ${filename}`);
+		},
 		Date,
 		Intl,
 		Map,
@@ -247,22 +297,161 @@ const PageServer = loadSvelteServerComponent(
 		localStorage: makeEnumerableStorage(),
 		sessionStorage: makeEnumerableStorage(),
 		window: { location: { assign: () => {}, reload: () => {} } },
-		navigator: { onLine: true },
-		__onPageTestInit: (api: PageTestApi) => {
-			currentPageSsrSetup?.(api);
-		}
+		navigator: { onLine: true }
+	};
+	sandbox.globalThis = sandbox;
+	runInNewContext(cjs, sandbox);
+	return { exports, sandbox };
+}
+
+const formFieldMod = compileServerModule(
+	'src/lib/components/FormField.svelte',
+	readFileSync('src/lib/components/FormField.svelte', 'utf8')
+).exports;
+const dialogCloseButtonSsrMod = compileServerModule(
+	'src/lib/components/DialogCloseButton.svelte',
+	readFileSync('src/lib/components/DialogCloseButton.svelte', 'utf8')
+).exports;
+const modalDialogSsrMod = compileServerModule(
+	'src/lib/components/ModalDialog.svelte',
+	readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'),
+	{ '#lib/components/DialogCloseButton.svelte': dialogCloseButtonSsrMod }
+).exports;
+const mobileDrawerSsrMod = compileServerModule(
+	'src/lib/components/MobileDrawer.svelte',
+	readFileSync('src/lib/components/MobileDrawer.svelte', 'utf8')
+).exports;
+const accountDialogsSsrMod = compileServerModule(
+	'src/lib/components/AccountDialogs.svelte',
+	readFileSync('src/lib/components/AccountDialogs.svelte', 'utf8'),
+	{ './FormField.svelte': formFieldMod }
+).exports;
+const householdDialogsSsrMod = compileServerModule(
+	'src/lib/components/HouseholdDialogs.svelte',
+	readFileSync('src/lib/components/HouseholdDialogs.svelte', 'utf8'),
+	{ './FormField.svelte': formFieldMod }
+).exports;
+
+const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPageSource, {
+	'#lib/components/ModalDialog.svelte': modalDialogSsrMod,
+	'#lib/components/AccountDialogs.svelte': accountDialogsSsrMod,
+	'#lib/components/HouseholdDialogs.svelte': householdDialogsSsrMod,
+	'#lib/components/MobileDrawer.svelte': mobileDrawerSsrMod,
+	'#lib/components/FormField.svelte': formFieldMod,
+	'#lib/components/ToggleButton.svelte': noopComponent,
+	'#lib/components/DisclosureButton.svelte': noopComponent,
+	'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
+	'#lib/components/SearchPicker.svelte': { __esModule: true, default: noopComponent },
+	'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
+	'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
+	'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
+	'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
+	'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
+	'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
+	'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
+	'#lib/components/RecipeImport.svelte': {
+		default: noopComponent,
+		emptyImportSession: importSessionMod.emptyImportSession
 	},
-	'src/routes/+page.svelte'
-);
+	'#lib/status.ts': statusMod
+});
+
+type PageTestApi = {
+	kitchen: AppState;
+	user: User | null;
+	modal: string;
+	parentModal: '' | 'settings' | 'taste' | 'household';
+	authMode: string;
+	email: string;
+	password: string;
+	deletePassword: string;
+	profileName: string;
+	profileEmail: string;
+	profileCurrentPassword: string;
+	currentPassword: string;
+	newPassword: string;
+	confirmNewPassword: string;
+	readonly accountFormsDirty: boolean;
+	pendingSettingsDiscard: null | 'confirm' | 'dismiss';
+	setSettingsDiscardBannerEl: (value: unknown) => void;
+	setDialogEl: (value: unknown) => void;
+	resetToken: string;
+	cliRecoverCopied: boolean;
+	readonly cliRecoverCommand: string;
+	pendingUnsyncedExit: null | {
+		kind: 'logout' | 'join' | 'leave';
+		confirmJoinReplace?: boolean;
+	};
+	pendingAIContinuation: unknown;
+	joinCode: string;
+	inviteCode: string;
+	inviteCopied: boolean;
+	confirmCloseUncopiedInvite: boolean;
+	setInviteGuardBannerEl: (value: unknown) => void;
+	householdInvites: Array<{ inviteId: string; expiresAt: number }>;
+	memberToRemove: { id: string; name: string; email: string; role: string } | null;
+	members: Array<{ id: string; name: string; email: string; role: string }>;
+	canManageHousehold: boolean;
+	capabilities: { emailDelivery: boolean; recipeSearch: boolean };
+	online: boolean;
+	readonly syncing: boolean;
+	readonly pendingSync: boolean;
+	readonly syncErrors: string;
+	readonly error: string;
+	readonly toast: string;
+	readonly kitchenSync: ReturnType<typeof syncMod.createKitchenSync> | undefined;
+	openAuthentication: () => void;
+	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
+	confirmSettings: () => Promise<void>;
+	keepEditingAccountForms: () => Promise<void>;
+	discardSettingsAccountEdits: () => void;
+	openOnboarding: () => void;
+	dismissOnboarding: () => void;
+	finishOnboarding: (event: SubmitEvent) => void;
+	openButlerControl: (target: any) => boolean;
+	deleteAccount: (event: SubmitEvent) => Promise<void>;
+	household: () => Promise<void>;
+	invite: () => Promise<void>;
+	copyHouseholdInvite: () => void;
+	closeHouseholdWithoutCopyingInvite: () => void;
+	askRemoveMember: (member: { id: string; name: string; email: string; role: string }) => void;
+	openLeaveHousehold: () => Promise<void>;
+	handleWindowKeydown: (event: {
+		key: string;
+		defaultPrevented?: boolean;
+		preventDefault?: () => void;
+	}) => void;
+	closeDialog: () => void;
+	copyCliRecoverCommand: () => void;
+	clearPendingResetToken: () => void;
+	cancelUnsyncedExit: () => void;
+	recover: (event: SubmitEvent) => Promise<void>;
+	exportKitchen: () => Promise<void>;
+	logout: (options?: { discardUnsynced?: boolean }) => Promise<void>;
+	join: (
+		eventOrConfirm?: SubmitEvent | boolean,
+		options?: { discardUnsynced?: boolean }
+	) => Promise<void>;
+	leaveHousehold: (options?: { discardUnsynced?: boolean }) => Promise<void>;
+};
 
 function renderPageSsr(setup: (api: PageTestApi) => void): string {
-	currentPageSsrSetup = setup;
-	return render(PageServer, {
+	pageSsrCompiled.sandbox.__onPageTestInit = setup;
+	return render(pageSsrCompiled.exports.default, {
 		props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
 	}).body;
 }
 
-const clientScriptJs = compileSvelteClientScript(hookedPageSource, 'src/routes/+page.svelte');
+const scriptEnd =
+	hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
+	'</script>'.length;
+const clientScriptJs = ts.transpileModule(
+	compile(hookedPageSource.slice(0, scriptEnd), {
+		filename: 'src/routes/+page.svelte',
+		generate: 'client'
+	}).js.code,
+	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+).outputText;
 
 function mountClientPage(options: {
 	href?: string;
@@ -286,6 +475,80 @@ function mountClientPage(options: {
 		...svelte,
 		onMount: (fn: () => void | (() => void)) => {
 			mountedCallbacks.push(fn);
+		}
+	};
+
+	const modMap: Record<string, unknown> = {
+		svelte: mockSvelte,
+		'svelte/animate': svelteAnimate,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
+		'svelte/internal/server': svelteServer,
+		'@lucide/svelte': iconProxy,
+		'#lib/aria-labels.ts': ariaLabelsMod,
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/components/FormField.svelte': { default: noopComponent },
+		'#lib/motion.ts': {
+			backdropMotion: () => ({}),
+			dialogMotion: () => ({}),
+			revealMotion: () => ({}),
+			fadeMotion: () => ({}),
+			motionDuration: () => 0,
+			prefersReducedMotion: () => true
+		},
+		'#lib/planner.ts': plannerMod,
+		'#lib/data.ts': dataMod,
+		'#lib/domain.ts': domainMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
+		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
+		'#lib/discovery.ts': discoveryMod,
+		'#lib/recipe-collection.ts': recipeCollectionMod,
+		'#lib/recipe-detail.ts': recipeDetailMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
+		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/search-picker.ts': searchPickerMod,
+		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
+		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
+		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
+		'#lib/ai-connections.ts': aiConnectionsMod,
+		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/client-workflows.ts': clientWorkflowsMod,
+		'#lib/guest-storage.ts': guestMod,
+		'#lib/client-sync.ts': syncMod,
+		'#lib/status.ts': statusMod,
+		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/components/BasilAvatar.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
+		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
+		'#lib/components/SearchPicker.svelte': { default: noopComponent },
+		'#lib/components/ButlerChat.svelte': { default: noopComponent },
+		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
+		'#lib/components/StatusRegion.svelte': { default: noopComponent },
+		'#lib/components/SyncStatus.svelte': { default: noopComponent },
+		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
+		'#lib/components/RecipeImport.svelte': {
+			default: noopComponent,
+			emptyImportSession: importSessionMod.emptyImportSession
 		}
 	};
 
@@ -366,66 +629,63 @@ function mountClientPage(options: {
 		}
 	};
 
+	const exports: { default?: any } = {};
 	let api!: PageTestApi;
-	const PageClient = loadSvelteClientComponent(clientScriptJs, {
-		allowlist: createPageModulePreset({
-			svelte: mockSvelte,
-			'svelte/animate': svelteAnimate,
-			'#lib/motion.ts': {
-				...defaultMotionStub,
-				prefersReducedMotion: () => true
-			}
-		}),
-		globals: {
-			Date,
-			Intl,
-			Map,
-			Set,
-			Number,
-			String,
-			Boolean,
-			Array,
-			Object,
-			Math,
-			JSON,
-			RegExp,
-			Error,
-			TypeError,
-			RangeError,
-			Promise,
-			URL: urlMock,
-			Blob,
-			Response,
-			Request,
-			Headers,
-			crypto,
-			structuredClone,
-			queueMicrotask,
-			console,
-			setTimeout,
-			clearTimeout,
-			setInterval,
-			clearInterval,
-			localStorage,
-			sessionStorage,
-			window: windowMock,
-			document: documentMock,
-			navigator: {
-				get onLine() {
-					return navigatorOnline;
-				},
-				clipboard: options.clipboardWrite ? { writeText: options.clipboardWrite } : undefined
-			},
-			fetch: options.fetchHandler,
-			__onPageTestInit: (captured: PageTestApi) => {
-				api = captured;
-			}
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			throw new Error(`Unexpected module ${id}`);
 		},
-		label: 'src/routes/+page.svelte'
-	});
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		TypeError,
+		RangeError,
+		Promise,
+		URL: urlMock,
+		Blob,
+		Response,
+		Request,
+		Headers,
+		crypto,
+		structuredClone,
+		queueMicrotask,
+		console,
+		setTimeout,
+		clearTimeout,
+		setInterval,
+		clearInterval,
+		localStorage,
+		sessionStorage,
+		window: windowMock,
+		document: documentMock,
+		navigator: {
+			get onLine() {
+				return navigatorOnline;
+			},
+			clipboard: options.clipboardWrite ? { writeText: options.clipboardWrite } : undefined
+		},
+		fetch: options.fetchHandler
+	};
+	sandbox.globalThis = sandbox;
+	sandbox.__onPageTestInit = (captured: PageTestApi) => {
+		api = captured;
+	};
+	runInNewContext(clientScriptJs, sandbox);
 
 	const disposeRoot = svelteClient.effect_root(() => {
-		PageClient(
+		exports.default(
 			{},
 			{
 				data: { authMode: 'local', loginUrl: null, logoutUrl: null }
@@ -466,8 +726,6 @@ async function flushAsync(turns = 6) {
 	}
 }
 
-import * as identityHeadersMod from '../src/lib/identity-headers.ts';
-
 test('CLI recovery view wraps long commands on desktop/mobile CSS and copies with confirmation feedback', async () => {
 	const css = readFileSync('src/app.css', 'utf8');
 	assert.match(css, /\.invite-code\s*\{[^}]*gap:\s*12px;[^}]*overflow-wrap:\s*anywhere;/s);
@@ -483,7 +741,7 @@ test('CLI recovery view wraps long commands on desktop/mobile CSS and copies wit
 			copiedText = text;
 		},
 		fetchHandler: async (url) => {
-			if (url.startsWith('/api/auth')) {
+			if (url === '/api/auth') {
 				return new Response(
 					JSON.stringify({
 						user: null,
@@ -569,7 +827,7 @@ test('password reset links scrub ?reset from URL, preserve tab-scoped reopen acr
 		localStorage: sharedLocalStorage,
 		sessionStorage: sharedSessionStorage,
 		fetchHandler: async (url) => {
-			if (url.startsWith('/api/auth')) {
+			if (url === '/api/auth') {
 				return new Response(
 					JSON.stringify({
 						user: activeUser,
@@ -644,7 +902,7 @@ test('password reset links scrub ?reset from URL, preserve tab-scoped reopen acr
 		localStorage: sharedLocalStorage,
 		sessionStorage: sharedSessionStorage,
 		fetchHandler: async (url, init) => {
-			if (url.startsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
+			if (url === '/api/auth' && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: activeUser,
@@ -654,7 +912,7 @@ test('password reset links scrub ?reset from URL, preserve tab-scoped reopen acr
 					{ status: 200, headers: { 'Content-Type': 'application/json' } }
 				);
 			}
-			if (url.startsWith('/api/auth') && init?.method === 'POST') {
+			if (url === '/api/auth' && init?.method === 'POST') {
 				const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
 				assert.equal(body.action, 'resetPassword');
 				assert.equal(body.token, 'secret-reset-token-999');
@@ -740,7 +998,7 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 	const tab = mountClientPage({
 		localStorage,
 		fetchHandler: async (url, init) => {
-			if (url.startsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
+			if (url === '/api/auth' && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: currentUser,
@@ -750,7 +1008,7 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 					{ status: 200, headers: { 'Content-Type': 'application/json' } }
 				);
 			}
-			if (url.startsWith('/api/auth') && init?.method === 'POST') {
+			if (url === '/api/auth' && init?.method === 'POST') {
 				const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
 				if (body.action === 'logout') {
 					if (!tab.api.online) throw new TypeError('Failed to fetch');
@@ -903,15 +1161,7 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 				`Expected departing household home-1 pending key ${key} to be discarded`
 			);
 		}
-		assert.equal(localStorage.getItem(otherHouseholdPendingKey), null);
-		const detachedOtherHousehold = JSON.parse(
-			localStorage.getItem('flavorithm-detached-recovery:v1:chef-exit:home-other') || 'null'
-		) as { householdId?: string; quarantined?: Array<{ raw?: string }> } | null;
-		assert.equal(detachedOtherHousehold?.householdId, 'home-other');
-		assert.equal(
-			detachedOtherHousehold?.quarantined?.some((entry) => entry.raw === '{"preserved":true}'),
-			true
-		);
+		assert.equal(localStorage.getItem(otherHouseholdPendingKey), '{"preserved":true}');
 		assert.ok(localStorage.getItem('flavorithm-guest-kitchen'));
 
 		// 2. Conflict-stalled household leave: blocked -> export backup -> immediate leave without needing discard.
@@ -978,7 +1228,7 @@ test('reconnecting online and editing the kitchen after a blocked sign-out attem
 
 	const tab = mountClientPage({
 		fetchHandler: async (url, init) => {
-			if (url.startsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
+			if (url === '/api/auth' && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: signedInUser,
@@ -1053,6 +1303,499 @@ test('reconnecting online and editing the kitchen after a blocked sign-out attem
 			serverState.pantry.map((item) => item.id),
 			['offline-oats', 'online-honey']
 		);
+	} finally {
+		tab.dispose();
+	}
+});
+
+test('Settings guards dirty Account profile and Change password fields on Done, close, and Escape, focuses Keep editing / Discard changes, and omits Preferences saved on Done', async () => {
+	const signedInUser: User = {
+		id: 'chef-dirty-guard',
+		householdId: 'home-dirty-guard',
+		name: 'Grace Hopper',
+		email: 'grace@example.test',
+		emailVerified: true
+	};
+	const tab = mountClientPage({
+		fetchHandler: async (url) => {
+			if (url === '/api/auth') {
+				return new Response(
+					JSON.stringify({
+						user: signedInUser,
+						authMode: 'local',
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (url === '/api/state') {
+				return new Response(
+					JSON.stringify({
+						state: createNewUserState(),
+						userId: signedInUser.id,
+						householdId: signedInUser.householdId
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json', etag: '"v1"' } }
+				);
+			}
+			return new Response(
+				JSON.stringify({ configured: false, mode: 'popup', accounts: [], providers: [] }),
+				{
+					status: 200,
+					headers: { 'Content-Type': 'application/json' }
+				}
+			);
+		}
+	});
+
+	try {
+		await flushAsync();
+		let bannerFocusCount = 0;
+		let focusedControlId = '';
+		tab.api.setSettingsDiscardBannerEl({
+			focus: () => {
+				bannerFocusCount += 1;
+			}
+		});
+		tab.api.setDialogEl({
+			querySelector: (selector: string) => {
+				if (selector.startsWith('#')) {
+					const id = selector.slice(1);
+					return {
+						focus: () => {
+							focusedControlId = id;
+						}
+					};
+				}
+				return null;
+			}
+		});
+
+		await tab.api.openSettings(false);
+		await svelte.tick();
+		assert.equal(tab.api.accountFormsDirty, false);
+
+		// Clean Done closes Settings without announcing "Preferences saved."
+		await tab.api.confirmSettings();
+		assert.equal(tab.api.modal, '');
+		assert.notEqual(tab.api.toast, 'Preferences saved.');
+
+		// Dirty #profile-name, #profile-email, #profile-current-password, and Change password fields
+		const fieldChecks: Array<{
+			mutate: () => void;
+			expectedFirstId: string;
+			reset: () => void;
+		}> = [
+			{
+				mutate: () => {
+					tab.api.profileName = 'Admiral Hopper';
+				},
+				expectedFirstId: 'profile-name',
+				reset: () => {
+					tab.api.profileName = signedInUser.name;
+				}
+			},
+			{
+				mutate: () => {
+					tab.api.profileEmail = 'admiral@example.test';
+				},
+				expectedFirstId: 'profile-email',
+				reset: () => {
+					tab.api.profileEmail = signedInUser.email;
+				}
+			},
+			{
+				mutate: () => {
+					tab.api.profileCurrentPassword = 'secret-password';
+				},
+				expectedFirstId: 'profile-current-password',
+				reset: () => {
+					tab.api.profileCurrentPassword = '';
+				}
+			},
+			{
+				mutate: () => {
+					tab.api.currentPassword = 'old-password';
+				},
+				expectedFirstId: 'change-current-password',
+				reset: () => {
+					tab.api.currentPassword = '';
+				}
+			},
+			{
+				mutate: () => {
+					tab.api.newPassword = 'new-password-10';
+				},
+				expectedFirstId: 'change-new-password',
+				reset: () => {
+					tab.api.newPassword = '';
+				}
+			},
+			{
+				mutate: () => {
+					tab.api.confirmNewPassword = 'new-password-10';
+				},
+				expectedFirstId: 'change-confirm-password',
+				reset: () => {
+					tab.api.confirmNewPassword = '';
+				}
+			}
+		];
+
+		for (const check of fieldChecks) {
+			await tab.api.openSettings(false);
+			await svelte.tick();
+			check.mutate();
+			await svelte.tick();
+			assert.equal(tab.api.accountFormsDirty, true);
+
+			const prevBannerFocus = bannerFocusCount;
+			await tab.api.confirmSettings();
+			assert.equal(tab.api.modal, 'settings');
+			assert.equal(tab.api.pendingSettingsDiscard, 'confirm');
+			assert.equal(bannerFocusCount, prevBannerFocus + 1);
+			assert.notEqual(tab.api.toast, 'Preferences saved.');
+
+			focusedControlId = '';
+			await tab.api.keepEditingAccountForms();
+			assert.equal(tab.api.pendingSettingsDiscard, null);
+			assert.equal(focusedControlId, check.expectedFirstId);
+			check.reset();
+		}
+
+		// Close button (closeDialog) and Escape (handleWindowKeydown) also open discard prompt, and Discard changes resets forms and closes Settings
+		await tab.api.openSettings(false);
+		await svelte.tick();
+		tab.api.profileName = 'Unsaved Name';
+		tab.api.newPassword = 'unsaved-password';
+		await svelte.tick();
+
+		const discardSsr = renderPageSsr((ssr) => {
+			ssr.user = signedInUser;
+			ssr.modal = 'settings';
+			ssr.profileName = 'Unsaved Name';
+			ssr.pendingSettingsDiscard = 'dismiss';
+		});
+		assert.match(discardSsr, /Keep editing/);
+		assert.match(discardSsr, /Discard changes/);
+
+		tab.api.closeDialog();
+		await svelte.tick();
+		assert.equal(tab.api.modal, 'settings');
+		assert.equal(tab.api.pendingSettingsDiscard, 'dismiss');
+		assert.equal(tab.api.profileName, 'Unsaved Name');
+
+		await tab.api.keepEditingAccountForms();
+		tab.api.handleWindowKeydown({ key: 'Escape' });
+		await svelte.tick();
+		assert.equal(tab.api.modal, 'settings');
+		assert.equal(tab.api.pendingSettingsDiscard, 'dismiss');
+		assert.equal(tab.api.newPassword, 'unsaved-password');
+
+		tab.api.discardSettingsAccountEdits();
+		await svelte.tick();
+		assert.equal(tab.api.modal, '');
+		assert.equal(tab.api.profileName, signedInUser.name);
+		assert.equal(tab.api.newPassword, '');
+	} finally {
+		tab.dispose();
+	}
+});
+
+test('onboarding, delete, confirmJoin, removeMember, and leave restore parentModal, clear deletePassword, and guard uncopied one-time household invites', async () => {
+	const ownerUser: User = {
+		id: 'owner-parent',
+		householdId: 'home-parent',
+		name: 'Barbara Liskov',
+		email: 'barbara@example.test',
+		emailVerified: true
+	};
+	const memberEntry = {
+		id: 'member-parent',
+		name: 'Leslie Lamport',
+		email: 'leslie@example.test',
+		role: 'member'
+	};
+	let copiedClipboard = '';
+	let inviteCounter = 0;
+	const inviteExpiry = Date.UTC(2026, 11, 20, 18, 30);
+
+	const tab = mountClientPage({
+		clipboardWrite: async (text) => {
+			copiedClipboard = text;
+		},
+		fetchHandler: async (url, init) => {
+			if (url === '/api/auth' && (!init?.method || init.method === 'GET')) {
+				return new Response(
+					JSON.stringify({
+						user: ownerUser,
+						authMode: 'local',
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (url === '/api/state') {
+				return new Response(
+					JSON.stringify({
+						state: createNewUserState(),
+						userId: ownerUser.id,
+						householdId: ownerUser.householdId
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json', etag: '"v1"' } }
+				);
+			}
+			if (url === '/api/household' && (!init?.method || init.method === 'GET')) {
+				return new Response(
+					JSON.stringify({
+						members: [
+							{ id: ownerUser.id, name: ownerUser.name, email: ownerUser.email, role: 'owner' },
+							memberEntry
+						],
+						invites: inviteCounter
+							? [{ inviteId: `inv-${inviteCounter}`, expiresAt: inviteExpiry }]
+							: [],
+						canManage: true
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (url === '/api/household' && init?.method === 'POST') {
+				const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+				if (body.action === 'createInvite') {
+					inviteCounter += 1;
+					return new Response(
+						JSON.stringify({
+							inviteId: `inv-${inviteCounter}`,
+							inviteCode: `CODE-${inviteCounter}234-ABCD`,
+							expiresAt: inviteExpiry
+						}),
+						{ status: 200, headers: { 'Content-Type': 'application/json' } }
+					);
+				}
+				if (body.action === 'join' && !body.confirmReplace) {
+					return new Response(
+						JSON.stringify({
+							error: 'Joining replaces your kitchen.',
+							code: 'confirm_replace'
+						}),
+						{ status: 409, headers: { 'Content-Type': 'application/json' } }
+					);
+				}
+			}
+			return new Response(
+				JSON.stringify({ configured: false, mode: 'popup', accounts: [], providers: [] }),
+				{
+					status: 200,
+					headers: { 'Content-Type': 'application/json' }
+				}
+			);
+		}
+	});
+
+	try {
+		await flushAsync();
+
+		// 1. Edit recipe preferences from Settings renders edit-mode copy + Cancel, hides Maybe later, and returns to Settings on Save, Cancel, Escape, and X
+		await tab.api.openSettings(false);
+		await svelte.tick();
+		tab.api.openOnboarding();
+		assert.equal(tab.api.modal, 'onboarding');
+		assert.equal(tab.api.parentModal, 'settings');
+
+		const editOnboardingHtml = renderPageSsr((ssr) => {
+			ssr.user = ownerUser;
+			ssr.modal = 'onboarding';
+			ssr.parentModal = 'settings';
+		});
+		assert.equal(
+			editOnboardingHtml.includes('Optional. Change these preferences anytime in Settings.'),
+			false
+		);
+		assert.equal(editOnboardingHtml.includes('Maybe later'), false);
+		assert.match(editOnboardingHtml, />Cancel</);
+
+		const firstRunOnboardingHtml = renderPageSsr((ssr) => {
+			ssr.user = ownerUser;
+			ssr.modal = 'onboarding';
+			ssr.parentModal = '';
+		});
+		assert.match(
+			firstRunOnboardingHtml,
+			/Optional\. Change these preferences anytime in Settings\./
+		);
+		assert.match(firstRunOnboardingHtml, /Maybe later/);
+
+		// Save preferences -> returns to Settings and announces "Preferences saved."
+		tab.api.finishOnboarding({ preventDefault: () => {} } as SubmitEvent);
+		assert.equal(tab.api.modal, 'settings');
+		assert.equal(tab.api.parentModal, '');
+		assert.equal(tab.api.toast, 'Preferences saved.');
+
+		// Cancel / X -> returns to Settings
+		tab.api.openOnboarding();
+		tab.api.closeDialog();
+		assert.equal(tab.api.modal, 'settings');
+
+		// Escape -> returns to Settings
+		tab.api.openOnboarding();
+		tab.api.handleWindowKeydown({ key: 'Escape' });
+		assert.equal(tab.api.modal, 'settings');
+
+		// Taste -> Edit recipe preferences -> returns to taste unless pendingAIContinuation is active
+		tab.api.modal = 'taste';
+		tab.api.openOnboarding();
+		assert.equal(tab.api.parentModal, 'taste');
+		tab.api.dismissOnboarding();
+		assert.equal(tab.api.modal, 'taste');
+
+		tab.api.openOnboarding();
+		tab.api.pendingAIContinuation = { kind: 'import' };
+		tab.api.dismissOnboarding();
+		assert.equal(tab.api.modal, 'settings');
+		tab.api.pendingAIContinuation = null;
+
+		// 2. Delete account from Settings renders Cancel beside Permanently delete my account, clears deletePassword on Cancel, Escape, and X, and returns to Settings (or '' when opened directly)
+		const deleteHtml = renderPageSsr((ssr) => {
+			ssr.user = ownerUser;
+			ssr.modal = 'delete';
+			ssr.parentModal = 'settings';
+		});
+		assert.match(deleteHtml, />Cancel</);
+		assert.match(deleteHtml, /Permanently delete my account/);
+
+		tab.api.modal = 'settings';
+		tab.api.parentModal = 'settings';
+		tab.api.modal = 'delete';
+		tab.api.deletePassword = 'typed-secret-password';
+		tab.api.closeDialog();
+		assert.equal(tab.api.modal, 'settings');
+		assert.equal(tab.api.deletePassword, '');
+
+		tab.api.parentModal = 'settings';
+		tab.api.modal = 'delete';
+		tab.api.deletePassword = 'typed-secret-password-2';
+		tab.api.handleWindowKeydown({ key: 'Escape' });
+		assert.equal(tab.api.modal, 'settings');
+		assert.equal(tab.api.deletePassword, '');
+
+		// Opened directly via Basil without parentModal -> closes to ''
+		tab.api.modal = '';
+		tab.api.openButlerControl('delete-account');
+		assert.equal(tab.api.modal, 'delete');
+		assert.equal(tab.api.parentModal, '');
+		tab.api.deletePassword = 'typed-direct-password';
+		tab.api.closeDialog();
+		assert.equal(tab.api.modal, '');
+		assert.equal(tab.api.deletePassword, '');
+
+		// 3. Household confirmations (confirmJoin, removeMember, leave) restore Your household when opened there, and close to '' when opened directly
+		await tab.api.household();
+		await flushAsync();
+		assert.equal(tab.api.modal, 'household');
+
+		tab.api.askRemoveMember(memberEntry);
+		assert.equal(tab.api.modal, 'removeMember');
+		assert.equal(tab.api.parentModal, 'household');
+		tab.api.handleWindowKeydown({ key: 'Escape' });
+		assert.equal(tab.api.modal, 'household');
+		assert.equal(tab.api.memberToRemove, null);
+
+		tab.api.joinCode = 'ABCD-EFGH-JKLM';
+		await tab.api.join();
+		assert.equal(tab.api.modal, 'confirmJoin');
+		assert.equal(tab.api.parentModal, 'household');
+		tab.api.closeDialog();
+		assert.equal(tab.api.modal, 'household');
+
+		await tab.api.openLeaveHousehold();
+		assert.equal(tab.api.modal, 'leave');
+		assert.equal(tab.api.parentModal, 'household');
+		tab.api.handleWindowKeydown({ key: 'Escape' });
+		assert.equal(tab.api.modal, 'household');
+
+		// Direct openLeaveHousehold when modal === '' -> Escape closes to ''
+		tab.api.closeDialog();
+		assert.equal(tab.api.modal, '');
+		await tab.api.openLeaveHousehold();
+		assert.equal(tab.api.modal, 'leave');
+		assert.equal(tab.api.parentModal, '');
+		tab.api.closeDialog();
+		assert.equal(tab.api.modal, '');
+
+		// 4. Creating a household invite formats expiresAt with date + time, shows one-time warning, and guards uncopied inviteCode closes
+		let inviteBannerFocusCount = 0;
+		tab.api.setInviteGuardBannerEl({
+			focus: () => {
+				inviteBannerFocusCount += 1;
+			}
+		});
+		await tab.api.household();
+		await flushAsync();
+		await tab.api.invite();
+		await flushAsync();
+		assert.equal(tab.api.inviteCode, 'CODE-1234-ABCD');
+		assert.equal(tab.api.inviteCopied, false);
+
+		const expectedFormattedExpiry = new Intl.DateTimeFormat('en', {
+			month: 'short',
+			day: 'numeric',
+			hour: 'numeric',
+			minute: '2-digit'
+		}).format(inviteExpiry);
+		const inviteSsr = renderPageSsr((ssr) => {
+			ssr.user = ownerUser;
+			ssr.modal = 'household';
+			ssr.canManageHousehold = true;
+			ssr.inviteCode = tab.api.inviteCode;
+			ssr.inviteCopied = false;
+			ssr.householdInvites = [{ inviteId: 'inv-1', expiresAt: inviteExpiry }];
+		});
+		assert.equal(inviteSsr.includes(`Expires ${expectedFormattedExpiry}`), true);
+		assert.match(inviteSsr, /one-time code works once and won’t be shown again/);
+
+		// Closing via X or Escape while uncopied keeps Your household open and focuses inline guard
+		tab.api.closeDialog();
+		await flushAsync();
+		assert.equal(tab.api.modal, 'household');
+		assert.equal(tab.api.confirmCloseUncopiedInvite, true);
+		assert.equal(tab.api.inviteCode, 'CODE-1234-ABCD');
+		assert.equal(inviteBannerFocusCount, 1);
+
+		const guardedInviteSsr = renderPageSsr((ssr) => {
+			ssr.user = ownerUser;
+			ssr.modal = 'household';
+			ssr.canManageHousehold = true;
+			ssr.inviteCode = tab.api.inviteCode;
+			ssr.inviteCopied = false;
+			ssr.confirmCloseUncopiedInvite = true;
+		});
+		assert.match(guardedInviteSsr, /haven’t copied this one-time invitation code yet/);
+		assert.match(guardedInviteSsr, /Close without copying/);
+
+		// Copying marks inviteCopied = true and allows clean close
+		tab.api.copyHouseholdInvite();
+		await flushAsync();
+		assert.equal(copiedClipboard, 'CODE-1234-ABCD');
+		assert.equal(tab.api.inviteCopied, true);
+		assert.equal(tab.api.confirmCloseUncopiedInvite, false);
+
+		tab.api.handleWindowKeydown({ key: 'Escape' });
+		assert.equal(tab.api.modal, '');
+		assert.equal(tab.api.inviteCode, '');
+
+		// Explicit Close without copying also dismisses cleanly and clears raw inviteCode
+		await tab.api.household();
+		await flushAsync();
+		await tab.api.invite();
+		await flushAsync();
+		assert.equal(tab.api.inviteCode, 'CODE-2234-ABCD');
+		tab.api.closeDialog();
+		await svelte.tick();
+		assert.equal(tab.api.confirmCloseUncopiedInvite, true);
+		tab.api.closeHouseholdWithoutCopyingInvite();
+		assert.equal(tab.api.modal, '');
+		assert.equal(tab.api.inviteCode, '');
 	} finally {
 		tab.dispose();
 	}

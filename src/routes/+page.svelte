@@ -323,7 +323,8 @@
 		closeModalDialog,
 		dismissEscapeLayer,
 		isRecipeDetailInert,
-		pickRecipeForPlan
+		pickRecipeForPlan,
+		type ParentModal
 	} from '#lib/recipe-subflows.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import AccountDialogs from '#lib/components/AccountDialogs.svelte';
@@ -1173,6 +1174,7 @@
 	function openOnboarding(eventOrTrigger?: Event | HTMLElement | null) {
 		const trigger =
 			eventOrTrigger && 'focus' in eventOrTrigger ? eventOrTrigger : activeFocusedElement();
+		parentModal = modal === 'settings' || modal === 'taste' ? modal : '';
 		quizTime = normalizeCookingTimeOption(kitchen.preferences.maxTime);
 		quizComplexity = normalizeComplexityOption(kitchen.preferences.complexity);
 		quizCuisines = [...(kitchen.preferences.cuisines ?? [])];
@@ -1271,6 +1273,7 @@
 		pendingUnsyncedExit = null;
 		pendingExport = null;
 		joinDiscardConfirmed = false;
+		parentModal = '';
 	}
 	function reconcileRecipeSelection(recipes: Recipe[]) {
 		const byId = new Map(recipes.map((recipe) => [recipe.id, recipe]));
@@ -1352,7 +1355,11 @@
 		inviteCode = '';
 		currentInviteId = '';
 		confirmingInviteId = '';
+		inviteCopied = false;
+		confirmCloseUncopiedInvite = false;
 		joinCode = '';
+		deletePassword = '';
+		parentModal = '';
 		resetPantryFilters();
 	}
 	function renewManagedSession(error: unknown) {
@@ -1591,12 +1598,41 @@
 	let passwordError = $state('');
 	let passwordSubmitted = $state(false);
 	let passwordFormEl = $state<HTMLFormElement | undefined>();
+	let lastProfileUserKey = $state('');
+	let profileFormSynced = $derived(
+		Boolean(
+			user &&
+			(lastProfileUserKey === `${user.id}:${user.name}:${user.email}` ||
+				profileName !== '' ||
+				profileEmail !== '')
+		)
+	);
 	let profileEmailChanged = $derived(
-		Boolean(user && profileEmail.trim().toLowerCase() !== user.email.toLowerCase())
+		Boolean(
+			user && profileFormSynced && profileEmail.trim().toLowerCase() !== user.email.toLowerCase()
+		)
 	);
 	let profileDirty = $derived(
-		Boolean(user && (profileName.trim() !== user.name || profileEmailChanged))
+		Boolean(user && profileFormSynced && (profileName.trim() !== user.name || profileEmailChanged))
 	);
+	let accountFormsDirty = $derived(
+		Boolean(
+			user &&
+			!managedAuth &&
+			(profileDirty ||
+				profileCurrentPassword ||
+				currentPassword ||
+				newPassword ||
+				confirmNewPassword)
+		)
+	);
+	let pendingSettingsDiscard = $state<null | 'confirm' | 'dismiss'>(null);
+	let settingsDiscardBannerEl = $state<HTMLDivElement | undefined>();
+	$effect(() => {
+		if (!accountFormsDirty || modal !== 'settings') {
+			pendingSettingsDiscard = null;
+		}
+	});
 	let profileNameError = $derived(profileSubmitted ? validateRegistrationName(profileName) : '');
 	let profileEmailError = $derived(profileSubmitted ? validateEmail(profileEmail, 'register') : '');
 	let profilePasswordError = $derived(
@@ -1619,7 +1655,6 @@
 				: validatePassword(confirmNewPassword, 'register')
 			: ''
 	);
-	let lastProfileUserKey = '';
 	$effect(() => {
 		const nextKey = user ? `${user.id}:${user.name}:${user.email}` : '';
 		if (nextKey !== lastProfileUserKey) {
@@ -1632,6 +1667,8 @@
 		}
 	});
 	function resetAccountForms(account: User | null = user) {
+		pendingSettingsDiscard = null;
+		lastProfileUserKey = account ? `${account.id}:${account.name}:${account.email}` : '';
 		profileName = account?.name ?? '';
 		profileEmail = account?.email ?? '';
 		profileCurrentPassword = '';
@@ -1654,6 +1691,7 @@
 	};
 	let chatGPT = $state<{
 		hostAdmin?: boolean;
+		hostShared?: boolean;
 		host?: { model: string } | null;
 		configured: boolean;
 		mode: string;
@@ -1751,6 +1789,7 @@
 		};
 	});
 	let resumeDialog = $state<ResumeDialog>('');
+	let parentModal = $state<ParentModal>('');
 	let settingsFocusTarget = $state<boolean | 'ai' | 'voice'>(false);
 	let aiSettingsTouched = $state(false);
 	let voiceSettingsTouched = $state(false);
@@ -1842,6 +1881,14 @@
 	let inviteCode = $state('');
 	let currentInviteId = $state('');
 	let confirmingInviteId = $state('');
+	let inviteCopied = $state(false);
+	let confirmCloseUncopiedInvite = $state(false);
+	let inviteGuardBannerEl = $state<HTMLDivElement | undefined>();
+	$effect(() => {
+		if (!inviteCode || inviteCopied || modal !== 'household') {
+			confirmCloseUncopiedInvite = false;
+		}
+	});
 	let joinCode = $state('');
 	let weekOffset = $state(0);
 	let calendarGrid = $state<HTMLDivElement | undefined>();
@@ -5069,6 +5116,7 @@
 		voiceSettingsTouched = false;
 		snapshotSettingsInitialState();
 		lastSettingsModal = 'settings';
+		parentModal = '';
 		openModal('settings', trigger);
 		settingsSubmitted = false;
 		error = '';
@@ -5089,12 +5137,16 @@
 				: focusTarget === 'voice'
 					? 'voice-settings-heading'
 					: '';
+		const initialAccountKey = user ? `${user.id}:${user.name}:${user.email}` : '';
 		await runOpenSettingsWorkflow({
 			initialUserId: user?.id ?? null,
 			getCurrentUserId: () => user?.id ?? null,
 			refreshAuth: async () => {
 				const result = await refreshAuth();
-				resetAccountForms(user);
+				const nextAccountKey = user ? `${user.id}:${user.name}:${user.email}` : '';
+				if (!accountFormsDirty || nextAccountKey !== initialAccountKey) {
+					resetAccountForms(user);
+				}
 				return result;
 			},
 			revalidateState: async () => {
@@ -5438,30 +5490,7 @@
 			hasInvalidSettings: aiBudgetInvalid
 		});
 	}
-	function hasInvalidAccountProfileFields(): boolean {
-		if (!user || managedAuth || (!profileDirty && !profileCurrentPassword)) return false;
-		return Boolean(
-			validateRegistrationName(profileName) ||
-			validateEmail(profileEmail, 'register') ||
-			(profileEmailChanged &&
-				(!profileCurrentPassword || validatePassword(profileCurrentPassword, 'login')))
-		);
-	}
-	function hasInvalidPasswordFields(): boolean {
-		if (!user || managedAuth || (!currentPassword && !newPassword && !confirmNewPassword)) {
-			return false;
-		}
-		return Boolean(
-			validatePassword(currentPassword, 'login') ||
-			validatePassword(newPassword, 'register') ||
-			confirmNewPassword !== newPassword ||
-			validatePassword(confirmNewPassword, 'register')
-		);
-	}
 	function hasInvalidSettingsFields(): boolean {
-		if (hasInvalidAccountProfileFields() || hasInvalidPasswordFields()) {
-			return true;
-		}
 		if (
 			!usingHostAI &&
 			kitchen.preferences.reasoning?.enabled !== false &&
@@ -5527,15 +5556,58 @@
 		}
 		return false;
 	}
+	async function promptSettingsDiscard(intent: 'confirm' | 'dismiss') {
+		pendingSettingsDiscard = intent;
+		await tick();
+		settingsDiscardBannerEl?.focus();
+	}
+	async function keepEditingAccountForms() {
+		pendingSettingsDiscard = null;
+		await tick();
+		if (!user || managedAuth) return;
+		const firstDirtyId =
+			profileName.trim() !== user.name
+				? 'profile-name'
+				: profileEmailChanged
+					? 'profile-email'
+					: profileCurrentPassword
+						? 'profile-current-password'
+						: currentPassword
+							? 'change-current-password'
+							: newPassword
+								? 'change-new-password'
+								: confirmNewPassword
+									? 'change-confirm-password'
+									: '';
+		if (!firstDirtyId) return;
+		const root =
+			dialogEl ??
+			settingsHeadingEl?.closest<HTMLElement>('.flavor-dialog') ??
+			(typeof document !== 'undefined' ? document : null);
+		const control =
+			root?.querySelector<HTMLElement>(`#${firstDirtyId}`) ??
+			(typeof document !== 'undefined' ? document.getElementById(firstDirtyId) : null);
+		control?.focus();
+	}
+	function discardSettingsAccountEdits() {
+		const intent = pendingSettingsDiscard ?? 'dismiss';
+		pendingSettingsDiscard = null;
+		resetAccountForms(user);
+		if (intent === 'confirm') {
+			void confirmSettings();
+		} else {
+			closeDialog();
+		}
+	}
 	async function confirmSettings() {
-		const invalidProfile = hasInvalidAccountProfileFields();
-		const invalidPassword = hasInvalidPasswordFields();
-		if (invalidProfile) profileSubmitted = true;
-		if (invalidPassword) passwordSubmitted = true;
-		if (invalidProfile || invalidPassword || hasInvalidSettingsFields()) {
+		if (hasInvalidSettingsFields()) {
 			settingsSubmitted = true;
 			await tick();
 			focusFirstInvalid(dialogEl ?? settingsHeadingEl?.closest<HTMLElement>('.flavor-dialog'));
+			return;
+		}
+		if (accountFormsDirty) {
+			await promptSettingsDiscard('confirm');
 			return;
 		}
 		settingsSubmitted = false;
@@ -5668,6 +5740,8 @@
 		}
 	}
 	function completePostSetupSurface() {
+		const returnModal = parentModal;
+		parentModal = '';
 		const next = resolvePostSetupAction(pendingAIContinuation, isAIReady());
 		if (next === 'settings') void openSettings(true);
 		else if (next === 'resume') void restoreAIContinuation();
@@ -5678,7 +5752,7 @@
 				openModal(voiceClosed.modal);
 				if (voiceClosed.navigateShopping && page !== 'shopping') navigate('shopping');
 			} else {
-				openModal('');
+				openModal(returnModal);
 			}
 		}
 	}
@@ -6332,6 +6406,8 @@
 		}
 		if (resolution.kind === 'confirm-delete-account') {
 			error = '';
+			parentModal = '';
+			deletePassword = '';
 			if (!managedAuth) openModal('delete');
 			else void openSettings();
 			return true;
@@ -8032,6 +8108,8 @@
 	function clearActiveInvite() {
 		currentInviteId = '';
 		inviteCode = '';
+		inviteCopied = false;
+		confirmCloseUncopiedInvite = false;
 	}
 	function applyHouseholdRoster(data: {
 		name?: string;
@@ -8139,6 +8217,8 @@
 			const result = await request('/api/household', { action: 'createInvite' });
 			inviteCode = result.inviteCode;
 			currentInviteId = result.inviteId;
+			inviteCopied = false;
+			confirmCloseUncopiedInvite = false;
 			await refreshHousehold();
 			notify('Invite ready. Share it with someone you cook with.');
 		});
@@ -8152,6 +8232,29 @@
 	function cancelRevokeInvite() {
 		if (householdBusy) return;
 		confirmingInviteId = '';
+	}
+	function copyHouseholdInvite() {
+		if (!inviteCode) return;
+		navigator.clipboard
+			.writeText(inviteCode)
+			.then(() => {
+				inviteCopied = true;
+				confirmCloseUncopiedInvite = false;
+				notify('Invite code copied.');
+			})
+			.catch(() => {
+				notify('Select and copy the code manually.');
+			});
+	}
+	async function promptUncopiedInviteClose() {
+		confirmCloseUncopiedInvite = true;
+		await tick();
+		inviteGuardBannerEl?.focus();
+	}
+	function closeHouseholdWithoutCopyingInvite() {
+		confirmCloseUncopiedInvite = false;
+		clearActiveInvite();
+		closeDialog();
 	}
 	async function revokeInvite(inviteId: string) {
 		if (!canManageHousehold || householdBusy) return;
@@ -8172,6 +8275,7 @@
 			return;
 		confirmingInviteId = '';
 		memberToRemove = member;
+		parentModal = modal === 'household' ? 'household' : '';
 		openModal('removeMember');
 		error = '';
 	}
@@ -8184,6 +8288,7 @@
 				memberId
 			});
 			await refreshHousehold();
+			parentModal = '';
 			modal = 'household';
 			memberToRemove = null;
 			notify('Member removed from the household.');
@@ -8196,18 +8301,22 @@
 			openAuthentication();
 			return;
 		}
+		const openedFromHousehold = modal === 'household';
 		const trigger = activeFocusedElement();
 		error = '';
 		householdBusy = true;
 		try {
 			const data = await refreshHousehold();
 			if ((data.members ?? []).length <= 1) {
+				parentModal = '';
 				openModal('household', trigger);
 				notify('You already have your own personal kitchen.');
 			} else {
+				parentModal = openedFromHousehold ? 'household' : '';
 				openModal('leave', trigger);
 			}
 		} catch (e) {
+			parentModal = '';
 			openModal('household', trigger);
 			error = (e as Error).message;
 		} finally {
@@ -8354,6 +8463,7 @@
 					}
 				}
 			);
+			parentModal = '';
 			modal = 'household';
 			notify('Welcome to your shared kitchen.');
 		} catch (e) {
@@ -8377,6 +8487,8 @@
 					householdName: err.householdName ?? '',
 					ownerName: err.ownerName ?? ''
 				};
+				parentModal =
+					modal === 'household' ? 'household' : modal === 'confirmJoin' ? parentModal : '';
 				modal = 'confirmJoin';
 				scheduleAutoSyncIfReady();
 				return;
@@ -8529,12 +8641,13 @@
 			kitchen.preferences.usePersonalAI = undefined;
 		}
 		hostFallbackForcedPersonal = false;
+		pendingSettingsDiscard = null;
+		parentModal = '';
 		resetAccountForms(user);
 		formSubmitted = false;
 		error = '';
 		pendingUnsyncedExit = null;
 		joinDiscardConfirmed = false;
-		notify('Preferences saved.');
 		if (exit.action === 'resume') {
 			void restoreAIContinuation();
 		} else if (exit.action === 'dismiss') {
@@ -8597,11 +8710,13 @@
 		if (closingModal === 'export') pendingExport = null;
 		if (closingModal === 'generate') resetGenerateDraft();
 		if (closingModal === 'household') clearActiveInvite();
+		if (closingModal === 'delete') deletePassword = '';
 		if (closingModal === 'settings') {
 			if (hostFallbackForcedPersonal && !hasPersonalAIReady()) {
 				kitchen.preferences.usePersonalAI = undefined;
 			}
 			hostFallbackForcedPersonal = false;
+			pendingSettingsDiscard = null;
 			resetAccountForms(user);
 			settingsFocusTarget = false;
 			aiSettingsTouched = false;
@@ -8630,6 +8745,7 @@
 		if (closingModal === 'onboarding') {
 			dismissOnboarding();
 		} else {
+			parentModal = next.parentModal ?? '';
 			const exit = resolveContinuationDialogExit({
 				modal: closingModal,
 				intent: 'dismiss',
@@ -8672,9 +8788,18 @@
 		}
 	}
 	function closeDialog() {
+		if (modal === 'settings' && accountFormsDirty) {
+			void promptSettingsDiscard('dismiss');
+			return;
+		}
+		if (modal === 'household' && inviteCode && !inviteCopied) {
+			void promptUncopiedInviteClose();
+			return;
+		}
 		applyClosedModalState(
 			closeModalDialog({
 				modal,
+				parentModal,
 				selectedId,
 				selectedMealServings,
 				plannedRecipeId,
@@ -8708,6 +8833,7 @@
 		}
 		const result = dismissEscapeLayer(e, {
 			modal,
+			parentModal,
 			editingRecipe,
 			editingRecipeMode,
 			selectedId,
@@ -8730,6 +8856,14 @@
 		});
 		if (result.dismissed === 'modal') {
 			e.preventDefault?.();
+			if (modal === 'settings' && accountFormsDirty) {
+				void promptSettingsDiscard('dismiss');
+				return;
+			}
+			if (modal === 'household' && inviteCode && !inviteCopied) {
+				void promptUncopiedInviteClose();
+				return;
+			}
 			applyClosedModalState(result.state);
 		} else if (result.dismissed === 'editingRecipe') {
 			if (recipeEditor?.handleEscape) {
@@ -11029,10 +11163,15 @@
 					'recipeImport',
 					'Opening recipe import…',
 					closeDialog
-				)}{/if}{:else if modal === 'onboarding'}
+				)}{/if}{:else if modal === 'onboarding'}{@const editingSavedPreferences =
+				parentModal === 'settings' || parentModal === 'taste'}
 			<span class="dialog-spark">✷</span>
 			<h2>Recipe preferences</h2>
-			<p class="muted onboarding-intro">Optional. Change these preferences anytime in Settings.</p>
+			<p class="muted onboarding-intro">
+				{editingSavedPreferences
+					? 'Choose the cooking times, cuisines, complexity, and dietary guidance used for discovery and recipe generation.'
+					: 'Optional. Change these preferences anytime in Settings.'}
+			</p>
 			<form novalidate bind:this={dialogFormEl} onsubmit={finishOnboarding}>
 				<fieldset class="quiz-group">
 					<legend>Preferred cooking time</legend>
@@ -11102,11 +11241,14 @@
 					</FormField>
 				</details>
 				<div class="dialog-actions quiz-actions">
-					<button class="primary" type="submit">Save preferences <Check size={17} /></button><button
-						class="text-button"
-						type="button"
-						onclick={dismissOnboarding}>Maybe later</button
-					>
+					{#if editingSavedPreferences}<button class="secondary" type="button" onclick={closeDialog}
+							>Cancel</button
+						><button class="primary" type="submit">Save preferences <Check size={17} /></button
+						>{:else}<button class="primary" type="submit"
+							>Save preferences <Check size={17} /></button
+						><button class="text-button" type="button" onclick={dismissOnboarding}
+							>Maybe later</button
+						>{/if}
 				</div>
 			</form>
 		{:else if modal === 'pantry'}<span class="dialog-spark">✳</span>
@@ -11294,6 +11436,7 @@
 					if (!busy) void exportKitchen();
 				}}
 				onDeleteAccount={deleteAccount}
+				onCancelDelete={closeDialog}
 				onRecover={recover}
 				onOpenRecover={() => {
 					modal = 'recover';
@@ -11872,13 +12015,38 @@
 							class="text-button danger"
 							onclick={() => {
 								pendingUnsyncedExit = null;
-								modal = 'delete';
+								pendingSettingsDiscard = null;
+								parentModal = 'settings';
+								deletePassword = '';
 								error = '';
+								openModal('delete');
 							}}>Delete account</button
 						>{/if}
 				</div>
 			</div>
 			{#if error}<p class="error" role="alert">{error}</p>{/if}
+			{#if pendingSettingsDiscard && accountFormsDirty}
+				<div
+					class="unsynced-exit-confirm"
+					role="alert"
+					tabindex="-1"
+					bind:this={settingsDiscardBannerEl}
+				>
+					<p>
+						You have unsaved account profile or password changes. Save them above, or discard them
+						to close Settings.
+					</p>
+					<div class="unsynced-exit-actions">
+						<button type="button" class="secondary" onclick={() => void keepEditingAccountForms()}
+							>Keep editing</button
+						><button
+							type="button"
+							class="primary danger-action"
+							onclick={discardSettingsAccountEdits}>Discard changes</button
+						>
+					</div>
+				</div>
+			{/if}
 			{#if pendingUnsyncedExit?.kind === 'logout'}
 				<div class="unsynced-exit-confirm" role="alert">
 					<p>
@@ -11924,6 +12092,9 @@
 				{busy}
 				{inviteCode}
 				bind:confirmingInviteId
+				{inviteCopied}
+				{confirmCloseUncopiedInvite}
+				bind:inviteGuardBannerEl
 				{memberToRemove}
 				{householdNameError}
 				{householdRenameError}
@@ -11944,11 +12115,11 @@
 				onAskRemoveMember={askRemoveMember}
 				onRevokeInvite={revokeInvite}
 				onCreateInvite={invite}
-				onCopyInvite={() =>
-					navigator.clipboard
-						.writeText(inviteCode)
-						.then(() => notify('Invite code copied.'))
-						.catch(() => notify('Select and copy the code manually.'))}
+				onCopyInvite={copyHouseholdInvite}
+				onKeepInviteOpen={() => {
+					confirmCloseUncopiedInvite = false;
+				}}
+				onCloseWithoutCopyingInvite={closeHouseholdWithoutCopyingInvite}
 				onJoin={join}
 				onConfirmJoin={() => join(true)}
 				onDiscardAndJoin={() => void join(false, { discardUnsynced: true })}
@@ -11961,8 +12132,9 @@
 					pendingUnsyncedExit = null;
 					joinDiscardConfirmed = false;
 					pendingJoinTarget = null;
-					modal = 'leave';
+					parentModal = 'household';
 					error = '';
+					openModal('leave');
 				}}
 				onCancelSubdialog={() => {
 					if (modal === 'confirmJoin' ? householdBusy : busy || householdBusy) return;
@@ -11973,13 +12145,11 @@
 						pendingJoinTarget = null;
 					}
 					error = '';
-					modal = 'household';
+					closeDialog();
 				}}
 				onCancelRemoveMember={() => {
 					if (householdBusy) return;
-					memberToRemove = null;
-					error = '';
-					modal = 'household';
+					closeDialog();
 				}}
 				onConfirmRemoveMember={confirmRemoveMember}
 				onLeaveHousehold={leaveHousehold}

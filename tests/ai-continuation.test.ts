@@ -692,6 +692,10 @@ function injectContinuationHook(svelteSource: string): string {
 		get newPassword() { return newPassword; },
 		set newPassword(value: string) { newPassword = value; },
 		get passwordSubmitted() { return passwordSubmitted; },
+		get accountFormsDirty() { return accountFormsDirty; },
+		get pendingSettingsDiscard() { return pendingSettingsDiscard; },
+		discardSettingsAccountEdits,
+		keepEditingAccountForms,
 		get voiceProvider() { return voice.provider; },
 		set voiceProvider(value: 'auto' | 'browser' | 'local' | 'groq' | 'deepgram') { voiceController.setProvider(value); },
 		get voiceModel() { return voice.model; },
@@ -740,6 +744,11 @@ function injectContinuationHook(svelteSource: string): string {
 		set currentInviteId(value: string) { currentInviteId = value; },
 		get confirmingInviteId() { return confirmingInviteId; },
 		set confirmingInviteId(value: string) { confirmingInviteId = value; },
+		get inviteCopied() { return inviteCopied; },
+		set inviteCopied(value: boolean) { inviteCopied = value; },
+		get confirmCloseUncopiedInvite() { return confirmCloseUncopiedInvite; },
+		set confirmCloseUncopiedInvite(value: boolean) { confirmCloseUncopiedInvite = value; },
+		closeHouseholdWithoutCopyingInvite,
 		get joinCode() { return joinCode; },
 		set joinCode(value: string) { joinCode = value; },
 		get pendingUnsyncedExit() { return pendingUnsyncedExit; },
@@ -899,6 +908,10 @@ type PageContinuationApi = {
 	readonly profileSubmitted: boolean;
 	newPassword: string;
 	readonly passwordSubmitted: boolean;
+	readonly accountFormsDirty: boolean;
+	readonly pendingSettingsDiscard: null | 'confirm' | 'dismiss';
+	discardSettingsAccountEdits: () => void;
+	keepEditingAccountForms: () => Promise<void>;
 	voiceProvider: 'auto' | 'browser' | 'local' | 'groq' | 'deepgram';
 	voiceModel: string;
 	voiceApiKey: string;
@@ -926,6 +939,9 @@ type PageContinuationApi = {
 	inviteCode: string;
 	currentInviteId: string;
 	confirmingInviteId: string;
+	inviteCopied: boolean;
+	confirmCloseUncopiedInvite: boolean;
+	closeHouseholdWithoutCopyingInvite: () => void;
 	joinCode: string;
 	readonly pendingUnsyncedExit: null | {
 		kind: 'logout' | 'join' | 'leave';
@@ -3096,13 +3112,13 @@ test('confirmSettings blocks Done when AI or Voice settings are invalid, preserv
 		assert.equal(api.modal, '');
 		assert.notEqual(api.toastMessage, 'Preferences saved.');
 
-		// 6. Valid settings allow Done to save and show "Preferences saved." when no continuation is pending
+		// 6. Valid settings allow Done to close cleanly without announcing "Preferences saved."
 		api.aiBudgetInvalid = false;
 		api.modal = 'settings';
 		await svelte.tick();
 		await api.confirmSettings();
 		assert.equal(api.modal, '');
-		assert.equal(api.toastMessage, 'Preferences saved.');
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
 	} finally {
 		harness.dispose();
 	}
@@ -3238,7 +3254,7 @@ test('confirmSettings preserves #134 explicit personal-AI selection without cred
 		assert.equal(api.settingsSubmitted, false);
 		assert.equal(api.kitchen.preferences.usePersonalAI, true);
 		assert.equal(api.kitchen.preferences.dark, true);
-		assert.equal(api.toastMessage, 'Preferences saved.');
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
 
 		await api.captureImport(
 			{ url: 'https://recipes.example.com/unstructured-ricotta-toast', prompt: '' },
@@ -3276,22 +3292,31 @@ test('confirmSettings preserves #134 explicit personal-AI selection without cred
 		assert.equal(focusedCount, 3);
 		api.closeDialog();
 
-		// 4. Dirty invalid #103/#130 Account profile or Change password inputs block Done and surface FormField errors.
+		// 4. Dirty Account profile or Change password inputs intercept Done with pendingSettingsDiscard without wiping edits or announcing "Preferences saved."
 		api.kitchen.preferences.usePersonalAI = false;
 		await api.openSettings(false);
 		await svelte.tick();
 		api.profileName = 'A';
 		await api.confirmSettings();
 		assert.equal(api.modal, 'settings');
-		assert.equal(api.profileSubmitted, true);
-		assert.equal(focusedCount, 4);
+		assert.equal(api.accountFormsDirty, true);
+		assert.equal(api.pendingSettingsDiscard, 'confirm');
+		assert.equal(api.profileName, 'A');
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
 
 		api.profileName = userA.name;
 		api.newPassword = 'short';
 		await api.confirmSettings();
 		assert.equal(api.modal, 'settings');
-		assert.equal(api.passwordSubmitted, true);
-		assert.equal(focusedCount, 5);
+		assert.equal(api.accountFormsDirty, true);
+		assert.equal(api.pendingSettingsDiscard, 'confirm');
+		assert.equal(api.newPassword, 'short');
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
+
+		api.discardSettingsAccountEdits();
+		await svelte.tick();
+		assert.equal(api.newPassword, '');
+		assert.equal(api.modal, '');
 	} finally {
 		harness.dispose();
 	}
@@ -3916,15 +3941,21 @@ test('household roster mutations, openLeaveHousehold, and clearActiveInvite pres
 		assert.equal(api.inviteCode, '');
 		assert.equal(api.currentInviteId, '');
 
-		// 5. closeDialog() on modal === 'household' clears active invite and confirmingInviteId
+		// 5. closeDialog() on modal === 'household' guards an uncopied invite before clearing it
 		rosterInvites = [];
 		await api.invite();
 		assert.equal(api.inviteCode, 'CODE-5');
+		assert.equal(api.inviteCopied, false);
 		api.modal = 'household';
 		api.askRevokeInvite(api.currentInviteId);
 		assert.equal(api.confirmingInviteId, api.currentInviteId);
 		api.closeDialog();
+		assert.equal(api.modal, 'household');
+		assert.equal(api.confirmCloseUncopiedInvite, true);
+		assert.equal(api.inviteCode, 'CODE-5');
+		api.closeHouseholdWithoutCopyingInvite();
 		assert.equal(api.modal, '');
+		assert.equal(api.confirmCloseUncopiedInvite, false);
 		assert.equal(api.inviteCode, '');
 		assert.equal(api.currentInviteId, '');
 		assert.equal(api.confirmingInviteId, '');
