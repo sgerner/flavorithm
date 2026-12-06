@@ -1,6 +1,6 @@
 import { prefixSafeLabel } from '#lib/aria-labels.ts';
-import { COVER_PATH } from '#lib/cover-upload.ts';
 import {
+	COVER_PATH,
 	parseIngredientLine,
 	parseIngredientLines,
 	splitIngredientSegments,

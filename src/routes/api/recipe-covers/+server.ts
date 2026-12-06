@@ -1,7 +1,7 @@
 import type { RequestHandler } from './$types';
 import { ApiError, assertSameOrigin, errorResponse } from '#lib/server/db.ts';
 import { storeCover } from '#lib/server/recipe-covers.ts';
-import { MAX_COVER_BYTES } from '#lib/cover-upload.ts';
+import { MAX_COVER_BYTES } from '#lib/domain.ts';
 
 export const POST: RequestHandler = async ({ request, locals }) => {
 	try {

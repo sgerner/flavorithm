@@ -5677,7 +5677,7 @@ function upstreamError(
 
 async function fetchJsonUpstream(
 	fetcher: Fetcher,
-	input: RequestInfo | URL,
+	input: Parameters<Fetcher>[0],
 	init: RequestInit,
 	service: string,
 	requestSignal?: AbortSignal,

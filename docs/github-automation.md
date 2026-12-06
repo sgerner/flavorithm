@@ -1,7 +1,8 @@
 # GitHub automation
 
-CI checks Svelte/TypeScript types (including the service worker, `server.mjs`,
-and `scripts/*.mjs`), unit tests, the production build, the container build, and
+CI checks Svelte/TypeScript types (including the service worker, server
+TypeScript modules, `server.mjs`, and `scripts/**/*.mjs`), unit tests, the
+production build, the container build, and
 both HTTP and SSO smoke tests against the hardened `flavorithm:ci` container on
 pushes and pull requests. Runs use Ubuntu 24.04 and Node 24, have a 20-minute
 timeout, and cancel superseded pull-request runs while letting `main`, manual,

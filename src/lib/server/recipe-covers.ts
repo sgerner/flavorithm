@@ -1,7 +1,7 @@
 import sharp from 'sharp';
 import { createHash } from 'node:crypto';
 import { ApiError, getDatabase } from './db.ts';
-import { MAX_COVER_BYTES } from '../cover-upload.ts';
+import { MAX_COVER_BYTES } from '../domain.ts';
 
 const db = getDatabase();
 db.exec(`CREATE TABLE IF NOT EXISTS recipe_covers (

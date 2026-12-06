@@ -16,6 +16,7 @@ import {
 	expiryStatus,
 	extractIngredientCategoryTag,
 	formatRecipeQuantity,
+	hasZeroNutrition,
 	inferIngredientCategory,
 	normalizeName,
 	parseCalendarDate,
@@ -26,7 +27,6 @@ import {
 	type UnitInfo
 } from './domain.ts';
 import { isValidServings, MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
-import { hasZeroNutrition } from './recipe-collection.ts';
 import { applyRecipeRating } from './recipe-detail.ts';
 import { seedPantry, seedRecipes } from './data.ts';
 export {

@@ -323,11 +323,12 @@ export type ConnectionPollOptions = {
 };
 
 export function startConnectionPoll(options: ConnectionPollOptions): ConnectionPollHandle {
+	const globalDocument = (globalThis as { document?: PollDocument }).document;
 	const doc =
 		options.document !== undefined
 			? options.document
-			: typeof globalThis.document !== 'undefined'
-				? globalThis.document
+			: globalDocument !== undefined
+				? globalDocument
 				: null;
 	const now = options.now ?? Date.now;
 	const setIntervalFn = options.setInterval ?? globalThis.setInterval;
