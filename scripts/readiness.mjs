@@ -5,7 +5,7 @@
  */
 
 /**
- * @typedef {'port' | 'authMode' | 'oidc' | 'proxy' | 'origin' | 'sqlite' | 'mail' | 'search' | 'chatgptOAuth' | 'whisper' | 'hostAdmin'} ReadinessCheckId
+ * @typedef {'port' | 'authMode' | 'oidc' | 'proxy' | 'origin' | 'sqlite' | 'mail' | 'search' | 'chatgptOAuth' | 'whisper' | 'hostAdmin' | 'updaterIsolation'} ReadinessCheckId
  */
 
 /**
@@ -136,6 +136,29 @@ function validWhisperUrl(rawUrl) {
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * @param {string} key
+ * @returns {boolean}
+ */
+function isUpdaterEnvKey(key) {
+	return (
+		key === 'FLAVORITHM_GITHUB_TOKEN' ||
+		key === 'FLAVORITHM_GITHUB_API_URL' ||
+		key.startsWith('FLAVORITHM_UPDATE_') ||
+		key.startsWith('FLAVORITHM_UPDATER_')
+	);
+}
+
+/**
+ * @param {ReadinessEnv} env
+ * @returns {boolean}
+ */
+function hasMisplacedUpdaterEnv(env) {
+	return Object.entries(env).some(
+		([key, value]) => isUpdaterEnvKey(key) && typeof value === 'string' && value.length > 0
+	);
 }
 
 /**
@@ -373,6 +396,16 @@ export function evaluateReadiness(env = {}) {
 						label: 'Host-wide ChatGPT administration',
 						ready: Boolean(env.FLAVORITHM_HOST_ADMIN_USER_ID.trim()) && codexDeviceAvailable,
 						hint: 'Set FLAVORITHM_HOST_ADMIN_USER_ID to a non-empty user ID with Codex device login available (use HTTPS or localhost, and set FLAVORITHM_CHATGPT_AUTH_FLOW=device if hosted OAuth keys are configured).'
+					})
+				]
+			: []),
+		...(hasMisplacedUpdaterEnv(env)
+			? [
+					/** @type {ReadinessCheck} */ ({
+						id: 'updaterIsolation',
+						label: 'Updater credential isolation',
+						ready: false,
+						hint: 'Move FLAVORITHM_GITHUB_TOKEN and FLAVORITHM_UPDATE_* settings out of .env into a mode-0600 .env.updater file so web containers and host scripts never load updater credentials.'
 					})
 				]
 			: [])
