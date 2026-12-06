@@ -1287,6 +1287,7 @@ async function createSettingsWorkflowHarness() {
 	const ariaLabelsMod = await import('../src/lib/aria-labels.ts');
 	const aiConnectionsMod = await import('../src/lib/ai-connections.ts');
 	const aiContinuationMod = await import('../src/lib/ai-continuation.ts');
+	const butlerActionsMod = await import('../src/lib/butler-actions.ts');
 	const butlerMod = await import('../src/lib/butler.ts');
 	const butlerChatMod = await import('../src/lib/butler-chat.ts');
 	const syncMod = await import('../src/lib/client-sync.ts');
@@ -1486,6 +1487,7 @@ async function createSettingsWorkflowHarness() {
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
