@@ -276,6 +276,7 @@
 		createBlankRecipe,
 		createDuplicateRecipeDraft,
 		createRecipeSortState,
+		DEFAULT_CARD_TAG_LIMIT,
 		DEFAULT_RECIPE_FILTER,
 		filterRecipes,
 		finalizeManualRecipe,
@@ -295,6 +296,7 @@
 		removeRecipeTagFilter,
 		resetRecipeFilterState,
 		resolveRecipeBrowseView,
+		resolveRecipeCardTags,
 		resolveRecipeFacetPickerDisplay,
 		scrollActiveFilterTab,
 		sharePlainText,
@@ -2139,12 +2141,24 @@
 			preferences: kitchen.preferences
 		});
 	});
+	let expandedCardTagIds = $state<Record<string, boolean>>({});
+	function toggleCardTagExpansion(recipeId: string) {
+		if (expandedCardTagIds[recipeId]) {
+			const next = { ...expandedCardTagIds };
+			delete next[recipeId];
+			expandedCardTagIds = next;
+		} else {
+			expandedCardTagIds = { ...expandedCardTagIds, [recipeId]: true };
+		}
+	}
 	let recipeCardLabels = $derived.by(() => {
 		const disambiguateOpen = createLabelDisambiguator();
 		const disambiguateSave = createLabelDisambiguator();
 		const disambiguateTitle = createLabelDisambiguator();
 		const disambiguateCuisine = createLabelDisambiguator();
 		const disambiguateTag = createLabelDisambiguator();
+		const disambiguateMoreTags = createLabelDisambiguator();
+		const disambiguateFewerTags = createLabelDisambiguator();
 		const map = new Map<
 			string,
 			{
@@ -2153,12 +2167,15 @@
 				titleAria?: string;
 				cuisine?: string;
 				tags: string[];
+				moreTags?: string;
+				fewerTags?: string;
 			}
 		>();
 		for (const recipe of recipes) {
 			const cleanTitle = normalizeLabelPart(recipe.title) || 'Untitled recipe';
 			const titleLabel = disambiguateTitle(cleanTitle);
 			const cleanCuisine = normalizeLabelPart(recipe.cuisine);
+			const hiddenTagCount = Math.max(0, recipe.tags.length - DEFAULT_CARD_TAG_LIMIT);
 			map.set(recipe.id, {
 				open: disambiguateOpen(prefixSafeLabel('Open', cleanTitle)),
 				save: disambiguateSave(prefixSafeLabel(bookmarkLabel(recipe.saved), cleanTitle)),
@@ -2171,7 +2188,15 @@
 					return cleanTag
 						? disambiguateTag(prefixSafeLabel(cleanTag, 'tag filter', cleanTitle))
 						: '';
-				})
+				}),
+				moreTags:
+					hiddenTagCount > 0
+						? disambiguateMoreTags(prefixSafeLabel(`+${hiddenTagCount} more`, 'tags', cleanTitle))
+						: undefined,
+				fewerTags:
+					hiddenTagCount > 0
+						? disambiguateFewerTags(prefixSafeLabel('Show fewer', 'tags', cleanTitle))
+						: undefined
 			});
 		}
 		return map;
@@ -9238,7 +9263,10 @@
 						{#each recipes as recipe, i (recipe.id)}{@const conflict = evaluateRecipeConflicts(
 								recipe,
 								kitchen.preferences
-							)}{@const cardLabels = recipeCardLabels.get(recipe.id)}
+							)}{@const cardLabels = recipeCardLabels.get(recipe.id)}{@const tagDisplay =
+								resolveRecipeCardTags(recipe.tags, selectedTags, {
+									expanded: Boolean(expandedCardTagIds[recipe.id])
+								})}{@const tagListId = `recipe-tags-${i}`}
 							<article
 								class="recipe-card"
 								onpointerenter={() => warmModal('recipeDetail')}
@@ -9292,19 +9320,43 @@
 											>
 										</div>{/if}
 									<p>{recipe.description}</p>
-									{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
+									{#if recipe.hidden || recipe.tags.length}<ul
+											class="recipe-tags"
+											id={tagDisplay.hasOverflow ? tagListId : undefined}
+										>
 											{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
-											{#each recipe.tags as tag, tagIndex}<li>
+											{#each tagDisplay.visible as entry (entry.index)}<li>
 													<button
 														type="button"
 														class="recipe-badge"
-														class:active={isTagActive(tag)}
-														aria-pressed={isTagActive(tag)}
-														aria-label={cardLabels?.tags[tagIndex] ||
-															prefixSafeLabel(tag, 'tag filter', recipe.title)}
-														onclick={() => applyTagBadge(tag)}>{tag}</button
+														class:active={entry.active}
+														aria-pressed={entry.active}
+														aria-label={cardLabels?.tags[entry.index] ||
+															prefixSafeLabel(entry.tag, 'tag filter', recipe.title)}
+														onclick={() => applyTagBadge(entry.tag)}>{entry.tag}</button
 													>
 												</li>{/each}
+											{#if tagDisplay.hasOverflow}<li>
+													<button
+														type="button"
+														class="recipe-badge recipe-tags-toggle"
+														aria-expanded={tagDisplay.expanded}
+														aria-controls={tagListId}
+														aria-label={tagDisplay.expanded
+															? (cardLabels?.fewerTags ??
+																prefixSafeLabel('Show fewer', 'tags', recipe.title))
+															: (cardLabels?.moreTags ??
+																prefixSafeLabel(
+																	`+${tagDisplay.hiddenCount} more`,
+																	'tags',
+																	recipe.title
+																))}
+														onclick={() => toggleCardTagExpansion(recipe.id)}
+														>{tagDisplay.expanded
+															? 'Show fewer'
+															: `+${tagDisplay.hiddenCount} more`}</button
+													>
+												</li>{/if}
 										</ul>{/if}
 									<div class="recipe-meta">
 										<span><Clock size={14} />{formatCompactRecipeTime(recipe)}</span
@@ -11827,13 +11879,16 @@
 	}
 	.butler-launcher {
 		position: fixed;
-		right: 16px;
-		bottom: max(10px, env(safe-area-inset-bottom));
-		z-index: 45;
+		top: 17px;
+		right: 43px;
+		bottom: auto;
+		z-index: 35;
+		min-width: 44px;
+		min-height: 44px;
 		display: flex;
 		align-items: center;
 		gap: 5px;
-		padding: 4px 10px 4px 4px;
+		padding: 5px 11px 5px 5px;
 		border: 1px solid var(--control-border);
 		border-radius: 40px;
 		color: var(--surface);
@@ -11858,10 +11913,11 @@
 	}
 	.butler-fallback-panel {
 		position: fixed;
-		right: 16px;
-		bottom: calc(60px + env(safe-area-inset-bottom));
+		top: 86px;
+		right: 43px;
+		bottom: auto;
 		z-index: 46;
-		width: min(440px, calc(100vw - 24px));
+		width: min(440px, calc(100vw - 86px));
 		background: var(--surface);
 		color: var(--ink);
 		border: 1px solid var(--line);
@@ -11878,15 +11934,53 @@
 	.butler-fallback-body {
 		padding: 16px;
 	}
-	@media (max-width: 640px) {
+	@media (max-width: 1200px) {
 		.butler-launcher {
-			right: 10px;
-			bottom: max(8px, env(safe-area-inset-bottom));
+			right: 28px;
 		}
 		.butler-fallback-panel {
-			right: 8px;
-			bottom: calc(8px + env(safe-area-inset-bottom));
-			width: calc(100vw - 16px);
+			right: 28px;
+			width: min(440px, calc(100vw - 56px));
+		}
+	}
+	@media (max-width: 900px) {
+		.butler-launcher {
+			top: 10px;
+			right: 28px;
+		}
+		.butler-fallback-panel {
+			top: 73px;
+		}
+	}
+	@media (max-width: 650px) {
+		.butler-launcher {
+			top: 9px;
+			right: max(8px, env(safe-area-inset-right));
+			gap: 4px;
+			padding: 5px 8px 5px 5px;
+		}
+		.butler-launcher :global(.basil-avatar) {
+			max-width: 28px;
+			max-height: 28px;
+		}
+		.butler-fallback-panel {
+			top: auto;
+			left: 0;
+			right: 0;
+			bottom: env(safe-area-inset-bottom);
+			width: 100%;
+			max-width: 100%;
+			border-radius: 16px 16px 0 0;
+		}
+	}
+	@media (max-height: 500px) and (orientation: landscape) {
+		.butler-launcher {
+			top: 5px;
+			right: max(16px, env(safe-area-inset-right));
+		}
+		.butler-fallback-panel {
+			top: 60px;
+			right: max(16px, env(safe-area-inset-right));
 		}
 	}
 	@media (prefers-reduced-motion: reduce) {
