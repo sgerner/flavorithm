@@ -390,7 +390,7 @@ test('waitForExternalServer polls custom paths without local build checks and ti
 			res.end('booting');
 			return;
 		}
-		if (req.url === '/api/auth') {
+		if (req.url?.includes('/api/auth')) {
 			res.writeHead(200, { 'Content-Type': 'application/json' });
 			res.end(JSON.stringify({ user: null }));
 			return;
@@ -425,5 +425,48 @@ test('waitForExternalServer polls custom paths without local build checks and ti
 	} finally {
 		clearTimeout(flipTimer);
 		await new Promise<void>((resolveClose) => externalServer.close(() => resolveClose()));
+	}
+});
+
+test('withSmokeServer still reports unexpected exit when process teardown trails socket reset under load', async () => {
+	const rootDir = createBuildFixture();
+	try {
+		const slowCrashEntry = join(rootDir, 'slow-crash-server.mjs');
+		writeFileSync(
+			slowCrashEntry,
+			`import { createServer } from 'node:http';
+const port = Number(process.env.PORT);
+const origin = new URL(process.env.ORIGIN).origin;
+const server = createServer((req, res) => {
+	if (req.url === '/slow-crash') {
+		console.error('Delayed teardown crash');
+		res.destroy();
+		setTimeout(() => process.exit(2), 120);
+		return;
+	}
+	res.writeHead(200);
+	res.end('ok');
+});
+server.listen(port, '127.0.0.1', () => {
+	console.log('Flavorithm listening at ' + origin);
+});
+`,
+			'utf8'
+		);
+
+		await assert.rejects(
+			() =>
+				withSmokeServer({ rootDir, entry: slowCrashEntry }, async ({ baseUrl }) => {
+					await fetch(`${baseUrl}/slow-crash`);
+				}),
+			(error: unknown) => {
+				assert.ok(error instanceof Error);
+				assert.match(error.message, /Smoke server exited unexpectedly \(exit code 2\)/);
+				assert.match(error.message, /Delayed teardown crash/);
+				return true;
+			}
+		);
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
 	}
 });
