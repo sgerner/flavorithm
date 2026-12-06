@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { compile } from 'svelte/compiler';
 import * as svelte from 'svelte';
+import { applyButlerCommands } from '../src/lib/butler.ts';
 import { createInitialState, createNewUserState, seedRecipes } from '../src/lib/data.ts';
 import {
 	createKitchenPersistence,
@@ -13,6 +14,15 @@ import {
 	MAX_SYNC_CONTINUATIONS,
 	type SyncStatus
 } from '../src/lib/client-sync.ts';
+import { mergeKitchenUndo } from '../src/lib/client-workflows.ts';
+import { sanitizeKitchenState } from '../src/lib/guest-storage.ts';
+import {
+	addPantryItems,
+	deleteMeal,
+	deleteShoppingItem,
+	restoreShoppingItem,
+	upsertMeal
+} from '../src/lib/kitchen-workflows.ts';
 import { MAX_RECIPES } from '../src/lib/recipe-collection.ts';
 import { appStateSchema, validateKitchenState } from '../src/lib/state-schema.ts';
 import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
@@ -23,6 +33,10 @@ import {
 	writePendingJournal,
 	type KitchenTransport
 } from '../src/lib/offline-sync.ts';
+
+process.env.FLAVORITHM_DB_PATH ||= ':memory:';
+const sqliteBackendModulePath: string = '../src/lib/server/db.ts';
+const sqliteBackend = await import(sqliteBackendModulePath);
 
 function requireValidState(state: AppState): AppState {
 	const parsed = validateKitchenState(state);
@@ -7772,3 +7786,569 @@ test('discardPending removes pending and quarantined entries only for the depart
 	assert.equal(otherHouseholdTab.controller.snapshot()?.local.pantry[0]?.id, 'stay-olive-oil');
 	assert.equal(otherUserTab.controller.snapshot()?.local.pantry[0]?.id, 'user2-rice');
 });
+
+test('in-flight Undo during PUT /api/state across removeShoppingItem, removePlannedMeal, addIngredients, and applyButler saves reverted state to SQLite and keeps pending/syncing active', async () => {
+	const account = await sqliteBackend.registerUser(
+		'Sync Undo Chef',
+		`sync-undo-${Date.now()}@example.test`,
+		'correct horse battery'
+	);
+	const user = account.user;
+	const seeded = createInitialState();
+	seeded.shopping = [
+		{ id: 'shop-milk', name: 'whole milk', quantity: 1, unit: 'gallon', checked: false },
+		{ id: 'shop-bread', name: 'sourdough', quantity: 1, unit: 'loaf', checked: false }
+	];
+	const targetRecipe = seeded.recipes[0]!;
+	seeded.meals = [
+		{
+			id: 'meal-dinner-1',
+			date: '2026-12-01',
+			slot: 'Dinner',
+			recipeId: targetRecipe.id,
+			servings: 2
+		}
+	];
+	sqliteBackend.saveState(user, sanitizeKitchenState(seeded), {
+		ifMatch: sqliteBackend.getStateEtag(user),
+		ifNoneMatch: null
+	});
+
+	const flows: Array<{
+		name: string;
+		applyAndPrepareUndo: (state: AppState) => {
+			edited: AppState;
+			undo: (current: AppState) => AppState;
+		};
+		assertReverted: (persisted: AppState, baseline: AppState) => void;
+	}> = [
+		{
+			name: 'removeShoppingItem',
+			applyAndPrepareUndo: (before) => {
+				const removed = structuredClone(before.shopping[0]!);
+				const edited = structuredClone(before);
+				edited.shopping = deleteShoppingItem(edited, removed.id);
+				return {
+					edited,
+					undo: (current) => ({
+						...structuredClone(current),
+						shopping: restoreShoppingItem(current, removed)
+					})
+				};
+			},
+			assertReverted: (persisted, baseline) => {
+				assert.deepEqual(
+					persisted.shopping.map((i) => i.id).sort(),
+					baseline.shopping.map((i) => i.id).sort()
+				);
+				assert.deepEqual(
+					persisted.shopping.find((i) => i.id === 'shop-milk'),
+					baseline.shopping.find((i) => i.id === 'shop-milk')
+				);
+			}
+		},
+		{
+			name: 'removePlannedMeal',
+			applyAndPrepareUndo: (before) => {
+				const removed = structuredClone(before.meals[0]!);
+				const edited = deleteMeal(structuredClone(before), removed.id);
+				return {
+					edited,
+					undo: (current) =>
+						upsertMeal(structuredClone(current), removed, undefined, { preserveSample: true })
+				};
+			},
+			assertReverted: (persisted, baseline) => {
+				assert.deepEqual(
+					persisted.meals.map((m) => m.id),
+					baseline.meals.map((m) => m.id)
+				);
+			}
+		},
+		{
+			name: 'addIngredients',
+			applyAndPrepareUndo: (before) => {
+				const previousPantryState = structuredClone(before);
+				const updated = addPantryItems(structuredClone(before), [
+					{
+						id: 'added-avocado',
+						name: 'avocado',
+						quantity: 3,
+						unit: 'each',
+						checked: true
+					}
+				]);
+				const edited = structuredClone(before);
+				edited.pantry = updated.pantry;
+				edited.shopping = updated.shopping;
+				const appliedPantryState = structuredClone(edited);
+				return {
+					edited,
+					undo: (current) => {
+						const reverted = mergeKitchenUndo(appliedPantryState, previousPantryState, current);
+						assert.ok(reverted, 'Expected addIngredients three-way undo to succeed');
+						return {
+							...structuredClone(current),
+							pantry: reverted.pantry,
+							shopping: reverted.shopping
+						};
+					}
+				};
+			},
+			assertReverted: (persisted, baseline) => {
+				assert.deepEqual(persisted.pantry, baseline.pantry);
+				assert.deepEqual(persisted.shopping, baseline.shopping);
+			}
+		},
+		{
+			name: 'applyButler',
+			applyAndPrepareUndo: (before) => {
+				const previousKitchen = structuredClone(before);
+				const edited = applyButlerCommands(structuredClone(before), [
+					{
+						type: 'pantry.upsert',
+						item: {
+							id: 'basil-tahini',
+							name: 'tahini',
+							quantity: 1,
+							unit: 'jar',
+							category: 'Pantry'
+						}
+					},
+					{ type: 'preferences.update', preferences: { diet: 'Mediterranean' } }
+				]).state;
+				const appliedState = structuredClone(edited);
+				return {
+					edited,
+					undo: (current) => {
+						const reverted = mergeKitchenUndo(appliedState, previousKitchen, current);
+						assert.ok(reverted, 'Expected applyButler three-way undo to succeed');
+						return reverted;
+					}
+				};
+			},
+			assertReverted: (persisted, baseline) => {
+				assert.deepEqual(persisted.pantry, baseline.pantry);
+				assert.equal(persisted.preferences.diet, baseline.preferences.diet);
+			}
+		}
+	];
+
+	for (const flow of flows) {
+		const baseline = structuredClone(sqliteBackend.getState(user)!);
+		const initialEtag = sqliteBackend.getStateEtag(user)!;
+		let putCount = 0;
+		const firstPutGate = deferred<void>();
+		const firstPutEntered = deferred<void>();
+		const secondPutEntered = deferred<void>();
+		const secondPutGate = deferred<void>();
+
+		const syncHarness = harness({
+			user,
+			reactiveStage: true,
+			initial: baseline,
+			transport: (owner) => ({
+				identity: { userId: owner.id, householdId: owner.householdId },
+				get: async () => ({
+					state: structuredClone(sqliteBackend.getState(owner)!),
+					etag: sqliteBackend.getStateEtag(owner)!,
+					userId: owner.id,
+					householdId: owner.householdId
+				}),
+				put: async (state, etag) => {
+					putCount += 1;
+					const callNumber = putCount;
+					if (callNumber === 1) {
+						firstPutEntered.resolve();
+						await firstPutGate.promise;
+					}
+					if (callNumber === 2) {
+						secondPutEntered.resolve();
+						await secondPutGate.promise;
+					}
+					const validated = sqliteBackend.validateAppState(state)!;
+					const saved = sqliteBackend.saveState(owner, validated, {
+						ifMatch: etag,
+						ifNoneMatch: null
+					});
+					const nextEtag = sqliteBackend.getStateEtag(owner)!;
+					return { state: structuredClone(saved), etag: nextEtag };
+				}
+			})
+		});
+
+		syncHarness.controller.initialize(user, baseline, initialEtag);
+		syncHarness.statuses.length = 0;
+
+		const { edited, undo } = flow.applyAndPrepareUndo(syncHarness.state);
+		syncHarness.state = sanitizeKitchenState(edited);
+		syncHarness.controller.stage(syncHarness.state);
+
+		const syncPromise = syncHarness.controller.sync();
+		await firstPutEntered.promise;
+
+		// User clicks Undo while PUT /api/state #1 is still in flight!
+		const statusIndexAtUndo = syncHarness.statuses.length;
+		syncHarness.state = sanitizeKitchenState(undo(syncHarness.state));
+		syncHarness.controller.stage(syncHarness.state);
+
+		// Journal entry must remain queued with a fresh version while syncing is active.
+		const inFlightJournal = readPendingJournal(syncHarness.storage, user);
+		assert.equal(
+			inFlightJournal.records.length,
+			1,
+			`${flow.name}: expected in-flight revert to stay staged in journal`
+		);
+
+		// Allow PUT #1 to finish; client-sync must rebase the revert and start PUT #2.
+		firstPutGate.resolve();
+		await syncPromise;
+		await secondPutEntered.promise;
+
+		// Before PUT #2 confirms on the server, every status since Undo must keep pending or syncing true!
+		const preConfirmStatuses = syncHarness.statuses.slice(statusIndexAtUndo);
+		assert.ok(
+			preConfirmStatuses.length >= 2,
+			`${flow.name}: expected status updates before revert confirmation`
+		);
+		for (const interim of preConfirmStatuses) {
+			assert.equal(
+				interim.pending || interim.syncing,
+				true,
+				`${flow.name}: expected pending or syncing to stay active before server confirmation`
+			);
+		}
+
+		// Now allow PUT #2 to save to SQLite and confirm!
+		secondPutGate.resolve();
+		for (let tick = 0; tick < 20; tick += 1) {
+			await Promise.resolve();
+		}
+
+		assert.equal(putCount, 2, `${flow.name}: expected PUT #1 followed by revert PUT #2`);
+		const finalStatus = syncHarness.statuses.at(-1)!;
+		assert.equal(
+			finalStatus.pending,
+			false,
+			`${flow.name}: expected pending=false after confirmation`
+		);
+		assert.equal(
+			finalStatus.syncing,
+			false,
+			`${flow.name}: expected syncing=false after confirmation`
+		);
+		assert.equal(finalStatus.error, '', `${flow.name}: expected no sync error`);
+		assert.deepEqual(finalStatus.conflicts, [], `${flow.name}: expected no conflicts`);
+
+		const persisted = sqliteBackend.getState(user)!;
+		flow.assertReverted(persisted, baseline);
+		flow.assertReverted(syncHarness.state, baseline);
+		assert.equal(readPendingJournal(syncHarness.storage, user).records.length, 0);
+	}
+});
+
+test('retires no-op journal entries matching context.baseline once syncing clears after a failed or completed sync', async () => {
+	const user = makeUser('noop-user', 'noop-home');
+	const base = createNewUserState();
+	base.pantry.push({
+		id: 'oats',
+		name: 'rolled oats',
+		quantity: 2,
+		unit: 'cup',
+		category: 'Pantry'
+	});
+
+	// 1. Pre-PUT failed sync after in-flight Undo retires the no-op entry matching context.baseline.
+	const getGate = deferred<void>();
+	const getStarted = deferred<void>();
+	const failedHarness = harness({
+		user,
+		initial: base,
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => {
+				getStarted.resolve();
+				await getGate.promise;
+				throw new Error('Temporary network outage');
+			},
+			put: async (state) => ({ state, etag: 'v2' })
+		})
+	});
+	failedHarness.controller.initialize(user, base, 'v1');
+	const edited = structuredClone(base);
+	edited.pantry[0]!.quantity = 5;
+	failedHarness.controller.stage(edited);
+
+	const failingSync = failedHarness.controller.sync();
+	await getStarted.promise;
+	// Revert to baseline while sync is in flight before PUT is dispatched, then fail GET.
+	failedHarness.controller.stage(structuredClone(base));
+	assert.equal(readPendingJournal(failedHarness.storage, user).records.length, 1);
+
+	getGate.resolve();
+	await failingSync;
+
+	assert.equal(readPendingJournal(failedHarness.storage, user).records.length, 0);
+	assert.equal(failedHarness.controller.snapshot(), null);
+	assert.equal(failedHarness.statuses.at(-1)?.pending, false);
+	assert.equal(failedHarness.statuses.at(-1)?.syncing, false);
+	assert.equal(failedHarness.statuses.at(-1)?.error, '');
+
+	// 2. Completed sync where an in-flight edit round-trips back to the just-saved state retires without extra PUT.
+	let completedPuts = 0;
+	const roundTripGate = deferred<void>();
+	const roundTripStarted = deferred<void>();
+	let serverState = structuredClone(base);
+	const completedHarness = harness({
+		user,
+		initial: base,
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => ({
+				state: structuredClone(serverState),
+				etag: `v${completedPuts + 1}`,
+				userId: owner.id,
+				householdId: owner.householdId
+			}),
+			put: async (state) => {
+				completedPuts += 1;
+				if (completedPuts === 1) {
+					roundTripStarted.resolve();
+					await roundTripGate.promise;
+				}
+				serverState = requireValidState(state);
+				return { state: structuredClone(serverState), etag: `v${completedPuts + 1}` };
+			}
+		})
+	});
+	completedHarness.controller.initialize(user, base, 'v1');
+	const firstEdit = structuredClone(base);
+	firstEdit.preferences.maxTime = 35;
+	completedHarness.controller.stage(firstEdit);
+
+	const syncRun = completedHarness.controller.sync();
+	await roundTripStarted.promise;
+	const secondEdit = structuredClone(firstEdit);
+	secondEdit.preferences.maxTime = 50;
+	completedHarness.controller.stage(secondEdit);
+	completedHarness.controller.stage(structuredClone(firstEdit));
+
+	roundTripGate.resolve();
+	await syncRun;
+	for (let tick = 0; tick < 20; tick += 1) {
+		await Promise.resolve();
+	}
+
+	assert.equal(completedPuts, 1);
+	assert.equal(readPendingJournal(completedHarness.storage, user).records.length, 0);
+	assert.equal(completedHarness.statuses.at(-1)?.pending, false);
+	assert.equal(completedHarness.statuses.at(-1)?.syncing, false);
+});
+
+test('sequential in-flight edits rebase onto previous.pending.local on conflict, omit saved edits from conflicts, and keep pending local UI state', async () => {
+	const user = makeUser('rebase-chef', 'shared-home');
+	const base = createInitialState();
+	const recipeId = base.recipes[0]!.id;
+	base.recipes[0] = {
+		...base.recipes[0]!,
+		title: 'Weeknight Tomato Soup',
+		servings: 2
+	};
+
+	let serverState = structuredClone(base);
+	let serverEtag = 'etag-1';
+	const putGate = deferred<void>();
+	const putStarted = deferred<void>();
+
+	const syncHarness = harness({
+		user,
+		initial: base,
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => ({
+				state: structuredClone(serverState),
+				etag: serverEtag,
+				userId: owner.id,
+				householdId: owner.householdId
+			}),
+			put: async (state, etag) => {
+				assert.equal(etag, serverEtag);
+				if (serverEtag === 'etag-1') {
+					putStarted.resolve();
+					await putGate.promise;
+				}
+				serverState = requireValidState(state);
+				serverEtag = serverEtag === 'etag-1' ? 'etag-2' : 'etag-3';
+				return { state: structuredClone(serverState), etag: serverEtag };
+			}
+		})
+	});
+
+	syncHarness.controller.initialize(user, base, 'etag-1');
+
+	// Partner concurrently updates servings on server before sync #1 reads /api/state.
+	serverState = structuredClone(base);
+	serverState.recipes[0]!.servings = 6;
+	serverState.pantry.push({
+		id: 'partner-basil',
+		name: 'fresh basil',
+		quantity: 1,
+		unit: 'bunch',
+		category: 'Produce'
+	});
+
+	// Edit 1: User renames title (disjoint from partner's servings=6 edit, so PUT #1 succeeds).
+	const edit1 = structuredClone(base);
+	edit1.recipes[0]!.title = 'Roasted Tomato Soup';
+	syncHarness.state = edit1;
+	syncHarness.controller.stage(edit1);
+
+	const firstSync = syncHarness.controller.sync();
+	await putStarted.promise;
+
+	// Edit 2 (in flight during PUT #1): User refines title again AND adjusts servings to 4.
+	const edit2 = structuredClone(edit1);
+	edit2.recipes[0]!.title = 'Creamy Roasted Tomato Soup';
+	edit2.recipes[0]!.servings = 4;
+	syncHarness.state = edit2;
+	syncHarness.controller.stage(edit2);
+
+	const setStatesCountBeforeFinish = syncHarness.setStates.length;
+	putGate.resolve();
+	await firstSync;
+
+	const conflictStatus = syncHarness.statuses.at(-1)!;
+	// Only servings conflicts; the saved/refined title edit must NOT appear in conflicts!
+	assert.deepEqual(conflictStatus.conflicts, [
+		{
+			path: `kitchen.recipes[${recipeId}].servings`,
+			local: 4,
+			remote: 6
+		}
+	]);
+	// setContextState must be skipped when merged.conflicts.length > 0 so UI keeps pending local edits.
+	assert.equal(syncHarness.setStates.length, setStatesCountBeforeFinish);
+	assert.equal(syncHarness.state.recipes[0]?.title, 'Creamy Roasted Tomato Soup');
+	assert.equal(syncHarness.state.recipes[0]?.servings, 4);
+	assert.equal(
+		syncHarness.state.pantry.some((item) => item.id === 'partner-basil'),
+		false
+	);
+
+	// Resolving with 'remote' adopts household servings=6 while keeping user's non-conflicting title refinement!
+	await syncHarness.controller.sync('remote');
+	assert.deepEqual(syncHarness.statuses.at(-1)?.conflicts, []);
+	assert.equal(serverState.recipes[0]?.title, 'Creamy Roasted Tomato Soup');
+	assert.equal(serverState.recipes[0]?.servings, 6);
+	assert.equal(
+		serverState.pantry.some((item) => item.id === 'partner-basil'),
+		true
+	);
+});
+
+function createReloadRng(seed: number): () => number {
+	let state = seed >>> 0;
+	return () => {
+		state = (state + 0x6d2b79f5) >>> 0;
+		let t = Math.imul(state ^ (state >>> 15), 1 | state);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
+function pickFrom<T>(items: readonly T[], rng: () => number): T {
+	return items[Math.floor(rng() * items.length)];
+}
+
+const RELOAD_DATES = ['2026-11-10', '2026-11-11', '2026-11-12', '2026-11-13'];
+const RELOAD_SLOTS = ['Breakfast', 'Lunch', 'Dinner'] as const;
+const RELOAD_UNITS = ['cup', 'piece', 'tbsp', 'lb'] as const;
+const RELOAD_MEAL_IDS = ['rm-0', 'rm-1', 'rm-2', 'rm-3', 'rm-4'];
+const RELOAD_SHOP_IDS = ['rs-0', 'rs-1', 'rs-2', 'rs-3', 'rs-4'];
+
+function mutateReloadMealsAndShopping(
+	current: AppState,
+	baseline: AppState,
+	rng: () => number
+): AppState {
+	const next = structuredClone(current);
+	const steps = 1 + Math.floor(rng() * 2);
+	for (let i = 0; i < steps; i += 1) {
+		const op = Math.floor(rng() * 8);
+		if (op <= 1 && next.recipes.length) {
+			const id = pickFrom(RELOAD_MEAL_IDS, rng);
+			const recipe = pickFrom(next.recipes, rng);
+			const meal: Meal = {
+				id,
+				date: pickFrom(RELOAD_DATES, rng),
+				slot: pickFrom(RELOAD_SLOTS, rng),
+				recipeId: recipe.id,
+				servings: 1 + Math.floor(rng() * 5)
+			};
+			const idx = next.meals.findIndex((entry) => entry.id === id);
+			if (idx === -1) next.meals.push(meal);
+			else next.meals[idx] = meal;
+		} else if (op === 2 && next.meals.length) {
+			const target = pickFrom(next.meals, rng);
+			target.servings = (target.servings % 6) + 1;
+			if (rng() < 0.4) {
+				target.completedAt = '2026-11-12T18:30:00.000Z';
+				target.leftoverServings = Math.floor(rng() * 3);
+			}
+		} else if (op === 3 && next.meals.length) {
+			next.meals.splice(Math.floor(rng() * next.meals.length), 1);
+		} else if (op === 4 && next.recipes.length > 2) {
+			const dropped = next.recipes[Math.floor(rng() * next.recipes.length)];
+			next.recipes = next.recipes.filter((recipe) => recipe.id !== dropped.id);
+			next.meals = next.meals.filter((meal) => meal.recipeId !== dropped.id);
+		} else if (op === 5) {
+			const id = pickFrom(RELOAD_SHOP_IDS, rng);
+			const found = next.shopping.find((item) => item.id === id);
+			if (!found) {
+				next.shopping.push({
+					id,
+					name: `Shop ${id}`,
+					quantity: 1 + Math.floor(rng() * 5),
+					unit: pickFrom(RELOAD_UNITS, rng),
+					checked: rng() < 0.4
+				});
+			} else {
+				found.checked = !found.checked;
+				found.quantity = Math.max(1, (found.quantity % 6) + 1);
+			}
+		} else if (op === 6 && next.shopping.length) {
+			next.shopping.splice(Math.floor(rng() * next.shopping.length), 1);
+		} else {
+			// Revert either a meal or shopping item back to baseline.
+			if (rng() < 0.5) {
+				const id = pickFrom(RELOAD_MEAL_IDS, rng);
+				const baseMeal = baseline.meals.find((entry) => entry.id === id);
+				const idx = next.meals.findIndex((entry) => entry.id === id);
+				if (!baseMeal) {
+					if (idx !== -1) next.meals.splice(idx, 1);
+				} else if (next.recipes.some((recipe) => recipe.id === baseMeal.recipeId)) {
+					if (idx === -1) next.meals.push(structuredClone(baseMeal));
+					else next.meals[idx] = structuredClone(baseMeal);
+				}
+			} else {
+				const id = pickFrom(RELOAD_SHOP_IDS, rng);
+				const baseShop = baseline.shopping.find((item) => item.id === id);
+				const idx = next.shopping.findIndex((item) => item.id === id);
+				if (!baseShop) {
+					if (idx !== -1) next.shopping.splice(idx, 1);
+				} else if (idx === -1) {
+					next.shopping.push(structuredClone(baseShop));
+				} else {
+					next.shopping[idx] = structuredClone(baseShop);
+				}
+			}
+		}
+	}
+	return next;
+}
+
+function sameIdSet<T extends { id: string }>(left: T[], right: T[]): boolean {
+	if (left.length !== right.length) return false;
+	const rightById = new Map(right.map((item) => [item.id, item]));
+	return left.every((item) => jsonEqual(item, rightById.get(item.id)));
+}

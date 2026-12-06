@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { applyButlerCommands } from '../src/lib/butler.ts';
 import { createInitialState, createNewUserState, defaultPreferences } from '../src/lib/data.ts';
 import { buildShoppingList } from '../src/lib/domain.ts';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
@@ -9,8 +10,11 @@ import {
 	clearSessionResetToken,
 	createScopedWorkflow,
 	entitledChatGPTAccountId,
+	hasKitchenUndoDelta,
+	hasUnalteredTouchedEntities,
 	isConnectivityLogoutError,
 	matchesWorkflowOwner,
+	mergeKitchenUndo,
 	persistSessionResetToken,
 	prepareGuestKitchenForAuth,
 	readSessionResetToken,
@@ -32,12 +36,15 @@ import {
 	sanitizeKitchenState
 } from '../src/lib/guest-storage.ts';
 import {
+	addPantryItems,
 	hasSampleData,
 	normalizeIngredientName,
 	promoteSampleIngredient,
 	reconcileShoppingList
 } from '../src/lib/kitchen-workflows.ts';
+import { applyRecipeRating } from '../src/lib/recipe-detail.ts';
 import { createDraftBaseline } from '../src/lib/recipe-draft.ts';
+import { validateKitchenState } from '../src/lib/state-schema.ts';
 import type { AppState, Preferences, Recipe, User } from '../src/lib/types.ts';
 
 function deferred<T>() {
@@ -1048,6 +1055,351 @@ test('runLocalAuthenticateWorkflow strips sample records on register, leaves liv
 	assert.deepEqual(
 		loginAdopted?.pantry.map((item) => item.id),
 		['acct-salt']
+	);
+});
+
+test('rating a recipe before connectChatGPT sets chatgptAccountId preserves applyButler Undo after 500ms sync', async () => {
+	const user: User = {
+		id: 'rating-butler-user',
+		householdId: 'rating-butler-home',
+		name: 'Chef',
+		email: 'chef@example.test'
+	};
+	let kitchen = sanitizeKitchenState(createInitialState());
+	const ratedRecipe = kitchen.recipes[0]!;
+
+	// 1. Rate a recipe first (inserts preferences.ratings before chatgptAccountId).
+	kitchen.preferences.ratings = applyRecipeRating(ratedRecipe, kitchen.preferences.ratings, 5);
+	// 2. Connect ChatGPT account afterwards (appends chatgptAccountId and updates provider).
+	kitchen.preferences.chatgptAccountId = 'chatgpt-acct-42';
+	kitchen.preferences.provider = 'chatgpt';
+
+	let serverState = validateKitchenState(sanitizeKitchenState(kitchen))!;
+	let serverEtag = 'v1';
+
+	const syncController = createKitchenSync({
+		storage: memoryStorage(),
+		getUser: () => user,
+		getState: () => sanitizeKitchenState(kitchen),
+		setState: (next) => {
+			kitchen = sanitizeKitchenState(next);
+		},
+		onStatus: () => {},
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => ({
+				state: structuredClone(serverState),
+				etag: serverEtag,
+				userId: owner.id,
+				householdId: owner.householdId
+			}),
+			put: async (state, etag) => {
+				assert.equal(etag, serverEtag);
+				serverState = validateKitchenState(state)!;
+				serverEtag = 'v2';
+				return { state: structuredClone(serverState), etag: serverEtag };
+			}
+		})
+	});
+	syncController.initialize(user, serverState, serverEtag);
+
+	// 3. Apply Basil proposal and capture pre/post snapshots just like +page.svelte applyButler().
+	const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+	const applied = applyButlerCommands(JSON.parse(JSON.stringify(kitchen)), [
+		{
+			type: 'shopping.upsert',
+			item: {
+				id: 'basil-lemons',
+				name: 'meyer lemons',
+				quantity: 4,
+				unit: 'each',
+				checked: false
+			}
+		},
+		{ type: 'preferences.update', preferences: { diet: 'Pescatarian' } }
+	]);
+	kitchen = applied.state;
+	const appliedState = JSON.parse(JSON.stringify(kitchen)) as AppState;
+
+	// 4. Simulate the 500ms auto-sync round-trip through validateAppState + sanitizeKitchenState.
+	syncController.stage(sanitizeKitchenState(kitchen));
+	await syncController.sync();
+
+	// 5. Trigger post-sync Undo within the 10000ms toast window.
+	const reverted = mergeKitchenUndo(appliedState, previousKitchen, kitchen);
+	assert.ok(reverted, 'Expected applyButler Undo to succeed after 500ms sync');
+	assert.equal(
+		reverted.shopping.some((item) => item.id === 'basil-lemons'),
+		false
+	);
+	assert.equal(reverted.preferences.diet, previousKitchen.preferences.diet);
+	assert.equal(reverted.preferences.ratings?.[ratedRecipe.id], 5);
+	assert.equal(reverted.preferences.chatgptAccountId, 'chatgpt-acct-42');
+});
+
+test('disjoint partner shopping or pantry edits during sync preserve post-apply Undo for addIngredients and applyButler, while modifying touched items or recipes blocks Undo', () => {
+	// 1. addIngredients Undo preserves disjoint partner shopping + pantry edits.
+	const initial = sanitizeKitchenState(createNewUserState());
+	initial.pantry = [
+		{ id: 'lot-garlic', name: 'garlic', quantity: 2, unit: 'bulb', category: 'Produce' },
+		{ id: 'lot-flour', name: 'all-purpose flour', quantity: 1, unit: 'lb', category: 'Baking' }
+	];
+	initial.shopping = [
+		{ id: 'shop-flour', name: 'all-purpose flour', quantity: 2, unit: 'lb', checked: false },
+		{ id: 'shop-eggs', name: 'eggs', quantity: 12, unit: 'each', checked: false }
+	];
+
+	const previousPantryState = structuredClone(initial);
+	const afterAdd = addPantryItems(structuredClone(initial), [
+		{ id: 'quick-flour', name: 'all-purpose flour', quantity: 2, unit: 'lb', checked: true },
+		{ id: 'quick-milk', name: 'milk', quantity: 1, unit: 'quart', checked: true }
+	]);
+	const appliedPantryState: AppState = {
+		...structuredClone(initial),
+		pantry: afterAdd.pantry,
+		shopping: afterAdd.shopping
+	};
+
+	// Partner updates untouched garlic lot and adds olive oil to shopping during sync.
+	const syncedKitchen = structuredClone(appliedPantryState);
+	syncedKitchen.pantry.find((item) => item.id === 'lot-garlic')!.quantity = 5;
+	syncedKitchen.shopping.push({
+		id: 'partner-oil',
+		name: 'olive oil',
+		quantity: 1,
+		unit: 'bottle',
+		checked: false
+	});
+
+	assert.equal(
+		hasUnalteredTouchedEntities(previousPantryState, appliedPantryState, syncedKitchen),
+		true
+	);
+	const undoneAdd = mergeKitchenUndo(appliedPantryState, previousPantryState, syncedKitchen);
+	assert.ok(undoneAdd, 'Expected addIngredients Undo to preserve disjoint partner edits');
+	assert.equal(undoneAdd.pantry.find((item) => item.id === 'lot-flour')?.quantity, 1);
+	assert.equal(
+		undoneAdd.pantry.some((item) => item.name === 'milk'),
+		false
+	);
+	assert.equal(undoneAdd.shopping.find((item) => item.id === 'shop-flour')?.checked, false);
+	// Disjoint partner edits remain intact!
+	assert.equal(undoneAdd.pantry.find((item) => item.id === 'lot-garlic')?.quantity, 5);
+	assert.equal(
+		undoneAdd.shopping.some((item) => item.id === 'partner-oil'),
+		true
+	);
+
+	// Modifying the same touched pantry lot after addIngredients blocks Undo.
+	const modifiedTouchedLot = structuredClone(syncedKitchen);
+	modifiedTouchedLot.pantry.find((item) => item.id === 'lot-flour')!.expires = '2026-12-31';
+	assert.equal(
+		hasUnalteredTouchedEntities(previousPantryState, appliedPantryState, modifiedTouchedLot),
+		false
+	);
+	assert.equal(mergeKitchenUndo(appliedPantryState, previousPantryState, modifiedTouchedLot), null);
+
+	// 2. applyButler Undo preserves disjoint partner shopping + pantry edits, and blocks when touched recipe is edited or planned.
+	const baseKitchen = sanitizeKitchenState(createInitialState());
+	const targetRecipe = baseKitchen.recipes[0]!;
+	const previousButlerKitchen = structuredClone(baseKitchen);
+	const appliedButlerKitchen = applyButlerCommands(structuredClone(baseKitchen), [
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...targetRecipe,
+				id: 'basil-herb-pasta',
+				title: 'Basil Herb Pasta',
+				servings: 2,
+				saved: true
+			}
+		},
+		{
+			type: 'pantry.upsert',
+			item: {
+				id: 'basil-parmesan',
+				name: 'parmesan',
+				quantity: 8,
+				unit: 'oz',
+				category: 'Dairy'
+			}
+		}
+	]).state;
+
+	const syncedButlerKitchen = structuredClone(appliedButlerKitchen);
+	syncedButlerKitchen.pantry.push({
+		id: 'partner-carrots',
+		name: 'carrots',
+		quantity: 6,
+		unit: 'each',
+		category: 'Produce'
+	});
+	syncedButlerKitchen.shopping.push({
+		id: 'partner-butter',
+		name: 'butter',
+		quantity: 2,
+		unit: 'stick',
+		checked: false
+	});
+
+	const undoneButler = mergeKitchenUndo(
+		appliedButlerKitchen,
+		previousButlerKitchen,
+		syncedButlerKitchen
+	);
+	assert.ok(undoneButler, 'Expected applyButler Undo to preserve disjoint partner edits');
+	assert.equal(
+		undoneButler.recipes.some((recipe) => recipe.id === 'basil-herb-pasta'),
+		false
+	);
+	assert.equal(
+		undoneButler.pantry.some((item) => item.id === 'basil-parmesan'),
+		false
+	);
+	assert.equal(
+		undoneButler.pantry.some((item) => item.id === 'partner-carrots'),
+		true
+	);
+	assert.equal(
+		undoneButler.shopping.some((item) => item.id === 'partner-butter'),
+		true
+	);
+
+	// Modifying a different field on the same Basil-touched recipe blocks Undo.
+	const editedSameRecipe = structuredClone(syncedButlerKitchen);
+	editedSameRecipe.recipes.find((recipe) => recipe.id === 'basil-herb-pasta')!.servings = 6;
+	assert.equal(
+		mergeKitchenUndo(appliedButlerKitchen, previousButlerKitchen, editedSameRecipe),
+		null
+	);
+
+	// Planning a meal referencing a Basil-created recipe blocks Undo (prevents orphaned meal).
+	const mealReferencingBasilRecipe = structuredClone(syncedButlerKitchen);
+	mealReferencingBasilRecipe.meals.push({
+		id: 'meal-using-basil-recipe',
+		date: '2026-12-03',
+		slot: 'Dinner',
+		recipeId: 'basil-herb-pasta',
+		servings: 2
+	});
+	assert.equal(
+		mergeKitchenUndo(appliedButlerKitchen, previousButlerKitchen, mealReferencingBasilRecipe),
+		null
+	);
+});
+
+test('inline draft saves committed by navigation stay outside the Basil Undo delta across navigation-only and combined mutation/navigation actions', async () => {
+	const user: User = {
+		id: 'user-inline-undo',
+		householdId: 'home-inline-undo',
+		name: 'Chef Inline',
+		email: 'inline@example.test'
+	};
+	let kitchen = sanitizeKitchenState(createNewUserState());
+	kitchen.pantry = [
+		{ id: 'lot-oil', name: 'olive oil', quantity: 1, unit: 'bottle', category: 'Pantry' }
+	];
+	kitchen.shopping = [
+		{ id: 'shop-milk', name: 'milk', quantity: 1, unit: 'gallon', checked: false }
+	];
+
+	// 1. Navigation alone with an inline pantry or shopping draft save has zero command Undo delta.
+	const navPrevious = structuredClone(kitchen);
+	const navResult = applyButlerCommands(structuredClone(navPrevious), [
+		{ type: 'navigate', page: 'planner' }
+	]);
+	const navCommandApplied = structuredClone(navResult.state);
+	assert.equal(hasKitchenUndoDelta(navPrevious, navCommandApplied), false);
+
+	// 2. Combined mutation + navigation with an inline draft save + 500ms sync preserves inline draft on Undo.
+	let serverState = structuredClone(kitchen);
+	let serverEtag = 'v1';
+	const syncController = createKitchenSync({
+		storage: memoryStorage(),
+		getUser: () => user,
+		getState: () => sanitizeKitchenState(kitchen),
+		setState: (next) => {
+			kitchen = sanitizeKitchenState(next);
+		},
+		onStatus: () => {},
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => ({
+				state: structuredClone(serverState),
+				etag: serverEtag,
+				userId: owner.id,
+				householdId: owner.householdId
+			}),
+			put: async (state, etag) => {
+				assert.equal(etag, serverEtag);
+				serverState = validateKitchenState(state)!;
+				serverEtag = `v${Number(serverEtag.slice(1)) + 1}`;
+				return { state: structuredClone(serverState), etag: serverEtag };
+			}
+		})
+	});
+	syncController.initialize(user, serverState, serverEtag);
+
+	const previousKitchen = structuredClone(kitchen);
+	const result = applyButlerCommands(structuredClone(previousKitchen), [
+		{
+			type: 'pantry.upsert',
+			item: { id: 'basil-tahini', name: 'tahini', quantity: 2, unit: 'jar', category: 'Pantry' }
+		},
+		{
+			type: 'shopping.upsert',
+			item: { id: 'basil-lemons', name: 'lemons', quantity: 4, unit: 'each', checked: false }
+		},
+		{ type: 'navigate', page: 'planner' }
+	]);
+	const commandAppliedState = structuredClone(result.state);
+	assert.equal(hasKitchenUndoDelta(previousKitchen, commandAppliedState), true);
+
+	// Simulate navigate() committing active pantry + shopping drafts after command application.
+	kitchen = structuredClone(result.state);
+	kitchen.pantry = kitchen.pantry.map((item) =>
+		item.id === 'lot-oil' ? { ...item, name: 'extra virgin olive oil', quantity: 3 } : item
+	);
+	kitchen.shopping = kitchen.shopping.map((item) =>
+		item.id === 'shop-milk' ? { ...item, name: 'oat milk', quantity: 2, unit: 'carton' } : item
+	);
+
+	// Sync the combined state (Basil mutations + committed inline drafts) to the server.
+	syncController.stage(sanitizeKitchenState(kitchen));
+	await syncController.sync();
+	assert.equal(serverState.pantry.find((item) => item.id === 'lot-oil')?.quantity, 3);
+	assert.equal(serverState.pantry.find((item) => item.id === 'basil-tahini')?.quantity, 2);
+
+	// Trigger post-sync Undo: Basil's additions revert while both inline draft saves remain intact.
+	const reverted = mergeKitchenUndo(commandAppliedState, previousKitchen, kitchen);
+	assert.ok(reverted, 'Expected Undo to succeed without reversing inline draft commits');
+	assert.equal(
+		reverted.pantry.some((item) => item.id === 'basil-tahini'),
+		false
+	);
+	assert.equal(
+		reverted.shopping.some((item) => item.id === 'basil-lemons'),
+		false
+	);
+	assert.deepEqual(
+		reverted.pantry.find((item) => item.id === 'lot-oil'),
+		{
+			id: 'lot-oil',
+			name: 'extra virgin olive oil',
+			quantity: 3,
+			unit: 'bottle',
+			category: 'Pantry'
+		}
+	);
+	assert.deepEqual(
+		reverted.shopping.find((item) => item.id === 'shop-milk'),
+		{
+			id: 'shop-milk',
+			name: 'oat milk',
+			quantity: 2,
+			unit: 'carton',
+			checked: false
+		}
 	);
 });
 

@@ -2799,9 +2799,10 @@ export function createKitchenSync(options: {
 				? captureJournalWriterRefs(remaining.records)
 				: null;
 			if (remaining.records.length) {
-				context.viewState = clone(merged.state);
 				context.error = afterSaveError || remaining.error;
-				setContextState(context, merged.state);
+				if (!merged.conflicts.length) {
+					setContextState(context, merged.state);
+				}
 				const hasNewerRecords = remaining.records.some(
 					(record) =>
 						!captured.some(
@@ -2914,6 +2915,65 @@ export function createKitchenSync(options: {
 						: null;
 				}
 				context.syncing = false;
+				const latestBaseline = !putSent || saved ? refreshBaseline(context) : null;
+				if (latestBaseline) {
+					const current = loadJournal(context);
+					const baselineState = latestBaseline.state;
+					const noopRecords = current.records.filter(
+						(record) =>
+							equal(record.pending.base, baselineState) &&
+							equal(record.pending.local, baselineState)
+					);
+					if (noopRecords.length) {
+						const noopSet = new Set(noopRecords);
+						const toRetire = current.records.filter(
+							(record) => noopSet.has(record) || isRecordFoldedInto(record, noopRecords)
+						);
+						const noopRetireError = retireJournalRecords(
+							context,
+							toRetire,
+							'The reverted offline changes could not be removed from this device.'
+						);
+						recordLineageForRecords(context.identity, toRetire, 0);
+						const after = loadJournal(context);
+						if (noopRetireError) context.storageAlert = noopRetireError;
+						if (after.records.length) {
+							const afterFirst = firstActivePending(after.records) ?? after.records[0].pending;
+							const seed = context.reviewedState || latestBaseline.state || afterFirst.base;
+							const mergedAfterNoop = updateAggregate(context, after, seed);
+							if (!mergedAfterNoop.conflicts.length) {
+								context.reviewedEtag = null;
+								context.reviewedState = null;
+								context.reviewedWriters = null;
+							} else if (context.reviewedWriters !== null) {
+								context.reviewedWriters = captureJournalWriterRefs(after.records);
+							}
+							if (noopRetireError) context.error = noopRetireError;
+						} else {
+							context.pending = null;
+							context.pendingDurable = false;
+							context.blockedByStorage = !!after.error;
+							context.conflicts = [];
+							context.reviewedEtag = null;
+							context.reviewedState = null;
+							context.reviewedWriters = null;
+							shouldContinue = false;
+							context.error =
+								noopRetireError ||
+								after.error ||
+								context.storageAlert ||
+								(!context.confirmed ? context.loadError : '');
+						}
+						if (
+							!noopRetireError &&
+							!(shouldContinue && context.pending && !context.conflicts.length)
+						) {
+							refreshVerifiedStorageSnapshot(context);
+						} else {
+							context.verifiedStorageSnapshot = null;
+						}
+					}
+				}
 				emitStatus(context);
 				if (queued) {
 					const nextDepth =
@@ -3082,10 +3142,12 @@ export function createKitchenSync(options: {
 			active.storageAlert = '';
 			active.validationError = false;
 			active.error = active.confirmed ? '' : active.loadError;
+			active.verifiedStorageSnapshot = null;
 			const baseline = refreshBaseline(active);
 			if (baseline) {
 				setContextState(active, baseline.state);
 			}
+			refreshVerifiedStorageSnapshot(active);
 			emitStatus(active);
 		}
 	}

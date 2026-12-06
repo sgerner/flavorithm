@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { applyButlerCommands } from '../src/lib/butler.ts';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
 import { buildShoppingList } from '../src/lib/domain.ts';
+import { sanitizeKitchenState } from '../src/lib/guest-storage.ts';
 import {
 	completeMeal,
 	completeRecipe,
@@ -12,6 +14,7 @@ import {
 	upsertMeal
 } from '../src/lib/kitchen-workflows.ts';
 import {
+	canonicalEqual,
 	captureJournalWriterRefs,
 	clearPendingJournalRecords,
 	composePendingKitchenJournal,
@@ -4059,4 +4062,112 @@ test('mergeKitchenStates retains checked range:* purchases and recalculates shor
 	);
 	assert.equal(checkedRow?.quantity, 1);
 	assert.equal(shortageRow?.quantity, 2);
+});
+
+test('canonicalEqual, sameJournalVersion, and mergeKitchenStates ignore object key order', () => {
+	assert.equal(
+		canonicalEqual(
+			{ a: 1, nested: { x: true, y: [1, { b: 2, c: 3 }] }, omitted: undefined },
+			{ nested: { y: [1, { c: 3, b: 2 }], x: true }, a: 1 }
+		),
+		true
+	);
+	assert.equal(canonicalEqual([undefined, 2], [null, 2]), true);
+	assert.equal(canonicalEqual(Number.NaN, Number.NaN), true);
+	assert.equal(canonicalEqual({ a: 1, b: 2 }, { a: 1, b: 3 }), false);
+	assert.equal(canonicalEqual({ a: 1 }, { a: 1, b: null }), false);
+
+	const base = createNewUserState();
+	base.preferences = {
+		...base.preferences,
+		ratings: { 'recipe-1': 5 },
+		chatgptAccountId: 'acct-1',
+		usePersonalAI: true
+	};
+	const reordered = createNewUserState();
+	reordered.preferences = {
+		...reordered.preferences,
+		chatgptAccountId: 'acct-1',
+		usePersonalAI: true,
+		ratings: { 'recipe-1': 5 }
+	};
+	assert.notEqual(JSON.stringify(base.preferences), JSON.stringify(reordered.preferences));
+	assert.equal(canonicalEqual(base, reordered), true);
+
+	const merged = mergeKitchenStates(base, reordered, base);
+	assert.deepEqual(merged.conflicts, []);
+
+	// Legacy journal entries without writeId also match across key-order permutations.
+	const values = new Map<string, string>();
+	const storage = {
+		getItem: (k: string) => values.get(k) ?? null,
+		setItem: (k: string, v: string) => {
+			values.set(k, v);
+		},
+		removeItem: (k: string) => {
+			values.delete(k);
+		}
+	};
+	const user = { id: 'u1', householdId: 'h1', name: 'U', email: 'u@example.test' };
+	writePending(storage, {
+		userId: user.id,
+		householdId: user.householdId,
+		base: reordered,
+		local: reordered,
+		etag: 'v1',
+		createdAt: 10,
+		updatedAt: 20
+	});
+	const loaded = readPendingJournal(storage, user);
+	assert.equal(loaded.records.length, 1);
+	clearPendingJournalRecords(storage, user, [
+		{
+			...loaded.records[0],
+			pending: {
+				...loaded.records[0].pending,
+				base,
+				local: base
+			},
+			keys: loaded.records[0].keys.map((entry) => ({
+				...entry,
+				pending: { ...entry.pending, base, local: base }
+			}))
+		}
+	]);
+	assert.equal(readPendingJournal(storage, user).records.length, 0);
+});
+
+test('validateKitchenState and sanitizeKitchenState preserve ratings-before-chatgptAccountId key order', () => {
+	const state = createNewUserState();
+	state.preferences.ratings = { 'recipe-1': 4 };
+	state.preferences.chatgptAccountId = 'acct-personal';
+	state.preferences.usePersonalAI = true;
+
+	const butlerApplied = applyButlerCommands(structuredClone(state), [
+		{ type: 'preferences.update', preferences: { maxTime: 25 } }
+	]).state;
+	const validated = validateKitchenState(butlerApplied);
+	assert.ok(validated);
+	const sanitized = sanitizeKitchenState(validated);
+
+	const tailKeys = (prefs: Record<string, unknown>) =>
+		Object.keys(prefs).filter((k) => ['ratings', 'chatgptAccountId', 'usePersonalAI'].includes(k));
+	assert.deepEqual(tailKeys(state.preferences), ['ratings', 'chatgptAccountId', 'usePersonalAI']);
+	assert.deepEqual(tailKeys(butlerApplied.preferences), [
+		'ratings',
+		'chatgptAccountId',
+		'usePersonalAI'
+	]);
+	assert.deepEqual(tailKeys(validated.preferences), [
+		'ratings',
+		'chatgptAccountId',
+		'usePersonalAI'
+	]);
+	assert.deepEqual(tailKeys(sanitized.preferences), [
+		'ratings',
+		'chatgptAccountId',
+		'usePersonalAI'
+	]);
+	assert.equal(JSON.stringify(butlerApplied), JSON.stringify(validated));
+	assert.equal(JSON.stringify(butlerApplied), JSON.stringify(sanitized));
 });

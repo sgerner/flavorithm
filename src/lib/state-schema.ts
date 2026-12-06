@@ -963,6 +963,12 @@ function cloneNormalizedState(state: AppState): AppState {
 				: {}),
 			...(state.preferences.ratings !== undefined
 				? { ratings: { ...state.preferences.ratings } }
+				: {}),
+			...(state.preferences.chatgptAccountId !== undefined
+				? { chatgptAccountId: state.preferences.chatgptAccountId }
+				: {}),
+			...(state.preferences.usePersonalAI !== undefined
+				? { usePersonalAI: state.preferences.usePersonalAI }
 				: {})
 		}
 	};

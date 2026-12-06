@@ -335,7 +335,10 @@
 		consumeHostAIDefaultNotice,
 		createScopedWorkflow,
 		entitledChatGPTAccountId,
+		hasKitchenUndoDelta,
 		isConnectivityLogoutError,
+		mergeKitchenUndo,
+		reconcileChatGPTPreferences,
 		resolveChatGPTAccount,
 		resolveInitialResetToken,
 		runConcurrentModelCatalog,
@@ -3401,8 +3404,7 @@
 			);
 			return;
 		}
-		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
-		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
+		const previousPantryState = JSON.parse(JSON.stringify(kitchen)) as AppState;
 		const additions: AppState['shopping'] = accepted.map((item) => ({
 			id: crypto.randomUUID(),
 			name: item.name,
@@ -3415,8 +3417,7 @@
 		kitchen.pantry = updated.pantry;
 		kitchen.shopping = updated.shopping;
 		pruneEditingShoppingState();
-		const appliedPantry = JSON.stringify(kitchen.pantry);
-		const appliedShopping = JSON.stringify(kitchen.shopping);
+		const appliedPantryState = JSON.parse(JSON.stringify(kitchen)) as AppState;
 		pantryInput = '';
 		stagedScanFile = null;
 		scanReviewOwner = '';
@@ -3431,12 +3432,10 @@
 		notify(
 			`${acceptedCount} ingredient${acceptedCount === 1 ? '' : 's'} added to your pantry${suffix}.`,
 			() => {
-				if (
-					JSON.stringify(kitchen.pantry) === appliedPantry &&
-					JSON.stringify(kitchen.shopping) === appliedShopping
-				) {
-					kitchen.pantry = previousPantry;
-					kitchen.shopping = previousShopping;
+				const reverted = mergeKitchenUndo(appliedPantryState, previousPantryState, kitchen);
+				if (reverted) {
+					kitchen.pantry = reverted.pantry;
+					kitchen.shopping = reverted.shopping;
 					if (!pantryInput.trim()) pantryInput = boundedInput;
 					pruneEditingShoppingState();
 				} else notify('Your pantry changed again. Review the current quantities before editing.');
@@ -4821,8 +4820,12 @@
 			);
 		}
 		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
-		const result = applyButlerCommands(JSON.parse(JSON.stringify(kitchen)), commands);
+		const result = applyButlerCommands(JSON.parse(JSON.stringify(previousKitchen)), commands);
+		const commandAppliedState = JSON.parse(JSON.stringify(result.state)) as AppState;
 		replaceKitchen(result.state);
+		if (pantryDraft && !kitchen.pantry.some((item) => item.id === pantryDraft?.id)) {
+			pantryDraft = null;
+		}
 		for (const effect of result.effects) {
 			if (effect.type === 'navigate') navigate(effect.page);
 			else if (effect.type === 'recipe.open') {
@@ -4879,11 +4882,17 @@
 			}
 		}
 		const appliedSnapshot = JSON.stringify(kitchen);
-		notify('Basil’s changes applied.', () => {
-			if (JSON.stringify(kitchen) === appliedSnapshot) {
-				replaceKitchen(previousKitchen);
-			} else notify('Your kitchen changed again. Review the current values before editing.');
-		});
+		if (hasKitchenUndoDelta(previousKitchen, commandAppliedState)) {
+			notify('Basil’s changes applied.', () => {
+				const reverted = mergeKitchenUndo(commandAppliedState, previousKitchen, kitchen);
+				if (reverted) {
+					replaceKitchen(reverted);
+					if (pantryDraft && !kitchen.pantry.some((item) => item.id === pantryDraft?.id)) {
+						pantryDraft = null;
+					}
+				} else notify('Your kitchen changed again. Review the current values before editing.');
+			});
+		}
 		return appliedSnapshot;
 	}
 	function openButlerControl(target: string) {

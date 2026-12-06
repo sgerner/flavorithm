@@ -704,9 +704,9 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 		provider,
 		model,
 		...(reasoning !== undefined ? { reasoning } : {}),
+		...(ratings !== undefined ? { ratings } : {}),
 		...(chatgptAccountId !== undefined ? { chatgptAccountId } : {}),
-		...(usePersonalAI !== undefined ? { usePersonalAI } : {}),
-		...(ratings !== undefined ? { ratings } : {})
+		...(usePersonalAI !== undefined ? { usePersonalAI } : {})
 	};
 }
 
