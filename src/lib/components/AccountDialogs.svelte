@@ -36,7 +36,8 @@
 		onCliEmailInput = () => {},
 		onCopyCliRecoverCommand = () => {},
 		onBackToLogin = () => {},
-		onToggleAuthMode
+		onToggleAuthMode,
+		onClearError = () => {}
 	}: {
 		modal: string;
 		managedAuth: boolean;
@@ -71,6 +72,7 @@
 		onCopyCliRecoverCommand?: () => void;
 		onBackToLogin?: () => void;
 		onToggleAuthMode: () => void;
+		onClearError?: () => void;
 	} = $props();
 </script>
 
@@ -107,7 +109,7 @@
 			</div>
 		</div>
 	{/if}
-	<form novalidate bind:this={formEl} onsubmit={onAuthenticate}>
+	<form novalidate bind:this={formEl} onsubmit={onAuthenticate} oninput={onClearError}>
 		{#if authMode === 'register'}
 			<FormField
 				id="auth-name"
@@ -197,7 +199,7 @@
 		This permanently deletes your account, preferences, and sessions. Your shared kitchen remains
 		for other members; a household with no members is deleted. This cannot be undone.
 	</p>
-	<form novalidate bind:this={formEl} onsubmit={onDeleteAccount}>
+	<form novalidate bind:this={formEl} onsubmit={onDeleteAccount} oninput={onClearError}>
 		<FormField
 			id="delete-password"
 			label="Confirm with your password"
@@ -234,7 +236,7 @@
 				? 'Choose a new password to open your kitchen again.'
 				: 'We’ll email a link to reset your password.'}
 		</p>
-		<form novalidate bind:this={formEl} onsubmit={onRecover}>
+		<form novalidate bind:this={formEl} onsubmit={onRecover} oninput={onClearError}>
 			{#if modal === 'reset'}
 				<FormField
 					id="reset-password"

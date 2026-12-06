@@ -24,6 +24,8 @@ import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import {
+	MAX_THINKING_BUDGET_TOKENS,
+	classifyAuthServerError,
 	describeBy,
 	fieldAria,
 	fieldIds,
@@ -37,7 +39,8 @@ import {
 	validatePlannedServings,
 	validateRecipeDraftFields,
 	validateRecipeLink,
-	validateRegistrationName
+	validateRegistrationName,
+	validateThinkingBudget
 } from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
@@ -128,13 +131,17 @@ test('fieldIds and fieldAria generate deterministic IDs and preserve helper IDs 
 	});
 });
 
-test('meal, leftover, pantry, invite, and auth validators enforce exact bounds', () => {
+test('meal, leftover, pantry, invite, thinking budget, and auth validators enforce exact bounds', () => {
 	assert.equal(validateMealDate('2026-11-22'), '');
+	assert.equal(validateMealDate('2024-02-29'), '');
 	assert.equal(validateMealDate('2026-11-28', '2026-11-28'), '');
 	assert.equal(validateMealDate('2026-12-01', '2026-11-28'), '');
 	assert.match(validateMealDate('2026-11-10', '2026-11-28'), /today or a later date/i);
 	assert.match(validateMealDate(''), /Choose a date/);
 	assert.match(validateMealDate('not-a-date'), /Choose a date/);
+	assert.match(validateMealDate('2026-02-29'), /valid calendar date/);
+	assert.match(validateMealDate('2026-04-31'), /valid calendar date/);
+	assert.match(validateMealDate('2026-11-31'), /valid calendar date/);
 
 	assert.equal(validatePlannedServings(1), '');
 	assert.equal(validatePlannedServings(24), '');
@@ -152,22 +159,121 @@ test('meal, leftover, pantry, invite, and auth validators enforce exact bounds',
 
 	assert.equal(validateRecipeLink(''), '');
 	assert.equal(validateRecipeLink('https://example.com/recipe'), '');
-	assert.equal(validateRecipeLink('http://example.com/recipe'), '');
+	assert.equal(validateRecipeLink('https://example.com:443/recipe'), '');
+	assert.equal(validateRecipeLink('https://93.184.216.34/recipe'), '');
+	assert.equal(validateRecipeLink('https://[2606:4700:4700::1111]/recipe'), '');
 	assert.equal(
 		validateRecipeLink('Crispy Smashed Potatoes https://recipes.example.com/smashed-potatoes'),
 		''
 	);
 	assert.equal(validateRecipeLink('[Lemon Pasta](https://recipes.example.com/lemon-pasta)'), '');
-	assert.match(validateRecipeLink('ftp://invalid.example/recipe'), /http:\/\/ or https:\/\//);
-	assert.match(validateRecipeLink('javascript:alert(1)'), /http:\/\/ or https:\/\//);
-	assert.match(validateRecipeLink('not-a-link'), /http:\/\/ or https:\/\//);
+	assert.match(validateRecipeLink('http://example.com/recipe'), /HTTPS/i);
+	assert.match(
+		validateRecipeLink('Crispy Smashed Potatoes http://recipes.example.com/smashed-potatoes'),
+		/HTTPS/i
+	);
+	assert.match(validateRecipeLink('ftp://example.com/recipe'), /https:\/\//);
+	assert.match(validateRecipeLink('ftp://invalid.example/recipe'), /https:\/\//);
+	assert.match(validateRecipeLink('javascript:alert(1)'), /https:\/\//);
+	assert.match(validateRecipeLink('not-a-link'), /https:\/\//);
 	assert.match(
 		validateRecipeLink('https://example.com/one https://example.com/two'),
-		/single http:\/\/ or https:\/\/ recipe link/i
+		/single public https:\/\/ recipe link/i
 	);
+	assert.match(
+		validateRecipeLink('https://user:pass@example.com/recipe'),
+		/without embedded credentials/
+	);
+	assert.match(validateRecipeLink('https://example.com:8443/recipe'), /standard HTTPS port/);
+	assert.match(validateRecipeLink('https://example.com./recipe'), /public https:\/\//);
+	assert.match(validateRecipeLink('https://localhost/recipe'), /public https:\/\//);
+	assert.match(validateRecipeLink('https://sub.localhost/recipe'), /public https:\/\//);
+	assert.match(validateRecipeLink('https://kitchen.local/recipe'), /public https:\/\//);
+	for (const privateHost of [
+		'127.0.0.1',
+		'10.0.0.1',
+		'172.16.0.1',
+		'192.168.1.1',
+		'100.64.0.1',
+		'169.254.169.254',
+		'192.0.2.1',
+		'[::1]',
+		'[fe80::1]',
+		'[fc00::1]',
+		'[2001:db8::1]',
+		'[::ffff:127.0.0.1]'
+	]) {
+		assert.match(
+			validateRecipeLink(`https://${privateHost}/recipe`),
+			/public https:\/\//,
+			`expected non-public host ${privateHost} to fail inline`
+		);
+	}
 	assert.match(
 		validateRecipeLink(`https://example.com/${'a'.repeat(2_040)}`),
 		/under 2,048 characters/
+	);
+
+	assert.equal(validateThinkingBudget('abc', { budgetMin: 1024 }, { enabled: false }), '');
+	assert.equal(validateThinkingBudget('', { budgetMin: 1024 }, { enabled: true }), '');
+	assert.equal(validateThinkingBudget(null, { budgetMin: 1024 }, { enabled: true }), '');
+	assert.equal(
+		validateThinkingBudget('2048', { budgetMin: 1024, budgetMax: 16384 }, { enabled: true }),
+		''
+	);
+	assert.equal(
+		validateThinkingBudget(MAX_THINKING_BUDGET_TOKENS, { budgetMin: 1024 }, { enabled: true }),
+		''
+	);
+	assert.match(
+		validateThinkingBudget('', { budgetMin: 1024 }, { enabled: true, badInput: true }),
+		/whole number/
+	);
+	assert.match(
+		validateThinkingBudget('1024.5', { budgetMin: 1024 }, { enabled: true }),
+		/whole number/
+	);
+	assert.match(
+		validateThinkingBudget('abc', { budgetMin: 1024 }, { enabled: true }),
+		/whole number/
+	);
+	assert.match(
+		validateThinkingBudget(512, { budgetMin: 1024, budgetMax: 16384 }, { enabled: true }),
+		/1,024 to 16,384/
+	);
+	assert.match(
+		validateThinkingBudget(20000, { budgetMin: 1024, budgetMax: 16384 }, { enabled: true }),
+		/1,024 to 16,384/
+	);
+	assert.match(
+		validateThinkingBudget(MAX_THINKING_BUDGET_TOKENS + 1, { budgetMin: 1024 }, { enabled: true }),
+		/1,024 to 32,768/
+	);
+
+	assert.deepEqual(classifyAuthServerError('login', 'Invalid email or password.', 401), {
+		name: false,
+		email: true,
+		password: true
+	});
+	assert.deepEqual(
+		classifyAuthServerError(
+			'register',
+			'Too many authentication attempts. Try again shortly.',
+			429
+		),
+		{ name: false, email: false, password: false }
+	);
+	assert.deepEqual(
+		classifyAuthServerError('register', 'An account with this email already exists.', 409),
+		{ name: false, email: true, password: false }
+	);
+	assert.deepEqual(
+		classifyAuthServerError('register', 'Password must be between 10 and 128 characters.', 400),
+		{ name: false, email: false, password: true }
+	);
+	assert.deepEqual(
+		classifyAuthServerError('register', 'Enter a name between 2 and 80 characters.', 400),
+		{ name: true, email: false, password: false }
 	);
 
 	assert.equal(validateRegistrationName('Ada Lovelace'), '');
@@ -799,9 +905,34 @@ test('rendered components resolve every aria-describedby and label[for] without 
 	assert.equal(importUrlInput?.attrs.autocorrect, 'off');
 	assert.equal(importUrlInput?.attrs.spellcheck, 'false');
 	assert.equal(importUrlInput?.attrs['aria-invalid'], 'true');
+	assert.equal(getTagById(importCaptureTags, 'import-link-help'), undefined);
 	assert.equal(
 		importUrlInput?.attrs['aria-describedby'],
-		'import-source-help import-link-help import-recipe-url-error'
+		'import-source-help import-recipe-url-error'
+	);
+
+	// Valid public HTTPS link that failed server readability shows #import-link-help fallback hint
+	importCompiled.sandbox.__onImportInit = (api: { markCaptureInvalid: () => void }) =>
+		api.markCaptureInvalid();
+	const importReadableErrorHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				url: 'https://example.com/recipe'
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const importReadableErrorTags = assertValidRenderedAccessibility(
+		importReadableErrorHtml,
+		'RecipeImport capture server readability error'
+	);
+	assert.ok(getTagById(importReadableErrorTags, 'import-link-help'));
+	assert.equal(
+		getTagById(importReadableErrorTags, 'import-recipe-url')?.attrs['aria-describedby'],
+		'import-source-help import-link-help import-capture-error'
 	);
 
 	importCompiled.sandbox.__onImportInit = (api: { markCaptureSubmittedOnly: () => void }) =>
@@ -1383,6 +1514,272 @@ test('rendered components resolve every aria-describedby and label[for] without 
 	assertValidRenderedAccessibility(activeReasoningHtml, 'AIConnection active reasoning');
 	assert.match(activeReasoningHtml, /capable-reasoning-model · image input · reasoning/);
 	assert.match(activeReasoningHtml, /reasoning-fields/);
+
+	// 5. SearchPicker, VoiceSettings, and AIConnection submitted invalid states
+	const invalidPickerHtml = render(searchPickerSsrMod.default, {
+		props: {
+			id: 'ai-model',
+			label: 'Model',
+			value: '',
+			options: [{ id: 'gpt-5', label: 'GPT-5' }],
+			error: 'Choose a model to continue.'
+		}
+	}).body;
+	const invalidPickerTags = assertValidRenderedAccessibility(
+		invalidPickerHtml,
+		'SearchPicker invalid'
+	);
+	assert.equal(getTagById(invalidPickerTags, 'ai-model-label')?.attrs.for, 'ai-model');
+	assert.equal(getTagById(invalidPickerTags, 'ai-model')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(invalidPickerTags, 'ai-model')?.attrs['aria-describedby'],
+		'ai-model-error'
+	);
+
+	// AIConnection catalog-omitted model links #ai-model-omitted-error via SearchPicker fieldAria
+	const omittedModelPrefs = structuredClone(createInitialState().preferences);
+	omittedModelPrefs.provider = 'openai';
+	omittedModelPrefs.model = 'retired-gpt-model';
+	const omittedModelHtml = render(aiConnectionSsrMod.default, {
+		props: {
+			preferences: omittedModelPrefs,
+			apiKey: 'sk-live-key',
+			providers: [
+				{
+					id: 'openai',
+					name: 'OpenAI',
+					supported: true,
+					auth: 'api-key',
+					apiFormat: 'openai',
+					models: [{ id: 'gpt-5', name: 'GPT-5', vision: true }]
+				}
+			],
+			accountModels: [],
+			chatGPT: { configured: false, mode: 'unavailable', accounts: [] },
+			signedIn: true,
+			managedAuth: false,
+			busy: false,
+			loading: false,
+			catalogError: '',
+			authorizationUrl: '',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => {},
+			onrefresh: () => {},
+			onsignin: () => {}
+		}
+	}).body;
+	const omittedModelTags = assertValidRenderedAccessibility(
+		omittedModelHtml,
+		'AIConnection SearchPicker omitted model fieldAria'
+	);
+	assert.equal(getTagById(omittedModelTags, 'ai-model')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(omittedModelTags, 'ai-model')?.attrs['aria-describedby'],
+		'ai-model-omitted-error'
+	);
+
+	// #134 explicit personal-AI selection without credentials stays aria-invalid="false" when requireComplete is false
+	const personalOverridePrefs = structuredClone(createInitialState().preferences);
+	personalOverridePrefs.usePersonalAI = true;
+	const personalOverrideHtml = render(aiConnectionSsrMod.default, {
+		props: {
+			preferences: personalOverridePrefs,
+			apiKey: '',
+			providers: [
+				{
+					id: 'openai',
+					name: 'OpenAI',
+					supported: true,
+					auth: 'api-key',
+					apiFormat: 'openai',
+					models: [{ id: 'gpt-4o-mini', name: 'GPT-4o mini', vision: true }]
+				}
+			],
+			accountModels: [],
+			chatGPT: {
+				configured: true,
+				mode: 'device',
+				host: { model: 'gpt-5.4' },
+				accounts: []
+			},
+			signedIn: true,
+			managedAuth: false,
+			busy: false,
+			loading: false,
+			submitted: true,
+			requireComplete: false,
+			catalogError: '',
+			authorizationUrl: '',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => {},
+			onrefresh: () => {},
+			onsignin: () => {}
+		}
+	}).body;
+	const personalOverrideTags = assertValidRenderedAccessibility(
+		personalOverrideHtml,
+		'AIConnection #134 personal override without API key'
+	);
+	assert.equal(
+		getTagById(personalOverrideTags, 'ai-host-override')?.attrs['aria-invalid'],
+		'false'
+	);
+	assert.equal(
+		getTagById(personalOverrideTags, 'ai-provider-api-key')?.attrs['aria-invalid'],
+		'false'
+	);
+
+	const invalidVoiceHtml = render(voiceSettingsSsrMod.default, {
+		props: {
+			provider: 'groq',
+			model: '   ',
+			apiKey: '',
+			localAvailable: false,
+			userId: 'user-1',
+			submitted: true
+		}
+	}).body;
+	const invalidVoiceTags = assertValidRenderedAccessibility(
+		invalidVoiceHtml,
+		'VoiceSettings cloud invalid'
+	);
+	assert.equal(getTagById(invalidVoiceTags, 'voice-model')?.attrs['aria-invalid'], 'true');
+	assert.equal(getTagById(invalidVoiceTags, 'voice-api-key')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(invalidVoiceTags, 'voice-api-key')?.attrs['aria-describedby'],
+		'voice-api-key-help voice-api-key-error'
+	);
+
+	const invalidPrefs = structuredClone(createInitialState().preferences);
+	invalidPrefs.provider = 'anthropic';
+	invalidPrefs.model = '';
+	invalidPrefs.reasoning = { enabled: true, budgetTokens: 50000 };
+	const invalidAiMissingHtml = render(aiConnectionSsrMod.default, {
+		props: {
+			preferences: invalidPrefs,
+			apiKey: '',
+			providers: [
+				{
+					id: 'anthropic',
+					name: 'Anthropic',
+					supported: true,
+					auth: 'api-key',
+					apiFormat: 'anthropic',
+					models: [
+						{
+							id: 'claude-sonnet-4-5',
+							name: 'Claude Sonnet 4.5',
+							vision: true,
+							reasoning: {
+								toggle: true,
+								efforts: [],
+								budgetMin: 1024,
+								budgetMax: 16384
+							}
+						}
+					]
+				}
+			],
+			accountModels: [],
+			chatGPT: { configured: false, mode: 'unavailable', accounts: [] },
+			signedIn: true,
+			managedAuth: false,
+			busy: false,
+			loading: false,
+			submitted: true,
+			catalogError: '',
+			authorizationUrl: '',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => {},
+			onrefresh: () => {},
+			onsignin: () => {}
+		}
+	}).body;
+	const invalidAiMissingTags = assertValidRenderedAccessibility(
+		invalidAiMissingHtml,
+		'AIConnection submitted missing key and model'
+	);
+	assert.equal(
+		getTagById(invalidAiMissingTags, 'ai-provider-api-key')?.attrs['aria-invalid'],
+		'true'
+	);
+	assert.equal(getTagById(invalidAiMissingTags, 'ai-model')?.attrs['aria-invalid'], 'true');
+
+	const invalidBudgetPrefs = structuredClone(invalidPrefs);
+	invalidBudgetPrefs.model = 'claude-sonnet-4-5';
+	const invalidAiBudgetHtml = render(aiConnectionSsrMod.default, {
+		props: {
+			preferences: invalidBudgetPrefs,
+			apiKey: 'sk-ant-test',
+			providers: [
+				{
+					id: 'anthropic',
+					name: 'Anthropic',
+					supported: true,
+					auth: 'api-key',
+					apiFormat: 'anthropic',
+					models: [
+						{
+							id: 'claude-sonnet-4-5',
+							name: 'Claude Sonnet 4.5',
+							vision: true,
+							reasoning: {
+								toggle: true,
+								efforts: [],
+								budgetMin: 1024,
+								budgetMax: 16384
+							}
+						}
+					]
+				}
+			],
+			accountModels: [],
+			chatGPT: { configured: false, mode: 'unavailable', accounts: [] },
+			signedIn: true,
+			managedAuth: false,
+			busy: false,
+			loading: false,
+			submitted: true,
+			catalogError: '',
+			authorizationUrl: '',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => {},
+			onrefresh: () => {},
+			onsignin: () => {}
+		}
+	}).body;
+	const invalidAiBudgetTags = assertValidRenderedAccessibility(
+		invalidAiBudgetHtml,
+		'AIConnection submitted out-of-range budget'
+	);
+	assert.equal(
+		getTagById(invalidAiBudgetTags, 'ai-thinking-budget')?.attrs['aria-invalid'],
+		'true'
+	);
+	assert.equal(
+		getTagById(invalidAiBudgetTags, 'ai-thinking-budget')?.attrs['aria-describedby'],
+		'ai-thinking-budget-help ai-thinking-budget-error'
+	);
 });
 
 // --- +page.svelte modal accessibility & end-to-end login/onboarding harness ---
@@ -1410,8 +1807,14 @@ const pageHookCode = `
 		set deletePassword(value: string) { deletePassword = value; },
 		get error() { return error; },
 		set error(value: string) { error = value; },
+		get authErrorStatus() { return authErrorStatus; },
+		set authErrorStatus(value: number | null) { authErrorStatus = value; },
 		get formSubmitted() { return formSubmitted; },
 		set formSubmitted(value: boolean) { formSubmitted = value; },
+		get prompt() { return prompt; },
+		set prompt(value: string) { prompt = value; },
+		get resetToken() { return resetToken; },
+		set resetToken(value: string) { resetToken = value; },
 		get pantryInput() { return pantryInput; },
 		set pantryInput(value: string) { pantryInput = value; },
 		get joinCode() { return joinCode; },
@@ -1450,6 +1853,8 @@ const pageHookCode = `
 		set confirmNewPassword(value: string) { confirmNewPassword = value; },
 		set passwordSubmitted(value: boolean) { passwordSubmitted = value; },
 		set passwordError(value: string) { passwordError = value; },
+		get dialogEl() { return dialogEl; },
+		set dialogEl(value: HTMLDivElement) { dialogEl = value; },
 		get dialogFormEl() { return dialogFormEl; },
 		set dialogFormEl(value: HTMLFormElement) { dialogFormEl = value; },
 		get authEmailError() { return authEmailError; },
@@ -1471,6 +1876,7 @@ const pageHookCode = `
 		get showPreferenceSetupPrompt() { return showPreferenceSetupPrompt; },
 		get pantryFieldError() { return pantryFieldError; },
 		get toast() { return statusStore.state.toast?.message ?? ''; },
+		clearDialogError,
 		addIngredients,
 		dateKey,
 		planRecipe,
@@ -1545,7 +1951,10 @@ type PageFormApi = {
 	password: string;
 	deletePassword: string;
 	error: string;
+	authErrorStatus: number | null;
 	formSubmitted: boolean;
+	prompt: string;
+	resetToken: string;
 	pantryInput: string;
 	joinCode: string;
 	inviteCode: string;
@@ -1569,6 +1978,7 @@ type PageFormApi = {
 	confirmNewPassword: string;
 	passwordSubmitted: boolean;
 	passwordError: string;
+	dialogEl: HTMLDivElement;
 	dialogFormEl: HTMLFormElement;
 	readonly authEmailError: string;
 	readonly authPasswordError: string;
@@ -1584,6 +1994,7 @@ type PageFormApi = {
 	readonly showPreferenceSetupPrompt: boolean;
 	readonly pantryFieldError: string;
 	readonly toast: string;
+	clearDialogError: () => void;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
 	dateKey: (date: Date) => string;
 	planRecipe: (recipe: Recipe, servings?: number, initialDate?: string) => void;
@@ -2042,6 +2453,8 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
 		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/DisclosureButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/SearchPicker.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
@@ -2265,6 +2678,630 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 	} finally {
 		dispose();
 		statusMod.resetStatus();
+	}
+});
+
+test('registration server errors follow W3C ARIA21 field scoping and editing inputs clears stale server errors immediately', async () => {
+	const scriptEnd =
+		hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
+		'</script>'.length;
+	const clientScriptJs = ts.transpileModule(
+		compile(hookedPageSource.slice(0, scriptEnd), {
+			filename: 'src/routes/+page.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	let serverAuthResponse = { status: 409, error: 'An account with this email already exists.' };
+	const focusedIds: string[] = [];
+
+	const modMap: Record<string, unknown> = {
+		svelte,
+		'svelte/animate': svelteAnimate,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
+		'svelte/internal/server': svelteServer,
+		'@lucide/svelte': iconProxy,
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/components/FormField.svelte': { default: noopComponent },
+		'#lib/motion.ts': {
+			backdropMotion: () => ({}),
+			dialogMotion: () => ({}),
+			revealMotion: () => ({}),
+			fadeMotion: () => ({}),
+			motionDuration: () => 0,
+			prefersReducedMotion: () => true
+		},
+		'#lib/planner.ts': plannerMod,
+		'#lib/data.ts': dataMod,
+		'#lib/domain.ts': domainMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/discovery.ts': discoveryMod,
+		'#lib/recipe-collection.ts': recipeCollectionMod,
+		'#lib/recipe-detail.ts': recipeDetailMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-subflows.ts': recipeSubflowsMod,
+		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/search-picker.ts': searchPickerMod,
+		'#lib/butler.ts': butlerMod,
+		'#lib/butler-chat.ts': butlerChatMod,
+		'#lib/status.ts': statusMod,
+		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
+		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/ai-connections.ts': aiConnectionsMod,
+		'#lib/ai-continuation.ts': aiContinuationMod,
+		'#lib/aria-labels.ts': ariaLabelsMod,
+		'#lib/client-workflows.ts': clientWorkflowsMod,
+		'#lib/guest-storage.ts': guestMod,
+		'#lib/client-sync.ts': syncMod,
+		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/DisclosureButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
+		'#lib/components/SearchPicker.svelte': { default: noopComponent },
+		'#lib/components/ButlerChat.svelte': { default: noopComponent },
+		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
+		'#lib/components/SyncStatus.svelte': { default: noopComponent },
+		'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
+		'#lib/components/RecipeImport.svelte': {
+			default: noopComponent,
+			emptyImportSession: importSessionMod.emptyImportSession
+		}
+	};
+
+	const exports: { default?: any } = {};
+	let api!: PageFormApi;
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			throw new Error(`Unexpected module ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		Promise,
+		URL,
+		Response,
+		Request,
+		crypto,
+		console,
+		setTimeout,
+		clearTimeout,
+		setInterval,
+		clearInterval,
+		localStorage: makeMemoryStorage(),
+		window: { location: { assign: () => {}, reload: () => {} } },
+		navigator: { onLine: true },
+		fetch: async (url: string, init?: RequestInit) => {
+			if (url === '/api/auth' && init?.method === 'POST') {
+				return new Response(JSON.stringify({ error: serverAuthResponse.error }), {
+					status: serverAuthResponse.status,
+					headers: { 'Content-Type': 'application/json' }
+				});
+			}
+			return new Response(JSON.stringify({}), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}
+	};
+	sandbox.globalThis = sandbox;
+	sandbox.__onPageFormInit = (captured: PageFormApi) => {
+		api = captured;
+	};
+	runInNewContext(clientScriptJs, sandbox);
+
+	const dispose = svelteClient.effect_root(() => {
+		exports.default({}, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+	});
+
+	try {
+		const submitEvent = { preventDefault: () => {} } as SubmitEvent;
+		const makeFormSpy = (invalidControlId: string | null) =>
+			({
+				querySelector: (selector: string) => {
+					if (selector.includes('aria-invalid="true"') && invalidControlId) {
+						return {
+							id: invalidControlId,
+							closest: () => null,
+							scrollIntoView: () => {},
+							focus: () => focusedIds.push(invalidControlId)
+						};
+					}
+					if (selector === '#auth-form-error') {
+						return {
+							id: 'auth-form-error',
+							focus: () => focusedIds.push('auth-form-error')
+						};
+					}
+					return null;
+				}
+			}) as unknown as HTMLFormElement;
+
+		api.modal = 'auth';
+		api.authMode = 'register';
+		await svelte.tick();
+		api.name = 'Ada Lovelace';
+		api.email = 'ada@example.com';
+		api.password = 'ValidPassword123!';
+
+		// 1. HTTP 409 duplicate email marks ONLY #auth-email invalid.
+		serverAuthResponse = { status: 409, error: 'An account with this email already exists.' };
+		api.dialogFormEl = makeFormSpy('auth-email');
+		await api.authenticate(submitEvent);
+		assert.equal(api.authErrorStatus, 409);
+		assert.deepEqual(focusedIds, ['auth-email']);
+
+		const dupHtml = renderPageModal((ssr) => {
+			ssr.modal = 'auth';
+			ssr.authMode = 'register';
+			ssr.name = api.name;
+			ssr.email = api.email;
+			ssr.password = api.password;
+			ssr.error = api.error;
+			ssr.authErrorStatus = api.authErrorStatus;
+		});
+		const dupTags = assertValidRenderedAccessibility(dupHtml, 'register 409 duplicate email');
+		assert.equal(getTagById(dupTags, 'auth-name')?.attrs['aria-invalid'], 'false');
+		assert.equal(getTagById(dupTags, 'auth-email')?.attrs['aria-invalid'], 'true');
+		assert.equal(getTagById(dupTags, 'auth-email')?.attrs['aria-describedby'], 'auth-form-error');
+		assert.equal(getTagById(dupTags, 'auth-password')?.attrs['aria-invalid'], 'false');
+
+		// 2. Server password rejection marks ONLY #auth-password invalid and keeps #auth-email false.
+		focusedIds.length = 0;
+		serverAuthResponse = {
+			status: 400,
+			error: 'Password must be between 10 and 128 characters.'
+		};
+		api.dialogFormEl = makeFormSpy('auth-password');
+		await api.authenticate(submitEvent);
+		assert.equal(api.authErrorStatus, 400);
+		assert.deepEqual(focusedIds, ['auth-password']);
+
+		const pwdHtml = renderPageModal((ssr) => {
+			ssr.modal = 'auth';
+			ssr.authMode = 'register';
+			ssr.name = api.name;
+			ssr.email = api.email;
+			ssr.password = api.password;
+			ssr.error = api.error;
+			ssr.authErrorStatus = api.authErrorStatus;
+		});
+		const pwdTags = assertValidRenderedAccessibility(pwdHtml, 'register 400 password error');
+		assert.equal(getTagById(pwdTags, 'auth-name')?.attrs['aria-invalid'], 'false');
+		assert.equal(getTagById(pwdTags, 'auth-email')?.attrs['aria-invalid'], 'false');
+		assert.equal(getTagById(pwdTags, 'auth-password')?.attrs['aria-invalid'], 'true');
+		assert.equal(
+			getTagById(pwdTags, 'auth-password')?.attrs['aria-describedby'],
+			'auth-password-help auth-form-error'
+		);
+
+		// 3. HTTP 429 rate-limit keeps ALL inputs aria-invalid="false" and focuses #auth-form-error.
+		focusedIds.length = 0;
+		serverAuthResponse = {
+			status: 429,
+			error: 'Too many authentication attempts. Try again shortly.'
+		};
+		api.dialogFormEl = makeFormSpy(null);
+		await api.authenticate(submitEvent);
+		assert.equal(api.authErrorStatus, 429);
+		assert.deepEqual(focusedIds, ['auth-form-error']);
+
+		const rateLimitHtml = renderPageModal((ssr) => {
+			ssr.modal = 'auth';
+			ssr.authMode = 'register';
+			ssr.name = api.name;
+			ssr.email = api.email;
+			ssr.password = api.password;
+			ssr.error = api.error;
+			ssr.authErrorStatus = api.authErrorStatus;
+		});
+		const rateLimitTags = assertValidRenderedAccessibility(
+			rateLimitHtml,
+			'register 429 rate limit'
+		);
+		assert.equal(getTagById(rateLimitTags, 'auth-name')?.attrs['aria-invalid'], 'false');
+		assert.equal(getTagById(rateLimitTags, 'auth-email')?.attrs['aria-invalid'], 'false');
+		assert.equal(getTagById(rateLimitTags, 'auth-password')?.attrs['aria-invalid'], 'false');
+		assert.equal(getTagById(rateLimitTags, 'auth-form-error')?.attrs.tabindex, '-1');
+
+		// 4. Editing any input across auth, generate, household, delete, recover, reset, and search clears stale server error.
+		for (const dialogCase of [
+			{ modal: 'auth', controlId: 'auth-email' },
+			{ modal: 'generate', controlId: 'generate-prompt' },
+			{ modal: 'household', controlId: 'household-join-code' },
+			{ modal: 'delete', controlId: 'delete-password' },
+			{ modal: 'recover', controlId: 'recover-email' },
+			{ modal: 'reset', controlId: 'reset-password' },
+			{ modal: 'search', controlId: 'search-query' }
+		]) {
+			api.modal = dialogCase.modal;
+			await svelte.tick();
+			api.error = 'Server rejected submission.';
+			api.authErrorStatus = 401;
+			api.clearDialogError();
+			assert.equal(
+				api.error,
+				'',
+				`expected clearDialogError to clear error in ${dialogCase.modal}`
+			);
+			assert.equal(api.authErrorStatus, null);
+
+			const clearedHtml = renderPageModal((ssr) => {
+				ssr.capabilities = { emailDelivery: true, recipeSearch: true };
+				ssr.canManageHousehold = true;
+				ssr.modal = dialogCase.modal;
+				ssr.email = 'ada@example.com';
+				ssr.password = 'ValidPassword123!';
+				ssr.deletePassword = 'ValidPassword123!';
+				ssr.joinCode = 'INV-123';
+				ssr.prompt = 'Cozy lentil soup';
+				ssr.error = api.error;
+				ssr.authErrorStatus = api.authErrorStatus;
+			});
+			const clearedTags = assertValidRenderedAccessibility(
+				clearedHtml,
+				`cleared ${dialogCase.modal}`
+			);
+			assert.equal(
+				getTagById(clearedTags, dialogCase.controlId)?.attrs['aria-invalid'],
+				'false',
+				`expected #${dialogCase.controlId} aria-invalid="false" after clearing server error`
+			);
+		}
+	} finally {
+		dispose();
+		statusMod.resetStatus();
+	}
+});
+
+test('AIConnection keeps invalid thinking budget text in local draft state and RecipeImport rejects non-public dropped links inline', async () => {
+	// 1. Reactive AIConnection draft isolation
+	const rawAi = readFileSync('src/lib/components/AIConnection.svelte', 'utf8');
+	const hookedAi = injectScriptHook(
+		rawAi,
+		`(globalThis as any).__onAiInit?.({
+			get budgetDraft() { return budgetDraft; },
+			get budgetError() { return budgetError; },
+			get budgetInvalid() { return budgetInvalid; },
+			handleBudgetInput
+		});`
+	);
+	const aiScriptEnd =
+		hookedAi.indexOf('</script>', hookedAi.indexOf('<script lang="ts">')) + '</script>'.length;
+	const aiClientJs = ts.transpileModule(
+		compile(hookedAi.slice(0, aiScriptEnd), {
+			filename: 'src/lib/components/AIConnection.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const aiExports: { default?: any } = {};
+	let aiApi!: {
+		readonly budgetDraft: string;
+		readonly budgetError: string;
+		readonly budgetInvalid: boolean;
+		handleBudgetInput: (event: Event) => void;
+	};
+	const aiModMap: Record<string, unknown> = {
+		svelte,
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
+		'@lucide/svelte': iconProxy,
+		'#lib/ai-connections.ts': aiConnectionsMod,
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/motion.ts': { revealMotion: () => ({}) },
+		'./FormField.svelte': { __esModule: true, default: noopComponent },
+		'./HostAIDefault.svelte': { __esModule: true, default: noopComponent },
+		'./SearchPicker.svelte': { __esModule: true, default: noopComponent }
+	};
+	const aiSandbox: Record<string, unknown> = {
+		exports: aiExports,
+		require: (id: string) => {
+			if (id in aiModMap) return aiModMap[id];
+			throw new Error(`Unexpected module ${id}`);
+		},
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		console
+	};
+	aiSandbox.globalThis = aiSandbox;
+	aiSandbox.__onAiInit = (captured: typeof aiApi) => {
+		aiApi = captured;
+	};
+	runInNewContext(aiClientJs, aiSandbox);
+
+	const prefs = svelteClient
+		? structuredClone(createInitialState().preferences)
+		: createInitialState().preferences;
+	prefs.provider = 'anthropic';
+	prefs.model = 'claude-sonnet-4-5';
+	prefs.reasoning = { enabled: true, budgetTokens: 2048 };
+
+	const disposeAi = svelteClient.effect_root(() => {
+		aiExports.default(
+			{},
+			{
+				preferences: prefs,
+				apiKey: 'sk-ant-valid',
+				providers: [
+					{
+						id: 'anthropic',
+						name: 'Anthropic',
+						supported: true,
+						auth: 'api-key',
+						apiFormat: 'anthropic',
+						models: [
+							{
+								id: 'claude-sonnet-4-5',
+								name: 'Claude Sonnet 4.5',
+								vision: true,
+								reasoning: {
+									toggle: true,
+									efforts: [],
+									budgetMin: 1024,
+									budgetMax: 16384
+								}
+							}
+						]
+					}
+				],
+				accountModels: [],
+				chatGPT: { configured: false, mode: 'unavailable', accounts: [] },
+				signedIn: true,
+				managedAuth: false,
+				busy: false,
+				loading: false,
+				catalogError: '',
+				authorizationUrl: '',
+				device: null,
+				oncancel: () => {},
+				oncopycode: () => {},
+				onselect: () => {},
+				onaccount: () => {},
+				onconnect: () => {},
+				ondisconnect: () => {},
+				onrefresh: () => {},
+				onsignin: () => {}
+			}
+		);
+	});
+
+	try {
+		await svelte.tick();
+		assert.equal(aiApi.budgetDraft, '2048');
+		assert.equal(aiApi.budgetInvalid, false);
+
+		// Typing out-of-range '50000' keeps synced preferences.reasoning.budgetTokens at 2048
+		aiApi.handleBudgetInput({
+			currentTarget: { value: '50000', validity: { badInput: false } }
+		} as unknown as Event);
+		await svelte.tick();
+		assert.equal(aiApi.budgetDraft, '50000');
+		assert.equal(aiApi.budgetInvalid, true);
+		assert.match(aiApi.budgetError, /1,024 to 16,384/);
+		assert.equal(prefs.reasoning?.budgetTokens, 2048);
+
+		// Browser badInput (non-numeric text in type="number") also stays out of preferences
+		aiApi.handleBudgetInput({
+			currentTarget: { value: '', validity: { badInput: true } }
+		} as unknown as Event);
+		await svelte.tick();
+		assert.equal(aiApi.budgetInvalid, true);
+		assert.match(aiApi.budgetError, /whole number/);
+		assert.equal(prefs.reasoning?.budgetTokens, 2048);
+
+		// Typing valid '4096' commits to preferences.reasoning.budgetTokens and clears error
+		aiApi.handleBudgetInput({
+			currentTarget: { value: '4096', validity: { badInput: false } }
+		} as unknown as Event);
+		await svelte.tick();
+		assert.equal(aiApi.budgetInvalid, false);
+		assert.equal(aiApi.budgetError, '');
+		assert.equal(prefs.reasoning?.budgetTokens, 4096);
+	} finally {
+		disposeAi();
+	}
+
+	// 2. Reactive RecipeImport drop validation & clear-on-input
+	const rawImport = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const hookedImport = injectScriptHook(
+		rawImport,
+		`(globalThis as any).__onImportReactiveInit?.({
+			get error() { return error; },
+			set error(v: string) { error = v; },
+			get urlError() { return urlError; },
+			get showLinkFallbackHelp() { return showLinkFallbackHelp; },
+			setCaptureFormEl(el: HTMLFormElement) { captureFormEl = el; },
+			onUrlInput() { dropUrlError = ''; error = ''; },
+			drop
+		});`
+	);
+	const importInstanceStart = hookedImport.indexOf('<script lang="ts">');
+	const importModuleStart = hookedImport.indexOf('<script module lang="ts">');
+	const importScriptEnd =
+		hookedImport.indexOf('</script>', Math.max(importInstanceStart, importModuleStart)) +
+		'</script>'.length;
+	const importClientJs = ts.transpileModule(
+		compile(hookedImport.slice(0, importScriptEnd), {
+			filename: 'src/lib/components/RecipeImport.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const importExports: { default?: any } = {};
+	let importApi!: {
+		error: string;
+		readonly urlError: string;
+		readonly showLinkFallbackHelp: boolean;
+		setCaptureFormEl: (el: HTMLFormElement) => void;
+		onUrlInput: () => void;
+		drop: (event: DragEvent) => void;
+	};
+	const importModMap: Record<string, unknown> = {
+		svelte: { ...svelte, onDestroy: () => {} },
+		'svelte/internal/client': svelteClient,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
+		'@lucide/svelte': iconProxy,
+		'#lib/cover-upload.ts': coverUploadMod,
+		'#lib/focus.ts': {
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		},
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/import-session.ts': importSessionMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/motion.ts': { revealMotion: () => ({}) },
+		'./FormField.svelte': { default: noopComponent }
+	};
+	const importSandbox: Record<string, unknown> = {
+		exports: importExports,
+		require: (id: string) => {
+			if (id in importModMap) return importModMap[id];
+			throw new Error(`Unexpected module ${id}`);
+		},
+		AbortController,
+		URL,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		Promise,
+		console
+	};
+	importSandbox.globalThis = importSandbox;
+	importSandbox.__onImportReactiveInit = (captured: typeof importApi) => {
+		importApi = captured;
+	};
+	runInNewContext(importClientJs, importSandbox);
+
+	const session = importSessionMod.emptyImportSession();
+	const disposeImport = svelteClient.effect_root(() => {
+		importExports.default(
+			{},
+			{
+				session,
+				capture: async () => null,
+				save: () => {},
+				dictate: () => {}
+			}
+		);
+	});
+
+	try {
+		let focusedUrlInput = 0;
+		importApi.setCaptureFormEl({
+			querySelector: (sel: string) =>
+				sel.includes('aria-invalid="true"')
+					? {
+							closest: () => null,
+							scrollIntoView: () => {},
+							focus: () => {
+								focusedUrlInput += 1;
+							}
+						}
+					: null
+		} as unknown as HTMLFormElement);
+
+		for (const rejectedUrl of [
+			'http://example.com/pasta',
+			'https://user:pass@example.com/pasta',
+			'https://example.com:8443/pasta',
+			'https://localhost/pasta',
+			'https://kitchen.local/pasta',
+			'https://192.168.1.20/pasta'
+		]) {
+			importApi.drop({
+				preventDefault: () => {},
+				dataTransfer: {
+					files: [],
+					getData: (type: string) => (type === 'text/uri-list' ? rejectedUrl : '')
+				}
+			} as unknown as DragEvent);
+			await svelte.tick();
+			await Promise.resolve();
+			assert.equal(session.url, '', `expected rejected drop ${rejectedUrl} not to populate url`);
+			assert.equal(session.text, '', `expected rejected drop ${rejectedUrl} not to populate text`);
+			assert.notEqual(importApi.urlError, '', `expected inline urlError for ${rejectedUrl}`);
+			assert.equal(importApi.showLinkFallbackHelp, false);
+		}
+		assert.equal(focusedUrlInput, 6);
+
+		// Dropping a valid public HTTPS link populates session.url and clears urlError
+		importApi.drop({
+			preventDefault: () => {},
+			dataTransfer: {
+				files: [],
+				getData: (type: string) =>
+					type === 'text/uri-list' ? 'https://example.com/lemon-pasta' : ''
+			}
+		} as unknown as DragEvent);
+		await svelte.tick();
+		assert.equal(session.url, 'https://example.com/lemon-pasta');
+		assert.equal(importApi.urlError, '');
+
+		// Server error shows fallback help for valid public HTTPS link, and clears on input
+		importApi.error = 'Could not read that link.';
+		await svelte.tick();
+		assert.equal(importApi.showLinkFallbackHelp, true);
+		importApi.onUrlInput();
+		assert.equal(importApi.error, '');
+		assert.equal(importApi.showLinkFallbackHelp, false);
+	} finally {
+		disposeImport();
 	}
 });
 

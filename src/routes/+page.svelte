@@ -40,6 +40,7 @@
 	import type { PageData } from './$types';
 	import { activeFocusedElement, busyAction, focusHandoff, focusTrap } from '#lib/focus.ts';
 	import {
+		classifyAuthServerError,
 		describeBy,
 		fieldAria,
 		focusFirstInvalid,
@@ -51,7 +52,8 @@
 		validatePantryInput,
 		validatePassword,
 		validatePlannedServings,
-		validateRegistrationName
+		validateRegistrationName,
+		validateThinkingBudget
 	} from '#lib/form-validation.ts';
 	import FormField from '#lib/components/FormField.svelte';
 	import {
@@ -303,6 +305,7 @@
 		type VoiceTarget
 	} from '#lib/voice-capture.ts';
 	import { createInitialVoiceSnapshot, createVoiceController } from '#lib/voice-controller.ts';
+	import { voiceProviders } from '#lib/voice-config.ts';
 	import {
 		CHATGPT_OAUTH_POLL_INTERVAL_MS,
 		CHATGPT_OAUTH_TTL_MS,
@@ -861,8 +864,13 @@
 	let generateDiet = $state<DietValue>('none');
 	let generateAllergies = $state('');
 	let generateDraftReady = false;
+	let dialogEl: HTMLDivElement | undefined;
+	let settingsHeadingEl = $state<HTMLHeadingElement>();
 	let dialogFormEl = $state<HTMLFormElement>();
 	let formSubmitted = $state(false);
+	let settingsSubmitted = $state(false);
+	let aiBudgetInvalid = $state(false);
+	let authErrorStatus = $state<number | null>(null);
 	let lastModal = '';
 	function syncGenerateDraft(overrides?: GenerateGuestFilters) {
 		const nextDraft = createGenerateDraft(kitchen.preferences);
@@ -896,8 +904,14 @@
 			}
 			lastModal = modal;
 			formSubmitted = false;
+			settingsSubmitted = false;
+			authErrorStatus = null;
 		}
 	});
+	function clearDialogError() {
+		if (error) error = '';
+		authErrorStatus = null;
+	}
 	$effect(() => {
 		if (generateBusy && modal !== 'generate') {
 			generateWorkflow.cancel();
@@ -1311,6 +1325,9 @@
 	let connectionModel = $derived(
 		resolveConnectionModel(kitchen.preferences, providers, accountModels)
 	);
+	let activeModelReasoning = $derived(
+		connectionModel.selectedModel ? (connectionModel.selectedModel.reasoning ?? null) : undefined
+	);
 	let prompt = $state('');
 	let importSession = $state<ImportSession>(emptyImportSession());
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
@@ -1330,6 +1347,62 @@
 		};
 	});
 	let resumeDialog = $state<ResumeDialog>('');
+	let settingsFocusTarget = $state<boolean | 'ai' | 'voice'>(false);
+	let aiSettingsTouched = $state(false);
+	let voiceSettingsTouched = $state(false);
+	let settingsInitialAI = $state({
+		provider: '',
+		model: '',
+		chatgptAccountId: undefined as string | undefined
+	});
+	let settingsInitialVoice = $state({
+		provider: 'auto',
+		model: ''
+	});
+	function snapshotSettingsInitialState() {
+		settingsInitialAI = {
+			provider: kitchen.preferences.provider,
+			model: kitchen.preferences.model,
+			chatgptAccountId: kitchen.preferences.chatgptAccountId
+		};
+		settingsInitialVoice = {
+			provider: voice.provider,
+			model: voice.model
+		};
+	}
+	let lastSettingsModal = '';
+	$effect(() => {
+		if (modal !== lastSettingsModal) {
+			const openedSettings = modal === 'settings';
+			lastSettingsModal = modal;
+			if (openedSettings) {
+				aiSettingsTouched = false;
+				voiceSettingsTouched = false;
+				snapshotSettingsInitialState();
+			} else {
+				settingsFocusTarget = false;
+				aiSettingsTouched = false;
+				voiceSettingsTouched = false;
+			}
+		}
+	});
+	let aiSetupRequired = $derived(
+		Boolean(pendingAIContinuation) ||
+			settingsFocusTarget === true ||
+			settingsFocusTarget === 'ai' ||
+			aiSettingsTouched ||
+			(modal === 'settings' &&
+				(kitchen.preferences.provider !== settingsInitialAI.provider ||
+					kitchen.preferences.model !== settingsInitialAI.model ||
+					kitchen.preferences.chatgptAccountId !== settingsInitialAI.chatgptAccountId))
+	);
+	let voiceSetupRequired = $derived(
+		settingsFocusTarget === 'voice' ||
+			voiceSettingsTouched ||
+			(modal === 'settings' &&
+				(voice.provider !== settingsInitialVoice.provider ||
+					voice.model !== settingsInitialVoice.model))
+	);
 	let searchQuery = $state('');
 	let searchedQuery = $state('');
 	let searchResults = $state<{ title: string; url: string; description: string }[]>([]);
@@ -1497,6 +1570,11 @@
 		authNameError || authEmailError || authPasswordError
 			? 'Fix the highlighted account fields before continuing.'
 			: ''
+	);
+	let authServerTargets = $derived(
+		modal === 'auth' && error
+			? classifyAuthServerError(authMode, error, authErrorStatus)
+			: { name: false, email: false, password: false }
 	);
 	let deletePasswordError = $derived(
 		formSubmitted && modal === 'delete' ? validatePassword(deletePassword, 'delete') : ''
@@ -3415,6 +3493,7 @@
 			return;
 		}
 		error = '';
+		authErrorStatus = null;
 		const nameErr = authMode === 'register' ? validateRegistrationName(name) : '';
 		const emailErr = validateEmail(email, authMode === 'register' ? 'register' : 'login');
 		const passErr = validatePassword(password, authMode === 'register' ? 'register' : 'login');
@@ -3548,8 +3627,13 @@
 			);
 		} catch (e) {
 			error = (e as Error).message;
+			authErrorStatus = (e as { status?: number }).status ?? null;
 			await tick();
-			focusFirstInvalid(dialogFormEl);
+			if (!focusFirstInvalid(dialogFormEl)) {
+				dialogFormEl
+					?.querySelector<HTMLElement>('#auth-form-error')
+					?.focus({ preventScroll: true });
+			}
 		} finally {
 			busy = false;
 			syncing = false;
@@ -3892,7 +3976,13 @@
 			resumeDialog = '';
 			pendingAIContinuation = null;
 		}
+		settingsFocusTarget = focusTarget;
+		aiSettingsTouched = false;
+		voiceSettingsTouched = false;
+		snapshotSettingsInitialState();
+		lastSettingsModal = 'settings';
 		openModal('settings', trigger);
+		settingsSubmitted = false;
 		error = '';
 		resetAccountForms(user);
 		const settingsReady = loadSettingsModules();
@@ -3910,7 +4000,16 @@
 				resetAccountForms(user);
 				return result;
 			},
-			loadConnectionsAndCatalog: () => loadModelCatalog(refreshConnections()),
+			loadConnectionsAndCatalog: async () => {
+				await loadModelCatalog(refreshConnections());
+				if (modal === 'settings' && !aiSettingsTouched) {
+					settingsInitialAI = {
+						provider: kitchen.preferences.provider,
+						model: kitchen.preferences.model,
+						chatgptAccountId: kitchen.preferences.chatgptAccountId
+					};
+				}
+			},
 			onReadyToFocus: headingId
 				? async () => {
 						if (modal !== 'settings') return;
@@ -3930,6 +4029,7 @@
 		});
 	}
 	async function changeConnection(providerId?: string) {
+		if (modal === 'settings') aiSettingsTouched = true;
 		if (providerId === kitchen.preferences.provider) return;
 		const currentDevice = chatGPTDevice;
 		if (providerId && providerId !== kitchen.preferences.provider) {
@@ -3958,6 +4058,7 @@
 			openAuthentication();
 			return;
 		}
+		if (modal === 'settings') aiSettingsTouched = true;
 		const currentDevice = chatGPTDevice;
 		resetChatGPTConnectionAttempt({
 			advanceAttempt: true,
@@ -4207,12 +4308,15 @@
 		}
 	}
 	function hasPersonalAIReady() {
-		const isPlan = kitchen.preferences.provider === 'chatgpt';
-		return (
-			(isPlan
-				? Boolean(activeChatGPTAccount?.connected && activeChatGPTAccount.planEnabled)
-				: Boolean(apiKey)) && Boolean(kitchen.preferences.model)
-		);
+		return hasAIConnection({
+			user: user ?? ({ id: 'personal-check', name: '', email: '', householdId: '' } as User),
+			preferences: kitchen.preferences,
+			apiKey,
+			activeChatGPTAccount,
+			usingHostAI: false,
+			modelReasoning: activeModelReasoning,
+			hasInvalidSettings: aiBudgetInvalid
+		});
 	}
 	function isAIReady() {
 		return hasAIConnection({
@@ -4220,8 +4324,113 @@
 			preferences: kitchen.preferences,
 			apiKey,
 			activeChatGPTAccount,
-			usingHostAI
+			usingHostAI,
+			modelReasoning: activeModelReasoning,
+			hasInvalidSettings: aiBudgetInvalid
 		});
+	}
+	function hasInvalidAccountProfileFields(): boolean {
+		if (!user || managedAuth || (!profileDirty && !profileCurrentPassword)) return false;
+		return Boolean(
+			validateRegistrationName(profileName) ||
+			validateEmail(profileEmail, 'register') ||
+			(profileEmailChanged &&
+				(!profileCurrentPassword || validatePassword(profileCurrentPassword, 'login')))
+		);
+	}
+	function hasInvalidPasswordFields(): boolean {
+		if (!user || managedAuth || (!currentPassword && !newPassword && !confirmNewPassword)) {
+			return false;
+		}
+		return Boolean(
+			validatePassword(currentPassword, 'login') ||
+			validatePassword(newPassword, 'register') ||
+			confirmNewPassword !== newPassword ||
+			validatePassword(confirmNewPassword, 'register')
+		);
+	}
+	function hasInvalidSettingsFields(): boolean {
+		if (hasInvalidAccountProfileFields() || hasInvalidPasswordFields()) {
+			return true;
+		}
+		if (
+			!usingHostAI &&
+			kitchen.preferences.reasoning?.enabled !== false &&
+			(aiBudgetInvalid ||
+				Boolean(
+					kitchen.preferences.reasoning?.budgetTokens !== undefined &&
+					validateThinkingBudget(kitchen.preferences.reasoning.budgetTokens, activeModelReasoning, {
+						enabled: kitchen.preferences.reasoning.enabled
+					})
+				))
+		) {
+			return true;
+		}
+		if (!user) return false;
+		const voiceSpec = voiceProviders.find((item) => item.id === voice.provider);
+		if (voiceSpec && 'models' in voiceSpec) {
+			if (
+				(voiceSetupRequired || Boolean(voice.apiKey.trim())) &&
+				!(voiceSpec.models as readonly string[]).includes(voice.model)
+			) {
+				return true;
+			}
+			if (voiceSetupRequired && !voice.apiKey.trim()) {
+				return true;
+			}
+		}
+		if (usingHostAI) return false;
+		const subscription = kitchen.preferences.provider === 'chatgpt';
+		const catalogOutage =
+			!subscription &&
+			!providers.length &&
+			!catalogLoading &&
+			Boolean(kitchen.preferences.provider);
+		const providerOmitted =
+			!subscription &&
+			providers.length > 0 &&
+			Boolean(kitchen.preferences.provider) &&
+			!connectionModel.provider;
+		if (
+			!subscription &&
+			(aiSetupRequired || Boolean(apiKey.trim())) &&
+			((connectionModel.provider && !connectionModel.provider.supported) || providerOmitted)
+		) {
+			return true;
+		}
+		if (!subscription && (connectionModel.provider?.supported || catalogOutage)) {
+			if (aiSetupRequired && !apiKey.trim()) return true;
+			if ((aiSetupRequired || Boolean(apiKey.trim())) && !kitchen.preferences.model.trim()) {
+				return true;
+			}
+		}
+		if (
+			subscription &&
+			activeChatGPTAccount?.connected &&
+			activeChatGPTAccount.planEnabled &&
+			connectionModel.models.length > 0 &&
+			!kitchen.preferences.model.trim()
+		) {
+			return true;
+		}
+		if ((pendingAIContinuation || aiSetupRequired) && !isAIReady()) {
+			return true;
+		}
+		return false;
+	}
+	async function confirmSettings() {
+		const invalidProfile = hasInvalidAccountProfileFields();
+		const invalidPassword = hasInvalidPasswordFields();
+		if (invalidProfile) profileSubmitted = true;
+		if (invalidPassword) passwordSubmitted = true;
+		if (invalidProfile || invalidPassword || hasInvalidSettingsFields()) {
+			settingsSubmitted = true;
+			await tick();
+			focusFirstInvalid(dialogEl ?? settingsHeadingEl?.closest<HTMLElement>('.flavor-dialog'));
+			return;
+		}
+		settingsSubmitted = false;
+		finishSettings();
 	}
 	function recordAIContinuation(continuation: PendingAIContinuation) {
 		if (modal === 'auth' || modal === 'settings') {
@@ -6668,13 +6877,17 @@
 		if (closingModal === 'household') clearActiveInvite();
 		if (closingModal === 'settings') {
 			if (hostFallbackForcedPersonal && !hasPersonalAIReady()) {
-				kitchen.preferences.usePersonalAI = undefined;
-			}
-			hostFallbackForcedPersonal = false;
-			resetAccountForms(user);
-		}
-		if (isVoiceDialog(closingModal) && voice.target === closingModal) {
-			voiceController.clearSession(false);
+                kitchen.preferences.usePersonalAI = undefined;
+            }
+            hostFallbackForcedPersonal = false;
+            resetAccountForms(user);
+            settingsFocusTarget = false;
+            aiSettingsTouched = false;
+            voiceSettingsTouched = false;
+            lastSettingsModal = '';
+        }
+        if (isVoiceDialog(closingModal) && voice.target === closingModal) {
+            voiceController.clearSession(false);
 		}
 		plannedRecipeId = next.plannedRecipeId;
 		editingMealId = next.editingMealId;
@@ -6684,6 +6897,8 @@
 		inviteCode = next.inviteCode;
 		currentInviteId = next.currentInviteId;
 		formSubmitted = false;
+		settingsSubmitted = false;
+		authErrorStatus = null;
 		error = '';
 		pendingUnsyncedExit = null;
 		joinDiscardConfirmed = false;
@@ -9799,6 +10014,7 @@
 				{cliRecoverEmailError}
 				{cliRecoverCommand}
 				{cliRecoverCopied}
+				onClearError={clearDialogError}
 				bind:authMode
 				bind:name
 				bind:email
@@ -9832,6 +10048,7 @@
 				onToggleAuthMode={() => {
 					authMode = authMode === 'register' ? 'login' : 'register';
 					formSubmitted = false;
+					authErrorStatus = null;
 					error = '';
 				}}
 			/>
@@ -9840,7 +10057,13 @@
 			<p class="muted">
 				Uses your pantry and preferences. Recipes may include additional ingredients.
 			</p>
-			<form novalidate bind:this={dialogFormEl} onsubmit={generate}>
+			<form
+				novalidate
+				bind:this={dialogFormEl}
+				onsubmit={generate}
+				oninput={clearDialogError}
+				onchange={clearDialogError}
+			>
 				<FormField
 					id="generate-prompt"
 					label="What are you in the mood for?"
@@ -9855,6 +10078,7 @@
 							rows="3"
 							maxlength="2000"
 							bind:value={prompt}
+							oninput={clearDialogError}
 							placeholder="e.g. a spicy vegetarian dinner in 30 minutes"
 							{...field}></textarea>
 					{/snippet}
@@ -9862,7 +10086,7 @@
 				<div class="two-fields">
 					<FormField id="generate-time" label="Time to cook">
 						{#snippet children(field)}
-							<select bind:value={generateMaxTime} {...field}
+							<select bind:value={generateMaxTime} onchange={clearDialogError} {...field}
 								>{#each COOKING_TIME_OPTIONS as option}<option value={option.value}
 										>{option.label}</option
 									>{/each}</select
@@ -9871,7 +10095,7 @@
 					</FormField>
 					<FormField id="generate-diet" label="Dietary style">
 						{#snippet children(field)}
-							<select bind:value={generateDiet} {...field}
+							<select bind:value={generateDiet} onchange={clearDialogError} {...field}
 								>{#each DIET_OPTIONS as option}<option value={option.value}>{option.label}</option
 									>{/each}</select
 							>
@@ -9886,6 +10110,7 @@
 					{#snippet children(field)}
 						<input
 							bind:value={generateAllergies}
+							oninput={clearDialogError}
 							maxlength={MAX_ALLERGIES_LENGTH}
 							placeholder="e.g. peanuts, shellfish"
 							{...field}
@@ -9923,7 +10148,7 @@
 				</div>
 			</form>
 		{:else if modal === 'settings'}
-			<h2>Settings</h2>
+			<h2 bind:this={settingsHeadingEl}>Settings</h2>
 			<div class="settings-section">
 				<h3>Appearance</h3>
 				<div class="theme-grid" role="group" aria-label="Color theme">
@@ -10007,7 +10232,15 @@
 								alert={!profileError}
 							>
 								{#snippet children(field)}
-									<input maxlength="80" autocomplete="name" bind:value={profileName} {...field} />
+									<input
+										maxlength="80"
+										autocomplete="name"
+										bind:value={profileName}
+										oninput={() => {
+											if (profileError) profileError = '';
+										}}
+										{...field}
+									/>
 								{/snippet}
 							</FormField>
 							<FormField
@@ -10024,6 +10257,9 @@
 										maxlength="254"
 										autocomplete="email"
 										bind:value={profileEmail}
+										oninput={() => {
+											if (profileError) profileError = '';
+										}}
 										{...field}
 									/>
 								{/snippet}
@@ -10045,6 +10281,9 @@
 										maxlength="128"
 										autocomplete="current-password"
 										bind:value={profileCurrentPassword}
+										oninput={() => {
+											if (profileError) profileError = '';
+										}}
 										{...field}
 									/>
 								{/snippet}
@@ -10086,6 +10325,9 @@
 										maxlength="128"
 										autocomplete="current-password"
 										bind:value={currentPassword}
+										oninput={() => {
+											if (passwordError) passwordError = '';
+										}}
 										{...field}
 									/>
 								{/snippet}
@@ -10105,6 +10347,9 @@
 										maxlength="128"
 										autocomplete="new-password"
 										bind:value={newPassword}
+										oninput={() => {
+											if (passwordError) passwordError = '';
+										}}
 										{...field}
 									/>
 								{/snippet}
@@ -10123,6 +10368,9 @@
 										maxlength="128"
 										autocomplete="new-password"
 										bind:value={confirmNewPassword}
+										oninput={() => {
+											if (passwordError) passwordError = '';
+										}}
 										{...field}
 									/>
 								{/snippet}
@@ -10145,45 +10393,57 @@
                         checking={voice.localChecking}
                         userId={user?.id}
                         {managedAuth}
+                        submitted={settingsSubmitted}
+                        requireComplete={voiceSetupRequired}
                         onsignin={openVoiceSignIn}
+                        onedit={() => {
+                            voiceSettingsTouched = true;
+                        }}
                     />
                 {:else}
                     <h3 id="voice-settings-heading" tabindex="-1">Voice input</h3>
                     {@render lazyStatus('voiceSettings', 'Loading voice settings…')}
                 {/if}
-			</div>
-			<div class="settings-section intelligence-settings">
-				{#if AIConnectionComponent}
-					<AIConnectionComponent
-						bind:preferences={kitchen.preferences}
-						bind:apiKey
-						{providers}
-						{accountModels}
-						{chatGPT}
-						activeAccount={activeChatGPTAccount}
-						signedIn={Boolean(user)}
-						{managedAuth}
-						busy={connectionBusy}
-						loading={catalogLoading}
-						{catalogError}
-						authorizationUrl={chatGPTAuthorizationUrl}
-						device={chatGPTDevice}
-						oncancel={cancelChatGPTDevice}
-						oncopycode={copyChatGPTDeviceCode}
-						onselect={(id) => changeConnection(id)}
-						onaccount={() => changeConnection()}
-						onconnect={connectChatGPT}
-						ondisconnect={disconnectChatGPT}
-						onrefresh={refreshAISettings}
-						onsignin={openAuthentication}
-						onoverride={(enabled) => {
-							if (enabled) void loadModelCatalog();
-						}}
-					/>
-				{:else}
-					<h3 id="ai-connection-heading" tabindex="-1">AI connection</h3>
-					{@render lazyStatus('aiConnection', 'Loading AI connection…')}
-				{/if}
+            </div>
+            <div class="settings-section intelligence-settings">
+                {#if AIConnectionComponent}
+                    <AIConnectionComponent
+                        bind:preferences={kitchen.preferences}
+                        bind:apiKey
+                        bind:budgetInvalid={aiBudgetInvalid}
+                        {providers}
+                        {accountModels}
+                        {chatGPT}
+                        activeAccount={activeChatGPTAccount}
+                        signedIn={Boolean(user)}
+                        {managedAuth}
+                        busy={connectionBusy}
+                        loading={catalogLoading}
+                        {catalogError}
+                        authorizationUrl={chatGPTAuthorizationUrl}
+                        device={chatGPTDevice}
+                        submitted={settingsSubmitted}
+                        requireComplete={aiSetupRequired}
+                        pendingContinuation={Boolean(pendingAIContinuation)}
+                        oncancel={cancelChatGPTDevice}
+                        oncopycode={copyChatGPTDeviceCode}
+                        onselect={(id) => changeConnection(id)}
+                        onaccount={() => changeConnection()}
+                        onconnect={connectChatGPT}
+                        ondisconnect={disconnectChatGPT}
+                        onrefresh={refreshAISettings}
+                        onsignin={openAuthentication}
+                        onedit={() => {
+                            aiSettingsTouched = true;
+                        }}
+                        onoverride={(enabled) => {
+                            if (enabled) void loadModelCatalog();
+                        }}
+                    />
+                {:else}
+                    <h3 id="ai-connection-heading" tabindex="-1">AI connection</h3>
+                    {@render lazyStatus('aiConnection', 'Loading AI connection…')}
+                {/if}
 			</div>
 
 			{#if hasSampleRecords}<div class="settings-section">
@@ -10256,7 +10516,7 @@
 					>{/if}{#if deferredInstall}<button
 						class="secondary"
 						onclick={() => deferredInstall.prompt()}>Install app</button
-					>{/if}<button class="primary" onclick={finishSettings}>Done <Check size={17} /></button>
+					>{/if}<button class="primary" onclick={confirmSettings}>Done <Check size={17} /></button>
 			</div>
 		{:else if modal === 'household' || modal === 'confirmJoin' || modal === 'removeMember' || modal === 'leave'}
 			<HouseholdDialogs
@@ -10272,6 +10532,7 @@
 				{joinCodeError}
 				{error}
 				{pendingUnsyncedExit}
+				onClearError={clearDialogError}
 				bind:joinCode
 				bind:formEl={dialogFormEl}
 				onAskRemoveMember={askRemoveMember}
@@ -10504,7 +10765,12 @@
 		{:else if modal === 'search'}<span class="dialog-spark">✳</span>
 			<h2>Find recipes online</h2>
 			<p class="muted">Search real recipes across the web, with links to the original creators.</p>
-			<form novalidate bind:this={dialogFormEl} onsubmit={internetSearch}>
+			<form
+				novalidate
+				bind:this={dialogFormEl}
+				onsubmit={internetSearch}
+				oninput={clearDialogError}
+			>
 				{#if !capabilities.recipeSearch}<p class="field-help" id="search-unavailable-help">
 						Web search is unavailable. Ask the server operator to enable online recipe search.
 					</p>{:else if !user}<p class="field-help" id="search-guest-help">
@@ -10530,6 +10796,7 @@
 						<input
 							bind:value={searchQuery}
 							maxlength="2000"
+							oninput={clearDialogError}
 							placeholder="Lemony weeknight pasta…"
 							{...field}
 						/>
