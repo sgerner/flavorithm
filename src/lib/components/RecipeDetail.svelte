@@ -321,8 +321,8 @@
 			<button class="secondary recipe-manage-button" onclick={toggleHidden}
 				>{recipe.hidden ? 'Restore' : 'Hide'}</button
 			>
-			{#if recipe.saved}<button class="secondary recipe-manage-button" onclick={edit}>Edit</button
-				><button class="text-button recipe-manage-button" onclick={remove}>Delete</button>{/if}
+			<button class="secondary recipe-manage-button" onclick={edit}>Edit</button>
+			<button class="text-button recipe-manage-button" onclick={remove}>Delete</button>
 		</div>
 		<p class="field-help" id="servings-help">
 			Enter 1–{MAX_SERVINGS.toLocaleString('en-US')} whole servings to scale ingredients, cook, plan,

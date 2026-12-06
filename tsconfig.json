@@ -1,7 +1,7 @@
 {
 	"extends": "$app/tsconfig",
 	"include": ["src", "tests", "*.ts", "*.js"],
-	"exclude": ["src/service-worker.ts"],
+	"exclude": ["src/service-worker.ts", "src/node-globals.d.ts"],
 	"compilerOptions": {
 		"allowJs": true,
 		"checkJs": true,

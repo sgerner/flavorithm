@@ -32,6 +32,7 @@ const ciWorkflowPath = resolve('.github/workflows/ci.yml');
 const securityWorkflowPath = resolve('.github/workflows/security.yml');
 const containerWorkflowPath = resolve('.github/workflows/container.yml');
 const dockerfilePath = resolve('Dockerfile');
+const composeOverridePath = resolve('deploy/skynet/compose.override.yml');
 const packageJsonPath = resolve('package.json');
 const agentsDocPath = resolve('AGENTS.md');
 const githubAutomationDocPath = resolve('docs/github-automation.md');
@@ -1022,19 +1023,16 @@ test('CI workflow runs unprefixed host smoke checks after npm run build and pres
 		);
 	}
 
-	assert.equal(
-		(workflow.match(/--read-only/g) ?? []).length,
-		3,
+	assert.ok(
+		(workflow.match(/--read-only/g) ?? []).length >= 3,
 		'CI readiness, HTTP smoke, and SSO smoke must all run in --read-only containers'
 	);
-	assert.equal(
-		(workflow.match(/--cap-drop ALL/g) ?? []).length,
-		3,
+	assert.ok(
+		(workflow.match(/--cap-drop ALL/g) ?? []).length >= 3,
 		'CI readiness, HTTP smoke, and SSO smoke must all drop Linux capabilities'
 	);
-	assert.equal(
-		(workflow.match(/--security-opt no-new-privileges:true/g) ?? []).length,
-		3,
+	assert.ok(
+		(workflow.match(/--security-opt no-new-privileges:true/g) ?? []).length >= 3,
 		'CI readiness, HTTP smoke, and SSO smoke must all enforce no-new-privileges'
 	);
 
@@ -1767,6 +1765,113 @@ test('security workflow and AGENTS.md audit the full lockfile at high severity w
 	assert.doesNotMatch(
 		agentsDoc,
 		/npm audit[^\n]*(?:--omit(?:=|\s+)dev|--production|--only(?:=|\s+)prod)/
+	);
+});
+
+test('CI workflow builds flavorithm-updater:ci, smoke-tests update.sh in a hardened socketless container, and stays aligned with AGENTS.md and docs/github-automation.md', () => {
+	const ciDoc = validateWorkflowYaml(
+		readFileSync(ciWorkflowPath, 'utf8'),
+		'.github/workflows/ci.yml'
+	);
+	const jobs = ciDoc.jobs as Record<string, { steps?: Array<{ name?: string; run?: string }> }>;
+	const steps = jobs.verify?.steps ?? [];
+
+	const updaterBuildIdx = steps.findIndex((step) =>
+		(step.run ?? '').includes(
+			'docker build --file deploy/skynet/Dockerfile.updater --tag flavorithm-updater:ci deploy/skynet'
+		)
+	);
+	assert.notEqual(
+		updaterBuildIdx,
+		-1,
+		'Expected CI workflow to build flavorithm-updater:ci from deploy/skynet/Dockerfile.updater with deploy/skynet context'
+	);
+
+	const updaterSmokeIdx = steps.findIndex((step) =>
+		(step.run ?? '').includes('/bin/sh /app/deploy/skynet/update.sh')
+	);
+	assert.notEqual(
+		updaterSmokeIdx,
+		-1,
+		'Expected CI workflow to smoke-test /app/deploy/skynet/update.sh in flavorithm-updater:ci'
+	);
+	assert.ok(
+		updaterSmokeIdx > updaterBuildIdx,
+		'Updater smoke test must run after building flavorithm-updater:ci'
+	);
+
+	const smokeRun = steps[updaterSmokeIdx]?.run ?? '';
+	assert.doesNotMatch(
+		smokeRun,
+		/\/var\/run\/docker\.sock/,
+		'Updater CI smoke test must not mount /var/run/docker.sock'
+	);
+
+	const composeOverride = readFileSync(composeOverridePath, 'utf8');
+	assert.ok(composeOverride.includes('read_only: true'));
+	assert.ok(composeOverride.includes('/tmp:rw,noexec,nosuid,size=32m'));
+	assert.ok(composeOverride.includes('/root/.docker:rw,noexec,nosuid,size=32m,mode=0700'));
+	assert.ok(composeOverride.includes('DAC_OVERRIDE'));
+	assert.ok(composeOverride.includes('FOWNER'));
+	assert.ok(composeOverride.includes('no-new-privileges:true'));
+
+	for (const requiredFragment of [
+		'--init',
+		'--network host',
+		'--read-only',
+		'--tmpfs /tmp:rw,noexec,nosuid,size=32m',
+		'--tmpfs /root/.docker:rw,noexec,nosuid,size=32m,mode=0700',
+		'--cap-drop ALL',
+		'--cap-add DAC_OVERRIDE',
+		'--cap-add FOWNER',
+		'--security-opt no-new-privileges:true',
+		'flavorithm-updater:ci',
+		'/bin/sh /app/deploy/skynet/update.sh',
+		'docker --version',
+		'docker compose version',
+		'git --version',
+		'curl --version',
+		'jq --version',
+		'exec /usr/local/bin/docker "$@"',
+		'GIT_CONFIG_KEY_0=url./origin.git.insteadOf',
+		'Flavorithm updated successfully',
+		'/state/deployed-state',
+		'trap cleanup EXIT'
+	]) {
+		assert.ok(
+			smokeRun.includes(requiredFragment),
+			`Expected CI updater smoke step to include '${requiredFragment}'`
+		);
+	}
+
+	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
+	const agentsLines = agentsDoc.split(/\r?\n/);
+	const containerStepLine = agentsLines.find((line) => line.startsWith('8. ')) ?? '';
+	const dockerAvailabilityLine =
+		agentsLines.find((line) => line.startsWith('- Docker availability:')) ?? '';
+	assert.ok(
+		containerStepLine.includes(
+			'`docker build --file deploy/skynet/Dockerfile.updater --tag flavorithm-updater:ci deploy/skynet`'
+		),
+		'Expected AGENTS.md step 8 to document flavorithm-updater:ci build command'
+	);
+	assert.ok(
+		containerStepLine.includes('`deploy/skynet/update.sh`') &&
+			containerStepLine.includes('`flavorithm-updater:ci`'),
+		'Expected AGENTS.md step 8 to document hardened flavorithm-updater:ci smoke check'
+	);
+	assert.ok(
+		dockerAvailabilityLine.includes(
+			'`docker build --file deploy/skynet/Dockerfile.updater --tag flavorithm-updater:ci deploy/skynet`'
+		),
+		'Expected AGENTS.md Docker availability note to mention flavorithm-updater:ci'
+	);
+
+	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
+	assert.ok(
+		automationDoc.includes('`flavorithm-updater:ci`') &&
+			automationDoc.includes('`deploy/skynet/update.sh`'),
+		'Expected docs/github-automation.md to document flavorithm-updater:ci build and update.sh smoke check'
 	);
 });
 
