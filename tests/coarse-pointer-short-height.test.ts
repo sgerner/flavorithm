@@ -329,6 +329,9 @@ test('portrait, household, and settings controls reach 44x44px minimums', () => 
 	const pageRules = parseCssRules(
 		extractSvelteStyle(readFileSync('src/routes/+page.svelte', 'utf8'))
 	);
+	const householdRules = parseCssRules(
+		extractSvelteStyle(readFileSync('src/lib/components/HouseholdDialogs.svelte', 'utf8'))
+	);
 	const voiceRules = parseCssRules(
 		extractSvelteStyle(readFileSync('src/lib/components/VoiceSettings.svelte', 'utf8'))
 	);
@@ -364,7 +367,7 @@ test('portrait, household, and settings controls reach 44x44px minimums', () => 
 	assert.ok(parsePx(mobileStarterBtn.get('min-height')) >= 44);
 
 	for (const selector of ['.member-remove', '.invite-row button']) {
-		const decls = mergedMediaDeclarations(pageRules, null, selector);
+		const decls = mergedMediaDeclarations(householdRules, null, selector);
 		assert.ok(parsePx(decls.get('min-width')) >= 44, `Expected >= 44px min-width on "${selector}"`);
 		assert.ok(
 			parsePx(decls.get('min-height')) >= 44,
