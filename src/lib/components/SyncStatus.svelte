@@ -199,7 +199,9 @@
 						: 'Session expired · Sign in again to sync'}</span
 				>
 			{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
-			{:else if busySyncing}<RefreshCw size={18} aria-hidden="true" /><span>Syncing your kitchen…</span>
+			{:else if busySyncing}<RefreshCw size={18} aria-hidden="true" /><span
+					>Syncing your kitchen…</span
+				>
 			{:else if pending}<span
 					>{error
 						? 'Kitchen sync failed. Your changes are pending.'
@@ -250,14 +252,21 @@
 				onclick={retry}>Retry sync</button
 			>
 		{/if}
-		{#if error && (!sessionExpired || error !== 'Authentication required')}<p class="error" role="alert">{error}</p>{/if}
-		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
+		{#if error && (!sessionExpired || error !== 'Authentication required')}<p
+				class="error"
+				role="alert"
+			>
+				{error}
+			</p>{/if}
+		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (Boolean(error) && (ready || error !== 'Could not load your kitchen.')) || error.includes('quarantined')) && !reviewOpen}
 			<button class="secondary" type="button" onclick={exportPending}
 				><Download size={16} /> Back up my changes</button
 			>
 		{/if}
 		{#if !sessionExpired && detachedRecovery && discardRecovery && !reviewOpen}
-			<button class="secondary" type="button" onclick={discardRecovery}>Discard recovery data</button>
+			<button class="secondary" type="button" onclick={discardRecovery}
+				>Discard recovery data</button
+			>
 		{/if}
 		{#if reviewOpen}
 			<div id={reviewPanelId} class="sync-review">

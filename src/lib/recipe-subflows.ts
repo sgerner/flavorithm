@@ -46,6 +46,11 @@ export function isRecipeDetailInert(modal: string, editingRecipe: Recipe | null)
 	return Boolean(modal || editingRecipe);
 }
 
+export function resolveSelectedRecipe(recipes: Recipe[], selectedId: string | null): Recipe | null {
+	if (!selectedId) return null;
+	return recipes.find((item) => item.id === selectedId) ?? null;
+}
+
 export function clearRecipeSubflowState(): RecipeSubflowReset {
 	return {
 		selectedId: null,

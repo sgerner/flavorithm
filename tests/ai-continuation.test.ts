@@ -3872,6 +3872,7 @@ test('household roster mutations, openLeaveHousehold, and clearActiveInvite pres
 		api.modal = 'household';
 		api.askRevokeInvite(firstInviteId);
 		assert.equal(api.confirmingInviteId, firstInviteId);
+		api.inviteCopied = true;
 		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
 		assert.equal(api.modal, '');
 		assert.equal(api.confirmingInviteId, '');

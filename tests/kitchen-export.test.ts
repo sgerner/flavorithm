@@ -55,6 +55,9 @@ function renderSyncStatusHtml(props: {
 	conflicts: SyncConflict[];
 	error?: string;
 	review?: boolean;
+	lastCheckedAt?: number | null;
+	revalidating?: boolean;
+	now?: number;
 }): string {
 	const SyncStatusServer = loadSvelteServerComponent(
 		syncStatusServerJs,

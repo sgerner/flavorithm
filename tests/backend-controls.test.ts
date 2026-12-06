@@ -237,6 +237,7 @@ test('auth and household endpoints expose status, hashed invites, and one-use ve
 	const householdGet = await householdRoute.GET({ locals: { user: owner.user } } as never);
 	assert.equal(householdGet.status, 200);
 	assert.deepEqual(await householdGet.json(), {
+		name: 'Route Owner’s household',
 		members: [{ id: owner.user.id, name: owner.user.name, email: owner.user.email, role: 'owner' }],
 		invites: [],
 		canManage: true

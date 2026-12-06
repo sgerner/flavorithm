@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 const db = await import('../src/lib/server/db.ts');
 const storage = await import('../src/lib/server/oauth-storage.ts');
@@ -1600,6 +1601,7 @@ test('GET /api/connections/chatgpt exposes hostShared only to hostAdmin and AICo
 			'./SearchPicker.svelte': { __esModule: true, default: noop },
 			'#lib/focus.ts': focusMod,
 			'#lib/form-validation.ts': formValidationMod,
+			'#lib/identity-headers.ts': identityHeadersMod,
 			'#lib/motion.ts': { revealMotion: () => ({}) },
 			'#lib/ai-connections.ts': aiConnectionsMod
 		};

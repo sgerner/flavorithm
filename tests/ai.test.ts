@@ -20,6 +20,7 @@ import {
 	parseDataImage,
 	parseModelJson,
 	readPublicModelCatalogVariant,
+	resolveChatGPTModelCatalog,
 	resetPublicModelCatalogCache,
 	runAIRequest,
 	transformModelCatalog,
@@ -27,6 +28,8 @@ import {
 	validateCaptureRecipeUrl,
 	withHostAIOverride
 } from '../src/lib/server/ai.ts';
+import { codexSubscriptionFetch } from '../src/lib/server/codex-device.ts';
+import { evictChatGPTModelCatalog } from '../src/lib/server/chatgpt-inference.ts';
 
 beforeEach(() => resetPublicModelCatalogCache());
 

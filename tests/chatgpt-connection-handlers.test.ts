@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
 import test from 'node:test';
+import ts from 'typescript';
+import { compile } from 'svelte/compiler';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
+import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import {
 	CHATGPT_OAUTH_POLL_INTERVAL_MS,
 	CHATGPT_OAUTH_TTL_MS,
@@ -13,11 +20,39 @@ import {
 	type ConnectionProvider
 } from '../src/lib/ai-connections.ts';
 import type { PendingAIContinuation } from '../src/lib/ai-continuation.ts';
-import type * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
+import * as butlerMod from '../src/lib/butler.ts';
+import * as butlerActionsMod from '../src/lib/butler-actions.ts';
+import * as butlerChatMod from '../src/lib/butler-chat.ts';
+import * as syncMod from '../src/lib/client-sync.ts';
+import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
+import * as coverUploadMod from '../src/lib/cover-upload.ts';
+import * as dataMod from '../src/lib/data.ts';
+import * as discoveryMod from '../src/lib/discovery.ts';
+import * as domainMod from '../src/lib/domain.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as focusMod from '../src/lib/focus.ts';
+import * as formValidationMod from '../src/lib/form-validation.ts';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
+import * as guestMod from '../src/lib/guest-storage.ts';
+import * as importSessionMod from '../src/lib/import-session.ts';
+import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
+import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
+import * as plannerMod from '../src/lib/planner.ts';
+import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
+import * as coverMod from '../src/lib/recipe-cover.ts';
+import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
+import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
+import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
+import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, User } from '../src/lib/types.ts';
+import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import type { ResumeDialog } from '../src/lib/voice-capture.ts';
+import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 import {
 	compileSvelteClientScript,
 	createPageModulePreset,
@@ -28,6 +63,11 @@ import {
 	readRepoFile,
 	svelteClient
 } from './helpers/svelte-vm-registry.ts';
+
+const nodeRequire = createRequire(import.meta.url);
+const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+const noopComponent = () => {};
+const iconProxy = new Proxy({}, { get: () => noopComponent });
 
 type ChatGPTAccountFixture = {
 	id: string;
@@ -1321,6 +1361,7 @@ test('AIConnection stages inline confirmations for personal disconnect and host 
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/focus.ts': focusMod,
 		'#lib/form-validation.ts': formValidationMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/motion.ts': { revealMotion: () => ({}) },
 		'./FormField.svelte': { __esModule: true, default: noopComponent },
 		'./HostAIDefault.svelte': { __esModule: true, default: noopComponent },
@@ -1446,6 +1487,7 @@ test('AIConnection stages inline confirmations for personal disconnect and host 
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/focus.ts': focusMod,
 		'#lib/form-validation.ts': formValidationMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/motion.ts': { revealMotion: () => ({}) },
 		'./FormField.svelte': { __esModule: true, default: noopComponent },
 		'./HostAIDefault.svelte': { __esModule: true, default: noopComponent },

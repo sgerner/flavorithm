@@ -18,6 +18,7 @@ import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
@@ -1165,6 +1166,7 @@ function compileClientSource(
 			'#lib/aria-labels.ts': ariaLabelsMod,
 			'#lib/focus.ts': focusMod,
 			'#lib/form-validation.ts': formValidationMod,
+			'#lib/identity-headers.ts': identityHeadersMod,
 			'#lib/motion.ts': {
 				backdropMotion: () => ({ duration: 0 }),
 				dialogMotion: () => ({ duration: 0 }),
@@ -1192,6 +1194,7 @@ function compileClientSource(
 			cancelAnimationFrame: mockWin.cancelAnimationFrame,
 			queueMicrotask,
 			setTimeout,
+			fetch: (...args: unknown[]) => (mockWin as any).fetch(...args),
 			clearTimeout
 		}
 	});
@@ -1220,6 +1223,7 @@ const RecipeDetail = compileClientComponent('src/lib/components/RecipeDetail.sve
 	'#lib/components/ToggleButton.svelte': componentModule(ToggleButton),
 	'#lib/discovery.ts': discoveryMod,
 	'#lib/form-validation.ts': formValidationMod,
+	'#lib/identity-headers.ts': identityHeadersMod,
 	'#lib/recipe-cover.ts': coverMod,
 	'#lib/recipe-draft.ts': recipeDraftMod,
 	'#lib/recipe-detail.ts': recipeDetailMod
@@ -3632,10 +3636,12 @@ test(
 					onDisconnectTrigger: () => void;
 				} = $props();
 
-				let preferences = $state(createInitialState().preferences);
-				preferences.provider = 'chatgpt';
-				preferences.chatgptAccountId = 'acct-1';
-				preferences.model = 'gpt-5-codex';
+				let preferences = $state({
+					...createInitialState().preferences,
+					provider: 'chatgpt',
+					chatgptAccountId: 'acct-1',
+					model: 'gpt-5-codex'
+				});
 				let apiKey = $state('');
 				let signedIn = $state(true);
 				let busy = $state(false);
@@ -3652,7 +3658,7 @@ test(
 				]);
 				let activeAccount = $derived(accounts.find((a) => a.id === preferences.chatgptAccountId));
 
-				onReady({
+				$effect(() => onReady({
 					get signedIn() { return signedIn; },
 					set signedIn(v: boolean) { signedIn = v; },
 					get busy() { return busy; },
@@ -3676,7 +3682,7 @@ test(
 					set hostModel(v: string | null) { hostModel = v; },
 					get disconnectCalls() { return disconnectCalls; },
 					get refreshCalls() { return refreshCalls; }
-				});
+				}));
 			</script>
 			<ModalDialog label="Settings" viewKey="settings" onclose={() => {}}>
 				<AIConnection
@@ -3862,6 +3868,7 @@ test(
 			confirmHostDisableBtn.focus();
 			confirmHostDisableBtn.dispatchEvent({ type: 'click', bubbles: true });
 			flushSync();
+			await flushMicrotasks();
 			assert.equal(hostRequests.length, 1);
 			assert.deepEqual(hostRequests[0], { action: 'host' });
 			assert.equal(confirmHostDisableBtn.getAttribute('aria-disabled'), 'true');

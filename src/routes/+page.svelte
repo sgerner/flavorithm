@@ -4282,6 +4282,7 @@
 			}
 			return;
 		}
+		kitchenSync.flushDeferredRevalidation();
 		await revalidateKitchen({ force: true });
 	}
 	function exportPendingChanges() {
@@ -4580,7 +4581,9 @@
 		try {
 			syncing = true;
 			const guestKitchenOnExpiry =
-				sessionExpired && authMode === 'register' ? restoreGuestKitchen(localStorage).kitchen : null;
+				sessionExpired && authMode === 'register'
+					? restoreGuestKitchen(localStorage).kitchen
+					: null;
 			const previousUser = user ? ($state.snapshot(user) as User) : null;
 			const previousOwner = statusOwner;
 			const {
@@ -10005,7 +10008,7 @@
 					<b>{nav.find((n) => n.id === page)?.name || 'Discover'}</b>
 				</div>
 				<div class="topbar-actions">
-			<ToggleButton
+					<ToggleButton
 						class="icon-button"
 						label="Dark color mode"
 						pressed={kitchen.preferences.dark}
@@ -10098,30 +10101,27 @@
 							>
 						</div>
 					</div>
-				{:else if stagedScanFile && modal !== 'pantry'}<div
-					class="scan-status"
-					in:revealMotion
-				>
-					<span
-						><Camera size={17} aria-hidden="true" /><span
-							>Photo staged: <b>{stagedScanFile.name}</b></span
-						></span
-					>
-					<div class="scan-status-actions">
-						<button class="secondary" type="button" onclick={openStagedScan}
-							>Review staged photo</button
-						><button
-							class="text-button"
-							type="button"
-							aria-label={prefixSafeLabel('Dismiss', 'staged photo notice')}
-							use:focusHandoff={{
-								target: `button[aria-label="${ACTION_LABELS.scanIngredients}"], .pantry-summary div button`,
-								fallback: '#kitchen-content'
-							}}
-							onclick={dismissStagedScan}>Dismiss</button
+				{:else if stagedScanFile && modal !== 'pantry'}<div class="scan-status" in:revealMotion>
+						<span
+							><Camera size={17} aria-hidden="true" /><span
+								>Photo staged: <b>{stagedScanFile.name}</b></span
+							></span
 						>
-					</div>
-				</div>{/if}
+						<div class="scan-status-actions">
+							<button class="secondary" type="button" onclick={openStagedScan}
+								>Review staged photo</button
+							><button
+								class="text-button"
+								type="button"
+								aria-label={prefixSafeLabel('Dismiss', 'staged photo notice')}
+								use:focusHandoff={{
+									target: `button[aria-label="${ACTION_LABELS.scanIngredients}"], .pantry-summary div button`,
+									fallback: '#kitchen-content'
+								}}
+								onclick={dismissStagedScan}>Dismiss</button
+							>
+						</div>
+					</div>{/if}
 				{#if page === 'discover' || page === 'saved'}
 					{#if page === 'discover' && showPreferenceSetupPrompt}<div
 							class="preference-setup-prompt"

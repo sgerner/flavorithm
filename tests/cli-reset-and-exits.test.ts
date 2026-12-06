@@ -30,6 +30,7 @@ import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
+import { readDetachedHouseholdRecovery } from '../src/lib/offline-sync.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -97,14 +98,22 @@ const pageHookCode = `
 		set user(value: User | null) { user = value; },
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
+		get resumeDialog() { return resumeDialog; },
+		set resumeDialog(value: any) { resumeDialog = value; },
 		get parentModal() { return parentModal; },
 		set parentModal(value: '' | 'settings' | 'taste' | 'household') { parentModal = value; },
 		get authMode() { return authMode; },
 		set authMode(value: string) { authMode = value; },
+		get name() { return name; },
+		set name(value: string) { name = value; },
 		get email() { return email; },
 		set email(value: string) { email = value; },
 		get password() { return password; },
 		set password(value: string) { password = value; },
+		get authInviteCode() { return authInviteCode; },
+		set authInviteCode(value: string) { authInviteCode = value; },
+		get pendingInviteSignupConfirm() { return pendingInviteSignupConfirm; },
+		get authServerTargets() { return authServerTargets; },
 		get deletePassword() { return deletePassword; },
 		set deletePassword(value: string) { deletePassword = value; },
 		get profileName() { return profileName; },
@@ -137,6 +146,10 @@ const pageHookCode = `
 		set joinCode(value: string) { joinCode = value; },
 		get inviteCode() { return inviteCode; },
 		set inviteCode(value: string) { inviteCode = value; },
+		get householdName() { return householdName; },
+		get householdNameDraft() { return householdNameDraft; },
+		set householdNameDraft(value: string) { householdNameDraft = value; },
+		get pendingJoinTarget() { return pendingJoinTarget; },
 		get inviteCopied() { return inviteCopied; },
 		set inviteCopied(value: boolean) { inviteCopied = value; },
 		get confirmCloseUncopiedInvite() { return confirmCloseUncopiedInvite; },
@@ -161,6 +174,7 @@ const pageHookCode = `
 		get toast() { return statusStore.state.toast?.message ?? ''; },
 		get kitchenSync() { return kitchenSync; },
 		openAuthentication,
+		authenticate,
 		openSettings,
 		confirmSettings,
 		keepEditingAccountForms,
@@ -172,6 +186,7 @@ const pageHookCode = `
 		deleteAccount,
 		household,
 		invite,
+		saveHouseholdName,
 		copyHouseholdInvite,
 		closeHouseholdWithoutCopyingInvite,
 		askRemoveMember,
@@ -235,6 +250,7 @@ function compileServerModule(
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
@@ -360,10 +376,20 @@ type PageTestApi = {
 	kitchen: AppState;
 	user: User | null;
 	modal: string;
+	resumeDialog: string;
 	parentModal: '' | 'settings' | 'taste' | 'household';
 	authMode: string;
+	name: string;
 	email: string;
 	password: string;
+	authInviteCode: string;
+	readonly pendingInviteSignupConfirm: boolean;
+	readonly authServerTargets: {
+		name: boolean;
+		email: boolean;
+		password: boolean;
+		inviteCode?: boolean;
+	};
 	deletePassword: string;
 	profileName: string;
 	profileEmail: string;
@@ -385,6 +411,9 @@ type PageTestApi = {
 	pendingAIContinuation: unknown;
 	joinCode: string;
 	inviteCode: string;
+	householdName: string;
+	householdNameDraft: string;
+	pendingJoinTarget: { householdName: string; ownerName: string } | null;
 	inviteCopied: boolean;
 	confirmCloseUncopiedInvite: boolean;
 	setInviteGuardBannerEl: (value: unknown) => void;
@@ -401,6 +430,9 @@ type PageTestApi = {
 	readonly toast: string;
 	readonly kitchenSync: ReturnType<typeof syncMod.createKitchenSync> | undefined;
 	openAuthentication: () => void;
+	authenticate: (
+		eventOrConfirm?: SubmitEvent | { confirmInviteReplace?: boolean }
+	) => Promise<void>;
 	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
 	confirmSettings: () => Promise<void>;
 	keepEditingAccountForms: () => Promise<void>;
@@ -412,6 +444,7 @@ type PageTestApi = {
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
 	household: () => Promise<void>;
 	invite: () => Promise<void>;
+	saveHouseholdName: (event?: Event) => Promise<void>;
 	copyHouseholdInvite: () => void;
 	closeHouseholdWithoutCopyingInvite: () => void;
 	askRemoveMember: (member: { id: string; name: string; email: string; role: string }) => void;
@@ -508,6 +541,7 @@ function mountClientPage(options: {
 		'#lib/planner.ts': plannerMod,
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
@@ -741,7 +775,7 @@ test('CLI recovery view wraps long commands on desktop/mobile CSS and copies wit
 			copiedText = text;
 		},
 		fetchHandler: async (url) => {
-			if (url === '/api/auth') {
+			if (url.startsWith('/api/auth')) {
 				return new Response(
 					JSON.stringify({
 						user: null,
@@ -827,7 +861,7 @@ test('password reset links scrub ?reset from URL, preserve tab-scoped reopen acr
 		localStorage: sharedLocalStorage,
 		sessionStorage: sharedSessionStorage,
 		fetchHandler: async (url) => {
-			if (url === '/api/auth') {
+			if (url.startsWith('/api/auth')) {
 				return new Response(
 					JSON.stringify({
 						user: activeUser,
@@ -902,7 +936,7 @@ test('password reset links scrub ?reset from URL, preserve tab-scoped reopen acr
 		localStorage: sharedLocalStorage,
 		sessionStorage: sharedSessionStorage,
 		fetchHandler: async (url, init) => {
-			if (url === '/api/auth' && (!init?.method || init.method === 'GET')) {
+			if (url.startsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: activeUser,
@@ -912,7 +946,7 @@ test('password reset links scrub ?reset from URL, preserve tab-scoped reopen acr
 					{ status: 200, headers: { 'Content-Type': 'application/json' } }
 				);
 			}
-			if (url === '/api/auth' && init?.method === 'POST') {
+			if (url.startsWith('/api/auth') && init?.method === 'POST') {
 				const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
 				assert.equal(body.action, 'resetPassword');
 				assert.equal(body.token, 'secret-reset-token-999');
@@ -998,7 +1032,7 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 	const tab = mountClientPage({
 		localStorage,
 		fetchHandler: async (url, init) => {
-			if (url === '/api/auth' && (!init?.method || init.method === 'GET')) {
+			if (url.startsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: currentUser,
@@ -1008,7 +1042,7 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 					{ status: 200, headers: { 'Content-Type': 'application/json' } }
 				);
 			}
-			if (url === '/api/auth' && init?.method === 'POST') {
+			if (url.startsWith('/api/auth') && init?.method === 'POST') {
 				const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
 				if (body.action === 'logout') {
 					if (!tab.api.online) throw new TypeError('Failed to fetch');
@@ -1116,6 +1150,13 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 		const readPendingExit = () => tab.api.pendingUnsyncedExit;
 		await flushAsync();
 		assert.equal(tab.api.user?.householdId, 'home-1');
+		assert.equal(localStorage.getItem(otherHouseholdPendingKey), null);
+		assert.deepEqual(
+			readDetachedHouseholdRecovery(localStorage, { id: 'chef-exit' }).map(
+				(entry) => entry.householdId
+			),
+			['home-other']
+		);
 
 		// 1. Conflict-stalled household join: blocked without backup -> inline prompt -> unlocked after backup -> invalidated by newer edit -> unlocked via explicit discard across confirm_replace.
 		conflictMode = true;
@@ -1124,6 +1165,7 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 		tab.api.modal = 'household';
 		tab.api.joinCode = 'ABCD-EFGH-JKLM';
 		await tab.api.join();
+		await flushAsync();
 		assert.equal(readPendingExit()?.kind, 'join');
 
 		const joinPromptHtml = renderPageSsr((ssr) => {
@@ -1161,7 +1203,12 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 				`Expected departing household home-1 pending key ${key} to be discarded`
 			);
 		}
-		assert.equal(localStorage.getItem(otherHouseholdPendingKey), '{"preserved":true}');
+		assert.deepEqual(
+			readDetachedHouseholdRecovery(localStorage, { id: 'chef-exit' }).map(
+				(entry) => entry.householdId
+			),
+			['home-other']
+		);
 		assert.ok(localStorage.getItem('flavorithm-guest-kitchen'));
 
 		// 2. Conflict-stalled household leave: blocked -> export backup -> immediate leave without needing discard.
@@ -1228,7 +1275,7 @@ test('reconnecting online and editing the kitchen after a blocked sign-out attem
 
 	const tab = mountClientPage({
 		fetchHandler: async (url, init) => {
-			if (url === '/api/auth' && (!init?.method || init.method === 'GET')) {
+			if (url.startsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: signedInUser,
@@ -1318,7 +1365,7 @@ test('Settings guards dirty Account profile and Change password fields on Done, 
 	};
 	const tab = mountClientPage({
 		fetchHandler: async (url) => {
-			if (url === '/api/auth') {
+			if (url.startsWith('/api/auth')) {
 				return new Response(
 					JSON.stringify({
 						user: signedInUser,
@@ -1525,7 +1572,7 @@ test('onboarding, delete, confirmJoin, removeMember, and leave restore parentMod
 			copiedClipboard = text;
 		},
 		fetchHandler: async (url, init) => {
-			if (url === '/api/auth' && (!init?.method || init.method === 'GET')) {
+			if (url.startsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: ownerUser,
@@ -1534,6 +1581,13 @@ test('onboarding, delete, confirmJoin, removeMember, and leave restore parentMod
 					}),
 					{ status: 200, headers: { 'Content-Type': 'application/json' } }
 				);
+			}
+			if (url === '/api/state' && init?.method === 'PUT') {
+				const body = JSON.parse(String(init.body ?? '{}')) as { state: AppState };
+				return new Response(JSON.stringify({ state: body.state }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json', etag: '"v2"' }
+				});
 			}
 			if (url === '/api/state') {
 				return new Response(
@@ -1690,6 +1744,9 @@ test('onboarding, delete, confirmJoin, removeMember, and leave restore parentMod
 		assert.equal(tab.api.deletePassword, '');
 
 		// 3. Household confirmations (confirmJoin, removeMember, leave) restore Your household when opened there, and close to '' when opened directly
+		tab.api.kitchenSync?.discardPending(ownerUser);
+		tab.api.kitchenSync?.initialize(ownerUser, createNewUserState(), 'v2');
+		await flushAsync();
 		await tab.api.household();
 		await flushAsync();
 		assert.equal(tab.api.modal, 'household');
@@ -1700,23 +1757,28 @@ test('onboarding, delete, confirmJoin, removeMember, and leave restore parentMod
 		tab.api.handleWindowKeydown({ key: 'Escape' });
 		assert.equal(tab.api.modal, 'household');
 		assert.equal(tab.api.memberToRemove, null);
+		await flushAsync();
 
 		tab.api.joinCode = 'ABCD-EFGH-JKLM';
+		await tab.api.exportKitchen();
 		await tab.api.join();
 		assert.equal(tab.api.modal, 'confirmJoin');
 		assert.equal(tab.api.parentModal, 'household');
 		tab.api.closeDialog();
 		assert.equal(tab.api.modal, 'household');
+		await flushAsync();
 
 		await tab.api.openLeaveHousehold();
 		assert.equal(tab.api.modal, 'leave');
 		assert.equal(tab.api.parentModal, 'household');
 		tab.api.handleWindowKeydown({ key: 'Escape' });
 		assert.equal(tab.api.modal, 'household');
+		await flushAsync();
 
 		// Direct openLeaveHousehold when modal === '' -> Escape closes to ''
 		tab.api.closeDialog();
 		assert.equal(tab.api.modal, '');
+		await flushAsync();
 		await tab.api.openLeaveHousehold();
 		assert.equal(tab.api.modal, 'leave');
 		assert.equal(tab.api.parentModal, '');
@@ -2066,7 +2128,7 @@ test('guest My household announces guidance, clears on unauthenticated close, an
 
 	const tab = mountClientPage({
 		fetchHandler: async (url, init) => {
-			if (url === '/api/auth' && (!init?.method || init.method === 'GET')) {
+			if (url.startsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: currentUser,
@@ -2076,7 +2138,7 @@ test('guest My household announces guidance, clears on unauthenticated close, an
 					{ status: 200, headers: { 'Content-Type': 'application/json' } }
 				);
 			}
-			if (url === '/api/auth' && init?.method === 'POST') {
+			if (url.startsWith('/api/auth') && init?.method === 'POST') {
 				const body = JSON.parse(String(init.body ?? '{}')) as {
 					action: string;
 					name?: string;

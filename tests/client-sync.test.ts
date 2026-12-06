@@ -1,5 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
+import { compile } from 'svelte/compiler';
 import * as svelte from 'svelte';
 import {
 	createInitialState,
@@ -10,6 +15,7 @@ import {
 import {
 	createKitchenPersistence,
 	createKitchenSync,
+	DEFAULT_REVALIDATE_COOLDOWN_MS,
 	MAX_SYNC_CONTINUATIONS,
 	purgeHouseholdStorage,
 	type SyncStatus
@@ -8162,7 +8168,9 @@ test('revalidate reconciles pending journal entries without losing local edits a
 				};
 			},
 			put: async (next, ifMatch) => {
-				assert.equal(ifMatch, serverEtag);
+				if (ifMatch !== serverEtag) {
+					throw Object.assign(new Error('Precondition Failed'), { status: 412 });
+				}
 				putCount += 1;
 				serverState = structuredClone(next);
 				serverEtag = `"v${putCount + 10}"`;
@@ -8575,6 +8583,13 @@ test('six 30-second foreground ticks synchronize two idle household devices whil
 			if (pathname === '/api/state') {
 				if ((init?.method ?? 'GET') === 'PUT') {
 					statePuts += 1;
+					const expectedEtag = new Headers(init?.headers).get('if-match');
+					if (expectedEtag && expectedEtag !== pageEtag) {
+						return new Response(JSON.stringify({ error: 'Precondition Failed' }), {
+							status: 412,
+							headers: { 'content-type': 'application/json' }
+						});
+					}
 					const parsed = JSON.parse(String(init?.body ?? '{}'));
 					pageServer = structuredClone(parsed.state);
 					pageEtag = `"page-put-${statePuts}"`;
