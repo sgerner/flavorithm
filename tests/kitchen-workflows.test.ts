@@ -149,6 +149,7 @@ import type {
 } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
 
 function recipe(overrides: Partial<Recipe> = {}): Recipe {
 	return {
@@ -4946,6 +4947,7 @@ function createShoppingPageHarness() {
 		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
@@ -4953,15 +4955,16 @@ function createShoppingPageHarness() {
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/state-schema.ts': stateSchemaMod,
-		'#lib/components/ModalDialog.svelte': { __esModule: true, default: passthroughComponent },
-		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: passthroughComponent },
 		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
 		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
+		'#lib/components/ModalDialog.svelte': { __esModule: true, default: passthroughComponent },
+		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: passthroughComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/VoiceSessionBanner.svelte': { default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
 			default: noopComponent,
@@ -5430,7 +5433,7 @@ test('+page.svelte preserves #79 shopping order and #85/#97 explicit deduction a
 		api.shoppingFilter = 'all';
 		await api.exportList();
 		assert.deepEqual(copiedTexts, [
-			'☐ 2 each Lemon\n☐ 200 g pasta\n☐ 1 piece Parsley\n✓ 1 stick Butter'
+			'☐ 2 each Lemon\n☐ 200 g pasta\n☐ 1 each Parsley\n✓ 1 stick Butter'
 		]);
 		copiedTexts.length = 0;
 

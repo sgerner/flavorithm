@@ -35,10 +35,12 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
+import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
 
 const {
 	HANDOFF_FOCUSABLE_SELECTOR,
@@ -1155,6 +1157,7 @@ function compileClientSource(
 	const modMap: Record<string, unknown> = {
 		svelte: svelteClientIndex,
 		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': nodeRequire('svelte/internal/init-operations'),
 		'svelte/internal/client': svelteInternalClient,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
@@ -2676,7 +2679,7 @@ test(
 			},
 			'svelte/internal/client': svelteInternalClient,
 			'svelte/internal/disclose-version': {},
-			'svelte/internal/init-operations': {},
+			'svelte/internal/init-operations': nodeRequire('svelte/internal/init-operations'),
 			'@lucide/svelte': iconProxy,
 			'./BasilAvatar.svelte': { default: noop },
 			'./ChatMarkdown.svelte': { default: noop },
@@ -2855,7 +2858,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': svelteInternalClient,
 		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': {},
+		'svelte/internal/init-operations': nodeRequire('svelte/internal/init-operations'),
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
@@ -2889,12 +2892,14 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/state-schema.ts': stateSchemaMod,
 		'#lib/status.ts': statusMod,
 		'#lib/components/ModalDialog.svelte': { default: noop },
 		'#lib/components/AccountDialogs.svelte': { default: noop },
@@ -2912,6 +2917,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/components/ToggleButton.svelte': { default: noop },
 		'#lib/components/DisclosureButton.svelte': { default: noop },
 		'#lib/components/AIConnection.svelte': { default: noop },
+		'#lib/components/VoiceSessionBanner.svelte': { default: noop },
 		'#lib/components/VoiceSettings.svelte': { default: noop },
 		'#lib/components/RecipeImport.svelte': {
 			default: noop,
