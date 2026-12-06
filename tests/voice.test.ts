@@ -4122,3 +4122,19 @@ test('parseQuickShoppingItems splits voice lists, preserves commas in typed mode
 		error: 'Enter a quantity above zero.'
 	});
 });
+
+test('resolveClosedDialog resumes household only when signed in and clears household resume for unauthenticated guests', () => {
+	for (const fn of [voiceConfigMod.resolveClosedDialog, voiceCaptureMod.resolveClosedDialog]) {
+		assert.deepEqual(fn('auth', 'household', false), { modal: '', resumeDialog: '' });
+		assert.deepEqual(fn('auth', 'household'), { modal: '', resumeDialog: '' });
+		assert.deepEqual(fn('recover', 'household', false), { modal: '', resumeDialog: '' });
+		assert.deepEqual(fn('settings', 'household', false), { modal: '', resumeDialog: '' });
+		assert.deepEqual(fn('onboarding', 'household', false), { modal: '', resumeDialog: '' });
+		assert.deepEqual(fn('auth', 'household', true), { modal: 'household', resumeDialog: '' });
+		assert.deepEqual(fn('recover', 'household', true), {
+			modal: 'household',
+			resumeDialog: ''
+		});
+		assert.deepEqual(fn('household', 'household', true), { modal: '', resumeDialog: '' });
+	}
+});

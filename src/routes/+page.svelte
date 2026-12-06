@@ -57,6 +57,7 @@
 		focusFirstInvalid,
 		validatePantryDraft,
 		validateEmail,
+		validateHouseholdName,
 		validateInviteCode,
 		validateLeftoverServings,
 		validateMealDate,
@@ -423,6 +424,7 @@
 		createScopedWorkflow,
 		entitledChatGPTAccountId,
 		entitledChatGPTAccountKey,
+		hasGuestKitchenEdits,
 		hasKitchenUndoDelta,
 		isConnectivityLogoutError,
 		mergeKitchenUndo,
@@ -1076,11 +1078,18 @@
 			formSubmitted = false;
 			settingsSubmitted = false;
 			authErrorStatus = null;
+			pendingInviteSignupConfirm = false;
+			householdRenameSubmitted = false;
+			householdRenameError = '';
+			if (modal !== 'confirmJoin') pendingJoinTarget = null;
 		}
 	});
 	function clearDialogError() {
 		if (error) error = '';
 		authErrorStatus = null;
+		if (pendingInviteSignupConfirm && !authInviteCode.trim()) {
+			pendingInviteSignupConfirm = false;
+		}
 	}
 	$effect(() => {
 		if (generateBusy && modal !== 'generate') {
@@ -1250,6 +1259,11 @@
 		shoppingFilter = 'all';
 		shoppingSourceFilter = 'all';
 		trackedScopes = [];
+		householdName = '';
+		householdNameDraft = '';
+		householdRenameSubmitted = false;
+		householdRenameError = '';
+		pendingJoinTarget = null;
 		hideConflictingRecipes = false;
 		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
 		pendingSyncEchoJson = null;
@@ -1545,6 +1559,9 @@
 	let name = $state('');
 	let email = $state('');
 	let password = $state('');
+	let authInviteCode = $state('');
+	let pendingInviteSignupConfirm = $state(false);
+	let guestBackedUpJson: string | null = null;
 	let error = $state('');
 	let apiKey = $state('');
 	let voice = $state(createInitialVoiceSnapshot());
@@ -1811,6 +1828,12 @@
 	});
 	type HouseholdMember = { id: string; name: string; email: string; role: string };
 	type HouseholdInvite = { inviteId: string; expiresAt: number };
+	let householdName = $state('');
+	let householdNameDraft = $state('');
+	let householdRenameSubmitted = $state(false);
+	let householdRenameError = $state('');
+	let householdRenameFormEl = $state<HTMLElement | undefined>();
+	let pendingJoinTarget = $state<{ householdName: string; ownerName: string } | null>(null);
 	let members = $state<HouseholdMember[]>([]);
 	let householdInvites = $state<HouseholdInvite[]>([]);
 	let canManageHousehold = $state(false);
@@ -1947,8 +1970,16 @@
 			? validatePassword(password, authMode === 'register' ? 'register' : 'login')
 			: ''
 	);
+	let authInviteCodeError = $derived(
+		formSubmitted &&
+			modal === 'auth' &&
+			authMode === 'register' &&
+			authInviteCode.trim().length > 100
+			? 'Invite codes must be 100 characters or fewer.'
+			: ''
+	);
 	let authValidationSummary = $derived(
-		authNameError || authEmailError || authPasswordError
+		authNameError || authEmailError || authPasswordError || authInviteCodeError
 			? 'Fix the highlighted account fields before continuing.'
 			: ''
 	);
@@ -1956,6 +1987,11 @@
 		modal === 'auth' && error
 			? classifyAuthServerError(authMode, error, authErrorStatus)
 			: { name: false, email: false, password: false }
+	);
+	let householdNameError = $derived(
+		householdRenameSubmitted && modal === 'household'
+			? validateHouseholdName(householdNameDraft)
+			: ''
 	);
 	let deletePasswordError = $derived(
 		formSubmitted && modal === 'delete' ? validatePassword(deletePassword, 'delete') : ''
@@ -3386,6 +3422,8 @@
 			throw Object.assign(new Error(message), {
 				status: response.status,
 				...(typeof data?.code === 'string' ? { code: data.code } : {}),
+				...(typeof data?.householdName === 'string' ? { householdName: data.householdName } : {}),
+				...(typeof data?.ownerName === 'string' ? { ownerName: data.ownerName } : {}),
 				...(retryAfter !== undefined ? { retryAfter } : {})
 			});
 		}
@@ -4427,41 +4465,75 @@
 		});
 	}
 
-	async function authenticate(event: SubmitEvent) {
-		event.preventDefault();
+	async function authenticate(eventOrConfirm?: SubmitEvent | { confirmInviteReplace?: boolean }) {
+		if (
+			eventOrConfirm &&
+			typeof eventOrConfirm === 'object' &&
+			'preventDefault' in eventOrConfirm
+		) {
+			eventOrConfirm.preventDefault();
+		}
 		if (busy) return;
 		if (managedAuth) {
 			openAuthentication();
 			return;
 		}
+		const confirmInviteReplace = Boolean(
+			eventOrConfirm &&
+			typeof eventOrConfirm === 'object' &&
+			!('preventDefault' in eventOrConfirm) &&
+			eventOrConfirm.confirmInviteReplace
+		);
 		error = '';
 		authErrorStatus = null;
 		const nameErr = authMode === 'register' ? validateRegistrationName(name) : '';
 		const emailErr = validateEmail(email, authMode === 'register' ? 'register' : 'login');
 		const passErr = validatePassword(password, authMode === 'register' ? 'register' : 'login');
-		if (nameErr || emailErr || passErr) {
+		const inviteErr =
+			authMode === 'register' && authInviteCode.trim().length > 100
+				? 'Invite codes must be 100 characters or fewer.'
+				: '';
+		if (nameErr || emailErr || passErr || inviteErr) {
 			formSubmitted = true;
 			await tick();
 			focusFirstInvalid(dialogFormEl);
 			return;
 		}
 		formSubmitted = false;
+		const hadShoppingEdit = Boolean(editingShoppingId);
+		const hadPantryDraft = Boolean(pantryDraft);
+		commitInlineEdits();
+		clearTimeout(saveTimer);
+		const committedInlineEdit = hadShoppingEdit || (hadPantryDraft && !pantryDraft);
+		if (!user && !managedAuth && committedInlineEdit) {
+			kitchenPersistence?.persist();
+		}
+		kitchenPersistence?.flush({ allowBeforeGuestReady: !managedAuth });
+		const trimmedInviteCode = authMode === 'register' ? authInviteCode.trim() : '';
+		const currentGuestBackupSnapshot = !user
+			? JSON.stringify(sanitizeKitchenState($state.snapshot(kitchen) as AppState))
+			: null;
+		const hasMatchingGuestBackup = Boolean(
+			currentGuestBackupSnapshot && guestBackedUpJson === currentGuestBackupSnapshot
+		);
+		if (
+			!user &&
+			authMode === 'register' &&
+			trimmedInviteCode &&
+			!confirmInviteReplace &&
+			!hasMatchingGuestBackup &&
+			hasGuestKitchenEdits(kitchen, currentCalendarNow())
+		) {
+			pendingInviteSignupConfirm = true;
+			return;
+		}
+		pendingInviteSignupConfirm = false;
 		busy = true;
 		let resumeAfterAuth = false;
 		try {
 			syncing = true;
-			const hadShoppingEdit = Boolean(editingShoppingId);
-			const hadPantryDraft = Boolean(pantryDraft);
-			commitInlineEdits();
-			clearTimeout(saveTimer);
-			const isRegister = authMode === 'register';
 			const guestKitchenOnExpiry =
-				sessionExpired && isRegister ? restoreGuestKitchen(localStorage).kitchen : null;
-			const committedInlineEdit = hadShoppingEdit || (hadPantryDraft && !pantryDraft);
-			if (!user && !managedAuth && committedInlineEdit) {
-				kitchenPersistence?.persist();
-			}
-			kitchenPersistence?.flush({ allowBeforeGuestReady: !managedAuth });
+				sessionExpired && authMode === 'register' ? restoreGuestKitchen(localStorage).kitchen : null;
 			const previousUser = user ? ($state.snapshot(user) as User) : null;
 			const previousOwner = statusOwner;
 			const {
@@ -4470,9 +4542,16 @@
 				stateLoaded
 			} = await runLocalAuthenticateWorkflow({
 				authMode,
+				inviteCode: trimmedInviteCode || undefined,
 				getKitchen: () => guestKitchenOnExpiry ?? kitchen,
 				authenticateRequest: () =>
-					request('/api/auth', { action: authMode, name, email, password }),
+					request('/api/auth', {
+						action: authMode,
+						name,
+						email,
+						password,
+						...(trimmedInviteCode ? { inviteCode: trimmedInviteCode } : {})
+					}),
 				onAuthenticated: (nextUser, initialKitchen, newAccountBaseline) => {
 					kitchenPersistence?.cancel();
 					const nextOwner = `${nextUser.id}:${nextUser.householdId}`;
@@ -4500,8 +4579,15 @@
 					nutritionWorkflow.cancel();
 					searchWorkflow.cancel();
 					password = '';
+					authInviteCode = '';
+					pendingInviteSignupConfirm = false;
+					guestBackedUpJson = null;
 					showStarter = false;
 					clearHouseholdViewState();
+					if (nextUser.householdName) {
+						householdName = nextUser.householdName;
+						householdNameDraft = nextUser.householdName;
+					}
 					stateEtag = null;
 					trackedScopes = activeMealPlanScopes(initialKitchen.shopping);
 					kitchen = initialKitchen;
@@ -4514,7 +4600,9 @@
 						pantryInput = '';
 						importSession = emptyImportSession();
 						shoppingText = '';
-						resumeDialog = '';
+						if (previousUser || resumeDialog !== 'household') {
+							resumeDialog = '';
+						}
 					}
 					syncStatusOwner(true);
 					kitchenSync?.prepare(nextUser, newAccountBaseline ? { newAccountBaseline } : undefined);
@@ -4571,6 +4659,9 @@
 				const target = resumeDialog;
 				resumeDialog = '';
 				openModal(target);
+				if (target === 'household') {
+					await runHouseholdMutation(refreshHousehold);
+				}
 			} else {
 				openModal('');
 			}
@@ -7943,10 +8034,22 @@
 		inviteCode = '';
 	}
 	function applyHouseholdRoster(data: {
+		name?: string;
 		members?: HouseholdMember[];
 		invites?: HouseholdInvite[];
 		canManage?: boolean;
 	}) {
+		const nextName =
+			typeof data.name === 'string' && data.name.trim()
+				? data.name.trim()
+				: (user?.householdName ?? '');
+		householdName = nextName;
+		householdNameDraft = nextName;
+		householdRenameSubmitted = false;
+		householdRenameError = '';
+		if (user && nextName && user.householdName !== nextName) {
+			user = { ...user, householdName: nextName };
+		}
 		members = data.members ?? [];
 		householdInvites = data.invites ?? [];
 		canManageHousehold = Boolean(data.canManage);
@@ -7962,6 +8065,35 @@
 				!householdInvites.some((invite) => invite.inviteId === confirmingInviteId))
 		) {
 			confirmingInviteId = '';
+		}
+	}
+	async function saveHouseholdName(event?: Event) {
+		event?.preventDefault?.();
+		if (!canManageHousehold || householdBusy) return;
+		householdRenameError = '';
+		if (validateHouseholdName(householdNameDraft)) {
+			householdRenameSubmitted = true;
+			await tick();
+			focusFirstInvalid(householdRenameFormEl);
+			return;
+		}
+		householdRenameSubmitted = false;
+		const trimmed = householdNameDraft.trim();
+		if (householdName && trimmed === householdName.trim()) return;
+		householdBusy = true;
+		try {
+			const data = await request('/api/household', {
+				action: 'rename',
+				name: trimmed
+			});
+			applyHouseholdRoster(data);
+			notify('Household name updated.');
+		} catch (e) {
+			householdRenameError = (e as Error).message;
+			await tick();
+			focusFirstInvalid(householdRenameFormEl);
+		} finally {
+			householdBusy = false;
 		}
 	}
 	async function refreshHousehold() {
@@ -7985,7 +8117,16 @@
 		mobileNav = false;
 		if (!requireActiveHouseholdSession()) return;
 		if (!user) {
+			pendingAIContinuation = null;
+			pendingVoiceContinuation = null;
+			const shouldAnnounceGuidance = installationAuthMode === 'local';
 			openAuthentication();
+			if (modal === 'auth') {
+				resumeDialog = 'household';
+				if (shouldAnnounceGuidance) {
+					notify('Sign in or create an account to manage your household or enter an invite code.');
+				}
+			}
 			return;
 		}
 		openModal('household');
@@ -8075,6 +8216,7 @@
 	}
 	async function executeHouseholdTransition(
 		mutateHousehold: () => Promise<{
+			name?: string;
 			user?: User | null;
 			state?: AppState | null;
 			etag?: string | null;
@@ -8221,11 +8363,20 @@
 				scheduleAutoSyncIfReady();
 				return;
 			}
-			const err = e as Error & { status?: number; code?: string };
+			const err = e as Error & {
+				status?: number;
+				code?: string;
+				householdName?: string;
+				ownerName?: string;
+			};
 			if (!confirmed && err.status === 409 && err.code === 'confirm_replace') {
 				error = '';
 				joinDiscardConfirmed = discardUnsynced;
 				pendingUnsyncedExit = null;
+				pendingJoinTarget = {
+					householdName: err.householdName ?? '',
+					ownerName: err.ownerName ?? ''
+				};
 				modal = 'confirmJoin';
 				scheduleAutoSyncIfReady();
 				return;
@@ -8513,6 +8664,9 @@
 					resumeDialog = next.resumeDialog;
 					if (next.onboardingStatus) kitchen.preferences.onboardingStatus = next.onboardingStatus;
 					openModal(next.modal);
+					if (next.modal === 'household' && user) {
+						void runHouseholdMutation(refreshHousehold);
+					}
 				}
 			}
 		}
@@ -8531,6 +8685,7 @@
 				inviteCode,
 				currentInviteId,
 				resumeDialog,
+				signedIn: Boolean(user),
 				onboardingStatus: kitchen.preferences.onboardingStatus
 			})
 		);
@@ -8570,6 +8725,7 @@
 			inviteCode,
 			currentInviteId,
 			resumeDialog,
+			signedIn: Boolean(user),
 			onboardingStatus: kitchen.preferences.onboardingStatus
 		});
 		if (result.dismissed === 'modal') {
@@ -8978,6 +9134,11 @@
 				kitchenSync?.markBackedUp?.(exportedBackupPayload);
 				if (pendingUnsyncedExit && kitchenSync?.hasMatchingBackup?.()) {
 					pendingUnsyncedExit = null;
+				}
+			} else if (!currentUser && !user) {
+				guestBackedUpJson = JSON.stringify(sanitizeKitchenState(currentState));
+				if (pendingInviteSignupConfirm) {
+					pendingInviteSignupConfirm = false;
 				}
 			}
 			notify(result.notice);
@@ -11106,8 +11267,10 @@
 				{authNameError}
 				{authEmailError}
 				{authPasswordError}
+				{authInviteCodeError}
 				{authServerTargets}
 				{authValidationSummary}
+				{pendingInviteSignupConfirm}
 				{deletePasswordError}
 				{resetPasswordError}
 				{recoverEmailError}
@@ -11119,19 +11282,29 @@
 				bind:name
 				bind:email
 				bind:password
+				bind:authInviteCode
 				bind:deletePassword
 				bind:formEl={dialogFormEl}
 				onAuthenticate={authenticate}
+				onConfirmInviteSignup={() => void authenticate({ confirmInviteReplace: true })}
+				onCancelInviteSignup={() => {
+					pendingInviteSignupConfirm = false;
+				}}
+				onExportKitchen={() => {
+					if (!busy) void exportKitchen();
+				}}
 				onDeleteAccount={deleteAccount}
 				onRecover={recover}
 				onOpenRecover={() => {
 					modal = 'recover';
 					formSubmitted = false;
+					pendingInviteSignupConfirm = false;
 					error = '';
 				}}
 				onReopenReset={() => {
 					modal = 'reset';
 					formSubmitted = false;
+					pendingInviteSignupConfirm = false;
 					error = '';
 				}}
 				onDismissReset={clearPendingResetToken}
@@ -11143,12 +11316,14 @@
 					modal = 'auth';
 					authMode = 'login';
 					formSubmitted = false;
+					pendingInviteSignupConfirm = false;
 					error = '';
 				}}
 				onToggleAuthMode={() => {
 					authMode = authMode === 'register' ? 'login' : 'register';
 					formSubmitted = false;
 					authErrorStatus = null;
+					pendingInviteSignupConfirm = false;
 					error = '';
 				}}
 			/>
@@ -11741,6 +11916,7 @@
 			<HouseholdDialogs
 				{modal}
 				{user}
+				{householdName}
 				{members}
 				{householdInvites}
 				{canManageHousehold}
@@ -11749,11 +11925,21 @@
 				{inviteCode}
 				bind:confirmingInviteId
 				{memberToRemove}
+				{householdNameError}
+				{householdRenameError}
 				{joinCodeError}
 				{error}
+				targetHouseholdName={pendingJoinTarget?.householdName ?? ''}
+				targetOwnerName={pendingJoinTarget?.ownerName ?? ''}
 				{pendingUnsyncedExit}
 				onClearError={clearDialogError}
+				onClearRenameError={() => {
+					if (householdRenameError) householdRenameError = '';
+				}}
+				onRenameHousehold={saveHouseholdName}
+				bind:householdNameDraft
 				bind:joinCode
+				bind:renameFormEl={householdRenameFormEl}
 				bind:formEl={dialogFormEl}
 				onAskRemoveMember={askRemoveMember}
 				onRevokeInvite={revokeInvite}
@@ -11774,6 +11960,7 @@
 					confirmingInviteId = '';
 					pendingUnsyncedExit = null;
 					joinDiscardConfirmed = false;
+					pendingJoinTarget = null;
 					modal = 'leave';
 					error = '';
 				}}
@@ -11781,7 +11968,10 @@
 					if (modal === 'confirmJoin' ? householdBusy : busy || householdBusy) return;
 					confirmingInviteId = '';
 					pendingUnsyncedExit = null;
-					if (modal === 'confirmJoin') joinDiscardConfirmed = false;
+					if (modal === 'confirmJoin') {
+						joinDiscardConfirmed = false;
+						pendingJoinTarget = null;
+					}
 					error = '';
 					modal = 'household';
 				}}

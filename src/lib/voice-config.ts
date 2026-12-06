@@ -39,7 +39,7 @@ export type VoiceOptions = { provider: VoiceProvider; model: string; apiKey: str
 export type VoiceState = 'idle' | 'recording' | 'transcribing';
 export type VoiceDialog = 'pantry' | 'import';
 export type VoiceTarget = VoiceDialog | 'shopping';
-export type ResumeDialog = '' | VoiceDialog;
+export type ResumeDialog = '' | VoiceDialog | 'household';
 export const MAX_VOICE_SECONDS = 120;
 export const MAX_WAV_BYTES = 44 + 16000 * 2 * MAX_VOICE_SECONDS;
 
@@ -196,17 +196,29 @@ export function planVoiceRetry(input: {
 
 export function resolveClosedDialog(
 	currentModal: string,
-	resumeDialog: ResumeDialog
+	resumeDialog: ResumeDialog,
+	signedIn = false
 ): { modal: string; resumeDialog: ResumeDialog } {
 	if (
 		resumeDialog &&
-		(currentModal === 'settings' || currentModal === 'auth' || currentModal === 'recover')
+		(currentModal === 'settings' ||
+			currentModal === 'auth' ||
+			currentModal === 'recover' ||
+			currentModal === 'onboarding')
 	) {
+		if (resumeDialog === 'household' && !signedIn) {
+			return { modal: '', resumeDialog: '' };
+		}
 		return { modal: resumeDialog, resumeDialog: '' };
 	}
 	return {
 		modal: '',
-		resumeDialog: isVoiceDialog(currentModal) ? '' : resumeDialog
+		resumeDialog:
+			isVoiceDialog(currentModal) ||
+			currentModal === 'household' ||
+			(resumeDialog === 'household' && !signedIn)
+				? ''
+				: resumeDialog
 	};
 }
 
