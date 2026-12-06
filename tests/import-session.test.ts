@@ -4,18 +4,24 @@ import { createNewUserState, seedRecipes } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import {
 	appendImportTranscript,
+	applyApprovedNutrition,
+	applyGeneratedBatchSave,
 	applyImportedRecipeSave,
 	applyPreparedImportDraft,
 	canAppendImportTranscript,
 	clearImportSourceInPlace,
 	cloneImportSession,
+	emptyGeneratedBatch,
 	emptyImportSession,
 	hasUnsavedImportContent,
+	isReviewingGeneratedBatch,
 	isReviewingImportDraft,
 	MAX_IMPORT_TEXT_LENGTH,
 	replaceImportSessionWithUrl,
 	snapshotImportDraftForUndo,
 	snapshotImportForCaptureUndo,
+	stageGeneratedRecipes,
+	toggleGeneratedCandidate,
 	type ImportSession
 } from '#lib/import-session.ts';
 import { MAX_RECIPES } from '#lib/recipe-collection.ts';
@@ -326,6 +332,145 @@ test('save undo keeps newer kitchen edits when the kitchen changes before undo',
 		recipes: Array.from({ length: MAX_RECIPES }, (_, i) => makeRecipe(`r-${i}`))
 	};
 	assert.throws(() => applyImportedRecipeSave(fullKitchen, session, imported), /250 recipes/);
+});
+
+test('stageGeneratedRecipes, toggleGeneratedCandidate, and applyGeneratedBatchSave save only selected candidates, enforce 250 cap, and verify snapshot on undo', () => {
+	const kitchen = createNewUserState();
+	const c1 = makeRecipe('ai-1', {
+		title: 'Charred Broccoli Noodle Bowl',
+		saved: false,
+		nutrition: {
+			calories: 0,
+			fat: 0,
+			saturatedFat: 0,
+			sodium: 0,
+			carbs: 0,
+			fiber: 0,
+			sugar: 0,
+			protein: 0
+		}
+	});
+	const c2 = makeRecipe('ai-2', { title: 'Unselected Lentil Soup', saved: false });
+	const c3 = makeRecipe('ai-3', { title: 'Crispy Chickpea Flatbread', saved: false });
+
+	const staged = stageGeneratedRecipes([c1, c2, c3]);
+	assert.equal(isReviewingGeneratedBatch(staged), true);
+	assert.deepEqual(staged.selectedIds, ['ai-1', 'ai-2', 'ai-3']);
+	assert.equal(staged.candidates[0]?.provenance, 'ai-generated');
+
+	staged.selectedIds = toggleGeneratedCandidate(staged.selectedIds, 'ai-2');
+	assert.deepEqual(staged.selectedIds, ['ai-1', 'ai-3']);
+
+	assert.throws(
+		() => applyGeneratedBatchSave(kitchen, { ...staged, selectedIds: [] }, 'quick bowls'),
+		/Select at least one recipe/
+	);
+
+	// Enforce 250-recipe collection cap before mutating state; allow partial selection that fits.
+	const nearFullKitchen = {
+		...kitchen,
+		recipes: Array.from({ length: MAX_RECIPES - 1 }, (_, i) => makeRecipe(`existing-${i}`))
+	};
+	assert.throws(
+		() => applyGeneratedBatchSave(nearFullKitchen, staged, 'quick bowls'),
+		/250 recipes/
+	);
+	const singleSelected = applyGeneratedBatchSave(
+		nearFullKitchen,
+		{ ...staged, selectedIds: ['ai-1'] },
+		'quick bowls'
+	);
+	assert.equal(singleSelected.nextRecipes.length, MAX_RECIPES);
+
+	const applied = applyGeneratedBatchSave(kitchen, staged, 'spicy pantry dinner');
+	assert.equal(applied.savedRecipes.length, 2);
+	assert.equal(applied.savedRecipes[0]?.id, 'ai-1');
+	assert.equal(applied.savedRecipes[0]?.saved, true);
+	assert.equal(applied.savedRecipes[0]?.nutritionStale, true);
+	assert.equal(applied.savedRecipes[1]?.id, 'ai-3');
+	assert.equal(applied.savedRecipes[1]?.nutritionStale, false);
+	assert.equal(
+		applied.nextRecipes.some((item) => item.id === 'ai-2'),
+		false
+	);
+	assert.deepEqual(applied.nextBatch, emptyGeneratedBatch());
+
+	const syncedKitchen = sanitizeKitchenState(
+		validateAppState(sanitizeKitchenState({ ...kitchen, recipes: applied.nextRecipes }))
+	);
+	const rolledBack = applied.rollback(syncedKitchen);
+	assert.equal(rolledBack.ok, true);
+	if (rolledBack.ok) {
+		assert.deepEqual(rolledBack.kitchen.recipes, kitchen.recipes);
+		assert.equal(isReviewingGeneratedBatch(rolledBack.batch), true);
+		assert.equal(rolledBack.batch.candidates.length, 3);
+		assert.deepEqual(rolledBack.batch.selectedIds, ['ai-1', 'ai-3']);
+		assert.equal(rolledBack.prompt, 'spicy pantry dinner');
+	}
+
+	const mutatedKitchen = {
+		...kitchen,
+		recipes: applied.nextRecipes,
+		pantry: [{ id: 'p-new', name: 'garlic', quantity: 3, unit: 'clove', category: 'Produce' }]
+	};
+	assert.deepEqual(applied.rollback(mutatedKitchen), { ok: false });
+});
+
+test('applyApprovedNutrition validates flat NutritionSchema, updates matching recipe.id, clears nutritionStale, and verifies snapshot on undo', () => {
+	const kitchen = createNewUserState();
+	kitchen.recipes = [
+		makeRecipe('r-first', { title: 'First Dish', nutritionStale: false }),
+		makeRecipe('r-target', { title: 'Target Dish', nutritionStale: true }),
+		makeRecipe('r-third', { title: 'Third Dish', nutritionStale: false })
+	];
+	const originalTargetNutrition = structuredClone(kitchen.recipes[1].nutrition);
+
+	const flatEstimate: Recipe['nutrition'] = {
+		calories: 515,
+		fat: 18,
+		saturatedFat: 4,
+		sodium: 490,
+		carbs: 61,
+		fiber: 9,
+		sugar: 6,
+		protein: 24
+	};
+
+	assert.throws(() => applyApprovedNutrition(kitchen, 'r-target', undefined), /expected format/);
+	assert.throws(
+		() => applyApprovedNutrition(kitchen, 'r-target', { nutrition: flatEstimate }),
+		/expected format/
+	);
+	assert.throws(
+		() => applyApprovedNutrition(kitchen, 'missing-id', flatEstimate),
+		/Could not find/
+	);
+
+	const applied = applyApprovedNutrition(kitchen, 'r-target', flatEstimate);
+	assert.deepEqual(applied.updated.nutrition, flatEstimate);
+	assert.equal(applied.updated.nutritionStale, false);
+	assert.deepEqual(applied.nextRecipes[0], kitchen.recipes[0]);
+	assert.deepEqual(applied.nextRecipes[2], kitchen.recipes[2]);
+	assert.deepEqual(applied.nextRecipes[1]?.nutrition, flatEstimate);
+	assert.equal(applied.nextRecipes[1]?.nutritionStale, false);
+
+	const syncedKitchen = sanitizeKitchenState(
+		validateAppState(sanitizeKitchenState({ ...kitchen, recipes: applied.nextRecipes }))
+	);
+	const rolledBack = applied.rollback(syncedKitchen);
+	assert.equal(rolledBack.ok, true);
+	if (rolledBack.ok) {
+		assert.deepEqual(rolledBack.kitchen.recipes[1]?.nutrition, originalTargetNutrition);
+		assert.equal(rolledBack.kitchen.recipes[1]?.nutritionStale, true);
+		assert.deepEqual(rolledBack.nutrition, flatEstimate);
+	}
+
+	const mutatedKitchen = {
+		...kitchen,
+		recipes: applied.nextRecipes,
+		pantry: [{ id: 'p-1', name: 'olive oil', quantity: 1, unit: 'tbsp', category: 'Pantry' }]
+	};
+	assert.deepEqual(applied.rollback(mutatedKitchen), { ok: false });
 });
 
 test('save undo restores attached session photo, promoted cover path, and cover removal opt-out state', () => {
