@@ -1,4 +1,9 @@
-import { buildButlerActions, type ButlerAction } from './butler-actions.ts';
+import {
+	buildButlerActions,
+	formatButlerHistoryContent,
+	type ButlerAction
+} from './butler-actions.ts';
+import { canonicalEqual } from './offline-sync.ts';
 import type { AppState, Recipe } from './types.ts';
 
 export type ButlerTurn = { role: 'user' | 'assistant'; content: string };
@@ -20,21 +25,16 @@ export const BUTLER_TIMEOUT_MESSAGE = 'Basil took too long to respond. Please tr
 /**
  * Cap history at 20 turns (10 completed user -> assistant pairs). Every chat request
  * already supplies the current kitchen state and recipeDrafts in `context` alongside
- * `[User applied: ...]` annotations, so 10 exchanges preserve iterative refinement
- * continuity while keeping token cost and latency bounded well inside `/api/ai`'s
- * 40-message schema limit.
+ * `[User applied: ...]` / `[User opened: ...]` annotations, so 10 exchanges preserve
+ * iterative refinement continuity while keeping token cost and latency bounded well
+ * inside `/api/ai`'s 40-message schema limit.
  */
 export const BUTLER_HISTORY_LIMIT = 20;
 
 export function formatButlerMessage(
 	message: Pick<ButlerChatMessage, 'content' | 'actions'>
 ): string {
-	const applied = message.actions
-		?.filter((action) => action.status === 'applied')
-		.map((action) => action.title);
-	return applied?.length
-		? `${message.content}\n\n[User applied: ${applied.join('; ')}]`
-		: message.content;
+	return formatButlerHistoryContent(message);
 }
 
 /** Build chat history strictly from completed user -> assistant turn pairs. */
@@ -91,6 +91,44 @@ export function shouldRestoreDraft(currentDraft: string, pendingPrompt: string):
 	return trimmed.length === 0 || trimmed === pendingPrompt;
 }
 
+export function snapshotButlerKitchen(kitchen: AppState): string {
+	return JSON.stringify(kitchen);
+}
+
+const MAX_PARSED_SNAPSHOTS = 8;
+const parsedSnapshotCache = new Map<string, unknown>();
+
+export function matchesButlerSnapshot(snapshot: string | undefined, kitchen: AppState): boolean {
+	if (!snapshot) return false;
+	try {
+		let parsed: unknown;
+		if (parsedSnapshotCache.has(snapshot)) {
+			parsed = parsedSnapshotCache.get(snapshot);
+			parsedSnapshotCache.delete(snapshot);
+			parsedSnapshotCache.set(snapshot, parsed);
+		} else {
+			parsed = JSON.parse(snapshot);
+			if (parsedSnapshotCache.size >= MAX_PARSED_SNAPSHOTS) {
+				const oldest = parsedSnapshotCache.keys().next().value;
+				if (oldest !== undefined) parsedSnapshotCache.delete(oldest);
+			}
+			parsedSnapshotCache.set(snapshot, parsed);
+		}
+		return canonicalEqual(parsed, kitchen);
+	} catch {
+		return false;
+	}
+}
+
+export function restoreButlerRecipeDrafts(
+	current: readonly Recipe[],
+	removed: readonly Recipe[]
+): Recipe[] {
+	if (!removed.length) return [...current];
+	const existingIds = new Set(current.map((recipe) => recipe.id));
+	return [...current, ...removed.filter((recipe) => !existingIds.has(recipe.id))].slice(-10);
+}
+
 export function createButlerChat(options: {
 	getKitchen: () => AppState;
 	getOwner: () => string;
@@ -102,6 +140,7 @@ export function createButlerChat(options: {
 	getRecipeDrafts: () => Recipe[];
 	setRecipeDrafts: (value: Recipe[]) => void;
 	setBusy: (value: boolean) => void;
+	setApplying?: (value: string) => void;
 	setError: (value: string) => void;
 	getFailedPrompt: () => string;
 	setFailedPrompt: (value: string) => void;
@@ -111,6 +150,13 @@ export function createButlerChat(options: {
 		signal?: AbortSignal,
 		recipeDrafts?: Recipe[]
 	) => Promise<ButlerChatResult | null>;
+	apply?: (
+		commands: unknown[],
+		expectedSnapshot: string,
+		onUndo?: () => void
+	) => string | Promise<string>;
+	beforeApply?: () => Promise<void> | void;
+	onApplied?: () => void;
 	timeoutMs?: number;
 	onSpeak?: (duration: number) => void;
 	onResetReaction?: () => void;
@@ -148,7 +194,7 @@ export function createButlerChat(options: {
 		options.setError('');
 		options.setFailedPrompt('');
 		options.setBusy(true);
-		const snapshot = JSON.stringify(options.getKitchen());
+		const snapshot = snapshotButlerKitchen(options.getKitchen());
 		const currentController = new AbortController();
 		controller = currentController;
 		requestTimer = setTimeout(
@@ -252,6 +298,79 @@ export function createButlerChat(options: {
 		cancelRequest();
 	}
 
+	async function applyAction(message: ButlerChatMessage, action: ButlerChatAction) {
+		if (!options.apply || options.isWorking() || action.status !== 'pending' || !message.snapshot) {
+			return;
+		}
+		const token = generation;
+		const activeOwner = options.getOwner();
+		options.setApplying?.(`${message.id}:${action.id}`);
+		options.setError('');
+		await options.beforeApply?.();
+		if (!alive || token !== generation || activeOwner !== options.getOwner()) return;
+		try {
+			if (!matchesButlerSnapshot(message.snapshot, options.getKitchen())) {
+				throw new Error('Your kitchen changed. Ask Basil for an updated proposal.');
+			}
+			const previousSnapshot = message.snapshot;
+			const savedIds = action.commands.flatMap((command) =>
+				command.type === 'recipe.upsert' ? [command.recipe.id] : []
+			);
+			const removedDrafts = options
+				.getRecipeDrafts()
+				.filter((recipe) => savedIds.includes(recipe.id));
+			let undoReady = false;
+			let pendingUndo = false;
+			const undoApplied = () => {
+				if (!undoReady) {
+					pendingUndo = true;
+					return;
+				}
+				if (!alive || options.getOwner() !== activeOwner) return;
+				const currentMessages = options.getMessages();
+				const targetMessage = currentMessages.find((entry) => entry.id === message.id);
+				const targetAction = targetMessage?.actions?.find((entry) => entry.id === action.id);
+				if (!targetMessage || !targetAction) return;
+				const superseded = currentMessages.some(
+					(entry) => entry.id > targetMessage.id && entry.role === 'assistant'
+				);
+				const nextStatus = superseded ? 'dismissed' : 'pending';
+				targetAction.status = nextStatus;
+				targetMessage.snapshot = previousSnapshot;
+				action.status = nextStatus;
+				message.snapshot = previousSnapshot;
+				options.setMessages([...currentMessages]);
+				options.setRecipeDrafts(
+					restoreButlerRecipeDrafts(options.getRecipeDrafts(), removedDrafts)
+				);
+				options.onResetReaction?.();
+			};
+			const snapshot = await options.apply(action.commands, previousSnapshot, undoApplied);
+			if (!alive || token !== generation || activeOwner !== options.getOwner()) return;
+			message.snapshot = snapshot;
+			options.setRecipeDrafts(
+				options.getRecipeDrafts().filter((recipe) => !savedIds.includes(recipe.id))
+			);
+			action.status = 'applied';
+			undoReady = true;
+			if (pendingUndo) {
+				undoApplied();
+			} else {
+				options.onApplied?.();
+			}
+		} catch (error) {
+			if (alive && token === generation && activeOwner === options.getOwner()) {
+				options.setError(
+					error instanceof Error ? error.message : 'The changes could not be applied.'
+				);
+			}
+		} finally {
+			if (alive && token === generation && activeOwner === options.getOwner()) {
+				options.setApplying?.('');
+			}
+		}
+	}
+
 	return {
 		get generation() {
 			return generation;
@@ -264,6 +383,7 @@ export function createButlerChat(options: {
 		},
 		cancelRequest,
 		send,
+		applyAction,
 		stop,
 		retry,
 		clear,

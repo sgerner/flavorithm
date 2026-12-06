@@ -139,12 +139,16 @@
 		affectedMealPlanScopes,
 		backfillSampleData,
 		CANONICAL_PANTRY_CATEGORIES,
+		canReopenMeal,
 		completeMeal,
 		completeRecipe,
+		cookPlannedMeal,
 		countRemainingShoppingItems,
 		createShoppingAttributionIndex,
 		deleteMeal,
+		reopenMeal,
 		restoreDeletedMeal,
+		restoreReopenedMeal,
 		deleteRecipe,
 		deleteShoppingItem,
 		deriveShoppingItemAttribution,
@@ -166,6 +170,7 @@
 		recipeForEdit,
 		recipeNeedsNutritionRefresh,
 		reconcileShoppingList,
+		reconcileSavedRecipe,
 		refreshMealPlanScopes,
 		resolvePantryRestockBaseline,
 		resolveShoppingFilter,
@@ -173,7 +178,8 @@
 		restockDepletedPantryItems,
 		restoreShoppingItem,
 		revertShoppingItem,
-		saveEditedRecipe as applyEditedRecipe,
+		savePlannedMealChanges,
+		schedulePlannedMeal,
 		setShoppingItemChecked,
 		shopForScope,
 		snapshotShoppingItem,
@@ -215,7 +221,10 @@
 		type DietValue
 	} from '#lib/discovery.ts';
 	import {
+		applyEditedRecipe,
+		applyNutritionRefresh,
 		buildRecipeFacetPickerOptions,
+		cloneRecipe,
 		createBlankRecipe,
 		createDuplicateRecipeDraft,
 		createRecipeSortState,
@@ -230,6 +239,7 @@
 		measureFilterTabsOverflow,
 		normalizeRecipeFacetKey,
 		observeFilterTabsOverflow,
+		rateRecipeById,
 		RECIPE_SORT_OPTIONS,
 		recipeShareFilename,
 		resetRecipeFilterState,
@@ -238,7 +248,10 @@
 		sortRecipes,
 		toggleRecipeCuisineFilter,
 		toggleRecipeTagFilter,
+		toggleSavedRecipe,
 		visibleRecipesForView,
+		type RecipeEditorSaveResult,
+		type RecipeMergeOptions,
 		type RecipeSortMode,
 		type RecipeView,
 		type RecipeViewSortState
@@ -261,14 +274,22 @@
 		normalizeLabelPart,
 		prefixSafeLabel
 	} from '#lib/aria-labels.ts';
-	import { applyRecipeRating, bookmarkLabel } from '#lib/recipe-detail.ts';
+	import { applyRecipeRating, bookmarkLabel, formatCompactRecipeTime } from '#lib/recipe-detail.ts';
 	import RecipeDetail from '#lib/components/RecipeDetail.svelte';
 	import SearchPicker from '#lib/components/SearchPicker.svelte';
 	import ButlerChat from '#lib/components/ButlerChat.svelte';
-	import { applyButlerCommands } from '#lib/butler.ts';
+	import { applyButlerCommands, type ButlerCommand } from '#lib/butler.ts';
+	import {
+		buildButlerUndoState,
+		reconcileButlerUndoViews,
+		resolveButlerControlTarget,
+		type ButlerExportKind
+	} from '#lib/butler-actions.ts';
 	import {
 		BUTLER_HISTORY_LIMIT,
+		matchesButlerSnapshot,
 		pairButlerHistory,
+		snapshotButlerKitchen,
 		type ButlerChatResult
 	} from '#lib/butler-chat.ts';
 	import RecipeEditor from '#lib/components/RecipeEditor.svelte';
@@ -331,11 +352,14 @@
 	} from '#lib/ai-connections.ts';
 	import {
 		applyScopedNutritionResult,
+		canonicalEqual,
 		clearSessionResetToken,
 		consumeHostAIDefaultNotice,
 		createScopedWorkflow,
 		entitledChatGPTAccountId,
+		hasKitchenUndoDelta,
 		isConnectivityLogoutError,
+		mergeKitchenUndo,
 		reconcileChatGPTPreferences,
 		resolveInitialResetToken,
 		runConcurrentModelCatalog,
@@ -379,6 +403,7 @@
 	} from '#lib/import-session.ts';
 	import {
 		createDraftBaseline,
+		isValidNutrition,
 		isValidServings,
 		MAX_SERVINGS,
 		type RecipeDraftBaseline
@@ -739,6 +764,8 @@
 		confirmJoin: 'Replace personal kitchen',
 		removeMember: 'Remove household member',
 		leave: 'Leave household',
+		signOut: 'Sign out',
+		export: 'Export data',
 		delete: 'Delete account',
 		recover: 'Recover your account',
 		reset: 'Reset password',
@@ -857,6 +884,7 @@
 	function closeRecipeEditor() {
 		editorReturnFocus = null;
 		editingRecipe = null;
+		editingRecipeBase = null;
 		editingRecipeBaseline = null;
 		editingRecipeMode = 'edit';
 		error = '';
@@ -917,6 +945,7 @@
 		}
 		editorReturnFocus = null;
 		editingRecipe = cleared.editingRecipe;
+		editingRecipeBase = null;
 		editingRecipeBaseline = null;
 		editingRecipeMode = cleared.editingRecipeMode;
 		recipeToDeleteId = cleared.recipeToDeleteId;
@@ -939,6 +968,7 @@
 		pendingSyncEchoJson = null;
 		unmodifiedSyncEchoJson = null;
 		pendingUnsyncedExit = null;
+		pendingExport = null;
 		joinDiscardConfirmed = false;
 	}
 	function reconcileRecipeSelection(recipes: Recipe[]) {
@@ -962,9 +992,6 @@
 		}
 		if (pinnedButlerRecipeId && !byId.has(pinnedButlerRecipeId)) {
 			clearPinnedButlerRecipe();
-		}
-		if (editingRecipeMode === 'edit' && editingRecipe && !byId.has(editingRecipe.id)) {
-			closeRecipeEditor();
 		}
 	}
 	function replaceKitchen(nextKitchen: AppState) {
@@ -1061,6 +1088,7 @@
 	let selectedId = $state<string | null>(null);
 	let selectedDetailTab = $state<'recipe' | 'nutrition'>('recipe');
 	let editingRecipe = $state<Recipe | null>(null);
+	let editingRecipeBase = $state<Recipe | null>(null);
 	let editingRecipeBaseline = $state<RecipeDraftBaseline | null>(null);
 	let editingRecipeMode = $state<'create' | 'edit'>('edit');
 	let recipeEditor = $state<RecipeEditor>();
@@ -1389,6 +1417,7 @@
 	let editingShoppingDraft = $state<(ShoppingItemDraft & { id: string }) | null>(null);
 	let editingShoppingSnapshot = $state<ShoppingItemSnapshot | null>(null);
 	let deletePassword = $state('');
+	let pendingExport = $state<ButlerExportKind | null>(null);
 	let resetToken = $state('');
 	let cliRecoverCopied = $state(false);
 	let cliRecoverCopyTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2092,8 +2121,9 @@
 			return date;
 		});
 	});
-	let visibleWeekStart = $derived(dateKey(week[0]));
-	let visibleWeekEnd = $derived(dateKey(week[6]));
+	let weekDayKeys = $derived(week.map((day) => dateKey(day)));
+	let visibleWeekStart = $derived(weekDayKeys[0]!);
+	let visibleWeekEnd = $derived(weekDayKeys[6]!);
 	let shoppingRangeCheck = $derived(
 		shoppingRangeStart || shoppingRangeEnd
 			? validateShoppingDateRange(shoppingRangeStart, shoppingRangeEnd)
@@ -2143,6 +2173,11 @@
 		recipeToDeleteId ? (recipesById.get(recipeToDeleteId) ?? null) : null
 	);
 	let plannedRecipe = $derived(plannedRecipeId ? (recipesById.get(plannedRecipeId) ?? null) : null);
+	let editingLiveRecipe = $derived(
+		editingRecipe && editingRecipeMode === 'edit'
+			? (recipesById.get(editingRecipe.id) ?? null)
+			: null
+	);
 	$effect.pre(() => {
 		if (selectedId && !recipesById.has(selectedId)) {
 			detailReturnFocus = null;
@@ -2160,9 +2195,6 @@
 				resetMealDialogState();
 				openModal('');
 			}
-		}
-		if (editingRecipeMode === 'edit' && editingRecipe && !recipesById.has(editingRecipe.id)) {
-			closeRecipeEditor();
 		}
 	});
 	let plannerMeals = $derived.by(() => {
@@ -2189,11 +2221,44 @@
 		completedMeals.filter((meal) => recipesById.has(meal.recipeId))
 	);
 	let visibleCompletedMeals = $derived(renderableCompletedMeals.slice(0, cookedHistoryLimit));
+	let calendarMealLabels = $derived.by(() => {
+		const disambiguateReopen = createLabelDisambiguator();
+		const disambiguateRemoveCooked = createLabelDisambiguator();
+		const map = new Map<
+			string,
+			{
+				reopen?: string;
+				removeCooked: string;
+			}
+		>();
+		for (const dayKey of weekDayKeys) {
+			for (const slot of MEAL_SLOTS) {
+				for (const meal of mealsByDateSlot.get(mealSlotKey(dayKey, slot)) ?? []) {
+					if (!meal.completedAt) continue;
+					const recipe = recipesById.get(meal.recipeId);
+					if (!recipe) continue;
+					const title = normalizeLabelPart(recipe.title) || 'Untitled recipe';
+					const slotDate = `${slot} ${dayKey}`;
+					map.set(meal.id, {
+						reopen: canReopenMeal(meal)
+							? disambiguateReopen(prefixSafeLabel('Reopen', title, slotDate))
+							: undefined,
+						removeCooked: disambiguateRemoveCooked(
+							prefixSafeLabel('Remove cooked meal', title, slotDate)
+						)
+					});
+				}
+			}
+		}
+		return map;
+	});
 	let cookedHistoryLabels = $derived.by(() => {
 		const disambiguateOpen = createLabelDisambiguator();
 		const disambiguateUse = createLabelDisambiguator();
 		const disambiguateClear = createLabelDisambiguator();
 		const disambiguateRating = createLabelDisambiguator();
+		const disambiguateReopen = createLabelDisambiguator();
+		const disambiguateRemove = createLabelDisambiguator();
 		const map = new Map<
 			string,
 			{
@@ -2202,6 +2267,8 @@
 				useLeftover?: string;
 				clearLeftovers?: string;
 				rating: string;
+				reopen?: string;
+				remove: string;
 			}
 		>();
 		for (const meal of visibleCompletedMeals) {
@@ -2222,7 +2289,11 @@
 				clearLeftovers: hasLeftovers
 					? disambiguateClear(prefixSafeLabel('Clear leftovers', title, completedDate))
 					: undefined,
-				rating: disambiguateRating(prefixSafeLabel(ratingPrefix, title, completedDate))
+				rating: disambiguateRating(prefixSafeLabel(ratingPrefix, title, completedDate)),
+				reopen: canReopenMeal(meal)
+					? disambiguateReopen(prefixSafeLabel('Reopen', title, completedDate))
+					: undefined,
+				remove: disambiguateRemove(prefixSafeLabel('Remove', title, completedDate))
 			});
 		}
 		return map;
@@ -2335,7 +2406,7 @@
 			) {
 				resetMealDialogState();
 			}
-			if (modal === 'deleteRecipe') recipeToDelete = null;
+			if (modal === 'deleteRecipe') recipeToDeleteId = null;
 			if (modal === 'removeMember') memberToRemove = null;
 			if (modal === 'generate') resetGenerateDraft();
 			if (modal === 'household') clearActiveInvite();
@@ -2440,37 +2511,51 @@
 		});
 	}
 	function consumeLeftoverServing(meal: Meal) {
-		const previous = meal.leftoverServings ?? 0;
+		const current = kitchen.meals.find((entry) => entry.id === meal.id);
+		if (!current) return;
+		const previous = current.leftoverServings ?? 0;
 		if (!(previous > 0)) return;
-		const mealId = meal.id;
+		const mealId = current.id;
 		const next = Math.max(0, Math.round((previous - 1) * 100) / 100);
-		meal.leftoverServings = next;
+		kitchen.meals = kitchen.meals.map((entry) =>
+			entry.id === mealId ? { ...entry, leftoverServings: next } : entry
+		);
 		notify(
 			next > 0
 				? `1 leftover serving used · ${next} remaining.`
 				: 'Last leftover serving marked used.',
 			() => {
 				const target = kitchen.meals.find((entry) => entry.id === mealId);
-				if (target && target.leftoverServings === next) target.leftoverServings = previous;
-				else notify('Leftovers changed again. Review the current count before editing.');
+				if (target && target.leftoverServings === next) {
+					kitchen.meals = kitchen.meals.map((entry) =>
+						entry.id === mealId ? { ...entry, leftoverServings: previous } : entry
+					);
+				} else notify('Leftovers changed again. Review the current count before editing.');
 			}
 		);
 	}
 	function clearMealLeftovers(meal: Meal) {
-		const previous = meal.leftoverServings ?? 0;
+		const current = kitchen.meals.find((entry) => entry.id === meal.id);
+		if (!current) return;
+		const previous = current.leftoverServings ?? 0;
 		if (!(previous > 0)) return;
-		const mealId = meal.id;
-		meal.leftoverServings = 0;
+		const mealId = current.id;
+		kitchen.meals = kitchen.meals.map((entry) =>
+			entry.id === mealId ? { ...entry, leftoverServings: 0 } : entry
+		);
 		notify('Leftovers marked used.', () => {
 			const target = kitchen.meals.find((entry) => entry.id === mealId);
-			if (target && target.leftoverServings === 0) target.leftoverServings = previous;
-			else notify('Leftovers changed again. Review the current count before editing.');
+			if (target && target.leftoverServings === 0) {
+				kitchen.meals = kitchen.meals.map((entry) =>
+					entry.id === mealId ? { ...entry, leftoverServings: previous } : entry
+				);
+			} else notify('Leftovers changed again. Review the current count before editing.');
 		});
 	}
 	function removePlannedMeal(meal: Meal) {
 		const current = kitchen.meals.find((entry) => entry.id === meal.id);
 		if (!current) return;
-		const removed = structuredClone($state.snapshot(current));
+		const removed = JSON.parse(JSON.stringify(current)) as Meal;
 		kitchen = deleteMeal(kitchen, meal.id);
 		pruneEditingShoppingState();
 		notify(removed.completedAt ? 'Cooked meal removed.' : 'Planned meal removed.', () => {
@@ -2481,6 +2566,40 @@
 			}
 			kitchen = restored;
 			pruneEditingShoppingState();
+		});
+	}
+	function reopenCookedMeal(meal: Meal) {
+		const current = kitchen.meals.find((entry) => entry.id === meal.id);
+		if (!current || !canReopenMeal(current)) return;
+		const previousMeal = JSON.parse(JSON.stringify(current)) as Meal;
+		const nextKitchen = reopenMeal(kitchen, current.id);
+		if (nextKitchen === kitchen) return;
+		kitchen = nextKitchen;
+		const reopened = kitchen.meals.find((entry) => entry.id === previousMeal.id);
+		const appliedSnapshot: Meal | null = reopened
+			? (JSON.parse(JSON.stringify(reopened)) as Meal)
+			: null;
+		pruneEditingShoppingState();
+		notify('Meal reopened.', () => {
+			const latest = kitchen.meals.find((entry) => entry.id === previousMeal.id);
+			if (
+				appliedSnapshot &&
+				mealMatchesSnapshot(latest, appliedSnapshot) &&
+				kitchen.recipes.some((recipe) => recipe.id === previousMeal.recipeId)
+			) {
+				const restored = restoreReopenedMeal(
+					kitchen,
+					JSON.parse(JSON.stringify(previousMeal)) as Meal
+				);
+				if (restored === kitchen) {
+					notify('Meal plan changed again. Review the current schedule before editing.');
+					return;
+				}
+				kitchen = restored;
+				pruneEditingShoppingState();
+			} else {
+				notify('Meal plan changed again. Review the current schedule before editing.');
+			}
 		});
 	}
 	async function request(
@@ -4509,15 +4628,39 @@
 			throw new Error('The active kitchen changed. Ask Basil again.');
 		return result as ButlerChatResult;
 	}
-	function applyButler(commands: unknown[], expectedSnapshot: string) {
-		if (JSON.stringify(kitchen) !== expectedSnapshot) {
+	function applyButler(commands: unknown[], expectedSnapshot: string, onUndo?: () => void) {
+		if (!matchesButlerSnapshot(expectedSnapshot, kitchen)) {
 			throw new Error(
 				'Your kitchen changed since this proposal. Ask Basil for an updated proposal.'
 			);
 		}
 		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
-		const result = applyButlerCommands(JSON.parse(JSON.stringify(kitchen)), commands);
+		const result = applyButlerCommands(JSON.parse(JSON.stringify(previousKitchen)), commands);
 		replaceKitchen(result.state);
+		const commandAppliedState = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		if (pantryDraft) {
+			const previousItem = previousKitchen.pantry.find((item) => item.id === pantryDraft!.id);
+			const nextItem = kitchen.pantry.find((item) => item.id === pantryDraft!.id);
+			if (!nextItem || !canonicalEqual(previousItem, nextItem)) {
+				pantryDraft = null;
+				pantryEditSubmitted = false;
+			}
+		}
+		if (editingShoppingId) {
+			const previousItem = previousKitchen.shopping.find((entry) => entry.id === editingShoppingId);
+			const nextItem = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
+			if (!nextItem || !canonicalEqual(previousItem, nextItem)) clearEditingShoppingState();
+		}
+		if (
+			modal === 'cookMeal' &&
+			(cookingMealId
+				? !kitchen.meals.some((item) => item.id === cookingMealId && !item.completedAt)
+				: !cookingRecipeId || !kitchen.recipes.some((entry) => entry.id === cookingRecipeId))
+		) {
+			resetMealDialogState();
+			openModal('');
+		}
+		let requiresConfirmation = false;
 		for (const effect of result.effects) {
 			if (effect.type === 'navigate') navigate(effect.page);
 			else if (effect.type === 'recipe.open') {
@@ -4541,6 +4684,9 @@
 					else if (meal) openCookDialog(meal);
 					else openRecipeCookDialog(recipe, recipe.servings);
 				} else {
+					generateWorkflow.cancel();
+					searchWorkflow.cancel();
+					openModal('');
 					const restoredServings =
 						recipe && wasPinnedSameRecipe
 							? resolveRestoredButlerServings(
@@ -4570,19 +4716,103 @@
 			} else if (effect.type === 'ui') {
 				clearPinnedButlerRecipe();
 				void butlerChat?.close({ restoreRecipe: false });
-				openButlerControl(effect.action);
+				if (openButlerControl(effect.action)) requiresConfirmation = true;
 			}
 		}
-		const appliedSnapshot = JSON.stringify(kitchen);
-		notify('Basil’s changes applied.', () => {
-			if (JSON.stringify(kitchen) === appliedSnapshot) {
-				replaceKitchen(previousKitchen);
-			} else notify('Your kitchen changed again. Review the current values before editing.');
-		});
+		const postEffectKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const appliedSnapshot = snapshotButlerKitchen(postEffectKitchen);
+		if (hasKitchenUndoDelta(previousKitchen, commandAppliedState)) {
+			const undoKitchen = buildButlerUndoState(
+				previousKitchen,
+				commandAppliedState,
+				postEffectKitchen
+			);
+			notify('Basil’s changes applied.', () => {
+				const beforeUndoKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+				const reverted = mergeKitchenUndo(postEffectKitchen, undoKitchen, beforeUndoKitchen);
+				if (!reverted) {
+					notify('Your kitchen changed again. Review the current values before editing.');
+					return;
+				}
+				const cleanup = reconcileButlerUndoViews(
+					previousKitchen,
+					commandAppliedState,
+					{
+						selectedId,
+						editingRecipeId: editingRecipe?.id,
+						editingRecipeMode,
+						recipeToDeleteId,
+						plannedRecipeId,
+						modal,
+						cookingMealId,
+						cookingRecipeId,
+						plannedCookMealId,
+						editingMealId,
+						editingPantryId: pantryDraft?.id,
+						editingShoppingId
+					},
+					result.effects
+				);
+				replaceKitchen(reverted);
+				if (cleanup.closeSelected) closeRecipeDetail();
+				if (cleanup.closeEditor) closeRecipeEditor();
+				if (cleanup.clearRecipeToDelete) recipeToDeleteId = null;
+				if (cleanup.clearPlannedRecipe) {
+					plannedRecipeId = null;
+					if (modal === 'plan') resetMealDialogState();
+				}
+				if (cleanup.clearCookingMeal || cleanup.clearCookingRecipe) {
+					cookingMealId = '';
+					cookingRecipeId = '';
+					plannedCookMealId = '';
+					plannedCookMealDate = '';
+					plannedCookMealSlot = '';
+					completeTodaysPlan = false;
+				}
+				if (cleanup.clearEditingMeal) editingMealId = '';
+				if (cleanup.clearEditingPantry) {
+					pantryDraft = null;
+					pantryEditSubmitted = false;
+				}
+				if (cleanup.clearEditingShopping) clearEditingShoppingState();
+				if (cleanup.closeModal) openModal('');
+				const sessionPrefix = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}:`;
+				for (const recipeId of cleanup.revertedRecipeIds) {
+					if (!previousKitchen.recipes.some((item) => item.id === recipeId))
+						delete cookingSteps[`${sessionPrefix}${recipeId}`];
+				}
+				onUndo?.();
+			});
+		} else {
+			notify(requiresConfirmation ? 'Confirm this action to continue.' : 'Opened in your kitchen.');
+		}
 		return appliedSnapshot;
 	}
-	function openButlerControl(target: string) {
-		switch (target) {
+	function openButlerControl(target: Extract<ButlerCommand, { type: 'ui' }>['action']): boolean {
+		const resolution = resolveButlerControlTarget(target);
+		if (resolution.kind === 'confirm-sign-out') {
+			pendingUnsyncedExit = null;
+			error = '';
+			openModal('signOut');
+			return true;
+		}
+		if (resolution.kind === 'confirm-export') {
+			pendingExport = resolution.exportKind;
+			error = '';
+			openModal('export');
+			return true;
+		}
+		if (resolution.kind === 'confirm-delete-account') {
+			error = '';
+			if (!managedAuth) openModal('delete');
+			else void openSettings();
+			return true;
+		}
+		if (resolution.kind === 'confirm-leave-household') {
+			void openLeaveHousehold();
+			return true;
+		}
+		switch (resolution.target) {
 			case 'settings':
 				if (isVoiceDialog(modal)) resumeDialog = modal;
 				void openSettings();
@@ -4611,27 +4841,8 @@
 			case 'join-household':
 				void household();
 				break;
-			case 'export-kitchen':
-				void exportKitchen();
-				break;
-			case 'export-shopping':
-				void exportList();
-				break;
-			case 'export-pending':
-				exportPendingChanges();
-				break;
 			case 'sign-in':
 				openAuthentication();
-				break;
-			case 'sign-out':
-				void logout();
-				break;
-			case 'delete-account':
-				if (!managedAuth) openModal('delete');
-				else void openSettings();
-				break;
-			case 'leave-household':
-				void openLeaveHousehold();
 				break;
 			case 'scan':
 				void openPantryPhotoScan();
@@ -4652,6 +4863,28 @@
 			case 'taste':
 				openModal('taste');
 				break;
+		}
+		return false;
+	}
+	function hasPendingExportData(): boolean {
+		return (
+			pendingSync ||
+			conflicts.length > 0 ||
+			Boolean(kitchenSync?.snapshot()) ||
+			Boolean(kitchenSync?.quarantined().length)
+		);
+	}
+	async function confirmPendingExport() {
+		const kind = pendingExport;
+		if (!kind) return;
+		pendingExport = null;
+		openModal('');
+		error = '';
+		if (kind === 'kitchen') await exportKitchen();
+		else if (kind === 'shopping') downloadShoppingList();
+		else if (kind === 'pending') {
+			if (hasPendingExportData()) await exportKitchen();
+			else notify('There are no pending changes to export.');
 		}
 	}
 
@@ -5213,24 +5446,38 @@
 	}
 
 	function saveRecipe(r: Recipe) {
-		const live = recipesById.get(r.id);
-		if (!live) return;
-		live.saved = !live.saved;
-		delete live.sampleSaved;
-		kitchen.recipes = [...kitchen.recipes];
-		notify(live.saved ? 'Saved to your collection.' : 'Removed from your collection.');
+		const updated = toggleSavedRecipe(kitchen.recipes, r.id);
+		if (!updated) return;
+		kitchen.recipes = updated.recipes;
+		notify(updated.saved ? 'Saved to your collection.' : 'Removed from your collection.');
+	}
+	function rateRecipe(recipe: Recipe, rating: number | undefined) {
+		const updated = rateRecipeById(kitchen.recipes, kitchen.preferences, recipe.id, rating);
+		if (!updated) return;
+		kitchen.recipes = updated.recipes;
+		kitchen.preferences = updated.preferences;
+		notify(
+			rating === undefined
+				? 'Rating cleared.'
+				: 'Rating saved. Future recipes will use your feedback.'
+		);
 	}
 	function toggleRecipeHidden(recipe: Recipe) {
 		cancelNutrition();
-		const hidden = !recipe.hidden;
+		const current = kitchen.recipes.find((item) => item.id === recipe.id);
+		if (!current) {
+			openRecipeDetail(null);
+			return;
+		}
+		const hidden = !current.hidden;
 		kitchen.recipes = kitchen.recipes.map((item) =>
-			item.id === recipe.id ? { ...item, hidden } : item
+			item.id === current.id ? { ...item, hidden } : item
 		);
 		openRecipeDetail(null);
 		notify(
 			hidden
-				? `${recipe.title} hidden. Show hidden recipes to find it again.`
-				: `${recipe.title} restored to your recipe list.`
+				? `${current.title} hidden. Show hidden recipes to find it again.`
+				: `${current.title} restored to your recipe list.`
 		);
 	}
 	function openNewRecipe() {
@@ -5247,6 +5494,7 @@
 		openRecipeDetail(null);
 		clearPinnedButlerRecipe();
 		editorReturnFocus = trigger;
+		editingRecipeBase = null;
 		editingRecipeMode = 'create';
 		editingRecipeBaseline = createDraftBaseline(blank);
 		editingRecipe = blank;
@@ -5267,15 +5515,20 @@
 		error = '';
 		if (selectedId && selectedId !== recipe.id) openRecipeDetail(null);
 		clearPinnedButlerRecipe();
+		editingRecipeBase = null;
 		editingRecipeBaseline = createDraftBaseline(draft);
 		startRecipeEditor(draft, 'create');
 	}
 	function openRecipeEditor(recipe: Recipe) {
 		const draft = recipeForEdit(kitchen, recipe.id);
 		if (!draft) return;
+		generateWorkflow.cancel();
+		searchWorkflow.cancel();
 		cancelNutrition();
+		openModal('');
 		if (selectedId && selectedId !== recipe.id) openRecipeDetail(null);
 		clearPinnedButlerRecipe();
+		editingRecipeBase = cloneRecipe(draft);
 		editingRecipeBaseline = null;
 		startRecipeEditor(draft, 'edit');
 	}
@@ -5283,7 +5536,7 @@
 		if (!recipesById.get(recipe.id)?.saved) return;
 		openRecipeEditor(recipe);
 	}
-	function saveEditedRecipe(updated: Recipe) {
+	function saveEditedRecipe(updated: Recipe, options?: RecipeMergeOptions): RecipeEditorSaveResult {
 		if (editingRecipeMode === 'create') {
 			const saved = finalizeManualRecipe(updated, editingRecipeBaseline);
 			kitchen.recipes = insertRecipes(kitchen.recipes, [saved]);
@@ -5304,32 +5557,52 @@
 					? 'Recipe saved to your collection. Refresh its nutrition estimate.'
 					: 'Recipe saved to your collection.'
 			);
-			return;
+			return { status: 'saved' };
 		}
-		const previous = kitchen.recipes.find((item) => item.id === updated.id);
-		if (!previous && kitchen.recipes.length >= MAX_RECIPES) {
-			notify(
-				`Your kitchen can hold up to ${MAX_RECIPES} recipes. There isn’t enough room to save this.`
-			);
-			return;
+		if (!editingRecipeBase) {
+			return {
+				status: 'error',
+				error:
+					'Could not verify the original recipe baseline. Close and reopen the editor to review current household changes.'
+			};
 		}
-		const wasSaved = Boolean(previous?.saved);
-		const nutritionNeedsRefresh = recipeNeedsNutritionRefresh(previous, updated);
-		const returnTarget = editorReturnFocus;
-		kitchen = applyEditedRecipe(kitchen, updated);
-		pruneEditingShoppingState();
-		closeRecipeEditor();
-		if (!selectedId) detailReturnFocus = returnTarget;
-		selectedId = updated.id;
-		notify(
-			!wasSaved
-				? nutritionNeedsRefresh
-					? 'Recipe saved to your collection. Refresh its nutrition estimate.'
-					: 'Recipe saved to your collection.'
-				: nutritionNeedsRefresh
-					? 'Recipe updated. Refresh its nutrition estimate.'
-					: 'Recipe updated.'
+		const base = editingRecipeBase;
+		const wasSaved = Boolean(
+			base.saved && kitchen.recipes.find((item) => item.id === updated.id)?.saved
 		);
+		try {
+			const result = applyEditedRecipe(kitchen.recipes, base, updated, options);
+			if (result.status === 'deleted' || result.status === 'unsaved') {
+				return {
+					status: result.status,
+					...(result.conflicts.length ? { conflicts: result.conflicts } : {})
+				};
+			}
+			if (result.status === 'conflict') {
+				return { status: 'conflict', conflicts: result.conflicts };
+			}
+			const returnTarget = editorReturnFocus;
+			kitchen = reconcileSavedRecipe(kitchen, result.recipes, result.recipe);
+			pruneEditingShoppingState();
+			closeRecipeEditor();
+			if (!selectedId) detailReturnFocus = returnTarget;
+			selectedId = result.recipe.id;
+			notify(
+				!wasSaved
+					? result.nutritionNeedsRefresh
+						? 'Recipe saved to your collection. Refresh its nutrition estimate.'
+						: 'Recipe saved to your collection.'
+					: result.nutritionNeedsRefresh
+						? 'Recipe updated. Refresh its nutrition estimate.'
+						: 'Recipe updated.'
+			);
+			return { status: 'saved' };
+		} catch (cause) {
+			return {
+				status: 'error',
+				error: cause instanceof Error ? cause.message : 'Could not save this recipe.'
+			};
+		}
 	}
 	function askDeleteRecipe(recipe: Recipe) {
 		const next = beginDeleteSavedRecipe(kitchen.recipes, selectedId, recipe.id);
@@ -5341,8 +5614,9 @@
 	}
 	function weekOffsetForDate(value: string, today = new Date()) {
 		const start = weekStartForDate(value);
-		if (start === value && Number.isNaN(new Date(`${value}T12:00:00`).getTime())) return weekOffset;
-		return weekOffsetFromStarts(start, weekStartForDate(dateKey(today)));
+		const currentStart = weekStartForDate(today);
+		if (!start || !currentStart) return weekOffset;
+		return weekOffsetFromStarts(start, currentStart);
 	}
 	function scrollCalendarElementToLeft(container: HTMLElement, left: number, instant: boolean) {
 		if (typeof container.scrollTo === 'function') {
@@ -5568,9 +5842,14 @@
 		void scrollCalendarToDate(scheduledDate);
 	}
 	function confirmDeleteRecipe() {
-		const recipe = recipeToDelete;
-		if (!recipe) return;
-		if (nutritionRecipeId === recipe.id) cancelNutrition();
+		const id = recipeToDeleteId;
+		const recipe = id ? kitchen.recipes.find((item) => item.id === id) : undefined;
+		recipeToDeleteId = null;
+		if (id && nutritionRecipeId === id) cancelNutrition();
+		if (!recipe) {
+			openModal('');
+			return;
+		}
 		if (pinnedButlerRecipeId === recipe.id) clearPinnedButlerRecipe();
 		const impactedMealCount = kitchen.meals.filter((meal) => meal.recipeId === recipe.id).length;
 		const closingSelected = selectedId === recipe.id;
@@ -5582,7 +5861,6 @@
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
 		}
-		recipeToDeleteId = null;
 		openModal('');
 		notify(
 			`${recipe.title} deleted, along with ${impactedMealCount} planned meal${impactedMealCount === 1 ? '' : 's'}.`
@@ -5883,16 +6161,26 @@
 			const scheduledDate = mealDate;
 			const scheduledSlot = mealSlot;
 			const servings = isValidServings(recipe.servings) ? recipe.servings : 2;
-			const created: Meal = {
-				id: crypto.randomUUID(),
+			const result = schedulePlannedMeal(kitchen, {
+				recipeId: recipe.id,
 				date: scheduledDate,
 				slot: scheduledSlot,
-				recipeId: recipe.id,
 				servings
-			};
-			kitchen = upsertMeal(kitchen, created);
+			});
+			if (result.status === 'missing-recipe') {
+				openRecipeDetail(null);
+				resetMealDialogState();
+				openModal('');
+				notify('That recipe is no longer in your kitchen.');
+				return;
+			}
+			if (result.status !== 'scheduled') return;
+			const created = result.meal;
+			const currentTitle =
+				kitchen.recipes.find((item) => item.id === recipe.id)?.title ?? recipe.title;
+			kitchen = result.state;
 			finishScheduledMeal(scheduledDate);
-			notify(`${recipe.title} scheduled.`, () => {
+			notify(`${currentTitle} scheduled.`, () => {
 				const existing = kitchen.meals.find((entry) => entry.id === created.id);
 				if (!existing) return;
 				let next = deleteMeal(kitchen, created.id);
@@ -5921,11 +6209,17 @@
 		openModal(next.modal);
 	}
 	function planRecipe(r: Recipe, servings = r.servings, initialDate?: string) {
+		const current = kitchen.recipes.find((item) => item.id === r.id);
+		if (!current) {
+			if (selectedId === r.id) openRecipeDetail(null);
+			notify('That recipe is no longer in your kitchen.');
+			return;
+		}
 		const trigger = activeFocusedElement();
 		cancelNutrition();
 		const nextDate = initialDate || resolveDefaultPlannerDate();
 		resetMealDialogState();
-		const next = beginPlanRecipe(selectedId, r, servings, nextDate);
+		const next = beginPlanRecipe(selectedId, current, servings, nextDate);
 		selectedId = next.selectedId;
 		plannedRecipeId = next.plannedRecipeId;
 		plannedServings = next.plannedServings;
@@ -5951,7 +6245,15 @@
 	async function saveMealChanges(event?: SubmitEvent) {
 		event?.preventDefault();
 		const meal = kitchen.meals.find((item) => item.id === editingMealId);
-		if (!meal) return;
+		if (!meal) {
+			if (editingMealId || modal === 'editMeal') {
+				formSubmitted = false;
+				resetMealDialogState();
+				if (modal === 'editMeal') openModal('');
+				notify('This planned meal was removed.');
+			}
+			return;
+		}
 		if (meal.completedAt) {
 			formSubmitted = false;
 			resetMealDialogState();
@@ -5968,16 +6270,21 @@
 			await focusInvalidMealField();
 			return;
 		}
-		formSubmitted = false;
 		const previousMeal: Meal = { ...$state.snapshot(meal) };
 		const updatedDate = mealDate;
-		kitchen = upsertMeal(kitchen, {
-			...meal,
+		const result = savePlannedMealChanges(kitchen, {
+			mealId: editingMealId,
 			recipeId: nextRecipeId,
 			date: updatedDate,
 			slot: mealSlot,
-			servings: Math.round(plannedServings)
+			servings: plannedServings
 		});
+		if (result.status !== 'updated') {
+			await focusInvalidMealField();
+			return;
+		}
+		formSubmitted = false;
+		kitchen = result.state;
 		const savedMeal = kitchen.meals.find((item) => item.id === previousMeal.id);
 		const appliedSnapshot: Meal | null = savedMeal ? { ...$state.snapshot(savedMeal) } : null;
 		pruneEditingShoppingState();
@@ -6049,7 +6356,17 @@
 		const scheduledMeal = cookingMealId
 			? kitchen.meals.find((item) => item.id === cookingMealId)
 			: undefined;
-		if (cookingMealId && !scheduledMeal) return;
+		if (cookingMealId && (!scheduledMeal || scheduledMeal.completedAt)) {
+			formSubmitted = false;
+			resetMealDialogState();
+			openModal('');
+			notify(
+				scheduledMeal?.completedAt
+					? 'This meal was already marked cooked.'
+					: 'This planned meal was removed.'
+			);
+			return;
+		}
 
 		const recipeId = scheduledMeal?.recipeId ?? cookingRecipeId;
 		if (!recipeId) return;
@@ -6084,14 +6401,26 @@
 			focusFirstInvalid(dialogFormEl);
 			return;
 		}
-		formSubmitted = false;
 		const returnTarget = modalReturnFocus;
 		const targetServings = scheduledMeal ? scheduledMeal.servings : Math.round(cookingServings!);
 		const mealToComplete = scheduledMeal ?? plannedTarget.meal;
+		const previousMeals = JSON.parse(JSON.stringify(kitchen.meals)) as AppState['meals'];
+		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
+		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
 
-		if (mealToComplete) {
+		if (scheduledMeal) {
+			const result = cookPlannedMeal(kitchen, {
+				mealId: scheduledMeal.id,
+				deductPantry,
+				leftoverServings: Math.round(leftoverServings)
+			});
+			if (result.status !== 'cooked') return;
+			formSubmitted = false;
+			kitchen = result.state;
+		} else if (mealToComplete) {
+			formSubmitted = false;
 			let nextKitchen = kitchen;
-			if (!scheduledMeal && mealToComplete.servings !== targetServings) {
+			if (mealToComplete.servings !== targetServings) {
 				nextKitchen = upsertMeal(
 					nextKitchen,
 					{ ...mealToComplete, servings: targetServings },
@@ -6104,6 +6433,7 @@
 				leftoverServings: Math.round(leftoverServings)
 			});
 		} else {
+			formSubmitted = false;
 			try {
 				kitchen = completeRecipe(kitchen, recipeId, {
 					servings: targetServings,
@@ -6115,6 +6445,10 @@
 				return;
 			}
 		}
+
+		const appliedMeals = JSON.stringify(kitchen.meals);
+		const appliedPantry = JSON.stringify(kitchen.pantry);
+		const appliedShopping = JSON.stringify(kitchen.shopping);
 
 		pruneEditingShoppingState();
 		cookingSteps[sessionKeyForRecipe(recipeId)] = [];
@@ -6129,7 +6463,28 @@
 		} else {
 			openRecipeDetail(null);
 		}
-		notify(recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.');
+		notify(
+			recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.',
+			() => {
+				if (
+					JSON.stringify(kitchen.meals) === appliedMeals &&
+					JSON.stringify(kitchen.pantry) === appliedPantry &&
+					JSON.stringify(kitchen.shopping) === appliedShopping &&
+					(!mealToComplete ||
+						kitchen.recipes.some((existing) => existing.id === mealToComplete.recipeId))
+				) {
+					kitchen = {
+						...kitchen,
+						meals: JSON.parse(JSON.stringify(previousMeals)) as AppState['meals'],
+						pantry: JSON.parse(JSON.stringify(previousPantry)) as AppState['pantry'],
+						shopping: JSON.parse(JSON.stringify(previousShopping)) as AppState['shopping']
+					};
+					pruneEditingShoppingState();
+				} else {
+					notify('Your kitchen changed again. Review the current values before editing.');
+				}
+			}
+		);
 	}
 	function restockPantryItems(selectedIds?: string[]) {
 		commitInlineEdits();
@@ -6211,7 +6566,16 @@
 	async function addMeal(event?: SubmitEvent) {
 		event?.preventDefault();
 		const targetRecipe = plannedRecipe;
-		if (!targetRecipe || !isMealSlot(mealSlot)) return;
+		if (!targetRecipe) {
+			if (plannedRecipeId || modal === 'plan') {
+				formSubmitted = false;
+				resetMealDialogState();
+				openModal('');
+				notify('That recipe is no longer in your kitchen.');
+			}
+			return;
+		}
+		if (!isMealSlot(mealSlot)) return;
 		const minDate = minPlannerMealDate(dateKey(new Date()));
 		if (!hasValidMealForm(plannedServings, minDate)) {
 			await focusInvalidMealField();
@@ -6221,16 +6585,20 @@
 			notify('This proposal exceeds the kitchen storage limit. Please make room first.');
 			return;
 		}
-		formSubmitted = false;
 		const scheduledDate = mealDate;
-		const created: Meal = {
-			id: crypto.randomUUID(),
+		const result = schedulePlannedMeal(kitchen, {
+			recipeId: targetRecipe.id,
 			date: scheduledDate,
 			slot: mealSlot,
-			recipeId: targetRecipe.id,
 			servings: Math.round(plannedServings)
-		};
-		kitchen = upsertMeal(kitchen, created);
+		});
+		if (result.status !== 'scheduled') {
+			await focusInvalidMealField();
+			return;
+		}
+		formSubmitted = false;
+		const created = result.meal;
+		kitchen = result.state;
 		const savedMeal = kitchen.meals.find((entry) => entry.id === created.id);
 		const appliedSnapshot: Meal | null = savedMeal ? { ...$state.snapshot(savedMeal) } : null;
 		finishScheduledMeal(scheduledDate);
@@ -6487,8 +6855,6 @@
 		if (!selected || nutritionBusy) return;
 		const targetId = selected.id;
 		const targetServings = selectedMealServings;
-		const recipeSnapshot = $state.snapshot(selected);
-		const baseline = createDraftBaseline(recipeSnapshot);
 		selectedDetailTab = 'nutrition';
 		const continuation: PendingAIContinuation = {
 			kind: 'nutrition',
@@ -6504,7 +6870,8 @@
 			}
 			return;
 		}
-		if (!isAttemptReserved()) {
+		const target = kitchen.recipes.find((item) => item.id === targetId);
+		if (!isAttemptReserved() || !target) {
 			nutritionWorkflow.cancel();
 			return;
 		}
@@ -6513,15 +6880,11 @@
 			nutritionWorkflow.cancel();
 			return;
 		}
+		const requested = cloneRecipe($state.snapshot(target));
 		const attempt = nutritionWorkflow.start(owner, targetId, reservedAttempt);
 		if (!attempt) return;
 		try {
-			const result = await ai(
-				'nutrition',
-				{ recipe: recipeSnapshot },
-				attempt.signal,
-				continuation
-			);
+			const result = await ai('nutrition', { recipe: requested }, attempt.signal, continuation);
 			if (
 				!nutritionWorkflow.isCurrent(attempt, user) ||
 				selected?.id !== targetId ||
@@ -6529,19 +6892,37 @@
 			) {
 				return;
 			}
-			const updated = applyScopedNutritionResult({
-				recipes: kitchen.recipes,
-				selected,
-				targetRecipeId: targetId,
-				nutrition: result,
-				baseline
-			});
-			if (updated.invalid) {
+			const rawNutrition =
+				result &&
+				typeof result === 'object' &&
+				'nutrition' in result &&
+				(result as { nutrition?: unknown }).nutrition !== undefined
+					? (result as { nutrition: unknown }).nutrition
+					: result;
+			if (
+				!rawNutrition ||
+				typeof rawNutrition !== 'object' ||
+				!isValidNutrition(rawNutrition as Recipe['nutrition'])
+			) {
 				throw new Error('The AI provider returned invalid nutrition values.');
 			}
-			if (!updated.applied) return;
-			kitchen.recipes = updated.recipes;
-			notify('Nutrition estimate refreshed, per serving.');
+			const updated = applyNutritionRefresh(
+				kitchen.recipes,
+				targetId,
+				requested,
+				rawNutrition as Recipe['nutrition']
+			);
+			if (!updated) return;
+			if (updated.recipes !== kitchen.recipes) {
+				kitchen.recipes = updated.recipes;
+			}
+			notify(
+				updated.reason === 'nutrition-changed'
+					? 'Nutrition changed while refreshing. Kept newer nutrition values.'
+					: updated.nutritionStale
+						? 'Ingredients or servings changed while refreshing. Refresh nutrition again.'
+						: 'Nutrition estimate refreshed, per serving.'
+			);
 		} catch (e) {
 			if (
 				isAISetupRedirectError(e) ||
@@ -6626,6 +7007,7 @@
 		) {
 			resetMealDialogState();
 		}
+		if (closingModal === 'export') pendingExport = null;
 		if (closingModal === 'generate') resetGenerateDraft();
 		if (closingModal === 'household') clearActiveInvite();
 		if (closingModal === 'settings') {
@@ -7406,6 +7788,14 @@
 		}
 	}
 
+	function downloadShoppingList() {
+		commitInlineEdits();
+		if (!visibleShopping.length) {
+			notify('There are no shopping items to export.');
+			return;
+		}
+		download(formatShoppingExportText(visibleShopping), 'flavorithm-shopping.txt', 'text/plain');
+	}
 	async function exportList() {
 		commitInlineEdits();
 		if (!visibleShopping.length) return;
@@ -8166,8 +8556,8 @@
 												</li>{/each}
 										</ul>{/if}
 									<div class="recipe-meta">
-										<span><Clock size={14} />{recipe.time} min</span>{#if recipe.difficulty}<span
-												><ChefHat size={14} />{recipe.difficulty}</span
+										<span><Clock size={14} />{formatCompactRecipeTime(recipe)}</span
+										>{#if recipe.difficulty}<span><ChefHat size={14} />{recipe.difficulty}</span
 											>{/if}<span class="pantry-match"
 											><Leaf size={13} />{recipe.ingredients.filter((i) =>
 												availablePantryNames.has(normalizeName(i.name))
@@ -8884,7 +9274,7 @@
 						onscroll={recordCalendarScroll}
 						in:revealMotion|global={{ y: 8, duration: 220 }}
 					>
-						{#each week as day}{@const dayKey = dateKey(day)}
+						{#each week as day, dayIndex}{@const dayKey = weekDayKeys[dayIndex]!}
 							<div data-date={dayKey} class:today={dayKey === todayKey} class="calendar-day">
 								<div class="day-heading">
 									<span>{weekdayFormatter.format(day)}</span><b>{day.getDate()}</b>
@@ -8905,7 +9295,7 @@
 																loading="lazy"
 																decoding="async"
 															/>{/if}<b>{recipe.title}</b><small
-															>{recipe.time} min · {meal.servings} servings</small
+															>{formatCompactRecipeTime(recipe)} · {meal.servings} servings</small
 														></button
 													>
 													<div class="calendar-meal-actions">
@@ -8913,9 +9303,20 @@
 																meal.completedAt,
 																cookedBadgeFormatter,
 																''
-															)}<small class="cooked-badge"
+															)}{@const calendarLabels = calendarMealLabels.get(meal.id)}<small
+																class="cooked-badge"
 																>{cookedDate ? `Cooked ${cookedDate}` : 'Cooked'}</small
-															>{:else}<button
+															>{#if calendarLabels?.reopen}<button
+																	type="button"
+																	class="text-button calendar-reopen"
+																	aria-label={calendarLabels.reopen}
+																	use:focusHandoff={{
+																		within: '.calendar-meal-actions',
+																		target: 'button',
+																		fallback: '.meal-open'
+																	}}
+																	onclick={() => reopenCookedMeal(meal)}>Reopen</button
+																>{/if}{:else}<button
 																class="text-button"
 																onclick={() => editPlannedMeal(meal)}>Edit</button
 															><button class="text-button" onclick={() => openCookDialog(meal)}
@@ -8924,7 +9325,8 @@
 														<button
 															class="remove-meal"
 															aria-label={meal.completedAt
-																? 'Remove cooked meal'
+																? (calendarMealLabels.get(meal.id)?.removeCooked ??
+																	'Remove cooked meal')
 																: 'Remove planned meal'}
 															use:focusHandoff={{
 																row: '.calendar-meal',
@@ -8996,11 +9398,33 @@
 													}}
 													onclick={() => clearMealLeftovers(meal)}
 													>Clear leftovers <Check size={15} /></button
+												>{/if}{#if historyLabels?.reopen}<button
+													type="button"
+													class="text-button history-reopen"
+													aria-label={historyLabels.reopen}
+													use:focusHandoff={{
+														row: '.cooked-history-row',
+														target: '.history-reopen, .history-remove, button',
+														within: '.cooked-history',
+														fallback: '#kitchen-content'
+													}}
+													onclick={() => reopenCookedMeal(meal)}>Reopen</button
 												>{/if}<button
 												class="text-button"
 												aria-label={historyLabels?.rating}
 												onclick={() => openCookedRecipe(recipe, meal.servings, true)}
 												>{recipe.rating ? 'View rating' : 'Rate recipe'} <Star size={15} /></button
+											><button
+												type="button"
+												class="text-button history-remove"
+												aria-label={historyLabels?.remove}
+												use:focusHandoff={{
+													row: '.cooked-history-row',
+													target: '.history-remove, button',
+													within: '.cooked-history',
+													fallback: '#kitchen-content'
+												}}
+												onclick={() => removePlannedMeal(meal)}>Remove</button
 											>
 										</div>
 									</article>{/if}{/each}
@@ -9408,12 +9832,15 @@
 			}
 			close={closeRecipeDetail}
 			save={() => saveRecipe(selected!)}
-			shop={(servings) =>
+			shop={(servings) => {
+				const current = selectedId ? recipesById.get(selectedId) : undefined;
+				if (!current) return;
 				shoppingFor(
-					[selected!],
-					[{ id: crypto.randomUUID(), recipeId: selected!.id, date: '', slot: '', servings }],
-					`recipe:${selected!.id}`
-				)}
+					[current],
+					[{ id: crypto.randomUUID(), recipeId: current.id, date: '', slot: '', servings }],
+					`recipe:${current.id}`
+				);
+			}}
 			plan={(servings) => planRecipe(selected!, servings)}
 			cook={(servings) => openRecipeCookDialog(selected!, servings)}
 			share={(servings) => void shareRecipe(selected!, servings)}
@@ -9429,26 +9856,14 @@
 			activeTags={selectedTags}
 			activeCuisine={selectedCuisine}
 			busy={nutritionBusy && nutritionRecipeId === selected.id}
-			rate={(n) => {
-				if (!selected) return;
-				kitchen.preferences.ratings = applyRecipeRating(selected, kitchen.preferences.ratings, n);
-				const stored = kitchen.recipes.find((item) => item.id === selected!.id);
-				if (stored && stored !== selected) {
-					applyRecipeRating(stored, undefined, n);
-				}
-				kitchen.recipes = [...kitchen.recipes];
-				notify(
-					n === undefined
-						? 'Rating cleared.'
-						: 'Rating saved. Future recipes will use your feedback.'
-				);
-			}}
+			rate={(n) => rateRecipe(selected!, n)}
 		/>
 	</div>{/if}
 {#if editingRecipe}<div inert={Boolean(modal)}>
 		{#key editingRecipe.id}<RecipeEditor
 				bind:this={recipeEditor}
 				recipe={editingRecipe}
+				liveRecipe={editingLiveRecipe}
 				mode={editingRecipeMode}
 				canUploadCover={Boolean(user) && online}
 				returnFocus={editorReturnFocus}
@@ -10217,6 +10632,74 @@
 					void exportKitchen();
 				}}
 			/>
+		{:else if modal === 'signOut'}
+			<h2>Sign out of your kitchen?</h2>
+			{#if user && (!managedAuth || providerLogoutUrl)}
+				<p class="muted">
+					Pending kitchen changes will sync before your session ends on this device.
+				</p>
+				{#if error}<p class="error" role="alert">{error}</p>{/if}
+				<div class="dialog-actions">
+					<button class="secondary" onclick={closeDialog} disabled={syncing}>Stay signed in</button
+					><button class="primary danger-action" onclick={logout} disabled={syncing}
+						><LogOut size={16} /> Sign out</button
+					>
+				</div>
+			{:else if user && managedAuth}
+				<p class="muted">Sign-out is managed by your organization's access proxy.</p>
+				<div class="dialog-actions">
+					<button class="secondary" onclick={closeDialog}>Close</button>
+				</div>
+			{:else}
+				<p class="muted">You are already signed out on this device.</p>
+				<div class="dialog-actions">
+					<button class="secondary" onclick={closeDialog}>Close</button>
+				</div>
+			{/if}
+		{:else if modal === 'export'}
+			{@const hasPendingChanges = hasPendingExportData()}
+			<h2>
+				{pendingExport === 'shopping'
+					? 'Export shopping list?'
+					: pendingExport === 'pending'
+						? 'Export pending changes?'
+						: 'Export kitchen data?'}
+			</h2>
+			<p class="muted">
+				{#if pendingExport === 'shopping'}
+					{#if visibleShopping.length}
+						Download your current shopping list ({visibleShopping.length} item{visibleShopping.length ===
+						1
+							? ''
+							: 's'}) as plain text (<code>flavorithm-shopping.txt</code>).
+					{:else}
+						There are no shopping items to export right now.
+					{/if}
+				{:else if pendingExport === 'pending'}
+					{hasPendingChanges
+						? 'Download a JSON backup including your unsynced local kitchen changes (flavorithm-kitchen.json).'
+						: 'There are no unsynced pending changes to export right now.'}
+				{:else}
+					Download a JSON backup of your account, recipes, pantry, meal plan, and shopping list (<code
+						>flavorithm-kitchen.json</code
+					>).
+				{/if}
+			</p>
+			<div class="dialog-actions">
+				<button class="secondary" onclick={closeDialog}>Cancel</button><button
+					class="primary"
+					disabled={exporting ||
+						(pendingExport === 'pending' && !hasPendingChanges) ||
+						(pendingExport === 'shopping' && !visibleShopping.length)}
+					onclick={confirmPendingExport}
+					><Download size={16} />
+					{pendingExport === 'shopping'
+						? 'Export shopping list'
+						: pendingExport === 'pending'
+							? 'Export pending changes'
+							: 'Export kitchen data'}</button
+				>
+			</div>
 		{:else if modal === 'deleteRecipe'}<span class="dialog-spark">✳</span>
 			<h2>Delete saved recipe?</h2>
 			<p class="muted">
@@ -10354,7 +10837,7 @@
 		{:else if modal === 'plan'}
 			{@const planMinDate = minPlannerMealDate(dateKey(new Date()))}
 			<h2>Schedule a recipe</h2>
-			<p class="muted">{plannedRecipe?.title}</p>
+			<p class="muted">{plannedRecipe?.title ?? 'This recipe is no longer available.'}</p>
 			<form novalidate bind:this={dialogFormEl} onsubmit={addMeal}>
 				{@render mealPlanFields('plan', planMinDate)}
 				<button type="submit" class="primary full"
@@ -10379,7 +10862,8 @@
 							loading="lazy"
 							decoding="async"
 						/><span
-							><b>{recipe.title}</b><small>{recipe.time} min · {recipe.cuisine}</small
+							><b>{recipe.title}</b><small
+								>{formatCompactRecipeTime(recipe)} · {recipe.cuisine}</small
 							>{#if conflict.hasConflict}<small class="picker-conflict-warning"
 									><span class="conflict-pill">{conflict.badge}</span>
 									{conflict.summary} · Check labels</small
@@ -11123,6 +11607,9 @@
 		padding: 3px 2px;
 		font-size: 12px;
 	}
+	.calendar-meal-actions .calendar-reopen {
+		margin-left: auto;
+	}
 	.calendar-meal-actions .remove-meal {
 		position: static;
 		min-width: 30px;
@@ -11194,6 +11681,13 @@
 		align-items: center;
 		gap: 5px;
 		min-height: 44px;
+	}
+	.cooked-history-actions .history-remove {
+		color: var(--muted);
+	}
+	.cooked-history-actions .history-remove:hover,
+	.cooked-history-actions .history-remove:focus-visible {
+		color: var(--ink);
 	}
 	.history-empty {
 		margin-top: 12px;
@@ -11482,6 +11976,11 @@
 			min-width: 44px;
 			height: 44px;
 			min-height: 44px;
+		}
+		.cooked-history-actions button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 6px 8px;
 		}
 	}
 	.card-conflict-warning {
