@@ -82,38 +82,38 @@ function isQuickShoppingDelimiter(code: number): boolean {
 	return code === 44 || code === 59 || code === 10 || code === 13;
 }
 
-function splitQuickShoppingSegments(chunk: string): string[] {
-	const length = chunk.length;
+export function splitQuickShoppingSegments(input: string): string[] {
+	const length = input.length;
 	if (length === 0) return [];
 	const segments: string[] = [];
 	let segmentStart = 0;
 	let bracketCursor = 0;
 	let i = 0;
 	while (i < length) {
-		if (!isQuickShoppingDelimiter(chunk.charCodeAt(i))) {
+		if (!isQuickShoppingDelimiter(input.charCodeAt(i))) {
 			i += 1;
 			continue;
 		}
 		let runEnd = i + 1;
-		while (runEnd < length && isQuickShoppingDelimiter(chunk.charCodeAt(runEnd))) {
+		while (runEnd < length && isQuickShoppingDelimiter(input.charCodeAt(runEnd))) {
 			runEnd += 1;
 		}
 		if (bracketCursor < runEnd) bracketCursor = runEnd;
 		while (bracketCursor < length) {
-			const code = chunk.charCodeAt(bracketCursor);
+			const code = input.charCodeAt(bracketCursor);
 			if (code === 91 || code === 93) break;
 			bracketCursor += 1;
 		}
-		if (bracketCursor < length && chunk.charCodeAt(bracketCursor) === 93) {
+		if (bracketCursor < length && input.charCodeAt(bracketCursor) === 93) {
 			i = runEnd;
 			continue;
 		}
-		const part = chunk.slice(segmentStart, i).trim();
+		const part = input.slice(segmentStart, i).trim();
 		if (part) segments.push(part);
 		segmentStart = runEnd;
 		i = runEnd;
 	}
-	const tail = chunk.slice(segmentStart).trim();
+	const tail = input.slice(segmentStart).trim();
 	if (tail) segments.push(tail);
 	return segments;
 }
@@ -159,11 +159,13 @@ function parseQuickShoppingChunk(
 		if (!value) continue;
 		const tagged = extractQuickShoppingCategory(value);
 		if (!tagged.body) continue;
-		if (hasNonPositiveLeadingQuantity(tagged.body)) {
-			return { items: [], error: 'Enter a quantity above zero.' };
-		}
 		const parsed = parseIngredientLine(tagged.body, { maxNameLength: 200 });
-		if (!parsed) continue;
+		if (!parsed) {
+			if (hasNonPositiveLeadingQuantity(tagged.body)) {
+				return { items: [], error: 'Enter a quantity above zero.' };
+			}
+			continue;
+		}
 		const quantity = Math.min(1_000_000, roundShoppingQuantity(parsed.quantity) || parsed.quantity);
 		items.push({
 			id: createId(),
