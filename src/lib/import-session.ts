@@ -1,5 +1,6 @@
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
-import { insertRecipes } from '#lib/recipe-collection.ts';
+import { hasZeroNutrition, insertRecipes } from '#lib/recipe-collection.ts';
+import { parseNutritionEstimate } from '#lib/recipe-detail.ts';
 import {
 	createDraftBaseline,
 	isDraftNutritionStale,
@@ -341,6 +342,156 @@ export function applyImportedRecipeSave(
 				ok: true,
 				kitchen: deepClone(previousKitchen),
 				session: cloneImportSession(restoredSession)
+			};
+		}
+	};
+}
+
+export type GeneratedRecipeBatch = {
+	candidates: Recipe[];
+	selectedIds: string[];
+	reviewing: boolean;
+};
+
+export const emptyGeneratedBatch = (): GeneratedRecipeBatch => ({
+	candidates: [],
+	selectedIds: [],
+	reviewing: false
+});
+
+export function isReviewingGeneratedBatch(batch: GeneratedRecipeBatch): boolean {
+	return Boolean(batch.reviewing && batch.candidates.length > 0);
+}
+
+export function cloneGeneratedBatch(batch: GeneratedRecipeBatch): GeneratedRecipeBatch {
+	const candidates = deepClone(batch.candidates);
+	const validIds = new Set(candidates.map((recipe) => recipe.id));
+	return {
+		candidates,
+		selectedIds: batch.selectedIds.filter((id) => validIds.has(id)),
+		reviewing: Boolean(batch.reviewing && candidates.length > 0)
+	};
+}
+
+export function stageGeneratedRecipes(recipes: Recipe[]): GeneratedRecipeBatch {
+	const candidates = deepClone(recipes).map((recipe) => ({
+		...recipe,
+		provenance: recipe.provenance ?? ('ai-generated' as const)
+	}));
+	return {
+		candidates,
+		selectedIds: candidates.map((recipe) => recipe.id),
+		reviewing: candidates.length > 0
+	};
+}
+
+export function toggleGeneratedCandidate(
+	selectedIds: readonly string[],
+	recipeId: string
+): string[] {
+	return selectedIds.includes(recipeId)
+		? selectedIds.filter((id) => id !== recipeId)
+		: [...selectedIds, recipeId];
+}
+
+export function applyGeneratedBatchSave(
+	kitchen: AppState,
+	batch: GeneratedRecipeBatch,
+	prompt: string
+): {
+	savedRecipes: Recipe[];
+	nextRecipes: Recipe[];
+	nextBatch: GeneratedRecipeBatch;
+	appliedSnapshot: string;
+	rollback: (
+		currentKitchen: AppState
+	) => { ok: true; kitchen: AppState; batch: GeneratedRecipeBatch; prompt: string } | { ok: false };
+} {
+	const selectedSet = new Set(batch.selectedIds);
+	const selectedCandidates = batch.candidates.filter((recipe) => selectedSet.has(recipe.id));
+	if (selectedCandidates.length === 0) {
+		throw new Error('Select at least one recipe to save.');
+	}
+	const previousKitchen = deepClone(kitchen);
+	const restoredPrompt = prompt;
+	const restoredBatch: GeneratedRecipeBatch = {
+		...cloneGeneratedBatch(batch),
+		reviewing: true
+	};
+	const savedRecipes: Recipe[] = deepClone(selectedCandidates).map((candidate) => ({
+		...candidate,
+		saved: true,
+		provenance: candidate.provenance ?? 'ai-generated',
+		nutritionStale: Boolean(candidate.nutritionStale) || hasZeroNutrition(candidate.nutrition)
+	}));
+	const nextRecipes = insertRecipes(kitchen.recipes, savedRecipes);
+	const nextState: AppState = { ...previousKitchen, recipes: nextRecipes };
+	const appliedSnapshot = stableKitchenSnapshot(nextState);
+	const sanitizedAppliedSnapshot = stableKitchenSnapshot(sanitizeKitchenState(nextState));
+	return {
+		savedRecipes,
+		nextRecipes,
+		nextBatch: emptyGeneratedBatch(),
+		appliedSnapshot,
+		rollback(currentKitchen: AppState) {
+			const currentSnapshot = stableKitchenSnapshot(currentKitchen);
+			if (currentSnapshot !== appliedSnapshot && currentSnapshot !== sanitizedAppliedSnapshot) {
+				return { ok: false };
+			}
+			return {
+				ok: true,
+				kitchen: deepClone(previousKitchen),
+				batch: cloneGeneratedBatch(restoredBatch),
+				prompt: restoredPrompt
+			};
+		}
+	};
+}
+
+export function applyApprovedNutrition(
+	kitchen: AppState,
+	recipeId: string,
+	nutrition: unknown
+): {
+	updated: Recipe;
+	nextRecipes: Recipe[];
+	appliedSnapshot: string;
+	rollback: (
+		currentKitchen: AppState
+	) => { ok: true; kitchen: AppState; nutrition: Recipe['nutrition'] } | { ok: false };
+} {
+	const validated = parseNutritionEstimate(nutrition);
+	if (!validated) {
+		throw new Error('The AI nutrition estimate did not match the expected format.');
+	}
+	const targetIndex = kitchen.recipes.findIndex((recipe) => recipe.id === recipeId);
+	if (targetIndex < 0) {
+		throw new Error('Could not find that recipe in your kitchen.');
+	}
+	const previousKitchen = deepClone(kitchen);
+	const nextRecipes = deepClone(kitchen.recipes);
+	const updated: Recipe = {
+		...nextRecipes[targetIndex],
+		nutrition: { ...validated },
+		nutritionStale: false
+	};
+	nextRecipes[targetIndex] = updated;
+	const nextState: AppState = { ...previousKitchen, recipes: nextRecipes };
+	const appliedSnapshot = stableKitchenSnapshot(nextState);
+	const sanitizedAppliedSnapshot = stableKitchenSnapshot(sanitizeKitchenState(nextState));
+	return {
+		updated: deepClone(updated),
+		nextRecipes,
+		appliedSnapshot,
+		rollback(currentKitchen: AppState) {
+			const currentSnapshot = stableKitchenSnapshot(currentKitchen);
+			if (currentSnapshot !== appliedSnapshot && currentSnapshot !== sanitizedAppliedSnapshot) {
+				return { ok: false };
+			}
+			return {
+				ok: true,
+				kitchen: deepClone(previousKitchen),
+				nutrition: { ...validated }
 			};
 		}
 	};

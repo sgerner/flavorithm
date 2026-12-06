@@ -28,6 +28,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -40,6 +41,7 @@ import * as statusMod from '../src/lib/status.ts';
 import type { AppState, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
 
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as Record<string, any>;
@@ -156,6 +158,7 @@ function compileServerModule(
 		'./ToggleButton.svelte': noopComponent,
 		'#lib/components/ToggleButton.svelte': noopComponent,
 		'#lib/components/DisclosureButton.svelte': noopComponent,
+		'#lib/components/BasilAvatar.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/aria-labels.ts': ariaLabelsMod,
@@ -180,6 +183,7 @@ function compileServerModule(
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/discovery.ts': discoveryMod,
@@ -194,6 +198,7 @@ function compileServerModule(
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
@@ -285,6 +290,7 @@ const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPag
 	'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
 	'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
 	'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
+	'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
 	'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
 	'#lib/components/RecipeImport.svelte': {
 		default: noopComponent,
@@ -407,6 +413,7 @@ function mountClientPage(options: {
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
@@ -421,6 +428,7 @@ function mountClientPage(options: {
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
@@ -428,6 +436,7 @@ function mountClientPage(options: {
 		'#lib/client-sync.ts': syncMod,
 		'#lib/status.ts': statusMod,
 		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/components/BasilAvatar.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
 		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
@@ -438,6 +447,7 @@ function mountClientPage(options: {
 		'#lib/components/StatusRegion.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
 			default: noopComponent,
