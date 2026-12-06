@@ -4,6 +4,7 @@ import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { isIP } from 'node:net';
 import { z } from 'zod';
 import { ButlerCommandSchema, ButlerResponseSchema, type ButlerCommand } from '#lib/butler.ts';
+import { normalizeName } from '#lib/domain.ts';
 import { clampSubTimesWithinMax, MAX_COOKING_TIME } from '#lib/recipe-draft.ts';
 import {
 	buildStructuredRecipeDraft,
@@ -1024,7 +1025,7 @@ export async function runAIRequest(
 		requestSignal
 	);
 
-	return validateResult(request.action, modelResult);
+	return validateResult(request.action, modelResult, request.context);
 }
 
 export function enrichChatGPTModelCatalog<
@@ -2016,39 +2017,238 @@ function rawStringId(value: unknown): string | undefined {
 	return trimmed.length > 0 && trimmed.length <= 100 ? trimmed : undefined;
 }
 
-function isolateButlerChatResult(value: unknown) {
+function collectRecipeIngredientNames(ingredients: unknown): Set<string> {
+	const names = new Set<string>();
+	if (!Array.isArray(ingredients)) return names;
+	for (const entry of ingredients) {
+		if (!entry || typeof entry !== 'object') continue;
+		const ingredient = entry as Record<string, unknown>;
+		if (typeof ingredient.name !== 'string') continue;
+		if (
+			typeof ingredient.quantity === 'number' &&
+			(!Number.isFinite(ingredient.quantity) || ingredient.quantity <= 0)
+		) {
+			continue;
+		}
+		if (typeof ingredient.unit === 'string' && !ingredient.unit.trim()) continue;
+		const normalized = normalizeName(ingredient.name);
+		if (normalized) names.add(normalized);
+	}
+	return names;
+}
+
+function parseButlerContext(context?: string) {
+	const recipes = new Set<string>();
+	const meals = new Set<string>();
+	const pantry = new Set<string>();
+	const shopping = new Set<string>();
+	const scheduledRecipeIds = new Set<string>();
+	const recipeIngredientsById = new Map<string, Set<string>>();
+	const mealRecipeById = new Map<string, string>();
+	const pantryNameById = new Map<string, string>();
+	if (!context) {
+		return {
+			recipes,
+			meals,
+			pantry,
+			shopping,
+			scheduledRecipeIds,
+			recipeIngredientsById,
+			mealRecipeById,
+			pantryNameById
+		};
+	}
+	try {
+		const parsed = JSON.parse(context);
+		if (parsed && typeof parsed === 'object') {
+			const record = parsed as Record<string, unknown>;
+			const collectIds = (items: unknown, target: Set<string>) => {
+				if (!Array.isArray(items)) return;
+				for (const entry of items) {
+					const id = rawStringId((entry as Record<string, unknown> | undefined)?.id);
+					if (id) target.add(id);
+				}
+			};
+			collectIds(record.recipes, recipes);
+			collectIds(record.meals, meals);
+			collectIds(record.pantry, pantry);
+			collectIds(record.shopping, shopping);
+			if (Array.isArray(record.recipes)) {
+				for (const entry of record.recipes) {
+					if (!entry || typeof entry !== 'object') continue;
+					const recipe = entry as Record<string, unknown>;
+					const id = rawStringId(recipe.id);
+					if (id) recipeIngredientsById.set(id, collectRecipeIngredientNames(recipe.ingredients));
+				}
+			}
+			if (Array.isArray(record.meals)) {
+				for (const entry of record.meals) {
+					if (!entry || typeof entry !== 'object') continue;
+					const meal = entry as Record<string, unknown>;
+					const id = rawStringId(meal.id);
+					const recipeId = rawStringId(meal.recipeId);
+					if (recipeId && !meal.completedAt) {
+						scheduledRecipeIds.add(recipeId);
+						if (id) mealRecipeById.set(id, recipeId);
+					}
+				}
+			}
+			if (Array.isArray(record.pantry)) {
+				for (const entry of record.pantry) {
+					if (!entry || typeof entry !== 'object') continue;
+					const item = entry as Record<string, unknown>;
+					const id = rawStringId(item.id);
+					const name = typeof item.name === 'string' ? normalizeName(item.name) : '';
+					if (id && name) pantryNameById.set(id, name);
+				}
+			}
+		}
+	} catch {
+		// Non-JSON context falls back to empty sets.
+	}
+	return {
+		recipes,
+		meals,
+		pantry,
+		shopping,
+		scheduledRecipeIds,
+		recipeIngredientsById,
+		mealRecipeById,
+		pantryNameById
+	};
+}
+
+function isNonPlanInputCommandType(type: unknown): boolean {
+	return (
+		type === 'navigate' ||
+		type === 'recipe.open' ||
+		type === 'recipe.duplicate' ||
+		type === 'recipe.share' ||
+		type === 'ui' ||
+		type === 'preferences.update' ||
+		type === 'shopping.upsert' ||
+		type === 'shopping.delete' ||
+		type === 'shopping.generate'
+	);
+}
+
+function isolateButlerChatResult(value: unknown, context?: string) {
 	const envelope = ButlerChatEnvelopeSchema.safeParse(value);
 	if (!envelope.success) throw invalidProviderResult();
+	const existing = parseButlerContext(context);
 	const parsedCommands: ButlerCommand[] = [];
-	const validRecipeIds = new Set<string>();
-	const validMealIds = new Set<string>();
-	const validPantryIds = new Set<string>();
-	const validShoppingIds = new Set<string>();
+	const validRecipeIds = new Set<string>(existing.recipes);
+	const validMealIds = new Set<string>(existing.meals);
+	const validPantryIds = new Set<string>(existing.pantry);
+	const validShoppingIds = new Set<string>(existing.shopping);
+	const validBatchRecipeIds = new Set<string>();
+	const failedRecipeUpsertIds = new Set<string>();
+	const failedMealUpsertIds = new Set<string>();
+	const recipeIngredientsById = new Map<string, Set<string>>();
+	for (const [id, names] of existing.recipeIngredientsById) {
+		recipeIngredientsById.set(id, new Set(names));
+	}
+	const pantryNamesById = new Map<string, Set<string>>();
+	for (const [id, name] of existing.pantryNameById) {
+		pantryNamesById.set(id, new Set([name]));
+	}
 	const droppedRecipeIds = new Set<string>();
 	const droppedMealIds = new Set<string>();
 	const droppedPantryIds = new Set<string>();
 	const droppedShoppingIds = new Set<string>();
-	let invalidCommands = 0;
+	const droppedPantryNames = new Set<string>();
+	const pendingDroppedPantry: Array<{ id?: string; name: string } | { unknown: true }> = [];
+	let droppedUnknownPantry = false;
+	let droppedPlanInput = false;
+
+	const recordPantryNameForId = (id: string | undefined, name: string) => {
+		if (!id || !name) return;
+		const current = pantryNamesById.get(id);
+		if (current) current.add(name);
+		else pantryNamesById.set(id, new Set([name]));
+	};
+
+	const recordDroppedPantryById = (id: string | undefined, explicitName = '') => {
+		const names = new Set<string>();
+		if (explicitName) names.add(explicitName);
+		if (id) {
+			for (const known of pantryNamesById.get(id) ?? []) names.add(known);
+		}
+		if (names.size === 0) {
+			droppedUnknownPantry = true;
+			return;
+		}
+		for (const name of names) {
+			droppedPantryNames.add(name);
+			recordPantryNameForId(id, name);
+		}
+	};
 
 	for (const rawCommand of envelope.data.commands) {
 		const parsed = ButlerCommandSchema.safeParse(rawCommand);
 		if (parsed.success) {
 			parsedCommands.push(parsed.data);
-			if (parsed.data.type === 'recipe.upsert') validRecipeIds.add(parsed.data.recipe.id);
-			else if (parsed.data.type === 'meal.upsert') validMealIds.add(parsed.data.meal.id);
-			else if (parsed.data.type === 'pantry.upsert') validPantryIds.add(parsed.data.item.id);
-			else if (parsed.data.type === 'shopping.upsert') validShoppingIds.add(parsed.data.item.id);
+			if (parsed.data.type === 'recipe.upsert') {
+				validRecipeIds.add(parsed.data.recipe.id);
+				validBatchRecipeIds.add(parsed.data.recipe.id);
+				const merged = new Set(recipeIngredientsById.get(parsed.data.recipe.id) ?? []);
+				for (const name of collectRecipeIngredientNames(parsed.data.recipe.ingredients)) {
+					merged.add(name);
+				}
+				recipeIngredientsById.set(parsed.data.recipe.id, merged);
+			} else if (parsed.data.type === 'meal.upsert') {
+				validMealIds.add(parsed.data.meal.id);
+			} else if (parsed.data.type === 'pantry.upsert') {
+				validPantryIds.add(parsed.data.item.id);
+				recordPantryNameForId(parsed.data.item.id, normalizeName(parsed.data.item.name));
+			} else if (parsed.data.type === 'shopping.upsert') {
+				validShoppingIds.add(parsed.data.item.id);
+			}
 			continue;
 		}
-		invalidCommands += 1;
-		if (rawCommand && typeof rawCommand === 'object') {
-			const candidate = rawCommand as Record<string, any>;
+		const candidate =
+			rawCommand && typeof rawCommand === 'object'
+				? (rawCommand as Record<string, any>)
+				: undefined;
+		if (!isNonPlanInputCommandType(candidate?.type)) {
+			if (candidate?.type === 'recipe.upsert') {
+				const id = rawStringId(candidate.recipe?.id);
+				if (!id || existing.scheduledRecipeIds.has(id)) droppedPlanInput = true;
+			} else if (candidate?.type === 'recipe.delete') {
+				const id = rawStringId(candidate.id);
+				if (!id || existing.scheduledRecipeIds.has(id)) droppedPlanInput = true;
+			} else if (candidate?.type === 'recipe.complete') {
+				if (candidate.deductPantry !== false) droppedPlanInput = true;
+			} else {
+				droppedPlanInput = true;
+			}
+		}
+		if (typeof candidate?.type === 'string' && candidate.type.startsWith('pantry.')) {
+			if (candidate.type === 'pantry.upsert') {
+				const id = rawStringId(candidate.item?.id);
+				const name =
+					typeof candidate.item?.name === 'string' ? normalizeName(candidate.item.name) : '';
+				recordPantryNameForId(id, name);
+				pendingDroppedPantry.push({ id, name });
+			} else if (candidate.type === 'pantry.delete') {
+				pendingDroppedPantry.push({ id: rawStringId(candidate.id), name: '' });
+			} else {
+				pendingDroppedPantry.push({ unknown: true });
+			}
+		}
+		if (candidate) {
 			if (candidate.type === 'recipe.upsert') {
 				const id = rawStringId(candidate.recipe?.id);
-				if (id) droppedRecipeIds.add(id);
+				if (id) {
+					droppedRecipeIds.add(id);
+					failedRecipeUpsertIds.add(id);
+				}
 			} else if (candidate.type === 'meal.upsert') {
 				const id = rawStringId(candidate.meal?.id);
-				if (id) droppedMealIds.add(id);
+				if (id) {
+					droppedMealIds.add(id);
+					failedMealUpsertIds.add(id);
+				}
 			} else if (candidate.type === 'pantry.upsert') {
 				const id = rawStringId(candidate.item?.id);
 				if (id) droppedPantryIds.add(id);
@@ -2059,15 +2259,25 @@ function isolateButlerChatResult(value: unknown) {
 		}
 	}
 
+	for (const entry of pendingDroppedPantry) {
+		if ('unknown' in entry) droppedUnknownPantry = true;
+		else recordDroppedPantryById(entry.id, entry.name);
+	}
+
 	for (const id of validRecipeIds) droppedRecipeIds.delete(id);
+	for (const id of validBatchRecipeIds) failedRecipeUpsertIds.delete(id);
 	for (const id of validMealIds) droppedMealIds.delete(id);
 	for (const id of validPantryIds) droppedPantryIds.delete(id);
 	for (const id of validShoppingIds) droppedShoppingIds.delete(id);
 
 	const afterRecipeFilter = parsedCommands.filter((command) => {
 		if (command.type === 'meal.upsert' && droppedRecipeIds.has(command.meal.recipeId)) {
-			validMealIds.delete(command.meal.id);
-			droppedMealIds.add(command.meal.id);
+			droppedPlanInput = true;
+			failedMealUpsertIds.add(command.meal.id);
+			if (!existing.meals.has(command.meal.id)) {
+				validMealIds.delete(command.meal.id);
+				droppedMealIds.add(command.meal.id);
+			}
 			return false;
 		}
 		if (
@@ -2078,27 +2288,127 @@ function isolateButlerChatResult(value: unknown) {
 				command.type === 'recipe.complete') &&
 			droppedRecipeIds.has(command.id)
 		) {
+			if (
+				(command.type === 'recipe.delete' && existing.scheduledRecipeIds.has(command.id)) ||
+				(command.type === 'recipe.complete' && command.deductPantry)
+			) {
+				droppedPlanInput = true;
+			}
 			return false;
+		}
+		if (
+			command.type === 'recipe.complete' &&
+			command.deductPantry &&
+			failedRecipeUpsertIds.has(command.id)
+		) {
+			droppedPlanInput = true;
+			return false;
+		}
+		if (command.type === 'preferences.update') {
+			const keys = Object.keys(command.preferences);
+			const ratings = command.preferences.ratings;
+			if (
+				keys.length === 1 &&
+				ratings !== undefined &&
+				Object.keys(ratings).length > 0 &&
+				Object.keys(ratings).every((id) => droppedRecipeIds.has(id))
+			) {
+				return false;
+			}
 		}
 		return true;
 	});
+	const mealRecipeIdsById = new Map<string, Set<string>>();
+	for (const [mealId, recipeId] of existing.mealRecipeById) {
+		mealRecipeIdsById.set(mealId, new Set([recipeId]));
+	}
 	for (const command of afterRecipeFilter) {
-		if (command.type === 'meal.upsert') droppedMealIds.delete(command.meal.id);
+		if (command.type === 'meal.upsert') {
+			droppedMealIds.delete(command.meal.id);
+			failedMealUpsertIds.delete(command.meal.id);
+			const current = mealRecipeIdsById.get(command.meal.id);
+			if (current) current.add(command.meal.recipeId);
+			else mealRecipeIdsById.set(command.meal.id, new Set([command.meal.recipeId]));
+		}
 	}
 
-	const commands = afterRecipeFilter.filter((command) => {
+	const afterDependencyFilter = afterRecipeFilter.filter((command) => {
 		if (
 			(command.type === 'meal.complete' || command.type === 'meal.delete') &&
 			droppedMealIds.has(command.id)
 		) {
+			droppedPlanInput = true;
 			return false;
 		}
-		if (command.type === 'pantry.delete' && droppedPantryIds.has(command.id)) return false;
-		if (command.type === 'shopping.delete' && droppedShoppingIds.has(command.id)) return false;
+		if (command.type === 'meal.complete' && command.deductPantry) {
+			const recipeIds = mealRecipeIdsById.get(command.id);
+			if (
+				failedMealUpsertIds.has(command.id) ||
+				(recipeIds && [...recipeIds].some((recipeId) => failedRecipeUpsertIds.has(recipeId)))
+			) {
+				droppedPlanInput = true;
+				return false;
+			}
+		}
+		if (command.type === 'pantry.delete' && droppedPantryIds.has(command.id)) {
+			recordDroppedPantryById(command.id);
+			droppedPlanInput = true;
+			return false;
+		}
+		if (command.type === 'shopping.delete' && droppedShoppingIds.has(command.id)) {
+			return false;
+		}
 		return true;
 	});
 
-	const droppedCommands = invalidCommands;
+	const recipeTouchesDroppedPantry = (recipeId: string): boolean => {
+		const ingredients = recipeIngredientsById.get(recipeId);
+		if (!ingredients) return true;
+		for (const ingredient of ingredients) {
+			if (droppedPantryNames.has(ingredient)) return true;
+		}
+		return false;
+	};
+
+	const afterPantryCoupling =
+		droppedUnknownPantry || droppedPantryNames.size > 0
+			? afterDependencyFilter.filter((command) => {
+					if (command.type === 'recipe.complete' && command.deductPantry) {
+						if (droppedUnknownPantry || recipeTouchesDroppedPantry(command.id)) {
+							droppedPlanInput = true;
+							return false;
+						}
+					} else if (command.type === 'meal.complete' && command.deductPantry) {
+						const recipeIds = mealRecipeIdsById.get(command.id);
+						if (
+							droppedUnknownPantry ||
+							!recipeIds ||
+							recipeIds.size === 0 ||
+							[...recipeIds].some(recipeTouchesDroppedPantry)
+						) {
+							droppedPlanInput = true;
+							return false;
+						}
+					}
+					return true;
+				})
+			: afterDependencyFilter;
+
+	const hasRemainingPlanMutation = afterPantryCoupling.some(
+		(command) =>
+			command.type === 'meal.upsert' ||
+			command.type === 'meal.delete' ||
+			command.type === 'meal.complete' ||
+			(command.type === 'recipe.complete' && command.deductPantry) ||
+			(command.type === 'recipe.upsert' && existing.scheduledRecipeIds.has(command.recipe.id)) ||
+			(command.type === 'recipe.delete' && existing.scheduledRecipeIds.has(command.id))
+	);
+	const commands =
+		droppedPlanInput && !hasRemainingPlanMutation
+			? afterPantryCoupling.filter((command) => command.type !== 'shopping.generate')
+			: afterPantryCoupling;
+
+	const droppedCommands = envelope.data.commands.length - commands.length;
 	return droppedCommands > 0
 		? { reply: envelope.data.reply, commands, droppedCommands }
 		: { reply: envelope.data.reply, commands };
@@ -2133,10 +2443,14 @@ export function normalizeDraftDurations<
 	};
 }
 
-function validateResult(action: Exclude<AIAction, 'search' | 'capture'>, value: unknown) {
+function validateResult(
+	action: Exclude<AIAction, 'search' | 'capture'>,
+	value: unknown,
+	context?: string
+) {
 	switch (action) {
 		case 'chat':
-			return isolateButlerChatResult(value);
+			return isolateButlerChatResult(value, context);
 		case 'generate': {
 			const result = GeneratedRecipesSchema.safeParse(value);
 			if (!result.success) throw invalidProviderResult();

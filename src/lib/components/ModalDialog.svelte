@@ -35,6 +35,48 @@
 		children: Snippet;
 	} = $props();
 
+	type ModalLifecycleHost = HTMLElement & {
+		__modalClosing?: boolean;
+		__modalClosingListeners?: Set<(closing: boolean) => void>;
+	};
+
+	function dialogOutroLifecycle(node: HTMLElement) {
+		const host = node as ModalLifecycleHost;
+		const setClosing = (closing: boolean) => {
+			if (Boolean(host.__modalClosing) === closing) return;
+			host.__modalClosing = closing;
+			if (closing) node.setAttribute('data-modal-closing', '');
+			else node.removeAttribute('data-modal-closing');
+			if (host.__modalClosingListeners) {
+				for (const listener of host.__modalClosingListeners) listener(closing);
+			}
+		};
+		const onOutroStart = (event: Event) => {
+			if (event.target === node) setClosing(true);
+		};
+		const onIntroStart = (event: Event) => {
+			if (event.target === node) setClosing(false);
+		};
+		setClosing(Boolean(node.inert));
+		node.addEventListener('outrostart', onOutroStart);
+		node.addEventListener('introstart', onIntroStart);
+		let inertObserver: MutationObserver | null = null;
+		if (typeof MutationObserver !== 'undefined') {
+			inertObserver = new MutationObserver(() => {
+				setClosing(Boolean(node.inert));
+			});
+			inertObserver.observe(node, { attributes: true, attributeFilter: ['inert'] });
+		}
+		return {
+			destroy() {
+				setClosing(true);
+				inertObserver?.disconnect();
+				node.removeEventListener('outrostart', onOutroStart);
+				node.removeEventListener('introstart', onIntroStart);
+			}
+		};
+	}
+
 	function handleKeydown(event: KeyboardEvent) {
 		if (event.key === 'Escape' && !event.defaultPrevented) {
 			event.stopPropagation();
@@ -48,9 +90,11 @@
 	}
 </script>
 
-<div class="modal-backdrop" transition:backdropMotion|global>
+<div class="modal-backdrop" use:dialogOutroLifecycle transition:backdropMotion|global>
 	<div
 		class={dialogClass}
+		data-modal-dialog
+		use:dialogOutroLifecycle
 		use:focusTrap={{ key: viewKey, returnFocus, fallbackFocus }}
 		role="dialog"
 		aria-modal="true"

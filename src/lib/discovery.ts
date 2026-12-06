@@ -70,10 +70,6 @@ function foldAscii(value: string): string {
 		.replace(/\s+/g, ' ');
 }
 
-function normalized(value: string): string {
-	return foldAscii(value);
-}
-
 const NONE_DIET_ALIASES = new Set([
 	'',
 	'none',
@@ -116,7 +112,7 @@ const CANONICAL_DIETS: Record<string, DietValue> = {
 
 /** Normalize diet strings case-insensitively across canonical diet options. */
 export function normalizeDiet(value: string | undefined | null): string {
-	const cleaned = normalized(value ?? '');
+	const cleaned = foldAscii(value ?? '');
 	if (NONE_DIET_ALIASES.has(cleaned)) return 'none';
 	const hyphenated = cleaned.replace(/[\s_]+/g, '-');
 	if (NONE_DIET_ALIASES.has(hyphenated)) return 'none';
@@ -325,23 +321,7 @@ function stripSpanFromTokens(
 	const out: string[] = [];
 	let index = 0;
 	while (index < tokens.length) {
-		let skipLength = 0;
-		for (const span of parsedSpans) {
-			const len = span.raw.length;
-			if (index + len > tokens.length) continue;
-			let rawMatch = true;
-			let singularMatch = true;
-			for (let offset = 0; offset < len; offset++) {
-				const tok = tokens[index + offset];
-				if (tok !== span.raw[offset]) rawMatch = false;
-				if (singularizeWord(tok) !== span.singular[offset]) singularMatch = false;
-				if (!rawMatch && !singularMatch) break;
-			}
-			if (rawMatch || singularMatch) {
-				skipLength = len;
-				break;
-			}
-		}
+		const skipLength = matchCompiledPhraseAt(tokens, index, parsedSpans);
 		if (skipLength > 0) {
 			index += skipLength;
 		} else {
@@ -2013,28 +1993,20 @@ const KNOWN_CULINARY_TERMS: Set<string> = (() => {
 		'kombu',
 		'wakame'
 	]);
-	for (const rule of Object.values(CATEGORY_RULES)) {
-		for (const term of rule.terms) {
-			set.add(foldAscii(term));
-			for (const word of wordTokens(term)) {
-				if (word.length >= 3) set.add(word);
-			}
+	const addIndexedTerm = (term: string, includeFoldedPhrase: boolean) => {
+		if (includeFoldedPhrase) set.add(foldAscii(term));
+		for (const word of wordTokens(term)) {
+			if (word.length >= 3) set.add(word);
 		}
+	};
+	for (const rule of Object.values(CATEGORY_RULES)) {
+		for (const term of rule.terms) addIndexedTerm(term, true);
 	}
 	for (const expansion of Object.values(ALLERGEN_EXPANSIONS)) {
-		for (const term of expansion.terms) {
-			set.add(foldAscii(term));
-			for (const word of wordTokens(term)) {
-				if (word.length >= 3) set.add(word);
-			}
-		}
+		for (const term of expansion.terms) addIndexedTerm(term, true);
 	}
 	for (const seed of seedRecipes) {
-		for (const item of seed.ingredients) {
-			for (const word of wordTokens(item.name)) {
-				if (word.length >= 3) set.add(word);
-			}
-		}
+		for (const item of seed.ingredients) addIndexedTerm(item.name, false);
 	}
 	return set;
 })();
@@ -2068,6 +2040,12 @@ function isExplicitNoneEntry(value: string): boolean {
 	return false;
 }
 
+function resolveKnownMultiwordAllergen(phrase: string): string | undefined {
+	if (PHRASE_SYNONYMS[phrase]) return PHRASE_SYNONYMS[phrase];
+	if (KNOWN_MULTIWORD_ALLERGENS.has(phrase)) return phrase;
+	return undefined;
+}
+
 function parseClauseTokens(clause: string): string[] {
 	const rawWords = wordTokens(clause);
 	if (!rawWords.length) return [];
@@ -2076,38 +2054,21 @@ function parseClauseTokens(clause: string): string[] {
 
 	const rawJoined = contentWords.join(' ');
 	if (NONE_ALLERGY_ALIASES.has(rawJoined)) return [];
-	if (PHRASE_SYNONYMS[rawJoined]) return [PHRASE_SYNONYMS[rawJoined]];
-	if (KNOWN_MULTIWORD_ALLERGENS.has(rawJoined)) return [rawJoined];
+	const rawPhrase = resolveKnownMultiwordAllergen(rawJoined);
+	if (rawPhrase) return [rawPhrase];
 
 	let filtered = contentWords.filter((word) => !SECONDARY_MODIFIER_WORDS.has(word));
 	if (!filtered.length) filtered = contentWords;
 
-	const filteredJoined = filtered.join(' ');
-	if (PHRASE_SYNONYMS[filteredJoined]) return [PHRASE_SYNONYMS[filteredJoined]];
-	if (KNOWN_MULTIWORD_ALLERGENS.has(filteredJoined)) return [filteredJoined];
-
-	if (
-		filtered.length === 2 &&
-		TRAILING_FORM_WORDS.has(filtered[1]) &&
-		(ALLERGEN_SYNONYMS[filtered[0]] ||
-			ALLERGEN_EXPANSIONS[filtered[0]] ||
-			KNOWN_CULINARY_TERMS.has(filtered[0]))
-	) {
-		const head = ALLERGEN_SYNONYMS[filtered[0]] ?? filtered[0];
-		return [head];
-	}
+	const filteredPhrase = resolveKnownMultiwordAllergen(filtered.join(' '));
+	if (filteredPhrase) return [filteredPhrase];
 
 	const mapped: string[] = [];
 	let index = 0;
 	while (index < filtered.length) {
 		if (index + 1 < filtered.length) {
-			const twoWord = `${filtered[index]} ${filtered[index + 1]}`;
-			if (PHRASE_SYNONYMS[twoWord]) {
-				mapped.push(PHRASE_SYNONYMS[twoWord]);
-				index += 2;
-				continue;
-			}
-			if (KNOWN_MULTIWORD_ALLERGENS.has(twoWord)) {
+			const twoWord = resolveKnownMultiwordAllergen(`${filtered[index]} ${filtered[index + 1]}`);
+			if (twoWord) {
 				mapped.push(twoWord);
 				index += 2;
 				continue;
@@ -2505,6 +2466,39 @@ function compileScopedModifiers(
 	return out;
 }
 
+function matchExemptionQualifierAt(
+	words: readonly string[],
+	index: number,
+	options: {
+		allowLowCarb: boolean;
+		rejectDisqualifiers: boolean;
+		preferFreeSuffix?: boolean;
+	}
+): number {
+	const word = words[index];
+	if (word === 'non' && words[index + 1] === 'dairy') return 2;
+	if (word === 'plant' && words[index + 1] === 'based') return 2;
+	if (options.allowLowCarb && word === 'low' && words[index + 1] === 'carb') return 2;
+	if (!options.preferFreeSuffix && SINGLE_WORD_EXEMPTION_QUALIFIERS.has(word)) return 1;
+	if (
+		index + 2 < words.length &&
+		words[index + 2] === 'free' &&
+		word === 'tree' &&
+		(words[index + 1] === 'nut' || words[index + 1] === 'nuts')
+	) {
+		return 3;
+	}
+	if (
+		index + 1 < words.length &&
+		words[index + 1] === 'free' &&
+		(!options.rejectDisqualifiers || !QUALIFIER_DISQUALIFIERS.has(word))
+	) {
+		return 2;
+	}
+	if (options.preferFreeSuffix && SINGLE_WORD_EXEMPTION_QUALIFIERS.has(word)) return 1;
+	return 0;
+}
+
 function isPureExemptionQualifier(segment: string): boolean {
 	const words = foldAscii(segment)
 		.split(/[^a-z0-9]+/)
@@ -2513,48 +2507,17 @@ function isPureExemptionQualifier(segment: string): boolean {
 	let matchedLabel = false;
 	let index = 0;
 	while (index < words.length) {
-		const word = words[index];
-		if (STANDALONE_QUALIFIER_IGNORE.has(word)) {
+		if (STANDALONE_QUALIFIER_IGNORE.has(words[index])) {
 			index += 1;
 			continue;
 		}
-		if (word === 'non' && words[index + 1] === 'dairy') {
+		const qualifierLen = matchExemptionQualifierAt(words, index, {
+			allowLowCarb: true,
+			rejectDisqualifiers: true
+		});
+		if (qualifierLen > 0) {
 			matchedLabel = true;
-			index += 2;
-			continue;
-		}
-		if (word === 'plant' && words[index + 1] === 'based') {
-			matchedLabel = true;
-			index += 2;
-			continue;
-		}
-		if (word === 'low' && words[index + 1] === 'carb') {
-			matchedLabel = true;
-			index += 2;
-			continue;
-		}
-		if (SINGLE_WORD_EXEMPTION_QUALIFIERS.has(word)) {
-			matchedLabel = true;
-			index += 1;
-			continue;
-		}
-		if (
-			index + 2 < words.length &&
-			words[index + 2] === 'free' &&
-			word === 'tree' &&
-			(words[index + 1] === 'nut' || words[index + 1] === 'nuts')
-		) {
-			matchedLabel = true;
-			index += 3;
-			continue;
-		}
-		if (
-			index + 1 < words.length &&
-			words[index + 1] === 'free' &&
-			!QUALIFIER_DISQUALIFIERS.has(word)
-		) {
-			matchedLabel = true;
-			index += 2;
+			index += qualifierLen;
 			continue;
 		}
 		return false;
@@ -2791,29 +2754,13 @@ function consumeModifiedDomainSpan(
 		if (tokens[scan] === 'not' || tokens[scan] === 'non') {
 			if (!(tokens[scan] === 'non' && tokens[scan + 1] === 'dairy')) break;
 		}
-		if (
-			scan + 2 < tokens.length &&
-			tokens[scan + 2] === 'free' &&
-			tokens[scan] === 'tree' &&
-			(tokens[scan + 1] === 'nut' || tokens[scan + 1] === 'nuts')
-		) {
-			scan += 3;
-			continue;
-		}
-		if (scan + 1 < tokens.length && tokens[scan + 1] === 'free') {
-			scan += 2;
-			continue;
-		}
-		if (tokens[scan] === 'non' && tokens[scan + 1] === 'dairy') {
-			scan += 2;
-			continue;
-		}
-		if (tokens[scan] === 'plant' && tokens[scan + 1] === 'based') {
-			scan += 2;
-			continue;
-		}
-		if (SINGLE_WORD_EXEMPTION_QUALIFIERS.has(tokens[scan])) {
-			scan += 1;
+		const qualifierLen = matchExemptionQualifierAt(tokens, scan, {
+			allowLowCarb: false,
+			rejectDisqualifiers: false,
+			preferFreeSuffix: true
+		});
+		if (qualifierLen > 0) {
+			scan += qualifierLen;
 			continue;
 		}
 		const domainLen = matchCompiledPhraseAt(tokens, scan, domainPhrases);
@@ -3021,7 +2968,7 @@ function ingredientMatchesCategory(rawText: string, category: DietConflictCatego
 }
 
 function tagMatchesCategory(tag: string, category: DietConflictCategory): boolean {
-	const cleaned = normalized(tag);
+	const cleaned = foldAscii(tag);
 	if (!cleaned) return false;
 	const matcher = COMPILED_CATEGORY_MATCHERS[category];
 	const clauses = splitIntoScopedClauses(cleaned);
@@ -3051,7 +2998,7 @@ function ingredientMatchesAllergen(rawText: string, allergen: string): boolean {
 }
 
 function tagMatchesAllergen(tag: string, allergen: string): boolean {
-	const cleaned = normalized(tag);
+	const cleaned = foldAscii(tag);
 	if (!cleaned) return false;
 	return ingredientMatchesAllergen(cleaned, allergen);
 }
@@ -3338,7 +3285,7 @@ function recipeSatisfiesDietTag(recipeTags: readonly string[], diet: string): bo
 }
 
 function difficultyKey(value: string): string {
-	const cleaned = normalized(value);
+	const cleaned = foldAscii(value);
 	if (/easy|simple|beginner|low/.test(cleaned)) return 'easy';
 	if (/medium|moderate|intermediate/.test(cleaned)) return 'medium';
 	if (/hard|challenging|advanced|high|adventurous|ambitious|complex/.test(cleaned)) return 'hard';
@@ -3419,9 +3366,9 @@ function scoreRecipe(
 	score +=
 		averageSignal(rated, (other) => cuisineMatchWeight(other.cuisine, recipe.cuisine) >= 0.85) *
 		4.5;
-	const candidateTags = new Set(recipe.tags.map(normalized));
+	const candidateTags = new Set(recipe.tags.map(foldAscii));
 	score +=
-		averageSignal(rated, (other) => other.tags.some((tag) => candidateTags.has(normalized(tag)))) *
+		averageSignal(rated, (other) => other.tags.some((tag) => candidateTags.has(foldAscii(tag)))) *
 		3;
 	score +=
 		averageSignal(
