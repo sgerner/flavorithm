@@ -1213,6 +1213,8 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		api.kitchen = buildMultiScopeShoppingState();
 	});
 	const shoppingIds = buildIdMap(shoppingDoc);
+	const weekMealPlanLabel = 'Meal plan · Week of Dec 7';
+	const rangeMealPlanLabel = 'Meal plan · Dec 12 – Dec 13';
 	const shoppingNames = assertPageLandmarksUniqueAndPrefixSafe(
 		shoppingDoc,
 		shoppingIds,
@@ -1226,24 +1228,27 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	assert.deepEqual(
 		shoppingRowGroups.map((group) => accessibleName(group, shoppingIds)),
 		[
-			'Spinach, Meal plan, 2 cup',
-			'Spinach, Meal plan, 2 cup (2)',
+			`Spinach, ${weekMealPlanLabel}, 2 cup`,
+			`Spinach, ${rangeMealPlanLabel}, 2 cup`,
 			'Spinach, Recipe, 150 g',
 			'Spinach, Added by you, 3'
 		]
 	);
-	assert.equal(shoppingNames.includes('Mark Spinach needed, Meal plan, 2 cup'), true);
-	assert.equal(shoppingNames.includes('Mark Spinach purchased, Meal plan, 2 cup'), true);
+	assert.equal(shoppingNames.includes(`Mark Spinach needed, ${weekMealPlanLabel}, 2 cup`), true);
+	assert.equal(
+		shoppingNames.includes(`Mark Spinach purchased, ${rangeMealPlanLabel}, 2 cup`),
+		true
+	);
 	assert.equal(shoppingNames.includes('Mark Spinach purchased, Recipe, 150 g'), true);
 	assert.equal(shoppingNames.includes('Mark Spinach purchased, Added by you, 3'), true);
-	assert.equal(shoppingNames.includes('Spinach, Meal plan, 2 cup'), true);
-	assert.equal(shoppingNames.includes('Spinach, Meal plan, 2 cup (2)'), true);
-	assert.equal(shoppingNames.includes('Edit Spinach, Meal plan, 2 cup'), true);
-	assert.equal(shoppingNames.includes('Edit Spinach, Meal plan, 2 cup (2)'), true);
+	assert.equal(shoppingNames.includes(`Spinach, ${weekMealPlanLabel}, 2 cup`), true);
+	assert.equal(shoppingNames.includes(`Spinach, ${rangeMealPlanLabel}, 2 cup`), true);
+	assert.equal(shoppingNames.includes(`Edit Spinach, ${weekMealPlanLabel}, 2 cup`), true);
+	assert.equal(shoppingNames.includes(`Edit Spinach, ${rangeMealPlanLabel}, 2 cup`), true);
 	assert.equal(shoppingNames.includes('Edit Spinach, Recipe, 150 g'), true);
 	assert.equal(shoppingNames.includes('Edit Spinach, Added by you, 3'), true);
-	assert.equal(shoppingNames.includes('Remove Spinach, Meal plan, 2 cup'), true);
-	assert.equal(shoppingNames.includes('Remove Spinach, Meal plan, 2 cup (2)'), true);
+	assert.equal(shoppingNames.includes(`Remove Spinach, ${weekMealPlanLabel}, 2 cup`), true);
+	assert.equal(shoppingNames.includes(`Remove Spinach, ${rangeMealPlanLabel}, 2 cup`), true);
 	assert.equal(shoppingNames.includes('Remove Spinach, Recipe, 150 g'), true);
 	assert.equal(shoppingNames.includes('Remove Spinach, Added by you, 3'), true);
 
@@ -1259,10 +1264,22 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		unpurchasedShoppingIds,
 		'Shopping list unpurchased filter'
 	);
-	assert.equal(unpurchasedShoppingNames.includes('Edit Spinach, Meal plan, 2 cup'), true);
-	assert.equal(unpurchasedShoppingNames.includes('Edit Spinach, Meal plan, 2 cup (2)'), false);
-	assert.equal(unpurchasedShoppingNames.includes('Remove Spinach, Meal plan, 2 cup'), true);
-	assert.equal(unpurchasedShoppingNames.includes('Remove Spinach, Meal plan, 2 cup (2)'), false);
+	assert.equal(
+		unpurchasedShoppingNames.includes(`Edit Spinach, ${rangeMealPlanLabel}, 2 cup`),
+		true
+	);
+	assert.equal(
+		unpurchasedShoppingNames.includes(`Edit Spinach, ${weekMealPlanLabel}, 2 cup`),
+		false
+	);
+	assert.equal(
+		unpurchasedShoppingNames.includes(`Remove Spinach, ${rangeMealPlanLabel}, 2 cup`),
+		true
+	);
+	assert.equal(
+		unpurchasedShoppingNames.includes(`Remove Spinach, ${weekMealPlanLabel}, 2 cup`),
+		false
+	);
 
 	// Inline editing on first Meal plan row binds disambiguated input labels and skips hidden toggle/edit ordinals
 	const editingShoppingDoc = renderPage((api) => {
@@ -1287,12 +1304,12 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	);
 	assert.equal(editingShoppingNames.includes('Done'), true);
 	assert.equal(editingShoppingNames.includes('Cancel'), true);
-	assert.equal(editingShoppingNames.includes('Spinach, Meal plan, 2 cup'), true);
-	assert.equal(editingShoppingNames.includes('Spinach, Meal plan, 2 cup (2)'), false);
-	assert.equal(editingShoppingNames.includes('Edit Spinach, Meal plan, 2 cup'), true);
-	assert.equal(editingShoppingNames.includes('Edit Spinach, Meal plan, 2 cup (2)'), false);
-	assert.equal(editingShoppingNames.includes('Remove Spinach, Meal plan, 2 cup'), true);
-	assert.equal(editingShoppingNames.includes('Remove Spinach, Meal plan, 2 cup (2)'), true);
+	assert.equal(editingShoppingNames.includes(`Spinach, ${weekMealPlanLabel}, 2 cup`), true);
+	assert.equal(editingShoppingNames.includes(`Spinach, ${rangeMealPlanLabel}, 2 cup`), true);
+	assert.equal(editingShoppingNames.includes(`Edit Spinach, ${weekMealPlanLabel}, 2 cup`), true);
+	assert.equal(editingShoppingNames.includes(`Edit Spinach, ${rangeMealPlanLabel}, 2 cup`), true);
+	assert.equal(editingShoppingNames.includes(`Remove Spinach, ${weekMealPlanLabel}, 2 cup`), true);
+	assert.equal(editingShoppingNames.includes(`Remove Spinach, ${rangeMealPlanLabel}, 2 cup`), true);
 	const editNameInput = queryAll(
 		editingShoppingDoc,
 		(el) => el.attrs.get('data-shopping-name') === 'spinach-week'
@@ -1307,15 +1324,15 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	)[0]!;
 	assert.equal(
 		accessibleName(editNameInput, editingShoppingIds),
-		'Item name for Spinach, Meal plan, 2 cup'
+		`Item name for Spinach, ${weekMealPlanLabel}, 2 cup`
 	);
 	assert.equal(
 		accessibleName(editQuantityInput, editingShoppingIds),
-		'Quantity of Spinach, Meal plan, 2 cup'
+		`Quantity of Spinach, ${weekMealPlanLabel}, 2 cup`
 	);
 	assert.equal(
 		accessibleName(editUnitInput, editingShoppingIds),
-		'Unit for Spinach, Meal plan, 2 cup'
+		`Unit for Spinach, ${weekMealPlanLabel}, 2 cup`
 	);
 
 	// 6. Planner calendar note cards render unique, prefix-safe Edit and Remove labels alongside recipe meals

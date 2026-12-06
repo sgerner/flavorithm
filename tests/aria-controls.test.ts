@@ -921,7 +921,9 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 	assert.ok(doneBtn && accessibleName(doneBtn, shoppingIds) === 'Done');
 	assert.ok(cancelBtn && accessibleName(cancelBtn, shoppingIds) === 'Cancel');
 	assert.ok(
-		removeBtn && accessibleName(removeBtn, shoppingIds) === 'Remove Avocado, Meal plan, 2 each'
+		removeBtn &&
+			accessibleName(removeBtn, shoppingIds) ===
+				'Remove Avocado, Meal plan · Week of Oct 19, 2 each'
 	);
 
 	const shoppingFieldsGroup = queryAll(
@@ -963,7 +965,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			dataUnit: undefined
 		},
 		{
-			type: 'number',
+			type: 'text',
 			visibleLabel: 'Quantity',
 			accessibleLabel: 'Quantity of Avocado',
 			dataName: undefined,

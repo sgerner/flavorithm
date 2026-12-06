@@ -4,12 +4,14 @@ import {
 	clampLeftoverServings,
 	convertCompatibleQuantity,
 	dismissedKeysForScope,
+	mealPlanScopesOverlap,
 	parseMealPlanScope,
 	reconcileShoppingList,
 	refreshMealPlanScope,
 	refreshMealPlanScopes,
 	scopeCoversDate,
-	weekStartForDate
+	weekStartForDate,
+	type MealPlanScope
 } from '#lib/kitchen-workflows.ts';
 import {
 	isKitchenState,
@@ -4045,10 +4047,11 @@ function mergeKitchenStatesDetailed(
 				if (!item.checked && item.sourceKey) uncheckedScopeKeys.add(item.sourceKey);
 			}
 			const affectedScopes = new Set<string>();
-			let hasRangeScope = false;
+			const existingScopes: MealPlanScope[] = [];
+			const rangeScopes: MealPlanScope[] = [];
 			for (const item of [...base.shopping, ...local.shopping, ...remote.shopping]) {
 				const parsed = parseValidMealPlanScope(item.sourceKey);
-				if (parsed) {
+				if (parsed && !affectedScopes.has(parsed.sourceKey)) {
 					const isHistoricalCheckedRange =
 						parsed.kind === 'range' &&
 						parsed.endDate < todayKey &&
@@ -4056,22 +4059,30 @@ function mergeKitchenStatesDetailed(
 						!state.meals.some((meal) => !meal.completedAt && scopeCoversDate(parsed, meal.date));
 					if (isHistoricalCheckedRange) continue;
 					affectedScopes.add(parsed.sourceKey);
-					if (parsed.kind === 'range') hasRangeScope = true;
+					existingScopes.push(parsed);
+					if (parsed.kind === 'range') rangeScopes.push(parsed);
 				}
 			}
 			const localPlanningChanged =
 				getLocalMealsChanged() || getLocalPantryChanged() || getLocalRecipesChanged();
 			const remotePlanningChanged =
 				getRemoteMealsChanged() || getRemotePantryChanged() || getRemoteRecipesChanged();
-			if (localPlanningChanged && remotePlanningChanged && !hasRangeScope) {
+			if (localPlanningChanged && remotePlanningChanged) {
 				const baseMealLookup = getBaseMealsById();
 				for (const meal of state.meals) {
 					if (meal.completedAt) continue;
 					const previous = baseMealLookup.get(meal.id);
 					if (!previous || !equal(previous, meal)) {
-						const startDate = weekStartForDate(meal.date.trim());
+						const mealDate = meal.date.trim();
+						if (existingScopes.some((scope) => scopeCoversDate(scope, mealDate))) continue;
+						const startDate = weekStartForDate(mealDate);
 						const weekScope = startDate ? parseMealPlanScope(`week:${startDate}`) : undefined;
-						if (weekScope) affectedScopes.add(weekScope.sourceKey);
+						if (
+							weekScope &&
+							!rangeScopes.some((rangeScope) => mealPlanScopesOverlap(weekScope, rangeScope))
+						) {
+							affectedScopes.add(weekScope.sourceKey);
+						}
 					}
 				}
 			}

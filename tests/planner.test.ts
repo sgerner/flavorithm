@@ -359,10 +359,12 @@ function injectPlannerHook(svelteSource: string): string {
 		finishEditingShoppingItem,
 		applyShoppingEdit,
 		cancelEditingShoppingItem,
-		setShoppingDraft: (patch: Partial<{ name: string; quantity: number | null; unit: string }>) => {
+		setShoppingDraft: (
+			patch: Partial<{ name: string; quantity: number | string | null; unit: string }>
+		) => {
 			if (editingShoppingDraft) Object.assign(editingShoppingDraft, patch);
 		},
-		setShoppingDraftQuantity: (value: number | null) => {
+		setShoppingDraftQuantity: (value: number | string | null) => {
 			if (editingShoppingDraft) editingShoppingDraft.quantity = value;
 		},
 		setShoppingEditingForSsr: (item: AppState['shopping'][number]) => {
@@ -739,7 +741,7 @@ type PlannerHarnessApi = {
 	readonly editingShoppingDraft: {
 		id: string;
 		name: string;
-		quantity: number | null;
+		quantity: number | string | null;
 		unit: string;
 	} | null;
 	startEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
@@ -747,9 +749,9 @@ type PlannerHarnessApi = {
 	applyShoppingEdit: (item: AppState['shopping'][number]) => void;
 	cancelEditingShoppingItem: () => Promise<void>;
 	setShoppingDraft: (
-		patch: Partial<{ name: string; quantity: number | null; unit: string }>
+		patch: Partial<{ name: string; quantity: number | string | null; unit: string }>
 	) => void;
-	setShoppingDraftQuantity: (value: number | null) => void;
+	setShoppingDraftQuantity: (value: number | string | null) => void;
 	setShoppingEditingForSsr: (item: AppState['shopping'][number]) => void;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
 	setPantryDraftQuantity: (value: string) => void;
@@ -6197,7 +6199,7 @@ test('+page.svelte formats pantry and shopping quantities, renders sub-cent shop
 	await editInitPromise;
 	assert.match(
 		shoppingEditRender.html,
-		/<input[^>]*aria-label="Quantity of Saffron, Added by you, 0\.0025 tsp"[^>]*type="number"[^>]*data-shopping-quantity="s1"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
+		/<input[^>]*aria-label="Quantity of Saffron, Added by you, 0\.0025 tsp"[^>]*type="text"[^>]*inputmode="decimal"[^>]*data-shopping-quantity="s1"/
 	);
 
 	const allPurchasedHiddenRender = renderPlannerHtml((api) => {
@@ -6323,7 +6325,7 @@ test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp an
 	});
 	assert.match(
 		renderedEdit.html,
-		/<input[^>]*aria-label="Quantity of milk, Meal plan, 0\.58 cup"[^>]*type="number"[^>]*data-shopping-quantity="milk-cup"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
+		/<input[^>]*aria-label="Quantity of milk, Meal plan · Week of Nov 23, 0\.58 cup"[^>]*type="text"[^>]*inputmode="decimal"[^>]*data-shopping-quantity="milk-cup"/
 	);
 
 	const harness = createReactivePlanner();
@@ -7511,10 +7513,15 @@ test('+page.svelte planner shopping omits past uncompleted meals on Saturday, bu
 		);
 		assert.equal(
 			api.shoppingSourceLabel(`range:${visibleSaturday}..${visibleSunday}`),
-			'Meal plan'
+			`Meal plan · ${workflowsMod.formatMealPlanScopeDateLabel(workflowsMod.parseMealPlanScope(`range:${visibleSaturday}..${visibleSunday}`)!)}`
 		);
-		assert.equal(api.shoppingSourceLabel(`week:${visibleMonday}`), 'Meal plan');
-		assert.equal(api.shoppingSourceLabel('recipe:r-sun'), 'Recipe');
+		assert.equal(
+			api.shoppingSourceLabel(`week:${visibleMonday}`),
+			`Meal plan · ${workflowsMod.formatMealPlanScopeDateLabel(workflowsMod.parseMealPlanScope(`week:${visibleMonday}`)!)}`
+		);
+		assert.equal(api.shoppingSourceLabel('recipe:r-sun'), 'Recipe · Sunday Roast');
+		assert.equal(api.shoppingSourceLabel('recipe:missing'), 'Recipe');
+		assert.equal(api.shoppingSourceLabel('week:invalid'), 'Meal plan');
 		assert.equal(api.shoppingSourceLabel(undefined), 'Added by you');
 
 		// 2. Date range picker presets, validation, Escape dismissal, and cross-week Saturday..Thursday submission
@@ -9743,6 +9750,161 @@ test('stepWeek and showCurrentWeek announce active planner week range and planne
 	}
 });
 
+test('+page.svelte replaces overlapping meal scopes on Shop this week and Build shopping list, auto-creates uncovered future weeks, and buffers fractional shopping row edits until Done', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		api.page = 'planner';
+
+		const visibleMonday = api.dateKey(api.week[0]);
+		const visibleWednesday = api.dateKey(api.week[2]);
+		const visibleSaturday = api.dateKey(api.week[5]);
+		const visibleSunday = api.dateKey(api.week[6]);
+		const nextMonday = workflowsMod.addDaysToCalendarKey(visibleMonday, 7);
+		const nextWednesday = workflowsMod.addDaysToCalendarKey(visibleMonday, 9);
+		const wednesdayNow = new Date(`${visibleWednesday}T12:00:00`);
+
+		const pasta = makeRecipe('r-pasta', 'Garlic Pasta');
+		pasta.servings = 2;
+		pasta.ingredients = [
+			{ name: 'pasta', quantity: 1, unit: 'lb' },
+			{ name: 'garlic', quantity: 4, unit: 'clove' }
+		];
+		const tacos = makeRecipe('r-tacos', 'Black Bean Tacos');
+		tacos.servings = 2;
+		tacos.ingredients = [{ name: 'black beans', quantity: 2, unit: 'can' }];
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [pasta, tacos],
+			pantry: [
+				{
+					id: 'p-beans',
+					name: 'black beans',
+					quantity: 0,
+					unit: 'can',
+					category: 'Canned & jarred'
+				}
+			],
+			meals: [
+				{ id: 'm-sat', date: visibleSaturday, slot: 'Dinner', recipeId: pasta.id, servings: 2 }
+			],
+			shopping: [
+				// Pre-existing overlapping week scope with 1 checked garlic clove and 3 unchecked cloves
+				{
+					id: 'week-checked-garlic',
+					name: 'garlic',
+					quantity: 1,
+					unit: 'clove',
+					checked: true,
+					sourceKey: `week:${visibleMonday}`
+				},
+				{
+					id: 'week-unchecked-garlic',
+					name: 'garlic',
+					quantity: 3,
+					unit: 'clove',
+					checked: false,
+					sourceKey: `week:${visibleMonday}`
+				},
+				// Independent recipe:* scope must stay untouched
+				{
+					id: 'recipe-pasta-row',
+					name: 'pasta',
+					quantity: 1,
+					unit: 'lb',
+					checked: false,
+					sourceKey: `recipe:${pasta.id}`
+				}
+			]
+		};
+
+		// 1. Clicking Shop this week on Wednesday replaces week:<visibleMonday> with range:<wed>..<sun>,
+		// carrying forward the checked clove (4 - 1 = 3 cloves) and keeping recipe:r-pasta intact.
+		api.shopPlannerDefault(wednesdayNow);
+		const midweekRangeKey = `range:${visibleWednesday}..${visibleSunday}`;
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.sourceKey === `week:${visibleMonday}`),
+			false
+		);
+		assert.equal(
+			api.kitchen.shopping.find((item) => item.id === 'week-checked-garlic')?.sourceKey,
+			midweekRangeKey
+		);
+		assert.equal(
+			api.kitchen.shopping.find(
+				(item) => item.sourceKey === midweekRangeKey && item.name === 'garlic' && !item.checked
+			)?.quantity,
+			3
+		);
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 'recipe-pasta-row')?.quantity, 1);
+
+		// 2. Narrowing to a weekend custom range via Build shopping list replaces midweekRangeKey without duplicating rows.
+		api.page = 'planner';
+		api.shoppingRangeStart = visibleSaturday;
+		api.shoppingRangeEnd = visibleSunday;
+		api.submitShoppingRange(undefined, wednesdayNow);
+		const weekendRangeKey = `range:${visibleSaturday}..${visibleSunday}`;
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.sourceKey === midweekRangeKey),
+			false
+		);
+		assert.equal(
+			api.kitchen.shopping.filter((item) => item.sourceKey === weekendRangeKey && !item.checked)
+				.length,
+			2
+		);
+
+		// 3. Scheduling a meal in next week's uncovered window auto-creates week:<nextMonday> while keeping weekendRangeKey intact.
+		api.kitchen = workflowsMod.upsertMeal(
+			api.kitchen,
+			{ id: 'm-next-wed', date: nextWednesday, slot: 'Dinner', recipeId: tacos.id, servings: 2 },
+			wednesdayNow
+		);
+		assert.equal(
+			api.kitchen.shopping.find(
+				(item) => item.sourceKey === `week:${nextMonday}` && item.name === 'black beans'
+			)?.quantity,
+			2
+		);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.sourceKey === weekendRangeKey && !item.checked),
+			true
+		);
+
+		// 4. Buffered shopping row edits keep kitchen.shopping unchanged until Done, parse fractions, and restore on Cancel.
+		const targetRow = api.kitchen.shopping.find(
+			(item) => item.sourceKey === weekendRangeKey && item.name === 'pasta' && !item.checked
+		)!;
+		await api.startEditingShoppingItem(targetRow);
+		api.setShoppingDraft({ name: 'Rigatoni', quantity: '1 1/2', unit: 'lbs' });
+		// Before Done: live kitchen.shopping item is completely unchanged!
+		assert.equal(targetRow.name, 'pasta');
+		assert.equal(targetRow.quantity, 1);
+		assert.equal(targetRow.unit, 'lb');
+
+		// Cancel discards draft edits and keeps original values
+		await api.cancelEditingShoppingItem();
+		assert.equal(targetRow.name, 'pasta');
+		assert.equal(targetRow.quantity, 1);
+		assert.equal(targetRow.unit, 'lb');
+
+		// Re-open, clear quantity temporarily (no snap-back!), type fraction '3/4', and commit on Done
+		await api.startEditingShoppingItem(targetRow);
+		api.setShoppingDraftQuantity('');
+		assert.equal(api.editingShoppingDraft?.quantity, '');
+		assert.equal(targetRow.quantity, 1);
+		api.setShoppingDraft({ name: 'Rigatoni', quantity: '3/4', unit: 'lb' });
+		await api.finishEditingShoppingItem(targetRow);
+		assert.equal(targetRow.name, 'Rigatoni');
+		assert.equal(targetRow.quantity, 0.75);
+		assert.equal(targetRow.unit, 'lb');
+		assert.equal(targetRow.customized, true);
+	} finally {
+		harness.dispose();
+	}
+});
+
 test('+page.svelte flushKitchen makes zero network calls on clean tabs, and 409 identity_mismatch resets syncing and reconciles household state', async () => {
 	const harness = createReactivePlanner();
 	try {
@@ -10430,7 +10592,11 @@ test('planner shopping canonicalizes Monday-Sunday spans to week:<monday>, super
 		assert.equal(mealPlanRows.length, 1);
 		assert.equal(mealPlanRows[0].sourceKey, `week:${visibleMonday}`);
 		assert.equal(mealPlanRows[0].quantity, 4);
-		assert.equal(api.shoppingSourceLabel(mealPlanRows[0].sourceKey), 'Meal plan');
+		const mondayScope = workflowsMod.parseMealPlanScope(mealPlanRows[0].sourceKey)!;
+		assert.equal(
+			api.shoppingSourceLabel(mealPlanRows[0].sourceKey),
+			`Meal plan · ${workflowsMod.formatMealPlanScopeDateLabel(mondayScope)}`
+		);
 
 		// 2. Tuesday Shop this week (Tue..Sun) supersedes week:<monday> -> still ONE 4-clove Meal plan deficit
 		api.page = 'planner';

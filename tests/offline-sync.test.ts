@@ -4148,7 +4148,7 @@ test('property: cross-timestamp partial creations, handoffs, deletions, and comp
 	}
 });
 
-test('mergeKitchenStates retains checked range:* purchases and recalculates shortages without synthesizing week:* scopes', () => {
+test('mergeKitchenStates retains checked range:* purchases, suppresses overlapping week:* scopes, and synthesizes uncovered non-overlapping week:* scopes', () => {
 	const now = new Date('2026-10-20T12:00:00Z');
 	const soup: Recipe = {
 		...createInitialState().recipes[0],
@@ -4176,8 +4176,10 @@ test('mergeKitchenStates retains checked range:* purchases and recalculates shor
 	assert.equal(base.shopping[0].sourceKey, 'range:2026-10-20..2026-10-25');
 	assert.equal(base.shopping[0].quantity, 1);
 
-	// Local branch checks off the 1 cup purchase; remote branch schedules another meal inside the range
-	// AND a meal outside the range (which must NOT synthesize a week:* scope).
+	// Local branch checks off the 1 cup purchase; remote branch schedules:
+	// - a meal inside the range (2026-10-23),
+	// - a meal on uncovered Monday 2026-10-19 whose week overlaps range:2026-10-20..2026-10-25 (must NOT synthesize week:2026-10-19),
+	// - and a meal in a future non-overlapping week (2026-10-26, which MUST synthesize week:2026-10-26).
 	const local: AppState = {
 		...structuredClone(base),
 		shopping: base.shopping.map((item) => ({ ...item, checked: true }))
@@ -4189,6 +4191,11 @@ test('mergeKitchenStates retains checked range:* purchases and recalculates shor
 	);
 	remote = upsertMeal(
 		remote,
+		{ id: 'mon-overlap', date: '2026-10-19', slot: 'Dinner', recipeId: soup.id, servings: 2 },
+		now
+	);
+	remote = upsertMeal(
+		remote,
 		{ id: 'mon-next', date: '2026-10-26', slot: 'Dinner', recipeId: soup.id, servings: 2 },
 		now
 	);
@@ -4196,9 +4203,13 @@ test('mergeKitchenStates retains checked range:* purchases and recalculates shor
 	const merged = mergeKitchenStates(base, local, remote);
 	assert.equal(merged.conflicts.length, 0);
 	assert.equal(
-		merged.state.shopping.some((item) => item.sourceKey?.startsWith('week:')),
+		merged.state.shopping.some((item) => item.sourceKey === 'week:2026-10-19'),
 		false
 	);
+	const nextWeekRow = merged.state.shopping.find(
+		(item) => item.sourceKey === 'week:2026-10-26' && !item.checked
+	);
+	assert.equal(nextWeekRow?.quantity, 1);
 	const checkedRow = merged.state.shopping.find(
 		(item) => item.sourceKey === 'range:2026-10-20..2026-10-25' && item.checked
 	);
