@@ -22,6 +22,7 @@ export type ScrapedRecipeMetadata = {
 	tags?: string[];
 	ingredients: string[];
 	steps: string[];
+	stepSections?: string[];
 	nutrition?: Partial<Recipe['nutrition']>;
 	nutritionNote?: string;
 };
@@ -269,12 +270,6 @@ const PACKAGE_CONTAINER_UNITS = new Set([
 const MEASURED_CONTAINER_PREFIX_RE =
 	/^(?:cans?|tins?|packages?|pkgs?|packets?|packs?|pouches|pouch|bags?|sticks?|boxes|box|jars?|bottles?|cartons?|tubs?|containers?|blocks?)\b\.?(?:\s+of\b)?(?:\s+([\s\S]*))?$/i;
 
-const TRAILING_SLASH_MEASUREMENT_RE =
-	/\s+\/\s*(?:\d+(?:\s+|-)\d+\s*\/\s*\d+|\d+\s*\/\s*\d+|\d+(?:[.,]\d+)?|\.\d+)\s*-?\s*(?:(?:us\s+)?(?:fl\.?\s*oz|fluid\s+ounces?|fluid\s+oz)|g|gr|grams?|kg|kilos?|kilograms?|mg|milligrams?|oz|ounces?|lb|lbs|pounds?|ml|millilit(?:er|re)s?|l|lit(?:er|re)s?|cups?|tbsp|tbs|tbsps|tablespoons?|tsp|tsps|teaspoons?|pt|pints?|qt|quarts?|gal|gallons?)\.?$/i;
-
-const TRAILING_PREP_PATTERN =
-	/,\s*(?:(?:finely|roughly|coarsely|thinly|thickly|freshly|lightly|well)\s+)?(?:chopped|diced|minced|sliced|grated|shredded|crushed|peeled|seeded|cored|halved|quartered|cubed|julienned|torn|trimmed|rinsed|drained|drained and rinsed|rinsed and drained|pressed|melted|softened|beaten|whisked|sifted|toasted|roasted|warmed|cooled|chilled|thawed|divided|cut into\b[^,]*|optional|to taste|as needed|for serving|for garnish|for drizzling|for dusting|for greasing|room temperature|at room temperature|plus more\b[^,]*).*$/i;
-
 const NUMBER_WORDS: Record<string, number> = {
 	one: 1,
 	two: 2,
@@ -289,6 +284,129 @@ const NUMBER_WORDS: Record<string, number> = {
 	eleven: 11,
 	twelve: 12
 };
+
+const PREP_ADVERBS = new Set([
+	'finely',
+	'roughly',
+	'coarsely',
+	'thinly',
+	'thickly',
+	'freshly',
+	'lightly',
+	'well',
+	'very',
+	'gently',
+	'firmly',
+	'tightly',
+	'loosely',
+	'generously',
+	'slightly'
+]);
+
+const PREP_MODIFIER_WORDS = new Set([
+	'chopped',
+	'diced',
+	'minced',
+	'sliced',
+	'grated',
+	'shredded',
+	'crushed',
+	'peeled',
+	'seeded',
+	'cored',
+	'halved',
+	'quartered',
+	'cubed',
+	'julienned',
+	'torn',
+	'trimmed',
+	'rinsed',
+	'drained',
+	'pressed',
+	'melted',
+	'softened',
+	'beaten',
+	'whisked',
+	'sifted',
+	'toasted',
+	'roasted',
+	'warmed',
+	'cooled',
+	'chilled',
+	'thawed',
+	'divided',
+	'optional',
+	'mashed',
+	'crumbled',
+	'pitted',
+	'stemmed',
+	'deveined',
+	'zested',
+	'juiced',
+	'packed',
+	'unpacked',
+	'leveled',
+	'heaping',
+	'scant',
+	'squeezed',
+	'scrubbed',
+	'washed',
+	'dried',
+	'patted',
+	'blanched',
+	'cooked',
+	'uncooked',
+	'steamed',
+	'boiled',
+	'simmered',
+	'browned',
+	'crisped',
+	'scalded',
+	'lukewarm',
+	'cold',
+	'hot',
+	'warm',
+	'frozen',
+	'defrosted',
+	'separated',
+	'reserved'
+]);
+
+const PREP_MODIFIER_PREFIXES = [
+	'to taste',
+	'as needed',
+	'as desired',
+	'for ',
+	'at room temperature',
+	'room temperature',
+	'plus more',
+	'or ',
+	'such as ',
+	'preferably ',
+	'cut ',
+	'broken ',
+	'torn ',
+	'sliced ',
+	'about ',
+	'approx',
+	'see note'
+];
+
+const TRAILING_INLINE_PHRASES = [
+	' at room temperature',
+	' for garnishing',
+	' for drizzling',
+	' for greasing',
+	' for serving',
+	' for garnish',
+	' for dusting',
+	' to taste',
+	' as needed',
+	' optional'
+];
+
+const MAX_INGREDIENT_NOTE_CHARS = 200;
+const MAX_SECTION_CHARS = 100;
 
 export type ExtractedRecipeUrl = {
 	url: string | null;
@@ -918,6 +1036,78 @@ function parseLeadingNumber(text: string): { value: number; rest: string } | und
 	return undefined;
 }
 
+const SECTION_EXCLUDED_UNITS = new Set([
+	'pinch',
+	'dash',
+	'handful',
+	'bunch',
+	'sprig',
+	'stalk',
+	'leaf',
+	'can',
+	'jar',
+	'bottle',
+	'clove',
+	'head',
+	'slice',
+	'package',
+	'bag',
+	'box',
+	'stick'
+]);
+
+function collapseWhitespace(value: string): string {
+	let out = '';
+	let prevSpace = true;
+	for (let i = 0; i < value.length; i += 1) {
+		const code = value.charCodeAt(i);
+		const isSpace =
+			code === 32 ||
+			code === 9 ||
+			code === 10 ||
+			code === 13 ||
+			code === 12 ||
+			code === 11 ||
+			code === 160;
+		if (isSpace) {
+			if (!prevSpace) {
+				out += ' ';
+				prevSpace = true;
+			}
+		} else {
+			out += value[i];
+			prevSpace = false;
+		}
+	}
+	return prevSpace && out.length > 0 ? out.slice(0, -1) : out;
+}
+
+function trimEdgePunctuation(value: string): string {
+	const punct = ',-–—:;.';
+	let start = 0;
+	let end = value.length;
+	while (start < end && (value[start] === ' ' || punct.includes(value[start]))) start += 1;
+	while (end > start && (value[end - 1] === ' ' || punct.includes(value[end - 1]))) end -= 1;
+	return value.slice(start, end);
+}
+
+function stripLeadingBullets(value: string): string {
+	const bullets = '•*▪◦-–—';
+	let index = 0;
+	while (index < value.length && (value[index] === ' ' || bullets.includes(value[index]))) {
+		index += 1;
+	}
+	return value.slice(index);
+}
+
+function isDividerOnly(value: string): boolean {
+	const dividers = '-–—*=_# ';
+	for (let i = 0; i < value.length; i += 1) {
+		if (!dividers.includes(value[i])) return false;
+	}
+	return true;
+}
+
 function stripRangeContinuation(rest: string): string {
 	const rangeMatch =
 		/^(?:\s*(?:[-–—]|to|or)\s*(?:\d+(?:\s+|-)\d+\s*\/\s*\d+|\d+\s*\/\s*\d+|\d+(?:[.,]\d+)?|\.\d+))(?=\s|[-a-zA-Z(]|$)/i.exec(
@@ -960,6 +1150,23 @@ function stripSecondarySlashUnits(text: string): string {
 		const secUnit = consumeSecondaryUnitToken(secNumber.rest);
 		if (!secUnit) break;
 		current = secUnit.rest;
+	}
+	return current;
+}
+
+function stripTrailingSlashMeasurement(value: string): string {
+	let current = value.trim();
+	for (let i = 0; i < 3; i += 1) {
+		const slashIdx = current.lastIndexOf('/');
+		if (slashIdx <= 0 || current[slashIdx - 1] !== ' ') break;
+		const before = current.slice(0, slashIdx).trim();
+		const after = current.slice(slashIdx + 1).trim();
+		if (!before || !after) break;
+		const num = parseLeadingNumber(after);
+		if (!num || !(num.value > 0) || !num.rest) break;
+		const secUnit = consumeSecondaryUnitToken(num.rest);
+		if (!secUnit || !isMassOrVolumeUnit(secUnit.unit) || secUnit.rest) break;
+		current = before;
 	}
 	return current;
 }
@@ -1054,16 +1261,27 @@ function parseExplicitMeasurement(rawText: string): { value: number; unit: strin
 	return { value: num.value, unit: unitMatch.unit };
 }
 
-function extractPackageSizeFromAnnotation(
-	rawText: string
-): { value: number; unit: string } | undefined {
+function splitParenSizeAndNotes(rawText: string): {
+	size?: { value: number; unit: string };
+	extraNotes: string[];
+} {
 	const direct = parseExplicitMeasurement(rawText);
-	if (direct) return direct;
+	if (direct) return { size: direct, extraNotes: [] };
+	let size: { value: number; unit: string } | undefined;
+	const extraNotes: string[] = [];
 	for (const clause of rawText.split(/[,;]+/)) {
-		const measured = parseExplicitMeasurement(clause);
-		if (measured) return measured;
+		const cleaned = trimEdgePunctuation(collapseWhitespace(clause));
+		if (!cleaned) continue;
+		if (!size) {
+			const measured = parseExplicitMeasurement(cleaned);
+			if (measured) {
+				size = measured;
+				continue;
+			}
+		}
+		extraNotes.push(cleaned);
 	}
-	return undefined;
+	return { size, extraNotes };
 }
 
 function formatSizedContainerUnit(
@@ -1085,43 +1303,142 @@ function stripContainerWordAfterMeasuredUnit(unit: string, rest: string): string
 }
 
 function stripLeadingOf(value: string): string {
-	return value
-		.trim()
-		.replace(/^of\s+/i, '')
-		.trim();
+	const trimmed = collapseWhitespace(value);
+	if (trimmed.length > 3 && trimmed.slice(0, 3).toLowerCase() === 'of ') {
+		return trimmed.slice(3).trim();
+	}
+	return trimmed;
 }
 
-function cleanIngredientName(raw: string, fallback: string): string {
-	let cleaned = stripLeadingOf(raw).replace(/\s+/g, ' ').trim();
+function extractParentheticalNotes(value: string): { text: string; notes: string[] } {
+	const notes: string[] = [];
+	let outside = '';
+	let depth = 0;
+	let parenStart = -1;
+	for (let i = 0; i < value.length; i += 1) {
+		const ch = value[i];
+		if (ch === '(') {
+			if (depth === 0) {
+				parenStart = i + 1;
+				outside += ' ';
+			}
+			depth += 1;
+		} else if (ch === ')' && depth > 0) {
+			depth -= 1;
+			if (depth === 0 && parenStart >= 0) {
+				const inner = trimEdgePunctuation(collapseWhitespace(value.slice(parenStart, i)));
+				if (inner) notes.push(inner);
+				parenStart = -1;
+			}
+		} else if (depth === 0) {
+			outside += ch;
+		}
+	}
+	if (depth > 0 && parenStart >= 0) {
+		outside += '(' + value.slice(parenStart);
+	}
+	return { text: collapseWhitespace(outside), notes };
+}
 
-	// Remove parenthetical notes when doing so preserves a meaningful name.
-	const withoutParens = stripLeadingOf(
-		cleaned
-			.replace(/\([^()]*\)/g, ' ')
-			.replace(/\s+/g, ' ')
-			.trim()
-	);
-	if (withoutParens) cleaned = withoutParens;
+function isPrepModifierSegment(segment: string): boolean {
+	const normalized = trimEdgePunctuation(collapseWhitespace(segment)).toLowerCase();
+	if (!normalized) return false;
+	for (const prefix of PREP_MODIFIER_PREFIXES) {
+		if (normalized === prefix.trim() || normalized.startsWith(prefix)) return true;
+	}
+	const words = normalized.split(' ');
+	let idx = 0;
+	while (idx < words.length && PREP_ADVERBS.has(words[idx])) idx += 1;
+	if (idx >= words.length) return false;
+	const rest = words.slice(idx).join(' ');
+	for (const prefix of PREP_MODIFIER_PREFIXES) {
+		if (rest === prefix.trim() || rest.startsWith(prefix)) return true;
+	}
+	const headWord = words[idx].replace(/[^a-z]/g, '');
+	return PREP_MODIFIER_WORDS.has(headWord);
+}
 
-	const withoutSlashMeasurement = cleaned.replace(TRAILING_SLASH_MEASUREMENT_RE, '').trim();
-	if (withoutSlashMeasurement) cleaned = withoutSlashMeasurement;
+function splitTrailingInlineNote(value: string): { namePart: string; notePart?: string } {
+	const collapsed = collapseWhitespace(value);
+	const lower = collapsed.toLowerCase();
+	const subMarkers = [' or substitute ', ' or sub '];
+	for (const marker of subMarkers) {
+		const idx = lower.indexOf(marker);
+		if (idx > 0) {
+			const head = trimEdgePunctuation(collapsed.slice(0, idx));
+			const tail = trimEdgePunctuation(collapsed.slice(idx + 1));
+			if (head && tail) return { namePart: head, notePart: tail };
+		}
+	}
+	for (const suffix of TRAILING_INLINE_PHRASES) {
+		if (lower.endsWith(suffix) && collapsed.length > suffix.length) {
+			const head = trimEdgePunctuation(collapsed.slice(0, collapsed.length - suffix.length));
+			const tail = trimEdgePunctuation(collapsed.slice(collapsed.length - suffix.length));
+			if (head && tail) return { namePart: head, notePart: tail };
+		}
+	}
+	return { namePart: collapsed };
+}
 
-	const withoutPrep = cleaned.replace(TRAILING_PREP_PATTERN, '').trim();
-	if (withoutPrep) cleaned = withoutPrep;
+function extractIngredientDetails(
+	raw: string,
+	fallback: string,
+	prefixNotes: string[] = []
+): { name: string; note?: string } {
+	const stripped = stripLeadingOf(raw);
+	const { text: rawWithoutParens, notes: parenNotes } = extractParentheticalNotes(stripped);
+	const withoutParens = stripLeadingOf(rawWithoutParens);
+	const baseText = stripTrailingSlashMeasurement(withoutParens || stripped);
 
-	const withoutTrailingSlash = cleaned.replace(TRAILING_SLASH_MEASUREMENT_RE, '').trim();
-	if (withoutTrailingSlash) cleaned = withoutTrailingSlash;
+	const rawParts = baseText.split(',');
+	const nameParts: string[] = [];
+	const commaNotes: string[] = [];
+	let inPrepTail = false;
+	for (let i = 0; i < rawParts.length; i += 1) {
+		const part = collapseWhitespace(rawParts[i]);
+		if (!part) continue;
+		if (i === 0) {
+			nameParts.push(part);
+			continue;
+		}
+		if (inPrepTail || isPrepModifierSegment(part)) {
+			inPrepTail = true;
+			const cleanedNote = trimEdgePunctuation(part);
+			if (cleanedNote) commaNotes.push(cleanedNote);
+		} else {
+			nameParts.push(part);
+		}
+	}
 
-	const withoutTasteSuffix = cleaned
-		.replace(/\s+(?:to taste|for garnish|for serving|as needed)$/i, '')
-		.replace(/^[,\-–—:;.\s]+|[,\-–—:;.\s]+$/g, '')
-		.trim();
-	if (withoutTasteSuffix) cleaned = withoutTasteSuffix;
+	const joinedNameCandidate = stripTrailingSlashMeasurement(nameParts.join(', '));
+	const { namePart, notePart: inlineSuffixNote } = splitTrailingInlineNote(joinedNameCandidate);
+	const cleanedName = trimEdgePunctuation(stripTrailingSlashMeasurement(namePart));
 
-	const finalName = (cleaned || fallback.replace(/\s+/g, ' ').trim() || 'Ingredient')
-		.slice(0, 100)
-		.trim();
-	return finalName || 'Ingredient';
+	const fallbackCleaned = trimEdgePunctuation(collapseWhitespace(fallback));
+	const finalName =
+		(cleanedName || fallbackCleaned || 'Ingredient').slice(0, 100).trim() || 'Ingredient';
+
+	const combinedNotes: string[] = [];
+	for (const entry of [
+		...prefixNotes,
+		...parenNotes,
+		...(inlineSuffixNote ? [inlineSuffixNote] : []),
+		...commaNotes
+	]) {
+		const trimmed = trimEdgePunctuation(collapseWhitespace(entry));
+		if (
+			trimmed &&
+			!combinedNotes.some((existing) => existing.toLowerCase() === trimmed.toLowerCase())
+		) {
+			combinedNotes.push(trimmed);
+		}
+	}
+
+	const joinedNote = combinedNotes.join(', ').slice(0, MAX_INGREDIENT_NOTE_CHARS).trim();
+	return {
+		name: finalName,
+		...(joinedNote ? { note: joinedNote } : {})
+	};
 }
 
 function clampPositiveQuantity(value: number): number {
@@ -1132,12 +1449,12 @@ function clampPositiveQuantity(value: number): number {
 }
 
 export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine {
-	let decoded = decodeRecipeText(rawLine)
-		.replace(/\s+/g, ' ')
-		.trim()
-		.replace(/^[•*▪◦\-–—]+\s*/, '')
-		.trim();
-	const withoutTrailingPunct = decoded.replace(/[.,;:]$/, '').trim();
+	let decoded = stripLeadingBullets(collapseWhitespace(decodeRecipeText(rawLine)));
+	const lastChar = decoded[decoded.length - 1];
+	const withoutTrailingPunct =
+		lastChar === '.' || lastChar === ',' || lastChar === ';' || lastChar === ':'
+			? decoded.slice(0, -1).trim()
+			: decoded;
 	const bracketExtracted = extractTrailingCategoryBracket(withoutTrailingPunct);
 	if (bracketExtracted.body !== withoutTrailingPunct) {
 		decoded = bracketExtracted.body;
@@ -1151,12 +1468,13 @@ export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine
 		const unitMatch = matchLeadingUnit(articleMatch[1], false);
 		if (unitMatch) {
 			const cleanedRest = stripContainerWordAfterMeasuredUnit(unitMatch.unit, unitMatch.rest);
-			const name = cleanIngredientName(cleanedRest, unitMatch.rest || decoded);
+			const details = extractIngredientDetails(cleanedRest, unitMatch.rest || decoded);
 			return {
 				ingredient: {
-					name,
+					name: details.name,
 					quantity: 1,
-					unit: unitMatch.unit.slice(0, 40)
+					unit: unitMatch.unit.slice(0, 40),
+					...(details.note ? { note: details.note } : {})
 				}
 			};
 		}
@@ -1167,6 +1485,7 @@ export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine
 		const positiveValid = Number.isFinite(leadingNumber.value) && leadingNumber.value > 0;
 		const quantity = clampPositiveQuantity(leadingNumber.value);
 		let remainder = leadingNumber.rest;
+		const leadingNotes: string[] = [];
 
 		// 1. Handle multipliers right after quantity: e.g. "2 x 400g chopped tomatoes", "2 × 400g cans tomatoes"
 		const multiplierMatch = /^[x×]\s*(?=\d|\.)(.+)$/i.exec(remainder);
@@ -1177,76 +1496,91 @@ export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine
 				if (subUnit) {
 					const totalQuantity = clampPositiveQuantity(quantity * subNumber.value);
 					const cleanedRest = stripContainerWordAfterMeasuredUnit(subUnit.unit, subUnit.rest);
-					const name = cleanIngredientName(
+					const details = extractIngredientDetails(
 						cleanedRest,
-						cleanedRest ? subUnit.rest : subUnit.rest || 'Ingredient'
+						cleanedRest ? subUnit.rest : subUnit.rest || 'Ingredient',
+						leadingNotes
 					);
 					return {
 						ingredient: {
-							name,
+							name: details.name,
 							quantity: totalQuantity,
-							unit: subUnit.unit.slice(0, 40)
+							unit: subUnit.unit.slice(0, 40),
+							...(details.note ? { note: details.note } : {})
 						}
 					};
 				}
 			}
 		}
 
-		// 2. Handle package-size parentheticals right after quantity:
+		// 2. Handle package-size or note parentheticals right after quantity:
 		// e.g. "1 (15-ounce) can chickpeas" -> 1 can (15 oz); "1 (14-ounce) package firm tofu" -> 1 package (14 oz); "1 (14 oz) firm tofu" -> 14 oz
-		const parenMatch = /^\(([^()]{1,40})\)\s*(.*)$/.exec(remainder);
-		if (parenMatch) {
-			const afterParen = parenMatch[2].trim();
-			const afterParenUnit = afterParen ? matchLeadingUnit(afterParen, false) : undefined;
-			const parenSize = extractPackageSizeFromAnnotation(parenMatch[1]);
+		if (remainder.startsWith('(')) {
+			const closeIdx = remainder.indexOf(')');
+			if (closeIdx > 1 && closeIdx <= 80 && !remainder.slice(1, closeIdx).includes('(')) {
+				const parenRaw = trimEdgePunctuation(collapseWhitespace(remainder.slice(1, closeIdx)));
+				const afterParen = remainder.slice(closeIdx + 1).trim();
+				const afterParenUnit = afterParen ? matchLeadingUnit(afterParen, false) : undefined;
+				const { size: parenSize, extraNotes } = splitParenSizeAndNotes(parenRaw);
 
-			if (parenSize && afterParenUnit && PACKAGE_CONTAINER_UNITS.has(afterParenUnit.unit)) {
-				const sizedUnit = formatSizedContainerUnit(afterParenUnit.unit, parenSize);
-				const name = cleanIngredientName(afterParenUnit.rest, afterParen);
-				return {
-					ingredient: {
-						name,
-						quantity,
-						unit: sizedUnit
-					},
-					...(!positiveValid
-						? {
-								inferredNote: `Defaulted "${name}" quantity to ${quantity} ${sizedUnit}.`
-							}
-						: {})
-				};
-			}
+				if (parenSize && afterParenUnit && PACKAGE_CONTAINER_UNITS.has(afterParenUnit.unit)) {
+					const sizedUnit = formatSizedContainerUnit(afterParenUnit.unit, parenSize);
+					const details = extractIngredientDetails(afterParenUnit.rest, afterParen, extraNotes);
+					return {
+						ingredient: {
+							name: details.name,
+							quantity,
+							unit: sizedUnit,
+							...(details.note ? { note: details.note } : {})
+						},
+						...(!positiveValid
+							? {
+									inferredNote: `Defaulted "${details.name}" quantity to ${quantity} ${sizedUnit}.`
+								}
+							: {})
+					};
+				}
 
-			if (parenSize) {
-				const targetRest = afterParenUnit
-					? afterParenUnit.rest
-					: stripContainerWordAfterMeasuredUnit(parenSize.unit, afterParen);
-				const name = cleanIngredientName(targetRest, afterParen || 'Ingredient');
-				return {
-					ingredient: {
-						name,
-						quantity: clampPositiveQuantity(quantity * parenSize.value),
-						unit: parenSize.unit.slice(0, 40)
-					}
-				};
-			}
+				if (parenSize) {
+					const targetRest = afterParenUnit
+						? afterParenUnit.rest
+						: stripContainerWordAfterMeasuredUnit(parenSize.unit, afterParen);
+					const details = extractIngredientDetails(
+						targetRest,
+						afterParen || 'Ingredient',
+						extraNotes
+					);
+					return {
+						ingredient: {
+							name: details.name,
+							quantity: clampPositiveQuantity(quantity * parenSize.value),
+							unit: parenSize.unit.slice(0, 40),
+							...(details.note ? { note: details.note } : {})
+						}
+					};
+				}
 
-			if (afterParenUnit) {
-				const name = cleanIngredientName(afterParenUnit.rest, afterParen);
-				return {
-					ingredient: {
-						name,
-						quantity,
-						unit: afterParenUnit.unit.slice(0, 40)
-					},
-					...(!positiveValid
-						? {
-								inferredNote: `Defaulted "${name}" quantity to ${quantity} ${afterParenUnit.unit}.`
-							}
-						: {})
-				};
+				if (afterParenUnit) {
+					const details = extractIngredientDetails(afterParenUnit.rest, afterParen, extraNotes);
+					return {
+						ingredient: {
+							name: details.name,
+							quantity,
+							unit: afterParenUnit.unit.slice(0, 40),
+							...(details.note ? { note: details.note } : {})
+						},
+						...(!positiveValid
+							? {
+									inferredNote: `Defaulted "${details.name}" quantity to ${quantity} ${afterParenUnit.unit}.`
+								}
+							: {})
+					};
+				}
+				if (afterParen) {
+					leadingNotes.push(...extraNotes);
+					remainder = afterParen;
+				}
 			}
-			if (afterParen) remainder = afterParen;
 		}
 
 		// 3. Handle adjacent count + explicit mass/volume before container or ingredient:
@@ -1263,28 +1597,40 @@ export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine
 						value: adjacentSize.value,
 						unit: adjacentUnit.unit
 					});
-					const name = cleanIngredientName(containerUnit.rest, adjacentUnit.rest);
+					const details = extractIngredientDetails(
+						containerUnit.rest,
+						adjacentUnit.rest,
+						leadingNotes
+					);
 					return {
 						ingredient: {
-							name,
+							name: details.name,
 							quantity,
-							unit: sizedUnit
-						}
+							unit: sizedUnit,
+							...(details.note ? { note: details.note } : {})
+						},
+						...(!positiveValid
+							? {
+									inferredNote: `Defaulted "${details.name}" quantity to ${quantity} ${sizedUnit}.`
+								}
+							: {})
 					};
 				}
 				const cleanedRest = stripContainerWordAfterMeasuredUnit(
 					adjacentUnit.unit,
 					adjacentUnit.rest
 				);
-				const name = cleanIngredientName(
+				const details = extractIngredientDetails(
 					cleanedRest,
-					cleanedRest ? adjacentUnit.rest : adjacentUnit.rest || 'Ingredient'
+					cleanedRest ? adjacentUnit.rest : adjacentUnit.rest || 'Ingredient',
+					leadingNotes
 				);
 				return {
 					ingredient: {
-						name,
+						name: details.name,
 						quantity: clampPositiveQuantity(quantity * adjacentSize.value),
-						unit: adjacentUnit.unit.slice(0, 40)
+						unit: adjacentUnit.unit.slice(0, 40),
+						...(details.note ? { note: details.note } : {})
 					}
 				};
 			}
@@ -1295,100 +1641,97 @@ export function parseRecipeIngredientLine(rawLine: string): ParsedIngredientLine
 		const unitMatch = matchLeadingUnit(remainder, true, true);
 		if (unitMatch) {
 			if (PACKAGE_CONTAINER_UNITS.has(unitMatch.unit) && unitMatch.rest.startsWith('(')) {
-				const postParen = /^\(([^()]{1,40})\)\s*(.+)$/.exec(unitMatch.rest);
-				if (postParen) {
-					const postSize = extractPackageSizeFromAnnotation(postParen[1]);
-					if (postSize) {
-						const sizedUnit = formatSizedContainerUnit(unitMatch.unit, postSize);
-						const name = cleanIngredientName(postParen[2], unitMatch.rest);
-						return {
-							ingredient: {
-								name,
-								quantity,
-								unit: sizedUnit
-							},
-							...(!positiveValid
-								? { inferredNote: `Defaulted "${name}" quantity to ${quantity} ${sizedUnit}.` }
-								: {})
-						};
+				const closeIdx = unitMatch.rest.indexOf(')');
+				if (closeIdx > 1 && closeIdx <= 80 && !unitMatch.rest.slice(1, closeIdx).includes('(')) {
+					const postRest = unitMatch.rest.slice(closeIdx + 1).trim();
+					if (postRest) {
+						const { size: postSize, extraNotes } = splitParenSizeAndNotes(
+							unitMatch.rest.slice(1, closeIdx)
+						);
+						if (postSize) {
+							const sizedUnit = formatSizedContainerUnit(unitMatch.unit, postSize);
+							const details = extractIngredientDetails(postRest, unitMatch.rest, [
+								...leadingNotes,
+								...extraNotes
+							]);
+							return {
+								ingredient: {
+									name: details.name,
+									quantity,
+									unit: sizedUnit,
+									...(details.note ? { note: details.note } : {})
+								},
+								...(!positiveValid
+									? {
+											inferredNote: `Defaulted "${details.name}" quantity to ${quantity} ${sizedUnit}.`
+										}
+									: {})
+							};
+						}
 					}
 				}
 			}
 			const cleanedRest = stripContainerWordAfterMeasuredUnit(unitMatch.unit, unitMatch.rest);
-			const name = cleanIngredientName(
+			const details = extractIngredientDetails(
 				cleanedRest,
-				cleanedRest ? remainder : unitMatch.rest || 'Ingredient'
+				cleanedRest ? remainder : unitMatch.rest || 'Ingredient',
+				leadingNotes
 			);
 			return {
 				ingredient: {
-					name,
+					name: details.name,
 					quantity,
-					unit: unitMatch.unit.slice(0, 40)
+					unit: unitMatch.unit.slice(0, 40),
+					...(details.note ? { note: details.note } : {})
 				},
 				...(!positiveValid
-					? { inferredNote: `Defaulted "${name}" quantity to ${quantity} ${unitMatch.unit}.` }
+					? {
+							inferredNote: `Defaulted "${details.name}" quantity to ${quantity} ${unitMatch.unit}.`
+						}
 					: {})
 			};
 		}
 
-		const name = cleanIngredientName(remainder, decoded);
+		const details = extractIngredientDetails(remainder, decoded, leadingNotes);
 		const defaultUnit = toTaste ? 'pinch' : 'each';
 		return {
 			ingredient: {
-				name,
+				name: details.name,
 				quantity,
-				unit: defaultUnit
+				unit: defaultUnit,
+				...(details.note ? { note: details.note } : {})
 			},
 			inferredNote: !positiveValid
-				? `Defaulted "${name}" to ${quantity} ${defaultUnit}.`
-				: `Defaulted "${name}" unit to "${defaultUnit}".`
+				? `Defaulted "${details.name}" to ${quantity} ${defaultUnit}.`
+				: `Defaulted "${details.name}" unit to "${defaultUnit}".`
 		};
 	}
 
 	// Check leading unit word without number: e.g. "Pinch of nutmeg", "Sprig of rosemary"
 	const unitOnlyMatch = matchLeadingUnit(normalized, false);
-	if (
-		unitOnlyMatch &&
-		[
-			'pinch',
-			'dash',
-			'handful',
-			'bunch',
-			'sprig',
-			'stalk',
-			'leaf',
-			'can',
-			'jar',
-			'bottle',
-			'clove',
-			'head',
-			'slice',
-			'package',
-			'bag',
-			'box',
-			'stick'
-		].includes(unitOnlyMatch.unit)
-	) {
-		const name = cleanIngredientName(unitOnlyMatch.rest, decoded);
+	if (unitOnlyMatch && SECTION_EXCLUDED_UNITS.has(unitOnlyMatch.unit)) {
+		const details = extractIngredientDetails(unitOnlyMatch.rest, decoded);
 		return {
 			ingredient: {
-				name,
+				name: details.name,
 				quantity: 1,
-				unit: unitOnlyMatch.unit.slice(0, 40)
+				unit: unitOnlyMatch.unit.slice(0, 40),
+				...(details.note ? { note: details.note } : {})
 			},
-			inferredNote: `Defaulted "${name}" quantity to 1 ${unitOnlyMatch.unit}.`
+			inferredNote: `Defaulted "${details.name}" quantity to 1 ${unitOnlyMatch.unit}.`
 		};
 	}
 
-	const name = cleanIngredientName(normalized, decoded);
+	const details = extractIngredientDetails(normalized, decoded);
 	const defaultUnit = toTaste ? 'pinch' : 'each';
 	return {
 		ingredient: {
-			name,
+			name: details.name,
 			quantity: 1,
-			unit: defaultUnit
+			unit: defaultUnit,
+			...(details.note ? { note: details.note } : {})
 		},
-		inferredNote: `Defaulted "${name}" to 1 ${defaultUnit} (no quantity or unit listed).`
+		inferredNote: `Defaulted "${details.name}" to 1 ${defaultUnit} (no quantity or unit listed).`
 	};
 }
 
@@ -1583,117 +1926,214 @@ export function parseRecipeServings(rawYield: string): { servings: number; infer
 	return { servings: DEFAULT_SERVINGS, inferred: true };
 }
 
-export function isSectionHeaderLine(line: string): boolean {
-	const trimmed = decodeRecipeText(line).replace(/\s+/g, ' ').trim();
-	if (!trimmed) return true;
-	if (/^[-–—*=_\s#]+$/.test(trimmed)) return true;
-
-	const withoutBullets = trimmed.replace(/^[•*▪◦\-–—]+\s*/, '').trim();
-	if (!withoutBullets) return true;
-	const withoutBulletPunct = withoutBullets.replace(/[.,;:]$/, '').trim();
-	if (isBracketOnlySegment(trimmed) || isBracketOnlySegment(withoutBulletPunct)) return true;
-
-	// Markdown headings without a leading quantity (e.g. "## Sauce", "### For the dressing")
-	const mdHeading = /^#{1,6}\s+(.+)$/.exec(trimmed);
-	if (mdHeading && !parseLeadingNumber(normalizeFractions(mdHeading[1]))) return true;
-
-	// Rule-wrapped section headings (e.g. "-- Sauce --", "== Glaze ==")
-	if (
-		trimmed.length <= 80 &&
-		(trimmed.startsWith('--') ||
-			trimmed.startsWith('––') ||
-			trimmed.startsWith('——') ||
-			trimmed.startsWith('==')) &&
-		(trimmed.endsWith('--') ||
-			trimmed.endsWith('––') ||
-			trimmed.endsWith('——') ||
-			trimmed.endsWith('=='))
-	) {
-		let start = 0;
-		let end = trimmed.length;
-		while (start < end && '-–—='.includes(trimmed[start])) start += 1;
-		while (end > start && '-–—='.includes(trimmed[end - 1])) end -= 1;
-		const inner = trimmed.slice(start, end).trim();
-		if (inner.length >= 2 && inner.length <= 50 && !/\d/.test(inner) && /\p{L}/u.test(inner)) {
-			if (/^[\p{L}\s'’&-]+$/u.test(inner)) return true;
-		}
+function containsDigit(value: string): boolean {
+	for (let i = 0; i < value.length; i += 1) {
+		const ch = value[i];
+		if (ch >= '0' && ch <= '9') return true;
 	}
-
-	const unwrapped = unwrapHeadingText(withoutBullets);
-	if (/^(?:recipe\s+)?ingredients?$/i.test(unwrapped)) return true;
-
-	// Standalone group labels ending with a colon (e.g. "Sauce:", "For the soup:", "Peanut Dressing:")
-	const normalized = normalizeFractions(unwrapped);
-	if (normalized.endsWith(':') && normalized.length <= 80) {
-		const heading = normalized.slice(0, -1).trim();
-		if (
-			!heading ||
-			heading.includes(':') ||
-			heading.includes(',') ||
-			/\d/.test(heading) ||
-			!/\p{L}/u.test(heading) ||
-			parseLeadingNumber(heading) ||
-			/\bto\s+taste\b/i.test(heading)
-		) {
-			return false;
-		}
-		const articleMatch = /^(?:a|an)\s+(.+)$/i.exec(heading);
-		if (articleMatch && matchLeadingUnit(articleMatch[1], false)) return false;
-		const unitOnlyMatch = matchLeadingUnit(heading, false);
-		if (
-			unitOnlyMatch &&
-			[
-				'pinch',
-				'dash',
-				'handful',
-				'bunch',
-				'sprig',
-				'stalk',
-				'leaf',
-				'can',
-				'jar',
-				'bottle',
-				'clove',
-				'head',
-				'slice',
-				'package',
-				'bag',
-				'box',
-				'stick'
-			].includes(unitOnlyMatch.unit)
-		) {
-			return false;
-		}
-		return true;
-	}
-
-	// Quantity-free section headings without a colon (e.g. "For the dressing", "For garnish", "To serve")
-	if (
-		/^(?:for\s+(?:the\s+|a\s+|an\s+)?[a-z][a-z\s'’&-]{1,50}|to\s+(?:serve|garnish|assemble|finish|coat|dust|top|decorate))$/i.test(
-			withoutBullets
-		)
-	) {
-		return true;
-	}
-
 	return false;
 }
 
-export function normalizeSteps(rawSteps: string[], maxSteps: number = 40): string[] {
-	const expanded =
-		rawSteps.length === 1 && /\r?\n/.test(rawSteps[0]) ? rawSteps[0].split(/\r?\n+/) : rawSteps;
-	const cleaned = expanded
-		.map((step) =>
-			decodeRecipeText(step)
-				.replace(/\s+/g, ' ')
-				.trim()
-				.replace(/^(?:step\s*\d+\s*[:.)\-–—]?|\(\d+\)|\d+\s*[:.)]|[•*▪◦\-–—]+)\s+/i, '')
-				.trim()
-				.slice(0, 10_000)
+function isLeadingUnitIngredientHeading(heading: string): boolean {
+	if (/^(?:a|an) /i.test(heading)) {
+		const afterArticle = heading.slice(heading.indexOf(' ') + 1);
+		if (matchLeadingUnit(afterArticle, false)) return true;
+	}
+	const unitOnlyMatch = matchLeadingUnit(heading, false);
+	return Boolean(unitOnlyMatch && SECTION_EXCLUDED_UNITS.has(unitOnlyMatch.unit));
+}
+
+function extractRuleWrappedHeading(value: string): string | undefined {
+	if (
+		value.length > 80 ||
+		!(
+			value.startsWith('--') ||
+			value.startsWith('––') ||
+			value.startsWith('——') ||
+			value.startsWith('==')
+		) ||
+		!(value.endsWith('--') || value.endsWith('––') || value.endsWith('——') || value.endsWith('=='))
+	) {
+		return undefined;
+	}
+	let start = 0;
+	let end = value.length;
+	while (start < end && '-–—='.includes(value[start])) start += 1;
+	while (end > start && '-–—='.includes(value[end - 1])) end -= 1;
+	const inner = value.slice(start, end).trim();
+	if (
+		inner.length >= 2 &&
+		inner.length <= 50 &&
+		!containsDigit(inner) &&
+		/\p{L}/u.test(inner) &&
+		/^[\p{L} '’&-]+$/u.test(inner)
+	) {
+		return inner;
+	}
+	return undefined;
+}
+
+export function classifyIngredientSourceLine(
+	rawLine: string
+):
+	| { kind: 'skip' }
+	| { kind: 'section'; section: string; fallbackLine: string }
+	| { kind: 'ingredient'; line: string } {
+	const decoded = collapseWhitespace(decodeRecipeText(rawLine));
+	if (!decoded || isDividerOnly(decoded)) return { kind: 'skip' };
+
+	if (decoded.startsWith('#')) {
+		let hashCount = 0;
+		while (hashCount < decoded.length && decoded[hashCount] === '#') hashCount += 1;
+		if (hashCount >= 1 && hashCount <= 6 && decoded[hashCount] === ' ') {
+			const mdCandidate = trimEdgePunctuation(unwrapHeadingText(decoded.slice(hashCount).trim()));
+			if (isIngredientsSectionHeading(mdCandidate)) return { kind: 'skip' };
+			if (
+				mdCandidate &&
+				mdCandidate.length <= MAX_SECTION_CHARS &&
+				!parseLeadingNumber(normalizeFractions(mdCandidate))
+			) {
+				return { kind: 'section', section: mdCandidate, fallbackLine: mdCandidate };
+			}
+		}
+	}
+
+	const ruleWrapped = extractRuleWrappedHeading(decoded);
+	if (ruleWrapped) {
+		if (isIngredientsSectionHeading(ruleWrapped)) return { kind: 'skip' };
+		return { kind: 'section', section: ruleWrapped, fallbackLine: ruleWrapped };
+	}
+
+	const stripped = stripLeadingBullets(decoded);
+	if (!stripped || isDividerOnly(stripped)) return { kind: 'skip' };
+
+	const strippedLast = stripped[stripped.length - 1];
+	const strippedNoPunct =
+		strippedLast === '.' || strippedLast === ',' || strippedLast === ';' || strippedLast === ':'
+			? stripped.slice(0, -1).trim()
+			: stripped;
+	if (
+		isBracketOnlySegment(decoded) ||
+		isBracketOnlySegment(stripped) ||
+		isBracketOnlySegment(strippedNoPunct)
+	) {
+		return { kind: 'skip' };
+	}
+
+	const unwrapped = unwrapHeadingText(stripped);
+	if (isIngredientsSectionHeading(unwrapped)) return { kind: 'skip' };
+
+	if (unwrapped.endsWith(':') && unwrapped.length <= MAX_SECTION_CHARS + 1) {
+		const candidate = trimEdgePunctuation(unwrapped.slice(0, -1));
+		const normalizedHeading = collapseWhitespace(normalizeFractions(unwrapped.slice(0, -1)));
+		if (
+			candidate.length >= 1 &&
+			candidate.length <= MAX_SECTION_CHARS &&
+			!candidate.includes(':') &&
+			!candidate.includes(',') &&
+			/\p{L}/u.test(candidate) &&
+			!containsDigit(normalizedHeading) &&
+			!parseLeadingNumber(normalizedHeading) &&
+			!/\bto taste\b/i.test(normalizedHeading) &&
+			!isLeadingUnitIngredientHeading(normalizedHeading)
+		) {
+			return { kind: 'section', section: candidate, fallbackLine: stripped };
+		}
+	}
+
+	if (
+		/^(?:for (?:(?:the|a|an) )?[a-z][a-z '’&-]{1,50}|to (?:serve|garnish|assemble|finish|coat|dust|top|decorate))$/i.test(
+			unwrapped
 		)
-		.filter(Boolean)
-		.slice(0, maxSteps);
-	return cleaned;
+	) {
+		return {
+			kind: 'section',
+			section: unwrapped.slice(0, MAX_SECTION_CHARS),
+			fallbackLine: stripped
+		};
+	}
+
+	return { kind: 'ingredient', line: stripped };
+}
+
+export function isSectionHeaderLine(line: string): boolean {
+	return classifyIngredientSourceLine(line).kind !== 'ingredient';
+}
+
+export function classifyStepSourceLine(
+	rawLine: string
+): { kind: 'skip' } | { kind: 'section'; section: string } | { kind: 'step'; line: string } {
+	const decoded = collapseWhitespace(decodeRecipeText(rawLine));
+	if (!decoded || isDividerOnly(decoded) || isStepsSectionHeading(decoded)) {
+		return { kind: 'skip' };
+	}
+	const stripped = stripLeadingBullets(decoded);
+	if (!stripped || isDividerOnly(stripped) || isStepsSectionHeading(stripped)) {
+		return { kind: 'skip' };
+	}
+	const classified = classifyIngredientSourceLine(rawLine);
+	if (classified.kind === 'skip') return { kind: 'skip' };
+	if (classified.kind === 'section') {
+		if (isStepsSectionHeading(classified.section)) return { kind: 'skip' };
+		return { kind: 'section', section: classified.section };
+	}
+	return { kind: 'step', line: decoded };
+}
+
+function stripLeadingStepMarker(collapsed: string): string {
+	const bullets = '•*▪◦-–—';
+	if (collapsed.length > 1 && bullets.includes(collapsed[0])) {
+		let idx = 0;
+		while (idx < collapsed.length && bullets.includes(collapsed[idx])) idx += 1;
+		if (idx < collapsed.length && collapsed[idx] === ' ') {
+			return collapsed.slice(idx + 1).trim();
+		}
+	}
+	return collapsed.replace(/^(?:step ?\d+ ?[:.)\-–—]?|\(\d+\)|\d+ ?[:.)]) /i, '').trim();
+}
+
+export function normalizeStepsAndSections(
+	rawSteps: string[],
+	rawSections?: string[],
+	maxSteps: number = 40
+): { steps: string[]; stepSections?: string[] } {
+	const shouldExpandSingle = rawSteps.length === 1 && /\r?\n/.test(rawSteps[0]);
+	const expandedSteps = shouldExpandSingle ? rawSteps[0].split(/\r?\n+/) : rawSteps;
+	const singleSection =
+		shouldExpandSingle && rawSections?.[0]
+			? trimEdgePunctuation(collapseWhitespace(decodeRecipeText(rawSections[0]))).slice(
+					0,
+					MAX_SECTION_CHARS
+				)
+			: '';
+
+	const steps: string[] = [];
+	const stepSections: string[] = [];
+	for (let i = 0; i < expandedSteps.length && steps.length < maxSteps; i += 1) {
+		const cleanedStep = stripLeadingStepMarker(
+			collapseWhitespace(decodeRecipeText(expandedSteps[i]))
+		).slice(0, 10_000);
+		if (!cleanedStep) continue;
+		steps.push(cleanedStep);
+		const sectionCandidate = shouldExpandSingle
+			? singleSection
+			: rawSections && typeof rawSections[i] === 'string'
+				? trimEdgePunctuation(collapseWhitespace(decodeRecipeText(rawSections[i]))).slice(
+						0,
+						MAX_SECTION_CHARS
+					)
+				: '';
+		stepSections.push(sectionCandidate);
+	}
+
+	return {
+		steps,
+		...(stepSections.some(Boolean) ? { stepSections } : {})
+	};
+}
+
+export function normalizeSteps(rawSteps: string[], maxSteps: number = 40): string[] {
+	return normalizeStepsAndSections(rawSteps, undefined, maxSteps).steps;
 }
 
 function inferDifficulty(timeMinutes: number, stepCount: number, ingredientCount: number): string {
@@ -1739,15 +2179,36 @@ export function buildStructuredRecipeDraft(
 		.replace(/\s+/g, ' ')
 		.trim()
 		.slice(0, 10_000);
-	const steps = normalizeSteps(source.steps);
+	const { steps, stepSections } = normalizeStepsAndSections(source.steps, source.stepSections);
 
-	const nonHeaderLines = source.ingredients.filter((line) => !isSectionHeaderLine(line));
-	const candidateLines = nonHeaderLines.length > 0 ? nonHeaderLines : source.ingredients;
-	const parsedIngredients = candidateLines
-		.map((line) => line.trim())
-		.filter(Boolean)
-		.slice(0, 60)
-		.map((line) => parseRecipeIngredientLine(line));
+	const parsedIngredients: ParsedIngredientLine[] = [];
+	const fallbackHeaderLines: string[] = [];
+	let currentSection = '';
+	for (const rawLine of source.ingredients) {
+		if (parsedIngredients.length >= 60) break;
+		const classified = classifyIngredientSourceLine(rawLine);
+		if (classified.kind === 'skip') continue;
+		if (classified.kind === 'section') {
+			currentSection = classified.section;
+			if (fallbackHeaderLines.length < 60) {
+				fallbackHeaderLines.push(classified.fallbackLine);
+			}
+			continue;
+		}
+		const parsed = parseRecipeIngredientLine(classified.line);
+		parsedIngredients.push({
+			...parsed,
+			ingredient: {
+				...parsed.ingredient,
+				...(currentSection ? { section: currentSection } : {})
+			}
+		});
+	}
+	if (parsedIngredients.length === 0 && fallbackHeaderLines.length > 0) {
+		for (const line of fallbackHeaderLines) {
+			parsedIngredients.push(parseRecipeIngredientLine(line));
+		}
+	}
 
 	const ingredients = parsedIngredients.map((entry) => entry.ingredient);
 	const ingredientNotes = parsedIngredients
@@ -1886,6 +2347,7 @@ export function buildStructuredRecipeDraft(
 			tags,
 			ingredients,
 			steps,
+			...(stepSections ? { stepSections } : {}),
 			nutrition,
 			...(nutritionStale ? { nutritionStale: true } : {}),
 			...(sourceUrl ? { source: sourceUrl } : {}),
@@ -2307,27 +2769,33 @@ export function parseStructuredRecipeText(
 		if (ingredientLines.length < 2 || measuredCount < 2) return null;
 	}
 
-	const nonHeaderIngredientLines = ingredientLines.filter((line) => !isSectionHeaderLine(line));
-	const colonFallbackLines =
-		nonHeaderIngredientLines.length === 0 && hasIngredientsHeading && hasStepsHeading
-			? ingredientLines.filter((line) => {
-					const trimmed = line.trim();
-					if (!trimmed || /^[-–—*=_\s]+$/.test(trimmed)) return false;
-					const withoutBullet = trimmed
-						.replace(/^[•*▪◦\-–—]+\s+/, '')
-						.replace(/[.,;:]$/, '')
-						.trim();
-					if (isBracketOnlySegment(trimmed) || isBracketOnlySegment(withoutBullet)) return false;
-					return !isIngredientsSectionHeading(trimmed);
-				})
-			: [];
-	const filteredIngredientLines =
-		nonHeaderIngredientLines.length > 0 ? nonHeaderIngredientLines : colonFallbackLines;
-	const filteredStepLines = stepLines.filter(
-		(line) => !isSectionHeaderLine(line) && !isStepsSectionHeading(line)
+	const hasRealIngredientLine = ingredientLines.some(
+		(line) => classifyIngredientSourceLine(line).kind === 'ingredient'
 	);
-	const normalizedSteps = normalizeSteps(filteredStepLines);
-	if (filteredIngredientLines.length === 0 || normalizedSteps.length === 0) {
+	const candidateIngredientLines = hasRealIngredientLine
+		? ingredientLines
+		: hasIngredientsHeading && hasStepsHeading
+			? ingredientLines.filter((line) => classifyIngredientSourceLine(line).kind === 'section')
+			: [];
+
+	const rawClassifiedSteps: string[] = [];
+	const rawClassifiedStepSections: string[] = [];
+	let activeStepSection = '';
+	for (const line of stepLines) {
+		const classified = classifyStepSourceLine(line);
+		if (classified.kind === 'skip') continue;
+		if (classified.kind === 'section') {
+			activeStepSection = classified.section;
+			continue;
+		}
+		rawClassifiedSteps.push(classified.line);
+		rawClassifiedStepSections.push(activeStepSection);
+	}
+	const { steps: normalizedSteps, stepSections } = normalizeStepsAndSections(
+		rawClassifiedSteps,
+		rawClassifiedStepSections
+	);
+	if (candidateIngredientLines.length === 0 || normalizedSteps.length === 0) {
 		return null;
 	}
 
@@ -2361,8 +2829,9 @@ export function parseStructuredRecipeText(
 			...(meta.cuisine ? { cuisine: meta.cuisine } : {}),
 			...(meta.sourceName ? { sourceName: meta.sourceName } : {}),
 			...(meta.tags.length > 0 ? { tags: meta.tags } : {}),
-			ingredients: filteredIngredientLines,
-			steps: normalizedSteps
+			ingredients: candidateIngredientLines,
+			steps: normalizedSteps,
+			...(stepSections ? { stepSections } : {})
 		},
 		meta.sourceUrl,
 		{

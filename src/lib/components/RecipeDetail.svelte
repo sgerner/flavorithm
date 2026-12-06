@@ -14,6 +14,8 @@
 		bookmarkLabel,
 		cleanRecipeSourceName,
 		formatScaledIngredientQuantity,
+		groupRecipeIngredients,
+		groupRecipeSteps,
 		isValidServings,
 		nextRatingStarForKey,
 		nextRecipeTabForKey,
@@ -390,20 +392,30 @@
 							>
 						</div>
 					</div>
-					<ul class="ingredients-list">
-						{#each recipe.ingredients as item, idx}{@const reasons =
-								conflict?.ingredientReasons[idx]}
-							<li class:conflict-ingredient={Boolean(reasons)}>
-								<span
-									>{formatScaledIngredientQuantity(item.quantity, recipe.servings, activeServings)}
-									{item.unit}</span
-								><span class="ingredient-line-name"
-									>{item.name}{#if reasons?.length}<small class="ingredient-conflict-tag"
-											>{reasons.join(', ')}</small
-										>{/if}</span
-								>
-							</li>{/each}
-					</ul>
+					{#each groupRecipeIngredients(recipe.ingredients) as group}
+						{#if group.heading}<h4 class="recipe-section-subheading">{group.heading}</h4>{/if}
+						<ul class="ingredients-list">
+							{#each group.items as item, itemIdx}{@const idx =
+									group.startIndex + itemIdx}{@const reasons = conflict?.ingredientReasons[idx]}
+								<li class:conflict-ingredient={Boolean(reasons)}>
+									<span
+										>{formatScaledIngredientQuantity(
+											item.quantity,
+											recipe.servings,
+											activeServings
+										)}
+										{item.unit}</span
+									>
+									<div class="ingredient-line-body">
+										<span class="ingredient-line-name"
+											>{item.name}{#if reasons?.length}<small class="ingredient-conflict-tag"
+													>{reasons.join(', ')}</small
+												>{/if}</span
+										>{#if item.note}{' '}<small class="ingredient-note">{item.note}</small>{/if}
+									</div>
+								</li>{/each}
+						</ul>
+					{/each}
 					{#if hasActiveGuidance}<p class="label-check-note">
 							Checks ingredients and tags only (steps and notes are not scanned). Check package
 							labels and sub-ingredients before cooking; dietary and allergy flags are culinary
@@ -412,28 +424,30 @@
 				</div>
 				<div>
 					<h3>Let's make it</h3>
-					<ol class="steps-list">
-						{#each recipe.steps as step, i}{@const stepNumber = String(i + 1).padStart(
-								2,
-								'0'
-							)}{@const isDone = completed.includes(i)}
-							<li>
-								<ToggleButton
-									class={{ done: isDone }}
-									pressed={isDone}
-									onclick={() =>
-										(completedSteps = isDone
-											? completed.filter((n) => n !== i)
-											: [...completed, i])}
-									><span class="visually-hidden">{`Step ${stepNumber}`}</span>{#if isDone}<span
-											transition:fadeMotion
-											aria-hidden="true"><Check size={16} /></span
-										>{:else}<span transition:fadeMotion aria-hidden="true">{stepNumber}</span
-										>{/if}</ToggleButton
-								>
-								<p class:muted={isDone}>{step}</p>
-							</li>{/each}
-					</ol>
+					{#each groupRecipeSteps(recipe.steps, recipe.stepSections) as group}
+						{#if group.heading}<h4 class="recipe-section-subheading">{group.heading}</h4>{/if}
+						<ol class="steps-list" start={group.startIndex + 1}>
+							{#each group.steps as entry}{@const i = entry.index}{@const stepNumber = String(
+									i + 1
+								).padStart(2, '0')}{@const isDone = completed.includes(i)}
+								<li>
+									<ToggleButton
+										class={{ done: isDone }}
+										pressed={isDone}
+										onclick={() =>
+											(completedSteps = isDone
+												? completed.filter((n) => n !== i)
+												: [...completed, i])}
+										><span class="visually-hidden">{`Step ${stepNumber}`}</span>{#if isDone}<span
+												transition:fadeMotion
+												aria-hidden="true"><Check size={16} /></span
+											>{:else}<span transition:fadeMotion aria-hidden="true">{stepNumber}</span
+											>{/if}</ToggleButton
+									>
+									<p class:muted={isDone}>{entry.text}</p>
+								</li>{/each}
+						</ol>
+					{/each}
 				</div>
 			</div>
 		{:else}<div
@@ -659,7 +673,8 @@
 		background: var(--danger-surface);
 		border-left: 2px solid var(--danger-ink);
 	}
-	.ingredients-list li.conflict-ingredient span {
+	.ingredients-list li.conflict-ingredient span,
+	.ingredients-list li.conflict-ingredient .ingredient-note {
 		color: var(--ink);
 	}
 	.ingredients-list li span.ingredient-line-name {

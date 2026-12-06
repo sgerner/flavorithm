@@ -148,10 +148,14 @@ function sanitizeRecipeIngredient(value: unknown): RecipeIngredient | null {
 	if (!isRecord(value)) return null;
 	const name = typeof value.name === 'string' ? value.name.trim().slice(0, 200) : '';
 	if (!name) return null;
+	const note = typeof value.note === 'string' ? value.note.trim().slice(0, 200) : '';
+	const section = typeof value.section === 'string' ? value.section.trim().slice(0, 100) : '';
 	return {
 		name,
 		quantity: clampNumber(value.quantity, 0, 1_000_000, 0),
-		unit: clampString(value.unit, 40)
+		unit: clampString(value.unit, 40),
+		...(note ? { note } : {}),
+		...(section ? { section } : {})
 	};
 }
 
@@ -159,6 +163,14 @@ function sanitizeOptionalMinutes(value: unknown): number | undefined {
 	const parsed = parseFiniteNumber(value);
 	if (parsed === undefined) return undefined;
 	return Math.min(100_000, Math.max(0, Math.round(parsed)));
+}
+
+function sanitizeStepSections(value: unknown, stepCount: number): string[] | undefined {
+	if (!Array.isArray(value) || stepCount === 0) return undefined;
+	const normalized = value
+		.slice(0, Math.min(stepCount, 200))
+		.map((entry) => (typeof entry === 'string' ? entry.trim().slice(0, 100) : ''));
+	return normalized.some(Boolean) ? normalized : undefined;
 }
 
 function sanitizeRecipes(value: unknown, fallback: Recipe[]): Recipe[] {
@@ -202,6 +214,7 @@ function sanitizeRecipes(value: unknown, fallback: Recipe[]): Recipe[] {
 					.map((step) => step.slice(0, 10_000))
 					.slice(0, 200)
 			: [];
+		const stepSections = sanitizeStepSections(raw.stepSections, steps.length);
 		const rawNutrition = isRecord(raw.nutrition) ? raw.nutrition : {};
 		const nutrition = {
 			calories: clampNumber(rawNutrition.calories, 0, 1_000_000, 0),
@@ -255,6 +268,7 @@ function sanitizeRecipes(value: unknown, fallback: Recipe[]): Recipe[] {
 			tags,
 			ingredients,
 			steps,
+			...(stepSections !== undefined ? { stepSections } : {}),
 			nutrition,
 			...(source !== undefined ? { source } : {}),
 			...(sourceName !== undefined ? { sourceName } : {}),

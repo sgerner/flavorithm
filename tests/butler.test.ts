@@ -1634,6 +1634,185 @@ test('meal.complete rejects omitted deductPantry and keeps pantry unchanged when
 	assert.equal(withoutDeduction.pantry[0].quantity, 6);
 });
 
+test('Butler recipe.upsert preserves ingredient notes and sections and deducts clean pantry names on meal.complete', () => {
+	const now = new Date('2026-11-28T18:00:00Z');
+	const current = createInitialState();
+	current.pantry = [
+		{ id: 'p-beans', name: 'Black Beans', quantity: 3, unit: 'can', category: 'Pantry' }
+	];
+	current.meals = [];
+	current.shopping = [];
+
+	const schema = z.toJSONSchema(ButlerResponseSchema) as Record<string, any>;
+	const variants = schema.properties.commands.items.oneOf as Array<Record<string, any>>;
+	const recipeUpsert = variants.find((item) => item.properties.type.const === 'recipe.upsert')!;
+	assert.equal(
+		recipeUpsert.properties.recipe.properties.ingredients.items.properties.note.maxLength,
+		200
+	);
+	assert.equal(
+		recipeUpsert.properties.recipe.properties.ingredients.items.properties.section.maxLength,
+		100
+	);
+	assert.equal(recipeUpsert.properties.recipe.properties.stepSections.items.maxLength, 100);
+
+	const response = ButlerResponseSchema.parse({
+		reply: 'I have prepared the black bean tacos with component headings.',
+		commands: [
+			{
+				type: 'recipe.upsert',
+				recipe: {
+					id: 'bean-tacos',
+					title: 'Spiced Black Bean Tacos',
+					description: 'Crisp tacos with seasoned beans and crema.',
+					image: '',
+					time: 20,
+					servings: 2,
+					difficulty: 'Easy',
+					cuisine: 'Mexican',
+					tags: ['Dinner'],
+					ingredients: [
+						{
+							name: 'black beans',
+							quantity: 1,
+							unit: 'can',
+							note: '15-ounce, drained and rinsed',
+							section: 'Filling'
+						}
+					],
+					steps: ['Warm spiced beans.', 'Assemble tacos.'],
+					stepSections: ['Cook filling', 'Assemble'],
+					nutrition: {
+						calories: 340,
+						fat: 8,
+						saturatedFat: 2,
+						sodium: 410,
+						carbs: 52,
+						fiber: 11,
+						sugar: 3,
+						protein: 14
+					},
+					provenance: 'ai-generated',
+					saved: true
+				}
+			},
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: 'meal-tacos',
+					date: '2026-11-28',
+					slot: 'Dinner',
+					recipeId: 'bean-tacos',
+					servings: 2
+				}
+			},
+			{
+				type: 'meal.complete',
+				id: 'meal-tacos',
+				deductPantry: true,
+				leftoverServings: 0
+			}
+		]
+	});
+
+	const applied = applyButlerCommands(current, response.commands, now).state;
+	const saved = applied.recipes.find((r) => r.id === 'bean-tacos')!;
+	assert.equal(saved.ingredients[0].note, '15-ounce, drained and rinsed');
+	assert.equal(saved.ingredients[0].section, 'Filling');
+	assert.deepEqual(saved.stepSections, ['Cook filling', 'Assemble']);
+	assert.equal(applied.pantry[0].quantity, 2);
+
+	// Explicit deduction contract: omitted deductPantry is rejected, false leaves pantry unchanged, and duplicate reductions fail
+	assert.equal(
+		ButlerCommandSchema.safeParse({ type: 'meal.complete', id: 'meal-tacos' }).success,
+		false
+	);
+	const optedOut = applyButlerCommands(
+		current,
+		[
+			response.commands[0],
+			response.commands[1],
+			{ type: 'meal.complete', id: 'meal-tacos', deductPantry: false, leftoverServings: 0 }
+		],
+		now
+	).state;
+	assert.equal(optedOut.pantry[0].quantity, 3);
+	assert.ok(optedOut.meals.find((m) => m.id === 'meal-tacos')?.completedAt);
+
+	assert.throws(
+		() =>
+			applyButlerCommands(
+				current,
+				[
+					response.commands[0],
+					response.commands[1],
+					{
+						type: 'pantry.upsert',
+						item: {
+							id: 'p-beans',
+							name: 'Black Beans',
+							quantity: 2,
+							unit: 'can',
+							category: 'Pantry'
+						}
+					},
+					{ type: 'meal.complete', id: 'meal-tacos', deductPantry: true, leftoverServings: 0 }
+				],
+				now
+			),
+		/already deducts recipe ingredients/
+	);
+
+	// Direct unscheduled recipe.complete (#84) also deducts clean names and enforces explicit deductPantry
+	assert.equal(
+		ButlerCommandSchema.safeParse({ type: 'recipe.complete', id: 'bean-tacos', servings: 2 })
+			.success,
+		false
+	);
+	const directCooked = applyButlerCommands(
+		current,
+		[
+			response.commands[0],
+			{ type: 'recipe.complete', id: 'bean-tacos', servings: 2, deductPantry: true }
+		],
+		now
+	).state;
+	assert.equal(directCooked.pantry[0].quantity, 2);
+
+	const directOptedOut = applyButlerCommands(
+		current,
+		[
+			response.commands[0],
+			{ type: 'recipe.complete', id: 'bean-tacos', servings: 2, deductPantry: false }
+		],
+		now
+	).state;
+	assert.equal(directOptedOut.pantry[0].quantity, 3);
+
+	assert.throws(
+		() =>
+			applyButlerCommands(
+				current,
+				[
+					response.commands[0],
+					{
+						type: 'pantry.upsert',
+						item: {
+							id: 'p-beans',
+							name: 'Black Beans',
+							quantity: 2,
+							unit: 'can',
+							category: 'Pantry'
+						}
+					},
+					{ type: 'recipe.complete', id: 'bean-tacos', servings: 2, deductPantry: true }
+				],
+				now
+			),
+		/already deducts recipe ingredients/
+	);
+});
+
 test('Butler recipe.upsert maps plain-text source to sourceName, preserves omitted attribution, and rejects unsafe URL schemes', async () => {
 	process.env.FLAVORITHM_DB_PATH = ':memory:';
 	const { validateAppState } = await import('#lib/server/db.ts');

@@ -38,7 +38,9 @@ export const nutritionSchema = z.object({
 export const recipeIngredientSchema = z.object({
 	name: z.string().trim().min(1).max(200),
 	quantity: z.number().min(0).max(1_000_000),
-	unit: z.string().max(40)
+	unit: z.string().max(40),
+	note: z.string().max(200).optional(),
+	section: z.string().max(100).optional()
 });
 
 export const recipeSchema = z
@@ -56,6 +58,7 @@ export const recipeSchema = z
 		tags: z.array(z.string().max(100)).max(100),
 		ingredients: z.array(recipeIngredientSchema).max(250),
 		steps: z.array(z.string().max(10_000)).max(200),
+		stepSections: z.array(z.string().max(100)).max(200).optional(),
 		nutrition: nutritionSchema,
 		source: publicUrlSchema.optional(),
 		sourceName: z.string().trim().min(1).max(200).optional(),
@@ -224,7 +227,9 @@ function isFastValidRecipe(recipe: unknown): boolean {
 			!isPlainObject(ing) ||
 			!isTrimmedString(ing.name, 1, 200) ||
 			!isBoundedNumber(ing.quantity, 0, 1_000_000) ||
-			!isBoundedString(ing.unit, 0, 40)
+			!isBoundedString(ing.unit, 0, 40) ||
+			(ing.note !== undefined && !isBoundedString(ing.note, 0, 200)) ||
+			(ing.section !== undefined && !isBoundedString(ing.section, 0, 100))
 		) {
 			return false;
 		}
@@ -232,6 +237,12 @@ function isFastValidRecipe(recipe: unknown): boolean {
 	if (!Array.isArray(recipe.steps) || recipe.steps.length > 200) return false;
 	for (let i = 0; i < recipe.steps.length; i += 1) {
 		if (!isBoundedString(recipe.steps[i], 0, 10_000)) return false;
+	}
+	if (recipe.stepSections !== undefined) {
+		if (!Array.isArray(recipe.stepSections) || recipe.stepSections.length > 200) return false;
+		for (let i = 0; i < recipe.stepSections.length; i += 1) {
+			if (!isBoundedString(recipe.stepSections[i], 0, 100)) return false;
+		}
 	}
 	const n = recipe.nutrition;
 	if (
@@ -464,6 +475,7 @@ const RECIPE_REQ = [
 const RECIPE_OPT = [
 	'prepTime',
 	'cookTime',
+	'stepSections',
 	'source',
 	'sourceName',
 	'provenance',
@@ -475,6 +487,7 @@ const RECIPE_OPT = [
 	'hidden'
 ] as const;
 const ING_REQ = ['name', 'quantity', 'unit'] as const;
+const ING_OPT = ['note', 'section'] as const;
 const NUTRITION_REQ = [
 	'calories',
 	'fat',
@@ -573,10 +586,12 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 				const ing = recipe.ingredients[j];
 				if (
 					!isPlainObject(ing) ||
-					!hasExactOptionalKeys(ing, ING_REQ, EMPTY_KEYS, cleanProto) ||
+					!hasExactOptionalKeys(ing, ING_REQ, ING_OPT, cleanProto) ||
 					!isAlreadyTrimmedString(ing.name, 1, 200) ||
 					!isBoundedNumber(ing.quantity, 0, 1_000_000) ||
-					!isBoundedString(ing.unit, 0, 40)
+					!isBoundedString(ing.unit, 0, 40) ||
+					(ing.note !== undefined && !isBoundedString(ing.note, 0, 200)) ||
+					(ing.section !== undefined && !isBoundedString(ing.section, 0, 100))
 				) {
 					return false;
 				}
@@ -584,6 +599,12 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			if (!Array.isArray(recipe.steps) || recipe.steps.length > 200) return false;
 			for (let j = 0; j < recipe.steps.length; j += 1) {
 				if (!isBoundedString(recipe.steps[j], 0, 10_000)) return false;
+			}
+			if (recipe.stepSections !== undefined) {
+				if (!Array.isArray(recipe.stepSections) || recipe.stepSections.length > 200) return false;
+				for (let j = 0; j < recipe.stepSections.length; j += 1) {
+					if (!isBoundedString(recipe.stepSections[j], 0, 100)) return false;
+				}
 			}
 			const n = recipe.nutrition;
 			if (
@@ -746,6 +767,7 @@ function cloneNormalizedState(state: AppState): AppState {
 			tags: recipe.tags.slice(),
 			ingredients: recipe.ingredients.map((ing) => ({ ...ing })),
 			steps: recipe.steps.slice(),
+			...(recipe.stepSections !== undefined ? { stepSections: recipe.stepSections.slice() } : {}),
 			nutrition: { ...recipe.nutrition },
 			...(recipe.importNotes !== undefined ? { importNotes: recipe.importNotes.slice() } : {})
 		})),

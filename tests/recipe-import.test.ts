@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState } from '../src/lib/data.ts';
+import { evaluateRecipeConflicts, rankPantryRecipes } from '../src/lib/discovery.ts';
 import { buildShoppingList, formatRecipeQuantity } from '../src/lib/domain.ts';
+import { sanitizeKitchenState } from '../src/lib/guest-storage.ts';
 import {
 	completeMeal,
+	completeRecipe,
+	normalizeName,
 	reconcileShoppingList,
+	recipeForEdit,
 	refreshRecipeShopping,
-	upsertMeal
+	upsertMeal,
+	upsertRecipe
 } from '../src/lib/kitchen-workflows.ts';
 import { formatRecipeShareText } from '../src/lib/recipe-collection.ts';
 import {
@@ -189,7 +195,7 @@ test('parseRecipeIngredientLine produces positive quantities, canonical units, a
 	const cases = [
 		{
 			line: '1½ cups all-purpose flour, sifted',
-			expected: { quantity: 1.5, unit: 'cup', name: 'all-purpose flour' },
+			expected: { quantity: 1.5, unit: 'cup', name: 'all-purpose flour', note: 'sifted' },
 			inferred: false
 		},
 		{
@@ -204,7 +210,7 @@ test('parseRecipeIngredientLine produces positive quantities, canonical units, a
 		},
 		{
 			line: '400g chopped tomatoes, drained',
-			expected: { quantity: 400, unit: 'g', name: 'chopped tomatoes' },
+			expected: { quantity: 400, unit: 'g', name: 'chopped tomatoes', note: 'drained' },
 			inferred: false
 		},
 		{
@@ -219,17 +225,27 @@ test('parseRecipeIngredientLine produces positive quantities, canonical units, a
 		},
 		{
 			line: '1 (15-ounce) can chickpeas, drained and rinsed',
-			expected: { quantity: 1, unit: 'can (15 oz)', name: 'chickpeas' },
+			expected: {
+				quantity: 1,
+				unit: 'can (15 oz)',
+				name: 'chickpeas',
+				note: 'drained and rinsed'
+			},
+			inferred: false
+		},
+		{
+			line: '1 15-ounce can black beans',
+			expected: { quantity: 1, unit: 'can (15 oz)', name: 'black beans' },
 			inferred: false
 		},
 		{
 			line: '1 (14 oz) firm tofu, cubed',
-			expected: { quantity: 14, unit: 'oz', name: 'firm tofu' },
+			expected: { quantity: 14, unit: 'oz', name: 'firm tofu', note: 'cubed' },
 			inferred: false
 		},
 		{
 			line: '3 large cloves garlic, finely minced',
-			expected: { quantity: 3, unit: 'clove', name: 'garlic' },
+			expected: { quantity: 3, unit: 'clove', name: 'garlic', note: 'finely minced' },
 			inferred: false
 		},
 		{
@@ -239,18 +255,48 @@ test('parseRecipeIngredientLine produces positive quantities, canonical units, a
 		},
 		{
 			line: '2-3 carrots, peeled',
-			expected: { quantity: 2, unit: 'each', name: 'carrots' },
+			expected: { quantity: 2, unit: 'each', name: 'carrots', note: 'peeled' },
 			inferred: true
 		},
 		{
 			line: 'Kosher salt, to taste',
-			expected: { quantity: 1, unit: 'pinch', name: 'Kosher salt' },
+			expected: { quantity: 1, unit: 'pinch', name: 'Kosher salt', note: 'to taste' },
 			inferred: true
 		},
 		{
 			line: 'Fresh basil leaves',
 			expected: { quantity: 1, unit: 'each', name: 'Fresh basil leaves' },
 			inferred: true
+		},
+		{
+			line: '1/2 cup buttermilk (or whole milk + 1 tsp lemon juice)',
+			expected: {
+				quantity: 0.5,
+				unit: 'cup',
+				name: 'buttermilk',
+				note: 'or whole milk + 1 tsp lemon juice'
+			},
+			inferred: false
+		},
+		{
+			line: '2 tbsp unsalted butter, softened, or coconut oil',
+			expected: {
+				quantity: 2,
+				unit: 'tbsp',
+				name: 'unsalted butter',
+				note: 'softened, or coconut oil'
+			},
+			inferred: false
+		},
+		{
+			line: '1 lb boneless, skinless chicken breasts, cut into bite-sized pieces',
+			expected: {
+				quantity: 1,
+				unit: 'lb',
+				name: 'boneless, skinless chicken breasts',
+				note: 'cut into bite-sized pieces'
+			},
+			inferred: false
 		}
 	];
 
@@ -414,12 +460,13 @@ test('importRecipeFromUrl extracts schema.org/Recipe deterministically without c
 		'Warm olive oil in a Dutch oven.',
 		'Simmer broth and orzo until tender.'
 	]);
+	assert.deepEqual(result.recipe.stepSections, ['Simmer', 'Simmer']);
 	assert.deepEqual(result.recipe.ingredients, [
-		{ name: 'olive oil', quantity: 2, unit: 'tbsp' },
-		{ name: 'dry orzo', quantity: 1.5, unit: 'cup' },
-		{ name: 'vegetable broth', quantity: 6, unit: 'cup' },
-		{ name: 'lemons', quantity: 2, unit: 'each' },
-		{ name: 'Sea salt', quantity: 1, unit: 'pinch' }
+		{ name: 'olive oil', quantity: 2, unit: 'tbsp', section: 'For the soup' },
+		{ name: 'dry orzo', quantity: 1.5, unit: 'cup', section: 'For the soup' },
+		{ name: 'vegetable broth', quantity: 6, unit: 'cup', section: 'For the soup' },
+		{ name: 'lemons', quantity: 2, unit: 'each', section: 'For the soup' },
+		{ name: 'Sea salt', quantity: 1, unit: 'pinch', note: 'to taste', section: 'For the soup' }
 	]);
 	assert.equal(result.assumptions.length, 2);
 	assert.match(result.assumptions[0], /lemons/);
@@ -539,10 +586,10 @@ test('importRecipeFromUrl resolves explicit slice counts, treats complete macros
 		false
 	);
 	assert.deepEqual(loafSlicesResult.recipe.ingredients, [
-		{ name: 'all-purpose flour', quantity: 2, unit: 'cup' },
-		{ name: 'poppy seeds', quantity: 1, unit: 'tbsp' },
-		{ name: 'powdered sugar', quantity: 1, unit: 'cup' },
-		{ name: 'lemon juice', quantity: 2, unit: 'tbsp' }
+		{ name: 'all-purpose flour', quantity: 2, unit: 'cup', section: 'Batter' },
+		{ name: 'poppy seeds', quantity: 1, unit: 'tbsp', section: 'Batter' },
+		{ name: 'powdered sugar', quantity: 1, unit: 'cup', section: 'Glaze' },
+		{ name: 'lemon juice', quantity: 2, unit: 'tbsp', section: 'Glaze' }
 	]);
 
 	for (const ambiguousCase of [
@@ -1927,6 +1974,461 @@ test('importRecipeFromUrl preserves exact skipped-nutrition notes across JSON-LD
 	assert.ok(microdataSkippedResult.assumptions.includes('Add sesame seeds on top'));
 });
 
+test('importing colon headings and HowToSection instructions sets sections without bogus Frosting rows and matches pantry stock', async () => {
+	const cinnamonRollsHtml = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Sunday Cinnamon Rolls',
+		description: 'Soft brioche rolls with brown-sugar cinnamon swirl and cream cheese frosting.',
+		recipeYield: '12 rolls',
+		totalTime: 'PT2H',
+		recipeIngredient: [
+			'For the dough:',
+			'3½ cups all-purpose flour, sifted',
+			'1/4 cup unsalted butter, softened',
+			'For the filling:',
+			'3/4 cup brown sugar, packed',
+			'2 tbsp ground cinnamon',
+			'Frosting:',
+			'4 oz cream cheese (at room temperature)',
+			'1 cup powdered sugar, sifted'
+		],
+		recipeInstructions: [
+			{
+				'@type': 'HowToSection',
+				name: 'Make the dough:',
+				itemListElement: [
+					{ '@type': 'HowToStep', text: 'Knead flour and butter into a smooth dough.' },
+					{ '@type': 'HowToStep', text: 'Let rise until doubled.' }
+				]
+			},
+			{
+				'@type': 'HowToSection',
+				name: 'Fill and bake',
+				itemListElement: [{ '@type': 'HowToStep', text: 'Roll out, spread filling, and bake.' }]
+			},
+			{
+				'@type': 'HowToSection',
+				name: 'Frosting',
+				itemListElement: [{ '@type': 'HowToStep', text: 'Beat cream cheese frosting and spread.' }]
+			}
+		]
+	});
+
+	const imported = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/sunday-cinnamon-rolls' },
+		async () =>
+			new Response(cinnamonRollsHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+
+	assert.equal(
+		imported.recipe.ingredients.some((item) => /frosting|dough|filling/i.test(item.name)),
+		false,
+		'colon section headings must not create bogus ingredient rows'
+	);
+	assert.deepEqual(imported.recipe.ingredients, [
+		{
+			name: 'all-purpose flour',
+			quantity: 3.5,
+			unit: 'cup',
+			note: 'sifted',
+			section: 'For the dough'
+		},
+		{
+			name: 'unsalted butter',
+			quantity: 0.25,
+			unit: 'cup',
+			note: 'softened',
+			section: 'For the dough'
+		},
+		{
+			name: 'brown sugar',
+			quantity: 0.75,
+			unit: 'cup',
+			note: 'packed',
+			section: 'For the filling'
+		},
+		{ name: 'ground cinnamon', quantity: 2, unit: 'tbsp', section: 'For the filling' },
+		{
+			name: 'cream cheese',
+			quantity: 4,
+			unit: 'oz',
+			note: 'at room temperature',
+			section: 'Frosting'
+		},
+		{
+			name: 'powdered sugar',
+			quantity: 1,
+			unit: 'cup',
+			note: 'sifted',
+			section: 'Frosting'
+		}
+	]);
+	assert.deepEqual(imported.recipe.stepSections, [
+		'Make the dough',
+		'Make the dough',
+		'Fill and bake',
+		'Frosting'
+	]);
+
+	// Pantry ranking, shopping generation, and meal deductions match clean names despite notes and sections
+	const beanChili = buildStructuredRecipeDraft(
+		{
+			title: 'Weeknight Black Bean Chili',
+			description: 'Hearty pantry chili.',
+			image: '',
+			yield: '4 servings',
+			time: 30,
+			ingredients: [
+				'For the base:',
+				'1 15-ounce can black beans, drained and rinsed',
+				'2 tbsp olive oil (or avocado oil)',
+				'For the finish:',
+				'1 lime, cut into wedges'
+			],
+			steps: ['Simmer beans with spices.', 'Serve with lime wedges.'],
+			stepSections: ['Simmer', 'Serve']
+		},
+		'https://recipes.example.com/black-bean-chili'
+	).recipe;
+
+	assert.deepEqual(beanChili.ingredients[0], {
+		name: 'black beans',
+		quantity: 1,
+		unit: 'can (15 oz)',
+		note: 'drained and rinsed',
+		section: 'For the base'
+	});
+
+	const kitchen = createNewUserState();
+	kitchen.recipes = [{ ...beanChili, saved: true }];
+	kitchen.pantry = [
+		{ id: 'p-beans', name: 'Black Beans', quantity: 2, unit: 'can (15 oz)', category: 'Pantry' },
+		{ id: 'p-oil', name: 'Olive Oil', quantity: 4, unit: 'tbsp', category: 'Pantry' }
+	];
+	kitchen.meals = [
+		{ id: 'm-chili', date: '2026-11-24', slot: 'Dinner', recipeId: beanChili.id, servings: 4 }
+	];
+
+	const ranked = rankPantryRecipes(kitchen.recipes, kitchen.pantry, kitchen.preferences);
+	assert.equal(ranked.length, 1);
+	assert.equal(ranked[0]?.id, beanChili.id);
+
+	const shopping = buildShoppingList(
+		kitchen.recipes,
+		kitchen.pantry,
+		kitchen.meals,
+		new Date('2026-11-24T12:00:00Z')
+	);
+	assert.deepEqual(
+		shopping.map((item) => ({ name: item.name, quantity: item.quantity, unit: item.unit })),
+		[{ name: 'lime', quantity: 1, unit: 'each' }]
+	);
+
+	// #160 culinary unit preservation: bulk gallon stock never upscales tbsp demand on noted/sectioned ingredients
+	const culinaryShortage = buildShoppingList(
+		kitchen.recipes,
+		[{ id: 'p-oil-gal', name: 'Olive Oil', quantity: 0.00390625, unit: 'gal', category: 'Pantry' }],
+		kitchen.meals,
+		new Date('2026-11-24T12:00:00Z')
+	);
+	assert.deepEqual(
+		culinaryShortage.map((item) => ({ name: item.name, quantity: item.quantity, unit: item.unit })),
+		[
+			{ name: 'black beans', quantity: 1, unit: 'can (15 oz)' },
+			{ name: 'lime', quantity: 1, unit: 'each' },
+			{ name: 'olive oil', quantity: 1, unit: 'tbsp' }
+		]
+	);
+
+	// Explicit deduction contract: deductPantry: false leaves pantry stock unchanged
+	const completedOptOut = completeMeal(
+		kitchen,
+		'm-chili',
+		{ deductPantry: false, leftoverServings: 0 },
+		new Date('2026-11-24T18:30:00Z')
+	);
+	assert.equal(completedOptOut.pantry.find((item) => item.id === 'p-beans')?.quantity, 2);
+	assert.equal(completedOptOut.pantry.find((item) => item.id === 'p-oil')?.quantity, 4);
+
+	const completed = completeMeal(
+		kitchen,
+		'm-chili',
+		{ deductPantry: true, leftoverServings: 0 },
+		new Date('2026-11-24T18:30:00Z')
+	);
+	assert.equal(completed.pantry.find((item) => item.id === 'p-beans')?.quantity, 1);
+	assert.equal(completed.pantry.find((item) => item.id === 'p-oil')?.quantity, 2);
+
+	// Linear-time scanning safety check on pathological inputs
+	const adversarial = `1 cup flour${', finely sifted'.repeat(400)} (${'or substitute '.repeat(200)})`;
+	const start = performance.now();
+	const parsedAdversarial = parseRecipeIngredientLine(adversarial);
+	const elapsedMs = performance.now() - start;
+	assert.ok(elapsedMs < 100, `expected linear-time parse (<100ms), took ${elapsedMs}ms`);
+	assert.equal(parsedAdversarial.ingredient.name, 'flour');
+	assert.ok((parsedAdversarial.ingredient.note?.length ?? 0) <= 200);
+
+	// #204 unified structured import lookup: HTML5 Microdata recipes extract colon headings, notes, and HowToSection stepSections without AI
+	const microdataSectionedHtml = `<!doctype html>
+<html>
+  <head><title>Microdata Black Bean Enchiladas</title></head>
+  <body>
+    <article itemscope itemtype="https://schema.org/Recipe">
+      <h1 itemprop="name">Microdata Black Bean Enchiladas</h1>
+      <meta itemprop="description" content="Layered enchiladas with homemade sauce.">
+      <meta itemprop="recipeYield" content="4 servings">
+      <time itemprop="totalTime" datetime="PT40M">40 mins</time>
+      <ul>
+        <li itemprop="recipeIngredient">For the filling:</li>
+        <li itemprop="recipeIngredient">1 (15-ounce) can black beans, drained and rinsed</li>
+        <li itemprop="recipeIngredient">For the sauce:</li>
+        <li itemprop="recipeIngredient">2 tbsp olive oil, or butter</li>
+      </ul>
+      <div itemprop="recipeInstructions" itemscope itemtype="https://schema.org/HowToSection">
+        <meta itemprop="name" content="Simmer sauce:">
+        <div itemprop="itemListElement" itemscope itemtype="https://schema.org/HowToStep">
+          <p itemprop="text">Warm oil with spices.</p>
+        </div>
+      </div>
+      <div itemprop="recipeInstructions" itemscope itemtype="https://schema.org/HowToSection">
+        <meta itemprop="name" content="Bake">
+        <div itemprop="itemListElement" itemscope itemtype="https://schema.org/HowToStep">
+          <p itemprop="text">Roll enchiladas and bake until bubbling.</p>
+        </div>
+      </div>
+    </article>
+  </body>
+</html>`;
+	const microdataImported = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/microdata-enchiladas' },
+		async () =>
+			new Response(microdataSectionedHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.deepEqual(microdataImported.recipe.ingredients, [
+		{
+			name: 'black beans',
+			quantity: 1,
+			unit: 'can (15 oz)',
+			note: 'drained and rinsed',
+			section: 'For the filling'
+		},
+		{
+			name: 'olive oil',
+			quantity: 2,
+			unit: 'tbsp',
+			note: 'or butter',
+			section: 'For the sauce'
+		}
+	]);
+	assert.deepEqual(microdataImported.recipe.stepSections, ['Simmer sauce', 'Bake']);
+});
+
+test('editing, saving, reloading from SQLite, and cooking a noted recipe preserves matching keys and pantry deductions', async () => {
+	const now = new Date('2026-12-04T18:30:00Z');
+	const owner = await backend.registerUser(
+		'Noted Cook Roundtrip',
+		'noted-cook-roundtrip@example.test',
+		'a strong noted cook roundtrip password'
+	);
+
+	const unnotedRecipe = {
+		id: 'chickpea-skillet-roundtrip',
+		title: 'Smoky Chickpea Skillet',
+		description: 'Pantry skillet with chickpeas, garlic, and olive oil.',
+		image: '',
+		time: 25,
+		servings: 4,
+		difficulty: 'Easy',
+		cuisine: 'Mediterranean',
+		tags: ['Dinner', 'Vegan'],
+		ingredients: [
+			{ name: 'chickpeas', quantity: 2, unit: 'can' },
+			{ name: 'olive oil', quantity: 2, unit: 'tbsp' },
+			{ name: 'garlic', quantity: 3, unit: 'clove' },
+			{ name: 'lemon', quantity: 1, unit: 'each' }
+		],
+		steps: ['Warm olive oil and garlic.', 'Simmer chickpeas and finish with lemon.'],
+		nutrition: {
+			calories: 320,
+			fat: 11,
+			saturatedFat: 1.5,
+			sodium: 410,
+			carbs: 42,
+			fiber: 10,
+			sugar: 4,
+			protein: 13
+		},
+		provenance: 'manual' as const,
+		saved: true
+	};
+
+	const baseKitchen = createNewUserState();
+	baseKitchen.preferences = {
+		...baseKitchen.preferences,
+		diet: 'vegan',
+		allergies: 'milk, peanuts'
+	};
+	baseKitchen.pantry = [
+		{ id: 'lot-chickpeas', name: 'Chickpeas', quantity: 3, unit: 'can', category: 'Canned goods' },
+		{ id: 'lot-oil', name: 'Olive Oil', quantity: 6, unit: 'tbsp', category: 'Pantry' },
+		{ id: 'lot-garlic', name: 'Garlic', quantity: 5, unit: 'clove', category: 'Produce' }
+	];
+	baseKitchen.recipes = [structuredClone(unnotedRecipe)];
+	baseKitchen.meals = [
+		{
+			id: 'meal-skillet',
+			date: '2026-12-04',
+			slot: 'Dinner',
+			recipeId: unnotedRecipe.id,
+			servings: 2
+		}
+	];
+
+	// Record un-noted baseline matching, conflict report, shopping list, and cook deductions
+	const baselineRanked = rankPantryRecipes(
+		baseKitchen.recipes,
+		baseKitchen.pantry,
+		baseKitchen.preferences,
+		undefined,
+		now
+	).map((r) => r.id);
+	const baselineConflicts = evaluateRecipeConflicts(unnotedRecipe, baseKitchen.preferences);
+	assert.equal(baselineConflicts.hasConflict, false);
+	const baselineShopping = buildShoppingList(
+		baseKitchen.recipes,
+		baseKitchen.pantry,
+		baseKitchen.meals,
+		now
+	);
+	const baselineDirectCook = completeRecipe(
+		structuredClone(baseKitchen),
+		unnotedRecipe.id,
+		{ servings: 2, deductPantry: true, createId: () => 'direct-cook-meal' },
+		now
+	);
+	const baselineMealCook = completeMeal(
+		structuredClone(baseKitchen),
+		'meal-skillet',
+		{ deductPantry: true, leftoverServings: 1 },
+		now
+	);
+
+	// 1. Persist initial un-noted state, open for edit, add prep notes & sections, validate, and save to SQLite
+	const initialEtag = backend.getStateEtag(owner.user);
+	const initialSave = backend.saveStateWithEtag(owner.user, baseKitchen, {
+		ifMatch: initialEtag,
+		ifNoneMatch: initialEtag ? null : '*'
+	});
+	const loadedBeforeEdit = backend.getState(owner.user)!;
+	const draftToEdit = recipeForEdit(loadedBeforeEdit, unnotedRecipe.id)!;
+	draftToEdit.ingredients[0].note = '  15-ounce, drained and rinsed  ';
+	draftToEdit.ingredients[0].section = '  For the skillet  ';
+	// Include dairy/allergen words inside prep/substitution notes while keeping canonical ingredient.name clean
+	draftToEdit.ingredients[1].note = '  extra-virgin, or butter / peanut oil  ';
+	draftToEdit.ingredients[1].section = '  For the skillet  ';
+	draftToEdit.ingredients[2].note = '  finely minced  ';
+	draftToEdit.ingredients[3].note = '  cut into wedges, for serving  ';
+	draftToEdit.ingredients[3].section = '  For serving  ';
+	draftToEdit.stepSections = ['  Aromatics  ', '  Simmer & serve  '];
+
+	const validatedDraft = validateRecipeDraft(draftToEdit, {
+		baseline: createDraftBaseline(loadedBeforeEdit.recipes[0])
+	});
+	assert.equal(validatedDraft.ok, true);
+	if (!validatedDraft.ok) return;
+	assert.equal(validatedDraft.recipe.nutritionStale, false);
+
+	const afterEditSave = upsertRecipe(loadedBeforeEdit, validatedDraft.recipe, now);
+	const saveResult = backend.saveStateWithEtag(owner.user, afterEditSave, {
+		ifMatch: initialSave.etag,
+		ifNoneMatch: null
+	});
+	assert.notEqual(saveResult.etag, initialSave.etag);
+
+	// 2. Reload from SQLite (and verify guest-storage sanitization parity)
+	const reloaded = backend.getState(owner.user)!;
+	const guestReloaded = sanitizeKitchenState(JSON.parse(JSON.stringify(reloaded)));
+	const savedRecipe = reloaded.recipes.find((r) => r.id === unnotedRecipe.id)!;
+	assert.deepEqual(guestReloaded.recipes[0], savedRecipe);
+	assert.deepEqual(savedRecipe.ingredients, [
+		{
+			name: 'chickpeas',
+			quantity: 2,
+			unit: 'can',
+			note: '15-ounce, drained and rinsed',
+			section: 'For the skillet'
+		},
+		{
+			name: 'olive oil',
+			quantity: 2,
+			unit: 'tbsp',
+			note: 'extra-virgin, or butter / peanut oil',
+			section: 'For the skillet'
+		},
+		{ name: 'garlic', quantity: 3, unit: 'clove', note: 'finely minced' },
+		{
+			name: 'lemon',
+			quantity: 1,
+			unit: 'each',
+			note: 'cut into wedges, for serving',
+			section: 'For serving'
+		}
+	]);
+	assert.deepEqual(savedRecipe.stepSections, ['Aromatics', 'Simmer & serve']);
+
+	// 3. Preparation notes stay out of matching keys across normalizeName, discovery, conflicts, and shopping
+	for (let i = 0; i < savedRecipe.ingredients.length; i++) {
+		assert.equal(
+			normalizeName(savedRecipe.ingredients[i].name),
+			normalizeName(unnotedRecipe.ingredients[i].name)
+		);
+	}
+	assert.deepEqual(
+		rankPantryRecipes(reloaded.recipes, reloaded.pantry, reloaded.preferences, undefined, now).map(
+			(r) => r.id
+		),
+		baselineRanked
+	);
+	assert.deepEqual(evaluateRecipeConflicts(savedRecipe, reloaded.preferences), baselineConflicts);
+	assert.deepEqual(
+		buildShoppingList(reloaded.recipes, reloaded.pantry, reloaded.meals, now),
+		baselineShopping
+	);
+
+	// 4. Direct cook (#84 completeRecipe) and scheduled cook (completeMeal) keep exact identical deductions
+	const directOptOut = completeRecipe(
+		structuredClone(reloaded),
+		savedRecipe.id,
+		{ servings: 2, deductPantry: false, createId: () => 'direct-optout' },
+		now
+	);
+	assert.deepEqual(directOptOut.pantry, reloaded.pantry);
+
+	const notedDirectCook = completeRecipe(
+		structuredClone(reloaded),
+		savedRecipe.id,
+		{ servings: 2, deductPantry: true, createId: () => 'direct-cook-meal' },
+		now
+	);
+	assert.deepEqual(notedDirectCook.pantry, baselineDirectCook.pantry);
+	assert.equal(notedDirectCook.pantry.find((p) => p.id === 'lot-chickpeas')?.quantity, 2);
+	assert.equal(notedDirectCook.pantry.find((p) => p.id === 'lot-oil')?.quantity, 5);
+	assert.equal(notedDirectCook.pantry.find((p) => p.id === 'lot-garlic')?.quantity, 3.5);
+
+	const notedMealCook = completeMeal(
+		structuredClone(reloaded),
+		'meal-skillet',
+		{ deductPantry: true, leftoverServings: 1 },
+		now
+	);
+	assert.deepEqual(notedMealCook.pantry, baselineMealCook.pantry);
+	assert.deepEqual(notedMealCook.meals, baselineMealCook.meals);
+});
+
 test('parseRecipeServings and importRecipeFromUrl rank multi-part yields, default batch/dimension/mass/volume yields to 4, and gate single-serving nutrition across JSON-LD and HTML5 microdata', async () => {
 	assert.deepEqual(parseRecipeServings('1 loaf, 10 slices'), { servings: 10, inferred: false });
 	assert.deepEqual(parseRecipeServings('1 loaf (10-12 slices)'), { servings: 10, inferred: false });
@@ -2164,7 +2666,7 @@ test('POST /api/recipe-import extracts PropertyValue, UN/CEFACT unitCode, and It
 		{ name: 'extra-virgin olive oil', quantity: 3, unit: 'tbsp' },
 		{ name: 'instant yeast', quantity: 2, unit: 'tsp' },
 		{ name: 'rosemary', quantity: 4, unit: 'sprig' },
-		{ name: 'flaky sea salt', quantity: 1, unit: 'pinch' }
+		{ name: 'flaky sea salt', quantity: 1, unit: 'pinch', note: 'to taste' }
 	]);
 
 	const ilRes = await recipeImportRoute.POST(
@@ -2279,7 +2781,7 @@ test('POST /api/recipe-import extracts PropertyValue, UN/CEFACT unitCode, and It
 	assert.deepEqual(mdPayload.recipe.ingredients, [
 		{ name: 'spelt flour', quantity: 250, unit: 'g' },
 		{ name: 'maple syrup', quantity: 2, unit: 'tbsp' },
-		{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)' },
+		{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)', note: 'drained' },
 		{ name: 'firm tofu', quantity: 1, unit: 'package (14 oz)' }
 	]);
 	assert.deepEqual(
@@ -2367,7 +2869,7 @@ test('parseRecipeIngredientLine and buildStructuredRecipeDraft handle frasl enti
 		},
 		{
 			line: '2-pound beef chuck roast, cut into chunks',
-			expected: { quantity: 2, unit: 'lb', name: 'beef chuck roast' },
+			expected: { quantity: 2, unit: 'lb', name: 'beef chuck roast', note: 'cut into chunks' },
 			inferred: false
 		},
 		{
@@ -2377,22 +2879,27 @@ test('parseRecipeIngredientLine and buildStructuredRecipeDraft handle frasl enti
 		},
 		{
 			line: '1 (15-ounce) can chickpeas, drained and rinsed',
-			expected: { quantity: 1, unit: 'can (15 oz)', name: 'chickpeas' },
+			expected: {
+				quantity: 1,
+				unit: 'can (15 oz)',
+				name: 'chickpeas',
+				note: 'drained and rinsed'
+			},
 			inferred: false
 		},
 		{
 			line: '2 cans (14.5 ounces, drained) diced tomatoes',
-			expected: { quantity: 2, unit: 'can (14.5 oz)', name: 'diced tomatoes' },
+			expected: { quantity: 2, unit: 'can (14.5 oz)', name: 'diced tomatoes', note: 'drained' },
 			inferred: false
 		},
 		{
 			line: '1 can (drained and rinsed) black beans',
-			expected: { quantity: 1, unit: 'can', name: 'black beans' },
+			expected: { quantity: 1, unit: 'can', name: 'black beans', note: 'drained and rinsed' },
 			inferred: false
 		},
 		{
 			line: '1 can (drained) of chickpeas',
-			expected: { quantity: 1, unit: 'can', name: 'chickpeas' },
+			expected: { quantity: 1, unit: 'can', name: 'chickpeas', note: 'drained' },
 			inferred: false
 		},
 		{
@@ -2407,7 +2914,7 @@ test('parseRecipeIngredientLine and buildStructuredRecipeDraft handle frasl enti
 		},
 		{
 			line: '225g/8oz unsalted butter, softened',
-			expected: { quantity: 225, unit: 'g', name: 'unsalted butter' },
+			expected: { quantity: 225, unit: 'g', name: 'unsalted butter', note: 'softened' },
 			inferred: false
 		},
 		{
@@ -2432,7 +2939,12 @@ test('parseRecipeIngredientLine and buildStructuredRecipeDraft handle frasl enti
 		},
 		{
 			line: '1 (14-ounce) package extra-firm tofu, pressed',
-			expected: { quantity: 1, unit: 'package (14 oz)', name: 'extra-firm tofu' },
+			expected: {
+				quantity: 1,
+				unit: 'package (14 oz)',
+				name: 'extra-firm tofu',
+				note: 'pressed'
+			},
 			inferred: false
 		},
 		{
@@ -2497,6 +3009,10 @@ test('parseRecipeIngredientLine and buildStructuredRecipeDraft handle frasl enti
 		recipe.ingredients.map((item) => item.name),
 		['crushed tomatoes', 'marinara', 'vegetable broth', 'firm tofu', 'fresh thyme']
 	);
+	assert.deepEqual(
+		recipe.ingredients.map((item) => item.section),
+		['Sauce', 'Sauce', 'Sauce', 'For the dressing', 'For the dressing']
+	);
 
 	// Gram stock covers ounce measurements, ml stock covers cups, and plural jars/sprigs cover singular counts.
 	const pantry = [
@@ -2529,8 +3045,8 @@ test('parseRecipeIngredientLine and buildStructuredRecipeDraft handle frasl enti
 		'https://recipes.example.com/sized-curry'
 	);
 	assert.deepEqual(sizedPackageRecipe.ingredients, [
-		{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)' },
-		{ name: 'firm tofu', quantity: 1, unit: 'package (14 oz)' }
+		{ name: 'chickpeas', quantity: 1, unit: 'can (15 oz)', note: 'drained and rinsed' },
+		{ name: 'firm tofu', quantity: 1, unit: 'package (14 oz)', note: 'cubed' }
 	]);
 	const wrongSizePantry = [
 		{ id: 'wrong-can', name: 'chickpeas', quantity: 3, unit: 'can (28 oz)', category: 'Canned' },
@@ -3458,7 +3974,7 @@ test('parseStructuredRecipeText extracts structured recipe text locally without 
 		{ name: 'baby potatoes', quantity: 1.5, unit: 'lb' },
 		{ name: 'Greek yogurt', quantity: 0.5, unit: 'cup' },
 		{ name: 'sea salt', quantity: 0.5, unit: 'tsp' },
-		{ name: 'garlic', quantity: 2, unit: 'clove' }
+		{ name: 'garlic', quantity: 2, unit: 'clove', note: 'minced' }
 	]);
 	assert.deepEqual(extracted.recipe.steps, [
 		'Boil potatoes until fork-tender.',
@@ -3603,6 +4119,45 @@ test('parseStructuredRecipeText extracts structured recipe text locally without 
 	assert.equal(roundTrippedOvernight.recipe.time, 490);
 	assert.equal(roundTrippedOvernight.recipe.servings, 2);
 	assert.equal(roundTrippedOvernight.recipe.difficulty, 'Easy');
+	const sectionedShareText = formatRecipeShareText({
+		id: 'shared-sectioned',
+		title: 'Sunday Cinnamon Rolls',
+		description: 'Soft brioche rolls with cream cheese glaze.',
+		image: '',
+		time: 90,
+		servings: 8,
+		cuisine: 'American',
+		difficulty: 'Medium',
+		tags: ['baking'],
+		ingredients: [
+			{ name: 'all-purpose flour', quantity: 3.5, unit: 'cup', note: 'sifted', section: 'Dough' },
+			{ name: 'cream cheese', quantity: 4, unit: 'oz', note: 'softened', section: 'Frosting' }
+		],
+		steps: ['Knead dough until smooth.', 'Bake rolls and spread frosting warm.'],
+		stepSections: ['Dough', 'Bake & Frost'],
+		nutrition: {
+			calories: 380,
+			fat: 11,
+			saturatedFat: 6,
+			sodium: 290,
+			carbs: 62,
+			fiber: 2,
+			sugar: 21,
+			protein: 7
+		},
+		saved: true
+	});
+	const roundTrippedSectioned = parseStructuredRecipeText(sectionedShareText);
+	assert.ok(roundTrippedSectioned);
+	assert.deepEqual(roundTrippedSectioned.recipe.ingredients, [
+		{ name: 'all-purpose flour', quantity: 3.5, unit: 'cup', note: 'sifted', section: 'Dough' },
+		{ name: 'cream cheese', quantity: 4, unit: 'oz', note: 'softened', section: 'Frosting' }
+	]);
+	assert.deepEqual(roundTrippedSectioned.recipe.steps, [
+		'Knead dough until smooth.',
+		'Bake rolls and spread frosting warm.'
+	]);
+	assert.deepEqual(roundTrippedSectioned.recipe.stepSections, ['Dough', 'Bake & Frost']);
 });
 
 test('parseStructuredRecipeText honors #177 colon headers, yield container rules, and #226 bracketed category markers in linear time', () => {
@@ -3645,8 +4200,13 @@ test('parseStructuredRecipeText honors #177 colon headers, yield container rules
 	assert.ok(loafParsed.assumptions.some((note) => /Servings were not listed/i.test(note)));
 	assert.deepEqual(loafParsed.recipe.ingredients, [
 		{ name: 'avocados', quantity: 2, unit: 'each' },
-		{ name: 'sharp cheddar', quantity: 0.5, unit: 'lb' },
-		{ name: 'chili flakes [spices [smoked]]', quantity: 1, unit: 'pinch' }
+		{ name: 'sharp cheddar', quantity: 0.5, unit: 'lb', section: 'For the filling' },
+		{
+			name: 'chili flakes [spices [smoked]]',
+			quantity: 1,
+			unit: 'pinch',
+			section: 'For the filling'
+		}
 	]);
 	assert.deepEqual(loafParsed.recipe.steps, [
 		'Mash avocados with chili flakes.',
