@@ -555,6 +555,18 @@ const voiceSettingsSsrMod = compileServerModule(
 	{ './FormField.svelte': formFieldMod }
 ).exports;
 
+const accountDialogsSsrMod = compileServerModule(
+	'src/lib/components/AccountDialogs.svelte',
+	readFileSync('src/lib/components/AccountDialogs.svelte', 'utf8'),
+	{ './FormField.svelte': formFieldMod }
+).exports;
+
+const householdDialogsSsrMod = compileServerModule(
+	'src/lib/components/HouseholdDialogs.svelte',
+	readFileSync('src/lib/components/HouseholdDialogs.svelte', 'utf8'),
+	{ './FormField.svelte': formFieldMod }
+).exports;
+
 const hostAIDefaultSsrMod = compileServerModule(
 	'src/lib/components/HostAIDefault.svelte',
 	readFileSync('src/lib/components/HostAIDefault.svelte', 'utf8'),
@@ -1492,6 +1504,8 @@ const syncStatusSsrMod = compileServerModule(
 const hookedPageSource = injectScriptHook(rawPageSource, pageHookCode);
 const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPageSource, {
 	...dialogPrimitivesMap,
+	'#lib/components/AccountDialogs.svelte': accountDialogsSsrMod,
+	'#lib/components/HouseholdDialogs.svelte': householdDialogsSsrMod,
 	'#lib/components/FormField.svelte': formFieldMod,
 	'#lib/components/ToggleButton.svelte': noopComponent,
 	'#lib/components/DisclosureButton.svelte': noopComponent,
@@ -2010,6 +2024,8 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/SearchPicker.svelte': { default: noopComponent },
@@ -3100,6 +3116,8 @@ function compileClientScriptModule(
 		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
@@ -3950,6 +3968,8 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
+		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
@@ -4268,6 +4288,113 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 				`${surfaceName} missing summary "${expected.summary}" for ${scenario.name}`
 			);
 		}
+	}
+});
+
+test('AccountDialogs and HouseholdDialogs render valid labels, descriptions, and alerts directly', () => {
+	const baseAccountProps = {
+		managedAuth: false,
+		onAuthenticate: () => {},
+		onDeleteAccount: () => {},
+		onRecover: () => {},
+		onOpenRecover: () => {},
+		onToggleAuthMode: () => {}
+	};
+	for (const [label, props] of [
+		[
+			'AccountDialogs(auth:login+resetToken)',
+			{
+				...baseAccountProps,
+				modal: 'auth',
+				authMode: 'login',
+				resetToken: 'tok-123',
+				authEmailError: 'Enter a valid email address.',
+				error: 'Invalid credentials.'
+			}
+		],
+		[
+			'AccountDialogs(recover:cli)',
+			{
+				...baseAccountProps,
+				modal: 'recover',
+				emailDelivery: false,
+				cliRecoverCopied: true,
+				cliRecoverEmailError: 'Enter a valid email address.'
+			}
+		],
+		[
+			'AccountDialogs(reset)',
+			{
+				...baseAccountProps,
+				modal: 'reset',
+				resetPasswordError: 'Use 10 to 128 characters.'
+			}
+		],
+		[
+			'AccountDialogs(delete)',
+			{
+				...baseAccountProps,
+				modal: 'delete',
+				deletePasswordError: 'Enter your password to confirm account deletion.'
+			}
+		]
+	] as const) {
+		const html = render(accountDialogsSsrMod.default, { props }).body;
+		assertValidRenderedAccessibility(html, label);
+	}
+
+	const baseHouseholdProps = {
+		user: { id: 'u-1', name: 'Alex', email: 'alex@example.com', householdId: 'h-1' },
+		members: [
+			{ id: 'u-1', name: 'Alex', email: 'alex@example.com', role: 'owner' },
+			{ id: 'u-2', name: 'Sam', email: 'sam@example.com', role: 'member' }
+		],
+		householdInvites: [{ inviteId: 'inv-1', expiresAt: Date.UTC(2026, 11, 25) }],
+		canManageHousehold: true,
+		inviteCode: 'INV-123',
+		onAskRemoveMember: () => {},
+		onRevokeInvite: () => {},
+		onCreateInvite: () => {},
+		onCopyInvite: () => {},
+		onJoin: () => {},
+		onConfirmJoin: () => {},
+		onOpenLeave: () => {},
+		onCancelSubdialog: () => {},
+		onCancelRemoveMember: () => {},
+		onConfirmRemoveMember: () => {},
+		onLeaveHousehold: () => {},
+		onExportKitchen: () => {}
+	};
+	for (const [label, props] of [
+		[
+			'HouseholdDialogs(household+unsyncedJoin)',
+			{
+				...baseHouseholdProps,
+				modal: 'household',
+				joinCodeError: 'Enter an invitation code.',
+				pendingUnsyncedExit: { kind: 'join' as const }
+			}
+		],
+		[
+			'HouseholdDialogs(confirmJoin+unsyncedJoin)',
+			{
+				...baseHouseholdProps,
+				modal: 'confirmJoin',
+				pendingUnsyncedExit: { kind: 'join' as const, confirmJoinReplace: true }
+			}
+		],
+		[
+			'HouseholdDialogs(leave+unsyncedLeave)',
+			{
+				...baseHouseholdProps,
+				modal: 'leave',
+				pendingUnsyncedExit: { kind: 'leave' as const }
+			}
+		]
+	] as const) {
+		const html = render(householdDialogsSsrMod.default, { props }).body;
+		assertValidRenderedAccessibility(html, label);
+		assert.match(html, /class="unsynced-exit-confirm"/);
 	}
 });
 
