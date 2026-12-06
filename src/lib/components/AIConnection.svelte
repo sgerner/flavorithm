@@ -5,6 +5,7 @@
 	import SearchPicker from './SearchPicker.svelte';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import { describeBy, validateThinkingBudget } from '#lib/form-validation.ts';
+	import { identityHeaders, isIdentityMismatch, type TabIdentity } from '#lib/identity-headers.ts';
 	import { revealMotion } from '#lib/motion.ts';
 	import type { Preferences } from '#lib/types.ts';
 	import {
@@ -23,6 +24,7 @@
 		accountModels,
 		chatGPT,
 		activeAccount,
+		userId,
 		signedIn,
 		managedAuth,
 		busy,
@@ -39,10 +41,12 @@
 		onrefresh,
 		onsignin,
 		onoverride,
+		identity = null,
 		onedit,
 		submitted = false,
 		requireComplete = true,
 		pendingContinuation = false,
+		onidentitymismatch,
 		budgetInvalid = $bindable(false)
 	}: {
 		preferences: Preferences;
@@ -59,6 +63,7 @@
 			accounts: Account[];
 		};
 		activeAccount?: Account;
+		userId?: string;
 		signedIn: boolean;
 		managedAuth: boolean;
 		busy: boolean;
@@ -69,12 +74,14 @@
 		oncancel: () => void;
 		oncopycode: () => void;
 		onselect: (id: string) => void;
-		onaccount: () => void;
+		onaccount: (id: string) => void;
 		onconnect: (id?: string, reconsent?: boolean) => void;
 		ondisconnect: () => void;
 		onrefresh: () => void;
 		onsignin: () => void;
 		onoverride?: (enabled: boolean) => void;
+		identity?: TabIdentity | null;
+		onidentitymismatch?: () => void;
 		onedit?: () => void;
 		submitted?: boolean;
 		requireComplete?: boolean;
@@ -84,31 +91,52 @@
 	let hostError = $state('');
 	let hostBusy = $state(false);
 	let sawCatalogLoading = $state(false);
+	let lastHostUserId = $state<string | undefined>(undefined);
+	let personalAccounts = $derived(chatGPT.accounts.filter((a) => a.id !== HOST_CONNECTION_ID));
+	let selectedHostAccount = $derived(
+		signedIn && activeAccount && activeAccount.id !== HOST_CONNECTION_ID
+			? personalAccounts.find((a) => a.id === activeAccount.id && a.connected)
+			: undefined
+	);
 	$effect(() => {
 		if (loading) sawCatalogLoading = true;
 	});
+	$effect(() => {
+		if (userId !== lastHostUserId) {
+			lastHostUserId = userId;
+			hostError = '';
+			hostBusy = false;
+		}
+	});
 	async function setHost(enabled: boolean) {
-		if (hostBusy || busy) return;
+		if (hostBusy || busy || !signedIn || (userId !== undefined && !userId)) return;
+		const targetAccountId = enabled ? selectedHostAccount?.id : undefined;
+		if (enabled && (!targetAccountId || !preferences.model.trim())) return;
+		const owner = userId;
 		hostError = '';
 		hostBusy = true;
 		try {
 			const response = await fetch('/api/connections/chatgpt', {
 				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json', ...identityHeaders(identity) },
 				body: JSON.stringify({
 					action: 'host',
-					...(enabled ? { accountId: activeAccount?.id, model: preferences.model } : {})
+					...(enabled ? { accountId: targetAccountId, model: preferences.model } : {})
 				})
 			});
-			if (!response.ok) throw new Error((await response.json()).error);
+			if (!response.ok) {
+				const data = await response.json();
+				if (isIdentityMismatch(response.status, data?.code)) onidentitymismatch?.();
+				throw new Error(data.error);
+			}
 			onrefresh();
 		} catch (error) {
+			if (userId !== owner || !signedIn) return;
 			hostError = (error as Error).message;
 		} finally {
-			hostBusy = false;
+			if (userId === owner) hostBusy = false;
 		}
 	}
-	let personalAccounts = $derived(chatGPT.accounts.filter((a) => a.id !== HOST_CONNECTION_ID));
 	let usingHost = $derived(Boolean(chatGPT.host && !preferences.usePersonalAI));
 	let subscription = $derived(preferences.provider === 'chatgpt');
 	let resolved = $derived(resolveConnectionModel(preferences, providers, accountModels));
@@ -311,10 +339,7 @@
 			</p>
 			<button
 				class="secondary"
-				disabled={!subscription ||
-					!activeAccount?.connected ||
-					activeAccount.id === HOST_CONNECTION_ID ||
-					!preferences.model}
+				disabled={!subscription || !selectedHostAccount || !preferences.model.trim()}
 				use:busyAction={busy || hostBusy}
 				use:focusHandoff={{ within: '.device-login', target: 'button' }}
 				onclick={() => setHost(true)}>Use selected connection for this host</button
@@ -426,8 +451,8 @@
 					<FormField id="ai-chatgpt-account" label="ChatGPT account">
 						{#snippet children(field)}
 							<select
-								bind:value={preferences.chatgptAccountId}
-								onchange={onaccount}
+								value={activeAccount?.id ?? ''}
+								onchange={(event) => onaccount(event.currentTarget.value)}
 								disabled={busy}
 								{...field}
 							>

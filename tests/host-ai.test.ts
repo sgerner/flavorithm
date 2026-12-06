@@ -28,9 +28,34 @@ test('only the explicitly configured host admin can share an encrypted Codex gra
 		expiresAt: Date.now() + 3600000,
 		earliestRefreshAt: 0
 	});
+	const third = await db.registerUser('Third', 'host-third@example.com', 'correct horse battery');
+	const otherGrant = storage.saveChatGPTAccount({
+		userId: third.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'other-subject',
+		email: 'other-private@example.com',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'other-secret',
+			refreshToken: 'other-refresh',
+			idToken: 'other-identity',
+			codexAccountId: 'other-account'
+		},
+		expiresAt: Date.now() + 3600000,
+		earliestRefreshAt: 0
+	});
 	assert.throws(() => host.configureHostAI(other.user.id, grant.id, 'model'), /administrator/);
 	assert.throws(() => host.configureHostAI(admin.user.id, grant.id), /model/);
-	host.configureHostAI(admin.user.id, grant.id, 'model');
+	assert.throws(
+		() => host.configureHostAI(admin.user.id, otherGrant.id, 'model'),
+		/Connect a Codex device-code account first/
+	);
+	assert.throws(
+		() => host.configureHostAI(admin.user.id, host.HOST_CONNECTION_ID, 'model'),
+		/Connect a Codex device-code account first/
+	);
+	host.configureHostAI(admin.user.id, `  ${grant.id}  `, 'model');
 	assert.deepEqual(host.getHostAI(), {
 		userId: admin.user.id,
 		accountId: grant.id,
@@ -750,18 +775,18 @@ test('personal preferences survive Host AI cycles, never persist host-chatgpt, a
 	delete process.env.FLAVORITHM_HOST_AI_SHARED;
 });
 
-test('client workflow reconciliation and kitchen state sanitization preserve personal AI preferences and usePersonalAI override', async () => {
+test('client workflow account derivation and kitchen state sanitization preserve personal AI preferences and usePersonalAI override', async () => {
 	const { createNewUserState, defaultPreferences } = await import('../src/lib/data.ts');
 	const {
 		consumeHostAIDefaultNotice,
 		entitledChatGPTAccountId,
 		hasSavedPersonalAIConfig,
-		reconcileChatGPTPreferences,
+		resolveChatGPTAccount,
 		shouldNotifyHostAIDefault
 	} = await import('../src/lib/client-workflows.ts');
 	const { sanitizeKitchenState } = await import('../src/lib/guest-storage.ts');
 
-	// 1. reconcileChatGPTPreferences leaves personal provider, model, account, and reasoning intact when Host AI is active.
+	// 1. resolveChatGPTAccount leaves personal provider, model, account, and reasoning intact when Host AI is active.
 	const personalPrefs = {
 		...defaultPreferences,
 		provider: 'anthropic',
@@ -772,17 +797,17 @@ test('client workflow reconciliation and kitchen state sanitization preserve per
 	const hostSummary = {
 		host: { model: 'gpt-5-codex' },
 		accounts: [
-			{ id: 'host-chatgpt', connected: true, planEnabled: true },
-			{ id: 'acct-personal', connected: true, planEnabled: true }
+			{ id: 'host-chatgpt', label: 'Host', connected: true, planEnabled: true },
+			{ id: 'acct-personal', label: 'Personal Plus', connected: true, planEnabled: true }
 		]
 	};
-	reconcileChatGPTPreferences(personalPrefs, hostSummary);
+	assert.equal(resolveChatGPTAccount(personalPrefs, hostSummary.accounts)?.id, 'acct-personal');
 	assert.equal(personalPrefs.provider, 'anthropic');
 	assert.equal(personalPrefs.model, 'claude-sonnet-4');
 	assert.equal(personalPrefs.chatgptAccountId, 'acct-personal');
 	assert.deepEqual(personalPrefs.reasoning, { enabled: true, budgetTokens: 4096 });
 
-	// 2. Legacy host-chatgpt cached in client preferences is cleared without touching reasoning.
+	// 2. resolveChatGPTAccount never returns host-chatgpt when only host-chatgpt is present, without mutating preferences.
 	const legacyPrefs = {
 		...defaultPreferences,
 		provider: 'chatgpt',
@@ -790,13 +815,13 @@ test('client workflow reconciliation and kitchen state sanitization preserve per
 		chatgptAccountId: 'host-chatgpt',
 		reasoning: { effort: 'high' }
 	};
-	reconcileChatGPTPreferences(legacyPrefs, {
-		host: { model: 'gpt-5-codex' },
-		accounts: [{ id: 'host-chatgpt', connected: true, planEnabled: true }]
-	});
-	assert.equal(legacyPrefs.chatgptAccountId, undefined);
-	assert.equal(legacyPrefs.model, '');
-	assert.deepEqual(legacyPrefs.reasoning, { effort: 'high' });
+	assert.equal(
+		resolveChatGPTAccount(legacyPrefs, [
+			{ id: 'host-chatgpt', connected: true, planEnabled: true }
+		]),
+		undefined
+	);
+	assert.equal(legacyPrefs.chatgptAccountId, 'host-chatgpt');
 
 	// 3. entitledChatGPTAccountId skips account catalog queries while Host AI is active by default, unlocks on usePersonalAI, and never returns host-chatgpt.
 	assert.equal(
@@ -810,6 +835,14 @@ test('client workflow reconciliation and kitchen state sanitization preserve per
 	assert.equal(
 		entitledChatGPTAccountId(
 			{ provider: 'chatgpt', chatgptAccountId: 'acct-personal', usePersonalAI: true },
+			hostSummary.accounts,
+			hostSummary.host
+		),
+		'acct-personal'
+	);
+	assert.equal(
+		entitledChatGPTAccountId(
+			{ provider: 'chatgpt', chatgptAccountId: undefined, usePersonalAI: true },
 			hostSummary.accounts,
 			hostSummary.host
 		),
@@ -1474,19 +1507,21 @@ test('unreadable host-chatgpt envelopes deactivate Host AI cleanly without HTTP 
 });
 
 test('GET /api/connections/chatgpt exposes hostShared only to hostAdmin and AIConnection.svelte renders plain-language sharing status without env-var syntax', async () => {
-	const { readFileSync } = await import('node:fs');
-	const { createRequire } = await import('node:module');
-	const { runInNewContext } = await import('node:vm');
-	const { compile } = await import('svelte/compiler');
 	const { render } = await import('svelte/server');
-	const svelteServer = createRequire(import.meta.url)('svelte/internal/server');
-	const svelte = await import('svelte');
-	const ts = (await import('typescript')).default;
-	const focusMod = await import('../src/lib/focus.ts');
 	const formValidationMod = await import('../src/lib/form-validation.ts');
+	const identityHeadersMod = await import('../src/lib/identity-headers.ts');
 	const aiConnectionsMod = await import('../src/lib/ai-connections.ts');
 	const { createInitialState } = await import('../src/lib/data.ts');
 	const connectionsRoute = await import('../src/routes/api/connections/chatgpt/+server.ts');
+	const {
+		compileSvelteServer,
+		defaultFocusStub,
+		defaultMotionStub,
+		iconProxy,
+		loadSvelteServerComponent,
+		noopComponent,
+		readRepoFile
+	} = await import('./helpers/svelte-vm-registry.ts');
 
 	const admin = await db.registerUser(
 		'Host Admin Copy',
@@ -1500,12 +1535,14 @@ test('GET /api/connections/chatgpt exposes hostShared only to hostAdmin and AICo
 	);
 	process.env.FLAVORITHM_HOST_ADMIN_USER_ID = admin.user.id;
 	const origin = 'https://flavorithm.example';
+	const endpointUrl = `${origin}/api/connections/chatgpt`;
 
 	try {
 		delete process.env.FLAVORITHM_HOST_AI_SHARED;
 		const adminUnsharedRes = await connectionsRoute.GET({
 			locals: { user: admin.user },
-			url: new URL(`${origin}/api/connections/chatgpt`),
+			request: new Request(endpointUrl),
+			url: new URL(endpointUrl),
 			getClientAddress: () => '127.0.0.1'
 		} as any);
 		const adminUnsharedJson = (await adminUnsharedRes.json()) as Record<string, unknown>;
@@ -1514,7 +1551,8 @@ test('GET /api/connections/chatgpt exposes hostShared only to hostAdmin and AICo
 
 		const memberUnsharedRes = await connectionsRoute.GET({
 			locals: { user: member.user },
-			url: new URL(`${origin}/api/connections/chatgpt`),
+			request: new Request(endpointUrl),
+			url: new URL(endpointUrl),
 			getClientAddress: () => '127.0.0.1'
 		} as any);
 		const memberUnsharedJson = (await memberUnsharedRes.json()) as Record<string, unknown>;
@@ -1524,7 +1562,8 @@ test('GET /api/connections/chatgpt exposes hostShared only to hostAdmin and AICo
 		process.env.FLAVORITHM_HOST_AI_SHARED = 'true';
 		const adminSharedRes = await connectionsRoute.GET({
 			locals: { user: admin.user },
-			url: new URL(`${origin}/api/connections/chatgpt`),
+			request: new Request(endpointUrl),
+			url: new URL(endpointUrl),
 			getClientAddress: () => '127.0.0.1'
 		} as any);
 		const adminSharedJson = (await adminSharedRes.json()) as Record<string, unknown>;
@@ -1533,58 +1572,33 @@ test('GET /api/connections/chatgpt exposes hostShared only to hostAdmin and AICo
 
 		const memberSharedRes = await connectionsRoute.GET({
 			locals: { user: member.user },
-			url: new URL(`${origin}/api/connections/chatgpt`),
+			request: new Request(endpointUrl),
+			url: new URL(endpointUrl),
 			getClientAddress: () => '127.0.0.1'
 		} as any);
 		const memberSharedJson = (await memberSharedRes.json()) as Record<string, unknown>;
 		assert.equal(memberSharedJson.hostAdmin, false);
 		assert.equal('hostShared' in memberSharedJson, false);
 
-		const aiSource = readFileSync('src/lib/components/AIConnection.svelte', 'utf8');
+		const aiSource = readRepoFile('src/lib/components/AIConnection.svelte');
 		assert.equal(aiSource.includes('FLAVORITHM_HOST_AI_SHARED'), false);
 
-		const noop = () => {};
-		const iconProxy = new Proxy(
-			{},
+		const AIConnectionServer = loadSvelteServerComponent(
+			compileSvelteServer(aiSource, 'src/lib/components/AIConnection.svelte'),
 			{
-				get: () => noop
-			}
-		);
-		const compiledJs = ts.transpileModule(
-			compile(aiSource, {
-				filename: 'src/lib/components/AIConnection.svelte',
-				generate: 'server'
-			}).js.code,
-			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-		).outputText;
-		const modMap: Record<string, unknown> = {
-			svelte,
-			'svelte/internal/server': svelteServer,
-			'svelte/internal/disclose-version': {},
-			'@lucide/svelte': iconProxy,
-			'./FormField.svelte': { __esModule: true, default: noop },
-			'./HostAIDefault.svelte': { __esModule: true, default: noop },
-			'./SearchPicker.svelte': { __esModule: true, default: noop },
-			'#lib/focus.ts': focusMod,
-			'#lib/form-validation.ts': formValidationMod,
-			'#lib/motion.ts': { revealMotion: () => ({}) },
-			'#lib/ai-connections.ts': aiConnectionsMod
-		};
-		const exportsObj: { default?: any } = {};
-		const sandbox: Record<string, unknown> = {
-			exports: exportsObj,
-			require: (id: string) => {
-				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected module ${id}`);
+				'@lucide/svelte': iconProxy,
+				'./FormField.svelte': noopComponent,
+				'./HostAIDefault.svelte': noopComponent,
+				'./SearchPicker.svelte': noopComponent,
+				'#lib/focus.ts': defaultFocusStub,
+				'#lib/form-validation.ts': formValidationMod,
+				'#lib/identity-headers.ts': identityHeadersMod,
+				'#lib/motion.ts': defaultMotionStub,
+				'#lib/ai-connections.ts': aiConnectionsMod
 			},
-			Number,
-			String,
-			Boolean,
-			Object,
-			Array
-		};
-		sandbox.globalThis = sandbox;
-		runInNewContext(compiledJs, sandbox);
+			{ Number, String, Boolean, Object, Array },
+			'AIConnection.svelte'
+		);
 
 		const baseProps = {
 			preferences: createInitialState().preferences,
@@ -1608,7 +1622,7 @@ test('GET /api/connections/chatgpt exposes hostShared only to hostAdmin and AICo
 			onsignin: () => {}
 		};
 
-		const unsharedHtml = render(exportsObj.default, {
+		const unsharedHtml = render(AIConnectionServer, {
 			props: {
 				...baseProps,
 				chatGPT: {
@@ -1626,7 +1640,7 @@ test('GET /api/connections/chatgpt exposes hostShared only to hostAdmin and AICo
 		assert.match(unsharedHtml, /admin account only/i);
 		assert.equal(unsharedHtml.includes('FLAVORITHM_HOST_AI_SHARED'), false);
 
-		const sharedHtml = render(exportsObj.default, {
+		const sharedHtml = render(AIConnectionServer, {
 			props: {
 				...baseProps,
 				chatGPT: {
