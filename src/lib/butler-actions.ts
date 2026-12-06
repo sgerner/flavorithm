@@ -608,7 +608,7 @@ export function buildButlerActions(
 		const recipeTouchesIngredient = (recipeId: string | undefined): boolean => {
 			if (!recipeId) return false;
 			const existingRecipe = kitchen.recipes.find((recipe) => recipe.id === recipeId);
-			const upsertedRecipe = findRecipe(recipeId, kitchen, commands);
+			const upsertedRecipe = findRecipeInKitchenBatch(recipeId, kitchen, commands);
 			const recipes = [existingRecipe, upsertedRecipe].filter(
 				(entry): entry is NonNullable<typeof entry> => Boolean(entry)
 			);
@@ -650,7 +650,7 @@ export function buildButlerActions(
 			if (mealPlanScope) {
 				commands.forEach((candidate, candidateIndex) => {
 					if (candidate.type !== 'meal.complete' || !candidate.deductPantry) return;
-					const existing = findMeal(candidate.id, kitchen, commands);
+					const existing = findMealInKitchenBatch(candidate.id, kitchen, commands);
 					if (!dateInMealPlanScope(existing?.date, mealPlanScope)) return;
 					if (recipeTouchesIngredient(existing?.recipeId)) {
 						addDependent(candidateIndex);
@@ -1190,11 +1190,15 @@ function findInBatchOrKitchen<T extends { id: string }>(
 	return items.find((item) => item.id === id);
 }
 
-function findRecipe(id: string | undefined, kitchen: AppState, batch: unknown[] = []) {
+function findRecipeInKitchenBatch(
+	id: string | undefined,
+	kitchen: AppState,
+	batch: unknown[] = []
+) {
 	return findInBatchOrKitchen(id, kitchen.recipes, batch, 'recipe.upsert', 'recipe');
 }
 
-function findMeal(id: string | undefined, kitchen: AppState, batch: unknown[] = []) {
+function findMealInKitchenBatch(id: string | undefined, kitchen: AppState, batch: unknown[] = []) {
 	return findInBatchOrKitchen(id, kitchen.meals, batch, 'meal.upsert', 'meal');
 }
 
@@ -1251,8 +1255,13 @@ export function previewButlerCommand(
 	const type = record?.type;
 	if (type === 'recipe.complete' || type === 'meal.complete') {
 		const targetId = typeof record?.id === 'string' ? record.id : undefined;
-		const meal = type === 'meal.complete' ? findMeal(targetId, kitchen, batch) : undefined;
-		const recipe = findRecipe(type === 'meal.complete' ? meal?.recipeId : targetId, kitchen, batch);
+		const meal =
+			type === 'meal.complete' ? findMealInKitchenBatch(targetId, kitchen, batch) : undefined;
+		const recipe = findRecipeInKitchenBatch(
+			type === 'meal.complete' ? meal?.recipeId : targetId,
+			kitchen,
+			batch
+		);
 		const servings =
 			type === 'meal.complete'
 				? meal?.servings
@@ -1307,8 +1316,8 @@ export function previewButlerCommand(
 	}
 	if (type === 'meal.reopen') {
 		const mealId = typeof record?.id === 'string' ? record.id : undefined;
-		const meal = findMeal(mealId, kitchen, batch);
-		const title = findRecipe(meal?.recipeId, kitchen, batch)?.title ?? 'Meal';
+		const meal = findMealInKitchenBatch(mealId, kitchen, batch);
+		const title = findRecipeInKitchenBatch(meal?.recipeId, kitchen, batch)?.title ?? 'Meal';
 		return [
 			title,
 			meal
@@ -1673,7 +1682,7 @@ function formatCommandDetail(
 				return `${description.label}: ${description.summary}`;
 		}
 	})();
-	return truncateInline(raw, MAX_COMMAND_DETAIL_LENGTH);
+	return truncateInline(raw ?? '', MAX_COMMAND_DETAIL_LENGTH);
 }
 
 function describe(
@@ -1764,8 +1773,8 @@ function describe(
 			};
 		}
 		case 'meal.reopen': {
-			const meal = findMeal(command.id, kitchen, batch);
-			const title = findRecipe(meal?.recipeId, kitchen, batch)?.title ?? 'Meal';
+			const meal = findMeal(command.id, lookup);
+			const title = (meal ? findRecipe(meal.recipeId, lookup)?.title : undefined) ?? 'Meal';
 			return {
 				label: 'Reopen meal',
 				title,

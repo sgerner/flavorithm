@@ -60,7 +60,15 @@ function isPublicHttpsButlerUrl(value: string): boolean {
 }
 
 const recipeImagePattern = /^(?:$|\/api\/recipe-covers\/[a-f0-9]{64}$|https:\/\/\S+$)/;
-const imageUrl = z.string().trim().max(4000).regex(recipeImagePattern, 'Use a public HTTPS image URL or an uploaded recipe cover.').refine((value) => !value || isPublicHttpsButlerUrl(value), 'Use a public HTTPS image URL or an uploaded recipe cover.');
+const imageUrl = z
+	.string()
+	.trim()
+	.max(4000)
+	.regex(recipeImagePattern, 'Use a public HTTPS image URL or an uploaded recipe cover.')
+	.refine(
+		(value) => !value || isPublicHttpsButlerUrl(value),
+		'Use a public HTTPS image URL or an uploaded recipe cover.'
+	);
 
 export function isAllowedButlerSource(value: string): boolean {
 	const trimmed = value.trim();
@@ -157,6 +165,7 @@ const recipe = z
 			(value.prepTime ?? 0) + (value.cookTime ?? 0) <= 100000 &&
 			value.time >= (value.prepTime ?? 0) + (value.cookTime ?? 0),
 		'Recipe total time must cover prep and cook time within 100,000 minutes.'
+	);
 const date = z
 	.string()
 	.regex(/^\d{4}-\d{2}-\d{2}$/)

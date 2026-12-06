@@ -4700,7 +4700,11 @@
 		const postEffectKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
 		const appliedSnapshot = snapshotButlerKitchen(postEffectKitchen);
 		if (hasKitchenUndoDelta(previousKitchen, commandAppliedState)) {
-			const undoKitchen = buildButlerUndoState(previousKitchen, commandAppliedState, postEffectKitchen);
+			const undoKitchen = buildButlerUndoState(
+				previousKitchen,
+				commandAppliedState,
+				postEffectKitchen
+			);
 			notify('Basil’s changes applied.', () => {
 				const beforeUndoKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
 				const reverted = mergeKitchenUndo(postEffectKitchen, undoKitchen, beforeUndoKitchen);

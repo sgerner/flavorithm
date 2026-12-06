@@ -2559,6 +2559,7 @@ test('RecipeEditor and RecipeImport validate note/section caps, wire aria-descri
 		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/import-session.ts': importSessionMod,
+		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
 			dialogMotion: () => ({}),

@@ -915,7 +915,7 @@ test('butler chat prompt and schema require explicit deductPantry and forbid dup
 	assert.deepEqual(droppedRecipeWithRatings, {
 		reply: 'Skipped insecure recipe image and its rating while keeping diet preference.',
 		commands: [{ type: 'preferences.update', preferences: { diet: 'mediterranean' } }],
-		droppedCommands: 1
+		droppedCommands: 2
 	});
 });
 

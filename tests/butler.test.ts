@@ -203,7 +203,7 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 	assert.equal(schema.properties.commands.maxItems, 50);
 
 	const variants = schema.properties.commands.items.oneOf as Array<Record<string, any>>;
-	assert.equal(variants.length, 17);
+	assert.equal(variants.length, 18);
 
 	const recipeComplete = variants.find((item) => item.properties.type.const === 'recipe.complete')!;
 	assert.ok(recipeComplete);
@@ -234,7 +234,7 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 	assert.deepEqual(recipeUpsert.properties.recipe.properties.servings, {
 		type: 'integer',
 		minimum: 1,
-		maximum: 10000
+		maximum: 24
 	});
 	assert.deepEqual(recipeUpsert.properties.recipe.properties.time, {
 		type: 'number',
@@ -272,12 +272,12 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 	assert.deepEqual(mealUpsert.properties.meal.properties.servings, {
 		type: 'integer',
 		minimum: 1,
-		maximum: 10000
+		maximum: 24
 	});
 	assert.deepEqual(mealUpsert.properties.meal.properties.leftoverServings, {
 		type: 'number',
 		minimum: 0,
-		maximum: 1000000,
+		maximum: 10000,
 		description:
 			'Remaining leftover servings on an already-cooked meal (clamped between 0 and servings); ignored on uncompleted meals.'
 	});

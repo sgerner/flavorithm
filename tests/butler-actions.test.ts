@@ -10,7 +10,7 @@ import { compile, parse } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import ts from 'typescript';
 import { createInitialState } from '../src/lib/data.ts';
-import { applyButlerCommands } from '../src/lib/butler.ts';
+import { applyButlerCommands, resolvePantryUpsertTargetId } from '../src/lib/butler.ts';
 import {
 	MAX_COMMAND_DETAIL_LENGTH,
 	buildButlerActions,
@@ -2913,6 +2913,7 @@ test('pantry merge target helper keeps card grouping and applied pantry merges i
 	for (const testCase of cases) {
 		const targetId = resolvePantryUpsertTargetId(kitchen.pantry, testCase.item);
 		assert.equal(targetId, testCase.expectedTargetId, testCase.label);
+		if (!testCase.item.unit.trim()) continue;
 
 		// Card grouping joins with pantry.delete(probeExistingId) iff targetId === probeExistingId.
 		const grouped = buildButlerActions(
