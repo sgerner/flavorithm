@@ -30,8 +30,14 @@ import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import {
 	calendarDayScrollLeft,
+	defaultPlannerRangePreset,
 	defaultPlannerShoppingRange,
+	isPastPlannerWeek,
+	maxPlannerShoppingEndDate,
+	plannerShoppingRangeInvalidFields,
+	plannerWeekShopLabel,
 	resolvePlannerShoppingPreset,
+	syncPlannerShoppingRange,
 	weekOffsetFromStarts,
 	type PlannerRangePreset
 } from '../src/lib/planner.ts';
@@ -443,12 +449,23 @@ function injectPlannerHook(svelteSource: string): string {
 		get shoppingRangeOpen() { return shoppingRangeOpen; },
 		set shoppingRangeOpen(value: boolean) { shoppingRangeOpen = value; },
 		get shoppingRangeStart() { return shoppingRangeStart; },
-		set shoppingRangeStart(value: string) { shoppingRangeStart = value; },
+		set shoppingRangeStart(value: string) {
+			shoppingRangeStart = value;
+			shoppingRangePreset = '';
+		},
 		get shoppingRangeEnd() { return shoppingRangeEnd; },
-		set shoppingRangeEnd(value: string) { shoppingRangeEnd = value; },
+		set shoppingRangeEnd(value: string) {
+			shoppingRangeEnd = value;
+			shoppingRangePreset = '';
+		},
+		get shoppingRangePreset() { return shoppingRangePreset; },
+		set shoppingRangePreset(value: PlannerRangePreset | '') { shoppingRangePreset = value; },
 		get shoppingRangeError() { return shoppingRangeError; },
 		setShoppingRangeToggleEl: (el: HTMLButtonElement | undefined) => {
 			shoppingRangeToggleEl = el;
+		},
+		setShoppingRangeFormEl: (el: HTMLFormElement | undefined) => {
+			shoppingRangeFormEl = el;
 		},
 		toggleShoppingRangePicker,
 		closeShoppingRangePicker,
@@ -578,8 +595,8 @@ type PlannerHarnessApi = {
 	showMoreHistory: () => void;
 	editPlannedMeal: (meal: Meal) => void;
 	saveMealChanges: (event?: SubmitEvent) => Promise<void>;
-	stepWeek: (delta: number) => void;
-	showCurrentWeek: () => void;
+	stepWeek: (delta: number, now?: Date) => void;
+	showCurrentWeek: (nowOrEvent?: Date | Event) => void;
 	navigate: (id: string) => void;
 	clearHouseholdViewState: (preserveSelected?: boolean) => void;
 	recordCalendarScroll: () => void;
@@ -807,13 +824,15 @@ type PlannerHarnessApi = {
 	shoppingRangeOpen: boolean;
 	shoppingRangeStart: string;
 	shoppingRangeEnd: string;
+	shoppingRangePreset: PlannerRangePreset | '';
 	readonly shoppingRangeError: string;
 	setShoppingRangeToggleEl: (el: HTMLButtonElement | undefined) => void;
+	setShoppingRangeFormEl: (el: HTMLFormElement | undefined) => void;
 	toggleShoppingRangePicker: (now?: Date) => void;
 	closeShoppingRangePicker: (restoreFocus?: boolean) => void;
 	applyShoppingRangePreset: (preset: PlannerRangePreset, now?: Date) => void;
 	shopPlannerDefault: (now?: Date) => void;
-	submitShoppingRange: (event?: SubmitEvent, now?: Date) => void;
+	submitShoppingRange: (event?: SubmitEvent, now?: Date) => void | Promise<void>;
 	shoppingSourceLabel: (sourceKey?: string) => string;
 	readonly cookingMealId: string;
 	readonly cookingServingsError: string;
@@ -7544,6 +7563,14 @@ test('defaultPlannerShoppingRange and resolvePlannerShoppingPreset compute upcom
 		endDate: '2026-11-01'
 	});
 
+	// Past week (Mon 2026-10-12 .. Sun 2026-10-18) viewed on Saturday 2026-10-24 clamps to todayKey
+	assert.deepEqual(defaultPlannerShoppingRange('2026-10-12', '2026-10-18', '2026-10-24'), {
+		startDate: '2026-10-24',
+		endDate: '2026-10-24'
+	});
+	assert.equal(isPastPlannerWeek('2026-10-18', '2026-10-24'), true);
+	assert.equal(isPastPlannerWeek('2026-10-25', '2026-10-24'), false);
+
 	assert.deepEqual(
 		resolvePlannerShoppingPreset('upcoming', '2026-10-26', '2026-11-01', '2026-10-24'),
 		{ startDate: '2026-10-24', endDate: '2026-10-25' }
@@ -7553,8 +7580,70 @@ test('defaultPlannerShoppingRange and resolvePlannerShoppingPreset compute upcom
 		{ startDate: '2026-10-24', endDate: '2026-10-30' }
 	);
 	assert.deepEqual(
+		resolvePlannerShoppingPreset('nextWeek', '2026-10-19', '2026-10-25', '2026-10-24'),
+		{ startDate: '2026-10-26', endDate: '2026-11-01' }
+	);
+	assert.deepEqual(
 		resolvePlannerShoppingPreset('visibleWeek', '2026-10-26', '2026-11-01', '2026-10-24'),
 		{ startDate: '2026-10-26', endDate: '2026-11-01' }
+	);
+
+	assert.equal(defaultPlannerRangePreset('2026-10-19', '2026-10-25', '2026-10-24'), 'upcoming');
+	assert.equal(defaultPlannerRangePreset('2026-10-26', '2026-11-01', '2026-10-24'), 'nextWeek');
+	assert.equal(defaultPlannerRangePreset('2026-11-02', '2026-11-08', '2026-10-24'), 'visibleWeek');
+	assert.equal(defaultPlannerRangePreset('2026-10-12', '2026-10-18', '2026-10-24'), 'upcoming');
+
+	assert.equal(plannerWeekShopLabel('2026-10-19', '2026-10-25', '2026-10-24'), 'Shop this week');
+	assert.equal(plannerWeekShopLabel('2026-10-26', '2026-11-01', '2026-10-24'), 'Shop next week');
+	assert.equal(plannerWeekShopLabel('2026-11-02', '2026-11-08', '2026-10-24'), 'Shop visible week');
+	assert.equal(plannerWeekShopLabel('2026-10-12', '2026-10-18', '2026-10-24'), 'Shop visible week');
+
+	assert.equal(maxPlannerShoppingEndDate('2026-10-01'), '2026-10-31');
+	assert.equal(maxPlannerShoppingEndDate(''), undefined);
+	assert.equal(maxPlannerShoppingEndDate('2026-02-30'), undefined);
+
+	assert.deepEqual(plannerShoppingRangeInvalidFields('', '', false), {
+		startInvalid: false,
+		endInvalid: false
+	});
+	assert.deepEqual(plannerShoppingRangeInvalidFields('', '', true), {
+		startInvalid: true,
+		endInvalid: true
+	});
+	assert.deepEqual(plannerShoppingRangeInvalidFields('2026-10-01', '2026-11-01', true), {
+		startInvalid: false,
+		endInvalid: true
+	});
+	assert.deepEqual(plannerShoppingRangeInvalidFields('', '2026-10-25', true), {
+		startInvalid: true,
+		endInvalid: false
+	});
+	assert.deepEqual(plannerShoppingRangeInvalidFields('2026-10-24', '2026-10-29', false), {
+		startInvalid: false,
+		endInvalid: false
+	});
+
+	assert.deepEqual(
+		syncPlannerShoppingRange({
+			visibleWeekStart: '2026-10-26',
+			visibleWeekEnd: '2026-11-01',
+			todayKey: '2026-10-24',
+			preset: 'upcoming',
+			startDate: '2026-10-24',
+			endDate: '2026-10-25'
+		}),
+		{ startDate: '2026-10-26', endDate: '2026-11-01', preset: 'nextWeek' }
+	);
+	assert.deepEqual(
+		syncPlannerShoppingRange({
+			visibleWeekStart: '2026-11-02',
+			visibleWeekEnd: '2026-11-08',
+			todayKey: '2026-10-24',
+			preset: '',
+			startDate: '2026-10-20',
+			endDate: '2026-10-28'
+		}),
+		{ startDate: '2026-10-20', endDate: '2026-10-28', preset: '' }
 	);
 });
 
@@ -7736,9 +7825,12 @@ test('+page.svelte planner shopping omits past uncompleted meals on Saturday, bu
 	assert.match(plannerHtml, /id="planner-shopping-range"/);
 	assert.match(plannerHtml, /Upcoming this week/);
 	assert.match(plannerHtml, /Next 7 days/);
+	assert.match(plannerHtml, /Next week/);
 	assert.match(plannerHtml, /Visible week/);
 	assert.match(plannerHtml, /Start date/);
 	assert.match(plannerHtml, /End date/);
+	assert.match(plannerHtml, /max="2026-11-23"/);
+	assert.doesNotMatch(plannerHtml, /id="shopping-range-start"[^>]*\bmin=/);
 	assert.match(plannerHtml, /Build shopping list/);
 
 	const { html: shoppingHtml } = renderPlannerHtml((ssrApi) => {
@@ -7759,6 +7851,225 @@ test('+page.svelte planner shopping omits past uncompleted meals on Saturday, bu
 	});
 	assert.match(shoppingHtml, /baby spinach/);
 	assert.match(shoppingHtml, /Meal plan/);
+});
+
+test('planner date ranges sync across weeks, preserve custom edits, guard past weeks, open visibleWeek from skipped-meal toasts, focus invalid fields, and order Escape cleanly', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		api.page = 'planner';
+
+		const currentMonday = api.dateKey(api.week[0]);
+		const currentTuesday = api.dateKey(api.week[1]);
+		const currentSaturday = api.dateKey(api.week[5]);
+		const currentSunday = api.dateKey(api.week[6]);
+		const nextMonday = workflowsMod.addDaysToCalendarKey(currentMonday, 7);
+		const nextSunday = workflowsMod.addDaysToCalendarKey(nextMonday, 6);
+		const weekPlus2Monday = workflowsMod.addDaysToCalendarKey(currentMonday, 14);
+		const weekPlus2Sunday = workflowsMod.addDaysToCalendarKey(weekPlus2Monday, 6);
+		const saturdayNow = new Date(`${currentSaturday}T12:00:00`);
+
+		const stirFry = makeRecipe('r-skipped', 'Tuesday Stir Fry');
+		stirFry.ingredients = [{ name: 'ginger', quantity: 1, unit: 'tbsp' }];
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [stirFry],
+			meals: [
+				{
+					id: 'm-tue-only',
+					date: currentTuesday,
+					slot: 'Dinner',
+					recipeId: stirFry.id,
+					servings: 2
+				}
+			],
+			shopping: []
+		};
+
+		// 1. Sync preset and dates across stepWeek, showCurrentWeek, and toggleShoppingRangePicker
+		api.toggleShoppingRangePicker(saturdayNow);
+		assert.equal(api.shoppingRangeOpen, true);
+		assert.equal(api.shoppingRangePreset, 'upcoming');
+		assert.equal(api.shoppingRangeStart, currentSaturday);
+		assert.equal(api.shoppingRangeEnd, currentSunday);
+
+		api.stepWeek(1, saturdayNow);
+		assert.equal(api.shoppingRangePreset, 'nextWeek');
+		assert.equal(api.shoppingRangeStart, nextMonday);
+		assert.equal(api.shoppingRangeEnd, nextSunday);
+
+		api.stepWeek(1, saturdayNow);
+		assert.equal(api.shoppingRangePreset, 'visibleWeek');
+		assert.equal(api.shoppingRangeStart, weekPlus2Monday);
+		assert.equal(api.shoppingRangeEnd, weekPlus2Sunday);
+
+		api.showCurrentWeek(saturdayNow);
+		assert.equal(api.shoppingRangePreset, 'upcoming');
+		assert.equal(api.shoppingRangeStart, currentSaturday);
+		assert.equal(api.shoppingRangeEnd, currentSunday);
+
+		// Past week clamps picker dates to todayKey and blocks shopPlannerDefault
+		api.stepWeek(-1, saturdayNow);
+		assert.equal(api.shoppingRangePreset, 'upcoming');
+		assert.equal(api.shoppingRangeStart, currentSaturday);
+		assert.equal(api.shoppingRangeEnd, currentSaturday);
+		api.shopPlannerDefault(saturdayNow);
+		assert.equal(api.page, 'planner');
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.match(api.toast, /upcoming date range/i);
+
+		// Preserves manual custom edits (shoppingRangePreset === '') across week navigation and reopen
+		api.showCurrentWeek(saturdayNow);
+		const customStart = currentTuesday;
+		const customEnd = workflowsMod.addDaysToCalendarKey(nextMonday, 2);
+		api.shoppingRangeStart = customStart;
+		api.shoppingRangeEnd = customEnd;
+		assert.equal(api.shoppingRangePreset, '');
+		api.stepWeek(1, saturdayNow);
+		assert.equal(api.shoppingRangeStart, customStart);
+		assert.equal(api.shoppingRangeEnd, customEnd);
+		assert.equal(api.shoppingRangePreset, '');
+		api.closeShoppingRangePicker();
+		api.stepWeek(1, saturdayNow);
+		api.toggleShoppingRangePicker(saturdayNow);
+		assert.equal(api.shoppingRangeStart, customStart);
+		assert.equal(api.shoppingRangeEnd, customEnd);
+
+		// 2. Skipped-earlier-meals toast exposes 'Open Date range' action for visibleWeek
+		api.closeShoppingRangePicker();
+		api.showCurrentWeek(saturdayNow);
+		api.shopPlannerDefault(saturdayNow);
+		assert.equal(api.page, 'planner');
+		assert.match(api.toast, /Use Date range to include earlier days/);
+		assert.equal(api.toastActionLabel, 'Open Date range');
+		api.runToastAction();
+		assert.equal(api.shoppingRangeOpen, true);
+		assert.equal(api.shoppingRangePreset, 'visibleWeek');
+		assert.equal(api.shoppingRangeStart, currentMonday);
+		assert.equal(api.shoppingRangeEnd, currentSunday);
+
+		// 3. submitShoppingRange awaits tick() and focuses the invalid field via focusFirstInvalid
+		let focusedFieldId = '';
+		let focusedPreventScroll: boolean | undefined;
+		const mockEndInput = {
+			id: 'shopping-range-end',
+			focus: (opts?: FocusOptions) => {
+				focusedFieldId = 'shopping-range-end';
+				focusedPreventScroll = opts?.preventScroll;
+			},
+			closest: () => null
+		} as unknown as HTMLElement;
+		const mockStartInput = {
+			id: 'shopping-range-start',
+			focus: (opts?: FocusOptions) => {
+				focusedFieldId = 'shopping-range-start';
+				focusedPreventScroll = opts?.preventScroll;
+			},
+			closest: () => null
+		} as unknown as HTMLElement;
+		const mockFormEl = {
+			contains: (node: unknown) => node === mockStartInput || node === mockEndInput,
+			querySelector: () => {
+				const errs = plannerShoppingRangeInvalidFields(
+					api.shoppingRangeStart,
+					api.shoppingRangeEnd,
+					Boolean(api.shoppingRangeError)
+				);
+				if (errs.startInvalid) return mockStartInput;
+				if (errs.endInvalid) return mockEndInput;
+				return null;
+			}
+		} as unknown as HTMLFormElement;
+		api.setShoppingRangeFormEl(mockFormEl);
+
+		api.shoppingRangeStart = '2026-10-01';
+		api.shoppingRangeEnd = '2026-11-01';
+		await api.submitShoppingRange(undefined, saturdayNow);
+		assert.match(api.shoppingRangeError, /up to 31 days/);
+		assert.equal(focusedFieldId, 'shopping-range-end');
+		assert.equal(focusedPreventScroll, true);
+
+		focusedFieldId = '';
+		api.shoppingRangeStart = '';
+		api.shoppingRangeEnd = '2026-10-25';
+		await api.submitShoppingRange(undefined, saturdayNow);
+		assert.equal(focusedFieldId, 'shopping-range-start');
+
+		// 4. Escape priority: actionable toast dismisses first when focus is outside #planner-shopping-range,
+		// while focus inside #planner-shopping-range closes the sheet first with { preventScroll: true }.
+		let toggleFocusCalls = 0;
+		let togglePreventScroll: boolean | undefined;
+		api.setShoppingRangeToggleEl({
+			focus: (opts?: FocusOptions) => {
+				toggleFocusCalls++;
+				togglePreventScroll = opts?.preventScroll;
+			}
+		} as unknown as HTMLButtonElement);
+
+		api.applyShoppingRangePreset('upcoming', saturdayNow);
+		api.shoppingRangeOpen = true;
+		api.notify('Meal removed from plan.', () => {}, 'Undo');
+		assert.equal(api.toast, 'Meal removed from plan.');
+
+		// Focus outside #planner-shopping-range: Escape dismisses actionable Undo toast first
+		api.handleWindowKeydown({
+			key: 'Escape',
+			defaultPrevented: false,
+			target: {},
+			preventDefault: () => {}
+		} as unknown as KeyboardEvent);
+		assert.equal(api.toast, '');
+		assert.equal(api.shoppingRangeOpen, true);
+		assert.equal(toggleFocusCalls, 0);
+
+		// Focus inside #planner-shopping-range with active Undo toast: Escape closes picker first and preserves toast + scroll
+		api.notify('Meal removed from plan.', () => {}, 'Undo');
+		api.handleWindowKeydown({
+			key: 'Escape',
+			defaultPrevented: false,
+			target: mockEndInput,
+			preventDefault: () => {}
+		} as unknown as KeyboardEvent);
+		assert.equal(api.shoppingRangeOpen, false);
+		assert.equal(api.toast, 'Meal removed from plan.');
+		assert.equal(toggleFocusCalls, 1);
+		assert.equal(togglePreventScroll, true);
+	} finally {
+		harness.dispose();
+	}
+
+	// 5. SSR toolbar labels, disabled past-week button, and field-specific aria-invalid attributes
+	const { html: currentWeekHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.page = 'planner';
+	});
+	assert.match(currentWeekHtml, /Shop this week/);
+
+	const { html: nextWeekHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.page = 'planner';
+		ssrApi.stepWeek(1);
+	});
+	assert.match(nextWeekHtml, /Shop next week/);
+
+	const { html: futureWeekHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.page = 'planner';
+		ssrApi.stepWeek(2);
+	});
+	assert.match(futureWeekHtml, /Shop visible week/);
+
+	const { html: pastWeekHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.page = 'planner';
+		ssrApi.stepWeek(-1);
+	});
+	assert.match(pastWeekHtml, /<button[^>]*disabled[^>]*>[\s\S]*?Shop visible week<\/button>/);
+
+	const { html: endOnlyInvalidHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.page = 'planner';
+		ssrApi.shoppingRangeOpen = true;
+		ssrApi.shoppingRangeStart = '2026-10-01';
+		ssrApi.shoppingRangeEnd = '2026-11-01';
+	});
+	assert.doesNotMatch(endOnlyInvalidHtml, /id="shopping-range-start"[^>]*aria-invalid="true"/);
+	assert.match(endOnlyInvalidHtml, /id="shopping-range-end"[^>]*aria-invalid="true"/);
 });
 
 test('saveEditedRecipe refuses to downgrade to a 2-way merge when editingRecipeBase is null', () => {

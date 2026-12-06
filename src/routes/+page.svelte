@@ -78,13 +78,18 @@
 		defaultPlannerShoppingRange,
 		hasPlannerMealCapacity,
 		isPastPlannerDate,
+		isPastPlannerWeek,
 		KITCHEN_CHANGED_MESSAGE,
+		maxPlannerShoppingEndDate,
 		MEAL_PLAN_CHANGED_MESSAGE,
 		MEAL_STORAGE_LIMIT_MESSAGE,
 		mealMatchesSnapshot,
 		minPlannerMealDate,
+		plannerShoppingRangeInvalidFields,
+		plannerWeekShopLabel,
 		resolveCookMaxServings,
 		resolvePlannerShoppingPreset,
+		syncPlannerShoppingRange,
 		undoCookCompletion,
 		undoEditedMeal,
 		undoScheduledMeal,
@@ -1585,6 +1590,7 @@
 	let shoppingRangePreset = $state<PlannerRangePreset | ''>('');
 	let shoppingRangeError = $state('');
 	let shoppingRangeToggleEl = $state<HTMLButtonElement | undefined>();
+	let shoppingRangeFormEl = $state<HTMLFormElement | undefined>();
 	let previousPage = '';
 	let plannerVisited = false;
 	const plannerScrollByWeek = new Map<number, number>();
@@ -6247,10 +6253,25 @@
 		).length;
 		announce(formatPlannerWeekStatus(week[0], week[6], plannedCount, weekOffset === 0));
 	}
-	function stepWeek(delta: number) {
+	function syncShoppingRangeToVisibleWeek(now: Date = new Date()) {
+		const synced = syncPlannerShoppingRange({
+			visibleWeekStart,
+			visibleWeekEnd,
+			todayKey: dateKey(now),
+			preset: shoppingRangePreset,
+			startDate: shoppingRangeStart,
+			endDate: shoppingRangeEnd
+		});
+		shoppingRangeStart = synced.startDate;
+		shoppingRangeEnd = synced.endDate;
+		shoppingRangePreset = synced.preset;
+		shoppingRangeError = '';
+	}
+	function stepWeek(delta: number, now: Date = new Date()) {
 		weekOffset += delta;
+		syncShoppingRangeToVisibleWeek(now);
 		if (weekOffset === 0) {
-			void scrollCalendarToDate(dateKey(new Date()), true);
+			void scrollCalendarToDate(dateKey(now), true);
 		} else {
 			plannerScrollByWeek.delete(weekOffset);
 			calendarScrollToken++;
@@ -6258,9 +6279,11 @@
 		}
 		announcePlannerWeek();
 	}
-	function showCurrentWeek() {
+	function showCurrentWeek(nowOrEvent?: Date | Event) {
+		const now = nowOrEvent instanceof Date ? nowOrEvent : new Date();
 		weekOffset = 0;
-		void scrollCalendarToDate(dateKey(new Date()), true);
+		syncShoppingRangeToVisibleWeek(now);
+		void scrollCalendarToDate(dateKey(now), true);
 		announcePlannerWeek();
 	}
 	function readVisibleCalendarDate(): string | undefined {
@@ -6636,26 +6659,22 @@
 	function closeShoppingRangePicker(restoreFocus = false) {
 		shoppingRangeOpen = false;
 		shoppingRangeError = '';
-		if (restoreFocus) shoppingRangeToggleEl?.focus();
+		if (restoreFocus) shoppingRangeToggleEl?.focus({ preventScroll: true });
 	}
 	function toggleShoppingRangePicker(now: Date = new Date()) {
 		if (shoppingRangeOpen) {
 			closeShoppingRangePicker();
 			return;
 		}
-		if (!shoppingRangeStart || !shoppingRangeEnd) {
-			const todayKey = dateKey(now);
-			const initial = defaultPlannerShoppingRange(visibleWeekStart, visibleWeekEnd, todayKey);
-			shoppingRangeStart = initial.startDate;
-			shoppingRangeEnd = initial.endDate;
-			shoppingRangePreset =
-				todayKey >= visibleWeekStart && todayKey <= visibleWeekEnd ? 'upcoming' : 'visibleWeek';
-		}
-		shoppingRangeError = '';
+		syncShoppingRangeToVisibleWeek(now);
 		shoppingRangeOpen = true;
 	}
 	function shopPlannerDefault(now: Date = new Date()) {
 		const todayKey = dateKey(now);
+		if (isPastPlannerWeek(visibleWeekEnd, todayKey)) {
+			notify('Choose this week or an upcoming date range to build a shopping list.');
+			return;
+		}
 		const { startDate, endDate } = defaultPlannerShoppingRange(
 			visibleWeekStart,
 			visibleWeekEnd,
@@ -6674,11 +6693,19 @@
 				kitchen.meals.some(
 					(m) => !m.completedAt && m.date >= visibleWeekStart && m.date < startDate
 				);
-			notify(
-				hasSkippedEarlierMeals
-					? 'No upcoming meals planned for the rest of this week. Use Date range to include earlier days.'
-					: 'Plan a meal first to build your weekly shopping list.'
-			);
+			if (hasSkippedEarlierMeals) {
+				notify(
+					'No upcoming meals planned for the rest of this week. Use Date range to include earlier days.',
+					() => {
+						if (page !== 'planner') page = 'planner';
+						applyShoppingRangePreset('visibleWeek', now);
+						shoppingRangeOpen = true;
+					},
+					'Open Date range'
+				);
+			} else {
+				notify('Plan a meal first to build your weekly shopping list.');
+			}
 			return;
 		}
 		shoppingRangeOpen = false;
@@ -6690,11 +6717,13 @@
 			now
 		);
 	}
-	function submitShoppingRange(event?: SubmitEvent, now: Date = new Date()) {
+	async function submitShoppingRange(event?: SubmitEvent, now: Date = new Date()) {
 		event?.preventDefault();
 		const validated = validateShoppingDateRange(shoppingRangeStart, shoppingRangeEnd);
 		if (!validated.ok) {
 			shoppingRangeError = validated.error;
+			await tick();
+			focusFirstInvalid(shoppingRangeFormEl);
 			return;
 		}
 		shoppingRangeError = '';
@@ -7760,6 +7789,27 @@
 			})
 		);
 	}
+	function isInsideShoppingRange(node: unknown): boolean {
+		if (!node || typeof node !== 'object') return false;
+		if (
+			shoppingRangeFormEl &&
+			(node === shoppingRangeFormEl ||
+				(typeof shoppingRangeFormEl.contains === 'function' &&
+					shoppingRangeFormEl.contains(node as Node)))
+		) {
+			return true;
+		}
+		const candidate = node as { closest?: (selector: string) => unknown };
+		return (
+			typeof candidate.closest === 'function' &&
+			Boolean(candidate.closest('#planner-shopping-range'))
+		);
+	}
+	function isFocusInShoppingRange(eventTarget?: unknown): boolean {
+		if (isInsideShoppingRange(eventTarget)) return true;
+		const active = typeof document !== 'undefined' ? document.activeElement : null;
+		return isInsideShoppingRange(active);
+	}
 	function handleWindowFocusIn(e: FocusEvent) {
 		handleToastWindowFocusIn(e);
 	}
@@ -7829,6 +7879,12 @@
 		} else if (result.dismissed === 'pantryDraft') {
 			e.preventDefault?.();
 			void cancelPantryEdit();
+		} else if (
+			activeToast?.undo &&
+			!(page === 'planner' && shoppingRangeOpen && isFocusInShoppingRange(e.target))
+		) {
+			e.preventDefault?.();
+			dismissToast(false, true);
 		} else if (page === 'planner' && shoppingRangeOpen) {
 			e.preventDefault?.();
 			closeShoppingRangePicker(true);
@@ -9448,8 +9504,13 @@
 						>
 					</div>
 					<span class="calendar-shop-actions">
-						<button type="button" class="secondary" onclick={() => shopPlannerDefault()}
-							><ShoppingBasket size={17} /> Shop this week</button
+						<button
+							type="button"
+							class="secondary"
+							disabled={isPastPlannerWeek(visibleWeekEnd, todayKey)}
+							onclick={() => shopPlannerDefault()}
+							><ShoppingBasket size={17} />
+							{plannerWeekShopLabel(visibleWeekStart, visibleWeekEnd, todayKey)}</button
 						>
 						<button
 							type="button"
@@ -9464,15 +9525,22 @@
 					</span>
 				</div>
 				{#if shoppingRangeOpen}
+					{@const rangeFieldErrors = plannerShoppingRangeInvalidFields(
+						shoppingRangeStart,
+						shoppingRangeEnd,
+						Boolean(shoppingRangeError)
+					)}
 					{@const rangeInvalid = Boolean(
 						shoppingRangeError || (shoppingRangeCheck && !shoppingRangeCheck.ok)
 					)}
+					{@const shoppingRangeEndMax = maxPlannerShoppingEndDate(shoppingRangeStart)}
 					<form
 						id="planner-shopping-range"
 						class="shopping-range-panel"
 						aria-label="Custom shopping date range"
+						bind:this={shoppingRangeFormEl}
 						novalidate
-						onsubmit={(e) => submitShoppingRange(e)}
+						onsubmit={(e) => void submitShoppingRange(e)}
 						in:revealMotion={{ y: -6, duration: 180 }}
 					>
 						<div class="shopping-range-presets" role="group" aria-label="Quick date ranges">
@@ -9490,6 +9558,13 @@
 							>
 							<button
 								type="button"
+								aria-label={prefixSafeLabel('Next week', undefined, 'date range')}
+								class:active={isShoppingPresetActive('nextWeek', todayKey)}
+								aria-pressed={isShoppingPresetActive('nextWeek', todayKey)}
+								onclick={() => applyShoppingRangePreset('nextWeek')}>Next week</button
+							>
+							<button
+								type="button"
 								class:active={isShoppingPresetActive('visibleWeek', todayKey)}
 								aria-pressed={isShoppingPresetActive('visibleWeek', todayKey)}
 								onclick={() => applyShoppingRangePreset('visibleWeek')}>Visible week</button
@@ -9502,7 +9577,7 @@
 									id="shopping-range-start"
 									type="date"
 									bind:value={shoppingRangeStart}
-									aria-invalid={rangeInvalid ? 'true' : undefined}
+									aria-invalid={rangeFieldErrors.startInvalid ? 'true' : undefined}
 									aria-describedby="shopping-range-feedback"
 									oninput={() => {
 										shoppingRangePreset = '';
@@ -9516,8 +9591,9 @@
 									id="shopping-range-end"
 									type="date"
 									min={shoppingRangeStart || undefined}
+									max={shoppingRangeEndMax}
 									bind:value={shoppingRangeEnd}
-									aria-invalid={rangeInvalid ? 'true' : undefined}
+									aria-invalid={rangeFieldErrors.endInvalid ? 'true' : undefined}
 									aria-describedby="shopping-range-feedback"
 									oninput={() => {
 										shoppingRangePreset = '';
