@@ -269,17 +269,37 @@ const rawPantryDeductionSchema = z.object({
 	unit: z.string().max(40)
 });
 
-const rawMealSchema = z.object({
-	id: z.string().min(1).max(100),
-	date: z.string().max(50),
-	slot: z.string().max(100),
-	recipeId: z.string().max(100),
-	servings: z.number().int().min(1).max(10_000),
-	completedAt: z.string().max(50).optional(),
-	leftoverServings: z.number().min(0).max(10_000).optional(),
-	pantryDeductions: z.array(rawPantryDeductionSchema).max(250).optional(),
-	sample: z.boolean().optional()
-});
+export const MAX_MEAL_NOTE_LENGTH = 200;
+
+const rawMealSchema = z
+	.object({
+		id: z.string().min(1).max(100),
+		date: z.string().max(50),
+		slot: z.string().max(100),
+		recipeId: z.string().min(1).max(100).optional(),
+		servings: z.number().int().min(1).max(10_000).optional(),
+		note: z.string().trim().min(1).max(MAX_MEAL_NOTE_LENGTH).optional(),
+		completedAt: z.string().max(50).optional(),
+		leftoverServings: z.number().min(0).max(10_000).optional(),
+		pantryDeductions: z.array(rawPantryDeductionSchema).max(250).optional(),
+		sample: z.boolean().optional()
+	})
+	.superRefine((meal, ctx) => {
+		if (!meal.recipeId && !meal.note) {
+			ctx.addIssue({
+				code: 'custom',
+				path: ['note'],
+				message: 'Planned meal requires a recipe or note.'
+			});
+		}
+		if (meal.recipeId !== undefined && meal.servings === undefined) {
+			ctx.addIssue({
+				code: 'custom',
+				path: ['servings'],
+				message: 'Recipe meals require whole-number servings.'
+			});
+		}
+	});
 
 const rawShoppingItemSchema = z.object({
 	id: z.string().min(1).max(100),
@@ -377,8 +397,9 @@ export const appStateSchema = z
 				id: meal.id,
 				date: meal.date,
 				slot: meal.slot,
-				recipeId: meal.recipeId,
-				servings: normalizeZero(meal.servings),
+				...(meal.recipeId !== undefined ? { recipeId: meal.recipeId } : {}),
+				...(meal.servings !== undefined ? { servings: normalizeZero(meal.servings) } : {}),
+				...(meal.note !== undefined ? { note: meal.note } : {}),
 				...(completedAt !== undefined ? { completedAt } : {}),
 				...(meal.leftoverServings !== undefined
 					? { leftoverServings: normalizeZero(meal.leftoverServings) }
@@ -625,8 +646,16 @@ const NUTRITION_REQ = [
 	'sugar',
 	'protein'
 ] as const;
-const MEAL_REQ = ['id', 'date', 'slot', 'recipeId', 'servings'] as const;
-const MEAL_OPT = ['completedAt', 'leftoverServings', 'pantryDeductions', 'sample'] as const;
+const MEAL_REQ = ['id', 'date', 'slot'] as const;
+const MEAL_OPT = [
+	'recipeId',
+	'servings',
+	'note',
+	'completedAt',
+	'leftoverServings',
+	'pantryDeductions',
+	'sample'
+] as const;
 const DED_REQ = ['pantryId', 'name', 'quantity', 'unit'] as const;
 const SHOPPING_REQ = ['id', 'name', 'quantity', 'unit', 'checked'] as const;
 const SHOPPING_OPT = [
@@ -807,9 +836,12 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			!isBoundedString(meal.id, 1, 100) ||
 			!isBoundedString(meal.date, 0, 50) ||
 			!isBoundedString(meal.slot, 0, 100) ||
-			!isBoundedString(meal.recipeId, 0, 100) ||
-			!isCanonicalNumber(meal.servings, 1, 10_000) ||
-			!Number.isInteger(meal.servings) ||
+			(meal.recipeId === undefined && meal.note === undefined) ||
+			(meal.recipeId !== undefined && !isBoundedString(meal.recipeId, 1, 100)) ||
+			(meal.recipeId !== undefined && meal.servings === undefined) ||
+			(meal.servings !== undefined &&
+				(!isCanonicalNumber(meal.servings, 1, 10_000) || !Number.isInteger(meal.servings))) ||
+			(meal.note !== undefined && !isAlreadyTrimmedString(meal.note, 1, MAX_MEAL_NOTE_LENGTH)) ||
 			(meal.completedAt !== undefined && !isAlreadyTrimmedString(meal.completedAt, 1, 50)) ||
 			(meal.leftoverServings !== undefined &&
 				!isCanonicalNumber(meal.leftoverServings, 0, 10_000)) ||
@@ -1006,8 +1038,9 @@ function cloneNormalizedState(state: AppState): AppState {
 			id: meal.id,
 			date: meal.date,
 			slot: meal.slot,
-			recipeId: meal.recipeId,
-			servings: meal.servings,
+			...(meal.recipeId !== undefined ? { recipeId: meal.recipeId } : {}),
+			...(meal.servings !== undefined ? { servings: meal.servings } : {}),
+			...(meal.note !== undefined ? { note: meal.note } : {}),
 			...(meal.completedAt !== undefined ? { completedAt: meal.completedAt } : {}),
 			...(meal.leftoverServings !== undefined ? { leftoverServings: meal.leftoverServings } : {}),
 			...(meal.pantryDeductions !== undefined

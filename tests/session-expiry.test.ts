@@ -149,6 +149,7 @@ function injectPageHook(svelteSource: string): string {
 		set butlerOpen(value: boolean) { butlerOpen = value; },
 		set pantryInput(value: string) { pantryInput = value; },
 		set shoppingText(value: string) { shoppingText = value; },
+		set pickerQuery(value: string) { pickerQuery = value; },
 		set authMode(value: 'login' | 'register') { authMode = value; },
 		set name(value: string) { name = value; },
 		set email(value: string) { email = value; },
@@ -184,6 +185,9 @@ function injectPageHook(svelteSource: string): string {
 		openRecipeEditor,
 		openDuplicateRecipe,
 		shareRecipe,
+		shareMealPlan,
+		exportMealPlanCalendar,
+		addPickerNote,
 		openImport,
 		openPantryPhotoScan,
 		openButlerControl,
@@ -227,6 +231,7 @@ type SessionPageApi = {
 	butlerOpen: boolean;
 	pantryInput: string;
 	shoppingText: string;
+	pickerQuery: string;
 	authMode: 'login' | 'register';
 	name: string;
 	email: string;
@@ -260,6 +265,9 @@ type SessionPageApi = {
 	openRecipeEditor: (recipe: AppState['recipes'][number]) => void;
 	openDuplicateRecipe: (recipe: AppState['recipes'][number]) => void;
 	shareRecipe: (recipe: AppState['recipes'][number]) => Promise<void>;
+	shareMealPlan: () => Promise<void>;
+	exportMealPlanCalendar: () => void;
+	addPickerNote: (event?: SubmitEvent) => Promise<void>;
 	openImport: () => void;
 	openPantryPhotoScan: () => void;
 	openButlerControl: () => void;
@@ -955,6 +963,19 @@ function createPageInstance(
 			api.planRecipe(recipe);
 			svelteClient.flush();
 		},
+		async addPickerNote(note: string) {
+			api.pickerQuery = note;
+			await api.addPickerNote();
+			await settleAsyncWork();
+		},
+		async shareMealPlan() {
+			await api.shareMealPlan();
+			await settleAsyncWork();
+		},
+		exportMealPlanCalendar() {
+			api.exportMealPlanCalendar();
+			svelteClient.flush();
+		},
 		addShoppingQuickItem(input: string) {
 			api.shoppingText = input;
 			api.addShoppingQuickItem();
@@ -1355,6 +1376,25 @@ test('real +page.svelte local session expiry locks household view, pauses auto-s
 		await app.shareRecipe(app.kitchen.recipes[0]);
 		assert.equal(app.modal, 'auth');
 		assert.equal(app.toast, 'Sign in again to export your kitchen.');
+
+		app.modal = '';
+		await app.shareMealPlan();
+		assert.equal(app.downloads.length, 0);
+		assert.equal(app.modal, 'auth');
+		assert.equal(app.toast, guestMod.HOUSEHOLD_LOCKED_EXPORT_MESSAGE);
+
+		app.modal = '';
+		app.exportMealPlanCalendar();
+		assert.equal(app.downloads.length, 0);
+		assert.equal(app.modal, 'auth');
+		assert.equal(app.toast, guestMod.HOUSEHOLD_LOCKED_EXPORT_MESSAGE);
+
+		app.modal = '';
+		const mealsBeforePickerNote = app.kitchen.meals.length;
+		await app.addPickerNote('Thai takeout');
+		assert.equal(app.kitchen.meals.length, mealsBeforePickerNote);
+		assert.equal(app.modal, 'auth');
+		assert.equal(app.toast, guestMod.HOUSEHOLD_LOCKED_EDIT_MESSAGE);
 
 		app.modal = '';
 		app.openImport();
