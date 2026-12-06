@@ -269,6 +269,68 @@ function parseDetachedRecoveryRaw(
 	}
 }
 
+const MAX_VALID_DETACHED_CACHE = 32;
+const validDetachedRawCache = new Map<string, boolean>();
+
+function rememberValidDetachedRaw(cacheKey: string, valid: boolean): boolean {
+	if (validDetachedRawCache.size >= MAX_VALID_DETACHED_CACHE) {
+		const oldest = validDetachedRawCache.keys().next().value;
+		if (oldest !== undefined) validDetachedRawCache.delete(oldest);
+	}
+	validDetachedRawCache.set(cacheKey, valid);
+	return valid;
+}
+
+/** Read a single household's detached recovery entry for `user.id` + `user.householdId` in O(1). */
+export function readDetachedHouseholdRecoveryEntry(
+	storage: StorageLike,
+	user: Pick<User, 'id' | 'householdId'>
+): DetachedHouseholdRecovery | null {
+	let raw: string | null = null;
+	try {
+		raw = storage.getItem(detachedRecoveryKey(user));
+	} catch {
+		raw = null;
+	}
+	if (!raw) return null;
+	return parseDetachedRecoveryRaw(raw, user.id, user.householdId);
+}
+
+/** Fast check for whether `user.id` has any valid detached former-household recovery entry in storage. */
+export function hasDetachedHouseholdRecovery(
+	storage: StorageLike,
+	user: Pick<User, 'id'>
+): boolean {
+	const prefix = detachedRecoveryPrefix(user.id);
+	for (const storageKey of listDetachedRecoveryKeys(storage, user.id)) {
+		let raw: string | null = null;
+		try {
+			raw = storage.getItem(storageKey);
+		} catch {
+			raw = null;
+		}
+		if (!raw) continue;
+		const rawHousehold = storageKey.slice(prefix.length);
+		let expectedHouseholdId: string | undefined;
+		if (rawHousehold) {
+			try {
+				expectedHouseholdId = decodeURIComponent(rawHousehold);
+			} catch {
+				expectedHouseholdId = undefined;
+			}
+		}
+		const cacheKey = `${user.id}\u0000${expectedHouseholdId ?? ''}\u0000${raw}`;
+		const cachedValid = validDetachedRawCache.get(cacheKey);
+		if (cachedValid !== undefined) {
+			if (cachedValid) return true;
+			continue;
+		}
+		const valid = parseDetachedRecoveryRaw(raw, user.id, expectedHouseholdId) !== null;
+		if (rememberValidDetachedRaw(cacheKey, valid)) return true;
+	}
+	return false;
+}
+
 /** Read identity-scoped detached recovery entries retained from previous households for `user.id`. */
 export function readDetachedHouseholdRecovery(
 	storage: StorageLike,
@@ -294,6 +356,10 @@ export function readDetachedHouseholdRecovery(
 			}
 		}
 		const parsed = parseDetachedRecoveryRaw(raw, user.id, expectedHouseholdId);
+		rememberValidDetachedRaw(
+			`${user.id}\u0000${expectedHouseholdId ?? ''}\u0000${raw}`,
+			parsed !== null
+		);
 		if (parsed) entries.push(parsed);
 	}
 	return entries.sort(
@@ -541,7 +607,10 @@ export function detachOtherHouseholdsForUser(
 	options?: { now?: number }
 ): DetachedHouseholdRecovery[] {
 	if (typeof storage.length !== 'number' || typeof storage.key !== 'function') return [];
+	const len = storage.length;
+	if (len === 0) return [];
 	const encodedUser = encodeURIComponent(activeUser.id);
+	const encodedActiveHousehold = encodeURIComponent(activeUser.householdId);
 	const confirmedUserPrefix = `flavorithm-confirmed:v1:${encodedUser}:`;
 	const lineageUserPrefix = `flavorithm-sync-lineage:v1:${encodedUser}:`;
 	const journalUserPrefix = `flavorithm-pending-journal:v1:${encodedUser}:`;
@@ -549,15 +618,27 @@ export function detachOtherHouseholdsForUser(
 	const legacyPendingPrefix = `flavorithm-pending:${activeUser.id}:`;
 	const otherHouseholds = new Set<string>();
 	try {
-		for (let index = 0; index < storage.length; index += 1) {
+		for (let index = 0; index < len; index += 1) {
 			const storageKey = storage.key(index);
-			if (!storageKey) continue;
+			if (
+				!storageKey ||
+				!storageKey.startsWith('flavorithm-') ||
+				storageKey.startsWith('flavorithm-writer-lease:')
+			) {
+				continue;
+			}
 			if (storageKey.startsWith(confirmedUserPrefix) || storageKey.startsWith(lineageUserPrefix)) {
 				const prefixLen = storageKey.startsWith(confirmedUserPrefix)
 					? confirmedUserPrefix.length
 					: lineageUserPrefix.length;
 				const encodedHousehold = storageKey.slice(prefixLen);
-				if (!encodedHousehold || encodedHousehold.includes(':')) continue;
+				if (
+					!encodedHousehold ||
+					encodedHousehold === encodedActiveHousehold ||
+					encodedHousehold.includes(':')
+				) {
+					continue;
+				}
 				try {
 					const householdId = decodeURIComponent(encodedHousehold);
 					if (householdId && householdId !== activeUser.householdId) {
@@ -576,8 +657,10 @@ export function detachOtherHouseholdsForUser(
 				const rest = storageKey.slice(prefixLen);
 				const sep = rest.indexOf(':');
 				if (sep <= 0) continue;
+				const encodedHousehold = rest.slice(0, sep);
+				if (encodedHousehold === encodedActiveHousehold) continue;
 				try {
-					const householdId = decodeURIComponent(rest.slice(0, sep));
+					const householdId = decodeURIComponent(encodedHousehold);
 					if (householdId && householdId !== activeUser.householdId) {
 						otherHouseholds.add(householdId);
 					}
@@ -594,6 +677,7 @@ export function detachOtherHouseholdsForUser(
 	} catch {
 		return [];
 	}
+	if (otherHouseholds.size === 0) return [];
 	const detached: DetachedHouseholdRecovery[] = [];
 	for (const householdId of otherHouseholds) {
 		const entry = detachHouseholdStorage(storage, { id: activeUser.id, householdId }, options);
@@ -1208,6 +1292,9 @@ function hasCleanOwnKeyCount(obj: Record<string, unknown>, expected: number): bo
 
 function isStandardRecipeHeaderAndNutrition(rec: Record<string, unknown>): boolean {
 	let expectedKeys = 12;
+	if ('prepTime' in rec) expectedKeys += 1;
+	if ('cookTime' in rec) expectedKeys += 1;
+	if ('stepSections' in rec) expectedKeys += 1;
 	if ('source' in rec) expectedKeys += 1;
 	if ('sourceName' in rec) expectedKeys += 1;
 	if ('provenance' in rec) expectedKeys += 1;
@@ -1234,6 +1321,10 @@ function isStandardRecipeHeaderAndNutrition(rec: Record<string, unknown>): boole
 		) ||
 		typeof rec.time !== 'number' ||
 		!Number.isFinite(rec.time) ||
+		(rec.prepTime !== undefined &&
+			(typeof rec.prepTime !== 'number' || !Number.isFinite(rec.prepTime))) ||
+		(rec.cookTime !== undefined &&
+			(typeof rec.cookTime !== 'number' || !Number.isFinite(rec.cookTime))) ||
 		typeof rec.servings !== 'number' ||
 		!Number.isFinite(rec.servings) ||
 		(rec.rating !== undefined &&
@@ -1292,6 +1383,13 @@ function isStandardRecipeObject(r: unknown): r is Record<string, unknown> {
 	for (let i = 0; i < steps.length; i += 1) {
 		if (typeof steps[i] !== 'string') return false;
 	}
+	if (rec.stepSections !== undefined) {
+		const stepSections = rec.stepSections;
+		if (!Array.isArray(stepSections)) return false;
+		for (let i = 0; i < stepSections.length; i += 1) {
+			if (typeof stepSections[i] !== 'string') return false;
+		}
+	}
 	if (rec.importNotes !== undefined) {
 		const notes = rec.importNotes;
 		if (!Array.isArray(notes)) return false;
@@ -1309,10 +1407,15 @@ function isStandardRecipeObject(r: unknown): r is Record<string, unknown> {
 			typeof ing.unit !== 'string' ||
 			typeof ing.quantity !== 'number' ||
 			!Number.isFinite(ing.quantity) ||
-			!hasCleanOwnKeyCount(ing, 3)
+			(ing.note !== undefined && typeof ing.note !== 'string') ||
+			(ing.section !== undefined && typeof ing.section !== 'string')
 		) {
 			return false;
 		}
+		let expectedIngKeys = 3;
+		if ('note' in ing) expectedIngKeys += 1;
+		if ('section' in ing) expectedIngKeys += 1;
+		if (!hasCleanOwnKeyCount(ing, expectedIngKeys)) return false;
 	}
 	return true;
 }
@@ -1354,6 +1457,22 @@ function tryEqualStandardRecipe(ra: unknown, rb: unknown): -1 | 0 | 1 {
 	for (let i = 0; i < tb.length; i += 1) if (typeof tb[i] !== 'string') return -1;
 	for (let i = 0; i < sa.length; i += 1) if (typeof sa[i] !== 'string') return -1;
 	for (let i = 0; i < sb.length; i += 1) if (typeof sb[i] !== 'string') return -1;
+	let stepSectionsA: string[] | undefined;
+	let stepSectionsB: string[] | undefined;
+	if (a.stepSections !== undefined) {
+		if (!Array.isArray(a.stepSections)) return -1;
+		stepSectionsA = a.stepSections as string[];
+		for (let i = 0; i < stepSectionsA.length; i += 1) {
+			if (typeof stepSectionsA[i] !== 'string') return -1;
+		}
+	}
+	if (b.stepSections !== undefined) {
+		if (!Array.isArray(b.stepSections)) return -1;
+		stepSectionsB = b.stepSections as string[];
+		for (let i = 0; i < stepSectionsB.length; i += 1) {
+			if (typeof stepSectionsB[i] !== 'string') return -1;
+		}
+	}
 	let notesA: string[] | undefined;
 	let notesB: string[] | undefined;
 	if (a.importNotes !== undefined) {
@@ -1376,10 +1495,15 @@ function tryEqualStandardRecipe(ra: unknown, rb: unknown): -1 | 0 | 1 {
 			typeof x.unit !== 'string' ||
 			typeof x.quantity !== 'number' ||
 			!Number.isFinite(x.quantity) ||
-			!hasCleanOwnKeyCount(x, 3)
+			(x.note !== undefined && typeof x.note !== 'string') ||
+			(x.section !== undefined && typeof x.section !== 'string')
 		) {
 			return -1;
 		}
+		let expectedIngKeys = 3;
+		if ('note' in x) expectedIngKeys += 1;
+		if ('section' in x) expectedIngKeys += 1;
+		if (!hasCleanOwnKeyCount(x, expectedIngKeys)) return -1;
 	}
 	for (let i = 0; i < ib.length; i += 1) {
 		const y = ib[i] as Record<string, unknown> | null | undefined;
@@ -1391,15 +1515,22 @@ function tryEqualStandardRecipe(ra: unknown, rb: unknown): -1 | 0 | 1 {
 			typeof y.unit !== 'string' ||
 			typeof y.quantity !== 'number' ||
 			!Number.isFinite(y.quantity) ||
-			!hasCleanOwnKeyCount(y, 3)
+			(y.note !== undefined && typeof y.note !== 'string') ||
+			(y.section !== undefined && typeof y.section !== 'string')
 		) {
 			return -1;
 		}
+		let expectedIngKeys = 3;
+		if ('note' in y) expectedIngKeys += 1;
+		if ('section' in y) expectedIngKeys += 1;
+		if (!hasCleanOwnKeyCount(y, expectedIngKeys)) return -1;
 	}
 	if (
 		a.id !== b.id ||
 		a.title !== b.title ||
 		a.time !== b.time ||
+		a.prepTime !== b.prepTime ||
+		a.cookTime !== b.cookTime ||
 		a.servings !== b.servings ||
 		a.difficulty !== b.difficulty ||
 		a.cuisine !== b.cuisine ||
@@ -1436,10 +1567,35 @@ function tryEqualStandardRecipe(ra: unknown, rb: unknown): -1 | 0 | 1 {
 	for (let i = 0; i < ta.length; i += 1) if (ta[i] !== tb[i]) return 0;
 	for (let i = 0; i < sa.length; i += 1) if (sa[i] !== sb[i]) return 0;
 	for (let i = 0; i < ia.length; i += 1) {
-		const x = ia[i] as { name: string; quantity: number; unit: string };
-		const y = ib[i] as { name: string; quantity: number; unit: string };
-		if (x !== y && (x.name !== y.name || x.quantity !== y.quantity || x.unit !== y.unit)) {
+		const x = ia[i] as {
+			name: string;
+			quantity: number;
+			unit: string;
+			note?: string;
+			section?: string;
+		};
+		const y = ib[i] as {
+			name: string;
+			quantity: number;
+			unit: string;
+			note?: string;
+			section?: string;
+		};
+		if (
+			x !== y &&
+			(x.name !== y.name ||
+				x.quantity !== y.quantity ||
+				x.unit !== y.unit ||
+				x.note !== y.note ||
+				x.section !== y.section)
+		) {
 			return 0;
+		}
+	}
+	if (stepSectionsA !== stepSectionsB) {
+		if (!stepSectionsA || !stepSectionsB || stepSectionsA.length !== stepSectionsB.length) return 0;
+		for (let i = 0; i < stepSectionsA.length; i += 1) {
+			if (stepSectionsA[i] !== stepSectionsB[i]) return 0;
 		}
 	}
 	if (notesA !== notesB) {
@@ -1619,6 +1775,9 @@ export function jsonEqual(a: unknown, b: unknown): boolean {
 	return jsonEqualInner(a, b, isObjectPrototypeClean());
 }
 
+/** Compare JSON-compatible values structurally without sensitivity to object key order. */
+export const canonicalEqual = jsonEqual;
+
 const equal = jsonEqual;
 const object = (value: unknown): value is Record<string, unknown> =>
 	!!value && typeof value === 'object' && !Array.isArray(value);
@@ -1641,6 +1800,15 @@ function tryCloneStandardRecipe(r: unknown): Record<string, unknown> | null {
 	if (!Array.isArray(rawTags) || !Array.isArray(rawSteps) || !Array.isArray(rawIng)) return null;
 	for (let i = 0; i < rawTags.length; i += 1) if (typeof rawTags[i] !== 'string') return null;
 	for (let i = 0; i < rawSteps.length; i += 1) if (typeof rawSteps[i] !== 'string') return null;
+	let clonedStepSections: string[] | undefined;
+	if (rec.stepSections !== undefined) {
+		if (!Array.isArray(rec.stepSections)) return null;
+		const stepSections = rec.stepSections as string[];
+		for (let i = 0; i < stepSections.length; i += 1) {
+			if (typeof stepSections[i] !== 'string') return null;
+		}
+		clonedStepSections = stepSections.slice();
+	}
 	let clonedNotes: string[] | undefined;
 	if (rec.importNotes !== undefined) {
 		if (!Array.isArray(rec.importNotes)) return null;
@@ -1660,11 +1828,23 @@ function tryCloneStandardRecipe(r: unknown): Record<string, unknown> | null {
 			typeof ing.unit !== 'string' ||
 			typeof ing.quantity !== 'number' ||
 			!Number.isFinite(ing.quantity) ||
-			!hasCleanOwnKeyCount(ing, 3)
+			(ing.note !== undefined && typeof ing.note !== 'string') ||
+			(ing.section !== undefined && typeof ing.section !== 'string')
 		) {
 			return null;
 		}
-		ingredients[i] = { name: ing.name, quantity: ing.quantity, unit: ing.unit };
+		let expectedIngKeys = 3;
+		if ('note' in ing) expectedIngKeys += 1;
+		if ('section' in ing) expectedIngKeys += 1;
+		if (!hasCleanOwnKeyCount(ing, expectedIngKeys)) return null;
+		const clonedIng: Record<string, unknown> = {
+			name: ing.name,
+			quantity: ing.quantity,
+			unit: ing.unit
+		};
+		if ('note' in ing) clonedIng.note = ing.note;
+		if ('section' in ing) clonedIng.section = ing.section;
+		ingredients[i] = clonedIng;
 	}
 	const n = rec.nutrition as Record<string, number>;
 	const out: Record<string, unknown> = {
@@ -1679,6 +1859,7 @@ function tryCloneStandardRecipe(r: unknown): Record<string, unknown> | null {
 		tags: (rawTags as string[]).slice(),
 		ingredients,
 		steps: (rawSteps as string[]).slice(),
+		...('stepSections' in rec ? { stepSections: clonedStepSections } : {}),
 		nutrition: {
 			calories: n.calories,
 			fat: n.fat,
@@ -1690,6 +1871,8 @@ function tryCloneStandardRecipe(r: unknown): Record<string, unknown> | null {
 			protein: n.protein
 		}
 	};
+	if ('prepTime' in rec) out.prepTime = rec.prepTime;
+	if ('cookTime' in rec) out.cookTime = rec.cookTime;
 	if ('source' in rec) out.source = rec.source;
 	if ('sourceName' in rec) out.sourceName = rec.sourceName;
 	if ('provenance' in rec) out.provenance = rec.provenance;
@@ -2912,6 +3095,69 @@ function reconcileMealPantryDeductions(
 	};
 }
 
+function isValidRecipeDurationRecord(record: Record<string, unknown>): boolean {
+	if (
+		typeof record.time !== 'number' ||
+		!Number.isFinite(record.time) ||
+		record.time < 0 ||
+		record.time > 100_000
+	) {
+		return false;
+	}
+	const prep = record.prepTime;
+	if (
+		prep !== undefined &&
+		(typeof prep !== 'number' || !Number.isInteger(prep) || prep < 0 || prep > 100_000)
+	) {
+		return false;
+	}
+	const cook = record.cookTime;
+	if (
+		cook !== undefined &&
+		(typeof cook !== 'number' || !Number.isInteger(cook) || cook < 0 || cook > 100_000)
+	) {
+		return false;
+	}
+	const combined = (prep ?? 0) + (cook ?? 0);
+	return combined <= 100_000 && record.time >= combined;
+}
+
+function normalizeMergedRecipeDurations(
+	result: Record<string, unknown>,
+	oldRec: Record<string, unknown> | undefined,
+	localRec: Record<string, unknown>,
+	remoteRec: Record<string, unknown>,
+	prefer?: 'local' | 'remote'
+): void {
+	if (
+		typeof result.time !== 'number' ||
+		(typeof result.prepTime !== 'number' && typeof result.cookTime !== 'number') ||
+		!isValidRecipeDurationRecord(localRec) ||
+		!isValidRecipeDurationRecord(remoteRec)
+	) {
+		return;
+	}
+	let prep = typeof result.prepTime === 'number' ? result.prepTime : 0;
+	let cook = typeof result.cookTime === 'number' ? result.cookTime : 0;
+	if (prep + cook > 100_000) {
+		const preferLocal =
+			prefer === 'local'
+				? !equal(localRec.prepTime, oldRec?.prepTime)
+				: equal(remoteRec.cookTime, oldRec?.cookTime);
+		if (preferLocal && typeof result.cookTime === 'number') {
+			cook = Math.max(0, 100_000 - prep);
+			result.cookTime = cook;
+		} else if (typeof result.prepTime === 'number') {
+			prep = Math.max(0, 100_000 - cook);
+			result.prepTime = prep;
+		}
+	}
+	const combined = prep + cook;
+	if (combined > result.time) {
+		result.time = Math.min(100_000, combined);
+	}
+}
+
 function mergeKitchenStatesDetailed(
 	base: AppState,
 	local: AppState,
@@ -3121,6 +3367,15 @@ function mergeKitchenStatesDetailed(
 					[...segments, { kind: 'prop', key: name }]
 				);
 				if (value !== undefined) result[name] = value;
+			}
+			if (path.startsWith('kitchen.recipes[') && path.endsWith(']')) {
+				normalizeMergedRecipeDurations(
+					result,
+					old as Record<string, unknown> | undefined,
+					mine,
+					theirs,
+					prefer
+				);
 			}
 			return result;
 		}
@@ -3964,6 +4219,9 @@ function composeDeltaPair(
 				);
 				if (entry.base !== undefined) nextBase[name] = entry.base;
 				if (entry.local !== undefined) nextLocal[name] = entry.local;
+			}
+			if (path.startsWith('kitchen.recipes[') && path.endsWith(']') && l1Obj && l2Obj) {
+				normalizeMergedRecipeDurations(nextLocal, b2Obj ?? b1Obj, l2Obj, l1Obj, prefer);
 			}
 			const omitEmptyOptionalLocal =
 				isOptionalPreferenceMap(path) &&

@@ -17,6 +17,7 @@ import {
 	type DetachedHouseholdRecovery,
 	filterUnfoldedJournalRecords,
 	type FoldedJournalRef,
+	hasDetachedHouseholdRecovery,
 	isKitchenState,
 	isKitchenStateShape,
 	isRecordFoldedInto,
@@ -31,6 +32,7 @@ import {
 	orderPendingJournalRecords,
 	purgeHouseholdStorage,
 	readDetachedHouseholdRecovery,
+	readDetachedHouseholdRecoveryEntry,
 	readPendingJournalForSync,
 	readQuarantinedJournal,
 	repairLegacyKitchenState,
@@ -1004,9 +1006,9 @@ export function createKitchenSync(options: {
 			const stored = byWriter.get(id);
 			if (cached.durable) {
 				if (!stored) {
-					const detachedEntry = readDetachedHouseholdRecovery(options.storage, context.user).find(
-						(entry) => entry.householdId === context.identity.householdId
-					);
+					const detachedEntry =
+						memoryDetachedRecoveries.get(context.user.id)?.get(context.identity.householdId)
+							?.entry ?? readDetachedHouseholdRecoveryEntry(options.storage, context.user);
 					const preservedInDetached = Boolean(
 						detachedEntry &&
 						(detachedEntry.records?.some((pending) =>
@@ -3133,7 +3135,30 @@ export function createKitchenSync(options: {
 	}
 
 	function hasDetachedRecovery(targetUser?: Pick<User, 'id'> | null): boolean {
-		return detachedRecovery(targetUser).length > 0;
+		const owner =
+			targetUser !== undefined
+				? targetUser
+				: active && isActive(active)
+					? active.user
+					: options.getUser();
+		if (!owner?.id) return false;
+		if (hasDetachedHouseholdRecovery(options.storage, owner)) return true;
+		const memBucket = memoryDetachedRecoveries.get(owner.id);
+		if (!memBucket) return false;
+		for (const [householdId, cached] of [...memBucket.entries()]) {
+			if (!cached.durable) return true;
+			if (
+				readDetachedHouseholdRecoveryEntry(options.storage, {
+					id: owner.id,
+					householdId
+				})
+			) {
+				return true;
+			}
+			memBucket.delete(householdId);
+		}
+		if (!memBucket.size) memoryDetachedRecoveries.delete(owner.id);
+		return false;
 	}
 
 	function clearDetachedRecovery(
