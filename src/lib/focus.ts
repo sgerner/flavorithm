@@ -519,15 +519,50 @@ type FocusableOptions = VisibilityOptions & {
 	excludeDocumentRoots?: boolean;
 };
 
+function hasClassToken(el: Element, token: string): boolean {
+	const raw = el.getAttribute?.('class');
+	if (typeof raw === 'string') {
+		if (raw === token) return true;
+		const len = token.length;
+		let idx = raw.indexOf(token);
+		while (idx !== -1) {
+			const beforeOk = idx === 0 || raw.charCodeAt(idx - 1) <= 32;
+			const afterIdx = idx + len;
+			const afterOk = afterIdx === raw.length || raw.charCodeAt(afterIdx) <= 32;
+			if (beforeOk && afterOk) return true;
+			idx = raw.indexOf(token, idx + 1);
+		}
+		return false;
+	}
+	return Boolean(el.classList?.contains?.(token));
+}
+
+function matchesSimpleOrFullSelector(el: Element, selector: string): boolean {
+	if (selector.length > 1 && selector.charCodeAt(0) === 46 && /^\.[a-zA-Z0-9_-]+$/.test(selector)) {
+		return hasClassToken(el, selector.slice(1));
+	}
+	return Boolean(typeof el.matches === 'function' && el.matches(selector));
+}
+
 function isInertElement(el: Element | null | undefined, attributeOnly = false): boolean {
 	if (!el) return true;
-	if (
-		!attributeOnly &&
-		((el as HTMLElement & { inert?: boolean }).inert || el.hasAttribute?.('inert'))
-	) {
-		return true;
+	let cur: Element | null | undefined = el;
+	let walkedParents = false;
+	while (cur) {
+		if (!attributeOnly && (cur as HTMLElement & { inert?: boolean }).inert) {
+			return true;
+		}
+		if (cur.hasAttribute?.('inert')) return true;
+		if (cur.parentElement) {
+			walkedParents = true;
+			cur = cur.parentElement;
+		} else {
+			break;
+		}
 	}
-	return Boolean(el.closest?.('[inert]'));
+	return !walkedParents && typeof el.closest === 'function'
+		? Boolean(el.closest('[inert]'))
+		: false;
 }
 
 function isDetailsElementOpen(details: Element): boolean {
@@ -620,6 +655,16 @@ export function getFocusableControls(root: ParentNode): HTMLElement[] {
 }
 
 function selectorForElement(el: HTMLElement): string {
+	const rawClass = el.getAttribute?.('class');
+	if (typeof rawClass === 'string') {
+		const trimmed = rawClass.trimStart();
+		if (trimmed) {
+			let end = 0;
+			while (end < trimmed.length && trimmed.charCodeAt(end) > 32) end += 1;
+			return `${el.tagName.toLowerCase()}.${escapeCssIdent(trimmed.slice(0, end))}`;
+		}
+		return el.tagName.toLowerCase();
+	}
 	const firstClass = el.classList?.[0];
 	if (firstClass) return `${el.tagName.toLowerCase()}.${escapeCssIdent(firstClass)}`;
 	return el.tagName.toLowerCase();
@@ -894,21 +939,58 @@ export function focusHandoff(node: HTMLElement, options: FocusHandoffOptions = {
 	let snapshot: HandoffSnapshot | null = null;
 
 	function captureSnapshot() {
-		if (node.isConnected === false || isInertElement(node)) return;
-		const scope =
-			(node.closest?.('[role="dialog"], main') as HTMLElement | null) ??
-			(typeof document !== 'undefined' ? document.body : null);
-		const withinEl = currentOptions.within
-			? ((node.closest?.(currentOptions.within) as HTMLElement | null) ?? null)
-			: null;
+		if (node.isConnected === false) return;
 		const rowSelector = currentOptions.row ?? '';
-		const rowEl = rowSelector
-			? ((node.closest?.(rowSelector) as HTMLElement | null) ?? null)
-			: null;
+		const withinSelector = currentOptions.within ?? '';
+		let rowEl: HTMLElement | null = null;
+		let withinEl: HTMLElement | null = null;
+		let scope: HTMLElement | null = null;
+
+		let walk: HTMLElement | null = node;
+		let walkedParents = false;
+		while (walk) {
+			if ((walk as HTMLElement & { inert?: boolean }).inert || walk.hasAttribute?.('inert')) {
+				return;
+			}
+			if (!rowEl && rowSelector && matchesSimpleOrFullSelector(walk, rowSelector)) {
+				rowEl = walk;
+			}
+			if (!withinEl && withinSelector && matchesSimpleOrFullSelector(walk, withinSelector)) {
+				withinEl = walk;
+			}
+			if (
+				!scope &&
+				(walk.tagName?.toUpperCase() === 'MAIN' || walk.getAttribute?.('role') === 'dialog')
+			) {
+				scope = walk;
+			}
+			if (walk.parentElement) {
+				walkedParents = true;
+				walk = walk.parentElement;
+			} else {
+				break;
+			}
+		}
+		if (!walkedParents) {
+			if (isInertElement(node)) return;
+			if (!rowEl && rowSelector) {
+				rowEl = (node.closest?.(rowSelector) as HTMLElement | null) ?? null;
+			}
+			if (!withinEl && withinSelector) {
+				withinEl = (node.closest?.(withinSelector) as HTMLElement | null) ?? null;
+			}
+			if (!scope) {
+				scope = (node.closest?.('[role="dialog"], main') as HTMLElement | null) ?? null;
+			}
+		}
+		if (!scope && typeof document !== 'undefined') {
+			scope = document.body;
+		}
+
 		const rowContainer = rowEl?.parentElement ?? null;
-		const rowSiblings = rowContainer?.children;
-		const rowRawIndex =
-			rowEl && rowSiblings ? Array.prototype.indexOf.call(rowSiblings, rowEl) : -1;
+		let rowRawIndex = -1;
+		let rowNextSibling: Element | null = null;
+		let rowPrevSibling: Element | null = null;
 
 		const neighborRoot = withinEl ?? scope;
 		const ancestors: AncestorAnchor[] = [];
@@ -918,14 +1000,30 @@ export function focusHandoff(node: HTMLElement, options: FocusHandoffOptions = {
 			if (!parent) break;
 			const siblings = parent.children;
 			const idx = Array.prototype.indexOf.call(siblings, cur);
+			const nextSibling = idx !== -1 && idx + 1 < siblings.length ? siblings[idx + 1] : null;
+			const prevSibling = idx > 0 ? siblings[idx - 1] : null;
+			if (cur === rowEl) {
+				rowRawIndex = idx;
+				rowNextSibling = nextSibling;
+				rowPrevSibling = prevSibling;
+			}
 			ancestors.push({
 				el: cur,
 				parent,
 				childIndex: Math.max(0, idx),
-				nextSibling: idx !== -1 && idx + 1 < siblings.length ? siblings[idx + 1] : null,
-				prevSibling: idx > 0 ? siblings[idx - 1] : null
+				nextSibling,
+				prevSibling
 			});
 			cur = parent;
+		}
+		if (rowEl && rowContainer && rowRawIndex === -1 && rowEl === neighborRoot) {
+			const rowSiblings = rowContainer.children;
+			rowRawIndex = Array.prototype.indexOf.call(rowSiblings, rowEl);
+			rowNextSibling =
+				rowRawIndex !== -1 && rowRawIndex + 1 < rowSiblings.length
+					? rowSiblings[rowRawIndex + 1]
+					: null;
+			rowPrevSibling = rowRawIndex > 0 ? rowSiblings[rowRawIndex - 1] : null;
 		}
 
 		snapshot = {
@@ -934,11 +1032,8 @@ export function focusHandoff(node: HTMLElement, options: FocusHandoffOptions = {
 			rowEl,
 			rowContainer,
 			rowSelector,
-			rowNextSibling:
-				rowSiblings && rowRawIndex !== -1 && rowRawIndex + 1 < rowSiblings.length
-					? rowSiblings[rowRawIndex + 1]
-					: null,
-			rowPrevSibling: rowSiblings && rowRawIndex > 0 ? rowSiblings[rowRawIndex - 1] : null,
+			rowNextSibling,
+			rowPrevSibling,
 			rowRawIndex: Math.max(0, rowRawIndex),
 			controlSelector: selectorForElement(node),
 			ancestors

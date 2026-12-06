@@ -2,7 +2,7 @@ import {
 	formatRecipeQuantity,
 	parseCalendarDate,
 	parseIngredientLine,
-	splitIngredientSegments
+	visitIngredientSegments
 } from './domain.ts';
 import { extractRecipeUrlFromText } from './recipe-scraper.ts';
 import {
@@ -438,24 +438,25 @@ export function validatePantryDraft(draft: {
 
 export function validatePantryInput(value: string): string {
 	const bounded = value.slice(0, 20_000);
-	const segments = splitIngredientSegments(bounded);
-	let nonEmptyCount = 0;
-	for (const segment of segments) {
-		if (segment.trim()) nonEmptyCount += 1;
-	}
-	if (nonEmptyCount === 0) {
+	if (!bounded.trim()) {
 		return 'Enter at least one ingredient to add to your pantry.';
 	}
-	let index = 0;
-	for (const segment of segments) {
+	let nonEmptyIndex = 0;
+	let hasValid = false;
+	visitIngredientSegments(bounded, (segment) => {
 		const trimmed = segment.trim();
-		if (!trimmed) continue;
-		const normalized =
-			nonEmptyCount > 1 && index > 0 ? trimmed.replace(/^([-*•]\s+)?and\s+/i, '$1') : trimmed;
-		index += 1;
-		if (parseIngredientLine(normalized)) return '';
-	}
-	return 'Enter at least one valid ingredient with a quantity above zero.';
+		if (!trimmed) return;
+		const normalized = nonEmptyIndex > 0 ? trimmed.replace(/^([-*•]\s+)?and\s+/i, '$1') : trimmed;
+		nonEmptyIndex += 1;
+		if (parseIngredientLine(normalized)) {
+			hasValid = true;
+			return false;
+		}
+	});
+	if (hasValid) return '';
+	return nonEmptyIndex === 0
+		? 'Enter at least one ingredient to add to your pantry.'
+		: 'Enter at least one valid ingredient with a quantity above zero.';
 }
 
 export function validateInviteCode(value: string): string {

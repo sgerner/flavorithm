@@ -1335,8 +1335,10 @@ function computeThousandsMask(text: string): Uint8Array {
 	return mask;
 }
 
+const THOUSANDS_COMMA_HINT = /\d,\d{3}/;
+
 function normalizeGroupedDigits(text: string): string {
-	if (!text.includes(',')) return text;
+	if (!THOUSANDS_COMMA_HINT.test(text)) return text;
 	const mask = computeThousandsMask(text);
 	let firstMasked = -1;
 	for (let i = 0; i < mask.length; i += 1) {
@@ -1390,17 +1392,11 @@ function computeBalancedParenMask(text: string): Uint8Array {
 }
 
 export function extractTrailingCategoryBracket(text: string): { body: string; category?: string } {
-	if (!text.endsWith(']')) return { body: text };
-	let openBracket = -1;
-	for (let i = text.length - 2; i >= 0; i -= 1) {
-		const ch = text[i];
-		if (ch === ']') break;
-		if (ch === '[') {
-			openBracket = i;
-			break;
-		}
+	if (text.length < 2 || !text.endsWith(']')) return { body: text };
+	const openBracket = text.lastIndexOf('[', text.length - 2);
+	if (openBracket <= 0 || text.indexOf(']', openBracket + 1) !== text.length - 1) {
+		return { body: text };
 	}
-	if (openBracket <= 0) return { body: text };
 	const itemText = text.slice(0, openBracket).trim();
 	if (!itemText) return { body: text };
 	const parsedCategory = text
@@ -1458,26 +1454,30 @@ function isPreparationClause(rawClause: string): boolean {
 }
 
 function splitUnprotectedLineCommas(text: string): string[] {
-	if (!text.includes(',')) return [text];
-	const length = text.length;
-	const thousandsMask = computeThousandsMask(text);
+	let commaIdx = text.indexOf(',');
+	if (commaIdx === -1) return [text];
+	const thousandsMask = THOUSANDS_COMMA_HINT.test(text) ? computeThousandsMask(text) : undefined;
 	const parenMask = text.includes('(') ? computeBalancedParenMask(text) : undefined;
 	const parts: string[] = [];
 	let start = 0;
-	let bracketCursor = 0;
-	for (let i = 0; i < length; i += 1) {
-		if (text.charCodeAt(i) !== 44) continue;
-		if (bracketCursor < i + 1) bracketCursor = i + 1;
-		while (bracketCursor < length) {
-			const code = text.charCodeAt(bracketCursor);
-			if (code === 91 || code === 93) break;
-			bracketCursor += 1;
+	let nextOpen = -2;
+	let nextClose = -2;
+	while (commaIdx !== -1) {
+		const minPos = commaIdx + 1;
+		if (nextOpen !== -1 && nextOpen < minPos) nextOpen = text.indexOf('[', minPos);
+		if (nextClose !== -1 && nextClose < minPos) nextClose = text.indexOf(']', minPos);
+		if (nextClose !== -1 && (nextOpen === -1 || nextClose < nextOpen)) {
+			commaIdx = text.indexOf(',', nextClose + 1);
+			continue;
 		}
-		if (bracketCursor < length && text.charCodeAt(bracketCursor) === 93) continue;
-		if (parenMask && parenMask[i] === 1) continue;
-		if (thousandsMask[i] === 1) continue;
-		parts.push(text.slice(start, i));
-		start = i + 1;
+		if (
+			(!parenMask || parenMask[commaIdx] !== 1) &&
+			(!thousandsMask || thousandsMask[commaIdx] !== 1)
+		) {
+			parts.push(text.slice(start, commaIdx));
+			start = commaIdx + 1;
+		}
+		commaIdx = text.indexOf(',', commaIdx + 1);
 	}
 	parts.push(text.slice(start));
 	return parts;
@@ -1878,50 +1878,40 @@ export function parseIngredientLine(
 	return fallbackName ? { name: fallbackName, quantity, unit: 'each', category } : undefined;
 }
 
-export function splitIngredientSegments(input: string): string[] {
+export function visitIngredientSegments(
+	input: string,
+	onSegment: (segment: string) => boolean | void
+): void {
 	const length = input.length;
-	if (length === 0) return [''];
+	if (length === 0) {
+		onSegment('');
+		return;
+	}
 
-	const thousandsMask = input.includes(',') ? computeThousandsMask(input) : undefined;
+	const thousandsMask = THOUSANDS_COMMA_HINT.test(input) ? computeThousandsMask(input) : undefined;
 	const parenMask = input.includes('(') ? computeBalancedParenMask(input) : undefined;
 
-	const advanceBracketCursor = (cursor: number, minPos: number): number => {
-		let pos = cursor < minPos ? minPos : cursor;
-		while (pos < length) {
-			const code = input.charCodeAt(pos);
-			if (code === 91 || code === 93) break;
-			pos += 1;
-		}
-		return pos;
+	let nextOpen = -2;
+	let nextClose = -2;
+
+	const findProtectingCloseBracket = (afterPos: number): number => {
+		if (nextOpen !== -1 && nextOpen < afterPos) nextOpen = input.indexOf('[', afterPos);
+		if (nextClose !== -1 && nextClose < afterPos) nextClose = input.indexOf(']', afterPos);
+		return nextClose !== -1 && (nextOpen === -1 || nextClose < nextOpen) ? nextClose : -1;
 	};
 
-	const isProtectedDelimiterRun = (
-		start: number,
-		end: number,
-		bCursor: number
-	): { protected: boolean; nextBracketCursor: number } => {
-		const nextBC = advanceBracketCursor(bCursor, end);
-		if (nextBC < length && input.charCodeAt(nextBC) === 93) {
-			return { protected: true, nextBracketCursor: nextBC };
-		}
-		if (parenMask && parenMask[start] === 1) {
-			return { protected: true, nextBracketCursor: nextBC };
-		}
-		if (
+	const isMaskProtectedRun = (start: number, end: number): boolean => {
+		if (parenMask && parenMask[start] === 1) return true;
+		return Boolean(
 			thousandsMask &&
 			end === start + 1 &&
 			input.charCodeAt(start) === 44 &&
 			thousandsMask[start] === 1
-		) {
-			return { protected: true, nextBracketCursor: nextBC };
-		}
-		return { protected: false, nextBracketCursor: nextBC };
+		);
 	};
 
-	const segments: string[] = [];
 	let segmentStart = 0;
 	let hasIngredientHead = false;
-	let bracketCursor = 0;
 	let i = 0;
 
 	while (i < length) {
@@ -1929,13 +1919,16 @@ export function splitIngredientSegments(input: string): string[] {
 			i += 1;
 			continue;
 		}
+		const protectingClose = findProtectingCloseBracket(i + 1);
+		if (protectingClose !== -1) {
+			i = protectingClose + 1;
+			continue;
+		}
 		let runEnd = i + 1;
 		while (runEnd < length && isIngredientDelimiter(input.charCodeAt(runEnd))) {
 			runEnd += 1;
 		}
-		const runCheck = isProtectedDelimiterRun(i, runEnd, bracketCursor);
-		bracketCursor = runCheck.nextBracketCursor;
-		if (runCheck.protected) {
+		if (isMaskProtectedRun(i, runEnd)) {
 			i = runEnd;
 			continue;
 		}
@@ -1949,19 +1942,21 @@ export function splitIngredientSegments(input: string): string[] {
 			}
 			if (hasIngredientHead) {
 				let cursor = runEnd;
-				let peekBC = bracketCursor;
 				while (cursor < length) {
 					if (!isIngredientDelimiter(input.charCodeAt(cursor))) {
 						cursor += 1;
+						continue;
+					}
+					const peekClose = findProtectingCloseBracket(cursor + 1);
+					if (peekClose !== -1) {
+						cursor = peekClose + 1;
 						continue;
 					}
 					let nextRunEnd = cursor + 1;
 					while (nextRunEnd < length && isIngredientDelimiter(input.charCodeAt(nextRunEnd))) {
 						nextRunEnd += 1;
 					}
-					const peek = isProtectedDelimiterRun(cursor, nextRunEnd, peekBC);
-					peekBC = peek.nextBracketCursor;
-					if (peek.protected) {
+					if (isMaskProtectedRun(cursor, nextRunEnd)) {
 						cursor = nextRunEnd;
 						continue;
 					}
@@ -1970,26 +1965,31 @@ export function splitIngredientSegments(input: string): string[] {
 				const nextClause = input.slice(runEnd, cursor).trim();
 				const { body } = extractTrailingCategoryBracket(nextClause);
 				if (isPreparationClause(body)) {
-					bracketCursor = peekBC;
 					i = cursor;
 					continue;
 				}
-				segments.push(input.slice(segmentStart, i));
+				if (onSegment(input.slice(segmentStart, i)) === false) return;
 				segmentStart = runEnd;
 				hasIngredientHead = false;
-				bracketCursor = peekBC;
 				i = cursor;
 				continue;
 			}
 		}
 
-		segments.push(input.slice(segmentStart, i));
+		if (onSegment(input.slice(segmentStart, i)) === false) return;
 		segmentStart = runEnd;
 		hasIngredientHead = false;
 		i = runEnd;
 	}
 
-	segments.push(input.slice(segmentStart));
+	onSegment(input.slice(segmentStart));
+}
+
+export function splitIngredientSegments(input: string): string[] {
+	const segments: string[] = [];
+	visitIngredientSegments(input, (segment) => {
+		segments.push(segment);
+	});
 	return segments;
 }
 
