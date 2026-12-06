@@ -227,6 +227,12 @@ export function shoppingProgressPercent(checkedCount: number, totalCount: number
 	return totalCount > 0 ? (checkedCount / totalCount) * 100 : 0;
 }
 
+export function shoppingSourceCategoryLabel(sourceKey?: string): string {
+	if (sourceKey?.startsWith('recipe:')) return 'Recipe';
+	if (sourceKey?.startsWith('week:') || sourceKey?.startsWith('range:')) return 'Meal plan';
+	return 'Added by you';
+}
+
 export function shoppingSourceLabel(
 	sourceKey?: string,
 	recipes?:

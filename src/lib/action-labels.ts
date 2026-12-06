@@ -8,6 +8,8 @@ export const EDIT_RECIPE_PREFERENCES_LABEL = 'Edit recipe preferences';
 export const CLOSE_DIALOG_LABEL = 'Close dialog';
 export const BASIL_CHAT_LABEL = 'Basil kitchen chat';
 export const MY_HOUSEHOLD_LABEL = 'My household';
+export const SHARE_MEAL_PLAN_LABEL = 'Share meal plan';
+export const EXPORT_CALENDAR_LABEL = 'Export calendar';
 
 export const ACTION_LABELS = {
 	scanIngredients: SCAN_INGREDIENTS_LABEL,
@@ -19,7 +21,9 @@ export const ACTION_LABELS = {
 	editRecipePreferences: EDIT_RECIPE_PREFERENCES_LABEL,
 	closeDialog: CLOSE_DIALOG_LABEL,
 	basilChat: BASIL_CHAT_LABEL,
-	myHousehold: MY_HOUSEHOLD_LABEL
+	myHousehold: MY_HOUSEHOLD_LABEL,
+	shareMealPlan: SHARE_MEAL_PLAN_LABEL,
+	exportCalendar: EXPORT_CALENDAR_LABEL
 } as const;
 
 export function scanIngredientsLabel(busy: boolean): string {
@@ -39,13 +43,14 @@ export type AccountControlCopy = {
 
 export function accountControlCopy(
 	user: { name: string } | null | undefined,
-	managedAuth = false
+	managedAuth = false,
+	sessionExpired = false
 ): AccountControlCopy {
 	if (user) {
 		const trimmed = user.name.trim();
 		const title = trimmed || 'Account';
 		const initial = title.slice(0, 1).toUpperCase();
-		const subtitle = 'Account settings';
+		const subtitle = sessionExpired ? 'Session expired · Sign in' : 'Account settings';
 		return {
 			initial,
 			title,

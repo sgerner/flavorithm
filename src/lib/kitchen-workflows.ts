@@ -9,6 +9,7 @@ import type {
 } from './types.ts';
 import {
 	CANONICAL_PANTRY_CATEGORIES,
+	buildScopedShoppingLists,
 	buildShoppingList,
 	canonicalizePantryCategory,
 	consumeRecipeFromPantry,
@@ -16,6 +17,7 @@ import {
 	expiryStatus,
 	extractIngredientCategoryTag,
 	formatRecipeQuantity,
+	hasZeroNutrition,
 	inferIngredientCategory,
 	normalizeName,
 	parseCalendarDate,
@@ -23,13 +25,14 @@ import {
 	resolveShoppingQuantity,
 	roundShoppingQuantity,
 	unitInfo,
+	type ScopedMealPlanInput,
 	type UnitInfo
 } from './domain.ts';
 import { isValidServings, MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
-import { hasZeroNutrition } from './recipe-collection.ts';
 import { applyRecipeRating } from './recipe-detail.ts';
 import { seedPantry, seedRecipes } from './data.ts';
 export {
+	buildScopedShoppingLists,
 	CANONICAL_PANTRY_CATEGORIES,
 	canonicalizePantryCategory,
 	consumeRecipeFromPantry,
@@ -80,7 +83,12 @@ function roundPantryQuantity(value: number): number {
 const REQUIREMENT_KEY_SEPARATOR = '::';
 const PRINTABLE_ORIGIN_STRIP_RE = /[\u0000-\u001f\u007f-\u009f]+/g;
 
-function bucketKey(name: string, unit: string): string {
+type IndexedShoppingBucket = {
+	item: ShoppingItem;
+	unitInfo: UnitInfo;
+};
+
+function bucketKeyForUnit(name: string, parsedUnit: UnitInfo): string {
 	const ingredient =
 		normalizeName(name)
 			.replace(PRINTABLE_ORIGIN_STRIP_RE, ' ')
@@ -88,8 +96,12 @@ function bucketKey(name: string, unit: string): string {
 			.trim()
 			.slice(0, 200) || 'shopping item';
 	const dimension =
-		unitInfo(unit).dimension.replace(PRINTABLE_ORIGIN_STRIP_RE, ' ').trim().slice(0, 50) || 'count';
+		parsedUnit.dimension.replace(PRINTABLE_ORIGIN_STRIP_RE, ' ').trim().slice(0, 50) || 'count';
 	return `${ingredient}${REQUIREMENT_KEY_SEPARATOR}${dimension}`;
+}
+
+function bucketKey(name: string, unit: string): string {
+	return bucketKeyForUnit(name, unitInfo(unit));
 }
 
 /** Build the printable provenance key for a generated shopping requirement. */
@@ -202,8 +214,9 @@ const DEFAULT_RESTOCK_BY_UNIT: Record<string, number> = {
 	tbsp: 4
 };
 
-function defaultRestockQuantity(unit: string): number {
-	return DEFAULT_RESTOCK_BY_UNIT[unitInfo(unit).display] ?? 1;
+function defaultRestockQuantity(unit: string | UnitInfo): number {
+	const parsedUnit = typeof unit === 'string' ? unitInfo(unit) : unit;
+	return DEFAULT_RESTOCK_BY_UNIT[parsedUnit.display] ?? 1;
 }
 
 /**
@@ -726,8 +739,9 @@ export function reconcileShoppingList(
 	existing: ShoppingItem[],
 	additions: ShoppingItem[],
 	sourceKey: string,
-	dismissedKeysOrOptions?: Iterable<string> | { resetEdits?: boolean },
-	options?: { resetEdits?: boolean }
+	dismissedKeysOrOptions?:
+		Iterable<string> | { resetEdits?: boolean; floorItems?: Iterable<ShoppingItem> },
+	options?: { resetEdits?: boolean; floorItems?: Iterable<ShoppingItem> }
 ): ShoppingItem[] {
 	const isDismissedKeyIterable =
 		dismissedKeysOrOptions !== undefined &&
@@ -735,14 +749,13 @@ export function reconcileShoppingList(
 	const dismissedKeys = isDismissedKeyIterable
 		? (dismissedKeysOrOptions as Iterable<string>)
 		: undefined;
-	const resetEdits = Boolean(
-		(
-			options ??
-			(isDismissedKeyIterable
-				? undefined
-				: (dismissedKeysOrOptions as { resetEdits?: boolean } | undefined))
-		)?.resetEdits
-	);
+	const resolvedOptions =
+		options ??
+		(isDismissedKeyIterable
+			? undefined
+			: (dismissedKeysOrOptions as
+					{ resetEdits?: boolean; floorItems?: Iterable<ShoppingItem> } | undefined));
+	const resetEdits = Boolean(resolvedOptions?.resetEdits);
 	const dismissedSet = new Set(Array.from(dismissedKeys ?? [], normalizeLegacyBucketKey));
 	const floorsByBucket = new Map<
 		string,
@@ -757,7 +770,11 @@ export function reconcileShoppingList(
 			restockSample?: boolean;
 		}
 	>();
-	for (const item of [...existing.filter((entry) => entry.sourceKey === sourceKey), ...additions]) {
+	for (const item of [
+		...existing.filter((entry) => entry.sourceKey === sourceKey),
+		...(resolvedOptions?.floorItems ?? []),
+		...additions
+	]) {
 		if (
 			item.restockQuantity !== undefined &&
 			Number.isFinite(item.restockQuantity) &&
@@ -766,14 +783,11 @@ export function reconcileShoppingList(
 			const floorUnit =
 				item.restockUnit?.trim().slice(0, 40) || item.unit.trim().slice(0, 40) || 'piece';
 			const floorUnitInfo = unitInfo(floorUnit);
-			const originKey = item.requirementKey
-				? normalizeLegacyBucketKey(item.requirementKey)
-				: bucketKey(item.name, item.unit);
 			const originName =
 				item.customized && item.requirementKey
-					? (splitBucketKey(originKey)?.ingredient ?? item.name)
+					? (splitBucketKey(normalizeLegacyBucketKey(item.requirementKey))?.ingredient ?? item.name)
 					: item.name;
-			const floorKey = bucketKey(originName, floorUnit);
+			const floorKey = bucketKeyForUnit(originName, floorUnitInfo);
 			const floorBase = item.restockQuantity * floorUnitInfo.factor;
 			const cat = specificCategory(item.category);
 			const restockSample =
@@ -877,9 +891,6 @@ export function reconcileShoppingList(
 			retained.push(item);
 			continue;
 		}
-		const origKey = item.requirementKey
-			? normalizeLegacyBucketKey(item.requirementKey)
-			: bucketKey(item.name, item.unit);
 		if (!resetEdits && isCustomizedRow(item, checkedByBucket)) {
 			const itemFloorKey =
 				item.restockQuantity !== undefined &&
@@ -916,6 +927,7 @@ export function reconcileShoppingList(
 				continue;
 			}
 
+			const origKey = normalizeLegacyBucketKey(item.requirementKey);
 			// Keep a pinned row while an automatic refresh finds no active requirements. Explicit
 			// regeneration sets resetEdits and reaches the generated/floor paths below instead.
 			if (additionBuckets.size === 0) {
@@ -954,7 +966,12 @@ export function reconcileShoppingList(
 			}
 			continue;
 		}
-		if (!existingUncheckedIds.has(origKey)) existingUncheckedIds.set(origKey, item.id);
+		if (additionBuckets.size > 0) {
+			const origKey = item.requirementKey
+				? normalizeLegacyBucketKey(item.requirementKey)
+				: bucketKey(item.name, item.unit);
+			if (!existingUncheckedIds.has(origKey)) existingUncheckedIds.set(origKey, item.id);
+		}
 	}
 
 	const uncheckedRetained = retained.filter((item) => !item.checked).map((item) => ({ ...item }));
@@ -1031,6 +1048,7 @@ export function reconcileShoppingList(
 	}
 
 	const fallbackUnscoped: ShoppingItem[] = [];
+	let unscopedRetainedByBucket: Map<string, IndexedShoppingBucket> | undefined;
 	for (const [key, floor] of floorsByBucket) {
 		if (coveredFloorKeys.has(key)) continue;
 		const checkedBase = checkedByBucket.get(key)?.quantityBase ?? 0;
@@ -1043,11 +1061,22 @@ export function reconcileShoppingList(
 				: 0;
 		if (uncoveredQty < MIN_SHOPPING_QUANTITY) continue;
 
-		const existingUnscoped = uncheckedRetained.find(
-			(entry) => !entry.sourceKey && bucketKey(entry.name, entry.unit.trim() || 'piece') === key
-		);
-		if (existingUnscoped) {
-			const targetUnit = unitInfo(existingUnscoped.unit.trim() || 'piece');
+		if (!unscopedRetainedByBucket) {
+			unscopedRetainedByBucket = new Map();
+			for (const entry of uncheckedRetained) {
+				if (entry.sourceKey) continue;
+				const entryUnit = unitInfo(entry.unit.trim() || 'piece');
+				const entryKey = bucketKeyForUnit(entry.name, entryUnit);
+				if (!unscopedRetainedByBucket.has(entryKey)) {
+					unscopedRetainedByBucket.set(entryKey, { item: entry, unitInfo: entryUnit });
+				}
+			}
+		}
+
+		const existingUnscopedEntry = unscopedRetainedByBucket.get(key);
+		if (existingUnscopedEntry) {
+			const existingUnscoped = existingUnscopedEntry.item;
+			const targetUnit = existingUnscopedEntry.unitInfo;
 			const floorInTargetUnit = roundShoppingQuantity(
 				Math.min(MAX_SHOPPING_QUANTITY, uncoveredFloorBase / targetUnit.factor)
 			);
@@ -1409,18 +1438,24 @@ function buildMealPlanScopeDishMap(
 	recipesById: ReadonlyMap<string, Pick<Recipe, 'id' | 'title' | 'ingredients'>>,
 	meals: readonly Meal[]
 ): Map<string, ShoppingDishLink[]> {
-	const activeMeals: Array<{ meal: Meal; index: number }> = [];
+	const activeMeals: Array<{ meal: Meal & { recipeId: string; servings: number }; index: number }> =
+		[];
 	for (let index = 0; index < meals.length; index += 1) {
 		const meal = meals[index];
 		if (
 			meal.completedAt ||
+			!meal.recipeId ||
+			typeof meal.servings !== 'number' ||
 			!Number.isFinite(meal.servings) ||
 			!(meal.servings > 0) ||
 			!scopeCoversDate(scope, meal.date)
 		) {
 			continue;
 		}
-		activeMeals.push({ meal, index });
+		activeMeals.push({
+			meal: meal as Meal & { recipeId: string; servings: number },
+			index
+		});
 	}
 	if (activeMeals.length === 0) return new Map();
 
@@ -1780,9 +1815,22 @@ export type ShoppingDateRangeValidation =
 			error: string;
 	  };
 
-/** Build a deterministic range:<startDate>..<endDate> shopping scope key. */
+/**
+ * Build a deterministic meal-plan shopping scope key, canonicalizing Monday-through-Sunday
+ * 7-day spans (`spanDays === 7` starting on Monday) to `week:<monday>`.
+ */
 export function formatRangeScopeKey(startDate: string, endDate: string): string {
-	return `range:${startDate.trim()}..${endDate.trim()}`;
+	const trimmedStart = startDate.trim();
+	const trimmedEnd = endDate.trim();
+	const startParts = parseCalendarKey(trimmedStart);
+	const endParts = parseCalendarKey(trimmedEnd);
+	if (startParts && endParts) {
+		const spanDays = dateOrdinal(endParts) - dateOrdinal(startParts) + 1;
+		if (spanDays === 7 && mondayKeyForParts(startParts) === trimmedStart) {
+			return `week:${trimmedStart}`;
+		}
+	}
+	return `range:${trimmedStart}..${trimmedEnd}`;
 }
 
 /** Validate an inclusive shopping date range from 1 to 31 calendar days. */
@@ -1819,7 +1867,7 @@ export function validateShoppingDateRange(
 	};
 }
 
-/** Parse a meal-plan shopping scope key (range:<start>..<end> or legacy week:<start>). */
+/** Parse a meal-plan shopping scope key (range:<start>..<end> or week:<start>). */
 export function parseMealPlanScope(sourceKey: string | undefined): MealPlanScope | undefined {
 	if (!sourceKey) return undefined;
 	const weekMatch = /^week:(\d{4}-\d{2}-\d{2})$/.exec(sourceKey);
@@ -1840,7 +1888,7 @@ export function parseMealPlanScope(sourceKey: string | undefined): MealPlanScope
 		if (!validated.ok) return undefined;
 		return {
 			kind: 'range',
-			sourceKey: validated.sourceKey,
+			sourceKey: `range:${validated.startDate}..${validated.endDate}`,
 			startDate: validated.startDate,
 			endDate: validated.endDate,
 			spanDays: validated.spanDays
@@ -1861,6 +1909,14 @@ export function scopeCoversDate(
 	return isExactCalendarKey(date) && date >= scope.startDate && date <= scope.endDate;
 }
 
+/** Return true when two meal-plan scopes share at least one calendar day. */
+export function mealPlanScopesIntersect(
+	a: Pick<MealPlanScope, 'startDate' | 'endDate'>,
+	b: Pick<MealPlanScope, 'startDate' | 'endDate'>
+): boolean {
+	return a.startDate <= b.endDate && b.startDate <= a.endDate;
+}
+
 /** Extract valid YYYY-MM-DD start dates for all active week:<startDate> scopes in shopping. */
 export function activeWeeklyScopes(shopping: ShoppingItem[]): string[] {
 	const weeks = new Set<string>();
@@ -1873,15 +1929,48 @@ export function activeWeeklyScopes(shopping: ShoppingItem[]): string[] {
 
 export const activeShoppingWeeks = activeWeeklyScopes;
 
-/** Extract canonical sourceKeys for all active (unchecked) range:* and week:* meal-plan scopes in shopping. */
+/**
+ * Extract sourceKeys for active `range:*` and `week:*` meal-plan scopes in `shopping`.
+ * When `options` is omitted, returns only scopes with unchecked rows. When `options` is
+ * provided, also retains checked-only scopes that are current/upcoming (`endDate >= todayKey`)
+ * or cover an uncompleted planned meal while filtering out historical checked-only `range:*`
+ * scopes (`endDate < todayKey` with zero unchecked rows and zero uncompleted meals).
+ */
 export function activeMealPlanScopes(
-	shopping: readonly Pick<ShoppingItem, 'checked' | 'sourceKey'>[]
+	shopping: readonly Pick<ShoppingItem, 'checked' | 'sourceKey'>[],
+	options?: { meals?: readonly Pick<Meal, 'date' | 'completedAt'>[]; now?: Date }
 ): string[] {
+	if (!options) {
+		const scopes = new Set<string>();
+		for (const item of shopping) {
+			if (item.checked) continue;
+			const parsed = parseMealPlanScope(item.sourceKey);
+			if (parsed && !scopes.has(parsed.sourceKey)) {
+				scopes.add(parsed.sourceKey);
+			}
+		}
+		return [...scopes];
+	}
+	const safeNow = options.now && Number.isFinite(options.now.getTime()) ? options.now : new Date();
+	const todayKey = localCalendarKey(safeNow);
+	const uncheckedScopes = new Set<string>();
+	for (const item of shopping) {
+		if (!item.checked && item.sourceKey) uncheckedScopes.add(item.sourceKey);
+	}
+	const uncompletedMeals = options.meals ? options.meals.filter((meal) => !meal.completedAt) : [];
 	const scopes = new Set<string>();
 	for (const item of shopping) {
-		if (item.checked) continue;
 		const parsed = parseMealPlanScope(item.sourceKey);
-		if (parsed) scopes.add(parsed.sourceKey);
+		if (!parsed || scopes.has(parsed.sourceKey)) continue;
+		if (
+			parsed.kind === 'range' &&
+			parsed.endDate < todayKey &&
+			!uncheckedScopes.has(parsed.sourceKey) &&
+			!uncompletedMeals.some((meal) => scopeCoversDate(parsed, meal.date))
+		) {
+			continue;
+		}
+		scopes.add(parsed.sourceKey);
 	}
 	return [...scopes];
 }
@@ -1986,7 +2075,7 @@ export type MealPlanScopeBarState = {
  */
 export function deriveMealPlanScopeBarState(
 	shopping: readonly Pick<ShoppingItem, 'checked' | 'sourceKey'>[],
-	meals: readonly Pick<Meal, 'date' | 'servings' | 'completedAt'>[],
+	meals: readonly Pick<Meal, 'date' | 'recipeId' | 'servings' | 'completedAt'>[],
 	todayKey: string
 ): MealPlanScopeBarState {
 	const activeScopes = activeMealPlanScopes(shopping)
@@ -1995,7 +2084,9 @@ export function deriveMealPlanScopeBarState(
 	const primary = activeScopes.find((scope) => scope.kind === 'range') ?? activeScopes[0] ?? null;
 	const validMeals = meals.filter(
 		(meal) =>
+			Boolean(meal.recipeId) &&
 			!meal.completedAt &&
+			typeof meal.servings === 'number' &&
 			Number.isFinite(meal.servings) &&
 			meal.servings > 0 &&
 			isExactCalendarKey(meal.date.trim())
@@ -2085,99 +2176,29 @@ function scopeDates(scope: MealPlanScope): Set<string> | undefined {
 	return dates;
 }
 
-function refreshMealPlanScopeItems(
+export type RefreshMealPlanOptions = {
+	resetEdits?: boolean;
+	activeScopes?: Iterable<string>;
+};
+
+function refreshMealPlanScopesShopping(
 	state: Pick<AppState, 'recipes' | 'pantry' | 'meals' | 'shopping'> &
 		Partial<Pick<AppState, 'dismissedShopping'>>,
-	sourceKey: string | undefined,
-	now: Date = new Date(),
-	options?: { resetEdits?: boolean }
-): ShoppingItem[] | undefined {
-	const scope = parseMealPlanScope(sourceKey);
-	if (!scope) return undefined;
-	const meals = state.meals.filter(
-		(meal) => !meal.completedAt && scopeCoversDate(scope, meal.date)
-	);
-	if (meals.length === 0) {
-		const hasUncheckedRows = state.shopping.some(
-			(item) => !item.checked && item.sourceKey === scope.sourceKey
-		);
-		if (!hasUncheckedRows) return partitionShoppingByChecked(state.shopping);
-		return reconcileShoppingList(
-			state.shopping,
-			[],
-			scope.sourceKey,
-			dismissedKeysForScope(state.dismissedShopping, scope.sourceKey),
-			options
-		);
-	}
-	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
-	const additions = buildShoppingList(state.recipes, state.pantry, meals, safeNow);
-	return reconcileShoppingList(
-		state.shopping,
-		additions,
-		scope.sourceKey,
-		dismissedKeysForScope(state.dismissedShopping, scope.sourceKey),
-		options
-	);
-}
-
-/** Refresh one meal-plan shopping scope (range:<start>..<end> or week:<start>) from incomplete planned meals. */
-export function refreshMealPlanScope(
-	state: AppState,
-	sourceKey: string | undefined,
-	now: Date = new Date(),
-	options?: { resetEdits?: boolean }
-): AppState {
-	const shopping = refreshMealPlanScopeItems(state, sourceKey, now, options);
-	return shopping ? { ...state, shopping } : state;
-}
-
-/** Refresh one custom date-range shopping scope (1 to 31 inclusive days) from incomplete planned meals. */
-export function refreshRangeShopping(
-	state: AppState,
-	startDate: string | undefined,
-	endDate: string | undefined,
-	now: Date = new Date(),
-	options?: { resetEdits?: boolean }
-): AppState {
-	const validated = validateShoppingDateRange(startDate, endDate);
-	if (!validated.ok) return state;
-	return refreshMealPlanScope(state, validated.sourceKey, now, options);
-}
-
-/** Refresh one weekly shopping-list scope from incomplete planned meals in that 7-day window. */
-export function refreshWeekShopping(
-	state: AppState,
-	startDate: string | undefined,
-	now: Date = new Date(),
-	options?: { resetEdits?: boolean }
-): AppState {
-	if (!startDate) return state;
-	return refreshMealPlanScope(state, `week:${startDate}`, now, options);
-}
-
-/**
- * Refresh multiple meal-plan shopping scopes (`range:<start>..<end>` and `week:<start>`) while
- * skipping checked-only historical scopes with zero uncompleted meals and pre-indexing recipes
- * and pantry lots once across active scopes.
- */
-export function refreshMealPlanScopes(
-	state: AppState,
 	scopeKeys: Iterable<string>,
 	now: Date = new Date(),
-	options?: { resetEdits?: boolean }
-): AppState {
-	const validScopes: Array<{ dates: Set<string>; sourceKey: string }> = [];
-	const seenScopes = new Set<string>();
+	options?: RefreshMealPlanOptions
+): ShoppingItem[] | undefined {
+	const requestedScopes: Array<{ scope: MealPlanScope; dates: Set<string> }> = [];
+	const seenRequested = new Set<string>();
 	for (const rawKey of scopeKeys) {
 		const scope = parseMealPlanScope(rawKey);
-		if (!scope || seenScopes.has(scope.sourceKey)) continue;
+		if (!scope || seenRequested.has(scope.sourceKey)) continue;
 		const dates = scopeDates(scope);
 		if (!dates) continue;
-		seenScopes.add(scope.sourceKey);
-		validScopes.push({ dates, sourceKey: scope.sourceKey });
+		seenRequested.add(scope.sourceKey);
+		requestedScopes.push({ scope, dates });
 	}
-	if (validScopes.length === 0) return state;
+	if (requestedScopes.length === 0) return undefined;
 
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const uncompletedMealsByDate = new Map<string, Array<{ meal: Meal; index: number }>>();
@@ -2189,17 +2210,7 @@ export function refreshMealPlanScopes(
 		else uncompletedMealsByDate.set(meal.date, [{ meal, index }]);
 	}
 
-	const uncheckedSourceKeys = new Set<string>();
-	for (const item of state.shopping) {
-		if (!item.checked && item.sourceKey) uncheckedSourceKeys.add(item.sourceKey);
-	}
-
-	let recipesById: Map<string, Recipe> | undefined;
-	let pantryByKey: Map<string, Ingredient[]> | undefined;
-	let shopping = state.shopping;
-	let partitioned = false;
-
-	for (const { dates, sourceKey } of validScopes) {
+	const collectMealsForDates = (dates: Set<string>): Meal[] => {
 		const matchedEntries: Array<{ meal: Meal; index: number }> = [];
 		let matchedDateCount = 0;
 		for (const date of dates) {
@@ -2208,53 +2219,67 @@ export function refreshMealPlanScopes(
 			matchedDateCount += 1;
 			matchedEntries.push(...entries);
 		}
-		if (matchedEntries.length === 0) {
-			if (!uncheckedSourceKeys.has(sourceKey)) {
-				if (!partitioned) {
-					shopping = partitionShoppingByChecked(shopping);
-					partitioned = true;
-				}
-				continue;
-			}
-			shopping = reconcileShoppingList(
-				shopping,
-				[],
-				sourceKey,
-				dismissedKeysForScope(state.dismissedShopping, sourceKey),
-				options
-			);
-			partitioned = true;
-			continue;
-		}
-
 		if (matchedDateCount > 1) {
 			matchedEntries.sort((a, b) => a.index - b.index);
 		}
-		const scopeMeals = matchedEntries.map((entry) => entry.meal);
+		return matchedEntries.map((entry) => entry.meal);
+	};
 
-		recipesById ??= new Map(state.recipes.map((recipe) => [recipe.id, recipe]));
-		const scopeRecipes: Recipe[] = [];
-		const seenRecipeIds = new Set<string>();
-		const scopeBucketKeys = new Set<string>();
-		for (const meal of scopeMeals) {
-			if (!Number.isFinite(meal.servings) || !(meal.servings > 0)) continue;
-			if (seenRecipeIds.has(meal.recipeId)) continue;
-			const recipe = recipesById.get(meal.recipeId);
-			if (!recipe) continue;
-			seenRecipeIds.add(meal.recipeId);
-			scopeRecipes.push(recipe);
-			for (const ingredient of recipe.ingredients) {
-				if (
-					!Number.isFinite(ingredient.quantity) ||
-					!(ingredient.quantity > 0) ||
-					!ingredient.unit.trim()
-				)
-					continue;
-				scopeBucketKeys.add(bucketKey(ingredient.name, ingredient.unit));
-			}
+	const uncheckedSourceKeys = new Set<string>();
+	const checkedSourceKeys = new Set<string>();
+	for (const item of state.shopping) {
+		if (!item.sourceKey) continue;
+		const canonical = parseMealPlanScope(item.sourceKey)?.sourceKey ?? item.sourceKey;
+		if (item.checked) checkedSourceKeys.add(canonical);
+		else uncheckedSourceKeys.add(canonical);
+	}
+
+	const peerScopes: Array<{ scope: MealPlanScope; meals: Meal[] }> = [];
+	const seenPeers = new Set<string>(seenRequested);
+	for (const activeKey of [
+		...activeMealPlanScopes(state.shopping),
+		...(options?.activeScopes ?? [])
+	]) {
+		const parsed = parseMealPlanScope(activeKey);
+		if (!parsed || seenPeers.has(parsed.sourceKey)) continue;
+		if (!uncheckedSourceKeys.has(parsed.sourceKey) && checkedSourceKeys.has(parsed.sourceKey)) {
+			continue;
 		}
+		seenPeers.add(parsed.sourceKey);
+		const dates = scopeDates(parsed);
+		if (!dates) continue;
+		const peerMeals = collectMealsForDates(dates);
+		if (peerMeals.length > 0) {
+			peerScopes.push({ scope: parsed, meals: peerMeals });
+		}
+	}
 
-		if (scopeBucketKeys.size === 0) {
+	const requestedWithMeals = requestedScopes.map(({ scope, dates }) => ({
+		scope,
+		meals: collectMealsForDates(dates)
+	}));
+
+	const scopedInputs: ScopedMealPlanInput[] = [];
+	for (const entry of requestedWithMeals) {
+		if (entry.meals.length > 0) {
+			scopedInputs.push({ scopeKey: entry.scope.sourceKey, meals: entry.meals });
+		}
+	}
+	for (const peer of peerScopes) {
+		scopedInputs.push({ scopeKey: peer.scope.sourceKey, meals: peer.meals });
+	}
+
+	const additionsByScope =
+		scopedInputs.length > 0
+			? buildScopedShoppingLists(state.recipes, state.pantry, scopedInputs, safeNow)
+			: new Map<string, ShoppingItem[]>();
+
+	let shopping = state.shopping;
+	let partitioned = false;
+
+	for (const { scope, meals } of requestedWithMeals) {
+		const sourceKey = scope.sourceKey;
+		if (meals.length === 0) {
 			if (!uncheckedSourceKeys.has(sourceKey)) {
 				if (!partitioned) {
 					shopping = partitionShoppingByChecked(shopping);
@@ -2273,24 +2298,14 @@ export function refreshMealPlanScopes(
 			continue;
 		}
 
-		if (!pantryByKey) {
-			pantryByKey = new Map<string, Ingredient[]>();
-			for (const item of state.pantry) {
-				if (!Number.isFinite(item.quantity) || !(item.quantity > 0) || !item.unit.trim()) continue;
-				const key = bucketKey(item.name, item.unit);
-				const group = pantryByKey.get(key);
-				if (group) group.push(item);
-				else pantryByKey.set(key, [item]);
+		const additions = additionsByScope.get(sourceKey) ?? [];
+		if (additions.length === 0 && !uncheckedSourceKeys.has(sourceKey)) {
+			if (!partitioned) {
+				shopping = partitionShoppingByChecked(shopping);
+				partitioned = true;
 			}
+			continue;
 		}
-
-		const scopePantry: Ingredient[] = [];
-		for (const key of scopeBucketKeys) {
-			const group = pantryByKey.get(key);
-			if (group) scopePantry.push(...group);
-		}
-
-		const additions = buildShoppingList(scopeRecipes, scopePantry, scopeMeals, safeNow);
 		shopping = reconcileShoppingList(
 			shopping,
 			additions,
@@ -2301,7 +2316,115 @@ export function refreshMealPlanScopes(
 		partitioned = true;
 	}
 
-	return { ...state, shopping };
+	// Reconcile sibling active scopes whose shared chronological pantry allocation shifted
+	for (const { scope } of peerScopes) {
+		const sourceKey = scope.sourceKey;
+		const additions = additionsByScope.get(sourceKey) ?? [];
+		if (additions.length === 0 && !uncheckedSourceKeys.has(sourceKey)) continue;
+		const candidate = reconcileShoppingList(
+			shopping,
+			additions,
+			sourceKey,
+			dismissedKeysForScope(state.dismissedShopping, sourceKey)
+		);
+		if (!shoppingScopeRowsEqual(shopping, candidate, sourceKey)) {
+			shopping = candidate;
+			partitioned = true;
+		}
+	}
+
+	return shopping;
+}
+
+function shoppingScopeRowsEqual(
+	before: ShoppingItem[],
+	after: ShoppingItem[],
+	sourceKey: string
+): boolean {
+	const prevRows = before.filter((item) => item.sourceKey === sourceKey);
+	const nextRows = after.filter((item) => item.sourceKey === sourceKey);
+	if (prevRows.length !== nextRows.length) return false;
+	for (let index = 0; index < prevRows.length; index++) {
+		const a = prevRows[index];
+		const b = nextRows[index];
+		if (
+			a.id !== b.id ||
+			a.name !== b.name ||
+			a.quantity !== b.quantity ||
+			a.unit !== b.unit ||
+			a.checked !== b.checked ||
+			a.sourceKey !== b.sourceKey ||
+			Boolean(a.customized) !== Boolean(b.customized) ||
+			a.requirementKey !== b.requirementKey ||
+			a.requirementQuantity !== b.requirementQuantity ||
+			a.restockQuantity !== b.restockQuantity
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function refreshMealPlanScopeItems(
+	state: Pick<AppState, 'recipes' | 'pantry' | 'meals' | 'shopping'> &
+		Partial<Pick<AppState, 'dismissedShopping'>>,
+	sourceKey: string | undefined,
+	now: Date = new Date(),
+	options?: RefreshMealPlanOptions
+): ShoppingItem[] | undefined {
+	const scope = parseMealPlanScope(sourceKey);
+	if (!scope) return undefined;
+	return refreshMealPlanScopesShopping(state, [scope.sourceKey], now, options);
+}
+
+/** Refresh one meal-plan shopping scope (range:<start>..<end> or week:<start>) from incomplete planned meals. */
+export function refreshMealPlanScope(
+	state: AppState,
+	sourceKey: string | undefined,
+	now: Date = new Date(),
+	options?: RefreshMealPlanOptions
+): AppState {
+	const shopping = refreshMealPlanScopeItems(state, sourceKey, now, options);
+	return shopping ? { ...state, shopping } : state;
+}
+
+/** Refresh one custom date-range shopping scope (1 to 31 inclusive days) from incomplete planned meals. */
+export function refreshRangeShopping(
+	state: AppState,
+	startDate: string | undefined,
+	endDate: string | undefined,
+	now: Date = new Date(),
+	options?: RefreshMealPlanOptions
+): AppState {
+	const validated = validateShoppingDateRange(startDate, endDate);
+	if (!validated.ok) return state;
+	return refreshMealPlanScope(state, validated.sourceKey, now, options);
+}
+
+/** Refresh one weekly shopping-list scope from incomplete planned meals in that 7-day window. */
+export function refreshWeekShopping(
+	state: AppState,
+	startDate: string | undefined,
+	now: Date = new Date(),
+	options?: RefreshMealPlanOptions
+): AppState {
+	if (!startDate) return state;
+	return refreshMealPlanScope(state, `week:${startDate}`, now, options);
+}
+
+/**
+ * Refresh multiple meal-plan shopping scopes (`range:<start>..<end>` and `week:<start>`) while
+ * skipping checked-only historical scopes with zero uncompleted meals and allocating usable
+ * pantry lots once chronologically across all active meal-plan scopes.
+ */
+export function refreshMealPlanScopes(
+	state: AppState,
+	scopeKeys: Iterable<string>,
+	now: Date = new Date(),
+	options?: RefreshMealPlanOptions
+): AppState {
+	const shopping = refreshMealPlanScopesShopping(state, scopeKeys, now, options);
+	return shopping ? { ...state, shopping } : state;
 }
 
 /**
@@ -2610,8 +2733,11 @@ export function restoreShoppingRow(
 
 /**
  * Reconcile explicit user shopping for a recipe, week, or custom date-range scope.
- * Retires prior unchecked `week:*` and `range:*` rows whenever a meal-plan window is activated,
- * and clears a `recipe:<id>` scope first when all of its existing rows are already checked.
+ * Clears a `recipe:<id>` scope first when all of its existing rows are already checked,
+ * while preserving partial mid-trip checked rows when unchecked rows remain.
+ * For meal-plan scopes (`week:*` or `range:*`), supersedes any existing meal-plan scope
+ * whose date span intersects the target span (carrying forward checked purchases and
+ * `restockQuantity` floors) and retires any leftover unchecked `week:*` rows.
  */
 export function shopForScope(
 	existing: ShoppingItem[],
@@ -2619,32 +2745,246 @@ export function shopForScope(
 	sourceKey: string,
 	dismissedKeys?: Iterable<string>
 ): { shopping: ShoppingItem[]; uncheckedCount: number } {
-	const mealPlanScope = parseMealPlanScope(sourceKey);
-	const canonicalSourceKey = mealPlanScope ? mealPlanScope.sourceKey : sourceKey;
-	const scopeItems = existing.filter((item) => item.sourceKey === canonicalSourceKey);
+	const targetScope = parseMealPlanScope(sourceKey);
+	if (targetScope) {
+		const effectiveSourceKey =
+			targetScope.kind === 'range'
+				? formatRangeScopeKey(targetScope.startDate, targetScope.endDate)
+				: targetScope.sourceKey;
+		const baseline: ShoppingItem[] = [];
+		const floorItems: ShoppingItem[] = [];
+		const disjointWeeksToRetire = new Set<string>();
+		const malformedScopesToRetire = new Set<string>();
+		for (const item of existing) {
+			const itemScope = parseMealPlanScope(item.sourceKey);
+			if (!itemScope) {
+				if (
+					!item.checked &&
+					item.sourceKey &&
+					(item.sourceKey.startsWith('week:') || item.sourceKey.startsWith('range:')) &&
+					item.sourceKey !== effectiveSourceKey
+				) {
+					malformedScopesToRetire.add(item.sourceKey);
+					continue;
+				}
+				baseline.push(item);
+				continue;
+			}
+			if (itemScope.sourceKey === effectiveSourceKey) {
+				baseline.push(
+					item.sourceKey === effectiveSourceKey ? item : { ...item, sourceKey: effectiveSourceKey }
+				);
+				continue;
+			}
+			if (!mealPlanScopesIntersect(itemScope, targetScope)) {
+				if (itemScope.kind === 'week' && !item.checked) {
+					disjointWeeksToRetire.add(itemScope.sourceKey);
+				}
+				baseline.push(item);
+				continue;
+			}
+			if (item.checked) {
+				baseline.push({ ...item, sourceKey: effectiveSourceKey });
+				continue;
+			}
+			if (
+				item.restockQuantity !== undefined &&
+				Number.isFinite(item.restockQuantity) &&
+				item.restockQuantity > 0
+			) {
+				floorItems.push(item);
+			}
+		}
+		let cleanedBaseline =
+			malformedScopesToRetire.size > 0
+				? baseline.filter(
+						(item) =>
+							item.checked || !item.sourceKey || !malformedScopesToRetire.has(item.sourceKey)
+					)
+				: baseline;
+		for (const weekKey of disjointWeeksToRetire) {
+			cleanedBaseline = reconcileShoppingList(cleanedBaseline, [], weekKey, undefined, {
+				resetEdits: true
+			});
+		}
+		const shopping = reconcileShoppingList(
+			cleanedBaseline,
+			additions,
+			effectiveSourceKey,
+			dismissedKeys,
+			{
+				resetEdits: true,
+				floorItems
+			}
+		);
+		const uncheckedCount = shopping.filter(
+			(item) => item.sourceKey === effectiveSourceKey && !item.checked
+		).length;
+		return { shopping, uncheckedCount };
+	}
+
+	const scopeItems = existing.filter((item) => item.sourceKey === sourceKey);
 	const clearCompletedRecipeScope =
-		canonicalSourceKey.startsWith('recipe:') &&
+		sourceKey.startsWith('recipe:') &&
 		scopeItems.length > 0 &&
 		scopeItems.every((item) => item.checked);
 	let baseline = clearCompletedRecipeScope
-		? existing.filter((item) => item.sourceKey !== canonicalSourceKey)
+		? existing.filter((item) => item.sourceKey !== sourceKey)
 		: existing;
-	if (
-		mealPlanScope ||
-		canonicalSourceKey.startsWith('week:') ||
-		canonicalSourceKey.startsWith('range:')
-	) {
-		baseline = retireOtherMealPlanScopes(baseline, canonicalSourceKey, undefined, {
+	if (sourceKey.startsWith('week:') || sourceKey.startsWith('range:')) {
+		baseline = retireOtherMealPlanScopes(baseline, sourceKey, undefined, {
 			resetEdits: true
 		});
 	}
-	const shopping = reconcileShoppingList(baseline, additions, canonicalSourceKey, dismissedKeys, {
+	const shopping = reconcileShoppingList(baseline, additions, sourceKey, dismissedKeys, {
 		resetEdits: true
 	});
 	const uncheckedCount = shopping.filter(
-		(item) => item.sourceKey === canonicalSourceKey && !item.checked
+		(item) => item.sourceKey === sourceKey && !item.checked
 	).length;
 	return { shopping, uncheckedCount };
+}
+
+/**
+ * Run explicit meal-plan shopping for a `week:*` or `range:*` window: canonicalizes Monday–Sunday
+ * 7-day ranges to `week:<monday>`, clears tombstones on the target and superseded intersecting
+ * scopes, replaces intersecting meal-plan scopes while carrying checked purchases and restock
+ * floors forward, and allocates usable pantry stock once chronologically across all active
+ * non-overlapping meal-plan scopes.
+ */
+export function shopMealPlanScope(
+	state: AppState,
+	sourceKey: string,
+	now: Date = new Date(),
+	options?: { activeScopes?: Iterable<string> }
+): {
+	state: AppState;
+	sourceKey: string;
+	uncheckedCount: number;
+	supersededScopes: string[];
+} {
+	const rawScope = parseMealPlanScope(sourceKey);
+	if (!rawScope) {
+		return { state, sourceKey, uncheckedCount: 0, supersededScopes: [] };
+	}
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const effectiveKey =
+		rawScope.kind === 'range'
+			? formatRangeScopeKey(rawScope.startDate, rawScope.endDate)
+			: rawScope.sourceKey;
+	const targetScope = parseMealPlanScope(effectiveKey) ?? rawScope;
+
+	const supersededSet = new Set<string>();
+	const uncheckedWeekSet = new Set<string>();
+	for (const item of state.shopping) {
+		if (!item.checked) {
+			const parsed = parseMealPlanScope(item.sourceKey);
+			if (parsed?.kind === 'week' && parsed.sourceKey !== effectiveKey) {
+				uncheckedWeekSet.add(parsed.sourceKey);
+			}
+		}
+	}
+	const recordIfSuperseded = (candidateKey: string | undefined) => {
+		const parsed = parseMealPlanScope(candidateKey);
+		if (
+			parsed &&
+			parsed.sourceKey !== effectiveKey &&
+			(mealPlanScopesIntersect(parsed, targetScope) || uncheckedWeekSet.has(parsed.sourceKey))
+		) {
+			supersededSet.add(parsed.sourceKey);
+		}
+	};
+	for (const item of state.shopping) recordIfSuperseded(item.sourceKey);
+	for (const key of Object.keys(state.dismissedShopping ?? {})) recordIfSuperseded(key);
+	for (const key of options?.activeScopes ?? []) {
+		const parsed = parseMealPlanScope(key);
+		if (
+			parsed &&
+			parsed.sourceKey !== effectiveKey &&
+			(mealPlanScopesIntersect(parsed, targetScope) || parsed.kind === 'week')
+		) {
+			supersededSet.add(parsed.sourceKey);
+		}
+	}
+
+	let nextDismissed = clearScopeDismissals(state.dismissedShopping, effectiveKey);
+	for (const supKey of supersededSet) {
+		nextDismissed = clearScopeDismissals(nextDismissed, supKey);
+	}
+
+	const checkedOnlySet = new Set(checkedOnlyMealPlanScopes(state.shopping).map((s) => s.sourceKey));
+	const peerScopes: MealPlanScope[] = [];
+	const seenPeerKeys = new Set<string>([effectiveKey]);
+	for (const candidateKey of [
+		...activeMealPlanScopes(state.shopping),
+		...(options?.activeScopes ?? [])
+	]) {
+		const parsed = parseMealPlanScope(candidateKey);
+		if (!parsed || seenPeerKeys.has(parsed.sourceKey)) continue;
+		if (supersededSet.has(parsed.sourceKey) || checkedOnlySet.has(parsed.sourceKey)) continue;
+		if (mealPlanScopesIntersect(parsed, targetScope) || parsed.kind === 'week') continue;
+		seenPeerKeys.add(parsed.sourceKey);
+		peerScopes.push(parsed);
+	}
+
+	const targetMeals = state.meals.filter(
+		(meal) => !meal.completedAt && scopeCoversDate(targetScope, meal.date)
+	);
+	const peerScopesWithMeals = peerScopes
+		.map((scope) => ({
+			scope,
+			meals: state.meals.filter((meal) => !meal.completedAt && scopeCoversDate(scope, meal.date))
+		}))
+		.filter((entry) => entry.meals.length > 0);
+	const scopedInputs: ScopedMealPlanInput[] = [
+		{ scopeKey: targetScope.sourceKey, meals: targetMeals },
+		...peerScopesWithMeals.map(({ scope, meals }) => ({ scopeKey: scope.sourceKey, meals }))
+	];
+	const additionsByScope = buildScopedShoppingLists(
+		state.recipes,
+		state.pantry,
+		scopedInputs,
+		safeNow
+	);
+
+	let { shopping } = shopForScope(
+		state.shopping,
+		additionsByScope.get(effectiveKey) ?? [],
+		effectiveKey,
+		dismissedKeysForScope(nextDismissed, effectiveKey)
+	);
+
+	for (const { scope: peer } of peerScopesWithMeals) {
+		const peerAdditions = additionsByScope.get(peer.sourceKey) ?? [];
+		const hasPeerUnchecked = shopping.some(
+			(item) => !item.checked && item.sourceKey === peer.sourceKey
+		);
+		if (peerAdditions.length === 0 && !hasPeerUnchecked) continue;
+		const candidate = reconcileShoppingList(
+			shopping,
+			peerAdditions,
+			peer.sourceKey,
+			dismissedKeysForScope(nextDismissed, peer.sourceKey)
+		);
+		if (!shoppingScopeRowsEqual(shopping, candidate, peer.sourceKey)) {
+			shopping = candidate;
+		}
+	}
+
+	const uncheckedCount = shopping.filter(
+		(item) => item.sourceKey === effectiveKey && !item.checked
+	).length;
+	const { dismissedShopping: _prevDismissed, ...restState } = state;
+	const nextState: AppState = nextDismissed
+		? { ...restState, shopping, dismissedShopping: nextDismissed }
+		: { ...restState, shopping };
+
+	return {
+		state: nextState,
+		sourceKey: effectiveKey,
+		uncheckedCount,
+		supersededScopes: [...supersededSet]
+	};
 }
 
 function retireCheckedByScopeBudget(
@@ -2723,7 +3063,9 @@ function retireCheckedByScopeBudget(
 
 /**
  * Retire matching checked shopping rows in place up to the added non-expired pantry
- * quantities, tracked independently per shopping scope.
+ * quantities, sharing one pooled meal-plan budget across `week:*` and `range:*` scopes
+ * (prioritizing active scopes ahead of historical checked-only scopes) while keeping
+ * standalone `recipe:<id>` scopes and manual unscoped rows independent.
  */
 export function retireCheckedShoppingItems(
 	shopping: ShoppingItem[],
@@ -2744,15 +3086,42 @@ export function retireCheckedShoppingItems(
 	}
 	if (addedByBucket.size === 0) return shopping.map((item) => ({ ...item }));
 
+	const todayKey = localCalendarKey(safeNow);
+	const uncheckedScopeKeys = new Set<string>();
+	for (const item of shopping) {
+		if (!item.checked && item.sourceKey) uncheckedScopeKeys.add(item.sourceKey);
+	}
+
+	const mealPlanBudget = new Map(addedByBucket);
 	const budgetsByScope = new Map<string, Map<string, number>>();
-	return retireCheckedByScopeBudget(shopping, (scopeKey) => {
-		let budget = budgetsByScope.get(scopeKey);
-		if (!budget) {
-			budget = new Map(addedByBucket);
-			budgetsByScope.set(scopeKey, budget);
-		}
-		return budget;
+	const indexed = shopping.map((item, index) => {
+		const scope = parseMealPlanScope(item.sourceKey);
+		const isHistoricalMealPlan = Boolean(
+			item.checked && scope && scope.endDate < todayKey && !uncheckedScopeKeys.has(scope.sourceKey)
+		);
+		return { item, index, isHistoricalMealPlan };
 	});
+	const prioritized = [
+		...indexed.filter((entry) => !entry.isHistoricalMealPlan),
+		...indexed.filter((entry) => entry.isHistoricalMealPlan)
+	];
+	const retiredEntries: Array<{ index: number; item: ShoppingItem }> = [];
+	for (const entry of prioritized) {
+		const [surviving] = retireCheckedByScopeBudget([entry.item], (scopeKey) => {
+			if (parseMealPlanScope(scopeKey)) return mealPlanBudget;
+			let budget = budgetsByScope.get(scopeKey);
+			if (!budget) {
+				budget = new Map(addedByBucket);
+				budgetsByScope.set(scopeKey, budget);
+			}
+			return budget;
+		});
+		if (surviving) {
+			retiredEntries.push({ index: entry.index, item: surviving });
+		}
+	}
+	retiredEntries.sort((a, b) => a.index - b.index);
+	return retiredEntries.map((entry) => entry.item);
 }
 
 const MAX_PANTRY_ITEMS = 1_000;
@@ -3143,6 +3512,10 @@ export function restockDepletedPantryItems(
 		}
 	}
 
+	let addedByBucket: Map<string, IndexedShoppingBucket> | undefined;
+	let unscopedUncheckedByBucket: Map<string, IndexedShoppingBucket> | undefined;
+	let scopedUncheckedByBucket: Map<string, IndexedShoppingBucket> | undefined;
+
 	let restockedCount = 0;
 	let addedCount = 0;
 	for (const item of pantry) {
@@ -3155,10 +3528,26 @@ export function restockDepletedPantryItems(
 		}
 
 		const unit = item.unit.trim().slice(0, 40) || 'piece';
-		const key = bucketKey(name, unit);
+		const lotUnit = unitInfo(unit);
+		const key = bucketKeyForUnit(name, lotUnit);
 		if (!selection && (stockedBuckets.has(key) || checkedBuckets.has(key))) {
 			restockedCount++;
 			continue;
+		}
+
+		if (!addedByBucket || !unscopedUncheckedByBucket || !scopedUncheckedByBucket) {
+			addedByBucket = new Map();
+			unscopedUncheckedByBucket = new Map();
+			scopedUncheckedByBucket = new Map();
+			for (const entry of uncheckedShopping) {
+				if (!entry.name.trim()) continue;
+				const targetMap = entry.sourceKey ? scopedUncheckedByBucket : unscopedUncheckedByBucket;
+				const entryUnit = unitInfo(entry.unit.trim() || 'piece');
+				const entryKey = bucketKeyForUnit(entry.name, entryUnit);
+				if (!targetMap.has(entryKey)) {
+					targetMap.set(entryKey, { item: entry, unitInfo: entryUnit });
+				}
+			}
 		}
 
 		const quantity =
@@ -3166,16 +3555,15 @@ export function restockDepletedPantryItems(
 			Number.isFinite(item.restockQuantity) &&
 			item.restockQuantity > 0
 				? roundShoppingQuantity(Math.min(MAX_SHOPPING_QUANTITY, item.restockQuantity))
-				: defaultRestockQuantity(unit);
+				: defaultRestockQuantity(lotUnit);
 		const category = specificCategory(item.category);
 		const isSample = Boolean(item.sample);
 
-		const existingAdded = addedShopping.find(
-			(entry) => bucketKey(entry.name, entry.unit.trim() || 'piece') === key
-		);
-		if (existingAdded) {
-			const incomingBase = quantity * unitInfo(unit).factor;
-			const targetUnit = unitInfo(existingAdded.unit.trim() || 'piece');
+		const existingAddedEntry = addedByBucket.get(key);
+		if (existingAddedEntry) {
+			const existingAdded = existingAddedEntry.item;
+			const incomingBase = quantity * lotUnit.factor;
+			const targetUnit = existingAddedEntry.unitInfo;
 			const incomingInTargetUnit = roundShoppingQuantity(
 				Math.min(MAX_SHOPPING_QUANTITY, incomingBase / targetUnit.factor)
 			);
@@ -3192,13 +3580,9 @@ export function restockDepletedPantryItems(
 			continue;
 		}
 
-		const existingUnscoped = uncheckedShopping.find(
-			(entry) =>
-				!entry.sourceKey &&
-				entry.name.trim() &&
-				bucketKey(entry.name, entry.unit.trim() || 'piece') === key
-		);
-		if (existingUnscoped) {
+		const existingUnscopedEntry = unscopedUncheckedByBucket.get(key);
+		if (existingUnscopedEntry) {
+			const existingUnscoped = existingUnscopedEntry.item;
 			if (!specificCategory(existingUnscoped.category) && category) {
 				existingUnscoped.category = category;
 			}
@@ -3209,14 +3593,10 @@ export function restockDepletedPantryItems(
 			continue;
 		}
 
-		const existingScoped = uncheckedShopping.find(
-			(entry) =>
-				Boolean(entry.sourceKey) &&
-				entry.name.trim() &&
-				bucketKey(entry.name, entry.unit.trim() || 'piece') === key
-		);
-		if (existingScoped) {
-			const incomingBase = quantity * unitInfo(unit).factor;
+		const existingScopedEntry = scopedUncheckedByBucket.get(key);
+		if (existingScopedEntry) {
+			const existingScoped = existingScopedEntry.item;
+			const incomingBase = quantity * lotUnit.factor;
 			const hadFloor =
 				existingScoped.restockQuantity !== undefined &&
 				Number.isFinite(existingScoped.restockQuantity) &&
@@ -3233,7 +3613,7 @@ export function restockDepletedPantryItems(
 				existingScoped.restockUnit = unit;
 			}
 			const floorBase = Math.max(incomingBase, prevFloorBase);
-			const scopedUnit = unitInfo(existingScoped.unit.trim() || 'piece');
+			const scopedUnit = existingScopedEntry.unitInfo;
 			const floorInScopedUnit = roundShoppingQuantity(
 				Math.min(MAX_SHOPPING_QUANTITY, floorBase / scopedUnit.factor)
 			);
@@ -3265,7 +3645,7 @@ export function restockDepletedPantryItems(
 		let suffix = 2;
 		while (usedIds.has(id)) id = `${baseId}-${suffix++}`;
 		usedIds.add(id);
-		addedShopping.push({
+		const addedItem: ShoppingItem = {
 			id,
 			name,
 			quantity,
@@ -3273,7 +3653,11 @@ export function restockDepletedPantryItems(
 			checked: false,
 			...(category ? { category } : {}),
 			...(isSample ? { sample: true } : {})
-		});
+		};
+		addedShopping.push(addedItem);
+		if (!addedByBucket.has(key)) {
+			addedByBucket.set(key, { item: addedItem, unitInfo: lotUnit });
+		}
 		addedCount++;
 		restockedCount++;
 	}
@@ -3287,6 +3671,7 @@ export function restockDepletedPantryItems(
 }
 
 function recipeForMeal(state: AppState, meal: Meal): Recipe | undefined {
+	if (!meal.recipeId) return undefined;
 	return state.recipes.find((recipe) => recipe.id === meal.recipeId);
 }
 
@@ -3354,7 +3739,8 @@ export function consumePantry(
  */
 export function affectedMealPlanScopes(
 	shopping: readonly Pick<ShoppingItem, 'checked' | 'sourceKey'>[],
-	dates: Iterable<string>
+	dates: Iterable<string>,
+	_options?: { meals?: readonly Pick<Meal, 'date' | 'completedAt'>[]; now?: Date }
 ): string[] {
 	const targetDates = [
 		...new Set([...dates].map((date) => date.trim()).filter((date) => isExactCalendarKey(date)))
@@ -3416,7 +3802,7 @@ export function resolvePlannerDefaultShoppingWindow(
 		const maxEnd = addDaysToCalendarKey(todayKey, MAX_SHOPPING_RANGE_DAYS - 1) || visibleWeekEnd;
 		const checkedScopes = checkedOnlyMealPlanScopes(state.shopping);
 		for (const meal of state.meals) {
-			if (meal.completedAt) continue;
+			if (!meal.recipeId || meal.completedAt) continue;
 			const d = meal.date.trim();
 			if (!isExactCalendarKey(d) || d < todayKey || d > maxEnd) continue;
 			if (checkedScopes.some((scope) => scopeCoversDate(scope, d))) continue;
@@ -3476,7 +3862,10 @@ export function resolveConsolidatedMealPlanScope(
 	const uncompletedDates = [
 		...new Set(
 			state.meals
-				.filter((meal) => !meal.completedAt && isExactCalendarKey(meal.date.trim()))
+				.filter(
+					(meal) =>
+						Boolean(meal.recipeId) && !meal.completedAt && isExactCalendarKey(meal.date.trim())
+				)
 				.map((meal) => meal.date.trim())
 		)
 	].sort();
@@ -3536,7 +3925,12 @@ export function resolveConsolidatedMealPlanScope(
 	const firstWeek = weekStartForDate(firstDate);
 	const lastWeek = weekStartForDate(lastDate);
 
-	if (!options?.preferTodayRange && firstWeek && firstWeek === lastWeek) {
+	const currentWeekStart = weekStartForDate(todayKey);
+	if (
+		firstWeek &&
+		firstWeek === lastWeek &&
+		(!options?.preferTodayRange || firstWeek !== currentWeekStart)
+	) {
 		const singleWeekKey = `week:${firstWeek}`;
 		const singleWeekEnd = addDaysToCalendarKey(firstWeek, 6) || firstWeek;
 		const alreadyActiveWeek = uncheckedScopes.some((scope) => scope.sourceKey === singleWeekKey);
@@ -3551,7 +3945,6 @@ export function resolveConsolidatedMealPlanScope(
 		}
 	}
 
-	const currentWeekStart = weekStartForDate(todayKey);
 	const currentWeekEnd = addDaysToCalendarKey(currentWeekStart, 6) || todayKey;
 	const hasCheckedBeforeFirst = untouchedCheckedScopes.some(
 		(scope) => scope.endDate >= todayKey && scope.startDate < firstDate
@@ -3582,13 +3975,25 @@ export function refreshRecipeShopping(
 	state: AppState,
 	recipeId: string,
 	now: Date = new Date(),
-	options?: { force?: boolean }
+	options?: { force?: boolean; servings?: number }
 ): AppState {
 	const sourceKey = `recipe:${recipeId}`;
 	if (!options?.force && !state.shopping.some((item) => item.sourceKey === sourceKey)) return state;
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const target = state.recipes.find((recipe) => recipe.id === recipeId);
-	const additions = target ? buildShoppingList([target], state.pantry, undefined, safeNow) : [];
+	const meals =
+		target && options?.servings !== undefined
+			? [
+					{
+						id: sourceKey,
+						date: '',
+						slot: 'Dinner' as const,
+						recipeId: target.id,
+						servings: options.servings
+					}
+				]
+			: undefined;
+	const additions = target ? buildShoppingList([target], state.pantry, meals, safeNow) : [];
 	const shopping = reconcileShoppingList(
 		state.shopping,
 		additions,
@@ -3721,8 +4126,11 @@ export function reconcileSavedRecipe(
 		.filter((meal) => !meal.completedAt && meal.recipeId === updated.id)
 		.map((meal) => meal.date);
 	if (plannedMealDates.length > 0) {
-		const scopes = affectedMealPlanScopes(next.shopping, plannedMealDates);
-		next = refreshMealPlanScopes(next, scopes, safeNow);
+		next = refreshMealPlanScopes(
+			next,
+			affectedMealPlanScopes(next.shopping, plannedMealDates, { meals: next.meals, now: safeNow }),
+			safeNow
+		);
 	}
 	next = refreshRecipeShopping(next, updated.id, safeNow);
 	return next;
@@ -3806,9 +4214,11 @@ export function upsertRecipe(
 	} else {
 		delete updated.rating;
 	}
-	const recipes = previous
-		? state.recipes.map((item) => (item.id === updated.id ? updated : item))
-		: [updated, ...state.recipes];
+	const recipes = !previous
+		? [updated, ...state.recipes]
+		: !previous.saved && Boolean(updated.saved)
+			? [updated, ...state.recipes.filter((item) => item.id !== updated.id)]
+			: state.recipes.map((item) => (item.id === updated.id ? updated : item));
 	return reconcileSavedRecipe({ ...state, preferences }, recipes, updated, safeNow);
 }
 
@@ -3827,6 +4237,10 @@ export function deleteRecipe(state: AppState, recipeId: string, now: Date = new 
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const impactedMeals = state.meals.filter((meal) => meal.recipeId === recipeId);
 	const impactedDates = impactedMeals.filter((meal) => !meal.completedAt).map((meal) => meal.date);
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, impactedDates, {
+		meals: state.meals,
+		now: safeNow
+	});
 	const recipes = state.recipes.filter((recipe) => recipe.id !== recipeId);
 	const meals = state.meals.filter((meal) => meal.recipeId !== recipeId);
 	const shopping = reconcileShoppingList(
@@ -3872,18 +4286,39 @@ export function upsertMeal(
 	const previous = state.meals.find((item) => item.id === meal.id);
 	if (!previous && state.meals.length >= MAX_MEALS) return state;
 	const sourceMeal = options?.preserveSample ? meal : promoteSampleMeal(meal);
-	const {
-		completedAt: _completedAt,
-		leftoverServings: requestedLeftovers,
-		pantryDeductions: _pantryDeductions,
-		...baseMeal
-	} = sourceMeal;
-	if (previous?.completedAt) {
+	const normalizedRecipeId =
+		typeof sourceMeal.recipeId === 'string'
+			? sourceMeal.recipeId.trim().slice(0, 100) || undefined
+			: undefined;
+	const normalizedNote =
+		typeof sourceMeal.note === 'string'
+			? sourceMeal.note.trim().slice(0, 200) || undefined
+			: undefined;
+	if (!normalizedRecipeId && !normalizedNote) return state;
+	const normalizedServings =
+		normalizedRecipeId !== undefined
+			? typeof sourceMeal.servings === 'number' && Number.isFinite(sourceMeal.servings)
+				? Math.round(Math.min(10_000, Math.max(1, sourceMeal.servings)))
+				: 2
+			: typeof sourceMeal.servings === 'number' && Number.isFinite(sourceMeal.servings)
+				? Math.round(Math.min(10_000, Math.max(1, sourceMeal.servings)))
+				: undefined;
+	const requestedLeftovers = sourceMeal.leftoverServings;
+	const baseMeal: Meal = {
+		id: sourceMeal.id,
+		date: sourceMeal.date,
+		slot: sourceMeal.slot,
+		...(normalizedRecipeId !== undefined ? { recipeId: normalizedRecipeId } : {}),
+		...(normalizedServings !== undefined ? { servings: normalizedServings } : {}),
+		...(normalizedNote !== undefined ? { note: normalizedNote } : {}),
+		...(sourceMeal.sample !== undefined ? { sample: sourceMeal.sample } : {})
+	};
+	if (previous?.completedAt && normalizedRecipeId !== undefined) {
 		const rawLeftovers = requestedLeftovers ?? previous.leftoverServings;
 		const leftoverServings =
 			rawLeftovers === undefined || !Number.isFinite(rawLeftovers)
 				? undefined
-				: clampLeftoverServings(rawLeftovers, baseMeal.servings);
+				: clampLeftoverServings(rawLeftovers, baseMeal.servings ?? 2);
 		const nextMeal: Meal = {
 			...baseMeal,
 			completedAt: previous.completedAt,
@@ -3898,8 +4333,11 @@ export function upsertMeal(
 		? state.meals.map((item) => (item.id === nextMeal.id ? nextMeal : item))
 		: [...state.meals, nextMeal];
 	const dates = previous ? [previous.date, nextMeal.date] : [nextMeal.date];
-	const scopes = affectedMealPlanScopes(state.shopping, dates);
-	return refreshMealPlanScopes({ ...state, meals }, scopes, safeNow);
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, dates, {
+		meals,
+		now: safeNow
+	});
+	return refreshMealPlanScopes({ ...state, meals }, scopesToRefresh, safeNow);
 }
 
 /** Remove a planned or completed meal and refresh its covering meal-plan scopes. */
@@ -3909,29 +4347,38 @@ export function deleteMeal(state: AppState, mealId: string, now: Date = new Date
 	const meals = state.meals.filter((meal) => meal.id !== mealId);
 	if (removed.completedAt) return { ...state, meals };
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
-	const scopes = affectedMealPlanScopes(state.shopping, [removed.date]);
-	return refreshMealPlanScopes({ ...state, meals }, scopes, safeNow);
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, [removed.date], {
+		meals: state.meals,
+		now: safeNow
+	});
+	return refreshMealPlanScopes({ ...state, meals }, scopesToRefresh, safeNow);
 }
 
 /** Restore a removed meal without reapplying any deductions from its original completion. */
 export function restoreDeletedMeal(state: AppState, meal: Meal, now: Date = new Date()): AppState {
+	const hasRecipe = Boolean(meal.recipeId);
+	const hasNote = Boolean(meal.note?.trim());
 	if (
 		state.meals.length >= MAX_MEALS ||
-		!state.recipes.some((recipe) => recipe.id === meal.recipeId) ||
+		(!hasRecipe && !hasNote) ||
+		(hasRecipe && !state.recipes.some((recipe) => recipe.id === meal.recipeId)) ||
 		state.meals.some((entry) => entry.id === meal.id)
 	) {
 		return state;
 	}
-	if (meal.completedAt) return { ...state, meals: [...state.meals, meal] };
+	if (meal.completedAt && hasRecipe) return { ...state, meals: [...state.meals, meal] };
 	return upsertMeal(state, meal, now, { preserveSample: true });
 }
 
 const SCHEDULED_MEAL_SLOTS = new Set(['Breakfast', 'Lunch', 'Dinner']);
 
 /** Return true when a meal record is a completed scheduled slot eligible for `reopenMeal`. */
-export function canReopenMeal(meal: Pick<Meal, 'completedAt' | 'slot' | 'date'>): boolean {
+export function canReopenMeal(
+	meal: Pick<Meal, 'completedAt' | 'slot' | 'date' | 'recipeId'>
+): boolean {
 	return (
 		Boolean(meal.completedAt) &&
+		Boolean(meal.recipeId) &&
 		SCHEDULED_MEAL_SLOTS.has(meal.slot) &&
 		isExactCalendarKey(meal.date.trim())
 	);
@@ -3954,8 +4401,11 @@ export function reopenMeal(state: AppState, mealId: string, now: Date = new Date
 		...reopenedMeal
 	} = promoteSampleMeal(target);
 	const meals = state.meals.map((meal) => (meal.id === mealId ? reopenedMeal : meal));
-	const scopes = affectedMealPlanScopes(state.shopping, [target.date]);
-	return refreshMealPlanScopes({ ...state, meals }, scopes, safeNow);
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, [target.date], {
+		meals,
+		now: safeNow
+	});
+	return refreshMealPlanScopes({ ...state, meals }, scopesToRefresh, safeNow);
 }
 
 /**
@@ -3965,6 +4415,7 @@ export function reopenMeal(state: AppState, mealId: string, now: Date = new Date
 export function restoreReopenedMeal(state: AppState, meal: Meal, now: Date = new Date()): AppState {
 	if (
 		!meal.completedAt ||
+		!meal.recipeId ||
 		!state.recipes.some((recipe) => recipe.id === meal.recipeId) ||
 		!state.meals.some((entry) => entry.id === meal.id)
 	) {
@@ -3972,15 +4423,18 @@ export function restoreReopenedMeal(state: AppState, meal: Meal, now: Date = new
 	}
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const meals = state.meals.map((entry) => (entry.id === meal.id ? meal : entry));
-	const scopes = affectedMealPlanScopes(state.shopping, [meal.date]);
-	return refreshMealPlanScopes({ ...state, meals }, scopes, safeNow);
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, [meal.date], {
+		meals: state.meals,
+		now: safeNow
+	});
+	return refreshMealPlanScopes({ ...state, meals }, scopesToRefresh, safeNow);
 }
 
 /**
  * Mark a planned meal complete and refresh affected meal-plan shopping scopes. When
  * `options.deductPantry` is opted in (`true`), consumes non-expired pantry stock first
- * (soonest-expiry order) and retires only any uncovered demand in place from covering
- * `range:*` or `week:*` checked rows (independently per scope), refreshing active meal-plan
+ * (soonest-expiry order) and retires any uncovered demand in place from covering `range:*`
+ * or `week:*` checked rows using a single pooled meal-plan budget, refreshing active meal-plan
  * scopes for updated pantry stock. When `options.deductPantry` is `false` (e.g., takeout,
  * dining out, or leaving stock untouched), both pantry quantities and checked purchases stay
  * intact so unconsumed groceries continue to cover later planned meals when scopes refresh.
@@ -3992,13 +4446,21 @@ export function completeMeal(
 	now: Date = new Date()
 ): AppState {
 	const target = state.meals.find((meal) => meal.id === mealId);
-	if (!target || target.completedAt) return state;
+	if (!target || target.completedAt || !target.recipeId) return state;
 
 	const recipe = recipeForMeal(state, target);
+	const targetServings =
+		typeof target.servings === 'number' && Number.isFinite(target.servings) ? target.servings : 1;
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
-	const leftoverServings = clampLeftoverServings(options.leftoverServings, target.servings);
+	const leftoverServings = clampLeftoverServings(options.leftoverServings, targetServings);
 
 	const targetDate = target.date.trim();
+	const scopesToRefresh = [
+		...affectedMealPlanScopes(state.shopping, [targetDate], { meals: state.meals, now: safeNow }),
+		...(options.deductPantry && recipe
+			? pantryAffectedMealPlanScopes(state.shopping, state.meals)
+			: [])
+	];
 
 	let pantry = state.pantry;
 	let shopping = state.shopping;
@@ -4009,20 +4471,15 @@ export function completeMeal(
 	// defined after deducting pantry stock. When deductPantry is false, neither pantry
 	// stock nor checked groceries were consumed by this meal.
 	if (options.deductPantry && recipe) {
-		const consumed = consumePantryDetailed(state.pantry, recipe, target.servings, safeNow);
+		const consumed = consumePantryDetailed(state.pantry, recipe, targetServings, safeNow);
 		pantry = consumed.pantry;
 		deductions = consumed.deductions;
 		if (isExactCalendarKey(targetDate) && consumed.uncoveredByBucket.size > 0) {
-			const budgetsByScope = new Map<string, Map<string, number>>();
+			const mealPlanBudget = normalizeBucketBudget(consumed.uncoveredByBucket);
 			shopping = retireCheckedByScopeBudget(shopping, (scopeKey) => {
 				const scope = parseMealPlanScope(scopeKey);
 				if (!scope || !scopeCoversDate(scope, targetDate)) return undefined;
-				let budget = budgetsByScope.get(scope.sourceKey);
-				if (!budget) {
-					budget = normalizeBucketBudget(consumed.uncoveredByBucket);
-					budgetsByScope.set(scope.sourceKey, budget);
-				}
-				return budget;
+				return mealPlanBudget;
 			});
 		}
 	}
@@ -4050,22 +4507,35 @@ export function schedulePlannedMeal(
 	state: AppState,
 	input: {
 		id?: string;
-		recipeId: string | null | undefined;
+		recipeId?: string | null;
 		date: string;
 		slot: string;
-		servings: number;
+		servings?: number;
+		note?: string;
 	},
 	now: Date = new Date()
 ):
 	| { status: 'scheduled'; state: AppState; meal: Meal }
 	| { status: 'missing-recipe'; state: AppState }
+	| { status: 'invalid-note'; state: AppState }
 	| { status: 'invalid-date'; state: AppState }
 	| { status: 'invalid-slot'; state: AppState }
-	| { status: 'invalid-servings'; state: AppState } {
-	const recipe = input.recipeId
-		? state.recipes.find((item) => item.id === input.recipeId)
+	| { status: 'invalid-servings'; state: AppState }
+	| { status: 'at-capacity'; state: AppState } {
+	const rawRecipeId = typeof input.recipeId === 'string' ? input.recipeId.trim() : '';
+	const hasRequestedRecipe = Boolean(rawRecipeId);
+	const recipe = hasRequestedRecipe
+		? state.recipes.find((item) => item.id === rawRecipeId)
 		: undefined;
-	if (!recipe) return { status: 'missing-recipe', state };
+	if (hasRequestedRecipe && !recipe) return { status: 'missing-recipe', state };
+	const rawNote = typeof input.note === 'string' ? input.note.trim() : '';
+	if (!recipe) {
+		if (!rawNote || rawNote.length > 200) {
+			return { status: 'invalid-note', state };
+		}
+	} else if (input.note !== undefined && rawNote.length > 200) {
+		return { status: 'invalid-note', state };
+	}
 	const date = typeof input.date === 'string' ? input.date : '';
 	const weekStart = weekStartForDate(date);
 	if (!weekStart) {
@@ -4074,15 +4544,28 @@ export function schedulePlannedMeal(
 	if (!['Breakfast', 'Lunch', 'Dinner'].includes(input.slot)) {
 		return { status: 'invalid-slot', state };
 	}
-	if (!isValidServings(input.servings)) {
+	if (recipe) {
+		if (!isValidServings(input.servings)) {
+			return { status: 'invalid-servings', state };
+		}
+	} else if (input.servings !== undefined && !isValidServings(input.servings)) {
 		return { status: 'invalid-servings', state };
 	}
+	const targetId = input.id ?? globalThis.crypto.randomUUID();
+	if (!state.meals.some((item) => item.id === targetId) && state.meals.length >= MAX_MEALS) {
+		return { status: 'at-capacity', state };
+	}
 	const meal: Meal = {
-		id: input.id ?? globalThis.crypto.randomUUID(),
+		id: targetId,
 		date,
 		slot: input.slot,
-		recipeId: recipe.id,
-		servings: input.servings
+		...(recipe ? { recipeId: recipe.id } : {}),
+		...(input.servings !== undefined
+			? { servings: Math.round(input.servings) }
+			: recipe
+				? { servings: Math.round(input.servings!) }
+				: {}),
+		...(rawNote ? { note: rawNote } : {})
 	};
 	return { status: 'scheduled', state: upsertMeal(state, meal, now), meal };
 }
@@ -4091,10 +4574,11 @@ export function savePlannedMealChanges(
 	state: AppState,
 	input: {
 		mealId: string;
-		recipeId?: string;
+		recipeId?: string | null;
 		date: string;
 		slot: string;
-		servings: number;
+		servings?: number;
+		note?: string | null;
 	},
 	now: Date = new Date()
 ):
@@ -4102,6 +4586,7 @@ export function savePlannedMealChanges(
 	| { status: 'missing'; state: AppState }
 	| { status: 'completed'; state: AppState }
 	| { status: 'missing-recipe'; state: AppState }
+	| { status: 'invalid-note'; state: AppState }
 	| { status: 'invalid-date'; state: AppState }
 	| { status: 'invalid-slot'; state: AppState }
 	| { status: 'invalid-servings'; state: AppState } {
@@ -4109,9 +4594,28 @@ export function savePlannedMealChanges(
 	if (!meal) return { status: 'missing', state };
 	if (meal.completedAt) return { status: 'completed', state };
 	const nextRecipeId =
-		input.recipeId !== undefined ? input.recipeId || meal.recipeId : meal.recipeId;
-	if (input.recipeId !== undefined && !state.recipes.some((recipe) => recipe.id === nextRecipeId)) {
+		input.recipeId === null
+			? undefined
+			: input.recipeId !== undefined
+				? input.recipeId.trim() || meal.recipeId
+				: meal.recipeId;
+	if (nextRecipeId !== undefined && !state.recipes.some((recipe) => recipe.id === nextRecipeId)) {
 		return { status: 'missing-recipe', state };
+	}
+	const nextNote =
+		input.note === null
+			? undefined
+			: input.note !== undefined
+				? input.note.trim() || undefined
+				: meal.note;
+	if (input.note !== undefined && input.note !== null && input.note.trim().length > 200) {
+		return { status: 'invalid-note', state };
+	}
+	if (!nextRecipeId && !nextNote) {
+		return {
+			status: nextRecipeId === undefined && meal.recipeId ? 'missing-recipe' : 'invalid-note',
+			state
+		};
 	}
 	const date = typeof input.date === 'string' ? input.date : '';
 	const nextWeek = weekStartForDate(date);
@@ -4121,20 +4625,25 @@ export function savePlannedMealChanges(
 	if (!['Breakfast', 'Lunch', 'Dinner'].includes(input.slot)) {
 		return { status: 'invalid-slot', state };
 	}
-	if (!isValidServings(input.servings)) {
+	const nextServings =
+		nextRecipeId !== undefined ? (input.servings ?? meal.servings) : input.servings;
+	if (nextRecipeId !== undefined) {
+		if (!isValidServings(nextServings)) {
+			return { status: 'invalid-servings', state };
+		}
+	} else if (nextServings !== undefined && !isValidServings(nextServings)) {
 		return { status: 'invalid-servings', state };
 	}
-	const nextState = upsertMeal(
-		state,
-		{
-			...meal,
-			recipeId: nextRecipeId,
-			date,
-			slot: input.slot,
-			servings: Math.round(input.servings)
-		},
-		now
-	);
+	const updatedMeal: Meal = {
+		id: meal.id,
+		date,
+		slot: input.slot,
+		...(nextRecipeId !== undefined ? { recipeId: nextRecipeId } : {}),
+		...(nextServings !== undefined ? { servings: Math.round(nextServings) } : {}),
+		...(nextNote !== undefined ? { note: nextNote } : {}),
+		...(meal.sample !== undefined ? { sample: meal.sample } : {})
+	};
+	const nextState = upsertMeal(state, updatedMeal, now);
 	return { status: 'updated', state: nextState };
 }
 
@@ -4152,12 +4661,14 @@ export function cookPlannedMeal(
 	| { status: 'completed'; state: AppState }
 	| { status: 'invalid-leftovers'; state: AppState; meal: Meal } {
 	const meal = state.meals.find((item) => item.id === input.mealId);
-	if (!meal) return { status: 'missing', state };
+	if (!meal || !meal.recipeId) return { status: 'missing', state };
 	if (meal.completedAt) return { status: 'completed', state };
+	const maxServings =
+		typeof meal.servings === 'number' && Number.isFinite(meal.servings) ? meal.servings : 0;
 	if (
 		!Number.isInteger(input.leftoverServings) ||
 		input.leftoverServings < 0 ||
-		input.leftoverServings > meal.servings
+		input.leftoverServings > maxServings
 	) {
 		return { status: 'invalid-leftovers', state, meal };
 	}

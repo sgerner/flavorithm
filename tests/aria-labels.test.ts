@@ -1,24 +1,19 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
 import * as svelte from 'svelte';
-import * as svelteAnimate from 'svelte/animate';
-import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
-import ts from 'typescript';
-import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import {
 	createLabelDisambiguator,
 	disambiguateLabels,
 	normalizeLabelPart,
 	prefixSafeLabel,
+	shoppingRowLabels,
 	startsWithVisibleLabel
 } from '../src/lib/aria-labels.ts';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
 import { emptyImportSession } from '../src/lib/import-session.ts';
-import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
+import type { PantryDraft, ShoppingFilter } from '../src/lib/kitchen-workflows.ts';
+import type { ShoppingDraftWithId } from '../src/lib/list-editors.ts';
 import {
 	DRAFT_ADD_INGREDIENT_LABEL,
 	DRAFT_ADD_INGREDIENT_ROW_LABEL,
@@ -37,14 +32,20 @@ import {
 	visibleText,
 	type HtmlElement
 } from './helpers/html-aria.ts';
-
-const nodeRequire = createRequire(import.meta.url);
-const svelteClient = nodeRequire('svelte/internal/client') as Record<string, unknown>;
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-
-function readRepoFile(relativePath: string): string {
-	return readFileSync(new URL(`../${relativePath}`, import.meta.url), 'utf8');
-}
+import {
+	compileSvelteClientScript,
+	compileSvelteServer,
+	componentModule,
+	createPageModulePreset,
+	injectScriptHook,
+	loadSvelteClientComponent,
+	loadSvelteServerComponent,
+	makeMemoryStorage,
+	noopComponentModule,
+	readRepoFile,
+	svelteClient,
+	type ServerComponent
+} from './helpers/svelte-vm-registry.ts';
 
 function assertButtonsUniqueAndPrefixSafe(
 	scope: HtmlElement,
@@ -98,97 +99,54 @@ function assertButtonsUniqueAndPrefixSafe(
 	return names;
 }
 
-const noopComponent = () => {};
-const iconProxy = new Proxy({}, { get: () => noopComponent });
-
 function compileServerComponent(source: string, filename: string): string {
-	const compiled = compile(source, { filename, generate: 'server' });
-	assert.equal(
-		compiled.warnings.length,
-		0,
-		`expected 0 Svelte compiler warnings for ${filename}, got: ${JSON.stringify(compiled.warnings)}`
-	);
-	return ts.transpileModule(compiled.js.code, {
-		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-	}).outputText;
+	return compileSvelteServer(source, filename);
 }
 
 function loadServerComponent(
 	serverJs: string,
 	modMap: Record<string, unknown>,
 	extraGlobals: Record<string, unknown> = {}
-): any {
-	const exports: { default?: any } = {};
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			if (id.startsWith('#lib/')) {
-				return nodeRequire(
-					new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
-				);
-			}
-			throw new Error(`Unexpected SSR dependency ${id}`);
+): ServerComponent {
+	return loadSvelteServerComponent(
+		serverJs,
+		modMap,
+		{
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			Promise,
+			URL,
+			Response,
+			Request,
+			crypto,
+			console,
+			encodeURIComponent,
+			decodeURIComponent,
+			setTimeout,
+			clearTimeout,
+			structuredClone,
+			...extraGlobals
 		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		RangeError,
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		console,
-		encodeURIComponent,
-		decodeURIComponent,
-		setTimeout,
-		clearTimeout,
-		structuredClone,
-		...extraGlobals
-	};
-	(sandbox as Record<string, unknown>).globalThis = sandbox;
-	runInNewContext(serverJs, sandbox);
-	return exports.default;
+		'aria-labels SSR'
+	);
 }
 
-const primitiveModMap: Record<string, unknown> = {
-	svelte,
-	'svelte/animate': svelteAnimate,
-	'svelte/internal/client': svelteClient,
-	'svelte/internal/disclose-version': {},
-	'svelte/internal/init-operations': {},
-	'svelte/internal/server': svelteServer,
-	'@lucide/svelte': iconProxy,
-	'#lib/action-labels.ts': actionLabelsMod,
-	'#lib/focus.ts': {
-		activeFocusedElement: () => null,
-		focusTrap: () => ({}),
-		busyAction: () => ({}),
-		focusHandoff: () => ({})
-	},
-	'#lib/motion.ts': {
-		backdropMotion: () => ({}),
-		dialogMotion: () => ({}),
-		revealMotion: () => ({}),
-		fadeMotion: () => ({}),
-		motionDuration: () => 0,
-		prefersReducedMotion: () => true
-	}
-};
+const primitiveModMap: Record<string, unknown> = createPageModulePreset(
+	{ svelte },
+	{ mode: 'server' }
+);
 
 const DialogCloseButtonServer = loadServerComponent(
 	compileServerComponent(
@@ -197,10 +155,8 @@ const DialogCloseButtonServer = loadServerComponent(
 	),
 	primitiveModMap
 );
-primitiveModMap['#lib/components/DialogCloseButton.svelte'] = {
-	__esModule: true,
-	default: DialogCloseButtonServer
-};
+primitiveModMap['#lib/components/DialogCloseButton.svelte'] =
+	componentModule(DialogCloseButtonServer);
 
 const ToggleButtonServer = loadServerComponent(
 	compileServerComponent(
@@ -244,8 +200,8 @@ const MobileDrawerServer = loadServerComponent(
 
 const dialogChildModMap: Record<string, unknown> = {
 	...primitiveModMap,
-	'./FormField.svelte': { __esModule: true, default: FormFieldServer },
-	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer }
+	'./FormField.svelte': componentModule(FormFieldServer),
+	'#lib/components/FormField.svelte': componentModule(FormFieldServer)
 };
 
 const AccountDialogsServer = loadServerComponent(
@@ -266,22 +222,17 @@ const HouseholdDialogsServer = loadServerComponent(
 
 const baseModMap: Record<string, unknown> = {
 	...primitiveModMap,
-	'./FormField.svelte': { __esModule: true, default: FormFieldServer },
-	'./ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
-	'./MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
-	'./StatusRegion.svelte': { __esModule: true, default: noopComponent },
-	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer },
-	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
-	'#lib/components/MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
-	'#lib/components/DisclosureButton.svelte': { __esModule: true, default: DisclosureButtonServer },
-	'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer },
-	'#lib/components/AccountDialogs.svelte': { __esModule: true, default: AccountDialogsServer },
-	'#lib/components/HouseholdDialogs.svelte': { __esModule: true, default: HouseholdDialogsServer },
-	'#lib/components/RecipeImport.svelte': {
-		__esModule: true,
-		default: noopComponent,
-		emptyImportSession
-	}
+	'./FormField.svelte': componentModule(FormFieldServer),
+	'./ModalDialog.svelte': componentModule(ModalDialogServer),
+	'./MobileDrawer.svelte': componentModule(MobileDrawerServer),
+	'./StatusRegion.svelte': noopComponentModule,
+	'#lib/components/FormField.svelte': componentModule(FormFieldServer),
+	'#lib/components/ModalDialog.svelte': componentModule(ModalDialogServer),
+	'#lib/components/MobileDrawer.svelte': componentModule(MobileDrawerServer),
+	'#lib/components/DisclosureButton.svelte': componentModule(DisclosureButtonServer),
+	'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer),
+	'#lib/components/AccountDialogs.svelte': componentModule(AccountDialogsServer),
+	'#lib/components/HouseholdDialogs.svelte': componentModule(HouseholdDialogsServer)
 };
 
 test('prefixSafeLabel, startsWithVisibleLabel, and createLabelDisambiguator enforce WCAG 2.4.6 & 2.5.3', () => {
@@ -348,6 +299,114 @@ test('prefixSafeLabel, startsWithVisibleLabel, and createLabelDisambiguator enfo
 	assert.equal(disambiguate('Edit Spinach'), 'Edit Spinach (3)');
 });
 
+test('shoppingRowLabels disambiguates multi-scope rows, ordinals, checked state, blank names, unitless quantities, and edit mode', () => {
+	const multiScope = shoppingRowLabels([
+		{ id: 'wk', name: 'Spinach', source: 'Meal plan', quantity: '2', unit: 'cup', checked: false },
+		{ id: 'rng', name: 'Spinach', source: 'Meal plan', quantity: '2', unit: 'cup', checked: false },
+		{ id: 'rec', name: 'Spinach', source: 'Recipe', quantity: '150', unit: 'g', checked: true },
+		{ id: 'man', name: 'Spinach', source: 'Added by you', quantity: '3', unit: '', checked: false },
+		{ id: 'blank', name: '   ', source: 'Added by you', quantity: '1 ', unit: '', checked: false }
+	]);
+
+	assert.deepEqual(multiScope.get('wk'), {
+		group: 'Spinach, Meal plan, 2 cup',
+		check: 'Mark Spinach purchased, Meal plan, 2 cup',
+		toggle: 'Spinach, Meal plan, 2 cup',
+		edit: 'Edit Spinach, Meal plan, 2 cup',
+		remove: 'Remove Spinach, Meal plan, 2 cup',
+		editName: 'Item name for Spinach, Meal plan, 2 cup',
+		editQuantity: 'Quantity of Spinach, Meal plan, 2 cup',
+		editUnit: 'Unit for Spinach, Meal plan, 2 cup'
+	});
+
+	assert.deepEqual(multiScope.get('rng'), {
+		group: 'Spinach, Meal plan, 2 cup (2)',
+		check: 'Mark Spinach purchased, Meal plan, 2 cup (2)',
+		toggle: 'Spinach, Meal plan, 2 cup (2)',
+		edit: 'Edit Spinach, Meal plan, 2 cup (2)',
+		remove: 'Remove Spinach, Meal plan, 2 cup (2)',
+		editName: 'Item name for Spinach, Meal plan, 2 cup (2)',
+		editQuantity: 'Quantity of Spinach, Meal plan, 2 cup (2)',
+		editUnit: 'Unit for Spinach, Meal plan, 2 cup (2)'
+	});
+
+	assert.deepEqual(multiScope.get('rec'), {
+		group: 'Spinach, Recipe, 150 g',
+		check: 'Mark Spinach needed, Recipe, 150 g',
+		toggle: 'Spinach, Recipe, 150 g',
+		edit: 'Edit Spinach, Recipe, 150 g',
+		remove: 'Remove Spinach, Recipe, 150 g',
+		editName: 'Item name for Spinach, Recipe, 150 g',
+		editQuantity: 'Quantity of Spinach, Recipe, 150 g',
+		editUnit: 'Unit for Spinach, Recipe, 150 g'
+	});
+
+	// Unitless quantity omits trailing space
+	assert.deepEqual(multiScope.get('man'), {
+		group: 'Spinach, Added by you, 3',
+		check: 'Mark Spinach purchased, Added by you, 3',
+		toggle: 'Spinach, Added by you, 3',
+		edit: 'Edit Spinach, Added by you, 3',
+		remove: 'Remove Spinach, Added by you, 3',
+		editName: 'Item name for Spinach, Added by you, 3',
+		editQuantity: 'Quantity of Spinach, Added by you, 3',
+		editUnit: 'Unit for Spinach, Added by you, 3'
+	});
+
+	// Blank name falls back to "shopping item"
+	assert.deepEqual(multiScope.get('blank'), {
+		group: 'shopping item, Added by you, 1',
+		check: 'Mark shopping item purchased, Added by you, 1',
+		toggle: 'shopping item, Added by you, 1',
+		edit: 'Edit shopping item, Added by you, 1',
+		remove: 'Remove shopping item, Added by you, 1',
+		editName: 'Item name for shopping item, Added by you, 1',
+		editQuantity: 'Quantity of shopping item, Added by you, 1',
+		editUnit: 'Unit for shopping item, Added by you, 1'
+	});
+
+	// WCAG 2.2 SC 2.5.3 / Technique G208 prefix checks on visible-text controls
+	const wkLabels = multiScope.get('wk')!;
+	const rngLabels = multiScope.get('rng')!;
+	assert.equal(startsWithVisibleLabel(wkLabels.toggle!, 'Spinach'), true);
+	assert.equal(startsWithVisibleLabel(rngLabels.toggle!, 'Spinach'), true);
+	assert.equal(startsWithVisibleLabel(wkLabels.edit!, 'Edit'), true);
+	assert.equal(startsWithVisibleLabel(rngLabels.edit!, 'Edit'), true);
+	assert.equal(startsWithVisibleLabel(wkLabels.editName, 'Item'), true);
+	assert.equal(startsWithVisibleLabel(wkLabels.editQuantity, 'Quantity'), true);
+	assert.equal(startsWithVisibleLabel(wkLabels.editUnit, 'Unit'), true);
+
+	// Edit mode skips toggle and edit disambiguators so hidden controls do not shift sibling ordinals
+	const editingMode = shoppingRowLabels([
+		{
+			id: 'wk',
+			name: 'Spinach',
+			source: 'Meal plan',
+			quantity: '2',
+			unit: 'cup',
+			checked: false,
+			editing: true
+		},
+		{
+			id: 'rng',
+			name: 'Spinach',
+			source: 'Meal plan',
+			quantity: '2',
+			unit: 'cup',
+			checked: false,
+			editing: false
+		}
+	]);
+	assert.equal(editingMode.get('wk')?.toggle, undefined);
+	assert.equal(editingMode.get('wk')?.edit, undefined);
+	assert.equal(editingMode.get('wk')?.remove, 'Remove Spinach, Meal plan, 2 cup');
+	assert.equal(editingMode.get('rng')?.group, 'Spinach, Meal plan, 2 cup (2)');
+	assert.equal(editingMode.get('rng')?.check, 'Mark Spinach purchased, Meal plan, 2 cup (2)');
+	assert.equal(editingMode.get('rng')?.toggle, 'Spinach, Meal plan, 2 cup');
+	assert.equal(editingMode.get('rng')?.edit, 'Edit Spinach, Meal plan, 2 cup');
+	assert.equal(editingMode.get('rng')?.remove, 'Remove Spinach, Meal plan, 2 cup (2)');
+});
+
 test('RecipeEditor and RecipeImport expose unique prefix-safe section and row Add buttons', () => {
 	const editorServerJs = compileServerComponent(
 		readRepoFile('src/lib/components/RecipeEditor.svelte'),
@@ -405,11 +464,8 @@ test('RecipeEditor and RecipeImport expose unique prefix-safe section and row Ad
 });
 
 test('+page.svelte renders unique prefix-safe button names across recipe cards, pantry, cooked history, search, and household while respecting guardrails', () => {
-	const rawPageSource = readRepoFile('src/routes/+page.svelte');
-	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
-	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
-	const hookedPageSource =
-		rawPageSource.slice(0, instanceEnd) +
+	const hookedPageSource = injectScriptHook(
+		readRepoFile('src/routes/+page.svelte'),
 		`
 	(globalThis as any).__onAriaLabelsPageInit?.({
 		get kitchen() { return kitchen; },
@@ -429,10 +485,14 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		set householdInvites(v: Array<{ inviteId: string; expiresAt: number }>) { householdInvites = v; },
 		set canManageHousehold(v: boolean) { canManageHousehold = v; },
 		set pantryDraft(v: PantryDraft | null) { pantryDraft = v; },
+		set shoppingFilter(v: ShoppingFilter) { shoppingFilter = v; },
+		set editingShoppingId(v: string) { editingShoppingId = v; },
+		set editingShoppingDraft(v: ShoppingDraftWithId | null) { editingShoppingDraft = v; },
 		freshKitchen
 	});
-` +
-		rawPageSource.slice(instanceEnd);
+`,
+		'src/routes/+page.svelte'
+	);
 
 	const pageServerJs = compileServerComponent(hookedPageSource, 'src/routes/+page.svelte');
 
@@ -451,6 +511,9 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		householdInvites: Array<{ inviteId: string; expiresAt: number }>;
 		canManageHousehold: boolean;
 		pantryDraft: PantryDraft | null;
+		shoppingFilter: ShoppingFilter;
+		editingShoppingId: string;
+		editingShoppingDraft: ShoppingDraftWithId | null;
 		freshKitchen: () => void;
 	};
 
@@ -471,18 +534,9 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 
 	const baseModMapWithClose: Record<string, unknown> = {
 		...baseModMap,
-		'#lib/components/DialogCloseButton.svelte': {
-			__esModule: true,
-			default: DialogCloseButtonServer
-		},
-		'#lib/components/PantryView.svelte': {
-			__esModule: true,
-			default: PantryViewServer
-		},
-		'#lib/components/ShoppingView.svelte': {
-			__esModule: true,
-			default: ShoppingViewServer
-		}
+		'#lib/components/DialogCloseButton.svelte': componentModule(DialogCloseButtonServer),
+		'#lib/components/PantryView.svelte': componentModule(PantryViewServer),
+		'#lib/components/ShoppingView.svelte': componentModule(ShoppingViewServer)
 	};
 
 	const renderPage = (setup: (api: PageHarness) => void) => {
@@ -674,116 +728,82 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	assert.equal(dismissedBannerNames.includes('Clear sample data across the kitchen'), true);
 
 	// 2a. Pantry Clear sample data action (freshKitchen) clears sample pantry, planner, and saved-recipe data across the kitchen
-	const scriptEnd =
-		hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
-		'</script>'.length;
-	const compiledClientScript = compile(hookedPageSource.slice(0, scriptEnd), {
-		filename: 'src/routes/+page.svelte',
-		generate: 'client'
-	});
-	assert.equal(compiledClientScript.warnings.length, 0);
-	const pageClientScriptJs = ts.transpileModule(compiledClientScript.js.code, {
-		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-	}).outputText;
+	const pageClientScriptJs = compileSvelteClientScript(hookedPageSource, 'src/routes/+page.svelte');
 
-	const storageData = new Map<string, string>();
-	const memoryStorage = {
-		getItem: (key: string) => storageData.get(key) ?? null,
-		setItem: (key: string, value: string) => void storageData.set(key, value),
-		removeItem: (key: string) => void storageData.delete(key),
-		clear: () => storageData.clear()
-	};
-	const clientExports: { default?: any } = {};
+	const memoryStorage = makeMemoryStorage();
 	let reactiveApi!: PageHarness;
-	const voiceCaptureMod = nodeRequire(
-		new URL('../src/lib/voice-capture.ts', import.meta.url).pathname
-	) as Record<string, unknown>;
-	const clientModMap: Record<string, unknown> = {
-		...baseModMapWithClose,
-		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} }
-	};
-	const clientSandbox: Record<string, unknown> = {
-		exports: clientExports,
-		require: (id: string) => {
-			if (id in clientModMap) return clientModMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			if (id.startsWith('#lib/')) {
-				return nodeRequire(
-					new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
-				);
-			}
-			throw new Error(`Unexpected client dependency ${id}`);
-		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		TypeError,
-		RangeError,
-		DOMException,
-		AbortSignal,
-		CSS: { escape: (value: string) => value },
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		console,
-		encodeURIComponent,
-		decodeURIComponent,
-		structuredClone,
-		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		localStorage: memoryStorage,
-		navigator: { onLine: true },
-		document: {
-			documentElement: {
-				dataset: {},
-				classList: { toggle: () => {} }
+	const PageClient = loadSvelteClientComponent(pageClientScriptJs, {
+		allowlist: createPageModulePreset({
+			...baseModMapWithClose,
+			svelte
+		}),
+		globals: {
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			TypeError,
+			RangeError,
+			DOMException,
+			AbortSignal,
+			CSS: { escape: (value: string) => value },
+			Promise,
+			URL,
+			Response,
+			Request,
+			crypto,
+			console,
+			encodeURIComponent,
+			decodeURIComponent,
+			structuredClone,
+			setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			localStorage: memoryStorage,
+			navigator: { onLine: true },
+			document: {
+				documentElement: {
+					dataset: {},
+					classList: { toggle: () => {} }
+				},
+				fonts: { ready: Promise.resolve() },
+				querySelector: () => null,
+				createElement: () => ({ click: () => {} })
 			},
-			fonts: { ready: Promise.resolve() },
-			querySelector: () => null,
-			createElement: () => ({ click: () => {} })
-		},
-		window: {
-			location: { assign: () => {}, reload: () => {} },
-			scrollTo: () => {},
-			addEventListener: () => {},
-			removeEventListener: () => {},
-			matchMedia: () => ({
-				matches: false,
+			window: {
+				location: { assign: () => {}, reload: () => {} },
+				scrollTo: () => {},
 				addEventListener: () => {},
-				removeEventListener: () => {}
-			})
+				removeEventListener: () => {},
+				matchMedia: () => ({
+					matches: false,
+					addEventListener: () => {},
+					removeEventListener: () => {}
+				})
+			},
+			fetch: async () =>
+				new Response(JSON.stringify({ ok: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				}),
+			__onAriaLabelsPageInit: (instance: PageHarness) => {
+				reactiveApi = instance;
+			}
 		},
-		fetch: async () =>
-			new Response(JSON.stringify({ ok: true }), {
-				status: 200,
-				headers: { 'content-type': 'application/json' }
-			}),
-		__onAriaLabelsPageInit: (instance: PageHarness) => {
-			reactiveApi = instance;
-		}
-	};
-	clientSandbox.globalThis = clientSandbox;
-	runInNewContext(pageClientScriptJs, clientSandbox);
-	const disposeReactivePage = (
-		svelteClient as { effect_root: (fn: () => void) => () => void }
-	).effect_root(() => {
-		clientExports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+		label: 'src/routes/+page.svelte'
+	});
+	const disposeReactivePage = svelteClient.effect_root(() => {
+		PageClient(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
 	try {
 		reactiveApi.page = 'pantry';
@@ -1125,6 +1145,210 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	assert.equal(householdNames.includes(`Revoke invitation, expires ${expectedInviteExpiry}`), true);
 	assert.equal(
 		householdNames.includes(`Revoke invitation, expires ${expectedInviteExpiry} (2)`),
+		true
+	);
+
+	// 6. Shopping rows across week:*, range:*, recipe:*, and manual scopes (read-only, Hide purchased, and inline editing)
+	const buildMultiScopeShoppingState = () => {
+		const state = createNewUserState();
+		const rOrzo = {
+			...structuredClone(state.recipes[0]!),
+			id: 'r-orzo',
+			title: 'Lemon Orzo'
+		};
+		state.recipes = [rOrzo];
+		state.shopping = [
+			{
+				id: 'spinach-week',
+				name: 'Spinach',
+				quantity: 2,
+				unit: 'cup',
+				checked: true,
+				sourceKey: 'week:2026-12-07'
+			},
+			{
+				id: 'spinach-range',
+				name: 'Spinach',
+				quantity: 2,
+				unit: 'cup',
+				checked: false,
+				sourceKey: 'range:2026-12-12..2026-12-13'
+			},
+			{
+				id: 'spinach-recipe',
+				name: 'Spinach',
+				quantity: 150,
+				unit: 'g',
+				checked: false,
+				sourceKey: 'recipe:r-orzo'
+			},
+			{
+				id: 'spinach-manual',
+				name: 'Spinach',
+				quantity: 3,
+				unit: '',
+				checked: false
+			}
+		];
+		return state;
+	};
+
+	const shoppingDoc = renderPage((api) => {
+		api.page = 'shopping';
+		api.shoppingFilter = 'all';
+		api.kitchen = buildMultiScopeShoppingState();
+	});
+	const shoppingIds = buildIdMap(shoppingDoc);
+	const shoppingNames = assertPageLandmarksUniqueAndPrefixSafe(
+		shoppingDoc,
+		shoppingIds,
+		'Shopping list multi-scope rows'
+	);
+	const shoppingRowGroups = queryAll(
+		shoppingDoc,
+		(el) => hasClass(el, 'shopping-row') && el.attrs.get('role') === 'group'
+	);
+	assert.equal(shoppingRowGroups.length, 4);
+	assert.deepEqual(
+		shoppingRowGroups.map((group) => accessibleName(group, shoppingIds)),
+		[
+			'Spinach, Meal plan, 2 cup',
+			'Spinach, Meal plan, 2 cup (2)',
+			'Spinach, Recipe, 150 g',
+			'Spinach, Added by you, 3'
+		]
+	);
+	assert.equal(shoppingNames.includes('Mark Spinach needed, Meal plan, 2 cup'), true);
+	assert.equal(shoppingNames.includes('Mark Spinach purchased, Meal plan, 2 cup'), true);
+	assert.equal(shoppingNames.includes('Mark Spinach purchased, Recipe, 150 g'), true);
+	assert.equal(shoppingNames.includes('Mark Spinach purchased, Added by you, 3'), true);
+	assert.equal(shoppingNames.includes('Spinach, Meal plan, 2 cup'), true);
+	assert.equal(shoppingNames.includes('Spinach, Meal plan, 2 cup (2)'), true);
+	assert.equal(shoppingNames.includes('Edit Spinach, Meal plan, 2 cup'), true);
+	assert.equal(shoppingNames.includes('Edit Spinach, Meal plan, 2 cup (2)'), true);
+	assert.equal(shoppingNames.includes('Edit Spinach, Recipe, 150 g'), true);
+	assert.equal(shoppingNames.includes('Edit Spinach, Added by you, 3'), true);
+	assert.equal(shoppingNames.includes('Remove Spinach, Meal plan, 2 cup'), true);
+	assert.equal(shoppingNames.includes('Remove Spinach, Meal plan, 2 cup (2)'), true);
+	assert.equal(shoppingNames.includes('Remove Spinach, Recipe, 150 g'), true);
+	assert.equal(shoppingNames.includes('Remove Spinach, Added by you, 3'), true);
+
+	// Hide purchased recalculates ordinals from visibleShopping so surviving Meal plan row omits "(2)"
+	const unpurchasedShoppingDoc = renderPage((api) => {
+		api.page = 'shopping';
+		api.shoppingFilter = 'unpurchased';
+		api.kitchen = buildMultiScopeShoppingState();
+	});
+	const unpurchasedShoppingIds = buildIdMap(unpurchasedShoppingDoc);
+	const unpurchasedShoppingNames = assertPageLandmarksUniqueAndPrefixSafe(
+		unpurchasedShoppingDoc,
+		unpurchasedShoppingIds,
+		'Shopping list unpurchased filter'
+	);
+	assert.equal(unpurchasedShoppingNames.includes('Edit Spinach, Meal plan, 2 cup'), true);
+	assert.equal(unpurchasedShoppingNames.includes('Edit Spinach, Meal plan, 2 cup (2)'), false);
+	assert.equal(unpurchasedShoppingNames.includes('Remove Spinach, Meal plan, 2 cup'), true);
+	assert.equal(unpurchasedShoppingNames.includes('Remove Spinach, Meal plan, 2 cup (2)'), false);
+
+	// Inline editing on first Meal plan row binds disambiguated input labels and skips hidden toggle/edit ordinals
+	const editingShoppingDoc = renderPage((api) => {
+		api.page = 'shopping';
+		api.shoppingFilter = 'all';
+		const state = buildMultiScopeShoppingState();
+		state.shopping[0]!.checked = false;
+		api.kitchen = state;
+		api.editingShoppingId = 'spinach-week';
+		api.editingShoppingDraft = {
+			id: 'spinach-week',
+			name: 'Spinach',
+			quantity: 2,
+			unit: 'cup'
+		};
+	});
+	const editingShoppingIds = buildIdMap(editingShoppingDoc);
+	const editingShoppingNames = assertPageLandmarksUniqueAndPrefixSafe(
+		editingShoppingDoc,
+		editingShoppingIds,
+		'Shopping list inline editing'
+	);
+	assert.equal(editingShoppingNames.includes('Done'), true);
+	assert.equal(editingShoppingNames.includes('Cancel'), true);
+	assert.equal(editingShoppingNames.includes('Spinach, Meal plan, 2 cup'), true);
+	assert.equal(editingShoppingNames.includes('Spinach, Meal plan, 2 cup (2)'), false);
+	assert.equal(editingShoppingNames.includes('Edit Spinach, Meal plan, 2 cup'), true);
+	assert.equal(editingShoppingNames.includes('Edit Spinach, Meal plan, 2 cup (2)'), false);
+	assert.equal(editingShoppingNames.includes('Remove Spinach, Meal plan, 2 cup'), true);
+	assert.equal(editingShoppingNames.includes('Remove Spinach, Meal plan, 2 cup (2)'), true);
+	const editNameInput = queryAll(
+		editingShoppingDoc,
+		(el) => el.attrs.get('data-shopping-name') === 'spinach-week'
+	)[0]!;
+	const editQuantityInput = queryAll(
+		editingShoppingDoc,
+		(el) => el.attrs.get('data-shopping-quantity') === 'spinach-week'
+	)[0]!;
+	const editUnitInput = queryAll(
+		editingShoppingDoc,
+		(el) => el.attrs.get('data-shopping-unit') === 'spinach-week'
+	)[0]!;
+	assert.equal(
+		accessibleName(editNameInput, editingShoppingIds),
+		'Item name for Spinach, Meal plan, 2 cup'
+	);
+	assert.equal(
+		accessibleName(editQuantityInput, editingShoppingIds),
+		'Quantity of Spinach, Meal plan, 2 cup'
+	);
+	assert.equal(
+		accessibleName(editUnitInput, editingShoppingIds),
+		'Unit for Spinach, Meal plan, 2 cup'
+	);
+
+	// 6. Planner calendar note cards render unique, prefix-safe Edit and Remove labels alongside recipe meals
+	const nowForNotes = new Date();
+	const noteDayKey = `${nowForNotes.getFullYear()}-${String(nowForNotes.getMonth() + 1).padStart(2, '0')}-${String(nowForNotes.getDate()).padStart(2, '0')}`;
+	const noteCalendarDoc = renderPage((api) => {
+		api.page = 'planner';
+		const state = createNewUserState();
+		const recipe = { ...createInitialState().recipes[0]!, id: 'r-chili', title: 'Weeknight Chili' };
+		state.recipes = [recipe];
+		state.meals = [
+			{
+				id: 'meal-recipe-1',
+				date: noteDayKey,
+				slot: 'Lunch',
+				recipeId: 'r-chili',
+				servings: 2
+			},
+			{
+				id: 'note-1',
+				date: noteDayKey,
+				slot: 'Dinner',
+				note: 'Thai takeout'
+			},
+			{
+				id: 'note-2',
+				date: noteDayKey,
+				slot: 'Dinner',
+				note: 'Thai takeout'
+			}
+		];
+		api.kitchen = state;
+	});
+	const noteCalendarIds = buildIdMap(noteCalendarDoc);
+	const noteCalendarNames = assertPageLandmarksUniqueAndPrefixSafe(
+		noteCalendarDoc,
+		noteCalendarIds,
+		'Planner note cards'
+	);
+	assert.equal(noteCalendarNames.includes(`Edit Thai takeout, Dinner ${noteDayKey}`), true);
+	assert.equal(noteCalendarNames.includes(`Edit Thai takeout, Dinner ${noteDayKey} (2)`), true);
+	assert.equal(
+		noteCalendarNames.includes(`Remove planned note Thai takeout, Dinner ${noteDayKey}`),
+		true
+	);
+	assert.equal(
+		noteCalendarNames.includes(`Remove planned note Thai takeout, Dinner ${noteDayKey} (2)`),
 		true
 	);
 });
