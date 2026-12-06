@@ -4662,6 +4662,8 @@ function createShoppingPageHarness() {
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/state-schema.ts': stateSchemaMod,
+		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },

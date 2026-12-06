@@ -234,6 +234,28 @@ const MobileDrawerServer = loadServerComponent(
 	primitiveModMap
 );
 
+const dialogChildModMap: Record<string, unknown> = {
+	...primitiveModMap,
+	'./FormField.svelte': { __esModule: true, default: FormFieldServer },
+	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer }
+};
+
+const AccountDialogsServer = loadServerComponent(
+	compileServerComponent(
+		readRepoFile('src/lib/components/AccountDialogs.svelte'),
+		'src/lib/components/AccountDialogs.svelte'
+	),
+	dialogChildModMap
+);
+
+const HouseholdDialogsServer = loadServerComponent(
+	compileServerComponent(
+		readRepoFile('src/lib/components/HouseholdDialogs.svelte'),
+		'src/lib/components/HouseholdDialogs.svelte'
+	),
+	dialogChildModMap
+);
+
 const baseModMap: Record<string, unknown> = {
 	...primitiveModMap,
 	'./FormField.svelte': { __esModule: true, default: FormFieldServer },
@@ -244,6 +266,8 @@ const baseModMap: Record<string, unknown> = {
 	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
 	'#lib/components/MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
 	'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer },
+	'#lib/components/AccountDialogs.svelte': { __esModule: true, default: AccountDialogsServer },
+	'#lib/components/HouseholdDialogs.svelte': { __esModule: true, default: HouseholdDialogsServer },
 	'#lib/components/RecipeImport.svelte': {
 		__esModule: true,
 		default: noopComponent,
@@ -496,8 +520,17 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	}
 
 	// 2. Pantry rows with colliding expiring-soon lots + starter sample banner active
-	const soonDate = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
-	const soonDateAlt = new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 10);
+	const dateAfterDays = (days: number) => {
+		const date = new Date();
+		date.setDate(date.getDate() + days);
+		return [
+			date.getFullYear(),
+			String(date.getMonth() + 1).padStart(2, '0'),
+			String(date.getDate()).padStart(2, '0')
+		].join('-');
+	};
+	const soonDate = dateAfterDays(2);
+	const soonDateAlt = dateAfterDays(3);
 	const buildSampleAndUserPantryState = () => {
 		const state = createInitialState();
 		state.pantry = [
