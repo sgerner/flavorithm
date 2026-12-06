@@ -333,6 +333,7 @@
 		}
 		uploadingCover = true;
 		error = '';
+		needsAISettings = false;
 		try {
 			const body = await prepareCover(file);
 			if (!alive || session !== targetSession || owner !== startedOwner) return;

@@ -40,6 +40,7 @@ import {
 	validateRegistrationName
 } from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
@@ -381,6 +382,7 @@ function compileServerModule(
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
@@ -2064,6 +2066,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/action-labels.ts': actionLabelsMod,

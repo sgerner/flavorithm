@@ -1,17 +1,14 @@
 import { getHostAIFor, HOST_CONNECTION_ID } from '#lib/server/host-ai.ts';
 import { mapSignedInAIRouteError, sessionExpiredResponse } from '#lib/server/ai-route-errors.ts';
-import { ChatGPTOAuthError, withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
-import { getChatGPTAccount } from '#lib/server/oauth-storage.ts';
-import type { RequestEvent } from './$types';
+import { withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
+import type { RequestHandler } from './$types';
+import { AIRequestError, runAIRequest } from '#lib/server/ai.ts';
 import {
-	AIRequestError,
-	parseAIRequest,
-	runAIRequest,
-	validateAIRequest,
-	withHostAIOverride,
-	type SecureRecipePageFetcher
-} from '#lib/server/ai.ts';
-import { ApiError, assertSameOrigin, consumeRateLimit } from '#lib/server/db.ts';
+	ApiError,
+	assertIdentityPreconditions,
+	assertSameOrigin,
+	consumeRateLimit
+} from '#lib/server/db.ts';
 
 const MAX_REQUEST_BYTES = 9_000_000;
 
@@ -30,10 +27,7 @@ export const POST = async (event: RequestEvent, options: AIRouteOptions = {}) =>
 		user = event.locals.user;
 		if (!user) return sessionExpiredResponse();
 		const currentUser = user;
-
-		if (event.request.signal.aborted) {
-			throw new AIRequestError('The AI request was cancelled.', 499, { code: 'request_cancelled' });
-		}
+		assertIdentityPreconditions(currentUser, { request: event.request, url: event.url });
 
 		const contentLength = Number(event.request.headers.get('content-length') ?? 0);
 		if (contentLength > MAX_REQUEST_BYTES) {
@@ -53,6 +47,8 @@ export const POST = async (event: RequestEvent, options: AIRouteOptions = {}) =>
 			}
 			throw new AIRequestError('Request body must contain valid JSON.');
 		}
+		assertIdentityPreconditions(currentUser, { body });
+		consumeRateLimit(`ai-user:${currentUser.id}`, 30, 60 * 60 * 1000);
 
 		let request = parseAIRequest(body, event.request.signal);
 		const isSearch = request.action === 'search';

@@ -379,10 +379,13 @@
 	} from '#lib/guest-storage.ts';
 	import { exportKitchenArchive } from '#lib/kitchen-export.ts';
 	import {
-		clearDetachedHouseholdRecovery,
-		createKitchenSync,
-		detachHouseholdStorage
-	} from '#lib/client-sync.ts';
+		IDENTITY_MISMATCH_CODE,
+		IDENTITY_MISMATCH_MESSAGE,
+		identityHeaders,
+		isIdentityMismatch,
+		shouldAttachIdentityHeaders
+	} from '#lib/identity-headers.ts';
+	import { createKitchenSync } from '#lib/client-sync.ts';
 	import type { SyncConflict } from '#lib/offline-sync.ts';
 	import RecipeImport, {
 		emptyImportSession,
@@ -1239,6 +1242,23 @@
 							: '';
 				}
 			} catch {}
+			const initialVoiceHeaders = untrack(() => identityHeaders(user));
+			fetch(
+				'/api/voice',
+				Object.keys(initialVoiceHeaders).length ? { headers: initialVoiceHeaders } : undefined
+			)
+				.then(async (r) => {
+					const data = await r.json().catch(() => null);
+					if (!r.ok && isIdentityMismatch(r.status, data?.code)) {
+						handleIdentityMismatch(false);
+						return null;
+					}
+					return r.ok ? data : null;
+				})
+				.then((data) => {
+					if (user?.id === owner) localVoiceAvailable = Boolean(data?.localAvailable);
+				})
+				.catch(() => {});
 		}
 		return () => untrack(() => clearVoiceSession(false));
 	});
@@ -1689,8 +1709,16 @@
 			clearAIConnectionState();
 			clearHouseholdViewState();
 			resetPantryFilters();
-			if (!hydrate || !data.state) stateEtag = null;
-			if (nextUser) kitchen = createUnhydratedState();
+			members = [];
+			householdInvites = [];
+			canManageHousehold = false;
+			inviteCode = '';
+			currentInviteId = '';
+			joinCode = '';
+			memberToRemove = null;
+			deletePassword = '';
+			stateEtag = null;
+			if (nextUser) kitchen = createNewUserState();
 		}
 		user = nextUser;
 		refreshDetachedRecoveryFlag(nextUser);
@@ -1722,7 +1750,18 @@
 			} else if (managedAuth) {
 				clearManagedIdentity();
 			} else {
-				restoreGuestSession();
+				kitchen = createInitialState();
+				localStorage.removeItem('flavorithm-last-account');
+				kitchenLoaded = true;
+				if (
+					modal === 'household' ||
+					modal === 'leave' ||
+					modal === 'confirmJoin' ||
+					modal === 'removeMember' ||
+					modal === 'delete'
+				) {
+					modal = '';
+				}
 			}
 		} else if (user && (!syncReady || wasSessionExpired)) {
 			const snapshotUser = $state.snapshot(user);
@@ -2602,66 +2641,31 @@
 			pruneEditingShoppingState();
 		});
 	}
-	async function readResponsePayload(
-		response: Response
-	): Promise<{ parsed: boolean; data: any; text: string }> {
-		const contentType = response.headers?.get?.('content-type') ?? '';
-		if (
-			typeof response.text === 'function' &&
-			contentType &&
-			!contentType.toLowerCase().includes('json')
-		) {
-			try {
-				return { parsed: false, data: null, text: (await response.text()).trim() };
-			} catch {
-				return { parsed: false, data: null, text: '' };
-			}
-		}
-		try {
-			return { parsed: true, data: await response.json(), text: '' };
-		} catch {
-			return { parsed: false, data: null, text: '' };
+	let identityMismatchSeq = 0;
+	function handleIdentityMismatch(showNotice = true) {
+		identityMismatchSeq += 1;
+		syncing = false;
+		clearTimeout(saveTimer);
+		void reconnectKitchen();
+		if (showNotice) {
+			notify('Your household changed in another tab. Checking for updates.');
 		}
 	}
-	function isSessionExpiredResponse(
-		response: Response,
-		payload: { parsed: boolean; data: any }
-	): boolean {
-		if (managedAuth && response.status === 403 && !payload.parsed) return true;
-		if (response.status !== 401) return false;
-		if (!payload.parsed) return managedAuth;
-		return (
-			payload.data?.code === 'session_expired' || payload.data?.error === 'Authentication required'
-		);
-	}
-	function extractResponseErrorMessage(
-		payload: { parsed: boolean; data: any; text: string },
-		fallback: string
-	): string {
-		if (typeof payload.data?.error === 'string' && payload.data.error.trim()) {
-			return payload.data.error.trim();
-		}
-		if (payload.text && !payload.text.startsWith('<')) {
-			return payload.text.slice(0, 200);
-		}
-		return fallback;
-	}
-	async function request(
-		url: string,
-		body?: unknown,
-		method = 'POST',
-		signal?: AbortSignal,
-		cache?: RequestCache
-	) {
-		const headers: Record<string, string> =
-			body === undefined ? {} : { 'Content-Type': 'application/json' };
+	async function request(url: string, body?: unknown, method = 'POST', signal?: AbortSignal) {
+		const effectiveMethod = body === undefined ? 'GET' : method;
+		const headers: Record<string, string> = {
+			...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+			...(user && shouldAttachIdentityHeaders(url, effectiveMethod, body)
+				? identityHeaders(user)
+				: {})
+		};
 		if (url === '/api/state' && method === 'PUT') {
 			if (stateEtag) headers['If-Match'] = stateEtag;
 			else headers['If-None-Match'] = '*';
 		}
 		const response = await fetch(url, {
 			signal,
-			method: body === undefined ? 'GET' : method,
+			method: effectiveMethod,
 			headers,
 			body: body === undefined ? undefined : JSON.stringify(body),
 			...(cache ? { cache } : {})
@@ -2692,9 +2696,9 @@
 				markSessionExpired(true);
 			}
 			if (response.status === 412 || response.status === 428) {
-				clearTimeout(saveTimer);
-				void reconnectKitchen();
-				notify('Your household changed in another tab. Checking for updates.');
+				handleIdentityMismatch();
+			} else if (isIdentityMismatch(response.status, data?.code)) {
+				handleIdentityMismatch();
 			}
 			const retryAfter = parseRetryAfter(response.headers?.get?.('retry-after') ?? null);
 			let message = extractResponseErrorMessage(payload, 'Something went wrong. Please try again.');
@@ -2872,30 +2876,18 @@
 			transport: (owner) => ({
 				identity: { userId: owner.id, householdId: owner.householdId },
 				get: async () => {
-					const response = await fetch('/api/state');
+					const response = await fetch('/api/state', {
+						headers: identityHeaders(owner)
+					});
 					const data = await response.json();
 					if (!response.ok) {
-						if (response.status === 401 && managedAuth) {
-							clearManagedIdentity();
-							renewManagedSession({ status: 401 });
-						} else if (
-							isLocalSessionExpiredResponse({
-								status: response.status,
-								managedAuth,
-								user,
-								data
-							})
-						) {
-							markSessionExpired(true);
+						if (isIdentityMismatch(response.status, data?.code)) {
+							handleIdentityMismatch(false);
 						}
 						throw Object.assign(new Error(data.error || 'Could not load your kitchen.'), {
 							status: response.status,
-							code: data.code
+							...(typeof data?.code === 'string' ? { code: data.code } : {})
 						});
-					}
-					const nextEtag = response.headers.get('etag') || '';
-					if (user?.id === owner.id && user?.householdId === owner.householdId) {
-						stateEtag = data.state ? nextEtag || null : null;
 					}
 					return {
 						state: sanitizeKitchenState(data.state || createNewUserState()),
@@ -2909,6 +2901,7 @@
 						method: 'PUT',
 						headers: {
 							'Content-Type': 'application/json',
+							...identityHeaders(owner),
 							...(etag ? { 'If-Match': etag } : { 'If-None-Match': '*' })
 						},
 						body: JSON.stringify({
@@ -2919,29 +2912,15 @@
 					});
 					const data = await response.json();
 					if (!response.ok) {
-						if (response.status === 401 && managedAuth) {
-							clearManagedIdentity();
-							renewManagedSession({ status: 401 });
-						} else if (
-							isLocalSessionExpiredResponse({
-								status: response.status,
-								managedAuth,
-								user,
-								data
-							})
-						) {
-							markSessionExpired(true);
+						if (isIdentityMismatch(response.status, data?.code)) {
+							handleIdentityMismatch(false);
 						}
 						throw Object.assign(new Error(data.error || 'Could not sync your kitchen.'), {
 							status: response.status,
-							code: data.code
+							...(typeof data?.code === 'string' ? { code: data.code } : {})
 						});
 					}
-					const nextEtag = response.headers.get('etag') || '';
-					if (user?.id === owner.id && user?.householdId === owner.householdId) {
-						stateEtag = data.state ? nextEtag || null : null;
-					}
-					return { state: sanitizeKitchenState(data.state || state), etag: nextEtag };
+					return { state: data.state, etag: response.headers.get('etag') || '' };
 				}
 			})
 		});
@@ -3249,7 +3228,8 @@
 		}
 	}
 	async function reconnectKitchen() {
-		kitchenPersistence?.flush();
+		const previousUserId = user?.id ?? null;
+		const previousHouseholdId = user?.householdId ?? null;
 		try {
 			await runReconnectWorkflow({
 				hadPreviousUser: Boolean(user),
@@ -3278,6 +3258,21 @@
 				},
 				retrySync: () => retrySync()
 			});
+			if (user && (user.id !== previousUserId || user.householdId !== previousHouseholdId)) {
+				if (modal === 'delete' && user.id !== previousUserId) {
+					modal = '';
+					error = '';
+				} else if (
+					modal === 'household' ||
+					modal === 'leave' ||
+					modal === 'confirmJoin' ||
+					modal === 'removeMember'
+				) {
+					modal = 'household';
+					error = '';
+					void refreshHousehold().catch(() => {});
+				}
+			}
 		} catch (e) {
 			if ((e as { status?: number })?.status === 401 && sessionExpired) return;
 			const message = (e as Error).message || 'Could not reconnect your kitchen.';
@@ -3312,11 +3307,37 @@
 		kitchenPersistence?.flush();
 		await writeChain;
 		if (user && kitchenSync) {
-			kitchenSync.stage(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))));
-			await kitchenSync.sync();
-			if (kitchenSync.hasPending())
-				throw new Error(
-					'Sync or back up your pending kitchen changes before switching accounts or households.'
+			const expectedUser = $state.snapshot(user) as User;
+			const mismatchBefore = identityMismatchSeq;
+			const sanitized = sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen)));
+			const sanitizedJson = JSON.stringify(sanitized);
+			const isSyncEcho =
+				(pendingSyncEchoJson !== null && sanitizedJson === pendingSyncEchoJson) ||
+				(unmodifiedSyncEchoJson !== null && sanitizedJson === unmodifiedSyncEchoJson);
+			pendingSyncEchoJson = null;
+			if (!isSyncEcho) unmodifiedSyncEchoJson = null;
+			kitchenSync.stage(sanitized, isSyncEcho ? { echo: true } : undefined);
+			if (online) await kitchenSync.sync();
+			if (
+				identityMismatchSeq !== mismatchBefore ||
+				!user ||
+				user.id !== expectedUser.id ||
+				user.householdId !== expectedUser.householdId
+			) {
+				if (identityMismatchSeq !== mismatchBefore) {
+					notify('Your household changed in another tab. Checking for updates.');
+				}
+				throw Object.assign(new Error(IDENTITY_MISMATCH_MESSAGE), {
+					status: 409,
+					code: IDENTITY_MISMATCH_CODE
+				});
+			}
+			if (kitchenSync.snapshot() && !options?.allowUnsynced && !kitchenSync.hasMatchingBackup?.()) {
+				throw Object.assign(
+					new Error(
+						'Sync or back up your pending kitchen changes before switching accounts or households.'
+					),
+					{ code: 'unsynced_changes' }
 				);
 			}
 		}
@@ -3580,16 +3601,46 @@
 		restoreGuestSession();
 	}
 	async function logout(eventOrOptions?: Event | { discardUnsynced?: boolean }) {
-		cancelAllAIWorkflows();
+		cancelScan(true);
+		if (managedAuth) {
+			if (!providerLogoutUrl) return;
+			try {
+				await flushKitchen();
+			} catch (e) {
+				if (
+					isIdentityMismatch(
+						(e as { status?: number })?.status ?? 0,
+						(e as { code?: unknown })?.code
+					)
+				) {
+					return;
+				}
+				notify('Signing out. The latest edits may still be syncing.');
+			}
+			clearManagedIdentity();
+			window.location.assign(providerLogoutUrl);
+			return;
+		}
 		const discardUnsynced = Boolean(
 			eventOrOptions &&
 			typeof eventOrOptions === 'object' &&
 			'discardUnsynced' in eventOrOptions &&
 			eventOrOptions.discardUnsynced
 		);
-		if (managedAuth) {
-			if (!providerLogoutUrl) return;
-			if (!sessionExpired) {
+		const departingUser = user ? ($state.snapshot(user) as User) : null;
+		try {
+			syncing = true;
+			clearTimeout(saveTimer);
+			await flushKitchen({ allowUnsynced: discardUnsynced });
+			if (
+				departingUser &&
+				(!user || user.id !== departingUser.id || user.householdId !== departingUser.householdId)
+			) {
+				return;
+			}
+			const hadBackedUpPending = Boolean(!discardUnsynced && kitchenSync?.snapshot());
+			let loggedOutOnServer = false;
+			if (online) {
 				try {
 					await flushKitchen();
 				} catch {
@@ -3605,8 +3656,11 @@
 			if (online) {
 				await request('/api/auth', { action: 'logout' }).catch(() => {});
 			}
-			if (discardUnsynced && user) {
-				kitchenSync?.discardPending?.($state.snapshot(user));
+			if (departingUser && user && user.id !== departingUser.id) {
+				return;
+			}
+			if (discardUnsynced && departingUser) {
+				kitchenSync?.discardPending?.(departingUser);
 			}
 			clearSignedInBrowserState();
 			modal = '';
@@ -3653,6 +3707,12 @@
 				mobileNav = false;
 				if (modal !== 'settings') openModal('settings');
 				scheduleAutoSyncIfReady();
+				return;
+			}
+			if (
+				isIdentityMismatch((e as { status?: number })?.status ?? 0, (e as { code?: unknown })?.code)
+			) {
+				pendingUnsyncedExit = null;
 				return;
 			}
 			scheduleAutoSyncIfReady();
@@ -5473,7 +5533,9 @@
 					voiceError = message;
 					notify(message);
 				}
-			}
+			},
+			identity: () => user,
+			identityMismatch: () => handleIdentityMismatch(false)
 		});
 		voiceCapture = capture;
 		void tick().then(() => {
@@ -6668,11 +6730,21 @@
 		}
 	) {
 		let mutated = false;
-		cancelAllAIWorkflows();
+		let rosterApplied = false;
+		const departingUser = user ? ($state.snapshot(user) as User) : null;
 		syncing = true;
 		try {
 			clearTimeout(saveTimer);
 			await flushKitchen({ allowUnsynced: options?.allowUnsynced });
+			if (
+				departingUser &&
+				(!user || user.id !== departingUser.id || user.householdId !== departingUser.householdId)
+			) {
+				throw Object.assign(new Error(IDENTITY_MISMATCH_MESSAGE), {
+					status: 409,
+					code: IDENTITY_MISMATCH_CODE
+				});
+			}
 			pendingUnsyncedExit = null;
 			await runHouseholdTransition({
 				mutateHousehold,
@@ -6796,6 +6868,9 @@
 				return;
 			}
 			joinDiscardConfirmed = false;
+			if (isIdentityMismatch(err.status ?? 0, err.code)) {
+				pendingUnsyncedExit = null;
+			}
 			error = err.message;
 			if (modal === 'household') {
 				await tick();
@@ -7445,16 +7520,8 @@
 					? syncHasConfirmedBaseline || Boolean(kitchenSync?.hasConfirmedBaseline())
 					: undefined,
 				storage: currentUser ? safeBrowserStorage('localStorage') : null,
-				fetcher: currentUser
-					? async (input, init) => {
-							const response = await fetch(input, init);
-							if (response.status === 401 && !managedAuth && user) {
-								sessionExpiryNotified = true;
-								markSessionExpired(false);
-							}
-							return response;
-						}
-					: undefined
+				fetcher: currentUser ? fetch : undefined,
+				onIdentityMismatch: () => handleIdentityMismatch(false)
 			});
 			if (
 				currentUser &&
@@ -7512,6 +7579,7 @@
 			return;
 		}
 		formSubmitted = false;
+		const departingUser = user ? ($state.snapshot(user) as User) : null;
 		busy = true;
 		try {
 			syncing = true;
@@ -7520,12 +7588,35 @@
 			cancelAllAIWorkflows();
 			await writeChain;
 			await request('/api/auth', { action: 'deleteAccount', password: deletePassword });
-			clearTimeout(saveTimer);
-			kitchenPersistence?.cancel();
-			cancelAllAIWorkflows();
-			if (user) {
-				const store = safeBrowserStorage('localStorage');
-				if (store) clearAccountStorage(store, user.id);
+			if (departingUser && (!user || user.id !== departingUser.id)) {
+				syncing = false;
+				return;
+			}
+			cancelScan(true);
+			if (departingUser) {
+				try {
+					const store = safeBrowserStorage('localStorage');
+					if (store) {
+						const encodedId = encodeURIComponent(departingUser.id);
+						for (const key of Object.keys(store)) {
+							if (
+								key.startsWith('flavorithm-') &&
+								(key.includes(`:${departingUser.id}:`) || key.includes(`:${encodedId}:`))
+							)
+								store.removeItem(key);
+						}
+					}
+				} catch {
+					// Ignore blocked browser storage when clearing account keys.
+				}
+			}
+			kitchenSync?.clearContext();
+			clearPinnedButlerRecipe();
+			clearHouseholdViewState();
+			try {
+				safeBrowserStorage('localStorage')?.removeItem('flavorithm-last-account');
+			} catch {
+				// Ignore blocked browser storage.
 			}
 			user = null;
 			hasDetachedRecovery = false;
@@ -7549,7 +7640,14 @@
 			notify('Your account and personal data have been deleted.');
 		} catch (e) {
 			syncing = false;
-			error = (e as Error).message;
+			if (
+				!isIdentityMismatch(
+					(e as { status?: number })?.status ?? 0,
+					(e as { code?: unknown })?.code
+				)
+			) {
+				scheduleAutoSyncIfReady();
+			}
 			await tick();
 			focusFirstInvalid(dialogFormEl);
 		} finally {
@@ -7789,6 +7887,11 @@
 				error = '';
 				scheduleAutoSyncIfReady();
 				return;
+			}
+			if (
+				isIdentityMismatch((e as { status?: number })?.status ?? 0, (e as { code?: unknown })?.code)
+			) {
+				pendingUnsyncedExit = null;
 			}
 			error = (e as Error).message;
 		} finally {
@@ -10034,43 +10137,20 @@
 			if (stored && stored !== selected!) {
 				applyRecipeRating(stored, undefined, n);
 			}
-			close={closeRecipeDetail}
-			save={() => saveRecipe(selected!)}
-			shop={(servings) =>
-				shoppingFor(
-					[selected!],
-					[{ id: crypto.randomUUID(), recipeId: selected!.id, date: '', slot: '', servings }],
-					`recipe:${selected!.id}`
-				)}
-			plan={(servings) => planRecipe(selected!, servings)}
-			cook={(servings) => openRecipeCookDialog(selected!, servings)}
-			share={(servings) => void shareRecipe(selected!, servings)}
-			duplicate={(servings) => openDuplicateRecipe(selected!, servings)}
-			onaskbasil={(servings) => askBasilFromRecipe(selected!, servings)}
-			nutrition={refreshNutrition}
-			{cancelNutrition}
-			edit={() => openRecipeEditor(selected!)}
-			remove={() => askDeleteRecipe(selected!)}
-			toggleHidden={() => toggleRecipeHidden(selected!)}
-			filterByTag={(tag) => applyTagBadge(tag, true)}
-			filterByCuisine={(cuisine) => applyCuisineBadge(cuisine, true)}
-			activeTags={selectedTags}
-			activeCuisine={selectedCuisine}
-			busy={nutritionBusy && nutritionRecipeId === selected.id}
-			rate={(n) => {
-				if (!requireActiveHouseholdSession()) return;
-				if (!selected) return;
-				kitchen.preferences.ratings = applyRecipeRating(selected, kitchen.preferences.ratings, n);
-				const stored = kitchen.recipes.find((item) => item.id === selected!.id);
-				if (stored && stored !== selected) {
-					applyRecipeRating(stored, undefined, n);
-				}
-				kitchen.recipes = [...kitchen.recipes];
-				notify(
-					n === undefined
-						? 'Rating cleared.'
-						: 'Rating saved. Future recipes will use your feedback.'
-				);
+			kitchen.recipes = [...kitchen.recipes];
+			notify(
+				n === undefined ? 'Rating cleared.' : 'Rating saved. Future recipes will use your feedback.'
+			);
+		}}
+	/>{/if}
+{#if editingRecipe}{#key editingRecipe.id}<RecipeEditor
+			recipe={editingRecipe}
+			mode={editingRecipeMode}
+			canUploadCover={Boolean(user) && online}
+			identity={user}
+			cancel={() => {
+				editingRecipe = null;
+				editingRecipeMode = 'edit';
 			}}
 		/>
 	</div>{/if}
@@ -10592,113 +10672,65 @@
 							<p class="muted">
 								Keeps this browser signed in and signs out sessions on other devices.
 							</p>
-							<form
-								novalidate
-								class="account-form"
-								bind:this={passwordFormEl}
-								onsubmit={submitPasswordChange}
-							>
-								<FormField
-									id="change-current-password"
-									label="Current password"
-									error={currentPasswordError}
-									errorId={passwordError ? 'password-form-error' : undefined}
-									invalid={Boolean(currentPasswordError || passwordError)}
-									alert={!passwordError}
-								>
-									{#snippet children(field)}
-										<input
-											type="password"
-											maxlength="128"
-											autocomplete="current-password"
-											bind:value={currentPassword}
-											{...field}
-										/>
-									{/snippet}
-								</FormField>
-								<FormField
-									id="change-new-password"
-									label="New password"
-									help="Use between 10 and 128 characters."
-									error={newPasswordError}
-									errorId={passwordError ? 'password-form-error' : undefined}
-									invalid={Boolean(newPasswordError || passwordError)}
-									alert={!passwordError}
-								>
-									{#snippet children(field)}
-										<input
-											type="password"
-											maxlength="128"
-											autocomplete="new-password"
-											bind:value={newPassword}
-											{...field}
-										/>
-									{/snippet}
-								</FormField>
-								<FormField
-									id="change-confirm-password"
-									label="Confirm new password"
-									error={confirmPasswordError}
-									errorId={passwordError ? 'password-form-error' : undefined}
-									invalid={Boolean(confirmPasswordError || passwordError)}
-									alert={!passwordError}
-								>
-									{#snippet children(field)}
-										<input
-											type="password"
-											maxlength="128"
-											autocomplete="new-password"
-											bind:value={confirmNewPassword}
-											{...field}
-										/>
-									{/snippet}
-								</FormField>
-								{#if passwordError}<p class="error" id="password-form-error" role="alert">
-										{passwordError}
-									</p>{/if}
-								<button type="submit" class="secondary" use:busyAction={passwordBusy}
-									>{passwordBusy ? 'Updating password…' : 'Update password'}</button
-								>
-							</form>
-						</div>{/if}{/if}
-				<div class="settings-section">
-					<VoiceSettings
-						bind:provider={voiceProvider}
-						bind:model={voiceModel}
-						bind:apiKey={voiceApiKey}
-						localAvailable={localVoiceAvailable}
-						checking={localVoiceChecking}
-						userId={user?.id}
-					/>
-				</div>
-				<div class="settings-section intelligence-settings">
-					<AIConnection
-						bind:preferences={kitchen.preferences}
-						bind:apiKey
-						{providers}
-						{accountModels}
-						{chatGPT}
-						activeAccount={activeChatGPTAccount}
-						signedIn={Boolean(user) && !sessionExpired}
-						{managedAuth}
-						busy={connectionBusy}
-						loading={catalogLoading}
-						{catalogError}
-						authorizationUrl={chatGPTAuthorizationUrl}
-						device={chatGPTDevice}
-						oncancel={cancelChatGPTDevice}
-						oncopycode={copyChatGPTDeviceCode}
-						onselect={(id) => changeConnection(id)}
-						onaccount={() => changeConnection()}
-						onconnect={connectChatGPT}
-						ondisconnect={disconnectChatGPT}
-						onrefresh={refreshAISettings}
-						onsignin={openAuthentication}
-						onoverride={(enabled) => {
-							if (enabled) void loadModelCatalog();
-						}}
-					/>
-				</div>
+							{#if !managedAuth}
+								{#if user.emailVerified}<p class="muted">
+										Email verification is optional for using your kitchen.
+									</p>{:else}<button
+										class="secondary"
+										aria-describedby={!capabilities.emailDelivery
+											? 'settings-email-delivery-help'
+											: undefined}
+										disabled={!capabilities.emailDelivery || verificationBusy}
+										onclick={sendEmailVerification}
+										>{verificationBusy ? 'Sending…' : 'Send / resend verification email'}</button
+									>{#if !capabilities.emailDelivery}<p
+											class="field-help"
+											id="settings-email-delivery-help"
+										>
+											Email delivery is unavailable. Ask the server operator to configure email
+											delivery.
+										</p>{/if}{/if}
+							{/if}
+						</div>{/if}
+					<div class="settings-section">
+						<VoiceSettings
+							bind:provider={voiceProvider}
+							bind:model={voiceModel}
+							bind:apiKey={voiceApiKey}
+							localAvailable={localVoiceAvailable}
+							userId={user?.id}
+						/>
+					</div>
+					<div class="settings-section intelligence-settings">
+						<AIConnection
+							bind:preferences={kitchen.preferences}
+							bind:apiKey
+							{providers}
+							{accountModels}
+							{chatGPT}
+							activeAccount={activeChatGPTAccount}
+							signedIn={Boolean(user)}
+							{managedAuth}
+							busy={connectionBusy}
+							loading={catalogLoading}
+							{catalogError}
+							authorizationUrl={chatGPTAuthorizationUrl}
+							device={chatGPTDevice}
+							oncancel={cancelChatGPTDevice}
+							oncopycode={copyChatGPTDeviceCode}
+							onselect={(id) => changeConnection(id)}
+							onaccount={() => changeConnection()}
+							onconnect={connectChatGPT}
+							ondisconnect={disconnectChatGPT}
+							onrefresh={refreshAISettings}
+							onsignin={openAuthentication}
+							identity={user}
+							onidentitymismatch={() => handleIdentityMismatch(false)}
+							onoverride={() => {
+								void loadModelCatalog();
+							}}
+						/>
+					</div>
 
 				{#if hasSampleRecords}<div class="settings-section">
 						<h3>Sample data</h3>

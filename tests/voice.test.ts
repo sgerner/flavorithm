@@ -22,6 +22,7 @@ import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
@@ -1729,6 +1730,7 @@ function createVoicePageHarness(options: {
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
@@ -1942,7 +1944,11 @@ test('+page.svelte gates /api/voice probes on auto/local/settings, preserves voi
 		fetchImpl: async (input, init) => {
 			if (String(input) === '/api/voice') {
 				noAbortCalls++;
-				assert.equal(init, undefined);
+				assert.equal(init?.signal, undefined);
+				assert.deepEqual(init?.headers, {
+					'X-Flavorithm-User-Id': 'user-vm',
+					'X-Flavorithm-Household-Id': 'hh-vm'
+				});
 				return Response.json({ localAvailable: true });
 			}
 			return Response.json({ ok: true });

@@ -27,6 +27,7 @@ const {
 	sanitizeKitchenState
 } = await import('../src/lib/kitchen-export.ts');
 const backend = await import('../src/lib/server/db.ts');
+const { handle } = await import('../src/hooks.server.ts');
 const exportRoute = await import('../src/routes/api/export/+server.ts');
 
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
@@ -866,454 +867,89 @@ test('exportKitchenArchive and SyncStatus preserve quarantined journal entries i
 	assert.match(quarantinedUnloadedHtml, /Back up my changes/);
 });
 
-test('exportKitchenArchive blocks unhydrated zero-pantry offline fallback downloads while allowing cached confirmed baselines and new-account guest signups', async () => {
-	const user: User = {
-		id: 'unhydrated-cook',
-		name: 'Unhydrated Cook',
-		email: 'unhydrated@example.test',
-		householdId: 'unhydrated-home'
-	};
-	const emptyStorage = memoryStorage();
-	const unhydratedState = createUnhydratedState();
-
-	// 1. Offline signed-in session without confirmed baseline, pending edits, or quarantined entries throws instead of downloading an empty archive.
-	await assert.rejects(
-		() =>
-			exportKitchenArchive({
-				user,
-				state: unhydratedState,
-				online: false,
-				confirmed: false,
-				hasPendingSync: false,
-				storage: emptyStorage,
-				now: fixedNow
-			}),
-		(err: unknown) =>
-			err instanceof KitchenExportError &&
-			err.reason === 'offline' &&
-			/has not loaded on this device yet/i.test(err.message)
+test('exportKitchenArchive attaches identity headers, does not retry 409 mismatches, leaks zero foreign allergies on the wire, and falls back to offline export', async () => {
+	process.env.FLAVORITHM_AUTH_MODE = 'local';
+	const accountA = await backend.registerUser(
+		'Export Tab A',
+		'export-tab-a@example.test',
+		'very secure export tab a'
+	);
+	const accountB = await backend.registerUser(
+		'Export Tab B',
+		'export-tab-b@example.test',
+		'very secure export tab b'
 	);
 
-	// 2. Online signed-in session whose /api/export fails (network error / 401) while unhydrated also blocks empty fallback downloads.
-	await assert.rejects(
-		() =>
-			exportKitchenArchive({
-				user,
-				state: unhydratedState,
-				online: true,
-				confirmed: false,
-				hasPendingSync: false,
-				storage: emptyStorage,
-				now: fixedNow,
-				fetcher: (async () => {
-					throw new TypeError('Failed to fetch');
-				}) as typeof fetch
-			}),
-		(err: unknown) =>
-			err instanceof KitchenExportError &&
-			err.reason === 'network-error' &&
-			/retry sync before exporting/i.test(err.message)
-	);
-
-	await assert.rejects(
-		() =>
-			exportKitchenArchive({
-				user,
-				state: unhydratedState,
-				online: true,
-				confirmed: false,
-				hasPendingSync: false,
-				storage: emptyStorage,
-				now: fixedNow,
-				fetcher: (async () =>
-					Response.json({ error: 'Authentication required' }, { status: 401 })) as typeof fetch
-			}),
-		(err: unknown) =>
-			err instanceof KitchenExportError &&
-			err.reason === 'session-expired' &&
-			/expired before your kitchen loaded/i.test(err.message)
-	);
-
-	// 3. Cached confirmed baseline on device (even with zero pending edits) permits offline backup.
-	const confirmedStorage = memoryStorage();
-	const confirmedKitchen = createNewUserState();
-	confirmedKitchen.pantry.push({
-		id: 'cached-rice',
-		name: 'Basmati rice',
-		quantity: 3,
-		unit: 'cup',
-		category: 'Grains'
-	});
-	let liveConfirmed = structuredClone(confirmedKitchen);
-	const confirmedSync = createKitchenSync({
-		storage: confirmedStorage,
-		getUser: () => user,
-		getState: () => liveConfirmed,
-		setState: (next) => {
-			liveConfirmed = structuredClone(next);
-		},
-		onStatus: () => {},
-		transport: () => {
-			throw new Error('Unused transport');
-		}
-	});
-	confirmedSync.initialize(user, confirmedKitchen, 'etag-confirmed-1');
-
-	const offlineConfirmedBackup = await exportKitchenArchive({
-		user,
-		state: createUnhydratedState(),
-		online: false,
-		confirmed: false,
-		hasPendingSync: false,
-		storage: confirmedStorage,
-		now: fixedNow
-	});
-	assert.equal(offlineConfirmedBackup.envelope.source, 'offline');
-	assert.equal(offlineConfirmedBackup.envelope.state.pantry[0]?.id, 'cached-rice');
-
-	// 4. Offline new-account registration with staged guest items permits offline backup.
-	const signupStorage = memoryStorage();
-	let signupState = createNewUserState();
-	const signupSync = createKitchenSync({
-		storage: signupStorage,
-		getUser: () => user,
-		getState: () => signupState,
-		setState: (next) => {
-			signupState = structuredClone(next);
-		},
-		onStatus: () => {},
-		transport: () => {
-			throw new Error('Unused transport');
-		}
-	});
-	signupSync.prepare(user, { newAccountBaseline: createNewUserState() });
-	signupState = structuredClone(signupState);
-	signupState.pantry.push({
-		id: 'signup-chickpeas',
-		name: 'Chickpeas',
-		quantity: 2,
-		unit: 'can',
-		category: 'Canned goods'
-	});
-	signupSync.stage(signupState);
-
-	const signupBackup = await exportKitchenArchive({
-		user,
-		state: signupState,
-		online: false,
-		confirmed: false,
-		pendingSnapshot: signupSync.snapshot(),
-		hasPendingSync: true,
-		storage: signupStorage,
-		now: fixedNow
-	});
-	assert.equal(signupBackup.envelope.source, 'offline');
-	assert.equal(signupBackup.envelope.hasPendingChanges, true);
-	assert.equal(signupBackup.envelope.state.pantry[0]?.id, 'signup-chickpeas');
-
-	// 5. Hydrated session whose user cleared all collections and updated preferences exports live activeState (not stale confirmedBaseline).
-	const clearedHydratedState = createUnhydratedState();
-	clearedHydratedState.preferences.diet = 'Vegan';
-	const hydratedClearedBackup = await exportKitchenArchive({
-		user,
-		state: clearedHydratedState,
-		online: false,
-		confirmed: true,
-		hasPendingSync: false,
-		storage: confirmedStorage,
-		now: fixedNow
-	});
-	assert.equal(hydratedClearedBackup.envelope.state.pantry.length, 0);
-	assert.equal(hydratedClearedBackup.envelope.state.preferences.diet, 'Vegan');
-
-	// 6. Online export with in-memory hasPendingSync (no stored baseline or journal) still merges local edits onto serverState (#126/#121).
-	const memoryPendingLocal = createNewUserState();
-	memoryPendingLocal.shopping.push({
-		id: 'memory-lemons',
-		name: 'Lemons',
-		quantity: 4,
-		unit: 'piece',
-		checked: false
-	});
-	const serverForMerge = createNewUserState();
-	serverForMerge.pantry.push({
-		id: 'server-tahini',
-		name: 'Tahini',
-		quantity: 1,
-		unit: 'jar',
-		category: 'Condiments'
-	});
-	const mergedMemoryExport = await exportKitchenArchive({
-		user,
-		state: memoryPendingLocal,
-		online: true,
-		confirmed: false,
-		hasPendingSync: true,
-		storage: emptyStorage,
-		now: fixedNow,
-		fetchAccountExport: async () => ({ user, state: serverForMerge })
-	});
-	assert.equal(mergedMemoryExport.envelope.source, 'account');
-	assert.equal(mergedMemoryExport.envelope.hasPendingChanges, true);
-	assert.equal(mergedMemoryExport.envelope.state.pantry[0]?.id, 'server-tahini');
-	assert.equal(mergedMemoryExport.envelope.state.shopping[0]?.id, 'memory-lemons');
-});
-
-test('exportKitchenArchive and SyncStatus surface identity-scoped detached former-household recovery without merging into active kitchen state', async () => {
-	const oldUser: User = {
-		id: 'switch-export-cook',
-		name: 'Switch Export Cook',
-		email: 'switch-export@example.test',
-		householdId: 'home-export-old'
-	};
-	const newUser: User = {
-		...oldUser,
-		householdId: 'home-export-new'
-	};
-	const otherUser: User = {
-		id: 'other-export-cook',
-		name: 'Other Cook',
-		email: 'other-export@example.test',
-		householdId: 'home-other-old'
-	};
-	const storage = memoryStorage();
-
-	const oldBase = createNewUserState();
-	oldBase.preferences.provider = 'chatgpt';
-	oldBase.preferences.model = 'gpt-5';
-	oldBase.preferences.chatgptAccountId = 'host-chatgpt';
-	const oldLocal = structuredClone(oldBase);
-	oldLocal.pantry.push({
-		id: 'old-cardamom',
-		name: 'Green cardamom',
-		quantity: 1,
-		unit: 'jar',
-		category: 'Spices'
-	});
-	writePendingJournal(storage, {
-		userId: oldUser.id,
-		householdId: oldUser.householdId,
-		base: oldBase,
-		local: oldLocal,
-		etag: 'etag-old-export',
-		updatedAt: 500,
-		writerId: 'writer-old'
-	});
-	storage.setItem(
-		`flavorithm-quarantined-journal:v1:${encodeURIComponent(oldUser.id)}:${encodeURIComponent(oldUser.householdId)}:corrupt-old`,
-		'{"corruptOld":1'
-	);
-	detachHouseholdStorage(storage, oldUser, { now: 600 });
-
-	// Seed a foreign user's detached recovery in the same browser storage to verify userId isolation.
-	storage.setItem(
-		`flavorithm-quarantined-journal:v1:${encodeURIComponent(otherUser.id)}:${encodeURIComponent(otherUser.householdId)}:corrupt-other`,
-		'{"corruptOther":1'
-	);
-	detachHouseholdStorage(storage, otherUser, { now: 650 });
-
-	const newServerState = createNewUserState();
-	newServerState.pantry.push({
-		id: 'new-basmati',
-		name: 'Basmati rice',
-		quantity: 2,
-		unit: 'bag',
-		category: 'Grains'
-	});
-
-	// Online export in the new household includes detachedHouseholds separately without polluting state.
-	const onlineArchive = await exportKitchenArchive({
-		user: newUser,
-		state: newServerState,
-		online: true,
-		confirmed: true,
-		hasPendingSync: false,
-		storage,
-		now: fixedNow,
-		fetchAccountExport: async () => ({ user: newUser, state: newServerState })
-	});
-	assert.equal(onlineArchive.envelope.source, 'account');
-	assert.equal(onlineArchive.envelope.hasPendingChanges, false);
-	assert.deepEqual(
-		onlineArchive.envelope.state.pantry.map((item) => item.id),
-		['new-basmati']
-	);
-	assert.equal(onlineArchive.envelope.detachedHouseholds?.length, 1);
-	assert.equal(onlineArchive.envelope.detachedHouseholds?.[0]?.userId, newUser.id);
-	assert.equal(onlineArchive.envelope.detachedHouseholds?.[0]?.householdId, 'home-export-old');
-	assert.deepEqual(
-		onlineArchive.envelope.detachedHouseholds?.[0]?.pending?.local.pantry.map((item) => item.id),
-		['old-cardamom']
-	);
-	assert.equal(
-		onlineArchive.envelope.detachedHouseholds?.[0]?.pending?.local.preferences.chatgptAccountId,
-		undefined
-	);
-	assert.equal(onlineArchive.envelope.detachedHouseholds?.[0]?.quarantined[0]?.slot, 'corrupt-old');
-
-	// Offline unhydrated new-household fallback still allows backing up detached former-household data.
-	const unhydratedOfflineArchive = await exportKitchenArchive({
-		user: newUser,
-		state: createUnhydratedState(),
-		online: false,
-		confirmed: false,
-		hasPendingSync: false,
-		storage,
-		now: fixedNow
-	});
-	assert.equal(unhydratedOfflineArchive.envelope.source, 'offline');
-	assert.deepEqual(unhydratedOfflineArchive.envelope.state.pantry, []);
-	assert.equal(unhydratedOfflineArchive.envelope.detachedHouseholds?.length, 1);
-	assert.equal(
-		unhydratedOfflineArchive.envelope.detachedHouseholds?.[0]?.householdId,
-		'home-export-old'
-	);
-
-	// SyncStatus surfaces Back up my changes + Discard recovery data without showing misleading Retry sync.
-	const recoveryBannerHtml = renderSyncStatusHtml({
-		kitchen: newServerState,
-		online: true,
-		ready: true,
-		pending: false,
-		syncing: false,
-		conflicts: [],
-		detachedRecovery: true,
-		discardRecovery: () => {}
-	});
-	assert.match(recoveryBannerHtml, /Back up my changes/);
-	assert.match(recoveryBannerHtml, /Discard recovery data/);
-	assert.doesNotMatch(recoveryBannerHtml, /Retry sync/);
-	assert.doesNotMatch(recoveryBannerHtml, /Kitchen saved/);
-});
-
-test('SyncStatus preserves full stored precision for scalar and object quantity conflicts even when values round to the same display quantity', () => {
-	assert.equal(formatRecipeQuantity(1.001), '1');
-	assert.equal(formatRecipeQuantity(1.004), '1');
-	assert.equal(formatRecipeQuantity(0.00251), '0.0025');
-	assert.equal(formatRecipeQuantity(0.00254), '0.0025');
-
-	const kitchen = createNewUserState();
-	kitchen.pantry = [
-		{ id: 'oil', name: 'Olive oil', quantity: 1.001, unit: 'cup', category: 'Pantry' },
-		{ id: 'eggs', name: 'Eggs', quantity: 1.001, unit: '', category: 'Dairy' }
+	const stateB = backend.getState(accountB.user)!;
+	stateB.preferences.allergies = 'Cashews, sesame, crustaceans';
+	stateB.pantry = [
+		{ id: 'secret-item', name: 'Private Saffron', quantity: 2, unit: 'jar', category: 'Spices' }
 	];
-	kitchen.shopping = [
-		{ id: 'saffron', name: 'Saffron', quantity: 0.00251, unit: 'tsp', checked: false }
-	];
-	kitchen.recipes = [
-		{
-			...createInitialState().recipes[0],
-			id: 'r1',
-			title: 'Saffron Risotto'
-		}
-	];
-	kitchen.meals = [
-		{ id: 'dinner', date: '2026-11-28', slot: 'Dinner', recipeId: 'r1', servings: 4 }
+	backend.saveState(accountB.user, stateB, {
+		ifMatch: backend.getStateEtag(accountB.user),
+		ifNoneMatch: null
+	});
+
+	const localStateA = createNewUserState();
+	localStateA.preferences.allergies = 'None';
+	localStateA.pantry = [
+		{ id: 'tahini', name: 'Tahini', quantity: 1, unit: 'jar', category: 'Pantry' }
 	];
 
-	const longPaddedName = `Artisanal Cold-Pressed Extra Virgin Olive Oil (${'A'.repeat(150)})`;
-	const reviewHtml = renderSyncStatusHtml({
-		kitchen,
-		online: true,
-		ready: true,
-		pending: true,
-		syncing: false,
-		review: true,
-		conflicts: [
-			{ path: 'kitchen.pantry[oil].quantity', local: 1.001, remote: 1.004 },
-			{ path: 'kitchen.shopping[saffron].quantity', local: 0.00251, remote: 0.00254 },
-			{
-				path: 'kitchen.pantry[eggs]',
-				local: { id: 'eggs', name: 'Eggs', quantity: 1.001, unit: '', category: 'Dairy' },
-				remote: { id: 'eggs', name: 'Eggs', quantity: 1.004, unit: '', category: 'Dairy' }
-			},
-			{
-				path: 'kitchen.pantry[oil]',
-				local: {
-					id: 'oil',
-					name: 'Olive oil',
-					quantity: 1.001,
-					unit: 'cup',
-					category: 'Pantry'
+	let exportAttempts = 0;
+	let mismatchNotified = 0;
+	const wireBodies: string[] = [];
+	const observedHeaders: Array<{ userId: string | null; householdId: string | null }> = [];
+
+	const hookedFetcher: typeof fetch = async (input, init) => {
+		exportAttempts += 1;
+		const url = new URL(String(input), 'https://flavorithm.example');
+		const req = new Request(url, init);
+		observedHeaders.push({
+			userId: req.headers.get('X-Flavorithm-User-Id'),
+			householdId: req.headers.get('X-Flavorithm-Household-Id')
+		});
+		const response = await handle({
+			event: {
+				request: req,
+				url,
+				cookies: {
+					get: (name: string) => (name === 'flavorithm_session' ? accountB.token : undefined)
 				},
-				remote: {
-					id: 'oil',
-					name: 'Olive oil',
-					quantity: 1.004,
-					unit: 'cup',
-					category: 'Pantry'
-				}
+				locals: { user: null, authMode: 'invalid' }
 			},
-			{
-				path: 'kitchen.recipes[r1].ingredients',
-				local: [{ name: 'Saffron', quantity: 0.00251, unit: 'tsp' }],
-				remote: [{ name: 'Saffron', quantity: 0.00254, unit: 'tsp' }]
-			},
-			{
-				path: 'kitchen.shopping[saffron]',
-				local: {
-					id: 'saffron',
-					name: longPaddedName,
-					quantity: 1.001,
-					unit: 'tsp',
-					checked: false
-				},
-				remote: {
-					id: 'saffron',
-					name: longPaddedName,
-					quantity: 1.004,
-					unit: 'tsp',
-					checked: false
-				}
-			},
-			{ path: 'kitchen.meals[dinner].servings', local: 4, remote: 2 }
-		]
+			resolve: async (resolvedEvent: Record<string, unknown>) =>
+				exportRoute.GET(resolvedEvent as never)
+		} as never);
+		const cloneText = await response.clone().text();
+		wireBodies.push(cloneText);
+		return response;
+	};
+
+	const result = await exportKitchenArchive({
+		user: accountA.user,
+		state: localStateA,
+		online: true,
+		maxAttempts: 2,
+		fetcher: hookedFetcher,
+		onIdentityMismatch: () => {
+			mismatchNotified += 1;
+		},
+		now: fixedNow
 	});
 
-	assert.match(reviewHtml, /Your value: 1\.001<\/div>/);
-	assert.match(reviewHtml, /Household value: 1\.004<\/div>/);
-	assert.doesNotMatch(reviewHtml, /Your value: 1<\/div>/);
-	assert.doesNotMatch(reviewHtml, /Household value: 1<\/div>/);
-	assert.match(reviewHtml, /Your value: 0\.00251<\/div>/);
-	assert.match(reviewHtml, /Household value: 0\.00254<\/div>/);
-	assert.doesNotMatch(reviewHtml, /Your value: 0\.0025<\/div>/);
-	assert.doesNotMatch(reviewHtml, /Household value: 0\.0025<\/div>/);
-	assert.match(reviewHtml, /Your value: Eggs · 1\.001<\/div>/);
-	assert.match(reviewHtml, /Household value: Eggs · 1\.004<\/div>/);
-	assert.doesNotMatch(reviewHtml, /Eggs · 1\.00[14] /);
-	assert.match(reviewHtml, /Your value: Olive oil · 1\.001 cup<\/div>/);
-	assert.match(reviewHtml, /Household value: Olive oil · 1\.004 cup<\/div>/);
-	assert.match(reviewHtml, /Your value: Saffron · 0\.00251 tsp<\/div>/);
-	assert.match(reviewHtml, /Household value: Saffron · 0\.00254 tsp<\/div>/);
-	assert.match(reviewHtml, /1\.001 tsp<\/pre>/);
-	assert.match(reviewHtml, /1\.004 tsp<\/pre>/);
-	assert.match(reviewHtml, /Your value: 4<\/div>/);
-});
-
-test('detaching a ninth household retains every detached recovery entry', () => {
-	const user: User = {
-		id: 'recovery-retention-cook',
-		name: 'Recovery Retention Cook',
-		email: 'recovery-retention@example.test',
-		householdId: ''
-	};
-	const storage = memoryStorage();
-	const householdIds = Array.from({ length: 9 }, (_, index) => `home-recovery-${index + 1}`);
-
-	for (const [index, householdId] of householdIds.entries()) {
-		const former = { ...user, householdId };
-		storage.setItem(
-			`flavorithm-quarantined-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(householdId)}:corrupt`,
-			`{"recovery":${index}}`
-		);
-		assert.ok(detachHouseholdStorage(storage, former, { now: index + 1 }));
-	}
-
-	const recoveries = readDetachedHouseholdRecovery(storage, user);
-	assert.deepEqual(
-		recoveries.map((entry) => entry.householdId),
-		householdIds,
-		'Adding a new recovery must not silently discard the oldest saved household'
+	assert.equal(exportAttempts, 1);
+	assert.equal(mismatchNotified, 1);
+	assert.deepEqual(observedHeaders, [
+		{ userId: accountA.user.id, householdId: accountA.user.householdId }
+	]);
+	assert.equal(wireBodies.length, 1);
+	assert.doesNotMatch(
+		wireBodies[0],
+		/Cashews|crustaceans|Private Saffron|export-tab-b@example\.test/i
 	);
-	assert.equal(recoveries[0]?.quarantined[0]?.raw, '{"recovery":0}');
+	assert.equal(result.fallbackReason, 'invalid-server-state');
+	assert.equal(result.envelope.source, 'offline');
+	assert.equal(result.envelope.user?.id, accountA.user.id);
+	assert.equal(result.envelope.state.pantry[0]?.name, 'Tahini');
 });

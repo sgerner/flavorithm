@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { COVER_PATH, prepareCover } from '#lib/cover-upload.ts';
-	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
+	import { identityHeaders, type TabIdentity } from '#lib/identity-headers.ts';
+	import { recipePlaceholder, recipeImageError } from '#lib/recipe-cover.ts';
 	import { tick, untrack } from 'svelte';
 	import { busyAction, focusHandoff, type FocusTrapOptions } from '#lib/focus.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
@@ -36,16 +37,14 @@
 		recipe,
 		mode = 'edit',
 		canUploadCover = false,
-		returnFocus,
-		fallbackFocus,
+		identity = null,
 		cancel,
 		save
 	}: {
 		recipe: Recipe;
 		mode?: 'create' | 'edit';
 		canUploadCover?: boolean;
-		returnFocus?: FocusTrapOptions['returnFocus'];
-		fallbackFocus?: FocusTrapOptions['fallbackFocus'];
+		identity?: TabIdentity | null;
 		cancel: () => void;
 		save: (recipe: Recipe) => void;
 	} = $props();
@@ -342,7 +341,7 @@
 			const body = await prepareCover(file);
 			const response = await fetch('/api/recipe-covers', {
 				method: 'POST',
-				headers: { 'Content-Type': 'image/jpeg' },
+				headers: { 'Content-Type': 'image/jpeg', ...identityHeaders(identity) },
 				body
 			});
 			const result = await response.json();

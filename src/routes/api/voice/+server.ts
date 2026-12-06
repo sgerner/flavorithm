@@ -1,24 +1,44 @@
 import type { RequestHandler } from './$types';
-import { ApiError, assertSameOrigin, consumeRateLimit } from '#lib/server/db.ts';
+import {
+	ApiError,
+	assertIdentityPreconditions,
+	assertSameOrigin,
+	consumeRateLimit
+} from '#lib/server/db.ts';
 import { probeLocalWhisper, transcribeVoice } from '#lib/server/voice.ts';
 import { MAX_WAV_BYTES } from '#lib/voice-config.ts';
 const headers = { 'cache-control': 'no-store' };
-export const GET: RequestHandler = async ({ locals, fetch: eventFetch, request }) => {
-	if (!locals.user)
+export const GET: RequestHandler = async ({ locals, fetch: eventFetch, request, url }) => {
+	try {
+		if (!locals.user)
+			return Response.json(
+				{ error: 'Sign in to configure voice input.' },
+				{ status: 401, headers }
+			);
+		assertIdentityPreconditions(locals.user, { request, url });
 		return Response.json(
-			{ error: 'Sign in to configure voice input.', code: 'session_expired' },
-			{ status: 401, headers }
+			{ localAvailable: await probeLocalWhisper(eventFetch ?? fetch, request?.signal) },
+			{ headers }
 		);
-	return Response.json(
-		{ localAvailable: await probeLocalWhisper(eventFetch ?? fetch, request?.signal) },
-		{ headers }
-	);
+	} catch (error) {
+		if (error instanceof ApiError && error.status === 409 && error.code === 'identity_mismatch') {
+			return Response.json({ error: error.message, code: error.code }, { status: 409 });
+		}
+		return Response.json(
+			{
+				error:
+					error instanceof ApiError ? error.message : 'Voice configuration could not be checked.',
+				...(error instanceof ApiError && error.code ? { code: error.code } : {})
+			},
+			{ status: error instanceof ApiError ? error.status : 500, headers }
+		);
+	}
 };
-export const POST: RequestHandler = async ({ request, locals, fetch }) => {
+export const POST: RequestHandler = async ({ request, locals, fetch, url }) => {
 	try {
 		assertSameOrigin(request);
-		if (!locals.user)
-			throw new ApiError(401, 'Sign in to use voice transcription.', 'session_expired');
+		if (!locals.user) throw new ApiError(401, 'Sign in to use voice transcription.');
+		assertIdentityPreconditions(locals.user, { request, url });
 		consumeRateLimit(`voice:${locals.user.id}`, 30, 60 * 60 * 1000);
 		const contentType = request.headers.get('content-type') || '';
 		if (!contentType.startsWith('multipart/form-data;'))
@@ -54,6 +74,9 @@ export const POST: RequestHandler = async ({ request, locals, fetch }) => {
 		}
 		return Response.json(await transcribeVoice(form, fetch, request.signal), { headers });
 	} catch (error) {
+		if (error instanceof ApiError && error.status === 409 && error.code === 'identity_mismatch') {
+			return Response.json({ error: error.message, code: error.code }, { status: 409 });
+		}
 		return Response.json(
 			{
 				error:

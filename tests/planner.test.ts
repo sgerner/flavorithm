@@ -22,6 +22,7 @@ import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
@@ -194,6 +195,11 @@ function injectPlannerHook(svelteSource: string): string {
 		get statusOwner() { return statusOwner; },
 		notify,
 		logout,
+		flushKitchen,
+		leaveHousehold,
+		get syncing() { return syncing; },
+		get modal() { return modal; },
+		set modal(value: string) { modal = value; },
 		set deletePassword(value: string) { deletePassword = value; },
 		deleteAccount,
 		freshKitchen,
@@ -498,6 +504,10 @@ type PlannerHarnessApi = {
 		actionLabelOrOptions?: string | { actionLabel?: string; owner?: string }
 	) => void;
 	logout: () => Promise<void>;
+	flushKitchen: () => Promise<void>;
+	leaveHousehold: () => Promise<void>;
+	readonly syncing: boolean;
+	modal: string;
 	deletePassword: string;
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
 	freshKitchen: () => void;
@@ -727,6 +737,7 @@ function createModuleMap() {
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
@@ -7201,5 +7212,230 @@ test('+page.svelte refreshAuth remote household switch retains pending and quara
 		}
 	} finally {
 		harness.dispose();
+	}
+});
+
+test('+page.svelte flushKitchen makes zero network calls on clean tabs, and 409 identity_mismatch resets syncing and reconciles household state', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api, navigatorState, setFetch } = harness;
+		const staleUser: User = {
+			id: 'tab-cook',
+			name: 'Tab Cook',
+			email: 'tab@example.test',
+			householdId: 'shared-home-old'
+		};
+		const updatedUser: User = {
+			...staleUser,
+			householdId: 'starter-home-new'
+		};
+		const cleanBaseline = dataMod.createNewUserState();
+		cleanBaseline.pantry = [
+			{ id: 'lentils', name: 'Red lentils', quantity: 2, unit: 'cup', category: 'Grains' }
+		];
+		const updatedRemoteState = dataMod.createNewUserState();
+		updatedRemoteState.pantry = [
+			{ id: 'chickpeas', name: 'Chickpeas', quantity: 3, unit: 'can', category: 'Canned goods' }
+		];
+
+		api.user = staleUser;
+		api.kitchen = structuredClone(cleanBaseline);
+		api.online = true;
+		navigatorState.onLine = true;
+		api.kitchenLoaded = true;
+		api.initKitchenSyncForTest(staleUser, cleanBaseline, 'etag-clean-1');
+		api.ready = true;
+		// Let initial mount/user effects (such as the one-time /api/voice capability check) settle.
+		await new Promise((resolve) => setImmediate(resolve));
+
+		// 1. Clean tab flushKitchen() performs zero network calls.
+		let cleanFlushCalls = 0;
+		setFetch((async () => {
+			cleanFlushCalls += 1;
+			throw new Error('Clean flushKitchen must not issue network requests');
+		}) as typeof fetch);
+
+		await api.flushKitchen();
+		assert.equal(cleanFlushCalls, 0);
+
+		// 2. Stale leaveHousehold() attaches X-Flavorithm-* headers, resets syncing on 409, and reconciles to new household.
+		const seenCalls: Array<{
+			url: string;
+			method: string;
+			userId: string | null;
+			householdId: string | null;
+		}> = [];
+		setFetch((async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			const headers = new Headers(init?.headers);
+			seenCalls.push({
+				url,
+				method,
+				userId: headers.get('X-Flavorithm-User-Id'),
+				householdId: headers.get('X-Flavorithm-Household-Id')
+			});
+			if (url === '/api/household' && method === 'POST') {
+				return Response.json(
+					{
+						error: 'Your active account or household changed in another tab.',
+						code: 'identity_mismatch'
+					},
+					{ status: 409 }
+				);
+			}
+			if (url === '/api/auth' && method === 'GET') {
+				return Response.json({
+					user: updatedUser,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url === '/api/state' && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: updatedRemoteState,
+						userId: updatedUser.id,
+						householdId: updatedUser.householdId
+					}),
+					{
+						status: 200,
+						headers: { 'Content-Type': 'application/json', etag: '"etag-new-1"' }
+					}
+				);
+			}
+			if (url === '/api/household' && method === 'GET') {
+				return Response.json({
+					members: [
+						{ id: updatedUser.id, name: updatedUser.name, email: updatedUser.email, role: 'owner' }
+					],
+					invites: [],
+					canManage: true
+				});
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch);
+
+		api.modal = 'leave';
+		await api.leaveHousehold();
+		// Allow async reconnectKitchen() chain to settle.
+		for (let i = 0; i < 6; i += 1) {
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+
+		assert.equal(api.syncing, false);
+		assert.equal(seenCalls[0]?.url, '/api/household');
+		assert.equal(seenCalls[0]?.userId, staleUser.id);
+		assert.equal(seenCalls[0]?.householdId, 'shared-home-old');
+		// Auth discovery omits tab precondition headers so reconciliation always succeeds.
+		const authRefreshCall = seenCalls.find(
+			(call) => call.url === '/api/auth' && call.method === 'GET'
+		);
+		assert.ok(authRefreshCall);
+		assert.equal(authRefreshCall.userId, null);
+		assert.equal(api.user?.householdId, 'starter-home-new');
+		assert.equal(api.kitchen.pantry[0]?.name, 'Chickpeas');
+		assert.equal(api.modal, 'household');
+
+		// 3. Stale logout() receiving 409 resets syncing to false and reconciles to the active session user.
+		const secondUser: User = {
+			id: 'other-cook',
+			name: 'Other Cook',
+			email: 'other@example.test',
+			householdId: 'other-home'
+		};
+		api.initKitchenSyncForTest(updatedUser, updatedRemoteState, 'etag-new-1');
+		const logoutCalls: Array<{ url: string; method: string; userId: string | null }> = [];
+		setFetch((async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			const headers = new Headers(init?.headers);
+			logoutCalls.push({ url, method, userId: headers.get('X-Flavorithm-User-Id') });
+			if (url === '/api/auth' && method === 'POST') {
+				return Response.json(
+					{
+						error: 'Your active account or household changed in another tab.',
+						code: 'identity_mismatch'
+					},
+					{ status: 409 }
+				);
+			}
+			if (url === '/api/auth' && method === 'GET') {
+				return Response.json({
+					user: secondUser,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url === '/api/state' && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: dataMod.createNewUserState(),
+						userId: secondUser.id,
+						householdId: secondUser.householdId
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json', etag: '"etag-other"' } }
+				);
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch);
+
+		await api.logout();
+		for (let i = 0; i < 6; i += 1) {
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+		assert.equal(api.syncing, false);
+		assert.equal(logoutCalls[0]?.url, '/api/auth');
+		assert.equal(logoutCalls[0]?.method, 'POST');
+		assert.equal(logoutCalls[0]?.userId, updatedUser.id);
+		assert.equal(api.user?.id, secondUser.id);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('VoiceCapture attaches tab identity headers on POST /api/voice and triggers identityMismatch on 409', async () => {
+	const originalFetch = globalThis.fetch;
+	const seenHeaders: Array<{ userId: string | null; householdId: string | null }> = [];
+	let mismatchCount = 0;
+	const errors: string[] = [];
+
+	globalThis.fetch = (async (_input, init) => {
+		const headers = new Headers(init?.headers);
+		seenHeaders.push({
+			userId: headers.get('X-Flavorithm-User-Id'),
+			householdId: headers.get('X-Flavorithm-Household-Id')
+		});
+		return Response.json(
+			{
+				error: 'Your active account or household changed in another tab.',
+				code: 'identity_mismatch'
+			},
+			{ status: 409 }
+		);
+	}) as typeof fetch;
+
+	try {
+		const capture = new voiceCaptureMod.VoiceCapture({
+			state: () => {},
+			text: () => {},
+			error: (msg) => errors.push(msg),
+			identity: () => ({ id: 'voice-user-1', householdId: 'voice-home-1' }),
+			identityMismatch: () => {
+				mismatchCount += 1;
+			}
+		});
+		const wav = new Blob([voiceCaptureMod.pcmWav(new Float32Array(160))], { type: 'audio/wav' });
+		(capture as unknown as { retainedAudio: Blob }).retainedAudio = wav;
+		await capture.retry({ provider: 'local', model: '', apiKey: '' });
+
+		assert.deepEqual(seenHeaders, [{ userId: 'voice-user-1', householdId: 'voice-home-1' }]);
+		assert.equal(mismatchCount, 1);
+		assert.equal(capture.hasRetainedAudio, true);
+		assert.match(errors[0] ?? '', /changed in another tab/i);
+	} finally {
+		globalThis.fetch = originalFetch;
 	}
 });
