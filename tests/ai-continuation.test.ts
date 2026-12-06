@@ -24,6 +24,7 @@ import {
 	type PendingAIContinuation
 } from '../src/lib/ai-continuation.ts';
 import * as butlerMod from '../src/lib/butler.ts';
+import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
 import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
@@ -642,6 +643,8 @@ function injectContinuationHook(svelteSource: string): string {
 		openImportAISettings,
 		captureImport,
 		refreshNutrition,
+		openRecipeEditor,
+		saveEditedRecipe,
 		scan,
 		scanPantryPhoto,
 		cancelScan,
@@ -802,6 +805,8 @@ type PageContinuationApi = {
 		signal: AbortSignal
 	) => Promise<unknown>;
 	refreshNutrition: () => Promise<void>;
+	openRecipeEditor: (recipe: Recipe) => void;
+	saveEditedRecipe: (updated: Recipe, options?: unknown) => { status: string };
 	scan: (event: Event) => Promise<void>;
 	scanPantryPhoto: (file: File, fromContinuation?: boolean) => Promise<void>;
 	cancelScan: (silent?: boolean) => void;
@@ -2948,6 +2953,184 @@ test('household roster mutations, openLeaveHousehold, and clearActiveInvite pres
 		assert.equal(api.modal, 'household');
 		assert.equal(api.error, 'Unable to check household members.');
 		assert.equal(api.householdBusy, false);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('refreshNutrition delayed response keeps newer manual nutrition and stale flag untouched when only nutrition changes in flight', async () => {
+	const pendingNutritionResponses: Array<(nutrition: Recipe['nutrition']) => void> = [];
+	const harness = createReactivePage({
+		fetchImpl: async (input) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				const nutrition = await new Promise<Recipe['nutrition']>((resolve) => {
+					pendingNutritionResponses.push(resolve);
+				});
+				return new Response(JSON.stringify({ nutrition }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		const initial = {
+			...makeRecipe('lemon-salmon', 'Lemon Salmon'),
+			provenance: 'manual' as const,
+			nutritionStale: true
+		};
+		api.kitchen.recipes = [initial];
+		api.user = { ...userA };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-ready-key';
+		assert.equal(api.isAIReady(), true);
+
+		const delayedAiEstimate: Recipe['nutrition'] = {
+			calories: 310,
+			fat: 11,
+			saturatedFat: 2,
+			sodium: 290,
+			carbs: 18,
+			fiber: 3,
+			sugar: 2,
+			protein: 28
+		};
+
+		// 1. Household manual nutrition edit syncs while refreshNutrition is pending -> keeps newer nutrition and nutritionStale: false
+		api.selected = api.kitchen.recipes[0];
+		const inFlightManualEdit = api.refreshNutrition();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(pendingNutritionResponses.length, 1);
+
+		const manualOverride: Recipe['nutrition'] = {
+			calories: 560,
+			fat: 24,
+			saturatedFat: 5,
+			sodium: 490,
+			carbs: 34,
+			fiber: 6,
+			sugar: 5,
+			protein: 42
+		};
+		api.kitchen = workflowsMod.saveEditedRecipe(
+			JSON.parse(JSON.stringify(api.kitchen)) as AppState,
+			{
+				...recipeCollectionMod.cloneRecipe(api.kitchen.recipes[0]),
+				nutrition: manualOverride
+			}
+		);
+		assert.deepEqual(api.kitchen.recipes[0].nutrition, manualOverride);
+		assert.equal(api.kitchen.recipes[0].nutritionStale, false);
+
+		pendingNutritionResponses.shift()!(delayedAiEstimate);
+		await inFlightManualEdit;
+
+		assert.deepEqual(api.kitchen.recipes[0].nutrition, manualOverride);
+		assert.equal(api.kitchen.recipes[0].nutritionStale, false);
+		assert.equal(
+			api.toastMessage,
+			'Nutrition changed while refreshing. Kept newer nutrition values.'
+		);
+
+		// 2. Household manual nutrition cleared to zero while refreshNutrition is pending -> keeps zeroed values and preserves nutritionStale: true
+		api.selected = api.kitchen.recipes[0];
+		const inFlightZeroClear = api.refreshNutrition();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(pendingNutritionResponses.length, 1);
+
+		const zeroNutrition: Recipe['nutrition'] = {
+			calories: 0,
+			fat: 0,
+			saturatedFat: 0,
+			sodium: 0,
+			carbs: 0,
+			fiber: 0,
+			sugar: 0,
+			protein: 0
+		};
+		api.kitchen = workflowsMod.saveEditedRecipe(
+			JSON.parse(JSON.stringify(api.kitchen)) as AppState,
+			{
+				...recipeCollectionMod.cloneRecipe(api.kitchen.recipes[0]),
+				nutrition: zeroNutrition
+			}
+		);
+		assert.deepEqual(api.kitchen.recipes[0].nutrition, zeroNutrition);
+		assert.equal(api.kitchen.recipes[0].nutritionStale, true);
+
+		api.selected = api.kitchen.recipes[0];
+		pendingNutritionResponses.shift()!(delayedAiEstimate);
+		await inFlightZeroClear;
+
+		assert.deepEqual(api.kitchen.recipes[0].nutrition, zeroNutrition);
+		assert.equal(api.kitchen.recipes[0].nutritionStale, true);
+		assert.deepEqual(api.selected?.nutrition, zeroNutrition);
+		assert.equal(api.selected?.nutritionStale, true);
+		assert.equal(
+			api.toastMessage,
+			'Nutrition changed while refreshing. Kept newer nutrition values.'
+		);
+
+		// 2b. Opening RecipeEditor locally while refreshNutrition is pending cancels the in-flight request and preserves the local manual edit
+		api.selected = api.kitchen.recipes[0];
+		const inFlightLocalEditor = api.refreshNutrition();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(pendingNutritionResponses.length, 1);
+
+		api.openRecipeEditor(api.kitchen.recipes[0]);
+		const localSave = api.saveEditedRecipe({
+			...recipeCollectionMod.cloneRecipe(api.kitchen.recipes[0]),
+			nutrition: manualOverride
+		});
+		assert.equal(localSave.status, 'saved');
+		pendingNutritionResponses.shift()!(delayedAiEstimate);
+		await inFlightLocalEditor;
+		assert.deepEqual(api.kitchen.recipes[0].nutrition, manualOverride);
+		assert.equal(api.kitchen.recipes[0].nutritionStale, false);
+
+		// 3. Only nutritionStale changes via household sync while refreshNutrition is pending -> keeps household state untouched
+		api.kitchen.recipes = [
+			{
+				...api.kitchen.recipes[0],
+				nutrition: manualOverride,
+				nutritionStale: true
+			}
+		];
+		api.selected = api.kitchen.recipes[0];
+		const inFlightStaleFlagOnly = api.refreshNutrition();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(pendingNutritionResponses.length, 1);
+
+		api.kitchen.recipes = [
+			{
+				...api.kitchen.recipes[0],
+				nutritionStale: false
+			}
+		];
+
+		pendingNutritionResponses.shift()!(delayedAiEstimate);
+		await inFlightStaleFlagOnly;
+
+		assert.deepEqual(api.kitchen.recipes[0].nutrition, manualOverride);
+		assert.equal(api.kitchen.recipes[0].nutritionStale, false);
+		assert.equal(
+			api.toastMessage,
+			'Nutrition changed while refreshing. Kept newer nutrition values.'
+		);
 	} finally {
 		harness.dispose();
 	}

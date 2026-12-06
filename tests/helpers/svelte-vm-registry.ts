@@ -12,6 +12,7 @@ import * as actionLabelsMod from '../../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../../src/lib/ai-continuation.ts';
 import * as ariaLabelsMod from '../../src/lib/aria-labels.ts';
+import * as butlerActionsMod from '../../src/lib/butler-actions.ts';
 import * as butlerChatMod from '../../src/lib/butler-chat.ts';
 import * as butlerMod from '../../src/lib/butler.ts';
 import * as clientSyncMod from '../../src/lib/client-sync.ts';
@@ -251,15 +252,37 @@ export function evaluateCommonJsModule<TExports extends Record<string, any> = Re
 	options: EvaluateSvelteVmOptions = {}
 ): TExports {
 	const mode = options.mode ?? 'client-script';
+	const runtimeShims = createSvelteRuntimeShims(mode, { svelteClient: options.svelteClient });
+	if (
+		mode === 'client-dom' &&
+		!(
+			options.allowlist &&
+			Object.prototype.hasOwnProperty.call(options.allowlist, 'svelte/internal/init-operations')
+		)
+	) {
+		delete runtimeShims['svelte/internal/init-operations'];
+	}
 	const mergedAllowlist: Record<string, unknown> = {
-		...createSvelteRuntimeShims(mode, { svelteClient: options.svelteClient }),
+		...runtimeShims,
 		...(options.allowlist ?? {})
 	};
+	const strictRequire = createStrictRequire(mergedAllowlist, options.label ?? 'Svelte VM sandbox');
 	const mod: { exports: TExports } = { exports: {} as TExports };
 	const sandbox: Record<string, unknown> = {
 		exports: mod.exports,
 		module: mod,
-		require: createStrictRequire(mergedAllowlist, options.label ?? 'Svelte VM sandbox'),
+		require:
+			mode === 'client-dom'
+				? (id: string) => {
+						if (
+							id === 'svelte/internal/init-operations' &&
+							!Object.prototype.hasOwnProperty.call(mergedAllowlist, id)
+						) {
+							return nodeRequire('svelte/internal/init-operations');
+						}
+						return strictRequire(id);
+					}
+				: strictRequire,
 		console,
 		crypto,
 		structuredClone,
@@ -402,6 +425,7 @@ export const PAGE_MODULE_SPECIFIERS = [
 	'#lib/ai-connections.ts',
 	'#lib/ai-continuation.ts',
 	'#lib/aria-labels.ts',
+	'#lib/butler-actions.ts',
 	'#lib/butler-chat.ts',
 	'#lib/butler.ts',
 	'#lib/client-sync.ts',
@@ -459,6 +483,7 @@ export function createPageModulePreset(
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
 		'#lib/aria-labels.ts': ariaLabelsMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/client-sync.ts': clientSyncMod,
