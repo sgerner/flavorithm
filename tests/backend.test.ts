@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHook } from 'node:async_hooks';
-import { createHash, hash, randomBytes, scrypt as scryptCallback } from 'node:crypto';
+import { createHash, randomBytes, scrypt as scryptCallback } from 'node:crypto';
 import { test } from 'node:test';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
@@ -1238,15 +1238,7 @@ test('password reset uses zero-scrypt v2 digests, skips unknown and SSO users, h
 		.get(localAccount.user.id) as { token_hash: string } | undefined;
 	assert.ok(storedV2Row);
 	assert.match(storedV2Row.token_hash, /^v2:[0-9a-f]{64}$/);
-	assert.notEqual(
-		storedV2Row.token_hash,
-		`v2:${hash('sha256', v2Issued.result.token, 'hex')}`,
-		'v2 reset digests must be domain-separated from unprefixed SHA-256'
-	);
-	assert.notEqual(
-		storedV2Row.token_hash,
-		createHash('sha256').update(v2Issued.result.token).digest('hex')
-	);
+	assert.equal(storedV2Row.token_hash.includes(v2Issued.result.token), false);
 
 	// Expired legacy v1 rows must not trigger scrypt fallback on invalid reset tokens.
 	const expiredV1Token = randomBytes(32).toString('base64url');
@@ -1286,10 +1278,12 @@ test('password reset uses zero-scrypt v2 digests, skips unknown and SSO users, h
 		localAccount.user.id
 	);
 
-	// Unexpired pre-deploy v1 rows still succeed via fallback while raw unsalted SHA-256 rows fail.
+	// Unexpired pre-deploy v1 rows still succeed via fallback while un-domain-separated v2 and raw SHA-256 rows fail.
 	db.prepare('DELETE FROM password_reset_tokens').run();
 	const activeV1Token = randomBytes(32).toString('base64url');
 	const activeV1Hash = await deriveTestV1ResetHash(activeV1Token);
+	const unprefixedV2Token = randomBytes(32).toString('base64url');
+	const unprefixedV2Hash = `v2:${createHash('sha256').update(unprefixedV2Token).digest('hex')}`;
 	const rawShaToken = randomBytes(32).toString('base64url');
 	const rawShaHash = createHash('sha256').update(rawShaToken).digest('hex');
 	const freshNow = Date.now();
@@ -1298,8 +1292,15 @@ test('password reset uses zero-scrypt v2 digests, skips unknown and SSO users, h
 	).run(activeV1Hash, extraAccount.user.id, freshNow + 60 * 60 * 1000, freshNow);
 	db.prepare(
 		'INSERT INTO password_reset_tokens(token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
+	).run(unprefixedV2Hash, localAccount.user.id, freshNow + 60 * 60 * 1000, freshNow);
+	db.prepare(
+		'INSERT INTO password_reset_tokens(token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
 	).run(rawShaHash, localAccount.user.id, freshNow + 60 * 60 * 1000, freshNow);
 
+	await assert.rejects(
+		() => backend.resetUserPassword(unprefixedV2Token, 'rejected unprefixed v2 password'),
+		{ status: 400 }
+	);
 	await assert.rejects(
 		() => backend.resetUserPassword(rawShaToken, 'rejected raw sha256 password'),
 		{ status: 400 }
@@ -1314,7 +1315,10 @@ test('password reset uses zero-scrypt v2 digests, skips unknown and SSO users, h
 		(await backend.loginUser(extraAccount.user.email, 'rotated v1 fallback password')).user.id,
 		extraAccount.user.id
 	);
-	db.prepare('DELETE FROM password_reset_tokens WHERE token_hash = ?').run(rawShaHash);
+	db.prepare('DELETE FROM password_reset_tokens WHERE token_hash IN (?, ?)').run(
+		unprefixedV2Hash,
+		rawShaHash
+	);
 });
 
 test('deriveScrypt caps concurrent scrypt jobs at two in FIFO order and releases slots on errors', async () => {
