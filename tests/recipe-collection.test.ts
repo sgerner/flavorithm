@@ -850,7 +850,67 @@ test('listRecipeTags and listRecipeCuisines aggregate case-insensitively with vi
 	assert.equal(pickerOptions[0]?.selected, false);
 	assert.equal(pickerOptions.find((o) => o.id === 'cuisine:thai')?.selected, true);
 	assert.equal(pickerOptions.find((o) => o.id === 'tag:soup')?.selected, true);
-	assert.equal(pickerOptions.find((o) => o.id === 'tag:quick')?.detail, 'Tag · 2 recipes');
+	assert.equal(pickerOptions.find((o) => o.id === 'tag:quick')?.detail, 'Tag · 1 recipe');
+	assert.equal(
+		pickerOptions.find((o) => o.id === 'tag:noodles'),
+		undefined
+	);
+
+	// Cuisines count across active tags (retaining alternate cuisines), while tags count conjunctively across active cuisine + active tags
+	const multiCuisineItems = [
+		...discoverVisible,
+		{
+			...recipe('r-italian-soup'),
+			title: 'Tuscan Bean Soup',
+			cuisine: 'Italian',
+			tags: ['Soup', 'vegetarian'],
+			saved: true,
+			hidden: false
+		},
+		{
+			...recipe('r-mexican-tacos'),
+			title: 'Street Corn Tacos',
+			cuisine: 'Mexican',
+			tags: ['tacos', 'vegetarian'],
+			saved: false,
+			hidden: false
+		}
+	];
+	const scopedWithThaiAndSoup = buildRecipeFacetPickerOptions(multiCuisineItems, {
+		tags: ['soup'],
+		cuisine: 'thai'
+	});
+	// Alternate cuisine 'Italian' matches active tag 'soup' so it stays visible with count 1; 'Mexican' has 0 'soup' matches so it is omitted
+	assert.equal(
+		scopedWithThaiAndSoup.find((o) => o.id === 'cuisine:italian')?.detail,
+		'Cuisine · 1 recipe'
+	);
+	assert.equal(
+		scopedWithThaiAndSoup.find((o) => o.id === 'cuisine:thai')?.detail,
+		'Cuisine · 1 recipe'
+	);
+	assert.equal(
+		scopedWithThaiAndSoup.find((o) => o.id === 'cuisine:mexican'),
+		undefined
+	);
+	// 'vegetarian' only appears on Italian soup, not Thai soup, so conjunctive tag scoping omits it while Thai is selected
+	assert.equal(
+		scopedWithThaiAndSoup.find((o) => o.id === 'tag:vegetarian'),
+		undefined
+	);
+
+	// Active zero-match selections remain visible so users can see and toggle them off
+	const zeroMatchActive = buildRecipeFacetPickerOptions(multiCuisineItems, {
+		tags: ['gluten-free'],
+		cuisine: 'French'
+	});
+	assert.equal(
+		zeroMatchActive.find((o) => o.id === 'cuisine:french')?.detail,
+		'Cuisine · 0 recipes'
+	);
+	assert.equal(zeroMatchActive.find((o) => o.id === 'cuisine:french')?.selected, true);
+	assert.equal(zeroMatchActive.find((o) => o.id === 'tag:gluten-free')?.detail, 'Tag · 0 recipes');
+	assert.equal(zeroMatchActive.find((o) => o.id === 'tag:gluten-free')?.selected, true);
 });
 
 test('filterRecipes and sortRecipes support custom tags, cuisines, and all five sort modes', () => {

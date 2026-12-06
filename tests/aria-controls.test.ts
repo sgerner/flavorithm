@@ -376,6 +376,8 @@ test('RecipeDetail renders ToggleButton cooking steps with invariant zero-padded
 		edit: () => {},
 		remove: () => {},
 		toggleHidden: () => {},
+		filterByCuisine: () => {},
+		filterByTag: () => {},
 		busy: false
 	};
 
@@ -483,6 +485,43 @@ test('RecipeDetail renders ToggleButton cooking steps with invariant zero-padded
 	)[0];
 	assert.ok(staticHiddenBadge, 'expected static <li class="recipe-badge">Hidden</li>');
 	assert.equal(visibleText(staticHiddenBadge), 'Hidden');
+
+	// Omitting filterByCuisine and filterByTag renders static non-interactive span pills without aria-pressed
+	const staticBadgesDoc = parseHtml(
+		render(RecipeDetailServer, {
+			props: {
+				...baseProps,
+				filterByCuisine: undefined,
+				filterByTag: undefined
+			}
+		}).body
+	);
+	assertUniqueIds(staticBadgesDoc);
+	assert.equal(
+		queryAll(staticBadgesDoc, (el) => el.tag === 'button' && hasClass(el, 'cuisine-badge')).length,
+		0
+	);
+	assert.equal(
+		queryAll(staticBadgesDoc, (el) => el.tag === 'button' && hasClass(el, 'recipe-badge')).length,
+		0
+	);
+	const staticCuisineSpan = queryAll(
+		staticBadgesDoc,
+		(el) => el.tag === 'span' && hasClass(el, 'cuisine-badge')
+	)[0];
+	assert.ok(
+		staticCuisineSpan,
+		'expected static <span class="cuisine-badge"> when filterByCuisine omitted'
+	);
+	assert.equal(staticCuisineSpan.attrs.get('aria-pressed'), undefined);
+	assert.equal(visibleText(staticCuisineSpan), 'Italian');
+	const staticTagSpan = queryAll(
+		staticBadgesDoc,
+		(el) => el.tag === 'span' && hasClass(el, 'recipe-badge')
+	)[0];
+	assert.ok(staticTagSpan, 'expected static <span class="recipe-badge"> when filterByTag omitted');
+	assert.equal(staticTagSpan.attrs.get('aria-pressed'), undefined);
+	assert.equal(visibleText(staticTagSpan), 'Bread');
 });
 
 test('SyncStatus renders DisclosureButton synchronized to reviewOpen without duplicate $effect gating', () => {
@@ -1168,6 +1207,94 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			{ name: 'vegetarian', pressed: 'true' },
 			{ name: 'quick', pressed: 'false' }
 		]
+	);
+	assert.deepEqual(
+		activeChips.map((chip) => chip.attrs.get('data-facet-chip')),
+		['cuisine:mediterranean', 'tag:vegetarian']
+	);
+
+	// 5. Saved view with 1 active facet keeps combobox input empty with '1 filter active' placeholder and renders Hide conflicts pill
+	const savedSingleFacetDoc = renderPage((api) => {
+		const baseRecipe = structuredClone(dataMod.seedRecipes[0]!);
+		api.page = 'saved';
+		api.kitchen.preferences.allergies = 'shellfish';
+		api.kitchen.recipes = [
+			{
+				...baseRecipe,
+				id: 'saved-asian',
+				title: 'Ginger Scallion Noodles',
+				cuisine: 'Asian-inspired',
+				tags: ['vegan', 'quick'],
+				saved: true
+			}
+		];
+		api.hideConflictingRecipes = true;
+		api.selectedCuisine = 'Asian-inspired';
+		api.selectedTags = [];
+	});
+	assertUniqueIds(savedSingleFacetDoc);
+	const savedFacetCombobox = queryAll(
+		savedSingleFacetDoc,
+		(el) => el.tag === 'input' && el.attrs.get('role') === 'combobox'
+	)[0];
+	assert.ok(savedFacetCombobox, 'expected SearchPicker combobox in Saved toolbar');
+	assert.equal(savedFacetCombobox.attrs.get('placeholder'), '1 filter active');
+	assert.equal(savedFacetCombobox.attrs.get('value') ?? '', '');
+	const savedHideConflictsBtn = queryAll(
+		savedSingleFacetDoc,
+		(el) => el.tag === 'button' && el.attrs.get('data-filter') === 'hide-conflicts'
+	)[0];
+	assert.ok(savedHideConflictsBtn, 'expected Hide conflicts ToggleButton on Saved view');
+	assert.equal(savedHideConflictsBtn.attrs.get('aria-pressed'), 'true');
+
+	// 6. Meal planner RecipeDetail omits filter callbacks so cuisine and tag pills render as static spans
+	const plannerDetailDoc = renderPage((api) => {
+		const baseRecipe = structuredClone(dataMod.seedRecipes[0]!);
+		api.page = 'planner';
+		api.kitchen.recipes = [
+			{
+				...baseRecipe,
+				id: 'planned-med',
+				title: 'Mediterranean Chickpea Skillet',
+				cuisine: 'Mediterranean',
+				tags: ['vegetarian', 'quick']
+			}
+		];
+		api.selectedCuisine = 'Mediterranean';
+		api.selectedTags = ['vegetarian'];
+		api.selectedId = 'planned-med';
+	});
+	const plannerDetailIds = assertUniqueIds(plannerDetailDoc);
+	const plannerDetailDialog = queryAll(
+		plannerDetailDoc,
+		(el) => el.attrs.get('role') === 'dialog' && hasClass(el, 'recipe-dialog')
+	)[0];
+	assert.ok(plannerDetailDialog, 'expected RecipeDetail dialog on Meal planner');
+	assert.equal(
+		accessibleName(plannerDetailDialog, plannerDetailIds),
+		'Mediterranean Chickpea Skillet'
+	);
+	assert.equal(
+		queryAll(plannerDetailDialog, (el) => el.tag === 'button' && hasClass(el, 'cuisine-badge'))
+			.length,
+		0
+	);
+	assert.equal(
+		queryAll(plannerDetailDialog, (el) => el.tag === 'button' && hasClass(el, 'recipe-badge'))
+			.length,
+		0
+	);
+	assert.equal(
+		visibleText(
+			queryAll(plannerDetailDialog, (el) => el.tag === 'span' && hasClass(el, 'cuisine-badge'))[0]!
+		),
+		'Mediterranean'
+	);
+	assert.deepEqual(
+		queryAll(plannerDetailDialog, (el) => el.tag === 'span' && hasClass(el, 'recipe-badge')).map(
+			(el) => visibleText(el)
+		),
+		['vegetarian', 'quick']
 	);
 });
 

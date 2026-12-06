@@ -223,13 +223,15 @@
 	></div>
 	<div class="detail-body">
 		{#if recipe.cuisine || recipe.difficulty}<div class="eyebrow">
-				{#if recipe.cuisine.trim()}<button
-						type="button"
-						class="cuisine-badge"
-						class:active={isCuisineActive(recipe.cuisine)}
-						aria-pressed={isCuisineActive(recipe.cuisine)}
-						onclick={() => filterByCuisine?.(recipe.cuisine)}>{recipe.cuisine}</button
-					>{/if}{#if recipe.cuisine.trim() && recipe.difficulty}<span aria-hidden="true">·</span
+				{#if recipe.cuisine.trim()}{#if filterByCuisine}<button
+							type="button"
+							class="cuisine-badge"
+							class:active={isCuisineActive(recipe.cuisine)}
+							aria-pressed={isCuisineActive(recipe.cuisine)}
+							onclick={() => filterByCuisine(recipe.cuisine)}>{recipe.cuisine}</button
+						>{:else}<span class="cuisine-badge">{recipe.cuisine}</span
+						>{/if}{/if}{#if recipe.cuisine.trim() && recipe.difficulty}<span aria-hidden="true"
+						>·</span
 					>{/if}{#if recipe.difficulty}<span>{recipe.difficulty}</span>{/if}
 			</div>{/if}
 		<h2>{recipe.title}</h2>
@@ -248,13 +250,13 @@
 		{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
 				{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
 				{#each recipe.tags as tag}<li>
-						<button
-							type="button"
-							class="recipe-badge"
-							class:active={isTagActive(tag)}
-							aria-pressed={isTagActive(tag)}
-							onclick={() => filterByTag?.(tag)}>{tag}</button
-						>
+						{#if filterByTag}<button
+								type="button"
+								class="recipe-badge"
+								class:active={isTagActive(tag)}
+								aria-pressed={isTagActive(tag)}
+								onclick={() => filterByTag(tag)}>{tag}</button
+							>{:else}<span class="recipe-badge">{tag}</span>{/if}
 					</li>{/each}
 			</ul>{/if}
 		<div class="detail-actions">

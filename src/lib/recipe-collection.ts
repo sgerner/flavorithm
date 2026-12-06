@@ -197,11 +197,26 @@ export function buildRecipeFacetPickerOptions(
 	recipes: Recipe[],
 	active: { tags?: string[]; cuisine?: string } = {}
 ): PickerOption[] {
-	const activeTagKeys = new Set((active.tags ?? []).map(normalizeRecipeFacetKey).filter(Boolean));
+	const activeTagKeys = Array.from(
+		new Set((active.tags ?? []).map(normalizeRecipeFacetKey).filter(Boolean))
+	);
+	const activeTagSet = new Set(activeTagKeys);
 	const activeCuisineKey = normalizeRecipeFacetKey(active.cuisine ?? '');
-	const cuisines = listRecipeCuisines(recipes, active.cuisine ?? '');
-	const tags = listRecipeTags(recipes, active.tags ?? []);
-	const hasActive = activeTagKeys.size > 0 || Boolean(activeCuisineKey);
+	const cuisineScopedRecipes =
+		activeTagKeys.length > 0
+			? recipes.filter((recipe) => {
+					const recipeTagKeys = new Set((recipe.tags ?? []).map(normalizeRecipeFacetKey));
+					return activeTagKeys.every((key) => recipeTagKeys.has(key));
+				})
+			: recipes;
+	const tagScopedRecipes = activeCuisineKey
+		? cuisineScopedRecipes.filter(
+				(recipe) => normalizeRecipeFacetKey(recipe.cuisine ?? '') === activeCuisineKey
+			)
+		: cuisineScopedRecipes;
+	const cuisines = listRecipeCuisines(cuisineScopedRecipes, active.cuisine ?? '');
+	const tags = listRecipeTags(tagScopedRecipes, active.tags ?? []);
+	const hasActive = activeTagSet.size > 0 || Boolean(activeCuisineKey);
 	const options: PickerOption[] = [
 		{
 			id: 'all',
@@ -228,7 +243,7 @@ export function buildRecipeFacetPickerOptions(
 			label: tag.label,
 			detail: `Tag · ${tag.count} ${tag.count === 1 ? 'recipe' : 'recipes'}`,
 			searchText: `tag ${tag.label}`,
-			selected: activeTagKeys.has(tag.key)
+			selected: activeTagSet.has(tag.key)
 		});
 	}
 	return options;
