@@ -23,6 +23,22 @@ const identity = (subject, email = `${subject}@example.test`) => ({
 });
 
 /**
+ * @typedef {object} SsoJsonPayload
+ * @property {import('../src/lib/types.ts').User | null} user
+ * @property {import('../src/lib/types.ts').AppState} state
+ */
+
+/**
+ * @param {Response} response
+ * @returns {Promise<SsoJsonPayload>}
+ */
+async function readJsonPayload(response) {
+	const payload = await response.json();
+	assert.ok(Boolean(payload) && typeof payload === 'object' && !Array.isArray(payload));
+	return /** @type {SsoJsonPayload} */ (payload);
+}
+
+/**
  * @param {string} address
  */
 async function runSsoSmokeSuite(address) {
@@ -51,7 +67,7 @@ async function runSsoSmokeSuite(address) {
 	}
 
 	assert.equal((await request('/api/state')).status, 401);
-	assert.equal((await (await request('/api/auth')).json()).user, null);
+	assert.equal((await readJsonPayload(await request('/api/auth'))).user, null);
 	assert.equal((await request('/')).status, 403);
 	const spoof = identity('first');
 	delete spoof['x-flavorithm-proxy-secret'];
@@ -66,14 +82,15 @@ async function runSsoSmokeSuite(address) {
 	const firstResponse = await request('/api/auth', identity('first'));
 	assert.equal(firstResponse.status, 200);
 	assert.match(firstResponse.headers.get('cache-control') ?? '', /no-store/);
-	const first = (await firstResponse.json()).user;
+	const first = (await readJsonPayload(firstResponse)).user;
+	assert.ok(first);
 	const cookie = firstResponse.headers.get('set-cookie')?.split(';')[0];
 	assert.ok(cookie, 'SSO creates a session binding for model connections');
 	assert.equal(first.email, 'first@example.test');
 	const same = await request('/api/auth', identity('first'));
-	assert.equal((await same.json()).user.id, first.id);
+	assert.equal((await readJsonPayload(same)).user?.id, first.id);
 	const seeded = await request('/api/state', identity('first'));
-	assert.equal((await seeded.json()).state.recipes.length, 8);
+	assert.equal((await readJsonPayload(seeded)).state.recipes.length, 8);
 	const home = await request('/', identity('first'));
 	assert.equal(home.status, 200);
 	assert.match(home.headers.get('cache-control') ?? '', /no-store/);
@@ -89,7 +106,8 @@ async function runSsoSmokeSuite(address) {
 	);
 	const secondResponse = await request('/api/auth', { ...identity('second'), Cookie: cookie });
 	assert.equal(secondResponse.status, 200);
-	const second = (await secondResponse.json()).user;
+	const second = (await readJsonPayload(secondResponse)).user;
+	assert.ok(second);
 	assert.notEqual(second.id, first.id);
 	assert.notEqual(second.householdId, first.householdId);
 	for (const action of [
@@ -110,7 +128,7 @@ async function runSsoSmokeSuite(address) {
 		);
 	}
 	const currentState = await request('/api/state', identity('second'));
-	const { state } = await currentState.json();
+	const { state } = await readJsonPayload(currentState);
 	const staleWrite = await request(
 		'/api/state',
 		{ ...identity('second'), 'If-Match': currentState.headers.get('etag') },
