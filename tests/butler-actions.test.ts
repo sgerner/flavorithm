@@ -1,14 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { runInNewContext } from 'node:vm';
 import * as svelte from 'svelte';
-import { compile, parse } from 'svelte/compiler';
+import { parse } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import ts from 'typescript';
+import * as lucideContextMod from '../node_modules/@lucide/svelte/dist/context.js';
+import buildLucideIconNode from '../node_modules/@lucide/svelte/dist/utils/buildLucideIconNode.js';
+import * as hasA11yPropMod from '../node_modules/@lucide/svelte/dist/utils/hasA11yProp.js';
+import * as mergeClassesMod from '../node_modules/@lucide/svelte/dist/utils/mergeClasses.js';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
+import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import { createInitialState } from '../src/lib/data.ts';
 import { applyButlerCommands, resolvePantryUpsertTargetId } from '../src/lib/butler.ts';
 import {
@@ -21,13 +24,22 @@ import {
 	reconcileButlerUndoViews,
 	resolveButlerControlTarget
 } from '../src/lib/butler-actions.ts';
+import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import { snapshotButlerKitchen, type ButlerChatMessage } from '../src/lib/butler-chat.ts';
+import * as chatMarkdownMod from '../src/lib/chat-markdown.ts';
+import * as statusMod from '../src/lib/status.ts';
 import type { AppState } from '../src/lib/types.ts';
-
-const repoRoot = fileURLToPath(new URL('..', import.meta.url));
-const nodeRequire = createRequire(import.meta.url);
-const svelteClient = nodeRequire('svelte/internal/client') as Record<string, unknown>;
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+import {
+	compileSvelteServer,
+	componentModule,
+	defaultFocusStub,
+	defaultMotionStub,
+	injectScriptHook,
+	loadSvelteServerComponent,
+	readRepoFile,
+	repoRoot,
+	type ServerComponent
+} from './helpers/svelte-vm-registry.ts';
 
 function walkSvelteAst(node: unknown, visit: (entry: Record<string, any>) => void) {
 	if (!node || typeof node !== 'object') return;
@@ -42,73 +54,187 @@ function walkSvelteAst(node: unknown, visit: (entry: Record<string, any>) => voi
 	}
 }
 
+const ssrBaseGlobals: Record<string, unknown> = {
+	Date,
+	Intl,
+	Map,
+	Set,
+	Number,
+	String,
+	Boolean,
+	Array,
+	Object,
+	Math,
+	JSON,
+	RegExp,
+	Error,
+	RangeError,
+	Promise,
+	URL,
+	Response,
+	Request,
+	crypto,
+	console,
+	setTimeout,
+	clearTimeout,
+	localStorage: {
+		getItem: () => null,
+		setItem: () => {},
+		removeItem: () => {},
+		clear: () => {}
+	},
+	window: { matchMedia: () => ({ matches: false }) }
+};
+
+const lucideIconPath = path.join(repoRoot, 'node_modules/@lucide/svelte/dist/Icon.svelte');
+const LucideIconServer = loadSvelteServerComponent(
+	compileSvelteServer(readFileSync(lucideIconPath, 'utf8'), lucideIconPath),
+	{
+		svelte,
+		'./utils/buildLucideIconNode.js': componentModule(buildLucideIconNode),
+		'./utils/hasA11yProp.js': hasA11yPropMod,
+		'./context.js': lucideContextMod,
+		'./utils/mergeClasses.js': mergeClassesMod
+	},
+	ssrBaseGlobals,
+	'Icon.svelte'
+);
+const lucideIconModule = componentModule(LucideIconServer);
+const canonicalIconCache = new Map<string, ServerComponent>();
+
+const canonicalLucideProxy = new Proxy(
+	{},
+	{
+		get(_, prop) {
+			if (prop === '__esModule') return true;
+			const kebab = String(prop)
+				.replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+				.replace(/([a-zA-Z])([0-9]+)/g, '$1-$2')
+				.toLowerCase();
+			const canonicalIconPath = path.join(
+				repoRoot,
+				'node_modules/@lucide/svelte/dist/icons',
+				`${kebab}.svelte`
+			);
+			assert.equal(
+				existsSync(canonicalIconPath),
+				true,
+				`expected canonical non-alias @lucide/svelte icon component at ${canonicalIconPath} for ${String(prop)}`
+			);
+			let iconServer = canonicalIconCache.get(canonicalIconPath);
+			if (!iconServer) {
+				iconServer = loadSvelteServerComponent(
+					compileSvelteServer(readFileSync(canonicalIconPath, 'utf8'), canonicalIconPath),
+					{
+						svelte,
+						'../Icon.svelte': lucideIconModule
+					},
+					ssrBaseGlobals,
+					canonicalIconPath
+				);
+				canonicalIconCache.set(canonicalIconPath, iconServer);
+			}
+			return iconServer;
+		}
+	}
+);
+
+const BasilAvatarServer = loadSvelteServerComponent(
+	compileSvelteServer(
+		readRepoFile('src/lib/components/BasilAvatar.svelte'),
+		'src/lib/components/BasilAvatar.svelte'
+	),
+	{ svelte },
+	ssrBaseGlobals,
+	'BasilAvatar.svelte'
+);
+
+const ToggleButtonServer = loadSvelteServerComponent(
+	compileSvelteServer(
+		readRepoFile('src/lib/components/ToggleButton.svelte'),
+		'src/lib/components/ToggleButton.svelte'
+	),
+	{ svelte },
+	ssrBaseGlobals,
+	'ToggleButton.svelte'
+);
+
+const ChatMarkdownServer = loadSvelteServerComponent(
+	compileSvelteServer(
+		readRepoFile('src/lib/components/ChatMarkdown.svelte'),
+		'src/lib/components/ChatMarkdown.svelte'
+	),
+	{
+		svelte,
+		'#lib/chat-markdown.ts': chatMarkdownMod
+	},
+	ssrBaseGlobals,
+	'ChatMarkdown.svelte'
+);
+
+const DialogCloseButtonServer = loadSvelteServerComponent(
+	compileSvelteServer(
+		readRepoFile('src/lib/components/DialogCloseButton.svelte'),
+		'src/lib/components/DialogCloseButton.svelte'
+	),
+	{
+		svelte,
+		'@lucide/svelte': canonicalLucideProxy,
+		'#lib/action-labels.ts': actionLabelsMod
+	},
+	ssrBaseGlobals,
+	'DialogCloseButton.svelte'
+);
+
+const StatusRegionServer = loadSvelteServerComponent(
+	compileSvelteServer(
+		readRepoFile('src/lib/components/StatusRegion.svelte'),
+		'src/lib/components/StatusRegion.svelte'
+	),
+	{
+		svelte,
+		'@lucide/svelte': canonicalLucideProxy,
+		'#lib/focus.ts': defaultFocusStub,
+		'#lib/motion.ts': defaultMotionStub,
+		'#lib/status.ts': statusMod
+	},
+	ssrBaseGlobals,
+	'StatusRegion.svelte'
+);
+
+const hookedButlerChatServerJs = compileSvelteServer(
+	injectScriptHook(
+		readRepoFile('src/lib/components/ButlerChat.svelte'),
+		`\t(globalThis as any).__onButlerChatInit?.({ setMessages: (next: Message[]) => { messages = next; }, setApplying: (next: string) => { applying = next; } });`,
+		'src/lib/components/ButlerChat.svelte'
+	),
+	'src/lib/components/ButlerChat.svelte'
+);
+
+const butlerChatAllowlist: Record<string, unknown> = {
+	svelte,
+	'@lucide/svelte': canonicalLucideProxy,
+	'#lib/action-labels.ts': actionLabelsMod,
+	'#lib/components/DialogCloseButton.svelte': componentModule(DialogCloseButtonServer),
+	'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer),
+	'./BasilAvatar.svelte': componentModule(BasilAvatarServer),
+	'./ChatMarkdown.svelte': componentModule(ChatMarkdownServer),
+	'./StatusRegion.svelte': componentModule(StatusRegionServer),
+	'#lib/ai-continuation.ts': aiContinuationMod,
+	'#lib/butler-chat.ts': butlerChatMod,
+	'#lib/focus.ts': defaultFocusStub
+};
+
 function renderButlerChatHtml(options: {
 	kitchen: AppState;
 	messages: ButlerChatMessage[];
 	applying?: string;
 }): string {
-	const rawButlerSource = readFileSync(
-		path.join(repoRoot, 'src/lib/components/ButlerChat.svelte'),
-		'utf8'
-	);
-	const scriptEnd = rawButlerSource.indexOf(
-		'</script>',
-		rawButlerSource.indexOf('<script lang="ts">')
-	);
-	assert.notEqual(scriptEnd, -1, 'expected <script lang="ts"> in ButlerChat.svelte');
-	const hookedButlerSource =
-		rawButlerSource.slice(0, scriptEnd) +
-		`\n\t(globalThis as any).__onButlerChatInit?.({ setMessages: (next: Message[]) => { messages = next; }, setApplying: (next: string) => { applying = next; } });\n` +
-		rawButlerSource.slice(scriptEnd);
-
-	const compiledCache = new Map<string, Record<string, any>>();
-	const compileServerModule = (filePath: string, sourceOverride?: string): Record<string, any> => {
-		if (!sourceOverride && compiledCache.has(filePath)) return compiledCache.get(filePath)!;
-		const source = sourceOverride ?? readFileSync(filePath, 'utf8');
-		const compiled = compile(source, { filename: filePath, generate: 'server' });
-		assert.equal(
-			compiled.warnings.length,
-			0,
-			`expected 0 Svelte compiler warnings for ${filePath}, got: ${JSON.stringify(compiled.warnings)}`
-		);
-		const jsCode = ts.transpileModule(compiled.js.code, {
-			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-		}).outputText;
-		const mod: { exports: Record<string, any> } = { exports: {} };
-		if (!sourceOverride) compiledCache.set(filePath, mod.exports);
-		const sandbox: Record<string, unknown> = {
-			exports: mod.exports,
-			module: mod,
-			require: (spec: string) => resolveSpec(spec, path.dirname(filePath)),
-			Date,
-			Intl,
-			Map,
-			Set,
-			Number,
-			String,
-			Boolean,
-			Array,
-			Object,
-			Math,
-			JSON,
-			RegExp,
-			Error,
-			RangeError,
-			Promise,
-			URL,
-			Response,
-			Request,
-			crypto,
-			console,
-			setTimeout,
-			clearTimeout,
-			localStorage: {
-				getItem: () => null,
-				setItem: () => {},
-				removeItem: () => {},
-				clear: () => {}
-			},
-			window: { matchMedia: () => ({ matches: false }) },
+	const ButlerChatServer = loadSvelteServerComponent(
+		hookedButlerChatServerJs,
+		butlerChatAllowlist,
+		{
+			...ssrBaseGlobals,
 			__onButlerChatInit: (api: {
 				setMessages: (next: ButlerChatMessage[]) => void;
 				setApplying: (next: string) => void;
@@ -116,57 +242,9 @@ function renderButlerChatHtml(options: {
 				api.setMessages(options.messages);
 				if (options.applying) api.setApplying(options.applying);
 			}
-		};
-		sandbox.globalThis = sandbox;
-		runInNewContext(jsCode, sandbox);
-		return mod.exports;
-	};
-
-	const canonicalLucideProxy = new Proxy(
-		{},
-		{
-			get(_, prop) {
-				if (prop === '__esModule') return true;
-				const kebab = String(prop)
-					.replace(/([a-z0-9])([A-Z])/g, '$1-$2')
-					.replace(/([a-zA-Z])([0-9]+)/g, '$1-$2')
-					.toLowerCase();
-				const canonicalIconPath = path.join(
-					repoRoot,
-					'node_modules/@lucide/svelte/dist/icons',
-					`${kebab}.svelte`
-				);
-				assert.equal(
-					existsSync(canonicalIconPath),
-					true,
-					`expected canonical non-alias @lucide/svelte icon component at ${canonicalIconPath} for ${String(prop)}`
-				);
-				return compileServerModule(canonicalIconPath).default;
-			}
-		}
+		},
+		'ButlerChat.svelte'
 	);
-
-	function resolveSpec(spec: string, fromDir: string): unknown {
-		if (spec === 'svelte') return svelte;
-		if (spec === 'svelte/internal/client') return svelteClient;
-		if (spec === 'svelte/internal/disclose-version') return {};
-		if (spec === 'svelte/internal/server') return svelteServer;
-		if (spec === '@lucide/svelte') return canonicalLucideProxy;
-		if (spec.startsWith('#lib/')) {
-			const target = path.join(repoRoot, 'src/lib', spec.slice('#lib/'.length));
-			return target.endsWith('.svelte') ? compileServerModule(target) : nodeRequire(target);
-		}
-		if (spec.startsWith('.')) {
-			const target = path.resolve(fromDir, spec);
-			return target.endsWith('.svelte') ? compileServerModule(target) : nodeRequire(target);
-		}
-		return nodeRequire(spec);
-	}
-
-	const ButlerChatServer = compileServerModule(
-		path.join(repoRoot, 'src/lib/components/ButlerChat.svelte'),
-		hookedButlerSource
-	).default;
 	const snapshot = JSON.stringify(options.kitchen);
 	return render(ButlerChatServer, {
 		props: {

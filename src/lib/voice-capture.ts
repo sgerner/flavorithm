@@ -1,9 +1,11 @@
 import {
 	canonicalizePantryCategory,
+	extractIngredientCategoryTag,
 	hasNonPositiveLeadingQuantity,
 	parseIngredientLine,
 	roundShoppingQuantity
 } from './domain.ts';
+import { identityHeaders, isIdentityMismatch, type TabIdentity } from './identity-headers.ts';
 import type { ShoppingItem, User } from './types.ts';
 import { MAX_VOICE_SECONDS, type VoiceOptions, type VoiceProvider } from './voice-config.ts';
 export type VoiceState = 'idle' | 'recording' | 'transcribing';
@@ -508,7 +510,9 @@ export function appendDictatedText(target: VoiceTarget, current: string, incomin
 		return [base, text].filter(Boolean).join('\n').slice(0, 20000);
 	}
 	const maxLength = target === 'shopping' ? 2000 : 20000;
-	const cleaned = stripTrailingChars(text, '.').trim();
+	let cleaned = stripTrailingChars(text, '.').trim();
+	if (!cleaned) return current.slice(0, maxLength);
+	if (!current.trim()) cleaned = cleaned.replace(/^and\b[\s,;:]*/i, '');
 	if (!cleaned) return current.slice(0, maxLength);
 	return appendVoiceTranscript(current, cleaned, ', ', maxLength);
 }
@@ -516,6 +520,9 @@ export function appendDictatedText(target: VoiceTarget, current: string, incomin
 function statusFallbackMessage(status: number): string {
 	if (status === 401 || status === 403) {
 		return 'Voice transcription was rejected. Check your sign-in or Voice input key in Settings, then retry.';
+	}
+	if (status === 409) {
+		return 'Your account or household changed. Reload the latest kitchen and try again.';
 	}
 	if (status === 413) {
 		return 'Recording is too large. Discard this recording and try a shorter one.';
@@ -569,12 +576,16 @@ export class VoiceCapture {
 		text: (value: string) => void;
 		error: (value: string, status?: number) => void;
 		retained?: (value: boolean) => void;
+		identity?: () => TabIdentity | null | undefined;
+		identityMismatch?: () => void;
 	};
 	constructor(callbacks: {
 		state: (value: VoiceState) => void;
 		text: (value: string) => void;
 		error: (value: string, status?: number) => void;
 		retained?: (value: boolean) => void;
+		identity?: () => TabIdentity | null | undefined;
+		identityMismatch?: () => void;
 	}) {
 		this.callbacks = callbacks;
 	}
@@ -845,9 +856,11 @@ export class VoiceCapture {
 			form.set('audio', wav, 'recording.wav');
 			let response: Response;
 			let raw: string;
+			const headers = identityHeaders(this.callbacks.identity?.());
 			try {
 				response = await fetch('/api/voice', {
 					method: 'POST',
+					...(Object.keys(headers).length ? { headers } : {}),
 					body: form,
 					signal: this.abort.signal
 				});
@@ -869,6 +882,14 @@ export class VoiceCapture {
 				}
 			}
 			if (!response.ok) {
+				if (
+					validJson &&
+					parsed !== null &&
+					typeof parsed === 'object' &&
+					isIdentityMismatch(response.status, (parsed as { code?: unknown }).code)
+				) {
+					this.callbacks.identityMismatch?.();
+				}
 				const serverMessage =
 					validJson &&
 					parsed !== null &&
