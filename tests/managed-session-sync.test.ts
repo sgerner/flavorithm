@@ -263,6 +263,9 @@ const pageHookBody = `{
 		applyShoppingEdit,
 		removeShoppingItem,
 		movePurchasedToPantry,
+		clearActiveShoppingScope,
+		openShoppingAttributionRecipe,
+		openImportAISettings,
 		shoppingFor,
 		dismissPreferencePrompt,
 		dismissOnboarding,
@@ -412,6 +415,8 @@ function renderPageSsrHtml(
 		'#lib/components/FormField.svelte': noopModule,
 		'#lib/components/DialogCloseButton.svelte': noopModule,
 		'#lib/components/ModalDialog.svelte': passthroughDialog,
+		'#lib/components/AccountDialogs.svelte': noopModule,
+		'#lib/components/HouseholdDialogs.svelte': noopModule,
 		'#lib/components/MobileDrawer.svelte': noopModule,
 		'#lib/components/ToggleButton.svelte': noopModule,
 		'#lib/components/DisclosureButton.svelte': noopModule,
@@ -649,6 +654,14 @@ type ManagedPageApi = {
 	applyShoppingEdit: (item: AppState['shopping'][number]) => void;
 	removeShoppingItem: (item: AppState['shopping'][number]) => void;
 	movePurchasedToPantry: () => void;
+	clearActiveShoppingScope: () => void;
+	openShoppingAttributionRecipe: (dish: {
+		id: string;
+		title: string;
+		servings?: number;
+		ariaLabel: string;
+	}) => void;
+	openImportAISettings: () => void;
 	shoppingFor: (items: Recipe[], meals: AppState['meals'] | undefined, sourceKey: string) => void;
 	dismissPreferencePrompt: () => void;
 	dismissOnboarding: () => void;
@@ -887,6 +900,8 @@ async function mountManagedHarness(options: {
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/components/FormField.svelte': { default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { default: noopComponent },
+		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { default: noopComponent },
 		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
 		'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
@@ -2833,5 +2848,128 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 		assert.ok(oidcExport.state.shopping.some((item: { id: string }) => item.id === 'oidc-capers'));
 	} finally {
 		oidcHarness.dispose();
+	}
+});
+
+test('createKitchenPersistence skips staging when session is expired and #279/#192 handlers respect householdLocked', async () => {
+	const user: User = {
+		id: 'persist-guard-user',
+		name: 'Ada',
+		email: 'ada@example.test',
+		householdId: 'persist-guard-house'
+	};
+	const stagedStates: AppState[] = [];
+	let expired = false;
+	let cancelled = 0;
+	const { storage } = makeEnumerableStorage();
+	const persistence = syncMod.createKitchenPersistence({
+		storage,
+		getState: () => dataMod.createNewUserState(),
+		getUser: () => user,
+		isSessionExpired: () => expired,
+		sync: {
+			stage: (state) => {
+				stagedStates.push(state);
+			}
+		},
+		onCancelScheduled: () => {
+			cancelled += 1;
+		}
+	});
+
+	assert.equal(persistence.persist(), true);
+	assert.equal(stagedStates.length, 1);
+
+	expired = true;
+	persistence.schedule();
+	await flushMicrotasks();
+	assert.equal(stagedStates.length, 1, 'scheduled microtask does not stage after session expiry');
+	assert.equal(persistence.persist(), false, 'direct persist() is blocked after session expiry');
+	assert.equal(persistence.flush(), false, 'flush() does not stage after session expiry');
+	assert.ok(cancelled >= 2);
+
+	let authExpired = false;
+	const serverState = dataMod.createNewUserState();
+	const recipe = makeRecipe('dish-pasta', 'Lemon Pasta');
+	serverState.recipes = [recipe];
+	serverState.shopping = [
+		{
+			id: 'scoped-lemon',
+			name: 'Lemon',
+			quantity: 2,
+			unit: 'whole',
+			category: 'Produce',
+			checked: false,
+			sourceKey: 'recipe:dish-pasta'
+		}
+	];
+
+	const harness = await mountManagedHarness({
+		authMode: 'oidc',
+		fetchImpl: async (input) => {
+			const url = String(input);
+			if (url.endsWith('/api/auth')) {
+				return new Response(
+					JSON.stringify({
+						user: authExpired ? null : user,
+						authMode: 'oidc',
+						loginUrl: '/auth/login',
+						logoutUrl: '/auth/logout',
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/state')) {
+				if (authExpired) {
+					return new Response(JSON.stringify({ error: 'Authentication required.' }), {
+						status: 401,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				return new Response(
+					JSON.stringify({
+						state: serverState,
+						userId: user.id,
+						householdId: user.householdId
+					}),
+					{
+						status: 200,
+						headers: { 'content-type': 'application/json', etag: '"v1"' }
+					}
+				);
+			}
+			return new Response(
+				JSON.stringify({ configured: false, mode: 'unavailable', accounts: [] }),
+				{
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				}
+			);
+		}
+	});
+
+	try {
+		const { page } = harness;
+		authExpired = true;
+		await page.refreshAuth();
+		assert.equal(page.householdLocked, true);
+
+		const beforeShopping = JSON.stringify(page.kitchen.shopping);
+		page.clearActiveShoppingScope();
+		assert.equal(JSON.stringify(page.kitchen.shopping), beforeShopping);
+
+		page.openShoppingAttributionRecipe({
+			id: recipe.id,
+			title: recipe.title,
+			servings: 4,
+			ariaLabel: `Open ${recipe.title}`
+		});
+		assert.equal(page.selected, null);
+
+		page.openImportAISettings();
+		assert.notEqual(page.modal, 'settings');
+	} finally {
+		harness.dispose();
 	}
 });
