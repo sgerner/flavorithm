@@ -1382,7 +1382,7 @@ test('pantry and shopping action summaries and previews format 6-decimal quantit
 					id: 'pantry-eggs',
 					name: 'Eggs',
 					quantity: 1.666667,
-					unit: '',
+					unit: 'piece',
 					category: 'Dairy'
 				}
 			},
@@ -1405,19 +1405,30 @@ test('pantry and shopping action summaries and previews format 6-decimal quantit
 					unit: 'L',
 					checked: false
 				}
+			},
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: 'shop-eggs',
+					name: 'Eggs',
+					quantity: 1.666667,
+					unit: '',
+					checked: false
+				}
 			}
 		],
 		kitchen
 	);
 
-	assert.equal(actions.length, 4);
+	assert.equal(actions.length, 5);
 	assert.equal(actions[0].summary, 'Pantry · 0.33 cup · expires 2026-12-01');
-	assert.equal(actions[1].summary, 'Pantry · 1.67');
+	assert.equal(actions[1].summary, 'Pantry · 1.67 piece');
 	assert.equal(actions[2].summary, 'Shopping list · 0.0025 tsp');
 	assert.equal(actions[3].summary, 'Shopping list · 1.67 L');
 	assert.match(actions[0].details[0], /0\.33 cup/);
 	assert.doesNotMatch(actions[0].details[0], /0\.333333/);
 	assert.match(actions[2].details[0], /0\.0025 tsp/);
+	assert.equal(actions[4].summary, 'Shopping list · 1.67');
 
 	assert.match(previewButlerCommand(actions[0].commands[0], kitchen), /quantity: 0\.33\b/);
 	assert.doesNotMatch(previewButlerCommand(actions[0].commands[0], kitchen), /0\.333333/);

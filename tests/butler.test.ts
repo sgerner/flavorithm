@@ -10,6 +10,7 @@ import {
 	ButlerCommandSchema,
 	ButlerResponseSchema
 } from '../src/lib/butler.ts';
+import { snapshotButlerKitchen } from '../src/lib/butler-chat.ts';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
@@ -231,9 +232,23 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 
 	const recipeUpsert = variants.find((item) => item.properties.type.const === 'recipe.upsert')!;
 	assert.deepEqual(recipeUpsert.properties.recipe.properties.servings, {
-		type: 'number',
+		type: 'integer',
 		minimum: 1,
 		maximum: 10000
+	});
+	assert.deepEqual(recipeUpsert.properties.recipe.properties.time, {
+		type: 'number',
+		minimum: 0,
+		maximum: 100000
+	});
+	assert.deepEqual(recipeUpsert.properties.recipe.properties.importNotes, {
+		type: 'array',
+		maxItems: 30,
+		items: {
+			type: 'string',
+			minLength: 1,
+			maxLength: 300
+		}
 	});
 	assert.deepEqual(recipeUpsert.properties.recipe.properties.nutrition.properties.calories, {
 		type: 'number',
@@ -241,9 +256,21 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 		maximum: 1000000
 	});
 
+	const pantryUpsert = variants.find((item) => item.properties.type.const === 'pantry.upsert')!;
+	assert.deepEqual(pantryUpsert.properties.item.properties.unit, {
+		type: 'string',
+		minLength: 1,
+		maxLength: 40
+	});
+	assert.deepEqual(pantryUpsert.properties.item.properties.category, {
+		type: 'string',
+		minLength: 1,
+		maxLength: 100
+	});
+
 	const mealUpsert = variants.find((item) => item.properties.type.const === 'meal.upsert')!;
 	assert.deepEqual(mealUpsert.properties.meal.properties.servings, {
-		type: 'number',
+		type: 'integer',
 		minimum: 1,
 		maximum: 10000
 	});
@@ -1813,6 +1840,169 @@ test('Butler recipe.upsert preserves ingredient notes and sections and deducts c
 	);
 });
 
+test('ButlerCommandSchema enforces COVER_PATH, public HTTPS URLs, non-blank pantry fields, bounded time/importNotes, and integer servings', () => {
+	const current = createInitialState();
+	const baseRecipe = structuredClone(current.recipes[0]);
+	const validCover = `/api/recipe-covers/${'a'.repeat(64)}`;
+
+	for (const valid of [
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...baseRecipe,
+				image: validCover,
+				source: 'https://example.com/recipes/stew',
+				time: 100_000,
+				servings: 4,
+				provenance: 'manual',
+				importNotes: Array.from({ length: 30 }, (_, i) => `Note ${i + 1}`)
+			}
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...baseRecipe,
+				image: '',
+				source: undefined,
+				servings: 1
+			}
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...baseRecipe,
+				source: 'Family recipe card',
+				sourceName: 'Grandma'
+			}
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...baseRecipe,
+				source: '   '
+			}
+		},
+		{
+			type: 'pantry.upsert',
+			item: {
+				id: 'olive-oil',
+				name: 'Olive oil',
+				quantity: 500,
+				unit: 'ml',
+				category: 'x'.repeat(100)
+			}
+		},
+		{
+			type: 'meal.upsert',
+			meal: {
+				id: 'dinner-int',
+				date: '2026-10-24',
+				slot: 'Dinner',
+				recipeId: baseRecipe.id,
+				servings: 3
+			}
+		}
+	]) {
+		assert.equal(ButlerCommandSchema.safeParse(valid).success, true);
+	}
+
+	for (const invalid of [
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, image: '/recipe-covers/legacy-cover.webp' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, image: '/api/recipe-covers/not-64-hex' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, image: 'http://example.com/photo.jpg' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, image: 'https://user:secret@example.com/photo.jpg' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, source: 'http://example.com/recipe' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, source: 'javascript:alert(1)' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, source: 'https://user:secret@example.com/recipe' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, time: 100_001 }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...baseRecipe,
+				importNotes: Array.from({ length: 31 }, (_, i) => `Note ${i + 1}`)
+			}
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, importNotes: ['x'.repeat(301)] }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, importNotes: ['   '] }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, servings: 2.5 }
+		},
+		{
+			type: 'meal.upsert',
+			meal: {
+				id: 'fractional-meal',
+				date: '2026-10-24',
+				slot: 'Dinner',
+				recipeId: baseRecipe.id,
+				servings: 1.5
+			}
+		},
+		{
+			type: 'pantry.upsert',
+			item: { id: 'blank-unit', name: 'Flour', quantity: 1, unit: '', category: 'Baking' }
+		},
+		{
+			type: 'pantry.upsert',
+			item: { id: 'space-unit', name: 'Flour', quantity: 1, unit: '   ', category: 'Baking' }
+		},
+		{
+			type: 'pantry.upsert',
+			item: { id: 'blank-cat', name: 'Flour', quantity: 1, unit: 'kg', category: '' }
+		},
+		{
+			type: 'pantry.upsert',
+			item: { id: 'space-cat', name: 'Flour', quantity: 1, unit: 'kg', category: '   ' }
+		},
+		{
+			type: 'pantry.upsert',
+			item: {
+				id: 'long-cat',
+				name: 'Flour',
+				quantity: 1,
+				unit: 'kg',
+				category: 'x'.repeat(101)
+			}
+		}
+	]) {
+		assert.equal(
+			ButlerCommandSchema.safeParse(invalid).success,
+			false,
+			`Expected invalid command to fail: ${JSON.stringify(invalid)}`
+		);
+	}
+});
+
 test('Butler recipe.upsert maps plain-text source to sourceName, preserves omitted attribution, and rejects unsafe URL schemes', async () => {
 	process.env.FLAVORITHM_DB_PATH = ':memory:';
 	const { validateAppState } = await import('#lib/server/db.ts');
@@ -2037,6 +2227,112 @@ test('recipe.duplicate and recipe.share validate existing IDs and serving bounds
 			false
 		);
 	}
+});
+
+test('preferences.update writes and clears recipes[].rating while preserving sibling ratings and recipe edits', () => {
+	const current = createInitialState();
+	const firstId = current.recipes[0].id;
+	const secondId = current.recipes[1].id;
+
+	const ratedFirst = applyButlerCommands(current, [
+		{ type: 'preferences.update', preferences: { ratings: { [firstId]: 5 } } }
+	]).state;
+	assert.equal(ratedFirst.recipes.find((r) => r.id === firstId)?.rating, 5);
+	assert.equal(ratedFirst.preferences.ratings?.[firstId], 5);
+
+	const ratedSecond = applyButlerCommands(ratedFirst, [
+		{
+			type: 'preferences.update',
+			preferences: { diet: 'vegetarian', ratings: { [secondId]: 4 } }
+		}
+	]).state;
+	assert.equal(ratedSecond.preferences.diet, 'vegetarian');
+	assert.equal(ratedSecond.recipes.find((r) => r.id === firstId)?.rating, 5);
+	assert.equal(ratedSecond.recipes.find((r) => r.id === secondId)?.rating, 4);
+	assert.deepEqual(ratedSecond.preferences.ratings, { [firstId]: 5, [secondId]: 4 });
+
+	// Editing a rated recipe without specifying rating keeps its existing rating
+	const targetRecipe = structuredClone(ratedSecond.recipes.find((r) => r.id === secondId)!);
+	delete targetRecipe.rating;
+	targetRecipe.description = 'Updated notes';
+	const afterEdit = applyButlerCommands(ratedSecond, [
+		{ type: 'recipe.upsert', recipe: targetRecipe }
+	]).state;
+	assert.equal(afterEdit.recipes.find((r) => r.id === secondId)?.rating, 4);
+	assert.equal(afterEdit.preferences.ratings?.[secondId], 4);
+
+	// Score 0 clears the rating from both recipes[] and preferences.ratings
+	const afterClear = applyButlerCommands(afterEdit, [
+		{ type: 'preferences.update', preferences: { ratings: { [firstId]: 0 } } }
+	]).state;
+	const clearedRecipe = afterClear.recipes.find((r) => r.id === firstId)!;
+	assert.equal(clearedRecipe.rating, undefined);
+	assert.equal('rating' in clearedRecipe, false);
+	assert.equal(firstId in (afterClear.preferences.ratings ?? {}), false);
+	assert.equal(afterClear.recipes.find((r) => r.id === secondId)?.rating, 4);
+	assert.deepEqual(afterClear.preferences.ratings, { [secondId]: 4 });
+
+	// Batch ordering where preferences.update precedes recipe.upsert for a new recipe also applies rating
+	const newRecipe = {
+		...structuredClone(current.recipes[0]),
+		id: 'new-braise',
+		title: 'Braised Lentils'
+	};
+	delete newRecipe.rating;
+	const batchRated = applyButlerCommands(afterClear, [
+		{ type: 'preferences.update', preferences: { ratings: { 'new-braise': 5 } } },
+		{ type: 'recipe.upsert', recipe: newRecipe }
+	]).state;
+	assert.equal(batchRated.recipes.find((r) => r.id === 'new-braise')?.rating, 5);
+	assert.equal(batchRated.preferences.ratings?.['new-braise'], 5);
+
+	// Positive rating targeting a nonexistent recipe ID is ignored without leaving an orphan key
+	const ignoredMissing = applyButlerCommands(afterClear, [
+		{ type: 'preferences.update', preferences: { ratings: { 'missing-recipe': 5 } } }
+	]).state;
+	assert.equal('missing-recipe' in (ignoredMissing.preferences.ratings ?? {}), false);
+	assert.deepEqual(ignoredMissing.preferences.ratings, { [secondId]: 4 });
+});
+
+test('meal.complete with deductPantry true refreshes newly scheduled weeks regardless of command order', () => {
+	const base = createInitialState();
+	const now = new Date('2026-10-23T18:00:00Z');
+	base.meals = [
+		{
+			id: 'tonight-beans',
+			date: '2026-10-23',
+			slot: 'Dinner',
+			recipeId: 'tomato-butter-beans',
+			servings: 2
+		}
+	];
+	base.shopping = [];
+
+	const nextWeekMeal = {
+		type: 'meal.upsert' as const,
+		meal: {
+			id: 'monday-beans',
+			date: '2026-10-26',
+			slot: 'Dinner' as const,
+			recipeId: 'tomato-butter-beans',
+			servings: 2
+		}
+	};
+	const completeTonight = {
+		type: 'meal.complete' as const,
+		id: 'tonight-beans',
+		deductPantry: true,
+		leftoverServings: 0
+	};
+
+	const upsertThenComplete = applyButlerCommands(base, [nextWeekMeal, completeTonight], now).state;
+	const completeThenUpsert = applyButlerCommands(base, [completeTonight, nextWeekMeal], now).state;
+	assert.deepEqual(upsertThenComplete.shopping, completeThenUpsert.shopping);
+	assert.ok(
+		upsertThenComplete.shopping.some(
+			(item) => item.sourceKey === 'week:2026-10-26' && item.name === 'baby spinach'
+		)
+	);
 });
 
 test('shopping.generate validates custom date ranges (1..31 days), preserves JSON Schema compatibility, and reconciles range:* scopes', () => {
@@ -2481,7 +2777,7 @@ test('RecipeDetail Ask Basil button and ButlerChat pinned recipe banner render a
 			open: true,
 			activeRecipe: recipe,
 			request: async () => ({ reply: 'At once.', commands: [] }),
-			apply: () => JSON.stringify(kitchen)
+			apply: () => snapshotButlerKitchen(kitchen)
 		}
 	}).body;
 	assert.match(
@@ -2507,7 +2803,7 @@ test('RecipeDetail Ask Basil button and ButlerChat pinned recipe banner render a
 			open: true,
 			activeRecipe: null,
 			request: async () => ({ reply: 'At once.', commands: [] }),
-			apply: () => JSON.stringify(kitchen)
+			apply: () => snapshotButlerKitchen(kitchen)
 		}
 	}).body;
 	assert.doesNotMatch(unpinnedChatHtml, /butler-context-bar/);
@@ -2694,6 +2990,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		Response,
 		Request,
 		crypto,
+		structuredClone,
 		console,
 		setTimeout,
 		clearTimeout,
@@ -2827,7 +3124,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		assert.equal(sentContext.selectedRecipeId, 'lemony-chickpea-orzo');
 
 		// Applying a recipe.upsert adaptation updates activeButlerRecipe and restores updated RecipeDetail on close
-		const snapshotBeforeApply = JSON.stringify(api.kitchen);
+		const snapshotBeforeApply = snapshotButlerKitchen(api.kitchen);
 		const adaptedRecipe = {
 			...baseRecipe,
 			tags: [...baseRecipe.tags, 'Vegan'],

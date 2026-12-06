@@ -862,6 +862,8 @@ test('butler chat prompt and schema require explicit deductPantry and forbid dup
 				assert.match(system, /always set deductPantry explicitly/);
 				assert.match(system, /Never pair meal\.complete \(with deductPantry set to true\)/);
 				assert.match(system, /leftoverServings/);
+				assert.match(system, /whole-number integer servings/);
+				assert.match(system, /preferences\.update ratings/);
 				assert.match(system, /"required":\["type","id","deductPantry"\]/);
 			}
 		)
@@ -879,6 +881,42 @@ test('butler chat prompt and schema require explicit deductPantry and forbid dup
 		commands: [],
 		droppedCommands: 1
 	});
+
+	const droppedRecipeWithRatings = await runAIRequest(
+		request,
+		provider({
+			reply: 'Skipped insecure recipe image and its rating while keeping diet preference.',
+			commands: [
+				{
+					type: 'recipe.upsert',
+					recipe: {
+						id: 'insecure-stew',
+						title: 'Stew',
+						image: 'http://example.com/stew.jpg',
+						servings: 4
+					}
+				},
+				{
+					type: 'preferences.update',
+					preferences: {
+						diet: 'mediterranean',
+						ratings: { 'insecure-stew': 5 }
+					}
+				},
+				{
+					type: 'preferences.update',
+					preferences: {
+						ratings: { 'insecure-stew': 4 }
+					}
+				}
+			]
+		})
+	);
+	assert.deepEqual(droppedRecipeWithRatings, {
+		reply: 'Skipped insecure recipe image and its rating while keeping diet preference.',
+		commands: [{ type: 'preferences.update', preferences: { diet: 'mediterranean' } }],
+		droppedCommands: 1
+	});
 });
 
 test('Anthropic butler chat replaces open preferences.ratings maps on the wire and converts rating entries back to Record<string, number>', async () => {
@@ -886,8 +924,8 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 	const { ButlerCommandSchema, applyButlerCommands } = await import('../src/lib/butler.ts');
 	const kitchen = createInitialState();
 	kitchen.recipes.push(
-		{ ...kitchen.recipes[0], id: 'risotto-1', title: 'Saffron Risotto' },
-		{ ...kitchen.recipes[1], id: 'broth-2', title: 'Ginger Broth' }
+		{ ...structuredClone(kitchen.recipes[0]), id: 'risotto-1', title: 'Saffron Risotto' },
+		{ ...structuredClone(kitchen.recipes[1]), id: 'broth-2', title: 'Ginger Broth' }
 	);
 
 	let observedSchema: any;
@@ -973,13 +1011,13 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 
 	const applied = applyButlerCommands(kitchen, anthropicChat.commands);
 	assert.equal(applied.state.preferences.diet, 'Mediterranean');
+	assert.equal(applied.state.recipes.find((recipe) => recipe.id === 'risotto-1')?.rating, 5);
+	assert.equal(applied.state.recipes.find((recipe) => recipe.id === 'broth-2')?.rating, 2);
 	assert.deepEqual(applied.state.preferences.ratings, {
 		...(kitchen.preferences.ratings ?? {}),
 		'risotto-1': 5,
 		'broth-2': 2
 	});
-	assert.equal(applied.state.recipes.find((item) => item.id === 'risotto-1')?.rating, 5);
-	assert.equal(applied.state.recipes.find((item) => item.id === 'broth-2')?.rating, 2);
 });
 
 test('Basil prompt guides saved defaults and metadata preservation, and OpenAI/Anthropic rating proposals update stars, clear zero ratings, and ignore unknown recipes', async () => {

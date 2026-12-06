@@ -2555,6 +2555,7 @@ export function upsertRecipe(
 			updated.hidden = previous.hidden;
 		}
 	}
+	if (!updated.source) delete updated.source;
 	if (previous?.provenance === 'manual') updated.provenance = 'manual';
 	else if (updated.provenance === undefined && previous?.provenance) {
 		updated.provenance = previous.provenance;

@@ -58,10 +58,8 @@ function isPublicHttpsButlerUrl(value: string): boolean {
 	}
 }
 
-const imageUrl = z
-	.string()
-	.max(4000)
-	.refine((value) => !value || isPublicHttpsButlerUrl(value), 'Only public HTTPS URLs are allowed');
+const recipeImagePattern = /^(?:$|\/api\/recipe-covers\/[a-f0-9]{64}$|https:\/\/\S+$)/;
+const imageUrl = z.string().trim().max(4000).regex(recipeImagePattern, 'Use a public HTTPS image URL or an uploaded recipe cover.').refine((value) => !value || isPublicHttpsButlerUrl(value), 'Use a public HTTPS image URL or an uploaded recipe cover.');
 
 export function isAllowedButlerSource(value: string): boolean {
 	const trimmed = value.trim();
@@ -169,8 +167,8 @@ const pantry = z.object({
 	id,
 	name: z.string().trim().min(1).max(200),
 	quantity,
-	unit: z.string().max(40),
-	category: z.string().max(80),
+	unit: z.string().trim().min(1).max(40),
+	category: z.string().trim().min(1).max(100),
 	expires: z.union([date, z.literal('')]).optional(),
 	sample: z.boolean().optional(),
 	restockQuantity: z.number().positive().max(1000000).optional()

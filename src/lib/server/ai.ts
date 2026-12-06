@@ -2323,7 +2323,7 @@ function isolateButlerChatResult(value: unknown, context?: string) {
 	for (const id of validPantryIds) droppedPantryIds.delete(id);
 	for (const id of validShoppingIds) droppedShoppingIds.delete(id);
 
-	const afterRecipeFilter = parsedCommands.filter((command) => {
+	const afterRecipeFilter = parsedCommands.flatMap((command): ButlerCommand[] => {
 		if (command.type === 'meal.upsert' && droppedRecipeIds.has(command.meal.recipeId)) {
 			droppedPlanInput = true;
 			failedMealUpsertIds.add(command.meal.id);
@@ -2331,7 +2331,7 @@ function isolateButlerChatResult(value: unknown, context?: string) {
 				validMealIds.delete(command.meal.id);
 				droppedMealIds.add(command.meal.id);
 			}
-			return false;
+			return [];
 		}
 		if (
 			(command.type === 'recipe.open' ||
@@ -2347,7 +2347,7 @@ function isolateButlerChatResult(value: unknown, context?: string) {
 			) {
 				droppedPlanInput = true;
 			}
-			return false;
+			return [];
 		}
 		if (
 			command.type === 'recipe.complete' &&
@@ -2355,21 +2355,24 @@ function isolateButlerChatResult(value: unknown, context?: string) {
 			failedRecipeUpsertIds.has(command.id)
 		) {
 			droppedPlanInput = true;
-			return false;
+			return [];
 		}
-		if (command.type === 'preferences.update') {
-			const keys = Object.keys(command.preferences);
-			const ratings = command.preferences.ratings;
-			if (
-				keys.length === 1 &&
-				ratings !== undefined &&
-				Object.keys(ratings).length > 0 &&
-				Object.keys(ratings).every((id) => droppedRecipeIds.has(id))
-			) {
-				return false;
+		if (command.type === 'preferences.update' && command.preferences.ratings) {
+			const entries = Object.entries(command.preferences.ratings).filter(
+				([id]) => !droppedRecipeIds.has(id)
+			);
+			if (entries.length !== Object.keys(command.preferences.ratings).length) {
+				const { ratings: _ratings, ...otherPreferences } = command.preferences;
+				const nextPreferences =
+					entries.length > 0
+						? { ...otherPreferences, ratings: Object.fromEntries(entries) }
+						: otherPreferences;
+				return Object.keys(nextPreferences).length > 0
+					? [{ type: 'preferences.update', preferences: nextPreferences }]
+					: [];
 			}
 		}
-		return true;
+		return [command];
 	});
 	const mealRecipeIdsById = new Map<string, Set<string>>();
 	for (const [mealId, recipeId] of existing.mealRecipeById) {
