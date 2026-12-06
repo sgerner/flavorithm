@@ -116,6 +116,11 @@ type MemoizedAggregate = {
 	localState: AppState;
 	conflicts: SyncConflict[];
 };
+type EventTargetLike = {
+	addEventListener: (type: string, listener: () => void) => void;
+	removeEventListener: (type: string, listener: () => void) => void;
+	visibilityState?: string;
+};
 type QueuedSyncPass = {
 	prefer?: 'local' | 'remote';
 	expectedEtag?: string | null;
@@ -155,6 +160,14 @@ type ActiveContext = {
 	memoizedAggregate: MemoizedAggregate | null;
 	error: string;
 };
+
+export const DEFAULT_SYNC_COALESCE_MS = 250;
+const scheduleMicrotask: (callback: () => void) => void =
+	typeof queueMicrotask === 'function'
+		? queueMicrotask
+		: (callback) => {
+				void Promise.resolve().then(callback);
+			};
 
 type CompactLineageEntry =
 	| [writerId: string, writeId: string, status: 0 | 1]
@@ -1295,7 +1308,7 @@ export function createKitchenSync(options: {
 	function activate(user: User): ActiveContext | null {
 		const identity = { userId: user.id, householdId: user.householdId };
 		if (!isSameIdentity(options.getUser(), identity)) return null;
-		settleQueuedSync(active);
+		const previousQueued = active ? takeQueuedSync(active) : null;
 		acquireOrRefreshLease();
 		generation += 1;
 		const key = identityKey(identity);
@@ -1331,6 +1344,7 @@ export function createKitchenSync(options: {
 			error: ''
 		};
 		active = context;
+		previousQueued?.resolve();
 		return context;
 	}
 
@@ -2659,7 +2673,6 @@ export function createKitchenSync(options: {
 		continuationDepth = 0,
 		followUpMeta?: {
 			priorError?: string;
-			afterUnsavedPass?: boolean;
 			pinnedWriters?: FoldedJournalRef[] | null;
 			hasPinnedWriters?: boolean;
 		}
@@ -2679,6 +2692,9 @@ export function createKitchenSync(options: {
 				: '');
 		if (loaded.error) context.storageAlert ||= loaded.error;
 		if (!loaded.records.length) {
+			const preservedPostSaveError =
+				followUpMeta?.priorError ||
+				(followUpMeta && context.confirmed && context.error ? context.error : '');
 			context.memoizedAggregate = null;
 			context.hasPendingRecords = false;
 			context.pendingDurable = false;
@@ -2690,9 +2706,10 @@ export function createKitchenSync(options: {
 			context.error =
 				loaded.error ||
 				context.storageAlert ||
-				followUpMeta?.priorError ||
+				preservedPostSaveError ||
 				(!context.confirmed ? context.loadError : '');
-			refreshVerifiedStorageSnapshot(context);
+			if (!preservedPostSaveError) refreshVerifiedStorageSnapshot(context);
+			else context.verifiedStorageSnapshot = null;
 			emitStatus(context);
 			return;
 		}
@@ -3010,20 +3027,9 @@ export function createKitchenSync(options: {
 				emitStatus(context);
 				const queued = takeQueuedSync(context);
 				if (queued) {
-					const hasNewerSinceCaptured = !saved
-						? loadJournal(context).records.some(
-								(record) =>
-									!captured.some(
-										(done) =>
-											done.writerId === record.writerId && sameVersion(done.pending, record.pending)
-									)
-							)
-						: false;
 					const canRunFollowUp =
 						isActive(context) &&
-						(queued.prefer !== undefined ||
-							(!staleChoiceRejected &&
-								!(followUpMeta?.afterUnsavedPass && !hasNewerSinceCaptured && !shouldContinue))) &&
+						(queued.prefer !== undefined || !staleChoiceRejected) &&
 						(queued.prefer !== undefined || continuationDepth < MAX_SYNC_CONTINUATIONS);
 					if (!canRunFollowUp) {
 						if (
@@ -3040,14 +3046,12 @@ export function createKitchenSync(options: {
 					} else {
 						const nextDepth = queued.prefer !== undefined ? 0 : continuationDepth + 1;
 						const priorError = context.error;
-						const afterUnsavedPass = !saved && !shouldContinue && queued.prefer === undefined;
 						void runSync(
 							queued.prefer,
 							queued.hasExplicitExpectedEtag ? queued.expectedEtag : undefined,
 							nextDepth,
 							{
 								priorError,
-								afterUnsavedPass,
 								pinnedWriters: queued.pinnedWriters,
 								hasPinnedWriters: queued.hasPinnedWriters
 							}
@@ -3073,10 +3077,11 @@ export function createKitchenSync(options: {
 	}
 
 	function clearContext(): void {
-		settleQueuedSync(active);
+		const previousQueued = active ? takeQueuedSync(active) : null;
 		generation += 1;
 		active = null;
 		releaseLease();
+		previousQueued?.resolve();
 		options.onStatus({
 			ready: false,
 			pending: false,
@@ -3296,7 +3301,7 @@ export function createKitchenSync(options: {
 		sessionBackups.delete(targetKey);
 
 		if (active && active.key === targetKey) {
-			settleQueuedSync(active);
+			const previousQueued = takeQueuedSync(active);
 			active.ownDurable = null;
 			active.retiredRecords = [];
 			active.captured = null;
@@ -3316,6 +3321,7 @@ export function createKitchenSync(options: {
 				setContextState(active, baseline.state);
 			}
 			refreshVerifiedStorageSnapshot(active);
+			previousQueued?.resolve();
 			emitStatus(active);
 		}
 	}
@@ -3338,5 +3344,159 @@ export function createKitchenSync(options: {
 		refreshLease,
 		invalidateStorageSnapshot,
 		releaseLease
+	};
+}
+
+/**
+ * Persists reactive kitchen mutations once per tick via microtask coalescing (or immediately via
+ * `persist()`/`flush()`), staging signed-in edits durably into the offline journal and writing
+ * guest edits to localStorage once guest persistence is ready while retaining dirty state across
+ * pre-auth windows and storage quota failures.
+ */
+export function createKitchenPersistence(options: {
+	storage: StorageLike;
+	getState: (context?: { coalesced?: boolean }) => AppState;
+	getUser: () => User | null;
+	isManagedAuth?: () => boolean;
+	isGuestReady?: () => boolean;
+	isKitchenLoaded?: () => boolean;
+	sync: Pick<ReturnType<typeof createKitchenSync>, 'stage'>;
+	onGuestQuotaError?: () => void;
+	onAfterPersist?: () => void;
+	onCancelScheduled?: () => void;
+}) {
+	let guestDirty = false;
+	let scheduledPersist = false;
+	let persistEpoch = 0;
+
+	function guestReady(): boolean {
+		return options.isGuestReady ? options.isGuestReady() : true;
+	}
+
+	function writeGuest(coalesced = false): boolean {
+		if (!guestDirty || options.isManagedAuth?.()) return false;
+		try {
+			options.storage.setItem(
+				'flavorithm-guest-kitchen',
+				JSON.stringify(options.getState({ coalesced }))
+			);
+			guestDirty = false;
+		} catch {
+			options.onGuestQuotaError?.();
+			return false;
+		}
+		options.onAfterPersist?.();
+		return true;
+	}
+
+	function runPersist(coalesced: boolean): boolean {
+		const managed = Boolean(options.isManagedAuth?.());
+		const currentUser = options.getUser();
+		if (managed && (!currentUser || !(options.isKitchenLoaded?.() ?? true))) {
+			options.onCancelScheduled?.();
+			return false;
+		}
+		if (currentUser) {
+			guestDirty = false;
+			options.sync.stage(options.getState({ coalesced }));
+			options.onAfterPersist?.();
+			return true;
+		}
+		if (!managed) {
+			guestDirty = true;
+			if (guestReady()) {
+				return writeGuest(coalesced);
+			}
+		}
+		return false;
+	}
+
+	function schedule(): void {
+		if (scheduledPersist) return;
+		scheduledPersist = true;
+		const epoch = ++persistEpoch;
+		scheduleMicrotask(() => {
+			if (!scheduledPersist || epoch !== persistEpoch) return;
+			scheduledPersist = false;
+			runPersist(true);
+		});
+	}
+
+	function persist(): boolean {
+		scheduledPersist = false;
+		persistEpoch += 1;
+		return runPersist(false);
+	}
+
+	function flush(flushOptions?: { allowBeforeGuestReady?: boolean }): boolean {
+		let persistedScheduled = false;
+		if (scheduledPersist) {
+			scheduledPersist = false;
+			persistEpoch += 1;
+			persistedScheduled = runPersist(true);
+		}
+		if (options.getUser()) {
+			guestDirty = false;
+			return persistedScheduled;
+		}
+		if (
+			guestDirty &&
+			!options.isManagedAuth?.() &&
+			(guestReady() || flushOptions?.allowBeforeGuestReady)
+		) {
+			return writeGuest(false) || persistedScheduled;
+		}
+		return persistedScheduled;
+	}
+
+	function onGuestReady(): boolean {
+		return flush();
+	}
+
+	function cancelScheduled(): void {
+		scheduledPersist = false;
+		persistEpoch += 1;
+		options.onCancelScheduled?.();
+	}
+
+	function cancel(): void {
+		cancelScheduled();
+		guestDirty = false;
+	}
+
+	function hasPending(): boolean {
+		return guestDirty || scheduledPersist;
+	}
+
+	function bindLifecycle(win?: EventTargetLike | null, doc?: EventTargetLike | null): () => void {
+		const onVisibilityChange = () => {
+			if (!doc?.visibilityState || doc.visibilityState === 'hidden') {
+				flush();
+			}
+		};
+		const onLifecycleFlush = () => {
+			flush();
+		};
+		doc?.addEventListener('visibilitychange', onVisibilityChange);
+		win?.addEventListener('visibilitychange', onVisibilityChange);
+		win?.addEventListener('pagehide', onLifecycleFlush);
+		win?.addEventListener('beforeunload', onLifecycleFlush);
+		return () => {
+			doc?.removeEventListener('visibilitychange', onVisibilityChange);
+			win?.removeEventListener('visibilitychange', onVisibilityChange);
+			win?.removeEventListener('pagehide', onLifecycleFlush);
+			win?.removeEventListener('beforeunload', onLifecycleFlush);
+		};
+	}
+
+	return {
+		schedule,
+		persist,
+		flush,
+		onGuestReady,
+		cancelScheduled,
+		cancel,
+		hasPending,
+		bindLifecycle
 	};
 }
