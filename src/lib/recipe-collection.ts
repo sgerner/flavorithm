@@ -5,17 +5,27 @@ import { prefersReducedMotion } from '#lib/motion.ts';
 import {
 	applyRecipeRating,
 	formatScaledIngredientQuantity,
+	groupRecipeIngredients,
+	groupRecipeSteps,
 	isValidServings,
 	resolveServingsFallback,
 	scaleIngredientQuantity
 } from '#lib/recipe-detail.ts';
 import {
+	clampSubTimesWithinMax,
 	isDraftNutritionStale,
 	MAX_COOKING_TIME,
 	MAX_DRAFT_INGREDIENTS,
 	MAX_DRAFT_STEPS,
+	MAX_INGREDIENT_NOTE_LENGTH,
 	MAX_INGREDIENT_QUANTITY,
+	MAX_RECIPE_SECTION_LENGTH,
 	MIN_INGREDIENT_QUANTITY,
+	normalizeOptionalMinutes,
+	recipeDetailTimeBadges,
+	recipeHandsOnTime,
+	normalizeDraftIngredients,
+	normalizeDraftStepsAndSections,
 	type RecipeDraftBaseline
 } from '#lib/recipe-draft.ts';
 import type { PickerOption } from '#lib/search-picker.ts';
@@ -269,7 +279,7 @@ export function filterRecipes(
 			const recipeTagKeys = new Set(recipe.tags.map(normalizeRecipeFacetKey));
 			if (!activeTagKeys.every((key) => recipeTagKeys.has(key))) return false;
 		}
-		if (state.filter === 'Quick & easy' && recipe.time > 30) return false;
+		if (state.filter === 'Quick & easy' && recipeHandsOnTime(recipe) > 30) return false;
 		if (
 			state.filter === 'Plant-powered' &&
 			!recipe.tags.some((tag) => /vegetarian|vegan|plant/i.test(tag))
@@ -680,10 +690,14 @@ export function createDuplicateRecipeDraft(
 		if (!isRepresentableIngredientQuantity(quantity)) {
 			hasUnrepresentableQuantity = true;
 		}
+		const note = item.note?.trim().slice(0, MAX_INGREDIENT_NOTE_LENGTH);
+		const section = item.section?.trim().slice(0, MAX_RECIPE_SECTION_LENGTH);
 		return {
 			name: item.name.trim().slice(0, 100),
 			quantity,
-			unit: item.unit.trim().slice(0, 40)
+			unit: item.unit.trim().slice(0, 40),
+			...(note ? { note } : {}),
+			...(section ? { section } : {})
 		};
 	});
 	const ingredients = mappedIngredients.length
@@ -693,11 +707,19 @@ export function createDuplicateRecipeDraft(
 		truncatedIngredients || hasUnrepresentableQuantity || !mappedIngredients.length
 			? true
 			: recipe.nutritionStale;
-	const clampedSteps = recipe.steps
-		.map((step) => step.trim().slice(0, 10_000))
-		.filter(Boolean)
-		.slice(0, MAX_DRAFT_STEPS);
+	const clampedSteps: string[] = [];
+	const clampedStepSections: string[] = [];
+	for (let i = 0; i < recipe.steps.length && clampedSteps.length < MAX_DRAFT_STEPS; i++) {
+		const step = recipe.steps[i].trim().slice(0, 10_000);
+		if (!step) continue;
+		clampedSteps.push(step);
+		clampedStepSections.push(
+			(recipe.stepSections?.[i] ?? '').trim().slice(0, MAX_RECIPE_SECTION_LENGTH)
+		);
+	}
 	const steps = clampedSteps.length ? clampedSteps : [''];
+	const stepSections =
+		clampedSteps.length && clampedStepSections.some(Boolean) ? clampedStepSections : undefined;
 	const tags = [
 		...new Set(recipe.tags.map((tag) => tag.trim().slice(0, 100)).filter(Boolean))
 	].slice(0, 30);
@@ -712,15 +734,20 @@ export function createDuplicateRecipeDraft(
 		?.map((note) => note.trim().slice(0, 300))
 		.filter(Boolean)
 		.slice(0, 30);
-	const time =
+	const subTimes = clampSubTimesWithinMax(recipe.prepTime, recipe.cookTime, MAX_COOKING_TIME);
+	const minTotalTime = Math.max(1, (subTimes.prepTime ?? 0) + (subTimes.cookTime ?? 0));
+	const baseTime =
 		typeof recipe.time === 'number' && Number.isFinite(recipe.time) && recipe.time >= 1
 			? Math.min(MAX_COOKING_TIME, Math.round(recipe.time))
 			: 30;
+	const time = Math.min(MAX_COOKING_TIME, Math.max(baseTime, minTotalTime));
 	return {
 		id,
 		title: formatDuplicateRecipeTitle(recipe.title),
 		description: recipe.description.trim().slice(0, 10_000),
 		image,
+		...(subTimes.prepTime !== undefined ? { prepTime: subTimes.prepTime } : {}),
+		...(subTimes.cookTime !== undefined ? { cookTime: subTimes.cookTime } : {}),
 		time,
 		servings: targetServings,
 		difficulty: recipe.difficulty.trim().slice(0, 80),
@@ -728,6 +755,7 @@ export function createDuplicateRecipeDraft(
 		tags,
 		ingredients,
 		steps,
+		...(stepSections ? { stepSections } : {}),
 		nutrition: { ...recipe.nutrition },
 		...(source ? { source } : {}),
 		...(sourceName ? { sourceName } : {}),
@@ -745,7 +773,7 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 	});
 	if (check.hasErrors) {
 		const ingredientError = check.ingredients
-			.map((row) => row.quantity || row.name || row.unit)
+			.map((row) => row.quantity || row.name || row.unit || row.note || row.section)
 			.find(Boolean);
 		throw new Error(ingredientError || check.summary);
 	}
@@ -753,20 +781,23 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 		rating: _rating,
 		hidden: _hidden,
 		sampleSaved: _sampleSaved,
+		prepTime: rawPrep,
+		cookTime: rawCook,
+		stepSections: _ignoredStepSections,
 		source: rawSource,
 		sourceName: rawSourceName,
 		...clean
 	} = draft;
+	const prepTime = normalizeOptionalMinutes(rawPrep);
+	const cookTime = normalizeOptionalMinutes(rawCook);
 	const source = normalizeRecipeSource(rawSource);
 	const sourceName = normalizeRecipeSourceName(rawSourceName);
-	const ingredients = draft.ingredients.map((item) => ({
-		...item,
-		name: item.name.trim(),
-		unit: item.unit.trim()
-	}));
-	const steps = draft.steps.map((step) => step.trim()).filter(Boolean);
+	const ingredients = normalizeDraftIngredients(draft.ingredients);
+	const { steps, stepSections } = normalizeDraftStepsAndSections(draft.steps, draft.stepSections);
 	return {
 		...clean,
+		...(prepTime !== undefined ? { prepTime } : {}),
+		...(cookTime !== undefined ? { cookTime } : {}),
 		...(source !== undefined ? { source } : {}),
 		...(sourceName !== undefined ? { sourceName } : {}),
 		title: draft.title.trim(),
@@ -776,6 +807,7 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 		difficulty: draft.difficulty.trim().slice(0, 80),
 		ingredients,
 		steps,
+		...(stepSections ? { stepSections } : {}),
 		saved: true,
 		provenance: 'manual',
 		nutritionStale:
@@ -831,8 +863,20 @@ export function formatRecipeShareText(recipe: Recipe, servings?: number): string
 	const description = recipe.description.trim();
 	if (description) sections.push(description);
 
+	const hasSubTimes =
+		(typeof recipe.prepTime === 'number' && Number.isFinite(recipe.prepTime)) ||
+		(typeof recipe.cookTime === 'number' && Number.isFinite(recipe.cookTime));
+	const timeParts = hasSubTimes
+		? recipeDetailTimeBadges({
+				prepTime: recipe.prepTime,
+				cookTime: recipe.cookTime,
+				time: Number.isFinite(recipe.time) && recipe.time > 0 ? Math.round(recipe.time) : 0
+			})
+		: Number.isFinite(recipe.time) && recipe.time > 0
+			? [`${Math.round(recipe.time)} min`]
+			: [];
 	const metaParts = [
-		Number.isFinite(recipe.time) && recipe.time > 0 ? `${Math.round(recipe.time)} min` : '',
+		...timeParts,
 		`${targetServings} ${targetServings === 1 ? 'serving' : 'servings'}`,
 		recipe.cuisine.trim(),
 		recipe.difficulty.trim()
@@ -843,27 +887,36 @@ export function formatRecipeShareText(recipe: Recipe, servings?: number): string
 	);
 	if (metaLines.length) sections.push(metaLines.join('\n'));
 
-	const ingredientLines = recipe.ingredients
-		.map((item) => {
+	const nonEmptyIngredients = recipe.ingredients.filter((item) => item.name.trim().length > 0);
+	const ingredientLines: string[] = [];
+	for (const group of groupRecipeIngredients(nonEmptyIngredients)) {
+		if (group.heading) ingredientLines.push(`${group.heading}:`);
+		for (const item of group.items) {
 			const name = item.name.trim();
-			if (!name) return '';
 			const quantity = formatScaledIngredientQuantity(
 				item.quantity,
 				recipe.servings,
 				targetServings
 			);
 			const unit = item.unit.trim();
-			return `- ${[quantity, unit, name].filter(Boolean).join(' ')}`;
-		})
-		.filter(Boolean);
+			const note = item.note?.trim();
+			const baseLine = [quantity, unit, name].filter(Boolean).join(' ');
+			ingredientLines.push(`- ${note ? `${baseLine}, ${note}` : baseLine}`);
+		}
+	}
 	if (ingredientLines.length) {
 		sections.push(`Ingredients\n${ingredientLines.join('\n')}`);
 	}
 
-	const stepLines = recipe.steps
-		.map((step) => step.trim())
-		.filter(Boolean)
-		.map((step, index) => `${index + 1}. ${step}`);
+	const { steps: nonEmptySteps, stepSections: alignedStepSections } =
+		normalizeDraftStepsAndSections(recipe.steps, recipe.stepSections);
+	const stepLines: string[] = [];
+	for (const group of groupRecipeSteps(nonEmptySteps, alignedStepSections)) {
+		if (group.heading) stepLines.push(`${group.heading}:`);
+		for (const entry of group.steps) {
+			stepLines.push(`${entry.index + 1}. ${entry.text}`);
+		}
+	}
 	if (stepLines.length) {
 		sections.push(`Steps\n${stepLines.join('\n')}`);
 	}

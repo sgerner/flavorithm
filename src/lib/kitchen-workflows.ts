@@ -1793,6 +1793,19 @@ function isMergeablePantryLot(item: Pick<Ingredient, 'sample' | 'expires'>): boo
 	return !item.sample && !item.expires?.trim();
 }
 
+/** Find an existing user-owned, non-expiring pantry row matching an ingredient's normalized name and unit dimension. */
+export function findPantryMergeDestination(
+	pantry: readonly Ingredient[],
+	name: string,
+	unit: string
+): Ingredient | undefined {
+	if (!name.trim() || !unit.trim()) return undefined;
+	const key = bucketKey(name, unit);
+	return pantry.find(
+		(item) => isMergeablePantryLot(item) && bucketKey(item.name, item.unit) === key
+	);
+}
+
 /**
  * Resolve a transferred shopping item's pantry category:
  * 1. Explicit non-empty item.category on the ShoppingItem
@@ -1893,13 +1906,19 @@ export function gatePantryIntake<T extends Pick<ShoppingItem, 'name' | 'quantity
 /** Move checked purchases into pantry stock, merging aliases and compatible units safely. */
 export function transferPurchasedItemsToPantry(
 	pantry: Ingredient[],
-	purchases: ShoppingItem[],
+	purchases: Array<ShoppingItem & { category?: string }>,
 	createId: () => string = () => globalThis.crypto.randomUUID()
 ): Ingredient[] {
 	let result = pantry.map((item) => ({ ...item }));
 	const buckets = new Map<
 		string,
-		{ name: string; unit: ReturnType<typeof unitInfo>; quantityBase: number; category?: string }
+		{
+			rawUnit: string;
+			name: string;
+			unit: ReturnType<typeof unitInfo>;
+			quantityBase: number;
+			category?: string;
+		}
 	>();
 	for (const item of purchases) {
 		const tagged = extractIngredientCategoryTag(item.name);
@@ -1915,6 +1934,7 @@ export function transferPurchasedItemsToPantry(
 		const unit = unitInfo(item.unit);
 		const key = bucketKey(cleanName, item.unit);
 		const bucket = buckets.get(key) ?? {
+			rawUnit: item.unit,
 			name: cleanName,
 			unit,
 			quantityBase: 0
@@ -1939,9 +1959,7 @@ export function transferPurchasedItemsToPantry(
 		);
 		if (quantity < MIN_SHOPPING_QUANTITY) continue;
 
-		const destination = result.find(
-			(item) => isMergeablePantryLot(item) && bucketKey(item.name, item.unit) === key
-		);
+		const destination = findPantryMergeDestination(result, bucket.name, bucket.rawUnit);
 		let inheritedCategory = specificCategory(bucket.category);
 		if (!inheritedCategory) {
 			for (const item of result) {
@@ -2398,13 +2416,26 @@ export function refreshRecipeShopping(
 }
 
 function cloneRecipe(recipe: Recipe): Recipe {
+	const { stepSections, importNotes, ...rest } = recipe;
+	const normalizedStepSections = stepSections
+		? stepSections.slice(0, recipe.steps.length).map((entry) => entry.trim().slice(0, 100))
+		: undefined;
 	return {
-		...recipe,
+		...rest,
 		tags: [...recipe.tags],
-		ingredients: recipe.ingredients.map((item) => ({ ...item })),
+		ingredients: recipe.ingredients.map(({ note, section, ...item }) => {
+			const trimmedNote = note?.trim();
+			const trimmedSection = section?.trim();
+			return {
+				...item,
+				...(trimmedNote ? { note: trimmedNote } : {}),
+				...(trimmedSection ? { section: trimmedSection } : {})
+			};
+		}),
 		steps: [...recipe.steps],
+		...(normalizedStepSections?.some(Boolean) ? { stepSections: normalizedStepSections } : {}),
 		nutrition: { ...recipe.nutrition },
-		...(recipe.importNotes ? { importNotes: [...recipe.importNotes] } : {})
+		...(importNotes ? { importNotes: [...importNotes] } : {})
 	};
 }
 
@@ -2449,6 +2480,8 @@ function withPreferencesRatings(
 
 function stripUndefinedRecipeOptionals(recipe: Recipe): Recipe {
 	for (const key of [
+		'prepTime',
+		'cookTime',
 		'source',
 		'sourceName',
 		'provenance',
@@ -2522,6 +2555,7 @@ export function upsertRecipe(
 			updated.hidden = previous.hidden;
 		}
 	}
+	if (!updated.source) delete updated.source;
 	if (previous?.provenance === 'manual') updated.provenance = 'manual';
 	else if (updated.provenance === undefined && previous?.provenance) {
 		updated.provenance = previous.provenance;
@@ -2681,6 +2715,56 @@ export function restoreDeletedMeal(state: AppState, meal: Meal, now: Date = new 
 	}
 	if (meal.completedAt) return { ...state, meals: [...state.meals, meal] };
 	return upsertMeal(state, meal, now, { preserveSample: true });
+}
+
+const SCHEDULED_MEAL_SLOTS = new Set(['Breakfast', 'Lunch', 'Dinner']);
+
+/** Return true when a meal record is a completed scheduled slot eligible for `reopenMeal`. */
+export function canReopenMeal(meal: Pick<Meal, 'completedAt' | 'slot' | 'date'>): boolean {
+	return (
+		Boolean(meal.completedAt) &&
+		SCHEDULED_MEAL_SLOTS.has(meal.slot) &&
+		isExactCalendarKey(meal.date.trim())
+	);
+}
+
+/**
+ * Reopen a completed scheduled meal back onto the meal plan by clearing completion metadata,
+ * keeping pantry stock unchanged, and refreshing covering meal-plan shopping scopes.
+ */
+export function reopenMeal(state: AppState, mealId: string, now: Date = new Date()): AppState {
+	const target = state.meals.find((meal) => meal.id === mealId);
+	if (!target || !canReopenMeal(target)) {
+		return state;
+	}
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const {
+		completedAt: _completedAt,
+		leftoverServings: _leftoverServings,
+		pantryDeductions: _pantryDeductions,
+		...reopenedMeal
+	} = promoteSampleMeal(target);
+	const meals = state.meals.map((meal) => (meal.id === mealId ? reopenedMeal : meal));
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, [target.date]);
+	return refreshMealPlanScopes({ ...state, meals }, scopesToRefresh, safeNow);
+}
+
+/**
+ * Restore a previously completed scheduled meal when undoing `reopenMeal`, preserving its
+ * completion metadata without re-deducting pantry stock and reconciling covering shopping scopes.
+ */
+export function restoreReopenedMeal(state: AppState, meal: Meal, now: Date = new Date()): AppState {
+	if (
+		!meal.completedAt ||
+		!state.recipes.some((recipe) => recipe.id === meal.recipeId) ||
+		!state.meals.some((entry) => entry.id === meal.id)
+	) {
+		return state;
+	}
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const meals = state.meals.map((entry) => (entry.id === meal.id ? meal : entry));
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, [meal.date]);
+	return refreshMealPlanScopes({ ...state, meals }, scopesToRefresh, safeNow);
 }
 
 /**

@@ -11,6 +11,7 @@ import * as svelteAnimate from 'svelte/animate';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import { ButlerCommandSchema, applyButlerCommands } from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
@@ -47,6 +48,7 @@ import {
 	affectedMealPlanScopes,
 	backfillSampleData,
 	canonicalizePantryCategory,
+	canReopenMeal,
 	clampLeftoverServings,
 	clearSampleData,
 	completeMeal,
@@ -57,7 +59,9 @@ import {
 	countRemainingShoppingItems,
 	createShoppingAttributionIndex,
 	deleteMeal,
+	reopenMeal,
 	restoreDeletedMeal,
+	restoreReopenedMeal,
 	deleteRecipe,
 	deleteShoppingItem,
 	deriveShoppingItemAttribution,
@@ -3045,8 +3049,22 @@ test('registration cleanup strips untouched sample items, validates schemas, and
 	const fractionalMealState = createInitialState();
 	fractionalMealState.meals[0].servings = 1.5;
 	fractionalMealState.meals[0].leftoverServings = 0;
-	assert.equal(stateSchemaMod.isKitchenState(fractionalMealState), true);
-	assert.ok(validateAppState(fractionalMealState));
+	assert.equal(stateSchemaMod.isKitchenState(fractionalMealState), false);
+	assert.equal(validateAppState(fractionalMealState), null);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'meal.upsert',
+			meal: {
+				id: 'meal-fractional-leftovers',
+				date: '2026-11-18',
+				slot: 'Dinner',
+				recipeId: 'lemon-herb-chicken',
+				servings: 2,
+				leftoverServings: 1.5
+			}
+		}).success,
+		true
+	);
 	assert.equal(
 		ButlerCommandSchema.safeParse({
 			type: 'meal.upsert',
@@ -3059,8 +3077,30 @@ test('registration cleanup strips untouched sample items, validates schemas, and
 				leftoverServings: 0
 			}
 		}).success,
-		true
+		false
 	);
+
+	for (const leftoverServings of [0, 1.5]) {
+		const validLeftoversState = createInitialState();
+		validLeftoversState.meals[0].servings = 2;
+		validLeftoversState.meals[0].leftoverServings = leftoverServings;
+		assert.equal(stateSchemaMod.isKitchenState(validLeftoversState), true);
+		assert.ok(validateAppState(validLeftoversState));
+		assert.equal(
+			ButlerCommandSchema.safeParse({
+				type: 'meal.upsert',
+				meal: {
+					id: `meal-leftovers-${leftoverServings}`,
+					date: '2026-11-18',
+					slot: 'Dinner',
+					recipeId: 'lemon-herb-chicken',
+					servings: 2,
+					leftoverServings
+				}
+			}).success,
+			true
+		);
+	}
 
 	// Guest schedules a real meal in the starter week and generates that week's shopping list.
 	const now = new Date(2026, 10, 18, 12);
@@ -4114,6 +4154,89 @@ test('weekStartForDate and refreshWeekShopping handle undefined and Date/string 
 	);
 });
 
+test('rankRecipes and rankPantryRecipes compare hands-on effort against maxTime and learnedTimeSignal without penalizing make-ahead recipes', () => {
+	const now = new Date(2026, 9, 22);
+	const favoriteQuick = recipe({
+		id: 'fav-quick',
+		title: 'Quick Stir-Fry',
+		time: 20,
+		rating: 5,
+		ingredients: [{ name: 'soy sauce', quantity: 1, unit: 'tbsp' }]
+	});
+	const stockedMakeAhead = recipe({
+		id: 'marinated-tofu',
+		title: 'Marinated Crispy Tofu',
+		prepTime: 15,
+		cookTime: 10,
+		time: 265, // 4h passive marinating, 25m active
+		difficulty: 'Easy',
+		ingredients: [{ name: 'tofu', quantity: 1, unit: 'block' }]
+	});
+	const slowCooker = recipe({
+		id: 'slow-chili',
+		title: 'Slow-Cooker Bean Chili',
+		prepTime: 15,
+		cookTime: 480,
+		time: 495, // 15m active, 8h passive appliance
+		difficulty: 'Easy',
+		ingredients: [{ name: 'black beans', quantity: 2, unit: 'can' }]
+	});
+	const longActiveLegacy = recipe({
+		id: 'long-legacy',
+		title: 'Four-Hour Braised Ragù',
+		time: 240, // legacy single time => 240m hands-on
+		difficulty: 'Hard',
+		ingredients: [{ name: 'tofu', quantity: 1, unit: 'block' }]
+	});
+	const unstockedQuick = recipe({
+		id: 'unstocked-quick',
+		title: 'Salmon Bowl',
+		time: 25,
+		difficulty: 'Easy',
+		ingredients: [{ name: 'salmon', quantity: 1, unit: 'lb' }]
+	});
+
+	const pantryItems = [
+		pantry('tofu', 1, 'block', '2026-10-24'),
+		pantry('black beans', 2, 'can', '2026-10-30')
+	];
+	const prefs = preferences({ maxTime: 30, complexity: 'Easy' });
+
+	const ranked = rankRecipes(
+		[longActiveLegacy, unstockedQuick, stockedMakeAhead, slowCooker, favoriteQuick],
+		pantryItems,
+		prefs,
+		now
+	);
+
+	// Stocked make-ahead (25m active <= 30m maxTime) and slow-cooker (15m active <= 30m maxTime)
+	// avoid the -6 maxTime penalty and beat both unstocked quick and legacy 240m recipes.
+	assert.ok(
+		ranked.findIndex((r) => r.id === 'marinated-tofu') <
+			ranked.findIndex((r) => r.id === 'unstocked-quick')
+	);
+	assert.ok(
+		ranked.findIndex((r) => r.id === 'slow-chili') <
+			ranked.findIndex((r) => r.id === 'unstocked-quick')
+	);
+	assert.ok(
+		ranked.findIndex((r) => r.id === 'unstocked-quick') <
+			ranked.findIndex((r) => r.id === 'long-legacy')
+	);
+
+	const pantryRanked = rankPantryRecipes(
+		[longActiveLegacy, stockedMakeAhead],
+		pantryItems,
+		prefs,
+		undefined,
+		now
+	);
+	assert.deepEqual(
+		pantryRanked.map((r) => r.id),
+		['marinated-tofu', 'long-legacy']
+	);
+});
+
 test('singular and plural count-scoped containers and herbs reconcile across shopping, pantry transfers, and meal deductions', () => {
 	assert.equal(convertCompatibleQuantity(2, 'jars', 'jar'), 2);
 	assert.equal(convertCompatibleQuantity(3, 'pkgs', 'package'), 3);
@@ -4810,6 +4933,7 @@ function createShoppingPageHarness() {
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
@@ -6901,6 +7025,127 @@ test('custom range refreshes retain full restock floors while checked purchases 
 			(item) => item.id === 'checked-pasta' && item.checked && item.quantity === 400
 		)
 	);
+});
+
+test('reopenMeal and restoreReopenedMeal clear and restore completion metadata without mutating pantry stock while refreshing covering week and range scopes', () => {
+	const now = new Date('2026-12-05T18:00:00Z');
+	const chili = recipe({
+		id: 'chili',
+		title: 'Weeknight Chili',
+		servings: 2,
+		ingredients: [
+			{ name: 'black beans', quantity: 2, unit: 'can' },
+			{ name: 'tomatoes', quantity: 1, unit: 'can' }
+		]
+	});
+	const sundaySoup = recipe({
+		id: 'soup',
+		title: 'Sunday Soup',
+		servings: 2,
+		ingredients: [{ name: 'celery', quantity: 2, unit: 'stalk' }]
+	});
+	const mondayKey = weekStartForDate('2026-12-05');
+	const rangeKey = formatRangeScopeKey('2026-12-05', '2026-12-06');
+
+	let current = state({
+		recipes: [chili, sundaySoup],
+		pantry: [{ id: 'p-beans', name: 'black beans', quantity: 1, unit: 'can', category: 'Pantry' }],
+		meals: [
+			{
+				id: 'm-sat',
+				date: '2026-12-05',
+				slot: 'Dinner',
+				recipeId: chili.id,
+				servings: 2,
+				sample: true
+			},
+			{
+				id: 'm-sun',
+				date: '2026-12-06',
+				slot: 'Lunch',
+				recipeId: sundaySoup.id,
+				servings: 2
+			}
+		],
+		shopping: [shopping('checked-tomato', 'tomatoes', 2, 'can', true, rangeKey)]
+	});
+	current = refreshWeekShopping(current, mondayKey, now);
+	current = refreshRangeShopping(current, '2026-12-05', '2026-12-06', now);
+
+	// Complete meal with pantry deduction: beans drop 1 -> 0, sample flag cleared, pantryDeductions recorded
+	const completed = completeMeal(
+		current,
+		'm-sat',
+		{ deductPantry: true, leftoverServings: 1 },
+		now
+	);
+	const cookedSnapshot = completed.meals.find((meal) => meal.id === 'm-sat')!;
+	assert.equal(canReopenMeal(cookedSnapshot), true);
+	assert.equal(completed.pantry.find((item) => item.id === 'p-beans')?.quantity, 0);
+	assert.deepEqual(cookedSnapshot.pantryDeductions, [
+		{ pantryId: 'p-beans', name: 'black beans', quantity: 1, unit: 'can' }
+	]);
+
+	// Reopening clears completedAt, leftoverServings, and pantryDeductions, leaves pantry at 0, preserves checked items, and refreshes both covering scopes
+	const reopened = reopenMeal(completed, 'm-sat', now);
+	const reopenedMeal = reopened.meals.find((meal) => meal.id === 'm-sat')!;
+	assert.equal(reopenedMeal.completedAt, undefined);
+	assert.equal(reopenedMeal.leftoverServings, undefined);
+	assert.equal(reopenedMeal.pantryDeductions, undefined);
+	assert.equal(reopenedMeal.sample, undefined);
+	assert.equal(reopened.pantry.find((item) => item.id === 'p-beans')?.quantity, 0);
+	assert.ok(
+		reopened.shopping.some(
+			(item) =>
+				item.sourceKey === `week:${mondayKey}` && item.name === 'black beans' && item.quantity === 2
+		)
+	);
+	assert.ok(
+		reopened.shopping.some(
+			(item) => item.sourceKey === rangeKey && item.name === 'black beans' && item.quantity === 2
+		)
+	);
+	// Checked tomato row in rangeKey covers the 1 can tomato demand in rangeKey while week scope still needs 1 can
+	assert.equal(
+		reopened.shopping.some(
+			(item) => item.sourceKey === rangeKey && item.name === 'tomatoes' && !item.checked
+		),
+		false
+	);
+
+	// Safe no-ops: uncompleted meal, missing ID, Unscheduled cooked log, invalid date
+	assert.equal(reopenMeal(reopened, 'm-sat', now), reopened);
+	assert.equal(reopenMeal(reopened, 'missing', now), reopened);
+	const withUnscheduled = completeRecipe(
+		reopened,
+		chili.id,
+		{ servings: 2, deductPantry: false, leftoverServings: 1 },
+		now
+	);
+	const unscheduled = withUnscheduled.meals.find((meal) => meal.slot === 'Unscheduled')!;
+	assert.equal(canReopenMeal(unscheduled), false);
+	assert.equal(reopenMeal(withUnscheduled, unscheduled.id, now), withUnscheduled);
+
+	// restoreReopenedMeal restores cooked metadata and reconciles covering scopes without re-deducting pantry stock
+	const restored = restoreReopenedMeal(reopened, cookedSnapshot, now);
+	const restoredMeal = restored.meals.find((meal) => meal.id === 'm-sat')!;
+	assert.deepEqual(restoredMeal, cookedSnapshot);
+	assert.equal(restored.pantry.find((item) => item.id === 'p-beans')?.quantity, 0);
+	assert.equal(
+		restored.shopping.some((item) => !item.checked && item.name === 'black beans'),
+		false
+	);
+
+	// upsertMeal still preserves completedAt, leftoverServings, and pantryDeductions on routine edits
+	const editedCompleted = upsertMeal(
+		restored,
+		{ ...restoredMeal, slot: 'Lunch', completedAt: undefined },
+		now
+	);
+	const afterUpsert = editedCompleted.meals.find((meal) => meal.id === 'm-sat')!;
+	assert.equal(afterUpsert.completedAt, cookedSnapshot.completedAt);
+	assert.equal(afterUpsert.leftoverServings, 1);
+	assert.deepEqual(afterUpsert.pantryDeductions, cookedSnapshot.pantryDeductions);
 });
 
 test('deriveShoppingItemAttribution, listShoppingSourceScopes, and source filters derive render-time provenance without schema changes', () => {

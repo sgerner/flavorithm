@@ -139,13 +139,16 @@
 		affectedMealPlanScopes,
 		backfillSampleData,
 		CANONICAL_PANTRY_CATEGORIES,
+		canReopenMeal,
 		completeMeal,
 		completeRecipe,
 		cookPlannedMeal,
 		countRemainingShoppingItems,
 		createShoppingAttributionIndex,
 		deleteMeal,
+		reopenMeal,
 		restoreDeletedMeal,
+		restoreReopenedMeal,
 		deleteRecipe,
 		deleteShoppingItem,
 		deriveShoppingItemAttribution,
@@ -270,14 +273,22 @@
 		normalizeLabelPart,
 		prefixSafeLabel
 	} from '#lib/aria-labels.ts';
-	import { bookmarkLabel } from '#lib/recipe-detail.ts';
+	import { applyRecipeRating, bookmarkLabel, formatCompactRecipeTime } from '#lib/recipe-detail.ts';
 	import RecipeDetail from '#lib/components/RecipeDetail.svelte';
 	import SearchPicker from '#lib/components/SearchPicker.svelte';
 	import ButlerChat from '#lib/components/ButlerChat.svelte';
-	import { applyButlerCommands } from '#lib/butler.ts';
+	import { applyButlerCommands, type ButlerCommand } from '#lib/butler.ts';
+	import {
+		buildButlerUndoState,
+		reconcileButlerUndoViews,
+		resolveButlerControlTarget,
+		type ButlerExportKind
+	} from '#lib/butler-actions.ts';
 	import {
 		BUTLER_HISTORY_LIMIT,
+		matchesButlerSnapshot,
 		pairButlerHistory,
+		snapshotButlerKitchen,
 		type ButlerChatResult
 	} from '#lib/butler-chat.ts';
 	import RecipeEditor from '#lib/components/RecipeEditor.svelte';
@@ -339,11 +350,15 @@
 		type ConnectionPollHandle
 	} from '#lib/ai-connections.ts';
 	import {
+		applyScopedNutritionResult,
+		canonicalEqual,
 		clearSessionResetToken,
 		consumeHostAIDefaultNotice,
 		createScopedWorkflow,
 		entitledChatGPTAccountId,
+		hasKitchenUndoDelta,
 		isConnectivityLogoutError,
+		mergeKitchenUndo,
 		reconcileChatGPTPreferences,
 		resolveInitialResetToken,
 		runConcurrentModelCatalog,
@@ -748,6 +763,8 @@
 		confirmJoin: 'Replace personal kitchen',
 		removeMember: 'Remove household member',
 		leave: 'Leave household',
+		signOut: 'Sign out',
+		export: 'Export data',
 		delete: 'Delete account',
 		recover: 'Recover your account',
 		reset: 'Reset password',
@@ -950,6 +967,7 @@
 		pendingSyncEchoJson = null;
 		unmodifiedSyncEchoJson = null;
 		pendingUnsyncedExit = null;
+		pendingExport = null;
 		joinDiscardConfirmed = false;
 	}
 	function reconcileRecipeSelection(recipes: Recipe[]) {
@@ -1398,6 +1416,7 @@
 	let editingShoppingDraft = $state<(ShoppingItemDraft & { id: string }) | null>(null);
 	let editingShoppingSnapshot = $state<ShoppingItemSnapshot | null>(null);
 	let deletePassword = $state('');
+	let pendingExport = $state<ButlerExportKind | null>(null);
 	let resetToken = $state('');
 	let cliRecoverCopied = $state(false);
 	let cliRecoverCopyTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2101,8 +2120,9 @@
 			return date;
 		});
 	});
-	let visibleWeekStart = $derived(dateKey(week[0]));
-	let visibleWeekEnd = $derived(dateKey(week[6]));
+	let weekDayKeys = $derived(week.map((day) => dateKey(day)));
+	let visibleWeekStart = $derived(weekDayKeys[0]!);
+	let visibleWeekEnd = $derived(weekDayKeys[6]!);
 	let shoppingRangeCheck = $derived(
 		shoppingRangeStart || shoppingRangeEnd
 			? validateShoppingDateRange(shoppingRangeStart, shoppingRangeEnd)
@@ -2200,11 +2220,44 @@
 		completedMeals.filter((meal) => recipesById.has(meal.recipeId))
 	);
 	let visibleCompletedMeals = $derived(renderableCompletedMeals.slice(0, cookedHistoryLimit));
+	let calendarMealLabels = $derived.by(() => {
+		const disambiguateReopen = createLabelDisambiguator();
+		const disambiguateRemoveCooked = createLabelDisambiguator();
+		const map = new Map<
+			string,
+			{
+				reopen?: string;
+				removeCooked: string;
+			}
+		>();
+		for (const dayKey of weekDayKeys) {
+			for (const slot of MEAL_SLOTS) {
+				for (const meal of mealsByDateSlot.get(mealSlotKey(dayKey, slot)) ?? []) {
+					if (!meal.completedAt) continue;
+					const recipe = recipesById.get(meal.recipeId);
+					if (!recipe) continue;
+					const title = normalizeLabelPart(recipe.title) || 'Untitled recipe';
+					const slotDate = `${slot} ${dayKey}`;
+					map.set(meal.id, {
+						reopen: canReopenMeal(meal)
+							? disambiguateReopen(prefixSafeLabel('Reopen', title, slotDate))
+							: undefined,
+						removeCooked: disambiguateRemoveCooked(
+							prefixSafeLabel('Remove cooked meal', title, slotDate)
+						)
+					});
+				}
+			}
+		}
+		return map;
+	});
 	let cookedHistoryLabels = $derived.by(() => {
 		const disambiguateOpen = createLabelDisambiguator();
 		const disambiguateUse = createLabelDisambiguator();
 		const disambiguateClear = createLabelDisambiguator();
 		const disambiguateRating = createLabelDisambiguator();
+		const disambiguateReopen = createLabelDisambiguator();
+		const disambiguateRemove = createLabelDisambiguator();
 		const map = new Map<
 			string,
 			{
@@ -2213,6 +2266,8 @@
 				useLeftover?: string;
 				clearLeftovers?: string;
 				rating: string;
+				reopen?: string;
+				remove: string;
 			}
 		>();
 		for (const meal of visibleCompletedMeals) {
@@ -2233,7 +2288,11 @@
 				clearLeftovers: hasLeftovers
 					? disambiguateClear(prefixSafeLabel('Clear leftovers', title, completedDate))
 					: undefined,
-				rating: disambiguateRating(prefixSafeLabel(ratingPrefix, title, completedDate))
+				rating: disambiguateRating(prefixSafeLabel(ratingPrefix, title, completedDate)),
+				reopen: canReopenMeal(meal)
+					? disambiguateReopen(prefixSafeLabel('Reopen', title, completedDate))
+					: undefined,
+				remove: disambiguateRemove(prefixSafeLabel('Remove', title, completedDate))
 			});
 		}
 		return map;
@@ -2473,7 +2532,7 @@
 	function removePlannedMeal(meal: Meal) {
 		const current = kitchen.meals.find((entry) => entry.id === meal.id);
 		if (!current) return;
-		const removed = structuredClone($state.snapshot(current));
+		const removed = JSON.parse(JSON.stringify(current)) as Meal;
 		kitchen = deleteMeal(kitchen, meal.id);
 		pruneEditingShoppingState();
 		notify(removed.completedAt ? 'Cooked meal removed.' : 'Planned meal removed.', () => {
@@ -2484,6 +2543,40 @@
 			}
 			kitchen = restored;
 			pruneEditingShoppingState();
+		});
+	}
+	function reopenCookedMeal(meal: Meal) {
+		const current = kitchen.meals.find((entry) => entry.id === meal.id);
+		if (!current || !canReopenMeal(current)) return;
+		const previousMeal = JSON.parse(JSON.stringify(current)) as Meal;
+		const nextKitchen = reopenMeal(kitchen, current.id);
+		if (nextKitchen === kitchen) return;
+		kitchen = nextKitchen;
+		const reopened = kitchen.meals.find((entry) => entry.id === previousMeal.id);
+		const appliedSnapshot: Meal | null = reopened
+			? (JSON.parse(JSON.stringify(reopened)) as Meal)
+			: null;
+		pruneEditingShoppingState();
+		notify('Meal reopened.', () => {
+			const latest = kitchen.meals.find((entry) => entry.id === previousMeal.id);
+			if (
+				appliedSnapshot &&
+				mealMatchesSnapshot(latest, appliedSnapshot) &&
+				kitchen.recipes.some((recipe) => recipe.id === previousMeal.recipeId)
+			) {
+				const restored = restoreReopenedMeal(
+					kitchen,
+					JSON.parse(JSON.stringify(previousMeal)) as Meal
+				);
+				if (restored === kitchen) {
+					notify('Meal plan changed again. Review the current schedule before editing.');
+					return;
+				}
+				kitchen = restored;
+				pruneEditingShoppingState();
+			} else {
+				notify('Meal plan changed again. Review the current schedule before editing.');
+			}
 		});
 	}
 	async function request(
@@ -4512,15 +4605,39 @@
 			throw new Error('The active kitchen changed. Ask Basil again.');
 		return result as ButlerChatResult;
 	}
-	function applyButler(commands: unknown[], expectedSnapshot: string) {
-		if (JSON.stringify(kitchen) !== expectedSnapshot) {
+	function applyButler(commands: unknown[], expectedSnapshot: string, onUndo?: () => void) {
+		if (!matchesButlerSnapshot(expectedSnapshot, kitchen)) {
 			throw new Error(
 				'Your kitchen changed since this proposal. Ask Basil for an updated proposal.'
 			);
 		}
 		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
-		const result = applyButlerCommands(JSON.parse(JSON.stringify(kitchen)), commands);
+		const result = applyButlerCommands(JSON.parse(JSON.stringify(previousKitchen)), commands);
 		replaceKitchen(result.state);
+		const commandAppliedState = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		if (pantryDraft) {
+			const previousItem = previousKitchen.pantry.find((item) => item.id === pantryDraft!.id);
+			const nextItem = kitchen.pantry.find((item) => item.id === pantryDraft!.id);
+			if (!nextItem || !canonicalEqual(previousItem, nextItem)) {
+				pantryDraft = null;
+				pantryEditSubmitted = false;
+			}
+		}
+		if (editingShoppingId) {
+			const previousItem = previousKitchen.shopping.find((entry) => entry.id === editingShoppingId);
+			const nextItem = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
+			if (!nextItem || !canonicalEqual(previousItem, nextItem)) clearEditingShoppingState();
+		}
+		if (
+			modal === 'cookMeal' &&
+			(cookingMealId
+				? !kitchen.meals.some((item) => item.id === cookingMealId && !item.completedAt)
+				: !cookingRecipeId || !kitchen.recipes.some((entry) => entry.id === cookingRecipeId))
+		) {
+			resetMealDialogState();
+			openModal('');
+		}
+		let requiresConfirmation = false;
 		for (const effect of result.effects) {
 			if (effect.type === 'navigate') navigate(effect.page);
 			else if (effect.type === 'recipe.open') {
@@ -4544,6 +4661,9 @@
 					else if (meal) openCookDialog(meal);
 					else openRecipeCookDialog(recipe, recipe.servings);
 				} else {
+					generateWorkflow.cancel();
+					searchWorkflow.cancel();
+					openModal('');
 					const restoredServings =
 						recipe && wasPinnedSameRecipe
 							? resolveRestoredButlerServings(
@@ -4573,19 +4693,103 @@
 			} else if (effect.type === 'ui') {
 				clearPinnedButlerRecipe();
 				void butlerChat?.close({ restoreRecipe: false });
-				openButlerControl(effect.action);
+				if (openButlerControl(effect.action)) requiresConfirmation = true;
 			}
 		}
-		const appliedSnapshot = JSON.stringify(kitchen);
-		notify('Basil’s changes applied.', () => {
-			if (JSON.stringify(kitchen) === appliedSnapshot) {
-				replaceKitchen(previousKitchen);
-			} else notify('Your kitchen changed again. Review the current values before editing.');
-		});
+		const postEffectKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const appliedSnapshot = snapshotButlerKitchen(postEffectKitchen);
+		if (hasKitchenUndoDelta(previousKitchen, commandAppliedState)) {
+			const undoKitchen = buildButlerUndoState(
+				previousKitchen,
+				commandAppliedState,
+				postEffectKitchen
+			);
+			notify('Basil’s changes applied.', () => {
+				const beforeUndoKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+				const reverted = mergeKitchenUndo(postEffectKitchen, undoKitchen, beforeUndoKitchen);
+				if (!reverted) {
+					notify('Your kitchen changed again. Review the current values before editing.');
+					return;
+				}
+				const cleanup = reconcileButlerUndoViews(
+					previousKitchen,
+					commandAppliedState,
+					{
+						selectedId,
+						editingRecipeId: editingRecipe?.id,
+						editingRecipeMode,
+						recipeToDeleteId,
+						plannedRecipeId,
+						modal,
+						cookingMealId,
+						cookingRecipeId,
+						plannedCookMealId,
+						editingMealId,
+						editingPantryId: pantryDraft?.id,
+						editingShoppingId
+					},
+					result.effects
+				);
+				replaceKitchen(reverted);
+				if (cleanup.closeSelected) closeRecipeDetail();
+				if (cleanup.closeEditor) closeRecipeEditor();
+				if (cleanup.clearRecipeToDelete) recipeToDeleteId = null;
+				if (cleanup.clearPlannedRecipe) {
+					plannedRecipeId = null;
+					if (modal === 'plan') resetMealDialogState();
+				}
+				if (cleanup.clearCookingMeal || cleanup.clearCookingRecipe) {
+					cookingMealId = '';
+					cookingRecipeId = '';
+					plannedCookMealId = '';
+					plannedCookMealDate = '';
+					plannedCookMealSlot = '';
+					completeTodaysPlan = false;
+				}
+				if (cleanup.clearEditingMeal) editingMealId = '';
+				if (cleanup.clearEditingPantry) {
+					pantryDraft = null;
+					pantryEditSubmitted = false;
+				}
+				if (cleanup.clearEditingShopping) clearEditingShoppingState();
+				if (cleanup.closeModal) openModal('');
+				const sessionPrefix = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}:`;
+				for (const recipeId of cleanup.revertedRecipeIds) {
+					if (!previousKitchen.recipes.some((item) => item.id === recipeId))
+						delete cookingSteps[`${sessionPrefix}${recipeId}`];
+				}
+				onUndo?.();
+			});
+		} else {
+			notify(requiresConfirmation ? 'Confirm this action to continue.' : 'Opened in your kitchen.');
+		}
 		return appliedSnapshot;
 	}
-	function openButlerControl(target: string) {
-		switch (target) {
+	function openButlerControl(target: Extract<ButlerCommand, { type: 'ui' }>['action']): boolean {
+		const resolution = resolveButlerControlTarget(target);
+		if (resolution.kind === 'confirm-sign-out') {
+			pendingUnsyncedExit = null;
+			error = '';
+			openModal('signOut');
+			return true;
+		}
+		if (resolution.kind === 'confirm-export') {
+			pendingExport = resolution.exportKind;
+			error = '';
+			openModal('export');
+			return true;
+		}
+		if (resolution.kind === 'confirm-delete-account') {
+			error = '';
+			if (!managedAuth) openModal('delete');
+			else void openSettings();
+			return true;
+		}
+		if (resolution.kind === 'confirm-leave-household') {
+			void openLeaveHousehold();
+			return true;
+		}
+		switch (resolution.target) {
 			case 'settings':
 				if (isVoiceDialog(modal)) resumeDialog = modal;
 				void openSettings();
@@ -4614,27 +4818,8 @@
 			case 'join-household':
 				void household();
 				break;
-			case 'export-kitchen':
-				void exportKitchen();
-				break;
-			case 'export-shopping':
-				void exportList();
-				break;
-			case 'export-pending':
-				exportPendingChanges();
-				break;
 			case 'sign-in':
 				openAuthentication();
-				break;
-			case 'sign-out':
-				void logout();
-				break;
-			case 'delete-account':
-				if (!managedAuth) openModal('delete');
-				else void openSettings();
-				break;
-			case 'leave-household':
-				void openLeaveHousehold();
 				break;
 			case 'scan':
 				void openPantryPhotoScan();
@@ -4655,6 +4840,28 @@
 			case 'taste':
 				openModal('taste');
 				break;
+		}
+		return false;
+	}
+	function hasPendingExportData(): boolean {
+		return (
+			pendingSync ||
+			conflicts.length > 0 ||
+			Boolean(kitchenSync?.snapshot()) ||
+			Boolean(kitchenSync?.quarantined().length)
+		);
+	}
+	async function confirmPendingExport() {
+		const kind = pendingExport;
+		if (!kind) return;
+		pendingExport = null;
+		openModal('');
+		error = '';
+		if (kind === 'kitchen') await exportKitchen();
+		else if (kind === 'shopping') downloadShoppingList();
+		else if (kind === 'pending') {
+			if (hasPendingExportData()) await exportKitchen();
+			else notify('There are no pending changes to export.');
 		}
 	}
 
@@ -5292,7 +5499,10 @@
 	function openRecipeEditor(recipe: Recipe) {
 		const draft = recipeForEdit(kitchen, recipe.id);
 		if (!draft) return;
+		generateWorkflow.cancel();
+		searchWorkflow.cancel();
 		cancelNutrition();
+		openModal('');
 		if (selectedId && selectedId !== recipe.id) openRecipeDetail(null);
 		clearPinnedButlerRecipe();
 		editingRecipeBase = cloneRecipe(draft);
@@ -6164,6 +6374,9 @@
 		const returnTarget = modalReturnFocus;
 		const targetServings = scheduledMeal ? scheduledMeal.servings : Math.round(cookingServings!);
 		const mealToComplete = scheduledMeal ?? plannedTarget.meal;
+		const previousMeals = JSON.parse(JSON.stringify(kitchen.meals)) as AppState['meals'];
+		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
+		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
 
 		if (scheduledMeal) {
 			const result = cookPlannedMeal(kitchen, {
@@ -6203,6 +6416,10 @@
 			}
 		}
 
+		const appliedMeals = JSON.stringify(kitchen.meals);
+		const appliedPantry = JSON.stringify(kitchen.pantry);
+		const appliedShopping = JSON.stringify(kitchen.shopping);
+
 		pruneEditingShoppingState();
 		cookingSteps[sessionKeyForRecipe(recipeId)] = [];
 		resetMealDialogState();
@@ -6216,7 +6433,28 @@
 		} else {
 			openRecipeDetail(null);
 		}
-		notify(recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.');
+		notify(
+			recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.',
+			() => {
+				if (
+					JSON.stringify(kitchen.meals) === appliedMeals &&
+					JSON.stringify(kitchen.pantry) === appliedPantry &&
+					JSON.stringify(kitchen.shopping) === appliedShopping &&
+					(!mealToComplete ||
+						kitchen.recipes.some((existing) => existing.id === mealToComplete.recipeId))
+				) {
+					kitchen = {
+						...kitchen,
+						meals: JSON.parse(JSON.stringify(previousMeals)) as AppState['meals'],
+						pantry: JSON.parse(JSON.stringify(previousPantry)) as AppState['pantry'],
+						shopping: JSON.parse(JSON.stringify(previousShopping)) as AppState['shopping']
+					};
+					pruneEditingShoppingState();
+				} else {
+					notify('Your kitchen changed again. Review the current values before editing.');
+				}
+			}
+		);
 	}
 	function restockPantryItems(selectedIds?: string[]) {
 		commitInlineEdits();
@@ -6739,6 +6977,7 @@
 		) {
 			resetMealDialogState();
 		}
+		if (closingModal === 'export') pendingExport = null;
 		if (closingModal === 'generate') resetGenerateDraft();
 		if (closingModal === 'household') clearActiveInvite();
 		if (closingModal === 'settings') {
@@ -7519,6 +7758,14 @@
 		}
 	}
 
+	function downloadShoppingList() {
+		commitInlineEdits();
+		if (!visibleShopping.length) {
+			notify('There are no shopping items to export.');
+			return;
+		}
+		download(formatShoppingExportText(visibleShopping), 'flavorithm-shopping.txt', 'text/plain');
+	}
 	async function exportList() {
 		commitInlineEdits();
 		if (!visibleShopping.length) return;
@@ -8279,8 +8526,8 @@
 												</li>{/each}
 										</ul>{/if}
 									<div class="recipe-meta">
-										<span><Clock size={14} />{recipe.time} min</span>{#if recipe.difficulty}<span
-												><ChefHat size={14} />{recipe.difficulty}</span
+										<span><Clock size={14} />{formatCompactRecipeTime(recipe)}</span
+										>{#if recipe.difficulty}<span><ChefHat size={14} />{recipe.difficulty}</span
 											>{/if}<span class="pantry-match"
 											><Leaf size={13} />{recipe.ingredients.filter((i) =>
 												availablePantryNames.has(normalizeName(i.name))
@@ -8997,7 +9244,7 @@
 						onscroll={recordCalendarScroll}
 						in:revealMotion|global={{ y: 8, duration: 220 }}
 					>
-						{#each week as day}{@const dayKey = dateKey(day)}
+						{#each week as day, dayIndex}{@const dayKey = weekDayKeys[dayIndex]!}
 							<div data-date={dayKey} class:today={dayKey === todayKey} class="calendar-day">
 								<div class="day-heading">
 									<span>{weekdayFormatter.format(day)}</span><b>{day.getDate()}</b>
@@ -9018,7 +9265,7 @@
 																loading="lazy"
 																decoding="async"
 															/>{/if}<b>{recipe.title}</b><small
-															>{recipe.time} min · {meal.servings} servings</small
+															>{formatCompactRecipeTime(recipe)} · {meal.servings} servings</small
 														></button
 													>
 													<div class="calendar-meal-actions">
@@ -9026,9 +9273,20 @@
 																meal.completedAt,
 																cookedBadgeFormatter,
 																''
-															)}<small class="cooked-badge"
+															)}{@const calendarLabels = calendarMealLabels.get(meal.id)}<small
+																class="cooked-badge"
 																>{cookedDate ? `Cooked ${cookedDate}` : 'Cooked'}</small
-															>{:else}<button
+															>{#if calendarLabels?.reopen}<button
+																	type="button"
+																	class="text-button calendar-reopen"
+																	aria-label={calendarLabels.reopen}
+																	use:focusHandoff={{
+																		within: '.calendar-meal-actions',
+																		target: 'button',
+																		fallback: '.meal-open'
+																	}}
+																	onclick={() => reopenCookedMeal(meal)}>Reopen</button
+																>{/if}{:else}<button
 																class="text-button"
 																onclick={() => editPlannedMeal(meal)}>Edit</button
 															><button class="text-button" onclick={() => openCookDialog(meal)}
@@ -9037,7 +9295,8 @@
 														<button
 															class="remove-meal"
 															aria-label={meal.completedAt
-																? 'Remove cooked meal'
+																? (calendarMealLabels.get(meal.id)?.removeCooked ??
+																	'Remove cooked meal')
 																: 'Remove planned meal'}
 															use:focusHandoff={{
 																row: '.calendar-meal',
@@ -9109,11 +9368,33 @@
 													}}
 													onclick={() => clearMealLeftovers(meal)}
 													>Clear leftovers <Check size={15} /></button
+												>{/if}{#if historyLabels?.reopen}<button
+													type="button"
+													class="text-button history-reopen"
+													aria-label={historyLabels.reopen}
+													use:focusHandoff={{
+														row: '.cooked-history-row',
+														target: '.history-reopen, .history-remove, button',
+														within: '.cooked-history',
+														fallback: '#kitchen-content'
+													}}
+													onclick={() => reopenCookedMeal(meal)}>Reopen</button
 												>{/if}<button
 												class="text-button"
 												aria-label={historyLabels?.rating}
 												onclick={() => openCookedRecipe(recipe, meal.servings, true)}
 												>{recipe.rating ? 'View rating' : 'Rate recipe'} <Star size={15} /></button
+											><button
+												type="button"
+												class="text-button history-remove"
+												aria-label={historyLabels?.remove}
+												use:focusHandoff={{
+													row: '.cooked-history-row',
+													target: '.history-remove, button',
+													within: '.cooked-history',
+													fallback: '#kitchen-content'
+												}}
+												onclick={() => removePlannedMeal(meal)}>Remove</button
 											>
 										</div>
 									</article>{/if}{/each}
@@ -10229,6 +10510,74 @@
 					void exportKitchen();
 				}}
 			/>
+		{:else if modal === 'signOut'}
+			<h2>Sign out of your kitchen?</h2>
+			{#if user && (!managedAuth || providerLogoutUrl)}
+				<p class="muted">
+					Pending kitchen changes will sync before your session ends on this device.
+				</p>
+				{#if error}<p class="error" role="alert">{error}</p>{/if}
+				<div class="dialog-actions">
+					<button class="secondary" onclick={closeDialog} disabled={syncing}>Stay signed in</button
+					><button class="primary danger-action" onclick={logout} disabled={syncing}
+						><LogOut size={16} /> Sign out</button
+					>
+				</div>
+			{:else if user && managedAuth}
+				<p class="muted">Sign-out is managed by your organization's access proxy.</p>
+				<div class="dialog-actions">
+					<button class="secondary" onclick={closeDialog}>Close</button>
+				</div>
+			{:else}
+				<p class="muted">You are already signed out on this device.</p>
+				<div class="dialog-actions">
+					<button class="secondary" onclick={closeDialog}>Close</button>
+				</div>
+			{/if}
+		{:else if modal === 'export'}
+			{@const hasPendingChanges = hasPendingExportData()}
+			<h2>
+				{pendingExport === 'shopping'
+					? 'Export shopping list?'
+					: pendingExport === 'pending'
+						? 'Export pending changes?'
+						: 'Export kitchen data?'}
+			</h2>
+			<p class="muted">
+				{#if pendingExport === 'shopping'}
+					{#if visibleShopping.length}
+						Download your current shopping list ({visibleShopping.length} item{visibleShopping.length ===
+						1
+							? ''
+							: 's'}) as plain text (<code>flavorithm-shopping.txt</code>).
+					{:else}
+						There are no shopping items to export right now.
+					{/if}
+				{:else if pendingExport === 'pending'}
+					{hasPendingChanges
+						? 'Download a JSON backup including your unsynced local kitchen changes (flavorithm-kitchen.json).'
+						: 'There are no unsynced pending changes to export right now.'}
+				{:else}
+					Download a JSON backup of your account, recipes, pantry, meal plan, and shopping list (<code
+						>flavorithm-kitchen.json</code
+					>).
+				{/if}
+			</p>
+			<div class="dialog-actions">
+				<button class="secondary" onclick={closeDialog}>Cancel</button><button
+					class="primary"
+					disabled={exporting ||
+						(pendingExport === 'pending' && !hasPendingChanges) ||
+						(pendingExport === 'shopping' && !visibleShopping.length)}
+					onclick={confirmPendingExport}
+					><Download size={16} />
+					{pendingExport === 'shopping'
+						? 'Export shopping list'
+						: pendingExport === 'pending'
+							? 'Export pending changes'
+							: 'Export kitchen data'}</button
+				>
+			</div>
 		{:else if modal === 'deleteRecipe'}<span class="dialog-spark">✳</span>
 			<h2>Delete saved recipe?</h2>
 			<p class="muted">
@@ -10391,7 +10740,8 @@
 							loading="lazy"
 							decoding="async"
 						/><span
-							><b>{recipe.title}</b><small>{recipe.time} min · {recipe.cuisine}</small
+							><b>{recipe.title}</b><small
+								>{formatCompactRecipeTime(recipe)} · {recipe.cuisine}</small
 							>{#if conflict.hasConflict}<small class="picker-conflict-warning"
 									><span class="conflict-pill">{conflict.badge}</span>
 									{conflict.summary} · Check labels</small
@@ -11067,6 +11417,9 @@
 		padding: 3px 2px;
 		font-size: 12px;
 	}
+	.calendar-meal-actions .calendar-reopen {
+		margin-left: auto;
+	}
 	.calendar-meal-actions .remove-meal {
 		position: static;
 		min-width: 30px;
@@ -11138,6 +11491,13 @@
 		align-items: center;
 		gap: 5px;
 		min-height: 44px;
+	}
+	.cooked-history-actions .history-remove {
+		color: var(--muted);
+	}
+	.cooked-history-actions .history-remove:hover,
+	.cooked-history-actions .history-remove:focus-visible {
+		color: var(--ink);
 	}
 	.history-empty {
 		margin-top: 12px;
@@ -11379,6 +11739,11 @@
 			min-width: 44px;
 			height: 44px;
 			min-height: 44px;
+		}
+		.cooked-history-actions button {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 6px 8px;
 		}
 	}
 	.card-conflict-warning {
