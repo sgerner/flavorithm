@@ -2717,6 +2717,56 @@ export function restoreDeletedMeal(state: AppState, meal: Meal, now: Date = new 
 	return upsertMeal(state, meal, now, { preserveSample: true });
 }
 
+const SCHEDULED_MEAL_SLOTS = new Set(['Breakfast', 'Lunch', 'Dinner']);
+
+/** Return true when a meal record is a completed scheduled slot eligible for `reopenMeal`. */
+export function canReopenMeal(meal: Pick<Meal, 'completedAt' | 'slot' | 'date'>): boolean {
+	return (
+		Boolean(meal.completedAt) &&
+		SCHEDULED_MEAL_SLOTS.has(meal.slot) &&
+		isExactCalendarKey(meal.date.trim())
+	);
+}
+
+/**
+ * Reopen a completed scheduled meal back onto the meal plan by clearing completion metadata,
+ * keeping pantry stock unchanged, and refreshing covering meal-plan shopping scopes.
+ */
+export function reopenMeal(state: AppState, mealId: string, now: Date = new Date()): AppState {
+	const target = state.meals.find((meal) => meal.id === mealId);
+	if (!target || !canReopenMeal(target)) {
+		return state;
+	}
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const {
+		completedAt: _completedAt,
+		leftoverServings: _leftoverServings,
+		pantryDeductions: _pantryDeductions,
+		...reopenedMeal
+	} = promoteSampleMeal(target);
+	const meals = state.meals.map((meal) => (meal.id === mealId ? reopenedMeal : meal));
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, [target.date]);
+	return refreshMealPlanScopes({ ...state, meals }, scopesToRefresh, safeNow);
+}
+
+/**
+ * Restore a previously completed scheduled meal when undoing `reopenMeal`, preserving its
+ * completion metadata without re-deducting pantry stock and reconciling covering shopping scopes.
+ */
+export function restoreReopenedMeal(state: AppState, meal: Meal, now: Date = new Date()): AppState {
+	if (
+		!meal.completedAt ||
+		!state.recipes.some((recipe) => recipe.id === meal.recipeId) ||
+		!state.meals.some((entry) => entry.id === meal.id)
+	) {
+		return state;
+	}
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const meals = state.meals.map((entry) => (entry.id === meal.id ? meal : entry));
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, [meal.date]);
+	return refreshMealPlanScopes({ ...state, meals }, scopesToRefresh, safeNow);
+}
+
 /**
  * Mark a planned meal complete and refresh affected meal-plan shopping scopes. When
  * `options.deductPantry` is opted in (`true`), consumes non-expired pantry stock first

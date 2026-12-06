@@ -48,6 +48,7 @@ import {
 	affectedMealPlanScopes,
 	backfillSampleData,
 	canonicalizePantryCategory,
+	canReopenMeal,
 	clampLeftoverServings,
 	clearSampleData,
 	completeMeal,
@@ -58,7 +59,9 @@ import {
 	countRemainingShoppingItems,
 	createShoppingAttributionIndex,
 	deleteMeal,
+	reopenMeal,
 	restoreDeletedMeal,
+	restoreReopenedMeal,
 	deleteRecipe,
 	deleteShoppingItem,
 	deriveShoppingItemAttribution,
@@ -7022,6 +7025,127 @@ test('custom range refreshes retain full restock floors while checked purchases 
 			(item) => item.id === 'checked-pasta' && item.checked && item.quantity === 400
 		)
 	);
+});
+
+test('reopenMeal and restoreReopenedMeal clear and restore completion metadata without mutating pantry stock while refreshing covering week and range scopes', () => {
+	const now = new Date('2026-12-05T18:00:00Z');
+	const chili = recipe({
+		id: 'chili',
+		title: 'Weeknight Chili',
+		servings: 2,
+		ingredients: [
+			{ name: 'black beans', quantity: 2, unit: 'can' },
+			{ name: 'tomatoes', quantity: 1, unit: 'can' }
+		]
+	});
+	const sundaySoup = recipe({
+		id: 'soup',
+		title: 'Sunday Soup',
+		servings: 2,
+		ingredients: [{ name: 'celery', quantity: 2, unit: 'stalk' }]
+	});
+	const mondayKey = weekStartForDate('2026-12-05');
+	const rangeKey = formatRangeScopeKey('2026-12-05', '2026-12-06');
+
+	let current = state({
+		recipes: [chili, sundaySoup],
+		pantry: [{ id: 'p-beans', name: 'black beans', quantity: 1, unit: 'can', category: 'Pantry' }],
+		meals: [
+			{
+				id: 'm-sat',
+				date: '2026-12-05',
+				slot: 'Dinner',
+				recipeId: chili.id,
+				servings: 2,
+				sample: true
+			},
+			{
+				id: 'm-sun',
+				date: '2026-12-06',
+				slot: 'Lunch',
+				recipeId: sundaySoup.id,
+				servings: 2
+			}
+		],
+		shopping: [shopping('checked-tomato', 'tomatoes', 2, 'can', true, rangeKey)]
+	});
+	current = refreshWeekShopping(current, mondayKey, now);
+	current = refreshRangeShopping(current, '2026-12-05', '2026-12-06', now);
+
+	// Complete meal with pantry deduction: beans drop 1 -> 0, sample flag cleared, pantryDeductions recorded
+	const completed = completeMeal(
+		current,
+		'm-sat',
+		{ deductPantry: true, leftoverServings: 1 },
+		now
+	);
+	const cookedSnapshot = completed.meals.find((meal) => meal.id === 'm-sat')!;
+	assert.equal(canReopenMeal(cookedSnapshot), true);
+	assert.equal(completed.pantry.find((item) => item.id === 'p-beans')?.quantity, 0);
+	assert.deepEqual(cookedSnapshot.pantryDeductions, [
+		{ pantryId: 'p-beans', name: 'black beans', quantity: 1, unit: 'can' }
+	]);
+
+	// Reopening clears completedAt, leftoverServings, and pantryDeductions, leaves pantry at 0, preserves checked items, and refreshes both covering scopes
+	const reopened = reopenMeal(completed, 'm-sat', now);
+	const reopenedMeal = reopened.meals.find((meal) => meal.id === 'm-sat')!;
+	assert.equal(reopenedMeal.completedAt, undefined);
+	assert.equal(reopenedMeal.leftoverServings, undefined);
+	assert.equal(reopenedMeal.pantryDeductions, undefined);
+	assert.equal(reopenedMeal.sample, undefined);
+	assert.equal(reopened.pantry.find((item) => item.id === 'p-beans')?.quantity, 0);
+	assert.ok(
+		reopened.shopping.some(
+			(item) =>
+				item.sourceKey === `week:${mondayKey}` && item.name === 'black beans' && item.quantity === 2
+		)
+	);
+	assert.ok(
+		reopened.shopping.some(
+			(item) => item.sourceKey === rangeKey && item.name === 'black beans' && item.quantity === 2
+		)
+	);
+	// Checked tomato row in rangeKey covers the 1 can tomato demand in rangeKey while week scope still needs 1 can
+	assert.equal(
+		reopened.shopping.some(
+			(item) => item.sourceKey === rangeKey && item.name === 'tomatoes' && !item.checked
+		),
+		false
+	);
+
+	// Safe no-ops: uncompleted meal, missing ID, Unscheduled cooked log, invalid date
+	assert.equal(reopenMeal(reopened, 'm-sat', now), reopened);
+	assert.equal(reopenMeal(reopened, 'missing', now), reopened);
+	const withUnscheduled = completeRecipe(
+		reopened,
+		chili.id,
+		{ servings: 2, deductPantry: false, leftoverServings: 1 },
+		now
+	);
+	const unscheduled = withUnscheduled.meals.find((meal) => meal.slot === 'Unscheduled')!;
+	assert.equal(canReopenMeal(unscheduled), false);
+	assert.equal(reopenMeal(withUnscheduled, unscheduled.id, now), withUnscheduled);
+
+	// restoreReopenedMeal restores cooked metadata and reconciles covering scopes without re-deducting pantry stock
+	const restored = restoreReopenedMeal(reopened, cookedSnapshot, now);
+	const restoredMeal = restored.meals.find((meal) => meal.id === 'm-sat')!;
+	assert.deepEqual(restoredMeal, cookedSnapshot);
+	assert.equal(restored.pantry.find((item) => item.id === 'p-beans')?.quantity, 0);
+	assert.equal(
+		restored.shopping.some((item) => !item.checked && item.name === 'black beans'),
+		false
+	);
+
+	// upsertMeal still preserves completedAt, leftoverServings, and pantryDeductions on routine edits
+	const editedCompleted = upsertMeal(
+		restored,
+		{ ...restoredMeal, slot: 'Lunch', completedAt: undefined },
+		now
+	);
+	const afterUpsert = editedCompleted.meals.find((meal) => meal.id === 'm-sat')!;
+	assert.equal(afterUpsert.completedAt, cookedSnapshot.completedAt);
+	assert.equal(afterUpsert.leftoverServings, 1);
+	assert.deepEqual(afterUpsert.pantryDeductions, cookedSnapshot.pantryDeductions);
 });
 
 test('deriveShoppingItemAttribution, listShoppingSourceScopes, and source filters derive render-time provenance without schema changes', () => {
