@@ -472,6 +472,7 @@
 		canAppendImportTranscript,
 		emptyGeneratedBatch,
 		emptyImportSession,
+		hasUnsavedImportContent,
 		invalidateImportSessionUndo,
 		isReviewingGeneratedBatch,
 		isReviewingImportDraft,
@@ -530,6 +531,9 @@
 			? syncRef.hasPending()
 			: Boolean(syncRef.snapshot?.());
 	}
+	let lastSyncCheckedAt = $state<number | null>(null);
+	let syncClockNow = $state(Date.now());
+	let revalidatingSync = $state(false);
 	type KitchenSectionKey = keyof AppState;
 	let kitchenPersistence: ReturnType<typeof createKitchenPersistence> | undefined;
 	const dirtySections = new Set<KitchenSectionKey>();
@@ -1305,6 +1309,8 @@
 		kitchenLoaded = false;
 		showStarter = false;
 		stateEtag = null;
+		lastSyncCheckedAt = null;
+		revalidatingSync = false;
 		const storage = safeBrowserStorage('localStorage');
 		storage?.removeItem('flavorithm-last-account');
 		if (storage) {
@@ -2151,6 +2157,8 @@
 			memberToRemove = null;
 			deletePassword = '';
 			stateEtag = null;
+			lastSyncCheckedAt = null;
+			revalidatingSync = false;
 			if (nextUser) {
 				kitchen = createNewUserState();
 				markKitchenClean();
@@ -3437,8 +3445,15 @@
 		kitchenSync = createKitchenSync({
 			storage: browserLocalStorage,
 			sessionStorage: safeBrowserStorage('sessionStorage'),
+			now: () => Date.now(),
 			getUser: () => user,
 			getState: () => getSanitizedKitchen(),
+			canReplaceState: () => !hasActiveSyncDraft,
+			onChecked: (checkedAt, etag) => {
+				lastSyncCheckedAt = checkedAt;
+				syncClockNow = Date.now();
+				if (etag) stateEtag = etag;
+			},
 			setState: (state) => {
 				const sanitized = sanitizeKitchenState(state);
 				trackedScopes = activeMealPlanScopes(sanitized.shopping);
@@ -3863,13 +3878,33 @@
 			kitchenSync?.releaseLease();
 		};
 		const refreshSyncLease = () => {
-			if (document.visibilityState === 'visible') kitchenSync?.refreshLease();
+			if (document.visibilityState === 'visible') {
+				kitchenSync?.refreshLease();
+				syncClockNow = Date.now();
+				void revalidateKitchen();
+			}
 		};
 		const restoreSyncLease = () => {
 			kitchenSync?.refreshLease();
+			if (document.visibilityState === 'visible') {
+				syncClockNow = Date.now();
+				void revalidateKitchen();
+			}
+		};
+		const focusSyncCheck = () => {
+			refreshCalendarDay();
+			if (document.visibilityState === 'visible') {
+				syncClockNow = Date.now();
+				void revalidateKitchen();
+			}
 		};
 		const leaseRefreshTimer = window.setInterval(() => {
-			kitchenSync?.refreshLease({ reconcileDurable: document.visibilityState === 'visible' });
+			const isVisible = document.visibilityState === 'visible';
+			kitchenSync?.refreshLease({ reconcileDurable: isVisible });
+			if (isVisible) {
+				syncClockNow = Date.now();
+				void revalidateKitchen();
+			}
 		}, 30_000);
 		window.addEventListener('online', connectionChanged);
 		window.addEventListener('offline', connectionChanged);
@@ -3878,7 +3913,7 @@
 			kitchenSync?.invalidateStorageSnapshot(event.key);
 		};
 		window.addEventListener('storage', syncStorageChanged);
-		window.addEventListener('focus', refreshCalendarDay);
+		window.addEventListener('focus', focusSyncCheck);
 		document.addEventListener('visibilitychange', visibilityChanged);
 		window.addEventListener('pagehide', releaseSyncLease);
 		window.addEventListener('pageshow', restoreSyncLease);
@@ -3892,7 +3927,7 @@
 			window.removeEventListener('online', connectionChanged);
 			window.removeEventListener('offline', connectionChanged);
 			window.removeEventListener('storage', syncStorageChanged);
-			window.removeEventListener('focus', refreshCalendarDay);
+			window.removeEventListener('focus', focusSyncCheck);
 			document.removeEventListener('visibilitychange', visibilityChanged);
 			clearTimeout(midnightTimer);
 			window.removeEventListener('pagehide', releaseSyncLease);
@@ -3995,6 +4030,105 @@
 				(e as Error).message
 			);
 		}
+	}
+	let hasActiveSyncDraft = $derived(
+		Boolean(pantryDraft) ||
+			Boolean(editingShoppingDraft || editingShoppingId) ||
+			Boolean(shoppingText.trim()) ||
+			Boolean(editingRecipe) ||
+			hasUnsavedImportContent(importSession) ||
+			Boolean(pendingNutrition || nutritionBusy) ||
+			generatedBatch.candidates.length > 0 ||
+			generateBusy ||
+			stagedScanItems.length > 0 ||
+			Boolean(stagedScanFile || scanBusy) ||
+			voiceBusy ||
+			modal === 'pantry' ||
+			modal === 'import' ||
+			modal === 'plan' ||
+			modal === 'pickRecipe' ||
+			modal === 'editMeal' ||
+			modal === 'cookMeal' ||
+			modal === 'onboarding' ||
+			modal === 'generate' ||
+			(modal === 'settings' &&
+				(profileDirty ||
+					Boolean(profileCurrentPassword) ||
+					Boolean(currentPassword || newPassword || confirmNewPassword) ||
+					aiSettingsTouched ||
+					voiceSettingsTouched ||
+					Boolean(apiKey.trim()))) ||
+			((modal === 'household' || modal === 'confirmJoin') && Boolean(joinCode.trim())) ||
+			(modal === 'delete' && Boolean(deletePassword))
+	);
+	$effect(() => {
+		if (!ready || !user || hasActiveSyncDraft) return;
+		untrack(() => {
+			kitchenSync?.flushDeferredRevalidation();
+		});
+	});
+	async function revalidateKitchen(options?: { force?: boolean }) {
+		const force = Boolean(options?.force);
+		if (!force) {
+			if (
+				!online ||
+				(typeof navigator !== 'undefined' && !navigator.onLine) ||
+				typeof document === 'undefined' ||
+				document.visibilityState !== 'visible' ||
+				!user ||
+				!kitchenSync ||
+				!syncReady
+			) {
+				return;
+			}
+		} else if (!online || !user || !kitchenSync) {
+			return;
+		}
+		kitchenPersistence?.flush();
+		if (force) revalidatingSync = true;
+		try {
+			await kitchenSync.revalidate({ force });
+		} catch (e) {
+			const status = (e as { status?: number })?.status;
+			if (status === 409) {
+				void reconnectKitchen();
+				return;
+			}
+			if (force) {
+				syncErrors = (e as Error).message;
+			}
+			if (managedAuth && status === 401) {
+				clearManagedIdentity();
+				renewManagedSession(e);
+			}
+		} finally {
+			if (force) revalidatingSync = false;
+		}
+	}
+	async function syncKitchenNow() {
+		const hadInlineDraft = Boolean(pantryDraft || editingShoppingId);
+		if (pantryDraft && !(await savePantryEdit(false))) return;
+		if (editingShoppingId) {
+			commitShoppingDraft(kitchen.shopping, editingShoppingId, editingShoppingDraft);
+			clearEditingShoppingState();
+		}
+		clearTimeout(saveTimer);
+		if (hadInlineDraft) {
+			kitchenPersistence?.persist();
+		} else {
+			kitchenPersistence?.flush();
+		}
+		if (!online || !user || !kitchenSync) return;
+		if (!syncReady) {
+			revalidatingSync = true;
+			try {
+				await reconnectKitchen();
+			} finally {
+				revalidatingSync = false;
+			}
+			return;
+		}
+		await revalidateKitchen({ force: true });
 	}
 	function exportPendingChanges() {
 		kitchenPersistence?.flush();
@@ -4101,7 +4235,11 @@
 		if (page === 'planner' && id !== 'planner') {
 			recordCalendarScroll();
 		}
+		const hadInlineDraft = Boolean(pantryDraft || editingShoppingId);
 		commitInlineEdits();
+		if (hadInlineDraft && !pantryDraft) {
+			kitchenPersistence?.persist();
+		}
 		page = id;
 		mobileNav = false;
 		if ((id === 'discover' || id === 'saved') && recipes.length === 0) {
@@ -4109,6 +4247,7 @@
 		} else if (id === 'pantry' && visiblePantry.length === 0) {
 			announcePantryFilter();
 		}
+		void revalidateKitchen();
 	}
 	function normalizeStagedScanItem(item: StagedPantryItem) {
 		normalizeStagedScanDraft(item);
@@ -4375,6 +4514,8 @@
 		stagedScanFile = null;
 		stagedScanItems = [];
 		pendingVoiceContinuation = null;
+		lastSyncCheckedAt = null;
+		revalidatingSync = false;
 	}
 	async function logout(eventOrOptions?: Event | { discardUnsynced?: boolean }) {
 		cancelAllAIWorkflows();
@@ -4738,6 +4879,16 @@
 				const result = await refreshAuth();
 				resetAccountForms(user);
 				return result;
+			},
+			revalidateState: async () => {
+				await revalidateKitchen();
+				if (modal === 'settings' && !aiSettingsTouched) {
+					settingsInitialAI = {
+						provider: kitchen.preferences.provider,
+						model: kitchen.preferences.model,
+						chatgptAccountId: kitchen.preferences.chatgptAccountId
+					};
+				}
 			},
 			loadConnectionsAndCatalog: async () => {
 				await loadModelCatalog(refreshConnections());
@@ -9422,7 +9573,7 @@
 					<b>{nav.find((n) => n.id === page)?.name || 'Discover'}</b>
 				</div>
 				<div class="topbar-actions">
-					<ToggleButton
+			<ToggleButton
 						class="icon-button"
 						label="Dark color mode"
 						pressed={kitchen.preferences.dark}
@@ -9461,8 +9612,14 @@
 						ready={syncReady}
 						pending={pendingSync}
 						syncing={sendingSync}
+						revalidating={revalidatingSync}
+						lastCheckedAt={lastSyncCheckedAt}
+						now={syncClockNow}
 						{conflicts}
 						error={syncErrors}
+						syncNow={() => {
+							void syncKitchenNow();
+						}}
 						retry={() => {
 							void reconnectKitchen();
 						}}

@@ -1972,3 +1972,61 @@ test('runReconnectWorkflow with hasPending checks pending edits under 1 ms and r
 		['server-garlic']
 	);
 });
+
+test('runOpenSettingsWorkflow revalidates remote household state when cooldown allows and skips duplicate pull when refreshAuth loaded state', async () => {
+	let revalidateCalls = 0;
+	let catalogCalls = 0;
+	const errors: unknown[] = [];
+
+	// Signed-in user where refreshAuth did NOT reload state: runs revalidateState alongside catalog.
+	await runOpenSettingsWorkflow({
+		initialUserId: 'user-1',
+		getCurrentUserId: () => 'user-1',
+		refreshAuth: async () => ({ stateLoaded: false }),
+		revalidateState: async () => {
+			revalidateCalls += 1;
+		},
+		loadConnectionsAndCatalog: async () => {
+			catalogCalls += 1;
+		},
+		onError: (err) => errors.push(err)
+	});
+	assert.equal(revalidateCalls, 1);
+	assert.equal(catalogCalls, 1);
+	assert.equal(errors.length, 0);
+
+	// When refreshAuth already reloaded /api/state (e.g. household switch or unconfirmed sync), skip duplicate revalidateState.
+	await runOpenSettingsWorkflow({
+		initialUserId: 'user-1',
+		getCurrentUserId: () => 'user-1',
+		refreshAuth: async () => ({ stateLoaded: true }),
+		revalidateState: async () => {
+			revalidateCalls += 1;
+		},
+		loadConnectionsAndCatalog: async () => {
+			catalogCalls += 1;
+		},
+		onError: (err) => errors.push(err)
+	});
+	assert.equal(
+		revalidateCalls,
+		1,
+		'must skip revalidateState when refreshAuth already loaded state'
+	);
+	assert.equal(catalogCalls, 3);
+
+	// Signed-out user skips revalidateState.
+	await runOpenSettingsWorkflow({
+		initialUserId: 'user-1',
+		getCurrentUserId: () => null,
+		refreshAuth: async () => ({ stateLoaded: false }),
+		revalidateState: async () => {
+			revalidateCalls += 1;
+		},
+		loadConnectionsAndCatalog: async () => {
+			catalogCalls += 1;
+		},
+		onError: (err) => errors.push(err)
+	});
+	assert.equal(revalidateCalls, 1);
+});
