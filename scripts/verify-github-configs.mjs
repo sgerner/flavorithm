@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isScalar, parseDocument } from 'yaml';
 
@@ -48,6 +48,34 @@ const REQUIRED_DEPENDABOT_TARGETS = [
 const DIGITS_PATTERN = /^\d+$/;
 const PINNED_ACTION_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@([0-9a-f]{40})$/;
 const ACTION_VERSION_COMMENT_PATTERN = /^\s*v\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?\s*$/;
+const SHELL_WRAP_CHARS = new Set(['(', ')', '"', "'"]);
+const NPM_VALUE_FLAGS = new Set([
+	'-C',
+	'--prefix',
+	'-w',
+	'--workspace',
+	'--registry',
+	'--cache',
+	'--loglevel',
+	'--userconfig',
+	'--globalconfig',
+	'--script-shell',
+	'--tag'
+]);
+const BANNED_NPM_INSTALL_SUBCOMMANDS = new Set([
+	'install',
+	'i',
+	'add',
+	'in',
+	'ins',
+	'inst',
+	'insta',
+	'instal',
+	'isntall',
+	'install-test',
+	'it'
+]);
+const NPM_CI_SUBCOMMANDS = new Set(['ci', 'clean-install', 'ic', 'install-ci-test', 'cit']);
 
 /**
  * @param {unknown} condition
@@ -249,13 +277,94 @@ function canMatchPrettierPackages(patterns) {
 }
 
 /**
+ * @param {string} value
+ * @returns {string}
+ */
+function trimSlashes(value) {
+	let start = 0;
+	let end = value.length;
+	while (start < end && value[start] === '/') start += 1;
+	while (end > start && value[end - 1] === '/') end -= 1;
+	return value.slice(start, end);
+}
+
+/**
+ * @param {string} token
+ * @returns {string}
+ */
+function unwrapShellToken(token) {
+	let start = 0;
+	let end = token.length;
+	while (start < end && SHELL_WRAP_CHARS.has(token[start] ?? '')) start += 1;
+	while (end > start && SHELL_WRAP_CHARS.has(token[end - 1] ?? '')) end -= 1;
+	return token.slice(start, end);
+}
+
+/**
+ * @param {string} rawDir
+ * @returns {boolean}
+ */
+function isSafeDependabotDirectory(rawDir) {
+	const trimmed = rawDir.trim();
+	if (!trimmed.startsWith('/') || trimmed.includes('\\')) return false;
+	if (trimmed === '/') return true;
+	let end = trimmed.length;
+	while (end > 1 && trimmed[end - 1] === '/') end -= 1;
+	const segments = trimmed.slice(1, end).split('/');
+	return segments.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
+}
+
+/**
+ * @param {Record<string, unknown>} config
+ * @param {string} label
+ * @param {string} rootDir
+ * @returns {void}
+ */
+function validateDependabotDirectories(config, label, rootDir) {
+	const resolvedRoot = resolve(rootDir);
+	if (!Array.isArray(config.updates)) return;
+	for (const [index, entry] of config.updates.entries()) {
+		if (!isPlainObject(entry)) continue;
+		const ctx = `${label} updates[${index}]`;
+		const dirs = Array.isArray(entry.directories)
+			? entry.directories
+			: isNonEmptyString(entry.directory)
+				? [entry.directory]
+				: [];
+		for (const rawDir of dirs) {
+			if (!isNonEmptyString(rawDir)) continue;
+			const trimmed = rawDir.trim();
+			const relSubpath = trimmed === '/' ? '.' : trimSlashes(trimmed);
+			const targetDir = resolve(resolvedRoot, relSubpath);
+			const rel = relative(resolvedRoot, targetDir);
+			check(
+				!rel.startsWith('..') && !isAbsolute(rel),
+				`${ctx}: directory '${trimmed}' must stay within the repository.`
+			);
+			check(
+				existsSync(targetDir) && statSync(targetDir).isDirectory(),
+				`${ctx}: directory '${trimmed}' does not exist.`
+			);
+			const realRoot = realpathSync(resolvedRoot);
+			const realTarget = realpathSync(targetDir);
+			const realRel = relative(realRoot, realTarget);
+			check(
+				!realRel.startsWith('..') && !isAbsolute(realRel),
+				`${ctx}: directory '${trimmed}' must resolve inside the repository.`
+			);
+		}
+	}
+}
+
+/**
  * Validate `.github/dependabot.yml` YAML syntax, schedules, and Flavorithm's Dependabot policies.
  *
  * @param {string} source
  * @param {string} [label]
+ * @param {VerifyGithubConfigsOptions} [options]
  * @returns {Record<string, unknown>}
  */
-export function validateDependabotYaml(source, label = '.github/dependabot.yml') {
+export function validateDependabotYaml(source, label = '.github/dependabot.yml', { rootDir } = {}) {
 	const config = parseYamlMapping(source, label);
 	check(config.version === 2, `${label}: version must be 2.`);
 	check(Array.isArray(config.updates) && config.updates.length > 0, `${label}: updates required.`);
@@ -275,8 +384,8 @@ export function validateDependabotYaml(source, label = '.github/dependabot.yml')
 				? [entry.directory]
 				: [];
 		check(
-			isNonEmptyStringArray(dirs) && dirs.every((dir) => dir.trim().startsWith('/')),
-			`${ctx}: directory paths must start with '/'.`
+			isNonEmptyStringArray(dirs) && dirs.every(isSafeDependabotDirectory),
+			`${ctx}: directory paths must start with '/' without '..' traversal.`
 		);
 		for (const dir of dirs) coveredTargets.add(`${ecosystem}:${dir.trim()}`);
 
@@ -309,8 +418,10 @@ export function validateDependabotYaml(source, label = '.github/dependabot.yml')
 			const formatters = groups && isPlainObject(groups.formatters) ? groups.formatters : null;
 			check(Boolean(formatters), `${ctx}: npm updates must define groups.formatters.`);
 			check(
-				isNonEmptyStringArray(formatters?.patterns) && formatters.patterns.includes('prettier*'),
-				`${ctx}: groups.formatters.patterns must include 'prettier*'.`
+				isNonEmptyStringArray(formatters?.patterns) &&
+					formatters.patterns.includes('prettier*') &&
+					formatters.patterns.every((pattern) => pattern.startsWith('prettier')),
+				`${ctx}: groups.formatters.patterns must include 'prettier*' and only match 'prettier*' patterns.`
 			);
 			check(
 				!Array.isArray(formatters?.['exclude-patterns']) ||
@@ -365,22 +476,95 @@ export function validateDependabotYaml(source, label = '.github/dependabot.yml')
 			`${label}: missing required '${ecosystem}' update entry for '${dir}'.`
 		);
 	}
+	if (rootDir !== undefined) {
+		validateDependabotDirectories(config, label, rootDir);
+	}
 	return config;
 }
 
 /**
- * @param {string} source
- * @returns {string[]}
+ * @param {unknown} runsOn
+ * @returns {boolean}
  */
-function extractNpmCiCommands(source) {
-	return source
+function isValidRunsOn(runsOn) {
+	if (isNonEmptyString(runsOn) || isNonEmptyStringArray(runsOn)) {
+		return true;
+	}
+	if (!isPlainObject(runsOn) || Object.keys(runsOn).length === 0) {
+		return false;
+	}
+	const hasGroup = runsOn.group !== undefined;
+	const hasLabels = runsOn.labels !== undefined;
+	if (!hasGroup && !hasLabels) {
+		return false;
+	}
+	if (hasGroup && !isNonEmptyString(runsOn.group)) {
+		return false;
+	}
+	if (hasLabels && !isNonEmptyString(runsOn.labels) && !isNonEmptyStringArray(runsOn.labels)) {
+		return false;
+	}
+	return true;
+}
+
+/**
+ * @param {string} source
+ * @param {string} sCtx
+ * @returns {void}
+ */
+function validateStepRunNpmCommands(source, sCtx) {
+	const segments = source
 		.split(/\r?\n/)
 		.filter((line) => !/^\s*#/.test(line))
 		.join('\n')
-		.replace(/\\\n\s*/g, ' ')
-		.split(/\n|&&|\|\||;|\|/)
+		.replace(/\\\r?\n[ \t]*/g, ' ')
+		.split(/\n|&&|\|\||;|\||\$\(|`/)
 		.map((s) => s.trim())
-		.filter((s) => /\bnpm\s+ci\b/.test(s));
+		.filter((s) => s.length > 0);
+
+	for (const segment of segments) {
+		const rawTokens = segment.split(/\s+/);
+		const commentIndex = rawTokens.findIndex((token) => token.startsWith('#'));
+		const tokens = (commentIndex === -1 ? rawTokens : rawTokens.slice(0, commentIndex))
+			.map(unwrapShellToken)
+			.filter((token) => token.length > 0);
+
+		for (let i = 0; i < tokens.length; i += 1) {
+			const token = tokens[i] ?? '';
+			if (token !== 'npm' && !token.endsWith('/npm')) continue;
+
+			let subcommand = '';
+			for (let j = i + 1; j < tokens.length; j += 1) {
+				const arg = tokens[j] ?? '';
+				if (NPM_VALUE_FLAGS.has(arg)) {
+					j += 1;
+					continue;
+				}
+				if (arg.startsWith('-')) {
+					continue;
+				}
+				subcommand = arg;
+				break;
+			}
+
+			check(
+				!BANNED_NPM_INSTALL_SUBCOMMANDS.has(subcommand),
+				`${sCtx}: 'npm ${subcommand}' is prohibited in workflows; use 'npm ci --ignore-scripts' instead (got '${segment}').`
+			);
+
+			if (NPM_CI_SUBCOMMANDS.has(subcommand)) {
+				const ciArgs = tokens.slice(i + 1);
+				const hasIgnoreScripts =
+					(ciArgs.includes('--ignore-scripts') || ciArgs.includes('--ignore-scripts=true')) &&
+					!ciArgs.includes('--ignore-scripts=false') &&
+					!ciArgs.includes('--foreground-scripts');
+				check(
+					hasIgnoreScripts,
+					`${sCtx}: npm ci command must include '--ignore-scripts' (got '${segment}').`
+				);
+			}
+		}
+	}
 }
 
 /**
@@ -389,9 +573,14 @@ function extractNpmCiCommands(source) {
  *
  * @param {string} source
  * @param {string} [label]
+ * @param {VerifyGithubConfigsOptions} [options]
  * @returns {Record<string, unknown>}
  */
-export function validateWorkflowYaml(source, label = '.github/workflows/workflow.yml') {
+export function validateWorkflowYaml(
+	source,
+	label = '.github/workflows/workflow.yml',
+	{ rootDir } = {}
+) {
 	const { doc, mapping: workflow } = parseYamlDocument(source, label);
 	check(isNonEmptyString(workflow.name), `${label}: top-level 'name' is required.`);
 
@@ -401,6 +590,15 @@ export function validateWorkflowYaml(source, label = '.github/workflows/workflow
 			isNonEmptyStringArray(onConfig) ||
 			(isPlainObject(onConfig) && Object.keys(onConfig).length > 0),
 		`${label}: 'on' must configure at least one trigger.`
+	);
+	const triggerNames = isNonEmptyString(onConfig)
+		? [onConfig.trim()]
+		: isNonEmptyStringArray(onConfig)
+			? onConfig.map((trigger) => trigger.trim())
+			: Object.keys(onConfig).map((trigger) => trigger.trim());
+	check(
+		!triggerNames.includes('pull_request_target'),
+		`${label}: 'pull_request_target' trigger is prohibited.`
 	);
 
 	if (isPlainObject(onConfig) && Object.hasOwn(onConfig, 'schedule')) {
@@ -432,9 +630,16 @@ export function validateWorkflowYaml(source, label = '.github/workflows/workflow
 	const jobs = workflow.jobs;
 	check(isPlainObject(jobs) && Object.keys(jobs).length > 0, `${label}: jobs cannot be empty.`);
 
+	/** @type {Map<string, string[]>} */
+	const needsGraph = new Map();
+
 	for (const [jobId, job] of Object.entries(jobs)) {
 		const jCtx = `${label} jobs.${jobId}`;
 		check(isPlainObject(job), `${jCtx}: job must be a mapping.`);
+		check(
+			isValidRunsOn(job['runs-on']),
+			`${jCtx}: runs-on must be a non-empty runner string, label array, or group/labels mapping.`
+		);
 		check(
 			typeof job['timeout-minutes'] === 'number' &&
 				Number.isFinite(job['timeout-minutes']) &&
@@ -454,12 +659,33 @@ export function validateWorkflowYaml(source, label = '.github/workflows/workflow
 			needs !== null && needs.every((dep) => dep !== jobId && Object.hasOwn(jobs, dep)),
 			`${jCtx}: needs must reference other defined jobs in this workflow.`
 		);
+		needsGraph.set(jobId, needs);
 
-		if (isPlainObject(job.permissions) && job.permissions.packages === 'write') {
+		if (job.permissions !== undefined) {
 			check(
-				jobId === 'publish' && needs.includes('gate'),
-				`${jCtx}: packages: write is restricted to the 'publish' job gated by 'needs: gate'.`
+				isPlainObject(job.permissions),
+				`${jCtx}: permissions must be a mapping object (shorthands like 'write-all' or 'read-all' are prohibited).`
 			);
+			for (const [scope, level] of Object.entries(job.permissions)) {
+				if (level === 'read' || level === 'none') continue;
+				if (scope === 'packages' && level === 'write') {
+					check(
+						jobId === 'publish' && needs.includes('gate'),
+						`${jCtx}: packages: write is restricted to the 'publish' job gated by 'needs: gate'.`
+					);
+					continue;
+				}
+				if (scope === 'security-events' && level === 'write') {
+					check(
+						jobId === 'codeql',
+						`${jCtx}: security-events: write is restricted to the 'codeql' job.`
+					);
+					continue;
+				}
+				throw new Error(
+					`${jCtx}: permission '${scope}: ${String(level)}' is not allowed (expected 'read' or 'none').`
+				);
+			}
 		}
 
 		check(Array.isArray(job.steps) && job.steps.length > 0, `${jCtx}: steps cannot be empty.`);
@@ -476,7 +702,45 @@ export function validateWorkflowYaml(source, label = '.github/workflows/workflow
 			if (hasUses) {
 				check(isNonEmptyString(step.uses), `${sCtx}: uses must be a non-empty string.`);
 				const spec = step.uses.trim();
-				if (!spec.startsWith('./')) {
+				if (spec.startsWith('./')) {
+					check(
+						!spec.includes('@'),
+						`${sCtx}: local action '${spec}' must not include an '@' ref suffix.`
+					);
+					check(
+						!spec.includes('\\'),
+						`${sCtx}: local action '${spec}' must use '/' path separators.`
+					);
+					let end = spec.length;
+					while (end > 2 && spec[end - 1] === '/') end -= 1;
+					const subpath = spec.slice(2, end);
+					const segments = subpath.split('/');
+					check(
+						subpath.length > 0 &&
+							segments.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..'),
+						`${sCtx}: local action '${spec}' must stay within the repository without '..' traversal.`
+					);
+					if (rootDir !== undefined) {
+						const resolvedRoot = resolve(rootDir);
+						const actionDir = resolve(resolvedRoot, subpath);
+						const rel = relative(resolvedRoot, actionDir);
+						check(
+							rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel),
+							`${sCtx}: local action '${spec}' must resolve inside the repository.`
+						);
+						check(
+							existsSync(actionDir) && statSync(actionDir).isDirectory(),
+							`${sCtx}: local action directory '${spec}' does not exist.`
+						);
+						const realRoot = realpathSync(resolvedRoot);
+						const realActionDir = realpathSync(actionDir);
+						const realRel = relative(realRoot, realActionDir);
+						check(
+							realRel.length > 0 && !realRel.startsWith('..') && !isAbsolute(realRel),
+							`${sCtx}: local action '${spec}' must resolve inside the repository.`
+						);
+					}
+				} else {
 					const shaMatch = spec.match(PINNED_ACTION_PATTERN);
 					const usesNode = doc.getIn(['jobs', jobId, 'steps', stepIndex, 'uses'], true);
 					const comment = isScalar(usesNode) ? (usesNode.comment ?? '') : '';
@@ -503,12 +767,11 @@ export function validateWorkflowYaml(source, label = '.github/workflows/workflow
 				}
 			} else {
 				check(isNonEmptyString(step.run), `${sCtx}: run must be a non-empty string.`);
-				for (const cmd of extractNpmCiCommands(step.run)) {
-					check(
-						/(?:^|\s)--ignore-scripts(?:\s|$)/.test(cmd),
-						`${sCtx}: npm ci command must include '--ignore-scripts' (got '${cmd}').`
-					);
-				}
+				check(
+					!step.run.includes('${{'),
+					`${sCtx}: run script must not inline '\${{' expressions; bind dynamic values via step env.`
+				);
+				validateStepRunNpmCommands(step.run, sCtx);
 			}
 		}
 
@@ -516,6 +779,38 @@ export function validateWorkflowYaml(source, label = '.github/workflows/workflow
 			codeqlShas.size <= 1,
 			`${jCtx}: all github/codeql-action/* steps must pin the same commit SHA.`
 		);
+	}
+
+	/** @type {Map<string, 1 | 2>} */
+	const visitState = new Map();
+	/** @type {string[]} */
+	const visitStack = [];
+
+	/**
+	 * @param {string} currentJobId
+	 * @returns {void}
+	 */
+	const visitJob = (currentJobId) => {
+		const state = visitState.get(currentJobId);
+		if (state === 2) return;
+		if (state === 1) {
+			const cycleStart = visitStack.indexOf(currentJobId);
+			const cyclePath = [...visitStack.slice(cycleStart), currentJobId].join(' -> ');
+			throw new Error(`${label}: circular job dependency detected in needs (${cyclePath}).`);
+		}
+		visitState.set(currentJobId, 1);
+		visitStack.push(currentJobId);
+		for (const dep of needsGraph.get(currentJobId) ?? []) {
+			visitJob(dep);
+		}
+		visitStack.pop();
+		visitState.set(currentJobId, 2);
+	};
+
+	for (const jobId of needsGraph.keys()) {
+		if (!visitState.has(jobId)) {
+			visitJob(jobId);
+		}
 	}
 
 	return workflow;
@@ -536,7 +831,10 @@ export function verifyGithubConfigs({ rootDir = DEFAULT_ROOT_DIR } = {}) {
 	);
 
 	const dependabotRelPath = relative(resolvedRoot, dependabotPath).split(sep).join('/');
-	validateDependabotYaml(readFileSync(dependabotPath, 'utf8'), dependabotRelPath);
+	const dependabotConfig = validateDependabotYaml(
+		readFileSync(dependabotPath, 'utf8'),
+		dependabotRelPath
+	);
 
 	const workflowsDir = join(resolvedRoot, '.github', 'workflows');
 	check(
@@ -558,19 +856,30 @@ export function verifyGithubConfigs({ rootDir = DEFAULT_ROOT_DIR } = {}) {
 	for (const fileName of workflowEntries) {
 		const workflowPath = join(workflowsDir, fileName);
 		const workflowRelPath = relative(resolvedRoot, workflowPath).split(sep).join('/');
-		const parsed = validateWorkflowYaml(readFileSync(workflowPath, 'utf8'), workflowRelPath);
-		if (workflowRelPath !== '.github/workflows/container.yml' && isPlainObject(parsed.jobs)) {
+		const parsed = validateWorkflowYaml(readFileSync(workflowPath, 'utf8'), workflowRelPath, {
+			rootDir: resolvedRoot
+		});
+		if (isPlainObject(parsed.jobs)) {
 			for (const [jobId, job] of Object.entries(parsed.jobs)) {
-				check(
-					!isPlainObject(job) ||
-						!isPlainObject(job.permissions) ||
+				if (!isPlainObject(job) || !isPlainObject(job.permissions)) continue;
+				if (workflowRelPath !== '.github/workflows/container.yml') {
+					check(
 						job.permissions.packages !== 'write',
-					`${workflowRelPath} jobs.${jobId}: packages: write is only permitted in .github/workflows/container.yml.`
-				);
+						`${workflowRelPath} jobs.${jobId}: packages: write is only permitted in .github/workflows/container.yml.`
+					);
+				}
+				if (workflowRelPath !== '.github/workflows/security.yml') {
+					check(
+						job.permissions['security-events'] !== 'write',
+						`${workflowRelPath} jobs.${jobId}: security-events: write is only permitted in .github/workflows/security.yml.`
+					);
+				}
 			}
 		}
 		workflowFiles.push(workflowRelPath);
 	}
+
+	validateDependabotDirectories(dependabotConfig, dependabotRelPath, resolvedRoot);
 
 	return { dependabotFile: dependabotRelPath, workflowFiles };
 }

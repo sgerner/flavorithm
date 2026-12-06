@@ -1,3 +1,5 @@
+import { identityHeaders, type TabIdentity } from '#lib/identity-headers.ts';
+
 export const MAX_COVER_BYTES = 300_000;
 export const COVER_PATH = /^\/api\/recipe-covers\/[a-f0-9]{64}$/;
 export const MAX_AI_PHOTO_INPUT_BYTES = 20_000_000;
@@ -202,6 +204,7 @@ export async function uploadCoverBlob(
 		signal?: AbortSignal;
 		timeoutMs?: number;
 		fetchImpl?: typeof fetch;
+		identity?: TabIdentity | null;
 	}
 ): Promise<string> {
 	const callerSignal = options?.signal;
@@ -228,7 +231,7 @@ export async function uploadCoverBlob(
 	try {
 		response = await fetchFn('/api/recipe-covers', {
 			method: 'POST',
-			headers: { 'Content-Type': 'image/jpeg' },
+			headers: { 'Content-Type': 'image/jpeg', ...identityHeaders(options?.identity) },
 			body,
 			signal: requestController.signal
 		});
@@ -252,6 +255,7 @@ export async function uploadCoverBlob(
 	const result = (await response.json().catch(() => null)) as {
 		image?: unknown;
 		error?: unknown;
+		code?: unknown;
 	} | null;
 
 	if (!response.ok) {
@@ -259,7 +263,10 @@ export async function uploadCoverBlob(
 			typeof result?.error === 'string' && result.error.trim()
 				? result.error.trim()
 				: mapCoverUploadStatusError(response.status);
-		throw new Error(message);
+		throw Object.assign(new Error(message), {
+			status: response.status,
+			...(typeof result?.code === 'string' ? { code: result.code } : {})
+		});
 	}
 
 	if (typeof result?.image !== 'string' || !COVER_PATH.test(result.image)) {

@@ -24,6 +24,7 @@
 		prepareCoverFromDataUrl,
 		uploadCoverBlob
 	} from '#lib/cover-upload.ts';
+	import type { TabIdentity } from '#lib/identity-headers.ts';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import {
 		emptyRecipeDraftValidation,
@@ -91,6 +92,7 @@
 		canUploadCover = false,
 		signedIn = canUploadCover || Boolean(owner && owner !== 'guest'),
 		close,
+		identity = null,
 		autoCapture = false,
 		onconsumeautocapture,
 		onbacktosearch
@@ -116,6 +118,7 @@
 		canUploadCover?: boolean;
 		signedIn?: boolean;
 		close?: () => void;
+		identity?: TabIdentity | null;
 		autoCapture?: boolean;
 		onconsumeautocapture?: () => void;
 		onbacktosearch?: () => void;
@@ -503,6 +506,7 @@
 		uploadingCover = true;
 		confirmingAction = null;
 		error = '';
+		needsAISettings = false;
 		try {
 			const body = await prepareCover(file, currentController.signal);
 			if (
@@ -515,7 +519,8 @@
 				return;
 			const image = await uploadCoverBlob(body, {
 				signal: currentController.signal,
-				fetchImpl: fetch
+				fetchImpl: fetch,
+				identity
 			});
 			if (
 				alive &&
@@ -1248,7 +1253,8 @@
 					return;
 				const image = await uploadCoverBlob(body, {
 					signal: currentController.signal,
-					fetchImpl: fetch
+					fetchImpl: fetch,
+					identity
 				});
 				if (
 					!alive ||

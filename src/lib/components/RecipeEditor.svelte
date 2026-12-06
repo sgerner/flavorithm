@@ -6,6 +6,7 @@
 		prepareCover,
 		uploadCoverBlob
 	} from '#lib/cover-upload.ts';
+	import type { TabIdentity } from '#lib/identity-headers.ts';
 	import {
 		cloneRecipe,
 		type RecipeEditorSaveResult,
@@ -56,6 +57,7 @@
 		liveRecipe = recipe,
 		mode = 'edit',
 		canUploadCover = false,
+		identity = null,
 		returnFocus,
 		fallbackFocus,
 		cancel,
@@ -65,6 +67,7 @@
 		liveRecipe?: Recipe | null;
 		mode?: 'create' | 'edit';
 		canUploadCover?: boolean;
+		identity?: TabIdentity | null;
 		returnFocus?: FocusTrapOptions['returnFocus'];
 		fallbackFocus?: FocusTrapOptions['fallbackFocus'];
 		cancel: () => void;
@@ -466,7 +469,8 @@
 			if (!alive || generation !== uploadGeneration || currentController.signal.aborted) return;
 			const image = await uploadCoverBlob(body, {
 				signal: currentController.signal,
-				fetchImpl: fetch
+				fetchImpl: fetch,
+				identity
 			});
 			if (alive && generation === uploadGeneration && !currentController.signal.aborted) {
 				draft.image = image;
