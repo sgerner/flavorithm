@@ -954,7 +954,6 @@ button.recipe-badge:hover {
 	background: var(--surface);
 }
 .recipe-card .recipe-tags {
-	position: static;
 	margin-top: 10px;
 }
 .recipe-card .recipe-badge {
@@ -4149,7 +4148,6 @@ textarea[aria-invalid='true'] {
 		min-height: 44px;
 		padding: 6px 9px;
 		border-color: var(--control-border);
-		pointer-events: auto;
 	}
 
 	button.recipe-badge.active,
