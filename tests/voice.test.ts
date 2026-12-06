@@ -45,6 +45,9 @@ import * as voiceConfigMod from '../src/lib/voice-config.ts';
 import type { VoiceProvider } from '../src/lib/voice-config.ts';
 import * as voiceControllerMod from '../src/lib/voice-controller.ts';
 import type { VoiceControllerSnapshot } from '../src/lib/voice-controller.ts';
+import * as focusMod from '../src/lib/focus.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
+
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 const {
 	transcribeVoice,
@@ -85,6 +88,98 @@ function form(provider = 'groq', model = 'whisper-large-v3-turbo') {
 	);
 	return value;
 }
+type VoicePageHarnessApi = {
+	user: User | null;
+	modal: string;
+	page: string;
+	resumeDialog: string;
+	pendingAIContinuation: unknown;
+	voiceProvider: VoiceProvider;
+	voiceModel: string;
+	voiceApiKey: string;
+	voiceTarget: string;
+	voiceError: string;
+	voiceRetained: boolean;
+	importReviewingDraft: boolean;
+	readonly localVoiceAvailable: boolean;
+	readonly toastText: string;
+	dictate: () => void;
+	dictateRecipe: () => void;
+	dictateShopping: () => void;
+	retryVoiceTranscription: () => Promise<void>;
+	openVoiceSettings: () => void;
+	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
+	openButlerControl: (target: string) => void;
+	closeDialog: () => void;
+	seedRetainedVoiceCapture: (capture: unknown, target: 'pantry' | 'import' | 'shopping') => void;
+};
+
+function injectVoicePageHook(svelteSource: string): string {
+	const instanceStart = svelteSource.indexOf('<script lang="ts">');
+	assert.notEqual(instanceStart, -1);
+	const instanceEnd = svelteSource.indexOf('</script>', instanceStart);
+	assert.notEqual(instanceEnd, -1);
+	const hook = `
+	(globalThis as any).__onVoicePageInit?.({
+		get user() { return user; },
+		set user(value: User | null) { user = value; },
+		get modal() { return modal; },
+		set modal(value: string) { modal = value; },
+		get page() { return page; },
+		set page(value: string) { page = value as typeof page; },
+		get resumeDialog() { return resumeDialog; },
+		set resumeDialog(value: string) { resumeDialog = value as ResumeDialog; },
+		get pendingAIContinuation() { return pendingAIContinuation; },
+		set pendingAIContinuation(value: unknown) { pendingAIContinuation = value as any; },
+		get voiceProvider() { return voiceProvider; },
+		set voiceProvider(value: VoiceProvider) { voiceProvider = value; },
+		get voiceModel() { return voiceModel; },
+		set voiceModel(value: string) { voiceModel = value; },
+		get voiceApiKey() { return voiceApiKey; },
+		set voiceApiKey(value: string) { voiceApiKey = value; },
+		get voiceTarget() { return voiceTarget; },
+		set voiceTarget(value: string) { voiceTarget = value as typeof voiceTarget; },
+		get voiceError() { return voiceError; },
+		set voiceError(value: string) { voiceError = value; },
+		get voiceRetained() { return voiceRetained; },
+		set voiceRetained(value: boolean) { voiceRetained = value; },
+		get importReviewingDraft() { return importSession.reviewingDraft; },
+		set importReviewingDraft(value: boolean) { importSession.reviewingDraft = value; },
+		get localVoiceAvailable() { return localVoiceAvailable; },
+		get toastText() { return statusStore.state.toast?.message ?? ''; },
+		dictate,
+		dictateRecipe,
+		dictateShopping,
+		retryVoiceTranscription,
+		openVoiceSettings,
+		openSettings,
+		openButlerControl,
+		closeDialog,
+		seedRetainedVoiceCapture: (capture: unknown, target: VoiceTarget) => {
+			voiceCapture = capture as VoiceCapture;
+			voiceTarget = target;
+			voiceRetained = true;
+		}
+	});
+`;
+	return svelteSource.slice(0, instanceEnd) + hook + svelteSource.slice(instanceEnd);
+}
+
+const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+const hookedVoicePageSource = injectVoicePageHook(rawPageSource);
+
+const hookedScriptEnd =
+	hookedVoicePageSource.indexOf('</script>', hookedVoicePageSource.indexOf('<script lang="ts">')) +
+	'</script>'.length;
+
+const voicePageClientJs = ts.transpileModule(
+	compile(hookedVoicePageSource.slice(0, hookedScriptEnd), {
+		filename: 'src/routes/+page.svelte',
+		generate: 'client'
+	}).js.code,
+	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+).outputText;
+
 test('PCM encoder and validator enforce mono 16kHz bounded audio, including corrupt chunk lengths', () => {
 	const wav = pcmWav(new Float32Array([-2, 0, 2]));
 	validateVoiceAudio(wav);
@@ -1681,6 +1776,7 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/motion.ts': { revealMotion: () => ({}) },
 		'#lib/focus.ts': {
+			...focusMod,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -2358,6 +2454,7 @@ test('VoiceSessionBanner renders accessible live status and recovery controls vi
 		'svelte/internal/init-operations': {},
 		'@lucide/svelte': iconProxy,
 		'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}) },
+		...focusMod,
 		'#lib/motion.ts': { revealMotion: () => ({}) }
 	};
 	const sandbox: Record<string, unknown> = {
@@ -2443,7 +2540,6 @@ type FakeCaptureHandle = {
 	finishStart?: () => void;
 };
 
-const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
 const rawRecipeImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
 
 function injectScriptHook(svelteSource: string, hookCode: string): string {
@@ -2725,6 +2821,7 @@ function createVoicePageHarness(input?: typeof fetch | VoicePageHarnessOptions) 
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			...focusMod,
 			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
@@ -2747,6 +2844,7 @@ function createVoicePageHarness(input?: typeof fetch | VoicePageHarnessOptions) 
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
@@ -4047,4 +4145,124 @@ test('+page.svelte preserves #117 voice targets, import reviewingDraft handoff, 
 	} finally {
 		harness.dispose();
 	}
+});
+
+test('parseQuickShoppingItems splits voice lists, preserves commas in typed mode, and rejects zero quantities', () => {
+	let seq = 0;
+	const parsed = parseQuickShoppingItems(
+		'200g pasta, 2 lemons; 1.5 kg potatoes\nand 2 cans of black beans, olive oil.',
+		() => `item-${++seq}`
+	);
+	assert.deepEqual(parsed, {
+		items: [
+			{ id: 'item-1', name: 'pasta', quantity: 200, unit: 'g', checked: false },
+			{ id: 'item-2', name: 'lemons', quantity: 2, unit: 'each', checked: false },
+			{ id: 'item-3', name: 'potatoes', quantity: 1.5, unit: 'kg', checked: false },
+			{ id: 'item-4', name: 'black beans', quantity: 2, unit: 'can', checked: false },
+			{ id: 'item-5', name: 'olive oil', quantity: 1, unit: 'each', checked: false }
+		]
+	});
+	assert.deepEqual(parseQuickShoppingItems(' , ; \n '), { items: [] });
+	assert.deepEqual(
+		parseQuickShoppingItems('2% milk', () => 'milk-1'),
+		{
+			items: [{ id: 'milk-1', name: '2% milk', quantity: 1, unit: 'each', checked: false }]
+		}
+	);
+
+	// Typed quick-add (split: false) keeps commas/semicolons inside a single item name
+	assert.deepEqual(
+		parseQuickShoppingItems('chicken, boneless thighs', {
+			split: false,
+			createId: () => 'typed-1'
+		}),
+		{
+			items: [
+				{
+					id: 'typed-1',
+					name: 'chicken, boneless thighs',
+					quantity: 1,
+					unit: 'each',
+					checked: false
+				}
+			]
+		}
+	);
+	assert.deepEqual(
+		parseQuickShoppingItems('2 lbs chicken, boneless thighs', {
+			split: false,
+			createId: () => 'typed-2'
+		}),
+		{
+			items: [
+				{
+					id: 'typed-2',
+					name: 'chicken, boneless thighs',
+					quantity: 2,
+					unit: 'lb',
+					checked: false
+				}
+			]
+		}
+	);
+
+	// Optional trailing [Category] tags attach canonical/custom categories without breaking comma handling
+	let tagId = 0;
+	assert.deepEqual(
+		parseQuickShoppingItems('2 avocados [Produce], 1 qt milk [dairy]', {
+			createId: () => `tag-${++tagId}`
+		}),
+		{
+			items: [
+				{
+					id: 'tag-1',
+					name: 'avocados',
+					quantity: 2,
+					unit: 'each',
+					checked: false,
+					category: 'Produce'
+				},
+				{
+					id: 'tag-2',
+					name: 'milk',
+					quantity: 1,
+					unit: 'qt',
+					checked: false,
+					category: 'Dairy & eggs'
+				}
+			]
+		}
+	);
+	assert.deepEqual(
+		parseQuickShoppingItems('tahini [Oils, condiments]', {
+			split: true,
+			createId: () => 'tag-comma'
+		}),
+		{
+			items: [
+				{
+					id: 'tag-comma',
+					name: 'tahini',
+					quantity: 1,
+					unit: 'each',
+					checked: false,
+					category: 'Oils, condiments'
+				}
+			]
+		}
+	);
+
+	// Zero quantities return an actionable error in both voice and typed modes
+	assert.deepEqual(parseQuickShoppingItems('0 lemons'), {
+		items: [],
+		error: 'Enter a quantity above zero.'
+	});
+	assert.deepEqual(parseQuickShoppingItems('0.0 kg potatoes', { split: false }), {
+		items: [],
+		error: 'Enter a quantity above zero.'
+	});
+	assert.deepEqual(parseQuickShoppingItems('2 lemons, 0 apples'), {
+		items: [],
+		error: 'Enter a quantity above zero.'
+	});
 });

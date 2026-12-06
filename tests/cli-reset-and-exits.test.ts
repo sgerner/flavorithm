@@ -43,6 +43,8 @@ import type { AppState, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
 import * as voiceControllerMod from '../src/lib/voice-controller.ts';
+import * as focusMod from '../src/lib/focus.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as Record<string, any>;
@@ -186,6 +188,7 @@ function compileServerModule(
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
@@ -213,6 +216,9 @@ function compileServerModule(
 		exports,
 		require: (id: string) => {
 			if (id in modMap) return modMap[id];
+			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+				return { __esModule: true, default: noopComponent };
+			}
 			throw new Error(`Unexpected module import ${id} while compiling ${filename}`);
 		},
 		Date,
@@ -417,6 +423,7 @@ function mountClientPage(options: {
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,

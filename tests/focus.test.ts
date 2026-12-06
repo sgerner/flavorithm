@@ -42,6 +42,7 @@ import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
 import * as voiceControllerMod from '../src/lib/voice-controller.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 
 const {
 	HANDOFF_FOCUSABLE_SELECTOR,
@@ -1142,17 +1143,6 @@ function installGlobalDOM() {
 }
 
 installGlobalDOM();
-if (typeof svelteInternalClient.init_operations === 'function') {
-	svelteInternalClient.init_operations();
-} else {
-	try {
-		nodeRequire('svelte/internal/init-operations');
-	} catch (error) {
-		if ((error as { code?: string } | null)?.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
-			throw error;
-		}
-	}
-}
 
 function compileClientSource(
 	filename: string,
@@ -2893,6 +2883,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
