@@ -4,7 +4,7 @@
 	import HostAIDefault from './HostAIDefault.svelte';
 	import SearchPicker from './SearchPicker.svelte';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
-	import { describeBy } from '#lib/form-validation.ts';
+	import { describeBy, validateThinkingBudget } from '#lib/form-validation.ts';
 	import { revealMotion } from '#lib/motion.ts';
 	import type { Preferences } from '#lib/types.ts';
 	import {
@@ -39,7 +39,12 @@
 		ondisconnect,
 		onrefresh,
 		onsignin,
-		onoverride
+		onoverride,
+		onedit,
+		submitted = false,
+		requireComplete = true,
+		pendingContinuation = false,
+		budgetInvalid = $bindable(false)
 	}: {
 		preferences: Preferences;
 		apiKey: string;
@@ -71,6 +76,11 @@
 		onrefresh: () => void;
 		onsignin: () => void;
 		onoverride?: (enabled: boolean) => void;
+		onedit?: () => void;
+		submitted?: boolean;
+		requireComplete?: boolean;
+		pendingContinuation?: boolean;
+		budgetInvalid?: boolean;
 	} = $props();
 	let hostError = $state('');
 	let hostBusy = $state(false);
@@ -138,24 +148,151 @@
 		onoverride?.(enabled);
 	}
 	let options = $derived(buildConnectionOptions(providers));
+	let lastExternalModel = preferences.model;
+	let lastExternalBudget = preferences.reasoning?.budgetTokens;
+	let budgetDraft = $state(
+		preferences.reasoning?.budgetTokens !== undefined
+			? String(preferences.reasoning.budgetTokens)
+			: ''
+	);
+	let budgetBadInput = $state(false);
+	$effect(() => {
+		const currentModel = preferences.model;
+		const currentBudget = preferences.reasoning?.budgetTokens;
+		if (currentModel !== lastExternalModel || currentBudget !== lastExternalBudget) {
+			lastExternalModel = currentModel;
+			lastExternalBudget = currentBudget;
+			budgetDraft = currentBudget !== undefined ? String(currentBudget) : '';
+			budgetBadInput = false;
+		}
+	});
+	let connectionError = $derived.by(() => {
+		if (!submitted || !signedIn || usingHost) return '';
+		if (
+			!subscription &&
+			(requireComplete || Boolean(apiKey.trim())) &&
+			((provider && !provider.supported) || providerOmitted)
+		) {
+			return 'Choose a supported AI connection.';
+		}
+		if ((pendingContinuation || requireComplete) && subscription) {
+			if (!activeAccount?.connected) {
+				return 'Connect your ChatGPT account or choose an API key provider.';
+			}
+			if (!activeAccount.planEnabled) {
+				return 'Enable ChatGPT plan usage or choose another connection.';
+			}
+		}
+		if (
+			(pendingContinuation || requireComplete) &&
+			!subscription &&
+			!provider &&
+			!catalogOutage &&
+			(!loading || !preferences.provider.trim())
+		) {
+			return 'Choose an AI connection before continuing.';
+		}
+		return '';
+	});
+	let apiKeyError = $derived(
+		submitted &&
+			requireComplete &&
+			signedIn &&
+			!usingHost &&
+			!subscription &&
+			(provider?.supported || catalogOutage) &&
+			!apiKey.trim()
+			? `Enter your ${provider?.name || preferences.provider} API key.`
+			: ''
+	);
+	let modelPickerVisible = $derived(
+		!usingHost &&
+			((subscription &&
+				activeAccount?.connected &&
+				activeAccount.planEnabled &&
+				models.length > 0) ||
+				(!subscription && Boolean(provider?.supported || catalogOutage)))
+	);
+	let modelError = $derived(
+		submitted &&
+			signedIn &&
+			modelPickerVisible &&
+			models.length > 0 &&
+			(requireComplete || subscription || Boolean(apiKey.trim())) &&
+			!preferences.model.trim()
+			? 'Choose a model.'
+			: ''
+	);
+	let manualModelError = $derived(
+		submitted &&
+			signedIn &&
+			!usingHost &&
+			catalogOutage &&
+			(requireComplete || Boolean(apiKey.trim())) &&
+			!preferences.model.trim()
+			? 'Enter a model ID.'
+			: ''
+	);
+	let budgetError = $derived(
+		!usingHost && reasoning?.budgetMin !== undefined && preferences.reasoning?.enabled !== false
+			? validateThinkingBudget(
+					budgetDraft !== '' || budgetBadInput ? budgetDraft : preferences.reasoning?.budgetTokens,
+					reasoning,
+					{
+						enabled: preferences.reasoning?.enabled,
+						badInput: budgetBadInput
+					}
+				)
+			: ''
+	);
+	$effect(() => {
+		budgetInvalid = Boolean(budgetError);
+	});
 	function selectModel(id: string) {
+		onedit?.();
 		preferences.model = id;
 		preferences.reasoning = undefined;
+		lastExternalModel = id;
+		lastExternalBudget = undefined;
+		budgetDraft = '';
+		budgetBadInput = false;
 	}
 	function setEffort(value: string) {
+		onedit?.();
 		const next = { ...preferences.reasoning };
 		if (value) next.effort = value;
 		else delete next.effort;
 		preferences.reasoning = Object.keys(next).length ? next : undefined;
 	}
 	function setThinking(value: string) {
+		onedit?.();
 		preferences.reasoning = value === '' ? undefined : { enabled: value === 'on' };
+		lastExternalBudget = undefined;
+		budgetDraft = '';
+		budgetBadInput = false;
 	}
-	function setBudget(value: string) {
-		const next = { ...preferences.reasoning };
-		if (value !== '') next.budgetTokens = Number(value);
-		else delete next.budgetTokens;
-		preferences.reasoning = Object.keys(next).length ? next : undefined;
+	function handleBudgetInput(event: Event & { currentTarget: HTMLInputElement }) {
+		onedit?.();
+		const input = event.currentTarget;
+		const raw = input.value;
+		const badInput = Boolean(input.validity?.badInput);
+		budgetDraft = raw;
+		budgetBadInput = badInput;
+		if (badInput) return;
+		const trimmed = raw.trim();
+		if (!trimmed) {
+			const next = { ...preferences.reasoning };
+			delete next.budgetTokens;
+			lastExternalBudget = undefined;
+			preferences.reasoning = Object.keys(next).length ? next : undefined;
+			return;
+		}
+		if (!validateThinkingBudget(trimmed, reasoning, { enabled: preferences.reasoning?.enabled })) {
+			const parsed = Number(trimmed);
+			const next = { ...preferences.reasoning, budgetTokens: parsed };
+			lastExternalBudget = parsed;
+			preferences.reasoning = next;
+		}
 	}
 </script>
 
@@ -206,6 +343,7 @@
 />
 {#if !usingHost}
 	<SearchPicker
+		id="ai-connection"
 		label="Connection"
 		placeholder={loading ? 'Loading connections…' : 'Search providers or models…'}
 		{options}
@@ -220,9 +358,12 @@
 			subscription && chatGPT.mode !== 'local' && !chatGPT.configured && signedIn
 				? 'ai-unconfigured-help'
 				: undefined,
-			!subscription && provider && !provider.supported ? 'ai-unsupported-provider-help' : undefined,
-			providerOmitted ? 'ai-omitted-provider-error' : undefined
+			!subscription && provider && !provider.supported ? 'ai-unsupported-provider-help' : undefined
 		)}
+		error={connectionError}
+		errorId={providerOmitted ? 'ai-omitted-provider-error' : undefined}
+		invalid={Boolean(connectionError || providerOmitted)}
+		alert
 		{onselect}
 	/>
 	{#if catalogError}<p class="error" role="alert">{catalogError}</p>
@@ -430,6 +571,8 @@
 				<FormField
 					id="ai-provider-api-key"
 					label={`${provider?.name || preferences.provider} API key`}
+					error={apiKeyError}
+					alert={!connectionError}
 				>
 					{#snippet children(field)}
 						<input
@@ -438,6 +581,7 @@
 							spellcheck="false"
 							placeholder={provider?.apiKeyHint || 'Your provider API key'}
 							bind:value={apiKey}
+							oninput={() => onedit?.()}
 							disabled={!signedIn}
 							{...field}
 						/>
@@ -466,6 +610,7 @@
 {#if !usingHost && ((subscription && activeAccount?.connected && activeAccount.planEnabled && models.length > 0) || (!subscription && (provider?.supported || catalogOutage)))}
 	{#if models.length || loading}
 		<SearchPicker
+			id="ai-model"
 			label="Model"
 			placeholder="Search this provider’s models…"
 			options={models.map((model) => ({
@@ -475,10 +620,11 @@
 			}))}
 			value={preferences.model}
 			fallback={preferences.model}
-			describedBy={describeBy(
-				!loading && resolved.modelOmitted ? 'ai-model-omitted-error' : undefined,
-				selectedModel && !selectedModel.vision ? 'ai-model-vision-help' : undefined
-			)}
+			describedBy={selectedModel && !selectedModel.vision ? 'ai-model-vision-help' : undefined}
+			error={modelError}
+			errorId={!loading && resolved.modelOmitted ? 'ai-model-omitted-error' : undefined}
+			invalid={Boolean(modelError || (!loading && resolved.modelOmitted))}
+			alert={!connectionError && !apiKeyError}
 			onselect={selectModel}
 			disabled={!signedIn || !models.length}
 		/>
@@ -486,14 +632,17 @@
 		<FormField
 			id="ai-manual-model"
 			label="Model"
+			error={manualModelError}
 			errorId={!loading && resolved.modelOmitted ? 'ai-model-omitted-error' : undefined}
-			invalid={Boolean(!loading && resolved.modelOmitted)}
+			invalid={Boolean(manualModelError || (!loading && resolved.modelOmitted))}
+			alert={!connectionError && !apiKeyError}
 		>
 			{#snippet children(field)}
 				<input
 					bind:value={preferences.model}
 					placeholder="Enter model ID…"
 					disabled={!signedIn}
+					oninput={() => onedit?.()}
 					onchange={() => (preferences.reasoning = undefined)}
 					{...field}
 				/>
@@ -552,17 +701,20 @@
 			{#if reasoning.budgetMin !== undefined}<FormField
 					id="ai-thinking-budget"
 					label="Thinking budget (tokens)"
+					help={`Optional whole number from ${reasoning.budgetMin.toLocaleString('en-US')} to ${Math.min(reasoning.budgetMax ?? 32768, 32768).toLocaleString('en-US')} tokens.`}
+					error={budgetError}
+					alert={!connectionError && !apiKeyError && !modelError}
 				>
 					{#snippet children(field)}
 						<input
 							type="number"
 							min={reasoning.budgetMin}
-							max={reasoning.budgetMax}
+							max={reasoning.budgetMax ?? 32768}
 							step="1"
 							placeholder="Model default"
-							value={preferences.reasoning?.budgetTokens ?? ''}
+							value={budgetDraft}
 							disabled={preferences.reasoning?.enabled === false}
-							onchange={(event) => setBudget(event.currentTarget.value)}
+							oninput={handleBudgetInput}
 							{...field}
 						/>
 					{/snippet}
