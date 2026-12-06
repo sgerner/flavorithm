@@ -21,6 +21,7 @@
 		prepareCover,
 		prepareCoverFromDataUrl
 	} from '#lib/cover-upload.ts';
+	import { identityHeaders, type TabIdentity } from '#lib/identity-headers.ts';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import {
 		emptyRecipeDraftValidation,
@@ -87,6 +88,7 @@
 		onedit,
 		scanBusy = false,
 		canUploadCover = false,
+		identity = null,
 		autoCapture = false,
 		onconsumeautocapture,
 		onbacktosearch
@@ -110,6 +112,7 @@
 		onedit?: () => void;
 		scanBusy?: boolean;
 		canUploadCover?: boolean;
+		identity?: TabIdentity | null;
 		autoCapture?: boolean;
 		onconsumeautocapture?: () => void;
 		onbacktosearch?: () => void;
@@ -353,7 +356,7 @@
 	async function postCoverBlob(body: Blob): Promise<string> {
 		const response = await fetch('/api/recipe-covers', {
 			method: 'POST',
-			headers: { 'Content-Type': 'image/jpeg' },
+			headers: { 'Content-Type': 'image/jpeg', ...identityHeaders(identity) },
 			body
 		});
 		const result = await response.json().catch(() => null);
@@ -381,6 +384,7 @@
 		}
 		uploadingCover = true;
 		error = '';
+		needsAISettings = false;
 		try {
 			const body = await prepareCover(file);
 			if (!alive || session !== targetSession || owner !== startedOwner) return;

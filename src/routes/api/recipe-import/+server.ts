@@ -8,7 +8,13 @@ import {
 } from '#lib/server/ai.ts';
 import { mapSignedInAIRouteError, sessionExpiredResponse } from '#lib/server/ai-route-errors.ts';
 import { ChatGPTOAuthError, withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
-import { ApiError, assertSameOrigin, clientAddress, consumeRateLimit } from '#lib/server/db.ts';
+import {
+	ApiError,
+	assertIdentityPreconditions,
+	assertSameOrigin,
+	clientAddress,
+	consumeRateLimit
+} from '#lib/server/db.ts';
 import { getHostAIFor, HOST_CONNECTION_ID } from '#lib/server/host-ai.ts';
 import { getChatGPTAccount } from '#lib/server/oauth-storage.ts';
 
@@ -58,6 +64,8 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 		if (!user) return withNoStore(sessionExpiredResponse());
 		const currentUser = user;
 
+		assertIdentityPreconditions(currentUser, { request: event.request, url: event.url });
+
 		if (event.request.signal.aborted) {
 			throw new AIRequestError('The AI request was cancelled.', 499, {
 				code: 'request_cancelled'
@@ -66,8 +74,6 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 
 		const ip = clientAddress(event);
 		if (!ip) throw new ApiError(403, 'The request source could not be verified');
-		consumeRateLimit(`recipe-import-ip:${ip}`, 20, 15 * 60 * 1000);
-		consumeRateLimit(`recipe-import-user:${currentUser.id}`, 30, 60 * 60 * 1000);
 
 		const contentLength = Number(event.request.headers.get('content-length') ?? 0);
 		if (contentLength > MAX_IMPORT_REQUEST_BYTES) {
@@ -87,6 +93,9 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 			}
 			throw new AIRequestError('Request body must contain valid JSON.');
 		}
+		assertIdentityPreconditions(currentUser, { body: rawBody });
+		consumeRateLimit(`recipe-import-ip:${ip}`, 20, 15 * 60 * 1000);
+		consumeRateLimit(`recipe-import-user:${currentUser.id}`, 30, 60 * 60 * 1000);
 
 		const parsed = recipeImportRequestSchema.safeParse(rawBody);
 		if (!parsed.success) {
@@ -287,16 +296,18 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 			headers: { 'cache-control': 'no-store' }
 		});
 	} catch (error) {
-		return withNoStore(
-			mapSignedInAIRouteError(error, {
-				userId: user?.id ?? '',
-				usingHostAI,
-				hostTarget,
-				personalAccountId,
-				isChatGPTProvider,
-				fallbackMessage: 'The recipe URL could not be imported.'
-			})
-		);
+		const mapped = mapSignedInAIRouteError(error, {
+			userId: user?.id ?? '',
+			usingHostAI,
+			hostTarget,
+			personalAccountId,
+			isChatGPTProvider,
+			fallbackMessage: 'The recipe URL could not be imported.'
+		});
+		if (error instanceof ApiError && error.status === 409 && error.code === 'identity_mismatch') {
+			return mapped;
+		}
+		return withNoStore(mapped);
 	}
 };
 

@@ -1,14 +1,25 @@
 import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { createNewUserState } from '#lib/data.ts';
 import {
+	IDENTITY_MISMATCH_CODE,
+	identityHeaders,
+	isIdentityMismatch,
+	type TabIdentity
+} from '#lib/identity-headers.ts';
+import {
+	clearDetachedHouseholdRecovery,
 	mergeKitchenStates,
 	mergePendingKitchenJournal,
+	readDetachedHouseholdRecovery,
 	readPendingJournal,
 	readQuarantinedJournal,
+	type DetachedHouseholdRecovery,
 	type PendingKitchen,
 	type QuarantinedJournalEntry
 } from '#lib/offline-sync.ts';
 import type { AppState, Preferences, User } from '#lib/types.ts';
+
+export { clearDetachedHouseholdRecovery, type DetachedHouseholdRecovery };
 
 type StorageReader = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> &
 	Partial<Pick<Storage, 'key' | 'length'>>;
@@ -37,6 +48,7 @@ export type KitchenExportEnvelope = {
 	user?: User;
 	state: AppState;
 	quarantined?: QuarantinedJournalEntry[];
+	detachedHouseholds?: DetachedHouseholdRecovery[];
 };
 
 export type ServerExportPayload = {
@@ -51,10 +63,13 @@ export type KitchenExportOptions = {
 	online?: boolean;
 	pendingSnapshot?: PendingKitchen | null;
 	quarantined?: QuarantinedJournalEntry[];
+	detachedHouseholds?: DetachedHouseholdRecovery[];
 	hasPendingSync?: boolean;
+	confirmed?: boolean;
 	storage?: StorageReader | null;
 	fetcher?: typeof fetch;
 	fetchAccountExport?: (signal?: AbortSignal) => Promise<ServerExportPayload | null>;
+	onIdentityMismatch?: () => void;
 	timeoutMs?: number;
 	maxAttempts?: number;
 	now?: Date;
@@ -152,7 +167,11 @@ export function sanitizeExportUser(user: User | null | undefined): User | undefi
 }
 
 function sanitizePreferences(preferences: Preferences): Preferences {
-	const isHostAccount = preferences.chatgptAccountId === HOST_CONNECTION_ID;
+	const trimmedAccountId =
+		typeof preferences.chatgptAccountId === 'string' && preferences.chatgptAccountId.trim()
+			? preferences.chatgptAccountId.trim().slice(0, 100)
+			: undefined;
+	const isHostAccount = trimmedAccountId === HOST_CONNECTION_ID;
 	const sanitized: Preferences = {
 		diet: preferences.diet,
 		allergies: preferences.allergies,
@@ -162,7 +181,7 @@ function sanitizePreferences(preferences: Preferences): Preferences {
 		...(preferences.onboardingStatus === 'completed' || preferences.onboardingStatus === 'skipped'
 			? { onboardingStatus: preferences.onboardingStatus }
 			: {}),
-		theme: preferences.theme,
+		theme: (typeof preferences.theme === 'string' ? preferences.theme.trim() : '') || 'nosh',
 		dark: Boolean(preferences.dark),
 		provider: preferences.provider,
 		model: isHostAccount && preferences.provider === 'chatgpt' ? '' : preferences.model
@@ -181,18 +200,21 @@ function sanitizePreferences(preferences: Preferences): Preferences {
 		};
 		if (Object.keys(reasoning).length > 0) sanitized.reasoning = reasoning;
 	}
-	if (preferences.ratings && typeof preferences.ratings === 'object') {
-		const ratings: Record<string, number> = {};
-		for (const [recipeId, score] of Object.entries(preferences.ratings)) {
-			if (typeof score === 'number' && Number.isFinite(score)) ratings[recipeId] = score;
-		}
-		sanitized.ratings = ratings;
-	}
-	if (typeof preferences.chatgptAccountId === 'string' && !isHostAccount) {
-		sanitized.chatgptAccountId = preferences.chatgptAccountId;
+	if (trimmedAccountId && !isHostAccount) {
+		sanitized.chatgptAccountId = trimmedAccountId;
 	}
 	if (typeof preferences.usePersonalAI === 'boolean') {
 		sanitized.usePersonalAI = preferences.usePersonalAI;
+	}
+	if (preferences.ratings && typeof preferences.ratings === 'object') {
+		const ratings: Record<string, number> = {};
+		for (const [recipeId, score] of Object.entries(preferences.ratings)) {
+			const key = recipeId.slice(0, 100);
+			if (key && typeof score === 'number' && Number.isFinite(score)) {
+				ratings[key] = score;
+			}
+		}
+		sanitized.ratings = ratings;
 	}
 	return sanitized;
 }
@@ -258,15 +280,144 @@ function collectQuarantinedEntries(
 	return [...merged.values()];
 }
 
+function sanitizeDetachedPendingSnapshot(
+	snapshot: PendingKitchen | undefined,
+	userId: string,
+	householdId: string
+): PendingKitchen | undefined {
+	if (
+		!snapshot ||
+		snapshot.userId !== userId ||
+		snapshot.householdId !== householdId ||
+		!isValidAppState(snapshot.base) ||
+		!isValidAppState(snapshot.local)
+	) {
+		return undefined;
+	}
+	return {
+		...snapshot,
+		base: sanitizeKitchenState(snapshot.base),
+		local: sanitizeKitchenState(snapshot.local)
+	};
+}
+
+function sanitizeDetachedHouseholdEntry(
+	entry: DetachedHouseholdRecovery,
+	userId: string
+): DetachedHouseholdRecovery | null {
+	if (
+		!entry ||
+		typeof entry !== 'object' ||
+		entry.userId !== userId ||
+		typeof entry.householdId !== 'string' ||
+		!entry.householdId
+	) {
+		return null;
+	}
+	const pending = sanitizeDetachedPendingSnapshot(entry.pending, userId, entry.householdId);
+	const records = Array.isArray(entry.records)
+		? entry.records
+				.map((record) => sanitizeDetachedPendingSnapshot(record, userId, entry.householdId))
+				.filter((record): record is PendingKitchen => record !== undefined)
+		: undefined;
+	const quarantined = Array.isArray(entry.quarantined)
+		? entry.quarantined
+				.filter(
+					(item): item is QuarantinedJournalEntry =>
+						Boolean(item) &&
+						typeof item.key === 'string' &&
+						typeof item.slot === 'string' &&
+						typeof item.raw === 'string'
+				)
+				.map((item) => ({
+					key: item.key,
+					slot: item.slot,
+					raw: item.raw,
+					...(Object.hasOwn(item, 'parsed') && item.parsed !== undefined
+						? { parsed: structuredClone(item.parsed) }
+						: {})
+				}))
+		: [];
+	if (!pending && (!records || !records.length) && !quarantined.length) {
+		return null;
+	}
+	return {
+		userId,
+		householdId: entry.householdId,
+		detachedAt:
+			typeof entry.detachedAt === 'number' && Number.isFinite(entry.detachedAt)
+				? entry.detachedAt
+				: 0,
+		...(pending ? { pending } : {}),
+		...(records?.length ? { records } : {}),
+		quarantined
+	};
+}
+
+function collectDetachedEntries(
+	storage: StorageReader | null | undefined,
+	user: User,
+	provided?: DetachedHouseholdRecovery[]
+): DetachedHouseholdRecovery[] {
+	const byHousehold = new Map<string, DetachedHouseholdRecovery>();
+	const mergeCandidate = (rawEntry: DetachedHouseholdRecovery) => {
+		const sanitized = sanitizeDetachedHouseholdEntry(rawEntry, user.id);
+		if (!sanitized) return;
+		const existing = byHousehold.get(sanitized.householdId);
+		if (!existing) {
+			byHousehold.set(sanitized.householdId, sanitized);
+			return;
+		}
+		const newer = sanitized.detachedAt >= existing.detachedAt ? sanitized : existing;
+		const older = newer === sanitized ? existing : sanitized;
+		const quarantinedBySlot = new Map<string, QuarantinedJournalEntry>();
+		for (const item of [...older.quarantined, ...newer.quarantined]) {
+			const dedupKey = `${item.slot}\u0000${item.raw}`;
+			if (!quarantinedBySlot.has(dedupKey)) quarantinedBySlot.set(dedupKey, item);
+		}
+		byHousehold.set(sanitized.householdId, {
+			...newer,
+			...(newer.pending
+				? { pending: newer.pending }
+				: older.pending
+					? { pending: older.pending }
+					: {}),
+			...(newer.records?.length
+				? { records: newer.records }
+				: older.records?.length
+					? { records: older.records }
+					: {}),
+			quarantined: [...quarantinedBySlot.values()]
+		});
+	};
+	if (storage) {
+		try {
+			for (const entry of readDetachedHouseholdRecovery(storage, user)) {
+				mergeCandidate(entry);
+			}
+		} catch {
+			// Ignore blocked or unreadable storage while assembling backups.
+		}
+	}
+	for (const entry of provided ?? []) {
+		mergeCandidate(entry);
+	}
+	return [...byHousehold.values()].sort(
+		(a, b) => a.detachedAt - b.detachedAt || a.householdId.localeCompare(b.householdId)
+	);
+}
+
 export function resolveClientKitchenState(options: {
 	state: AppState;
 	user?: User | null;
 	pendingSnapshot?: PendingKitchen | null;
 	hasPendingSync?: boolean;
+	confirmed?: boolean;
 	storage?: StorageReader | null;
 }): {
 	state: AppState;
 	baseline: AppState | null;
+	hasConfirmedBaseline: boolean;
 	hasQueuedChanges: boolean;
 } {
 	const activeState = sanitizeKitchenState(options.state);
@@ -275,6 +426,7 @@ export function resolveClientKitchenState(options: {
 		return {
 			state: activeState,
 			baseline: null,
+			hasConfirmedBaseline: false,
 			hasQueuedChanges: false
 		};
 	}
@@ -306,15 +458,21 @@ export function resolveClientKitchenState(options: {
 	if (validSnapshot && baseState) {
 		const snapshotLocal = sanitizeKitchenState(validSnapshot.local);
 		queuedState = queuedState
-			? sanitizeKitchenState(
-					mergeKitchenStates(baseState, snapshotLocal, queuedState, 'local').state
-				)
+			? deepEqual(snapshotLocal, queuedState)
+				? snapshotLocal
+				: sanitizeKitchenState(
+						mergeKitchenStates(baseState, snapshotLocal, queuedState, 'local').state
+					)
 			: snapshotLocal;
 	}
 
 	const mergedLocal =
 		baseState && queuedState
-			? sanitizeKitchenState(mergeKitchenStates(baseState, activeState, queuedState, 'local').state)
+			? deepEqual(activeState, queuedState)
+				? activeState
+				: sanitizeKitchenState(
+						mergeKitchenStates(baseState, activeState, queuedState, 'local').state
+					)
 			: activeState;
 
 	const hasQueuedChanges =
@@ -325,6 +483,7 @@ export function resolveClientKitchenState(options: {
 	return {
 		state: mergedLocal,
 		baseline: baseState,
+		hasConfirmedBaseline: Boolean(confirmedBaseline),
 		hasQueuedChanges
 	};
 }
@@ -363,13 +522,20 @@ export function serializeKitchenExport(
 	fallbackReason: KitchenExportFallbackReason = 'offline'
 ): KitchenExportResult {
 	const sanitizedUser = sanitizeExportUser(envelope.user);
+	const sanitizedDetached =
+		sanitizedUser && Array.isArray(envelope.detachedHouseholds)
+			? envelope.detachedHouseholds
+					.map((entry) => sanitizeDetachedHouseholdEntry(entry, sanitizedUser.id))
+					.filter((entry): entry is DetachedHouseholdRecovery => entry !== null)
+			: [];
 	const normalized: KitchenExportEnvelope = {
 		exportedAt: envelope.exportedAt,
 		source: envelope.source,
 		hasPendingChanges: Boolean(envelope.hasPendingChanges),
 		...(sanitizedUser ? { user: sanitizedUser } : {}),
 		state: sanitizeKitchenState(envelope.state),
-		...(envelope.quarantined?.length ? { quarantined: envelope.quarantined } : {})
+		...(envelope.quarantined?.length ? { quarantined: envelope.quarantined } : {}),
+		...(sanitizedDetached.length ? { detachedHouseholds: sanitizedDetached } : {})
 	};
 	return {
 		envelope: normalized,
@@ -393,11 +559,14 @@ function classifyExportError(error: unknown): KitchenExportFallbackReason {
 	if (typeof Response !== 'undefined' && error instanceof Response) {
 		if (error.status === 401 || error.status === 403) return 'session-expired';
 		if (error.status === 408) return 'timeout';
+		if (error.status === 409) return 'invalid-server-state';
 	}
 	const status =
 		error && typeof error === 'object' && typeof (error as { status?: unknown }).status === 'number'
 			? (error as { status: number }).status
 			: undefined;
+	const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+	if (status === 409 || code === IDENTITY_MISMATCH_CODE) return 'invalid-server-state';
 	if (status === 401 || status === 403) return 'session-expired';
 	if (status === 408 || isTimeoutError(error)) return 'timeout';
 	if (error instanceof Error) {
@@ -435,6 +604,8 @@ function createExportTimeout(timeoutMs: number): { signal: AbortSignal; clear: (
 export async function fetchAccountExportPayload(
 	fetcher: typeof fetch,
 	options?: {
+		user?: TabIdentity | null;
+		onIdentityMismatch?: () => void;
 		timeoutMs?: number;
 		maxAttempts?: number;
 	}
@@ -457,7 +628,7 @@ export async function fetchAccountExportPayload(
 			let response: Response;
 			try {
 				response = await fetcher('/api/export', {
-					headers: { Accept: 'application/json' },
+					headers: { Accept: 'application/json', ...identityHeaders(options?.user) },
 					redirect: 'manual',
 					signal
 				});
@@ -482,6 +653,23 @@ export async function fetchAccountExportPayload(
 					'session-expired',
 					`Authentication required (${response.status || 401})`,
 					response.status || 401
+				);
+			}
+
+			if (response.status === 409) {
+				const body = (await response.json().catch(() => null)) as {
+					error?: unknown;
+					code?: unknown;
+				} | null;
+				if (isIdentityMismatch(response.status, body?.code) || response.status === 409) {
+					options?.onIdentityMismatch?.();
+				}
+				throw new KitchenExportError(
+					'invalid-server-state',
+					typeof body?.error === 'string' && body.error.trim()
+						? body.error
+						: 'Server export identity mismatch',
+					409
 				);
 			}
 
@@ -547,6 +735,7 @@ export async function exportKitchenArchive(
 		user: clientUser,
 		pendingSnapshot: options.pendingSnapshot,
 		hasPendingSync: options.hasPendingSync,
+		confirmed: options.confirmed,
 		storage: options.storage
 	});
 	const quarantinedEntries = collectQuarantinedEntries(
@@ -554,6 +743,27 @@ export async function exportKitchenArchive(
 		clientUser,
 		options.quarantined
 	);
+	const detachedEntries = collectDetachedEntries(
+		options.storage,
+		clientUser,
+		options.detachedHouseholds
+	);
+
+	const hasConfirmedBaseline =
+		options.confirmed !== undefined
+			? options.confirmed || resolved.hasConfirmedBaseline
+			: options.storage !== undefined && options.storage !== null
+				? resolved.hasConfirmedBaseline
+				: true;
+	const canExportLocalFallback =
+		hasConfirmedBaseline ||
+		resolved.hasQueuedChanges ||
+		quarantinedEntries.length > 0 ||
+		detachedEntries.length > 0;
+	const unhydratedExportMessage = (reason: KitchenExportFallbackReason) =>
+		reason === 'session-expired'
+			? 'Your session expired before your kitchen loaded on this device. Sign in and sync before exporting.'
+			: 'Your account kitchen has not loaded on this device yet. Reconnect and retry sync before exporting.';
 
 	const isOnline =
 		options.online ?? (typeof navigator === 'undefined' ? true : Boolean(navigator.onLine));
@@ -563,12 +773,17 @@ export async function exportKitchenArchive(
 		(options.fetcher
 			? () =>
 					fetchAccountExportPayload(options.fetcher!, {
+						user: clientUser,
+						onIdentityMismatch: options.onIdentityMismatch,
 						timeoutMs: options.timeoutMs,
 						maxAttempts: options.maxAttempts
 					})
 			: undefined);
 
 	if (!isOnline || !accountLoader) {
+		if (!canExportLocalFallback) {
+			throw new KitchenExportError('offline', unhydratedExportMessage('offline'));
+		}
 		return serializeKitchenExport(
 			{
 				exportedAt,
@@ -576,7 +791,8 @@ export async function exportKitchenArchive(
 				hasPendingChanges: resolved.hasQueuedChanges,
 				user: clientUser,
 				state: resolved.state,
-				...(quarantinedEntries.length ? { quarantined: quarantinedEntries } : {})
+				...(quarantinedEntries.length ? { quarantined: quarantinedEntries } : {}),
+				...(detachedEntries.length ? { detachedHouseholds: detachedEntries } : {})
 			},
 			'offline'
 		);
@@ -605,7 +821,23 @@ export async function exportKitchenArchive(
 						? new KitchenExportError('timeout', 'Account export request timed out')
 						: error;
 					const reason = classifyExportError(lastAttemptError);
-					if (reason === 'session-expired' || attempt >= attempts) {
+					if (
+						lastAttemptError &&
+						typeof lastAttemptError === 'object' &&
+						isIdentityMismatch(
+							typeof (lastAttemptError as { status?: unknown }).status === 'number'
+								? (lastAttemptError as { status: number }).status
+								: 409,
+							(lastAttemptError as { code?: unknown }).code
+						)
+					) {
+						options.onIdentityMismatch?.();
+					}
+					if (
+						reason === 'session-expired' ||
+						reason === 'invalid-server-state' ||
+						attempt >= attempts
+					) {
 						throw lastAttemptError;
 					}
 				} finally {
@@ -651,10 +883,14 @@ export async function exportKitchenArchive(
 			hasPendingChanges: resolved.hasQueuedChanges,
 			user: confirmedUser,
 			state: mergedState,
-			...(quarantinedEntries.length ? { quarantined: quarantinedEntries } : {})
+			...(quarantinedEntries.length ? { quarantined: quarantinedEntries } : {}),
+			...(detachedEntries.length ? { detachedHouseholds: detachedEntries } : {})
 		});
 	} catch (error) {
 		const fallbackReason = classifyExportError(error);
+		if (!canExportLocalFallback) {
+			throw new KitchenExportError(fallbackReason, unhydratedExportMessage(fallbackReason));
+		}
 		return serializeKitchenExport(
 			{
 				exportedAt,
@@ -662,7 +898,8 @@ export async function exportKitchenArchive(
 				hasPendingChanges: resolved.hasQueuedChanges,
 				user: clientUser,
 				state: resolved.state,
-				...(quarantinedEntries.length ? { quarantined: quarantinedEntries } : {})
+				...(quarantinedEntries.length ? { quarantined: quarantinedEntries } : {}),
+				...(detachedEntries.length ? { detachedHouseholds: detachedEntries } : {})
 			},
 			fallbackReason
 		);
