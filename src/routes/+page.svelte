@@ -469,8 +469,7 @@
 		hasBoundaryRecipeAdjustmentDirective,
 		hasOnlyAttributedSourceUrl,
 		parseStructuredRecipeText
-	} from '#lib/recipe-scraper.ts';
-	import {
+	} from '#lib/recipe-scraper.ts';	import {
 		applyApprovedNutrition,
 		applyGeneratedBatchSave,
 		applyImportedRecipeSave,
@@ -8315,6 +8314,28 @@
 			})
 		);
 	}
+	function requestModalClose() {
+		if (modal === 'import' && typeof recipeImport?.requestClose === 'function') {
+			void recipeImport.requestClose();
+			return;
+		}
+		closeDialog();
+	}
+	function handleModalEscape(event: KeyboardEvent) {
+		if (modal === 'import') {
+			if (recipeImport?.handleEscape) {
+				recipeImport.handleEscape(event);
+				return;
+			}
+			if (typeof recipeImport?.requestClose === 'function') {
+				event.preventDefault();
+				void recipeImport.requestClose();
+				return;
+			}
+		}
+		event.preventDefault();
+		closeDialog();
+	}
 	function handleWindowFocusIn(e: FocusEvent) {
 		handleToastWindowFocusIn(e);
 	}
@@ -8353,8 +8374,15 @@
 			onboardingStatus: kitchen.preferences.onboardingStatus
 		});
 		if (result.dismissed === 'modal') {
-			e.preventDefault?.();
-			applyClosedModalState(result.state);
+			if (modal === 'import' && recipeImport?.handleEscape) {
+				recipeImport.handleEscape(e);
+			} else if (modal === 'import' && typeof recipeImport?.requestClose === 'function') {
+				e.preventDefault?.();
+				void recipeImport.requestClose();
+			} else {
+				e.preventDefault?.();
+				applyClosedModalState(result.state);
+			}
 		} else if (result.dismissed === 'editingRecipe') {
 			if (recipeEditor?.handleEscape) {
 				recipeEditor.handleEscape(e);
@@ -10617,7 +10645,8 @@
 			.join(' ')}
 		labelledBy={modal === 'import' ? 'recipe-import-title' : undefined}
 		label={dialogNames[modal] || 'Kitchen dialog'}
-		onclose={closeDialog}
+		onclose={requestModalClose}
+		onescape={modal === 'import' ? handleModalEscape : undefined}
 	>
 		{#snippet header()}
 			{#if modal === voice.target && (voice.target !== 'import' || !isReviewingImportDraft(importSession)) && (voice.busy || voice.retained || Boolean(voice.error))}<VoiceSessionBanner
@@ -10642,6 +10671,7 @@
 					bind:session={importSession}
 					visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
 					owner={statusOwner}
+					identity={user}
 					capture={captureImport}
 					save={saveImportedRecipe}
 					dictate={dictateRecipe}
@@ -10679,7 +10709,9 @@
 						);
 					}}
 					{scanBusy}
+					signedIn={Boolean(user)}
 					canUploadCover={Boolean(user) && online}
+					close={closeDialog}
 					autoCapture={autoStartImport}
 					onconsumeautocapture={() => {
 						autoStartImport = false;
