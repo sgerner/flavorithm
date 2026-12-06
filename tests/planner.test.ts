@@ -27,7 +27,14 @@ import * as plannerMod from '../src/lib/planner.ts';
 import {
 	calendarDayScrollLeft,
 	defaultPlannerShoppingRange,
+	escapeIcsText,
+	foldIcsLine,
+	formatMealPlanIcs,
+	formatMealPlanShareText,
+	mealPlanIcsFilename,
+	mealPlanShareFilename,
 	resolvePlannerShoppingPreset,
+	scheduledMealsForWeek,
 	weekOffsetFromStarts,
 	type PlannerRangePreset
 } from '../src/lib/planner.ts';
@@ -9417,5 +9424,388 @@ test('VoiceCapture attaches tab identity headers on POST /api/voice and triggers
 		assert.match(errors[0] ?? '', /changed in another tab/i);
 	} finally {
 		globalThis.fetch = originalFetch;
+	}
+});
+
+test('planner share text and .ics serializers handle empty weeks, Unscheduled exclusion, multi-slot ordering, escaping, and 75-octet UTF-8 CRLF folding', () => {
+	const encoder = new TextEncoder();
+	const decoder = new TextDecoder('utf-8', { fatal: true });
+
+	assert.equal(mealPlanShareFilename('2026-12-07'), 'flavorithm-meal-plan-2026-12-07.txt');
+	assert.equal(mealPlanShareFilename('not-a-date'), 'flavorithm-meal-plan.txt');
+	assert.equal(mealPlanIcsFilename('2026-12-07'), 'flavorithm-meal-plan-2026-12-07.ics');
+	assert.equal(mealPlanIcsFilename('2026-02-30'), 'flavorithm-meal-plan.ics');
+
+	const recipes: Recipe[] = [
+		makeRecipe('r-oats', 'Spiced Berry Oats'),
+		{
+			...makeRecipe('r-paella', 'Paella Valenciana 🥘 — Saffron, Peppers; Peas\\ Chorizo'),
+			time: 45,
+			description: 'Crisp socarrat, smoky paprika; lemon wedges\r\nServe family-style, hot.',
+			source: 'https://recipes.example.com/paella'
+		},
+		makeRecipe('r-salad', 'Citrus Fennel Salad')
+	];
+
+	// Empty week or week with only Unscheduled cooked history / out-of-range / orphan meals
+	const emptyMeals: Meal[] = [
+		{
+			id: 'm-unscheduled',
+			date: '2026-12-07',
+			slot: 'Unscheduled',
+			recipeId: 'r-oats',
+			servings: 2,
+			completedAt: '2026-12-07T18:00:00.000Z'
+		},
+		{
+			id: 'm-other-week',
+			date: '2026-12-14',
+			slot: 'Dinner',
+			recipeId: 'r-oats',
+			servings: 2
+		},
+		{
+			id: 'm-orphan',
+			date: '2026-12-08',
+			slot: 'Lunch',
+			recipeId: 'r-missing',
+			servings: 2
+		}
+	];
+	assert.equal(
+		scheduledMealsForWeek({ weekStart: '2026-12-07', meals: emptyMeals, recipes }).length,
+		0
+	);
+	assert.equal(
+		formatMealPlanShareText({ weekStart: '2026-12-07', meals: emptyMeals, recipes }),
+		''
+	);
+	const emptyIcs = formatMealPlanIcs({
+		weekStart: '2026-12-07',
+		meals: emptyMeals,
+		recipes,
+		dtstamp: '2026-12-06T08:00:00.000Z'
+	});
+	assert.match(emptyIcs, /^BEGIN:VCALENDAR\r\n/);
+	assert.equal(emptyIcs.includes('BEGIN:VEVENT'), false);
+	assert.match(emptyIcs, /END:VCALENDAR\r\n$/);
+
+	// Multi-slot week (out-of-order input sorted by date then Breakfast -> Lunch -> Dinner, skipping Unscheduled)
+	const weekMeals: Meal[] = [
+		...emptyMeals,
+		{
+			id: 'm-mon-dinner',
+			date: '2026-12-07',
+			slot: 'Dinner',
+			recipeId: 'r-paella',
+			servings: 4
+		},
+		{
+			id: 'm-sun-lunch',
+			date: '2026-12-13',
+			slot: 'Lunch',
+			recipeId: 'r-salad',
+			servings: 1
+		},
+		{
+			id: 'm-mon-breakfast',
+			date: '2026-12-07',
+			slot: 'Breakfast',
+			recipeId: 'r-oats',
+			servings: 2
+		}
+	];
+
+	const shareText = formatMealPlanShareText({
+		weekStart: '2026-12-07',
+		meals: weekMeals,
+		recipes
+	});
+	assert.equal(
+		shareText,
+		[
+			'Meal plan · Dec 7 – 13, 2026',
+			[
+				'Monday, Dec 7',
+				'- Breakfast: Spiced Berry Oats (2 servings)',
+				'- Dinner: Paella Valenciana 🥘 — Saffron, Peppers; Peas\\ Chorizo (4 servings)'
+			].join('\n'),
+			['Sunday, Dec 13', '- Lunch: Citrus Fennel Salad (1 serving)'].join('\n')
+		].join('\n\n')
+	);
+
+	// Cross-year week range header formatting
+	const crossYearText = formatMealPlanShareText({
+		weekStart: '2026-12-28',
+		meals: [
+			{
+				id: 'm-nye',
+				date: '2026-12-31',
+				slot: 'Dinner',
+				recipeId: 'r-paella',
+				servings: 6
+			}
+		],
+		recipes
+	});
+	assert.match(crossYearText, /^Meal plan · Dec 28, 2026 – Jan 3, 2027\n\nThursday, Dec 31\n/);
+
+	// Direct RFC 5545 escaping & UTF-8 75-octet folding checks (2-byte é, 3-byte 日/—, 4-byte 🥘)
+	assert.equal(
+		escapeIcsText('Back\\slash; semi, comma\r\nNext\nLine'),
+		'Back\\\\slash\\; semi\\, comma\\nNext\\nLine'
+	);
+	const multibyteLine = `SUMMARY:${'🥘é日—'.repeat(25)}`;
+	const foldedMultibyte = foldIcsLine(multibyteLine);
+	const physicalLines = foldedMultibyte.split('\r\n');
+	assert.ok(physicalLines.length > 2, 'expected long UTF-8 line to fold across multiple lines');
+	for (const segment of physicalLines) {
+		const bytes = encoder.encode(segment);
+		assert.ok(
+			bytes.byteLength <= 75,
+			`expected physical .ics line <= 75 UTF-8 octets, got ${bytes.byteLength}`
+		);
+		// Fatal UTF-8 decode proves no multi-byte sequence was split across CRLF boundaries
+		assert.equal(decoder.decode(bytes), segment);
+	}
+	assert.equal(foldedMultibyte.replace(/\r\n /g, ''), multibyteLine);
+
+	// Full VCALENDAR output verification
+	const ics = formatMealPlanIcs({
+		weekStart: '2026-12-07',
+		meals: weekMeals,
+		recipes,
+		dtstamp: new Date('2026-12-06T08:15:30.000Z')
+	});
+	assert.equal(ics.endsWith('\r\n'), true);
+	// Every CRLF-delimited line must be <= 75 UTF-8 octets and valid UTF-8
+	for (const rawLine of ics.slice(0, -2).split('\r\n')) {
+		const bytes = encoder.encode(rawLine);
+		assert.ok(bytes.byteLength <= 75, `line exceeded 75 octets: ${bytes.byteLength}`);
+		assert.equal(decoder.decode(bytes), rawLine);
+	}
+	const unfolded = ics.replace(/\r\n /g, '');
+	const unfoldedLines = unfolded.trimEnd().split('\r\n');
+	assert.equal(unfoldedLines[0], 'BEGIN:VCALENDAR');
+	assert.equal(unfoldedLines.includes('VERSION:2.0'), true);
+	assert.equal(unfoldedLines.includes('PRODID:-//Flavorithm//Meal Planner//EN'), true);
+	assert.equal(unfoldedLines.includes('CALSCALE:GREGORIAN'), true);
+	assert.equal(unfoldedLines.at(-1), 'END:VCALENDAR');
+	assert.equal(unfoldedLines.filter((l) => l === 'BEGIN:VEVENT').length, 3);
+	assert.equal(unfoldedLines.includes('DTSTAMP:20261206T081530Z'), true);
+	assert.equal(unfoldedLines.includes('DTSTART;VALUE=DATE:20261207'), true);
+	assert.equal(unfoldedLines.includes('DTEND;VALUE=DATE:20261208'), true);
+	assert.equal(unfoldedLines.includes('DTSTART;VALUE=DATE:20261213'), true);
+	assert.equal(unfoldedLines.includes('DTEND;VALUE=DATE:20261214'), true);
+	assert.equal(
+		unfoldedLines.includes(
+			'SUMMARY:Dinner: Paella Valenciana 🥘 — Saffron\\, Peppers\\; Peas\\\\ Chorizo'
+		),
+		true
+	);
+	assert.equal(
+		unfoldedLines.includes(
+			'DESCRIPTION:4 servings\\nTime: 45 min\\nCrisp socarrat\\, smoky paprika\\; lemon wedges\\nServe family-style\\, hot.\\nSource: https://recipes.example.com/paella'
+		),
+		true
+	);
+});
+
+test('+page.svelte wires planner share/calendar toolbar ARIA labels, disabled empty states, sharePlainText fallbacks, inline edit commits, and Basil ui dispatch', async () => {
+	const recipeA = makeRecipe('r-herb-pasta', 'Lemon Herb Pasta');
+	const recipeB = makeRecipe('r-miso-soup', 'Miso Tofu Soup');
+
+	// 1. SSR checks: disabled when week has 0 scheduled meals (even with Unscheduled history), enabled with prefixSafeLabel ARIA names when populated
+	const emptyRender = renderPlannerHtml((api) => {
+		const mondayKey = api.dateKey(api.week[0]);
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [recipeA],
+			meals: [
+				{
+					id: 'm-unscheduled-only',
+					date: mondayKey,
+					slot: 'Unscheduled',
+					recipeId: recipeA.id,
+					servings: 2,
+					completedAt: '2026-12-05T19:00:00.000Z'
+				}
+			]
+		};
+	});
+	assert.match(
+		emptyRender.html,
+		/<button[^>]*disabled[^>]*aria-label="Share meal plan, [^"]+"[^>]*>[\s\S]*?Share meal plan<\/button>/
+	);
+	assert.match(
+		emptyRender.html,
+		/<button[^>]*disabled[^>]*aria-label="Export calendar, [^"]+"[^>]*>[\s\S]*?Export calendar<\/button>/
+	);
+
+	const populatedRender = renderPlannerHtml((api) => {
+		const mondayKey = api.dateKey(api.week[0]);
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [recipeA],
+			meals: [
+				{
+					id: 'm-planned-1',
+					date: mondayKey,
+					slot: 'Dinner',
+					recipeId: recipeA.id,
+					servings: 3
+				}
+			]
+		};
+	});
+	const shareBtnMatch = populatedRender.html.match(
+		/<button[^>]*aria-label="(Share meal plan, [^"]+)"[^>]*>/
+	);
+	const exportBtnMatch = populatedRender.html.match(
+		/<button[^>]*aria-label="(Export calendar, [^"]+)"[^>]*>/
+	);
+	assert.ok(shareBtnMatch, 'expected Share meal plan button with prefixSafeLabel aria-label');
+	assert.ok(exportBtnMatch, 'expected Export calendar button with prefixSafeLabel aria-label');
+	assert.equal(shareBtnMatch[0].includes('disabled'), false);
+	assert.equal(exportBtnMatch[0].includes('disabled'), false);
+	assert.equal(
+		ariaLabelsMod.startsWithVisibleLabel(shareBtnMatch[1]!, actionLabelsMod.SHARE_MEAL_PLAN_LABEL),
+		true
+	);
+	assert.equal(
+		ariaLabelsMod.startsWithVisibleLabel(exportBtnMatch[1]!, actionLabelsMod.EXPORT_CALENDAR_LABEL),
+		true
+	);
+
+	// 2. Reactive runtime: empty week guards, inline edit commit, Web Share -> AbortError -> Clipboard -> .txt fallback, .ics download, and Basil dispatch
+	const harness = createReactivePlanner();
+	try {
+		const { api, downloads, navigatorState } = harness;
+		const mondayKey = api.dateKey(api.week[0]);
+		const wednesdayKey = api.dateKey(api.week[2]);
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [recipeA, recipeB],
+			pantry: [{ id: 'p-1', name: 'Garlic', quantity: 2, unit: 'cloves', category: 'Produce' }],
+			meals: [
+				{
+					id: 'm-unscheduled',
+					date: mondayKey,
+					slot: 'Unscheduled',
+					recipeId: recipeA.id,
+					servings: 2,
+					completedAt: '2026-12-05T19:00:00.000Z'
+				}
+			]
+		};
+
+		// Empty visible week via Basil ui actions notifies without downloading or sharing
+		api.page = 'discover';
+		await api.applyButler([{ type: 'ui', action: 'share-plan' }], JSON.stringify(api.kitchen));
+		assert.equal(api.page, 'planner');
+		assert.equal(api.toast, 'There are no meals planned for this week.');
+		assert.equal(downloads.length, 0);
+
+		api.page = 'discover';
+		await api.applyButler([{ type: 'ui', action: 'export-calendar' }], JSON.stringify(api.kitchen));
+		assert.equal(api.page, 'planner');
+		assert.equal(api.toast, 'There are no meals planned for this week.');
+		assert.equal(downloads.length, 0);
+
+		// Populate scheduled meals in the visible week
+		api.kitchen = {
+			...api.kitchen,
+			meals: [
+				...api.kitchen.meals,
+				{
+					id: 'm-mon-dinner',
+					date: mondayKey,
+					slot: 'Dinner',
+					recipeId: recipeA.id,
+					servings: 4
+				},
+				{
+					id: 'm-wed-lunch',
+					date: wednesdayKey,
+					slot: 'Lunch',
+					recipeId: recipeB.id,
+					servings: 2
+				}
+			]
+		};
+
+		// Commit inline pantry edit before sharing via Web Share
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.setPantryDraftQuantity('5');
+		const sharedPayloads: Array<{ title?: string; text?: string }> = [];
+		navigatorState.canShare = () => true;
+		navigatorState.share = async (payload) => {
+			sharedPayloads.push(payload);
+		};
+		await api.shareMealPlan();
+		assert.equal(api.kitchen.pantry[0]?.quantity, 5, 'shareMealPlan commits active inline edits');
+		assert.equal(sharedPayloads.length, 1);
+		assert.match(sharedPayloads[0]!.title ?? '', /^Meal plan \(/);
+		assert.match(sharedPayloads[0]!.text ?? '', /- Dinner: Lemon Herb Pasta \(4 servings\)/);
+		assert.match(sharedPayloads[0]!.text ?? '', /- Lunch: Miso Tofu Soup \(2 servings\)/);
+		assert.equal((sharedPayloads[0]!.text ?? '').includes('Unscheduled'), false);
+		assert.equal(downloads.length, 0);
+
+		// AbortError cancels silently without falling back to clipboard or download
+		let clipboardText = '';
+		navigatorState.share = async () => {
+			const abort = new Error('User cancelled');
+			abort.name = 'AbortError';
+			throw abort;
+		};
+		navigatorState.clipboard = {
+			writeText: async (text) => {
+				clipboardText = text;
+			}
+		};
+		await api.shareMealPlan();
+		assert.equal(clipboardText, '');
+		assert.equal(downloads.length, 0);
+
+		// Clipboard copy fallback notifies 'Meal plan copied.'
+		delete navigatorState.share;
+		delete navigatorState.canShare;
+		await api.shareMealPlan();
+		assert.match(clipboardText, /Lemon Herb Pasta \(4 servings\)/);
+		assert.equal(api.toast, 'Meal plan copied.');
+		assert.equal(downloads.length, 0);
+
+		// Download .txt fallback when clipboard throws, plus Basil 'share-plan' dispatch
+		navigatorState.clipboard = {
+			writeText: async () => {
+				throw new Error('Clipboard unavailable');
+			}
+		};
+		api.page = 'discover';
+		await api.applyButler([{ type: 'ui', action: 'share-plan' }], JSON.stringify(api.kitchen));
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(api.page, 'planner');
+		assert.equal(downloads.length, 1);
+		assert.equal(downloads[0]!.filename, `flavorithm-meal-plan-${mondayKey}.txt`);
+		assert.equal(downloads[0]!.type, 'text/plain');
+		assert.match(downloads[0]!.content, /- Dinner: Lemon Herb Pasta \(4 servings\)/);
+
+		// Calendar .ics export commits inline edits and works directly + via Basil 'export-calendar'
+		await api.startPantryEdit(api.kitchen.pantry[0]!);
+		api.setPantryDraftQuantity('7');
+		api.page = 'saved';
+		await api.applyButler([{ type: 'ui', action: 'export-calendar' }], JSON.stringify(api.kitchen));
+		assert.equal(api.page, 'planner');
+		assert.equal(api.kitchen.pantry[0]?.quantity, 7, 'exportMealPlanCalendar commits inline edits');
+		assert.equal(downloads.length, 2);
+		assert.equal(downloads[1]!.filename, `flavorithm-meal-plan-${mondayKey}.ics`);
+		assert.equal(downloads[1]!.type, 'text/calendar;charset=utf-8');
+		assert.match(downloads[1]!.content, /^BEGIN:VCALENDAR\r\n/);
+		assert.match(downloads[1]!.content, /SUMMARY:Dinner: Lemon Herb Pasta\r\n/);
+		assert.match(downloads[1]!.content, /SUMMARY:Lunch: Miso Tofu Soup\r\n/);
+		assert.equal(downloads[1]!.content.includes('Unscheduled'), false);
+	} finally {
+		harness.dispose();
 	}
 });

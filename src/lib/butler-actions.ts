@@ -1928,6 +1928,18 @@ function describe(
 						title: 'Export pending changes',
 						summary: 'Confirm before downloading unsynced local edits.'
 					};
+				case 'share-plan':
+					return {
+						label: 'Share meal plan',
+						title: 'Share meal plan',
+						summary: 'Share, copy, or download your weekly meal plan.'
+					};
+				case 'export-calendar':
+					return {
+						label: 'Export calendar',
+						title: 'Export calendar',
+						summary: 'Download your weekly meal plan as an iCalendar (.ics) file.'
+					};
 				default: {
 					const title = command.action
 						.split('-')

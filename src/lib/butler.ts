@@ -398,6 +398,8 @@ export const ButlerCommandSchema = z.discriminatedUnion('type', [
 			'export-kitchen',
 			'export-shopping',
 			'export-pending',
+			'share-plan',
+			'export-calendar',
 			'sign-in',
 			'sign-out',
 			'delete-account',

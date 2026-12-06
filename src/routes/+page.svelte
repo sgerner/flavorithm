@@ -76,15 +76,20 @@
 		captureCookUndoSnapshot,
 		defaultPlannerMealDate,
 		defaultPlannerShoppingRange,
+		formatMealPlanIcs,
+		formatMealPlanShareText,
 		hasPlannerMealCapacity,
 		isPastPlannerDate,
 		KITCHEN_CHANGED_MESSAGE,
 		MEAL_PLAN_CHANGED_MESSAGE,
 		MEAL_STORAGE_LIMIT_MESSAGE,
 		mealMatchesSnapshot,
+		mealPlanIcsFilename,
+		mealPlanShareFilename,
 		minPlannerMealDate,
 		resolveCookMaxServings,
 		resolvePlannerShoppingPreset,
+		scheduledMealsForWeek,
 		undoCookCompletion,
 		undoEditedMeal,
 		undoScheduledMeal,
@@ -2617,6 +2622,15 @@
 	let weekDayKeys = $derived(week.map((day) => dateKey(day)));
 	let visibleWeekStart = $derived(weekDayKeys[0]!);
 	let visibleWeekEnd = $derived(weekDayKeys[6]!);
+	let visibleWeekLabel = $derived(
+		`${week[0].toLocaleDateString('en', { month: 'long', day: 'numeric' })} – ${week[6].toLocaleDateString(
+			'en',
+			{
+				month: week[0].getMonth() !== week[6].getMonth() ? 'short' : undefined,
+				day: 'numeric'
+			}
+		)}`
+	);
 	let shoppingRangeCheck = $derived(
 		shoppingRangeStart || shoppingRangeEnd
 			? validateShoppingDateRange(shoppingRangeStart, shoppingRangeEnd)
@@ -2630,6 +2644,13 @@
 		).length;
 	});
 	let recipesById = $derived(new Map(kitchen.recipes.map((recipe) => [recipe.id, recipe])));
+	let visibleWeekMeals = $derived(
+		scheduledMealsForWeek({
+			weekStart: visibleWeekStart,
+			meals: kitchen.meals,
+			recipes: recipesById
+		})
+	);
 	let shoppingSourceOptions = $derived(listShoppingSourceScopes(kitchen.shopping, recipesById));
 	let activeShoppingScopeOption = $derived(
 		shoppingSourceOptions.find((option) => option.key === shoppingSourceFilter) ??
@@ -5760,6 +5781,7 @@
 			openModal('');
 		}
 		let requiresConfirmation = false;
+		let suppressDefaultOpenToast = false;
 		for (const effect of result.effects) {
 			if (effect.type === 'navigate') navigate(effect.page);
 			else if (effect.type === 'recipe.open') {
@@ -5820,6 +5842,12 @@
 				clearPinnedButlerRecipe();
 				butlerOpen = false;
 				void butlerChat?.close({ restoreRecipe: false });
+				if (
+					(effect.action === 'share-plan' || effect.action === 'export-calendar') &&
+					!visibleWeekMeals.length
+				) {
+					suppressDefaultOpenToast = true;
+				}
 				if (openButlerControl(effect.action)) requiresConfirmation = true;
 			}
 		}
@@ -5887,7 +5915,7 @@
 				}
 				onUndo?.();
 			});
-		} else {
+		} else if (!suppressDefaultOpenToast || requiresConfirmation) {
 			notify(requiresConfirmation ? 'Confirm this action to continue.' : 'Opened in your kitchen.');
 		}
 		return appliedSnapshot;
@@ -6014,6 +6042,14 @@
 				break;
 			case 'taste':
 				openModal('taste');
+				break;
+			case 'share-plan':
+				page = 'planner';
+				void shareMealPlan();
+				break;
+			case 'export-calendar':
+				page = 'planner';
+				exportMealPlanCalendar();
 				break;
 		}
 		return false;
@@ -9005,6 +9041,40 @@
 		);
 		if (outcome === 'copied') notify('Recipe copied.');
 	}
+	async function shareMealPlan() {
+		commitInlineEdits();
+		const text = formatMealPlanShareText({
+			weekStart: visibleWeekStart,
+			meals: kitchen.meals,
+			recipes: recipesById
+		});
+		if (!text) {
+			notify('There are no meals planned for this week.');
+			return;
+		}
+		const outcome = await sharePlainText(
+			{
+				title: `Meal plan (${visibleWeekLabel})`,
+				text,
+				filename: mealPlanShareFilename(visibleWeekStart)
+			},
+			{ navigator: typeof navigator !== 'undefined' ? navigator : undefined, download }
+		);
+		if (outcome === 'copied') notify('Meal plan copied.');
+	}
+	function exportMealPlanCalendar() {
+		commitInlineEdits();
+		if (!visibleWeekMeals.length) {
+			notify('There are no meals planned for this week.');
+			return;
+		}
+		const ics = formatMealPlanIcs({
+			weekStart: visibleWeekStart,
+			meals: kitchen.meals,
+			recipes: recipesById
+		});
+		download(ics, mealPlanIcsFilename(visibleWeekStart), 'text/calendar;charset=utf-8');
+	}
 	async function internetSearch(event?: SubmitEvent) {
 		event?.preventDefault();
 		if (searchBusy) return;
@@ -9068,6 +9138,8 @@
 		}
 	}
 </script>
+
+
 
 {#snippet scanStatusBanner(target: string, fallback: string)}
 	<div class="scan-status" in:revealMotion>
@@ -9985,15 +10057,7 @@
 							<button class="icon-button" onclick={() => stepWeek(-1)} aria-label="Previous week"
 								><ChevronLeft size={20} /></button
 							>
-							<h2>
-								{week[0].toLocaleDateString('en', { month: 'long', day: 'numeric' })} – {week[6].toLocaleDateString(
-									'en',
-									{
-										month: week[0].getMonth() !== week[6].getMonth() ? 'short' : undefined,
-										day: 'numeric'
-									}
-								)}
-							</h2>
+							<h2>{visibleWeekLabel}</h2>
 							<button class="icon-button" onclick={() => stepWeek(1)} aria-label="Next week"
 								><ChevronRight size={20} /></button
 							><button
@@ -10017,7 +10081,28 @@
 								onclick={() => toggleShoppingRangePicker()}
 								><CalendarDays size={17} /> Date range</button
 							>
-						</span>
+
+						<button
+							type="button"
+							class="secondary"
+							disabled={!visibleWeekMeals.length}
+							aria-label={prefixSafeLabel(ACTION_LABELS.shareMealPlan, undefined, visibleWeekLabel)}
+							onclick={() => void shareMealPlan()}
+							><Share2 size={17} aria-hidden="true" /> {ACTION_LABELS.shareMealPlan}</button
+						>
+						<button
+							type="button"
+							class="secondary"
+							disabled={!visibleWeekMeals.length}
+							aria-label={prefixSafeLabel(
+								ACTION_LABELS.exportCalendar,
+								undefined,
+								visibleWeekLabel
+							)}
+							onclick={() => exportMealPlanCalendar()}
+							><Download size={17} aria-hidden="true" /> {ACTION_LABELS.exportCalendar}</button
+						>
+</span>
 					</div>
 					{#if shoppingRangeOpen}
 						{@const rangeInvalid = Boolean(

@@ -1206,6 +1206,8 @@ test('butler chat prompt documents meal.reopen and cascade-drops meal.reopen on 
 			(body) => {
 				const system = String(body.messages[0].content);
 				assert.match(system, /meal\.reopen/);
+				assert.match(system, /share-plan/);
+				assert.match(system, /export-calendar/);
 			}
 		)
 	)) as { reply: string; commands: unknown[]; droppedCommands?: number };

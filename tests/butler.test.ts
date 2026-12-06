@@ -5287,3 +5287,23 @@ test('applyButlerCommands preserves pinned shopping edits and restock floor meta
 		1
 	);
 });
+
+test('ButlerCommandSchema accepts share-plan and export-calendar ui actions without mutating kitchen state', () => {
+	const kitchen = createInitialState();
+	assert.equal(ButlerCommandSchema.options.length, 18);
+
+	for (const action of ['share-plan', 'export-calendar'] as const) {
+		const parsed = ButlerCommandSchema.safeParse({ type: 'ui', action });
+		assert.equal(parsed.success, true, `expected ui action ${action} to parse`);
+	}
+
+	const applied = applyButlerCommands(kitchen, [
+		{ type: 'ui', action: 'share-plan' },
+		{ type: 'ui', action: 'export-calendar' }
+	]);
+	assert.deepEqual(applied.state, kitchen);
+	assert.deepEqual(applied.effects, [
+		{ type: 'ui', action: 'share-plan' },
+		{ type: 'ui', action: 'export-calendar' }
+	]);
+});
