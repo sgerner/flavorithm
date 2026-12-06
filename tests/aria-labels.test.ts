@@ -552,8 +552,17 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	}
 
 	// 2. Pantry rows with colliding expiring-soon lots + starter sample banner active
-	const soonDate = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
-	const soonDateAlt = new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 10);
+	const dateAfterDays = (days: number) => {
+		const date = new Date();
+		date.setDate(date.getDate() + days);
+		return [
+			date.getFullYear(),
+			String(date.getMonth() + 1).padStart(2, '0'),
+			String(date.getDate()).padStart(2, '0')
+		].join('-');
+	};
+	const soonDate = dateAfterDays(2);
+	const soonDateAlt = dateAfterDays(3);
 	const buildSampleAndUserPantryState = () => {
 		const state = createInitialState();
 		state.pantry = [

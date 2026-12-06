@@ -1139,7 +1139,6 @@ function installGlobalDOM() {
 }
 
 installGlobalDOM();
-nodeRequire('svelte/internal/init-operations');
 
 function compileClientSource(
 	filename: string,
