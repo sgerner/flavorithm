@@ -112,6 +112,7 @@
 	let subscription = $derived(preferences.provider === 'chatgpt');
 	let resolved = $derived(resolveConnectionModel(preferences, providers, accountModels));
 	let provider = $derived(resolved.provider);
+	let providerSupported = $derived(Boolean(provider && provider.supported !== false));
 	let models = $derived(resolved.models);
 	let selectedModel = $derived(resolved.selectedModel);
 	let catalogOutage = $derived(
@@ -151,7 +152,7 @@
 		if (
 			!subscription &&
 			(requireComplete || Boolean(apiKey.trim())) &&
-			((provider && !provider.supported) || providerOmitted)
+			(provider?.supported === false || providerOmitted)
 		) {
 			return 'Choose a supported AI connection.';
 		}
@@ -180,7 +181,7 @@
 			signedIn &&
 			!usingHost &&
 			!subscription &&
-			(provider?.supported || catalogOutage) &&
+			(providerSupported || catalogOutage) &&
 			!apiKey.trim()
 			? `Enter your ${provider?.name || preferences.provider} API key.`
 			: ''
@@ -191,7 +192,7 @@
 				activeAccount?.connected &&
 				activeAccount.planEnabled &&
 				models.length > 0) ||
-				(!subscription && Boolean(provider?.supported || catalogOutage)))
+				(!subscription && Boolean(providerSupported || catalogOutage)))
 	);
 	let modelError = $derived(
 		submitted &&
@@ -341,7 +342,7 @@
 			subscription && chatGPT.mode !== 'local' && !chatGPT.configured && signedIn
 				? 'ai-unconfigured-help'
 				: undefined,
-			!subscription && provider && !provider.supported ? 'ai-unsupported-provider-help' : undefined
+			!subscription && provider?.supported === false ? 'ai-unsupported-provider-help' : undefined
 		)}
 		error={connectionError}
 		errorId={providerOmitted ? 'ai-omitted-provider-error' : undefined}
@@ -403,8 +404,8 @@
 					{:else if loading}Checking connection…
 					{:else}Model catalog unavailable{/if}
 				{:else if activeAccount?.connected}Plan access needed{:else}Not connected{/if}
-			{:else if provider?.supported}
-				{provider.name} selected. Enter an API key and model.
+			{:else if providerSupported}
+				{provider!.name} selected. Enter an API key and model.
 			{:else if provider}
 				{provider.name} integration is not yet supported.
 			{/if}
@@ -550,7 +551,7 @@
 						>
 					</div>
 				{/if}
-			{:else if provider?.supported || catalogOutage}
+			{:else if providerSupported || catalogOutage}
 				<FormField
 					id="ai-provider-api-key"
 					label={`${provider?.name || preferences.provider} API key`}
@@ -590,7 +591,7 @@
 	{/key}
 {/if}
 
-{#if !usingHost && ((subscription && activeAccount?.connected && activeAccount.planEnabled && models.length > 0) || (!subscription && (provider?.supported || catalogOutage)))}
+{#if !usingHost && ((subscription && activeAccount?.connected && activeAccount.planEnabled && models.length > 0) || (!subscription && (providerSupported || catalogOutage)))}
 	{#if models.length || loading}
 		<SearchPicker
 			id="ai-model"

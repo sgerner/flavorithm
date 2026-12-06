@@ -10,6 +10,7 @@ export type StatusSnapshot = {
 	buffers: [string, string];
 	activeSlot: 0 | 1;
 	version: number;
+	announcedVersion: number;
 	freshInCurrentTurn: boolean;
 	owner: string;
 	toast: ToastItem | null;
@@ -97,18 +98,26 @@ export function formatShoppingStatus(
 	visibleCount: number,
 	totalCount: number,
 	checkedCount: number,
-	filter: string
+	filter: string,
+	sourceLabel?: string
 ): string {
+	const cleanSource = sourceLabel?.trim();
 	if (totalCount === 0) {
 		return 'Your shopping list is empty.';
 	}
 	if (visibleCount === 0) {
-		return `All ${checkedCount} ${checkedCount === 1 ? 'item' : 'items'} purchased.`;
+		return cleanSource
+			? `All ${checkedCount} ${checkedCount === 1 ? 'item' : 'items'} purchased in ${cleanSource}.`
+			: `All ${checkedCount} ${checkedCount === 1 ? 'item' : 'items'} purchased.`;
 	}
 	if (filter === 'unpurchased') {
-		return `${visibleCount} unpurchased ${visibleCount === 1 ? 'item' : 'items'} shown.`;
+		return cleanSource
+			? `${visibleCount} unpurchased ${visibleCount === 1 ? 'item' : 'items'} shown for ${cleanSource}.`
+			: `${visibleCount} unpurchased ${visibleCount === 1 ? 'item' : 'items'} shown.`;
 	}
-	return `${visibleCount} shopping ${visibleCount === 1 ? 'item' : 'items'} shown.`;
+	return cleanSource
+		? `${visibleCount} shopping ${visibleCount === 1 ? 'item' : 'items'} shown for ${cleanSource}.`
+		: `${visibleCount} shopping ${visibleCount === 1 ? 'item' : 'items'} shown.`;
 }
 
 export function formatWebSearchStatus(count: number): string {
@@ -130,6 +139,7 @@ export function createStatusStore(options?: {
 	let buffers: [string, string] = ['', ''];
 	let activeSlot: 0 | 1 = 1;
 	let version = 0;
+	let announcedVersion = 0;
 	let freshInCurrentTurn = false;
 	let freshTurnToken = 0;
 	let currentOwner = options?.initialOwner ?? '';
@@ -259,6 +269,7 @@ export function createStatusStore(options?: {
 			buffers: [buffers[0], buffers[1]],
 			activeSlot,
 			version,
+			announcedVersion,
 			freshInCurrentTurn,
 			owner: currentOwner,
 			toast: isToastVisibleForOwner(toast, currentOwner) ? toast : null,
@@ -316,6 +327,13 @@ export function createStatusStore(options?: {
 		emit();
 	}
 
+	function markAnnounced(consumedVersion = version) {
+		const clamped = Math.min(version, Math.max(0, Math.trunc(consumedVersion)));
+		if (clamped <= announcedVersion) return;
+		announcedVersion = clamped;
+		emit();
+	}
+
 	function announce(message: string, announceOptions?: AnnounceOptions) {
 		const trimmed = message.trim();
 		if (!trimmed) return;
@@ -348,6 +366,7 @@ export function createStatusStore(options?: {
 		clearToastTimer();
 		buffers = ['', ''];
 		activeSlot = 1;
+		announcedVersion = version;
 		freshInCurrentTurn = false;
 		freshTurnToken += 1;
 		toast = null;
@@ -476,6 +495,7 @@ export function createStatusStore(options?: {
 		buffers = ['', ''];
 		activeSlot = 1;
 		version = 0;
+		announcedVersion = 0;
 		freshInCurrentTurn = false;
 		freshTurnToken += 1;
 		toast = null;
@@ -503,6 +523,7 @@ export function createStatusStore(options?: {
 		setDomEnv,
 		announce,
 		announceDeferred,
+		markAnnounced,
 		setOwner,
 		notify,
 		dismissToast,
@@ -522,6 +543,7 @@ export const statusStore = createStatusStore();
 export const setStatusDomEnv = statusStore.setDomEnv;
 export const announce = statusStore.announce;
 export const announceDeferred = statusStore.announceDeferred;
+export const markStatusAnnounced = statusStore.markAnnounced;
 export const setStatusOwner = statusStore.setOwner;
 export const notifyStatus = statusStore.notify;
 export const dismissToast = statusStore.dismissToast;

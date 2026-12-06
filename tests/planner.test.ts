@@ -52,6 +52,8 @@ const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
 	effect_root: (fn: () => void) => () => void;
 	flush: (fn?: () => void) => void;
+	untrack: <T>(fn: () => T) => T;
+	user_effect: (fn: () => void | (() => void)) => void;
 };
 const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
 
@@ -192,8 +194,10 @@ function injectPlannerHook(svelteSource: string): string {
 		logout,
 		set deletePassword(value: string) { deletePassword = value; },
 		deleteAccount,
+		freshKitchen,
 		leaveHousehold,
 		refreshAuth,
+		reconnectKitchen,
 		get editingRecipeMode() { return editingRecipeMode; },
 		set editingRecipeMode(value: 'create' | 'edit') { editingRecipeMode = value; },
 		setRecipeEditor: (value: { requestCancel: () => void | Promise<void> } | undefined) => {
@@ -228,6 +232,8 @@ function injectPlannerHook(svelteSource: string): string {
 		},
 		exportKitchen,
 		exportPendingChanges,
+		get pendingSync() { return pendingSync; },
+		get syncReady() { return syncReady; },
 		savePantryEdit,
 		cancelPantryEdit,
 		setPantryDraftFields: (patch: Record<string, unknown>) => {
@@ -334,6 +340,7 @@ function injectPlannerHook(svelteSource: string): string {
 		addIngredients,
 		get toast() { return statusStore.state.toast?.message ?? ''; },
 		get toastActionLabel() { return statusStore.state.toast?.actionLabel ?? 'Undo'; },
+		runToastAction: () => { statusStore.runToastUndo(statusOwner); },
 		get online() { return online; },
 		set online(value: boolean) { online = value; },
 		get ready() { return ready; },
@@ -376,9 +383,14 @@ function injectPlannerHook(svelteSource: string): string {
 			kitchenSync = createKitchenSync({
 				storage: localStorage,
 				getUser: () => user,
-				getState: () => sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))),
+				getState: () => getSanitizedKitchen(),
 				setState: (state) => {
-					kitchen = sanitizeKitchenState(state);
+					const sanitized = sanitizeKitchenState(state);
+					const serialized = JSON.stringify(sanitized);
+					kitchen = sanitized;
+					markKitchenClean();
+					unmodifiedSyncEchoJson = serialized;
+					shoppingFilter = resolveShoppingFilter(sanitized.shopping, shoppingFilter);
 				},
 				onStatus: (status) => {
 					syncReady = status.ready;
@@ -510,8 +522,10 @@ type PlannerHarnessApi = {
 	logout: () => Promise<void>;
 	deletePassword: string;
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
+	freshKitchen: () => void;
 	leaveHousehold: () => Promise<void>;
-	refreshAuth: () => Promise<unknown>;
+	refreshAuth: () => Promise<{ stateLoaded?: boolean }>;
+	reconnectKitchen: () => Promise<void>;
 	editingRecipeMode: 'create' | 'edit';
 	setRecipeEditor: (value: { requestCancel: () => void | Promise<void> } | undefined) => void;
 	resumeDialog: string;
@@ -534,6 +548,8 @@ type PlannerHarnessApi = {
 	setPantryVoiceButton: (el: HTMLButtonElement | undefined) => void;
 	exportKitchen: () => Promise<void>;
 	exportPendingChanges: () => void;
+	readonly pendingSync: boolean;
+	readonly syncReady: boolean;
 	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
 	cancelPantryEdit: () => Promise<void>;
 	setPantryDraftFields: (patch: Record<string, unknown>) => void;
@@ -629,6 +645,7 @@ type PlannerHarnessApi = {
 	cancelChatGPTDevice: () => Promise<void>;
 	readonly toast: string;
 	readonly toastActionLabel: string;
+	runToastAction: () => void;
 	online: boolean;
 	ready: boolean;
 	kitchenLoaded: boolean;
@@ -808,6 +825,8 @@ function createModuleMap() {
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/state-schema.ts': stateSchemaMod,
 		'#lib/components/ModalDialog.svelte': modalDialogModule,
+		'#lib/components/AccountDialogs.svelte': noopComponentModule,
+		'#lib/components/HouseholdDialogs.svelte': noopComponentModule,
 		'#lib/components/MobileDrawer.svelte': noopComponentModule,
 		'#lib/components/ToggleButton.svelte': noopComponentModule,
 		'#lib/components/DisclosureButton.svelte': noopComponentModule,
@@ -836,6 +855,8 @@ function makeMemoryStorage(): Storage & Record<string, string> {
 			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
 			if (prop === 'removeItem') return (key: string) => void target.delete(key);
 			if (prop === 'clear') return () => target.clear();
+			if (prop === 'length') return target.size;
+			if (prop === 'key') return (index: number) => [...target.keys()][index] ?? null;
 			if (typeof prop === 'string') return target.get(prop);
 			return undefined;
 		},
@@ -895,6 +916,7 @@ function renderPlannerHtml(setup: (api: PlannerHarnessApi) => void, customDate?:
 		Intl,
 		Map,
 		Set,
+		WeakSet,
 		Number,
 		String,
 		Boolean,
@@ -913,6 +935,7 @@ function renderPlannerHtml(setup: (api: PlannerHarnessApi) => void, customDate?:
 		AbortSignal,
 		crypto,
 		console,
+		queueMicrotask,
 		setTimeout,
 		clearTimeout,
 		setInterval,
@@ -1056,6 +1079,7 @@ function createReactivePlanner(options?: {
 		Intl,
 		Map,
 		Set,
+		WeakSet,
 		Number,
 		String,
 		Boolean,
@@ -1078,6 +1102,7 @@ function createReactivePlanner(options?: {
 		AbortSignal,
 		crypto,
 		console,
+		queueMicrotask,
 		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
 		clearTimeout,
 		setInterval,
@@ -2553,6 +2578,683 @@ test('calendarDayScrollLeft aligns tablet cards inside border-left and clamps at
 	);
 });
 
+function createSimpleEventTarget() {
+	const listeners = new Map<string, Set<(event?: any) => void>>();
+	return {
+		addEventListener(type: string, fn: (event?: any) => void) {
+			let set = listeners.get(type);
+			if (!set) {
+				set = new Set();
+				listeners.set(type, set);
+			}
+			set.add(fn);
+		},
+		removeEventListener(type: string, fn: (event?: any) => void) {
+			listeners.get(type)?.delete(fn);
+		},
+		dispatch(type: string, event?: unknown) {
+			for (const fn of [...(listeners.get(type) ?? [])]) fn(event);
+		}
+	};
+}
+
+function createMountedPageHarness(options: {
+	fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+	online?: boolean;
+}) {
+	const modMap = createModuleMap();
+	modMap.svelte = {
+		...svelte,
+		untrack: svelteClient.untrack,
+		onMount: (fn: () => void | (() => void)) => {
+			svelteClient.user_effect(() => {
+				const cleanup = svelteClient.untrack(fn);
+				return typeof cleanup === 'function' ? cleanup : undefined;
+			});
+		}
+	};
+	const exports: { default?: any } = {};
+	let api!: PlannerHarnessApi;
+	let isOnline = options.online ?? true;
+	const storageStore = new Map<string, string>();
+	const journalWrites: string[] = [];
+	const guestWrites: string[] = [];
+	const storage = new Proxy(storageStore, {
+		get(target, prop) {
+			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
+			if (prop === 'setItem')
+				return (key: string, value: string) => {
+					if (key.startsWith('flavorithm-pending-journal:')) journalWrites.push(value);
+					if (key === 'flavorithm-guest-kitchen') guestWrites.push(value);
+					target.set(key, value);
+				};
+			if (prop === 'removeItem') return (key: string) => void target.delete(key);
+			if (prop === 'clear') return () => target.clear();
+			if (prop === 'length') return target.size;
+			if (prop === 'key') return (index: number) => [...target.keys()][index] ?? null;
+			if (typeof prop === 'string') return target.get(prop);
+			return undefined;
+		},
+		ownKeys(target) {
+			return [...target.keys()];
+		},
+		getOwnPropertyDescriptor(target, prop) {
+			if (typeof prop === 'string' && target.has(prop)) {
+				return { enumerable: true, configurable: true, value: target.get(prop) };
+			}
+			return undefined;
+		}
+	});
+	const winEvents = createSimpleEventTarget();
+	const docEvents = createSimpleEventTarget();
+	const darkClasses = new Set<string>();
+	const documentMock = {
+		visibilityState: 'visible',
+		documentElement: {
+			dataset: {} as Record<string, string>,
+			classList: {
+				toggle(cls: string, force?: boolean) {
+					const shouldHave = force === undefined ? !darkClasses.has(cls) : Boolean(force);
+					if (shouldHave) darkClasses.add(cls);
+					else darkClasses.delete(cls);
+					return shouldHave;
+				},
+				contains: (cls: string) => darkClasses.has(cls)
+			}
+		},
+		addEventListener: docEvents.addEventListener,
+		removeEventListener: docEvents.removeEventListener,
+		getElementById: () => null
+	};
+	const unrefSetInterval = (fn: () => void, ms?: number) => setInterval(fn, ms).unref();
+	const windowMock = {
+		localStorage: storage,
+		location: {
+			href: 'http://127.0.0.1:4173/',
+			assign: () => {},
+			reload: () => {}
+		},
+		history: {
+			replaceState: () => {}
+		},
+		scrollTo: () => {},
+		setTimeout,
+		clearTimeout,
+		setInterval: unrefSetInterval,
+		clearInterval,
+		addEventListener: winEvents.addEventListener,
+		removeEventListener: winEvents.removeEventListener
+	};
+	const navigatorMock = {
+		get onLine() {
+			return isOnline;
+		}
+	};
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+				return { __esModule: true, default: noopComponent };
+			}
+			throw new Error(`Unexpected planner dependency ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		WeakSet,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		TypeError,
+		RangeError,
+		DOMException,
+		AbortController,
+		AbortSignal,
+		CSS: { escape: (value: string) => value },
+		Promise,
+		URL,
+		Response,
+		Request,
+		crypto,
+		console,
+		queueMicrotask,
+		setTimeout,
+		clearTimeout,
+		setInterval: unrefSetInterval,
+		clearInterval,
+		localStorage: storage,
+		navigator: navigatorMock,
+		window: windowMock,
+		document: documentMock,
+		fetch: options.fetch
+	};
+	sandbox.globalThis = sandbox;
+	sandbox.__onPlannerInit = (instance: PlannerHarnessApi) => {
+		api = instance;
+	};
+	statusMod.resetStatus();
+	runInNewContext(clientScriptJs, sandbox);
+	const disposeEffect = svelteClient.effect_root(() => {
+		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+	});
+	const dispose = () => {
+		disposeEffect();
+		statusMod.resetStatus();
+	};
+	svelteClient.flush();
+	return {
+		api,
+		storage: storage as unknown as Storage,
+		storageStore,
+		journalWrites,
+		guestWrites,
+		documentMock,
+		winEvents,
+		docEvents,
+		setOnline(next: boolean) {
+			isOnline = next;
+			winEvents.dispatch(next ? 'online' : 'offline');
+			svelteClient.flush();
+		},
+		flush() {
+			svelteClient.flush();
+		},
+		async flushTick() {
+			svelteClient.flush();
+			await Promise.resolve();
+			svelteClient.flush();
+		},
+		dispose
+	};
+}
+
+async function flushAsyncTurns(turns = 6) {
+	for (let i = 0; i < turns; i += 1) {
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		svelteClient.flush();
+		await Promise.resolve();
+	}
+}
+
+test('adoptionToken section watchers skip clean adoptions, preserve same-flush edits, coalesce multi-section completeMeal into one journal write, and coalesce network PUTs', async () => {
+	const signedInUser: User = {
+		id: 'u-sync',
+		name: 'Chef Ada',
+		email: 'ada@example.test',
+		householdId: 'h-sync'
+	};
+	const recipe = {
+		...makeRecipe('r-1', 'Lemon Chickpea Orzo'),
+		image: '',
+		servings: 2,
+		ingredients: [
+			{ name: 'chickpeas', quantity: 1, unit: 'can' },
+			{ name: 'orzo', quantity: 2, unit: 'cup' }
+		]
+	};
+	let serverState: AppState = {
+		...dataMod.createNewUserState(),
+		pantry: [{ id: 'p-1', name: 'chickpeas', quantity: 3, unit: 'can', category: 'Pantry' }],
+		recipes: [recipe],
+		meals: [
+			{
+				id: 'm-1',
+				date: '2026-11-26',
+				slot: 'Dinner',
+				recipeId: 'r-1',
+				servings: 2
+			}
+		],
+		shopping: [{ id: 's-1', name: 'parsley', quantity: 1, unit: 'bunch', checked: false }]
+	};
+	let serverEtag = 'etag-1';
+	const putPayloads: AppState[] = [];
+
+	const mounted = createMountedPageHarness({
+		fetch: async (input, init) => {
+			const url = new URL(String(input), 'http://127.0.0.1:4173');
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url.pathname === '/api/auth') {
+				return new Response(
+					JSON.stringify({
+						user: signedInUser,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.pathname === '/api/state' && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: structuredClone(serverState),
+						userId: signedInUser.id,
+						householdId: signedInUser.householdId
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json', etag: serverEtag } }
+				);
+			}
+			if (url.pathname === '/api/state' && method === 'PUT') {
+				const body = JSON.parse(String(init?.body ?? '{}')) as { state: AppState };
+				putPayloads.push(structuredClone(body.state));
+				serverState = structuredClone(body.state);
+				serverEtag = `etag-${putPayloads.length + 1}`;
+				return new Response(JSON.stringify({ state: structuredClone(serverState) }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: serverEtag }
+				});
+			}
+			if (url.pathname === '/api/models') {
+				return Response.json({ providers: [] });
+			}
+			if (url.pathname === '/api/voice') {
+				return Response.json({ localAvailable: false });
+			}
+			return new Response(
+				JSON.stringify({ configured: false, mode: 'unavailable', accounts: [] }),
+				{
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				}
+			);
+		}
+	});
+
+	try {
+		await flushAsyncTurns();
+		assert.equal(mounted.api.syncReady, true);
+		assert.equal(mounted.api.pendingSync, false);
+		assert.equal(
+			mounted.journalWrites.length,
+			0,
+			'initial hydration does not stage a dirty journal'
+		);
+		assert.equal(putPayloads.length, 0);
+
+		// 1. Adopting a remote household update without subsequent edits marks sections clean and skips staging.
+		const remoteUpdate: AppState = {
+			...structuredClone(serverState),
+			pantry: [{ id: 'p-1', name: 'chickpeas', quantity: 5, unit: 'can', category: 'Pantry' }]
+		};
+		serverState = structuredClone(remoteUpdate);
+		mounted.api.adoptKitchen(remoteUpdate);
+		await mounted.flushTick();
+		await flushAsyncTurns(2);
+		assert.equal(mounted.api.kitchen.pantry[0]?.quantity, 5);
+		assert.equal(mounted.api.pendingSync, false);
+		assert.equal(
+			mounted.journalWrites.length,
+			0,
+			'remote adoption does not schedule or write a stage'
+		);
+		assert.equal(putPayloads.length, 0);
+
+		// 2. Genuine edit landing in the EXACT SAME flush as adoptKitchen (before mounted.flush()) is NOT dropped!
+		const secondRemoteUpdate: AppState = {
+			...structuredClone(serverState),
+			pantry: [{ id: 'p-1', name: 'chickpeas', quantity: 6, unit: 'can', category: 'Pantry' }]
+		};
+		serverState = structuredClone(secondRemoteUpdate);
+		mounted.api.adoptKitchen(secondRemoteUpdate);
+		// Mutate in place before Svelte flushes the adoption effects!
+		mounted.api.kitchen.pantry[0].quantity = 9;
+		await mounted.flushTick();
+		assert.equal(
+			mounted.journalWrites.length,
+			1,
+			'genuine edit in the same flush as remote adoption is preserved and durably staged'
+		);
+		assert.equal(
+			JSON.parse(mounted.journalWrites[0])?.local?.pantry?.[0]?.quantity,
+			9,
+			'staged journal holds the post-adoption edit'
+		);
+		assert.equal(mounted.api.pendingSync, true);
+
+		// 3. Multi-section edit (completeMeal: pantry + meals + shopping) coalesces into ONE sanitize + ONE journal write per tick with zero stale sections.
+		mounted.journalWrites.length = 0;
+		const mealToCook = mounted.api.kitchen.meals[0];
+		assert.ok(mealToCook);
+		mounted.api.openCookDialog(mealToCook);
+		mounted.api.deductPantry = true;
+		await mounted.api.markMealCooked();
+		await mounted.flushTick();
+		assert.equal(
+			mounted.journalWrites.length,
+			1,
+			'completeMeal touching pantry+meals+shopping writes a single coalesced journal snapshot'
+		);
+		const cookedSnapshot = JSON.parse(mounted.journalWrites[0])?.local as AppState;
+		assert.equal(cookedSnapshot.pantry[0]?.quantity, 8, 'pantry deduction is present in snapshot');
+		assert.ok(cookedSnapshot.meals[0]?.completedAt, 'completed meal is present in snapshot');
+		assert.equal(
+			cookedSnapshot.shopping.some((item) => item.name === 'orzo'),
+			false,
+			'refreshed weekly shopping list removed completed meal shortage in the same snapshot'
+		);
+		assert.equal(
+			cookedSnapshot.recipes[0]?.id,
+			'r-1',
+			'unchanged recipes remain intact in getSanitizedKitchen cache'
+		);
+
+		// 4. Rapid typing burst writes durably on each tick and coalesces network PUTs into one request.
+		mounted.journalWrites.length = 0;
+		for (const allergy of ['s', 'se', 'ses', 'sesa', 'sesam', 'sesame']) {
+			mounted.api.kitchen.preferences.allergies = allergy;
+			await mounted.flushTick();
+		}
+		assert.equal(
+			mounted.journalWrites.length,
+			6,
+			'every keystroke tick writes durably to the journal'
+		);
+		assert.equal(putPayloads.length, 0, 'network sync remains coalesced during rapid edits');
+
+		await new Promise((resolve) => setTimeout(resolve, syncMod.DEFAULT_SYNC_COALESCE_MS + 80));
+		await flushAsyncTurns();
+		assert.equal(putPayloads.length, 1, 'rapid burst coalesces into a single PUT /api/state');
+		assert.equal(putPayloads[0]?.pantry[0]?.quantity, 8);
+		assert.ok(putPayloads[0]?.meals[0]?.completedAt);
+		assert.equal(putPayloads[0]?.preferences.allergies, 'sesame');
+		assert.equal(mounted.api.pendingSync, false);
+
+		// 5. Sample cleanup (freshKitchen + Undo) and shared auth hydration (refreshAuth) keep getSanitizedKitchen() fresh.
+		const samplePantryItem = structuredClone(dataMod.createInitialState().pantry[0]);
+		const stateWithSample: AppState = {
+			...structuredClone(serverState),
+			pantry: [...structuredClone(serverState.pantry), samplePantryItem]
+		};
+		serverState = structuredClone(stateWithSample);
+		mounted.api.adoptKitchen(stateWithSample);
+		await mounted.flushTick();
+		mounted.journalWrites.length = 0;
+
+		mounted.api.freshKitchen();
+		await mounted.flushTick();
+		assert.equal(
+			mounted.journalWrites.length,
+			1,
+			'freshKitchen sample cleanup stages a single sanitized snapshot'
+		);
+		const resetSnapshot = JSON.parse(mounted.journalWrites[0])?.local as AppState;
+		assert.equal(
+			resetSnapshot.pantry.some((item) => item.id === samplePantryItem.id),
+			false,
+			'sample pantry item removed in staged snapshot'
+		);
+		assert.equal(resetSnapshot.pantry[0]?.id, 'p-1', 'user pantry item preserved');
+
+		mounted.api.runToastAction();
+		await mounted.flushTick();
+		assert.equal(
+			mounted.api.pendingSync,
+			false,
+			'Undo restore runs stage(restored), retiring the reverted journal entry back to baseline'
+		);
+		assert.equal(
+			mounted.api.kitchen.pantry.some((item) => item.id === samplePantryItem.id),
+			true,
+			'Undo restored sample pantry item'
+		);
+
+		// Re-hydrating via refreshAuth cancels/flushes cleanly without stale cached sections leaking into the next edit.
+		serverState = {
+			...dataMod.createNewUserState(),
+			pantry: [{ id: 'p-auth', name: 'tahini', quantity: 2, unit: 'jar', category: 'Pantry' }],
+			recipes: [recipe]
+		};
+		serverEtag = 'etag-refresh';
+		mounted.api.adoptKitchen(serverState);
+		await mounted.api.refreshAuth();
+		await mounted.flushTick();
+		mounted.journalWrites.length = 0;
+		mounted.api.kitchen.shopping.push({
+			id: 's-after-refresh',
+			name: 'sumac',
+			quantity: 1,
+			unit: 'jar',
+			checked: false
+		});
+		await mounted.flushTick();
+		assert.equal(mounted.journalWrites.length, 1);
+		const postRefreshSnapshot = JSON.parse(mounted.journalWrites[0])?.local as AppState;
+		assert.equal(
+			postRefreshSnapshot.pantry[0]?.id,
+			'p-auth',
+			'sanitized cache reflects newly hydrated pantry rather than pre-refresh state'
+		);
+		assert.equal(postRefreshSnapshot.shopping.at(-1)?.id, 's-after-refresh');
+	} finally {
+		mounted.dispose();
+	}
+});
+
+test('guest edits in the initial window before /api/auth resolves persist both for guests and before local signed-in adoption', async () => {
+	// Case A: /api/auth resolves with user: null (guest).
+	let resolveGuestAuth!: (response: Response) => void;
+	const guestAuthPromise = new Promise<Response>((resolve) => {
+		resolveGuestAuth = resolve;
+	});
+	const guestHarness = createMountedPageHarness({
+		fetch: async (input) => {
+			const url = new URL(String(input), 'http://127.0.0.1:4173');
+			if (url.pathname === '/api/auth') return guestAuthPromise;
+			return new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+	try {
+		guestHarness.api.kitchen.preferences.allergies = 'tree nuts';
+		guestHarness.flush();
+		assert.equal(
+			guestHarness.guestWrites.length,
+			0,
+			'waits for /api/auth before writing guest key'
+		);
+
+		resolveGuestAuth(
+			new Response(
+				JSON.stringify({
+					user: null,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null,
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			)
+		);
+		await flushAsyncTurns();
+		assert.equal(guestHarness.guestWrites.length, 1);
+		assert.equal(
+			JSON.parse(guestHarness.storageStore.get('flavorithm-guest-kitchen') || 'null')?.preferences
+				.allergies,
+			'tree nuts'
+		);
+	} finally {
+		guestHarness.dispose();
+	}
+
+	// Case B: /api/auth resolves with a signed-in local user; pre-auth guest edit is flushed before cancel().
+	const returningUser: User = {
+		id: 'u-local',
+		name: 'Chef Sam',
+		email: 'sam@example.test',
+		householdId: 'h-local'
+	};
+	let resolveReturningAuth!: (response: Response) => void;
+	const returningAuthPromise = new Promise<Response>((resolve) => {
+		resolveReturningAuth = resolve;
+	});
+	const switchHarness = createMountedPageHarness({
+		fetch: async (input) => {
+			const url = new URL(String(input), 'http://127.0.0.1:4173');
+			if (url.pathname === '/api/auth') return returningAuthPromise;
+			if (url.pathname === '/api/state') {
+				return new Response(
+					JSON.stringify({
+						state: dataMod.createNewUserState(),
+						userId: returningUser.id,
+						householdId: returningUser.householdId
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json', etag: 'v1' } }
+				);
+			}
+			if (url.pathname === '/api/models') {
+				return Response.json({ providers: [] });
+			}
+			if (url.pathname === '/api/voice') {
+				return Response.json({ localAvailable: false });
+			}
+			return new Response(
+				JSON.stringify({ configured: false, mode: 'unavailable', accounts: [] }),
+				{
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				}
+			);
+		}
+	});
+	try {
+		switchHarness.api.kitchen.preferences.allergies = 'cashews';
+		switchHarness.flush();
+		assert.equal(switchHarness.guestWrites.length, 0);
+
+		resolveReturningAuth(
+			new Response(
+				JSON.stringify({
+					user: returningUser,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null,
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			)
+		);
+		await flushAsyncTurns();
+		assert.equal(
+			JSON.parse(switchHarness.storageStore.get('flavorithm-guest-kitchen') || 'null')?.preferences
+				.allergies,
+			'cashews',
+			'guest edit made before /api/auth resolved is flushed before switching to signed-in user'
+		);
+	} finally {
+		switchHarness.dispose();
+	}
+});
+
+test('reconnect sync runs and uploads offline-staged edits when window online fires', async () => {
+	const signedInUser: User = {
+		id: 'u-reconnect',
+		name: 'Chef Lin',
+		email: 'lin@example.test',
+		householdId: 'h-reconnect'
+	};
+	let serverState = dataMod.createNewUserState();
+	let serverEtag = 'etag-1';
+	const putStates: AppState[] = [];
+
+	const mounted = createMountedPageHarness({
+		fetch: async (input, init) => {
+			const url = new URL(String(input), 'http://127.0.0.1:4173');
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url.pathname === '/api/auth') {
+				return new Response(
+					JSON.stringify({
+						user: signedInUser,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.pathname === '/api/state' && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: structuredClone(serverState),
+						userId: signedInUser.id,
+						householdId: signedInUser.householdId
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json', etag: serverEtag } }
+				);
+			}
+			if (url.pathname === '/api/state' && method === 'PUT') {
+				const body = JSON.parse(String(init?.body ?? '{}')) as { state: AppState };
+				putStates.push(structuredClone(body.state));
+				serverState = structuredClone(body.state);
+				serverEtag = 'etag-2';
+				return new Response(JSON.stringify({ state: structuredClone(serverState) }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: serverEtag }
+				});
+			}
+			if (url.pathname === '/api/models') {
+				return Response.json({ providers: [] });
+			}
+			if (url.pathname === '/api/voice') {
+				return Response.json({ localAvailable: false });
+			}
+			return new Response(
+				JSON.stringify({ configured: false, mode: 'unavailable', accounts: [] }),
+				{
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				}
+			);
+		}
+	});
+
+	try {
+		await flushAsyncTurns();
+		assert.equal(mounted.api.syncReady, true);
+
+		mounted.setOnline(false);
+		assert.equal(mounted.api.online, false);
+
+		mounted.api.kitchen.shopping.push({
+			id: 'offline-lemons',
+			name: 'Meyer lemons',
+			quantity: 4,
+			unit: 'piece',
+			checked: false
+		});
+		await mounted.flushTick();
+		assert.equal(mounted.api.pendingSync, true);
+		assert.equal(mounted.journalWrites.length, 1);
+
+		await new Promise((resolve) => setTimeout(resolve, syncMod.DEFAULT_SYNC_COALESCE_MS + 60));
+		assert.equal(putStates.length, 0, 'no PUT attempted while offline');
+
+		mounted.setOnline(true);
+		await flushAsyncTurns(10);
+		assert.equal(
+			putStates.length,
+			1,
+			'reconnectKitchen syncs pending journal immediately on online'
+		);
+		assert.equal(putStates[0]?.shopping[0]?.id, 'offline-lemons');
+		assert.equal(mounted.api.pendingSync, false);
+	} finally {
+		mounted.dispose();
+	}
+});
+
 test('page notify scopes undo toasts to userId:householdId and suppresses undo across account, household, logout, and deleteAccount changes', async () => {
 	statusMod.resetStatus();
 	const currentToast = () => statusMod.statusStore.state.toast;
@@ -3044,6 +3746,139 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		harness.dispose();
 		statusMod.resetStatus();
 	}
+});
+
+test('mounted +page.svelte preserves conflicted journal entries across unmodified setState echo and flushes microtasks before releasing writer lease on unmount', async () => {
+	const signedInUser: User = {
+		id: 'u-echo',
+		name: 'Chef Grace',
+		email: 'grace@example.test',
+		householdId: 'h-echo'
+	};
+	const base = dataMod.createNewUserState();
+	base.preferences.maxTime = 45;
+	let serverState = structuredClone(base);
+	let serverEtag = '"etag-1"';
+	let logoutCalls = 0;
+
+	const harness = createMountedPageHarness({
+		fetch: async (input, init) => {
+			const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+			const method = (init?.method || 'GET').toUpperCase();
+			if (url.endsWith('/api/auth') && method === 'GET') {
+				return Response.json({
+					authMode: 'local',
+					user: signedInUser,
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				});
+			}
+			if (url.endsWith('/api/auth') && method === 'POST') {
+				logoutCalls += 1;
+				return Response.json({ ok: true });
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return Response.json({ connected: false, accounts: [] });
+			}
+			if (url.includes('/api/models')) {
+				return Response.json({ providers: [] });
+			}
+			if (url.endsWith('/api/voice')) {
+				return Response.json({ localAvailable: false });
+			}
+			if (url.endsWith('/api/state') && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: serverState,
+						userId: signedInUser.id,
+						householdId: signedInUser.householdId
+					}),
+					{
+						status: 200,
+						headers: { 'content-type': 'application/json', etag: serverEtag }
+					}
+				);
+			}
+			throw new Error(`Unexpected fetch ${method} ${url}`);
+		}
+	});
+
+	try {
+		await flushAsyncTurns(8);
+		assert.equal(harness.api.user?.id, signedInUser.id);
+		assert.equal(harness.api.kitchen.preferences.maxTime, 45);
+
+		const peerSync = syncMod.createKitchenSync({
+			storage: harness.storage,
+			getUser: () => signedInUser,
+			getState: () => structuredClone(serverState),
+			setState: () => {},
+			onStatus: () => {},
+			transport: () => {
+				throw new Error('Unused peer transport');
+			}
+		});
+		peerSync.initialize(signedInUser, structuredClone(base), '"etag-1"');
+
+		// Go offline and stage maxTime = 20 on this tab.
+		harness.setOnline(false);
+		harness.api.kitchen.preferences.maxTime = 20;
+		await harness.flushTick();
+
+		// Simulate the concurrent leased peer tab staging maxTime = 60 and the server also advancing to 60.
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		const peerEdit = structuredClone(base);
+		peerEdit.preferences.maxTime = 60;
+		peerSync.stage(peerEdit);
+
+		serverState = structuredClone(base);
+		serverState.preferences.maxTime = 60;
+		serverEtag = '"etag-2"';
+
+		// Re-adopt remote state via adoptKitchen -> initialize -> setState (viewState becomes 60 while own slot stays 20).
+		harness.setOnline(true);
+		harness.api.adoptKitchen(serverState);
+		await flushAsyncTurns(4);
+		assert.equal(harness.api.kitchen.preferences.maxTime, 60);
+		const journalKeysBeforeLogout = [...harness.storageStore.keys()].filter((key) =>
+			key.startsWith('flavorithm-pending-journal:')
+		);
+		assert.equal(journalKeysBeforeLogout.length, 2);
+
+		// Calling logout() without modifying kitchen runs flushKitchen() with { echo: true }, preserving own slot (20) and blocking logout on unresolved conflict.
+		await harness.api.logout();
+		assert.equal(logoutCalls, 0);
+		assert.equal(
+			[...harness.storageStore.keys()].filter((key) =>
+				key.startsWith('flavorithm-pending-journal:')
+			).length,
+			2,
+			'unmodified sync echo must not retire conflicted own journal slot during flushKitchen()'
+		);
+
+		// Schedule a microtask edit right before unmount: dispose() must flush the edit into the journal AND still release this tab's writer lease.
+		peerSync.releaseLease();
+		harness.api.kitchen.preferences.allergies = 'sesame';
+		harness.flush();
+	} finally {
+		harness.dispose();
+	}
+
+	const remainingLeases = [...harness.storageStore.keys()].filter((key) =>
+		key.startsWith('flavorithm-writer-lease:')
+	);
+	assert.equal(
+		remainingLeases.length,
+		0,
+		'unmount must flush pending persistence before releasing writer lease so no orphaned lease remains'
+	);
+	const savedOwnRecords = [...harness.storageStore.entries()]
+		.filter(([key]) => key.startsWith('flavorithm-pending-journal:'))
+		.map(([, raw]) => JSON.parse(raw));
+	assert.equal(
+		savedOwnRecords.some((entry) => entry.local?.preferences?.allergies === 'sesame'),
+		true,
+		'unmount flush durably stages pending microtask edit'
+	);
 });
 
 test('+page.svelte pantry grouping, sorting, stock filters, and collapse controls remain client-only and render flat lists for single-category or non-grouped sorts', () => {
