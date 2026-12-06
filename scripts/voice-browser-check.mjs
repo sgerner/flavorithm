@@ -267,6 +267,7 @@ try {
 			'--no-default-browser-check',
 			'--disable-background-networking',
 			'--disable-component-update',
+			'--host-resolver-rules=MAP images.unsplash.com 127.0.0.1',
 			'--use-fake-ui-for-media-stream',
 			'--use-fake-device-for-media-stream',
 			'--window-size=1280,900',
