@@ -73,6 +73,8 @@ function injectPlannerHook(svelteSource: string): string {
 		set page(value: string) { page = value; },
 		get user() { return user; },
 		set user(value: User | null) { user = value; },
+		get sessionExpired() { return sessionExpired; },
+		set sessionExpired(value: boolean) { sessionExpired = value; },
 		get runtimeAuthMode() { return runtimeAuthMode; },
 		set runtimeAuthMode(value: 'local' | 'oidc' | 'proxy' | 'invalid' | null) { runtimeAuthMode = value; },
 		get runtimeLogoutUrl() { return runtimeLogoutUrl; },
@@ -440,6 +442,7 @@ type PlannerHarnessApi = {
 	kitchen: AppState;
 	page: string;
 	user: User | null;
+	sessionExpired: boolean;
 	runtimeAuthMode: 'local' | 'oidc' | 'proxy' | 'invalid' | null;
 	runtimeLogoutUrl: string | null;
 	authMetadataLoaded: boolean;
@@ -3639,7 +3642,7 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		assert.equal(accountEnvelope.state.shopping[0]?.id, 'cilantro');
 		assert.match(api.toast, /merged account and kitchen data exported/i);
 
-		// 3. Expired session (401) while online via exportPendingChanges: no retry, locks household view, and gates export until re-authenticated.
+		// 3. Expired session (401) while online via exportPendingChanges: locks household and blocks export without downloading stale data.
 		let auth401Calls = 0;
 		setFetch((async () => {
 			auth401Calls += 1;
@@ -3652,11 +3655,21 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		await new Promise((resolve) => setImmediate(resolve));
 
 		assert.equal(auth401Calls, 1);
-		assert.equal(downloads.length, 2);
+		assert.equal(downloads.length, 2, '401 blocks export without downloading household data');
 		assert.equal(api.sessionExpired, true);
 		assert.equal(api.modal, 'auth');
-		assert.equal(api.toast, guestMod.HOUSEHOLD_LOCKED_EXPORT_MESSAGE);
-		assert.doesNotMatch(api.toast, /offline device kitchen data/i);
+		assert.equal(api.toast, 'Sign in again to export your kitchen.');
+
+		await api.exportKitchen();
+		assert.equal(
+			auth401Calls,
+			1,
+			'already-expired session blocks export before calling /api/export'
+		);
+		assert.equal(downloads.length, 2);
+
+		api.sessionExpired = false;
+		api.modal = '';
 
 		// Restore active session state for active-session timeout and offline export checks.
 		api.sessionExpired = false;
@@ -4661,6 +4674,9 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 				false
 			);
 		}
+		await api.logout();
+		assert.equal(api.user, null);
+		assert.equal(api.sessionExpired, false);
 
 		// 5. deleteAccount() and leaveHousehold() also abort active generate() requests.
 		api.sessionExpired = false;

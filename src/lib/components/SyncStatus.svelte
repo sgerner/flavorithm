@@ -16,7 +16,8 @@
 		exportPending,
 		sessionExpired = false,
 		signIn,
-		error = ''
+		error = '',
+		quarantined = false
 	}: {
 		kitchen: AppState;
 		online: boolean;
@@ -30,6 +31,7 @@
 		sessionExpired?: boolean;
 		signIn?: () => void;
 		error?: string;
+		quarantined?: boolean;
 	} = $props();
 	const reviewPanelId = $props.id();
 	let review = $state(false);
@@ -148,8 +150,8 @@
 			>
 		{:else if sessionExpired}<span
 				>{pending
-					? 'Session expired. Your changes are saved on this device — sign in to sync.'
-					: 'Session expired. Sign in again to sync your kitchen.'}</span
+					? 'Session expired · Changes saved on this device'
+					: 'Session expired · Sign in again to sync'}</span
 			>
 		{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
 		{:else if syncing}<RefreshCw size={18} aria-hidden="true" /><span>Syncing your kitchen…</span>
@@ -175,7 +177,7 @@
 				{error}
 			</p>{/if}
 		{#if sessionExpired && signIn}
-			<button class="primary" type="button" onclick={signIn}>Sign in</button>
+			<button class="primary" type="button" onclick={signIn}>Sign in to unlock</button>
 		{:else if conflicts.length}
 			<DisclosureButton
 				class="secondary"
@@ -189,7 +191,7 @@
 				use:focusHandoff={{ fallback: '#kitchen-content' }}
 				onclick={retry}>Retry sync</button
 			>{/if}
-		{#if !sessionExpired && (pending || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
+		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
 			<button class="secondary" type="button" onclick={exportPending}
 				><Download size={16} /> Back up my changes</button
 			>
