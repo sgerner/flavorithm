@@ -852,7 +852,67 @@ test('listRecipeTags and listRecipeCuisines aggregate case-insensitively with vi
 	assert.equal(pickerOptions[0]?.selected, false);
 	assert.equal(pickerOptions.find((o) => o.id === 'cuisine:thai')?.selected, true);
 	assert.equal(pickerOptions.find((o) => o.id === 'tag:soup')?.selected, true);
-	assert.equal(pickerOptions.find((o) => o.id === 'tag:quick')?.detail, 'Tag · 2 recipes');
+	assert.equal(pickerOptions.find((o) => o.id === 'tag:quick')?.detail, 'Tag · 1 recipe');
+	assert.equal(
+		pickerOptions.find((o) => o.id === 'tag:noodles'),
+		undefined
+	);
+
+	// Cuisines count across active tags (retaining alternate cuisines), while tags count conjunctively across active cuisine + active tags
+	const multiCuisineItems = [
+		...discoverVisible,
+		{
+			...recipe('r-italian-soup'),
+			title: 'Tuscan Bean Soup',
+			cuisine: 'Italian',
+			tags: ['Soup', 'vegetarian'],
+			saved: true,
+			hidden: false
+		},
+		{
+			...recipe('r-mexican-tacos'),
+			title: 'Street Corn Tacos',
+			cuisine: 'Mexican',
+			tags: ['tacos', 'vegetarian'],
+			saved: false,
+			hidden: false
+		}
+	];
+	const scopedWithThaiAndSoup = buildRecipeFacetPickerOptions(multiCuisineItems, {
+		tags: ['soup'],
+		cuisine: 'thai'
+	});
+	// Alternate cuisine 'Italian' matches active tag 'soup' so it stays visible with count 1; 'Mexican' has 0 'soup' matches so it is omitted
+	assert.equal(
+		scopedWithThaiAndSoup.find((o) => o.id === 'cuisine:italian')?.detail,
+		'Cuisine · 1 recipe'
+	);
+	assert.equal(
+		scopedWithThaiAndSoup.find((o) => o.id === 'cuisine:thai')?.detail,
+		'Cuisine · 1 recipe'
+	);
+	assert.equal(
+		scopedWithThaiAndSoup.find((o) => o.id === 'cuisine:mexican'),
+		undefined
+	);
+	// 'vegetarian' only appears on Italian soup, not Thai soup, so conjunctive tag scoping omits it while Thai is selected
+	assert.equal(
+		scopedWithThaiAndSoup.find((o) => o.id === 'tag:vegetarian'),
+		undefined
+	);
+
+	// Active zero-match selections remain visible so users can see and toggle them off
+	const zeroMatchActive = buildRecipeFacetPickerOptions(multiCuisineItems, {
+		tags: ['gluten-free'],
+		cuisine: 'French'
+	});
+	assert.equal(
+		zeroMatchActive.find((o) => o.id === 'cuisine:french')?.detail,
+		'Cuisine · 0 recipes'
+	);
+	assert.equal(zeroMatchActive.find((o) => o.id === 'cuisine:french')?.selected, true);
+	assert.equal(zeroMatchActive.find((o) => o.id === 'tag:gluten-free')?.detail, 'Tag · 0 recipes');
+	assert.equal(zeroMatchActive.find((o) => o.id === 'tag:gluten-free')?.selected, true);
 });
 
 test('filterRecipes and sortRecipes support custom tags, cuisines, and all five sort modes', () => {
@@ -1623,6 +1683,101 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 	assert.ok(validateAppState({ ...createNewUserState(), recipes: sampleUnbookmarked.recipes }));
 });
 
+test('sortRecipes demotes dietary conflicts across title, recent, time, and rating sorts and keeps recency within each conflict tier', () => {
+	const chicken = seedRecipes.find((r) => r.id === 'lemon-herb-chicken')!;
+	const tofu = seedRecipes.find((r) => r.id === 'maple-chili-tofu')!;
+	const dal = seedRecipes.find((r) => r.id === 'coconut-red-lentil-dal')!;
+	const salmon = seedRecipes.find((r) => r.id === 'sesame-salmon-bowls')!;
+	assert.ok(chicken && tofu && dal && salmon);
+
+	const veganPrefs = {
+		...createNewUserState().preferences,
+		diet: 'vegan' as const,
+		ratings: {
+			[chicken.id]: 5,
+			[salmon.id]: 5,
+			[tofu.id]: 4,
+			[dal.id]: 3
+		}
+	};
+
+	const savedList: Recipe[] = [
+		{ ...structuredClone(chicken), time: 15, saved: true },
+		{ ...structuredClone(tofu), time: 25, saved: true },
+		{ ...structuredClone(salmon), time: 18, saved: true },
+		{ ...structuredClone(dal), time: 35, saved: true }
+	];
+
+	// Title (A-Z): safe vegan dishes precede conflicting dishes even when conflicts sort earlier alphabetically
+	assert.deepEqual(
+		sortRecipes(savedList, 'title', { preferences: veganPrefs }).map((r) => r.title),
+		[dal.title, tofu.title, chicken.title, salmon.title]
+	);
+
+	// Cooking time: fastest safe dishes precede faster conflicting dishes
+	assert.deepEqual(
+		sortRecipes(savedList, 'time', { preferences: veganPrefs }).map((r) => r.id),
+		[tofu.id, dal.id, chicken.id, salmon.id]
+	);
+
+	// Highest rated: top-rated safe dishes precede 5-star conflicting dishes
+	assert.deepEqual(
+		sortRecipes(savedList, 'rating', { preferences: veganPrefs }).map((r) => r.id),
+		[tofu.id, dal.id, chicken.id, salmon.id]
+	);
+
+	// Recently added: preserves newest-first order within safe tier then within conflict tier
+	assert.deepEqual(
+		sortRecipes(savedList, 'recent', { preferences: veganPrefs }).map((r) => r.id),
+		[tofu.id, dal.id, chicken.id, salmon.id]
+	);
+
+	// Bookmarking an older conflicting or safe recipe places it at the front of its conflict tier
+	const withUnsavedSalmon: Recipe[] = [
+		{ ...structuredClone(dal), saved: true },
+		{ ...structuredClone(chicken), saved: true },
+		{ ...structuredClone(salmon), saved: false },
+		{ ...structuredClone(tofu), saved: false }
+	];
+	const salmonSaved = toggleSavedRecipe(withUnsavedSalmon, salmon.id);
+	assert.ok(salmonSaved);
+	assert.deepEqual(
+		sortRecipes(salmonSaved.recipes, 'recent', { preferences: veganPrefs }).map((r) => r.id),
+		[dal.id, tofu.id, salmon.id, chicken.id]
+	);
+	const tofuSaved = toggleSavedRecipe(salmonSaved.recipes, tofu.id);
+	assert.ok(tofuSaved);
+	assert.deepEqual(
+		sortRecipes(tofuSaved.recipes, 'recent', { preferences: veganPrefs }).map((r) => r.id),
+		[tofu.id, dal.id, salmon.id, chicken.id]
+	);
+
+	// Without active restrictions, Title (A-Z) and Recently added keep pure alphabetical / array order
+	const unrestrictedPrefs = createNewUserState().preferences;
+	assert.deepEqual(
+		sortRecipes(savedList, 'title', { preferences: unrestrictedPrefs }).map((r) => r.title),
+		[dal.title, chicken.title, tofu.title, salmon.title]
+	);
+	assert.deepEqual(
+		sortRecipes(savedList, 'recent', { preferences: unrestrictedPrefs }).map((r) => r.id),
+		[chicken.id, tofu.id, salmon.id, dal.id]
+	);
+
+	// Saving an unsaved recipe via applyEditedRecipe also promotes it to index 0
+	const editTarget = cloneRecipe(tofuSaved.recipes.find((r) => r.id === chicken.id)!);
+	editTarget.saved = false;
+	const listWithUnsavedTail = [cloneRecipe(dal), cloneRecipe(tofu), cloneRecipe(editTarget)];
+	const editedSaved = applyEditedRecipe(listWithUnsavedTail, cloneRecipe(editTarget), {
+		...cloneRecipe(editTarget),
+		description: 'Saved via editor'
+	});
+	assert.equal(editedSaved.status, 'merged');
+	assert.deepEqual(
+		editedSaved.recipes.map((r) => r.id),
+		[chicken.id, dal.id, tofu.id]
+	);
+});
+
 test('resolveRecipeCardTags caps collapsed cards at 4 tags, promotes active tags stably, and expands up to 30 tags', () => {
 	assert.equal(DEFAULT_CARD_TAG_LIMIT, 4);
 
@@ -1674,4 +1829,77 @@ test('resolveRecipeCardTags caps collapsed cards at 4 tags, promotes active tags
 		{ tag: 'tag-2', index: 1, active: false },
 		{ tag: 'tag-3', index: 2, active: false }
 	]);
+});
+
+test('formatRecipeShareText exports importNotes and valid per-serving Nutrition before Source while omitting stale or zero nutrition', () => {
+	const baseDish = {
+		...structuredClone(seedRecipes[0]),
+		title: 'Herbed White Bean Stew',
+		description: 'Cozy lemony stew.',
+		time: 30,
+		servings: 4,
+		cuisine: 'Mediterranean',
+		difficulty: 'Easy',
+		tags: ['stew', 'vegetarian'],
+		ingredients: [
+			{ name: 'cannellini beans', quantity: 2, unit: 'can (15 oz)', note: 'drained' },
+			{ name: 'vegetable broth', quantity: 3, unit: 'cup' }
+		],
+		steps: ['Simmer beans with broth and herbs.', 'Finish with lemon zest.'],
+		importNotes: [
+			'Mash a handful of beans against the pot to thicken the broth.',
+			'Keeps refrigerated for up to 4 days.'
+		],
+		nutrition: {
+			calories: 310,
+			fat: 7,
+			saturatedFat: 1,
+			sodium: 480,
+			carbs: 46,
+			fiber: 11,
+			sugar: 3,
+			protein: 15
+		},
+		nutritionStale: false,
+		source: 'https://recipes.example.com/white-bean-stew',
+		sourceName: ' Mediterranean Pantry '
+	};
+
+	const exported = formatRecipeShareText(baseDish, 2);
+	assert.match(
+		exported,
+		/Notes\n- Mash a handful of beans against the pot to thicken the broth\.\n- Keeps refrigerated for up to 4 days\./
+	);
+	assert.match(
+		exported,
+		/Nutrition \(per serving\)\n- Calories: 310 kcal\n- Fat: 7 g\n- Saturated fat: 1 g\n- Sodium: 480 mg\n- Carbs: 46 g\n- Fiber: 11 g\n- Sugar: 3 g\n- Protein: 15 g/
+	);
+	assert.match(
+		exported,
+		/Source: Mediterranean Pantry \(https:\/\/recipes\.example\.com\/white-bean-stew\)$/
+	);
+
+	// Stale or all-zero nutrition is omitted from shared text while Notes and Source remain.
+	const staleExport = formatRecipeShareText({ ...baseDish, nutritionStale: true });
+	assert.match(staleExport, /Notes\n- Mash a handful/);
+	assert.doesNotMatch(staleExport, /Nutrition \(per serving\)/);
+	assert.match(
+		staleExport,
+		/Source: Mediterranean Pantry \(https:\/\/recipes\.example\.com\/white-bean-stew\)$/
+	);
+
+	const zeroExport = formatRecipeShareText({
+		...baseDish,
+		nutrition: {
+			calories: 0,
+			fat: 0,
+			saturatedFat: 0,
+			sodium: 0,
+			carbs: 0,
+			fiber: 0,
+			sugar: 0,
+			protein: 0
+		}
+	});
+	assert.doesNotMatch(zeroExport, /Nutrition \(per serving\)/);
 });

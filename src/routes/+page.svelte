@@ -284,6 +284,7 @@
 		hasActiveRecipeFilters,
 		hasZeroNutrition,
 		insertRecipes,
+		isRecipeBrowseView,
 		isRecipeCuisineActive,
 		isRecipeTagActive,
 		MAX_RECIPES,
@@ -465,6 +466,8 @@
 	import {
 		containsEmbeddedUrlScheme,
 		extractRecipeUrlFromText,
+		hasBoundaryRecipeAdjustmentDirective,
+		hasOnlyAttributedSourceUrl,
 		parseStructuredRecipeText
 	} from '#lib/recipe-scraper.ts';
 	import {
@@ -616,6 +619,9 @@
 	let filterTabs = $state<HTMLDivElement | null>(null);
 	let filterOverflow = $state(measureFilterTabsOverflow(null));
 	let hasDietaryRestrictions = $derived(hasActiveDietaryRestrictions(kitchen.preferences));
+	let shouldHideConflicts = $derived(
+		isRecipeBrowseView(page) && hideConflictingRecipes && hasDietaryRestrictions
+	);
 	let activeRecipeFilters = $derived(
 		hasActiveRecipeFilters({
 			filter,
@@ -623,8 +629,8 @@
 			showHiddenRecipes,
 			tags: selectedTags,
 			cuisine: selectedCuisine,
-			hideConflictingRecipes:
-				page === 'discover' && hideConflictingRecipes && hasDietaryRestrictions
+
+			hideConflictingRecipes: shouldHideConflicts
 		})
 	);
 	function syncFilterOverflow() {
@@ -698,12 +704,11 @@
 		selectedCuisine = next.cuisine;
 		announceRecipeFilter(false);
 	}
+	let detailBadgeClosing = false;
+	let pendingBadgeChipKey: string | null = null;
 	function applyRecipeBadge(kind: 'tag' | 'cuisine', value: string, fromDetail = false) {
 		const closingDetail = fromDetail || selected !== null;
 		const wasHidden = Boolean(selected?.hidden);
-		if (closingDetail) {
-			closeRecipeDetail();
-		}
 		const next = applyRecipeBadgeFilter({
 			page,
 			state: {
@@ -720,6 +725,9 @@
 			recipeHidden: wasHidden,
 			fallbackView: 'discover'
 		});
+		if (page === 'planner') {
+			recordCalendarScroll();
+		}
 		page = next.view;
 		if (next.crossedViews) {
 			lastActivePill = 'filter';
@@ -731,7 +739,31 @@
 		selectedTags = next.state.tags;
 		selectedCuisine = next.state.cuisine;
 		hideConflictingRecipes = next.state.hideConflictingRecipes;
+		if (closingDetail) {
+			detailBadgeClosing = true;
+			pendingBadgeChipKey =
+				kind === 'cuisine'
+					? next.state.cuisine
+						? `cuisine:${normalizeRecipeFacetKey(next.state.cuisine)}`
+						: null
+					: isRecipeTagActive(next.state.tags, value)
+						? `tag:${normalizeRecipeFacetKey(value)}`
+						: null;
+			closeRecipeDetail();
+		}
 		announceRecipeFilter(false);
+		if (closingDetail && typeof document !== 'undefined') {
+			void tick().then(() => {
+				if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
+				const scrollTarget =
+					document.querySelector<HTMLElement>('.active-recipe-filters') ??
+					document.querySelector<HTMLElement>('.recipe-toolbar');
+				scrollTarget?.scrollIntoView?.({
+					behavior: prefersReducedMotion() ? 'instant' : 'smooth',
+					block: 'nearest'
+				});
+			});
+		}
 	}
 	function applyTagBadge(tag: string, fromDetail = false) {
 		applyRecipeBadge('tag', tag, fromDetail);
@@ -757,6 +789,15 @@
 		if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
 			return null;
 		}
+		if (pendingBadgeChipKey) {
+			const activeBar = document.querySelector<HTMLElement>('.active-recipe-filters');
+			const chips =
+				typeof activeBar?.querySelectorAll === 'function'
+					? Array.from(activeBar.querySelectorAll<HTMLElement>('.active-filter-chip'))
+					: [];
+			const matched = chips.find((chip) => chip.dataset?.facetChip === pendingBadgeChipKey);
+			if (matched) return matched;
+		}
 		return (
 			document.querySelector<HTMLElement>('.active-filter-chip') ??
 			document.querySelector<HTMLElement>('.search-box input')
@@ -769,7 +810,8 @@
 			const currentFilter = filter;
 			const currentHidden = showHiddenRecipes;
 			const currentHideConflicts =
-				currentPage === 'discover' && hideConflictingRecipes && hasDietaryRestrictions;
+				isRecipeBrowseView(currentPage) && hideConflictingRecipes && hasDietaryRestrictions;
+
 			const preferred = lastActivePill;
 			if (currentPage !== 'discover' && currentPage !== 'saved') return null;
 			return preferred === 'hide-conflicts' && currentHideConflicts
@@ -1119,6 +1161,10 @@
 		servings?: number,
 		tab: 'recipe' | 'nutrition' = 'recipe'
 	) {
+		if (id) {
+			detailBadgeClosing = false;
+			pendingBadgeChipKey = null;
+		}
 		if (id && !selected) detailReturnFocus = activeFocusedElement();
 		else if (!id) detailReturnFocus = null;
 		if (id) void loadModal('recipeDetail');
@@ -1249,7 +1295,7 @@
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
 		}
-		if (recipeToDeleteId && !byId.get(recipeToDeleteId)?.saved) {
+		if (recipeToDeleteId && !byId.has(recipeToDeleteId)) {
 			recipeToDeleteId = null;
 			if (modal === 'deleteRecipe') openModal('');
 		}
@@ -2280,10 +2326,33 @@
 	});
 	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
 	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
-	let baseFilteredRecipes = $derived.by(() => {
-		const shouldHideConflicts =
-			page === 'discover' && hideConflictingRecipes && hasDietaryRestrictions;
-		return filterRecipes(
+
+	let facetScopedRecipes = $derived.by(() => {
+		const nonFacetMatched = filterRecipes(
+			kitchen.recipes,
+			activeView,
+			{
+				filter,
+				query,
+				showHiddenRecipes,
+				hideConflictingRecipes: shouldHideConflicts
+			},
+			{
+				hasConflict: (recipe) => evaluateRecipeConflicts(recipe, kitchen.preferences).hasConflict
+			}
+		);
+		if (filter !== PANTRY_FILTER) return nonFacetMatched;
+		const pantryMatched = rankPantryRecipes(
+			nonFacetMatched,
+			kitchen.pantry,
+			kitchen.preferences,
+			activePriorityPantry.length ? activePriorityPantry : undefined
+		);
+		const pantryIds = new Set(pantryMatched.map((item) => item.id));
+		return nonFacetMatched.filter((item) => pantryIds.has(item.id));
+	});
+	let baseFilteredRecipes = $derived.by(() =>
+		filterRecipes(
 			kitchen.recipes,
 			activeView,
 			{
@@ -2297,8 +2366,8 @@
 			{
 				hasConflict: (recipe) => evaluateRecipeConflicts(recipe, kitchen.preferences).hasConflict
 			}
-		);
-	});
+		)
+	);
 	let rankedPantryMatches = $derived(
 		filter === PANTRY_FILTER
 			? rankPantryRecipes(
@@ -2315,7 +2384,7 @@
 		return baseFilteredRecipes.filter((item) => pantryIds.has(item.id));
 	});
 	let facetPickerOptions = $derived(
-		buildRecipeFacetPickerOptions(matchingRecipes, {
+		buildRecipeFacetPickerOptions(facetScopedRecipes, {
 			tags: selectedTags,
 			cuisine: selectedCuisine
 		})
@@ -2712,7 +2781,7 @@
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
 		}
-		if (recipeToDeleteId && !recipesById.get(recipeToDeleteId)?.saved) {
+		if (recipeToDeleteId && !recipesById.has(recipeToDeleteId)) {
 			recipeToDeleteId = null;
 			if (modal === 'deleteRecipe') openModal('');
 		}
@@ -6480,7 +6549,7 @@
 		startRecipeEditor(draft, 'edit');
 	}
 	function editSavedRecipe(recipe: Recipe) {
-		if (!recipesById.get(recipe.id)?.saved) return;
+		if (!recipesById.has(recipe.id)) return;
 		openRecipeEditor(recipe);
 	}
 	function saveEditedRecipe(updated: Recipe, options?: RecipeMergeOptions): RecipeEditorSaveResult {
@@ -8243,6 +8312,28 @@
 			})
 		);
 	}
+	function requestModalClose() {
+		if (modal === 'import' && typeof recipeImport?.requestClose === 'function') {
+			void recipeImport.requestClose();
+			return;
+		}
+		closeDialog();
+	}
+	function handleModalEscape(event: KeyboardEvent) {
+		if (modal === 'import') {
+			if (recipeImport?.handleEscape) {
+				recipeImport.handleEscape(event);
+				return;
+			}
+			if (typeof recipeImport?.requestClose === 'function') {
+				event.preventDefault();
+				void recipeImport.requestClose();
+				return;
+			}
+		}
+		event.preventDefault();
+		closeDialog();
+	}
 	function handleWindowFocusIn(e: FocusEvent) {
 		handleToastWindowFocusIn(e);
 	}
@@ -8281,8 +8372,15 @@
 			onboardingStatus: kitchen.preferences.onboardingStatus
 		});
 		if (result.dismissed === 'modal') {
-			e.preventDefault?.();
-			applyClosedModalState(result.state);
+			if (modal === 'import' && recipeImport?.handleEscape) {
+				recipeImport.handleEscape(e);
+			} else if (modal === 'import' && typeof recipeImport?.requestClose === 'function') {
+				e.preventDefault?.();
+				void recipeImport.requestClose();
+			} else {
+				e.preventDefault?.();
+				applyClosedModalState(result.state);
+			}
 		} else if (result.dismissed === 'editingRecipe') {
 			if (recipeEditor?.handleEscape) {
 				recipeEditor.handleEscape(e);
@@ -8425,17 +8523,33 @@
 		void openSettings('ai');
 	}
 	async function captureImport(
-		input: { url?: string; prompt: string; image?: string },
+		input: { url?: string; prompt: string; adjustments?: string; image?: string },
 		signal: AbortSignal
 	) {
 		if (!requireActiveHouseholdSession()) return null;
 		autoStartImport = false;
 		const explicitUrl = input.url?.trim() || undefined;
 		const trimmedPrompt = input.prompt.trim();
+		const trimmedAdjustments = input.adjustments?.trim() ?? '';
+		const continuation: PendingAIContinuation = { kind: 'import' };
+		if (trimmedAdjustments) {
+			if (!(await needAI(continuation))) {
+				return null;
+			}
+			if (!explicitUrl && !trimmedPrompt && !input.image) {
+				throw new Error('Add a recipe link, recipe text, or a photo to apply AI changes.');
+			}
+		}
+		const promptHasOnlyAttributedSource =
+			!input.image && !explicitUrl && trimmedPrompt
+				? hasOnlyAttributedSourceUrl(trimmedPrompt)
+				: false;
 		const extractedExplicit =
 			!input.image && explicitUrl ? extractRecipeUrlFromText(explicitUrl) : null;
 		const extractedPrompt =
-			!input.image && !explicitUrl ? extractRecipeUrlFromText(trimmedPrompt) : null;
+			!input.image && !explicitUrl && !promptHasOnlyAttributedSource
+				? extractRecipeUrlFromText(trimmedPrompt)
+				: null;
 		const targetUrl = !input.image
 			? explicitUrl
 				? extractedExplicit &&
@@ -8478,6 +8592,7 @@
 				return {
 					url: targetUrl,
 					...(importNotes ? { notes: importNotes } : {}),
+					...(trimmedAdjustments ? { adjustments: trimmedAdjustments } : {}),
 					...(hostMode && chatGPT.host
 						? {
 								usePersonalAI: false,
@@ -8499,12 +8614,34 @@
 				};
 			};
 			try {
-				return await request('/api/recipe-import', buildImportPayload(useHost), 'POST', signal);
+				const imported = await request(
+					'/api/recipe-import',
+					buildImportPayload(useHost),
+					'POST',
+					signal
+				);
+				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+				return imported;
 			} catch (err) {
 				if (useHost && isHostAIFallbackError(err)) {
 					await refreshConnections().catch(() => {});
 					if (hasPersonalAIReady()) {
-						return await request('/api/recipe-import', buildImportPayload(false), 'POST', signal);
+						const imported = await request(
+							'/api/recipe-import',
+							buildImportPayload(false),
+							'POST',
+							signal
+						);
+						if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+						return imported;
+					}
+					if (trimmedAdjustments) {
+						try {
+							return await redirectAfterHostAIFallback(err, continuation);
+						} catch (redirectErr) {
+							if (isAISetupRedirectError(redirectErr)) return null;
+							throw redirectErr;
+						}
 					}
 				}
 				throw err;
@@ -8513,10 +8650,12 @@
 		if (
 			!input.image &&
 			!explicitUrl &&
+			!trimmedAdjustments &&
 			trimmedPrompt &&
 			!extractedPrompt?.urlCount &&
 			!extractedPrompt?.hasUnsupportedScheme &&
-			!containsEmbeddedUrlScheme(trimmedPrompt)
+			(promptHasOnlyAttributedSource || !containsEmbeddedUrlScheme(trimmedPrompt)) &&
+			!(isAIReady() && hasBoundaryRecipeAdjustmentDirective(trimmedPrompt))
 		) {
 			const localDraft = parseStructuredRecipeText(trimmedPrompt);
 			if (localDraft) {
@@ -8524,8 +8663,7 @@
 				return localDraft;
 			}
 		}
-		const continuation: PendingAIContinuation = { kind: 'import' };
-		if (!(await needAI(continuation))) {
+		if (!trimmedAdjustments && !(await needAI(continuation))) {
 			return null;
 		}
 		if (input.image && !usingHostAI) {
@@ -8545,7 +8683,15 @@
 			}
 		}
 		try {
-			return await ai('capture', input, signal, continuation);
+			return await ai(
+				'capture',
+				{
+					...input,
+					...(trimmedAdjustments ? { adjustments: trimmedAdjustments } : {})
+				},
+				signal,
+				continuation
+			);
 		} catch (e) {
 			if (isAISetupRedirectError(e)) return null;
 			throw e;
@@ -9666,7 +9812,7 @@
 													aria-hidden="true"
 												/>{/if}{item}</ToggleButton
 										>{/each}
-									{#if page === 'discover' && hasDietaryRestrictions}<ToggleButton
+									{#if (page === 'discover' || page === 'saved') && hasDietaryRestrictions}<ToggleButton
 											data-filter="hide-conflicts"
 											class={{ active: hideConflictingRecipes }}
 											pressed={hideConflictingRecipes}
@@ -9710,6 +9856,7 @@
 								<div class="recipe-facet-picker">
 									<SearchPicker
 										compact
+										queryMode
 										label="Filter by tag or cuisine"
 										placeholder="Tag or cuisine…"
 										emptyMessage="No matching tags or cuisines."
@@ -9736,14 +9883,15 @@
 								</div>
 							</div>
 						</div>
-						{#if selectedCuisine.trim() || selectedTags.length}<div
+						{#if activeRecipeFilters}<div
 								class="active-recipe-filters"
 								role="group"
-								aria-label="Active tag and cuisine filters"
+								aria-label="Active recipe filters"
 							>
 								{#if selectedCuisine.trim()}<button
 										type="button"
 										class="active-filter-chip"
+										data-facet-chip={`cuisine:${normalizeRecipeFacetKey(selectedCuisine)}`}
 										aria-label={`Cuisine: ${selectedCuisine}, remove filter`}
 										use:focusHandoff={{
 											row: '.active-filter-chip',
@@ -9760,6 +9908,7 @@
 								{#each selectedTags as activeTag (normalizeRecipeFacetKey(activeTag))}<button
 										type="button"
 										class="active-filter-chip"
+										data-facet-chip={`tag:${normalizeRecipeFacetKey(activeTag)}`}
 										aria-label={`Tag: ${activeTag}, remove filter`}
 										use:focusHandoff={{
 											row: '.active-filter-chip',
@@ -10400,7 +10549,7 @@
 				recipe={selected}
 				preferences={kitchen.preferences}
 				initialServings={selectedMealServings ?? selected.servings}
-				returnFocus={detailReturnFocus}
+				returnFocus={() => (detailBadgeClosing ? null : (detailReturnFocus ?? undefined))}
 				fallbackFocus={resolveRecipeDetailFallbackFocus}
 				focusRating={focusCookedRecipeRating}
 				bind:tab={selectedDetailTab}
@@ -10436,10 +10585,12 @@
 				edit={() => openRecipeEditor(selected!)}
 				remove={() => askDeleteRecipe(selected!)}
 				toggleHidden={() => toggleRecipeHidden(selected!)}
-				filterByTag={(tag) => applyTagBadge(tag, true)}
-				filterByCuisine={(cuisine) => applyCuisineBadge(cuisine, true)}
-				activeTags={selectedTags}
-				activeCuisine={selectedCuisine}
+				filterByTag={isRecipeBrowseView(page) ? (tag) => applyTagBadge(tag, true) : undefined}
+				filterByCuisine={isRecipeBrowseView(page)
+					? (cuisine) => applyCuisineBadge(cuisine, true)
+					: undefined}
+				activeTags={isRecipeBrowseView(page) ? selectedTags : []}
+				activeCuisine={isRecipeBrowseView(page) ? selectedCuisine : ''}
 				busy={nutritionBusy && (!nutritionRecipeId || nutritionRecipeId === selected.id)}
 				rate={(n) => rateRecipe(selected!, n)}
 			/>{:else}{@render lazyDialog(
@@ -10493,7 +10644,8 @@
 			.join(' ')}
 		labelledBy={modal === 'import' ? 'recipe-import-title' : undefined}
 		label={dialogNames[modal] || 'Kitchen dialog'}
-		onclose={closeDialog}
+		onclose={requestModalClose}
+		onescape={modal === 'import' ? handleModalEscape : undefined}
 	>
 		{#snippet header()}
 			{#if modal === voice.target && (voice.target !== 'import' || !isReviewingImportDraft(importSession)) && (voice.busy || voice.retained || Boolean(voice.error))}<VoiceSessionBanner
@@ -10518,6 +10670,7 @@
 					bind:session={importSession}
 					visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
 					owner={statusOwner}
+					identity={user}
 					capture={captureImport}
 					save={saveImportedRecipe}
 					dictate={dictateRecipe}
@@ -10555,7 +10708,9 @@
 						);
 					}}
 					{scanBusy}
+					signedIn={Boolean(user)}
 					canUploadCover={Boolean(user) && online}
+					close={closeDialog}
 					autoCapture={autoStartImport}
 					onconsumeautocapture={() => {
 						autoStartImport = false;
@@ -11562,9 +11717,11 @@
 				>
 			</div>
 		{:else if modal === 'deleteRecipe'}<span class="dialog-spark">✳</span>
-			<h2>Delete saved recipe?</h2>
+			<h2>{recipeToDelete?.saved ? 'Delete saved recipe?' : 'Delete recipe?'}</h2>
 			<p class="muted">
-				{recipeToDelete?.title} will be removed from your collection. This also removes {kitchen.meals.filter(
+				{recipeToDelete?.title} will be removed from {recipeToDelete?.saved
+					? 'your collection'
+					: 'your kitchen'}. This also removes {kitchen.meals.filter(
 					(meal) => meal.recipeId === recipeToDelete?.id
 				).length} planned or cooked meal entries and your personal rating.
 			</p>

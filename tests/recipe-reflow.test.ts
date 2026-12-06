@@ -114,6 +114,7 @@ test('responsive CSS keeps recipe badges, section headings, and page-heading des
 		(rule) => rule.media === null && rule.selector === '.recipe-card .recipe-tags'
 	);
 	assert.ok(desktopCardTags);
+	assert.match(desktopCardTags.body, /position\s*:\s*static\b/);
 	assert.doesNotMatch(desktopCardTags.body, /position\s*:\s*absolute\b/);
 	assert.doesNotMatch(
 		desktopCardTags.body,
