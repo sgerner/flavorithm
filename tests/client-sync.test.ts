@@ -13,7 +13,14 @@ import {
 	MAX_SYNC_CONTINUATIONS,
 	type SyncStatus
 } from '../src/lib/client-sync.ts';
-import { MAX_RECIPES } from '../src/lib/recipe-collection.ts';
+import {
+	applyEditedRecipe,
+	applyNutritionRefresh,
+	cloneRecipe,
+	MAX_RECIPES,
+	rateRecipeById,
+	toggleSavedRecipe
+} from '../src/lib/recipe-collection.ts';
 import { appStateSchema, validateKitchenState } from '../src/lib/state-schema.ts';
 import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
 import {
@@ -2843,7 +2850,12 @@ test('+page.svelte lease lifecycle skips guest leases, leaves startup auth recov
 				}
 				if (id === '@lucide/svelte') return iconProxy;
 				if (id === '#lib/focus.ts') {
-					return { focusTrap: () => ({}), busyAction: () => ({}), focusHandoff: () => ({}) };
+					return {
+						activeFocusedElement: () => null,
+						focusTrap: () => ({}),
+						busyAction: () => ({}),
+						focusHandoff: () => ({})
+					};
 				}
 				if (id === '#lib/motion.ts') {
 					return {
@@ -4488,6 +4500,97 @@ test('baselineError and afterSaveError remain visible after reactive microtasks 
 		sync.statuses.at(-1)?.error,
 		'The server saved these changes, but the confirmed state could not be saved on this device.'
 	);
+});
+
+test('ID-keyed recipe actions and three-way editor merge persist cleanly after sync clones state', async () => {
+	const user = makeUser();
+	const base = createNewUserState();
+	base.recipes = [{ ...structuredClone(seedRecipes[0]), id: 'risotto', saved: true, servings: 2 }];
+	let server = structuredClone(base);
+	let etag = 'v1';
+
+	const sync = harness({
+		user,
+		initial: base,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(server),
+				etag,
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (next, ifMatch) => {
+				if (ifMatch !== etag) {
+					throw Object.assign(new Error('Kitchen changed.'), { status: 412 });
+				}
+				server = requireValidState(structuredClone(next));
+				etag = `${etag}-next`;
+				return { state: structuredClone(server), etag };
+			}
+		})
+	});
+
+	sync.controller.initialize(user, base, 'v1');
+	const staleSelectedReference = sync.state.recipes[0];
+	const editingRecipeBase = cloneRecipe(sync.state.recipes[0]);
+
+	// Peer household member updates servings and steps on the server while detail/editor are open:
+	server.recipes[0].servings = 6;
+	server.recipes[0].steps = [...server.recipes[0].steps, 'Fold in cold butter off the heat.'];
+	etag = 'v2';
+
+	// Background sync runs (e.g. from an unrelated theme/pantry write) and replaces sync.state via setContextState(structuredClone(...)):
+	const backgroundWrite = structuredClone(sync.state);
+	backgroundWrite.pantry.push({
+		id: 'broth',
+		name: 'vegetable broth',
+		quantity: 4,
+		unit: 'cup',
+		category: 'Pantry'
+	});
+	sync.state = backgroundWrite;
+	sync.controller.stage(sync.state);
+	await sync.controller.sync();
+	assert.notEqual(sync.state.recipes[0], staleSelectedReference);
+	assert.equal(sync.state.recipes[0].servings, 6);
+
+	// User rates, toggles save twice, refreshes nutrition, and submits a disjoint description edit:
+	const rated = rateRecipeById(sync.state.recipes, sync.state.preferences, 'risotto', 5);
+	assert.ok(rated);
+	sync.state = { ...sync.state, recipes: rated.recipes, preferences: rated.preferences };
+
+	const unsaved = toggleSavedRecipe(sync.state.recipes, 'risotto');
+	assert.ok(unsaved);
+	const resaved = toggleSavedRecipe(unsaved.recipes, 'risotto');
+	assert.ok(resaved);
+	sync.state = { ...sync.state, recipes: resaved.recipes };
+
+	const refreshed = applyNutritionRefresh(
+		sync.state.recipes,
+		'risotto',
+		cloneRecipe(sync.state.recipes[0]),
+		{ ...sync.state.recipes[0].nutrition, calories: 640 }
+	);
+	assert.ok(refreshed);
+	assert.equal(refreshed.nutritionStale, false);
+	sync.state = { ...sync.state, recipes: refreshed.recipes };
+
+	const draft = { ...cloneRecipe(editingRecipeBase), description: 'Creamy saffron finish' };
+	const edited = applyEditedRecipe(sync.state.recipes, editingRecipeBase, draft);
+	assert.equal(edited.status, 'merged');
+	sync.state = { ...sync.state, recipes: edited.recipes };
+
+	sync.controller.stage(sync.state);
+	await sync.controller.sync();
+
+	assert.equal(sync.statuses.at(-1)?.conflicts.length ?? 0, 0);
+	assert.equal(server.recipes[0].description, 'Creamy saffron finish');
+	assert.equal(server.recipes[0].servings, 6);
+	assert.equal(server.recipes[0].steps.at(-1), 'Fold in cold butter off the heat.');
+	assert.equal(server.recipes[0].rating, 5);
+	assert.equal(server.recipes[0].saved, true);
+	assert.equal(server.recipes[0].nutrition.calories, 640);
 });
 
 test('prepare, failLoad, and clearContext keep ready false until baseline confirmation', () => {

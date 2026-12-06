@@ -399,8 +399,10 @@ function cloneSeedRecipe(recipe: Recipe, overrides?: Partial<Recipe>): Recipe {
 		...recipe,
 		ingredients: recipe.ingredients.map((ingredient) => ({ ...ingredient })),
 		steps: [...recipe.steps],
+		...(recipe.stepSections ? { stepSections: [...recipe.stepSections] } : {}),
 		tags: [...recipe.tags],
 		...(recipe.nutrition ? { nutrition: { ...recipe.nutrition } } : {}),
+		...(recipe.importNotes ? { importNotes: [...recipe.importNotes] } : {}),
 		...overrides
 	};
 }
