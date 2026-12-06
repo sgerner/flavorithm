@@ -2776,6 +2776,192 @@ test('avoiding soy and sesame excludes maple-chili-tofu and sesame-salmon-bowls 
 	assert.deepEqual(tofuReport.matchingIngredientIndices, [0, 4, 8]);
 });
 
+test('preserves parity across span exemptions, compound qualifiers, two-word allergens, and diet scoring', () => {
+	// 1. Span exemptions match both raw and plural/singular token spans without masking real allergens.
+	const spanSafeDish = recipe({
+		id: 'span-exempt-safe',
+		ingredients: [
+			{ name: 'roasted sweet potatoes', quantity: 2, unit: 'cup' },
+			{ name: 'cracked black peppercorns', quantity: 1, unit: 'tsp' },
+			{ name: 'acorn squash', quantity: 1, unit: 'whole' },
+			{ name: 'cocoa butter', quantity: 1, unit: 'tbsp' },
+			{ name: 'butternut squash', quantity: 1, unit: 'cup' },
+			{ name: 'charred eggplants', quantity: 2, unit: 'cup' }
+		]
+	});
+	assert.equal(
+		evaluateRecipeConflicts(spanSafeDish, {
+			diet: 'dairy-free',
+			allergies: 'corn and eggs'
+		}).hasConflict,
+		false
+	);
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({
+				id: 'span-exempt-nightshade-safe',
+				ingredients: [
+					{ name: 'roasted sweet potatoes', quantity: 2, unit: 'cup' },
+					{ name: 'cracked black peppercorns', quantity: 1, unit: 'tsp' }
+				]
+			}),
+			{ diet: 'none', allergies: 'nightshades' }
+		).hasConflict,
+		false
+	);
+	assert.equal(
+		evaluateRecipeConflicts(
+			recipe({
+				id: 'span-exempt-mixed-conflict',
+				ingredients: [
+					{ name: 'roasted sweet potatoes', quantity: 2, unit: 'cup' },
+					{ name: 'diced bell peppers', quantity: 1, unit: 'cup' }
+				]
+			}),
+			{ diet: 'none', allergies: 'nightshades' }
+		).hasConflict,
+		true
+	);
+
+	// 2. Compound qualifiers preserve STANDALONE_QUALIFIER_IGNORE, low-carb, QUALIFIER_DISQUALIFIERS, not/non breaks, and <word>-free precedence.
+	for (const [ingredientName, prefs, expectConflict] of [
+		[
+			'yogurt (certified 100% plant-based and dairy-free)',
+			{ diet: 'vegan', allergies: 'milk' },
+			false
+		],
+		['granola (verified tree nut free)', { diet: 'none', allergies: 'tree nuts' }, false],
+		['bread (low-carb, gluten-free)', { diet: 'low-carb', allergies: 'gluten' }, false],
+		['milk (optional free)', { diet: 'dairy-free', allergies: 'milk' }, true],
+		['milk (vegan free)', { diet: 'vegan', allergies: 'milk' }, true],
+		[
+			'dairy-free vegan free-from-soy organic local cheddar cheese',
+			{ diet: 'dairy-free', allergies: 'dairy' },
+			false
+		],
+		[
+			'dairy-free vegan free-range organic local heritage roast chicken',
+			{ diet: 'vegetarian', allergies: 'poultry' },
+			true
+		],
+		['dairy-free non-vegan cheddar cheese', { diet: 'vegan', allergies: 'dairy' }, true]
+	] as const) {
+		const dish = recipe({
+			id: `qualifier-${ingredientName}`,
+			nutrition: {
+				calories: 220,
+				fat: 8,
+				saturatedFat: 2,
+				sodium: 180,
+				carbs: 12,
+				fiber: 4,
+				sugar: 2,
+				protein: 10
+			},
+			ingredients: [{ name: ingredientName, quantity: 1, unit: 'serving' }]
+		});
+		assert.equal(
+			evaluateRecipeConflicts(dish, prefs).hasConflict,
+			expectConflict,
+			`unexpected compound qualifier result for "${ingredientName}"`
+		);
+	}
+
+	// 3. Two-word allergens, rawJoined before SECONDARY_MODIFIER_WORDS, TRAILING_FORM_WORDS, and KNOWN_CULINARY_TERMS indexing.
+	assert.deepEqual(
+		parseAllergies('sea food, milk protein, almond extract, fresh pine nuts, toasted cumin seeds'),
+		['seafood', 'dairy', 'almond', 'pine nut', 'cumin']
+	);
+	assert.deepEqual(parseAllergies('pine nuts soy sauce fennel seeds cumin seeds'), [
+		'pine nut',
+		'soy sauce',
+		'fennel seed',
+		'cumin'
+	]);
+
+	const neutralWater = recipe({
+		id: 'neutral-water',
+		ingredients: [{ name: 'water', quantity: 1, unit: 'cup' }]
+	});
+	assert.deepEqual(
+		evaluateRecipeConflicts(neutralWater, {
+			diet: 'none',
+			allergies: 'tahini, farro, pomegranate, sodium caseinate'
+		}).unrecognizedAllergens,
+		[]
+	);
+	assert.deepEqual(
+		evaluateRecipeConflicts(neutralWater, {
+			diet: 'none',
+			allergies: 'zxqnonexistentallergen'
+		}).unrecognizedAllergens,
+		['zxqnonexistentallergen']
+	);
+
+	// 4. Diet normalization and folded tag/difficulty scoring parity.
+	assert.equal(normalizeDiet('  Gluten_Free  '), 'gluten-free');
+	assert.equal(normalizeDiet('Pescétarian'), 'pescatarian');
+
+	const ratedVeganMediterranean = recipe({
+		id: 'rated-vegan-med',
+		cuisine: 'Mediterranean',
+		difficulty: 'Moderate',
+		rating: 5,
+		tags: ['Vegan', 'Sheet-Pan'],
+		ingredients: [{ name: 'chickpeas', quantity: 1, unit: 'cup' }]
+	});
+	const matchingCandidate = recipe({
+		id: 'candidate-matching-tag',
+		cuisine: 'Mediterranean',
+		difficulty: 'Medium',
+		tags: ['vegan', 'sheet-pan'],
+		ingredients: [{ name: 'lentils', quantity: 1, unit: 'cup' }]
+	});
+	const plainCandidate = recipe({
+		id: 'candidate-plain',
+		cuisine: 'Mediterranean',
+		difficulty: 'Easy',
+		tags: ['quick'],
+		ingredients: [{ name: 'lentils', quantity: 1, unit: 'cup' }]
+	});
+	const conflictingCandidate = recipe({
+		id: 'candidate-conflicting-tag',
+		cuisine: 'Mediterranean',
+		difficulty: 'Moderate',
+		tags: ['Contains-Dairy', 'sheet-pan'],
+		ingredients: [{ name: 'lentils', quantity: 1, unit: 'cup' }]
+	});
+
+	const scored = rankRecipes(
+		[conflictingCandidate, plainCandidate, matchingCandidate, ratedVeganMediterranean],
+		[],
+		preferences({
+			cuisines: ['Mediterranean'],
+			complexity: 'Moderate',
+			diet: 'Dairy-Free',
+			allergies: ''
+		}),
+		new Date(2026, 9, 22),
+		{ includeConflicts: true }
+	);
+	assert.deepEqual(
+		scored.map((item) => item.id),
+		['rated-vegan-med', 'candidate-matching-tag', 'candidate-plain', 'candidate-conflicting-tag']
+	);
+
+	const pantryRanked = rankPantryRecipes(
+		[conflictingCandidate, matchingCandidate],
+		[pantry('lentils', 1, 'cup')],
+		preferences({ diet: 'dairy-free', allergies: '' }),
+		undefined,
+		new Date(2026, 9, 22)
+	);
+	assert.deepEqual(
+		pantryRanked.map((item) => item.id),
+		['candidate-matching-tag', 'candidate-conflicting-tag']
+	);
+});
+
 test('editing a recipe refreshes scheduled weeks and existing recipe scopes independently while keeping manual and checked rows', () => {
 	const now = new Date('2026-10-22T12:00:00Z');
 	const pasta = recipe({

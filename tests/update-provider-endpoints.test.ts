@@ -44,7 +44,7 @@ function makeMinimumCatalog(count = MIN_COMPATIBLE_ENDPOINTS): Record<string, un
 	return catalog;
 }
 
-test('isDirectExecution skips network on import and runs CLI entrypoint on direct invocation', () => {
+test('import.meta.main skips network on import and runs CLI entrypoint on direct invocation', () => {
 	const scriptUrl = pathToFileURL(scriptPath).href;
 	const importProbe = spawnSync(
 		process.execPath,
