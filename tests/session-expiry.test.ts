@@ -28,6 +28,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import { readPendingJournal } from '../src/lib/offline-sync.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
@@ -36,11 +37,13 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as searchPickerMod from '../src/lib/search-picker.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 process.env.FLAVORITHM_AUTH_MODE = 'local';
@@ -558,8 +561,19 @@ function createPageInstance(
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
+		'#lib/modal-preloader.ts': modalPreloaderMod,
+		'#lib/search-picker.ts': searchPickerMod,
+		'#lib/voice-capture.ts': {
+			...voiceCaptureMod,
+			VoiceCapture: class {
+				hasRetainedAudio = false;
+				cancel() {}
+				discard() {}
+				stop() {}
+			}
+		},
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
 		'#lib/aria-labels.ts': ariaLabelsMod,
@@ -588,14 +602,15 @@ function createPageInstance(
 			resetStatus: instanceStatusStore.reset
 		},
 		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
-		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
-		'#lib/components/ButlerChat.svelte': { default: noopComponent },
-		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
-		'#lib/components/SyncStatus.svelte': { default: noopComponent },
-		'#lib/components/AIConnection.svelte': { default: noopComponent },
-		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
+		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
+			__esModule: true,
 			default: noopComponent,
 			emptyImportSession: importSessionMod.emptyImportSession
 		}
