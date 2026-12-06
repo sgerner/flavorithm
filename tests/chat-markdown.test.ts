@@ -1,45 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { runInNewContext } from 'node:vm';
-import ts from 'typescript';
-import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
-import * as svelte from 'svelte';
+import type * as svelte from 'svelte';
 import * as chatMarkdownMod from '../src/lib/chat-markdown.ts';
 import { inlineText, parseChatMarkdown, safeMarkdownHref } from '../src/lib/chat-markdown.ts';
+import {
+	compileSvelteServer,
+	loadSvelteServerComponent,
+	readRepoFile
+} from './helpers/svelte-vm-registry.ts';
 
-const nodeRequire = createRequire(import.meta.url);
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+const chatMarkdownServerJs = compileSvelteServer(
+	readRepoFile('src/lib/components/ChatMarkdown.svelte'),
+	'src/lib/components/ChatMarkdown.svelte'
+);
 
-const chatMarkdownSource = readFileSync('src/lib/components/ChatMarkdown.svelte', 'utf8');
-const chatMarkdownServerJs = ts.transpileModule(
-	compile(chatMarkdownSource, {
-		filename: 'src/lib/components/ChatMarkdown.svelte',
-		generate: 'server'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
-
-const ChatMarkdownComponent = (() => {
-	const moduleObj = { exports: {} as { default?: unknown } };
-	const modules: Record<string, unknown> = {
-		svelte,
-		'svelte/internal/server': svelteServer,
-		'svelte/internal/disclose-version': {},
+const ChatMarkdownComponent = loadSvelteServerComponent(
+	chatMarkdownServerJs,
+	{
 		'#lib/chat-markdown.ts': chatMarkdownMod
-	};
-	runInNewContext(chatMarkdownServerJs, {
-		exports: moduleObj.exports,
-		module: moduleObj,
-		require(specifier: string) {
-			if (specifier in modules) return modules[specifier];
-			throw new Error(`Unexpected ChatMarkdown SSR import: ${specifier}`);
-		}
-	});
-	return moduleObj.exports.default as svelte.Component<{ content: string }>;
-})();
+	},
+	{},
+	'ChatMarkdown.svelte'
+) as svelte.Component<{ content: string }>;
 
 function stripHtmlComments(html: string): string {
 	let result = html;
