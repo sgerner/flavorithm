@@ -402,10 +402,7 @@ if (args[0] === 'compose') {
 			state.imageHealthMap[localImage] !== undefined
 				? state.imageHealthMap[localImage]
 				: 'healthy';
-		if (
-			state.imageLogsMap &&
-			Object.prototype.hasOwnProperty.call(state.imageLogsMap, localImage)
-		) {
+		if (state.imageLogsMap && Object.prototype.hasOwnProperty.call(state.imageLogsMap, localImage)) {
 			state.containerLogs = state.imageLogsMap[localImage];
 		}
 		state.inspectSequence =
@@ -1919,14 +1916,6 @@ test('bakes updater tools in Dockerfile.updater, configures Dependabot, and hard
 	const deploymentDoc = readFileSync(dockerDeploymentDocPath, 'utf8');
 	assert.match(deploymentDoc, /`\.env\.updater`[^\n]*mode `0600`/);
 	assert.doesNotMatch(deploymentDoc, /`FLAVORITHM_GITHUB_TOKEN`\s+in\s+`\.env`/);
-	assert.match(
-		deploymentDoc,
-		/only after a\s+`running` `flavorithm` container passes its `healthy` check \(stopping polling\s+immediately on `unhealthy`, `exited`, or `dead` terminal states\)/
-	);
-	assert.match(
-		deploymentDoc,
-		/captures up to 60 redacted container log lines from `flavorithm` to `stderr`,\s+recreates `flavorithm`/
-	);
 
 	const composeCliProbe = spawnSync('docker', ['compose', 'version'], { encoding: 'utf8' });
 	if (composeCliProbe.status === 0) {
@@ -2083,6 +2072,14 @@ test('bakes updater tools in Dockerfile.updater, configures Dependabot, and hard
 			rmSync(stackDir, { recursive: true, force: true });
 		}
 	}
+	assert.match(
+		deploymentDoc,
+		/only after a\s+`running` `flavorithm` container passes its `healthy` check \(stopping polling\s+immediately on `unhealthy`, `exited`, or `dead` terminal states\)/
+	);
+	assert.match(
+		deploymentDoc,
+		/captures up to 60 redacted container log lines from `flavorithm` to `stderr`,\s+recreates `flavorithm`/
+	);
 });
 
 test('rejects stopped dead|healthy and exited|healthy containers and stops polling immediately on terminal states while continuing non-terminal states', async () => {
