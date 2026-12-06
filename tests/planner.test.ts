@@ -6423,7 +6423,8 @@ test('mounted RecipeDetail and RecipeEditor enforce serving validation on Share/
 	}).body;
 	assert.match(validDetailHtml, />\s*Share<\/button>/);
 	assert.match(validDetailHtml, />\s*Duplicate<\/button>/);
-	assert.doesNotMatch(validDetailHtml, />\s*Edit<\/button>/);
+	assert.match(validDetailHtml, />\s*Edit<\/button>/);
+	assert.match(validDetailHtml, />\s*Delete<\/button>/);
 
 	const invalidDetailHtml = render(DetailServer, {
 		props: {
@@ -8342,22 +8343,30 @@ test('usablePantryIndex and visiblePantry refresh across local midnight rollover
 
 test('browse helpers consolidate bookmark recency, detail badge toggles, cross-view handoffs, contextual facets, generate resets, and polite announcements', async () => {
 	let activeChipEl: HTMLElement | null = null;
+	let activeBarEl: HTMLElement | null = null;
+	let recipeToolbarEl: HTMLElement | null = null;
 	let searchInputEl: HTMLElement | null = null;
 	let focusedTarget: string | null = null;
+	const scrolledTargets: Array<{ id: string; options: unknown }> = [];
 
-	const makeFocusable = (name: string): HTMLElement =>
+	const makeFocusable = (name: string, facetChip?: string): HTMLElement =>
 		({
 			id: name,
+			dataset: facetChip ? { facetChip } : {},
 			isConnected: true,
 			disabled: false,
 			hasAttribute: () => false,
 			closest: () => null,
+			scrollIntoView: (options?: unknown) => {
+				scrolledTargets.push({ id: name, options });
+			},
 			focus: () => {
 				focusedTarget = name;
 			}
 		}) as unknown as HTMLElement;
 
 	searchInputEl = makeFocusable('search-input');
+	recipeToolbarEl = makeFocusable('recipe-toolbar');
 
 	const generatedRecipe = {
 		...makeRecipe('gen-new', 'Generated Herb Pasta'),
@@ -8368,6 +8377,8 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 
 	const harness = createReactivePlanner({
 		querySelector: (selector: string) => {
+			if (selector === '.active-recipe-filters') return activeBarEl;
+			if (selector === '.recipe-toolbar') return recipeToolbarEl;
 			if (selector === '.active-filter-chip') return activeChipEl;
 			if (selector === '.search-box input') return searchInputEl;
 			return null;
@@ -8477,6 +8488,106 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 		assert.equal(api.selectedCuisine, '');
 		assert.equal(api.statusAnnouncement, '1 recipe shown.');
 
+		// Contextual facet scoping across From my pantry, query, active cuisine, and Saved Hide conflicts
+		const rAsianVegan = {
+			...makeRecipe('r-asian-vegan', 'Sesame Ginger Noodles'),
+			cuisine: 'Asian-inspired',
+			tags: ['vegetarian', 'vegan', 'quick'],
+			time: 18,
+			ingredients: [{ name: 'chickpeas', quantity: 1, unit: 'cup' }],
+			saved: true
+		};
+		rOld.ingredients = [{ name: 'chickpeas', quantity: 1, unit: 'cup' }];
+		rMid.ingredients = [{ name: 'lentils', quantity: 2, unit: 'cup' }];
+		const savedMid = api.kitchen.recipes[0]!;
+		api.kitchen.pantry = [
+			{ id: 'p-chickpeas', name: 'chickpeas', quantity: 4, unit: 'cup', category: 'Pantry' }
+		];
+		api.kitchen.recipes = [
+			{ ...savedMid, ingredients: [{ name: 'lentils', quantity: 2, unit: 'cup' }] },
+			rOld,
+			rAsianVegan,
+			rConflict
+		];
+		api.filter = 'From my pantry';
+		api.query = '';
+		api.selectedTags = ['vegetarian'];
+		api.selectedCuisine = 'Asian-inspired';
+		svelteClient.flush();
+
+		// Alternate cuisine 'Mediterranean' still matches stocked pantry + 'vegetarian' tag so users can switch cuisines
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'cuisine:asian-inspired')?.detail,
+			'Cuisine · 1 recipe'
+		);
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'cuisine:mediterranean')?.detail,
+			'Cuisine · 1 recipe'
+		);
+		// Tag counts narrow conjunctively to Asian-inspired + vegetarian ('vegan' has 1, 'stew' has 0 and is omitted)
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'tag:vegan')?.detail,
+			'Tag · 1 recipe'
+		);
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'tag:stew'),
+			undefined
+		);
+
+		// Search query scopes facet counts too
+		api.selectedCuisine = '';
+		api.selectedTags = [];
+		api.query = 'Ginger';
+		svelteClient.flush();
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'cuisine:asian-inspired')?.detail,
+			'Cuisine · 1 recipe'
+		);
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'cuisine:mediterranean'),
+			undefined
+		);
+		api.query = '';
+		api.filter = 'Quick & easy';
+		api.selectedTags = ['vegetarian'];
+		svelteClient.flush();
+
+		// Saved view supports Hide conflicts parity and announces updated counts
+		api.kitchen.recipes = [savedMid, rOld, { ...rConflict, saved: true }];
+		api.page = 'saved';
+		api.filter = 'For you';
+		api.selectedTags = [];
+		api.selectedCuisine = '';
+		api.hideConflictingRecipes = false;
+		svelteClient.flush();
+		assert.deepEqual(
+			api.recipes.map((r) => r.id),
+			['r-mid', 'r-old', 'r-conflict']
+		);
+		assert.equal(api.activeRecipeFilters, false);
+
+		api.hideConflictingRecipes = true;
+		api.announceRecipeFilter(false);
+		svelteClient.flush();
+		assert.deepEqual(
+			api.recipes.map((r) => r.id),
+			['r-mid', 'r-old']
+		);
+		assert.equal(api.activeRecipeFilters, true);
+		assert.equal(api.statusAnnouncement, '2 saved recipes shown.');
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'tag:seafood'),
+			undefined
+		);
+
+		// Restore Discover setup for RecipeDetail badge toggle, scroll, and chip focus tests
+		api.kitchen.recipes = [savedMid, rOld, { ...rConflict, saved: false }];
+		api.page = 'discover';
+		api.filter = 'Quick & easy';
+		api.hideConflictingRecipes = true;
+		api.selectedTags = ['vegetarian'];
+		svelteClient.flush();
+
 		// 3. RecipeDetail badge clicks toggle active filters off and restore focus via fallbackFocus when opener unmounts
 		api.selectedCuisine = 'Mediterranean';
 		api.selectedId = 'r-old';
@@ -8486,12 +8597,53 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 		assert.equal(api.selectedId, null);
 		assert.equal(api.selectedCuisine, '');
 
+		scrolledTargets.length = 0;
+		activeBarEl = null;
 		api.selectedId = 'r-old';
 		svelteClient.flush();
 		api.applyTagBadge('vegetarian', true);
 		svelteClient.flush();
+		await new Promise((resolve) => setImmediate(resolve));
 		assert.equal(api.selectedId, null);
 		assert.deepEqual([...api.selectedTags], []);
+		assert.equal(scrolledTargets.at(-1)?.id, 'recipe-toolbar');
+
+		// Activating a badge from a lower card on Saved preserves 'saved', scrolls .active-recipe-filters into view, and targets the new chip
+		const medChip = makeFocusable('chip-mediterranean', 'cuisine:mediterranean');
+		const quickChip = makeFocusable('chip-quick', 'tag:quick');
+		activeBarEl = {
+			...makeFocusable('active-recipe-filters'),
+			querySelectorAll: () => [medChip, quickChip]
+		} as unknown as HTMLElement;
+		activeChipEl = medChip;
+		scrolledTargets.length = 0;
+
+		api.page = 'saved';
+		api.filter = 'For you';
+		api.hideConflictingRecipes = false;
+		api.selectedCuisine = 'Mediterranean';
+		api.selectedTags = [];
+		api.openRecipeDetail('r-old');
+		svelteClient.flush();
+		api.applyTagBadge('quick', true);
+		svelteClient.flush();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(api.page, 'saved');
+		assert.equal(api.selectedId, null);
+		assert.deepEqual([...api.selectedTags], ['quick']);
+		assert.equal(scrolledTargets.at(-1)?.id, 'active-recipe-filters');
+		assert.deepEqual(JSON.parse(JSON.stringify(scrolledTargets.at(-1)?.options)), {
+			behavior: 'instant',
+			block: 'nearest'
+		});
+		assert.equal(api.resolveRecipeDetailFallbackFocus(), quickChip);
+		activeBarEl = null;
+		api.page = 'discover';
+		api.filter = 'Quick & easy';
+		api.hideConflictingRecipes = true;
+		api.selectedCuisine = '';
+		api.selectedTags = [];
+		svelteClient.flush();
 
 		// Fallback focus prioritizes .active-filter-chip when chips remain, otherwise .search-box input
 		activeChipEl = makeFocusable('active-chip');
@@ -8554,8 +8706,14 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 			}
 		}
 
-		// 4. Cross-view badge handoff from Meal planner clears stale query, filter, hideConflictingRecipes, and priorityPantryIds
+		// 4. Cross-view badge handoff from Meal planner records horizontal scroll, clears stale query, filter, hideConflictingRecipes, and priorityPantryIds
+		const plannerDates = api.week.map((day) => api.dateKey(day));
+		const plannerGrid = createMockMobileCalendarGrid(plannerDates, 0);
+		api.setCalendarGridForTest(plannerGrid);
 		api.page = 'planner';
+		svelteClient.flush();
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		plannerGrid.scrollLeft = 1392;
 		api.query = 'stale-search-term';
 		api.filter = 'High protein';
 		api.hideConflictingRecipes = true;
@@ -8565,6 +8723,7 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 
 		api.applyTagBadge('stew', true);
 		svelteClient.flush();
+		assert.equal(api.getPlannerScrollMapForTest().get(0), 1392);
 		assert.equal(api.page, 'discover');
 		assert.equal(api.query, '');
 		assert.equal(api.filter, 'For you');
@@ -8575,6 +8734,41 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 			api.recipes.map((r) => r.id),
 			['r-mid']
 		);
+
+		// 4b. Recipe collection (page === 'saved') demotes Vegan conflicts in Title (A-Z) and filters + announces on Hide conflicts
+		api.resetRecipeFilters();
+		const starterChicken = {
+			...structuredClone(dataMod.seedRecipes.find((r) => r.id === 'lemon-herb-chicken')!),
+			saved: true
+		};
+		const starterTofu = {
+			...structuredClone(dataMod.seedRecipes.find((r) => r.id === 'maple-chili-tofu')!),
+			saved: true
+		};
+		api.kitchen.preferences.diet = 'vegan';
+		api.kitchen.preferences.allergies = '';
+		api.kitchen.recipes = [starterChicken, starterTofu];
+		api.page = 'saved';
+		api.setViewSort('saved', 'title');
+		svelteClient.flush();
+		assert.deepEqual(
+			api.recipes.map((r) => r.title),
+			['Maple-chili tofu & crunchy broccoli', 'Lemon-herb chicken & crispy potatoes']
+		);
+		api.hideConflictingRecipes = true;
+		api.announceRecipeFilter(false);
+		svelteClient.flush();
+		assert.equal(api.activeRecipeFilters, true);
+		assert.deepEqual(
+			api.recipes.map((r) => r.title),
+			['Maple-chili tofu & crunchy broccoli']
+		);
+		assert.equal(api.statusAnnouncement, '1 saved recipe shown.');
+		api.hideConflictingRecipes = false;
+		api.kitchen.preferences.diet = 'none';
+		api.kitchen.preferences.allergies = 'shellfish';
+		api.kitchen.recipes = [{ ...rMid, saved: true }, rOld, { ...rConflict, saved: false }];
+		svelteClient.flush();
 
 		// 5. Generate stages a review batch and clears stale browse filters without saving it early.
 		api.user = {
@@ -9435,5 +9629,197 @@ test('VoiceCapture attaches tab identity headers on POST /api/voice and triggers
 		assert.match(errors[0] ?? '', /changed in another tab/i);
 	} finally {
 		globalThis.fetch = originalFetch;
+	}
+});
+
+test('unsaved recipes support edit promotion, askDeleteRecipe dialog copy, 250-recipe slot recovery, and starter deletion persistence', async () => {
+	// 1. SSR deleteRecipe dialog copy distinguishes unsaved kitchen removal from saved collection removal
+	const unsavedTarget = {
+		...makeRecipe('r-unsaved-del', 'Charred Broccoli Noodle Bowl'),
+		saved: false,
+		provenance: 'ai-generated' as const
+	};
+	const savedTarget = {
+		...makeRecipe('r-saved-del', 'Heirloom Tomato Galette'),
+		saved: true
+	};
+	const { html: unsavedDeleteHtml } = renderPlannerHtml((api) => {
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [unsavedTarget, savedTarget],
+			meals: [
+				{
+					id: 'm-unsaved-del',
+					date: '2026-11-24',
+					slot: 'Dinner',
+					recipeId: unsavedTarget.id,
+					servings: 2
+				}
+			]
+		};
+		api.askDeleteRecipe(unsavedTarget);
+	});
+	assert.match(unsavedDeleteHtml, /<h2>Delete recipe\?<\/h2>/);
+	assert.match(
+		unsavedDeleteHtml,
+		/Charred Broccoli Noodle Bowl will be removed from your kitchen\. This also removes 1 planned or cooked meal entries and your personal rating\./
+	);
+
+	const { html: savedDeleteHtml } = renderPlannerHtml((api) => {
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [unsavedTarget, savedTarget]
+		};
+		api.askDeleteRecipe(savedTarget);
+	});
+	assert.match(savedDeleteHtml, /<h2>Delete saved recipe\?<\/h2>/);
+	assert.match(savedDeleteHtml, /Heirloom Tomato Galette will be removed from your collection\./);
+
+	// 2. Reactive edit/delete at MAX_RECIPES = 250 and starter deletion persistence
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const initialStarterState = dataMod.createInitialState();
+		const starterUnsaved = initialStarterState.recipes.find((r) => !r.saved)!;
+		assert.ok(starterUnsaved);
+
+		// Build a 250-recipe kitchen containing starter recipes + unsaved AI entries up to MAX_RECIPES
+		const fillerCount = MAX_RECIPES - initialStarterState.recipes.length - 1;
+		const fillers = Array.from({ length: fillerCount }, (_, idx) => ({
+			...makeRecipe(`filler-${idx}`, `Filler Recipe ${idx}`),
+			saved: idx % 2 === 0
+		}));
+		const aiUnsaved: Recipe = {
+			...makeRecipe('ai-cap-250', 'Crispy Miso Eggplant'),
+			saved: false,
+			provenance: 'ai-generated',
+			rating: 4
+		};
+		api.kitchen = {
+			...initialStarterState,
+			recipes: [...initialStarterState.recipes, ...fillers, aiUnsaved],
+			meals: [
+				{
+					id: 'm-ai-cap',
+					date: '2026-11-25',
+					slot: 'Dinner',
+					recipeId: aiUnsaved.id,
+					servings: 2
+				}
+			],
+			shopping: [
+				{
+					id: 'shop-ai-unchecked',
+					name: 'eggplant',
+					quantity: 2,
+					unit: 'each',
+					checked: false,
+					sourceKey: `recipe:${aiUnsaved.id}`
+				}
+			],
+			preferences: {
+				...initialStarterState.preferences,
+				ratings: { [aiUnsaved.id]: 4 }
+			}
+		};
+		assert.equal(api.kitchen.recipes.length, MAX_RECIPES);
+		assert.throws(
+			() =>
+				recipeCollectionMod.insertRecipes(api.kitchen.recipes, [
+					makeRecipe('overflow-251', 'Overflow Dish')
+				]),
+			/250 recipes/
+		);
+
+		// Canceling editSavedRecipe on an unsaved starter recipe leaves it unsaved; saving promotes in place at 250
+		api.openRecipeDetail(starterUnsaved.id);
+		api.editSavedRecipe(starterUnsaved);
+		assert.equal(api.editingRecipe?.id, starterUnsaved.id);
+		api.closeRecipeEditor();
+		assert.equal(api.kitchen.recipes.find((r) => r.id === starterUnsaved.id)?.saved, false);
+
+		api.editSavedRecipe(starterUnsaved);
+		const promoteResult = api.saveEditedRecipe({
+			...starterUnsaved,
+			title: `${starterUnsaved.title} (Tweaked)`
+		});
+		assert.equal(promoteResult.status, 'saved');
+		assert.equal(api.kitchen.recipes.length, MAX_RECIPES);
+		assert.equal(api.kitchen.recipes.find((r) => r.id === starterUnsaved.id)?.saved, true);
+
+		// Pin Basil context to aiUnsaved, open deleteRecipe modal, verify unsaved reconciliation keeps modal open
+		await api.askBasilFromRecipe(aiUnsaved, 2);
+		assert.equal(api.pinnedButlerRecipeId, aiUnsaved.id);
+		api.openRecipeDetail(aiUnsaved.id);
+		api.askDeleteRecipe(aiUnsaved);
+		assert.equal(api.modal, 'deleteRecipe');
+		assert.equal(api.recipeToDelete?.id, aiUnsaved.id);
+
+		api.replaceKitchen({ ...api.kitchen, recipes: [...api.kitchen.recipes] });
+		svelteClient.flush();
+		assert.equal(api.modal, 'deleteRecipe');
+		assert.equal(api.recipeToDelete?.id, aiUnsaved.id);
+
+		// Confirming deletion clears meals, ratings, recipe: shopping scope, pinned Basil context, and frees slot #250
+		api.confirmDeleteRecipe();
+		assert.equal(api.modal, '');
+		assert.equal(api.selectedId, null);
+		assert.equal(api.recipeToDelete, null);
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+		assert.equal(api.kitchen.recipes.length, MAX_RECIPES - 1);
+		assert.equal(
+			api.kitchen.recipes.some((r) => r.id === aiUnsaved.id),
+			false
+		);
+		assert.equal(
+			api.kitchen.meals.some((m) => m.recipeId === aiUnsaved.id),
+			false
+		);
+		assert.equal(
+			api.kitchen.shopping.some((s) => s.sourceKey === `recipe:${aiUnsaved.id}`),
+			false
+		);
+		assert.equal(api.kitchen.preferences.ratings?.[aiUnsaved.id], undefined);
+
+		const refilled = recipeCollectionMod.insertRecipes(api.kitchen.recipes, [
+			{
+				...makeRecipe('recovered-slot', 'Fresh Ginger Congee'),
+				saved: false,
+				provenance: 'ai-generated'
+			}
+		]);
+		assert.equal(refilled.length, MAX_RECIPES);
+		assert.equal(refilled[0]?.id, 'recovered-slot');
+
+		// Deleting another unsaved starter recipe persists across sanitizeKitchenState and backfillSampleData
+		const secondStarterUnsaved = api.kitchen.recipes.find(
+			(r) => !r.saved && initialStarterState.recipes.some((seed) => seed.id === r.id)
+		)!;
+		assert.ok(secondStarterUnsaved);
+		api.askDeleteRecipe(secondStarterUnsaved);
+		api.confirmDeleteRecipe();
+		assert.equal(
+			api.kitchen.recipes.some((r) => r.id === secondStarterUnsaved.id),
+			false
+		);
+
+		const sanitizedReload = guestMod.sanitizeKitchenState(JSON.parse(JSON.stringify(api.kitchen)));
+		assert.equal(
+			sanitizedReload.recipes.some((r) => r.id === secondStarterUnsaved.id),
+			false
+		);
+		const legacyUntagged = {
+			...sanitizedReload,
+			pantry: sanitizedReload.pantry.map(({ sample: _sample, ...rest }) => rest),
+			meals: sanitizedReload.meals.map(({ sample: _sample, ...rest }) => rest),
+			recipes: sanitizedReload.recipes.map(({ sampleSaved: _sampleSaved, ...rest }) => rest)
+		};
+		const backfilled = workflowsMod.backfillSampleData(legacyUntagged);
+		assert.equal(
+			backfilled.recipes.some((r) => r.id === secondStarterUnsaved.id),
+			false
+		);
+	} finally {
+		harness.dispose();
 	}
 });
