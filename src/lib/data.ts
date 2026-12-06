@@ -421,14 +421,15 @@ export const defaultPreferences: Preferences = {
 	model: 'gpt-4o-mini'
 };
 
-function cloneSeedRecipe(recipe: Recipe): Recipe {
+function cloneSeedRecipe(recipe: Recipe, overrides?: Partial<Recipe>): Recipe {
 	return {
 		...recipe,
-		tags: [...recipe.tags],
-		ingredients: recipe.ingredients.map((item) => ({ ...item })),
+		ingredients: recipe.ingredients.map((ingredient) => ({ ...ingredient })),
 		steps: [...recipe.steps],
-		nutrition: { ...recipe.nutrition },
-		...(recipe.importNotes ? { importNotes: [...recipe.importNotes] } : {})
+		tags: [...recipe.tags],
+		...(recipe.nutrition ? { nutrition: { ...recipe.nutrition } } : {}),
+		...(recipe.importNotes ? { importNotes: [...recipe.importNotes] } : {}),
+		...overrides
 	};
 }
 
@@ -445,7 +446,18 @@ function cloneDefaultPreferences(): Preferences {
 export function createNewUserState(): AppState {
 	return {
 		pantry: [],
-		recipes: seedRecipes.map((recipe) => ({ ...cloneSeedRecipe(recipe), saved: false })),
+		recipes: seedRecipes.map((recipe) => cloneSeedRecipe(recipe, { saved: false })),
+		meals: [],
+		shopping: [],
+		preferences: cloneDefaultPreferences()
+	};
+}
+
+/** An unhydrated signed-in session starts empty without starter recipes until a baseline is confirmed. */
+export function createUnhydratedState(): AppState {
+	return {
+		pantry: [],
+		recipes: [],
 		meals: [],
 		shopping: [],
 		preferences: cloneDefaultPreferences()
@@ -464,10 +476,9 @@ function dateAtWeekday(day: number): string {
 }
 
 export function createInitialState(): AppState {
-	const recipes = seedRecipes.map((recipe) => {
-		const copy = cloneSeedRecipe(recipe);
-		return copy.saved ? { ...copy, sampleSaved: true } : copy;
-	});
+	const recipes = seedRecipes.map((recipe) =>
+		recipe.saved ? cloneSeedRecipe(recipe, { sampleSaved: true }) : cloneSeedRecipe(recipe)
+	);
 	const meals: Meal[] = [
 		{
 			id: 'meal-week-tue',

@@ -454,8 +454,10 @@ try {
 
 		const debugHttpOrigin = new URL(browserWsUrl).origin.replace(/^ws:/, 'http:');
 		const targetsRes = await fetch(`${debugHttpOrigin}/json/list`);
+		const rawTargets = await targetsRes.json();
+		assert.ok(Array.isArray(rawTargets));
 		/** @type {Array<{ type: string, webSocketDebuggerUrl?: string }>} */
-		const targets = await targetsRes.json();
+		const targets = rawTargets;
 		const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
 		assert.ok(pageTarget?.webSocketDebuggerUrl, 'Expected an inspectable page target from Chrome');
 

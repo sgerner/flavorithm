@@ -11,6 +11,7 @@ import {
 	evaluateRecipeConflicts,
 	formatSavedPreferencesSummary,
 	hasActiveDietaryRestrictions,
+	normalizeDiet,
 	rankPantryRecipes,
 	rankRecipes
 } from '../src/lib/discovery.ts';
@@ -40,6 +41,7 @@ import {
 	transferPurchasedItemsToPantry,
 	upsertMeal
 } from '../src/lib/kitchen-workflows.ts';
+import { recipeHandsOnTime } from '../src/lib/recipe-draft.ts';
 import type { Ingredient, Meal, Recipe } from '../src/lib/types.ts';
 
 function recipe(overrides: Partial<Recipe> = {}): Recipe {
@@ -1725,6 +1727,358 @@ test('pescatarian diet with Japanese + Italian cuisines and chicken allergy rank
 	assert.equal(
 		chickenReport.summary,
 		'Conflicts with Pescatarian (poultry) · Contains avoided chicken'
+	);
+});
+
+test('indexed rated signals preserve exact ranking order, tie-breakers, fractional ratings, and rating overrides', () => {
+	const initial = createInitialState();
+	const now = new Date('2026-12-05T12:00:00.000Z');
+	const foldTagRef = (value: string) =>
+		value
+			.normalize('NFD')
+			.replace(/[\u0300-\u036f]/g, '')
+			.toLowerCase()
+			.replace(/[\u2018\u2019\u02bc\u2032]/g, "'")
+			.replace(/\bza'atar\b/g, 'zaatar')
+			.replace(/\b([a-z]+)'s\b/g, '$1')
+			.replace(/\b([a-z]+)'(m|re|ve|ll|d|t)\b/g, '$1$2')
+			.trim()
+			.replace(/\s+/g, ' ');
+	const diffKeyRef = (value: string) => {
+		const cleaned = foldTagRef(value);
+		if (/easy|simple|beginner|low/.test(cleaned)) return 'easy';
+		if (/medium|moderate|intermediate/.test(cleaned)) return 'medium';
+		if (/hard|challenging|advanced|high|adventurous|ambitious|complex/.test(cleaned)) return 'hard';
+		return cleaned;
+	};
+	const ratingRef = (item: Recipe, prefs: typeof initial.preferences) => {
+		const value = prefs.ratings?.[item.id] ?? item.rating;
+		return typeof value === 'number' && Number.isFinite(value) && value >= 1 && value <= 5
+			? value
+			: undefined;
+	};
+	const referenceRank = (
+		items: Recipe[],
+		stock: Ingredient[],
+		prefs: typeof initial.preferences,
+		target?: Ingredient[],
+		pantryOnly = false,
+		includeConflicts = true
+	) => {
+		const rated = items.flatMap((item) => {
+			const r = ratingRef(item, prefs);
+			return r === undefined ? [] : [{ recipe: item, signal: (r - 3) / 2 }];
+		});
+		const avg = (pred: (other: Recipe) => boolean) => {
+			const rel = rated.filter(({ recipe: other }) => pred(other));
+			return rel.length ? rel.reduce((sum, entry) => sum + entry.signal, 0) / rel.length : 0;
+		};
+		const timeSig = (candidate: Recipe) => {
+			if (!rated.length) return 0;
+			const candidateTime = recipeHandsOnTime(candidate);
+			let weighted = 0;
+			for (const entry of rated) {
+				const distance = Math.abs(candidateTime - recipeHandsOnTime(entry.recipe));
+				weighted += entry.signal * (1 / (1 + distance / 20));
+			}
+			return weighted / rated.length;
+		};
+		const satisfiesDietRef = (tags: readonly string[], diet: string) => {
+			const set = new Set(tags.map((t) => normalizeDiet(t)));
+			if (set.has(diet)) return true;
+			if (diet === 'vegetarian' && set.has('vegan')) return true;
+			if (diet === 'pescatarian' && (set.has('vegan') || set.has('vegetarian'))) return true;
+			if (diet === 'dairy-free' && set.has('vegan')) return true;
+			return false;
+		};
+		const matchStock = target ?? stock;
+		return items
+			.flatMap((item, index) => {
+				const targetMatch = matchRecipePantry(item, matchStock, now);
+				if (pantryOnly && targetMatch.available <= 0) return [];
+				const report = evaluateRecipeConflicts(item, prefs);
+				if (!pantryOnly && !includeConflicts && report.hasConflict) return [];
+				let score = 0;
+				const r = ratingRef(item, prefs);
+				if (r !== undefined) score += (r - 3) * 5;
+				score += avg((other) => cuisineMatchWeight(other.cuisine, item.cuisine) >= 0.85) * 4.5;
+				const candidateTags = new Set(item.tags.map(foldTagRef));
+				score += avg((other) => other.tags.some((t) => candidateTags.has(foldTagRef(t)))) * 3;
+				score += avg((other) => diffKeyRef(other.difficulty) === diffKeyRef(item.difficulty)) * 2;
+				score += timeSig(item) * 2.5;
+				let bestCuisine = 0;
+				for (const c of prefs.cuisines ?? []) {
+					const w = cuisineMatchWeight(c, item.cuisine);
+					if (w > bestCuisine) bestCuisine = w;
+				}
+				score += bestCuisine * 5;
+				if (Number.isFinite(prefs.maxTime) && prefs.maxTime > 0) {
+					const activeTime = recipeHandsOnTime(item);
+					if (activeTime <= prefs.maxTime) score += 2;
+					else
+						score -= Math.min(6, ((activeTime - prefs.maxTime) / Math.max(15, prefs.maxTime)) * 6);
+				}
+				const prefDiff = diffKeyRef(prefs.complexity);
+				if (prefDiff && !['any', 'flexible', 'no preference'].includes(prefDiff)) {
+					if (prefDiff === diffKeyRef(item.difficulty)) score += 2.5;
+				}
+				const diet = normalizeDiet(prefs.diet);
+				if (diet !== 'none') {
+					const hasDietConflict =
+						report.dietCategories.length > 0 ||
+						(diet === 'gluten-free' && report.labelCheckItems.length > 0);
+					if (!hasDietConflict) {
+						score += satisfiesDietRef(item.tags, diet) ? 6 : item.ingredients.length > 0 ? 5 : 2.5;
+					} else {
+						score -= 35;
+					}
+				}
+				if (report.allergenMatches.length > 0) {
+					score -= 45 + (report.allergenMatches.length - 1) * 10;
+				} else if (report.labelCheckItems.length > 0 || report.unrecognizedAllergens.length > 0) {
+					score -= 20;
+				}
+				const pantryMatch = matchRecipePantry(item, stock, now);
+				score += pantryMatch.available * 9 + pantryMatch.expiring * 4;
+				if (pantryOnly) score += targetMatch.available * 18 + targetMatch.expiring * 8;
+				return [{ recipe: item, index, score, hasConflict: report.hasConflict }];
+			})
+			.sort(
+				(a, b) =>
+					Number(a.hasConflict) - Number(b.hasConflict) || b.score - a.score || a.index - b.index
+			)
+			.map(({ recipe: item }) => item.id);
+	};
+
+	const cuisines = [
+		'Mediterranean',
+		'Greek-inspired',
+		'Indian',
+		'South Asian-inspired',
+		'East Asian',
+		'Japanese-style',
+		'Southeast Asian',
+		'Thai',
+		'Asian-inspired',
+		''
+	];
+	const difficulties = ['Easy', 'Simple', 'Moderate', 'Intermediate', 'Adventurous', 'Expert'];
+	const fractionalRatings = [1.15, 2.35, 3.3, 4.7, 4.85, 3, 1, 5, 0, 5.5, Number.NaN];
+
+	// 40 recipes (> 32 rated entries, crossing 32-bit bitmask word boundaries including bit 31)
+	const corpus: Recipe[] = Array.from({ length: 40 }, (_, i) =>
+		recipe({
+			id: `parity-${i}`,
+			title: `Parity Dish ${i}`,
+			cuisine: cuisines[i % cuisines.length],
+			difficulty: difficulties[i % difficulties.length],
+			time: i % 9 === 0 ? 240 : 15 + ((i * 7) % 75),
+			prepTime: i % 9 === 0 ? 15 : undefined,
+			cookTime: i % 9 === 0 ? 225 : undefined,
+			rating: fractionalRatings[i % fractionalRatings.length],
+			tags: [
+				`Za’atar`,
+				i % 2 === 0 ? 'zaatar' : 'Café',
+				i % 3 === 0 ? 'cafe' : "Chef's",
+				...(i % 4 === 0 ? ['Vegan'] : i % 4 === 1 ? ['Vegetarian'] : []),
+				`tag-${i % 6}`,
+				`tag-${(i + 2) % 6}`,
+				...(i % 5 === 0 ? ['', '   '] : [])
+			],
+			ingredients:
+				i % 7 === 0
+					? [{ name: 'chicken thighs', quantity: 1, unit: 'lb' }]
+					: i % 2 === 0
+						? [{ name: 'chickpeas', quantity: 1, unit: 'cup' }]
+						: [{ name: 'olive oil', quantity: 2, unit: 'tbsp' }]
+		})
+	);
+	// Append exact tie-breaker pair with duplicate vs canonical tags to verify denominator & input-index stability
+	corpus.push(
+		recipe({
+			id: 'tie-first',
+			cuisine: 'Greek',
+			difficulty: 'Moderate',
+			time: 30,
+			tags: ['Za’atar', 'zaatar', "Za'atar", 'tag-1'],
+			ingredients: [{ name: 'chickpeas', quantity: 1, unit: 'cup' }]
+		}),
+		recipe({
+			id: 'tie-second',
+			cuisine: 'Greek-inspired',
+			difficulty: 'Intermediate',
+			time: 30,
+			tags: ['zaatar', 'TAG-1'],
+			ingredients: [{ name: 'chickpeas', quantity: 1, unit: 'cup' }]
+		})
+	);
+
+	const overrides: Record<string, number> = {
+		'parity-0': 4.95, // overrides 1.15
+		'parity-1': 0, // invalid (< 1) clears recipe.rating 2.35 -> unrated
+		'parity-8': 3.65, // overrides invalid 0 -> rated
+		'parity-9': 6, // invalid (> 5) stays unrated
+		'parity-31': 4.45, // exercises bit 31 boundary
+		'parity-32': 1.85 // exercises word 1 bit 0 boundary
+	};
+	const prefs = {
+		...initial.preferences,
+		diet: 'none',
+		allergies: '',
+		cuisines: ['Mediterranean', 'Japanese', 'Indian'],
+		complexity: 'Moderate',
+		maxTime: 40,
+		ratings: overrides
+	};
+	const stock = [pantry('chickpeas', 2, 'cups', '2026-12-06'), pantry('olive oil', 0.5, 'cup')];
+
+	const actualRanked = rankRecipes(corpus, stock, prefs, now, { includeConflicts: true }).map(
+		(item) => item.id
+	);
+	const expectedRanked = referenceRank(corpus, stock, prefs);
+	assert.deepEqual(actualRanked, expectedRanked);
+	assert.ok(
+		actualRanked.indexOf('tie-first') < actualRanked.indexOf('tie-second'),
+		'exact score ties must preserve input order even when one recipe has duplicate/accented tags'
+	);
+
+	const actualPantryRanked = rankPantryRecipes(
+		corpus,
+		stock,
+		prefs,
+		[pantry('chickpeas', 1, 'cup', '2026-12-06')],
+		now
+	).map((item) => item.id);
+	const expectedPantryRanked = referenceRank(
+		corpus,
+		stock,
+		prefs,
+		[pantry('chickpeas', 1, 'cup', '2026-12-06')],
+		true
+	);
+	assert.deepEqual(actualPantryRanked, expectedPantryRanked);
+
+	// Empty ratings and zero pantry matches preserve exact behavior
+	const unratedPrefs = {
+		...prefs,
+		ratings: Object.fromEntries(corpus.map((item) => [item.id, 0]))
+	};
+	assert.deepEqual(
+		rankRecipes(corpus, stock, unratedPrefs, now, { includeConflicts: true }).map(
+			(item) => item.id
+		),
+		referenceRank(corpus, stock, unratedPrefs)
+	);
+	assert.deepEqual(
+		rankPantryRecipes(corpus, stock, prefs, [pantry('saffron threads', 1, 'tsp')], now),
+		[]
+	);
+
+	// Diet tags, allergens, and conflict-excluding passes match reference bit-for-bit
+	const dietPrefs = {
+		...prefs,
+		diet: 'pescatarian',
+		allergies: 'chicken'
+	};
+	assert.deepEqual(
+		rankRecipes(corpus, stock, dietPrefs, now, { includeConflicts: true }).map((item) => item.id),
+		referenceRank(corpus, stock, dietPrefs, undefined, false, true)
+	);
+	assert.deepEqual(
+		rankRecipes(corpus, stock, dietPrefs, now, { includeConflicts: false }).map((item) => item.id),
+		referenceRank(corpus, stock, dietPrefs, undefined, false, false)
+	);
+	assert.deepEqual(
+		rankPantryRecipes(corpus, stock, dietPrefs, undefined, now).map((item) => item.id),
+		referenceRank(corpus, stock, dietPrefs, undefined, true, true)
+	);
+});
+
+test('rankRecipes and rankPantryRecipes scale under 50ms across 250 rated recipes with 8 and 100 tags', () => {
+	const initial = createInitialState();
+	const now = new Date('2026-12-05T12:00:00.000Z');
+	const cuisines = [
+		'Mediterranean',
+		'Greek-inspired',
+		'Indian',
+		'South Asian',
+		'Japanese',
+		'East Asian',
+		'Mexican',
+		'Thai'
+	];
+	const difficulties = ['Easy', 'Moderate', 'Adventurous', 'Simple', 'Intermediate', 'Challenging'];
+	const buildRatedCollection = (tagCount: number): Recipe[] =>
+		Array.from({ length: 250 }, (_, i) =>
+			recipe({
+				id: `scale-${tagCount}-${i}`,
+				title: `Scaled Recipe ${i}`,
+				cuisine: cuisines[i % cuisines.length],
+				difficulty: difficulties[i % difficulties.length],
+				time: 15 + (i % 90),
+				prepTime: 10 + (i % 20),
+				cookTime: 10 + (i % 45),
+				rating: 1 + ((i * 7) % 41) / 10,
+				tags: Array.from({ length: tagCount }, (_, t) => `Tàg’s-${(i + t * 3) % 120}`),
+				ingredients: [
+					{ name: i % 2 === 0 ? 'chickpeas' : 'olive oil', quantity: 1, unit: 'cup' },
+					{ name: 'garlic', quantity: 2, unit: 'cloves' }
+				]
+			})
+		);
+
+	const prefs = {
+		...initial.preferences,
+		diet: 'none',
+		allergies: '',
+		cuisines: ['Mediterranean', 'Japanese', 'Indian'],
+		complexity: 'Moderate',
+		maxTime: 45
+	};
+	const stock = [pantry('chickpeas', 4, 'cups', '2026-12-06'), pantry('garlic', 20, 'cloves')];
+	const recipes8Tags = buildRatedCollection(8);
+	const recipes100Tags = buildRatedCollection(100);
+
+	const measureMedianMs = (fn: () => Recipe[], expectedLength: number): number => {
+		for (let warmup = 0; warmup < 2; warmup += 1) {
+			assert.equal(fn().length, expectedLength);
+		}
+		const samples: number[] = [];
+		for (let i = 0; i < 5; i += 1) {
+			const start = performance.now();
+			const result = fn();
+			samples.push(performance.now() - start);
+			assert.equal(result.length, expectedLength);
+		}
+		samples.sort((a, b) => a - b);
+		return samples[Math.floor(samples.length / 2)];
+	};
+
+	const elapsed8 = measureMedianMs(
+		() => rankRecipes(recipes8Tags, stock, prefs, now, { includeConflicts: true }),
+		250
+	);
+	assert.ok(
+		elapsed8 < 50,
+		`expected 250 rated recipes (8 tags) p50 < 50ms, took ${elapsed8.toFixed(2)}ms`
+	);
+
+	const elapsed100 = measureMedianMs(
+		() => rankRecipes(recipes100Tags, stock, prefs, now, { includeConflicts: true }),
+		250
+	);
+	assert.ok(
+		elapsed100 < 50,
+		`expected 250 rated recipes (100 tags) p50 < 50ms, took ${elapsed100.toFixed(2)}ms`
+	);
+
+	const elapsedPantry100 = measureMedianMs(
+		() => rankPantryRecipes(recipes100Tags, stock, prefs, undefined, now),
+		250
+	);
+	assert.ok(
+		elapsedPantry100 < 50,
+		`expected rankPantryRecipes on 250 rated recipes (100 tags) p50 < 50ms, took ${elapsedPantry100.toFixed(2)}ms`
 	);
 });
 

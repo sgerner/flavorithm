@@ -2,12 +2,15 @@ import type { RequestHandler } from './$types';
 import { z } from 'zod';
 import {
 	ApiError,
+	assertIdentityPreconditions,
 	assertSameOrigin,
 	clientAddress,
 	consumeRateLimit,
 	deleteUserAccount,
 	deleteSession,
 	errorResponse,
+	getState,
+	getStateEtag,
 	issueEmailVerification,
 	issuePasswordReset,
 	loginUser,
@@ -97,17 +100,26 @@ function setSessionCookie(
 	});
 }
 
-export const GET: RequestHandler = async ({ locals }) => {
+export const GET: RequestHandler = async ({ locals, url }) => {
 	const authMode = locals.authMode ?? getAuthMode() ?? 'invalid';
 	const authMetadata = getAuthMetadata(authMode);
-	return Response.json({
-		user: locals.user,
-		...authMetadata,
-		capabilities: {
-			emailDelivery: Boolean(process.env.RESEND_API_KEY?.trim() && process.env.EMAIL_FROM?.trim()),
-			recipeSearch: Boolean(process.env.BRAVE_SEARCH_API_KEY?.trim())
-		}
-	});
+	const hydrate = url?.searchParams.get('hydrate') === '1';
+	const state = hydrate && locals.user ? getState(locals.user) : null;
+	const etag = state && locals.user ? getStateEtag(locals.user) : null;
+	return Response.json(
+		{
+			user: locals.user,
+			...(hydrate ? { state, etag } : {}),
+			...authMetadata,
+			capabilities: {
+				emailDelivery: Boolean(
+					process.env.RESEND_API_KEY?.trim() && process.env.EMAIL_FROM?.trim()
+				),
+				recipeSearch: Boolean(process.env.BRAVE_SEARCH_API_KEY?.trim())
+			}
+		},
+		etag ? { headers: { ETag: etag } } : undefined
+	);
 };
 
 export const POST: RequestHandler = async (event) => {
@@ -117,10 +129,24 @@ export const POST: RequestHandler = async (event) => {
 		if (authMode !== 'local') {
 			throw new ApiError(403, 'Local password authentication is disabled for this installation.');
 		}
-		const parsed = authActionSchema.safeParse(await readJson(event.request));
+		const rawBody = await readJson(event.request);
+		const parsed = authActionSchema.safeParse(rawBody);
 		if (!parsed.success)
 			throw new ApiError(400, 'Please provide a valid auth action, email and password');
 		const payload = parsed.data;
+		if (
+			event.locals.user &&
+			!['register', 'login', 'requestPasswordReset', 'resetPassword', 'verifyEmail'].includes(
+				payload.action
+			)
+		) {
+			assertIdentityPreconditions(event.locals.user, {
+				request: event.request,
+				url: event.url,
+				body: rawBody,
+				checkHousehold: false
+			});
+		}
 		if (payload.action === 'logout') {
 			deleteSession(event.cookies.get('flavorithm_session'));
 			event.cookies.delete('flavorithm_session', { path: '/' });
@@ -228,12 +254,22 @@ export const POST: RequestHandler = async (event) => {
 			consumeRateLimit(`register-ip:${ip}`, 5, 60 * 60 * 1000);
 			const result = await registerUser(payload.name, email, payload.password);
 			setSessionCookie(event.cookies, event.request, result.token, result.expiresAt);
-			return Response.json({ user: result.user }, { status: 201 });
+			const state = getState(result.user);
+			const etag = state ? getStateEtag(result.user) : null;
+			return Response.json(
+				{ user: result.user, state, etag },
+				{ status: 201, ...(etag ? { headers: { ETag: etag } } : {}) }
+			);
 		}
 
 		const result = await loginUser(email, payload.password);
 		setSessionCookie(event.cookies, event.request, result.token, result.expiresAt);
-		return Response.json({ user: result.user });
+		const state = getState(result.user);
+		const etag = state ? getStateEtag(result.user) : null;
+		return Response.json(
+			{ user: result.user, state, etag },
+			etag ? { headers: { ETag: etag } } : undefined
+		);
 	} catch (error) {
 		return errorResponse(error);
 	}

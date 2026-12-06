@@ -14,7 +14,6 @@ import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerMod from '../src/lib/butler.ts';
-import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
 import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
@@ -23,14 +22,13 @@ import * as dataMod from '../src/lib/data.ts';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
-import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
-import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import * as listEditorsMod from '../src/lib/list-editors.ts';
-import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
+import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import { readPendingJournal } from '../src/lib/offline-sync.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
@@ -39,13 +37,12 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
-import * as searchPickerMod from '../src/lib/search-picker.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
-import * as voiceControllerMod from '../src/lib/voice-controller.ts';
+import { createPageModulePreset } from './helpers/svelte-vm-registry.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 process.env.FLAVORITHM_AUTH_MODE = 'local';
@@ -195,8 +192,7 @@ function injectPageHook(svelteSource: string): string {
 		removeShoppingItem,
 		exportKitchen,
 		exportPendingChanges,
-		exportList,
-		flushPersistence: () => { kitchenPersistence?.flush(); }
+		exportList
 	});
 `;
 	return svelteSource.slice(0, instanceEnd) + hook + svelteSource.slice(instanceEnd);
@@ -273,7 +269,6 @@ type SessionPageApi = {
 	exportKitchen: () => Promise<void>;
 	exportPendingChanges: () => Promise<void>;
 	exportList: () => void;
-	flushPersistence: () => void;
 };
 
 const noopComponent = () => {};
@@ -485,6 +480,7 @@ function createPageInstance(
 	let nextTimerId = 1;
 	const activeTimers = new Set<number>();
 	const activeAutoSyncTimers = new Set<number>();
+	const autoSyncCallbacks = new Map<number, () => void>();
 	const downloads: Array<{ filename: string; content: string; type: string }> = [];
 	const blobUrls = new Map<string, { content: string; type: string }>();
 	class RecordedBlob {
@@ -519,6 +515,7 @@ function createPageInstance(
 	const instanceStatusStore = statusMod.createStatusStore();
 
 	const modMap: Record<string, unknown> = {
+		...createPageModulePreset(),
 		svelte: {
 			...svelte,
 			onMount: (fn: () => void) => {
@@ -536,7 +533,6 @@ function createPageInstance(
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
-			...focusMod,
 			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
@@ -556,34 +552,23 @@ function createPageInstance(
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
-		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
-		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/modal-preloader.ts': modalPreloaderMod,
-		'#lib/search-picker.ts': searchPickerMod,
-		'#lib/voice-capture.ts': {
-			...voiceCaptureMod,
-			VoiceCapture: class {
-				hasRetainedAudio = false;
-				cancel() {}
-				discard() {}
-				stop() {}
-			}
-		},
+		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
-		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
 		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/state-schema.ts': stateSchemaMod,
@@ -606,15 +591,14 @@ function createPageInstance(
 			resetStatus: instanceStatusStore.reset
 		},
 		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
+		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
+		'#lib/components/ButlerChat.svelte': { default: noopComponent },
+		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
+		'#lib/components/SyncStatus.svelte': { default: noopComponent },
+		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
-			__esModule: true,
 			default: noopComponent,
 			emptyImportSession: importSessionMod.emptyImportSession
 		}
@@ -636,8 +620,6 @@ function createPageInstance(
 		Intl,
 		Map,
 		Set,
-		WeakMap,
-		WeakSet,
 		Number,
 		String,
 		Boolean,
@@ -666,18 +648,20 @@ function createPageInstance(
 		crypto,
 		console,
 		queueMicrotask,
-		setTimeout: (_fn: () => void, ms?: number) => {
+		setTimeout: (fn: () => void, ms?: number) => {
 			const id = nextTimerId++;
 			activeTimers.add(id);
-			if (ms === syncMod.DEFAULT_SYNC_COALESCE_MS || ms === 500) {
+			if (ms === syncMod.DEFAULT_SYNC_COALESCE_MS) {
 				autoSyncCount += 1;
 				activeAutoSyncTimers.add(id);
+				autoSyncCallbacks.set(id, fn);
 			}
 			return id;
 		},
 		clearTimeout: (id: number) => {
 			activeTimers.delete(id);
 			activeAutoSyncTimers.delete(id);
+			autoSyncCallbacks.delete(id);
 		},
 		setInterval: () => nextTimerId++,
 		clearInterval: () => {},
@@ -849,8 +833,18 @@ function createPageInstance(
 			mutator(next);
 			api.kitchen = next;
 			svelteClient.flush();
-			api.flushPersistence();
-			svelteClient.flush();
+		},
+		async flushKitchen() {
+			for (let iteration = 0; iteration < 5 && autoSyncCallbacks.size; iteration += 1) {
+				const callbacks = [...autoSyncCallbacks.entries()];
+				for (const [id, callback] of callbacks) {
+					autoSyncCallbacks.delete(id);
+					activeTimers.delete(id);
+					activeAutoSyncTimers.delete(id);
+					callback();
+				}
+				await settleAsyncWork();
+			}
 		},
 		async authenticate(args: {
 			action: 'login' | 'register';
@@ -1232,6 +1226,7 @@ test('real +page.svelte local session expiry locks household view, pauses auto-s
 				checked: false
 			});
 		});
+		await app.flushKitchen();
 		assert.equal(app.pendingSync, true);
 		const journalRecordsBeforeExpiry = readPendingJournal(storage, accountUser).records;
 		assert.equal(journalRecordsBeforeExpiry.length, 1);
@@ -1321,7 +1316,7 @@ test('real +page.svelte local session expiry locks household view, pauses auto-s
 		assert.match(renderedSyncStatus.body, /Session expired/);
 		assert.match(
 			renderedSyncStatus.body,
-			/<button class="primary" type="button">Sign in<\/button>/
+			/<button class="primary" type="button">Sign in to unlock<\/button>/
 		);
 		assert.doesNotMatch(renderedSyncStatus.body, /Back up my changes/);
 		assert.doesNotMatch(renderedSyncStatus.body, /bread flour/);
@@ -1359,7 +1354,7 @@ test('real +page.svelte local session expiry locks household view, pauses auto-s
 		app.modal = '';
 		await app.shareRecipe(app.kitchen.recipes[0]);
 		assert.equal(app.modal, 'auth');
-		assert.equal(app.toast, 'Sign in again to share recipes.');
+		assert.equal(app.toast, 'Sign in again to export your kitchen.');
 
 		app.modal = '';
 		app.openImport();
@@ -1558,6 +1553,7 @@ test('real +page.svelte switching accounts, household reassignment, registering,
 				}
 			];
 		});
+		await app.flushKitchen();
 		assert.equal(readPendingJournal(storage, alice).records.length, 1);
 
 		app.online = true;
@@ -1608,6 +1604,7 @@ test('real +page.svelte switching accounts, household reassignment, registering,
 				}
 			];
 		});
+		await app.flushKitchen();
 		assert.equal(readPendingJournal(storage, alice).records.length, 1);
 		app.online = true;
 		server.expireSession();
@@ -1673,8 +1670,13 @@ test('real +page.svelte switching accounts, household reassignment, registering,
 			app.kitchen.pantry.some((item) => item.id === 'alice-truffle'),
 			false
 		);
-		// Original { alice.id, alice.householdId } pending edits remain untouched and never leak into Bob's household!
-		assert.equal(readPendingJournal(storage, alice).records.length, 1);
+		// Alice's old household journal is detached until she rejoins that exact household.
+		assert.equal(readPendingJournal(storage, alice).records.length, 0);
+		assert.ok(
+			storage.getItem(
+				`flavorithm-detached-recovery:v1:${encodeURIComponent(alice.id)}:${encodeURIComponent(alice.householdId)}`
+			)
+		);
 		assert.equal((await server.getState()).data.state.pantry.length, 0);
 
 		// 5. When Alice rejoins her original { id, householdId } and signs back in, her pending truffle edit recovers and syncs!
@@ -1697,6 +1699,12 @@ test('real +page.svelte switching accounts, household reassignment, registering,
 		assert.equal(app.householdLocked, false);
 		assert.equal(app.kitchen.pantry[0].id, 'alice-truffle');
 		assert.equal(readPendingJournal(storage, alice).records.length, 0);
+		assert.equal(
+			storage.getItem(
+				`flavorithm-detached-recovery:v1:${encodeURIComponent(alice.id)}:${encodeURIComponent(alice.householdId)}`
+			),
+			null
+		);
 		assert.equal((await server.getState()).data.state.pantry[0].id, 'alice-truffle');
 
 		// 6. Registering a new account while Alice is locked in sessionExpired seeds from flavorithm-guest-kitchen without leaking Alice's household data.
@@ -2068,6 +2076,7 @@ test('real +page.svelte keeps sessionExpired false and sync active on /api/ai an
 				}
 			];
 		});
+		await app.flushKitchen();
 		assert.ok(app.autoSyncCount > syncCountBeforeEdit);
 		assert.equal(app.activeAutoSyncTimers, 1);
 		await app.retrySync();
@@ -2217,65 +2226,4 @@ test('real +page.svelte account profile and password controls keep sync active o
 	} finally {
 		app.dispose();
 	}
-});
-
-test('createKitchenPersistence skips household staging and guest writes while isSessionExpired is true and resumes once unlocked', async () => {
-	const storage = createStorage([['flavorithm-guest-kitchen', '{"preserved":true}']]);
-	const staged: AppState[] = [];
-	let currentUser: User | null = {
-		id: 'u-expired',
-		name: 'Expired Chef',
-		email: 'expired@example.test',
-		householdId: 'h-expired'
-	};
-	let expired = true;
-	let cancelScheduledCalls = 0;
-	let currentState = createNewUserState();
-	currentState.pantry = [
-		{ id: 'p-1', name: 'fennel', quantity: 2, unit: 'bulbs', category: 'Produce' }
-	];
-
-	const persistence = syncMod.createKitchenPersistence({
-		storage,
-		getState: () => currentState,
-		getUser: () => currentUser,
-		isSessionExpired: () => expired,
-		sync: {
-			stage: (next) => {
-				staged.push(structuredClone(next));
-			}
-		},
-		onCancelScheduled: () => {
-			cancelScheduledCalls += 1;
-		}
-	});
-
-	persistence.schedule();
-	await Promise.resolve();
-	assert.equal(staged.length, 0);
-	assert.equal(cancelScheduledCalls, 1);
-
-	assert.equal(persistence.persist(), false);
-	assert.equal(persistence.flush({ allowBeforeGuestReady: true }), false);
-	assert.equal(staged.length, 0);
-	assert.equal(storage.getItem('flavorithm-guest-kitchen'), '{"preserved":true}');
-
-	currentUser = null;
-	persistence.schedule();
-	await Promise.resolve();
-	assert.equal(persistence.persist(), false);
-	assert.equal(persistence.flush({ allowBeforeGuestReady: true }), false);
-	assert.equal(storage.getItem('flavorithm-guest-kitchen'), '{"preserved":true}');
-
-	expired = false;
-	currentUser = {
-		id: 'u-expired',
-		name: 'Expired Chef',
-		email: 'expired@example.test',
-		householdId: 'h-expired'
-	};
-	persistence.schedule();
-	await Promise.resolve();
-	assert.equal(staged.length, 1);
-	assert.equal(staged[0]?.pantry[0]?.id, 'p-1');
 });

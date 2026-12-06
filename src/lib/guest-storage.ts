@@ -1,9 +1,8 @@
 import { HOST_CONNECTION_ID } from './ai-connections.ts';
-import { COVER_PATH } from './cover-upload.ts';
 import { createInitialState, defaultPreferences, themes } from './data.ts';
 import { backfillSampleData, clearSampleData } from './kitchen-workflows.ts';
 import { readPendingJournal } from './offline-sync.ts';
-import { MAX_RECIPES } from './recipe-collection.ts';
+import { COVER_PATH, MAX_RECIPES } from './domain.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -16,9 +15,16 @@ import type {
 	User
 } from './types.ts';
 
-type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> &
-	Partial<Pick<Storage, 'key' | 'length'>>;
-type RemovableStorage = Pick<Storage, 'removeItem'>;
+type StorageLike = {
+	getItem(key: string): string | null;
+	setItem(key: string, value: string): void;
+	removeItem(key: string): void;
+	key?(index: number): string | null;
+	readonly length?: number;
+};
+type RemovableStorage = {
+	removeItem(key: string): void;
+};
 
 const GUEST_KITCHEN_KEY = 'flavorithm-guest-kitchen';
 const GUEST_STARTED_KEY = 'flavorithm-started';
@@ -341,8 +347,7 @@ function clampString(value: unknown, max: number, fallback = ''): string {
 }
 
 function sanitizeId(value: unknown, prefix: string, index: number, usedIds: Set<string>): string {
-	const base =
-		(typeof value === 'string' ? value.trim().slice(0, 100) : '') || `${prefix}-${index + 1}`;
+	const base = (typeof value === 'string' ? value.slice(0, 100) : '') || `${prefix}-${index + 1}`;
 	let candidate = base;
 	let suffix = 2;
 	while (usedIds.has(candidate)) {
@@ -548,7 +553,7 @@ function sanitizeRecipes(value: unknown, fallback: Recipe[]): Recipe[] {
 
 function sanitizePantryDeduction(value: unknown): PantryDeduction | null {
 	if (!isRecord(value)) return null;
-	const pantryId = typeof value.pantryId === 'string' ? value.pantryId.trim().slice(0, 100) : '';
+	const pantryId = typeof value.pantryId === 'string' ? value.pantryId.slice(0, 100) : '';
 	const name = typeof value.name === 'string' ? value.name.trim().slice(0, 200) : '';
 	if (!pantryId || !name) return null;
 	return {
@@ -623,7 +628,7 @@ function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingIte
 				: undefined;
 		const sourceKey =
 			typeof raw.sourceKey === 'string' && raw.sourceKey.trim()
-				? raw.sourceKey.trim().slice(0, 200)
+				? raw.sourceKey.slice(0, 200)
 				: undefined;
 		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
 		const parsedRestock = parseFiniteNumber(raw.restockQuantity);
@@ -699,8 +704,8 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 	const dark = typeof value.dark === 'boolean' ? value.dark : fallback.dark;
 	const provider = clampString(value.provider, 100, fallback.provider);
 	const rawChatgptAccountId =
-		typeof value.chatgptAccountId === 'string' && value.chatgptAccountId
-			? value.chatgptAccountId.slice(0, 100)
+		typeof value.chatgptAccountId === 'string' && value.chatgptAccountId.trim()
+			? value.chatgptAccountId.trim().slice(0, 100)
 			: undefined;
 	const isHostAccount = rawChatgptAccountId === HOST_CONNECTION_ID;
 	const chatgptAccountId = isHostAccount ? undefined : rawChatgptAccountId;
@@ -734,7 +739,7 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 	if (isRecord(value.ratings)) {
 		const entries: Array<[string, number]> = [];
 		for (const [rawKey, rawScore] of Object.entries(value.ratings)) {
-			const key = rawKey.trim().slice(0, 100);
+			const key = rawKey.slice(0, 100);
 			const parsed = parseFiniteNumber(rawScore);
 			if (!key || parsed === undefined) continue;
 			entries.push([key, Math.min(5, Math.max(0, parsed))]);

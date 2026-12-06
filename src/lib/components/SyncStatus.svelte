@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { CloudOff, RefreshCw, Download } from '@lucide/svelte';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
+	import { revealMotion } from '#lib/motion.ts';
 	import DisclosureButton from '#lib/components/DisclosureButton.svelte';
 	import type { AppState } from '#lib/types.ts';
 	import type { SyncConflict } from '#lib/offline-sync.ts';
@@ -16,7 +17,10 @@
 		exportPending,
 		sessionExpired = false,
 		signIn,
-		error = ''
+		discardRecovery,
+		detachedRecovery = false,
+		error = '',
+		quarantined = false
 	}: {
 		kitchen: AppState;
 		online: boolean;
@@ -29,12 +33,22 @@
 		exportPending: () => void;
 		sessionExpired?: boolean;
 		signIn?: () => void;
+		discardRecovery?: () => void;
+		detachedRecovery?: boolean;
 		error?: string;
+		quarantined?: boolean;
 	} = $props();
 	const reviewPanelId = $props.id();
 	let review = $state(false);
 	let saved = $derived(
-		online && ready && !sessionExpired && !pending && !syncing && !conflicts.length && !error
+		online &&
+			ready &&
+			!sessionExpired &&
+			!pending &&
+			!syncing &&
+			!conflicts.length &&
+			!error &&
+			!detachedRecovery
 	);
 	let reviewOpen = $derived(!sessionExpired && review && conflicts.length > 0);
 	let conflictLabels = $derived.by(() => {
@@ -128,49 +142,43 @@
 	}
 </script>
 
-<div
-	class:sync-notice={!saved}
-	role={saved ? undefined : 'region'}
-	aria-label={saved ? undefined : 'Kitchen synchronization'}
->
-	<div
-		class="sync-status-line"
-		class:muted={saved}
-		role="status"
-		aria-live="polite"
-		aria-atomic="true"
-	>
-		{#if saved}
-			<span>Kitchen saved</span>
-		{:else if !online}<CloudOff size={18} aria-hidden="true" /><span
-				>Offline{pending
-					? ' · Changes pending on this device'
-					: sessionExpired
-						? ' · Session expired'
-						: ''}</span
-			>
-		{:else if sessionExpired}<span
-				>{pending
-					? 'Session expired. Your changes are saved on this device — sign in to sync.'
-					: 'Session expired. Sign in again to sync your kitchen.'}</span
-			>
-		{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
-		{:else if syncing}<RefreshCw size={18} aria-hidden="true" /><span>Syncing your kitchen…</span>
-		{:else if pending}<span
-				>{error
-					? 'Kitchen sync failed. Your changes are pending.'
-					: 'Changes pending on this device. Waiting to sync.'}</span
-			>
-		{:else if error}<span
-				>{error.includes('invalid')
-					? 'That kitchen change was rejected. No pending changes are queued.'
-					: !ready
-						? 'Kitchen sync failed. No pending changes are queued.'
-						: 'Kitchen storage or sync needs attention. No pending changes are queued.'}</span
-			>
-		{:else}<span>Kitchen sync has not finished. Retry sync to load your kitchen.</span>{/if}
-	</div>
-	{#if !saved}
+{#if online && ready && !sessionExpired && !pending && !syncing && !conflicts.length && !error && !detachedRecovery}
+	<p class="muted" role="status">Kitchen saved</p>
+{:else}
+	<section class="sync-notice" aria-label="Kitchen synchronization" in:revealMotion|global>
+		<div role="status" aria-live="polite" aria-atomic="true">
+			{#if !online}<CloudOff size={18} /><span
+					>Offline{pending
+						? ' · Changes pending on this device'
+						: detachedRecovery
+							? ' · Previous household recovery data saved on this device'
+							: ''}</span
+				>
+			{:else if sessionExpired}<span
+					>{pending
+						? 'Session expired · Changes saved on this device'
+						: 'Session expired · Sign in again to sync'}</span
+				>
+			{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
+			{:else if syncing}<RefreshCw size={18} /><span>Syncing your kitchen…</span>
+			{:else if pending}<span
+					>{error
+						? 'Kitchen sync failed. Your changes are pending.'
+						: 'Changes pending on this device. Waiting to sync.'}</span
+				>
+			{:else if error}<span
+					>{error.includes('invalid')
+						? 'That kitchen change was rejected. No pending changes are queued.'
+						: !ready
+							? 'Kitchen sync failed. No pending changes are queued.'
+							: 'Kitchen storage or sync needs attention. No pending changes are queued.'}</span
+				>
+			{:else if !ready}<span>Kitchen sync has not finished. Retry sync to load your kitchen.</span>
+			{:else}<span
+					>Unsynced data from a previous household is saved on this device. Back it up or discard it
+					when ready.</span
+				>{/if}
+		</div>
 		{#if error && (!sessionExpired || error !== 'Authentication required')}<p
 				class="error"
 				role="alert"
@@ -178,7 +186,7 @@
 				{error}
 			</p>{/if}
 		{#if sessionExpired && signIn}
-			<button class="primary" type="button" onclick={signIn}>Sign in</button>
+			<button class="primary" type="button" onclick={signIn}>Sign in to unlock</button>
 		{:else if conflicts.length}
 			<DisclosureButton
 				class="secondary"
@@ -186,15 +194,26 @@
 				controls={reviewOpen ? reviewPanelId : undefined}
 				onclick={() => (review = !review)}>Review changes</DisclosureButton
 			>
-		{:else if online && !syncing}<button
+		{:else if online && !syncing && (!ready || pending || Boolean(error))}<button
 				class="secondary"
 				type="button"
 				use:focusHandoff={{ fallback: '#kitchen-content' }}
 				onclick={retry}>Retry sync</button
 			>{/if}
-		{#if !sessionExpired && (pending || conflicts.length > 0 || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
-			<button class="secondary" type="button" onclick={exportPending}
-				><Download size={16} /> Back up my changes</button
+		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (ready && Boolean(error)) || (Boolean(error) && error !== 'Could not load your kitchen.')) && !reviewOpen}
+			<button
+				class="secondary"
+				type="button"
+				use:focusHandoff={{ fallback: '#kitchen-content' }}
+				onclick={exportPending}><Download size={16} /> Back up my changes</button
+			>
+		{/if}
+		{#if !sessionExpired && detachedRecovery && discardRecovery && !reviewOpen}
+			<button
+				class="secondary"
+				type="button"
+				use:focusHandoff={{ fallback: '#kitchen-content' }}
+				onclick={discardRecovery}>Discard recovery data</button
 			>
 		{/if}
 		{#if reviewOpen}
@@ -264,8 +283,8 @@
 				</div>
 			</div>
 		{/if}
-	{/if}
-</div>
+	</section>
+{/if}
 
 <style>
 	.sync-notice {
@@ -277,16 +296,6 @@
 		align-items: center;
 		flex-wrap: wrap;
 		gap: 0.75rem;
-	}
-	.sync-status-line.muted {
-		line-height: 1.7;
-	}
-	.sync-notice > .sync-status-line {
-		display: flex;
-		gap: 0.5rem;
-		align-items: center;
-		flex: 1;
-		min-width: 12rem;
 	}
 	.sync-review {
 		flex-basis: 100%;
