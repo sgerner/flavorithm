@@ -336,7 +336,7 @@
 		createScopedWorkflow,
 		entitledChatGPTAccountId,
 		isConnectivityLogoutError,
-		reconcileChatGPTPreferences,
+		resolveChatGPTAccount,
 		resolveInitialResetToken,
 		runConcurrentModelCatalog,
 		runHouseholdTransition,
@@ -1294,6 +1294,7 @@
 		updatedAt?: number;
 	};
 	let chatGPT = $state<{
+		ownerId?: string;
 		hostAdmin?: boolean;
 		host?: { model: string } | null;
 		configured: boolean;
@@ -1301,6 +1302,11 @@
 		safeReason?: string;
 		accounts: ChatGPTAccount[];
 	}>({ configured: false, mode: 'unavailable', accounts: [] });
+	let scopedChatGPT = $derived(
+		chatGPT.ownerId && chatGPT.ownerId !== user?.id
+			? { configured: false, mode: 'unavailable', accounts: [] as ChatGPTAccount[] }
+			: chatGPT
+	);
 	let connectionBusy = $state(false);
 	let connectionActive = $state(false);
 	let chatGPTAuthorizationUrl = $state('');
@@ -1315,12 +1321,12 @@
 	let connectionPopup: Window | null = null;
 	let connectionAttempt = 0;
 	let personalChatGPTAccounts = $derived(
-		(chatGPT.accounts ?? []).filter((a) => a.id !== HOST_CONNECTION_ID)
+		scopedChatGPT.accounts.filter((a) => a.id !== HOST_CONNECTION_ID)
 	);
 	let activeChatGPTAccount = $derived(
-		personalChatGPTAccounts.find((a) => a.id === kitchen.preferences.chatgptAccountId)
+		resolveChatGPTAccount(kitchen.preferences, personalChatGPTAccounts)
 	);
-	let usingHostAI = $derived(Boolean(chatGPT.host && !kitchen.preferences.usePersonalAI));
+	let usingHostAI = $derived(Boolean(scopedChatGPT.host && !kitchen.preferences.usePersonalAI));
 	$effect(() => {
 		if (modal !== 'settings' && (connectionActive || chatGPTDevice || chatGPTAuthorizationUrl)) {
 			void cancelChatGPTDevice();
@@ -2860,7 +2866,7 @@
 						stateEtag = data.state ? nextEtag || null : null;
 					}
 					return {
-						state: data.state || createNewUserState(),
+						state: sanitizeKitchenState(data.state || createNewUserState()),
 						etag: nextEtag,
 						userId: data.userId,
 						householdId: data.householdId
@@ -2903,7 +2909,7 @@
 					if (user?.id === owner.id && user?.householdId === owner.householdId) {
 						stateEtag = data.state ? nextEtag || null : null;
 					}
-					return { state: data.state, etag: nextEtag };
+					return { state: sanitizeKitchenState(data.state || state), etag: nextEtag };
 				}
 			})
 		});
@@ -3033,7 +3039,7 @@
 							},
 							onConnections: (result) => {
 								if (attempt !== connectionAttempt || user?.id !== owner || sessionExpired) return;
-								chatGPT = normalizeChatGPTStatus(result);
+								chatGPT = normalizeChatGPTStatus(result, owner);
 								reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
 								maybeNotifyHostAIDefault();
 							},
@@ -3521,6 +3527,10 @@
 					clearSessionExpired();
 					password = '';
 					showStarter = false;
+					if (previousUser && previousUser.id !== nextUser.id) {
+						clearPendingAIState();
+					}
+					clearAIConnectionState();
 					clearHouseholdViewState();
 					stateEtag = null;
 					kitchen = initialKitchen;
@@ -3753,10 +3763,11 @@
 		publicCatalogPromise = null;
 		chatGPT = { configured: false, mode: 'unavailable', accounts: [] };
 	}
-	function normalizeChatGPTStatus(value: unknown): typeof chatGPT {
+	function normalizeChatGPTStatus(value: unknown, ownerId?: string): typeof chatGPT {
 		const record = value && typeof value === 'object' ? (value as Partial<typeof chatGPT>) : {};
 		return {
 			...record,
+			...(ownerId ? { ownerId } : {}),
 			configured: Boolean(record.configured),
 			mode: typeof record.mode === 'string' ? record.mode : 'unavailable',
 			accounts: Array.isArray(record.accounts) ? record.accounts : []
@@ -3769,8 +3780,8 @@
 		const skipPublicCatalog = !force && providers.length > 0;
 		const initialAccountId = entitledChatGPTAccountId(
 			kitchen.preferences,
-			chatGPT.accounts,
-			chatGPT.host
+			scopedChatGPT.accounts,
+			scopedChatGPT.host
 		);
 		const version = ++catalogVersion;
 		const owner = user.id;
@@ -3784,7 +3795,7 @@
 			skipPublicCatalog,
 			isCurrent: () => version === catalogVersion && user?.id === owner && !sessionExpired,
 			getEntitledAccountId: () =>
-				entitledChatGPTAccountId(kitchen.preferences, chatGPT.accounts, chatGPT.host),
+				entitledChatGPTAccountId(kitchen.preferences, scopedChatGPT.accounts, scopedChatGPT.host),
 			fetchPublicCatalog: () => {
 				if (force) return request('/api/models', undefined, 'GET', undefined, 'no-cache');
 				publicCatalogPromise ??= request('/api/models').finally(() => {
@@ -3820,8 +3831,8 @@
 						if (version !== catalogVersion || user?.id !== owner || sessionExpired) return;
 						const fallbackAccountId = entitledChatGPTAccountId(
 							kitchen.preferences,
-							chatGPT.accounts,
-							chatGPT.host
+							scopedChatGPT.accounts,
+							scopedChatGPT.host
 						);
 						if (fallbackAccountId && fallbackAccountId !== queriedAccountId) {
 							try {
@@ -3875,7 +3886,7 @@
 				userId: user.id,
 				storage: safeBrowserStorage('localStorage'),
 				preferences: kitchen.preferences,
-				chatGPT
+				chatGPT: scopedChatGPT
 			})
 		) {
 			return;
@@ -3894,7 +3905,7 @@
 		const attempt = connectionAttempt;
 		const result = await request('/api/connections/chatgpt');
 		if (attempt !== connectionAttempt || user?.id !== owner || sessionExpired) return;
-		chatGPT = normalizeChatGPTStatus(result);
+		chatGPT = normalizeChatGPTStatus(result, owner);
 		reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
 		maybeNotifyHostAIDefault();
 	}
@@ -3985,6 +3996,17 @@
 			error = (e as Error).message;
 		}
 	}
+	async function selectChatGPTAccount(accountId: string) {
+		const trimmed = accountId.trim();
+		if (!trimmed || trimmed === HOST_CONNECTION_ID) return;
+		if (!personalChatGPTAccounts.some((account) => account.id === trimmed)) return;
+		const previousActiveId = activeChatGPTAccount?.id;
+		if (trimmed === previousActiveId && trimmed === kitchen.preferences.chatgptAccountId) return;
+		kitchen.preferences.chatgptAccountId = trimmed;
+		if (trimmed !== previousActiveId) {
+			await changeConnection();
+		}
+	}
 	async function connectChatGPT(accountId?: string, reconsent = false) {
 		if (!user || sessionExpired) {
 			openAuthentication();
@@ -3999,7 +4021,7 @@
 		});
 		const attempt = connectionAttempt;
 		const owner = user.id;
-		const previousAccountId = kitchen.preferences.chatgptAccountId;
+		const previousAccountId = activeChatGPTAccount?.id;
 		const previousModel = kitchen.preferences.model;
 		const previousReasoning = kitchen.preferences.reasoning
 			? { ...kitchen.preferences.reasoning }
@@ -4032,7 +4054,7 @@
 		connectionBusy = true;
 		error = '';
 		const popup =
-			chatGPT.mode === 'device'
+			scopedChatGPT.mode === 'device'
 				? null
 				: window.open('about:blank', 'flavorithm-chatgpt-connect', 'popup,width=620,height=780');
 		connectionPopup = popup;
@@ -4092,8 +4114,8 @@
 			});
 		}
 		try {
-			const previousAccounts = new Map(chatGPT.accounts.map((a) => [a.id, a.updatedAt]));
-			const previous = JSON.stringify(chatGPT.accounts);
+			const previousAccounts = new Map(scopedChatGPT.accounts.map((a) => [a.id, a.updatedAt]));
+			const previous = JSON.stringify(scopedChatGPT.accounts);
 			const result = await request('/api/connections/chatgpt', {
 				action: 'start',
 				accountId,
@@ -4157,11 +4179,11 @@
 				closePopupOnStop: true,
 				requestPoll: () => refreshConnections(),
 				onPollResult: async (_value, stop) => {
-					const connectionChanged = JSON.stringify(chatGPT.accounts) !== previous;
+					const connectionChanged = JSON.stringify(scopedChatGPT.accounts) !== previous;
 					if (!connectionChanged && !connectionPopup?.closed) return false;
 					stop();
 					resetChatGPTConnectionAttempt({ clearActive: true });
-					const account = chatGPT.accounts.find(
+					const account = scopedChatGPT.accounts.find(
 						(a) =>
 							a.id !== HOST_CONNECTION_ID &&
 							a.connected &&
@@ -4222,17 +4244,34 @@
 			return;
 		}
 		if (!activeChatGPTAccount) return;
+		const disconnectedAccountId = activeChatGPTAccount.id;
 		connectionBusy = true;
 		error = '';
 		try {
 			const result = await request('/api/connections/chatgpt', {
 				action: 'disconnect',
-				accountId: activeChatGPTAccount.id
+				accountId: disconnectedAccountId
 			});
 			await refreshConnections();
+			const remainingAccounts = scopedChatGPT.accounts.filter((a) => a.id !== HOST_CONNECTION_ID);
+			const nextAccount = resolveChatGPTAccount(
+				{
+					chatgptAccountId:
+						kitchen.preferences.chatgptAccountId === disconnectedAccountId
+							? undefined
+							: kitchen.preferences.chatgptAccountId
+				},
+				remainingAccounts
+			);
+			kitchen.preferences.chatgptAccountId = nextAccount?.id;
 			accountModels = [];
 			kitchen.preferences.reasoning = undefined;
 			kitchen.preferences.model = '';
+			if (
+				entitledChatGPTAccountId(kitchen.preferences, scopedChatGPT.accounts, scopedChatGPT.host)
+			) {
+				await loadModelCatalog();
+			}
 			notify(
 				result.remoteRevoked
 					? 'ChatGPT disconnected.'
@@ -4490,39 +4529,52 @@
 		action: string,
 		extra: Record<string, unknown> = {},
 		signal?: AbortSignal,
-		continuation?: PendingAIContinuation,
+		continuationOrPreferences?: PendingAIContinuation | Preferences,
 		generateDraftOverrides?: {
 			maxTime: CookingTimeOption;
 			diet: DietValue;
 			allergies: string;
 		}
 	) {
+		const continuation =
+			continuationOrPreferences && 'kind' in continuationOrPreferences
+				? continuationOrPreferences
+				: undefined;
+		const preferencesOverride =
+			continuationOrPreferences && !('kind' in continuationOrPreferences)
+				? continuationOrPreferences
+				: undefined;
 		const isSearch = action === 'search';
-		const useHost = !isSearch && Boolean(chatGPT.host && !kitchen.preferences.usePersonalAI);
-		const buildPayload = (hostMode: boolean) => {
-			const effectivePreferences = generateDraftOverrides
-				? mergeGeneratePreferences(kitchen.preferences, generateDraftOverrides)
-				: {
-						...kitchen.preferences,
-						diet: normalizeDiet(kitchen.preferences.diet)
-					};
-			const generateContext =
-				action === 'generate'
-					? normalizeGenerateContext(
-							{
-								pantry: kitchen.pantry,
-								preferences: effectivePreferences,
-								recipes: kitchen.recipes
-							},
-							prompt,
-							priorityPantryIds
-						)
-					: undefined;
-			return buildAIPayload(action, {
-				preferences: effectivePreferences,
+		const sourcePreferences = preferencesOverride ?? kitchen.preferences;
+		const activePreferences = generateDraftOverrides
+			? mergeGeneratePreferences(sourcePreferences, generateDraftOverrides)
+			: {
+					...sourcePreferences,
+					diet: normalizeDiet(sourcePreferences.diet)
+				};
+		const useHost = !isSearch && Boolean(scopedChatGPT.host && !activePreferences.usePersonalAI);
+		const generateContext =
+			action === 'generate'
+				? normalizeGenerateContext(
+						{ pantry: kitchen.pantry, preferences: activePreferences, recipes: kitchen.recipes },
+						prompt,
+						priorityPantryIds
+					)
+				: undefined;
+		const buildPayload = (hostMode: boolean) =>
+			buildAIPayload(action, {
+				preferences: {
+					...activePreferences,
+					diet: normalizeDiet(activePreferences.diet)
+				},
 				apiKey,
+				connectionId:
+					resolveChatGPTAccount(activePreferences, personalChatGPTAccounts)?.id ??
+					(scopedChatGPT.ownerId && scopedChatGPT.ownerId === user?.id
+						? undefined
+						: activePreferences.chatgptAccountId),
 				selectedModel: hostMode ? undefined : connectionModel.selectedModel,
-				hostModel: hostMode && chatGPT.host ? chatGPT.host.model : undefined,
+				hostModel: hostMode && scopedChatGPT.host ? scopedChatGPT.host.model : undefined,
 				usePersonalAI: !hostMode,
 				prompt: generateContext?.prompt,
 				extra: generateContext
@@ -4543,8 +4595,10 @@
 			if (useHost && isHostAIFallbackError(err)) {
 				await refreshConnections().catch(() => {});
 				if (signal?.aborted) throw err;
-				if (hasPersonalAIReady()) {
-					return await request('/api/ai', buildPayload(false), 'POST', signal);
+				if (!scopedChatGPT.host) {
+					if (hasPersonalAIReady()) {
+						return await request('/api/ai', buildPayload(false), 'POST', signal);
+					}
 				}
 				return await redirectAfterHostAIFallback(err, continuation);
 			} else if (
@@ -7249,7 +7303,7 @@
 				resumeDialog = 'import';
 				return null;
 			}
-			const useHost = Boolean(chatGPT.host && !kitchen.preferences.usePersonalAI);
+			const useHost = Boolean(scopedChatGPT.host && !kitchen.preferences.usePersonalAI);
 			const buildImportPayload = (hostMode: boolean) => {
 				const connected = !hostMode && hasPersonalAIReady();
 				const reasoning =
@@ -7258,18 +7312,20 @@
 				return {
 					url: targetUrl,
 					...(importNotes ? { notes: importNotes } : {}),
-					...(hostMode && chatGPT.host
+					...(hostMode && scopedChatGPT.host
 						? {
 								usePersonalAI: false,
 								provider: 'chatgpt',
-								model: chatGPT.host.model,
+								model: scopedChatGPT.host.model,
 								connectionId: HOST_CONNECTION_ID
 							}
 						: connected
 							? {
 									usePersonalAI: true,
 									...(kitchen.preferences.provider === 'chatgpt'
-										? { connectionId: kitchen.preferences.chatgptAccountId }
+										? {
+												connectionId: activeChatGPTAccount?.id
+											}
 										: { apiKey }),
 									provider: kitchen.preferences.provider,
 									model: kitchen.preferences.model,
@@ -7283,7 +7339,7 @@
 			} catch (err) {
 				if (useHost && isHostAIFallbackError(err)) {
 					await refreshConnections().catch(() => {});
-					if (hasPersonalAIReady()) {
+					if (!scopedChatGPT.host && hasPersonalAIReady()) {
 						return await request('/api/recipe-import', buildImportPayload(false), 'POST', signal);
 					}
 				}

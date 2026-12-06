@@ -19,6 +19,7 @@ import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
 import {
 	jsonEqual,
 	mergeKitchenStates,
+	readPendingJournal,
 	writePendingJournal,
 	type KitchenTransport
 } from '../src/lib/offline-sync.ts';
@@ -5829,6 +5830,234 @@ test('switching accounts while an optimistic PUT is in flight aborts without GET
 		)
 	);
 });
+
+test('un-normalized cached baselines and remote /api/state payloads normalize on adopt and send 1 PUT on single-field edit', async () => {
+	const user = makeUser('canon-u', 'canon-h');
+	const storage = memoryStorage();
+	const rawServerState = createInitialState();
+	rawServerState.pantry[0].id = '  pantry-eggs  ';
+	rawServerState.pantry[0].unit = '   ';
+	rawServerState.pantry[0].category = '';
+	rawServerState.pantry[0].expires = '   ';
+	rawServerState.recipes[0].id = '  recipe-1  ';
+	rawServerState.recipes[0].image = '  https://example.com/cover.jpg  ';
+	rawServerState.recipes[0].source = '';
+	rawServerState.meals[0].id = '  meal-1  ';
+	rawServerState.meals[0].recipeId = '  recipe-1  ';
+	rawServerState.meals[0].completedAt = '';
+	rawServerState.shopping.push(
+		{
+			id: '  shop-1  ',
+			name: 'milk',
+			quantity: 1,
+			unit: '',
+			checked: false,
+			sourceKey: '   '
+		},
+		{
+			id: '  shop-recipe-1  ',
+			name: 'garlic',
+			quantity: 2,
+			unit: 'clove',
+			checked: false,
+			sourceKey: 'recipe:  recipe-1  '
+		}
+	);
+	rawServerState.preferences.theme = '   ';
+	rawServerState.preferences.reasoning = {};
+	rawServerState.preferences.chatgptAccountId = '';
+	rawServerState.preferences.ratings = { '  recipe-1  ': 5 };
+
+	// Seed confirmed cache with raw un-normalized state to verify readConfirmed normalizes cached baselines.
+	storage.setItem(
+		`flavorithm-confirmed:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}`,
+		JSON.stringify({
+			userId: user.id,
+			householdId: user.householdId,
+			state: rawServerState,
+			etag: 'etag-1',
+			updatedAt: 100
+		})
+	);
+
+	let serverState = structuredClone(rawServerState);
+	let serverEtag = 'etag-1';
+	let putRequests = 0;
+
+	const sync = harness({
+		user,
+		storage,
+		reactiveStage: true,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: structuredClone(serverState),
+				etag: serverEtag,
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (state, etag) => {
+				assert.equal(etag, serverEtag);
+				putRequests += 1;
+				const validated = requireValidState(state);
+				serverState = structuredClone(validated);
+				serverEtag = `etag-${putRequests + 1}`;
+				const unnormalizedPutReply = structuredClone(rawServerState);
+				unnormalizedPutReply.preferences.maxTime = validated.preferences.maxTime;
+				return { state: unnormalizedPutReply, etag: serverEtag };
+			}
+		})
+	});
+
+	// Cached baseline prepare + online initialize stage 0 phantom entries and send 0 PUTs.
+	assert.equal(sync.controller.prepare(user), true);
+	await Promise.resolve();
+	await Promise.resolve();
+	assert.equal(sync.statuses.at(-1)?.pending, false);
+	assert.equal(sync.controller.snapshot(), null);
+
+	sync.controller.initialize(user, structuredClone(rawServerState), 'etag-1');
+	await Promise.resolve();
+	await Promise.resolve();
+	assert.equal(sync.statuses.at(-1)?.pending, false);
+	assert.equal(sync.controller.snapshot(), null);
+	assert.equal(putRequests, 0);
+
+	// Edit a single preference with un-normalized whitespace and sync: canonical viewState avoids duplicate journal writes and 1 PUT settles cleanly with 0 follow-up pending entries.
+	const singleEdit = structuredClone(sync.state);
+	singleEdit.preferences.maxTime = 25;
+	singleEdit.preferences.theme = '  saffron  ';
+	sync.controller.stage(singleEdit);
+	const firstWriteId = readPendingJournal(storage, user).records[0]?.pending.writeId;
+	assert.ok(firstWriteId);
+	assert.equal(sync.statuses.at(-1)?.pending, true);
+	sync.controller.stage(requireValidState(singleEdit), { echo: true });
+	assert.equal(readPendingJournal(storage, user).records[0]?.pending.writeId, firstWriteId);
+
+	await sync.controller.sync();
+	await Promise.resolve();
+	await Promise.resolve();
+	assert.equal(putRequests, 1);
+	assert.equal(sync.statuses.at(-1)?.pending, false);
+	assert.equal(sync.controller.snapshot(), null);
+	assert.equal(sync.state.preferences.maxTime, 25);
+	assert.equal(sync.state.pantry[0]?.id, '  pantry-eggs  ');
+	assert.equal(sync.state.recipes[0]?.id, '  recipe-1  ');
+	assert.equal(sync.state.meals[0]?.id, '  meal-1  ');
+	assert.equal(sync.state.meals[0]?.recipeId, '  recipe-1  ');
+	assert.equal(
+		sync.state.shopping.find((item) => item.id === '  shop-recipe-1  ')?.sourceKey,
+		'recipe:  recipe-1  '
+	);
+	assert.equal(sync.state.preferences.ratings?.['  recipe-1  '], 5);
+});
+
+function createReloadRng(seed: number): () => number {
+	let state = seed >>> 0;
+	return () => {
+		state = (state + 0x6d2b79f5) >>> 0;
+		let t = Math.imul(state ^ (state >>> 15), 1 | state);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
+function pickFrom<T>(items: readonly T[], rng: () => number): T {
+	return items[Math.floor(rng() * items.length)];
+}
+
+const RELOAD_DATES = ['2026-11-10', '2026-11-11', '2026-11-12', '2026-11-13'];
+const RELOAD_SLOTS = ['Breakfast', 'Lunch', 'Dinner'] as const;
+const RELOAD_UNITS = ['cup', 'piece', 'tbsp', 'lb'] as const;
+const RELOAD_MEAL_IDS = ['rm-0', 'rm-1', 'rm-2', 'rm-3', 'rm-4'];
+const RELOAD_SHOP_IDS = ['rs-0', 'rs-1', 'rs-2', 'rs-3', 'rs-4'];
+
+function mutateReloadMealsAndShopping(
+	current: AppState,
+	baseline: AppState,
+	rng: () => number
+): AppState {
+	const next = structuredClone(current);
+	const steps = 1 + Math.floor(rng() * 2);
+	for (let i = 0; i < steps; i += 1) {
+		const op = Math.floor(rng() * 8);
+		if (op <= 1 && next.recipes.length) {
+			const id = pickFrom(RELOAD_MEAL_IDS, rng);
+			const recipe = pickFrom(next.recipes, rng);
+			const meal: Meal = {
+				id,
+				date: pickFrom(RELOAD_DATES, rng),
+				slot: pickFrom(RELOAD_SLOTS, rng),
+				recipeId: recipe.id,
+				servings: 1 + Math.floor(rng() * 5)
+			};
+			const idx = next.meals.findIndex((entry) => entry.id === id);
+			if (idx === -1) next.meals.push(meal);
+			else next.meals[idx] = meal;
+		} else if (op === 2 && next.meals.length) {
+			const target = pickFrom(next.meals, rng);
+			target.servings = (target.servings % 6) + 1;
+			if (rng() < 0.4) {
+				target.completedAt = '2026-11-12T18:30:00.000Z';
+				target.leftoverServings = Math.floor(rng() * 3);
+			}
+		} else if (op === 3 && next.meals.length) {
+			next.meals.splice(Math.floor(rng() * next.meals.length), 1);
+		} else if (op === 4 && next.recipes.length > 2) {
+			const dropped = next.recipes[Math.floor(rng() * next.recipes.length)];
+			next.recipes = next.recipes.filter((recipe) => recipe.id !== dropped.id);
+			next.meals = next.meals.filter((meal) => meal.recipeId !== dropped.id);
+		} else if (op === 5) {
+			const id = pickFrom(RELOAD_SHOP_IDS, rng);
+			const found = next.shopping.find((item) => item.id === id);
+			if (!found) {
+				next.shopping.push({
+					id,
+					name: `Shop ${id}`,
+					quantity: 1 + Math.floor(rng() * 5),
+					unit: pickFrom(RELOAD_UNITS, rng),
+					checked: rng() < 0.4
+				});
+			} else {
+				found.checked = !found.checked;
+				found.quantity = Math.max(1, (found.quantity % 6) + 1);
+			}
+		} else if (op === 6 && next.shopping.length) {
+			next.shopping.splice(Math.floor(rng() * next.shopping.length), 1);
+		} else {
+			// Revert either a meal or shopping item back to baseline.
+			if (rng() < 0.5) {
+				const id = pickFrom(RELOAD_MEAL_IDS, rng);
+				const baseMeal = baseline.meals.find((entry) => entry.id === id);
+				const idx = next.meals.findIndex((entry) => entry.id === id);
+				if (!baseMeal) {
+					if (idx !== -1) next.meals.splice(idx, 1);
+				} else if (next.recipes.some((recipe) => recipe.id === baseMeal.recipeId)) {
+					if (idx === -1) next.meals.push(structuredClone(baseMeal));
+					else next.meals[idx] = structuredClone(baseMeal);
+				}
+			} else {
+				const id = pickFrom(RELOAD_SHOP_IDS, rng);
+				const baseShop = baseline.shopping.find((item) => item.id === id);
+				const idx = next.shopping.findIndex((item) => item.id === id);
+				if (!baseShop) {
+					if (idx !== -1) next.shopping.splice(idx, 1);
+				} else if (idx === -1) {
+					next.shopping.push(structuredClone(baseShop));
+				} else {
+					next.shopping[idx] = structuredClone(baseShop);
+				}
+			}
+		}
+	}
+	return next;
+}
+
+function sameIdSet<T extends { id: string }>(left: T[], right: T[]): boolean {
+	if (left.length !== right.length) return false;
+	const rightById = new Map(right.map((item) => [item.id, item]));
+	return left.every((item) => jsonEqual(item, rightById.get(item.id)));
+}
 
 function createReloadRng(seed: number): () => number {
 	let state = seed >>> 0;
