@@ -40,6 +40,11 @@ export function createModalPreloader<M extends Record<string, () => Promise<any>
 		return resolved.get(key) as Awaited<ReturnType<M[K]>> | undefined;
 	}
 
+	function seed<K extends Key>(key: K, value: Awaited<ReturnType<M[K]>>): void {
+		resolved.set(key, value);
+		cache.set(key, Promise.resolve(value));
+	}
+
 	function preload<K extends Key>(key: K): void {
 		void load(key).catch(() => {});
 	}
@@ -54,7 +59,7 @@ export function createModalPreloader<M extends Record<string, () => Promise<any>
 		return cache.has(key);
 	}
 
-	return { load, peek, preload, warm, has };
+	return { load, peek, seed, preload, warm, has };
 }
 
 /** Speculative idle and hover/focus warming runs only when online, Data Saver is off, and not on slow-2g/2g. */

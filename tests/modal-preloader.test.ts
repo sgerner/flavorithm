@@ -41,6 +41,13 @@ test('preloader deduplicates concurrent and repeated loads per modal key', async
 	assert.equal(preloader.peek('recipeImport'), undefined);
 	assert.equal(preloader.has('recipeDetail'), true);
 	assert.equal(preloader.has('recipeImport'), false);
+
+	const seededImport = { name: 'SeededImport' };
+	preloader.seed('recipeImport', seededImport);
+	assert.equal(preloader.peek('recipeImport'), seededImport);
+	assert.equal(preloader.has('recipeImport'), true);
+	assert.equal(await preloader.load('recipeImport'), seededImport);
+	assert.equal(importCalls, 0);
 });
 
 test('preloader evicts rejected promises so subsequent retry succeeds', async () => {
