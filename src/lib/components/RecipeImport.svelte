@@ -71,7 +71,11 @@
 		shouldOpenDraftNutrition,
 		validateRecipeDraft
 	} from '#lib/recipe-draft.ts';
-	import { extractRecipeUrlFromText, hasOnlyAttributedSourceUrl, parseStructuredRecipeText } from '#lib/recipe-scraper.ts';
+	import {
+		extractRecipeUrlFromText,
+		hasOnlyAttributedSourceUrl,
+		parseStructuredRecipeText
+	} from '#lib/recipe-scraper.ts';
 	import type { Recipe } from '#lib/types.ts';
 	import FormField from './FormField.svelte';
 	let {
@@ -189,7 +193,8 @@
 		const trimmed = session.text.trim();
 		if (!trimmed) return '';
 		if (STANDALONE_LINK_PATTERN.test(trimmed)) return trimmed;
-		if (hasOnlyAttributedSourceUrl(trimmed) || parseStructuredRecipeText(trimmed)) return '';		const extracted = extractRecipeUrlFromText(trimmed);
+		if (hasOnlyAttributedSourceUrl(trimmed) || parseStructuredRecipeText(trimmed)) return '';
+		const extracted = extractRecipeUrlFromText(trimmed);
 		return !extracted.hasUnsupportedScheme && extracted.urlCount === 1 && extracted.url
 			? extracted.url
 			: '';
@@ -236,7 +241,9 @@
 		const trimmedText = session.text.trim();
 		if (!trimmedText) return false;
 		if (STANDALONE_LINK_PATTERN.test(trimmedText)) return !validateRecipeLink(trimmedText);
-		if (hasOnlyAttributedSourceUrl(trimmedText) || parseStructuredRecipeText(trimmedText)) return false;		const extracted = extractRecipeUrlFromText(trimmedText);
+		if (hasOnlyAttributedSourceUrl(trimmedText) || parseStructuredRecipeText(trimmedText))
+			return false;
+		const extracted = extractRecipeUrlFromText(trimmedText);
 		return (
 			!extracted.hasUnsupportedScheme &&
 			extracted.urlCount === 1 &&
@@ -487,7 +494,8 @@
 	function cancelCoverUpload() {
 		if (!uploadingCover) return;
 		abortCoverUpload();
-		error = '';	}
+		error = '';
+	}
 	async function uploadCover(event: Event) {
 		const input = event.currentTarget as HTMLInputElement;
 		const file = input.files?.[0];
@@ -1505,7 +1513,8 @@
 						!session.text.trim() &&
 						!(session.adjustments ?? '').trim() &&
 						!session.photo)}
-				bind:this={captureSubmitButton}				use:busyAction={busy || reading || voiceBlocking}
+				bind:this={captureSubmitButton}
+				use:busyAction={busy || reading || voiceBlocking}
 				aria-busy={busy}
 				>{busy ? 'Making your draft…' : retryAvailable ? 'Try again' : 'Create recipe draft'}<Check
 					size={18}

@@ -2411,7 +2411,6 @@ export function buildStructuredRecipeDraft(
 		}
 	}
 	if (providedNutritionCount === 0) {
-
 		const trimmedYield = decodeRecipeText(source.yield).replace(/\s+/g, ' ').trim();
 		const nutritionSourceKind = sourceLabel === 'in the pasted text' ? 'pasted' : 'page';
 		const ambiguousYieldNote =
@@ -2419,7 +2418,6 @@ export function buildStructuredRecipeDraft(
 				? trimmedYield
 					? `Skipped ${nutritionSourceKind} nutrition because yield "${trimmedYield}" does not state a serving count; defaulted to 0 for review.`
 					: `Skipped ${nutritionSourceKind} nutrition because servings were not listed ${sourceLabel}; defaulted to 0 for review.`
-
 				: undefined;
 		notes.push(
 			source.nutritionNote ??
@@ -3301,7 +3299,6 @@ function consumeMetadataLine(
 	return true;
 }
 
-
 function isHashtagOnlyLine(line: string): boolean {
 	const trimmed = line.trim();
 	if (!trimmed.startsWith('#')) return false;
@@ -3577,7 +3574,6 @@ export function hasBoundaryRecipeAdjustmentDirective(rawText: string): boolean {
 	return false;
 }
 
-
 export function parseStructuredRecipeText(
 	rawText: string,
 	options?: ParseStructuredRecipeTextOptions
@@ -3648,7 +3644,8 @@ export function parseStructuredRecipeText(
 			}
 			if (section === 'notes') {
 				if (consumeTrailingSourceOrTagsLine(line, meta, markUnconsumedLink)) continue;
-				if (!/^[•*▪◦\-–—]/.test(line) && consumeMetadataLine(line, meta, markUnconsumedLink)) continue;
+				if (!/^[•*▪◦\-–—]/.test(line) && consumeMetadataLine(line, meta, markUnconsumedLink))
+					continue;
 				noteLines.push(line);
 				continue;
 			}
@@ -3700,7 +3697,6 @@ export function parseStructuredRecipeText(
 		const nonEmpty: string[] = [];
 		let trailingSection: 'body' | 'notes' | 'nutrition' = 'body';
 		for (const line of lines) {
-
 			if (!line) continue;
 			if (isHashtagOnlyLine(line)) continue;
 			const notesMatch = matchNotesSectionLine(line);
@@ -3718,7 +3714,8 @@ export function parseStructuredRecipeText(
 			}
 			if (trailingSection === 'notes') {
 				if (consumeTrailingSourceOrTagsLine(line, meta, markUnconsumedLink)) continue;
-				if (!/^[•*▪◦\-–—]/.test(line) && consumeMetadataLine(line, meta, markUnconsumedLink)) continue;
+				if (!/^[•*▪◦\-–—]/.test(line) && consumeMetadataLine(line, meta, markUnconsumedLink))
+					continue;
 				noteLines.push(line);
 				continue;
 			}
@@ -3728,11 +3725,11 @@ export function parseStructuredRecipeText(
 					!detectUnsupportedPastedNutritionBasis(line) &&
 					splitNutritionSegments(line).every((seg) => !parseSingleMacroSegment(seg)) &&
 					consumeMetadataLine(line, meta, markUnconsumedLink)
-				) continue;
+				)
+					continue;
 				nutritionLines.push(line);
 				continue;
 			}
-			if (isNotesOrNutritionHeading(line)) break;
 
 			if (consumeMetadataLine(line, meta, markUnconsumedLink)) continue;
 			nonEmpty.push(line);

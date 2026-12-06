@@ -469,7 +469,8 @@
 		hasBoundaryRecipeAdjustmentDirective,
 		hasOnlyAttributedSourceUrl,
 		parseStructuredRecipeText
-	} from '#lib/recipe-scraper.ts';	import {
+	} from '#lib/recipe-scraper.ts';
+	import {
 		applyApprovedNutrition,
 		applyGeneratedBatchSave,
 		applyImportedRecipeSave,
@@ -630,7 +631,6 @@
 			cuisine: selectedCuisine,
 
 			hideConflictingRecipes: shouldHideConflicts
-
 		})
 	);
 	function syncFilterOverflow() {
@@ -810,7 +810,6 @@
 			const currentFilter = filter;
 			const currentHidden = showHiddenRecipes;
 			const currentHideConflicts =
-
 				isRecipeBrowseView(currentPage) && hideConflictingRecipes && hasDietaryRestrictions;
 
 			const preferred = lastActivePill;
@@ -2354,7 +2353,6 @@
 	});
 	let baseFilteredRecipes = $derived.by(() =>
 		filterRecipes(
-
 			kitchen.recipes,
 			activeView,
 			{
@@ -9640,9 +9638,7 @@
 							><button
 								class="text-button"
 								type="button"
-
 								aria-label={prefixSafeLabel('Dismiss', 'scanned ingredients notice')}
-
 								use:focusHandoff={{
 									target: `button[aria-label="${ACTION_LABELS.scanIngredients}"], .pantry-summary div button`,
 									fallback: '#kitchen-content'
@@ -9860,6 +9856,7 @@
 								<div class="recipe-facet-picker">
 									<SearchPicker
 										compact
+										queryMode
 										label="Filter by tag or cuisine"
 										placeholder="Tag or cuisine…"
 										emptyMessage="No matching tags or cuisines."
@@ -9894,6 +9891,7 @@
 								{#if selectedCuisine.trim()}<button
 										type="button"
 										class="active-filter-chip"
+										data-facet-chip={`cuisine:${normalizeRecipeFacetKey(selectedCuisine)}`}
 										aria-label={`Cuisine: ${selectedCuisine}, remove filter`}
 										use:focusHandoff={{
 											row: '.active-filter-chip',
@@ -9910,6 +9908,7 @@
 								{#each selectedTags as activeTag (normalizeRecipeFacetKey(activeTag))}<button
 										type="button"
 										class="active-filter-chip"
+										data-facet-chip={`tag:${normalizeRecipeFacetKey(activeTag)}`}
 										aria-label={`Tag: ${activeTag}, remove filter`}
 										use:focusHandoff={{
 											row: '.active-filter-chip',
@@ -9970,9 +9969,9 @@
 									recipe,
 									kitchen.preferences
 								)}{@const cardLabels = recipeCardLabels.get(recipe.id)}{@const tagDisplay =
-					resolveRecipeCardTags(recipe.tags, selectedTags, {
-						expanded: Boolean(expandedCardTagIds[recipe.id])
-					})}{@const tagListId = `recipe-tags-${i}`}
+									resolveRecipeCardTags(recipe.tags, selectedTags, {
+										expanded: Boolean(expandedCardTagIds[recipe.id])
+									})}{@const tagListId = `recipe-tags-${i}`}
 								<article
 									class="recipe-card"
 									onpointerenter={() => warmModal('recipeDetail')}
@@ -10027,44 +10026,44 @@
 											</div>{/if}
 										<p>{recipe.description}</p>
 										{#if recipe.hidden || recipe.tags.length}<ul
-											class="recipe-tags"
-											id={tagDisplay.hasOverflow ? tagListId : undefined}
-										>
-											{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
-											{#each tagDisplay.visible as entry (entry.index)}<li>
-													<button
-														type="button"
-														class="recipe-badge"
-														class:active={entry.active}
-														aria-pressed={entry.active}
-														aria-label={cardLabels?.tags[entry.index] ||
-															prefixSafeLabel(entry.tag, 'tag filter', recipe.title)}
-														onclick={() => applyTagBadge(entry.tag)}>{entry.tag}</button
-													>
-												</li>{/each}
-											{#if tagDisplay.hasOverflow}<li>
-													<button
-														type="button"
-														class="recipe-badge recipe-tags-toggle"
-														aria-expanded={tagDisplay.expanded}
-														aria-controls={tagListId}
-														aria-label={tagDisplay.expanded
-															? (cardLabels?.fewerTags ??
-																prefixSafeLabel('Show fewer', 'tags', recipe.title))
-															: (cardLabels?.moreTags ??
-																prefixSafeLabel(
-																	`+${tagDisplay.hiddenCount} more`,
-																	'tags',
-																	recipe.title
-																))}
-														onclick={() => toggleCardTagExpansion(recipe.id)}
-														>{tagDisplay.expanded
-															? 'Show fewer'
-															: `+${tagDisplay.hiddenCount} more`}</button
-													>
-												</li>{/if}
-										</ul>{/if}
-									<div class="recipe-meta">
+												class="recipe-tags"
+												id={tagDisplay.hasOverflow ? tagListId : undefined}
+											>
+												{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
+												{#each tagDisplay.visible as entry (entry.index)}<li>
+														<button
+															type="button"
+															class="recipe-badge"
+															class:active={entry.active}
+															aria-pressed={entry.active}
+															aria-label={cardLabels?.tags[entry.index] ||
+																prefixSafeLabel(entry.tag, 'tag filter', recipe.title)}
+															onclick={() => applyTagBadge(entry.tag)}>{entry.tag}</button
+														>
+													</li>{/each}
+												{#if tagDisplay.hasOverflow}<li>
+														<button
+															type="button"
+															class="recipe-badge recipe-tags-toggle"
+															aria-expanded={tagDisplay.expanded}
+															aria-controls={tagListId}
+															aria-label={tagDisplay.expanded
+																? (cardLabels?.fewerTags ??
+																	prefixSafeLabel('Show fewer', 'tags', recipe.title))
+																: (cardLabels?.moreTags ??
+																	prefixSafeLabel(
+																		`+${tagDisplay.hiddenCount} more`,
+																		'tags',
+																		recipe.title
+																	))}
+															onclick={() => toggleCardTagExpansion(recipe.id)}
+															>{tagDisplay.expanded
+																? 'Show fewer'
+																: `+${tagDisplay.hiddenCount} more`}</button
+														>
+													</li>{/if}
+											</ul>{/if}
+										<div class="recipe-meta">
 											<span><Clock size={14} />{formatCompactRecipeTime(recipe)}</span
 											>{#if recipe.difficulty}<span><ChefHat size={14} />{recipe.difficulty}</span
 												>{/if}<span class="pantry-match"

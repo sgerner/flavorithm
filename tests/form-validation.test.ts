@@ -2361,12 +2361,16 @@ const pageHookCode = `
 		set recipeEditor(value: unknown) { recipeEditor = value as never; },
 		get importSession() { return importSession; },
 		set importSession(value: ImportSession) { importSession = value; },
+		get recipeImport() { return recipeImport; },
+		set recipeImport(value: unknown) { recipeImport = value as never; },
 		get toastUndo() { return statusStore.state.toast?.undo ?? null; },
 		openNewRecipe,
 		openRecipeEditor,
 		saveEditedRecipe,
 		saveImportedRecipe,
 		handleWindowKeydown,
+		requestModalClose,
+		handleModalEscape,
 		authenticate,
 		recover,
 		openOnboarding,
@@ -2477,12 +2481,15 @@ type PageFormApi = {
 	readonly editingRecipeMode: 'create' | 'edit';
 	recipeEditor: unknown;
 	importSession: importSessionMod.ImportSession;
+	recipeImport: { hasUnappliedInput: () => boolean } | undefined;
 	readonly toastUndo: (() => void) | null;
 	openNewRecipe: () => void;
 	openRecipeEditor: (recipe: Recipe) => void;
 	saveEditedRecipe: (recipe: Recipe) => void;
 	saveImportedRecipe: (recipe: Recipe) => void;
 	handleWindowKeydown: (event: KeyboardEvent) => void;
+	requestModalClose: () => void;
+	handleModalEscape: (event: KeyboardEvent) => void;
 	authenticate: (event: SubmitEvent) => Promise<void>;
 	recover: (event: SubmitEvent) => Promise<void>;
 	openOnboarding: () => void;
@@ -4943,7 +4950,6 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 					);
 			}
 		}
-
 
 		// Session hideConflictingRecipes toggle removes chicken conflicts on both Discover and Saved
 		// without mutating existing recipe records or removing saved bookmarks.

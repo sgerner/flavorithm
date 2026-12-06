@@ -6420,7 +6420,8 @@ test('mounted RecipeDetail and RecipeEditor enforce serving validation on Share/
 	}).body;
 	assert.match(validDetailHtml, />\s*Share<\/button>/);
 	assert.match(validDetailHtml, />\s*Duplicate<\/button>/);
-	assert.doesNotMatch(validDetailHtml, />\s*Edit<\/button>/);
+	assert.match(validDetailHtml, />\s*Edit<\/button>/);
+	assert.match(validDetailHtml, />\s*Delete<\/button>/);
 
 	const invalidDetailHtml = render(DetailServer, {
 		props: {

@@ -2079,9 +2079,11 @@ test('importRecipeFromUrl preserves exact skipped-nutrition notes across JSON-LD
 			'Skipped page nutrition because yield "1 loaf" does not state a serving count; defaulted to 0 for review.'
 		)
 	);
-	assert.ok(microdataSkippedResult.assumptions.includes(
+	assert.ok(
+		microdataSkippedResult.assumptions.includes(
 			'Note (not applied without AI): Add sesame seeds on top'
-		));
+		)
+	);
 });
 
 test('importing colon headings and HowToSection instructions sets sections without bogus Frosting rows and matches pantry stock', async () => {
@@ -5869,7 +5871,6 @@ test('POST /api/recipe-import extracts YouTube VideoObject and Instagram SocialM
 	const elapsedMs = performance.now() - startedAt;
 	assert.ok(elapsedMs < 100, `expected linear-time meta scan under 100ms, took ${elapsedMs}ms`);
 });
-
 
 test('structured URL imports with adjustments adapt via connected AI, skip stale source protein, enforce 2,000-char and SSRF bounds, and label unapplied notes without AI', async () => {
 	const adjustCook = await backend.registerUser(

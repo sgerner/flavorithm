@@ -470,7 +470,7 @@
 			const image = await uploadCoverBlob(body, {
 				signal: currentController.signal,
 				fetchImpl: fetch,
-			headers: identityHeaders(identity)
+				headers: identityHeaders(identity)
 			});
 			if (alive && generation === uploadGeneration && !currentController.signal.aborted) {
 				draft.image = image;

@@ -3128,8 +3128,6 @@ async function captureRecipe(
 		metaImage,
 
 		sourceName: siteName,
-		captureAdaptation: { userText, hasImage: Boolean(image) },
-
 		captureAdaptation: { userText: adaptationUserText, hasImage: Boolean(image) },
 
 		prefixAssumptions
@@ -3450,14 +3448,20 @@ export async function importRecipeFromUrl(
 			}
 			if (localCaptionDraft) {
 				const userNotes = combinedNotes
-					? stripDuplicateRecipeTitles(combinedNotes, [localCaptionDraft.recipe.title, ...pageTitles])
+					? stripDuplicateRecipeTitles(combinedNotes, [
+							localCaptionDraft.recipe.title,
+							...pageTitles
+						])
 					: [];
 				if (!userNotes.length && !trimmedAdjustments) return localCaptionDraft;
 				effectiveNotes = userNotes.join('\n');
 				const unappliedLines = trimmedAdjustments
 					? formatUnappliedImportNotes([
 							...userNotes,
-							...trimmedAdjustments.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+							...trimmedAdjustments
+								.split(/\r?\n/)
+								.map((line) => line.trim())
+								.filter(Boolean)
 						])
 					: userNotes;
 				localFallbackDraft = {
@@ -3469,7 +3473,10 @@ export async function importRecipeFromUrl(
 
 			const bodyText = htmlToRecipeText(loadedPage.html);
 			if (!bodyText && !fallbackMeta.captionText) {
-				throw new AIRequestError('The selected page does not contain readable recipe content.', 422);
+				throw new AIRequestError(
+					'The selected page does not contain readable recipe content.',
+					422
+				);
 			}
 			pageText = combineWebpageRecipeText({
 				metaTitle,
