@@ -1,6 +1,12 @@
 import type { Ingredient, Preferences, Recipe } from './types';
 import { seedRecipes } from './data.ts';
-import { normalizeName } from './domain.ts';
+
+import {
+	indexUsablePantry,
+	matchRecipePantry,
+	normalizeName,
+	type PantryLotIndex
+} from './domain.ts';
 import {
 	convertCompatibleQuantity,
 	expiryStatus,
@@ -3309,35 +3315,13 @@ function averageSignal(entries: RatedRecipe[], matches: (recipe: Recipe) => bool
 
 function pantryScores(
 	recipe: Recipe,
-	pantry: Map<string, { item: Ingredient; expiry: ReturnType<typeof expiryStatus> }[]>
+	pantry: PantryLotIndex,
+	now?: Date
 ): { available: number; expiring: number } {
-	const ingredients = recipe.ingredients.filter(
-		(item) => Number.isFinite(item.quantity) && item.quantity > 0 && item.unit.trim()
-	);
-	if (!ingredients.length) return { available: 0, expiring: 0 };
-
-	let availability = 0;
-	let expiringAvailability = 0;
-	for (const ingredient of ingredients) {
-		let quantityAvailable = 0;
-		let quantityExpiring = 0;
-		for (const { item, expiry } of pantry.get(normalizeIngredientName(ingredient.name)) ?? []) {
-			const compatibleQuantity = convertCompatibleQuantity(
-				item.quantity,
-				item.unit,
-				ingredient.unit
-			);
-			if (compatibleQuantity === undefined || compatibleQuantity <= 0) continue;
-			quantityAvailable += compatibleQuantity;
-			if (expiry === 'soon') quantityExpiring += compatibleQuantity;
-		}
-		availability += Math.min(1, quantityAvailable / ingredient.quantity);
-		expiringAvailability += Math.min(1, quantityExpiring / ingredient.quantity);
-	}
-
+	const match = matchRecipePantry(recipe, pantry, now);
 	return {
-		available: availability / ingredients.length,
-		expiring: expiringAvailability / ingredients.length
+		available: match.available,
+		expiring: match.expiring
 	};
 }
 
@@ -3354,10 +3338,11 @@ function learnedTimeSignal(recipe: Recipe, rated: RatedRecipe[]): number {
 
 function scoreRecipe(
 	recipe: Recipe,
-	pantryItems: Map<string, { item: Ingredient; expiry: ReturnType<typeof expiryStatus> }[]>,
+	pantryItems: PantryLotIndex,
 	preferences: Preferences,
 	rated: RatedRecipe[],
-	report: RecipeConflictReport
+	report: RecipeConflictReport,
+	now?: Date
 ): number {
 	let score = 0;
 	const rating = recipeRating(recipe, preferences);
@@ -3421,27 +3406,10 @@ function scoreRecipe(
 		score -= 20;
 	}
 
-	const pantryMatch = pantryScores(recipe, pantryItems);
+	const pantryMatch = pantryScores(recipe, pantryItems, now);
 	score += pantryMatch.available * 9;
 	score += pantryMatch.expiring * 4;
 	return score;
-}
-
-type PantryIndex = Map<string, { item: Ingredient; expiry: ReturnType<typeof expiryStatus> }[]>;
-
-function buildPantryIndex(pantry: Ingredient[], now: Date): PantryIndex {
-	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
-	const pantryIndex: PantryIndex = new Map();
-	for (const item of pantry) {
-		if (!Number.isFinite(item.quantity) || item.quantity <= 0) continue;
-		const expiry = expiryStatus(item.expires, safeNow);
-		if (expiry === 'expired' || (Boolean(item.expires?.trim()) && expiry === 'unknown')) continue;
-		const key = normalizeIngredientName(item.name);
-		const entries = pantryIndex.get(key) ?? [];
-		entries.push({ item, expiry });
-		pantryIndex.set(key, entries);
-	}
-	return pantryIndex;
 }
 
 function ratedSignals(recipes: Recipe[], preferences: Preferences): RatedRecipe[] {
@@ -3460,21 +3428,21 @@ export function rankPantryRecipes(
 	now: Date = new Date()
 ): Recipe[] {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
-	const pantryIndex = buildPantryIndex(pantry, safeNow);
+	const pantryIndex = indexUsablePantry(pantry, safeNow);
 	const matchIndex =
-		targetIngredients !== undefined ? buildPantryIndex(targetIngredients, safeNow) : pantryIndex;
+		targetIngredients !== undefined ? indexUsablePantry(targetIngredients, safeNow) : pantryIndex;
 	if (!matchIndex.size) return [];
 	const rated = ratedSignals(recipes, preferences);
 
 	return recipes
 		.flatMap((recipe, index) => {
-			const targetMatch = pantryScores(recipe, matchIndex);
+			const targetMatch = pantryScores(recipe, matchIndex, safeNow);
 			if (targetMatch.available <= 0) return [];
 			const report = evaluateRecipeConflicts(recipe, preferences);
 			const score =
 				targetMatch.available * 18 +
 				targetMatch.expiring * 8 +
-				scoreRecipe(recipe, pantryIndex, preferences, rated, report);
+				scoreRecipe(recipe, pantryIndex, preferences, rated, report, safeNow);
 			return [{ recipe, index, score, hasConflict: report.hasConflict }];
 		})
 		.sort(
@@ -3495,7 +3463,7 @@ export function rankRecipes(
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const includeConflicts = Boolean(options?.includeConflicts);
 	const rated = ratedSignals(recipes, preferences);
-	const pantryIndex = buildPantryIndex(pantry, safeNow);
+	const pantryIndex = indexUsablePantry(pantry, safeNow);
 	return recipes
 		.flatMap((recipe, index) => {
 			const report = evaluateRecipeConflicts(recipe, preferences);
@@ -3505,7 +3473,7 @@ export function rankRecipes(
 					recipe,
 					index,
 					hasConflict: report.hasConflict,
-					score: scoreRecipe(recipe, pantryIndex, preferences, rated, report)
+					score: scoreRecipe(recipe, pantryIndex, preferences, rated, report, safeNow)
 				}
 			];
 		})

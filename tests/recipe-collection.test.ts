@@ -50,6 +50,17 @@ import {
 	MAX_DRAFT_STEPS,
 	validateRecipeDraft
 } from '#lib/recipe-draft.ts';
+import {
+	applyRecipeBadgeFilter,
+	applyRecipeFacetOption,
+	isRecipeBrowseView,
+	isRecipeCuisineActive,
+	isRecipeTagActive,
+	PANTRY_RECIPE_FILTER,
+	removeRecipeTagFilter,
+	resolveRecipeBrowseView,
+	resolveRecipeFacetPickerDisplay
+} from '#lib/recipe-collection.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 const { validateAppState } = await import('#lib/server/db.ts');
@@ -1449,4 +1460,163 @@ test('createDuplicateRecipeDraft, finalizeManualRecipe, and formatRecipeShareTex
 	assert.match(shareText, /For serving:\n- 1 cup plain yogurt, room temperature/);
 	assert.match(shareText, /Braise:\n1\. Simmer chickpeas with spices\./);
 	assert.match(shareText, /Serve:\n2\. Spoon over warm flatbreads with yogurt\./);
+});
+
+test('pure browse helpers handle bookmark recency, detail badge toggles, cross-view handoffs, and multi-filter display', () => {
+	assert.equal(isRecipeBrowseView('discover'), true);
+	assert.equal(isRecipeBrowseView('saved'), true);
+	assert.equal(isRecipeBrowseView('planner'), false);
+	assert.equal(resolveRecipeBrowseView('saved'), 'saved');
+	assert.equal(resolveRecipeBrowseView('planner'), 'discover');
+	assert.equal(resolveRecipeBrowseView('shopping', 'saved'), 'saved');
+
+	assert.equal(isRecipeTagActive(['Soup', 'Quick'], '  soup '), true);
+	assert.equal(isRecipeTagActive(['Soup'], 'pasta'), false);
+	assert.deepEqual(removeRecipeTagFilter(['Soup', 'Quick'], 'SOUP'), ['Quick']);
+	assert.equal(isRecipeCuisineActive('Mediterranean', ' mediterranean '), true);
+	assert.equal(isRecipeCuisineActive('Mediterranean', 'Thai'), false);
+
+	assert.deepEqual(resolveRecipeFacetPickerDisplay({ tags: [], cuisine: '' }), {
+		count: 0,
+		value: '',
+		fallback: ''
+	});
+	assert.deepEqual(resolveRecipeFacetPickerDisplay({ tags: [], cuisine: 'Mediterranean' }), {
+		count: 1,
+		value: 'cuisine:mediterranean',
+		fallback: ''
+	});
+	assert.deepEqual(resolveRecipeFacetPickerDisplay({ tags: ['Vegetarian'], cuisine: '' }), {
+		count: 1,
+		value: 'tag:vegetarian',
+		fallback: ''
+	});
+	assert.deepEqual(
+		resolveRecipeFacetPickerDisplay({ tags: ['Vegetarian'], cuisine: 'Mediterranean' }),
+		{
+			count: 2,
+			value: '',
+			fallback: '2 filters active'
+		}
+	);
+
+	const facetItems = [
+		{ ...recipe('med-veg'), cuisine: 'Mediterranean', tags: ['vegetarian', 'quick'] }
+	];
+	const facetOptions = buildRecipeFacetPickerOptions(facetItems);
+	const pickedCuisine = applyRecipeFacetOption(facetOptions, 'cuisine:mediterranean', {
+		tags: [],
+		cuisine: ''
+	});
+	assert.deepEqual(pickedCuisine, { tags: [], cuisine: 'Mediterranean', changed: true });
+	const pickedTag = applyRecipeFacetOption(facetOptions, 'tag:vegetarian', {
+		tags: pickedCuisine.tags,
+		cuisine: pickedCuisine.cuisine
+	});
+	assert.deepEqual(pickedTag, {
+		tags: ['vegetarian'],
+		cuisine: 'Mediterranean',
+		changed: true
+	});
+	assert.deepEqual(applyRecipeFacetOption(facetOptions, 'all', pickedTag), {
+		tags: [],
+		cuisine: '',
+		changed: true
+	});
+	assert.deepEqual(applyRecipeFacetOption(facetOptions, 'unknown', pickedTag), {
+		tags: ['vegetarian'],
+		cuisine: 'Mediterranean',
+		changed: false
+	});
+
+	// Clicking an active badge in RecipeDetail toggles it off and reveals hidden recipes if needed
+	const toggledOffFromDetail = applyRecipeBadgeFilter({
+		page: 'saved',
+		state: {
+			filter: 'Quick & easy',
+			query: 'pasta',
+			showHiddenRecipes: false,
+			tags: ['vegetarian', 'quick'],
+			cuisine: 'Mediterranean',
+			hideConflictingRecipes: true
+		},
+		kind: 'cuisine',
+		value: 'mediterranean',
+		fromDetail: true,
+		recipeHidden: true
+	});
+	assert.equal(toggledOffFromDetail.view, 'saved');
+	assert.equal(toggledOffFromDetail.crossedViews, false);
+	assert.deepEqual(toggledOffFromDetail.state, {
+		filter: 'Quick & easy',
+		query: 'pasta',
+		showHiddenRecipes: true,
+		tags: ['vegetarian', 'quick'],
+		cuisine: '',
+		hideConflictingRecipes: true
+	});
+
+	// Leaving a non-browse view (e.g. planner) clears stale query, filter, and hideConflictingRecipes
+	const fromPlanner = applyRecipeBadgeFilter({
+		page: 'planner',
+		state: {
+			filter: 'High protein',
+			query: 'stale-search',
+			showHiddenRecipes: false,
+			tags: [],
+			cuisine: '',
+			hideConflictingRecipes: true
+		},
+		kind: 'tag',
+		value: 'pasta',
+		fromDetail: true,
+		recipeHidden: false
+	});
+	assert.equal(fromPlanner.view, 'discover');
+	assert.equal(fromPlanner.crossedViews, true);
+	assert.deepEqual(fromPlanner.state, {
+		filter: DEFAULT_RECIPE_FILTER,
+		query: '',
+		showHiddenRecipes: false,
+		tags: ['pasta'],
+		cuisine: '',
+		hideConflictingRecipes: false
+	});
+
+	// Bookmarking promotes newly saved recipes to index 0 (removing sampleSaved) while unbookmarking updates in place
+	const initialCollection = [
+		{ ...recipe('first'), saved: true, sampleSaved: true },
+		{ ...recipe('second'), saved: false, sampleSaved: false },
+		{ ...recipe('third'), saved: true }
+	];
+	assert.equal(toggleSavedRecipe(initialCollection, 'missing'), null);
+
+	const bookmarked = toggleSavedRecipe(initialCollection, 'second');
+	assert.ok(bookmarked);
+	assert.equal(bookmarked.saved, true);
+	assert.deepEqual(
+		bookmarked.recipes.map((r) => r.id),
+		['second', 'first', 'third']
+	);
+	assert.equal('sampleSaved' in bookmarked.recipes[0]!, false);
+	assert.deepEqual(
+		sortRecipes(bookmarked.recipes, 'recent').map((r) => r.id),
+		['second', 'first', 'third']
+	);
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: bookmarked.recipes }));
+
+	const unbookmarkedInPlace = toggleSavedRecipe(bookmarked.recipes, 'third');
+	assert.ok(unbookmarkedInPlace);
+	assert.equal(unbookmarkedInPlace.saved, false);
+	assert.deepEqual(
+		unbookmarkedInPlace.recipes.map((r) => r.id),
+		['second', 'first', 'third']
+	);
+	assert.equal(unbookmarkedInPlace.recipes[2]?.saved, false);
+
+	const sampleUnbookmarked = toggleSavedRecipe(unbookmarkedInPlace.recipes, 'first');
+	assert.ok(sampleUnbookmarked);
+	assert.equal(sampleUnbookmarked.saved, false);
+	assert.equal('sampleSaved' in sampleUnbookmarked.recipes[1]!, false);
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: sampleUnbookmarked.recipes }));
 });

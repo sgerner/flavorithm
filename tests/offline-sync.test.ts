@@ -6,6 +6,7 @@ import { buildShoppingList } from '../src/lib/domain.ts';
 import {
 	completeMeal,
 	completeRecipe,
+	deleteShoppingRow,
 	reconcileShoppingList,
 	refreshRangeShopping,
 	transferPurchasedItemsToPantry,
@@ -14,6 +15,7 @@ import {
 import {
 	captureJournalWriterRefs,
 	clearPendingJournalRecords,
+	cloneSnapshot,
 	composePendingKitchenJournal,
 	filterUnfoldedJournalRecords,
 	isKitchenState,
@@ -30,7 +32,7 @@ import {
 	writePending,
 	writePendingJournal
 } from '../src/lib/offline-sync.ts';
-import { validateKitchenState } from '../src/lib/state-schema.ts';
+import { isStrictlyNormalizedKitchenState, validateKitchenState } from '../src/lib/state-schema.ts';
 import type { AppState, Meal, Recipe } from '../src/lib/types.ts';
 
 test('offline snapshots are isolated by both account and household', () => {
@@ -1147,6 +1149,23 @@ test('isKitchenState shares the server appState schema without drift', async () 
 		assert.equal(isKitchenState(badNumber), false);
 		assert.equal(validateAppState(badNumber), null);
 	}
+
+	const badReqKey = structuredClone(valid);
+	badReqKey.shopping[0].requirementKey = 'k'.repeat(261);
+	assert.equal(isKitchenState(badReqKey), false);
+	assert.equal(validateAppState(badReqKey), null);
+
+	const badReqQty = structuredClone(valid);
+	badReqQty.shopping[0].requirementQuantity = -1;
+	assert.equal(isKitchenState(badReqQty), false);
+	assert.equal(validateAppState(badReqQty), null);
+
+	const badDismissed = {
+		...structuredClone(valid),
+		dismissedShopping: { 'week:2026-04-01': { 'lemons::count': 'yes' } }
+	};
+	assert.equal(isKitchenState(badDismissed), false);
+	assert.equal(validateAppState(badDismissed), null);
 });
 
 test('quarantine slots bound suffix and payload growth and expose entries for backup recovery', () => {
@@ -2085,7 +2104,7 @@ test('uncontended optimistic save against /api/state runs 0 GETs, 1 PUT, 4 SQLit
 	};
 
 	const originalPrepare = DatabaseSync.prototype.prepare;
-	const originalSafeParse = appStateSchema.safeParse.bind(appStateSchema);
+	const originalSafeParse = appStateSchema.safeParse;
 	let sqliteStatements = 0;
 	let serverSafeParses = 0;
 	let inServerRoute = false;
@@ -2103,9 +2122,9 @@ test('uncontended optimistic save against /api/state runs 0 GETs, 1 PUT, 4 SQLit
 		}
 		return stmt;
 	};
-	appStateSchema.safeParse = ((value: unknown) => {
+	appStateSchema.safeParse = ((value: unknown, params?: unknown) => {
 		if (inServerRoute) serverSafeParses += 1;
-		return originalSafeParse(value);
+		return originalSafeParse.call(appStateSchema, value, params as never);
 	}) as typeof appStateSchema.safeParse;
 
 	const transport = {
@@ -3066,6 +3085,107 @@ test('mergeKitchenStates preserves omitted leftoverServings on completed meals s
 	assert.equal('leftoverServings' in currentState.meals[0], false);
 });
 
+test('edited shopping items validate and converge cleanly across three-way merge and journal retirement', () => {
+	const values = new Map<string, string>();
+	const storage = {
+		getItem: (key: string) => values.get(key) ?? null,
+		setItem: (key: string, value: string) => {
+			values.set(key, value);
+		},
+		removeItem: (key: string) => {
+			values.delete(key);
+		}
+	};
+	const user = { id: 'u1', householdId: 'h1', name: 'Alex', email: 'alex@example.test' };
+	const base = createNewUserState();
+	const avoToast: Recipe = {
+		...base.recipes[0],
+		id: 'avo-toast',
+		title: 'Avocado Toast',
+		servings: 2,
+		ingredients: [{ name: 'avocado', quantity: 2, unit: 'each' }],
+		saved: true
+	};
+	base.recipes = [avoToast, ...base.recipes.slice(1)];
+	base.meals = [
+		{ id: 'tue-avo', date: '2026-10-20', slot: 'Lunch', recipeId: avoToast.id, servings: 2 }
+	];
+	base.shopping = [
+		{
+			id: 'gen-avo',
+			name: 'avocado',
+			quantity: 2,
+			unit: 'each',
+			checked: false,
+			category: 'Produce',
+			sourceKey: 'week:2026-10-19',
+			restockQuantity: 4,
+			restockUnit: 'each',
+			restockSample: false,
+			requirementKey: 'avocado::count',
+			requirementQuantity: 2
+		}
+	];
+
+	const local = structuredClone(base);
+	local.shopping[0] = {
+		id: 'gen-avo',
+		name: 'avocado',
+		quantity: 0.123456,
+		unit: 'bag',
+		checked: false,
+		category: 'Produce',
+		sourceKey: 'week:2026-10-19',
+		restockQuantity: 4,
+		restockUnit: 'each',
+		restockSample: false,
+		requirementKey: 'avocado::count',
+		requirementQuantity: 2,
+		customized: true
+	};
+
+	assert.equal(isKitchenState(local), true);
+	assert.equal(isStrictlyNormalizedKitchenState(local), true);
+	const corruptLegacy = structuredClone(local);
+	corruptLegacy.shopping[0].requirementKey = 'avocado\u0000count';
+	assert.equal(isKitchenState(corruptLegacy), false);
+	assert.equal(isStrictlyNormalizedKitchenState(corruptLegacy), false);
+
+	const serverValidated = validateKitchenState(local);
+	assert.ok(serverValidated);
+	assert.equal(JSON.stringify(serverValidated), JSON.stringify(local));
+
+	writePending(storage, {
+		userId: user.id,
+		householdId: user.householdId,
+		base,
+		local,
+		etag: 'v1',
+		updatedAt: 10
+	});
+	const loaded = readPendingJournal(storage, user);
+	assert.equal(loaded.records.length, 1);
+
+	const mergedWithServer = mergePendingKitchenJournal(loaded.records, serverValidated);
+	assert.equal(mergedWithServer.conflicts.length, 0);
+	assert.equal(JSON.stringify(mergedWithServer.state), JSON.stringify(serverValidated));
+
+	// Concurrent peer meal plan refresh keeps customized unchecked shopping pin in place without false conflicts.
+	const remotePlanned = structuredClone(base);
+	remotePlanned.meals[0].servings = 4;
+	remotePlanned.shopping = reconcileShoppingList(
+		remotePlanned.shopping,
+		buildShoppingList([avoToast], remotePlanned.pantry, remotePlanned.meals),
+		'week:2026-10-19'
+	);
+	const mergedWithPlanRefresh = mergeKitchenStates(base, local, remotePlanned);
+	assert.equal(mergedWithPlanRefresh.conflicts.length, 0);
+	assert.equal(mergedWithPlanRefresh.state.shopping.length, 1);
+	assert.equal(mergedWithPlanRefresh.state.shopping[0].quantity, 0.123456);
+	assert.equal(mergedWithPlanRefresh.state.shopping[0].unit, 'bag');
+	assert.equal(mergedWithPlanRefresh.state.shopping[0].customized, true);
+});
+
 test('jsonEqual ignores key order and undefined properties while preserving JSON null/array/number/toJSON semantics', () => {
 	// Key order differs from JSON.stringify, while representing the same JSON object.
 	const orderedA = { id: 'p-1', name: 'flour', quantity: 4, nested: { a: 1, b: 2 } };
@@ -3655,6 +3775,175 @@ test('property: concurrent and folded multi-writer meal and shopping DAGs preser
 		assert.equal(synced.saved, true);
 		assert.ok(uploaded);
 	}
+});
+
+test('offline journal validates shopping provenance fields and merges disjoint dismissedShopping tombstones', () => {
+	const values = new Map<string, string>();
+	const storage = {
+		get length() {
+			return values.size;
+		},
+		key: (index: number) => [...values.keys()][index] ?? null,
+		getItem: (key: string) => values.get(key) ?? null,
+		setItem: (key: string, value: string) => {
+			values.set(key, value);
+		},
+		removeItem: (key: string) => {
+			values.delete(key);
+		}
+	};
+	const user = { id: 'cook', householdId: 'home', name: 'Cook', email: 'cook@example.test' };
+	const base = createNewUserState();
+	const local = structuredClone(base);
+	local.shopping = [
+		{
+			id: 'generated-oil',
+			name: 'olive oil',
+			quantity: 1,
+			unit: 'cup',
+			checked: false,
+			category: 'Pantry',
+			sourceKey: 'week:2026-10-19',
+			requirementKey: 'olive oil::volume',
+			requirementQuantity: 15,
+			customized: true
+		}
+	];
+	local.dismissedShopping = {
+		'week:2026-10-19': { 'garlic::count:clove': true }
+	};
+	assert.equal(isKitchenState(local), true);
+	assert.deepEqual(validateKitchenState(local), local);
+
+	const stepTwo = structuredClone(local);
+	stepTwo.dismissedShopping = {
+		'week:2026-10-19': {
+			'garlic::count:clove': true,
+			'shallot::count': true
+		}
+	};
+
+	writePendingJournal(storage, {
+		userId: user.id,
+		householdId: user.householdId,
+		base,
+		local,
+		etag: 'v1',
+		createdAt: 1,
+		updatedAt: 1,
+		writerId: 'tab-provenance'
+	});
+	writePendingJournal(storage, {
+		userId: user.id,
+		householdId: user.householdId,
+		base: local,
+		local: stepTwo,
+		etag: 'v1',
+		createdAt: 2,
+		updatedAt: 2,
+		writerId: 'tab-provenance-followup'
+	});
+	const journal = readPendingJournal(storage, user);
+	assert.equal(journal.error, '');
+	assert.equal(journal.records.length, 2);
+
+	const remote = structuredClone(base);
+	remote.dismissedShopping = {
+		'week:2026-10-19': { 'onion::count': true }
+	};
+	const merged = mergePendingKitchenJournal(journal.records, remote);
+	assert.deepEqual(merged.conflicts, []);
+	assert.deepEqual(merged.state.dismissedShopping, {
+		'week:2026-10-19': {
+			'garlic::count:clove': true,
+			'shallot::count': true,
+			'onion::count': true
+		}
+	});
+	assert.equal(merged.state.shopping[0]?.customized, true);
+	assert.equal(merged.state.shopping[0]?.requirementKey, 'olive oil::volume');
+
+	// Post-merge meal-plan reconciliation (#123) honors dismissedShopping tombstones and retains
+	// user-customized rows while a peer updates meals in the same scope.
+	const now = new Date('2026-10-20T12:00:00Z');
+	const scope = 'week:2026-10-19';
+	const recipe: Recipe = {
+		...createInitialState().recipes[0],
+		id: 'stir-fry',
+		servings: 2,
+		ingredients: [
+			{ name: 'onion', quantity: 2, unit: 'each' },
+			{ name: 'green beans', quantity: 12, unit: 'oz' }
+		],
+		saved: true
+	};
+	const planBase = createNewUserState();
+	planBase.recipes = [recipe];
+	planBase.meals = [
+		{ id: 'tue', date: '2026-10-20', slot: 'Dinner', recipeId: recipe.id, servings: 2 }
+	];
+	planBase.shopping = reconcileShoppingList(
+		[],
+		buildShoppingList(planBase.recipes, planBase.pantry, planBase.meals, now),
+		scope
+	);
+	const onionId = planBase.shopping.find((item) => item.name === 'onion')!.id;
+	const afterDismiss = deleteShoppingRow(planBase, onionId, now);
+	const localCustom: AppState = {
+		...structuredClone(planBase),
+		shopping: afterDismiss.shopping.map((item) =>
+			item.name === 'green beans' ? { ...item, quantity: 1, unit: 'bag', customized: true } : item
+		),
+		dismissedShopping: afterDismiss.dismissedShopping
+	};
+	const remoteMealAdded = upsertMeal(
+		structuredClone(planBase),
+		{ id: 'fri', date: '2026-10-23', slot: 'Dinner', recipeId: recipe.id, servings: 2 },
+		now
+	);
+	const reconciledMerge = mergeKitchenStates(planBase, localCustom, remoteMealAdded);
+	assert.deepEqual(reconciledMerge.conflicts, []);
+	assert.deepEqual(reconciledMerge.state.dismissedShopping, {
+		[scope]: { 'onion::count': true }
+	});
+	assert.equal(
+		reconciledMerge.state.shopping.some((item) => item.name === 'onion'),
+		false
+	);
+	const mergedBeans = reconciledMerge.state.shopping.find((item) => item.name === 'green beans');
+	assert.equal(mergedBeans?.quantity, 1);
+	assert.equal(mergedBeans?.unit, 'bag');
+	assert.equal(mergedBeans?.customized, true);
+});
+
+test('cloneSnapshot deep-clones plain objects, proxies, Dates, circular graphs, and __proto__ keys safely', () => {
+	const parsedWithProto = JSON.parse(
+		'{"__proto__":{"polluted":true},"nested":["a",1,null]}'
+	) as Record<string, unknown>;
+	const clonedProto = cloneSnapshot(parsedWithProto);
+	assert.equal(({} as { polluted?: boolean }).polluted, undefined);
+	assert.equal(Object.getPrototypeOf(clonedProto), Object.prototype);
+	assert.deepEqual(Object.getOwnPropertyDescriptor(clonedProto, '__proto__')?.value, {
+		polluted: true
+	});
+	assert.notEqual(clonedProto.nested, parsedWithProto.nested);
+
+	const proxied = new Proxy({ id: 'p1', tags: ['quick'] }, {});
+	const unproxied = cloneSnapshot(proxied);
+	unproxied.tags.push('saved');
+	assert.deepEqual(proxied.tags, ['quick']);
+
+	const stamp = new Date('2026-10-22T18:00:00.000Z');
+	const clonedDate = cloneSnapshot({ stamp });
+	assert.ok(clonedDate.stamp instanceof Date);
+	assert.notEqual(clonedDate.stamp, stamp);
+	assert.equal(clonedDate.stamp.toISOString(), stamp.toISOString());
+
+	const cyclic: Record<string, unknown> = { label: 'loop' };
+	cyclic.self = cyclic;
+	const clonedCyclic = cloneSnapshot(cyclic);
+	assert.notEqual(clonedCyclic, cyclic);
+	assert.equal(clonedCyclic.self, clonedCyclic);
 });
 
 test('partial-handoff disjoint edits on offline recipes, pantry items, ratings, and reasoning merge without false Removed conflicts', () => {

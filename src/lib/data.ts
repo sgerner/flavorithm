@@ -397,11 +397,11 @@ export const defaultPreferences: Preferences = {
 function cloneSeedRecipe(recipe: Recipe, overrides?: Partial<Recipe>): Recipe {
 	return {
 		...recipe,
+		tags: [...recipe.tags],
 		ingredients: recipe.ingredients.map((ingredient) => ({ ...ingredient })),
 		steps: [...recipe.steps],
 		...(recipe.stepSections ? { stepSections: [...recipe.stepSections] } : {}),
-		tags: [...recipe.tags],
-		...(recipe.nutrition ? { nutrition: { ...recipe.nutrition } } : {}),
+		nutrition: { ...recipe.nutrition },
 		...(recipe.importNotes ? { importNotes: [...recipe.importNotes] } : {}),
 		...overrides
 	};
@@ -410,8 +410,9 @@ function cloneSeedRecipe(recipe: Recipe, overrides?: Partial<Recipe>): Recipe {
 function cloneDefaultPreferences(): Preferences {
 	return {
 		...defaultPreferences,
-		...(defaultPreferences.ratings ? { ratings: { ...defaultPreferences.ratings } } : {}),
-		...(defaultPreferences.reasoning ? { reasoning: { ...defaultPreferences.reasoning } } : {})
+		...(defaultPreferences.cuisines ? { cuisines: [...defaultPreferences.cuisines] } : {}),
+		...(defaultPreferences.reasoning ? { reasoning: { ...defaultPreferences.reasoning } } : {}),
+		...(defaultPreferences.ratings ? { ratings: { ...defaultPreferences.ratings } } : {})
 	};
 }
 
