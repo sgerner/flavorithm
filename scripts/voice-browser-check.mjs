@@ -286,8 +286,10 @@ try {
 		try {
 			const res = await fetch(`http://127.0.0.1:${cdpPort}/json/list`);
 			if (res.ok) {
+				const rawTargets = await res.json();
+				if (!Array.isArray(rawTargets)) continue;
 				/** @type {Array<{ type?: string; url?: string; webSocketDebuggerUrl?: string }>} */
-				const targets = await res.json();
+				const targets = rawTargets;
 				const pageTarget = targets.find(
 					(item) =>
 						item.type === 'page' &&

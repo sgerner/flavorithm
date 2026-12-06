@@ -53,12 +53,14 @@ import {
 import {
 	applyRecipeBadgeFilter,
 	applyRecipeFacetOption,
+	DEFAULT_CARD_TAG_LIMIT,
 	isRecipeBrowseView,
 	isRecipeCuisineActive,
 	isRecipeTagActive,
 	PANTRY_RECIPE_FILTER,
 	removeRecipeTagFilter,
 	resolveRecipeBrowseView,
+	resolveRecipeCardTags,
 	resolveRecipeFacetPickerDisplay
 } from '#lib/recipe-collection.ts';
 
@@ -850,7 +852,67 @@ test('listRecipeTags and listRecipeCuisines aggregate case-insensitively with vi
 	assert.equal(pickerOptions[0]?.selected, false);
 	assert.equal(pickerOptions.find((o) => o.id === 'cuisine:thai')?.selected, true);
 	assert.equal(pickerOptions.find((o) => o.id === 'tag:soup')?.selected, true);
-	assert.equal(pickerOptions.find((o) => o.id === 'tag:quick')?.detail, 'Tag · 2 recipes');
+	assert.equal(pickerOptions.find((o) => o.id === 'tag:quick')?.detail, 'Tag · 1 recipe');
+	assert.equal(
+		pickerOptions.find((o) => o.id === 'tag:noodles'),
+		undefined
+	);
+
+	// Cuisines count across active tags (retaining alternate cuisines), while tags count conjunctively across active cuisine + active tags
+	const multiCuisineItems = [
+		...discoverVisible,
+		{
+			...recipe('r-italian-soup'),
+			title: 'Tuscan Bean Soup',
+			cuisine: 'Italian',
+			tags: ['Soup', 'vegetarian'],
+			saved: true,
+			hidden: false
+		},
+		{
+			...recipe('r-mexican-tacos'),
+			title: 'Street Corn Tacos',
+			cuisine: 'Mexican',
+			tags: ['tacos', 'vegetarian'],
+			saved: false,
+			hidden: false
+		}
+	];
+	const scopedWithThaiAndSoup = buildRecipeFacetPickerOptions(multiCuisineItems, {
+		tags: ['soup'],
+		cuisine: 'thai'
+	});
+	// Alternate cuisine 'Italian' matches active tag 'soup' so it stays visible with count 1; 'Mexican' has 0 'soup' matches so it is omitted
+	assert.equal(
+		scopedWithThaiAndSoup.find((o) => o.id === 'cuisine:italian')?.detail,
+		'Cuisine · 1 recipe'
+	);
+	assert.equal(
+		scopedWithThaiAndSoup.find((o) => o.id === 'cuisine:thai')?.detail,
+		'Cuisine · 1 recipe'
+	);
+	assert.equal(
+		scopedWithThaiAndSoup.find((o) => o.id === 'cuisine:mexican'),
+		undefined
+	);
+	// 'vegetarian' only appears on Italian soup, not Thai soup, so conjunctive tag scoping omits it while Thai is selected
+	assert.equal(
+		scopedWithThaiAndSoup.find((o) => o.id === 'tag:vegetarian'),
+		undefined
+	);
+
+	// Active zero-match selections remain visible so users can see and toggle them off
+	const zeroMatchActive = buildRecipeFacetPickerOptions(multiCuisineItems, {
+		tags: ['gluten-free'],
+		cuisine: 'French'
+	});
+	assert.equal(
+		zeroMatchActive.find((o) => o.id === 'cuisine:french')?.detail,
+		'Cuisine · 0 recipes'
+	);
+	assert.equal(zeroMatchActive.find((o) => o.id === 'cuisine:french')?.selected, true);
+	assert.equal(zeroMatchActive.find((o) => o.id === 'tag:gluten-free')?.detail, 'Tag · 0 recipes');
+	assert.equal(zeroMatchActive.find((o) => o.id === 'tag:gluten-free')?.selected, true);
 });
 
 test('filterRecipes and sortRecipes support custom tags, cuisines, and all five sort modes', () => {
@@ -1619,6 +1681,154 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 	assert.equal(sampleUnbookmarked.saved, false);
 	assert.equal('sampleSaved' in sampleUnbookmarked.recipes[1]!, false);
 	assert.ok(validateAppState({ ...createNewUserState(), recipes: sampleUnbookmarked.recipes }));
+});
+
+test('sortRecipes demotes dietary conflicts across title, recent, time, and rating sorts and keeps recency within each conflict tier', () => {
+	const chicken = seedRecipes.find((r) => r.id === 'lemon-herb-chicken')!;
+	const tofu = seedRecipes.find((r) => r.id === 'maple-chili-tofu')!;
+	const dal = seedRecipes.find((r) => r.id === 'coconut-red-lentil-dal')!;
+	const salmon = seedRecipes.find((r) => r.id === 'sesame-salmon-bowls')!;
+	assert.ok(chicken && tofu && dal && salmon);
+
+	const veganPrefs = {
+		...createNewUserState().preferences,
+		diet: 'vegan' as const,
+		ratings: {
+			[chicken.id]: 5,
+			[salmon.id]: 5,
+			[tofu.id]: 4,
+			[dal.id]: 3
+		}
+	};
+
+	const savedList: Recipe[] = [
+		{ ...structuredClone(chicken), time: 15, saved: true },
+		{ ...structuredClone(tofu), time: 25, saved: true },
+		{ ...structuredClone(salmon), time: 18, saved: true },
+		{ ...structuredClone(dal), time: 35, saved: true }
+	];
+
+	// Title (A-Z): safe vegan dishes precede conflicting dishes even when conflicts sort earlier alphabetically
+	assert.deepEqual(
+		sortRecipes(savedList, 'title', { preferences: veganPrefs }).map((r) => r.title),
+		[dal.title, tofu.title, chicken.title, salmon.title]
+	);
+
+	// Cooking time: fastest safe dishes precede faster conflicting dishes
+	assert.deepEqual(
+		sortRecipes(savedList, 'time', { preferences: veganPrefs }).map((r) => r.id),
+		[tofu.id, dal.id, chicken.id, salmon.id]
+	);
+
+	// Highest rated: top-rated safe dishes precede 5-star conflicting dishes
+	assert.deepEqual(
+		sortRecipes(savedList, 'rating', { preferences: veganPrefs }).map((r) => r.id),
+		[tofu.id, dal.id, chicken.id, salmon.id]
+	);
+
+	// Recently added: preserves newest-first order within safe tier then within conflict tier
+	assert.deepEqual(
+		sortRecipes(savedList, 'recent', { preferences: veganPrefs }).map((r) => r.id),
+		[tofu.id, dal.id, chicken.id, salmon.id]
+	);
+
+	// Bookmarking an older conflicting or safe recipe places it at the front of its conflict tier
+	const withUnsavedSalmon: Recipe[] = [
+		{ ...structuredClone(dal), saved: true },
+		{ ...structuredClone(chicken), saved: true },
+		{ ...structuredClone(salmon), saved: false },
+		{ ...structuredClone(tofu), saved: false }
+	];
+	const salmonSaved = toggleSavedRecipe(withUnsavedSalmon, salmon.id);
+	assert.ok(salmonSaved);
+	assert.deepEqual(
+		sortRecipes(salmonSaved.recipes, 'recent', { preferences: veganPrefs }).map((r) => r.id),
+		[dal.id, tofu.id, salmon.id, chicken.id]
+	);
+	const tofuSaved = toggleSavedRecipe(salmonSaved.recipes, tofu.id);
+	assert.ok(tofuSaved);
+	assert.deepEqual(
+		sortRecipes(tofuSaved.recipes, 'recent', { preferences: veganPrefs }).map((r) => r.id),
+		[tofu.id, dal.id, salmon.id, chicken.id]
+	);
+
+	// Without active restrictions, Title (A-Z) and Recently added keep pure alphabetical / array order
+	const unrestrictedPrefs = createNewUserState().preferences;
+	assert.deepEqual(
+		sortRecipes(savedList, 'title', { preferences: unrestrictedPrefs }).map((r) => r.title),
+		[dal.title, chicken.title, tofu.title, salmon.title]
+	);
+	assert.deepEqual(
+		sortRecipes(savedList, 'recent', { preferences: unrestrictedPrefs }).map((r) => r.id),
+		[chicken.id, tofu.id, salmon.id, dal.id]
+	);
+
+	// Saving an unsaved recipe via applyEditedRecipe also promotes it to index 0
+	const editTarget = cloneRecipe(tofuSaved.recipes.find((r) => r.id === chicken.id)!);
+	editTarget.saved = false;
+	const listWithUnsavedTail = [cloneRecipe(dal), cloneRecipe(tofu), cloneRecipe(editTarget)];
+	const editedSaved = applyEditedRecipe(listWithUnsavedTail, cloneRecipe(editTarget), {
+		...cloneRecipe(editTarget),
+		description: 'Saved via editor'
+	});
+	assert.equal(editedSaved.status, 'merged');
+	assert.deepEqual(
+		editedSaved.recipes.map((r) => r.id),
+		[chicken.id, dal.id, tofu.id]
+	);
+});
+
+test('resolveRecipeCardTags caps collapsed cards at 4 tags, promotes active tags stably, and expands up to 30 tags', () => {
+	assert.equal(DEFAULT_CARD_TAG_LIMIT, 4);
+
+	const shortTags = resolveRecipeCardTags(['vegan', 'soup', 'quick', 'comfort'], [], {
+		expanded: true
+	});
+	assert.equal(shortTags.hasOverflow, false);
+	assert.equal(shortTags.expanded, false);
+	assert.equal(shortTags.hiddenCount, 0);
+	assert.deepEqual(
+		shortTags.visible.map((entry) => ({
+			tag: entry.tag,
+			index: entry.index,
+			active: entry.active
+		})),
+		[
+			{ tag: 'vegan', index: 0, active: false },
+			{ tag: 'soup', index: 1, active: false },
+			{ tag: 'quick', index: 2, active: false },
+			{ tag: 'comfort', index: 3, active: false }
+		]
+	);
+
+	const thirtyTags = Array.from({ length: 30 }, (_, idx) => `tag-${idx + 1}`);
+	const collapsedThirty = resolveRecipeCardTags(thirtyTags, ['  TAG-28 ', 'tag-7'], {
+		expanded: false
+	});
+	assert.equal(collapsedThirty.hasOverflow, true);
+	assert.equal(collapsedThirty.expanded, false);
+	assert.equal(collapsedThirty.hiddenCount, 26);
+	assert.deepEqual(collapsedThirty.visible, [
+		{ tag: 'tag-7', index: 6, active: true },
+		{ tag: 'tag-28', index: 27, active: true },
+		{ tag: 'tag-1', index: 0, active: false },
+		{ tag: 'tag-2', index: 1, active: false }
+	]);
+
+	const expandedThirty = resolveRecipeCardTags(thirtyTags, ['tag-28', 'tag-7'], {
+		expanded: true
+	});
+	assert.equal(expandedThirty.hasOverflow, true);
+	assert.equal(expandedThirty.expanded, true);
+	assert.equal(expandedThirty.hiddenCount, 26);
+	assert.equal(expandedThirty.visible.length, 30);
+	assert.deepEqual(expandedThirty.visible.slice(0, 5), [
+		{ tag: 'tag-7', index: 6, active: true },
+		{ tag: 'tag-28', index: 27, active: true },
+		{ tag: 'tag-1', index: 0, active: false },
+		{ tag: 'tag-2', index: 1, active: false },
+		{ tag: 'tag-3', index: 2, active: false }
+	]);
 });
 
 test('formatRecipeShareText exports importNotes and valid per-serving Nutrition before Source while omitting stale or zero nutrition', () => {

@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import * as svelte from 'svelte';
+import { compile } from 'svelte/compiler';
+import ts from 'typescript';
+import * as formValidationMod from '../src/lib/form-validation.ts';
+import * as searchPickerMod from '../src/lib/search-picker.ts';
 import {
 	PICKER_VISIBLE_LIMIT,
 	activeOptionId,
@@ -12,6 +20,9 @@ import {
 	stepPickerActive,
 	type PickerOption
 } from '../src/lib/search-picker.ts';
+
+const nodeRequire = createRequire(import.meta.url);
+const svelteInternalClient = nodeRequire('svelte/internal/client') as Record<string, unknown>;
 
 const options: PickerOption[] = [
 	{
@@ -265,4 +276,278 @@ test('multi-filter fallback renders via placeholder while keeping blurred and fo
 		}),
 		'OpenAI'
 	);
+});
+
+test('queryMode keeps idle input empty across 0, 1, and 2+ filters and surfaces active count in placeholder', () => {
+	const basePlaceholder = 'Tag or cuisine…';
+	const facetOptions: PickerOption[] = [
+		{ id: 'all', label: 'All tags & cuisines', selected: false },
+		{ id: 'cuisine:asian-inspired', label: 'Asian-inspired', selected: true },
+		{ id: 'tag:vegan', label: 'vegan', selected: false }
+	];
+
+	// 0 active filters: base placeholder, empty value
+	assert.equal(
+		resolvePickerPlaceholder({
+			placeholder: basePlaceholder,
+			options: [
+				{ id: 'all', label: 'All tags & cuisines', selected: true },
+				{ id: 'cuisine:asian-inspired', label: 'Asian-inspired', selected: false }
+			],
+			value: '',
+			fallback: '',
+			queryMode: true
+		}),
+		basePlaceholder
+	);
+	assert.equal(
+		resolvePickerValue({
+			options: facetOptions,
+			value: '',
+			fallback: '',
+			query: '',
+			filtering: false,
+			queryMode: true
+		}),
+		''
+	);
+
+	// 1 active filter (e.g. Asian-inspired): placeholder '1 filter active', idle value '' (never 'Asian-inspired')
+	assert.equal(
+		resolvePickerPlaceholder({
+			placeholder: basePlaceholder,
+			options: facetOptions,
+			value: 'cuisine:asian-inspired',
+			fallback: '',
+			queryMode: true
+		}),
+		'1 filter active'
+	);
+	assert.equal(
+		resolvePickerValue({
+			options: facetOptions,
+			value: 'cuisine:asian-inspired',
+			fallback: '',
+			query: '',
+			filtering: false,
+			queryMode: true
+		}),
+		''
+	);
+
+	// Selecting Asian-inspired then typing 'v' searches 'v' (not 'Asian-inspiredv')
+	const typedV = inputPickerState('v');
+	assert.equal(
+		resolvePickerValue({
+			options: facetOptions,
+			value: 'cuisine:asian-inspired',
+			fallback: '',
+			query: typedV.query,
+			filtering: typedV.filtering,
+			queryMode: true
+		}),
+		'v'
+	);
+	assert.deepEqual(
+		filterPickerOptions(facetOptions, typedV.query, typedV.filtering).map((o) => o.id),
+		['tag:vegan']
+	);
+
+	// 2+ active filters: placeholder '2 filters active', idle value '', Backspace on empty input stays empty
+	assert.equal(
+		resolvePickerPlaceholder({
+			placeholder: basePlaceholder,
+			options: facetOptions.map((o) => (o.id === 'all' ? o : { ...o, selected: true })),
+			value: '',
+			fallback: '2 filters active',
+			queryMode: true
+		}),
+		'2 filters active'
+	);
+	assert.equal(
+		resolvePickerValue({
+			options: facetOptions,
+			value: '',
+			fallback: '2 filters active',
+			query: '',
+			filtering: false,
+			queryMode: true
+		}),
+		''
+	);
+});
+
+test('SearchPicker.svelte selects resolved input after single-value pick and Escape revert while keeping queryMode input empty', async () => {
+	const source = readFileSync(
+		new URL('../src/lib/components/SearchPicker.svelte', import.meta.url),
+		'utf8'
+	);
+	const scriptEnd = source.indexOf('</script>', source.indexOf('<script lang="ts">'));
+	const hookedScript =
+		source.slice(0, scriptEnd) +
+		`\n\t(globalThis as any).__onSearchPickerInit?.({
+		setInputEl: (el: HTMLInputElement) => { inputEl = el; },
+		choose,
+		keyboard,
+		focusInput: (el: HTMLInputElement) => {
+			selectingOnFocus = !queryMode;
+			({ open, filtering, query, active } = focusPickerState());
+			if (!queryMode) el.select();
+		},
+		typeInput: (val: string) => {
+			selectingOnFocus = false;
+			({ open, filtering, query, active } = inputPickerState(val));
+		},
+		getState: () => ({
+			open,
+			filtering,
+			query,
+			active,
+			resolvedValue: resolvePickerValue({ options, value, fallback, query, filtering, queryMode }),
+			resolvedPlaceholder: resolvePickerPlaceholder({ placeholder, options, value, fallback, queryMode })
+		})
+	});\n</script>`;
+
+	const compiled = compile(hookedScript, { filename: 'SearchPicker.svelte', generate: 'client' });
+	assert.equal(compiled.warnings.length, 0);
+	const clientJs = ts.transpileModule(compiled.js.code, {
+		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+	}).outputText;
+
+	let selectCount = 0;
+	const mockInput = {
+		value: '',
+		select: () => {
+			selectCount += 1;
+		}
+	} as unknown as HTMLInputElement;
+	const mockDocument = {
+		activeElement: mockInput as unknown
+	};
+	const disposes: Array<() => void> = [];
+
+	const mountPicker = (props: Record<string, unknown>) => {
+		let api: any = null;
+		const exports: { default?: any } = {};
+		const sandbox: Record<string, unknown> = {
+			exports,
+			require: (id: string) => {
+				if (id === 'svelte') return svelte;
+				if (id === 'svelte/internal/client') return svelteInternalClient;
+				if (id.startsWith('svelte/internal/')) return {};
+				if (id === '@lucide/svelte') return new Proxy({}, { get: () => () => {} });
+				if (id === '#lib/motion.ts') return { revealMotion: () => ({}) };
+				if (id === '#lib/form-validation.ts') return formValidationMod;
+				if (id === '#lib/search-picker.ts') return searchPickerMod;
+				throw new Error(`Unexpected import ${id}`);
+			},
+			document: mockDocument,
+			CSS: { escape: (s: string) => s },
+			Promise,
+			Boolean,
+			String,
+			Number,
+			Array,
+			Object,
+			Set,
+			Map,
+			__onSearchPickerInit: (captured: any) => {
+				api = captured;
+			}
+		};
+		sandbox.globalThis = sandbox;
+		runInNewContext(clientJs, sandbox);
+		const dispose = (svelteInternalClient as any).effect_root(() => {
+			exports.default(null, props);
+		});
+		disposes.push(dispose);
+		assert.ok(api, 'expected SearchPicker script init');
+		api.setInputEl(mockInput);
+		(svelteInternalClient as any).flush();
+		return api;
+	};
+
+	try {
+		// 1. Single-value picker (AIConnection provider/model): picking an option selects resolved text after tick()
+		let chosenProvider = 'chatgpt';
+		const singleApi = mountPicker({
+			label: 'Provider',
+			placeholder: 'Search providers',
+			options,
+			get value() {
+				return chosenProvider;
+			},
+			onselect: (id: string) => {
+				chosenProvider = id;
+			}
+		});
+		selectCount = 0;
+		mockDocument.activeElement = mockInput;
+		singleApi.focusInput(mockInput);
+		(svelteInternalClient as any).flush();
+		assert.equal(selectCount, 1, 'initial focus selects resolved label in single-value mode');
+
+		singleApi.typeInput('open');
+		(svelteInternalClient as any).flush();
+		assert.equal(singleApi.getState().resolvedValue, 'open');
+		singleApi.choose(options[1]!);
+		(svelteInternalClient as any).flush();
+		assert.equal(chosenProvider, 'openai');
+		assert.equal(singleApi.getState().resolvedValue, 'OpenAI');
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(
+			selectCount,
+			2,
+			'choosing an option selects resolved label so next keystroke replaces it'
+		);
+
+		// Escape after typing also selects reverted label when input remains focused
+		singleApi.typeInput('anth');
+		(svelteInternalClient as any).flush();
+		assert.equal(singleApi.getState().resolvedValue, 'anth');
+		await singleApi.keyboard({
+			key: 'Escape',
+			preventDefault: () => {},
+			stopPropagation: () => {}
+		});
+		(svelteInternalClient as any).flush();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(singleApi.getState().resolvedValue, 'OpenAI');
+		assert.equal(selectCount, 3, 'Escape revert re-selects resolved label');
+
+		// 2. queryMode picker (.recipe-facet-picker): never populates or selects input on focus/pick, keeps placeholder count
+		let selectedFacet = 'cuisine:asian-inspired';
+		const facetOpts: PickerOption[] = [
+			{ id: 'all', label: 'All tags & cuisines', selected: false },
+			{ id: 'cuisine:asian-inspired', label: 'Asian-inspired', selected: true },
+			{ id: 'tag:vegan', label: 'vegan', selected: false }
+		];
+		const queryApi = mountPicker({
+			label: 'Filter by tag or cuisine',
+			placeholder: 'Tag or cuisine…',
+			queryMode: true,
+			options: facetOpts,
+			get value() {
+				return selectedFacet;
+			},
+			onselect: (id: string) => {
+				selectedFacet = id;
+			}
+		});
+		selectCount = 0;
+		mockInput.value = 'v';
+		queryApi.focusInput(mockInput);
+		(svelteInternalClient as any).flush();
+		assert.equal(selectCount, 0, 'queryMode does not call select() on focus');
+		assert.equal(queryApi.getState().resolvedValue, '');
+		assert.equal(queryApi.getState().resolvedPlaceholder, '1 filter active');
+
+		queryApi.choose(facetOpts[2]!);
+		(svelteInternalClient as any).flush();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(selectCount, 0, 'queryMode does not call select() after picking');
+		assert.equal(mockInput.value, '', 'queryMode clears transient DOM input value after picking');
+	} finally {
+		for (const dispose of disposes) dispose();
+	}
 });

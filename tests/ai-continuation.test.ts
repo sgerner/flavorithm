@@ -787,6 +787,8 @@ function injectContinuationHook(svelteSource: string): string {
 		cancelScan,
 		get scanBusy() { return scanBusy; },
 		set scanBusy(value: boolean) { scanBusy = value; },
+		get online() { return online; },
+		set online(value: boolean) { online = value; },
 		get scanReviewOwner() { return scanReviewOwner; },
 		set scanReviewOwner(value: string) { scanReviewOwner = value; },
 		get scanReviewReady() { return scanReviewReady; },
@@ -975,6 +977,7 @@ type PageContinuationApi = {
 	scanPantryPhoto: (file: File, fromContinuation?: boolean) => Promise<void>;
 	cancelScan: (silent?: boolean) => void;
 	scanBusy: boolean;
+	online: boolean;
 	scanReviewOwner: string;
 	readonly scanReviewReady: boolean;
 	openScanReview: (expectedOwner?: string) => void;
@@ -6197,10 +6200,12 @@ test('captureImport keeps #204 link-and-notes route ahead of local text extracti
 		assert.equal(recipeImportCalls[0].url, 'https://recipes.example.com/garlic-noodles');
 		assert.equal(recipeImportCalls[0].notes, structuredNotesText);
 
-		// Share string with embedded URL inside prompt also takes #204's link-and-notes route first.
+		// Bare link or link with two short note lines inside prompt declines local structured parsing
+		// and routes to /api/recipe-import for signed-in users (and prompts guests to sign in).
+		const shortNotesText = 'Halve the garlic\nAdd chili flakes at the end';
 		const shareStringResult = (await api.captureImport(
 			{
-				prompt: `https://recipes.example.com/garlic-noodles\n${structuredNotesText}`
+				prompt: `https://recipes.example.com/garlic-noodles\n${shortNotesText}`
 			},
 			new AbortController().signal
 		)) as { recipe: Recipe } | null;
@@ -6208,11 +6213,40 @@ test('captureImport keeps #204 link-and-notes route ahead of local text extracti
 		assert.equal(shareStringResult.recipe.provenance, 'web-import');
 		assert.equal(recipeImportCalls.length, 2);
 		assert.equal(recipeImportCalls[1].url, 'https://recipes.example.com/garlic-noodles');
-		assert.equal(recipeImportCalls[1].notes, structuredNotesText);
+		assert.equal(recipeImportCalls[1].notes, shortNotesText);
 
-		// 2. Guest (api.user = null) pasting photo-free, link-free structured recipe text extracts locally without auth or network.
 		api.user = null;
 		api.modal = 'import';
+		const guestShortNotesUrl = await api.captureImport(
+			{
+				prompt: `https://recipes.example.com/garlic-noodles\n${shortNotesText}`
+			},
+			new AbortController().signal
+		);
+		assert.equal(guestShortNotesUrl, null);
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.resumeDialog, 'import');
+		assert.equal(recipeImportCalls.length, 2);
+
+		// 2. Guest (api.user = null) pasting photo-free structured recipe text (including formatRecipeShareText
+		//    output with Source: Name (https://...)) extracts locally without auth or network.
+		api.user = null;
+		api.modal = 'import';
+		const guestSharedWithSource = (await api.captureImport(
+			{
+				prompt: `${structuredNotesText}\n\nSource: Grandma's Table (https://recipes.example.com/garlic-noodles)`
+			},
+			new AbortController().signal
+		)) as { recipe: Recipe; assumptions: string[] } | null;
+		assert.ok(guestSharedWithSource);
+		assert.equal(guestSharedWithSource.recipe.title, 'Weeknight Garlic Noodles');
+		assert.equal(guestSharedWithSource.recipe.provenance, 'manual');
+		assert.equal(guestSharedWithSource.recipe.sourceName, "Grandma's Table");
+		assert.equal(guestSharedWithSource.recipe.source, 'https://recipes.example.com/garlic-noodles');
+		assert.equal(api.modal, 'import');
+		assert.equal(recipeImportCalls.length, 2);
+		assert.equal(aiEndpointCalls, 0);
+
 		const guestLocal = (await api.captureImport(
 			{ prompt: structuredNotesText },
 			new AbortController().signal
@@ -6226,9 +6260,35 @@ test('captureImport keeps #204 link-and-notes route ahead of local text extracti
 		assert.equal(recipeImportCalls.length, 2);
 		assert.equal(aiEndpointCalls, 0);
 
-		// 3. Signed-in household without AI extracts structured recipe text locally, while freeform prompts still gate on needAI().
+		// 3. Signed-in household (including while offline without AI) extracts formatRecipeShareText locally,
+		//    bare URLs still route to /api/recipe-import, and freeform prompts still gate on needAI().
 		api.user = { ...userA };
+		api.online = false;
 		assert.equal(api.isAIReady(), false);
+
+		const offlineSignedInShared = (await api.captureImport(
+			{
+				prompt: `${structuredNotesText}\n\nSource: Grandma's Table (https://recipes.example.com/garlic-noodles)`
+			},
+			new AbortController().signal
+		)) as { recipe: Recipe; assumptions: string[] } | null;
+		assert.ok(offlineSignedInShared);
+		assert.equal(offlineSignedInShared.recipe.provenance, 'manual');
+		assert.equal(offlineSignedInShared.recipe.sourceName, "Grandma's Table");
+		assert.equal(offlineSignedInShared.recipe.source, 'https://recipes.example.com/garlic-noodles');
+		assert.equal(recipeImportCalls.length, 2);
+		assert.equal(aiEndpointCalls, 0);
+
+		api.online = true;
+		const bareUrlResult = (await api.captureImport(
+			{ prompt: 'https://recipes.example.com/bare-link' },
+			new AbortController().signal
+		)) as { recipe: Recipe } | null;
+		assert.ok(bareUrlResult);
+		assert.equal(bareUrlResult.recipe.provenance, 'web-import');
+		assert.equal(recipeImportCalls.length, 3);
+		assert.equal(recipeImportCalls[2].url, 'https://recipes.example.com/bare-link');
+		assert.equal(recipeImportCalls[2].notes, undefined);
 
 		const nonAiLocal = (await api.captureImport(
 			{ prompt: structuredNotesText },

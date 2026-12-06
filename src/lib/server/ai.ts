@@ -3316,9 +3316,9 @@ function buildCapturedRecipeDraft(
 		? mergeRecipeNutrition(draft.nutrition, sourceRecipe?.nutrition)
 		: draft.nutrition;
 	const effectiveSourceUrl = sourceUrl ?? fallbackSourceUrl;
-	const rawSourceName = options.sourceName || fallbackSourceName;
-	const cleanedSourceName = rawSourceName
-		? collapseSingleLineText(decodeRecipeText(rawSourceName)).slice(0, 200).trim()
+	const sourceName = fallbackSourceName || options.sourceName || '';
+	const cleanedSourceName = sourceName
+		? collapseSingleLineText(decodeRecipeText(sourceName)).slice(0, 200).trim()
 		: '';
 	return {
 		recipe: {
@@ -3366,7 +3366,6 @@ export async function importRecipeFromUrl(
 	let sourceUrl: string | undefined;
 	let fallbackSourceUrl: string | undefined;
 	let sourceRecipe: ImportedRecipeData | undefined;
-	let structuredSourceName = '';
 	let deterministicFallbackDraft: { recipe: Recipe; assumptions: string[] } | undefined;
 	let metaImage = '';
 	let metaTitle = '';
@@ -3414,11 +3413,8 @@ export async function importRecipeFromUrl(
 						assumptions: mergeCaptureAssumptions(result.assumptions, unappliedLines)
 					}
 				: result;
-			if (!trimmedAdjustments) {
-				return deterministicWithNotes;
-			}
+			if (!trimmedAdjustments) return deterministicWithNotes;
 			sourceRecipe = extractJsonLdRecipe(loadedPage.html);
-			structuredSourceName = structured.sourceName ?? '';
 			effectiveNotes = userNotes.join('\n');
 			deterministicFallbackDraft = deterministicWithNotes;
 		} else {
@@ -3453,17 +3449,16 @@ export async function importRecipeFromUrl(
 							...pageTitles
 						])
 					: [];
-				if (!userNotes.length && !adjustmentLines.length) {
-					return localCaptionDraft;
-				}
+				if (!userNotes.length && !adjustmentLines.length) return localCaptionDraft;
 				effectiveNotes = userNotes.join('\n');
-				const fallbackNoteLines = adjustmentLines.length
+				const unappliedLines = adjustmentLines.length
 					? formatUnappliedImportNotes([...userNotes, ...adjustmentLines])
 					: userNotes;
 				localFallbackDraft = {
 					...localCaptionDraft,
-					assumptions: mergeCaptureAssumptions(localCaptionDraft.assumptions, fallbackNoteLines)
+					assumptions: mergeCaptureAssumptions(localCaptionDraft.assumptions, unappliedLines)
 				};
+				if (trimmedAdjustments) deterministicFallbackDraft = localFallbackDraft;
 			}
 
 			const bodyText = htmlToRecipeText(loadedPage.html);
@@ -3493,7 +3488,6 @@ export async function importRecipeFromUrl(
 		skippedUnreadWebpage = true;
 		sourceUrl = undefined;
 		sourceRecipe = undefined;
-		structuredSourceName = '';
 		deterministicFallbackDraft = undefined;
 		metaImage = loadedPageMetaImage;
 		siteName = loadedPageSiteName;
@@ -3557,7 +3551,7 @@ export async function importRecipeFromUrl(
 			skippedUnreadWebpage,
 			sourceRecipe,
 			metaImage,
-			sourceName: structuredSourceName || siteName,
+			sourceName: siteName,
 			captureAdaptation: adaptationUserText
 				? { userText: adaptationUserText, hasImage: false }
 				: undefined
@@ -3572,12 +3566,8 @@ export async function importRecipeFromUrl(
 		if (fallback) return executeFallback(fallback);
 	}
 
-	if (deterministicFallbackDraft) {
-		return deterministicFallbackDraft;
-	}
-	if (localFallbackDraft) {
-		return localFallbackDraft;
-	}
+	if (localFallbackDraft) return localFallbackDraft;
+	if (deterministicFallbackDraft) return deterministicFallbackDraft;
 
 	throw new AIRequestError(
 		input.authenticated === false
@@ -6246,7 +6236,7 @@ function upstreamError(
 
 async function fetchJsonUpstream(
 	fetcher: Fetcher,
-	input: RequestInfo | URL,
+	input: Parameters<Fetcher>[0],
 	init: RequestInit,
 	service: string,
 	requestSignal?: AbortSignal,

@@ -5,7 +5,7 @@ import {
 	parseIngredientLine,
 	unitInfo
 } from './domain.ts';
-import { clampSubTimesWithinMax, recipeHandsOnTime } from './recipe-draft.ts';
+import { clampSubTimesWithinMax, isPublicHttpsHost, recipeHandsOnTime } from './recipe-draft.ts';
 import type { Recipe, RecipeIngredient } from './types.ts';
 
 export type ScrapedRecipeMetadata = {
@@ -2286,7 +2286,12 @@ function safeHttpsImage(value: string): string {
 	if (!value || value.length > 4_000) return '';
 	try {
 		const url = new URL(value);
-		return url.protocol === 'https:' && !url.username && !url.password ? url.toString() : '';
+		return url.protocol === 'https:' &&
+			!url.username &&
+			!url.password &&
+			isPublicHttpsHost(url.hostname)
+			? url.toString()
+			: '';
 	} catch {
 		return '';
 	}
@@ -3047,37 +3052,92 @@ const BARE_DIFFICULTY_PATTERN = /^(?:easy|medium|hard|beginner|intermediate|adva
 const LEADING_STEP_VERB_PATTERN =
 	/^(?:whisk|mix|stir|bake|cook|heat|add|combine|pour|preheat|season|bring|simmer|boil|roast|fry|saute|sauté|chop|slice|dice|mince|fold|beat|toss|serve|let|set|place|transfer|remove|drain|rinse)\b/i;
 
-function consumeMetadataLine(line: string, meta: ExtractedTextMeta): boolean {
+const UNCONSUMED_PROSE_LINKS_WARNING =
+	'Links in recipe text were not fetched; no webpage was fetched — use Recipe link to import a webpage.';
+
+function lineHasEmbeddedLink(line: string): boolean {
+	return containsEmbeddedUrlScheme(line) || extractRecipeUrlFromText(line).urlCount > 0;
+}
+
+function consumeMetadataLine(
+	line: string,
+	meta: ExtractedTextMeta,
+	onUnconsumedLink?: () => void
+): boolean {
 	const unwrapped = unwrapHeadingText(line);
-	if (!unwrapped || unwrapped.length > 240) return false;
-	const sourceMatch = /^source(\s+url)?\s*:\s*(\S.*)$/i.exec(unwrapped);
+	if (!unwrapped) return false;
+	const sourceMatch = /^source(\s+(?:url|link))?\s*:\s*(\S.*)$/i.exec(unwrapped);
 	if (sourceMatch) {
 		const urlOnlyLabel = Boolean(sourceMatch[1]);
 		const rawVal = sourceMatch[2].trim();
 		const directUrl = safeHttpsImage(rawVal);
 		if (directUrl) {
 			if (!meta.sourceUrl) meta.sourceUrl = directUrl;
+			else if (meta.sourceUrl !== directUrl) onUnconsumedLink?.();
 			return true;
 		}
 		if (!urlOnlyLabel) {
 			const nameAndUrl = /^(.+?)\s*\((\S+)\)$/.exec(rawVal);
 			if (nameAndUrl) {
-				const parenUrl = safeHttpsImage(nameAndUrl[2]);
+				const candidateName = nameAndUrl[1].trim();
+				const candidateUrl = nameAndUrl[2].trim();
+				const parenUrl = safeHttpsImage(candidateUrl);
 				if (parenUrl) {
-					if (!meta.sourceName) meta.sourceName = nameAndUrl[1].trim().slice(0, 200);
+					if (!meta.sourceName && !lineHasEmbeddedLink(candidateName)) {
+						meta.sourceName = candidateName.slice(0, 200);
+					} else if (lineHasEmbeddedLink(candidateName)) {
+						onUnconsumedLink?.();
+					}
 					if (!meta.sourceUrl) meta.sourceUrl = parenUrl;
+					else if (meta.sourceUrl !== parenUrl) onUnconsumedLink?.();
+					return true;
+				}
+				if (lineHasEmbeddedLink(candidateUrl)) {
+					if (!meta.sourceName && !lineHasEmbeddedLink(candidateName)) {
+						meta.sourceName = candidateName.slice(0, 200);
+					}
+					onUnconsumedLink?.();
 					return true;
 				}
 			}
+			if (lineHasEmbeddedLink(rawVal)) {
+				const extracted = extractRecipeUrlFromText(rawVal);
+				if (!extracted.hasUnsupportedScheme && extracted.urlCount === 1 && extracted.url) {
+					const safeExtracted = safeHttpsImage(extracted.url);
+					if (safeExtracted) {
+						const cleanedName = extracted.notes.replace(/\s+/g, ' ').trim();
+						if (cleanedName && !meta.sourceName && !lineHasEmbeddedLink(cleanedName)) {
+							meta.sourceName = cleanedName.slice(0, 200);
+						}
+						if (!meta.sourceUrl) meta.sourceUrl = safeExtracted;
+						else if (meta.sourceUrl !== safeExtracted) onUnconsumedLink?.();
+						return true;
+					}
+				}
+				onUnconsumedLink?.();
+				return true;
+			}
+			if (unwrapped.length > 240) return false;
 			if (!meta.sourceName) meta.sourceName = rawVal.slice(0, 200);
 			return true;
 		}
+		if (lineHasEmbeddedLink(rawVal)) {
+			onUnconsumedLink?.();
+			return true;
+		}
+		return false;
 	}
 	if (isStandaloneRecipeUrl(unwrapped)) {
 		const candidate = safeHttpsImage(unwrapped);
-		if (candidate && !meta.sourceUrl) meta.sourceUrl = candidate;
+		if (candidate) {
+			if (!meta.sourceUrl) meta.sourceUrl = candidate;
+			else if (meta.sourceUrl !== candidate) onUnconsumedLink?.();
+		} else {
+			onUnconsumedLink?.();
+		}
 		return true;
 	}
+	if (unwrapped.length > 240) return false;
 	const tagsLineMatch = /^tags?\s*:\s*(\S.*)$/i.exec(unwrapped);
 	if (tagsLineMatch) {
 		const parsedTags = tagsLineMatch[1]
@@ -3238,14 +3298,38 @@ function consumeMetadataLine(line: string, meta: ExtractedTextMeta): boolean {
 	return true;
 }
 
-function consumeTrailingSourceOrTagsLine(line: string, meta: ExtractedTextMeta): boolean {
+function isHashtagOnlyLine(line: string): boolean {
+	const trimmed = line.trim();
+	if (!trimmed.startsWith('#')) return false;
+	const tokens = trimmed.split(/\s+/);
+	return (
+		tokens.length > 0 &&
+		tokens.every((token) => token.length > 1 && token[0] === '#' && token[1] !== '#')
+	);
+}
+
+export type ParseStructuredRecipeTextOptions = {
+	sourceUrl?: string;
+	image?: string;
+	fallbackTitle?: string;
+	sourceName?: string;
+	provenance?: Recipe['provenance'];
+	sourceLabel?: 'on the page' | 'in the pasted text';
+	requireMeasuredIngredient?: boolean;
+};
+
+function consumeTrailingSourceOrTagsLine(
+	line: string,
+	meta: ExtractedTextMeta,
+	onUnconsumedLink?: () => void
+): boolean {
 	const unwrapped = unwrapHeadingText(line);
 	if (!unwrapped || unwrapped.length > 240) return false;
-	if (/^source(\s+url)?\s*:\s*\S/i.test(unwrapped) || isStandaloneRecipeUrl(unwrapped)) {
-		return consumeMetadataLine(line, meta);
+	if (/^source(\s+(?:url|link))?\s*:\s*\S/i.test(unwrapped) || isStandaloneRecipeUrl(unwrapped)) {
+		return consumeMetadataLine(line, meta, onUnconsumedLink);
 	}
 	if (/^tags?\s*:\s*\S/i.test(unwrapped)) {
-		return consumeMetadataLine(line, meta);
+		return consumeMetadataLine(line, meta, onUnconsumedLink);
 	}
 	return false;
 }
@@ -3253,7 +3337,7 @@ function consumeTrailingSourceOrTagsLine(line: string, meta: ExtractedTextMeta):
 function matchAttributedSourceLine(line: string): { sourceUrl: string; sourceName: string } | null {
 	const unwrapped = unwrapHeadingText(line);
 	if (!unwrapped || unwrapped.length > 2_200) return null;
-	const sourceMatch = /^source(\s+url)?\s*:\s*(\S.*)$/i.exec(unwrapped);
+	const sourceMatch = /^source(\s+(?:url|link))?\s*:\s*(\S.*)$/i.exec(unwrapped);
 	if (!sourceMatch) return null;
 	const urlOnlyLabel = Boolean(sourceMatch[1]);
 	const rawVal = sourceMatch[2].trim();
@@ -3303,16 +3387,6 @@ export function extractAttributedSourceFromRecipeText(
 
 export function hasOnlyAttributedSourceUrl(rawText: string): boolean {
 	return extractAttributedSourceFromRecipeText(rawText) !== null;
-}
-
-function isHashtagOnlyLine(line: string): boolean {
-	const trimmed = line.trim();
-	if (!trimmed.startsWith('#')) return false;
-	const tokens = trimmed.split(/\s+/);
-	return (
-		tokens.length > 0 &&
-		tokens.every((token) => token.length > 1 && token[0] === '#' && token[1] !== '#')
-	);
 }
 
 function looksLikeRecipeAdjustmentDirective(line: string, isNumberedStep = false): boolean {
@@ -3499,16 +3573,6 @@ export function hasBoundaryRecipeAdjustmentDirective(rawText: string): boolean {
 	return false;
 }
 
-export type ParseStructuredRecipeTextOptions = {
-	sourceUrl?: string;
-	image?: string;
-	fallbackTitle?: string;
-	sourceName?: string;
-	provenance?: Recipe['provenance'];
-	sourceLabel?: 'on the page' | 'in the pasted text';
-	requireMeasuredIngredient?: boolean;
-};
-
 export function parseStructuredRecipeText(
 	rawText: string,
 	options?: ParseStructuredRecipeTextOptions
@@ -3544,7 +3608,10 @@ export function parseStructuredRecipeText(
 	const noteLines: string[] = [];
 	const nutritionLines: string[] = [];
 	const nutritionBasisHints: string[] = [];
-
+	let hasUnconsumedLinks = false;
+	const markUnconsumedLink = () => {
+		hasUnconsumedLinks = true;
+	};
 	if (hasIngredientsHeading || hasStepsHeading) {
 		let section: 'preamble' | 'ingredients' | 'steps' | 'notes' | 'nutrition' = 'preamble';
 		for (const line of lines) {
@@ -3575,27 +3642,29 @@ export function parseStructuredRecipeText(
 				continue;
 			}
 			if (section === 'notes') {
-				if (consumeTrailingSourceOrTagsLine(line, meta)) continue;
-				if (!/^[•*▪◦\-–—]/.test(line) && consumeMetadataLine(line, meta)) continue;
+				if (consumeTrailingSourceOrTagsLine(line, meta, markUnconsumedLink)) continue;
+				if (!/^[•*▪◦\-–—]/.test(line) && consumeMetadataLine(line, meta, markUnconsumedLink))
+					continue;
 				noteLines.push(line);
 				continue;
 			}
 			if (section === 'nutrition') {
-				if (consumeTrailingSourceOrTagsLine(line, meta)) continue;
+				if (consumeTrailingSourceOrTagsLine(line, meta, markUnconsumedLink)) continue;
 				if (
 					!detectUnsupportedPastedNutritionBasis(line) &&
 					splitNutritionSegments(line).every((seg) => !parseSingleMacroSegment(seg)) &&
-					consumeMetadataLine(line, meta)
+					consumeMetadataLine(line, meta, markUnconsumedLink)
 				) {
 					continue;
 				}
 				nutritionLines.push(line);
 				continue;
 			}
-			if (consumeMetadataLine(line, meta)) continue;
+			if (consumeMetadataLine(line, meta, markUnconsumedLink)) continue;
 			if (section === 'preamble') preambleLines.push(line);
 			else if (section === 'ingredients') ingredientLines.push(line);
 			else if (section === 'steps') stepLines.push(line);
+			else noteLines.push(line);
 		}
 
 		if (hasIngredientsHeading && !hasStepsHeading) {
@@ -3637,33 +3706,29 @@ export function parseStructuredRecipeText(
 			const nutritionMatch = matchNutritionSectionLine(line);
 			if (nutritionMatch.matched) {
 				trailingSection = 'nutrition';
-				if (nutritionMatch.basisQualifier) {
-					nutritionBasisHints.push(nutritionMatch.basisQualifier);
-				}
-				if (nutritionMatch.inlineText) {
-					nutritionLines.push(nutritionMatch.inlineText);
-				}
+				if (nutritionMatch.basisQualifier) nutritionBasisHints.push(nutritionMatch.basisQualifier);
+				if (nutritionMatch.inlineText) nutritionLines.push(nutritionMatch.inlineText);
 				continue;
 			}
 			if (trailingSection === 'notes') {
-				if (consumeTrailingSourceOrTagsLine(line, meta)) continue;
-				if (!/^[•*▪◦\-–—]/.test(line) && consumeMetadataLine(line, meta)) continue;
+				if (consumeTrailingSourceOrTagsLine(line, meta, markUnconsumedLink)) continue;
+				if (!/^[•*▪◦\-–—]/.test(line) && consumeMetadataLine(line, meta, markUnconsumedLink))
+					continue;
 				noteLines.push(line);
 				continue;
 			}
 			if (trailingSection === 'nutrition') {
-				if (consumeTrailingSourceOrTagsLine(line, meta)) continue;
+				if (consumeTrailingSourceOrTagsLine(line, meta, markUnconsumedLink)) continue;
 				if (
 					!detectUnsupportedPastedNutritionBasis(line) &&
 					splitNutritionSegments(line).every((seg) => !parseSingleMacroSegment(seg)) &&
-					consumeMetadataLine(line, meta)
-				) {
+					consumeMetadataLine(line, meta, markUnconsumedLink)
+				)
 					continue;
-				}
 				nutritionLines.push(line);
 				continue;
 			}
-			if (consumeMetadataLine(line, meta)) continue;
+			if (consumeMetadataLine(line, meta, markUnconsumedLink)) continue;
 			nonEmpty.push(line);
 		}
 		let stepStart = nonEmpty.length;
@@ -3732,6 +3797,15 @@ export function parseStructuredRecipeText(
 		? collapseWhitespace(decodeRecipeText(options.fallbackTitle)).slice(0, 200).trim()
 		: '';
 	const extraAssumptions: string[] = [];
+	if (
+		hasUnconsumedLinks ||
+		preambleLines.some(lineHasEmbeddedLink) ||
+		ingredientLines.some(lineHasEmbeddedLink) ||
+		stepLines.some(lineHasEmbeddedLink) ||
+		noteLines.some(lineHasEmbeddedLink)
+	) {
+		extraAssumptions.push(UNCONSUMED_PROSE_LINKS_WARNING);
+	}
 	const firstPreamble = preambleLines.length > 0 ? unwrapHeadingText(preambleLines[0]) : '';
 	const useFallbackOverProseIntro = Boolean(
 		cleanedFallbackTitle &&
@@ -3746,9 +3820,7 @@ export function parseStructuredRecipeText(
 		: preambleLines.length > 1
 			? preambleLines.slice(1)
 			: [];
-	if (!title && cleanedFallbackTitle) {
-		title = cleanedFallbackTitle;
-	}
+	if (!title && cleanedFallbackTitle) title = cleanedFallbackTitle;
 	if (!title) {
 		title = 'Imported recipe';
 		extraAssumptions.push(
