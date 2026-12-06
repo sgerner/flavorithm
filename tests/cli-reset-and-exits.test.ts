@@ -11,6 +11,7 @@ import { RESET_TOKEN_SESSION_KEY } from '../src/lib/client-workflows.ts';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as identityHeadersMod from '../src/lib/identity-headers.ts';
+import { readDetachedHouseholdRecovery } from '../src/lib/offline-sync.ts';
 import type { AppState, User } from '../src/lib/types.ts';
 import {
 	compileSvelteClientScript,
@@ -38,14 +39,22 @@ const pageHookCode = `
 		set user(value: User | null) { user = value; },
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
+		get resumeDialog() { return resumeDialog; },
+		set resumeDialog(value: any) { resumeDialog = value; },
 		get parentModal() { return parentModal; },
 		set parentModal(value: '' | 'settings' | 'taste' | 'household') { parentModal = value; },
 		get authMode() { return authMode; },
 		set authMode(value: string) { authMode = value; },
+		get name() { return name; },
+		set name(value: string) { name = value; },
 		get email() { return email; },
 		set email(value: string) { email = value; },
 		get password() { return password; },
 		set password(value: string) { password = value; },
+		get authInviteCode() { return authInviteCode; },
+		set authInviteCode(value: string) { authInviteCode = value; },
+		get pendingInviteSignupConfirm() { return pendingInviteSignupConfirm; },
+		get authServerTargets() { return authServerTargets; },
 		get deletePassword() { return deletePassword; },
 		set deletePassword(value: string) { deletePassword = value; },
 		get profileName() { return profileName; },
@@ -78,6 +87,10 @@ const pageHookCode = `
 		set joinCode(value: string) { joinCode = value; },
 		get inviteCode() { return inviteCode; },
 		set inviteCode(value: string) { inviteCode = value; },
+		get householdName() { return householdName; },
+		get householdNameDraft() { return householdNameDraft; },
+		set householdNameDraft(value: string) { householdNameDraft = value; },
+		get pendingJoinTarget() { return pendingJoinTarget; },
 		get inviteCopied() { return inviteCopied; },
 		set inviteCopied(value: boolean) { inviteCopied = value; },
 		get confirmCloseUncopiedInvite() { return confirmCloseUncopiedInvite; },
@@ -102,6 +115,7 @@ const pageHookCode = `
 		get toast() { return statusStore.state.toast?.message ?? ''; },
 		get kitchenSync() { return kitchenSync; },
 		openAuthentication,
+		authenticate,
 		openSettings,
 		confirmSettings,
 		keepEditingAccountForms,
@@ -113,6 +127,7 @@ const pageHookCode = `
 		deleteAccount,
 		household,
 		invite,
+		saveHouseholdName,
 		copyHouseholdInvite,
 		closeHouseholdWithoutCopyingInvite,
 		askRemoveMember,
@@ -218,10 +233,20 @@ type PageTestApi = {
 	kitchen: AppState;
 	user: User | null;
 	modal: string;
+	resumeDialog: string;
 	parentModal: '' | 'settings' | 'taste' | 'household';
 	authMode: string;
+	name: string;
 	email: string;
 	password: string;
+	authInviteCode: string;
+	readonly pendingInviteSignupConfirm: boolean;
+	readonly authServerTargets: {
+		name: boolean;
+		email: boolean;
+		password: boolean;
+		inviteCode?: boolean;
+	};
 	deletePassword: string;
 	profileName: string;
 	profileEmail: string;
@@ -243,6 +268,9 @@ type PageTestApi = {
 	pendingAIContinuation: unknown;
 	joinCode: string;
 	inviteCode: string;
+	householdName: string;
+	householdNameDraft: string;
+	pendingJoinTarget: { householdName: string; ownerName: string } | null;
 	inviteCopied: boolean;
 	confirmCloseUncopiedInvite: boolean;
 	setInviteGuardBannerEl: (value: unknown) => void;
@@ -259,6 +287,9 @@ type PageTestApi = {
 	readonly toast: string;
 	readonly kitchenSync: ReturnType<typeof syncMod.createKitchenSync> | undefined;
 	openAuthentication: () => void;
+	authenticate: (
+		eventOrConfirm?: SubmitEvent | { confirmInviteReplace?: boolean }
+	) => Promise<void>;
 	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
 	confirmSettings: () => Promise<void>;
 	keepEditingAccountForms: () => Promise<void>;
@@ -270,6 +301,7 @@ type PageTestApi = {
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
 	household: () => Promise<void>;
 	invite: () => Promise<void>;
+	saveHouseholdName: (event?: Event) => Promise<void>;
 	copyHouseholdInvite: () => void;
 	closeHouseholdWithoutCopyingInvite: () => void;
 	askRemoveMember: (member: { id: string; name: string; email: string; role: string }) => void;
@@ -946,6 +978,13 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 		const readPendingExit = () => tab.api.pendingUnsyncedExit;
 		await flushAsync();
 		assert.equal(tab.api.user?.householdId, 'home-1');
+		assert.equal(localStorage.getItem(otherHouseholdPendingKey), null);
+		assert.deepEqual(
+			readDetachedHouseholdRecovery(localStorage, { id: 'chef-exit' }).map(
+				(entry) => entry.householdId
+			),
+			['home-other']
+		);
 
 		// 1. Conflict-stalled household join: blocked without backup -> inline prompt -> unlocked after backup -> invalidated by newer edit -> unlocked via explicit discard across confirm_replace.
 		conflictMode = true;
@@ -954,6 +993,7 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 		tab.api.modal = 'household';
 		tab.api.joinCode = 'ABCD-EFGH-JKLM';
 		await tab.api.join();
+		await flushAsync();
 		assert.equal(readPendingExit()?.kind, 'join');
 
 		const joinPromptHtml = renderPageSsr((ssr) => {
@@ -992,6 +1032,12 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 			);
 		}
 		assert.equal(localStorage.getItem(otherHouseholdPendingKey), null);
+		assert.deepEqual(
+			readDetachedHouseholdRecovery(localStorage, { id: 'chef-exit' }).map(
+				(entry) => entry.householdId
+			),
+			['home-other']
+		);
 		const detachedOtherHousehold = JSON.parse(
 			localStorage.getItem('flavorithm-detached-recovery:v1:chef-exit:home-other') || 'null'
 		) as { householdId?: string; quarantined?: Array<{ raw?: string }> } | null;
@@ -1627,6 +1673,13 @@ test('onboarding, delete, confirmJoin, removeMember, and leave restore parentMod
 					{ status: 200, headers: { 'Content-Type': 'application/json' } }
 				);
 			}
+			if (url === '/api/state' && init?.method === 'PUT') {
+				const body = JSON.parse(String(init.body ?? '{}')) as { state: AppState };
+				return new Response(JSON.stringify({ state: body.state }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json', etag: '"v2"' }
+				});
+			}
 			if (url === '/api/state') {
 				return new Response(
 					JSON.stringify({
@@ -1782,6 +1835,9 @@ test('onboarding, delete, confirmJoin, removeMember, and leave restore parentMod
 		assert.equal(tab.api.deletePassword, '');
 
 		// 3. Household confirmations (confirmJoin, removeMember, leave) restore Your household when opened there, and close to '' when opened directly
+		tab.api.kitchenSync?.discardPending(ownerUser);
+		tab.api.kitchenSync?.initialize(ownerUser, createNewUserState(), 'v2');
+		await flushAsync();
 		await tab.api.household();
 		await flushAsync();
 		assert.equal(tab.api.modal, 'household');
@@ -1792,23 +1848,28 @@ test('onboarding, delete, confirmJoin, removeMember, and leave restore parentMod
 		tab.api.handleWindowKeydown({ key: 'Escape' });
 		assert.equal(tab.api.modal, 'household');
 		assert.equal(tab.api.memberToRemove, null);
+		await flushAsync();
 
 		tab.api.joinCode = 'ABCD-EFGH-JKLM';
+		await tab.api.exportKitchen();
 		await tab.api.join();
 		assert.equal(tab.api.modal, 'confirmJoin');
 		assert.equal(tab.api.parentModal, 'household');
 		tab.api.closeDialog();
 		assert.equal(tab.api.modal, 'household');
+		await flushAsync();
 
 		await tab.api.openLeaveHousehold();
 		assert.equal(tab.api.modal, 'leave');
 		assert.equal(tab.api.parentModal, 'household');
 		tab.api.handleWindowKeydown({ key: 'Escape' });
 		assert.equal(tab.api.modal, 'household');
+		await flushAsync();
 
 		// Direct openLeaveHousehold when modal === '' -> Escape closes to ''
 		tab.api.closeDialog();
 		assert.equal(tab.api.modal, '');
+		await flushAsync();
 		await tab.api.openLeaveHousehold();
 		assert.equal(tab.api.modal, 'leave');
 		assert.equal(tab.api.parentModal, '');
@@ -1888,6 +1949,219 @@ test('onboarding, delete, confirmJoin, removeMember, and leave restore parentMod
 		tab.api.closeHouseholdWithoutCopyingInvite();
 		assert.equal(tab.api.modal, '');
 		assert.equal(tab.api.inviteCode, '');
+	} finally {
+		tab.dispose();
+	}
+});
+
+test('guest My household announces guidance, clears on unauthenticated close, and resumes Your household after inviteCode signup with guest backup protection', async () => {
+	let currentUser: User | null = null;
+	let currentHouseholdName = 'Maple Street Kitchen';
+	const sharedState = createNewUserState();
+	sharedState.pantry = [
+		{ id: 'shared-lentils', name: 'Red lentils', quantity: 500, unit: 'g', category: 'Pantry' }
+	];
+	let putStateCalls = 0;
+
+	const tab = mountClientPage({
+		fetchHandler: async (url, init) => {
+			if (url.startsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
+				return new Response(
+					JSON.stringify({
+						user: currentUser,
+						authMode: 'local',
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (url.startsWith('/api/auth') && init?.method === 'POST') {
+				const body = JSON.parse(String(init.body ?? '{}')) as {
+					action: string;
+					name?: string;
+					email?: string;
+					inviteCode?: string;
+				};
+				if (body.action === 'register' && body.inviteCode === 'BAD-INVITE') {
+					return new Response(JSON.stringify({ error: 'Invalid or expired invite code' }), {
+						status: 400,
+						headers: { 'Content-Type': 'application/json' }
+					});
+				}
+				if (body.action === 'register' && body.inviteCode === 'VALID-INVITE-CODE') {
+					currentUser = {
+						id: 'joined-chef',
+						householdId: 'hh-maple',
+						householdName: currentHouseholdName,
+						name: body.name ?? 'Joined Chef',
+						email: body.email ?? 'joined@example.test',
+						emailVerified: false
+					};
+					return new Response(
+						JSON.stringify({
+							user: currentUser,
+							capabilities: { emailDelivery: false, recipeSearch: false }
+						}),
+						{ status: 200, headers: { 'Content-Type': 'application/json' } }
+					);
+				}
+			}
+			if (url === '/api/state' && (!init?.method || init.method === 'GET')) {
+				return new Response(
+					JSON.stringify({
+						state: sharedState,
+						userId: currentUser?.id,
+						householdId: currentUser?.householdId
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json', etag: '"shared-1"' } }
+				);
+			}
+			if (url === '/api/state' && init?.method === 'PUT') {
+				putStateCalls += 1;
+				return new Response(JSON.stringify({ state: sharedState }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json', etag: '"shared-2"' }
+				});
+			}
+			if (url === '/api/household' && (!init?.method || init.method === 'GET')) {
+				return new Response(
+					JSON.stringify({
+						name: currentHouseholdName,
+						members: [
+							{ id: 'host-1', name: 'Host Chef', email: 'host@example.test', role: 'owner' },
+							{
+								id: currentUser?.id ?? 'joined-chef',
+								name: currentUser?.name ?? 'Joined Chef',
+								email: currentUser?.email ?? 'joined@example.test',
+								role: 'owner'
+							}
+						],
+						invites: [],
+						canManage: true
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (url === '/api/household' && init?.method === 'POST') {
+				const body = JSON.parse(String(init.body ?? '{}')) as {
+					action: string;
+					name?: string;
+					code?: string;
+				};
+				if (body.action === 'rename') {
+					currentHouseholdName = String(body.name ?? '').trim();
+					if (currentUser) currentUser = { ...currentUser, householdName: currentHouseholdName };
+					return new Response(
+						JSON.stringify({
+							name: currentHouseholdName,
+							members: [
+								{ id: 'host-1', name: 'Host Chef', email: 'host@example.test', role: 'owner' }
+							],
+							invites: [],
+							canManage: true
+						}),
+						{ status: 200, headers: { 'Content-Type': 'application/json' } }
+					);
+				}
+				if (body.action === 'join') {
+					return new Response(
+						JSON.stringify({
+							error: 'Joining another household will replace your personal kitchen.',
+							code: 'confirm_replace',
+							householdName: 'Cedar House Kitchen',
+							ownerName: 'Grace Hopper'
+						}),
+						{ status: 409, headers: { 'Content-Type': 'application/json' } }
+					);
+				}
+			}
+			return new Response(JSON.stringify({ accounts: [], providers: [] }), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}
+	});
+
+	try {
+		await flushAsync();
+		assert.equal(tab.api.user, null);
+
+		// 1. Guest clicks My household -> guidance toast + auth modal + resumeDialog === 'household'.
+		await tab.api.household();
+		assert.equal(tab.api.modal, 'auth');
+		assert.equal(tab.api.resumeDialog, 'household');
+		assert.match(
+			tab.api.toast,
+			/Sign in or create an account to manage your household or enter an invite code/i
+		);
+
+		// 2. Unauthenticated closeDialog clears resumeDialog without opening Your household.
+		tab.api.closeDialog();
+		assert.equal(tab.api.modal, '');
+		assert.equal(tab.api.resumeDialog, '');
+
+		// 3. Guest adds a local pantry item, clicks My household again, and submits register with inviteCode.
+		tab.api.kitchen.pantry = [
+			...tab.api.kitchen.pantry,
+			{ id: 'guest-mint', name: 'Fresh mint', quantity: 1, unit: 'bunch', category: 'Produce' }
+		];
+		await tab.api.household();
+		assert.equal(tab.api.resumeDialog, 'household');
+		tab.api.authMode = 'register';
+		tab.api.name = 'Joined Chef';
+		tab.api.email = 'joined@example.test';
+		tab.api.password = 'a very secure passphrase';
+
+		// First check invalid inviteCode after confirming backup:
+		tab.api.authInviteCode = 'BAD-INVITE';
+		await tab.api.authenticate({ preventDefault: () => {} } as SubmitEvent);
+		assert.equal(
+			tab.api.pendingInviteSignupConfirm,
+			true,
+			'must prompt to export guest edits first'
+		);
+		assert.equal(tab.api.user, null);
+
+		// Export backup downloads JSON and marks current guest edits as backed up!
+		await tab.api.exportKitchen();
+		assert.equal(tab.downloads.length, 1);
+
+		// Submitting BAD-INVITE now hits server and targets #auth-invite-code on HTTP 400 without creating an account.
+		await tab.api.authenticate({ preventDefault: () => {} } as SubmitEvent);
+		await flushAsync();
+		assert.equal(tab.api.user, null);
+		assert.equal(tab.api.error, 'Invalid or expired invite code');
+		assert.equal(tab.api.authServerTargets.inviteCode, true);
+
+		// Submitting VALID-INVITE-CODE redeems invite, skips PUT /api/state, adopts shared state, and resumes Your household!
+		tab.api.authInviteCode = 'VALID-INVITE-CODE';
+		await tab.api.authenticate({ preventDefault: () => {} } as SubmitEvent);
+		await flushAsync();
+		assert.equal((tab.api.user as User | null)?.id, 'joined-chef');
+		assert.equal(putStateCalls, 0, 'must not stage or PUT guest edits over shared household state');
+		assert.deepEqual(
+			tab.api.kitchen.pantry.map((item) => item.id),
+			['shared-lentils']
+		);
+		assert.equal(tab.api.modal, 'household');
+		assert.equal(tab.api.resumeDialog, '');
+		assert.equal(tab.api.householdName, 'Maple Street Kitchen');
+		assert.equal(tab.api.members.length, 2);
+
+		// 4. Owner renames household via saveHouseholdName().
+		tab.api.householdNameDraft = '  Sunlit Table Kitchen  ';
+		await tab.api.saveHouseholdName();
+		await flushAsync();
+		assert.equal(tab.api.householdName, 'Sunlit Table Kitchen');
+		assert.equal((tab.api.user as User | null)?.householdName, 'Sunlit Table Kitchen');
+
+		// 5. Joining another household when HTTP 409 confirm_replace returns captures pendingJoinTarget.
+		tab.api.joinCode = 'OTHER-INVITE-123';
+		await tab.api.join();
+		await flushAsync();
+		assert.equal(tab.api.modal, 'confirmJoin');
+		assert.equal(tab.api.pendingJoinTarget?.householdName, 'Cedar House Kitchen');
+		assert.equal(tab.api.pendingJoinTarget?.ownerName, 'Grace Hopper');
 	} finally {
 		tab.dispose();
 	}

@@ -27,6 +27,7 @@ export type ModalDialogState<TMember = unknown> = {
 	inviteCode: string;
 	currentInviteId: string;
 	resumeDialog: ResumeDialog;
+	signedIn?: boolean;
 	onboardingStatus?: 'completed' | 'skipped';
 };
 
@@ -321,6 +322,7 @@ export function closeModalDialog<TMember = unknown>(
 	next.parentModal = '';
 	if (state.modal === 'onboarding') {
 		if (!next.onboardingStatus) next.onboardingStatus = 'skipped';
+		if (next.resumeDialog === 'household' && !state.signedIn) next.resumeDialog = '';
 		next.modal = parentModal;
 	} else if (
 		state.modal === 'delete' ||
@@ -330,7 +332,7 @@ export function closeModalDialog<TMember = unknown>(
 	) {
 		next.modal = parentModal;
 	} else {
-		const resolved = resolveClosedDialog(state.modal, state.resumeDialog);
+		const resolved = resolveClosedDialog(state.modal, state.resumeDialog, Boolean(state.signedIn));
 		next.resumeDialog = resolved.resumeDialog;
 		next.modal = resolved.modal;
 	}

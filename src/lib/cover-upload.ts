@@ -5,6 +5,9 @@ export const MAX_AI_PHOTO_INPUT_BYTES = 20_000_000;
 export const MAX_AI_PHOTO_EDGE = 1600;
 export const MAX_AI_PHOTO_BYTES = 1_500_000;
 export const MAX_AI_PHOTO_DATA_URL_LENGTH = 2_000_000;
+export const MAX_PHOTO_PREVIEW_EDGE = 192;
+export const MAX_PHOTO_PREVIEW_BYTES = 100_000;
+export const MAX_PHOTO_PREVIEW_DATA_URL_LENGTH = 150_000;
 
 const SUPPORTED_PHOTO_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 const JPEG_QUALITIES = [0.85, 0.7, 0.5, 0.3];
@@ -23,7 +26,7 @@ async function drawPhotoCanvas(
 	unsupportedMessage = 'Choose a JPG, PNG, or WebP photo.',
 	signal?: AbortSignal
 ): Promise<HTMLCanvasElement> {
-	if (!SUPPORTED_PHOTO_TYPES.includes(file.type.toLowerCase())) {
+	if (!SUPPORTED_PHOTO_TYPES.includes((file.type ?? '').toLowerCase())) {
 		throw new Error(unsupportedMessage);
 	}
 	if (file.size > maxInputBytes) {
@@ -319,6 +322,31 @@ export async function prepareAIPhoto(
 		if (blob && blob.size < MAX_AI_PHOTO_BYTES) {
 			const dataUrl = await blobToDataUrl(blob, options?.signal);
 			if (dataUrl.length < MAX_AI_PHOTO_DATA_URL_LENGTH) return dataUrl;
+		}
+	}
+	throw new Error('This photo is too detailed. Try a smaller photo.');
+}
+
+/** Resize and compress a staged photo into a CSP-safe JPEG data URL thumbnail. */
+export async function preparePhotoPreview(
+	file: File,
+	options?: { signal?: AbortSignal }
+): Promise<string> {
+	const canvas = await drawPhotoCanvas(
+		file,
+		MAX_AI_PHOTO_INPUT_BYTES,
+		'20 MB',
+		MAX_PHOTO_PREVIEW_EDGE,
+		undefined,
+		options?.signal
+	);
+	for (const quality of JPEG_QUALITIES) {
+		throwIfAborted(options?.signal);
+		const blob = await canvasToJpeg(canvas, quality);
+		throwIfAborted(options?.signal);
+		if (blob && blob.size <= MAX_PHOTO_PREVIEW_BYTES) {
+			const dataUrl = await blobToDataUrl(blob, options?.signal);
+			if (dataUrl.length <= MAX_PHOTO_PREVIEW_DATA_URL_LENGTH) return dataUrl;
 		}
 	}
 	throw new Error('This photo is too detailed. Try a smaller photo.');

@@ -1,5 +1,6 @@
 export const SCAN_INGREDIENTS_LABEL = 'Scan ingredients';
 export const SCANNING_INGREDIENTS_LABEL = 'Scanning ingredients…';
+export const CHOOSE_ANOTHER_PHOTO_LABEL = 'Choose another photo';
 export const DICTATE_INGREDIENTS_LABEL = 'Dictate ingredients';
 export const ADD_INGREDIENTS_LABEL = 'Add ingredients';
 export const GENERATE_RECIPES_LABEL = 'Generate recipes';
@@ -14,6 +15,7 @@ export const EXPORT_CALENDAR_LABEL = 'Export calendar';
 export const ACTION_LABELS = {
 	scanIngredients: SCAN_INGREDIENTS_LABEL,
 	scanningIngredients: SCANNING_INGREDIENTS_LABEL,
+	chooseAnotherPhoto: CHOOSE_ANOTHER_PHOTO_LABEL,
 	dictateIngredients: DICTATE_INGREDIENTS_LABEL,
 	addIngredients: ADD_INGREDIENTS_LABEL,
 	generateRecipes: GENERATE_RECIPES_LABEL,
@@ -28,6 +30,10 @@ export const ACTION_LABELS = {
 
 export function scanIngredientsLabel(busy: boolean): string {
 	return busy ? SCANNING_INGREDIENTS_LABEL : SCAN_INGREDIENTS_LABEL;
+}
+
+export function pantryPhotoPickerLabel(busy: boolean, hasStagedPhoto = false): string {
+	return hasStagedPhoto ? CHOOSE_ANOTHER_PHOTO_LABEL : scanIngredientsLabel(busy);
 }
 
 export function generateRecipesLabel(busy: boolean): string {
