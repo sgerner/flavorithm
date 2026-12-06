@@ -20,6 +20,7 @@ import {
 	MAX_MEALS,
 	mealPlanScopesIntersect,
 	normalizeName,
+	pantryAffectedMealPlanScopes,
 	parseMealPlanScope,
 	promoteSampleIngredient,
 	recordShoppingDismissal,
@@ -27,10 +28,12 @@ import {
 	refreshMealPlanScopes,
 	refreshRecipeShopping,
 	reopenMeal,
+	resolveConsolidatedMealPlanScope,
 	resolvePantryRestockBaseline,
 	retireCheckedShoppingItems,
 	shopForScope,
 	shopMealPlanScope,
+	retireOtherMealPlanScopes,
 	shoppingDismissalLimitMessage,
 	shoppingRequirementKey,
 	toCanonicalShoppingItem,
@@ -756,6 +759,9 @@ export function applyButlerCommands(
 	const touchedScopes = new Set<string>(
 		activeMealPlanScopes(state.shopping, { meals: state.meals, now: safeNow })
 	);
+	for (const scopeKey of pantryAffectedMealPlanScopes(state.shopping, state.meals)) {
+		touchedScopes.add(scopeKey);
+	}
 	const mutatedScopes = new Set<string>();
 	const touchedRecipes = new Set<string>();
 	const mutatedRecipes = new Set<string>();
@@ -784,6 +790,9 @@ export function applyButlerCommands(
 			meals: nextState.meals,
 			now: safeNow
 		})) {
+			touchedScopes.add(scopeKey);
+		}
+		for (const scopeKey of pantryAffectedMealPlanScopes(nextState.shopping, nextState.meals)) {
 			touchedScopes.add(scopeKey);
 		}
 		for (const item of nextState.shopping) {
@@ -854,11 +863,10 @@ export function applyButlerCommands(
 	for (const command of orderedCommands) {
 		switch (command.type) {
 			case 'recipe.upsert': {
-				recordAffectedDates(
-					state.meals
-						.filter((meal) => !meal.completedAt && meal.recipeId === command.recipe.id)
-						.map((meal) => meal.date)
-				);
+				const impactedDates = state.meals
+					.filter((meal) => !meal.completedAt && meal.recipeId === command.recipe.id)
+					.map((meal) => meal.date);
+				recordAffectedDates(impactedDates);
 				touchedRecipes.add(command.recipe.id);
 				mutatedRecipes.add(command.recipe.id);
 				generatedRecipeScopeServings.delete(command.recipe.id);
@@ -878,12 +886,13 @@ export function applyButlerCommands(
 				recordShoppingScopes(state);
 				break;
 			}
-			case 'recipe.delete':
+			case 'recipe.delete': {
 				recordShoppingScopes(state);
 				requireId(state.recipes, command.id);
-				recordAffectedDates(
-					state.meals.filter((meal) => meal.recipeId === command.id).map((meal) => meal.date)
-				);
+				const impactedDates = state.meals
+					.filter((meal) => !meal.completedAt && meal.recipeId === command.id)
+					.map((meal) => meal.date);
+				recordAffectedDates(impactedDates);
 				touchedRecipes.delete(command.id);
 				mutatedRecipes.delete(command.id);
 				activeRecipeScopes.delete(command.id);
@@ -893,6 +902,7 @@ export function applyButlerCommands(
 				pruneExplicitDeletedShopping();
 				recordShoppingScopes(state);
 				break;
+			}
 			case 'recipe.complete':
 				requireId(state.recipes, command.id);
 				recordShoppingScopes(state);
@@ -978,8 +988,9 @@ export function applyButlerCommands(
 						'This proposal exceeds the kitchen storage limit. Please make room first.'
 					);
 				}
+				const dates = previous ? [previous.date, command.meal.date] : [command.meal.date];
 				if (!previous?.completedAt) {
-					recordAffectedDates(previous ? [previous.date, command.meal.date] : [command.meal.date]);
+					recordAffectedDates(dates);
 				}
 				state = upsertMeal(state, command.meal, safeNow);
 				pruneExplicitDeletedShopping();
@@ -1200,98 +1211,62 @@ export function applyButlerCommands(
 					touchedRecipes.add(target.id);
 					activeRecipeScopes.add(target.id);
 					generatedRecipeScopeServings.set(target.id, targetServings);
+					break;
+				}
+
+				explicitDeletedShoppingIds.clear();
+				let targetScopeKey: string;
+				if (command.startDate !== undefined || command.endDate !== undefined) {
+					if (command.weekStart !== undefined) {
+						throw new Error('Specify either weekStart or startDate and endDate, not both.');
+					}
+					const validated = validateShoppingDateRange(command.startDate, command.endDate);
+					if (!validated.ok) throw new Error(validated.error);
+					targetScopeKey = validated.sourceKey;
+				} else if (command.weekStart !== undefined) {
+					targetScopeKey = `week:${command.weekStart}`;
 				} else {
-					explicitDeletedShoppingIds.clear();
-					const applyExplicitMealPlanShop = (targetScopeKey: string) => {
-						const targetParsed = parseMealPlanScope(targetScopeKey);
-						if (targetParsed) {
-							for (const existingKey of [...touchedScopes]) {
-								const parsedExisting = parseMealPlanScope(existingKey);
-								if (
-									parsedExisting &&
-									parsedExisting.sourceKey !== targetParsed.sourceKey &&
-									mealPlanScopesIntersect(parsedExisting, targetParsed)
-								) {
-									touchedScopes.delete(existingKey);
-									mutatedScopes.delete(existingKey);
-								}
-							}
-						}
-						const shopped = shopMealPlanScope(state, targetScopeKey, safeNow, {
-							activeScopes: touchedScopes
-						});
-						for (const supKey of shopped.supersededScopes) {
-							touchedScopes.delete(supKey);
-							mutatedScopes.delete(supKey);
-						}
-						state = shopped.state;
-						touchedScopes.add(shopped.sourceKey);
-						mutatedScopes.add(shopped.sourceKey);
-					};
-					if (command.startDate !== undefined || command.endDate !== undefined) {
-						if (command.weekStart !== undefined) {
-							throw new Error('Specify either weekStart or startDate and endDate, not both.');
-						}
-						const validated = validateShoppingDateRange(command.startDate, command.endDate);
-						if (!validated.ok) throw new Error(validated.error);
-						applyExplicitMealPlanShop(validated.sourceKey);
-					} else if (command.weekStart !== undefined) {
-						applyExplicitMealPlanShop(`week:${command.weekStart}`);
+					const activeScopes = activeMealPlanScopes(state.shopping, {
+						meals: state.meals,
+						now: safeNow
+					});
+					const activeRange = activeScopes.find((key) => parseMealPlanScope(key)?.kind === 'range');
+					if (activeRange) {
+						targetScopeKey = activeRange;
 					} else {
-						const activeScopes = activeMealPlanScopes(state.shopping, {
-							meals: state.meals,
-							now: safeNow
+						const resolved = resolveConsolidatedMealPlanScope(state, {
+							now: safeNow,
+							preferTodayRange: true
 						});
-						if (activeScopes.length > 0) {
-							let nextDismissed = state.dismissedShopping;
-							for (const scopeKey of activeScopes) {
-								nextDismissed = clearScopeDismissals(nextDismissed, scopeKey);
-								touchedScopes.add(scopeKey);
-								mutatedScopes.add(scopeKey);
-							}
-							state = withDismissedShopping(state, nextDismissed);
-							state = refreshMealPlanScopes(state, activeScopes, safeNow, {
-								resetEdits: true,
-								activeScopes: touchedScopes
-							});
+						if (resolved.kind === 'single') {
+							targetScopeKey = resolved.scopeKey;
 						} else {
 							const todayKey = localDateKey(safeNow);
 							const mondayKey = weekStartForDate(todayKey);
 							const sundayKey = addDaysToCalendarKey(mondayKey, 6) || todayKey;
-							const hasCurrentWeekUpcomingMeals = state.meals.some(
-								(meal) => !meal.completedAt && meal.date >= todayKey && meal.date <= sundayKey
-							);
-							const futureMealDates = hasCurrentWeekUpcomingMeals
-								? []
-								: state.meals
-										.filter((meal) => !meal.completedAt && meal.date > sundayKey)
-										.map((meal) => meal.date);
-							const futureWeekScopes =
-								futureMealDates.length > 0
-									? affectedMealPlanScopes(state.shopping, futureMealDates, {
-											meals: state.meals,
-											now: safeNow
-										})
-									: [];
-							if (futureWeekScopes.length > 0) {
-								let nextDismissed = state.dismissedShopping;
-								for (const scopeKey of futureWeekScopes) {
-									nextDismissed = clearScopeDismissals(nextDismissed, scopeKey);
-									touchedScopes.add(scopeKey);
-									mutatedScopes.add(scopeKey);
-								}
-								state = withDismissedShopping(state, nextDismissed);
-								state = refreshMealPlanScopes(state, futureWeekScopes, safeNow, {
-									resetEdits: true,
-									activeScopes: touchedScopes
-								});
-							} else {
-								const scopeKey = formatRangeScopeKey(todayKey, sundayKey);
-								applyExplicitMealPlanShop(scopeKey);
-							}
+							targetScopeKey = formatRangeScopeKey(todayKey, sundayKey);
 						}
 					}
 				}
+
+				const canonicalScope = parseMealPlanScope(targetScopeKey);
+				const canonicalKey = canonicalScope ? canonicalScope.sourceKey : targetScopeKey;
+				const shopped = shopMealPlanScope(state, canonicalKey, safeNow, {
+					activeScopes: touchedScopes
+				});
+				state = shopped.state;
+				const retiredShopping = retireOtherMealPlanScopes(
+					state.shopping,
+					canonicalKey,
+					state.dismissedShopping,
+					{ resetEdits: true }
+				);
+				state = withDismissedShopping(
+					{ ...state, shopping: retiredShopping },
+					clearScopeDismissals(state.dismissedShopping, canonicalKey)
+				);
+				touchedScopes.add(canonicalKey);
+				mutatedScopes.add(canonicalKey);
 				recordShoppingScopes(state);
 				break;
 			}

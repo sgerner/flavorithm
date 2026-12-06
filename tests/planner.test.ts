@@ -496,6 +496,8 @@ function injectPlannerHook(svelteSource: string): string {
 		get shoppingRangeMealCount() { return shoppingRangeMealCount; },
 		submitShoppingRange,
 		shareMealPlan,
+		expandActiveShoppingRange,
+		get mealPlanScopeBar() { return mealPlanScopeBar; },
 		shoppingSourceLabel,
 		get cookingMealId() { return cookingMealId; },
 		get cookingServingsError() { return cookingServingsError; },
@@ -856,6 +858,8 @@ type PlannerHarnessApi = {
 	readonly shoppingRangeMealCount: number;
 	submitShoppingRange: (event?: SubmitEvent, now?: Date) => void | Promise<void>;
 	shareMealPlan: () => Promise<void>;
+	expandActiveShoppingRange: (now?: Date) => void;
+	readonly mealPlanScopeBar: ReturnType<typeof workflowsMod.deriveMealPlanScopeBarState>;
 	shoppingSourceLabel: (sourceKey?: string) => string;
 	readonly cookingMealId: string;
 	readonly cookingServingsError: string;
@@ -6325,7 +6329,7 @@ test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp an
 	});
 	assert.match(
 		renderedEdit.html,
-		/<input[^>]*aria-label="Quantity of milk, Meal plan · Week of Nov 23, 0\.58 cup"[^>]*type="text"[^>]*inputmode="decimal"[^>]*data-shopping-quantity="milk-cup"/
+		/<input[^>]*aria-label="Quantity of milk, Meal plan · Nov 23 to 29, 0\.58 cup"[^>]*type="text"[^>]*inputmode="decimal"[^>]*data-shopping-quantity="milk-cup"/
 	);
 
 	const harness = createReactivePlanner();
@@ -9903,6 +9907,195 @@ test('+page.svelte replaces overlapping meal scopes on Shop this week and Build 
 	} finally {
 		harness.dispose();
 	}
+});
+
+test('+page.svelte replaces prior meal-plan rows across Shop this week, Visible week, Next 7 days, and one-tap scope-bar expansion while preserving recipe, manual, and checked items', () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		api.page = 'planner';
+
+		const visibleMonday = api.dateKey(api.week[0]);
+		const visibleSaturday = api.dateKey(api.week[5]);
+		const visibleSunday = api.dateKey(api.week[6]);
+		const nextThursday = workflowsMod.addDaysToCalendarKey(visibleSaturday, 5);
+		const nextSaturday = workflowsMod.addDaysToCalendarKey(visibleSaturday, 7);
+		const saturdayNow = new Date(`${visibleSaturday}T12:00:00`);
+
+		const pasta = makeRecipe('r-pasta', 'Garlic Herb Pasta');
+		pasta.servings = 2;
+		pasta.ingredients = [{ name: 'garlic', quantity: 3, unit: 'clove' }];
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [pasta],
+			pantry: [{ id: 'p-garlic', name: 'garlic', quantity: 2, unit: 'clove', category: 'Produce' }],
+			meals: [],
+			shopping: [
+				{
+					id: 'manual-milk',
+					name: 'milk',
+					quantity: 1,
+					unit: 'gallon',
+					checked: false
+				},
+				{
+					id: 'recipe-garlic',
+					name: 'garlic',
+					quantity: 3,
+					unit: 'clove',
+					checked: false,
+					sourceKey: 'recipe:r-pasta'
+				},
+				{
+					id: 'checked-butter',
+					name: 'butter',
+					quantity: 1,
+					unit: 'stick',
+					checked: true,
+					sourceKey: `week:${visibleMonday}`
+				}
+			]
+		};
+
+		// 1. Schedule meal on Sunday via choosePickedRecipe (auto-populates week:visibleMonday), then tap Shop this week -> replaces week:* with range:Sat..Sun without duplicates
+		api.openRecipePicker({ date: visibleSunday, slot: 'Dinner' });
+		api.choosePickedRecipe(pasta);
+		assert.equal(
+			api.kitchen.shopping.filter((i) => !i.checked && i.sourceKey?.startsWith('week:')).length,
+			1
+		);
+
+		api.shopPlannerDefault(saturdayNow);
+		assert.equal(api.page, 'shopping');
+		assert.deepEqual(workflowsMod.activeMealPlanScopes(api.kitchen.shopping), [
+			`range:${visibleSaturday}..${visibleSunday}`
+		]);
+		assert.equal(
+			api.kitchen.shopping.filter(
+				(i) => !i.checked && (i.sourceKey?.startsWith('week:') || i.sourceKey?.startsWith('range:'))
+			).length,
+			1
+		);
+		assert.equal(
+			api.kitchen.shopping.find(
+				(i) => !i.checked && i.sourceKey === `range:${visibleSaturday}..${visibleSunday}`
+			)?.quantity,
+			1
+		);
+
+		// 2. Repeated taps on Visible week and Next 7 days replace prior unchecked meal-plan rows and deduct pantry stock once
+		api.kitchen.meals = [
+			...api.kitchen.meals,
+			{
+				id: 'm-next-thu',
+				date: nextThursday,
+				slot: 'Dinner',
+				recipeId: pasta.id,
+				servings: 2
+			}
+		];
+		api.toggleShoppingRangePicker(saturdayNow);
+		api.applyShoppingRangePreset('visibleWeek', saturdayNow);
+		api.submitShoppingRange(undefined, saturdayNow);
+		assert.deepEqual(workflowsMod.activeMealPlanScopes(api.kitchen.shopping), [
+			`week:${visibleMonday}`
+		]);
+		assert.equal(
+			api.kitchen.shopping.find((i) => !i.checked && i.sourceKey === `week:${visibleMonday}`)
+				?.quantity,
+			1
+		);
+
+		api.toggleShoppingRangePicker(saturdayNow);
+		api.applyShoppingRangePreset('next7', saturdayNow);
+		api.submitShoppingRange(undefined, saturdayNow);
+		const next7End = workflowsMod.addDaysToCalendarKey(visibleSaturday, 6);
+		assert.deepEqual(workflowsMod.activeMealPlanScopes(api.kitchen.shopping), [
+			`range:${visibleSaturday}..${next7End}`
+		]);
+		// Single pantry deduction across Sunday + Next Thursday: (3 + 3) - 2 = 4 cloves
+		assert.equal(
+			api.kitchen.shopping.find(
+				(i) => !i.checked && i.sourceKey === `range:${visibleSaturday}..${next7End}`
+			)?.quantity,
+			4
+		);
+
+		// 3. Newly scheduled meal outside active custom range surfaces one-tap expansion in scope bar and expands cleanly
+		api.kitchen.meals = [
+			...api.kitchen.meals,
+			{
+				id: 'm-next-sat',
+				date: nextSaturday,
+				slot: 'Dinner',
+				recipeId: pasta.id,
+				servings: 2
+			}
+		];
+		const barBeforeExpand = workflowsMod.deriveMealPlanScopeBarState(
+			api.kitchen.shopping,
+			api.kitchen.meals,
+			visibleSaturday
+		);
+		assert.equal(barBeforeExpand.expansion?.endDate, nextSaturday);
+		assert.equal(barBeforeExpand.expansion?.outsideMealCount, 1);
+
+		api.expandActiveShoppingRange(saturdayNow);
+		assert.deepEqual(workflowsMod.activeMealPlanScopes(api.kitchen.shopping), [
+			`range:${visibleSaturday}..${nextSaturday}`
+		]);
+		// Single pantry deduction across all 3 meals: (3 + 3 + 3) - 2 = 7 cloves
+		assert.equal(
+			api.kitchen.shopping.find(
+				(i) => !i.checked && i.sourceKey === `range:${visibleSaturday}..${nextSaturday}`
+			)?.quantity,
+			7
+		);
+		assert.ok(api.kitchen.shopping.some((i) => i.id === 'manual-milk' && !i.checked));
+		assert.ok(api.kitchen.shopping.some((i) => i.id === 'recipe-garlic' && !i.checked));
+		assert.ok(api.kitchen.shopping.some((i) => i.id === 'checked-butter' && i.checked));
+	} finally {
+		harness.dispose();
+	}
+
+	// 4. SSR check for ShoppingView inline scope bar, one-tap expansion button, and formatted Recipe/Meal plan labels
+	const { html: shoppingBarHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.page = 'shopping';
+		const roast = makeRecipe('r-roast', 'Lemon Herb Chicken');
+		ssrApi.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [roast],
+			meals: [
+				{ id: 'm1', date: '2099-12-07', slot: 'Dinner', recipeId: roast.id, servings: 2 },
+				{ id: 'm2', date: '2099-12-16', slot: 'Dinner', recipeId: roast.id, servings: 2 }
+			],
+			shopping: [
+				{
+					id: 'mp-1',
+					name: 'thyme',
+					quantity: 1,
+					unit: 'bunch',
+					checked: false,
+					sourceKey: 'range:2099-12-07..2099-12-13'
+				},
+				{
+					id: 'rec-1',
+					name: 'lemon',
+					quantity: 2,
+					unit: 'each',
+					checked: false,
+					sourceKey: 'recipe:r-roast'
+				}
+			]
+		};
+	});
+	assert.match(shoppingBarHtml, /data-shopping-scope-bar/);
+	assert.match(shoppingBarHtml, /Meal plan · <b[^>]*>Dec 7 to 13<\/b>/);
+	assert.match(shoppingBarHtml, /data-shopping-scope-expand/);
+	assert.match(shoppingBarHtml, /Include 1\s+meal \(Dec 7 to 16\)/);
+	assert.match(shoppingBarHtml, /Date range/);
+	assert.match(shoppingBarHtml, /Recipe ·/);
 });
 
 test('+page.svelte flushKitchen makes zero network calls on clean tabs, and 409 identity_mismatch resets syncing and reconciles household state', async () => {

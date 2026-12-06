@@ -600,27 +600,47 @@ test('+page.svelte auto-saves pantryDraft on startPantryEdit row switch and befo
 	}
 });
 
-test('shoppingSourceLabel formats Recipe titles and Meal plan date windows with safe fallbacks, and ShoppingView omits input blur commits', () => {
+test('shoppingSourceLabel formats meal-plan date spans and recipe titles, and ShoppingView omits input blur commits', () => {
 	const recipes = new Map([
 		['r-risotto', { id: 'r-risotto', title: '  Mushroom Risotto  ' }],
+		['r-orzo', { id: 'r-orzo', title: 'Lemon Chickpea Orzo' }],
 		['r-blank', { id: 'r-blank', title: '   ' }]
 	]);
+	const recipesArray = [...recipes.values()];
 	assert.equal(
 		listEditorsMod.shoppingSourceLabel('recipe:r-risotto', recipes),
 		'Recipe · Mushroom Risotto'
 	);
+	assert.equal(
+		listEditorsMod.shoppingSourceLabel('recipe:r-orzo', recipesArray),
+		'Recipe · Lemon Chickpea Orzo'
+	);
 	assert.equal(listEditorsMod.shoppingSourceLabel('recipe:r-blank', recipes), 'Recipe');
 	assert.equal(listEditorsMod.shoppingSourceLabel('recipe:unknown', recipes), 'Recipe');
 	assert.equal(listEditorsMod.shoppingSourceLabel('recipe:r-risotto'), 'Recipe');
+	assert.equal(listEditorsMod.shoppingSourceLabel('recipe:missing', recipesArray), 'Recipe');
 	assert.equal(
 		listEditorsMod.shoppingSourceLabel('week:2026-12-07', recipes),
-		`Meal plan · ${workflowsMod.formatMealPlanScopeDateLabel(workflowsMod.parseMealPlanScope('week:2026-12-07')!)}`
+		'Meal plan · Dec 7 to 13'
 	);
 	assert.equal(
-		listEditorsMod.shoppingSourceLabel('range:2026-12-05..2026-12-06', recipes),
-		`Meal plan · ${workflowsMod.formatMealPlanScopeDateLabel(workflowsMod.parseMealPlanScope('range:2026-12-05..2026-12-06')!)}`
+		listEditorsMod.shoppingSourceLabel('range:2026-12-05..2026-12-05', recipesArray),
+		'Meal plan · Dec 5'
+	);
+	assert.equal(
+		listEditorsMod.shoppingSourceLabel('range:2026-12-07..2026-12-13', recipes),
+		'Meal plan · Dec 7 to 13'
+	);
+	assert.equal(
+		listEditorsMod.shoppingSourceLabel('range:2026-11-29..2026-12-03', recipesArray),
+		'Meal plan · Nov 29 to Dec 3'
+	);
+	assert.equal(
+		listEditorsMod.shoppingSourceLabel('range:2026-12-28..2027-01-03', recipesArray),
+		'Meal plan · Dec 28 to Jan 3'
 	);
 	assert.equal(listEditorsMod.shoppingSourceLabel('week:bad-date', recipes), 'Meal plan');
+	assert.equal(listEditorsMod.shoppingSourceLabel('week:invalid', recipesArray), 'Meal plan');
 	assert.equal(
 		listEditorsMod.shoppingSourceLabel('range:2026-12-10..2026-12-01', recipes),
 		'Meal plan'

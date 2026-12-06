@@ -922,8 +922,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 	assert.ok(cancelBtn && accessibleName(cancelBtn, shoppingIds) === 'Cancel');
 	assert.ok(
 		removeBtn &&
-			accessibleName(removeBtn, shoppingIds) ===
-				'Remove Avocado, Meal plan · Week of Oct 19, 2 each'
+			accessibleName(removeBtn, shoppingIds) === 'Remove Avocado, Meal plan · Oct 19 to 25, 2 each'
 	);
 
 	const shoppingFieldsGroup = queryAll(

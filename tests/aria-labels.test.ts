@@ -1213,8 +1213,9 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		api.kitchen = buildMultiScopeShoppingState();
 	});
 	const shoppingIds = buildIdMap(shoppingDoc);
-	const weekMealPlanLabel = 'Meal plan · Week of Dec 7';
-	const rangeMealPlanLabel = 'Meal plan · Dec 12 – Dec 13';
+	const weekMealPlanLabel = 'Meal plan · Dec 7 to 13';
+	const rangeMealPlanLabel = 'Meal plan · Dec 12 to 13';
+	const recipeShoppingLabel = 'Recipe · Lemon Orzo';
 	const shoppingNames = assertPageLandmarksUniqueAndPrefixSafe(
 		shoppingDoc,
 		shoppingIds,
@@ -1230,7 +1231,7 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		[
 			`Spinach, ${weekMealPlanLabel}, 2 cup`,
 			`Spinach, ${rangeMealPlanLabel}, 2 cup`,
-			'Spinach, Recipe, 150 g',
+			`Spinach, ${recipeShoppingLabel}, 150 g`,
 			'Spinach, Added by you, 3'
 		]
 	);
@@ -1239,17 +1240,20 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		shoppingNames.includes(`Mark Spinach purchased, ${rangeMealPlanLabel}, 2 cup`),
 		true
 	);
-	assert.equal(shoppingNames.includes('Mark Spinach purchased, Recipe, 150 g'), true);
+	assert.equal(
+		shoppingNames.includes(`Mark Spinach purchased, ${recipeShoppingLabel}, 150 g`),
+		true
+	);
 	assert.equal(shoppingNames.includes('Mark Spinach purchased, Added by you, 3'), true);
 	assert.equal(shoppingNames.includes(`Spinach, ${weekMealPlanLabel}, 2 cup`), true);
 	assert.equal(shoppingNames.includes(`Spinach, ${rangeMealPlanLabel}, 2 cup`), true);
 	assert.equal(shoppingNames.includes(`Edit Spinach, ${weekMealPlanLabel}, 2 cup`), true);
 	assert.equal(shoppingNames.includes(`Edit Spinach, ${rangeMealPlanLabel}, 2 cup`), true);
-	assert.equal(shoppingNames.includes('Edit Spinach, Recipe, 150 g'), true);
+	assert.equal(shoppingNames.includes(`Edit Spinach, ${recipeShoppingLabel}, 150 g`), true);
 	assert.equal(shoppingNames.includes('Edit Spinach, Added by you, 3'), true);
 	assert.equal(shoppingNames.includes(`Remove Spinach, ${weekMealPlanLabel}, 2 cup`), true);
 	assert.equal(shoppingNames.includes(`Remove Spinach, ${rangeMealPlanLabel}, 2 cup`), true);
-	assert.equal(shoppingNames.includes('Remove Spinach, Recipe, 150 g'), true);
+	assert.equal(shoppingNames.includes(`Remove Spinach, ${recipeShoppingLabel}, 150 g`), true);
 	assert.equal(shoppingNames.includes('Remove Spinach, Added by you, 3'), true);
 
 	// Hide purchased recalculates ordinals from visibleShopping so surviving Meal plan row omits "(2)"
@@ -1304,9 +1308,12 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	);
 	assert.equal(editingShoppingNames.includes('Done'), true);
 	assert.equal(editingShoppingNames.includes('Cancel'), true);
-	assert.equal(editingShoppingNames.includes(`Spinach, ${weekMealPlanLabel}, 2 cup`), true);
+	assert.equal(
+		editingShoppingNames.includes(`Mark Spinach purchased, ${weekMealPlanLabel}, 2 cup`),
+		true
+	);
 	assert.equal(editingShoppingNames.includes(`Spinach, ${rangeMealPlanLabel}, 2 cup`), true);
-	assert.equal(editingShoppingNames.includes(`Edit Spinach, ${weekMealPlanLabel}, 2 cup`), true);
+	assert.equal(editingShoppingNames.includes(`Edit Spinach, ${weekMealPlanLabel}, 2 cup`), false);
 	assert.equal(editingShoppingNames.includes(`Edit Spinach, ${rangeMealPlanLabel}, 2 cup`), true);
 	assert.equal(editingShoppingNames.includes(`Remove Spinach, ${weekMealPlanLabel}, 2 cup`), true);
 	assert.equal(editingShoppingNames.includes(`Remove Spinach, ${rangeMealPlanLabel}, 2 cup`), true);

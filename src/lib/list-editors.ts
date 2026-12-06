@@ -229,19 +229,25 @@ export function shoppingProgressPercent(checkedCount: number, totalCount: number
 
 export function shoppingSourceLabel(
 	sourceKey?: string,
-	recipesById?: ReadonlyMap<string, Pick<Recipe, 'id' | 'title'>>
+	recipes?:
+		ReadonlyMap<string, Pick<Recipe, 'id' | 'title'>> | readonly Pick<Recipe, 'id' | 'title'>[]
 ): string {
-	if (!sourceKey) return 'Added by you';
-	if (sourceKey.startsWith('recipe:')) {
-		const resolved = recipesById ? resolveShoppingRecipeScope(sourceKey, recipesById) : undefined;
-		const title = resolved?.title.trim();
-		return title ? `Recipe · ${title}` : 'Recipe';
+	if (sourceKey?.startsWith('recipe:')) {
+		if (recipes) {
+			const recipesById = Array.isArray(recipes)
+				? new Map(recipes.map((recipe) => [recipe.id, recipe] as const))
+				: (recipes as ReadonlyMap<string, Pick<Recipe, 'id' | 'title'>>);
+			const resolved = resolveShoppingRecipeScope(sourceKey, recipesById);
+			const title = resolved?.title.trim();
+			if (title) return `Recipe · ${title}`;
+		}
+		return 'Recipe';
 	}
-	const scope = parseMealPlanScope(sourceKey);
-	if (scope) {
-		return `Meal plan · ${formatMealPlanScopeDateLabel(scope)}`;
+	if (sourceKey?.startsWith('week:') || sourceKey?.startsWith('range:')) {
+		const scope = parseMealPlanScope(sourceKey);
+		if (scope) return `Meal plan · ${formatMealPlanScopeDateLabel(scope)}`;
+		return 'Meal plan';
 	}
-	if (sourceKey.startsWith('week:') || sourceKey.startsWith('range:')) return 'Meal plan';
 	return 'Added by you';
 }
 
