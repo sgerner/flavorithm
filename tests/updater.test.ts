@@ -1992,4 +1992,357 @@ test('bakes updater tools in Dockerfile.updater, configures Dependabot, and hard
 			rmSync(stackDir, { recursive: true, force: true });
 		}
 	}
+	assert.match(
+		deploymentDoc,
+		/only after a\s+`running` `flavorithm` container passes its `healthy` check \(stopping polling\s+immediately on `unhealthy`, `exited`, or `dead` terminal states\)/
+	);
+	assert.match(
+		deploymentDoc,
+		/captures up to 60 redacted container log lines from `flavorithm` to `stderr`,\s+recreates `flavorithm`/
+	);
+});
+
+test('rejects stopped dead|healthy and exited|healthy containers and stops polling immediately on terminal states while continuing non-terminal states', async () => {
+	const h = await createHarness();
+	try {
+		const initialState = h.readDeployedState();
+		const staleImage = 'sha256:9090909090909090909090909090909090909090909090909090909090909090';
+
+		// Part A: ensure_rollback_image must reject dead|healthy and exited|healthy containers during legacy deployed-sha migration
+		const legacySha = h.commitAndPush({ 'version.txt': 'v2-legacy-stopped\n' }, 'Legacy stopped');
+		rmSync(join(h.stateDir, 'deployed-state'), { force: true });
+		writeFileSync(join(h.stateDir, 'deployed-sha'), `${legacySha}\n`);
+		git(h.appDir, ['fetch', '--no-tags', h.bareRepoDir, legacySha]);
+		git(h.appDir, ['checkout', '--force', legacySha]);
+
+		for (const stoppedStatus of ['dead', 'exited'] as const) {
+			h.writeDockerState({
+				containerImage: staleImage,
+				containerStatus: stoppedStatus,
+				containerHealth: 'healthy'
+			});
+			const migrateStopped = await h.runUpdater();
+			assert.equal(migrateStopped.code, 0, migrateStopped.stderr);
+			assert.equal(
+				existsSync(join(h.stateDir, 'deployed-state')),
+				false,
+				`ensure_rollback_image must not seed deployed-state from ${stoppedStatus}|healthy container`
+			);
+			assert.equal(
+				h.readDockerState().tags['flavorithm:rollback'],
+				initialState.image,
+				`ensure_rollback_image must not overwrite flavorithm:rollback from ${stoppedStatus}|healthy container`
+			);
+		}
+
+		// Restore initial deployed-state and checkout before testing wait_until_healthy polling
+		git(h.appDir, ['checkout', '--force', initialState.sha]);
+		rmSync(join(h.stateDir, 'deployed-sha'), { force: true });
+		h.writeDeployedState(initialState.sha, initialState.image);
+		h.writeDockerState({
+			containerImage: initialState.image,
+			containerStatus: 'running',
+			containerHealth: 'healthy',
+			tags: {
+				'flavorithm:local': initialState.image,
+				'flavorithm:rollback': initialState.image
+			}
+		});
+
+		// Part B: Terminal states (unhealthy, exited, dead — even with stale starting/healthy Health.Status) stop polling on attempt 1
+		const terminalCases: Array<{
+			label: string;
+			snapshot: ContainerInspectSnapshot;
+			expectedState: string;
+		}> = [
+			{
+				label: 'running|unhealthy',
+				snapshot: { status: 'running', health: 'unhealthy' },
+				expectedState: 'unhealthy'
+			},
+			{
+				label: 'exited|healthy',
+				snapshot: { status: 'exited', health: 'healthy' },
+				expectedState: 'exited'
+			},
+			{
+				label: 'exited|starting',
+				snapshot: { status: 'exited', health: 'starting' },
+				expectedState: 'exited'
+			},
+			{
+				label: 'dead|healthy',
+				snapshot: { status: 'dead', health: 'healthy' },
+				expectedState: 'dead'
+			}
+		];
+
+		for (let i = 0; i < terminalCases.length; i += 1) {
+			const tc = terminalCases[i];
+			const candidateSha = h.commitAndPush(
+				{ 'version.txt': `terminal-${i}-${tc.label}\n` },
+				`Terminal candidate ${tc.label}`
+			);
+			const candidateImage = `sha256:f${i + 1}${'0'.repeat(62)}`;
+			h.passWorkflowGates(candidateSha);
+			h.clearDockerLog();
+			h.writeDockerState({
+				nextBuildImage: candidateImage,
+				imageInspectSequenceMap: {
+					[candidateImage]: [tc.snapshot, { status: 'running', health: 'healthy' }]
+				},
+				imageLogsMap: {
+					[candidateImage]: `crash-output:${tc.label}\n`
+				}
+			});
+
+			const res = await h.runUpdater({
+				env: {
+					FLAVORITHM_HEALTH_MAX_ATTEMPTS: '6',
+					FLAVORITHM_HEALTH_INTERVAL_SECONDS: '0'
+				}
+			});
+			assert.equal(res.code, 0, res.stderr);
+			assert.match(
+				res.stdout,
+				new RegExp(
+					`Flavorithm did not become healthy after the update \\(state=${tc.expectedState}\\)\\.`
+				),
+				`Expected terminal failure state=${tc.expectedState} for ${tc.label}`
+			);
+			assert.match(res.stdout, /Rollback to .* succeeded/);
+			assert.equal(
+				res.stderr.includes(`crash-output:${tc.label}`),
+				true,
+				`Expected crash output for ${tc.label} in stderr`
+			);
+			assert.deepEqual(h.readDeployedState(), initialState);
+			assert.equal(h.readDockerState().tags['flavorithm:rollback'], initialState.image);
+
+			const entries = h
+				.readDockerLog()
+				.map((line) => JSON.parse(line) as { args: string[]; appHead: string });
+			const candidateHealthInspects = entries.filter(
+				(e) =>
+					e.args[0] === 'inspect' &&
+					e.args.includes(
+						'{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}'
+					) &&
+					e.appHead === candidateSha
+			);
+			assert.equal(
+				candidateHealthInspects.length,
+				1,
+				`Expected ${tc.label} to stop polling immediately on attempt 1 without retrying`
+			);
+		}
+
+		// Part C: Missing container across attempts logs state=unknown and missing docker logs does not block rollback
+		const missingSha = h.commitAndPush({ 'version.txt': 'missing-container\n' }, 'Missing');
+		const missingImage = 'sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1';
+		h.passWorkflowGates(missingSha);
+		h.clearDockerLog();
+		h.writeDockerState({
+			nextBuildImage: missingImage,
+			imageStatusMap: {
+				[missingImage]: 'missing'
+			},
+			imageLogsMap: {
+				[missingImage]: ''
+			}
+		});
+
+		const missingRes = await h.runUpdater({
+			env: {
+				FLAVORITHM_HEALTH_MAX_ATTEMPTS: '3',
+				FLAVORITHM_HEALTH_INTERVAL_SECONDS: '0'
+			}
+		});
+		assert.equal(missingRes.code, 0, missingRes.stderr);
+		assert.match(
+			missingRes.stdout,
+			/Flavorithm did not become healthy after the update \(state=unknown\)\./
+		);
+		assert.match(missingRes.stdout, /Rollback to .* succeeded/);
+		assert.match(missingRes.stderr, /No such container: flavorithm/);
+
+		const missingInspects = h
+			.readDockerLog()
+			.map((line) => JSON.parse(line) as { args: string[]; appHead: string })
+			.filter((e) => e.args[0] === 'inspect' && e.appHead === missingSha);
+		assert.equal(missingInspects.length, 3, 'Expected missing container to poll all 3 attempts');
+
+		// Part D: Non-terminal states (created, restarting, starting) continue polling until running|healthy
+		const transientSha = h.commitAndPush({ 'version.txt': 'transient-states\n' }, 'Transient');
+		const transientImage =
+			'sha256:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2';
+		h.passWorkflowGates(transientSha);
+		h.clearDockerLog();
+		h.writeDockerState({
+			nextBuildImage: transientImage,
+			imageInspectSequenceMap: {
+				[transientImage]: [
+					{ status: 'created', health: 'starting' },
+					{ status: 'restarting', health: 'healthy' },
+					{ status: 'running', health: 'starting' },
+					{ status: 'running', health: 'healthy' }
+				]
+			}
+		});
+
+		const transientRes = await h.runUpdater({
+			env: {
+				FLAVORITHM_HEALTH_MAX_ATTEMPTS: '5',
+				FLAVORITHM_HEALTH_INTERVAL_SECONDS: '0'
+			}
+		});
+		assert.equal(transientRes.code, 0, transientRes.stderr);
+		assert.match(transientRes.stdout, /Flavorithm updated successfully/);
+		assert.deepEqual(h.readDeployedState(), { sha: transientSha, image: transientImage });
+		const transientInspects = h
+			.readDockerLog()
+			.map((line) => JSON.parse(line) as { args: string[]; appHead: string })
+			.filter(
+				(e) =>
+					e.args[0] === 'inspect' &&
+					e.args.includes(
+						'{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}'
+					) &&
+					e.appHead === transientSha
+			);
+		assert.equal(
+			transientInspects.length,
+			4,
+			'Expected created -> restarting -> starting -> healthy to poll 4 times'
+		);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test('captures last 60 redacted crash log lines to stderr right before rollback container recreation under isolated POSIX tools', async () => {
+	const h = await createHarness();
+	try {
+		const initialState = h.readDeployedState();
+		const ghToken = 'ghp_secretTestToken123';
+		const ghAuthB64 = Buffer.from(`x-access-token:${ghToken}`, 'utf8').toString('base64');
+		const proxySecret = 'tok-proxy-shared-val-longer';
+		const oidcSecret = 'tok-oidc-client-val';
+		const openaiSecret = 'tok-openai-oauth-val';
+		const oauthEncKey = 'tok-oauth-enc-key+base64/==';
+		const resendKey = 'tok-proxy-shared'; // shorter prefix of proxySecret to test longest-first redaction
+		const braveKey = 'tok-brave*glob?[chars]\\val';
+		const whisperKey = 'tok-whisper-voice-val';
+
+		writeFileSync(
+			join(h.appDir, '.env'),
+			[
+				'ORIGIN=https://eat.flavorithm.test',
+				'# Commented line must be ignored',
+				`FLAVORITHM_PROXY_SHARED_SECRET="${proxySecret}"`,
+				`export FLAVORITHM_OIDC_CLIENT_SECRET = '${oidcSecret}'`,
+				`OPENAI_OAUTH_CLIENT_SECRET=${openaiSecret} # inline comment`,
+				`FLAVORITHM_OAUTH_ENCRYPTION_KEY=${oauthEncKey}`,
+				`RESEND_API_KEY=${resendKey}`,
+				'BRAVE_SEARCH_API_KEY=   ',
+				'WHISPER_API_KEY=""'
+			].join('\r\n') + '\r\n'
+		);
+
+		const eightyLines: string[] = [];
+		for (let lineNum = 1; lineNum <= 80; lineNum += 1) {
+			eightyLines.push(`log-line-${lineNum}: normal diagnostic entry`);
+		}
+		eightyLines[75] = `auth-leak token=${ghToken} basic=${ghAuthB64}`;
+		eightyLines[76] = `dotenv-leak proxy=${proxySecret} short=${resendKey} oidc=${oidcSecret} openai=${openaiSecret} enc=${oauthEncKey}`;
+		eightyLines[77] = `env-leak brave=${braveKey} whisper=${whisperKey}`;
+
+		const crashingImage = 'sha256:c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3';
+		const crashingSha = h.commitAndPush({ 'version.txt': 'crash-with-secrets\n' }, 'Crash build');
+		h.passWorkflowGates(crashingSha);
+		h.clearDockerLog();
+		h.writeDockerState({
+			nextBuildImage: crashingImage,
+			imageStatusMap: {
+				[crashingImage]: 'exited'
+			},
+			imageHealthMap: {
+				[crashingImage]: 'starting'
+			},
+			imageLogsMap: {
+				[crashingImage]: `${eightyLines.join('\n')}\n`
+			}
+		});
+
+		const res = await h.runUpdater({
+			useIsolatedTools: true,
+			env: {
+				FLAVORITHM_GITHUB_TOKEN: ghToken,
+				BRAVE_SEARCH_API_KEY: braveKey,
+				WHISPER_API_KEY: `  ${whisperKey}  `
+			}
+		});
+		assert.equal(res.code, 0, res.stderr);
+		assert.match(res.stdout, /Rollback to .* succeeded/);
+		assert.deepEqual(h.readDeployedState(), initialState);
+
+		// Verify tail=60 omits lines 1..20 and includes lines 21..80
+		assert.doesNotMatch(res.stderr, /\blog-line-20:/);
+		assert.match(res.stderr, /\blog-line-21:/);
+		assert.match(res.stderr, /\blog-line-80:/);
+
+		// Verify every secret value (including base64 git auth, longest-first prefix overlap, and glob metacharacters) is redacted
+		for (const secret of [
+			ghToken,
+			ghAuthB64,
+			proxySecret,
+			oidcSecret,
+			openaiSecret,
+			oauthEncKey,
+			resendKey,
+			braveKey,
+			whisperKey
+		]) {
+			assert.equal(
+				res.stderr.includes(secret),
+				false,
+				`Expected secret to be redacted from stderr: ${secret}`
+			);
+		}
+		assert.match(res.stderr, /auth-leak token=\[redacted\] basic=\[redacted\]/);
+		assert.match(
+			res.stderr,
+			/dotenv-leak proxy=\[redacted\] short=\[redacted\] oidc=\[redacted\] openai=\[redacted\] enc=\[redacted\]/
+		);
+		assert.match(res.stderr, /env-leak brave=\[redacted\] whisper=\[redacted\]/);
+
+		// Verify exact Docker command order: retag rollback -> logs --tail 60 flavorithm -> compose up -d --no-deps flavorithm
+		const entries = h
+			.readDockerLog()
+			.map((line) => JSON.parse(line) as { args: string[]; appHead: string });
+		const retagIdx = entries.findIndex(
+			(e) =>
+				e.args[0] === 'tag' &&
+				e.args[1] === 'flavorithm:rollback' &&
+				e.args[2] === 'flavorithm:local'
+		);
+		const logsIdx = entries.findIndex((e) => e.args[0] === 'logs');
+		const rollbackUpIdx = entries.findIndex(
+			(e, idx) => idx > retagIdx && e.args[0] === 'compose' && e.args.includes('up')
+		);
+		assert.ok(retagIdx >= 0, 'Expected docker tag flavorithm:rollback flavorithm:local');
+		assert.equal(
+			logsIdx,
+			retagIdx + 1,
+			'Expected docker logs immediately after retagging flavorithm:local'
+		);
+		assert.deepEqual(entries[logsIdx].args, ['logs', '--tail', '60', 'flavorithm']);
+		assert.equal(
+			rollbackUpIdx,
+			logsIdx + 1,
+			'Expected docker logs right before rollback docker compose up -d --no-deps flavorithm'
+		);
+	} finally {
+		await h.cleanup();
+	}
 });
