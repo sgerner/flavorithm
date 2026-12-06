@@ -38,7 +38,7 @@
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
-	import { activeFocusedElement, busyAction, focusHandoff } from '#lib/focus.ts';
+	import { activeFocusedElement, busyAction, focusHandoff, focusTrap } from '#lib/focus.ts';
 	import {
 		describeBy,
 		fieldAria,
@@ -60,6 +60,7 @@
 		generateRecipesLabel,
 		scanIngredientsLabel
 	} from '#lib/action-labels.ts';
+	import DialogCloseButton from '#lib/components/DialogCloseButton.svelte';
 	import { revealMotion, fadeMotion, motionDuration, prefersReducedMotion } from '#lib/motion.ts';
 	import {
 		calendarDayScrollLeft,
@@ -99,13 +100,14 @@
 		ChevronRight,
 		LogOut,
 		Download,
+		Copy,
 		Share2,
 		Leaf,
 		SlidersHorizontal,
-		Flame,
 		ChefHat,
 		Star,
 		Menu,
+		LoaderCircle,
 		RefreshCw
 	} from '@lucide/svelte';
 	import type { AppState, Meal, Preferences, Recipe, User } from '#lib/types.ts';
@@ -262,23 +264,17 @@
 		prefixSafeLabel
 	} from '#lib/aria-labels.ts';
 	import { applyRecipeRating, bookmarkLabel } from '#lib/recipe-detail.ts';
-	import RecipeDetail from '#lib/components/RecipeDetail.svelte';
 	import SearchPicker from '#lib/components/SearchPicker.svelte';
-	import ButlerChat from '#lib/components/ButlerChat.svelte';
-	import { applyButlerCommands } from '#lib/butler.ts';
-	import {
-		BUTLER_HISTORY_LIMIT,
-		pairButlerHistory,
-		type ButlerChatResult
-	} from '#lib/butler-chat.ts';
-	import RecipeEditor from '#lib/components/RecipeEditor.svelte';
+	import BasilAvatar from '#lib/components/BasilAvatar.svelte';
+	import type ButlerChatType from '#lib/components/ButlerChat.svelte';
+	import type RecipeEditorType from '#lib/components/RecipeEditor.svelte';
+	import type RecipeImportType from '#lib/components/RecipeImport.svelte';
+	import type { ButlerChatResult } from '#lib/butler-chat.ts';
 	import SyncStatus from '#lib/components/SyncStatus.svelte';
 	import StatusRegion from '#lib/components/StatusRegion.svelte';
 	import DisclosureButton from '#lib/components/DisclosureButton.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
-	import AIConnection from '#lib/components/AIConnection.svelte';
 	import VoiceSessionBanner from '#lib/components/VoiceSessionBanner.svelte';
-	import VoiceSettings from '#lib/components/VoiceSettings.svelte';
 	import {
 		announce,
 		announceDeferred,
@@ -357,10 +353,6 @@
 		DEFAULT_SYNC_COALESCE_MS
 	} from '#lib/client-sync.ts';
 	import type { SyncConflict } from '#lib/offline-sync.ts';
-	import RecipeImport, {
-		emptyImportSession,
-		type ImportSession
-	} from '#lib/components/RecipeImport.svelte';
 	import {
 		containsEmbeddedUrlScheme,
 		extractRecipeUrlFromText,
@@ -371,8 +363,10 @@
 		invalidateImportSessionUndo,
 		isReviewingImportDraft,
 		registerImportSessionUndo,
-		replaceImportSessionWithUrl
+		replaceImportSessionWithUrl,
+		type ImportSession
 	} from '#lib/import-session.ts';
+	import { createModalPreloader, scheduleIdleWarmup } from '#lib/modal-preloader.ts';
 	import {
 		createDraftBaseline,
 		isValidServings,
@@ -746,6 +740,117 @@
 		taste: 'Recipe preferences',
 		search: 'Find recipes online'
 	};
+	type LazyModalKey =
+		| 'recipeDetail'
+		| 'recipeEditor'
+		| 'recipeImport'
+		| 'voiceSettings'
+		| 'aiConnection'
+		| 'butlerChat';
+	let RecipeDetailComponent = $state.raw<
+		(typeof import('#lib/components/RecipeDetail.svelte'))['default'] | null
+	>(null);
+	let ButlerChatComponent = $state.raw<
+		(typeof import('#lib/components/ButlerChat.svelte'))['default'] | null
+	>(null);
+	let RecipeEditorComponent = $state.raw<
+		(typeof import('#lib/components/RecipeEditor.svelte'))['default'] | null
+	>(null);
+	let RecipeImportComponent = $state.raw<
+		(typeof import('#lib/components/RecipeImport.svelte'))['default'] | null
+	>(null);
+	let VoiceSettingsComponent = $state.raw<
+		(typeof import('#lib/components/VoiceSettings.svelte'))['default'] | null
+	>(null);
+	let AIConnectionComponent = $state.raw<
+		(typeof import('#lib/components/AIConnection.svelte'))['default'] | null
+	>(null);
+	type VoiceCaptureConstructor = (typeof import('#lib/voice-capture.ts'))['VoiceCapture'];
+	let VoiceCaptureClass: VoiceCaptureConstructor | null = null;
+	let modalErrors = $state<Record<LazyModalKey, string>>({
+		recipeDetail: '',
+		recipeEditor: '',
+		recipeImport: '',
+		voiceSettings: '',
+		aiConnection: '',
+		butlerChat: ''
+	});
+	const modalPreloader = createModalPreloader({
+		recipeDetail: () =>
+			import('#lib/components/RecipeDetail.svelte').then(
+				(m) => (RecipeDetailComponent = m.default)
+			),
+		recipeEditor: () =>
+			import('#lib/components/RecipeEditor.svelte').then(
+				(m) => (RecipeEditorComponent = m.default)
+			),
+		recipeImport: () =>
+			import('#lib/components/RecipeImport.svelte').then(
+				(m) => (RecipeImportComponent = m.default)
+			),
+		voiceSettings: () =>
+			import('#lib/components/VoiceSettings.svelte').then((m) => {
+				const restoreHeading =
+					typeof document !== 'undefined' &&
+					document.activeElement?.id === 'voice-settings-heading';
+				VoiceSettingsComponent = m.default;
+				if (restoreHeading) {
+					void tick().then(() => {
+						if (modal === 'settings') document.getElementById('voice-settings-heading')?.focus();
+					});
+				}
+				return m.default;
+			}),
+		aiConnection: () =>
+			import('#lib/components/AIConnection.svelte').then((m) => {
+				const restoreHeading =
+					typeof document !== 'undefined' && document.activeElement?.id === 'ai-connection-heading';
+				AIConnectionComponent = m.default;
+				if (restoreHeading) {
+					void tick().then(() => {
+						if (modal === 'settings') document.getElementById('ai-connection-heading')?.focus();
+					});
+				}
+				return m.default;
+			}),
+		butlerChat: () =>
+			import('#lib/components/ButlerChat.svelte').then((m) => (ButlerChatComponent = m.default)),
+		butlerChatHelpers: () => import('#lib/butler-chat.ts'),
+		butlerCommands: () => import('#lib/butler.ts'),
+		voiceCapture: (): Promise<VoiceCaptureConstructor> =>
+			import('#lib/voice-capture.ts').then((m) => {
+				VoiceCaptureClass = m.VoiceCapture;
+				return m.VoiceCapture;
+			})
+	});
+	const warmModal = (key: Parameters<typeof modalPreloader.warm>[0]) => {
+		modalPreloader.warm(key, typeof navigator !== 'undefined' ? navigator : null);
+	};
+	const warmSettings = () => {
+		warmModal('voiceSettings');
+		warmModal('aiConnection');
+	};
+	async function loadModal(key: LazyModalKey) {
+		modalErrors[key] = '';
+		try {
+			await modalPreloader.load(key);
+			return true;
+		} catch {
+			modalErrors[key] = 'Could not load this view. Check your connection and try again.';
+			return false;
+		}
+	}
+	const loadSettingsModules = () =>
+		Promise.all([loadModal('voiceSettings'), loadModal('aiConnection')]).then(
+			([voiceOk, aiOk]) => voiceOk && aiOk
+		);
+	function focusSettingsHeading(headingId: string) {
+		if (typeof document === 'undefined') return;
+		const active = document.activeElement as { tagName?: string } | null | undefined;
+		const tag = active?.tagName?.toUpperCase();
+		const inField = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+		if (!inField) document.getElementById(headingId)?.focus();
+	}
 	let quizTime = $state<CookingTimeOption>(45);
 	let quizComplexity = $state('Easy');
 	let quizCuisines = $state<string[]>([]);
@@ -828,6 +933,8 @@
 		if (nextModal && !modal) modalReturnFocus = trigger;
 		else if (!nextModal) modalReturnFocus = null;
 		if (nextModal !== modal) formSubmitted = false;
+		if (nextModal === 'import') void loadModal('recipeImport');
+		else if (nextModal === 'settings') void loadSettingsModules();
 		modal = nextModal;
 	}
 	function openRecipeDetail(
@@ -837,6 +944,7 @@
 	) {
 		if (id && !selected) detailReturnFocus = activeFocusedElement();
 		else if (!id) detailReturnFocus = null;
+		if (id) void loadModal('recipeDetail');
 		selectedMealServings = id ? servings : undefined;
 		selectedDetailTab = id ? tab : 'recipe';
 		selectedId = id;
@@ -846,6 +954,7 @@
 		openRecipeDetail(null);
 	}
 	function startRecipeEditor(draft: Recipe, mode: 'create' | 'edit') {
+		void loadModal('recipeEditor');
 		if (!editingRecipe) editorReturnFocus = activeFocusedElement();
 		editingRecipeMode = mode;
 		editingRecipe = draft;
@@ -1060,7 +1169,7 @@
 	let editingRecipe = $state<Recipe | null>(null);
 	let editingRecipeBaseline = $state<RecipeDraftBaseline | null>(null);
 	let editingRecipeMode = $state<'create' | 'edit'>('edit');
-	let recipeEditor = $state<RecipeEditor>();
+	let recipeEditor = $state<RecipeEditorType>();
 	let recipeToDeleteId = $state<string | null>(null);
 	let plannedRecipeId = $state<string | null>(null);
 	let pantryInput = $state('');
@@ -2809,6 +2918,12 @@
 		const verificationToken = pageUrl.searchParams.get('verify');
 		if (returnFromChatGPT) {
 			modal = 'settings';
+			void loadSettingsModules().then(async (loaded) => {
+				if (loaded && modal === 'settings') {
+					await tick();
+					focusSettingsHeading('ai-connection-heading');
+				}
+			});
 		}
 		const resolvedReset = resolveInitialResetToken({
 			urlResetToken: reset,
@@ -2886,7 +3001,7 @@
 							},
 							openSettings: async () => {
 								if (online && kitchenSync?.snapshot()) await retrySync();
-								await openSettings();
+								await openSettings(true);
 							},
 							onConnections: (result) => {
 								if (attempt !== connectionAttempt || user?.id !== owner) return;
@@ -2968,14 +3083,42 @@
 			navigator.serviceWorker.register('/service-worker.js').catch(() => {
 				/* Offline installation is retried on the next visit. */
 			});
+		const idleModalOrder = [
+			'recipeDetail',
+			'recipeImport',
+			'butlerChat',
+			'aiConnection',
+			'voiceSettings',
+			'recipeEditor',
+			'butlerChatHelpers',
+			'butlerCommands',
+			'voiceCapture'
+		] as const;
+		const startIdleWarmup = () =>
+			scheduleIdleWarmup(idleModalOrder, (key) => modalPreloader.load(key), {
+				nav: typeof navigator !== 'undefined' ? navigator : undefined,
+				requestIdle:
+					typeof requestIdleCallback === 'function'
+						? (cb, opts) => requestIdleCallback(cb, opts)
+						: undefined,
+				cancelIdle:
+					typeof cancelIdleCallback === 'function' ? (id) => cancelIdleCallback(id) : undefined
+			});
+		let cancelIdleWarmup = startIdleWarmup();
 		const install = (e: Event) => {
 			e.preventDefault();
 			deferredInstall = e;
 		};
 		const connectionChanged = () => {
 			online = navigator.onLine;
-			if (online) void reconnectKitchen();
-			else if (managedAuth) clearManagedIdentity();
+			if (online) {
+				cancelIdleWarmup();
+				cancelIdleWarmup = startIdleWarmup();
+				void reconnectKitchen();
+			} else {
+				cancelIdleWarmup();
+				if (managedAuth) clearManagedIdentity();
+			}
 		};
 		const mobileMedia =
 			typeof window.matchMedia === 'function'
@@ -3020,6 +3163,7 @@
 		document.addEventListener('visibilitychange', refreshSyncLease);
 		return () => {
 			unbindLifecycle();
+			cancelIdleWarmup();
 			mobileMedia?.removeEventListener('change', syncMobileViewport);
 			calendarMedia?.removeEventListener('change', calendarMediaChanged);
 			window.removeEventListener('beforeinstallprompt', install);
@@ -3751,6 +3895,7 @@
 		openModal('settings', trigger);
 		error = '';
 		resetAccountForms(user);
+		const settingsReady = loadSettingsModules();
 		const headingId =
 			focusTarget === true || focusTarget === 'ai'
 				? 'ai-connection-heading'
@@ -3770,7 +3915,10 @@
 				? async () => {
 						if (modal !== 'settings') return;
 						await tick();
-						document.getElementById(headingId)?.focus();
+						if (modal === 'settings') focusSettingsHeading(headingId);
+						await settingsReady;
+						await tick();
+						if (modal === 'settings') focusSettingsHeading(headingId);
 					}
 				: undefined,
 			onAuthError: (e) => {
@@ -4117,7 +4265,7 @@
 				selectedDetailTab = 'recipe';
 				selectedId = null;
 				openModal('');
-				await butlerChat?.reopen(continuation.prompt);
+				reopenBasil(continuation.prompt);
 				break;
 			}
 			case 'scan':
@@ -4377,8 +4525,34 @@
 			throw err;
 		}
 	}
-	let butlerChat = $state<ButlerChat>();
+	let butlerChat = $state<ButlerChatType>();
 	let butlerOpen = $state(false);
+	let butlerActivated = $state(false);
+	let butlerFallbackLauncher = $state<HTMLButtonElement>();
+	function openBasil() {
+		butlerActivated = true;
+		butlerOpen = true;
+		void loadModal('butlerChat');
+	}
+	function reopenBasil(draft?: string) {
+		butlerActivated = true;
+		if (butlerChat) {
+			void butlerChat.reopen(draft);
+		} else {
+			butlerOpen = true;
+			void loadModal('butlerChat').then(async () => {
+				await tick();
+				if (butlerOpen) await butlerChat?.reopen(draft);
+			});
+		}
+	}
+	function closeBasilFallback(options?: { restoreRecipe?: boolean }) {
+		butlerOpen = false;
+		if (!ButlerChatComponent) butlerActivated = false;
+		if (options?.restoreRecipe !== false) {
+			restorePinnedButlerRecipe();
+		}
+	}
 	let voiceOverlay = $derived(
 		Boolean(butlerOpen || editingRecipe || (!modal && (selected || mobileNav)))
 	);
@@ -4441,7 +4615,7 @@
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
 		selectedId = null;
-		void butlerChat?.reopen();
+		reopenBasil();
 	}
 	function restorePinnedButlerRecipe() {
 		if (!pinnedButlerRecipeId) return;
@@ -4472,6 +4646,22 @@
 	let cookingSessionKey = $derived(sessionKeyForRecipe(selected?.id ?? ''));
 	$effect(() => {
 		if (selected && !cookingSteps[cookingSessionKey]) cookingSteps[cookingSessionKey] = [];
+	});
+	$effect(() => {
+		if (selected) {
+			void loadModal('recipeDetail');
+			if (!modal) {
+				warmModal('butlerChat');
+				warmModal('recipeEditor');
+			}
+		}
+		if (editingRecipe) void loadModal('recipeEditor');
+		if (modal === 'import') {
+			void loadModal('recipeImport');
+			warmModal('voiceCapture');
+		} else if (modal === 'pantry') warmModal('voiceCapture');
+		else if (modal === 'settings') void loadSettingsModules();
+		if (butlerOpen) void loadModal('butlerChat');
 	});
 	async function askButler(
 		message: string,
@@ -4511,9 +4701,21 @@
 			if (modal === 'auth' || modal === 'settings') {
 				return handoffButlerToSetup();
 			}
-			await butlerChat?.close();
+			butlerOpen = false;
+			if (butlerChat?.close) {
+				await butlerChat.close();
+			}
 			restorePinnedButlerRecipe();
 			throw new Error('Sign in and connect a model in Settings to speak with Basil.');
+		}
+		warmModal('butlerCommands');
+		let pairButlerHistory: (typeof import('#lib/butler-chat.ts'))['pairButlerHistory'];
+		let BUTLER_HISTORY_LIMIT: (typeof import('#lib/butler-chat.ts'))['BUTLER_HISTORY_LIMIT'];
+		try {
+			({ BUTLER_HISTORY_LIMIT, pairButlerHistory } =
+				await modalPreloader.load('butlerChatHelpers'));
+		} catch {
+			throw new Error('Could not load Basil’s chat. Check your connection and try again.');
 		}
 		const owner = `${user?.id}:${user?.householdId}`;
 		const snapshot = JSON.stringify(kitchen);
@@ -4567,7 +4769,15 @@
 			throw new Error('The active kitchen changed. Ask Basil again.');
 		return result as ButlerChatResult;
 	}
-	function applyButler(commands: unknown[], expectedSnapshot: string) {
+	function runApplyButlerCommands(
+		applyButlerCommands: (typeof import('#lib/butler.ts'))['applyButlerCommands'],
+		commands: unknown[],
+		expectedSnapshot: string,
+		activeOwner: string
+	) {
+		if (`${user?.id ?? 'guest'}:${user?.householdId ?? ''}` !== activeOwner) {
+			throw new Error('The active kitchen changed. Ask Basil again.');
+		}
 		if (JSON.stringify(kitchen) !== expectedSnapshot) {
 			throw new Error(
 				'Your kitchen changed since this proposal. Ask Basil for an updated proposal.'
@@ -4584,6 +4794,7 @@
 				const savedBaseServings = pinnedButlerBaseServings;
 				const savedFromMeal = pinnedButlerFromMeal;
 				clearPinnedButlerRecipe();
+				butlerOpen = false;
 				void butlerChat?.close({ restoreRecipe: false });
 				const recipe = kitchen.recipes.find((recipe) => recipe.id === effect.id);
 				if (recipe && effect.mode === 'edit') openRecipeEditor(recipe);
@@ -4618,11 +4829,14 @@
 					}
 				}
 			} else if (effect.type === 'recipe.duplicate') {
-				butlerChat?.close();
+				clearPinnedButlerRecipe();
+				butlerOpen = false;
+				void butlerChat?.close({ restoreRecipe: false });
 				const recipe = kitchen.recipes.find((item) => item.id === effect.id);
 				if (recipe) openDuplicateRecipe(recipe, effect.servings);
 			} else if (effect.type === 'recipe.share') {
-				butlerChat?.close();
+				butlerOpen = false;
+				void butlerChat?.close();
 				const recipe = kitchen.recipes.find((item) => item.id === effect.id);
 				if (recipe) void shareRecipe(recipe, effect.servings);
 			} else if (effect.type === 'ui') {
@@ -4639,6 +4853,40 @@
 			} else notify('Your kitchen changed again. Review the current values before editing.');
 		});
 		return appliedSnapshot;
+	}
+	function applyButler(commands: unknown[], expectedSnapshot: string): Promise<string> {
+		if (JSON.stringify(kitchen) !== expectedSnapshot) {
+			return Promise.reject(
+				new Error('Your kitchen changed since this proposal. Ask Basil for an updated proposal.')
+			);
+		}
+		const activeOwner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
+		const cached = modalPreloader.peek('butlerCommands');
+		if (cached) {
+			try {
+				return Promise.resolve(
+					runApplyButlerCommands(
+						cached.applyButlerCommands,
+						commands,
+						expectedSnapshot,
+						activeOwner
+					)
+				);
+			} catch (err) {
+				return Promise.reject(err);
+			}
+		}
+		return (async () => {
+			let applyButlerCommands: (typeof import('#lib/butler.ts'))['applyButlerCommands'];
+			try {
+				({ applyButlerCommands } = await modalPreloader.load('butlerCommands'));
+			} catch {
+				throw new Error(
+					'Could not load Basil’s kitchen actions. Check your connection and try again.'
+				);
+			}
+			return runApplyButlerCommands(applyButlerCommands, commands, expectedSnapshot, activeOwner);
+		})();
 	}
 	function openButlerControl(target: string) {
 		switch (target) {
@@ -5013,6 +5261,7 @@
 	}
 	function openNewRecipe() {
 		const trigger = activeFocusedElement();
+		void loadModal('recipeEditor');
 		generateWorkflow.cancel();
 		searchWorkflow.cancel();
 		cancelNutrition();
@@ -5030,6 +5279,7 @@
 		editingRecipe = blank;
 	}
 	function openDuplicateRecipe(recipe: Recipe, servings?: number) {
+		void loadModal('recipeEditor');
 		generateWorkflow.cancel();
 		searchWorkflow.cancel();
 		cancelNutrition();
@@ -5051,6 +5301,7 @@
 	function openRecipeEditor(recipe: Recipe) {
 		const draft = recipeForEdit(kitchen, recipe.id);
 		if (!draft) return;
+		void loadModal('recipeEditor');
 		cancelNutrition();
 		if (selectedId && selectedId !== recipe.id) openRecipeDetail(null);
 		clearPinnedButlerRecipe();
@@ -5063,6 +5314,7 @@
 	}
 	function saveEditedRecipe(updated: Recipe) {
 		if (editingRecipeMode === 'create') {
+			void loadModal('recipeDetail');
 			const saved = finalizeManualRecipe(updated, editingRecipeBaseline);
 			kitchen.recipes = insertRecipes(kitchen.recipes, [saved]);
 			const returnTarget = editorReturnFocus;
@@ -6334,7 +6586,7 @@
 			nutritionWorkflow.finish(attempt.id);
 		}
 	}
-	let recipeImport = $state<RecipeImport>();
+	let recipeImport = $state<RecipeImportType>();
 	function finishSettings() {
 		if (modal !== 'settings') return;
 		if (
@@ -6552,10 +6804,7 @@
 		} else if (result.dismissed === 'butler') {
 			e.preventDefault?.();
 			if (butlerChat?.close) void butlerChat.close();
-			else {
-				butlerOpen = false;
-				restorePinnedButlerRecipe();
-			}
+			else closeBasilFallback();
 		} else if (result.dismissed === 'mobileNav') {
 			e.preventDefault?.();
 			mobileNav = result.state.mobileNav;
@@ -6824,6 +7073,7 @@
 		autoStartImport = false;
 		resumeDialog = '';
 		openModal('');
+		void loadModal('recipeDetail');
 		detailReturnFocus = returnTarget;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
@@ -7289,6 +7539,40 @@
 	}
 </script>
 
+{#snippet lazyStatus(key: LazyModalKey, label: string, onclose?: () => void)}
+	{#if modalErrors[key]}
+		<p class="error" role="alert">{modalErrors[key]}</p>
+		<div class="dialog-actions">
+			{#if onclose}<button class="secondary" onclick={onclose}>Close</button>{/if}
+			<button
+				class="primary"
+				use:focusHandoff={{ fallback: '.dialog-close, .butler-fallback-header button' }}
+				onclick={() => void loadModal(key)}><RefreshCw size={15} /> Try again</button
+			>
+		</div>
+	{:else}
+		<p class="muted" role="status">{label}</p>
+	{/if}
+{/snippet}
+{#snippet lazyDialog(
+	key: LazyModalKey,
+	title: string,
+	onclose: () => void,
+	headingId?: string,
+	returnFocus?: HTMLElement | null
+)}
+	<ModalDialog
+		dialogClass="flavor-dialog wide"
+		labelledBy={headingId}
+		label={title}
+		{returnFocus}
+		{onclose}
+	>
+		<h2 id={headingId}>{title}</h2>
+		{@render lazyStatus(key, 'Loading…', onclose)}
+		<StatusRegion modal owner={statusOwner} />
+	</ModalDialog>
+{/snippet}
 {#snippet mealPlanFields(idPrefix: 'edit-meal' | 'plan', minDate: string)}
 	<FormField id={`${idPrefix}-date`} label="When are we cooking?" error={mealDateError} alert>
 		{#snippet children(field)}
@@ -7324,27 +7608,74 @@
 
 {#if ready}
 	<div inert={!!modal || !!selected || !!editingRecipe || mobileDrawerOpen}>
-		<ButlerChat
-			bind:this={butlerChat}
-			bind:open={butlerOpen}
-			{kitchen}
-			activeRecipe={activeButlerRecipe}
-			onreturn={() => {
-				if (butlerChat?.close) void butlerChat.close();
-				else {
-					butlerOpen = false;
-					restorePinnedButlerRecipe();
-				}
-			}}
-			onclearcontext={clearPinnedButlerRecipe}
-			onclose={restorePinnedButlerRecipe}
-			owner={`${user?.id ?? 'guest'}:${user?.householdId ?? ''}`}
-			request={askButler}
-			apply={applyButler}
-			userName={user?.name ?? ''}
-			syncing={sendingSync}
-			{pendingSync}
-		/>
+		{#if butlerActivated && ButlerChatComponent}
+			<ButlerChatComponent
+				bind:this={butlerChat}
+				bind:open={butlerOpen}
+				{kitchen}
+				activeRecipe={activeButlerRecipe}
+				onreturn={() => {
+					if (butlerChat?.close) void butlerChat.close();
+					else closeBasilFallback();
+				}}
+				onclearcontext={clearPinnedButlerRecipe}
+				onclose={restorePinnedButlerRecipe}
+				owner={`${user?.id ?? 'guest'}:${user?.householdId ?? ''}`}
+				request={askButler}
+				apply={applyButler}
+				userName={user?.name ?? ''}
+				syncing={sendingSync}
+				{pendingSync}
+			/>
+		{:else}
+			<button
+				type="button"
+				class="butler-launcher"
+				class:waiting={sendingSync}
+				bind:this={butlerFallbackLauncher}
+				onpointerenter={() => warmModal('butlerChat')}
+				onfocusin={() => warmModal('butlerChat')}
+				onclick={openBasil}
+				aria-expanded={butlerOpen}
+				aria-controls={butlerOpen ? 'butler-panel' : undefined}
+				aria-label={ACTION_LABELS.basilChat}
+				title={ACTION_LABELS.basilChat}
+			>
+				<BasilAvatar size={32} active={false} /><span>Basil</span>
+				{#if sendingSync}<LoaderCircle
+						size={13}
+						class="spin launcher-spinner"
+						aria-hidden="true"
+					/>{/if}
+			</button>
+			{#if butlerOpen}
+				<div
+					class="butler-fallback-panel"
+					id="butler-panel"
+					use:focusTrap={{ returnFocus: () => butlerFallbackLauncher }}
+					role="dialog"
+					aria-modal="true"
+					tabindex="-1"
+					aria-label="Chat with Basil"
+					onkeydown={(event) => {
+						if (event.key === 'Escape' && !event.defaultPrevented) {
+							event.stopPropagation();
+							event.preventDefault();
+							closeBasilFallback();
+						}
+					}}
+				>
+					<div class="butler-fallback-header">
+						<strong>Basil</strong>
+						<DialogCloseButton size={20} onclick={() => closeBasilFallback()} />
+					</div>
+					<div class="butler-fallback-body">
+						{@render lazyStatus('butlerChat', 'Summoning Basil…', () => closeBasilFallback())}
+					</div>
+					<StatusRegion modal owner={statusOwner} />
+				</div>
+			{/if}
+		{/if}
 	</div>
 {/if}
 
@@ -7400,7 +7731,11 @@
 				><Users size={18} aria-hidden="true" />
 				{ACTION_LABELS.myHousehold}
 				<Plus size={15} aria-hidden="true" /></button
-			><button type="button" onclick={() => openSettings()}
+			><button
+				type="button"
+				onpointerenter={warmSettings}
+				onfocusin={warmSettings}
+				onclick={() => openSettings()}
 				><Settings size={18} aria-hidden="true" /> Settings & themes</button
 			><ToggleButton
 				pressed={kitchen.preferences.dark}
@@ -7420,6 +7755,12 @@
 		<button
 			type="button"
 			class="profile-button"
+			onpointerenter={() => {
+				if (user) warmSettings();
+			}}
+			onfocusin={() => {
+				if (user) warmSettings();
+			}}
 			onclick={() => (user ? openSettings() : openAuthentication())}
 			><span class="profile-avatar">{accountCopy.initial}</span><span class="visually-hidden"
 				>{' '}</span
@@ -7461,6 +7802,12 @@
 				><button
 					type="button"
 					class="top-avatar"
+					onpointerenter={() => {
+						if (user) warmSettings();
+					}}
+					onfocusin={() => {
+						if (user) warmSettings();
+					}}
 					onclick={() => (user ? openSettings() : openAuthentication())}
 					><span>{accountCopy.initial}</span><span class="visually-hidden"
 						>{` ${accountCopy.title} ${accountCopy.subtitle}`}</span
@@ -7586,6 +7933,8 @@
 							type="button"
 							aria-label={ACTION_LABELS.dictateIngredients}
 							use:busyAction={scanBusy || busy || voiceBusy}
+							onpointerenter={() => warmModal('voiceCapture')}
+							onfocusin={() => warmModal('voiceCapture')}
 							onclick={dictate}><Mic size={19} aria-hidden="true" /></button
 						>
 					</div>{/if}
@@ -7613,6 +7962,8 @@
 									type="button"
 									aria-label={ACTION_LABELS.dictateIngredients}
 									use:busyAction={scanBusy || busy || voiceBusy}
+									onpointerenter={() => warmModal('voiceCapture')}
+									onfocusin={() => warmModal('voiceCapture')}
 									onclick={dictate}><Mic size={20} aria-hidden="true" /></button
 								>
 							</div>
@@ -7635,11 +7986,19 @@
 							</h2>
 						</div>
 						<div class="recipe-actions">
-							<button class="secondary" type="button" onclick={openNewRecipe}
-								><Plus size={17} aria-hidden="true" />New recipe</button
+							<button
+								class="secondary"
+								type="button"
+								onpointerenter={() => warmModal('recipeEditor')}
+								onfocusin={() => warmModal('recipeEditor')}
+								onclick={openNewRecipe}><Plus size={17} aria-hidden="true" />New recipe</button
 							>
-							<button class="secondary" type="button" onclick={() => openImport()}
-								><Plus size={17} aria-hidden="true" />Import</button
+							<button
+								class="secondary"
+								type="button"
+								onpointerenter={() => warmModal('recipeImport')}
+								onfocusin={() => warmModal('recipeImport')}
+								onclick={() => openImport()}><Plus size={17} aria-hidden="true" />Import</button
 							>
 							{#if capabilities.recipeSearch}<button
 									class="secondary recipe-search-action"
@@ -7834,6 +8193,8 @@
 							)}{@const cardLabels = recipeCardLabels.get(recipe.id)}
 							<article
 								class="recipe-card"
+								onpointerenter={() => warmModal('recipeDetail')}
+								onfocusin={() => warmModal('recipeDetail')}
 								animate:flip={{ duration: motionDuration(250) }}
 								in:revealMotion|global={{ y: 20, duration: 400, delay: Math.min(i * 65, 350) }}
 							>
@@ -7915,8 +8276,12 @@
 								<Heart size={36} />
 								<h2>No saved recipes yet</h2>
 								<p>Tap the bookmark on any recipe to keep it close, or add your own.</p>
-								<button type="button" class="secondary" onclick={openNewRecipe}
-									><Plus size={17} />New recipe</button
+								<button
+									type="button"
+									class="secondary"
+									onpointerenter={() => warmModal('recipeEditor')}
+									onfocusin={() => warmModal('recipeEditor')}
+									onclick={openNewRecipe}><Plus size={17} />New recipe</button
 								>
 							</div>{:else if activeRecipeFilters}<div class="empty-state filtered-recipe-empty">
 								<Heart size={36} />
@@ -7951,8 +8316,12 @@
 								<Heart size={36} />
 								<h2>No recipes found</h2>
 								<p>Add a new recipe, import a link, or generate ideas to get started.</p>
-								<button type="button" class="secondary" onclick={openNewRecipe}
-									><Plus size={17} />New recipe</button
+								<button
+									type="button"
+									class="secondary"
+									onpointerenter={() => warmModal('recipeEditor')}
+									onfocusin={() => warmModal('recipeEditor')}
+									onclick={openNewRecipe}><Plus size={17} />New recipe</button
 								>
 							</div>{/if}{/if}{#if capabilities.recipeSearch}<button
 							class="browse-link"
@@ -8260,6 +8629,8 @@
 							class="secondary"
 							type="button"
 							use:busyAction={scanBusy || busy || voiceBusy}
+							onpointerenter={() => warmModal('voiceCapture')}
+							onfocusin={() => warmModal('voiceCapture')}
 							onclick={dictate}
 							><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
 						>
@@ -8628,6 +8999,8 @@
 													<button
 														class="meal-open"
 														use:recipeCover={recipe}
+														onpointerenter={() => warmModal('recipeDetail')}
+														onfocusin={() => warmModal('recipeDetail')}
 														onclick={() => openRecipeDetail(recipe.id, meal.servings)}
 														>{#if !mobileCalendar}<img
 																src={recipe.image || recipePlaceholder(recipe)}
@@ -8700,6 +9073,8 @@
 											type="button"
 											class="cooked-history-open"
 											aria-label={historyLabels?.open}
+											onpointerenter={() => warmModal('recipeDetail')}
+											onfocusin={() => warmModal('recipeDetail')}
 											onclick={() => openCookedRecipe(recipe, meal.servings, false)}
 										>
 											<b>{recipe.title}</b>{' '}<span
@@ -8731,6 +9106,8 @@
 												>{/if}<button
 												class="text-button"
 												aria-label={historyLabels?.rating}
+												onpointerenter={() => warmModal('recipeDetail')}
+												onfocusin={() => warmModal('recipeDetail')}
 												onclick={() => openCookedRecipe(recipe, meal.servings, true)}
 												>{recipe.rating ? 'View rating' : 'Rate recipe'} <Star size={15} /></button
 											>
@@ -8867,6 +9244,8 @@
 								aria-label="Dictate shopping items"
 								aria-disabled={scanBusy || voiceBusy || undefined}
 								use:busyAction={scanBusy || voiceBusy}
+								onpointerenter={() => warmModal('voiceCapture')}
+								onfocusin={() => warmModal('voiceCapture')}
 								onclick={dictateShopping}><Mic size={18} /></button
 							><button
 								type="submit"
@@ -9053,68 +9432,84 @@
 	muted={Boolean(modal || selected || editingRecipe || butlerOpen)}
 />
 {#if selected}<div inert={isRecipeDetailInert(modal, editingRecipe)}>
-		<RecipeDetail
-			recipe={selected}
-			preferences={kitchen.preferences}
-			initialServings={selectedMealServings ?? selected.servings}
-			returnFocus={detailReturnFocus}
-			focusRating={focusCookedRecipeRating}
-			bind:tab={selectedDetailTab}
-			bind:completedSteps={
-				() => cookingSteps[cookingSessionKey] ?? [],
-				(steps) => {
-					cookingSteps[cookingSessionKey] = steps;
+		{#if RecipeDetailComponent}<RecipeDetailComponent
+				recipe={selected}
+				preferences={kitchen.preferences}
+				initialServings={selectedMealServings ?? selected.servings}
+				returnFocus={detailReturnFocus}
+				focusRating={focusCookedRecipeRating}
+				bind:tab={selectedDetailTab}
+				bind:completedSteps={
+					() => cookingSteps[cookingSessionKey] ?? [],
+					(steps) => {
+						cookingSteps[cookingSessionKey] = steps;
+					}
 				}
-			}
-			close={closeRecipeDetail}
-			save={() => saveRecipe(selected!)}
-			shop={(servings) =>
-				shoppingFor(
-					[selected!],
-					[{ id: crypto.randomUUID(), recipeId: selected!.id, date: '', slot: '', servings }],
-					`recipe:${selected!.id}`
-				)}
-			plan={(servings) => planRecipe(selected!, servings)}
-			cook={(servings) => openRecipeCookDialog(selected!, servings)}
-			share={(servings) => void shareRecipe(selected!, servings)}
-			duplicate={(servings) => openDuplicateRecipe(selected!, servings)}
-			onaskbasil={(servings) => askBasilFromRecipe(selected!, servings)}
-			nutrition={refreshNutrition}
-			{cancelNutrition}
-			edit={() => openRecipeEditor(selected!)}
-			remove={() => askDeleteRecipe(selected!)}
-			toggleHidden={() => toggleRecipeHidden(selected!)}
-			filterByTag={(tag) => applyTagBadge(tag, true)}
-			filterByCuisine={(cuisine) => applyCuisineBadge(cuisine, true)}
-			activeTags={selectedTags}
-			activeCuisine={selectedCuisine}
-			busy={nutritionBusy && nutritionRecipeId === selected.id}
-			rate={(n) => {
-				if (!selected) return;
-				kitchen.preferences.ratings = applyRecipeRating(selected, kitchen.preferences.ratings, n);
-				const stored = kitchen.recipes.find((item) => item.id === selected!.id);
-				if (stored && stored !== selected) {
-					applyRecipeRating(stored, undefined, n);
-				}
-				kitchen.recipes = [...kitchen.recipes];
-				notify(
-					n === undefined
-						? 'Rating cleared.'
-						: 'Rating saved. Future recipes will use your feedback.'
-				);
-			}}
-		/>
+				close={closeRecipeDetail}
+				save={() => saveRecipe(selected!)}
+				shop={(servings) =>
+					shoppingFor(
+						[selected!],
+						[{ id: crypto.randomUUID(), recipeId: selected!.id, date: '', slot: '', servings }],
+						`recipe:${selected!.id}`
+					)}
+				plan={(servings) => planRecipe(selected!, servings)}
+				cook={(servings) => openRecipeCookDialog(selected!, servings)}
+				share={(servings) => void shareRecipe(selected!, servings)}
+				duplicate={(servings) => openDuplicateRecipe(selected!, servings)}
+				onaskbasil={(servings) => askBasilFromRecipe(selected!, servings)}
+				nutrition={refreshNutrition}
+				{cancelNutrition}
+				edit={() => openRecipeEditor(selected!)}
+				remove={() => askDeleteRecipe(selected!)}
+				toggleHidden={() => toggleRecipeHidden(selected!)}
+				filterByTag={(tag) => applyTagBadge(tag, true)}
+				filterByCuisine={(cuisine) => applyCuisineBadge(cuisine, true)}
+				activeTags={selectedTags}
+				activeCuisine={selectedCuisine}
+				busy={nutritionBusy && nutritionRecipeId === selected.id}
+				rate={(n) => {
+					if (!selected) return;
+					kitchen.preferences.ratings = applyRecipeRating(selected, kitchen.preferences.ratings, n);
+					const stored = kitchen.recipes.find((item) => item.id === selected!.id);
+					if (stored && stored !== selected) {
+						applyRecipeRating(stored, undefined, n);
+					}
+					kitchen.recipes = [...kitchen.recipes];
+					notify(
+						n === undefined
+							? 'Rating cleared.'
+							: 'Rating saved. Future recipes will use your feedback.'
+					);
+				}}
+			/>{:else}{@render lazyDialog(
+				'recipeDetail',
+				selected.title,
+				closeRecipeDetail,
+				undefined,
+				detailReturnFocus
+			)}{/if}
 	</div>{/if}
 {#if editingRecipe}<div inert={Boolean(modal)}>
-		{#key editingRecipe.id}<RecipeEditor
-				bind:this={recipeEditor}
-				recipe={editingRecipe}
-				mode={editingRecipeMode}
-				canUploadCover={Boolean(user) && online}
-				returnFocus={editorReturnFocus}
-				cancel={closeRecipeEditor}
-				save={saveEditedRecipe}
-			/>{/key}
+		{#key editingRecipe.id}{#if RecipeEditorComponent}<RecipeEditorComponent
+					bind:this={recipeEditor}
+					recipe={editingRecipe}
+					mode={editingRecipeMode}
+					canUploadCover={Boolean(user) && online}
+					returnFocus={editorReturnFocus}
+					cancel={closeRecipeEditor}
+					save={saveEditedRecipe}
+				/>{:else}{@render lazyDialog(
+					'recipeEditor',
+					editingRecipeMode === 'create'
+						? 'New recipe'
+						: editingRecipe.saved
+							? 'Edit saved recipe'
+							: 'Edit recipe',
+					closeRecipeEditor,
+					'recipe-editor-title',
+					editorReturnFocus
+				)}{/if}{/key}
 	</div>{/if}
 {#if modal}<ModalDialog
 		viewKey={modal}
@@ -9154,58 +9549,57 @@
 					registerElements={voiceController.registerBannerElements}
 				/>{/if}
 		{/snippet}
-		{#if modal === 'import'}<RecipeImport
-				bind:this={recipeImport}
-				bind:session={importSession}
-				visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
-				owner={statusOwner}
-				capture={captureImport}
-				save={saveImportedRecipe}
-				dictate={dictateRecipe}
-				{voiceBusy}
-				voiceBlocking={voiceBlocking}
-				voiceRetained={voice.retained}
-				stopVoice={voiceController.stopForInteraction}
-				onedit={voiceController.stopFinalizingDictation}
-				clearVoice={() => voiceController.clearImportAudio(true)}
-				openSettings={openImportAISettings}
-				notify={(message, undo) => {
-					const replacedSession = importSession;
-					const replacedOwner = statusOwner;
-					notify(
-						message,
-						undo
-							? () => {
-									if (
-										statusOwner !== replacedOwner ||
-										importSession !== replacedSession ||
-										recipeImport?.hasUnappliedInput?.() ||
-										undo() === false
-									) {
-										notify(
-											'Your import changed again. Review the current input before continuing.'
-										);
-										return;
-									}
-									voiceController.clearImportAudio();
-									resumeDialog = '';
-									error = '';
-									modal = 'import';
-								}
-							: undefined
-					);
-				}}
-				{voiceBusy}
-				{scanBusy}
-				canUploadCover={Boolean(user) && online}
-				autoCapture={autoStartImport}
-				onconsumeautocapture={() => {
-					autoStartImport = false;
-				}}
-				onbacktosearch={importFromSearch && searchResults.length > 0
-					? returnFromImportToSearch
-					: undefined}
-			/>{:else if modal === 'onboarding'}
+		{#if modal === 'import'}{#if RecipeImportComponent}<RecipeImportComponent
+                bind:this={recipeImport}
+                bind:session={importSession}
+                visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
+                owner={statusOwner}
+                capture={captureImport}
+                save={saveImportedRecipe}
+                dictate={dictateRecipe}
+                {voiceBusy}
+                voiceBlocking={voiceBlocking}
+                voiceRetained={voice.retained}
+                stopVoice={voiceController.stopForInteraction}
+                onedit={voiceController.stopFinalizingDictation}
+                clearVoice={() => voiceController.clearImportAudio(true)}
+                openSettings={openImportAISettings}
+                notify={(message, undo) => {
+                    const replacedSession = importSession;
+                    const replacedOwner = statusOwner;
+                    notify(
+                        message,
+                        undo
+                            ? () => {
+                                    if (
+                                        statusOwner !== replacedOwner ||
+                                        importSession !== replacedSession ||
+                                        recipeImport?.hasUnappliedInput?.() ||
+                                        undo() === false
+                                    ) {
+                                        notify('Your import changed again. Review the current input before continuing.');
+                                        return;
+                                    }
+                                    voiceController.clearImportAudio();
+                                    resumeDialog = '';
+                                    error = '';
+                                    modal = 'import';
+                                }
+                            : undefined
+                    );
+                }}
+                {scanBusy}
+                canUploadCover={Boolean(user) && online}
+                autoCapture={autoStartImport}
+                onconsumeautocapture={() => {
+                    autoStartImport = false;
+                }}
+                onbacktosearch={importFromSearch && searchResults.length > 0
+                    ? returnFromImportToSearch
+                    : undefined}
+            />{:else}<span class="dialog-spark">✳</span>
+                <h2 id="recipe-import-title">Import recipe</h2>
+                {@render lazyStatus('recipeImport', 'Opening recipe import…', closeDialog)}{/if}{:else if modal === 'onboarding'}
 			<span class="dialog-spark">✷</span>
 			<h2>Recipe preferences</h2>
 			<p class="muted onboarding-intro">Optional. Change these preferences anytime in Settings.</p>
@@ -9366,6 +9760,8 @@
 						type="button"
 						class="secondary"
 						use:busyAction={scanBusy || voiceBusy || busy}
+						onpointerenter={() => warmModal('voiceCapture')}
+						onfocusin={() => warmModal('voiceCapture')}
 						onclick={dictate}
 						><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
 					><button
@@ -9740,44 +10136,54 @@
 						</form>
 					</div>{/if}{/if}
 			<div class="settings-section">
-				<VoiceSettings
-					bind:provider={() => voice.provider, (value) => voiceController.setProvider(value)}
-					bind:model={() => voice.model, (value) => voiceController.setModel(value)}
-					bind:apiKey={() => voice.apiKey, (value) => voiceController.setApiKey(value)}
-					localAvailable={voice.localAvailable}
-					checking={voice.localChecking}
-					userId={user?.id}
-					{managedAuth}
-					onsignin={openVoiceSignIn}
-				/>
+				{#if VoiceSettingsComponent}
+                    <VoiceSettingsComponent
+                        bind:provider={() => voice.provider, (value) => voiceController.setProvider(value)}
+                        bind:model={() => voice.model, (value) => voiceController.setModel(value)}
+                        bind:apiKey={() => voice.apiKey, (value) => voiceController.setApiKey(value)}
+                        localAvailable={voice.localAvailable}
+                        checking={voice.localChecking}
+                        userId={user?.id}
+                        {managedAuth}
+                        onsignin={openVoiceSignIn}
+                    />
+                {:else}
+                    <h3 id="voice-settings-heading" tabindex="-1">Voice input</h3>
+                    {@render lazyStatus('voiceSettings', 'Loading voice settings…')}
+                {/if}
 			</div>
 			<div class="settings-section intelligence-settings">
-				<AIConnection
-					bind:preferences={kitchen.preferences}
-					bind:apiKey
-					{providers}
-					{accountModels}
-					{chatGPT}
-					activeAccount={activeChatGPTAccount}
-					signedIn={Boolean(user)}
-					{managedAuth}
-					busy={connectionBusy}
-					loading={catalogLoading}
-					{catalogError}
-					authorizationUrl={chatGPTAuthorizationUrl}
-					device={chatGPTDevice}
-					oncancel={cancelChatGPTDevice}
-					oncopycode={copyChatGPTDeviceCode}
-					onselect={(id) => changeConnection(id)}
-					onaccount={() => changeConnection()}
-					onconnect={connectChatGPT}
-					ondisconnect={disconnectChatGPT}
-					onrefresh={refreshAISettings}
-					onsignin={openAuthentication}
-					onoverride={(enabled) => {
-						if (enabled) void loadModelCatalog();
-					}}
-				/>
+				{#if AIConnectionComponent}
+					<AIConnectionComponent
+						bind:preferences={kitchen.preferences}
+						bind:apiKey
+						{providers}
+						{accountModels}
+						{chatGPT}
+						activeAccount={activeChatGPTAccount}
+						signedIn={Boolean(user)}
+						{managedAuth}
+						busy={connectionBusy}
+						loading={catalogLoading}
+						{catalogError}
+						authorizationUrl={chatGPTAuthorizationUrl}
+						device={chatGPTDevice}
+						oncancel={cancelChatGPTDevice}
+						oncopycode={copyChatGPTDeviceCode}
+						onselect={(id) => changeConnection(id)}
+						onaccount={() => changeConnection()}
+						onconnect={connectChatGPT}
+						ondisconnect={disconnectChatGPT}
+						onrefresh={refreshAISettings}
+						onsignin={openAuthentication}
+						onoverride={(enabled) => {
+							if (enabled) void loadModelCatalog();
+						}}
+					/>
+				{:else}
+					<h3 id="ai-connection-heading" tabindex="-1">AI connection</h3>
+					{@render lazyStatus('aiConnection', 'Loading AI connection…')}
+				{/if}
 			</div>
 
 			{#if hasSampleRecords}<div class="settings-section">
@@ -10160,6 +10566,8 @@
 			<button
 				type="button"
 				class="secondary full"
+				onpointerenter={() => warmModal('recipeImport')}
+				onfocusin={() => warmModal('recipeImport')}
 				onclick={() => openImport(undefined, { fromSearch: searchResults.length > 0 })}
 				><Plus size={17} aria-hidden="true" />Import text, a link, or a photo</button
 			>
@@ -10173,6 +10581,8 @@
 							class="secondary"
 							aria-label={searchResultLabels[i]}
 							use:busyAction={searchBusy}
+							onpointerenter={() => warmModal('recipeImport')}
+							onfocusin={() => warmModal('recipeImport')}
 							onclick={() => {
 								if (!searchBusy) importRecipe(result.url);
 							}}><Plus size={16} aria-hidden="true" /> Import recipe</button
@@ -11027,6 +11437,126 @@
 			min-width: 44px;
 			height: 44px;
 			min-height: 44px;
+		}
+	}
+	.household-members {
+		margin-top: 10px;
+	}
+	.household-members .member-row {
+		gap: 9px;
+		flex-wrap: wrap;
+		padding: 12px 0;
+	}
+	.member-copy {
+		min-width: 0;
+		flex: 1 1 125px;
+		display: flex;
+		flex-direction: column;
+		gap: 3px;
+	}
+	.member-copy span {
+		font-size: 13px;
+		color: var(--muted);
+		overflow-wrap: anywhere;
+	}
+	.member-remove {
+		min-width: 44px;
+		min-height: 44px;
+		padding-inline: 6px;
+		font-size: 13px;
+	}
+	.household-invites {
+		margin-top: 22px;
+		padding: 18px 0 4px;
+		border-top: 1px solid var(--line);
+	}
+	.household-invites h3 {
+		margin-bottom: 6px;
+	}
+	.invite-list {
+		margin: 8px 0 14px;
+	}
+	.invite-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		min-height: 44px;
+		border-bottom: 1px solid var(--line);
+		font-size: 14px;
+	}
+	.invite-row button {
+		min-width: 44px;
+		min-height: 44px;
+		padding-inline: 6px;
+	}
+	.butler-launcher {
+		position: fixed;
+		right: 16px;
+		bottom: max(10px, env(safe-area-inset-bottom));
+		z-index: 45;
+		display: flex;
+		align-items: center;
+		gap: 5px;
+		padding: 4px 10px 4px 4px;
+		border: 1px solid var(--control-border);
+		border-radius: 40px;
+		color: var(--surface);
+		background: var(--ink);
+		box-shadow: 0 4px 20px #0002;
+		font-size: 12px;
+		font-weight: 650;
+	}
+	.butler-launcher:focus-visible {
+		outline: 2px solid var(--focus-outer);
+		outline-offset: 2px;
+		box-shadow:
+			0 0 0 2px var(--focus-inner),
+			0 4px 20px #0002;
+	}
+	@media (forced-colors: active) {
+		.butler-launcher:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+			box-shadow: none;
+		}
+	}
+	.butler-fallback-panel {
+		position: fixed;
+		right: 16px;
+		bottom: calc(60px + env(safe-area-inset-bottom));
+		z-index: 46;
+		width: min(440px, calc(100vw - 24px));
+		background: var(--surface);
+		color: var(--ink);
+		border: 1px solid var(--line);
+		border-radius: 18px;
+		box-shadow: 0 18px 70px #0003;
+	}
+	.butler-fallback-header {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		padding: 10px 12px;
+		border-bottom: 1px solid var(--line);
+	}
+	.butler-fallback-body {
+		padding: 16px;
+	}
+	@media (max-width: 640px) {
+		.butler-launcher {
+			right: 10px;
+			bottom: max(8px, env(safe-area-inset-bottom));
+		}
+		.butler-fallback-panel {
+			right: 8px;
+			bottom: calc(8px + env(safe-area-inset-bottom));
+			width: calc(100vw - 16px);
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.butler-launcher :global(.spin) {
+			animation: none;
 		}
 	}
 	.card-conflict-warning {

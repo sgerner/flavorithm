@@ -38,6 +38,7 @@ import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import {
 	activeMealPlanScopes,
@@ -4449,7 +4450,7 @@ type ShoppingHarnessApi = {
 	openButlerControl: (target: string) => void;
 	openCookDialog: (meal: Meal) => void;
 	markMealCooked: (event?: SubmitEvent) => Promise<void>;
-	applyButler: (commands: butlerMod.ButlerCommand[], expectedSnapshot: string) => string;
+	applyButler: (commands: butlerMod.ButlerCommand[], expectedSnapshot: string) => Promise<string>;
 	startEditingShoppingItem: (item: ShoppingItem) => Promise<void>;
 	setEditingDraftName: (name: string) => void;
 };
@@ -4528,6 +4529,12 @@ function createShoppingPageHarness() {
 	).outputText;
 
 	const noopComponent = () => {};
+	const passthroughComponent = (
+		$$renderer: unknown,
+		props?: { children?: (renderer: unknown) => void }
+	) => {
+		props?.children?.($$renderer);
+	};
 	const iconProxy = new Proxy({}, { get: () => noopComponent });
 	const modMap: Record<string, unknown> = {
 		svelte,
@@ -4561,6 +4568,7 @@ function createShoppingPageHarness() {
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
@@ -4583,6 +4591,8 @@ function createShoppingPageHarness() {
 		'#lib/state-schema.ts': stateSchemaMod,
 		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
 		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
+		'#lib/components/ModalDialog.svelte': { __esModule: true, default: passthroughComponent },
+		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: passthroughComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
@@ -5088,7 +5098,7 @@ test('+page.svelte preserves #79 shopping order and #85/#97 explicit deduction a
 			shopping: [shopping('wk-pasta-checked', 'pasta', 400, 'g', true, 'week:2026-11-30')]
 		};
 		api.shoppingFilter = 'unpurchased';
-		api.applyButler(
+		await api.applyButler(
 			[
 				{
 					type: 'meal.complete',
@@ -5106,7 +5116,7 @@ test('+page.svelte preserves #79 shopping order and #85/#97 explicit deduction a
 		assert.equal(api.shoppingFilter, 'unpurchased');
 
 		// Replenishing pantry stock via Basil retires the remaining 200g checked weekly row and resets shoppingFilter to 'all'
-		api.applyButler(
+		await api.applyButler(
 			[
 				{
 					type: 'pantry.upsert',
