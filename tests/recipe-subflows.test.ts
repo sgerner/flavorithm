@@ -195,12 +195,57 @@ test('editing an open saved recipe preserves selectedId on cancel and updates sa
 	);
 });
 
-test('Basil edit subflow with selectedId === null keeps selectedId null on cancel and opens saved recipe on save', () => {
+test('Basil edit subflow with selectedId === null keeps selectedId null on cancel and promotes saved or unsaved recipes on save', () => {
 	const savedRecipe = makeRecipe();
-	const unsavedRecipe = makeRecipe({ id: 'unsaved', saved: false });
-	const recipes = [savedRecipe, unsavedRecipe];
+	const unsavedAiRecipe = makeRecipe({
+		id: 'unsaved-ai',
+		saved: false,
+		provenance: 'ai-generated'
+	});
+	const starterUnsaved = makeRecipe({ id: 'starter-unsaved', saved: false });
+	const recipes = [savedRecipe, unsavedAiRecipe, starterUnsaved];
 
-	assert.equal(beginEditSavedRecipe(recipes, null, unsavedRecipe.id), null);
+	assert.equal(beginEditSavedRecipe(recipes, null, 'missing'), null);
+	assert.equal(
+		applyEditedRecipe(recipes, null, makeRecipe({ id: 'missing', saved: false })).saved,
+		null
+	);
+
+	const startedUnsaved = beginEditSavedRecipe(recipes, unsavedAiRecipe.id, unsavedAiRecipe.id);
+	assert.ok(startedUnsaved);
+	assert.equal(startedUnsaved.selectedId, unsavedAiRecipe.id);
+	assert.equal(startedUnsaved.editingRecipe.saved, false);
+	startedUnsaved.editingRecipe.title = 'Discarded AI Edit';
+	const canceledUnsaved = cancelEditSavedRecipe(startedUnsaved.selectedId);
+	assert.equal(canceledUnsaved.selectedId, unsavedAiRecipe.id);
+	assert.equal(canceledUnsaved.editingRecipe, null);
+	assert.equal(unsavedAiRecipe.saved, false);
+	assert.equal(unsavedAiRecipe.title, 'Lemon Herb Pasta');
+
+	const promotedAi = applyEditedRecipe(recipes, startedUnsaved.selectedId, {
+		...unsavedAiRecipe,
+		title: 'Promoted AI Pasta',
+		ingredients: [
+			...unsavedAiRecipe.ingredients,
+			{ name: 'chili flakes', quantity: 1, unit: 'tsp' }
+		]
+	});
+	assert.equal(promotedAi.editingRecipe, null);
+	assert.equal(promotedAi.nutritionNeedsRefresh, true);
+	assert.equal(promotedAi.selectedId, unsavedAiRecipe.id);
+	assert.equal(promotedAi.saved?.saved, true);
+	assert.equal(promotedAi.saved?.provenance, 'ai-generated');
+	assert.equal(promotedAi.saved?.nutritionStale, true);
+
+	const startedStarter = beginEditSavedRecipe(recipes, starterUnsaved.id, starterUnsaved.id);
+	assert.ok(startedStarter);
+	const promotedStarter = applyEditedRecipe(recipes, startedStarter.selectedId, {
+		...startedStarter.editingRecipe,
+		title: 'Crispy Starter Pasta'
+	});
+	assert.equal(promotedStarter.saved?.saved, true);
+	assert.equal(promotedStarter.nutritionNeedsRefresh, false);
+	assert.equal(promotedStarter.saved?.nutritionStale, undefined);
 
 	const started = beginEditSavedRecipe(recipes, null, savedRecipe.id);
 	assert.ok(started);
@@ -223,12 +268,13 @@ test('Basil edit subflow with selectedId === null keeps selectedId null on cance
 	assert.equal(resolveSelectedRecipe(applied.recipes, applied.selectedId)?.nutritionStale, true);
 });
 
-test('delete subflow keeps selectedId on Keep recipe and clears selectedId + kitchen references on confirm', () => {
+test('delete subflow accepts saved and unsaved recipes, keeps selectedId on Keep recipe, and clears selectedId + kitchen references on confirm', () => {
 	const target = makeRecipe({ rating: 5 });
 	const keptRecipe = makeRecipe({ id: 'soup', title: 'Tomato Soup' });
-	const unsaved = makeRecipe({ id: 'draft', saved: false });
+	const unsaved = makeRecipe({ id: 'draft', saved: false, provenance: 'ai-generated' });
+	const starterUnsaved = makeRecipe({ id: 'starter', saved: false });
 	const kitchen = makeKitchen({
-		recipes: [target, keptRecipe, unsaved],
+		recipes: [target, keptRecipe, unsaved, starterUnsaved],
 		meals: [
 			{ id: 'm1', date: '2026-11-18', slot: 'Dinner', recipeId: target.id, servings: 4 },
 			{ id: 'm2', date: '2026-11-19', slot: 'Lunch', recipeId: keptRecipe.id, servings: 2 }
@@ -265,7 +311,37 @@ test('delete subflow keeps selectedId on Keep recipe and clears selectedId + kit
 		}
 	});
 
-	assert.equal(beginDeleteSavedRecipe(kitchen.recipes, target.id, unsaved.id), null);
+	assert.equal(beginDeleteSavedRecipe(kitchen.recipes, target.id, 'missing'), null);
+
+	const askedUnsaved = beginDeleteSavedRecipe(kitchen.recipes, unsaved.id, unsaved.id);
+	assert.deepEqual(askedUnsaved, {
+		selectedId: unsaved.id,
+		recipeToDeleteId: unsaved.id,
+		modal: 'deleteRecipe'
+	});
+	const askedStarter = beginDeleteSavedRecipe(
+		kitchen.recipes,
+		starterUnsaved.id,
+		starterUnsaved.id
+	);
+	assert.deepEqual(askedStarter, {
+		selectedId: starterUnsaved.id,
+		recipeToDeleteId: starterUnsaved.id,
+		modal: 'deleteRecipe'
+	});
+	const deletedUnsaved = confirmDeleteSavedRecipe(
+		kitchen,
+		unsaved.id,
+		4,
+		unsaved.id,
+		() => '2026-11-16'
+	);
+	assert.ok(deletedUnsaved);
+	assert.equal(deletedUnsaved.selectedId, null);
+	assert.deepEqual(
+		deletedUnsaved.recipes.map((r) => r.id),
+		[target.id, keptRecipe.id, starterUnsaved.id]
+	);
 
 	const asked = beginDeleteSavedRecipe(kitchen.recipes, target.id, target.id);
 	assert.ok(asked);
@@ -300,7 +376,7 @@ test('delete subflow keeps selectedId on Keep recipe and clears selectedId + kit
 	assert.deepEqual(deleted.affectedWeeks, ['2026-11-16']);
 	assert.deepEqual(
 		deleted.recipes.map((r) => r.id),
-		[keptRecipe.id, unsaved.id]
+		[keptRecipe.id, unsaved.id, starterUnsaved.id]
 	);
 	assert.deepEqual(
 		deleted.meals.map((m) => m.id),

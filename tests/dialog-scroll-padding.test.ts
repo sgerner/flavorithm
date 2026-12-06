@@ -353,15 +353,35 @@ test('html scroll-padding-bottom and .main-content padding-bottom clear fixed .t
 			rule.declarations.has('scroll-padding-bottom')
 	);
 	assert.ok(baseHtml, 'Expected base html rule with scroll-padding-bottom');
+	assert.equal(baseHtml.declarations.get('scroll-padding-top'), '90px');
 	assert.equal(baseHtml.declarations.get('scroll-padding-bottom'), expectedToastClearance);
+
+	const tabletHtml = rules.find(
+		(rule) => rule.media === '@media (max-width: 900px)' && rule.selector === 'html'
+	);
+	assert.ok(tabletHtml, 'Expected @media (max-width: 900px) html rule');
+	assert.equal(tabletHtml.declarations.get('scroll-padding-top'), '77px');
+	assert.equal(tabletHtml.declarations.has('scroll-padding-bottom'), false);
 
 	const mobileHtml = rules.find(
 		(rule) => rule.media === '@media (max-width: 650px)' && rule.selector === 'html'
 	);
 	assert.ok(mobileHtml, 'Expected @media (max-width: 650px) html rule');
-	assert.equal(mobileHtml.declarations.get('scroll-padding-top'), '12px');
+	assert.equal(mobileHtml.declarations.get('scroll-padding-top'), '74px');
 	assert.equal(mobileHtml.declarations.has('scroll-padding-block'), false);
 	assert.equal(mobileHtml.declarations.has('scroll-padding-bottom'), false);
+
+	const shortLandscapeHtml = rules.find(
+		(rule) =>
+			rule.media === '@media (max-height: 500px) and (orientation: landscape)' &&
+			rule.selector === 'html'
+	);
+	assert.ok(
+		shortLandscapeHtml,
+		'Expected @media (max-height: 500px) and (orientation: landscape) html rule'
+	);
+	assert.equal(shortLandscapeHtml.declarations.get('scroll-padding-top'), '66px');
+	assert.equal(shortLandscapeHtml.declarations.has('scroll-padding-bottom'), false);
 
 	for (const rule of rules) {
 		const targetsHtml = rule.selector.split(',').some((part) => part.trim() === 'html');

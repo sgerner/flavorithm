@@ -75,11 +75,11 @@ export function beginEditSavedRecipe(
 	selectedId: string | null,
 	recipeId: string
 ): { selectedId: string | null; editingRecipe: Recipe; editingRecipeMode: 'edit' } | null {
-	const saved = recipes.find((item) => item.id === recipeId && item.saved);
-	if (!saved) return null;
+	const recipe = recipes.find((item) => item.id === recipeId);
+	if (!recipe) return null;
 	return {
 		selectedId,
-		editingRecipe: cloneRecipeDraft(saved),
+		editingRecipe: cloneRecipeDraft(recipe),
 		editingRecipeMode: 'edit'
 	};
 }
@@ -109,7 +109,7 @@ export function applyEditedRecipe(
 	nutritionNeedsRefresh: boolean;
 } {
 	const previous = recipes.find((item) => item.id === updated.id);
-	if (!previous || !previous.saved) {
+	if (!previous) {
 		return {
 			recipes,
 			selectedId,
@@ -155,11 +155,11 @@ export function beginDeleteSavedRecipe(
 	recipeToDeleteId: string;
 	modal: 'deleteRecipe';
 } | null {
-	const saved = recipes.find((item) => item.id === recipeId && item.saved);
-	if (!saved) return null;
+	const recipe = recipes.find((item) => item.id === recipeId);
+	if (!recipe) return null;
 	return {
 		selectedId,
-		recipeToDeleteId: saved.id,
+		recipeToDeleteId: recipe.id,
 		modal: 'deleteRecipe'
 	};
 }
