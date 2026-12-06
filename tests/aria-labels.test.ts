@@ -164,6 +164,14 @@ const ToggleButtonServer = loadServerComponent(
 	primitiveModMap
 );
 
+const DisclosureButtonServer = loadServerComponent(
+	compileServerComponent(
+		readRepoFile('src/lib/components/DisclosureButton.svelte'),
+		'src/lib/components/DisclosureButton.svelte'
+	),
+	primitiveModMap
+);
+
 const FormFieldServer = loadServerComponent(
 	compileServerComponent(
 		readRepoFile('src/lib/components/FormField.svelte'),
@@ -219,6 +227,7 @@ const baseModMap: Record<string, unknown> = {
 	'#lib/components/FormField.svelte': componentModule(FormFieldServer),
 	'#lib/components/ModalDialog.svelte': componentModule(ModalDialogServer),
 	'#lib/components/MobileDrawer.svelte': componentModule(MobileDrawerServer),
+	'#lib/components/DisclosureButton.svelte': componentModule(DisclosureButtonServer),
 	'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer),
 	'#lib/components/AccountDialogs.svelte': componentModule(AccountDialogsServer),
 	'#lib/components/HouseholdDialogs.svelte': componentModule(HouseholdDialogsServer)
@@ -392,9 +401,26 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		freshKitchen: () => void;
 	};
 
+	const PantryViewServer = loadServerComponent(
+		compileServerComponent(
+			readRepoFile('src/lib/components/PantryView.svelte'),
+			'src/lib/components/PantryView.svelte'
+		),
+		baseModMap
+	);
+	const ShoppingViewServer = loadServerComponent(
+		compileServerComponent(
+			readRepoFile('src/lib/components/ShoppingView.svelte'),
+			'src/lib/components/ShoppingView.svelte'
+		),
+		baseModMap
+	);
+
 	const baseModMapWithClose: Record<string, unknown> = {
 		...baseModMap,
-		'#lib/components/DialogCloseButton.svelte': componentModule(DialogCloseButtonServer)
+		'#lib/components/DialogCloseButton.svelte': componentModule(DialogCloseButtonServer),
+		'#lib/components/PantryView.svelte': componentModule(PantryViewServer),
+		'#lib/components/ShoppingView.svelte': componentModule(ShoppingViewServer)
 	};
 
 	const renderPage = (setup: (api: PageHarness) => void) => {

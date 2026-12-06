@@ -21,11 +21,14 @@ import * as coverUploadMod from '../../src/lib/cover-upload.ts';
 import * as dataMod from '../../src/lib/data.ts';
 import * as discoveryMod from '../../src/lib/discovery.ts';
 import * as domainMod from '../../src/lib/domain.ts';
+import * as focusMod from '../../src/lib/focus.ts';
 import * as formValidationMod from '../../src/lib/form-validation.ts';
 import * as guestStorageMod from '../../src/lib/guest-storage.ts';
 import * as importSessionMod from '../../src/lib/import-session.ts';
 import * as kitchenExportMod from '../../src/lib/kitchen-export.ts';
 import * as kitchenWorkflowsMod from '../../src/lib/kitchen-workflows.ts';
+import * as listEditorsMod from '../../src/lib/list-editors.ts';
+import * as modalPreloaderMod from '../../src/lib/modal-preloader.ts';
 import * as plannerMod from '../../src/lib/planner.ts';
 import * as recipeCollectionMod from '../../src/lib/recipe-collection.ts';
 import * as recipeCoverMod from '../../src/lib/recipe-cover.ts';
@@ -36,6 +39,7 @@ import * as recipeSubflowsMod from '../../src/lib/recipe-subflows.ts';
 import * as statusMod from '../../src/lib/status.ts';
 import * as voiceCaptureMod from '../../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../../src/lib/voice-controller.ts';
 
 export const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 const nodeRequire = createRequire(import.meta.url);
@@ -108,6 +112,7 @@ export const iconProxy: Record<string, unknown> = new Proxy(
 );
 
 export const defaultFocusStub = {
+	...focusMod,
 	activeFocusedElement: () => null,
 	busyAction: () => ({ destroy: noopFn }),
 	focusHandoff: noopFn,
@@ -414,8 +419,9 @@ export function makeMemoryStorage(initial: Record<string, string> = {}): MemoryS
 }
 
 /**
- * Canonical runtime module specifiers imported by `src/routes/+page.svelte`
- * (`<script module>` + `<script lang="ts">`), excluding `import type` statements.
+ * Canonical runtime module specifiers imported (statically or via dynamic `import()`)
+ * by `src/routes/+page.svelte` (`<script module>` + `<script lang="ts">`),
+ * excluding `import type` and `typeof import(...)` type-only specifiers.
  */
 export const PAGE_MODULE_SPECIFIERS = [
 	'svelte',
@@ -440,6 +446,8 @@ export const PAGE_MODULE_SPECIFIERS = [
 	'#lib/import-session.ts',
 	'#lib/kitchen-export.ts',
 	'#lib/kitchen-workflows.ts',
+	'#lib/list-editors.ts',
+	'#lib/modal-preloader.ts',
 	'#lib/motion.ts',
 	'#lib/planner.ts',
 	'#lib/recipe-collection.ts',
@@ -451,21 +459,26 @@ export const PAGE_MODULE_SPECIFIERS = [
 	'#lib/status.ts',
 	'#lib/voice-capture.ts',
 	'#lib/voice-config.ts',
+	'#lib/voice-controller.ts',
 	'#lib/components/AIConnection.svelte',
 	'#lib/components/AccountDialogs.svelte',
+	'#lib/components/BasilAvatar.svelte',
 	'#lib/components/ButlerChat.svelte',
-	'#lib/components/DisclosureButton.svelte',
+	'#lib/components/DialogCloseButton.svelte',
 	'#lib/components/FormField.svelte',
 	'#lib/components/HouseholdDialogs.svelte',
 	'#lib/components/MobileDrawer.svelte',
 	'#lib/components/ModalDialog.svelte',
+	'#lib/components/PantryView.svelte',
 	'#lib/components/RecipeDetail.svelte',
 	'#lib/components/RecipeEditor.svelte',
 	'#lib/components/RecipeImport.svelte',
 	'#lib/components/SearchPicker.svelte',
+	'#lib/components/ShoppingView.svelte',
 	'#lib/components/StatusRegion.svelte',
 	'#lib/components/SyncStatus.svelte',
 	'#lib/components/ToggleButton.svelte',
+	'#lib/components/VoiceSessionBanner.svelte',
 	'#lib/components/VoiceSettings.svelte'
 ] as const;
 
@@ -498,6 +511,8 @@ export function createPageModulePreset(
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/kitchen-workflows.ts': kitchenWorkflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/motion.ts': defaultMotionStub,
 		'#lib/planner.ts': plannerMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
@@ -509,23 +524,28 @@ export function createPageModulePreset(
 		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/components/AIConnection.svelte': noopComponentModule,
 		'#lib/components/AccountDialogs.svelte': noopComponentModule,
+		'#lib/components/BasilAvatar.svelte': noopComponentModule,
 		'#lib/components/ButlerChat.svelte': noopComponentModule,
-		'#lib/components/DisclosureButton.svelte': noopComponentModule,
+		'#lib/components/DialogCloseButton.svelte': noopComponentModule,
 		'#lib/components/FormField.svelte': noopComponentModule,
 		'#lib/components/HouseholdDialogs.svelte': noopComponentModule,
 		'#lib/components/MobileDrawer.svelte': noopComponentModule,
 		'#lib/components/ModalDialog.svelte': noopComponentModule,
+		'#lib/components/PantryView.svelte': noopComponentModule,
 		'#lib/components/RecipeDetail.svelte': noopComponentModule,
 		'#lib/components/RecipeEditor.svelte': noopComponentModule,
 		'#lib/components/RecipeImport.svelte': componentModule(noopComponent, {
 			emptyImportSession: importSessionMod.emptyImportSession
 		}),
 		'#lib/components/SearchPicker.svelte': noopComponentModule,
+		'#lib/components/ShoppingView.svelte': noopComponentModule,
 		'#lib/components/StatusRegion.svelte': noopComponentModule,
 		'#lib/components/SyncStatus.svelte': noopComponentModule,
 		'#lib/components/ToggleButton.svelte': noopComponentModule,
+		'#lib/components/VoiceSessionBanner.svelte': noopComponentModule,
 		'#lib/components/VoiceSettings.svelte': noopComponentModule,
 		...overrides
 	};

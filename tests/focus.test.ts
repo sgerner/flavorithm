@@ -2965,6 +2965,14 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		assert.equal(api.butlerOpen, false);
 		assert.equal(api.mobileNav, true);
 
+		// 5b. Window Escape before ButlerChat loads dismisses the fallback Basil panel while keeping mobileNav open.
+		api.butlerChat = undefined;
+		api.butlerOpen = true;
+		pressEscape();
+		await flushMicrotasks();
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.mobileNav, true);
+
 		// 6. Window Escape with mobileNav + pantryDraft clears mobileNav first; next Escape cancels pantryDraft.
 		const pantryItem = api.kitchen.pantry[0];
 		api.pantryDraft = {

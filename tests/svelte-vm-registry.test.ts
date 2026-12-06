@@ -38,31 +38,36 @@ function extractRuntimeImportsFromSvelte(
 	const specifiers = new Set<string>();
 	for (const block of scriptBlocks) {
 		const sf = ts.createSourceFile('component.ts', block, ts.ScriptTarget.ES2022, true);
-		for (const stmt of sf.statements) {
-			if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) {
-				continue;
-			}
-			const clause = stmt.importClause;
-			if (!clause) {
-				specifiers.add(stmt.moduleSpecifier.text);
-				continue;
-			}
-			if (clause.isTypeOnly) {
-				continue;
-			}
-			const hasDefault = Boolean(clause.name);
-			let hasValueNamedBinding = false;
-			if (clause.namedBindings) {
-				if (ts.isNamespaceImport(clause.namedBindings)) {
-					hasValueNamedBinding = true;
-				} else if (ts.isNamedImports(clause.namedBindings)) {
-					hasValueNamedBinding = clause.namedBindings.elements.some((el) => !el.isTypeOnly);
+		const visit = (node: ts.Node): void => {
+			if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+				const clause = node.importClause;
+				if (!clause) {
+					specifiers.add(node.moduleSpecifier.text);
+				} else if (!clause.isTypeOnly) {
+					const hasDefault = Boolean(clause.name);
+					let hasValueNamedBinding = false;
+					if (clause.namedBindings) {
+						if (ts.isNamespaceImport(clause.namedBindings)) {
+							hasValueNamedBinding = true;
+						} else if (ts.isNamedImports(clause.namedBindings)) {
+							hasValueNamedBinding = clause.namedBindings.elements.some((el) => !el.isTypeOnly);
+						}
+					}
+					if (hasDefault || hasValueNamedBinding) {
+						specifiers.add(node.moduleSpecifier.text);
+					}
 				}
+			} else if (
+				ts.isCallExpression(node) &&
+				node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+				node.arguments.length === 1 &&
+				ts.isStringLiteral(node.arguments[0])
+			) {
+				specifiers.add(node.arguments[0].text);
 			}
-			if (hasDefault || hasValueNamedBinding) {
-				specifiers.add(stmt.moduleSpecifier.text);
-			}
-		}
+			ts.forEachChild(node, visit);
+		};
+		visit(sf);
 	}
 	return Array.from(specifiers).sort();
 }
@@ -85,11 +90,13 @@ test('createPageModulePreset matches src/routes/+page.svelte runtime imports wit
 </script>
 <script lang="ts">
 	import { type User, defaultKitchen } from '#lib/data.ts';
+	type LazyComp = (typeof import('#lib/components/TypeOnlyLazy.svelte'))['default'];
+	const loadLazy = () => import('#lib/components/LazyModal.svelte');
 </script>
 <p>{emptyImportSession.mode}</p>`,
 			'SampleImports.svelte'
 		),
-		['#lib/data.ts', '#lib/import-session.ts']
+		['#lib/components/LazyModal.svelte', '#lib/data.ts', '#lib/import-session.ts']
 	);
 
 	assert.equal(

@@ -1,23 +1,44 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { render } from 'svelte/server';
+import * as svelteRuntime from 'svelte';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
+import {
+	compileSvelteServer,
+	componentModule,
+	iconProxy,
+	loadSvelteServerComponent,
+	noopComponentModule,
+	readRepoFile
+} from './helpers/svelte-vm-registry.ts';
+import * as discoveryMod from '../src/lib/discovery.ts';
 import { rankRecipes } from '../src/lib/discovery.ts';
+import * as focusMod from '../src/lib/focus.ts';
+import * as formValidationMod from '../src/lib/form-validation.ts';
+import * as motionMod from '../src/lib/motion.ts';
 import { mergeKitchenStates } from '../src/lib/offline-sync.ts';
+import * as coverMod from '../src/lib/recipe-cover.ts';
+import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import { MAX_SERVINGS } from '../src/lib/recipe-draft.ts';
+import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import {
 	MAX_RECIPE_SERVINGS,
 	MIN_RECIPE_SERVINGS,
+	NUTRITION_COMPARISON_ROWS,
 	applyRecipeRating,
 	bookmarkLabel,
 	clampServings,
-	formatScaledIngredientQuantity,
+	formatNutritionDelta,
 	groupRecipeIngredients,
 	groupRecipeSteps,
+	formatScaledIngredientQuantity,
 	isValidServings,
 	nextRatingStarForKey,
 	nextRecipeTabForKey,
 	nutritionAmountHeading,
 	nutritionMultiplierFor,
 	nutritionServingSizeLabel,
+	parseNutritionEstimate,
 	ratingTabIndex,
 	resolveActiveServings,
 	resolveServingsFallback,
@@ -344,4 +365,138 @@ test('groupRecipeIngredients and groupRecipeSteps group consecutive sections and
 		},
 		{ heading: 'Bake', startIndex: 3, steps: [{ index: 3, text: 'Bake rolls.' }] }
 	]);
+});
+
+test('parseNutritionEstimate validates all eight flat NutritionSchema fields and rejects nested or malformed values', () => {
+	const validFlat = {
+		calories: 480,
+		fat: 16,
+		saturatedFat: 4,
+		sodium: 350,
+		carbs: 58,
+		fiber: 6,
+		sugar: 3,
+		protein: 22
+	};
+	assert.deepEqual(parseNutritionEstimate(validFlat), validFlat);
+	assert.equal(parseNutritionEstimate(undefined), null);
+	assert.equal(parseNutritionEstimate(null), null);
+	assert.equal(parseNutritionEstimate([validFlat]), null);
+	assert.equal(parseNutritionEstimate({ nutrition: validFlat }), null);
+	assert.equal(parseNutritionEstimate({ ...validFlat, calories: -1 }), null);
+	assert.equal(parseNutritionEstimate({ ...validFlat, sodium: 1_000_001 }), null);
+	assert.equal(parseNutritionEstimate({ ...validFlat, protein: Number.NaN }), null);
+	const { fiber: _omitted, ...missingField } = validFlat;
+	assert.equal(parseNutritionEstimate(missingField), null);
+
+	assert.equal(formatNutritionDelta(420, 480, ''), '+60');
+	assert.equal(formatNutritionDelta(380, 350, 'mg'), '-30mg');
+	assert.equal(formatNutritionDelta(3, 3, 'g'), 'No change');
+});
+
+test('RecipeDetail Nutrition facts tab renders Cancel while busy and stages current-vs-estimated diff card with Apply estimate and Discard', () => {
+	const compileServer = (filePath: string, filename: string) =>
+		compileSvelteServer(readRepoFile(filePath), filename);
+	const baseMods: Record<string, unknown> = {
+		svelte: svelteRuntime,
+		'@lucide/svelte': iconProxy,
+		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/discovery.ts': discoveryMod,
+		'#lib/focus.ts': focusMod,
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/motion.ts': motionMod,
+		'#lib/recipe-cover.ts': coverMod,
+		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/recipe-detail.ts': recipeDetailMod
+	};
+	const DialogCloseButtonServer = loadSvelteServerComponent(
+		compileServer('src/lib/components/DialogCloseButton.svelte', 'DialogCloseButton.svelte'),
+		baseMods,
+		{},
+		'DialogCloseButton.svelte'
+	);
+	const ModalDialogServer = loadSvelteServerComponent(
+		compileServer('src/lib/components/ModalDialog.svelte', 'ModalDialog.svelte'),
+		{
+			...baseMods,
+			'#lib/components/DialogCloseButton.svelte': componentModule(DialogCloseButtonServer)
+		},
+		{},
+		'ModalDialog.svelte'
+	);
+	const ToggleButtonServer = loadSvelteServerComponent(
+		compileServer('src/lib/components/ToggleButton.svelte', 'ToggleButton.svelte'),
+		baseMods,
+		{},
+		'ToggleButton.svelte'
+	);
+	const RecipeDetailServer = loadSvelteServerComponent(
+		compileServer('src/lib/components/RecipeDetail.svelte', 'RecipeDetail.svelte'),
+		{
+			...baseMods,
+			'#lib/components/ModalDialog.svelte': componentModule(ModalDialogServer),
+			'#lib/components/StatusRegion.svelte': noopComponentModule,
+			'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer)
+		},
+		{},
+		'RecipeDetail.svelte'
+	);
+
+	const recipe = sampleRecipe({ nutritionStale: true });
+	const pendingEstimate: Recipe['nutrition'] = {
+		calories: 480,
+		fat: 16,
+		saturatedFat: 4,
+		sodium: 350,
+		carbs: 58,
+		fiber: 6,
+		sugar: 3,
+		protein: 22
+	};
+	const baseProps = {
+		recipe,
+		close: () => {},
+		save: () => {},
+		shop: () => {},
+		plan: () => {},
+		rate: () => {},
+		nutrition: () => {},
+		edit: () => {},
+		remove: () => {},
+		toggleHidden: () => {},
+		tab: 'nutrition' as const
+	};
+
+	const busyHtml = render(RecipeDetailServer, {
+		props: {
+			...baseProps,
+			busy: true,
+			cancelNutrition: () => {},
+			pendingNutrition: pendingEstimate
+		}
+	}).body;
+	assert.match(busyHtml, /Refreshing nutrition estimate…/);
+	assert.match(busyHtml, />Cancel<\/button>/);
+	assert.doesNotMatch(busyHtml, /Review AI nutrition estimate/);
+
+	const stagedHtml = render(RecipeDetailServer, {
+		props: {
+			...baseProps,
+			busy: false,
+			cancelNutrition: () => {},
+			pendingNutrition: pendingEstimate,
+			applyNutrition: () => {},
+			discardNutrition: () => {}
+		}
+	}).body;
+	assert.match(stagedHtml, /Review AI nutrition estimate/);
+	assert.match(stagedHtml, />Apply estimate<\/button>/);
+	assert.match(stagedHtml, />Discard<\/button>/);
+	for (const row of NUTRITION_COMPARISON_ROWS) {
+		assert.ok(stagedHtml.includes(row.label), `expected comparison card to include ${row.label}`);
+	}
+	assert.match(stagedHtml, /\+60/);
+	assert.match(stagedHtml, /-30mg/);
+	assert.match(stagedHtml, /No change/);
+	assert.doesNotMatch(stagedHtml, />Cancel<\/button>/);
 });

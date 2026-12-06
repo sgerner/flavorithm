@@ -195,6 +195,24 @@ const FormFieldServer = loadServerComponent(
 baseModMap['#lib/components/FormField.svelte'] = componentModule(FormFieldServer);
 baseModMap['./FormField.svelte'] = componentModule(FormFieldServer);
 
+const PantryViewServer = loadServerComponent(
+	compileNoWarnings(readRepoFile('src/lib/components/PantryView.svelte'), 'PantryView.svelte'),
+	baseModMap
+);
+baseModMap['#lib/components/PantryView.svelte'] = {
+	__esModule: true,
+	default: PantryViewServer
+};
+
+const ShoppingViewServer = loadServerComponent(
+	compileNoWarnings(readRepoFile('src/lib/components/ShoppingView.svelte'), 'ShoppingView.svelte'),
+	baseModMap
+);
+baseModMap['#lib/components/ShoppingView.svelte'] = {
+	__esModule: true,
+	default: ShoppingViewServer
+};
+
 test('action-labels exports canonical labels and state helpers', () => {
 	assert.deepEqual(ACTION_LABELS, {
 		scanIngredients: 'Scan ingredients',
