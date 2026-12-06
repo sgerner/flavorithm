@@ -1512,6 +1512,8 @@ async function createSettingsWorkflowHarness() {
 		'#lib/state-schema.ts': stateSchemaMod,
 		'#lib/status.ts': statusMod,
 		'#lib/components/ModalDialog.svelte': { default: noopComponent },
+		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },

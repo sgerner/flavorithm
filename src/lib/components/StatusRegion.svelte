@@ -26,34 +26,108 @@
 		owner?: string;
 	} = $props();
 
+	type ModalLifecycleHost = HTMLElement & {
+		__modalClosing?: boolean;
+		__modalClosingListeners?: Set<(closing: boolean) => void>;
+	};
+
 	const isModal = untrack(() => modal);
 	const scopeId = $props.id();
+	let modalHost: ModalLifecycleHost | null = null;
+	let outroClosing = $state(false);
 	let unregisterModal: (() => void) | undefined =
 		typeof window !== 'undefined' && isModal && untrack(() => open)
 			? statusStore.registerModal(scopeId)
 			: undefined;
 
+	function isModalHostClosing(host: ModalLifecycleHost | null = modalHost): boolean {
+		if (!host) return false;
+		return Boolean(host.__modalClosing || host.inert || host.hasAttribute?.('data-modal-closing'));
+	}
+
+	function releaseModalScope() {
+		if (unregisterModal) {
+			const cleanup = unregisterModal;
+			unregisterModal = undefined;
+			cleanup();
+		}
+	}
+
+	function syncModalClosing(closing: boolean) {
+		outroClosing = closing;
+		if (closing) {
+			releaseModalScope();
+		} else if (
+			typeof window !== 'undefined' &&
+			isModal &&
+			open &&
+			!statusStore.state.modalScopes.includes(scopeId)
+		) {
+			unregisterModal = statusStore.registerModal(scopeId);
+		}
+	}
+
+	function observeModalHost(node: HTMLElement) {
+		if (!isModal) return;
+		const host = (node.closest?.('[data-modal-dialog]') ??
+			node.closest?.('.modal-backdrop')) as ModalLifecycleHost | null;
+		if (!host) return;
+		modalHost = host;
+		const onClosingChange = (closing: boolean) => {
+			syncModalClosing(closing);
+		};
+		const onOutroStart = (event: Event) => {
+			if (event.target === host) syncModalClosing(true);
+		};
+		const onIntroStart = (event: Event) => {
+			if (event.target === host) syncModalClosing(false);
+		};
+		(host.__modalClosingListeners ??= new Set()).add(onClosingChange);
+		host.addEventListener?.('outrostart', onOutroStart);
+		host.addEventListener?.('introstart', onIntroStart);
+		let fallbackInertObserver: MutationObserver | null = null;
+		if (!host.hasAttribute?.('data-modal-dialog') && typeof MutationObserver !== 'undefined') {
+			fallbackInertObserver = new MutationObserver(() => {
+				syncModalClosing(isModalHostClosing(host));
+			});
+			fallbackInertObserver.observe(host, { attributes: true, attributeFilter: ['inert'] });
+		}
+		if (isModalHostClosing(host)) {
+			syncModalClosing(true);
+		}
+		return {
+			destroy() {
+				fallbackInertObserver?.disconnect();
+				host.__modalClosingListeners?.delete(onClosingChange);
+				host.removeEventListener?.('outrostart', onOutroStart);
+				host.removeEventListener?.('introstart', onIntroStart);
+				if (modalHost === host) modalHost = null;
+			}
+		};
+	}
+
+	function resolveActivationBaseline(snap = statusStore.state): number {
+		return snap.freshInCurrentTurn || snap.announcedVersion < snap.version
+			? Math.max(0, snap.version - 1)
+			: snap.version;
+	}
+
 	onDestroy(() => {
-		unregisterModal?.();
-		unregisterModal = undefined;
+		releaseModalScope();
 	});
 
 	let isActive = $derived(
 		!muted &&
 			open &&
+			!outroClosing &&
 			(modal ? $statusStore.activeScope === scopeId : $statusStore.activeScope === 'root')
 	);
 
-	let baselineVersion = $state(
-		untrack(() =>
-			statusStore.state.freshInCurrentTurn
-				? Math.max(0, statusStore.state.version - 1)
-				: statusStore.state.version
-		)
-	);
+	let baselineVersion = $state(untrack(() => resolveActivationBaseline()));
 	let containerReady = $state(untrack(() => !isModal));
 	let wasActive = untrack(
-		() => !muted && open && (isModal ? true : statusStore.state.activeScope === 'root')
+		() =>
+			!muted && open && !outroClosing && (isModal ? true : statusStore.state.activeScope === 'root')
 	);
 
 	if (typeof window !== 'undefined' && isModal) {
@@ -64,10 +138,11 @@
 
 	$effect.pre(() => {
 		if (typeof window !== 'undefined' && isModal) {
-			if (!open && unregisterModal) {
-				unregisterModal();
-				unregisterModal = undefined;
-			} else if (open && !$statusStore.modalScopes.includes(scopeId)) {
+			if (!outroClosing && isModalHostClosing()) {
+				syncModalClosing(true);
+			} else if ((!open || outroClosing) && unregisterModal) {
+				releaseModalScope();
+			} else if (open && !outroClosing && !$statusStore.modalScopes.includes(scopeId)) {
 				unregisterModal = statusStore.registerModal(scopeId);
 			}
 		}
@@ -76,8 +151,7 @@
 		}
 		const activeNow = isActive;
 		if (activeNow && !wasActive) {
-			const snap = statusStore.state;
-			baselineVersion = snap.freshInCurrentTurn ? Math.max(0, snap.version - 1) : snap.version;
+			baselineVersion = resolveActivationBaseline(statusStore.state);
 		}
 		wasActive = activeNow;
 	});
@@ -85,6 +159,14 @@
 	let shouldAnnounce = $derived(
 		isActive && containerReady && $statusStore.version > baselineVersion
 	);
+
+	$effect(() => {
+		const currentVersion = $statusStore.version;
+		if (shouldAnnounce && (!isModal || !isModalHostClosing())) {
+			statusStore.markAnnounced(currentVersion);
+		}
+	});
+
 	let slot0 = $derived(shouldAnnounce ? $statusStore.buffers[0] : '');
 	let slot1 = $derived(shouldAnnounce ? $statusStore.buffers[1] : '');
 	const fallbackToast: ToastItem = {
@@ -132,6 +214,7 @@
 </script>
 
 <div
+	use:observeModalHost
 	class="visually-hidden"
 	role="status"
 	aria-live="polite"
