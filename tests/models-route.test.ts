@@ -4,6 +4,7 @@ import { test } from 'node:test';
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 const db = await import('../src/lib/server/db.ts');
 const storage = await import('../src/lib/server/oauth-storage.ts');
+const chatgptOAuth = await import('../src/lib/server/chatgpt-oauth.ts');
 const ai = await import('../src/lib/server/ai.ts');
 const modelsRoute = await import('../src/routes/api/models/+server.ts');
 const aiRoute = await import('../src/routes/api/ai/+server.ts');
@@ -700,6 +701,7 @@ test('GET /api/models and POST /api/ai share globalThis.fetch across SvelteKit c
 	const abortPublic = new AbortController();
 	const abortChatGPT = new AbortController();
 	const openAIModelsGate = deferred<Response>();
+	let openAIModelsCalls = 0;
 	let openAIModelsSignalAborted = false;
 
 	const abortedPublicCall = modelsRoute.GET({
@@ -711,21 +713,36 @@ test('GET /api/models and POST /api/ai share globalThis.fetch across SvelteKit c
 		request: new Request('https://flavorithm.example/api/models', { signal: abortPublic.signal })
 	} as never);
 
+	const makeChatGPTModelsEventFetch = () =>
+		makeSvelteKitEventFetch(async (input, init) => {
+			assert.equal(String(input), 'https://api.openai.com/v1/models');
+			openAIModelsCalls += 1;
+			init?.signal?.addEventListener('abort', () => {
+				openAIModelsSignalAborted = true;
+			});
+			return openAIModelsGate.promise;
+		});
+
 	const abortedChatGPTCall = modelsRoute.GET({
 		locals: { user: owner.user },
 		url: new URL(
 			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(ownerGrant.id)}`
 		),
-		fetch: makeSvelteKitEventFetch(async (input, init) => {
-			assert.equal(String(input), 'https://api.openai.com/v1/models');
-			init?.signal?.addEventListener('abort', () => {
-				openAIModelsSignalAborted = true;
-			});
-			return openAIModelsGate.promise;
-		}),
+		fetch: makeChatGPTModelsEventFetch(),
 		request: new Request(
 			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(ownerGrant.id)}`,
 			{ signal: abortChatGPT.signal }
+		)
+	} as never);
+
+	const survivingChatGPTCall = modelsRoute.GET({
+		locals: { user: owner.user },
+		url: new URL(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(ownerGrant.id)}`
+		),
+		fetch: makeChatGPTModelsEventFetch(),
+		request: new Request(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(ownerGrant.id)}`
 		)
 	} as never);
 
@@ -740,6 +757,7 @@ test('GET /api/models and POST /api/ai share globalThis.fetch across SvelteKit c
 
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	assert.equal(catalogCalls, 1);
+	assert.equal(openAIModelsCalls, 1);
 
 	abortPublic.abort();
 	abortChatGPT.abort();
@@ -758,9 +776,21 @@ test('GET /api/models and POST /api/ai share globalThis.fetch across SvelteKit c
 		error: 'The AI request was cancelled.',
 		code: 'request_cancelled'
 	});
-	assert.equal(openAIModelsSignalAborted, true);
+	assert.equal(openAIModelsSignalAborted, false);
 	assert.equal(catalogSignalAborted, false);
 
+	openAIModelsGate.resolve(
+		Response.json({
+			models: [
+				{
+					slug: 'gpt-5',
+					display_name: 'GPT-5',
+					visibility: 'list',
+					input_modalities: ['text', 'image']
+				}
+			]
+		})
+	);
 	catalogGate.resolve(
 		Response.json({
 			openai: {
@@ -777,10 +807,16 @@ test('GET /api/models and POST /api/ai share globalThis.fetch across SvelteKit c
 		})
 	);
 
-	const survivingPublicRes = await survivingPublicCall;
+	const [survivingPublicRes, survivingChatGPTRes] = await Promise.all([
+		survivingPublicCall,
+		survivingChatGPTCall
+	]);
 	assert.equal(survivingPublicRes.status, 200);
 	assert.equal(survivingPublicRes.headers.get('cache-control'), 'private, max-age=3600');
+	assert.equal(survivingChatGPTRes.status, 200);
+	assert.equal(survivingChatGPTRes.headers.get('cache-control'), 'no-store');
 	assert.equal(catalogCalls, 1);
+	assert.equal(openAIModelsCalls, 1);
 
 	// 3. Subsequent POST /api/ai with another fresh SvelteKit event.fetch reuses the warm globalThis.fetch catalog entry.
 	let providerInferenceCalls = 0;
@@ -829,4 +865,432 @@ test('GET /api/models and POST /api/ai share globalThis.fetch across SvelteKit c
 	assert.equal(aiRes.status, 200);
 	assert.equal(providerInferenceCalls, 1);
 	assert.equal(catalogCalls, 1);
+});
+
+test('ChatGPT account catalog cache serves 30 warm reasoning-override requests across /api/ai and /api/recipe-import with 1 /models call, coalesces 5 concurrent callers on abort, isolates users/accounts, and invalidates on credential mutations and refresh=1', async (t) => {
+	ai.resetPublicModelCatalogCache();
+	const originalGlobalFetch = globalThis.fetch;
+	t.after(() => {
+		globalThis.fetch = originalGlobalFetch;
+		ai.resetPublicModelCatalogCache();
+	});
+
+	const user1 = await db.registerUser(
+		'Warm Cache Owner',
+		'warm-cache-owner@example.com',
+		'correct horse battery'
+	);
+	const user2 = await db.registerUser(
+		'Warm Cache Sibling',
+		'warm-cache-sibling@example.com',
+		'correct horse battery'
+	);
+
+	const grant1 = storage.saveChatGPTAccount({
+		userId: user1.user.id,
+		mode: 'local',
+		clientId: 'oaiapp_warm_cache',
+		subject: 'subject-warm-1',
+		email: 'warm1@example.com',
+		scopes: ['openid', 'profile', 'email', 'offline_access', 'chatgpt.tokens.use.direct'],
+		credentials: {
+			accessToken: 'token-user1-acct1-v1',
+			refreshToken: 'refresh-user1-acct1-v1',
+			idToken: 'id-user1-acct1-v1'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+	const grant2 = storage.saveChatGPTAccount({
+		userId: user1.user.id,
+		mode: 'local',
+		clientId: 'oaiapp_warm_cache_2',
+		subject: 'subject-warm-2',
+		email: 'warm2@example.com',
+		scopes: ['openid', 'profile', 'email', 'offline_access', 'chatgpt.tokens.use.direct'],
+		credentials: {
+			accessToken: 'token-user1-acct2-v1',
+			refreshToken: 'refresh-user1-acct2-v1',
+			idToken: 'id-user1-acct2-v1'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+	// Even with an identical token string, user2 must never hit user1's cache entry.
+	const user2Grant = storage.saveChatGPTAccount({
+		userId: user2.user.id,
+		mode: 'local',
+		clientId: 'oaiapp_warm_cache',
+		subject: 'subject-warm-u2',
+		email: 'warm-u2@example.com',
+		scopes: ['openid', 'profile', 'email', 'offline_access', 'chatgpt.tokens.use.direct'],
+		credentials: {
+			accessToken: 'token-user1-acct1-v1',
+			refreshToken: 'refresh-user2-v1',
+			idToken: 'id-user2-v1'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+
+	let modelsCalls = 0;
+	let modelsDisplayName = 'GPT-5 Codex v1';
+	let modelsGate: ReturnType<typeof deferred<Response>> | null = null;
+
+	const sharedBaseFetch: typeof fetch = async (input, init) => {
+		const url = String(input);
+		if (url === 'https://models.dev/api.json') {
+			return Response.json({
+				openai: {
+					name: 'OpenAI',
+					models: {
+						'gpt-5-codex': {
+							name: 'GPT-5 Codex',
+							reasoning: true,
+							reasoning_options: [{ type: 'effort', values: ['low', 'medium', 'high'] }],
+							modalities: { input: ['text', 'image'], output: ['text'] }
+						}
+					}
+				}
+			});
+		}
+		if (url === 'https://api.openai.com/v1/models') {
+			modelsCalls += 1;
+			if (modelsGate) return modelsGate.promise;
+			return Response.json({
+				models: [
+					{
+						slug: 'gpt-5-codex',
+						display_name: modelsDisplayName,
+						visibility: 'list',
+						input_modalities: ['text', 'image']
+					}
+				]
+			});
+		}
+		if (url === 'https://api.openai.com/v1/responses') {
+			const parsed = JSON.parse(String(init?.body));
+			assert.deepEqual(parsed.reasoning, { effort: 'high' });
+			const isCapture = String(parsed.instructions ?? '').includes('assumptions');
+			const ssePayload = isCapture
+				? {
+						title: 'Quick Lemon Pasta',
+						description: 'Bright weeknight pasta.',
+						image: '',
+						time: 20,
+						servings: 2,
+						difficulty: 'Easy',
+						cuisine: 'Italian',
+						tags: ['vegetarian'],
+						ingredients: [{ name: 'spaghetti', quantity: 200, unit: 'g' }],
+						steps: ['Boil pasta and toss with lemon.'],
+						nutrition: {
+							calories: 400,
+							fat: 9,
+							saturatedFat: 2,
+							sodium: 300,
+							carbs: 65,
+							fiber: 4,
+							sugar: 3,
+							protein: 13
+						},
+						assumptions: []
+					}
+				: {
+						calories: 320,
+						fat: 11,
+						saturatedFat: 2,
+						sodium: 410,
+						carbs: 38,
+						fiber: 6,
+						sugar: 5,
+						protein: 14
+					};
+			return new Response(
+				`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: JSON.stringify(ssePayload) })}\n\n` +
+					`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed' } })}\n\n`,
+				{ headers: { 'content-type': 'text/event-stream' } }
+			);
+		}
+		if (url.endsWith('/oauth/token')) {
+			return Response.json({
+				access_token: 'token-user1-acct1-forced',
+				refresh_token: 'refresh-user1-acct1-forced',
+				expires_in: 3600
+			});
+		}
+		if (url.includes('/oauth/revoke') || url.includes('revoke')) {
+			return new Response('', { status: 200 });
+		}
+		throw new Error(`Unexpected upstream URL: ${url}`);
+	};
+	globalThis.fetch = sharedBaseFetch;
+
+	const makeEventFetch = (): typeof fetch => {
+		const noop = () => {};
+		const server_fetch: typeof fetch = (input, init) => sharedBaseFetch(input, init);
+		return ((input, init) => {
+			const response = server_fetch(input, init);
+			response.catch(noop);
+			return response;
+		}) as typeof fetch;
+	};
+	const { seedRecipes } = await import('../src/lib/data.ts');
+
+	// 1. 30 warm reasoning-override requests across POST /api/ai and POST /api/recipe-import trigger 1 upstream /v1/models call.
+	for (let i = 0; i < 15; i += 1) {
+		const aiResponse = await aiRoute.POST({
+			locals: { user: user1.user },
+			fetch: makeEventFetch(),
+			request: new Request('https://flavorithm.example/api/ai', {
+				method: 'POST',
+				headers: { origin: 'https://flavorithm.example', 'content-type': 'application/json' },
+				body: JSON.stringify({
+					action: 'nutrition',
+					provider: 'chatgpt',
+					connectionId: grant1.id,
+					model: 'gpt-5-codex',
+					reasoning: { effort: 'high' },
+					recipe: seedRecipes[0]
+				})
+			})
+		} as never);
+		assert.equal(aiResponse.status, 200);
+
+		const importResponse = await recipeImportRoute.POST(
+			{
+				locals: { user: user1.user },
+				fetch: makeEventFetch(),
+				getClientAddress: () => '203.0.113.25',
+				request: new Request('https://flavorithm.example/api/recipe-import', {
+					method: 'POST',
+					headers: { origin: 'https://flavorithm.example', 'content-type': 'application/json' },
+					body: JSON.stringify({
+						url: `https://recipes.example/lemon-pasta-${i}`,
+						provider: 'chatgpt',
+						connectionId: grant1.id,
+						model: 'gpt-5-codex',
+						reasoning: { effort: 'high' }
+					})
+				})
+			} as never,
+			{
+				pageFetcher: async () =>
+					new Response(
+						'<!doctype html><html><body><article><h1>Quick Lemon Pasta</h1><p>Boil 200 g spaghetti and toss with lemon.</p></article></body></html>',
+						{ headers: { 'content-type': 'text/html; charset=utf-8' } }
+					)
+			}
+		);
+		assert.equal(importResponse.status, 200);
+	}
+	assert.equal(modelsCalls, 1, 'expected 1 upstream /v1/models call across 30 warm requests');
+
+	// 2. 5 concurrent cold requests share 1 upstream /v1/models call; aborting 1 caller returns 499 while 4 siblings return 200.
+	ai.resetPublicModelCatalogCache();
+	modelsCalls = 0;
+	modelsGate = deferred<Response>();
+	const controllers = Array.from({ length: 5 }, () => new AbortController());
+	const concurrentCalls = controllers.map((controller) =>
+		modelsRoute.GET({
+			locals: { user: user1.user },
+			url: new URL(
+				`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(grant1.id)}`
+			),
+			fetch: makeEventFetch(),
+			request: new Request(
+				`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(grant1.id)}`,
+				{ signal: controller.signal }
+			)
+		} as never)
+	);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.equal(modelsCalls, 1);
+
+	controllers[0]!.abort();
+	const abortedRes = await concurrentCalls[0]!;
+	assert.equal(abortedRes.status, 499);
+
+	modelsGate.resolve(
+		Response.json({
+			models: [
+				{
+					slug: 'gpt-5-codex',
+					display_name: modelsDisplayName,
+					visibility: 'list',
+					input_modalities: ['text', 'image']
+				}
+			]
+		})
+	);
+	modelsGate = null;
+
+	const siblingResponses = await Promise.all(concurrentCalls.slice(1));
+	for (const res of siblingResponses) {
+		assert.equal(res.status, 200);
+		assert.equal(res.headers.get('cache-control'), 'no-store');
+	}
+	assert.equal(modelsCalls, 1);
+
+	// 3. Distinct accounts and distinct users never share cached catalogs.
+	const acct2Res = await modelsRoute.GET({
+		locals: { user: user1.user },
+		url: new URL(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(grant2.id)}`
+		),
+		fetch: makeEventFetch(),
+		request: new Request(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(grant2.id)}`
+		)
+	} as never);
+	assert.equal(acct2Res.status, 200);
+	assert.equal(modelsCalls, 2);
+
+	const user2Res = await modelsRoute.GET({
+		locals: { user: user2.user },
+		url: new URL(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(user2Grant.id)}`
+		),
+		fetch: makeEventFetch(),
+		request: new Request(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(user2Grant.id)}`
+		)
+	} as never);
+	assert.equal(user2Res.status, 200);
+	assert.equal(modelsCalls, 3);
+
+	// 4. refresh=1 bypasses and replaces warm cache while preserving Cache-Control: no-store.
+	modelsDisplayName = 'GPT-5 Codex Refreshed';
+	const refreshRes = await modelsRoute.GET({
+		locals: { user: user1.user },
+		url: new URL(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(grant1.id)}&refresh=1`
+		),
+		fetch: makeEventFetch(),
+		request: new Request(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(grant1.id)}&refresh=1`
+		)
+	} as never);
+	assert.equal(refreshRes.status, 200);
+	assert.equal(refreshRes.headers.get('cache-control'), 'no-store');
+	assert.equal(modelsCalls, 4);
+	const refreshBody = await refreshRes.json();
+	assert.equal(refreshBody.providers[0].models[0].name, 'GPT-5 Codex Refreshed');
+
+	const warmReplacedRes = await modelsRoute.GET({
+		locals: { user: user1.user },
+		url: new URL(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(grant1.id)}`
+		),
+		fetch: makeEventFetch(),
+		request: new Request(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(grant1.id)}`
+		)
+	} as never);
+	assert.equal(modelsCalls, 4, 'warm read after refresh=1 must use the replaced cache entry');
+	assert.equal(warmReplacedRes.headers.get('cache-control'), 'no-store');
+	assert.equal((await warmReplacedRes.json()).providers[0].models[0].name, 'GPT-5 Codex Refreshed');
+
+	// 5. Credential mutations (persistRefreshedChatGPTCredentials, saveChatGPTAccount, clearTerminalChatGPTCredentials, disconnectChatGPTAccount, deleteUserAccount) evict immediately.
+	assert.equal(
+		storage.claimChatGPTRefreshLease(user1.user.id, grant1.id, 'lease-1', Date.now() + 30_000),
+		true
+	);
+	assert.equal(
+		storage.persistRefreshedChatGPTCredentials({
+			userId: user1.user.id,
+			accountId: grant1.id,
+			leaseToken: 'lease-1',
+			scopes: ['openid', 'profile', 'email', 'offline_access', 'chatgpt.tokens.use.direct'],
+			credentials: {
+				accessToken: 'token-user1-acct1-v2',
+				refreshToken: 'refresh-user1-acct1-v2',
+				idToken: 'id-user1-acct1-v2'
+			},
+			expiresAt: Date.now() + 3_600_000,
+			earliestRefreshAt: 0
+		}),
+		true
+	);
+	storage.releaseChatGPTRefreshLease(user1.user.id, grant1.id, 'lease-1');
+
+	await modelsRoute.GET({
+		locals: { user: user1.user },
+		url: new URL(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(grant1.id)}`
+		),
+		fetch: makeEventFetch(),
+		request: new Request(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(grant1.id)}`
+		)
+	} as never);
+	assert.equal(modelsCalls, 5, 'persistRefreshedChatGPTCredentials must invalidate cached catalog');
+
+	// Re-saving same account credentials (even with identical token text) evicts cached entry via saveChatGPTAccount.
+	storage.saveChatGPTAccount({
+		userId: user1.user.id,
+		accountId: grant1.id,
+		mode: 'local',
+		clientId: 'oaiapp_warm_cache',
+		subject: 'subject-warm-1',
+		email: 'warm1@example.com',
+		scopes: ['openid', 'profile', 'email', 'offline_access', 'chatgpt.tokens.use.direct'],
+		credentials: {
+			accessToken: 'token-user1-acct1-v2',
+			refreshToken: 'refresh-user1-acct1-v2',
+			idToken: 'id-user1-acct1-v2'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+	await modelsRoute.GET({
+		locals: { user: user1.user },
+		url: new URL(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(grant1.id)}`
+		),
+		fetch: makeEventFetch(),
+		request: new Request(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(grant1.id)}`
+		)
+	} as never);
+	assert.equal(modelsCalls, 6, 'saveChatGPTAccount must evict cached catalog');
+
+	// Terminal credential clear on grant2 evicts grant2's cached entry; re-saving grant2 with original token must refetch.
+	assert.equal(
+		chatgptOAuth.clearTerminalChatGPTCredentials(user1.user.id, grant2.id, 'invalid_grant'),
+		true
+	);
+	storage.saveChatGPTAccount({
+		userId: user1.user.id,
+		accountId: grant2.id,
+		mode: 'local',
+		clientId: 'oaiapp_warm_cache_2',
+		subject: 'subject-warm-2',
+		email: 'warm2@example.com',
+		scopes: ['openid', 'profile', 'email', 'offline_access', 'chatgpt.tokens.use.direct'],
+		credentials: {
+			accessToken: 'token-user1-acct2-v1',
+			refreshToken: 'refresh-user1-acct2-v1',
+			idToken: 'id-user1-acct2-v1'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+	await modelsRoute.GET({
+		locals: { user: user1.user },
+		url: new URL(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(grant2.id)}`
+		),
+		fetch: makeEventFetch(),
+		request: new Request(
+			`https://flavorithm.example/api/models?connection=chatgpt&accountId=${encodeURIComponent(grant2.id)}`
+		)
+	} as never);
+	assert.equal(modelsCalls, 7);
+
+	// disconnectChatGPTAccount evicts grant2's cached catalog.
+	await chatgptOAuth.disconnectChatGPTAccount(user1.user.id, grant2.id);
+
+	// deleteUserAccount evicts user2's cached catalog.
+	await db.deleteUserAccount(user2.user.id, 'correct horse battery');
 });

@@ -7,8 +7,11 @@ import {
 	RESET_TOKEN_SESSION_KEY,
 	applyScopedNutritionResult,
 	clearSessionResetToken,
+	createAccountCatalogCache,
 	createScopedWorkflow,
 	entitledChatGPTAccountId,
+	entitledChatGPTAccountKey,
+	formatAccountCatalogKey,
 	isConnectivityLogoutError,
 	matchesWorkflowOwner,
 	persistSessionResetToken,
@@ -1244,8 +1247,11 @@ async function createSettingsWorkflowHarness() {
 			changeConnection,
 			loadModelCatalog,
 			ensureModelCatalog,
+			refreshConnections,
 			refreshAISettings,
+			disconnectChatGPT,
 			clearAIConnectionState,
+			request,
 			closeDialog
 		});
 		` +
@@ -1269,11 +1275,13 @@ async function createSettingsWorkflowHarness() {
 	let catalogParses = 0;
 	let chatgptStatusRequests = 0;
 	let hostState: { model: string } | null = null;
-	let personalAccountsState = [
+	let personalAccountsState: HarnessAccount[] = [
 		{ id: 'acct-1', label: 'Primary Plan', connected: true, planEnabled: true },
 		{ id: 'acct-2', label: 'Secondary Plan', connected: true, planEnabled: true }
 	];
+	let nextSessionExpired = false;
 	const accountCatalogRequests: string[] = [];
+	const accountCatalogUrls: string[] = [];
 	const observedCaches: Array<string | undefined> = [];
 
 	const compactCatalogPayload = JSON.stringify({
@@ -1307,6 +1315,7 @@ async function createSettingsWorkflowHarness() {
 		label: string;
 		connected: boolean;
 		planEnabled: boolean;
+		updatedAt?: number;
 	};
 
 	type HarnessApi = {
@@ -1332,8 +1341,11 @@ async function createSettingsWorkflowHarness() {
 		changeConnection: (providerId?: string) => Promise<void>;
 		loadModelCatalog: (connectionsTask?: Promise<void>, force?: boolean) => Promise<void>;
 		ensureModelCatalog: () => Promise<void>;
+		refreshConnections: () => Promise<void>;
 		refreshAISettings: () => Promise<void>;
+		disconnectChatGPT: () => Promise<void>;
 		clearAIConnectionState: () => void;
+		request: (url: string, body?: unknown, method?: string) => Promise<unknown>;
 		closeDialog: () => void;
 	};
 
@@ -1414,6 +1426,13 @@ async function createSettingsWorkflowHarness() {
 
 	const mockFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = String(input);
+		if (nextSessionExpired) {
+			nextSessionExpired = false;
+			return Response.json(
+				{ error: 'Authentication required', code: 'session_expired' },
+				{ status: 401 }
+			);
+		}
 		if (url === '/api/auth') {
 			return Response.json({
 				user: api.user,
@@ -1423,7 +1442,26 @@ async function createSettingsWorkflowHarness() {
 				capabilities: { emailDelivery: false, recipeSearch: false }
 			});
 		}
+		if (url === '/api/state') {
+			return Response.json({
+				state: api.kitchen,
+				userId: api.user?.id,
+				householdId: api.user?.householdId
+			});
+		}
 		if (url === '/api/connections/chatgpt') {
+			if (init?.method === 'POST') {
+				const parsed = JSON.parse(String(init.body ?? '{}')) as {
+					action?: string;
+					accountId?: string;
+				};
+				if (parsed.action === 'disconnect') {
+					personalAccountsState = personalAccountsState.filter(
+						(account) => account.id !== parsed.accountId
+					);
+					return Response.json({ disconnected: true, remoteRevoked: true });
+				}
+			}
 			chatgptStatusRequests += 1;
 			return Response.json({
 				configured: true,
@@ -1461,6 +1499,7 @@ async function createSettingsWorkflowHarness() {
 		if (url.startsWith('/api/models?connection=chatgpt&accountId=')) {
 			const accountId = new URL(url, 'https://flavorithm.example').searchParams.get('accountId')!;
 			accountCatalogRequests.push(accountId);
+			accountCatalogUrls.push(url);
 			return Response.json({
 				providers: [
 					{
@@ -1564,7 +1603,11 @@ async function createSettingsWorkflowHarness() {
 		set personalAccountsState(next: HarnessAccount[]) {
 			personalAccountsState = next;
 		},
+		triggerNextSessionExpired() {
+			nextSessionExpired = true;
+		},
 		accountCatalogRequests,
+		accountCatalogUrls,
 		observedCaches,
 		cleanup
 	};
@@ -1636,18 +1679,22 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 		);
 		assert.deepEqual(harness.accountCatalogRequests, ['acct-1']);
 
-		// Switching back to chatgpt refreshes connections once without re-parsing /api/models;
-		// then switching subscription accounts via onaccount (changeConnection()) fetches only that account's models.
+		// Switching back to chatgpt refreshes connections once without re-parsing /api/models
+		// and reuses cached acct-1 models; then switching subscription accounts via onaccount fetches only acct-2.
 		await api.changeConnection('chatgpt');
 		assert.equal(harness.catalogParses, 1);
 		assert.equal(harness.chatgptStatusRequests, 3);
-		assert.deepEqual(harness.accountCatalogRequests, ['acct-1', 'acct-1']);
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1']);
+		assert.deepEqual(
+			api.accountModels.map((m) => m.id),
+			['codex-acct-1']
+		);
 
 		api.kitchen.preferences.chatgptAccountId = 'acct-2';
 		await api.changeConnection();
 		assert.equal(harness.catalogParses, 1);
 		assert.equal(harness.chatgptStatusRequests, 3, 'onaccount must skip /api/connections/chatgpt');
-		assert.deepEqual(harness.accountCatalogRequests, ['acct-1', 'acct-1', 'acct-2']);
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1', 'acct-2']);
 		assert.deepEqual(
 			api.accountModels.map((m) => m.id),
 			['codex-acct-2']
@@ -1862,4 +1909,206 @@ test('isConnectivityLogoutError distinguishes unreachable offline logout failure
 		isConnectivityLogoutError(Object.assign(new Error('Forbidden'), { status: 403 })),
 		false
 	);
+});
+
+test('createAccountCatalogCache keys by (userId, accountId, updatedAt), coalesces concurrent fetches, evicts failures, and guards stale completions', async () => {
+	const cache = createAccountCatalogCache();
+	assert.equal(
+		formatAccountCatalogKey('u-1', 'acct-1', 100),
+		JSON.stringify(['u-1', 'acct-1', 100])
+	);
+	assert.equal(
+		entitledChatGPTAccountKey(
+			'u-1',
+			{ provider: 'chatgpt', chatgptAccountId: 'acct-1', usePersonalAI: true },
+			[{ id: 'acct-1', connected: true, planEnabled: true, updatedAt: 100 }],
+			{ model: 'gpt-5-codex' }
+		),
+		JSON.stringify(['u-1', 'acct-1', 100])
+	);
+
+	// 1. Concurrent cold fetches for the same (userId, accountId, updatedAt) coalesce onto 1 request and clone payloads.
+	let calls = 0;
+	const gate = deferred<{
+		providers: Array<{ models: Array<{ id: string; name: string; vision: boolean }> }>;
+	}>();
+	const p1 = cache.fetch({
+		userId: 'u-1',
+		accountId: 'acct-1',
+		updatedAt: 100,
+		request: () => {
+			calls += 1;
+			return gate.promise;
+		}
+	});
+	const p2 = cache.fetch({
+		userId: 'u-1',
+		accountId: 'acct-1',
+		updatedAt: 100,
+		request: () => {
+			calls += 1;
+			return gate.promise;
+		}
+	});
+	assert.equal(calls, 1);
+	gate.resolve({ providers: [{ models: [{ id: 'gpt-5', name: 'GPT-5', vision: true }] }] });
+	const [r1, r2] = await Promise.all([p1, p2]);
+	r1.providers[0]!.models[0]!.name = 'MUTATED';
+	assert.equal(r2.providers[0]!.models[0]!.name, 'GPT-5');
+	assert.equal(cache.peek('u-1', 'acct-1', 100)?.[0]?.name, 'GPT-5');
+
+	// 2. Rejected fetches evict immediately without poisoning subsequent attempts.
+	await assert.rejects(
+		() =>
+			cache.fetch({
+				userId: 'u-1',
+				accountId: 'acct-err',
+				updatedAt: 50,
+				request: async () => {
+					throw new Error('network error');
+				}
+			}),
+		/network error/
+	);
+	assert.equal(cache.has('u-1', 'acct-err', 50), false);
+
+	// 3. Stale in-flight fetch invalidated by reconcile(updatedAt bump) cannot repopulate cache.
+	const staleGate = deferred<{
+		providers: Array<{ models: Array<{ id: string; name: string; vision: boolean }> }>;
+	}>();
+	const staleTask = cache.fetch({
+		userId: 'u-1',
+		accountId: 'acct-2',
+		updatedAt: 200,
+		request: () => staleGate.promise
+	});
+	cache.reconcile('u-1', [{ id: 'acct-2', connected: true, planEnabled: true, updatedAt: 201 }]);
+	assert.equal(cache.has('u-1', 'acct-1', 100), false, 'reconcile drops absent accounts');
+	staleGate.resolve({
+		providers: [{ models: [{ id: 'stale-model', name: 'Stale', vision: false }] }]
+	});
+	await staleTask;
+	assert.equal(cache.has('u-1', 'acct-2', 200), false);
+});
+
+test('ChatGPT account catalog guard sends 1 request across mount, openSettings (including stateLoaded), provider switches, onoverride, and reopen; refetches on second account, refresh=1, updatedAt bump, disconnect, clear, and 401 session_expired', async () => {
+	const harness = await createSettingsWorkflowHarness();
+	const { api } = harness;
+
+	try {
+		api.user = {
+			id: 'user-guard-1',
+			householdId: 'home-guard-1',
+			name: 'Katherine Johnson',
+			email: 'kj@example.test'
+		};
+		api.kitchen = createNewUserState();
+		api.kitchen.preferences.provider = 'chatgpt';
+		api.kitchen.preferences.chatgptAccountId = 'acct-1';
+		harness.personalAccountsState = [
+			{ id: 'acct-1', label: 'Primary Plan', connected: true, planEnabled: true, updatedAt: 1000 },
+			{ id: 'acct-2', label: 'Secondary Plan', connected: true, planEnabled: true, updatedAt: 2000 }
+		];
+
+		// 1. Mount hydration: refreshConnections + loadModelCatalog issues the 1st /api/models?connection=chatgpt request.
+		await api.refreshConnections();
+		await api.loadModelCatalog();
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1']);
+
+		// 2. openSettings() with syncReady = false (forces refreshAuth stateLoaded: true double-pass) reuses cached acct-1.
+		api.syncReady = false;
+		await api.openSettings();
+		assert.deepEqual(
+			harness.accountCatalogRequests,
+			['acct-1'],
+			'openSettings with stateLoaded refresh must reuse cached acct-1 catalog'
+		);
+
+		// 3. Switching chatgpt -> openai -> chatgpt reuses cached acct-1 models with 0 additional account catalog fetches.
+		await api.changeConnection('openai');
+		assert.equal(api.accountModels.length, 0);
+		await api.changeConnection('chatgpt');
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1']);
+		assert.deepEqual(
+			api.accountModels.map((m) => m.id),
+			['codex-acct-1']
+		);
+
+		// 4. Host AI active -> toggling onoverride (usePersonalAI = false -> true -> loadModelCatalog) + reopening openSettings still stays at 1 request.
+		harness.hostState = { model: 'gpt-5-codex' };
+		api.kitchen.preferences.usePersonalAI = false;
+		await api.loadModelCatalog(api.refreshConnections());
+		assert.equal(api.accountModels.length, 0);
+
+		api.kitchen.preferences.usePersonalAI = true;
+		await api.loadModelCatalog();
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1']);
+		assert.deepEqual(
+			api.accountModels.map((m) => m.id),
+			['codex-acct-1']
+		);
+
+		api.closeDialog();
+		await api.openSettings();
+		assert.deepEqual(
+			harness.accountCatalogRequests,
+			['acct-1'],
+			'entire session flow must send exactly 1 /api/models?connection=chatgpt request'
+		);
+
+		// 5. Selecting second connected account acct-2 fetches acct-2's models.
+		api.kitchen.preferences.chatgptAccountId = 'acct-2';
+		await api.changeConnection();
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1', 'acct-2']);
+		assert.deepEqual(
+			api.accountModels.map((m) => m.id),
+			['codex-acct-2']
+		);
+
+		// 6. Manual refreshAISettings sends refresh=1 and replaces cached entry.
+		await api.refreshAISettings();
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1', 'acct-2', 'acct-2']);
+		assert.equal(
+			harness.accountCatalogUrls.at(-1),
+			'/api/models?connection=chatgpt&accountId=acct-2&refresh=1'
+		);
+
+		// 7. Server-side updatedAt change on acct-2 invalidates cached snapshot on next openSettings.
+		harness.personalAccountsState = [
+			{ id: 'acct-1', label: 'Primary Plan', connected: true, planEnabled: true, updatedAt: 1000 },
+			{ id: 'acct-2', label: 'Secondary Plan', connected: true, planEnabled: true, updatedAt: 2500 }
+		];
+		await api.openSettings();
+		assert.deepEqual(harness.accountCatalogRequests, ['acct-1', 'acct-2', 'acct-2', 'acct-2']);
+
+		// 8. disconnectChatGPT clears client model cache immediately; reconnecting acct-1 after acct-2 disconnect fetches fresh models.
+		await api.disconnectChatGPT();
+		assert.equal(api.accountModels.length, 0);
+		assert.equal(api.kitchen.preferences.chatgptAccountId, 'acct-1');
+		await api.loadModelCatalog();
+		assert.deepEqual(harness.accountCatalogRequests, [
+			'acct-1',
+			'acct-2',
+			'acct-2',
+			'acct-2',
+			'acct-1'
+		]);
+
+		// 9. HTTP 401 session_expired clears client model caches immediately.
+		harness.triggerNextSessionExpired();
+		await assert.rejects(() => api.request('/api/state'), /Authentication required/);
+		assert.equal(api.providers.length, 0);
+		assert.equal(api.accountModels.length, 0);
+		await api.loadModelCatalog();
+		assert.deepEqual(harness.accountCatalogRequests, [
+			'acct-1',
+			'acct-2',
+			'acct-2',
+			'acct-2',
+			'acct-1',
+			'acct-1'
+		]);
+	} finally {
+		harness.cleanup();
+	}
 });

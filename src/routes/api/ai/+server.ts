@@ -135,6 +135,8 @@ export const POST = async (event: RequestEvent, options: AIRouteOptions = {}) =>
 								execute(
 									{
 										accessToken: resolved.accessToken,
+										userId: targetUserId,
+										accountId: targetAccountId,
 										codex: resolved.codex,
 										catalogFetcher: event.fetch
 									},
@@ -159,6 +161,8 @@ export const POST = async (event: RequestEvent, options: AIRouteOptions = {}) =>
 						options.pageFetcher,
 						{
 							accessToken: resolved.accessToken,
+							userId: targetUserId,
+							accountId: targetAccountId,
 							codex: resolved.codex,
 							catalogFetcher: event.fetch
 						},

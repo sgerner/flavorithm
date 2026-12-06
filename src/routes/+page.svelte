@@ -414,8 +414,10 @@
 		canonicalEqual,
 		clearSessionResetToken,
 		consumeHostAIDefaultNotice,
+		createAccountCatalogCache,
 		createScopedWorkflow,
 		entitledChatGPTAccountId,
+		entitledChatGPTAccountKey,
 		hasKitchenUndoDelta,
 		isConnectivityLogoutError,
 		mergeKitchenUndo,
@@ -1467,6 +1469,7 @@
 	let catalogVersion = 0;
 	let publicCatalogPromise: Promise<{ providers: CatalogProvider[] }> | null = null;
 	let catalogPromise: Promise<void> | null = null;
+	const accountCatalogCache = createAccountCatalogCache();
 	let connectionModel = $derived(
 		resolveConnectionModel(kitchen.preferences, providers, accountModels)
 	);
@@ -3032,11 +3035,14 @@
 		if (!response.ok) {
 			if (
 				response.status === 401 &&
-				managedAuth &&
 				(data?.code === 'session_expired' || data?.error === 'Authentication required')
 			) {
-				clearManagedIdentity();
-				renewManagedSession({ status: 401 });
+				if (managedAuth) {
+					clearManagedIdentity();
+					renewManagedSession({ status: 401 });
+				} else {
+					clearClientModelCatalogCache();
+				}
 			}
 			if (response.status === 412 || response.status === 428) {
 				clearTimeout(saveTimer);
@@ -3328,6 +3334,7 @@
 				const nextUser: User | null = data.user ?? null;
 				if (!nextUser) {
 					cancelAllAIWorkflows();
+					clearClientModelCatalogCache();
 					user = null;
 					syncStatusOwner();
 					kitchenSync?.clearContext();
@@ -3372,6 +3379,7 @@
 								if (attempt !== connectionAttempt || user?.id !== owner) return;
 								chatGPT = normalizeChatGPTStatus(result);
 								reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
+								accountCatalogCache.reconcile(owner, chatGPT.accounts);
 								maybeNotifyHostAIDefault();
 							},
 							onConnectionsError: () => {
@@ -4140,6 +4148,16 @@
 			/* Session expiry also prevents pending authorization from saving credentials. */
 		}
 	}
+	function clearClientModelCatalogCache() {
+		accountCatalogCache.clear();
+		providers = [];
+		accountModels = [];
+		catalogVersion++;
+		catalogPromise = null;
+		catalogLoading = false;
+		catalogError = '';
+		publicCatalogPromise = null;
+	}
 	function clearAIConnectionState() {
 		resetChatGPTConnectionAttempt({
 			advanceAttempt: true,
@@ -4151,13 +4169,7 @@
 		nutritionWorkflow.cancel();
 		searchWorkflow.cancel();
 		apiKey = '';
-		providers = [];
-		accountModels = [];
-		catalogVersion++;
-		catalogPromise = null;
-		catalogLoading = false;
-		catalogError = '';
-		publicCatalogPromise = null;
+		clearClientModelCatalogCache();
 		chatGPT = { configured: false, mode: 'unavailable', accounts: [] };
 	}
 	function normalizeChatGPTStatus(value: unknown): typeof chatGPT {
@@ -4172,26 +4184,56 @@
 	async function loadModelCatalog(connectionsTask?: Promise<void>, force = false) {
 		connectionsTask?.catch(() => {});
 		if (!user) return;
+		const owner = user.id;
 		if (force) publicCatalogPromise = null;
 		const skipPublicCatalog = !force && providers.length > 0;
+		const resolveAccountSnapshot = (accountId: string | null) =>
+			accountId ? chatGPT.accounts.find((candidate) => candidate.id === accountId) : undefined;
 		const initialAccountId = entitledChatGPTAccountId(
 			kitchen.preferences,
 			chatGPT.accounts,
 			chatGPT.host
 		);
+		const initialAccount = resolveAccountSnapshot(initialAccountId);
+		const initialCachedModels =
+			!force && initialAccountId
+				? accountCatalogCache.peek(owner, initialAccountId, initialAccount?.updatedAt)
+				: null;
+		if (initialCachedModels && accountModels.length === 0) {
+			accountModels = initialCachedModels;
+		}
 		const version = ++catalogVersion;
-		const owner = user.id;
 		catalogLoading =
 			!skipPublicCatalog ||
-			Boolean(initialAccountId) ||
-			Boolean(connectionsTask && kitchen.preferences.provider === 'chatgpt');
+			Boolean(initialAccountId && !initialCachedModels) ||
+			Boolean(connectionsTask && kitchen.preferences.provider === 'chatgpt' && !initialAccountId);
 		catalogError = '';
+		const fetchAccountModels = (accountId: string, refresh = force) => {
+			const account = resolveAccountSnapshot(accountId);
+			if (refresh || !accountCatalogCache.has(owner, accountId, account?.updatedAt)) {
+				if (version === catalogVersion && user?.id === owner) {
+					catalogLoading = true;
+				}
+			}
+			return accountCatalogCache.fetch({
+				userId: owner,
+				accountId,
+				updatedAt: account?.updatedAt,
+				force: refresh,
+				request: () =>
+					request(
+						`/api/models?connection=chatgpt&accountId=${encodeURIComponent(accountId)}${refresh ? '&refresh=1' : ''}`
+					)
+			});
+		};
 		const run = runConcurrentModelCatalog({
 			connectionsTask,
 			skipPublicCatalog,
 			isCurrent: () => version === catalogVersion && user?.id === owner,
 			getEntitledAccountId: () =>
 				entitledChatGPTAccountId(kitchen.preferences, chatGPT.accounts, chatGPT.host),
+			getEntitledAccountKey: () =>
+				entitledChatGPTAccountKey(owner, kitchen.preferences, chatGPT.accounts, chatGPT.host),
 			fetchPublicCatalog: () => {
 				if (force) return request('/api/models', undefined, 'GET', undefined, 'no-cache');
 				publicCatalogPromise ??= request('/api/models').finally(() => {
@@ -4199,8 +4241,7 @@
 				});
 				return publicCatalogPromise;
 			},
-			fetchAccountCatalog: (accountId) =>
-				request(`/api/models?connection=chatgpt&accountId=${encodeURIComponent(accountId)}`),
+			fetchAccountCatalog: (accountId) => fetchAccountModels(accountId, force),
 			onResult: async ({ catalog, account, queriedAccountId }) => {
 				if (catalog.status === 'fulfilled') {
 					if (catalog.value) {
@@ -4223,6 +4264,7 @@
 						code === 'provider_auth' ||
 						code === 'host_ai_unavailable'
 					) {
+						if (queriedAccountId) accountCatalogCache.evictAccount(owner, queriedAccountId);
 						await refreshConnections().catch(() => {});
 						if (version !== catalogVersion || user?.id !== owner) return;
 						const fallbackAccountId = entitledChatGPTAccountId(
@@ -4232,9 +4274,7 @@
 						);
 						if (fallbackAccountId && fallbackAccountId !== queriedAccountId) {
 							try {
-								const fallback = await request(
-									`/api/models?connection=chatgpt&accountId=${encodeURIComponent(fallbackAccountId)}`
-								);
+								const fallback = await fetchAccountModels(fallbackAccountId, force);
 								if (version !== catalogVersion || user?.id !== owner) return;
 								accountModels = fallback?.providers[0]?.models || [];
 							} catch (fallbackError) {
@@ -4302,6 +4342,7 @@
 		if (attempt !== connectionAttempt || user?.id !== owner) return;
 		chatGPT = normalizeChatGPTStatus(result);
 		reconcileChatGPTPreferences(kitchen.preferences, chatGPT);
+		accountCatalogCache.reconcile(owner, chatGPT.accounts);
 		maybeNotifyHostAIDefault();
 	}
 	async function refreshAISettings() {
@@ -4428,6 +4469,7 @@
 				kitchen.preferences.model = '';
 				kitchen.preferences.reasoning = undefined;
 			}
+			accountCatalogCache.evictAccount(owner, reconnectedAccountId);
 			await loadModelCatalog();
 			if (attempt !== connectionAttempt || user?.id !== owner) return false;
 			if (sameAccount) {
@@ -4638,6 +4680,7 @@
 				action: 'disconnect',
 				accountId: activeChatGPTAccount.id
 			});
+			accountCatalogCache.clear();
 			await refreshConnections();
 			accountModels = [];
 			kitchen.preferences.reasoning = undefined;

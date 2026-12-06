@@ -49,6 +49,7 @@ export const GET: RequestHandler = async ({ locals, fetch, url, request }) => {
 					'chatgpt_account_not_found'
 				);
 			}
+			const refresh = url.searchParams.get('refresh') === '1';
 			const catalogPromise = getPublicModelCatalog(fetch).catch(() => null);
 			const result = await withChatGPTConnection(
 				targetUserId,
@@ -60,7 +61,13 @@ export const GET: RequestHandler = async ({ locals, fetch, url, request }) => {
 						connection.fetcher,
 						() => catalogPromise,
 						undefined,
-						request?.signal
+						request?.signal,
+						{
+							userId: targetUserId,
+							accountId: targetAccountId,
+							codex: connection.codex,
+							refresh
+						}
 					),
 				{ sharedHost: usingHostAI }
 			);
