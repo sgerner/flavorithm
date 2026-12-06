@@ -1984,6 +1984,7 @@ test('reactive +page.svelte VM decouples live browser dictation, stops mic on sh
 		openVoiceSettings,
 		openVoiceSignIn,
 		openSettings,
+		finishSettings,
 		openOnboarding,
 		finishOnboarding,
 		dismissOnboarding,
@@ -3546,7 +3547,22 @@ test('reactive +page.svelte VM decouples live browser dictation, stops mic on sh
 					);
 					assert.equal(api.voiceRetained, true);
 
+					// Cancelling Delete account returns to Settings without consuming pendingVoiceContinuation,
+					// and clicking Done (finishSettings) restores the originating voice surface just like closeDialog.
+					api.modal = 'delete';
 					api.closeDialog();
+					await svelteClient.tick();
+					assert.equal(api.modal, 'settings');
+					assert.equal(api.voiceRetained, true);
+
+					if (target === 'shopping') {
+						api.page = 'discover';
+						api.finishSettings();
+					} else if (target === 'import') {
+						api.finishSettings();
+					} else {
+						api.closeDialog();
+					}
 					await svelteClient.tick();
 					if (target === 'shopping') {
 						assert.equal(api.modal, '');

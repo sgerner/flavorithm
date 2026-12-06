@@ -574,3 +574,304 @@ test('src/app.css preserves responsive cascade order and partial shorthand edge 
 		'minmax(0, 1fr) 44px 44px'
 	);
 });
+
+const SRC_DIR = path.join(process.cwd(), 'src');
+
+const PRUNED_ORPHANED_SELECTORS = [
+	'.breadcrumb span',
+	'.taste-note em',
+	'.banner-copy .eyebrow',
+	'.section-heading .eyebrow',
+	'.pantry-footer p',
+	'.member-row p',
+	'.sync-notice b',
+	'.shopping-row b',
+	'.shopping-row.checked b',
+	'.servings-help',
+	".capture-tools input[type='file']:focus-visible + label",
+	'.capture-tools label:focus-within',
+	'.capture-photo .text-button',
+	'.draft-heading p',
+	'.banner-copy p br',
+	'.section-heading > .primary',
+	'.empty-state h3',
+	'.page-heading .eyebrow',
+	'.draft-ingredient > button',
+	'.draft-step > button',
+	'.capture-tools > label'
+] as const;
+
+function walkSourceFiles(dir: string, extensions: readonly string[]): string[] {
+	const files: string[] = [];
+	for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+		const fullPath = path.join(dir, entry.name);
+		if (entry.isDirectory()) {
+			files.push(...walkSourceFiles(fullPath, extensions));
+		} else if (extensions.some((ext) => entry.name.endsWith(ext))) {
+			files.push(fullPath);
+		}
+	}
+	return files.sort();
+}
+
+function splitTopLevelSelectors(selectorList: string): string[] {
+	const selectors: string[] = [];
+	let start = 0;
+	let parenDepth = 0;
+	let bracketDepth = 0;
+	let quote: string | null = null;
+
+	for (let i = 0; i < selectorList.length; i++) {
+		const ch = selectorList[i];
+		if (quote) {
+			if (ch === '\\') i++;
+			else if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+		} else if (ch === '(') {
+			parenDepth++;
+		} else if (ch === ')' && parenDepth > 0) {
+			parenDepth--;
+		} else if (ch === '[') {
+			bracketDepth++;
+		} else if (ch === ']' && bracketDepth > 0) {
+			bracketDepth--;
+		} else if (ch === ',' && parenDepth === 0 && bracketDepth === 0) {
+			const part = selectorList.slice(start, i).trim().replace(/\s+/g, ' ');
+			if (part) selectors.push(part);
+			start = i + 1;
+		}
+	}
+
+	const tail = selectorList.slice(start).trim().replace(/\s+/g, ' ');
+	if (tail) selectors.push(tail);
+	return selectors;
+}
+
+function extractBalancedBraces(
+	source: string,
+	openBraceIdx: number
+): { content: string; endIdx: number } {
+	let depth = 1;
+	let i = openBraceIdx + 1;
+	while (i < source.length && depth > 0) {
+		const ch = source[i];
+		if (ch === "'" || ch === '"' || ch === '`') {
+			const quote = ch;
+			i++;
+			while (i < source.length && source[i] !== quote) {
+				if (source[i] === '\\') i++;
+				i++;
+			}
+		} else if (ch === '{') {
+			depth++;
+		} else if (ch === '}') {
+			depth--;
+		}
+		i++;
+	}
+	return { content: source.slice(openBraceIdx + 1, i - 1), endIdx: i };
+}
+
+function maskQuotedLiterals(source: string): string {
+	let out = '';
+	let i = 0;
+	while (i < source.length) {
+		const ch = source[i];
+		if (ch === "'" || ch === '"' || ch === '`') {
+			const quote = ch;
+			out += "''";
+			i++;
+			while (i < source.length && source[i] !== quote) {
+				if (source[i] === '\\') i++;
+				i++;
+			}
+			i++;
+		} else {
+			out += ch;
+			i++;
+		}
+	}
+	return out;
+}
+
+function addValidClassTokens(target: Set<string>, raw: string): void {
+	for (const token of raw.split(/\s+/).filter(Boolean)) {
+		if (/^[a-zA-Z_-][a-zA-Z0-9_-]*$/.test(token)) {
+			target.add(token);
+		}
+	}
+}
+
+function findUnreachableCssTokensAndClasses(
+	css: string,
+	sources: ReadonlyArray<{ filePath: string; content: string }>
+): {
+	unusedRootTokens: string[];
+	unusedClasses: string[];
+	selectors: Set<string>;
+} {
+	const rules = extractTopLevelRuleBlocks(css);
+	const rootTokens = new Set<string>();
+	const definedClasses = new Set<string>();
+	const selectors = new Set<string>();
+
+	for (const rule of rules) {
+		if (!rule.media && rule.selector === ':root') {
+			for (const decl of parseRuleDeclarations(rule)) {
+				if (decl.prop.startsWith('--')) {
+					rootTokens.add(decl.prop);
+				}
+			}
+		}
+
+		for (const sel of splitTopLevelSelectors(rule.selector)) {
+			selectors.add(sel);
+			const withoutAttributes = sel.replace(/\[[^\]]*\]/g, '');
+			for (const match of withoutAttributes.matchAll(/\.([a-zA-Z_-][a-zA-Z0-9_-]*)/g)) {
+				definedClasses.add(match[1]);
+			}
+		}
+	}
+
+	const usedVarTokens = new Set<string>();
+	const usedClasses = new Set<string>();
+
+	for (const match of stripCssComments(css).matchAll(/var\(\s*(--[a-zA-Z0-9-]+)/g)) {
+		usedVarTokens.add(match[1]);
+	}
+
+	for (const { filePath, content } of sources) {
+		for (const match of content.matchAll(/var\(\s*(--[a-zA-Z0-9-]+)/g)) {
+			usedVarTokens.add(match[1]);
+		}
+
+		if (filePath.endsWith('.css')) continue;
+
+		for (const match of content.matchAll(/\bclass:([a-zA-Z_-][a-zA-Z0-9_-]*)/g)) {
+			usedClasses.add(match[1]);
+		}
+
+		for (const match of content.matchAll(/\b(?:[a-zA-Z]+C|c)lass\s*=\s*"([^"]*)"/g)) {
+			const attrValue = match[1];
+			let pos = 0;
+			while (pos < attrValue.length) {
+				const braceIdx = attrValue.indexOf('{', pos);
+				if (braceIdx === -1) {
+					addValidClassTokens(usedClasses, attrValue.slice(pos));
+					break;
+				}
+				addValidClassTokens(usedClasses, attrValue.slice(pos, braceIdx));
+				const { content: exprContent, endIdx } = extractBalancedBraces(attrValue, braceIdx);
+				for (const quoted of exprContent.matchAll(/["'`]([^"'`]*)["'`]/g)) {
+					addValidClassTokens(usedClasses, quoted[1]);
+				}
+				pos = endIdx;
+			}
+		}
+
+		for (const match of content.matchAll(/\b(?:[a-zA-Z]+C|c)lass\s*=\s*'([^']*)'/g)) {
+			addValidClassTokens(usedClasses, match[1]);
+		}
+
+		const exprAttrPattern = /\b(?:[a-zA-Z]+C|c)lass\s*=\s*\{/g;
+		let exprMatch: RegExpExecArray | null;
+		while ((exprMatch = exprAttrPattern.exec(content)) !== null) {
+			const openIdx = exprMatch.index + exprMatch[0].length - 1;
+			const { content: exprContent } = extractBalancedBraces(content, openIdx);
+			for (const quoted of exprContent.matchAll(/["'`]([^"'`]*)["'`]/g)) {
+				addValidClassTokens(usedClasses, quoted[1]);
+			}
+			const strippedStrings = maskQuotedLiterals(exprContent);
+			for (const keyMatch of strippedStrings.matchAll(
+				/(?:[{,])\s*([a-zA-Z_-][a-zA-Z0-9_-]*)\s*:/g
+			)) {
+				usedClasses.add(keyMatch[1]);
+			}
+		}
+
+		for (const match of content.matchAll(
+			/classList\.(?:add|remove|toggle|contains)\(\s*['"]([a-zA-Z_-][a-zA-Z0-9_-]*)['"]/g
+		)) {
+			usedClasses.add(match[1]);
+		}
+	}
+
+	const unusedRootTokens = [...rootTokens].filter((token) => !usedVarTokens.has(token)).sort();
+	const unusedClasses = [...definedClasses].filter((cls) => !usedClasses.has(cls)).sort();
+
+	return { unusedRootTokens, unusedClasses, selectors };
+}
+
+test('src/app.css :root tokens and CSS classes are reachable from src/ and exclude pruned selectors', () => {
+	const appCss = fs.readFileSync(APP_CSS_PATH, 'utf8');
+	const sourceFiles = walkSourceFiles(SRC_DIR, ['.svelte', '.ts', '.js', '.html', '.css'])
+		.filter((filePath) => filePath !== APP_CSS_PATH)
+		.map((filePath) => ({
+			filePath,
+			content: fs.readFileSync(filePath, 'utf8')
+		}));
+
+	const { unusedRootTokens, unusedClasses, selectors } = findUnreachableCssTokensAndClasses(
+		appCss,
+		sourceFiles
+	);
+
+	assert.deepEqual(
+		unusedRootTokens,
+		[],
+		`Expected every :root custom property in src/app.css to be referenced via var(...), found unused: ${unusedRootTokens.join(', ')}`
+	);
+	assert.deepEqual(
+		unusedClasses,
+		[],
+		`Expected every CSS class in src/app.css to be used by class attributes/directives in src/, found unused: ${unusedClasses.join(', ')}`
+	);
+
+	assert.equal(PRUNED_ORPHANED_SELECTORS.length, 21);
+	const remainingPrunedSelectors = PRUNED_ORPHANED_SELECTORS.filter((pruned) =>
+		selectors.has(pruned)
+	);
+	assert.deepEqual(
+		remainingPrunedSelectors,
+		[],
+		`Expected src/app.css to exclude all 21 pruned orphaned selectors, found: ${remainingPrunedSelectors.join(', ')}`
+	);
+});
+
+test('reachability analysis flags unused :root tokens and dead classes without matching non-class attributes', () => {
+	const sampleCss = `
+		:root {
+			--paper: #fff;
+			--brand: #123456;
+			--chip-bg: var(--paper);
+		}
+		.live-card,
+		.done-step {
+			background: var(--chip-bg);
+		}
+		.servings-help {
+			font-size: 13px;
+		}
+	`;
+	const sampleSources = [
+		{
+			filePath: 'src/Sample.svelte',
+			content: `
+				<div class="live-card">
+					<button class={{ 'done-step': true }}>Step</button>
+					<p class="live-card" id="servings-help" aria-describedby="servings-help">Help</p>
+				</div>
+			`
+		}
+	];
+
+	const { unusedRootTokens, unusedClasses } = findUnreachableCssTokensAndClasses(
+		sampleCss,
+		sampleSources
+	);
+	assert.deepEqual(unusedRootTokens, ['--brand']);
+	assert.deepEqual(unusedClasses, ['servings-help']);
+});

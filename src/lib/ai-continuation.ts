@@ -85,6 +85,70 @@ export function resolvePostSetupAction(
 	return aiReady ? 'resume' : 'settings';
 }
 
+export type ContinuationExitIntent = 'confirm' | 'dismiss';
+
+export type ContinuationDialogExitResolution =
+	| { action: 'return-to-login' }
+	| { action: 'resume' }
+	| { action: 'dismiss' }
+	| { action: 'return-to-settings' }
+	| { action: 'close' };
+
+export function resolveContinuationDialogExit(args: {
+	modal: string;
+	intent: ContinuationExitIntent;
+	continuation: PendingAIContinuation | null;
+	aiReady: boolean;
+}): ContinuationDialogExitResolution {
+	if (args.modal === 'recover' && args.intent === 'dismiss') {
+		return { action: 'return-to-login' };
+	}
+	if (args.modal === 'delete' && args.continuation) {
+		return { action: 'return-to-settings' };
+	}
+	if (args.modal === 'settings' && args.intent === 'confirm') {
+		if (!args.continuation) return { action: 'close' };
+		return args.continuation.kind === 'search' || args.aiReady
+			? { action: 'resume' }
+			: { action: 'dismiss' };
+	}
+	if ((args.modal === 'settings' || args.modal === 'auth') && args.intent === 'dismiss') {
+		return args.continuation ? { action: 'dismiss' } : { action: 'close' };
+	}
+	return { action: 'close' };
+}
+
+export function resolveDismissedScanModal(
+	hasStagedScanFile: boolean,
+	returnToPantryModal?: boolean
+): 'pantry' | '' {
+	return hasStagedScanFile || returnToPantryModal ? 'pantry' : '';
+}
+
+export function isHostAIFallbackError(error: unknown): boolean {
+	if (!error || typeof error !== 'object') return false;
+	const status = (error as { status?: unknown }).status;
+	const code = (error as { code?: unknown }).code;
+	return status === 400 || status === 503 || code === 'host_ai_unavailable';
+}
+
+export class AISetupRedirectError extends Error {
+	readonly code = 'ai_setup_redirect' as const;
+	readonly surface: 'auth' | 'settings';
+
+	constructor(surface: 'auth' | 'settings', message: string) {
+		super(message);
+		this.name = 'AISetupRedirectError';
+		this.surface = surface;
+	}
+}
+
+export function isAISetupRedirectError(error: unknown): error is AISetupRedirectError {
+	return Boolean(
+		error && typeof error === 'object' && (error as { code?: unknown }).code === 'ai_setup_redirect'
+	);
+}
+
 export function shouldOpenPantryOnScanError(args: {
 	aborted: boolean;
 	modal: string;
