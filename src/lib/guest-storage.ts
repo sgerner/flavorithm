@@ -1,9 +1,8 @@
 import { HOST_CONNECTION_ID } from './ai-connections.ts';
-import { COVER_PATH } from './cover-upload.ts';
 import { createInitialState, defaultPreferences, themes } from './data.ts';
 import { backfillSampleData, clearSampleData } from './kitchen-workflows.ts';
 import { readPendingJournal } from './offline-sync.ts';
-import { MAX_RECIPES } from './recipe-collection.ts';
+import { COVER_PATH, MAX_RECIPES } from './domain.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -16,9 +15,14 @@ import type {
 	User
 } from './types.ts';
 
-type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> &
-	Partial<Pick<Storage, 'key' | 'length'>>;
-type RemovableStorage = Pick<Storage, 'removeItem'>;
+type StorageLike = {
+	getItem(key: string): string | null;
+	setItem(key: string, value: string): void;
+	removeItem(key: string): void;
+};
+type RemovableStorage = {
+	removeItem(key: string): void;
+};
 
 const GUEST_KITCHEN_KEY = 'flavorithm-guest-kitchen';
 const GUEST_STARTED_KEY = 'flavorithm-started';
