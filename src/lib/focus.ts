@@ -67,57 +67,14 @@ function isFirstSummaryOfDetails(el: Element): boolean {
 	return false;
 }
 
-function isHiddenInClosedDetails(el: HTMLElement, container: HTMLElement): boolean {
-	let current: HTMLElement | null = el;
-	while (current && current !== container) {
-		const parent: HTMLElement | null = current.parentElement;
-		const isOpen = Boolean(
-			parent && ((parent as HTMLDetailsElement).open || parent.hasAttribute?.('open'))
-		);
-		if (parent && parent.tagName.toUpperCase() === 'DETAILS' && !isOpen) {
-			let summary: Element | null = null;
-			for (const child of Array.from(parent.children)) {
-				if (child.tagName.toUpperCase() === 'SUMMARY') {
-					summary = child;
-					break;
-				}
-			}
-			if (current !== summary) return true;
-		}
-		current = parent;
-	}
-	return false;
-}
-
-function isHiddenWithoutInert(el: HTMLElement): boolean {
-	if (el.hidden || el.hasAttribute?.('hidden') || el.closest?.('[hidden]')) return true;
-	if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-		try {
-			const style = window.getComputedStyle(el);
-			if (style.display === 'none' || style.visibility === 'hidden') return true;
-			if (el.offsetParent === null && style.position !== 'fixed') return true;
-			return false;
-		} catch {
-			// Fall back to offsetParent check for synthetic test elements.
-		}
-	}
-	return el.offsetParent === null;
-}
-
-function isElementVisible(el: HTMLElement): boolean {
-	return !el.closest('[inert]') && !isHiddenWithoutInert(el);
-}
-
 export function focusableControls(node: HTMLElement): HTMLElement[] {
-	return Array.from(node.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
-		if (
-			el.tagName.toUpperCase() === 'SUMMARY' &&
-			!el.hasAttribute?.('tabindex') &&
-			!isFirstSummaryOfDetails(el)
-		) {
-			return false;
-		}
-		return !isHiddenInClosedDetails(el, node) && isElementVisible(el);
+	return queryFocusableControls(node, {
+		boundary: node,
+		requireConnected: false,
+		requireLayout: false,
+		checkDisabled: false,
+		inertAttributeOnly: true,
+		requireTabOrder: false
 	});
 }
 
@@ -130,7 +87,7 @@ function isUsableFocusTarget(
 	if (doc && (el === doc.body || el === doc.documentElement)) return false;
 	if (!el.isConnected || closingNode.contains(el)) return false;
 	if ((el as { disabled?: boolean }).disabled) return false;
-	return !isHiddenWithoutInert(el);
+	return isVisibleElement(el, { requireConnected: false, requireLayout: false });
 }
 
 function resolveFallbackTarget(
@@ -262,7 +219,7 @@ function scheduleFocusRestore(
 				cleanup();
 				return 'done';
 			}
-			if (!isHiddenWithoutInert(parentNode)) {
+			if (isVisibleElement(parentNode, { requireConnected: false, requireLayout: false })) {
 				(focusableControls(parentNode)[0] || parentNode).focus({ preventScroll: true });
 			}
 			cleanup();
@@ -552,9 +509,24 @@ function escapeCssIdent(value: string) {
 		: value.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
 }
 
-function isInertElement(el: Element | null | undefined): boolean {
+type VisibilityOptions = { requireConnected?: boolean; requireLayout?: boolean };
+
+type FocusableOptions = VisibilityOptions & {
+	boundary?: ParentNode | null;
+	checkDisabled?: boolean;
+	inertAttributeOnly?: boolean;
+	requireTabOrder?: boolean;
+	excludeDocumentRoots?: boolean;
+};
+
+function isInertElement(el: Element | null | undefined, attributeOnly = false): boolean {
 	if (!el) return true;
-	if ((el as HTMLElement & { inert?: boolean }).inert || el.hasAttribute?.('inert')) return true;
+	if (
+		!attributeOnly &&
+		((el as HTMLElement & { inert?: boolean }).inert || el.hasAttribute?.('inert'))
+	) {
+		return true;
+	}
 	return Boolean(el.closest?.('[inert]'));
 }
 
@@ -566,27 +538,18 @@ function isClosedDetailsDescendant(el: Element, boundary?: ParentNode | null): b
 	let current: Element | null = el;
 	while (current && current !== boundary) {
 		const parent: HTMLElement | null = current.parentElement;
-		if (parent && parent.tagName.toUpperCase() === 'DETAILS' && !isDetailsElementOpen(parent)) {
-			let firstSummary: Element | null = null;
-			for (const child of Array.from(parent.children)) {
-				if (child.tagName.toUpperCase() === 'SUMMARY') {
-					firstSummary = child;
-					break;
-				}
-			}
-			if (current !== firstSummary) return true;
+		if (parent?.tagName.toUpperCase() === 'DETAILS' && !isDetailsElementOpen(parent)) {
+			if (!isFirstSummaryOfDetails(current)) return true;
 		}
 		current = parent;
 	}
 	return false;
 }
 
-function isVisibleElement(el: HTMLElement): boolean {
-	if (el.isConnected === false) return false;
-	if ((el as HTMLElement & { hidden?: boolean }).hidden || el.hasAttribute?.('hidden')) {
-		return false;
-	}
-	if (el.closest?.('[hidden]')) return false;
+function isVisibleElement(el: HTMLElement, options: VisibilityOptions = {}): boolean {
+	const { requireConnected = true, requireLayout = true } = options;
+	if (requireConnected && el.isConnected === false) return false;
+	if (el.hidden || el.hasAttribute?.('hidden') || el.closest?.('[hidden]')) return false;
 	if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
 		try {
 			const style = window.getComputedStyle(el);
@@ -596,47 +559,64 @@ function isVisibleElement(el: HTMLElement): boolean {
 			// Ignore synthetic test elements unsupported by getComputedStyle.
 		}
 	}
+	if (!requireLayout) return el.offsetParent !== null;
 	if (el.offsetParent !== null && el.offsetParent !== undefined) return true;
-	if (typeof el.getClientRects === 'function' && el.getClientRects().length > 0) return true;
-	return false;
+	return typeof el.getClientRects === 'function' && el.getClientRects().length > 0;
+}
+
+function matchesFocusable(
+	el: Element | null | undefined,
+	options: FocusableOptions = {}
+): el is HTMLElement {
+	const {
+		boundary,
+		requireConnected = true,
+		requireLayout = true,
+		checkDisabled = true,
+		inertAttributeOnly = false,
+		requireTabOrder = true,
+		excludeDocumentRoots = false
+	} = options;
+	if (!el || typeof (el as HTMLElement).focus !== 'function') return false;
+	const htmlEl = el as HTMLElement;
+	if (excludeDocumentRoots && typeof document !== 'undefined') {
+		if (htmlEl === document.body || htmlEl === document.documentElement) return false;
+	}
+	if (requireConnected && htmlEl.isConnected === false) return false;
+	if (checkDisabled && htmlEl.hasAttribute?.('disabled')) return false;
+	if (isInertElement(htmlEl, inertAttributeOnly)) return false;
+	if (requireTabOrder && typeof htmlEl.tabIndex === 'number' && htmlEl.tabIndex < 0) return false;
+	if (
+		htmlEl.tagName.toUpperCase() === 'SUMMARY' &&
+		!htmlEl.hasAttribute?.('tabindex') &&
+		!isFirstSummaryOfDetails(htmlEl)
+	) {
+		return false;
+	}
+	if (isClosedDetailsDescendant(htmlEl, boundary)) return false;
+	return isVisibleElement(htmlEl, { requireConnected, requireLayout });
+}
+
+function queryFocusableControls(root: ParentNode, options?: FocusableOptions): HTMLElement[] {
+	if (!root || typeof root.querySelectorAll !== 'function') return [];
+	return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) =>
+		matchesFocusable(el, options)
+	);
 }
 
 /** True when an element participates in keyboard Tab navigation. */
 export function isFocusable(el: Element | null | undefined): el is HTMLElement {
-	if (!el || typeof (el as HTMLElement).focus !== 'function') return false;
-	const htmlEl = el as HTMLElement;
-	if (htmlEl.isConnected === false) return false;
-	if (htmlEl.hasAttribute?.('disabled') || isInertElement(htmlEl)) return false;
-	if (typeof htmlEl.tabIndex === 'number' && htmlEl.tabIndex < 0) return false;
-	if (htmlEl.tagName.toUpperCase() === 'SUMMARY' && !htmlEl.hasAttribute?.('tabindex')) {
-		if (!isFirstSummaryOfDetails(htmlEl)) return false;
-	}
-	if (isClosedDetailsDescendant(htmlEl)) return false;
-	return isVisibleElement(htmlEl);
+	return matchesFocusable(el);
 }
 
 /** True when an element can safely receive programmatic focus(), including tabindex="-1" landmarks. */
 function isProgrammaticallyFocusable(el: Element | null | undefined): el is HTMLElement {
-	if (!el || typeof (el as HTMLElement).focus !== 'function') return false;
-	const htmlEl = el as HTMLElement;
-	if (typeof document !== 'undefined') {
-		if (htmlEl === document.body || htmlEl === document.documentElement) return false;
-	}
-	if (htmlEl.isConnected === false) return false;
-	if (htmlEl.hasAttribute?.('disabled') || isInertElement(htmlEl)) return false;
-	if (htmlEl.tagName.toUpperCase() === 'SUMMARY' && !htmlEl.hasAttribute?.('tabindex')) {
-		if (!isFirstSummaryOfDetails(htmlEl)) return false;
-	}
-	if (isClosedDetailsDescendant(htmlEl)) return false;
-	return isVisibleElement(htmlEl);
+	return matchesFocusable(el, { requireTabOrder: false, excludeDocumentRoots: true });
 }
 
 /** Return ordered Tab-focusable descendants within root. */
 export function getFocusableControls(root: ParentNode): HTMLElement[] {
-	if (!root || typeof root.querySelectorAll !== 'function') return [];
-	return Array.from(root.querySelectorAll<HTMLElement>(HANDOFF_FOCUSABLE_SELECTOR)).filter(
-		(el) => !isClosedDetailsDescendant(el, root) && isFocusable(el)
-	);
+	return queryFocusableControls(root);
 }
 
 function selectorForElement(el: HTMLElement): string {

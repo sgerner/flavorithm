@@ -5096,6 +5096,8 @@ test('two offline tabs staging 25 and 70 over server 45 report remote 45 and kee
 		const storage = memoryStorage();
 		let server = structuredClone(base);
 		let writes = 0;
+		let clock = 1_000;
+		const now = () => (clock += 10);
 
 		const transport = () => ({
 			identity: { userId: user.id, householdId: user.householdId },
@@ -5113,8 +5115,8 @@ test('two offline tabs staging 25 and 70 over server 45 report remote 45 and kee
 			}
 		});
 
-		const tabA = harness({ user, storage, transport });
-		const tabB = harness({ user, storage, transport });
+		const tabA = harness({ user, storage, transport, now });
+		const tabB = harness({ user, storage, transport, now });
 		tabA.controller.initialize(user, base, 'etag-1');
 		tabB.controller.initialize(user, base, 'etag-1');
 
@@ -5137,7 +5139,7 @@ test('two offline tabs staging 25 and 70 over server 45 report remote 45 and kee
 		tabA.controller.clearContext();
 		tabB.controller.clearContext();
 
-		const reloaded = harness({ user, storage, transport });
+		const reloaded = harness({ user, storage, transport, now });
 		assert.equal(reloaded.controller.restore(user), true);
 		assert.equal(reloaded.statuses.at(-1)?.reviewedEtag, 'etag-1');
 		assert.deepEqual(reloaded.statuses.at(-1)?.conflicts, [

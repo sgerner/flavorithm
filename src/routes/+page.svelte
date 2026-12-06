@@ -112,11 +112,16 @@
 	import type { AppState, Meal, Preferences, Recipe, User } from '#lib/types.ts';
 	import { createInitialState, createNewUserState } from '#lib/data.ts';
 	import {
+		AISetupRedirectError,
 		SCAN_PHOTO_ACCEPT,
 		applyGenerateGuestFilters,
 		captureGenerateGuestFilters,
 		hasAIConnection,
+		isAISetupRedirectError,
+		isHostAIFallbackError,
 		isSupportedScanPhotoType,
+		resolveContinuationDialogExit,
+		resolveDismissedScanModal,
 		resolvePostSetupAction,
 		shouldOpenPantryOnScanError,
 		shouldOpenPantryOnScanSuccess,
@@ -298,6 +303,7 @@
 		parseQuickShoppingItems,
 		planVoiceRetry,
 		planVoiceStart,
+		resolveClosedDialog,
 		VoiceCapture,
 		type ResumeDialog,
 		type VoiceRetryPlan,
@@ -1182,7 +1188,7 @@
 	let connectionPopup: Window | null = null;
 	let connectionAttempt = 0;
 	let personalChatGPTAccounts = $derived(
-		chatGPT.accounts.filter((a) => a.id !== HOST_CONNECTION_ID)
+		(chatGPT.accounts ?? []).filter((a) => a.id !== HOST_CONNECTION_ID)
 	);
 	let activeChatGPTAccount = $derived(
 		personalChatGPTAccounts.find((a) => a.id === kitchen.preferences.chatgptAccountId)
@@ -1207,6 +1213,7 @@
 	let prompt = $state('');
 	let importSession = $state<ImportSession>(emptyImportSession());
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
+	let hostFallbackForcedPersonal = false;
 	let stagedScanFile = $state<File | null>(null);
 	let scanPickerOwner: string | undefined;
 	let stagedScanPreview = $state('');
@@ -3065,6 +3072,7 @@
 		}
 		formSubmitted = false;
 		busy = true;
+		let resumeAfterAuth = false;
 		try {
 			syncing = true;
 			commitInlineEdits();
@@ -3093,6 +3101,7 @@
 						scanReviewOwner = '';
 						pantryInput = '';
 					}
+					hostFallbackForcedPersonal = false;
 					generateWorkflow.cancel();
 					nutritionWorkflow.cancel();
 					searchWorkflow.cancel();
@@ -3140,7 +3149,7 @@
 			if (nextStep === 'settings') {
 				await openSettings(true);
 			} else if (nextStep === 'resume') {
-				restoreAIContinuation();
+				resumeAfterAuth = true;
 			} else if (resumeDialog) {
 				const target = resumeDialog;
 				resumeDialog = '';
@@ -3163,6 +3172,9 @@
 		} finally {
 			busy = false;
 			syncing = false;
+		}
+		if (resumeAfterAuth) {
+			await restoreAIContinuation();
 		}
 	}
 	function clearSignedInBrowserState() {
@@ -3277,6 +3289,7 @@
 
 	function clearPendingAIState() {
 		pendingAIContinuation = null;
+		hostFallbackForcedPersonal = false;
 		generateDraftReady = false;
 		stagedScanFile = null;
 		scanReviewOwner = '';
@@ -3828,9 +3841,10 @@
 		}
 		return false;
 	}
-	function restoreAIContinuation() {
+	async function restoreAIContinuation() {
 		const continuation = pendingAIContinuation;
 		pendingAIContinuation = null;
+		hostFallbackForcedPersonal = false;
 		if (!continuation) {
 			openModal('');
 			return;
@@ -3861,13 +3875,13 @@
 				selectedDetailTab = 'recipe';
 				selectedId = null;
 				openModal('');
-				void butlerChat?.reopen(continuation.prompt);
+				await butlerChat?.reopen(continuation.prompt);
 				break;
 			}
 			case 'scan':
 				openModal('pantry');
 				if (stagedScanFile && isAIReady()) {
-					void scanPantryPhoto(stagedScanFile, true);
+					await scanPantryPhoto(stagedScanFile, true);
 				}
 				break;
 			case 'nutrition': {
@@ -3882,7 +3896,7 @@
 			case 'search':
 				searchQuery = continuation.query;
 				error = '';
-				modal = 'search';
+				openModal('search');
 				void Promise.resolve().then(() => {
 					if (modal === 'search' && user) void internetSearch();
 				});
@@ -3925,12 +3939,9 @@
 				break;
 			}
 			case 'scan':
-				if (continuation.returnToPantryModal) {
-					openModal('pantry');
-				} else {
-					stagedScanFile = null;
-					openModal('');
-				}
+				openModal(
+					resolveDismissedScanModal(Boolean(stagedScanFile), continuation.returnToPantryModal)
+				);
 				break;
 			case 'nutrition': {
 				const recipe = kitchen.recipes.find((item) => item.id === continuation.recipeId) ?? null;
@@ -3944,21 +3955,67 @@
 			case 'search':
 				searchQuery = continuation.query;
 				error = '';
-				modal = 'search';
+				openModal('search');
 				break;
 		}
 	}
 	function completePostSetupSurface() {
 		const next = resolvePostSetupAction(pendingAIContinuation, isAIReady());
 		if (next === 'settings') void openSettings(true);
-		else if (next === 'resume') restoreAIContinuation();
+		else if (next === 'resume') void restoreAIContinuation();
 		else openModal('');
 	}
-	async function needAI() {
+	async function redirectAfterHostAIFallback(
+		err: unknown,
+		continuation?: PendingAIContinuation
+	): Promise<never> {
+		const message =
+			err instanceof Error && err.message
+				? err.message
+				: 'Host AI is currently unavailable. Connect a personal model in Settings.';
+		if (!user?.id) {
+			throw err;
+		}
+		const openedForUser = user.id;
+		if (chatGPT.host && !kitchen.preferences.usePersonalAI) {
+			kitchen.preferences.usePersonalAI = true;
+			hostFallbackForcedPersonal = true;
+		}
+		if (continuation) {
+			resumeDialog = '';
+			pendingAIContinuation = continuation;
+		}
+		await openSettings(true);
+		if (
+			user?.id === openedForUser &&
+			modal === 'settings' &&
+			hostFallbackForcedPersonal &&
+			chatGPT.host &&
+			!kitchen.preferences.usePersonalAI &&
+			!hasPersonalAIReady()
+		) {
+			kitchen.preferences.usePersonalAI = true;
+			await loadModelCatalog().catch(() => {});
+		}
+		error = '';
+		if (user?.id === openedForUser && modal === 'settings') {
+			notify(message);
+		}
+		throw new AISetupRedirectError('settings', message);
+	}
+	async function needAI(continuation?: PendingAIContinuation, isActive?: () => boolean) {
 		const trigger = activeFocusedElement();
 		if (!user) {
-			if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
+			const previousModal = modal;
 			openAuthentication(trigger);
+			if (modal === 'auth') {
+				if (continuation) {
+					resumeDialog = '';
+					pendingAIContinuation = continuation;
+				} else if (previousModal === 'pantry' || previousModal === 'import') {
+					resumeDialog = previousModal;
+				}
+			}
 			notify(
 				managedAuth
 					? 'Sign in through your organization to use your AI connection.'
@@ -3969,11 +4026,18 @@
 		if (usingHostAI) return true;
 		if (!kitchen.preferences.usePersonalAI && !hasPersonalAIReady()) {
 			await refreshConnections().catch(() => {});
+			if ((isActive && !isActive()) || !user) return false;
 			if (usingHostAI) return true;
 		}
 		const isPlan = kitchen.preferences.provider === 'chatgpt';
 		if (!hasPersonalAIReady()) {
-			if (modal === 'pantry' || modal === 'import') resumeDialog = modal;
+			if (isActive && !isActive()) return false;
+			if (continuation) {
+				resumeDialog = '';
+				pendingAIContinuation = continuation;
+			} else if (modal === 'pantry' || modal === 'import') {
+				resumeDialog = modal;
+			}
 			void openSettings(true, trigger);
 			notify(
 				isPlan
@@ -3995,25 +4059,36 @@
 		action: string,
 		extra: Record<string, unknown> = {},
 		signal?: AbortSignal,
-		preferencesOverride?: Preferences
+		continuation?: PendingAIContinuation,
+		generateDraftOverrides?: {
+			maxTime: CookingTimeOption;
+			diet: DietValue;
+			allergies: string;
+		}
 	) {
 		const isSearch = action === 'search';
-		const activePreferences = preferencesOverride ?? kitchen.preferences;
-		const useHost = !isSearch && Boolean(chatGPT.host && !activePreferences.usePersonalAI);
-		const generateContext =
-			action === 'generate'
-				? normalizeGenerateContext(
-						{ pantry: kitchen.pantry, preferences: activePreferences, recipes: kitchen.recipes },
-						prompt,
-						priorityPantryIds
-					)
-				: undefined;
-		const buildPayload = (hostMode: boolean) =>
-			buildAIPayload(action, {
-				preferences: {
-					...activePreferences,
-					diet: normalizeDiet(activePreferences.diet)
-				},
+		const useHost = !isSearch && Boolean(chatGPT.host && !kitchen.preferences.usePersonalAI);
+		const buildPayload = (hostMode: boolean) => {
+			const effectivePreferences = generateDraftOverrides
+				? mergeGeneratePreferences(kitchen.preferences, generateDraftOverrides)
+				: {
+						...kitchen.preferences,
+						diet: normalizeDiet(kitchen.preferences.diet)
+					};
+			const generateContext =
+				action === 'generate'
+					? normalizeGenerateContext(
+							{
+								pantry: kitchen.pantry,
+								preferences: effectivePreferences,
+								recipes: kitchen.recipes
+							},
+							prompt,
+							priorityPantryIds
+						)
+					: undefined;
+			return buildAIPayload(action, {
+				preferences: effectivePreferences,
 				apiKey,
 				selectedModel: hostMode ? undefined : connectionModel.selectedModel,
 				hostModel: hostMode && chatGPT.host ? chatGPT.host.model : undefined,
@@ -4028,21 +4103,19 @@
 						}
 					: extra
 			});
+		};
 		try {
 			return await request('/api/ai', buildPayload(useHost), 'POST', signal);
 		} catch (err) {
 			if (signal?.aborted) throw err;
-			const status = (err as { status?: number })?.status;
 			const code = (err as { code?: string })?.code;
-			if (useHost && (status === 400 || code === 'host_ai_unavailable')) {
+			if (useHost && isHostAIFallbackError(err)) {
 				await refreshConnections().catch(() => {});
 				if (signal?.aborted) throw err;
-				if (!chatGPT.host) {
-					if (hasPersonalAIReady()) {
-						return await request('/api/ai', buildPayload(false), 'POST', signal);
-					}
-					void openSettings(true);
+				if (hasPersonalAIReady()) {
+					return await request('/api/ai', buildPayload(false), 'POST', signal);
 				}
+				return await redirectAfterHostAIFallback(err, continuation);
 			} else if (
 				code === 'chatgpt_reauth_required' ||
 				code === 'provider_auth' ||
@@ -4163,35 +4236,37 @@
 		signal?: AbortSignal,
 		recipeDrafts: Recipe[] = []
 	) {
-		if (!(await needAI())) {
-			const continuationRecipeId = selected?.id ?? activeButlerRecipe?.id;
-			const continuationServings = selected ? selectedMealServings : resumeSelectedServings;
-			const continuationBaseServings = selected ? selected.servings : pinnedButlerBaseServings;
-			const continuationFromMeal = selected
-				? selectedMealServings !== undefined
-				: pinnedButlerFromMeal;
-			const continuationTab = selected ? selectedDetailTab : resumeSelectedDetailTab;
-			if (
-				recordAIContinuation({
-					kind: 'butler',
-					prompt: message,
-					...(continuationRecipeId
-						? {
-								recipeId: continuationRecipeId,
-								servings: continuationServings,
-								baseServings: continuationBaseServings,
-								fromMeal: continuationFromMeal,
-								tab: continuationTab
-							}
-						: {})
-				})
-			) {
-				clearPinnedButlerRecipe();
-				selectedMealServings = undefined;
-				selectedDetailTab = 'recipe';
-				selectedId = null;
-				void butlerChat?.close({ restoreRecipe: false });
-				return null;
+		const continuationRecipeId = selected?.id ?? activeButlerRecipe?.id;
+		const continuationServings = selected ? selectedMealServings : resumeSelectedServings;
+		const continuationBaseServings = selected ? selected.servings : pinnedButlerBaseServings;
+		const continuationFromMeal = selected
+			? selectedMealServings !== undefined
+			: pinnedButlerFromMeal;
+		const continuationTab = selected ? selectedDetailTab : resumeSelectedDetailTab;
+		const continuation: PendingAIContinuation = {
+			kind: 'butler',
+			prompt: message,
+			...(continuationRecipeId
+				? {
+						recipeId: continuationRecipeId,
+						servings: continuationServings,
+						baseServings: continuationBaseServings,
+						fromMeal: continuationFromMeal,
+						tab: continuationTab
+					}
+				: {})
+		};
+		const handoffButlerToSetup = () => {
+			clearPinnedButlerRecipe();
+			selectedMealServings = undefined;
+			selectedDetailTab = 'recipe';
+			selectedId = null;
+			void butlerChat?.close({ restoreRecipe: false });
+			return null;
+		};
+		if (!(await needAI(continuation))) {
+			if (modal === 'auth' || modal === 'settings') {
+				return handoffButlerToSetup();
 			}
 			await butlerChat?.close();
 			restorePinnedButlerRecipe();
@@ -4221,21 +4296,30 @@
 			userName: user?.name?.trim().slice(0, 80),
 			page
 		});
-		const result = await ai(
-			'chat',
-			{
-				messages: [
-					...pairButlerHistory(
-						history,
-						(turn) => turn.content.slice(0, 8000),
-						BUTLER_HISTORY_LIMIT
-					),
-					{ role: 'user', content: message }
-				],
-				context
-			},
-			signal
-		);
+		let result: unknown;
+		try {
+			result = await ai(
+				'chat',
+				{
+					messages: [
+						...pairButlerHistory(
+							history,
+							(turn) => turn.content.slice(0, 8000),
+							BUTLER_HISTORY_LIMIT
+						),
+						{ role: 'user', content: message }
+					],
+					context
+				},
+				signal,
+				continuation
+			);
+		} catch (e) {
+			if (isAISetupRedirectError(e)) {
+				return handoffButlerToSetup();
+			}
+			throw e;
+		}
 		if (owner !== `${user?.id}:${user?.householdId}`)
 			throw new Error('The active kitchen changed. Ask Basil again.');
 		return result as ButlerChatResult;
@@ -4400,22 +4484,22 @@
 				}
 			: baselineDraft;
 		const guestFilters = captureGenerateGuestFilters(activeDraft, baselineDraft);
+		const continuation: PendingAIContinuation = {
+			kind: 'generate',
+			prompt: currentPrompt,
+			...(guestFilters ? { guestFilters } : {})
+		};
 		const reservedAttempt = generateWorkflow.reserve();
-		if (!(await needAI())) {
+		const isAttemptReserved = () =>
+			generateWorkflow.isReserved(reservedAttempt) &&
+			(!startedInGenerateModal || modal === 'generate');
+		if (!(await needAI(continuation, isAttemptReserved))) {
 			if (generateWorkflow.isReserved(reservedAttempt)) {
 				generateWorkflow.cancel();
-				recordAIContinuation({
-					kind: 'generate',
-					prompt: currentPrompt,
-					...(guestFilters ? { guestFilters } : {})
-				});
 			}
 			return;
 		}
-		if (
-			!generateWorkflow.isReserved(reservedAttempt) ||
-			(startedInGenerateModal && modal !== 'generate')
-		) {
+		if (!isAttemptReserved()) {
 			generateWorkflow.cancel();
 			return;
 		}
@@ -4424,17 +4508,17 @@
 			generateWorkflow.cancel();
 			return;
 		}
-		const generationPreferences = generateDraftReady
-			? mergeGeneratePreferences(kitchen.preferences, activeDraft)
-			: {
-					...kitchen.preferences,
-					diet: normalizeDiet(kitchen.preferences.diet)
-				};
 		const attempt = generateWorkflow.start(owner, undefined, reservedAttempt);
 		if (!attempt) return;
 		error = '';
 		try {
-			const result = await ai('generate', {}, attempt.signal, generationPreferences);
+			const result = await ai(
+				'generate',
+				{},
+				attempt.signal,
+				continuation,
+				generateDraftReady ? activeDraft : undefined
+			);
 			if (
 				!generateWorkflow.isCurrent(attempt, user) ||
 				(startedInGenerateModal && modal !== 'generate')
@@ -4453,6 +4537,7 @@
 			notify('Recipes generated.');
 		} catch (e) {
 			if (
+				isAISetupRedirectError(e) ||
 				!generateWorkflow.isCurrent(attempt, user) ||
 				(startedInGenerateModal && modal !== 'generate')
 			) {
@@ -4496,14 +4581,13 @@
 		const startedInPantryModal = modal === 'pantry';
 		const owner = statusOwner;
 		stagedScanFile = file;
-		if (!(await needAI())) {
+		const continuation: PendingAIContinuation = {
+			kind: 'scan',
+			returnToPantryModal: startedInPantryModal || fromContinuation
+		};
+		if (!(await needAI(continuation))) {
 			if (owner !== statusOwner) return;
-			if (
-				!recordAIContinuation({
-					kind: 'scan',
-					returnToPantryModal: startedInPantryModal
-				})
-			) {
+			if (modal !== 'auth' && modal !== 'settings') {
 				openModal('pantry');
 			}
 			return;
@@ -4513,16 +4597,17 @@
 			await ensureModelCatalog();
 			if (scanBusy || busy || voiceBusy || owner !== statusOwner) return;
 			if (!usingHostAI && connectionModel.selectedModel?.vision === false) {
+				resumeDialog = '';
+				pendingAIContinuation = continuation;
 				await openSettings(true);
-				recordAIContinuation({
-					kind: 'scan',
-					returnToPantryModal: startedInPantryModal || fromContinuation
-				});
-				notify(
-					'Your selected model accepts text only and cannot scan photos. Choose a model with image input in Settings.',
-					undefined,
-					{ owner }
-				);
+				error = '';
+				if (owner === statusOwner && modal === 'settings') {
+					notify(
+						'Your selected model accepts text only and cannot scan photos. Choose a model with image input in Settings.',
+						undefined,
+						{ owner }
+					);
+				}
 				return;
 			}
 		}
@@ -4534,7 +4619,7 @@
 		announce('Scanning photo for ingredients…');
 		try {
 			const image = await prepareAIPhoto(file, { signal: currentController.signal });
-			const result = await ai('vision', { image }, currentController.signal);
+			const result = await ai('vision', { image }, currentController.signal, continuation);
 			if (
 				generation !== scanGeneration ||
 				currentController.signal.aborted ||
@@ -4608,6 +4693,7 @@
 				}
 			}
 		} catch (e) {
+			if (isAISetupRedirectError(e)) return;
 			if (generation === scanGeneration && owner === statusOwner) {
 				const activeToast = statusStore.state.toast;
 				const hasBlockingUndoToast = Boolean(
@@ -6262,25 +6348,22 @@
 		const targetId = selected.id;
 		const targetServings = selectedMealServings;
 		selectedDetailTab = 'nutrition';
+		const continuation: PendingAIContinuation = {
+			kind: 'nutrition',
+			recipeId: targetId,
+			servings: targetServings
+		};
 		const reservedAttempt = nutritionWorkflow.reserve();
-		if (!(await needAI())) {
+		const isAttemptReserved = () =>
+			nutritionWorkflow.isReserved(reservedAttempt) && selected?.id === targetId && !modal;
+		if (!(await needAI(continuation, isAttemptReserved))) {
 			if (nutritionWorkflow.isReserved(reservedAttempt)) {
 				nutritionWorkflow.cancel();
-				recordAIContinuation({
-					kind: 'nutrition',
-					recipeId: targetId,
-					servings: targetServings
-				});
 			}
 			return;
 		}
 		const target = kitchen.recipes.find((item) => item.id === targetId);
-		if (
-			!nutritionWorkflow.isReserved(reservedAttempt) ||
-			selected?.id !== targetId ||
-			!target ||
-			Boolean(modal)
-		) {
+		if (!isAttemptReserved() || !target) {
 			nutritionWorkflow.cancel();
 			return;
 		}
@@ -6293,7 +6376,7 @@
 		const attempt = nutritionWorkflow.start(owner, targetId, reservedAttempt);
 		if (!attempt) return;
 		try {
-			const result = await ai('nutrition', { recipe: requested }, attempt.signal);
+			const result = await ai('nutrition', { recipe: requested }, attempt.signal, continuation);
 			if (
 				!nutritionWorkflow.isCurrent(attempt, user) ||
 				selected?.id !== targetId ||
@@ -6334,6 +6417,7 @@
 			);
 		} catch (e) {
 			if (
+				isAISetupRedirectError(e) ||
 				!nutritionWorkflow.isCurrent(attempt, user) ||
 				selected?.id !== targetId ||
 				Boolean(modal)
@@ -6346,6 +6430,43 @@
 		}
 	}
 	let recipeImport = $state<RecipeImport>();
+	function finishSettings() {
+		if (modal !== 'settings') return;
+		if (
+			connectionActive ||
+			connectionPoll?.active ||
+			connectionPopup ||
+			chatGPTDevice ||
+			chatGPTAuthorizationUrl
+		) {
+			void cancelChatGPTDevice();
+		}
+		const exit = resolveContinuationDialogExit({
+			modal: 'settings',
+			intent: 'confirm',
+			continuation: pendingAIContinuation,
+			aiReady: Boolean(pendingAIContinuation) && isAIReady()
+		});
+		if (exit.action === 'dismiss' && hostFallbackForcedPersonal && !hasPersonalAIReady()) {
+			kitchen.preferences.usePersonalAI = undefined;
+		}
+		hostFallbackForcedPersonal = false;
+		resetAccountForms(user);
+		formSubmitted = false;
+		error = '';
+		pendingUnsyncedExit = null;
+		joinDiscardConfirmed = false;
+		notify('Preferences saved.');
+		if (exit.action === 'resume') {
+			void restoreAIContinuation();
+		} else if (exit.action === 'dismiss') {
+			dismissAIContinuation();
+		} else {
+			const resolved = resolveClosedDialog('settings', resumeDialog);
+			resumeDialog = resolved.resumeDialog;
+			openModal(resolved.modal);
+		}
+	}
 	function applyClosedModalState(next: ReturnType<typeof closeModalDialog<HouseholdMember>>) {
 		const closingModal = modal;
 		if (closingModal === 'generate') {
@@ -6380,7 +6501,13 @@
 		}
 		if (closingModal === 'generate') resetGenerateDraft();
 		if (closingModal === 'household') clearActiveInvite();
-		if (closingModal === 'settings') resetAccountForms(user);
+		if (closingModal === 'settings') {
+			if (hostFallbackForcedPersonal && !hasPersonalAIReady()) {
+				kitchen.preferences.usePersonalAI = undefined;
+			}
+			hostFallbackForcedPersonal = false;
+			resetAccountForms(user);
+		}
 		if (isVoiceDialog(closingModal) && voiceTarget === closingModal) {
 			clearVoiceSession(false);
 		}
@@ -6399,27 +6526,34 @@
 		clearTimeout(cliRecoverCopyTimer);
 		if (closingModal === 'onboarding') {
 			dismissOnboarding();
-		} else if (pendingAIContinuation && closingModal === 'delete') {
-			completePostSetupSurface();
-		} else if (
-			pendingAIContinuation &&
-			(closingModal === 'settings' || closingModal === 'auth' || closingModal === 'recover')
-		) {
-			if (isAIReady()) restoreAIContinuation();
-			else dismissAIContinuation();
-		} else if (closingModal === 'import' && importFromSearch) {
-			importFromSearch = false;
-			autoStartImport = false;
-			resumeDialog = '';
-			openModal('search');
-		} else if (closingModal) {
-			if (closingModal === 'import') {
+		} else {
+			const exit = resolveContinuationDialogExit({
+				modal: closingModal,
+				intent: 'dismiss',
+				continuation: pendingAIContinuation,
+				aiReady: false
+			});
+			if (exit.action === 'return-to-login') {
+				authMode = 'login';
+				openModal('auth');
+			} else if (exit.action === 'return-to-settings') {
+				openModal('settings');
+			} else if (exit.action === 'dismiss') {
+				dismissAIContinuation();
+			} else if (closingModal === 'import' && importFromSearch) {
 				importFromSearch = false;
 				autoStartImport = false;
+				resumeDialog = '';
+				openModal('search');
+			} else if (closingModal) {
+				if (closingModal === 'import') {
+					importFromSearch = false;
+					autoStartImport = false;
+				}
+				resumeDialog = next.resumeDialog;
+				if (next.onboardingStatus) kitchen.preferences.onboardingStatus = next.onboardingStatus;
+				openModal(next.modal);
 			}
-			resumeDialog = next.resumeDialog;
-			if (next.onboardingStatus) kitchen.preferences.onboardingStatus = next.onboardingStatus;
-			openModal(next.modal);
 		}
 	}
 	function closeDialog() {
@@ -6617,8 +6751,9 @@
 	}
 	function openImportAISettings() {
 		autoStartImport = false;
+		resumeDialog = '';
+		pendingAIContinuation = { kind: 'import' };
 		void openSettings('ai');
-		recordAIContinuation({ kind: 'import' });
 	}
 	async function captureImport(
 		input: { url?: string; prompt: string; image?: string },
@@ -6696,11 +6831,9 @@
 			try {
 				return await request('/api/recipe-import', buildImportPayload(useHost), 'POST', signal);
 			} catch (err) {
-				const status = (err as { status?: number })?.status;
-				const code = (err as { code?: string })?.code;
-				if (useHost && (status === 400 || code === 'host_ai_unavailable')) {
+				if (useHost && isHostAIFallbackError(err)) {
 					await refreshConnections().catch(() => {});
-					if (!chatGPT.host && hasPersonalAIReady()) {
+					if (hasPersonalAIReady()) {
 						return await request('/api/recipe-import', buildImportPayload(false), 'POST', signal);
 					}
 				}
@@ -6721,22 +6854,32 @@
 				return localDraft;
 			}
 		}
-		if (!(await needAI())) {
-			recordAIContinuation({ kind: 'import' });
+		const continuation: PendingAIContinuation = { kind: 'import' };
+		if (!(await needAI(continuation))) {
 			return null;
 		}
 		if (input.image && !usingHostAI) {
 			await ensureModelCatalog();
 			if (!usingHostAI && connectionModel.selectedModel?.vision === false) {
-				resumeDialog = 'import';
-				void openSettings(true);
-				notify(
-					'Your selected model accepts text only and cannot read photos. Choose a model with image input in Settings.'
-				);
+				const openedForUser = user?.id ?? null;
+				resumeDialog = '';
+				pendingAIContinuation = continuation;
+				await openSettings(true);
+				error = '';
+				if (user?.id === openedForUser && modal === 'settings') {
+					notify(
+						'Your selected model accepts text only and cannot read photos. Choose a model with image input in Settings.'
+					);
+				}
 				return null;
 			}
 		}
-		return ai('capture', input, signal);
+		try {
+			return await ai('capture', input, signal, continuation);
+		} catch (e) {
+			if (isAISetupRedirectError(e)) return null;
+			throw e;
+		}
 	}
 	function saveImportedRecipe(recipe: Recipe) {
 		const previousPage = page;
@@ -9791,13 +9934,7 @@
 					>{/if}{#if deferredInstall}<button
 						class="secondary"
 						onclick={() => deferredInstall.prompt()}>Install app</button
-					>{/if}<button
-					class="primary"
-					onclick={() => {
-						closeDialog();
-						notify('Preferences saved.');
-					}}>Done <Check size={17} /></button
-				>
+					>{/if}<button class="primary" onclick={finishSettings}>Done <Check size={17} /></button>
 			</div>
 		{:else if modal === 'household'}
 			{@const showSoloHouseholdHelp =

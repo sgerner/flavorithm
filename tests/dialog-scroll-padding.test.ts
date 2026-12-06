@@ -71,10 +71,11 @@ function pxFromDeclaration(value: string | undefined, pattern: RegExp): number {
 	return Number(match[1]);
 }
 
-test('shared and mobile .flavor-dialog rules reserve scroll-padding-bottom above sticky .draft-footer', () => {
+test('shared and mobile .flavor-dialog rules reserve scroll-padding-bottom above sticky .draft-footer and .modal-toast', () => {
 	const css = readFileSync('src/app.css', 'utf8');
 	const rules = parseCssRules(css);
-	const expectedScrollPadding = 'calc(5.5rem + env(safe-area-inset-bottom))';
+	const expectedScrollPadding =
+		'calc(5.5rem + env(safe-area-inset-bottom) + var(--toast-clearance, 0px))';
 
 	const baseDialog = rules.find(
 		(rule) =>
@@ -99,6 +100,15 @@ test('shared and mobile .flavor-dialog rules reserve scroll-padding-bottom above
 	assert.ok(mobileDialog, 'Expected mobile @media (max-width: 650px) .flavor-dialog rule');
 	assert.equal(mobileDialog.declarations.get('scroll-padding-bottom'), expectedScrollPadding);
 
+	const shortDialog = rules.find(
+		(rule) =>
+			rule.media === '@media (max-height: 500px)' &&
+			rule.selector.split(',').some((part) => part.trim() === '.flavor-dialog') &&
+			rule.declarations.has('overscroll-behavior')
+	);
+	assert.ok(shortDialog, 'Expected short-height @media (max-height: 500px) .flavor-dialog rule');
+	assert.equal(shortDialog.declarations.get('scroll-padding-bottom'), expectedScrollPadding);
+
 	for (const rule of rules) {
 		if (!rule.selector.includes('.flavor-dialog')) continue;
 		if (rule.declarations.has('scroll-padding')) {
@@ -113,6 +123,48 @@ test('shared and mobile .flavor-dialog rules reserve scroll-padding-bottom above
 		}
 	}
 
+	const baseNonFooterDialog = rules.find(
+		(rule) => rule.media === null && rule.selector === '.flavor-dialog:not(:has(.draft-footer))'
+	);
+	const mobileNonFooterDialog = rules.find(
+		(rule) =>
+			rule.media === '@media (max-width: 650px)' &&
+			rule.selector === '.flavor-dialog:not(:has(.draft-footer))'
+	);
+	const shortNonFooterDialog = rules.find(
+		(rule) =>
+			rule.media === '@media (max-height: 500px)' &&
+			rule.selector === '.flavor-dialog:not(:has(.draft-footer))'
+	);
+	assert.ok(baseNonFooterDialog, 'Expected base .flavor-dialog:not(:has(.draft-footer)) rule');
+	assert.ok(mobileNonFooterDialog, 'Expected mobile .flavor-dialog:not(:has(.draft-footer)) rule');
+	assert.ok(
+		shortNonFooterDialog,
+		'Expected short-height .flavor-dialog:not(:has(.draft-footer)) rule'
+	);
+	assert.equal(
+		baseNonFooterDialog.declarations.get('padding-bottom'),
+		'calc(40px + var(--toast-clearance, 0px))'
+	);
+	assert.equal(
+		mobileNonFooterDialog.declarations.get('padding-bottom'),
+		'calc(max(20px, env(safe-area-inset-bottom)) + var(--toast-clearance, 0px))'
+	);
+	assert.equal(
+		shortNonFooterDialog.declarations.get('padding-bottom'),
+		'calc(max(20px, env(safe-area-inset-bottom)) + var(--toast-clearance, 0px))'
+	);
+
+	const recipeDialog = rules.find(
+		(rule) => rule.media === null && rule.selector === '.recipe-dialog'
+	);
+	assert.ok(recipeDialog, 'Expected base .recipe-dialog rule');
+	assert.equal(recipeDialog.declarations.get('padding-bottom'), 'var(--toast-clearance, 0px)');
+	assert.equal(
+		recipeDialog.declarations.get('scroll-padding-bottom'),
+		'var(--toast-clearance, 0px)'
+	);
+
 	const desktopFooter = rules.find(
 		(rule) => rule.media === null && rule.selector === '.draft-footer'
 	);
@@ -126,46 +178,72 @@ test('shared and mobile .flavor-dialog rules reserve scroll-padding-bottom above
 		(rule) =>
 			rule.media === '@media (max-width: 650px)' && rule.selector === '.draft-footer > button'
 	);
+	const shortFooter = rules.find(
+		(rule) => rule.media === '@media (max-height: 500px)' && rule.selector === '.draft-footer'
+	);
+	const shortToast = rules.find(
+		(rule) => rule.media === '@media (max-height: 500px)' && rule.selector === '.toast'
+	);
+	const modalToast = rules.find(
+		(rule) => rule.media === null && rule.selector === '.toast.modal-toast'
+	);
 	const focusVisibleButton = rules.find(
 		(rule) => rule.media === null && rule.selector.includes('button:focus-visible')
 	);
 
 	assert.ok(desktopFooter && desktopFooterButtons, 'Expected desktop .draft-footer rules');
 	assert.ok(mobileFooter && mobileFooterButtons, 'Expected mobile .draft-footer rules');
+	assert.ok(shortFooter && shortToast, 'Expected short-height .draft-footer and .toast rules');
+	assert.ok(modalToast, 'Expected .toast.modal-toast rule');
 	assert.ok(focusVisibleButton, 'Expected button:focus-visible outline rule');
 
+	assert.equal(modalToast.declarations.get('left'), '50%');
 	assert.equal(desktopFooter.declarations.get('position'), 'sticky');
-	assert.match(desktopFooter.declarations.get('padding') ?? '', /env\(safe-area-inset-bottom\)/);
-	assert.match(mobileFooter.declarations.get('padding') ?? '', /env\(safe-area-inset-bottom\)/);
+	assert.equal(desktopFooter.declarations.get('bottom'), '-40px');
+	assert.equal(mobileFooter.declarations.get('bottom'), '-20px');
+	assert.equal(shortFooter.declarations.get('bottom'), '-20px');
+
+	const footerPaddingPattern =
+		/^(\d+)px\s+\d+px\s+calc\(max\((\d+)px,\s*env\(safe-area-inset-bottom\)\)\s*\+\s*var\(--toast-clearance,\s*0px\)\)$/;
 
 	const borderTopPx = pxFromDeclaration(desktopFooter.declarations.get('border-top'), /^(\d+)px\b/);
 	const desktopPaddingMatch = (desktopFooter.declarations.get('padding') ?? '').match(
-		/^(\d+)px\s+\d+px\s+max\((\d+)px,\s*env\(safe-area-inset-bottom\)\)$/
+		footerPaddingPattern
 	);
-	assert.ok(desktopPaddingMatch, 'Expected desktop .draft-footer padding with safe-area fallback');
+	assert.ok(
+		desktopPaddingMatch,
+		'Expected desktop .draft-footer padding with safe-area + --toast-clearance'
+	);
 	const desktopButtonHeight = pxFromDeclaration(
 		desktopFooterButtons.declarations.get('min-height'),
 		/^(\d+)px$/
 	);
+	const desktopFooterBaseBottom = Number(desktopPaddingMatch[2]);
 	const desktopFooterHeight =
-		borderTopPx +
-		Number(desktopPaddingMatch[1]) +
-		desktopButtonHeight +
-		Number(desktopPaddingMatch[2]);
+		borderTopPx + Number(desktopPaddingMatch[1]) + desktopButtonHeight + desktopFooterBaseBottom;
 
 	const mobilePaddingMatch = (mobileFooter.declarations.get('padding') ?? '').match(
-		/^(\d+)px\s+\d+px\s+max\((\d+)px,\s*env\(safe-area-inset-bottom\)\)$/
+		footerPaddingPattern
 	);
-	assert.ok(mobilePaddingMatch, 'Expected mobile .draft-footer padding with safe-area fallback');
+	assert.ok(
+		mobilePaddingMatch,
+		'Expected mobile .draft-footer padding with safe-area + --toast-clearance'
+	);
 	const mobileButtonHeight = pxFromDeclaration(
 		mobileFooterButtons.declarations.get('min-height'),
 		/^(\d+)px$/
 	);
+	const mobileFooterBaseBottom = Number(mobilePaddingMatch[2]);
 	const mobileFooterHeight =
-		borderTopPx +
-		Number(mobilePaddingMatch[1]) +
-		mobileButtonHeight +
-		Number(mobilePaddingMatch[2]);
+		borderTopPx + Number(mobilePaddingMatch[1]) + mobileButtonHeight + mobileFooterBaseBottom;
+
+	const shortPaddingMatch = (shortFooter.declarations.get('padding') ?? '').match(
+		footerPaddingPattern
+	);
+	assert.ok(
+		shortPaddingMatch,
+		'Expected short-height .draft-footer padding with safe-area + --toast-clearance'
+	);
 
 	const outlineWidth = pxFromDeclaration(
 		focusVisibleButton.declarations.get('outline'),
@@ -188,6 +266,76 @@ test('shared and mobile .flavor-dialog rules reserve scroll-padding-bottom above
 	assert.ok(
 		clearancePxAt16 >= mobileFooterHeight + focusRingOutset,
 		`Expected ${clearancePxAt16}px clearance >= mobile footer (${mobileFooterHeight}px) + focus ring (${focusRingOutset}px)`
+	);
+
+	// Verify .draft-footer buttons and focus rings sit >= 12px above .toast.modal-toast on 1280x800 and 390x844
+	const desktopToast = rules.find((rule) => rule.media === null && rule.selector === '.toast');
+	const safeAreaMobileToast = rules.find(
+		(rule) =>
+			rule.media === '@media (max-width: 650px)' &&
+			rule.selector === '.toast' &&
+			rule.declarations.has('max-height')
+	);
+	assert.ok(desktopToast && safeAreaMobileToast);
+
+	const desktopToastBottom = pxFromDeclaration(
+		desktopToast.declarations.get('bottom'),
+		/^(\d+)px$/
+	);
+	const desktopModalToastHeight = 68;
+	const desktopToastClearanceVar = Math.ceil(desktopModalToastHeight + desktopToastBottom + 12);
+	const desktopBackdropBottom = 28;
+	const desktopButtonBottomFromViewport =
+		desktopBackdropBottom + desktopFooterBaseBottom + desktopToastClearanceVar;
+	const desktopToastTopFromViewport = desktopToastBottom + desktopModalToastHeight;
+	assert.ok(
+		desktopButtonBottomFromViewport - desktopToastTopFromViewport >= 12,
+		'Expected desktop .draft-footer buttons at least 12px above .toast.modal-toast'
+	);
+	assert.ok(
+		desktopButtonBottomFromViewport - focusRingOutset > desktopToastTopFromViewport,
+		'Expected desktop .draft-footer :focus-visible ring unobstructed by .toast.modal-toast'
+	);
+
+	const mobileToastBottom = pxFromDeclaration(
+		safeAreaMobileToast.declarations.get('bottom'),
+		/^max\((\d+)px,\s*env\(safe-area-inset-bottom\)\)$/
+	);
+	const mobileModalToastHeight = 68;
+	const mobileToastClearanceVar = Math.ceil(mobileModalToastHeight + mobileToastBottom + 12);
+	const mobileBackdropBottom = 8;
+	const mobileButtonBottomFromViewport =
+		mobileBackdropBottom + mobileFooterBaseBottom + mobileToastClearanceVar;
+	const mobileToastTopFromViewport = mobileToastBottom + mobileModalToastHeight;
+	assert.ok(
+		mobileButtonBottomFromViewport - mobileToastTopFromViewport >= 12,
+		'Expected mobile .draft-footer buttons at least 12px above .toast.modal-toast'
+	);
+	assert.ok(
+		mobileButtonBottomFromViewport - focusRingOutset > mobileToastTopFromViewport,
+		'Expected mobile .draft-footer :focus-visible ring unobstructed by .toast.modal-toast'
+	);
+
+	// Verify short-viewport .toast max-height clamp preserves scrollable form space inside .flavor-dialog
+	assert.equal(shortToast.declarations.get('max-height'), 'min(104px, 25dvh)');
+	assert.equal(shortToast.declarations.get('overflow'), 'auto');
+	const shortToastBottom = pxFromDeclaration(
+		shortToast.declarations.get('bottom'),
+		/^max\((\d+)px,\s*env\(safe-area-inset-bottom\)\)$/
+	);
+	const shortViewportHeight = 390;
+	const clampedShortToastHeight = Math.min(104, shortViewportHeight * 0.25);
+	const shortClearanceVar = Math.ceil(clampedShortToastHeight + shortToastBottom + 12);
+	const shortDialogMaxHeight = shortViewportHeight - 16;
+	const shortFooterTotalHeight =
+		borderTopPx +
+		Number(shortPaddingMatch[1]) +
+		mobileButtonHeight +
+		Number(shortPaddingMatch[2]) +
+		shortClearanceVar;
+	assert.ok(
+		shortDialogMaxHeight - shortFooterTotalHeight >= 150,
+		`Expected >= 150px scrollable dialog space on 390px-short viewport, got ${shortDialogMaxHeight - shortFooterTotalHeight}px`
 	);
 });
 
