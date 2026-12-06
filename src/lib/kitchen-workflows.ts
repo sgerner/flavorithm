@@ -22,7 +22,7 @@ import {
 	unitInfo,
 	type UnitInfo
 } from './domain.ts';
-import { MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
+import { isValidServings, MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
 import { hasZeroNutrition } from './recipe-collection.ts';
 import { applyRecipeRating } from './recipe-detail.ts';
 import { seedPantry, seedRecipes } from './data.ts';
@@ -1174,27 +1174,15 @@ export function formatShoppingExportText(
 }
 
 const MAX_SHOPPING_ITEMS = 1_000;
+const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function parseCalendarKey(value: string): { year: number; month: number; day: number } | undefined {
-	const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
-	if (!match) return undefined;
-	const year = Number(match[1]);
-	const month = Number(match[2]) - 1;
-	const day = Number(match[3]);
-	const parsed = new Date(0);
-	parsed.setUTCFullYear(year, month, day);
-	parsed.setUTCHours(0, 0, 0, 0);
-	if (
-		parsed.getUTCFullYear() !== year ||
-		parsed.getUTCMonth() !== month ||
-		parsed.getUTCDate() !== day
-	)
-		return undefined;
-	return { year, month, day };
+	if (!DATE_KEY_RE.test(value)) return undefined;
+	return parseCalendarDate(value);
 }
 
 function formatCalendarKey(date: { year: number; month: number; day: number }): string {
-	return `${date.year}-${String(date.month + 1).padStart(2, '0')}-${String(date.day).padStart(2, '0')}`;
+	return `${String(date.year).padStart(4, '0')}-${String(date.month + 1).padStart(2, '0')}-${String(date.day).padStart(2, '0')}`;
 }
 
 function addDaysToParts(parts: { year: number; month: number; day: number }, days: number): string {
@@ -1222,12 +1210,12 @@ export function addDaysToCalendarKey(value: string, days: number): string {
 	return addDaysToParts(parsed, Math.trunc(days));
 }
 
-/** Return the Monday YYYY-MM-DD calendar key for a local date string or Date instance. */
+/** Return the Monday YYYY-MM-DD calendar key for a strict YYYY-MM-DD string or Date, or '' if invalid. */
 export function weekStartForDate(value: string | Date | undefined): string {
 	if (!value) return '';
 	if (typeof value === 'string') {
 		const parsed = parseCalendarKey(value);
-		if (!parsed) return value;
+		if (!parsed) return '';
 		return mondayKeyForParts(parsed);
 	}
 	const parts = calendarDate(value);
@@ -1805,6 +1793,19 @@ function isMergeablePantryLot(item: Pick<Ingredient, 'sample' | 'expires'>): boo
 	return !item.sample && !item.expires?.trim();
 }
 
+/** Find an existing user-owned, non-expiring pantry row matching an ingredient's normalized name and unit dimension. */
+export function findPantryMergeDestination(
+	pantry: readonly Ingredient[],
+	name: string,
+	unit: string
+): Ingredient | undefined {
+	if (!name.trim() || !unit.trim()) return undefined;
+	const key = bucketKey(name, unit);
+	return pantry.find(
+		(item) => isMergeablePantryLot(item) && bucketKey(item.name, item.unit) === key
+	);
+}
+
 /**
  * Resolve a transferred shopping item's pantry category:
  * 1. Explicit non-empty item.category on the ShoppingItem
@@ -1905,13 +1906,19 @@ export function gatePantryIntake<T extends Pick<ShoppingItem, 'name' | 'quantity
 /** Move checked purchases into pantry stock, merging aliases and compatible units safely. */
 export function transferPurchasedItemsToPantry(
 	pantry: Ingredient[],
-	purchases: ShoppingItem[],
+	purchases: Array<ShoppingItem & { category?: string }>,
 	createId: () => string = () => globalThis.crypto.randomUUID()
 ): Ingredient[] {
 	let result = pantry.map((item) => ({ ...item }));
 	const buckets = new Map<
 		string,
-		{ name: string; unit: ReturnType<typeof unitInfo>; quantityBase: number; category?: string }
+		{
+			rawUnit: string;
+			name: string;
+			unit: ReturnType<typeof unitInfo>;
+			quantityBase: number;
+			category?: string;
+		}
 	>();
 	for (const item of purchases) {
 		const tagged = extractIngredientCategoryTag(item.name);
@@ -1927,6 +1934,7 @@ export function transferPurchasedItemsToPantry(
 		const unit = unitInfo(item.unit);
 		const key = bucketKey(cleanName, item.unit);
 		const bucket = buckets.get(key) ?? {
+			rawUnit: item.unit,
 			name: cleanName,
 			unit,
 			quantityBase: 0
@@ -1951,9 +1959,7 @@ export function transferPurchasedItemsToPantry(
 		);
 		if (quantity < MIN_SHOPPING_QUANTITY) continue;
 
-		const destination = result.find(
-			(item) => isMergeablePantryLot(item) && bucketKey(item.name, item.unit) === key
-		);
+		const destination = findPantryMergeDestination(result, bucket.name, bucket.rawUnit);
 		let inheritedCategory = specificCategory(bucket.category);
 		if (!inheritedCategory) {
 			for (const item of result) {
@@ -2410,13 +2416,26 @@ export function refreshRecipeShopping(
 }
 
 function cloneRecipe(recipe: Recipe): Recipe {
+	const { stepSections, importNotes, ...rest } = recipe;
+	const normalizedStepSections = stepSections
+		? stepSections.slice(0, recipe.steps.length).map((entry) => entry.trim().slice(0, 100))
+		: undefined;
 	return {
-		...recipe,
+		...rest,
 		tags: [...recipe.tags],
-		ingredients: recipe.ingredients.map((item) => ({ ...item })),
+		ingredients: recipe.ingredients.map(({ note, section, ...item }) => {
+			const trimmedNote = note?.trim();
+			const trimmedSection = section?.trim();
+			return {
+				...item,
+				...(trimmedNote ? { note: trimmedNote } : {}),
+				...(trimmedSection ? { section: trimmedSection } : {})
+			};
+		}),
 		steps: [...recipe.steps],
+		...(normalizedStepSections?.some(Boolean) ? { stepSections: normalizedStepSections } : {}),
 		nutrition: { ...recipe.nutrition },
-		...(recipe.importNotes ? { importNotes: [...recipe.importNotes] } : {})
+		...(importNotes ? { importNotes: [...importNotes] } : {})
 	};
 }
 
@@ -2461,6 +2480,8 @@ function withPreferencesRatings(
 
 function stripUndefinedRecipeOptionals(recipe: Recipe): Recipe {
 	for (const key of [
+		'prepTime',
+		'cookTime',
 		'source',
 		'sourceName',
 		'provenance',
@@ -2474,6 +2495,40 @@ function stripUndefinedRecipeOptionals(recipe: Recipe): Recipe {
 		if (recipe[key] === undefined) delete recipe[key];
 	}
 	return recipe;
+}
+
+/**
+ * Sync personal recipe rating preferences and refresh any scheduled weekly or existing
+ * single-recipe shopping scopes affected by saving `updated` into `recipes`.
+ */
+export function reconcileSavedRecipe(
+	state: AppState,
+	recipes: Recipe[],
+	updated: Recipe,
+	now: Date = new Date()
+): AppState {
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	let preferences = state.preferences;
+	if (updated.rating !== undefined) {
+		const nextRatings = applyRecipeRating(
+			updated,
+			state.preferences.ratings,
+			updated.rating > 0 ? updated.rating : undefined
+		);
+		preferences = withPreferencesRatings(state.preferences, nextRatings);
+	}
+
+	let next: AppState = { ...state, recipes, preferences };
+	const plannedMealDates = next.meals
+		.filter((meal) => !meal.completedAt && meal.recipeId === updated.id)
+		.map((meal) => meal.date);
+	next = refreshMealPlanScopes(
+		next,
+		affectedMealPlanScopes(next.shopping, plannedMealDates),
+		safeNow
+	);
+	next = refreshRecipeShopping(next, updated.id, safeNow);
+	return next;
 }
 
 /**
@@ -2500,6 +2555,7 @@ export function upsertRecipe(
 			updated.hidden = previous.hidden;
 		}
 	}
+	if (!updated.source) delete updated.source;
 	if (previous?.provenance === 'manual') updated.provenance = 'manual';
 	else if (updated.provenance === undefined && previous?.provenance) {
 		updated.provenance = previous.provenance;
@@ -2556,18 +2612,7 @@ export function upsertRecipe(
 	const recipes = previous
 		? state.recipes.map((item) => (item.id === updated.id ? updated : item))
 		: [updated, ...state.recipes];
-
-	let next: AppState = { ...state, recipes, preferences };
-	const plannedMealDates = next.meals
-		.filter((meal) => !meal.completedAt && meal.recipeId === updated.id)
-		.map((meal) => meal.date);
-	next = refreshMealPlanScopes(
-		next,
-		affectedMealPlanScopes(next.shopping, plannedMealDates),
-		safeNow
-	);
-	next = refreshRecipeShopping(next, updated.id, safeNow);
-	return next;
+	return reconcileSavedRecipe({ ...state, preferences }, recipes, updated, safeNow);
 }
 
 /** Save an edited recipe (whether previously saved or unsaved) into the recipe collection. */
@@ -2672,6 +2717,56 @@ export function restoreDeletedMeal(state: AppState, meal: Meal, now: Date = new 
 	return upsertMeal(state, meal, now, { preserveSample: true });
 }
 
+const SCHEDULED_MEAL_SLOTS = new Set(['Breakfast', 'Lunch', 'Dinner']);
+
+/** Return true when a meal record is a completed scheduled slot eligible for `reopenMeal`. */
+export function canReopenMeal(meal: Pick<Meal, 'completedAt' | 'slot' | 'date'>): boolean {
+	return (
+		Boolean(meal.completedAt) &&
+		SCHEDULED_MEAL_SLOTS.has(meal.slot) &&
+		isExactCalendarKey(meal.date.trim())
+	);
+}
+
+/**
+ * Reopen a completed scheduled meal back onto the meal plan by clearing completion metadata,
+ * keeping pantry stock unchanged, and refreshing covering meal-plan shopping scopes.
+ */
+export function reopenMeal(state: AppState, mealId: string, now: Date = new Date()): AppState {
+	const target = state.meals.find((meal) => meal.id === mealId);
+	if (!target || !canReopenMeal(target)) {
+		return state;
+	}
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const {
+		completedAt: _completedAt,
+		leftoverServings: _leftoverServings,
+		pantryDeductions: _pantryDeductions,
+		...reopenedMeal
+	} = promoteSampleMeal(target);
+	const meals = state.meals.map((meal) => (meal.id === mealId ? reopenedMeal : meal));
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, [target.date]);
+	return refreshMealPlanScopes({ ...state, meals }, scopesToRefresh, safeNow);
+}
+
+/**
+ * Restore a previously completed scheduled meal when undoing `reopenMeal`, preserving its
+ * completion metadata without re-deducting pantry stock and reconciling covering shopping scopes.
+ */
+export function restoreReopenedMeal(state: AppState, meal: Meal, now: Date = new Date()): AppState {
+	if (
+		!meal.completedAt ||
+		!state.recipes.some((recipe) => recipe.id === meal.recipeId) ||
+		!state.meals.some((entry) => entry.id === meal.id)
+	) {
+		return state;
+	}
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const meals = state.meals.map((entry) => (entry.id === meal.id ? meal : entry));
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, [meal.date]);
+	return refreshMealPlanScopes({ ...state, meals }, scopesToRefresh, safeNow);
+}
+
 /**
  * Mark a planned meal complete and refresh affected meal-plan shopping scopes. When
  * `options.deductPantry` is opted in (`true`), consumes non-expired pantry stock first
@@ -2739,6 +2834,134 @@ export function completeMeal(
 	});
 
 	return refreshMealPlanScopes({ ...state, meals, pantry, shopping }, scopesToRefresh, safeNow);
+}
+
+export function schedulePlannedMeal(
+	state: AppState,
+	input: {
+		id?: string;
+		recipeId: string | null | undefined;
+		date: string;
+		slot: string;
+		servings: number;
+	},
+	now: Date = new Date()
+):
+	| { status: 'scheduled'; state: AppState; meal: Meal }
+	| { status: 'missing-recipe'; state: AppState }
+	| { status: 'invalid-date'; state: AppState }
+	| { status: 'invalid-slot'; state: AppState }
+	| { status: 'invalid-servings'; state: AppState } {
+	const recipe = input.recipeId
+		? state.recipes.find((item) => item.id === input.recipeId)
+		: undefined;
+	if (!recipe) return { status: 'missing-recipe', state };
+	const date = typeof input.date === 'string' ? input.date : '';
+	const weekStart = weekStartForDate(date);
+	if (!weekStart) {
+		return { status: 'invalid-date', state };
+	}
+	if (!['Breakfast', 'Lunch', 'Dinner'].includes(input.slot)) {
+		return { status: 'invalid-slot', state };
+	}
+	if (!isValidServings(input.servings)) {
+		return { status: 'invalid-servings', state };
+	}
+	const meal: Meal = {
+		id: input.id ?? globalThis.crypto.randomUUID(),
+		date,
+		slot: input.slot,
+		recipeId: recipe.id,
+		servings: input.servings
+	};
+	return { status: 'scheduled', state: upsertMeal(state, meal, now), meal };
+}
+
+export function savePlannedMealChanges(
+	state: AppState,
+	input: {
+		mealId: string;
+		recipeId?: string;
+		date: string;
+		slot: string;
+		servings: number;
+	},
+	now: Date = new Date()
+):
+	| { status: 'updated'; state: AppState }
+	| { status: 'missing'; state: AppState }
+	| { status: 'completed'; state: AppState }
+	| { status: 'missing-recipe'; state: AppState }
+	| { status: 'invalid-date'; state: AppState }
+	| { status: 'invalid-slot'; state: AppState }
+	| { status: 'invalid-servings'; state: AppState } {
+	const meal = state.meals.find((item) => item.id === input.mealId);
+	if (!meal) return { status: 'missing', state };
+	if (meal.completedAt) return { status: 'completed', state };
+	const nextRecipeId =
+		input.recipeId !== undefined ? input.recipeId || meal.recipeId : meal.recipeId;
+	if (input.recipeId !== undefined && !state.recipes.some((recipe) => recipe.id === nextRecipeId)) {
+		return { status: 'missing-recipe', state };
+	}
+	const date = typeof input.date === 'string' ? input.date : '';
+	const nextWeek = weekStartForDate(date);
+	if (!nextWeek) {
+		return { status: 'invalid-date', state };
+	}
+	if (!['Breakfast', 'Lunch', 'Dinner'].includes(input.slot)) {
+		return { status: 'invalid-slot', state };
+	}
+	if (!isValidServings(input.servings)) {
+		return { status: 'invalid-servings', state };
+	}
+	const nextState = upsertMeal(
+		state,
+		{
+			...meal,
+			recipeId: nextRecipeId,
+			date,
+			slot: input.slot,
+			servings: Math.round(input.servings)
+		},
+		now
+	);
+	return { status: 'updated', state: nextState };
+}
+
+export function cookPlannedMeal(
+	state: AppState,
+	input: {
+		mealId: string;
+		deductPantry: boolean;
+		leftoverServings: number;
+	},
+	now: Date = new Date()
+):
+	| { status: 'cooked'; state: AppState; meal: Meal; recipe: Recipe | undefined }
+	| { status: 'missing'; state: AppState }
+	| { status: 'completed'; state: AppState }
+	| { status: 'invalid-leftovers'; state: AppState; meal: Meal } {
+	const meal = state.meals.find((item) => item.id === input.mealId);
+	if (!meal) return { status: 'missing', state };
+	if (meal.completedAt) return { status: 'completed', state };
+	if (
+		!Number.isInteger(input.leftoverServings) ||
+		input.leftoverServings < 0 ||
+		input.leftoverServings > meal.servings
+	) {
+		return { status: 'invalid-leftovers', state, meal };
+	}
+	const completed = completeMeal(
+		state,
+		meal.id,
+		{
+			deductPantry: input.deductPantry,
+			leftoverServings: Math.round(input.leftoverServings)
+		},
+		now
+	);
+	const recipe = completed.recipes.find((item) => item.id === meal.recipeId);
+	return { status: 'cooked', state: completed, meal, recipe };
 }
 
 /** Record an unscheduled cooked recipe and optionally deduct its ingredient quantities from pantry. */
