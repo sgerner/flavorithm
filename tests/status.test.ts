@@ -1088,6 +1088,17 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		requestAnimationFrame: win.requestAnimationFrame,
 		cancelAnimationFrame: win.cancelAnimationFrame
 	});
+	if (typeof svelteInternalClient.init_operations === 'function') {
+		svelteInternalClient.init_operations();
+	} else {
+		try {
+			nodeRequire('svelte/internal/init-operations');
+		} catch (error) {
+			if ((error as { code?: string } | null)?.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
+				throw error;
+			}
+		}
+	}
 	statusMod.resetStatus();
 	statusMod.setStatusDomEnv({
 		document: doc as unknown as Document,

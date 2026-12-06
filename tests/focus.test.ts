@@ -1139,6 +1139,17 @@ function installGlobalDOM() {
 }
 
 installGlobalDOM();
+if (typeof svelteInternalClient.init_operations === 'function') {
+	svelteInternalClient.init_operations();
+} else {
+	try {
+		nodeRequire('svelte/internal/init-operations');
+	} catch (error) {
+		if ((error as { code?: string } | null)?.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
+			throw error;
+		}
+	}
+}
 
 function compileClientSource(
 	filename: string,
