@@ -337,8 +337,12 @@ function injectPlannerHook(svelteSource: string): string {
 		get connectionActive() { return connectionActive; },
 		get chatGPTAuthorizationUrl() { return chatGPTAuthorizationUrl; },
 		generate,
+		saveGeneratedBatch,
 		cancelGenerate,
+		applyStagedNutrition,
 		cancelNutrition,
+		get generatedBatch() { return generatedBatch; },
+		get pendingNutrition() { return pendingNutrition; },
 		internetSearch,
 		cancelSearch,
 		confirmDeleteRecipe,
@@ -646,8 +650,12 @@ type PlannerHarnessApi = {
 	readonly connectionActive: boolean;
 	readonly chatGPTAuthorizationUrl: string;
 	generate: (event?: SubmitEvent) => Promise<void>;
+	saveGeneratedBatch: () => void;
 	cancelGenerate: () => void;
+	applyStagedNutrition: () => void;
 	cancelNutrition: () => void;
+	readonly generatedBatch: importSessionMod.GeneratedRecipeBatch;
+	readonly pendingNutrition: { recipeId: string; nutrition: Recipe['nutrition'] } | null;
 	internetSearch: (event?: SubmitEvent) => Promise<void>;
 	cancelSearch: () => void;
 	openImport: (text?: string) => void;
@@ -4655,16 +4663,14 @@ test('+page.svelte duplicates saved and unsaved recipes non-destructively, enfor
 		resolveNutritionFetch(
 			new Response(
 				JSON.stringify({
-					nutrition: {
-						calories: 999,
-						fat: 40,
-						saturatedFat: 10,
-						sodium: 800,
-						carbs: 20,
-						fiber: 2,
-						sugar: 3,
-						protein: 88
-					}
+					calories: 999,
+					fat: 40,
+					saturatedFat: 10,
+					sodium: 800,
+					carbs: 20,
+					fiber: 2,
+					sugar: 3,
+					protein: 88
 				}),
 				{ status: 200, headers: { 'content-type': 'application/json' } }
 			)
@@ -5115,7 +5121,7 @@ test('refreshNutrition() aborts on RecipeDetail close, recipe switch, or delete 
 		assert.equal(api.nutritionBusy, false);
 		assert.doesNotMatch(api.toast, /cannot set properties|typeerror/i);
 
-		// 4. Completing while target recipe remains open updates only that recipe and clears nutritionStale.
+		// 4. Completing while target recipe remains open stages pendingNutrition for that recipe and applies cleanly on confirmation.
 		const freshA = makeRecipe('focaccia-2', 'Olive Focaccia');
 		freshA.nutritionStale = true;
 		api.kitchen.recipes = [freshA, recipeB];
@@ -5125,24 +5131,27 @@ test('refreshNutrition() aborts on RecipeDetail close, recipe switch, or delete 
 		await new Promise((resolve) => setImmediate(resolve));
 		currentPending!.resolveResponse(
 			Response.json({
-				nutrition: {
-					calories: 455,
-					fat: 16,
-					saturatedFat: 2,
-					sodium: 390,
-					carbs: 62,
-					fiber: 4,
-					sugar: 3,
-					protein: 11
-				}
+				calories: 455,
+				fat: 16,
+				saturatedFat: 2,
+				sodium: 390,
+				carbs: 62,
+				fiber: 4,
+				sugar: 3,
+				protein: 11
 			})
 		);
 		await successRun;
 		assert.equal(api.nutritionBusy, false);
+		assert.equal(api.pendingNutrition?.recipeId, 'focaccia-2');
+		assert.equal(api.pendingNutrition?.nutrition.calories, 455);
+		assert.equal(api.selected?.nutritionStale, true);
+		api.applyStagedNutrition();
+		assert.equal(api.pendingNutrition, null);
 		assert.equal(api.selected?.nutrition.calories, 455);
 		assert.equal(api.selected?.nutritionStale, false);
 		assert.equal(api.kitchen.recipes[1]?.nutrition.calories, 240);
-		assert.equal(api.toast, 'Nutrition estimate refreshed, per serving.');
+		assert.equal(api.toast, 'Nutrition estimate updated, per serving.');
 	} finally {
 		harness.dispose();
 	}
@@ -5491,6 +5500,13 @@ test('ai() preserves Host AI fallback when active but short-circuits fallback an
 		releaseRefreshConnections();
 		await fallbackRun;
 		assert.equal(aiCalls, 2, 'expected fallback retry with personal AI when not cancelled');
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.generatedBatch.reviewing, true);
+		assert.equal(
+			api.generatedBatch.candidates.some((recipe) => recipe.id === 'fallback-skillet'),
+			true
+		);
+		api.saveGeneratedBatch();
 		assert.equal(
 			api.kitchen.recipes.some((recipe) => recipe.id === 'fallback-skillet'),
 			true
