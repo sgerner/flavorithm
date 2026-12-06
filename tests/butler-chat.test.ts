@@ -362,24 +362,71 @@ test('pairButlerHistory keeps only completed user and assistant pairs and preser
 });
 
 test('assistant messages record droppedCommands warnings while keeping valid action cards', async () => {
+	const { runAIRequest } = await import('../src/lib/server/ai.ts');
+	const kitchen = createInitialState();
+	const savedRecipe = kitchen.recipes[0]!;
 	const harness = createHarness({
-		request: async () => ({
-			reply: 'I added the carrots; one malformed card was skipped.',
-			commands: [
+		request: async (prompt) =>
+			(await runAIRequest(
 				{
-					type: 'pantry.upsert',
-					item: { id: 'carrot-1', name: 'Carrot', quantity: 5, unit: 'each', category: 'Produce' }
-				}
-			],
-			droppedCommands: 2
-		})
+					action: 'chat',
+					provider: 'openai',
+					model: 'test-model',
+					apiKey: 'test-key',
+					messages: [{ role: 'user', content: prompt }],
+					context: JSON.stringify({ ...kitchen, today: '2026-10-23' })
+				},
+				async () =>
+					new Response(
+						JSON.stringify({
+							choices: [
+								{
+									message: {
+										content: JSON.stringify({
+											reply:
+												'Scheduled your saved dish; incomplete pantry and soup items were omitted.',
+											commands: [
+												{
+													type: 'recipe.upsert',
+													recipe: { id: 'broken-new-soup', title: 'Broken Soup', servings: 0 }
+												},
+												{
+													type: 'meal.upsert',
+													meal: {
+														id: 'bad-dinner',
+														date: '2026-10-24',
+														slot: 'Dinner',
+														recipeId: 'broken-new-soup',
+														servings: 2
+													}
+												},
+												{
+													type: 'meal.upsert',
+													meal: {
+														id: 'good-dinner',
+														date: '2026-10-25',
+														slot: 'Dinner',
+														recipeId: savedRecipe.id,
+														servings: 2
+													}
+												}
+											]
+										})
+									}
+								}
+							]
+						}),
+						{ headers: { 'Content-Type': 'application/json' } }
+					)
+			)) as ButlerChatResult
 	});
 
-	harness.draft = 'Add carrots and build a stew';
+	harness.draft = 'Plan two dinners for this weekend';
 	await harness.chat.send();
 
 	assert.equal(harness.messages.length, 2);
 	assert.equal(harness.messages[1].actions?.length, 1);
+	assert.equal(harness.messages[1].actions?.[0]?.title, savedRecipe.title);
 	assert.equal(harness.messages[1].warning, '2 invalid actions were omitted from this reply.');
 });
 

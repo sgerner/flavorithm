@@ -266,6 +266,7 @@ export function shouldScheduleAutoSync(options: {
 	sessionExpired: boolean;
 	pendingSync: boolean;
 	syncing: boolean;
+	sendingSync?: boolean;
 	syncErrors: string;
 	online: boolean;
 }): boolean {
@@ -274,6 +275,7 @@ export function shouldScheduleAutoSync(options: {
 		!options.sessionExpired &&
 		options.pendingSync &&
 		!options.syncing &&
+		!options.sendingSync &&
 		!options.syncErrors &&
 		options.online
 	);

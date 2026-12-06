@@ -189,7 +189,8 @@ function injectPageHook(svelteSource: string): string {
 		removeShoppingItem,
 		exportKitchen,
 		exportPendingChanges,
-		exportList
+		exportList,
+		flushPersistence: () => { kitchenPersistence?.flush(); }
 	});
 `;
 	return svelteSource.slice(0, instanceEnd) + hook + svelteSource.slice(instanceEnd);
@@ -266,6 +267,7 @@ type SessionPageApi = {
 	exportKitchen: () => Promise<void>;
 	exportPendingChanges: () => Promise<void>;
 	exportList: () => void;
+	flushPersistence: () => void;
 };
 
 const noopComponent = () => {};
@@ -613,6 +615,8 @@ function createPageInstance(
 		Intl,
 		Map,
 		Set,
+		WeakMap,
+		WeakSet,
 		Number,
 		String,
 		Boolean,
@@ -644,7 +648,7 @@ function createPageInstance(
 		setTimeout: (_fn: () => void, ms?: number) => {
 			const id = nextTimerId++;
 			activeTimers.add(id);
-			if (ms === 500) {
+			if (ms === syncMod.DEFAULT_SYNC_COALESCE_MS || ms === 500) {
 				autoSyncCount += 1;
 				activeAutoSyncTimers.add(id);
 			}
@@ -823,6 +827,8 @@ function createPageInstance(
 			const next = structuredClone(JSON.parse(JSON.stringify(api.kitchen)) as AppState);
 			mutator(next);
 			api.kitchen = next;
+			svelteClient.flush();
+			api.flushPersistence();
 			svelteClient.flush();
 		},
 		async authenticate(args: {
@@ -2190,4 +2196,65 @@ test('real +page.svelte account profile and password controls keep sync active o
 	} finally {
 		app.dispose();
 	}
+});
+
+test('createKitchenPersistence skips household staging and guest writes while isSessionExpired is true and resumes once unlocked', async () => {
+	const storage = createStorage([['flavorithm-guest-kitchen', '{"preserved":true}']]);
+	const staged: AppState[] = [];
+	let currentUser: User | null = {
+		id: 'u-expired',
+		name: 'Expired Chef',
+		email: 'expired@example.test',
+		householdId: 'h-expired'
+	};
+	let expired = true;
+	let cancelScheduledCalls = 0;
+	let currentState = createNewUserState();
+	currentState.pantry = [
+		{ id: 'p-1', name: 'fennel', quantity: 2, unit: 'bulbs', category: 'Produce' }
+	];
+
+	const persistence = syncMod.createKitchenPersistence({
+		storage,
+		getState: () => currentState,
+		getUser: () => currentUser,
+		isSessionExpired: () => expired,
+		sync: {
+			stage: (next) => {
+				staged.push(structuredClone(next));
+			}
+		},
+		onCancelScheduled: () => {
+			cancelScheduledCalls += 1;
+		}
+	});
+
+	persistence.schedule();
+	await Promise.resolve();
+	assert.equal(staged.length, 0);
+	assert.equal(cancelScheduledCalls, 1);
+
+	assert.equal(persistence.persist(), false);
+	assert.equal(persistence.flush({ allowBeforeGuestReady: true }), false);
+	assert.equal(staged.length, 0);
+	assert.equal(storage.getItem('flavorithm-guest-kitchen'), '{"preserved":true}');
+
+	currentUser = null;
+	persistence.schedule();
+	await Promise.resolve();
+	assert.equal(persistence.persist(), false);
+	assert.equal(persistence.flush({ allowBeforeGuestReady: true }), false);
+	assert.equal(storage.getItem('flavorithm-guest-kitchen'), '{"preserved":true}');
+
+	expired = false;
+	currentUser = {
+		id: 'u-expired',
+		name: 'Expired Chef',
+		email: 'expired@example.test',
+		householdId: 'h-expired'
+	};
+	persistence.schedule();
+	await Promise.resolve();
+	assert.equal(staged.length, 1);
+	assert.equal(staged[0]?.pantry[0]?.id, 'p-1');
 });
