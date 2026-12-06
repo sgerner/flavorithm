@@ -623,6 +623,7 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 				'#lib/recipe-draft.ts': recipeDraftMod,
 				'#lib/recipe-scraper.ts': scraperMod,
 				'#lib/butler.ts': butlerMod,
+				'#lib/butler-actions.ts': butlerActionsMod,
 				'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 				'#lib/voice-config.ts': voiceConfigMod,
 				'#lib/ai-connections.ts': aiConnectionsMod,

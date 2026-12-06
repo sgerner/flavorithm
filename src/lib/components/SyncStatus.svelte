@@ -54,6 +54,9 @@
 		);
 		const names: Record<string, string> = {
 			maxTime: 'Cooking time',
+			time: 'Total time',
+			prepTime: 'Prep time',
+			cookTime: 'Cook time',
 			complexity: 'Difficulty',
 			cuisines: 'Cuisines',
 			diet: 'Diet',

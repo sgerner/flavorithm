@@ -12,7 +12,9 @@ import {
 	fetchCaptureRecipePage,
 	getPublicModelCatalog,
 	getSupportedModels,
+	importRecipeFromUrl,
 	normalizeAnthropicJsonSchema,
+	normalizeDraftDurations,
 	normalizeRecipeSearchQuery,
 	parseAIRequest,
 	parseDataImage,
@@ -4444,6 +4446,571 @@ test('parseModelJson strips reasoning blocks, unwraps inner fences, extracts bal
 	assert.deepEqual(groqResult, nutrition);
 });
 
+test('AI schemas support nullable prepTime and cookTime in Anthropic json_schema mode and retain PT0M in JSON-LD prompts', async () => {
+	// 1. Anthropic json_schema mode lists prepTime and cookTime as nullable integers in required.
+	let anthropicSchema: any;
+	const genResult = (await runAIRequest(
+		{
+			action: 'generate',
+			provider: 'anthropic',
+			model: 'claude-3-5-haiku-latest',
+			apiKey: 'ant-key',
+			pantry: [],
+			preferences: {
+				diet: 'None',
+				allergies: '',
+				maxTime: 30,
+				complexity: 'Easy',
+				cuisines: ['Mediterranean'],
+				theme: 'sage',
+				dark: false,
+				provider: 'anthropic',
+				model: 'claude-3-5-haiku-latest'
+			},
+			recipes: [{ id: 'r1', ...generatedRecipe, prepTime: 10, cookTime: 15, rating: 5 }]
+		},
+		async (url, init) => {
+			if (String(url).includes('models.dev')) {
+				return jsonResponse({
+					anthropic: {
+						name: 'Anthropic',
+						models: {
+							'claude-3-5-haiku-latest': {
+								name: 'Claude 3.5 Haiku',
+								modalities: { input: ['text'] }
+							}
+						}
+					}
+				});
+			}
+			const payload = JSON.parse(String(init?.body));
+			anthropicSchema = payload.output_config.format.schema;
+			assert.match(payload.messages[0].content, /"prepTime":10/);
+			assert.match(payload.messages[0].content, /"cookTime":15/);
+			return jsonResponse({
+				content: [
+					{
+						type: 'text',
+						text: JSON.stringify({
+							recipes: [
+								{
+									...generatedRecipe,
+									prepTime: 15,
+									cookTime: 10,
+									time: 20 // clamped up to 25 (prep + cook)
+								},
+								{
+									...generatedRecipe,
+									title: 'Legacy Null Times',
+									prepTime: null,
+									cookTime: null,
+									time: 30
+								}
+							]
+						})
+					}
+				]
+			});
+		}
+	)) as any;
+
+	const itemSchema = anthropicSchema.properties.recipes.items;
+	assert.deepEqual(itemSchema.properties.prepTime, {
+		type: ['integer', 'null'],
+		description: 'Constraints: minimum: 0, maximum: 100000.'
+	});
+	assert.deepEqual(itemSchema.properties.cookTime, {
+		type: ['integer', 'null'],
+		description: 'Constraints: minimum: 0, maximum: 100000.'
+	});
+	assert.ok(itemSchema.required.includes('prepTime'));
+	assert.ok(itemSchema.required.includes('cookTime'));
+
+	assert.equal(genResult.recipes[0].prepTime, 15);
+	assert.equal(genResult.recipes[0].cookTime, 10);
+	assert.equal(genResult.recipes[0].time, 25);
+	assert.equal('prepTime' in genResult.recipes[1], false);
+	assert.equal('cookTime' in genResult.recipes[1], false);
+	assert.equal(genResult.recipes[1].time, 30);
+
+	// 2. JSON-LD extraction retains PT0M on cookTime while keeping totalTime: P0DT0M fallback.
+	let observedCapturePrompt = '';
+	const overnightHtml = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Overnight Oats',
+		description: 'No-cook oats.',
+		recipeYield: '2 servings',
+		prepTime: 'PT10M',
+		cookTime: 'PT0M',
+		totalTime: 'PT8H10M',
+		recipeIngredient: ['1 cup oats'],
+		recipeInstructions: ['Mix and chill overnight.']
+	})}</script>`;
+
+	await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/overnight-oats'
+		},
+		async (_input, init) => {
+			observedCapturePrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								...capturedRecipe,
+								prepTime: 10,
+								cookTime: 0,
+								time: 490
+							})
+						}
+					}
+				]
+			});
+		},
+		async () => new Response(overnightHtml, { headers: { 'content-type': 'text/html' } })
+	);
+
+	assert.match(observedCapturePrompt, /"prepTime":10\b/);
+	assert.match(observedCapturePrompt, /"cookTime":0\b/);
+	assert.match(observedCapturePrompt, /"time":490\b/);
+});
+
+test('normalizeDraftDurations and AI draft/input/chat schemas reject prepTime + cookTime > 100,000 (e.g. 60,000 + 50,000) and clamp JSON-LD sub-times within 100,000', async () => {
+	// Boundary sum 60,000 + 40,000 === 100,000 normalizes total time up to 100,000.
+	const atBound = normalizeDraftDurations({
+		time: 80_000,
+		prepTime: 60_000,
+		cookTime: 40_000
+	});
+	assert.deepEqual(atBound, { time: 100_000, prepTime: 60_000, cookTime: 40_000 });
+
+	// Above-bound sum 60,000 + 50,000 = 110,000 > 100,000 is rejected instead of capping time at 100,000.
+	assert.throws(
+		() => normalizeDraftDurations({ time: 100_000, prepTime: 60_000, cookTime: 50_000 }),
+		(err: unknown) => err instanceof AIRequestError && err.status === 502
+	);
+	assert.throws(
+		() => normalizeDraftDurations({ time: 90_000, prepTime: 60_000, cookTime: 50_000 }),
+		(err: unknown) => err instanceof AIRequestError && err.status === 502
+	);
+
+	// Generate rejects provider drafts where prepTime + cookTime > 100,000.
+	await assert.rejects(
+		runAIRequest(
+			{
+				action: 'generate',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'gen-key',
+				pantry: [],
+				preferences: {
+					diet: 'None',
+					allergies: '',
+					maxTime: 30,
+					complexity: 'Easy',
+					cuisines: [],
+					theme: 'sage',
+					dark: false,
+					provider: 'openai',
+					model: 'gpt-4.1-mini'
+				}
+			},
+			async () =>
+				jsonResponse({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									recipes: [
+										{
+											...generatedRecipe,
+											prepTime: 60_000,
+											cookTime: 50_000,
+											time: 100_000
+										}
+									]
+								})
+							}
+						}
+					]
+				})
+		),
+		(err: unknown) => err instanceof AIRequestError && err.status === 502
+	);
+
+	// Capture rejects provider drafts where prepTime + cookTime > 100,000.
+	await assert.rejects(
+		runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'capture-key',
+				prompt: 'Fermented broth'
+			},
+			async () =>
+				jsonResponse({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									...capturedRecipe,
+									prepTime: 60_000,
+									cookTime: 50_000,
+									time: 100_000
+								})
+							}
+						}
+					]
+				})
+		),
+		(err: unknown) => err instanceof AIRequestError && err.status === 502
+	);
+
+	// RecipeInputSchema rejects request payloads where prepTime + cookTime > 100,000 or > time.
+	await assert.rejects(
+		runAIRequest({
+			action: 'nutrition',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'nut-key',
+			recipe: {
+				...generatedRecipe,
+				prepTime: 60_000,
+				cookTime: 50_000,
+				time: 100_000
+			}
+		}),
+		(err: unknown) => err instanceof AIRequestError && err.status === 400
+	);
+
+	// Butler chat isolates and drops recipe.upsert commands with 60,000 + 50,000 > 100,000.
+	const chatResult = (await runAIRequest(
+		{
+			action: 'chat',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'chat-key',
+			context: '{}',
+			messages: [{ role: 'user', content: 'Add an aged miso recipe.' }]
+		},
+		async () =>
+			jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								reply: 'Prepared a draft.',
+								commands: [
+									{
+										type: 'recipe.upsert',
+										recipe: {
+											id: 'bad-aged-miso',
+											...generatedRecipe,
+											image: '',
+											prepTime: 60_000,
+											cookTime: 50_000,
+											time: 100_000
+										}
+									}
+								]
+							})
+						}
+					}
+				]
+			})
+	)) as any;
+	assert.equal(chatResult.commands.length, 0);
+	assert.equal(chatResult.droppedCommands, 1);
+
+	// JSON-LD extraction clamps prepTime + cookTime within 100,000 so structured prompt data stays valid.
+	let observedJsonLdPrompt = '';
+	const longJsonLdHtml = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Aged Ferment',
+		description: 'Long ferment.',
+		recipeYield: '4 servings',
+		prepTime: 'P42D',
+		cookTime: 'P35D',
+		totalTime: 'P77D',
+		recipeIngredient: ['2 lb soybeans'],
+		recipeInstructions: ['Ferment carefully.']
+	})}</script>`;
+
+	await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.test/aged-ferment'
+		},
+		async (_input, init) => {
+			observedJsonLdPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
+			});
+		},
+		async () => new Response(longJsonLdHtml, { headers: { 'content-type': 'text/html' } })
+	);
+
+	assert.match(observedJsonLdPrompt, /"prepTime":60480\b/);
+	assert.match(observedJsonLdPrompt, /"cookTime":39520\b/);
+	assert.match(observedJsonLdPrompt, /"time":100000\b/);
+});
+
+test('generate, capture, and import preserve optional ingredient notes, ingredient sections, and HowToSection stepSections', async () => {
+	// 1. generate preserves note, section, and stepSections while omitting blank optional fields
+	let generateSystemPrompt = '';
+	const generateResult = (await runAIRequest(
+		{
+			action: 'generate',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'gen-key',
+			pantry: [{ name: 'black beans', quantity: 2, unit: 'can', category: 'Pantry' }],
+			preferences
+		},
+		async (_input, init) => {
+			const body = JSON.parse(String(init?.body));
+			generateSystemPrompt = body.messages[0].content;
+			return jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								recipes: [
+									{
+										...generatedRecipe,
+										ingredients: [
+											{
+												name: 'black beans',
+												quantity: 1,
+												unit: 'can',
+												note: '15-ounce, drained and rinsed',
+												section: 'For the filling'
+											},
+											{
+												name: 'lime juice',
+												quantity: 2,
+												unit: 'tbsp',
+												note: '   ',
+												section: ''
+											}
+										],
+										steps: ['Warm the filling.', 'Spoon into warm tortillas.'],
+										stepSections: ['Make the filling', '   ']
+									}
+								]
+							})
+						}
+					}
+				]
+			});
+		}
+	)) as any;
+
+	assert.match(generateSystemPrompt, /note/);
+	assert.match(generateSystemPrompt, /stepSections/);
+	assert.deepEqual(generateResult.recipes[0].ingredients, [
+		{
+			name: 'black beans',
+			quantity: 1,
+			unit: 'can',
+			note: '15-ounce, drained and rinsed',
+			section: 'For the filling'
+		},
+		{ name: 'lime juice', quantity: 2, unit: 'tbsp' }
+	]);
+	assert.deepEqual(generateResult.recipes[0].stepSections, ['Make the filling', '']);
+
+	// 2. capture exposes note/section/stepSections in JSON schema and retains note/section when coercing zero-quantity items
+	let captureSchema: any;
+	const captureResult = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-5',
+			apiKey: 'cap-key',
+			prompt: 'For the dough: 2 cups flour, sifted. Pinch of salt, flaky. Mix and bake.'
+		},
+		async (_input, init) => {
+			const body = JSON.parse(String(init?.body));
+			captureSchema = body.output_config?.format?.schema;
+			return jsonResponse({
+				content: [
+					{
+						type: 'text',
+						text: JSON.stringify({
+							...capturedRecipe,
+							ingredients: [
+								{
+									name: 'all-purpose flour',
+									quantity: 2,
+									unit: 'cups',
+									note: 'sifted',
+									section: 'For the dough'
+								},
+								{
+									name: 'sea salt',
+									quantity: 0,
+									unit: 'pinch',
+									note: 'flaky, to taste',
+									section: 'For the topping'
+								}
+							],
+							steps: ['Mix the dough.', 'Sprinkle flaky salt and bake.'],
+							stepSections: ['Make the dough', 'Bake']
+						})
+					}
+				]
+			});
+		}
+	)) as any;
+
+	assert.ok(captureSchema?.properties?.stepSections);
+	assert.ok(captureSchema?.properties?.ingredients?.items?.properties?.note);
+	assert.ok(captureSchema?.properties?.ingredients?.items?.properties?.section);
+	assert.deepEqual(captureResult.recipe.ingredients, [
+		{
+			name: 'all-purpose flour',
+			quantity: 2,
+			unit: 'cups',
+			note: 'sifted',
+			section: 'For the dough'
+		},
+		{
+			name: 'sea salt',
+			quantity: 1,
+			unit: 'pinch',
+			note: 'flaky, to taste',
+			section: 'For the topping'
+		}
+	]);
+	assert.deepEqual(captureResult.recipe.stepSections, ['Make the dough', 'Bake']);
+
+	// 3. structured URL import preserves HowToSection titles and ingredient notes/sections without hitting an LLM
+	const structuredHtml = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Layered Cinnamon Rolls',
+		description: 'Warm bakery-style rolls.',
+		image: 'https://images.example/rolls.jpg',
+		recipeYield: '8 rolls',
+		totalTime: 'PT90M',
+		recipeCuisine: 'Nordic',
+		recipeIngredient: [
+			'For the dough:',
+			'2 cups all-purpose flour, sifted',
+			'Frosting:',
+			'4 oz cream cheese (softened)'
+		],
+		recipeInstructions: [
+			{
+				'@type': 'HowToSection',
+				name: 'Make the dough',
+				itemListElement: [
+					{ '@type': 'HowToStep', text: 'Combine the flour and yeast.' },
+					{ '@type': 'HowToStep', text: 'Knead until smooth.' }
+				]
+			},
+			{
+				'@type': 'HowToSection',
+				name: 'Frost the rolls',
+				itemListElement: [
+					{ '@type': 'HowToStep', text: 'Beat cream cheese and spread over rolls.' }
+				]
+			}
+		],
+		nutrition: {
+			calories: '410 kcal',
+			fatContent: '14 g',
+			saturatedFatContent: '8 g',
+			sodiumContent: '290 mg',
+			carbohydrateContent: '62 g',
+			fiberContent: '2 g',
+			sugarContent: '24 g',
+			proteinContent: '7 g'
+		}
+	})}</script>`;
+
+	const structuredImport = await importRecipeFromUrl(
+		{ url: 'https://www.seriouseats.com/cinnamon-rolls' },
+		async () => new Response(structuredHtml, { headers: { 'content-type': 'text/html' } })
+	);
+
+	assert.deepEqual(structuredImport.recipe.ingredients, [
+		{
+			name: 'all-purpose flour',
+			quantity: 2,
+			unit: 'cup',
+			note: 'sifted',
+			section: 'For the dough'
+		},
+		{
+			name: 'cream cheese',
+			quantity: 4,
+			unit: 'oz',
+			note: 'softened',
+			section: 'Frosting'
+		}
+	]);
+	assert.deepEqual(structuredImport.recipe.steps, [
+		'Combine the flour and yeast.',
+		'Knead until smooth.',
+		'Beat cream cheese and spread over rolls.'
+	]);
+	assert.deepEqual(structuredImport.recipe.stepSections, [
+		'Make the dough',
+		'Make the dough',
+		'Frost the rolls'
+	]);
+
+	// 4. AI URL capture forwards HowToSection stepSections in prompt and normalizes returned notes/sections
+	let captureUrlPrompt = '';
+	const urlCaptureResult = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'cap-url-key',
+			url: 'https://www.seriouseats.com/cinnamon-rolls'
+		},
+		async (_input, init) => {
+			const body = JSON.parse(String(init?.body));
+			captureUrlPrompt = body.messages[1].content;
+			return jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								...capturedRecipe,
+								title: 'Layered Cinnamon Rolls',
+								servings: 8,
+								ingredients: structuredImport.recipe.ingredients,
+								steps: structuredImport.recipe.steps,
+								stepSections: structuredImport.recipe.stepSections
+							})
+						}
+					}
+				]
+			});
+		},
+		async () => new Response(structuredHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.match(captureUrlPrompt, /Make the dough/);
+	assert.deepEqual(urlCaptureResult.recipe.ingredients, structuredImport.recipe.ingredients);
+	assert.deepEqual(urlCaptureResult.recipe.stepSections, structuredImport.recipe.stepSections);
+});
+
 test('capture fetches mobile share strings once, strips duplicate page titles, and extracts HTML5 microdata recipes when JSON-LD is absent', async () => {
 	let shareFetches = 0;
 	let sharePrompt = '';
@@ -4537,6 +5104,8 @@ test('capture fetches mobile share strings once, strips duplicate page titles, a
 
 	assert.equal(shareFetches, 1);
 	assert.match(sharePrompt, /Structured recipe data from the fetched page:/);
+	assert.match(sharePrompt, /"prepTime":\s*15/);
+	assert.match(sharePrompt, /"cookTime":\s*30/);
 	assert.match(sharePrompt, /"time":\s*45/);
 	assert.doesNotMatch(sharePrompt, /User notes for the fetched recipe:/);
 	assert.doesNotMatch(sharePrompt, /Chef Alex/);
