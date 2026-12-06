@@ -14,6 +14,8 @@ import {
 } from '#lib/recipe-draft.ts';
 import type { AppState, Preferences, Recipe, User } from '#lib/types.ts';
 
+export { canonicalEqual };
+
 type StarterStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
 export type ChatGPTAccountSummary = {

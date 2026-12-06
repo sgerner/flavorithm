@@ -1534,6 +1534,7 @@ async function createSettingsWorkflowHarness() {
 	const ariaLabelsMod = await import('../src/lib/aria-labels.ts');
 	const aiConnectionsMod = await import('../src/lib/ai-connections.ts');
 	const aiContinuationMod = await import('../src/lib/ai-continuation.ts');
+	const butlerActionsMod = await import('../src/lib/butler-actions.ts');
 	const butlerMod = await import('../src/lib/butler.ts');
 	const butlerChatMod = await import('../src/lib/butler-chat.ts');
 	const syncMod = await import('../src/lib/client-sync.ts');
@@ -1556,6 +1557,7 @@ async function createSettingsWorkflowHarness() {
 	const stateSchemaMod = await import('../src/lib/state-schema.ts');
 	const voiceCaptureMod = await import('../src/lib/voice-capture.ts');
 	const voiceConfigMod = await import('../src/lib/voice-config.ts');
+	const voiceControllerMod = await import('../src/lib/voice-controller.ts');
 
 	const nodeRequire = createRequire(import.meta.url);
 	const svelteClient = nodeRequire('svelte/internal/client') as {
@@ -1733,9 +1735,11 @@ async function createSettingsWorkflowHarness() {
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': {
 			...aiConnectionsMod,
 			buildConnectionOptions: wrappedBuildConnectionOptions
@@ -1756,6 +1760,7 @@ async function createSettingsWorkflowHarness() {
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/ToggleButton.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },
+		'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
 			default: noopComponent,

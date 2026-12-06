@@ -178,17 +178,42 @@ function reserveRetryDelayMs(retryBudget, attempt, retryAfterMs = null) {
 let globalFetchWarmed = false;
 
 /**
- * Pre-initialize Node's lazy built-in `fetch` / `undici` dispatcher before arming per-request
- * timeout timers so synchronous first-call module loading cannot consume tight timeout budgets.
+ * Pre-initialize Node's lazy built-in `fetch` / `undici` dispatcher (and its WASM HTTP parser when
+ * tight sub-second timeouts are configured) before arming per-request timeout timers so cold-start
+ * module/WASM initialization cannot consume tight timeout budgets under heavy CPU load.
  *
  * @param {typeof fetch} fetchImpl
+ * @param {number} requestTimeoutMs
  * @returns {Promise<void>}
  */
-async function ensureGlobalFetchWarmed(fetchImpl) {
+async function ensureGlobalFetchWarmed(fetchImpl, requestTimeoutMs) {
 	if (globalFetchWarmed || fetchImpl !== globalThis.fetch) return;
 	globalFetchWarmed = true;
-	await import('node:http');
+	const { createServer } = await import('node:http');
 	new Request('http://127.0.0.1');
+	if (requestTimeoutMs < 1_000) {
+		const warmupServer = createServer((_req, res) => {
+			res.writeHead(200, { 'Content-Type': 'application/json' });
+			res.end('{}');
+		});
+		try {
+			await new Promise((resolveListen, rejectListen) => {
+				warmupServer.once('error', rejectListen);
+				warmupServer.listen(0, '127.0.0.1', () => resolveListen(undefined));
+			});
+			const address = warmupServer.address();
+			if (address && typeof address === 'object') {
+				const warmupUrl = `http://127.0.0.1:${address.port}/warmup`;
+				await (await globalThis.fetch(warmupUrl)).json();
+				await (await globalThis.fetch(warmupUrl)).json();
+			}
+		} catch {
+			// Best-effort warmup; proceed with live request path if loopback bind is unavailable.
+		} finally {
+			await new Promise((resolveClose) => warmupServer.close(() => resolveClose(undefined)));
+		}
+		return;
+	}
 	await globalThis.fetch('http://127.0.0.1:1', { signal: AbortSignal.abort() }).catch(() => {});
 }
 
@@ -202,7 +227,7 @@ async function ensureGlobalFetchWarmed(fetchImpl) {
  * @returns {Promise<Response>}
  */
 async function fetchWithRetry(url, init, { fetchImpl, retryBudget }) {
-	await ensureGlobalFetchWarmed(fetchImpl);
+	await ensureGlobalFetchWarmed(fetchImpl, retryBudget.requestTimeoutMs);
 	for (let attempt = 0; attempt <= retryBudget.maxRetries; attempt += 1) {
 		const controller = new AbortController();
 		/** @type {ReturnType<typeof setTimeout> | undefined} */

@@ -627,6 +627,22 @@ test('parseIngredientLines parses fractions, connectors, categories, and trailin
 		{ name: 'pasta', quantity: 200, unit: 'g', category: 'Pantry' },
 		{ name: 'eggs', quantity: 2, unit: 'each', category: 'Dairy, eggs' }
 	]);
+	assert.deepEqual(
+		parseIngredientLines('2 eggs., and 1 1/2 cups milk..., and 2 cans of black beans.'),
+		[
+			{ name: 'eggs', quantity: 2, unit: 'each', category: 'Pantry' },
+			{ name: 'milk', quantity: 1.5, unit: 'cup', category: 'Pantry' },
+			{ name: 'black beans', quantity: 2, unit: 'can', category: 'Pantry' }
+		]
+	);
+	assert.deepEqual(
+		parseIngredientLines('1/2 loaf sourdough, 2 loaves brioche, and 1 pkg firm tofu'),
+		[
+			{ name: 'sourdough', quantity: 0.5, unit: 'loaf', category: 'Pantry' },
+			{ name: 'brioche', quantity: 2, unit: 'loaf', category: 'Pantry' },
+			{ name: 'firm tofu', quantity: 1, unit: 'package', category: 'Pantry' }
+		]
+	);
 	assert.equal(parseIngredientLine('   '), undefined);
 	assert.equal(parseIngredientLine('[Produce]'), undefined);
 	assert.equal(parseIngredientLine('0 eggs'), undefined);

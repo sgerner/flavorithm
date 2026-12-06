@@ -1,13 +1,61 @@
 import { formatRecipeQuantity } from './domain.ts';
 import {
+	formatCompactRecipeTime,
+	formatDurationMinutes,
+	isPublicHttpsSourceUrl,
+	isValidServings,
 	MAX_RECIPE_SOURCE_NAME_LENGTH,
 	MAX_SERVINGS,
-	isPublicHttpsSourceUrl,
-	isValidServings
+	isValidNutrition,
+	recipeDetailTimeBadges,
+	recipeHandsOnTime
 } from './recipe-draft.ts';
-import type { Recipe } from './types.ts';
+import type { Recipe, RecipeIngredient } from './types.ts';
 
-export { isValidServings };
+export {
+	formatCompactRecipeTime,
+	formatDurationMinutes,
+	isValidServings,
+	recipeDetailTimeBadges,
+	recipeHandsOnTime
+};
+
+export const NUTRITION_COMPARISON_ROWS: readonly {
+	key: keyof Recipe['nutrition'];
+	label: string;
+	unit: string;
+}[] = [
+	{ key: 'calories', label: 'Calories', unit: '' },
+	{ key: 'fat', label: 'Total Fat', unit: 'g' },
+	{ key: 'saturatedFat', label: 'Saturated Fat', unit: 'g' },
+	{ key: 'sodium', label: 'Sodium', unit: 'mg' },
+	{ key: 'carbs', label: 'Total Carbohydrate', unit: 'g' },
+	{ key: 'fiber', label: 'Dietary Fiber', unit: 'g' },
+	{ key: 'sugar', label: 'Total Sugars', unit: 'g' },
+	{ key: 'protein', label: 'Protein', unit: 'g' }
+];
+
+export function parseNutritionEstimate(value: unknown): Recipe['nutrition'] | null {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	const candidate = value as Partial<Recipe['nutrition']>;
+	if (!isValidNutrition(candidate as Recipe['nutrition'])) return null;
+	return {
+		calories: candidate.calories!,
+		fat: candidate.fat!,
+		saturatedFat: candidate.saturatedFat!,
+		sodium: candidate.sodium!,
+		carbs: candidate.carbs!,
+		fiber: candidate.fiber!,
+		sugar: candidate.sugar!,
+		protein: candidate.protein!
+	};
+}
+
+export function formatNutritionDelta(current: number, estimated: number, unit = ''): string {
+	const diff = estimated - current;
+	if (diff === 0) return 'No change';
+	return `${diff > 0 ? '+' : ''}${diff}${unit}`;
+}
 
 export const MIN_RECIPE_SERVINGS = 1;
 export const MAX_RECIPE_SERVINGS = MAX_SERVINGS;
@@ -173,6 +221,68 @@ export function applyRecipeRating(
 	}
 	recipe.rating = nextRating;
 	return { ...(ratings ?? {}), [recipe.id]: nextRating };
+}
+
+export type IngredientSectionGroup = {
+	heading?: string;
+	startIndex: number;
+	items: RecipeIngredient[];
+};
+
+export function groupRecipeIngredients(
+	ingredients: readonly RecipeIngredient[]
+): IngredientSectionGroup[] {
+	if (!ingredients.length) return [];
+	const groups: IngredientSectionGroup[] = [];
+	let activeHeading = '';
+	for (let index = 0; index < ingredients.length; index += 1) {
+		const item = ingredients[index];
+		const rawSection = item.section?.trim() ?? '';
+		const effectiveHeading = rawSection || activeHeading;
+		if (rawSection) activeHeading = rawSection;
+		const last = groups.at(-1);
+		if (!last || (last.heading ?? '') !== effectiveHeading) {
+			groups.push({
+				...(effectiveHeading ? { heading: effectiveHeading } : {}),
+				startIndex: index,
+				items: [item]
+			});
+		} else {
+			last.items.push(item);
+		}
+	}
+	return groups;
+}
+
+export type StepSectionGroup = {
+	heading?: string;
+	startIndex: number;
+	steps: Array<{ index: number; text: string }>;
+};
+
+export function groupRecipeSteps(
+	steps: readonly string[],
+	stepSections?: readonly string[]
+): StepSectionGroup[] {
+	if (!steps.length) return [];
+	const groups: StepSectionGroup[] = [];
+	let activeHeading = '';
+	for (let index = 0; index < steps.length; index += 1) {
+		const rawSection = stepSections?.[index]?.trim() ?? '';
+		const effectiveHeading = rawSection || activeHeading;
+		if (rawSection) activeHeading = rawSection;
+		const last = groups.at(-1);
+		if (!last || (last.heading ?? '') !== effectiveHeading) {
+			groups.push({
+				...(effectiveHeading ? { heading: effectiveHeading } : {}),
+				startIndex: index,
+				steps: [{ index, text: steps[index] }]
+			});
+		} else {
+			last.steps.push({ index, text: steps[index] });
+		}
+	}
+	return groups;
 }
 
 export function safeRecipeSourceUrl(source: string | undefined): string | undefined {
