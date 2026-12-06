@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHook } from 'node:async_hooks';
+import { createHash, randomBytes } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
+import { brotliCompress, constants as zlibConstants } from 'node:zlib';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 const backendModulePath: string = '../src/lib/server/db.ts';
@@ -1263,4 +1268,244 @@ test('household rename enforces 2..80 trimmed bounds, owner/successor authorizat
 		) as never
 	);
 	assert.equal(limitedRename.status, 429);
+});
+
+const brotliCompressAsync = promisify(brotliCompress);
+
+async function trackScryptRequests<T>(
+	fn: () => Promise<T>,
+	onFirstScrypt?: () => void
+): Promise<{ result: T; total: number; peak: number }> {
+	let active = 0;
+	let peak = 0;
+	let total = 0;
+	let notifiedFirst = false;
+	const activeIds = new Set<number>();
+	const hook = createHook({
+		init(asyncId, type) {
+			if (type === 'SCRYPTREQUEST') {
+				total += 1;
+				active += 1;
+				activeIds.add(asyncId);
+				if (active > peak) peak = active;
+				if (!notifiedFirst && active === 2) {
+					notifiedFirst = true;
+					onFirstScrypt?.();
+				}
+			}
+		},
+		before(asyncId) {
+			if (activeIds.delete(asyncId)) {
+				active -= 1;
+			}
+		},
+		destroy(asyncId) {
+			if (activeIds.delete(asyncId)) {
+				active -= 1;
+			}
+		}
+	});
+	hook.enable();
+	try {
+		const result = await fn();
+		return { result, total, peak };
+	} finally {
+		hook.disable();
+	}
+}
+
+function median(values: number[]): number {
+	const sorted = [...values].sort((left, right) => left - right);
+	return sorted[Math.floor(sorted.length / 2)]!;
+}
+
+test('20-login /api/auth bursts cap scrypt at two threads so Brotli compression and dnsLookup stay responsive, and reset routes run zero scrypt', async () => {
+	const stateRoute = await import('../src/routes/api/state/+server.ts');
+	const burstAccount = await backend.registerUser(
+		'Burst Chef',
+		'burst-chef@example.com',
+		'burst chef valid password'
+	);
+	const ssoResetTarget = backend.resolveExternalIdentity({
+		issuer: 'https://idp.example.com',
+		subject: 'burst-sso-subject',
+		email: 'burst-sso@example.com',
+		name: 'Burst SSO',
+		emailVerified: true
+	});
+	const stateResponse = await stateRoute.GET({
+		locals: { user: burstAccount.user, authMode: 'local', managedAuth: false }
+	} as never);
+	const stateBuffer = Buffer.from(await stateResponse.text(), 'utf8');
+	assert.ok(stateBuffer.byteLength >= 1_024);
+
+	const compressStateBrotli = () =>
+		brotliCompressAsync(stateBuffer, {
+			params: {
+				[zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+				[zlibConstants.BROTLI_PARAM_QUALITY]: 4
+			}
+		});
+
+	// Warm up zlib and DNS resolution before timing under contention.
+	await compressStateBrotli();
+	await dnsLookup('localhost');
+
+	const brotliSamplesMs: number[] = [];
+	const dnsSamplesMs: number[] = [];
+	let startProbes!: () => void;
+	const twoScryptActive = new Promise<void>((resolve) => {
+		startProbes = resolve;
+	});
+
+	const burstIp = '198.51.100.210';
+	const burstStart = performance.now();
+	const loginBurst = await trackScryptRequests(async () => {
+		const authPromises = Array.from({ length: 20 }, (_, index) =>
+			authRoute.POST(
+				postEvent(
+					'/api/auth',
+					{ authMode: 'local' },
+					index === 0
+						? {
+								action: 'login',
+								email: burstAccount.user.email,
+								password: 'burst chef valid password'
+							}
+						: {
+								action: 'login',
+								email: `burst-attempt-${index}@example.com`,
+								password: 'incorrect burst password'
+							},
+					burstIp
+				) as never
+			)
+		);
+
+		await twoScryptActive;
+		for (let sample = 0; sample < 5; sample++) {
+			const tBrotli = performance.now();
+			const compressed = await compressStateBrotli();
+			brotliSamplesMs.push(performance.now() - tBrotli);
+			assert.ok(compressed.byteLength > 0);
+
+			const tDns = performance.now();
+			const resolved = await dnsLookup('localhost');
+			dnsSamplesMs.push(performance.now() - tDns);
+			assert.ok(resolved.address);
+		}
+
+		return Promise.all(authPromises);
+	}, startProbes);
+	const totalBurstMs = performance.now() - burstStart;
+
+	assert.equal(loginBurst.total, 20);
+	assert.equal(loginBurst.peak, 2);
+	assert.equal(loginBurst.result[0]!.status, 200);
+	for (let index = 1; index < loginBurst.result.length; index++) {
+		assert.equal(loginBurst.result[index]!.status, 401);
+	}
+	const twentyFirst = await authRoute.POST(
+		postEvent(
+			'/api/auth',
+			{ authMode: 'local' },
+			{
+				action: 'login',
+				email: 'burst-overflow@example.com',
+				password: 'incorrect burst password'
+			},
+			burstIp
+		) as never
+	);
+	assert.equal(twentyFirst.status, 429);
+
+	const brotliP50Ms = median(brotliSamplesMs);
+	const dnsP50Ms = median(dnsSamplesMs);
+	assert.ok(
+		brotliP50Ms < 50 && brotliP50Ms < totalBurstMs * 0.25,
+		`Expected Brotli p50 (${brotliP50Ms.toFixed(2)}ms) to stay well below burst duration (${totalBurstMs.toFixed(2)}ms)`
+	);
+	assert.ok(
+		dnsP50Ms < 50 && dnsP50Ms < totalBurstMs * 0.25,
+		`Expected dnsLookup p50 (${dnsP50Ms.toFixed(2)}ms) to stay well below burst duration (${totalBurstMs.toFixed(2)}ms)`
+	);
+
+	// Reset issuance (unknown, SSO, and local accounts) and invalid reset completions must use zero scrypt.
+	const previousResend = process.env.RESEND_API_KEY;
+	const previousFrom = process.env.EMAIL_FROM;
+	const previousOrigin = process.env.ORIGIN;
+	const originalFetch = globalThis.fetch;
+	let emailedResetLink = '';
+	try {
+		process.env.RESEND_API_KEY = 'test-resend-zero-scrypt';
+		process.env.EMAIL_FROM = 'Flavorithm <kitchen@example.com>';
+		process.env.ORIGIN = 'https://flavorithm.example';
+		globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+			const payload = JSON.parse(String(init?.body ?? '{}')) as { text?: string };
+			const match = payload.text?.match(/https:\/\/flavorithm\.example\/\?reset=([^\s]+)/);
+			if (match?.[1]) emailedResetLink = decodeURIComponent(match[1]);
+			return new Response(JSON.stringify({ id: 'email-ok' }), { status: 202 });
+		}) as typeof fetch;
+
+		backend.getDatabase().prepare('DELETE FROM password_reset_tokens').run();
+		const resetBurst = await trackScryptRequests(async () => {
+			const responses = await Promise.all([
+				...Array.from({ length: 12 }, (_, index) =>
+					authRoute.POST(
+						postEvent(
+							'/api/auth',
+							{ authMode: 'local' },
+							{ action: 'requestPasswordReset', email: `missing-burst-${index}@example.com` },
+							`203.0.113.${50 + index}`
+						) as never
+					)
+				),
+				authRoute.POST(
+					postEvent(
+						'/api/auth',
+						{ authMode: 'local' },
+						{ action: 'requestPasswordReset', email: ssoResetTarget.email },
+						'203.0.113.90'
+					) as never
+				),
+				authRoute.POST(
+					postEvent(
+						'/api/auth',
+						{ authMode: 'local' },
+						{ action: 'requestPasswordReset', email: burstAccount.user.email },
+						'203.0.113.91'
+					) as never
+				),
+				authRoute.POST(
+					postEvent(
+						'/api/auth',
+						{ authMode: 'local' },
+						{
+							action: 'resetPassword',
+							token: randomBytes(32).toString('base64url'),
+							password: 'invalid token password 123'
+						},
+						'203.0.113.92'
+					) as never
+				)
+			]);
+			return responses;
+		});
+
+		assert.equal(resetBurst.total, 0);
+		assert.equal(resetBurst.peak, 0);
+		for (let index = 0; index < 14; index++) {
+			assert.equal(resetBurst.result[index]!.status, 200);
+		}
+		assert.equal(resetBurst.result[14]!.status, 400);
+		assert.ok(emailedResetLink.length >= 20);
+	} finally {
+		globalThis.fetch = originalFetch;
+		if (previousResend === undefined) delete process.env.RESEND_API_KEY;
+		else process.env.RESEND_API_KEY = previousResend;
+		if (previousFrom === undefined) delete process.env.EMAIL_FROM;
+		else process.env.EMAIL_FROM = previousFrom;
+		if (previousOrigin === undefined) delete process.env.ORIGIN;
+		else process.env.ORIGIN = previousOrigin;
+	}
 });

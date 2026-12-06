@@ -1,5 +1,6 @@
-export const MAX_COVER_BYTES = 300_000;
-export const COVER_PATH = /^\/api\/recipe-covers\/[a-f0-9]{64}$/;
+import { COVER_PATH, MAX_COVER_BYTES } from '#lib/domain.ts';
+
+export { COVER_PATH, MAX_COVER_BYTES };
 export const MAX_AI_PHOTO_INPUT_BYTES = 20_000_000;
 export const MAX_AI_PHOTO_EDGE = 1600;
 export const MAX_AI_PHOTO_BYTES = 1_500_000;
