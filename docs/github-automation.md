@@ -1,12 +1,15 @@
 # GitHub automation
 
-CI checks Svelte/TypeScript types (including the service worker, `server.mjs`,
-and `scripts/*.mjs`), unit tests, the production build, the container build, and
-both HTTP and SSO smoke tests against the hardened `flavorithm:ci` container on
-pushes and pull requests. Runs use Ubuntu 24.04 and Node 24, have a 20-minute
-timeout, and cancel superseded pull-request runs while letting `main`, manual,
-and scheduled runs finish. Workflows pin GitHub Actions to full 40-character
-commit SHAs with `# vX.Y.Z` version comments.
+CI (`.github/workflows/ci.yml`) checks Svelte/TypeScript types (including the
+service worker, `server.mjs`, and `scripts/*.mjs`), unit tests, the production
+build, host HTTP and SSO smoke checks (`npm run test:smoke` and
+`npm run test:sso` against `./build/handler.js` before `docker build`), the
+container build, and both HTTP and SSO smoke tests against the hardened
+`flavorithm:ci` container via `FLAVORITHM_SMOKE_URL` on pushes and pull
+requests. Runs use Ubuntu 24.04 and Node 24, have a 20-minute timeout, and
+cancel superseded pull-request runs while letting `main`, manual, and scheduled
+runs finish. Workflows pin GitHub Actions to full 40-character commit SHAs with
+`# vX.Y.Z` version comments.
 
 Dependabot checks npm packages, GitHub Actions, `Dockerfile`,
 `deploy/skynet/Dockerfile.updater`, and `deploy/skynet/compose.override.yml`
