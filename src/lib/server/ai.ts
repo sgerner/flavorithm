@@ -4,6 +4,7 @@ import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { isIP } from 'node:net';
 import { z } from 'zod';
 import { ButlerCommandSchema, ButlerResponseSchema, type ButlerCommand } from '#lib/butler.ts';
+import { normalizeName } from '#lib/domain.ts';
 import {
 	buildStructuredRecipeDraft,
 	extractRecipeUrlFromText,
@@ -989,7 +990,7 @@ export async function runAIRequest(
 		requestSignal
 	);
 
-	return validateResult(request.action, modelResult);
+	return validateResult(request.action, modelResult, request.context);
 }
 
 export function enrichChatGPTModelCatalog<
@@ -1977,39 +1978,238 @@ function rawStringId(value: unknown): string | undefined {
 	return trimmed.length > 0 && trimmed.length <= 100 ? trimmed : undefined;
 }
 
-function isolateButlerChatResult(value: unknown) {
+function collectRecipeIngredientNames(ingredients: unknown): Set<string> {
+	const names = new Set<string>();
+	if (!Array.isArray(ingredients)) return names;
+	for (const entry of ingredients) {
+		if (!entry || typeof entry !== 'object') continue;
+		const ingredient = entry as Record<string, unknown>;
+		if (typeof ingredient.name !== 'string') continue;
+		if (
+			typeof ingredient.quantity === 'number' &&
+			(!Number.isFinite(ingredient.quantity) || ingredient.quantity <= 0)
+		) {
+			continue;
+		}
+		if (typeof ingredient.unit === 'string' && !ingredient.unit.trim()) continue;
+		const normalized = normalizeName(ingredient.name);
+		if (normalized) names.add(normalized);
+	}
+	return names;
+}
+
+function parseButlerContext(context?: string) {
+	const recipes = new Set<string>();
+	const meals = new Set<string>();
+	const pantry = new Set<string>();
+	const shopping = new Set<string>();
+	const scheduledRecipeIds = new Set<string>();
+	const recipeIngredientsById = new Map<string, Set<string>>();
+	const mealRecipeById = new Map<string, string>();
+	const pantryNameById = new Map<string, string>();
+	if (!context) {
+		return {
+			recipes,
+			meals,
+			pantry,
+			shopping,
+			scheduledRecipeIds,
+			recipeIngredientsById,
+			mealRecipeById,
+			pantryNameById
+		};
+	}
+	try {
+		const parsed = JSON.parse(context);
+		if (parsed && typeof parsed === 'object') {
+			const record = parsed as Record<string, unknown>;
+			const collectIds = (items: unknown, target: Set<string>) => {
+				if (!Array.isArray(items)) return;
+				for (const entry of items) {
+					const id = rawStringId((entry as Record<string, unknown> | undefined)?.id);
+					if (id) target.add(id);
+				}
+			};
+			collectIds(record.recipes, recipes);
+			collectIds(record.meals, meals);
+			collectIds(record.pantry, pantry);
+			collectIds(record.shopping, shopping);
+			if (Array.isArray(record.recipes)) {
+				for (const entry of record.recipes) {
+					if (!entry || typeof entry !== 'object') continue;
+					const recipe = entry as Record<string, unknown>;
+					const id = rawStringId(recipe.id);
+					if (id) recipeIngredientsById.set(id, collectRecipeIngredientNames(recipe.ingredients));
+				}
+			}
+			if (Array.isArray(record.meals)) {
+				for (const entry of record.meals) {
+					if (!entry || typeof entry !== 'object') continue;
+					const meal = entry as Record<string, unknown>;
+					const id = rawStringId(meal.id);
+					const recipeId = rawStringId(meal.recipeId);
+					if (recipeId && !meal.completedAt) {
+						scheduledRecipeIds.add(recipeId);
+						if (id) mealRecipeById.set(id, recipeId);
+					}
+				}
+			}
+			if (Array.isArray(record.pantry)) {
+				for (const entry of record.pantry) {
+					if (!entry || typeof entry !== 'object') continue;
+					const item = entry as Record<string, unknown>;
+					const id = rawStringId(item.id);
+					const name = typeof item.name === 'string' ? normalizeName(item.name) : '';
+					if (id && name) pantryNameById.set(id, name);
+				}
+			}
+		}
+	} catch {
+		// Non-JSON context falls back to empty sets.
+	}
+	return {
+		recipes,
+		meals,
+		pantry,
+		shopping,
+		scheduledRecipeIds,
+		recipeIngredientsById,
+		mealRecipeById,
+		pantryNameById
+	};
+}
+
+function isNonPlanInputCommandType(type: unknown): boolean {
+	return (
+		type === 'navigate' ||
+		type === 'recipe.open' ||
+		type === 'recipe.duplicate' ||
+		type === 'recipe.share' ||
+		type === 'ui' ||
+		type === 'preferences.update' ||
+		type === 'shopping.upsert' ||
+		type === 'shopping.delete' ||
+		type === 'shopping.generate'
+	);
+}
+
+function isolateButlerChatResult(value: unknown, context?: string) {
 	const envelope = ButlerChatEnvelopeSchema.safeParse(value);
 	if (!envelope.success) throw invalidProviderResult();
+	const existing = parseButlerContext(context);
 	const parsedCommands: ButlerCommand[] = [];
-	const validRecipeIds = new Set<string>();
-	const validMealIds = new Set<string>();
-	const validPantryIds = new Set<string>();
-	const validShoppingIds = new Set<string>();
+	const validRecipeIds = new Set<string>(existing.recipes);
+	const validMealIds = new Set<string>(existing.meals);
+	const validPantryIds = new Set<string>(existing.pantry);
+	const validShoppingIds = new Set<string>(existing.shopping);
+	const validBatchRecipeIds = new Set<string>();
+	const failedRecipeUpsertIds = new Set<string>();
+	const failedMealUpsertIds = new Set<string>();
+	const recipeIngredientsById = new Map<string, Set<string>>();
+	for (const [id, names] of existing.recipeIngredientsById) {
+		recipeIngredientsById.set(id, new Set(names));
+	}
+	const pantryNamesById = new Map<string, Set<string>>();
+	for (const [id, name] of existing.pantryNameById) {
+		pantryNamesById.set(id, new Set([name]));
+	}
 	const droppedRecipeIds = new Set<string>();
 	const droppedMealIds = new Set<string>();
 	const droppedPantryIds = new Set<string>();
 	const droppedShoppingIds = new Set<string>();
-	let invalidCommands = 0;
+	const droppedPantryNames = new Set<string>();
+	const pendingDroppedPantry: Array<{ id?: string; name: string } | { unknown: true }> = [];
+	let droppedUnknownPantry = false;
+	let droppedPlanInput = false;
+
+	const recordPantryNameForId = (id: string | undefined, name: string) => {
+		if (!id || !name) return;
+		const current = pantryNamesById.get(id);
+		if (current) current.add(name);
+		else pantryNamesById.set(id, new Set([name]));
+	};
+
+	const recordDroppedPantryById = (id: string | undefined, explicitName = '') => {
+		const names = new Set<string>();
+		if (explicitName) names.add(explicitName);
+		if (id) {
+			for (const known of pantryNamesById.get(id) ?? []) names.add(known);
+		}
+		if (names.size === 0) {
+			droppedUnknownPantry = true;
+			return;
+		}
+		for (const name of names) {
+			droppedPantryNames.add(name);
+			recordPantryNameForId(id, name);
+		}
+	};
 
 	for (const rawCommand of envelope.data.commands) {
 		const parsed = ButlerCommandSchema.safeParse(rawCommand);
 		if (parsed.success) {
 			parsedCommands.push(parsed.data);
-			if (parsed.data.type === 'recipe.upsert') validRecipeIds.add(parsed.data.recipe.id);
-			else if (parsed.data.type === 'meal.upsert') validMealIds.add(parsed.data.meal.id);
-			else if (parsed.data.type === 'pantry.upsert') validPantryIds.add(parsed.data.item.id);
-			else if (parsed.data.type === 'shopping.upsert') validShoppingIds.add(parsed.data.item.id);
+			if (parsed.data.type === 'recipe.upsert') {
+				validRecipeIds.add(parsed.data.recipe.id);
+				validBatchRecipeIds.add(parsed.data.recipe.id);
+				const merged = new Set(recipeIngredientsById.get(parsed.data.recipe.id) ?? []);
+				for (const name of collectRecipeIngredientNames(parsed.data.recipe.ingredients)) {
+					merged.add(name);
+				}
+				recipeIngredientsById.set(parsed.data.recipe.id, merged);
+			} else if (parsed.data.type === 'meal.upsert') {
+				validMealIds.add(parsed.data.meal.id);
+			} else if (parsed.data.type === 'pantry.upsert') {
+				validPantryIds.add(parsed.data.item.id);
+				recordPantryNameForId(parsed.data.item.id, normalizeName(parsed.data.item.name));
+			} else if (parsed.data.type === 'shopping.upsert') {
+				validShoppingIds.add(parsed.data.item.id);
+			}
 			continue;
 		}
-		invalidCommands += 1;
-		if (rawCommand && typeof rawCommand === 'object') {
-			const candidate = rawCommand as Record<string, any>;
+		const candidate =
+			rawCommand && typeof rawCommand === 'object'
+				? (rawCommand as Record<string, any>)
+				: undefined;
+		if (!isNonPlanInputCommandType(candidate?.type)) {
+			if (candidate?.type === 'recipe.upsert') {
+				const id = rawStringId(candidate.recipe?.id);
+				if (!id || existing.scheduledRecipeIds.has(id)) droppedPlanInput = true;
+			} else if (candidate?.type === 'recipe.delete') {
+				const id = rawStringId(candidate.id);
+				if (!id || existing.scheduledRecipeIds.has(id)) droppedPlanInput = true;
+			} else if (candidate?.type === 'recipe.complete') {
+				if (candidate.deductPantry !== false) droppedPlanInput = true;
+			} else {
+				droppedPlanInput = true;
+			}
+		}
+		if (typeof candidate?.type === 'string' && candidate.type.startsWith('pantry.')) {
+			if (candidate.type === 'pantry.upsert') {
+				const id = rawStringId(candidate.item?.id);
+				const name =
+					typeof candidate.item?.name === 'string' ? normalizeName(candidate.item.name) : '';
+				recordPantryNameForId(id, name);
+				pendingDroppedPantry.push({ id, name });
+			} else if (candidate.type === 'pantry.delete') {
+				pendingDroppedPantry.push({ id: rawStringId(candidate.id), name: '' });
+			} else {
+				pendingDroppedPantry.push({ unknown: true });
+			}
+		}
+		if (candidate) {
 			if (candidate.type === 'recipe.upsert') {
 				const id = rawStringId(candidate.recipe?.id);
-				if (id) droppedRecipeIds.add(id);
+				if (id) {
+					droppedRecipeIds.add(id);
+					failedRecipeUpsertIds.add(id);
+				}
 			} else if (candidate.type === 'meal.upsert') {
 				const id = rawStringId(candidate.meal?.id);
-				if (id) droppedMealIds.add(id);
+				if (id) {
+					droppedMealIds.add(id);
+					failedMealUpsertIds.add(id);
+				}
 			} else if (candidate.type === 'pantry.upsert') {
 				const id = rawStringId(candidate.item?.id);
 				if (id) droppedPantryIds.add(id);
@@ -2020,15 +2220,25 @@ function isolateButlerChatResult(value: unknown) {
 		}
 	}
 
+	for (const entry of pendingDroppedPantry) {
+		if ('unknown' in entry) droppedUnknownPantry = true;
+		else recordDroppedPantryById(entry.id, entry.name);
+	}
+
 	for (const id of validRecipeIds) droppedRecipeIds.delete(id);
+	for (const id of validBatchRecipeIds) failedRecipeUpsertIds.delete(id);
 	for (const id of validMealIds) droppedMealIds.delete(id);
 	for (const id of validPantryIds) droppedPantryIds.delete(id);
 	for (const id of validShoppingIds) droppedShoppingIds.delete(id);
 
 	const afterRecipeFilter = parsedCommands.flatMap((command): ButlerCommand[] => {
 		if (command.type === 'meal.upsert' && droppedRecipeIds.has(command.meal.recipeId)) {
-			validMealIds.delete(command.meal.id);
-			droppedMealIds.add(command.meal.id);
+			droppedPlanInput = true;
+			failedMealUpsertIds.add(command.meal.id);
+			if (!existing.meals.has(command.meal.id)) {
+				validMealIds.delete(command.meal.id);
+				droppedMealIds.add(command.meal.id);
+			}
 			return [];
 		}
 		if (
@@ -2039,6 +2249,20 @@ function isolateButlerChatResult(value: unknown) {
 				command.type === 'recipe.complete') &&
 			droppedRecipeIds.has(command.id)
 		) {
+			if (
+				(command.type === 'recipe.delete' && existing.scheduledRecipeIds.has(command.id)) ||
+				(command.type === 'recipe.complete' && command.deductPantry)
+			) {
+				droppedPlanInput = true;
+			}
+			return [];
+		}
+		if (
+			command.type === 'recipe.complete' &&
+			command.deductPantry &&
+			failedRecipeUpsertIds.has(command.id)
+		) {
+			droppedPlanInput = true;
 			return [];
 		}
 		if (command.type === 'preferences.update' && command.preferences.ratings) {
@@ -2058,32 +2282,110 @@ function isolateButlerChatResult(value: unknown) {
 		}
 		return [command];
 	});
+	const mealRecipeIdsById = new Map<string, Set<string>>();
+	for (const [mealId, recipeId] of existing.mealRecipeById) {
+		mealRecipeIdsById.set(mealId, new Set([recipeId]));
+	}
 	for (const command of afterRecipeFilter) {
-		if (command.type === 'meal.upsert') droppedMealIds.delete(command.meal.id);
+		if (command.type === 'meal.upsert') {
+			droppedMealIds.delete(command.meal.id);
+			failedMealUpsertIds.delete(command.meal.id);
+			const current = mealRecipeIdsById.get(command.meal.id);
+			if (current) current.add(command.meal.recipeId);
+			else mealRecipeIdsById.set(command.meal.id, new Set([command.meal.recipeId]));
+		}
 	}
 
-	const commands = afterRecipeFilter.filter((command) => {
+	const afterDependencyFilter = afterRecipeFilter.filter((command) => {
 		if (
 			(command.type === 'meal.complete' || command.type === 'meal.delete') &&
 			droppedMealIds.has(command.id)
 		) {
+			droppedPlanInput = true;
 			return false;
 		}
-		if (command.type === 'pantry.delete' && droppedPantryIds.has(command.id)) return false;
-		if (command.type === 'shopping.delete' && droppedShoppingIds.has(command.id)) return false;
+		if (command.type === 'meal.complete' && command.deductPantry) {
+			const recipeIds = mealRecipeIdsById.get(command.id);
+			if (
+				failedMealUpsertIds.has(command.id) ||
+				(recipeIds && [...recipeIds].some((recipeId) => failedRecipeUpsertIds.has(recipeId)))
+			) {
+				droppedPlanInput = true;
+				return false;
+			}
+		}
+		if (command.type === 'pantry.delete' && droppedPantryIds.has(command.id)) {
+			recordDroppedPantryById(command.id);
+			droppedPlanInput = true;
+			return false;
+		}
+		if (command.type === 'shopping.delete' && droppedShoppingIds.has(command.id)) {
+			return false;
+		}
 		return true;
 	});
 
-	const droppedCommands = invalidCommands;
+	const recipeTouchesDroppedPantry = (recipeId: string): boolean => {
+		const ingredients = recipeIngredientsById.get(recipeId);
+		if (!ingredients) return true;
+		for (const ingredient of ingredients) {
+			if (droppedPantryNames.has(ingredient)) return true;
+		}
+		return false;
+	};
+
+	const afterPantryCoupling =
+		droppedUnknownPantry || droppedPantryNames.size > 0
+			? afterDependencyFilter.filter((command) => {
+					if (command.type === 'recipe.complete' && command.deductPantry) {
+						if (droppedUnknownPantry || recipeTouchesDroppedPantry(command.id)) {
+							droppedPlanInput = true;
+							return false;
+						}
+					} else if (command.type === 'meal.complete' && command.deductPantry) {
+						const recipeIds = mealRecipeIdsById.get(command.id);
+						if (
+							droppedUnknownPantry ||
+							!recipeIds ||
+							recipeIds.size === 0 ||
+							[...recipeIds].some(recipeTouchesDroppedPantry)
+						) {
+							droppedPlanInput = true;
+							return false;
+						}
+					}
+					return true;
+				})
+			: afterDependencyFilter;
+
+	const hasRemainingPlanMutation = afterPantryCoupling.some(
+		(command) =>
+			command.type === 'meal.upsert' ||
+			command.type === 'meal.delete' ||
+			command.type === 'meal.complete' ||
+			(command.type === 'recipe.complete' && command.deductPantry) ||
+			(command.type === 'recipe.upsert' && existing.scheduledRecipeIds.has(command.recipe.id)) ||
+			(command.type === 'recipe.delete' && existing.scheduledRecipeIds.has(command.id))
+	);
+	const commands =
+		droppedPlanInput && !hasRemainingPlanMutation
+			? afterPantryCoupling.filter((command) => command.type !== 'shopping.generate')
+			: afterPantryCoupling;
+
+	const droppedCommands = envelope.data.commands.length - commands.length;
 	return droppedCommands > 0
 		? { reply: envelope.data.reply, commands, droppedCommands }
 		: { reply: envelope.data.reply, commands };
 }
 
-function validateResult(action: Exclude<AIAction, 'search' | 'capture'>, value: unknown) {
+function validateResult(
+	action: Exclude<AIAction, 'search' | 'capture'>,
+	value: unknown,
+	context?: string
+) {
 	switch (action) {
 		case 'chat':
-			return isolateButlerChatResult(value);
+			return isolateButlerChatResult(value, context);
 		case 'generate': {
 			const result = GeneratedRecipesSchema.safeParse(value);
 			if (!result.success) throw invalidProviderResult();
@@ -2586,27 +2888,18 @@ async function captureRecipe(
 		const selectedUrl = validateCaptureRecipeUrl(inputUrl);
 		assertRequestActive(requestSignal);
 		try {
-			const response = await pageFetcher(selectedUrl.href, requestSignal);
-			assertRequestActive(requestSignal);
-			if (!response.ok) {
-				throw new AIRequestError(`Recipe page returned status ${response.status}.`, 502);
-			}
-			const contentType = response.headers.get('content-type') ?? '';
-			if (!/^text\/html\b|^application\/xhtml\+xml\b/i.test(contentType)) {
-				throw new AIRequestError('The selected page did not return HTML.', 415);
-			}
-			const html = await decodeRecipePageHtml(response, contentType, requestSignal);
-			sourceRecipe = extractJsonLdRecipe(html);
-			metaImage = extractMetaRecipeImage(html, selectedUrl);
-			sourceUrl = canonicalRecipeUrl(html, selectedUrl, validateCaptureRecipeUrl, true);
+			const loadedPage = await fetchDecodedRecipePage(selectedUrl, pageFetcher, requestSignal);
+			sourceRecipe = extractJsonLdRecipe(loadedPage.html);
+			metaImage = loadedPage.metaImage;
+			sourceUrl = loadedPage.sourceUrl;
 			if (userText) {
 				userText = stripDuplicateRecipeTitles(userText, [
 					sourceRecipe?.title ?? '',
-					...extractHtmlPageTitles(html)
+					...extractHtmlPageTitles(loadedPage.html)
 				]).join('\n');
 			}
 			if (!sourceRecipe) {
-				pageText = htmlToRecipeText(html);
+				pageText = htmlToRecipeText(loadedPage.html);
 				if (!pageText) {
 					throw new AIRequestError(
 						'The selected page does not contain readable recipe content.',
@@ -2645,55 +2938,19 @@ async function captureRecipe(
 	});
 	assertRequestActive(requestSignal);
 	const modelResult = await executeModelCall(prompt, image);
-	const parsed = CapturedRecipeDraftSchema.safeParse(modelResult);
-	if (!parsed.success) throw invalidProviderResult();
-	const { assumptions: rawModelAssumptions, ...draft } = parsed.data;
-	const modelAssumptions = skippedUnreadWebpage
-		? rawModelAssumptions.filter((item) => item.trim() !== UNFETCHED_LINK_WARNING)
-		: rawModelAssumptions;
-	const serverAssumptions: string[] = [];
-	const ingredients = draft.ingredients.map((ingredient) => {
-		const coerced = coerceCaptureIngredient(ingredient);
-		if (coerced.assumption) serverAssumptions.push(coerced.assumption);
-		return coerced.ingredient;
-	});
-	const captureAdaptation = { userText, hasImage: Boolean(image) };
-	const mergeNutrition = canMergeSourceNutrition(sourceRecipe, draft.servings, captureAdaptation);
-	const skippedNutritionNote = skippedCaptureNutritionNote(
-		sourceRecipe,
-		draft.servings,
-		mergeNutrition,
-		captureAdaptation
-	);
-	if (skippedNutritionNote) serverAssumptions.push(skippedNutritionNote);
-	const prefixAssumptions = skippedUnreadWebpage
-		? [FALLBACK_UNREAD_WEBPAGE_ASSUMPTION]
-		: !sourceUrl && containsRecipeUrl(userText)
+	const prefixAssumptions =
+		!skippedUnreadWebpage && !sourceUrl && containsRecipeUrl(userText)
 			? [UNFETCHED_LINK_WARNING]
 			: [];
-	const boundedAssumptions = mergeCaptureAssumptions(
-		modelAssumptions,
-		serverAssumptions,
+	return buildCapturedRecipeDraft(modelResult, {
+		sourceUrl,
+		fallbackSourceUrl,
+		skippedUnreadWebpage,
+		sourceRecipe,
+		metaImage,
+		captureAdaptation: { userText, hasImage: Boolean(image) },
 		prefixAssumptions
-	);
-	const nutrition = mergeNutrition
-		? mergeRecipeNutrition(draft.nutrition, sourceRecipe?.nutrition)
-		: draft.nutrition;
-	const effectiveSourceUrl = sourceUrl ?? fallbackSourceUrl;
-	return {
-		recipe: {
-			id: crypto.randomUUID(),
-			...draft,
-			ingredients,
-			nutrition,
-			...(isAllZeroNutrition(nutrition) ? { nutritionStale: true } : {}),
-			image: safeHttpsUrl(sourceRecipe?.image ?? '', 4_000) ?? metaImage,
-			...(effectiveSourceUrl ? { source: effectiveSourceUrl } : {}),
-			saved: false,
-			provenance: sourceUrl ? ('web-import' as const) : ('ai-generated' as const)
-		},
-		assumptions: boundedAssumptions
-	};
+	});
 }
 
 export type RecipeUrlImportFallback = {
@@ -2769,6 +3026,102 @@ async function decodeRecipePageHtml(
 	}
 }
 
+async function fetchDecodedRecipePage(
+	selectedUrl: URL,
+	pageFetcher: SecureRecipePageFetcher,
+	requestSignal?: AbortSignal
+): Promise<{ html: string; sourceUrl: string; metaImage: string }> {
+	assertRequestActive(requestSignal);
+	const response = await pageFetcher(selectedUrl.href, requestSignal);
+	assertRequestActive(requestSignal);
+	if (!response.ok) {
+		throw new AIRequestError(`Recipe page returned status ${response.status}.`, 502);
+	}
+	const contentType = response.headers.get('content-type') ?? '';
+	if (!/^text\/html\b|^application\/xhtml\+xml\b/i.test(contentType)) {
+		throw new AIRequestError('The selected page did not return HTML.', 415);
+	}
+	const html = await decodeRecipePageHtml(response, contentType, requestSignal);
+	const sourceUrl = canonicalRecipeUrl(html, selectedUrl, validateCaptureRecipeUrl, true);
+	const metaImage = extractMetaRecipeImage(html, selectedUrl);
+	return { html, sourceUrl, metaImage };
+}
+
+type CaptureAdaptationOptions = {
+	userText?: string;
+	hasImage?: boolean;
+};
+
+function buildCapturedRecipeDraft(
+	modelResult: unknown,
+	options: {
+		sourceUrl?: string;
+		fallbackSourceUrl?: string;
+		skippedUnreadWebpage?: boolean;
+		sourceRecipe?: ImportedRecipeData;
+		metaImage?: string;
+		captureAdaptation?: CaptureAdaptationOptions;
+		prefixAssumptions?: string[];
+		provenance?: 'web-import' | 'ai-generated';
+	} = {}
+): { recipe: Recipe; assumptions: string[] } {
+	const parsed = CapturedRecipeDraftSchema.safeParse(modelResult);
+	if (!parsed.success) throw invalidProviderResult();
+	const { assumptions: rawModelAssumptions, ...draft } = parsed.data;
+	const {
+		sourceUrl,
+		fallbackSourceUrl,
+		skippedUnreadWebpage = false,
+		sourceRecipe,
+		metaImage = '',
+		captureAdaptation,
+		prefixAssumptions = []
+	} = options;
+	const modelAssumptions = skippedUnreadWebpage
+		? rawModelAssumptions.filter((item) => item.trim() !== UNFETCHED_LINK_WARNING)
+		: rawModelAssumptions;
+	const serverAssumptions: string[] = [];
+	const ingredients = draft.ingredients.map((ingredient) => {
+		const coerced = coerceCaptureIngredient(ingredient);
+		if (coerced.assumption) serverAssumptions.push(coerced.assumption);
+		return coerced.ingredient;
+	});
+	const mergeNutrition = canMergeSourceNutrition(sourceRecipe, draft.servings, captureAdaptation);
+	const skippedNutritionNote = skippedCaptureNutritionNote(
+		sourceRecipe,
+		draft.servings,
+		mergeNutrition,
+		captureAdaptation
+	);
+	if (skippedNutritionNote) serverAssumptions.push(skippedNutritionNote);
+	const effectivePrefixAssumptions = skippedUnreadWebpage
+		? [FALLBACK_UNREAD_WEBPAGE_ASSUMPTION, ...prefixAssumptions]
+		: prefixAssumptions;
+	const boundedAssumptions = mergeCaptureAssumptions(
+		modelAssumptions,
+		serverAssumptions,
+		effectivePrefixAssumptions
+	);
+	const nutrition = mergeNutrition
+		? mergeRecipeNutrition(draft.nutrition, sourceRecipe?.nutrition)
+		: draft.nutrition;
+	const effectiveSourceUrl = sourceUrl ?? fallbackSourceUrl;
+	return {
+		recipe: {
+			id: crypto.randomUUID(),
+			...draft,
+			ingredients,
+			nutrition,
+			...(isAllZeroNutrition(nutrition) ? { nutritionStale: true } : {}),
+			image: safeHttpsUrl(sourceRecipe?.image ?? '', 4_000) ?? metaImage,
+			...(effectiveSourceUrl ? { source: effectiveSourceUrl } : {}),
+			saved: false,
+			provenance: options.provenance ?? (sourceUrl ? 'web-import' : 'ai-generated')
+		},
+		assumptions: boundedAssumptions
+	};
+}
+
 export async function importRecipeFromUrl(
 	input: {
 		url: string;
@@ -2797,21 +3150,11 @@ export async function importRecipeFromUrl(
 	let effectiveNotes = combinedNotes;
 	let skippedUnreadWebpage = false;
 	try {
-		assertRequestActive(requestSignal);
-		const response = await pageFetcher(selectedUrl.href, requestSignal);
-		assertRequestActive(requestSignal);
-		if (!response.ok) {
-			throw new AIRequestError(`Recipe page returned status ${response.status}.`, 502);
-		}
-		const contentType = response.headers.get('content-type') ?? '';
-		if (!/^text\/html\b|^application\/xhtml\+xml\b/i.test(contentType)) {
-			throw new AIRequestError('The selected page did not return HTML.', 415);
-		}
-		const html = await decodeRecipePageHtml(response, contentType, requestSignal);
-		sourceUrl = canonicalRecipeUrl(html, selectedUrl, validateCaptureRecipeUrl, true);
-		metaImage = extractMetaRecipeImage(html, selectedUrl);
-		const pageTitles = combinedNotes ? extractHtmlPageTitles(html) : [];
-		const structured = extractScrapedRecipe(html);
+		const loadedPage = await fetchDecodedRecipePage(selectedUrl, pageFetcher, requestSignal);
+		sourceUrl = loadedPage.sourceUrl;
+		metaImage = loadedPage.metaImage;
+		const pageTitles = combinedNotes ? extractHtmlPageTitles(loadedPage.html) : [];
+		const structured = extractScrapedRecipe(loadedPage.html);
 		if (structured) {
 			const structuredImage = safeHttpsUrl(structured.image, 4_000) ?? metaImage;
 			const result = buildStructuredRecipeDraft(
@@ -2826,7 +3169,7 @@ export async function importRecipeFromUrl(
 				: result;
 		}
 
-		pageText = htmlToRecipeText(html);
+		pageText = htmlToRecipeText(loadedPage.html);
 		if (!pageText) {
 			throw new AIRequestError('The selected page does not contain readable recipe content.', 422);
 		}
@@ -2896,33 +3239,12 @@ export async function importRecipeFromUrl(
 			reasoningActive,
 			requestSignal
 		);
-		const parsed = CapturedRecipeDraftSchema.safeParse(modelResult);
-		if (!parsed.success) throw invalidProviderResult();
-		const { assumptions: rawModelAssumptions, ...draft } = parsed.data;
-		const modelAssumptions = skippedUnreadWebpage
-			? rawModelAssumptions.filter((item) => item.trim() !== UNFETCHED_LINK_WARNING)
-			: rawModelAssumptions;
-		const serverAssumptions: string[] = [];
-		const ingredients = draft.ingredients.map((ingredient) => {
-			const coerced = coerceCaptureIngredient(ingredient);
-			if (coerced.assumption) serverAssumptions.push(coerced.assumption);
-			return coerced.ingredient;
+		return buildCapturedRecipeDraft(modelResult, {
+			sourceUrl,
+			fallbackSourceUrl,
+			skippedUnreadWebpage,
+			metaImage
 		});
-		const prefixAssumptions = skippedUnreadWebpage ? [FALLBACK_UNREAD_WEBPAGE_ASSUMPTION] : [];
-		const effectiveSourceUrl = sourceUrl ?? fallbackSourceUrl;
-		return {
-			recipe: {
-				id: crypto.randomUUID(),
-				...draft,
-				ingredients,
-				...(isAllZeroNutrition(draft.nutrition) ? { nutritionStale: true } : {}),
-				image: metaImage,
-				...(effectiveSourceUrl ? { source: effectiveSourceUrl } : {}),
-				saved: false,
-				provenance: sourceUrl ? ('web-import' as const) : ('ai-generated' as const)
-			},
-			assumptions: mergeCaptureAssumptions(modelAssumptions, serverAssumptions, prefixAssumptions)
-		};
 	};
 
 	if (input.runFallback) {
@@ -3015,35 +3337,49 @@ function coerceCaptureIngredient(ingredient: Recipe['ingredients'][number]): {
 	};
 }
 
-function skippedCaptureNutritionNote(
+function buildSkippedNutritionNote(
 	sourceRecipe: ImportedRecipeData | undefined,
 	servings: number,
 	mergeNutrition: boolean,
-	options?: { userText?: string; hasImage?: boolean }
+	mode: 'capture' | 'scraped',
+	options?: CaptureAdaptationOptions
 ): string | undefined {
 	if (!sourceRecipe || mergeNutrition) return undefined;
 	if (options?.userText || options?.hasImage) return undefined;
 	if (!skippedStructuredNutrition.has(sourceRecipe) && !sourceRecipe.nutrition) return undefined;
+	const suffix =
+		mode === 'capture' ? ', and estimated values per serving.' : '; defaulted to 0 for review.';
 	const reason = skippedNutritionReason(sourceRecipe, servings);
 	if (reason === 'unsupported_serving_size' && sourceRecipe.servingSize) {
 		return normalizeCaptureAssumption(
-			`Skipped page nutrition for serving size "${sourceRecipe.servingSize}" and estimated values per serving.`
+			mode === 'capture'
+				? `Skipped page nutrition for serving size "${sourceRecipe.servingSize}" and estimated values per serving.`
+				: `Skipped page nutrition for serving size "${sourceRecipe.servingSize}" because values were not per single serving; defaulted to 0 for review.`
 		);
 	}
 	if (reason === 'servings_mismatch' && sourceRecipe.servingSize) {
 		return normalizeCaptureAssumption(
-			`Skipped page nutrition for "${sourceRecipe.servingSize}" because the draft uses ${servings} servings, and estimated values per serving.`
+			`Skipped page nutrition for "${sourceRecipe.servingSize}" because the draft uses ${servings} servings${suffix}`
 		);
 	}
 	if (reason === 'inferred_yield') {
 		const trimmedYield = sourceRecipe.yield.replace(/\s+/g, ' ').trim();
 		return trimmedYield
 			? normalizeCaptureAssumption(
-					`Skipped page nutrition because yield "${trimmedYield}" does not state a serving count, and estimated values per serving.`
+					`Skipped page nutrition because yield "${trimmedYield}" does not state a serving count${suffix}`
 				)
-			: 'Skipped page nutrition because servings were not listed on the page, and estimated values per serving.';
+			: `Skipped page nutrition because servings were not listed on the page${suffix}`;
 	}
-	return 'Skipped page nutrition because values were not per single serving, and estimated values per serving.';
+	return `Skipped page nutrition because values were not per single serving${suffix}`;
+}
+
+function skippedCaptureNutritionNote(
+	sourceRecipe: ImportedRecipeData | undefined,
+	servings: number,
+	mergeNutrition: boolean,
+	options?: CaptureAdaptationOptions
+): string | undefined {
+	return buildSkippedNutritionNote(sourceRecipe, servings, mergeNutrition, 'capture', options);
 }
 
 function normalizeCaptureAssumption(note: string): string {
@@ -3578,28 +3914,7 @@ function skippedScrapedNutritionNote(
 	servings: number,
 	mergeNutrition: boolean
 ): string | undefined {
-	if (mergeNutrition) return undefined;
-	if (!skippedStructuredNutrition.has(sourceRecipe) && !sourceRecipe.nutrition) return undefined;
-	const reason = skippedNutritionReason(sourceRecipe, servings);
-	if (reason === 'unsupported_serving_size' && sourceRecipe.servingSize) {
-		return normalizeCaptureAssumption(
-			`Skipped page nutrition for serving size "${sourceRecipe.servingSize}" because values were not per single serving; defaulted to 0 for review.`
-		);
-	}
-	if (reason === 'servings_mismatch' && sourceRecipe.servingSize) {
-		return normalizeCaptureAssumption(
-			`Skipped page nutrition for "${sourceRecipe.servingSize}" because the draft uses ${servings} servings; defaulted to 0 for review.`
-		);
-	}
-	if (reason === 'inferred_yield') {
-		const trimmedYield = sourceRecipe.yield.replace(/\s+/g, ' ').trim();
-		return trimmedYield
-			? normalizeCaptureAssumption(
-					`Skipped page nutrition because yield "${trimmedYield}" does not state a serving count; defaulted to 0 for review.`
-				)
-			: 'Skipped page nutrition because servings were not listed on the page; defaulted to 0 for review.';
-	}
-	return 'Skipped page nutrition because values were not per single serving; defaulted to 0 for review.';
+	return buildSkippedNutritionNote(sourceRecipe, servings, mergeNutrition, 'scraped');
 }
 
 function findJsonLdRecipeRecord(
