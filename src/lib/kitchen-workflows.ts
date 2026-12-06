@@ -3187,13 +3187,25 @@ export function refreshRecipeShopping(
 	state: AppState,
 	recipeId: string,
 	now: Date = new Date(),
-	options?: { force?: boolean }
+	options?: { force?: boolean; servings?: number }
 ): AppState {
 	const sourceKey = `recipe:${recipeId}`;
 	if (!options?.force && !state.shopping.some((item) => item.sourceKey === sourceKey)) return state;
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const target = state.recipes.find((recipe) => recipe.id === recipeId);
-	const additions = target ? buildShoppingList([target], state.pantry, undefined, safeNow) : [];
+	const meals =
+		target && options?.servings !== undefined
+			? [
+					{
+						id: sourceKey,
+						date: '',
+						slot: 'Dinner' as const,
+						recipeId: target.id,
+						servings: options.servings
+					}
+				]
+			: undefined;
+	const additions = target ? buildShoppingList([target], state.pantry, meals, safeNow) : [];
 	const shopping = reconcileShoppingList(
 		state.shopping,
 		additions,

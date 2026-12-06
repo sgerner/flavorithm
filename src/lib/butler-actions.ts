@@ -497,8 +497,13 @@ export function buildButlerActions(
 				share(index, `shopping:${command.id}`);
 				break;
 			case 'shopping.generate':
-				if (planIndex === undefined) planIndex = index;
-				else join(index, planIndex);
+				if (command.recipeId !== undefined) {
+					share(index, `recipe:${command.recipeId}`);
+				} else if (planIndex === undefined) {
+					planIndex = index;
+				} else {
+					join(index, planIndex);
+				}
 				break;
 			case 'preferences.update':
 				share(index, 'preferences');
@@ -516,6 +521,7 @@ export function buildButlerActions(
 		commands.forEach((command, index) => {
 			if (
 				index !== planIndex &&
+				!(command.type === 'shopping.generate' && command.recipeId !== undefined) &&
 				isButlerKitchenMutation(command) &&
 				(!hasCompletion || !isPantryWrite(command))
 			) {
@@ -1108,7 +1114,7 @@ function makeAction(
 		};
 	}
 	const plan =
-		commands.some((command) => command.type === 'shopping.generate') ||
+		commands.some((command) => command.type === 'shopping.generate' && !command.recipeId) ||
 		(commands.some((command) => command.type === 'meal.upsert') &&
 			commands.some((command) => command.type === 'recipe.upsert'));
 	const descriptions = evaluated.map((entry) => entry.description);
@@ -1357,6 +1363,19 @@ export function previewButlerCommand(
 			.join('\n');
 	}
 	if (type === 'shopping.generate') {
+		const recipeId = typeof record?.recipeId === 'string' ? record.recipeId : undefined;
+		if (recipeId) {
+			const recipe = findBatchRecipe(recipeId);
+			const title = recipe?.title ?? recipeId;
+			const servings = typeof record?.servings === 'number' ? record.servings : recipe?.servings;
+			return [
+				'Shopping list',
+				`Recipe: ${title}`,
+				servings !== undefined ? `Servings: ${servings}` : ''
+			]
+				.filter(Boolean)
+				.join('\n');
+		}
 		const startDate = typeof record?.startDate === 'string' ? record.startDate : undefined;
 		const endDate = typeof record?.endDate === 'string' ? record.endDate : undefined;
 		const weekStart = typeof record?.weekStart === 'string' ? record.weekStart : undefined;
@@ -1631,6 +1650,18 @@ function formatCommandDetail(
 				return `Remove shopping item: ${cleanInline(item.name)} · ${cleanInline(`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`)}`;
 			}
 			case 'shopping.generate': {
+				if (command.recipeId) {
+					const recipe = findRecipe(command.recipeId, lookup);
+					const recipeTitle = cleanInline(recipe?.title ?? command.recipeId);
+					const servings = command.servings ?? recipe?.servings;
+					return [
+						`Update shopping list: ${recipeTitle}`,
+						servings !== undefined ? `${servings} serving${servings === 1 ? '' : 's'}` : '',
+						'refresh from recipe and pantry'
+					]
+						.filter(Boolean)
+						.join(' · ');
+				}
 				const rangeLabel =
 					command.startDate && command.endDate
 						? command.startDate === command.endDate
@@ -1811,7 +1842,22 @@ function describe(
 			const name = findShoppingItem(command.id, lookup)?.name ?? 'Shopping item';
 			return { label: 'Remove item', title: name, summary: 'Remove from shopping list.' };
 		}
-		case 'shopping.generate':
+		case 'shopping.generate': {
+			if (command.recipeId) {
+				const recipe = findRecipe(command.recipeId, lookup);
+				const recipeTitle = recipe?.title ?? command.recipeId;
+				const servings = command.servings ?? recipe?.servings;
+				return {
+					label: 'Update shopping list',
+					title: 'Shopping list',
+					summary: [
+						recipeTitle,
+						servings !== undefined ? `${servings} ${servings === 1 ? 'serving' : 'servings'}` : ''
+					]
+						.filter(Boolean)
+						.join(' · ')
+				};
+			}
 			return {
 				label: 'Update shopping list',
 				title: 'Shopping list',
@@ -1824,6 +1870,7 @@ function describe(
 							? `Week of ${command.weekStart}`
 							: 'Refresh from your meal plan and pantry.'
 			};
+		}
 		case 'preferences.update':
 			return {
 				label: 'Update preferences',

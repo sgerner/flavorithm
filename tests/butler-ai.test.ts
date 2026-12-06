@@ -1215,3 +1215,135 @@ test('butler chat prompt documents meal.reopen and cascade-drops meal.reopen on 
 		{ type: 'shopping.generate', weekStart: '2026-10-19' }
 	]);
 });
+
+test('butler chat prompt and schema support selectedRecipeServings, selectedRecipeCompletedSteps, and single-recipe shopping.generate', async () => {
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const { ButlerCommandSchema } = await import('../src/lib/butler.ts');
+	const kitchen = createInitialState();
+	const pinned = structuredClone(kitchen.recipes[0]!);
+	pinned.id = 'herb-risotto';
+	pinned.title = 'Herb Risotto';
+	pinned.servings = 2;
+	kitchen.recipes = [pinned, ...kitchen.recipes.slice(1)];
+
+	assert.equal(ButlerCommandSchema.options.length, 18);
+	let observedSchema: any;
+	await runAIRequest(
+		{
+			...request,
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-6',
+			apiKey: 'anthropic-butler-key',
+			messages: [{ role: 'user', content: 'Add missing groceries for Herb Risotto.' }],
+			context: JSON.stringify({ ...kitchen, today: '2026-10-23' })
+		},
+		async (_url, init) => {
+			observedSchema = JSON.parse(String(init?.body)).output_config.format.schema;
+			return new Response(
+				JSON.stringify({
+					content: [
+						{
+							type: 'text',
+							text: JSON.stringify({
+								reply: 'Ready.',
+								commands: [{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 6 }]
+							})
+						}
+					]
+				}),
+				{ headers: { 'Content-Type': 'application/json' } }
+			);
+		}
+	);
+	const commandAnyOf = observedSchema.properties.commands.items.anyOf as Array<Record<string, any>>;
+	assert.equal(commandAnyOf.length, 18);
+	const shoppingGenerateVariant = commandAnyOf.find(
+		(variant) => variant.properties?.type?.const === 'shopping.generate'
+	);
+	assert.ok(shoppingGenerateVariant);
+	assert.equal(shoppingGenerateVariant.additionalProperties, false);
+	assert.equal(shoppingGenerateVariant.properties.recipeId.type, 'string');
+	assert.equal(shoppingGenerateVariant.properties.servings.type, 'integer');
+
+	const contextPayload = {
+		...kitchen,
+		selectedRecipeId: pinned.id,
+		selectedRecipeServings: 6,
+		selectedRecipeCompletedSteps: [0, 1],
+		today: '2026-10-23'
+	};
+
+	const result = (await runAIRequest(
+		{
+			...request,
+			messages: [
+				{
+					role: 'user',
+					content: 'Add missing groceries for this recipe and mark it cooked from pantry.'
+				}
+			],
+			context: JSON.stringify(contextPayload)
+		},
+		provider(
+			{
+				reply: 'I have scaled the shopping list and completion card to 6 servings.',
+				commands: [
+					{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 6 },
+					{ type: 'recipe.complete', id: 'herb-risotto', servings: 6, deductPantry: true }
+				]
+			},
+			(body) => {
+				const system = String(body.messages[0].content);
+				assert.match(system, /selectedRecipeServings/);
+				assert.match(system, /selectedRecipeCompletedSteps/);
+				assert.match(system, /recipe\.complete \(servings\)/);
+				assert.match(system, /recipe\.duplicate \(servings\)/);
+				assert.match(system, /recipe\.share \(servings\)/);
+				assert.match(system, /single-recipe shopping\.generate \(recipeId and servings\)/);
+
+				const userTurn = String(body.messages[1].content);
+				assert.match(userTurn, /"selectedRecipeId":"herb-risotto"/);
+				assert.match(userTurn, /"selectedRecipeServings":6/);
+				assert.match(userTurn, /"selectedRecipeCompletedSteps":\[0,1\]/);
+			}
+		)
+	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
+
+	assert.equal(result.droppedCommands, undefined);
+	assert.deepEqual(result.commands, [
+		{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 6 },
+		{ type: 'recipe.complete', id: 'herb-risotto', servings: 6, deductPantry: true }
+	]);
+
+	// Isolate invalid recipeId / failed meal.upsert without dropping valid single-recipe shopping.generate
+	const isolated = (await runAIRequest(
+		{
+			...request,
+			messages: [{ role: 'user', content: 'Update groceries.' }],
+			context: JSON.stringify(contextPayload)
+		},
+		provider({
+			reply: 'Prepared.',
+			commands: [
+				{
+					type: 'meal.upsert',
+					meal: {
+						id: 'bad-meal',
+						date: 'invalid-date',
+						slot: 'Dinner',
+						recipeId: pinned.id,
+						servings: 2
+					}
+				},
+				{ type: 'shopping.generate', weekStart: '2026-10-19' },
+				{ type: 'shopping.generate', recipeId: 'missing-recipe', servings: 4 },
+				{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 6 }
+			]
+		})
+	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
+
+	assert.equal(isolated.droppedCommands, 3);
+	assert.deepEqual(isolated.commands, [
+		{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 6 }
+	]);
+});
