@@ -5,7 +5,7 @@ import {
 	codexTokenExpiry,
 	codexSubscriptionFetch
 } from './codex-device.ts';
-import { ChatGPTInferenceError } from './chatgpt-inference.ts';
+import { ChatGPTInferenceError, evictChatGPTModelCatalog } from './chatgpt-inference.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { hash, randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -1144,6 +1144,7 @@ export async function disconnectChatGPTAccount(
 ): Promise<{ remoteRevoked: boolean }> {
 	if (!getChatGPTAccount(userId, accountId))
 		throw new ChatGPTOAuthError(404, 'ChatGPT account was not found.', 'chatgpt_account_not_found');
+	evictChatGPTModelCatalog(userId, accountId);
 	const leaseToken = randomUUID();
 	const coordinationDeadline = Date.now() + 20_000;
 	let coordinated = claimChatGPTRefreshLease(userId, accountId, leaseToken, Date.now() + 90_000);
@@ -1210,6 +1211,7 @@ export async function disconnectChatGPTAccount(
 			clearChatGPTCredentials(userId, accountId);
 			remoteRevoked = false;
 		}
+		evictChatGPTModelCatalog(userId, accountId);
 	}
 	return { remoteRevoked };
 }
@@ -1553,6 +1555,7 @@ async function refreshAccountAccessToken(
 				);
 			}
 			forcedRefreshCooldowns.delete(cooldownKey);
+			evictChatGPTModelCatalog(userId, account.id);
 			if (!scopes.includes('chatgpt.tokens.use.direct') && account.clientId !== CODEX_CLIENT_ID) {
 				throw new ChatGPTOAuthError(
 					403,
@@ -1593,6 +1596,7 @@ export async function forceRefreshChatGPTAccessToken(
 	accountId: string,
 	rejectedAccessToken?: string
 ): Promise<string> {
+	evictChatGPTModelCatalog(userId, accountId);
 	const key = `${userId}:${accountId}`;
 	const matchesForcedTarget = (entry: InFlightRefresh) =>
 		entry.forced &&
@@ -1628,6 +1632,7 @@ export async function forceRefreshChatGPTAccessToken(
 		return await entry.promise;
 	} finally {
 		if (refreshPromises.get(key) === entry) refreshPromises.delete(key);
+		evictChatGPTModelCatalog(userId, accountId);
 	}
 }
 
@@ -1667,7 +1672,10 @@ function clearCredentialsUnderLease(input: {
 			// Retain stored credentials on transient decryption errors.
 			return false;
 		}
-		return mayClear ? clearChatGPTCredentials(input.userId, input.accountId, leaseToken) : false;
+		if (!mayClear) return false;
+		const cleared = clearChatGPTCredentials(input.userId, input.accountId, leaseToken);
+		if (cleared) evictChatGPTModelCatalog(input.userId, input.accountId);
+		return cleared;
 	} finally {
 		releaseChatGPTRefreshLease(input.userId, input.accountId, leaseToken);
 	}
@@ -1708,6 +1716,7 @@ export function clearUnusableChatGPTCredentials(
 	accountId: string,
 	expectedAccessToken?: string
 ): void {
+	evictChatGPTModelCatalog(userId, accountId);
 	clearCredentialsUnderLease({
 		userId,
 		accountId,
@@ -1730,7 +1739,8 @@ function buildChatGPTConnection(
 	accessToken: string
 ) {
 	const account = requireConnectedAccount(getChatGPTAccount(userId, accountId));
-	if (account.clientId !== CODEX_CLIENT_ID) return { accessToken, fetcher, codex: false };
+	if (account.clientId !== CODEX_CLIENT_ID)
+		return { userId, accountId: account.id, accessToken, fetcher, codex: false };
 	const credentials = decryptAccountCredentials(userId, account);
 	if (!credentials.codexAccountId) {
 		clearMissingCodexAccountCredentials(userId, account.id);
@@ -1741,6 +1751,8 @@ function buildChatGPTConnection(
 		);
 	}
 	return {
+		userId,
+		accountId: account.id,
 		accessToken,
 		codex: true,
 		fetcher: codexSubscriptionFetch(accessToken, credentials.codexAccountId, fetcher)

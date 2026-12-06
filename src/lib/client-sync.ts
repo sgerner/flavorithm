@@ -50,8 +50,6 @@ import {
 	writePendingOwned
 } from '#lib/offline-sync.ts';
 
-type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> &
-	Partial<Pick<Storage, 'key' | 'length'>>;
 export {
 	clearDetachedHouseholdRecovery,
 	detachHouseholdStorage,
@@ -60,7 +58,18 @@ export {
 	readDetachedHouseholdRecovery,
 	type DetachedHouseholdRecovery
 };
-type SessionStorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+type StorageLike = {
+	getItem(key: string): string | null;
+	setItem(key: string, value: string): void;
+	removeItem(key: string): void;
+	key?(index: number): string | null;
+	readonly length?: number;
+};
+type SessionStorageLike = {
+	getItem(key: string): string | null;
+	setItem(key: string, value: string): void;
+	removeItem(key: string): void;
+};
 export type StageOptions = {
 	/** True only when echoing a state just pushed by `setState` from a reactive UI effect. */
 	echo?: boolean;
@@ -179,14 +188,14 @@ type ActiveContext = {
 	loading: boolean;
 	loadError: string;
 	viewState: AppState | null;
+	pending?: PendingKitchen | null;
+	hasPendingRecords: boolean;
 	viewEtag: string | null;
 	knownRemoteEtag: string | null;
 	lastCheckedAt: number | null;
 	lastRevalidatedAt: number | null;
 	deferredRemote: DeferredRemoteState | null;
 	inFlightRevalidate: InFlightRevalidate | null;
-	pending?: PendingKitchen | null;
-	hasPendingRecords: boolean;
 	pendingDurable: boolean;
 	blockedByStorage: boolean;
 	syncing: boolean;
@@ -274,7 +283,7 @@ function cloneJournalRecord(record: PendingJournalRecord): PendingJournalRecord 
 }
 const enumerableStorage = (
 	storage: StorageLike
-): storage is StorageLike & Pick<Storage, 'key' | 'length'> =>
+): storage is StorageLike & Required<Pick<StorageLike, 'key' | 'length'>> =>
 	typeof storage.length === 'number' && typeof storage.key === 'function';
 
 function randomId(): string {
@@ -884,13 +893,12 @@ export function createKitchenSync(options: {
 	// Scrub any legacy sessionStorage writer-id key without reading or adopting it: sessionStorage is
 	// cloned when duplicating a tab, so each live controller allocates its own lease-checked writerId.
 	try {
+		const globalSessionStorage = (
+			globalThis as { sessionStorage?: { removeItem?: (key: string) => void } }
+		).sessionStorage;
 		const sessionStore =
-			options.sessionStorage !== undefined
-				? options.sessionStorage
-				: typeof window !== 'undefined'
-					? window.sessionStorage
-					: globalThis.sessionStorage;
-		sessionStore?.removeItem(WRITER_STORAGE_KEY);
+			options.sessionStorage !== undefined ? options.sessionStorage : globalSessionStorage;
+		sessionStore?.removeItem?.(WRITER_STORAGE_KEY);
 	} catch {
 		// Ignore blocked or unavailable sessionStorage in sandboxed contexts.
 	}
@@ -1573,13 +1581,14 @@ export function createKitchenSync(options: {
 			loading: false,
 			loadError: '',
 			viewState: null,
+			pending: null,
+			hasPendingRecords: false,
 			viewEtag: null,
 			knownRemoteEtag: baseline?.etag ?? null,
 			lastCheckedAt: null,
 			lastRevalidatedAt: null,
 			deferredRemote: null,
 			inFlightRevalidate: null,
-			hasPendingRecords: false,
 			pendingDurable: false,
 			blockedByStorage: false,
 			syncing: false,
@@ -3554,6 +3563,7 @@ export function createKitchenSync(options: {
 		context.loading = false;
 		context.loadError = '';
 		context.deferredRemote = null;
+		context.pending = null;
 		context.memoizedAggregate = null;
 		context.hasPendingRecords = false;
 		context.pendingDurable = false;
@@ -4216,10 +4226,10 @@ export function createKitchenSync(options: {
 		restore,
 		stage,
 		sync,
+		hasPending,
 		revalidate,
 		flushDeferredRevalidation,
 		lastCheckedAt,
-		hasPending,
 		snapshot,
 		quarantined,
 		detachedRecovery,

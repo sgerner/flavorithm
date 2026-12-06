@@ -1,5 +1,6 @@
 export const SCAN_INGREDIENTS_LABEL = 'Scan ingredients';
 export const SCANNING_INGREDIENTS_LABEL = 'Scanning ingredients…';
+export const CHOOSE_ANOTHER_PHOTO_LABEL = 'Choose another photo';
 export const DICTATE_INGREDIENTS_LABEL = 'Dictate ingredients';
 export const ADD_INGREDIENTS_LABEL = 'Add ingredients';
 export const GENERATE_RECIPES_LABEL = 'Generate recipes';
@@ -8,10 +9,13 @@ export const EDIT_RECIPE_PREFERENCES_LABEL = 'Edit recipe preferences';
 export const CLOSE_DIALOG_LABEL = 'Close dialog';
 export const BASIL_CHAT_LABEL = 'Basil kitchen chat';
 export const MY_HOUSEHOLD_LABEL = 'My household';
+export const SHARE_MEAL_PLAN_LABEL = 'Share meal plan';
+export const EXPORT_CALENDAR_LABEL = 'Export calendar';
 
 export const ACTION_LABELS = {
 	scanIngredients: SCAN_INGREDIENTS_LABEL,
 	scanningIngredients: SCANNING_INGREDIENTS_LABEL,
+	chooseAnotherPhoto: CHOOSE_ANOTHER_PHOTO_LABEL,
 	dictateIngredients: DICTATE_INGREDIENTS_LABEL,
 	addIngredients: ADD_INGREDIENTS_LABEL,
 	generateRecipes: GENERATE_RECIPES_LABEL,
@@ -19,11 +23,17 @@ export const ACTION_LABELS = {
 	editRecipePreferences: EDIT_RECIPE_PREFERENCES_LABEL,
 	closeDialog: CLOSE_DIALOG_LABEL,
 	basilChat: BASIL_CHAT_LABEL,
-	myHousehold: MY_HOUSEHOLD_LABEL
+	myHousehold: MY_HOUSEHOLD_LABEL,
+	shareMealPlan: SHARE_MEAL_PLAN_LABEL,
+	exportCalendar: EXPORT_CALENDAR_LABEL
 } as const;
 
 export function scanIngredientsLabel(busy: boolean): string {
 	return busy ? SCANNING_INGREDIENTS_LABEL : SCAN_INGREDIENTS_LABEL;
+}
+
+export function pantryPhotoPickerLabel(busy: boolean, hasStagedPhoto = false): string {
+	return hasStagedPhoto ? CHOOSE_ANOTHER_PHOTO_LABEL : scanIngredientsLabel(busy);
 }
 
 export function generateRecipesLabel(busy: boolean): string {

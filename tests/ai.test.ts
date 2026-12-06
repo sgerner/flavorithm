@@ -20,6 +20,7 @@ import {
 	parseDataImage,
 	parseModelJson,
 	readPublicModelCatalogVariant,
+	resolveChatGPTModelCatalog,
 	resetPublicModelCatalogCache,
 	runAIRequest,
 	transformModelCatalog,
@@ -27,6 +28,8 @@ import {
 	validateCaptureRecipeUrl,
 	withHostAIOverride
 } from '../src/lib/server/ai.ts';
+import { codexSubscriptionFetch } from '../src/lib/server/codex-device.ts';
+import { evictChatGPTModelCatalog } from '../src/lib/server/chatgpt-inference.ts';
 
 beforeEach(() => resetPublicModelCatalogCache());
 
@@ -5511,4 +5514,558 @@ test('capture extracts PropertyValue/ItemList ingredients and QuantitativeValue 
 		async () => new Response(nestedIngredientsHtml, { headers: { 'content-type': 'text/html' } })
 	);
 	assert.match(fallbackPrompt, /Fallback Bowl/);
+});
+
+test('capture extracts social/video captions and JSON-LD fallbacks within 20,000 chars, passes metaTitle, deduplicates SSR captions, and retains empty-shell metaImage/sourceUrl on notes or photo fallback', async () => {
+	const tinyPngDataUrl =
+		'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+	// 1. YouTube VideoObject client shell with empty <body> forwards metaTitle + description caption and retains validated thumbnailUrl & og:site_name.
+	let youtubePrompt = '';
+	const youtubeVideoShell = `<!doctype html><html><head>
+		<link rel="canonical" href="https://www.youtube.com/watch?v=cap99">
+		<meta property="og:site_name" content="YouTube">
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': ['https://schema.org/VideoObject'],
+			name: 'Brown Butter Sage Gnocchi',
+			description:
+				'Pan-sear shelf-stable gnocchi in olive oil, then baste with foaming brown butter, crispy sage leaves, and lemon juice.',
+			thumbnailUrl: [
+				'https://user:pass@i.ytimg.com/vi/cap99/bad.jpg',
+				'https://i.ytimg.com/vi/cap99/hqdefault.jpg'
+			]
+		})}</script>
+	</head><body><div id="app"></div></body></html>`;
+
+	const ytCapture = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://www.youtube.com/watch?v=cap99&t=12s'
+		},
+		async (_input, init) => {
+			youtubePrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								...capturedRecipe,
+								title: 'Brown Butter Sage Gnocchi',
+								image: 'https://hallucinated.example.com/fake.jpg'
+							})
+						}
+					}
+				]
+			});
+		},
+		async () => new Response(youtubeVideoShell, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.match(
+		youtubePrompt,
+		/Page title metadata from the fetched page: "Brown Butter Sage Gnocchi"/
+	);
+	assert.match(youtubePrompt, /Pan-sear shelf-stable gnocchi/);
+	assert.equal(ytCapture.recipe.source, 'https://www.youtube.com/watch?v=cap99');
+	assert.equal(ytCapture.recipe.sourceName, 'YouTube');
+	assert.equal(ytCapture.recipe.image, 'https://i.ytimg.com/vi/cap99/hqdefault.jpg');
+	assert.equal(ytCapture.recipe.provenance, 'web-import');
+
+	// 2. Instagram SocialMediaPosting / Article fallback places caption ahead of sparse body chrome, caps combined text at 20,000 chars, and deduplicates SSR-repeated captions.
+	const longSocialCaption = `Whipped feta dip with hot honey and pistachios! ${'c'.repeat(19_960)}`;
+	const socialSparseHtml = `<!doctype html><html><head>
+		<meta property="og:title" content="Whipped Feta Dip">
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'SocialMediaPosting',
+			articleBody: longSocialCaption,
+			image: { '@type': 'ImageObject', contentUrl: 'https://cdn.example.test/feta-dip.jpg' }
+		})}</script>
+	</head><body><div>Sign up to see photos and videos from friends • BODY_CHROME_TAIL</div></body></html>`;
+
+	let socialPrompt = '';
+	const socialCapture = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://social.example.test/p/feta-dip'
+		},
+		async (_input, init) => {
+			socialPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
+			});
+		},
+		async () => new Response(socialSparseHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.match(socialPrompt, /Page title metadata from the fetched page: "Whipped Feta Dip"/);
+	const readableTextMatch =
+		/Readable text from the fetched page: ("[\s\S]*")\nCanonical source URL/.exec(socialPrompt);
+	assert.ok(readableTextMatch);
+	const socialReadable = JSON.parse(readableTextMatch[1]) as string;
+	assert.equal(socialReadable.length, 20_000);
+	assert.match(socialReadable, /^Whipped Feta Dip\n\nWhipped feta dip with hot honey/);
+	assert.equal(socialReadable.includes('BODY_CHROME_TAIL'), false);
+	assert.equal(socialCapture.recipe.image, 'https://cdn.example.test/feta-dip.jpg');
+
+	const repeatedBlogCaption =
+		'Char sweet corn in a dry cast-iron skillet and toss with lime crema.';
+	const ssrBlogHtml = `<!doctype html><html><head>
+		<meta property="og:title" content="Skillet Street Corn">
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'BlogPosting',
+			headline: 'Skillet Street Corn',
+			description: repeatedBlogCaption
+		})}</script>
+	</head><body><main><h1>Skillet Street Corn</h1><p>${repeatedBlogCaption}</p></main></body></html>`;
+	let ssrBlogPrompt = '';
+	await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://blog.example.test/street-corn'
+		},
+		async (_input, init) => {
+			ssrBlogPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
+			});
+		},
+		async () => new Response(ssrBlogHtml, { headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(ssrBlogPrompt.split(repeatedBlogCaption).length - 1, 1);
+
+	// 3. Standalone empty shell (even with og:title and og:image) rejects with HTTP 422 and 0 model calls,
+	//    while accompanying photo OR notes retains loadedPage.metaImage and canonical loadedPage.sourceUrl.
+	const emptyReelShell = `<!doctype html><html><head>
+		<link rel="canonical" href="https://social.example.test/reel/shell-42">
+		<meta property="og:site_name" content="Instagram">
+		<meta property="og:title" content="Instagram">
+		<meta property="og:image" content="https://cdn.example.test/reel-shell-42.jpg">
+	</head><body><div id="root"></div></body></html>`;
+
+	let emptyShellModelCalls = 0;
+	await assert.rejects(
+		runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'capture-key',
+				url: 'https://social.example.test/reel/shell-42?utm_source=ig'
+			},
+			async () => {
+				emptyShellModelCalls += 1;
+				return jsonResponse({
+					choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
+				});
+			},
+			async () => new Response(emptyReelShell, { headers: { 'content-type': 'text/html' } })
+		),
+		(err: unknown) =>
+			err instanceof AIRequestError &&
+			err.status === 422 &&
+			/does not contain readable recipe content/i.test(err.message)
+	);
+	assert.equal(emptyShellModelCalls, 0);
+
+	const photoWithEmptyShell = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4o-mini',
+			apiKey: 'capture-key',
+			url: 'https://social.example.test/reel/shell-42?utm_source=ig',
+			image: tinyPngDataUrl
+		},
+		async () =>
+			jsonResponse({ choices: [{ message: { content: JSON.stringify(capturedRecipe) } }] }),
+		async () => new Response(emptyReelShell, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.equal(photoWithEmptyShell.recipe.source, 'https://social.example.test/reel/shell-42');
+	assert.equal(photoWithEmptyShell.recipe.image, 'https://cdn.example.test/reel-shell-42.jpg');
+	assert.equal(photoWithEmptyShell.recipe.sourceName, 'Instagram');
+	assert.equal(photoWithEmptyShell.recipe.provenance, 'ai-generated');
+	assert.ok(
+		photoWithEmptyShell.assumptions.some((note: string) =>
+			/Could not read the linked webpage/i.test(note)
+		)
+	);
+});
+
+test('resolveChatGPTModelCatalog caches raw account models by transport and hashed credential, clones lists, survives models.dev outage without poisoning cache, and rebinds Codex transport cleanly', async () => {
+	let publicCatalogCalls = 0;
+	let siwcModelsCalls = 0;
+	let codexModelsCalls = 0;
+	let failPublicCatalog = true;
+	let modelVersion = 'v1';
+
+	const baseFetch: typeof fetch = async (input, init) => {
+		const url = String(input);
+		if (url === 'https://models.dev/api.json') {
+			publicCatalogCalls += 1;
+			if (failPublicCatalog) {
+				return new Response('models.dev outage', { status: 503 });
+			}
+			return jsonResponse({
+				openai: {
+					name: 'OpenAI',
+					models: {
+						'gpt-5-codex': {
+							name: 'GPT-5 Codex',
+							reasoning: true,
+							reasoning_options: [{ type: 'effort', values: ['low', 'medium', 'high'] }],
+							modalities: { input: ['text', 'image'], output: ['text'] }
+						}
+					}
+				}
+			});
+		}
+		if (url === 'https://api.openai.com/v1/models') {
+			siwcModelsCalls += 1;
+			return jsonResponse({
+				models: [
+					{
+						slug: 'gpt-5-codex',
+						display_name: `SIWC ${modelVersion}`,
+						visibility: 'list',
+						input_modalities: ['text', 'image']
+					}
+				]
+			});
+		}
+		if (url === 'https://chatgpt.com/backend-api/codex/models?client_version=0.164.0') {
+			codexModelsCalls += 1;
+			const headers = new Headers(init?.headers);
+			assert.equal(headers.get('ChatGPT-Account-Id'), 'codex-org-1');
+			assert.equal(headers.get('Authorization'), 'Bearer secret-token-1');
+			return jsonResponse({
+				models: [
+					{
+						slug: 'gpt-5-codex',
+						display_name: `Codex ${modelVersion}`,
+						visibility: 'list',
+						input_modalities: ['text', 'image']
+					}
+				]
+			});
+		}
+		throw new Error(`Unexpected fetch URL: ${url}`);
+	};
+
+	const loadPublic = () => getPublicModelCatalog(baseFetch);
+
+	// 1. Cold call during models.dev outage returns unenriched raw models AND caches raw account models without caching the outage.
+	const unenriched = await resolveChatGPTModelCatalog(
+		'secret-token-1',
+		baseFetch,
+		loadPublic,
+		undefined,
+		undefined,
+		{
+			userId: 'user-1',
+			accountId: 'acct-1',
+			codex: false
+		}
+	);
+	assert.equal(publicCatalogCalls, 1);
+	assert.equal(siwcModelsCalls, 1);
+	assert.equal(unenriched.providers[0]?.models[0]?.id, 'gpt-5-codex');
+	assert.equal(unenriched.providers[0]?.models[0]?.name, 'SIWC v1');
+	assert.equal(unenriched.providers[0]?.models[0]?.reasoning, undefined);
+
+	// 2. When models.dev recovers, warm call enriches the cached raw models without re-querying /v1/models.
+	failPublicCatalog = false;
+	const enriched = await resolveChatGPTModelCatalog(
+		'secret-token-1',
+		baseFetch,
+		loadPublic,
+		undefined,
+		undefined,
+		{
+			userId: 'user-1',
+			accountId: 'acct-1',
+			codex: false
+		}
+	);
+	assert.equal(publicCatalogCalls, 2);
+	assert.equal(siwcModelsCalls, 1, 'warm account catalog must not re-query /v1/models');
+	assert.deepEqual(enriched.providers[0]?.models[0]?.reasoning?.efforts, ['low', 'medium', 'high']);
+
+	// 3. Mutating returned model array or nested reasoning efforts never mutates the cached raw catalog.
+	enriched.providers[0]!.models[0]!.name = 'MUTATED';
+	enriched.providers[0]!.models[0]!.reasoning!.efforts.push('xhigh');
+	enriched.providers[0]!.models.pop();
+
+	const afterMutation = await resolveChatGPTModelCatalog(
+		'secret-token-1',
+		baseFetch,
+		loadPublic,
+		undefined,
+		undefined,
+		{
+			userId: 'user-1',
+			accountId: 'acct-1',
+			codex: false
+		}
+	);
+	assert.equal(siwcModelsCalls, 1);
+	assert.equal(afterMutation.providers[0]?.models.length, 1);
+	assert.equal(afterMutation.providers[0]?.models[0]?.name, 'SIWC v1');
+	assert.deepEqual(afterMutation.providers[0]?.models[0]?.reasoning?.efforts, [
+		'low',
+		'medium',
+		'high'
+	]);
+
+	// 4. Codex subscription transport with identical userId/accountId/token uses a distinct transport key and never hits SIWC /v1/models.
+	const codexFetcher = codexSubscriptionFetch('secret-token-1', 'codex-org-1', baseFetch);
+	const abortController = new AbortController();
+	const codexModels = await resolveChatGPTModelCatalog(
+		'secret-token-1',
+		codexFetcher,
+		loadPublic,
+		undefined,
+		abortController.signal,
+		{
+			userId: 'user-1',
+			accountId: 'acct-1',
+			codex: true
+		}
+	);
+	assert.equal(codexModelsCalls, 1);
+	assert.equal(siwcModelsCalls, 1, 'Codex catalog fetch must never hit api.openai.com/v1/models');
+	assert.equal(codexModels.providers[0]?.models[0]?.name, 'Codex v1');
+	assert.deepEqual(codexModels.providers[0]?.models[0]?.reasoning?.efforts, [
+		'low',
+		'medium',
+		'high'
+	]);
+
+	// 5. refresh: true bypasses and replaces the cached raw account catalog.
+	modelVersion = 'v2';
+	const refreshed = await resolveChatGPTModelCatalog(
+		'secret-token-1',
+		baseFetch,
+		loadPublic,
+		undefined,
+		undefined,
+		{
+			userId: 'user-1',
+			accountId: 'acct-1',
+			codex: false,
+			refresh: true
+		}
+	);
+	assert.equal(siwcModelsCalls, 2);
+	assert.equal(refreshed.providers[0]?.models[0]?.name, 'SIWC v2');
+
+	const warmAfterRefresh = await resolveChatGPTModelCatalog(
+		'secret-token-1',
+		baseFetch,
+		loadPublic,
+		undefined,
+		undefined,
+		{
+			userId: 'user-1',
+			accountId: 'acct-1',
+			codex: false
+		}
+	);
+	assert.equal(siwcModelsCalls, 2);
+	assert.equal(warmAfterRefresh.providers[0]?.models[0]?.name, 'SIWC v2');
+
+	// 6. evictChatGPTModelCatalog and resetPublicModelCatalogCache clear cached account entries immediately.
+	evictChatGPTModelCatalog('user-1', 'acct-1');
+	await resolveChatGPTModelCatalog(
+		'secret-token-1',
+		codexFetcher,
+		loadPublic,
+		undefined,
+		undefined,
+		{
+			userId: 'user-1',
+			accountId: 'acct-1',
+			codex: true
+		}
+	);
+	assert.equal(codexModelsCalls, 2);
+
+	resetPublicModelCatalogCache();
+	await resolveChatGPTModelCatalog('secret-token-1', baseFetch, loadPublic, undefined, undefined, {
+		userId: 'user-1',
+		accountId: 'acct-1',
+		codex: false
+	});
+	assert.equal(siwcModelsCalls, 3);
+});
+
+test('runAIRequest with ChatGPT reasoning overrides validates basics before catalog calls, coalesces 5 concurrent cold lookups, and isolates caller aborts', async () => {
+	let publicCatalogCalls = 0;
+	let openAIModelsCalls = 0;
+	let openAIModelsSignalAborted = false;
+	let inferenceCalls = 0;
+
+	let releaseModels!: (response: Response) => void;
+	const modelsGate = new Promise<Response>((resolve) => {
+		releaseModels = resolve;
+	});
+	let releaseCatalog!: (response: Response) => void;
+	const catalogGate = new Promise<Response>((resolve) => {
+		releaseCatalog = resolve;
+	});
+
+	const startedUrls: string[] = [];
+	const baseFetch: typeof fetch = async (input, init) => {
+		const url = String(input);
+		startedUrls.push(url);
+		if (url === 'https://models.dev/api.json') {
+			publicCatalogCalls += 1;
+			return catalogGate;
+		}
+		if (url === 'https://api.openai.com/v1/models') {
+			openAIModelsCalls += 1;
+			init?.signal?.addEventListener('abort', () => {
+				openAIModelsSignalAborted = true;
+			});
+			return modelsGate;
+		}
+		if (url === 'https://api.openai.com/v1/responses') {
+			inferenceCalls += 1;
+			assert.deepEqual(JSON.parse(String(init?.body)).reasoning, { effort: 'high' });
+			const ssePayload = { recipes: [generatedRecipe] };
+			return new Response(
+				`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: JSON.stringify(ssePayload) })}\n\n` +
+					`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed' } })}\n\n`,
+				{ headers: { 'content-type': 'text/event-stream' } }
+			);
+		}
+		throw new Error(`Unexpected fetch URL: ${url}`);
+	};
+
+	const sharedConnection = {
+		userId: 'user-coalesce',
+		accountId: 'acct-coalesce',
+		accessToken: 'chatgpt-token',
+		catalogFetcher: baseFetch
+	};
+
+	// 1. Invalid basics fail before starting loadPublicCatalog or listChatGPTModels.
+	await assert.rejects(
+		() =>
+			runAIRequest(
+				{
+					action: 'generate',
+					provider: 'chatgpt',
+					model: '   ',
+					prompt: 'dinner',
+					reasoning: { effort: 'high' }
+				},
+				baseFetch,
+				undefined,
+				sharedConnection
+			),
+		(err: unknown) => err instanceof AIRequestError && err.status === 400
+	);
+	assert.equal(publicCatalogCalls, 0);
+	assert.equal(openAIModelsCalls, 0);
+
+	// 2. Five concurrent cold reasoning-override calls coalesce onto 1 /v1/models request and overlap models.dev.
+	const controllers = Array.from({ length: 5 }, () => new AbortController());
+	const requests = controllers.map((controller, idx) =>
+		runAIRequest(
+			{
+				action: 'generate',
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				prompt: `weeknight dinner ${idx}`,
+				pantry: [],
+				preferences: createInitialState().preferences,
+				reasoning: { effort: 'high' }
+			},
+			baseFetch,
+			undefined,
+			sharedConnection,
+			controller.signal
+		)
+	);
+
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.equal(publicCatalogCalls, 1);
+	assert.equal(openAIModelsCalls, 1);
+	assert.deepEqual(startedUrls.slice(0, 2), [
+		'https://models.dev/api.json',
+		'https://api.openai.com/v1/models'
+	]);
+
+	// Aborting caller #0 rejects caller #0 with 499 while keeping the shared upstream fetch alive for callers #1..#4.
+	controllers[0]!.abort();
+	await assert.rejects(
+		() => requests[0]!,
+		(err: unknown) =>
+			err instanceof AIRequestError && err.status === 499 && err.code === 'request_cancelled'
+	);
+	assert.equal(openAIModelsSignalAborted, false);
+
+	releaseCatalog(
+		jsonResponse({
+			openai: {
+				name: 'OpenAI',
+				models: {
+					'gpt-5-codex': {
+						name: 'GPT-5 Codex',
+						reasoning: true,
+						reasoning_options: [{ type: 'effort', values: ['low', 'medium', 'high'] }],
+						modalities: { input: ['text', 'image'], output: ['text'] }
+					}
+				}
+			}
+		})
+	);
+	releaseModels(
+		jsonResponse({
+			models: [
+				{
+					slug: 'gpt-5-codex',
+					display_name: 'GPT-5 Codex',
+					visibility: 'list',
+					input_modalities: ['text', 'image']
+				}
+			]
+		})
+	);
+
+	const siblingResults = await Promise.all(requests.slice(1));
+	assert.equal(siblingResults.length, 4);
+	assert.equal(inferenceCalls, 4);
+	assert.equal(openAIModelsCalls, 1);
+
+	// Warm subsequent reasoning-override call performs 0 additional /v1/models calls.
+	await runAIRequest(
+		{
+			action: 'generate',
+			provider: 'chatgpt',
+			model: 'gpt-5-codex',
+			prompt: 'warm reasoning prompt',
+			pantry: [],
+			preferences: createInitialState().preferences,
+			reasoning: { effort: 'high' }
+		},
+		baseFetch,
+		undefined,
+		sharedConnection
+	);
+	assert.equal(openAIModelsCalls, 1);
+	assert.equal(inferenceCalls, 5);
 });

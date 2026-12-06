@@ -53,13 +53,13 @@ function renderSyncStatusHtml(props: {
 	pending: boolean;
 	syncing: boolean;
 	conflicts: SyncConflict[];
-	lastCheckedAt?: number | null;
-	now?: number;
-	revalidating?: boolean;
-	sessionExpired?: boolean;
-	signIn?: () => void;
 	error?: string;
 	review?: boolean;
+	lastCheckedAt?: number | null;
+	revalidating?: boolean;
+	now?: number;
+	sessionExpired?: boolean;
+	signIn?: () => void;
 }): string {
 	const SyncStatusServer = loadSvelteServerComponent(
 		syncStatusServerJs,

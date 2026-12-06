@@ -22,6 +22,11 @@ export type ChatGPTAccountSummary = {
 	id: string;
 	connected: boolean;
 	planEnabled: boolean;
+	updatedAt?: number;
+};
+
+export type AccountCatalogPayload = {
+	providers: Array<{ models: ConnectionModel[] }>;
 };
 
 export type ChatGPTConnectionSummary = {
@@ -183,6 +188,190 @@ export function entitledChatGPTAccountId(
 	return account?.connected && account.planEnabled ? account.id : null;
 }
 
+/** Build a stable client cache key for a signed-in user's ChatGPT account catalog snapshot. */
+export function formatAccountCatalogKey(
+	userId: string,
+	accountId: string,
+	updatedAt?: number | null
+): string {
+	return JSON.stringify([userId, accountId, updatedAt ?? null]);
+}
+
+/** Return the entitled ChatGPT account catalog key `(userId, accountId, updatedAt)` when active. */
+export function entitledChatGPTAccountKey(
+	userId: string | null | undefined,
+	preferences: Pick<Preferences, 'provider' | 'chatgptAccountId' | 'usePersonalAI'>,
+	accounts: ChatGPTAccountSummary[],
+	host?: { model: string } | null
+): string | null {
+	if (!userId) return null;
+	const accountId = entitledChatGPTAccountId(preferences, accounts, host);
+	if (!accountId) return null;
+	const account = accounts.find((candidate) => candidate.id === accountId);
+	return account ? formatAccountCatalogKey(userId, accountId, account.updatedAt) : null;
+}
+
+function cloneConnectionModels(models: ConnectionModel[]): ConnectionModel[] {
+	return models.map((model) => ({
+		...model,
+		...(model.reasoning
+			? {
+					reasoning: {
+						...model.reasoning,
+						efforts: [...model.reasoning.efforts]
+					}
+				}
+			: {})
+	}));
+}
+
+function cloneAccountCatalogPayload(payload: AccountCatalogPayload): AccountCatalogPayload {
+	return {
+		providers: Array.isArray(payload?.providers)
+			? payload.providers.map((provider) => ({
+					...provider,
+					models: Array.isArray(provider?.models) ? cloneConnectionModels(provider.models) : []
+				}))
+			: []
+	};
+}
+
+export type AccountCatalogCache = {
+	peek: (
+		userId: string | null | undefined,
+		accountId: string | null | undefined,
+		updatedAt?: number | null
+	) => ConnectionModel[] | null;
+	has: (
+		userId: string | null | undefined,
+		accountId: string | null | undefined,
+		updatedAt?: number | null
+	) => boolean;
+	fetch: (options: {
+		userId: string;
+		accountId: string;
+		updatedAt?: number | null;
+		force?: boolean;
+		request: () => Promise<AccountCatalogPayload>;
+	}) => Promise<AccountCatalogPayload>;
+	reconcile: (userId: string | null | undefined, accounts: ChatGPTAccountSummary[]) => void;
+	evictAccount: (userId: string | null | undefined, accountId: string | null | undefined) => void;
+	clear: () => void;
+};
+
+/**
+ * Guard and coalesce client ChatGPT account catalog fetches by `(userId, accountId, updatedAt)`.
+ * Rejected in-flight requests are evicted immediately without caching errors, and stale completions
+ * after `reconcile`, `evictAccount`, or `clear` never repopulate the cache.
+ */
+export function createAccountCatalogCache(): AccountCatalogCache {
+	const entries = new Map<string, AccountCatalogPayload>();
+	const inFlight = new Map<string, Promise<AccountCatalogPayload>>();
+	const invalidatedTasks = new WeakSet<Promise<AccountCatalogPayload>>();
+	let generation = 0;
+
+	const parseKeyParts = (key: string): [string, string, number | null] | null => {
+		try {
+			const parsed = JSON.parse(key);
+			return Array.isArray(parsed) && parsed.length === 3
+				? (parsed as [string, string, number | null])
+				: null;
+		} catch {
+			return null;
+		}
+	};
+
+	const dropKey = (key: string) => {
+		entries.delete(key);
+		const pending = inFlight.get(key);
+		if (pending) {
+			invalidatedTasks.add(pending);
+			inFlight.delete(key);
+		}
+	};
+
+	return {
+		peek(userId, accountId, updatedAt) {
+			if (!userId || !accountId) return null;
+			const cached = entries.get(formatAccountCatalogKey(userId, accountId, updatedAt));
+			if (!cached) return null;
+			return Array.isArray(cached.providers?.[0]?.models)
+				? cloneConnectionModels(cached.providers[0].models)
+				: [];
+		},
+		has(userId, accountId, updatedAt) {
+			if (!userId || !accountId) return false;
+			return entries.has(formatAccountCatalogKey(userId, accountId, updatedAt));
+		},
+		fetch({ userId, accountId, updatedAt, force = false, request }) {
+			const key = formatAccountCatalogKey(userId, accountId, updatedAt);
+			if (!force) {
+				const cached = entries.get(key);
+				if (cached) return Promise.resolve(cloneAccountCatalogPayload(cached));
+				const existing = inFlight.get(key);
+				if (existing) return existing.then(cloneAccountCatalogPayload);
+			} else {
+				dropKey(key);
+			}
+			const fetchGeneration = generation;
+			let tracked!: Promise<AccountCatalogPayload>;
+			tracked = (async () => {
+				try {
+					const raw = await request();
+					const normalized = cloneAccountCatalogPayload(raw);
+					if (generation === fetchGeneration && !invalidatedTasks.has(tracked)) {
+						entries.set(key, normalized);
+					}
+					return cloneAccountCatalogPayload(normalized);
+				} finally {
+					if (inFlight.get(key) === tracked) {
+						inFlight.delete(key);
+					}
+				}
+			})();
+			inFlight.set(key, tracked);
+			return tracked;
+		},
+		reconcile(userId, accounts) {
+			if (!userId) {
+				generation++;
+				entries.clear();
+				inFlight.clear();
+				return;
+			}
+			const validKeys = new Set<string>();
+			for (const account of accounts) {
+				if (account.id !== HOST_CONNECTION_ID && account.connected && account.planEnabled) {
+					validKeys.add(formatAccountCatalogKey(userId, account.id, account.updatedAt));
+				}
+			}
+			for (const key of [...entries.keys()]) {
+				if (!validKeys.has(key)) entries.delete(key);
+			}
+			for (const [key, pending] of [...inFlight.entries()]) {
+				if (!validKeys.has(key)) {
+					invalidatedTasks.add(pending);
+					inFlight.delete(key);
+				}
+			}
+		},
+		evictAccount(userId, accountId) {
+			if (!userId || !accountId) return;
+			for (const key of new Set([...entries.keys(), ...inFlight.keys()])) {
+				const parts = parseKeyParts(key);
+				if (parts && parts[0] === userId && parts[1] === accountId) {
+					dropKey(key);
+				}
+			}
+		},
+		clear() {
+			generation++;
+			entries.clear();
+			inFlight.clear();
+		}
+	};
+}
+
 /**
  * Hydrate a signed-in session after GET /api/auth confirms the user:
  * - Fetches /api/state and (unless returning from ChatGPT OAuth) /api/connections/chatgpt in parallel.
@@ -225,6 +414,7 @@ export async function runConcurrentModelCatalog(options: {
 	skipPublicCatalog?: boolean;
 	isCurrent: () => boolean;
 	getEntitledAccountId: () => string | null;
+	getEntitledAccountKey?: () => string | null;
 	fetchPublicCatalog: () => Promise<{ providers: CatalogProvider[] }>;
 	fetchAccountCatalog: (
 		accountId: string
@@ -235,7 +425,9 @@ export async function runConcurrentModelCatalog(options: {
 		queriedAccountId: string | null;
 	}) => void | Promise<void>;
 }): Promise<void> {
+	const readAccountKey = () => options.getEntitledAccountKey?.() ?? options.getEntitledAccountId();
 	let queriedAccountId = options.getEntitledAccountId();
+	let queriedAccountKey = queriedAccountId ? readAccountKey() : null;
 	const catalogTask: Promise<SettledValue<{ providers: CatalogProvider[] } | null>> =
 		options.skipPublicCatalog
 			? Promise.resolve({ status: 'fulfilled' as const, value: null })
@@ -254,11 +446,14 @@ export async function runConcurrentModelCatalog(options: {
 			connectionError = connResult.reason;
 		} else {
 			const nextAccountId = options.getEntitledAccountId();
-			if (nextAccountId && nextAccountId !== queriedAccountId) {
+			const nextAccountKey = nextAccountId ? readAccountKey() : null;
+			if (nextAccountId && nextAccountKey !== queriedAccountKey) {
 				queriedAccountId = nextAccountId;
+				queriedAccountKey = nextAccountKey;
 				accountTask = settle(options.fetchAccountCatalog(nextAccountId));
 			} else if (!nextAccountId) {
 				queriedAccountId = null;
+				queriedAccountKey = null;
 				accountTask = null;
 			}
 		}
@@ -474,16 +669,38 @@ export function runSampleCleanupWorkflow(options: {
 	return true;
 }
 
+const baselineNewUserKitchen = sanitizeKitchenState(createNewUserState());
+
+/**
+ * Return true when a guest kitchen contains user-added or edited pantry items, recipes, meals,
+ * or shopping list entries beyond untouched starter sample data.
+ */
+export function hasGuestKitchenEdits(kitchen: AppState, now?: Date): boolean {
+	const cleaned = clearSampleData(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))), now);
+	if (cleaned.pantry.length > 0) return true;
+	if (cleaned.meals.length > 0) return true;
+	if (cleaned.shopping.length > 0) return true;
+	if (cleaned.dismissedShopping && Object.keys(cleaned.dismissedShopping).length > 0) return true;
+	const normalizeRecipes = (recipes: AppState['recipes']) =>
+		recipes.map(({ rating: _rating, ...recipe }) => recipe);
+	return !canonicalEqual(
+		normalizeRecipes(cleaned.recipes),
+		normalizeRecipes(baselineNewUserKitchen.recipes)
+	);
+}
+
 /**
  * Sanitize and strip untouched sample records from a guest kitchen before local registration,
- * or return null for sign-in so guest items never leak into an existing account.
+ * or return null for sign-in or invite-code registration so guest items never leak into a shared household.
  */
 export function prepareGuestKitchenForAuth(
 	authMode: string,
 	kitchen: AppState,
-	now?: Date
+	now?: Date,
+	inviteCode?: string
 ): AppState | null {
 	if (authMode !== 'register') return null;
+	if (inviteCode?.trim()) return null;
 	return clearSampleData(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))), now);
 }
 
@@ -493,6 +710,7 @@ export function prepareGuestKitchenForAuth(
  */
 export async function runLocalAuthenticateWorkflow(options: {
 	authMode: string;
+	inviteCode?: string;
 	getKitchen: () => AppState;
 	authenticateRequest: () => Promise<{
 		user: User;
@@ -513,10 +731,12 @@ export async function runLocalAuthenticateWorkflow(options: {
 	failStateLoad: (message: string) => void;
 	now?: Date;
 }): Promise<{ user: User; guestKitchen: AppState | null; stateLoaded: boolean }> {
+	const redeemingInvite = options.authMode === 'register' && Boolean(options.inviteCode?.trim());
 	const guestKitchen = prepareGuestKitchenForAuth(
 		options.authMode,
 		options.getKitchen(),
-		options.now
+		options.now,
+		options.inviteCode
 	);
 	const newAccountBaseline = guestKitchen ? createNewUserState() : undefined;
 	const result = await options.authenticateRequest();
@@ -531,6 +751,8 @@ export async function runLocalAuthenticateWorkflow(options: {
 		if (!options.hasSyncError()) {
 			options.clearGuestStorage();
 		}
+	} else if (redeemingInvite) {
+		options.clearGuestStorage();
 	}
 	let stateLoaded = false;
 	try {

@@ -61,6 +61,7 @@ const {
 	resolveClosedDialog,
 	resolveClosedVoiceContinuation,
 	resolveVoicePostAuth,
+	splitQuickShoppingSegments,
 	VoiceCapture
 } = await import('../src/lib/voice-capture.ts');
 const { MAX_WAV_BYTES, voiceProviders } = await import('../src/lib/voice-config.ts');
@@ -723,6 +724,154 @@ test('parseQuickShoppingItems delegates to canonical domain units, supports mixe
 			items: [],
 			error: 'Enter a quantity above zero.'
 		}
+	);
+});
+
+test('splitQuickShoppingSegments and parseQuickShoppingItems scan brackets linearly and preserve delimiter semantics', () => {
+	assert.deepEqual(splitQuickShoppingSegments(''), []);
+	assert.deepEqual(splitQuickShoppingSegments(' , ; \r\n '), []);
+	assert.deepEqual(
+		splitQuickShoppingSegments('spinach, 200g pasta; 2 eggs [Dairy, eggs;\r\nfresh]'),
+		['spinach', '200g pasta', '2 eggs [Dairy, eggs;\r\nfresh]']
+	);
+	assert.deepEqual(splitQuickShoppingSegments('2 eggs, milk ] extra, 3 apples'), [
+		'2 eggs, milk ] extra',
+		'3 apples'
+	]);
+	assert.deepEqual(splitQuickShoppingSegments('2 eggs [Dairy, 3 apples; 1 lemon'), [
+		'2 eggs [Dairy',
+		'3 apples',
+		'1 lemon'
+	]);
+	assert.deepEqual(splitQuickShoppingSegments('2 eggs [Dairy, 3 apples [Produce]'), [
+		'2 eggs [Dairy',
+		'3 apples [Produce]'
+	]);
+
+	// Exact parity with the former delimiter-lookahead behavior across deterministic randomized strings
+	const alphabet = ['a', '1', ' ', ',', ';', '\r', '\n', '[', ']', '.'];
+	let seed = 0x5f3759df;
+	const nextIndex = (max: number) => {
+		seed = (seed * 1664525 + 1013904223) >>> 0;
+		return seed % max;
+	};
+	for (let trial = 0; trial < 500; trial++) {
+		const len = nextIndex(28);
+		let sample = '';
+		for (let j = 0; j < len; j++) sample += alphabet[nextIndex(alphabet.length)];
+		const expected = sample
+			.split(/[,;\r\n]+(?![^\[\]]*\])/)
+			.map((segment) => segment.trim())
+			.filter(Boolean);
+		assert.deepEqual(splitQuickShoppingSegments(sample), expected);
+		assert.deepEqual(voiceConfigMod.splitQuickShoppingSegments(sample), expected);
+	}
+
+	// Delimiter runs before an unmatched ] stay unsplit; delimiter runs after ] split normally
+	let unmatchedCloseId = 0;
+	assert.deepEqual(
+		parseQuickShoppingItems('2 eggs, milk ] extra, 3 apples', () => `uc-${++unmatchedCloseId}`),
+		{
+			items: [
+				{ id: 'uc-1', name: 'eggs, milk ] extra', quantity: 2, unit: 'each', checked: false },
+				{ id: 'uc-2', name: 'apples', quantity: 3, unit: 'each', checked: false }
+			]
+		}
+	);
+
+	// Delimiter runs after an unclosed [ without a later ] split normally when bracketCursor hits input.length
+	let unclosedOpenId = 0;
+	assert.deepEqual(
+		parseQuickShoppingItems('2 eggs [Dairy, 3 apples', () => `uo-${++unclosedOpenId}`),
+		{
+			items: [
+				{ id: 'uo-1', name: '[Dairy', quantity: 2, unit: 'each', checked: false },
+				{ id: 'uo-2', name: 'apples', quantity: 3, unit: 'each', checked: false }
+			]
+		}
+	);
+	let unclosedProduceId = 0;
+	assert.deepEqual(
+		parseQuickShoppingItems('2 avocados [Produce, 3 apples', () => `up-${++unclosedProduceId}`),
+		{
+			items: [
+				{ id: 'up-1', name: 'avocados [Produce', quantity: 2, unit: 'each', checked: false },
+				{ id: 'up-2', name: 'apples', quantity: 3, unit: 'each', checked: false }
+			]
+		}
+	);
+
+	// Preparation clauses and comma-grouped thousands are NOT merged by pantry heuristics
+	let prepId = 0;
+	assert.deepEqual(
+		parseQuickShoppingItems('1 onion, finely chopped', () => `prep-${++prepId}`),
+		{
+			items: [
+				{ id: 'prep-1', name: 'onion', quantity: 1, unit: 'each', checked: false },
+				{ id: 'prep-2', name: 'finely chopped', quantity: 1, unit: 'each', checked: false }
+			]
+		}
+	);
+	assert.deepEqual(parseQuickShoppingItems('1,000 ml milk'), {
+		items: [],
+		error: 'Enter a quantity above zero.'
+	});
+
+	// Multi-part [Oils, condiments] categories remain protected across list delimiters
+	let multiCatId = 0;
+	assert.deepEqual(
+		parseQuickShoppingItems('tahini [Oils, condiments], 2 lemons [Produce]', {
+			split: true,
+			createId: () => `mc-${++multiCatId}`
+		}),
+		{
+			items: [
+				{
+					id: 'mc-1',
+					name: 'tahini',
+					quantity: 1,
+					unit: 'each',
+					checked: false,
+					category: 'Oils, condiments'
+				},
+				{
+					id: 'mc-2',
+					name: 'lemons',
+					quantity: 2,
+					unit: 'each',
+					checked: false,
+					category: 'Produce'
+				}
+			]
+		}
+	);
+
+	// 2,000-character transcripts before an unmatched ] stay linear (< 50 ms total instead of 500-2,000+ ms)
+	const dictated2000 = `${'1 egg, '.repeat(285).slice(0, 1994)}milk ]`;
+	const delimiters2000 = `${','.repeat(1999)}]`;
+	const mixedBrackets2000 = `${'1 lemon; '.repeat(222).slice(0, 1984)}milk ], 3 apples`;
+	assert.equal(dictated2000.length, 2000);
+	assert.equal(delimiters2000.length, 2000);
+	assert.equal(mixedBrackets2000.length, 2000);
+
+	const perfStart = performance.now();
+	const splitDictated = splitQuickShoppingSegments(dictated2000);
+	const parsedDictated = parseQuickShoppingItems(dictated2000, () => 'linear-1');
+	const parsedDelimiters = parseQuickShoppingItems(delimiters2000, () => 'linear-2');
+	const parsedMixed = parseQuickShoppingItems(mixedBrackets2000, () => 'linear-3');
+	const configDictated = voiceConfigMod.parseQuickShoppingItems(dictated2000, () => 'cfg-1');
+	const configDelimiters = voiceConfigMod.parseQuickShoppingItems(delimiters2000, () => 'cfg-2');
+	const perfElapsedMs = performance.now() - perfStart;
+
+	assert.equal(splitDictated.length, 1);
+	assert.equal(parsedDictated.items.length, 1);
+	assert.equal(parsedDelimiters.items.length, 1);
+	assert.equal(parsedMixed.items.length, 2);
+	assert.equal(configDictated.items.length, 1);
+	assert.equal(configDelimiters.items.length, 1);
+	assert.ok(
+		perfElapsedMs < 50,
+		`expected 2,000-char unmatched-bracket quick-shopping parses under 50ms, got ${perfElapsedMs.toFixed(2)}ms`
 	);
 });
 
@@ -3972,4 +4121,20 @@ test('parseQuickShoppingItems splits voice lists, preserves commas in typed mode
 		items: [],
 		error: 'Enter a quantity above zero.'
 	});
+});
+
+test('resolveClosedDialog resumes household only when signed in and clears household resume for unauthenticated guests', () => {
+	for (const fn of [voiceConfigMod.resolveClosedDialog, voiceCaptureMod.resolveClosedDialog]) {
+		assert.deepEqual(fn('auth', 'household', false), { modal: '', resumeDialog: '' });
+		assert.deepEqual(fn('auth', 'household'), { modal: '', resumeDialog: '' });
+		assert.deepEqual(fn('recover', 'household', false), { modal: '', resumeDialog: '' });
+		assert.deepEqual(fn('settings', 'household', false), { modal: '', resumeDialog: '' });
+		assert.deepEqual(fn('onboarding', 'household', false), { modal: '', resumeDialog: '' });
+		assert.deepEqual(fn('auth', 'household', true), { modal: 'household', resumeDialog: '' });
+		assert.deepEqual(fn('recover', 'household', true), {
+			modal: 'household',
+			resumeDialog: ''
+		});
+		assert.deepEqual(fn('household', 'household', true), { modal: '', resumeDialog: '' });
+	}
 });

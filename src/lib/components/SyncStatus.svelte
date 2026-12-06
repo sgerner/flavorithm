@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { CloudOff, RefreshCw, Download } from '@lucide/svelte';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
+	import { revealMotion } from '#lib/motion.ts';
 	import DisclosureButton from '#lib/components/DisclosureButton.svelte';
 	import type { AppState } from '#lib/types.ts';
 	import type { SyncConflict } from '#lib/offline-sync.ts';
@@ -22,8 +23,8 @@
 		signIn,
 		discardRecovery,
 		detachedRecovery = false,
-		error = '',
-		quarantined = false
+		quarantined = false,
+		error = ''
 	}: {
 		kitchen: AppState;
 		online: boolean;
@@ -42,8 +43,8 @@
 		signIn?: () => void;
 		discardRecovery?: () => void;
 		detachedRecovery?: boolean;
-		error?: string;
 		quarantined?: boolean;
+		error?: string;
 	} = $props();
 	const reviewPanelId = $props.id();
 	let review = $state(false);
@@ -53,13 +54,14 @@
 			!sessionExpired &&
 			!pending &&
 			!syncing &&
+			!revalidating &&
 			!conflicts.length &&
 			!error &&
 			!detachedRecovery
 	);
 	let busySyncing = $derived(syncing || revalidating);
 	let showSyncNow = $derived(
-		ready && !sessionExpired && !conflicts.length && !error && !detachedRecovery
+		ready && !sessionExpired && !detachedRecovery && !conflicts.length && !error
 	);
 	let lastCheckedCopy = $derived.by(() => {
 		if (sessionExpired || lastCheckedAt === null || lastCheckedAt === undefined) return '';
@@ -103,6 +105,7 @@
 			category: 'Category',
 			restockQuantity: 'Restock amount',
 			recipeId: 'Recipe',
+			note: 'Note',
 			completedAt: 'Cooking status',
 			leftoverServings: 'Leftovers',
 			title: 'Title',
@@ -167,11 +170,12 @@
 	}
 </script>
 
-<div
+<section
 	class:sync-bar={saved}
 	class:sync-notice={!saved}
 	role={saved ? undefined : 'region'}
 	aria-label={saved ? undefined : 'Kitchen synchronization'}
+	in:revealMotion|global
 >
 	<div class="sync-status-group">
 		<div
@@ -196,7 +200,9 @@
 						: 'Session expired · Sign in again to sync'}</span
 				>
 			{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
-			{:else if syncing}<RefreshCw size={18} aria-hidden="true" /><span>Syncing your kitchen…</span>
+			{:else if busySyncing}<RefreshCw size={18} aria-hidden="true" /><span
+					>Syncing your kitchen…</span
+				>
 			{:else if pending}<span
 					>{error
 						? 'Kitchen sync failed. Your changes are pending.'
@@ -231,12 +237,6 @@
 		>
 	{/if}
 	{#if !saved}
-		{#if error && (!sessionExpired || error !== 'Authentication required')}<p
-				class="error"
-				role="alert"
-			>
-				{error}
-			</p>{/if}
 		{#if sessionExpired && signIn}
 			<button class="primary" type="button" onclick={signIn}>Sign in to unlock</button>
 		{:else if conflicts.length}
@@ -246,26 +246,27 @@
 				controls={reviewOpen ? reviewPanelId : undefined}
 				onclick={() => (review = !review)}>Review changes</DisclosureButton
 			>
-		{:else if !showSyncNow && online && !syncing && (!ready || pending || Boolean(error))}<button
+		{:else if !showSyncNow && online && !busySyncing && (!ready || pending || Boolean(error))}<button
 				class="secondary"
 				type="button"
 				use:focusHandoff={{ fallback: '#kitchen-content' }}
 				onclick={retry}>Retry sync</button
-			>{/if}
-		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (ready && Boolean(error)) || (Boolean(error) && error !== 'Could not load your kitchen.')) && !reviewOpen}
-			<button
-				class="secondary"
-				type="button"
-				use:focusHandoff={{ fallback: '#kitchen-content' }}
-				onclick={exportPending}><Download size={16} /> Back up my changes</button
+			>
+		{/if}
+		{#if error && (!sessionExpired || error !== 'Authentication required')}<p
+				class="error"
+				role="alert"
+			>
+				{error}
+			</p>{/if}
+		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (Boolean(error) && (ready || error !== 'Could not load your kitchen.')) || error.includes('quarantined')) && !reviewOpen}
+			<button class="secondary" type="button" onclick={exportPending}
+				><Download size={16} /> Back up my changes</button
 			>
 		{/if}
 		{#if !sessionExpired && detachedRecovery && discardRecovery && !reviewOpen}
-			<button
-				class="secondary"
-				type="button"
-				use:focusHandoff={{ fallback: '#kitchen-content' }}
-				onclick={discardRecovery}>Discard recovery data</button
+			<button class="secondary" type="button" onclick={discardRecovery}
+				>Discard recovery data</button
 			>
 		{/if}
 		{#if reviewOpen}
@@ -316,27 +317,27 @@
 						class="secondary"
 						type="button"
 						disabled={!online}
-						use:busyAction={syncing}
+						use:busyAction={busySyncing}
 						use:focusHandoff={{ fallback: '#kitchen-content' }}
 						onclick={() => {
-							if (!syncing && online) resolve('remote');
+							if (!busySyncing && online) resolve('remote');
 						}}>Use household values</button
 					>
 					<button
 						class="primary"
 						type="button"
 						disabled={!online}
-						use:busyAction={syncing}
+						use:busyAction={busySyncing}
 						use:focusHandoff={{ fallback: '#kitchen-content' }}
 						onclick={() => {
-							if (!syncing && online) resolve('local');
+							if (!busySyncing && online) resolve('local');
 						}}>Use my values</button
 					>
 				</div>
 			</div>
 		{/if}
 	{/if}
-</div>
+</section>
 
 <style>
 	.sync-bar {

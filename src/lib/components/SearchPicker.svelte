@@ -26,6 +26,7 @@
 		fallback = '',
 		disabled = false,
 		compact = false,
+		queryMode = false,
 		emptyMessage = 'No matches. Try another provider or model name.',
 		describedBy,
 		error = '',
@@ -42,6 +43,7 @@
 		fallback?: string;
 		disabled?: boolean;
 		compact?: boolean;
+		queryMode?: boolean;
 		emptyMessage?: string;
 		describedBy?: string;
 		error?: string;
@@ -61,6 +63,7 @@
 			invalid
 		})
 	);
+	let inputEl = $state.raw<HTMLInputElement>();
 	let list = $state<HTMLDivElement>();
 	let open = $state(false);
 	let filtering = $state(false);
@@ -69,10 +72,22 @@
 	let selectingOnFocus = false;
 	let matches = $derived(filterPickerOptions(options, query, filtering));
 	let visible = $derived(matches.slice(0, PICKER_VISIBLE_LIMIT));
+	async function selectResolvedInput() {
+		if (queryMode) {
+			if (inputEl && inputEl.value !== '') inputEl.value = '';
+			return;
+		}
+		await tick();
+		if (inputEl && typeof document !== 'undefined' && document.activeElement === inputEl) {
+			selectingOnFocus = false;
+			inputEl.select();
+		}
+	}
 	function choose(option: PickerOption) {
 		if (option.disabled) return;
 		({ open, filtering, query, active } = closePickerState());
 		onselect(option.id);
+		void selectResolvedInput();
 	}
 	async function keyboard(event: KeyboardEvent) {
 		selectingOnFocus = false;
@@ -83,6 +98,7 @@
 			event.preventDefault();
 			event.stopPropagation();
 			({ open, filtering, query, active } = next.state);
+			void selectResolvedInput();
 			return;
 		}
 		if (event.key === 'Enter') {
@@ -109,21 +125,22 @@
 	<div class="search-control" class:open class:invalid={aria.invalid}>
 		<Search size={18} aria-hidden="true" />
 		<input
+			bind:this={inputEl}
 			{...aria.props}
 			role="combobox"
 			aria-autocomplete="list"
 			aria-expanded={open && !disabled}
 			aria-controls={open && !disabled ? `${id}-list` : undefined}
 			aria-activedescendant={activeOptionId(id, open, disabled, visible, active)}
-			value={resolvePickerValue({ options, value, fallback, query, filtering })}
-			placeholder={resolvePickerPlaceholder({ placeholder, value, fallback })}
+			value={resolvePickerValue({ options, value, fallback, query, filtering, queryMode })}
+			placeholder={resolvePickerPlaceholder({ placeholder, options, value, fallback, queryMode })}
 			{disabled}
 			autocomplete="off"
 			spellcheck="false"
 			onfocus={(event) => {
-				selectingOnFocus = true;
+				selectingOnFocus = !queryMode;
 				({ open, filtering, query, active } = focusPickerState());
-				event.currentTarget.select();
+				if (!queryMode) event.currentTarget.select();
 			}}
 			onmouseup={(event) => {
 				if (selectingOnFocus) {

@@ -39,7 +39,7 @@ export type VoiceOptions = { provider: VoiceProvider; model: string; apiKey: str
 export type VoiceState = 'idle' | 'recording' | 'transcribing';
 export type VoiceDialog = 'pantry' | 'import';
 export type VoiceTarget = VoiceDialog | 'shopping';
-export type ResumeDialog = '' | VoiceDialog;
+export type ResumeDialog = '' | VoiceDialog | 'household';
 export const MAX_VOICE_SECONDS = 120;
 export const MAX_WAV_BYTES = 44 + 16000 * 2 * MAX_VOICE_SECONDS;
 
@@ -196,18 +196,78 @@ export function planVoiceRetry(input: {
 
 export function resolveClosedDialog(
 	currentModal: string,
-	resumeDialog: ResumeDialog
+	resumeDialog: ResumeDialog,
+	signedIn = false
 ): { modal: string; resumeDialog: ResumeDialog } {
 	if (
 		resumeDialog &&
-		(currentModal === 'settings' || currentModal === 'auth' || currentModal === 'recover')
+		(currentModal === 'settings' ||
+			currentModal === 'auth' ||
+			currentModal === 'recover' ||
+			currentModal === 'onboarding')
 	) {
+		if (resumeDialog === 'household' && !signedIn) {
+			return { modal: '', resumeDialog: '' };
+		}
 		return { modal: resumeDialog, resumeDialog: '' };
 	}
 	return {
 		modal: '',
-		resumeDialog: isVoiceDialog(currentModal) ? '' : resumeDialog
+		resumeDialog:
+			isVoiceDialog(currentModal) ||
+			currentModal === 'household' ||
+			(resumeDialog === 'household' && !signedIn)
+				? ''
+				: resumeDialog
 	};
+}
+
+function stripTrailingChars(value: string, chars: string): string {
+	let end = value.length;
+	while (end > 0 && chars.includes(value[end - 1])) {
+		end -= 1;
+	}
+	return end === value.length ? value : value.slice(0, end);
+}
+
+function isQuickShoppingDelimiter(code: number): boolean {
+	return code === 44 || code === 59 || code === 10 || code === 13;
+}
+
+export function splitQuickShoppingSegments(input: string): string[] {
+	const length = input.length;
+	if (length === 0) return [];
+	const segments: string[] = [];
+	let segmentStart = 0;
+	let bracketCursor = 0;
+	let i = 0;
+	while (i < length) {
+		if (!isQuickShoppingDelimiter(input.charCodeAt(i))) {
+			i += 1;
+			continue;
+		}
+		let runEnd = i + 1;
+		while (runEnd < length && isQuickShoppingDelimiter(input.charCodeAt(runEnd))) {
+			runEnd += 1;
+		}
+		if (bracketCursor < runEnd) bracketCursor = runEnd;
+		while (bracketCursor < length) {
+			const code = input.charCodeAt(bracketCursor);
+			if (code === 91 || code === 93) break;
+			bracketCursor += 1;
+		}
+		if (bracketCursor < length && input.charCodeAt(bracketCursor) === 93) {
+			i = runEnd;
+			continue;
+		}
+		const part = input.slice(segmentStart, i).trim();
+		if (part) segments.push(part);
+		segmentStart = runEnd;
+		i = runEnd;
+	}
+	const tail = input.slice(segmentStart).trim();
+	if (tail) segments.push(tail);
+	return segments;
 }
 
 export function appendVoiceTranscript(
@@ -219,7 +279,7 @@ export function appendVoiceTranscript(
 	const incoming = transcript.trim();
 	if (!incoming) return maxLength !== undefined ? current.slice(0, maxLength) : current;
 	const existing =
-		separator === '\n' ? current.replace(/\s+$/, '') : current.replace(/[\s,;.]+$/, '');
+		separator === '\n' ? current.trimEnd() : stripTrailingChars(current, ' \t\r\n,;.').trimEnd();
 	const merged = existing ? `${existing}${separator}${incoming}` : incoming;
 	return maxLength !== undefined ? merged.slice(0, maxLength) : merged;
 }
@@ -228,13 +288,13 @@ export function appendDictatedText(target: VoiceTarget, current: string, incomin
 	const text = incoming.trim();
 	if (!text) return target === 'import' ? current.slice(0, 20000) : current;
 	if (target === 'import') {
-		const base = current.replace(/\s+$/, '');
+		const base = current.trimEnd();
 		return [base, text].filter(Boolean).join('\n').slice(0, 20000);
 	}
 	if (target === 'shopping') {
 		return appendVoiceTranscript(current, text, ', ', 2000);
 	}
-	const base = current.trim().replace(/,+\s*$/, '');
+	const base = stripTrailingChars(current.trim(), ', ').trim();
 	return [base, text].filter(Boolean).join(', ');
 }
 
@@ -274,12 +334,10 @@ export function parseQuickShoppingItems(
 		typeof options === 'function' ? { createId: options } : (options ?? {});
 	const createId = resolvedOptions.createId ?? (() => globalThis.crypto.randomUUID());
 	const split = resolvedOptions.split ?? true;
-	const segments = (split ? input.split(/[,;\r\n]+(?![^\[\]]*\])/) : [input])
-		.map((segment) => segment.trim())
-		.filter(Boolean);
+	const segments = split ? splitQuickShoppingSegments(input) : [input.trim()].filter(Boolean);
 	const items: ShoppingItem[] = [];
 	for (let i = 0; i < segments.length; i++) {
-		let value = split ? segments[i].replace(/\.+$/, '').trim() : segments[i];
+		let value = split ? stripTrailingChars(segments[i], '.').trim() : segments[i];
 		if (split && segments.length > 1 && i > 0) value = value.replace(/^and\s+/i, '').trim();
 		if (!value) continue;
 		const tagged = extractIngredientCategoryTag(value);

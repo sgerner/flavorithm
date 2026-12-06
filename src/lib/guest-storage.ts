@@ -1,9 +1,8 @@
 import { HOST_CONNECTION_ID } from './ai-connections.ts';
-import { COVER_PATH } from './cover-upload.ts';
 import { createInitialState, defaultPreferences, themes } from './data.ts';
 import { backfillSampleData, clearSampleData } from './kitchen-workflows.ts';
 import { readPendingJournal } from './offline-sync.ts';
-import { MAX_RECIPES } from './recipe-collection.ts';
+import { COVER_PATH, MAX_RECIPES } from './domain.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -16,9 +15,16 @@ import type {
 	User
 } from './types.ts';
 
-type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> &
-	Partial<Pick<Storage, 'key' | 'length'>>;
-type RemovableStorage = Pick<Storage, 'removeItem'>;
+type StorageLike = {
+	getItem(key: string): string | null;
+	setItem(key: string, value: string): void;
+	removeItem(key: string): void;
+	key?(index: number): string | null;
+	readonly length?: number;
+};
+type RemovableStorage = {
+	removeItem(key: string): void;
+};
 
 const GUEST_KITCHEN_KEY = 'flavorithm-guest-kitchen';
 const GUEST_STARTED_KEY = 'flavorithm-started';
@@ -166,6 +172,7 @@ export function readCachedAccount(storage: StorageLike): User | null {
 			name: parsed.name,
 			email: parsed.email,
 			householdId: parsed.householdId,
+			...(typeof parsed.householdName === 'string' ? { householdName: parsed.householdName } : {}),
 			...(typeof parsed.emailVerified === 'boolean' ? { emailVerified: parsed.emailVerified } : {})
 		};
 	} catch {
@@ -563,16 +570,27 @@ function sanitizeMeals(value: unknown, fallback: Meal[]): Meal[] {
 	for (let i = 0; i < value.length && result.length < 1_000; i++) {
 		const raw = value[i];
 		if (!isRecord(raw)) continue;
+		const rawRecipeId = typeof raw.recipeId === 'string' ? raw.recipeId.slice(0, 100) : '';
+		const recipeId = rawRecipeId.trim() ? rawRecipeId : undefined;
+		const rawNote = typeof raw.note === 'string' ? raw.note.trim().slice(0, 200) : '';
+		const note = rawNote || undefined;
+		if (!recipeId && !note) continue;
 		const id = sanitizeId(raw.id, 'meal', i, usedIds);
 		const date = clampString(raw.date, 50);
 		const slot = clampString(raw.slot, 100, 'Dinner');
-		const recipeId = clampString(raw.recipeId, 100);
-		const servings = Math.round(clampNumber(raw.servings, 1, 10_000, 2));
+		const parsedServings = parseFiniteNumber(raw.servings);
+		const servings =
+			recipeId !== undefined
+				? Math.round(clampNumber(raw.servings, 1, 10_000, 2))
+				: parsedServings !== undefined
+					? Math.round(Math.min(10_000, Math.max(1, parsedServings)))
+					: undefined;
 		const completedAt =
-			typeof raw.completedAt === 'string' && raw.completedAt.trim()
+			recipeId !== undefined && typeof raw.completedAt === 'string' && raw.completedAt.trim()
 				? raw.completedAt.trim().slice(0, 50)
 				: undefined;
-		const parsedLeftovers = parseFiniteNumber(raw.leftoverServings);
+		const parsedLeftovers =
+			recipeId !== undefined ? parseFiniteNumber(raw.leftoverServings) : undefined;
 		const leftoverServings =
 			parsedLeftovers !== undefined ? Math.min(10_000, Math.max(0, parsedLeftovers)) : undefined;
 		let pantryDeductions: PantryDeduction[] | undefined;
@@ -590,8 +608,9 @@ function sanitizeMeals(value: unknown, fallback: Meal[]): Meal[] {
 			id,
 			date,
 			slot,
-			recipeId,
-			servings,
+			...(recipeId !== undefined ? { recipeId } : {}),
+			...(servings !== undefined ? { servings } : {}),
+			...(note !== undefined ? { note } : {}),
 			...(completedAt !== undefined ? { completedAt } : {}),
 			...(leftoverServings !== undefined ? { leftoverServings } : {}),
 			...(pantryDeductions !== undefined ? { pantryDeductions } : {}),

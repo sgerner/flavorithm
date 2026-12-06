@@ -1,9 +1,13 @@
-export const MAX_COVER_BYTES = 300_000;
-export const COVER_PATH = /^\/api\/recipe-covers\/[a-f0-9]{64}$/;
+import { COVER_PATH, MAX_COVER_BYTES } from '#lib/domain.ts';
+
+export { COVER_PATH, MAX_COVER_BYTES };
 export const MAX_AI_PHOTO_INPUT_BYTES = 20_000_000;
 export const MAX_AI_PHOTO_EDGE = 1600;
 export const MAX_AI_PHOTO_BYTES = 1_500_000;
 export const MAX_AI_PHOTO_DATA_URL_LENGTH = 2_000_000;
+export const MAX_PHOTO_PREVIEW_EDGE = 192;
+export const MAX_PHOTO_PREVIEW_BYTES = 100_000;
+export const MAX_PHOTO_PREVIEW_DATA_URL_LENGTH = 150_000;
 
 const SUPPORTED_PHOTO_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 const JPEG_QUALITIES = [0.85, 0.7, 0.5, 0.3];
@@ -22,7 +26,7 @@ async function drawPhotoCanvas(
 	unsupportedMessage = 'Choose a JPG, PNG, or WebP photo.',
 	signal?: AbortSignal
 ): Promise<HTMLCanvasElement> {
-	if (!SUPPORTED_PHOTO_TYPES.includes(file.type.toLowerCase())) {
+	if (!SUPPORTED_PHOTO_TYPES.includes((file.type ?? '').toLowerCase())) {
 		throw new Error(unsupportedMessage);
 	}
 	if (file.size > maxInputBytes) {
@@ -155,19 +159,147 @@ function dataUrlToFile(dataUrl: string): File {
 	return new File([bytes], 'recipe-cover.jpg', { type: mimeType });
 }
 
+export const COVER_UPLOAD_TIMEOUT_MS = 20_000;
+
+export function createCoverAbortController(): AbortController {
+	return new AbortController();
+}
+
+function createAbortError(message: string): Error {
+	if (typeof DOMException !== 'undefined') {
+		return new DOMException(message, 'AbortError');
+	}
+	const error = new Error(message);
+	error.name = 'AbortError';
+	return error;
+}
+
+export function isCoverUploadAbortError(cause: unknown): boolean {
+	return Boolean(
+		cause &&
+		typeof cause === 'object' &&
+		'name' in cause &&
+		(cause as { name?: unknown }).name === 'AbortError'
+	);
+}
+
+function mapCoverUploadStatusError(status: number): string {
+	if (status === 401 || status === 403) {
+		return 'Sign in to upload a cover photo.';
+	}
+	if (status === 413) {
+		return 'Cover photo is too large. Try a smaller photo.';
+	}
+	if (status === 429) {
+		return 'Too many cover uploads right now. Wait a moment and try again.';
+	}
+	if (status === 502 || status === 503 || status === 504) {
+		return 'Cover upload failed because the server is temporarily unavailable. Try again in a moment.';
+	}
+	return 'Could not upload the cover photo.';
+}
+
+/** Upload a prepared JPEG cover blob with a 20-second timeout, caller AbortSignal, and safe error mapping. */
+export async function uploadCoverBlob(
+	body: Blob,
+	options?: {
+		signal?: AbortSignal;
+		timeoutMs?: number;
+		fetchImpl?: typeof fetch;
+		headers?: HeadersInit;
+	}
+): Promise<string> {
+	const callerSignal = options?.signal;
+	if (callerSignal?.aborted) {
+		throw createAbortError('Cover upload cancelled.');
+	}
+	const timeoutMs = options?.timeoutMs ?? COVER_UPLOAD_TIMEOUT_MS;
+	const fetchFn = options?.fetchImpl ?? fetch;
+	const requestController = new AbortController();
+	let timedOut = false;
+	const onCallerAbort = () => {
+		requestController.abort();
+	};
+	callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+	const timer =
+		timeoutMs > 0
+			? setTimeout(() => {
+					timedOut = true;
+					requestController.abort();
+				}, timeoutMs)
+			: undefined;
+
+	let response: Response;
+	try {
+		response = await fetchFn('/api/recipe-covers', {
+			method: 'POST',
+			headers: { 'Content-Type': 'image/jpeg', ...options?.headers },
+			body,
+			signal: requestController.signal
+		});
+	} catch (cause) {
+		if (callerSignal?.aborted) {
+			throw createAbortError('Cover upload cancelled.');
+		}
+		if (timedOut) {
+			throw new Error('Uploading the cover photo timed out. Check your connection and try again.');
+		}
+		throw cause;
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+		callerSignal?.removeEventListener('abort', onCallerAbort);
+	}
+
+	if (callerSignal?.aborted) {
+		throw createAbortError('Cover upload cancelled.');
+	}
+
+	const result = (await response.json().catch(() => null)) as {
+		image?: unknown;
+		error?: unknown;
+	} | null;
+
+	if (!response.ok) {
+		const message =
+			typeof result?.error === 'string' && result.error.trim()
+				? result.error.trim()
+				: mapCoverUploadStatusError(response.status);
+		throw new Error(message);
+	}
+
+	if (typeof result?.image !== 'string' || !COVER_PATH.test(result.image)) {
+		throw new Error('Could not upload the cover photo.');
+	}
+
+	return result.image;
+}
+
 /** Decode and redraw to bound storage, correct orientation, and discard camera metadata. */
-export async function prepareCover(file: File): Promise<Blob> {
-	const canvas = await drawPhotoCanvas(file, 10_000_000, '10 MB', 1200);
+export async function prepareCover(file: File, signal?: AbortSignal): Promise<Blob> {
+	const canvas = await drawPhotoCanvas(
+		file,
+		10_000_000,
+		'10 MB',
+		1200,
+		'Choose a JPG, PNG, or WebP photo.',
+		signal
+	);
 	for (const quality of JPEG_QUALITIES) {
+		throwIfAborted(signal);
 		const blob = await canvasToJpeg(canvas, quality);
+		throwIfAborted(signal);
 		if (blob && blob.size <= MAX_COVER_BYTES) return blob;
 	}
 	throw new Error('This photo is too detailed. Try a smaller photo.');
 }
 
 /** Re-encode an attached import photo data URL into a 1200px JPEG cover blob under MAX_COVER_BYTES. */
-export async function prepareCoverFromDataUrl(dataUrl: string): Promise<Blob> {
-	return prepareCover(dataUrlToFile(dataUrl));
+export async function prepareCoverFromDataUrl(
+	dataUrl: string,
+	signal?: AbortSignal
+): Promise<Blob> {
+	throwIfAborted(signal);
+	return prepareCover(dataUrlToFile(dataUrl), signal);
 }
 
 /** Resize and compress a photo for AI vision or recipe capture into a bounded JPEG data URL. */
@@ -190,6 +322,31 @@ export async function prepareAIPhoto(
 		if (blob && blob.size < MAX_AI_PHOTO_BYTES) {
 			const dataUrl = await blobToDataUrl(blob, options?.signal);
 			if (dataUrl.length < MAX_AI_PHOTO_DATA_URL_LENGTH) return dataUrl;
+		}
+	}
+	throw new Error('This photo is too detailed. Try a smaller photo.');
+}
+
+/** Resize and compress a staged photo into a CSP-safe JPEG data URL thumbnail. */
+export async function preparePhotoPreview(
+	file: File,
+	options?: { signal?: AbortSignal }
+): Promise<string> {
+	const canvas = await drawPhotoCanvas(
+		file,
+		MAX_AI_PHOTO_INPUT_BYTES,
+		'20 MB',
+		MAX_PHOTO_PREVIEW_EDGE,
+		undefined,
+		options?.signal
+	);
+	for (const quality of JPEG_QUALITIES) {
+		throwIfAborted(options?.signal);
+		const blob = await canvasToJpeg(canvas, quality);
+		throwIfAborted(options?.signal);
+		if (blob && blob.size <= MAX_PHOTO_PREVIEW_BYTES) {
+			const dataUrl = await blobToDataUrl(blob, options?.signal);
+			if (dataUrl.length <= MAX_PHOTO_PREVIEW_DATA_URL_LENGTH) return dataUrl;
 		}
 	}
 	throw new Error('This photo is too detailed. Try a smaller photo.');

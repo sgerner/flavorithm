@@ -592,7 +592,10 @@ export function createVoiceController(host: VoiceControllerHost) {
 		host.setResumeDialog(plan.resumeDialog);
 		const needsSettings =
 			plan.action === 'auth' && (provider === 'groq' || provider === 'deepgram') && !apiKey.trim();
-		host.recordVoiceContinuation?.(needsSettings, target || plan.resumeDialog);
+		host.recordVoiceContinuation?.(
+			needsSettings,
+			target || (isVoiceDialog(plan.resumeDialog) ? plan.resumeDialog : '')
+		);
 		if (plan.action === 'auth') {
 			host.openAuthentication();
 		} else void host.openVoiceSettingsModal();

@@ -405,5 +405,8 @@ export function codexSubscriptionFetch(
 		headers.set('originator', 'flavorithm');
 		return fetcher(target, { ...init, headers, redirect: 'error' });
 	}) as typeof fetch;
-	return registerWrappedCatalogFetcher(wrapped, fetcher);
+	return registerWrappedCatalogFetcher(wrapped, fetcher, {
+		transportId: `codex:${accountId}`,
+		rebind: (baseFetcher) => codexSubscriptionFetch(accessToken, accountId, baseFetcher)
+	});
 }

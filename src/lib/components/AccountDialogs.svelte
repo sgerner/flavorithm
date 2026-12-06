@@ -1,6 +1,7 @@
 <script lang="ts">
-	import { ArrowRight, Check, Copy } from '@lucide/svelte';
+	import { ArrowRight, Check, Copy, Download } from '@lucide/svelte';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
+	import type { AuthServerErrorTargets } from '#lib/form-validation.ts';
 	import FormField from './FormField.svelte';
 
 	let {
@@ -14,8 +15,10 @@
 		authNameError = '',
 		authEmailError = '',
 		authPasswordError = '',
+		authInviteCodeError = '',
 		authServerTargets = { name: false, email: false, password: false },
 		authValidationSummary = '',
+		pendingInviteSignupConfirm = false,
 		deletePasswordError = '',
 		resetPasswordError = '',
 		recoverEmailError = '',
@@ -26,10 +29,15 @@
 		name = $bindable(''),
 		email = $bindable(''),
 		password = $bindable(''),
+		authInviteCode = $bindable(''),
 		deletePassword = $bindable(''),
 		formEl = $bindable<HTMLFormElement | undefined>(undefined),
 		onAuthenticate,
+		onConfirmInviteSignup = () => {},
+		onCancelInviteSignup = () => {},
+		onExportKitchen = () => {},
 		onDeleteAccount,
+		onCancelDelete = () => {},
 		onRecover,
 		onOpenRecover,
 		onReopenReset = () => {},
@@ -50,8 +58,10 @@
 		authNameError?: string;
 		authEmailError?: string;
 		authPasswordError?: string;
-		authServerTargets?: { name: boolean; email: boolean; password: boolean };
+		authInviteCodeError?: string;
+		authServerTargets?: AuthServerErrorTargets;
 		authValidationSummary?: string;
+		pendingInviteSignupConfirm?: boolean;
 		deletePasswordError?: string;
 		resetPasswordError?: string;
 		recoverEmailError?: string;
@@ -62,10 +72,15 @@
 		name?: string;
 		email?: string;
 		password?: string;
+		authInviteCode?: string;
 		deletePassword?: string;
 		formEl?: HTMLFormElement;
 		onAuthenticate: (event: SubmitEvent) => void;
+		onConfirmInviteSignup?: () => void;
+		onCancelInviteSignup?: () => void;
+		onExportKitchen?: () => void;
 		onDeleteAccount: (event: SubmitEvent) => void;
+		onCancelDelete?: () => void;
 		onRecover: (event: SubmitEvent) => void;
 		onOpenRecover: () => void;
 		onReopenReset?: () => void;
@@ -118,8 +133,8 @@
 				label="Your name"
 				help="Use 2 to 80 characters."
 				error={authNameError}
-				errorId={authServerTargets.name ? 'auth-form-error' : undefined}
-				invalid={authServerTargets.name}
+				errorId={error && authServerTargets.name ? 'auth-form-error' : undefined}
+				invalid={Boolean(authNameError || authServerTargets.name)}
 			>
 				{#snippet children(field)}
 					<input
@@ -136,7 +151,7 @@
 			id="auth-email"
 			label="Email address"
 			error={authEmailError}
-			errorId={authServerTargets.email ? 'auth-form-error' : undefined}
+			errorId={error && authServerTargets.email ? 'auth-form-error' : undefined}
 			invalid={Boolean(authEmailError || authServerTargets.email)}
 		>
 			{#snippet children(field)}
@@ -154,7 +169,7 @@
 			label="Password"
 			help={authMode === 'register' ? 'Use 10 to 128 characters.' : 'Enter your account password.'}
 			error={authPasswordError}
-			errorId={authServerTargets.password ? 'auth-form-error' : undefined}
+			errorId={error && authServerTargets.password ? 'auth-form-error' : undefined}
 			invalid={Boolean(authPasswordError || authServerTargets.password)}
 		>
 			{#snippet children(field)}
@@ -167,6 +182,26 @@
 				/>
 			{/snippet}
 		</FormField>
+		{#if authMode === 'register'}
+			<FormField
+				id="auth-invite-code"
+				label="Invite code (optional)"
+				help="Have a household invitation? Paste the one-time code to join right away."
+				error={authInviteCodeError}
+				errorId={error && authServerTargets.inviteCode ? 'auth-form-error' : undefined}
+				invalid={Boolean(authInviteCodeError || authServerTargets.inviteCode)}
+			>
+				{#snippet children(field)}
+					<input
+						maxlength="100"
+						autocomplete="off"
+						placeholder="Paste invitation code"
+						bind:value={authInviteCode}
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
+		{/if}
 		{#if authMode === 'login'}
 			<button
 				type="button"
@@ -183,6 +218,39 @@
 			<p class="error" id="auth-form-error" role="alert" tabindex="-1">
 				{error || authValidationSummary}
 			</p>
+		{/if}
+		{#if authMode === 'register' && pendingInviteSignupConfirm}
+			<div class="unsynced-exit-confirm" role="alert">
+				<p>
+					Joining an invited household opens its shared kitchen instead of migrating the items you
+					edited on this device. Export a backup first, or continue to join the household.
+				</p>
+				<div class="unsynced-exit-actions">
+					<button
+						type="button"
+						class="secondary"
+						use:busyAction={busy}
+						onclick={() => {
+							if (!busy) onExportKitchen();
+						}}><Download size={16} /> Export backup</button
+					><button
+						type="button"
+						class="primary"
+						use:busyAction={busy}
+						onclick={() => {
+							if (!busy) onConfirmInviteSignup();
+						}}>Continue and join household</button
+					><button
+						type="button"
+						class="text-button"
+						use:busyAction={busy}
+						use:focusHandoff={{ target: '#auth-invite-code', fallback: '.dialog-close' }}
+						onclick={() => {
+							if (!busy) onCancelInviteSignup();
+						}}>Cancel</button
+					>
+				</div>
+			</div>
 		{/if}
 		<button type="submit" class="primary full" use:busyAction={busy}
 			>{busy
@@ -227,9 +295,18 @@
 		{#if error}
 			<p class="error" id="delete-form-error" role="alert">{error}</p>
 		{/if}
-		<button type="submit" class="primary danger-button full" use:busyAction={busy}
-			>Permanently delete my account</button
-		>
+		<div class="dialog-actions">
+			<button
+				type="button"
+				class="secondary"
+				use:busyAction={busy}
+				onclick={() => {
+					if (!busy) onCancelDelete();
+				}}>Cancel</button
+			><button type="submit" class="primary danger-button" use:busyAction={busy}
+				>Permanently delete my account</button
+			>
+		</div>
 	</form>
 {:else if (modal === 'recover' || modal === 'reset') && !managedAuth}
 	<span class="dialog-spark">✳</span>

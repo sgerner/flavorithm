@@ -11,7 +11,9 @@
 
 	const inviteExpiryFormatter = new Intl.DateTimeFormat('en', {
 		month: 'short',
-		day: 'numeric'
+		day: 'numeric',
+		hour: 'numeric',
+		minute: '2-digit'
 	});
 
 	export type HouseholdMemberItem = {
@@ -34,22 +36,37 @@
 	let {
 		modal,
 		user = null,
+		householdName = '',
 		members = [],
 		householdInvites = [],
 		canManageHousehold = false,
 		householdBusy = false,
 		busy = false,
 		inviteCode = '',
+		confirmingInviteId = $bindable(''),
+		inviteCopied = false,
+		confirmCloseUncopiedInvite = false,
+		inviteGuardBannerEl = $bindable<HTMLDivElement | undefined>(undefined),
 		memberToRemove = null,
+		householdNameError = '',
+		householdRenameError = '',
 		joinCodeError = '',
 		error = '',
+		targetHouseholdName = '',
+		targetOwnerName = '',
 		pendingUnsyncedExit = null,
+		householdNameDraft = $bindable(''),
 		joinCode = $bindable(''),
+		renameFormEl = $bindable<HTMLElement | undefined>(undefined),
 		formEl = $bindable<HTMLFormElement | undefined>(undefined),
+		onRenameHousehold = () => {},
+		onClearRenameError = () => {},
 		onAskRemoveMember,
 		onRevokeInvite,
 		onCreateInvite,
 		onCopyInvite,
+		onKeepInviteOpen = () => {},
+		onCloseWithoutCopyingInvite = () => {},
 		onJoin,
 		onConfirmJoin,
 		onDiscardAndJoin = () => {},
@@ -66,22 +83,37 @@
 	}: {
 		modal: string;
 		user?: User | null;
+		householdName?: string;
 		members?: HouseholdMemberItem[];
 		householdInvites?: HouseholdInviteItem[];
 		canManageHousehold?: boolean;
 		householdBusy?: boolean;
 		busy?: boolean;
 		inviteCode?: string;
+		confirmingInviteId?: string;
+		inviteCopied?: boolean;
+		confirmCloseUncopiedInvite?: boolean;
+		inviteGuardBannerEl?: HTMLDivElement;
 		memberToRemove?: HouseholdMemberItem | null;
+		householdNameError?: string;
+		householdRenameError?: string;
 		joinCodeError?: string;
 		error?: string;
+		targetHouseholdName?: string;
+		targetOwnerName?: string;
 		pendingUnsyncedExit?: PendingUnsyncedHouseholdExit;
+		householdNameDraft?: string;
 		joinCode?: string;
+		renameFormEl?: HTMLElement;
 		formEl?: HTMLFormElement;
+		onRenameHousehold?: (event?: Event) => void;
+		onClearRenameError?: () => void;
 		onAskRemoveMember: (member: HouseholdMemberItem) => void;
 		onRevokeInvite: (inviteId: string) => void;
 		onCreateInvite: () => void;
 		onCopyInvite: () => void;
+		onKeepInviteOpen?: () => void;
+		onCloseWithoutCopyingInvite?: () => void;
 		onJoin: (event: SubmitEvent) => void;
 		onConfirmJoin: () => void;
 		onDiscardAndJoin?: () => void;
@@ -96,6 +128,8 @@
 		onExportKitchen: () => void;
 		onClearError?: () => void;
 	} = $props();
+
+	let resolvedHouseholdName = $derived(householdName.trim() || user?.householdName?.trim() || '');
 
 	let householdMemberLabels = $derived.by(() => {
 		const disambiguateRemove = createLabelDisambiguator();
@@ -129,14 +163,70 @@
 		}
 		return map;
 	});
+
+	$effect(() => {
+		if (
+			confirmingInviteId &&
+			(!canManageHousehold ||
+				!householdInvites.some((invite) => invite.inviteId === confirmingInviteId))
+		) {
+			confirmingInviteId = '';
+		}
+	});
 </script>
 
 {#if modal === 'household'}
 	{@const showSoloHouseholdHelp = members.length <= 1 && (members.length === 1 || !householdBusy)}
 	<span class="dialog-spark">✳</span>
 	<h2>Your household</h2>
-	<p class="muted">Shared pantry, recipes, meals, and shopping.</p>
+	<p class="muted">
+		{#if resolvedHouseholdName}
+			<b>{resolvedHouseholdName}</b> · Shared pantry, recipes, meals, and shopping.
+		{:else}
+			Shared pantry, recipes, meals, and shopping.
+		{/if}
+	</p>
 	{#if householdBusy}<p class="muted" role="status">Updating household…</p>{/if}
+	{#if canManageHousehold}
+		<div class="household-rename-form" bind:this={renameFormEl}>
+			<FormField
+				id="household-name"
+				label="Household name"
+				help="Use 2 to 80 characters."
+				error={householdNameError}
+				errorId={householdRenameError ? 'household-rename-error' : undefined}
+				invalid={Boolean(householdNameError || householdRenameError)}
+				alert={!householdRenameError}
+			>
+				{#snippet children(field)}
+					<input
+						maxlength="80"
+						autocomplete="off"
+						bind:value={householdNameDraft}
+						oninput={onClearRenameError}
+						onkeydown={(e) => {
+							if (e.key === 'Enter') {
+								e.preventDefault();
+								onRenameHousehold(e);
+							}
+						}}
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
+			{#if householdRenameError}<p class="error" id="household-rename-error" role="alert">
+					{householdRenameError}
+				</p>{/if}
+			<button
+				type="button"
+				class="secondary full"
+				disabled={Boolean(resolvedHouseholdName) &&
+					householdNameDraft.trim() === resolvedHouseholdName}
+				use:busyAction={householdBusy}
+				onclick={(e) => onRenameHousehold(e)}>Save household name</button
+			>
+		</div>
+	{/if}
 	<div class="household-members">
 		{#each members as member (member.id)}
 			<div class="member-row">
@@ -167,22 +257,79 @@
 				<div class="invite-list">
 					{#each householdInvites as invite (invite.inviteId)}
 						{@const inviteLabel = householdInviteLabels.get(invite.inviteId)}
-						<div class="invite-row">
+						{@const confirmingRevoke = confirmingInviteId === invite.inviteId}
+						<div class="invite-row" class:confirming={confirmingRevoke}>
 							<span
 								>Expires {inviteLabel?.expiryText ??
 									inviteExpiryFormatter.format(invite.expiresAt)}</span
-							><button
-								class="text-button danger"
-								aria-label={inviteLabel?.revoke}
-								use:busyAction={householdBusy}
-								use:focusHandoff={{
-									row: '.invite-row',
-									target: 'button',
-									within: '.household-invites',
-									fallback: 'button.primary'
-								}}
-								onclick={() => onRevokeInvite(invite.inviteId)}>Revoke</button
-							>
+							>{#if confirmingRevoke}
+								<div class="unsynced-exit-confirm" role="status">
+									<p>
+										Revoke this invitation? Anyone with this one-time code will no longer be able to
+										join your household.
+									</p>
+									<div class="unsynced-exit-actions">
+										<button
+											type="button"
+											class="secondary"
+											use:busyAction={householdBusy}
+											use:focusHandoff={{
+												within: '.invite-row',
+												target: 'button',
+												fallback: 'button.primary'
+											}}
+											onkeydown={(event) => {
+												if (event.key === 'Escape' && !householdBusy) {
+													event.preventDefault();
+													event.stopPropagation();
+													confirmingInviteId = '';
+												}
+											}}
+											onclick={() => {
+												if (!householdBusy) confirmingInviteId = '';
+											}}>Keep invitation</button
+										><button
+											type="button"
+											class="primary danger-action"
+											aria-label={inviteLabel?.revoke}
+											aria-busy={householdBusy}
+											use:busyAction={householdBusy}
+											use:focusHandoff={{
+												row: '.invite-row',
+												target: 'button',
+												within: '.household-invites',
+												fallback: 'button.primary'
+											}}
+											onkeydown={(event) => {
+												if (event.key === 'Escape' && !householdBusy) {
+													event.preventDefault();
+													event.stopPropagation();
+													confirmingInviteId = '';
+												}
+											}}
+											onclick={() => {
+												if (!householdBusy) onRevokeInvite(invite.inviteId);
+											}}>Revoke invitation</button
+										>
+									</div>
+								</div>
+							{:else}<button
+									type="button"
+									class="text-button danger"
+									aria-label={inviteLabel?.revoke}
+									use:busyAction={householdBusy}
+									use:focusHandoff={{
+										within: '.invite-row',
+										target: '.unsynced-exit-actions .secondary',
+										fallback: 'button.primary'
+									}}
+									onclick={() => {
+										if (!householdBusy) {
+											onClearError();
+											confirmingInviteId = invite.inviteId;
+										}
+									}}>Revoke</button
+								>{/if}
 						</div>
 					{/each}
 				</div>
@@ -195,13 +342,48 @@
 			{#if inviteCode}
 				<div class="invite-code">
 					<code>{inviteCode}</code><button
+						type="button"
 						class="icon-button"
-						aria-label="Copy invitation"
+						aria-label={inviteCopied ? 'Invitation copied' : 'Copy invitation'}
 						aria-describedby="household-invite-help"
 						onclick={onCopyInvite}><Copy size={17} /></button
 					>
 				</div>
-				<p class="field-help" id="household-invite-help">Share privately. This code works once.</p>
+				<p class="field-help" id="household-invite-help">
+					{inviteCopied
+						? 'Invite code copied. Share privately—this one-time code won’t be shown again after closing.'
+						: 'Copy and share privately before closing. This one-time code works once and won’t be shown again.'}
+				</p>
+				{#if confirmCloseUncopiedInvite && !inviteCopied}
+					<div
+						class="unsynced-exit-confirm"
+						role="alert"
+						tabindex="-1"
+						bind:this={inviteGuardBannerEl}
+					>
+						<p>
+							You haven’t copied this one-time invitation code yet. Closing Your household hides it
+							permanently.
+						</p>
+						<div class="unsynced-exit-actions">
+							<button type="button" class="secondary" onclick={onCopyInvite}
+								><Copy size={16} aria-hidden="true" /> Copy invitation</button
+							><button
+								type="button"
+								class="secondary"
+								use:focusHandoff={{
+									target: '.invite-code .icon-button',
+									fallback: '.dialog-close'
+								}}
+								onclick={onKeepInviteOpen}>Keep open</button
+							><button
+								type="button"
+								class="primary danger-action"
+								onclick={onCloseWithoutCopyingInvite}>Close without copying</button
+							>
+						</div>
+					</div>
+				{/if}
 			{/if}
 		</section>
 	{:else}
@@ -292,9 +474,19 @@
 {:else if modal === 'confirmJoin'}
 	<h2>Replace your personal kitchen?</h2>
 	<p class="muted">
-		Joining this household will replace your current personal kitchen, including any saved recipes,
-		cover photos, pantry items, planned meals, and shopping list. Download a backup first if you
-		want to keep a copy.
+		{#if targetHouseholdName && targetOwnerName}
+			Joining <b>{targetHouseholdName}</b> (owned by <b>{targetOwnerName}</b>) will replace your
+			current personal kitchen, including any saved recipes, cover photos, pantry items, planned
+			meals, and shopping list. Download a backup first if you want to keep a copy.
+		{:else if targetHouseholdName}
+			Joining <b>{targetHouseholdName}</b> will replace your current personal kitchen, including any saved
+			recipes, cover photos, pantry items, planned meals, and shopping list. Download a backup first if
+			you want to keep a copy.
+		{:else}
+			Joining this household will replace your current personal kitchen, including any saved
+			recipes, cover photos, pantry items, planned meals, and shopping list. Download a backup first
+			if you want to keep a copy.
+		{/if}
 	</p>
 	<button
 		class="secondary full"
@@ -431,6 +623,9 @@
 {/if}
 
 <style>
+	.household-rename-form {
+		margin: 12px 0 6px;
+	}
 	.household-members {
 		margin-top: 10px;
 	}
@@ -470,6 +665,7 @@
 	}
 	.invite-row {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
 		gap: 12px;
@@ -477,9 +673,18 @@
 		border-bottom: 1px solid var(--line);
 		font-size: 14px;
 	}
+	.invite-row.confirming {
+		padding-block: 10px 2px;
+	}
+	.invite-row :global(.unsynced-exit-confirm) {
+		flex: 1 1 100%;
+		margin: 2px 0 10px;
+	}
 	.invite-row button {
 		min-width: 44px;
 		min-height: 44px;
+	}
+	.invite-row .text-button {
 		padding-inline: 6px;
 	}
 </style>

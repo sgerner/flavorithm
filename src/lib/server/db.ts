@@ -1,10 +1,17 @@
-import { randomBytes, scrypt as scryptCallback, createHash, timingSafeEqual } from 'node:crypto';
+import {
+	createHash,
+	hash,
+	randomBytes,
+	scrypt as scryptCallback,
+	timingSafeEqual
+} from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { formatRetryWait, HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
+import { evictChatGPTModelCatalog } from './chatgpt-inference.ts';
 import { createNewUserState } from '#lib/data.ts';
 import {
 	IDENTITY_MISMATCH_CODE,
@@ -182,23 +189,64 @@ if (!sessionColumns.some((column) => column.name === 'client_id')) {
 
 const id = () => randomBytes(16).toString('hex');
 const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
-const PASSWORD_RESET_TOKEN_SALT = Buffer.from('flavorithm:password-reset-token:v1');
-async function hashPasswordResetToken(token: string): Promise<string> {
-	return (await deriveScrypt(token, PASSWORD_RESET_TOKEN_SALT, 32)).toString('hex');
+const RESET_TOKEN_V2_PREFIX = 'v2:';
+const RESET_TOKEN_V2_DOMAIN = 'flavorithm:reset-token:v2:';
+function hashResetToken(token: string): string {
+	return `${RESET_TOKEN_V2_PREFIX}${hash('sha256', `${RESET_TOKEN_V2_DOMAIN}${token}`, 'hex')}`;
+}
+
+const LEGACY_RESET_TOKEN_SALT = Buffer.from('flavorithm:password-reset-token:v1');
+async function deriveLegacyResetTokenHash(token: string): Promise<string> {
+	return (await deriveScrypt(token, LEGACY_RESET_TOKEN_SALT, 32)).toString('hex');
+}
+
+const MAX_CONCURRENT_SCRYPT = 2;
+let activeScryptJobs = 0;
+let pumpingScryptQueue = false;
+const scryptQueue: Array<() => void> = [];
+
+function pumpScryptQueue(): void {
+	if (pumpingScryptQueue) return;
+	pumpingScryptQueue = true;
+	try {
+		while (activeScryptJobs < MAX_CONCURRENT_SCRYPT && scryptQueue.length > 0) {
+			const next = scryptQueue.shift()!;
+			activeScryptJobs += 1;
+			next();
+		}
+	} finally {
+		pumpingScryptQueue = false;
+	}
 }
 
 function deriveScrypt(password: string, salt: Buffer, length: number): Promise<Buffer> {
 	return new Promise((resolve, reject) => {
-		scryptCallback(
-			password,
-			salt,
-			length,
-			{ N: 16_384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 },
-			(error, derived) => {
-				if (error) reject(error);
-				else resolve(derived);
+		scryptQueue.push(() => {
+			let released = false;
+			const releaseSlot = () => {
+				if (released) return;
+				released = true;
+				activeScryptJobs -= 1;
+				pumpScryptQueue();
+			};
+			try {
+				scryptCallback(
+					password,
+					salt,
+					length,
+					{ N: 16_384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 },
+					(error, derived) => {
+						releaseSlot();
+						if (error) reject(error);
+						else resolve(derived);
+					}
+				);
+			} catch (error) {
+				releaseSlot();
+				reject(error);
 			}
-		);
+		});
+		pumpScryptQueue();
 	});
 }
 
@@ -225,11 +273,21 @@ export class ApiError extends Error {
 	readonly status: number;
 	readonly code?: string;
 	readonly retryAfter?: number;
+	readonly householdName?: string;
+	readonly ownerName?: string;
 
 	constructor(
 		status: number,
 		message: string,
-		meta?: string | number | { code?: string; retryAfter?: number }
+		meta?:
+			| string
+			| number
+			| {
+					code?: string;
+					retryAfter?: number;
+					householdName?: string;
+					ownerName?: string;
+			  }
 	) {
 		super(message);
 		this.name = 'ApiError';
@@ -241,6 +299,8 @@ export class ApiError extends Error {
 		} else if (meta) {
 			if (meta.code) this.code = meta.code;
 			if (meta.retryAfter !== undefined) this.retryAfter = meta.retryAfter;
+			if (meta.householdName !== undefined) this.householdName = meta.householdName;
+			if (meta.ownerName !== undefined) this.ownerName = meta.ownerName;
 		}
 	}
 }
@@ -253,12 +313,13 @@ export function errorResponse(error: unknown): Response {
 			? { 'Retry-After': String(Math.max(1, Math.ceil(error.retryAfter))) }
 			: undefined;
 	if (status === 500) console.error('API request failed:', error);
-	return Response.json(
-		error instanceof ApiError && error.code
-			? { error: message, code: error.code }
-			: { error: message },
-		{ status, ...(headers ? { headers } : {}) }
-	);
+	const body: Record<string, unknown> = { error: message };
+	if (error instanceof ApiError) {
+		if (error.code) body.code = error.code;
+		if (error.householdName !== undefined) body.householdName = error.householdName;
+		if (error.ownerName !== undefined) body.ownerName = error.ownerName;
+	}
+	return Response.json(body, { status, ...(headers ? { headers } : {}) });
 }
 
 export function assertSameOrigin(request: Request): void {
@@ -281,6 +342,7 @@ type DbUserRow = {
 	name: string;
 	email: string;
 	household_id: string;
+	household_name?: string | null;
 	email_verified_at?: number | null;
 };
 function toUser(row: DbUserRow): User {
@@ -289,13 +351,20 @@ function toUser(row: DbUserRow): User {
 		name: row.name,
 		email: row.email,
 		householdId: row.household_id,
+		...(typeof row.household_name === 'string' ? { householdName: row.household_name } : {}),
 		emailVerified: row.email_verified_at != null
 	};
 }
 
 function getCurrentUser(userId: string): DbUserRow | undefined {
 	return db
-		.prepare('SELECT id, name, email, household_id, email_verified_at FROM users WHERE id = ?')
+		.prepare(
+			`SELECT users.id, users.name, users.email, users.household_id,
+			        households.name AS household_name, users.email_verified_at
+			 FROM users
+			 LEFT JOIN households ON households.id = users.household_id
+			 WHERE users.id = ?`
+		)
 		.get(userId) as DbUserRow | undefined;
 }
 
@@ -346,8 +415,11 @@ function findSessionUser(
 		cleanupExpiredSessions(now);
 	}
 	if (!token || token.length > 200) return null;
-	const baseSql = `SELECT users.id, users.name, users.email, users.household_id, users.email_verified_at
-		FROM sessions JOIN users ON users.id = sessions.user_id
+	const baseSql = `SELECT users.id, users.name, users.email, users.household_id,
+		        households.name AS household_name, users.email_verified_at
+		FROM sessions
+		JOIN users ON users.id = sessions.user_id
+		LEFT JOIN households ON households.id = users.household_id
 		WHERE sessions.token_hash = ? AND sessions.expires_at > ? AND sessions.auth_source = ?`;
 	const row = (
 		scope.source === 'oidc'
@@ -671,16 +743,25 @@ function provisionUserAccount(input: {
 	emailVerifiedAt: number | null;
 	ssoOnly: 0 | 1;
 	now: number;
+	targetHousehold?: { id: string; name: string };
 }): User {
 	const userId = id();
-	const householdId = id();
 	const { preferences, ...initialSharedState } = createNewUserState();
-	db.prepare('INSERT INTO households(id, name, owner_id, created_at) VALUES (?, ?, ?, ?)').run(
-		householdId,
-		`${input.name}’s household`,
-		userId,
-		input.now
-	);
+	let householdId: string;
+	let householdName: string;
+	if (input.targetHousehold) {
+		householdId = input.targetHousehold.id;
+		householdName = input.targetHousehold.name;
+	} else {
+		householdId = id();
+		householdName = `${input.name}’s household`;
+		db.prepare('INSERT INTO households(id, name, owner_id, created_at) VALUES (?, ?, ?, ?)').run(
+			householdId,
+			householdName,
+			userId,
+			input.now
+		);
+	}
 	db.prepare(
 		'INSERT INTO users(id, name, email, password_hash, household_id, email_verified_at, sso_only, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
 	).run(
@@ -693,9 +774,11 @@ function provisionUserAccount(input: {
 		input.ssoOnly,
 		input.now
 	);
-	db.prepare(
-		'INSERT INTO household_state(household_id, state_json, version, updated_at) VALUES (?, ?, 1, ?)'
-	).run(householdId, JSON.stringify(initialSharedState), input.now);
+	if (!input.targetHousehold) {
+		db.prepare(
+			'INSERT INTO household_state(household_id, state_json, version, updated_at) VALUES (?, ?, 1, ?)'
+		).run(householdId, JSON.stringify(initialSharedState), input.now);
+	}
 	db.prepare(
 		'INSERT INTO user_preferences(user_id, preferences_json, version, updated_at) VALUES (?, ?, 1, ?)'
 	).run(userId, JSON.stringify(preferences), input.now);
@@ -704,6 +787,7 @@ function provisionUserAccount(input: {
 		name: input.name,
 		email: input.email,
 		household_id: householdId,
+		household_name: householdName,
 		email_verified_at: input.emailVerifiedAt
 	});
 }
@@ -723,7 +807,12 @@ function assertPasswordLength(
 function requireLocalUser(userId: string, ssoForbiddenMessage: string): DbLocalUserRow {
 	const row = db
 		.prepare(
-			'SELECT id, name, email, household_id, email_verified_at, password_hash, sso_only FROM users WHERE id = ?'
+			`SELECT users.id, users.name, users.email, users.household_id,
+			        households.name AS household_name, users.email_verified_at,
+			        users.password_hash, users.sso_only
+			 FROM users
+			 LEFT JOIN households ON households.id = users.household_id
+			 WHERE users.id = ?`
 		)
 		.get(userId) as DbLocalUserRow | undefined;
 	if (!row) throw new ApiError(401, 'Authentication required', 'session_expired');
@@ -763,9 +852,12 @@ function getExternalIdentityUser(
 ): DbExternalIdentityRow | undefined {
 	return db
 		.prepare(
-			`SELECT users.id, users.name, users.email, users.household_id, users.email_verified_at,
+			`SELECT users.id, users.name, users.email, users.household_id,
+			        households.name AS household_name, users.email_verified_at,
 			        external_identities.email AS external_email
-			 FROM external_identities JOIN users ON users.id = external_identities.user_id
+			 FROM external_identities
+			 JOIN users ON users.id = external_identities.user_id
+			 LEFT JOIN households ON households.id = users.household_id
 			 WHERE external_identities.issuer = ? AND external_identities.subject = ?`
 		)
 		.get(issuer, subject) as DbExternalIdentityRow | undefined;
@@ -786,7 +878,8 @@ function resolveExternalEmailVerifiedAt(
 export async function registerUser(
 	name: string,
 	rawEmail: string,
-	password: string
+	password: string,
+	rawInviteCode?: string
 ): Promise<{ user: User; token: string; expiresAt: number }> {
 	assertPasswordLength(password);
 	const email = rawEmail.trim().toLowerCase();
@@ -794,15 +887,52 @@ export async function registerUser(
 		throw new ApiError(409, 'An account with that email already exists');
 	const passwordHash = await passwordDigest(password);
 	const now = Date.now();
+	const inviteCode = rawInviteCode?.trim() ?? '';
 	db.exec('BEGIN IMMEDIATE');
 	try {
+		let targetHousehold: { id: string; name: string } | undefined;
+		if (inviteCode) {
+			if (inviteCode.length < 8 || inviteCode.length > 100) {
+				throw new ApiError(400, 'Invalid or expired invite code');
+			}
+			const codeHash = hashToken(inviteCode);
+			const invite = db
+				.prepare(
+					`SELECT household_invites.household_id, household_invites.expires_at,
+					        household_invites.uses_remaining, households.name AS household_name
+					 FROM household_invites
+					 JOIN households ON households.id = household_invites.household_id
+					 WHERE household_invites.code_hash = ?`
+				)
+				.get(codeHash) as
+				| {
+						household_id: string;
+						expires_at: number;
+						uses_remaining: number;
+						household_name: string;
+				  }
+				| undefined;
+			if (!invite || invite.expires_at <= now || invite.uses_remaining <= 0) {
+				throw new ApiError(400, 'Invalid or expired invite code');
+			}
+			const consumed = db
+				.prepare(
+					'UPDATE household_invites SET uses_remaining = 0 WHERE code_hash = ? AND expires_at > ? AND uses_remaining > 0'
+				)
+				.run(codeHash, now);
+			if (Number(consumed.changes) === 0) {
+				throw new ApiError(400, 'Invalid or expired invite code');
+			}
+			targetHousehold = { id: invite.household_id, name: invite.household_name };
+		}
 		const user = provisionUserAccount({
 			name: name.trim(),
 			email,
 			passwordHash,
 			emailVerifiedAt: null,
 			ssoOnly: 0,
-			now
+			now,
+			targetHousehold
 		});
 		const session = createSession(user);
 		db.exec('COMMIT');
@@ -924,7 +1054,12 @@ export async function loginUser(
 	const email = rawEmail.trim().toLowerCase();
 	const row = db
 		.prepare(
-			'SELECT id, name, email, household_id, email_verified_at, password_hash, sso_only FROM users WHERE email = ?'
+			`SELECT users.id, users.name, users.email, users.household_id,
+			        households.name AS household_name, users.email_verified_at,
+			        users.password_hash, users.sso_only
+			 FROM users
+			 LEFT JOIN households ON households.id = users.household_id
+			 WHERE users.email = ?`
 		)
 		.get(email) as DbLocalUserRow | undefined;
 	// Use a fixed dummy digest for unknown accounts to reduce account-enumeration timing differences.
@@ -955,6 +1090,7 @@ export async function deleteUserAccount(userId: string, password: string): Promi
 		db.prepare('DELETE FROM users WHERE id = ?').run(userId);
 		removeUserFromOldHousehold({ id: userId }, current.household_id);
 		db.exec('COMMIT');
+		evictChatGPTModelCatalog(userId);
 	} catch (error) {
 		db.exec('ROLLBACK');
 		throw error;
@@ -965,8 +1101,14 @@ export async function issuePasswordReset(
 	emailInput: string
 ): Promise<{ email: string; token: string } | null> {
 	const email = emailInput.trim().toLowerCase();
+	const candidate = db
+		.prepare('SELECT id, email, sso_only FROM users WHERE email = ?')
+		.get(email) as { id: string; email: string; sso_only: number } | undefined;
+	if (!candidate || candidate.sso_only) {
+		return null;
+	}
 	const token = randomBytes(32).toString('base64url');
-	const tokenHash = await hashPasswordResetToken(token);
+	const tokenHash = hashResetToken(token);
 	const now = Date.now();
 	db.exec('BEGIN IMMEDIATE');
 	try {
@@ -995,24 +1137,37 @@ export async function resetUserPassword(token: string, password: string): Promis
 		throw new ApiError(400, invalidResetMessage);
 	}
 	assertPasswordLength(password, invalidResetMessage);
-	const tokenHash = await hashPasswordResetToken(token);
+	let matchedHash = hashResetToken(token);
 	const now = Date.now();
-	const existing = db
-		.prepare(
-			`SELECT password_reset_tokens.user_id, users.sso_only
-			 FROM password_reset_tokens JOIN users ON users.id = password_reset_tokens.user_id
-			 WHERE password_reset_tokens.token_hash = ? AND password_reset_tokens.expires_at > ?`
-		)
-		.get(tokenHash, now) as { user_id: string; sso_only: number } | undefined;
+	const lookupResetRow = db.prepare(
+		`SELECT password_reset_tokens.user_id, users.sso_only
+		 FROM password_reset_tokens JOIN users ON users.id = password_reset_tokens.user_id
+		 WHERE password_reset_tokens.token_hash = ? AND password_reset_tokens.expires_at > ?`
+	);
+	let existing = lookupResetRow.get(matchedHash, now) as
+		{ user_id: string; sso_only: number } | undefined;
+	if (!existing) {
+		const hasUnexpiredLegacyRow = db
+			.prepare(
+				`SELECT 1 FROM password_reset_tokens
+				 WHERE expires_at > ? AND token_hash NOT LIKE 'v2:%'
+				 LIMIT 1`
+			)
+			.get(now);
+		if (hasUnexpiredLegacyRow) {
+			matchedHash = await deriveLegacyResetTokenHash(token);
+			existing = lookupResetRow.get(matchedHash, Date.now()) as
+				{ user_id: string; sso_only: number } | undefined;
+		}
+	}
 	if (!existing || existing.sso_only) throw new ApiError(400, invalidResetMessage);
 	const passwordHash = await passwordDigest(password);
 
 	db.exec('BEGIN IMMEDIATE');
 	try {
-		const current = db
-			.prepare('SELECT user_id FROM password_reset_tokens WHERE token_hash = ? AND expires_at > ?')
-			.get(tokenHash, Date.now()) as { user_id: string } | undefined;
-		if (!current || current.user_id !== existing.user_id) {
+		const current = lookupResetRow.get(matchedHash, Date.now()) as
+			{ user_id: string; sso_only: number } | undefined;
+		if (!current || current.user_id !== existing.user_id || current.sso_only) {
 			throw new ApiError(400, invalidResetMessage);
 		}
 		db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
@@ -1253,9 +1408,11 @@ export function verifyEmailToken(token: string): User {
 		db.prepare('DELETE FROM email_verification_tokens WHERE expires_at <= ?').run(now);
 		const row = db
 			.prepare(
-				`SELECT users.id, users.name, users.email, users.household_id, users.email_verified_at
+				`SELECT users.id, users.name, users.email, users.household_id,
+				        households.name AS household_name, users.email_verified_at
 				 FROM email_verification_tokens
 				 JOIN users ON users.id = email_verification_tokens.user_id
+				 LEFT JOIN households ON households.id = users.household_id
 				 WHERE email_verification_tokens.token_hash = ?
 				   AND email_verification_tokens.expires_at > ?`
 			)
@@ -1601,6 +1758,29 @@ function assertHouseholdOwner(user: User): void {
 		throw new ApiError(403, 'Only the household owner can manage members and invitations');
 }
 
+export function getHouseholdName(user: User): string {
+	const row = db.prepare('SELECT name FROM households WHERE id = ?').get(user.householdId) as
+		{ name: string } | undefined;
+	return row?.name ?? user.householdName ?? '';
+}
+
+export function renameHousehold(user: User, rawName: string): User {
+	const trimmed = rawName.trim();
+	if (trimmed.length < 2 || trimmed.length > 80 || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+		throw new ApiError(400, 'Enter a household name between 2 and 80 characters');
+	}
+	db.exec('BEGIN IMMEDIATE');
+	try {
+		assertHouseholdOwner(user);
+		db.prepare('UPDATE households SET name = ? WHERE id = ?').run(trimmed, user.householdId);
+		db.exec('COMMIT');
+		return { ...user, householdName: trimmed };
+	} catch (error) {
+		db.exec('ROLLBACK');
+		throw error;
+	}
+}
+
 export function createHouseholdInvite(user: User): {
 	inviteCode: string;
 	inviteId: string;
@@ -1721,6 +1901,16 @@ export function joinHousehold(
 			throw new ApiError(400, 'Invalid or expired invite code');
 		if (invite.household_id === user.householdId)
 			throw new ApiError(409, 'You are already in this household');
+		const targetHousehold = db
+			.prepare(
+				`SELECT households.name AS household_name, users.name AS owner_name
+				 FROM households
+				 LEFT JOIN users ON users.id = households.owner_id
+				 WHERE households.id = ?`
+			)
+			.get(invite.household_id) as
+			{ household_name: string; owner_name: string | null } | undefined;
+		if (!targetHousehold) throw new ApiError(400, 'Invalid or expired invite code');
 		const oldHouseholdId = user.householdId;
 		const memberCount = (
 			db
@@ -1731,7 +1921,11 @@ export function joinHousehold(
 			throw new ApiError(
 				409,
 				'Joining another household will replace your personal kitchen. Export a backup or confirm to continue.',
-				'confirm_replace'
+				{
+					code: 'confirm_replace',
+					householdName: targetHousehold.household_name,
+					ownerName: targetHousehold.owner_name ?? ''
+				}
 			);
 		}
 		db.prepare('UPDATE users SET household_id = ? WHERE id = ?').run(invite.household_id, user.id);
@@ -1740,7 +1934,11 @@ export function joinHousehold(
 		).run(hashToken(code));
 		removeUserFromOldHousehold(user, oldHouseholdId);
 		db.exec('COMMIT');
-		return { ...user, householdId: invite.household_id };
+		return {
+			...user,
+			householdId: invite.household_id,
+			householdName: targetHousehold.household_name
+		};
 	} catch (error) {
 		db.exec('ROLLBACK');
 		throw error;
@@ -1767,10 +1965,9 @@ export function leaveHousehold(user: User): User {
 		db.exec('ROLLBACK');
 		throw error;
 	}
-	const row = db.prepare('SELECT household_id FROM users WHERE id = ?').get(user.id) as
-		{ household_id: string } | undefined;
+	const row = getCurrentUser(user.id);
 	if (!row) throw new ApiError(401, 'Authentication required', 'session_expired');
-	return { ...user, householdId: row.household_id };
+	return toUser(row);
 }
 
 export function removeHouseholdMember(owner: User, memberId: string): User {

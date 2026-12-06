@@ -128,20 +128,23 @@ parse_github_repo() {
 	return 0
 }
 
-if [ -n "${FLAVORITHM_GITHUB_TOKEN:-}" ] && [ -z "${FLAVORITHM_GIT_AUTH_CONFIGURED:-}" ]; then
-	case "$repo_url" in
-		https://github.com/*)
-			git_auth_b64="$(printf 'x-access-token:%s' "$FLAVORITHM_GITHUB_TOKEN" | base64 | tr -d '\r\n')"
-			git_cfg_idx="${GIT_CONFIG_COUNT:-0}"
-			case "$git_cfg_idx" in
-				'' | *[!0-9]*) git_cfg_idx=0 ;;
-			esac
-			export "GIT_CONFIG_KEY_${git_cfg_idx}=http.https://github.com/.extraheader"
-			export "GIT_CONFIG_VALUE_${git_cfg_idx}=AUTHORIZATION: basic ${git_auth_b64}"
-			export "GIT_CONFIG_COUNT=$((git_cfg_idx + 1))"
-			export FLAVORITHM_GIT_AUTH_CONFIGURED=1
-			;;
-	esac
+git_auth_b64=""
+if [ -n "${FLAVORITHM_GITHUB_TOKEN:-}" ]; then
+	git_auth_b64="$(printf 'x-access-token:%s' "$FLAVORITHM_GITHUB_TOKEN" | base64 | tr -d '\r\n')"
+	if [ -z "${FLAVORITHM_GIT_AUTH_CONFIGURED:-}" ]; then
+		case "$repo_url" in
+			https://github.com/*)
+				git_cfg_idx="${GIT_CONFIG_COUNT:-0}"
+				case "$git_cfg_idx" in
+					'' | *[!0-9]*) git_cfg_idx=0 ;;
+				esac
+				export "GIT_CONFIG_KEY_${git_cfg_idx}=http.https://github.com/.extraheader"
+				export "GIT_CONFIG_VALUE_${git_cfg_idx}=AUTHORIZATION: basic ${git_auth_b64}"
+				export "GIT_CONFIG_COUNT=$((git_cfg_idx + 1))"
+				export FLAVORITHM_GIT_AUTH_CONFIGURED=1
+				;;
+		esac
+	fi
 fi
 
 write_state_file() {
@@ -196,23 +199,237 @@ run_compose() {
 }
 
 inspect_container_health() {
-	docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' flavorithm 2>/dev/null || true
+	raw_state="$(docker inspect --format '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' flavorithm 2>/dev/null || true)"
+	[ -n "$raw_state" ] || return 0
+	container_status="${raw_state%%|*}"
+	health_status="${raw_state#*|}"
+	if [ "$container_status" != running ]; then
+		printf '%s\n' "$container_status"
+	elif [ -n "$health_status" ]; then
+		printf '%s\n' "$health_status"
+	else
+		printf '%s\n' "$container_status"
+	fi
 }
 
 inspect_container_image() {
 	docker inspect --format '{{.Image}}' flavorithm 2>/dev/null || true
 }
 
+is_terminal_failure_state() {
+	case "$1" in
+		unhealthy | exited | dead) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
 wait_until_healthy() {
+	state=""
 	attempts=0
 	while [ "$attempts" -lt "$health_max_attempts" ]; do
 		state="$(inspect_container_health)"
 		if [ "$state" = healthy ]; then return 0; fi
+		if is_terminal_failure_state "$state"; then
+			break
+		fi
 		sleep "$health_interval"
 		attempts=$((attempts + 1))
 	done
-	log "Flavorithm did not become healthy after the update."
+	log "Flavorithm did not become healthy after the update (state=${state:-unknown})."
 	return 1
+}
+
+is_sensitive_env_key() {
+	case "$1" in
+		FLAVORITHM_GITHUB_TOKEN | \
+			FLAVORITHM_PROXY_SHARED_SECRET | \
+			FLAVORITHM_OIDC_CLIENT_SECRET | \
+			OPENAI_OAUTH_CLIENT_SECRET | \
+			FLAVORITHM_OAUTH_ENCRYPTION_KEY | \
+			RESEND_API_KEY | \
+			BRAVE_SEARCH_API_KEY | \
+			WHISPER_API_KEY)
+			return 0
+			;;
+		*)
+			return 1
+			;;
+	esac
+}
+
+trim_whitespace() {
+	trimmed_value="$1"
+	while :; do
+		case "$trimmed_value" in
+			' '* | '	'* | "$cr"* | '
+'*)
+				trimmed_value="${trimmed_value#?}"
+				;;
+			*)
+				break
+				;;
+		esac
+	done
+	while :; do
+		case "$trimmed_value" in
+			*' ' | *'	' | *"$cr" | *'
+')
+				trimmed_value="${trimmed_value%?}"
+				;;
+			*)
+				break
+				;;
+		esac
+	done
+}
+
+add_secret_candidate() {
+	raw_secret="$1"
+	trim_whitespace "$raw_secret"
+	if [ -z "$trimmed_value" ]; then
+		return 0
+	fi
+	secret_candidates="${secret_candidates}${raw_secret}${secret_sep}"
+	if [ "$trimmed_value" != "$raw_secret" ]; then
+		secret_candidates="${secret_candidates}${trimmed_value}${secret_sep}"
+	fi
+}
+
+collect_env_file_secrets() {
+	env_file="$1"
+	[ -f "$env_file" ] || return 0
+	while IFS= read -r env_line || [ -n "$env_line" ]; do
+		env_line="${env_line%"$cr"}"
+		while :; do
+			case "$env_line" in
+				' '* | '	'*) env_line="${env_line#?}" ;;
+				*) break ;;
+			esac
+		done
+		case "$env_line" in
+			'' | '#'*) continue ;;
+			export' '* | export'	'*)
+				env_line="${env_line#export}"
+				while :; do
+					case "$env_line" in
+						' '* | '	'*) env_line="${env_line#?}" ;;
+						*) break ;;
+					esac
+				done
+				;;
+		esac
+		case "$env_line" in
+			*=*) ;;
+			*) continue ;;
+		esac
+		env_key="${env_line%%=*}"
+		env_val="${env_line#*=}"
+		while :; do
+			case "$env_key" in
+				*' ' | *'	') env_key="${env_key%?}" ;;
+				*) break ;;
+			esac
+		done
+		if ! is_sensitive_env_key "$env_key"; then
+			continue
+		fi
+		trim_whitespace "$env_val"
+		trimmed_env_val="$trimmed_value"
+		if [ "${#trimmed_env_val}" -ge 2 ] &&
+			[ "${trimmed_env_val#\"}" != "$trimmed_env_val" ] &&
+			[ "${trimmed_env_val%\"}" != "$trimmed_env_val" ]; then
+			parsed_val="${trimmed_env_val#\"}"
+			parsed_val="${parsed_val%\"}"
+		elif [ "${#trimmed_env_val}" -ge 2 ] &&
+			[ "${trimmed_env_val#\'}" != "$trimmed_env_val" ] &&
+			[ "${trimmed_env_val%\'}" != "$trimmed_env_val" ]; then
+			parsed_val="${trimmed_env_val#\'}"
+			parsed_val="${parsed_val%\'}"
+		else
+			parsed_val="$trimmed_env_val"
+			case "$parsed_val" in
+				*' #'* | *'	#'*) parsed_val="${parsed_val%%[ 	]#*}" ;;
+			esac
+			trim_whitespace "$parsed_val"
+			parsed_val="$trimmed_value"
+		fi
+		add_secret_candidate "$parsed_val"
+		if [ "$env_key" = "FLAVORITHM_GITHUB_TOKEN" ] && [ -n "$trimmed_value" ]; then
+			env_token_b64="$(printf 'x-access-token:%s' "$parsed_val" | base64 | tr -d '\r\n')"
+			add_secret_candidate "$env_token_b64"
+		fi
+	done < "$env_file"
+}
+
+redact_literal_in_logs() {
+	secret="$1"
+	[ -n "$redacted_logs" ] && [ -n "$secret" ] || return 0
+	out=""
+	rest="$redacted_logs"
+	while :; do
+		prefix="${rest%%"$secret"*}"
+		if [ "$prefix" = "$rest" ]; then
+			out="${out}${rest}"
+			break
+		fi
+		out="${out}${prefix}[redacted]"
+		rest="${rest#*"$secret"}"
+	done
+	redacted_logs="$out"
+}
+
+capture_redacted_container_logs() {
+	redacted_logs="$(docker logs --tail 60 flavorithm 2>&1 || true)"
+	[ -n "$redacted_logs" ] || return 0
+
+	cr="$(printf '\r')"
+	secret_sep="$(printf '\037')"
+	secret_candidates=""
+
+	add_secret_candidate "${FLAVORITHM_GITHUB_TOKEN:-}"
+	if [ -n "${FLAVORITHM_GITHUB_TOKEN:-}" ]; then
+		clean_gh_token="$(printf '%s' "$FLAVORITHM_GITHUB_TOKEN" | tr -d '\r\n"\\')"
+		add_secret_candidate "$clean_gh_token"
+	fi
+	add_secret_candidate "${git_auth_b64:-}"
+	add_secret_candidate "${FLAVORITHM_PROXY_SHARED_SECRET:-}"
+	add_secret_candidate "${FLAVORITHM_OIDC_CLIENT_SECRET:-}"
+	add_secret_candidate "${OPENAI_OAUTH_CLIENT_SECRET:-}"
+	add_secret_candidate "${FLAVORITHM_OAUTH_ENCRYPTION_KEY:-}"
+	add_secret_candidate "${RESEND_API_KEY:-}"
+	add_secret_candidate "${BRAVE_SEARCH_API_KEY:-}"
+	add_secret_candidate "${WHISPER_API_KEY:-}"
+	collect_env_file_secrets "$app_dir/.env"
+
+	while [ -n "$secret_candidates" ]; do
+		best_secret=""
+		scan_list="$secret_candidates"
+		while [ -n "$scan_list" ]; do
+			candidate="${scan_list%%"$secret_sep"*}"
+			scan_list="${scan_list#*"$secret_sep"}"
+			if [ "${#candidate}" -gt "${#best_secret}" ]; then
+				best_secret="$candidate"
+			fi
+		done
+		if [ -z "$best_secret" ]; then
+			break
+		fi
+		redact_literal_in_logs "$best_secret"
+		next_candidates=""
+		scan_list="$secret_candidates"
+		while [ -n "$scan_list" ]; do
+			candidate="${scan_list%%"$secret_sep"*}"
+			scan_list="${scan_list#*"$secret_sep"}"
+			if [ -n "$candidate" ] && [ "$candidate" != "$best_secret" ]; then
+				next_candidates="${next_candidates}${candidate}${secret_sep}"
+			fi
+		done
+		secret_candidates="$next_candidates"
+	done
+
+	if [ -n "$redacted_logs" ]; then
+		printf '%s\n' "$redacted_logs" >&2
+	fi
 }
 
 ensure_rollback_image() {
@@ -424,6 +641,8 @@ rollback_to_deployed() {
 		log "Failed to retag flavorithm:rollback to flavorithm:local."
 		return 1
 	fi
+
+	capture_redacted_container_logs
 
 	if ! run_compose up -d --no-deps flavorithm; then
 		log "Failed to recreate flavorithm during rollback."
