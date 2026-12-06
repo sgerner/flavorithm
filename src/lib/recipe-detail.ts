@@ -1,14 +1,24 @@
 import { formatRecipeQuantity } from './domain.ts';
 import {
-	MAX_RECIPE_SOURCE_NAME_LENGTH,
-	MAX_SERVINGS,
+	formatCompactRecipeTime,
+	formatDurationMinutes,
 	isPublicHttpsSourceUrl,
 	isValidNutrition,
-	isValidServings
+	isValidServings,
+	MAX_RECIPE_SOURCE_NAME_LENGTH,
+	MAX_SERVINGS,
+	recipeDetailTimeBadges,
+	recipeHandsOnTime
 } from './recipe-draft.ts';
-import type { Recipe } from './types.ts';
+import type { Recipe, RecipeIngredient } from './types.ts';
 
-export { isValidServings };
+export {
+	formatCompactRecipeTime,
+	formatDurationMinutes,
+	isValidServings,
+	recipeDetailTimeBadges,
+	recipeHandsOnTime
+};
 
 export const NUTRITION_COMPARISON_ROWS: readonly {
 	key: keyof Recipe['nutrition'];
@@ -211,6 +221,68 @@ export function applyRecipeRating(
 	}
 	recipe.rating = nextRating;
 	return { ...(ratings ?? {}), [recipe.id]: nextRating };
+}
+
+export type IngredientSectionGroup = {
+	heading?: string;
+	startIndex: number;
+	items: RecipeIngredient[];
+};
+
+export function groupRecipeIngredients(
+	ingredients: readonly RecipeIngredient[]
+): IngredientSectionGroup[] {
+	if (!ingredients.length) return [];
+	const groups: IngredientSectionGroup[] = [];
+	let activeHeading = '';
+	for (let index = 0; index < ingredients.length; index += 1) {
+		const item = ingredients[index];
+		const rawSection = item.section?.trim() ?? '';
+		const effectiveHeading = rawSection || activeHeading;
+		if (rawSection) activeHeading = rawSection;
+		const last = groups.at(-1);
+		if (!last || (last.heading ?? '') !== effectiveHeading) {
+			groups.push({
+				...(effectiveHeading ? { heading: effectiveHeading } : {}),
+				startIndex: index,
+				items: [item]
+			});
+		} else {
+			last.items.push(item);
+		}
+	}
+	return groups;
+}
+
+export type StepSectionGroup = {
+	heading?: string;
+	startIndex: number;
+	steps: Array<{ index: number; text: string }>;
+};
+
+export function groupRecipeSteps(
+	steps: readonly string[],
+	stepSections?: readonly string[]
+): StepSectionGroup[] {
+	if (!steps.length) return [];
+	const groups: StepSectionGroup[] = [];
+	let activeHeading = '';
+	for (let index = 0; index < steps.length; index += 1) {
+		const rawSection = stepSections?.[index]?.trim() ?? '';
+		const effectiveHeading = rawSection || activeHeading;
+		if (rawSection) activeHeading = rawSection;
+		const last = groups.at(-1);
+		if (!last || (last.heading ?? '') !== effectiveHeading) {
+			groups.push({
+				...(effectiveHeading ? { heading: effectiveHeading } : {}),
+				startIndex: index,
+				steps: [{ index, text: steps[index] }]
+			});
+		} else {
+			last.steps.push({ index, text: steps[index] });
+		}
+	}
+	return groups;
 }
 
 export function safeRecipeSourceUrl(source: string | undefined): string | undefined {
