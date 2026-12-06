@@ -105,6 +105,8 @@ export const preferencesSchema = z.object({
 	usePersonalAI: z.boolean().optional()
 });
 
+export const MAX_MEAL_NOTE_LENGTH = 200;
+
 export const appStateSchema = z.object({
 	pantry: z
 		.array(
@@ -123,27 +125,45 @@ export const appStateSchema = z.object({
 	recipes: z.array(recipeSchema).max(MAX_RECIPES),
 	meals: z
 		.array(
-			z.object({
-				id: z.string().min(1).max(100),
-				date: z.string().max(50),
-				slot: z.string().max(100),
-				recipeId: z.string().max(100),
-				servings: z.number().int().min(1).max(10_000),
-				completedAt: z.string().max(50).optional(),
-				leftoverServings: z.number().min(0).max(10_000).optional(),
-				pantryDeductions: z
-					.array(
-						z.object({
-							pantryId: z.string().min(1).max(100),
-							name: z.string().trim().min(1).max(200),
-							quantity: z.number().min(0).max(1_000_000),
-							unit: z.string().max(40)
-						})
-					)
-					.max(250)
-					.optional(),
-				sample: z.boolean().optional()
-			})
+			z
+				.object({
+					id: z.string().min(1).max(100),
+					date: z.string().max(50),
+					slot: z.string().max(100),
+					recipeId: z.string().min(1).max(100).optional(),
+					servings: z.number().int().min(1).max(10_000).optional(),
+					note: z.string().trim().min(1).max(MAX_MEAL_NOTE_LENGTH).optional(),
+					completedAt: z.string().max(50).optional(),
+					leftoverServings: z.number().min(0).max(10_000).optional(),
+					pantryDeductions: z
+						.array(
+							z.object({
+								pantryId: z.string().min(1).max(100),
+								name: z.string().trim().min(1).max(200),
+								quantity: z.number().min(0).max(1_000_000),
+								unit: z.string().max(40)
+							})
+						)
+						.max(250)
+						.optional(),
+					sample: z.boolean().optional()
+				})
+				.superRefine((meal, ctx) => {
+					if (!meal.recipeId && !meal.note) {
+						ctx.addIssue({
+							code: 'custom',
+							path: ['note'],
+							message: 'Planned meal requires a recipe or note.'
+						});
+					}
+					if (meal.recipeId !== undefined && meal.servings === undefined) {
+						ctx.addIssue({
+							code: 'custom',
+							path: ['servings'],
+							message: 'Recipe meals require whole-number servings.'
+						});
+					}
+				})
 		)
 		.max(1_000),
 	shopping: z
@@ -357,14 +377,19 @@ function isFastValidKitchenState(value: unknown): boolean {
 	if (!Array.isArray(value.meals) || value.meals.length > 1_000) return false;
 	for (let i = 0; i < value.meals.length; i += 1) {
 		const meal = value.meals[i];
+		const hasMealRecipe = meal.recipeId !== undefined;
+		const hasMealNote = meal.note !== undefined;
 		if (
 			!isPlainObject(meal) ||
 			!isBoundedString(meal.id, 1, 100) ||
 			!isBoundedString(meal.date, 0, 50) ||
 			!isBoundedString(meal.slot, 0, 100) ||
-			!isBoundedString(meal.recipeId, 0, 100) ||
-			!isBoundedNumber(meal.servings, 1, 10_000) ||
-			!Number.isInteger(meal.servings) ||
+			(!hasMealRecipe && !hasMealNote) ||
+			(hasMealRecipe && !isBoundedString(meal.recipeId, 1, 100)) ||
+			(hasMealRecipe && meal.servings === undefined) ||
+			(meal.servings !== undefined &&
+				(!isBoundedNumber(meal.servings, 1, 10_000) || !Number.isInteger(meal.servings))) ||
+			(hasMealNote && !isTrimmedString(meal.note, 1, MAX_MEAL_NOTE_LENGTH)) ||
 			(meal.completedAt !== undefined && !isBoundedString(meal.completedAt, 0, 50)) ||
 			(meal.leftoverServings !== undefined && !isBoundedNumber(meal.leftoverServings, 0, 10_000)) ||
 			(meal.sample !== undefined && typeof meal.sample !== 'boolean')
@@ -552,8 +577,16 @@ const NUTRITION_REQ = [
 	'sugar',
 	'protein'
 ] as const;
-const MEAL_REQ = ['id', 'date', 'slot', 'recipeId', 'servings'] as const;
-const MEAL_OPT = ['completedAt', 'leftoverServings', 'pantryDeductions', 'sample'] as const;
+const MEAL_REQ = ['id', 'date', 'slot'] as const;
+const MEAL_OPT = [
+	'recipeId',
+	'servings',
+	'note',
+	'completedAt',
+	'leftoverServings',
+	'pantryDeductions',
+	'sample'
+] as const;
 const DED_REQ = ['pantryId', 'name', 'quantity', 'unit'] as const;
 const SHOPPING_REQ = ['id', 'name', 'quantity', 'unit', 'checked'] as const;
 const SHOPPING_OPT = [
@@ -715,9 +748,12 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			!isBoundedString(meal.id, 1, 100) ||
 			!isBoundedString(meal.date, 0, 50) ||
 			!isBoundedString(meal.slot, 0, 100) ||
-			!isBoundedString(meal.recipeId, 0, 100) ||
-			!isBoundedNumber(meal.servings, 1, 10_000) ||
-			!Number.isInteger(meal.servings) ||
+			(meal.recipeId === undefined && meal.note === undefined) ||
+			(meal.recipeId !== undefined && !isBoundedString(meal.recipeId, 1, 100)) ||
+			(meal.recipeId !== undefined && meal.servings === undefined) ||
+			(meal.servings !== undefined &&
+				(!isBoundedNumber(meal.servings, 1, 10_000) || !Number.isInteger(meal.servings))) ||
+			(meal.note !== undefined && !isAlreadyTrimmedString(meal.note, 1, MAX_MEAL_NOTE_LENGTH)) ||
 			(meal.completedAt !== undefined && !isBoundedString(meal.completedAt, 0, 50)) ||
 			(meal.leftoverServings !== undefined && !isBoundedNumber(meal.leftoverServings, 0, 10_000)) ||
 			(meal.sample !== undefined && typeof meal.sample !== 'boolean')

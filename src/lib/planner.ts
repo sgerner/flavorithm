@@ -57,8 +57,9 @@ export type MealSnapshotShape = {
 	id: string;
 	date: string;
 	slot: string;
-	recipeId: string;
-	servings: number;
+	recipeId?: string;
+	servings?: number;
+	note?: string;
 	sample?: boolean;
 	completedAt?: string;
 	leftoverServings?: number;
@@ -126,6 +127,7 @@ export function mealMatchesSnapshot(
 		current.date === expected.date &&
 		current.slot === expected.slot &&
 		current.servings === expected.servings &&
+		current.note === expected.note &&
 		Boolean(current.sample) === Boolean(expected.sample) &&
 		current.completedAt === expected.completedAt &&
 		current.leftoverServings === expected.leftoverServings
@@ -267,7 +269,8 @@ export function undoEditedMeal(
 	const current = state.meals.find((entry) => entry.id === previousMeal.id);
 	if (
 		!mealMatchesSnapshot(current, appliedSnapshot) ||
-		!state.recipes.some((recipe) => recipe.id === previousMeal.recipeId)
+		(previousMeal.recipeId !== undefined &&
+			!state.recipes.some((recipe) => recipe.id === previousMeal.recipeId))
 	) {
 		return null;
 	}
@@ -306,6 +309,7 @@ export function undoCookCompletion(state: AppState, snapshot: CookUndoSnapshot):
 	if (JSON.stringify(state.shopping) !== snapshot.appliedShopping) return null;
 	if (
 		snapshot.previousMeal &&
+		snapshot.previousMeal.recipeId !== undefined &&
 		!state.recipes.some((recipe) => recipe.id === snapshot.previousMeal!.recipeId)
 	) {
 		return null;

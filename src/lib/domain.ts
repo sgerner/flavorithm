@@ -2472,14 +2472,23 @@ export function buildShoppingList(
 					mealOrdinal: todayOrdinal
 				}))
 			: meals.flatMap((meal) => {
+					if (!meal.recipeId) return [];
 					const recipe = recipesById.get(meal.recipeId);
-					if (!recipe || !Number.isFinite(meal.servings) || !(meal.servings > 0)) return [];
+					const servings = meal.servings;
+					if (
+						!recipe ||
+						typeof servings !== 'number' ||
+						!Number.isFinite(servings) ||
+						!(servings > 0)
+					) {
+						return [];
+					}
 					const trimmedDate = meal.date.trim();
 					const parsedMealDate = trimmedDate ? parseCalendarDate(trimmedDate) : undefined;
 					return [
 						{
 							recipe,
-							servings: meal.servings,
+							servings,
 							mealOrdinal: trimmedDate
 								? parsedMealDate
 									? Math.max(todayOrdinal, dateOrdinal(parsedMealDate))

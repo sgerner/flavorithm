@@ -709,3 +709,104 @@ test('sanitizeKitchenState and validateAppState preserve shopping provenance and
 	assert.ok(validateAppState(sanitizedOversized));
 	assert.equal(sanitizedOversized.shopping[1].requirementKey?.length, 260);
 });
+
+test('optional meal notes validate, strictly normalize, and sanitize without undefined keys', () => {
+	const base = createNewUserState();
+	const recipe = structuredClone(createInitialState().recipes[0]!);
+	base.recipes = [recipe];
+	base.meals = [
+		{
+			id: 'note-dinner',
+			date: '2026-12-06',
+			slot: 'Dinner',
+			note: 'Thai takeout'
+		},
+		{
+			id: 'recipe-with-note',
+			date: '2026-12-07',
+			slot: 'Lunch',
+			recipeId: recipe.id,
+			servings: 3,
+			note: 'Pack extra lime wedges'
+		}
+	];
+
+	assert.equal(isKitchenState(base), true);
+	assert.equal(isStrictlyNormalizedKitchenState(base), true);
+	const validated = validateAppState(base);
+	assert.ok(validated);
+	assert.deepEqual(Object.keys(validated.meals[0]!).sort(), ['date', 'id', 'note', 'slot']);
+	assert.equal('recipeId' in validated.meals[0]!, false);
+	assert.equal('servings' in validated.meals[0]!, false);
+
+	// Reject meals missing both recipeId and note, recipe meals missing integer servings, and notes > 200 chars
+	const missingBoth = structuredClone(base);
+	missingBoth.meals = [{ id: 'empty-meal', date: '2026-12-06', slot: 'Dinner' }];
+	assert.equal(isKitchenState(missingBoth), false);
+	assert.equal(isStrictlyNormalizedKitchenState(missingBoth), false);
+	assert.equal(validateAppState(missingBoth), null);
+
+	const recipeWithoutServings = structuredClone(base);
+	recipeWithoutServings.meals = [
+		{ id: 'no-servings', date: '2026-12-06', slot: 'Dinner', recipeId: recipe.id }
+	];
+	assert.equal(isKitchenState(recipeWithoutServings), false);
+	assert.equal(isStrictlyNormalizedKitchenState(recipeWithoutServings), false);
+	assert.equal(validateAppState(recipeWithoutServings), null);
+
+	const overlongNote = structuredClone(base);
+	overlongNote.meals = [
+		{ id: 'long-note', date: '2026-12-06', slot: 'Dinner', note: 'n'.repeat(201) }
+	];
+	assert.equal(isKitchenState(overlongNote), false);
+	assert.equal(isStrictlyNormalizedKitchenState(overlongNote), false);
+	assert.equal(validateAppState(overlongNote), null);
+
+	const untrimmedNote = structuredClone(base);
+	untrimmedNote.meals = [
+		{ id: 'padded-note', date: '2026-12-06', slot: 'Dinner', note: '  Dinner at Sam’s  ' }
+	];
+	assert.equal(isStrictlyNormalizedKitchenState(untrimmedNote), false);
+
+	// sanitizeKitchenState trims/clamps notes to 200 chars, strips completion metadata on note-only meals, and drops blank entries
+	const sanitized = sanitizeKitchenState({
+		...base,
+		meals: [
+			{
+				id: 'padded-note',
+				date: '2026-12-06',
+				slot: 'Dinner',
+				note: '  Dinner at Sam’s  ',
+				completedAt: '2026-12-06T19:00:00.000Z',
+				leftoverServings: 2
+			},
+			{
+				id: 'clamped-note',
+				date: '2026-12-07',
+				slot: 'Breakfast',
+				note: `  ${'x'.repeat(240)}  `
+			},
+			{
+				id: 'blank-dropped',
+				date: '2026-12-08',
+				slot: 'Lunch',
+				recipeId: '   ',
+				note: '   '
+			}
+		]
+	});
+	assert.equal(sanitized.meals.length, 2);
+	assert.deepEqual(sanitized.meals[0], {
+		id: 'padded-note',
+		date: '2026-12-06',
+		slot: 'Dinner',
+		note: 'Dinner at Sam’s'
+	});
+	assert.equal('recipeId' in sanitized.meals[0]!, false);
+	assert.equal('servings' in sanitized.meals[0]!, false);
+	assert.equal('completedAt' in sanitized.meals[0]!, false);
+	assert.equal('leftoverServings' in sanitized.meals[0]!, false);
+	assert.equal(sanitized.meals[1]!.note?.length, 200);
+	assert.equal(isStrictlyNormalizedKitchenState(sanitized), true);
+	assert.ok(validateAppState(sanitized));
+});

@@ -9,7 +9,7 @@ import * as svelte from 'svelte';
 import { compile, parse } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import ts from 'typescript';
-import { createInitialState } from '../src/lib/data.ts';
+import { createInitialState, createNewUserState } from '../src/lib/data.ts';
 import { applyButlerCommands, resolvePantryUpsertTargetId } from '../src/lib/butler.ts';
 import {
 	MAX_COMMAND_DETAIL_LENGTH,
@@ -3121,4 +3121,48 @@ test('meal.reopen formats action cards and previews, groups with recipe updates,
 		now
 	);
 	assert.equal(reopenThenComplete.length, 1);
+});
+
+test('buildButlerActions and previewButlerCommand format note-only meal.upsert and meal.delete cards cleanly', () => {
+	const now = new Date('2026-12-06T12:00:00Z');
+	const kitchen = createNewUserState();
+	const upsertCmd = {
+		type: 'meal.upsert' as const,
+		meal: {
+			id: 'note-1',
+			date: '2026-12-08',
+			slot: 'Dinner' as const,
+			note: 'Thai takeout'
+		}
+	};
+
+	const [planCard] = buildButlerActions([upsertCmd], kitchen, now);
+	assert.equal(planCard.label, 'Schedule note');
+	assert.equal(planCard.title, 'Thai takeout');
+	assert.equal(planCard.summary, 'Dinner · 2026-12-08');
+	assert.equal(
+		previewButlerCommand(upsertCmd, kitchen, [upsertCmd]),
+		'Thai takeout\nMeal: Dinner · 2026-12-08'
+	);
+
+	const withNote = applyButlerCommands(kitchen, [upsertCmd], now).state;
+	const updateCmd = {
+		type: 'meal.upsert' as const,
+		meal: {
+			id: 'note-1',
+			date: '2026-12-09',
+			slot: 'Lunch' as const,
+			note: 'Dinner at Sam’s'
+		}
+	};
+	const [updateCard] = buildButlerActions([updateCmd], withNote, now);
+	assert.equal(updateCard.label, 'Update note');
+	assert.equal(updateCard.title, 'Dinner at Sam’s');
+	assert.equal(updateCard.summary, 'Lunch · 2026-12-09');
+
+	const deleteCmd = { type: 'meal.delete' as const, id: 'note-1' };
+	const [deleteCard] = buildButlerActions([deleteCmd], withNote, now);
+	assert.equal(deleteCard.label, 'Remove note');
+	assert.equal(deleteCard.title, 'Thai takeout');
+	assert.equal(deleteCard.summary, 'Dinner · 2026-12-08');
 });

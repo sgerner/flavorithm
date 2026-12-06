@@ -304,16 +304,27 @@ function sanitizeMeals(value: unknown, fallback: Meal[]): Meal[] {
 	for (let i = 0; i < value.length && result.length < 1_000; i++) {
 		const raw = value[i];
 		if (!isRecord(raw)) continue;
+		const rawRecipeId = typeof raw.recipeId === 'string' ? raw.recipeId.trim().slice(0, 100) : '';
+		const recipeId = rawRecipeId || undefined;
+		const rawNote = typeof raw.note === 'string' ? raw.note.trim().slice(0, 200) : '';
+		const note = rawNote || undefined;
+		if (!recipeId && !note) continue;
 		const id = sanitizeId(raw.id, 'meal', i, usedIds);
 		const date = clampString(raw.date, 50);
 		const slot = clampString(raw.slot, 100, 'Dinner');
-		const recipeId = clampString(raw.recipeId, 100);
-		const servings = Math.round(clampNumber(raw.servings, 1, 10_000, 2));
+		const parsedServings = parseFiniteNumber(raw.servings);
+		const servings =
+			recipeId !== undefined
+				? Math.round(clampNumber(raw.servings, 1, 10_000, 2))
+				: parsedServings !== undefined
+					? Math.round(Math.min(10_000, Math.max(1, parsedServings)))
+					: undefined;
 		const completedAt =
-			typeof raw.completedAt === 'string' && raw.completedAt.trim()
+			recipeId !== undefined && typeof raw.completedAt === 'string' && raw.completedAt.trim()
 				? raw.completedAt.trim().slice(0, 50)
 				: undefined;
-		const parsedLeftovers = parseFiniteNumber(raw.leftoverServings);
+		const parsedLeftovers =
+			recipeId !== undefined ? parseFiniteNumber(raw.leftoverServings) : undefined;
 		const leftoverServings =
 			parsedLeftovers !== undefined ? Math.min(10_000, Math.max(0, parsedLeftovers)) : undefined;
 		let pantryDeductions: PantryDeduction[] | undefined;
@@ -331,8 +342,9 @@ function sanitizeMeals(value: unknown, fallback: Meal[]): Meal[] {
 			id,
 			date,
 			slot,
-			recipeId,
-			servings,
+			...(recipeId !== undefined ? { recipeId } : {}),
+			...(servings !== undefined ? { servings } : {}),
+			...(note !== undefined ? { note } : {}),
 			...(completedAt !== undefined ? { completedAt } : {}),
 			...(leftoverServings !== undefined ? { leftoverServings } : {}),
 			...(pantryDeductions !== undefined ? { pantryDeductions } : {}),

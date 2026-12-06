@@ -2344,3 +2344,37 @@ test('consumeRecipeFromPantry preserves 6-decimal fractional deduction precision
 	assert.equal(consumed.pantry[1].quantity, 10);
 	assert.equal(consumed.pantry[1].restockQuantity, 16);
 });
+
+test('buildShoppingList skips note-only meals and adds zero grocery items for notes', () => {
+	const tacos = recipe({
+		id: 'tacos',
+		title: 'Black Bean Tacos',
+		servings: 2,
+		ingredients: [{ name: 'black beans', quantity: 1, unit: 'can' }]
+	});
+	const now = new Date('2026-12-06T12:00:00Z');
+
+	const noteOnlyList = buildShoppingList(
+		[tacos],
+		[],
+		[
+			{ id: 'note-1', date: '2026-12-06', slot: 'Dinner', note: 'Thai takeout' },
+			{ id: 'note-2', date: '2026-12-07', slot: 'Lunch', note: 'Leftovers night' }
+		],
+		now
+	);
+	assert.deepEqual(noteOnlyList, []);
+
+	const mixedList = buildShoppingList(
+		[tacos],
+		[],
+		[
+			{ id: 'note-1', date: '2026-12-06', slot: 'Dinner', note: 'Thai takeout' },
+			{ id: 'meal-1', date: '2026-12-08', slot: 'Dinner', recipeId: tacos.id, servings: 4 }
+		],
+		now
+	);
+	assert.equal(mixedList.length, 1);
+	assert.equal(mixedList[0]?.name, 'black beans');
+	assert.equal(mixedList[0]?.quantity, 2);
+});

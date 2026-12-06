@@ -1127,4 +1127,52 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		householdNames.includes(`Revoke invitation, expires ${expectedInviteExpiry} (2)`),
 		true
 	);
+
+	// 6. Planner calendar note cards render unique, prefix-safe Edit and Remove labels alongside recipe meals
+	const nowForNotes = new Date();
+	const noteDayKey = `${nowForNotes.getFullYear()}-${String(nowForNotes.getMonth() + 1).padStart(2, '0')}-${String(nowForNotes.getDate()).padStart(2, '0')}`;
+	const noteCalendarDoc = renderPage((api) => {
+		api.page = 'planner';
+		const state = createNewUserState();
+		const recipe = { ...createInitialState().recipes[0]!, id: 'r-chili', title: 'Weeknight Chili' };
+		state.recipes = [recipe];
+		state.meals = [
+			{
+				id: 'meal-recipe-1',
+				date: noteDayKey,
+				slot: 'Lunch',
+				recipeId: 'r-chili',
+				servings: 2
+			},
+			{
+				id: 'note-1',
+				date: noteDayKey,
+				slot: 'Dinner',
+				note: 'Thai takeout'
+			},
+			{
+				id: 'note-2',
+				date: noteDayKey,
+				slot: 'Dinner',
+				note: 'Thai takeout'
+			}
+		];
+		api.kitchen = state;
+	});
+	const noteCalendarIds = buildIdMap(noteCalendarDoc);
+	const noteCalendarNames = assertPageLandmarksUniqueAndPrefixSafe(
+		noteCalendarDoc,
+		noteCalendarIds,
+		'Planner note cards'
+	);
+	assert.equal(noteCalendarNames.includes(`Edit Thai takeout, Dinner ${noteDayKey}`), true);
+	assert.equal(noteCalendarNames.includes(`Edit Thai takeout, Dinner ${noteDayKey} (2)`), true);
+	assert.equal(
+		noteCalendarNames.includes(`Remove planned note Thai takeout, Dinner ${noteDayKey}`),
+		true
+	);
+	assert.equal(
+		noteCalendarNames.includes(`Remove planned note Thai takeout, Dinner ${noteDayKey} (2)`),
+		true
+	);
 });

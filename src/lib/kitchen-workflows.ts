@@ -1400,18 +1400,24 @@ function buildMealPlanScopeDishMap(
 	recipesById: ReadonlyMap<string, Pick<Recipe, 'id' | 'title' | 'ingredients'>>,
 	meals: readonly Meal[]
 ): Map<string, ShoppingDishLink[]> {
-	const activeMeals: Array<{ meal: Meal; index: number }> = [];
+	const activeMeals: Array<{ meal: Meal & { recipeId: string; servings: number }; index: number }> =
+		[];
 	for (let index = 0; index < meals.length; index += 1) {
 		const meal = meals[index];
 		if (
 			meal.completedAt ||
+			!meal.recipeId ||
+			typeof meal.servings !== 'number' ||
 			!Number.isFinite(meal.servings) ||
 			!(meal.servings > 0) ||
 			!scopeCoversDate(scope, meal.date)
 		) {
 			continue;
 		}
-		activeMeals.push({ meal, index });
+		activeMeals.push({
+			meal: meal as Meal & { recipeId: string; servings: number },
+			index
+		});
 	}
 	if (activeMeals.length === 0) return new Map();
 
@@ -2046,7 +2052,14 @@ export function refreshMealPlanScopes(
 		const seenRecipeIds = new Set<string>();
 		const scopeBucketKeys = new Set<string>();
 		for (const meal of scopeMeals) {
-			if (!Number.isFinite(meal.servings) || !(meal.servings > 0)) continue;
+			if (
+				!meal.recipeId ||
+				typeof meal.servings !== 'number' ||
+				!Number.isFinite(meal.servings) ||
+				!(meal.servings > 0)
+			) {
+				continue;
+			}
 			if (seenRecipeIds.has(meal.recipeId)) continue;
 			const recipe = recipesById.get(meal.recipeId);
 			if (!recipe) continue;
@@ -3085,6 +3098,7 @@ export function restockDepletedPantryItems(
 }
 
 function recipeForMeal(state: AppState, meal: Meal): Recipe | undefined {
+	if (!meal.recipeId) return undefined;
 	return state.recipes.find((recipe) => recipe.id === meal.recipeId);
 }
 
@@ -3482,18 +3496,39 @@ export function upsertMeal(
 	const previous = state.meals.find((item) => item.id === meal.id);
 	if (!previous && state.meals.length >= MAX_MEALS) return state;
 	const sourceMeal = options?.preserveSample ? meal : promoteSampleMeal(meal);
-	const {
-		completedAt: _completedAt,
-		leftoverServings: requestedLeftovers,
-		pantryDeductions: _pantryDeductions,
-		...baseMeal
-	} = sourceMeal;
-	if (previous?.completedAt) {
+	const normalizedRecipeId =
+		typeof sourceMeal.recipeId === 'string'
+			? sourceMeal.recipeId.trim().slice(0, 100) || undefined
+			: undefined;
+	const normalizedNote =
+		typeof sourceMeal.note === 'string'
+			? sourceMeal.note.trim().slice(0, 200) || undefined
+			: undefined;
+	if (!normalizedRecipeId && !normalizedNote) return state;
+	const normalizedServings =
+		normalizedRecipeId !== undefined
+			? typeof sourceMeal.servings === 'number' && Number.isFinite(sourceMeal.servings)
+				? Math.round(Math.min(10_000, Math.max(1, sourceMeal.servings)))
+				: 2
+			: typeof sourceMeal.servings === 'number' && Number.isFinite(sourceMeal.servings)
+				? Math.round(Math.min(10_000, Math.max(1, sourceMeal.servings)))
+				: undefined;
+	const requestedLeftovers = sourceMeal.leftoverServings;
+	const baseMeal: Meal = {
+		id: sourceMeal.id,
+		date: sourceMeal.date,
+		slot: sourceMeal.slot,
+		...(normalizedRecipeId !== undefined ? { recipeId: normalizedRecipeId } : {}),
+		...(normalizedServings !== undefined ? { servings: normalizedServings } : {}),
+		...(normalizedNote !== undefined ? { note: normalizedNote } : {}),
+		...(sourceMeal.sample !== undefined ? { sample: sourceMeal.sample } : {})
+	};
+	if (previous?.completedAt && normalizedRecipeId !== undefined) {
 		const rawLeftovers = requestedLeftovers ?? previous.leftoverServings;
 		const leftoverServings =
 			rawLeftovers === undefined || !Number.isFinite(rawLeftovers)
 				? undefined
-				: clampLeftoverServings(rawLeftovers, baseMeal.servings);
+				: clampLeftoverServings(rawLeftovers, baseMeal.servings ?? 2);
 		const nextMeal: Meal = {
 			...baseMeal,
 			completedAt: previous.completedAt,
@@ -3525,23 +3560,29 @@ export function deleteMeal(state: AppState, mealId: string, now: Date = new Date
 
 /** Restore a removed meal without reapplying any deductions from its original completion. */
 export function restoreDeletedMeal(state: AppState, meal: Meal, now: Date = new Date()): AppState {
+	const hasRecipe = Boolean(meal.recipeId);
+	const hasNote = Boolean(meal.note?.trim());
 	if (
 		state.meals.length >= MAX_MEALS ||
-		!state.recipes.some((recipe) => recipe.id === meal.recipeId) ||
+		(!hasRecipe && !hasNote) ||
+		(hasRecipe && !state.recipes.some((recipe) => recipe.id === meal.recipeId)) ||
 		state.meals.some((entry) => entry.id === meal.id)
 	) {
 		return state;
 	}
-	if (meal.completedAt) return { ...state, meals: [...state.meals, meal] };
+	if (meal.completedAt && hasRecipe) return { ...state, meals: [...state.meals, meal] };
 	return upsertMeal(state, meal, now, { preserveSample: true });
 }
 
 const SCHEDULED_MEAL_SLOTS = new Set(['Breakfast', 'Lunch', 'Dinner']);
 
 /** Return true when a meal record is a completed scheduled slot eligible for `reopenMeal`. */
-export function canReopenMeal(meal: Pick<Meal, 'completedAt' | 'slot' | 'date'>): boolean {
+export function canReopenMeal(
+	meal: Pick<Meal, 'completedAt' | 'slot' | 'date' | 'recipeId'>
+): boolean {
 	return (
 		Boolean(meal.completedAt) &&
+		Boolean(meal.recipeId) &&
 		SCHEDULED_MEAL_SLOTS.has(meal.slot) &&
 		isExactCalendarKey(meal.date.trim())
 	);
@@ -3575,6 +3616,7 @@ export function reopenMeal(state: AppState, mealId: string, now: Date = new Date
 export function restoreReopenedMeal(state: AppState, meal: Meal, now: Date = new Date()): AppState {
 	if (
 		!meal.completedAt ||
+		!meal.recipeId ||
 		!state.recipes.some((recipe) => recipe.id === meal.recipeId) ||
 		!state.meals.some((entry) => entry.id === meal.id)
 	) {
@@ -3602,11 +3644,13 @@ export function completeMeal(
 	now: Date = new Date()
 ): AppState {
 	const target = state.meals.find((meal) => meal.id === mealId);
-	if (!target || target.completedAt) return state;
+	if (!target || target.completedAt || !target.recipeId) return state;
 
 	const recipe = recipeForMeal(state, target);
+	const targetServings =
+		typeof target.servings === 'number' && Number.isFinite(target.servings) ? target.servings : 1;
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
-	const leftoverServings = clampLeftoverServings(options.leftoverServings, target.servings);
+	const leftoverServings = clampLeftoverServings(options.leftoverServings, targetServings);
 
 	const targetDate = target.date.trim();
 	const scopesToRefresh = [
@@ -3623,7 +3667,7 @@ export function completeMeal(
 	// defined after deducting pantry stock. When deductPantry is false, neither pantry
 	// stock nor checked groceries were consumed by this meal.
 	if (options.deductPantry && recipe) {
-		const consumed = consumePantryDetailed(state.pantry, recipe, target.servings, safeNow);
+		const consumed = consumePantryDetailed(state.pantry, recipe, targetServings, safeNow);
 		pantry = consumed.pantry;
 		deductions = consumed.deductions;
 		if (isExactCalendarKey(targetDate) && consumed.uncoveredByBucket.size > 0) {
@@ -3659,22 +3703,35 @@ export function schedulePlannedMeal(
 	state: AppState,
 	input: {
 		id?: string;
-		recipeId: string | null | undefined;
+		recipeId?: string | null;
 		date: string;
 		slot: string;
-		servings: number;
+		servings?: number;
+		note?: string;
 	},
 	now: Date = new Date()
 ):
 	| { status: 'scheduled'; state: AppState; meal: Meal }
 	| { status: 'missing-recipe'; state: AppState }
+	| { status: 'invalid-note'; state: AppState }
 	| { status: 'invalid-date'; state: AppState }
 	| { status: 'invalid-slot'; state: AppState }
-	| { status: 'invalid-servings'; state: AppState } {
-	const recipe = input.recipeId
-		? state.recipes.find((item) => item.id === input.recipeId)
+	| { status: 'invalid-servings'; state: AppState }
+	| { status: 'at-capacity'; state: AppState } {
+	const rawRecipeId = typeof input.recipeId === 'string' ? input.recipeId.trim() : '';
+	const hasRequestedRecipe = Boolean(rawRecipeId);
+	const recipe = hasRequestedRecipe
+		? state.recipes.find((item) => item.id === rawRecipeId)
 		: undefined;
-	if (!recipe) return { status: 'missing-recipe', state };
+	if (hasRequestedRecipe && !recipe) return { status: 'missing-recipe', state };
+	const rawNote = typeof input.note === 'string' ? input.note.trim() : '';
+	if (!recipe) {
+		if (!rawNote || rawNote.length > 200) {
+			return { status: 'invalid-note', state };
+		}
+	} else if (input.note !== undefined && rawNote.length > 200) {
+		return { status: 'invalid-note', state };
+	}
 	const date = typeof input.date === 'string' ? input.date : '';
 	const weekStart = weekStartForDate(date);
 	if (!weekStart) {
@@ -3683,15 +3740,28 @@ export function schedulePlannedMeal(
 	if (!['Breakfast', 'Lunch', 'Dinner'].includes(input.slot)) {
 		return { status: 'invalid-slot', state };
 	}
-	if (!isValidServings(input.servings)) {
+	if (recipe) {
+		if (!isValidServings(input.servings)) {
+			return { status: 'invalid-servings', state };
+		}
+	} else if (input.servings !== undefined && !isValidServings(input.servings)) {
 		return { status: 'invalid-servings', state };
 	}
+	const targetId = input.id ?? globalThis.crypto.randomUUID();
+	if (!state.meals.some((item) => item.id === targetId) && state.meals.length >= MAX_MEALS) {
+		return { status: 'at-capacity', state };
+	}
 	const meal: Meal = {
-		id: input.id ?? globalThis.crypto.randomUUID(),
+		id: targetId,
 		date,
 		slot: input.slot,
-		recipeId: recipe.id,
-		servings: input.servings
+		...(recipe ? { recipeId: recipe.id } : {}),
+		...(input.servings !== undefined
+			? { servings: Math.round(input.servings) }
+			: recipe
+				? { servings: Math.round(input.servings!) }
+				: {}),
+		...(rawNote ? { note: rawNote } : {})
 	};
 	return { status: 'scheduled', state: upsertMeal(state, meal, now), meal };
 }
@@ -3700,10 +3770,11 @@ export function savePlannedMealChanges(
 	state: AppState,
 	input: {
 		mealId: string;
-		recipeId?: string;
+		recipeId?: string | null;
 		date: string;
 		slot: string;
-		servings: number;
+		servings?: number;
+		note?: string | null;
 	},
 	now: Date = new Date()
 ):
@@ -3711,6 +3782,7 @@ export function savePlannedMealChanges(
 	| { status: 'missing'; state: AppState }
 	| { status: 'completed'; state: AppState }
 	| { status: 'missing-recipe'; state: AppState }
+	| { status: 'invalid-note'; state: AppState }
 	| { status: 'invalid-date'; state: AppState }
 	| { status: 'invalid-slot'; state: AppState }
 	| { status: 'invalid-servings'; state: AppState } {
@@ -3718,9 +3790,28 @@ export function savePlannedMealChanges(
 	if (!meal) return { status: 'missing', state };
 	if (meal.completedAt) return { status: 'completed', state };
 	const nextRecipeId =
-		input.recipeId !== undefined ? input.recipeId || meal.recipeId : meal.recipeId;
-	if (input.recipeId !== undefined && !state.recipes.some((recipe) => recipe.id === nextRecipeId)) {
+		input.recipeId === null
+			? undefined
+			: input.recipeId !== undefined
+				? input.recipeId.trim() || meal.recipeId
+				: meal.recipeId;
+	if (nextRecipeId !== undefined && !state.recipes.some((recipe) => recipe.id === nextRecipeId)) {
 		return { status: 'missing-recipe', state };
+	}
+	const nextNote =
+		input.note === null
+			? undefined
+			: input.note !== undefined
+				? input.note.trim() || undefined
+				: meal.note;
+	if (input.note !== undefined && input.note !== null && input.note.trim().length > 200) {
+		return { status: 'invalid-note', state };
+	}
+	if (!nextRecipeId && !nextNote) {
+		return {
+			status: nextRecipeId === undefined && meal.recipeId ? 'missing-recipe' : 'invalid-note',
+			state
+		};
 	}
 	const date = typeof input.date === 'string' ? input.date : '';
 	const nextWeek = weekStartForDate(date);
@@ -3730,20 +3821,25 @@ export function savePlannedMealChanges(
 	if (!['Breakfast', 'Lunch', 'Dinner'].includes(input.slot)) {
 		return { status: 'invalid-slot', state };
 	}
-	if (!isValidServings(input.servings)) {
+	const nextServings =
+		nextRecipeId !== undefined ? (input.servings ?? meal.servings) : input.servings;
+	if (nextRecipeId !== undefined) {
+		if (!isValidServings(nextServings)) {
+			return { status: 'invalid-servings', state };
+		}
+	} else if (nextServings !== undefined && !isValidServings(nextServings)) {
 		return { status: 'invalid-servings', state };
 	}
-	const nextState = upsertMeal(
-		state,
-		{
-			...meal,
-			recipeId: nextRecipeId,
-			date,
-			slot: input.slot,
-			servings: Math.round(input.servings)
-		},
-		now
-	);
+	const updatedMeal: Meal = {
+		id: meal.id,
+		date,
+		slot: input.slot,
+		...(nextRecipeId !== undefined ? { recipeId: nextRecipeId } : {}),
+		...(nextServings !== undefined ? { servings: Math.round(nextServings) } : {}),
+		...(nextNote !== undefined ? { note: nextNote } : {}),
+		...(meal.sample !== undefined ? { sample: meal.sample } : {})
+	};
+	const nextState = upsertMeal(state, updatedMeal, now);
 	return { status: 'updated', state: nextState };
 }
 
@@ -3761,12 +3857,14 @@ export function cookPlannedMeal(
 	| { status: 'completed'; state: AppState }
 	| { status: 'invalid-leftovers'; state: AppState; meal: Meal } {
 	const meal = state.meals.find((item) => item.id === input.mealId);
-	if (!meal) return { status: 'missing', state };
+	if (!meal || !meal.recipeId) return { status: 'missing', state };
 	if (meal.completedAt) return { status: 'completed', state };
+	const maxServings =
+		typeof meal.servings === 'number' && Number.isFinite(meal.servings) ? meal.servings : 0;
 	if (
 		!Number.isInteger(input.leftoverServings) ||
 		input.leftoverServings < 0 ||
-		input.leftoverServings > meal.servings
+		input.leftoverServings > maxServings
 	) {
 		return { status: 'invalid-leftovers', state, meal };
 	}

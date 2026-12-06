@@ -5832,7 +5832,7 @@ function mutateReloadMealsAndShopping(
 			else next.meals[idx] = meal;
 		} else if (op === 2 && next.meals.length) {
 			const target = pickFrom(next.meals, rng);
-			target.servings = (target.servings % 6) + 1;
+			target.servings = ((target.servings ?? 2) % 6) + 1;
 			if (rng() < 0.4) {
 				target.completedAt = '2026-11-12T18:30:00.000Z';
 				target.leftoverServings = Math.floor(rng() * 3);
@@ -6493,7 +6493,7 @@ test('property: offline reload compaction chains for meals and shopping match si
 		}
 		const serverRecipeIds = new Set(server.recipes.map((recipe: Recipe) => recipe.id));
 		for (const meal of server.meals) {
-			assert.ok(serverRecipeIds.has(meal.recipeId));
+			assert.ok(!meal.recipeId || serverRecipeIds.has(meal.recipeId));
 		}
 	}
 });
