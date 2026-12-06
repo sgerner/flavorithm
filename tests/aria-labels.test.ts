@@ -27,6 +27,16 @@ import {
 } from '../src/lib/recipe-draft.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
+import {
+	accessibleName,
+	buildIdMap,
+	hasAncestorClass,
+	hasClass,
+	parseHtml,
+	queryAll,
+	visibleText,
+	type HtmlElement
+} from './helpers/html-aria.ts';
 
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as Record<string, unknown>;
@@ -34,240 +44,6 @@ const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unk
 
 function readRepoFile(relativePath: string): string {
 	return readFileSync(new URL(`../${relativePath}`, import.meta.url), 'utf8');
-}
-
-type HtmlElement = {
-	tag: string;
-	attrs: Map<string, string>;
-	children: Array<HtmlElement | string>;
-	parent: HtmlElement | null;
-};
-
-const VOID_TAGS = new Set([
-	'area',
-	'base',
-	'br',
-	'col',
-	'embed',
-	'hr',
-	'img',
-	'input',
-	'link',
-	'meta',
-	'param',
-	'source',
-	'track',
-	'wbr'
-]);
-
-const HTML_ENTITIES: Record<string, string> = {
-	'&quot;': '"',
-	'&#39;': "'",
-	'&#x27;': "'",
-	'&lt;': '<',
-	'&gt;': '>',
-	'&amp;': '&'
-};
-
-function decodeEntities(text: string): string {
-	return text.replace(/&(?:quot|#39|#x27|lt|gt|amp);/gi, (entity) => {
-		return HTML_ENTITIES[entity.toLowerCase()] ?? entity;
-	});
-}
-
-function parseHtml(html: string): HtmlElement {
-	const root: HtmlElement = { tag: '#document', attrs: new Map(), children: [], parent: null };
-	const stack: HtmlElement[] = [root];
-	let pos = 0;
-
-	while (pos < html.length) {
-		const lt = html.indexOf('<', pos);
-		if (lt === -1) {
-			const tail = decodeEntities(html.slice(pos));
-			if (tail) stack[stack.length - 1]!.children.push(tail);
-			break;
-		}
-		if (lt > pos) {
-			const text = decodeEntities(html.slice(pos, lt));
-			if (text) stack[stack.length - 1]!.children.push(text);
-		}
-		if (html.startsWith('<!--', lt)) {
-			const commentEnd = html.indexOf('-->', lt + 4);
-			pos = commentEnd === -1 ? html.length : commentEnd + 3;
-			continue;
-		}
-		if (html[lt + 1] === '/') {
-			const gt = html.indexOf('>', lt + 2);
-			if (gt === -1) break;
-			const closeTag = html
-				.slice(lt + 2, gt)
-				.trim()
-				.toLowerCase();
-			for (let idx = stack.length - 1; idx > 0; idx -= 1) {
-				if (stack[idx]!.tag === closeTag) {
-					stack.length = idx;
-					break;
-				}
-			}
-			pos = gt + 1;
-			continue;
-		}
-		const firstChar = html[lt + 1] ?? '';
-		if (!/[a-zA-Z]/.test(firstChar)) {
-			stack[stack.length - 1]!.children.push('<');
-			pos = lt + 1;
-			continue;
-		}
-		let cursor = lt + 2;
-		while (cursor < html.length && /[a-zA-Z0-9:_-]/.test(html[cursor]!)) cursor += 1;
-		const tag = html.slice(lt + 1, cursor).toLowerCase();
-		const attrs = new Map<string, string>();
-		let selfClosing = VOID_TAGS.has(tag);
-
-		while (cursor < html.length) {
-			while (cursor < html.length && /\s/.test(html[cursor]!)) cursor += 1;
-			if (cursor >= html.length) break;
-			const ch = html[cursor]!;
-			if (ch === '>') {
-				cursor += 1;
-				break;
-			}
-			if (ch === '/' && html[cursor + 1] === '>') {
-				selfClosing = true;
-				cursor += 2;
-				break;
-			}
-			if (ch === '/') {
-				cursor += 1;
-				continue;
-			}
-			const nameStart = cursor;
-			while (cursor < html.length && !/[\s=/>]/.test(html[cursor]!)) cursor += 1;
-			const attrName = html.slice(nameStart, cursor).toLowerCase();
-			while (cursor < html.length && /\s/.test(html[cursor]!)) cursor += 1;
-			let attrValue = '';
-			if (html[cursor] === '=') {
-				cursor += 1;
-				while (cursor < html.length && /\s/.test(html[cursor]!)) cursor += 1;
-				const quote = html[cursor];
-				if (quote === '"' || quote === "'") {
-					cursor += 1;
-					const closeQuote = html.indexOf(quote, cursor);
-					if (closeQuote === -1) {
-						attrValue = html.slice(cursor);
-						cursor = html.length;
-					} else {
-						attrValue = html.slice(cursor, closeQuote);
-						cursor = closeQuote + 1;
-					}
-				} else {
-					const valStart = cursor;
-					while (cursor < html.length && !/[\s>]/.test(html[cursor]!)) cursor += 1;
-					attrValue = html.slice(valStart, cursor);
-				}
-			}
-			if (attrName) attrs.set(attrName, decodeEntities(attrValue));
-		}
-
-		const parent = stack[stack.length - 1]!;
-		const element: HtmlElement = { tag, attrs, children: [], parent };
-		parent.children.push(element);
-		if (!selfClosing) stack.push(element);
-		pos = cursor;
-	}
-	return root;
-}
-
-function hasClass(el: HtmlElement, className: string): boolean {
-	return (el.attrs.get('class') ?? '').split(/\s+/).includes(className);
-}
-
-function hasAncestorClass(el: HtmlElement, className: string): boolean {
-	let cur = el.parent;
-	while (cur) {
-		if (hasClass(cur, className)) return true;
-		cur = cur.parent;
-	}
-	return false;
-}
-
-function queryAll(
-	node: HtmlElement,
-	predicate: (el: HtmlElement) => boolean,
-	results: HtmlElement[] = []
-): HtmlElement[] {
-	for (const child of node.children) {
-		if (typeof child === 'string') continue;
-		if (predicate(child)) results.push(child);
-		queryAll(child, predicate, results);
-	}
-	return results;
-}
-
-function collectText(
-	node: HtmlElement,
-	options: { skipAriaHidden: boolean; skipVisuallyHidden: boolean; includeImgAlt: boolean }
-): string {
-	if (options.skipAriaHidden && node.attrs.get('aria-hidden') === 'true') return '';
-	if (options.skipVisuallyHidden && hasClass(node, 'visually-hidden')) return ' ';
-	if (node.tag === 'img') {
-		return options.includeImgAlt ? (node.attrs.get('alt') ?? '') : '';
-	}
-	let out = '';
-	for (const child of node.children) {
-		out += typeof child === 'string' ? child : collectText(child, options);
-	}
-	return out;
-}
-
-function accessibleText(el: HtmlElement): string {
-	return collectText(el, {
-		skipAriaHidden: true,
-		skipVisuallyHidden: false,
-		includeImgAlt: true
-	})
-		.replace(/\s+/g, ' ')
-		.trim();
-}
-
-function visibleText(el: HtmlElement): string {
-	return collectText(el, {
-		skipAriaHidden: true,
-		skipVisuallyHidden: true,
-		includeImgAlt: false
-	})
-		.replace(/\s+/g, ' ')
-		.trim();
-}
-
-function buildIdMap(doc: HtmlElement): Map<string, HtmlElement> {
-	const map = new Map<string, HtmlElement>();
-	for (const el of queryAll(doc, (candidate) => candidate.attrs.has('id'))) {
-		map.set(el.attrs.get('id')!, el);
-	}
-	return map;
-}
-
-function accessibleName(el: HtmlElement, idMap: Map<string, HtmlElement>): string {
-	const labelledBy = el.attrs.get('aria-labelledby');
-	if (labelledBy !== undefined) {
-		return labelledBy
-			.split(/\s+/)
-			.filter(Boolean)
-			.map((id) => {
-				const target = idMap.get(id);
-				assert.ok(target, `aria-labelledby target "${id}" must exist`);
-				return accessibleText(target);
-			})
-			.join(' ')
-			.replace(/\s+/g, ' ')
-			.trim();
-	}
-	const ariaLabel = el.attrs.get('aria-label');
-	if (ariaLabel !== undefined && ariaLabel.trim() !== '') {
-		return ariaLabel.replace(/\s+/g, ' ').trim();
-	}
-	return accessibleText(el);
 }
 
 function assertButtonsUniqueAndPrefixSafe(
@@ -289,7 +65,7 @@ function assertButtonsUniqueAndPrefixSafe(
 	for (const btn of buttons) {
 		const name = accessibleName(btn, idMap);
 		assert.notEqual(name, '', `expected non-empty accessible name on button in ${context}`);
-		const vis = visibleText(btn);
+		const vis = visibleText(btn, { skipAriaHidden: true });
 		if (vis) {
 			if (btn.attrs.has('aria-label')) {
 				assert.equal(
@@ -801,7 +577,7 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	assert.equal(
 		pantrySummaryButtons.some(
 			(btn) =>
-				visibleText(btn) === 'Clear sample data' &&
+				visibleText(btn, { skipAriaHidden: true }) === 'Clear sample data' &&
 				accessibleName(btn, pantryIds) === 'Clear sample data across the kitchen'
 		),
 		true
