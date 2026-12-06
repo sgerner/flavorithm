@@ -1350,18 +1350,16 @@ export function saveStateWithEtag(
 	value: AppState,
 	conditions: { ifMatch: string | null; ifNoneMatch: string | null }
 ): { state: AppState; etag: string } {
-	let hasRatings = false;
-	const ratings: Record<string, number> = {};
+	const rawRatings: Array<[string, number]> = [];
 	const sharedRecipes = value.recipes.map((recipe) => {
 		const { rating, ...sharedRecipe } = recipe;
-		if (rating !== undefined) {
-			ratings[recipe.id] = rating;
-			hasRatings = true;
-		}
+		if (rating !== undefined) rawRatings.push([recipe.id, rating]);
 		return sharedRecipe;
 	});
 	const hasDismissedShopping =
 		value.dismissedShopping !== undefined && Object.keys(value.dismissedShopping).length > 0;
+	rawRatings.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+	const ratings: Record<string, number> = Object.fromEntries(rawRatings);
 	const shared = {
 		pantry: value.pantry,
 		recipes: sharedRecipes,
@@ -1371,9 +1369,8 @@ export function saveStateWithEtag(
 	};
 	const sanitizedPreferences = sanitizePersonalPreferences(value.preferences);
 	const { ratings: _ignoredRatings, ...preferencesWithoutRatings } = sanitizedPreferences;
-	const personalPreferences: Preferences = hasRatings
-		? { ...preferencesWithoutRatings, ratings }
-		: preferencesWithoutRatings;
+	const personalPreferences: Preferences =
+		rawRatings.length > 0 ? { ...preferencesWithoutRatings, ratings } : preferencesWithoutRatings;
 	const sharedJson = JSON.stringify(shared);
 	const personalPreferencesJson = JSON.stringify(personalPreferences);
 	const now = Date.now();
@@ -1444,7 +1441,7 @@ export function saveStateWithEtag(
 			state: {
 				...valueWithoutDismissed,
 				...(hasDismissedShopping ? { dismissedShopping: value.dismissedShopping } : {}),
-				preferences: sanitizedPreferences
+				preferences: personalPreferences
 			},
 			etag: formatStateEtag(user.householdId, user.id, nextHouseholdVersion, nextPreferencesVersion)
 		};

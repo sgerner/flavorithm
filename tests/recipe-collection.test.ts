@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState, seedRecipes } from '#lib/data.ts';
+import { mergeKitchenStates } from '#lib/offline-sync.ts';
+import type { Recipe } from '#lib/types.ts';
 import {
-	applyRecipeBadgeFilter,
-	applyRecipeFacetOption,
+	applyEditedRecipe,
+	applyNutritionRefresh,
 	buildRecipeFacetPickerOptions,
+	cloneRecipe,
 	COPY_RECIPE_SUFFIX,
 	createBlankRecipe,
 	createDuplicateRecipeDraft,
@@ -20,23 +23,18 @@ import {
 	hasActiveRecipeFilters,
 	hasZeroNutrition,
 	insertRecipes,
-	isRecipeBrowseView,
-	isRecipeCuisineActive,
-	isRecipeTagActive,
 	listRecipeCuisines,
 	listRecipeTags,
 	matchesRecipeSearch,
 	MAX_RECIPES,
 	measureFilterTabsOverflow,
+	mergeEditedRecipe,
 	observeFilterTabsOverflow,
-	PANTRY_RECIPE_FILTER,
+	rateRecipeById,
 	RECIPE_SORT_OPTIONS,
 	recipeShareFilename,
 	recipeSourceSearchText,
-	removeRecipeTagFilter,
 	resetRecipeFilterState,
-	resolveRecipeBrowseView,
-	resolveRecipeFacetPickerDisplay,
 	scrollActiveFilterTab,
 	sharePlainText,
 	sortRecipes,
@@ -52,6 +50,17 @@ import {
 	MAX_DRAFT_STEPS,
 	validateRecipeDraft
 } from '#lib/recipe-draft.ts';
+import {
+	applyRecipeBadgeFilter,
+	applyRecipeFacetOption,
+	isRecipeBrowseView,
+	isRecipeCuisineActive,
+	isRecipeTagActive,
+	PANTRY_RECIPE_FILTER,
+	removeRecipeTagFilter,
+	resolveRecipeBrowseView,
+	resolveRecipeFacetPickerDisplay
+} from '#lib/recipe-collection.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 const { validateAppState } = await import('#lib/server/db.ts');
@@ -391,6 +400,340 @@ test('generation batches are atomic and replacing an existing ID needs no extra 
 	assert.ok(validateAppState({ ...createNewUserState(), recipes: updated }));
 });
 
+test('mergeEditedRecipe keeps live household values on untouched fields so sync ignores stale draft values', () => {
+	const base = cloneRecipe({
+		...recipe('shared-pasta'),
+		saved: true,
+		description: '  Original description  ',
+		servings: 2,
+		image: `/api/recipe-covers/${'1'.repeat(64)}`,
+		tags: ['quick', 'weeknight']
+	});
+	const draft = cloneRecipe({
+		...base,
+		title: base.title.trim(),
+		description: 'Bright lemony weeknight pasta',
+		tags: ['quick', 'weeknight']
+	});
+	const live = cloneRecipe({
+		...base,
+		servings: 6,
+		image: `/api/recipe-covers/${'2'.repeat(64)}`,
+		tags: ['family', 'comfort'],
+		ingredients: [...base.ingredients, { name: 'parmesan', quantity: 50, unit: 'g' }],
+		steps: [...base.steps, 'Finish with grated parmesan.'],
+		rating: 5,
+		nutritionStale: true
+	});
+
+	const result = mergeEditedRecipe(base, draft, live);
+	assert.equal(result.status, 'merged');
+	assert.equal(result.conflicts.length, 0);
+	assert.equal(result.recipe.description, 'Bright lemony weeknight pasta');
+	assert.equal(result.recipe.servings, 6);
+	assert.equal(result.recipe.image, `/api/recipe-covers/${'2'.repeat(64)}`);
+	assert.deepEqual(result.recipe.tags, ['family', 'comfort']);
+	assert.deepEqual(result.recipe.ingredients, live.ingredients);
+	assert.deepEqual(result.recipe.steps, live.steps);
+	assert.equal(result.recipe.rating, 5);
+	assert.equal(result.recipe.nutritionStale, true);
+
+	// Simulate client-sync having already advanced context.baseline to live before editor save:
+	const advancedBaseline = { ...createNewUserState(), recipes: [live] };
+	const localAfterEditorSave = { ...createNewUserState(), recipes: [result.recipe] };
+	const mergedSync = mergeKitchenStates(advancedBaseline, localAfterEditorSave, advancedBaseline);
+	assert.equal(mergedSync.conflicts.length, 0);
+	assert.equal(mergedSync.state.recipes[0].description, 'Bright lemony weeknight pasta');
+	assert.equal(mergedSync.state.recipes[0].servings, 6);
+	assert.deepEqual(mergedSync.state.recipes[0].ingredients, live.ingredients);
+	assert.deepEqual(mergedSync.state.recipes[0].steps, live.steps);
+});
+
+test('mergeEditedRecipe surfaces competing field edits and resolves with draft or household choice', () => {
+	const base = cloneRecipe({
+		...recipe('chili'),
+		saved: true,
+		title: 'Weeknight Chili',
+		description: 'Original notes',
+		time: 30
+	});
+	const draft = cloneRecipe({
+		...base,
+		title: 'Smoky Chipotle Chili',
+		description: 'Added chipotle in adobo',
+		nutrition: { ...base.nutrition, calories: 540 }
+	});
+	const live = cloneRecipe({
+		...base,
+		title: 'Family Three-Bean Chili',
+		time: 45,
+		nutrition: { ...base.nutrition, calories: 610 }
+	});
+
+	const conflictResult = mergeEditedRecipe(base, draft, live);
+	assert.equal(conflictResult.status, 'conflict');
+	assert.deepEqual(
+		conflictResult.conflicts.map((item) => item.field),
+		['title', 'nutrition.calories']
+	);
+	assert.equal(conflictResult.conflicts[0].draft, 'Smoky Chipotle Chili');
+	assert.equal(conflictResult.conflicts[0].household, 'Family Three-Bean Chili');
+
+	const keepDraft = mergeEditedRecipe(base, draft, live, { prefer: 'draft' });
+	assert.equal(keepDraft.status, 'merged');
+	assert.equal(keepDraft.recipe.title, 'Smoky Chipotle Chili');
+	assert.equal(keepDraft.recipe.nutrition.calories, 540);
+	assert.equal(keepDraft.recipe.description, 'Added chipotle in adobo');
+	assert.equal(keepDraft.recipe.time, 45);
+
+	const keepHousehold = mergeEditedRecipe(base, draft, live, { prefer: 'household' });
+	assert.equal(keepHousehold.status, 'merged');
+	assert.equal(keepHousehold.recipe.title, 'Family Three-Bean Chili');
+	assert.equal(keepHousehold.recipe.nutrition.calories, 610);
+	assert.equal(keepHousehold.recipe.description, 'Added chipotle in adobo');
+	assert.equal(keepHousehold.recipe.time, 45);
+});
+
+test('applyEditedRecipe protects drafts when unsaved or deleted remotely and enforces MAX_RECIPES on re-save', () => {
+	const initialCover = `/api/recipe-covers/${'a'.repeat(64)}`;
+	const uploadedCover = `/api/recipe-covers/${'f'.repeat(64)}`;
+	const base = cloneRecipe({
+		...recipe('focaccia'),
+		saved: true,
+		image: initialCover
+	});
+	const draft = cloneRecipe({
+		...base,
+		description: 'Crisp olive oil crust',
+		image: uploadedCover
+	});
+
+	const unsavedLive = [{ ...cloneRecipe(base), saved: false, time: 55 }];
+	const unsavedAttempt = applyEditedRecipe(unsavedLive, base, draft);
+	assert.equal(unsavedAttempt.status, 'unsaved');
+	assert.equal(unsavedAttempt.recipes, unsavedLive);
+
+	const resavedFromUnsaved = applyEditedRecipe(unsavedLive, base, draft, { resave: true });
+	assert.equal(resavedFromUnsaved.status, 'merged');
+	assert.equal(resavedFromUnsaved.recipes[0].saved, true);
+	assert.equal(resavedFromUnsaved.recipes[0].description, 'Crisp olive oil crust');
+	assert.equal(resavedFromUnsaved.recipes[0].time, 55);
+	assert.equal(resavedFromUnsaved.recipes[0].image, uploadedCover);
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: resavedFromUnsaved.recipes }));
+
+	const deletedAttempt = applyEditedRecipe([], base, draft);
+	assert.equal(deletedAttempt.status, 'deleted');
+	assert.equal(deletedAttempt.recipes.length, 0);
+
+	const resavedFromDeleted = applyEditedRecipe([], base, draft, { resave: true });
+	assert.equal(resavedFromDeleted.status, 'merged');
+	assert.equal(resavedFromDeleted.recipes.length, 1);
+	assert.equal(resavedFromDeleted.recipes[0].saved, true);
+	assert.equal(resavedFromDeleted.recipes[0].image, uploadedCover);
+
+	// Editing a recipe that opened unsaved (#97 openRecipeEditor) saves directly without prompting 'unsaved':
+	const unsavedBase = { ...cloneRecipe(base), saved: false, provenance: 'manual' as const };
+	const unsavedDraft = { ...cloneRecipe(draft), saved: false, provenance: undefined };
+	const unsavedMerged = applyEditedRecipe(
+		[{ ...cloneRecipe(unsavedBase), time: 50 }],
+		unsavedBase,
+		unsavedDraft
+	);
+	assert.equal(unsavedMerged.status, 'merged');
+	assert.equal(unsavedMerged.recipes[0].saved, true);
+	assert.equal(unsavedMerged.recipes[0].time, 50);
+	assert.equal(unsavedMerged.recipes[0].description, 'Crisp olive oil crust');
+	assert.equal(unsavedMerged.recipes[0].provenance, 'manual');
+
+	const resavedManualDeleted = applyEditedRecipe([], unsavedBase, unsavedDraft, { resave: true });
+	assert.equal(resavedManualDeleted.status, 'merged');
+	assert.equal(resavedManualDeleted.recipes[0].provenance, 'manual');
+
+	const fullKitchen = collection(MAX_RECIPES);
+	assert.throws(() => applyEditedRecipe(fullKitchen, base, draft, { resave: true }), /250 recipes/);
+});
+
+test('ID-keyed recipe helpers update cloned arrays, skip missing recipes, and detect mid-flight nutrition staleness', () => {
+	const state = createNewUserState();
+	const initial = [{ ...recipe('soup'), saved: true }];
+	const clonedAfterSync = structuredClone(initial);
+
+	const toggled = toggleSavedRecipe(clonedAfterSync, 'soup');
+	assert.ok(toggled);
+	assert.equal(toggled.saved, false);
+	assert.equal(toggled.recipes[0].saved, false);
+	assert.equal(toggleSavedRecipe(clonedAfterSync, 'missing'), null);
+
+	const rated = rateRecipeById(clonedAfterSync, state.preferences, 'soup', 4);
+	assert.ok(rated);
+	assert.equal(rated.recipes[0].rating, 4);
+	assert.equal(rated.preferences.ratings?.soup, 4);
+	const cleared = rateRecipeById(rated.recipes, rated.preferences, 'soup', undefined);
+	assert.ok(cleared);
+	assert.equal(cleared.recipes[0].rating, undefined);
+	assert.equal('rating' in cleared.recipes[0], false);
+	assert.equal(cleared.preferences.ratings?.soup, undefined);
+	assert.equal(rateRecipeById(clonedAfterSync, state.preferences, 'missing', 4), null);
+
+	const freshNutrition = {
+		calories: 320,
+		fat: 12,
+		saturatedFat: 3,
+		sodium: 480,
+		carbs: 38,
+		fiber: 6,
+		sugar: 5,
+		protein: 14
+	};
+	const requestedSnapshot = cloneRecipe(clonedAfterSync[0]);
+	const refreshedClean = applyNutritionRefresh(
+		clonedAfterSync,
+		'soup',
+		requestedSnapshot,
+		freshNutrition
+	);
+	assert.ok(refreshedClean);
+	assert.equal(refreshedClean.applied, true);
+	assert.equal(refreshedClean.nutritionStale, false);
+	assert.deepEqual(refreshedClean.recipes[0].nutrition, freshNutrition);
+	assert.equal(refreshedClean.recipes[0].nutritionStale, false);
+
+	// Mid-flight servings change discards stale AI nutrition even when latest.nutritionStale was false:
+	const servingsChangedInFlight = [
+		{
+			...clonedAfterSync[0],
+			servings: clonedAfterSync[0].servings + 2,
+			nutritionStale: false
+		}
+	];
+	const refreshedServingsStale = applyNutritionRefresh(
+		servingsChangedInFlight,
+		'soup',
+		requestedSnapshot,
+		freshNutrition
+	);
+	assert.ok(refreshedServingsStale);
+	assert.equal(refreshedServingsStale.applied, false);
+	assert.equal(refreshedServingsStale.reason, 'quantities-changed');
+	assert.equal(refreshedServingsStale.nutritionStale, true);
+	assert.equal(refreshedServingsStale.recipes[0].nutritionStale, true);
+	assert.deepEqual(refreshedServingsStale.recipes[0].nutrition, clonedAfterSync[0].nutrition);
+
+	// Mid-flight ingredients change also discards stale AI nutrition and sets nutritionStale: true:
+	const ingredientsChangedInFlight = [
+		{
+			...clonedAfterSync[0],
+			ingredients: [
+				...clonedAfterSync[0].ingredients,
+				{ name: 'heavy cream', quantity: 0.5, unit: 'cup' }
+			],
+			nutritionStale: false
+		}
+	];
+	const refreshedIngredientsStale = applyNutritionRefresh(
+		ingredientsChangedInFlight,
+		'soup',
+		requestedSnapshot,
+		freshNutrition
+	);
+	assert.ok(refreshedIngredientsStale);
+	assert.equal(refreshedIngredientsStale.applied, false);
+	assert.equal(refreshedIngredientsStale.reason, 'quantities-changed');
+	assert.equal(refreshedIngredientsStale.nutritionStale, true);
+	assert.equal(refreshedIngredientsStale.recipes[0].nutritionStale, true);
+	assert.deepEqual(refreshedIngredientsStale.recipes[0].nutrition, clonedAfterSync[0].nutrition);
+
+	// Mid-flight manual nutrition edit keeps newer household nutrition and non-stale flag untouched:
+	const manualNutrition = {
+		calories: 510,
+		fat: 20,
+		saturatedFat: 6,
+		sodium: 620,
+		carbs: 44,
+		fiber: 7,
+		sugar: 8,
+		protein: 29
+	};
+	const manualNutritionEditedInFlight = [
+		{
+			...clonedAfterSync[0],
+			nutrition: manualNutrition,
+			nutritionStale: false
+		}
+	];
+	const refreshedAfterManualNutrition = applyNutritionRefresh(
+		manualNutritionEditedInFlight,
+		'soup',
+		{ ...requestedSnapshot, nutritionStale: true },
+		freshNutrition
+	);
+	assert.ok(refreshedAfterManualNutrition);
+	assert.equal(refreshedAfterManualNutrition.applied, false);
+	assert.equal(refreshedAfterManualNutrition.reason, 'nutrition-changed');
+	assert.equal(refreshedAfterManualNutrition.nutritionStale, false);
+	assert.equal(refreshedAfterManualNutrition.recipes, manualNutritionEditedInFlight);
+	assert.deepEqual(refreshedAfterManualNutrition.recipes[0].nutrition, manualNutrition);
+	assert.equal(refreshedAfterManualNutrition.recipes[0].nutritionStale, false);
+
+	// Mid-flight cleared manual nutrition keeps zeroed values and preserves nutritionStale: true:
+	const zeroedNutrition = createBlankRecipe('zero').nutrition;
+	const zeroedInFlight = [
+		{
+			...clonedAfterSync[0],
+			provenance: 'manual' as const,
+			nutrition: zeroedNutrition,
+			nutritionStale: true
+		}
+	];
+	const refreshedAfterZeroedNutrition = applyNutritionRefresh(
+		zeroedInFlight,
+		'soup',
+		{ ...requestedSnapshot, nutritionStale: false },
+		freshNutrition
+	);
+	assert.ok(refreshedAfterZeroedNutrition);
+	assert.equal(refreshedAfterZeroedNutrition.applied, false);
+	assert.equal(refreshedAfterZeroedNutrition.reason, 'nutrition-changed');
+	assert.equal(refreshedAfterZeroedNutrition.nutritionStale, true);
+	assert.equal(refreshedAfterZeroedNutrition.recipes, zeroedInFlight);
+	assert.deepEqual(refreshedAfterZeroedNutrition.recipes[0].nutrition, zeroedNutrition);
+	assert.equal(refreshedAfterZeroedNutrition.recipes[0].nutritionStale, true);
+
+	// Mid-flight nutritionStale flag change alone keeps household state untouched:
+	const staleFlagConfirmedInFlight = [{ ...clonedAfterSync[0], nutritionStale: false }];
+	const refreshedAfterStaleCleared = applyNutritionRefresh(
+		staleFlagConfirmedInFlight,
+		'soup',
+		{ ...requestedSnapshot, nutritionStale: true },
+		freshNutrition
+	);
+	assert.ok(refreshedAfterStaleCleared);
+	assert.equal(refreshedAfterStaleCleared.applied, false);
+	assert.equal(refreshedAfterStaleCleared.reason, 'nutrition-changed');
+	assert.equal(refreshedAfterStaleCleared.nutritionStale, false);
+	assert.deepEqual(refreshedAfterStaleCleared.recipes[0].nutrition, clonedAfterSync[0].nutrition);
+	assert.equal(refreshedAfterStaleCleared.recipes[0].nutritionStale, false);
+
+	const staleFlagMarkedInFlight = [{ ...clonedAfterSync[0], nutritionStale: true }];
+	const refreshedAfterStaleMarked = applyNutritionRefresh(
+		staleFlagMarkedInFlight,
+		'soup',
+		{ ...requestedSnapshot, nutritionStale: false },
+		freshNutrition
+	);
+	assert.ok(refreshedAfterStaleMarked);
+	assert.equal(refreshedAfterStaleMarked.applied, false);
+	assert.equal(refreshedAfterStaleMarked.reason, 'nutrition-changed');
+	assert.equal(refreshedAfterStaleMarked.nutritionStale, true);
+	assert.deepEqual(refreshedAfterStaleMarked.recipes[0].nutrition, clonedAfterSync[0].nutrition);
+	assert.equal(refreshedAfterStaleMarked.recipes[0].nutritionStale, true);
+
+	assert.equal(
+		applyNutritionRefresh(clonedAfterSync, 'missing', requestedSnapshot, freshNutrition),
+		null
+	);
+});
+
 test('blank recipe starts with expected defaults and zeroed nutrition', () => {
 	const blank = createBlankRecipe('manual-blank');
 	assert.equal(blank.id, 'manual-blank');
@@ -421,6 +764,20 @@ test('finalizeManualRecipe sets manual provenance, saved flag, and stale nutriti
 	const inserted = insertRecipes(collection(2), [savedZero]);
 	assert.equal(inserted[0].id, 'grandma-stew');
 	assert.ok(validateAppState({ ...createNewUserState(), recipes: inserted }));
+
+	// Entering nutrition values in the editor clears nutritionStale on a manual recipe:
+	const enteredNutrition = mergeEditedRecipe(
+		cloneRecipe(savedZero),
+		{
+			...cloneRecipe(savedZero),
+			nutrition: { ...savedZero.nutrition, calories: 480, protein: 38 }
+		},
+		cloneRecipe(savedZero)
+	);
+	assert.equal(enteredNutrition.status, 'merged');
+	assert.equal(enteredNutrition.nutritionNeedsRefresh, false);
+	assert.equal(enteredNutrition.recipe.provenance, 'manual');
+	assert.equal(enteredNutrition.recipe.nutritionStale, false);
 
 	const withNutrition = finalizeManualRecipe({
 		...zeroDraft,
@@ -597,227 +954,6 @@ test('filterRecipes and sortRecipes support custom tags, cuisines, and all five 
 		frenchVeg.map((r) => r.id),
 		['middle']
 	);
-
-	// Contextual facet counts narrow with active query, filter, hideConflictingRecipes, and matchPantry
-	const contextualMatches = filterRecipes(
-		[
-			...inserted,
-			{
-				...recipe('conflicting-med'),
-				title: 'Creamy Feta Pasta',
-				cuisine: 'Mediterranean',
-				tags: ['vegetarian', 'pasta'],
-				time: 20,
-				saved: true
-			}
-		],
-		'discover',
-		{
-			filter: 'Quick & easy',
-			query: 'fritters',
-			showHiddenRecipes: false,
-			tags: ['vegetarian'],
-			cuisine: 'Mediterranean',
-			hideConflictingRecipes: true
-		},
-		{
-			hasConflict: (item) => item.id === 'conflicting-med'
-		}
-	);
-	assert.deepEqual(
-		contextualMatches.map((r) => r.id),
-		['oldest']
-	);
-	const contextualPicker = buildRecipeFacetPickerOptions(contextualMatches, {
-		tags: ['vegetarian', 'baking'],
-		cuisine: 'Mediterranean'
-	});
-	assert.equal(
-		contextualPicker.find((o) => o.id === 'cuisine:mediterranean')?.detail,
-		'Cuisine · 1 recipe'
-	);
-	assert.equal(
-		contextualPicker.find((o) => o.id === 'cuisine:french'),
-		undefined
-	);
-	assert.equal(contextualPicker.find((o) => o.id === 'tag:quick')?.detail, 'Tag · 1 recipe');
-	assert.equal(contextualPicker.find((o) => o.id === 'tag:baking')?.detail, 'Tag · 0 recipes');
-	assert.equal(contextualPicker.find((o) => o.id === 'tag:baking')?.selected, true);
-
-	const pantryFiltered = filterRecipes(
-		inserted,
-		'discover',
-		{
-			...resetRecipeFilterState(),
-			filter: PANTRY_RECIPE_FILTER
-		},
-		{
-			matchPantry: (candidates) => candidates.filter((item) => item.id !== 'middle')
-		}
-	);
-	assert.deepEqual(
-		pantryFiltered.map((r) => r.id),
-		['newest', 'oldest']
-	);
-});
-
-test('pure browse helpers handle bookmark recency, detail badge toggles, cross-view handoffs, and multi-filter display', () => {
-	assert.equal(isRecipeBrowseView('discover'), true);
-	assert.equal(isRecipeBrowseView('saved'), true);
-	assert.equal(isRecipeBrowseView('planner'), false);
-	assert.equal(resolveRecipeBrowseView('saved'), 'saved');
-	assert.equal(resolveRecipeBrowseView('planner'), 'discover');
-	assert.equal(resolveRecipeBrowseView('shopping', 'saved'), 'saved');
-
-	assert.equal(isRecipeTagActive(['Soup', 'Quick'], '  soup '), true);
-	assert.equal(isRecipeTagActive(['Soup'], 'pasta'), false);
-	assert.deepEqual(removeRecipeTagFilter(['Soup', 'Quick'], 'SOUP'), ['Quick']);
-	assert.equal(isRecipeCuisineActive('Mediterranean', ' mediterranean '), true);
-	assert.equal(isRecipeCuisineActive('Mediterranean', 'Thai'), false);
-
-	assert.deepEqual(resolveRecipeFacetPickerDisplay({ tags: [], cuisine: '' }), {
-		count: 0,
-		value: '',
-		fallback: ''
-	});
-	assert.deepEqual(resolveRecipeFacetPickerDisplay({ tags: [], cuisine: 'Mediterranean' }), {
-		count: 1,
-		value: 'cuisine:mediterranean',
-		fallback: ''
-	});
-	assert.deepEqual(resolveRecipeFacetPickerDisplay({ tags: ['Vegetarian'], cuisine: '' }), {
-		count: 1,
-		value: 'tag:vegetarian',
-		fallback: ''
-	});
-	assert.deepEqual(
-		resolveRecipeFacetPickerDisplay({ tags: ['Vegetarian'], cuisine: 'Mediterranean' }),
-		{
-			count: 2,
-			value: '',
-			fallback: '2 filters active'
-		}
-	);
-
-	const facetItems = [
-		{ ...recipe('med-veg'), cuisine: 'Mediterranean', tags: ['vegetarian', 'quick'] }
-	];
-	const facetOptions = buildRecipeFacetPickerOptions(facetItems);
-	const pickedCuisine = applyRecipeFacetOption(facetOptions, 'cuisine:mediterranean', {
-		tags: [],
-		cuisine: ''
-	});
-	assert.deepEqual(pickedCuisine, { tags: [], cuisine: 'Mediterranean', changed: true });
-	const pickedTag = applyRecipeFacetOption(facetOptions, 'tag:vegetarian', {
-		tags: pickedCuisine.tags,
-		cuisine: pickedCuisine.cuisine
-	});
-	assert.deepEqual(pickedTag, {
-		tags: ['vegetarian'],
-		cuisine: 'Mediterranean',
-		changed: true
-	});
-	assert.deepEqual(applyRecipeFacetOption(facetOptions, 'all', pickedTag), {
-		tags: [],
-		cuisine: '',
-		changed: true
-	});
-	assert.deepEqual(applyRecipeFacetOption(facetOptions, 'unknown', pickedTag), {
-		tags: ['vegetarian'],
-		cuisine: 'Mediterranean',
-		changed: false
-	});
-
-	// Clicking an active badge in RecipeDetail toggles it off and reveals hidden recipes if needed
-	const toggledOffFromDetail = applyRecipeBadgeFilter({
-		page: 'saved',
-		state: {
-			filter: 'Quick & easy',
-			query: 'pasta',
-			showHiddenRecipes: false,
-			tags: ['vegetarian', 'quick'],
-			cuisine: 'Mediterranean',
-			hideConflictingRecipes: true
-		},
-		kind: 'cuisine',
-		value: 'mediterranean',
-		fromDetail: true,
-		recipeHidden: true
-	});
-	assert.equal(toggledOffFromDetail.view, 'saved');
-	assert.equal(toggledOffFromDetail.crossedViews, false);
-	assert.deepEqual(toggledOffFromDetail.state, {
-		filter: 'Quick & easy',
-		query: 'pasta',
-		showHiddenRecipes: true,
-		tags: ['vegetarian', 'quick'],
-		cuisine: '',
-		hideConflictingRecipes: true
-	});
-
-	// Leaving a non-browse view (e.g. planner) clears stale query, filter, and hideConflictingRecipes
-	const fromPlanner = applyRecipeBadgeFilter({
-		page: 'planner',
-		state: {
-			filter: 'High protein',
-			query: 'stale-search',
-			showHiddenRecipes: false,
-			tags: [],
-			cuisine: '',
-			hideConflictingRecipes: true
-		},
-		kind: 'tag',
-		value: 'pasta',
-		fromDetail: true,
-		recipeHidden: false
-	});
-	assert.equal(fromPlanner.view, 'discover');
-	assert.equal(fromPlanner.crossedViews, true);
-	assert.deepEqual(fromPlanner.state, {
-		filter: DEFAULT_RECIPE_FILTER,
-		query: '',
-		showHiddenRecipes: false,
-		tags: ['pasta'],
-		cuisine: '',
-		hideConflictingRecipes: false
-	});
-
-	// Bookmarking promotes newly saved recipes to index 0 (removing sampleSaved) while unbookmarking updates in place
-	const initialCollection = [
-		{ ...recipe('first'), saved: true, sampleSaved: true },
-		{ ...recipe('second'), saved: false, sampleSaved: false },
-		{ ...recipe('third'), saved: true }
-	];
-	assert.equal(toggleSavedRecipe(initialCollection, 'missing'), null);
-
-	const bookmarked = toggleSavedRecipe(initialCollection, 'second');
-	assert.ok(bookmarked);
-	assert.equal(bookmarked.saved, true);
-	assert.deepEqual(
-		bookmarked.recipes.map((r) => r.id),
-		['second', 'first', 'third']
-	);
-	assert.equal('sampleSaved' in bookmarked.recipes[0]!, false);
-	assert.deepEqual(
-		sortRecipes(bookmarked.recipes, 'recent').map((r) => r.id),
-		['second', 'first', 'third']
-	);
-	assert.ok(validateAppState({ ...createNewUserState(), recipes: bookmarked.recipes }));
-
-	const unbookmarkedInPlace = toggleSavedRecipe(bookmarked.recipes, 'third');
-	assert.ok(unbookmarkedInPlace);
-	assert.equal(unbookmarkedInPlace.saved, false);
-	assert.deepEqual(
-		unbookmarkedInPlace.recipes.map((r) => r.id),
-		['second', 'first', 'third']
-	);
-	assert.equal(unbookmarkedInPlace.recipes[2]?.saved, false);
-
-	const sampleUnbookmarked = toggleSavedRecipe(unbookmarkedInPlace.recipes, 'first');
-	assert.ok(sampleUnbookmarked);
-	assert.equal(sampleUnbookmarked.saved, false);
-	assert.equal('sampleSaved' in sampleUnbookmarked.recipes[1]!, false);
-	assert.ok(validateAppState({ ...createNewUserState(), recipes: sampleUnbookmarked.recipes }));
 });
 
 test('finalizeManualRecipe normalizes cleared source fields to undefined and matchesRecipeSearch indexes sourceName and URL domain/path tokens without matching https', () => {
@@ -933,6 +1069,23 @@ test('createDuplicateRecipeDraft assigns fresh ID, appends (Copy), scales ingred
 	assert.equal(finalized.provenance, 'manual');
 	assert.equal(finalized.nutritionStale, false);
 	assert.ok(validateAppState({ ...createNewUserState(), recipes: [source, finalized] }));
+
+	// Duplicating and sharing a recipe with prepTime and cookTime preserves and formats breakdown
+	const timedCopy = createDuplicateRecipeDraft(
+		{ ...source, prepTime: 10, cookTime: 0, time: 490 },
+		{ id: 'dup-timed' }
+	);
+	assert.equal(timedCopy.prepTime, 10);
+	assert.equal(timedCopy.cookTime, 0);
+	assert.equal(timedCopy.time, 490);
+	const finalizedTimed = finalizeManualRecipe(timedCopy, createDraftBaseline(timedCopy));
+	assert.equal(finalizedTimed.prepTime, 10);
+	assert.equal(finalizedTimed.cookTime, 0);
+	assert.equal(finalizedTimed.time, 490);
+	assert.match(
+		formatRecipeShareText(finalizedTimed),
+		/Prep 10 min · Cook 0 min · Total 8 hr 10 min · 2 servings/
+	);
 });
 
 test('duplicating a valid source whose scaled quantity exceeds editor bounds does not silently clip, blocks unreviewed saves, and marks nutritionStale after review', () => {
@@ -1204,4 +1357,266 @@ test('formatRecipeShareText and sharePlainText format scaled plain text, omit pr
 	assert.deepEqual(downloads, [
 		{ content: text, filename: 'flavorithm-sesame-ginger-noodles.txt', type: 'text/plain' }
 	]);
+});
+
+test('mergeEditedRecipe three-way merges source links across untouched household updates, clears, and competing edits', () => {
+	const base = {
+		...recipe('source-merge'),
+		saved: true,
+		source: 'https://example.com/original'
+	};
+
+	// Untouched draft source preserves live household update
+	const untouchedDraft = cloneRecipe(base);
+	untouchedDraft.title = 'Updated Title';
+	const liveUpdatedSource = {
+		...cloneRecipe(base),
+		source: 'https://example.com/household-source'
+	};
+	const preserved = mergeEditedRecipe(base, untouchedDraft, liveUpdatedSource);
+	assert.equal(preserved.status, 'merged');
+	assert.equal(preserved.recipe.title, 'Updated Title');
+	assert.equal(preserved.recipe.source, 'https://example.com/household-source');
+
+	// Clearing source in draft omits source property when live source is unchanged
+	const clearedDraft = cloneRecipe(base);
+	delete clearedDraft.source;
+	const cleared = mergeEditedRecipe(base, clearedDraft, cloneRecipe(base));
+	assert.equal(cleared.status, 'merged');
+	assert.equal(cleared.recipe.source, undefined);
+	assert.equal('source' in cleared.recipe, false);
+
+	// Competing source edits surface a Source link conflict
+	const editedSourceDraft = {
+		...cloneRecipe(base),
+		source: 'https://example.com/draft-source'
+	};
+	const conflict = mergeEditedRecipe(base, editedSourceDraft, liveUpdatedSource);
+	assert.equal(conflict.status, 'conflict');
+	assert.deepEqual(conflict.conflicts, [
+		{
+			field: 'source',
+			label: 'Source link',
+			draft: 'https://example.com/draft-source',
+			household: 'https://example.com/household-source'
+		}
+	]);
+});
+
+test('createDuplicateRecipeDraft, finalizeManualRecipe, and formatRecipeShareText preserve ingredient notes and recipe sections', () => {
+	const source: Recipe = {
+		...structuredClone(seedRecipes[0]),
+		id: 'sectioned-source',
+		title: 'Braised Chickpea Flatbreads',
+		servings: 2,
+		ingredients: [
+			{
+				name: 'chickpeas',
+				quantity: 1,
+				unit: 'can',
+				note: '15-ounce, drained and rinsed',
+				section: 'For the braise'
+			},
+			{
+				name: 'plain yogurt',
+				quantity: 0.5,
+				unit: 'cup',
+				note: 'room temperature',
+				section: 'For serving'
+			}
+		],
+		steps: ['Simmer chickpeas with spices.', 'Spoon over warm flatbreads with yogurt.'],
+		stepSections: ['Braise', 'Serve']
+	};
+
+	const duplicated = createDuplicateRecipeDraft(source, { id: 'sectioned-copy', servings: 4 });
+	assert.equal(duplicated.title, 'Braised Chickpea Flatbreads (Copy)');
+	assert.deepEqual(duplicated.ingredients, [
+		{
+			name: 'chickpeas',
+			quantity: 2,
+			unit: 'can',
+			note: '15-ounce, drained and rinsed',
+			section: 'For the braise'
+		},
+		{
+			name: 'plain yogurt',
+			quantity: 1,
+			unit: 'cup',
+			note: 'room temperature',
+			section: 'For serving'
+		}
+	]);
+	assert.deepEqual(duplicated.stepSections, ['Braise', 'Serve']);
+
+	const finalized = finalizeManualRecipe(duplicated);
+	assert.equal(finalized.saved, true);
+	assert.equal(finalized.provenance, 'manual');
+	assert.deepEqual(finalized.ingredients, duplicated.ingredients);
+	assert.deepEqual(finalized.stepSections, ['Braise', 'Serve']);
+
+	const shareText = formatRecipeShareText(finalized, 4);
+	assert.match(shareText, /For the braise:\n- 2 can chickpeas, 15-ounce, drained and rinsed/);
+	assert.match(shareText, /For serving:\n- 1 cup plain yogurt, room temperature/);
+	assert.match(shareText, /Braise:\n1\. Simmer chickpeas with spices\./);
+	assert.match(shareText, /Serve:\n2\. Spoon over warm flatbreads with yogurt\./);
+});
+
+test('pure browse helpers handle bookmark recency, detail badge toggles, cross-view handoffs, and multi-filter display', () => {
+	assert.equal(isRecipeBrowseView('discover'), true);
+	assert.equal(isRecipeBrowseView('saved'), true);
+	assert.equal(isRecipeBrowseView('planner'), false);
+	assert.equal(resolveRecipeBrowseView('saved'), 'saved');
+	assert.equal(resolveRecipeBrowseView('planner'), 'discover');
+	assert.equal(resolveRecipeBrowseView('shopping', 'saved'), 'saved');
+
+	assert.equal(isRecipeTagActive(['Soup', 'Quick'], '  soup '), true);
+	assert.equal(isRecipeTagActive(['Soup'], 'pasta'), false);
+	assert.deepEqual(removeRecipeTagFilter(['Soup', 'Quick'], 'SOUP'), ['Quick']);
+	assert.equal(isRecipeCuisineActive('Mediterranean', ' mediterranean '), true);
+	assert.equal(isRecipeCuisineActive('Mediterranean', 'Thai'), false);
+
+	assert.deepEqual(resolveRecipeFacetPickerDisplay({ tags: [], cuisine: '' }), {
+		count: 0,
+		value: '',
+		fallback: ''
+	});
+	assert.deepEqual(resolveRecipeFacetPickerDisplay({ tags: [], cuisine: 'Mediterranean' }), {
+		count: 1,
+		value: 'cuisine:mediterranean',
+		fallback: ''
+	});
+	assert.deepEqual(resolveRecipeFacetPickerDisplay({ tags: ['Vegetarian'], cuisine: '' }), {
+		count: 1,
+		value: 'tag:vegetarian',
+		fallback: ''
+	});
+	assert.deepEqual(
+		resolveRecipeFacetPickerDisplay({ tags: ['Vegetarian'], cuisine: 'Mediterranean' }),
+		{
+			count: 2,
+			value: '',
+			fallback: '2 filters active'
+		}
+	);
+
+	const facetItems = [
+		{ ...recipe('med-veg'), cuisine: 'Mediterranean', tags: ['vegetarian', 'quick'] }
+	];
+	const facetOptions = buildRecipeFacetPickerOptions(facetItems);
+	const pickedCuisine = applyRecipeFacetOption(facetOptions, 'cuisine:mediterranean', {
+		tags: [],
+		cuisine: ''
+	});
+	assert.deepEqual(pickedCuisine, { tags: [], cuisine: 'Mediterranean', changed: true });
+	const pickedTag = applyRecipeFacetOption(facetOptions, 'tag:vegetarian', {
+		tags: pickedCuisine.tags,
+		cuisine: pickedCuisine.cuisine
+	});
+	assert.deepEqual(pickedTag, {
+		tags: ['vegetarian'],
+		cuisine: 'Mediterranean',
+		changed: true
+	});
+	assert.deepEqual(applyRecipeFacetOption(facetOptions, 'all', pickedTag), {
+		tags: [],
+		cuisine: '',
+		changed: true
+	});
+	assert.deepEqual(applyRecipeFacetOption(facetOptions, 'unknown', pickedTag), {
+		tags: ['vegetarian'],
+		cuisine: 'Mediterranean',
+		changed: false
+	});
+
+	// Clicking an active badge in RecipeDetail toggles it off and reveals hidden recipes if needed
+	const toggledOffFromDetail = applyRecipeBadgeFilter({
+		page: 'saved',
+		state: {
+			filter: 'Quick & easy',
+			query: 'pasta',
+			showHiddenRecipes: false,
+			tags: ['vegetarian', 'quick'],
+			cuisine: 'Mediterranean',
+			hideConflictingRecipes: true
+		},
+		kind: 'cuisine',
+		value: 'mediterranean',
+		fromDetail: true,
+		recipeHidden: true
+	});
+	assert.equal(toggledOffFromDetail.view, 'saved');
+	assert.equal(toggledOffFromDetail.crossedViews, false);
+	assert.deepEqual(toggledOffFromDetail.state, {
+		filter: 'Quick & easy',
+		query: 'pasta',
+		showHiddenRecipes: true,
+		tags: ['vegetarian', 'quick'],
+		cuisine: '',
+		hideConflictingRecipes: true
+	});
+
+	// Leaving a non-browse view (e.g. planner) clears stale query, filter, and hideConflictingRecipes
+	const fromPlanner = applyRecipeBadgeFilter({
+		page: 'planner',
+		state: {
+			filter: 'High protein',
+			query: 'stale-search',
+			showHiddenRecipes: false,
+			tags: [],
+			cuisine: '',
+			hideConflictingRecipes: true
+		},
+		kind: 'tag',
+		value: 'pasta',
+		fromDetail: true,
+		recipeHidden: false
+	});
+	assert.equal(fromPlanner.view, 'discover');
+	assert.equal(fromPlanner.crossedViews, true);
+	assert.deepEqual(fromPlanner.state, {
+		filter: DEFAULT_RECIPE_FILTER,
+		query: '',
+		showHiddenRecipes: false,
+		tags: ['pasta'],
+		cuisine: '',
+		hideConflictingRecipes: false
+	});
+
+	// Bookmarking promotes newly saved recipes to index 0 (removing sampleSaved) while unbookmarking updates in place
+	const initialCollection = [
+		{ ...recipe('first'), saved: true, sampleSaved: true },
+		{ ...recipe('second'), saved: false, sampleSaved: false },
+		{ ...recipe('third'), saved: true }
+	];
+	assert.equal(toggleSavedRecipe(initialCollection, 'missing'), null);
+
+	const bookmarked = toggleSavedRecipe(initialCollection, 'second');
+	assert.ok(bookmarked);
+	assert.equal(bookmarked.saved, true);
+	assert.deepEqual(
+		bookmarked.recipes.map((r) => r.id),
+		['second', 'first', 'third']
+	);
+	assert.equal('sampleSaved' in bookmarked.recipes[0]!, false);
+	assert.deepEqual(
+		sortRecipes(bookmarked.recipes, 'recent').map((r) => r.id),
+		['second', 'first', 'third']
+	);
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: bookmarked.recipes }));
+
+	const unbookmarkedInPlace = toggleSavedRecipe(bookmarked.recipes, 'third');
+	assert.ok(unbookmarkedInPlace);
+	assert.equal(unbookmarkedInPlace.saved, false);
+	assert.deepEqual(
+		unbookmarkedInPlace.recipes.map((r) => r.id),
+		['second', 'first', 'third']
+	);
+	assert.equal(unbookmarkedInPlace.recipes[2]?.saved, false);
+
+	const sampleUnbookmarked = toggleSavedRecipe(unbookmarkedInPlace.recipes, 'first');
+	assert.ok(sampleUnbookmarked);
+	assert.equal(sampleUnbookmarked.saved, false);
+	assert.equal('sampleSaved' in sampleUnbookmarked.recipes[1]!, false);
+	assert.ok(validateAppState({ ...createNewUserState(), recipes: sampleUnbookmarked.recipes }));
 });

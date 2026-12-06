@@ -34,6 +34,9 @@ import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
 import * as listEditorsMod from '../src/lib/list-editors.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
+import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import {
 	applyPantryDraft,
 	buildPantryExpiryOptions,
@@ -256,7 +259,10 @@ test('ShoppingView SSR renders min="0.000001" and step="any" on inline quantity 
 		'#lib/domain.ts': domainMod,
 		'#lib/focus.ts': focusMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/list-editors.ts': listEditorsMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/voice-capture.ts': voiceCaptureMod,
 		'#lib/motion.ts': {
 			fadeMotion: () => ({}),
@@ -349,7 +355,10 @@ test('PantryView SSR renders inline name input, search-clear button, and scrolla
 		'#lib/focus.ts': focusMod,
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/list-editors.ts': listEditorsMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/motion.ts': {
 			fadeMotion: () => ({}),
@@ -601,7 +610,10 @@ test('+page.svelte auto-saves pantryDraft on startPantryEdit row switch and befo
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/list-editors.ts': listEditorsMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
@@ -657,6 +669,9 @@ test('+page.svelte auto-saves pantryDraft on startPantryEdit row switch and befo
 		exports,
 		require: (id: string) => {
 			if (id in modMap) return modMap[id];
+			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+				return { __esModule: true, default: noopComponent };
+			}
 			throw new Error(`Unexpected module ${id}`);
 		},
 		__onListPageInit: (h: typeof api) => {

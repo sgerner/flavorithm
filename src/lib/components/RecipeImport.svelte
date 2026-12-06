@@ -50,15 +50,19 @@
 		DRAFT_ADD_STEP_ROW_LABEL,
 		formatDraftQuantityInput,
 		insertDraftItem,
+		insertDraftStep,
 		isPublicHttpsUrl,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
 		MAX_RECIPE_SOURCE_NAME_LENGTH,
 		MAX_SERVINGS,
 		moveDraftItem,
+		moveDraftStep,
 		NUTRITION_FIELDS,
 		parseDraftIngredientQuantity,
 		parseDraftTags,
+		removeDraftStep,
+		setDraftStepSection,
 		shouldOpenDraftNutrition,
 		validateRecipeDraft
 	} from '#lib/recipe-draft.ts';
@@ -72,9 +76,14 @@
 		capture,
 		save,
 		dictate,
+		clearVoice,
 		openSettings,
 		notify,
 		voiceBusy = false,
+		voiceBlocking = voiceBusy,
+		voiceRetained = false,
+		stopVoice,
+		onedit,
 		scanBusy = false,
 		canUploadCover = false,
 		autoCapture = false,
@@ -90,21 +99,28 @@
 		) => Promise<{ recipe: Recipe; assumptions: string[] } | null>;
 		save: (recipe: Recipe) => void;
 		dictate: () => void;
+		clearVoice?: () => void;
 		openSettings?: () => void;
 		notify?: (message: string, undo?: () => boolean | void) => void;
 		voiceBusy?: boolean;
+		voiceBlocking?: boolean;
+		voiceRetained?: boolean;
+		stopVoice?: () => void;
+		onedit?: () => void;
 		scanBusy?: boolean;
 		canUploadCover?: boolean;
 		autoCapture?: boolean;
 		onconsumeautocapture?: () => void;
 		onbacktosearch?: () => void;
 	} = $props();
+	const STANDALONE_LINK_PATTERN = /^[a-z][a-z0-9+.-]*:\/\/\S+$/i;
 	let busy = $state(false);
 	let reading = $state(false);
 	let uploadingCover = $state(false);
 	let retryAvailable = $state(false);
 	let needsAISettings = $state(false);
 	let error = $state('');
+	let dropUrlError = $state('');
 	let captureSubmitted = $state(false);
 	let draftSubmitted = $state(false);
 	if (untrack(() => session.draft !== null && session.baseline === null)) {
@@ -148,7 +164,22 @@
 	let heading = $state<HTMLHeadingElement>();
 	let captureFormEl = $state<HTMLFormElement>();
 	let draftFormEl = $state<HTMLFormElement>();
-	let urlError = $derived(captureSubmitted ? validateRecipeLink(session.url) : '');
+	let standaloneTextLink = $derived.by(() => {
+		if (session.url.trim() || session.photo) return '';
+		const trimmed = session.text.trim();
+		if (!trimmed) return '';
+		if (STANDALONE_LINK_PATTERN.test(trimmed)) return trimmed;
+		const extracted = extractRecipeUrlFromText(trimmed);
+		return !extracted.hasUnsupportedScheme && extracted.urlCount === 1 && extracted.url
+			? extracted.url
+			: '';
+	});
+	let urlError = $derived(
+		(captureSubmitted ? validateRecipeLink(session.url) : '') || dropUrlError
+	);
+	let textError = $derived(
+		captureSubmitted && standaloneTextLink ? validateRecipeLink(standaloneTextLink) : ''
+	);
 	let draftValidation = $derived(
 		draftSubmitted && session.draft
 			? validateRecipeDraftFields(session.draft, {
@@ -167,14 +198,21 @@
 			!session.skipPhotoCover
 		)
 	);
-	let showLinkFallbackHelp = $derived(
-		Boolean(
-			error &&
-			visionSupported &&
-			!visionBlocked &&
-			(session.url.trim() || extractRecipeUrlFromText(session.text).urlCount === 1)
-		)
-	);
+	let showLinkFallbackHelp = $derived.by(() => {
+		if (!error || !visionSupported || visionBlocked) return false;
+		const trimmedUrl = session.url.trim();
+		if (trimmedUrl) return !validateRecipeLink(trimmedUrl);
+		const trimmedText = session.text.trim();
+		if (!trimmedText) return false;
+		if (STANDALONE_LINK_PATTERN.test(trimmedText)) return !validateRecipeLink(trimmedText);
+		const extracted = extractRecipeUrlFromText(trimmedText);
+		return (
+			!extracted.hasUnsupportedScheme &&
+			extracted.urlCount === 1 &&
+			Boolean(extracted.url) &&
+			!validateRecipeLink(extracted.url!)
+		);
+	});
 	let showSettingsRecovery = $derived(
 		Boolean(error && (needsAISettings || /connect a (?:personal )?model in settings/i.test(error)))
 	);
@@ -268,7 +306,9 @@
 	async function commitPastedSteps() {
 		const draft = session.draft;
 		if (!draft) return;
-		const applied = applyPastedSteps(draft.steps, pasteStepsText);
+		const applied = applyPastedSteps(draft.steps, pasteStepsText, {
+			stepSections: draft.stepSections ?? []
+		});
 		if (!applied.ok) {
 			pasteStepsError = applied.error;
 			pasteStepsOpen = true;
@@ -278,6 +318,7 @@
 			return;
 		}
 		draft.steps = applied.steps;
+		draft.stepSections = applied.stepSections;
 		pasteStepsText = '';
 		pasteStepsError = '';
 		pasteStepsOpen = false;
@@ -292,10 +333,14 @@
 		if (!draft) return;
 		const text = event.clipboardData?.getData('text/plain') ?? '';
 		if (!/[\r\n]/.test(text)) return;
-		const applied = applyPastedSteps(draft.steps, text, { replaceIndex: index });
+		const applied = applyPastedSteps(draft.steps, text, {
+			replaceIndex: index,
+			stepSections: draft.stepSections ?? []
+		});
 		if (!applied.ok) return;
 		event.preventDefault();
 		draft.steps = applied.steps;
+		draft.stepSections = applied.stepSections;
 		await tick();
 		if (!alive) return;
 		const row =
@@ -327,7 +372,7 @@
 		const targetSession = session;
 		const targetDraft = session.draft;
 		const startedOwner = owner;
-		if (!canUploadCover || !file || !targetDraft || uploadingCover || voiceBusy) {
+		if (!canUploadCover || !file || !targetDraft || uploadingCover || voiceBlocking) {
 			input.value = '';
 			return;
 		}
@@ -361,7 +406,7 @@
 		}
 	}
 	function removeCover() {
-		if (uploadingCover || voiceBusy) return;
+		if (uploadingCover || voiceBlocking) return;
 		if (session.photo) session.skipPhotoCover = true;
 		if (session.draft) session.draft.image = '';
 	}
@@ -432,14 +477,15 @@
 	async function addStep(afterIndex?: number) {
 		const draft = session.draft;
 		if (!draft) return;
-		const inserted = insertDraftItem(
+		const inserted = insertDraftStep(
 			draft.steps,
+			draft.stepSections,
 			afterIndex ?? draft.steps.length - 1,
-			'',
 			MAX_DRAFT_STEPS
 		);
 		if (!inserted) return;
-		draft.steps = inserted.items;
+		draft.steps = inserted.steps;
+		draft.stepSections = inserted.stepSections;
 		await tick();
 		if (!alive) return;
 		const row = draftFormEl?.querySelectorAll<HTMLElement>('.draft-step')[inserted.index];
@@ -448,9 +494,10 @@
 	async function moveStep(index: number, direction: -1 | 1) {
 		const draft = session.draft;
 		if (!draft) return;
-		const moved = moveDraftItem(draft.steps, index, direction);
+		const moved = moveDraftStep(draft.steps, draft.stepSections, index, direction);
 		if (!moved) return;
-		draft.steps = moved.items;
+		draft.steps = moved.steps;
+		draft.stepSections = moved.stepSections;
 		await tick();
 		if (!alive) return;
 		const row = draftFormEl?.querySelectorAll<HTMLElement>('.draft-step')[moved.index];
@@ -469,7 +516,9 @@
 	async function removeStep(index: number) {
 		const draft = session.draft;
 		if (!draft) return;
-		draft.steps = draft.steps.filter((_, i) => i !== index);
+		const removed = removeDraftStep(draft.steps, draft.stepSections, index);
+		draft.steps = removed.steps;
+		draft.stepSections = removed.stepSections;
 		await tick();
 		if (!alive) return;
 		const rows = draftFormEl?.querySelectorAll<HTMLElement>('.draft-step');
@@ -481,6 +530,23 @@
 				?.querySelectorAll<HTMLButtonElement>('.draft-list-add')[1]
 				?.focus({ preventScroll: true });
 		}
+	}
+	function updateIngredientNote(index: number, value: string) {
+		const item = session.draft?.ingredients[index];
+		if (!item) return;
+		if (value) item.note = value;
+		else delete item.note;
+	}
+	function updateIngredientSection(index: number, value: string) {
+		const item = session.draft?.ingredients[index];
+		if (!item) return;
+		if (value) item.section = value;
+		else delete item.section;
+	}
+	function updateStepSection(index: number, value: string) {
+		const draft = session.draft;
+		if (!draft) return;
+		draft.stepSections = setDraftStepSection(draft.stepSections, draft.steps.length, index, value);
 	}
 	let controller: AbortController | undefined;
 	let captureGeneration = 0;
@@ -522,6 +588,7 @@
 		nutritionOpen = shouldOpenDraftNutrition(nextSession.draft, nextSession.baseline);
 		visionBlocked = false;
 		error = '';
+		dropUrlError = '';
 		needsAISettings = false;
 		retryAvailable = false;
 	}
@@ -556,18 +623,54 @@
 	});
 
 	function openPhotoPicker() {
-		if (busy || reading || voiceBusy) return;
+		if (busy || reading || voiceBlocking) return;
 		if (!visionSupported) {
 			visionBlocked = true;
 			needsAISettings = false;
 			error = visionBlockedMessage;
 			return;
 		}
+		stopVoice?.();
 		photoInput?.click();
+	}
+	function clearSource() {
+		if (busy || reading || voiceBlocking) return;
+		stopVoice?.();
+		clearVoice?.();
+		activeDraftUndo?.invalidate();
+		activeDraftUndo = null;
+		clearImportSourceInPlace(session);
+		visionBlocked = false;
+		error = '';
+		needsAISettings = false;
+		captureSubmitted = false;
+		draftSubmitted = false;
+		moreDetailsOpen = false;
+		nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
+		retryAvailable = false;
+		if (photoInput) photoInput.value = '';
+	}
+	function discardDraft() {
+		if (voiceBlocking) return;
+		stopVoice?.();
+		clearVoice?.();
+		activeDraftUndo?.invalidate();
+		activeDraftUndo = null;
+		session = emptyImportSession();
+		visionBlocked = false;
+		error = '';
+		needsAISettings = false;
+		uploadingCover = false;
+		captureSubmitted = false;
+		draftSubmitted = false;
+		moreDetailsOpen = false;
+		syncDraftInputs(null);
+		nutritionOpen = false;
+		retryAvailable = false;
 	}
 
 	async function attachPhoto(file?: File) {
-		if (!file || busy || reading || voiceBusy || !alive) {
+		if (!file || busy || reading || voiceBlocking || !alive) {
 			if (photoInput) photoInput.value = '';
 			return;
 		}
@@ -578,6 +681,7 @@
 			if (photoInput) photoInput.value = '';
 			return;
 		}
+		stopVoice?.();
 		const generation = ++photoGeneration;
 		const currentController = new AbortController();
 		photoController = currentController;
@@ -622,7 +726,7 @@
 		}
 	}
 	function paste(event: ClipboardEvent) {
-		if (busy || reading || voiceBusy) return;
+		if (busy || reading || voiceBlocking) return;
 		const photo = [...(event.clipboardData?.files ?? [])].find((file) =>
 			file.type.startsWith('image/')
 		);
@@ -631,37 +735,69 @@
 			void attachPhoto(photo);
 		}
 	}
-	function firstDroppedUrl(uriList: string): string {
+	function parseDroppedUriList(uriList: string): { url: string; error: string } {
+		let firstError = '';
 		for (const rawLine of uriList.split(/\r?\n/)) {
 			const line = rawLine.trim();
 			if (!line || line.startsWith('#')) continue;
-			try {
-				const parsed = new URL(line);
-				if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-					return line.slice(0, 2048);
-				}
-			} catch {
-				// Ignore invalid lines in text/uri-list payloads.
+			const validationError = validateRecipeLink(line);
+			if (!validationError) {
+				return { url: line, error: '' };
 			}
+			if (!firstError) firstError = validationError;
 		}
-		return '';
+		return { url: '', error: firstError };
 	}
 	function drop(event: DragEvent) {
 		event.preventDefault();
 		dragging = false;
-		if (busy || reading || voiceBusy) return;
+		if (busy || reading || voiceBlocking) return;
 		const file = event.dataTransfer?.files[0];
 		if (file) {
 			void attachPhoto(file);
 			return;
 		}
-		const droppedUrl = firstDroppedUrl(event.dataTransfer?.getData('text/uri-list') ?? '');
-		if (droppedUrl) {
-			session.url = droppedUrl;
+		const dropped = parseDroppedUriList(event.dataTransfer?.getData('text/uri-list') ?? '');
+		if (dropped.url) {
+			stopVoice?.();
+			session.url = dropped.url;
+			dropUrlError = '';
+			error = '';
+			captureSubmitted = false;
+			return;
+		}
+		if (dropped.error) {
+			dropUrlError = dropped.error;
+			error = '';
+			void tick().then(() => {
+				if (alive) focusFirstInvalid(captureFormEl);
+			});
 			return;
 		}
 		const text = event.dataTransfer?.getData('text/plain') || '';
-		if (text) session.text = [session.text, text].filter(Boolean).join('\n').slice(0, 20_000);
+		const trimmedText = text.trim();
+		if (trimmedText && STANDALONE_LINK_PATTERN.test(trimmedText)) {
+			const linkError = validateRecipeLink(trimmedText);
+			if (!linkError) {
+				stopVoice?.();
+				session.url = trimmedText;
+				dropUrlError = '';
+				error = '';
+				captureSubmitted = false;
+			} else {
+				dropUrlError = linkError;
+				error = '';
+				void tick().then(() => {
+					if (alive) focusFirstInvalid(captureFormEl);
+				});
+			}
+			return;
+		}
+		if (text) {
+			stopVoice?.();
+			error = '';
+			session.text = [session.text, text].filter(Boolean).join('\n').slice(0, 20_000);
+		}
 	}
 	async function prepare(event: SubmitEvent) {
 		event.preventDefault();
@@ -669,8 +805,16 @@
 	}
 	async function runCapture() {
 		const url = session.url.trim();
-		if (busy || reading || voiceBusy || !alive || (!url && !session.text.trim() && !session.photo))
+		if (
+			busy ||
+			reading ||
+			voiceBlocking ||
+			voiceRetained ||
+			!alive ||
+			(!url && !session.text.trim() && !session.photo)
+		)
 			return;
+		dropUrlError = '';
 		if (session.photo && !visionSupported) {
 			visionBlocked = true;
 			needsAISettings = false;
@@ -680,12 +824,16 @@
 		visionBlocked = false;
 		error = '';
 		needsAISettings = false;
-		if (validateRecipeLink(session.url)) {
+		if (
+			validateRecipeLink(session.url) ||
+			(standaloneTextLink && validateRecipeLink(standaloneTextLink))
+		) {
 			captureSubmitted = true;
 			await tick();
 			focusFirstInvalid(captureFormEl);
 			return;
 		}
+		stopVoice?.();
 		captureSubmitted = false;
 		retryAvailable = false;
 		busy = true;
@@ -820,7 +968,8 @@
 	}
 	async function saveDraft(event: SubmitEvent) {
 		event.preventDefault();
-		if (voiceBusy || uploadingCover) return;
+		if (voiceBlocking || uploadingCover) return;
+		stopVoice?.();
 		const targetSession = session;
 		const draft = targetSession.draft;
 		if (!draft) return;
@@ -851,7 +1000,9 @@
 			pasteIngredientsOpen = false;
 		}
 		if (pasteStepsText.trim()) {
-			const applied = applyPastedSteps(draft.steps, pasteStepsText);
+			const applied = applyPastedSteps(draft.steps, pasteStepsText, {
+				stepSections: draft.stepSections ?? []
+			});
 			if (!applied.ok) {
 				const check = validateRecipeDraftFields(draft, {
 					tagsText,
@@ -870,6 +1021,7 @@
 				return;
 			}
 			draft.steps = applied.steps;
+			draft.stepSections = applied.stepSections;
 			pasteStepsText = '';
 			pasteStepsError = '';
 			pasteStepsOpen = false;
@@ -968,7 +1120,14 @@
 	<p class="muted capture-help">
 		Add an optional recipe link to fetch, or paste a recipe and notes.
 	</p>
-	<form novalidate bind:this={captureFormEl} onsubmit={prepare}>
+	<form
+		novalidate
+		bind:this={captureFormEl}
+		onsubmit={prepare}
+		oninput={() => {
+			if (error) error = '';
+		}}
+	>
 		<div
 			class="recipe-dropzone"
 			class:dragging
@@ -1000,6 +1159,11 @@
 						autocorrect="off"
 						spellcheck="false"
 						bind:value={session.url}
+						oninput={() => {
+							onedit?.();
+							dropUrlError = '';
+							if (error) error = '';
+						}}
 						maxlength="2048"
 						placeholder="https://example.com/recipe"
 						readonly={busy}
@@ -1011,12 +1175,18 @@
 				id="import-recipe-text"
 				label="Recipe text or notes"
 				helpIds={['import-source-help', showLinkFallbackHelp ? 'import-link-help' : undefined]}
-				errorId={error && !session.url.trim() ? 'import-capture-error' : undefined}
-				invalid={Boolean(error && !session.url.trim())}
+				error={textError}
+				errorId={!textError && error && !session.url.trim() ? 'import-capture-error' : undefined}
+				invalid={Boolean(textError || (error && !session.url.trim()))}
+				alert={!error && !urlError}
 			>
 				{#snippet children(field)}
 					<textarea
 						bind:value={session.text}
+						oninput={() => {
+							onedit?.();
+							if (error) error = '';
+						}}
 						onpaste={paste}
 						maxlength="20000"
 						rows="6"
@@ -1034,13 +1204,13 @@
 					onchange={(e) => attachPhoto(e.currentTarget.files?.[0])}
 					tabindex="-1"
 					aria-label="Recipe photo"
-					disabled={busy || reading || voiceBusy}
+					disabled={busy || reading || voiceBlocking}
 				/>
 				<button
 					class="secondary"
 					type="button"
 					onclick={openPhotoPicker}
-					use:busyAction={busy || reading || voiceBusy}
+					use:busyAction={busy || reading || voiceBlocking}
 					><Camera size={18} />{reading ? 'Reading photo…' : 'Add photo'}</button
 				>
 				<button
@@ -1055,23 +1225,9 @@
 				{#if session.url || session.text || session.photo}<button
 						type="button"
 						class="text-button"
-						use:busyAction={busy || reading || voiceBusy}
+						use:busyAction={busy || reading || voiceBlocking}
 						use:focusHandoff={{ within: '.recipe-dropzone', target: 'textarea' }}
-						onclick={() => {
-							if (busy || reading || voiceBusy) return;
-							activeDraftUndo?.invalidate();
-							activeDraftUndo = null;
-							clearImportSourceInPlace(session);
-							visionBlocked = false;
-							error = '';
-							needsAISettings = false;
-							captureSubmitted = false;
-							draftSubmitted = false;
-							moreDetailsOpen = false;
-							nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
-							retryAvailable = false;
-							if (photoInput) photoInput.value = '';
-						}}>Clear</button
+						onclick={clearSource}>Clear</button
 					>{/if}
 			</div>
 			{#if session.photo}<div class="capture-photo" in:revealMotion>
@@ -1079,10 +1235,11 @@
 						type="button"
 						class="icon-button"
 						aria-label="Remove recipe photo"
-						use:busyAction={busy || reading || voiceBusy}
+						use:busyAction={busy || reading || voiceBlocking}
 						use:focusHandoff={{ within: '.recipe-dropzone', target: '.capture-tools button' }}
 						onclick={() => {
-							if (busy || reading || voiceBusy) return;
+							if (busy || reading || voiceBlocking) return;
+							stopVoice?.();
 							session.photo = '';
 							session.photoName = '';
 							delete session.skipPhotoCover;
@@ -1127,8 +1284,8 @@
 			<button
 				class="primary full"
 				type="submit"
-				disabled={!session.url.trim() && !session.text.trim() && !session.photo}
-				use:busyAction={busy || reading || voiceBusy}
+				disabled={voiceRetained || (!session.url.trim() && !session.text.trim() && !session.photo)}
+				use:busyAction={busy || reading || voiceBlocking}
 				aria-busy={busy}
 				>{busy ? 'Making your draft…' : retryAvailable ? 'Try again' : 'Create recipe draft'}<Check
 					size={18}
@@ -1138,10 +1295,12 @@
 		{#if session.draft}<button
 				class="text-button"
 				type="button"
-				use:busyAction={busy || reading || voiceBusy}
+				disabled={voiceRetained}
+				use:busyAction={busy || reading || voiceBlocking}
 				use:focusHandoff={{ target: '#recipe-import-title' }}
 				onclick={() => {
-					if (busy || reading || voiceBusy) return;
+					if (busy || reading || voiceBlocking || voiceRetained) return;
+					stopVoice?.();
 					error = '';
 					needsAISettings = false;
 					captureSubmitted = false;
@@ -1163,11 +1322,48 @@
 		typeof draft.sourceName === 'string'
 			? draft.sourceName.trim().slice(0, MAX_RECIPE_SOURCE_NAME_LENGTH)
 			: ''}
-	<form novalidate bind:this={draftFormEl} onsubmit={saveDraft} in:revealMotion>
+	<form
+		novalidate
+		bind:this={draftFormEl}
+		onsubmit={saveDraft}
+		oninput={() => {
+			if (error) error = '';
+		}}
+		onchange={() => {
+			if (error) error = '';
+		}}
+		in:revealMotion
+	>
 		<div class="draft-summary">
 			<FormField id="import-title" class="draft-title" label="Title" error={draftValidation.title}>
 				{#snippet children(field)}
 					<input bind:value={draft.title} maxlength="200" {...field} />
+				{/snippet}
+			</FormField>
+			<FormField id="import-prep-time" label="Prep time (minutes)" error={draftValidation.prepTime}>
+				{#snippet children(field)}
+					<input
+						type="number"
+						bind:value={draft.prepTime}
+						min="0"
+						max="100000"
+						step="1"
+						placeholder="Optional"
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
+			<FormField id="import-cook-time" label="Cook time (minutes)" error={draftValidation.cookTime}>
+				{#snippet children(field)}
+					<input
+						type="number"
+						bind:value={draft.cookTime}
+						min="0"
+						max="100000"
+						step="1"
+						placeholder="Optional"
+						{...field}
+					/>
 				{/snippet}
 			</FormField>
 			<FormField id="import-time" label="Time (minutes)" error={draftValidation.time}>
@@ -1260,6 +1456,10 @@
 					error: rowError?.quantity
 				})}{@const unitAria = fieldAria(`import-ingredient-${i}-unit`, {
 					error: rowError?.unit
+				})}{@const noteAria = fieldAria(`import-ingredient-${i}-note`, {
+					error: rowError?.note
+				})}{@const sectionAria = fieldAria(`import-ingredient-${i}-section`, {
+					error: rowError?.section
 				})}
 				<div class="draft-ingredient">
 					<input
@@ -1288,6 +1488,24 @@
 						maxlength="40"
 						placeholder="Unit"
 						{...unitAria.props}
+					/>
+					<input
+						class="ingredient-note"
+						aria-label={`Note for ingredient ${i + 1}`}
+						value={item.note ?? ''}
+						oninput={(e) => updateIngredientNote(i, e.currentTarget.value)}
+						maxlength="200"
+						placeholder="Note (optional, e.g. 15-ounce, drained)"
+						{...noteAria.props}
+					/>
+					<input
+						class="ingredient-section"
+						aria-label={`Section for ingredient ${i + 1}`}
+						value={item.section ?? ''}
+						oninput={(e) => updateIngredientSection(i, e.currentTarget.value)}
+						maxlength="100"
+						placeholder="Section (optional, e.g. Dough)"
+						{...sectionAria.props}
 					/>
 					<div class="draft-row-actions">
 						<button
@@ -1325,6 +1543,10 @@
 						{rowError.quantity}
 					</p>{/if}{#if rowError?.unit}<p class="error draft-row-error" id={unitAria.errorId}>
 						{rowError.unit}
+					</p>{/if}{#if rowError?.note}<p class="error draft-row-error" id={noteAria.errorId}>
+						{rowError.note}
+					</p>{/if}{#if rowError?.section}<p class="error draft-row-error" id={sectionAria.errorId}>
+						{rowError.section}
 					</p>{/if}{/each}
 		</div>
 		<button
@@ -1379,9 +1601,21 @@
 			{#each draft.steps as _, i}{@const stepError =
 					draftValidation.steps[i] || ''}{@const stepAria = fieldAria(`import-step-${i}`, {
 					error: stepError
-				})}
+				})}{@const stepSectionError =
+					draftValidation.stepSections[i] || ''}{@const stepSectionAria = fieldAria(
+					`import-step-${i}-section`,
+					{ error: stepSectionError }
+				)}
 				<div class="draft-step">
-					<span>{i + 1}</span><textarea
+					<span>{i + 1}</span><input
+						class="step-section"
+						aria-label={`Section for step ${i + 1}`}
+						value={draft.stepSections?.[i] ?? ''}
+						oninput={(e) => updateStepSection(i, e.currentTarget.value)}
+						maxlength="100"
+						placeholder="Step section (optional, e.g. Simmer)"
+						{...stepSectionAria.props}
+					/><textarea
 						aria-label={`Step ${i + 1}`}
 						bind:value={draft.steps[i]}
 						onpaste={(event) => void handleStepPaste(event, i)}
@@ -1418,7 +1652,9 @@
 						>
 					</div>
 				</div>
-				{#if stepError}<p class="error draft-row-error" id={stepAria.errorId}>
+				{#if stepSectionError}<p class="error draft-row-error" id={stepSectionAria.errorId}>
+						{stepSectionError}
+					</p>{/if}{#if stepError}<p class="error draft-row-error" id={stepAria.errorId}>
 						{stepError}
 					</p>{/if}{/each}
 		</div>
@@ -1587,22 +1823,9 @@
 		<button
 			class="text-button"
 			type="button"
+			use:busyAction={voiceBlocking}
 			use:focusHandoff={{ target: '.recipe-dropzone textarea' }}
-			onclick={() => {
-				activeDraftUndo?.invalidate();
-				activeDraftUndo = null;
-				session = emptyImportSession();
-				visionBlocked = false;
-				error = '';
-				needsAISettings = false;
-				uploadingCover = false;
-				captureSubmitted = false;
-				draftSubmitted = false;
-				moreDetailsOpen = false;
-				syncDraftInputs(null);
-				nutritionOpen = false;
-				retryAvailable = false;
-			}}>Discard draft</button
+			onclick={discardDraft}>Discard draft</button
 		>
 		{#if draftSourceUrl || draftSourceName}<p class="field-help">
 				{#if draftSourceName}Source: {draftSourceName}{#if draftSourceUrl}
@@ -1635,7 +1858,7 @@
 					error = '';
 					needsAISettings = false;
 				}}><ChevronLeft size={18} />Back</button
-			><button class="primary" type="submit" use:busyAction={voiceBusy || uploadingCover}
+			><button class="primary" type="submit" use:busyAction={voiceBlocking || uploadingCover}
 				><Check size={18} />Save recipe</button
 			>
 		</div>

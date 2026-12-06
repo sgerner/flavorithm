@@ -1,22 +1,32 @@
-import { extractIngredientCategoryTag } from './domain.ts';
-import type { ShoppingItem } from './types.ts';
+import {
+	canonicalizePantryCategory,
+	hasNonPositiveLeadingQuantity,
+	parseIngredientLine,
+	roundShoppingQuantity
+} from './domain.ts';
+import type { ShoppingItem, User } from './types.ts';
 import { MAX_VOICE_SECONDS, type VoiceOptions, type VoiceProvider } from './voice-config.ts';
 export type VoiceState = 'idle' | 'recording' | 'transcribing';
 export type VoiceDialog = 'pantry' | 'import';
 export type VoiceTarget = VoiceDialog | 'shopping';
 export type ResumeDialog = '' | VoiceDialog;
 
+export function formatVoiceSessionIdentity(
+	user: Pick<User, 'id' | 'householdId'> | null | undefined
+): string {
+	return user?.id ? `${user.id}:${user.householdId ?? ''}` : 'guest';
+}
+
 export function isVoiceDialog(value: string): value is VoiceDialog {
 	return value === 'pantry' || value === 'import';
 }
 
-const QUICK_SHOPPING_ITEM_PATTERN =
-	/^(\d+(?:\.\d+)?)(?:\s*(g|grams?|kg|kilograms?|mg|oz|ounces?|lbs?|pounds?|ml|milliliters?|millilitres?|l|liters?|litres?|cups?|tbsp|tablespoons?|tsp|teaspoons?|pt|pints?|qt|quarts?|gal|gallons?|pieces?|whole|each|cans?|cloves?|bunch(?:es)?|heads?|slices?|loaf|loaves|bottles?|packs?|packages?|bags?|boxes?|jars?)\s+(?:of\s+)?|\s+)(.+)$/i;
-
 class VoiceUserError extends Error {
-	constructor(message: string) {
+	readonly status?: number;
+	constructor(message: string, status?: number) {
 		super(message);
 		this.name = 'VoiceUserError';
+		this.status = status;
 	}
 }
 
@@ -35,6 +45,14 @@ export function isVoiceTargetActive(
 	return view.modal === target;
 }
 
+function stripTrailingChars(value: string, chars: string): string {
+	let end = value.length;
+	while (end > 0 && chars.includes(value[end - 1])) {
+		end -= 1;
+	}
+	return end === value.length ? value : value.slice(0, end);
+}
+
 export function appendVoiceTranscript(
 	current: string,
 	transcript: string,
@@ -44,7 +62,7 @@ export function appendVoiceTranscript(
 	const incoming = transcript.trim();
 	if (!incoming) return maxLength !== undefined ? current.slice(0, maxLength) : current;
 	const existing =
-		separator === '\n' ? current.replace(/\s+$/, '') : current.replace(/[\s,;.]+$/, '');
+		separator === '\n' ? current.trimEnd() : stripTrailingChars(current, ' \t\r\n,;.').trimEnd();
 	const merged = existing ? `${existing}${separator}${incoming}` : incoming;
 	return maxLength !== undefined ? merged.slice(0, maxLength) : merged;
 }
@@ -52,12 +70,112 @@ export function appendVoiceTranscript(
 export type QuickShoppingParseOptions = {
 	createId?: () => string;
 	split?: boolean;
+	typedPrefix?: string;
 };
 
 export type QuickShoppingParseResult = {
 	items: ShoppingItem[];
 	error?: string;
 };
+
+function isQuickShoppingDelimiter(code: number): boolean {
+	return code === 44 || code === 59 || code === 10 || code === 13;
+}
+
+function splitQuickShoppingSegments(chunk: string): string[] {
+	const length = chunk.length;
+	if (length === 0) return [];
+	const segments: string[] = [];
+	let segmentStart = 0;
+	let bracketCursor = 0;
+	let i = 0;
+	while (i < length) {
+		if (!isQuickShoppingDelimiter(chunk.charCodeAt(i))) {
+			i += 1;
+			continue;
+		}
+		let runEnd = i + 1;
+		while (runEnd < length && isQuickShoppingDelimiter(chunk.charCodeAt(runEnd))) {
+			runEnd += 1;
+		}
+		if (bracketCursor < runEnd) bracketCursor = runEnd;
+		while (bracketCursor < length) {
+			const code = chunk.charCodeAt(bracketCursor);
+			if (code === 91 || code === 93) break;
+			bracketCursor += 1;
+		}
+		if (bracketCursor < length && chunk.charCodeAt(bracketCursor) === 93) {
+			i = runEnd;
+			continue;
+		}
+		const part = chunk.slice(segmentStart, i).trim();
+		if (part) segments.push(part);
+		segmentStart = runEnd;
+		i = runEnd;
+	}
+	const tail = chunk.slice(segmentStart).trim();
+	if (tail) segments.push(tail);
+	return segments;
+}
+
+function extractQuickShoppingCategory(raw: string): {
+	body: string;
+	category?: string;
+} {
+	const trimmed = raw.trim();
+	if (!trimmed.endsWith(']')) return { body: trimmed };
+	let openBracket = -1;
+	for (let i = trimmed.length - 2; i >= 0; i -= 1) {
+		const ch = trimmed[i];
+		if (ch === ']') break;
+		if (ch === '[') {
+			openBracket = i;
+			break;
+		}
+	}
+	if (openBracket <= 0) return { body: trimmed };
+	const body = stripTrailingChars(trimmed.slice(0, openBracket).trim(), '.,;:').trim();
+	if (!body) return { body: trimmed };
+	const rawCategory = trimmed
+		.slice(openBracket + 1, -1)
+		.trim()
+		.replace(/\s+/g, ' ')
+		.slice(0, 100);
+	return rawCategory ? { body, category: canonicalizePantryCategory(rawCategory) } : { body };
+}
+
+function parseQuickShoppingChunk(
+	chunk: string,
+	split: boolean,
+	createId: () => string
+): QuickShoppingParseResult {
+	const segments = split ? splitQuickShoppingSegments(chunk) : [chunk.trim()].filter(Boolean);
+	const items: ShoppingItem[] = [];
+	for (let i = 0; i < segments.length; i++) {
+		let value = split ? stripTrailingChars(segments[i], '.').trim() : segments[i];
+		if (split && segments.length > 1 && i > 0) {
+			value = value.replace(/^([-*•]\s+)?and\s+/i, '$1').trim();
+		}
+		if (!value) continue;
+		const tagged = extractQuickShoppingCategory(value);
+		if (!tagged.body) continue;
+		if (hasNonPositiveLeadingQuantity(tagged.body)) {
+			return { items: [], error: 'Enter a quantity above zero.' };
+		}
+		const parsed = parseIngredientLine(tagged.body, { maxNameLength: 200 });
+		if (!parsed) continue;
+		const quantity = Math.min(1_000_000, roundShoppingQuantity(parsed.quantity) || parsed.quantity);
+		items.push({
+			id: createId(),
+			name: parsed.name,
+			quantity,
+			unit: parsed.unit.slice(0, 40),
+			checked: false,
+			...(tagged.category ? { category: tagged.category } : {})
+		});
+	}
+	return { items };
+}
 
 export function parseQuickShoppingItems(
 	input: string,
@@ -67,52 +185,34 @@ export function parseQuickShoppingItems(
 		typeof options === 'function' ? { createId: options } : (options ?? {});
 	const createId = resolvedOptions.createId ?? (() => globalThis.crypto.randomUUID());
 	const split = resolvedOptions.split ?? true;
-	const segments = (split ? input.split(/[,;\r\n]+(?![^\[\]]*\])/) : [input])
-		.map((segment) => segment.trim())
-		.filter(Boolean);
-	const items: ShoppingItem[] = [];
-	for (let i = 0; i < segments.length; i++) {
-		let value = split ? segments[i].replace(/\.+$/, '').trim() : segments[i];
-		if (split && segments.length > 1 && i > 0) value = value.replace(/^and\s+/i, '').trim();
-		if (!value) continue;
-		const tagged = extractIngredientCategoryTag(value);
-		value = tagged.name;
-		if (!value) continue;
-		const match = value.match(QUICK_SHOPPING_ITEM_PATTERN);
-		if (match) {
-			const parsedQuantity = Number(match[1]);
-			if (!Number.isFinite(parsedQuantity) || parsedQuantity <= 0) {
-				return { items: [], error: 'Enter a quantity above zero.' };
+	const prefix = resolvedOptions.typedPrefix
+		? stripTrailingChars(resolvedOptions.typedPrefix, ' \t\r\n,;.').trim()
+		: '';
+	if (split && prefix) {
+		const trimmed = input.trim();
+		if (stripTrailingChars(trimmed, ' \t\r\n,;.').trim() === prefix) {
+			return parseQuickShoppingChunk(prefix, false, createId);
+		}
+		if (trimmed.startsWith(prefix)) {
+			let idx = prefix.length;
+			while (idx < trimmed.length && (trimmed[idx] === ' ' || trimmed[idx] === '\t')) {
+				idx += 1;
 			}
-			const rawName = match[3].trim().slice(0, 200);
-			if (!rawName) continue;
-			const quantity = Math.min(
-				1_000_000,
-				Math.round(parsedQuantity * 100) / 100 || parsedQuantity
-			);
-			const unit = (match[2] ? match[2].toLowerCase() : 'piece').slice(0, 40);
-			items.push({
-				id: createId(),
-				name: rawName,
-				quantity,
-				unit,
-				checked: false,
-				...(tagged.category ? { category: tagged.category } : {})
-			});
-		} else {
-			const rawName = value.slice(0, 200);
-			if (!rawName) continue;
-			items.push({
-				id: createId(),
-				name: rawName,
-				quantity: 1,
-				unit: 'piece',
-				checked: false,
-				...(tagged.category ? { category: tagged.category } : {})
-			});
+			let sawSeparator = false;
+			while (idx < trimmed.length && isQuickShoppingDelimiter(trimmed.charCodeAt(idx))) {
+				sawSeparator = true;
+				idx += 1;
+			}
+			if (sawSeparator) {
+				const prefixResult = parseQuickShoppingChunk(prefix, false, createId);
+				if (prefixResult.error) return prefixResult;
+				const suffixResult = parseQuickShoppingChunk(trimmed.slice(idx).trim(), true, createId);
+				if (suffixResult.error) return suffixResult;
+				return { items: [...prefixResult.items, ...suffixResult.items] };
+			}
 		}
 	}
-	return { items };
+	return parseQuickShoppingChunk(input, split, createId);
 }
 
 export function resolveVoiceProvider(
@@ -268,7 +368,10 @@ export function resolveClosedDialog(
 ): { modal: string; resumeDialog: ResumeDialog } {
 	if (
 		resumeDialog &&
-		(currentModal === 'settings' || currentModal === 'auth' || currentModal === 'recover')
+		(currentModal === 'settings' ||
+			currentModal === 'auth' ||
+			currentModal === 'recover' ||
+			currentModal === 'onboarding')
 	) {
 		return { modal: resumeDialog, resumeDialog: '' };
 	}
@@ -278,18 +381,136 @@ export function resolveClosedDialog(
 	};
 }
 
+export type VoiceContinuation = {
+	surface: VoiceTarget | '';
+	reopenSettings: boolean;
+};
+
+export function captureVoiceContinuation(input: {
+	modal: string;
+	page: string;
+	voiceTarget: VoiceTarget | '';
+	existing?: VoiceContinuation | null;
+	reopenSettings?: boolean;
+}): VoiceContinuation {
+	const surface: VoiceTarget | '' = isVoiceDialog(input.modal)
+		? input.modal
+		: input.voiceTarget
+			? input.voiceTarget
+			: input.existing?.surface
+				? input.existing.surface
+				: input.page === 'shopping'
+					? 'shopping'
+					: '';
+	return {
+		surface,
+		reopenSettings: Boolean(input.reopenSettings)
+	};
+}
+
+export function resolveVoicePostAuth(
+	continuation: VoiceContinuation | null
+):
+	| { action: 'none' }
+	| { action: 'settings'; continuation: VoiceContinuation }
+	| { action: 'surface'; surface: VoiceTarget | ''; continuation: null } {
+	if (!continuation) return { action: 'none' };
+	if (continuation.reopenSettings) {
+		return {
+			action: 'settings',
+			continuation: { surface: continuation.surface, reopenSettings: false }
+		};
+	}
+	return {
+		action: 'surface',
+		surface: continuation.surface,
+		continuation: null
+	};
+}
+
+export function resolveClosedVoiceContinuation(
+	currentModal: string,
+	continuation: VoiceContinuation | null
+): {
+	handled: boolean;
+	modal: string;
+	navigateShopping: boolean;
+	continuation: VoiceContinuation | null;
+} {
+	if (
+		continuation &&
+		(currentModal === 'settings' ||
+			currentModal === 'auth' ||
+			currentModal === 'recover' ||
+			currentModal === 'onboarding')
+	) {
+		if (isVoiceDialog(continuation.surface)) {
+			return {
+				handled: true,
+				modal: continuation.surface,
+				navigateShopping: false,
+				continuation: null
+			};
+		}
+		if (continuation.surface === 'shopping') {
+			return {
+				handled: true,
+				modal: '',
+				navigateShopping: true,
+				continuation: null
+			};
+		}
+		return {
+			handled: true,
+			modal: '',
+			navigateShopping: false,
+			continuation: null
+		};
+	}
+	return {
+		handled: false,
+		modal: '',
+		navigateShopping: false,
+		continuation: isVoiceDialog(currentModal) ? null : continuation
+	};
+}
+
+export function planRetainedVoiceTrigger(input: {
+	hasRetainedAudio: boolean;
+	retainedTarget: VoiceTarget | '';
+	target?: VoiceTarget;
+	confirmedReplace?: boolean;
+	modal: string;
+	page: string;
+	overlay: boolean;
+	reviewingDraft: boolean;
+}): 'proceed' | 'reopen' | 'confirm-replace' {
+	if (!input.hasRetainedAudio || !input.retainedTarget || input.confirmedReplace) {
+		return 'proceed';
+	}
+	if (input.target && input.target !== input.retainedTarget) {
+		return 'proceed';
+	}
+	const active = isVoiceTargetActive(input.retainedTarget, {
+		modal: input.modal,
+		page: input.page,
+		overlay: input.overlay,
+		reviewingDraft: input.reviewingDraft
+	});
+	return active ? 'confirm-replace' : 'reopen';
+}
+
 export function appendDictatedText(target: VoiceTarget, current: string, incoming: string): string {
 	const text = incoming.trim();
 	if (!text) return target === 'import' ? current.slice(0, 20000) : current;
 	if (target === 'import') {
-		const base = current.replace(/\s+$/, '');
+		const base = current.trimEnd();
 		return [base, text].filter(Boolean).join('\n').slice(0, 20000);
 	}
-	if (target === 'shopping') {
-		return appendVoiceTranscript(current, text, ', ', 2000);
-	}
-	const base = current.trim().replace(/,+\s*$/, '');
-	return [base, text].filter(Boolean).join(', ');
+	const maxLength = target === 'shopping' ? 2000 : 20000;
+	const cleaned = stripTrailingChars(text, '.').trim();
+	if (!cleaned) return current.slice(0, maxLength);
+	return appendVoiceTranscript(current, cleaned, ', ', maxLength);
 }
 
 function statusFallbackMessage(status: number): string {
@@ -346,13 +567,13 @@ export class VoiceCapture {
 	private callbacks: {
 		state: (value: VoiceState) => void;
 		text: (value: string) => void;
-		error: (value: string) => void;
+		error: (value: string, status?: number) => void;
 		retained?: (value: boolean) => void;
 	};
 	constructor(callbacks: {
 		state: (value: VoiceState) => void;
 		text: (value: string) => void;
-		error: (value: string) => void;
+		error: (value: string, status?: number) => void;
 		retained?: (value: boolean) => void;
 	}) {
 		this.callbacks = callbacks;
@@ -360,6 +581,10 @@ export class VoiceCapture {
 
 	get hasRetainedAudio(): boolean {
 		return Boolean(this.retainedAudio);
+	}
+
+	get isStopping(): boolean {
+		return this.stopping;
 	}
 
 	private setState(value: VoiceState) {
@@ -379,6 +604,14 @@ export class VoiceCapture {
 		this.setRetained(false);
 	}
 
+	private detachRecognition(recognition = this.recognition) {
+		if (!recognition) return;
+		recognition.onresult = undefined;
+		recognition.onerror = undefined;
+		recognition.onend = undefined;
+		if (this.recognition === recognition) this.recognition = undefined;
+	}
+
 	private release() {
 		clearTimeout(this.timer);
 		this.timer = undefined;
@@ -394,10 +627,29 @@ export class VoiceCapture {
 		this.cancelled = true;
 		this.stopping = true;
 		this.abort.abort();
-		this.recognition?.abort();
+		const recognition = this.recognition;
+		this.detachRecognition(recognition);
+		recognition?.abort();
 		if (this.recorder?.state === 'recording') this.recorder.stop();
 		this.clearRetained();
 		this.release();
+		this.setState('idle');
+	}
+
+	abortUpload() {
+		if (!this.retainedAudio) {
+			this.cancel();
+			return;
+		}
+		this.cancelled = true;
+		this.stopping = true;
+		this.abort.abort();
+		const recognition = this.recognition;
+		this.detachRecognition(recognition);
+		recognition?.abort();
+		if (this.recorder?.state === 'recording') this.recorder.stop();
+		this.release();
+		this.setRetained(true);
 		this.setState('idle');
 	}
 
@@ -467,6 +719,7 @@ export class VoiceCapture {
 							this.stopping = true;
 						}
 					}
+					this.detachRecognition(recognition);
 					this.release();
 					if (!this.cancelled) this.setState('idle');
 				};
@@ -524,7 +777,6 @@ export class VoiceCapture {
 		} catch (error) {
 			this.release();
 			if (!this.cancelled) {
-				this.setState('idle');
 				this.callbacks.error(
 					error instanceof DOMException && error.name === 'NotAllowedError'
 						? 'Allow microphone access in your browser to use voice input.'
@@ -534,6 +786,7 @@ export class VoiceCapture {
 								? error.message
 								: 'Microphone recording could not start.'
 				);
+				this.setState('idle');
 			}
 		}
 	}
@@ -623,7 +876,10 @@ export class VoiceCapture {
 					typeof (parsed as { error?: unknown }).error === 'string'
 						? (parsed as { error: string }).error.trim()
 						: '';
-				throw new VoiceUserError(serverMessage || statusFallbackMessage(response.status));
+				throw new VoiceUserError(
+					serverMessage || statusFallbackMessage(response.status),
+					response.status
+				);
 			}
 			if (!validJson || parsed === null || typeof parsed !== 'object') {
 				throw new VoiceUserError(
@@ -651,7 +907,8 @@ export class VoiceCapture {
 				this.callbacks.error(
 					error instanceof VoiceUserError
 						? error.message
-						: 'Voice transcription failed. Retry your recording or check Voice input in Settings.'
+						: 'Voice transcription failed. Retry your recording or check Voice input in Settings.',
+					error instanceof VoiceUserError ? error.status : undefined
 				);
 			}
 		} finally {

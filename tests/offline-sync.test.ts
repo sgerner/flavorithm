@@ -1108,6 +1108,36 @@ test('isKitchenState shares the server appState schema without drift', async () 
 		assert.equal(validateAppState(badSourceName), null);
 	}
 
+	const validNotedSectioned = structuredClone(valid);
+	validNotedSectioned.recipes[0].ingredients[0] = {
+		...validNotedSectioned.recipes[0].ingredients[0],
+		note: 'finely minced',
+		section: 'For the base'
+	};
+	validNotedSectioned.recipes[0].stepSections = ['Prep', 'Simmer'];
+	assert.equal(isKitchenState(validNotedSectioned), true);
+	const parsedNoted = validateKitchenState(validNotedSectioned)!;
+	assert.deepEqual(parsedNoted, validNotedSectioned);
+	assert.deepEqual(validateAppState(validNotedSectioned), validNotedSectioned);
+	assert.notEqual(parsedNoted.recipes[0].stepSections, validNotedSectioned.recipes[0].stepSections);
+	assert.equal(jsonEqual(parsedNoted, validNotedSectioned), true);
+	assert.equal(jsonEqual(parsedNoted, valid), false);
+
+	const badIngredientNote = structuredClone(validNotedSectioned);
+	badIngredientNote.recipes[0].ingredients[0].note = 'a'.repeat(201);
+	assert.equal(isKitchenState(badIngredientNote), false);
+	assert.equal(validateAppState(badIngredientNote), null);
+
+	const badIngredientSection = structuredClone(validNotedSectioned);
+	badIngredientSection.recipes[0].ingredients[0].section = 'a'.repeat(101);
+	assert.equal(isKitchenState(badIngredientSection), false);
+	assert.equal(validateAppState(badIngredientSection), null);
+
+	const badStepSection = structuredClone(validNotedSectioned);
+	badStepSection.recipes[0].stepSections = ['a'.repeat(101)];
+	assert.equal(isKitchenState(badStepSection), false);
+	assert.equal(validateAppState(badStepSection), null);
+
 	const badEffort = structuredClone(valid);
 	badEffort.preferences.reasoning = { effort: 'x-high' };
 	assert.equal(isKitchenState(badEffort), false);
@@ -1580,6 +1610,137 @@ test('mergePendingKitchenJournal anchors cross-tab conflict remote values to ser
 			remote: 60
 		}
 	]);
+});
+
+test('mergeKitchenStates merges disjoint prepTime and cookTime edits and reports field conflicts on concurrent edits', () => {
+	const base = createNewUserState();
+	base.recipes = [
+		{
+			id: 'chili',
+			title: 'Weeknight Chili',
+			description: 'Hearty chili.',
+			image: '',
+			time: 30,
+			servings: 4,
+			difficulty: 'Easy',
+			cuisine: 'American',
+			tags: [],
+			ingredients: [{ name: 'beans', quantity: 2, unit: 'can' }],
+			steps: ['Simmer.'],
+			nutrition: {
+				calories: 300,
+				fat: 8,
+				saturatedFat: 2,
+				sodium: 400,
+				carbs: 40,
+				fiber: 10,
+				sugar: 4,
+				protein: 18
+			},
+			saved: true
+		}
+	];
+
+	// 1. Disjoint prepTime + cookTime edits merge cleanly and bump total time if needed.
+	const localDisjoint = structuredClone(base);
+	localDisjoint.recipes[0].prepTime = 15;
+	const remoteDisjoint = structuredClone(base);
+	remoteDisjoint.recipes[0].cookTime = 25;
+
+	const mergedDisjoint = mergeKitchenStates(base, localDisjoint, remoteDisjoint);
+	assert.equal(mergedDisjoint.conflicts.length, 0);
+	assert.equal(mergedDisjoint.state.recipes[0].prepTime, 15);
+	assert.equal(mergedDisjoint.state.recipes[0].cookTime, 25);
+	assert.equal(mergedDisjoint.state.recipes[0].time, 40);
+
+	// 2. Concurrent conflicting edits to prepTime, cookTime, and time surface distinct paths.
+	const localConflict = structuredClone(base);
+	localConflict.recipes[0].prepTime = 10;
+	localConflict.recipes[0].cookTime = 20;
+	localConflict.recipes[0].time = 45;
+	const remoteConflict = structuredClone(base);
+	remoteConflict.recipes[0].prepTime = 15;
+	remoteConflict.recipes[0].cookTime = 25;
+	remoteConflict.recipes[0].time = 60;
+
+	const mergedConflict = mergeKitchenStates(base, localConflict, remoteConflict);
+	assert.deepEqual(mergedConflict.conflicts.map((c) => c.path).sort(), [
+		'kitchen.recipes[chili].cookTime',
+		'kitchen.recipes[chili].prepTime',
+		'kitchen.recipes[chili].time'
+	]);
+
+	// 3. Disjoint high-duration edits (60,000 + 50,000) normalize within 100,000 so merged state stays valid.
+	const localHigh = structuredClone(base);
+	localHigh.recipes[0].prepTime = 60_000;
+	localHigh.recipes[0].time = 60_000;
+	const remoteHigh = structuredClone(base);
+	remoteHigh.recipes[0].cookTime = 50_000;
+	remoteHigh.recipes[0].time = 50_000;
+
+	const mergedHighLocal = mergeKitchenStates(base, localHigh, remoteHigh, 'local');
+	assert.equal(isKitchenState(mergedHighLocal.state), true);
+	assert.equal(mergedHighLocal.state.recipes[0].prepTime, 60_000);
+	assert.equal(mergedHighLocal.state.recipes[0].cookTime, 40_000);
+	assert.equal(mergedHighLocal.state.recipes[0].time, 100_000);
+
+	const mergedHighRemote = mergeKitchenStates(base, localHigh, remoteHigh, 'remote');
+	assert.equal(isKitchenState(mergedHighRemote.state), true);
+	assert.equal(mergedHighRemote.state.recipes[0].prepTime, 50_000);
+	assert.equal(mergedHighRemote.state.recipes[0].cookTime, 50_000);
+	assert.equal(mergedHighRemote.state.recipes[0].time, 100_000);
+
+	// 4. Pending journal composition, standard-recipe jsonEqual, and fast schema checks honor sub-times.
+	const composedJournal = composePendingKitchenJournal([
+		{
+			writerId: 'tab-a',
+			pending: {
+				userId: 'a',
+				householdId: 'home',
+				base,
+				local: remoteDisjoint,
+				etag: 'v1',
+				updatedAt: 10
+			},
+			keys: []
+		},
+		{
+			writerId: 'tab-b',
+			pending: {
+				userId: 'a',
+				householdId: 'home',
+				base,
+				local: localDisjoint,
+				etag: 'v1',
+				updatedAt: 20
+			},
+			keys: []
+		}
+	]);
+	assert.ok(composedJournal);
+	assert.equal(composedJournal.conflicts.length, 0);
+	assert.equal(composedJournal.local.recipes[0].prepTime, 15);
+	assert.equal(composedJournal.local.recipes[0].cookTime, 25);
+	assert.equal(composedJournal.local.recipes[0].time, 40);
+	assert.equal(isKitchenState(composedJournal.local), true);
+	assert.notEqual(validateKitchenState(composedJournal.local), null);
+
+	assert.equal(jsonEqual(localDisjoint, remoteDisjoint), false);
+	assert.equal(jsonEqual(mergedDisjoint.state, structuredClone(mergedDisjoint.state)), true);
+
+	const invalidCombined = structuredClone(base);
+	invalidCombined.recipes[0].prepTime = 60_000;
+	invalidCombined.recipes[0].cookTime = 50_000;
+	invalidCombined.recipes[0].time = 100_000;
+	assert.equal(isKitchenState(invalidCombined), false);
+	assert.equal(validateKitchenState(invalidCombined), null);
+
+	const invalidUnderTotal = structuredClone(base);
+	invalidUnderTotal.recipes[0].prepTime = 20;
+	invalidUnderTotal.recipes[0].cookTime = 15;
+	invalidUnderTotal.recipes[0].time = 30;
+	assert.equal(isKitchenState(invalidUnderTotal), false);
+	assert.equal(validateKitchenState(invalidUnderTotal), null);
 });
 
 test('clamping pantry drift during meal deduction raises a conflict instead of silently disagreeing with stock', async () => {

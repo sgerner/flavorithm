@@ -11,6 +11,7 @@ import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
+import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
@@ -19,14 +20,13 @@ import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
-import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
-import * as listEditorsMod from '../src/lib/list-editors.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -39,6 +39,9 @@ import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
+import * as focusMod from '../src/lib/focus.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
@@ -62,7 +65,7 @@ function injectPantryHook(svelteSource: string): string {
 		get filter() { return filter; },
 		set filter(value: string) { filter = value; },
 		get recipes() { return recipes; },
-		get usablePantryIndex() { return usablePantryIndex; },
+		get availablePantryNames() { return availablePantryNames; },
 		get pantryQuery() { return pantryQuery; },
 		set pantryQuery(value: string) { pantryQuery = value; },
 		get pantryCategory() { return pantryCategory; },
@@ -99,7 +102,7 @@ type PantryTestApi = {
 	page: string;
 	filter: string;
 	readonly recipes: Recipe[];
-	readonly usablePantryIndex: ReturnType<typeof domainMod.indexUsablePantry>;
+	readonly availablePantryNames: Set<string>;
 	pantryQuery: string;
 	pantryCategory: string;
 	readonly pantryCategories: Array<{ key: string; label: string; count: number }>;
@@ -163,16 +166,19 @@ function createPantryHarness() {
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
 		'#lib/list-editors.ts': listEditorsMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
@@ -215,7 +221,6 @@ function createPantryHarness() {
 		TypeError,
 		RangeError,
 		DOMException,
-		AbortController,
 		AbortSignal,
 		CSS: { escape: (value: string) => value },
 		Promise,
@@ -316,10 +321,7 @@ test('switching pantry edit rows auto-saves name and fields, promotes sample sta
 		api.page = 'pantry';
 		api.filter = 'From my pantry';
 
-		assert.equal(
-			domainMod.matchRecipePantry(api.kitchen.recipes[0]!, api.usablePantryIndex).matchedCount,
-			0
-		);
+		assert.equal(api.availablePantryNames.has(domainMod.normalizeName('black beans')), false);
 		assert.equal(api.recipes.length, 0);
 
 		// Open row A, rename to 'black beans', clear quantity (should retain 2), and switch directly to row B
@@ -344,10 +346,7 @@ test('switching pantry edit rows auto-saves name and fields, promotes sample sta
 		assert.equal(savedBeans.category, 'Legumes');
 		assert.equal(savedBeans.expires, '2027-03-15');
 		assert.equal(savedBeans.sample, undefined);
-		assert.equal(
-			domainMod.matchRecipePantry(api.kitchen.recipes[0]!, api.usablePantryIndex).matchedCount,
-			1
-		);
+		assert.equal(api.availablePantryNames.has(domainMod.normalizeName('black beans')), true);
 		assert.equal(api.recipes.length, 1);
 		assert.equal(api.pantryDraft?.id, 'oil-row');
 

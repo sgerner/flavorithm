@@ -68,6 +68,7 @@
 		onMovePurchasedToPantry,
 		onBrowseRecipes,
 		onAddQuickItem,
+		onShoppingInput,
 		onRemoveItem,
 		onStartEdit,
 		onFinishEdit,
@@ -108,6 +109,7 @@
 		onMovePurchasedToPantry: () => void;
 		onBrowseRecipes: () => void;
 		onAddQuickItem?: () => void;
+		onShoppingInput?: (value: string) => void;
 		onRemoveItem?: (item: AppState['shopping'][number]) => void | Promise<void>;
 		onStartEdit?: (
 			item: AppState['shopping'][number],
@@ -394,6 +396,7 @@
 				bind:value={shoppingText}
 				oninput={() => {
 					if (!shoppingText.trim()) shoppingVoiceInput = false;
+					onShoppingInput?.(shoppingText);
 				}}
 			/><button
 				bind:this={shoppingMicButton}
