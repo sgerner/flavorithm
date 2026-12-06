@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { applyButlerCommands } from '../src/lib/butler.ts';
 import { createInitialState, createNewUserState, defaultPreferences } from '../src/lib/data.ts';
 import { buildShoppingList } from '../src/lib/domain.ts';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
@@ -9,12 +10,16 @@ import {
 	clearSessionResetToken,
 	createScopedWorkflow,
 	entitledChatGPTAccountId,
+	hasKitchenUndoDelta,
+	hasUnalteredTouchedEntities,
 	isConnectivityLogoutError,
 	matchesWorkflowOwner,
+	mergeKitchenUndo,
 	persistSessionResetToken,
 	prepareGuestKitchenForAuth,
 	readSessionResetToken,
-	reconcileChatGPTPreferences,
+	resolveChatGPTAccount,
+	resolveChatGPTAccountId,
 	resolveInitialResetToken,
 	runConcurrentModelCatalog,
 	runHouseholdTransition,
@@ -25,15 +30,35 @@ import {
 	runSignedInHydration,
 	snapshotWorkflowOwner
 } from '../src/lib/client-workflows.ts';
-import { clearGuestData, clearGuestKitchen } from '../src/lib/guest-storage.ts';
 import {
+	clearGuestData,
+	clearGuestKitchen,
+	sanitizeKitchenState
+} from '../src/lib/guest-storage.ts';
+import {
+	addPantryItems,
 	hasSampleData,
 	normalizeIngredientName,
 	promoteSampleIngredient,
 	reconcileShoppingList
 } from '../src/lib/kitchen-workflows.ts';
+import { applyRecipeRating } from '../src/lib/recipe-detail.ts';
 import { createDraftBaseline } from '../src/lib/recipe-draft.ts';
+import { validateKitchenState } from '../src/lib/state-schema.ts';
 import type { AppState, Preferences, Recipe, User } from '../src/lib/types.ts';
+import * as svelte from 'svelte';
+import * as svelteAnimate from 'svelte/animate';
+import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
+import {
+	compileSvelteClientScript,
+	createPageModulePreset,
+	defaultMotionStub,
+	injectScriptHook,
+	loadSvelteClientComponent,
+	makeMemoryStorage,
+	readRepoFile,
+	svelteClient
+} from './helpers/svelte-vm-registry.ts';
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -45,24 +70,9 @@ function deferred<T>() {
 	return { promise, resolve, reject };
 }
 
-function memoryStorage() {
-	const values = new Map<string, string>();
-	return {
-		get length() {
-			return values.size;
-		},
-		key: (index: number) => [...values.keys()][index] ?? null,
-		getItem: (key: string) => values.get(key) ?? null,
-		setItem: (key: string, value: string) => {
-			values.set(key, value);
-		},
-		removeItem: (key: string) => {
-			values.delete(key);
-		}
-	};
-}
+const memoryStorage = () => makeMemoryStorage();
 
-test('signed-in startup dispatches /api/state and /api/connections/chatgpt concurrently and reconciles preferences after adoptKitchen', async () => {
+test('signed-in startup dispatches /api/state and /api/connections/chatgpt concurrently and derives active ChatGPT account after adoptKitchen without mutating saved preferences', async () => {
 	const stateDeferred = deferred<{ state: AppState }>();
 	const connectionsDeferred = deferred<{
 		host: null;
@@ -70,6 +80,7 @@ test('signed-in startup dispatches /api/state and /api/connections/chatgpt concu
 	}>();
 	const events: string[] = [];
 	let preferences: Preferences = { ...defaultPreferences, provider: 'chatgpt', model: 'gpt-4.1' };
+	let connectedAccounts: Array<{ id: string; connected: boolean; planEnabled: boolean }> = [];
 
 	const hydration = runSignedInHydration({
 		returnFromChatGPT: false,
@@ -89,8 +100,8 @@ test('signed-in startup dispatches /api/state and /api/connections/chatgpt concu
 			events.push('openSettings');
 		},
 		onConnections: (result) => {
-			events.push('reconcileChatGPT');
-			reconcileChatGPTPreferences(preferences, result);
+			events.push('onConnections');
+			connectedAccounts = result.accounts;
 		},
 		onConnectionsError: () => {
 			events.push('connectionsError');
@@ -99,7 +110,7 @@ test('signed-in startup dispatches /api/state and /api/connections/chatgpt concu
 
 	assert.deepEqual(events, ['start:/api/connections/chatgpt', 'start:/api/state']);
 
-	// Even when /api/connections/chatgpt finishes before /api/state, reconciliation waits until after adoptKitchen.
+	// Even when /api/connections/chatgpt finishes before /api/state, connection handling waits until after adoptKitchen.
 	connectionsDeferred.resolve({
 		host: null,
 		accounts: [{ id: 'acct-entitled', connected: true, planEnabled: true }]
@@ -117,9 +128,12 @@ test('signed-in startup dispatches /api/state and /api/connections/chatgpt concu
 		'start:/api/connections/chatgpt',
 		'start:/api/state',
 		'adoptKitchen',
-		'reconcileChatGPT'
+		'onConnections'
 	]);
-	assert.equal(preferences.chatgptAccountId, 'acct-entitled');
+	// Saved preferences remain untouched during passive hydration while active account resolves to acct-entitled.
+	assert.equal(preferences.chatgptAccountId, 'stale-account');
+	assert.equal(resolveChatGPTAccount(preferences, connectedAccounts)?.id, 'acct-entitled');
+	assert.equal(entitledChatGPTAccountId(preferences, connectedAccounts), 'acct-entitled');
 });
 
 test('returnFromChatGPT startup delegates to openSettings and skips a duplicate refreshConnections call', async () => {
@@ -274,7 +288,7 @@ test('refreshAISettings and changeConnection fetch entitled ChatGPT models when 
 	await runA;
 	assert.deepEqual(modelsA, ['codex-mini']);
 
-	// Subcase B: refreshConnections switches chatgptAccountId from acct-old to acct-new.
+	// Subcase B: refreshConnections replaces acct-old with acct-new without mutating saved preferences.
 	const preferencesB: Preferences = {
 		...defaultPreferences,
 		provider: 'chatgpt',
@@ -287,7 +301,6 @@ test('refreshAISettings and changeConnection fetch entitled ChatGPT models when 
 	await runConcurrentModelCatalog({
 		connectionsTask: Promise.resolve().then(() => {
 			accountsB = [{ id: 'acct-new', connected: true, planEnabled: true }];
-			reconcileChatGPTPreferences(preferencesB, { accounts: accountsB });
 		}),
 		isCurrent: () => true,
 		getEntitledAccountId: () => entitledChatGPTAccountId(preferencesB, accountsB),
@@ -306,6 +319,7 @@ test('refreshAISettings and changeConnection fetch entitled ChatGPT models when 
 		}
 	});
 
+	assert.equal(preferencesB.chatgptAccountId, 'acct-old');
 	assert.deepEqual(callsB, ['acct-old', 'acct-new']);
 	assert.deepEqual(modelsB, ['model-acct-new']);
 });
@@ -358,7 +372,7 @@ test('join and leaveHousehold perform 1 /api/state read via refreshAuth and 0 GE
 	}
 });
 
-test('reconnectKitchen performs 1 /api/state read whether household identity changed or pending offline edits sync', async () => {
+test('reconnectKitchen performs 1 /api/state read when household identity changed and 0 /api/state reads when pending offline edits sync from a confirmed baseline', async () => {
 	// Scenario 1: Household identity changed during refreshAuth -> keeps adopted context and performs 1 /api/state read.
 	const storage1 = memoryStorage();
 	let currentUser1: User | null = {
@@ -431,7 +445,7 @@ test('reconnectKitchen performs 1 /api/state read whether household identity cha
 	sync1.stage(edited1);
 	assert.equal(sync1.snapshot()?.local.preferences.maxTime, 30);
 
-	// Scenario 2: Same household with pending offline journal edits -> skips pre-sync /api/state so retrySync reads /api/state once.
+	// Scenario 2: Same household with pending offline journal edits and confirmed baseline -> skips pre-sync /api/state and saves conditionally with 0 GETs.
 	const storage2 = memoryStorage();
 	const user2: User = {
 		id: 'user-2',
@@ -444,6 +458,7 @@ test('reconnectKitchen performs 1 /api/state read whether household identity cha
 	let uiState2 = structuredClone(base2);
 	let stateReads2 = 0;
 	let stateWrites2 = 0;
+	const writeIfMatches2: string[] = [];
 
 	const sync2 = createKitchenSync({
 		storage: storage2,
@@ -464,8 +479,9 @@ test('reconnectKitchen performs 1 /api/state read whether household identity cha
 					householdId: owner.householdId
 				};
 			},
-			put: async (next) => {
+			put: async (next, ifMatch) => {
 				stateWrites2 += 1;
+				writeIfMatches2.push(ifMatch);
 				serverState2 = structuredClone(next);
 				return { state: structuredClone(serverState2), etag: 'etag-2' };
 			}
@@ -498,36 +514,58 @@ test('reconnectKitchen performs 1 /api/state read whether household identity cha
 		retrySync: () => sync2.sync()
 	});
 
-	assert.equal(stateReads2, 1);
+	assert.equal(stateReads2, 0);
 	assert.equal(stateWrites2, 1);
+	assert.deepEqual(writeIfMatches2, ['etag-1']);
 	assert.equal(sync2.snapshot(), null);
 	assert.equal(serverState2.pantry[0]?.name, 'Bread flour');
 });
 
-test('reconcileChatGPTPreferences clears stale host-chatgpt model while preserving personal reasoning and runConcurrentModelCatalog awaits async onResult', async () => {
-	const preferences: Preferences = {
+test('sanitizeKitchenState strips stale host-chatgpt model while resolveChatGPTAccount derives fallback personal accounts without mutation and runConcurrentModelCatalog awaits async onResult', async () => {
+	const rawState = createNewUserState();
+	rawState.preferences = {
 		...defaultPreferences,
 		provider: 'chatgpt',
 		chatgptAccountId: 'host-chatgpt',
 		model: 'codex-shared-model',
 		reasoning: { effort: 'high' }
 	};
-	reconcileChatGPTPreferences(preferences, {
-		host: null,
-		accounts: [{ id: 'personal-1', connected: true, planEnabled: true }]
-	});
-	assert.equal(preferences.chatgptAccountId, 'personal-1');
+	const sanitized = sanitizeKitchenState(rawState);
+	const preferences = sanitized.preferences;
+	assert.equal(preferences.chatgptAccountId, undefined);
 	assert.equal(preferences.model, '');
 	assert.deepEqual(preferences.reasoning, { effort: 'high' });
+
+	const personalAccounts = [
+		{ id: 'host-chatgpt', connected: true, planEnabled: true },
+		{ id: 'personal-disconnected', connected: false, planEnabled: true },
+		{ id: 'personal-1', connected: true, planEnabled: true }
+	];
+	assert.equal(resolveChatGPTAccountId(preferences, personalAccounts), 'personal-1');
+	assert.equal(preferences.chatgptAccountId, undefined);
+
+	// Preserves saved personal selection across non-ChatGPT providers and empty account lists.
+	const anthropicPreferences: Preferences = {
+		...defaultPreferences,
+		provider: 'anthropic',
+		model: 'claude-sonnet-4',
+		chatgptAccountId: 'saved-personal'
+	};
+	assert.equal(resolveChatGPTAccount(anthropicPreferences, []), undefined);
+	assert.equal(anthropicPreferences.chatgptAccountId, 'saved-personal');
+	assert.equal(
+		resolveChatGPTAccount(anthropicPreferences, [
+			{ id: 'other-personal', connected: true, planEnabled: true }
+		])?.id,
+		'other-personal'
+	);
+	assert.equal(anthropicPreferences.chatgptAccountId, 'saved-personal');
 
 	let reportedAccountId: string | null = null;
 	let asyncCompleted = false;
 	await runConcurrentModelCatalog({
 		isCurrent: () => true,
-		getEntitledAccountId: () =>
-			entitledChatGPTAccountId(preferences, [
-				{ id: 'personal-1', connected: true, planEnabled: true }
-			]),
+		getEntitledAccountId: () => entitledChatGPTAccountId(preferences, personalAccounts),
 		fetchPublicCatalog: async () => ({ providers: [] }),
 		fetchAccountCatalog: async () => {
 			throw Object.assign(new Error('Host AI is currently unavailable.'), {
@@ -543,7 +581,94 @@ test('reconcileChatGPTPreferences clears stale host-chatgpt model while preservi
 		}
 	});
 	assert.equal(reportedAccountId, 'personal-1');
+	assert.equal(preferences.chatgptAccountId, undefined);
 	assert.equal(asyncCompleted, true);
+});
+
+test('signed-in hydration and Settings visits stage 0 pending sync entries and send 0 unprompted PUT /api/state writes', async () => {
+	const storage = memoryStorage();
+	const user: User = {
+		id: 'passive-u',
+		householdId: 'passive-h',
+		name: 'Passive Reader',
+		email: 'passive@example.test'
+	};
+	const serverState = createNewUserState();
+	serverState.preferences.provider = 'chatgpt';
+	serverState.preferences.chatgptAccountId = 'saved-account-1';
+	let uiState = createNewUserState();
+	let putCount = 0;
+	let latestPending = false;
+
+	const sync = createKitchenSync({
+		storage,
+		getUser: () => user,
+		getState: () => sanitizeKitchenState(structuredClone(uiState)),
+		setState: (next) => {
+			uiState = sanitizeKitchenState(next);
+			sync.stage(sanitizeKitchenState(structuredClone(uiState)));
+		},
+		onStatus: (status) => {
+			latestPending = status.pending;
+		},
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => ({
+				state: sanitizeKitchenState(structuredClone(serverState)),
+				etag: 'etag-1',
+				userId: owner.id,
+				householdId: owner.householdId
+			}),
+			put: async (next) => {
+				putCount += 1;
+				return { state: sanitizeKitchenState(next), etag: `etag-${putCount + 1}` };
+			}
+		})
+	});
+
+	let accounts: Array<{ id: string; connected: boolean; planEnabled: boolean }> = [];
+	sync.prepare(user);
+	await runSignedInHydration({
+		returnFromChatGPT: false,
+		fetchState: async () => ({ state: structuredClone(serverState), etag: 'etag-1' }),
+		fetchConnections: async () => ({
+			host: null,
+			accounts: [{ id: 'fallback-account-2', connected: true, planEnabled: true }]
+		}),
+		adoptState: (saved) => {
+			sync.initialize(user, saved.state, saved.etag);
+		},
+		openSettings: async () => {},
+		onConnections: (result) => {
+			accounts = result.accounts;
+			sync.stage(sanitizeKitchenState(structuredClone(uiState)));
+		},
+		onConnectionsError: () => {}
+	});
+
+	assert.equal(resolveChatGPTAccount(uiState.preferences, accounts)?.id, 'fallback-account-2');
+	assert.equal(uiState.preferences.chatgptAccountId, 'saved-account-1');
+	assert.equal(latestPending, false);
+	assert.equal(sync.snapshot(), null);
+	assert.equal(putCount, 0);
+
+	// Opening Settings with an empty account list or different provider still stages 0 sync entries.
+	await runOpenSettingsWorkflow({
+		initialUserId: user.id,
+		getCurrentUserId: () => user.id,
+		refreshAuth: async () => ({}),
+		loadConnectionsAndCatalog: async () => {
+			accounts = [];
+			sync.stage(sanitizeKitchenState(structuredClone(uiState)));
+		},
+		onAuthError: () => {},
+		onError: () => {}
+	});
+	assert.equal(resolveChatGPTAccount(uiState.preferences, accounts), undefined);
+	assert.equal(uiState.preferences.chatgptAccountId, 'saved-account-1');
+	assert.equal(latestPending, false);
+	assert.equal(sync.snapshot(), null);
+	assert.equal(putCount, 0);
 });
 
 test('runSampleCleanupWorkflow clears sample records in place, restores via Undo, and guards post-cleanup edits', () => {
@@ -816,10 +941,10 @@ test('runLocalAuthenticateWorkflow strips sample records on register, leaves liv
 		authMode: 'register',
 		getKitchen: () => liveKitchen,
 		authenticateRequest: async () => ({ user: registeredUser }),
-		onAuthenticated: (nextUser, initialKitchen) => {
+		onAuthenticated: (nextUser, initialKitchen, newAccountBaseline) => {
 			liveKitchen = initialKitchen;
 			activeUser = nextUser;
-			sync.prepare(nextUser);
+			sync.prepare(nextUser, newAccountBaseline ? { newAccountBaseline } : undefined);
 		},
 		stageGuestKitchen: (cleanedGuest) => {
 			liveKitchen = cleanedGuest;
@@ -1166,66 +1291,9 @@ test('runConcurrentModelCatalog skips fetchPublicCatalog when skipPublicCatalog 
 	assert.deepEqual(observedAccountModels, ['acct-entitled-gpt']);
 });
 
-let cachedSettingsClientScriptJs: string | null = null;
-
-async function createSettingsWorkflowHarness() {
-	const { readFileSync } = await import('node:fs');
-	const { createRequire } = await import('node:module');
-	const { runInNewContext } = await import('node:vm');
-	const svelte = await import('svelte');
-	const svelteAnimate = await import('svelte/animate');
-	const actionLabelsMod = await import('../src/lib/action-labels.ts');
-	const ariaLabelsMod = await import('../src/lib/aria-labels.ts');
-	const aiConnectionsMod = await import('../src/lib/ai-connections.ts');
-	const aiContinuationMod = await import('../src/lib/ai-continuation.ts');
-	const butlerActionsMod = await import('../src/lib/butler-actions.ts');
-	const butlerMod = await import('../src/lib/butler.ts');
-	const butlerChatMod = await import('../src/lib/butler-chat.ts');
-	const syncMod = await import('../src/lib/client-sync.ts');
-	const clientWorkflowsMod = await import('../src/lib/client-workflows.ts');
-	const coverUploadMod = await import('../src/lib/cover-upload.ts');
-	const dataMod = await import('../src/lib/data.ts');
-	const discoveryMod = await import('../src/lib/discovery.ts');
-	const domainMod = await import('../src/lib/domain.ts');
-	const formValidationMod = await import('../src/lib/form-validation.ts');
-	const guestMod = await import('../src/lib/guest-storage.ts');
-	const importSessionMod = await import('../src/lib/import-session.ts');
-	const kitchenExportMod = await import('../src/lib/kitchen-export.ts');
-	const workflowsMod = await import('../src/lib/kitchen-workflows.ts');
-	const plannerMod = await import('../src/lib/planner.ts');
-	const recipeCollectionMod = await import('../src/lib/recipe-collection.ts');
-	const coverMod = await import('../src/lib/recipe-cover.ts');
-	const recipeDetailMod = await import('../src/lib/recipe-detail.ts');
-	const recipeDraftMod = await import('../src/lib/recipe-draft.ts');
-	const scraperMod = await import('../src/lib/recipe-scraper.ts');
-	const stateSchemaMod = await import('../src/lib/state-schema.ts');
-	const voiceCaptureMod = await import('../src/lib/voice-capture.ts');
-	const voiceConfigMod = await import('../src/lib/voice-config.ts');
-	const voiceControllerMod = await import('../src/lib/voice-controller.ts');
-
-	const nodeRequire = createRequire(import.meta.url);
-	const svelteClient = nodeRequire('svelte/internal/client') as {
-		effect_root: (fn: () => void) => () => void;
-	};
-	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-
-	let optionBuilds = 0;
-	const wrappedBuildConnectionOptions: typeof aiConnectionsMod.buildConnectionOptions = (
-		providers
-	) => {
-		if (providers.length > 0) optionBuilds += 1;
-		return aiConnectionsMod.buildConnectionOptions(providers);
-	};
-
-	if (!cachedSettingsClientScriptJs) {
-		const ts = (await import('typescript')).default;
-		const { compile } = await import('svelte/compiler');
-		const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
-		const instanceStart = rawPageSource.indexOf('<script lang="ts">');
-		const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
-		const hookedPageSource =
-			rawPageSource.slice(0, instanceEnd) +
-			`
+const settingsHookedPageSource = injectScriptHook(
+	readRepoFile('src/routes/+page.svelte'),
+	`
 		(globalThis as any).__onSettingsWorkflowInit?.({
 			get user() { return user; },
 			set user(v: User | null) { user = v; },
@@ -1248,23 +1316,24 @@ async function createSettingsWorkflowHarness() {
 			clearAIConnectionState,
 			closeDialog
 		});
-		` +
-			rawPageSource.slice(instanceEnd);
-		const scriptEnd =
-			hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
-			'</script>'.length;
-		cachedSettingsClientScriptJs = ts.transpileModule(
-			compile(hookedPageSource.slice(0, scriptEnd), {
-				filename: 'src/routes/+page.svelte',
-				generate: 'client'
-			}).js.code,
-			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-		).outputText;
-	}
-	const clientScriptJs = cachedSettingsClientScriptJs;
+	`,
+	'src/routes/+page.svelte'
+);
 
-	const noopComponent = () => {};
-	const iconProxy = new Proxy({}, { get: () => noopComponent });
+async function createSettingsWorkflowHarness() {
+	let optionBuilds = 0;
+	const wrappedBuildConnectionOptions: typeof aiConnectionsMod.buildConnectionOptions = (
+		providers
+	) => {
+		if (providers.length > 0) optionBuilds += 1;
+		return aiConnectionsMod.buildConnectionOptions(providers);
+	};
+
+	const clientScriptJs = compileSvelteClientScript(
+		settingsHookedPageSource,
+		'src/routes/+page.svelte'
+	);
+
 	let publicCatalogRequests = 0;
 	let catalogParses = 0;
 	let chatgptStatusRequests = 0;
@@ -1339,82 +1408,10 @@ async function createSettingsWorkflowHarness() {
 
 	let api!: HarnessApi;
 	const storage = memoryStorage();
-	const modMap: Record<string, unknown> = {
-		svelte,
-		'svelte/animate': svelteAnimate,
-		'svelte/internal/client': svelteClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': {},
-		'svelte/internal/server': svelteServer,
-		'@lucide/svelte': iconProxy,
-		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/aria-labels.ts': ariaLabelsMod,
-		'#lib/cover-upload.ts': coverUploadMod,
-		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': {
-			activeFocusedElement: () => null,
-			focusTrap: () => ({}),
-			busyAction: () => ({}),
-			focusHandoff: () => ({})
-		},
-		'#lib/form-validation.ts': formValidationMod,
-		'#lib/components/FormField.svelte': { default: noopComponent },
-		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
-		'#lib/motion.ts': {
-			backdropMotion: () => ({}),
-			dialogMotion: () => ({}),
-			revealMotion: () => ({}),
-			fadeMotion: () => ({}),
-			motionDuration: () => 0,
-			prefersReducedMotion: () => true
-		},
-		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/planner.ts': plannerMod,
-		'#lib/data.ts': dataMod,
-		'#lib/domain.ts': domainMod,
-		'#lib/import-session.ts': importSessionMod,
-		'#lib/kitchen-workflows.ts': workflowsMod,
-		'#lib/discovery.ts': discoveryMod,
-		'#lib/recipe-collection.ts': recipeCollectionMod,
-		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/butler.ts': butlerMod,
-		'#lib/butler-actions.ts': butlerActionsMod,
-		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
-		'#lib/voice-config.ts': voiceConfigMod,
-		'#lib/voice-controller.ts': voiceControllerMod,
-		'#lib/ai-connections.ts': {
-			...aiConnectionsMod,
-			buildConnectionOptions: wrappedBuildConnectionOptions
-		},
-		'#lib/client-workflows.ts': clientWorkflowsMod,
-		'#lib/guest-storage.ts': guestMod,
-		'#lib/kitchen-export.ts': kitchenExportMod,
-		'#lib/client-sync.ts': syncMod,
-		'#lib/recipe-scraper.ts': scraperMod,
-		'#lib/state-schema.ts': stateSchemaMod,
-		'#lib/components/ModalDialog.svelte': { default: noopComponent },
-		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
-		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
-		'#lib/components/MobileDrawer.svelte': { default: noopComponent },
-		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
-		'#lib/components/ButlerChat.svelte': { default: noopComponent },
-		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
-		'#lib/components/SyncStatus.svelte': { default: noopComponent },
-		'#lib/components/ToggleButton.svelte': { default: noopComponent },
-		'#lib/components/AIConnection.svelte': { default: noopComponent },
-		'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
-		'#lib/components/RecipeImport.svelte': {
-			default: noopComponent,
-			emptyImportSession: importSessionMod.emptyImportSession
-		}
-	};
 
 	const mockFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = String(input);
-		if (url === '/api/auth') {
+		if (url.startsWith('/api/auth')) {
 			return Response.json({
 				user: api.user,
 				authMode: 'local',
@@ -1452,9 +1449,9 @@ async function createSettingsWorkflowHarness() {
 				status: 200,
 				redirected: false,
 				headers: new Headers({ 'content-type': 'application/json' }),
-				json: async () => {
+				text: async () => {
 					catalogParses += 1;
-					return JSON.parse(compactCatalogPayload);
+					return compactCatalogPayload;
 				}
 			} as Response;
 		}
@@ -1474,64 +1471,62 @@ async function createSettingsWorkflowHarness() {
 		throw new Error(`Unexpected fetch URL: ${url}`);
 	};
 
-	const exportsObj: { default?: (anchor: unknown, props: unknown) => void } = {};
-	const sandbox = {
-		module: { exports: exportsObj },
-		exports: exportsObj,
-		require: (spec: string) => {
-			if (spec in modMap) return modMap[spec];
-			if (spec.startsWith('#lib/components/') && spec.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
+	const PageClient = loadSvelteClientComponent(clientScriptJs, {
+		allowlist: createPageModulePreset({
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'#lib/motion.ts': {
+				...defaultMotionStub,
+				prefersReducedMotion: () => true
+			},
+			'#lib/ai-connections.ts': {
+				...aiConnectionsMod,
+				buildConnectionOptions: wrappedBuildConnectionOptions
 			}
-			if (spec.startsWith('#lib/') && spec.endsWith('.ts')) {
-				return nodeRequire(`../src/lib/${spec.slice('#lib/'.length)}`);
-			}
-			throw new Error(`Unmapped module in Settings harness: ${spec}`);
-		},
-		globalThis: null as unknown,
-		window: null as unknown,
-		localStorage: storage,
-		navigator: { onLine: true },
-		document: {
-			hidden: false,
-			documentElement: { dataset: {}, style: {} },
-			addEventListener: () => {},
-			removeEventListener: () => {},
-			getElementById: () => null
-		},
-		fetch: mockFetch,
-		Headers,
-		Response,
-		URL,
-		URLSearchParams,
-		AbortController,
-		AbortSignal,
-		setTimeout,
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		structuredClone,
-		__onSettingsWorkflowInit: (initialized: HarnessApi) => {
-			api = initialized;
-		}
-	};
-	sandbox.globalThis = sandbox;
-	sandbox.window = {
-		location: { href: 'https://flavorithm.example/', search: '', pathname: '/' },
-		history: { replaceState: () => {} },
-		matchMedia: () => ({
-			matches: false,
-			addEventListener: () => {},
-			removeEventListener: () => {}
 		}),
-		addEventListener: () => {},
-		removeEventListener: () => {},
-		scrollTo: () => {}
-	};
-	runInNewContext(clientScriptJs, sandbox);
+		globals: {
+			window: {
+				location: { href: 'https://flavorithm.example/', search: '', pathname: '/' },
+				history: { replaceState: () => {} },
+				matchMedia: () => ({
+					matches: false,
+					addEventListener: () => {},
+					removeEventListener: () => {}
+				}),
+				addEventListener: () => {},
+				removeEventListener: () => {},
+				scrollTo: () => {}
+			},
+			localStorage: storage,
+			navigator: { onLine: true },
+			document: {
+				hidden: false,
+				documentElement: { dataset: {}, style: {} },
+				addEventListener: () => {},
+				removeEventListener: () => {},
+				getElementById: () => null
+			},
+			fetch: mockFetch,
+			Headers,
+			Response,
+			URL,
+			URLSearchParams,
+			AbortController,
+			AbortSignal,
+			setTimeout,
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			structuredClone,
+			__onSettingsWorkflowInit: (initialized: HarnessApi) => {
+				api = initialized;
+			}
+		},
+		label: 'src/routes/+page.svelte'
+	});
 
 	const cleanup = svelteClient.effect_root(() => {
-		exportsObj.default?.(null, {
+		PageClient(null, {
 			data: { authMode: 'local', loginUrl: null, logoutUrl: null }
 		});
 	});
@@ -1649,7 +1644,7 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 		assert.equal(harness.chatgptStatusRequests, 3, 'onaccount must skip /api/connections/chatgpt');
 		assert.deepEqual(harness.accountCatalogRequests, ['acct-1', 'acct-1', 'acct-2']);
 		assert.deepEqual(
-			api.accountModels.map((m) => m.id),
+			[...api.accountModels].map((m) => m.id),
 			['codex-acct-2']
 		);
 
@@ -1716,7 +1711,7 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 		assert.equal(harness.accountCatalogRequests.length, priorAccountCalls + 1);
 		assert.equal(harness.accountCatalogRequests.at(-1), 'acct-1');
 		assert.deepEqual(
-			api.accountModels.map((m) => m.id),
+			[...api.accountModels].map((m) => m.id),
 			['codex-acct-1']
 		);
 	} finally {
@@ -1861,5 +1856,119 @@ test('isConnectivityLogoutError distinguishes unreachable offline logout failure
 	assert.equal(
 		isConnectivityLogoutError(Object.assign(new Error('Forbidden'), { status: 403 })),
 		false
+	);
+});
+
+test('runReconnectWorkflow with hasPending checks pending edits under 1 ms and runs one server merge on reconnect', async () => {
+	const storage = memoryStorage();
+	const user: User = {
+		id: 'reconnect-fast',
+		householdId: 'home-fast',
+		name: 'Fast Cook',
+		email: 'fast@example.test'
+	};
+	const base = createNewUserState();
+	base.pantry = Array.from({ length: 150 }, (_, i) => ({
+		id: `pantry-${i}`,
+		name: `Item ${i}`,
+		quantity: 3,
+		unit: 'cup',
+		category: 'Pantry'
+	}));
+
+	let serverState = structuredClone(base);
+	let serverEtag = 'etag-2';
+	serverState.shopping.push({
+		id: 'server-garlic',
+		name: 'garlic',
+		quantity: 2,
+		unit: 'bulb',
+		checked: false
+	});
+	let uiState = structuredClone(base);
+	let stateGets = 0;
+	let statePuts = 0;
+	let remotePantryReads = 0;
+
+	const sync = createKitchenSync({
+		storage,
+		getUser: () => user,
+		getState: () => uiState,
+		setState: (next) => {
+			uiState = structuredClone(next);
+		},
+		onStatus: () => {},
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => {
+				stateGets += 1;
+				const cloned = structuredClone(serverState);
+				const rawPantry = cloned.pantry;
+				Object.defineProperty(cloned, 'pantry', {
+					configurable: true,
+					enumerable: true,
+					get() {
+						remotePantryReads += 1;
+						return rawPantry;
+					}
+				});
+				return {
+					state: cloned,
+					etag: serverEtag,
+					userId: owner.id,
+					householdId: owner.householdId
+				};
+			},
+			put: async (next, ifMatch) => {
+				statePuts += 1;
+				if (ifMatch !== serverEtag) {
+					throw Object.assign(new Error('Precondition failed'), { status: 412 });
+				}
+				serverState = structuredClone(next);
+				serverEtag = 'etag-3';
+				return { state: structuredClone(serverState), etag: serverEtag };
+			}
+		})
+	});
+
+	sync.initialize(user, base, 'etag-1');
+	const offlineEdit = structuredClone(base);
+	offlineEdit.pantry[0].quantity = 10;
+	sync.stage(offlineEdit);
+
+	let pendingCheckElapsedMs = 0;
+	await runReconnectWorkflow({
+		hadPreviousUser: true,
+		refreshAuth: async () => ({ stateLoaded: false }),
+		getCurrentUser: () => user,
+		onSignedOut: () => sync.clearContext(),
+		restoreContext: (u) => sync.restore(u),
+		hasPendingEdits: () => {
+			const t0 = performance.now();
+			const has = Boolean(sync.hasPending());
+			pendingCheckElapsedMs = performance.now() - t0;
+			return has;
+		},
+		fetchState: async () => {
+			stateGets += 1;
+			return { state: serverState };
+		},
+		adoptState: (latest) => sync.initialize(user, latest.state!, 'etag-2'),
+		retrySync: () => sync.sync()
+	});
+
+	assert.ok(
+		pendingCheckElapsedMs < 1,
+		`Expected hasPending() under 1 ms, got ${pendingCheckElapsedMs.toFixed(3)} ms`
+	);
+	assert.equal(stateGets, 1);
+	assert.equal(statePuts, 2, 'the stale optimistic PUT is retried after one remote read');
+	// Verify remote.state was reconciled in a single server merge (1 equal check + 1 pantry merge read = 2 property reads, plus prepareMergedStateForPut schema check = 3; never re-merged).
+	assert.ok(remotePantryReads >= 1 && remotePantryReads <= 4);
+	assert.equal(sync.hasPending(), false);
+	assert.equal(serverState.pantry[0].quantity, 10);
+	assert.deepEqual(
+		serverState.shopping.map((item) => item.id),
+		['server-garlic']
 	);
 });

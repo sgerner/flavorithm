@@ -948,25 +948,18 @@ button.recipe-badge:hover {
 	background: var(--surface);
 }
 .recipe-card .recipe-tags {
-	position: absolute;
-	left: 12px;
-	top: 12px;
-	right: 56px;
-	z-index: 1;
-	pointer-events: none;
+	margin-top: 10px;
 }
 .recipe-card .recipe-badge {
 	background: var(--paper);
 	border-color: var(--control-border);
 	color: var(--ink);
 	padding: 6px 9px;
-	pointer-events: none;
 }
 .recipe-card button.recipe-badge {
 	min-width: 44px;
 	min-height: 44px;
 	padding: 6px 10px;
-	pointer-events: auto;
 }
 .recipe-card button.recipe-badge:hover {
 	background: var(--wash);
@@ -4161,9 +4154,7 @@ textarea[aria-invalid='true'] {
 	}
 
 	.recipe-card .recipe-tags {
-		position: static;
 		margin-top: 6px;
-		pointer-events: auto;
 	}
 
 	.recipe-badge,
@@ -4186,7 +4177,6 @@ textarea[aria-invalid='true'] {
 		min-height: 44px;
 		padding: 6px 9px;
 		border-color: var(--control-border);
-		pointer-events: auto;
 	}
 
 	button.recipe-badge.active,
