@@ -1263,6 +1263,7 @@
 		canManageHousehold = false;
 		inviteCode = '';
 		currentInviteId = '';
+		confirmingInviteId = '';
 		joinCode = '';
 		resetPantryFilters();
 	}
@@ -1576,6 +1577,7 @@
 	let memberToRemove = $state<HouseholdMember | null>(null);
 	let inviteCode = $state('');
 	let currentInviteId = $state('');
+	let confirmingInviteId = $state('');
 	let joinCode = $state('');
 	let weekOffset = $state(0);
 	let calendarGrid = $state<HTMLDivElement | undefined>();
@@ -4004,6 +4006,7 @@
 		editingRecipeMode = 'edit';
 		resetAccountForms(null);
 		clearActiveInvite();
+		confirmingInviteId = '';
 		joinCode = '';
 		members = [];
 		householdInvites = [];
@@ -7246,6 +7249,13 @@
 		) {
 			clearActiveInvite();
 		}
+		if (
+			confirmingInviteId &&
+			(!canManageHousehold ||
+				!householdInvites.some((invite) => invite.inviteId === confirmingInviteId))
+		) {
+			confirmingInviteId = '';
+		}
 	}
 	async function refreshHousehold() {
 		const data = await request('/api/household');
@@ -7282,12 +7292,25 @@
 			notify('Invite ready. Share it with someone you cook with.');
 		});
 	}
+	function askRevokeInvite(inviteId: string) {
+		if (!canManageHousehold || householdBusy) return;
+		if (!householdInvites.some((invite) => invite.inviteId === inviteId)) return;
+		confirmingInviteId = inviteId;
+		error = '';
+	}
+	function cancelRevokeInvite() {
+		if (householdBusy) return;
+		confirmingInviteId = '';
+	}
 	async function revokeInvite(inviteId: string) {
 		if (!canManageHousehold || householdBusy) return;
 		await runHouseholdMutation(async () => {
 			await request('/api/household', { action: 'revokeInvite', inviteId });
 			if (currentInviteId === inviteId) {
 				clearActiveInvite();
+			}
+			if (confirmingInviteId === inviteId) {
+				confirmingInviteId = '';
 			}
 			await refreshHousehold();
 			notify('Invitation revoked.');
@@ -7296,6 +7319,7 @@
 	function askRemoveMember(member: HouseholdMember) {
 		if (householdBusy || !canManageHousehold || member.role === 'owner' || member.id === user?.id)
 			return;
+		confirmingInviteId = '';
 		memberToRemove = member;
 		openModal('removeMember');
 		error = '';
@@ -7386,6 +7410,7 @@
 					markKitchenClean();
 					joinCode = '';
 					clearActiveInvite();
+					confirmingInviteId = '';
 					options?.afterMutated?.();
 				},
 				refreshAuth,
@@ -7693,6 +7718,7 @@
 		memberToRemove = next.memberToRemove;
 		inviteCode = next.inviteCode;
 		currentInviteId = next.currentInviteId;
+		confirmingInviteId = '';
 		formSubmitted = false;
 		settingsSubmitted = false;
 		authErrorStatus = null;
@@ -8241,6 +8267,7 @@
 			editingRecipeMode = 'edit';
 			inviteCode = '';
 			currentInviteId = '';
+			confirmingInviteId = '';
 			joinCode = '';
 			members = [];
 			householdInvites = [];
@@ -10833,6 +10860,7 @@
 				{householdBusy}
 				{busy}
 				{inviteCode}
+				bind:confirmingInviteId
 				{memberToRemove}
 				{joinCodeError}
 				{error}
@@ -10856,6 +10884,7 @@
 				onCancelUnsyncedExit={cancelUnsyncedExit}
 				onOpenLeave={() => {
 					if (householdBusy) return;
+					confirmingInviteId = '';
 					pendingUnsyncedExit = null;
 					joinDiscardConfirmed = false;
 					modal = 'leave';
@@ -10863,6 +10892,7 @@
 				}}
 				onCancelSubdialog={() => {
 					if (modal === 'confirmJoin' ? householdBusy : busy || householdBusy) return;
+					confirmingInviteId = '';
 					pendingUnsyncedExit = null;
 					if (modal === 'confirmJoin') joinDiscardConfirmed = false;
 					error = '';
