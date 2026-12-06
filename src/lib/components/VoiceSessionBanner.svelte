@@ -16,6 +16,8 @@
 		oncancel,
 		onretry,
 		onsettings,
+		onsignin,
+		showSignin = false,
 		ondiscard,
 		registerElements
 	}: {
@@ -29,6 +31,8 @@
 		oncancel: () => void;
 		onretry: () => void;
 		onsettings: () => void;
+		onsignin?: () => void;
+		showSignin?: boolean;
 		ondiscard: () => void;
 		registerElements?: (elements: VoiceBannerElements) => void;
 	} = $props();
@@ -88,14 +92,17 @@
 			>
 		</div>
 	</div>
-{:else if retained}
+{:else if retained || error}
 	<div class="voice-session voice-recovery" bind:this={sessionEl} in:revealMotion>
-		<p class="voice-error-copy" role="alert">
-			{error || 'Voice transcription failed. Your recording is ready to retry.'}
-		</p>
-		<p class="voice-recovery-note">
+		{#if error}<p class="voice-error-copy" role="alert">{error}</p>{:else}<p
+			class="voice-error-copy"
+			role="alert">Voice transcription failed. Your recording is ready to retry.</p
+		>{/if}
+		{#if retained}<p class="voice-recovery-note">
 			Your recording is kept in this tab so you can retry without speaking again.
-		</p>
+		</p>{:else}<p class="voice-recovery-note">
+			Try recording again or check Voice input in Settings.
+		</p>{/if}
 		<div class="dialog-actions voice-recovery-actions">
 			<button
 				bind:this={retryButton}
@@ -108,11 +115,14 @@
 				}}
 				onclick={() => {
 					if (!busy && !retryDisabled) onretry();
-				}}><RefreshCw size={16} /> Retry transcription</button
+				}}><RefreshCw size={16} />{retained ? 'Retry transcription' : 'Try again'}</button
 			>
 			<button class="secondary" type="button" onclick={onsettings}
 				><Settings size={16} /> Open Settings</button
 			>
+			{#if showSignin && onsignin}<button class="secondary" type="button" onclick={onsignin}
+					>Sign in</button
+				>{/if}
 			<button
 				class="text-button"
 				type="button"

@@ -295,7 +295,17 @@
 		statusStore,
 		trackToastClearance
 	} from '#lib/status.ts';
-	import { isVoiceDialog, resolveClosedDialog, type ResumeDialog } from '#lib/voice-capture.ts';
+	import {
+		captureVoiceContinuation,
+		isVoiceDialog,
+		planRetainedVoiceTrigger,
+		resolveClosedDialog,
+		resolveClosedVoiceContinuation,
+		resolveVoicePostAuth,
+		type ResumeDialog,
+		type VoiceContinuation,
+		type VoiceTarget
+	} from '#lib/voice-capture.ts';
 	import { createInitialVoiceSnapshot, createVoiceController } from '#lib/voice-controller.ts';
 	import {
 		CHATGPT_OAUTH_POLL_INTERVAL_MS,
@@ -1062,6 +1072,7 @@
 	let apiKey = $state('');
 	let voice = $state(createInitialVoiceSnapshot());
 	let voiceBusy = $derived(voice.busy);
+	let voiceBlocking = $derived(voice.blocking);
 	let shoppingMicButton = $state<HTMLButtonElement>();
 	let pantryVoiceButton = $state<HTMLButtonElement>();
 	type AccountCapabilities = { emailDelivery: boolean; recipeSearch: boolean };
@@ -1194,6 +1205,7 @@
 	let prompt = $state('');
 	let importSession = $state<ImportSession>(emptyImportSession());
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
+	let pendingVoiceContinuation = $state<VoiceContinuation | null>(null);
 	let hostFallbackForcedPersonal = false;
 	let stagedScanFile = $state<File | null>(null);
 	let scanPickerOwner: string | undefined;
@@ -1433,6 +1445,44 @@
 	let showStarter = $state(true);
 	let imageInput: HTMLInputElement;
 	let deferredInstall = $state<any>(null);
+	function recordVoiceContinuation(reopenSettings: boolean, fallbackTarget: VoiceTarget | '') {
+		pendingAIContinuation = null;
+		pendingVoiceContinuation = captureVoiceContinuation({
+			modal,
+			page,
+			voiceTarget: voice.target || fallbackTarget,
+			existing: pendingVoiceContinuation,
+			reopenSettings
+		});
+		resumeDialog = isVoiceDialog(pendingVoiceContinuation.surface)
+			? pendingVoiceContinuation.surface
+			: '';
+	}
+	function needsVoiceSettingsAfterAuth(): boolean {
+		return (voice.provider === 'groq' || voice.provider === 'deepgram') && !voice.apiKey.trim();
+	}
+	function restoreVoiceSurface(surface: VoiceTarget | '') {
+		if (surface === 'pantry') {
+			mobileNav = false;
+			error = '';
+			openModal('pantry');
+		} else if (surface === 'import') {
+			openImport();
+		} else if (surface === 'shopping') {
+			mobileNav = false;
+			error = '';
+			openModal('');
+			if (page !== 'shopping') navigate('shopping');
+		} else {
+			openModal('');
+		}
+	}
+	function openVoiceSignIn() {
+		const reopenSettings = modal === 'settings' || !voice.retained || needsVoiceSettingsAfterAuth();
+		recordVoiceContinuation(reopenSettings, voice.target);
+		if (!voice.retained && voice.error) voiceController.clearSession(false);
+		openAuthentication();
+	}
 	const voiceController = createVoiceController({
 		getUser: () => user,
 		getModal: () => modal,
@@ -1457,6 +1507,10 @@
 		},
 		openAuthentication: () => openAuthentication(),
 		openVoiceSettingsModal: () => openSettings('voice'),
+		recordVoiceContinuation,
+		clearVoiceContinuation: () => {
+			pendingVoiceContinuation = null;
+		},
 		openImportModal: () => openImport(),
 		getImportSession: () => importSession,
 		getPantryInput: () => pantryInput,
@@ -3143,7 +3197,8 @@
 	}
 	async function addIngredients(event?: SubmitEvent) {
 		event?.preventDefault();
-		if (scanBusy || voiceBusy || busy) return;
+		if (scanBusy || voiceBlocking || busy || (voiceBusy && !pantryInput.trim())) return;
+		if (voiceBusy) voiceController.stopForInteraction();
 		const boundedInput = pantryInput.slice(0, 20_000);
 		const { items: parsed, rejectedCount: rejectedInput } = parseIngredientBatch(boundedInput);
 		if (!parsed.length) {
@@ -3319,10 +3374,19 @@
 				void loadModelCatalog();
 			}
 			const nextStep = resolvePostSetupAction(pendingAIContinuation, isAIReady());
+			const voiceNextStep = resolveVoicePostAuth(pendingVoiceContinuation);
 			if (nextStep === 'settings') {
 				await openSettings(true);
 			} else if (nextStep === 'resume') {
 				resumeAfterAuth = true;
+			} else if (voiceNextStep.action === 'settings') {
+				pendingVoiceContinuation = voiceNextStep.continuation;
+				resumeDialog = '';
+				await openSettings('voice');
+			} else if (voiceNextStep.action === 'surface') {
+				pendingVoiceContinuation = voiceNextStep.continuation;
+				resumeDialog = '';
+				restoreVoiceSurface(voiceNextStep.surface);
 			} else if (resumeDialog) {
 				const target = resumeDialog;
 				resumeDialog = '';
@@ -3377,6 +3441,7 @@
 		importSession = emptyImportSession();
 		shoppingText = '';
 		resumeDialog = '';
+		pendingVoiceContinuation = null;
 		clearOnlineSearchState();
 		clearPendingAIState();
 		resetPantryFilters();
@@ -4140,7 +4205,16 @@
 		const next = resolvePostSetupAction(pendingAIContinuation, isAIReady());
 		if (next === 'settings') void openSettings(true);
 		else if (next === 'resume') void restoreAIContinuation();
-		else openModal('');
+		else {
+			const voiceClosed = resolveClosedVoiceContinuation(modal, pendingVoiceContinuation);
+			pendingVoiceContinuation = voiceClosed.continuation;
+			if (voiceClosed.handled) {
+				openModal(voiceClosed.modal);
+				if (voiceClosed.navigateShopping && page !== 'shopping') navigate('shopping');
+			} else {
+				openModal('');
+			}
+		}
 	}
 	async function redirectAfterHostAIFallback(
 		err: unknown,
@@ -4722,7 +4796,8 @@
 		}
 	}
 	function openPantryPhotoScan() {
-		if (scanBusy || busy || voiceBusy || !imageInput) return;
+		if (scanBusy || busy || voiceBlocking || !imageInput) return;
+		voiceController.stopForInteraction();
 		scanPickerOwner = statusOwner;
 		imageInput.click();
 	}
@@ -4734,7 +4809,8 @@
 		const startedOwner = scanPickerOwner;
 		scanPickerOwner = undefined;
 		if (startedOwner !== undefined && startedOwner !== statusOwner) return;
-		if (!file || scanBusy || busy || voiceBusy) return;
+		if (!file || scanBusy || busy || voiceBlocking) return;
+		voiceController.stopForInteraction();
 		if (!isSupportedScanPhotoType(file.type)) {
 			notify('Choose a JPG, PNG, or WebP photo.');
 			return;
@@ -4747,7 +4823,8 @@
 		openModal('pantry');
 	}
 	async function scanPantryPhoto(file: File, fromContinuation = false) {
-		if (scanBusy || busy || voiceBusy) return;
+		if (scanBusy || busy || voiceBlocking) return;
+		voiceController.stopForInteraction();
 		const startedInPantryModal = modal === 'pantry';
 		const owner = statusOwner;
 		stagedScanFile = file;
@@ -4765,7 +4842,7 @@
 		if (owner !== statusOwner) return;
 		if (!usingHostAI) {
 			await ensureModelCatalog();
-			if (scanBusy || busy || voiceBusy || owner !== statusOwner) return;
+			if (scanBusy || busy || voiceBlocking || owner !== statusOwner) return;
 			if (!usingHostAI && connectionModel.selectedModel?.vision === false) {
 				resumeDialog = '';
 				pendingAIContinuation = continuation;
@@ -5354,6 +5431,7 @@
 	function addShoppingQuickItem() {
 		const raw = shoppingText.trim();
 		if (!raw) return;
+		voiceController.stopForInteraction();
 		const parsed = voiceController.parseShoppingQuickAdd(raw);
 		if (parsed.error) {
 			notify(parsed.error);
@@ -6289,9 +6367,17 @@
 		} else if (exit.action === 'dismiss') {
 			dismissAIContinuation();
 		} else {
-			const resolved = resolveClosedDialog('settings', resumeDialog);
-			resumeDialog = resolved.resumeDialog;
-			openModal(resolved.modal);
+			const voiceClosed = resolveClosedVoiceContinuation('settings', pendingVoiceContinuation);
+			pendingVoiceContinuation = voiceClosed.continuation;
+			if (voiceClosed.handled) {
+				resumeDialog = '';
+				openModal(voiceClosed.modal);
+				if (voiceClosed.navigateShopping && page !== 'shopping') navigate('shopping');
+			} else {
+				const resolved = resolveClosedDialog('settings', resumeDialog);
+				resumeDialog = resolved.resumeDialog;
+				openModal(resolved.modal);
+			}
 		}
 	}
 	function applyClosedModalState(next: ReturnType<typeof closeModalDialog<HouseholdMember>>) {
@@ -6377,9 +6463,18 @@
 					importFromSearch = false;
 					autoStartImport = false;
 				}
-				resumeDialog = next.resumeDialog;
-				if (next.onboardingStatus) kitchen.preferences.onboardingStatus = next.onboardingStatus;
-				openModal(next.modal);
+				const voiceClosed = resolveClosedVoiceContinuation(closingModal, pendingVoiceContinuation);
+				pendingVoiceContinuation = voiceClosed.continuation;
+				if (voiceClosed.handled) {
+					resumeDialog = '';
+					if (next.onboardingStatus) kitchen.preferences.onboardingStatus = next.onboardingStatus;
+					openModal(voiceClosed.modal);
+					if (voiceClosed.navigateShopping && page !== 'shopping') navigate('shopping');
+				} else {
+					resumeDialog = next.resumeDialog;
+					if (next.onboardingStatus) kitchen.preferences.onboardingStatus = next.onboardingStatus;
+					openModal(next.modal);
+				}
 			}
 		}
 	}
@@ -7271,7 +7366,7 @@
 	aria-label={scanIngredientsLabel(scanBusy)}
 	bind:this={imageInput}
 	onchange={scan}
-	disabled={scanBusy || busy || voiceBusy}
+	disabled={scanBusy || busy || voiceBlocking}
 />
 <a
 	class="skip-link"
@@ -7483,7 +7578,7 @@
 							type="button"
 							aria-label={scanIngredientsLabel(scanBusy)}
 							aria-busy={scanBusy}
-							use:busyAction={scanBusy || busy || voiceBusy}
+							use:busyAction={scanBusy || busy || voiceBlocking}
 							onclick={openPantryPhotoScan}><Camera size={19} aria-hidden="true" /></button
 						>
 						<button
@@ -7511,7 +7606,7 @@
 									type="button"
 									aria-label={scanIngredientsLabel(scanBusy)}
 									aria-busy={scanBusy}
-									use:busyAction={scanBusy || busy || voiceBusy}
+								use:busyAction={scanBusy || busy || voiceBlocking}
 									onclick={openPantryPhotoScan}><Camera size={20} aria-hidden="true" /></button
 								><button
 									class="banner-icon"
@@ -8158,7 +8253,7 @@
 							class="secondary"
 							type="button"
 							aria-busy={scanBusy}
-							use:busyAction={scanBusy || busy || voiceBusy}
+							use:busyAction={scanBusy || busy || voiceBlocking}
 							onclick={openPantryPhotoScan}
 							><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
 						><button
@@ -8734,7 +8829,7 @@
 								</div>
 							</div>
 						{/if}
-						{#if voice.target === 'shopping' && !modal && (voice.busy || voice.retained)}<VoiceSessionBanner
+						{#if voice.target === 'shopping' && !modal && (voice.busy || voice.retained || Boolean(voice.error))}<VoiceSessionBanner
 								busy={voice.busy}
 								starting={voice.starting}
 								state={voice.state}
@@ -8745,6 +8840,8 @@
 								oncancel={() => voiceController.clearSession()}
 								onretry={() => void voiceController.retry()}
 								onsettings={voiceController.openSettings}
+								onsignin={openVoiceSignIn}
+								showSignin={!user && !managedAuth}
 								ondiscard={voiceController.discardRecording}
 								registerElements={voiceController.registerBannerElements}
 							/>{/if}
@@ -8771,7 +8868,12 @@
 								aria-disabled={scanBusy || voiceBusy || undefined}
 								use:busyAction={scanBusy || voiceBusy}
 								onclick={dictateShopping}><Mic size={18} /></button
-							><button type="submit" class="text-button">Add</button>
+							><button
+								type="submit"
+								class="text-button"
+								disabled={voiceBusy && !shoppingText.trim()}
+								use:busyAction={voiceBlocking}>Add</button
+							>
 						</form>
 						{#each visibleShoppingRows as row (row.item.id)}{@const item = row.item}
 							<div
@@ -9035,7 +9137,7 @@
 		onclose={closeDialog}
 	>
 		{#snippet header()}
-			{#if modal === voice.target && (voice.target !== 'import' || !isReviewingImportDraft(importSession)) && (voice.busy || voice.retained)}<VoiceSessionBanner
+			{#if modal === voice.target && (voice.target !== 'import' || !isReviewingImportDraft(importSession)) && (voice.busy || voice.retained || Boolean(voice.error))}<VoiceSessionBanner
 					busy={voice.busy}
 					starting={voice.starting}
 					state={voice.state}
@@ -9046,6 +9148,8 @@
 					oncancel={() => voiceController.clearSession()}
 					onretry={() => void voiceController.retry()}
 					onsettings={voiceController.openSettings}
+					onsignin={openVoiceSignIn}
+					showSignin={!user && !managedAuth}
 					ondiscard={voiceController.discardRecording}
 					registerElements={voiceController.registerBannerElements}
 				/>{/if}
@@ -9058,6 +9162,11 @@
 				capture={captureImport}
 				save={saveImportedRecipe}
 				dictate={dictateRecipe}
+				{voiceBusy}
+				voiceBlocking={voiceBlocking}
+				voiceRetained={voice.retained}
+				stopVoice={voiceController.stopForInteraction}
+				onedit={voiceController.stopFinalizingDictation}
 				clearVoice={() => voiceController.clearImportAudio(true)}
 				openSettings={openImportAISettings}
 				notify={(message, undo) => {
@@ -9204,6 +9313,7 @@
 							maxlength="20000"
 							placeholder={'Tomatoes, spinach, 200 g pasta, 2 eggs…'}
 							rows="5"
+							oninput={voiceController.stopFinalizingDictation}
 							{...field}></textarea>
 					{/snippet}
 				</FormField>
@@ -9222,26 +9332,30 @@
 								class="secondary"
 								type="button"
 								aria-busy={scanBusy}
-								use:busyAction={scanBusy || busy || voiceBusy}
+							use:busyAction={scanBusy || busy || voiceBlocking}
 								use:focusHandoff={{
 									target: '#pantry-ingredients',
 									fallback: '.dialog-actions button'
 								}}
 								onclick={() => {
-									if (!scanBusy && !busy && !voiceBusy && stagedScanFile) {
+									if (!scanBusy && !busy && !voiceBlocking && stagedScanFile) {
+										voiceController.stopForInteraction();
 										void scanPantryPhoto(stagedScanFile);
 									}
 								}}>{scanIngredientsLabel(scanBusy)}</button
 							><button
 								class="text-button"
 								type="button"
-								use:busyAction={scanBusy || busy || voiceBusy}
+							use:busyAction={scanBusy || busy || voiceBlocking}
 								use:focusHandoff={{
 									target: '#pantry-ingredients',
 									fallback: '.dialog-actions button'
 								}}
 								onclick={() => {
-									if (!scanBusy && !busy && !voiceBusy) stagedScanFile = null;
+									if (!scanBusy && !busy && !voiceBlocking) {
+										voiceController.stopForInteraction();
+										stagedScanFile = null;
+									}
 								}}>Remove</button
 							>
 						</div>
@@ -9258,10 +9372,14 @@
 						type="button"
 						class="secondary"
 						aria-busy={scanBusy}
-						use:busyAction={scanBusy || busy || voiceBusy}
+						use:busyAction={scanBusy || busy || voiceBlocking}
 						onclick={openPantryPhotoScan}
 						><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
-					><button type="submit" class="primary" use:busyAction={scanBusy || voiceBusy || busy}
+					><button
+						type="submit"
+						class="primary"
+						disabled={voiceBusy && !pantryInput.trim()}
+						use:busyAction={scanBusy || voiceBlocking || busy}
 						>{ACTION_LABELS.addIngredients} <ArrowRight size={17} aria-hidden="true" /></button
 					>
 				</div>
@@ -9629,6 +9747,8 @@
 					localAvailable={voice.localAvailable}
 					checking={voice.localChecking}
 					userId={user?.id}
+					{managedAuth}
+					onsignin={openVoiceSignIn}
 				/>
 			</div>
 			<div class="settings-section intelligence-settings">

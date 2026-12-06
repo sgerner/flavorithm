@@ -4,12 +4,18 @@ import {
 	parseIngredientLine,
 	roundShoppingQuantity
 } from './domain.ts';
-import type { ShoppingItem } from './types.ts';
+import type { ShoppingItem, User } from './types.ts';
 import { MAX_VOICE_SECONDS, type VoiceOptions, type VoiceProvider } from './voice-config.ts';
 export type VoiceState = 'idle' | 'recording' | 'transcribing';
 export type VoiceDialog = 'pantry' | 'import';
 export type VoiceTarget = VoiceDialog | 'shopping';
 export type ResumeDialog = '' | VoiceDialog;
+
+export function formatVoiceSessionIdentity(
+	user: Pick<User, 'id' | 'householdId'> | null | undefined
+): string {
+	return user?.id ? `${user.id}:${user.householdId ?? ''}` : 'guest';
+}
 
 export function isVoiceDialog(value: string): value is VoiceDialog {
 	return value === 'pantry' || value === 'import';
@@ -362,7 +368,10 @@ export function resolveClosedDialog(
 ): { modal: string; resumeDialog: ResumeDialog } {
 	if (
 		resumeDialog &&
-		(currentModal === 'settings' || currentModal === 'auth' || currentModal === 'recover')
+		(currentModal === 'settings' ||
+			currentModal === 'auth' ||
+			currentModal === 'recover' ||
+			currentModal === 'onboarding')
 	) {
 		return { modal: resumeDialog, resumeDialog: '' };
 	}
@@ -370,6 +379,125 @@ export function resolveClosedDialog(
 		modal: '',
 		resumeDialog: isVoiceDialog(currentModal) ? '' : resumeDialog
 	};
+}
+
+export type VoiceContinuation = {
+	surface: VoiceTarget | '';
+	reopenSettings: boolean;
+};
+
+export function captureVoiceContinuation(input: {
+	modal: string;
+	page: string;
+	voiceTarget: VoiceTarget | '';
+	existing?: VoiceContinuation | null;
+	reopenSettings?: boolean;
+}): VoiceContinuation {
+	const surface: VoiceTarget | '' = isVoiceDialog(input.modal)
+		? input.modal
+		: input.voiceTarget
+			? input.voiceTarget
+			: input.existing?.surface
+				? input.existing.surface
+				: input.page === 'shopping'
+					? 'shopping'
+					: '';
+	return {
+		surface,
+		reopenSettings: Boolean(input.reopenSettings)
+	};
+}
+
+export function resolveVoicePostAuth(
+	continuation: VoiceContinuation | null
+):
+	| { action: 'none' }
+	| { action: 'settings'; continuation: VoiceContinuation }
+	| { action: 'surface'; surface: VoiceTarget | ''; continuation: null } {
+	if (!continuation) return { action: 'none' };
+	if (continuation.reopenSettings) {
+		return {
+			action: 'settings',
+			continuation: { surface: continuation.surface, reopenSettings: false }
+		};
+	}
+	return {
+		action: 'surface',
+		surface: continuation.surface,
+		continuation: null
+	};
+}
+
+export function resolveClosedVoiceContinuation(
+	currentModal: string,
+	continuation: VoiceContinuation | null
+): {
+	handled: boolean;
+	modal: string;
+	navigateShopping: boolean;
+	continuation: VoiceContinuation | null;
+} {
+	if (
+		continuation &&
+		(currentModal === 'settings' ||
+			currentModal === 'auth' ||
+			currentModal === 'recover' ||
+			currentModal === 'onboarding')
+	) {
+		if (isVoiceDialog(continuation.surface)) {
+			return {
+				handled: true,
+				modal: continuation.surface,
+				navigateShopping: false,
+				continuation: null
+			};
+		}
+		if (continuation.surface === 'shopping') {
+			return {
+				handled: true,
+				modal: '',
+				navigateShopping: true,
+				continuation: null
+			};
+		}
+		return {
+			handled: true,
+			modal: '',
+			navigateShopping: false,
+			continuation: null
+		};
+	}
+	return {
+		handled: false,
+		modal: '',
+		navigateShopping: false,
+		continuation: isVoiceDialog(currentModal) ? null : continuation
+	};
+}
+
+export function planRetainedVoiceTrigger(input: {
+	hasRetainedAudio: boolean;
+	retainedTarget: VoiceTarget | '';
+	target?: VoiceTarget;
+	confirmedReplace?: boolean;
+	modal: string;
+	page: string;
+	overlay: boolean;
+	reviewingDraft: boolean;
+}): 'proceed' | 'reopen' | 'confirm-replace' {
+	if (!input.hasRetainedAudio || !input.retainedTarget || input.confirmedReplace) {
+		return 'proceed';
+	}
+	if (input.target && input.target !== input.retainedTarget) {
+		return 'proceed';
+	}
+	const active = isVoiceTargetActive(input.retainedTarget, {
+		modal: input.modal,
+		page: input.page,
+		overlay: input.overlay,
+		reviewingDraft: input.reviewingDraft
+	});
+	return active ? 'confirm-replace' : 'reopen';
 }
 
 export function appendDictatedText(target: VoiceTarget, current: string, incoming: string): string {
@@ -455,6 +583,10 @@ export class VoiceCapture {
 		return Boolean(this.retainedAudio);
 	}
 
+	get isStopping(): boolean {
+		return this.stopping;
+	}
+
 	private setState(value: VoiceState) {
 		this.currentState = value;
 		this.callbacks.state(value);
@@ -472,6 +604,14 @@ export class VoiceCapture {
 		this.setRetained(false);
 	}
 
+	private detachRecognition(recognition = this.recognition) {
+		if (!recognition) return;
+		recognition.onresult = undefined;
+		recognition.onerror = undefined;
+		recognition.onend = undefined;
+		if (this.recognition === recognition) this.recognition = undefined;
+	}
+
 	private release() {
 		clearTimeout(this.timer);
 		this.timer = undefined;
@@ -487,10 +627,29 @@ export class VoiceCapture {
 		this.cancelled = true;
 		this.stopping = true;
 		this.abort.abort();
-		this.recognition?.abort();
+		const recognition = this.recognition;
+		this.detachRecognition(recognition);
+		recognition?.abort();
 		if (this.recorder?.state === 'recording') this.recorder.stop();
 		this.clearRetained();
 		this.release();
+		this.setState('idle');
+	}
+
+	abortUpload() {
+		if (!this.retainedAudio) {
+			this.cancel();
+			return;
+		}
+		this.cancelled = true;
+		this.stopping = true;
+		this.abort.abort();
+		const recognition = this.recognition;
+		this.detachRecognition(recognition);
+		recognition?.abort();
+		if (this.recorder?.state === 'recording') this.recorder.stop();
+		this.release();
+		this.setRetained(true);
 		this.setState('idle');
 	}
 
@@ -560,6 +719,7 @@ export class VoiceCapture {
 							this.stopping = true;
 						}
 					}
+					this.detachRecognition(recognition);
 					this.release();
 					if (!this.cancelled) this.setState('idle');
 				};
@@ -617,7 +777,6 @@ export class VoiceCapture {
 		} catch (error) {
 			this.release();
 			if (!this.cancelled) {
-				this.setState('idle');
 				this.callbacks.error(
 					error instanceof DOMException && error.name === 'NotAllowedError'
 						? 'Allow microphone access in your browser to use voice input.'
@@ -627,6 +786,7 @@ export class VoiceCapture {
 								? error.message
 								: 'Microphone recording could not start.'
 				);
+				this.setState('idle');
 			}
 		}
 	}

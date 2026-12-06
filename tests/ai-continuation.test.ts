@@ -146,6 +146,8 @@ test('hasAIConnection enforces sign-in, model selection, and active key or ChatG
 test('resolvePostSetupAction chains Settings when AI is unready and resumes all five workflows when ready', () => {
 	assert.equal(resolvePostSetupAction(null, false), 'none');
 	assert.equal(resolvePostSetupAction(null, true), 'none');
+	assert.equal(resolvePostSetupAction(null, false, true), 'settings');
+	assert.equal(resolvePostSetupAction(null, true, true), 'settings');
 
 	const continuations: PendingAIContinuation[] = [
 		{ kind: 'import' },
@@ -158,6 +160,8 @@ test('resolvePostSetupAction chains Settings when AI is unready and resumes all 
 	for (const continuation of continuations) {
 		assert.equal(resolvePostSetupAction(continuation, false), 'settings');
 		assert.equal(resolvePostSetupAction(continuation, true), 'resume');
+		assert.equal(resolvePostSetupAction(continuation, false, true), 'settings');
+		assert.equal(resolvePostSetupAction(continuation, true, true), 'settings');
 	}
 
 	assert.equal(
