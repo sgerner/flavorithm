@@ -60,7 +60,7 @@ function injectPantryHook(svelteSource: string): string {
 		get filter() { return filter; },
 		set filter(value: string) { filter = value; },
 		get recipes() { return recipes; },
-		get availablePantryNames() { return availablePantryNames; },
+		get usablePantryIndex() { return usablePantryIndex; },
 		get pantryQuery() { return pantryQuery; },
 		set pantryQuery(value: string) { pantryQuery = value; },
 		get pantryCategory() { return pantryCategory; },
@@ -97,7 +97,7 @@ type PantryTestApi = {
 	page: string;
 	filter: string;
 	readonly recipes: Recipe[];
-	readonly availablePantryNames: Set<string>;
+	readonly usablePantryIndex: ReturnType<typeof domainMod.indexUsablePantry>;
 	pantryQuery: string;
 	pantryCategory: string;
 	readonly pantryCategories: Array<{ key: string; label: string; count: number }>;
@@ -311,7 +311,10 @@ test('switching pantry edit rows auto-saves name and fields, promotes sample sta
 		api.page = 'pantry';
 		api.filter = 'From my pantry';
 
-		assert.equal(api.availablePantryNames.has(domainMod.normalizeName('black beans')), false);
+		assert.equal(
+			domainMod.matchRecipePantry(api.kitchen.recipes[0]!, api.usablePantryIndex).matchedCount,
+			0
+		);
 		assert.equal(api.recipes.length, 0);
 
 		// Open row A, rename to 'black beans', clear quantity (should retain 2), and switch directly to row B
@@ -336,7 +339,10 @@ test('switching pantry edit rows auto-saves name and fields, promotes sample sta
 		assert.equal(savedBeans.category, 'Legumes');
 		assert.equal(savedBeans.expires, '2027-03-15');
 		assert.equal(savedBeans.sample, undefined);
-		assert.equal(api.availablePantryNames.has(domainMod.normalizeName('black beans')), true);
+		assert.equal(
+			domainMod.matchRecipePantry(api.kitchen.recipes[0]!, api.usablePantryIndex).matchedCount,
+			1
+		);
 		assert.equal(api.recipes.length, 1);
 		assert.equal(api.pantryDraft?.id, 'oil-row');
 

@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createInitialState, createNewUserState, seedRecipes } from '../src/lib/data.ts';
+import {
+	createInitialState,
+	createNewUserState,
+	seedPantry,
+	seedRecipes
+} from '../src/lib/data.ts';
 import {
 	cuisineMatchWeight,
 	evaluateRecipeConflicts,
@@ -11,7 +16,11 @@ import {
 } from '../src/lib/discovery.ts';
 import {
 	buildShoppingList,
+	consumeRecipeFromPantry,
+	deductRecipeFromPantry,
 	formatRecipeQuantity,
+	matchRecipePantry,
+	msUntilNextLocalMidnight,
 	normalizeName,
 	parseCalendarDate,
 	parseIngredientBatch,
@@ -494,6 +503,391 @@ test('starter recipes have distinct Unsplash images, complete cooking directions
 	first.pantry[0].quantity += 1;
 	assert.notEqual(first.pantry[0].quantity, second.pantry[0].quantity);
 	assert.notEqual(first.recipes[0].ingredients, second.recipes[0].ingredients);
+});
+
+test('normalizes regular plurals, parentheticals, clauses, and prep modifiers while keeping uncountables and compound identities distinct', () => {
+	const pairs: Array<[string, string]> = [
+		['shallots', 'shallot'],
+		['green bean', 'green beans'],
+		['cherry tomato', 'cherry tomatoes'],
+		['salmon fillet', 'salmon fillets'],
+		['red onions', 'red onion'],
+		['yellow onions', 'yellow onion'],
+		['flatbreads', 'flatbread'],
+		['fresh cilantro', 'cilantro'],
+		['fresh ginger', 'ginger'],
+		['baby kale', 'kale'],
+		['minced garlic', 'garlic'],
+		['chickpeas (15 oz)', 'chickpeas'],
+		['(15 oz) chickpeas', 'chickpea'],
+		['chickpeas (drained and rinsed)', 'chickpea'],
+		['(chickpeas)', 'chickpea'],
+		['kosher salt, to taste', 'kosher salt'],
+		['black pepper to taste', 'black pepper'],
+		['fresh cilantro, for garnish', 'cilantro'],
+		['scallions, thinly sliced, for garnish', 'scallion'],
+		['lime wedges, for serving', 'lime wedge'],
+		['chili flakes, optional', 'chili flake'],
+		['carrots, peeled and diced', 'carrot'],
+		['peeled and diced carrots', 'carrot'],
+		['olive oil, divided', 'olive oil'],
+		['boneless, skinless chicken thighs', 'chicken thigh']
+	];
+	for (const [left, right] of pairs) {
+		assert.equal(normalizeName(left), normalizeName(right), `${left} should match ${right}`);
+	}
+
+	assert.notEqual(normalizeName('rice'), normalizeName('rice vinegar'));
+	assert.notEqual(normalizeName('butter'), normalizeName('butternut squash'));
+	assert.notEqual(normalizeName('red onion'), normalizeName('yellow onion'));
+	assert.notEqual(normalizeName('baby corn'), normalizeName('corn'));
+	assert.equal(normalizeName('baby corn'), 'baby corn');
+	assert.equal(normalizeName(`${'('.repeat(20_000)}chickpeas`), `${'('.repeat(20_000)}chickpea`);
+	assert.equal(normalizeName('carrots, peeled and diced'), 'carrot');
+	assert.equal(normalizeName('salt and pepper, to taste'), 'salt and pepper');
+	assert.equal(normalizeName('hummus'), 'hummus');
+	assert.equal(normalizeName('couscous'), 'couscous');
+	assert.equal(normalizeName('asparagus'), 'asparagus');
+	assert.equal(normalizeName('molasses'), 'molasses');
+	assert.equal(normalizeName('rolled oats'), 'rolled oats');
+});
+
+test('maps item and legacy size units to count while separating bunch, head, clove, and sized package dimensions', () => {
+	for (const alias of ['item', 'items', 'small', 'medium', 'large']) {
+		assert.deepEqual(unitInfo(alias), {
+			dimension: 'count',
+			factor: 1,
+			display: 'each',
+			system: 'count'
+		});
+	}
+	assert.deepEqual(unitInfo('can (drained)'), {
+		dimension: 'count:can',
+		factor: 1,
+		display: 'can',
+		system: 'count'
+	});
+	assert.deepEqual(unitInfo('can (14 oz)'), {
+		dimension: 'unit:can (14 oz)',
+		factor: 1,
+		display: 'can (14 oz)',
+		system: 'custom'
+	});
+	assert.deepEqual(unitInfo('cans (14 ounces)'), {
+		dimension: 'unit:can (14 oz)',
+		factor: 1,
+		display: 'can (14 oz)',
+		system: 'custom'
+	});
+	assert.deepEqual(unitInfo('can (28 oz)'), {
+		dimension: 'unit:can (28 oz)',
+		factor: 1,
+		display: 'can (28 oz)',
+		system: 'custom'
+	});
+	assert.deepEqual(unitInfo('cans (14.5-oz)'), {
+		dimension: 'unit:can (14.5 oz)',
+		factor: 1,
+		display: 'can (14.5 oz)',
+		system: 'custom'
+	});
+
+	const distinctUnits = [
+		'each',
+		'bunch',
+		'head',
+		'clove',
+		'can',
+		'can (14 oz)',
+		'can (14.5 oz)',
+		'can (15 oz)',
+		'can (28 oz)',
+		'slice',
+		'pinch',
+		'dash',
+		'oz'
+	];
+	const dimensions = distinctUnits.map((unit) => unitInfo(unit).dimension);
+	assert.equal(new Set(dimensions).size, distinctUnits.length);
+});
+
+test('preserves can (14 oz) and can (28 oz) as distinct units across shared matcher, pantry deduction, and shopping demand', () => {
+	const now = new Date(2026, 9, 22, 12);
+	const lone14OzCan: Ingredient[] = [pantry('crushed tomatoes', 1, 'can (14 oz)')];
+	const recipeNeeding28Oz = recipe({
+		id: 'marinara-28',
+		servings: 4,
+		ingredients: [{ name: 'crushed tomatoes', quantity: 1, unit: 'can (28 oz)' }]
+	});
+	const recipeNeeding14Oz = recipe({
+		id: 'marinara-14',
+		servings: 2,
+		ingredients: [{ name: 'crushed tomatoes', quantity: 1, unit: 'cans (14 ounces)' }]
+	});
+
+	// 1. Shared matcher: 14 oz stock does not match a 28 oz requirement, while matching a 14 oz requirement.
+	assert.deepEqual(matchRecipePantry(recipeNeeding28Oz, lone14OzCan, now), {
+		matchedCount: 0,
+		available: 0,
+		expiring: 0
+	});
+	assert.deepEqual(matchRecipePantry(recipeNeeding14Oz, lone14OzCan, now), {
+		matchedCount: 1,
+		available: 1,
+		expiring: 0
+	});
+
+	// 2. Pantry deduction: cooking the 28 oz recipe leaves the lone 14 oz can untouched and reports full uncovered demand.
+	const consumed28 = consumeRecipeFromPantry(lone14OzCan, recipeNeeding28Oz, 4, now);
+	assert.equal(consumed28.pantry[0].quantity, 1);
+	assert.equal(
+		consumed28.uncoveredByBucket.get(`crushed tomato\u0000${unitInfo('can (28 oz)').dimension}`),
+		1
+	);
+	assert.equal(deductRecipeFromPantry(lone14OzCan, recipeNeeding28Oz, 4, now)[0].quantity, 1);
+
+	const completed28 = completeMeal(
+		{
+			...createInitialState(),
+			pantry: lone14OzCan,
+			recipes: [recipeNeeding28Oz],
+			meals: [
+				{
+					id: 'cook-28',
+					date: '2026-10-22',
+					slot: 'Dinner',
+					recipeId: 'marinara-28',
+					servings: 4
+				}
+			],
+			shopping: [
+				{
+					id: 'checked-14',
+					name: 'crushed tomatoes',
+					quantity: 1,
+					unit: 'can (14 oz)',
+					checked: true,
+					sourceKey: 'week:2026-10-19'
+				},
+				{
+					id: 'checked-28',
+					name: 'crushed tomatoes',
+					quantity: 1,
+					unit: 'can (28 oz)',
+					checked: true,
+					sourceKey: 'week:2026-10-19'
+				}
+			]
+		},
+		'cook-28',
+		{ deductPantry: true, leftoverServings: 0 },
+		now
+	);
+	assert.equal(completed28.pantry[0].quantity, 1);
+	assert.equal(completed28.shopping.find((item) => item.id === 'checked-14')?.quantity, 1);
+	assert.equal(
+		completed28.shopping.find((item) => item.id === 'checked-28'),
+		undefined
+	);
+
+	// 3. Shopping demand: 28 oz requirement against lone 14 oz stock demands 1 × can (28 oz), and vice versa.
+	const shoppingFor28 = buildShoppingList([recipeNeeding28Oz], lone14OzCan, undefined, now);
+	assert.equal(shoppingFor28.length, 1);
+	assert.equal(shoppingFor28[0].quantity, 1);
+	assert.equal(shoppingFor28[0].unit, 'can (28 oz)');
+
+	const shoppingFor14Against28 = buildShoppingList(
+		[recipeNeeding14Oz],
+		[pantry('crushed tomatoes', 1, 'can (28 oz)')],
+		undefined,
+		now
+	);
+	assert.equal(shoppingFor14Against28.length, 1);
+	assert.equal(shoppingFor14Against28[0].quantity, 1);
+	assert.equal(shoppingFor14Against28[0].unit, 'can (14 oz)');
+
+	assert.deepEqual(buildShoppingList([recipeNeeding14Oz], lone14OzCan, undefined, now), []);
+});
+
+test('legacy stored small/medium/large pantry rows and parenthetical canned lines match whole/each and same-size pantry stock', () => {
+	const parsedCan = parseIngredientLine('1 can (15 oz) chickpeas');
+	assert.deepEqual(parsedCan, {
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can (15 oz)',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('2 cans (14.5 oz) of diced tomatoes'), {
+		name: 'diced tomatoes',
+		quantity: 2,
+		unit: 'can (14.5 oz)',
+		category: 'Pantry'
+	});
+	assert.deepEqual(parseIngredientLine('1 can (drained) chickpeas'), {
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can',
+		category: 'Pantry'
+	});
+
+	const now = new Date(2026, 9, 22, 12);
+	const legacyPantry: Ingredient[] = [
+		pantry('red onion', 2, 'small'),
+		pantry('tomatoes', 3, 'medium'),
+		pantry('eggs', 4, 'large'),
+		pantry('chickpeas', 2, 'can (15 oz)')
+	];
+	const targetRecipe = recipe({
+		id: 'legacy-match',
+		servings: 2,
+		ingredients: [
+			{ name: 'red onion', quantity: 1, unit: 'whole' },
+			{ name: 'tomato', quantity: 2, unit: 'each' },
+			{ name: 'egg', quantity: 2, unit: 'whole' },
+			{ name: 'chickpeas (15 oz)', quantity: 1, unit: 'cans (15 ounces)' }
+		]
+	});
+
+	const match = matchRecipePantry(targetRecipe, legacyPantry, now);
+	assert.equal(match.matchedCount, 4);
+	assert.equal(match.available, 1);
+
+	const unstocked = recipe({
+		id: 'unstocked-legacy',
+		ingredients: [{ name: 'farro', quantity: 1, unit: 'cup' }]
+	});
+	const ranked = rankRecipes(
+		[unstocked, targetRecipe],
+		legacyPantry,
+		createInitialState().preferences,
+		now
+	);
+	assert.equal(ranked[0].id, 'legacy-match');
+
+	assert.deepEqual(buildShoppingList([targetRecipe], legacyPantry, undefined, now), []);
+
+	const completed = completeMeal(
+		{
+			...createInitialState(),
+			pantry: legacyPantry,
+			recipes: [targetRecipe],
+			meals: [
+				{
+					id: 'm-legacy',
+					date: '2026-10-22',
+					slot: 'Dinner',
+					recipeId: 'legacy-match',
+					servings: 2
+				}
+			]
+		},
+		'm-legacy',
+		{ deductPantry: true, leftoverServings: 0 },
+		now
+	);
+	assert.equal(completed.pantry[0].quantity, 1);
+	assert.equal(completed.pantry[1].quantity, 1);
+	assert.equal(completed.pantry[2].quantity, 2);
+	assert.equal(completed.pantry[3].quantity, 1);
+
+	const noon = new Date(2026, 9, 22, 12, 0, 0, 0);
+	const expectedMidnight = new Date(2026, 9, 23, 0, 0, 0, 50).getTime() - noon.getTime();
+	assert.equal(msUntilNextLocalMidnight(noon), expectedMidnight);
+	assert.equal(msUntilNextLocalMidnight(new Date(2026, 9, 22, 23, 59, 59, 950)), 250);
+	assert.ok(msUntilNextLocalMidnight(new Date(Number.NaN)) >= 250);
+});
+
+test('shared pantry matcher excludes zero, expired, substring-only, and incompatible stock across starter recipes', () => {
+	const now = new Date(2026, 9, 22, 12);
+	const starterCounts = Object.fromEntries(
+		seedRecipes.map((item) => [item.id, matchRecipePantry(item, seedPantry, now).matchedCount])
+	);
+	assert.deepEqual(starterCounts, {
+		'lemon-herb-chicken': 1,
+		'sesame-salmon-bowls': 2,
+		'tomato-butter-beans': 2,
+		'lemon-chickpea-orzo': 3,
+		'maple-chili-tofu': 1,
+		'roasted-veg-farro': 1,
+		'chicken-shawarma-wraps': 0,
+		'coconut-red-lentil-dal': 1
+	});
+
+	const noisyPantry: Ingredient[] = [
+		pantry('rice', 2, 'cups'),
+		pantry('butter', 4, 'tbsp'),
+		pantry('garlic', 1, 'head'),
+		pantry('olive oil', 0, 'cup'),
+		pantry('olive oil', 200, 'g'),
+		pantry('baby spinach', 2, 'cups', '2026-10-20')
+	];
+	const countsWithNoisyStock = Object.fromEntries(
+		seedRecipes.map((item) => [item.id, matchRecipePantry(item, noisyPantry, now).matchedCount])
+	);
+	assert.deepEqual(countsWithNoisyStock, {
+		'lemon-herb-chicken': 1,
+		'sesame-salmon-bowls': 0,
+		'tomato-butter-beans': 0,
+		'lemon-chickpea-orzo': 0,
+		'maple-chili-tofu': 0,
+		'roasted-veg-farro': 0,
+		'chicken-shawarma-wraps': 0,
+		'coconut-red-lentil-dal': 0
+	});
+});
+
+test('shopping generation deducts normalized plurals, modifiers, item units, and canned stock without head-to-clove conversion', () => {
+	const targetRecipes = seedRecipes.filter((item) =>
+		['tomato-butter-beans', 'roasted-veg-farro', 'coconut-red-lentil-dal'].includes(item.id)
+	);
+	const result = buildShoppingList(targetRecipes, [
+		pantry('cannellini bean', 1, 'cans (15 ounces, drained)'),
+		pantry('cherry tomato', 10, 'oz'),
+		pantry('shallots', 1, 'item'),
+		pantry('red onions', 1, 'item'),
+		pantry('yellow onions', 1, 'items'),
+		pantry('kale', 2, 'cups'),
+		pantry('fresh cilantro', 2, 'tbsp'),
+		pantry('ginger', 1, 'tbsp'),
+		pantry('garlic', 2, 'heads')
+	]);
+
+	assert.equal(
+		result.find((item) => normalizeName(item.name) === 'cannellini bean'),
+		undefined
+	);
+	assert.equal(
+		result.find((item) => normalizeName(item.name) === 'cherry tomato'),
+		undefined
+	);
+	assert.equal(
+		result.find((item) => normalizeName(item.name) === 'shallot'),
+		undefined
+	);
+	assert.equal(
+		result.find((item) => normalizeName(item.name) === 'red onion'),
+		undefined
+	);
+	assert.equal(
+		result.find((item) => normalizeName(item.name) === 'yellow onion'),
+		undefined
+	);
+	assert.equal(
+		result.find((item) => normalizeName(item.name) === 'kale'),
+		undefined
+	);
+	assert.equal(
+		result.find((item) => normalizeName(item.name) === 'cilantro'),
+		undefined
+	);
+	assert.equal(
+		result.find((item) => normalizeName(item.name) === 'ginger'),
+		undefined
+	);
+	const garlic = result.find((item) => normalizeName(item.name) === 'garlic');
+	assert.ok(garlic);
+	assert.equal(garlic.quantity, 5);
+	assert.equal(garlic.unit, 'clove');
 });
 
 test('createInitialState tags all seven starter staples, three meals, and three bookmarks while new user state has none', () => {
@@ -1910,4 +2304,27 @@ test('explicitly sized packages canonicalize equivalent spellings, strip non-qua
 	assert.equal(byId.get('tom-14')?.quantity, 0);
 	assert.equal(byId.get('tofu-16')?.quantity, 1);
 	assert.equal(byId.get('tofu-14')?.quantity, 0);
+});
+
+test('consumeRecipeFromPantry preserves 6-decimal fractional deduction precision without base-unit factor drift', () => {
+	const fractionalSkillet = recipe({
+		id: 'fractional-skillet',
+		title: 'Fractional Olive Oil Skillet',
+		servings: 4,
+		ingredients: [
+			{ name: 'extra-virgin olive oil', quantity: 0.333333, unit: 'cups' },
+			{ name: 'unsalted butter', quantity: 0.25, unit: 'cup' }
+		]
+	});
+	const initialPantry = [
+		{ ...pantry('extra-virgin olive oil', 1, 'cup'), id: 'lot-oil' },
+		{ ...pantry('unsalted butter', 16, 'tbsp'), id: 'lot-butter' }
+	];
+	const now = new Date('2026-12-05T18:30:00.000Z');
+	const consumed = consumeRecipeFromPantry(initialPantry, fractionalSkillet, 6, now);
+	assert.equal(consumed.uncoveredByBucket.size, 0);
+	assert.equal(consumed.pantry[0].quantity, 0.500001);
+	assert.equal(consumed.pantry[0].restockQuantity, 1);
+	assert.equal(consumed.pantry[1].quantity, 10);
+	assert.equal(consumed.pantry[1].restockQuantity, 16);
 });
