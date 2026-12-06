@@ -11,6 +11,7 @@ import * as svelteAnimate from 'svelte/animate';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
+import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import { ButlerCommandSchema, applyButlerCommands } from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
@@ -47,16 +48,20 @@ import {
 	affectedMealPlanScopes,
 	backfillSampleData,
 	canonicalizePantryCategory,
+	canReopenMeal,
 	clampLeftoverServings,
 	clearSampleData,
 	completeMeal,
 	completeRecipe,
 	consumePantry,
 	convertCompatibleQuantity,
+	cookPlannedMeal,
 	countRemainingShoppingItems,
 	createShoppingAttributionIndex,
 	deleteMeal,
+	reopenMeal,
 	restoreDeletedMeal,
+	restoreReopenedMeal,
 	deleteRecipe,
 	deleteShoppingItem,
 	deriveShoppingItemAttribution,
@@ -102,6 +107,8 @@ import {
 	retireCheckedShoppingItems,
 	revertShoppingItem,
 	saveEditedRecipe,
+	savePlannedMealChanges,
+	schedulePlannedMeal,
 	setShoppingItemChecked,
 	scopeCoversDate,
 	shopForScope,
@@ -2251,6 +2258,126 @@ test('avoiding soy and sesame excludes maple-chili-tofu and sesame-salmon-bowls 
 	assert.deepEqual(tofuReport.matchingIngredientIndices, [0, 4, 8]);
 });
 
+test('schedulePlannedMeal rejects missing recipes without creating orphaned meal entries', () => {
+	const existingRecipe = recipe({
+		id: 'tacos',
+		ingredients: [{ name: 'lime', quantity: 2, unit: 'each' }]
+	});
+	const initial = state({ recipes: [existingRecipe] });
+
+	const missing = schedulePlannedMeal(initial, {
+		id: 'meal-1',
+		recipeId: 'removed-recipe',
+		date: '2026-10-22',
+		slot: 'Dinner',
+		servings: 2
+	});
+	assert.equal(missing.status, 'missing-recipe');
+	assert.equal(missing.state, initial);
+	assert.equal(missing.state.meals.length, 0);
+	assert.equal(missing.state.shopping.length, 0);
+
+	const scheduled = schedulePlannedMeal(initial, {
+		id: 'meal-2',
+		recipeId: 'tacos',
+		date: '2026-10-22',
+		slot: 'Dinner',
+		servings: 100
+	});
+	assert.equal(scheduled.status, 'scheduled');
+	assert.equal(scheduled.state.meals.length, 1);
+	assert.equal(scheduled.state.meals[0].recipeId, 'tacos');
+	assert.equal(scheduled.state.meals[0].servings, 100);
+	assert.equal(scheduled.state.shopping.length, 1);
+	assert.equal(scheduled.state.shopping[0].quantity, 100);
+
+	const outOfRange = schedulePlannedMeal(initial, {
+		id: 'meal-3',
+		recipeId: 'tacos',
+		date: '2026-10-22',
+		slot: 'Dinner',
+		servings: 10_001
+	});
+	assert.equal(outOfRange.status, 'invalid-servings');
+	assert.equal(outOfRange.state, initial);
+});
+
+test('savePlannedMealChanges and cookPlannedMeal guard concurrently completed or removed meals', () => {
+	const plannedRecipe = recipe({
+		id: 'stew',
+		servings: 2,
+		ingredients: [{ name: 'olive oil', quantity: 2, unit: 'tbsp' }]
+	});
+	const openState = state({
+		pantry: [pantry('olive oil', 1, 'cup')],
+		recipes: [plannedRecipe],
+		meals: [{ id: 'dinner', date: '2026-10-22', slot: 'Dinner', recipeId: 'stew', servings: 2 }]
+	});
+
+	const firstCook = cookPlannedMeal(
+		openState,
+		{ mealId: 'dinner', deductPantry: true, leftoverServings: 1 },
+		new Date('2026-10-22T19:00:00.000Z')
+	);
+	assert.equal(firstCook.status, 'cooked');
+	const completedSnapshot = structuredClone(firstCook.state);
+	assert.equal(completedSnapshot.meals[0].completedAt, '2026-10-22T19:00:00.000Z');
+	assert.equal(completedSnapshot.meals[0].leftoverServings, 1);
+	assert.ok(Math.abs(completedSnapshot.pantry[0].quantity - 0.875) < 0.001);
+
+	// Concurrent edit attempt on an already-cooked meal produces zero mutations:
+	const editCompleted = savePlannedMealChanges(firstCook.state, {
+		mealId: 'dinner',
+		date: '2026-10-24',
+		slot: 'Lunch',
+		servings: 6
+	});
+	assert.equal(editCompleted.status, 'completed');
+	assert.equal(editCompleted.state, firstCook.state);
+	assert.deepEqual(editCompleted.state, completedSnapshot);
+
+	// Concurrent cook attempt on an already-cooked meal produces zero mutations:
+	const recookCompleted = cookPlannedMeal(
+		firstCook.state,
+		{ mealId: 'dinner', deductPantry: true, leftoverServings: 0 },
+		new Date('2026-10-22T20:00:00.000Z')
+	);
+	assert.equal(recookCompleted.status, 'completed');
+	assert.equal(recookCompleted.state, firstCook.state);
+	assert.deepEqual(recookCompleted.state, completedSnapshot);
+
+	// Concurrent edit/cook attempt on a deleted meal produces zero mutations:
+	const deletedMealState = { ...openState, meals: [] };
+	const editMissing = savePlannedMealChanges(deletedMealState, {
+		mealId: 'dinner',
+		date: '2026-10-23',
+		slot: 'Dinner',
+		servings: 2
+	});
+	assert.equal(editMissing.status, 'missing');
+	assert.equal(editMissing.state, deletedMealState);
+
+	const cookMissing = cookPlannedMeal(deletedMealState, {
+		mealId: 'dinner',
+		deductPantry: true,
+		leftoverServings: 0
+	});
+	assert.equal(cookMissing.status, 'missing');
+	assert.equal(cookMissing.state, deletedMealState);
+
+	// Updating an open planned meal works normally and reconciles shopping:
+	const rescheduled = savePlannedMealChanges(openState, {
+		mealId: 'dinner',
+		date: '2026-10-29',
+		slot: 'Lunch',
+		servings: 4
+	});
+	assert.equal(rescheduled.status, 'updated');
+	assert.equal(rescheduled.state.meals[0].date, '2026-10-29');
+	assert.equal(rescheduled.state.meals[0].slot, 'Lunch');
+	assert.equal(rescheduled.state.meals[0].servings, 4);
+});
+
 test('preserves parity across span exemptions, compound qualifiers, two-word allergens, and diet scoring', () => {
 	// 1. Span exemptions match both raw and plural/singular token spans without masking real allergens.
 	const spanSafeDish = recipe({
@@ -2922,8 +3049,22 @@ test('registration cleanup strips untouched sample items, validates schemas, and
 	const fractionalMealState = createInitialState();
 	fractionalMealState.meals[0].servings = 1.5;
 	fractionalMealState.meals[0].leftoverServings = 0;
-	assert.equal(stateSchemaMod.isKitchenState(fractionalMealState), true);
-	assert.ok(validateAppState(fractionalMealState));
+	assert.equal(stateSchemaMod.isKitchenState(fractionalMealState), false);
+	assert.equal(validateAppState(fractionalMealState), null);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'meal.upsert',
+			meal: {
+				id: 'meal-fractional-leftovers',
+				date: '2026-11-18',
+				slot: 'Dinner',
+				recipeId: 'lemon-herb-chicken',
+				servings: 2,
+				leftoverServings: 1.5
+			}
+		}).success,
+		true
+	);
 	assert.equal(
 		ButlerCommandSchema.safeParse({
 			type: 'meal.upsert',
@@ -2936,8 +3077,30 @@ test('registration cleanup strips untouched sample items, validates schemas, and
 				leftoverServings: 0
 			}
 		}).success,
-		true
+		false
 	);
+
+	for (const leftoverServings of [0, 1.5]) {
+		const validLeftoversState = createInitialState();
+		validLeftoversState.meals[0].servings = 2;
+		validLeftoversState.meals[0].leftoverServings = leftoverServings;
+		assert.equal(stateSchemaMod.isKitchenState(validLeftoversState), true);
+		assert.ok(validateAppState(validLeftoversState));
+		assert.equal(
+			ButlerCommandSchema.safeParse({
+				type: 'meal.upsert',
+				meal: {
+					id: `meal-leftovers-${leftoverServings}`,
+					date: '2026-11-18',
+					slot: 'Dinner',
+					recipeId: 'lemon-herb-chicken',
+					servings: 2,
+					leftoverServings
+				}
+			}).success,
+			true
+		);
+	}
 
 	// Guest schedules a real meal in the starter week and generates that week's shopping list.
 	const now = new Date(2026, 10, 18, 12);
@@ -3840,6 +4003,125 @@ test('filterPantryItems excludes zero-quantity rows from Expiring soon and Expir
 	);
 });
 
+test('weekStartForDate accepts strict YYYY-MM-DD strings, Dates, and undefined and returns empty string for malformed dates', () => {
+	assert.equal(weekStartForDate('2026-10-19'), '2026-10-19');
+	assert.equal(weekStartForDate('2026-10-22'), '2026-10-19');
+	assert.equal(weekStartForDate('2026-10-25'), '2026-10-19');
+	assert.equal(weekStartForDate(new Date(2026, 9, 25, 23, 30)), '2026-10-19');
+	assert.equal(weekStartForDate('2024-02-29'), '2024-02-26');
+	assert.equal(weekStartForDate(undefined), '');
+
+	for (const malformed of [
+		'',
+		'   ',
+		' 2026-10-22 ',
+		'2026-1-02',
+		'not-a-date',
+		'2026-02-29',
+		'2026-02-30',
+		'2026-13-01',
+		'2026-00-10',
+		'2026-10-00',
+		'2026-10-32',
+		'2026/10/22',
+		'2026-10-22T00:00:00Z'
+	]) {
+		assert.equal(weekStartForDate(malformed), '', `expected '' for "${malformed}"`);
+	}
+	assert.equal(weekStartForDate(new Date(Number.NaN)), '');
+});
+
+test('schedulePlannedMeal and savePlannedMealChanges reject malformed calendar dates without mutating state', () => {
+	const pasta = recipe({
+		id: 'pasta',
+		servings: 2,
+		ingredients: [{ name: 'spaghetti', quantity: 200, unit: 'g' }]
+	});
+	const initial = state({ recipes: [pasta] });
+
+	const missingRecipeAttempt = schedulePlannedMeal(initial, {
+		recipeId: 'deleted-recipe',
+		date: 'not-a-date',
+		slot: 'Dinner',
+		servings: 2
+	});
+	assert.equal(missingRecipeAttempt.status, 'missing-recipe');
+	assert.equal(missingRecipeAttempt.state, initial);
+
+	for (const badDate of [
+		'',
+		'   ',
+		' 2026-10-22 ',
+		'2026-1-02',
+		'not-a-date',
+		'2026-02-29',
+		'2026-02-30',
+		'2026-13-01',
+		'2026/10/22',
+		'2026-10-22T00:00:00Z'
+	]) {
+		const attempt = schedulePlannedMeal(initial, {
+			recipeId: 'pasta',
+			date: badDate,
+			slot: 'Dinner',
+			servings: 2
+		});
+		assert.equal(attempt.status, 'invalid-date', `expected invalid-date for "${badDate}"`);
+		assert.equal(attempt.state, initial);
+		assert.equal(attempt.state.meals.length, 0);
+		assert.equal(attempt.state.shopping.length, 0);
+	}
+
+	const invalidSlotAttempt = schedulePlannedMeal(initial, {
+		recipeId: 'pasta',
+		date: '2026-10-22',
+		slot: 'Snack',
+		servings: 2
+	});
+	assert.equal(invalidSlotAttempt.status, 'invalid-slot');
+	assert.equal(invalidSlotAttempt.state, initial);
+
+	const scheduled = schedulePlannedMeal(initial, {
+		id: 'meal-1',
+		recipeId: 'pasta',
+		date: '2026-10-22',
+		slot: 'Dinner',
+		servings: 2
+	});
+	assert.equal(scheduled.status, 'scheduled');
+	if (scheduled.status !== 'scheduled') return;
+	assert.equal(scheduled.meal.date, '2026-10-22');
+	assert.equal(scheduled.state.shopping.length, 1);
+	assert.equal(scheduled.state.shopping[0].sourceKey, 'week:2026-10-19');
+
+	for (const badDate of [
+		'',
+		'   ',
+		' 2026-10-22 ',
+		'2026-1-02',
+		'not-a-date',
+		'2026-02-29',
+		'2026-02-30',
+		'2026-13-01',
+		'2026/10/22',
+		'2026-10-22T00:00:00Z'
+	]) {
+		const editAttempt = savePlannedMealChanges(scheduled.state, {
+			mealId: 'meal-1',
+			date: badDate,
+			slot: 'Dinner',
+			servings: 4
+		});
+		assert.equal(editAttempt.status, 'invalid-date', `expected invalid-date for "${badDate}"`);
+		assert.equal(editAttempt.state, scheduled.state);
+		assert.equal(editAttempt.state.meals[0].date, '2026-10-22');
+		assert.equal(editAttempt.state.meals[0].servings, 2);
+	}
+
+	assert.equal(refreshWeekShopping(scheduled.state, '2026-02-30'), scheduled.state);
+	assert.equal(refreshWeekShopping(scheduled.state, undefined), scheduled.state);
+});
+
 test('weekStartForDate and refreshWeekShopping handle undefined and Date/string inputs safely', () => {
 	assert.equal(weekStartForDate(undefined), '');
 	assert.equal(weekStartForDate('2026-10-23'), '2026-10-19');
@@ -4651,6 +4933,7 @@ function createShoppingPageHarness() {
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
@@ -6742,6 +7025,127 @@ test('custom range refreshes retain full restock floors while checked purchases 
 			(item) => item.id === 'checked-pasta' && item.checked && item.quantity === 400
 		)
 	);
+});
+
+test('reopenMeal and restoreReopenedMeal clear and restore completion metadata without mutating pantry stock while refreshing covering week and range scopes', () => {
+	const now = new Date('2026-12-05T18:00:00Z');
+	const chili = recipe({
+		id: 'chili',
+		title: 'Weeknight Chili',
+		servings: 2,
+		ingredients: [
+			{ name: 'black beans', quantity: 2, unit: 'can' },
+			{ name: 'tomatoes', quantity: 1, unit: 'can' }
+		]
+	});
+	const sundaySoup = recipe({
+		id: 'soup',
+		title: 'Sunday Soup',
+		servings: 2,
+		ingredients: [{ name: 'celery', quantity: 2, unit: 'stalk' }]
+	});
+	const mondayKey = weekStartForDate('2026-12-05');
+	const rangeKey = formatRangeScopeKey('2026-12-05', '2026-12-06');
+
+	let current = state({
+		recipes: [chili, sundaySoup],
+		pantry: [{ id: 'p-beans', name: 'black beans', quantity: 1, unit: 'can', category: 'Pantry' }],
+		meals: [
+			{
+				id: 'm-sat',
+				date: '2026-12-05',
+				slot: 'Dinner',
+				recipeId: chili.id,
+				servings: 2,
+				sample: true
+			},
+			{
+				id: 'm-sun',
+				date: '2026-12-06',
+				slot: 'Lunch',
+				recipeId: sundaySoup.id,
+				servings: 2
+			}
+		],
+		shopping: [shopping('checked-tomato', 'tomatoes', 2, 'can', true, rangeKey)]
+	});
+	current = refreshWeekShopping(current, mondayKey, now);
+	current = refreshRangeShopping(current, '2026-12-05', '2026-12-06', now);
+
+	// Complete meal with pantry deduction: beans drop 1 -> 0, sample flag cleared, pantryDeductions recorded
+	const completed = completeMeal(
+		current,
+		'm-sat',
+		{ deductPantry: true, leftoverServings: 1 },
+		now
+	);
+	const cookedSnapshot = completed.meals.find((meal) => meal.id === 'm-sat')!;
+	assert.equal(canReopenMeal(cookedSnapshot), true);
+	assert.equal(completed.pantry.find((item) => item.id === 'p-beans')?.quantity, 0);
+	assert.deepEqual(cookedSnapshot.pantryDeductions, [
+		{ pantryId: 'p-beans', name: 'black beans', quantity: 1, unit: 'can' }
+	]);
+
+	// Reopening clears completedAt, leftoverServings, and pantryDeductions, leaves pantry at 0, preserves checked items, and refreshes both covering scopes
+	const reopened = reopenMeal(completed, 'm-sat', now);
+	const reopenedMeal = reopened.meals.find((meal) => meal.id === 'm-sat')!;
+	assert.equal(reopenedMeal.completedAt, undefined);
+	assert.equal(reopenedMeal.leftoverServings, undefined);
+	assert.equal(reopenedMeal.pantryDeductions, undefined);
+	assert.equal(reopenedMeal.sample, undefined);
+	assert.equal(reopened.pantry.find((item) => item.id === 'p-beans')?.quantity, 0);
+	assert.ok(
+		reopened.shopping.some(
+			(item) =>
+				item.sourceKey === `week:${mondayKey}` && item.name === 'black beans' && item.quantity === 2
+		)
+	);
+	assert.ok(
+		reopened.shopping.some(
+			(item) => item.sourceKey === rangeKey && item.name === 'black beans' && item.quantity === 2
+		)
+	);
+	// Checked tomato row in rangeKey covers the 1 can tomato demand in rangeKey while week scope still needs 1 can
+	assert.equal(
+		reopened.shopping.some(
+			(item) => item.sourceKey === rangeKey && item.name === 'tomatoes' && !item.checked
+		),
+		false
+	);
+
+	// Safe no-ops: uncompleted meal, missing ID, Unscheduled cooked log, invalid date
+	assert.equal(reopenMeal(reopened, 'm-sat', now), reopened);
+	assert.equal(reopenMeal(reopened, 'missing', now), reopened);
+	const withUnscheduled = completeRecipe(
+		reopened,
+		chili.id,
+		{ servings: 2, deductPantry: false, leftoverServings: 1 },
+		now
+	);
+	const unscheduled = withUnscheduled.meals.find((meal) => meal.slot === 'Unscheduled')!;
+	assert.equal(canReopenMeal(unscheduled), false);
+	assert.equal(reopenMeal(withUnscheduled, unscheduled.id, now), withUnscheduled);
+
+	// restoreReopenedMeal restores cooked metadata and reconciles covering scopes without re-deducting pantry stock
+	const restored = restoreReopenedMeal(reopened, cookedSnapshot, now);
+	const restoredMeal = restored.meals.find((meal) => meal.id === 'm-sat')!;
+	assert.deepEqual(restoredMeal, cookedSnapshot);
+	assert.equal(restored.pantry.find((item) => item.id === 'p-beans')?.quantity, 0);
+	assert.equal(
+		restored.shopping.some((item) => !item.checked && item.name === 'black beans'),
+		false
+	);
+
+	// upsertMeal still preserves completedAt, leftoverServings, and pantryDeductions on routine edits
+	const editedCompleted = upsertMeal(
+		restored,
+		{ ...restoredMeal, slot: 'Lunch', completedAt: undefined },
+		now
+	);
+	const afterUpsert = editedCompleted.meals.find((meal) => meal.id === 'm-sat')!;
+	assert.equal(afterUpsert.completedAt, cookedSnapshot.completedAt);
+	assert.equal(afterUpsert.leftoverServings, 1);
+	assert.deepEqual(afterUpsert.pantryDeductions, cookedSnapshot.pantryDeductions);
 });
 
 test('deriveShoppingItemAttribution, listShoppingSourceScopes, and source filters derive render-time provenance without schema changes', () => {

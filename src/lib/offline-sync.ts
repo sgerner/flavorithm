@@ -669,6 +669,7 @@ function isStandardRecipeHeaderAndNutrition(rec: Record<string, unknown>): boole
 	let expectedKeys = 12;
 	if ('prepTime' in rec) expectedKeys += 1;
 	if ('cookTime' in rec) expectedKeys += 1;
+	if ('stepSections' in rec) expectedKeys += 1;
 	if ('source' in rec) expectedKeys += 1;
 	if ('sourceName' in rec) expectedKeys += 1;
 	if ('provenance' in rec) expectedKeys += 1;
@@ -757,6 +758,13 @@ function isStandardRecipeObject(r: unknown): r is Record<string, unknown> {
 	for (let i = 0; i < steps.length; i += 1) {
 		if (typeof steps[i] !== 'string') return false;
 	}
+	if (rec.stepSections !== undefined) {
+		const stepSections = rec.stepSections;
+		if (!Array.isArray(stepSections)) return false;
+		for (let i = 0; i < stepSections.length; i += 1) {
+			if (typeof stepSections[i] !== 'string') return false;
+		}
+	}
 	if (rec.importNotes !== undefined) {
 		const notes = rec.importNotes;
 		if (!Array.isArray(notes)) return false;
@@ -774,10 +782,15 @@ function isStandardRecipeObject(r: unknown): r is Record<string, unknown> {
 			typeof ing.unit !== 'string' ||
 			typeof ing.quantity !== 'number' ||
 			!Number.isFinite(ing.quantity) ||
-			!hasCleanOwnKeyCount(ing, 3)
+			(ing.note !== undefined && typeof ing.note !== 'string') ||
+			(ing.section !== undefined && typeof ing.section !== 'string')
 		) {
 			return false;
 		}
+		let expectedIngKeys = 3;
+		if ('note' in ing) expectedIngKeys += 1;
+		if ('section' in ing) expectedIngKeys += 1;
+		if (!hasCleanOwnKeyCount(ing, expectedIngKeys)) return false;
 	}
 	return true;
 }
@@ -819,6 +832,22 @@ function tryEqualStandardRecipe(ra: unknown, rb: unknown): -1 | 0 | 1 {
 	for (let i = 0; i < tb.length; i += 1) if (typeof tb[i] !== 'string') return -1;
 	for (let i = 0; i < sa.length; i += 1) if (typeof sa[i] !== 'string') return -1;
 	for (let i = 0; i < sb.length; i += 1) if (typeof sb[i] !== 'string') return -1;
+	let stepSectionsA: string[] | undefined;
+	let stepSectionsB: string[] | undefined;
+	if (a.stepSections !== undefined) {
+		if (!Array.isArray(a.stepSections)) return -1;
+		stepSectionsA = a.stepSections as string[];
+		for (let i = 0; i < stepSectionsA.length; i += 1) {
+			if (typeof stepSectionsA[i] !== 'string') return -1;
+		}
+	}
+	if (b.stepSections !== undefined) {
+		if (!Array.isArray(b.stepSections)) return -1;
+		stepSectionsB = b.stepSections as string[];
+		for (let i = 0; i < stepSectionsB.length; i += 1) {
+			if (typeof stepSectionsB[i] !== 'string') return -1;
+		}
+	}
 	let notesA: string[] | undefined;
 	let notesB: string[] | undefined;
 	if (a.importNotes !== undefined) {
@@ -841,10 +870,15 @@ function tryEqualStandardRecipe(ra: unknown, rb: unknown): -1 | 0 | 1 {
 			typeof x.unit !== 'string' ||
 			typeof x.quantity !== 'number' ||
 			!Number.isFinite(x.quantity) ||
-			!hasCleanOwnKeyCount(x, 3)
+			(x.note !== undefined && typeof x.note !== 'string') ||
+			(x.section !== undefined && typeof x.section !== 'string')
 		) {
 			return -1;
 		}
+		let expectedIngKeys = 3;
+		if ('note' in x) expectedIngKeys += 1;
+		if ('section' in x) expectedIngKeys += 1;
+		if (!hasCleanOwnKeyCount(x, expectedIngKeys)) return -1;
 	}
 	for (let i = 0; i < ib.length; i += 1) {
 		const y = ib[i] as Record<string, unknown> | null | undefined;
@@ -856,10 +890,15 @@ function tryEqualStandardRecipe(ra: unknown, rb: unknown): -1 | 0 | 1 {
 			typeof y.unit !== 'string' ||
 			typeof y.quantity !== 'number' ||
 			!Number.isFinite(y.quantity) ||
-			!hasCleanOwnKeyCount(y, 3)
+			(y.note !== undefined && typeof y.note !== 'string') ||
+			(y.section !== undefined && typeof y.section !== 'string')
 		) {
 			return -1;
 		}
+		let expectedIngKeys = 3;
+		if ('note' in y) expectedIngKeys += 1;
+		if ('section' in y) expectedIngKeys += 1;
+		if (!hasCleanOwnKeyCount(y, expectedIngKeys)) return -1;
 	}
 	if (
 		a.id !== b.id ||
@@ -903,10 +942,35 @@ function tryEqualStandardRecipe(ra: unknown, rb: unknown): -1 | 0 | 1 {
 	for (let i = 0; i < ta.length; i += 1) if (ta[i] !== tb[i]) return 0;
 	for (let i = 0; i < sa.length; i += 1) if (sa[i] !== sb[i]) return 0;
 	for (let i = 0; i < ia.length; i += 1) {
-		const x = ia[i] as { name: string; quantity: number; unit: string };
-		const y = ib[i] as { name: string; quantity: number; unit: string };
-		if (x !== y && (x.name !== y.name || x.quantity !== y.quantity || x.unit !== y.unit)) {
+		const x = ia[i] as {
+			name: string;
+			quantity: number;
+			unit: string;
+			note?: string;
+			section?: string;
+		};
+		const y = ib[i] as {
+			name: string;
+			quantity: number;
+			unit: string;
+			note?: string;
+			section?: string;
+		};
+		if (
+			x !== y &&
+			(x.name !== y.name ||
+				x.quantity !== y.quantity ||
+				x.unit !== y.unit ||
+				x.note !== y.note ||
+				x.section !== y.section)
+		) {
 			return 0;
+		}
+	}
+	if (stepSectionsA !== stepSectionsB) {
+		if (!stepSectionsA || !stepSectionsB || stepSectionsA.length !== stepSectionsB.length) return 0;
+		for (let i = 0; i < stepSectionsA.length; i += 1) {
+			if (stepSectionsA[i] !== stepSectionsB[i]) return 0;
 		}
 	}
 	if (notesA !== notesB) {
@@ -1086,6 +1150,9 @@ export function jsonEqual(a: unknown, b: unknown): boolean {
 	return jsonEqualInner(a, b, isObjectPrototypeClean());
 }
 
+/** Compare JSON-compatible values structurally without sensitivity to object key order. */
+export const canonicalEqual = jsonEqual;
+
 const equal = jsonEqual;
 const object = (value: unknown): value is Record<string, unknown> =>
 	!!value && typeof value === 'object' && !Array.isArray(value);
@@ -1108,6 +1175,15 @@ function tryCloneStandardRecipe(r: unknown): Record<string, unknown> | null {
 	if (!Array.isArray(rawTags) || !Array.isArray(rawSteps) || !Array.isArray(rawIng)) return null;
 	for (let i = 0; i < rawTags.length; i += 1) if (typeof rawTags[i] !== 'string') return null;
 	for (let i = 0; i < rawSteps.length; i += 1) if (typeof rawSteps[i] !== 'string') return null;
+	let clonedStepSections: string[] | undefined;
+	if (rec.stepSections !== undefined) {
+		if (!Array.isArray(rec.stepSections)) return null;
+		const stepSections = rec.stepSections as string[];
+		for (let i = 0; i < stepSections.length; i += 1) {
+			if (typeof stepSections[i] !== 'string') return null;
+		}
+		clonedStepSections = stepSections.slice();
+	}
 	let clonedNotes: string[] | undefined;
 	if (rec.importNotes !== undefined) {
 		if (!Array.isArray(rec.importNotes)) return null;
@@ -1127,11 +1203,23 @@ function tryCloneStandardRecipe(r: unknown): Record<string, unknown> | null {
 			typeof ing.unit !== 'string' ||
 			typeof ing.quantity !== 'number' ||
 			!Number.isFinite(ing.quantity) ||
-			!hasCleanOwnKeyCount(ing, 3)
+			(ing.note !== undefined && typeof ing.note !== 'string') ||
+			(ing.section !== undefined && typeof ing.section !== 'string')
 		) {
 			return null;
 		}
-		ingredients[i] = { name: ing.name, quantity: ing.quantity, unit: ing.unit };
+		let expectedIngKeys = 3;
+		if ('note' in ing) expectedIngKeys += 1;
+		if ('section' in ing) expectedIngKeys += 1;
+		if (!hasCleanOwnKeyCount(ing, expectedIngKeys)) return null;
+		const clonedIng: Record<string, unknown> = {
+			name: ing.name,
+			quantity: ing.quantity,
+			unit: ing.unit
+		};
+		if ('note' in ing) clonedIng.note = ing.note;
+		if ('section' in ing) clonedIng.section = ing.section;
+		ingredients[i] = clonedIng;
 	}
 	const n = rec.nutrition as Record<string, number>;
 	const out: Record<string, unknown> = {
@@ -1146,6 +1234,7 @@ function tryCloneStandardRecipe(r: unknown): Record<string, unknown> | null {
 		tags: (rawTags as string[]).slice(),
 		ingredients,
 		steps: (rawSteps as string[]).slice(),
+		...('stepSections' in rec ? { stepSections: clonedStepSections } : {}),
 		nutrition: {
 			calories: n.calories,
 			fat: n.fat,

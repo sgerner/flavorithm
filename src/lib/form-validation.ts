@@ -1,4 +1,9 @@
-import { formatRecipeQuantity, parseIngredientLine, splitIngredientSegments } from './domain.ts';
+import {
+	formatRecipeQuantity,
+	parseCalendarDate,
+	parseIngredientLine,
+	splitIngredientSegments
+} from './domain.ts';
 import { extractRecipeUrlFromText } from './recipe-scraper.ts';
 import {
 	MAX_COOKING_TIME,
@@ -110,14 +115,18 @@ export function focusFirstInvalid(container: ParentNode | null | undefined): HTM
 
 export function validateMealDate(value: string, minDate?: string): string {
 	const trimmed = value.trim();
-	if (!trimmed || !/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+	if (!trimmed) {
 		return 'Choose a date for this meal.';
 	}
-	const parsed = new Date(`${trimmed}T12:00:00`);
-	if (Number.isNaN(parsed.getTime())) {
+	if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+		return !/^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+			? 'Choose a date for this meal.'
+			: 'Choose a valid calendar date.';
+	}
+	if (!parseCalendarDate(value)) {
 		return 'Choose a valid calendar date.';
 	}
-	if (minDate && /^\d{4}-\d{2}-\d{2}$/.test(minDate) && trimmed < minDate) {
+	if (minDate && /^\d{4}-\d{2}-\d{2}$/.test(minDate) && value < minDate) {
 		return 'Choose today or a later date for this meal.';
 	}
 	return '';
@@ -256,6 +265,8 @@ export type IngredientFieldErrors = {
 	name?: string;
 	quantity?: string;
 	unit?: string;
+	note?: string;
+	section?: string;
 };
 
 export type RecipeDraftValidation = {
@@ -275,6 +286,7 @@ export type RecipeDraftValidation = {
 	ingredients: IngredientFieldErrors[];
 	stepsList: string;
 	steps: string[];
+	stepSections: string[];
 	nutrition: Partial<Record<keyof Recipe['nutrition'], string>>;
 	hasNutritionErrors: boolean;
 	hasDetailErrors: boolean;
@@ -301,6 +313,7 @@ export function emptyRecipeDraftValidation(): RecipeDraftValidation {
 		ingredients: [],
 		stepsList: '',
 		steps: [],
+		stepSections: [],
 		nutrition: {},
 		hasNutritionErrors: false,
 		hasDetailErrors: false,
@@ -469,6 +482,8 @@ export function validateRecipeDraftFields(
 		const row: IngredientFieldErrors = {};
 		const name = item.name.trim();
 		const unit = item.unit.trim();
+		const note = typeof item.note === 'string' ? item.note.trim() : '';
+		const section = typeof item.section === 'string' ? item.section.trim() : '';
 		if (!name) {
 			row.name = `Enter a name for ingredient ${index + 1}.`;
 			record(`Ingredient ${index + 1}`);
@@ -501,6 +516,14 @@ export function validateRecipeDraftFields(
 			row.unit = `Keep the unit for ingredient ${index + 1} under 40 characters.`;
 			record(`Unit for ingredient ${index + 1}`);
 		}
+		if (note.length > 200) {
+			row.note = `Keep the note for ingredient ${index + 1} under 200 characters.`;
+			record(`Note for ingredient ${index + 1}`);
+		}
+		if (section.length > 100) {
+			row.section = `Keep the section for ingredient ${index + 1} under 100 characters.`;
+			record(`Section for ingredient ${index + 1}`);
+		}
 		return row;
 	});
 
@@ -523,6 +546,16 @@ export function validateRecipeDraftFields(
 		if (trimmed.length > 10_000) {
 			record(`Step ${index + 1}`);
 			return `Keep step ${index + 1} under 10,000 characters.`;
+		}
+		return '';
+	});
+
+	result.stepSections = draft.steps.map((_, index) => {
+		const rawSection = draft.stepSections?.[index];
+		const trimmedSection = typeof rawSection === 'string' ? rawSection.trim() : '';
+		if (trimmedSection.length > 100) {
+			record(`Section for step ${index + 1}`);
+			return `Keep the section for step ${index + 1} under 100 characters.`;
 		}
 		return '';
 	});

@@ -10,7 +10,13 @@ export type Ingredient = {
 	sample?: boolean;
 	restockQuantity?: number;
 };
-export type RecipeIngredient = { name: string; quantity: number; unit: string };
+export type RecipeIngredient = {
+	name: string;
+	quantity: number;
+	unit: string;
+	note?: string;
+	section?: string;
+};
 export type Recipe = {
 	id: string;
 	title: string;
@@ -25,6 +31,7 @@ export type Recipe = {
 	tags: string[];
 	ingredients: RecipeIngredient[];
 	steps: string[];
+	stepSections?: string[];
 	nutrition: {
 		calories: number;
 		fat: number;
