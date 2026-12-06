@@ -43,13 +43,14 @@ export type AccountControlCopy = {
 
 export function accountControlCopy(
 	user: { name: string } | null | undefined,
-	managedAuth = false
+	managedAuth = false,
+	sessionExpired = false
 ): AccountControlCopy {
 	if (user) {
 		const trimmed = user.name.trim();
 		const title = trimmed || 'Account';
 		const initial = title.slice(0, 1).toUpperCase();
-		const subtitle = 'Account settings';
+		const subtitle = sessionExpired ? 'Session expired · Sign in' : 'Account settings';
 		return {
 			initial,
 			title,

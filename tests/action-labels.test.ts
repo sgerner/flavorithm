@@ -1,14 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
 import * as svelte from 'svelte';
-import * as svelteAnimate from 'svelte/animate';
-import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
-import ts from 'typescript';
-import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import {
 	ACTION_LABELS,
 	ADD_INGREDIENTS_LABEL,
@@ -27,34 +20,10 @@ import {
 	generateRecipesLabel,
 	scanIngredientsLabel
 } from '../src/lib/action-labels.ts';
-import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
-import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
-import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
-import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerActionsMod from '../src/lib/butler-actions.ts';
-import * as butlerChatMod from '../src/lib/butler-chat.ts';
-import * as syncMod from '../src/lib/client-sync.ts';
-import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
-import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
-import * as discoveryMod from '../src/lib/discovery.ts';
-import * as domainMod from '../src/lib/domain.ts';
-import * as focusMod from '../src/lib/focus.ts';
-import * as formValidationMod from '../src/lib/form-validation.ts';
-import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
-import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
-import * as listEditorsMod from '../src/lib/list-editors.ts';
-import * as plannerMod from '../src/lib/planner.ts';
-import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
-import * as coverMod from '../src/lib/recipe-cover.ts';
-import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
-import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
-import * as scraperMod from '../src/lib/recipe-scraper.ts';
-import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
-import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
-import * as voiceConfigMod from '../src/lib/voice-config.ts';
 import {
 	accessibleName,
 	buildIdMap,
@@ -64,14 +33,17 @@ import {
 	visibleText,
 	type HtmlElement
 } from './helpers/html-aria.ts';
-
-const nodeRequire = createRequire(import.meta.url);
-const svelteClient = nodeRequire('svelte/internal/client') as Record<string, unknown>;
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-
-function readRepoFile(relativePath: string): string {
-	return readFileSync(new URL(`../${relativePath}`, import.meta.url), 'utf8');
-}
+import {
+	compileSvelteClient,
+	compileSvelteServer,
+	componentModule,
+	createPageModulePreset,
+	injectScriptHook,
+	loadSvelteServerComponent,
+	noopComponentModule,
+	readRepoFile,
+	type ServerComponent
+} from './helpers/svelte-vm-registry.ts';
 
 function normalizeWords(value: string): string {
 	return value
@@ -111,124 +83,76 @@ function assertStartsWithVisible(btn: HtmlElement, idMap: Map<string, HtmlElemen
 }
 
 function compileNoWarnings(source: string, filename: string): string {
-	const clientCompiled = compile(source, { filename, generate: 'client' });
-	assert.equal(
-		clientCompiled.warnings.length,
-		0,
-		`expected 0 client compiler warnings for ${filename}, got: ${JSON.stringify(clientCompiled.warnings)}`
-	);
-	const serverCompiled = compile(source, { filename, generate: 'server' });
-	assert.equal(
-		serverCompiled.warnings.length,
-		0,
-		`expected 0 server compiler warnings for ${filename}, got: ${JSON.stringify(serverCompiled.warnings)}`
-	);
-	return ts.transpileModule(serverCompiled.js.code, {
-		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-	}).outputText;
+	compileSvelteClient(source, filename);
+	return compileSvelteServer(source, filename);
 }
-
-const noopComponent = () => {};
-const iconProxy = new Proxy({}, { get: () => noopComponent });
 
 function loadServerComponent(
 	serverJs: string,
 	modMap: Record<string, unknown>,
 	extraGlobals: Record<string, unknown> = {}
-): any {
-	const exports: { default?: any } = {};
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if ((id.startsWith('#lib/components/') || id.startsWith('./')) && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			if (id.startsWith('#lib/')) {
-				return nodeRequire(
-					new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
-				);
-			}
-			throw new Error(`Unexpected SSR dependency ${id}`);
+): ServerComponent {
+	return loadSvelteServerComponent(
+		serverJs,
+		modMap,
+		{
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			Promise,
+			URL,
+			Response,
+			Request,
+			crypto,
+			console,
+			encodeURIComponent,
+			decodeURIComponent,
+			setTimeout,
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			localStorage: {
+				getItem: () => null,
+				setItem: () => {},
+				removeItem: () => {},
+				clear: () => {}
+			},
+			window: {
+				location: { assign: () => {}, reload: () => {} },
+				matchMedia: () => ({
+					matches: false,
+					addEventListener: () => {},
+					removeEventListener: () => {}
+				})
+			},
+			navigator: { onLine: true },
+			...extraGlobals
 		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		RangeError,
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		console,
-		encodeURIComponent,
-		decodeURIComponent,
-		setTimeout,
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		localStorage: {
-			getItem: () => null,
-			setItem: () => {},
-			removeItem: () => {},
-			clear: () => {}
-		},
-		window: {
-			location: { assign: () => {}, reload: () => {} },
-			matchMedia: () => ({
-				matches: false,
-				addEventListener: () => {},
-				removeEventListener: () => {}
-			})
-		},
-		navigator: { onLine: true },
-		...extraGlobals
-	};
-	sandbox.globalThis = sandbox;
-	runInNewContext(serverJs, sandbox);
-	return exports.default;
+		'action-labels SSR'
+	);
 }
 
-const baseModMap: Record<string, unknown> = {
-	svelte,
-	'svelte/animate': svelteAnimate,
-	'svelte/internal/client': svelteClient,
-	'svelte/internal/disclose-version': {},
-	'svelte/internal/server': svelteServer,
-	'@lucide/svelte': iconProxy,
-	'#lib/action-labels.ts': actionLabelsMod,
-	'#lib/aria-labels.ts': ariaLabelsMod,
-	'#lib/domain.ts': domainMod,
-	'#lib/focus.ts': {
-		...focusMod,
-		activeFocusedElement: () => null,
-		focusTrap: () => ({}),
-		busyAction: () => ({}),
-		focusHandoff: () => ({})
+const baseModMap: Record<string, unknown> = createPageModulePreset(
+	{
+		svelte,
+		'#lib/butler-actions.ts': butlerActionsMod,
+		'./BasilAvatar.svelte': noopComponentModule,
+		'./ChatMarkdown.svelte': noopComponentModule,
+		'./StatusRegion.svelte': noopComponentModule
 	},
-	'#lib/form-validation.ts': formValidationMod,
-	'#lib/kitchen-workflows.ts': workflowsMod,
-	'#lib/list-editors.ts': listEditorsMod,
-	'#lib/recipe-collection.ts': recipeCollectionMod,
-	'#lib/motion.ts': {
-		backdropMotion: () => ({}),
-		dialogMotion: () => ({}),
-		revealMotion: () => ({}),
-		fadeMotion: () => ({}),
-		motionDuration: () => 0,
-		prefersReducedMotion: () => true
-	}
-};
+	{ mode: 'server' }
+);
 
 const DialogCloseButtonServer = loadServerComponent(
 	compileNoWarnings(
@@ -237,19 +161,13 @@ const DialogCloseButtonServer = loadServerComponent(
 	),
 	baseModMap
 );
-baseModMap['#lib/components/DialogCloseButton.svelte'] = {
-	__esModule: true,
-	default: DialogCloseButtonServer
-};
+baseModMap['#lib/components/DialogCloseButton.svelte'] = componentModule(DialogCloseButtonServer);
 
 const ToggleButtonServer = loadServerComponent(
 	compileNoWarnings(readRepoFile('src/lib/components/ToggleButton.svelte'), 'ToggleButton.svelte'),
 	baseModMap
 );
-baseModMap['#lib/components/ToggleButton.svelte'] = {
-	__esModule: true,
-	default: ToggleButtonServer
-};
+baseModMap['#lib/components/ToggleButton.svelte'] = componentModule(ToggleButtonServer);
 
 const DisclosureButtonServer = loadServerComponent(
 	compileNoWarnings(
@@ -258,41 +176,26 @@ const DisclosureButtonServer = loadServerComponent(
 	),
 	baseModMap
 );
-baseModMap['#lib/components/DisclosureButton.svelte'] = {
-	__esModule: true,
-	default: DisclosureButtonServer
-};
+baseModMap['#lib/components/DisclosureButton.svelte'] = componentModule(DisclosureButtonServer);
 
 const ModalDialogServer = loadServerComponent(
 	compileNoWarnings(readRepoFile('src/lib/components/ModalDialog.svelte'), 'ModalDialog.svelte'),
 	baseModMap
 );
-baseModMap['#lib/components/ModalDialog.svelte'] = {
-	__esModule: true,
-	default: ModalDialogServer
-};
+baseModMap['#lib/components/ModalDialog.svelte'] = componentModule(ModalDialogServer);
 
 const MobileDrawerServer = loadServerComponent(
 	compileNoWarnings(readRepoFile('src/lib/components/MobileDrawer.svelte'), 'MobileDrawer.svelte'),
 	baseModMap
 );
-baseModMap['#lib/components/MobileDrawer.svelte'] = {
-	__esModule: true,
-	default: MobileDrawerServer
-};
+baseModMap['#lib/components/MobileDrawer.svelte'] = componentModule(MobileDrawerServer);
 
 const FormFieldServer = loadServerComponent(
 	compileNoWarnings(readRepoFile('src/lib/components/FormField.svelte'), 'FormField.svelte'),
 	baseModMap
 );
-baseModMap['#lib/components/FormField.svelte'] = {
-	__esModule: true,
-	default: FormFieldServer
-};
-baseModMap['./FormField.svelte'] = {
-	__esModule: true,
-	default: FormFieldServer
-};
+baseModMap['#lib/components/FormField.svelte'] = componentModule(FormFieldServer);
+baseModMap['./FormField.svelte'] = componentModule(FormFieldServer);
 
 const PantryViewServer = loadServerComponent(
 	compileNoWarnings(readRepoFile('src/lib/components/PantryView.svelte'), 'PantryView.svelte'),
@@ -414,12 +317,7 @@ test('DialogCloseButton, RecipeDetail, RecipeEditor, ButlerChat, and RecipeImpor
 			readRepoFile('src/lib/components/RecipeDetail.svelte'),
 			'RecipeDetail.svelte'
 		),
-		{
-			...baseModMap,
-			'#lib/recipe-cover.ts': coverMod,
-			'#lib/recipe-draft.ts': recipeDraftMod,
-			'#lib/recipe-detail.ts': recipeDetailMod
-		}
+		baseModMap
 	);
 	const detailDoc = parseHtml(
 		render(RecipeDetailServer, {
@@ -449,13 +347,7 @@ test('DialogCloseButton, RecipeDetail, RecipeEditor, ButlerChat, and RecipeImpor
 			readRepoFile('src/lib/components/RecipeEditor.svelte'),
 			'RecipeEditor.svelte'
 		),
-		{
-			...baseModMap,
-			'#lib/cover-upload.ts': coverUploadMod,
-			'#lib/recipe-cover.ts': coverMod,
-			'#lib/form-validation.ts': formValidationMod,
-			'#lib/recipe-draft.ts': recipeDraftMod
-		}
+		baseModMap
 	);
 	const editorDoc = parseHtml(
 		render(RecipeEditorServer, {
@@ -476,12 +368,7 @@ test('DialogCloseButton, RecipeDetail, RecipeEditor, ButlerChat, and RecipeImpor
 
 	const ButlerChatServer = loadServerComponent(
 		compileNoWarnings(readRepoFile('src/lib/components/ButlerChat.svelte'), 'ButlerChat.svelte'),
-		{
-			...baseModMap,
-			'#lib/ai-continuation.ts': aiContinuationMod,
-			'#lib/butler-actions.ts': butlerActionsMod,
-			'#lib/butler-chat.ts': butlerChatMod
-		}
+		baseModMap
 	);
 	const butlerClosedDoc = parseHtml(
 		render(ButlerChatServer, {
@@ -541,14 +428,7 @@ test('DialogCloseButton, RecipeDetail, RecipeEditor, ButlerChat, and RecipeImpor
 			readRepoFile('src/lib/components/RecipeImport.svelte'),
 			'RecipeImport.svelte'
 		),
-		{
-			...baseModMap,
-			'#lib/cover-upload.ts': coverUploadMod,
-			'#lib/recipe-cover.ts': coverMod,
-			'#lib/form-validation.ts': formValidationMod,
-			'#lib/import-session.ts': importSessionMod,
-			'#lib/recipe-draft.ts': recipeDraftMod
-		}
+		baseModMap
 	);
 	const importDoc = parseHtml(
 		render(RecipeImportServer, {
@@ -588,11 +468,8 @@ test('DialogCloseButton, RecipeDetail, RecipeEditor, ButlerChat, and RecipeImpor
 });
 
 test('+page.svelte centralizes action labels, avatar Settings routing, household topbar button, and WCAG 2.5.3 Label in Name', () => {
-	const rawPageSource = readRepoFile('src/routes/+page.svelte');
-	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
-	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
-	const hookedPageSource =
-		rawPageSource.slice(0, instanceEnd) +
+	const hookedPageSource = injectScriptHook(
+		readRepoFile('src/routes/+page.svelte'),
 		`
 	(globalThis as any).__onActionLabelsPageInit?.({
 		get kitchen() { return kitchen; },
@@ -610,8 +487,9 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		openSettings,
 		household
 	});
-` +
-		rawPageSource.slice(instanceEnd);
+`,
+		'src/routes/+page.svelte'
+	);
 
 	const pageServerJs = compileNoWarnings(hookedPageSource, 'src/routes/+page.svelte');
 
@@ -635,45 +513,12 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		authMode: 'local' | 'oidc' | 'proxy' = 'local'
 	) => {
 		let capturedApi!: PageHarness;
-		const PageServer = loadServerComponent(
-			pageServerJs,
-			{
-				...baseModMap,
-				'#lib/aria-labels.ts': ariaLabelsMod,
-				'#lib/cover-upload.ts': coverUploadMod,
-				'#lib/recipe-cover.ts': coverMod,
-				'#lib/planner.ts': plannerMod,
-				'#lib/data.ts': dataMod,
-				'#lib/domain.ts': domainMod,
-				'#lib/import-session.ts': importSessionMod,
-				'#lib/kitchen-workflows.ts': workflowsMod,
-				'#lib/discovery.ts': discoveryMod,
-				'#lib/recipe-collection.ts': recipeCollectionMod,
-				'#lib/recipe-subflows.ts': recipeSubflowsMod,
-				'#lib/recipe-detail.ts': recipeDetailMod,
-				'#lib/recipe-draft.ts': recipeDraftMod,
-				'#lib/recipe-scraper.ts': scraperMod,
-				'#lib/butler.ts': butlerMod,
-				'#lib/butler-actions.ts': butlerActionsMod,
-				'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
-				'#lib/voice-config.ts': voiceConfigMod,
-				'#lib/ai-connections.ts': aiConnectionsMod,
-				'#lib/client-workflows.ts': clientWorkflowsMod,
-				'#lib/guest-storage.ts': guestMod,
-				'#lib/client-sync.ts': syncMod,
-				'#lib/components/RecipeImport.svelte': {
-					__esModule: true,
-					default: noopComponent,
-					emptyImportSession: importSessionMod.emptyImportSession
-				}
-			},
-			{
-				__onActionLabelsPageInit: (api: PageHarness) => {
-					capturedApi = api;
-					setup(api);
-				}
+		const PageServer = loadServerComponent(pageServerJs, baseModMap, {
+			__onActionLabelsPageInit: (api: PageHarness) => {
+				capturedApi = api;
+				setup(api);
 			}
-		);
+		});
 		const doc = parseHtml(
 			render(PageServer, {
 				props: { data: { authMode, loginUrl: null, logoutUrl: null } }
