@@ -69,12 +69,24 @@
 	import { revealMotion, fadeMotion, motionDuration, prefersReducedMotion } from '#lib/motion.ts';
 	import {
 		calendarDayScrollLeft,
+		captureCookUndoSnapshot,
 		defaultPlannerMealDate,
 		defaultPlannerShoppingRange,
-		mealMatchesSnapshot,
+		hasPlannerMealCapacity,
+		isPastPlannerDate,
+		KITCHEN_CHANGED_MESSAGE,
+		MEAL_PLAN_CHANGED_MESSAGE,
+		MEAL_STORAGE_LIMIT_MESSAGE,
 		minPlannerMealDate,
+		resolveCookMaxServings,
 		resolvePlannerShoppingPreset,
+		undoCookCompletion,
+		undoEditedMeal,
+		undoScheduledMeal,
+		validateCookCompletionForm,
+		validatePlannerSlotPick,
 		visibleCalendarDayDate,
+		visiblePlannerRecipes,
 		weekOffsetFromStarts,
 		type PlannerRangePreset
 	} from '#lib/planner.ts';
@@ -166,6 +178,7 @@
 		listPantryCategories,
 		listShoppingSourceScopes,
 		matchRecipePantry,
+		MAX_MEALS,
 		MAX_SHOPPING_RANGE_DAYS,
 		movePurchasesToPantry,
 		msUntilNextLocalMidnight,
@@ -314,6 +327,7 @@
 		announceDeferred,
 		dismissToast,
 		formatPantryStatus,
+		formatPlannerWeekStatus,
 		formatRecipeStatus,
 		formatShoppingStatus,
 		formatWebSearchStatus,
@@ -1474,9 +1488,7 @@
 		cookingMealId ? kitchen.meals.find((item) => item.id === cookingMealId) : undefined
 	);
 	let cookingServingsError = $derived(
-		formSubmitted && modal === 'cookMeal' && !activeCookingMeal
-			? validatePlannedServings(cookingServings)
-			: ''
+		formSubmitted && modal === 'cookMeal' ? validatePlannedServings(cookingServings) : ''
 	);
 	let cookPlanError = $derived(
 		formSubmitted && modal === 'cookMeal' && !activeCookingMeal && completeTodaysPlan
@@ -1490,11 +1502,7 @@
 			: ''
 	);
 	let effectiveCookMaxServings = $derived(
-		activeCookingMeal
-			? activeCookingMeal.servings
-			: typeof cookingServings === 'number' && isValidServings(cookingServings)
-				? cookingServings
-				: MAX_SERVINGS
+		resolveCookMaxServings(cookingServings, activeCookingMeal?.servings)
 	);
 	let leftoverError = $derived(
 		formSubmitted && modal === 'cookMeal'
@@ -1780,9 +1788,15 @@
 	let facetPickerValue = $derived(facetPickerDisplay.value);
 	let facetPickerFallback = $derived(facetPickerDisplay.fallback);
 	let rankedPickerRecipes = $derived(
-		rankRecipes(kitchen.recipes, kitchen.pantry, kitchen.preferences, currentCalendarNow(), {
-			includeConflicts: true
-		})
+		rankRecipes(
+			visiblePlannerRecipes(kitchen.recipes),
+			kitchen.pantry,
+			kitchen.preferences,
+			currentCalendarNow(),
+			{
+				includeConflicts: true
+			}
+		)
 	);
 	let recipes = $derived.by(() => {
 		if (filter === PANTRY_FILTER && activeSort === 'recommended') {
@@ -5531,6 +5545,12 @@
 		plannerScrollByWeek.set(weekOffset, left);
 		scrollCalendarElementToLeft(calendarGrid, left, instant);
 	}
+	function announcePlannerWeek() {
+		const plannedCount = kitchen.meals.filter(
+			(meal) => !meal.completedAt && meal.date >= visibleWeekStart && meal.date <= visibleWeekEnd
+		).length;
+		announce(formatPlannerWeekStatus(week[0], week[6], plannedCount, weekOffset === 0));
+	}
 	function stepWeek(delta: number) {
 		weekOffset += delta;
 		if (weekOffset === 0) {
@@ -5540,10 +5560,12 @@
 			calendarScrollToken++;
 			calendarScrollPendingToken = 0;
 		}
+		announcePlannerWeek();
 	}
 	function showCurrentWeek() {
 		weekOffset = 0;
 		void scrollCalendarToDate(dateKey(new Date()), true);
+		announcePlannerWeek();
 	}
 	function readVisibleCalendarDate(): string | undefined {
 		if (
@@ -5980,6 +6002,16 @@
 	}
 	function choosePickedRecipe(recipe: Recipe) {
 		if (pickingForSlot && mealDate && isMealSlot(mealSlot)) {
+			const slotPickError = validatePlannerSlotPick({
+				date: mealDate,
+				todayKey: dateKey(new Date()),
+				mealCount: kitchen.meals.length,
+				maxMeals: MAX_MEALS
+			});
+			if (slotPickError) {
+				notify(slotPickError);
+				return;
+			}
 			const scheduledDate = mealDate;
 			const scheduledSlot = mealSlot;
 			const servings = isValidServings(recipe.servings) ? recipe.servings : 2;
@@ -5992,20 +6024,18 @@
 			};
 			kitchen = upsertMeal(kitchen, created);
 			refreshActiveScopes();
+			const savedMeal = kitchen.meals.find((entry) => entry.id === created.id);
+			const appliedSnapshot: Meal | null = savedMeal ? { ...$state.snapshot(savedMeal) } : null;
 			finishScheduledMeal(scheduledDate);
 			notify(`${recipe.title} scheduled.`, () => {
-				const existing = kitchen.meals.find((entry) => entry.id === created.id);
-				if (!existing) return;
-				let next = deleteMeal(kitchen, created.id);
-				if (existing.date !== scheduledDate) {
-					next = refreshMealPlanScopes(
-						next,
-						affectedMealPlanScopes(next.shopping, [scheduledDate])
-					);
+				const restored = undoScheduledMeal(kitchen, appliedSnapshot);
+				if (restored) {
+					kitchen = restored;
+					refreshActiveScopes();
+					pruneEditingShoppingState();
+				} else {
+					notify(MEAL_PLAN_CHANGED_MESSAGE);
 				}
-				kitchen = next;
-				refreshActiveScopes();
-				pruneEditingShoppingState();
 			});
 			return;
 		}
@@ -6111,25 +6141,32 @@
 					kitchen.shopping = previousShopping;
 					trackedScopes = activeMealPlanScopes(previousShopping);
 				} else {
-					const next = upsertMeal(kitchen, previousMeal, undefined, { preserveSample: true });
-					kitchen = next;
+					const restored = undoEditedMeal(kitchen, previousMeal, appliedSnapshot);
+					if (!restored) {
+						notify(MEAL_PLAN_CHANGED_MESSAGE);
+						return;
+					}
+					kitchen = restored;
 					refreshActiveScopes();
 				}
 				pruneEditingShoppingState();
 				weekOffset = weekOffsetForDate(previousMeal.date);
 				void scrollCalendarToDate(previousMeal.date);
 			} else {
-				notify('Meal plan changed again. Review the current schedule before editing.');
+				notify(MEAL_PLAN_CHANGED_MESSAGE);
 			}
 		});
 	}
 	function openCookDialog(meal: Meal) {
-		if (meal.completedAt) return;
+		const current = kitchen.meals.find((item) => item.id === meal.id) ?? meal;
+		if (meal.completedAt || current.completedAt) return;
 		const trigger = activeFocusedElement();
 		resetMealDialogState();
-		cookingMealId = meal.id;
-		cookingRecipeId = meal.recipeId;
-		cookingServings = meal.servings;
+		cookingMealId = current.id;
+		cookingRecipeId = current.recipeId;
+		cookingServings = isValidServings(current.servings)
+			? current.servings
+			: Math.min(MAX_SERVINGS, Math.max(1, Math.round(current.servings || 1)));
 		deductPantry = false;
 		leftoverServings = 0;
 		formSubmitted = false;
@@ -6171,6 +6208,13 @@
 			? kitchen.meals.find((item) => item.id === cookingMealId)
 			: undefined;
 		if (cookingMealId && !scheduledMeal) return;
+		if (scheduledMeal?.completedAt) {
+			formSubmitted = false;
+			resetMealDialogState();
+			if (modal === 'cookMeal') openModal('');
+			notify('This meal was already marked cooked.');
+			return;
+		}
 
 		const recipeId = scheduledMeal?.recipeId ?? cookingRecipeId;
 		if (!recipeId) return;
@@ -6187,18 +6231,12 @@
 				: { meal: undefined, error: '' };
 
 		if (
-			(!scheduledMeal &&
-				(validatePlannedServings(cookingServings) || typeof cookingServings !== 'number')) ||
-			plannedTarget.error ||
-			validateLeftoverServings(
+			!validateCookCompletionForm({
+				cookingServings,
 				leftoverServings,
-				scheduledMeal
-					? scheduledMeal.servings
-					: typeof cookingServings === 'number' && isValidServings(cookingServings)
-						? cookingServings
-						: MAX_SERVINGS
-			) ||
-			typeof leftoverServings !== 'number'
+				plannedTargetError: plannedTarget.error,
+				fallbackServings: scheduledMeal?.servings
+			})
 		) {
 			formSubmitted = true;
 			await tick();
@@ -6208,13 +6246,18 @@
 		formSubmitted = false;
 		const customizedBefore = customizedMealPlanIds(kitchen.shopping);
 		const returnTarget = modalReturnFocus;
-		const targetServings = scheduledMeal ? scheduledMeal.servings : Math.round(cookingServings!);
+		const targetServings = Math.round(cookingServings as number);
 		const mealToComplete = scheduledMeal ?? plannedTarget.meal;
+		const beforeCook = {
+			meals: kitchen.meals,
+			pantry: kitchen.pantry,
+			shopping: kitchen.shopping
+		};
 
 		if (mealToComplete) {
 			const previousShopping = kitchen.shopping;
 			let nextKitchen = kitchen;
-			if (!scheduledMeal && mealToComplete.servings !== targetServings) {
+			if (mealToComplete.servings !== targetServings) {
 				nextKitchen = upsertMeal(
 					nextKitchen,
 					{ ...mealToComplete, servings: targetServings },
@@ -6224,7 +6267,7 @@
 			}
 			kitchen = completeMeal(nextKitchen, mealToComplete.id, {
 				deductPantry,
-				leftoverServings: Math.round(leftoverServings)
+				leftoverServings: Math.round(leftoverServings as number)
 			});
 			refreshActiveScopes(affectedMealPlanScopes(previousShopping, [mealToComplete.date]));
 		} else {
@@ -6232,7 +6275,7 @@
 				kitchen = completeRecipe(kitchen, recipeId, {
 					servings: targetServings,
 					deductPantry,
-					leftoverServings: Math.round(leftoverServings)
+					leftoverServings: Math.round(leftoverServings as number)
 				});
 			} catch (e) {
 				notify((e as Error).message);
@@ -6241,6 +6284,7 @@
 			if (deductPantry) refreshActiveScopes();
 		}
 
+		const cookUndoSnapshot = captureCookUndoSnapshot(beforeCook, kitchen, mealToComplete?.id);
 		pruneEditingShoppingState();
 		const retired = countRetiredIds(customizedBefore, kitchen.shopping);
 		cookingSteps[sessionKeyForRecipe(recipeId)] = [];
@@ -6258,7 +6302,19 @@
 		notify(
 			recipe
 				? `Marked cooked. How did you like ${recipe.title}?${retiredCustomizedClause(retired)}`
-				: `Meal marked cooked${retiredCustomizedClause(retired)}.`
+				: `Meal marked cooked${retiredCustomizedClause(retired)}.`,
+			cookUndoSnapshot
+				? () => {
+						const restored = undoCookCompletion(kitchen, cookUndoSnapshot);
+						if (restored) {
+							kitchen = restored;
+							trackedScopes = activeMealPlanScopes(restored.shopping);
+							pruneEditingShoppingState();
+						} else {
+							notify(KITCHEN_CHANGED_MESSAGE);
+						}
+					}
+				: undefined
 		);
 	}
 	async function restockPantryItems(selectedIds?: string[]) {
@@ -6357,8 +6413,8 @@
 			await focusInvalidMealField();
 			return;
 		}
-		if (kitchen.meals.length >= 1000) {
-			notify('This proposal exceeds the kitchen storage limit. Please make room first.');
+		if (!hasPlannerMealCapacity(kitchen.meals.length, MAX_MEALS)) {
+			notify(MEAL_STORAGE_LIMIT_MESSAGE);
 			return;
 		}
 		formSubmitted = false;
@@ -6376,14 +6432,13 @@
 		const appliedSnapshot: Meal | null = savedMeal ? { ...$state.snapshot(savedMeal) } : null;
 		finishScheduledMeal(scheduledDate);
 		notify('Meal scheduled.', () => {
-			const existing = kitchen.meals.find((entry) => entry.id === created.id);
-			if (appliedSnapshot && mealMatchesSnapshot(existing, appliedSnapshot)) {
-				const next = deleteMeal(kitchen, created.id);
-				kitchen = next;
+			const restored = undoScheduledMeal(kitchen, appliedSnapshot);
+			if (restored) {
+				kitchen = restored;
 				refreshActiveScopes();
 				pruneEditingShoppingState();
 			} else {
-				notify('Meal plan changed again. Review the current schedule before editing.');
+				notify(MEAL_PLAN_CHANGED_MESSAGE);
 			}
 		});
 	}
@@ -8621,6 +8676,7 @@
 													</div>
 												</div>{/if}{/each}<button
 											class="add-meal"
+											disabled={isPastPlannerDate(dayKey, todayKey)}
 											onclick={() => openRecipePicker({ date: dayKey, slot })}
 											aria-label={`Plan ${slot} for ${day.toDateString()}`}
 											><Plus size={17} /></button
@@ -8631,7 +8687,9 @@
 				<section class="cooked-history">
 					<div class="section-line">
 						<h2>Cooked history</h2>
-						<span class="muted">{completedMeals.length} meals</span>
+						<span class="muted"
+							>{`${renderableCompletedMeals.length} ${renderableCompletedMeals.length === 1 ? 'meal' : 'meals'}`}</span
+						>
 					</div>
 					{#if renderableCompletedMeals.length}<div class="cooked-history-list">
 							{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = recipesById.get(
@@ -9624,6 +9682,16 @@
 			</div>
 		{:else if modal === 'editMeal'}
 			{@const editingMeal = kitchen.meals.find((meal) => meal.id === editingMealId)}
+			{@const editMealRecipes = visiblePlannerRecipes(
+				kitchen.recipes,
+				editingMeal?.recipeId || editingMealRecipeId
+			)}
+			{@const selectedEditRecipe = recipesById.get(
+				editingMealRecipeId || editingMeal?.recipeId || ''
+			)}
+			{@const editMealConflict = selectedEditRecipe
+				? evaluateRecipeConflicts(selectedEditRecipe, kitchen.preferences)
+				: null}
 			{@const editMealMinDate = minPlannerMealDate(
 				dateKey(new Date()),
 				editingMealOriginalDate || editingMeal?.date
@@ -9633,12 +9701,16 @@
 				<FormField id="edit-meal-recipe" label="Recipe">
 					{#snippet children(field)}
 						<select bind:value={editingMealRecipeId} {...field}>
-							{#each kitchen.recipes as recipe (recipe.id)}
+							{#each editMealRecipes as recipe (recipe.id)}
 								<option value={recipe.id}>{recipe.title}</option>
 							{/each}
 						</select>
 					{/snippet}
 				</FormField>
+				{#if editMealConflict?.hasConflict}<p class="picker-conflict-warning">
+						<span class="conflict-pill">{editMealConflict.badge}</span>
+						{editMealConflict.summary} · Check labels
+					</p>{/if}
 				{@render mealPlanFields('edit-meal', editMealMinDate)}
 				<div class="dialog-actions">
 					<button type="button" class="secondary" onclick={closeDialog}>Cancel</button><button
@@ -9657,28 +9729,28 @@
 			{@const displayCookServings =
 				typeof cookingServings === 'number' && isValidServings(cookingServings)
 					? cookingServings
-					: (cookingRecipe?.servings ?? 1)}
+					: (cookingMeal?.servings ?? cookingRecipe?.servings ?? 1)}
 			<h2>Mark meal cooked</h2>
 			<p class="muted">{cookingRecipe?.title}</p>
 			<form novalidate bind:this={dialogFormEl} onsubmit={markMealCooked}>
-				{#if !cookingMeal}<FormField
-						id="cook-servings"
-						label="Servings cooked"
-						help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
-						error={cookingServingsError}
-						alert
-					>
-						{#snippet children(field)}
-							<input
-								type="number"
-								min="1"
-								max={MAX_SERVINGS}
-								step="1"
-								bind:value={cookingServings}
-								{...field}
-							/>
-						{/snippet}
-					</FormField>{/if}
+				<FormField
+					id="cook-servings"
+					label="Servings cooked"
+					help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
+					error={cookingServingsError}
+					alert
+				>
+					{#snippet children(field)}
+						<input
+							type="number"
+							min="1"
+							max={MAX_SERVINGS}
+							step="1"
+							bind:value={cookingServings}
+							{...field}
+						/>
+					{/snippet}
+				</FormField>
 				{#if !cookingMeal && (plannedCookMealId || completeTodaysPlan)}<label
 						class="cook-option"
 						for="cook-todays-plan"
@@ -9713,10 +9785,9 @@
 						bind:checked={deductPantry}
 					/><span
 						><b>Deduct ingredients from pantry</b><small id="cook-deduct-help"
-							>Uses {cookingMeal
-								? 'the planned serving amount'
-								: `${displayCookServings} cooked ${displayCookServings === 1 ? 'serving' : 'servings'}`}
-							and available matching stock.</small
+							>Uses {displayCookServings} cooked {displayCookServings === 1
+								? 'serving'
+								: 'servings'} and available matching stock.</small
 						></span
 					></label
 				>
@@ -9747,9 +9818,16 @@
 			</form>
 		{:else if modal === 'plan'}
 			{@const planMinDate = minPlannerMealDate(dateKey(new Date()))}
+			{@const planConflict = plannedRecipe
+				? evaluateRecipeConflicts(plannedRecipe, kitchen.preferences)
+				: null}
 			<h2>Schedule a recipe</h2>
 			<p class="muted">{plannedRecipe?.title}</p>
 			<form novalidate bind:this={dialogFormEl} onsubmit={addMeal}>
+				{#if planConflict?.hasConflict}<p class="picker-conflict-warning">
+						<span class="conflict-pill">{planConflict.badge}</span>
+						{planConflict.summary} · Check labels
+					</p>{/if}
 				{@render mealPlanFields('plan', planMinDate)}
 				<button type="submit" class="primary full"
 					><CalendarDays size={17} /> Put it on the calendar</button
@@ -10674,15 +10752,19 @@
 		letter-spacing: 0.5px;
 		text-transform: uppercase;
 	}
-	.pick-list small.picker-conflict-warning {
-		display: inline-flex;
+	.picker-conflict-warning {
+		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 5px;
-		margin-top: 6px;
+		margin: 4px 0 12px;
 		color: var(--danger-ink);
 		font-size: 12px;
 		line-height: 1.45;
+	}
+	.pick-list small.picker-conflict-warning {
+		display: inline-flex;
+		margin: 6px 0 0;
 	}
 	.staged-scan {
 		display: flex;

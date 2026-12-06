@@ -1363,7 +1363,7 @@ button.recipe-badge.active,
 	color: var(--icon-subtle);
 	border: 1px dashed var(--control-border);
 }
-.add-meal:hover {
+.add-meal:hover:not(:disabled):not([aria-disabled='true']) {
 	background: var(--wash);
 }
 .calendar-meal {
