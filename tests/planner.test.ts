@@ -361,6 +361,18 @@ function injectPlannerHook(svelteSource: string): string {
 		set kitchenLoaded(value: boolean) { kitchenLoaded = value; },
 		get recipes() { return recipes; },
 		get facetPickerOptions() { return facetPickerOptions; },
+		get facetPickerValue() { return facetPickerValue; },
+		get facetPickerFallback() { return facetPickerFallback; },
+		get query() { return query; },
+		set query(value: string) { query = value; },
+		get filter() { return filter; },
+		set filter(value: string) { filter = value; },
+		get showHiddenRecipes() { return showHiddenRecipes; },
+		set showHiddenRecipes(value: boolean) { showHiddenRecipes = value; },
+		get hideConflictingRecipes() { return hideConflictingRecipes; },
+		set hideConflictingRecipes(value: boolean) { hideConflictingRecipes = value; },
+		get priorityPantryIds() { return priorityPantryIds; },
+		set priorityPantryIds(value: string[]) { priorityPantryIds = value; },
 		get selectedTags() { return selectedTags; },
 		set selectedTags(value: string[]) { selectedTags = value; },
 		get selectedCuisine() { return selectedCuisine; },
@@ -370,10 +382,15 @@ function injectPlannerHook(svelteSource: string): string {
 			sortByView[view] = sort;
 		},
 		get activeRecipeFilters() { return activeRecipeFilters; },
+		get statusAnnouncement() { return statusStore.state.buffers[statusStore.state.activeSlot]; },
+		saveRecipe,
 		selectFacetOption,
 		applyTagBadge,
 		applyCuisineBadge,
 		removeTagFilter,
+		clearCuisineFilter,
+		announceRecipeFilter,
+		resolveRecipeDetailFallbackFocus,
 		resetRecipeFilters,
 		get shoppingRangeOpen() { return shoppingRangeOpen; },
 		set shoppingRangeOpen(value: boolean) { shoppingRangeOpen = value; },
@@ -694,6 +711,13 @@ type PlannerHarnessApi = {
 		detail?: string;
 		selected?: boolean;
 	}>;
+	readonly facetPickerValue: string;
+	readonly facetPickerFallback: string;
+	query: string;
+	filter: string;
+	showHiddenRecipes: boolean;
+	hideConflictingRecipes: boolean;
+	priorityPantryIds: string[];
 	selectedTags: string[];
 	selectedCuisine: string;
 	readonly sortByView: Record<
@@ -705,10 +729,15 @@ type PlannerHarnessApi = {
 		sort: 'recommended' | 'title' | 'time' | 'rating' | 'recent'
 	) => void;
 	readonly activeRecipeFilters: boolean;
+	readonly statusAnnouncement: string;
+	saveRecipe: (recipe: Recipe) => void;
 	selectFacetOption: (optionId: string) => void;
 	applyTagBadge: (tag: string, fromDetail?: boolean) => void;
 	applyCuisineBadge: (cuisine: string, fromDetail?: boolean) => void;
 	removeTagFilter: (tag: string) => void;
+	clearCuisineFilter: () => void;
+	announceRecipeFilter: (debounced?: boolean) => void;
+	resolveRecipeDetailFallbackFocus: () => HTMLElement | null;
 	resetRecipeFilters: () => void;
 	shoppingRangeOpen: boolean;
 	shoppingRangeStart: string;
@@ -6868,4 +6897,285 @@ test('+page.svelte planner shopping omits past uncompleted meals on Saturday, bu
 	});
 	assert.match(shoppingHtml, /baby spinach/);
 	assert.match(shoppingHtml, /Meal plan/);
+});
+
+test('browse helpers consolidate bookmark recency, detail badge toggles, cross-view handoffs, contextual facets, generate resets, and polite announcements', async () => {
+	let activeChipEl: HTMLElement | null = null;
+	let searchInputEl: HTMLElement | null = null;
+	let focusedTarget: string | null = null;
+
+	const makeFocusable = (name: string): HTMLElement =>
+		({
+			id: name,
+			isConnected: true,
+			disabled: false,
+			hasAttribute: () => false,
+			closest: () => null,
+			focus: () => {
+				focusedTarget = name;
+			}
+		}) as unknown as HTMLElement;
+
+	searchInputEl = makeFocusable('search-input');
+
+	const generatedRecipe = {
+		...makeRecipe('gen-new', 'Generated Herb Pasta'),
+		cuisine: 'Italian',
+		tags: ['pasta', 'quick'],
+		saved: false
+	};
+
+	const harness = createReactivePlanner({
+		querySelector: (selector: string) => {
+			if (selector === '.active-filter-chip') return activeChipEl;
+			if (selector === '.search-box input') return searchInputEl;
+			return null;
+		},
+		fetch: async (input) => {
+			const url = String(input);
+			if (url === '/api/ai' || url.endsWith('/api/ai')) {
+				return Response.json({ recipes: [generatedRecipe] });
+			}
+			if (url.startsWith('/api/models')) {
+				return Response.json({ providers: [] });
+			}
+			return Response.json({ ok: true });
+		}
+	});
+
+	try {
+		const { api } = harness;
+		await new Promise((resolve) => setImmediate(resolve));
+		const rOld = {
+			...makeRecipe('r-old', 'Zucchini Soup'),
+			cuisine: 'Mediterranean',
+			tags: ['vegetarian', 'quick'],
+			time: 20,
+			saved: true,
+			sampleSaved: true
+		};
+		const rMid = {
+			...makeRecipe('r-mid', 'Chickpea Stew'),
+			cuisine: 'Mediterranean',
+			tags: ['vegetarian', 'stew'],
+			time: 50,
+			saved: false,
+			sampleSaved: false
+		};
+		const rConflict = {
+			...makeRecipe('r-conflict', 'Shrimp Orzo'),
+			cuisine: 'Mediterranean',
+			tags: ['vegetarian', 'seafood'],
+			time: 18,
+			ingredients: [{ name: 'shrimp', quantity: 200, unit: 'g' }],
+			saved: true
+		};
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			preferences: {
+				...dataMod.createNewUserState().preferences,
+				allergies: 'shellfish'
+			},
+			recipes: [rOld, rMid, rConflict]
+		};
+		api.page = 'saved';
+		api.setViewSort('saved', 'recent');
+		svelteClient.flush();
+
+		// 1. Bookmarking moves newly saved recipe to index 0 (first under Recently added) and drops sampleSaved; unbookmarking updates in place
+		api.saveRecipe(rMid);
+		svelteClient.flush();
+		assert.deepEqual(
+			api.kitchen.recipes.map((r) => r.id),
+			['r-mid', 'r-old', 'r-conflict']
+		);
+		assert.equal('sampleSaved' in api.kitchen.recipes[0]!, false);
+		assert.deepEqual(
+			api.recipes.map((r) => r.id),
+			['r-mid', 'r-old', 'r-conflict']
+		);
+
+		api.saveRecipe(rConflict);
+		svelteClient.flush();
+		assert.deepEqual(
+			api.kitchen.recipes.map((r) => r.id),
+			['r-mid', 'r-old', 'r-conflict']
+		);
+		assert.equal(api.kitchen.recipes[2]?.saved, false);
+
+		// 2. Contextual facet counts reflect active query, filter, and hideConflictingRecipes, and 2+ filters set fallback placeholder
+		api.page = 'discover';
+		api.filter = 'Quick & easy';
+		api.hideConflictingRecipes = true;
+		api.announceRecipeFilter(false);
+		svelteClient.flush();
+		assert.equal(api.statusAnnouncement, '1 recipe shown.');
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'cuisine:mediterranean')?.detail,
+			'Cuisine · 1 recipe'
+		);
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'tag:stew'),
+			undefined
+		);
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'tag:seafood'),
+			undefined
+		);
+
+		api.selectedCuisine = 'Mediterranean';
+		api.selectedTags = ['vegetarian'];
+		svelteClient.flush();
+		assert.equal(api.facetPickerValue, '');
+		assert.equal(api.facetPickerFallback, '2 filters active');
+
+		// Removing active cuisine chip announces updated result count politely
+		api.clearCuisineFilter();
+		svelteClient.flush();
+		assert.equal(api.selectedCuisine, '');
+		assert.equal(api.statusAnnouncement, '1 recipe shown.');
+
+		// 3. RecipeDetail badge clicks toggle active filters off and restore focus via fallbackFocus when opener unmounts
+		api.selectedCuisine = 'Mediterranean';
+		api.selectedId = 'r-old';
+		svelteClient.flush();
+		api.applyCuisineBadge('Mediterranean', true);
+		svelteClient.flush();
+		assert.equal(api.selectedId, null);
+		assert.equal(api.selectedCuisine, '');
+
+		api.selectedId = 'r-old';
+		svelteClient.flush();
+		api.applyTagBadge('vegetarian', true);
+		svelteClient.flush();
+		assert.equal(api.selectedId, null);
+		assert.deepEqual([...api.selectedTags], []);
+
+		// Fallback focus prioritizes .active-filter-chip when chips remain, otherwise .search-box input
+		activeChipEl = makeFocusable('active-chip');
+		assert.equal(api.resolveRecipeDetailFallbackFocus(), activeChipEl);
+		activeChipEl = null;
+		assert.equal(api.resolveRecipeDetailFallbackFocus(), searchInputEl);
+
+		const { focusTrap } = await import('../src/lib/focus.ts');
+		const unmountedOpener = {
+			...makeFocusable('unmounted-opener'),
+			isConnected: false
+		} as unknown as HTMLElement;
+		const dialogNode = {
+			isConnected: true,
+			querySelector: () => null,
+			querySelectorAll: () => [],
+			contains: () => false,
+			closest: () => null,
+			hasAttribute: () => false,
+			removeAttribute: () => {},
+			focus: () => {},
+			addEventListener: () => {},
+			removeEventListener: () => {}
+		} as unknown as HTMLElement;
+
+		const prevDocument = (globalThis as { document?: unknown }).document;
+		const stubDocument = {
+			body: { style: { overflow: '' } },
+			documentElement: {},
+			activeElement: null as unknown
+		};
+		(globalThis as { document?: unknown }).document = stubDocument;
+		try {
+			activeChipEl = makeFocusable('active-chip');
+			focusedTarget = null;
+			const trapWithChip = focusTrap(dialogNode, {
+				returnFocus: unmountedOpener,
+				fallbackFocus: api.resolveRecipeDetailFallbackFocus
+			});
+			await Promise.resolve();
+			trapWithChip.destroy();
+			await Promise.resolve();
+			assert.equal(focusedTarget, 'active-chip');
+
+			activeChipEl = null;
+			focusedTarget = null;
+			const trapWithoutChip = focusTrap(dialogNode, {
+				returnFocus: unmountedOpener,
+				fallbackFocus: api.resolveRecipeDetailFallbackFocus
+			});
+			await Promise.resolve();
+			trapWithoutChip.destroy();
+			await Promise.resolve();
+			assert.equal(focusedTarget, 'search-input');
+		} finally {
+			if (prevDocument === undefined) {
+				delete (globalThis as { document?: unknown }).document;
+			} else {
+				(globalThis as { document?: unknown }).document = prevDocument;
+			}
+		}
+
+		// 4. Cross-view badge handoff from Meal planner clears stale query, filter, hideConflictingRecipes, and priorityPantryIds
+		api.page = 'planner';
+		api.query = 'stale-search-term';
+		api.filter = 'High protein';
+		api.hideConflictingRecipes = true;
+		api.priorityPantryIds = ['some-pantry-id'];
+		api.selectedId = 'r-mid';
+		svelteClient.flush();
+
+		api.applyTagBadge('stew', true);
+		svelteClient.flush();
+		assert.equal(api.page, 'discover');
+		assert.equal(api.query, '');
+		assert.equal(api.filter, 'For you');
+		assert.equal(api.hideConflictingRecipes, false);
+		assert.deepEqual([...api.priorityPantryIds], []);
+		assert.deepEqual([...api.selectedTags], ['stew']);
+		assert.deepEqual(
+			api.recipes.map((r) => r.id),
+			['r-mid']
+		);
+
+		// 5. generate() reuses resetRecipeFilterState() to clear stale query and hideConflictingRecipes
+		api.user = {
+			id: 'user-browse-gen',
+			householdId: 'home-browse-gen',
+			name: 'Ada Lovelace',
+			email: 'ada@example.test'
+		};
+		svelteClient.flush();
+		api.ready = true;
+		api.kitchenLoaded = true;
+		api.guestPersistenceReady = true;
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-test-key';
+		api.page = 'saved';
+		api.modal = 'generate';
+		api.query = 'leftover-query';
+		api.filter = 'Quick & easy';
+		api.hideConflictingRecipes = true;
+		api.showHiddenRecipes = true;
+		api.selectedCuisine = 'Mediterranean';
+		api.selectedTags = ['stew'];
+		api.priorityPantryIds = ['p-1'];
+		api.prompt = 'Quick pasta dinner';
+		svelteClient.flush();
+
+		await api.generate();
+		svelteClient.flush();
+		assert.equal(api.toast, 'Recipes generated.');
+		assert.equal(api.error, '');
+		assert.equal(api.modal, '');
+		assert.equal(api.page, 'discover');
+		assert.equal(api.query, '');
+		assert.equal(api.filter, 'For you');
+		assert.equal(api.hideConflictingRecipes, false);
+		assert.equal(api.showHiddenRecipes, false);
+		assert.equal(api.selectedCuisine, '');
+		assert.deepEqual([...api.selectedTags], []);
+		assert.deepEqual([...api.priorityPantryIds], []);
+		assert.equal(api.kitchen.recipes[0]?.id, 'gen-new');
+	} finally {
+		harness.dispose();
+	}
 });

@@ -57,7 +57,20 @@ export function resolvePickerValue({
 	filtering?: boolean;
 }): string {
 	if (filtering) return query;
+	if (!value) return '';
 	return options.find((option) => option.id === value)?.label || fallback;
+}
+
+export function resolvePickerPlaceholder({
+	placeholder,
+	value = '',
+	fallback = ''
+}: {
+	placeholder: string;
+	value?: string;
+	fallback?: string;
+}): string {
+	return !value && fallback ? fallback : placeholder;
 }
 
 export function filterPickerOptions(

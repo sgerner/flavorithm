@@ -3361,7 +3361,7 @@ export function upsertRecipe(
 	}
 	const recipes = previous
 		? state.recipes.map((item) => (item.id === updated.id ? updated : item))
-		: [...state.recipes, updated];
+		: [updated, ...state.recipes];
 
 	let next: AppState = { ...state, recipes, preferences };
 	if (!previous || nutritionNeedsRefresh) {

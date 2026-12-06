@@ -7,6 +7,7 @@ import {
 	filterPickerOptions,
 	focusPickerState,
 	inputPickerState,
+	resolvePickerPlaceholder,
 	resolvePickerValue,
 	stepPickerActive,
 	type PickerOption
@@ -190,4 +191,78 @@ test('Escape resets open and filtering state when active, and leaves collapsed s
 	const closedButFiltering = escapePickerState({ open: false, filtering: true });
 	assert.equal(closedButFiltering.handled, true);
 	assert.equal(closedButFiltering.state.filtering, false);
+});
+
+test('multi-filter fallback renders via placeholder while keeping blurred and focused input values empty', () => {
+	const basePlaceholder = 'Filter by tag or cuisine';
+
+	// 2+ active filters pass value='' and fallback='2 filters active'
+	assert.equal(
+		resolvePickerValue({
+			options,
+			value: '',
+			fallback: '2 filters active',
+			query: '',
+			filtering: false
+		}),
+		''
+	);
+	assert.equal(
+		resolvePickerPlaceholder({
+			placeholder: basePlaceholder,
+			value: '',
+			fallback: '2 filters active'
+		}),
+		'2 filters active'
+	);
+
+	// Focusing without typing keeps input empty and lists all non-searchOnly options
+	const focused = focusPickerState();
+	assert.equal(
+		resolvePickerValue({
+			options,
+			value: '',
+			fallback: '2 filters active',
+			query: focused.query,
+			filtering: focused.filtering
+		}),
+		''
+	);
+	assert.deepEqual(
+		filterPickerOptions(options, '', focused.filtering).map((option) => option.id),
+		['chatgpt', 'openai', 'anthropic']
+	);
+
+	// Typing into the multi-filter combobox displays the typed query
+	const typed = inputPickerState('open');
+	assert.equal(
+		resolvePickerValue({
+			options,
+			value: '',
+			fallback: '2 filters active',
+			query: typed.query,
+			filtering: typed.filtering
+		}),
+		'open'
+	);
+
+	// Single active filter uses base placeholder and displays matched option label
+	assert.equal(
+		resolvePickerPlaceholder({
+			placeholder: basePlaceholder,
+			value: 'openai',
+			fallback: ''
+		}),
+		basePlaceholder
+	);
+	assert.equal(
+		resolvePickerValue({
+			options,
+			value: 'openai',
+			fallback: '',
+			query: '',
+			filtering: false
+		}),
+		'OpenAI'
+	);
 });

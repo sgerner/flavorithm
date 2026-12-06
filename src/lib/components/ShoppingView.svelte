@@ -15,6 +15,7 @@
 		deleteShoppingItem,
 		filterShoppingItems,
 		normalizeShoppingItem,
+		revertShoppingItem,
 		resolveShoppingFilter,
 		restoreShoppingItem,
 		setShoppingItemChecked,
@@ -70,6 +71,7 @@
 		onRemoveItem,
 		onStartEdit,
 		onFinishEdit,
+		onCancelEdit,
 		onSelectSource,
 		onClearScope,
 		onOpenAttributionRecipe
@@ -109,6 +111,7 @@
 		onRemoveItem?: (item: AppState['shopping'][number]) => void | Promise<void>;
 		onStartEdit?: (item: AppState['shopping'][number]) => void | Promise<void>;
 		onFinishEdit?: (item: AppState['shopping'][number]) => void | Promise<void>;
+		onCancelEdit?: (item: AppState['shopping'][number]) => void | Promise<void>;
 		onSelectSource?: (sourceKey: string) => void;
 		onClearScope?: () => void;
 		onOpenAttributionRecipe?: (dish: ShoppingDishLink) => void;
@@ -191,6 +194,19 @@
 		}
 		const id = item.id;
 		applyShoppingEdit(item);
+		clearEditingShoppingState();
+		await tick();
+		focusFirstMatching(shoppingFocusSelectors(id, 'edit'), activeFocusDoc());
+	}
+
+	async function cancelEditingShoppingItem(item: AppState['shopping'][number]) {
+		if (onCancelEdit) {
+			await onCancelEdit(item);
+			return;
+		}
+		const id = editingShoppingId;
+		if (id !== item.id) return;
+		if (editingShoppingSnapshot) revertShoppingItem(item, editingShoppingSnapshot);
 		clearEditingShoppingState();
 		await tick();
 		focusFirstMatching(shoppingFocusSelectors(id, 'edit'), activeFocusDoc());
@@ -411,61 +427,78 @@
 							void finishEditingShoppingItem(item);
 						}}
 					>
-						<div class="shopping-item-edit">
-							<input
-								class="shopping-name"
-								data-shopping-name={item.id}
-								aria-label="Shopping item name"
-								bind:value={
-									() => editingShoppingDraft?.name ?? '',
-									(value) => {
-										if (editingShoppingDraft) editingShoppingDraft.name = value;
+						<div class="shopping-edit-fields" role="group" aria-label={item.name}>
+							<div class="shopping-edit-field shopping-edit-name">
+								<label for={`shopping-name-${item.id}`} aria-label={`Item name for ${item.name}`}>Item</label>
+								<input
+									id={`shopping-name-${item.id}`}
+									class="shopping-name"
+									data-shopping-name={item.id}
+									bind:value={
+										() => editingShoppingDraft?.name ?? '',
+										(value) => {
+											if (editingShoppingDraft) editingShoppingDraft.name = value;
+										}
 									}
-								}
-								maxlength="200"
-								onblur={() => {
-									if (editingShoppingId === item.id) applyShoppingEdit(item);
-								}}
-							/><small class="shopping-source">{row.attribution.label}</small>
+									maxlength="200"
+									onblur={() => {
+										if (editingShoppingId === item.id) applyShoppingEdit(item);
+									}}
+								/>
+							</div>
+							<div class="shopping-edit-field">
+								<label for={`shopping-quantity-${item.id}`} aria-label={`Quantity of ${item.name}`}>Quantity</label>
+								<input
+									id={`shopping-quantity-${item.id}`}
+									data-shopping-quantity={item.id}
+									type="number"
+									min={MIN_SHOPPING_QUANTITY}
+									max={MAX_SHOPPING_QUANTITY}
+									step="any"
+									bind:value={
+										() => editingShoppingDraft?.quantity ?? null,
+										(value) => {
+											if (editingShoppingDraft) editingShoppingDraft.quantity = value;
+										}
+									}
+									onblur={() => {
+										if (editingShoppingId === item.id) applyShoppingEdit(item);
+									}}
+								/>
+							</div>
+							<div class="shopping-edit-field">
+								<label for={`shopping-unit-${item.id}`} aria-label={`Unit for ${item.name}`}>Unit</label>
+								<input
+									id={`shopping-unit-${item.id}`}
+									data-shopping-unit={item.id}
+									bind:value={
+										() => editingShoppingDraft?.unit ?? '',
+										(value) => {
+											if (editingShoppingDraft) editingShoppingDraft.unit = value;
+										}
+									}
+									maxlength="40"
+									onblur={() => {
+										if (editingShoppingId === item.id) applyShoppingEdit(item);
+									}}
+								/>
+							</div>
 						</div>
-						<span class="shopping-quantity"
-							><input
-								aria-label={`Quantity of ${item.name}`}
-								type="number"
-								min={MIN_SHOPPING_QUANTITY}
-								max={MAX_SHOPPING_QUANTITY}
-								step="any"
-								bind:value={
-									() => editingShoppingDraft?.quantity ?? null,
-									(value) => {
-										if (editingShoppingDraft) editingShoppingDraft.quantity = value;
-									}
-								}
-								onblur={() => {
-									if (editingShoppingId === item.id) applyShoppingEdit(item);
-								}}
-							/><input
-								aria-label={`Unit for ${item.name}`}
-								bind:value={
-									() => editingShoppingDraft?.unit ?? '',
-									(value) => {
-										if (editingShoppingDraft) editingShoppingDraft.unit = value;
-									}
-								}
-								maxlength="40"
-								onblur={() => {
-									if (editingShoppingId === item.id) applyShoppingEdit(item);
-								}}
-							/></span
-						>
-						<button
-							type="submit"
-							class="text-button"
-							use:focusHandoff={{
-								within: '.shopping-row',
-								target: '.shopping-quantity button'
-							}}>Done</button
-						>
+						<small class="shopping-source">{row.attribution.label}</small>
+						<div class="shopping-edit-actions">
+							<button type="submit" class="text-button shopping-done-button">Done</button>
+							<button
+								type="button"
+								class="text-button shopping-cancel-button"
+								onclick={() => void cancelEditingShoppingItem(item)}>Cancel</button
+							>
+							<button
+								type="button"
+								class="icon-button shopping-remove-button"
+								aria-label={`Remove ${item.name}`}
+								onclick={() => void removeShoppingItem(item)}><X size={15} /></button
+							>
+						</div>
 					</form>
 				{:else}
 					<div class="shopping-item-edit">
@@ -501,20 +534,20 @@
 							onclick={() => void startEditingShoppingItem(item)}>Edit</button
 						></span
 					>
+					<button
+						type="button"
+						class="icon-button"
+						data-shopping-remove={item.id}
+						aria-label={`Remove ${item.name}`}
+						use:focusHandoff={{
+							row: '.shopping-row',
+							target: '[data-shopping-edit], :scope > .icon-button',
+							fallback:
+								'[data-shopping-complete-transfer], [data-shopping-browse], [data-shopping-quick-add]'
+						}}
+						onclick={() => void removeShoppingItem(item)}><X size={15} /></button
+					>
 				{/if}
-				<button
-					type="button"
-					class="icon-button"
-					data-shopping-remove={item.id}
-					aria-label={`Remove ${item.name}`}
-					use:focusHandoff={{
-						row: '.shopping-row',
-						target: '[data-shopping-edit], :scope > .icon-button',
-						fallback:
-							'[data-shopping-complete-transfer], [data-shopping-browse], [data-shopping-quick-add]'
-					}}
-					onclick={() => void removeShoppingItem(item)}><X size={15} /></button
-				>
 			</div>{/each}{#if !kitchen.shopping.length}<div class="empty-state">
 				<ShoppingBasket size={40} />
 				<h2>Your shopping list is empty</h2>
@@ -589,6 +622,34 @@
 	}
 	.shopping-edit-form {
 		display: contents;
+	}
+	.shopping-edit-fields {
+		flex: 1 1 320px;
+		min-width: 0;
+		display: flex;
+		align-items: end;
+		gap: 8px;
+	}
+	.shopping-edit-field {
+		min-width: 70px;
+		flex: 0 1 110px;
+		display: flex;
+		flex-direction: column;
+		gap: 3px;
+	}
+	.shopping-edit-name {
+		min-width: 110px;
+		flex: 1 1 160px;
+	}
+	.shopping-edit-field label {
+		padding-left: 5px;
+		color: var(--muted);
+		font-size: 11px;
+	}
+	.shopping-edit-actions {
+		display: flex;
+		align-items: center;
+		gap: 4px;
 	}
 	.shopping-item-edit {
 		min-width: 100px;
