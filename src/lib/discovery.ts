@@ -3230,10 +3230,7 @@ const SOUTHEAST_ASIAN_CUISINES = new Set([
 	'singaporean'
 ]);
 
-/** Return similarity weight in [0, 1] between a preferred cuisine choice and a recipe cuisine label. */
-export function cuisineMatchWeight(preferred: string, recipeCuisine: string): number {
-	const left = canonicalCuisine(preferred);
-	const right = canonicalCuisine(recipeCuisine);
+function canonicalCuisineMatchWeight(left: string, right: string): number {
 	if (!left || !right) return 0;
 	if (left === right) return 1;
 
@@ -3263,6 +3260,11 @@ export function cuisineMatchWeight(preferred: string, recipeCuisine: string): nu
 	return 0;
 }
 
+/** Return similarity weight in [0, 1] between a preferred cuisine choice and a recipe cuisine label. */
+export function cuisineMatchWeight(preferred: string, recipeCuisine: string): number {
+	return canonicalCuisineMatchWeight(canonicalCuisine(preferred), canonicalCuisine(recipeCuisine));
+}
+
 /** Format saved cooking time, complexity, cuisines, dietary style, and allergy exclusions for display. */
 export function formatSavedPreferencesSummary(
 	preferences: Pick<Preferences, 'maxTime' | 'complexity' | 'cuisines' | 'diet' | 'allergies'>
@@ -3281,12 +3283,35 @@ export function formatSavedPreferencesSummary(
 	return `${preferences.maxTime} minutes · ${preferences.complexity} · ${cuisinesLabel} · ${resolvedDietLabel} · ${allergiesLabel}`;
 }
 
-function recipeSatisfiesDietTag(recipeTags: readonly string[], diet: string): boolean {
-	const tags = new Set(recipeTags.map((tag) => normalizeDiet(tag)));
-	if (tags.has(diet)) return true;
-	if (diet === 'vegetarian' && tags.has('vegan')) return true;
-	if (diet === 'pescatarian' && (tags.has('vegan') || tags.has('vegetarian'))) return true;
-	if (diet === 'dairy-free' && tags.has('vegan')) return true;
+function cachedStringTransform(
+	cache: Map<string, string>,
+	value: string,
+	transform: (raw: string) => string
+): string {
+	let cached = cache.get(value);
+	if (cached === undefined) {
+		cached = transform(value);
+		cache.set(value, cached);
+	}
+	return cached;
+}
+
+function recipeSatisfiesDietTag(
+	recipeTags: readonly string[],
+	diet: string,
+	dietTagCache: Map<string, string>
+): boolean {
+	for (const rawTag of recipeTags) {
+		const tag = cachedStringTransform(dietTagCache, rawTag, normalizeDiet);
+		if (tag === diet) return true;
+		if (
+			tag === 'vegan' &&
+			(diet === 'vegetarian' || diet === 'pescatarian' || diet === 'dairy-free')
+		) {
+			return true;
+		}
+		if (tag === 'vegetarian' && diet === 'pescatarian') return true;
+	}
 	return false;
 }
 
@@ -3305,12 +3330,102 @@ function recipeRating(recipe: Recipe, preferences: Preferences): number | undefi
 		: undefined;
 }
 
-type RatedRecipe = { recipe: Recipe; signal: number };
+const IGNORED_PREFERRED_DIFFICULTIES = new Set(['any', 'flexible', 'no preference']);
 
-function averageSignal(entries: RatedRecipe[], matches: (recipe: Recipe) => boolean): number {
-	const relevant = entries.filter(({ recipe }) => matches(recipe));
-	if (!relevant.length) return 0;
-	return relevant.reduce((sum, entry) => sum + entry.signal, 0) / relevant.length;
+type RatedSignalIndex = {
+	count: number;
+	signals: Float64Array;
+	cuisines: string[];
+	times: Float64Array;
+	difficultyAverages: Map<string, number>;
+	tagWordCount: number;
+	foldedTagToId: Map<string, number>;
+	rawTagToId: Map<string, number>;
+	tagBitmasks: Uint32Array[];
+	scratchTagMask: Uint32Array;
+	seenTagGeneration: Int32Array;
+	nextTagGeneration: number;
+	matchedTagIds: number[];
+	canonicalCuisineCache: Map<string, string>;
+	difficultyKeyCache: Map<string, string>;
+	dietTagCache: Map<string, string>;
+	cuisineSignalCache: Map<string, number>;
+	timeSignalCache: Map<number, number>;
+	preferredCuisines: string[];
+	maxTime: number | undefined;
+	preferredDifficulty: string;
+	diet: string;
+};
+
+function ratedCuisineSignal(candidateCuisine: string, rated: RatedSignalIndex): number {
+	if (!rated.count || !candidateCuisine) return 0;
+	const cached = rated.cuisineSignalCache.get(candidateCuisine);
+	if (cached !== undefined) return cached;
+	let sum = 0;
+	let matched = 0;
+	const { count, cuisines, signals } = rated;
+	for (let i = 0; i < count; i += 1) {
+		if (canonicalCuisineMatchWeight(cuisines[i], candidateCuisine) >= 0.85) {
+			sum += signals[i];
+			matched += 1;
+		}
+	}
+	const average = matched > 0 ? sum / matched : 0;
+	rated.cuisineSignalCache.set(candidateCuisine, average);
+	return average;
+}
+
+function averageMaskedSignal(signals: Float64Array, mask: Uint32Array, wordCount: number): number {
+	let sum = 0;
+	let matched = 0;
+	for (let w = 0; w < wordCount; w += 1) {
+		let bits = mask[w] | 0;
+		if (bits === 0) continue;
+		const base = w << 5;
+		while (bits !== 0) {
+			const lsb = bits & -bits;
+			sum += signals[base + 31 - Math.clz32(lsb)];
+			matched += 1;
+			bits ^= lsb;
+		}
+	}
+	return matched > 0 ? sum / matched : 0;
+}
+
+function ratedTagSignal(recipeTags: readonly string[], rated: RatedSignalIndex): number {
+	if (!rated.count || !recipeTags.length || !rated.tagBitmasks.length) return 0;
+	if (rated.nextTagGeneration === 0x7fffffff) {
+		rated.seenTagGeneration.fill(0);
+		rated.nextTagGeneration = 0;
+	}
+	const generation = ++rated.nextTagGeneration;
+	const { foldedTagToId, rawTagToId, seenTagGeneration, matchedTagIds, tagBitmasks, tagWordCount } =
+		rated;
+	matchedTagIds.length = 0;
+	for (const rawTag of recipeTags) {
+		let tagId = rawTagToId.get(rawTag);
+		if (tagId === undefined) {
+			tagId = foldedTagToId.get(foldAscii(rawTag)) ?? -1;
+			rawTagToId.set(rawTag, tagId);
+		}
+		if (tagId >= 0 && seenTagGeneration[tagId] !== generation) {
+			seenTagGeneration[tagId] = generation;
+			matchedTagIds.push(tagId);
+		}
+	}
+	if (!matchedTagIds.length) return 0;
+	if (matchedTagIds.length === 1) {
+		return averageMaskedSignal(rated.signals, tagBitmasks[matchedTagIds[0]], tagWordCount);
+	}
+	const combined = rated.scratchTagMask;
+	combined.set(tagBitmasks[matchedTagIds[0]]);
+	for (let k = 1; k < matchedTagIds.length; k += 1) {
+		const mask = tagBitmasks[matchedTagIds[k]];
+		for (let w = 0; w < tagWordCount; w += 1) {
+			combined[w] |= mask[w];
+		}
+	}
+	return averageMaskedSignal(rated.signals, combined, tagWordCount);
 }
 
 function pantryScores(
@@ -3325,22 +3440,27 @@ function pantryScores(
 	};
 }
 
-function learnedTimeSignal(recipe: Recipe, rated: RatedRecipe[]): number {
-	const candidateTime = recipeHandsOnTime(recipe);
+function learnedTimeSignal(candidateTime: number, rated: RatedSignalIndex): number {
+	if (!rated.count) return 0;
+	const cached = rated.timeSignalCache.get(candidateTime);
+	if (cached !== undefined) return cached;
 	let weighted = 0;
-	for (const entry of rated) {
-		const distance = Math.abs(candidateTime - recipeHandsOnTime(entry.recipe));
+	const { count, times, signals } = rated;
+	for (let i = 0; i < count; i += 1) {
+		const distance = Math.abs(candidateTime - times[i]);
 		const weight = 1 / (1 + distance / 20);
-		weighted += entry.signal * weight;
+		weighted += signals[i] * weight;
 	}
-	return rated.length ? weighted / rated.length : 0;
+	const average = weighted / count;
+	rated.timeSignalCache.set(candidateTime, average);
+	return average;
 }
 
 function scoreRecipe(
 	recipe: Recipe,
 	pantryItems: PantryLotIndex,
 	preferences: Preferences,
-	rated: RatedRecipe[],
+	rated: RatedSignalIndex,
 	report: RecipeConflictReport,
 	now?: Date
 ): number {
@@ -3348,50 +3468,46 @@ function scoreRecipe(
 	const rating = recipeRating(recipe, preferences);
 	if (rating !== undefined) score += (rating - 3) * 5;
 
-	score +=
-		averageSignal(rated, (other) => cuisineMatchWeight(other.cuisine, recipe.cuisine) >= 0.85) *
-		4.5;
-	const candidateTags = new Set(recipe.tags.map(foldAscii));
-	score +=
-		averageSignal(rated, (other) => other.tags.some((tag) => candidateTags.has(foldAscii(tag)))) *
-		3;
-	score +=
-		averageSignal(
-			rated,
-			(other) => difficultyKey(other.difficulty) === difficultyKey(recipe.difficulty)
-		) * 2;
-	score += learnedTimeSignal(recipe, rated) * 2.5;
+	const candidateCuisine =
+		rated.count > 0 || rated.preferredCuisines.length > 0
+			? cachedStringTransform(rated.canonicalCuisineCache, recipe.cuisine, canonicalCuisine)
+			: '';
+	const candidateDifficulty =
+		rated.count > 0 || Boolean(rated.preferredDifficulty)
+			? cachedStringTransform(rated.difficultyKeyCache, recipe.difficulty, difficultyKey)
+			: '';
+	const activeTime = rated.count > 0 || rated.maxTime !== undefined ? recipeHandsOnTime(recipe) : 0;
 
-	const preferredCuisines = preferences.cuisines ?? [];
+	score += ratedCuisineSignal(candidateCuisine, rated) * 4.5;
+	score += ratedTagSignal(recipe.tags, rated) * 3;
+	score += (rated.difficultyAverages.get(candidateDifficulty) ?? 0) * 2;
+	score += learnedTimeSignal(activeTime, rated) * 2.5;
+
 	let bestCuisineMatch = 0;
-	for (const cuisine of preferredCuisines) {
-		const weight = cuisineMatchWeight(cuisine, recipe.cuisine);
-		if (weight > bestCuisineMatch) bestCuisineMatch = weight;
+	if (candidateCuisine) {
+		for (const preferredCuisine of rated.preferredCuisines) {
+			const weight = canonicalCuisineMatchWeight(preferredCuisine, candidateCuisine);
+			if (weight > bestCuisineMatch) bestCuisineMatch = weight;
+		}
 	}
 	score += bestCuisineMatch * 5;
 
-	if (Number.isFinite(preferences.maxTime) && preferences.maxTime > 0) {
-		const activeTime = recipeHandsOnTime(recipe);
-		if (activeTime <= preferences.maxTime) score += 2;
-		else
-			score -= Math.min(
-				6,
-				((activeTime - preferences.maxTime) / Math.max(15, preferences.maxTime)) * 6
-			);
+	if (rated.maxTime !== undefined) {
+		if (activeTime <= rated.maxTime) score += 2;
+		else score -= Math.min(6, ((activeTime - rated.maxTime) / Math.max(15, rated.maxTime)) * 6);
 	}
 
-	const preferredDifficulty = difficultyKey(preferences.complexity);
-	if (preferredDifficulty && !['any', 'flexible', 'no preference'].includes(preferredDifficulty)) {
-		if (preferredDifficulty === difficultyKey(recipe.difficulty)) score += 2.5;
+	if (rated.preferredDifficulty && rated.preferredDifficulty === candidateDifficulty) {
+		score += 2.5;
 	}
 
-	const diet = normalizeDiet(preferences.diet);
+	const diet = rated.diet;
 	if (diet !== 'none') {
 		const hasDietConflict =
 			report.dietCategories.length > 0 ||
 			(diet === 'gluten-free' && report.labelCheckItems.length > 0);
 		if (!hasDietConflict) {
-			score += recipeSatisfiesDietTag(recipe.tags, diet)
+			score += recipeSatisfiesDietTag(recipe.tags, diet, rated.dietTagCache)
 				? 6
 				: recipe.ingredients.length > 0
 					? 5
@@ -3412,11 +3528,113 @@ function scoreRecipe(
 	return score;
 }
 
-function ratedSignals(recipes: Recipe[], preferences: Preferences): RatedRecipe[] {
-	return recipes.flatMap((recipe) => {
+function ratedSignals(recipes: Recipe[], preferences: Preferences): RatedSignalIndex {
+	const canonicalCuisineCache = new Map<string, string>();
+	const difficultyKeyCache = new Map<string, string>();
+	const dietTagCache = new Map<string, string>();
+
+	const ratedRecipes: Recipe[] = [];
+	const rawSignals: number[] = [];
+	for (const recipe of recipes) {
 		const rating = recipeRating(recipe, preferences);
-		return rating === undefined ? [] : [{ recipe, signal: (rating - 3) / 2 }];
-	});
+		if (rating !== undefined) {
+			ratedRecipes.push(recipe);
+			rawSignals.push((rating - 3) / 2);
+		}
+	}
+
+	const count = ratedRecipes.length;
+	const signals = Float64Array.from(rawSignals);
+	const cuisines = new Array<string>(count);
+	const times = new Float64Array(count);
+	const difficultySums = new Map<string, { sum: number; count: number }>();
+	const tagWordCount = Math.ceil(count / 32);
+	const foldedTagToId = new Map<string, number>();
+	const rawTagToId = new Map<string, number>();
+	const tagBitmasks: Uint32Array[] = [];
+
+	for (let i = 0; i < count; i += 1) {
+		const item = ratedRecipes[i];
+		const signal = signals[i];
+		cuisines[i] = cachedStringTransform(canonicalCuisineCache, item.cuisine, canonicalCuisine);
+		times[i] = recipeHandsOnTime(item);
+
+		const diffKey = cachedStringTransform(difficultyKeyCache, item.difficulty, difficultyKey);
+		const diffBucket = difficultySums.get(diffKey);
+		if (diffBucket) {
+			diffBucket.sum += signal;
+			diffBucket.count += 1;
+		} else {
+			difficultySums.set(diffKey, { sum: 0 + signal, count: 1 });
+		}
+
+		const wordIndex = i >>> 5;
+		const bit = 1 << (i & 31);
+		for (const rawTag of item.tags) {
+			let tagId = rawTagToId.get(rawTag);
+			if (tagId === undefined) {
+				const folded = foldAscii(rawTag);
+				tagId = foldedTagToId.get(folded);
+				if (tagId === undefined) {
+					tagId = tagBitmasks.length;
+					foldedTagToId.set(folded, tagId);
+					tagBitmasks.push(new Uint32Array(tagWordCount));
+				}
+				rawTagToId.set(rawTag, tagId);
+			}
+			tagBitmasks[tagId][wordIndex] |= bit;
+		}
+	}
+
+	const difficultyAverages = new Map<string, number>();
+	for (const [key, bucket] of difficultySums) {
+		difficultyAverages.set(key, bucket.sum / bucket.count);
+	}
+
+	const preferredCuisines: string[] = [];
+	for (const cuisine of preferences.cuisines ?? []) {
+		const canonical = cachedStringTransform(canonicalCuisineCache, cuisine, canonicalCuisine);
+		if (canonical) preferredCuisines.push(canonical);
+	}
+	const maxTime =
+		Number.isFinite(preferences.maxTime) && preferences.maxTime > 0
+			? preferences.maxTime
+			: undefined;
+	const rawPreferredDifficulty = cachedStringTransform(
+		difficultyKeyCache,
+		preferences.complexity,
+		difficultyKey
+	);
+	const preferredDifficulty =
+		rawPreferredDifficulty && !IGNORED_PREFERRED_DIFFICULTIES.has(rawPreferredDifficulty)
+			? rawPreferredDifficulty
+			: '';
+	const diet = cachedStringTransform(dietTagCache, preferences.diet ?? '', normalizeDiet);
+
+	return {
+		count,
+		signals,
+		cuisines,
+		times,
+		difficultyAverages,
+		tagWordCount,
+		foldedTagToId,
+		rawTagToId,
+		tagBitmasks,
+		scratchTagMask: new Uint32Array(tagWordCount),
+		seenTagGeneration: new Int32Array(tagBitmasks.length),
+		nextTagGeneration: 0,
+		matchedTagIds: [],
+		canonicalCuisineCache,
+		difficultyKeyCache,
+		dietTagCache,
+		cuisineSignalCache: new Map<string, number>(),
+		timeSignalCache: new Map<number, number>(),
+		preferredCuisines,
+		maxTime,
+		preferredDifficulty,
+		diet
+	};
 }
 
 /** Filter and rank local recipes with positive pantryScores against stocked or targeted expiring ingredients. */
@@ -3432,12 +3650,13 @@ export function rankPantryRecipes(
 	const matchIndex =
 		targetIngredients !== undefined ? indexUsablePantry(targetIngredients, safeNow) : pantryIndex;
 	if (!matchIndex.size) return [];
-	const rated = ratedSignals(recipes, preferences);
+	let rated: RatedSignalIndex | undefined;
 
 	return recipes
 		.flatMap((recipe, index) => {
 			const targetMatch = pantryScores(recipe, matchIndex, safeNow);
 			if (targetMatch.available <= 0) return [];
+			rated ??= ratedSignals(recipes, preferences);
 			const report = evaluateRecipeConflicts(recipe, preferences);
 			const score =
 				targetMatch.available * 18 +
@@ -3462,12 +3681,13 @@ export function rankRecipes(
 ): Recipe[] {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const includeConflicts = Boolean(options?.includeConflicts);
-	const rated = ratedSignals(recipes, preferences);
+	let rated: RatedSignalIndex | undefined;
 	const pantryIndex = indexUsablePantry(pantry, safeNow);
 	return recipes
 		.flatMap((recipe, index) => {
 			const report = evaluateRecipeConflicts(recipe, preferences);
 			if (!includeConflicts && report.hasConflict) return [];
+			rated ??= ratedSignals(recipes, preferences);
 			return [
 				{
 					recipe,

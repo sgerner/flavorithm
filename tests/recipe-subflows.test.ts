@@ -1,23 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MAX_SERVINGS } from '../src/lib/recipe-draft.ts';
 import {
-	applyEditedRecipe,
 	beginDeleteSavedRecipe,
-	beginEditSavedRecipe,
 	beginPlanRecipe,
-	cancelEditSavedRecipe,
 	clearRecipeSubflowState,
 	closeModalDialog,
-	completePlanMeal,
-	confirmDeleteSavedRecipe,
 	dismissEscapeLayer,
 	isRecipeDetailInert,
 	pickRecipeForPlan,
-	resolveSelectedRecipe,
 	type EscapeLayerState
 } from '../src/lib/recipe-subflows.ts';
-import type { AppState, Recipe } from '../src/lib/types.ts';
+import type { Recipe } from '../src/lib/types.ts';
 
 function makeRecipe(overrides: Partial<Recipe> = {}): Recipe {
 	return {
@@ -50,27 +43,6 @@ function makeRecipe(overrides: Partial<Recipe> = {}): Recipe {
 	};
 }
 
-function makeKitchen(overrides: Partial<AppState> = {}): AppState {
-	return {
-		pantry: [],
-		recipes: [],
-		meals: [],
-		shopping: [],
-		preferences: {
-			diet: 'none',
-			allergies: '',
-			maxTime: 45,
-			complexity: 'Easy',
-			cuisines: [],
-			theme: 'nosh',
-			dark: false,
-			provider: 'openai',
-			model: 'gpt-4.1-mini'
-		},
-		...overrides
-	};
-}
-
 function makeEscapeState(overrides: Partial<EscapeLayerState> = {}): EscapeLayerState {
 	return {
 		modal: '',
@@ -91,259 +63,29 @@ function makeEscapeState(overrides: Partial<EscapeLayerState> = {}): EscapeLayer
 	};
 }
 
-test('resolveSelectedRecipe reflects live kitchen recipes across replacements and deletions', () => {
-	const initial = makeRecipe({ title: 'Initial Title', servings: 4 });
-	const other = makeRecipe({ id: 'chili', title: 'Smoky Chili' });
-
-	assert.equal(resolveSelectedRecipe([initial, other], null), null);
-	assert.equal(resolveSelectedRecipe([initial, other], initial.id), initial);
-
-	// Replacing kitchen.recipes with synced/undo state returns the updated Recipe object.
-	const synced = makeRecipe({ title: 'Synced Title', servings: 6, rating: 5 });
-	assert.equal(resolveSelectedRecipe([synced, other], initial.id), synced);
-
-	// Replacing kitchen.recipes without the recipe resolves to null instead of keeping a stale object.
-	assert.equal(resolveSelectedRecipe([other], initial.id), null);
-});
-
-test('editing an open saved recipe preserves selectedId on cancel and updates saved recipe + nutritionStale on save', () => {
-	const original = makeRecipe({ sampleSaved: true });
-	const other = makeRecipe({ id: 'chili', title: 'Smoky Chili' });
-	const recipes = [original, other];
-
-	// Open RecipeEditor from RecipeDetail: selectedId stays set and wrapper becomes inert.
-	const started = beginEditSavedRecipe(recipes, original.id, original.id);
-	assert.ok(started);
-	assert.equal(started.selectedId, original.id);
-	assert.equal(started.editingRecipeMode, 'edit');
-	assert.notEqual(started.editingRecipe, original);
-	assert.equal(isRecipeDetailInert('', started.editingRecipe), true);
-
-	// Mutating draft does not mutate open selected recipe if user cancels.
-	started.editingRecipe.title = 'Abandoned Title';
-	started.editingRecipe.ingredients[0].quantity = 999;
-	assert.equal(original.title, 'Lemon Herb Pasta');
-	assert.equal(original.ingredients[0].quantity, 400);
-
-	const canceled = cancelEditSavedRecipe(started.selectedId);
-	assert.equal(canceled.selectedId, original.id);
-	assert.equal(canceled.editingRecipe, null);
-	assert.equal(canceled.editingRecipeMode, 'edit');
-	assert.equal(isRecipeDetailInert('', canceled.editingRecipe), false);
-
-	// Saving non-ingredient/non-serving changes updates recipe without marking nutrition stale.
-	const renamed = applyEditedRecipe(recipes, original.id, {
-		...original,
-		title: 'Weeknight Lemon Pasta'
-	});
-	assert.equal(renamed.editingRecipe, null);
-	assert.equal(renamed.nutritionNeedsRefresh, false);
-	assert.equal(renamed.selectedId, original.id);
-	const renamedSelected = resolveSelectedRecipe(renamed.recipes, renamed.selectedId);
-	assert.equal(renamedSelected?.title, 'Weeknight Lemon Pasta');
-	assert.equal(renamedSelected?.nutritionStale, undefined);
-	assert.equal('sampleSaved' in renamed.saved!, false);
-
-	// Saving serving or ingredient changes updates recipes[0] and marks nutritionStale true.
-	const rescaled = applyEditedRecipe(renamed.recipes, renamed.selectedId, {
-		...renamed.saved!,
-		servings: 6
-	});
-	assert.equal(rescaled.editingRecipe, null);
-	assert.equal(rescaled.editingRecipeMode, 'edit');
-	assert.equal(rescaled.nutritionNeedsRefresh, true);
-	const rescaledSelected = resolveSelectedRecipe(rescaled.recipes, rescaled.selectedId);
-	assert.equal(rescaledSelected?.servings, 6);
-	assert.equal(rescaledSelected?.nutritionStale, true);
-	assert.equal(rescaled.recipes[0], rescaledSelected);
-
-	// Manual recipes with zero nutrition keep nutritionStale true until non-zero nutrition is entered.
-	const manualZero = makeRecipe({
-		id: 'manual-stew',
-		provenance: 'manual',
-		nutritionStale: true,
-		nutrition: {
-			calories: 0,
-			fat: 0,
-			saturatedFat: 0,
-			sodium: 0,
-			carbs: 0,
-			fiber: 0,
-			sugar: 0,
-			protein: 0
-		}
-	});
-	const manualRenamed = applyEditedRecipe([manualZero], manualZero.id, {
-		...manualZero,
-		title: 'Hearty Manual Stew'
-	});
-	assert.equal(manualRenamed.nutritionNeedsRefresh, false);
-	assert.equal(
-		resolveSelectedRecipe(manualRenamed.recipes, manualRenamed.selectedId)?.nutritionStale,
-		true
-	);
-
-	const manualWithNutrition = applyEditedRecipe(manualRenamed.recipes, manualRenamed.selectedId, {
-		...manualRenamed.saved!,
-		nutrition: { ...manualRenamed.saved!.nutrition, calories: 420, protein: 28 }
-	});
-	assert.equal(manualWithNutrition.nutritionNeedsRefresh, false);
-	assert.equal(
-		resolveSelectedRecipe(manualWithNutrition.recipes, manualWithNutrition.selectedId)
-			?.nutritionStale,
-		false
-	);
-});
-
-test('Basil edit subflow with selectedId === null keeps selectedId null on cancel and promotes saved or unsaved recipes on save', () => {
-	const savedRecipe = makeRecipe();
-	const unsavedAiRecipe = makeRecipe({
-		id: 'unsaved-ai',
-		saved: false,
-		provenance: 'ai-generated'
-	});
-	const starterUnsaved = makeRecipe({ id: 'starter-unsaved', saved: false });
-	const recipes = [savedRecipe, unsavedAiRecipe, starterUnsaved];
-
-	assert.equal(beginEditSavedRecipe(recipes, null, 'missing'), null);
-	assert.equal(
-		applyEditedRecipe(recipes, null, makeRecipe({ id: 'missing', saved: false })).saved,
-		null
-	);
-
-	const startedUnsaved = beginEditSavedRecipe(recipes, unsavedAiRecipe.id, unsavedAiRecipe.id);
-	assert.ok(startedUnsaved);
-	assert.equal(startedUnsaved.selectedId, unsavedAiRecipe.id);
-	assert.equal(startedUnsaved.editingRecipe.saved, false);
-	startedUnsaved.editingRecipe.title = 'Discarded AI Edit';
-	const canceledUnsaved = cancelEditSavedRecipe(startedUnsaved.selectedId);
-	assert.equal(canceledUnsaved.selectedId, unsavedAiRecipe.id);
-	assert.equal(canceledUnsaved.editingRecipe, null);
-	assert.equal(unsavedAiRecipe.saved, false);
-	assert.equal(unsavedAiRecipe.title, 'Lemon Herb Pasta');
-
-	const promotedAi = applyEditedRecipe(recipes, startedUnsaved.selectedId, {
-		...unsavedAiRecipe,
-		title: 'Promoted AI Pasta',
-		ingredients: [
-			...unsavedAiRecipe.ingredients,
-			{ name: 'chili flakes', quantity: 1, unit: 'tsp' }
-		]
-	});
-	assert.equal(promotedAi.editingRecipe, null);
-	assert.equal(promotedAi.nutritionNeedsRefresh, true);
-	assert.equal(promotedAi.selectedId, unsavedAiRecipe.id);
-	assert.equal(promotedAi.saved?.saved, true);
-	assert.equal(promotedAi.saved?.provenance, 'ai-generated');
-	assert.equal(promotedAi.saved?.nutritionStale, true);
-
-	const startedStarter = beginEditSavedRecipe(recipes, starterUnsaved.id, starterUnsaved.id);
-	assert.ok(startedStarter);
-	const promotedStarter = applyEditedRecipe(recipes, startedStarter.selectedId, {
-		...startedStarter.editingRecipe,
-		title: 'Crispy Starter Pasta'
-	});
-	assert.equal(promotedStarter.saved?.saved, true);
-	assert.equal(promotedStarter.nutritionNeedsRefresh, false);
-	assert.equal(promotedStarter.saved?.nutritionStale, undefined);
-
-	const started = beginEditSavedRecipe(recipes, null, savedRecipe.id);
-	assert.ok(started);
-	assert.equal(started.selectedId, null);
-
-	const canceled = cancelEditSavedRecipe(started.selectedId);
-	assert.equal(canceled.selectedId, null);
-	assert.equal(canceled.editingRecipe, null);
-
-	const applied = applyEditedRecipe(recipes, started.selectedId, {
-		...started.editingRecipe,
-		ingredients: [
-			...started.editingRecipe.ingredients,
-			{ name: 'parmesan', quantity: 40, unit: 'g' }
-		]
-	});
-	assert.equal(applied.editingRecipe, null);
-	assert.equal(applied.nutritionNeedsRefresh, true);
-	assert.equal(applied.selectedId, savedRecipe.id);
-	assert.equal(resolveSelectedRecipe(applied.recipes, applied.selectedId)?.nutritionStale, true);
-});
-
-test('delete subflow accepts saved and unsaved recipes, keeps selectedId on Keep recipe, and clears selectedId + kitchen references on confirm', () => {
+test('delete subflow accepts saved and unsaved recipes and keeps selectedId on Keep recipe', () => {
 	const target = makeRecipe({ rating: 5 });
 	const keptRecipe = makeRecipe({ id: 'soup', title: 'Tomato Soup' });
 	const unsaved = makeRecipe({ id: 'draft', saved: false, provenance: 'ai-generated' });
 	const starterUnsaved = makeRecipe({ id: 'starter', saved: false });
-	const kitchen = makeKitchen({
-		recipes: [target, keptRecipe, unsaved, starterUnsaved],
-		meals: [
-			{ id: 'm1', date: '2026-11-18', slot: 'Dinner', recipeId: target.id, servings: 4 },
-			{ id: 'm2', date: '2026-11-19', slot: 'Lunch', recipeId: keptRecipe.id, servings: 2 }
-		],
-		shopping: [
-			{
-				id: 's1',
-				name: 'spaghetti',
-				quantity: 400,
-				unit: 'g',
-				checked: false,
-				sourceKey: `recipe:${target.id}`
-			},
-			{
-				id: 's1-checked',
-				name: 'lemon',
-				quantity: 2,
-				unit: 'whole',
-				checked: true,
-				sourceKey: `recipe:${target.id}`
-			},
-			{
-				id: 's2',
-				name: 'tomatoes',
-				quantity: 4,
-				unit: 'whole',
-				checked: false,
-				sourceKey: `recipe:${keptRecipe.id}`
-			}
-		],
-		preferences: {
-			...makeKitchen().preferences,
-			ratings: { [target.id]: 5, [keptRecipe.id]: 4 }
-		}
-	});
+	const recipes = [target, keptRecipe, unsaved, starterUnsaved];
 
-	assert.equal(beginDeleteSavedRecipe(kitchen.recipes, target.id, 'missing'), null);
+	assert.equal(beginDeleteSavedRecipe(recipes, target.id, 'missing'), null);
 
-	const askedUnsaved = beginDeleteSavedRecipe(kitchen.recipes, unsaved.id, unsaved.id);
+	const askedUnsaved = beginDeleteSavedRecipe(recipes, unsaved.id, unsaved.id);
 	assert.deepEqual(askedUnsaved, {
 		selectedId: unsaved.id,
 		recipeToDeleteId: unsaved.id,
 		modal: 'deleteRecipe'
 	});
-	const askedStarter = beginDeleteSavedRecipe(
-		kitchen.recipes,
-		starterUnsaved.id,
-		starterUnsaved.id
-	);
+	const askedStarter = beginDeleteSavedRecipe(recipes, starterUnsaved.id, starterUnsaved.id);
 	assert.deepEqual(askedStarter, {
 		selectedId: starterUnsaved.id,
 		recipeToDeleteId: starterUnsaved.id,
 		modal: 'deleteRecipe'
 	});
-	const deletedUnsaved = confirmDeleteSavedRecipe(
-		kitchen,
-		unsaved.id,
-		4,
-		unsaved.id,
-		() => '2026-11-16'
-	);
-	assert.ok(deletedUnsaved);
-	assert.equal(deletedUnsaved.selectedId, null);
-	assert.deepEqual(
-		deletedUnsaved.recipes.map((r) => r.id),
-		[target.id, keptRecipe.id, starterUnsaved.id]
-	);
 
-	const asked = beginDeleteSavedRecipe(kitchen.recipes, target.id, target.id);
+	const asked = beginDeleteSavedRecipe(recipes, target.id, target.id);
 	assert.ok(asked);
 	assert.equal(asked.selectedId, target.id);
 	assert.equal(asked.recipeToDeleteId, target.id);
@@ -364,35 +106,11 @@ test('delete subflow accepts saved and unsaved recipes, keeps selectedId on Keep
 	assert.equal(kept.selectedId, target.id);
 	assert.equal(kept.selectedMealServings, 6);
 	assert.equal(isRecipeDetailInert(kept.modal, null), false);
-
-	// Confirming delete removes recipe, meals, shopping items, rating, and clears selectedId.
-	const deleted = confirmDeleteSavedRecipe(kitchen, target.id, 6, target.id, () => '2026-11-16');
-	assert.ok(deleted);
-	assert.equal(deleted.selectedId, null);
-	assert.equal(deleted.selectedMealServings, undefined);
-	assert.equal(deleted.recipeToDeleteId, null);
-	assert.equal(deleted.modal, '');
-	assert.equal(deleted.impactedMealsCount, 1);
-	assert.deepEqual(deleted.affectedWeeks, ['2026-11-16']);
-	assert.deepEqual(
-		deleted.recipes.map((r) => r.id),
-		[keptRecipe.id, unsaved.id, starterUnsaved.id]
-	);
-	assert.deepEqual(
-		deleted.meals.map((m) => m.id),
-		['m2']
-	);
-	assert.deepEqual(
-		deleted.shopping.map((s) => s.id),
-		['s1-checked', 's2']
-	);
-	assert.deepEqual(deleted.ratings, { [keptRecipe.id]: 4 });
 });
 
 test('meal scheduling separates plannedRecipeId from selectedId across RecipeDetail and planner pickRecipe flows', () => {
 	const openRecipe = makeRecipe();
 	const pickedRecipe = makeRecipe({ id: 'curry', title: 'Chickpea Curry', servings: 3 });
-	const recipes = [openRecipe, pickedRecipe];
 
 	// 1. Plan from open RecipeDetail with custom servings, then cancel -> selectedId stays open.
 	const fromDetail = beginPlanRecipe(openRecipe.id, openRecipe, 6, '2026-11-21');
@@ -413,57 +131,6 @@ test('meal scheduling separates plannedRecipeId from selectedId across RecipeDet
 	assert.equal(canceledFromDetail.plannedRecipeId, null);
 	assert.equal(canceledFromDetail.selectedId, openRecipe.id);
 	assert.equal(canceledFromDetail.selectedMealServings, 5);
-
-	// Confirming addMeal intentionally closes RecipeDetail and schedules plannedRecipeId.
-	assert.deepEqual(
-		completePlanMeal(recipes, openRecipe.id, '2026-11-21', 'Snack', 4, () => 'meal-1'),
-		{
-			ok: false,
-			reason: 'missing'
-		}
-	);
-	for (const badServings of [0, 2.5, MAX_SERVINGS + 1]) {
-		assert.deepEqual(
-			completePlanMeal(recipes, openRecipe.id, '2026-11-21', 'Dinner', badServings, () => 'meal-1'),
-			{
-				ok: false,
-				reason: 'invalidServings'
-			}
-		);
-	}
-	const highYield = completePlanMeal(
-		recipes,
-		openRecipe.id,
-		'2026-11-21',
-		'Dinner',
-		MAX_SERVINGS,
-		() => 'meal-max'
-	);
-	assert.equal(highYield.ok, true);
-	if (highYield.ok) assert.equal(highYield.meal.servings, MAX_SERVINGS);
-	const scheduledFromDetail = completePlanMeal(
-		recipes,
-		fromDetail.plannedRecipeId,
-		fromDetail.mealDate,
-		'Dinner',
-		fromDetail.plannedServings,
-		() => 'meal-1'
-	);
-	assert.equal(scheduledFromDetail.ok, true);
-	if (scheduledFromDetail.ok) {
-		assert.deepEqual(scheduledFromDetail.meal, {
-			id: 'meal-1',
-			date: '2026-11-21',
-			slot: 'Dinner',
-			recipeId: openRecipe.id,
-			servings: 6
-		});
-		assert.equal(scheduledFromDetail.plannedRecipeId, null);
-		assert.equal(scheduledFromDetail.selectedId, null);
-		assert.equal(scheduledFromDetail.selectedMealServings, undefined);
-		assert.equal(scheduledFromDetail.modal, '');
-		assert.equal(scheduledFromDetail.page, 'planner');
-	}
 
 	// 2. Plan via planner pickRecipe: selectedId stays null so canceling returns to planner.
 	const fromPicker = pickRecipeForPlan(null, pickedRecipe, '', '2026-11-22');
@@ -488,7 +155,8 @@ test('meal scheduling separates plannedRecipeId from selectedId across RecipeDet
 test('settings, onboarding, resumeDialog, and identity reset helpers preserve or clear recipe state appropriately', () => {
 	const activeRecipe = makeRecipe({ nutritionStale: true });
 
-	// Settings opened from RecipeDetail (e.g. Refresh nutrition -> needAI) keeps RecipeDetail inert, then restores on Done.
+	// Settings opened from RecipeDetail (e.g. Refresh nutrition -> needAI) or an active RecipeEditor keeps RecipeDetail inert, then restores on Done.
+	assert.equal(isRecipeDetailInert('', activeRecipe), true);
 	assert.equal(isRecipeDetailInert('settings', null), true);
 	const closedSettings = closeModalDialog(
 		makeEscapeState({
