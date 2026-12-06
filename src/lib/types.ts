@@ -62,8 +62,9 @@ export type Meal = {
 	id: string;
 	date: string;
 	slot: string;
-	recipeId: string;
-	servings: number;
+	recipeId?: string;
+	servings?: number;
+	note?: string;
 	completedAt?: string;
 	leftoverServings?: number;
 	pantryDeductions?: PantryDeduction[];
