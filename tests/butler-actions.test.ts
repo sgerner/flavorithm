@@ -25,6 +25,7 @@ import {
 	resolveButlerControlTarget
 } from '../src/lib/butler-actions.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
+import { snapshotButlerKitchen } from '../src/lib/butler-chat.ts';
 import type { ButlerChatMessage } from '../src/lib/butler-chat.ts';
 import * as chatMarkdownMod from '../src/lib/chat-markdown.ts';
 import * as statusMod from '../src/lib/status.ts';
@@ -3240,4 +3241,152 @@ test('share-plan and export-calendar ui actions build non-destructive cards with
 		kind: 'open',
 		target: 'export-calendar'
 	});
+});
+
+test('recipe-scoped shopping.generate groups under recipe:<id> and formats recipe title and servings', () => {
+	const kitchen = createInitialState();
+	const first = structuredClone(kitchen.recipes[0]!);
+	first.id = 'herb-risotto';
+	first.title = 'Herb Risotto';
+	first.servings = 2;
+	const second = structuredClone(kitchen.recipes[1]!);
+	kitchen.recipes = [first, second];
+
+	const [scaledAction] = buildButlerActions(
+		[{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 6 }],
+		kitchen
+	);
+	assert.equal(scaledAction.label, 'Update shopping list');
+	assert.equal(scaledAction.title, 'Shopping list');
+	assert.equal(scaledAction.summary, 'Herb Risotto · 6 servings');
+	assert.equal(
+		scaledAction.details[0],
+		'Update shopping list: Herb Risotto · 6 servings · refresh from recipe and pantry'
+	);
+	assert.equal(
+		previewButlerCommand(scaledAction.commands[0], kitchen, scaledAction.commands),
+		'Shopping list\nRecipe: Herb Risotto\nServings: 6'
+	);
+
+	const [defaultServingsAction] = buildButlerActions(
+		[{ type: 'shopping.generate', recipeId: 'herb-risotto' }],
+		kitchen
+	);
+	assert.equal(defaultServingsAction.summary, 'Herb Risotto · 2 servings');
+	assert.equal(
+		previewButlerCommand(
+			defaultServingsAction.commands[0],
+			kitchen,
+			defaultServingsAction.commands
+		),
+		'Shopping list\nRecipe: Herb Risotto\nServings: 2'
+	);
+
+	// Stays isolated from meal-plan shopping.generate and unrelated meal mutations
+	const separateFromPlan = buildButlerActions(
+		[
+			{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 6 },
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: 'meal-2',
+					date: '2026-10-24',
+					slot: 'Dinner',
+					recipeId: second.id,
+					servings: 2
+				}
+			},
+			{ type: 'shopping.generate', weekStart: '2026-10-19' }
+		],
+		kitchen
+	);
+	assert.equal(separateFromPlan.length, 2);
+	assert.deepEqual(separateFromPlan[0].commands, [
+		{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 6 }
+	]);
+
+	// Groups under recipe:<id> with a newly proposed recipe.upsert for the same ID
+	const proposedRecipe = {
+		...first,
+		id: 'saffron-orzo',
+		title: 'Saffron Orzo',
+		servings: 4
+	};
+	const groupedNewRecipe = buildButlerActions(
+		[
+			{ type: 'recipe.upsert', recipe: proposedRecipe },
+			{ type: 'shopping.generate', recipeId: 'saffron-orzo', servings: 6 }
+		],
+		kitchen
+	);
+	assert.equal(groupedNewRecipe.length, 1);
+	assert.equal(groupedNewRecipe[0].label, 'Apply 2 changes');
+	assert.match(groupedNewRecipe[0].summary, /Saffron Orzo · 6 servings/);
+});
+
+test('applied recipe.upsert cards render disambiguated Open recipe buttons next to Applied', () => {
+	const kitchen = createInitialState();
+	const base = structuredClone(kitchen.recipes[0]!);
+	const firstRecipe = { ...base, id: 'risotto-1', title: 'Herb Risotto' };
+	const duplicateTitleRecipe = { ...base, id: 'risotto-2', title: 'Herb Risotto' };
+	const dismissedRecipe = { ...base, id: 'risotto-3', title: 'Lemon Pasta' };
+	kitchen.recipes = [firstRecipe, duplicateTitleRecipe, ...kitchen.recipes.slice(1)];
+	const snapshot = snapshotButlerKitchen(kitchen);
+
+	const [firstUpsert] = buildButlerActions(
+		[{ type: 'recipe.upsert', recipe: firstRecipe }],
+		kitchen
+	);
+	const [secondUpsert] = buildButlerActions(
+		[{ type: 'recipe.upsert', recipe: duplicateTitleRecipe }],
+		kitchen
+	);
+	const [dismissedUpsert] = buildButlerActions(
+		[{ type: 'recipe.upsert', recipe: dismissedRecipe }],
+		kitchen
+	);
+	const [pantryAction] = buildButlerActions(
+		[
+			{
+				type: 'pantry.upsert',
+				item: {
+					id: 'pantry-salt',
+					name: 'Kosher salt',
+					quantity: 1,
+					unit: 'box',
+					category: 'Pantry'
+				}
+			}
+		],
+		kitchen
+	);
+
+	const html = renderButlerChatHtml({
+		kitchen,
+		messages: [
+			{
+				id: 1,
+				role: 'assistant',
+				content: 'Saved recipes ready to open.',
+				snapshot,
+				actions: [
+					{ ...firstUpsert, id: 'act-1', status: 'applied' },
+					{ ...secondUpsert, id: 'act-2', status: 'applied' },
+					{ ...dismissedUpsert, id: 'act-3', status: 'dismissed' },
+					{ ...pantryAction, id: 'act-4', status: 'applied' }
+				]
+			}
+		]
+	});
+
+	const openButtons = [
+		...html.matchAll(
+			/<button[^>]*class="[^"]*open-applied-recipe[^"]*"[^>]*aria-label="([^"]+)"[^>]*>([\s\S]*?)<\/button>/g
+		)
+	];
+	assert.equal(openButtons.length, 2);
+	assert.equal(openButtons[0][1], 'Open recipe: Herb Risotto');
+	assert.equal(openButtons[0][2].trim(), 'Open recipe');
+	assert.equal(openButtons[1][1], 'Open recipe: Herb Risotto (2)');
+	assert.equal(openButtons[1][2].trim(), 'Open recipe');
 });
