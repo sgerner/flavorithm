@@ -12,6 +12,7 @@ import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
+import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
@@ -27,6 +28,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -156,6 +158,7 @@ function compileServerModule(
 		'./ToggleButton.svelte': noopComponent,
 		'#lib/components/ToggleButton.svelte': noopComponent,
 		'#lib/components/DisclosureButton.svelte': noopComponent,
+		'#lib/components/BasilAvatar.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/aria-labels.ts': ariaLabelsMod,
@@ -180,6 +183,7 @@ function compileServerModule(
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/discovery.ts': discoveryMod,
@@ -190,6 +194,7 @@ function compileServerModule(
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
@@ -408,6 +413,7 @@ function mountClientPage(options: {
 		'#lib/data.ts': dataMod,
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
@@ -417,6 +423,7 @@ function mountClientPage(options: {
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
@@ -429,6 +436,7 @@ function mountClientPage(options: {
 		'#lib/client-sync.ts': syncMod,
 		'#lib/status.ts': statusMod,
 		'#lib/action-labels.ts': actionLabelsMod,
+		'#lib/components/BasilAvatar.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
 		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },

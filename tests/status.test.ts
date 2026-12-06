@@ -1109,6 +1109,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		const modMap: Record<string, unknown> = {
 			svelte: svelteClientIndex,
 			'svelte/internal/disclose-version': {},
+			'svelte/internal/init-operations': nodeRequire('svelte/internal/init-operations'),
 			'svelte/internal/client': svelteInternalClient,
 			'@lucide/svelte': iconProxy,
 			'#lib/action-labels.ts': actionLabelsMod,
@@ -1122,8 +1123,8 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 			exports,
 			module: { exports },
 			require: (id: string) => {
-				if (id in modMap) return modMap[id];
 				if (id === 'svelte/internal/init-operations') return nodeRequire(id);
+				if (id in modMap) return modMap[id];
 				throw new Error(`Unexpected dependency ${id} in ${filename}`);
 			},
 			window: win,

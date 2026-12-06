@@ -10,10 +10,14 @@
 	import { evaluateRecipeConflicts, normalizeDiet, parseAllergies } from '#lib/discovery.ts';
 	import { fadeMotion, revealMotion } from '#lib/motion.ts';
 	import {
+		NUTRITION_COMPARISON_ROWS,
 		RATING_STARS,
 		bookmarkLabel,
 		cleanRecipeSourceName,
+		formatNutritionDelta,
 		formatScaledIngredientQuantity,
+		groupRecipeIngredients,
+		groupRecipeSteps,
 		isValidServings,
 		nextRatingStarForKey,
 		nextRecipeTabForKey,
@@ -21,6 +25,7 @@
 		nutritionMultiplierFor,
 		nutritionServingSizeLabel,
 		ratingTabIndex,
+		recipeDetailTimeBadges,
 		resolveActiveServings,
 		resolveServingsFallback,
 		safeRecipeSourceUrl,
@@ -68,6 +73,9 @@
 		busy,
 		cancelNutrition,
 		oncancel,
+		pendingNutrition = null,
+		applyNutrition,
+		discardNutrition,
 		initialServings,
 		focusRating = false,
 		preferences,
@@ -97,6 +105,9 @@
 		busy: boolean;
 		cancelNutrition?: () => void;
 		oncancel?: () => void;
+		pendingNutrition?: Recipe['nutrition'] | null;
+		applyNutrition?: () => void;
+		discardNutrition?: () => void;
 		initialServings?: number;
 		focusRating?: boolean;
 		preferences?: Pick<Preferences, 'diet' | 'allergies'>;
@@ -230,8 +241,8 @@
 				</ul>
 			</details>{/if}
 		<div class="detail-meta">
-			<span><Clock size={16} />{recipe.time} min</span><span
-				><Users size={16} />{recipe.servings} servings</span
+			{#each recipeDetailTimeBadges(recipe) as badge}<span><Clock size={16} />{badge}</span
+				>{/each}<span><Users size={16} />{recipe.servings} servings</span
 			>{#if recipe.difficulty}<span><ChefHat size={16} />{recipe.difficulty}</span>{/if}
 		</div>
 		{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
@@ -389,20 +400,30 @@
 							>
 						</div>
 					</div>
-					<ul class="ingredients-list">
-						{#each recipe.ingredients as item, idx}{@const reasons =
-								conflict?.ingredientReasons[idx]}
-							<li class:conflict-ingredient={Boolean(reasons)}>
-								<span
-									>{formatScaledIngredientQuantity(item.quantity, recipe.servings, activeServings)}
-									{item.unit}</span
-								><span class="ingredient-line-name"
-									>{item.name}{#if reasons?.length}<small class="ingredient-conflict-tag"
-											>{reasons.join(', ')}</small
-										>{/if}</span
-								>
-							</li>{/each}
-					</ul>
+					{#each groupRecipeIngredients(recipe.ingredients) as group}
+						{#if group.heading}<h4 class="recipe-section-subheading">{group.heading}</h4>{/if}
+						<ul class="ingredients-list">
+							{#each group.items as item, itemIdx}{@const idx =
+									group.startIndex + itemIdx}{@const reasons = conflict?.ingredientReasons[idx]}
+								<li class:conflict-ingredient={Boolean(reasons)}>
+									<span
+										>{formatScaledIngredientQuantity(
+											item.quantity,
+											recipe.servings,
+											activeServings
+										)}
+										{item.unit}</span
+									>
+									<div class="ingredient-line-body">
+										<span class="ingredient-line-name"
+											>{item.name}{#if reasons?.length}<small class="ingredient-conflict-tag"
+													>{reasons.join(', ')}</small
+												>{/if}</span
+										>{#if item.note}{' '}<small class="ingredient-note">{item.note}</small>{/if}
+									</div>
+								</li>{/each}
+						</ul>
+					{/each}
 					{#if hasActiveGuidance}<p class="label-check-note">
 							Checks ingredients and tags only (steps and notes are not scanned). Check package
 							labels and sub-ingredients before cooking; dietary and allergy flags are culinary
@@ -411,28 +432,30 @@
 				</div>
 				<div>
 					<h3>Let's make it</h3>
-					<ol class="steps-list">
-						{#each recipe.steps as step, i}{@const stepNumber = String(i + 1).padStart(
-								2,
-								'0'
-							)}{@const isDone = completed.includes(i)}
-							<li>
-								<ToggleButton
-									class={{ done: isDone }}
-									pressed={isDone}
-									onclick={() =>
-										(completedSteps = isDone
-											? completed.filter((n) => n !== i)
-											: [...completed, i])}
-									><span class="visually-hidden">{`Step ${stepNumber}`}</span>{#if isDone}<span
-											transition:fadeMotion
-											aria-hidden="true"><Check size={16} /></span
-										>{:else}<span transition:fadeMotion aria-hidden="true">{stepNumber}</span
-										>{/if}</ToggleButton
-								>
-								<p class:muted={isDone}>{step}</p>
-							</li>{/each}
-					</ol>
+					{#each groupRecipeSteps(recipe.steps, recipe.stepSections) as group}
+						{#if group.heading}<h4 class="recipe-section-subheading">{group.heading}</h4>{/if}
+						<ol class="steps-list" start={group.startIndex + 1}>
+							{#each group.steps as entry}{@const i = entry.index}{@const stepNumber = String(
+									i + 1
+								).padStart(2, '0')}{@const isDone = completed.includes(i)}
+								<li>
+									<ToggleButton
+										class={{ done: isDone }}
+										pressed={isDone}
+										onclick={() =>
+											(completedSteps = isDone
+												? completed.filter((n) => n !== i)
+												: [...completed, i])}
+										><span class="visually-hidden">{`Step ${stepNumber}`}</span>{#if isDone}<span
+												transition:fadeMotion
+												aria-hidden="true"><Check size={16} /></span
+											>{:else}<span transition:fadeMotion aria-hidden="true">{stepNumber}</span
+											>{/if}</ToggleButton
+									>
+									<p class:muted={isDone}>{entry.text}</p>
+								</li>{/each}
+						</ol>
+					{/each}
 				</div>
 			</div>
 		{:else}<div
@@ -457,6 +480,54 @@
 						><option value="recipe">Whole recipe</option></select
 					></label
 				>
+				{#if pendingNutrition && !busy}<section
+						class="nutrition-diff"
+						aria-labelledby="nutrition-diff-heading"
+					>
+						<div class="nutrition-diff-header">
+							<h3 id="nutrition-diff-heading">Review AI nutrition estimate</h3>
+							<p class="nutrition-diff-caption">
+								{nutritionAmountHeading(nutritionMode, activeServings)}: current vs. estimated
+							</p>
+						</div>
+						<ul class="nutrition-diff-list">
+							{#each NUTRITION_COMPARISON_ROWS as row}{@const currentVal = scaleNutritionValue(
+									recipe.nutrition[row.key],
+									nutritionMultiplier
+								)}{@const estimatedVal = scaleNutritionValue(
+									pendingNutrition[row.key],
+									nutritionMultiplier
+								)}
+								<li class="nutrition-diff-row">
+									<b>{row.label}</b>
+									<span class="nutrition-diff-values"
+										>{currentVal}{row.unit} → <strong>{estimatedVal}{row.unit}</strong></span
+									>
+									<span class="nutrition-diff-delta"
+										>{formatNutritionDelta(currentVal, estimatedVal, row.unit)}</span
+									>
+								</li>{/each}
+						</ul>
+						<div class="nutrition-diff-actions">
+							<button
+								type="button"
+								class="primary"
+								use:focusHandoff={{
+									within: '.nutrition-panel',
+									target: '.nutrition-refresh-button'
+								}}
+								onclick={applyNutrition}>Apply estimate</button
+							><button
+								type="button"
+								class="secondary"
+								use:focusHandoff={{
+									within: '.nutrition-panel',
+									target: '.nutrition-refresh-button'
+								}}
+								onclick={discardNutrition}>Discard</button
+							>
+						</div>
+					</section>{/if}
 				<div class="nutrition-label">
 					<h3>Nutrition Facts</h3>
 					<div>{recipe.servings} servings per recipe</div>
@@ -593,6 +664,61 @@
 		color: var(--muted);
 		font-size: 14px;
 	}
+	.nutrition-diff {
+		padding: 14px;
+		margin-bottom: 14px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+	}
+	.nutrition-diff-header h3 {
+		margin: 0 0 4px;
+		font-size: 16px;
+	}
+	.nutrition-diff-caption {
+		margin: 0 0 10px;
+		font-size: 13px;
+		color: var(--muted);
+	}
+	.nutrition-diff-list {
+		display: grid;
+		gap: 6px;
+		margin: 0 0 14px;
+		padding: 0;
+		list-style: none;
+	}
+	.nutrition-diff-row {
+		display: grid;
+		grid-template-columns: minmax(0, 1.3fr) auto auto;
+		gap: 10px;
+		align-items: baseline;
+		padding: 6px 8px;
+		background: var(--surface);
+		border: 1px solid var(--line);
+		font-size: 14px;
+	}
+	.nutrition-diff-values {
+		color: var(--ink);
+		font-variant-numeric: tabular-nums;
+		white-space: nowrap;
+	}
+	.nutrition-diff-delta {
+		color: var(--muted);
+		font-size: 13px;
+		font-variant-numeric: tabular-nums;
+		white-space: nowrap;
+		text-align: right;
+	}
+	.nutrition-diff-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+	}
+	.nutrition-diff-actions button {
+		min-width: 44px;
+		min-height: 44px;
+		flex: 1 1 140px;
+		justify-content: center;
+	}
 	.recipe-source-credit {
 		margin: 20px 0 0;
 		font-size: 14px;
@@ -658,7 +784,8 @@
 		background: var(--danger-surface);
 		border-left: 2px solid var(--danger-ink);
 	}
-	.ingredients-list li.conflict-ingredient span {
+	.ingredients-list li.conflict-ingredient span,
+	.ingredients-list li.conflict-ingredient .ingredient-note {
 		color: var(--ink);
 	}
 	.ingredients-list li span.ingredient-line-name {

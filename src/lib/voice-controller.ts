@@ -37,9 +37,11 @@ export type VoiceCaptureCallbacks = {
 
 export type VoiceCaptureLike = {
 	readonly hasRetainedAudio: boolean;
+	readonly isStopping?: boolean;
 	start: (options: VoiceOptions) => Promise<void>;
 	retry: (options: VoiceOptions) => Promise<void>;
 	stop: () => void;
+	abortUpload?: () => void;
 	cancel: () => void;
 	discard: () => void;
 };
@@ -67,6 +69,7 @@ export type VoiceControllerSnapshot = {
 	householdId: string;
 	sessionIdentity: string;
 	busy: boolean;
+	blocking: boolean;
 	shoppingTypedPrefix: string;
 	shoppingDictated: boolean;
 };
@@ -91,6 +94,8 @@ export type VoiceControllerHost = {
 	closeMobileNav: () => void;
 	openAuthentication: () => void;
 	openVoiceSettingsModal: () => void | Promise<void>;
+	recordVoiceContinuation?: (reopenSettings: boolean, target: VoiceTarget | '') => void;
+	clearVoiceContinuation?: () => void;
 	openImportModal: () => void;
 	getImportSession: () => ImportSession;
 	getPantryInput: () => string;
@@ -124,6 +129,7 @@ export function createInitialVoiceSnapshot(): VoiceControllerSnapshot {
 		householdId: '',
 		sessionIdentity: '',
 		busy: false,
+		blocking: false,
 		shoppingTypedPrefix: '',
 		shoppingDictated: false
 	};
@@ -135,6 +141,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 	let apiKey = '';
 	let localAvailable = false;
 	let state: VoiceState = 'idle';
+	let activeProvider: VoiceProvider | '' = '';
 	let starting = false;
 	let retained = false;
 	let error = '';
@@ -161,6 +168,8 @@ export function createVoiceController(host: VoiceControllerHost) {
 
 	const nextTick = () => (host.tick ? host.tick() : Promise.resolve());
 	const getBusy = () => starting || state !== 'idle';
+	const getBlocking = () =>
+		starting || state === 'transcribing' || (state === 'recording' && activeProvider !== 'browser');
 	const getTarget = (): VoiceTarget | '' => binding?.target ?? '';
 	const getOwnerId = (): string => binding?.ownerId ?? '';
 	const getHouseholdId = (): string => binding?.householdId ?? '';
@@ -182,6 +191,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 			householdId: getHouseholdId(),
 			sessionIdentity: getSessionIdentity(),
 			busy: getBusy(),
+			blocking: getBlocking(),
 			shoppingTypedPrefix,
 			shoppingDictated
 		};
@@ -258,6 +268,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 		current?.cancel();
 		starting = false;
 		state = 'idle';
+		activeProvider = '';
 		retained = false;
 		error = '';
 		binding = null;
@@ -542,6 +553,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 	function openSettings() {
 		const modal = host.getModal();
 		const target = getTarget();
+		host.recordVoiceContinuation?.(false, target);
 		if (target === 'import') {
 			const session = host.getImportSession();
 			if (session.reviewingDraft) session.reviewingDraft = false;
@@ -550,6 +562,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 		if (isVoiceDialog(modal)) host.setResumeDialog(modal);
 		else if (isVoiceDialog(target)) host.setResumeDialog(target);
 		else host.setResumeDialog('');
+		if (!retained && error) clearSession(false);
 		void host.openVoiceSettingsModal();
 	}
 
@@ -565,7 +578,8 @@ export function createVoiceController(host: VoiceControllerHost) {
 
 	function redirectVoicePlan(
 		plan: VoiceStartPlan | VoiceRetryPlan,
-		options?: { exitCurrentImportReview?: boolean }
+		options?: { exitCurrentImportReview?: boolean },
+		target: VoiceTarget | '' = getTarget()
 	): plan is Extract<VoiceStartPlan | VoiceRetryPlan, { action: 'auth' | 'settings' }> {
 		if (plan.action !== 'auth' && plan.action !== 'settings') return false;
 		if (options?.exitCurrentImportReview) {
@@ -576,8 +590,12 @@ export function createVoiceController(host: VoiceControllerHost) {
 		}
 		host.clearPendingAIContinuation();
 		host.setResumeDialog(plan.resumeDialog);
-		if (plan.action === 'auth') host.openAuthentication();
-		else void host.openVoiceSettingsModal();
+		const needsSettings =
+			plan.action === 'auth' && (provider === 'groq' || provider === 'deepgram') && !apiKey.trim();
+		host.recordVoiceContinuation?.(needsSettings, target || plan.resumeDialog);
+		if (plan.action === 'auth') {
+			host.openAuthentication();
+		} else void host.openVoiceSettingsModal();
 		host.notify(plan.message);
 		return true;
 	}
@@ -589,8 +607,11 @@ export function createVoiceController(host: VoiceControllerHost) {
 
 	async function retry() {
 		const target = getTarget();
-		if (getBusy() || host.isBlocked?.() || !capture?.hasRetainedAudio || !target || !binding)
+		if (getBusy() || host.isBlocked?.() || !target || !binding) return;
+		if (!capture?.hasRetainedAudio) {
+			if (error) await start(target);
 			return;
+		}
 		const currentUser = host.getUser();
 		if (binding.ownerId && currentUser) {
 			if (currentUser.id !== binding.ownerId) {
@@ -619,7 +640,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 			...voicePlanInput(host.getModal(), currentUser),
 			voiceTarget: target
 		});
-		if (redirectVoicePlan(plan)) return;
+		if (redirectVoicePlan(plan, undefined, target)) return;
 		if (plan.action === 'error') {
 			error = plan.message;
 			emit();
@@ -627,6 +648,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 			return;
 		}
 		error = '';
+		activeProvider = plan.provider;
 		emit();
 		await capture.retry({
 			provider: plan.provider,
@@ -645,7 +667,12 @@ export function createVoiceController(host: VoiceControllerHost) {
 		host.setShoppingText(next);
 	}
 
+	function stopFinalizingDictation() {
+		if (capture?.isStopping) capture.abortUpload?.();
+	}
+
 	function onShoppingInput(nextValue: string) {
+		stopFinalizingDictation();
 		const trimmed = nextValue.trim();
 		if (!trimmed) {
 			resetShoppingDraft();
@@ -684,9 +711,13 @@ export function createVoiceController(host: VoiceControllerHost) {
 			target
 		});
 		if (
-			redirectVoicePlan(plan, {
-				exitCurrentImportReview: target === 'import' && currentModal === 'import'
-			})
+			redirectVoicePlan(
+				plan,
+				{
+					exitCurrentImportReview: target === 'import' && currentModal === 'import'
+				},
+				target
+			)
 		) {
 			return;
 		}
@@ -696,6 +727,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 				? document.activeElement
 				: null;
 		clearSession(false);
+		host.clearVoiceContinuation?.();
 		host.setResumeDialog('');
 		returnFocus = target === 'shopping' ? (shoppingMicButton ?? activeEl) : activeEl;
 
@@ -722,6 +754,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 		const startedSessionIdentity = formatVoiceSessionIdentity(startedUser);
 		const startedImportSession = target === 'import' ? host.getImportSession() : null;
 		starting = true;
+		activeProvider = plan.provider;
 		binding = {
 			ownerId: startedOwner,
 			householdId: startedHouseholdId,
@@ -738,6 +771,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 				if (capture !== instance) return;
 				const focusInVoiceUi = isFocusManagedByVoice();
 				state = value;
+				if (value === 'idle') activeProvider = '';
 				if (value === 'recording') {
 					emit();
 					if (focusInVoiceUi) {
@@ -758,7 +792,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 					}
 				} else if (value === 'idle') {
 					starting = false;
-					if (instance.hasRetainedAudio) {
+					if (instance.hasRetainedAudio || error) {
 						emit();
 						if (focusInVoiceUi) {
 							void nextTick().then(() => {
@@ -841,6 +875,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 					emit();
 					host.notify(message);
 					if (status === 401) {
+						host.recordVoiceContinuation?.(false, getTarget());
 						void host.onUnauthorized?.();
 					}
 				}
@@ -861,7 +896,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 			if (capture === instance) {
 				const focusInVoiceUi = isFocusManagedByVoice();
 				starting = false;
-				if (state === 'idle' && !instance.hasRetainedAudio) {
+				if (state === 'idle' && !instance.hasRetainedAudio && !error) {
 					const endedTarget = getTarget();
 					const restoreEl =
 						endedTarget === 'shopping' ? (shoppingMicButton ?? returnFocus) : returnFocus;
@@ -954,6 +989,13 @@ export function createVoiceController(host: VoiceControllerHost) {
 		start,
 		stop() {
 			capture?.stop();
+		},
+		stopForInteraction() {
+			if (!getBusy() || getBlocking()) return;
+			capture?.stop();
+		},
+		stopFinalizingDictation() {
+			if (capture?.isStopping) capture.abortUpload?.();
 		},
 		dictate() {
 			if (getBusy() || host.isBlocked?.()) return;

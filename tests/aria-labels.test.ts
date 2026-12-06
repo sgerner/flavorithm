@@ -932,6 +932,14 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 				recipeId: 'r-risotto',
 				servings: 2,
 				completedAt: completedIsoB
+			},
+			{
+				id: 'cooked-unscheduled',
+				date: '2026-10-15',
+				slot: 'Unscheduled',
+				recipeId: 'r-risotto',
+				servings: 3,
+				completedAt: '2026-10-15T09:00:00.000Z'
 			}
 		];
 		api.kitchen = state;
@@ -948,16 +956,25 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		`Weeknight Chili ${expectedHistoryDate} · 4 servings · 2 leftover`,
 		`Use 1 leftover Weeknight Chili, ${expectedHistoryDate}`,
 		`Clear leftovers Weeknight Chili, ${expectedHistoryDate}`,
+		`Reopen Weeknight Chili, ${expectedHistoryDate}`,
 		`Rate recipe Weeknight Chili, ${expectedHistoryDate}`,
+		`Remove Weeknight Chili, ${expectedHistoryDate}`,
 		`Weeknight Chili ${expectedHistoryDate} · 2 servings · 1 leftover`,
 		`Use 1 leftover Weeknight Chili, ${expectedHistoryDate} (2)`,
 		`Clear leftovers Weeknight Chili, ${expectedHistoryDate} (2)`,
+		`Reopen Weeknight Chili, ${expectedHistoryDate} (2)`,
 		`Rate recipe Weeknight Chili, ${expectedHistoryDate} (2)`,
+		`Remove Weeknight Chili, ${expectedHistoryDate} (2)`,
 		`Mushroom Risotto ${expectedHistoryDate} · 2 servings`,
-		`View rating Mushroom Risotto, ${expectedHistoryDate}`
+		`Reopen Mushroom Risotto, ${expectedHistoryDate}`,
+		`View rating Mushroom Risotto, ${expectedHistoryDate}`,
+		`Remove Mushroom Risotto, ${expectedHistoryDate}`,
+		`Mushroom Risotto ${expectedHistoryDate} · 3 servings`,
+		`View rating Mushroom Risotto, ${expectedHistoryDate} (2)`,
+		`Remove Mushroom Risotto, ${expectedHistoryDate} (2)`
 	]);
 
-	// Guardrail: .calendar-meal-actions remains untouched
+	// Guardrail: uncompleted .calendar-meal-actions remains untouched
 	const calendarMealActions = queryAll(plannerDoc, (el) =>
 		hasClass(el, 'calendar-meal-actions')
 	)[0]!;
@@ -966,6 +983,56 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		(btn) => accessibleName(btn, plannerIds)
 	);
 	assert.deepEqual(calendarActionNames, ['Edit', 'Cooked', 'Remove planned meal']);
+
+	// Completed calendar meals render disambiguated Reopen & Remove without colliding with Cooked history
+	const completedCalendarDoc = renderPage((api) => {
+		api.page = 'planner';
+		const state = createNewUserState();
+		const rChili = {
+			...state.recipes[0]!,
+			id: 'r-chili',
+			title: 'Weeknight Chili',
+			rating: undefined
+		};
+		state.recipes = [rChili];
+		const now = new Date();
+		const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+		state.meals = [
+			{
+				id: 'cooked-cal-1',
+				date: todayKey,
+				slot: 'Dinner',
+				recipeId: 'r-chili',
+				servings: 2,
+				completedAt: completedIsoA
+			},
+			{
+				id: 'cooked-cal-2',
+				date: todayKey,
+				slot: 'Dinner',
+				recipeId: 'r-chili',
+				servings: 4,
+				completedAt: completedIsoB
+			}
+		];
+		api.kitchen = state;
+	});
+	const completedCalendarIds = buildIdMap(completedCalendarDoc);
+	const completedCalendarNames = assertPageLandmarksUniqueAndPrefixSafe(
+		completedCalendarDoc,
+		completedCalendarIds,
+		'Completed calendar + cooked history'
+	);
+	assert.equal(
+		completedCalendarNames.some((name) => name.startsWith('Reopen Weeknight Chili, Dinner ')),
+		true
+	);
+	assert.equal(
+		completedCalendarNames.some(
+			(name) => name.endsWith('(2)') && name.startsWith('Reopen Weeknight Chili, Dinner ')
+		),
+		true
+	);
 
 	// 4. Online recipe search modal with colliding result titles
 	const searchDoc = renderPage((api) => {
