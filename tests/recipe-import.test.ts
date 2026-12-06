@@ -25,6 +25,10 @@ import {
 import {
 	containsEmbeddedUrlScheme,
 	buildStructuredRecipeDraft,
+	hasOnlyAttributedSourceUrl,
+	hasBoundaryRecipeAdjustmentDirective,
+	extractAttributedSourceFromRecipeText,
+	decodeRecipeText,
 	extractRecipeUrlFromText,
 	isSectionHeaderLine,
 	isStandaloneRecipeUrl,
@@ -40,6 +44,8 @@ import {
 	classifyRecipeWebpageFailure,
 	fetchCaptureRecipePage,
 	importRecipeFromUrl,
+	validateAIRequest,
+	runAIRequest,
 	shouldFallbackFromRecipeWebpageFailure,
 	type SecureRecipePageFetcher
 } from '../src/lib/server/ai.ts';
@@ -189,6 +195,108 @@ test('isStandaloneRecipeUrl and extractRecipeUrlFromText scan tokens linearly fo
 	assert.equal(extracted.urlCount, 1);
 	assert.equal(malformedResult.urlCount, 2);
 	assert.equal(malformedResult.url, null);
+});
+
+test('decodeRecipeText strips HTML tags linearly across namespaces, whitespace, entities, unclosed tags, and truncated 40-step URL imports', async () => {
+	assert.equal(decodeRecipeText('<p>Simmer <strong>gently</strong>.</p>'), ' Simmer  gently . ');
+	assert.equal(
+		decodeRecipeText(
+			'<recipe-step data-step="1">Whisk</recipe-step><svg:path d="M0 0">ok</svg:path>'
+		),
+		' Whisk  ok '
+	);
+	assert.equal(
+		decodeRecipeText('Line 1<br>Line 2<br/>Line 3<BR   />Line 4'),
+		'Line 1\nLine 2\nLine 3\nLine 4'
+	);
+	assert.equal(
+		decodeRecipeText(
+			'9&Prime; pan &amp; 1&frac12; tsp at 176&#176;F / 80&#x00B0;C &prime; &unknown; &#0; &#x110000;'
+		),
+		'9″ pan & 1½ tsp at 176°F / 80°C ′ &unknown; &#0; &#x110000;'
+	);
+	assert.equal(
+		decodeRecipeText('Keep &lt;b&gt;literal&lt;/b&gt; tags'),
+		'Keep <b>literal</b> tags'
+	);
+	assert.equal(decodeRecipeText('Chill < 200°F and > 35°F'), 'Chill < 200°F and > 35°F');
+	assert.equal(decodeRecipeText('<div@bad>keep'), '<div@bad>keep');
+	assert.equal(decodeRecipeText('<div\x00attr>keep'), '<div\x00attr>keep');
+	assert.equal(
+		decodeRecipeText(
+			'<span\u00a0class="note">nbsp</span><div\u2003id="em">em</div><p\ufeffdata-x="1">bom</p>'
+		),
+		' nbsp  em  bom '
+	);
+	assert.equal(decodeRecipeText('Fold in <span class="herb"'), 'Fold in <span class="herb"');
+	assert.equal(decodeRecipeText('Tail <div'), 'Tail <div');
+	assert.equal(decodeRecipeText('Heat <div attr= <p>gently</p>'), 'Heat <div attr=  gently ');
+
+	const unclosed20k = `<div ${' '.repeat(19_995)}`;
+	const decodeStart = performance.now();
+	const decodedUnclosed = decodeRecipeText(unclosed20k);
+	assert.ok(performance.now() - decodeStart < 200, 'expected linear-time unclosed HTML tag scan');
+	assert.equal(decodedUnclosed, unclosed20k);
+
+	const oversizedStepHtml = `<div class="step-wrapper" data-pad="${' '.repeat(10_020)}">Simmer gently.</div>`;
+	const truncatedStepsPage = structuredPageHtml({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'Truncated HTML Steps Stew',
+		recipeYield: '4 servings',
+		totalTime: 'PT35M',
+		recipeIngredient: ['2 cups vegetable broth', '1 lb carrots'],
+		recipeInstructions: Array.from({ length: 40 }, (_, idx) => ({
+			'@type': 'HowToStep',
+			text: `Step ${idx + 1}: ${oversizedStepHtml}`
+		}))
+	});
+	const importStart = performance.now();
+	const imported = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/truncated-steps-stew' },
+		async () =>
+			new Response(truncatedStepsPage, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.ok(
+		performance.now() - importStart < 1_000,
+		'expected linear-time importRecipeFromUrl on 40 truncated 10,000-character HTML steps'
+	);
+	assert.equal(imported.recipe.steps.length, 40);
+	assert.ok(imported.recipe.steps[0].startsWith('<div class="step-wrapper"'));
+
+	const OriginalRegExp = globalThis.RegExp;
+	let dynamicRegExpCount = 0;
+	const sixtyIngredientPaste = [
+		'Harvest Stew',
+		'Servings: 6 servings',
+		'Ingredients:',
+		...Array.from({ length: 60 }, (_, idx) => `1½ us fluid ounces stock-${idx + 1} / 45 ml`),
+		'Instructions:',
+		'1. Simmer gently.',
+		'2. Serve warm.'
+	].join('\n');
+	globalThis.RegExp = new Proxy(OriginalRegExp, {
+		construct(target, args, newTarget) {
+			dynamicRegExpCount += 1;
+			return Reflect.construct(target, args, newTarget);
+		},
+		apply(target, thisArg, args) {
+			dynamicRegExpCount += 1;
+			return Reflect.apply(target, thisArg, args);
+		}
+	}) as RegExpConstructor;
+	try {
+		const parsedSixty = parseStructuredRecipeText(sixtyIngredientPaste);
+		assert.ok(parsedSixty);
+		assert.equal(parsedSixty.recipe.ingredients.length, 60);
+		assert.equal(parsedSixty.recipe.servings, 6);
+	} finally {
+		globalThis.RegExp = OriginalRegExp;
+	}
+	assert.equal(dynamicRegExpCount, 0, 'expected zero per-call dynamic RegExp allocations');
 });
 
 test('parseRecipeIngredientLine produces positive quantities, canonical units, and shopping-compatible names', () => {
@@ -1971,7 +2079,11 @@ test('importRecipeFromUrl preserves exact skipped-nutrition notes across JSON-LD
 			'Skipped page nutrition because yield "1 loaf" does not state a serving count; defaulted to 0 for review.'
 		)
 	);
-	assert.ok(microdataSkippedResult.assumptions.includes('Add sesame seeds on top'));
+	assert.ok(
+		microdataSkippedResult.assumptions.includes(
+			'Note (not applied without AI): Add sesame seeds on top'
+		)
+	);
 });
 
 test('importing colon headings and HowToSection instructions sets sections without bogus Frosting rows and matches pantry stock', async () => {
@@ -5235,4 +5347,1213 @@ test('POST /api/recipe-import and POST /api/ai share 3-way fallback classificati
 	assert.equal(validChatgptFallbackRes.status, 200);
 	assert.equal(oauthRefreshCalls, 1);
 	assert.equal(codexFallbackCalls, 1);
+});
+
+test('parseStructuredRecipeText supports webpage caption overrides and requireMeasuredIngredient tagline rejection while keeping link-free paste unchanged', () => {
+	// Link-free paste without options still accepts unmeasured multi-line recipes as manual drafts.
+	const unmeasuredPaste = [
+		'Simple Herb Salad',
+		'Ingredients:',
+		'Fresh parsley',
+		'Mint leaves',
+		'Instructions:',
+		'Toss herbs gently with lemon.'
+	].join('\n');
+	const manualDraft = parseStructuredRecipeText(unmeasuredPaste);
+	assert.ok(manualDraft);
+	assert.equal(manualDraft.recipe.provenance, 'manual');
+	assert.ok(
+		manualDraft.assumptions.some((note) => /not listed in the pasted text/i.test(note)),
+		`expected pasted-text label in assumptions: ${JSON.stringify(manualDraft.assumptions)}`
+	);
+
+	// With requireMeasuredIngredient: true, generic taglines (including ones with headings or bullets) return null.
+	for (const tagline of [
+		'Enjoy the videos and music you love, upload original content, and share it all on VideoHub.',
+		unmeasuredPaste,
+		[
+			'Creator Kitchen Community',
+			'Ingredients:',
+			'- Seasonal produce inspiration',
+			'- Step-by-step video reels',
+			'Preparation:',
+			'Follow @creatorkitchen for new recipes every Tuesday!'
+		].join('\n'),
+		['Top 3 Pantry Staples', '- 2 cups jasmine rice', '- 1 tbsp toasted sesame oil'].join('\n')
+	]) {
+		assert.equal(
+			parseStructuredRecipeText(tagline, {
+				sourceUrl: 'https://videos.example.com/watch?v=tagline',
+				provenance: 'web-import',
+				sourceLabel: 'on the page',
+				requireMeasuredIngredient: true
+			}),
+			null
+		);
+	}
+
+	// Webpage caption with prose intro sentence, fallbackTitle, metaImage, >200-char sourceName with space at boundary, and trailing hashtags.
+	const paddedSourceName = `${'Y'.repeat(199)} Extra Channel Suffix`;
+	const captionWithIntroAndHashtags = [
+		'These glossy 10-minute chili oil noodles are my favorite weeknight comfort meal!',
+		'Servings: 2',
+		'Prep: 5 min | Cook: 5 min',
+		'Ingredients:',
+		'- 8 oz fresh wheat noodles',
+		'- 4 cloves garlic, minced',
+		'- 2 tbsp chili crisp',
+		'Instructions:',
+		'1. Boil noodles until al dente and drain.',
+		'2. Toss hot noodles with minced garlic and chili crisp.',
+		'#chilioilnoodles #easyrecipes #weeknightdinner'
+	].join('\n');
+
+	const webpageDraft = parseStructuredRecipeText(captionWithIntroAndHashtags, {
+		sourceUrl: 'https://videos.example.com/watch?v=chili-noodles',
+		image: 'https://cdn.example.com/thumbs/chili-noodles.jpg',
+		fallbackTitle: '10-Minute Garlic Chili Oil Noodles',
+		sourceName: paddedSourceName,
+		provenance: 'web-import',
+		sourceLabel: 'on the page',
+		requireMeasuredIngredient: true
+	});
+	assert.ok(webpageDraft);
+	assert.equal(webpageDraft.recipe.title, '10-Minute Garlic Chili Oil Noodles');
+	assert.equal(
+		webpageDraft.recipe.description,
+		'These glossy 10-minute chili oil noodles are my favorite weeknight comfort meal!'
+	);
+	assert.equal(webpageDraft.recipe.provenance, 'web-import');
+	assert.equal(webpageDraft.recipe.source, 'https://videos.example.com/watch?v=chili-noodles');
+	assert.equal(webpageDraft.recipe.image, 'https://cdn.example.com/thumbs/chili-noodles.jpg');
+	assert.equal(webpageDraft.recipe.sourceName, 'Y'.repeat(199));
+	assert.equal(webpageDraft.recipe.steps.length, 2);
+	assert.equal(
+		webpageDraft.recipe.steps.some((step) => step.includes('#easyrecipes')),
+		false
+	);
+	assert.ok(
+		webpageDraft.assumptions.some((note) => /not listed on the page/i.test(note)),
+		`expected on-the-page label in assumptions: ${JSON.stringify(webpageDraft.assumptions)}`
+	);
+	assert.ok(
+		backend.validateAppState({
+			...createNewUserState(),
+			recipes: [{ ...webpageDraft.recipe, saved: true }]
+		})
+	);
+});
+
+test('POST /api/recipe-import extracts YouTube VideoObject and Instagram SocialMediaPosting captions locally without AI, handles notes, rejects taglines/empty shells, bounds 40k/20k text, and deduplicates SSR captions in linear time', async () => {
+	const socialUser = await backend.registerUser(
+		'Social Caption Chef',
+		'social-caption-chef@example.test',
+		'a strong social caption chef password'
+	);
+
+	let aiProviderCalls = 0;
+	const makeAiFetcher =
+		(onPrompt?: (prompt: string) => void): typeof fetch =>
+		async (_input, init) => {
+			aiProviderCalls += 1;
+			const body = JSON.parse(String(init?.body));
+			onPrompt?.(body.messages[1].content);
+			return Response.json({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								title: 'Crispy Sesame Tofu',
+								description: 'Adapted social caption draft.',
+								image: 'https://hallucinated.example.com/fake.jpg',
+								time: 20,
+								servings: 2,
+								difficulty: 'Easy',
+								cuisine: 'Asian',
+								tags: ['Tofu'],
+								ingredients: [
+									{ name: 'firm tofu', quantity: 14, unit: 'oz' },
+									{ name: 'tamari', quantity: 2, unit: 'tbsp' }
+								],
+								steps: ['Crisp tofu in skillet.', 'Glaze with tamari and sesame oil.'],
+								nutrition: {
+									calories: 310,
+									fat: 16,
+									saturatedFat: 2,
+									sodium: 580,
+									carbs: 14,
+									fiber: 3,
+									sugar: 4,
+									protein: 24
+								},
+								assumptions: ['Used tamari per user notes.']
+							})
+						}
+					}
+				]
+			});
+		};
+
+	// 1. YouTube VideoObject client shell imports structured description locally with 0 AI calls even when personal AI is supplied.
+	const youtubeShellHtml = `<!doctype html><html><head>
+		<link rel="canonical" href="https://www.youtube.com/watch?v=yt123">
+		<meta property="og:site_name" content="YouTube">
+		<meta property="og:title" content="Crispy Garlic Parmesan Potatoes">
+		<meta property="og:description" content="Crispy potatoes... (truncated)">
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'VideoObject',
+			name: 'Crispy Garlic Parmesan Potatoes',
+			description: [
+				'The crispiest oven-roasted baby potatoes with garlic butter and parmesan!',
+				'',
+				'Servings: 4',
+				'Prep: 10 min | Cook: 35 min',
+				'',
+				'Ingredients:',
+				'- 2 lb baby gold potatoes, halved',
+				'- 3 tbsp olive oil',
+				'- 4 cloves garlic, minced',
+				'- 1/2 cup grated parmesan',
+				'',
+				'Instructions:',
+				'1. Toss halved potatoes with olive oil and salt.',
+				'2. Roast cut-side down at 425°F for 30 minutes until crisp.',
+				'3. Toss hot potatoes with garlic and grated parmesan.'
+			].join('\n'),
+			caption: 'English (auto-generated)',
+			thumbnailUrl: [
+				'http://i.ytimg.com/vi/yt123/insecure.jpg',
+				'https://127.0.0.1/vi/yt123/loopback.jpg',
+				'https://i.ytimg.com/vi/yt123/maxresdefault.jpg'
+			]
+		})}</script>
+	</head><body><div id="player"></div><script>window.ytplayer = {};</script></body></html>`;
+
+	let pageFetches = 0;
+	const ytRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.104.10',
+			user: socialUser.user,
+			body: {
+				url: 'Crispy Garlic Parmesan Potatoes https://www.youtube.com/watch?v=yt123&feature=share',
+				usePersonalAI: true,
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-unused-on-structured-caption'
+			},
+			fetcher: makeAiFetcher()
+		}) as never,
+		{
+			pageFetcher: async () => {
+				pageFetches += 1;
+				return new Response(youtubeShellHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				});
+			}
+		}
+	);
+	assert.equal(ytRes.status, 200);
+	assert.equal(pageFetches, 1);
+	assert.equal(aiProviderCalls, 0);
+	const ytPayload = await ytRes.json();
+	assert.equal(ytPayload.recipe.title, 'Crispy Garlic Parmesan Potatoes');
+	assert.equal(ytPayload.recipe.provenance, 'web-import');
+	assert.equal(ytPayload.recipe.source, 'https://www.youtube.com/watch?v=yt123');
+	assert.equal(ytPayload.recipe.sourceName, 'YouTube');
+	assert.equal(ytPayload.recipe.image, 'https://i.ytimg.com/vi/yt123/maxresdefault.jpg');
+	assert.equal(ytPayload.recipe.servings, 4);
+	assert.equal(ytPayload.recipe.prepTime, 10);
+	assert.equal(ytPayload.recipe.cookTime, 35);
+	assert.equal(ytPayload.recipe.time, 45);
+	assert.equal(ytPayload.recipe.ingredients.length, 4);
+	assert.equal(ytPayload.recipe.steps.length, 3);
+	assert.ok(
+		backend.validateAppState({
+			...createNewUserState(),
+			recipes: [{ ...ytPayload.recipe, saved: true }]
+		})
+	);
+
+	// 2. Instagram SocialMediaPosting with sparse body chrome:
+	//    (a) Adjustment notes WITHOUT AI fallback return local web-import draft with notes merged into assumptions (0 AI calls).
+	//    (b) Adjustment notes WITH AI fallback invoke AI capture to apply requested adjustments.
+	const instagramStructuredHtml = `<!doctype html><html><head>
+		<link rel="canonical" href="https://www.instagram.com/reel/Cxyz123/">
+		<meta property="og:site_name" content="Instagram">
+		<meta property="og:image" content="https://cdn.example.com/ig/sesame-tofu.jpg">
+		<meta property="og:title" content="Crispy Sesame Tofu Bowl">
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'SocialMediaPosting',
+			headline: 'Crispy Sesame Tofu Bowl',
+			articleBody: [
+				'Crispy Sesame Tofu Bowl',
+				'Ingredients:',
+				'- 14 oz firm tofu, cubed',
+				'- 2 tbsp soy sauce',
+				'- 1 tbsp toasted sesame oil',
+				'Instructions:',
+				'1. Pan-fry cubed tofu until golden on all sides.',
+				'2. Toss with soy sauce and toasted sesame oil.'
+			].join('\n')
+		})}</script>
+	</head><body><div>Log in to Instagram • Terms • Privacy</div></body></html>`;
+
+	const igNoAiNotesRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.104.11',
+			user: socialUser.user,
+			body: {
+				url: 'https://www.instagram.com/reel/Cxyz123/?igsh=share',
+				notes: 'Crispy Sesame Tofu Bowl\nUse tamari instead of soy sauce.'
+			}
+		}) as never,
+		{
+			pageFetcher: async () =>
+				new Response(instagramStructuredHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				})
+		}
+	);
+	assert.equal(igNoAiNotesRes.status, 200);
+	assert.equal(aiProviderCalls, 0);
+	const igNoAiPayload = await igNoAiNotesRes.json();
+	assert.equal(igNoAiPayload.recipe.provenance, 'web-import');
+	assert.equal(igNoAiPayload.recipe.source, 'https://www.instagram.com/reel/Cxyz123/');
+	assert.equal(igNoAiPayload.recipe.sourceName, 'Instagram');
+	assert.equal(igNoAiPayload.recipe.image, 'https://cdn.example.com/ig/sesame-tofu.jpg');
+	assert.ok(
+		igNoAiPayload.assumptions.some((note: string) => /Use tamari instead of soy sauce/i.test(note))
+	);
+
+	let observedAdaptedPrompt = '';
+	const igAiNotesRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.104.12',
+			user: socialUser.user,
+			body: {
+				url: 'https://www.instagram.com/reel/Cxyz123/?igsh=share',
+				notes: 'Use tamari instead of soy sauce.',
+				usePersonalAI: true,
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-adapt-caption'
+			},
+			fetcher: makeAiFetcher((prompt) => {
+				observedAdaptedPrompt = prompt;
+			})
+		}) as never,
+		{
+			pageFetcher: async () =>
+				new Response(instagramStructuredHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				})
+		}
+	);
+	assert.equal(igAiNotesRes.status, 200);
+	assert.equal(aiProviderCalls, 1);
+	assert.match(
+		observedAdaptedPrompt,
+		/Page title metadata from the fetched page: "Crispy Sesame Tofu Bowl"/
+	);
+	assert.match(
+		observedAdaptedPrompt,
+		/User notes for the fetched recipe: "Use tamari instead of soy sauce\."/
+	);
+	const igAiPayload = await igAiNotesRes.json();
+	assert.equal(igAiPayload.recipe.provenance, 'web-import');
+	assert.equal(igAiPayload.recipe.image, 'https://cdn.example.com/ig/sesame-tofu.jpg');
+	assert.equal(igAiPayload.recipe.sourceName, 'Instagram');
+
+	// 3. Generic site tagline returns 422 ai_connection_required without AI (never fabricates a draft),
+	//    and standalone empty shell returns 422 readable-content error with 0 AI calls.
+	const siteTaglineHtml = `<!doctype html><html><head>
+		<meta property="og:site_name" content="Instagram">
+		<meta property="og:title" content="Instagram">
+		<meta property="og:description" content="Create an account or log in to Instagram - Share what you're into with the people who get you.">
+	</head><body></body></html>`;
+	const taglineRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.104.13',
+			user: socialUser.user,
+			body: { url: 'https://www.instagram.com/explore/' }
+		}) as never,
+		{
+			pageFetcher: async () =>
+				new Response(siteTaglineHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+		}
+	);
+	assert.equal(taglineRes.status, 422);
+	assert.equal((await taglineRes.json()).code, 'ai_connection_required');
+
+	const emptyShellWithMetaHtml = `<!doctype html><html><head>
+		<link rel="canonical" href="https://www.instagram.com/reel/Cempty/">
+		<meta property="og:site_name" content="Instagram">
+		<meta property="og:title" content="Instagram Reel">
+		<meta property="og:image" content="https://cdn.example.com/ig/empty-shell-cover.jpg">
+	</head><body><div id="mount"></div><script>boot();</script></body></html>`;
+	const callsBeforeEmpty = aiProviderCalls;
+	const standaloneEmptyRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.104.14',
+			user: socialUser.user,
+			body: {
+				url: 'https://www.instagram.com/reel/Cempty/?igsh=1',
+				usePersonalAI: true,
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-must-not-call'
+			},
+			fetcher: makeAiFetcher()
+		}) as never,
+		{
+			pageFetcher: async () =>
+				new Response(emptyShellWithMetaHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				})
+		}
+	);
+	assert.equal(standaloneEmptyRes.status, 422);
+	assert.match(
+		(await standaloneEmptyRes.json()).error,
+		/does not contain readable recipe content/i
+	);
+	assert.equal(aiProviderCalls, callsBeforeEmpty);
+
+	// Empty shell WITH genuine user notes retains loadedPage.metaImage and canonical loadedPage.sourceUrl.
+	const emptyShellNotesRes = await recipeImportRoute.POST(
+		createRouteEvent({
+			ip: '198.51.104.15',
+			user: socialUser.user,
+			body: {
+				url: 'https://www.instagram.com/reel/Cempty/?igsh=1',
+				notes: '14 oz firm tofu, 2 tbsp tamari. Crisp in pan.',
+				usePersonalAI: true,
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-empty-shell-notes'
+			},
+			fetcher: makeAiFetcher()
+		}) as never,
+		{
+			pageFetcher: async () =>
+				new Response(emptyShellWithMetaHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				})
+		}
+	);
+	assert.equal(emptyShellNotesRes.status, 200);
+	const emptyShellNotesPayload = await emptyShellNotesRes.json();
+	assert.equal(emptyShellNotesPayload.recipe.source, 'https://www.instagram.com/reel/Cempty/');
+	assert.equal(
+		emptyShellNotesPayload.recipe.image,
+		'https://cdn.example.com/ig/empty-shell-cover.jpg'
+	);
+	assert.equal(emptyShellNotesPayload.recipe.sourceName, 'Instagram');
+	assert.equal(emptyShellNotesPayload.recipe.provenance, 'ai-generated');
+
+	// 4. Oversized >40,000-char raw <meta> attribute truncates raw attribute at 40,000 chars and caps combined pageText at 20,000 chars with caption ahead of body chrome.
+	const rawAttributePrefix = `Unstructured smoky tofu bowl caption ${'a'.repeat(39_950)}`;
+	const rawAttributeOverflowMarker = 'RAW_ATTR_PAST_40K_MARKER';
+	const bodyChromeMarker = 'SPARSE_FOOTER_CHROME_MARKER';
+	const oversizedMetaHtml = `<!doctype html><html><head>
+		<meta name="twitter:title" content="Smoky Tofu Bowl">
+		<meta name="twitter:description" content="${rawAttributePrefix}${rawAttributeOverflowMarker}">
+	</head><body><p>${bodyChromeMarker} ${'b'.repeat(5_000)}</p></body></html>`;
+	let observedTruncatedPrompt = '';
+	const truncatedRes = await importRecipeFromUrl(
+		{
+			url: 'https://social.example.com/post/oversized',
+			authenticated: true,
+			resolveFallback: async () => ({
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-truncate',
+				fetcher: makeAiFetcher((prompt) => {
+					observedTruncatedPrompt = prompt;
+				})
+			})
+		},
+		async () =>
+			new Response(oversizedMetaHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(truncatedRes.recipe.provenance, 'web-import');
+	const readableMatch =
+		/Readable text from the fetched page: ("[\s\S]*")\nCanonical source URL/.exec(
+			observedTruncatedPrompt
+		);
+	assert.ok(readableMatch);
+	const extractedReadableText = JSON.parse(readableMatch[1]) as string;
+	assert.ok(extractedReadableText.length <= 20_000);
+	assert.match(extractedReadableText, /^Smoky Tofu Bowl\n\nUnstructured smoky tofu bowl caption/);
+	assert.equal(extractedReadableText.includes(rawAttributeOverflowMarker), false);
+	assert.equal(extractedReadableText.includes(bodyChromeMarker), false);
+
+	// Also verify raw 40,000-char truncation when entities shrink decoded length below 20,000 chars.
+	const entityCaption = `Simmer tofu in broth ${'&quot;'.repeat(7_000)}${rawAttributeOverflowMarker}`;
+	assert.ok(entityCaption.length > 40_000);
+	const entityMetaHtml = `<!doctype html><html><head>
+		<meta name="description" content="${entityCaption}">
+	</head><body><p>${bodyChromeMarker}</p></body></html>`;
+	let observedEntityPrompt = '';
+	await importRecipeFromUrl(
+		{
+			url: 'https://social.example.com/post/entity-cap',
+			authenticated: true,
+			resolveFallback: async () => ({
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-entity-cap',
+				fetcher: makeAiFetcher((prompt) => {
+					observedEntityPrompt = prompt;
+				})
+			})
+		},
+		async () =>
+			new Response(entityMetaHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(observedEntityPrompt.includes(rawAttributeOverflowMarker), false);
+	assert.ok(
+		observedEntityPrompt.indexOf('Simmer tofu in broth') <
+			observedEntityPrompt.indexOf(bodyChromeMarker)
+	);
+
+	// 5. Server-rendered page that repeats captionText inside <body> deduplicates captionText before building prompt.
+	const repeatedCaption = 'Braise tofu with ginger, scallions, and black vinegar for 12 minutes.';
+	const ssrRepeatedHtml = `<!doctype html><html><head>
+		<meta property="og:title" content="Black Vinegar Tofu">
+		<meta property="og:description" content="${repeatedCaption}">
+	</head><body><article><h1>Black Vinegar Tofu</h1><p>${repeatedCaption}</p><p>Serve over steamed rice.</p></article></body></html>`;
+	let observedDedupedPrompt = '';
+	await importRecipeFromUrl(
+		{
+			url: 'https://blog.example.com/black-vinegar-tofu',
+			authenticated: true,
+			resolveFallback: async () => ({
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-dedupe',
+				fetcher: makeAiFetcher((prompt) => {
+					observedDedupedPrompt = prompt;
+				})
+			})
+		},
+		async () =>
+			new Response(ssrRepeatedHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(observedDedupedPrompt.split(repeatedCaption).length - 1, 1);
+
+	// 6. Pathological <meta> attributes scan in linear time (< 50ms) without ReDoS.
+	const pathologicalMetaHtml = `<!doctype html><html><head>
+		<template><meta property="og:description" content="Ignored template recipe"></template>
+		<meta ${'data-x="1" '.repeat(4_000)} property="og:description" content="${'   \t'.repeat(8_000)}Roast carrots with cumin and honey.">
+		${'<meta name="keywords" content="a,b,c">'.repeat(1_000)}
+	</head><body></body></html>`;
+	const startedAt = performance.now();
+	await assert.rejects(
+		() =>
+			importRecipeFromUrl(
+				{ url: 'https://social.example.com/post/pathological' },
+				async () =>
+					new Response(pathologicalMetaHtml, {
+						status: 200,
+						headers: { 'content-type': 'text/html' }
+					})
+			),
+		(err: unknown) => err instanceof AIRequestError && err.code === 'ai_connection_required'
+	);
+	const elapsedMs = performance.now() - startedAt;
+	assert.ok(elapsedMs < 100, `expected linear-time meta scan under 100ms, took ${elapsedMs}ms`);
+});
+
+test('structured URL imports with adjustments adapt via connected AI, skip stale source protein, enforce 2,000-char and SSRF bounds, and label unapplied notes without AI', async () => {
+	const adjustCook = await backend.registerUser(
+		'Adjustment Cook',
+		'adjustment-cook@example.test',
+		'a strong adjustment cook password'
+	);
+
+	const chickenSoupHtml = structuredPageHtml(
+		{
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Classic Chicken Noodle Soup',
+			description: 'Comforting broth with shredded chicken and egg noodles.',
+			image: 'https://cdn.example.com/chicken-soup.jpg',
+			recipeYield: '4 servings',
+			prepTime: 'PT15M',
+			cookTime: 'PT25M',
+			totalTime: 'PT40M',
+			recipeIngredient: [
+				'1 lb boneless skinless chicken breast',
+				'6 cups chicken broth',
+				'8 oz egg noodles',
+				'2 carrots, sliced'
+			],
+			recipeInstructions: [
+				'Simmer chicken in broth for 18 minutes, then shred.',
+				'Boil noodles and carrots in the broth until tender.'
+			],
+			nutrition: {
+				'@type': 'NutritionInformation',
+				servingSize: '1 serving',
+				calories: '390 calories',
+				fatContent: '9 g',
+				saturatedFatContent: '2.5 g',
+				sodiumContent: '760 mg',
+				carbohydrateContent: '38 g',
+				fiberContent: '3 g',
+				sugarContent: '4 g',
+				proteinContent: '34 g'
+			}
+		},
+		'<link rel="canonical" href="https://recipes.example.com/classic-chicken-soup">'
+	);
+
+	// 1. Connected AI adapts structured schema.org/Recipe data via buildCapturePrompt and skips stale 34g chicken protein.
+	let capturedModelPrompt = '';
+	let modelCalls = 0;
+	const adaptedResponse = await recipeImportRoute.POST(
+		{
+			request: new Request('https://kitchen.example.test/api/recipe-import', {
+				method: 'POST',
+				headers: {
+					'content-type': 'application/json',
+					origin: 'https://kitchen.example.test'
+				},
+				body: JSON.stringify({
+					url: 'https://recipes.example.com/classic-chicken-soup',
+					adjustments:
+						'Swap chicken for crispy tofu, use vegetable broth, and halve for 2 servings.',
+					usePersonalAI: true,
+					provider: 'openai',
+					model: 'gpt-4o-mini',
+					apiKey: 'sk-test-url-adjustments'
+				})
+			}),
+			locals: { user: adjustCook.user },
+			getClientAddress: () => '198.51.104.10',
+			fetch: async (_input: RequestInfo | URL, init?: RequestInit) => {
+				modelCalls += 1;
+				const parsed = JSON.parse(String(init?.body ?? '{}'));
+				capturedModelPrompt = parsed.messages[1].content;
+				return Response.json({
+					choices: [
+						{
+							message: {
+								content: JSON.stringify({
+									title: 'Crispy Tofu Noodle Soup',
+									description: 'Savory vegetable broth with crispy tofu and noodles.',
+									image: '',
+									prepTime: 15,
+									cookTime: 20,
+									time: 35,
+									servings: 2,
+									difficulty: 'Easy',
+									cuisine: 'American',
+									tags: ['vegan', 'soup'],
+									ingredients: [
+										{ name: 'firm tofu', quantity: 8, unit: 'oz', note: 'cubed and pan-crisped' },
+										{ name: 'vegetable broth', quantity: 3, unit: 'cup' },
+										{ name: 'rice noodles', quantity: 4, unit: 'oz' },
+										{ name: 'carrot', quantity: 1, unit: 'each', note: 'sliced' }
+									],
+									steps: [
+										'Pan-crisp the cubed tofu until golden.',
+										'Simmer vegetable broth with carrots and rice noodles, then top with tofu.'
+									],
+									nutrition: {
+										calories: 310,
+										fat: 8,
+										saturatedFat: 1,
+										sodium: 590,
+										carbs: 42,
+										fiber: 4,
+										sugar: 3,
+										protein: 14
+									},
+									assumptions: [
+										'Swapped chicken and chicken broth for crispy tofu and vegetable broth, and halved quantities for 2 servings.'
+									]
+								})
+							}
+						}
+					]
+				});
+			}
+		} as never,
+		{
+			pageFetcher: async () =>
+				new Response(chickenSoupHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				})
+		}
+	);
+
+	assert.equal(adaptedResponse.status, 200);
+	assert.equal(modelCalls, 1);
+	assert.match(capturedModelPrompt, /Structured recipe data from the fetched page:/);
+	assert.match(capturedModelPrompt, /Requested AI adjustments from the user:/);
+	assert.match(capturedModelPrompt, /Swap chicken for crispy tofu/);
+	const adaptedBody = await adaptedResponse.json();
+	assert.equal(adaptedBody.recipe.title, 'Crispy Tofu Noodle Soup');
+	assert.equal(adaptedBody.recipe.servings, 2);
+	assert.equal(adaptedBody.recipe.image, 'https://cdn.example.com/chicken-soup.jpg');
+	assert.equal(adaptedBody.recipe.source, 'https://recipes.example.com/classic-chicken-soup');
+	assert.equal(adaptedBody.recipe.provenance, 'web-import');
+	assert.ok(adaptedBody.recipe.ingredients.some((i: { name: string }) => /tofu/i.test(i.name)));
+	assert.equal(
+		adaptedBody.recipe.ingredients.some((i: { name: string }) => /chicken/i.test(i.name)),
+		false
+	);
+	// Stale 34g chicken protein from webpage JSON-LD must NOT overwrite adapted 14g tofu protein!
+	assert.equal(adaptedBody.recipe.nutrition.protein, 14);
+	assert.equal(adaptedBody.recipe.nutrition.calories, 310);
+
+	// 2. Without connected AI, structured URL scrapes deterministically and labels unapplied notes/adjustments.
+	const disconnectedResponse = await recipeImportRoute.POST(
+		{
+			request: new Request('https://kitchen.example.test/api/recipe-import', {
+				method: 'POST',
+				headers: {
+					'content-type': 'application/json',
+					origin: 'https://kitchen.example.test'
+				},
+				body: JSON.stringify({
+					url: 'https://recipes.example.com/classic-chicken-soup',
+					notes: 'Use extra dill',
+					adjustments: 'Swap chicken for tofu'
+				})
+			}),
+			locals: { user: adjustCook.user },
+			getClientAddress: () => '198.51.104.11',
+			fetch: globalThis.fetch
+		} as never,
+		{
+			pageFetcher: async () =>
+				new Response(chickenSoupHtml, {
+					status: 200,
+					headers: { 'content-type': 'text/html' }
+				})
+		}
+	);
+	assert.equal(disconnectedResponse.status, 200);
+	const disconnectedBody = await disconnectedResponse.json();
+	assert.equal(disconnectedBody.recipe.title, 'Classic Chicken Noodle Soup');
+	assert.equal(disconnectedBody.recipe.nutrition.protein, 34);
+	assert.ok(disconnectedBody.assumptions.includes('Note (not applied without AI): Use extra dill'));
+	assert.ok(
+		disconnectedBody.assumptions.includes('Note (not applied without AI): Swap chicken for tofu')
+	);
+
+	// 3. Adjustments > 2,000 chars and SSRF hosts are rejected with HTTP 400; 20,000-char prompt + 2,000-char adjustments fits AIRequestSchema.
+	const oversizedAdjustmentsRes = await recipeImportRoute.POST({
+		request: new Request('https://kitchen.example.test/api/recipe-import', {
+			method: 'POST',
+			headers: {
+				'content-type': 'application/json',
+				origin: 'https://kitchen.example.test'
+			},
+			body: JSON.stringify({
+				url: 'https://recipes.example.com/classic-chicken-soup',
+				adjustments: 'x'.repeat(2_001)
+			})
+		}),
+		locals: { user: adjustCook.user },
+		getClientAddress: () => '198.51.104.12',
+		fetch: globalThis.fetch
+	} as never);
+	assert.equal(oversizedAdjustmentsRes.status, 400);
+
+	const ssrfAdjustmentsRes = await recipeImportRoute.POST({
+		request: new Request('https://kitchen.example.test/api/recipe-import', {
+			method: 'POST',
+			headers: {
+				'content-type': 'application/json',
+				origin: 'https://kitchen.example.test'
+			},
+			body: JSON.stringify({
+				url: 'https://127.0.0.1/private-recipe',
+				adjustments: 'Make it vegan',
+				usePersonalAI: true,
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-test-url-adjustments'
+			})
+		}),
+		locals: { user: adjustCook.user },
+		getClientAddress: () => '198.51.104.13',
+		fetch: globalThis.fetch
+	} as never);
+	assert.equal(ssrfAdjustmentsRes.status, 400);
+
+	const maxBoundsValidated = validateAIRequest({
+		action: 'capture',
+		provider: 'openai',
+		model: 'gpt-4o-mini',
+		apiKey: 'sk-test-bounds',
+		prompt: 'r'.repeat(20_000),
+		adjustments: 'a'.repeat(2_000)
+	});
+	assert.equal(maxBoundsValidated.prompt?.length, 20_000);
+	assert.equal(maxBoundsValidated.adjustments?.length, 2_000);
+	assert.throws(
+		() =>
+			validateAIRequest({
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4o-mini',
+				apiKey: 'sk-test-bounds',
+				prompt: '1 cup oats',
+				adjustments: 'a'.repeat(2_001)
+			}),
+		(err: unknown) => err instanceof AIRequestError && err.status === 400
+	);
+});
+
+test('parseStructuredRecipeText parses Cook’s Notes, 8 per-serving macros, and trailing Source across headed and headerless recipes while rejecting per-100g and 1-loaf yields', async () => {
+	// 1. Headed recipe with Cook's Notes, 8 per-serving macros, and trailing Source URL.
+	const headedWithNotesAndNutrition = [
+		'Charred Scallion Sesame Tofu',
+		'Crisp skillet tofu tossed in a nutty sesame glaze.',
+		'25 min · 4 servings · East Asian · Easy',
+		'Tags: weeknight, vegan',
+		'',
+		'Ingredients:',
+		'- 14 oz extra-firm tofu, pressed and cubed',
+		'- 2 tbsp toasted sesame oil',
+		'- 3 tbsp tamari',
+		'- 0.25 cup scallions, sliced',
+		'',
+		'Steps:',
+		'1. Sear cubed tofu in sesame oil until crisp on all sides.',
+		'2. Toss with tamari and scallions off the heat.',
+		'',
+		"Cook's Notes:",
+		'- Press the tofu for 15 minutes so the glaze clings cleanly.',
+		'- Swap tamari for coconut aminos if soy-free.',
+		'',
+		'Nutrition (per serving):',
+		'- Calories: 265 kcal',
+		'- Fat: 15 g (19% DV)',
+		'- Saturated fat: 2.2 g',
+		'- Sodium: 610 mg',
+		'- Carbs: 14 g',
+		'- Fiber: 3 g',
+		'- Sugar: 4 g',
+		'- Protein: 19 g',
+		'',
+		'Source: Test Kitchen (https://recipes.example.com/sesame-tofu)'
+	].join('\n');
+
+	const parsedHeaded = parseStructuredRecipeText(headedWithNotesAndNutrition);
+	assert.ok(parsedHeaded);
+	assert.equal(parsedHeaded.recipe.title, 'Charred Scallion Sesame Tofu');
+	assert.equal(parsedHeaded.recipe.servings, 4);
+	assert.equal(parsedHeaded.recipe.source, 'https://recipes.example.com/sesame-tofu');
+	assert.equal(parsedHeaded.recipe.sourceName, 'Test Kitchen');
+	assert.deepEqual(parsedHeaded.recipe.nutrition, {
+		calories: 265,
+		fat: 15,
+		saturatedFat: 2.2,
+		sodium: 610,
+		carbs: 14,
+		fiber: 3,
+		sugar: 4,
+		protein: 19
+	});
+	assert.equal(Boolean(parsedHeaded.recipe.nutritionStale), false);
+	assert.deepEqual(parsedHeaded.assumptions, [
+		'Press the tofu for 15 minutes so the glaze clings cleanly.',
+		'Swap tamari for coconut aminos if soy-free.'
+	]);
+	assert.equal(
+		parsedHeaded.assumptions.some((note) => /nutrition/i.test(note)),
+		false,
+		'expected zero false missing-nutrition warnings when all 8 per-serving macros are supplied'
+	);
+
+	// 2. Headerless recipe with inline Notes, pipe-delimited Nutrition, and trailing Source URL.
+	const headerlessWithTrailingSource = [
+		'Quick Garlicky Greens',
+		'10 min | 2 servings | Italian | Easy',
+		'1 bunch Tuscan kale, chopped',
+		'2 tbsp olive oil',
+		'3 cloves garlic, sliced',
+		'1. Warm olive oil and garlic in a wide skillet.',
+		'2. Wilt chopped kale with a splash of water until tender.',
+		'Notes: Finish with a squeeze of lemon right before serving.',
+		'Nutrition: Calories 180 kcal | Fat 14g | Saturated fat 2g | Sodium 140mg | Carbs 11g | Fiber 4g | Sugar 1g | Protein 4g',
+		'Source: https://recipes.example.com/garlicky-greens'
+	].join('\n');
+
+	const parsedHeaderless = parseStructuredRecipeText(headerlessWithTrailingSource);
+	assert.ok(parsedHeaderless);
+	assert.equal(parsedHeaderless.recipe.source, 'https://recipes.example.com/garlicky-greens');
+	assert.deepEqual(parsedHeaderless.recipe.nutrition, {
+		calories: 180,
+		fat: 14,
+		saturatedFat: 2,
+		sodium: 140,
+		carbs: 11,
+		fiber: 4,
+		sugar: 1,
+		protein: 4
+	});
+	assert.equal(Boolean(parsedHeaderless.recipe.nutritionStale), false);
+	assert.deepEqual(parsedHeaderless.assumptions, [
+		'Finish with a squeeze of lemon right before serving.'
+	]);
+
+	// 3. Per-100g nutrition zeroes macros, marks nutritionStale, and explains the skip.
+	const per100gText = [
+		'Seeded Rye Crackers',
+		'Time: 35 min | Servings: 6',
+		'Ingredients:',
+		'- 1.5 cups rye flour',
+		'- 0.5 cup water',
+		'- 2 tbsp olive oil',
+		'Steps:',
+		'1. Roll dough thin and score into squares.',
+		'2. Bake at 375F for 18 minutes until crisp.',
+		'Nutrition Facts (per 100g):',
+		'Calories: 395 kcal',
+		'Fat: 12 g',
+		'Saturated fat: 1.5 g',
+		'Sodium: 420 mg',
+		'Carbs: 61 g',
+		'Fiber: 9 g',
+		'Sugar: 2 g',
+		'Protein: 10 g'
+	].join('\n');
+
+	const parsedPer100g = parseStructuredRecipeText(per100gText);
+	assert.ok(parsedPer100g);
+	assert.equal(parsedPer100g.recipe.nutritionStale, true);
+	assert.deepEqual(parsedPer100g.recipe.nutrition, {
+		calories: 0,
+		fat: 0,
+		saturatedFat: 0,
+		sodium: 0,
+		carbs: 0,
+		fiber: 0,
+		sugar: 0,
+		protein: 0
+	});
+	assert.ok(
+		parsedPer100g.assumptions.some((note) => /Skipped pasted nutrition.*per 100g/i.test(note)),
+		`expected per-100g skip explanation, got: ${JSON.stringify(parsedPer100g.assumptions)}`
+	);
+
+	// 4. Ambiguous container yield ("1 loaf") zeroes macros, marks nutritionStale, and explains the skip.
+	const loafYieldText = [
+		'Honey Oat Sandwich Bread',
+		'Time: 90 min',
+		'Yield: 1 loaf',
+		'Ingredients:',
+		'- 3 cups bread flour',
+		'- 1 cup warm water',
+		'- 2 tbsp honey',
+		'Steps:',
+		'1. Knead dough until smooth and elastic, then let rise.',
+		'2. Bake in a loaf pan until golden brown.',
+		'Nutrition:',
+		'Calories: 210 kcal, Fat: 3g, Saturated fat: 0.5g, Sodium: 260mg, Carbs: 40g, Fiber: 3g, Sugar: 5g, Protein: 7g'
+	].join('\n');
+
+	const parsedLoaf = parseStructuredRecipeText(loafYieldText);
+	assert.ok(parsedLoaf);
+	assert.equal(parsedLoaf.recipe.nutritionStale, true);
+	assert.equal(parsedLoaf.recipe.nutrition.calories, 0);
+	assert.equal(parsedLoaf.recipe.nutrition.protein, 0);
+	assert.ok(
+		parsedLoaf.assumptions.some((note) =>
+			/Skipped pasted nutrition because yield "1 loaf" does not state a serving count/i.test(note)
+		),
+		`expected 1 loaf nutrition skip explanation, got: ${JSON.stringify(parsedLoaf.assumptions)}`
+	);
+
+	// 5. Share round-trip and AI capture with Source: attribution preserve edited ingredients and source without fetching the page.
+	const sharedWithNotesAndNutrition = formatRecipeShareText({
+		id: 'shared-edited-1',
+		title: 'Edited Sesame Ginger Noodles',
+		description: 'Customized with extra bok choy and crispy tofu.',
+		image: '',
+		time: 20,
+		servings: 2,
+		cuisine: 'Asian-inspired',
+		difficulty: 'Easy',
+		tags: ['quick', 'vegan'],
+		ingredients: [
+			{ name: 'rice noodles', quantity: 200, unit: 'g' },
+			{ name: 'bok choy', quantity: 2, unit: 'head', note: 'halved' },
+			{ name: 'crispy tofu', quantity: 8, unit: 'oz' }
+		],
+		steps: ['Boil the rice noodles.', 'Toss with bok choy, crispy tofu, and sesame dressing.'],
+		importNotes: ['Keep extra dressing on the side for leftovers.'],
+		nutrition: {
+			calories: 410,
+			fat: 12,
+			saturatedFat: 2,
+			sodium: 520,
+			carbs: 54,
+			fiber: 5,
+			sugar: 4,
+			protein: 21
+		},
+		nutritionStale: false,
+		source: 'https://example.com/original-sesame-noodles',
+		sourceName: 'Example Noodle Bar',
+		saved: true
+	});
+
+	assert.equal(hasOnlyAttributedSourceUrl(sharedWithNotesAndNutrition), true);
+	assert.deepEqual(extractAttributedSourceFromRecipeText(sharedWithNotesAndNutrition), {
+		sourceUrl: 'https://example.com/original-sesame-noodles',
+		sourceName: 'Example Noodle Bar'
+	});
+	assert.equal(hasBoundaryRecipeAdjustmentDirective(sharedWithNotesAndNutrition), false);
+	assert.equal(
+		hasBoundaryRecipeAdjustmentDirective(`Make this gluten-free\n\n${sharedWithNotesAndNutrition}`),
+		true
+	);
+	assert.equal(
+		hasBoundaryRecipeAdjustmentDirective(
+			`${sharedWithNotesAndNutrition}\nSwap rice noodles for zucchini noodles.`
+		),
+		true
+	);
+
+	const roundTripped = parseStructuredRecipeText(sharedWithNotesAndNutrition);
+	assert.ok(roundTripped);
+	assert.equal(roundTripped.recipe.source, 'https://example.com/original-sesame-noodles');
+	assert.equal(roundTripped.recipe.sourceName, 'Example Noodle Bar');
+	assert.deepEqual(roundTripped.recipe.nutrition, {
+		calories: 410,
+		fat: 12,
+		saturatedFat: 2,
+		sodium: 520,
+		carbs: 54,
+		fiber: 5,
+		sugar: 4,
+		protein: 21
+	});
+	assert.equal(Boolean(roundTripped.recipe.nutritionStale), false);
+	assert.deepEqual(roundTripped.assumptions, ['Keep extra dressing on the side for leftovers.']);
+
+	// Adapting a Source:-attributed shared recipe via runAIRequest('capture') does NOT fetch the Source webpage.
+	let unexpectedPageFetches = 0;
+	const capturedAdaptedShared = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4o-mini',
+			apiKey: 'sk-test-shared-capture',
+			prompt: sharedWithNotesAndNutrition,
+			adjustments: 'Halve for 1 serving'
+		},
+		async () =>
+			Response.json({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								title: 'Edited Sesame Ginger Noodles',
+								description: 'Single-serving sesame noodles with bok choy and tofu.',
+								image: '',
+								time: 20,
+								servings: 1,
+								difficulty: 'Easy',
+								cuisine: 'Asian-inspired',
+								tags: ['quick', 'vegan'],
+								ingredients: [
+									{ name: 'rice noodles', quantity: 100, unit: 'g' },
+									{ name: 'bok choy', quantity: 1, unit: 'head', note: 'halved' },
+									{ name: 'crispy tofu', quantity: 4, unit: 'oz' }
+								],
+								steps: [
+									'Boil the rice noodles.',
+									'Toss with bok choy, crispy tofu, and sesame dressing.'
+								],
+								nutrition: {
+									calories: 410,
+									fat: 12,
+									saturatedFat: 2,
+									sodium: 520,
+									carbs: 54,
+									fiber: 5,
+									sugar: 4,
+									protein: 21
+								},
+								assumptions: ['Halved ingredient quantities for 1 serving.']
+							})
+						}
+					}
+				]
+			}),
+		async () => {
+			unexpectedPageFetches += 1;
+			throw new Error('Source: attribution URL must not be fetched during text adaptation');
+		}
+	)) as { recipe: Record<string, unknown>; assumptions: string[] };
+	assert.equal(unexpectedPageFetches, 0);
+	assert.equal(capturedAdaptedShared.recipe.source, 'https://example.com/original-sesame-noodles');
+	assert.equal(capturedAdaptedShared.recipe.sourceName, 'Example Noodle Bar');
+	assert.equal(
+		capturedAdaptedShared.assumptions.some((note) =>
+			/Could not read the linked webpage|not fetched/i.test(note)
+		),
+		false
+	);
+});
+
+test('parseStructuredRecipeText round-trips formatRecipeShareText Source: links, blocks private/non-HTTPS URLs, and warns on unconsumed prose links', () => {
+	const baseRecipe = {
+		...createNewUserState().recipes[0],
+		id: 'shared-lentil-stew',
+		title: 'Smoky Red Lentil Stew',
+		description: 'Hearty weeknight stew with lemon and cumin.',
+		image: '',
+		time: 35,
+		prepTime: 10,
+		cookTime: 25,
+		servings: 4,
+		difficulty: 'Easy' as const,
+		cuisine: 'Mediterranean',
+		tags: ['weeknight', 'stew'],
+		ingredients: [
+			{ name: 'red lentils', quantity: 1, unit: 'cup' },
+			{ name: 'vegetable broth', quantity: 4, unit: 'cup' },
+			{ name: 'ground cumin', quantity: 1, unit: 'tsp' }
+		],
+		steps: ['Simmer lentils in broth with cumin for 20 minutes.', 'Season with lemon and salt.'],
+		nutrition: {
+			calories: 260,
+			fat: 4,
+			saturatedFat: 0.5,
+			sodium: 420,
+			carbs: 42,
+			fiber: 11,
+			sugar: 3,
+			protein: 15
+		},
+		sourceName: 'Nonna Rosa',
+		source: 'https://recipes.example.com/smoky-red-lentil-stew',
+		saved: true,
+		provenance: 'manual' as const
+	};
+
+	// 1. Clean formatRecipeShareText output extracts Source and Source link locally with zero prose-link warning.
+	const sharedText = formatRecipeShareText(baseRecipe);
+	assert.match(
+		sharedText,
+		/Source: Nonna Rosa \(https:\/\/recipes\.example\.com\/smoky-red-lentil-stew\)/
+	);
+	const parsedShared = parseStructuredRecipeText(sharedText);
+	assert.ok(parsedShared);
+	assert.equal(parsedShared.recipe.title, 'Smoky Red Lentil Stew');
+	assert.equal(parsedShared.recipe.sourceName, 'Nonna Rosa');
+	assert.equal(parsedShared.recipe.source, 'https://recipes.example.com/smoky-red-lentil-stew');
+	assert.equal(parsedShared.recipe.provenance, 'manual');
+	assert.equal(
+		parsedShared.assumptions.some((note) => /links in recipe text were not fetched/i.test(note)),
+		false
+	);
+
+	// 2. Source link: label also populates recipe.source cleanly.
+	const withSourceLinkLabel = parseStructuredRecipeText(
+		[
+			'Quick Chickpea Salad',
+			'Servings: 2 | Time: 15 min',
+			'Source: Family Binder',
+			'Source link: https://recipes.example.com/chickpea-salad',
+			'Ingredients:',
+			'- 1 can chickpeas',
+			'- 2 tbsp olive oil',
+			'Steps:',
+			'1. Rinse chickpeas well.',
+			'2. Toss with olive oil and herbs.'
+		].join('\n')
+	);
+	assert.ok(withSourceLinkLabel);
+	assert.equal(withSourceLinkLabel.recipe.sourceName, 'Family Binder');
+	assert.equal(withSourceLinkLabel.recipe.source, 'https://recipes.example.com/chickpea-salad');
+
+	// 3. Private IPs, localhost, credentials, and HTTP URLs never enter recipe.source or recipe.image,
+	//    and trigger an Estimates to check warning when present in pasted text.
+	for (const unsafeUrl of [
+		'http://recipes.example.com/insecure-stew',
+		'https://127.0.0.1/internal-stew',
+		'https://192.168.1.20/router-stew',
+		'https://[::1]/loopback-stew',
+		'https://kitchen.local/mdns-stew',
+		'https://chef:secret@recipes.example.com/private-stew'
+	]) {
+		const unsafePaste = parseStructuredRecipeText(
+			[
+				'Guarded Stew',
+				'Ingredients:',
+				'- 1 cup lentils',
+				'- 3 cups water',
+				'Steps:',
+				'1. Bring water to a boil.',
+				'2. Simmer lentils until tender.',
+				`Source: Home Kitchen (${unsafeUrl})`
+			].join('\n')
+		);
+		assert.ok(unsafePaste, `expected structured recipe to parse locally for ${unsafeUrl}`);
+		assert.equal(unsafePaste.recipe.source, undefined, `must strip unsafe source ${unsafeUrl}`);
+		assert.equal(unsafePaste.recipe.sourceName, 'Home Kitchen');
+		assert.equal(
+			unsafePaste.assumptions.some((note) => /no webpage was fetched/i.test(note)),
+			true,
+			`expected Estimates to check warning for ${unsafeUrl}`
+		);
+
+		const scrapedDraft = buildStructuredRecipeDraft(
+			{
+				title: 'Scraped Image Check',
+				description: '',
+				image: unsafeUrl,
+				yield: '4 servings',
+				time: 20,
+				ingredients: ['1 cup rice'],
+				steps: ['Cook rice.']
+			},
+			''
+		);
+		assert.equal(scrapedDraft.recipe.image, '', `must strip unsafe image ${unsafeUrl}`);
+	}
+
+	// 4. Unconsumed links embedded in prose (steps/description/notes) add Estimates to check warning.
+	const proseWithLink = parseStructuredRecipeText(
+		[
+			'Herby Couscous',
+			'Inspired by https://blog.example.com/herby-couscous-story',
+			'Ingredients:',
+			'- 1 cup couscous',
+			'- 1 cup boiling water',
+			'Steps:',
+			'1. Pour boiling water over couscous and cover 5 minutes.',
+			'2. Fluff with a fork and serve with https://blog.example.com/yogurt-sauce.',
+			'Source: Pantry Notes (https://recipes.example.com/herby-couscous)'
+		].join('\n')
+	);
+	assert.ok(proseWithLink);
+	assert.equal(proseWithLink.recipe.source, 'https://recipes.example.com/herby-couscous');
+	assert.equal(proseWithLink.recipe.sourceName, 'Pantry Notes');
+	assert.equal(
+		proseWithLink.assumptions.some(
+			(note) =>
+				/links in recipe text were not fetched/i.test(note) && /no webpage was fetched/i.test(note)
+		),
+		true
+	);
 });

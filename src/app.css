@@ -200,6 +200,7 @@ html[data-theme='vox'] {
 	box-sizing: border-box;
 }
 html {
+	scroll-padding-top: 90px;
 	scroll-padding-bottom: max(
 		calc(6.5rem + env(safe-area-inset-bottom)),
 		var(--toast-clearance, 0px)
@@ -450,7 +451,11 @@ main {
 	width: calc(100% - 246px);
 }
 .topbar {
+	position: sticky;
+	top: 0;
+	z-index: 30;
 	min-height: 78px;
+	background: var(--paper);
 	border-bottom: 1px solid var(--line);
 	display: flex;
 	flex-wrap: wrap;
@@ -475,6 +480,7 @@ main {
 	flex-wrap: wrap;
 	justify-content: flex-end;
 	gap: 22px;
+	margin-right: 110px;
 	flex-shrink: 0;
 }
 .top-avatar {
@@ -948,25 +954,26 @@ button.recipe-badge:hover {
 	background: var(--surface);
 }
 .recipe-card .recipe-tags {
-	position: absolute;
-	left: 12px;
-	top: 12px;
-	right: 56px;
-	z-index: 1;
-	pointer-events: none;
+	position: static;
+	margin-top: 10px;
 }
 .recipe-card .recipe-badge {
 	background: var(--paper);
 	border-color: var(--control-border);
 	color: var(--ink);
 	padding: 6px 9px;
-	pointer-events: none;
 }
 .recipe-card button.recipe-badge {
 	min-width: 44px;
 	min-height: 44px;
 	padding: 6px 10px;
-	pointer-events: auto;
+}
+.recipe-card button.recipe-tags-toggle {
+	background: var(--wash);
+	border-style: dashed;
+	font-weight: 600;
+	letter-spacing: 0;
+	text-transform: none;
 }
 .recipe-card button.recipe-badge:hover {
 	background: var(--wash);
@@ -1032,8 +1039,17 @@ button.recipe-badge.active,
 	text-align: left;
 	overflow-wrap: anywhere;
 }
-.cuisine-badge:hover {
+button.cuisine-badge {
+	cursor: pointer;
+}
+button.cuisine-badge:hover {
 	background: var(--surface);
+}
+span.cuisine-badge {
+	min-width: 0;
+	min-height: 0;
+	padding: 5px 8px;
+	border-color: var(--line);
 }
 .cuisine-badge.active {
 	background: var(--chip-active-bg);
@@ -1406,7 +1422,7 @@ button.recipe-badge.active,
 }
 .shopping-layout {
 	display: grid;
-	grid-template-columns: 1.7fr 1fr;
+	grid-template-columns: minmax(0, 1fr);
 	gap: 65px;
 	margin-top: 30px;
 }
@@ -1513,6 +1529,9 @@ button.recipe-badge.active,
 	padding: 10px 0;
 	margin: 0;
 	color: var(--icon-subtle);
+}
+.inline-add > svg {
+	flex-shrink: 0;
 }
 .inline-add input {
 	background: var(--surface);
@@ -2316,6 +2335,9 @@ textarea[aria-invalid='true'] {
 	}
 }
 @media (max-width: 900px) {
+	html {
+		scroll-padding-top: 77px;
+	}
 	.sidebar {
 		width: 190px;
 		padding-left: 12px;
@@ -2348,6 +2370,10 @@ textarea[aria-invalid='true'] {
 	}
 	.topbar {
 		min-height: 65px;
+	}
+	.topbar-actions {
+		gap: 14px;
+		margin-right: 102px;
 	}
 	.page-heading {
 		flex-wrap: wrap;
@@ -2403,9 +2429,6 @@ textarea[aria-invalid='true'] {
 	.section-heading .primary {
 		font-size: 14px;
 		padding: 10px;
-	}
-	.shopping-layout {
-		grid-template-columns: 1fr;
 	}
 	.pantry-summary {
 		align-items: flex-start;
@@ -2465,20 +2488,23 @@ textarea[aria-invalid='true'] {
 	.topbar {
 		padding: 8px 20px;
 		min-height: 62px;
-		gap: 12px;
+		gap: 6px;
 	}
 	.mobile-menu {
 		display: flex;
 	}
 	.breadcrumb {
+		flex: 1 1 60px;
 		margin-right: auto;
 		font-size: 14px;
+		line-height: 1.2;
 	}
 	.breadcrumb b {
 		font-size: 14px;
 	}
 	.topbar-actions {
-		gap: 8px;
+		gap: 2px;
+		margin-right: 78px;
 		flex-wrap: wrap;
 		justify-content: flex-end;
 	}
@@ -2681,7 +2707,7 @@ textarea[aria-invalid='true'] {
 .starter-note > span {
 	display: flex;
 	align-items: center;
-	flex: 1 1 10rem;
+	flex: 1 1 auto;
 	gap: 8px;
 	min-width: 0;
 	white-space: normal;
@@ -2983,7 +3009,7 @@ textarea[aria-invalid='true'] {
 
 @media (max-width: 650px) {
 	html {
-		scroll-padding-top: 12px;
+		scroll-padding-top: 74px;
 	}
 
 	.app-shell,
@@ -3006,8 +3032,8 @@ textarea[aria-invalid='true'] {
 	}
 
 	.topbar {
-		padding-left: max(12px, env(safe-area-inset-left));
-		padding-right: max(12px, env(safe-area-inset-right));
+		padding-left: max(8px, env(safe-area-inset-left));
+		padding-right: max(8px, env(safe-area-inset-right));
 	}
 
 	.topbar .icon-button,
@@ -3420,13 +3446,14 @@ textarea[aria-invalid='true'] {
 	}
 
 	.inline-add {
-		gap: 7px;
+		gap: 6px;
 		padding: 6px 0;
 		margin: 0;
 	}
 
 	.inline-add input {
 		min-width: 0;
+		padding: 9px 8px;
 		font-size: 16px;
 	}
 
@@ -3437,7 +3464,8 @@ textarea[aria-invalid='true'] {
 	}
 
 	.inline-add .text-button {
-		min-width: 48px;
+		min-width: 44px;
+		padding-inline: 8px;
 	}
 
 	.modal-backdrop {
@@ -3874,13 +3902,13 @@ textarea[aria-invalid='true'] {
 		gap: 4px 8px;
 	}
 
+	.starter-note > span {
+		gap: 6px;
+	}
+
 	.starter-note button {
 		min-width: 44px;
 		min-height: 44px;
-	}
-
-	.starter-note button:first-of-type {
-		margin-left: 0;
 	}
 
 	.page-heading {
@@ -4107,9 +4135,7 @@ textarea[aria-invalid='true'] {
 	}
 
 	.recipe-card .recipe-tags {
-		position: static;
 		margin-top: 6px;
-		pointer-events: auto;
 	}
 
 	.recipe-badge,
@@ -4132,7 +4158,6 @@ textarea[aria-invalid='true'] {
 		min-height: 44px;
 		padding: 6px 9px;
 		border-color: var(--control-border);
-		pointer-events: auto;
 	}
 
 	button.recipe-badge.active,
@@ -4981,6 +5006,9 @@ textarea[aria-invalid='true'] {
 /* Short-height landscape shell: collapse persistent sidebar into drawer, hide
    hero banner on Discover, and stack the planner calendar grid. */
 @media (max-height: 500px) and (orientation: landscape) {
+	html {
+		scroll-padding-top: 66px;
+	}
 	.sidebar {
 		width: min(246px, calc(100vw - 44px));
 		max-height: 100dvh;
@@ -5055,6 +5083,7 @@ textarea[aria-invalid='true'] {
 
 	.topbar-actions {
 		gap: 8px;
+		margin-right: 92px;
 		flex-wrap: wrap;
 		justify-content: flex-end;
 	}

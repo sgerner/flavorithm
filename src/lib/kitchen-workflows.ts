@@ -16,6 +16,7 @@ import {
 	expiryStatus,
 	extractIngredientCategoryTag,
 	formatRecipeQuantity,
+	hasZeroNutrition,
 	inferIngredientCategory,
 	normalizeName,
 	parseCalendarDate,
@@ -26,7 +27,6 @@ import {
 	type UnitInfo
 } from './domain.ts';
 import { isValidServings, MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
-import { hasZeroNutrition } from './recipe-collection.ts';
 import { applyRecipeRating } from './recipe-detail.ts';
 import { seedPantry, seedRecipes } from './data.ts';
 export {
@@ -3449,9 +3449,11 @@ export function upsertRecipe(
 	} else {
 		delete updated.rating;
 	}
-	const recipes = previous
-		? state.recipes.map((item) => (item.id === updated.id ? updated : item))
-		: [updated, ...state.recipes];
+	const recipes = !previous
+		? [updated, ...state.recipes]
+		: !previous.saved && Boolean(updated.saved)
+			? [updated, ...state.recipes.filter((item) => item.id !== updated.id)]
+			: state.recipes.map((item) => (item.id === updated.id ? updated : item));
 	return reconcileSavedRecipe({ ...state, preferences }, recipes, updated, safeNow);
 }
 

@@ -48,28 +48,43 @@ export function resolvePickerValue({
 	value = '',
 	fallback = '',
 	query = '',
-	filtering = false
+	filtering = false,
+	queryMode = false
 }: {
 	options: PickerOption[];
 	value?: string;
 	fallback?: string;
 	query?: string;
 	filtering?: boolean;
+	queryMode?: boolean;
 }): string {
 	if (filtering) return query;
-	if (!value) return '';
+	if (queryMode || !value) return '';
 	return options.find((option) => option.id === value)?.label || fallback;
 }
 
 export function resolvePickerPlaceholder({
 	placeholder,
+	options = [],
 	value = '',
-	fallback = ''
+	fallback = '',
+	queryMode = false
 }: {
 	placeholder: string;
+	options?: PickerOption[];
 	value?: string;
 	fallback?: string;
+	queryMode?: boolean;
 }): string {
+	if (queryMode) {
+		if (fallback) return fallback;
+		if (value) return '1 filter active';
+		const selectedCount = options.filter((option) => option.selected && option.id !== 'all').length;
+		if (selectedCount > 0) {
+			return `${selectedCount} ${selectedCount === 1 ? 'filter' : 'filters'} active`;
+		}
+		return placeholder;
+	}
 	return !value && fallback ? fallback : placeholder;
 }
 
