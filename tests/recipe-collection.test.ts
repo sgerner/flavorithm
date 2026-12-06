@@ -53,12 +53,14 @@ import {
 import {
 	applyRecipeBadgeFilter,
 	applyRecipeFacetOption,
+	DEFAULT_CARD_TAG_LIMIT,
 	isRecipeBrowseView,
 	isRecipeCuisineActive,
 	isRecipeTagActive,
 	PANTRY_RECIPE_FILTER,
 	removeRecipeTagFilter,
 	resolveRecipeBrowseView,
+	resolveRecipeCardTags,
 	resolveRecipeFacetPickerDisplay
 } from '#lib/recipe-collection.ts';
 
@@ -850,7 +852,67 @@ test('listRecipeTags and listRecipeCuisines aggregate case-insensitively with vi
 	assert.equal(pickerOptions[0]?.selected, false);
 	assert.equal(pickerOptions.find((o) => o.id === 'cuisine:thai')?.selected, true);
 	assert.equal(pickerOptions.find((o) => o.id === 'tag:soup')?.selected, true);
-	assert.equal(pickerOptions.find((o) => o.id === 'tag:quick')?.detail, 'Tag · 2 recipes');
+	assert.equal(pickerOptions.find((o) => o.id === 'tag:quick')?.detail, 'Tag · 1 recipe');
+	assert.equal(
+		pickerOptions.find((o) => o.id === 'tag:noodles'),
+		undefined
+	);
+
+	// Cuisines count across active tags (retaining alternate cuisines), while tags count conjunctively across active cuisine + active tags
+	const multiCuisineItems = [
+		...discoverVisible,
+		{
+			...recipe('r-italian-soup'),
+			title: 'Tuscan Bean Soup',
+			cuisine: 'Italian',
+			tags: ['Soup', 'vegetarian'],
+			saved: true,
+			hidden: false
+		},
+		{
+			...recipe('r-mexican-tacos'),
+			title: 'Street Corn Tacos',
+			cuisine: 'Mexican',
+			tags: ['tacos', 'vegetarian'],
+			saved: false,
+			hidden: false
+		}
+	];
+	const scopedWithThaiAndSoup = buildRecipeFacetPickerOptions(multiCuisineItems, {
+		tags: ['soup'],
+		cuisine: 'thai'
+	});
+	// Alternate cuisine 'Italian' matches active tag 'soup' so it stays visible with count 1; 'Mexican' has 0 'soup' matches so it is omitted
+	assert.equal(
+		scopedWithThaiAndSoup.find((o) => o.id === 'cuisine:italian')?.detail,
+		'Cuisine · 1 recipe'
+	);
+	assert.equal(
+		scopedWithThaiAndSoup.find((o) => o.id === 'cuisine:thai')?.detail,
+		'Cuisine · 1 recipe'
+	);
+	assert.equal(
+		scopedWithThaiAndSoup.find((o) => o.id === 'cuisine:mexican'),
+		undefined
+	);
+	// 'vegetarian' only appears on Italian soup, not Thai soup, so conjunctive tag scoping omits it while Thai is selected
+	assert.equal(
+		scopedWithThaiAndSoup.find((o) => o.id === 'tag:vegetarian'),
+		undefined
+	);
+
+	// Active zero-match selections remain visible so users can see and toggle them off
+	const zeroMatchActive = buildRecipeFacetPickerOptions(multiCuisineItems, {
+		tags: ['gluten-free'],
+		cuisine: 'French'
+	});
+	assert.equal(
+		zeroMatchActive.find((o) => o.id === 'cuisine:french')?.detail,
+		'Cuisine · 0 recipes'
+	);
+	assert.equal(zeroMatchActive.find((o) => o.id === 'cuisine:french')?.selected, true);
+	assert.equal(zeroMatchActive.find((o) => o.id === 'tag:gluten-free')?.detail, 'Tag · 0 recipes');
+	assert.equal(zeroMatchActive.find((o) => o.id === 'tag:gluten-free')?.selected, true);
 });
 
 test('filterRecipes and sortRecipes support custom tags, cuisines, and all five sort modes', () => {
@@ -1714,4 +1776,130 @@ test('sortRecipes demotes dietary conflicts across title, recent, time, and rati
 		editedSaved.recipes.map((r) => r.id),
 		[chicken.id, dal.id, tofu.id]
 	);
+});
+
+test('resolveRecipeCardTags caps collapsed cards at 4 tags, promotes active tags stably, and expands up to 30 tags', () => {
+	assert.equal(DEFAULT_CARD_TAG_LIMIT, 4);
+
+	const shortTags = resolveRecipeCardTags(['vegan', 'soup', 'quick', 'comfort'], [], {
+		expanded: true
+	});
+	assert.equal(shortTags.hasOverflow, false);
+	assert.equal(shortTags.expanded, false);
+	assert.equal(shortTags.hiddenCount, 0);
+	assert.deepEqual(
+		shortTags.visible.map((entry) => ({
+			tag: entry.tag,
+			index: entry.index,
+			active: entry.active
+		})),
+		[
+			{ tag: 'vegan', index: 0, active: false },
+			{ tag: 'soup', index: 1, active: false },
+			{ tag: 'quick', index: 2, active: false },
+			{ tag: 'comfort', index: 3, active: false }
+		]
+	);
+
+	const thirtyTags = Array.from({ length: 30 }, (_, idx) => `tag-${idx + 1}`);
+	const collapsedThirty = resolveRecipeCardTags(thirtyTags, ['  TAG-28 ', 'tag-7'], {
+		expanded: false
+	});
+	assert.equal(collapsedThirty.hasOverflow, true);
+	assert.equal(collapsedThirty.expanded, false);
+	assert.equal(collapsedThirty.hiddenCount, 26);
+	assert.deepEqual(collapsedThirty.visible, [
+		{ tag: 'tag-7', index: 6, active: true },
+		{ tag: 'tag-28', index: 27, active: true },
+		{ tag: 'tag-1', index: 0, active: false },
+		{ tag: 'tag-2', index: 1, active: false }
+	]);
+
+	const expandedThirty = resolveRecipeCardTags(thirtyTags, ['tag-28', 'tag-7'], {
+		expanded: true
+	});
+	assert.equal(expandedThirty.hasOverflow, true);
+	assert.equal(expandedThirty.expanded, true);
+	assert.equal(expandedThirty.hiddenCount, 26);
+	assert.equal(expandedThirty.visible.length, 30);
+	assert.deepEqual(expandedThirty.visible.slice(0, 5), [
+		{ tag: 'tag-7', index: 6, active: true },
+		{ tag: 'tag-28', index: 27, active: true },
+		{ tag: 'tag-1', index: 0, active: false },
+		{ tag: 'tag-2', index: 1, active: false },
+		{ tag: 'tag-3', index: 2, active: false }
+	]);
+});
+
+test('formatRecipeShareText exports importNotes and valid per-serving Nutrition before Source while omitting stale or zero nutrition', () => {
+	const baseDish = {
+		...structuredClone(seedRecipes[0]),
+		title: 'Herbed White Bean Stew',
+		description: 'Cozy lemony stew.',
+		time: 30,
+		servings: 4,
+		cuisine: 'Mediterranean',
+		difficulty: 'Easy',
+		tags: ['stew', 'vegetarian'],
+		ingredients: [
+			{ name: 'cannellini beans', quantity: 2, unit: 'can (15 oz)', note: 'drained' },
+			{ name: 'vegetable broth', quantity: 3, unit: 'cup' }
+		],
+		steps: ['Simmer beans with broth and herbs.', 'Finish with lemon zest.'],
+		importNotes: [
+			'Mash a handful of beans against the pot to thicken the broth.',
+			'Keeps refrigerated for up to 4 days.'
+		],
+		nutrition: {
+			calories: 310,
+			fat: 7,
+			saturatedFat: 1,
+			sodium: 480,
+			carbs: 46,
+			fiber: 11,
+			sugar: 3,
+			protein: 15
+		},
+		nutritionStale: false,
+		source: 'https://recipes.example.com/white-bean-stew',
+		sourceName: ' Mediterranean Pantry '
+	};
+
+	const exported = formatRecipeShareText(baseDish, 2);
+	assert.match(
+		exported,
+		/Notes\n- Mash a handful of beans against the pot to thicken the broth\.\n- Keeps refrigerated for up to 4 days\./
+	);
+	assert.match(
+		exported,
+		/Nutrition \(per serving\)\n- Calories: 310 kcal\n- Fat: 7 g\n- Saturated fat: 1 g\n- Sodium: 480 mg\n- Carbs: 46 g\n- Fiber: 11 g\n- Sugar: 3 g\n- Protein: 15 g/
+	);
+	assert.match(
+		exported,
+		/Source: Mediterranean Pantry \(https:\/\/recipes\.example\.com\/white-bean-stew\)$/
+	);
+
+	// Stale or all-zero nutrition is omitted from shared text while Notes and Source remain.
+	const staleExport = formatRecipeShareText({ ...baseDish, nutritionStale: true });
+	assert.match(staleExport, /Notes\n- Mash a handful/);
+	assert.doesNotMatch(staleExport, /Nutrition \(per serving\)/);
+	assert.match(
+		staleExport,
+		/Source: Mediterranean Pantry \(https:\/\/recipes\.example\.com\/white-bean-stew\)$/
+	);
+
+	const zeroExport = formatRecipeShareText({
+		...baseDish,
+		nutrition: {
+			calories: 0,
+			fat: 0,
+			saturatedFat: 0,
+			sodium: 0,
+			carbs: 0,
+			fiber: 0,
+			sugar: 0,
+			protein: 0
+		}
+	});
+	assert.doesNotMatch(zeroExport, /Nutrition \(per serving\)/);
 });

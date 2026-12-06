@@ -14,6 +14,28 @@ assert.equal(healthcheckMatch?.[1], 'http://127.0.0.1:3000/api/auth');
 const password = 'Only a disposable test password 123!';
 
 /**
+ * @typedef {object} SmokeJsonPayload
+ * @property {string} [orientation]
+ * @property {import('../src/lib/types.ts').AppState} state
+ * @property {unknown[]} [accounts]
+ * @property {string} mode
+ * @property {string} authorizationUrl
+ * @property {string} [inviteCode]
+ * @property {import('../src/lib/types.ts').User | null} user
+ * @property {unknown[]} members
+ */
+
+/**
+ * @param {Response} response
+ * @returns {Promise<SmokeJsonPayload>}
+ */
+async function readJsonPayload(response) {
+	const payload = await response.json();
+	assert.ok(Boolean(payload) && typeof payload === 'object' && !Array.isArray(payload));
+	return /** @type {SmokeJsonPayload} */ (payload);
+}
+
+/**
  * @param {{ baseUrl: string; origin: string; external: boolean }} context
  */
 async function runSmokeSuite({ baseUrl, origin, external }) {
@@ -121,7 +143,7 @@ async function runSmokeSuite({ baseUrl, origin, external }) {
 
 	const manifest = await fetch(`${baseUrl}/manifest.webmanifest`);
 	assert.equal(manifest.status, 200);
-	assert.equal((await manifest.json()).orientation, 'any');
+	assert.equal((await readJsonPayload(manifest)).orientation, 'any');
 	const manifestRaw200 = await rawHttp('/manifest.webmanifest', {
 		headers: { 'Accept-Encoding': 'br, gzip' }
 	});
@@ -377,7 +399,7 @@ async function runSmokeSuite({ baseUrl, origin, external }) {
 			});
 			const setCookie = response.headers.get('set-cookie');
 			if (setCookie) cookie = setCookie.split(';')[0];
-			return { response, data: await response.json() };
+			return { response, data: await readJsonPayload(response) };
 		};
 		call.cookie = () => cookie;
 		return call;
@@ -489,7 +511,7 @@ async function runSmokeSuite({ baseUrl, origin, external }) {
 	result = await owner('/api/state');
 	assert.equal(result.data.state.pantry[0].quantity, 99);
 	assert.equal(result.data.state.recipes[0].rating, 5);
-	assert.equal((await owner('/api/export')).data.user.email, 'smoke-owner@example.test');
+	assert.equal((await owner('/api/export')).data.user?.email, 'smoke-owner@example.test');
 
 	// Verify GET/PUT /api/state and GET /api/export compression + strong encoding-independent ETags.
 	const ownerCookie = owner.cookie();

@@ -1,6 +1,5 @@
-import { COVER_PATH } from '#lib/cover-upload.ts';
+import { COVER_PATH, formatRecipeQuantity, hasZeroNutrition, MAX_RECIPES } from '#lib/domain.ts';
 import { evaluateRecipeConflicts, hasActiveDietaryRestrictions } from '#lib/discovery.ts';
-import { formatRecipeQuantity } from '#lib/domain.ts';
 import { validateRecipeDraftFields } from '#lib/form-validation.ts';
 import { prefersReducedMotion } from '#lib/motion.ts';
 import {
@@ -15,6 +14,7 @@ import {
 import {
 	clampSubTimesWithinMax,
 	isDraftNutritionStale,
+	isValidNutrition,
 	MAX_COOKING_TIME,
 	MAX_DRAFT_INGREDIENTS,
 	MAX_DRAFT_STEPS,
@@ -32,7 +32,7 @@ import {
 import type { PickerOption } from '#lib/search-picker.ts';
 import type { Preferences, Recipe } from '#lib/types.ts';
 
-export const MAX_RECIPES = 250;
+export { hasZeroNutrition, MAX_RECIPES };
 export const DEFAULT_RECIPE_FILTER = 'For you';
 export const PANTRY_RECIPE_FILTER = 'From my pantry';
 export const COPY_RECIPE_SUFFIX = ' (Copy)';
@@ -198,11 +198,26 @@ export function buildRecipeFacetPickerOptions(
 	recipes: Recipe[],
 	active: { tags?: string[]; cuisine?: string } = {}
 ): PickerOption[] {
-	const activeTagKeys = new Set((active.tags ?? []).map(normalizeRecipeFacetKey).filter(Boolean));
+	const activeTagKeys = Array.from(
+		new Set((active.tags ?? []).map(normalizeRecipeFacetKey).filter(Boolean))
+	);
+	const activeTagSet = new Set(activeTagKeys);
 	const activeCuisineKey = normalizeRecipeFacetKey(active.cuisine ?? '');
-	const cuisines = listRecipeCuisines(recipes, active.cuisine ?? '');
-	const tags = listRecipeTags(recipes, active.tags ?? []);
-	const hasActive = activeTagKeys.size > 0 || Boolean(activeCuisineKey);
+	const cuisineScopedRecipes =
+		activeTagKeys.length > 0
+			? recipes.filter((recipe) => {
+					const recipeTagKeys = new Set((recipe.tags ?? []).map(normalizeRecipeFacetKey));
+					return activeTagKeys.every((key) => recipeTagKeys.has(key));
+				})
+			: recipes;
+	const tagScopedRecipes = activeCuisineKey
+		? cuisineScopedRecipes.filter(
+				(recipe) => normalizeRecipeFacetKey(recipe.cuisine ?? '') === activeCuisineKey
+			)
+		: cuisineScopedRecipes;
+	const cuisines = listRecipeCuisines(cuisineScopedRecipes, active.cuisine ?? '');
+	const tags = listRecipeTags(tagScopedRecipes, active.tags ?? []);
+	const hasActive = activeTagSet.size > 0 || Boolean(activeCuisineKey);
 	const options: PickerOption[] = [
 		{
 			id: 'all',
@@ -229,7 +244,7 @@ export function buildRecipeFacetPickerOptions(
 			label: tag.label,
 			detail: `Tag · ${tag.count} ${tag.count === 1 ? 'recipe' : 'recipes'}`,
 			searchText: `tag ${tag.label}`,
-			selected: activeTagKeys.has(tag.key)
+			selected: activeTagSet.has(tag.key)
 		});
 	}
 	return options;
@@ -255,6 +270,51 @@ export function removeRecipeTagFilter(tags: string[], rawTag: string): string[] 
 export function isRecipeTagActive(tags: string[], rawTag: string): boolean {
 	const targetKey = normalizeRecipeFacetKey(rawTag);
 	return Boolean(targetKey && tags.some((entry) => normalizeRecipeFacetKey(entry) === targetKey));
+}
+
+export const DEFAULT_CARD_TAG_LIMIT = 4;
+
+export type RecipeCardTagEntry = {
+	tag: string;
+	index: number;
+	active: boolean;
+};
+
+export type RecipeCardTagDisplay = {
+	ordered: RecipeCardTagEntry[];
+	visible: RecipeCardTagEntry[];
+	hiddenCount: number;
+	hasOverflow: boolean;
+	expanded: boolean;
+};
+
+export function resolveRecipeCardTags(
+	tags: string[],
+	activeTags: string[],
+	options?: { expanded?: boolean; limit?: number }
+): RecipeCardTagDisplay {
+	const limit = Math.max(1, Math.trunc(options?.limit ?? DEFAULT_CARD_TAG_LIMIT));
+	const activeEntries: RecipeCardTagEntry[] = [];
+	const inactiveEntries: RecipeCardTagEntry[] = [];
+	for (let index = 0; index < tags.length; index += 1) {
+		const tag = tags[index]!;
+		const active = isRecipeTagActive(activeTags, tag);
+		const entry: RecipeCardTagEntry = { tag, index, active };
+		if (active) activeEntries.push(entry);
+		else inactiveEntries.push(entry);
+	}
+	const ordered = [...activeEntries, ...inactiveEntries];
+	const hasOverflow = ordered.length > limit;
+	const expanded = hasOverflow && Boolean(options?.expanded);
+	const visible = !hasOverflow || expanded ? ordered : ordered.slice(0, limit);
+	const hiddenCount = hasOverflow ? ordered.length - limit : 0;
+	return {
+		ordered,
+		visible,
+		hiddenCount,
+		hasOverflow,
+		expanded
+	};
 }
 
 export function isRecipeCuisineActive(activeCuisine: string, rawCuisine: string): boolean {
@@ -755,18 +815,6 @@ const nutritionConflictLabels: [keyof Recipe['nutrition'], string][] = [
 	['sugar', 'Sugar'],
 	['protein', 'Protein']
 ];
-export function hasZeroNutrition(nutrition: Recipe['nutrition']): boolean {
-	return (
-		nutrition.calories === 0 &&
-		nutrition.fat === 0 &&
-		nutrition.saturatedFat === 0 &&
-		nutrition.sodium === 0 &&
-		nutrition.carbs === 0 &&
-		nutrition.fiber === 0 &&
-		nutrition.sugar === 0 &&
-		nutrition.protein === 0
-	);
-}
 
 export function createBlankRecipe(id: string = crypto.randomUUID()): Recipe {
 	return {
@@ -1105,6 +1153,35 @@ export function formatRecipeShareText(recipe: Recipe, servings?: number): string
 	}
 	if (stepLines.length) {
 		sections.push(`Steps\n${stepLines.join('\n')}`);
+	}
+
+	const noteLines = (recipe.importNotes ?? [])
+		.map((note) => note.replace(/\s+/g, ' ').trim())
+		.filter(Boolean);
+	if (noteLines.length) {
+		sections.push(`Notes\n${noteLines.map((note) => `- ${note}`).join('\n')}`);
+	}
+
+	if (
+		!recipe.nutritionStale &&
+		isValidNutrition(recipe.nutrition) &&
+		!hasZeroNutrition(recipe.nutrition)
+	) {
+		const n = recipe.nutrition;
+		const formatMacro = (value: number) => String(Math.round(value * 100) / 100);
+		sections.push(
+			[
+				'Nutrition (per serving)',
+				`- Calories: ${formatMacro(n.calories)} kcal`,
+				`- Fat: ${formatMacro(n.fat)} g`,
+				`- Saturated fat: ${formatMacro(n.saturatedFat)} g`,
+				`- Sodium: ${formatMacro(n.sodium)} mg`,
+				`- Carbs: ${formatMacro(n.carbs)} g`,
+				`- Fiber: ${formatMacro(n.fiber)} g`,
+				`- Sugar: ${formatMacro(n.sugar)} g`,
+				`- Protein: ${formatMacro(n.protein)} g`
+			].join('\n')
+		);
 	}
 
 	const trimmedSourceName = recipe.sourceName?.trim().slice(0, 200) || '';

@@ -195,6 +195,7 @@ test('.gitignore blocks backups, databases, and key files while retaining .env.e
 			{ path: '.env', shouldStage: false },
 			{ path: '.env.local', shouldStage: false },
 			{ path: '.env.production', shouldStage: false },
+			{ path: '.env.updater', shouldStage: false },
 			{ path: 'codeql-svelte/src/routes/+page.svelte.ts', shouldStage: false },
 			{ path: 'backups/flavorithm.sqlite', shouldStage: false },
 			{ path: 'backups/oauth.key', shouldStage: false },
@@ -287,6 +288,7 @@ test('.dockerignore excludes backups, secrets, databases, and non-build files wh
 		'.env',
 		'.env.local',
 		'.env.production',
+		'.env.updater',
 		'.env.example',
 		'.git/HEAD',
 		'.github/workflows/ci.yml',
@@ -318,6 +320,8 @@ test('.dockerignore excludes backups, secrets, databases, and non-build files wh
 		'AGENTS.md',
 		'README.md',
 		'compose.yml',
+		'tsconfig.scripts.json',
+		'tsconfig.server.json',
 		'.DS_Store',
 		'npm-debug.log'
 	];
@@ -345,7 +349,8 @@ test('.dockerignore excludes backups, secrets, databases, and non-build files wh
 		'static/favicon.svg',
 		'static/manifest.webmanifest',
 		'vite.config.ts',
-		'tsconfig.json'
+		'tsconfig.json',
+		'tsconfig.service-worker.json'
 	];
 
 	for (const candidate of retainedPaths) {
