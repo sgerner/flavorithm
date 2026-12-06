@@ -1138,7 +1138,13 @@ function installGlobalDOM() {
 }
 
 installGlobalDOM();
-nodeRequire('svelte/internal/init-operations');
+try {
+	nodeRequire('svelte/internal/init-operations');
+} catch (error) {
+	if ((error as NodeJS.ErrnoException)?.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
+		throw error;
+	}
+}
 
 function compileClientSource(
 	filename: string,

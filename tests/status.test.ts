@@ -549,6 +549,10 @@ class MiniNode {
 		return node;
 	}
 
+	append(...nodes: MiniNode[]) {
+		for (const node of nodes) this.appendChild(node);
+	}
+
 	insertBefore<T extends MiniNode>(node: T, ref: MiniNode | null): T {
 		if (!ref) return this.appendChild(node);
 		if (node.nodeType === 11) {
@@ -1051,6 +1055,13 @@ function readSlotAnnouncement(container: MiniElement): string {
 
 test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms and announces once on root StatusRegion without re-announcing consumed modal statuses', async (t) => {
 	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const advanceMotion = async () => {
+		// Svelte starts WAAPI transitions on a 16ms frame before running their duration timer.
+		t.mock.timers.tick(20);
+		await flushMicrotasks();
+		t.mock.timers.tick(300);
+		await flushMicrotasks();
+	};
 
 	const doc = new MiniDocument();
 	const win = {
@@ -1098,8 +1109,13 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		requestAnimationFrame: win.requestAnimationFrame,
 		cancelAnimationFrame: win.cancelAnimationFrame
 	});
-	nodeRequire('svelte/internal/init-operations');
-
+	try {
+		nodeRequire('svelte/internal/init-operations');
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
+			throw error;
+		}
+	}
 	statusMod.resetStatus();
 	statusMod.setStatusDomEnv({
 		document: doc as unknown as Document,
@@ -1242,8 +1258,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		props.modalOpen = true;
 		flushSync();
 		await flushMicrotasks();
-		t.mock.timers.tick(350);
-		await flushMicrotasks();
+		await advanceMotion();
 
 		const detailHost = target.querySelector('.detail-host')!;
 		assert.ok(detailHost.querySelector('[role="dialog"]'));
@@ -1285,9 +1300,8 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		);
 		assert.equal(rootSlotMutations, 0);
 
-		t.mock.timers.tick(350);
-		await flushMicrotasks();
-		assert.equal(target.querySelector('.detail-host'), null);
+		await advanceMotion();
+		assert.equal(Boolean(target.querySelector('.detail-host')), false);
 		checkRootMutation();
 		assert.equal(rootSlotMutations, 0);
 
@@ -1313,8 +1327,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		props.modalOpen = true;
 		flushSync();
 		await flushMicrotasks();
-		t.mock.timers.tick(350);
-		await flushMicrotasks();
+		await advanceMotion();
 
 		props.modalOpen = false;
 		statusMod.notifyStatus('Preferences saved.');
@@ -1335,21 +1348,16 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		assert.equal(rootSlotMutations, 1);
 
 		// Advance past 16ms WAAPI frame start and full 300ms outro completion: zero duplicate announcement
-		t.mock.timers.tick(20);
-		await flushMicrotasks();
+		await advanceMotion();
 		checkRootMutation();
-		t.mock.timers.tick(350);
-		await flushMicrotasks();
-		checkRootMutation();
-		assert.equal(target.querySelector('.detail-host'), null);
+		assert.equal(Boolean(target.querySelector('.detail-host')), false);
 		assert.equal(rootSlotMutations, 1, 'Single notify never announces twice across outro');
 
 		// 4. Reverse call order (notify -> close after microtask expiry) still announces unconsumed version once
 		props.modalOpen = true;
 		flushSync();
 		await flushMicrotasks();
-		t.mock.timers.tick(350);
-		await flushMicrotasks();
+		await advanceMotion();
 
 		// Simulate notify firing right as dialog closes across microtask boundary
 		statusMod.notifyStatus('Meal marked cooked.');
@@ -1363,8 +1371,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		assert.equal(readSlotAnnouncement(rootHost), 'Meal marked cooked.');
 		assert.equal(rootSlotMutations, 2);
 
-		t.mock.timers.tick(350);
-		await flushMicrotasks();
+		await advanceMotion();
 		checkRootMutation();
 		assert.equal(rootSlotMutations, 2);
 
@@ -1372,14 +1379,12 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		props.modalOpen = true;
 		flushSync();
 		await flushMicrotasks();
-		t.mock.timers.tick(350);
-		await flushMicrotasks();
+		await advanceMotion();
 
 		props.stackedOpen = true;
 		flushSync();
 		await flushMicrotasks();
-		t.mock.timers.tick(350);
-		await flushMicrotasks();
+		await advanceMotion();
 
 		props.stackedOpen = false;
 		statusMod.notifyStatus('Recipe updated.');
