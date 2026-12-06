@@ -1,7 +1,7 @@
 import { hasZeroNutrition } from '#lib/recipe-collection.ts';
 import { isValidServings } from '#lib/recipe-draft.ts';
 import type { AppState, Meal, Recipe } from '#lib/types.ts';
-import { resolveClosedDialog, type ResumeDialog } from '#lib/voice-capture.ts';
+import { resolveClosedDialog, type ResumeDialog } from '#lib/voice-config.ts';
 
 export type RecipeSubflowReset = {
 	selectedId: null;
