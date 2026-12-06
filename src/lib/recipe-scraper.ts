@@ -2314,7 +2314,9 @@ export function buildStructuredRecipeDraft(
 ): { recipe: Recipe; assumptions: string[] } {
 	const sourceLabel = options?.sourceLabel ?? 'on the page';
 	const provenance = options?.provenance ?? 'web-import';
-	const title = decodeRecipeText(source.title).replace(/\s+/g, ' ').trim().slice(0, 200);
+	const title =
+		decodeRecipeText(source.title).replace(/\s+/g, ' ').trim().slice(0, 200).trim() ||
+		'Imported recipe';
 	const description = decodeRecipeText(source.description)
 		.replace(/\s+/g, ' ')
 		.trim()
@@ -2448,7 +2450,8 @@ export function buildStructuredRecipeDraft(
 	const sourceName = decodeRecipeText(source.sourceName ?? '')
 		.replace(/\s+/g, ' ')
 		.trim()
-		.slice(0, 200);
+		.slice(0, 200)
+		.trim();
 
 	const uniqueIngredientNotes = [...new Set(ingredientNotes)];
 	const availableIngredientSlots = Math.max(0, MAX_ASSUMPTIONS - notes.length);
@@ -2801,8 +2804,29 @@ function consumeMetadataLine(line: string, meta: ExtractedTextMeta): boolean {
 	return true;
 }
 
+function isHashtagOnlyLine(line: string): boolean {
+	const trimmed = line.trim();
+	if (!trimmed.startsWith('#')) return false;
+	const tokens = trimmed.split(/\s+/);
+	return (
+		tokens.length > 0 &&
+		tokens.every((token) => token.length > 1 && token[0] === '#' && token[1] !== '#')
+	);
+}
+
+export type ParseStructuredRecipeTextOptions = {
+	sourceUrl?: string;
+	image?: string;
+	fallbackTitle?: string;
+	sourceName?: string;
+	provenance?: Recipe['provenance'];
+	sourceLabel?: 'on the page' | 'in the pasted text';
+	requireMeasuredIngredient?: boolean;
+};
+
 export function parseStructuredRecipeText(
-	rawText: string
+	rawText: string,
+	options?: ParseStructuredRecipeTextOptions
 ): { recipe: Recipe; assumptions: string[] } | null {
 	const bounded = rawText.slice(0, 20_000);
 	const lines = bounded
@@ -2824,7 +2848,7 @@ export function parseStructuredRecipeText(
 	let hasIngredientsHeading = false;
 	let hasStepsHeading = false;
 	for (const line of lines) {
-		if (!line) continue;
+		if (!line || isHashtagOnlyLine(line)) continue;
 		if (isIngredientsSectionHeading(line)) hasIngredientsHeading = true;
 		else if (isStepsSectionHeading(line)) hasStepsHeading = true;
 	}
@@ -2836,7 +2860,7 @@ export function parseStructuredRecipeText(
 	if (hasIngredientsHeading || hasStepsHeading) {
 		let section: 'preamble' | 'ingredients' | 'steps' | 'notes' = 'preamble';
 		for (const line of lines) {
-			if (!line) continue;
+			if (!line || isHashtagOnlyLine(line)) continue;
 			if (isIngredientsSectionHeading(line)) {
 				section = 'ingredients';
 				continue;
@@ -2883,7 +2907,7 @@ export function parseStructuredRecipeText(
 	} else {
 		const nonEmpty: string[] = [];
 		for (const line of lines) {
-			if (!line) continue;
+			if (!line || isHashtagOnlyLine(line)) continue;
 			if (isNotesOrNutritionHeading(line)) break;
 			if (consumeMetadataLine(line, meta)) continue;
 			nonEmpty.push(line);
@@ -2937,14 +2961,44 @@ export function parseStructuredRecipeText(
 	if (candidateIngredientLines.length === 0 || normalizedSteps.length === 0) {
 		return null;
 	}
+	if (
+		options?.requireMeasuredIngredient &&
+		!candidateIngredientLines.some(
+			(line) =>
+				classifyIngredientSourceLine(line).kind === 'ingredient' &&
+				looksLikeMeasuredIngredientLine(line)
+		)
+	) {
+		return null;
+	}
 
+	const sourceLabel = options?.sourceLabel ?? 'in the pasted text';
+	const provenance = options?.provenance ?? 'manual';
+	const cleanedFallbackTitle = options?.fallbackTitle
+		? collapseWhitespace(decodeRecipeText(options.fallbackTitle)).slice(0, 200).trim()
+		: '';
 	const extraAssumptions: string[] = [];
-	let title = preambleLines.length > 0 ? unwrapHeadingText(preambleLines[0]) : '';
-	const descriptionLines = preambleLines.length > 1 ? preambleLines.slice(1) : [];
+	const firstPreamble = preambleLines.length > 0 ? unwrapHeadingText(preambleLines[0]) : '';
+	const useFallbackOverProseIntro = Boolean(
+		cleanedFallbackTitle &&
+		firstPreamble &&
+		/[.!?]$/.test(firstPreamble) &&
+		firstPreamble.split(/\s+/).length >= 6 &&
+		!/[.!?]$/.test(cleanedFallbackTitle)
+	);
+	let title = useFallbackOverProseIntro ? cleanedFallbackTitle : firstPreamble;
+	const descriptionLines = useFallbackOverProseIntro
+		? preambleLines
+		: preambleLines.length > 1
+			? preambleLines.slice(1)
+			: [];
+	if (!title && cleanedFallbackTitle) {
+		title = cleanedFallbackTitle;
+	}
 	if (!title) {
 		title = 'Imported recipe';
 		extraAssumptions.push(
-			'Recipe title was not listed in the pasted text; defaulted to "Imported recipe".'
+			`Recipe title was not listed ${sourceLabel}; defaulted to "Imported recipe".`
 		);
 	}
 	const combinedSubMinutes = (meta.prepMinutes ?? 0) + (meta.cookMinutes ?? 0);
@@ -2954,28 +3008,35 @@ export function parseStructuredRecipeText(
 			: combinedSubMinutes > 0
 				? Math.min(100_000, combinedSubMinutes)
 				: 0;
+	const overrideSourceName = options?.sourceName
+		? collapseWhitespace(decodeRecipeText(options.sourceName)).slice(0, 200).trim()
+		: '';
+	const resolvedSourceName = overrideSourceName || meta.sourceName;
+	const resolvedSourceUrl =
+		(options?.sourceUrl ? safeHttpsImage(options.sourceUrl.trim()) : '') || meta.sourceUrl;
+	const resolvedImage = options?.image ?? '';
 
 	return buildStructuredRecipeDraft(
 		{
 			title,
 			description: descriptionLines.join(' '),
-			image: '',
+			image: resolvedImage,
 			yield: meta.yieldText,
 			time,
 			...(meta.prepMinutes !== undefined ? { prepTime: meta.prepMinutes } : {}),
 			...(meta.cookMinutes !== undefined ? { cookTime: meta.cookMinutes } : {}),
 			...(meta.difficulty ? { difficulty: meta.difficulty } : {}),
 			...(meta.cuisine ? { cuisine: meta.cuisine } : {}),
-			...(meta.sourceName ? { sourceName: meta.sourceName } : {}),
+			...(resolvedSourceName ? { sourceName: resolvedSourceName } : {}),
 			...(meta.tags.length > 0 ? { tags: meta.tags } : {}),
 			ingredients: candidateIngredientLines,
 			steps: normalizedSteps,
 			...(stepSections ? { stepSections } : {})
 		},
-		meta.sourceUrl,
+		resolvedSourceUrl,
 		{
-			provenance: 'manual',
-			sourceLabel: 'in the pasted text',
+			provenance,
+			sourceLabel,
 			extraAssumptions
 		}
 	);
