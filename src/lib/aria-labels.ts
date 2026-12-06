@@ -87,3 +87,70 @@ export function disambiguateLabels(labels: readonly string[]): string[] {
 	const nextLabel = createLabelDisambiguator();
 	return labels.map((label) => nextLabel(label));
 }
+
+export interface ShoppingRowLabelInput {
+	id: string;
+	name?: string | null;
+	source?: string | null;
+	quantity?: string | null;
+	unit?: string | null;
+	checked?: boolean;
+	editing?: boolean;
+}
+
+export interface ShoppingRowLabels {
+	group: string;
+	check: string;
+	toggle?: string;
+	edit?: string;
+	remove: string;
+	editName: string;
+	editQuantity: string;
+	editUnit: string;
+}
+
+/**
+ * Builds disambiguated, prefix-safe ARIA labels for visible shopping rows using source and
+ * formatted quantity qualifiers, skipping hidden read-only `toggle` and `edit` controls when a
+ * row is in inline edit mode so sibling ordinals do not shift.
+ */
+export function shoppingRowLabels(
+	rows: ReadonlyArray<ShoppingRowLabelInput>
+): Map<string, ShoppingRowLabels> {
+	const disambiguateGroup = createLabelDisambiguator();
+	const disambiguateCheck = createLabelDisambiguator();
+	const disambiguateToggle = createLabelDisambiguator();
+	const disambiguateEdit = createLabelDisambiguator();
+	const disambiguateRemove = createLabelDisambiguator();
+	const disambiguateEditName = createLabelDisambiguator();
+	const disambiguateEditQuantity = createLabelDisambiguator();
+	const disambiguateEditUnit = createLabelDisambiguator();
+	const map = new Map<string, ShoppingRowLabels>();
+
+	for (const row of rows) {
+		const name = normalizeLabelPart(row.name) || 'shopping item';
+		const source = normalizeLabelPart(row.source);
+		const cleanQuantity = normalizeLabelPart(row.quantity);
+		const cleanUnit = normalizeLabelPart(row.unit);
+		const amount =
+			cleanQuantity && cleanUnit ? `${cleanQuantity} ${cleanUnit}` : cleanQuantity || cleanUnit;
+		const editing = Boolean(row.editing);
+
+		map.set(row.id, {
+			group: disambiguateGroup(prefixSafeLabel(name, undefined, source, amount)),
+			check: disambiguateCheck(
+				prefixSafeLabel('Mark', `${name} ${row.checked ? 'needed' : 'purchased'}`, source, amount)
+			),
+			toggle: editing
+				? undefined
+				: disambiguateToggle(prefixSafeLabel(name, undefined, source, amount)),
+			edit: editing ? undefined : disambiguateEdit(prefixSafeLabel('Edit', name, source, amount)),
+			remove: disambiguateRemove(prefixSafeLabel('Remove', name, source, amount)),
+			editName: disambiguateEditName(prefixSafeLabel('Item name for', name, source, amount)),
+			editQuantity: disambiguateEditQuantity(prefixSafeLabel('Quantity of', name, source, amount)),
+			editUnit: disambiguateEditUnit(prefixSafeLabel('Unit for', name, source, amount))
+		});
+	}
+
+	return map;
+}

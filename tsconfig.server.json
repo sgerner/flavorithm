@@ -1,0 +1,16 @@
+{
+	"extends": "./tsconfig.json",
+	"include": [
+		"src/node-globals.d.ts",
+		"src/app.d.ts",
+		"src/hooks.server.ts",
+		"src/lib/server/**/*.ts",
+		"src/routes/**/*.server.ts",
+		"src/routes/**/+server.ts"
+	],
+	"exclude": ["build"],
+	"compilerOptions": {
+		"lib": ["esnext"],
+		"types": ["node", "$app/types"]
+	}
+}
