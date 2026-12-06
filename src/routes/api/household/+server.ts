@@ -6,6 +6,8 @@ import {
 	createHouseholdInvite,
 	consumeRateLimit,
 	errorResponse,
+	getState,
+	getStateEtag,
 	joinHousehold,
 	leaveHousehold,
 	listHouseholdMembers,
@@ -50,6 +52,7 @@ export const POST: RequestHandler = async (event) => {
 		if (!parsed.success) throw new ApiError(400, 'Please provide a valid household action');
 		if (parsed.data.action === 'createInvite')
 			return Response.json(createHouseholdInvite(event.locals.user));
+		const isTransition = parsed.data.action === 'join' || parsed.data.action === 'leave';
 		if (parsed.data.action === 'revokeInvite') {
 			revokeHouseholdInvite(event.locals.user, parsed.data.inviteId);
 		} else if (parsed.data.action === 'removeMember') {
@@ -62,13 +65,19 @@ export const POST: RequestHandler = async (event) => {
 			event.locals.user = leaveHousehold(event.locals.user);
 		}
 		const members = listHouseholdMembers(event.locals.user);
-		return Response.json({
-			members,
-			invites: listHouseholdInvites(event.locals.user),
-			canManage: members.some(
-				(member) => member.id === event.locals.user?.id && member.role === 'owner'
-			)
-		});
+		const state = isTransition ? getState(event.locals.user) : null;
+		const etag = isTransition && state ? getStateEtag(event.locals.user) : null;
+		return Response.json(
+			{
+				...(isTransition ? { user: event.locals.user, state, etag } : {}),
+				members,
+				invites: listHouseholdInvites(event.locals.user),
+				canManage: members.some(
+					(member) => member.id === event.locals.user?.id && member.role === 'owner'
+				)
+			},
+			etag ? { headers: { ETag: etag } } : undefined
+		);
 	} catch (error) {
 		return errorResponse(error);
 	}

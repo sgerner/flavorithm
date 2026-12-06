@@ -1,4 +1,4 @@
-import { buildShoppingList } from '#lib/domain.ts';
+import { createNewUserState } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import {
 	clampLeftoverServings,
@@ -55,12 +55,121 @@ type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> &
 	Partial<Pick<Storage, 'key' | 'length'>>;
 const key = (user: Pick<User, 'id' | 'householdId'>) =>
 	`flavorithm-pending:${user.id}:${user.householdId}`;
+const confirmedStorageKey = (user: Pick<User, 'id' | 'householdId'>) =>
+	`flavorithm-confirmed:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}`;
 const journalPrefix = (user: Pick<User, 'id' | 'householdId'>) =>
 	`flavorithm-pending-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:`;
 const quarantinePrefix = (user: Pick<User, 'id' | 'householdId'>) =>
 	`flavorithm-quarantined-journal:v1:${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}:`;
+const detachedRecoveryPrefix = (userId: string) =>
+	`flavorithm-detached-recovery:v1:${encodeURIComponent(userId)}:`;
+const detachedRecoveryKey = (user: Pick<User, 'id' | 'householdId'>) =>
+	`${detachedRecoveryPrefix(user.id)}${encodeURIComponent(user.householdId)}`;
+const detachedRecoveryIndexKey = (userId: string) =>
+	`flavorithm-detached-recovery-index:v1:${encodeURIComponent(userId)}:list`;
 export const MAX_PENDING_JOURNAL_ENTRIES = 64;
 export const MAX_QUARANTINED_JOURNAL_ENTRIES = 8;
+export type JournalParseCacheEntry = {
+	raw: string;
+	pending: PendingKitchen;
+	fromWrite?: boolean;
+};
+export type JournalParseCache = Map<string, JournalParseCacheEntry>;
+const MAX_JOURNAL_PARSE_CACHE = 12;
+const readJournalCachesByStorage = new WeakMap<object, JournalParseCache>();
+
+function getStorageReadJournalCache(storage: StorageLike): JournalParseCache {
+	let cache = readJournalCachesByStorage.get(storage);
+	if (!cache) {
+		cache = new Map();
+		readJournalCachesByStorage.set(storage, cache);
+	}
+	return cache;
+}
+
+export function invalidateJournalParseCache(storage: StorageLike, slotKey?: string | null): void {
+	const cache = readJournalCachesByStorage.get(storage);
+	if (!cache) return;
+	if (!slotKey) {
+		cache.clear();
+		return;
+	}
+	for (const cacheId of cache.keys()) {
+		if (cacheId.endsWith(`\u0000${slotKey}`)) cache.delete(cacheId);
+	}
+}
+
+function journalCacheKey(user: Pick<User, 'id' | 'householdId'>, slotKey: string): string {
+	return `${user.id}\u0000${user.householdId}\u0000${slotKey}`;
+}
+
+function rememberJournalParsed(
+	user: Pick<User, 'id' | 'householdId'>,
+	slotKey: string,
+	raw: string,
+	pending: PendingKitchen
+): void {
+	const cacheId = journalCacheKey(user, slotKey);
+	journalParseCache.delete(cacheId);
+	journalParseCache.set(cacheId, { raw, pending: cloneValue(pending) });
+	while (journalParseCache.size > MAX_JOURNAL_PARSE_CACHE) {
+		const oldest = journalParseCache.keys().next().value;
+		if (oldest === undefined) break;
+		journalParseCache.delete(oldest);
+	}
+}
+
+function parsePendingRawCached(
+	raw: string,
+	slotKey: string,
+	user: Pick<User, 'id' | 'householdId'>
+): PendingKitchen | null {
+	const cacheId = journalCacheKey(user, slotKey);
+	const hit = journalParseCache.get(cacheId);
+	if (hit && hit.raw === raw) {
+		journalParseCache.delete(cacheId);
+		journalParseCache.set(cacheId, hit);
+		return cloneValue(hit.pending);
+	}
+	const parsed = parsePending(JSON.parse(raw), user);
+	if (parsed) {
+		rememberJournalParsed(user, slotKey, raw, parsed);
+	}
+	return parsed;
+}
+
+/** Purge cached confirmed baselines, pending journals, and quarantined entries for a household. */
+export function purgeHouseholdStorage(
+	storage: StorageLike,
+	user: Pick<User, 'id' | 'householdId'>
+): void {
+	const jPrefix = journalPrefix(user);
+	const qPrefix = quarantinePrefix(user);
+	const keysToRemove = new Set<string>([
+		confirmedStorageKey(user),
+		key(user),
+		`${qPrefix}legacy-main`
+	]);
+	try {
+		if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+			for (let index = 0; index < storage.length; index += 1) {
+				const storageKey = storage.key(index);
+				if (storageKey && (storageKey.startsWith(jPrefix) || storageKey.startsWith(qPrefix))) {
+					keysToRemove.add(storageKey);
+				}
+			}
+		}
+	} catch {
+		// Best-effort enumeration; known fixed keys are still removed below.
+	}
+	for (const storageKey of keysToRemove) {
+		try {
+			storage.removeItem(storageKey);
+		} catch {
+			// Ignore blocked or read-only storage errors during cleanup.
+		}
+	}
+}
 
 export type PendingJournalRecord = {
 	writerId: string;
@@ -75,6 +184,479 @@ export type QuarantinedJournalEntry = {
 	raw: string;
 	parsed?: unknown;
 };
+export type DetachedHouseholdRecovery = {
+	userId: string;
+	householdId: string;
+	detachedAt: number;
+	pending?: PendingKitchen;
+	records?: PendingKitchen[];
+	quarantined: QuarantinedJournalEntry[];
+};
+
+function readDetachedIndex(storage: StorageLike, userId: string): string[] {
+	try {
+		const raw = storage.getItem(detachedRecoveryIndexKey(userId));
+		if (!raw) return [];
+		const parsed = JSON.parse(raw);
+		if (!Array.isArray(parsed)) return [];
+		return parsed.filter((id): id is string => typeof id === 'string' && id.length > 0);
+	} catch {
+		return [];
+	}
+}
+
+function writeDetachedIndex(storage: StorageLike, userId: string, householdIds: string[]): void {
+	const unique = [...new Set(householdIds.filter((id) => typeof id === 'string' && id.length > 0))];
+	try {
+		if (!unique.length) {
+			storage.removeItem(detachedRecoveryIndexKey(userId));
+		} else {
+			storage.setItem(detachedRecoveryIndexKey(userId), JSON.stringify(unique));
+		}
+	} catch {
+		// Ignore storage errors on advisory index updates.
+	}
+}
+
+function listDetachedRecoveryKeys(storage: StorageLike, userId: string): string[] {
+	const prefix = detachedRecoveryPrefix(userId);
+	const found = new Set<string>();
+	try {
+		if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+			for (let index = 0; index < storage.length; index += 1) {
+				const storageKey = storage.key(index);
+				if (storageKey?.startsWith(prefix)) found.add(storageKey);
+			}
+		}
+	} catch {
+		// Fall back to the per-user index below.
+	}
+	for (const householdId of readDetachedIndex(storage, userId)) {
+		found.add(detachedRecoveryKey({ id: userId, householdId }));
+	}
+	return [...found].sort();
+}
+
+function parseQuarantinedEntry(value: unknown): QuarantinedJournalEntry | null {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	const candidate = value as Partial<QuarantinedJournalEntry>;
+	if (
+		typeof candidate.key !== 'string' ||
+		!candidate.key ||
+		typeof candidate.slot !== 'string' ||
+		!candidate.slot ||
+		typeof candidate.raw !== 'string'
+	) {
+		return null;
+	}
+	return {
+		key: candidate.key,
+		slot: candidate.slot,
+		raw: candidate.raw,
+		...(Object.hasOwn(candidate, 'parsed') && candidate.parsed !== undefined
+			? { parsed: cloneValue(candidate.parsed) }
+			: {})
+	};
+}
+
+function parseDetachedRecoveryRaw(
+	raw: string,
+	userId: string,
+	expectedHouseholdId?: string
+): DetachedHouseholdRecovery | null {
+	try {
+		const parsed = JSON.parse(raw);
+		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+		const candidate = parsed as Partial<DetachedHouseholdRecovery>;
+		if (
+			candidate.userId !== userId ||
+			typeof candidate.householdId !== 'string' ||
+			!candidate.householdId ||
+			(expectedHouseholdId !== undefined && candidate.householdId !== expectedHouseholdId)
+		) {
+			return null;
+		}
+		const owner = { id: userId, householdId: candidate.householdId };
+		const pending =
+			candidate.pending !== undefined ? parsePending(candidate.pending, owner) : undefined;
+		const records = Array.isArray(candidate.records)
+			? candidate.records
+					.map((entry) => parsePending(entry, owner))
+					.filter((entry): entry is PendingKitchen => entry !== null)
+			: undefined;
+		const quarantined = Array.isArray(candidate.quarantined)
+			? candidate.quarantined
+					.map(parseQuarantinedEntry)
+					.filter((entry): entry is QuarantinedJournalEntry => entry !== null)
+			: [];
+		if (!pending && (!records || !records.length) && !quarantined.length) {
+			return null;
+		}
+		const effectivePending =
+			pending ??
+			(records && records.length
+				? {
+						userId,
+						householdId: candidate.householdId,
+						base: cloneValue(records[0].base),
+						local: cloneValue(
+							mergePendingKitchenJournal(
+								records.map((entry, idx) => ({
+									writerId: entry.writerId || `detached-${idx + 1}`,
+									pending: entry,
+									keys: []
+								})),
+								records[0].base,
+								'local'
+							).state
+						),
+						etag: records[0].etag ?? null,
+						updatedAt: Math.max(...records.map((entry) => entry.updatedAt))
+					}
+				: undefined);
+		return {
+			userId,
+			householdId: candidate.householdId,
+			detachedAt:
+				typeof candidate.detachedAt === 'number' && Number.isFinite(candidate.detachedAt)
+					? candidate.detachedAt
+					: 0,
+			...(effectivePending ? { pending: effectivePending } : {}),
+			...(records?.length ? { records } : {}),
+			quarantined
+		};
+	} catch {
+		return null;
+	}
+}
+
+/** Read identity-scoped detached recovery entries retained from previous households for `user.id`. */
+export function readDetachedHouseholdRecovery(
+	storage: StorageLike,
+	user: Pick<User, 'id'>
+): DetachedHouseholdRecovery[] {
+	const prefix = detachedRecoveryPrefix(user.id);
+	const entries: DetachedHouseholdRecovery[] = [];
+	for (const storageKey of listDetachedRecoveryKeys(storage, user.id)) {
+		let raw: string | null = null;
+		try {
+			raw = storage.getItem(storageKey);
+		} catch {
+			raw = null;
+		}
+		if (!raw) continue;
+		const rawHousehold = storageKey.slice(prefix.length);
+		let expectedHouseholdId: string | undefined;
+		if (rawHousehold) {
+			try {
+				expectedHouseholdId = decodeURIComponent(rawHousehold);
+			} catch {
+				expectedHouseholdId = undefined;
+			}
+		}
+		const parsed = parseDetachedRecoveryRaw(raw, user.id, expectedHouseholdId);
+		if (parsed) entries.push(parsed);
+	}
+	return entries.sort(
+		(a, b) => a.detachedAt - b.detachedAt || a.householdId.localeCompare(b.householdId)
+	);
+}
+
+/**
+ * Remove detached former-household recovery entries for `user.id` after backup or explicit discard.
+ * When `expectedEntries` is provided, only entries whose `detachedAt` is `<=` the backed-up
+ * timestamp are cleared so a newer concurrent detachment is retained.
+ */
+export function clearDetachedHouseholdRecovery(
+	storage: StorageLike,
+	user: Pick<User, 'id'>,
+	householdIds?: readonly string[],
+	expectedEntries?: readonly Pick<DetachedHouseholdRecovery, 'householdId' | 'detachedAt'>[]
+): void {
+	const prefix = detachedRecoveryPrefix(user.id);
+	const targetSet = householdIds ? new Set(householdIds) : null;
+	const expectedByHousehold = expectedEntries
+		? new Map(expectedEntries.map((entry) => [entry.householdId, entry.detachedAt]))
+		: null;
+	const remainingHouseholds: string[] = [];
+	for (const storageKey of listDetachedRecoveryKeys(storage, user.id)) {
+		const rawHousehold = storageKey.slice(prefix.length);
+		let householdId = rawHousehold;
+		try {
+			householdId = decodeURIComponent(rawHousehold);
+		} catch {
+			householdId = rawHousehold;
+		}
+		if (targetSet && !targetSet.has(householdId)) {
+			try {
+				if (storage.getItem(storageKey) !== null) remainingHouseholds.push(householdId);
+			} catch {
+				// Ignore unreadable storage entries.
+			}
+			continue;
+		}
+		if (expectedByHousehold && expectedByHousehold.has(householdId)) {
+			try {
+				const raw = storage.getItem(storageKey);
+				const current = raw ? parseDetachedRecoveryRaw(raw, user.id, householdId) : null;
+				const expectedAt = expectedByHousehold.get(householdId)!;
+				if (current && current.detachedAt > expectedAt) {
+					remainingHouseholds.push(householdId);
+					continue;
+				}
+			} catch {
+				// Proceed with removal below if unreadable.
+			}
+		}
+		try {
+			storage.removeItem(storageKey);
+		} catch {
+			// Ignore blocked or read-only storage errors during cleanup.
+		}
+	}
+	writeDetachedIndex(storage, user.id, remainingHouseholds);
+}
+
+function readStoredConfirmedForDetach(
+	storage: StorageLike,
+	user: Pick<User, 'id' | 'householdId'>
+): { state: AppState; etag: string | null } | null {
+	try {
+		const raw = storage.getItem(confirmedStorageKey(user));
+		if (!raw) return null;
+		const parsed = JSON.parse(raw);
+		if (
+			parsed?.userId !== user.id ||
+			parsed?.householdId !== user.householdId ||
+			!isKitchenStateShape(parsed.state)
+		) {
+			return null;
+		}
+		const state = isKitchenState(parsed.state)
+			? parsed.state
+			: sanitizeKitchenState(cloneValue(parsed.state));
+		return {
+			state,
+			etag: typeof parsed.etag === 'string' ? parsed.etag : null
+		};
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Detach a former household from active kitchen storage while retaining any unsynced pending
+ * journals or quarantined recovery records in an identity-scoped (`user.id`) recovery slot.
+ * When zero pending or quarantined records exist, removes the former household's active keys
+ * without writing any recovery entry.
+ */
+export function detachHouseholdStorage(
+	storage: StorageLike,
+	former: Pick<User, 'id' | 'householdId'>,
+	options?: {
+		now?: number;
+		baseline?: { state: AppState; etag: string | null } | null;
+		memoryRecords?: PendingJournalRecord[];
+	}
+): DetachedHouseholdRecovery | null {
+	const cachePrefix = `${former.id}\u0000${former.householdId}\u0000`;
+	for (const cacheId of journalParseCache.keys()) {
+		if (cacheId.startsWith(cachePrefix)) journalParseCache.delete(cacheId);
+	}
+	const confirmed = readStoredConfirmedForDetach(storage, former) ?? options?.baseline ?? null;
+	const durable = readPendingJournal(storage, former);
+	const existingRaw = (() => {
+		try {
+			return storage.getItem(detachedRecoveryKey(former));
+		} catch {
+			return null;
+		}
+	})();
+	const existing = existingRaw
+		? parseDetachedRecoveryRaw(existingRaw, former.id, former.householdId)
+		: null;
+	const byWriter = new Map<string, PendingJournalRecord>();
+	for (const [idx, priorPending] of (
+		existing?.records ?? (existing?.pending ? [existing.pending] : [])
+	).entries()) {
+		const writerKey = priorPending.writerId || `detached-prior-${idx + 1}`;
+		byWriter.set(writerKey, {
+			writerId: writerKey,
+			pending: priorPending,
+			keys: []
+		});
+	}
+	for (const record of durable.records) {
+		const current = byWriter.get(record.writerId);
+		if (!current || record.pending.updatedAt >= current.pending.updatedAt) {
+			byWriter.set(record.writerId, record);
+		}
+	}
+	for (const memRecord of options?.memoryRecords ?? []) {
+		if (
+			memRecord.pending.userId !== former.id ||
+			memRecord.pending.householdId !== former.householdId
+		) {
+			continue;
+		}
+		const current = byWriter.get(memRecord.writerId);
+		if (!current || memRecord.pending.updatedAt >= current.pending.updatedAt) {
+			byWriter.set(memRecord.writerId, memRecord);
+		}
+	}
+	const combinedRecords = [...byWriter.values()].sort(
+		(a, b) =>
+			(a.pending.createdAt ?? a.pending.updatedAt) - (b.pending.createdAt ?? b.pending.updatedAt) ||
+			a.writerId.localeCompare(b.writerId)
+	);
+	const activeQuarantined = readQuarantinedJournal(storage, former);
+
+	let pendingSnapshot: PendingKitchen | undefined;
+	let recordsSnapshot: PendingKitchen[] | undefined;
+	if (combinedRecords.length > 0) {
+		const unfolded = filterUnfoldedJournalRecords(combinedRecords);
+		const first = (unfolded.length ? orderPendingJournalRecords(unfolded) : combinedRecords)[0]
+			.pending;
+		const seed = cloneValue(confirmed?.state || first.base || createNewUserState());
+		const merged = mergePendingKitchenJournal(combinedRecords, seed, 'local');
+		const hasEffectiveDelta =
+			!jsonEqual(merged.state, seed) ||
+			combinedRecords.some((record) => !jsonEqual(record.pending.local, record.pending.base));
+		if (hasEffectiveDelta) {
+			pendingSnapshot = {
+				userId: former.id,
+				householdId: former.householdId,
+				base: seed,
+				local: cloneValue(merged.state),
+				etag: confirmed?.etag ?? first.etag ?? null,
+				updatedAt: Math.max(...combinedRecords.map((record) => record.pending.updatedAt))
+			};
+			recordsSnapshot = combinedRecords.map((record) => cloneValue(record.pending));
+		}
+	}
+	if (!pendingSnapshot && existing?.pending) {
+		pendingSnapshot = existing.pending;
+		recordsSnapshot = existing.records;
+	}
+
+	const quarantinedMap = new Map<string, QuarantinedJournalEntry>();
+	for (const item of [...(existing?.quarantined ?? []), ...activeQuarantined]) {
+		const dedupKey = `${item.slot}\u0000${item.raw}`;
+		if (!quarantinedMap.has(dedupKey)) {
+			quarantinedMap.set(dedupKey, cloneValue(item));
+		}
+	}
+	const mergedQuarantined = [...quarantinedMap.values()];
+
+	if (!pendingSnapshot && mergedQuarantined.length === 0) {
+		purgeHouseholdStorage(storage, former);
+		return null;
+	}
+
+	const recovery: DetachedHouseholdRecovery = {
+		userId: former.id,
+		householdId: former.householdId,
+		detachedAt: options?.now ?? Date.now(),
+		...(pendingSnapshot ? { pending: pendingSnapshot } : {}),
+		...(recordsSnapshot?.length ? { records: recordsSnapshot } : {}),
+		quarantined: mergedQuarantined
+	};
+
+	try {
+		storage.removeItem(confirmedStorageKey(former));
+	} catch {
+		// Ignore blocked storage before writing recovery entry.
+	}
+
+	const targetKey = detachedRecoveryKey(former);
+	const serialized = JSON.stringify(recovery);
+	const currentEntries = readDetachedHouseholdRecovery(storage, { id: former.id }).filter(
+		(entry) => entry.householdId !== former.householdId
+	);
+	let persisted = false;
+	try {
+		storage.setItem(targetKey, serialized);
+		writeDetachedIndex(storage, former.id, [
+			...currentEntries.map((entry) => entry.householdId),
+			former.householdId
+		]);
+		persisted = true;
+	} catch {
+		persisted = false;
+	}
+
+	if (persisted) {
+		purgeHouseholdStorage(storage, former);
+	}
+	return recovery;
+}
+
+/**
+ * Scan enumerable browser storage for any active confirmed, pending, or quarantined keys belonging
+ * to `activeUser.id` under a different `householdId`, detaching them into identity-scoped recovery.
+ */
+export function detachOtherHouseholdsForUser(
+	storage: StorageLike,
+	activeUser: Pick<User, 'id' | 'householdId'>,
+	options?: { now?: number }
+): DetachedHouseholdRecovery[] {
+	if (typeof storage.length !== 'number' || typeof storage.key !== 'function') return [];
+	const encodedUser = encodeURIComponent(activeUser.id);
+	const confirmedUserPrefix = `flavorithm-confirmed:v1:${encodedUser}:`;
+	const journalUserPrefix = `flavorithm-pending-journal:v1:${encodedUser}:`;
+	const quarantineUserPrefix = `flavorithm-quarantined-journal:v1:${encodedUser}:`;
+	const legacyPendingPrefix = `flavorithm-pending:${activeUser.id}:`;
+	const otherHouseholds = new Set<string>();
+	try {
+		for (let index = 0; index < storage.length; index += 1) {
+			const storageKey = storage.key(index);
+			if (!storageKey) continue;
+			if (storageKey.startsWith(confirmedUserPrefix)) {
+				const encodedHousehold = storageKey.slice(confirmedUserPrefix.length);
+				if (!encodedHousehold || encodedHousehold.includes(':')) continue;
+				try {
+					const householdId = decodeURIComponent(encodedHousehold);
+					if (householdId && householdId !== activeUser.householdId) {
+						otherHouseholds.add(householdId);
+					}
+				} catch {
+					// Ignore malformed key suffix.
+				}
+			} else if (
+				storageKey.startsWith(journalUserPrefix) ||
+				storageKey.startsWith(quarantineUserPrefix)
+			) {
+				const prefixLen = storageKey.startsWith(journalUserPrefix)
+					? journalUserPrefix.length
+					: quarantineUserPrefix.length;
+				const rest = storageKey.slice(prefixLen);
+				const sep = rest.indexOf(':');
+				if (sep <= 0) continue;
+				try {
+					const householdId = decodeURIComponent(rest.slice(0, sep));
+					if (householdId && householdId !== activeUser.householdId) {
+						otherHouseholds.add(householdId);
+					}
+				} catch {
+					// Ignore malformed key suffix.
+				}
+			} else if (storageKey.startsWith(legacyPendingPrefix)) {
+				const householdId = storageKey.slice(legacyPendingPrefix.length);
+				if (householdId && householdId !== activeUser.householdId) {
+					otherHouseholds.add(householdId);
+				}
+			}
+		}
+	} catch {
+		return [];
+	}
+	const detached: DetachedHouseholdRecovery[] = [];
+	for (const householdId of otherHouseholds) {
+		const entry = detachHouseholdStorage(storage, { id: activeUser.id, householdId }, options);
+		if (entry) detached.push(entry);
+	}
+	return detached;
+}
 
 /**
  * Validate a candidate kitchen snapshot while allowing untouched legacy fields already present in
@@ -220,7 +802,10 @@ export function isFoldedJournalRef(value: unknown): value is FoldedJournalRef {
 	);
 }
 
-function parsePending(value: unknown, user: User): PendingKitchen | null {
+function parsePending(
+	value: unknown,
+	user: Pick<User, 'id' | 'householdId'>
+): PendingKitchen | null {
 	if (
 		!value ||
 		typeof value !== 'object' ||
@@ -271,201 +856,10 @@ function parsePending(value: unknown, user: User): PendingKitchen | null {
 	};
 }
 
-const MAX_PARSED_PENDING_CACHE = 32;
-const parsedPendingCache = new Map<string, { pending: PendingKitchen; validated: boolean }>();
-const immutableRecipesJsonCache = new WeakMap<readonly unknown[], string>();
-
-export function markImmutableNormalizedState(state: AppState): void {
-	if (isKitchenValidationSpied() || isStructuredCloneSpied()) return;
-	if (isStrictlyNormalizedKitchenState(state)) {
-		validatedImmutableRecipes.add(state.recipes);
-	}
-}
-
-function cloneShallowNormalizedState(
-	state: AppState,
-	sharedRecipes: AppState['recipes']
-): AppState {
-	return {
-		pantry: state.pantry.map((item) => ({ ...item })),
-		recipes: sharedRecipes,
-		meals: state.meals.map((meal) => ({
-			...meal,
-			...(meal.pantryDeductions !== undefined
-				? { pantryDeductions: meal.pantryDeductions.map((ded) => ({ ...ded })) }
-				: {})
-		})),
-		shopping: state.shopping.map((item) => ({ ...item })),
-		preferences: {
-			...state.preferences,
-			...(state.preferences.cuisines !== undefined
-				? { cuisines: state.preferences.cuisines.slice() }
-				: {}),
-			...(state.preferences.reasoning !== undefined
-				? { reasoning: { ...state.preferences.reasoning } }
-				: {}),
-			...(state.preferences.ratings !== undefined
-				? { ratings: { ...state.preferences.ratings } }
-				: {})
-		}
-	};
-}
-
-export function cloneKitchenStateForSync(
-	state: AppState,
-	immutableDonor?: AppState | null
-): AppState {
-	if (!isKitchenValidationSpied() && !isStructuredCloneSpied()) {
-		if (validatedImmutableRecipes.has(state.recipes) && isStrictlyNormalizedKitchenState(state)) {
-			return cloneShallowNormalizedState(state, state.recipes);
-		}
-		if (
-			immutableDonor &&
-			validatedImmutableRecipes.has(immutableDonor.recipes) &&
-			isStrictlyNormalizedKitchenState(state) &&
-			jsonEqual(state.recipes, immutableDonor.recipes)
-		) {
-			return cloneShallowNormalizedState(state, immutableDonor.recipes);
-		}
-	}
-	return cloneKitchenValue(state);
-}
-
-function clonePendingForSync(pending: PendingKitchen): PendingKitchen {
-	if (isKitchenValidationSpied() || isStructuredCloneSpied()) {
-		return cloneKitchenValue(pending);
-	}
-	return {
-		...pending,
-		base: cloneKitchenStateForSync(pending.base),
-		local: cloneKitchenStateForSync(pending.local, pending.base),
-		...(pending.foldedFrom !== undefined
-			? { foldedFrom: pending.foldedFrom.map((ref) => ({ ...ref })) }
-			: {})
-	};
-}
-
-export function cloneRecordForSync(record: PendingJournalRecord): PendingJournalRecord {
-	if (isKitchenValidationSpied() || isStructuredCloneSpied()) {
-		return cloneKitchenValue(record);
-	}
-	const clonedPending = clonePendingForSync(record.pending);
-	return {
-		...record,
-		pending: clonedPending,
-		keys: record.keys.map((entry) => ({
-			...entry,
-			pending: entry.pending === record.pending ? clonedPending : clonePendingForSync(entry.pending)
-		}))
-	};
-}
-
-function trySerializeNormalizedAppState(state: AppState): string | null {
-	if (!validatedImmutableRecipes.has(state.recipes) || !isStrictlyNormalizedKitchenState(state)) {
-		return null;
-	}
-	let recipesJson = immutableRecipesJsonCache.get(state.recipes);
-	if (recipesJson === undefined) {
-		recipesJson = JSON.stringify(state.recipes);
-		immutableRecipesJsonCache.set(state.recipes, recipesJson);
-	}
-	const keys = Object.keys(state);
-	let out = '{';
-	for (let i = 0; i < keys.length; i += 1) {
-		const k = keys[i];
-		if (i > 0) out += ',';
-		const valJson =
-			k === 'recipes'
-				? recipesJson
-				: JSON.stringify((state as unknown as Record<string, unknown>)[k]);
-		out += `${JSON.stringify(k)}:${valJson}`;
-	}
-	return `${out}}`;
-}
-
-function serializeOwnedPending(pending: PendingKitchen): string {
-	if (
-		isKitchenValidationSpied() ||
-		isStructuredCloneSpied() ||
-		Object.getPrototypeOf(pending) !== Object.prototype ||
-		'toJSON' in pending
-	) {
-		return JSON.stringify(pending);
-	}
-	const baseJson = trySerializeNormalizedAppState(pending.base);
-	const localJson = trySerializeNormalizedAppState(pending.local);
-	if (baseJson === null || localJson === null) {
-		return JSON.stringify(pending);
-	}
-	const keys = Object.keys(pending);
-	let out = '{';
-	let first = true;
-	for (let i = 0; i < keys.length; i += 1) {
-		const k = keys[i];
-		const v = (pending as unknown as Record<string, unknown>)[k];
-		if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
-		const serializedValue = k === 'base' ? baseJson : k === 'local' ? localJson : JSON.stringify(v);
-		if (serializedValue === undefined) continue;
-		if (!first) out += ',';
-		first = false;
-		out += `${JSON.stringify(k)}:${serializedValue}`;
-	}
-	return `${out}}`;
-}
-
-function cacheParsedPending(
-	raw: string,
-	pending: PendingKitchen,
-	validated: boolean,
-	alreadyOwned = false
-): void {
-	if (!parsedPendingCache.has(raw) && parsedPendingCache.size >= MAX_PARSED_PENDING_CACHE) {
-		const oldestKey = parsedPendingCache.keys().next().value;
-		if (oldestKey !== undefined) parsedPendingCache.delete(oldestKey);
-	}
-	const stored =
-		alreadyOwned && !isStructuredCloneSpied()
-			? clonePendingForSync(pending)
-			: cloneKitchenValue(pending);
-	markImmutableNormalizedState(stored.base);
-	markImmutableNormalizedState(stored.local);
-	parsedPendingCache.set(raw, { pending: stored, validated });
-}
-
-function parsePendingRaw(raw: string, user: User, forInternalSync = false): PendingKitchen | null {
-	if (!isKitchenValidationSpied()) {
-		const cached = parsedPendingCache.get(raw);
-		if (
-			cached &&
-			cached.pending.userId === user.id &&
-			cached.pending.householdId === user.householdId
-		) {
-			if (!cached.validated) {
-				if (isKitchenState(cached.pending.base) && isKitchenState(cached.pending.local)) {
-					cached.validated = true;
-				} else {
-					parsedPendingCache.delete(raw);
-					const pending = parsePending(JSON.parse(raw), user);
-					if (pending) cacheParsedPending(raw, pending, true);
-					return pending;
-				}
-			}
-			return forInternalSync
-				? clonePendingForSync(cached.pending)
-				: cloneKitchenValue(cached.pending);
-		}
-	}
-	const pending = parsePending(JSON.parse(raw), user);
-	if (pending) {
-		cacheParsedPending(raw, pending, true);
-	}
-	return pending;
-}
-
-function readPendingJournalImpl(
+/** Read every per-writer durable delta, plus the old single-slot format for migration. */
+export function readPendingJournal(
 	storage: StorageLike,
-	user: User,
-	forInternalSync: boolean
+	user: Pick<User, 'id' | 'householdId'>
 ): PendingJournalRead {
 	const byWriter = new Map<string, PendingJournalRecord>();
 	let error = '';

@@ -110,8 +110,13 @@
 		RefreshCw,
 		Lock
 	} from '@lucide/svelte';
-	import type { AppState, Meal, Preferences, Recipe, User } from '#lib/types.ts';
-	import { createInitialState, createNewUserState, defaultPreferences } from '#lib/data.ts';
+	import type { AppState, Meal, Recipe, User } from '#lib/types.ts';
+	import {
+		createInitialState,
+		createNewUserState,
+		createUnhydratedState,
+		defaultPreferences
+	} from '#lib/data.ts';
 	import {
 		AISetupRedirectError,
 		SCAN_PHOTO_ACCEPT,
@@ -374,9 +379,9 @@
 	} from '#lib/guest-storage.ts';
 	import { exportKitchenArchive } from '#lib/kitchen-export.ts';
 	import {
-		createKitchenPersistence,
+		clearDetachedHouseholdRecovery,
 		createKitchenSync,
-		DEFAULT_SYNC_COALESCE_MS
+		detachHouseholdStorage
 	} from '#lib/client-sync.ts';
 	import type { SyncConflict } from '#lib/offline-sync.ts';
 	import RecipeImport, {
@@ -428,82 +433,47 @@
 	const HOUSEHOLD_LOCKED_EXPORT_MESSAGE = 'Sign in again to export your kitchen.';
 	let online = $state(true);
 	let syncReady = $state(false);
+	let syncEditable = $state(false);
+	let syncHasConfirmedBaseline = $state(false);
+	let hasDetachedRecovery = $state(false);
 	let pendingSync = $state(false);
 	let sendingSync = $state(false);
 	let syncErrors = $state('');
-	let sessionExpired = $state(false);
-	let householdLocked = $derived(Boolean(user) && sessionExpired);
 	let quarantinedSync = $state(false);
 	let conflicts = $state<SyncConflict[]>([]);
 	let reviewedEtag = $state<string | null>(null);
-	let kitchenSync: ReturnType<typeof createKitchenSync> | undefined;
-	type KitchenSectionKey = keyof AppState;
-	let kitchenPersistence: ReturnType<typeof createKitchenPersistence> | undefined;
-	const dirtySections = new Set<KitchenSectionKey>();
-	let cachedSanitizedKitchen: AppState | null = null;
-	let pendingSyncEchoJson: string | null = null;
-	let unmodifiedSyncEchoJson: string | null = null;
-	let adoptionToken = 0;
-	let adoptedSections: {
-		token: number;
-		serialized: Record<KitchenSectionKey, string>;
-	} | null = null;
-	function markKitchenClean() {
-		cachedSanitizedKitchen = null;
-		pendingSyncEchoJson = null;
-		unmodifiedSyncEchoJson = null;
-		dirtySections.clear();
-		kitchenPersistence?.cancelScheduled();
-		adoptionToken += 1;
-		adoptedSections = {
-			token: adoptionToken,
-			serialized: {
-				pantry: JSON.stringify(kitchen.pantry),
-				recipes: JSON.stringify(kitchen.recipes),
-				meals: JSON.stringify(kitchen.meals),
-				shopping: JSON.stringify(kitchen.shopping),
-				preferences: JSON.stringify(kitchen.preferences)
-			}
-		};
+	let kitchenSync = $state<ReturnType<typeof createKitchenSync> | undefined>(undefined);
+	let unhydratedReadOnly = $derived(Boolean(user && kitchenSync) && !syncEditable);
+	function guardKitchenMutation(): boolean {
+		if (!unhydratedReadOnly) return true;
+		notify('Your kitchen has not finished loading. Retry sync before making changes.');
+		return false;
 	}
-	markKitchenClean();
-	function getSanitizedKitchen(coalesced = false): AppState {
-		if (coalesced && cachedSanitizedKitchen !== null && dirtySections.size > 0) {
-			const refreshPantry = dirtySections.has('pantry');
-			const refreshRecipes = dirtySections.has('recipes');
-			const refreshMeals = dirtySections.has('meals');
-			const refreshShopping = dirtySections.has('shopping');
-			const refreshPreferences = dirtySections.has('preferences');
-			const partial = sanitizeKitchenState({
-				pantry: refreshPantry ? kitchen.pantry : [],
-				recipes: refreshRecipes ? kitchen.recipes : [],
-				meals: refreshMeals ? kitchen.meals : [],
-				shopping: refreshShopping ? kitchen.shopping : [],
-				preferences: refreshPreferences ? kitchen.preferences : cachedSanitizedKitchen.preferences
-			});
-			cachedSanitizedKitchen = {
-				pantry: refreshPantry ? partial.pantry : cachedSanitizedKitchen.pantry,
-				recipes: refreshRecipes ? partial.recipes : cachedSanitizedKitchen.recipes,
-				meals: refreshMeals ? partial.meals : cachedSanitizedKitchen.meals,
-				shopping: refreshShopping ? partial.shopping : cachedSanitizedKitchen.shopping,
-				preferences: refreshPreferences ? partial.preferences : cachedSanitizedKitchen.preferences
-			};
-			dirtySections.clear();
-			return cachedSanitizedKitchen;
-		}
-		const full = sanitizeKitchenState(kitchen);
-		dirtySections.clear();
-		cachedSanitizedKitchen = full;
-		return full;
-	}
-	function observeState(value: unknown): void {
-		if (!value || typeof value !== 'object') return;
-		if (Array.isArray(value)) {
-			for (let index = 0; index < value.length; index += 1) observeState(value[index]);
+	function refreshDetachedRecoveryFlag(owner: Pick<User, 'id'> | null | undefined = user) {
+		if (!owner) {
+			hasDetachedRecovery = false;
 			return;
 		}
-		const record = value as Record<string, unknown>;
-		for (const key in record) observeState(record[key]);
+		hasDetachedRecovery = Boolean(kitchenSync?.hasDetachedRecovery(owner));
+	}
+	function detachFormerHousehold(previous: Pick<User, 'id' | 'householdId'> | null | undefined) {
+		if (!previous) return;
+		if (kitchenSync) {
+			kitchenSync.detachHousehold(previous);
+		} else {
+			const store = safeBrowserStorage('localStorage');
+			if (store) detachHouseholdStorage(store, previous);
+		}
+		refreshDetachedRecoveryFlag(user ?? { id: previous.id });
+	}
+	function discardRecoveryData() {
+		const currentUser = user ? ($state.snapshot(user) as User) : null;
+		if (!currentUser) return;
+		kitchenSync?.discardDetachedRecovery(undefined, currentUser);
+		const store = safeBrowserStorage('localStorage');
+		if (store) clearDetachedHouseholdRecovery(store, currentUser);
+		refreshDetachedRecoveryFlag(currentUser);
+		notify('Previous household recovery data discarded.');
 	}
 	const PANTRY_FILTER = 'From my pantry';
 	let page = $state('discover');
@@ -858,55 +828,10 @@
 		'Middle Eastern',
 		'American'
 	];
-	function openModal(nextModal: string, trigger: HTMLElement | null = activeFocusedElement()) {
-		if (nextModal && !modal) modalReturnFocus = trigger;
-		else if (!nextModal) modalReturnFocus = null;
-		if (nextModal !== modal) formSubmitted = false;
-		modal = nextModal;
-	}
-	function openRecipeDetail(
-		id: string | null,
-		servings?: number,
-		tab: 'recipe' | 'nutrition' = 'recipe'
-	) {
-		if (id && !selected) detailReturnFocus = activeFocusedElement();
-		else if (!id) detailReturnFocus = null;
-		selectedMealServings = id ? servings : undefined;
-		selectedDetailTab = id ? tab : 'recipe';
-		selectedId = id;
-	}
-	function closeRecipeDetail() {
-		cancelNutrition();
-		openRecipeDetail(null);
-	}
-	function startRecipeEditor(draft: Recipe, mode: 'create' | 'edit') {
-		if (!editingRecipe) editorReturnFocus = activeFocusedElement();
-		editingRecipeMode = mode;
-		editingRecipe = draft;
-	}
-	function closeRecipeEditor() {
-		editorReturnFocus = null;
-		editingRecipe = null;
-		editingRecipeBaseline = null;
-		editingRecipeMode = 'edit';
-		error = '';
-	}
-	function requireActiveHouseholdSession(
-		message = HOUSEHOLD_LOCKED_EDIT_MESSAGE,
-		trigger?: HTMLElement | null
-	): boolean {
-		if (!householdLocked) return true;
-		openAuthentication(trigger);
-		notify(message);
-		return false;
-	}
-	function openOnboarding(eventOrTrigger?: Event | HTMLElement | null) {
-		if (!requireActiveHouseholdSession()) return;
-		const trigger =
-			eventOrTrigger && 'focus' in eventOrTrigger ? eventOrTrigger : activeFocusedElement();
-		if (!requireActiveHouseholdSession(HOUSEHOLD_LOCKED_EDIT_MESSAGE, trigger)) return;
-		quizTime = normalizeCookingTimeOption(kitchen.preferences.maxTime);
-		quizComplexity = normalizeComplexityOption(kitchen.preferences.complexity);
+	function openOnboarding() {
+		if (!guardKitchenMutation()) return;
+		quizTime = kitchen.preferences.maxTime;
+		quizComplexity = kitchen.preferences.complexity;
 		quizCuisines = [...(kitchen.preferences.cuisines ?? [])];
 		quizDiet = normalizeDietOption(kitchen.preferences.diet);
 		quizAllergies = normalizeAllergies(kitchen.preferences.allergies);
@@ -1075,11 +1000,7 @@
 		clearHouseholdViewState();
 		kitchenSync?.clearContext();
 		user = null;
-		sessionExpired = false;
-		quarantinedSync = false;
-		syncStatusOwner(true);
-		editingRecipe = null;
-		editingRecipeMode = 'edit';
+		hasDetachedRecovery = false;
 		resetAccountForms(null);
 		kitchen = createInitialState();
 		markKitchenClean();
@@ -1214,8 +1135,11 @@
 		runtimeLogoutUrl = typeof data.logoutUrl === 'string' ? data.logoutUrl : null;
 		authMetadataLoaded = 'loginUrl' in data && 'logoutUrl' in data;
 	}
-	function dismissPreferencePrompt() {
-		if (!requireActiveHouseholdSession()) return;
+	function dismissOnboarding() {
+		if (unhydratedReadOnly) {
+			completePostSetupSurface();
+			return;
+		}
 		if (!kitchen.preferences.onboardingStatus) kitchen.preferences.onboardingStatus = 'skipped';
 	}
 	function dismissOnboarding() {
@@ -1225,7 +1149,7 @@
 	}
 	function finishOnboarding(event: SubmitEvent) {
 		event.preventDefault();
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		Object.assign(kitchen.preferences, {
 			maxTime: quizTime,
 			complexity: quizComplexity,
@@ -1721,134 +1645,40 @@
 	let showStarter = $state(true);
 	let imageInput: HTMLInputElement;
 	let deferredInstall = $state<any>(null);
-	function markSessionExpired(announce = false) {
-		if (managedAuth || !user) return;
-		clearTimeout(saveTimer);
-		busy = false;
-		householdBusy = false;
-		profileBusy = false;
-		passwordBusy = false;
-		verificationBusy = false;
-		connectionActive = false;
-		connectionPoll?.stop();
-		connectionPoll = undefined;
-		connectionPopup?.close();
-		connectionPopup = null;
-		connectionBusy = false;
-		chatGPTAuthorizationUrl = '';
-		chatGPTDevice = null;
-		clearVoiceSession(false);
-		cancelAllAIWorkflows();
-		clearPendingAIState();
-		pantryInput = '';
-		shoppingText = '';
-		shoppingVoiceInput = false;
-		prompt = '';
-		invalidateImportSessionUndo(importSession);
-		importSession = emptyImportSession();
-		resumeDialog = '';
-		clearOnlineSearchState();
-		mobileNav = false;
-		butlerOpen = false;
-		void butlerChat?.close?.();
-		clearHouseholdViewState();
-		if (!sessionExpired || statusStore.state.toast?.undo) {
-			dismissToast();
-		}
-		if (
-			modal &&
-			modal !== 'auth' &&
-			modal !== 'recover' &&
-			modal !== 'reset' &&
-			modal !== 'settings'
-		) {
-			openModal('');
-			error = '';
-		}
-		sessionExpired = true;
-		if (announce && !sessionExpiryNotified) {
-			sessionExpiryNotified = true;
-			notify(SESSION_EXPIRED_MESSAGE);
-		}
-	}
-	function announceSessionExpired() {
-		if (!sessionExpired || sessionExpiryNotified) return;
-		sessionExpiryNotified = true;
-		notify(SESSION_EXPIRED_MESSAGE);
-	}
-	function clearSessionExpired() {
-		sessionExpired = false;
-		sessionExpiryNotified = false;
-	}
-	function restoreGuestSession(options: { preserveLastAccount?: boolean } = {}) {
-		cancelAllAIWorkflows();
-		clearTimeout(saveTimer);
-		const storage = safeBrowserStorage('localStorage') ?? createMemoryStorageFallback();
-		const guest = teardownToGuestKitchen({
-			storage,
-			preserveLastAccount: options.preserveLastAccount,
-			clearAIConnectionState,
-			clearSyncContext: () => kitchenSync?.clearContext()
-		});
-		clearSessionExpired();
-		user = null;
-		syncStatusOwner(true);
-		resetAccountForms(null);
-		stateEtag = null;
-		clearActiveInvite();
-		joinCode = '';
-		members = [];
-		householdInvites = [];
-		canManageHousehold = false;
-		memberToRemove = null;
-		clearPinnedButlerRecipe();
-		clearHouseholdViewState();
-		closeRecipeEditor();
-		clearVoiceSession(false);
-		shoppingText = '';
-		shoppingVoiceInput = false;
-		pantryInput = '';
-		prompt = '';
-		invalidateImportSessionUndo(importSession);
-		importSession = emptyImportSession();
-		resumeDialog = '';
-		clearOnlineSearchState();
-		clearPendingAIState();
-		priorityPantryIds = [];
-		resetPantryFilters();
-		replaceKitchen(guest.kitchen);
-		cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
-		showStarter = guest.showStarter;
-		kitchenLoaded = true;
-		syncing = false;
-	}
-	async function refreshAuth() {
-		if (!sessionExpired) kitchenPersistence?.flush();
-		const data = await request('/api/auth');
+	async function refreshAuth(options?: { hydrate?: boolean }) {
+		const hydrate = Boolean(options?.hydrate);
+		const data = await request(hydrate ? '/api/auth?hydrate=1' : '/api/auth');
 		const previousMode = installationAuthMode;
-		const previousUser = user;
-		const wasSessionExpired = sessionExpired;
+		const previousUser = user ? ($state.snapshot(user) as User) : null;
 		updateAuthMetadata(data);
-		const nextUser: User | null = (data.user as User | null | undefined) ?? null;
-		const transition = resolveLocalAuthTransition({
-			previousMode,
-			nextMode: installationAuthMode,
-			previousUser,
-			nextUser
-		});
 		capabilities = {
 			emailDelivery: Boolean(data.capabilities?.emailDelivery),
 			recipeSearch: Boolean(data.capabilities?.recipeSearch)
 		};
-		let stateLoaded = false;
-		if (transition.modeChanged && managedAuth) clearManagedIdentity();
-		if (transition.localSessionExpired) {
-			markSessionExpired();
-			return { ...data, stateLoaded };
-		}
-		if (transition.changedIdentity) {
-			cancelAllAIWorkflows();
-			kitchenSync?.clearContext();
+		if (modal === 'recover' && !capabilities.emailDelivery) modal = 'auth';
+		const nextUser: User | null = data.user ?? null;
+		const modeChanged = previousMode !== installationAuthMode;
+		const changedIdentity =
+			Boolean(previousUser) !== Boolean(nextUser) ||
+			Boolean(
+				previousUser &&
+				nextUser &&
+				(previousUser.id !== nextUser.id || previousUser.householdId !== nextUser.householdId)
+			) ||
+			Boolean(modeChanged && managedAuth && nextUser);
+		if (modeChanged && managedAuth) clearManagedIdentity();
+		if (changedIdentity) {
+			cancelScan(true);
+			if (
+				previousUser &&
+				nextUser &&
+				previousUser.id === nextUser.id &&
+				previousUser.householdId !== nextUser.householdId
+			) {
+				detachFormerHousehold(previousUser);
+			} else {
+				kitchenSync?.clearContext();
+			}
 			clearVoiceSession();
 			pantryInput = '';
 			invalidateImportSessionUndo(importSession);
@@ -1859,16 +1689,11 @@
 			clearAIConnectionState();
 			clearHouseholdViewState();
 			resetPantryFilters();
-			resetAccountForms(nextUser);
-			stateEtag = null;
-			if (nextUser) {
-				kitchen = createNewUserState();
-				markKitchenClean();
-			}
+			if (!hydrate || !data.state) stateEtag = null;
+			if (nextUser) kitchen = createUnhydratedState();
 		}
 		user = nextUser;
-		if (transition.changedIdentity) syncStatusOwner(true);
-		if (user) clearSessionExpired();
+		refreshDetachedRecoveryFlag(nextUser);
 		if (managedAuth && !user) {
 			clearManagedIdentity();
 			renewManagedSession({ status: 401 });
@@ -1880,10 +1705,13 @@
 				showStarter = false;
 				kitchenSync?.prepare(snapshotUser);
 				kitchenLoaded = true;
-				saveLastAccount(snapshotUser);
+				if (kitchenSync?.hasConfirmedBaseline()) saveLastAccount(snapshotUser);
 				try {
-					const latest = await request('/api/state');
-					adoptKitchen(latest.state || createNewUserState());
+					const latest =
+						hydrate && 'state' in data
+							? { state: data.state, etag: data.etag ?? stateEtag }
+							: await request('/api/state');
+					adoptKitchen(latest.state || createNewUserState(), latest.etag);
 					kitchenLoaded = true;
 					stateLoaded = true;
 					if (online && !sessionExpired && kitchenSync?.snapshot()) await retrySync();
@@ -1901,10 +1729,13 @@
 			showStarter = false;
 			kitchenSync?.prepare(snapshotUser);
 			kitchenLoaded = true;
-			saveLastAccount(snapshotUser);
+			if (kitchenSync?.hasConfirmedBaseline()) saveLastAccount(snapshotUser);
 			try {
-				const latest = await request('/api/state');
-				adoptKitchen(latest.state || createNewUserState());
+				const latest =
+					hydrate && 'state' in data
+						? { state: data.state, etag: data.etag ?? stateEtag }
+						: await request('/api/state');
+				adoptKitchen(latest.state || createNewUserState(), latest.etag);
 				kitchenLoaded = true;
 				stateLoaded = true;
 				if (online && !sessionExpired && kitchenSync?.snapshot()) await retrySync();
@@ -2158,12 +1989,7 @@
 		}
 	});
 	async function startPantryEdit(item: AppState['pantry'][number]) {
-		if (!requireActiveHouseholdSession()) return;
-		if (pantryDraft && pantryDraft.id !== item.id) {
-			if (!(await savePantryEdit(false))) return;
-		}
-		const target = kitchen.pantry.find((entry) => entry.id === item.id) ?? item;
-		pantryEditSubmitted = false;
+		if (!guardKitchenMutation()) return;
 		pantryDraft = {
 			id: target.id,
 			name: target.name,
@@ -2186,15 +2012,12 @@
 			return false;
 		}
 		const draft = pantryDraft;
-		if (!draft) return true;
-		pantryEditSubmitted = true;
-		const errors = validatePantryDraft({ ...draft, name: draft.name ?? '' });
-		if (Object.values(errors).some(Boolean)) {
-			await tick();
-			focusFirstInvalid(pantryEditForm);
-			return false;
+		if (!draft) return;
+		if (!guardKitchenMutation()) {
+			pantryDraft = null;
+			return;
 		}
-		let savedCategoryKey = '';
+		const normalized = normalizePantryDraft(draft);
 		kitchen.pantry = kitchen.pantry.map((item) => {
 			if (item.id !== draft.id) return item;
 			const normalized = normalizePantryDraft(draft, {
@@ -2266,7 +2089,7 @@
 		}
 	}
 	function removePantryItem(item: AppState['pantry'][number]) {
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		if (pantryDraft?.id === item.id) pantryDraft = null;
 		kitchen.pantry = kitchen.pantry.filter((entry) => entry.id !== item.id);
 		if (!visiblePantry.length) announcePantryFilter();
@@ -2684,7 +2507,7 @@
 		shoppingSourceFilter = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
 	}
 	async function startEditingShoppingItem(item: AppState['shopping'][number]) {
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		if (editingShoppingId && editingShoppingId !== item.id) {
 			const active = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
 			if (active) applyShoppingEdit(active);
@@ -2703,7 +2526,7 @@
 			?.focus();
 	}
 	async function finishEditingShoppingItem(item: AppState['shopping'][number]) {
-		if (!requireActiveHouseholdSession()) {
+		if (!guardKitchenMutation()) {
 			clearEditingShoppingState();
 			return;
 		}
@@ -2723,7 +2546,7 @@
 		document.querySelector<HTMLButtonElement>(`[data-shopping-edit="${CSS.escape(id)}"]`)?.focus();
 	}
 	function removeShoppingItem(item: AppState['shopping'][number]) {
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		if (editingShoppingId === item.id) clearEditingShoppingState();
 		const removed = structuredClone($state.snapshot(item));
 		kitchen.shopping = deleteShoppingItem(kitchen, removed.id);
@@ -2735,7 +2558,7 @@
 		});
 	}
 	function consumeLeftoverServing(meal: Meal) {
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		const previous = meal.leftoverServings ?? 0;
 		if (!(previous > 0)) return;
 		const mealId = meal.id;
@@ -2753,7 +2576,7 @@
 		);
 	}
 	function clearMealLeftovers(meal: Meal) {
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		const previous = meal.leftoverServings ?? 0;
 		if (!(previous > 0)) return;
 		const mealId = meal.id;
@@ -2765,10 +2588,8 @@
 		});
 	}
 	function removePlannedMeal(meal: Meal) {
-		if (!requireActiveHouseholdSession()) return;
-		const current = kitchen.meals.find((entry) => entry.id === meal.id);
-		if (!current) return;
-		const removed = structuredClone($state.snapshot(current));
+		if (!guardKitchenMutation()) return;
+		const removed = structuredClone($state.snapshot(meal));
 		kitchen = deleteMeal(kitchen, meal.id);
 		pruneEditingShoppingState();
 		notify(removed.completedAt ? 'Cooked meal removed.' : 'Planned meal removed.', () => {
@@ -2890,11 +2711,13 @@
 				...(retryAfter !== undefined ? { retryAfter } : {})
 			});
 		}
-		if (!payload.parsed) {
-			throw new Error('Something went wrong. Please try again.');
+		if (data && typeof data === 'object' && 'state' in data) {
+			stateEtag = data.state
+				? typeof data.etag === 'string' && data.etag
+					? data.etag
+					: response.headers.get('etag')
+				: null;
 		}
-		const data = payload.data;
-		if (url === '/api/state') stateEtag = data.state ? response.headers.get('etag') : null;
 		return data;
 	}
 
@@ -2935,9 +2758,29 @@
 	let stateEtag: string | null = null;
 	let writeChain = Promise.resolve();
 	let saveTimer: ReturnType<typeof setTimeout>;
-	function scheduleSyncRetry(delay = DEFAULT_SYNC_COALESCE_MS) {
+	$effect(() => {
+		const rawSnapshot = JSON.stringify(kitchen);
+		if (!ready) return;
+		document.documentElement.dataset.theme = kitchen.preferences.theme;
+		document.documentElement.classList.toggle('dark', kitchen.preferences.dark);
+		if (managedAuth && (!user || !kitchenLoaded)) return;
+		const sanitized = sanitizeKitchenState(JSON.parse(rawSnapshot));
+		if (!managedAuth && !user && guestPersistenceReady) {
+			try {
+				localStorage.setItem('flavorithm-guest-kitchen', JSON.stringify(sanitized));
+			} catch {
+				notify(
+					'Device storage is full. Export your kitchen before leaving.',
+					() => {
+						void exportKitchen();
+					},
+					'Export now'
+				);
+			}
+		}
+		if (user && !unhydratedReadOnly) kitchenSync?.stage(sanitized);
 		clearTimeout(saveTimer);
-		if (user && !sessionExpired && pendingSync && !syncing && !sendingSync && !syncErrors && online) {
+		if (user && !unhydratedReadOnly && pendingSync && !syncing && !syncErrors && online)
 			saveTimer = setTimeout(() => {
 				void retrySync();
 			}, delay);
@@ -3003,9 +2846,8 @@
 	}
 	onMount(() => {
 		online = navigator.onLine;
-		const browserLocalStorage = safeBrowserStorage('localStorage') ?? createMemoryStorageFallback();
-		kitchenSync = createKitchenSync({
-			storage: browserLocalStorage,
+		const syncController = createKitchenSync({
+			storage: safeBrowserStorage('localStorage') ?? createMemoryStorageFallback(),
 			sessionStorage: safeBrowserStorage('sessionStorage'),
 			getUser: () => user,
 			getState: () => getSanitizedKitchen(),
@@ -3023,7 +2865,9 @@
 				conflicts = status.conflicts;
 				reviewedEtag = status.reviewedEtag;
 				syncErrors = status.error;
-				quarantinedSync = Boolean(kitchenSync?.quarantined().length);
+				syncEditable = status.ready || status.pending || Boolean(syncController.canEdit());
+				syncHasConfirmedBaseline = status.ready || Boolean(syncController.hasConfirmedBaseline());
+				hasDetachedRecovery = Boolean(syncController.hasDetachedRecovery());
 			},
 			transport: (owner) => ({
 				identity: { userId: owner.id, householdId: owner.householdId },
@@ -3101,33 +2945,7 @@
 				}
 			})
 		});
-		kitchenPersistence = createKitchenPersistence({
-			storage: browserLocalStorage,
-			getState: (context) => getSanitizedKitchen(Boolean(context?.coalesced)),
-			getUser: () => user,
-			isManagedAuth: () => managedAuth,
-			isGuestReady: () => guestPersistenceReady,
-			isKitchenLoaded: () => kitchenLoaded,
-			sync: kitchenSync,
-			onGuestQuotaError: () => {
-				notify(
-					'Device storage is full. Export your kitchen before leaving.',
-					() => {
-						void exportKitchen();
-					},
-					'Export now'
-				);
-			},
-			onAfterPersist: () => {
-				pendingSyncEchoJson = null;
-				unmodifiedSyncEchoJson = null;
-				if (user) scheduleSyncRetry();
-			},
-			onCancelScheduled: () => {
-				dirtySections.clear();
-			}
-		});
-		const unbindLifecycle = kitchenPersistence.bindLifecycle(window, document);
+		kitchenSync = syncController;
 		if (managedAuth) {
 			kitchenPersistence.cancel();
 			const store = safeBrowserStorage('localStorage');
@@ -3168,7 +2986,7 @@
 			pageUrl.searchParams.delete('verify');
 			window.history.replaceState({}, '', `${pageUrl.pathname}${pageUrl.search}${pageUrl.hash}`);
 		}
-		request('/api/auth')
+		request('/api/auth?hydrate=1')
 			.then(async (data) => {
 				updateAuthMetadata(data);
 				if (managedAuth) {
@@ -3193,30 +3011,40 @@
 				};
 				syncing = true;
 				const nextUser: User | null = data.user ?? null;
-				if (nextUser) {
-					clearSessionExpired();
-					if (!managedAuth) {
-						kitchenPersistence?.flush({ allowBeforeGuestReady: true });
+				if (!nextUser) {
+					user = null;
+					hasDetachedRecovery = false;
+					kitchenSync?.clearContext();
+					localStorage.removeItem('flavorithm-last-account');
+					if (managedAuth) {
+						clearManagedIdentity();
+						renewManagedSession({ status: 401 });
 					}
 					kitchenPersistence?.cancel();
 					clearHouseholdViewState();
-					kitchen = createNewUserState();
-					markKitchenClean();
+					kitchen = createUnhydratedState();
 					user = nextUser;
 					syncStatusOwner(true);
 					showStarter = false;
 					kitchenSync?.prepare(nextUser);
 					kitchenLoaded = true;
-					saveLastAccount(nextUser);
+					if (kitchenSync?.hasConfirmedBaseline()) saveLastAccount(nextUser);
 					const owner = nextUser.id;
 					const attempt = connectionAttempt;
 					try {
 						await runSignedInHydration({
 							returnFromChatGPT,
+							bundledState:
+								'state' in data
+									? {
+											state: (data.state as AppState | null) ?? null,
+											etag: (data.etag as string | null) ?? stateEtag
+										}
+									: null,
 							fetchState: () => request('/api/state'),
 							fetchConnections: () => request('/api/connections/chatgpt'),
 							adoptState: (saved) => {
-								adoptKitchen(saved.state || createNewUserState());
+								adoptKitchen(saved.state || createNewUserState(), saved.etag);
 								kitchenLoaded = true;
 								showStarter = false;
 								syncing = false;
@@ -3251,30 +3079,11 @@
 						syncing = false;
 						kitchenSync?.failLoad((stateError as Error).message);
 						if (managedAuth) renewManagedSession(stateError);
-						if (!sessionExpired) {
-							notify(
-								'Could not load your kitchen. New edits will stay on this device until sync succeeds.'
-							);
-						}
-					}
-				} else if (managedAuth) {
-					user = null;
-					clearManagedIdentity();
-					renewManagedSession({ status: 401 });
-					syncing = false;
-				} else {
-					const store = safeBrowserStorage('localStorage');
-					const expiredUser = store ? restoreExpiredSessionAccount(store) : null;
-					if (expiredUser) {
-						clearHouseholdViewState();
-						user = expiredUser;
-						syncStatusOwner(true);
-						markSessionExpired(true);
-						kitchenSync?.restore(expiredUser);
-						showStarter = false;
-						kitchenLoaded = true;
-					} else {
-						restoreGuestSession();
+						notify(
+							kitchenSync?.canEdit()
+								? 'Could not load your kitchen. New edits will stay on this device until sync succeeds.'
+								: 'Could not load your kitchen. Retry sync before making changes.'
+						);
 					}
 					syncing = false;
 				}
@@ -3296,30 +3105,37 @@
 				}
 			})
 			.catch((error) => {
+				let restoredLocalAccount = false;
 				if (managedAuth) {
 					clearManagedIdentity();
 					renewManagedSession(error);
-				} else if (!user) {
-					const store = safeBrowserStorage('localStorage');
-					const cached = store ? readCachedAccount(store) : null;
-					if (cached) {
-						clearHouseholdViewState();
-						kitchen = createNewUserState();
-						user = cached;
-						syncStatusOwner(true);
-						showStarter = false;
-						kitchenLoaded = true;
-						kitchenSync?.restore(cached);
-						if (online) kitchenSync?.failLoad((error as Error).message);
-					} else {
-						restoreGuestSession();
-					}
+				} else {
+					try {
+						const cached = JSON.parse(localStorage.getItem('flavorithm-last-account') || 'null');
+						if (cached?.id && cached?.householdId) {
+							clearHouseholdViewState();
+							kitchen = createUnhydratedState();
+							user = cached;
+							showStarter = false;
+							restoredLocalAccount = Boolean(kitchenSync?.restore(cached));
+							kitchenLoaded = restoredLocalAccount;
+							if (online || !restoredLocalAccount) {
+								kitchenSync?.failLoad(
+									online
+										? (error as Error).message
+										: 'Reconnect and retry sync to load your kitchen.'
+								);
+							}
+						}
+					} catch {}
 				}
 				syncing = false;
 				notify(
 					managedAuth
 						? 'Your organization session could not be confirmed. Reconnect to continue.'
-						: 'Working locally. Pending edits will retry when you reconnect.'
+						: user && !restoredLocalAccount
+							? 'Could not load your kitchen. Reconnect and retry sync before making changes.'
+							: 'Working locally. Pending edits will retry when you reconnect.'
 				);
 			})
 			.finally(() => {
@@ -3402,7 +3218,8 @@
 			voiceCapture?.cancel();
 		};
 	});
-	function adoptKitchen(state: AppState) {
+	function adoptKitchen(state: AppState, etagOverride?: string | null) {
+		if (etagOverride !== undefined) stateEtag = etagOverride;
 		const sanitized = sanitizeKitchenState(state);
 		if (user && kitchenSync) {
 			const snapshotUser = $state.snapshot(user);
@@ -3436,8 +3253,8 @@
 		try {
 			await runReconnectWorkflow({
 				hadPreviousUser: Boolean(user),
-				refreshAuth,
-				getCurrentUser: () => (sessionExpired ? null : user),
+				refreshAuth: () => refreshAuth({ hydrate: !syncReady && !kitchenSync?.snapshot() }),
+				getCurrentUser: () => user,
 				onSignedOut: () => {
 					if (sessionExpired) {
 						announceSessionExpired();
@@ -3516,7 +3333,7 @@
 	}
 
 	function freshKitchen() {
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		runSampleCleanupWorkflow({
 			commitInlineEdits: () => {
 				commitInlineEdits();
@@ -3567,11 +3384,9 @@
 	}
 	async function addIngredients(event?: SubmitEvent) {
 		event?.preventDefault();
-		if (!requireActiveHouseholdSession()) return;
-		if (scanBusy || voiceBusy || busy) return;
-		const boundedInput = pantryInput.slice(0, 20_000);
-		const { items: parsed, rejectedCount: rejectedInput } = parseIngredientBatch(boundedInput);
-		if (!parsed.length) {
+		if (voiceBusy || busy) return;
+		if (!guardKitchenMutation()) return;
+		if (validatePantryInput(pantryInput)) {
 			formSubmitted = true;
 			await tick();
 			focusFirstInvalid(dialogFormEl);
@@ -3681,38 +3496,7 @@
 						: kitchen,
 				authenticateRequest: () =>
 					request('/api/auth', { action: authMode, name, email, password }),
-				onAuthenticated: (nextUser, initialKitchen) => {
-					kitchenPersistence?.cancel();
-					const nextOwner = `${nextUser.id}:${nextUser.householdId}`;
-					const switchedIdentity = Boolean(
-						previousUser &&
-						(previousUser.id !== nextUser.id || previousUser.householdId !== nextUser.householdId)
-					);
-					if (switchedIdentity) {
-						cancelScan(true);
-						kitchenSync?.clearContext();
-						clearOnlineSearchState();
-						clearPendingAIState();
-						clearAIConnectionState();
-					} else if (
-						previousOwner !== nextOwner &&
-						pendingAIContinuation?.kind !== 'scan' &&
-						scanBusy
-					) {
-						cancelScan(true);
-					}
-					if (
-						(scanReviewOwner && scanReviewOwner !== nextOwner) ||
-						(previousUser && previousOwner !== nextOwner)
-					) {
-						scanReviewOwner = '';
-						pantryInput = '';
-					}
-					hostFallbackForcedPersonal = false;
-					generateWorkflow.cancel();
-					nutritionWorkflow.cancel();
-					searchWorkflow.cancel();
-					clearSessionExpired();
+				onAuthenticated: (nextUser, initialKitchen, newAccountBaseline) => {
 					password = '';
 					sessionExpired = false;
 					showStarter = false;
@@ -3721,15 +3505,15 @@
 					}
 					clearAIConnectionState();
 					clearHouseholdViewState();
-					stateEtag = null;
+					if (!newAccountBaseline) stateEtag = null;
 					kitchen = initialKitchen;
 					markKitchenClean();
 					user = nextUser;
-					syncStatusOwner(true);
-					resetAccountForms(nextUser);
-					kitchenSync?.prepare(nextUser);
+					kitchenSync?.prepare(nextUser, newAccountBaseline ? { newAccountBaseline } : undefined);
 					kitchenLoaded = true;
-					saveLastAccount(nextUser);
+					if (newAccountBaseline || kitchenSync?.hasConfirmedBaseline()) {
+						saveLastAccount(nextUser);
+					}
 				},
 				stageGuestKitchen: (cleanedGuest) => {
 					kitchenPersistence?.cancel();
@@ -3747,7 +3531,7 @@
 				},
 				fetchState: () => request('/api/state'),
 				createState: (state) => request('/api/state', { state }, 'PUT'),
-				adoptKitchen,
+				adoptKitchen: (state, etag) => adoptKitchen(state, etag),
 				hasPendingSnapshot: () => Boolean(kitchenSync?.snapshot()),
 				syncKitchen: async () => {
 					await kitchenSync?.sync();
@@ -3758,6 +3542,9 @@
 					if (!sessionExpired) kitchenSync?.failLoad(message);
 				}
 			});
+			if (!isRegister && stateLoaded && pendingAIContinuation?.kind === 'generate') {
+				applyGenerateGuestFilters(kitchen.preferences, pendingAIContinuation.guestFilters);
+			}
 			syncing = false;
 			if (stateLoaded) {
 				await refreshConnections().catch(() =>
@@ -3783,7 +3570,9 @@
 			notify(
 				syncedCleanly
 					? `Welcome to your kitchen, ${firstName}.`
-					: 'Account ready. Kitchen sync failed—your items are saved on this device.'
+					: guestKitchen
+						? 'Account ready. Kitchen sync failed—your items are saved on this device.'
+						: 'Signed in, but your kitchen could not be loaded. Retry sync before making changes.'
 			);
 		} catch (e) {
 			error = (e as Error).message;
@@ -3837,62 +3626,35 @@
 		try {
 			syncing = true;
 			clearTimeout(saveTimer);
-			if (sessionExpired) {
-				if (discardUnsynced && user) {
-					kitchenSync?.discardPending?.($state.snapshot(user));
-				}
-				const store = safeBrowserStorage('localStorage');
-				const preservedPending =
-					!discardUnsynced &&
-					(Boolean(kitchenSync?.snapshot()) ||
-						Boolean(user && store && restoreExpiredSessionAccount(store)?.id === user.id));
-				if (online) {
-					await request('/api/auth', { action: 'logout' }).catch(() => {});
-				}
-				restoreGuestSession();
-				openModal('');
-				notify(
-					discardUnsynced
-						? 'Signed out. Unsynced changes were discarded.'
-						: preservedPending
-							? 'Signed out. Pending edits stay saved on this device for your account.'
-							: 'Signed out. Your household is safely saved.'
-				);
-				return;
-			}
-			await flushKitchen({ allowUnsynced: discardUnsynced });
-			const hadBackedUpPending = Boolean(!discardUnsynced && kitchenSync?.snapshot());
-			let loggedOutOnServer = false;
-			if (online) {
-				try {
-					await request('/api/auth', { action: 'logout' });
-					loggedOutOnServer = true;
-				} catch (logoutError) {
-					if (!isConnectivityLogoutError(logoutError)) throw logoutError;
-				}
-			}
-			if (!loggedOutOnServer) {
-				error = discardUnsynced
-					? 'Reconnect to finish signing out. Unsynced changes have been kept.'
-					: hadBackedUpPending
-						? 'Backup saved. Reconnect to finish signing out; you remain signed in until the server confirms.'
-						: 'Reconnect to finish signing out; you remain signed in until the server confirms.';
-				openModal('settings');
-				scheduleAutoSyncIfReady();
-				return;
-			}
-			if (discardUnsynced && user) {
-				kitchenSync?.discardPending?.($state.snapshot(user));
-			}
-			restoreGuestSession();
-			openModal('');
-			notify(
-				discardUnsynced
-					? 'Signed out. Unsynced changes were discarded.'
-					: hadBackedUpPending
-						? 'Signed out on this device.'
-						: 'Signed out. Your household is safely saved.'
-			);
+			await flushKitchen();
+			await request('/api/auth', { action: 'logout' });
+			kitchenSync?.clearContext();
+			clearHouseholdViewState();
+			localStorage.removeItem('flavorithm-last-account');
+			user = null;
+			hasDetachedRecovery = false;
+			resetAccountForms(null);
+			inviteCode = '';
+			currentInviteId = '';
+			joinCode = '';
+			members = [];
+			householdInvites = [];
+			canManageHousehold = false;
+			clearVoiceSession();
+			pantryInput = '';
+			importSession = emptyImportSession();
+			resumeDialog = '';
+			clearPendingAIState();
+			resetPantryFilters();
+			kitchen = createInitialState();
+			cookedHistoryLimit = COOKED_HISTORY_PAGE_SIZE;
+			clearGuestData(localStorage);
+			quarantineLegacyKitchen(localStorage);
+			clearAIConnectionState();
+			stateEtag = null;
+			syncing = false;
+			modal = '';
+			notify('Signed out. Your household is safely saved.');
 		} catch (e) {
 			syncing = false;
 			if (!sessionExpired && isUnsyncedChangesError(e)) {
@@ -4175,7 +3937,7 @@
 		});
 	}
 	async function changeConnection(providerId?: string) {
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		if (providerId === kitchen.preferences.provider) return;
 		const currentDevice = chatGPTDevice;
 		if (providerId && providerId !== kitchen.preferences.provider) {
@@ -5017,8 +4779,8 @@
 		return result as ButlerChatResult;
 	}
 	function applyButler(commands: unknown[], expectedSnapshot: string) {
-		if (!requireActiveHouseholdSession()) {
-			throw new Error(HOUSEHOLD_LOCKED_EDIT_MESSAGE);
+		if (unhydratedReadOnly) {
+			throw new Error('Your kitchen has not finished loading. Retry sync before applying changes.');
 		}
 		if (JSON.stringify(kitchen) !== expectedSnapshot) {
 			throw new Error(
@@ -5190,9 +4952,7 @@
 
 	async function generate(event?: SubmitEvent) {
 		event?.preventDefault();
-		if (!requireActiveHouseholdSession()) return;
-		if (generateBusy) return;
-		const startedInGenerateModal = modal === 'generate';
+		if (!guardKitchenMutation()) return;
 		const currentPrompt = prompt;
 		const baselineDraft = createGenerateDraft(kitchen.preferences);
 		const activeDraft = generateDraftReady
@@ -5286,6 +5046,7 @@
 		if (!requireActiveHouseholdSession()) return;
 		if (startedOwner !== undefined && startedOwner !== statusOwner) return;
 		if (!file || scanBusy || busy || voiceBusy) return;
+		if (!guardKitchenMutation()) return;
 		if (!isSupportedScanPhotoType(file.type)) {
 			notify('Choose a JPG, PNG, or WebP photo.');
 			return;
@@ -5599,8 +5360,8 @@
 		void startDictation('shopping');
 	}
 	async function startDictation(target: VoiceTarget) {
-		if (!requireActiveHouseholdSession()) return;
-		if (scanBusy || voiceBusy) return;
+		if (voiceBusy) return;
+		if (!guardKitchenMutation()) return;
 		const plan = planVoiceStart({
 			...voicePlanInput(),
 			target
@@ -5752,17 +5513,14 @@
 	}
 
 	function saveRecipe(r: Recipe) {
-		if (!requireActiveHouseholdSession()) return;
-		const live = recipesById.get(r.id);
-		if (!live) return;
-		live.saved = !live.saved;
-		delete live.sampleSaved;
+		if (!guardKitchenMutation()) return;
+		r.saved = !r.saved;
+		delete r.sampleSaved;
 		kitchen.recipes = [...kitchen.recipes];
 		notify(live.saved ? 'Saved to your collection.' : 'Removed from your collection.');
 	}
 	function toggleRecipeHidden(recipe: Recipe) {
-		if (!requireActiveHouseholdSession()) return;
-		cancelNutrition();
+		if (!guardKitchenMutation()) return;
 		const hidden = !recipe.hidden;
 		kitchen.recipes = kitchen.recipes.map((item) =>
 			item.id === recipe.id ? { ...item, hidden } : item
@@ -5775,12 +5533,7 @@
 		);
 	}
 	function openNewRecipe() {
-		if (!requireActiveHouseholdSession()) return;
-		const trigger = activeFocusedElement();
-		generateWorkflow.cancel();
-		searchWorkflow.cancel();
-		cancelNutrition();
-		const blank = createBlankRecipe();
+		if (!guardKitchenMutation()) return;
 		mobileNav = false;
 		resetMealDialogState();
 		resumeDialog = '';
@@ -5814,7 +5567,7 @@
 		startRecipeEditor(draft, 'create');
 	}
 	function openRecipeEditor(recipe: Recipe) {
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		const draft = recipeForEdit(kitchen, recipe.id);
 		if (!draft) return;
 		cancelNutrition();
@@ -5828,7 +5581,7 @@
 		openRecipeEditor(recipe);
 	}
 	function saveEditedRecipe(updated: Recipe) {
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		if (editingRecipeMode === 'create') {
 			const saved = finalizeManualRecipe(updated, editingRecipeBaseline);
 			kitchen.recipes = insertRecipes(kitchen.recipes, [saved]);
@@ -5877,13 +5630,11 @@
 		);
 	}
 	function askDeleteRecipe(recipe: Recipe) {
-		if (!requireActiveHouseholdSession()) return;
-		const next = beginDeleteSavedRecipe(kitchen.recipes, selectedId, recipe.id);
-		if (!next) return;
-		cancelNutrition();
-		selectedId = next.selectedId;
-		recipeToDeleteId = next.recipeToDeleteId;
-		openModal(next.modal);
+		if (!guardKitchenMutation()) return;
+		if (!recipe.saved) return;
+		recipeToDelete = recipe;
+		selected = null;
+		modal = 'deleteRecipe';
 	}
 	function weekOffsetForDate(value: string, today = new Date()) {
 		const start = weekStartForDate(value);
@@ -6114,7 +5865,7 @@
 		void scrollCalendarToDate(scheduledDate);
 	}
 	function confirmDeleteRecipe() {
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		const recipe = recipeToDelete;
 		if (!recipe) return;
 		if (nutritionRecipeId === recipe.id) cancelNutrition();
@@ -6204,7 +5955,7 @@
 		}
 	}
 	function addShoppingQuickItem() {
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		const raw = shoppingText.trim();
 		if (!raw) return;
 		const parsed = parseQuickShoppingItems(raw, { split: shoppingVoiceInput });
@@ -6233,7 +5984,7 @@
 		}
 	}
 	function movePurchasedToPantry() {
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		commitInlineEdits();
 		const checked = kitchen.shopping.filter((i) => i.checked);
 		if (!checked.length) {
@@ -6273,13 +6024,8 @@
 			}
 		);
 	}
-	function shoppingFor(
-		items: Recipe[],
-		meals: AppState['meals'] | undefined,
-		sourceKey: string,
-		now: Date = new Date()
-	) {
-		if (!requireActiveHouseholdSession()) return;
+	function shoppingFor(items: Recipe[], meals: AppState['meals'] | undefined, sourceKey: string) {
+		if (!guardKitchenMutation()) return;
 		if (meals?.some((meal) => !Number.isFinite(meal.servings) || meal.servings <= 0)) {
 			notify('Enter a valid serving count before making a shopping list.');
 			return;
@@ -6416,8 +6162,7 @@
 		);
 	}
 	function openRecipePicker(slotTarget?: { date: string; slot: string }) {
-		if (!requireActiveHouseholdSession()) return;
-		const trigger = activeFocusedElement();
+		if (!guardKitchenMutation()) return;
 		resetMealDialogState();
 		cancelNutrition();
 		openRecipeDetail(null);
@@ -6432,8 +6177,8 @@
 		openModal('pickRecipe', trigger);
 	}
 	function choosePickedRecipe(recipe: Recipe) {
-		if (!requireActiveHouseholdSession()) return;
-		if (pickingForSlot && mealDate && isMealSlot(mealSlot)) {
+		if (!guardKitchenMutation()) return;
+		if (pickingForSlot && mealDate && ['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) {
 			const scheduledDate = mealDate;
 			const scheduledSlot = mealSlot;
 			const servings = isValidServings(recipe.servings) ? recipe.servings : 2;
@@ -6474,11 +6219,8 @@
 		formSubmitted = false;
 		openModal(next.modal);
 	}
-	function planRecipe(r: Recipe, servings = r.servings, initialDate?: string) {
-		if (!requireActiveHouseholdSession()) return;
-		const trigger = activeFocusedElement();
-		cancelNutrition();
-		const nextDate = initialDate || resolveDefaultPlannerDate();
+	function planRecipe(r: Recipe, servings = r.servings) {
+		if (!guardKitchenMutation()) return;
 		resetMealDialogState();
 		const next = beginPlanRecipe(selectedId, r, servings, nextDate);
 		selectedId = next.selectedId;
@@ -6490,10 +6232,8 @@
 		openModal(next.modal, trigger);
 	}
 	function editPlannedMeal(meal: Meal) {
-		if (!requireActiveHouseholdSession()) return;
-		const current = kitchen.meals.find((item) => item.id === meal.id) ?? meal;
-		if (meal.completedAt || current.completedAt) return;
-		const trigger = activeFocusedElement();
+		if (!guardKitchenMutation()) return;
+		if (meal.completedAt) return;
 		resetMealDialogState();
 		editingMealId = current.id;
 		editingMealRecipeId = current.recipeId;
@@ -6506,7 +6246,7 @@
 	}
 	async function saveMealChanges(event?: SubmitEvent) {
 		event?.preventDefault();
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		const meal = kitchen.meals.find((item) => item.id === editingMealId);
 		if (!meal) return;
 		if (meal.completedAt) {
@@ -6560,7 +6300,7 @@
 		});
 	}
 	function openCookDialog(meal: Meal) {
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		if (meal.completedAt) return;
 		const trigger = activeFocusedElement();
 		resetMealDialogState();
@@ -6605,26 +6345,9 @@
 	}
 	async function markMealCooked(event?: SubmitEvent) {
 		event?.preventDefault();
-		if (!requireActiveHouseholdSession()) return;
-		const scheduledMeal = cookingMealId
-			? kitchen.meals.find((item) => item.id === cookingMealId)
-			: undefined;
-		if (cookingMealId && !scheduledMeal) return;
-
-		const recipeId = scheduledMeal?.recipeId ?? cookingRecipeId;
-		if (!recipeId) return;
-
-		const plannedTarget =
-			!scheduledMeal && completeTodaysPlan
-				? validatePlannedCookTarget(
-						kitchen.meals,
-						plannedCookMealId,
-						recipeId,
-						plannedCookMealDate,
-						plannedCookMealSlot
-					)
-				: { meal: undefined, error: '' };
-
+		if (!guardKitchenMutation()) return;
+		const meal = kitchen.meals.find((item) => item.id === cookingMealId);
+		if (!meal) return;
 		if (
 			(!scheduledMeal &&
 				(validatePlannedServings(cookingServings) || typeof cookingServings !== 'number')) ||
@@ -6692,7 +6415,7 @@
 		notify(recipe ? `Marked cooked. How did you like ${recipe.title}?` : 'Meal marked cooked.');
 	}
 	function restockPantryItems(selectedIds?: string[]) {
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		commitInlineEdits();
 		const previousPantry = JSON.parse(JSON.stringify(kitchen.pantry)) as AppState['pantry'];
 		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
@@ -6773,16 +6496,16 @@
 	}
 	async function addMeal(event?: SubmitEvent) {
 		event?.preventDefault();
-		if (!requireActiveHouseholdSession()) return;
-		const targetRecipe = plannedRecipe;
-		if (!targetRecipe || !isMealSlot(mealSlot)) return;
-		const minDate = minPlannerMealDate(dateKey(new Date()));
-		if (!hasValidMealForm(plannedServings, minDate)) {
-			await focusInvalidMealField();
-			return;
-		}
-		if (kitchen.meals.length >= 1000) {
-			notify('This proposal exceeds the kitchen storage limit. Please make room first.');
+		if (!guardKitchenMutation()) return;
+		if (!selected || !['Breakfast', 'Lunch', 'Dinner'].includes(mealSlot)) return;
+		if (
+			validateMealDate(mealDate) ||
+			validatePlannedServings(plannedServings) ||
+			typeof plannedServings !== 'number'
+		) {
+			formSubmitted = true;
+			await tick();
+			focusFirstInvalid(dialogFormEl);
 			return;
 		}
 		formSubmitted = false;
@@ -7030,23 +6753,40 @@
 		formSubmitted = false;
 		householdBusy = true;
 		try {
-			await executeHouseholdTransition(
-				() =>
+			syncing = true;
+			clearTimeout(saveTimer);
+			await flushKitchen();
+			const previousHousehold = user ? { id: user.id, householdId: user.householdId } : null;
+			await runHouseholdTransition({
+				mutateHousehold: () =>
 					request('/api/household', {
 						action: 'join',
 						code: joinCode.trim(),
 						...(confirmed ? { confirmReplace: true } : {})
 					}),
-				{
-					allowUnsynced: discardUnsynced,
-					beforeClearContext: () => {
-						if (discardUnsynced && departingUser) {
-							kitchenSync?.discardPending?.(departingUser);
-						}
-						joinDiscardConfirmed = false;
-					}
-				}
-			);
+				onMutated: () => {
+					joinedHousehold = true;
+					detachFormerHousehold(previousHousehold);
+					kitchenSync?.clearContext();
+					clearPendingAIState();
+					clearAIConnectionState();
+					clearHouseholdViewState();
+					kitchen = createUnhydratedState();
+					joinCode = '';
+					inviteCode = '';
+					currentInviteId = '';
+				},
+				adoptBundledTransition: ({ user: nextUser, state, etag }) => {
+					user = nextUser;
+					showStarter = false;
+					kitchenLoaded = true;
+					adoptKitchen(state, etag);
+				},
+				refreshAuth: () => refreshAuth({ hydrate: true }),
+				fetchState: () => request('/api/state'),
+				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
+				applyRoster: applyHouseholdRoster
+			});
 			modal = 'household';
 			notify('Welcome to your shared kitchen.');
 		} catch (e) {
@@ -7076,8 +6816,8 @@
 		}
 	}
 	async function refreshNutrition() {
-		if (!requireActiveHouseholdSession()) return;
-		if (!selected || nutritionBusy) return;
+		if (!selected) return;
+		if (!guardKitchenMutation()) return;
 		const targetId = selected.id;
 		const targetServings = selectedMealServings;
 		const recipeSnapshot = $state.snapshot(selected);
@@ -7240,18 +6980,32 @@
 		currentInviteId = next.currentInviteId;
 		formSubmitted = false;
 		error = '';
-		pendingUnsyncedExit = null;
-		joinDiscardConfirmed = false;
-		cliRecoverCopied = false;
-		clearTimeout(cliRecoverCopyTimer);
-		if (closingModal === 'onboarding') {
-			dismissOnboarding();
-		} else {
-			const exit = resolveContinuationDialogExit({
-				modal: closingModal,
-				intent: 'dismiss',
-				continuation: pendingAIContinuation,
-				aiReady: false
+	}
+	function openImport(text?: string) {
+		if (!guardKitchenMutation()) return;
+		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+		resumeDialog = '';
+		if (text !== undefined) {
+			if (voiceTarget === 'import') clearVoiceSession();
+			importSession = { ...emptyImportSession(), text };
+		}
+		error = '';
+		mobileNav = false;
+		modal = 'import';
+	}
+	function importRecipe(url: string) {
+		if (!guardKitchenMutation()) return;
+		if (voiceTarget === 'import') clearVoiceSession();
+		const { session, previous } = replaceImportSessionWithUrl($state.snapshot(importSession), url);
+		importSession = session;
+		openImport();
+		if (previous) {
+			notify('Recipe link loaded. Undo to restore your previous import.', () => {
+				if (voiceTarget === 'import') clearVoiceSession();
+				importSession = cloneImportSession(previous);
+				resumeDialog = '';
+				error = '';
+				modal = 'import';
 			});
 			if (exit.action === 'return-to-login') {
 				authMode = 'login';
@@ -7616,7 +7370,7 @@
 		}
 	}
 	function saveImportedRecipe(recipe: Recipe) {
-		if (!requireActiveHouseholdSession()) return;
+		if (!guardKitchenMutation()) return;
 		const previousPage = page;
 		const previousQuery = query;
 		const previousFilter = filter;
@@ -7685,17 +7439,8 @@
 			kitchenPersistence?.flush();
 			const currentUser = user ? ($state.snapshot(user) as User) : null;
 			const currentState = $state.snapshot(kitchen) as AppState;
-			if (ready && currentUser && !sessionExpired && (!managedAuth || kitchenLoaded)) {
-				const sanitized = sanitizeKitchenState(currentState);
-				const sanitizedJson = JSON.stringify(sanitized);
-				const isSyncEcho =
-					(pendingSyncEchoJson !== null && sanitizedJson === pendingSyncEchoJson) ||
-					(unmodifiedSyncEchoJson !== null && sanitizedJson === unmodifiedSyncEchoJson);
-				if (!isSyncEcho) {
-					pendingSyncEchoJson = null;
-					unmodifiedSyncEchoJson = null;
-				}
-				kitchenSync?.stage(sanitized, isSyncEcho ? { echo: true } : undefined);
+			if (ready && currentUser && !unhydratedReadOnly && (!managedAuth || kitchenLoaded)) {
+				kitchenSync?.stage(sanitizeKitchenState(currentState));
 			}
 			const exportedBackupPayload = currentUser ? (kitchenSync?.exportBackup?.() ?? null) : null;
 			const result = await exportKitchenArchive({
@@ -7703,8 +7448,12 @@
 				state: currentState,
 				online: online && navigator.onLine,
 				pendingSnapshot: currentUser ? (kitchenSync?.snapshot() ?? null) : null,
-				quarantined: currentUser ? kitchenSync?.quarantined?.() : undefined,
+				quarantined: currentUser ? kitchenSync?.quarantined() : undefined,
+				detachedHouseholds: currentUser ? kitchenSync?.detachedRecovery(currentUser) : undefined,
 				hasPendingSync: currentUser ? pendingSync : false,
+				confirmed: currentUser
+					? syncHasConfirmedBaseline || Boolean(kitchenSync?.hasConfirmedBaseline())
+					: undefined,
 				storage: currentUser ? safeBrowserStorage('localStorage') : null,
 				fetcher: currentUser
 					? async (input, init) => {
@@ -7729,13 +7478,13 @@
 				return;
 			}
 			download(result.json, result.filename, 'application/json');
+			const backupToRecord = exportedBackupPayload;
 			if (
 				currentUser &&
-				!sessionExpired &&
 				user?.id === currentUser.id &&
 				user?.householdId === currentUser.householdId
 			) {
-				kitchenSync?.markBackedUp?.(exportedBackupPayload);
+				kitchenSync?.markBackedUp?.(backupToRecord);
 				if (pendingUnsyncedExit && kitchenSync?.hasMatchingBackup?.()) {
 					pendingUnsyncedExit = null;
 				}
@@ -7788,6 +7537,21 @@
 				const store = safeBrowserStorage('localStorage');
 				if (store) clearAccountStorage(store, user.id);
 			}
+			user = null;
+			hasDetachedRecovery = false;
+			inviteCode = '';
+			currentInviteId = '';
+			joinCode = '';
+			members = [];
+			householdInvites = [];
+			canManageHousehold = false;
+			clearVoiceSession();
+			pantryInput = '';
+			importSession = emptyImportSession();
+			resumeDialog = '';
+			clearPendingAIState();
+			clearAIConnectionState();
+			resetPantryFilters();
 			deletePassword = '';
 			restoreGuestSession();
 			syncing = false;
@@ -7997,16 +7761,35 @@
 		householdBusy = true;
 		error = '';
 		try {
-			await executeHouseholdTransition(() => request('/api/household', { action: 'leave' }), {
-				allowUnsynced: discardUnsynced,
-				beforeClearContext: () => {
-					if (discardUnsynced && departingUser) {
-						kitchenSync?.discardPending?.(departingUser);
-					}
-				},
-				afterMutated: () => {
+			syncing = true;
+			clearTimeout(saveTimer);
+			await flushKitchen();
+			const previousHousehold = user ? { id: user.id, householdId: user.householdId } : null;
+			await runHouseholdTransition({
+				mutateHousehold: () => request('/api/household', { action: 'leave' }),
+				onMutated: () => {
+					leftHousehold = true;
+					detachFormerHousehold(previousHousehold);
+					kitchenSync?.clearContext();
+					clearPendingAIState();
+					clearAIConnectionState();
+					clearHouseholdViewState();
+					kitchen = createUnhydratedState();
+					joinCode = '';
+					inviteCode = '';
+					currentInviteId = '';
 					memberToRemove = null;
-				}
+				},
+				adoptBundledTransition: ({ user: nextUser, state, etag }) => {
+					user = nextUser;
+					showStarter = false;
+					kitchenLoaded = true;
+					adoptKitchen(state, etag);
+				},
+				refreshAuth: () => refreshAuth({ hydrate: true }),
+				fetchState: () => request('/api/state'),
+				adoptState: (data) => adoptKitchen(data.state || createNewUserState()),
+				applyRoster: applyHouseholdRoster
 			});
 			openModal('');
 			notify('You now have your own kitchen.');
@@ -8294,9 +8077,10 @@
 			><button type="button" onclick={() => openSettings()}
 				><Settings size={18} aria-hidden="true" /> Settings & themes</button
 			><ToggleButton
-				pressed={householdLocked ? defaultPreferences.dark : kitchen.preferences.dark}
+				disabled={unhydratedReadOnly}
+				pressed={kitchen.preferences.dark}
 				onclick={() => {
-					if (!requireActiveHouseholdSession()) return;
+					if (!guardKitchenMutation()) return;
 					kitchen.preferences.dark = !kitchen.preferences.dark;
 				}}
 				>{#if householdLocked ? defaultPreferences.dark : kitchen.preferences.dark}<Sun
@@ -8339,12 +8123,13 @@
 				<ToggleButton
 					class="icon-button"
 					label="Dark color mode"
-					pressed={householdLocked ? defaultPreferences.dark : kitchen.preferences.dark}
+					disabled={unhydratedReadOnly}
+					pressed={kitchen.preferences.dark}
 					onclick={() => {
-						if (!requireActiveHouseholdSession()) return;
+						if (!guardKitchenMutation()) return;
 						kitchen.preferences.dark = !kitchen.preferences.dark;
 					}}
-					>{#if householdLocked ? defaultPreferences.dark : kitchen.preferences.dark}<Sun
+					>{#if kitchen.preferences.dark}<Sun size={18} aria-hidden="true" />{:else}<Moon
 							size={18}
 							aria-hidden="true"
 						/>{:else}<Moon size={18} aria-hidden="true" />{/if}</ToggleButton
@@ -8382,6 +8167,8 @@
 						void retrySync(choice, reviewedEtag);
 					}}
 					exportPending={exportPendingChanges}
+					detachedRecovery={hasDetachedRecovery}
+					discardRecovery={discardRecoveryData}
 				/>{/if}
 			{#if householdLocked}
 				<section
@@ -8404,18 +8191,25 @@
 							><LogOut size={16} aria-hidden="true" /> Sign out to guest kitchen</button
 						>
 					</div>
+					<button
+						class="text-button taste-note"
+						aria-label="Recipe preferences"
+						disabled={unhydratedReadOnly}
+						onclick={openOnboarding}
+						><span class="preference-label">Preferences</span><SlidersHorizontal
+							size={18}
+						/></button
+					>
 				</section>
-			{:else}{#if showStarter && hasSampleRecords}<div class="starter-note">
-						<span><Sparkles size={14} /> Sample kitchen</span><button
-							use:focusHandoff={{ fallback: '#kitchen-content' }}
-							onclick={freshKitchen}>Clear sample data</button
-						><button
-							aria-label="Dismiss sample kitchen notice"
-							use:focusHandoff={{ fallback: '#kitchen-content' }}
+				{#if page === 'discover'}<div class="mobile-pantry-actions">
+						<button
+							class="secondary"
+							type="button"
+							disabled={unhydratedReadOnly}
 							onclick={() => {
-								showStarter = false;
-								localStorage.setItem('flavorithm-started', 'yes');
-							}}><X size={13} /></button
+								if (!guardKitchenMutation()) return;
+								modal = 'pantry';
+							}}><Plus size={18} />Ingredients</button
 						>
 					</div>{/if}
 				{#if scanBusy && modal !== 'pantry'}<div class="scan-status" in:revealMotion>
@@ -8423,18 +8217,20 @@
 						<button
 							class="secondary"
 							type="button"
-							use:focusHandoff={{
-								target: `button[aria-label="${ACTION_LABELS.scanIngredients}"], .pantry-summary div button`,
-								fallback: '#kitchen-content'
-							}}
-							onclick={() => cancelScan()}>Cancel</button
+							aria-label="Scan ingredients from a photo"
+							aria-busy={scanBusy}
+							disabled={unhydratedReadOnly || scanBusy || busy || voiceBusy}
+							onclick={() => {
+								if (!guardKitchenMutation()) return;
+								imageInput.click();
+							}}><Camera size={19} /></button
 						>
-					</div>{:else if scanReviewReady && modal !== 'pantry'}<div
-						class="scan-status"
-						in:revealMotion
-					>
-						<span
-							><Sparkles size={17} aria-hidden="true" />Scanned ingredients are ready to review.</span
+						<button
+							class="secondary"
+							type="button"
+							aria-label="Dictate ingredients"
+							disabled={unhydratedReadOnly || busy || voiceBusy}
+							onclick={dictate}><Mic size={19} /></button
 						>
 						<div class="scan-status-actions">
 							<button class="secondary" type="button" onclick={() => openScanReview()}
@@ -8451,28 +8247,37 @@
 							>
 						</div>
 					</div>{/if}
-				{#if page === 'discover' || page === 'saved'}
-					{#if page === 'discover' && showPreferenceSetupPrompt}<div
-							class="preference-setup-prompt"
-							role="region"
-							aria-label="Set up recipe preferences"
-						>
-							<div class="preference-setup-copy">
-								<strong>Personalize your kitchen</strong>
-								<span
-									>Save your cooking time, favorite cuisines, dietary style, or ingredients to
-									avoid.</span
-								>
-							</div>
-							<div class="preference-setup-actions">
-								<button type="button" class="secondary" onclick={openOnboarding}
-									><SlidersHorizontal size={15} aria-hidden="true" /> Set preferences</button
+				{#if page === 'discover'}<section
+						class="inspiration-banner"
+						in:revealMotion|global={{ y: 20, delay: 100, duration: 500 }}
+					>
+						<div class="banner-copy">
+							<h2>What’s in your kitchen?</h2>
+							<p>Add ingredients to inspire your recipes.</p>
+							<div class="banner-actions">
+								<button
+									class="cream-button"
+									type="button"
+									disabled={unhydratedReadOnly}
+									onclick={() => {
+										if (!guardKitchenMutation()) return;
+										modal = 'pantry';
+									}}><Plus size={17} /> Add your ingredients <ArrowRight size={17} /></button
+								><button
+									class="banner-icon"
+									type="button"
+									aria-label="Scan ingredients from a photo"
+									aria-busy={scanBusy}
+									disabled={unhydratedReadOnly || scanBusy || busy || voiceBusy}
+									onclick={() => {
+										if (!guardKitchenMutation()) return;
+										imageInput.click();
+									}}><Camera size={20} /></button
 								><button
 									type="button"
-									class="text-button"
-									aria-label={prefixSafeLabel('Dismiss', 'recipe preferences prompt')}
-									use:focusHandoff={{ fallback: '#kitchen-content' }}
-									onclick={dismissPreferencePrompt}>Dismiss</button
+									aria-label="Dictate ingredients"
+									disabled={unhydratedReadOnly || busy || voiceBusy}
+									onclick={dictate}><Mic size={20} /></button
 								>
 							</div>
 						</div>{/if}
@@ -8485,29 +8290,21 @@
 								><span class="heading-spark" aria-hidden="true">✴</span>
 							</h1>
 						</div>
-						<button class="text-button taste-note" type="button" onclick={openOnboarding}
-							><span class="preference-label">{ACTION_LABELS.editRecipePreferences}</span
-							><SlidersHorizontal size={18} aria-hidden="true" /></button
-						>
-					</section>
-					{#if page === 'discover'}<div class="mobile-pantry-actions">
-							<button class="secondary" type="button" onclick={() => openModal('pantry')}
-								><Plus size={18} aria-hidden="true" />{ACTION_LABELS.addIngredients}</button
+						<div class="recipe-actions">
+							<button class="secondary" disabled={unhydratedReadOnly} onclick={openNewRecipe}
+								><Plus size={17} />New recipe</button
+							>
+							<button class="secondary" disabled={unhydratedReadOnly} onclick={() => openImport()}
+								><Plus size={17} />Import</button
 							>
 							<button
-								class="secondary"
-								type="button"
-								aria-label={scanIngredientsLabel(scanBusy)}
-								aria-busy={scanBusy}
-								use:busyAction={scanBusy || busy || voiceBusy}
-								onclick={openPantryPhotoScan}><Camera size={19} aria-hidden="true" /></button
-							>
-							<button
-								class="secondary"
-								type="button"
-								aria-label={ACTION_LABELS.dictateIngredients}
-								use:busyAction={scanBusy || busy || voiceBusy}
-								onclick={dictate}><Mic size={19} aria-hidden="true" /></button
+								class="primary"
+								disabled={unhydratedReadOnly}
+								onclick={() => {
+									if (!guardKitchenMutation()) return;
+									modal = 'generate';
+									error = '';
+								}}><Sparkles size={17} /> Generate</button
 							>
 						</div>{/if}
 					{#if page === 'discover'}<section
@@ -8568,8 +8365,14 @@
 										onclick={() => openOnlineSearch()}
 										><Search size={17} aria-hidden="true" />Find recipes online</button
 									>{/if}
-								<button class="primary" type="button" onclick={() => openGenerate()}
-									><Sparkles size={17} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
+								<button
+									class="secondary"
+									disabled={unhydratedReadOnly}
+									onclick={() => {
+										if (!guardKitchenMutation()) return;
+										modal = 'generate';
+										error = '';
+									}}><Sparkles size={16} /> Generate with AI</button
 								>
 							</div>
 						</div>
@@ -8693,55 +8496,13 @@
 											size={14}
 											aria-hidden="true"
 										/></button
-									>{/if}
-								{#each selectedTags as activeTag (normalizeRecipeFacetKey(activeTag))}<button
-										type="button"
-										class="active-filter-chip"
-										aria-label={`Tag: ${activeTag}, remove filter`}
-										use:focusHandoff={{
-											row: '.active-filter-chip',
-											target: '.active-filter-chip',
-											fallback:
-												'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
-										}}
-										onclick={() => removeTagFilter(activeTag)}
-										><span>Tag: {activeTag}</span><X size={14} aria-hidden="true" /></button
-									>{/each}
-								<button
-									type="button"
-									class="text-button clear-facet-filters"
-									aria-label={prefixSafeLabel('Reset filters', 'in filter bar')}
-									use:focusHandoff={{
-										within: '.recipe-section',
-										target:
-											'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
-									}}
-									onclick={resetRecipeFilters}>Reset filters</button
-								>
-							</div>{/if}
-						{#if filter === PANTRY_FILTER}
-							<div class="discover-pantry-bar">
-								<span>
-									{#if activePriorityPantry.length}
-										Prioritizing expiring ingredients: <b
-											>{activePriorityPantry.map((item) => item.name).join(', ')}</b
-										>
-									{:else}
-										Showing local recipes matching your stocked pantry ingredients.
-									{/if}
-								</span>
-								<div class="discover-pantry-actions">
-									{#if activePriorityPantry.length}<button
-											class="text-button"
-											use:focusHandoff={{ within: '.discover-pantry-actions', target: 'button' }}
-											onclick={() => {
-												priorityPantryIds = [];
-												announceRecipeFilter(false);
-											}}>All pantry matches</button
-										>{/if}
-									<button class="secondary" onclick={() => openGenerate()}
-										><Sparkles size={16} aria-hidden="true" />
-										{ACTION_LABELS.generateRecipes}</button
+									><button
+										class:saved={recipe.saved}
+										class="save-recipe"
+										disabled={unhydratedReadOnly}
+										onclick={() => saveRecipe(recipe)}
+										aria-label={recipe.saved ? 'Unsave recipe' : 'Save recipe'}
+										><Bookmark size={18} fill={recipe.saved ? 'currentColor' : 'none'} /></button
 									>
 								</div>
 							</div>
@@ -8939,192 +8700,84 @@
 										{#if item.sample}<small class="sample-badge">Sample</small>{/if}
 									</div>
 								</div>
-								<div
-									class="pantry-edit-fields"
-									role="group"
-									aria-labelledby={`pantry-item-${itemDomId}`}
-								>
-									<div class="pantry-field">
-										<label class="pantry-field-label" for={`pantry-amount-${itemDomId}`}
-											><span>Amount</span><span class="visually-hidden">{` of ${item.name}`}</span
-											></label
-										><input
-											{...fieldAria(`pantry-amount-${itemDomId}`, {
-												error: pantryEditErrors?.quantity
-											})}
-											type="number"
-											min="0"
-											max="1000000"
-											step="any"
-											bind:value={pantryDraft.quantity}
-											use:focusHandoff={{
-												row: '.pantry-row',
-												target: '.pantry-edit-button',
-												fallback: pantryEditFallback
-											}}
-											onkeydown={handlePantryInputKeydown}
-										/>{#if pantryEditErrors?.quantity}<small
-												class="field-error"
-												id={`pantry-amount-${itemDomId}-error`}>{pantryEditErrors.quantity}</small
-											>{/if}
-									</div>
-									<div class="pantry-field">
-										<label class="pantry-field-label" for={`pantry-unit-${itemDomId}`}
-											><span>Unit</span><span class="visually-hidden">{` for ${item.name}`}</span
-											></label
-										><input
-											{...fieldAria(`pantry-unit-${itemDomId}`, { error: pantryEditErrors?.unit })}
-											type="text"
-											maxlength="40"
-											bind:value={pantryDraft.unit}
-											use:focusHandoff={{
-												row: '.pantry-row',
-												target: '.pantry-edit-button',
-												fallback: pantryEditFallback
-											}}
-											onkeydown={handlePantryInputKeydown}
-										/>{#if pantryEditErrors?.unit}<small
-												class="field-error"
-												id={`pantry-unit-${itemDomId}-error`}>{pantryEditErrors.unit}</small
-											>{/if}
-									</div>
-									<div class="pantry-field">
-										<label class="pantry-field-label" for={`pantry-category-${itemDomId}`}
-											><span>Category</span><span class="visually-hidden"
-												>{` for ${item.name}`}</span
-											></label
-										><input
-											{...fieldAria(`pantry-category-${itemDomId}`, {
-												error: pantryEditErrors?.category
-											})}
-											type="text"
-											maxlength="100"
-											list="pantry-category-suggestions"
-											bind:value={pantryDraft.category}
-											use:focusHandoff={{
-												row: '.pantry-row',
-												target: '.pantry-edit-button',
-												fallback: pantryEditFallback
-											}}
-											onkeydown={handlePantryInputKeydown}
-										/>{#if pantryEditErrors?.category}<small
-												class="field-error"
-												id={`pantry-category-${itemDomId}-error`}>{pantryEditErrors.category}</small
-											>{/if}
-									</div>
-									<div class="pantry-field">
-										<label class="pantry-field-label" for={`pantry-expiry-${itemDomId}`}
-											><span>Best before</span><span class="visually-hidden"
-												>{` for ${item.name}`}</span
-											></label
-										><input
-											{...fieldAria(`pantry-expiry-${itemDomId}`, {
-												error: pantryEditErrors?.expires
-											})}
-											type="date"
-											bind:value={pantryDraft.expires}
-											use:focusHandoff={{
-												row: '.pantry-row',
-												target: '.pantry-edit-button',
-												fallback: pantryEditFallback
-											}}
-											onkeydown={handlePantryInputKeydown}
-										/>{#if pantryEditErrors?.expires}<small
-												class="field-error"
-												id={`pantry-expiry-${itemDomId}-error`}>{pantryEditErrors.expires}</small
-											>{/if}
-									</div>
-								</div>
-								<div class="pantry-edit-actions">
-									<button
-										type="submit"
-										class="primary pantry-done-button"
-										use:focusHandoff={{
-											row: '.pantry-row',
-											target: '.pantry-edit-button',
-											fallback: pantryEditFallback
-										}}>Done</button
-									><button
-										type="button"
-										class="secondary pantry-cancel-button"
-										use:focusHandoff={{
-											row: '.pantry-row',
-											target: '.pantry-edit-button',
-											fallback: pantryEditFallback
-										}}
-										onclick={() => cancelPantryEdit()}>Cancel</button
-									><button
-										type="button"
-										class="icon-button pantry-remove-button"
-										aria-label={rowLabels?.remove ?? prefixSafeLabel('Remove', item.name)}
-										use:focusHandoff={{
-											row: '.pantry-row',
-											target: '.pantry-remove-button',
-											fallback: pantryRemoveFallback
-										}}
-										onclick={() => removePantryItem(item)}
-										><X size={16} aria-hidden="true" /></button
-									>
-								</div>
-							</form>{:else}<span class="pantry-ingredient">
-								<span class="ingredient-symbol" aria-hidden="true"
-									>{ingredientEmoji(item.name)}</span
-								><span class="ingredient-meta"
-									><span class="ingredient-title-line"
-										><b id={`pantry-item-${itemDomId}`} class="pantry-name">{item.name}</b
-										>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
-									><span class="ingredient-tags"
-										><span class="category-badge">{item.category.trim() || 'Pantry'}</span
-										>{#if depleted}<button
-												type="button"
-												class="text-button restock-item"
-												aria-label={rowLabels?.restock ?? prefixSafeLabel('Restock', item.name)}
-												use:focusHandoff={{
-													row: '.pantry-row',
-													target: '.restock-item, .pantry-edit-button',
-													fallback: pantryRestockFallback
-												}}
-												onclick={() => restockPantryItems([item.id])}
-												><ShoppingBasket size={14} />Restock</button
-											>{:else if expiry === 'soon' && item.quantity > 0}<button
-												type="button"
-												class="text-button use-first"
-												aria-label={rowLabels?.useFirst ?? prefixSafeLabel('Use first', item.name)}
-												use:focusHandoff={{
-													target: '.discover-pantry-bar button, .filter-tabs button.active',
-													fallback: '#kitchen-content'
-												}}
-												onclick={() => useFirstIngredients([item])}
-												><Sparkles size={14} aria-hidden="true" />Use first</button
-											>{/if}</span
-									></span
-								>
-							</span><span class="pantry-amount"
-								>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}</span
-							><span class="pantry-expiry"
-								><small
-									class="expiry-badge"
-									class:depleted
-									class:expired={!depleted && expiry === 'expired'}
-									class:soon={!depleted && expiry === 'soon'}
-									>{depleted ? 'Depleted' : expiryBadgeLabel(expiry)}</small
-								>{#if item.expires}<small class="pantry-date">{item.expires}</small>{/if}</span
+							</article>{/each}
+					</div>
+					{#if !recipes.length}{#if page === 'saved' && !kitchen.recipes.some((r) => r.saved && !r.hidden)}<div
+								class="empty-state"
 							>
-							<div
-								class="pantry-row-actions"
-								role="group"
-								aria-labelledby={`pantry-item-${itemDomId}`}
-							>
+								<Heart size={36} />
+								<h2>No saved recipes yet</h2>
+								<p>Tap the bookmark on any recipe to keep it close, or add your own.</p>
 								<button
 									type="button"
-									class="text-button pantry-edit-button"
-									data-pantry-edit={item.id}
-									aria-label={rowLabels?.edit ?? prefixSafeLabel('Edit', item.name)}
-									use:focusHandoff={{
-										within: '.pantry-row',
-										target: '.pantry-name-input, input[type="number"]'
-									}}
-									onclick={() => startPantryEdit(item)}>Edit</button
+									class="secondary"
+									disabled={unhydratedReadOnly}
+									onclick={openNewRecipe}><Plus size={17} />New recipe</button
+								>
+							</div>{:else if activeRecipeFilters}<div class="empty-state filtered-recipe-empty">
+								<Heart size={36} />
+								<h2>
+									{page === 'saved' ? 'No matching saved recipes' : 'No matching recipes'}
+								</h2>
+								<p>
+									{page === 'saved'
+										? 'Your current search or filters hid your saved recipes.'
+										: filter === PANTRY_FILTER
+											? 'No local recipes match those pantry ingredients yet. Reset filters or generate with AI.'
+											: 'No recipes match your current search or filters.'}
+								</p>
+								<button type="button" class="secondary" onclick={resetRecipeFilters}
+									>Reset filters</button
+								>
+							</div>{:else}<div class="empty-state">
+								<Heart size={36} />
+								<h2>{unhydratedReadOnly ? 'Kitchen sync required' : 'No recipes found'}</h2>
+								<p>
+									{unhydratedReadOnly
+										? 'Your kitchen has not finished loading yet. Retry sync above before making changes.'
+										: 'Add a new recipe, import a link, or generate ideas to get started.'}
+								</p>
+								<button
+									type="button"
+									class="secondary"
+									disabled={unhydratedReadOnly}
+									onclick={openNewRecipe}><Plus size={17} />New recipe</button
+								>
+							</div>{/if}{/if}{#if capabilities.recipeSearch}<button
+							class="browse-link"
+							disabled={unhydratedReadOnly}
+							onclick={() => {
+								if (!guardKitchenMutation()) return;
+								modal = 'search';
+								error = '';
+							}}>Find recipes online <ArrowUpRight size={16} /></button
+						>{/if}
+				</section>
+			{:else if page === 'pantry'}
+				<section class="page-heading" in:revealMotion|global={{ y: 12, duration: 300 }}>
+					<div>
+						<h1>Your pantry<span class="heading-spark" aria-hidden="true">✳</span></h1>
+						<p>Track ingredients and quantities you have on hand.</p>
+					</div>
+					<button
+						class="primary"
+						disabled={unhydratedReadOnly}
+						onclick={() => {
+							if (!guardKitchenMutation()) return;
+							modal = 'pantry';
+						}}><Plus size={18} /> Add ingredients</button
+					>
+				</section>
+				<div class="pantry-summary">
+					<span class="pantry-summary-meta"
+						><span><b>{kitchen.pantry.length}</b> ingredients</span
+						>{#if kitchen.pantry.some((item) => Number.isFinite(item.quantity) && item.quantity <= 0)}<span
+								class="depleted-actions"
+								><button
+									class="text-button restock-depleted"
+									disabled={unhydratedReadOnly}
+									onclick={() => restockPantryItems()}
+									><ShoppingBasket size={16} />Restock depleted items</button
 								><button
 									type="button"
 									class="icon-button pantry-remove-button"
@@ -9173,10 +8826,36 @@
 									></span
 								>{/if}{#if hasSampleRecords}<button
 									class="text-button"
-									aria-label={prefixSafeLabel('Clear sample data', 'across the kitchen')}
-									use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
-									onclick={freshKitchen}>Clear sample data</button
-								>{/if}</span
+									disabled={unhydratedReadOnly}
+									onclick={() => {
+										if (!guardKitchenMutation()) return;
+										commitInlineEdits();
+										kitchen.pantry = kitchen.pantry.filter(
+											(item) => !(Number.isFinite(item.quantity) && item.quantity <= 0)
+										);
+									}}>Clear depleted items</button
+								></span
+							>{/if}{#if hasSampleRecords}<button
+								class="text-button"
+								disabled={unhydratedReadOnly}
+								onclick={freshKitchen}>Clear sample data</button
+							>{/if}</span
+					>
+					<div>
+						<button
+							class="secondary"
+							type="button"
+							aria-busy={scanBusy}
+							disabled={unhydratedReadOnly || scanBusy || busy || voiceBusy}
+							onclick={() => {
+								if (!guardKitchenMutation()) return;
+								imageInput.click();
+							}}><Camera size={17} /> {scanBusy ? 'Scanning photo…' : 'Scan a photo'}</button
+						><button
+							class="secondary"
+							type="button"
+							disabled={unhydratedReadOnly || busy || voiceBusy}
+							onclick={dictate}><Mic size={17} /> Tell us what you have</button
 						>
 						<div>
 							<button
@@ -9287,10 +8966,113 @@
 													pantryCategory.toLowerCase() === category.key ? 'all' : category.label;
 												announcePantryFilter();
 											}}
-											><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
-												class="filter-count"
-												>{category.count}<span class="visually-hidden"
-													>{` ${category.count === 1 ? 'item' : 'items'}`}</span
+										>
+											<div class="pantry-edit-header">
+												<span class="pantry-ingredient">
+													<span class="ingredient-symbol" aria-hidden="true"
+														>{ingredientEmoji(item.name)}</span
+													><span class="ingredient-title-line"
+														><b id={`pantry-item-${itemDomId}`} class="pantry-name">{item.name}</b
+														>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
+													>
+												</span>
+												<div class="pantry-edit-actions">
+													<button type="submit" class="primary pantry-done-button">Done</button
+													><button
+														type="button"
+														class="secondary pantry-cancel-button"
+														onclick={() => cancelPantryEdit()}>Cancel</button
+													><button
+														type="button"
+														class="icon-button pantry-remove-button"
+														aria-label={`Remove ${item.name}`}
+														onclick={() => removePantryItem(item)}
+														><X size={16} aria-hidden="true" /></button
+													>
+												</div>
+											</div>
+											<div
+												class="pantry-edit-fields"
+												role="group"
+												aria-labelledby={`pantry-item-${itemDomId}`}
+											>
+												<div class="pantry-field">
+													<label class="pantry-field-label" for={`pantry-amount-${itemDomId}`}
+														><span>Amount</span><span class="visually-hidden"
+															>{` of ${item.name}`}</span
+														></label
+													><input
+														id={`pantry-amount-${itemDomId}`}
+														type="number"
+														min="0"
+														max="1000000"
+														step="any"
+														bind:value={pantryDraft.quantity}
+														onkeydown={handlePantryInputKeydown}
+													/>
+												</div>
+												<div class="pantry-field">
+													<label class="pantry-field-label" for={`pantry-unit-${itemDomId}`}
+														><span>Unit</span><span class="visually-hidden"
+															>{` for ${item.name}`}</span
+														></label
+													><input
+														id={`pantry-unit-${itemDomId}`}
+														type="text"
+														maxlength="40"
+														bind:value={pantryDraft.unit}
+														onkeydown={handlePantryInputKeydown}
+													/>
+												</div>
+												<div class="pantry-field">
+													<label class="pantry-field-label" for={`pantry-category-${itemDomId}`}
+														><span>Category</span><span class="visually-hidden"
+															>{` for ${item.name}`}</span
+														></label
+													><input
+														id={`pantry-category-${itemDomId}`}
+														type="text"
+														maxlength="100"
+														list="pantry-category-suggestions"
+														bind:value={pantryDraft.category}
+														onkeydown={handlePantryInputKeydown}
+													/>
+												</div>
+												<div class="pantry-field">
+													<label class="pantry-field-label" for={`pantry-expiry-${itemDomId}`}
+														><span>Best before</span><span class="visually-hidden"
+															>{` for ${item.name}`}</span
+														></label
+													><input
+														id={`pantry-expiry-${itemDomId}`}
+														type="date"
+														bind:value={pantryDraft.expires}
+														onkeydown={handlePantryInputKeydown}
+													/>
+												</div>
+											</div>
+										</form>{:else}<span class="pantry-ingredient">
+											<span class="ingredient-symbol" aria-hidden="true"
+												>{ingredientEmoji(item.name)}</span
+											><span class="ingredient-meta"
+												><span class="ingredient-title-line"
+													><b id={`pantry-item-${itemDomId}`} class="pantry-name">{item.name}</b
+													>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
+												><span class="ingredient-tags"
+													><span class="category-badge">{item.category.trim() || 'Pantry'}</span
+													>{#if depleted}<button
+															type="button"
+															class="text-button restock-item"
+															disabled={unhydratedReadOnly}
+															aria-label={`Restock ${item.name}`}
+															onclick={() => restockPantryItems([item.id])}
+															><ShoppingBasket size={14} />Restock</button
+														>{:else if expiry === 'soon' && item.quantity > 0}<button
+															type="button"
+															class="text-button use-first"
+															onclick={() => useFirstIngredients([item])}
+															><Sparkles size={14} aria-hidden="true" />Use first</button
+														>{/if}</span
 												></span
 											></ToggleButton
 										>{/each}
@@ -9358,31 +9140,23 @@
 											in:revealMotion|global={{ y: 8, duration: 200 }}
 											out:fadeMotion={{ duration: 120 }}
 										>
-											{@render pantryRowContent(item)}
-										</div>{/each}
-								</div>{/if}{/if}
-					</div>
-					{#if !kitchen.pantry.length}<div class="empty-state">
-							<Carrot size={40} />
-							<h2>No ingredients yet</h2>
-							<p>Add a few things from your fridge to get started.</p>
-						</div>{:else if !visiblePantry.length}<div class="empty-state filtered-pantry-empty">
-							<Carrot size={34} />
-							<h2>No matching ingredients</h2>
-							<p>Try another search, stock, category, or expiry filter.</p>
-							<button
-								type="button"
-								class="secondary"
-								use:focusHandoff={{
-									target:
-										'.pantry-search input, .stock-filters button.active, .expiry-filters button.active',
-									fallback: '#kitchen-content'
-								}}
-								onclick={() => {
-									resetPantryFilters();
-									announcePantryFilter();
-								}}>Reset filters</button
-							>
+											<button
+												type="button"
+												class="text-button pantry-edit-button"
+												data-pantry-edit={item.id}
+												disabled={unhydratedReadOnly}
+												aria-label={`Edit ${item.name}`}
+												onclick={() => startPantryEdit(item)}>Edit</button
+											><button
+												type="button"
+												class="icon-button pantry-remove-button"
+												disabled={unhydratedReadOnly}
+												aria-label={`Remove ${item.name}`}
+												onclick={() => removePantryItem(item)}
+												><X size={16} aria-hidden="true" /></button
+											>
+										</div>{/if}
+								</div>{/each}
 						</div>{/if}
 					<div class="pantry-footer">
 						<button
@@ -9394,15 +9168,14 @@
 							onclick={cookFromPantry}><Sparkles size={17} /> Cook from my pantry</button
 						>
 					</div>
-				{:else if page === 'planner'}
-					{@const todayKey = dateKey(new Date())}
-					<section class="page-heading" in:revealMotion|global={{ y: 12, duration: 300 }}>
-						<div>
-							<h1>Meal planner<span class="heading-spark" aria-hidden="true">✷</span></h1>
-							<p>Schedule meals and build your weekly shopping list.</p>
-						</div>
-						<button class="primary" onclick={() => openRecipePicker()}
-							><Plus size={17} /> Plan a meal</button
+					<button class="primary" disabled={unhydratedReadOnly} onclick={() => openRecipePicker()}
+						><Plus size={17} /> Plan a meal</button
+					>
+				</section>
+				<div class="calendar-toolbar">
+					<div>
+						<button class="icon-button" onclick={() => weekOffset--} aria-label="Previous week"
+							><ChevronLeft size={20} /></button
 						>
 					</section>
 					<div class="calendar-toolbar">
@@ -9444,178 +9217,88 @@
 							>
 						</span>
 					</div>
-					{#if shoppingRangeOpen}
-						{@const rangeInvalid = Boolean(
-							shoppingRangeError || (shoppingRangeCheck && !shoppingRangeCheck.ok)
-						)}
-						<form
-							id="planner-shopping-range"
-							class="shopping-range-panel"
-							aria-label="Custom shopping date range"
-							novalidate
-							onsubmit={(e) => submitShoppingRange(e)}
-							in:revealMotion={{ y: -6, duration: 180 }}
-						>
-							<div class="shopping-range-presets" role="group" aria-label="Quick date ranges">
-								<button
-									type="button"
-									class:active={isShoppingPresetActive('upcoming', todayKey)}
-									aria-pressed={isShoppingPresetActive('upcoming', todayKey)}
-									onclick={() => applyShoppingRangePreset('upcoming')}>Upcoming this week</button
-								>
-								<button
-									type="button"
-									class:active={isShoppingPresetActive('next7', todayKey)}
-									aria-pressed={isShoppingPresetActive('next7', todayKey)}
-									onclick={() => applyShoppingRangePreset('next7')}>Next 7 days</button
-								>
-								<button
-									type="button"
-									class:active={isShoppingPresetActive('visibleWeek', todayKey)}
-									aria-pressed={isShoppingPresetActive('visibleWeek', todayKey)}
-									onclick={() => applyShoppingRangePreset('visibleWeek')}>Visible week</button
-								>
-							</div>
-							<div class="shopping-range-fields">
-								<label class="field" for="shopping-range-start">
-									<span>Start date</span>
-									<input
-										id="shopping-range-start"
-										type="date"
-										bind:value={shoppingRangeStart}
-										aria-invalid={rangeInvalid ? 'true' : undefined}
-										aria-describedby="shopping-range-feedback"
-										oninput={() => {
-											shoppingRangePreset = '';
-											shoppingRangeError = '';
-										}}
-									/>
-								</label>
-								<label class="field" for="shopping-range-end">
-									<span>End date</span>
-									<input
-										id="shopping-range-end"
-										type="date"
-										min={shoppingRangeStart || undefined}
-										bind:value={shoppingRangeEnd}
-										aria-invalid={rangeInvalid ? 'true' : undefined}
-										aria-describedby="shopping-range-feedback"
-										oninput={() => {
-											shoppingRangePreset = '';
-											shoppingRangeError = '';
-										}}
-									/>
-								</label>
-								<div class="shopping-range-actions">
-									<button type="submit" class="primary"
-										><ShoppingBasket size={16} /> Build shopping list</button
-									>
-									<button
-										type="button"
-										class="text-button"
-										onclick={() => closeShoppingRangePicker(true)}>Close</button
-									>
+					<button
+						class="secondary"
+						disabled={unhydratedReadOnly}
+						onclick={() => {
+							if (!guardKitchenMutation()) return;
+							const meals = kitchen.meals.filter(
+								(m) => !m.completedAt && week.some((d) => dateKey(d) === m.date)
+							);
+							if (!meals.length) {
+								notify('Plan a meal first to build your weekly shopping list.');
+								return;
+							}
+							shoppingFor(
+								kitchen.recipes.filter((r) => meals.some((m) => m.recipeId === r.id)),
+								meals,
+								`week:${dateKey(week[0])}`
+							);
+						}}><ShoppingBasket size={17} /> Shop this week</button
+					>
+				</div>
+				{#key weekOffset}<div
+						bind:this={calendarGrid}
+						class="calendar-grid"
+						in:revealMotion|global={{ y: 8, duration: 220 }}
+					>
+						{#each week as day}{@const dayKey = dateKey(day)}
+							<div data-date={dayKey} class:today={dayKey === todayKey} class="calendar-day">
+								<div class="day-heading">
+									<span>{weekdayFormatter.format(day)}</span><b>{day.getDate()}</b>
 								</div>
-							</div>
-							<p
-								id="shopping-range-feedback"
-								class={rangeInvalid ? 'error' : 'shopping-range-summary'}
-								role={shoppingRangeError ? 'alert' : undefined}
-							>
-								{#if shoppingRangeError}
-									{shoppingRangeError}
-								{:else if shoppingRangeCheck && !shoppingRangeCheck.ok}
-									{shoppingRangeCheck.error}
-								{:else if shoppingRangeCheck?.ok}
-									{shoppingRangeCheck.spanDays} day{shoppingRangeCheck.spanDays === 1 ? '' : 's'} selected
-									(up to {MAX_SHOPPING_RANGE_DAYS} days) · {shoppingRangeMealCount} planned meal{shoppingRangeMealCount ===
-									1
-										? ''
-										: 's'}
-								{:else}
-									Select up to {MAX_SHOPPING_RANGE_DAYS} days to combine into one pantry-adjusted shopping
-									list.
-								{/if}
-							</p>
-						</form>
-					{/if}
-					{#key weekOffset}<div
-							bind:this={calendarGrid}
-							class="calendar-grid"
-							onscroll={recordCalendarScroll}
-							in:revealMotion|global={{ y: 8, duration: 220 }}
-						>
-							{#each week as day}{@const dayKey = dateKey(day)}
-								<div data-date={dayKey} class:today={dayKey === todayKey} class="calendar-day">
-									<div class="day-heading">
-										<span>{weekdayFormatter.format(day)}</span><b>{day.getDate()}</b>
-									</div>
-									{#each MEAL_SLOTS as slot}<div class="meal-slot">
-											<span class="meal-label">{slot}</span
-											>{#each mealsByDateSlot.get(mealSlotKey(dayKey, slot)) ?? [] as meal}{@const recipe =
-													recipesById.get(meal.recipeId)}{#if recipe}<div class="calendar-meal">
+								{#each MEAL_SLOTS as slot}<div class="meal-slot">
+										<span class="meal-label">{slot}</span
+										>{#each mealsByDateSlot.get(mealSlotKey(dayKey, slot)) ?? [] as meal}{@const recipe =
+												recipesById.get(meal.recipeId)}{#if recipe}<div class="calendar-meal">
+													<button
+														class="meal-open"
+														onclick={() => {
+															selectedMealServings = meal.servings;
+															selectedDetailTab = 'recipe';
+															selected = recipe;
+														}}
+														>{#if !mobileCalendar}<img
+																src={recipe.image || recipePlaceholder(recipe)}
+																onerror={(event) => recipeImageError(event, recipe)}
+																alt=""
+																width="180"
+																height="65"
+																loading="lazy"
+																decoding="async"
+															/>{/if}<b>{recipe.title}</b><small
+															>{recipe.time} min · {meal.servings} servings</small
+														></button
+													>
+													<div class="calendar-meal-actions">
+														{#if meal.completedAt}{@const cookedDate = formatCompletedDate(
+																meal.completedAt,
+																cookedBadgeFormatter,
+																''
+															)}<small class="cooked-badge"
+																>{cookedDate ? `Cooked ${cookedDate}` : 'Cooked'}</small
+															>{:else}<button
+																class="text-button"
+																disabled={unhydratedReadOnly}
+																onclick={() => editPlannedMeal(meal)}>Edit</button
+															><button
+																class="text-button"
+																disabled={unhydratedReadOnly}
+																onclick={() => openCookDialog(meal)}>Cooked</button
+															>{/if}
 														<button
-															class="meal-open"
-															use:recipeCover={recipe}
-															onclick={() => openRecipeDetail(recipe.id, meal.servings)}
-															>{#if !mobileCalendar}<img
-																	src={recipe.image || recipePlaceholder(recipe)}
-																	alt=""
-																	width="180"
-																	height="65"
-																	loading="lazy"
-																	decoding="async"
-																/>{/if}<b>{recipe.title}</b><small
-																>{recipe.time} min · {meal.servings} servings</small
-															></button
+															class="remove-meal"
+															disabled={unhydratedReadOnly}
+															aria-label="Remove planned meal"
+															onclick={() => removePlannedMeal(meal)}><X size={13} /></button
 														>
-														<div class="calendar-meal-actions">
-															{#if meal.completedAt}{@const cookedDate = formatCompletedDate(
-																	meal.completedAt,
-																	cookedBadgeFormatter,
-																	''
-																)}<small class="cooked-badge"
-																	>{cookedDate ? `Cooked ${cookedDate}` : 'Cooked'}</small
-																>{:else}<button
-																	class="text-button"
-																	onclick={() => editPlannedMeal(meal)}>Edit</button
-																><button class="text-button" onclick={() => openCookDialog(meal)}
-																	>Cooked</button
-																>{/if}
-															<button
-																class="remove-meal"
-																aria-label={meal.completedAt
-																	? 'Remove cooked meal'
-																	: 'Remove planned meal'}
-																use:focusHandoff={{
-																	row: '.calendar-meal',
-																	target: '.remove-meal',
-																	within: '.meal-slot',
-																	fallback: '.add-meal'
-																}}
-																onclick={() => removePlannedMeal(meal)}><X size={13} /></button
-															>
-														</div>
-													</div>{/if}{/each}<button
-												class="add-meal"
-												onclick={() => openRecipePicker({ date: dayKey, slot })}
-												aria-label={`Plan ${slot} for ${day.toDateString()}`}
-												><Plus size={17} /></button
-											>
-										</div>{/each}
-								</div>{/each}
-						</div>{/key}
-					<section class="cooked-history">
-						<div class="section-line">
-							<h2>Cooked history</h2>
-							<span class="muted">{completedMeals.length} meals</span>
-						</div>
-						{#if renderableCompletedMeals.length}<div class="cooked-history-list">
-								{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = recipesById.get(
-										meal.recipeId
-									)}{@const historyLabels = cookedHistoryLabels.get(meal.id)}{#if recipe}<article
-											class="cooked-history-row"
-											use:recipeCover={recipe}
+													</div>
+												</div>{/if}{/each}<button
+											class="add-meal"
+											disabled={unhydratedReadOnly}
+											onclick={() => openRecipePicker({ date: dayKey, slot })}
+											aria-label={`Plan ${slot} for ${day.toDateString()}`}
+											><Plus size={17} /></button
 										>
 											<img
 												src={recipe.image || recipePlaceholder(recipe)}
@@ -9659,19 +9342,13 @@
 														>Clear leftovers <Check size={15} /></button
 													>{/if}<button
 													class="text-button"
-													aria-label={historyLabels?.useLeftover}
-													use:focusHandoff={{
-														within: '.cooked-history-actions',
-														target: 'button'
-													}}
+													disabled={unhydratedReadOnly}
+													aria-label={`Use 1 leftover of ${recipe.title}`}
 													onclick={() => consumeLeftoverServing(meal)}>Use 1 leftover</button
 												><button
 													class="text-button"
-													aria-label={historyLabels?.clearLeftovers}
-													use:focusHandoff={{
-														within: '.cooked-history-actions',
-														target: 'button'
-													}}
+													disabled={unhydratedReadOnly}
+													aria-label={`Clear leftovers for ${recipe.title}`}
 													onclick={() => clearMealLeftovers(meal)}
 													>Clear leftovers <Check size={15} /></button
 												>{/if}<button
@@ -9796,63 +9473,24 @@
 						<button class="secondary" disabled={!visibleShopping.length} onclick={exportList}
 							><Share2 size={17} /> Share list</button
 						>
-					</section>
-					<div class="shopping-layout">
-						<div>
-							{#if kitchen.shopping.length}
-								<div class="section-line">
-									<h2>Items to buy</h2>
-									<span class="muted">{checkedCount} of {kitchen.shopping.length} purchased</span>
-								</div>
-								<div
-									class="shopping-progress"
-									role="progressbar"
-									aria-label="Shopping progress"
-									aria-valuemin={0}
-									aria-valuemax={kitchen.shopping.length}
-									aria-valuenow={checkedCount}
-								>
-									<span
-										style={`width:${kitchen.shopping.length ? (checkedCount / kitchen.shopping.length) * 100 : 0}%`}
-									></span>
-								</div>
-								<div class="shopping-filters" role="group" aria-label="Filter shopping list">
-									{#each [{ id: 'all' as const, label: 'Show all', count: kitchen.shopping.length }, { id: 'unpurchased' as const, label: 'Hide purchased', count: remainingShoppingCount }] as option}<button
-											type="button"
-											class:active={shoppingFilter === option.id}
-											aria-pressed={shoppingFilter === option.id}
-											onclick={() => {
-												if (option.id === 'unpurchased' && editingShoppingId) {
-													const active = kitchen.shopping.find(
-														(entry) => entry.id === editingShoppingId
-													);
-													if (active?.checked) {
-														applyShoppingEdit(active);
-														clearEditingShoppingState();
-													}
-												}
-												shoppingFilter = option.id;
-												announceShoppingFilter();
-											}}>{option.label}<span class="filter-count">{option.count}</span></button
-										>{/each}
-								</div>
-							{/if}
-							{#if voiceTarget === 'shopping' && !modal && (voiceBusy || voiceRetained)}{@render voiceSession()}{/if}
-							<form
-								class="inline-add"
-								onsubmit={(e) => {
-									e.preventDefault();
-									addShoppingQuickItem();
+							<Plus size={18} /><input
+								aria-label="Add shopping item"
+								placeholder="Anything else for the basket?"
+								maxlength="2000"
+								disabled={unhydratedReadOnly}
+								bind:value={shoppingText}
+								oninput={() => {
+									if (!shoppingText.trim()) shoppingVoiceInput = false;
 								}}
 							/><button
 								bind:this={shoppingMicButton}
 								type="button"
 								class="icon-button"
 								aria-label="Dictate shopping items"
-								aria-disabled={scanBusy || voiceBusy || undefined}
-								use:busyAction={scanBusy || voiceBusy}
+								disabled={unhydratedReadOnly}
+								aria-disabled={voiceBusy || unhydratedReadOnly || undefined}
 								onclick={dictateShopping}><Mic size={18} /></button
-							><button type="submit" class="text-button">Add</button>
+							><button type="submit" class="text-button" disabled={unhydratedReadOnly}>Add</button>
 						</form>
 						{#each visibleShoppingRows as row (row.item.id)}{@const item = row.item}
 							<div
@@ -9873,19 +9511,25 @@
 								/><button
 									bind:this={shoppingMicButton}
 									type="button"
-									class="icon-button"
-									aria-label="Dictate shopping items"
-									aria-disabled={scanBusy || voiceBusy || undefined}
-									use:busyAction={scanBusy || voiceBusy}
-									onclick={dictateShopping}><Mic size={18} /></button
-								><button type="submit" class="text-button">Add</button>
-							</form>
-							{#each visibleShopping as item (item.id)}<div
+									role="checkbox"
+									disabled={unhydratedReadOnly}
+									aria-checked={item.checked}
+									class="check-box"
 									class:checked={item.checked}
-									class="shopping-row"
-									animate:flip={{ duration: motionDuration(200) }}
-									in:revealMotion|global={{ y: 8, duration: 200 }}
-									out:fadeMotion={{ duration: 120 }}
+									aria-label={`Mark ${item.name} ${item.checked ? 'needed' : 'purchased'}`}
+									onclick={() => {
+										if (!guardKitchenMutation()) return;
+										item.checked = !item.checked;
+										if (
+											shoppingFilter === 'unpurchased' &&
+											item.checked &&
+											editingShoppingId === item.id
+										) {
+											applyShoppingEdit(item);
+											clearEditingShoppingState();
+										}
+									}}
+									>{#if item.checked}<Check size={16} />{/if}</button
 								>
 									<button
 										type="button"
@@ -10000,28 +9644,19 @@
 											type="button"
 											tabindex="-1"
 											class="shopping-name"
-											onclick={() => setShoppingItemChecked(item)}>{item.name}</button
-										><small class="shopping-source"
-											>{#if row.attribution.kind === 'recipe' && row.dishes.length > 0}Recipe · <button
-													type="button"
-													class="shopping-dish-link"
-													aria-label={row.dishes[0].ariaLabel}
-													onclick={() => openShoppingAttributionRecipe(row.dishes[0])}
-													>{row.dishes[0].title}</button
-												>{:else if row.attribution.kind === 'meal-plan' && row.dishes.length > 0}{row
-													.attribution.dateLabel} · From {#each row.dishes as dish, idx (dish.id)}{#if idx > 0}{', '}{/if}<button
-														type="button"
-														class="shopping-dish-link"
-														aria-label={dish.ariaLabel}
-														onclick={() => openShoppingAttributionRecipe(dish)}>{dish.title}</button
-													>{/each}{:else}{row.attribution.label}{/if}</small
-										>
+											disabled={unhydratedReadOnly}
+											onclick={() => {
+												if (!guardKitchenMutation()) return;
+												item.checked = !item.checked;
+											}}>{item.name}</button
+										><small class="shopping-source">{shoppingSourceLabel(item.sourceKey)}</small>
 									</div>
 									<span class="shopping-quantity"
 										>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}<button
 											type="button"
 											class="text-button"
 											data-shopping-edit={item.id}
+											disabled={unhydratedReadOnly}
 											aria-label={`Edit ${item.name}`}
 											use:focusHandoff={{
 												within: '.shopping-row',
@@ -10318,18 +9953,9 @@
 									bind:this={shoppingMicButton}
 									type="button"
 									class="icon-button"
-									aria-label="Dictate shopping items"
-									aria-disabled={scanBusy || voiceBusy || undefined}
-									use:busyAction={scanBusy || voiceBusy}
-									onclick={dictateShopping}><Mic size={18} /></button
-								><button type="submit" class="text-button">Add</button>
-							</form>
-							{#each visibleShopping as item (item.id)}<div
-									class:checked={item.checked}
-									class="shopping-row"
-									animate:flip={{ duration: motionDuration(200) }}
-									in:revealMotion|global={{ y: 8, duration: 200 }}
-									out:fadeMotion={{ duration: 120 }}
+									disabled={unhydratedReadOnly}
+									aria-label={`Remove ${item.name}`}
+									onclick={() => removeShoppingItem(item)}><X size={15} /></button
 								>
 							</div>{/each}{#if !kitchen.shopping.length}<div class="empty-state">
 								<ShoppingBasket size={40} />
@@ -10351,36 +9977,72 @@
 								</p>
 								<button
 									class="text-button"
-									use:focusHandoff={{
-										target: '.empty-state button',
-										fallback: '.inline-add input'
-									}}
+									disabled={unhydratedReadOnly}
 									onclick={movePurchasedToPantry}
 									>Put purchased items in my pantry <ArrowRight size={16} /></button
-								>{/if}
-						</div>
+								>
+							</div>{/if}
+						{#if !kitchen.shopping.length || visibleShopping.length}<button
+								class="text-button shopping-transfer"
+								disabled={unhydratedReadOnly}
+								onclick={movePurchasedToPantry}
+								>Put purchased items in my pantry <ArrowRight size={16} /></button
+							>{/if}
 					</div>
 				{/if}{/if}
 		</div>
 	</main>
 </div>
-<StatusRegion
-	owner={statusOwner}
-	muted={Boolean(modal || selected || editingRecipe || butlerOpen)}
-/>
-{#if selected && !householdLocked}<div inert={isRecipeDetailInert(modal, editingRecipe)}>
-		<RecipeDetail
-			recipe={selected}
-			preferences={kitchen.preferences}
-			initialServings={selectedMealServings ?? selected.servings}
-			returnFocus={detailReturnFocus}
-			focusRating={focusCookedRecipeRating}
-			bind:tab={selectedDetailTab}
-			bind:completedSteps={
-				() => cookingSteps[cookingSessionKey] ?? [],
-				(steps) => {
-					cookingSteps[cookingSessionKey] = steps;
-				}
+<div class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
+	{scanBusy ? 'Scanning photo for ingredients…' : toast}
+</div>
+{#if toast}<div class="toast" transition:revealMotion|global={{ y: 25, duration: 250 }}>
+		<span>✳</span>{toast}{#if toastUndo}<button class="toast-undo" onclick={toastUndo}
+				>{toastActionLabel}</button
+			>{/if}<button
+			onclick={() => {
+				toast = '';
+				toastUndo = null;
+				toastActionLabel = 'Undo';
+			}}
+			aria-label="Dismiss notification"><X size={16} /></button
+		>
+	</div>{/if}
+{#if selected && !modal}<RecipeDetail
+		recipe={selected}
+		initialServings={selectedMealServings ?? selected.servings}
+		bind:tab={selectedDetailTab}
+		bind:completedSteps={
+			() => cookingSteps[cookingSessionKey] ?? [],
+			(steps) => {
+				cookingSteps[cookingSessionKey] = steps;
+			}
+		}
+		close={() => {
+			selected = null;
+			selectedMealServings = undefined;
+			selectedDetailTab = 'recipe';
+		}}
+		save={() => saveRecipe(selected!)}
+		shop={(servings) =>
+			shoppingFor(
+				[selected!],
+				[{ id: crypto.randomUUID(), recipeId: selected!.id, date: '', slot: '', servings }],
+				`recipe:${selected!.id}`
+			)}
+		plan={(servings) => planRecipe(selected!, servings)}
+		nutrition={refreshNutrition}
+		edit={() => openRecipeEditor(selected!)}
+		remove={() => askDeleteRecipe(selected!)}
+		toggleHidden={() => toggleRecipeHidden(selected!)}
+		{busy}
+		readOnly={unhydratedReadOnly}
+		rate={(n) => {
+			if (!guardKitchenMutation()) return;
+			kitchen.preferences.ratings = applyRecipeRating(selected!, kitchen.preferences.ratings, n);
+			const stored = kitchen.recipes.find((item) => item.id === selected!.id);
+			if (stored && stored !== selected!) {
+				applyRecipeRating(stored, undefined, n);
 			}
 			close={closeRecipeDetail}
 			save={() => saveRecipe(selected!)}
@@ -10825,20 +10487,93 @@
 							? ' Pending edits remain saved on this device for recovery.'
 							: ''}
 					</p>
-				</div>
-			{:else}
-				<div class="settings-section">
-					<h3>Appearance</h3>
-					<div class="theme-grid" role="group" aria-label="Color theme">
-						{#each themes as theme}<ToggleButton
-								class={{ active: kitchen.preferences.theme === theme }}
-								pressed={kitchen.preferences.theme === theme}
-								onclick={() => (kitchen.preferences.theme = theme)}
-								>{theme}{#if kitchen.preferences.theme === theme}<Check
-										size={13}
-										aria-hidden="true"
-									/>{/if}</ToggleButton
-							>{/each}
+					<form novalidate bind:this={dialogFormEl} onsubmit={generate}>
+						<FormField
+							id="generate-prompt"
+							label="What are you in the mood for?"
+							errorId={error ? 'generate-form-error' : undefined}
+							invalid={Boolean(error)}
+						>
+							{#snippet children(field)}
+								<textarea
+									rows="3"
+									bind:value={prompt}
+									placeholder="e.g. a spicy vegetarian dinner in 30 minutes"
+									{...field}></textarea>
+							{/snippet}
+						</FormField>
+						<div class="two-fields">
+							<FormField id="generate-time" label="Time to cook">
+								{#snippet children(field)}
+									<select bind:value={kitchen.preferences.maxTime} {...field}
+										><option value={15}>15 minutes</option><option value={30}>30 minutes</option
+										><option value={45}>45 minutes</option><option value={60}>An hour</option
+										><option value={120}>A slow afternoon</option></select
+									>
+								{/snippet}
+							</FormField>
+							<FormField id="generate-diet" label="Dietary style">
+								{#snippet children(field)}
+									<select bind:value={kitchen.preferences.diet} {...field}
+										><option value="none">A bit of everything</option><option>Vegetarian</option
+										><option>Vegan</option><option>Pescatarian</option><option>Gluten-free</option
+										><option>Low-carb</option></select
+									>
+								{/snippet}
+							</FormField>
+						</div>
+						<FormField
+							id="generate-allergies"
+							label="Allergies & ingredients to avoid"
+							help="Check all ingredients and substitutions against your allergies before cooking."
+						>
+							{#snippet children(field)}
+								<input
+									bind:value={kitchen.preferences.allergies}
+									maxlength="2000"
+									placeholder="e.g. peanuts, shellfish"
+									{...field}
+								/>
+							{/snippet}
+						</FormField>
+						{#if error}<p class="error" id="generate-form-error" role="alert">
+								{error}
+							</p>{/if}<button type="submit" class="primary full" disabled={busy}
+							><Sparkles size={18} />{busy ? 'Generating recipes…' : 'Generate recipes'}</button
+						>
+					</form>
+				{:else if modal === 'settings'}
+					<h2>Settings</h2>
+					<div class="settings-section">
+						<h3>Appearance</h3>
+						<div class="theme-grid" role="group" aria-label="Color theme">
+							{#each themes as theme}<ToggleButton
+									class={{ active: kitchen.preferences.theme === theme }}
+									disabled={unhydratedReadOnly}
+									pressed={kitchen.preferences.theme === theme}
+									onclick={() => {
+										if (!guardKitchenMutation()) return;
+										kitchen.preferences.theme = theme;
+									}}
+									>{theme}{#if kitchen.preferences.theme === theme}<Check
+											size={13}
+											aria-hidden="true"
+										/>{/if}</ToggleButton
+								>{/each}
+						</div>
+						<ToggleButton
+							class={{ secondary: true, active: kitchen.preferences.dark }}
+							disabled={unhydratedReadOnly}
+							pressed={kitchen.preferences.dark}
+							onclick={() => {
+								if (!guardKitchenMutation()) return;
+								kitchen.preferences.dark = !kitchen.preferences.dark;
+							}}
+							>{#if kitchen.preferences.dark}<Sun size={16} aria-hidden="true" />{:else}<Moon
+									size={16}
+									aria-hidden="true"
+								/>{/if}Dark appearance</ToggleButton
+						>
 					</div>
 					<ToggleButton
 						class={{ secondary: true, active: kitchen.preferences.dark }}
@@ -10851,121 +10586,19 @@
 					>
 				</div>
 
-				<div class="settings-section">
-					<h3>Recipe preferences</h3>
-					<p class="muted">
-						{formatSavedPreferencesSummary(kitchen.preferences)}
-					</p>
-					{#if hasActiveDietaryRestrictions(kitchen.preferences)}<p class="muted">
-							{#if hasActiveDiet(kitchen.preferences.diet)}Dietary style: {dietLabel(
-									kitchen.preferences.diet
-								)}{/if}{#if hasActiveDiet(kitchen.preferences.diet) && kitchen.preferences.allergies.trim()}{' · '}{/if}{#if kitchen.preferences.allergies.trim()}Allergies:
-								{kitchen.preferences.allergies.trim()}{/if}
-						</p>{/if}
-					<button class="secondary" type="button" onclick={openOnboarding}
-						>{ACTION_LABELS.editRecipePreferences}
-						<SlidersHorizontal size={16} aria-hidden="true" /></button
-					>
-				</div>
-				{#if user}{#if managedAuth}<div class="settings-section">
-							<h3>Organization account</h3>
-							<p class="muted">{user.email} · Managed by your identity provider</p>
-						</div>{:else}<div class="settings-section account-controls">
-							<h3>Account profile</h3>
-							<p class="muted">
-								{user.email} · {user.emailVerified ? 'Verified' : 'Not verified'}
-							</p>
-							{#if user.emailVerified}<p class="field-help">
-									Email verification is optional for using your kitchen.
-								</p>{:else}<button
-									type="button"
-									class="secondary"
-									aria-describedby={!capabilities.emailDelivery
-										? 'settings-email-delivery-help'
-										: undefined}
-									disabled={!capabilities.emailDelivery}
-									use:busyAction={verificationBusy}
-									use:focusHandoff={{ fallback: '.dialog-close' }}
-									onclick={sendEmailVerification}
-									>{verificationBusy ? 'Sending…' : 'Send / resend verification email'}</button
-								>{#if !capabilities.emailDelivery}<p
-										class="field-help"
-										id="settings-email-delivery-help"
-									>
-										Email delivery is unavailable. Ask the server operator to configure email
-										delivery.
-									</p>{/if}{/if}
-							<form
-								novalidate
-								class="account-form"
-								bind:this={profileFormEl}
-								onsubmit={saveAccountProfile}
-							>
-								<FormField
-									id="profile-name"
-									label="Display name"
-									error={profileNameError}
-									errorId={profileError ? 'profile-form-error' : undefined}
-									invalid={Boolean(profileNameError || profileError)}
-									alert={!profileError}
-								>
-									{#snippet children(field)}
-										<input maxlength="80" autocomplete="name" bind:value={profileName} {...field} />
-									{/snippet}
-								</FormField>
-								<FormField
-									id="profile-email"
-									label="Email address"
-									error={profileEmailError}
-									errorId={profileError ? 'profile-form-error' : undefined}
-									invalid={Boolean(profileEmailError || profileError)}
-									alert={!profileError}
-								>
-									{#snippet children(field)}
-										<input
-											type="email"
-											maxlength="254"
-											autocomplete="email"
-											bind:value={profileEmail}
-											{...field}
-										/>
-									{/snippet}
-								</FormField>
-								<FormField
-									id="profile-current-password"
-									label="Current password"
-									help={profileEmailChanged
-										? 'Confirm with your current password to update your email. Other sessions sign out and verification resets.'
-										: 'Required only when changing your email address.'}
-									error={profilePasswordError}
-									errorId={profileError ? 'profile-form-error' : undefined}
-									invalid={Boolean(profilePasswordError || (profileError && profileEmailChanged))}
-									alert={!profileError}
-								>
-									{#snippet children(field)}
-										<input
-											type="password"
-											maxlength="128"
-											autocomplete="current-password"
-											bind:value={profileCurrentPassword}
-											{...field}
-										/>
-									{/snippet}
-								</FormField>
-								{#if profileError}<p class="error" id="profile-form-error" role="alert">
-										{profileError}
-									</p>{/if}
-								<button
-									type="submit"
-									class="secondary"
-									disabled={!profileDirty}
-									use:busyAction={profileBusy}
-									>{profileBusy ? 'Saving profile…' : 'Save profile'}</button
-								>
-							</form>
-						</div>
-						<div class="settings-section account-controls">
-							<h3>Change password</h3>
+					<div class="settings-section">
+						<h3>Recipe preferences</h3>
+						<p class="muted">
+							{kitchen.preferences.maxTime} minutes · {kitchen.preferences.complexity} · {kitchen.preferences.cuisines?.join(
+								', '
+							) || 'Open to every cuisine'}
+						</p>
+						<button class="secondary" disabled={unhydratedReadOnly} onclick={openOnboarding}
+							>Edit my taste preferences <SlidersHorizontal size={16} /></button
+						>
+					</div>
+					{#if user}<div class="settings-section">
+							<h3>{managedAuth ? 'Organization account' : 'Account email'}</h3>
 							<p class="muted">
 								Keeps this browser signed in and signs out sessions on other devices.
 							</p>
@@ -11163,131 +10796,221 @@
 							notify('Preferences saved.');
 						}}>Done <Check size={17} /></button
 					>
-				</div>
-			{/if}
-			<div class="dialog-actions">
-				{#if user && sessionExpired && !managedAuth}<button
-						type="button"
-						class="primary"
-						onclick={openAuthentication}>Sign in</button
-					>{/if}{#if user && (!managedAuth || providerLogoutUrl)}<button
-						type="button"
-						class="text-button"
-						onclick={logout}><LogOut size={16} /> Sign out</button
-					>{:else if user && managedAuth}<span class="muted"
-						>Sign-out is managed by your access proxy.</span
-					>{:else if !user && !managedAuth}<button
-						type="button"
-						class="text-button"
-						onclick={openAuthentication}>Create an account</button
-					>{:else if !user}<button type="button" class="text-button" onclick={openAuthentication}
-						>Organization sign-in</button
-					>{/if}{#if deferredInstall}<button
-						type="button"
-						class="secondary"
-						onclick={() => deferredInstall.prompt()}>Install app</button
-					>{/if}<button
-					type="button"
-					class={householdLocked ? 'secondary' : 'primary'}
-					onclick={() => {
-						const wasLocked = householdLocked;
-						closeDialog();
-						if (!wasLocked) notify('Preferences saved.');
-					}}
-					>{householdLocked ? 'Close' : 'Done'}
-					{#if !householdLocked}<Check size={17} />{/if}</button
-				>
-			</div>
-		{:else if modal === 'household' || modal === 'confirmJoin' || modal === 'removeMember' || modal === 'leave'}
-			<HouseholdDialogs
-				{modal}
-				{user}
-				{members}
-				{householdInvites}
-				{canManageHousehold}
-				{householdBusy}
-				{busy}
-				{inviteCode}
-				{memberToRemove}
-				{joinCodeError}
-				{error}
-				{pendingUnsyncedExit}
-				bind:joinCode
-				bind:formEl={dialogFormEl}
-				onAskRemoveMember={askRemoveMember}
-				onRevokeInvite={revokeInvite}
-				onCreateInvite={invite}
-				onCopyInvite={() =>
-					navigator.clipboard
-						.writeText(inviteCode)
-						.then(() => notify('Invite code copied.'))
-						.catch(() => notify('Select and copy the code manually.'))}
-				onJoin={join}
-				onConfirmJoin={() => join(true)}
-				onDiscardAndJoin={() => void join(false, { discardUnsynced: true })}
-				onDiscardAndConfirmJoin={() => void join(true, { discardUnsynced: true })}
-				onDiscardAndLeave={() => void leaveHousehold({ discardUnsynced: true })}
-				onCancelUnsyncedExit={cancelUnsyncedExit}
-				onOpenLeave={() => {
-					if (householdBusy) return;
-					pendingUnsyncedExit = null;
-					joinDiscardConfirmed = false;
-					modal = 'leave';
-					error = '';
-				}}
-				onCancelSubdialog={() => {
-					if (modal === 'confirmJoin' ? householdBusy : busy || householdBusy) return;
-					pendingUnsyncedExit = null;
-					if (modal === 'confirmJoin') joinDiscardConfirmed = false;
-					error = '';
-					modal = 'household';
-				}}
-				onCancelRemoveMember={() => {
-					if (householdBusy) return;
-					memberToRemove = null;
-					error = '';
-					modal = 'household';
-				}}
-				onConfirmRemoveMember={confirmRemoveMember}
-				onLeaveHousehold={leaveHousehold}
-				onExportKitchen={() => {
-					if ((modal === 'leave' && busy) || householdBusy) return;
-					void exportKitchen();
-				}}
-			/>
-		{:else if modal === 'deleteRecipe'}<span class="dialog-spark">✳</span>
-			<h2>Delete saved recipe?</h2>
-			<p class="muted">
-				{recipeToDelete?.title} will be removed from your collection. This also removes {kitchen.meals.filter(
-					(meal) => meal.recipeId === recipeToDelete?.id
-				).length} planned or cooked meal entries and your personal rating.
-			</p>
-			<div class="dialog-actions">
-				<button class="secondary" onclick={closeDialog}>Keep recipe</button>
-				<button class="primary danger-action" onclick={confirmDeleteRecipe}>Delete recipe</button>
-			</div>
-		{:else if modal === 'editMeal'}
-			{@const editingMeal = kitchen.meals.find((meal) => meal.id === editingMealId)}
-			{@const editMealMinDate = minPlannerMealDate(
-				dateKey(new Date()),
-				editingMealOriginalDate || editingMeal?.date
-			)}
-			<h2>Edit planned meal</h2>
-			<form novalidate bind:this={dialogFormEl} onsubmit={saveMealChanges}>
-				<FormField id="edit-meal-recipe" label="Recipe">
-					{#snippet children(field)}
-						<select bind:value={editingMealRecipeId} {...field}>
-							{#each kitchen.recipes as recipe (recipe.id)}
-								<option value={recipe.id}>{recipe.title}</option>
-							{/each}
-						</select>
-					{/snippet}
-				</FormField>
-				{@render mealPlanFields('edit-meal', editMealMinDate)}
-				<div class="dialog-actions">
-					<button type="button" class="secondary" onclick={closeDialog}>Cancel</button><button
-						type="submit"
-						class="primary">Save meal</button
+					<h2>{modal === 'reset' ? 'Reset password' : 'Forgot your password?'}</h2>
+					<p class="muted">
+						{modal === 'reset'
+							? 'Choose a new password to open your kitchen again.'
+							: 'We’ll email a link to reset your password.'}
+					</p>
+					<form novalidate bind:this={dialogFormEl} onsubmit={recover}>
+						{#if modal === 'reset'}<FormField
+								id="reset-password"
+								label="New password"
+								help="Use 10 to 128 characters."
+								error={resetPasswordError}
+								errorId={error ? 'recover-form-error' : undefined}
+								invalid={Boolean(resetPasswordError || error)}
+								alert={!error}
+							>
+								{#snippet children(field)}
+									<input
+										type="password"
+										maxlength="128"
+										autocomplete="new-password"
+										bind:value={password}
+										{...field}
+									/>
+								{/snippet}
+							</FormField>{:else}<FormField
+								id="recover-email"
+								label="Email address"
+								help="We’ll send a reset link if an account matches this email."
+								error={recoverEmailError}
+								errorId={error ? 'recover-form-error' : undefined}
+								invalid={Boolean(recoverEmailError || error)}
+								alert={!error}
+							>
+								{#snippet children(field)}
+									<input type="email" autocomplete="email" bind:value={email} {...field} />
+								{/snippet}
+							</FormField>{/if}{#if error}<p class="error" id="recover-form-error" role="alert">
+								{error}
+							</p>{/if}<button type="submit" class="primary full" disabled={busy}
+							>{busy
+								? 'One moment…'
+								: modal === 'reset'
+									? 'Reset password'
+									: 'Send reset link'}<ArrowRight size={17} /></button
+						>
+					</form>
+				{:else if modal === 'deleteRecipe'}<span class="dialog-spark">✳</span>
+					<h2>Delete saved recipe?</h2>
+					<p class="muted">
+						{recipeToDelete?.title} will be removed from your collection. This also removes {kitchen.meals.filter(
+							(meal) => meal.recipeId === recipeToDelete?.id
+						).length} planned or cooked meal entries and your personal rating.
+					</p>
+					<div class="dialog-actions">
+						<button class="secondary" onclick={closeDialog}>Keep recipe</button>
+						<button class="primary danger-action" onclick={confirmDeleteRecipe}
+							>Delete recipe</button
+						>
+					</div>
+				{:else if modal === 'editMeal'}
+					{@const editingMeal = kitchen.meals.find((meal) => meal.id === editingMealId)}
+					{@const editingMealRecipe = kitchen.recipes.find(
+						(recipe) => recipe.id === editingMeal?.recipeId
+					)}
+					<h2>Edit planned meal</h2>
+					<p class="muted">{editingMealRecipe?.title}</p>
+					<form novalidate bind:this={dialogFormEl} onsubmit={saveMealChanges}>
+						<FormField id="edit-meal-date" label="When are we cooking?" error={mealDateError} alert>
+							{#snippet children(field)}
+								<input type="date" bind:value={mealDate} {...field} />
+							{/snippet}
+						</FormField>
+						<FormField id="edit-meal-slot" label="Meal">
+							{#snippet children(field)}
+								<select bind:value={mealSlot} {...field}
+									><option>Breakfast</option><option>Lunch</option><option>Dinner</option></select
+								>
+							{/snippet}
+						</FormField>
+						<FormField
+							id="edit-meal-servings"
+							label="Servings"
+							help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
+							error={mealServingsError}
+							alert={!mealDateError}
+						>
+							{#snippet children(field)}
+								<input
+									type="number"
+									min="1"
+									max={MAX_SERVINGS}
+									step="1"
+									bind:value={plannedServings}
+									{...field}
+								/>
+							{/snippet}
+						</FormField>
+						<div class="dialog-actions">
+							<button type="button" class="secondary" onclick={closeDialog}>Cancel</button><button
+								type="submit"
+								class="primary">Save meal</button
+							>
+						</div>
+					</form>
+				{:else if modal === 'cookMeal'}
+					{@const cookingMeal = kitchen.meals.find((meal) => meal.id === cookingMealId)}
+					{@const cookingRecipe = cookingMeal ? recipesById.get(cookingMeal.recipeId) : undefined}
+					<h2>Mark meal cooked</h2>
+					<p class="muted">{cookingRecipe?.title}</p>
+					<form novalidate bind:this={dialogFormEl} onsubmit={markMealCooked}>
+						<label class="cook-option" for="cook-deduct"
+							><input
+								id="cook-deduct"
+								type="checkbox"
+								aria-describedby="cook-deduct-help"
+								aria-invalid="false"
+								bind:checked={deductPantry}
+							/><span
+								><b>Deduct ingredients from pantry</b><small id="cook-deduct-help"
+									>Uses the planned serving amount and available matching stock.</small
+								></span
+							></label
+						>
+						<FormField
+							id="cook-leftovers"
+							label="Leftover servings"
+							help={`Enter a whole number from 0 to ${(cookingMeal?.servings ?? MAX_SERVINGS).toLocaleString('en-US')} servings. Enter 0 if there are no leftovers.`}
+							error={leftoverError}
+							alert
+						>
+							{#snippet children(field)}
+								<input
+									type="number"
+									min="0"
+									max={cookingMeal?.servings ?? MAX_SERVINGS}
+									step="1"
+									bind:value={leftoverServings}
+									{...field}
+								/>
+							{/snippet}
+						</FormField>
+						<div class="dialog-actions">
+							<button type="button" class="secondary" onclick={closeDialog}>Cancel</button><button
+								type="submit"
+								class="primary"><Check size={17} /> Mark cooked</button
+							>
+						</div>
+					</form>
+				{:else if modal === 'plan'}
+					<h2>Schedule a recipe</h2>
+					<p class="muted">{selected?.title}</p>
+					<form novalidate bind:this={dialogFormEl} onsubmit={addMeal}>
+						<FormField id="plan-date" label="When are we cooking?" error={mealDateError} alert>
+							{#snippet children(field)}
+								<input type="date" bind:value={mealDate} {...field} />
+							{/snippet}
+						</FormField>
+						<FormField id="plan-slot" label="Meal">
+							{#snippet children(field)}
+								<select bind:value={mealSlot} {...field}
+									><option>Breakfast</option><option>Lunch</option><option>Dinner</option></select
+								>
+							{/snippet}
+						</FormField>
+						<FormField
+							id="plan-servings"
+							label="Servings"
+							help={`Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`}
+							error={mealServingsError}
+							alert={!mealDateError}
+						>
+							{#snippet children(field)}
+								<input
+									type="number"
+									min="1"
+									max={MAX_SERVINGS}
+									step="1"
+									bind:value={plannedServings}
+									{...field}
+								/>
+							{/snippet}
+						</FormField>
+						<button type="submit" class="primary full"
+							><CalendarDays size={17} /> Put it on the calendar</button
+						>
+					</form>
+				{:else if modal === 'pickRecipe'}
+					<h2>Choose a recipe</h2>
+					<div class="pick-list">
+						{#each kitchen.recipes as recipe}<button
+								type="button"
+								onclick={() => choosePickedRecipe(recipe)}
+								><img
+									src={recipe.image || recipePlaceholder(recipe)}
+									onerror={(event) => recipeImageError(event, recipe)}
+									alt=""
+									width="75"
+									height="60"
+									loading="lazy"
+									decoding="async"
+								/><span
+									><b>{recipe.title}</b><small>{recipe.time} min · {recipe.cuisine}</small></span
+								><Plus size={17} /></button
+							>{/each}
+					</div>
+				{:else if modal === 'taste'}<span class="dialog-spark">✷</span>
+					<h2>Recipe preferences</h2>
+					<p class="muted">
+						Rate recipes after cooking. Your favorite cuisines, cooking times, and complexity are
+						included in the prompt for your next AI recipe.
+					</p>
+					<div class="taste-summary">{String(preferenceSummary(kitchen.recipes))}</div>
+					<button class="primary full" disabled={unhydratedReadOnly} onclick={openOnboarding}
+						>Edit preferences <ArrowRight size={17} /></button
 					>
 				</div>
 			</form>

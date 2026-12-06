@@ -3,7 +3,7 @@ import {
 	type CatalogProvider,
 	type ConnectionModel
 } from '#lib/ai-connections.ts';
-import { createNewUserState, defaultPreferences } from '#lib/data.ts';
+import { createNewUserState, createUnhydratedState } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { clearSampleData, hasSampleData } from '#lib/kitchen-workflows.ts';
 import { canonicalEqual, mergeKitchenStates } from '#lib/offline-sync.ts';
@@ -167,6 +167,7 @@ export function entitledChatGPTAccountId(
  */
 export async function runSignedInHydration<TState, TConnections>(options: {
 	returnFromChatGPT: boolean;
+	bundledState?: TState | null;
 	fetchState: () => Promise<TState>;
 	fetchConnections: () => Promise<TConnections>;
 	adoptState: (saved: TState) => void;
@@ -175,7 +176,10 @@ export async function runSignedInHydration<TState, TConnections>(options: {
 	onConnectionsError: (error: unknown) => void;
 }): Promise<void> {
 	const connectionsTask = options.returnFromChatGPT ? null : settle(options.fetchConnections());
-	const saved = await options.fetchState();
+	const saved =
+		options.bundledState !== undefined && options.bundledState !== null
+			? options.bundledState
+			: await options.fetchState();
 	options.adoptState(saved);
 	if (options.returnFromChatGPT) {
 		await options.openSettings();
@@ -301,6 +305,9 @@ export async function runOpenSettingsWorkflow(options: {
  */
 export async function runHouseholdTransition<
 	TRoster extends {
+		user?: User | null;
+		state?: AppState | null;
+		etag?: string | null;
 		members?: unknown[];
 		invites?: unknown[];
 		canManage?: boolean;
@@ -308,15 +315,28 @@ export async function runHouseholdTransition<
 	TState
 >(options: {
 	mutateHousehold: () => Promise<TRoster>;
-	onMutated: () => void;
+	onMutated: (roster: TRoster) => void;
+	adoptBundledTransition?: (transition: {
+		user: User;
+		state: AppState;
+		etag: string | null;
+	}) => void;
 	refreshAuth: () => Promise<{ stateLoaded?: boolean }>;
 	fetchState: () => Promise<TState>;
 	adoptState: (state: TState) => void;
 	applyRoster: (roster: TRoster) => void;
 }): Promise<void> {
 	const roster = await options.mutateHousehold();
-	options.onMutated();
+	options.onMutated(roster);
 	options.applyRoster(roster);
+	if (roster.user && 'state' in roster && options.adoptBundledTransition) {
+		options.adoptBundledTransition({
+			user: roster.user,
+			state: roster.state || createNewUserState(),
+			etag: typeof roster.etag === 'string' && roster.etag ? roster.etag : null
+		});
+		return;
+	}
 	const auth = await options.refreshAuth();
 	if (!auth.stateLoaded) {
 		const state = await options.fetchState();
@@ -427,14 +447,18 @@ export function prepareGuestKitchenForAuth(
 export async function runLocalAuthenticateWorkflow(options: {
 	authMode: string;
 	getKitchen: () => AppState;
-	authenticateRequest: () => Promise<{ user: User }>;
-	onAuthenticated: (user: User, initialKitchen: AppState) => void;
-	stageGuestKitchen: (guestKitchen: AppState) => void;
+	authenticateRequest: () => Promise<{
+		user: User;
+		state?: AppState | null;
+		etag?: string | null;
+	}>;
+	onAuthenticated: (user: User, initialKitchen: AppState, newAccountBaseline?: AppState) => void;
+	stageGuestKitchen: (guestKitchen: AppState, newAccountBaseline: AppState) => void;
 	hasSyncError: () => boolean;
 	clearGuestStorage: () => void;
-	fetchState: () => Promise<{ state?: AppState | null }>;
-	createState: (state: AppState) => Promise<{ state?: AppState | null }>;
-	adoptKitchen: (state: AppState) => void;
+	fetchState: () => Promise<{ state?: AppState | null; etag?: string | null }>;
+	createState: (state: AppState) => Promise<{ state?: AppState | null; etag?: string | null }>;
+	adoptKitchen: (state: AppState, etag?: string | null) => void;
 	hasPendingSnapshot: () => boolean;
 	syncKitchen: () => Promise<void>;
 	isOnline: () => boolean;
@@ -447,33 +471,41 @@ export async function runLocalAuthenticateWorkflow(options: {
 		options.getKitchen(),
 		options.now
 	);
+	const newAccountBaseline = guestKitchen ? createNewUserState() : undefined;
 	const result = await options.authenticateRequest();
 	const authenticatedUser = result.user;
-	options.onAuthenticated(authenticatedUser, guestKitchen ?? createNewUserState());
-	if (guestKitchen) {
-		options.stageGuestKitchen(guestKitchen);
+	options.onAuthenticated(
+		authenticatedUser,
+		guestKitchen ?? createUnhydratedState(),
+		newAccountBaseline
+	);
+	if (guestKitchen && newAccountBaseline) {
+		options.stageGuestKitchen(guestKitchen, newAccountBaseline);
 		if (!options.hasSyncError()) {
 			options.clearGuestStorage();
 		}
 	}
 	let stateLoaded = false;
 	try {
-		const saved = await options.fetchState();
+		const saved =
+			result.state !== undefined
+				? { state: result.state, etag: result.etag ?? null }
+				: await options.fetchState();
 		if (guestKitchen) {
-			options.adoptKitchen(saved.state || createNewUserState());
+			options.adoptKitchen(saved.state || newAccountBaseline!, saved.etag);
 			if (!saved.state && !options.hasPendingSnapshot()) {
 				const created = await options.createState(guestKitchen);
-				options.adoptKitchen(created.state || guestKitchen);
+				options.adoptKitchen(created.state || guestKitchen, created.etag);
 			} else {
 				await options.syncKitchen();
 			}
 		} else if (saved.state) {
-			options.adoptKitchen(saved.state);
+			options.adoptKitchen(saved.state, saved.etag);
 			if (options.isOnline() && options.hasPendingSnapshot()) await options.retrySync();
 		} else {
 			const initial = createNewUserState();
 			const created = await options.createState(initial);
-			options.adoptKitchen(created.state || initial);
+			options.adoptKitchen(created.state || initial, created.etag);
 			if (options.isOnline() && options.hasPendingSnapshot()) await options.retrySync();
 		}
 		stateLoaded = true;

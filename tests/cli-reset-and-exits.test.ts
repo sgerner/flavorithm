@@ -868,9 +868,19 @@ test('password reset links scrub ?reset from URL, preserve tab-scoped reopen acr
 test('exporting a backup unblocks household transitions and offline sign-out stays authenticated until reconnect', async () => {
 	const localStorage = makeEnumerableStorage();
 	localStorage.setItem('flavorithm-guest-kitchen', JSON.stringify(createInitialState()));
-	const otherHouseholdPendingKey =
-		'flavorithm-pending-journal:v1:chef-exit:home-other:writer-other';
-	localStorage.setItem(otherHouseholdPendingKey, '{"preserved":true}');
+	const otherUserPendingKey = 'flavorithm-pending-journal:v1:other-chef:home-other:writer-other';
+	localStorage.setItem(otherUserPendingKey, '{"preserved":true}');
+	const detachedRecoveryKey = 'flavorithm-detached-recovery:v1:chef-exit:home-previous';
+	localStorage.setItem(
+		detachedRecoveryKey,
+		JSON.stringify({
+			userId: 'chef-exit',
+			householdId: 'home-previous',
+			detachedAt: 1,
+			quarantined: [{ key: 'corrupt-old', slot: 'corrupt-old', raw: '{"old":true' }]
+		})
+	);
+	localStorage.setItem('flavorithm-detached-recovery-index:v1:chef-exit:list', '["home-previous"]');
 
 	let currentUser: User | null = {
 		id: 'chef-exit',
@@ -1029,6 +1039,11 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 		assert.equal(tab.downloads.length, 1);
 		assert.equal(readPendingExit(), null);
 		assert.equal(tab.api.kitchenSync?.hasMatchingBackup(), true);
+		assert.notEqual(
+			localStorage.getItem(detachedRecoveryKey),
+			null,
+			'Dispatching a download must not delete detached recovery before the user confirms the backup was saved'
+		);
 
 		tab.api.kitchen.pantry = [
 			...tab.api.kitchen.pantry,
@@ -1053,6 +1068,7 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 		}
 		assert.equal(localStorage.getItem(otherHouseholdPendingKey), '{"preserved":true}');
 		assert.ok(localStorage.getItem('flavorithm-guest-kitchen'));
+		assert.notEqual(localStorage.getItem(detachedRecoveryKey), null);
 
 		// 2. Conflict-stalled household leave: blocked -> export backup -> immediate leave without needing discard.
 		conflictMode = true;
