@@ -28,9 +28,34 @@ test('only the explicitly configured host admin can share an encrypted Codex gra
 		expiresAt: Date.now() + 3600000,
 		earliestRefreshAt: 0
 	});
+	const third = await db.registerUser('Third', 'host-third@example.com', 'correct horse battery');
+	const otherGrant = storage.saveChatGPTAccount({
+		userId: third.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'other-subject',
+		email: 'other-private@example.com',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'other-secret',
+			refreshToken: 'other-refresh',
+			idToken: 'other-identity',
+			codexAccountId: 'other-account'
+		},
+		expiresAt: Date.now() + 3600000,
+		earliestRefreshAt: 0
+	});
 	assert.throws(() => host.configureHostAI(other.user.id, grant.id, 'model'), /administrator/);
 	assert.throws(() => host.configureHostAI(admin.user.id, grant.id), /model/);
-	host.configureHostAI(admin.user.id, grant.id, 'model');
+	assert.throws(
+		() => host.configureHostAI(admin.user.id, otherGrant.id, 'model'),
+		/Connect a Codex device-code account first/
+	);
+	assert.throws(
+		() => host.configureHostAI(admin.user.id, host.HOST_CONNECTION_ID, 'model'),
+		/Connect a Codex device-code account first/
+	);
+	host.configureHostAI(admin.user.id, `  ${grant.id}  `, 'model');
 	assert.deepEqual(host.getHostAI(), {
 		userId: admin.user.id,
 		accountId: grant.id,
@@ -750,18 +775,18 @@ test('personal preferences survive Host AI cycles, never persist host-chatgpt, a
 	delete process.env.FLAVORITHM_HOST_AI_SHARED;
 });
 
-test('client workflow reconciliation and kitchen state sanitization preserve personal AI preferences and usePersonalAI override', async () => {
+test('client workflow account derivation and kitchen state sanitization preserve personal AI preferences and usePersonalAI override', async () => {
 	const { createNewUserState, defaultPreferences } = await import('../src/lib/data.ts');
 	const {
 		consumeHostAIDefaultNotice,
 		entitledChatGPTAccountId,
 		hasSavedPersonalAIConfig,
-		reconcileChatGPTPreferences,
+		resolveChatGPTAccount,
 		shouldNotifyHostAIDefault
 	} = await import('../src/lib/client-workflows.ts');
 	const { sanitizeKitchenState } = await import('../src/lib/guest-storage.ts');
 
-	// 1. reconcileChatGPTPreferences leaves personal provider, model, account, and reasoning intact when Host AI is active.
+	// 1. resolveChatGPTAccount leaves personal provider, model, account, and reasoning intact when Host AI is active.
 	const personalPrefs = {
 		...defaultPreferences,
 		provider: 'anthropic',
@@ -772,17 +797,17 @@ test('client workflow reconciliation and kitchen state sanitization preserve per
 	const hostSummary = {
 		host: { model: 'gpt-5-codex' },
 		accounts: [
-			{ id: 'host-chatgpt', connected: true, planEnabled: true },
-			{ id: 'acct-personal', connected: true, planEnabled: true }
+			{ id: 'host-chatgpt', label: 'Host', connected: true, planEnabled: true },
+			{ id: 'acct-personal', label: 'Personal Plus', connected: true, planEnabled: true }
 		]
 	};
-	reconcileChatGPTPreferences(personalPrefs, hostSummary);
+	assert.equal(resolveChatGPTAccount(personalPrefs, hostSummary.accounts)?.id, 'acct-personal');
 	assert.equal(personalPrefs.provider, 'anthropic');
 	assert.equal(personalPrefs.model, 'claude-sonnet-4');
 	assert.equal(personalPrefs.chatgptAccountId, 'acct-personal');
 	assert.deepEqual(personalPrefs.reasoning, { enabled: true, budgetTokens: 4096 });
 
-	// 2. Legacy host-chatgpt cached in client preferences is cleared without touching reasoning.
+	// 2. resolveChatGPTAccount never returns host-chatgpt when only host-chatgpt is present, without mutating preferences.
 	const legacyPrefs = {
 		...defaultPreferences,
 		provider: 'chatgpt',
@@ -790,13 +815,13 @@ test('client workflow reconciliation and kitchen state sanitization preserve per
 		chatgptAccountId: 'host-chatgpt',
 		reasoning: { effort: 'high' }
 	};
-	reconcileChatGPTPreferences(legacyPrefs, {
-		host: { model: 'gpt-5-codex' },
-		accounts: [{ id: 'host-chatgpt', connected: true, planEnabled: true }]
-	});
-	assert.equal(legacyPrefs.chatgptAccountId, undefined);
-	assert.equal(legacyPrefs.model, '');
-	assert.deepEqual(legacyPrefs.reasoning, { effort: 'high' });
+	assert.equal(
+		resolveChatGPTAccount(legacyPrefs, [
+			{ id: 'host-chatgpt', connected: true, planEnabled: true }
+		]),
+		undefined
+	);
+	assert.equal(legacyPrefs.chatgptAccountId, 'host-chatgpt');
 
 	// 3. entitledChatGPTAccountId skips account catalog queries while Host AI is active by default, unlocks on usePersonalAI, and never returns host-chatgpt.
 	assert.equal(
@@ -810,6 +835,14 @@ test('client workflow reconciliation and kitchen state sanitization preserve per
 	assert.equal(
 		entitledChatGPTAccountId(
 			{ provider: 'chatgpt', chatgptAccountId: 'acct-personal', usePersonalAI: true },
+			hostSummary.accounts,
+			hostSummary.host
+		),
+		'acct-personal'
+	);
+	assert.equal(
+		entitledChatGPTAccountId(
+			{ provider: 'chatgpt', chatgptAccountId: undefined, usePersonalAI: true },
 			hostSummary.accounts,
 			hostSummary.host
 		),
