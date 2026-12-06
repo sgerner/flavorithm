@@ -738,6 +738,52 @@ export function revertShoppingItem(
 
 export type ShoppingFilter = 'all' | 'unpurchased';
 
+export const MANUAL_SHOPPING_SCOPE = 'manual';
+
+export type ShoppingDishLink = {
+	id: string;
+	title: string;
+	servings?: number;
+};
+
+export type ShoppingItemAttribution =
+	| {
+			kind: 'manual';
+			label: string;
+			dishes: ShoppingDishLink[];
+	  }
+	| {
+			kind: 'recipe';
+			sourceKey: string;
+			label: string;
+			dishes: ShoppingDishLink[];
+	  }
+	| {
+			kind: 'meal-plan';
+			sourceKey: string;
+			scopeKind: 'week' | 'range';
+			dateLabel: string;
+			label: string;
+			dishes: ShoppingDishLink[];
+	  };
+
+export type ShoppingSourceScopeOption = {
+	key: string;
+	shortLabel: string;
+	optionLabel: string;
+	count: number;
+	uncheckedCount: number;
+	clearable: boolean;
+};
+
+export type ShoppingAttributionIndex = ReadonlyMap<string, ReadonlyMap<string, ShoppingDishLink[]>>;
+
+const shoppingShortDateFormatter = new Intl.DateTimeFormat('en', {
+	month: 'short',
+	day: 'numeric',
+	timeZone: 'UTC'
+});
+
 /** Count remaining unpurchased rows in a shopping list. */
 export function countRemainingShoppingItems(
 	shopping: readonly Pick<ShoppingItem, 'checked'>[]
@@ -749,12 +795,20 @@ export function countRemainingShoppingItems(
 	return remaining;
 }
 
-/** Filter shopping rows according to the active shopping filter. */
+/** Filter shopping rows according to the active shopping status and source scope filters. */
 export function filterShoppingItems(
 	shopping: ShoppingItem[],
-	filter: ShoppingFilter
+	filter: ShoppingFilter,
+	sourceFilter = 'all'
 ): ShoppingItem[] {
-	return filter === 'unpurchased' ? shopping.filter((item) => !item.checked) : shopping;
+	const normalizedSource = sourceFilter.trim() || 'all';
+	const bySource =
+		normalizedSource === 'all'
+			? shopping
+			: normalizedSource === MANUAL_SHOPPING_SCOPE
+				? shopping.filter((item) => !item.sourceKey)
+				: shopping.filter((item) => item.sourceKey === normalizedSource);
+	return filter === 'unpurchased' ? bySource.filter((item) => !item.checked) : bySource;
 }
 
 /** Reset the shopping filter to 'all' whenever the shopping list is empty. */
@@ -763,6 +817,342 @@ export function resolveShoppingFilter(
 	filter: ShoppingFilter
 ): ShoppingFilter {
 	return shopping.length === 0 ? 'all' : filter;
+}
+
+/** Reset the shopping source scope filter to 'all' whenever the shopping list or selected scope is empty. */
+export function resolveShoppingSourceFilter(
+	shopping: readonly Pick<ShoppingItem, 'sourceKey'>[],
+	sourceFilter: string
+): string {
+	const normalized = sourceFilter.trim();
+	if (!normalized || normalized === 'all' || shopping.length === 0) return 'all';
+	if (normalized === MANUAL_SHOPPING_SCOPE) {
+		return shopping.some((item) => !item.sourceKey) ? MANUAL_SHOPPING_SCOPE : 'all';
+	}
+	return shopping.some((item) => item.sourceKey === normalized) ? normalized : 'all';
+}
+
+/** Resolve a `recipe:<id>` shopping scope key against a live `recipesById` lookup map. */
+export function resolveShoppingRecipeScope<T extends Pick<Recipe, 'id' | 'title'>>(
+	sourceKey: string | undefined,
+	recipesById: ReadonlyMap<string, T>
+): T | undefined {
+	if (!sourceKey || !sourceKey.startsWith('recipe:')) return undefined;
+	const recipeId = sourceKey.slice('recipe:'.length);
+	if (!recipeId) return undefined;
+	return recipesById.get(recipeId);
+}
+
+/** Return true when a shopping `sourceKey` represents a clearable recipe or meal-plan scope. */
+export function isClearableShoppingScope(sourceKey: string | undefined): boolean {
+	if (!sourceKey) return false;
+	if (sourceKey.startsWith('recipe:')) return sourceKey.length > 'recipe:'.length;
+	return Boolean(parseMealPlanScope(sourceKey));
+}
+
+function formatShoppingCalendarDay(value: string): string | undefined {
+	const parts = parseCalendarKey(value);
+	if (!parts) return undefined;
+	return shoppingShortDateFormatter.format(Date.UTC(parts.year, parts.month, parts.day, 12, 0, 0));
+}
+
+/** Format a `week:<startDate>` or `range:<start>..<end>` meal-plan scope into a compact date label. */
+export function formatMealPlanScopeDateLabel(
+	scope: Pick<MealPlanScope, 'kind' | 'startDate' | 'endDate'>
+): string {
+	const startLabel = formatShoppingCalendarDay(scope.startDate) ?? scope.startDate;
+	if (scope.kind === 'week') return `Week of ${startLabel}`;
+	if (scope.startDate === scope.endDate) return startLabel;
+	const endLabel = formatShoppingCalendarDay(scope.endDate) ?? scope.endDate;
+	return `${startLabel} – ${endLabel}`;
+}
+
+function buildMealPlanScopeDishMap(
+	scope: MealPlanScope,
+	recipesById: ReadonlyMap<string, Pick<Recipe, 'id' | 'title' | 'ingredients'>>,
+	meals: readonly Meal[]
+): Map<string, ShoppingDishLink[]> {
+	const activeMeals: Array<{ meal: Meal; index: number }> = [];
+	for (let index = 0; index < meals.length; index += 1) {
+		const meal = meals[index];
+		if (
+			meal.completedAt ||
+			!Number.isFinite(meal.servings) ||
+			!(meal.servings > 0) ||
+			!scopeCoversDate(scope, meal.date)
+		) {
+			continue;
+		}
+		activeMeals.push({ meal, index });
+	}
+	if (activeMeals.length === 0) return new Map();
+
+	activeMeals.sort((a, b) => a.meal.date.localeCompare(b.meal.date) || a.index - b.index);
+
+	const servingsByRecipeId = new Map<string, number | null>();
+	for (const { meal } of activeMeals) {
+		const prev = servingsByRecipeId.get(meal.recipeId);
+		if (prev === undefined) {
+			servingsByRecipeId.set(meal.recipeId, meal.servings);
+		} else if (prev !== null && prev !== meal.servings) {
+			servingsByRecipeId.set(meal.recipeId, null);
+		}
+	}
+
+	const byBucket = new Map<string, ShoppingDishLink[]>();
+	const seenRecipeIds = new Set<string>();
+	for (const { meal } of activeMeals) {
+		if (seenRecipeIds.has(meal.recipeId)) continue;
+		const recipe = recipesById.get(meal.recipeId);
+		if (!recipe) continue;
+		seenRecipeIds.add(meal.recipeId);
+		const title = recipe.title.trim() || 'Recipe';
+		const uniformServings = servingsByRecipeId.get(meal.recipeId);
+		const dish: ShoppingDishLink = {
+			id: recipe.id,
+			title,
+			...(typeof uniformServings === 'number' ? { servings: uniformServings } : {})
+		};
+		const seenBucketsForRecipe = new Set<string>();
+		for (const ingredient of recipe.ingredients) {
+			if (
+				!Number.isFinite(ingredient.quantity) ||
+				!(ingredient.quantity > 0) ||
+				!ingredient.unit.trim()
+			) {
+				continue;
+			}
+			const key = bucketKey(ingredient.name, ingredient.unit);
+			if (seenBucketsForRecipe.has(key)) continue;
+			seenBucketsForRecipe.add(key);
+			const existing = byBucket.get(key);
+			if (existing) existing.push(dish);
+			else byBucket.set(key, [dish]);
+		}
+	}
+
+	return byBucket;
+}
+
+/** Pre-index uncompleted meal-plan dishes per active scope so row attribution runs in O(1) per row. */
+export function createShoppingAttributionIndex(
+	shopping: readonly Pick<ShoppingItem, 'checked' | 'sourceKey'>[],
+	recipesById: ReadonlyMap<string, Pick<Recipe, 'id' | 'title' | 'ingredients'>>,
+	meals: readonly Meal[]
+): ShoppingAttributionIndex {
+	const index = new Map<string, ReadonlyMap<string, ShoppingDishLink[]>>();
+	for (const item of shopping) {
+		if (item.checked || !item.sourceKey) continue;
+		const scope = parseMealPlanScope(item.sourceKey);
+		if (!scope || index.has(scope.sourceKey)) continue;
+		index.set(scope.sourceKey, buildMealPlanScopeDishMap(scope, recipesById, meals));
+	}
+	return index;
+}
+
+/** Derive render-time recipe or meal-plan dish attribution for a shopping row without schema changes. */
+export function deriveShoppingItemAttribution(
+	item: Pick<ShoppingItem, 'name' | 'quantity' | 'unit' | 'checked' | 'sourceKey'>,
+	recipesById: ReadonlyMap<string, Pick<Recipe, 'id' | 'title' | 'ingredients'>>,
+	meals: readonly Meal[],
+	index?: ShoppingAttributionIndex
+): ShoppingItemAttribution {
+	const sourceKey = item.sourceKey;
+	if (!sourceKey) {
+		return { kind: 'manual', label: 'Added by you', dishes: [] };
+	}
+	if (sourceKey.startsWith('recipe:')) {
+		const recipe = resolveShoppingRecipeScope(sourceKey, recipesById);
+		if (recipe) {
+			const title = recipe.title.trim() || 'Recipe';
+			return {
+				kind: 'recipe',
+				sourceKey,
+				label: `Recipe · ${title}`,
+				dishes: [{ id: recipe.id, title }]
+			};
+		}
+		return { kind: 'recipe', sourceKey, label: 'Recipe', dishes: [] };
+	}
+	const scope = parseMealPlanScope(sourceKey);
+	if (scope) {
+		const dateLabel = formatMealPlanScopeDateLabel(scope);
+		const fallbackLabel = `Meal plan · ${dateLabel}`;
+		if (
+			item.checked ||
+			!item.name.trim() ||
+			!Number.isFinite(item.quantity) ||
+			!(item.quantity > 0)
+		) {
+			return {
+				kind: 'meal-plan',
+				sourceKey: scope.sourceKey,
+				scopeKind: scope.kind,
+				dateLabel,
+				label: fallbackLabel,
+				dishes: []
+			};
+		}
+		const scopeMap = index?.has(scope.sourceKey)
+			? index.get(scope.sourceKey)
+			: buildMealPlanScopeDishMap(scope, recipesById, meals);
+		const key = bucketKey(item.name, item.unit.trim() || 'piece');
+		const dishes = scopeMap?.get(key) ?? [];
+		if (dishes.length > 0) {
+			return {
+				kind: 'meal-plan',
+				sourceKey: scope.sourceKey,
+				scopeKind: scope.kind,
+				dateLabel,
+				label: `${dateLabel} · From ${dishes.map((dish) => dish.title).join(', ')}`,
+				dishes: [...dishes]
+			};
+		}
+		return {
+			kind: 'meal-plan',
+			sourceKey: scope.sourceKey,
+			scopeKind: scope.kind,
+			dateLabel,
+			label: fallbackLabel,
+			dishes: []
+		};
+	}
+	if (sourceKey.startsWith('week:') || sourceKey.startsWith('range:')) {
+		return {
+			kind: 'meal-plan',
+			sourceKey,
+			scopeKind: sourceKey.startsWith('range:') ? 'range' : 'week',
+			dateLabel: '',
+			label: 'Meal plan',
+			dishes: []
+		};
+	}
+	return { kind: 'manual', label: 'Added by you', dishes: [] };
+}
+
+/** Build compact source-scope selector options from the active shopping list and live recipe map. */
+export function listShoppingSourceScopes(
+	shopping: readonly Pick<ShoppingItem, 'checked' | 'sourceKey'>[],
+	recipesById: ReadonlyMap<string, Pick<Recipe, 'id' | 'title'>>
+): ShoppingSourceScopeOption[] {
+	const allUnchecked = countRemainingShoppingItems(shopping);
+	const options: ShoppingSourceScopeOption[] = [
+		{
+			key: 'all',
+			shortLabel: 'All',
+			optionLabel: `Source: All (${shopping.length})`,
+			count: shopping.length,
+			uncheckedCount: allUnchecked,
+			clearable: false
+		}
+	];
+	if (shopping.length === 0) return options;
+
+	type ScopeBucket = {
+		key: string;
+		orderGroup: number;
+		sortDate: string;
+		firstIndex: number;
+		baseLabel: string;
+		count: number;
+		uncheckedCount: number;
+		clearable: boolean;
+	};
+
+	const buckets = new Map<string, ScopeBucket>();
+	shopping.forEach((item, index) => {
+		const rawKey = item.sourceKey;
+		const key = rawKey ? rawKey : MANUAL_SHOPPING_SCOPE;
+		const existing = buckets.get(key);
+		if (existing) {
+			existing.count += 1;
+			if (!item.checked) existing.uncheckedCount += 1;
+			return;
+		}
+		if (!rawKey) {
+			buckets.set(key, {
+				key,
+				orderGroup: 3,
+				sortDate: '',
+				firstIndex: index,
+				baseLabel: 'Added by you',
+				count: 1,
+				uncheckedCount: item.checked ? 0 : 1,
+				clearable: false
+			});
+			return;
+		}
+		const mealScope = parseMealPlanScope(rawKey);
+		if (mealScope) {
+			buckets.set(key, {
+				key,
+				orderGroup: 0,
+				sortDate: `${mealScope.startDate}..${mealScope.endDate}`,
+				firstIndex: index,
+				baseLabel: formatMealPlanScopeDateLabel(mealScope),
+				count: 1,
+				uncheckedCount: item.checked ? 0 : 1,
+				clearable: true
+			});
+			return;
+		}
+		if (rawKey.startsWith('recipe:')) {
+			const recipe = resolveShoppingRecipeScope(rawKey, recipesById);
+			buckets.set(key, {
+				key,
+				orderGroup: 1,
+				sortDate: '',
+				firstIndex: index,
+				baseLabel: recipe?.title.trim() || 'Recipe',
+				count: 1,
+				uncheckedCount: item.checked ? 0 : 1,
+				clearable: isClearableShoppingScope(rawKey)
+			});
+			return;
+		}
+		buckets.set(key, {
+			key,
+			orderGroup: 2,
+			sortDate: '',
+			firstIndex: index,
+			baseLabel:
+				rawKey.startsWith('week:') || rawKey.startsWith('range:') ? 'Meal plan' : 'Added by you',
+			count: 1,
+			uncheckedCount: item.checked ? 0 : 1,
+			clearable: false
+		});
+	});
+
+	const sorted = [...buckets.values()].sort(
+		(a, b) =>
+			a.orderGroup - b.orderGroup ||
+			(a.orderGroup === 0 ? a.sortDate.localeCompare(b.sortDate) : 0) ||
+			a.firstIndex - b.firstIndex
+	);
+
+	const labelCounts = new Map<string, number>();
+	const usedLabels = new Set<string>(['All']);
+	for (const bucket of sorted) {
+		const base = bucket.baseLabel.replace(/\s+/g, ' ').trim() || 'Source';
+		let nextOrdinal = (labelCounts.get(base) ?? 0) + 1;
+		let shortLabel = nextOrdinal === 1 && !usedLabels.has(base) ? base : `${base} (${nextOrdinal})`;
+		while (usedLabels.has(shortLabel)) {
+			nextOrdinal += 1;
+			shortLabel = `${base} (${nextOrdinal})`;
+		}
+		labelCounts.set(base, nextOrdinal);
+		usedLabels.add(shortLabel);
+		options.push({
+			key: bucket.key,
+			shortLabel,
+			optionLabel: `Source: ${shortLabel} (${bucket.count})`,
+			count: bucket.count,
+			uncheckedCount: bucket.uncheckedCount,
+			clearable: bucket.clearable
+		});
+	}
+
+	return options;
 }
 
 /** Format visible shopping rows for plain-text sharing, clipboard copy, or file download. */

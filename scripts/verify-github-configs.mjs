@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isScalar, parseDocument } from 'yaml';
@@ -576,20 +576,6 @@ export function verifyGithubConfigs({ rootDir = DEFAULT_ROOT_DIR } = {}) {
 }
 
 /**
- * @returns {boolean}
- */
-function isDirectExecution() {
-	const entry = process.argv[1];
-	if (!entry) return false;
-	const modulePath = fileURLToPath(import.meta.url);
-	try {
-		return realpathSync(resolve(entry)) === realpathSync(modulePath);
-	} catch {
-		return resolve(entry) === modulePath;
-	}
-}
-
-/**
  * @param {readonly string[]} argv
  * @returns {VerifyGithubConfigsOptions}
  */
@@ -610,7 +596,7 @@ function parseCliArgs(argv) {
 	return options;
 }
 
-if (isDirectExecution()) {
+if (import.meta.main) {
 	try {
 		verifyGithubConfigs(parseCliArgs(process.argv.slice(2)));
 	} catch (error) {
