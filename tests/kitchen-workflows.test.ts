@@ -2569,6 +2569,160 @@ test('preserves parity across span exemptions, compound qualifiers, two-word all
 	);
 });
 
+test('indexed conflict phrases and single-pass tokenization preserve exact RecipeConflictReport parity and sub-100ms throughput across 250 recipes', () => {
+	// 1. Ordering parity when ingredient token order differs from disallowedCategories and parsedAllergens order.
+	const multiReasonDish = recipe({
+		id: 'multi-reason-ordering',
+		tags: ['contains-shellfish', 'free-range chicken'],
+		ingredients: [
+			{ name: 'honey glazed sesame roasted peanuts with butter', quantity: 2, unit: 'tbsp' },
+			{ name: 'vegan fish sauce with shrimp', quantity: 1, unit: 'tbsp' },
+			{
+				name: 'non-dairy creamer (sodium caseinate, whey, casein, lactose)',
+				quantity: 1,
+				unit: 'tbsp'
+			},
+			{ name: 'rolled oats and buckwheat soba', quantity: 1, unit: 'cup' },
+			{
+				name: 'gluten-free rolled oats, gluten-free buckwheat, gluten-free soba',
+				quantity: 1,
+				unit: 'cup'
+			}
+		]
+	});
+	const complexPrefs = {
+		diet: 'vegan',
+		allergies: 'peanuts, sesame, milk, celiac, severe allergy'
+	};
+	const firstReport = evaluateRecipeConflicts(multiReasonDish, complexPrefs);
+	assert.deepEqual(firstReport, {
+		hasConflict: true,
+		diet: 'vegan',
+		dietLabel: 'Vegan',
+		dietCategories: ['poultry', 'seafood', 'dairy', 'honey'],
+		allergenMatches: ['peanut', 'sesame', 'dairy'],
+		labelCheckItems: ['oats', 'buckwheat', 'soba'],
+		unrecognizedAllergens: ['severe allergy'],
+		matchingIngredientIndices: [0, 1, 2, 3],
+		ingredientReasons: {
+			0: ['dairy', 'honey', 'avoided: peanut', 'avoided: sesame', 'avoided: dairy'],
+			1: ['seafood'],
+			2: ['dairy', 'avoided: dairy'],
+			3: ['check label: oats', 'check label: buckwheat', 'check label: soba']
+		},
+		badge: 'Diet & allergen alert',
+		summary:
+			'Conflicts with Vegan (poultry, seafood, dairy, honey) · Contains avoided peanut, sesame, dairy · Check label for gluten (oats, buckwheat, soba) · Allergy text not understood — check labels'
+	});
+
+	// Mutating returned report fields or parseAllergies arrays must never corrupt cached preference compilation.
+	const expectedSnapshot = structuredClone(firstReport);
+	firstReport.dietCategories.push('meat');
+	firstReport.allergenMatches.push('soy');
+	firstReport.labelCheckItems.push('barley');
+	firstReport.unrecognizedAllergens.push('mutated');
+	firstReport.matchingIngredientIndices.push(99);
+	firstReport.ingredientReasons[0].push('mutated');
+	parseAllergies(complexPrefs.allergies).push('mutated');
+	assert.deepEqual(evaluateRecipeConflicts(multiReasonDish, complexPrefs), expectedSnapshot);
+
+	// 2. Bounded allergen matcher cache stays accurate across >1,200 arbitrary allergy edits.
+	const tailTargetDish = recipe({
+		id: 'bounded-cache-tail',
+		ingredients: [{ name: 'roasted peanuts', quantity: 1, unit: 'cup' }]
+	});
+	for (let editIndex = 0; editIndex < 1_200; editIndex++) {
+		const res = evaluateRecipeConflicts(tailTargetDish, {
+			diet: 'none',
+			allergies: `syntheticallergen${editIndex}`
+		});
+		assert.equal(res.hasConflict, true);
+		assert.deepEqual(res.unrecognizedAllergens, [`syntheticallergen${editIndex}`]);
+	}
+	assert.deepEqual(evaluateRecipeConflicts(multiReasonDish, complexPrefs), expectedSnapshot);
+
+	// 3. 250-recipe collection with 2,000-character allergies: parity + sub-100ms runtime bound.
+	const twoThousandCharAllergies = `${'kiwi, '.repeat(328)}mango, soy, sesame, milk, peanut`;
+	assert.equal(twoThousandCharAllergies.length, discoveryMod.MAX_ALLERGIES_LENGTH);
+	assert.ok(twoThousandCharAllergies.endsWith('soy, sesame, milk, peanut'));
+
+	const recipes250 = Array.from({ length: 250 }, (_, index) => {
+		const base = seedRecipes[index % seedRecipes.length];
+		return recipe({
+			...base,
+			id: `${base.id}-${index}`,
+			tags: [...base.tags, index % 9 === 0 ? 'free-range chicken' : 'peanut-and-nut-free'],
+			ingredients: [
+				...base.ingredients,
+				...(index === 249 ? [{ name: 'crunchy peanut butter', quantity: 2, unit: 'tbsp' }] : []),
+				...(index % 17 === 0
+					? [{ name: 'non-dairy creamer (sodium caseinate)', quantity: 1, unit: 'tbsp' }]
+					: []),
+				...(index % 19 === 0 ? [{ name: 'rolled oats', quantity: 0.5, unit: 'cup' }] : [])
+			]
+		});
+	});
+
+	const stockedPantry = [
+		pantry('red lentils', 4, 'cup'),
+		pantry('olive oil', 2, 'cup'),
+		pantry('garlic', 6, 'clove')
+	];
+	const benchmarkNow = new Date(2026, 9, 22);
+	const benchmarkPrefs = preferences({
+		cuisines: ['Mediterranean', 'Japanese'],
+		diet: 'vegan',
+		allergies: twoThousandCharAllergies
+	});
+
+	// Warm up V8 JIT and verify exact report semantics on key rows in the 250-recipe set.
+	const warmupRanked = rankRecipes(recipes250, stockedPantry, benchmarkPrefs, benchmarkNow, {
+		includeConflicts: true
+	});
+	const warmupPantryRanked = rankPantryRecipes(
+		recipes250,
+		stockedPantry,
+		benchmarkPrefs,
+		undefined,
+		benchmarkNow
+	);
+	assert.equal(warmupRanked.length, 250);
+	assert.ok(warmupPantryRanked.length > 0);
+	assert.equal(evaluateRecipeConflicts(warmupRanked[0], benchmarkPrefs).hasConflict, false);
+
+	const tailRecipeReport = evaluateRecipeConflicts(recipes250[249], benchmarkPrefs);
+	assert.equal(tailRecipeReport.hasConflict, true);
+	assert.ok(tailRecipeReport.allergenMatches.includes('peanut'));
+
+	const caseinateRecipeReport = evaluateRecipeConflicts(recipes250[17], benchmarkPrefs);
+	assert.equal(caseinateRecipeReport.hasConflict, true);
+	assert.ok(caseinateRecipeReport.dietCategories.includes('dairy'));
+	assert.ok(caseinateRecipeReport.allergenMatches.includes('dairy'));
+
+	const glutenFreePrefs = preferences({
+		diet: 'gluten-free',
+		allergies: twoThousandCharAllergies
+	});
+	evaluateRecipeConflicts(recipes250[19], glutenFreePrefs);
+
+	const conflictStartMs = performance.now();
+	const conflictReports = recipes250.map((item) => evaluateRecipeConflicts(item, benchmarkPrefs));
+	const rankedForDiscover = rankRecipes(recipes250, stockedPantry, benchmarkPrefs, benchmarkNow, {
+		includeConflicts: true
+	});
+	const elapsedMs = performance.now() - conflictStartMs;
+
+	assert.equal(conflictReports.length, 250);
+	assert.deepEqual(
+		rankedForDiscover.map((item) => item.id),
+		warmupRanked.map((item) => item.id)
+	);
+	assert.ok(
+		elapsedMs < 100,
+		`expected 250-recipe vegan + 2,000-char allergy evaluation and ranking under 100ms, got ${elapsedMs.toFixed(2)}ms`
+	);
+});
+
 test('editing a recipe refreshes scheduled weeks and existing recipe scopes independently while keeping manual and checked rows', () => {
 	const now = new Date('2026-10-22T12:00:00Z');
 	const pasta = recipe({
