@@ -2,6 +2,7 @@
 	import { tick } from 'svelte';
 	import { Search, Check, ChevronDown } from '@lucide/svelte';
 	import { revealMotion } from '#lib/motion.ts';
+	import { fieldAria } from '#lib/form-validation.ts';
 	import {
 		PICKER_VISIBLE_LIMIT,
 		activeOptionId,
@@ -16,6 +17,7 @@
 	} from '#lib/search-picker.ts';
 	export type { PickerOption } from '#lib/search-picker.ts';
 	let {
+		id: propId,
 		label,
 		placeholder,
 		options,
@@ -25,8 +27,13 @@
 		compact = false,
 		emptyMessage = 'No matches. Try another provider or model name.',
 		describedBy,
+		error = '',
+		errorId: externalErrorId,
+		invalid = false,
+		alert = false,
 		onselect
 	}: {
+		id?: string;
 		label: string;
 		placeholder: string;
 		options: PickerOption[];
@@ -36,9 +43,23 @@
 		compact?: boolean;
 		emptyMessage?: string;
 		describedBy?: string;
+		error?: string;
+		errorId?: string;
+		invalid?: boolean;
+		alert?: boolean;
 		onselect: (id: string) => void;
 	} = $props();
-	const id = $props.id();
+	const fallbackId = $props.id();
+	let id = $derived(propId || fallbackId);
+	let hasError = $derived(Boolean(error.trim()));
+	let aria = $derived(
+		fieldAria(id, {
+			helpIds: [describedBy],
+			error,
+			errorId: externalErrorId,
+			invalid
+		})
+	);
 	let list = $state<HTMLDivElement>();
 	let open = $state(false);
 	let filtering = $state(false);
@@ -83,18 +104,16 @@
 </script>
 
 <div class="search-picker" class:compact>
-	<label for={id} class:visually-hidden={compact}>{label}</label>
-	<div class="search-control" class:open>
+	<label id={aria.labelId} for={aria.id} class:visually-hidden={compact}>{label}</label>
+	<div class="search-control" class:open class:invalid={aria.invalid}>
 		<Search size={18} aria-hidden="true" />
 		<input
-			{id}
+			{...aria.props}
 			role="combobox"
 			aria-autocomplete="list"
 			aria-expanded={open && !disabled}
 			aria-controls={open && !disabled ? `${id}-list` : undefined}
 			aria-activedescendant={activeOptionId(id, open, disabled, visible, active)}
-			aria-describedby={describedBy}
-			aria-invalid="false"
 			value={resolvePickerValue({ options, value, fallback, query, filtering })}
 			{placeholder}
 			{disabled}
@@ -165,6 +184,9 @@
 				</p>{/if}
 		</div>
 	{/if}
+	{#if hasError}
+		<p class="error field-error" id={aria.errorId} role={alert ? 'alert' : undefined}>{error}</p>
+	{/if}
 </div>
 
 <style>
@@ -206,6 +228,12 @@
 		background: var(--surface);
 		padding: 0 10px;
 		min-height: 44px;
+	}
+	.search-control.invalid {
+		border-color: #b55439;
+	}
+	:global(.dark) .search-control.invalid {
+		border-color: #ffb4a2;
 	}
 	.search-control:focus-within {
 		outline: 2px solid var(--focus-outer);
@@ -331,7 +359,7 @@
 		margin-top: 3px;
 		overflow-wrap: anywhere;
 	}
-	p {
+	.picker-menu p {
 		padding: 12px;
 		margin: 0;
 		font-size: 14px;
