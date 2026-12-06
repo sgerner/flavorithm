@@ -29,6 +29,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as offlineMod from '../src/lib/offline-sync.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
@@ -41,6 +42,7 @@ import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
 import type { PantryDraft, ShoppingItemDraft } from '../src/lib/kitchen-workflows.ts';
 import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
@@ -286,6 +288,25 @@ const pageHookBody = `{
 		openSettings,
 		refreshAISettings,
 		openCookedRecipe,
+		saveGeneratedBatch,
+		applyStagedNutrition,
+		dictate,
+		dictateRecipe,
+		dictateShopping,
+		activateLazyModalsForTest: (markers: {
+			butlerChat: any;
+			recipeDetail: any;
+			recipeEditor: any;
+			aiConnection: any;
+			voiceSettings: any;
+		}) => {
+			ButlerChatComponent = markers.butlerChat;
+			butlerActivated = true;
+			RecipeDetailComponent = markers.recipeDetail;
+			RecipeEditorComponent = markers.recipeEditor;
+			AIConnectionComponent = markers.aiConnection;
+			VoiceSettingsComponent = markers.voiceSettings;
+		},
 		isAIReady
 	}`;
 
@@ -404,10 +425,12 @@ function renderPageSsrHtml(
 		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/offline-sync.ts': offlineMod,
 		'#lib/recipe-scraper.ts': scraperMod,
@@ -424,6 +447,8 @@ function renderPageSsrHtml(
 		'#lib/components/SearchPicker.svelte': noopModule,
 		'#lib/components/StatusRegion.svelte': noopModule,
 		'./StatusRegion.svelte': noopModule,
+		'#lib/components/BasilAvatar.svelte': noopModule,
+		'#lib/components/VoiceSessionBanner.svelte': noopModule,
 		'#lib/components/SyncStatus.svelte': { __esModule: true, default: syncExports.default },
 		'#lib/components/ButlerChat.svelte': markerComponent('butler-chat'),
 		'#lib/components/RecipeDetail.svelte': markerComponent('recipe-detail'),
@@ -444,7 +469,16 @@ function renderPageSsrHtml(
 			if (id in modMap) return modMap[id];
 			throw new Error(`Unexpected SSR import: ${id}`);
 		},
-		__onManagedPageSsrInit: setup,
+		__onManagedPageSsrInit: (api: ManagedPageApi) => {
+			api.activateLazyModalsForTest({
+				butlerChat: (modMap['#lib/components/ButlerChat.svelte'] as any).default,
+				recipeDetail: (modMap['#lib/components/RecipeDetail.svelte'] as any).default,
+				recipeEditor: (modMap['#lib/components/RecipeEditor.svelte'] as any).default,
+				aiConnection: (modMap['#lib/components/AIConnection.svelte'] as any).default,
+				voiceSettings: (modMap['#lib/components/VoiceSettings.svelte'] as any).default
+			});
+			setup(api);
+		},
 		localStorage: storage,
 		sessionStorage: storage,
 		navigator: { onLine: true },
@@ -672,7 +706,7 @@ type ManagedPageApi = {
 		history: Array<{ role: 'user' | 'assistant'; content: string }>,
 		signal?: AbortSignal
 	) => Promise<any>;
-	applyButler: (commands: unknown[], expectedSnapshot: string) => string;
+	applyButler: (commands: unknown[], expectedSnapshot: string) => Promise<string>;
 	openButlerControl: (target: string) => void;
 	askBasilFromRecipe: (recipe: Recipe, servings: number) => void;
 	household: () => Promise<void>;
@@ -686,6 +720,18 @@ type ManagedPageApi = {
 	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
 	refreshAISettings: () => Promise<void>;
 	openCookedRecipe: (recipe: Recipe, servings: number, focusRating: boolean) => void;
+	saveGeneratedBatch: () => void;
+	applyStagedNutrition: () => void;
+	dictate: () => void;
+	dictateRecipe: () => void;
+	dictateShopping: () => void;
+	activateLazyModalsForTest: (markers: {
+		butlerChat: any;
+		recipeDetail: any;
+		recipeEditor: any;
+		aiConnection: any;
+		voiceSettings: any;
+	}) => void;
 	isAIReady: () => boolean;
 };
 
@@ -889,10 +935,12 @@ async function mountManagedHarness(options: {
 		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/offline-sync.ts': offlineMod,
 		'#lib/recipe-scraper.ts': scraperMod,
@@ -905,6 +953,8 @@ async function mountManagedHarness(options: {
 		'#lib/components/MobileDrawer.svelte': { default: noopComponent },
 		'#lib/components/DialogCloseButton.svelte': { default: noopComponent },
 		'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/BasilAvatar.svelte': { default: noopComponent },
+		'#lib/components/VoiceSessionBanner.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
@@ -2121,6 +2171,7 @@ test('SSR locked household view (#107) hides household contents, ButlerChat, ove
 		assert.doesNotMatch(lockedHtml, /Private Truffle Butter/);
 		assert.doesNotMatch(lockedHtml, /Back up my changes/);
 		assert.doesNotMatch(lockedHtml, /data-test-marker="butler-chat"/);
+		assert.doesNotMatch(lockedHtml, /butler-launcher/);
 		assert.doesNotMatch(lockedHtml, /data-test-marker="recipe-detail"/);
 		assert.doesNotMatch(lockedHtml, /data-test-marker="recipe-editor"/);
 	}
@@ -2455,7 +2506,7 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 			() => page.askButler('Mutate my kitchen', []),
 			/Sign in again to view or edit your household kitchen/
 		);
-		assert.throws(
+		await assert.rejects(
 			() =>
 				page.applyButler(
 					[{ action: 'add_shopping', items: [{ name: 'Leak', quantity: 1, unit: 'pc' }] }],
@@ -2465,6 +2516,11 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 		);
 		page.openButlerControl('import');
 		page.askBasilFromRecipe(initialRecipe, 4);
+		page.saveGeneratedBatch();
+		page.applyStagedNutrition();
+		page.dictate();
+		page.dictateRecipe();
+		page.dictateShopping();
 
 		await page.household();
 		await page.refreshHousehold();

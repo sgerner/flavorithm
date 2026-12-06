@@ -107,7 +107,9 @@ export function focusFirstInvalid(container: ParentNode | null | undefined): HTM
 		(details as HTMLDetailsElement).open = true;
 		details = details.parentElement?.closest?.('details') ?? null;
 	}
-	const row = target.closest?.('.field, .draft-ingredient, .draft-step') as HTMLElement | null;
+	const row = target.closest?.(
+		'.field, .search-picker, .draft-ingredient, .draft-step'
+	) as HTMLElement | null;
 	(row ?? target).scrollIntoView?.({ block: 'nearest' });
 	target.focus({ preventScroll: true });
 	return target;
@@ -119,9 +121,9 @@ export function validateMealDate(value: string, minDate?: string): string {
 		return 'Choose a date for this meal.';
 	}
 	if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-		return !/^\d{4}-\d{2}-\d{2}$/.test(trimmed)
-			? 'Choose a date for this meal.'
-			: 'Choose a valid calendar date.';
+		return /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+			? 'Choose a valid calendar date.'
+			: 'Choose a date for this meal.';
 	}
 	if (!parseCalendarDate(value)) {
 		return 'Choose a valid calendar date.';
@@ -148,23 +150,214 @@ export function validateLeftoverServings(value: unknown, plannedServings: number
 	return '';
 }
 
+function parseIPv4Value(address: string): number | null {
+	if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(address)) return null;
+	const parts = address.split('.').map((part) => Number(part));
+	if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+	return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+}
+
+function isPublicIPv4Value(value: number): boolean {
+	const inCidr = (base: number, mask: number) => (value & mask) >>> 0 === base >>> 0;
+	if (
+		inCidr(0x00000000, 0xff000000) || // 0.0.0.0/8
+		inCidr(0x0a000000, 0xff000000) || // 10.0.0.0/8
+		inCidr(0x64400000, 0xffc00000) || // 100.64.0.0/10 (CGNAT)
+		inCidr(0x7f000000, 0xff000000) || // 127.0.0.0/8
+		inCidr(0xa9fe0000, 0xffff0000) || // 169.254.0.0/16
+		inCidr(0xac100000, 0xfff00000) || // 172.16.0.0/12
+		inCidr(0xc0000000, 0xffffff00) || // 192.0.0.0/24
+		inCidr(0xc0000200, 0xffffff00) || // 192.0.2.0/24 (TEST-NET-1)
+		inCidr(0xc0586300, 0xffffff00) || // 192.88.99.0/24 (6to4 relay)
+		inCidr(0xc0a80000, 0xffff0000) || // 192.168.0.0/16
+		inCidr(0xc6120000, 0xfffe0000) || // 198.18.0.0/15
+		inCidr(0xc6336400, 0xffffff00) || // 198.51.100.0/24 (TEST-NET-2)
+		inCidr(0xcb007100, 0xffffff00) || // 203.0.113.0/24 (TEST-NET-3)
+		inCidr(0xe0000000, 0xf0000000) || // 224.0.0.0/4 (multicast)
+		inCidr(0xf0000000, 0xf0000000) // 240.0.0.0/4 (reserved/broadcast)
+	) {
+		return false;
+	}
+	return true;
+}
+
+function parseIPv6Words(address: string): number[] | null {
+	if (!address || address.includes('%')) return null;
+	const halves = address.split('::');
+	if (halves.length > 2) return null;
+
+	const expand = (part: string): number[] | null => {
+		if (!part) return [];
+		const tokens = part.split(':');
+		const words: number[] = [];
+		for (let i = 0; i < tokens.length; i++) {
+			const token = tokens[i];
+			if (i === tokens.length - 1 && token.includes('.')) {
+				const ipv4 = parseIPv4Value(token);
+				if (ipv4 === null) return null;
+				words.push((ipv4 >>> 16) & 0xffff, ipv4 & 0xffff);
+			} else {
+				if (!/^[0-9a-f]{1,4}$/i.test(token)) return null;
+				words.push(Number.parseInt(token, 16));
+			}
+		}
+		return words;
+	};
+
+	if (halves.length === 2) {
+		const head = expand(halves[0]);
+		const tail = expand(halves[1]);
+		if (!head || !tail || head.length + tail.length >= 8) return null;
+		return [...head, ...Array<number>(8 - head.length - tail.length).fill(0), ...tail];
+	}
+	const words = expand(halves[0]);
+	if (!words || words.length !== 8) return null;
+	return words;
+}
+
+function isPublicIPv6Words(words: number[]): boolean {
+	// Global unicast 2000::/3 excluding documentation (2001:db8::/32), Teredo (2001::/32), and 6to4 (2002::/16).
+	if (words[0] < 0x2000 || words[0] > 0x3fff) return false;
+	if (words[0] === 0x2001 && words[1] === 0x0db8) return false;
+	if (words[0] === 0x2001 && words[1] === 0x0000) return false;
+	if (words[0] === 0x2002) return false;
+	return true;
+}
+
 export function validateRecipeLink(value: string): string {
 	const trimmed = value.trim();
 	if (!trimmed) return '';
 	if (trimmed.length > 2_048) {
-		return 'Keep the recipe link under 2,048 characters.';
+		return 'Keep the public https:// recipe link under 2,048 characters.';
 	}
 	const extracted = extractRecipeUrlFromText(trimmed);
-	if (extracted.hasUnsupportedScheme || extracted.urlCount === 0) {
-		return 'Enter a valid http:// or https:// recipe link, or leave it blank.';
-	}
 	if (extracted.urlCount > 1) {
-		return 'Enter a single http:// or https:// recipe link.';
+		return 'Enter a single public https:// recipe link.';
 	}
 	if (!extracted.url) {
-		return 'Enter a valid http:// or https:// recipe link, or leave it blank.';
+		if (extracted.hasUnsupportedScheme) {
+			return 'Enter a public https:// recipe link. HTTP and other schemes are not supported.';
+		}
+		return 'Enter a valid public https:// recipe link, or leave it blank.';
+	}
+	let parsed: URL;
+	try {
+		parsed = new URL(extracted.url);
+	} catch {
+		return 'Enter a valid public https:// recipe link, or leave it blank.';
+	}
+	if (parsed.protocol !== 'https:') {
+		return 'Enter a public https:// recipe link. HTTP and other schemes are not supported.';
+	}
+	if (parsed.username || parsed.password) {
+		return 'Enter a public https:// recipe link without embedded credentials.';
+	}
+	if (parsed.port) {
+		return 'Enter a public https:// recipe link on the standard HTTPS port.';
+	}
+	const rawHostname = parsed.hostname.toLowerCase();
+	const isBracketedIPv6 = rawHostname.startsWith('[') && rawHostname.endsWith(']');
+	const hostname = isBracketedIPv6 ? rawHostname.slice(1, -1) : rawHostname;
+	if (
+		!hostname ||
+		hostname.endsWith('.') ||
+		hostname === 'localhost' ||
+		hostname.endsWith('.localhost') ||
+		hostname.endsWith('.local')
+	) {
+		return 'Enter a public https:// recipe link. Local and private network addresses cannot be fetched.';
+	}
+	if (isBracketedIPv6 || hostname.includes(':')) {
+		const words = parseIPv6Words(hostname);
+		if (!words || !isPublicIPv6Words(words)) {
+			return 'Enter a public https:// recipe link. Local and private network addresses cannot be fetched.';
+		}
+		return '';
+	}
+	const ipv4 = parseIPv4Value(hostname);
+	if (ipv4 !== null && !isPublicIPv4Value(ipv4)) {
+		return 'Enter a public https:// recipe link. Local and private network addresses cannot be fetched.';
 	}
 	return '';
+}
+
+export const MAX_THINKING_BUDGET_TOKENS = 32_768;
+
+export function validateThinkingBudget(
+	value: string | number | null | undefined,
+	bounds?: { budgetMin?: number; budgetMax?: number } | null,
+	options?: { enabled?: boolean; badInput?: boolean }
+): string {
+	if (options?.enabled === false) return '';
+	const min = bounds?.budgetMin ?? 0;
+	const max = Math.min(bounds?.budgetMax ?? MAX_THINKING_BUDGET_TOKENS, MAX_THINKING_BUDGET_TOKENS);
+	const rangeMessage = `Enter a whole number from ${min.toLocaleString('en-US')} to ${max.toLocaleString('en-US')} tokens.`;
+	if (options?.badInput) {
+		return bounds !== undefined && (bounds === null || bounds.budgetMin === undefined)
+			? 'This model does not support a custom thinking budget.'
+			: rangeMessage;
+	}
+	if (value === undefined || value === null) return '';
+	if (typeof value === 'string') {
+		const trimmed = value.trim();
+		if (!trimmed) return '';
+		if (bounds !== undefined && (bounds === null || bounds.budgetMin === undefined)) {
+			return 'This model does not support a custom thinking budget.';
+		}
+		if (!/^-?\d+$/.test(trimmed)) return rangeMessage;
+		const parsed = Number(trimmed);
+		if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) return rangeMessage;
+		return '';
+	}
+	if (bounds !== undefined && (bounds === null || bounds.budgetMin === undefined)) {
+		return 'This model does not support a custom thinking budget.';
+	}
+	if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
+		return rangeMessage;
+	}
+	return '';
+}
+
+export type AuthServerErrorTargets = {
+	name: boolean;
+	email: boolean;
+	password: boolean;
+};
+
+export function classifyAuthServerError(
+	authMode: 'register' | 'login' | string,
+	error: string,
+	status?: number | null
+): AuthServerErrorTargets {
+	const none: AuthServerErrorTargets = { name: false, email: false, password: false };
+	const trimmed = error.trim();
+	if (!trimmed) return none;
+	if (status === 429 || /too many|rate limit|try again later/i.test(trimmed)) {
+		return none;
+	}
+	if (authMode !== 'register') {
+		if (status && status >= 403) return none;
+		return { name: false, email: true, password: true };
+	}
+	if (status === 409) {
+		return { name: false, email: true, password: false };
+	}
+	if (status && status >= 403) {
+		return none;
+	}
+	const mentionsEmail = /\bemail\b/i.test(trimmed);
+	const mentionsPassword = /\bpassword\b/i.test(trimmed);
+	const mentionsName = /\bname\b/i.test(trimmed);
+	if (mentionsPassword && !mentionsEmail && !mentionsName) {
+		return { name: false, email: false, password: true };
+	}
+	if (mentionsEmail && !mentionsPassword && !mentionsName) {
+		return { name: false, email: true, password: false };
+	}
+	if (mentionsName && !mentionsEmail && !mentionsPassword) {
+		return { name: true, email: false, password: false };
+	}
+	return none;
 }
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -245,16 +438,24 @@ export function validatePantryDraft(draft: {
 
 export function validatePantryInput(value: string): string {
 	const bounded = value.slice(0, 20_000);
-	let hasToken = false;
-	for (const segment of splitIngredientSegments(bounded)) {
+	const segments = splitIngredientSegments(bounded);
+	let nonEmptyCount = 0;
+	for (const segment of segments) {
+		if (segment.trim()) nonEmptyCount += 1;
+	}
+	if (nonEmptyCount === 0) {
+		return 'Enter at least one ingredient to add to your pantry.';
+	}
+	let index = 0;
+	for (const segment of segments) {
 		const trimmed = segment.trim();
 		if (!trimmed) continue;
-		hasToken = true;
-		if (parseIngredientLine(trimmed)) return '';
+		const normalized =
+			nonEmptyCount > 1 && index > 0 ? trimmed.replace(/^([-*•]\s+)?and\s+/i, '$1') : trimmed;
+		index += 1;
+		if (parseIngredientLine(normalized)) return '';
 	}
-	return hasToken
-		? 'Enter at least one valid ingredient with a quantity above zero.'
-		: 'Enter at least one ingredient to add to your pantry.';
+	return 'Enter at least one valid ingredient with a quantity above zero.';
 }
 
 export function validateInviteCode(value: string): string {
