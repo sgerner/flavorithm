@@ -1945,7 +1945,11 @@ test('rejects stopped dead|healthy and exited|healthy containers and stops polli
 				`Expected terminal failure state=${tc.expectedState} for ${tc.label}`
 			);
 			assert.match(res.stdout, /Rollback to .* succeeded/);
-			assert.match(res.stderr, new RegExp(`crash-output:${tc.label.replace('|', '\\|')}`));
+			assert.equal(
+				res.stderr.includes(`crash-output:${tc.label}`),
+				true,
+				`Expected crash output for ${tc.label} in stderr`
+			);
 			assert.deepEqual(h.readDeployedState(), initialState);
 			assert.equal(h.readDockerState().tags['flavorithm:rollback'], initialState.image);
 
