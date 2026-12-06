@@ -1,6 +1,6 @@
 import { prefixSafeLabel } from '#lib/aria-labels.ts';
-import { COVER_PATH } from '#lib/cover-upload.ts';
 import {
+	COVER_PATH,
 	parseIngredientLine,
 	parseIngredientLines,
 	splitIngredientSegments,
@@ -8,12 +8,8 @@ import {
 } from '#lib/domain.ts';
 import {
 	classifyIngredientSourceLine,
-	classifyStepSourceLine,
-	isSectionHeaderLine,
-	isStepsSectionHeading,
-	normalizeSteps,
-	normalizeStepsAndSections,
-	parseRecipeIngredientLine
+	parseRecipeIngredientLine,
+	parseStepSourceLines
 } from '#lib/recipe-scraper.ts';
 import type { Recipe, RecipeIngredient } from '#lib/types.ts';
 
@@ -435,38 +431,14 @@ export type PasteStepsResult =
 	| { ok: false; error: string };
 
 export function parsePastedSteps(rawText: string): string[] {
-	const lines = rawText
-		.slice(0, 20_000)
-		.split(/\r?\n/)
-		.filter((line) => !isSectionHeaderLine(line) && !isStepsSectionHeading(line));
-	return normalizeSteps(lines, Number.MAX_SAFE_INTEGER);
+	return parseStepSourceLines(rawText.slice(0, 20_000).split(/\r?\n/)).steps;
 }
 
 function parsePastedStepsAndSections(rawText: string): {
 	steps: string[];
 	stepSections: string[];
 } {
-	const rawSteps: string[] = [];
-	const rawSections: string[] = [];
-	let currentSection = '';
-	for (const line of rawText.slice(0, 20_000).split(/\r?\n/)) {
-		const classified = classifyStepSourceLine(line);
-		if (classified.kind === 'skip') continue;
-		if (classified.kind === 'section') {
-			currentSection = classified.section;
-			continue;
-		}
-		rawSteps.push(classified.line);
-		rawSections.push(currentSection);
-	}
-	const normalized = normalizeStepsAndSections(rawSteps, rawSections, Number.MAX_SAFE_INTEGER);
-	return {
-		steps: normalized.steps,
-		stepSections: Array.from(
-			{ length: normalized.steps.length },
-			(_, i) => normalized.stepSections?.[i] ?? ''
-		)
-	};
+	return parseStepSourceLines(rawText.slice(0, 20_000).split(/\r?\n/));
 }
 
 export function applyPastedSteps(

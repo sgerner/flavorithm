@@ -31,6 +31,7 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci --ignore-scripts
+      - run: npx svelte-kit sync
       - name: Project Svelte components for CodeQL
         run: node scripts/project-svelte-for-codeql.mjs
       - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5

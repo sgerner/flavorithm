@@ -10,7 +10,7 @@ import {
 	writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import ts from 'typescript';
 import {
@@ -21,6 +21,64 @@ import {
 
 const repoRoot = resolve('.');
 const scriptPath = resolve(repoRoot, 'scripts/project-svelte-for-codeql.mjs');
+const svelteKitCliPath = resolve(repoRoot, 'node_modules/@sveltejs/kit/svelte-kit.js');
+
+function ensureSvelteKitSynced(): void {
+	const routeTypesPath = join(repoRoot, '.svelte-kit/types/src/routes/$types.d.ts');
+	if (existsSync(routeTypesPath)) return;
+	const syncRun = spawnSync(process.execPath, [svelteKitCliPath, 'sync'], {
+		cwd: repoRoot,
+		encoding: 'utf8'
+	});
+	assert.equal(
+		syncRun.status,
+		0,
+		`svelte-kit sync failed (status=${String(syncRun.status)}): ${syncRun.stderr}`
+	);
+}
+
+function makeRepoCacheTempDir(prefix: string): string {
+	const cacheRoot = join(repoRoot, 'node_modules', '.cache');
+	mkdirSync(cacheRoot, { recursive: true });
+	return mkdtempSync(join(cacheRoot, prefix));
+}
+
+function loadRepoCompilerOptions(): ts.CompilerOptions {
+	ensureSvelteKitSynced();
+	const configPath = ts.findConfigFile(repoRoot, ts.sys.fileExists, 'tsconfig.json');
+	assert.ok(configPath, 'Expected tsconfig.json at repository root');
+	const configFile = ts.readConfigFile(configPath, ts.sys.readFile);
+	assert.equal(configFile.error, undefined, 'Expected tsconfig.json to parse without errors');
+	const parsed = ts.parseJsonConfigFileContent(configFile.config, ts.sys, repoRoot);
+	assert.equal(parsed.errors.length, 0, 'Expected tsconfig.json options to validate cleanly');
+	return parsed.options;
+}
+
+function assertZeroProgramDiagnostics(
+	rootFiles: readonly string[],
+	options = loadRepoCompilerOptions()
+): ts.Program {
+	const program = ts.createProgram([...rootFiles], options);
+	const diagnostics = ts.getPreEmitDiagnostics(program);
+	assert.equal(
+		diagnostics.length,
+		0,
+		`Expected zero TypeScript syntactic/semantic diagnostics across ${rootFiles.length} projected module(s), got:\n${diagnostics
+			.map((diag) => {
+				const relFile = diag.file
+					? relative(repoRoot, diag.file.fileName).replaceAll('\\', '/')
+					: '<global>';
+				const pos =
+					diag.file && diag.start !== undefined
+						? diag.file.getLineAndCharacterOfPosition(diag.start)
+						: null;
+				const loc = pos ? `:${pos.line + 1}:${pos.character + 1}` : '';
+				return `${relFile}${loc} TS${diag.code}: ${ts.flattenDiagnosticMessageText(diag.messageText, ' ')}`;
+			})
+			.join('\n')}`
+	);
+	return program;
+}
 
 function parseValidTypeScript(code: string, fileName = 'projected.svelte.ts'): ts.SourceFile {
 	const sourceFile = ts.createSourceFile(
@@ -67,7 +125,8 @@ function isAssignmentExpression(
 	return ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken;
 }
 
-test('CLI projects every .svelte file in src/ to valid unminified TypeScript and removes stale outputs', () => {
+test('CLI projects every .svelte file in src/ to type-valid unminified TypeScript and removes stale outputs', () => {
+	ensureSvelteKitSynced();
 	const svelteSources = globSync('src/**/*.svelte', { cwd: repoRoot })
 		.map((entry) => entry.replaceAll('\\', '/'))
 		.sort();
@@ -76,7 +135,7 @@ test('CLI projects every .svelte file in src/ to valid unminified TypeScript and
 		`Expected at least 21 .svelte files in src/, found ${svelteSources.length}`
 	);
 
-	const tempOutDir = mkdtempSync(join(tmpdir(), 'flavorithm-codeql-svelte-'));
+	const tempOutDir = makeRepoCacheTempDir('flavorithm-codeql-svelte-');
 	try {
 		writeFileSync(
 			join(tempOutDir, '.flavorithm-codeql-projection'),
@@ -114,8 +173,10 @@ test('CLI projects every .svelte file in src/ to valid unminified TypeScript and
 			svelteSources.map((entry) => `${entry}.ts`)
 		);
 
+		const absProjectedFiles: string[] = [];
 		for (const relTsPath of projectedFiles) {
 			const fullPath = join(tempOutDir, relTsPath);
+			absProjectedFiles.push(fullPath);
 			const content = readFileSync(fullPath, 'utf8');
 			assert.doesNotMatch(
 				content,
@@ -126,6 +187,8 @@ test('CLI projects every .svelte file in src/ to valid unminified TypeScript and
 			assert.ok(lineCount > 20, `Expected unminified multi-line output in ${relTsPath}`);
 			parseValidTypeScript(content, relTsPath);
 		}
+
+		assertZeroProgramDiagnostics(absProjectedFiles);
 	} finally {
 		rmSync(tempOutDir, { recursive: true, force: true });
 	}
@@ -172,8 +235,8 @@ test('refuses to clean non-owned output directories, unrelated files, and source
 	}
 });
 
-test('real repository components preserve module and instance scripts and map dynamic elements and URLs to DOM sinks', () => {
-	const tempOutDir = mkdtempSync(join(tmpdir(), 'flavorithm-codeql-real-'));
+test('real repository components preserve module and instance scripts, store bindings, component exports, and DOM sinks', () => {
+	const tempOutDir = makeRepoCacheTempDir('flavorithm-codeql-real-');
 	try {
 		const { sourceFiles, outputFiles } = projectSvelteDirectory({
 			rootDir: repoRoot,
@@ -235,12 +298,19 @@ test('real repository components preserve module and instance scripts and map dy
 			);
 		}
 		assert.match(aiConnectionTs, /fetch\('\/api\/connections\/chatgpt'/);
+		assert.match(aiConnectionTs, /import FormField from '\.\/FormField\.svelte\.ts';/);
 
-		// 3. +page.svelte: <script module>, <script lang="ts">, window.location.assign, localStorage.setItem, getter/setter bind:
+		// 3. +page.svelte: <script module>, ./$types rewrite, component bind:this, DOM sinks
 		const pageTs = readFileSync(join(tempOutDir, 'src/routes/+page.svelte.ts'), 'utf8');
 		const pageSf = parseValidTypeScript(pageTs, '+page.svelte.ts');
 		assert.match(pageTs, /const COOKED_HISTORY_PAGE_SIZE = 20;/);
 		assert.match(pageTs, /function formatCompletedDate\(/);
+		assert.match(pageTs, /\.svelte-kit\/types\/src\/routes\/\$types'/);
+		assert.match(
+			pageTs,
+			/import StatusRegion from '\.\.\/lib\/components\/StatusRegion\.svelte\.ts';/
+		);
+		assert.match(pageTs, /butlerChat = ButlerChatComponent\(\{/);
 		const pageCalls = collectAstNodes(pageSf, ts.isCallExpression).map((call) =>
 			call.expression.getText(pageSf)
 		);
@@ -257,7 +327,7 @@ test('real repository components preserve module and instance scripts and map dy
 			'Expected +page.svelte projection to preserve window.open sink'
 		);
 
-		// 4. RecipeImport.svelte: <script module> export + <script lang="ts"> import + {@const}
+		// 4. RecipeImport.svelte & ButlerChat.svelte & +layout.svelte & StatusRegion.svelte
 		const recipeImportTs = readFileSync(
 			join(tempOutDir, 'src/lib/components/RecipeImport.svelte.ts'),
 			'utf8'
@@ -268,6 +338,32 @@ test('real repository components preserve module and instance scripts and map dy
 			/export \{ emptyImportSession, type ImportSession \} from '#lib\/import-session\.ts';/
 		);
 		assert.match(recipeImportTs, /const draft = session\.draft!;/);
+		assert.match(recipeImportTs, /return \{ hasUnappliedInput, requestClose, handleEscape \};/);
+		assert.match(recipeImportTs, /export default __svelteComponent;/);
+
+		const butlerChatTs = readFileSync(
+			join(tempOutDir, 'src/lib/components/ButlerChat.svelte.ts'),
+			'utf8'
+		);
+		assert.match(butlerChatTs, /return \{ close, reopen \};/);
+		assert.match(butlerChatTs, /type __svelteComponent = ReturnType<typeof __svelteComponent>;/);
+
+		const layoutTs = readFileSync(join(tempOutDir, 'src/routes/+layout.svelte.ts'), 'utf8');
+		assert.doesNotMatch(layoutTs, /app\.css/);
+		assert.match(
+			layoutTs,
+			/import BoundaryFallback from '\.\.\/lib\/components\/BoundaryFallback\.svelte\.ts';/
+		);
+
+		const statusRegionTs = readFileSync(
+			join(tempOutDir, 'src/lib/components/StatusRegion.svelte.ts'),
+			'utf8'
+		);
+		assert.match(statusRegionTs, /let \$statusStore = __svelte_store_get\(statusStore\);/);
+		assert.ok(
+			(statusRegionTs.match(/\$statusStore\./g) ?? []).length >= 12,
+			'Expected StatusRegion projection to preserve all $statusStore reads'
+		);
 	} finally {
 		rmSync(tempOutDir, { recursive: true, force: true });
 	}
@@ -468,6 +564,230 @@ test('synthetic XSS, open-redirect, and cleartext-storage probes emit valid DOM 
 		),
 		'Expected bind:value={providerApiKey} to write DOM .value back into providerApiKey'
 	);
+});
+
+test('cross-component props, bind:this exports, generics, stores, Svelte 5 templates, and SVG sinks typecheck cleanly', () => {
+	const fixtureRoot = makeRepoCacheTempDir('flavorithm-codeql-fixture-');
+	try {
+		const srcDir = join(fixtureRoot, 'src');
+		const outDir = join(fixtureRoot, 'codeql-svelte');
+		mkdirSync(join(srcDir, 'lib/components'), { recursive: true });
+		mkdirSync(join(srcDir, 'routes'), { recursive: true });
+
+		writeFileSync(join(srcDir, 'app.css'), ':root { color-scheme: light dark; }\n', 'utf8');
+		writeFileSync(
+			join(srcDir, 'lib/store-fixture.ts'),
+			[
+				'export type ReadableLike<T> = { subscribe: (run: (value: T) => void) => () => void };',
+				'export const externalUrlStore: ReadableLike<{ href: string; html: string }> = {',
+				'\tsubscribe(run) {',
+				'\t\trun({ href: window.location.hash.slice(1), html: "<b>notice</b>" });',
+				'\t\treturn () => {};',
+				'\t}',
+				'};',
+				'export function normalizeUrl(raw: string): string {',
+				'\treturn raw.trim();',
+				'}'
+			].join('\n'),
+			'utf8'
+		);
+
+		writeFileSync(
+			join(srcDir, 'lib/components/ChildSink.svelte'),
+			`
+<script module lang="ts">
+	export const CHILD_KIND = 'sink';
+</script>
+
+<script lang="ts">
+	import type { Snippet } from 'svelte';
+	import type { ReadableLike } from '../store-fixture.ts';
+
+	let {
+		targetUrl,
+		rawHtml,
+		propStore,
+		row
+	}: {
+		targetUrl: string;
+		rawHtml: string;
+		propStore: ReadableLike<string>;
+		row?: Snippet<[{ label: string }]>;
+	} = $props();
+
+	const localStore: ReadableLike<string> = {
+		subscribe(run) {
+			run(targetUrl);
+			return () => {};
+		}
+	};
+
+	export function navigateTo(nextUrl: string): void {
+		window.location.assign(nextUrl);
+	}
+</script>
+
+<a href={targetUrl}>{@html rawHtml}</a>
+<a href={$propStore}>{$localStore}</a>
+{#if row}
+	{@render row({ label: CHILD_KIND })}
+{/if}
+`,
+			'utf8'
+		);
+
+		writeFileSync(
+			join(srcDir, 'lib/components/GenericList.svelte'),
+			`
+<script lang="ts" generics="T extends { id: string; href: string }, Extra = number">
+	type Props = {
+		items: ArrayLike<T>;
+		extra?: Extra;
+	};
+	let { items, extra }: Props = $props();
+
+	export function countItems(): number {
+		return items.length;
+	}
+</script>
+
+{#each items as entry: T, index}
+	{@const resolvedHref =
+		entry.href // trailing comment inside const tag
+	}
+	{@const badgeText = (String(extra ?? index))}
+	<a href={resolvedHref} data-badge={badgeText}>{entry.id}</a>
+{/each}
+`,
+			'utf8'
+		);
+
+		writeFileSync(
+			join(srcDir, 'routes/+page.svelte'),
+			`
+<script lang="ts">
+	import '../app.css';
+	import { externalUrlStore, normalizeUrl, type ReadableLike } from '$lib/store-fixture.ts';
+	import ChildSink, { CHILD_KIND } from '$lib/components/ChildSink.svelte';
+	import type ChildSinkInstance from '$lib/components/ChildSink.svelte';
+	import GenericList from '../lib/components/GenericList.svelte';
+
+	let childRef = $state<ChildSinkInstance>();
+	let listRef = $state<GenericList<{ id: string; href: string }>>();
+	let maybeConfig = $state<{ endpoint: string } | null>({ endpoint: 'https://example.com/hook' });
+
+	const query = new URLSearchParams(window.location.search);
+	const untrustedUrl = normalizeUrl(query.get('url') ?? $externalUrlStore.href);
+	const propStore: ReadableLike<string> = {
+		subscribe(run) {
+			run(untrustedUrl);
+			return () => {};
+		}
+	};
+	const arrayLikeItems: ArrayLike<{ id: string; href: string }> = {
+		length: 1,
+		0: { id: CHILD_KIND, href: untrustedUrl }
+	};
+
+	function triggerChildRedirect() {
+		childRef?.navigateTo(untrustedUrl);
+		void listRef?.countItems();
+	}
+</script>
+
+{#if maybeConfig}
+	<ChildSink
+		bind:this={childRef}
+		targetUrl={untrustedUrl}
+		rawHtml={$externalUrlStore.html}
+		{propStore}
+	>
+		{#snippet row(item)}
+			<a href={maybeConfig.endpoint}>{item.label}</a>
+		{/snippet}
+	</ChildSink>
+{/if}
+
+<GenericList bind:this={listRef} items={arrayLikeItems} extra={1} />
+<button type="button" onclick={triggerChildRedirect}>Go</button>
+
+<svg viewBox="0 0 10 10">
+	<use href={untrustedUrl} xlink:href={untrustedUrl} />
+	<image href={untrustedUrl} xlink:href={untrustedUrl} />
+	<feImage href={untrustedUrl} />
+	<animate href={untrustedUrl} />
+	<mpath href={untrustedUrl} />
+	<set href={untrustedUrl} />
+</svg>
+`,
+			'utf8'
+		);
+
+		const { outputFiles } = projectSvelteDirectory({
+			rootDir: fixtureRoot,
+			srcDir: 'src',
+			outDir: 'codeql-svelte'
+		});
+		assert.equal(outputFiles.length, 3);
+		assertZeroProgramDiagnostics(outputFiles);
+
+		const childTs = readFileSync(join(outDir, 'src/lib/components/ChildSink.svelte.ts'), 'utf8');
+		const propDeclIdx = childTs.indexOf('= __svelte_input_props;');
+		const propStoreSubIdx = childTs.indexOf('let $propStore = __svelte_store_get(propStore);');
+		const localDeclIdx = childTs.indexOf('const localStore:');
+		const localStoreSubIdx = childTs.indexOf('let $localStore = __svelte_store_get(localStore);');
+		assert.ok(
+			propStoreSubIdx > propDeclIdx && propDeclIdx !== -1,
+			'Expected $propStore binding to be emitted after $props() declaration to avoid TDZ'
+		);
+		assert.ok(
+			localStoreSubIdx > localDeclIdx && localDeclIdx !== -1,
+			'Expected $localStore binding to be emitted after localStore declaration to avoid TDZ'
+		);
+
+		const genericTs = readFileSync(
+			join(outDir, 'src/lib/components/GenericList.svelte.ts'),
+			'utf8'
+		);
+		assert.match(
+			genericTs,
+			/function __svelteComponent<T extends \{ id: string; href: string \}, Extra = number>\(/
+		);
+		assert.match(genericTs, /for \(const __svelte_item_\d+ of __svelte_each\(\(items\)\)\)/);
+		assert.match(genericTs, /const entry: T = __svelte_item_\d+;/);
+		assert.match(genericTs, /\/\/ trailing comment inside const tag\n\s*;/);
+
+		const pageTs = readFileSync(join(outDir, 'src/routes/+page.svelte.ts'), 'utf8');
+		assert.doesNotMatch(pageTs, /app\.css/);
+		assert.match(pageTs, /let \$externalUrlStore = __svelte_store_get\(externalUrlStore\);/);
+		assert.match(pageTs, /childRef = ChildSink\(\{/);
+		assert.match(pageTs, /listRef = GenericList\(\{/);
+
+		const pageSf = parseValidTypeScript(pageTs, '+page.svelte.ts');
+		const svgSetAttrCalls = collectAstNodes(pageSf, ts.isCallExpression).filter(
+			(call) =>
+				ts.isPropertyAccessExpression(call.expression) &&
+				call.expression.name.text === 'setAttribute' &&
+				(call.arguments[0]?.getText(pageSf) === '"href"' ||
+					call.arguments[0]?.getText(pageSf) === '"xlink:href"')
+		);
+		assert.equal(
+			svgSetAttrCalls.length,
+			8,
+			'Expected 8 uncoerced SVG href/xlink:href setAttribute calls across use, image, feImage, animate, mpath, and set'
+		);
+		for (const call of svgSetAttrCalls) {
+			const argText = call.arguments[1]?.getText(pageSf) ?? '';
+			assert.doesNotMatch(
+				argText,
+				/^String\(/,
+				`Expected SVG sink setAttribute value to avoid String(...) coercion, got: ${argText}`
+			);
+			assert.match(argText, /\(untrustedUrl\) as string/);
+		}
+	} finally {
+		rmSync(fixtureRoot, { recursive: true, force: true });
+	}
 });
 
 test('AwaitBlock, SvelteElement literal tag, interpolated attributes, and CLI argument parser handle edge cases', () => {
