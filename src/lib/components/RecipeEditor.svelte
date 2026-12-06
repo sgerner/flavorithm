@@ -32,6 +32,7 @@
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
 		moveDraftItem,
+		normalizeOptionalMinutes,
 		parseDraftIngredientQuantity,
 		parseDraftTags
 	} from '#lib/recipe-draft.ts';
@@ -474,11 +475,21 @@
 		}));
 		const steps = draft.steps.map((step) => step.trim()).filter(Boolean);
 		const image = draft.image.trim();
-		const { source: rawSource, sourceName: rawSourceName, ...restDraft } = draft;
+		const prepTime = normalizeOptionalMinutes(draft.prepTime);
+		const cookTime = normalizeOptionalMinutes(draft.cookTime);
+		const {
+			prepTime: _rawPrep,
+			cookTime: _rawCook,
+			source: rawSource,
+			sourceName: rawSourceName,
+			...restDraft
+		} = draft;
 		const source = typeof rawSource === 'string' ? rawSource.trim() : '';
 		const sourceName = typeof rawSourceName === 'string' ? rawSourceName.trim().slice(0, 200) : '';
 		const validated = cloneRecipe({
 			...restDraft,
+			...(prepTime !== undefined ? { prepTime } : {}),
+			...(cookTime !== undefined ? { cookTime } : {}),
 			...(source ? { source } : {}),
 			...(sourceName ? { sourceName } : {}),
 			title,
@@ -617,6 +628,32 @@
 			<FormField id="editor-title" class="draft-title" label="Title" error={validation.title}>
 				{#snippet children(field)}
 					<input bind:value={draft.title} maxlength="200" {...field} />
+				{/snippet}
+			</FormField>
+			<FormField id="editor-prep-time" label="Prep time (minutes)" error={validation.prepTime}>
+				{#snippet children(field)}
+					<input
+						type="number"
+						bind:value={draft.prepTime}
+						min="0"
+						max="100000"
+						step="1"
+						placeholder="Optional"
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
+			<FormField id="editor-cook-time" label="Cook time (minutes)" error={validation.cookTime}>
+				{#snippet children(field)}
+					<input
+						type="number"
+						bind:value={draft.cookTime}
+						min="0"
+						max="100000"
+						step="1"
+						placeholder="Optional"
+						{...field}
+					/>
 				{/snippet}
 			</FormField>
 			<FormField id="editor-time" label="Time (minutes)" error={validation.time}>

@@ -5,6 +5,7 @@ import {
 	parseIngredientLine,
 	unitInfo
 } from './domain.ts';
+import { clampSubTimesWithinMax, recipeHandsOnTime } from './recipe-draft.ts';
 import type { Recipe, RecipeIngredient } from './types.ts';
 
 export type ScrapedRecipeMetadata = {
@@ -13,6 +14,8 @@ export type ScrapedRecipeMetadata = {
 	image: string;
 	yield: string;
 	time: number;
+	prepTime?: number;
+	cookTime?: number;
 	difficulty?: string;
 	cuisine?: string;
 	sourceName?: string;
@@ -1753,9 +1756,13 @@ export function buildStructuredRecipeDraft(
 
 	const notes: string[] = [...(options?.extraAssumptions ?? [])];
 
+	const { prepTime, cookTime } = clampSubTimesWithinMax(source.prepTime, source.cookTime);
+	const combinedSubTimes =
+		prepTime !== undefined || cookTime !== undefined ? (prepTime ?? 0) + (cookTime ?? 0) : 0;
 	const rawTime = Number.isFinite(source.time) ? Math.round(source.time) : 0;
-	const time = rawTime > 0 ? Math.min(100_000, rawTime) : DEFAULT_TIME_MINUTES;
-	if (rawTime <= 0) {
+	const effectiveRawTime = Math.max(rawTime, combinedSubTimes);
+	const time = effectiveRawTime > 0 ? Math.min(100_000, effectiveRawTime) : DEFAULT_TIME_MINUTES;
+	if (effectiveRawTime <= 0) {
 		notes.push(
 			`Cooking time was not listed ${sourceLabel}; defaulted to ${DEFAULT_TIME_MINUTES} minutes.`
 		);
@@ -1824,11 +1831,20 @@ export function buildStructuredRecipeDraft(
 				.filter(Boolean)
 		)
 	].slice(0, 30);
+	const handsOnMinutes = recipeHandsOnTime({
+		time,
+		prepTime,
+		cookTime,
+		title,
+		description,
+		tags,
+		steps
+	});
 	const difficulty =
 		decodeRecipeText(source.difficulty ?? '')
 			.replace(/\s+/g, ' ')
 			.trim()
-			.slice(0, 80) || inferDifficulty(time, steps.length, ingredients.length);
+			.slice(0, 80) || inferDifficulty(handsOnMinutes, steps.length, ingredients.length);
 	const sourceName = decodeRecipeText(source.sourceName ?? '')
 		.replace(/\s+/g, ' ')
 		.trim()
@@ -1862,6 +1878,8 @@ export function buildStructuredRecipeDraft(
 			description,
 			image: safeHttpsImage(source.image),
 			time,
+			...(prepTime !== undefined ? { prepTime } : {}),
+			...(cookTime !== undefined ? { cookTime } : {}),
 			servings,
 			difficulty,
 			cuisine,
@@ -1946,28 +1964,40 @@ function looksLikeMeasuredIngredientLine(line: string): boolean {
 	return false;
 }
 
-function parseDurationMinutes(value: string): number {
+function parseOptionalDurationMinutes(value: string): number | undefined {
 	const trimmed = value.trim().slice(0, 120);
-	if (!trimmed) return 0;
+	if (!trimmed) return undefined;
 	let total = 0;
+	let matched = false;
 	const hourMatch = /(?<!\d)(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|hr|h)\b/i.exec(trimmed);
 	if (hourMatch) {
 		const hours = Number(hourMatch[1]);
-		if (Number.isFinite(hours) && hours > 0) total += hours * 60;
+		if (Number.isFinite(hours) && hours >= 0) {
+			total += hours * 60;
+			matched = true;
+		}
 	}
 	const minMatch = /(?<!\d)(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|min|m)\b/i.exec(trimmed);
 	if (minMatch) {
 		const mins = Number(minMatch[1]);
-		if (Number.isFinite(mins) && mins > 0) total += mins;
+		if (Number.isFinite(mins) && mins >= 0) {
+			total += mins;
+			matched = true;
+		}
 	}
-	return total > 0 ? Math.min(100_000, Math.round(total)) : 0;
+	return matched ? Math.min(100_000, Math.round(total)) : undefined;
+}
+
+function parseDurationMinutes(value: string): number {
+	const parsed = parseOptionalDurationMinutes(value);
+	return parsed !== undefined && parsed > 0 ? parsed : 0;
 }
 
 type ExtractedTextMeta = {
 	yieldText: string;
 	totalMinutes: number;
-	prepMinutes: number;
-	cookMinutes: number;
+	prepMinutes?: number;
+	cookMinutes?: number;
 	difficulty: string;
 	cuisine: string;
 	tags: string[];
@@ -2029,8 +2059,8 @@ function consumeMetadataLine(line: string, meta: ExtractedTextMeta): boolean {
 
 	let stagedYield = '';
 	let stagedTotalMinutes = 0;
-	let stagedPrepMinutes = 0;
-	let stagedCookMinutes = 0;
+	let stagedPrepMinutes: number | undefined;
+	let stagedCookMinutes: number | undefined;
 	let stagedDifficulty = '';
 	let stagedCuisine = '';
 	const stagedTags: string[] = [];
@@ -2085,9 +2115,9 @@ function consumeMetadataLine(line: string, meta: ExtractedTextMeta): boolean {
 		}
 		const prepMatch = /^prep(?:\s+time)?(?:\s*[:\-–—]\s*|\s+)(\S.*)$/i.exec(segment);
 		if (prepMatch) {
-			const mins = parseDurationMinutes(prepMatch[1]);
-			if (mins > 0) {
-				stagedPrepMinutes += mins;
+			const mins = parseOptionalDurationMinutes(prepMatch[1]);
+			if (mins !== undefined) {
+				stagedPrepMinutes = Math.min(100_000, (stagedPrepMinutes ?? 0) + mins);
 				hasTimeOrYield = true;
 				matchedCount += 1;
 				continue;
@@ -2095,9 +2125,9 @@ function consumeMetadataLine(line: string, meta: ExtractedTextMeta): boolean {
 		}
 		const cookMatch = /^cook(?:\s+time)?(?:\s*[:\-–—]\s*|\s+)(\S.*)$/i.exec(segment);
 		if (cookMatch) {
-			const mins = parseDurationMinutes(cookMatch[1]);
-			if (mins > 0) {
-				stagedCookMinutes += mins;
+			const mins = parseOptionalDurationMinutes(cookMatch[1]);
+			if (mins !== undefined) {
+				stagedCookMinutes = Math.min(100_000, (stagedCookMinutes ?? 0) + mins);
 				hasTimeOrYield = true;
 				matchedCount += 1;
 				continue;
@@ -2158,8 +2188,12 @@ function consumeMetadataLine(line: string, meta: ExtractedTextMeta): boolean {
 
 	if (stagedYield && !meta.yieldText) meta.yieldText = stagedYield;
 	if (stagedTotalMinutes > 0 && !meta.totalMinutes) meta.totalMinutes = stagedTotalMinutes;
-	if (stagedPrepMinutes > 0) meta.prepMinutes += stagedPrepMinutes;
-	if (stagedCookMinutes > 0) meta.cookMinutes += stagedCookMinutes;
+	if (stagedPrepMinutes !== undefined) {
+		meta.prepMinutes = Math.min(100_000, (meta.prepMinutes ?? 0) + stagedPrepMinutes);
+	}
+	if (stagedCookMinutes !== undefined) {
+		meta.cookMinutes = Math.min(100_000, (meta.cookMinutes ?? 0) + stagedCookMinutes);
+	}
 	if (stagedDifficulty && !meta.difficulty) meta.difficulty = stagedDifficulty;
 	if (stagedCuisine && !meta.cuisine) meta.cuisine = stagedCuisine;
 	if (stagedTags.length > 0) meta.tags.push(...stagedTags);
@@ -2179,8 +2213,6 @@ export function parseStructuredRecipeText(
 	const meta: ExtractedTextMeta = {
 		yieldText: '',
 		totalMinutes: 0,
-		prepMinutes: 0,
-		cookMinutes: 0,
 		difficulty: '',
 		cuisine: '',
 		tags: [],
@@ -2308,11 +2340,12 @@ export function parseStructuredRecipeText(
 			'Recipe title was not listed in the pasted text; defaulted to "Imported recipe".'
 		);
 	}
+	const combinedSubMinutes = (meta.prepMinutes ?? 0) + (meta.cookMinutes ?? 0);
 	const time =
 		meta.totalMinutes > 0
 			? meta.totalMinutes
-			: meta.prepMinutes + meta.cookMinutes > 0
-				? Math.min(100_000, meta.prepMinutes + meta.cookMinutes)
+			: combinedSubMinutes > 0
+				? Math.min(100_000, combinedSubMinutes)
 				: 0;
 
 	return buildStructuredRecipeDraft(
@@ -2322,6 +2355,8 @@ export function parseStructuredRecipeText(
 			image: '',
 			yield: meta.yieldText,
 			time,
+			...(meta.prepMinutes !== undefined ? { prepTime: meta.prepMinutes } : {}),
+			...(meta.cookMinutes !== undefined ? { cookTime: meta.cookMinutes } : {}),
 			...(meta.difficulty ? { difficulty: meta.difficulty } : {}),
 			...(meta.cuisine ? { cuisine: meta.cuisine } : {}),
 			...(meta.sourceName ? { sourceName: meta.sourceName } : {}),

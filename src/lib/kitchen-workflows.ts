@@ -2449,6 +2449,8 @@ function withPreferencesRatings(
 
 function stripUndefinedRecipeOptionals(recipe: Recipe): Recipe {
 	for (const key of [
+		'prepTime',
+		'cookTime',
 		'source',
 		'sourceName',
 		'provenance',

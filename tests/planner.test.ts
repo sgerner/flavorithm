@@ -71,6 +71,8 @@ function injectPlannerHook(svelteSource: string): string {
 		set kitchen(value: AppState) { kitchen = value; },
 		get page() { return page; },
 		set page(value: string) { page = value; },
+		get filter() { return filter; },
+		set filter(value: string) { filter = value; },
 		get user() { return user; },
 		set user(value: User | null) { user = value; },
 		get runtimeAuthMode() { return runtimeAuthMode; },
@@ -434,6 +436,7 @@ const clientScriptJs = ts.transpileModule(
 type PlannerHarnessApi = {
 	kitchen: AppState;
 	page: string;
+	filter: string;
 	user: User | null;
 	runtimeAuthMode: 'local' | 'oidc' | 'proxy' | 'invalid' | null;
 	runtimeLogoutUrl: string | null;
@@ -4212,6 +4215,71 @@ test('+page.svelte shopping quick-add and movePurchasedToPantry infer pantry cat
 	} finally {
 		harness.dispose();
 	}
+});
+
+test('Quick & easy filters by hands-on effort and cards, planner slots, and meal picker render compact active-plus-total times', () => {
+	const overnight = {
+		...makeRecipe('overnight-oats', 'Overnight Chia Oats'),
+		prepTime: 10,
+		cookTime: 0,
+		time: 490
+	};
+	const marinated = {
+		...makeRecipe('marinated-chicken', 'Marinated Lemon Chicken'),
+		prepTime: 15,
+		cookTime: 12,
+		time: 267
+	};
+	const slowCooker = {
+		...makeRecipe('slow-chili', 'Slow-Cooker Chili'),
+		prepTime: 15,
+		cookTime: 480,
+		time: 495
+	};
+	const legacyQuick = {
+		...makeRecipe('quick-pasta', 'Weeknight Pasta'),
+		time: 25
+	};
+	const legacyLong = {
+		...makeRecipe('long-braise', 'Long Braise'),
+		time: 95
+	};
+
+	const { html: discoverHtml } = renderPlannerHtml((api) => {
+		api.kitchen.recipes = [overnight, marinated, slowCooker, legacyQuick, legacyLong];
+		api.page = 'discover';
+		api.filter = 'Quick & easy';
+		assert.deepEqual(api.recipes.map((r) => r.id).sort(), [
+			'marinated-chicken',
+			'overnight-oats',
+			'quick-pasta',
+			'slow-chili'
+		]);
+	});
+	assert.match(discoverHtml, /10 min active · 8 hr 10 min total/);
+	assert.match(discoverHtml, /27 min active · 4 hr 27 min total/);
+	assert.match(discoverHtml, /15 min active · 8 hr 15 min total/);
+	assert.match(discoverHtml, /25 min/);
+	assert.doesNotMatch(discoverHtml, /Long Braise/);
+
+	const { html: plannerHtml } = renderPlannerHtml((api) => {
+		api.kitchen.recipes = [marinated, legacyQuick];
+		const targetDay = api.dateKey(api.week[0]);
+		api.kitchen.meals = [
+			{ id: 'm-marinated', date: targetDay, slot: 'Dinner', recipeId: marinated.id, servings: 4 },
+			{ id: 'm-legacy', date: targetDay, slot: 'Lunch', recipeId: legacyQuick.id, servings: 2 }
+		];
+		api.page = 'planner';
+	});
+	assert.match(plannerHtml, /27 min active · 4 hr 27 min total · 4 servings/);
+	assert.match(plannerHtml, /25 min · 2 servings/);
+
+	const { html: pickerHtml } = renderPlannerHtml((api) => {
+		api.kitchen.recipes = [slowCooker, legacyQuick];
+		api.openRecipePicker({ date: '2026-11-24', slot: 'Dinner' });
+	});
+	assert.match(pickerHtml, /15 min active · 8 hr 15 min total · Mediterranean/);
+	assert.match(pickerHtml, /25 min · Mediterranean/);
 });
 
 test('+page.svelte duplicates saved and unsaved recipes non-destructively, enforces 250-recipe limit, marks stale nutrition, and executes share/Butler flows', async () => {
