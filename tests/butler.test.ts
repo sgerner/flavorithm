@@ -3410,6 +3410,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		askButler,
 		applyButler,
 		closeDialog,
+		finishSettings,
 		clearHouseholdViewState,
 		confirmDeleteRecipe,
 		logout,
@@ -3738,12 +3739,26 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		assert.equal(api.selectedMealServings, 5);
 		assert.equal(api.selectedDetailTab, 'nutrition');
 
-		// Completing Settings AI setup reopens ButlerChat with pinned recipe still restorable on close
+		// Dismissing Settings via closeDialog even after connecting AI restores RecipeDetail without reopening ButlerChat
 		api.askBasilFromRecipe(api.selected, 5);
 		await api.askButler('Make this spicier.', []);
 		assert.equal(api.modal, 'settings');
 		api.apiKey = 'sk-connected-now';
 		api.closeDialog();
+		await Promise.resolve();
+		assert.equal(api.modal, '');
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.selected?.id, 'lemony-chickpea-orzo');
+		assert.equal(api.selectedMealServings, 5);
+		assert.equal(api.selectedDetailTab, 'nutrition');
+
+		// Confirming Settings AI setup via finishSettings reopens ButlerChat with pinned recipe still restorable on close
+		api.apiKey = '';
+		api.askBasilFromRecipe(api.selected, 5);
+		await api.askButler('Make this spicier.', []);
+		assert.equal(api.modal, 'settings');
+		api.apiKey = 'sk-connected-now';
+		api.finishSettings();
 		await Promise.resolve();
 		assert.equal(api.modal, '');
 		assert.equal(api.butlerOpen, true);
