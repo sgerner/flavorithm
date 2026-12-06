@@ -268,6 +268,20 @@
 	}
 </script>
 
+{#snippet shoppingTransferButton(transfer = false, complete = false)}
+	<button
+		class="text-button"
+		class:shopping-transfer={transfer}
+		data-shopping-complete-transfer={complete ? '' : undefined}
+		use:focusHandoff={{
+			target: '.empty-state button',
+			fallback: '.inline-add input'
+		}}
+		onclick={() => void handleMovePurchased()}
+		>Put purchased items in my pantry <ArrowRight size={16} /></button
+	>
+{/snippet}
+
 <section class="page-heading" in:revealMotion|global={{ y: 12, duration: 300 }}>
 	<div>
 		<h1>Shopping list<span class="heading-spark" aria-hidden="true">✴</span></h1>
@@ -515,26 +529,9 @@
 					? ` in ${activeSourceOption.shortLabel}`
 					: ''}.
 				</p>
-				<button
-					class="text-button"
-					data-shopping-complete-transfer
-					use:focusHandoff={{
-						target: '.empty-state button',
-						fallback: '.inline-add input'
-					}}
-					onclick={() => void handleMovePurchased()}
-					>Put purchased items in my pantry <ArrowRight size={16} /></button
-				>
+				{@render shoppingTransferButton(false, true)}
 			</div>{/if}
-		{#if visibleShopping.length}<button
-				class="text-button shopping-transfer"
-				use:focusHandoff={{
-					target: '.empty-state button',
-					fallback: '.inline-add input'
-				}}
-				onclick={() => void handleMovePurchased()}
-				>Put purchased items in my pantry <ArrowRight size={16} /></button
-			>{/if}
+		{#if visibleShopping.length}{@render shoppingTransferButton(true)}{/if}
 	</div>
 </div>
 

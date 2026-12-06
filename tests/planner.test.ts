@@ -342,6 +342,14 @@ function injectPlannerHook(svelteSource: string): string {
 		cancelChatGPTDevice,
 		openImport,
 		addIngredients,
+		restockPantryItems,
+		cookFromPantry,
+		get activePriorityPantry() { return activePriorityPantry; },
+		get availablePantryNames() { return availablePantryNames; },
+		get priorityPantryIds() { return priorityPantryIds; },
+		set priorityPantryIds(value: string[]) { priorityPantryIds = value; },
+		get scanBusy() { return scanBusy; },
+		set scanBusy(value: boolean) { scanBusy = value; },
 		get toast() { return statusStore.state.toast?.message ?? ''; },
 		get toastActionLabel() { return statusStore.state.toast?.actionLabel ?? 'Undo'; },
 		runToastAction: () => { statusStore.runToastUndo(statusOwner); },
@@ -664,6 +672,12 @@ type PlannerHarnessApi = {
 	cancelSearch: () => void;
 	openImport: (text?: string) => void;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
+	restockPantryItems: (selectedIds?: string[]) => void;
+	cookFromPantry: () => void;
+	readonly activePriorityPantry: AppState['pantry'];
+	readonly availablePantryNames: Set<string>;
+	priorityPantryIds: string[];
+	scanBusy: boolean;
 	confirmDeleteRecipe: () => void;
 	connectChatGPT: (accountId?: string, reconsent?: boolean) => Promise<void>;
 	cancelChatGPTDevice: () => Promise<void>;
@@ -6372,8 +6386,140 @@ test('+page.svelte addIngredients and movePurchasedToPantry enforce 1,000-lot ca
 			api.kitchen.shopping.map((item) => item.id),
 			['buy-saffron', 'buy-staple', 'buy-overflow', 'keep-unchecked']
 		);
+
+		// 4. Stale undo across addIngredients, movePurchasedToPantry, and restockPantryItems preserves distinct warnings,
+		// and restockPantryItems Undo restores depleted pantry lots and prunes shoppingFilter when emptied.
+		const readToast = () => api.toast;
+		const readShoppingFilter = () => api.shoppingFilter;
+
+		api.pantryInput = '2 lemons';
+		await api.addIngredients();
+		const staleAddUndo = readToastUndo();
+		assert.ok(staleAddUndo);
+		api.kitchen.pantry[0] = { ...api.kitchen.pantry[0], quantity: 9 };
+		staleAddUndo();
+		assert.equal(
+			readToast(),
+			'Your pantry changed again. Review the current quantities before editing.'
+		);
+		assert.equal(api.kitchen.pantry[0].quantity, 9);
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: [{ id: 'p-oil', name: 'olive oil', quantity: 1, unit: 'cup', category: 'Pantry' }],
+			shopping: [{ id: 's-milk', name: 'milk', quantity: 2, unit: 'cups', checked: true }]
+		};
+		api.movePurchasedToPantry();
+		const staleMoveUndo = readToastUndo();
+		assert.ok(staleMoveUndo);
+		api.kitchen.shopping = [
+			{ id: 's-extra', name: 'bread', quantity: 1, unit: 'loaf', checked: false }
+		];
+		staleMoveUndo();
+		assert.equal(
+			readToast(),
+			'Your kitchen changed again. Review the current values before editing.'
+		);
+		assert.equal(api.kitchen.shopping[0]?.id, 's-extra');
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: [
+				{
+					id: 'dep-beans',
+					name: 'Chickpeas',
+					quantity: 0,
+					restockQuantity: 2,
+					unit: 'can',
+					category: 'Canned goods'
+				}
+			],
+			shopping: []
+		};
+		api.restockPantryItems(['dep-beans']);
+		assert.equal(readToast(), 'Chickpeas added to your shopping list.');
+		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(api.kitchen.shopping.length, 1);
+		api.shoppingFilter = 'unpurchased';
+		const undoRestock = readToastUndo();
+		assert.ok(undoRestock);
+		undoRestock();
+		assert.equal(api.kitchen.pantry.length, 1);
+		assert.equal(api.kitchen.pantry[0]?.id, 'dep-beans');
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.equal(readShoppingFilter(), 'all');
+
+		api.restockPantryItems();
+		const staleRestockUndo = readToastUndo();
+		assert.ok(staleRestockUndo);
+		api.kitchen.shopping[0] = { ...api.kitchen.shopping[0], quantity: 5 };
+		staleRestockUndo();
+		assert.equal(
+			readToast(),
+			'Your kitchen changed again. Review the current items before editing.'
+		);
+		assert.equal(api.kitchen.shopping[0]?.quantity, 5);
+
+		// 5. Shared stocked-lot predicate filters activePriorityPantry, availablePantryNames, and cookFromPantry identically.
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: [
+				{ id: 'lot-fresh', name: 'Spinach', quantity: 2, unit: 'cups', category: 'Produce' },
+				{
+					id: 'lot-zero',
+					name: 'Garlic',
+					quantity: 0,
+					unit: 'cloves',
+					category: 'Produce'
+				},
+				{
+					id: 'lot-expired',
+					name: 'Yogurt',
+					quantity: 1,
+					unit: 'tub',
+					category: 'Dairy',
+					expires: '2020-01-01'
+				},
+				{
+					id: 'lot-bad-date',
+					name: 'Tahini',
+					quantity: 1,
+					unit: 'jar',
+					category: 'Pantry',
+					expires: 'not-a-date'
+				}
+			]
+		};
+		api.priorityPantryIds = ['lot-fresh', 'lot-zero', 'lot-expired', 'lot-bad-date'];
+		assert.deepEqual(
+			api.activePriorityPantry.map((item) => item.id),
+			['lot-fresh']
+		);
+		assert.deepEqual([...api.availablePantryNames], ['spinach']);
+		api.cookFromPantry();
+		assert.match(api.prompt, /Spinach/);
+		assert.doesNotMatch(api.prompt, /Garlic|Yogurt|Tahini/);
+
+		// 6. SSR scanStatusBanner renders one .scan-status banner across Discover, Pantry, and the pantry dialog.
+		for (const view of ['discover', 'pantry'] as const) {
+			const { html: viewScanHtml } = renderPlannerHtml((ssrApi) => {
+				ssrApi.page = view;
+				ssrApi.modal = '';
+				ssrApi.scanBusy = true;
+			});
+			assert.equal((viewScanHtml.match(/class="scan-status\b[^"]*"/g) ?? []).length, 1);
+			assert.match(viewScanHtml, /Scanning photo for ingredients…/);
+		}
+		const { html: modalScanHtml } = renderPlannerHtml((ssrApi) => {
+			ssrApi.page = 'pantry';
+			ssrApi.modal = 'pantry';
+			ssrApi.scanBusy = true;
+		});
+		assert.equal((modalScanHtml.match(/class="scan-status\b[^"]*"/g) ?? []).length, 1);
+		assert.match(modalScanHtml, /Scanning photo for ingredients…/);
 	} finally {
 		harness.dispose();
+		statusMod.resetStatus();
 	}
 });
 
