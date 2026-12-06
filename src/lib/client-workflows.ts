@@ -6,12 +6,15 @@ import {
 import { createNewUserState, defaultPreferences } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { clearSampleData, hasSampleData } from '#lib/kitchen-workflows.ts';
+import { canonicalEqual, mergeKitchenStates } from '#lib/offline-sync.ts';
 import {
 	hasIngredientsOrServingsChanged,
 	isValidNutrition,
 	type RecipeDraftBaseline
 } from '#lib/recipe-draft.ts';
 import type { AppState, Preferences, Recipe, User } from '#lib/types.ts';
+
+export { canonicalEqual };
 
 type StarterStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
@@ -472,6 +475,81 @@ export async function runLocalAuthenticateWorkflow(options: {
 		options.failStateLoad((stateError as Error).message);
 	}
 	return { user: authenticatedUser, guestKitchen, stateLoaded };
+}
+
+/**
+ * Return true when command execution changed any kitchen collection or preference relative to previousState.
+ */
+export function hasKitchenUndoDelta(previousState: AppState, appliedState: AppState): boolean {
+	return !canonicalEqual(previousState, appliedState);
+}
+
+/**
+ * Verify every lot, item, recipe, meal, and preference modified between previousState and
+ * appliedState still matches appliedState in currentState before applying a three-way undo.
+ */
+export function hasUnalteredTouchedEntities(
+	previousState: AppState,
+	appliedState: AppState,
+	currentState: AppState
+): boolean {
+	for (const section of ['pantry', 'shopping', 'recipes', 'meals'] as const) {
+		const previousById = new Map(previousState[section].map((item) => [item.id, item]));
+		const appliedById = new Map(appliedState[section].map((item) => [item.id, item]));
+		const currentById = new Map(currentState[section].map((item) => [item.id, item]));
+		for (const id of new Set([...previousById.keys(), ...appliedById.keys()])) {
+			const before = previousById.get(id);
+			const after = appliedById.get(id);
+			if (canonicalEqual(before, after)) continue;
+			if (!canonicalEqual(currentById.get(id), after)) return false;
+		}
+	}
+	const previousPrefs = previousState.preferences as Record<string, unknown>;
+	const appliedPrefs = appliedState.preferences as Record<string, unknown>;
+	const currentPrefs = currentState.preferences as Record<string, unknown>;
+	for (const key of new Set([...Object.keys(previousPrefs), ...Object.keys(appliedPrefs)])) {
+		if (key === 'ratings') {
+			const previousRatings = previousState.preferences.ratings ?? {};
+			const appliedRatings = appliedState.preferences.ratings ?? {};
+			const currentRatings = currentState.preferences.ratings ?? {};
+			for (const recipeId of new Set([
+				...Object.keys(previousRatings),
+				...Object.keys(appliedRatings)
+			])) {
+				if (canonicalEqual(previousRatings[recipeId], appliedRatings[recipeId])) continue;
+				if (!canonicalEqual(currentRatings[recipeId], appliedRatings[recipeId])) return false;
+			}
+			continue;
+		}
+		if (canonicalEqual(previousPrefs[key], appliedPrefs[key])) continue;
+		if (!canonicalEqual(currentPrefs[key], appliedPrefs[key])) return false;
+	}
+	return true;
+}
+
+/**
+ * Reverse the delta from previousState -> appliedState onto currentState via three-way merge while
+ * preserving disjoint edits and blocking Undo when touched entities changed or conflicts arise.
+ */
+export function mergeKitchenUndo(
+	appliedState: AppState,
+	previousState: AppState,
+	currentState: AppState
+): AppState | null {
+	if (hasUnalteredTouchedEntities(previousState, appliedState, currentState)) {
+		const merged = mergeKitchenStates(appliedState, previousState, currentState);
+		if (!merged.conflicts.length) return merged.state;
+	}
+	const sanitizedApplied = sanitizeKitchenState(appliedState);
+	if (!canonicalEqual(appliedState, sanitizedApplied)) {
+		const sanitizedPrevious = sanitizeKitchenState(previousState);
+		const sanitizedCurrent = sanitizeKitchenState(currentState);
+		if (hasUnalteredTouchedEntities(sanitizedPrevious, sanitizedApplied, sanitizedCurrent)) {
+			const merged = mergeKitchenStates(sanitizedApplied, sanitizedPrevious, sanitizedCurrent);
+			if (!merged.conflicts.length) return merged.state;
+		}
+	}
+	return null;
 }
 
 export type WorkflowOwner = {

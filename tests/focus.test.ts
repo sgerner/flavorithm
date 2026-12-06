@@ -1175,9 +1175,7 @@ function compileClientSource(
 		exports,
 		module: { exports },
 		require: (id: string) => {
-			if (id === 'svelte/internal/init-operations') {
-				return nodeRequire('svelte/internal/init-operations');
-			}
+			if (id === 'svelte/internal/init-operations') return nodeRequire(id);
 			if (id in modMap) return modMap[id];
 			throw new Error(`Unexpected dependency ${id} in ${filename}`);
 		},
@@ -2887,6 +2885,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
