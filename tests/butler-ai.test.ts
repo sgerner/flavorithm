@@ -862,6 +862,8 @@ test('butler chat prompt and schema require explicit deductPantry and forbid dup
 				assert.match(system, /always set deductPantry explicitly/);
 				assert.match(system, /Never pair meal\.complete \(with deductPantry set to true\)/);
 				assert.match(system, /leftoverServings/);
+				assert.match(system, /whole-number integer servings/);
+				assert.match(system, /preferences\.update ratings/);
 				assert.match(system, /"required":\["type","id","deductPantry"\]/);
 			}
 		)
@@ -879,6 +881,42 @@ test('butler chat prompt and schema require explicit deductPantry and forbid dup
 		commands: [],
 		droppedCommands: 1
 	});
+
+	const droppedRecipeWithRatings = await runAIRequest(
+		request,
+		provider({
+			reply: 'Skipped insecure recipe image and its rating while keeping diet preference.',
+			commands: [
+				{
+					type: 'recipe.upsert',
+					recipe: {
+						id: 'insecure-stew',
+						title: 'Stew',
+						image: 'http://example.com/stew.jpg',
+						servings: 4
+					}
+				},
+				{
+					type: 'preferences.update',
+					preferences: {
+						diet: 'mediterranean',
+						ratings: { 'insecure-stew': 5 }
+					}
+				},
+				{
+					type: 'preferences.update',
+					preferences: {
+						ratings: { 'insecure-stew': 4 }
+					}
+				}
+			]
+		})
+	);
+	assert.deepEqual(droppedRecipeWithRatings, {
+		reply: 'Skipped insecure recipe image and its rating while keeping diet preference.',
+		commands: [{ type: 'preferences.update', preferences: { diet: 'mediterranean' } }],
+		droppedCommands: 2
+	});
 });
 
 test('Anthropic butler chat replaces open preferences.ratings maps on the wire and converts rating entries back to Record<string, number>', async () => {
@@ -886,8 +924,8 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 	const { ButlerCommandSchema, applyButlerCommands } = await import('../src/lib/butler.ts');
 	const kitchen = createInitialState();
 	kitchen.recipes.push(
-		{ ...kitchen.recipes[0], id: 'risotto-1', title: 'Saffron Risotto' },
-		{ ...kitchen.recipes[1], id: 'broth-2', title: 'Ginger Broth' }
+		{ ...structuredClone(kitchen.recipes[0]), id: 'risotto-1', title: 'Saffron Risotto' },
+		{ ...structuredClone(kitchen.recipes[1]), id: 'broth-2', title: 'Ginger Broth' }
 	);
 
 	let observedSchema: any;
@@ -936,8 +974,14 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 
 	const commandVariants = observedSchema.properties.commands.items.anyOf as any[];
 	assert.equal(observedSchema.properties.commands.items.oneOf, undefined);
-	assert.equal(commandVariants.length, 17);
+	assert.equal(commandVariants.length, 18);
 	assert.equal(commandVariants.length, ButlerCommandSchema.options.length);
+	const mealReopenVariant = commandVariants.find(
+		(variant) => variant.properties?.type?.const === 'meal.reopen'
+	);
+	assert.ok(mealReopenVariant);
+	assert.equal(mealReopenVariant.additionalProperties, false);
+	assert.deepEqual(mealReopenVariant.required, ['type', 'id']);
 	const recipeCompleteVariant = commandVariants.find(
 		(variant) => variant.properties?.type?.const === 'recipe.complete'
 	);
@@ -973,13 +1017,13 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 
 	const applied = applyButlerCommands(kitchen, anthropicChat.commands);
 	assert.equal(applied.state.preferences.diet, 'Mediterranean');
+	assert.equal(applied.state.recipes.find((recipe) => recipe.id === 'risotto-1')?.rating, 5);
+	assert.equal(applied.state.recipes.find((recipe) => recipe.id === 'broth-2')?.rating, 2);
 	assert.deepEqual(applied.state.preferences.ratings, {
 		...(kitchen.preferences.ratings ?? {}),
 		'risotto-1': 5,
 		'broth-2': 2
 	});
-	assert.equal(applied.state.recipes.find((item) => item.id === 'risotto-1')?.rating, 5);
-	assert.equal(applied.state.recipes.find((item) => item.id === 'broth-2')?.rating, 2);
 });
 
 test('Basil prompt guides saved defaults and metadata preservation, and OpenAI/Anthropic rating proposals update stars, clear zero ratings, and ignore unknown recipes', async () => {
@@ -1127,4 +1171,47 @@ test('butler chat prompt resolves selectedRecipeId references and preserves reci
 	assert.equal(applied.recipes.length, kitchen.recipes.length);
 	assert.ok(updated.tags.includes('Vegan'));
 	assert.ok(updated.ingredients.some((item) => item.name === 'crushed red pepper'));
+});
+
+test('butler chat prompt documents meal.reopen and cascade-drops meal.reopen on invalid meal.upsert', async () => {
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const kitchen = createInitialState();
+	const meal = kitchen.meals[0]!;
+
+	const chatResult = (await runAIRequest(
+		{
+			...request,
+			messages: [{ role: 'user', content: 'Reopen tonight’s dinner on the meal plan.' }],
+			context: JSON.stringify({ ...kitchen, today: '2026-10-23' })
+		},
+		provider(
+			{
+				reply: 'I have prepared to return dinner to your meal plan without altering the pantry.',
+				commands: [
+					{
+						type: 'meal.upsert',
+						meal: {
+							id: 'bad-meal',
+							date: 'not-a-date',
+							slot: 'Dinner',
+							recipeId: meal.recipeId,
+							servings: 2
+						}
+					},
+					{ type: 'meal.reopen', id: 'bad-meal' },
+					{ type: 'meal.reopen', id: meal.id },
+					{ type: 'shopping.generate', weekStart: '2026-10-19' }
+				]
+			},
+			(body) => {
+				const system = String(body.messages[0].content);
+				assert.match(system, /meal\.reopen/);
+			}
+		)
+	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
+	assert.equal(chatResult.droppedCommands, 2);
+	assert.deepEqual(chatResult.commands, [
+		{ type: 'meal.reopen', id: meal.id },
+		{ type: 'shopping.generate', weekStart: '2026-10-19' }
+	]);
 });

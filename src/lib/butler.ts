@@ -22,6 +22,7 @@ import {
 	refreshMealPlanScope,
 	refreshMealPlanScopes,
 	refreshRecipeShopping,
+	reopenMeal,
 	resolvePantryRestockBaseline,
 	retireCheckedShoppingItems,
 	transferPurchasedItemsToPantry,
@@ -58,10 +59,16 @@ function isPublicHttpsButlerUrl(value: string): boolean {
 	}
 }
 
+const recipeImagePattern = /^(?:$|\/api\/recipe-covers\/[a-f0-9]{64}$|https:\/\/\S+$)/;
 const imageUrl = z
 	.string()
+	.trim()
 	.max(4000)
-	.refine((value) => !value || isPublicHttpsButlerUrl(value), 'Only public HTTPS URLs are allowed');
+	.regex(recipeImagePattern, 'Use a public HTTPS image URL or an uploaded recipe cover.')
+	.refine(
+		(value) => !value || isPublicHttpsButlerUrl(value),
+		'Use a public HTTPS image URL or an uploaded recipe cover.'
+	);
 
 export function isAllowedButlerSource(value: string): boolean {
 	const trimmed = value.trim();
@@ -109,40 +116,56 @@ function normalizeButlerRecipeAttribution(
 		...(sourceName !== undefined ? { sourceName } : {})
 	};
 }
-const recipe = z.object({
-	id,
-	title: z.string().trim().min(1).max(200),
-	description: text,
-	image: z.union([imageUrl, z.string().regex(COVER_PATH)]),
-	time: cookingTime,
-	servings,
-	difficulty: z.string().max(80),
-	cuisine: z.string().max(100),
-	tags: z.array(z.string().max(100)).max(100),
-	ingredients: z
-		.array(
-			z.object({ name: z.string().trim().min(1).max(200), quantity, unit: z.string().max(40) })
-		)
-		.max(250),
-	steps: z.array(text).max(200),
-	nutrition,
-	source: z
-		.string()
-		.max(4000)
-		.refine(
-			isAllowedButlerSource,
-			'Use a public HTTPS recipe URL without credentials, or plain-text source attribution.'
-		)
-		.optional(),
-	sourceName: z.string().max(200).optional(),
-	provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
-	importNotes: z.array(z.string().trim().min(1).max(300)).max(30).optional(),
-	nutritionStale: z.boolean().optional(),
-	rating: z.number().min(0).max(5).optional(),
-	saved: z.boolean().optional(),
-	sampleSaved: z.boolean().optional(),
-	hidden: z.boolean().optional()
-});
+const recipe = z
+	.object({
+		id,
+		title: z.string().trim().min(1).max(200),
+		description: text,
+		image: z.union([imageUrl, z.string().regex(COVER_PATH)]),
+		time: cookingTime,
+		prepTime: z.number().int().min(0).max(100000).optional(),
+		cookTime: z.number().int().min(0).max(100000).optional(),
+		servings,
+		difficulty: z.string().max(80),
+		cuisine: z.string().max(100),
+		tags: z.array(z.string().max(100)).max(100),
+		ingredients: z
+			.array(
+				z.object({
+					name: z.string().trim().min(1).max(200),
+					quantity,
+					unit: z.string().max(40),
+					note: z.string().max(200).optional(),
+					section: z.string().max(100).optional()
+				})
+			)
+			.max(250),
+		steps: z.array(text).max(200),
+		stepSections: z.array(z.string().max(100)).max(200).optional(),
+		nutrition,
+		source: z
+			.string()
+			.max(4000)
+			.refine(
+				isAllowedButlerSource,
+				'Use a public HTTPS recipe URL without credentials, or plain-text source attribution.'
+			)
+			.optional(),
+		sourceName: z.string().max(200).optional(),
+		provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
+		importNotes: z.array(z.string().trim().min(1).max(300)).max(30).optional(),
+		nutritionStale: z.boolean().optional(),
+		rating: z.number().min(0).max(5).optional(),
+		saved: z.boolean().optional(),
+		sampleSaved: z.boolean().optional(),
+		hidden: z.boolean().optional()
+	})
+	.refine(
+		(value) =>
+			(value.prepTime ?? 0) + (value.cookTime ?? 0) <= 100000 &&
+			value.time >= (value.prepTime ?? 0) + (value.cookTime ?? 0),
+		'Recipe total time must cover prep and cook time within 100,000 minutes.'
+	);
 const date = z
 	.string()
 	.regex(/^\d{4}-\d{2}-\d{2}$/)
@@ -154,8 +177,8 @@ const pantry = z.object({
 	id,
 	name: z.string().trim().min(1).max(200),
 	quantity,
-	unit: z.string().max(40),
-	category: z.string().max(80),
+	unit: z.string().trim().min(1).max(40),
+	category: z.string().trim().min(1).max(100),
 	expires: z.union([date, z.literal('')]).optional(),
 	sample: z.boolean().optional(),
 	restockQuantity: z.number().positive().max(1000000).optional()
@@ -253,6 +276,14 @@ export const ButlerCommandSchema = z.discriminatedUnion('type', [
 				)
 		})
 		.describe('Mark an uncompleted planned meal cooked and optionally deduct pantry stock.'),
+	z
+		.object({
+			type: z.literal('meal.reopen'),
+			id: id.describe('ID of the completed scheduled meal in kitchen.meals to reopen as planned.')
+		})
+		.describe(
+			'Reopen a completed scheduled meal back onto the meal plan without changing pantry stock.'
+		),
 	z.object({ type: z.literal('shopping.upsert'), item: shopping }),
 	z.object({ type: z.literal('shopping.delete'), id }),
 	z
@@ -491,7 +522,7 @@ function orderBatchCommands(
 			if (!seenRecipeUpserts.has(command.id)) {
 				referencedBeforeUpsert.add(command.id);
 			}
-		} else if (command.type === 'meal.complete') {
+		} else if (command.type === 'meal.complete' || command.type === 'meal.reopen') {
 			referencedBeforeUpsert.add('*');
 		}
 	}
@@ -820,6 +851,25 @@ export function applyButlerCommands(
 				const removed = state.meals.find((item) => item.id === command.id);
 				if (removed && !removed.completedAt) recordAffectedDates([removed.date]);
 				state = deleteMeal(state, command.id, safeNow);
+				recordShoppingScopes(state);
+				break;
+			}
+			case 'meal.reopen': {
+				requireId(state.meals, command.id);
+				const targetMeal = state.meals.find((item) => item.id === command.id);
+				if (
+					targetMeal &&
+					targetMeal.slot !== 'Breakfast' &&
+					targetMeal.slot !== 'Lunch' &&
+					targetMeal.slot !== 'Dinner'
+				) {
+					throw new Error('Unscheduled cooked meals cannot be reopened onto the meal plan.');
+				}
+				if (targetMeal?.completedAt) {
+					recordShoppingScopes(state);
+					recordAffectedDates([targetMeal.date]);
+				}
+				state = reopenMeal(state, command.id, safeNow);
 				recordShoppingScopes(state);
 				break;
 			}

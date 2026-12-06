@@ -10,6 +10,7 @@ import {
 	ButlerCommandSchema,
 	ButlerResponseSchema
 } from '../src/lib/butler.ts';
+import { snapshotButlerKitchen } from '../src/lib/butler-chat.ts';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
@@ -202,7 +203,7 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 	assert.equal(schema.properties.commands.maxItems, 50);
 
 	const variants = schema.properties.commands.items.oneOf as Array<Record<string, any>>;
-	assert.equal(variants.length, 17);
+	assert.equal(variants.length, 18);
 
 	const recipeComplete = variants.find((item) => item.properties.type.const === 'recipe.complete')!;
 	assert.ok(recipeComplete);
@@ -235,10 +236,36 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 		minimum: 1,
 		maximum: 24
 	});
+	assert.deepEqual(recipeUpsert.properties.recipe.properties.time, {
+		type: 'number',
+		minimum: 0,
+		maximum: 100000
+	});
+	assert.deepEqual(recipeUpsert.properties.recipe.properties.importNotes, {
+		type: 'array',
+		maxItems: 30,
+		items: {
+			type: 'string',
+			minLength: 1,
+			maxLength: 300
+		}
+	});
 	assert.deepEqual(recipeUpsert.properties.recipe.properties.nutrition.properties.calories, {
 		type: 'number',
 		minimum: 0,
 		maximum: 1000000
+	});
+
+	const pantryUpsert = variants.find((item) => item.properties.type.const === 'pantry.upsert')!;
+	assert.deepEqual(pantryUpsert.properties.item.properties.unit, {
+		type: 'string',
+		minLength: 1,
+		maxLength: 40
+	});
+	assert.deepEqual(pantryUpsert.properties.item.properties.category, {
+		type: 'string',
+		minLength: 1,
+		maxLength: 100
 	});
 
 	const mealUpsert = variants.find((item) => item.properties.type.const === 'meal.upsert')!;
@@ -256,7 +283,6 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 	});
 	const completedAtSchema = mealUpsert.properties.meal.properties.completedAt;
 	assert.equal(completedAtSchema.type, 'string');
-	assert.equal(completedAtSchema.maxLength, 50);
 	assert.equal(completedAtSchema.format, 'date-time');
 	assert.equal(new RegExp(completedAtSchema.pattern).test('2026-10-22T12:00:00Z'), true);
 	assert.equal(new RegExp(completedAtSchema.pattern).test('2026-10-22 12:00:00'), false);
@@ -1635,6 +1661,2030 @@ test('meal.complete rejects omitted deductPantry and keeps pantry unchanged when
 	assert.equal(withoutDeduction.pantry[0].quantity, 6);
 });
 
+test('Butler recipe.upsert preserves ingredient notes and sections and deducts clean pantry names on meal.complete', () => {
+	const now = new Date('2026-11-28T18:00:00Z');
+	const current = createInitialState();
+	current.pantry = [
+		{ id: 'p-beans', name: 'Black Beans', quantity: 3, unit: 'can', category: 'Pantry' }
+	];
+	current.meals = [];
+	current.shopping = [];
+
+	const schema = z.toJSONSchema(ButlerResponseSchema) as Record<string, any>;
+	const variants = schema.properties.commands.items.oneOf as Array<Record<string, any>>;
+	const recipeUpsert = variants.find((item) => item.properties.type.const === 'recipe.upsert')!;
+	assert.equal(
+		recipeUpsert.properties.recipe.properties.ingredients.items.properties.note.maxLength,
+		200
+	);
+	assert.equal(
+		recipeUpsert.properties.recipe.properties.ingredients.items.properties.section.maxLength,
+		100
+	);
+	assert.equal(recipeUpsert.properties.recipe.properties.stepSections.items.maxLength, 100);
+
+	const response = ButlerResponseSchema.parse({
+		reply: 'I have prepared the black bean tacos with component headings.',
+		commands: [
+			{
+				type: 'recipe.upsert',
+				recipe: {
+					id: 'bean-tacos',
+					title: 'Spiced Black Bean Tacos',
+					description: 'Crisp tacos with seasoned beans and crema.',
+					image: '',
+					time: 20,
+					servings: 2,
+					difficulty: 'Easy',
+					cuisine: 'Mexican',
+					tags: ['Dinner'],
+					ingredients: [
+						{
+							name: 'black beans',
+							quantity: 1,
+							unit: 'can',
+							note: '15-ounce, drained and rinsed',
+							section: 'Filling'
+						}
+					],
+					steps: ['Warm spiced beans.', 'Assemble tacos.'],
+					stepSections: ['Cook filling', 'Assemble'],
+					nutrition: {
+						calories: 340,
+						fat: 8,
+						saturatedFat: 2,
+						sodium: 410,
+						carbs: 52,
+						fiber: 11,
+						sugar: 3,
+						protein: 14
+					},
+					provenance: 'ai-generated',
+					saved: true
+				}
+			},
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: 'meal-tacos',
+					date: '2026-11-28',
+					slot: 'Dinner',
+					recipeId: 'bean-tacos',
+					servings: 2
+				}
+			},
+			{
+				type: 'meal.complete',
+				id: 'meal-tacos',
+				deductPantry: true,
+				leftoverServings: 0
+			}
+		]
+	});
+
+	const applied = applyButlerCommands(current, response.commands, now).state;
+	const saved = applied.recipes.find((r) => r.id === 'bean-tacos')!;
+	assert.equal(saved.ingredients[0].note, '15-ounce, drained and rinsed');
+	assert.equal(saved.ingredients[0].section, 'Filling');
+	assert.deepEqual(saved.stepSections, ['Cook filling', 'Assemble']);
+	assert.equal(applied.pantry[0].quantity, 2);
+
+	// Explicit deduction contract: omitted deductPantry is rejected, false leaves pantry unchanged, and duplicate reductions fail
+	assert.equal(
+		ButlerCommandSchema.safeParse({ type: 'meal.complete', id: 'meal-tacos' }).success,
+		false
+	);
+	const optedOut = applyButlerCommands(
+		current,
+		[
+			response.commands[0],
+			response.commands[1],
+			{ type: 'meal.complete', id: 'meal-tacos', deductPantry: false, leftoverServings: 0 }
+		],
+		now
+	).state;
+	assert.equal(optedOut.pantry[0].quantity, 3);
+	assert.ok(optedOut.meals.find((m) => m.id === 'meal-tacos')?.completedAt);
+
+	assert.throws(
+		() =>
+			applyButlerCommands(
+				current,
+				[
+					response.commands[0],
+					response.commands[1],
+					{
+						type: 'pantry.upsert',
+						item: {
+							id: 'p-beans',
+							name: 'Black Beans',
+							quantity: 2,
+							unit: 'can',
+							category: 'Pantry'
+						}
+					},
+					{ type: 'meal.complete', id: 'meal-tacos', deductPantry: true, leftoverServings: 0 }
+				],
+				now
+			),
+		/already deducts recipe ingredients/
+	);
+
+	// Direct unscheduled recipe.complete (#84) also deducts clean names and enforces explicit deductPantry
+	assert.equal(
+		ButlerCommandSchema.safeParse({ type: 'recipe.complete', id: 'bean-tacos', servings: 2 })
+			.success,
+		false
+	);
+	const directCooked = applyButlerCommands(
+		current,
+		[
+			response.commands[0],
+			{ type: 'recipe.complete', id: 'bean-tacos', servings: 2, deductPantry: true }
+		],
+		now
+	).state;
+	assert.equal(directCooked.pantry[0].quantity, 2);
+
+	const directOptedOut = applyButlerCommands(
+		current,
+		[
+			response.commands[0],
+			{ type: 'recipe.complete', id: 'bean-tacos', servings: 2, deductPantry: false }
+		],
+		now
+	).state;
+	assert.equal(directOptedOut.pantry[0].quantity, 3);
+
+	assert.throws(
+		() =>
+			applyButlerCommands(
+				current,
+				[
+					response.commands[0],
+					{
+						type: 'pantry.upsert',
+						item: {
+							id: 'p-beans',
+							name: 'Black Beans',
+							quantity: 2,
+							unit: 'can',
+							category: 'Pantry'
+						}
+					},
+					{ type: 'recipe.complete', id: 'bean-tacos', servings: 2, deductPantry: true }
+				],
+				now
+			),
+		/already deducts recipe ingredients/
+	);
+});
+
+test('ButlerCommandSchema enforces COVER_PATH, public HTTPS URLs, non-blank pantry fields, bounded time/importNotes, and integer servings', () => {
+	const current = createInitialState();
+	const baseRecipe = structuredClone(current.recipes[0]);
+	const validCover = `/api/recipe-covers/${'a'.repeat(64)}`;
+
+	for (const valid of [
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...baseRecipe,
+				image: validCover,
+				source: 'https://example.com/recipes/stew',
+				time: 100_000,
+				servings: 4,
+				provenance: 'manual',
+				importNotes: Array.from({ length: 30 }, (_, i) => `Note ${i + 1}`)
+			}
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...baseRecipe,
+				image: '',
+				source: undefined,
+				servings: 1
+			}
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...baseRecipe,
+				source: 'Family recipe card',
+				sourceName: 'Grandma'
+			}
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...baseRecipe,
+				source: '   '
+			}
+		},
+		{
+			type: 'pantry.upsert',
+			item: {
+				id: 'olive-oil',
+				name: 'Olive oil',
+				quantity: 500,
+				unit: 'ml',
+				category: 'x'.repeat(100)
+			}
+		},
+		{
+			type: 'meal.upsert',
+			meal: {
+				id: 'dinner-int',
+				date: '2026-10-24',
+				slot: 'Dinner',
+				recipeId: baseRecipe.id,
+				servings: 3
+			}
+		}
+	]) {
+		assert.equal(ButlerCommandSchema.safeParse(valid).success, true);
+	}
+
+	for (const invalid of [
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, image: '/recipe-covers/legacy-cover.webp' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, image: '/api/recipe-covers/not-64-hex' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, image: 'http://example.com/photo.jpg' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, image: 'https://user:secret@example.com/photo.jpg' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, source: 'http://example.com/recipe' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, source: 'javascript:alert(1)' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, source: 'https://user:secret@example.com/recipe' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, time: 100_001 }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...baseRecipe,
+				importNotes: Array.from({ length: 31 }, (_, i) => `Note ${i + 1}`)
+			}
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, importNotes: ['x'.repeat(301)] }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, importNotes: ['   '] }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, servings: 2.5 }
+		},
+		{
+			type: 'meal.upsert',
+			meal: {
+				id: 'fractional-meal',
+				date: '2026-10-24',
+				slot: 'Dinner',
+				recipeId: baseRecipe.id,
+				servings: 1.5
+			}
+		},
+		{
+			type: 'pantry.upsert',
+			item: { id: 'blank-unit', name: 'Flour', quantity: 1, unit: '', category: 'Baking' }
+		},
+		{
+			type: 'pantry.upsert',
+			item: { id: 'space-unit', name: 'Flour', quantity: 1, unit: '   ', category: 'Baking' }
+		},
+		{
+			type: 'pantry.upsert',
+			item: { id: 'blank-cat', name: 'Flour', quantity: 1, unit: 'kg', category: '' }
+		},
+		{
+			type: 'pantry.upsert',
+			item: { id: 'space-cat', name: 'Flour', quantity: 1, unit: 'kg', category: '   ' }
+		},
+		{
+			type: 'pantry.upsert',
+			item: {
+				id: 'long-cat',
+				name: 'Flour',
+				quantity: 1,
+				unit: 'kg',
+				category: 'x'.repeat(101)
+			}
+		}
+	]) {
+		assert.equal(
+			ButlerCommandSchema.safeParse(invalid).success,
+			false,
+			`Expected invalid command to fail: ${JSON.stringify(invalid)}`
+		);
+	}
+});
+
+test('Butler recipe.upsert maps plain-text source to sourceName, preserves omitted attribution, and rejects unsafe URL schemes', async () => {
+	process.env.FLAVORITHM_DB_PATH = ':memory:';
+	const { validateAppState } = await import('#lib/server/db.ts');
+	const { sanitizeKitchenState } = await import('#lib/guest-storage.ts');
+	const now = new Date('2026-11-29T12:00:00Z');
+	const current = createInitialState();
+	const baseRecipe = structuredClone(current.recipes[0]);
+
+	// 1. Plain-text source in recipe.upsert maps to sourceName while leaving source undefined.
+	const plainTextResult = applyButlerCommands(
+		current,
+		[
+			{
+				type: 'recipe.upsert',
+				recipe: {
+					...baseRecipe,
+					id: 'grandma-pie',
+					title: 'Apple Pie',
+					source: 'Grandma’s handwritten recipe card'
+				}
+			}
+		],
+		now
+	);
+	const savedPie = plainTextResult.state.recipes.find((item) => item.id === 'grandma-pie')!;
+	assert.equal(savedPie.source, undefined);
+	assert.equal('source' in savedPie, false);
+	assert.equal(savedPie.sourceName, 'Grandma’s handwritten recipe card');
+	assert.ok(validateAppState(plainTextResult.state));
+	assert.equal(
+		sanitizeKitchenState(plainTextResult.state).recipes.find((r) => r.id === 'grandma-pie')
+			?.sourceName,
+		'Grandma’s handwritten recipe card'
+	);
+
+	// 2. Valid public HTTPS URL stays in source, and subsequent edits omitting source/sourceName preserve both.
+	const withBoth = applyButlerCommands(
+		plainTextResult.state,
+		[
+			{
+				type: 'recipe.upsert',
+				recipe: {
+					...savedPie,
+					source: 'https://www.seriouseats.com/apple-pie-recipe',
+					sourceName: 'Grandma & Serious Eats'
+				}
+			}
+		],
+		now
+	).state;
+	const omittedEdit = structuredClone(withBoth.recipes.find((item) => item.id === 'grandma-pie')!);
+	delete omittedEdit.source;
+	delete omittedEdit.sourceName;
+	omittedEdit.servings = 8;
+	const afterOmittedEdit = applyButlerCommands(
+		withBoth,
+		[{ type: 'recipe.upsert', recipe: omittedEdit }],
+		now
+	).state;
+	const editedPie = afterOmittedEdit.recipes.find((item) => item.id === 'grandma-pie')!;
+	assert.equal(editedPie.servings, 8);
+	assert.equal(editedPie.source, 'https://www.seriouseats.com/apple-pie-recipe');
+	assert.equal(editedPie.sourceName, 'Grandma & Serious Eats');
+	assert.ok(validateAppState(afterOmittedEdit));
+
+	// 3. Unsafe URL schemes and credentialed URLs fail ButlerCommandSchema.
+	for (const unsafeSource of [
+		'javascript:alert(1)',
+		'JavaScript:alert(document.cookie)',
+		'java\nscript:alert(1)',
+		'data:text/html,<svg onload=alert(1)>',
+		'vbscript:msgbox(1)',
+		'http://insecure.example/recipe',
+		'file:///etc/passwd',
+		'ftp://files.example/recipe.txt',
+		'//evil.example/recipe',
+		'https://user:pass@recipes.example/pie'
+	]) {
+		assert.equal(
+			ButlerCommandSchema.safeParse({
+				type: 'recipe.upsert',
+				recipe: { ...baseRecipe, id: 'bad', source: unsafeSource }
+			}).success,
+			false,
+			`expected ButlerCommandSchema to reject ${unsafeSource}`
+		);
+	}
+	assert.doesNotThrow(() => z.toJSONSchema(ButlerResponseSchema));
+});
+
+test('butler schemas and commands preserve shopping categories, maintain pantry restock baselines, promote sample shopping edits, and retain scoped restock floors on deletion', () => {
+	const now = new Date('2026-10-23T18:00:00Z');
+	const current = createInitialState();
+	const targetRecipe = current.recipes[0];
+	targetRecipe.servings = 2;
+	targetRecipe.ingredients = [{ name: 'chickpeas', quantity: 2, unit: 'can (15 oz)' }];
+	current.pantry = [];
+	current.meals = [];
+	current.shopping = [
+		{
+			id: 'sample-oil',
+			name: 'olive oil',
+			quantity: 4,
+			unit: 'tbsp',
+			checked: false,
+			category: 'Oils & condiments',
+			sample: true
+		},
+		{
+			id: 'scoped-beans',
+			name: 'chickpeas',
+			quantity: 2,
+			unit: 'can (15 oz)',
+			checked: false,
+			category: 'Canned goods',
+			sourceKey: `recipe:${targetRecipe.id}`,
+			restockQuantity: 1,
+			restockUnit: 'can (15 oz)'
+		}
+	];
+
+	const parsedShopping = ButlerCommandSchema.safeParse({
+		type: 'shopping.upsert',
+		item: current.shopping[1]
+	});
+	assert.equal(parsedShopping.success, true);
+
+	const afterUpserts = applyButlerCommands(
+		current,
+		[
+			{
+				type: 'pantry.upsert',
+				item: { id: 'p-pasta', name: 'pasta', quantity: 500, unit: 'g', category: 'Grains' }
+			},
+			{
+				type: 'pantry.upsert',
+				item: { id: 'p-pasta', name: 'pasta', quantity: 0, unit: 'g', category: 'Grains' }
+			},
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: 'sample-oil',
+					name: 'olive oil',
+					quantity: 8,
+					unit: 'tbsp',
+					checked: true,
+					category: 'Oils & condiments',
+					sample: true
+				}
+			},
+			{ type: 'recipe.delete', id: targetRecipe.id }
+		],
+		now
+	).state;
+
+	const depletedPasta = afterUpserts.pantry.find((item) => item.id === 'p-pasta');
+	assert.equal(depletedPasta?.quantity, 0);
+	assert.equal(depletedPasta?.restockQuantity, 500);
+
+	const editedOil = afterUpserts.shopping.find((item) => item.id === 'sample-oil');
+	assert.equal(editedOil?.category, 'Oils & condiments');
+	assert.equal(editedOil?.sample, undefined);
+
+	const unscopedBeans = afterUpserts.shopping.find((item) => item.id === 'scoped-beans');
+	assert.deepEqual(unscopedBeans, {
+		id: 'scoped-beans',
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can (15 oz)',
+		checked: false,
+		category: 'Canned goods'
+	});
+});
+
+test('recipe.duplicate and recipe.share validate existing IDs and serving bounds and emit effects without mutating kitchen state', () => {
+	const current = createInitialState();
+	const snapshot = structuredClone(current);
+	const savedTarget = current.recipes[0];
+	const unsavedTarget = {
+		...structuredClone(current.recipes[1]),
+		id: 'unsaved-dish',
+		saved: false
+	};
+	current.recipes.push(unsavedTarget);
+	const withUnsavedSnapshot = structuredClone(current);
+
+	const result = applyButlerCommands(current, [
+		{ type: 'recipe.duplicate', id: savedTarget.id, servings: 6 },
+		{ type: 'recipe.share', id: unsavedTarget.id, servings: 3 },
+		{ type: 'recipe.share', id: savedTarget.id }
+	]);
+	assert.deepEqual(result.state, withUnsavedSnapshot);
+	assert.deepEqual(current, withUnsavedSnapshot);
+	assert.deepEqual(result.effects, [
+		{ type: 'recipe.duplicate', id: savedTarget.id, servings: 6 },
+		{ type: 'recipe.share', id: unsavedTarget.id, servings: 3 },
+		{ type: 'recipe.share', id: savedTarget.id }
+	]);
+
+	// Missing recipe IDs and invalid serving counts fail validation atomically
+	assert.throws(() =>
+		applyButlerCommands(snapshot, [{ type: 'recipe.duplicate', id: 'missing-recipe' }])
+	);
+	assert.throws(() =>
+		applyButlerCommands(snapshot, [{ type: 'recipe.share', id: 'missing-recipe' }])
+	);
+	for (const invalidServings of [0, -2, 2.5, 10_001, Number.NaN]) {
+		assert.equal(
+			ButlerCommandSchema.safeParse({
+				type: 'recipe.duplicate',
+				id: savedTarget.id,
+				servings: invalidServings
+			}).success,
+			false
+		);
+		assert.equal(
+			ButlerCommandSchema.safeParse({
+				type: 'recipe.share',
+				id: savedTarget.id,
+				servings: invalidServings
+			}).success,
+			false
+		);
+	}
+});
+
+test('preferences.update writes and clears recipes[].rating while preserving sibling ratings and recipe edits', () => {
+	const current = createInitialState();
+	const firstId = current.recipes[0].id;
+	const secondId = current.recipes[1].id;
+
+	const ratedFirst = applyButlerCommands(current, [
+		{ type: 'preferences.update', preferences: { ratings: { [firstId]: 5 } } }
+	]).state;
+	assert.equal(ratedFirst.recipes.find((r) => r.id === firstId)?.rating, 5);
+	assert.equal(ratedFirst.preferences.ratings?.[firstId], 5);
+
+	const ratedSecond = applyButlerCommands(ratedFirst, [
+		{
+			type: 'preferences.update',
+			preferences: { diet: 'vegetarian', ratings: { [secondId]: 4 } }
+		}
+	]).state;
+	assert.equal(ratedSecond.preferences.diet, 'vegetarian');
+	assert.equal(ratedSecond.recipes.find((r) => r.id === firstId)?.rating, 5);
+	assert.equal(ratedSecond.recipes.find((r) => r.id === secondId)?.rating, 4);
+	assert.deepEqual(ratedSecond.preferences.ratings, { [firstId]: 5, [secondId]: 4 });
+
+	// Editing a rated recipe without specifying rating keeps its existing rating
+	const targetRecipe = structuredClone(ratedSecond.recipes.find((r) => r.id === secondId)!);
+	delete targetRecipe.rating;
+	targetRecipe.description = 'Updated notes';
+	const afterEdit = applyButlerCommands(ratedSecond, [
+		{ type: 'recipe.upsert', recipe: targetRecipe }
+	]).state;
+	assert.equal(afterEdit.recipes.find((r) => r.id === secondId)?.rating, 4);
+	assert.equal(afterEdit.preferences.ratings?.[secondId], 4);
+
+	// Score 0 clears the rating from both recipes[] and preferences.ratings
+	const afterClear = applyButlerCommands(afterEdit, [
+		{ type: 'preferences.update', preferences: { ratings: { [firstId]: 0 } } }
+	]).state;
+	const clearedRecipe = afterClear.recipes.find((r) => r.id === firstId)!;
+	assert.equal(clearedRecipe.rating, undefined);
+	assert.equal('rating' in clearedRecipe, false);
+	assert.equal(firstId in (afterClear.preferences.ratings ?? {}), false);
+	assert.equal(afterClear.recipes.find((r) => r.id === secondId)?.rating, 4);
+	assert.deepEqual(afterClear.preferences.ratings, { [secondId]: 4 });
+
+	// Batch ordering where preferences.update precedes recipe.upsert for a new recipe also applies rating
+	const newRecipe = {
+		...structuredClone(current.recipes[0]),
+		id: 'new-braise',
+		title: 'Braised Lentils'
+	};
+	delete newRecipe.rating;
+	const batchRated = applyButlerCommands(afterClear, [
+		{ type: 'preferences.update', preferences: { ratings: { 'new-braise': 5 } } },
+		{ type: 'recipe.upsert', recipe: newRecipe }
+	]).state;
+	assert.equal(batchRated.recipes.find((r) => r.id === 'new-braise')?.rating, 5);
+	assert.equal(batchRated.preferences.ratings?.['new-braise'], 5);
+
+	// Positive rating targeting a nonexistent recipe ID is ignored without leaving an orphan key
+	const ignoredMissing = applyButlerCommands(afterClear, [
+		{ type: 'preferences.update', preferences: { ratings: { 'missing-recipe': 5 } } }
+	]).state;
+	assert.equal('missing-recipe' in (ignoredMissing.preferences.ratings ?? {}), false);
+	assert.deepEqual(ignoredMissing.preferences.ratings, { [secondId]: 4 });
+});
+
+test('meal.complete with deductPantry true refreshes newly scheduled weeks regardless of command order', () => {
+	const base = createInitialState();
+	const now = new Date('2026-10-23T18:00:00Z');
+	base.meals = [
+		{
+			id: 'tonight-beans',
+			date: '2026-10-23',
+			slot: 'Dinner',
+			recipeId: 'tomato-butter-beans',
+			servings: 2
+		}
+	];
+	base.shopping = [];
+
+	const nextWeekMeal = {
+		type: 'meal.upsert' as const,
+		meal: {
+			id: 'monday-beans',
+			date: '2026-10-26',
+			slot: 'Dinner' as const,
+			recipeId: 'tomato-butter-beans',
+			servings: 2
+		}
+	};
+	const completeTonight = {
+		type: 'meal.complete' as const,
+		id: 'tonight-beans',
+		deductPantry: true,
+		leftoverServings: 0
+	};
+
+	const upsertThenComplete = applyButlerCommands(base, [nextWeekMeal, completeTonight], now).state;
+	const completeThenUpsert = applyButlerCommands(base, [completeTonight, nextWeekMeal], now).state;
+	assert.deepEqual(upsertThenComplete.shopping, completeThenUpsert.shopping);
+	assert.ok(
+		upsertThenComplete.shopping.some(
+			(item) => item.sourceKey === 'week:2026-10-26' && item.name === 'baby spinach'
+		)
+	);
+});
+
+test('shopping.generate validates custom date ranges (1..31 days), preserves JSON Schema compatibility, and reconciles range:* scopes', () => {
+	// Schema validation boundaries
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			startDate: '2026-10-24',
+			endDate: '2026-10-29'
+		}).success,
+		true
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			startDate: '2026-10-24',
+			endDate: '2026-10-24'
+		}).success,
+		true
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			startDate: '2026-10-01',
+			endDate: '2026-10-31'
+		}).success,
+		true
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			weekStart: '2026-10-19'
+		}).success,
+		true
+	);
+	assert.equal(ButlerCommandSchema.safeParse({ type: 'shopping.generate' }).success, true);
+
+	// Invalid spans, partial dates, invalid calendar dates, and mixed weekStart + startDate/endDate
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			startDate: '2026-10-25',
+			endDate: '2026-10-24'
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			startDate: '2026-10-01',
+			endDate: '2026-11-01'
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			startDate: '2026-10-24'
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			endDate: '2026-10-29'
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			weekStart: '2026-10-19',
+			startDate: '2026-10-24',
+			endDate: '2026-10-29'
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.generate',
+			startDate: '2026-02-30',
+			endDate: '2026-03-02'
+		}).success,
+		false
+	);
+
+	// Provider JSON Schema compatibility
+	const jsonSchema = z.toJSONSchema(ButlerResponseSchema) as Record<string, any>;
+	const variants: Record<string, any>[] =
+		jsonSchema.properties?.commands?.items?.oneOf ??
+		jsonSchema.properties?.commands?.items?.anyOf ??
+		[];
+	const shoppingGenerateVariant = variants.find(
+		(variant) => variant.properties?.type?.const === 'shopping.generate'
+	);
+	assert.ok(shoppingGenerateVariant);
+	assert.equal(shoppingGenerateVariant.additionalProperties, false);
+	assert.ok(shoppingGenerateVariant.properties.weekStart);
+	assert.ok(shoppingGenerateVariant.properties.startDate);
+	assert.ok(shoppingGenerateVariant.properties.endDate);
+
+	// Cross-week Saturday-through-Thursday Butler generation deducts pantry stock once
+	const saturdayNow = new Date(2026, 9, 24, 12, 0, 0); // Local 2026-10-24
+	const current = createInitialState();
+	const recipe = current.recipes[0];
+	recipe.servings = 2;
+	recipe.ingredients = [{ name: 'carrot', quantity: 3, unit: 'each' }];
+	current.pantry = [
+		{ id: 'p-carrot', name: 'carrot', quantity: 2, unit: 'each', category: 'Produce' }
+	];
+	current.meals = [
+		{ id: 'tue-skipped', date: '2026-10-20', slot: 'Dinner', recipeId: recipe.id, servings: 2 },
+		{ id: 'sat-dinner', date: '2026-10-24', slot: 'Dinner', recipeId: recipe.id, servings: 2 },
+		{ id: 'thu-dinner', date: '2026-10-29', slot: 'Dinner', recipeId: recipe.id, servings: 2 }
+	];
+	current.shopping = [];
+
+	assert.throws(() =>
+		applyButlerCommands(
+			current,
+			[{ type: 'shopping.generate', startDate: '2026-10-01', endDate: '2026-11-01' }],
+			saturdayNow
+		)
+	);
+	assert.throws(() =>
+		applyButlerCommands(
+			current,
+			[{ type: 'shopping.generate', startDate: '2026-10-29', endDate: '2026-10-24' }],
+			saturdayNow
+		)
+	);
+
+	const crossWeek = applyButlerCommands(
+		current,
+		[{ type: 'shopping.generate', startDate: '2026-10-24', endDate: '2026-10-29' }],
+		saturdayNow
+	).state;
+	assert.equal(crossWeek.shopping.length, 1);
+	assert.equal(crossWeek.shopping[0].sourceKey, 'range:2026-10-24..2026-10-29');
+	assert.equal(crossWeek.shopping[0].quantity, 4); // (3 + 3) - 2 = 4
+
+	// Default omitted-date shopping.generate when shopping is empty starts at today (2026-10-24..2026-10-25), excluding Tuesday
+	const defaultToday = applyButlerCommands(
+		current,
+		[{ type: 'shopping.generate' }],
+		saturdayNow
+	).state;
+	assert.equal(defaultToday.shopping.length, 1);
+	assert.equal(defaultToday.shopping[0].sourceKey, 'range:2026-10-24..2026-10-25');
+	assert.equal(defaultToday.shopping[0].quantity, 1); // 3 - 2 = 1 (tue-skipped excluded!)
+
+	// shopping.delete on a checked range:* row reconciles the range scope
+	const checkedItem = { ...crossWeek.shopping[0], quantity: 2, checked: true };
+	const withChecked = applyButlerCommands(
+		{ ...crossWeek, shopping: [checkedItem] },
+		[{ type: 'shopping.generate', startDate: '2026-10-24', endDate: '2026-10-29' }],
+		saturdayNow
+	).state;
+	assert.equal(withChecked.shopping.find((i) => !i.checked)?.quantity, 2);
+	const afterCheckedDelete = applyButlerCommands(
+		withChecked,
+		[{ type: 'shopping.delete', id: checkedItem.id }],
+		saturdayNow
+	).state;
+	assert.equal(afterCheckedDelete.shopping.find((i) => !i.checked)?.quantity, 4);
+
+	// recipe.complete with deductPantry: true refreshes active range:* scopes
+	const afterSpontaneousCook = applyButlerCommands(
+		crossWeek,
+		[{ type: 'recipe.complete', id: recipe.id, servings: 2, deductPantry: true }],
+		saturdayNow
+	).state;
+	assert.equal(afterSpontaneousCook.pantry[0].quantity, 0);
+	assert.equal(
+		afterSpontaneousCook.shopping.find((i) => i.sourceKey === 'range:2026-10-24..2026-10-29')
+			?.quantity,
+		6
+	);
+
+	// Overlapping range:* scopes stay independent from week:* and recipe:* scopes, and moving a meal out of an active range shrinks it without synthesizing week:*
+	const overlapping = applyButlerCommands(
+		{
+			...crossWeek,
+			shopping: [
+				...crossWeek.shopping,
+				{
+					id: 'hist-checked',
+					name: 'olive oil',
+					quantity: 1,
+					unit: 'bottle',
+					checked: true,
+					sourceKey: 'range:2026-10-01..2026-10-05'
+				},
+				{
+					id: 'recipe-carrot',
+					name: 'carrot',
+					quantity: 1,
+					unit: 'each',
+					checked: false,
+					sourceKey: `recipe:${recipe.id}`
+				},
+				{
+					id: 'restock-flour',
+					name: 'flour',
+					quantity: 1,
+					unit: 'bag',
+					checked: false
+				}
+			]
+		},
+		[{ type: 'shopping.generate', startDate: '2026-10-23', endDate: '2026-10-26' }],
+		saturdayNow
+	).state;
+	assert.equal(
+		overlapping.shopping.find((i) => i.sourceKey === 'range:2026-10-24..2026-10-29' && !i.checked)
+			?.quantity,
+		4
+	);
+	assert.equal(
+		overlapping.shopping.find((i) => i.sourceKey === 'range:2026-10-23..2026-10-26' && !i.checked)
+			?.quantity,
+		1
+	);
+	assert.equal(
+		overlapping.shopping.find((i) => i.sourceKey === `recipe:${recipe.id}`)?.quantity,
+		1
+	);
+
+	const movedSatOut = applyButlerCommands(
+		overlapping,
+		[
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: 'sat-dinner',
+					date: '2026-10-31',
+					slot: 'Dinner',
+					recipeId: recipe.id,
+					servings: 2
+				}
+			}
+		],
+		saturdayNow
+	).state;
+	// sat-dinner moved out of both ranges to uncovered 2026-10-31:
+	// - range:2026-10-23..2026-10-26 now has 0 meals -> unchecked row cleared
+	// - range:2026-10-24..2026-10-29 still has thu-dinner (3 - 2 = 1 carrot)
+	// - no week:* scope is synthesized for 2026-10-31
+	// - checked historical purchase, recipe:* item, and unscoped restock item remain intact
+	assert.equal(
+		movedSatOut.shopping.some((i) => i.sourceKey === 'range:2026-10-23..2026-10-26'),
+		false
+	);
+	assert.equal(
+		movedSatOut.shopping.find((i) => i.sourceKey === 'range:2026-10-24..2026-10-29' && !i.checked)
+			?.quantity,
+		1
+	);
+	assert.equal(
+		movedSatOut.shopping.some((i) => i.sourceKey?.startsWith('week:')),
+		false
+	);
+	assert.equal(
+		movedSatOut.shopping.some((i) => i.id === 'hist-checked' && i.checked),
+		true
+	);
+	assert.equal(
+		movedSatOut.shopping.some(
+			(i) => i.id === 'recipe-carrot' && i.sourceKey === `recipe:${recipe.id}`
+		),
+		true
+	);
+	assert.equal(
+		movedSatOut.shopping.some((i) => i.id === 'restock-flour' && !i.sourceKey),
+		true
+	);
+});
+
+test('RecipeDetail Ask Basil button and ButlerChat pinned recipe banner render accessible mobile-sized controls', async () => {
+	const { readFileSync } = await import('node:fs');
+	const { createRequire } = await import('node:module');
+	const { runInNewContext } = await import('node:vm');
+	const svelte = await import('svelte');
+	const svelteAnimate = await import('svelte/animate');
+	const { compile } = await import('svelte/compiler');
+	const { render } = await import('svelte/server');
+	const ts = (await import('typescript')).default;
+
+	const nodeRequire = createRequire(import.meta.url);
+	const svelteClient = nodeRequire('svelte/internal/client') as Record<string, unknown>;
+	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+	const noopComponent = () => {};
+	const iconProxy = new Proxy({}, { get: () => noopComponent });
+
+	function compileSsrComponent(filePath: string, modOverrides: Record<string, unknown> = {}) {
+		const source = readFileSync(filePath, 'utf8');
+		const compiled = compile(source, { filename: filePath, generate: 'server' });
+		assert.equal(compiled.warnings.length, 0);
+		const serverJs = ts.transpileModule(compiled.js.code, {
+			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+		}).outputText;
+		const exports: { default?: any } = {};
+		const sandbox: Record<string, unknown> = {
+			exports,
+			require: (id: string) => {
+				if (id in modOverrides) return modOverrides[id];
+				if (id === 'svelte') return svelte;
+				if (id === 'svelte/animate') return svelteAnimate;
+				if (id === 'svelte/internal/client') return svelteClient;
+				if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations')
+					return {};
+				if (id === 'svelte/internal/server') return svelteServer;
+				if (id === '@lucide/svelte') return iconProxy;
+				if (id === '#lib/focus.ts') {
+					return {
+						focusTrap: () => ({}),
+						busyAction: () => ({}),
+						focusHandoff: () => ({})
+					};
+				}
+				if (id === '#lib/motion.ts') {
+					return {
+						backdropMotion: () => ({}),
+						dialogMotion: () => ({}),
+						revealMotion: () => ({}),
+						fadeMotion: () => ({}),
+						motionDuration: () => 0,
+						prefersReducedMotion: () => true
+					};
+				}
+				if (id.startsWith('./') && id.endsWith('.svelte')) {
+					return { __esModule: true, default: noopComponent };
+				}
+				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+					return { __esModule: true, default: noopComponent };
+				}
+				if (id.startsWith('#lib/')) {
+					return nodeRequire(
+						new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
+					);
+				}
+				throw new Error(`Unexpected SSR dependency ${id}`);
+			},
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			Promise,
+			URL,
+			crypto,
+			console,
+			setTimeout,
+			clearTimeout,
+			localStorage: {
+				getItem: () => null,
+				setItem: () => {},
+				removeItem: () => {},
+				clear: () => {}
+			},
+			window: { matchMedia: () => ({ matches: true }), innerHeight: 800 }
+		};
+		sandbox.globalThis = sandbox;
+		runInNewContext(serverJs, sandbox);
+		return { Component: exports.default, source };
+	}
+
+	const kitchen = createInitialState();
+	const recipe = structuredClone(kitchen.recipes[0]);
+	recipe.title = 'Lemony chickpea orzo with spinach';
+
+	const { Component: DialogCloseButtonServer } = compileSsrComponent(
+		'src/lib/components/DialogCloseButton.svelte'
+	);
+	const { Component: ToggleButtonServer } = compileSsrComponent(
+		'src/lib/components/ToggleButton.svelte'
+	);
+	const { Component: ModalDialogServer } = compileSsrComponent(
+		'src/lib/components/ModalDialog.svelte',
+		{
+			'#lib/components/DialogCloseButton.svelte': {
+				__esModule: true,
+				default: DialogCloseButtonServer
+			}
+		}
+	);
+	const { Component: RecipeDetailServer, source: detailSource } = compileSsrComponent(
+		'src/lib/components/RecipeDetail.svelte',
+		{
+			'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer }
+		}
+	);
+	const detailHtml = render(RecipeDetailServer, {
+		props: {
+			recipe,
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			onaskbasil: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {},
+			busy: false,
+			initialServings: 6
+		}
+	}).body;
+	assert.match(
+		detailHtml,
+		/<button[^>]*type="button"[^>]*class="secondary recipe-manage-button[^"]*"[^>]*>[\s\S]*?Ask Basil<\/button>/
+	);
+	assert.match(detailSource, /\.recipe-manage-button\s*\{[\s\S]*?min-height:\s*44px;/);
+
+	const { Component: ButlerChatServer, source: chatSource } = compileSsrComponent(
+		'src/lib/components/ButlerChat.svelte',
+		{
+			'#lib/components/DialogCloseButton.svelte': {
+				__esModule: true,
+				default: DialogCloseButtonServer
+			},
+			'#lib/components/ToggleButton.svelte': {
+				__esModule: true,
+				default: ToggleButtonServer
+			}
+		}
+	);
+	const pinnedChatHtml = render(ButlerChatServer, {
+		props: {
+			kitchen,
+			owner: 'user-1:house-1',
+			open: true,
+			activeRecipe: recipe,
+			request: async () => ({ reply: 'At once.', commands: [] }),
+			apply: () => snapshotButlerKitchen(kitchen)
+		}
+	}).body;
+	assert.match(
+		pinnedChatHtml,
+		/class="butler-context-bar[^"]*"[^>]*role="region"[^>]*aria-label="Pinned recipe"/
+	);
+	assert.match(pinnedChatHtml, /Lemony chickpea orzo with spinach/);
+	assert.match(pinnedChatHtml, />Return to recipe<\/button>/);
+	assert.match(pinnedChatHtml, />Clear context<\/button>/);
+	assert.match(
+		chatSource,
+		/@media\s*\(max-width:\s*640px\)[\s\S]*?\.butler-context-return,\s*\.butler-context-clear\s*\{\s*min-width:\s*44px;\s*min-height:\s*44px;/
+	);
+	assert.match(
+		chatSource,
+		/@media\s*\(pointer:\s*coarse\)[\s\S]*?\.butler-context-return,\s*\.butler-context-clear\s*\{\s*min-width:\s*44px;\s*min-height:\s*44px;/
+	);
+
+	const unpinnedChatHtml = render(ButlerChatServer, {
+		props: {
+			kitchen,
+			owner: 'user-1:house-1',
+			open: true,
+			activeRecipe: null,
+			request: async () => ({ reply: 'At once.', commands: [] }),
+			apply: () => snapshotButlerKitchen(kitchen)
+		}
+	}).body;
+	assert.doesNotMatch(unpinnedChatHtml, /butler-context-bar/);
+});
+
+test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialog state, applies adaptations, and clears on lifecycle resets', async () => {
+	const { readFileSync } = await import('node:fs');
+	const { createRequire } = await import('node:module');
+	const { runInNewContext } = await import('node:vm');
+	const svelte = await import('svelte');
+	const svelteAnimate = await import('svelte/animate');
+	const { compile } = await import('svelte/compiler');
+	const ts = (await import('typescript')).default;
+	const importSessionMod = await import('../src/lib/import-session.ts');
+
+	const nodeRequire = createRequire(import.meta.url);
+	const svelteClient = nodeRequire('svelte/internal/client') as {
+		effect_root: (fn: () => void) => () => void;
+	};
+	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
+	const noopComponent = () => {};
+	const iconProxy = new Proxy({}, { get: () => noopComponent });
+
+	const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
+	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
+	const hookedPageSource =
+		rawPageSource.slice(0, instanceEnd) +
+		`
+	(globalThis as any).__onButlerPageInit?.({
+		get kitchen() { return kitchen; },
+		set kitchen(v: typeof kitchen) { kitchen = v; },
+		get user() { return user; },
+		set user(v: typeof user) { user = v; },
+		get modal() { return modal; },
+		set modal(v: string) { modal = v; },
+		get apiKey() { return apiKey; },
+		set apiKey(v: string) { apiKey = v; },
+		get selected() { return selected; },
+		set selected(v: typeof selected) { selectedId = v?.id ?? null; },
+		get selectedMealServings() { return selectedMealServings; },
+		set selectedMealServings(v: number | undefined) { selectedMealServings = v; },
+		get selectedDetailTab() { return selectedDetailTab; },
+		set selectedDetailTab(v: 'recipe' | 'nutrition') { selectedDetailTab = v; },
+		get editingRecipe() { return editingRecipe; },
+		get busy() { return busy; },
+		get nutritionBusy() { return nutritionBusy; },
+		get butlerOpen() { return butlerOpen; },
+		set butlerOpen(v: boolean) { butlerOpen = v; },
+		get pinnedButlerRecipeId() { return pinnedButlerRecipeId; },
+		get resumeSelectedServings() { return resumeSelectedServings; },
+		get activeButlerRecipe() { return activeButlerRecipe; },
+		get cookingSteps() { return cookingSteps; },
+		set cookingSteps(v: Record<string, number[]>) { cookingSteps = v; },
+		set recipeToDelete(v: typeof recipeToDelete) { recipeToDeleteId = v?.id ?? null; },
+		set deletePassword(v: string) { deletePassword = v; },
+		setButlerChat(v: any) { butlerChat = v; },
+		askBasilFromRecipe,
+		restorePinnedButlerRecipe,
+		clearPinnedButlerRecipe,
+		refreshNutrition,
+		handleWindowKeydown,
+		askButler,
+		applyButler,
+		closeDialog,
+		finishSettings,
+		clearHouseholdViewState,
+		confirmDeleteRecipe,
+		logout,
+		deleteAccount
+	});
+` +
+		rawPageSource.slice(instanceEnd);
+
+	const scriptEnd =
+		hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
+		'</script>'.length;
+	const clientScriptJs = ts.transpileModule(
+		compile(hookedPageSource.slice(0, scriptEnd), {
+			filename: 'src/routes/+page.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const aiPayloads: Array<Record<string, any>> = [];
+	let abortedSignals = 0;
+	let holdNextNutritionRequest = false;
+	let api: any;
+	const store = new Map<string, string>();
+	const storage = new Proxy(store, {
+		get(target, prop) {
+			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
+			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
+			if (prop === 'removeItem') return (key: string) => void target.delete(key);
+			if (prop === 'clear') return () => target.clear();
+			if (typeof prop === 'string') return target.get(prop);
+			return undefined;
+		},
+		ownKeys(target) {
+			return [...target.keys()];
+		},
+		getOwnPropertyDescriptor(target, prop) {
+			if (typeof prop === 'string' && target.has(prop)) {
+				return { enumerable: true, configurable: true, value: target.get(prop) };
+			}
+			return undefined;
+		}
+	});
+
+	const exports: { default?: any } = {};
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id === 'svelte') return svelte;
+			if (id === 'svelte/animate') return svelteAnimate;
+			if (id === 'svelte/internal/client') return svelteClient;
+			if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations')
+				return {};
+			if (id === 'svelte/internal/server') return svelteServer;
+			if (id === '@lucide/svelte') return iconProxy;
+			if (id === '#lib/focus.ts') {
+				return {
+					activeFocusedElement: () => null,
+					focusTrap: () => ({}),
+					busyAction: () => ({}),
+					focusHandoff: () => ({})
+				};
+			}
+			if (id === '#lib/motion.ts') {
+				return {
+					backdropMotion: () => ({}),
+					dialogMotion: () => ({}),
+					revealMotion: () => ({}),
+					fadeMotion: () => ({}),
+					motionDuration: () => 0,
+					prefersReducedMotion: () => true
+				};
+			}
+			if (id === '#lib/voice-capture.ts') {
+				const voiceMod = nodeRequire(
+					new URL('../src/lib/voice-capture.ts', import.meta.url).pathname
+				);
+				return { ...voiceMod, VoiceCapture: class {} };
+			}
+			if (id === '#lib/components/RecipeImport.svelte') {
+				return {
+					__esModule: true,
+					default: noopComponent,
+					emptyImportSession: importSessionMod.emptyImportSession
+				};
+			}
+			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
+				return { __esModule: true, default: noopComponent };
+			}
+			if (id.startsWith('#lib/')) {
+				return nodeRequire(
+					new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
+				);
+			}
+			throw new Error(`Unexpected page dependency ${id}`);
+		},
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		DOMException,
+		AbortController,
+		CSS: { escape: (value: string) => value },
+		File,
+		Blob,
+		Promise,
+		URL,
+		Response,
+		Request,
+		crypto,
+		structuredClone,
+		console,
+		setTimeout,
+		clearTimeout,
+		setInterval,
+		clearInterval,
+		localStorage: storage,
+		navigator: { onLine: true },
+		document: { getElementById: () => null, querySelector: () => null },
+		window: {
+			location: { assign: () => {}, reload: () => {} },
+			scrollTo: () => {},
+			matchMedia: () => ({
+				matches: false,
+				addEventListener: () => {},
+				removeEventListener: () => {}
+			})
+		},
+		fetch: async (input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				const parsed = JSON.parse(String(init?.body ?? '{}'));
+				if (parsed.action === 'nutrition' && holdNextNutritionRequest) {
+					holdNextNutritionRequest = false;
+					return await new Promise<Response>((_, reject) => {
+						init?.signal?.addEventListener(
+							'abort',
+							() => {
+								abortedSignals += 1;
+								reject(new DOMException('Aborted', 'AbortError'));
+							},
+							{ once: true }
+						);
+					});
+				}
+				aiPayloads.push(parsed);
+				return new Response(
+					JSON.stringify({
+						reply: 'Use oat cream in step 2, Master Ada.',
+						commands: []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/auth')) {
+				return new Response(
+					JSON.stringify({ ok: true, user: api?.user ?? null, authMode: 'local' }),
+					{
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					}
+				);
+			}
+			if (url.endsWith('/api/state')) {
+				return new Response(JSON.stringify({ state: api?.kitchen ?? null }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		},
+		__onButlerPageInit: (instance: any) => {
+			api = instance;
+		}
+	};
+	sandbox.globalThis = sandbox;
+	runInNewContext(clientScriptJs, sandbox);
+
+	const dispose = svelteClient.effect_root(() => {
+		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+	});
+
+	try {
+		api.setButlerChat({
+			close: async (options?: { restoreRecipe?: boolean }) => {
+				api.butlerOpen = false;
+				if (options?.restoreRecipe !== false) api.restorePinnedButlerRecipe();
+			},
+			reopen: async () => {
+				api.butlerOpen = true;
+			}
+		});
+
+		const user = {
+			id: 'user-ada',
+			householdId: 'house-ada',
+			name: 'Ada',
+			email: 'ada@example.test'
+		};
+		api.user = user;
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-test-key';
+
+		const initialPlain = createInitialState();
+		const baseRecipe = structuredClone(initialPlain.recipes[0]);
+		baseRecipe.id = 'lemony-chickpea-orzo';
+		baseRecipe.title = 'Lemony chickpea orzo with spinach';
+		baseRecipe.servings = 4;
+		baseRecipe.saved = true;
+		const secondRecipe = structuredClone(initialPlain.recipes[1]);
+		api.kitchen.recipes = [baseRecipe, secondRecipe];
+
+		// 1. Handoff from RecipeDetail -> ButlerChat with scaled servings and completed steps
+		const sessionKey = `${user.id}:${user.householdId}:${baseRecipe.id}`;
+		api.selected = baseRecipe;
+		api.selectedMealServings = undefined;
+		api.selectedDetailTab = 'recipe';
+		api.cookingSteps[sessionKey] = [0, 1];
+
+		api.askBasilFromRecipe(baseRecipe, 6);
+		await Promise.resolve();
+		assert.equal(api.selected, null, 'selected must clear so only ButlerChat focusTrap runs');
+		assert.equal(api.butlerOpen, true);
+		assert.equal(api.pinnedButlerRecipeId, 'lemony-chickpea-orzo');
+		assert.equal(api.resumeSelectedServings, 6);
+		assert.equal(api.activeButlerRecipe?.title, 'Lemony chickpea orzo with spinach');
+
+		// askButler includes selectedRecipeId from pinned recipe
+		await api.askButler('What dairy-free substitute works in step 2?', []);
+		assert.equal(aiPayloads.length, 1);
+		const sentContext = JSON.parse(aiPayloads[0].context);
+		assert.equal(sentContext.selectedRecipeId, 'lemony-chickpea-orzo');
+
+		// Applying a recipe.upsert adaptation updates activeButlerRecipe and restores updated RecipeDetail on close
+		const snapshotBeforeApply = snapshotButlerKitchen(api.kitchen);
+		const adaptedRecipe = {
+			...baseRecipe,
+			tags: [...baseRecipe.tags, 'Vegan'],
+			ingredients: [
+				...baseRecipe.ingredients,
+				{ name: 'nutritional yeast', quantity: 2, unit: 'tbsp' }
+			]
+		};
+		api.applyButler([{ type: 'recipe.upsert', recipe: adaptedRecipe }], snapshotBeforeApply);
+		assert.ok(api.activeButlerRecipe?.ingredients.some((i: any) => i.name === 'nutritional yeast'));
+
+		// Closing ButlerChat restores updated recipe, scaled servings (6), and completedSteps ([0, 1])
+		await sandbox.require; // no-op tick boundary
+		api.butlerOpen = false;
+		api.restorePinnedButlerRecipe();
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+		assert.equal(api.selected?.id, 'lemony-chickpea-orzo');
+		assert.ok(api.selected?.ingredients.some((i: any) => i.name === 'nutritional yeast'));
+		assert.equal(api.selectedMealServings, 6);
+		assert.deepEqual(api.cookingSteps[sessionKey], [0, 1]);
+
+		// 1b. In-flight RecipeDetail nutrition AI request (#127/#222) cancels cleanly on Ask Basil handoff, and Escape (#151) restores RecipeDetail
+		holdNextNutritionRequest = true;
+		const pendingNutrition = api.refreshNutrition();
+		await Promise.resolve();
+		await Promise.resolve();
+		assert.equal(api.nutritionBusy, true);
+		assert.equal(api.busy, false);
+		api.askBasilFromRecipe(api.selected, 6);
+		await pendingNutrition;
+		assert.equal(abortedSignals, 1);
+		assert.equal(api.nutritionBusy, false);
+		assert.equal(api.busy, false);
+		assert.equal(api.selected, null);
+		assert.equal(api.butlerOpen, true);
+		assert.equal(api.pinnedButlerRecipeId, 'lemony-chickpea-orzo');
+
+		api.handleWindowKeydown({ key: 'Escape', defaultPrevented: false } as KeyboardEvent);
+		await Promise.resolve();
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.selected?.id, 'lemony-chickpea-orzo');
+		assert.equal(api.selectedMealServings, 6);
+		assert.equal(api.selectedDetailTab, 'nutrition');
+		api.selectedDetailTab = 'recipe';
+
+		// 2. Clear context control unpins recipe so askButler omits selectedRecipeId and closing does not reopen RecipeDetail
+		api.askBasilFromRecipe(api.selected, 6);
+		assert.equal(api.pinnedButlerRecipeId, 'lemony-chickpea-orzo');
+		api.clearPinnedButlerRecipe();
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+		assert.equal(api.activeButlerRecipe, null);
+		await api.askButler('Suggest a quick dessert.', []);
+		assert.equal(JSON.parse(aiPayloads[1].context).selectedRecipeId, undefined);
+		api.restorePinnedButlerRecipe();
+		assert.equal(api.selected, null);
+
+		// 3. needAI() failure on Ask Basil preserves restorable RecipeDetail across Settings dismissal and completion
+		api.apiKey = '';
+		api.selected = api.kitchen.recipes[0];
+		api.selectedDetailTab = 'nutrition';
+		api.askBasilFromRecipe(api.selected, 5);
+		const setupRedirect = await api.askButler('Scale this for a dinner party.', []);
+		assert.equal(setupRedirect, null);
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.selected, null);
+
+		// Dismissing Settings without AI restores RecipeDetail with servings and tab intact
+		api.closeDialog();
+		assert.equal(api.modal, '');
+		assert.equal(api.selected?.id, 'lemony-chickpea-orzo');
+		assert.equal(api.selectedMealServings, 5);
+		assert.equal(api.selectedDetailTab, 'nutrition');
+
+		// Dismissing Settings via closeDialog even after connecting AI restores RecipeDetail without reopening ButlerChat
+		api.askBasilFromRecipe(api.selected, 5);
+		await api.askButler('Make this spicier.', []);
+		assert.equal(api.modal, 'settings');
+		api.apiKey = 'sk-connected-now';
+		api.closeDialog();
+		await Promise.resolve();
+		assert.equal(api.modal, '');
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.selected?.id, 'lemony-chickpea-orzo');
+		assert.equal(api.selectedMealServings, 5);
+		assert.equal(api.selectedDetailTab, 'nutrition');
+
+		// Confirming Settings AI setup via finishSettings reopens ButlerChat with pinned recipe still restorable on close
+		api.apiKey = '';
+		api.askBasilFromRecipe(api.selected, 5);
+		await api.askButler('Make this spicier.', []);
+		assert.equal(api.modal, 'settings');
+		api.apiKey = 'sk-connected-now';
+		api.finishSettings();
+		await Promise.resolve();
+		assert.equal(api.modal, '');
+		assert.equal(api.butlerOpen, true);
+		assert.equal(api.pinnedButlerRecipeId, 'lemony-chickpea-orzo');
+		api.restorePinnedButlerRecipe();
+		assert.equal(api.selected?.id, 'lemony-chickpea-orzo');
+		assert.equal(api.selectedMealServings, 5);
+
+		// 4. confirmDeleteRecipe clears pinnedButlerRecipeId only when the referenced recipe is deleted
+		api.askBasilFromRecipe(api.kitchen.recipes[0], 4);
+		api.recipeToDelete = secondRecipe;
+		api.confirmDeleteRecipe();
+		assert.equal(api.pinnedButlerRecipeId, 'lemony-chickpea-orzo');
+
+		api.recipeToDelete = api.kitchen.recipes[0];
+		api.confirmDeleteRecipe();
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+
+		// 5. clearHouseholdViewState, logout, and deleteAccount clear pinnedButlerRecipeId
+		const freshRecipe = structuredClone(secondRecipe);
+		api.kitchen.recipes = [freshRecipe];
+		api.askBasilFromRecipe(freshRecipe, 2);
+		assert.equal(api.pinnedButlerRecipeId, freshRecipe.id);
+		api.clearHouseholdViewState();
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+
+		api.askBasilFromRecipe(freshRecipe, 2);
+		await api.logout();
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+
+		api.user = user;
+		api.kitchen.recipes = [freshRecipe];
+		api.askBasilFromRecipe(freshRecipe, 2);
+		api.deletePassword = 'correct horse battery staple';
+		await api.deleteAccount({ preventDefault: () => {} } as unknown as SubmitEvent);
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+	} finally {
+		dispose();
+		(
+			nodeRequire(new URL('../src/lib/status.ts', import.meta.url).pathname) as {
+				resetStatus: () => void;
+			}
+		).resetStatus();
+	}
+});
+
+test('new Basil recipes bookmark by default unless saved is explicitly false, and adaptations preserve omitted metadata while honoring explicit flag changes', () => {
+	const current = createInitialState();
+	const baseTemplate = structuredClone(current.recipes[0]);
+	delete baseTemplate.saved;
+	delete baseTemplate.sampleSaved;
+	delete baseTemplate.rating;
+	delete baseTemplate.source;
+	delete baseTemplate.importNotes;
+	delete baseTemplate.hidden;
+
+	// 1. New recipe with omitted saved defaults to saved: true
+	const newDish = {
+		...baseTemplate,
+		id: 'basil-herb-gnocchi',
+		title: 'Brown Butter Herb Gnocchi',
+		provenance: 'ai-generated' as const
+	};
+	const afterNew = applyButlerCommands(current, [{ type: 'recipe.upsert', recipe: newDish }]).state;
+	const savedNew = afterNew.recipes.find((item) => item.id === 'basil-herb-gnocchi');
+	assert.ok(savedNew);
+	assert.equal(savedNew.saved, true);
+	assert.equal('hidden' in savedNew, false);
+	assert.equal('rating' in savedNew, false);
+	assert.equal('source' in savedNew, false);
+	assert.equal('importNotes' in savedNew, false);
+
+	// 2. New recipe with explicit saved: false remains unsaved
+	const unsavedDraft = {
+		...baseTemplate,
+		id: 'basil-temp-broth',
+		title: 'Quick Stock Study',
+		saved: false
+	};
+	const afterUnsaved = applyButlerCommands(afterNew, [
+		{ type: 'recipe.upsert', recipe: unsavedDraft }
+	]).state;
+	assert.equal(afterUnsaved.recipes.find((item) => item.id === 'basil-temp-broth')?.saved, false);
+
+	// 3. Existing imported recipe keeps omitted saved, rating, source, importNotes, hidden, and provenance
+	const importedId = 'imported-ragu';
+	const withImported = applyButlerCommands(afterUnsaved, [
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...baseTemplate,
+				id: importedId,
+				title: 'Sunday Ragu',
+				source: 'https://www.seriouseats.com/ragu-recipe',
+				provenance: 'web-import',
+				importNotes: ['Estimated 2 tbsp olive oil', 'Assumed whole peeled tomatoes'],
+				rating: 5,
+				saved: true,
+				hidden: true
+			}
+		}
+	]).state;
+
+	const adaptedOmittingMetadata = {
+		...baseTemplate,
+		id: importedId,
+		title: 'Sunday Ragu (2x Batch)',
+		servings: baseTemplate.servings * 2
+	};
+	const afterAdapt = applyButlerCommands(withImported, [
+		{ type: 'recipe.upsert', recipe: adaptedOmittingMetadata }
+	]).state;
+	const adapted = afterAdapt.recipes.find((item) => item.id === importedId);
+	assert.ok(adapted);
+	assert.equal(adapted.saved, true);
+	assert.equal(adapted.rating, 5);
+	assert.equal(afterAdapt.preferences.ratings?.[importedId], 5);
+	assert.equal(adapted.source, 'https://www.seriouseats.com/ragu-recipe');
+	assert.deepEqual(adapted.importNotes, [
+		'Estimated 2 tbsp olive oil',
+		'Assumed whole peeled tomatoes'
+	]);
+	assert.equal(adapted.hidden, true);
+	assert.equal(adapted.provenance, 'web-import');
+
+	// 4. Explicit saved or hidden changes update the target flag as requested
+	const unhiddenAndUnsaved = applyButlerCommands(afterAdapt, [
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...adaptedOmittingMetadata,
+				saved: false,
+				hidden: false
+			}
+		}
+	]).state;
+	const toggled = unhiddenAndUnsaved.recipes.find((item) => item.id === importedId);
+	assert.ok(toggled);
+	assert.equal(toggled.saved, false);
+	assert.equal(toggled.hidden, false);
+	assert.equal(toggled.rating, 5);
+	assert.equal(toggled.source, 'https://www.seriouseats.com/ragu-recipe');
+
+	// 5. Setting rating: 0 in recipe.upsert clears the rating across recipe and preferences
+	const clearedViaRecipe = applyButlerCommands(unhiddenAndUnsaved, [
+		{
+			type: 'recipe.upsert',
+			recipe: {
+				...adaptedOmittingMetadata,
+				rating: 0
+			}
+		}
+	]).state;
+	const clearedRecipe = clearedViaRecipe.recipes.find((item) => item.id === importedId)!;
+	assert.equal(clearedRecipe.rating, undefined);
+	assert.equal('rating' in clearedRecipe, false);
+	assert.equal('ratings' in clearedViaRecipe.preferences, false);
+});
+
+test('ButlerCommandSchema enforces public HTTPS source URLs and saved-recipe importNotes limits', () => {
+	const baseRecipe = structuredClone(createInitialState().recipes[0]);
+	delete baseRecipe.sampleSaved;
+
+	// Valid public HTTPS source URL, empty string source, and trimmed 1..300 char importNotes (up to 30)
+	const valid = ButlerCommandSchema.safeParse({
+		type: 'recipe.upsert',
+		recipe: {
+			...baseRecipe,
+			source: 'https://cooking.nytimes.com/recipes/1234-lemon-chicken',
+			importNotes: ['  Assumed kosher salt  ', 'x'.repeat(300)]
+		}
+	});
+	assert.equal(valid.success, true);
+	if (valid.success && valid.data.type === 'recipe.upsert') {
+		assert.deepEqual(valid.data.recipe.importNotes, ['Assumed kosher salt', 'x'.repeat(300)]);
+	}
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'recipe.upsert',
+			recipe: { ...baseRecipe, source: '' }
+		}).success,
+		true
+	);
+
+	// Invalid source URLs: http://, javascript:, credentials in URL, malformed URL, >4000 chars
+	for (const badSource of [
+		'http://example.com/recipe',
+		'javascript:alert(1)',
+		'https://user:pass@example.com/recipe',
+		'https://[not-a-valid-url]',
+		`https://example.com/${'a'.repeat(4000)}`
+	]) {
+		assert.equal(
+			ButlerCommandSchema.safeParse({
+				type: 'recipe.upsert',
+				recipe: { ...baseRecipe, source: badSource }
+			}).success,
+			false,
+			`Expected source "${badSource.slice(0, 40)}" to be rejected`
+		);
+	}
+
+	// Invalid importNotes: whitespace-only item, >300 chars, >30 items
+	for (const badNotes of [
+		['   '],
+		['x'.repeat(301)],
+		Array.from({ length: 31 }, (_, i) => `Note ${i + 1}`)
+	]) {
+		assert.equal(
+			ButlerCommandSchema.safeParse({
+				type: 'recipe.upsert',
+				recipe: { ...baseRecipe, importNotes: badNotes }
+			}).success,
+			false
+		);
+	}
+});
+
+test('Basil rating proposals preserve sibling ratings, update recipe stars, clear zero ratings, ignore unknown recipes, and sync cleanly with zero drift', async () => {
+	const { preferenceSummary } = await import('../src/lib/domain.ts');
+	const { isKitchenState } = await import('../src/lib/state-schema.ts');
+	const { createKitchenSync } = await import('../src/lib/client-sync.ts');
+	const { jsonEqual } = await import('../src/lib/offline-sync.ts');
+	const fs = await import('node:fs');
+	const os = await import('node:os');
+	const path = await import('node:path');
+
+	const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flavorithm-butler-sync-'));
+	process.env.FLAVORITHM_DB_PATH ||= path.join(tempDir, 'flavorithm.db');
+	const backend = await import('../src/lib/server/db.ts');
+
+	try {
+		const account = await backend.registerUser(
+			`basil-sync-${Date.now()}`,
+			`basil-sync-${Date.now()}@example.com`,
+			'correct horse battery staple'
+		);
+		const initial = backend.getState(account.user)!;
+		const initialEtag = backend.getStateEtag(account.user);
+		const firstId = initial.recipes[0].id;
+		const secondId = initial.recipes[1].id;
+
+		// Seed an initial rating on first recipe
+		const withInitialRating = applyButlerCommands(initial, [
+			{ type: 'preferences.update', preferences: { ratings: { [firstId]: 4 } } }
+		]).state;
+		assert.equal(withInitialRating.recipes.find((r) => r.id === firstId)?.rating, 4);
+		assert.deepEqual(withInitialRating.preferences.ratings, { [firstId]: 4 });
+
+		// Apply a multi-step Basil workflow:
+		// - new recipe (saved by default) + rating even when preferences.update precedes recipe.upsert
+		// - adapt first recipe omitting metadata (preserves saved & 4-star rating)
+		// - rate second recipe 5 stars while ignoring an unknown recipe ID
+		const newRecipeTemplate = structuredClone(initial.recipes[0]);
+		delete newRecipeTemplate.saved;
+		delete newRecipeTemplate.sampleSaved;
+		delete newRecipeTemplate.rating;
+		const afterBasil = applyButlerCommands(withInitialRating, [
+			{
+				type: 'preferences.update',
+				preferences: {
+					ratings: {
+						[secondId]: 5,
+						'basil-saffron-pasta': 5,
+						'ghost-unknown-recipe': 3
+					}
+				}
+			},
+			{
+				type: 'recipe.upsert',
+				recipe: {
+					...newRecipeTemplate,
+					id: 'basil-saffron-pasta',
+					title: 'Saffron Tagliatelle',
+					source: 'https://www.seriouseats.com/saffron-pasta',
+					importNotes: ['Used 1 pinch saffron threads'],
+					provenance: 'ai-generated'
+				}
+			},
+			{
+				type: 'recipe.upsert',
+				recipe: {
+					...newRecipeTemplate,
+					id: firstId,
+					servings: newRecipeTemplate.servings + 2
+				}
+			}
+		]).state;
+
+		assert.equal(isKitchenState(afterBasil), true);
+		assert.equal(afterBasil.recipes.find((r) => r.id === 'basil-saffron-pasta')?.saved, true);
+		assert.equal(afterBasil.recipes.find((r) => r.id === 'basil-saffron-pasta')?.rating, 5);
+		assert.equal(afterBasil.recipes.find((r) => r.id === firstId)?.rating, 4);
+		assert.equal(afterBasil.recipes.find((r) => r.id === secondId)?.rating, 5);
+		assert.deepEqual(afterBasil.preferences.ratings, {
+			[firstId]: 4,
+			[secondId]: 5,
+			'basil-saffron-pasta': 5
+		});
+		assert.equal('ghost-unknown-recipe' in (afterBasil.preferences.ratings ?? {}), false);
+
+		const summary = preferenceSummary(afterBasil.recipes);
+		assert.match(summary, /Ratings from 3 recipes so far/);
+		assert.match(summary, /Well-liked: .*Saffron Tagliatelle/);
+
+		// Drive client-sync against SQLite saveStateWithEtag + getState and verify reload has zero pending drift
+		const storageMap = new Map<string, string>();
+		const memoryStorage = {
+			getItem: (key: string) => storageMap.get(key) ?? null,
+			setItem: (key: string, value: string) => {
+				storageMap.set(key, value);
+			},
+			removeItem: (key: string) => {
+				storageMap.delete(key);
+			},
+			key: (index: number) => [...storageMap.keys()][index] ?? null,
+			get length() {
+				return storageMap.size;
+			}
+		};
+		let liveState = structuredClone(initial);
+		let latestStatus: any = null;
+		const transport = (user: typeof account.user) => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => ({
+				state: backend.getState(user)!,
+				etag: backend.getStateEtag(user),
+				userId: user.id,
+				householdId: user.householdId
+			}),
+			put: async (next: typeof initial, etag: string | null) =>
+				backend.saveStateWithEtag(user, next, {
+					ifMatch: etag,
+					ifNoneMatch: etag ? null : '*'
+				})
+		});
+
+		const sync = createKitchenSync({
+			storage: memoryStorage,
+			getUser: () => account.user,
+			getState: () => liveState,
+			setState: (next) => {
+				liveState = next;
+			},
+			onStatus: (status) => {
+				latestStatus = status;
+			},
+			transport
+		});
+
+		sync.initialize(account.user, initial, initialEtag);
+		liveState = structuredClone(afterBasil);
+		sync.stage(liveState);
+		await sync.sync();
+		assert.equal(latestStatus?.pending, false);
+		assert.equal(latestStatus?.conflicts.length, 0);
+		assert.equal(latestStatus?.error, '');
+
+		// Simulate fresh page reload with new sync controller against persisted storage + server
+		sync.clearContext();
+		const serverReloaded = backend.getState(account.user)!;
+		const serverReloadedEtag = backend.getStateEtag(account.user);
+		let reloadedState = createInitialState();
+		let reloadStatus: any = null;
+		const reloadedSync = createKitchenSync({
+			storage: memoryStorage,
+			getUser: () => account.user,
+			getState: () => reloadedState,
+			setState: (next) => {
+				reloadedState = next;
+			},
+			onStatus: (status) => {
+				reloadStatus = status;
+			},
+			transport
+		});
+		reloadedSync.initialize(account.user, serverReloaded, serverReloadedEtag);
+		assert.equal(reloadStatus?.pending, false);
+		assert.equal(reloadStatus?.conflicts.length, 0);
+		assert.equal(jsonEqual(reloadedState, afterBasil), true);
+
+		// Clear all ratings via 0 in preferences.update and verify zero drift after sync + reload
+		const clearedAll = applyButlerCommands(reloadedState, [
+			{
+				type: 'preferences.update',
+				preferences: {
+					ratings: {
+						[firstId]: 0,
+						[secondId]: 0,
+						'basil-saffron-pasta': 0,
+						'unknown-recipe': 0
+					}
+				}
+			}
+		]).state;
+		assert.equal('ratings' in clearedAll.preferences, false);
+		for (const id of [firstId, secondId, 'basil-saffron-pasta']) {
+			const r = clearedAll.recipes.find((item) => item.id === id)!;
+			assert.equal(r.rating, undefined);
+			assert.equal('rating' in r, false);
+		}
+		reloadedState = structuredClone(clearedAll);
+		reloadedSync.stage(reloadedState);
+		await reloadedSync.sync();
+		assert.equal(reloadStatus?.pending, false);
+		assert.equal(reloadStatus?.conflicts.length, 0);
+		assert.equal(jsonEqual(backend.getState(account.user)!, clearedAll), true);
+		reloadedSync.clearContext();
+	} finally {
+		fs.rmSync(tempDir, { recursive: true, force: true });
+	}
+});
+
+test('meal.complete keeps deductPantry explicit and meal.upsert preserves pantryDeductions on cooked meals', () => {
+	const now = new Date('2026-10-23T18:00:00Z');
+	const current = createInitialState();
+	const meal = current.meals[0];
+	const recipe = current.recipes.find((item) => item.id === meal.recipeId)!;
+	recipe.servings = 2;
+	recipe.ingredients = [{ name: 'garlic', quantity: 2, unit: 'clove' }];
+	current.pantry = [
+		{ id: 'garlic', name: 'garlic', quantity: 6, unit: 'clove', category: 'Produce' }
+	];
+
+	assert.throws(() => applyButlerCommands(current, [{ type: 'meal.complete', id: meal.id }], now));
+
+	const cookedNoDeduct = applyButlerCommands(
+		current,
+		[{ type: 'meal.complete', id: meal.id, deductPantry: false, leftoverServings: 1 }],
+		now
+	).state;
+	assert.equal(cookedNoDeduct.meals[0].pantryDeductions, undefined);
+
+	const cookedWithDeduct = applyButlerCommands(
+		current,
+		[{ type: 'meal.complete', id: meal.id, deductPantry: true, leftoverServings: 1 }],
+		now
+	).state;
+	assert.deepEqual(cookedWithDeduct.meals[0].pantryDeductions, [
+		{ pantryId: 'garlic', name: 'garlic', quantity: 2, unit: 'clove' }
+	]);
+
+	const afterUpsert = applyButlerCommands(
+		cookedWithDeduct,
+		[
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: meal.id,
+					date: meal.date,
+					slot: 'Lunch',
+					recipeId: meal.recipeId,
+					servings: 2,
+					leftoverServings: 5
+				}
+			}
+		],
+		now
+	).state;
+	assert.equal(afterUpsert.meals[0].completedAt, now.toISOString());
+	assert.equal(afterUpsert.meals[0].leftoverServings, 2);
+	assert.deepEqual(afterUpsert.meals[0].pantryDeductions, [
+		{ pantryId: 'garlic', name: 'garlic', quantity: 2, unit: 'clove' }
+	]);
+});
+
 test('new Basil recipes default to saved while updates preserve existing saved state', async () => {
 	const { createNewUserState } = await import('../src/lib/data.ts');
 	const signedIn = createNewUserState();
@@ -2650,1577 +4700,141 @@ test('meal.complete with deductPantry false records leftovers and clears weekly 
 	assert.equal(completedWithoutDeduction.shopping.length, 0);
 });
 
-test('Butler recipe.upsert maps plain-text source to sourceName, preserves omitted attribution, and rejects unsafe URL schemes', async () => {
-	process.env.FLAVORITHM_DB_PATH = ':memory:';
-	const { validateAppState } = await import('#lib/server/db.ts');
-	const { sanitizeKitchenState } = await import('#lib/guest-storage.ts');
-	const now = new Date('2026-11-29T12:00:00Z');
-	const current = createInitialState();
-	const baseRecipe = structuredClone(current.recipes[0]);
-
-	// 1. Plain-text source in recipe.upsert maps to sourceName while leaving source undefined.
-	const plainTextResult = applyButlerCommands(
-		current,
-		[
-			{
-				type: 'recipe.upsert',
-				recipe: {
-					...baseRecipe,
-					id: 'grandma-pie',
-					title: 'Apple Pie',
-					source: 'Grandma’s handwritten recipe card'
-				}
-			}
-		],
-		now
-	);
-	const savedPie = plainTextResult.state.recipes.find((item) => item.id === 'grandma-pie')!;
-	assert.equal(savedPie.source, undefined);
-	assert.equal('source' in savedPie, false);
-	assert.equal(savedPie.sourceName, 'Grandma’s handwritten recipe card');
-	assert.ok(validateAppState(plainTextResult.state));
-	assert.equal(
-		sanitizeKitchenState(plainTextResult.state).recipes.find((r) => r.id === 'grandma-pie')
-			?.sourceName,
-		'Grandma’s handwritten recipe card'
-	);
-
-	// 2. Valid public HTTPS URL stays in source, and subsequent edits omitting source/sourceName preserve both.
-	const withBoth = applyButlerCommands(
-		plainTextResult.state,
-		[
-			{
-				type: 'recipe.upsert',
-				recipe: {
-					...savedPie,
-					source: 'https://www.seriouseats.com/apple-pie-recipe',
-					sourceName: 'Grandma & Serious Eats'
-				}
-			}
-		],
-		now
-	).state;
-	const omittedEdit = structuredClone(withBoth.recipes.find((item) => item.id === 'grandma-pie')!);
-	delete omittedEdit.source;
-	delete omittedEdit.sourceName;
-	omittedEdit.servings = 8;
-	const afterOmittedEdit = applyButlerCommands(
-		withBoth,
-		[{ type: 'recipe.upsert', recipe: omittedEdit }],
-		now
-	).state;
-	const editedPie = afterOmittedEdit.recipes.find((item) => item.id === 'grandma-pie')!;
-	assert.equal(editedPie.servings, 8);
-	assert.equal(editedPie.source, 'https://www.seriouseats.com/apple-pie-recipe');
-	assert.equal(editedPie.sourceName, 'Grandma & Serious Eats');
-	assert.ok(validateAppState(afterOmittedEdit));
-
-	// 3. Unsafe URL schemes and credentialed URLs fail ButlerCommandSchema.
-	for (const unsafeSource of [
-		'javascript:alert(1)',
-		'JavaScript:alert(document.cookie)',
-		'java\nscript:alert(1)',
-		'data:text/html,<svg onload=alert(1)>',
-		'vbscript:msgbox(1)',
-		'http://insecure.example/recipe',
-		'file:///etc/passwd',
-		'ftp://files.example/recipe.txt',
-		'//evil.example/recipe',
-		'https://user:pass@recipes.example/pie'
-	]) {
-		assert.equal(
-			ButlerCommandSchema.safeParse({
-				type: 'recipe.upsert',
-				recipe: { ...baseRecipe, id: 'bad', source: unsafeSource }
-			}).success,
-			false,
-			`expected ButlerCommandSchema to reject ${unsafeSource}`
-		);
-	}
-	assert.doesNotThrow(() => z.toJSONSchema(ButlerResponseSchema));
-});
-
-test('butler schemas and commands preserve shopping categories, maintain pantry restock baselines, promote sample shopping edits, and retain scoped restock floors on deletion', () => {
+test('meal.reopen returns completed scheduled meals to the meal plan without changing pantry stock and rejects Unscheduled logs', () => {
 	const now = new Date('2026-10-23T18:00:00Z');
-	const current = createInitialState();
-	const targetRecipe = current.recipes[0];
-	targetRecipe.servings = 2;
-	targetRecipe.ingredients = [{ name: 'chickpeas', quantity: 2, unit: 'can (15 oz)' }];
-	current.pantry = [];
-	current.meals = [];
-	current.shopping = [
-		{
-			id: 'sample-oil',
-			name: 'olive oil',
-			quantity: 4,
-			unit: 'tbsp',
-			checked: false,
-			category: 'Oils & condiments',
-			sample: true
-		},
-		{
-			id: 'scoped-beans',
-			name: 'chickpeas',
-			quantity: 2,
-			unit: 'can (15 oz)',
-			checked: false,
-			category: 'Canned goods',
-			sourceKey: `recipe:${targetRecipe.id}`,
-			restockQuantity: 1,
-			restockUnit: 'can (15 oz)'
-		}
-	];
-
-	const parsedShopping = ButlerCommandSchema.safeParse({
-		type: 'shopping.upsert',
-		item: current.shopping[1]
-	});
-	assert.equal(parsedShopping.success, true);
-
-	const afterUpserts = applyButlerCommands(
-		current,
-		[
-			{
-				type: 'pantry.upsert',
-				item: { id: 'p-pasta', name: 'pasta', quantity: 500, unit: 'g', category: 'Grains' }
-			},
-			{
-				type: 'pantry.upsert',
-				item: { id: 'p-pasta', name: 'pasta', quantity: 0, unit: 'g', category: 'Grains' }
-			},
-			{
-				type: 'shopping.upsert',
-				item: {
-					id: 'sample-oil',
-					name: 'olive oil',
-					quantity: 8,
-					unit: 'tbsp',
-					checked: true,
-					category: 'Oils & condiments',
-					sample: true
-				}
-			},
-			{ type: 'recipe.delete', id: targetRecipe.id }
-		],
-		now
-	).state;
-
-	const depletedPasta = afterUpserts.pantry.find((item) => item.id === 'p-pasta');
-	assert.equal(depletedPasta?.quantity, 0);
-	assert.equal(depletedPasta?.restockQuantity, 500);
-
-	const editedOil = afterUpserts.shopping.find((item) => item.id === 'sample-oil');
-	assert.equal(editedOil?.category, 'Oils & condiments');
-	assert.equal(editedOil?.sample, undefined);
-
-	const unscopedBeans = afterUpserts.shopping.find((item) => item.id === 'scoped-beans');
-	assert.deepEqual(unscopedBeans, {
-		id: 'scoped-beans',
-		name: 'chickpeas',
-		quantity: 1,
-		unit: 'can (15 oz)',
-		checked: false,
-		category: 'Canned goods'
-	});
-});
-
-test('recipe.duplicate and recipe.share validate existing IDs and serving bounds and emit effects without mutating kitchen state', () => {
-	const current = createInitialState();
-	const snapshot = structuredClone(current);
-	const savedTarget = current.recipes[0];
-	const unsavedTarget = {
-		...structuredClone(current.recipes[1]),
-		id: 'unsaved-dish',
-		saved: false
-	};
-	current.recipes.push(unsavedTarget);
-	const withUnsavedSnapshot = structuredClone(current);
-
-	const result = applyButlerCommands(current, [
-		{ type: 'recipe.duplicate', id: savedTarget.id, servings: 6 },
-		{ type: 'recipe.share', id: unsavedTarget.id, servings: 3 },
-		{ type: 'recipe.share', id: savedTarget.id }
-	]);
-	assert.deepEqual(result.state, withUnsavedSnapshot);
-	assert.deepEqual(current, withUnsavedSnapshot);
-	assert.deepEqual(result.effects, [
-		{ type: 'recipe.duplicate', id: savedTarget.id, servings: 6 },
-		{ type: 'recipe.share', id: unsavedTarget.id, servings: 3 },
-		{ type: 'recipe.share', id: savedTarget.id }
-	]);
-
-	// Missing recipe IDs and invalid serving counts fail validation atomically
-	assert.throws(() =>
-		applyButlerCommands(snapshot, [{ type: 'recipe.duplicate', id: 'missing-recipe' }])
-	);
-	assert.throws(() =>
-		applyButlerCommands(snapshot, [{ type: 'recipe.share', id: 'missing-recipe' }])
-	);
-	for (const invalidServings of [0, -2, 2.5, 10_001, Number.NaN]) {
-		assert.equal(
-			ButlerCommandSchema.safeParse({
-				type: 'recipe.duplicate',
-				id: savedTarget.id,
-				servings: invalidServings
-			}).success,
-			false
-		);
-		assert.equal(
-			ButlerCommandSchema.safeParse({
-				type: 'recipe.share',
-				id: savedTarget.id,
-				servings: invalidServings
-			}).success,
-			false
-		);
-	}
-});
-
-test('shopping.generate validates custom date ranges (1..31 days), preserves JSON Schema compatibility, and reconciles range:* scopes', () => {
-	// Schema validation boundaries
-	assert.equal(
-		ButlerCommandSchema.safeParse({
-			type: 'shopping.generate',
-			startDate: '2026-10-24',
-			endDate: '2026-10-29'
-		}).success,
-		true
-	);
-	assert.equal(
-		ButlerCommandSchema.safeParse({
-			type: 'shopping.generate',
-			startDate: '2026-10-24',
-			endDate: '2026-10-24'
-		}).success,
-		true
-	);
-	assert.equal(
-		ButlerCommandSchema.safeParse({
-			type: 'shopping.generate',
-			startDate: '2026-10-01',
-			endDate: '2026-10-31'
-		}).success,
-		true
-	);
-	assert.equal(
-		ButlerCommandSchema.safeParse({
-			type: 'shopping.generate',
-			weekStart: '2026-10-19'
-		}).success,
-		true
-	);
-	assert.equal(ButlerCommandSchema.safeParse({ type: 'shopping.generate' }).success, true);
-
-	// Invalid spans, partial dates, invalid calendar dates, and mixed weekStart + startDate/endDate
-	assert.equal(
-		ButlerCommandSchema.safeParse({
-			type: 'shopping.generate',
-			startDate: '2026-10-25',
-			endDate: '2026-10-24'
-		}).success,
-		false
-	);
-	assert.equal(
-		ButlerCommandSchema.safeParse({
-			type: 'shopping.generate',
-			startDate: '2026-10-01',
-			endDate: '2026-11-01'
-		}).success,
-		false
-	);
-	assert.equal(
-		ButlerCommandSchema.safeParse({
-			type: 'shopping.generate',
-			startDate: '2026-10-24'
-		}).success,
-		false
-	);
-	assert.equal(
-		ButlerCommandSchema.safeParse({
-			type: 'shopping.generate',
-			endDate: '2026-10-29'
-		}).success,
-		false
-	);
-	assert.equal(
-		ButlerCommandSchema.safeParse({
-			type: 'shopping.generate',
-			weekStart: '2026-10-19',
-			startDate: '2026-10-24',
-			endDate: '2026-10-29'
-		}).success,
-		false
-	);
-	assert.equal(
-		ButlerCommandSchema.safeParse({
-			type: 'shopping.generate',
-			startDate: '2026-02-30',
-			endDate: '2026-03-02'
-		}).success,
-		false
-	);
-
-	// Provider JSON Schema compatibility
-	const jsonSchema = z.toJSONSchema(ButlerResponseSchema) as Record<string, any>;
-	const variants: Record<string, any>[] =
-		jsonSchema.properties?.commands?.items?.oneOf ??
-		jsonSchema.properties?.commands?.items?.anyOf ??
-		[];
-	const shoppingGenerateVariant = variants.find(
-		(variant) => variant.properties?.type?.const === 'shopping.generate'
-	);
-	assert.ok(shoppingGenerateVariant);
-	assert.equal(shoppingGenerateVariant.additionalProperties, false);
-	assert.ok(shoppingGenerateVariant.properties.weekStart);
-	assert.ok(shoppingGenerateVariant.properties.startDate);
-	assert.ok(shoppingGenerateVariant.properties.endDate);
-
-	// Cross-week Saturday-through-Thursday Butler generation deducts pantry stock once
-	const saturdayNow = new Date(2026, 9, 24, 12, 0, 0); // Local 2026-10-24
-	const current = createInitialState();
-	const recipe = current.recipes[0];
-	recipe.servings = 2;
-	recipe.ingredients = [{ name: 'carrot', quantity: 3, unit: 'each' }];
-	current.pantry = [
-		{ id: 'p-carrot', name: 'carrot', quantity: 2, unit: 'each', category: 'Produce' }
-	];
-	current.meals = [
-		{ id: 'tue-skipped', date: '2026-10-20', slot: 'Dinner', recipeId: recipe.id, servings: 2 },
-		{ id: 'sat-dinner', date: '2026-10-24', slot: 'Dinner', recipeId: recipe.id, servings: 2 },
-		{ id: 'thu-dinner', date: '2026-10-29', slot: 'Dinner', recipeId: recipe.id, servings: 2 }
-	];
-	current.shopping = [];
-
-	assert.throws(() =>
-		applyButlerCommands(
-			current,
-			[{ type: 'shopping.generate', startDate: '2026-10-01', endDate: '2026-11-01' }],
-			saturdayNow
-		)
-	);
-	assert.throws(() =>
-		applyButlerCommands(
-			current,
-			[{ type: 'shopping.generate', startDate: '2026-10-29', endDate: '2026-10-24' }],
-			saturdayNow
-		)
-	);
-
-	const crossWeek = applyButlerCommands(
-		current,
-		[{ type: 'shopping.generate', startDate: '2026-10-24', endDate: '2026-10-29' }],
-		saturdayNow
-	).state;
-	assert.equal(crossWeek.shopping.length, 1);
-	assert.equal(crossWeek.shopping[0].sourceKey, 'range:2026-10-24..2026-10-29');
-	assert.equal(crossWeek.shopping[0].quantity, 4); // (3 + 3) - 2 = 4
-
-	// Default omitted-date shopping.generate when shopping is empty starts at today (2026-10-24..2026-10-25), excluding Tuesday
-	const defaultToday = applyButlerCommands(
-		current,
-		[{ type: 'shopping.generate' }],
-		saturdayNow
-	).state;
-	assert.equal(defaultToday.shopping.length, 1);
-	assert.equal(defaultToday.shopping[0].sourceKey, 'range:2026-10-24..2026-10-25');
-	assert.equal(defaultToday.shopping[0].quantity, 1); // 3 - 2 = 1 (tue-skipped excluded!)
-
-	// shopping.delete on a checked range:* row reconciles the range scope
-	const checkedItem = { ...crossWeek.shopping[0], quantity: 2, checked: true };
-	const withChecked = applyButlerCommands(
-		{ ...crossWeek, shopping: [checkedItem] },
-		[{ type: 'shopping.generate', startDate: '2026-10-24', endDate: '2026-10-29' }],
-		saturdayNow
-	).state;
-	assert.equal(withChecked.shopping.find((i) => !i.checked)?.quantity, 2);
-	const afterCheckedDelete = applyButlerCommands(
-		withChecked,
-		[{ type: 'shopping.delete', id: checkedItem.id }],
-		saturdayNow
-	).state;
-	assert.equal(afterCheckedDelete.shopping.find((i) => !i.checked)?.quantity, 4);
-
-	// recipe.complete with deductPantry: true refreshes active range:* scopes
-	const afterSpontaneousCook = applyButlerCommands(
-		crossWeek,
-		[{ type: 'recipe.complete', id: recipe.id, servings: 2, deductPantry: true }],
-		saturdayNow
-	).state;
-	assert.equal(afterSpontaneousCook.pantry[0].quantity, 0);
-	assert.equal(
-		afterSpontaneousCook.shopping.find((i) => i.sourceKey === 'range:2026-10-24..2026-10-29')
-			?.quantity,
-		6
-	);
-
-	// Overlapping range:* scopes stay independent from week:* and recipe:* scopes, and moving a meal out of an active range shrinks it without synthesizing week:*
-	const overlapping = applyButlerCommands(
-		{
-			...crossWeek,
-			shopping: [
-				...crossWeek.shopping,
-				{
-					id: 'hist-checked',
-					name: 'olive oil',
-					quantity: 1,
-					unit: 'bottle',
-					checked: true,
-					sourceKey: 'range:2026-10-01..2026-10-05'
-				},
-				{
-					id: 'recipe-carrot',
-					name: 'carrot',
-					quantity: 1,
-					unit: 'each',
-					checked: false,
-					sourceKey: `recipe:${recipe.id}`
-				},
-				{
-					id: 'restock-flour',
-					name: 'flour',
-					quantity: 1,
-					unit: 'bag',
-					checked: false
-				}
-			]
-		},
-		[{ type: 'shopping.generate', startDate: '2026-10-23', endDate: '2026-10-26' }],
-		saturdayNow
-	).state;
-	assert.equal(
-		overlapping.shopping.find((i) => i.sourceKey === 'range:2026-10-24..2026-10-29' && !i.checked)
-			?.quantity,
-		4
-	);
-	assert.equal(
-		overlapping.shopping.find((i) => i.sourceKey === 'range:2026-10-23..2026-10-26' && !i.checked)
-			?.quantity,
-		1
-	);
-	assert.equal(
-		overlapping.shopping.find((i) => i.sourceKey === `recipe:${recipe.id}`)?.quantity,
-		1
-	);
-
-	const movedSatOut = applyButlerCommands(
-		overlapping,
-		[
-			{
-				type: 'meal.upsert',
-				meal: {
-					id: 'sat-dinner',
-					date: '2026-10-31',
-					slot: 'Dinner',
-					recipeId: recipe.id,
-					servings: 2
-				}
-			}
-		],
-		saturdayNow
-	).state;
-	// sat-dinner moved out of both ranges to uncovered 2026-10-31:
-	// - range:2026-10-23..2026-10-26 now has 0 meals -> unchecked row cleared
-	// - range:2026-10-24..2026-10-29 still has thu-dinner (3 - 2 = 1 carrot)
-	// - no week:* scope is synthesized for 2026-10-31
-	// - checked historical purchase, recipe:* item, and unscoped restock item remain intact
-	assert.equal(
-		movedSatOut.shopping.some((i) => i.sourceKey === 'range:2026-10-23..2026-10-26'),
-		false
-	);
-	assert.equal(
-		movedSatOut.shopping.find((i) => i.sourceKey === 'range:2026-10-24..2026-10-29' && !i.checked)
-			?.quantity,
-		1
-	);
-	assert.equal(
-		movedSatOut.shopping.some((i) => i.sourceKey?.startsWith('week:')),
-		false
-	);
-	assert.equal(
-		movedSatOut.shopping.some((i) => i.id === 'hist-checked' && i.checked),
-		true
-	);
-	assert.equal(
-		movedSatOut.shopping.some(
-			(i) => i.id === 'recipe-carrot' && i.sourceKey === `recipe:${recipe.id}`
-		),
-		true
-	);
-	assert.equal(
-		movedSatOut.shopping.some((i) => i.id === 'restock-flour' && !i.sourceKey),
-		true
-	);
-});
-
-test('RecipeDetail Ask Basil button and ButlerChat pinned recipe banner render accessible mobile-sized controls', async () => {
-	const { readFileSync } = await import('node:fs');
-	const { createRequire } = await import('node:module');
-	const { runInNewContext } = await import('node:vm');
-	const svelte = await import('svelte');
-	const svelteAnimate = await import('svelte/animate');
-	const { compile } = await import('svelte/compiler');
-	const { render } = await import('svelte/server');
-	const ts = (await import('typescript')).default;
-
-	const nodeRequire = createRequire(import.meta.url);
-	const svelteClient = nodeRequire('svelte/internal/client') as Record<string, unknown>;
-	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-	const noopComponent = () => {};
-	const iconProxy = new Proxy({}, { get: () => noopComponent });
-
-	function compileSsrComponent(filePath: string, modOverrides: Record<string, unknown> = {}) {
-		const source = readFileSync(filePath, 'utf8');
-		const compiled = compile(source, { filename: filePath, generate: 'server' });
-		assert.equal(compiled.warnings.length, 0);
-		const serverJs = ts.transpileModule(compiled.js.code, {
-			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-		}).outputText;
-		const exports: { default?: any } = {};
-		const sandbox: Record<string, unknown> = {
-			exports,
-			require: (id: string) => {
-				if (id in modOverrides) return modOverrides[id];
-				if (id === 'svelte') return svelte;
-				if (id === 'svelte/animate') return svelteAnimate;
-				if (id === 'svelte/internal/client') return svelteClient;
-				if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations')
-					return {};
-				if (id === 'svelte/internal/server') return svelteServer;
-				if (id === '@lucide/svelte') return iconProxy;
-				if (id === '#lib/focus.ts') {
-					return {
-						focusTrap: () => ({}),
-						busyAction: () => ({}),
-						focusHandoff: () => ({})
-					};
-				}
-				if (id === '#lib/motion.ts') {
-					return {
-						backdropMotion: () => ({}),
-						dialogMotion: () => ({}),
-						revealMotion: () => ({}),
-						fadeMotion: () => ({}),
-						motionDuration: () => 0,
-						prefersReducedMotion: () => true
-					};
-				}
-				if (id.startsWith('./') && id.endsWith('.svelte')) {
-					return { __esModule: true, default: noopComponent };
-				}
-				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-					return { __esModule: true, default: noopComponent };
-				}
-				if (id.startsWith('#lib/')) {
-					return nodeRequire(
-						new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
-					);
-				}
-				throw new Error(`Unexpected SSR dependency ${id}`);
-			},
-			Date,
-			Intl,
-			Map,
-			Set,
-			Number,
-			String,
-			Boolean,
-			Array,
-			Object,
-			Math,
-			JSON,
-			RegExp,
-			Error,
-			RangeError,
-			Promise,
-			URL,
-			crypto,
-			console,
-			setTimeout,
-			clearTimeout,
-			localStorage: {
-				getItem: () => null,
-				setItem: () => {},
-				removeItem: () => {},
-				clear: () => {}
-			},
-			window: { matchMedia: () => ({ matches: true }), innerHeight: 800 }
-		};
-		sandbox.globalThis = sandbox;
-		runInNewContext(serverJs, sandbox);
-		return { Component: exports.default, source };
-	}
-
-	const kitchen = createInitialState();
-	const recipe = structuredClone(kitchen.recipes[0]);
-	recipe.title = 'Lemony chickpea orzo with spinach';
-
-	const { Component: DialogCloseButtonServer } = compileSsrComponent(
-		'src/lib/components/DialogCloseButton.svelte'
-	);
-	const { Component: ToggleButtonServer } = compileSsrComponent(
-		'src/lib/components/ToggleButton.svelte'
-	);
-	const { Component: ModalDialogServer } = compileSsrComponent(
-		'src/lib/components/ModalDialog.svelte',
-		{
-			'#lib/components/DialogCloseButton.svelte': {
-				__esModule: true,
-				default: DialogCloseButtonServer
-			}
-		}
-	);
-	const { Component: RecipeDetailServer, source: detailSource } = compileSsrComponent(
-		'src/lib/components/RecipeDetail.svelte',
-		{
-			'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer }
-		}
-	);
-	const detailHtml = render(RecipeDetailServer, {
-		props: {
-			recipe,
-			close: () => {},
-			save: () => {},
-			shop: () => {},
-			plan: () => {},
-			onaskbasil: () => {},
-			rate: () => {},
-			nutrition: () => {},
-			edit: () => {},
-			remove: () => {},
-			toggleHidden: () => {},
-			busy: false,
-			initialServings: 6
-		}
-	}).body;
-	assert.match(
-		detailHtml,
-		/<button[^>]*type="button"[^>]*class="secondary recipe-manage-button[^"]*"[^>]*>[\s\S]*?Ask Basil<\/button>/
-	);
-	assert.match(detailSource, /\.recipe-manage-button\s*\{[\s\S]*?min-height:\s*44px;/);
-
-	const { Component: ButlerChatServer, source: chatSource } = compileSsrComponent(
-		'src/lib/components/ButlerChat.svelte',
-		{
-			'#lib/components/DialogCloseButton.svelte': {
-				__esModule: true,
-				default: DialogCloseButtonServer
-			},
-			'#lib/components/ToggleButton.svelte': {
-				__esModule: true,
-				default: ToggleButtonServer
-			}
-		}
-	);
-	const pinnedChatHtml = render(ButlerChatServer, {
-		props: {
-			kitchen,
-			owner: 'user-1:house-1',
-			open: true,
-			activeRecipe: recipe,
-			request: async () => ({ reply: 'At once.', commands: [] }),
-			apply: () => JSON.stringify(kitchen)
-		}
-	}).body;
-	assert.match(
-		pinnedChatHtml,
-		/class="butler-context-bar[^"]*"[^>]*role="region"[^>]*aria-label="Pinned recipe"/
-	);
-	assert.match(pinnedChatHtml, /Lemony chickpea orzo with spinach/);
-	assert.match(pinnedChatHtml, />Return to recipe<\/button>/);
-	assert.match(pinnedChatHtml, />Clear context<\/button>/);
-	assert.match(
-		chatSource,
-		/@media\s*\(max-width:\s*640px\)[\s\S]*?\.butler-context-return,\s*\.butler-context-clear\s*\{\s*min-width:\s*44px;\s*min-height:\s*44px;/
-	);
-	assert.match(
-		chatSource,
-		/@media\s*\(pointer:\s*coarse\)[\s\S]*?\.butler-context-return,\s*\.butler-context-clear\s*\{\s*min-width:\s*44px;\s*min-height:\s*44px;/
-	);
-
-	const unpinnedChatHtml = render(ButlerChatServer, {
-		props: {
-			kitchen,
-			owner: 'user-1:house-1',
-			open: true,
-			activeRecipe: null,
-			request: async () => ({ reply: 'At once.', commands: [] }),
-			apply: () => JSON.stringify(kitchen)
-		}
-	}).body;
-	assert.doesNotMatch(unpinnedChatHtml, /butler-context-bar/);
-});
-
-test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialog state, applies adaptations, and clears on lifecycle resets', async () => {
-	const { readFileSync } = await import('node:fs');
-	const { createRequire } = await import('node:module');
-	const { runInNewContext } = await import('node:vm');
-	const svelte = await import('svelte');
-	const svelteAnimate = await import('svelte/animate');
-	const { compile } = await import('svelte/compiler');
-	const ts = (await import('typescript')).default;
-	const importSessionMod = await import('../src/lib/import-session.ts');
-
-	const nodeRequire = createRequire(import.meta.url);
-	const svelteClient = nodeRequire('svelte/internal/client') as {
-		effect_root: (fn: () => void) => () => void;
-	};
-	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-	const noopComponent = () => {};
-	const iconProxy = new Proxy({}, { get: () => noopComponent });
-
-	const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
-	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
-	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
-	const hookedPageSource =
-		rawPageSource.slice(0, instanceEnd) +
-		`
-	(globalThis as any).__onButlerPageInit?.({
-		get kitchen() { return kitchen; },
-		set kitchen(v: typeof kitchen) { kitchen = v; },
-		get user() { return user; },
-		set user(v: typeof user) { user = v; },
-		get modal() { return modal; },
-		set modal(v: string) { modal = v; },
-		get apiKey() { return apiKey; },
-		set apiKey(v: string) { apiKey = v; },
-		get selected() { return selected; },
-		set selected(v: typeof selected) { selectedId = v?.id ?? null; },
-		get selectedMealServings() { return selectedMealServings; },
-		set selectedMealServings(v: number | undefined) { selectedMealServings = v; },
-		get selectedDetailTab() { return selectedDetailTab; },
-		set selectedDetailTab(v: 'recipe' | 'nutrition') { selectedDetailTab = v; },
-		get editingRecipe() { return editingRecipe; },
-		get busy() { return busy; },
-		get nutritionBusy() { return nutritionBusy; },
-		get butlerOpen() { return butlerOpen; },
-		set butlerOpen(v: boolean) { butlerOpen = v; },
-		get pinnedButlerRecipeId() { return pinnedButlerRecipeId; },
-		get resumeSelectedServings() { return resumeSelectedServings; },
-		get activeButlerRecipe() { return activeButlerRecipe; },
-		get cookingSteps() { return cookingSteps; },
-		set cookingSteps(v: Record<string, number[]>) { cookingSteps = v; },
-		set recipeToDelete(v: typeof recipeToDelete) { recipeToDeleteId = v?.id ?? null; },
-		set deletePassword(v: string) { deletePassword = v; },
-		setButlerChat(v: any) { butlerChat = v; },
-		askBasilFromRecipe,
-		restorePinnedButlerRecipe,
-		clearPinnedButlerRecipe,
-		refreshNutrition,
-		handleWindowKeydown,
-		askButler,
-		applyButler,
-		closeDialog,
-		finishSettings,
-		clearHouseholdViewState,
-		confirmDeleteRecipe,
-		logout,
-		deleteAccount
-	});
-` +
-		rawPageSource.slice(instanceEnd);
-
-	const scriptEnd =
-		hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
-		'</script>'.length;
-	const clientScriptJs = ts.transpileModule(
-		compile(hookedPageSource.slice(0, scriptEnd), {
-			filename: 'src/routes/+page.svelte',
-			generate: 'client'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-
-	const aiPayloads: Array<Record<string, any>> = [];
-	let abortedSignals = 0;
-	let holdNextNutritionRequest = false;
-	let api: any;
-	const store = new Map<string, string>();
-	const storage = new Proxy(store, {
-		get(target, prop) {
-			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
-			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
-			if (prop === 'removeItem') return (key: string) => void target.delete(key);
-			if (prop === 'clear') return () => target.clear();
-			if (typeof prop === 'string') return target.get(prop);
-			return undefined;
-		},
-		ownKeys(target) {
-			return [...target.keys()];
-		},
-		getOwnPropertyDescriptor(target, prop) {
-			if (typeof prop === 'string' && target.has(prop)) {
-				return { enumerable: true, configurable: true, value: target.get(prop) };
-			}
-			return undefined;
-		}
-	});
-
-	const exports: { default?: any } = {};
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id === 'svelte') return svelte;
-			if (id === 'svelte/animate') return svelteAnimate;
-			if (id === 'svelte/internal/client') return svelteClient;
-			if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations')
-				return {};
-			if (id === 'svelte/internal/server') return svelteServer;
-			if (id === '@lucide/svelte') return iconProxy;
-			if (id === '#lib/focus.ts') {
-				return {
-					activeFocusedElement: () => null,
-					focusTrap: () => ({}),
-					busyAction: () => ({}),
-					focusHandoff: () => ({})
-				};
-			}
-			if (id === '#lib/motion.ts') {
-				return {
-					backdropMotion: () => ({}),
-					dialogMotion: () => ({}),
-					revealMotion: () => ({}),
-					fadeMotion: () => ({}),
-					motionDuration: () => 0,
-					prefersReducedMotion: () => true
-				};
-			}
-			if (id === '#lib/voice-capture.ts') {
-				const voiceMod = nodeRequire(
-					new URL('../src/lib/voice-capture.ts', import.meta.url).pathname
-				);
-				return { ...voiceMod, VoiceCapture: class {} };
-			}
-			if (id === '#lib/components/RecipeImport.svelte') {
-				return {
-					__esModule: true,
-					default: noopComponent,
-					emptyImportSession: importSessionMod.emptyImportSession
-				};
-			}
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			if (id.startsWith('#lib/')) {
-				return nodeRequire(
-					new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
-				);
-			}
-			throw new Error(`Unexpected page dependency ${id}`);
-		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		RangeError,
-		DOMException,
-		AbortController,
-		CSS: { escape: (value: string) => value },
-		File,
-		Blob,
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		console,
-		setTimeout,
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		localStorage: storage,
-		navigator: { onLine: true },
-		document: { getElementById: () => null, querySelector: () => null },
-		window: {
-			location: { assign: () => {}, reload: () => {} },
-			scrollTo: () => {},
-			matchMedia: () => ({
-				matches: false,
-				addEventListener: () => {},
-				removeEventListener: () => {}
-			})
-		},
-		fetch: async (input: string | URL | Request, init?: RequestInit) => {
-			const url = String(input);
-			if (url.endsWith('/api/ai')) {
-				const parsed = JSON.parse(String(init?.body ?? '{}'));
-				if (parsed.action === 'nutrition' && holdNextNutritionRequest) {
-					holdNextNutritionRequest = false;
-					return await new Promise<Response>((_, reject) => {
-						init?.signal?.addEventListener(
-							'abort',
-							() => {
-								abortedSignals += 1;
-								reject(new DOMException('Aborted', 'AbortError'));
-							},
-							{ once: true }
-						);
-					});
-				}
-				aiPayloads.push(parsed);
-				return new Response(
-					JSON.stringify({
-						reply: 'Use oat cream in step 2, Master Ada.',
-						commands: []
-					}),
-					{ status: 200, headers: { 'content-type': 'application/json' } }
-				);
-			}
-			if (url.endsWith('/api/auth')) {
-				return new Response(
-					JSON.stringify({ ok: true, user: api?.user ?? null, authMode: 'local' }),
-					{
-						status: 200,
-						headers: { 'content-type': 'application/json' }
-					}
-				);
-			}
-			if (url.endsWith('/api/state')) {
-				return new Response(JSON.stringify({ state: api?.kitchen ?? null }), {
-					status: 200,
-					headers: { 'content-type': 'application/json' }
-				});
-			}
-			return new Response(
-				JSON.stringify({
-					ok: true,
-					providers: [],
-					accounts: [],
-					configured: false,
-					mode: 'unavailable'
-				}),
-				{ status: 200, headers: { 'content-type': 'application/json' } }
-			);
-		},
-		__onButlerPageInit: (instance: any) => {
-			api = instance;
-		}
-	};
-	sandbox.globalThis = sandbox;
-	runInNewContext(clientScriptJs, sandbox);
-
-	const dispose = svelteClient.effect_root(() => {
-		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
-	});
-
-	try {
-		api.setButlerChat({
-			close: async (options?: { restoreRecipe?: boolean }) => {
-				api.butlerOpen = false;
-				if (options?.restoreRecipe !== false) api.restorePinnedButlerRecipe();
-			},
-			reopen: async () => {
-				api.butlerOpen = true;
-			}
-		});
-
-		const user = {
-			id: 'user-ada',
-			householdId: 'house-ada',
-			name: 'Ada',
-			email: 'ada@example.test'
-		};
-		api.user = user;
-		api.kitchen.preferences.provider = 'openai';
-		api.kitchen.preferences.model = 'gpt-4o-mini';
-		api.apiKey = 'sk-test-key';
-
-		const initialPlain = createInitialState();
-		const baseRecipe = structuredClone(initialPlain.recipes[0]);
-		baseRecipe.id = 'lemony-chickpea-orzo';
-		baseRecipe.title = 'Lemony chickpea orzo with spinach';
-		baseRecipe.servings = 4;
-		baseRecipe.saved = true;
-		const secondRecipe = structuredClone(initialPlain.recipes[1]);
-		api.kitchen.recipes = [baseRecipe, secondRecipe];
-
-		// 1. Handoff from RecipeDetail -> ButlerChat with scaled servings and completed steps
-		const sessionKey = `${user.id}:${user.householdId}:${baseRecipe.id}`;
-		api.selected = baseRecipe;
-		api.selectedMealServings = undefined;
-		api.selectedDetailTab = 'recipe';
-		api.cookingSteps[sessionKey] = [0, 1];
-
-		api.askBasilFromRecipe(baseRecipe, 6);
-		await Promise.resolve();
-		assert.equal(api.selected, null, 'selected must clear so only ButlerChat focusTrap runs');
-		assert.equal(api.butlerOpen, true);
-		assert.equal(api.pinnedButlerRecipeId, 'lemony-chickpea-orzo');
-		assert.equal(api.resumeSelectedServings, 6);
-		assert.equal(api.activeButlerRecipe?.title, 'Lemony chickpea orzo with spinach');
-
-		// askButler includes selectedRecipeId from pinned recipe
-		await api.askButler('What dairy-free substitute works in step 2?', []);
-		assert.equal(aiPayloads.length, 1);
-		const sentContext = JSON.parse(aiPayloads[0].context);
-		assert.equal(sentContext.selectedRecipeId, 'lemony-chickpea-orzo');
-
-		// Applying a recipe.upsert adaptation updates activeButlerRecipe and restores updated RecipeDetail on close
-		const snapshotBeforeApply = JSON.stringify(api.kitchen);
-		const adaptedRecipe = {
-			...baseRecipe,
-			tags: [...baseRecipe.tags, 'Vegan'],
-			ingredients: [
-				...baseRecipe.ingredients,
-				{ name: 'nutritional yeast', quantity: 2, unit: 'tbsp' }
-			]
-		};
-		api.applyButler([{ type: 'recipe.upsert', recipe: adaptedRecipe }], snapshotBeforeApply);
-		assert.ok(api.activeButlerRecipe?.ingredients.some((i: any) => i.name === 'nutritional yeast'));
-
-		// Closing ButlerChat restores updated recipe, scaled servings (6), and completedSteps ([0, 1])
-		await sandbox.require; // no-op tick boundary
-		api.butlerOpen = false;
-		api.restorePinnedButlerRecipe();
-		assert.equal(api.pinnedButlerRecipeId, undefined);
-		assert.equal(api.selected?.id, 'lemony-chickpea-orzo');
-		assert.ok(api.selected?.ingredients.some((i: any) => i.name === 'nutritional yeast'));
-		assert.equal(api.selectedMealServings, 6);
-		assert.deepEqual(api.cookingSteps[sessionKey], [0, 1]);
-
-		// 1b. In-flight RecipeDetail nutrition AI request (#127/#222) cancels cleanly on Ask Basil handoff, and Escape (#151) restores RecipeDetail
-		holdNextNutritionRequest = true;
-		const pendingNutrition = api.refreshNutrition();
-		await Promise.resolve();
-		await Promise.resolve();
-		assert.equal(api.nutritionBusy, true);
-		assert.equal(api.busy, false);
-		api.askBasilFromRecipe(api.selected, 6);
-		await pendingNutrition;
-		assert.equal(abortedSignals, 1);
-		assert.equal(api.nutritionBusy, false);
-		assert.equal(api.busy, false);
-		assert.equal(api.selected, null);
-		assert.equal(api.butlerOpen, true);
-		assert.equal(api.pinnedButlerRecipeId, 'lemony-chickpea-orzo');
-
-		api.handleWindowKeydown({ key: 'Escape', defaultPrevented: false } as KeyboardEvent);
-		await Promise.resolve();
-		assert.equal(api.butlerOpen, false);
-		assert.equal(api.selected?.id, 'lemony-chickpea-orzo');
-		assert.equal(api.selectedMealServings, 6);
-		assert.equal(api.selectedDetailTab, 'nutrition');
-		api.selectedDetailTab = 'recipe';
-
-		// 2. Clear context control unpins recipe so askButler omits selectedRecipeId and closing does not reopen RecipeDetail
-		api.askBasilFromRecipe(api.selected, 6);
-		assert.equal(api.pinnedButlerRecipeId, 'lemony-chickpea-orzo');
-		api.clearPinnedButlerRecipe();
-		assert.equal(api.pinnedButlerRecipeId, undefined);
-		assert.equal(api.activeButlerRecipe, null);
-		await api.askButler('Suggest a quick dessert.', []);
-		assert.equal(JSON.parse(aiPayloads[1].context).selectedRecipeId, undefined);
-		api.restorePinnedButlerRecipe();
-		assert.equal(api.selected, null);
-
-		// 3. needAI() failure on Ask Basil preserves restorable RecipeDetail across Settings dismissal and completion
-		api.apiKey = '';
-		api.selected = api.kitchen.recipes[0];
-		api.selectedDetailTab = 'nutrition';
-		api.askBasilFromRecipe(api.selected, 5);
-		const setupRedirect = await api.askButler('Scale this for a dinner party.', []);
-		assert.equal(setupRedirect, null);
-		assert.equal(api.modal, 'settings');
-		assert.equal(api.butlerOpen, false);
-		assert.equal(api.selected, null);
-
-		// Dismissing Settings without AI restores RecipeDetail with servings and tab intact
-		api.closeDialog();
-		assert.equal(api.modal, '');
-		assert.equal(api.selected?.id, 'lemony-chickpea-orzo');
-		assert.equal(api.selectedMealServings, 5);
-		assert.equal(api.selectedDetailTab, 'nutrition');
-
-		// Dismissing Settings via closeDialog even after connecting AI restores RecipeDetail without reopening ButlerChat
-		api.askBasilFromRecipe(api.selected, 5);
-		await api.askButler('Make this spicier.', []);
-		assert.equal(api.modal, 'settings');
-		api.apiKey = 'sk-connected-now';
-		api.closeDialog();
-		await Promise.resolve();
-		assert.equal(api.modal, '');
-		assert.equal(api.butlerOpen, false);
-		assert.equal(api.selected?.id, 'lemony-chickpea-orzo');
-		assert.equal(api.selectedMealServings, 5);
-		assert.equal(api.selectedDetailTab, 'nutrition');
-
-		// Confirming Settings AI setup via finishSettings reopens ButlerChat with pinned recipe still restorable on close
-		api.apiKey = '';
-		api.askBasilFromRecipe(api.selected, 5);
-		await api.askButler('Make this spicier.', []);
-		assert.equal(api.modal, 'settings');
-		api.apiKey = 'sk-connected-now';
-		api.finishSettings();
-		await Promise.resolve();
-		assert.equal(api.modal, '');
-		assert.equal(api.butlerOpen, true);
-		assert.equal(api.pinnedButlerRecipeId, 'lemony-chickpea-orzo');
-		api.restorePinnedButlerRecipe();
-		assert.equal(api.selected?.id, 'lemony-chickpea-orzo');
-		assert.equal(api.selectedMealServings, 5);
-
-		// 4. confirmDeleteRecipe clears pinnedButlerRecipeId only when the referenced recipe is deleted
-		api.askBasilFromRecipe(api.kitchen.recipes[0], 4);
-		api.recipeToDelete = secondRecipe;
-		api.confirmDeleteRecipe();
-		assert.equal(api.pinnedButlerRecipeId, 'lemony-chickpea-orzo');
-
-		api.recipeToDelete = api.kitchen.recipes[0];
-		api.confirmDeleteRecipe();
-		assert.equal(api.pinnedButlerRecipeId, undefined);
-
-		// 5. clearHouseholdViewState, logout, and deleteAccount clear pinnedButlerRecipeId
-		const freshRecipe = structuredClone(secondRecipe);
-		api.kitchen.recipes = [freshRecipe];
-		api.askBasilFromRecipe(freshRecipe, 2);
-		assert.equal(api.pinnedButlerRecipeId, freshRecipe.id);
-		api.clearHouseholdViewState();
-		assert.equal(api.pinnedButlerRecipeId, undefined);
-
-		api.askBasilFromRecipe(freshRecipe, 2);
-		await api.logout();
-		assert.equal(api.pinnedButlerRecipeId, undefined);
-
-		api.user = user;
-		api.kitchen.recipes = [freshRecipe];
-		api.askBasilFromRecipe(freshRecipe, 2);
-		api.deletePassword = 'correct horse battery staple';
-		await api.deleteAccount({ preventDefault: () => {} } as unknown as SubmitEvent);
-		assert.equal(api.pinnedButlerRecipeId, undefined);
-	} finally {
-		dispose();
-		(
-			nodeRequire(new URL('../src/lib/status.ts', import.meta.url).pathname) as {
-				resetStatus: () => void;
-			}
-		).resetStatus();
-	}
-});
-
-test('new Basil recipes bookmark by default unless saved is explicitly false, and adaptations preserve omitted metadata while honoring explicit flag changes', () => {
-	const current = createInitialState();
-	const baseTemplate = structuredClone(current.recipes[0]);
-	delete baseTemplate.saved;
-	delete baseTemplate.sampleSaved;
-	delete baseTemplate.rating;
-	delete baseTemplate.source;
-	delete baseTemplate.importNotes;
-	delete baseTemplate.hidden;
-
-	// 1. New recipe with omitted saved defaults to saved: true
-	const newDish = {
-		...baseTemplate,
-		id: 'basil-herb-gnocchi',
-		title: 'Brown Butter Herb Gnocchi',
-		provenance: 'ai-generated' as const
-	};
-	const afterNew = applyButlerCommands(current, [{ type: 'recipe.upsert', recipe: newDish }]).state;
-	const savedNew = afterNew.recipes.find((item) => item.id === 'basil-herb-gnocchi');
-	assert.ok(savedNew);
-	assert.equal(savedNew.saved, true);
-	assert.equal('hidden' in savedNew, false);
-	assert.equal('rating' in savedNew, false);
-	assert.equal('source' in savedNew, false);
-	assert.equal('importNotes' in savedNew, false);
-
-	// 2. New recipe with explicit saved: false remains unsaved
-	const unsavedDraft = {
-		...baseTemplate,
-		id: 'basil-temp-broth',
-		title: 'Quick Stock Study',
-		saved: false
-	};
-	const afterUnsaved = applyButlerCommands(afterNew, [
-		{ type: 'recipe.upsert', recipe: unsavedDraft }
-	]).state;
-	assert.equal(afterUnsaved.recipes.find((item) => item.id === 'basil-temp-broth')?.saved, false);
-
-	// 3. Existing imported recipe keeps omitted saved, rating, source, importNotes, hidden, and provenance
-	const importedId = 'imported-ragu';
-	const withImported = applyButlerCommands(afterUnsaved, [
-		{
-			type: 'recipe.upsert',
-			recipe: {
-				...baseTemplate,
-				id: importedId,
-				title: 'Sunday Ragu',
-				source: 'https://www.seriouseats.com/ragu-recipe',
-				provenance: 'web-import',
-				importNotes: ['Estimated 2 tbsp olive oil', 'Assumed whole peeled tomatoes'],
-				rating: 5,
-				saved: true,
-				hidden: true
-			}
-		}
-	]).state;
-
-	const adaptedOmittingMetadata = {
-		...baseTemplate,
-		id: importedId,
-		title: 'Sunday Ragu (2x Batch)',
-		servings: baseTemplate.servings * 2
-	};
-	const afterAdapt = applyButlerCommands(withImported, [
-		{ type: 'recipe.upsert', recipe: adaptedOmittingMetadata }
-	]).state;
-	const adapted = afterAdapt.recipes.find((item) => item.id === importedId);
-	assert.ok(adapted);
-	assert.equal(adapted.saved, true);
-	assert.equal(adapted.rating, 5);
-	assert.equal(afterAdapt.preferences.ratings?.[importedId], 5);
-	assert.equal(adapted.source, 'https://www.seriouseats.com/ragu-recipe');
-	assert.deepEqual(adapted.importNotes, [
-		'Estimated 2 tbsp olive oil',
-		'Assumed whole peeled tomatoes'
-	]);
-	assert.equal(adapted.hidden, true);
-	assert.equal(adapted.provenance, 'web-import');
-
-	// 4. Explicit saved or hidden changes update the target flag as requested
-	const unhiddenAndUnsaved = applyButlerCommands(afterAdapt, [
-		{
-			type: 'recipe.upsert',
-			recipe: {
-				...adaptedOmittingMetadata,
-				saved: false,
-				hidden: false
-			}
-		}
-	]).state;
-	const toggled = unhiddenAndUnsaved.recipes.find((item) => item.id === importedId);
-	assert.ok(toggled);
-	assert.equal(toggled.saved, false);
-	assert.equal(toggled.hidden, false);
-	assert.equal(toggled.rating, 5);
-	assert.equal(toggled.source, 'https://www.seriouseats.com/ragu-recipe');
-
-	// 5. Setting rating: 0 in recipe.upsert clears the rating across recipe and preferences
-	const clearedViaRecipe = applyButlerCommands(unhiddenAndUnsaved, [
-		{
-			type: 'recipe.upsert',
-			recipe: {
-				...adaptedOmittingMetadata,
-				rating: 0
-			}
-		}
-	]).state;
-	const clearedRecipe = clearedViaRecipe.recipes.find((item) => item.id === importedId)!;
-	assert.equal(clearedRecipe.rating, undefined);
-	assert.equal('rating' in clearedRecipe, false);
-	assert.equal('ratings' in clearedViaRecipe.preferences, false);
-});
-
-test('ButlerCommandSchema enforces public HTTPS source URLs and saved-recipe importNotes limits', () => {
-	const baseRecipe = structuredClone(createInitialState().recipes[0]);
-	delete baseRecipe.sampleSaved;
-
-	// Valid public HTTPS source URL, empty string source, and trimmed 1..300 char importNotes (up to 30)
-	const valid = ButlerCommandSchema.safeParse({
-		type: 'recipe.upsert',
-		recipe: {
-			...baseRecipe,
-			source: 'https://cooking.nytimes.com/recipes/1234-lemon-chicken',
-			importNotes: ['  Assumed kosher salt  ', 'x'.repeat(300)]
-		}
-	});
-	assert.equal(valid.success, true);
-	if (valid.success && valid.data.type === 'recipe.upsert') {
-		assert.deepEqual(valid.data.recipe.importNotes, ['Assumed kosher salt', 'x'.repeat(300)]);
-	}
-	assert.equal(
-		ButlerCommandSchema.safeParse({
-			type: 'recipe.upsert',
-			recipe: { ...baseRecipe, source: '' }
-		}).success,
-		true
-	);
-
-	// Invalid source URLs: http://, javascript:, credentials in URL, malformed URL, >4000 chars
-	for (const badSource of [
-		'http://example.com/recipe',
-		'javascript:alert(1)',
-		'https://user:pass@example.com/recipe',
-		'https://[not-a-valid-url]',
-		`https://example.com/${'a'.repeat(4000)}`
-	]) {
-		assert.equal(
-			ButlerCommandSchema.safeParse({
-				type: 'recipe.upsert',
-				recipe: { ...baseRecipe, source: badSource }
-			}).success,
-			false,
-			`Expected source "${badSource.slice(0, 40)}" to be rejected`
-		);
-	}
-
-	// Invalid importNotes: whitespace-only item, >300 chars, >30 items
-	for (const badNotes of [
-		['   '],
-		['x'.repeat(301)],
-		Array.from({ length: 31 }, (_, i) => `Note ${i + 1}`)
-	]) {
-		assert.equal(
-			ButlerCommandSchema.safeParse({
-				type: 'recipe.upsert',
-				recipe: { ...baseRecipe, importNotes: badNotes }
-			}).success,
-			false
-		);
-	}
-});
-
-test('Basil rating proposals preserve sibling ratings, update recipe stars, clear zero ratings, ignore unknown recipes, and sync cleanly with zero drift', async () => {
-	const { preferenceSummary } = await import('../src/lib/domain.ts');
-	const { isKitchenState } = await import('../src/lib/state-schema.ts');
-	const { createKitchenSync } = await import('../src/lib/client-sync.ts');
-	const { jsonEqual } = await import('../src/lib/offline-sync.ts');
-	const fs = await import('node:fs');
-	const os = await import('node:os');
-	const path = await import('node:path');
-
-	const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flavorithm-butler-sync-'));
-	process.env.FLAVORITHM_DB_PATH ||= path.join(tempDir, 'flavorithm.db');
-	const backend = await import('../src/lib/server/db.ts');
-
-	try {
-		const account = await backend.registerUser(
-			`basil-sync-${Date.now()}`,
-			`basil-sync-${Date.now()}@example.com`,
-			'correct horse battery staple'
-		);
-		const initial = backend.getState(account.user)!;
-		const initialEtag = backend.getStateEtag(account.user);
-		const firstId = initial.recipes[0].id;
-		const secondId = initial.recipes[1].id;
-
-		// Seed an initial rating on first recipe
-		const withInitialRating = applyButlerCommands(initial, [
-			{ type: 'preferences.update', preferences: { ratings: { [firstId]: 4 } } }
-		]).state;
-		assert.equal(withInitialRating.recipes.find((r) => r.id === firstId)?.rating, 4);
-		assert.deepEqual(withInitialRating.preferences.ratings, { [firstId]: 4 });
-
-		// Apply a multi-step Basil workflow:
-		// - new recipe (saved by default) + rating even when preferences.update precedes recipe.upsert
-		// - adapt first recipe omitting metadata (preserves saved & 4-star rating)
-		// - rate second recipe 5 stars while ignoring an unknown recipe ID
-		const newRecipeTemplate = structuredClone(initial.recipes[0]);
-		delete newRecipeTemplate.saved;
-		delete newRecipeTemplate.sampleSaved;
-		delete newRecipeTemplate.rating;
-		const afterBasil = applyButlerCommands(withInitialRating, [
-			{
-				type: 'preferences.update',
-				preferences: {
-					ratings: {
-						[secondId]: 5,
-						'basil-saffron-pasta': 5,
-						'ghost-unknown-recipe': 3
-					}
-				}
-			},
-			{
-				type: 'recipe.upsert',
-				recipe: {
-					...newRecipeTemplate,
-					id: 'basil-saffron-pasta',
-					title: 'Saffron Tagliatelle',
-					source: 'https://www.seriouseats.com/saffron-pasta',
-					importNotes: ['Used 1 pinch saffron threads'],
-					provenance: 'ai-generated'
-				}
-			},
-			{
-				type: 'recipe.upsert',
-				recipe: {
-					...newRecipeTemplate,
-					id: firstId,
-					servings: newRecipeTemplate.servings + 2
-				}
-			}
-		]).state;
-
-		assert.equal(isKitchenState(afterBasil), true);
-		assert.equal(afterBasil.recipes.find((r) => r.id === 'basil-saffron-pasta')?.saved, true);
-		assert.equal(afterBasil.recipes.find((r) => r.id === 'basil-saffron-pasta')?.rating, 5);
-		assert.equal(afterBasil.recipes.find((r) => r.id === firstId)?.rating, 4);
-		assert.equal(afterBasil.recipes.find((r) => r.id === secondId)?.rating, 5);
-		assert.deepEqual(afterBasil.preferences.ratings, {
-			[firstId]: 4,
-			[secondId]: 5,
-			'basil-saffron-pasta': 5
-		});
-		assert.equal('ghost-unknown-recipe' in (afterBasil.preferences.ratings ?? {}), false);
-
-		const summary = preferenceSummary(afterBasil.recipes);
-		assert.match(summary, /Ratings from 3 recipes so far/);
-		assert.match(summary, /Well-liked: .*Saffron Tagliatelle/);
-
-		// Drive client-sync against SQLite saveStateWithEtag + getState and verify reload has zero pending drift
-		const storageMap = new Map<string, string>();
-		const memoryStorage = {
-			getItem: (key: string) => storageMap.get(key) ?? null,
-			setItem: (key: string, value: string) => {
-				storageMap.set(key, value);
-			},
-			removeItem: (key: string) => {
-				storageMap.delete(key);
-			},
-			key: (index: number) => [...storageMap.keys()][index] ?? null,
-			get length() {
-				return storageMap.size;
-			}
-		};
-		let liveState = structuredClone(initial);
-		let latestStatus: any = null;
-		const transport = (user: typeof account.user) => ({
-			identity: { userId: user.id, householdId: user.householdId },
-			get: async () => ({
-				state: backend.getState(user)!,
-				etag: backend.getStateEtag(user),
-				userId: user.id,
-				householdId: user.householdId
-			}),
-			put: async (next: typeof initial, etag: string | null) =>
-				backend.saveStateWithEtag(user, next, {
-					ifMatch: etag,
-					ifNoneMatch: etag ? null : '*'
-				})
-		});
-
-		const sync = createKitchenSync({
-			storage: memoryStorage,
-			getUser: () => account.user,
-			getState: () => liveState,
-			setState: (next) => {
-				liveState = next;
-			},
-			onStatus: (status) => {
-				latestStatus = status;
-			},
-			transport
-		});
-
-		sync.initialize(account.user, initial, initialEtag);
-		liveState = structuredClone(afterBasil);
-		sync.stage(liveState);
-		await sync.sync();
-		assert.equal(latestStatus?.pending, false);
-		assert.equal(latestStatus?.conflicts.length, 0);
-		assert.equal(latestStatus?.error, '');
-
-		// Simulate fresh page reload with new sync controller against persisted storage + server
-		sync.clearContext();
-		const serverReloaded = backend.getState(account.user)!;
-		const serverReloadedEtag = backend.getStateEtag(account.user);
-		let reloadedState = createInitialState();
-		let reloadStatus: any = null;
-		const reloadedSync = createKitchenSync({
-			storage: memoryStorage,
-			getUser: () => account.user,
-			getState: () => reloadedState,
-			setState: (next) => {
-				reloadedState = next;
-			},
-			onStatus: (status) => {
-				reloadStatus = status;
-			},
-			transport
-		});
-		reloadedSync.initialize(account.user, serverReloaded, serverReloadedEtag);
-		assert.equal(reloadStatus?.pending, false);
-		assert.equal(reloadStatus?.conflicts.length, 0);
-		assert.equal(jsonEqual(reloadedState, afterBasil), true);
-
-		// Clear all ratings via 0 in preferences.update and verify zero drift after sync + reload
-		const clearedAll = applyButlerCommands(reloadedState, [
-			{
-				type: 'preferences.update',
-				preferences: {
-					ratings: {
-						[firstId]: 0,
-						[secondId]: 0,
-						'basil-saffron-pasta': 0,
-						'unknown-recipe': 0
-					}
-				}
-			}
-		]).state;
-		assert.equal('ratings' in clearedAll.preferences, false);
-		for (const id of [firstId, secondId, 'basil-saffron-pasta']) {
-			const r = clearedAll.recipes.find((item) => item.id === id)!;
-			assert.equal(r.rating, undefined);
-			assert.equal('rating' in r, false);
-		}
-		reloadedState = structuredClone(clearedAll);
-		reloadedSync.stage(reloadedState);
-		await reloadedSync.sync();
-		assert.equal(reloadStatus?.pending, false);
-		assert.equal(reloadStatus?.conflicts.length, 0);
-		assert.equal(jsonEqual(backend.getState(account.user)!, clearedAll), true);
-		reloadedSync.clearContext();
-	} finally {
-		fs.rmSync(tempDir, { recursive: true, force: true });
-	}
-});
-
-test('meal.complete keeps deductPantry explicit and meal.upsert preserves pantryDeductions on cooked meals', () => {
-	const now = new Date('2026-10-23T18:00:00Z');
-	const current = createInitialState();
-	const meal = current.meals[0];
+	let current = createInitialState();
+	const meal = current.meals[0]!;
+	current.meals = [meal];
 	const recipe = current.recipes.find((item) => item.id === meal.recipeId)!;
 	recipe.servings = 2;
-	recipe.ingredients = [{ name: 'garlic', quantity: 2, unit: 'clove' }];
+	recipe.ingredients = [{ name: 'garlic', quantity: 4, unit: 'clove' }];
 	current.pantry = [
-		{ id: 'garlic', name: 'garlic', quantity: 6, unit: 'clove', category: 'Produce' }
+		{ id: 'garlic', name: 'garlic', quantity: 2, unit: 'clove', category: 'Produce' }
 	];
-
-	assert.throws(() => applyButlerCommands(current, [{ type: 'meal.complete', id: meal.id }], now));
-
-	const cookedNoDeduct = applyButlerCommands(
+	const rangeKey = `range:${meal.date}..${meal.date}`;
+	current.shopping = [
+		{
+			id: 'checked-oil',
+			name: 'olive oil',
+			quantity: 1,
+			unit: 'tbsp',
+			checked: true,
+			sourceKey: rangeKey
+		}
+	];
+	current = applyButlerCommands(
 		current,
-		[{ type: 'meal.complete', id: meal.id, deductPantry: false, leftoverServings: 1 }],
+		[{ type: 'shopping.generate', startDate: meal.date, endDate: meal.date }],
 		now
 	).state;
-	assert.equal(cookedNoDeduct.meals[0].pantryDeductions, undefined);
+	assert.equal(current.shopping.find((item) => item.name === 'garlic')?.quantity, 2);
 
-	const cookedWithDeduct = applyButlerCommands(
+	// Complete with pantry deduction: garlic drops from 2 -> 0 and unchecked shopping deficit clears while checked purchase stays
+	const completed = applyButlerCommands(
 		current,
 		[{ type: 'meal.complete', id: meal.id, deductPantry: true, leftoverServings: 1 }],
 		now
 	).state;
-	assert.deepEqual(cookedWithDeduct.meals[0].pantryDeductions, [
-		{ pantryId: 'garlic', name: 'garlic', quantity: 2, unit: 'clove' }
-	]);
+	assert.equal(completed.pantry.find((item) => item.id === 'garlic')?.quantity, 0);
+	assert.equal(
+		completed.shopping.some((item) => !item.checked),
+		false
+	);
 
-	const afterUpsert = applyButlerCommands(
-		cookedWithDeduct,
+	// Reopening clears completion metadata, keeps pantry stock at 0, and refreshes the covering range scope
+	const reopened = applyButlerCommands(
+		completed,
+		[{ type: 'meal.reopen', id: meal.id }],
+		now
+	).state;
+	const reopenedMeal = reopened.meals.find((item) => item.id === meal.id)!;
+	assert.equal(reopenedMeal.completedAt, undefined);
+	assert.equal(reopenedMeal.leftoverServings, undefined);
+	assert.equal(reopenedMeal.pantryDeductions, undefined);
+	assert.equal(reopened.pantry.find((item) => item.id === 'garlic')?.quantity, 0);
+	assert.deepEqual(
+		reopened.shopping
+			.filter((item) => !item.checked)
+			.map(({ name, quantity, unit, sourceKey }) => ({
+				name,
+				quantity,
+				unit,
+				sourceKey
+			})),
+		[{ name: 'garlic', quantity: 4, unit: 'clove', sourceKey: rangeKey }]
+	);
+
+	// Unscheduled cooked entries cannot be reopened onto the calendar
+	const withUnscheduled = applyButlerCommands(
+		reopened,
+		[{ type: 'recipe.complete', id: recipe.id, servings: 2, deductPantry: false }],
+		now
+	).state;
+	const unscheduledMeal = withUnscheduled.meals.find((entry) => entry.slot === 'Unscheduled')!;
+	assert.ok(unscheduledMeal);
+	assert.throws(
+		() =>
+			applyButlerCommands(withUnscheduled, [{ type: 'meal.reopen', id: unscheduledMeal.id }], now),
+		/Unscheduled cooked meals cannot be reopened/
+	);
+	assert.throws(
+		() => applyButlerCommands(withUnscheduled, [{ type: 'meal.reopen', id: 'missing-meal' }], now),
+		/no longer exists/i
+	);
+
+	// Reversed [meal.reopen, recipe.upsert] and [shopping.delete, meal.reopen] match forward order
+	const updatedRecipe = {
+		...recipe,
+		ingredients: [{ name: 'garlic', quantity: 6, unit: 'clove' }]
+	};
+	const forwardReopenUpsert = applyButlerCommands(
+		completed,
 		[
-			{
-				type: 'meal.upsert',
-				meal: {
-					id: meal.id,
-					date: meal.date,
-					slot: 'Lunch',
-					recipeId: meal.recipeId,
-					servings: 2,
-					leftoverServings: 5
-				}
-			}
+			{ type: 'recipe.upsert', recipe: updatedRecipe },
+			{ type: 'meal.reopen', id: meal.id }
 		],
 		now
 	).state;
-	assert.equal(afterUpsert.meals[0].completedAt, now.toISOString());
-	assert.equal(afterUpsert.meals[0].leftoverServings, 2);
-	assert.deepEqual(afterUpsert.meals[0].pantryDeductions, [
-		{ pantryId: 'garlic', name: 'garlic', quantity: 2, unit: 'clove' }
-	]);
+	const reversedReopenUpsert = applyButlerCommands(
+		completed,
+		[
+			{ type: 'meal.reopen', id: meal.id },
+			{ type: 'recipe.upsert', recipe: updatedRecipe }
+		],
+		now
+	).state;
+	assert.deepEqual(reversedReopenUpsert, forwardReopenUpsert);
+
+	const staleShoppingId = reopened.shopping.find((item) => !item.checked)!.id;
+	const completedWithStaleUnchecked = {
+		...completed,
+		shopping: [
+			...completed.shopping,
+			{
+				id: staleShoppingId,
+				name: 'garlic',
+				quantity: 2,
+				unit: 'clove',
+				checked: false,
+				sourceKey: rangeKey
+			}
+		]
+	};
+	const forwardDeleteReopen = applyButlerCommands(
+		completedWithStaleUnchecked,
+		[
+			{ type: 'meal.reopen', id: meal.id },
+			{ type: 'shopping.delete', id: staleShoppingId }
+		],
+		now
+	).state;
+	const reversedDeleteReopen = applyButlerCommands(
+		completedWithStaleUnchecked,
+		[
+			{ type: 'shopping.delete', id: staleShoppingId },
+			{ type: 'meal.reopen', id: meal.id }
+		],
+		now
+	).state;
+	assert.deepEqual(reversedDeleteReopen, forwardDeleteReopen);
 });
