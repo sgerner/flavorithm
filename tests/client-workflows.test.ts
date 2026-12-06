@@ -1170,6 +1170,46 @@ test('disjoint partner shopping or pantry edits during sync preserve post-apply 
 		mergeKitchenUndo(appliedButlerKitchen, previousButlerKitchen, mealReferencingBasilRecipe),
 		null
 	);
+
+	// 3. dismissedShopping entries added by Basil shopping.delete preserve disjoint partner dismissals on Undo, while clearing the touched dismissal blocks Undo.
+	const prevWithWeekRow = sanitizeKitchenState(createNewUserState());
+	prevWithWeekRow.shopping = [
+		{
+			id: 'week-flour',
+			name: 'all-purpose flour',
+			quantity: 2,
+			unit: 'cup',
+			checked: false,
+			sourceKey: 'week:2026-12-07',
+			requirementKey: 'flour::cup',
+			requirementQuantity: 2
+		}
+	];
+	const appliedDismissal = applyButlerCommands(structuredClone(prevWithWeekRow), [
+		{ type: 'shopping.delete', id: 'week-flour' }
+	]).state;
+	assert.equal(appliedDismissal.dismissedShopping?.['week:2026-12-07']?.['flour::cup'], true);
+
+	const syncedWithDisjointDismissal = structuredClone(appliedDismissal);
+	syncedWithDisjointDismissal.dismissedShopping = {
+		'week:2026-12-07': {
+			...syncedWithDisjointDismissal.dismissedShopping?.['week:2026-12-07'],
+			'milk::cup': true
+		}
+	};
+	const undoneDismissal = mergeKitchenUndo(
+		appliedDismissal,
+		prevWithWeekRow,
+		syncedWithDisjointDismissal
+	);
+	assert.ok(undoneDismissal, 'Expected Undo to preserve disjoint partner shopping dismissal');
+	assert.equal(undoneDismissal.shopping.find((item) => item.id === 'week-flour')?.quantity, 2);
+	assert.equal(undoneDismissal.dismissedShopping?.['week:2026-12-07']?.['flour::cup'], undefined);
+	assert.equal(undoneDismissal.dismissedShopping?.['week:2026-12-07']?.['milk::cup'], true);
+
+	const clearedTouchedDismissal = structuredClone(appliedDismissal);
+	delete clearedTouchedDismissal.dismissedShopping;
+	assert.equal(mergeKitchenUndo(appliedDismissal, prevWithWeekRow, clearedTouchedDismissal), null);
 });
 
 test('inline draft saves committed by navigation stay outside the Basil Undo delta across navigation-only and combined mutation/navigation actions', async () => {

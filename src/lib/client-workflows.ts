@@ -504,6 +504,21 @@ export function hasUnalteredTouchedEntities(
 			if (!canonicalEqual(currentById.get(id), after)) return false;
 		}
 	}
+	const previousDismissed = previousState.dismissedShopping ?? {};
+	const appliedDismissed = appliedState.dismissedShopping ?? {};
+	const currentDismissed = currentState.dismissedShopping ?? {};
+	for (const scopeKey of new Set([
+		...Object.keys(previousDismissed),
+		...Object.keys(appliedDismissed)
+	])) {
+		const prevEntries = previousDismissed[scopeKey] ?? {};
+		const appEntries = appliedDismissed[scopeKey] ?? {};
+		const curEntries = currentDismissed[scopeKey] ?? {};
+		for (const reqKey of new Set([...Object.keys(prevEntries), ...Object.keys(appEntries)])) {
+			if (canonicalEqual(prevEntries[reqKey], appEntries[reqKey])) continue;
+			if (!canonicalEqual(curEntries[reqKey], appEntries[reqKey])) return false;
+		}
+	}
 	const previousPrefs = previousState.preferences as Record<string, unknown>;
 	const appliedPrefs = appliedState.preferences as Record<string, unknown>;
 	const currentPrefs = currentState.preferences as Record<string, unknown>;

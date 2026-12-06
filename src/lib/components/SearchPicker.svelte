@@ -11,6 +11,7 @@
 		filterPickerOptions,
 		focusPickerState,
 		inputPickerState,
+		resolvePickerPlaceholder,
 		resolvePickerValue,
 		stepPickerActive,
 		type PickerOption
@@ -115,7 +116,7 @@
 			aria-controls={open && !disabled ? `${id}-list` : undefined}
 			aria-activedescendant={activeOptionId(id, open, disabled, visible, active)}
 			value={resolvePickerValue({ options, value, fallback, query, filtering })}
-			{placeholder}
+			placeholder={resolvePickerPlaceholder({ placeholder, value, fallback })}
 			{disabled}
 			autocomplete="off"
 			spellcheck="false"
