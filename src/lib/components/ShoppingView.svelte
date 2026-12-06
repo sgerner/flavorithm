@@ -9,6 +9,7 @@
 		focusHandoff,
 		hasLostFocus
 	} from '#lib/focus.ts';
+	import { shoppingRowLabels, type ShoppingRowLabels } from '#lib/aria-labels.ts';
 	import { formatRecipeQuantity } from '#lib/domain.ts';
 	import {
 		countRemainingShoppingItems,
@@ -30,6 +31,7 @@
 		resolveNextSurvivingRowId,
 		shoppingFocusSelectors,
 		shoppingProgressPercent,
+		shoppingSourceCategory,
 		shoppingSourceLabel,
 		switchShoppingDraft,
 		type ShoppingDraftWithId
@@ -49,6 +51,7 @@
 		shoppingSourceFilter = $bindable('all'),
 		sourceOptions = [],
 		activeSourceOption,
+		rowLabels: rowLabelsInput,
 		visibleShoppingRows,
 		scopedShoppingItems,
 		scopedRemainingCount: scopedRemainingCountInput,
@@ -86,6 +89,7 @@
 		shoppingSourceFilter?: string;
 		sourceOptions?: ShoppingSourceScopeOption[];
 		activeSourceOption?: ShoppingSourceScopeOption;
+		rowLabels?: ReadonlyMap<string, ShoppingRowLabels>;
 		visibleShoppingRows?: Array<{
 			item: AppState['shopping'][number];
 			attribution: ShoppingItemAttribution;
@@ -148,6 +152,20 @@
 				},
 				dishes: []
 			}))
+	);
+	let shoppingLabels = $derived(
+		rowLabelsInput ??
+			shoppingRowLabels(
+				visibleRows.map(({ item }) => ({
+					id: item.id,
+					name: item.name,
+					source: shoppingSourceCategory(item.sourceKey),
+					quantity: formatRecipeQuantity(item.quantity),
+					unit: item.unit,
+					checked: item.checked,
+					editing: editingShoppingId === item.id && editingShoppingDraft?.id === item.id
+				}))
+			)
 	);
 	let progressPercent = $derived(shoppingProgressPercent(checkedCount, kitchen.shopping.length));
 
@@ -413,10 +431,13 @@
 				}}><Mic size={18} /></button
 			><button type="submit" class="text-button">Add</button>
 		</form>
-		{#each visibleRows as row (row.item.id)}{@const item = row.item}
+		{#each visibleRows as row (row.item.id)}{@const item = row.item}{@const labels =
+				shoppingLabels.get(item.id)}
 			<div
 				class:checked={item.checked}
 				class="shopping-row"
+				role="group"
+				aria-label={labels?.group}
 				animate:flip={{ duration: motionDuration(200) }}
 				in:revealMotion|global={{ y: 8, duration: 200 }}
 				out:fadeMotion={{ duration: 120 }}
@@ -428,7 +449,7 @@
 					class="check-box"
 					class:checked={item.checked}
 					data-shopping-check={item.id}
-					aria-label={`Mark ${item.name} ${item.checked ? 'needed' : 'purchased'}`}
+					aria-label={labels?.check}
 					use:focusHandoff={{
 						row: '.shopping-row',
 						target: '.check-box',
@@ -454,6 +475,7 @@
 								>
 								<input
 									id={`shopping-name-${item.id}`}
+									aria-label={labels?.editName}
 									class="shopping-name"
 									data-shopping-name={item.id}
 									type="text"
@@ -473,6 +495,7 @@
 								>
 								<input
 									id={`shopping-quantity-${item.id}`}
+									aria-label={labels?.editQuantity}
 									type="text"
 									inputmode="decimal"
 									data-shopping-quantity={item.id}
@@ -495,6 +518,7 @@
 								>
 								<input
 									id={`shopping-unit-${item.id}`}
+									aria-label={labels?.editUnit}
 									data-shopping-unit={item.id}
 									type="text"
 									bind:value={
@@ -518,7 +542,7 @@
 							<button
 								type="button"
 								class="icon-button shopping-remove-button"
-								aria-label={`Remove ${item.name}`}
+								aria-label={labels?.remove}
 								onclick={() => void removeShoppingItem(item)}><X size={15} /></button
 							>
 						</div>
@@ -529,6 +553,7 @@
 							type="button"
 							tabindex="-1"
 							class="shopping-name"
+							aria-label={labels?.toggle}
 							onclick={() => void toggleShoppingItemChecked(item)}>{item.name}</button
 						><small class="shopping-source"
 							>{#if row.attribution.kind === 'recipe' && row.dishes.length > 0}Recipe · <button
@@ -550,7 +575,7 @@
 							type="button"
 							class="text-button"
 							data-shopping-edit={item.id}
-							aria-label={`Edit ${item.name}`}
+							aria-label={labels?.edit}
 							use:focusHandoff={{
 								within: '.shopping-row',
 								target: 'input.shopping-name'
@@ -562,7 +587,7 @@
 						type="button"
 						class="icon-button"
 						data-shopping-remove={item.id}
-						aria-label={`Remove ${item.name}`}
+						aria-label={labels?.remove}
 						use:focusHandoff={{
 							row: '.shopping-row',
 							target: '[data-shopping-edit], :scope > .icon-button',

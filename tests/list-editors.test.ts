@@ -225,6 +225,7 @@ test('ShoppingView SSR renders text fraction quantity input, Cancel button, and 
 			svelte,
 			'svelte/animate': svelteAnimate,
 			'@lucide/svelte': iconProxy,
+			'#lib/aria-labels.ts': ariaLabelsMod,
 			'#lib/domain.ts': domainMod,
 			'#lib/focus.ts': focusMod,
 			'#lib/kitchen-workflows.ts': workflowsMod,

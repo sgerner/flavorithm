@@ -227,6 +227,19 @@ export function shoppingProgressPercent(checkedCount: number, totalCount: number
 	return totalCount > 0 ? (checkedCount / totalCount) * 100 : 0;
 }
 
+export function shoppingSourceCategory(sourceKey?: string): string {
+	if (!sourceKey) return 'Added by you';
+	if (sourceKey.startsWith('recipe:')) return 'Recipe';
+	if (
+		parseMealPlanScope(sourceKey) ||
+		sourceKey.startsWith('week:') ||
+		sourceKey.startsWith('range:')
+	) {
+		return 'Meal plan';
+	}
+	return 'Added by you';
+}
+
 export function shoppingSourceLabel(
 	sourceKey?: string,
 	recipesById?: ReadonlyMap<string, Pick<Recipe, 'id' | 'title'>>
