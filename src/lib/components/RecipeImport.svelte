@@ -1205,6 +1205,32 @@
 					<input bind:value={draft.title} maxlength="200" {...field} />
 				{/snippet}
 			</FormField>
+			<FormField id="import-prep-time" label="Prep time (minutes)" error={draftValidation.prepTime}>
+				{#snippet children(field)}
+					<input
+						type="number"
+						bind:value={draft.prepTime}
+						min="0"
+						max="100000"
+						step="1"
+						placeholder="Optional"
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
+			<FormField id="import-cook-time" label="Cook time (minutes)" error={draftValidation.cookTime}>
+				{#snippet children(field)}
+					<input
+						type="number"
+						bind:value={draft.cookTime}
+						min="0"
+						max="100000"
+						step="1"
+						placeholder="Optional"
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
 			<FormField id="import-time" label="Time (minutes)" error={draftValidation.time}>
 				{#snippet children(field)}
 					<input type="number" bind:value={draft.time} min="1" max="100000" step="1" {...field} />

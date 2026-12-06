@@ -667,6 +667,8 @@ function hasCleanOwnKeyCount(obj: Record<string, unknown>, expected: number): bo
 
 function isStandardRecipeHeaderAndNutrition(rec: Record<string, unknown>): boolean {
 	let expectedKeys = 12;
+	if ('prepTime' in rec) expectedKeys += 1;
+	if ('cookTime' in rec) expectedKeys += 1;
 	if ('stepSections' in rec) expectedKeys += 1;
 	if ('source' in rec) expectedKeys += 1;
 	if ('sourceName' in rec) expectedKeys += 1;
@@ -694,6 +696,10 @@ function isStandardRecipeHeaderAndNutrition(rec: Record<string, unknown>): boole
 		) ||
 		typeof rec.time !== 'number' ||
 		!Number.isFinite(rec.time) ||
+		(rec.prepTime !== undefined &&
+			(typeof rec.prepTime !== 'number' || !Number.isFinite(rec.prepTime))) ||
+		(rec.cookTime !== undefined &&
+			(typeof rec.cookTime !== 'number' || !Number.isFinite(rec.cookTime))) ||
 		typeof rec.servings !== 'number' ||
 		!Number.isFinite(rec.servings) ||
 		(rec.rating !== undefined &&
@@ -898,6 +904,8 @@ function tryEqualStandardRecipe(ra: unknown, rb: unknown): -1 | 0 | 1 {
 		a.id !== b.id ||
 		a.title !== b.title ||
 		a.time !== b.time ||
+		a.prepTime !== b.prepTime ||
+		a.cookTime !== b.cookTime ||
 		a.servings !== b.servings ||
 		a.difficulty !== b.difficulty ||
 		a.cuisine !== b.cuisine ||
@@ -1142,6 +1150,9 @@ export function jsonEqual(a: unknown, b: unknown): boolean {
 	return jsonEqualInner(a, b, isObjectPrototypeClean());
 }
 
+/** Compare JSON-compatible values structurally without sensitivity to object key order. */
+export const canonicalEqual = jsonEqual;
+
 const equal = jsonEqual;
 const object = (value: unknown): value is Record<string, unknown> =>
 	!!value && typeof value === 'object' && !Array.isArray(value);
@@ -1235,6 +1246,8 @@ function tryCloneStandardRecipe(r: unknown): Record<string, unknown> | null {
 			protein: n.protein
 		}
 	};
+	if ('prepTime' in rec) out.prepTime = rec.prepTime;
+	if ('cookTime' in rec) out.cookTime = rec.cookTime;
 	if ('source' in rec) out.source = rec.source;
 	if ('sourceName' in rec) out.sourceName = rec.sourceName;
 	if ('provenance' in rec) out.provenance = rec.provenance;
@@ -2457,6 +2470,69 @@ function reconcileMealPantryDeductions(
 	};
 }
 
+function isValidRecipeDurationRecord(record: Record<string, unknown>): boolean {
+	if (
+		typeof record.time !== 'number' ||
+		!Number.isFinite(record.time) ||
+		record.time < 0 ||
+		record.time > 100_000
+	) {
+		return false;
+	}
+	const prep = record.prepTime;
+	if (
+		prep !== undefined &&
+		(typeof prep !== 'number' || !Number.isInteger(prep) || prep < 0 || prep > 100_000)
+	) {
+		return false;
+	}
+	const cook = record.cookTime;
+	if (
+		cook !== undefined &&
+		(typeof cook !== 'number' || !Number.isInteger(cook) || cook < 0 || cook > 100_000)
+	) {
+		return false;
+	}
+	const combined = (prep ?? 0) + (cook ?? 0);
+	return combined <= 100_000 && record.time >= combined;
+}
+
+function normalizeMergedRecipeDurations(
+	result: Record<string, unknown>,
+	oldRec: Record<string, unknown> | undefined,
+	localRec: Record<string, unknown>,
+	remoteRec: Record<string, unknown>,
+	prefer?: 'local' | 'remote'
+): void {
+	if (
+		typeof result.time !== 'number' ||
+		(typeof result.prepTime !== 'number' && typeof result.cookTime !== 'number') ||
+		!isValidRecipeDurationRecord(localRec) ||
+		!isValidRecipeDurationRecord(remoteRec)
+	) {
+		return;
+	}
+	let prep = typeof result.prepTime === 'number' ? result.prepTime : 0;
+	let cook = typeof result.cookTime === 'number' ? result.cookTime : 0;
+	if (prep + cook > 100_000) {
+		const preferLocal =
+			prefer === 'local'
+				? !equal(localRec.prepTime, oldRec?.prepTime)
+				: equal(remoteRec.cookTime, oldRec?.cookTime);
+		if (preferLocal && typeof result.cookTime === 'number') {
+			cook = Math.max(0, 100_000 - prep);
+			result.cookTime = cook;
+		} else if (typeof result.prepTime === 'number') {
+			prep = Math.max(0, 100_000 - cook);
+			result.prepTime = prep;
+		}
+	}
+	const combined = prep + cook;
+	if (combined > result.time) {
+		result.time = Math.min(100_000, combined);
+	}
+}
+
 function mergeKitchenStatesDetailed(
 	base: AppState,
 	local: AppState,
@@ -2666,6 +2742,15 @@ function mergeKitchenStatesDetailed(
 					[...segments, { kind: 'prop', key: name }]
 				);
 				if (value !== undefined) result[name] = value;
+			}
+			if (path.startsWith('kitchen.recipes[') && path.endsWith(']')) {
+				normalizeMergedRecipeDurations(
+					result,
+					old as Record<string, unknown> | undefined,
+					mine,
+					theirs,
+					prefer
+				);
 			}
 			return result;
 		}
@@ -3509,6 +3594,9 @@ function composeDeltaPair(
 				);
 				if (entry.base !== undefined) nextBase[name] = entry.base;
 				if (entry.local !== undefined) nextLocal[name] = entry.local;
+			}
+			if (path.startsWith('kitchen.recipes[') && path.endsWith(']') && l1Obj && l2Obj) {
+				normalizeMergedRecipeDurations(nextLocal, b2Obj ?? b1Obj, l2Obj, l1Obj, prefer);
 			}
 			const omitEmptyOptionalLocal =
 				isOptionalPreferenceMap(path) &&

@@ -1122,10 +1122,8 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 			exports,
 			module: { exports },
 			require: (id: string) => {
+				if (id === 'svelte/internal/init-operations') return nodeRequire(id);
 				if (id in modMap) return modMap[id];
-				if (id === 'svelte/internal/init-operations') {
-					return nodeRequire('svelte/internal/init-operations');
-				}
 				throw new Error(`Unexpected dependency ${id} in ${filename}`);
 			},
 			window: win,

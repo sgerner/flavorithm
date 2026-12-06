@@ -1584,6 +1584,168 @@ test('importRecipeFromUrl skips unsupported per-100g nutrition and coerces zero-
 	assert.ok(fallback.assumptions.some((note) => /kosher salt/i.test(note)));
 });
 
+test('structured URL imports retain prepTime, cookTime (including PT0M), and totalTime while inferring Easy from hands-on work', async () => {
+	const cases = [
+		{
+			name: 'Overnight Chia Oats',
+			jsonLd: {
+				'@context': 'https://schema.org',
+				'@type': 'Recipe',
+				name: 'Overnight Chia Oats',
+				description: 'Stir oats and chill overnight.',
+				recipeYield: '2 servings',
+				prepTime: 'PT10M',
+				cookTime: 'PT0M',
+				totalTime: 'PT8H10M',
+				recipeIngredient: ['1 cup rolled oats', '1 cup milk', '1 tbsp chia seeds'],
+				recipeInstructions: ['Stir ingredients in jars.', 'Refrigerate overnight for 8 hours.']
+			},
+			expected: { prepTime: 10, cookTime: 0, time: 490, difficulty: 'Easy' }
+		},
+		{
+			name: 'Marinated Lemon Chicken',
+			jsonLd: {
+				'@context': 'https://schema.org',
+				'@type': 'Recipe',
+				name: 'Marinated Lemon Chicken',
+				description: 'Citrus herb marinade with quick grill.',
+				recipeYield: '4 servings',
+				prepTime: 'PT15M',
+				cookTime: 'PT12M',
+				totalTime: 'PT4H27M',
+				recipeIngredient: ['1.5 lb chicken thighs', '2 tbsp lemon juice', '1 tbsp olive oil'],
+				recipeInstructions: [
+					'Whisk marinade and coat chicken.',
+					'Chill for 4 hours.',
+					'Grill 6 minutes per side.'
+				]
+			},
+			expected: { prepTime: 15, cookTime: 12, time: 267, difficulty: 'Easy' }
+		},
+		{
+			name: 'Slow-Cooker Weeknight Chili',
+			jsonLd: {
+				'@context': 'https://schema.org',
+				'@type': 'Recipe',
+				name: 'Slow-Cooker Weeknight Chili',
+				description: 'Hands-off slow cooker chili.',
+				recipeYield: '6 servings',
+				prepTime: 'PT15M',
+				cookTime: 'PT8H',
+				totalTime: 'PT8H15M',
+				recipeIngredient: ['1 lb ground beef', '2 cans pinto beans', '1 cup salsa'],
+				recipeInstructions: [
+					'Brown beef for 10 minutes.',
+					'Add all ingredients to slow cooker and cook on low for 8 hours.'
+				]
+			},
+			expected: { prepTime: 15, cookTime: 480, time: 495, difficulty: 'Easy' }
+		}
+	];
+
+	for (const entry of cases) {
+		const html = structuredPageHtml(entry.jsonLd);
+		const imported = await importRecipeFromUrl(
+			{ url: 'https://recipes.example.com/make-ahead', authenticated: true },
+			async () =>
+				new Response(html, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } })
+		);
+		assert.equal(imported.recipe.prepTime, entry.expected.prepTime, entry.name);
+		assert.equal(imported.recipe.cookTime, entry.expected.cookTime, entry.name);
+		assert.equal(imported.recipe.time, entry.expected.time, entry.name);
+		assert.equal(imported.recipe.difficulty, entry.expected.difficulty, entry.name);
+	}
+
+	// Genuinely long active cooking (>75 min hands-on) still infers Hard.
+	const activeRoast = buildStructuredRecipeDraft(
+		{
+			title: 'Hand-Stirred Risotto & Reduction',
+			description: 'Continuous stovetop reduction and stirring.',
+			image: '',
+			yield: '4 servings',
+			prepTime: 35,
+			cookTime: 50,
+			time: 85,
+			ingredients: ['2 cups arborio rice', '6 cups stock'],
+			steps: ['Reduce stock.', 'Toast rice and ladle stock continuously.']
+		},
+		'https://recipes.example.com/risotto'
+	);
+	assert.equal(activeRoast.recipe.difficulty, 'Hard');
+
+	// Structured scraper normalizes 60,000 + 50,000 within the 100,000 total bound.
+	const clampedStructured = buildStructuredRecipeDraft(
+		{
+			title: 'Long Cure & Smoke',
+			description: 'Multi-week cure.',
+			image: '',
+			yield: '8 servings',
+			prepTime: 60_000,
+			cookTime: 50_000,
+			time: 90_000,
+			ingredients: ['5 lb pork belly', '0.25 cup sea salt'],
+			steps: ['Cure and smoke.']
+		},
+		'https://recipes.example.com/cure'
+	);
+	assert.equal(clampedStructured.recipe.prepTime, 60_000);
+	assert.equal(clampedStructured.recipe.cookTime, 40_000);
+	assert.equal(clampedStructured.recipe.time, 100_000);
+
+	// AI fallback in importRecipeFromUrl rejects provider drafts with 60,000 + 50,000 > 100,000.
+	const unstructuredHtml = `<!doctype html><html><body><main><h1>Aged Broth</h1><p>Simmer ingredients slowly.</p></main></body></html>`;
+	await assert.rejects(
+		importRecipeFromUrl(
+			{
+				url: 'https://recipes.example.com/aged-broth',
+				authenticated: true,
+				resolveFallback: async () => ({
+					provider: 'openai',
+					model: 'gpt-4.1-mini',
+					apiKey: 'sk-test',
+					fetcher: async () =>
+						Response.json({
+							choices: [
+								{
+									message: {
+										content: JSON.stringify({
+											title: 'Aged Broth',
+											description: '',
+											image: '',
+											prepTime: 60_000,
+											cookTime: 50_000,
+											time: 100_000,
+											servings: 4,
+											difficulty: 'Medium',
+											cuisine: 'Japanese',
+											tags: ['Soup'],
+											ingredients: [{ name: 'kombu', quantity: 2, unit: 'piece' }],
+											steps: ['Steep and simmer.'],
+											nutrition: {
+												calories: 80,
+												fat: 1,
+												saturatedFat: 0,
+												sodium: 300,
+												carbs: 10,
+												fiber: 1,
+												sugar: 1,
+												protein: 6
+											},
+											assumptions: []
+										})
+									}
+								}
+							]
+						})
+				})
+			},
+			async () =>
+				new Response(unstructuredHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+		),
+		/did not match the expected format/i
+	);
+});
+
 test('importRecipeFromUrl preserves exact skipped-nutrition notes across JSON-LD and microdata structured recipes', async (t) => {
 	const per100gHtml = structuredPageHtml({
 		'@context': 'https://schema.org',
@@ -3955,6 +4117,42 @@ test('parseStructuredRecipeText extracts structured recipe text locally without 
 		'Simmer with broth and finish with lemon juice.'
 	]);
 
+	const overnightSharedText = formatRecipeShareText({
+		id: 'shared-overnight',
+		title: 'Overnight Chia Oats',
+		description: 'Stir oats and chill overnight.',
+		image: '',
+		prepTime: 10,
+		cookTime: 0,
+		time: 490,
+		servings: 2,
+		cuisine: 'International',
+		difficulty: 'Easy',
+		tags: ['breakfast', 'make-ahead'],
+		ingredients: [
+			{ name: 'rolled oats', quantity: 1, unit: 'cup' },
+			{ name: 'milk', quantity: 1, unit: 'cup' }
+		],
+		steps: ['Stir ingredients in jars.', 'Refrigerate overnight for 8 hours.'],
+		nutrition: {
+			calories: 280,
+			fat: 6,
+			saturatedFat: 2,
+			sodium: 90,
+			carbs: 44,
+			fiber: 7,
+			sugar: 8,
+			protein: 11
+		},
+		saved: true
+	});
+	const roundTrippedOvernight = parseStructuredRecipeText(overnightSharedText);
+	assert.ok(roundTrippedOvernight);
+	assert.equal(roundTrippedOvernight.recipe.prepTime, 10);
+	assert.equal(roundTrippedOvernight.recipe.cookTime, 0);
+	assert.equal(roundTrippedOvernight.recipe.time, 490);
+	assert.equal(roundTrippedOvernight.recipe.servings, 2);
+	assert.equal(roundTrippedOvernight.recipe.difficulty, 'Easy');
 	const sectionedShareText = formatRecipeShareText({
 		id: 'shared-sectioned',
 		title: 'Sunday Cinnamon Rolls',

@@ -58,6 +58,113 @@ export const NUTRITION_FIELDS: readonly [keyof Recipe['nutrition'], string][] = 
 	['protein', 'Protein (g)']
 ];
 
+const PASSIVE_APPLIANCE_PATTERN =
+	/\b(?:slow[- ]cook(?:er|ed|ing)?|crock[- ]?pot|sous[- ]vide|dehydrat(?:e|or|ing)|rice cooker|bread (?:machine|maker)|multi[- ]?cooker)\b/i;
+
+export type RecipeTimingInput = Pick<Recipe, 'time' | 'prepTime' | 'cookTime'> &
+	Partial<Pick<Recipe, 'title' | 'description' | 'tags' | 'steps'>>;
+
+export function normalizeOptionalMinutes(value: unknown): number | undefined {
+	if (value === undefined || value === null || value === '') return undefined;
+	return typeof value === 'number' ? value : Number.NaN;
+}
+
+export function isValidOptionalMinutes(value: unknown): value is number | undefined {
+	const normalized = normalizeOptionalMinutes(value);
+	if (normalized === undefined) return true;
+	return Number.isInteger(normalized) && normalized >= 0 && normalized <= MAX_COOKING_TIME;
+}
+
+export function clampSubTimesWithinMax(
+	prepTime: number | undefined,
+	cookTime: number | undefined,
+	maxTotal = MAX_COOKING_TIME
+): { prepTime?: number; cookTime?: number } {
+	const prep =
+		typeof prepTime === 'number' && Number.isFinite(prepTime) && prepTime >= 0
+			? Math.min(maxTotal, Math.round(prepTime))
+			: undefined;
+	const remaining = maxTotal - (prep ?? 0);
+	const cook =
+		typeof cookTime === 'number' && Number.isFinite(cookTime) && cookTime >= 0
+			? Math.min(remaining, Math.round(cookTime))
+			: undefined;
+	return {
+		...(prep !== undefined ? { prepTime: prep } : {}),
+		...(cook !== undefined ? { cookTime: cook } : {})
+	};
+}
+
+export function isPassiveApplianceCook(
+	cookTime: number,
+	context?: Partial<Pick<Recipe, 'title' | 'description' | 'tags' | 'steps'>>,
+	prepTime?: number
+): boolean {
+	if (prepTime === undefined || !(cookTime > 0)) return false;
+	if (cookTime >= 180 && prepTime <= 60) return true;
+	if (cookTime < 60 || !context) return false;
+	const text = [
+		context.title ?? '',
+		context.description ?? '',
+		...(context.tags ?? []),
+		...(context.steps ?? [])
+	].join(' ');
+	return PASSIVE_APPLIANCE_PATTERN.test(text);
+}
+
+export function recipeHandsOnTime(recipe: RecipeTimingInput): number {
+	const hasPrep = typeof recipe.prepTime === 'number' && Number.isFinite(recipe.prepTime);
+	const hasCook = typeof recipe.cookTime === 'number' && Number.isFinite(recipe.cookTime);
+	if (!hasPrep && !hasCook) {
+		return Number.isFinite(recipe.time) ? Math.max(0, recipe.time) : 0;
+	}
+	const prep = hasPrep ? Math.max(0, recipe.prepTime!) : 0;
+	const cook =
+		hasCook &&
+		recipe.cookTime! > 0 &&
+		!isPassiveApplianceCook(recipe.cookTime!, recipe, hasPrep ? prep : undefined)
+			? recipe.cookTime!
+			: 0;
+	const active = prep + cook;
+	return Number.isFinite(recipe.time) && recipe.time > 0 ? Math.min(recipe.time, active) : active;
+}
+
+export function formatDurationMinutes(minutes: number): string {
+	const safe = Number.isFinite(minutes) ? Math.max(0, Math.round(minutes)) : 0;
+	if (safe < 60) return `${safe} min`;
+	const hours = Math.floor(safe / 60);
+	const rem = safe % 60;
+	return rem === 0 ? `${hours} hr` : `${hours} hr ${rem} min`;
+}
+
+export function formatCompactRecipeTime(recipe: RecipeTimingInput): string {
+	const hasPrep = typeof recipe.prepTime === 'number' && Number.isFinite(recipe.prepTime);
+	const hasCook = typeof recipe.cookTime === 'number' && Number.isFinite(recipe.cookTime);
+	if (!hasPrep && !hasCook) {
+		return `${recipe.time} min`;
+	}
+	const handsOn = recipeHandsOnTime(recipe);
+	if (handsOn < recipe.time) {
+		return `${formatDurationMinutes(handsOn)} active · ${formatDurationMinutes(recipe.time)} total`;
+	}
+	return formatDurationMinutes(recipe.time);
+}
+
+export function recipeDetailTimeBadges(
+	recipe: Pick<Recipe, 'time' | 'prepTime' | 'cookTime'>
+): string[] {
+	const hasPrep = typeof recipe.prepTime === 'number' && Number.isFinite(recipe.prepTime);
+	const hasCook = typeof recipe.cookTime === 'number' && Number.isFinite(recipe.cookTime);
+	if (!hasPrep && !hasCook) {
+		return [`${recipe.time} min`];
+	}
+	const badges: string[] = [];
+	if (hasPrep) badges.push(`Prep ${formatDurationMinutes(recipe.prepTime!)}`);
+	if (hasCook) badges.push(`Cook ${formatDurationMinutes(recipe.cookTime!)}`);
+	badges.push(`Total ${formatDurationMinutes(recipe.time)}`);
+	return badges;
+}
+
 export function isPublicHttpsUrl(value: string): boolean {
 	if (!value || value.length > 4_000) return false;
 	try {
@@ -483,6 +590,8 @@ export function hasRecipeEditorChanges(
 	if (
 		a.title !== b.title ||
 		!Object.is(a.time, b.time) ||
+		!Object.is(normalizeOptionalMinutes(a.prepTime), normalizeOptionalMinutes(b.prepTime)) ||
+		!Object.is(normalizeOptionalMinutes(a.cookTime), normalizeOptionalMinutes(b.cookTime)) ||
 		!Object.is(a.servings, b.servings) ||
 		a.cuisine !== b.cuisine ||
 		a.difficulty !== b.difficulty ||
@@ -738,6 +847,18 @@ export function validateRecipeDraft(
 			);
 		});
 	const nutritionValid = isValidNutrition(draft.nutrition);
+	const prepTime = normalizeOptionalMinutes(draft.prepTime);
+	const cookTime = normalizeOptionalMinutes(draft.cookTime);
+	const optionalDurationsValid =
+		isValidOptionalMinutes(draft.prepTime) && isValidOptionalMinutes(draft.cookTime);
+	const combinedSubTimes =
+		(typeof prepTime === 'number' && Number.isInteger(prepTime) ? prepTime : 0) +
+		(typeof cookTime === 'number' && Number.isInteger(cookTime) ? cookTime : 0);
+	const subTimesWithinMax = !optionalDurationsValid || combinedSubTimes <= MAX_COOKING_TIME;
+	const totalCoversSubTimes =
+		!optionalDurationsValid ||
+		!subTimesWithinMax ||
+		(typeof draft.time === 'number' && draft.time >= combinedSubTimes);
 	const rawSourceName = typeof draft.sourceName === 'string' ? draft.sourceName.trim() : '';
 	const sourceNameValid =
 		draft.sourceName === undefined ||
@@ -763,6 +884,9 @@ export function validateRecipeDraft(
 		Number.isInteger(draft.time) &&
 		draft.time >= 1 &&
 		draft.time <= MAX_COOKING_TIME &&
+		optionalDurationsValid &&
+		subTimesWithinMax &&
+		totalCoversSubTimes &&
 		isValidServings(draft.servings) &&
 		ingredients.length >= 1 &&
 		ingredients.length <= MAX_DRAFT_INGREDIENTS &&
@@ -790,11 +914,15 @@ export function validateRecipeDraft(
 				? 'Check the title, cooking time, whole servings (1–10,000), ingredient quantities (0.000001–1,000,000), cooking steps, and nutrition values.'
 				: !nutritionValid
 					? 'Enter nutrition values between 0 and 1,000,000 for every field.'
-					: !sourceNameValid
-						? 'Keep source under 200 characters.'
-						: !sourceUrlValid
-							? 'Use a public HTTPS source link without credentials, or leave it blank.'
-							: 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity (0.000001–1,000,000) and unit, and a cooking step.';
+					: !subTimesWithinMax
+						? 'Combined prep and cook time cannot exceed 100,000 minutes.'
+						: !totalCoversSubTimes
+							? `Total cooking time must be at least ${combinedSubTimes} minutes to cover prep and cook time.`
+							: !sourceNameValid
+								? 'Keep source under 200 characters.'
+								: !sourceUrlValid
+									? 'Use a public HTTPS source link without credentials, or leave it blank.'
+									: 'Add a title, whole cooking time and servings (1–10,000), at least one ingredient with a quantity (0.000001–1,000,000) and unit, and a cooking step.';
 		return {
 			ok: false,
 			error,
@@ -804,6 +932,8 @@ export function validateRecipeDraft(
 
 	const nutritionStale = isDraftNutritionStale({ ...draft, ingredients }, options?.baseline);
 	const {
+		prepTime: _rawPrep,
+		cookTime: _rawCook,
 		stepSections: _ignoredStepSections,
 		source: _rawSource,
 		sourceName: _rawSourceName,
@@ -813,6 +943,8 @@ export function validateRecipeDraft(
 		ok: true,
 		recipe: {
 			...restDraft,
+			...(prepTime !== undefined ? { prepTime } : {}),
+			...(cookTime !== undefined ? { cookTime } : {}),
 			title,
 			description: draft.description.trim().slice(0, 10_000),
 			image,

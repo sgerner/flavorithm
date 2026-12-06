@@ -34,9 +34,12 @@ import {
 	moveDraftStep,
 	NUTRITION_FIELDS,
 	openClosedImportNotes,
+	formatCompactRecipeTime,
 	parseDraftIngredientLines,
 	parseDraftIngredientQuantity,
 	parsePastedSteps,
+	recipeDetailTimeBadges,
+	recipeHandsOnTime,
 	removeDraftStep,
 	setDraftStepSection,
 	shouldOpenDraftNutrition,
@@ -795,6 +798,159 @@ test('isPublicHttpsUrl, hasRecipeEditorChanges, and validateRecipeDraft enforce 
 
 	const insecureSource = sampleDraft({ source: 'http://example.com/insecure' });
 	assert.equal(validateRecipeDraft(insecureSource).ok, false);
+});
+
+test('hasRecipeEditorChanges and validateRecipeDraft handle optional prepTime and cookTime, cleared number inputs, and total >= prep + cook', () => {
+	const base = sampleDraft({ time: 265 });
+	const initialSnap = { draft: structuredClone(base), tagsText: base.tags.join(', ') };
+
+	// Cleared number input (null) vs initial undefined is not considered dirty.
+	const clearedNullDraft = {
+		...structuredClone(base),
+		prepTime: null as unknown as number,
+		cookTime: undefined
+	};
+	assert.equal(
+		hasRecipeEditorChanges(initialSnap, {
+			draft: clearedNullDraft,
+			tagsText: base.tags.join(', ')
+		}),
+		false
+	);
+
+	// Setting prepTime or cookTime marks the editor dirty.
+	assert.equal(
+		hasRecipeEditorChanges(initialSnap, {
+			draft: { ...structuredClone(base), prepTime: 15 },
+			tagsText: base.tags.join(', ')
+		}),
+		true
+	);
+	assert.equal(
+		hasRecipeEditorChanges(initialSnap, {
+			draft: { ...structuredClone(base), cookTime: 0 },
+			tagsText: base.tags.join(', ')
+		}),
+		true
+	);
+
+	// Clearing an existing prepTime to null marks the editor dirty.
+	const withPrepSnap = {
+		draft: sampleDraft({ prepTime: 15, cookTime: 10, time: 265 }),
+		tagsText: base.tags.join(', ')
+	};
+	assert.equal(
+		hasRecipeEditorChanges(withPrepSnap, {
+			draft: { ...structuredClone(withPrepSnap.draft), prepTime: null as unknown as number },
+			tagsText: base.tags.join(', ')
+		}),
+		true
+	);
+
+	// Valid prep=15, cook=10, total=265 passes and persists cleanly through SQLite state schema.
+	const chillResult = validateRecipeDraft(sampleDraft({ prepTime: 15, cookTime: 10, time: 265 }));
+	assert.equal(chillResult.ok, true);
+	if (chillResult.ok) {
+		assert.equal(chillResult.recipe.prepTime, 15);
+		assert.equal(chillResult.recipe.cookTime, 10);
+		assert.equal(chillResult.recipe.time, 265);
+		assert.ok(validateAppState({ ...createNewUserState(), recipes: [chillResult.recipe] }));
+	}
+
+	// Valid PT0M no-cook overnight recipe (prepTime: 10, cookTime: 0, time: 490) passes.
+	const overnightResult = validateRecipeDraft(
+		sampleDraft({ prepTime: 10, cookTime: 0, time: 490 })
+	);
+	assert.equal(overnightResult.ok, true);
+	if (overnightResult.ok) {
+		assert.equal(overnightResult.recipe.prepTime, 10);
+		assert.equal(overnightResult.recipe.cookTime, 0);
+		assert.equal(overnightResult.recipe.time, 490);
+	}
+
+	// Cleared null inputs are stripped so SQLite/state schema never sees null on optional fields.
+	const strippedNulls = validateRecipeDraft(clearedNullDraft);
+	assert.equal(strippedNulls.ok, true);
+	if (strippedNulls.ok) {
+		assert.equal('prepTime' in strippedNulls.recipe, false);
+		assert.equal('cookTime' in strippedNulls.recipe, false);
+		assert.ok(validateAppState({ ...createNewUserState(), recipes: [strippedNulls.recipe] }));
+	}
+
+	// Rejects time < (prepTime ?? 0) + (cookTime ?? 0), prepTime + cookTime > 100,000, and non-integer or out-of-range sub-times.
+	const tooShortTotal = validateRecipeDraft(sampleDraft({ prepTime: 20, cookTime: 15, time: 30 }));
+	assert.equal(tooShortTotal.ok, false);
+	if (!tooShortTotal.ok) {
+		assert.match(tooShortTotal.error, /35 minutes/);
+	}
+
+	const overflowSubTimes = validateRecipeDraft(
+		sampleDraft({ prepTime: 60_000, cookTime: 50_000, time: 100_000 })
+	);
+	assert.equal(overflowSubTimes.ok, false);
+	if (!overflowSubTimes.ok) {
+		assert.match(overflowSubTimes.error, /cannot exceed 100,000 minutes/i);
+	}
+	assert.equal(
+		validateAppState({
+			...createNewUserState(),
+			recipes: [sampleDraft({ prepTime: 60_000, cookTime: 50_000, time: 100_000 })]
+		}),
+		null
+	);
+
+	for (const badSubTime of [-1, 2.5, 100_001, Number.NaN]) {
+		assert.equal(validateRecipeDraft(sampleDraft({ prepTime: badSubTime, time: 60 })).ok, false);
+		assert.equal(validateRecipeDraft(sampleDraft({ cookTime: badSubTime, time: 60 })).ok, false);
+	}
+});
+
+test('recipeHandsOnTime, formatCompactRecipeTime, and recipeDetailTimeBadges handle legacy, make-ahead, and slow-cooker recipes', () => {
+	const legacy = sampleDraft({ time: 90 });
+	assert.equal(recipeHandsOnTime(legacy), 90);
+	assert.equal(formatCompactRecipeTime(legacy), '90 min');
+	assert.deepEqual(recipeDetailTimeBadges(legacy), ['90 min']);
+
+	const chilled = sampleDraft({ prepTime: 15, cookTime: 10, time: 265 });
+	assert.equal(recipeHandsOnTime(chilled), 25);
+	assert.equal(formatCompactRecipeTime(chilled), '25 min active · 4 hr 25 min total');
+	assert.deepEqual(recipeDetailTimeBadges(chilled), [
+		'Prep 15 min',
+		'Cook 10 min',
+		'Total 4 hr 25 min'
+	]);
+
+	const overnight = sampleDraft({ prepTime: 10, cookTime: 0, time: 490 });
+	assert.equal(recipeHandsOnTime(overnight), 10);
+	assert.equal(formatCompactRecipeTime(overnight), '10 min active · 8 hr 10 min total');
+	assert.deepEqual(recipeDetailTimeBadges(overnight), [
+		'Prep 10 min',
+		'Cook 0 min',
+		'Total 8 hr 10 min'
+	]);
+
+	const slowCooker = sampleDraft({
+		title: 'Slow-Cooker Chili',
+		prepTime: 15,
+		cookTime: 480,
+		time: 495
+	});
+	assert.equal(recipeHandsOnTime(slowCooker), 15);
+	assert.equal(formatCompactRecipeTime(slowCooker), '15 min active · 8 hr 15 min total');
+	assert.deepEqual(recipeDetailTimeBadges(slowCooker), [
+		'Prep 15 min',
+		'Cook 8 hr',
+		'Total 8 hr 15 min'
+	]);
+
+	const directStovetop = sampleDraft({ prepTime: 10, cookTime: 20, time: 30 });
+	assert.equal(recipeHandsOnTime(directStovetop), 30);
+	assert.equal(formatCompactRecipeTime(directStovetop), '30 min');
+	assert.deepEqual(recipeDetailTimeBadges(directStovetop), [
+		'Prep 10 min',
+		'Cook 20 min',
+		'Total 30 min'
+	]);
 });
 
 test('parseDraftIngredientQuantity and formatDraftQuantityInput round-trip six-decimal quantities, slash variants, and unicode fractions without dirtying drafts or marking nutrition stale', () => {

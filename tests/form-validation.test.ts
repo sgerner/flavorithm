@@ -12,6 +12,7 @@ import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
+import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
@@ -391,6 +392,7 @@ function compileServerModule(
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/status.ts': statusMod,
 		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
@@ -682,6 +684,48 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		}
 	}).body;
 	assertValidRenderedAccessibility(editorCleanHtml, 'RecipeEditor clean');
+	assert.equal(editorCleanHtml.includes('A household member unsaved this recipe'), false);
+
+	const unsavedRecipe = { ...structuredClone(sampleRecipe), saved: false };
+	const editorUnsavedEditHtml = render(editorCompiled.exports.default, {
+		props: {
+			recipe: unsavedRecipe,
+			liveRecipe: unsavedRecipe,
+			mode: 'edit',
+			canUploadCover: true,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(editorUnsavedEditHtml, 'RecipeEditor unsaved recipe edit');
+	assert.equal(editorUnsavedEditHtml.includes('Edit recipe'), true);
+	assert.equal(editorUnsavedEditHtml.includes('A household member unsaved this recipe'), false);
+
+	const editorRemoteUnsavedHtml = render(editorCompiled.exports.default, {
+		props: {
+			recipe: { ...structuredClone(sampleRecipe), saved: true },
+			liveRecipe: unsavedRecipe,
+			mode: 'edit',
+			canUploadCover: true,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(editorRemoteUnsavedHtml, 'RecipeEditor remote unsave alert');
+	assert.equal(editorRemoteUnsavedHtml.includes('A household member unsaved this recipe'), true);
+
+	const editorRemoteDeletedHtml = render(editorCompiled.exports.default, {
+		props: {
+			recipe: unsavedRecipe,
+			liveRecipe: null,
+			mode: 'edit',
+			canUploadCover: true,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(editorRemoteDeletedHtml, 'RecipeEditor remote delete alert');
+	assert.equal(editorRemoteDeletedHtml.includes('A household member deleted this recipe'), true);
 
 	const brokenRecipe = structuredClone(sampleRecipe);
 	brokenRecipe.title = '   ';
@@ -2009,6 +2053,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/status.ts': statusMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
@@ -2252,6 +2297,108 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 	}
 });
 
+test('validateRecipeDraftFields, RecipeEditor, and RecipeImport validate prepTime, cookTime, and total >= prep + cook', () => {
+	const base = structuredClone(createInitialState().recipes[0]);
+
+	// Cleared null/undefined optional sub-times pass cleanly.
+	const cleared = validateRecipeDraftFields({
+		...structuredClone(base),
+		prepTime: null as unknown as number,
+		cookTime: undefined
+	});
+	assert.equal(cleared.hasErrors, false);
+
+	// Out-of-range or fractional prepTime and cookTime report field errors.
+	const badSubTimes = validateRecipeDraftFields({
+		...structuredClone(base),
+		prepTime: -5,
+		cookTime: 12.5,
+		time: 40
+	});
+	assert.equal(badSubTimes.hasErrors, true);
+	assert.match(badSubTimes.prepTime, /prep time between 0 and 100,000/);
+	assert.match(badSubTimes.cookTime, /cook time between 0 and 100,000/);
+	assert.equal(badSubTimes.time, '');
+
+	// Rejects total time smaller than prepTime + cookTime.
+	const mismatch = validateRecipeDraftFields({
+		...structuredClone(base),
+		prepTime: 20,
+		cookTime: 15,
+		time: 25
+	});
+	assert.equal(mismatch.hasErrors, true);
+	assert.equal(mismatch.prepTime, '');
+	assert.equal(mismatch.cookTime, '');
+	assert.match(mismatch.time, /at least 35 minutes/);
+
+	// Rejects prepTime + cookTime > 100,000 on prep/cook fields instead of asking for > 100,000 total time.
+	const combinedOverflow = validateRecipeDraftFields({
+		...structuredClone(base),
+		prepTime: 60_000,
+		cookTime: 50_000,
+		time: 100_000
+	});
+	assert.equal(combinedOverflow.hasErrors, true);
+	assert.match(combinedOverflow.prepTime, /under 100,000 minutes/);
+	assert.match(combinedOverflow.cookTime, /under 100,000 minutes/);
+	assert.equal(combinedOverflow.time, '');
+
+	// Rendered RecipeEditor and RecipeImport expose accessible prep/cook/total error states.
+	const hookedEditor = injectScriptHook(
+		readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8'),
+		`(globalThis as any).__onEditorPrepInit?.({ markSubmitted() { submitted = true; } });`
+	);
+	const editorCompiled = compileServerModule(
+		'src/lib/components/RecipeEditor.svelte',
+		hookedEditor,
+		{ './FormField.svelte': formFieldMod, ...dialogPrimitivesMap }
+	);
+	editorCompiled.sandbox.__onEditorPrepInit = (api: { markSubmitted: () => void }) =>
+		api.markSubmitted();
+	const invalidRecipe = { ...structuredClone(base), prepTime: 20, cookTime: 20, time: 30 };
+	const editorHtml = render(editorCompiled.exports.default, {
+		props: {
+			recipe: invalidRecipe,
+			mode: 'edit',
+			canUploadCover: false,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	const editorTags = assertValidRenderedAccessibility(editorHtml, 'RecipeEditor prep+cook > time');
+	assert.equal(getTagById(editorTags, 'editor-prep-time')?.attrs['aria-invalid'], 'false');
+	assert.equal(getTagById(editorTags, 'editor-cook-time')?.attrs['aria-invalid'], 'false');
+	assert.equal(getTagById(editorTags, 'editor-time')?.attrs['aria-invalid'], 'true');
+
+	const hookedImport = injectScriptHook(
+		readFileSync('src/lib/components/RecipeImport.svelte', 'utf8'),
+		`(globalThis as any).__onImportPrepInit?.({ markSubmitted() { draftSubmitted = true; } });`
+	);
+	const importCompiled = compileServerModule(
+		'src/lib/components/RecipeImport.svelte',
+		hookedImport,
+		{ './FormField.svelte': formFieldMod }
+	);
+	importCompiled.sandbox.__onImportPrepInit = (api: { markSubmitted: () => void }) =>
+		api.markSubmitted();
+	const importHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				draft: { ...structuredClone(base), prepTime: -1, cookTime: 25, time: 20 },
+				reviewingDraft: true
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const importTags = assertValidRenderedAccessibility(importHtml, 'RecipeImport prepTime invalid');
+	assert.equal(getTagById(importTags, 'import-prep-time')?.attrs['aria-invalid'], 'true');
+	assert.equal(getTagById(importTags, 'import-cook-time')?.attrs['aria-invalid'], 'false');
+});
+
 test('RecipeEditor and RecipeImport validate note/section caps, wire aria-describedby, track dirty edits, and persist normalized optional fields', async () => {
 	const base = structuredClone(createInitialState().recipes[0]);
 	base.ingredients[0] = {
@@ -2412,6 +2559,7 @@ test('RecipeEditor and RecipeImport validate note/section caps, wire aria-descri
 		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/import-session.ts': importSessionMod,
+		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
 			dialogMotion: () => ({}),
@@ -3102,6 +3250,7 @@ function compileClientScriptModule(
 		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
@@ -3959,6 +4108,7 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
