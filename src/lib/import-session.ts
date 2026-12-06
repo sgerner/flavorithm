@@ -9,10 +9,12 @@ import {
 import type { AppState, Recipe } from '#lib/types.ts';
 
 export const MAX_IMPORT_TEXT_LENGTH = 20_000;
+export const MAX_IMPORT_ADJUSTMENTS_LENGTH = 2_000;
 
 export type ImportSession = {
 	url: string;
 	text: string;
+	adjustments?: string;
 	photo: string;
 	photoName: string;
 	draft: Recipe | null;
@@ -49,6 +51,7 @@ export function cloneImportSession(session: ImportSession): ImportSession {
 	return {
 		url: session.url,
 		text: session.text,
+		...(session.adjustments !== undefined ? { adjustments: session.adjustments } : {}),
 		photo: session.photo,
 		photoName: session.photoName,
 		draft,
@@ -63,6 +66,7 @@ export function hasUnsavedImportContent(session: ImportSession): boolean {
 	return Boolean(
 		session.url.trim() ||
 		session.text.trim() ||
+		session.adjustments?.trim() ||
 		session.photo ||
 		session.draft !== null ||
 		session.assumptions.length > 0
@@ -109,6 +113,7 @@ export function replaceImportSessionWithUrl(
 		hasUnsavedImportContent(current) &&
 		(current.url !== url ||
 			Boolean(current.text.trim()) ||
+			Boolean(current.adjustments?.trim()) ||
 			Boolean(current.photo) ||
 			current.draft !== null ||
 			current.assumptions.length > 0);
@@ -148,6 +153,7 @@ export function clearImportSourceInPlace(session: ImportSession): void {
 	invalidateImportSessionUndo(session);
 	session.url = '';
 	session.text = '';
+	session.adjustments = '';
 	session.photo = '';
 	session.photoName = '';
 	delete session.skipPhotoCover;
@@ -190,6 +196,7 @@ function stableImportReplacementSnapshot(session: ImportSession): string {
 	return stableKitchenSnapshot({
 		url: cloned.url,
 		text: cloned.text,
+		adjustments: cloned.adjustments ?? '',
 		photo: cloned.photo,
 		photoName: cloned.photoName,
 		skipPhotoCover: cloned.skipPhotoCover,

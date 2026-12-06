@@ -117,6 +117,7 @@ const DESTRUCTIVE_UI_ACTIONS = new Set<Extract<ButlerCommand, { type: 'ui' }>['a
 function createLookupState(kitchen: AppState): LookupState {
 	const initialMealCountByRecipe = new Map<string, number>();
 	for (const meal of kitchen.meals) {
+		if (!meal.recipeId) continue;
 		initialMealCountByRecipe.set(
 			meal.recipeId,
 			(initialMealCountByRecipe.get(meal.recipeId) ?? 0) + 1
@@ -327,8 +328,8 @@ export function reconcileButlerUndoViews(
 		const appliedMeal = appliedMeals.get(mealId);
 		if (!prevMeal && appliedMeal) return true;
 		if (revertedMealIds.has(mealId)) return true;
-		if (prevMeal && revertedRecipeIds.has(prevMeal.recipeId)) return true;
-		if (appliedMeal && revertedRecipeIds.has(appliedMeal.recipeId)) return true;
+		if (prevMeal?.recipeId && revertedRecipeIds.has(prevMeal.recipeId)) return true;
+		if (appliedMeal?.recipeId && revertedRecipeIds.has(appliedMeal.recipeId)) return true;
 		return false;
 	};
 	const clearCookingMeal = isMealStale(view.cookingMealId);
@@ -483,7 +484,9 @@ export function buildButlerActions(
 				break;
 			case 'meal.upsert':
 				share(index, `meal:${command.meal.id}`);
-				mealCommands.push({ index, recipeId: command.meal.recipeId });
+				if (command.meal.recipeId) {
+					mealCommands.push({ index, recipeId: command.meal.recipeId });
+				}
 				break;
 			case 'meal.delete':
 			case 'meal.complete':
@@ -497,8 +500,13 @@ export function buildButlerActions(
 				share(index, `shopping:${command.id}`);
 				break;
 			case 'shopping.generate':
-				if (planIndex === undefined) planIndex = index;
-				else join(index, planIndex);
+				if (command.recipeId !== undefined) {
+					share(index, `recipe:${command.recipeId}`);
+				} else if (planIndex === undefined) {
+					planIndex = index;
+				} else {
+					join(index, planIndex);
+				}
 				break;
 			case 'preferences.update':
 				share(index, 'preferences');
@@ -516,6 +524,7 @@ export function buildButlerActions(
 		commands.forEach((command, index) => {
 			if (
 				index !== planIndex &&
+				!(command.type === 'shopping.generate' && command.recipeId !== undefined) &&
 				isButlerKitchenMutation(command) &&
 				(!hasCompletion || !isPantryWrite(command))
 			) {
@@ -545,6 +554,7 @@ export function buildButlerActions(
 					(command.type === 'meal.upsert' ? command.meal.id : command.id) === meal.id
 			);
 		for (const { index } of touching) {
+			if (!meal.recipeId) continue;
 			for (const recipeIndex of recipeChanges.get(meal.recipeId) ?? []) join(index, recipeIndex);
 		}
 	}
@@ -718,7 +728,9 @@ export function buildButlerActions(
 		} else if (mealPlanScope) {
 			const scopeRecipeIds = new Set<string>();
 			for (const meal of kitchen.meals) {
-				if (dateInMealPlanScope(meal.date, mealPlanScope)) scopeRecipeIds.add(meal.recipeId);
+				if (meal.recipeId && dateInMealPlanScope(meal.date, mealPlanScope)) {
+					scopeRecipeIds.add(meal.recipeId);
+				}
 			}
 			commands.forEach((candidate, candidateIndex) => {
 				if (candidate.type === 'meal.upsert') {
@@ -727,8 +739,8 @@ export function buildButlerActions(
 						dateInMealPlanScope(candidate.meal.date, mealPlanScope) ||
 						dateInMealPlanScope(existing?.date, mealPlanScope)
 					) {
-						scopeRecipeIds.add(candidate.meal.recipeId);
-						if (existing) scopeRecipeIds.add(existing.recipeId);
+						if (candidate.meal.recipeId) scopeRecipeIds.add(candidate.meal.recipeId);
+						if (existing?.recipeId) scopeRecipeIds.add(existing.recipeId);
 						if (
 							recipeTouchesIngredient(candidate.meal.recipeId) ||
 							recipeTouchesIngredient(existing?.recipeId)
@@ -739,7 +751,7 @@ export function buildButlerActions(
 				} else if (candidate.type === 'meal.delete' || candidate.type === 'meal.complete') {
 					const existing = kitchen.meals.find((meal) => meal.id === candidate.id);
 					if (dateInMealPlanScope(existing?.date, mealPlanScope)) {
-						if (existing) scopeRecipeIds.add(existing.recipeId);
+						if (existing?.recipeId) scopeRecipeIds.add(existing.recipeId);
 						if (recipeTouchesIngredient(existing?.recipeId)) {
 							addDependent(candidateIndex);
 						}
@@ -762,7 +774,7 @@ export function buildButlerActions(
 		} else if (sourceKey.startsWith('meal:')) {
 			const mealId = sourceKey.split(':')[1] ?? '';
 			const existingMeal = kitchen.meals.find((meal) => meal.id === mealId);
-			if (existingMeal) {
+			if (existingMeal?.recipeId) {
 				for (const recipeIndex of recipeChanges.get(existingMeal.recipeId) ?? [])
 					addDependent(recipeIndex);
 			}
@@ -883,7 +895,14 @@ function resolveCompletionTarget(
 			: undefined;
 	}
 	const targetMeal = state.meals.find((item) => item.id === command.id);
-	if (!targetMeal || targetMeal.completedAt) return undefined;
+	if (
+		!targetMeal ||
+		targetMeal.completedAt ||
+		!targetMeal.recipeId ||
+		typeof targetMeal.servings !== 'number'
+	) {
+		return undefined;
+	}
 	const recipe = state.recipes.find((item) => item.id === targetMeal.recipeId);
 	return recipe ? { recipe, servings: targetMeal.servings } : undefined;
 }
@@ -920,9 +939,11 @@ function stepSimulatedKitchen(
 			break;
 		case 'meal.upsert': {
 			const previous = meals.find((item) => item.id === entry.meal.id);
-			const nextMeal = previous?.completedAt
-				? { ...entry.meal, completedAt: previous.completedAt }
-				: { ...entry.meal, completedAt: undefined };
+			const { completedAt: _completedAt, ...baseMeal } = entry.meal;
+			const nextMeal: Meal =
+				previous?.completedAt && baseMeal.recipeId
+					? { ...baseMeal, completedAt: previous.completedAt }
+					: baseMeal;
 			meals = previous
 				? meals.map((item) => (item.id === nextMeal.id ? nextMeal : item))
 				: [...meals, nextMeal];
@@ -1108,7 +1129,7 @@ function makeAction(
 		};
 	}
 	const plan =
-		commands.some((command) => command.type === 'shopping.generate') ||
+		commands.some((command) => command.type === 'shopping.generate' && !command.recipeId) ||
 		(commands.some((command) => command.type === 'meal.upsert') &&
 			commands.some((command) => command.type === 'recipe.upsert'));
 	const descriptions = evaluated.map((entry) => entry.description);
@@ -1291,16 +1312,21 @@ export function previewButlerCommand(
 				? kitchen.meals.find((item) => item.id === mealData.id)
 				: undefined;
 		const recipeId = typeof mealData.recipeId === 'string' ? mealData.recipeId : undefined;
-		const title = findBatchRecipe(recipeId)?.title ?? 'Meal';
+		const noteText =
+			typeof mealData.note === 'string' ? mealData.note.trim() || undefined : undefined;
+		const recipeTitle = findBatchRecipe(recipeId)?.title;
+		const title = recipeTitle ?? noteText ?? 'Meal';
 		const servings = typeof mealData.servings === 'number' ? mealData.servings : undefined;
 		const requestedLeftovers =
 			typeof mealData.leftoverServings === 'number' ? mealData.leftoverServings : undefined;
-		const leftovers = existing?.completedAt
-			? clampLeftovers(requestedLeftovers ?? existing.leftoverServings, servings)
-			: undefined;
+		const leftovers =
+			existing?.completedAt && recipeId
+				? clampLeftovers(requestedLeftovers ?? existing.leftoverServings, servings)
+				: undefined;
 		return [
 			title,
 			`Meal: ${String(mealData.slot ?? '')} · ${String(mealData.date ?? '')}${servings !== undefined ? ` · ${servings} servings` : ''}`,
+			recipeTitle && noteText ? `Note: ${noteText}` : '',
 			leftovers !== undefined ? `Leftover servings: ${leftovers}` : ''
 		]
 			.filter(Boolean)
@@ -1309,7 +1335,7 @@ export function previewButlerCommand(
 	if (type === 'meal.delete') {
 		const mealId = typeof record?.id === 'string' ? record.id : undefined;
 		const meal = findBatchMeal(mealId);
-		const title = findBatchRecipe(meal?.recipeId)?.title ?? 'Meal';
+		const title = findBatchRecipe(meal?.recipeId)?.title ?? meal?.note ?? 'Meal';
 		return [title, meal ? `Meal: ${meal.slot} · ${meal.date}` : 'Remove from meal plan']
 			.filter(Boolean)
 			.join('\n');
@@ -1357,6 +1383,19 @@ export function previewButlerCommand(
 			.join('\n');
 	}
 	if (type === 'shopping.generate') {
+		const recipeId = typeof record?.recipeId === 'string' ? record.recipeId : undefined;
+		if (recipeId) {
+			const recipe = findBatchRecipe(recipeId);
+			const title = recipe?.title ?? recipeId;
+			const servings = typeof record?.servings === 'number' ? record.servings : recipe?.servings;
+			return [
+				'Shopping list',
+				`Recipe: ${title}`,
+				servings !== undefined ? `Servings: ${servings}` : ''
+			]
+				.filter(Boolean)
+				.join('\n');
+		}
 		const startDate = typeof record?.startDate === 'string' ? record.startDate : undefined;
 		const endDate = typeof record?.endDate === 'string' ? record.endDate : undefined;
 		const weekStart = typeof record?.weekStart === 'string' ? record.weekStart : undefined;
@@ -1375,7 +1414,7 @@ export function previewButlerCommand(
 	const mealTarget = findBatchMeal(target);
 	const name =
 		findBatchRecipe(target)?.title ??
-		(mealTarget ? findBatchRecipe(mealTarget.recipeId)?.title : undefined) ??
+		(mealTarget ? (findBatchRecipe(mealTarget.recipeId)?.title ?? mealTarget.note) : undefined) ??
 		kitchen.pantry.find((item) => item.id === target)?.name ??
 		kitchen.shopping.find((item) => item.id === target)?.name;
 	return [name, format(command)].filter(Boolean).join('\n') || 'Kitchen update';
@@ -1577,6 +1616,15 @@ function formatCommandDetail(
 					lookup.deletedMeals
 				);
 				const existing = exists ? findMeal(command.meal.id, lookup) : undefined;
+				if (!command.meal.recipeId) {
+					const verb = exists ? 'Update note' : 'Schedule note';
+					const noteLabel = cleanInline(command.meal.note ?? command.meal.id);
+					const servingsSuffix =
+						command.meal.servings !== undefined
+							? ` · ${command.meal.servings} serving${command.meal.servings === 1 ? '' : 's'}`
+							: '';
+					return `${verb}: ${noteLabel} · ${command.meal.slot} · ${command.meal.date}${servingsSuffix}`;
+				}
 				const verb = exists ? 'Update meal' : 'Schedule meal';
 				const recipeTitle = cleanInline(
 					findRecipe(command.meal.recipeId, lookup)?.title ?? command.meal.recipeId
@@ -1591,13 +1639,26 @@ function formatCommandDetail(
 					leftovers !== undefined
 						? ` · ${leftovers} leftover serving${leftovers === 1 ? '' : 's'}`
 						: '';
-				return `${verb}: ${recipeTitle} · ${command.meal.slot} · ${command.meal.date} · ${command.meal.servings} serving${command.meal.servings === 1 ? '' : 's'}${leftoverSuffix}`;
+				const noteSuffix = command.meal.note ? ` · Note: ${cleanInline(command.meal.note)}` : '';
+				const servingsSuffix =
+					command.meal.servings !== undefined
+						? ` · ${command.meal.servings} serving${command.meal.servings === 1 ? '' : 's'}`
+						: '';
+				return `${verb}: ${recipeTitle} · ${command.meal.slot} · ${command.meal.date}${servingsSuffix}${leftoverSuffix}${noteSuffix}`;
 			}
 			case 'meal.delete': {
 				const meal = findMeal(command.id, lookup);
 				if (!meal) return `Remove meal: ${cleanInline(command.id)}`;
+				if (!meal.recipeId) {
+					const noteLabel = cleanInline(meal.note ?? meal.id);
+					return `Remove note: ${noteLabel} · ${meal.slot} · ${meal.date}`;
+				}
 				const recipeTitle = cleanInline(findRecipe(meal.recipeId, lookup)?.title ?? meal.recipeId);
-				return `Remove meal: ${recipeTitle} · ${meal.slot} · ${meal.date} · ${meal.servings} serving${meal.servings === 1 ? '' : 's'}`;
+				const servingsSuffix =
+					meal.servings !== undefined
+						? ` · ${meal.servings} serving${meal.servings === 1 ? '' : 's'}`
+						: '';
+				return `Remove meal: ${recipeTitle} · ${meal.slot} · ${meal.date}${servingsSuffix}`;
 			}
 			case 'meal.complete': {
 				const meal = findMeal(command.id, lookup);
@@ -1605,8 +1666,17 @@ function formatCommandDetail(
 				if (!meal) {
 					return `Complete meal: ${cleanInline(command.id)} · ${deductNote} · ${leftoverDetail}`;
 				}
-				const recipeTitle = cleanInline(findRecipe(meal.recipeId, lookup)?.title ?? meal.recipeId);
-				return `Complete meal: ${recipeTitle} · ${meal.slot} · ${meal.date} · ${meal.servings} serving${meal.servings === 1 ? '' : 's'} · ${deductNote} · ${leftoverDetail}`;
+				const recipeTitle = cleanInline(
+					(meal.recipeId ? findRecipe(meal.recipeId, lookup)?.title : undefined) ??
+						meal.recipeId ??
+						meal.note ??
+						meal.id
+				);
+				const servingsSuffix =
+					meal.servings !== undefined
+						? ` · ${meal.servings} serving${meal.servings === 1 ? '' : 's'}`
+						: '';
+				return `Complete meal: ${recipeTitle} · ${meal.slot} · ${meal.date}${servingsSuffix} · ${deductNote} · ${leftoverDetail}`;
 			}
 			case 'shopping.upsert': {
 				const item = command.item;
@@ -1631,6 +1701,18 @@ function formatCommandDetail(
 				return `Remove shopping item: ${cleanInline(item.name)} · ${cleanInline(`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`)}`;
 			}
 			case 'shopping.generate': {
+				if (command.recipeId) {
+					const recipe = findRecipe(command.recipeId, lookup);
+					const recipeTitle = cleanInline(recipe?.title ?? command.recipeId);
+					const servings = command.servings ?? recipe?.servings;
+					return [
+						`Update shopping list: ${recipeTitle}`,
+						servings !== undefined ? `${servings} serving${servings === 1 ? '' : 's'}` : '',
+						'refresh from recipe and pantry'
+					]
+						.filter(Boolean)
+						.join(' · ');
+				}
 				const rangeLabel =
 					command.startDate && command.endDate
 						? command.startDate === command.endDate
@@ -1741,13 +1823,22 @@ function describe(
 			return { label: 'Remove item', title: name, summary: 'Remove from pantry.' };
 		}
 		case 'meal.upsert': {
-			const recipe = findRecipe(command.meal.recipeId, lookup);
 			const exists = hasExistingRecord(
 				command.meal.id,
 				lookup.initialMeals,
 				lookup.proposedMeals,
 				lookup.deletedMeals
 			);
+			if (!command.meal.recipeId) {
+				return {
+					label: exists ? 'Update note' : 'Schedule note',
+					title: command.meal.note ?? 'Meal note',
+					summary: `${command.meal.slot} · ${command.meal.date}${
+						command.meal.servings !== undefined ? ` · ${command.meal.servings} servings` : ''
+					}`
+				};
+			}
+			const recipe = findRecipe(command.meal.recipeId, lookup);
 			const existing = exists ? findMeal(command.meal.id, lookup) : undefined;
 			const leftovers = existing?.completedAt
 				? clampLeftovers(
@@ -1758,23 +1849,31 @@ function describe(
 			return {
 				label: exists ? 'Update meal' : 'Schedule meal',
 				title: recipe?.title ?? 'Meal',
-				summary: `${command.meal.slot} · ${command.meal.date} · ${command.meal.servings} servings${
-					leftovers !== undefined ? ` · ${formatLeftovers(leftovers)}` : ''
+				summary: `${command.meal.slot} · ${command.meal.date}${
+					command.meal.servings !== undefined ? ` · ${command.meal.servings} servings` : ''
+				}${leftovers !== undefined ? ` · ${formatLeftovers(leftovers)}` : ''}${
+					command.meal.note ? ` · ${truncateInline(command.meal.note, 48)}` : ''
 				}`
 			};
 		}
 		case 'meal.delete': {
 			const meal = findMeal(command.id, lookup);
-			const title = (meal ? findRecipe(meal.recipeId, lookup)?.title : undefined) ?? 'Meal';
+			const title =
+				(meal?.recipeId ? findRecipe(meal.recipeId, lookup)?.title : undefined) ??
+				meal?.note ??
+				'Meal';
 			return {
-				label: 'Remove meal',
+				label: meal && !meal.recipeId ? 'Remove note' : 'Remove meal',
 				title,
 				summary: meal ? `${meal.slot} · ${meal.date}` : 'Remove from meal plan.'
 			};
 		}
 		case 'meal.reopen': {
 			const meal = findMeal(command.id, lookup);
-			const title = (meal ? findRecipe(meal.recipeId, lookup)?.title : undefined) ?? 'Meal';
+			const title =
+				(meal?.recipeId ? findRecipe(meal.recipeId, lookup)?.title : undefined) ??
+				meal?.note ??
+				'Meal';
 			return {
 				label: 'Reopen meal',
 				title,
@@ -1785,7 +1884,10 @@ function describe(
 		}
 		case 'meal.complete': {
 			const meal = findMeal(command.id, lookup);
-			const title = (meal ? findRecipe(meal.recipeId, lookup)?.title : undefined) ?? 'Meal';
+			const title =
+				(meal?.recipeId ? findRecipe(meal.recipeId, lookup)?.title : undefined) ??
+				meal?.note ??
+				'Meal';
 			const { deductNote, leftoverSummary } = formatMealCompletionNotes(command, meal?.servings);
 			return {
 				label: 'Complete meal',
@@ -1811,7 +1913,22 @@ function describe(
 			const name = findShoppingItem(command.id, lookup)?.name ?? 'Shopping item';
 			return { label: 'Remove item', title: name, summary: 'Remove from shopping list.' };
 		}
-		case 'shopping.generate':
+		case 'shopping.generate': {
+			if (command.recipeId) {
+				const recipe = findRecipe(command.recipeId, lookup);
+				const recipeTitle = recipe?.title ?? command.recipeId;
+				const servings = command.servings ?? recipe?.servings;
+				return {
+					label: 'Update shopping list',
+					title: 'Shopping list',
+					summary: [
+						recipeTitle,
+						servings !== undefined ? `${servings} ${servings === 1 ? 'serving' : 'servings'}` : ''
+					]
+						.filter(Boolean)
+						.join(' · ')
+				};
+			}
 			return {
 				label: 'Update shopping list',
 				title: 'Shopping list',
@@ -1824,6 +1941,7 @@ function describe(
 							? `Week of ${command.weekStart}`
 							: 'Refresh from your meal plan and pantry.'
 			};
+		}
 		case 'preferences.update':
 			return {
 				label: 'Update preferences',
