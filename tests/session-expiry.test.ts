@@ -150,6 +150,7 @@ function injectPageHook(svelteSource: string): string {
 		set pantryInput(value: string) { pantryInput = value; },
 		set shoppingText(value: string) { shoppingText = value; },
 		set pickerQuery(value: string) { pickerQuery = value; },
+		set householdNameDraft(value: string) { householdNameDraft = value; },
 		set authMode(value: 'login' | 'register') { authMode = value; },
 		set name(value: string) { name = value; },
 		set email(value: string) { email = value; },
@@ -171,6 +172,9 @@ function injectPageHook(svelteSource: string): string {
 		retrySync,
 		refreshAuth,
 		reconnectKitchen,
+		revalidateKitchen,
+		syncKitchenNow,
+		saveHouseholdName,
 		openSettings,
 		authenticate,
 		logout,
@@ -232,6 +236,7 @@ type SessionPageApi = {
 	pantryInput: string;
 	shoppingText: string;
 	pickerQuery: string;
+	householdNameDraft: string;
 	authMode: 'login' | 'register';
 	name: string;
 	email: string;
@@ -251,6 +256,9 @@ type SessionPageApi = {
 	retrySync: (prefer?: 'local' | 'remote', expectedEtag?: string | null) => Promise<void>;
 	refreshAuth: () => Promise<any>;
 	reconnectKitchen: () => Promise<void>;
+	revalidateKitchen: (options?: { force?: boolean }) => Promise<void>;
+	syncKitchenNow: () => Promise<void>;
+	saveHouseholdName: (event?: Event) => Promise<void>;
 	openSettings: (focusModel?: boolean) => Promise<void>;
 	authenticate: (event: SubmitEvent) => Promise<void>;
 	logout: () => Promise<void>;
@@ -968,6 +976,19 @@ function createPageInstance(
 			await api.addPickerNote();
 			await settleAsyncWork();
 		},
+		async revalidateKitchen(options?: { force?: boolean }) {
+			await api.revalidateKitchen(options);
+			await settleAsyncWork();
+		},
+		async syncKitchenNow() {
+			await api.syncKitchenNow();
+			await settleAsyncWork();
+		},
+		async saveHouseholdName(name: string) {
+			api.householdNameDraft = name;
+			await api.saveHouseholdName({ preventDefault: () => {} } as unknown as Event);
+			await settleAsyncWork();
+		},
 		async shareMealPlan() {
 			await api.shareMealPlan();
 			await settleAsyncWork();
@@ -1227,6 +1248,7 @@ test('real +page.svelte local session expiry locks household view, pauses auto-s
 		assert.equal(app.documentTheme, 'terracotta');
 		assert.equal(app.documentDark, true);
 		const accountUser = structuredClone(JSON.parse(JSON.stringify(app.user)) as User);
+		accountUser.householdName = 'Ada Lovelace’s household';
 
 		// Stage offline household edits BEFORE session expiry so pending edits exist under accountUser.
 		app.online = false;
@@ -1340,6 +1362,7 @@ test('real +page.svelte local session expiry locks household view, pauses auto-s
 			/<button class="primary" type="button">Sign in to unlock<\/button>/
 		);
 		assert.doesNotMatch(renderedSyncStatus.body, /Back up my changes/);
+		assert.doesNotMatch(renderedSyncStatus.body, /Sync now/);
 		assert.doesNotMatch(renderedSyncStatus.body, /bread flour/);
 
 		// Household editing and export entrypoints are gated while locked and never stage post-expiry edits or download household data.
@@ -1393,6 +1416,21 @@ test('real +page.svelte local session expiry locks household view, pauses auto-s
 		const mealsBeforePickerNote = app.kitchen.meals.length;
 		await app.addPickerNote('Thai takeout');
 		assert.equal(app.kitchen.meals.length, mealsBeforePickerNote);
+		assert.equal(app.modal, 'auth');
+		assert.equal(app.toast, guestMod.HOUSEHOLD_LOCKED_EDIT_MESSAGE);
+
+		await app.revalidateKitchen();
+		await app.revalidateKitchen({ force: true });
+		assert.equal(app.autoSyncCount, syncCountBefore);
+
+		app.modal = '';
+		await app.syncKitchenNow();
+		assert.equal(app.autoSyncCount, syncCountBefore);
+		assert.equal(app.modal, 'auth');
+		assert.equal(app.toast, guestMod.HOUSEHOLD_LOCKED_EDIT_MESSAGE);
+
+		app.modal = '';
+		await app.saveHouseholdName('Renamed While Locked');
 		assert.equal(app.modal, 'auth');
 		assert.equal(app.toast, guestMod.HOUSEHOLD_LOCKED_EDIT_MESSAGE);
 

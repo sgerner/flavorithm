@@ -1022,6 +1022,7 @@ test('/api/ai parses AIRequestSchema and parseDataImage once across personal, Ho
 			async (input, init) => {
 				const url =
 					typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+				if (url === 'https://models.dev/api.json') return Response.json({});
 				if (new URL(url).pathname.endsWith('/models')) {
 					return Response.json({
 						models: [
