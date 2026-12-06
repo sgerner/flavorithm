@@ -1,6 +1,5 @@
-import { COVER_PATH } from '#lib/cover-upload.ts';
+import { COVER_PATH, formatRecipeQuantity, hasZeroNutrition, MAX_RECIPES } from '#lib/domain.ts';
 import { evaluateRecipeConflicts, hasActiveDietaryRestrictions } from '#lib/discovery.ts';
-import { formatRecipeQuantity } from '#lib/domain.ts';
 import { validateRecipeDraftFields } from '#lib/form-validation.ts';
 import { prefersReducedMotion } from '#lib/motion.ts';
 import {
@@ -33,7 +32,7 @@ import {
 import type { PickerOption } from '#lib/search-picker.ts';
 import type { Preferences, Recipe } from '#lib/types.ts';
 
-export const MAX_RECIPES = 250;
+export { hasZeroNutrition, MAX_RECIPES };
 export const DEFAULT_RECIPE_FILTER = 'For you';
 export const PANTRY_RECIPE_FILTER = 'From my pantry';
 export const COPY_RECIPE_SUFFIX = ' (Copy)';
@@ -816,18 +815,6 @@ const nutritionConflictLabels: [keyof Recipe['nutrition'], string][] = [
 	['sugar', 'Sugar'],
 	['protein', 'Protein']
 ];
-export function hasZeroNutrition(nutrition: Recipe['nutrition']): boolean {
-	return (
-		nutrition.calories === 0 &&
-		nutrition.fat === 0 &&
-		nutrition.saturatedFat === 0 &&
-		nutrition.sodium === 0 &&
-		nutrition.carbs === 0 &&
-		nutrition.fiber === 0 &&
-		nutrition.sugar === 0 &&
-		nutrition.protein === 0
-	);
-}
 
 export function createBlankRecipe(id: string = crypto.randomUUID()): Recipe {
 	return {
