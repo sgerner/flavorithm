@@ -978,6 +978,8 @@ function createReactivePage(options?: {
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/AccountDialogs.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/SearchPicker.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
