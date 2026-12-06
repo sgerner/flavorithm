@@ -571,6 +571,7 @@ try {
 
 		await cdp.eval(`(() => {
 			window.__suppressStateWrites = true;
+			document.querySelector('.flavor-dialog:not([inert]) button[aria-label="Close dialog"]')?.click();
 			document.querySelector('#butler-panel button[aria-label="Close dialog"]')?.click();
 			Array.from(document.querySelectorAll('.shopping-filters button'))
 				.find((b) => b.textContent?.includes('Show all'))
@@ -838,6 +839,13 @@ try {
 		'id' in (generatedSpinach ?? {}),
 		false,
 		'Generate /api/ai payload must strip client-internal pantry id (#183)'
+	);
+	await cdp.eval(
+		`document.querySelector('.flavor-dialog:not([inert]) button[aria-label="Close dialog"]')?.click()`
+	);
+	await cdp.waitFor(
+		`!document.querySelector('.flavor-dialog:not([inert])')`,
+		'Generate dialog closed'
 	);
 
 	// =========================================================================

@@ -289,13 +289,14 @@ Give the process a persistent writable volume for `FLAVORITHM_DB_PATH`; the defa
 | `npm start`                   | Run the built app with `server.mjs`.                                                                                                                           |
 | `npm run test:smoke`          | Start the built app with an isolated in-memory database and exercise production HTTP routes. Build first.                                                      |
 | `npm run test:browser`        | Run headless Chrome CDP checks (`scripts/browser-test.mjs`) for pantry, shopping, and keyboard focus flows. Build first.                                       |
+| `npm run test:voice-browser`  | Opt-in local Chromium check for voice capture recovery, Settings/sign-in handoffs, and shopping/pantry dictation. Build first.                                 |
 | `npm run seed:dev`            | Create a disposable prefilled local demo account; see [development fixtures](docs/dev-fixtures.md).                                                            |
 | `npm run auth:reset-password` | Reset a local account password from the terminal and revoke active sessions.                                                                                   |
 | `npm run readiness`           | Check deployment configuration without printing credentials.                                                                                                   |
 | `npm run format:check`        | Check Prettier formatting without changing files.                                                                                                              |
 | `npm run format`              | Format the repository with Prettier.                                                                                                                           |
 
-The automated tests cover application logic and use mocked provider/network responses. They do not make live AI, Brave Search, Resend, or ChatGPT requests. Browser behavior such as camera selection, speech recognition, installation prompts, and a real reverse-proxy deployment depends on the user's browser and hosting environment.
+The automated `npm test` suite covers application logic and uses mocked provider/network responses without launching a browser or making live AI, Brave Search, Resend, or ChatGPT requests. Run `npm run test:voice-browser` locally after `npm run build` (with a local Chrome/Chromium binary) to verify end-to-end voice capture recovery and dictation UI flows; live camera selection, speech recognition services, installation prompts, and real reverse-proxy behavior still depend on the user's browser and hosting environment.
 
 ## Troubleshooting
 

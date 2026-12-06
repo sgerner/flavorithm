@@ -36,7 +36,7 @@ import {
 } from './kitchen-workflows.ts';
 import { MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
 import type { Ingredient, Meal, Recipe, ShoppingItem } from './types.ts';
-import { parseQuickShoppingItems } from './voice-capture.ts';
+import { parseQuickShoppingItems, type QuickShoppingParseResult } from './voice-capture.ts';
 
 export {
 	countRemainingShoppingItems,
@@ -223,11 +223,14 @@ export function countPurchasedItems(shopping: readonly ShoppingItem[]): number {
 export function addQuickShoppingItems(
 	shopping: ShoppingItem[],
 	rawText: string,
-	splitVoiceInput: boolean
+	splitOrParse: boolean | ((raw: string) => QuickShoppingParseResult) = false
 ): { cleared: boolean; notice?: string } {
 	const raw = rawText.trim();
 	if (!raw) return { cleared: false };
-	const parsed = parseQuickShoppingItems(raw, { split: splitVoiceInput });
+	const parsed =
+		typeof splitOrParse === 'function'
+			? splitOrParse(raw)
+			: parseQuickShoppingItems(raw, { split: splitOrParse });
 	if (parsed.error) return { cleared: false, notice: parsed.error };
 	const additions = parsed.items;
 	if (!additions.length) return { cleared: false };

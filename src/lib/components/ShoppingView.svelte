@@ -59,6 +59,7 @@
 		visibleShoppingRows,
 		scanBusy = false,
 		voiceBusy,
+		voiceBlocking = false,
 		showVoiceBanner = false,
 		voiceSession,
 		commitInlineEdits,
@@ -66,6 +67,8 @@
 		onAnnounceFilter,
 		onExportList,
 		onDictateShopping,
+		onShoppingInput,
+		onWarmVoice,
 		onMovePurchasedToPantry,
 		onBrowseRecipes,
 		onAddQuickItem,
@@ -90,6 +93,7 @@
 		visibleShoppingRows?: ShoppingViewRow[];
 		scanBusy?: boolean;
 		voiceBusy: boolean;
+		voiceBlocking?: boolean;
 		showVoiceBanner?: boolean;
 		voiceSession?: Snippet;
 		commitInlineEdits: () => void;
@@ -97,6 +101,8 @@
 		onAnnounceFilter?: () => void;
 		onExportList: () => void;
 		onDictateShopping: () => void;
+		onShoppingInput?: (value: string) => void;
+		onWarmVoice?: () => void;
 		onMovePurchasedToPantry: () => void;
 		onBrowseRecipes: () => void;
 		onAddQuickItem?: () => void;
@@ -425,7 +431,11 @@
 				maxlength="2000"
 				bind:value={shoppingText}
 				oninput={() => {
-					if (!shoppingText.trim()) shoppingVoiceInput = false;
+					if (onShoppingInput) {
+						onShoppingInput(shoppingText);
+					} else if (!shoppingText.trim()) {
+						shoppingVoiceInput = false;
+					}
 				}}
 			/><button
 				bind:this={shoppingMicButton}
@@ -434,10 +444,17 @@
 				aria-label="Dictate shopping items"
 				aria-disabled={scanBusy || voiceBusy || undefined}
 				use:busyAction={scanBusy || voiceBusy}
+				onpointerenter={() => onWarmVoice?.()}
+				onfocusin={() => onWarmVoice?.()}
 				onclick={() => {
 					if (!scanBusy && !voiceBusy) onDictateShopping();
 				}}><Mic size={18} /></button
-			><button type="submit" class="text-button">Add</button>
+			><button
+				type="submit"
+				class="text-button"
+				disabled={voiceBusy && !shoppingText.trim()}
+				use:busyAction={voiceBlocking}>Add</button
+			>
 		</form>
 		{#each resolvedRows as row (row.item.id)}{@const item = row.item}
 			<div

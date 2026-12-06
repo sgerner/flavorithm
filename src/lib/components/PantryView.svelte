@@ -67,6 +67,7 @@
 		scanBusy,
 		busy,
 		voiceBusy,
+		voiceBlocking = false,
 		commitInlineEdits,
 		onSyncCategoryOverflow,
 		onAnnounceFilter,
@@ -75,6 +76,7 @@
 		onFreshKitchen,
 		onScanClick,
 		onDictate,
+		onWarmVoice,
 		onUseFirst,
 		onCookFromPantry,
 		onStartEdit,
@@ -97,6 +99,7 @@
 		scanBusy: boolean;
 		busy: boolean;
 		voiceBusy: boolean;
+		voiceBlocking?: boolean;
 		commitInlineEdits: () => void;
 		onSyncCategoryOverflow?: () => void;
 		onAnnounceFilter?: (debounced?: boolean) => void;
@@ -105,6 +108,7 @@
 		onFreshKitchen: () => void;
 		onScanClick: () => void;
 		onDictate: () => void;
+		onWarmVoice?: () => void;
 		onCancelScan?: () => void;
 		onUseFirst: (items: AppState['pantry']) => void;
 		onCookFromPantry: () => void;
@@ -662,14 +666,16 @@
 			class="secondary"
 			type="button"
 			aria-busy={scanBusy}
-			use:busyAction={scanBusy || busy || voiceBusy}
+			use:busyAction={scanBusy || busy || voiceBlocking}
 			onclick={() => {
-				if (!scanBusy && !busy && !voiceBusy) onScanClick();
+				if (!scanBusy && !busy && !voiceBlocking) onScanClick();
 			}}><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
 		><button
 			class="secondary"
 			type="button"
 			use:busyAction={scanBusy || busy || voiceBusy}
+			onpointerenter={() => onWarmVoice?.()}
+			onfocusin={() => onWarmVoice?.()}
 			onclick={() => {
 				if (!scanBusy && !busy && !voiceBusy) onDictate();
 			}}><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button

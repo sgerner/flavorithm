@@ -44,6 +44,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
 import * as listEditorsMod from '../src/lib/list-editors.ts';
 import * as plannerMod from '../src/lib/planner.ts';
@@ -60,6 +61,7 @@ import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import type { ResumeDialog } from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
 
 const userA: User = {
 	id: 'user-a',
@@ -144,11 +146,100 @@ test('hasAIConnection enforces sign-in, model selection, and active key or ChatG
 		}),
 		false
 	);
+
+	// Thinking budget readiness checks
+	const budgetReasoning = {
+		supportsReasoning: true,
+		kind: 'budget' as const,
+		budgetMin: 1024,
+		budgetMax: 16384
+	};
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: true, budgetTokens: 2048 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning
+		}),
+		true
+	);
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: true, budgetTokens: 50000 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning
+		}),
+		false
+	);
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: true, budgetTokens: 512 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning
+		}),
+		false
+	);
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: true, budgetTokens: 1024.5 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning
+		}),
+		false
+	);
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: false, budgetTokens: 50000 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning
+		}),
+		true
+	);
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: true, budgetTokens: 2048 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning,
+			hasInvalidSettings: true
+		}),
+		false
+	);
 });
 
 test('resolvePostSetupAction chains Settings when AI is unready and resumes all five workflows when ready', () => {
 	assert.equal(resolvePostSetupAction(null, false), 'none');
 	assert.equal(resolvePostSetupAction(null, true), 'none');
+	assert.equal(resolvePostSetupAction(null, false, true), 'settings');
+	assert.equal(resolvePostSetupAction(null, true, true), 'settings');
 
 	const continuations: PendingAIContinuation[] = [
 		{ kind: 'import' },
@@ -161,6 +252,8 @@ test('resolvePostSetupAction chains Settings when AI is unready and resumes all 
 	for (const continuation of continuations) {
 		assert.equal(resolvePostSetupAction(continuation, false), 'settings');
 		assert.equal(resolvePostSetupAction(continuation, true), 'resume');
+		assert.equal(resolvePostSetupAction(continuation, false, true), 'settings');
+		assert.equal(resolvePostSetupAction(continuation, true, true), 'settings');
 	}
 
 	assert.equal(
@@ -577,14 +670,38 @@ function injectContinuationHook(svelteSource: string): string {
 		set runtimeLogoutUrl(value: string | null) { runtimeLogoutUrl = value; },
 		get authMetadataLoaded() { return authMetadataLoaded; },
 		set authMetadataLoaded(value: boolean) { authMetadataLoaded = value; },
+		get settingsSubmitted() { return settingsSubmitted; },
+		set settingsSubmitted(value: boolean) { settingsSubmitted = value; },
+		get aiBudgetInvalid() { return aiBudgetInvalid; },
+		set aiBudgetInvalid(value: boolean) { aiBudgetInvalid = value; },
+		get profileName() { return profileName; },
+		set profileName(value: string) { profileName = value; },
+		get profileSubmitted() { return profileSubmitted; },
+		get newPassword() { return newPassword; },
+		set newPassword(value: string) { newPassword = value; },
+		get passwordSubmitted() { return passwordSubmitted; },
+		get voiceProvider() { return voice.provider; },
+		set voiceProvider(value: 'auto' | 'browser' | 'local' | 'groq' | 'deepgram') { voiceController.setProvider(value); },
+		get voiceModel() { return voice.model; },
+		set voiceModel(value: string) { voiceController.setModel(value); },
+		get voiceApiKey() { return voice.apiKey; },
+		set voiceApiKey(value: string) { voiceController.setApiKey(value); },
+		get providers() { return providers; },
+		set providers(value: any[]) { providers = value; },
+		get dialogEl() { return dialogEl; },
+		set dialogEl(value: HTMLDivElement) { dialogEl = value; },
+		get error() { return error; },
+		set error(value: string) { error = value; },
 		get toastMessage() { return statusStore.state.toast?.message ?? ''; },
 		get toastUndo() {
 			return statusStore.state.toast?.undo ? () => { runToastUndo(statusOwner); } : null;
 		},
 		get toastActionLabel() { return statusStore.state.toast?.actionLabel ?? 'Undo'; },
 		get editingShoppingId() { return editingShoppingId; },
-		get error() { return error; },
-		set error(value: string) { error = value; },
+		get generatedBatch() { return generatedBatch; },
+		set generatedBatch(value: any) { generatedBatch = value; },
+		get pendingNutrition() { return pendingNutrition; },
+		set pendingNutrition(value: any) { pendingNutrition = value; },
 		get busy() { return busy; },
 		set busy(value: boolean) { busy = value; },
 		get generateBusy() { return generateBusy; },
@@ -623,6 +740,9 @@ function injectContinuationHook(svelteSource: string): string {
 		restoreAIContinuation,
 		dismissAIContinuation,
 		finishSettings,
+		openSettings,
+		changeConnection,
+		confirmSettings,
 		closeDialog,
 		useFirstIngredients,
 		cookFromPantry,
@@ -641,12 +761,17 @@ function injectContinuationHook(svelteSource: string): string {
 		get generateAllergies() { return generateAllergies; },
 		set generateAllergies(value: string) { generateAllergies = value; },
 		generate,
+		cancelGenerate,
+		saveGeneratedBatch,
+		discardGeneratedBatch,
 		internetSearch,
 		askButler,
-		openSettings,
 		openImportAISettings,
 		captureImport,
 		refreshNutrition,
+		cancelNutrition,
+		applyStagedNutrition,
+		discardStagedNutrition,
 		openRecipeEditor,
 		saveEditedRecipe,
 		scan,
@@ -662,12 +787,17 @@ function injectContinuationHook(svelteSource: string): string {
 		dictate,
 		dictateRecipe,
 		dictateShopping,
-		startDictation,
-		retryVoiceTranscription,
-		get voiceTarget() { return voiceTarget; },
-		set voiceTarget(value: any) { voiceTarget = value; },
-		setVoiceCapture(value: any) { voiceCapture = value; },
+		startDictation: (target: any) => voiceController.start(target),
+		retryVoiceTranscription: () => voiceController.retry(),
+		get voiceTarget() { return voice.target; },
+		set voiceTarget(value: any) {
+			voiceController.setStateForTest({ target: value, retained: Boolean(value) });
+		},
+		setVoiceCapture(value: any) {
+			voiceController.setStateForTest({ capture: value });
+		},
 		setRecipeEditor(value: any) { recipeEditor = value; },
+		setRecipeImportComponent(value: any) { RecipeImportComponent = value; },
 		addIngredients,
 		startPantryEdit,
 		savePantryEdit,
@@ -751,11 +881,24 @@ type PageContinuationApi = {
 	runtimeAuthMode: 'local' | 'oidc' | 'proxy' | 'invalid' | null;
 	runtimeLogoutUrl: string | null;
 	authMetadataLoaded: boolean;
+	settingsSubmitted: boolean;
+	aiBudgetInvalid: boolean;
+	profileName: string;
+	readonly profileSubmitted: boolean;
+	newPassword: string;
+	readonly passwordSubmitted: boolean;
+	voiceProvider: 'auto' | 'browser' | 'local' | 'groq' | 'deepgram';
+	voiceModel: string;
+	voiceApiKey: string;
+	providers: any[];
+	dialogEl: HTMLDivElement;
+	error: string;
 	readonly toastMessage: string;
 	readonly toastUndo: (() => void) | null;
 	readonly toastActionLabel: string;
 	readonly editingShoppingId: string;
-	error: string;
+	generatedBatch: importSessionMod.GeneratedRecipeBatch;
+	pendingNutrition: { recipeId: string; nutrition: Recipe['nutrition'] } | null;
 	busy: boolean;
 	readonly generateBusy: boolean;
 	readonly nutritionBusy: boolean;
@@ -789,6 +932,9 @@ type PageContinuationApi = {
 	restoreAIContinuation: () => Promise<void>;
 	dismissAIContinuation: () => void;
 	finishSettings: () => void;
+	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
+	changeConnection: (providerId?: string) => Promise<void>;
+	confirmSettings: () => Promise<void>;
 	closeDialog: () => void;
 	useFirstIngredients: (items?: AppState['pantry']) => void;
 	cookFromPantry: () => void;
@@ -804,6 +950,9 @@ type PageContinuationApi = {
 	generateDiet: string;
 	generateAllergies: string;
 	generate: () => Promise<void>;
+	cancelGenerate: (clearBatch?: boolean) => void;
+	saveGeneratedBatch: () => void;
+	discardGeneratedBatch: () => void;
 	internetSearch: (event?: SubmitEvent) => Promise<void>;
 	askButler: (
 		message: string,
@@ -811,13 +960,15 @@ type PageContinuationApi = {
 		signal?: AbortSignal,
 		recipeDrafts?: Recipe[]
 	) => Promise<{ reply: string; commands: unknown[] } | null>;
-	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
 	openImportAISettings: () => void;
 	captureImport: (
 		input: { url?: string; prompt: string; image?: string },
 		signal: AbortSignal
 	) => Promise<unknown>;
 	refreshNutrition: () => Promise<void>;
+	cancelNutrition: (clearStaged?: boolean) => void;
+	applyStagedNutrition: () => void;
+	discardStagedNutrition: () => void;
 	openRecipeEditor: (recipe: Recipe) => void;
 	saveEditedRecipe: (updated: Recipe, options?: unknown) => { status: string };
 	scan: (event: Event) => Promise<void>;
@@ -839,6 +990,7 @@ type PageContinuationApi = {
 		handleEscape?: (event: KeyboardEvent) => void;
 		requestCancel?: () => Promise<void> | void;
 	}) => void;
+	setRecipeImportComponent: (value: unknown) => void;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
 	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
@@ -952,6 +1104,7 @@ function createReactivePage(options?: {
 		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/DisclosureButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
@@ -973,6 +1126,7 @@ function createReactivePage(options?: {
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-actions.ts': butlerActionsMod,
@@ -980,6 +1134,7 @@ function createReactivePage(options?: {
 		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
@@ -990,7 +1145,6 @@ function createReactivePage(options?: {
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/DisclosureButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/HostAIDefault.svelte': { __esModule: true, default: noopComponent },
@@ -1005,6 +1159,7 @@ function createReactivePage(options?: {
 		'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/PantryView.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ShoppingView.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
 			__esModule: true,
@@ -1824,6 +1979,444 @@ test('handleWindowKeydown Escape dismisses one UI layer at a time instead of cle
 	}
 });
 
+test('generate stages candidates without mutating kitchen or forcing discover, saves only selected items with 250-cap check, and supports snapshot-checked undo', async () => {
+	let aiSignals: AbortSignal[] = [];
+	const generatedCandidates = [
+		makeRecipe('gen-1', 'Smoky Chickpea Skillet'),
+		makeRecipe('gen-2', 'Herbed Orzo Salad')
+	];
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				if (init?.signal) aiSignals.push(init.signal);
+				return new Response(JSON.stringify({ recipes: generatedCandidates }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.includes('/api/models')) {
+				return new Response(
+					JSON.stringify({
+						providers: [
+							{
+								id: 'openai',
+								name: 'OpenAI',
+								configured: false,
+								models: [{ id: 'gpt-5', name: 'GPT-5', vision: true }]
+							}
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(JSON.stringify({ ok: true, state: null, user: userA }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+	try {
+		const { api } = harness;
+		api.user = { ...userA };
+		api.kitchen.preferences.usePersonalAI = true;
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-5';
+		api.apiKey = 'sk-personal-test';
+		const baselineRecipe = makeRecipe('base-1', 'Existing Soup');
+		api.kitchen.recipes = [baselineRecipe];
+		api.page = 'planner';
+		api.modal = 'generate';
+		api.prompt = 'high-protein Mediterranean dinner';
+
+		await api.generate();
+
+		assert.equal(aiSignals.length, 1);
+		assert.equal(aiSignals[0]?.aborted, false);
+		// Must NOT mutate kitchen.recipes or redirect page to 'discover' before approval
+		assert.deepEqual(
+			api.kitchen.recipes.map((item) => item.id),
+			['base-1']
+		);
+		assert.equal(api.page, 'planner');
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.generatedBatch.reviewing, true);
+		assert.equal(api.generatedBatch.candidates.length, 2);
+		assert.deepEqual(api.generatedBatch.selectedIds, ['gen-1', 'gen-2']);
+
+		// Select only gen-1
+		api.generatedBatch.selectedIds = importSessionMod.toggleGeneratedCandidate(
+			api.generatedBatch.selectedIds,
+			'gen-2'
+		);
+		assert.deepEqual(api.generatedBatch.selectedIds, ['gen-1']);
+
+		// Enforce 250-recipe cap inline without losing staged batch
+		api.kitchen.recipes = Array.from({ length: 250 }, (_, idx) =>
+			makeRecipe(`full-${idx}`, `Full ${idx}`)
+		);
+		api.saveGeneratedBatch();
+		assert.match(api.error, /250 recipes/);
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.generatedBatch.reviewing, true);
+
+		// Restore room and save selected candidate
+		api.kitchen.recipes = [baselineRecipe];
+		api.saveGeneratedBatch();
+		assert.equal(api.error, '');
+		assert.equal(api.modal, '');
+		assert.equal(api.page, 'planner');
+		assert.deepEqual(
+			api.kitchen.recipes.map((item) => item.id),
+			['gen-1', 'base-1']
+		);
+		assert.equal(api.kitchen.recipes[0]?.saved, true);
+		assert.ok(api.toastUndo, 'expected Undo callback after saving generated batch');
+
+		// Undo restores kitchen.recipes, prompt, and reopens modal='generate' with staged batch
+		api.prompt = '';
+		api.toastUndo!();
+		assert.deepEqual(
+			api.kitchen.recipes.map((item) => item.id),
+			['base-1']
+		);
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.generatedBatch.reviewing, true);
+		assert.equal(api.generatedBatch.candidates.length, 2);
+		assert.deepEqual(api.generatedBatch.selectedIds, ['gen-1']);
+		assert.equal(api.prompt, 'high-protein Mediterranean dinner');
+
+		// Save again, mutate kitchen before Undo, and verify conservative stale-snapshot rejection
+		api.saveGeneratedBatch();
+		assert.ok(api.toastUndo);
+		api.kitchen.pantry = [
+			{ id: 'p-1', name: 'Lemon', quantity: 2, unit: 'each', category: 'Produce' }
+		];
+		api.toastUndo!();
+		assert.equal(
+			api.toastMessage,
+			'Your kitchen changed again. Review the current values before editing.'
+		);
+		assert.deepEqual(
+			api.kitchen.recipes.map((item) => item.id),
+			['gen-1', 'base-1']
+		);
+		assert.equal(api.kitchen.pantry.length, 1);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('Cancel, Escape, closeDialog, logout, deleteAccount, and household transitions abort active generate without error toasts or recipe writes', async () => {
+	let activeSignal: AbortSignal | undefined;
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				activeSignal = init?.signal ?? undefined;
+				return await new Promise<Response>((_resolve, reject) => {
+					const onAbort = () =>
+						reject(new DOMException('The operation was aborted.', 'AbortError'));
+					if (init?.signal?.aborted) {
+						onAbort();
+						return;
+					}
+					init?.signal?.addEventListener('abort', onAbort, { once: true });
+				});
+			}
+			if (url.endsWith('/api/household')) {
+				return new Response(JSON.stringify({ ok: true, members: [], invites: [] }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.includes('/api/models')) {
+				return new Response(
+					JSON.stringify({
+						providers: [
+							{
+								id: 'openai',
+								name: 'OpenAI',
+								configured: false,
+								models: [{ id: 'gpt-5', name: 'GPT-5', vision: true }]
+							}
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					user: null,
+					state: null,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+	try {
+		const { api } = harness;
+		const configureReadyUser = () => {
+			api.user = { ...userA };
+			api.kitchen.preferences.usePersonalAI = true;
+			api.kitchen.preferences.provider = 'openai';
+			api.kitchen.preferences.model = 'gpt-5';
+			api.apiKey = 'sk-personal-test';
+			api.kitchen.recipes = [makeRecipe('keep-1', 'Keep Dish')];
+			api.page = 'planner';
+			api.modal = 'generate';
+			api.prompt = 'cozy autumn squash';
+		};
+
+		// 1. Clicking Cancel while generating
+		configureReadyUser();
+		const runCancel = api.generate();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.generateBusy, true);
+		api.cancelGenerate(false);
+		await runCancel;
+		assert.equal(activeSignal?.aborted, true);
+		assert.equal(api.generateBusy, false);
+		assert.equal(api.toastMessage, '');
+		assert.equal(api.error, '');
+		assert.equal(api.prompt, 'cozy autumn squash');
+		assert.deepEqual(
+			api.kitchen.recipes.map((r) => r.id),
+			['keep-1']
+		);
+
+		// 2. Pressing Escape while generating keeps Meal planner active and prompt intact
+		configureReadyUser();
+		const runEscape = api.generate();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		await runEscape;
+		assert.equal(activeSignal?.aborted, true);
+		assert.equal(api.modal, '');
+		assert.equal(api.page, 'planner');
+		assert.equal(api.prompt, 'cozy autumn squash');
+		assert.equal(api.toastMessage, '');
+
+		// 3. Calling closeDialog() while generating
+		configureReadyUser();
+		const runClose = api.generate();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		api.closeDialog();
+		await runClose;
+		assert.equal(activeSignal?.aborted, true);
+		assert.equal(api.toastMessage, '');
+		assert.equal(api.prompt, 'cozy autumn squash');
+
+		// 4. logout() aborts active generate and clears staged batch
+		configureReadyUser();
+		api.generatedBatch = importSessionMod.stageGeneratedRecipes([
+			makeRecipe('staged-1', 'Staged Dish')
+		]);
+		const runLogout = api.generate();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		await api.logout();
+		await runLogout;
+		assert.equal(activeSignal?.aborted, true);
+		assert.equal(api.generatedBatch.candidates.length, 0);
+		assert.equal(api.generatedBatch.reviewing, false);
+
+		// 5. deleteAccount() aborts active generate and clears staged batch
+		configureReadyUser();
+		api.generatedBatch = importSessionMod.stageGeneratedRecipes([
+			makeRecipe('staged-2', 'Staged Dish 2')
+		]);
+		api.deletePassword = 'TestablePassword123!';
+		const runDelete = api.generate();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		await api.deleteAccount({ preventDefault: () => {} } as unknown as SubmitEvent);
+		await runDelete;
+		assert.equal(activeSignal?.aborted, true);
+		assert.equal(api.generatedBatch.candidates.length, 0);
+
+		// 6. leaveHousehold() aborts active generate and clears staged batch
+		configureReadyUser();
+		api.generatedBatch = importSessionMod.stageGeneratedRecipes([
+			makeRecipe('staged-3', 'Staged Dish 3')
+		]);
+		const runLeave = api.generate();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		await api.leaveHousehold();
+		await runLeave;
+		assert.equal(activeSignal?.aborted, true);
+		assert.equal(api.generatedBatch.candidates.length, 0);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('refreshNutrition validates flat NutritionSchema, stages diff for captured recipe.id, aborts on Cancel/Escape/recipe switch, and supports snapshot-checked undo', async () => {
+	let pendingMode = false;
+	let activeSignal: AbortSignal | undefined;
+	const flatNutritionResponse: Recipe['nutrition'] = {
+		calories: 510,
+		fat: 19,
+		saturatedFat: 4,
+		sodium: 430,
+		carbs: 55,
+		fiber: 8,
+		sugar: 5,
+		protein: 28
+	};
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				activeSignal = init?.signal ?? undefined;
+				if (pendingMode) {
+					return await new Promise<Response>((_resolve, reject) => {
+						const onAbort = () =>
+							reject(new DOMException('The operation was aborted.', 'AbortError'));
+						if (init?.signal?.aborted) {
+							onAbort();
+							return;
+						}
+						init?.signal?.addEventListener('abort', onAbort, { once: true });
+					});
+				}
+				return new Response(JSON.stringify(flatNutritionResponse), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.includes('/api/models')) {
+				return new Response(
+					JSON.stringify({
+						providers: [
+							{
+								id: 'openai',
+								name: 'OpenAI',
+								configured: false,
+								models: [{ id: 'gpt-5', name: 'GPT-5', vision: true }]
+							}
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(JSON.stringify({ ok: true, state: null, user: userA }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+	try {
+		const { api } = harness;
+		api.user = { ...userA };
+		api.kitchen.preferences.usePersonalAI = true;
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-5';
+		api.apiKey = 'sk-personal-test';
+
+		const pasta = { ...makeRecipe('pasta-1', 'Garlic Pasta'), nutritionStale: true };
+		const soup = { ...makeRecipe('soup-2', 'Miso Soup'), nutritionStale: false };
+		const originalPastaNutrition = structuredClone(pasta.nutrition);
+		const originalSoupNutrition = structuredClone(soup.nutrition);
+		api.kitchen.recipes = [pasta, soup];
+
+		// 1. Cancel button aborts active refreshNutrition silently
+		pendingMode = true;
+		api.selected = api.kitchen.recipes[0]!;
+		const runCancel = api.refreshNutrition();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.nutritionBusy, true);
+		api.cancelNutrition(false);
+		await runCancel;
+		assert.equal(activeSignal?.aborted, true);
+		assert.equal(api.nutritionBusy, false);
+		assert.equal(api.toastMessage, '');
+		assert.deepEqual(api.kitchen.recipes[0]?.nutrition, originalPastaNutrition);
+
+		// 2. Escape dismisses RecipeDetail and aborts active refreshNutrition silently
+		api.selected = api.kitchen.recipes[0]!;
+		const runEscape = api.refreshNutrition();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		await runEscape;
+		assert.equal(activeSignal?.aborted, true);
+		assert.equal(api.selected, null);
+		assert.equal(api.toastMessage, '');
+
+		// 3. Switching recipes while refreshNutrition runs aborts silently without cross-recipe mutation
+		api.selected = api.kitchen.recipes[0]!;
+		const runSwitch = api.refreshNutrition();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		api.selected = api.kitchen.recipes[1]!;
+		svelte.flushSync();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		await runSwitch;
+		assert.equal(activeSignal?.aborted, true);
+		assert.equal(api.toastMessage, '');
+		assert.equal(api.pendingNutrition, null);
+		assert.deepEqual(api.kitchen.recipes[0]?.nutrition, originalPastaNutrition);
+		assert.deepEqual(api.kitchen.recipes[1]?.nutrition, originalSoupNutrition);
+
+		// 4. Flat NutritionSchema response stages diff for captured recipe.id without mutating until Apply estimate
+		pendingMode = false;
+		api.selected = api.kitchen.recipes[0]!;
+		await api.refreshNutrition();
+		assert.equal(api.nutritionBusy, false);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingNutrition)), {
+			recipeId: 'pasta-1',
+			nutrition: flatNutritionResponse
+		});
+		assert.deepEqual(JSON.parse(JSON.stringify(api.selected?.nutrition)), originalPastaNutrition);
+		assert.equal(api.selected?.nutritionStale, true);
+
+		// Apply estimate updates kitchen.recipes + selected, clears nutritionStale, and registers snapshot-checked Undo
+		api.applyStagedNutrition();
+		assert.equal(api.pendingNutrition, null);
+		assert.deepEqual(
+			JSON.parse(JSON.stringify(api.kitchen.recipes[0]?.nutrition)),
+			flatNutritionResponse
+		);
+		assert.equal(api.kitchen.recipes[0]?.nutritionStale, false);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.selected?.nutrition)), flatNutritionResponse);
+		assert.equal(api.selected?.nutritionStale, false);
+		assert.ok(api.toastUndo, 'expected Undo callback after applying nutrition estimate');
+
+		// Undo restores prior nutrition + nutritionStale and re-stages the estimate
+		api.toastUndo!();
+		assert.deepEqual(
+			JSON.parse(JSON.stringify(api.kitchen.recipes[0]?.nutrition)),
+			originalPastaNutrition
+		);
+		assert.equal(api.kitchen.recipes[0]?.nutritionStale, true);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.selected?.nutrition)), originalPastaNutrition);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingNutrition)), {
+			recipeId: 'pasta-1',
+			nutrition: flatNutritionResponse
+		});
+
+		// Apply again, mutate kitchen before Undo, and verify conservative stale-snapshot guard
+		api.applyStagedNutrition();
+		assert.ok(api.toastUndo);
+		api.kitchen.pantry = [
+			{ id: 'p-olive', name: 'Olive oil', quantity: 1, unit: 'bottle', category: 'Pantry' }
+		];
+		api.toastUndo!();
+		assert.equal(
+			api.toastMessage,
+			'Your kitchen changed again. Review the current values before editing.'
+		);
+		assert.deepEqual(
+			JSON.parse(JSON.stringify(api.kitchen.recipes[0]?.nutrition)),
+			flatNutritionResponse
+		);
+		assert.equal(api.kitchen.pantry.length, 1);
+	} finally {
+		harness.dispose();
+	}
+});
+
 test('captureImport routes URLs with notes and share strings to /api/recipe-import, and RecipeImport HTTP 422 Open Settings recovers via { kind: "import" }', async () => {
 	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
 	const instanceStart = rawImportSource.indexOf('<script lang="ts">');
@@ -2481,6 +3074,325 @@ test('Escape toast dismissal preserves active focus, restores non-inert focus fr
 		action.destroy();
 		assert.equal(resizeDisconnected, 1);
 		assert.equal(docElementStyleProps.has('--toast-clearance'), false);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('confirmSettings blocks Done when AI or Voice settings are invalid, preserves pendingAIContinuation and live theme previews, and allows clean close via X or Escape', async () => {
+	let aiRequestCalls = 0;
+	const harness = createReactivePage({
+		fetchImpl: async (input) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				aiRequestCalls += 1;
+				return new Response(JSON.stringify({ recipes: [] }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+
+	try {
+		const { api } = harness;
+		let focusedCount = 0;
+		api.dialogEl = {
+			querySelector: (selector: string) =>
+				selector.includes('aria-invalid="true"')
+					? {
+							closest: () => null,
+							scrollIntoView: () => {},
+							focus: () => {
+								focusedCount += 1;
+							}
+						}
+					: null
+		} as unknown as HTMLDivElement;
+
+		api.user = { ...userA };
+		api.providers = [
+			{
+				id: 'anthropic',
+				name: 'Anthropic',
+				supported: true,
+				models: [
+					{
+						id: 'claude-sonnet-4-5',
+						name: 'Claude Sonnet 4.5',
+						vision: true,
+						reasoning: {
+							efforts: [],
+							toggle: true,
+							budgetMin: 1024,
+							budgetMax: 16384
+						}
+					}
+				]
+			}
+		];
+		api.kitchen.preferences.provider = 'anthropic';
+		api.kitchen.preferences.model = 'claude-sonnet-4-5';
+		api.kitchen.preferences.reasoning = { enabled: true, budgetTokens: 2048 };
+		api.pendingAIContinuation = { kind: 'generate', prompt: 'Herb roasted salmon' };
+		api.modal = 'settings';
+		await svelte.tick();
+
+		// 1. Missing API key blocks Done, focuses first invalid control, keeps Settings open & continuation intact, suppresses toast
+		api.apiKey = '';
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.settingsSubmitted, true);
+		assert.equal(focusedCount, 1);
+		assert.deepEqual(api.pendingAIContinuation, {
+			kind: 'generate',
+			prompt: 'Herb roasted salmon'
+		});
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
+		assert.equal(aiRequestCalls, 0);
+
+		// 2. Live theme and dark-mode previews still apply while invalid thinking budget draft blocks Done
+		api.apiKey = 'sk-ant-valid';
+		api.aiBudgetInvalid = true;
+		api.kitchen.preferences.theme = 'terracotta';
+		api.kitchen.preferences.dark = true;
+		assert.equal(api.isAIReady(), false);
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(focusedCount, 2);
+		assert.equal(api.kitchen.preferences.theme, 'terracotta');
+		assert.equal(api.kitchen.preferences.dark, true);
+		assert.equal(api.kitchen.preferences.reasoning?.budgetTokens, 2048);
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
+
+		// 3. Cloud voice provider (groq / deepgram) without voice API key blocks Done
+		api.aiBudgetInvalid = false;
+		api.voiceProvider = 'groq';
+		api.voiceModel = 'whisper-large-v3-turbo';
+		api.voiceApiKey = '   ';
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(focusedCount, 3);
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
+
+		// 4. Closing via X (closeDialog) with invalid budget closes cleanly without "Preferences saved." and dismisses unready continuation
+		api.voiceProvider = 'auto';
+		api.aiBudgetInvalid = true;
+		api.closeDialog();
+		await svelte.tick();
+		assert.equal(api.modal, '');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
+		assert.equal(aiRequestCalls, 0);
+
+		// 5. Escape also closes Settings cleanly without "Preferences saved."
+		api.modal = 'settings';
+		await svelte.tick();
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		await svelte.tick();
+		assert.equal(api.modal, '');
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
+
+		// 6. Valid settings allow Done to save and show "Preferences saved." when no continuation is pending
+		api.aiBudgetInvalid = false;
+		api.modal = 'settings';
+		await svelte.tick();
+		await api.confirmSettings();
+		assert.equal(api.modal, '');
+		assert.equal(api.toastMessage, 'Preferences saved.');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('confirmSettings preserves #134 explicit personal-AI selection without credentials, allows reload-safe non-AI Settings saves, and guards openSettings(ai/voice) and #103/#130 account forms', async () => {
+	const recipeImportPayloads: Array<Record<string, unknown>> = [];
+	let serverChatGPT = {
+		configured: true,
+		mode: 'device',
+		host: { model: 'gpt-5.4' } as { model: string } | null,
+		accounts: [] as unknown[]
+	};
+	const providerCatalog = [
+		{
+			id: 'openai',
+			name: 'OpenAI',
+			supported: true,
+			models: [{ id: 'gpt-4o-mini', name: 'GPT-4o mini', vision: true }]
+		},
+		{
+			id: 'anthropic',
+			name: 'Anthropic',
+			supported: true,
+			models: [{ id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', vision: true }]
+		}
+	];
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/auth')) {
+				return new Response(
+					JSON.stringify({
+						user: harness.api?.user ?? null,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/state')) {
+				return new Response(JSON.stringify({ state: harness.api?.kitchen ?? null }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return new Response(JSON.stringify(serverChatGPT), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.includes('/api/models')) {
+				return new Response(JSON.stringify({ providers: providerCatalog }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.endsWith('/api/recipe-import')) {
+				recipeImportPayloads.push(
+					JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+				);
+				return new Response(JSON.stringify({ recipe: makeRecipe('imp-1', 'Toast') }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+
+	try {
+		const { api } = harness;
+		let focusedCount = 0;
+		api.dialogEl = {
+			querySelector: (selector: string) =>
+				selector.includes('aria-invalid="true"')
+					? {
+							closest: () => null,
+							scrollIntoView: () => {},
+							focus: () => {
+								focusedCount += 1;
+							}
+						}
+					: null
+		} as unknown as HTMLDivElement;
+
+		await svelte.tick();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		(harness.storage as unknown as Storage).setItem(
+			`flavorithm-voice:${userA.id}`,
+			JSON.stringify({ provider: 'groq', model: 'whisper-large-v3-turbo' })
+		);
+		api.user = { ...userA };
+		api.apiKey = '';
+		api.voiceApiKey = '';
+		await svelte.tick();
+		assert.equal(api.voiceProvider, 'groq');
+		assert.equal(api.voiceModel, 'whisper-large-v3-turbo');
+
+		// 1. Default without personal-AI override: when Host AI is active and usePersonalAI is unset,
+		//    captureImport routes with Host AI (#134).
+		serverChatGPT = { configured: true, mode: 'device', host: { model: 'gpt-5.4' }, accounts: [] };
+		api.chatGPT = { configured: true, mode: 'device', host: { model: 'gpt-5.4' }, accounts: [] };
+		api.kitchen.preferences.usePersonalAI = undefined;
+		await api.captureImport(
+			{ url: 'https://recipes.example.com/unstructured-ricotta-toast', prompt: '' },
+			new AbortController().signal
+		);
+		assert.deepEqual(recipeImportPayloads.at(-1), {
+			url: 'https://recipes.example.com/unstructured-ricotta-toast',
+			usePersonalAI: false,
+			provider: 'chatgpt',
+			model: 'gpt-5.4',
+			connectionId: aiConnectionsMod.HOST_CONNECTION_ID
+		});
+
+		// 2. Host AI active + signed-in user opens Settings, checks "Use a personal AI connection instead" (#134)
+		//    without personal AI credentials, and clicks Done -> succeeds and sends usePersonalAI: true on import.
+		serverChatGPT = { configured: true, mode: 'device', host: { model: 'gpt-5.4' }, accounts: [] };
+		await api.openSettings(false);
+		await svelte.tick();
+		api.kitchen.preferences.usePersonalAI = true;
+		api.kitchen.preferences.dark = true;
+		await api.confirmSettings();
+		assert.equal(api.modal, '');
+		assert.equal(api.settingsSubmitted, false);
+		assert.equal(api.kitchen.preferences.usePersonalAI, true);
+		assert.equal(api.kitchen.preferences.dark, true);
+		assert.equal(api.toastMessage, 'Preferences saved.');
+
+		await api.captureImport(
+			{ url: 'https://recipes.example.com/unstructured-ricotta-toast', prompt: '' },
+			new AbortController().signal
+		);
+		assert.deepEqual(recipeImportPayloads.at(-1), {
+			url: 'https://recipes.example.com/unstructured-ricotta-toast',
+			usePersonalAI: true
+		});
+
+		// 3. Opening Settings specifically for AI (openSettings(true)) or Voice (openSettings('voice'))
+		//    or actively changing connection requires missing tab-memory API keys before Done.
+		await api.openSettings(true);
+		await svelte.tick();
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.settingsSubmitted, true);
+		assert.equal(focusedCount, 1);
+		api.closeDialog();
+
+		await api.openSettings('voice');
+		await svelte.tick();
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.settingsSubmitted, true);
+		assert.equal(focusedCount, 2);
+		api.closeDialog();
+
+		await api.openSettings(false);
+		await svelte.tick();
+		await api.changeConnection('anthropic');
+		await svelte.tick();
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(focusedCount, 3);
+		api.closeDialog();
+
+		// 4. Dirty invalid #103/#130 Account profile or Change password inputs block Done and surface FormField errors.
+		api.kitchen.preferences.usePersonalAI = false;
+		await api.openSettings(false);
+		await svelte.tick();
+		api.profileName = 'A';
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.profileSubmitted, true);
+		assert.equal(focusedCount, 4);
+
+		api.profileName = userA.name;
+		api.newPassword = 'short';
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.passwordSubmitted, true);
+		assert.equal(focusedCount, 5);
 	} finally {
 		harness.dispose();
 	}
@@ -3307,16 +4219,14 @@ test('dismissing Generate preserves saved preferences and submitting carries the
 				if (body.action === 'nutrition') {
 					return new Response(
 						JSON.stringify({
-							nutrition: {
-								calories: 380,
-								fat: 12,
-								saturatedFat: 6,
-								sodium: 410,
-								carbs: 48,
-								fiber: 9,
-								sugar: 5,
-								protein: 16
-							}
+							calories: 380,
+							fat: 12,
+							saturatedFat: 6,
+							sodium: 410,
+							carbs: 48,
+							fiber: 9,
+							sugar: 5,
+							protein: 16
 						}),
 						{ status: 200, headers: { 'content-type': 'application/json' } }
 					);
@@ -3430,6 +4340,9 @@ test('dismissing Generate preserves saved preferences and submitting carries the
 		api.generateMaxTime = 120;
 		api.generateDiet = 'dairy-free';
 		await api.generate();
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.generatedBatch.reviewing, true);
+		api.saveGeneratedBatch();
 		assert.equal(api.modal, '');
 		assert.equal(aiPayloads.length, 1);
 		assert.equal(aiPayloads[0].action, 'generate');
@@ -3454,6 +4367,10 @@ test('dismissing Generate preserves saved preferences and submitting carries the
 		api.prompt = 'Herb lentil soup';
 		api.generateAllergies = fullBufferedOverride;
 		await api.generate();
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.generatedBatch.reviewing, true);
+		api.saveGeneratedBatch();
+		assert.equal(api.modal, '');
 		assert.equal(aiPayloads.length, 2);
 		assert.equal(aiPayloads[1].preferences.allergies.length, 2_000);
 		assert.equal(aiPayloads[1].preferences.allergies, fullBufferedOverride);
@@ -3646,6 +4563,7 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -3677,11 +4595,13 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/search-picker.ts': searchPickerMod,
@@ -3852,9 +4772,18 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		assert.match(stackedOverEditorHtml, /<div inert(?:\s|>|=)/);
 		assert.match(stackedOverEditorHtml, /3 cloves garlic/);
 
-		// RecipeImport inside modal === 'import' renders Use voice alongside scanBusy prop
+		// RecipeImport inside modal === 'import' renders lazy status before load and Use voice alongside scanBusy prop once loaded
+		const importFallbackHtml = renderPageHtml((api) => {
+			api.user = { ...userA };
+			api.modal = 'import';
+			api.scanBusy = true;
+		});
+		assert.match(importFallbackHtml, /Opening recipe import…/);
 		const importBusyHtml = renderPageHtml((api) => {
 			api.user = { ...userA };
+			api.setRecipeImportComponent(
+				(scanSsrModMap['#lib/components/RecipeImport.svelte'] as { default: unknown }).default
+			);
 			api.modal = 'import';
 			api.scanBusy = true;
 		});
