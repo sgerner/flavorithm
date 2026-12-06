@@ -569,9 +569,8 @@ function sanitizeMeals(value: unknown, fallback: Meal[]): Meal[] {
 	for (let i = 0; i < value.length && result.length < 1_000; i++) {
 		const raw = value[i];
 		if (!isRecord(raw)) continue;
-		const rawRecipeId =
-			typeof raw.recipeId === 'string' && raw.recipeId.trim() ? raw.recipeId.slice(0, 100) : '';
-		const recipeId = rawRecipeId || undefined;
+		const rawRecipeId = typeof raw.recipeId === 'string' ? raw.recipeId.slice(0, 100) : '';
+		const recipeId = rawRecipeId.trim() ? rawRecipeId : undefined;
 		const rawNote = typeof raw.note === 'string' ? raw.note.trim().slice(0, 200) : '';
 		const note = rawNote || undefined;
 		if (!recipeId && !note) continue;

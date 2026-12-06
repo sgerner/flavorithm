@@ -2446,8 +2446,282 @@ export function deductRecipeFromPantry(
 type ShoppingRequirement = {
 	quantityBase: number;
 	mealOrdinal?: number;
+	chronologicalOrdinal?: number;
+	slotRank?: number;
 	canUsePantry: boolean;
+	allocatedBase: number;
+	allocatedOffsetUnits: UnitInfo[];
 };
+
+export type ScopedMealPlanInput = {
+	scopeKey: string;
+	meals: Meal[];
+};
+
+function collectPantryLotsByBucket(
+	pantry: Ingredient[],
+	bucketKeys: ReadonlySet<string>
+): Map<
+	string,
+	Array<{ quantityBase: number; unit: UnitInfo; expiryOrdinal?: number; index: number }>
+> {
+	const pantryByBucket = new Map<
+		string,
+		Array<{ quantityBase: number; unit: UnitInfo; expiryOrdinal?: number; index: number }>
+	>();
+	for (const item of pantry) {
+		if (!Number.isFinite(item.quantity) || !(item.quantity > 0) || !item.unit.trim()) continue;
+		const normalizedName = normalizeName(item.name);
+		const unit = unitInfo(item.unit);
+		const key = `${normalizedName}\u0000${unit.dimension}`;
+		if (!bucketKeys.has(key)) continue;
+		const rawExpires = item.expires?.trim();
+		let expiryOrdinal: number | undefined;
+		if (rawExpires) {
+			const parsedExpiry = parseCalendarDate(rawExpires);
+			if (!parsedExpiry) continue;
+			expiryOrdinal = dateOrdinal(parsedExpiry);
+		}
+		const lots = pantryByBucket.get(key) ?? [];
+		lots.push({
+			quantityBase: item.quantity * unit.factor,
+			unit,
+			expiryOrdinal,
+			index: lots.length
+		});
+		pantryByBucket.set(key, lots);
+	}
+	return pantryByBucket;
+}
+
+function allocateBucketRequirements(
+	requirementsByBucket: ReadonlyMap<string, ShoppingRequirement[]>,
+	pantryByBucket: ReadonlyMap<
+		string,
+		Array<{ quantityBase: number; unit: UnitInfo; expiryOrdinal?: number; index: number }>
+	>
+): void {
+	for (const [key, rawRequirements] of requirementsByBucket) {
+		const lots = (pantryByBucket.get(key) ?? []).sort((a, b) => {
+			const priorityA = a.expiryOrdinal ?? Number.MAX_SAFE_INTEGER;
+			const priorityB = b.expiryOrdinal ?? Number.MAX_SAFE_INTEGER;
+			return priorityA - priorityB || a.index - b.index;
+		});
+		if (lots.length === 0) continue;
+		const requirements = [...rawRequirements].sort((a, b) => {
+			const orderA = a.chronologicalOrdinal ?? a.mealOrdinal ?? Number.MAX_SAFE_INTEGER;
+			const orderB = b.chronologicalOrdinal ?? b.mealOrdinal ?? Number.MAX_SAFE_INTEGER;
+			return orderA - orderB || (a.slotRank ?? 3) - (b.slotRank ?? 3);
+		});
+		for (const requirement of requirements) {
+			if (!requirement.canUsePantry || requirement.mealOrdinal === undefined) continue;
+			let need = requirement.quantityBase;
+			for (const lot of lots) {
+				if (need <= 0) break;
+				if (
+					!(lot.quantityBase > 0) ||
+					(lot.expiryOrdinal !== undefined && lot.expiryOrdinal < requirement.mealOrdinal)
+				)
+					continue;
+				const used = Math.min(need, lot.quantityBase);
+				if (used > 0) {
+					lot.quantityBase -= used;
+					need -= used;
+					requirement.allocatedBase += used;
+					requirement.allocatedOffsetUnits.push(lot.unit);
+				}
+			}
+		}
+	}
+}
+
+function finalizeShoppingBuckets(
+	buckets: Iterable<{
+		name: string;
+		normalizedName: string;
+		units: UnitInfo[];
+		offsetUnits: UnitInfo[];
+		quantityBase: number;
+		pantryBase: number;
+	}>
+): ShoppingItem[] {
+	return [...buckets]
+		.flatMap((bucket) => {
+			const resolved = resolveShoppingQuantity(
+				bucket.quantityBase - bucket.pantryBase,
+				bucket.units,
+				bucket.offsetUnits
+			);
+			if (!resolved) return [];
+			return [
+				{
+					id: `shopping-${bucket.normalizedName.replace(/[^a-z0-9]+/g, '-')}-${resolved.unit.display.replace(/[^a-z0-9]+/g, '-')}`,
+					name: bucket.name,
+					quantity: resolved.quantity,
+					unit: resolved.unit.display,
+					checked: false
+				}
+			];
+		})
+		.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * Allocate usable non-expired pantry lots once in chronological meal order across multiple
+ * active meal-plan scopes, returning generated deficit items per scope key without mutating
+ * or persisting reservation state on `pantry`.
+ */
+export function buildScopedShoppingLists(
+	recipes: Recipe[],
+	pantry: Ingredient[],
+	scopedMeals: ReadonlyArray<ScopedMealPlanInput>,
+	now: Date = new Date()
+): Map<string, ShoppingItem[]> {
+	const result = new Map<string, ShoppingItem[]>();
+	for (const entry of scopedMeals) {
+		result.set(entry.scopeKey, []);
+	}
+	if (recipes.length === 0 || scopedMeals.length === 0) return result;
+
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const todayOrdinal = dateOrdinal(localCalendarDate(safeNow));
+	const recipesById = new Map(recipes.map((recipe) => [recipe.id, recipe]));
+
+	type MealIngredientAllocation = {
+		key: string;
+		name: string;
+		normalizedName: string;
+		unit: UnitInfo;
+		requirement: ShoppingRequirement;
+	};
+
+	const allocationsByMeal = new Map<string | Meal, MealIngredientAllocation[]>();
+	const requirementsByBucket = new Map<string, ShoppingRequirement[]>();
+	const activeBucketKeys = new Set<string>();
+
+	const getMealIdentity = (meal: Meal): string | Meal => {
+		const trimmedId = meal.id.trim();
+		return trimmedId ? trimmedId : meal;
+	};
+
+	for (const { meals } of scopedMeals) {
+		for (const meal of meals) {
+			const identity = getMealIdentity(meal);
+			if (allocationsByMeal.has(identity)) continue;
+			if (
+				meal.recipeId === undefined ||
+				meal.servings === undefined ||
+				!Number.isFinite(meal.servings) ||
+				meal.servings <= 0
+			) {
+				allocationsByMeal.set(identity, []);
+				continue;
+			}
+			const recipe = recipesById.get(meal.recipeId);
+			if (!recipe) {
+				allocationsByMeal.set(identity, []);
+				continue;
+			}
+			const trimmedDate = meal.date.trim();
+			const parsedMealDate = trimmedDate ? parseCalendarDate(trimmedDate) : undefined;
+			const rawMealOrdinal = parsedMealDate ? dateOrdinal(parsedMealDate) : undefined;
+			const mealOrdinal = trimmedDate
+				? rawMealOrdinal !== undefined
+					? Math.max(todayOrdinal, rawMealOrdinal)
+					: undefined
+				: todayOrdinal;
+			const chronologicalOrdinal = trimmedDate ? rawMealOrdinal : todayOrdinal;
+			const slotRank =
+				meal.slot === 'Breakfast' ? 0 : meal.slot === 'Lunch' ? 1 : meal.slot === 'Dinner' ? 2 : 3;
+			const hasServingBaseline = Number.isFinite(recipe.servings) && recipe.servings > 0;
+			const scale = hasServingBaseline ? meal.servings / recipe.servings : 1;
+			const mealAllocations: MealIngredientAllocation[] = [];
+			for (const ingredient of recipe.ingredients) {
+				if (
+					!Number.isFinite(ingredient.quantity) ||
+					!(ingredient.quantity > 0) ||
+					!ingredient.unit.trim()
+				)
+					continue;
+				const normalizedName = normalizeName(ingredient.name);
+				const unit = unitInfo(ingredient.unit);
+				const key = `${normalizedName}\u0000${unit.dimension}`;
+				const requirement: ShoppingRequirement = {
+					quantityBase: ingredient.quantity * scale * unit.factor,
+					mealOrdinal,
+					chronologicalOrdinal,
+					slotRank,
+					canUsePantry: hasServingBaseline && mealOrdinal !== undefined,
+					allocatedBase: 0,
+					allocatedOffsetUnits: []
+				};
+				mealAllocations.push({
+					key,
+					name: ingredient.name.trim(),
+					normalizedName,
+					unit,
+					requirement
+				});
+				activeBucketKeys.add(key);
+				const list = requirementsByBucket.get(key);
+				if (list) list.push(requirement);
+				else requirementsByBucket.set(key, [requirement]);
+			}
+			allocationsByMeal.set(identity, mealAllocations);
+		}
+	}
+
+	if (activeBucketKeys.size === 0) return result;
+
+	const pantryByBucket = collectPantryLotsByBucket(pantry, activeBucketKeys);
+	allocateBucketRequirements(requirementsByBucket, pantryByBucket);
+
+	for (const { scopeKey, meals } of scopedMeals) {
+		if (meals.length === 0) {
+			result.set(scopeKey, []);
+			continue;
+		}
+		const scopeBuckets = new Map<
+			string,
+			{
+				name: string;
+				normalizedName: string;
+				units: UnitInfo[];
+				offsetUnits: UnitInfo[];
+				quantityBase: number;
+				pantryBase: number;
+			}
+		>();
+		const seenMealIdentities = new Set<string | Meal>();
+		for (const meal of meals) {
+			const identity = getMealIdentity(meal);
+			if (seenMealIdentities.has(identity)) continue;
+			seenMealIdentities.add(identity);
+			const mealAllocations = allocationsByMeal.get(identity);
+			if (!mealAllocations || mealAllocations.length === 0) continue;
+			for (const entry of mealAllocations) {
+				const bucket = scopeBuckets.get(entry.key) ?? {
+					name: entry.name,
+					normalizedName: entry.normalizedName,
+					units: [],
+					offsetUnits: [],
+					quantityBase: 0,
+					pantryBase: 0
+				};
+				bucket.units.push(entry.unit);
+				bucket.quantityBase += entry.requirement.quantityBase;
+				bucket.pantryBase += entry.requirement.allocatedBase;
+				if (entry.requirement.allocatedOffsetUnits.length > 0) {
+					bucket.offsetUnits.push(...entry.requirement.allocatedOffsetUnits);
+				}
+				scopeBuckets.set(entry.key, bucket);
+			}
+		}
+		result.set(scopeKey, finalizeShoppingBuckets(scopeBuckets.values()));
+	}
+
+	return result;
+}
 
 /**
  * Build a consolidated shopping list. With no meal plan, each recipe is included
@@ -2511,6 +2785,8 @@ export function buildShoppingList(
 			requirements: ShoppingRequirement[];
 		}
 	>();
+	const requirementsByBucket = new Map<string, ShoppingRequirement[]>();
+	const activeBucketKeys = new Set<string>();
 
 	for (const { recipe, servings, mealOrdinal } of requested) {
 		const hasServingBaseline = Number.isFinite(recipe.servings) && recipe.servings > 0;
@@ -2538,96 +2814,37 @@ export function buildShoppingList(
 			bucket.units.push(unit);
 			const quantityBase = ingredient.quantity * scale * unit.factor;
 			bucket.quantityBase += quantityBase;
-			bucket.requirements.push({
+			const requirement: ShoppingRequirement = {
 				quantityBase,
 				mealOrdinal,
 				// Without a recipe serving baseline, pantry stock cannot prove this request is covered.
-				canUsePantry: hasServingBaseline && mealOrdinal !== undefined
-			});
+				canUsePantry: hasServingBaseline && mealOrdinal !== undefined,
+				allocatedBase: 0,
+				allocatedOffsetUnits: []
+			};
+			bucket.requirements.push(requirement);
 			buckets.set(key, bucket);
+			activeBucketKeys.add(key);
+			const reqList = requirementsByBucket.get(key);
+			if (reqList) reqList.push(requirement);
+			else requirementsByBucket.set(key, [requirement]);
 		}
 	}
 	if (buckets.size === 0) return [];
 
-	const pantryByBucket = new Map<
-		string,
-		Array<{ quantityBase: number; unit: UnitInfo; expiryOrdinal?: number; index: number }>
-	>();
-	for (const item of pantry) {
-		if (!Number.isFinite(item.quantity) || !(item.quantity > 0) || !item.unit.trim()) continue;
-		const normalizedName = normalizeName(item.name);
-		const unit = unitInfo(item.unit);
-		const key = `${normalizedName}\u0000${unit.dimension}`;
-		const bucket = buckets.get(key);
-		if (!bucket) continue;
-		const rawExpires = item.expires?.trim();
-		let expiryOrdinal: number | undefined;
-		if (rawExpires) {
-			const parsedExpiry = parseCalendarDate(rawExpires);
-			if (!parsedExpiry) continue;
-			expiryOrdinal = dateOrdinal(parsedExpiry);
-		}
-		const lots = pantryByBucket.get(key) ?? [];
-		lots.push({
-			quantityBase: item.quantity * unit.factor,
-			unit,
-			expiryOrdinal,
-			index: lots.length
-		});
-		pantryByBucket.set(key, lots);
-	}
+	const pantryByBucket = collectPantryLotsByBucket(pantry, activeBucketKeys);
+	allocateBucketRequirements(requirementsByBucket, pantryByBucket);
 
-	for (const [key, bucket] of buckets) {
-		const lots = (pantryByBucket.get(key) ?? []).sort((a, b) => {
-			const priorityA = a.expiryOrdinal ?? Number.MAX_SAFE_INTEGER;
-			const priorityB = b.expiryOrdinal ?? Number.MAX_SAFE_INTEGER;
-			return priorityA - priorityB || a.index - b.index;
-		});
-		const requirements = [...bucket.requirements].sort((a, b) => {
-			const orderA = a.mealOrdinal ?? Number.MAX_SAFE_INTEGER;
-			const orderB = b.mealOrdinal ?? Number.MAX_SAFE_INTEGER;
-			return orderA - orderB;
-		});
-		for (const requirement of requirements) {
-			if (!requirement.canUsePantry || requirement.mealOrdinal === undefined) continue;
-			let need = requirement.quantityBase;
-			for (const lot of lots) {
-				if (need <= 0) break;
-				if (
-					!(lot.quantityBase > 0) ||
-					(lot.expiryOrdinal !== undefined && lot.expiryOrdinal < requirement.mealOrdinal)
-				)
-					continue;
-				const used = Math.min(need, lot.quantityBase);
-				if (used > 0) {
-					lot.quantityBase -= used;
-					need -= used;
-					bucket.pantryBase += used;
-					bucket.offsetUnits.push(lot.unit);
-				}
+	for (const bucket of buckets.values()) {
+		for (const requirement of bucket.requirements) {
+			bucket.pantryBase += requirement.allocatedBase;
+			if (requirement.allocatedOffsetUnits.length > 0) {
+				bucket.offsetUnits.push(...requirement.allocatedOffsetUnits);
 			}
 		}
 	}
 
-	return [...buckets.values()]
-		.flatMap((bucket) => {
-			const resolved = resolveShoppingQuantity(
-				bucket.quantityBase - bucket.pantryBase,
-				bucket.units,
-				bucket.offsetUnits
-			);
-			if (!resolved) return [];
-			return [
-				{
-					id: `shopping-${bucket.normalizedName.replace(/[^a-z0-9]+/g, '-')}-${resolved.unit.display.replace(/[^a-z0-9]+/g, '-')}`,
-					name: bucket.name,
-					quantity: resolved.quantity,
-					unit: resolved.unit.display,
-					checked: false
-				}
-			];
-		})
-		.sort((a, b) => a.name.localeCompare(b.name));
+	return finalizeShoppingBuckets(buckets.values());
 }
 
 export const MAX_COVER_BYTES = 300_000;

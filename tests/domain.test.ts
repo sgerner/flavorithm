@@ -16,6 +16,7 @@ import {
 	rankRecipes
 } from '../src/lib/discovery.ts';
 import {
+	buildScopedShoppingLists,
 	buildShoppingList,
 	consumeRecipeFromPantry,
 	deductRecipeFromPantry,
@@ -2697,6 +2698,77 @@ test('consumeRecipeFromPantry preserves 6-decimal fractional deduction precision
 	assert.equal(consumed.pantry[0].restockQuantity, 1);
 	assert.equal(consumed.pantry[1].quantity, 10);
 	assert.equal(consumed.pantry[1].restockQuantity, 16);
+});
+
+test('buildScopedShoppingLists allocates usable pantry lots once chronologically across disjoint and overlapping scopes without mutating pantry', () => {
+	const now = new Date('2026-12-07T12:00:00Z');
+	const soup = recipe({
+		id: 'broth-soup',
+		title: 'Winter Broth Soup',
+		servings: 2,
+		ingredients: [{ name: 'vegetable broth', quantity: 2, unit: 'cup' }]
+	});
+	const pantrySnapshot: Ingredient[] = [
+		{ ...pantry('vegetable broth', 2, 'cup', '2026-12-20'), id: 'lot-broth' }
+	];
+	const earlyMeal: Meal = {
+		id: 'm-tue',
+		date: '2026-12-08',
+		slot: 'Dinner',
+		recipeId: soup.id,
+		servings: 2
+	};
+	const lateMeal: Meal = {
+		id: 'm-fri',
+		date: '2026-12-11',
+		slot: 'Dinner',
+		recipeId: soup.id,
+		servings: 2
+	};
+
+	// Forward scope order: early range consumes 2 cups broth, late range emits 2-cup shortage
+	const forward = buildScopedShoppingLists(
+		[soup],
+		pantrySnapshot,
+		[
+			{ scopeKey: 'range:2026-12-07..2026-12-09', meals: [earlyMeal] },
+			{ scopeKey: 'range:2026-12-10..2026-12-13', meals: [lateMeal] }
+		],
+		now
+	);
+	assert.deepEqual(forward.get('range:2026-12-07..2026-12-09'), []);
+	assert.deepEqual(
+		forward.get('range:2026-12-10..2026-12-13')?.map(({ name, quantity, unit }) => ({
+			name,
+			quantity,
+			unit
+		})),
+		[{ name: 'vegetable broth', quantity: 2, unit: 'cup' }]
+	);
+
+	// Reverse scope order still allocates chronologically to earlyMeal (2026-12-08) before lateMeal (2026-12-11)
+	const reversed = buildScopedShoppingLists(
+		[soup],
+		pantrySnapshot,
+		[
+			{ scopeKey: 'range:2026-12-10..2026-12-13', meals: [lateMeal] },
+			{ scopeKey: 'range:2026-12-07..2026-12-09', meals: [earlyMeal] }
+		],
+		now
+	);
+	assert.deepEqual(reversed.get('range:2026-12-07..2026-12-09'), []);
+	assert.deepEqual(
+		reversed.get('range:2026-12-10..2026-12-13')?.map(({ name, quantity, unit }) => ({
+			name,
+			quantity,
+			unit
+		})),
+		[{ name: 'vegetable broth', quantity: 2, unit: 'cup' }]
+	);
+
+	// Ephemeral allocation: pantry lot quantity and keys stay untouched
+	assert.equal(pantrySnapshot[0].quantity, 2);
+	assert.equal('reserved' in pantrySnapshot[0], false);
 });
 
 test('buildShoppingList skips note-only meals and adds zero grocery items for notes', () => {

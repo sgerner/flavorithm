@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import {
+	COVER_UPLOAD_TIMEOUT_MS,
 	MAX_AI_PHOTO_BYTES,
 	MAX_AI_PHOTO_DATA_URL_LENGTH,
 	MAX_AI_PHOTO_EDGE,
 	MAX_AI_PHOTO_INPUT_BYTES,
 	MAX_COVER_BYTES,
+	isCoverUploadAbortError,
 	prepareAIPhoto,
 	prepareCover,
-	prepareCoverFromDataUrl
+	prepareCoverFromDataUrl,
+	uploadCoverBlob
 } from '../src/lib/cover-upload.ts';
 
 type MockOptions = {
@@ -303,4 +306,89 @@ test('prepareCoverFromDataUrl re-encodes attached import data URLs into 1200px J
 		);
 	}
 	assert.equal(invalidState.decodeCalls, 0);
+});
+
+test('uploadCoverBlob enforces 20s timeout, honors caller AbortSignal, and maps HTML 413/502 responses without SyntaxError', async () => {
+	assert.equal(COVER_UPLOAD_TIMEOUT_MS, 20_000);
+	const validCoverPath = `/api/recipe-covers/${'b'.repeat(64)}`;
+	const sampleBlob = new Blob(['jpeg-bytes'], { type: 'image/jpeg' });
+
+	// 1. Valid upload returns validated cover path.
+	const uploaded = await uploadCoverBlob(sampleBlob, {
+		fetchImpl: async (input, init) => {
+			assert.equal(input, '/api/recipe-covers');
+			assert.equal(init?.method, 'POST');
+			assert.ok(init?.signal instanceof AbortSignal);
+			return new Response(JSON.stringify({ image: validCoverPath }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+	assert.equal(uploaded, validCoverPath);
+
+	// 2. HTML 413 and 502 proxy pages map to plain-language errors with zero SyntaxError text.
+	for (const [status, html, pattern] of [
+		[413, '<html><body><h1>413 Request Entity Too Large</h1></body></html>', /too large/i],
+		[
+			502,
+			'<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head></html>',
+			/temporarily unavailable/i
+		]
+	] as const) {
+		await assert.rejects(
+			uploadCoverBlob(sampleBlob, {
+				fetchImpl: async () =>
+					new Response(html, {
+						status,
+						headers: { 'content-type': 'text/html; charset=utf-8' }
+					})
+			}),
+			(err: unknown) => {
+				assert.ok(err instanceof Error);
+				assert.doesNotMatch(err.message, /SyntaxError|Unexpected token/i);
+				assert.match(err.message, pattern);
+				return true;
+			}
+		);
+	}
+
+	// 3. Caller AbortSignal aborts in-flight fetch with AbortError.
+	const callerController = new AbortController();
+	let requestSignalAborted = false;
+	const pendingAbort = uploadCoverBlob(sampleBlob, {
+		signal: callerController.signal,
+		fetchImpl: (_input, init) =>
+			new Promise((_resolve, reject) => {
+				init?.signal?.addEventListener('abort', () => {
+					requestSignalAborted = true;
+					reject(new DOMException('The operation was aborted.', 'AbortError'));
+				});
+			})
+	});
+	callerController.abort();
+	await assert.rejects(pendingAbort, (err: unknown) => {
+		assert.equal(isCoverUploadAbortError(err), true);
+		return true;
+	});
+	assert.equal(requestSignalAborted, true);
+
+	// 4. Timeout aborts stalled upload and surfaces plain timeout message (not AbortError).
+	await assert.rejects(
+		uploadCoverBlob(sampleBlob, {
+			timeoutMs: 25,
+			fetchImpl: (_input, init) =>
+				new Promise((_resolve, reject) => {
+					init?.signal?.addEventListener('abort', () => {
+						reject(new DOMException('The operation was aborted.', 'AbortError'));
+					});
+				})
+		}),
+		(err: unknown) => {
+			assert.ok(err instanceof Error);
+			assert.equal(isCoverUploadAbortError(err), false);
+			assert.match(err.message, /timed out/i);
+			return true;
+		}
+	);
 });

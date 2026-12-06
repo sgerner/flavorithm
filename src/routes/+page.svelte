@@ -78,15 +78,25 @@
 		captureCookUndoSnapshot,
 		defaultPlannerMealDate,
 		defaultPlannerShoppingRange,
+		formatMealPlanIcs,
+		formatMealPlanShareText,
 		hasPlannerMealCapacity,
 		isPastPlannerDate,
+		isPastPlannerWeek,
 		KITCHEN_CHANGED_MESSAGE,
+		maxPlannerShoppingEndDate,
 		MEAL_PLAN_CHANGED_MESSAGE,
 		MEAL_STORAGE_LIMIT_MESSAGE,
 		mealMatchesSnapshot,
+		mealPlanIcsFilename,
+		mealPlanShareFilename,
 		minPlannerMealDate,
+		plannerShoppingRangeInvalidFields,
+		plannerWeekShopLabel,
 		resolveCookMaxServings,
 		resolvePlannerShoppingPreset,
+		scheduledMealsForWeek,
+		syncPlannerShoppingRange,
 		undoCookCompletion,
 		undoEditedMeal,
 		undoScheduledMeal,
@@ -194,6 +204,7 @@
 		matchRecipePantry,
 		MAX_MEALS,
 		MAX_SHOPPING_RANGE_DAYS,
+		mealPlanScopesIntersect,
 		movePurchasesToPantry,
 		msUntilNextLocalMidnight,
 		normalizePantryDraft,
@@ -217,6 +228,7 @@
 		schedulePlannedMeal,
 		setShoppingItemChecked,
 		shopForScope,
+		shopMealPlanScope,
 		shoppingDismissalLimitMessage,
 		snapshotShoppingItem,
 		sortPantryItems,
@@ -278,6 +290,7 @@
 		createBlankRecipe,
 		createDuplicateRecipeDraft,
 		createRecipeSortState,
+		DEFAULT_CARD_TAG_LIMIT,
 		DEFAULT_RECIPE_FILTER,
 		filterRecipes,
 		finalizeManualRecipe,
@@ -285,6 +298,7 @@
 		hasActiveRecipeFilters,
 		hasZeroNutrition,
 		insertRecipes,
+		isRecipeBrowseView,
 		isRecipeCuisineActive,
 		isRecipeTagActive,
 		MAX_RECIPES,
@@ -297,6 +311,7 @@
 		removeRecipeTagFilter,
 		resetRecipeFilterState,
 		resolveRecipeBrowseView,
+		resolveRecipeCardTags,
 		resolveRecipeFacetPickerDisplay,
 		scrollActiveFilterTab,
 		sharePlainText,
@@ -328,7 +343,8 @@
 	import {
 		createLabelDisambiguator,
 		normalizeLabelPart,
-		prefixSafeLabel
+		prefixSafeLabel,
+		shoppingRowLabels
 	} from '#lib/aria-labels.ts';
 	import {
 		bookmarkLabel,
@@ -465,6 +481,8 @@
 	import {
 		containsEmbeddedUrlScheme,
 		extractRecipeUrlFromText,
+		hasBoundaryRecipeAdjustmentDirective,
+		hasOnlyAttributedSourceUrl,
 		parseStructuredRecipeText
 	} from '#lib/recipe-scraper.ts';
 	import {
@@ -616,6 +634,9 @@
 	let filterTabs = $state<HTMLDivElement | null>(null);
 	let filterOverflow = $state(measureFilterTabsOverflow(null));
 	let hasDietaryRestrictions = $derived(hasActiveDietaryRestrictions(kitchen.preferences));
+	let shouldHideConflicts = $derived(
+		isRecipeBrowseView(page) && hideConflictingRecipes && hasDietaryRestrictions
+	);
 	let activeRecipeFilters = $derived(
 		hasActiveRecipeFilters({
 			filter,
@@ -623,8 +644,8 @@
 			showHiddenRecipes,
 			tags: selectedTags,
 			cuisine: selectedCuisine,
-			hideConflictingRecipes:
-				page === 'discover' && hideConflictingRecipes && hasDietaryRestrictions
+
+			hideConflictingRecipes: shouldHideConflicts
 		})
 	);
 	function syncFilterOverflow() {
@@ -698,12 +719,11 @@
 		selectedCuisine = next.cuisine;
 		announceRecipeFilter(false);
 	}
+	let detailBadgeClosing = false;
+	let pendingBadgeChipKey: string | null = null;
 	function applyRecipeBadge(kind: 'tag' | 'cuisine', value: string, fromDetail = false) {
 		const closingDetail = fromDetail || selected !== null;
 		const wasHidden = Boolean(selected?.hidden);
-		if (closingDetail) {
-			closeRecipeDetail();
-		}
 		const next = applyRecipeBadgeFilter({
 			page,
 			state: {
@@ -720,6 +740,9 @@
 			recipeHidden: wasHidden,
 			fallbackView: 'discover'
 		});
+		if (page === 'planner') {
+			recordCalendarScroll();
+		}
 		page = next.view;
 		if (next.crossedViews) {
 			lastActivePill = 'filter';
@@ -731,7 +754,31 @@
 		selectedTags = next.state.tags;
 		selectedCuisine = next.state.cuisine;
 		hideConflictingRecipes = next.state.hideConflictingRecipes;
+		if (closingDetail) {
+			detailBadgeClosing = true;
+			pendingBadgeChipKey =
+				kind === 'cuisine'
+					? next.state.cuisine
+						? `cuisine:${normalizeRecipeFacetKey(next.state.cuisine)}`
+						: null
+					: isRecipeTagActive(next.state.tags, value)
+						? `tag:${normalizeRecipeFacetKey(value)}`
+						: null;
+			closeRecipeDetail();
+		}
 		announceRecipeFilter(false);
+		if (closingDetail && typeof document !== 'undefined') {
+			void tick().then(() => {
+				if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
+				const scrollTarget =
+					document.querySelector<HTMLElement>('.active-recipe-filters') ??
+					document.querySelector<HTMLElement>('.recipe-toolbar');
+				scrollTarget?.scrollIntoView?.({
+					behavior: prefersReducedMotion() ? 'instant' : 'smooth',
+					block: 'nearest'
+				});
+			});
+		}
 	}
 	function applyTagBadge(tag: string, fromDetail = false) {
 		applyRecipeBadge('tag', tag, fromDetail);
@@ -757,6 +804,15 @@
 		if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
 			return null;
 		}
+		if (pendingBadgeChipKey) {
+			const activeBar = document.querySelector<HTMLElement>('.active-recipe-filters');
+			const chips =
+				typeof activeBar?.querySelectorAll === 'function'
+					? Array.from(activeBar.querySelectorAll<HTMLElement>('.active-filter-chip'))
+					: [];
+			const matched = chips.find((chip) => chip.dataset?.facetChip === pendingBadgeChipKey);
+			if (matched) return matched;
+		}
 		return (
 			document.querySelector<HTMLElement>('.active-filter-chip') ??
 			document.querySelector<HTMLElement>('.search-box input')
@@ -769,7 +825,8 @@
 			const currentFilter = filter;
 			const currentHidden = showHiddenRecipes;
 			const currentHideConflicts =
-				currentPage === 'discover' && hideConflictingRecipes && hasDietaryRestrictions;
+				isRecipeBrowseView(currentPage) && hideConflictingRecipes && hasDietaryRestrictions;
+
 			const preferred = lastActivePill;
 			if (currentPage !== 'discover' && currentPage !== 'saved') return null;
 			return preferred === 'hide-conflicts' && currentHideConflicts
@@ -1119,6 +1176,10 @@
 		servings?: number,
 		tab: 'recipe' | 'nutrition' = 'recipe'
 	) {
+		if (id) {
+			detailBadgeClosing = false;
+			pendingBadgeChipKey = null;
+		}
 		if (id && !selected) detailReturnFocus = activeFocusedElement();
 		else if (!id) detailReturnFocus = null;
 		if (id) void loadModal('recipeDetail');
@@ -1249,7 +1310,7 @@
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
 		}
-		if (recipeToDeleteId && !byId.get(recipeToDeleteId)?.saved) {
+		if (recipeToDeleteId && !byId.has(recipeToDeleteId)) {
 			recipeToDeleteId = null;
 			if (modal === 'deleteRecipe') openModal('');
 		}
@@ -1265,7 +1326,10 @@
 		}
 	}
 	function replaceKitchen(nextKitchen: AppState) {
-		trackedScopes = activeMealPlanScopes(nextKitchen.shopping);
+		trackedScopes = activeMealPlanScopes(nextKitchen.shopping, {
+			meals: nextKitchen.meals,
+			now: currentCalendarNow()
+		});
 		kitchen = nextKitchen;
 		pruneEditingShoppingState();
 		reconcileRecipeSelection(nextKitchen.recipes);
@@ -1774,6 +1838,7 @@
 	let shoppingRangePreset = $state<PlannerRangePreset | ''>('');
 	let shoppingRangeError = $state('');
 	let shoppingRangeToggleEl = $state<HTMLButtonElement | undefined>();
+	let shoppingRangeFormEl = $state<HTMLFormElement | undefined>();
 	let previousPage = '';
 	let plannerVisited = false;
 	const plannerScrollByWeek = new Map<number, number>();
@@ -2298,10 +2363,33 @@
 	});
 	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
 	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
-	let baseFilteredRecipes = $derived.by(() => {
-		const shouldHideConflicts =
-			page === 'discover' && hideConflictingRecipes && hasDietaryRestrictions;
-		return filterRecipes(
+
+	let facetScopedRecipes = $derived.by(() => {
+		const nonFacetMatched = filterRecipes(
+			kitchen.recipes,
+			activeView,
+			{
+				filter,
+				query,
+				showHiddenRecipes,
+				hideConflictingRecipes: shouldHideConflicts
+			},
+			{
+				hasConflict: (recipe) => evaluateRecipeConflicts(recipe, kitchen.preferences).hasConflict
+			}
+		);
+		if (filter !== PANTRY_FILTER) return nonFacetMatched;
+		const pantryMatched = rankPantryRecipes(
+			nonFacetMatched,
+			kitchen.pantry,
+			kitchen.preferences,
+			activePriorityPantry.length ? activePriorityPantry : undefined
+		);
+		const pantryIds = new Set(pantryMatched.map((item) => item.id));
+		return nonFacetMatched.filter((item) => pantryIds.has(item.id));
+	});
+	let baseFilteredRecipes = $derived.by(() =>
+		filterRecipes(
 			kitchen.recipes,
 			activeView,
 			{
@@ -2315,8 +2403,8 @@
 			{
 				hasConflict: (recipe) => evaluateRecipeConflicts(recipe, kitchen.preferences).hasConflict
 			}
-		);
-	});
+		)
+	);
 	let rankedPantryMatches = $derived(
 		filter === PANTRY_FILTER
 			? rankPantryRecipes(
@@ -2333,7 +2421,7 @@
 		return baseFilteredRecipes.filter((item) => pantryIds.has(item.id));
 	});
 	let facetPickerOptions = $derived(
-		buildRecipeFacetPickerOptions(matchingRecipes, {
+		buildRecipeFacetPickerOptions(facetScopedRecipes, {
 			tags: selectedTags,
 			cuisine: selectedCuisine
 		})
@@ -2382,12 +2470,24 @@
 			preferences: kitchen.preferences
 		});
 	});
+	let expandedCardTagIds = $state<Record<string, boolean>>({});
+	function toggleCardTagExpansion(recipeId: string) {
+		if (expandedCardTagIds[recipeId]) {
+			const next = { ...expandedCardTagIds };
+			delete next[recipeId];
+			expandedCardTagIds = next;
+		} else {
+			expandedCardTagIds = { ...expandedCardTagIds, [recipeId]: true };
+		}
+	}
 	let recipeCardLabels = $derived.by(() => {
 		const disambiguateOpen = createLabelDisambiguator();
 		const disambiguateSave = createLabelDisambiguator();
 		const disambiguateTitle = createLabelDisambiguator();
 		const disambiguateCuisine = createLabelDisambiguator();
 		const disambiguateTag = createLabelDisambiguator();
+		const disambiguateMoreTags = createLabelDisambiguator();
+		const disambiguateFewerTags = createLabelDisambiguator();
 		const map = new Map<
 			string,
 			{
@@ -2396,12 +2496,15 @@
 				titleAria?: string;
 				cuisine?: string;
 				tags: string[];
+				moreTags?: string;
+				fewerTags?: string;
 			}
 		>();
 		for (const recipe of recipes) {
 			const cleanTitle = normalizeLabelPart(recipe.title) || 'Untitled recipe';
 			const titleLabel = disambiguateTitle(cleanTitle);
 			const cleanCuisine = normalizeLabelPart(recipe.cuisine);
+			const hiddenTagCount = Math.max(0, recipe.tags.length - DEFAULT_CARD_TAG_LIMIT);
 			map.set(recipe.id, {
 				open: disambiguateOpen(prefixSafeLabel('Open', cleanTitle)),
 				save: disambiguateSave(prefixSafeLabel(bookmarkLabel(recipe.saved), cleanTitle)),
@@ -2414,7 +2517,15 @@
 					return cleanTag
 						? disambiguateTag(prefixSafeLabel(cleanTag, 'tag filter', cleanTitle))
 						: '';
-				})
+				}),
+				moreTags:
+					hiddenTagCount > 0
+						? disambiguateMoreTags(prefixSafeLabel(`+${hiddenTagCount} more`, 'tags', cleanTitle))
+						: undefined,
+				fewerTags:
+					hiddenTagCount > 0
+						? disambiguateFewerTags(prefixSafeLabel('Show fewer', 'tags', cleanTitle))
+						: undefined
 			});
 		}
 		return map;
@@ -2643,6 +2754,15 @@
 	let weekDayKeys = $derived(week.map((day) => dateKey(day)));
 	let visibleWeekStart = $derived(weekDayKeys[0]!);
 	let visibleWeekEnd = $derived(weekDayKeys[6]!);
+	let visibleWeekLabel = $derived(
+		`${week[0].toLocaleDateString('en', { month: 'long', day: 'numeric' })} – ${week[6].toLocaleDateString(
+			'en',
+			{
+				month: week[0].getMonth() !== week[6].getMonth() ? 'short' : undefined,
+				day: 'numeric'
+			}
+		)}`
+	);
 	let shoppingRangeCheck = $derived(
 		shoppingRangeStart || shoppingRangeEnd
 			? validateShoppingDateRange(shoppingRangeStart, shoppingRangeEnd)
@@ -2660,6 +2780,13 @@
 		).length;
 	});
 	let recipesById = $derived(new Map(kitchen.recipes.map((recipe) => [recipe.id, recipe])));
+	let visibleWeekMeals = $derived(
+		scheduledMealsForWeek({
+			weekStart: visibleWeekStart,
+			meals: kitchen.meals,
+			recipes: recipesById
+		})
+	);
 	let shoppingSourceOptions = $derived(listShoppingSourceScopes(kitchen.shopping, recipesById));
 	let activeShoppingScopeOption = $derived(
 		shoppingSourceOptions.find((option) => option.key === shoppingSourceFilter) ??
@@ -2667,6 +2794,19 @@
 	);
 	let shoppingAttributionIndex = $derived(
 		createShoppingAttributionIndex(kitchen.shopping, recipesById, kitchen.meals)
+	);
+	let shoppingRowLabelMap = $derived(
+		shoppingRowLabels(
+			visibleShopping.map((item) => ({
+				id: item.id,
+				name: item.name,
+				source: shoppingSourceLabel(item.sourceKey),
+				quantity: formatRecipeQuantity(item.quantity),
+				unit: item.unit,
+				checked: item.checked,
+				editing: editingShoppingId === item.id && editingShoppingDraft?.id === item.id
+			}))
+		)
 	);
 	let visibleShoppingRows = $derived.by(() => {
 		const nextDishLabel = createLabelDisambiguator();
@@ -2717,7 +2857,7 @@
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
 		}
-		if (recipeToDeleteId && !recipesById.get(recipeToDeleteId)?.saved) {
+		if (recipeToDeleteId && !recipesById.has(recipeToDeleteId)) {
 			recipeToDeleteId = null;
 			if (modal === 'deleteRecipe') openModal('');
 		}
@@ -3205,7 +3345,12 @@
 		const previousPantry = JSON.stringify(kitchen.pantry);
 		const customizedBefore = customizedMealPlanIds(kitchen.shopping);
 		kitchen = deleteMeal(kitchen, meal.id);
-		refreshActiveScopes(affectedMealPlanScopes(previousShopping, [removed.date]));
+		refreshActiveScopes(
+			affectedMealPlanScopes(previousShopping, [removed.date], {
+				meals: previousMeals,
+				now: currentCalendarNow()
+			})
+		);
 		pruneEditingShoppingState();
 		const retired = countRetiredIds(customizedBefore, kitchen.shopping);
 		const appliedMeals = JSON.stringify(kitchen.meals);
@@ -3234,7 +3379,10 @@
 			) {
 				kitchen.meals = previousMeals;
 				kitchen.shopping = previousShopping;
-				trackedScopes = activeMealPlanScopes(previousShopping);
+				trackedScopes = activeMealPlanScopes(previousShopping, {
+					meals: previousMeals,
+					now: currentCalendarNow()
+				});
 			} else {
 				const restored = restoreDeletedMeal(kitchen, removed);
 				if (restored === kitchen) {
@@ -3492,7 +3640,10 @@
 			getState: () => getSanitizedKitchen(),
 			setState: (state) => {
 				const sanitized = sanitizeKitchenState(state);
-				trackedScopes = activeMealPlanScopes(sanitized.shopping);
+				trackedScopes = activeMealPlanScopes(sanitized.shopping, {
+					meals: sanitized.meals,
+					now: currentCalendarNow()
+				});
 				const serialized = JSON.stringify(sanitized);
 				replaceKitchen(sanitized);
 				markKitchenClean();
@@ -3964,7 +4115,10 @@
 	function adoptKitchen(state: AppState, etag?: string | null) {
 		const sanitized = sanitizeKitchenState(state);
 		if (etag !== undefined) stateEtag = etag;
-		trackedScopes = activeMealPlanScopes(sanitized.shopping);
+		trackedScopes = activeMealPlanScopes(sanitized.shopping, {
+			meals: sanitized.meals,
+			now: currentCalendarNow()
+		});
 		if (user && kitchenSync) {
 			const snapshotUser = $state.snapshot(user);
 			kitchenSync.initialize(snapshotUser, sanitized, etag || stateEtag || '');
@@ -4324,7 +4478,10 @@
 					showStarter = false;
 					clearHouseholdViewState();
 					stateEtag = null;
-					trackedScopes = activeMealPlanScopes(initialKitchen.shopping);
+					trackedScopes = activeMealPlanScopes(initialKitchen.shopping, {
+						meals: initialKitchen.meals,
+						now: currentCalendarNow()
+					});
 					kitchen = initialKitchen;
 					markKitchenClean();
 					user = nextUser;
@@ -4344,7 +4501,10 @@
 				},
 				stageGuestKitchen: (cleanedGuest) => {
 					kitchenPersistence?.cancel();
-					trackedScopes = activeMealPlanScopes(cleanedGuest.shopping);
+					trackedScopes = activeMealPlanScopes(cleanedGuest.shopping, {
+						meals: cleanedGuest.meals,
+						now: currentCalendarNow()
+					});
 					kitchen = cleanedGuest;
 					markKitchenClean();
 					kitchenSync?.stage(cleanedGuest);
@@ -5722,6 +5882,28 @@
 		const owner = `${user?.id}:${user?.householdId}`;
 		const snapshot = JSON.stringify(kitchen);
 		const { diet, allergies, maxTime, complexity, cuisines, theme, dark } = kitchen.preferences;
+		const contextRecipe =
+			selected ?? (editingRecipeMode === 'edit' ? editingRecipe : null) ?? activeButlerRecipe;
+		const rawContextServings = selected
+			? (selectedMealServings ?? selected.servings)
+			: editingRecipeMode === 'edit' && editingRecipe
+				? editingRecipe.servings
+				: activeButlerRecipe
+					? (resumeSelectedServings ?? activeButlerRecipe.servings)
+					: undefined;
+		const selectedRecipeServings =
+			contextRecipe && rawContextServings !== undefined && Number.isFinite(rawContextServings)
+				? Math.min(MAX_SERVINGS, Math.max(1, Math.round(rawContextServings)))
+				: undefined;
+		const selectedRecipeCompletedSteps = contextRecipe
+			? [
+					...new Set(
+						(cookingSteps[sessionKeyForRecipe(contextRecipe.id)] ?? []).filter(
+							(step) => Number.isInteger(step) && step >= 0 && step < contextRecipe.steps.length
+						)
+					)
+				].sort((a, b) => a - b)
+			: undefined;
 		const context = JSON.stringify({
 			...JSON.parse(snapshot),
 			preferences: {
@@ -5736,10 +5918,9 @@
 			today: dateKey(new Date()),
 			availableThemes: themes,
 			recipeDrafts,
-			selectedRecipeId:
-				selected?.id ??
-				(editingRecipeMode === 'edit' ? editingRecipe?.id : undefined) ??
-				activeButlerRecipe?.id,
+			selectedRecipeId: contextRecipe?.id,
+			selectedRecipeServings,
+			selectedRecipeCompletedSteps,
 			userName: user?.name?.trim().slice(0, 80),
 			page
 		});
@@ -5813,9 +5994,12 @@
 			openModal('');
 		}
 		let requiresConfirmation = false;
+		let suppressDefaultOpenToast = false;
 		for (const effect of result.effects) {
-			if (effect.type === 'navigate') navigate(effect.page);
-			else if (effect.type === 'recipe.open') {
+			if (effect.type === 'navigate') {
+				clearPinnedButlerRecipe();
+				navigate(effect.page);
+			} else if (effect.type === 'recipe.open') {
 				const wasPinnedSameRecipe = effect.id === pinnedButlerRecipeId;
 				const savedServings = resumeSelectedServings;
 				const savedBaseServings = pinnedButlerBaseServings;
@@ -5835,7 +6019,11 @@
 						kitchen.meals.find((item) => item.recipeId === recipe.id && !item.completedAt);
 					if (todaysMeal) openRecipeCookDialog(recipe, todaysMeal.servings);
 					else if (meal) openCookDialog(meal);
-					else openRecipeCookDialog(recipe, recipe.servings);
+					else
+						openRecipeCookDialog(
+							recipe,
+							(wasPinnedSameRecipe ? savedServings : undefined) ?? recipe.servings
+						);
 				} else {
 					generateWorkflow.cancel();
 					searchWorkflow.cancel();
@@ -5859,20 +6047,38 @@
 					}
 				}
 			} else if (effect.type === 'recipe.duplicate') {
+				const fallbackServings =
+					effect.id === pinnedButlerRecipeId ? resumeSelectedServings : undefined;
 				clearPinnedButlerRecipe();
 				butlerOpen = false;
 				void butlerChat?.close({ restoreRecipe: false });
+				if (selectedId) openRecipeDetail(null);
 				const recipe = kitchen.recipes.find((item) => item.id === effect.id);
-				if (recipe) openDuplicateRecipe(recipe, effect.servings);
+				if (recipe) openDuplicateRecipe(recipe, effect.servings ?? fallbackServings);
 			} else if (effect.type === 'recipe.share') {
-				butlerOpen = false;
-				void butlerChat?.close();
+				const wasPinnedSameRecipe = effect.id === pinnedButlerRecipeId;
+				const fallbackServings = wasPinnedSameRecipe ? resumeSelectedServings : undefined;
+				if (!wasPinnedSameRecipe) {
+					clearPinnedButlerRecipe();
+					butlerOpen = false;
+					void butlerChat?.close({ restoreRecipe: false });
+				} else {
+					butlerOpen = false;
+					if (butlerChat?.close) void butlerChat.close();
+					else restorePinnedButlerRecipe();
+				}
 				const recipe = kitchen.recipes.find((item) => item.id === effect.id);
-				if (recipe) void shareRecipe(recipe, effect.servings);
+				if (recipe) void shareRecipe(recipe, effect.servings ?? fallbackServings);
 			} else if (effect.type === 'ui') {
 				clearPinnedButlerRecipe();
 				butlerOpen = false;
 				void butlerChat?.close({ restoreRecipe: false });
+				if (
+					(effect.action === 'share-plan' || effect.action === 'export-calendar') &&
+					!visibleWeekMeals.length
+				) {
+					suppressDefaultOpenToast = true;
+				}
 				if (openButlerControl(effect.action)) requiresConfirmation = true;
 			}
 		}
@@ -5940,7 +6146,7 @@
 				}
 				onUndo?.();
 			});
-		} else {
+		} else if (!suppressDefaultOpenToast || requiresConfirmation) {
 			notify(requiresConfirmation ? 'Confirm this action to continue.' : 'Opened in your kitchen.');
 		}
 		return appliedSnapshot;
@@ -6067,6 +6273,14 @@
 				break;
 			case 'taste':
 				openModal('taste');
+				break;
+			case 'share-plan':
+				page = 'planner';
+				void shareMealPlan();
+				break;
+			case 'export-calendar':
+				page = 'planner';
+				exportMealPlanCalendar();
 				break;
 		}
 		return false;
@@ -6508,7 +6722,7 @@
 		startRecipeEditor(draft, 'edit');
 	}
 	function editSavedRecipe(recipe: Recipe) {
-		if (!recipesById.get(recipe.id)?.saved) return;
+		if (!recipesById.has(recipe.id)) return;
 		openRecipeEditor(recipe);
 	}
 	function saveEditedRecipe(updated: Recipe, options?: RecipeMergeOptions): RecipeEditorSaveResult {
@@ -6595,10 +6809,28 @@
 		recipeToDeleteId = next.recipeToDeleteId;
 		openModal(next.modal);
 	}
-	function trackMealPlanScope(sourceKey: string) {
+	function trackMealPlanScope(sourceKey: string, replaceIntersecting = false) {
 		const parsed = parseMealPlanScope(sourceKey);
-		if (parsed && !trackedScopes.includes(parsed.sourceKey)) {
-			trackedScopes = [...trackedScopes, parsed.sourceKey];
+		if (!parsed) return;
+		const canonicalKey =
+			parsed.kind === 'range'
+				? formatRangeScopeKey(parsed.startDate, parsed.endDate)
+				: parsed.sourceKey;
+		const targetScope = parseMealPlanScope(canonicalKey) ?? parsed;
+		const filtered = replaceIntersecting
+			? trackedScopes.filter((existingKey) => {
+					const existingScope = parseMealPlanScope(existingKey);
+					return (
+						!existingScope ||
+						existingScope.sourceKey === targetScope.sourceKey ||
+						!mealPlanScopesIntersect(existingScope, targetScope)
+					);
+				})
+			: trackedScopes;
+		if (!filtered.includes(targetScope.sourceKey)) {
+			trackedScopes = [...filtered, targetScope.sourceKey];
+		} else if (filtered.length !== trackedScopes.length) {
+			trackedScopes = filtered;
 		}
 	}
 	function weekOffsetForDate(value: string, today = new Date()) {
@@ -6704,10 +6936,27 @@
 		).length;
 		announce(formatPlannerWeekStatus(week[0], week[6], plannedCount, weekOffset === 0));
 	}
-	function stepWeek(delta: number) {
+	function syncShoppingRangeToVisibleWeek(now: Date = new Date()) {
+		const todayKey = dateKey(now);
+		const synced = syncPlannerShoppingRange({
+			visibleWeekStart,
+			visibleWeekEnd,
+			todayKey,
+			preset: shoppingRangePreset,
+			startDate: shoppingRangeStart,
+			endDate: shoppingRangeEnd
+		});
+		const clampPastPreset = synced.preset !== '' && visibleWeekEnd < todayKey;
+		shoppingRangeStart = clampPastPreset ? todayKey : synced.startDate;
+		shoppingRangeEnd = clampPastPreset ? todayKey : synced.endDate;
+		shoppingRangePreset = synced.preset;
+		shoppingRangeError = '';
+	}
+	function stepWeek(delta: number, now: Date = new Date()) {
 		weekOffset += delta;
+		syncShoppingRangeToVisibleWeek(now);
 		if (weekOffset === 0) {
-			void scrollCalendarToDate(dateKey(new Date()), true);
+			void scrollCalendarToDate(dateKey(now), true);
 		} else {
 			plannerScrollByWeek.delete(weekOffset);
 			calendarScrollToken++;
@@ -6715,9 +6964,11 @@
 		}
 		announcePlannerWeek();
 	}
-	function showCurrentWeek() {
+	function showCurrentWeek(nowOrEvent?: Date | Event) {
+		const now = nowOrEvent instanceof Date ? nowOrEvent : new Date();
 		weekOffset = 0;
-		void scrollCalendarToDate(dateKey(new Date()), true);
+		syncShoppingRangeToVisibleWeek(now);
+		void scrollCalendarToDate(dateKey(now), true);
 		announcePlannerWeek();
 	}
 	function readVisibleCalendarDate(): string | undefined {
@@ -6821,7 +7072,9 @@
 				.filter((item) => item.sourceKey === scopeKey && !item.checked && item.customized)
 				.map((item) => item.id)
 		);
-		const next = refreshMealPlanScope(kitchen, scopeKey);
+		const next = refreshMealPlanScope(kitchen, scopeKey, currentCalendarNow(), {
+			activeScopes: trackedScopes
+		});
 		if (next === kitchen) return 0;
 		trackMealPlanScope(scopeKey);
 		kitchen.shopping = next.shopping;
@@ -6829,14 +7082,20 @@
 		return countRetiredIds(customizedBefore, next.shopping);
 	}
 	function refreshActiveScopes(extraScopes: Iterable<string> = []): number {
+		const now = currentCalendarNow();
 		const scopes = new Set([
-			...activeMealPlanScopes(kitchen.shopping),
+			...activeMealPlanScopes(kitchen.shopping, { meals: kitchen.meals, now }),
 			...trackedScopes,
 			...extraScopes
 		]);
-		let retired = 0;
-		for (const scopeKey of scopes) retired += refreshSingleMealPlanScope(scopeKey);
-		return retired;
+		if (scopes.size === 0) return 0;
+		const customizedBefore = customizedMealPlanIds(kitchen.shopping);
+		const next = refreshMealPlanScopes(kitchen, scopes, now, { activeScopes: trackedScopes });
+		if (next === kitchen) return 0;
+		for (const scopeKey of scopes) trackMealPlanScope(scopeKey);
+		kitchen.shopping = next.shopping;
+		pruneEditingShoppingState();
+		return countRetiredIds(customizedBefore, next.shopping);
 	}
 	function validatePlannedCookTarget(
 		meals: Meal[],
@@ -7059,11 +7318,26 @@
 			return;
 		}
 		commitInlineEdits();
-		trackMealPlanScope(sourceKey);
-		setDismissedShopping(clearScopeDismissals(kitchen.dismissedShopping, sourceKey));
-		const additions = buildShoppingList(items, kitchen.pantry, meals, now);
-		const { shopping, uncheckedCount } = shopForScope(kitchen.shopping, additions, sourceKey);
-		kitchen.shopping = shopping;
+		let uncheckedCount: number;
+		const mealScope = parseMealPlanScope(sourceKey);
+		if (mealScope) {
+			trackMealPlanScope(sourceKey, true);
+			const shopped = shopMealPlanScope(kitchen, sourceKey, now, {
+				activeScopes: trackedScopes
+			});
+			setDismissedShopping(shopped.state.dismissedShopping);
+			kitchen.shopping = shopped.state.shopping;
+			if (shopped.supersededScopes.includes(shoppingSourceFilter)) {
+				shoppingSourceFilter = resolveShoppingSourceFilter(kitchen.shopping, shopped.sourceKey);
+			}
+			uncheckedCount = shopped.uncheckedCount;
+		} else {
+			setDismissedShopping(clearScopeDismissals(kitchen.dismissedShopping, sourceKey));
+			const additions = buildShoppingList(items, kitchen.pantry, meals, now);
+			const shopped = shopForScope(kitchen.shopping, additions, sourceKey);
+			kitchen.shopping = shopped.shopping;
+			uncheckedCount = shopped.uncheckedCount;
+		}
 		pruneEditingShoppingState();
 		if (page === 'planner') {
 			recordCalendarScroll();
@@ -7108,26 +7382,31 @@
 	function closeShoppingRangePicker(restoreFocus = false) {
 		shoppingRangeOpen = false;
 		shoppingRangeError = '';
-		if (restoreFocus) shoppingRangeToggleEl?.focus();
+		if (restoreFocus) shoppingRangeToggleEl?.focus({ preventScroll: true });
 	}
 	function toggleShoppingRangePicker(now: Date = new Date()) {
 		if (shoppingRangeOpen) {
 			closeShoppingRangePicker();
 			return;
 		}
-		if (!shoppingRangeStart || !shoppingRangeEnd) {
-			const todayKey = dateKey(now);
-			const initial = defaultPlannerShoppingRange(visibleWeekStart, visibleWeekEnd, todayKey);
-			shoppingRangeStart = initial.startDate;
-			shoppingRangeEnd = initial.endDate;
-			shoppingRangePreset =
-				todayKey >= visibleWeekStart && todayKey <= visibleWeekEnd ? 'upcoming' : 'visibleWeek';
-		}
-		shoppingRangeError = '';
+		syncShoppingRangeToVisibleWeek(now);
 		shoppingRangeOpen = true;
+	}
+	function hasUncheckedInIntersectingMealPlanScope(sourceKey: string): boolean {
+		const targetScope = parseMealPlanScope(sourceKey);
+		return kitchen.shopping.some((item) => {
+			if (item.checked) return false;
+			if (item.sourceKey === sourceKey) return true;
+			const itemScope = parseMealPlanScope(item.sourceKey);
+			return Boolean(targetScope && itemScope && mealPlanScopesIntersect(itemScope, targetScope));
+		});
 	}
 	function shopPlannerDefault(now: Date = new Date()) {
 		const todayKey = dateKey(now);
+		if (isPastPlannerWeek(visibleWeekEnd, todayKey)) {
+			notify('Choose this week or an upcoming date range to build a shopping list.');
+			return;
+		}
 		const { startDate, endDate } = defaultPlannerShoppingRange(
 			visibleWeekStart,
 			visibleWeekEnd,
@@ -7137,9 +7416,7 @@
 		const meals = kitchen.meals.filter(
 			(m) => Boolean(m.recipeId) && !m.completedAt && m.date >= startDate && m.date <= endDate
 		);
-		const hasExistingUnchecked = kitchen.shopping.some(
-			(item) => item.sourceKey === sourceKey && !item.checked
-		);
+		const hasExistingUnchecked = hasUncheckedInIntersectingMealPlanScope(sourceKey);
 		if (!meals.length && !hasExistingUnchecked) {
 			const hasSkippedEarlierMeals =
 				startDate > visibleWeekStart &&
@@ -7150,11 +7427,19 @@
 						m.date >= visibleWeekStart &&
 						m.date < startDate
 				);
-			notify(
-				hasSkippedEarlierMeals
-					? 'No upcoming meals planned for the rest of this week. Use Date range to include earlier days.'
-					: 'Plan a meal first to build your weekly shopping list.'
-			);
+			if (hasSkippedEarlierMeals) {
+				notify(
+					'No upcoming meals planned for the rest of this week. Use Date range to include earlier days.',
+					() => {
+						if (page !== 'planner') page = 'planner';
+						applyShoppingRangePreset('visibleWeek', now);
+						shoppingRangeOpen = true;
+					},
+					'Open Date range'
+				);
+			} else {
+				notify('Plan a meal first to build your weekly shopping list.');
+			}
 			return;
 		}
 		shoppingRangeOpen = false;
@@ -7166,11 +7451,13 @@
 			now
 		);
 	}
-	function submitShoppingRange(event?: SubmitEvent, now: Date = new Date()) {
+	async function submitShoppingRange(event?: SubmitEvent, now: Date = new Date()) {
 		event?.preventDefault();
 		const validated = validateShoppingDateRange(shoppingRangeStart, shoppingRangeEnd);
 		if (!validated.ok) {
 			shoppingRangeError = validated.error;
+			await tick();
+			focusFirstInvalid(shoppingRangeFormEl);
 			return;
 		}
 		shoppingRangeError = '';
@@ -7181,9 +7468,7 @@
 				m.date >= validated.startDate &&
 				m.date <= validated.endDate
 		);
-		const hasExistingUnchecked = kitchen.shopping.some(
-			(item) => item.sourceKey === validated.sourceKey && !item.checked
-		);
+		const hasExistingUnchecked = hasUncheckedInIntersectingMealPlanScope(validated.sourceKey);
 		if (!meals.length && !hasExistingUnchecked) {
 			notify('Plan a meal in this date range first to build a shopping list.');
 			return;
@@ -7467,7 +7752,12 @@
 		}
 		formSubmitted = false;
 		kitchen = result.state;
-		refreshActiveScopes(affectedMealPlanScopes(previousShopping, [previousMeal.date, updatedDate]));
+		refreshActiveScopes(
+			affectedMealPlanScopes(previousShopping, [previousMeal.date, updatedDate], {
+				meals: [...previousMeals, ...kitchen.meals],
+				now: currentCalendarNow()
+			})
+		);
 		const savedMeal = kitchen.meals.find((item) => item.id === previousMeal.id);
 		const appliedSnapshot: Meal | null = savedMeal ? { ...$state.snapshot(savedMeal) } : null;
 		const appliedMeals = JSON.stringify(kitchen.meals);
@@ -7488,7 +7778,10 @@
 				) {
 					kitchen.meals = previousMeals;
 					kitchen.shopping = previousShopping;
-					trackedScopes = activeMealPlanScopes(previousShopping);
+					trackedScopes = activeMealPlanScopes(previousShopping, {
+						meals: previousMeals,
+						now: currentCalendarNow()
+					});
 				} else {
 					kitchen = restored;
 					refreshActiveScopes();
@@ -7637,7 +7930,12 @@
 				deductPantry,
 				leftoverServings: Math.round(leftoverServings as number)
 			});
-			refreshActiveScopes(affectedMealPlanScopes(previousShopping, [mealToComplete.date]));
+			refreshActiveScopes(
+				affectedMealPlanScopes(previousShopping, [mealToComplete.date], {
+					meals: nextKitchen.meals,
+					now: currentCalendarNow()
+				})
+			);
 		} else {
 			formSubmitted = false;
 			try {
@@ -7677,7 +7975,10 @@
 						const restored = undoCookCompletion(kitchen, cookUndoSnapshot);
 						if (restored) {
 							kitchen = restored;
-							trackedScopes = activeMealPlanScopes(restored.shopping);
+							trackedScopes = activeMealPlanScopes(restored.shopping, {
+								meals: restored.meals,
+								now: currentCalendarNow()
+							});
 							pruneEditingShoppingState();
 						} else {
 							notify(KITCHEN_CHANGED_MESSAGE);
@@ -8437,6 +8738,49 @@
 			})
 		);
 	}
+	function isInsideShoppingRange(node: unknown): boolean {
+		if (!node || typeof node !== 'object') return false;
+		if (
+			shoppingRangeFormEl &&
+			(node === shoppingRangeFormEl ||
+				(typeof shoppingRangeFormEl.contains === 'function' &&
+					shoppingRangeFormEl.contains(node as Node)))
+		) {
+			return true;
+		}
+		const candidate = node as { closest?: (selector: string) => unknown };
+		return (
+			typeof candidate.closest === 'function' &&
+			Boolean(candidate.closest('#planner-shopping-range'))
+		);
+	}
+	function isFocusInShoppingRange(eventTarget?: unknown): boolean {
+		if (isInsideShoppingRange(eventTarget)) return true;
+		const active = typeof document !== 'undefined' ? document.activeElement : null;
+		return isInsideShoppingRange(active);
+	}
+	function requestModalClose() {
+		if (modal === 'import' && typeof recipeImport?.requestClose === 'function') {
+			void recipeImport.requestClose();
+			return;
+		}
+		closeDialog();
+	}
+	function handleModalEscape(event: KeyboardEvent) {
+		if (modal === 'import') {
+			if (recipeImport?.handleEscape) {
+				recipeImport.handleEscape(event);
+				return;
+			}
+			if (typeof recipeImport?.requestClose === 'function') {
+				event.preventDefault();
+				void recipeImport.requestClose();
+				return;
+			}
+		}
+		event.preventDefault();
+		closeDialog();
+	}
 	function handleWindowFocusIn(e: FocusEvent) {
 		handleToastWindowFocusIn(e);
 	}
@@ -8475,8 +8819,15 @@
 			onboardingStatus: kitchen.preferences.onboardingStatus
 		});
 		if (result.dismissed === 'modal') {
-			e.preventDefault?.();
-			applyClosedModalState(result.state);
+			if (modal === 'import' && recipeImport?.handleEscape) {
+				recipeImport.handleEscape(e);
+			} else if (modal === 'import' && typeof recipeImport?.requestClose === 'function') {
+				e.preventDefault?.();
+				void recipeImport.requestClose();
+			} else {
+				e.preventDefault?.();
+				applyClosedModalState(result.state);
+			}
 		} else if (result.dismissed === 'editingRecipe') {
 			if (recipeEditor?.handleEscape) {
 				recipeEditor.handleEscape(e);
@@ -8506,6 +8857,12 @@
 		} else if (result.dismissed === 'pantryDraft') {
 			e.preventDefault?.();
 			void cancelPantryEdit();
+		} else if (
+			activeToast?.undo &&
+			!(page === 'planner' && shoppingRangeOpen && isFocusInShoppingRange(e.target))
+		) {
+			e.preventDefault?.();
+			dismissToast(false, true);
 		} else if (page === 'planner' && shoppingRangeOpen) {
 			e.preventDefault?.();
 			closeShoppingRangePicker(true);
@@ -8619,17 +8976,33 @@
 		void openSettings('ai');
 	}
 	async function captureImport(
-		input: { url?: string; prompt: string; image?: string },
+		input: { url?: string; prompt: string; adjustments?: string; image?: string },
 		signal: AbortSignal
 	) {
 		if (!requireActiveHouseholdSession()) return null;
 		autoStartImport = false;
 		const explicitUrl = input.url?.trim() || undefined;
 		const trimmedPrompt = input.prompt.trim();
+		const trimmedAdjustments = input.adjustments?.trim() ?? '';
+		const continuation: PendingAIContinuation = { kind: 'import' };
+		if (trimmedAdjustments) {
+			if (!(await needAI(continuation))) {
+				return null;
+			}
+			if (!explicitUrl && !trimmedPrompt && !input.image) {
+				throw new Error('Add a recipe link, recipe text, or a photo to apply AI changes.');
+			}
+		}
+		const promptHasOnlyAttributedSource =
+			!input.image && !explicitUrl && trimmedPrompt
+				? hasOnlyAttributedSourceUrl(trimmedPrompt)
+				: false;
 		const extractedExplicit =
 			!input.image && explicitUrl ? extractRecipeUrlFromText(explicitUrl) : null;
 		const extractedPrompt =
-			!input.image && !explicitUrl ? extractRecipeUrlFromText(trimmedPrompt) : null;
+			!input.image && !explicitUrl && !promptHasOnlyAttributedSource
+				? extractRecipeUrlFromText(trimmedPrompt)
+				: null;
 		const targetUrl = !input.image
 			? explicitUrl
 				? extractedExplicit &&
@@ -8672,6 +9045,7 @@
 				return {
 					url: targetUrl,
 					...(importNotes ? { notes: importNotes } : {}),
+					...(trimmedAdjustments ? { adjustments: trimmedAdjustments } : {}),
 					...(hostMode && chatGPT.host
 						? {
 								usePersonalAI: false,
@@ -8693,12 +9067,34 @@
 				};
 			};
 			try {
-				return await request('/api/recipe-import', buildImportPayload(useHost), 'POST', signal);
+				const imported = await request(
+					'/api/recipe-import',
+					buildImportPayload(useHost),
+					'POST',
+					signal
+				);
+				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+				return imported;
 			} catch (err) {
 				if (useHost && isHostAIFallbackError(err)) {
 					await refreshConnections().catch(() => {});
 					if (hasPersonalAIReady()) {
-						return await request('/api/recipe-import', buildImportPayload(false), 'POST', signal);
+						const imported = await request(
+							'/api/recipe-import',
+							buildImportPayload(false),
+							'POST',
+							signal
+						);
+						if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+						return imported;
+					}
+					if (trimmedAdjustments) {
+						try {
+							return await redirectAfterHostAIFallback(err, continuation);
+						} catch (redirectErr) {
+							if (isAISetupRedirectError(redirectErr)) return null;
+							throw redirectErr;
+						}
 					}
 				}
 				throw err;
@@ -8707,10 +9103,12 @@
 		if (
 			!input.image &&
 			!explicitUrl &&
+			!trimmedAdjustments &&
 			trimmedPrompt &&
 			!extractedPrompt?.urlCount &&
 			!extractedPrompt?.hasUnsupportedScheme &&
-			!containsEmbeddedUrlScheme(trimmedPrompt)
+			(promptHasOnlyAttributedSource || !containsEmbeddedUrlScheme(trimmedPrompt)) &&
+			!(isAIReady() && hasBoundaryRecipeAdjustmentDirective(trimmedPrompt))
 		) {
 			const localDraft = parseStructuredRecipeText(trimmedPrompt);
 			if (localDraft) {
@@ -8718,8 +9116,7 @@
 				return localDraft;
 			}
 		}
-		const continuation: PendingAIContinuation = { kind: 'import' };
-		if (!(await needAI(continuation))) {
+		if (!trimmedAdjustments && !(await needAI(continuation))) {
 			return null;
 		}
 		if (input.image && !usingHostAI) {
@@ -8739,7 +9136,15 @@
 			}
 		}
 		try {
-			return await ai('capture', input, signal, continuation);
+			return await ai(
+				'capture',
+				{
+					...input,
+					...(trimmedAdjustments ? { adjustments: trimmedAdjustments } : {})
+				},
+				signal,
+				continuation
+			);
 		} catch (e) {
 			if (isAISetupRedirectError(e)) return null;
 			throw e;
@@ -9224,6 +9629,40 @@
 		);
 		if (outcome === 'copied') notify('Recipe copied.');
 	}
+	async function shareMealPlan() {
+		commitInlineEdits();
+		const text = formatMealPlanShareText({
+			weekStart: visibleWeekStart,
+			meals: kitchen.meals,
+			recipes: recipesById
+		});
+		if (!text) {
+			notify('There are no meals planned for this week.');
+			return;
+		}
+		const outcome = await sharePlainText(
+			{
+				title: `Meal plan (${visibleWeekLabel})`,
+				text,
+				filename: mealPlanShareFilename(visibleWeekStart)
+			},
+			{ navigator: typeof navigator !== 'undefined' ? navigator : undefined, download }
+		);
+		if (outcome === 'copied') notify('Meal plan copied.');
+	}
+	function exportMealPlanCalendar() {
+		commitInlineEdits();
+		if (!visibleWeekMeals.length) {
+			notify('There are no meals planned for this week.');
+			return;
+		}
+		const ics = formatMealPlanIcs({
+			weekStart: visibleWeekStart,
+			meals: kitchen.meals,
+			recipes: recipesById
+		});
+		download(ics, mealPlanIcsFilename(visibleWeekStart), 'text/calendar;charset=utf-8');
+	}
 	async function internetSearch(event?: SubmitEvent) {
 		event?.preventDefault();
 		if (searchBusy) return;
@@ -9399,11 +9838,27 @@
 				bind:open={butlerOpen}
 				{kitchen}
 				activeRecipe={activeButlerRecipe}
+				activeRecipeServings={activeButlerRecipe
+					? (resumeSelectedServings ?? activeButlerRecipe.servings)
+					: undefined}
+				activeRecipeCompletedSteps={activeButlerRecipe
+					? (cookingSteps[sessionKeyForRecipe(activeButlerRecipe.id)] ?? [])
+					: undefined}
 				onreturn={() => {
 					if (butlerChat?.close) void butlerChat.close();
 					else closeBasilFallback();
 				}}
 				onclearcontext={clearPinnedButlerRecipe}
+				onopenrecipe={(recipeId) => {
+					const recipe = recipesById.get(recipeId);
+					if (!recipe) return;
+					clearPinnedButlerRecipe();
+					butlerOpen = false;
+					generateWorkflow.cancel();
+					searchWorkflow.cancel();
+					openModal('');
+					openRecipeDetail(recipe.id);
+				}}
 				onclose={restorePinnedButlerRecipe}
 				owner={`${user?.id ?? 'guest'}:${user?.householdId ?? ''}`}
 				request={askButler}
@@ -9495,9 +9950,8 @@
 		unhydratedReadOnly}
 	href="#kitchen-content">Skip to kitchen content</a
 >
-
 {#if (householdLocked && !['auth', 'recover', 'reset'].includes(modal)) || unhydratedReadOnly}
-	<section class="kitchen-lock-overlay" role="status" aria-live="polite">
+	<section class="locked-household kitchen-lock-overlay" role="status" aria-live="polite">
 		{#if householdLocked}
 			<h1>Household kitchen locked</h1>
 			<p>Session expired · Sign in to unlock.</p>
@@ -9523,8 +9977,7 @@
 		{/if}
 	</section>
 {/if}
-{#if !householdLocked}
-	<div
+{#if !householdLocked}<div
 		class="app-shell"
 		inert={!!modal ||
 			!!selected ||
@@ -9646,7 +10099,6 @@
 			<div class="main-content">
 				{#if user}<SyncStatus
 						sessionExpired={householdLocked}
-						signIn={openAuthentication}
 						{kitchen}
 						{online}
 						ready={syncReady}
@@ -9865,7 +10317,7 @@
 													aria-hidden="true"
 												/>{/if}{item}</ToggleButton
 										>{/each}
-									{#if page === 'discover' && hasDietaryRestrictions}<ToggleButton
+									{#if (page === 'discover' || page === 'saved') && hasDietaryRestrictions}<ToggleButton
 											data-filter="hide-conflicts"
 											class={{ active: hideConflictingRecipes }}
 											pressed={hideConflictingRecipes}
@@ -9909,6 +10361,7 @@
 								<div class="recipe-facet-picker">
 									<SearchPicker
 										compact
+										queryMode
 										label="Filter by tag or cuisine"
 										placeholder="Tag or cuisine…"
 										emptyMessage="No matching tags or cuisines."
@@ -9935,14 +10388,15 @@
 								</div>
 							</div>
 						</div>
-						{#if selectedCuisine.trim() || selectedTags.length}<div
+						{#if activeRecipeFilters}<div
 								class="active-recipe-filters"
 								role="group"
-								aria-label="Active tag and cuisine filters"
+								aria-label="Active recipe filters"
 							>
 								{#if selectedCuisine.trim()}<button
 										type="button"
 										class="active-filter-chip"
+										data-facet-chip={`cuisine:${normalizeRecipeFacetKey(selectedCuisine)}`}
 										aria-label={`Cuisine: ${selectedCuisine}, remove filter`}
 										use:focusHandoff={{
 											row: '.active-filter-chip',
@@ -9959,6 +10413,7 @@
 								{#each selectedTags as activeTag (normalizeRecipeFacetKey(activeTag))}<button
 										type="button"
 										class="active-filter-chip"
+										data-facet-chip={`tag:${normalizeRecipeFacetKey(activeTag)}`}
 										aria-label={`Tag: ${activeTag}, remove filter`}
 										use:focusHandoff={{
 											row: '.active-filter-chip',
@@ -10018,7 +10473,10 @@
 							{#each recipes as recipe, i (recipe.id)}{@const conflict = evaluateRecipeConflicts(
 									recipe,
 									kitchen.preferences
-								)}{@const cardLabels = recipeCardLabels.get(recipe.id)}
+								)}{@const cardLabels = recipeCardLabels.get(recipe.id)}{@const tagDisplay =
+									resolveRecipeCardTags(recipe.tags, selectedTags, {
+										expanded: Boolean(expandedCardTagIds[recipe.id])
+									})}{@const tagListId = `recipe-tags-${i}`}
 								<article
 									class="recipe-card"
 									onpointerenter={() => warmModal('recipeDetail')}
@@ -10072,19 +10530,43 @@
 												>
 											</div>{/if}
 										<p>{recipe.description}</p>
-										{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
+										{#if recipe.hidden || recipe.tags.length}<ul
+												class="recipe-tags"
+												id={tagDisplay.hasOverflow ? tagListId : undefined}
+											>
 												{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
-												{#each recipe.tags as tag, tagIndex}<li>
+												{#each tagDisplay.visible as entry (entry.index)}<li>
 														<button
 															type="button"
 															class="recipe-badge"
-															class:active={isTagActive(tag)}
-															aria-pressed={isTagActive(tag)}
-															aria-label={cardLabels?.tags[tagIndex] ||
-																prefixSafeLabel(tag, 'tag filter', recipe.title)}
-															onclick={() => applyTagBadge(tag)}>{tag}</button
+															class:active={entry.active}
+															aria-pressed={entry.active}
+															aria-label={cardLabels?.tags[entry.index] ||
+																prefixSafeLabel(entry.tag, 'tag filter', recipe.title)}
+															onclick={() => applyTagBadge(entry.tag)}>{entry.tag}</button
 														>
 													</li>{/each}
+												{#if tagDisplay.hasOverflow}<li>
+														<button
+															type="button"
+															class="recipe-badge recipe-tags-toggle"
+															aria-expanded={tagDisplay.expanded}
+															aria-controls={tagListId}
+															aria-label={tagDisplay.expanded
+																? (cardLabels?.fewerTags ??
+																	prefixSafeLabel('Show fewer', 'tags', recipe.title))
+																: (cardLabels?.moreTags ??
+																	prefixSafeLabel(
+																		`+${tagDisplay.hiddenCount} more`,
+																		'tags',
+																		recipe.title
+																	))}
+															onclick={() => toggleCardTagExpansion(recipe.id)}
+															>{tagDisplay.expanded
+																? 'Show fewer'
+																: `+${tagDisplay.hiddenCount} more`}</button
+														>
+													</li>{/if}
 											</ul>{/if}
 										<div class="recipe-meta">
 											<span><Clock size={14} />{formatCompactRecipeTime(recipe)}</span
@@ -10209,15 +10691,7 @@
 							<button class="icon-button" onclick={() => stepWeek(-1)} aria-label="Previous week"
 								><ChevronLeft size={20} /></button
 							>
-							<h2>
-								{week[0].toLocaleDateString('en', { month: 'long', day: 'numeric' })} – {week[6].toLocaleDateString(
-									'en',
-									{
-										month: week[0].getMonth() !== week[6].getMonth() ? 'short' : undefined,
-										day: 'numeric'
-									}
-								)}
-							</h2>
+							<h2>{visibleWeekLabel}</h2>
 							<button class="icon-button" onclick={() => stepWeek(1)} aria-label="Next week"
 								><ChevronRight size={20} /></button
 							><button
@@ -10228,8 +10702,13 @@
 							>
 						</div>
 						<span class="calendar-shop-actions">
-							<button type="button" class="secondary" onclick={() => shopPlannerDefault()}
-								><ShoppingBasket size={17} /> Shop this week</button
+							<button
+								type="button"
+								class="secondary"
+								disabled={isPastPlannerWeek(visibleWeekEnd, todayKey)}
+								onclick={() => shopPlannerDefault()}
+								><ShoppingBasket size={17} />
+								{plannerWeekShopLabel(visibleWeekStart, visibleWeekEnd, todayKey)}</button
 							>
 							<button
 								type="button"
@@ -10241,18 +10720,50 @@
 								onclick={() => toggleShoppingRangePicker()}
 								><CalendarDays size={17} /> Date range</button
 							>
+
+							<button
+								type="button"
+								class="secondary"
+								disabled={!visibleWeekMeals.length}
+								aria-label={prefixSafeLabel(
+									ACTION_LABELS.shareMealPlan,
+									undefined,
+									visibleWeekLabel
+								)}
+								onclick={() => void shareMealPlan()}
+								><Share2 size={17} aria-hidden="true" /> {ACTION_LABELS.shareMealPlan}</button
+							>
+							<button
+								type="button"
+								class="secondary"
+								disabled={!visibleWeekMeals.length}
+								aria-label={prefixSafeLabel(
+									ACTION_LABELS.exportCalendar,
+									undefined,
+									visibleWeekLabel
+								)}
+								onclick={() => exportMealPlanCalendar()}
+								><Download size={17} aria-hidden="true" /> {ACTION_LABELS.exportCalendar}</button
+							>
 						</span>
 					</div>
 					{#if shoppingRangeOpen}
+						{@const rangeFieldErrors = plannerShoppingRangeInvalidFields(
+							shoppingRangeStart,
+							shoppingRangeEnd,
+							Boolean(shoppingRangeError)
+						)}
 						{@const rangeInvalid = Boolean(
 							shoppingRangeError || (shoppingRangeCheck && !shoppingRangeCheck.ok)
 						)}
+						{@const shoppingRangeEndMax = maxPlannerShoppingEndDate(shoppingRangeStart)}
 						<form
 							id="planner-shopping-range"
 							class="shopping-range-panel"
 							aria-label="Custom shopping date range"
+							bind:this={shoppingRangeFormEl}
 							novalidate
-							onsubmit={(e) => submitShoppingRange(e)}
+							onsubmit={(e) => void submitShoppingRange(e)}
 							in:revealMotion={{ y: -6, duration: 180 }}
 						>
 							<div class="shopping-range-presets" role="group" aria-label="Quick date ranges">
@@ -10270,6 +10781,13 @@
 								>
 								<button
 									type="button"
+									aria-label={prefixSafeLabel('Next week', undefined, 'date range')}
+									class:active={isShoppingPresetActive('nextWeek', todayKey)}
+									aria-pressed={isShoppingPresetActive('nextWeek', todayKey)}
+									onclick={() => applyShoppingRangePreset('nextWeek')}>Next week</button
+								>
+								<button
+									type="button"
 									class:active={isShoppingPresetActive('visibleWeek', todayKey)}
 									aria-pressed={isShoppingPresetActive('visibleWeek', todayKey)}
 									onclick={() => applyShoppingRangePreset('visibleWeek')}>Visible week</button
@@ -10282,7 +10800,7 @@
 										id="shopping-range-start"
 										type="date"
 										bind:value={shoppingRangeStart}
-										aria-invalid={rangeInvalid ? 'true' : undefined}
+										aria-invalid={rangeFieldErrors.startInvalid ? 'true' : undefined}
 										aria-describedby="shopping-range-feedback"
 										oninput={() => {
 											shoppingRangePreset = '';
@@ -10296,8 +10814,9 @@
 										id="shopping-range-end"
 										type="date"
 										min={shoppingRangeStart || undefined}
+										max={shoppingRangeEndMax}
 										bind:value={shoppingRangeEnd}
-										aria-invalid={rangeInvalid ? 'true' : undefined}
+										aria-invalid={rangeFieldErrors.endInvalid ? 'true' : undefined}
 										aria-describedby="shopping-range-feedback"
 										oninput={() => {
 											shoppingRangePreset = '';
@@ -10558,6 +11077,7 @@
 						bind:shoppingSourceFilter
 						sourceOptions={shoppingSourceOptions}
 						activeSourceOption={activeShoppingScopeOption}
+						rowLabels={shoppingRowLabelMap}
 						{visibleShoppingRows}
 						{scopedShoppingItems}
 						{scopedRemainingCount}
@@ -10589,7 +11109,8 @@
 				{/if}
 			</div>
 		</main>
-	</div>{/if}
+	</div>
+{/if}
 <StatusRegion
 	owner={statusOwner}
 	muted={Boolean(modal || selected || editingRecipe || butlerOpen)}
@@ -10599,7 +11120,7 @@
 				recipe={selected}
 				preferences={kitchen.preferences}
 				initialServings={selectedMealServings ?? selected.servings}
-				returnFocus={detailReturnFocus}
+				returnFocus={() => (detailBadgeClosing ? null : (detailReturnFocus ?? undefined))}
 				fallbackFocus={resolveRecipeDetailFallbackFocus}
 				focusRating={focusCookedRecipeRating}
 				bind:tab={selectedDetailTab}
@@ -10635,10 +11156,12 @@
 				edit={() => openRecipeEditor(selected!)}
 				remove={() => askDeleteRecipe(selected!)}
 				toggleHidden={() => toggleRecipeHidden(selected!)}
-				filterByTag={(tag) => applyTagBadge(tag, true)}
-				filterByCuisine={(cuisine) => applyCuisineBadge(cuisine, true)}
-				activeTags={selectedTags}
-				activeCuisine={selectedCuisine}
+				filterByTag={isRecipeBrowseView(page) ? (tag) => applyTagBadge(tag, true) : undefined}
+				filterByCuisine={isRecipeBrowseView(page)
+					? (cuisine) => applyCuisineBadge(cuisine, true)
+					: undefined}
+				activeTags={isRecipeBrowseView(page) ? selectedTags : []}
+				activeCuisine={isRecipeBrowseView(page) ? selectedCuisine : ''}
 				busy={nutritionBusy && (!nutritionRecipeId || nutritionRecipeId === selected.id)}
 				rate={(n) => rateRecipe(selected!, n)}
 			/>{:else}{@render lazyDialog(
@@ -10656,7 +11179,6 @@
 					liveRecipe={editingLiveRecipe}
 					mode={editingRecipeMode}
 					canUploadCover={Boolean(user) && online}
-					identity={user}
 					returnFocus={editorReturnFocus}
 					cancel={closeRecipeEditor}
 					save={saveEditedRecipe}
@@ -10692,7 +11214,8 @@
 			.join(' ')}
 		labelledBy={modal === 'import' ? 'recipe-import-title' : undefined}
 		label={dialogNames[modal] || 'Kitchen dialog'}
-		onclose={closeDialog}
+		onclose={requestModalClose}
+		onescape={modal === 'import' ? handleModalEscape : undefined}
 	>
 		{#snippet header()}
 			{#if modal === voice.target && (voice.target !== 'import' || !isReviewingImportDraft(importSession)) && (voice.busy || voice.retained || Boolean(voice.error))}<VoiceSessionBanner
@@ -10717,6 +11240,7 @@
 					bind:session={importSession}
 					visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
 					owner={statusOwner}
+					identity={user}
 					capture={captureImport}
 					save={saveImportedRecipe}
 					dictate={dictateRecipe}
@@ -10754,7 +11278,9 @@
 						);
 					}}
 					{scanBusy}
+					signedIn={Boolean(user)}
 					canUploadCover={Boolean(user) && online}
+					close={closeDialog}
 					autoCapture={autoStartImport}
 					onconsumeautocapture={() => {
 						autoStartImport = false;
@@ -11547,8 +12073,6 @@
 						ondisconnect={disconnectChatGPT}
 						onrefresh={refreshAISettings}
 						onsignin={openAuthentication}
-						identity={user}
-						onidentitymismatch={() => handleIdentityMismatch(false)}
 						onedit={() => {
 							aiSettingsTouched = true;
 						}}
@@ -11761,9 +12285,11 @@
 				>
 			</div>
 		{:else if modal === 'deleteRecipe'}<span class="dialog-spark">✳</span>
-			<h2>Delete saved recipe?</h2>
+			<h2>{recipeToDelete?.saved ? 'Delete saved recipe?' : 'Delete recipe?'}</h2>
 			<p class="muted">
-				{recipeToDelete?.title} will be removed from your collection. This also removes {kitchen.meals.filter(
+				{recipeToDelete?.title} will be removed from {recipeToDelete?.saved
+					? 'your collection'
+					: 'your kitchen'}. This also removes {kitchen.meals.filter(
 					(meal) => meal.recipeId === recipeToDelete?.id
 				).length} planned or cooked meal entries and your personal rating.
 			</p>
@@ -12145,23 +12671,6 @@
 	</ModalDialog>{/if}
 
 <style>
-	.kitchen-lock-overlay {
-		position: fixed;
-		inset: 0;
-		z-index: 1000;
-		display: grid;
-		place-content: center;
-		justify-items: center;
-		gap: 12px;
-		padding: 24px;
-		background: var(--surface);
-		color: var(--ink);
-		text-align: center;
-	}
-	.kitchen-lock-overlay p {
-		max-width: 34rem;
-		margin: 0;
-	}
 	.scan-status {
 		display: flex;
 		align-items: center;
@@ -12729,13 +13238,16 @@
 	}
 	.butler-launcher {
 		position: fixed;
-		right: 16px;
-		bottom: max(10px, env(safe-area-inset-bottom));
-		z-index: 45;
+		top: 17px;
+		right: 43px;
+		bottom: auto;
+		z-index: 35;
+		min-width: 44px;
+		min-height: 44px;
 		display: flex;
 		align-items: center;
 		gap: 5px;
-		padding: 4px 10px 4px 4px;
+		padding: 5px 11px 5px 5px;
 		border: 1px solid var(--control-border);
 		border-radius: 40px;
 		color: var(--surface);
@@ -12760,10 +13272,11 @@
 	}
 	.butler-fallback-panel {
 		position: fixed;
-		right: 16px;
-		bottom: calc(60px + env(safe-area-inset-bottom));
+		top: 86px;
+		right: 43px;
+		bottom: auto;
 		z-index: 46;
-		width: min(440px, calc(100vw - 24px));
+		width: min(440px, calc(100vw - 86px));
 		background: var(--surface);
 		color: var(--ink);
 		border: 1px solid var(--line);
@@ -12780,15 +13293,53 @@
 	.butler-fallback-body {
 		padding: 16px;
 	}
-	@media (max-width: 640px) {
+	@media (max-width: 1200px) {
 		.butler-launcher {
-			right: 10px;
-			bottom: max(8px, env(safe-area-inset-bottom));
+			right: 28px;
 		}
 		.butler-fallback-panel {
-			right: 8px;
-			bottom: calc(8px + env(safe-area-inset-bottom));
-			width: calc(100vw - 16px);
+			right: 28px;
+			width: min(440px, calc(100vw - 56px));
+		}
+	}
+	@media (max-width: 900px) {
+		.butler-launcher {
+			top: 10px;
+			right: 28px;
+		}
+		.butler-fallback-panel {
+			top: 73px;
+		}
+	}
+	@media (max-width: 650px) {
+		.butler-launcher {
+			top: 9px;
+			right: max(8px, env(safe-area-inset-right));
+			gap: 4px;
+			padding: 5px 8px 5px 5px;
+		}
+		.butler-launcher :global(.basil-avatar) {
+			max-width: 28px;
+			max-height: 28px;
+		}
+		.butler-fallback-panel {
+			top: auto;
+			left: 0;
+			right: 0;
+			bottom: env(safe-area-inset-bottom);
+			width: 100%;
+			max-width: 100%;
+			border-radius: 16px 16px 0 0;
+		}
+	}
+	@media (max-height: 500px) and (orientation: landscape) {
+		.butler-launcher {
+			top: 5px;
+			right: max(16px, env(safe-area-inset-right));
+		}
+		.butler-fallback-panel {
+			top: 60px;
+			right: max(16px, env(safe-area-inset-right));
 		}
 	}
 	@media (prefers-reduced-motion: reduce) {

@@ -26,6 +26,7 @@ import {
 	matchesReviewedJournalWriters,
 	MAX_QUARANTINED_JOURNAL_ENTRIES,
 	mergeKitchenStates,
+	mergeKitchenStatesForSync,
 	mergePendingKitchenJournal,
 	orderPendingJournalRecords,
 	readPendingJournal,
@@ -147,7 +148,8 @@ function mutateMealsAndShoppingStep(
 			const target = pick(next.meals, rng);
 			const kind = Math.floor(rng() * 3);
 			if (kind === 0) {
-				target.servings = 1 + (((target.servings ?? 2) % 6) + 1);
+				if (target.servings === undefined) continue;
+				target.servings = 1 + ((target.servings % 6) + 1);
 			} else if (kind === 1) {
 				target.slot = pick(PROPERTY_SLOTS, rng);
 				target.date = pick(PROPERTY_DATES, rng);
@@ -253,8 +255,9 @@ function assertSameIdCollection(
 function assertNoOrphanedMeals(state: AppState): void {
 	const recipeIds = new Set(state.recipes.map((recipe) => recipe.id));
 	for (const meal of state.meals) {
+		if (meal.recipeId === undefined) continue;
 		assert.ok(
-			!meal.recipeId || recipeIds.has(meal.recipeId),
+			recipeIds.has(meal.recipeId),
 			`Meal ${meal.id} references missing recipe ${meal.recipeId}`
 		);
 	}
@@ -4204,6 +4207,123 @@ test('mergeKitchenStates retains checked range:* purchases and recalculates shor
 	);
 	assert.equal(checkedRow?.quantity, 1);
 	assert.equal(shortageRow?.quantity, 2);
+});
+
+test('mergeKitchenStatesForSync ignores prior-month checked-only range:* rows when populating week:<monday> deficits and shares pantry stock across disjoint active ranges', () => {
+	const now = new Date('2026-12-07T12:00:00Z');
+	const soup: Recipe = {
+		...createInitialState().recipes[0],
+		id: 'winter-broth-soup',
+		title: 'Winter Broth Soup',
+		servings: 2,
+		ingredients: [
+			{ name: 'garlic', quantity: 4, unit: 'clove' },
+			{ name: 'broth', quantity: 2, unit: 'cup' }
+		],
+		saved: true
+	};
+
+	// 1. Retaining a checked range:* row from a prior month no longer blocks mergeKitchenStatesForSync from populating week:<monday>
+	const baseWithHistory: AppState = {
+		...createNewUserState(),
+		recipes: [soup],
+		pantry: [],
+		meals: [],
+		shopping: [
+			{
+				id: 'nov-checked-range',
+				name: 'olive oil',
+				quantity: 1,
+				unit: 'bottle',
+				checked: true,
+				sourceKey: 'range:2026-11-02..2026-11-06'
+			}
+		]
+	};
+	const localWithMeal: AppState = {
+		...structuredClone(baseWithHistory),
+		meals: [{ id: 'm-fri', date: '2026-12-11', slot: 'Dinner', recipeId: soup.id, servings: 2 }]
+	};
+	const remoteWithPantry: AppState = {
+		...structuredClone(baseWithHistory),
+		pantry: [{ id: 'p-broth', name: 'broth', quantity: 2, unit: 'cup', category: 'Pantry' }]
+	};
+
+	const synced = mergeKitchenStatesForSync(
+		baseWithHistory,
+		localWithMeal,
+		remoteWithPantry,
+		undefined,
+		now
+	);
+	assert.equal(synced.conflicts.length, 0);
+	assert.equal(
+		synced.state.shopping.find(
+			(item) => item.sourceKey === 'week:2026-12-07' && item.name === 'garlic' && !item.checked
+		)?.quantity,
+		4
+	);
+	assert.equal(
+		synced.state.shopping.some((item) => item.name === 'broth' && !item.checked),
+		false
+	);
+	assert.equal(
+		synced.state.shopping.some((item) => item.id === 'nov-checked-range' && item.checked),
+		true
+	);
+	assert.notEqual(validateKitchenState(synced.state), null);
+
+	// 2. Two disjoint active range:* scopes share 2 cups of pantry broth once chronologically during sync
+	const brothOnlySoup: Recipe = {
+		...soup,
+		id: 'broth-only',
+		ingredients: [
+			{ name: 'broth', quantity: 2, unit: 'cup' },
+			{ name: 'carrot', quantity: 2, unit: 'each' }
+		]
+	};
+	const baseSplit: AppState = {
+		...createNewUserState(),
+		recipes: [brothOnlySoup],
+		pantry: [{ id: 'p-broth', name: 'broth', quantity: 2, unit: 'cup', category: 'Pantry' }],
+		meals: [
+			{ id: 'm-tue', date: '2026-12-08', slot: 'Dinner', recipeId: brothOnlySoup.id, servings: 2 }
+		],
+		shopping: []
+	};
+	let localEarly: AppState = {
+		...structuredClone(baseSplit),
+		pantry: [
+			...structuredClone(baseSplit.pantry),
+			{ id: 'p-salt', name: 'salt', quantity: 1, unit: 'tsp', category: 'Spices' }
+		]
+	};
+	localEarly = refreshRangeShopping(localEarly, '2026-12-07', '2026-12-09', now);
+	let remoteLate: AppState = {
+		...structuredClone(baseSplit),
+		meals: [
+			...structuredClone(baseSplit.meals),
+			{ id: 'm-fri', date: '2026-12-11', slot: 'Dinner', recipeId: brothOnlySoup.id, servings: 2 }
+		]
+	};
+	remoteLate = refreshRangeShopping(remoteLate, '2026-12-10', '2026-12-13', now);
+	assert.equal(
+		localEarly.shopping.some((item) => item.name === 'broth'),
+		false
+	);
+	assert.equal(
+		remoteLate.shopping.some((item) => item.name === 'broth'),
+		false
+	);
+
+	const mergedSplit = mergeKitchenStatesForSync(baseSplit, localEarly, remoteLate, undefined, now);
+	const brothRows = mergedSplit.state.shopping.filter(
+		(item) => item.name === 'broth' && !item.checked
+	);
+	assert.equal(brothRows.length, 1);
+	assert.equal(brothRows[0].quantity, 2);
+	assert.equal(brothRows[0].sourceKey, 'range:2026-12-10..2026-12-13');
+	assert.notEqual(validateKitchenState(mergedSplit.state), null);
 });
 
 test('note-only meals merge without orphanedMeal conflicts and retire synced pending journals cleanly', async () => {

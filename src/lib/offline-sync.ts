@@ -1,5 +1,4 @@
 import { createNewUserState } from '#lib/data.ts';
-import { buildShoppingList } from '#lib/domain.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import {
 	clampLeftoverServings,
@@ -7,6 +6,8 @@ import {
 	dismissedKeysForScope,
 	parseMealPlanScope,
 	reconcileShoppingList,
+	refreshMealPlanScope,
+	refreshMealPlanScopes,
 	scopeCoversDate,
 	weekStartForDate
 } from '#lib/kitchen-workflows.ts';
@@ -2650,22 +2651,30 @@ const isMealPlanScopeKey = (sourceKey: unknown): sourceKey is string =>
 const parseValidMealPlanScope = (sourceKey: unknown) =>
 	typeof sourceKey === 'string' ? parseMealPlanScope(sourceKey) : undefined;
 
-function refreshMergedMealPlanScope(state: AppState, sourceKey: string): void {
-	const scope = parseMealPlanScope(sourceKey);
-	if (!scope) return;
-	const meals = state.meals.filter(
-		(meal) => !meal.completedAt && scopeCoversDate(scope, meal.date)
-	);
-	const recipes = state.recipes.filter((recipe) =>
-		meals.some((meal) => meal.recipeId === recipe.id)
-	);
-	const additions = buildShoppingList(recipes, state.pantry, meals);
-	state.shopping = reconcileShoppingList(
-		state.shopping,
-		additions,
-		scope.sourceKey,
-		dismissedKeysForScope(state.dismissedShopping, scope.sourceKey)
-	);
+function localDateKeyForSync(value: Date): string {
+	return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
+}
+
+function refreshMergedMealPlanScope(
+	state: AppState,
+	sourceKey: string,
+	now: Date = new Date()
+): void {
+	const next = refreshMealPlanScope(state, sourceKey, now);
+	if (next !== state) {
+		state.shopping = next.shopping;
+	}
+}
+
+function refreshMergedMealPlanScopes(
+	state: AppState,
+	scopeKeys: Iterable<string>,
+	now: Date = new Date()
+): void {
+	const next = refreshMealPlanScopes(state, scopeKeys, now);
+	if (next !== state) {
+		state.shopping = next.shopping;
+	}
 }
 
 const isShoppingEntityPath = /^kitchen\.shopping\[[^\]]+\]$/;
@@ -3682,7 +3691,8 @@ function mergeKitchenStatesDetailed(
 	local: AppState,
 	remote: AppState,
 	prefer?: 'local' | 'remote',
-	forInternalSync = false
+	forInternalSync = false,
+	now: Date = new Date()
 ): { state: AppState; conflicts: DetailedConflict[] } {
 	const conflicts: DetailedConflict[] = [];
 	if (
@@ -4028,11 +4038,23 @@ function mergeKitchenStatesDetailed(
 			(stateInputsChanged || getPlanningInputsChanged()) &&
 			bothBranchesDiverged
 		) {
+			const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+			const todayKey = localDateKeyForSync(safeNow);
+			const uncheckedScopeKeys = new Set<string>();
+			for (const item of [...state.shopping, ...local.shopping, ...remote.shopping]) {
+				if (!item.checked && item.sourceKey) uncheckedScopeKeys.add(item.sourceKey);
+			}
 			const affectedScopes = new Set<string>();
 			let hasRangeScope = false;
 			for (const item of [...base.shopping, ...local.shopping, ...remote.shopping]) {
 				const parsed = parseValidMealPlanScope(item.sourceKey);
 				if (parsed) {
+					const isHistoricalCheckedRange =
+						parsed.kind === 'range' &&
+						parsed.endDate < todayKey &&
+						!uncheckedScopeKeys.has(parsed.sourceKey) &&
+						!state.meals.some((meal) => !meal.completedAt && scopeCoversDate(parsed, meal.date));
+					if (isHistoricalCheckedRange) continue;
 					affectedScopes.add(parsed.sourceKey);
 					if (parsed.kind === 'range') hasRangeScope = true;
 				}
@@ -4053,9 +4075,13 @@ function mergeKitchenStatesDetailed(
 					}
 				}
 			}
-			for (const scopeKey of [...affectedScopes].sort()) {
-				refreshMergedMealPlanScope(state, scopeKey);
-				reconciledScopes.add(scopeKey);
+			const sortedAffectedScopes = [...affectedScopes].sort();
+			if (sortedAffectedScopes.length === 1) {
+				refreshMergedMealPlanScope(state, sortedAffectedScopes[0]!, safeNow);
+				reconciledScopes.add(sortedAffectedScopes[0]!);
+			} else if (sortedAffectedScopes.length > 1) {
+				refreshMergedMealPlanScopes(state, sortedAffectedScopes, safeNow);
+				for (const scopeKey of sortedAffectedScopes) reconciledScopes.add(scopeKey);
 			}
 		}
 		for (const [sourceKey, branch] of refreshedMealPlanScopes) {
@@ -4079,9 +4105,10 @@ export function mergeKitchenStatesForSync(
 	base: AppState,
 	local: AppState,
 	remote: AppState,
-	prefer?: 'local' | 'remote'
+	prefer?: 'local' | 'remote',
+	now?: Date
 ): { state: AppState; conflicts: SyncConflict[] } {
-	const merged = mergeKitchenStatesDetailed(base, local, remote, prefer, true);
+	const merged = mergeKitchenStatesDetailed(base, local, remote, prefer, true, now);
 	return {
 		state: merged.state,
 		conflicts: merged.conflicts.map(({ path, local: mine, remote: theirs }) => ({
@@ -4097,9 +4124,10 @@ export function mergeKitchenStates(
 	base: AppState,
 	local: AppState,
 	remote: AppState,
-	prefer?: 'local' | 'remote'
+	prefer?: 'local' | 'remote',
+	now?: Date
 ): { state: AppState; conflicts: SyncConflict[] } {
-	const merged = mergeKitchenStatesDetailed(base, local, remote, prefer);
+	const merged = mergeKitchenStatesDetailed(base, local, remote, prefer, false, now);
 	return {
 		state: merged.state,
 		conflicts: merged.conflicts.map(({ path, local: mine, remote: theirs }) => ({
