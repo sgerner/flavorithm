@@ -53,12 +53,14 @@ import {
 import {
 	applyRecipeBadgeFilter,
 	applyRecipeFacetOption,
+	DEFAULT_CARD_TAG_LIMIT,
 	isRecipeBrowseView,
 	isRecipeCuisineActive,
 	isRecipeTagActive,
 	PANTRY_RECIPE_FILTER,
 	removeRecipeTagFilter,
 	resolveRecipeBrowseView,
+	resolveRecipeCardTags,
 	resolveRecipeFacetPickerDisplay
 } from '#lib/recipe-collection.ts';
 
@@ -1714,4 +1716,57 @@ test('sortRecipes demotes dietary conflicts across title, recent, time, and rati
 		editedSaved.recipes.map((r) => r.id),
 		[chicken.id, dal.id, tofu.id]
 	);
+});
+
+test('resolveRecipeCardTags caps collapsed cards at 4 tags, promotes active tags stably, and expands up to 30 tags', () => {
+	assert.equal(DEFAULT_CARD_TAG_LIMIT, 4);
+
+	const shortTags = resolveRecipeCardTags(['vegan', 'soup', 'quick', 'comfort'], [], {
+		expanded: true
+	});
+	assert.equal(shortTags.hasOverflow, false);
+	assert.equal(shortTags.expanded, false);
+	assert.equal(shortTags.hiddenCount, 0);
+	assert.deepEqual(
+		shortTags.visible.map((entry) => ({
+			tag: entry.tag,
+			index: entry.index,
+			active: entry.active
+		})),
+		[
+			{ tag: 'vegan', index: 0, active: false },
+			{ tag: 'soup', index: 1, active: false },
+			{ tag: 'quick', index: 2, active: false },
+			{ tag: 'comfort', index: 3, active: false }
+		]
+	);
+
+	const thirtyTags = Array.from({ length: 30 }, (_, idx) => `tag-${idx + 1}`);
+	const collapsedThirty = resolveRecipeCardTags(thirtyTags, ['  TAG-28 ', 'tag-7'], {
+		expanded: false
+	});
+	assert.equal(collapsedThirty.hasOverflow, true);
+	assert.equal(collapsedThirty.expanded, false);
+	assert.equal(collapsedThirty.hiddenCount, 26);
+	assert.deepEqual(collapsedThirty.visible, [
+		{ tag: 'tag-7', index: 6, active: true },
+		{ tag: 'tag-28', index: 27, active: true },
+		{ tag: 'tag-1', index: 0, active: false },
+		{ tag: 'tag-2', index: 1, active: false }
+	]);
+
+	const expandedThirty = resolveRecipeCardTags(thirtyTags, ['tag-28', 'tag-7'], {
+		expanded: true
+	});
+	assert.equal(expandedThirty.hasOverflow, true);
+	assert.equal(expandedThirty.expanded, true);
+	assert.equal(expandedThirty.hiddenCount, 26);
+	assert.equal(expandedThirty.visible.length, 30);
+	assert.deepEqual(expandedThirty.visible.slice(0, 5), [
+		{ tag: 'tag-7', index: 6, active: true },
+		{ tag: 'tag-28', index: 27, active: true },
+		{ tag: 'tag-1', index: 0, active: false },
+		{ tag: 'tag-2', index: 1, active: false },
+		{ tag: 'tag-3', index: 2, active: false }
+	]);
 });

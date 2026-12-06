@@ -257,6 +257,51 @@ export function isRecipeTagActive(tags: string[], rawTag: string): boolean {
 	return Boolean(targetKey && tags.some((entry) => normalizeRecipeFacetKey(entry) === targetKey));
 }
 
+export const DEFAULT_CARD_TAG_LIMIT = 4;
+
+export type RecipeCardTagEntry = {
+	tag: string;
+	index: number;
+	active: boolean;
+};
+
+export type RecipeCardTagDisplay = {
+	ordered: RecipeCardTagEntry[];
+	visible: RecipeCardTagEntry[];
+	hiddenCount: number;
+	hasOverflow: boolean;
+	expanded: boolean;
+};
+
+export function resolveRecipeCardTags(
+	tags: string[],
+	activeTags: string[],
+	options?: { expanded?: boolean; limit?: number }
+): RecipeCardTagDisplay {
+	const limit = Math.max(1, Math.trunc(options?.limit ?? DEFAULT_CARD_TAG_LIMIT));
+	const activeEntries: RecipeCardTagEntry[] = [];
+	const inactiveEntries: RecipeCardTagEntry[] = [];
+	for (let index = 0; index < tags.length; index += 1) {
+		const tag = tags[index]!;
+		const active = isRecipeTagActive(activeTags, tag);
+		const entry: RecipeCardTagEntry = { tag, index, active };
+		if (active) activeEntries.push(entry);
+		else inactiveEntries.push(entry);
+	}
+	const ordered = [...activeEntries, ...inactiveEntries];
+	const hasOverflow = ordered.length > limit;
+	const expanded = hasOverflow && Boolean(options?.expanded);
+	const visible = !hasOverflow || expanded ? ordered : ordered.slice(0, limit);
+	const hiddenCount = hasOverflow ? ordered.length - limit : 0;
+	return {
+		ordered,
+		visible,
+		hiddenCount,
+		hasOverflow,
+		expanded
+	};
+}
+
 export function isRecipeCuisineActive(activeCuisine: string, rawCuisine: string): boolean {
 	const targetKey = normalizeRecipeFacetKey(rawCuisine);
 	return Boolean(targetKey && normalizeRecipeFacetKey(activeCuisine) === targetKey);

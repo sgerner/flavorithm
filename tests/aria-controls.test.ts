@@ -511,6 +511,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		set query(v: string) { query = v; },
 		set selectedCuisine(v: string) { selectedCuisine = v; },
 		set selectedTags(v: string[]) { selectedTags = v; },
+		set expandedCardTagIds(v: Record<string, boolean>) { expandedCardTagIds = v; },
 		set selectedId(v: string | null) { selectedId = v; },
 		setRecipeDetailComponentForTest: (component: unknown) => {
 			RecipeDetailComponent = component as typeof RecipeDetailComponent;
@@ -563,6 +564,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		query: string;
 		selectedCuisine: string;
 		selectedTags: string[];
+		expandedCardTagIds: Record<string, boolean>;
 		selectedId: string | null;
 		setRecipeDetailComponentForTest: (component: unknown) => void;
 		modal: string;
@@ -869,6 +871,11 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 
 	const shoppingForm = queryAll(shoppingEditDoc, (el) => hasClass(el, 'shopping-edit-form'))[0];
 	assert.ok(shoppingForm, 'expected .shopping-edit-form');
+	const quickAddInput = queryAll(shoppingEditDoc, (el) =>
+		el.attrs.has('data-shopping-quick-add')
+	)[0];
+	assert.ok(quickAddInput, 'expected [data-shopping-quick-add] input');
+	assert.equal(quickAddInput.attrs.get('placeholder'), 'Add shopping item…');
 	const doneBtn = queryAll(shoppingForm, (el) => hasClass(el, 'shopping-done-button'))[0];
 	const cancelBtn = queryAll(shoppingForm, (el) => hasClass(el, 'shopping-cancel-button'))[0];
 	const removeBtn = queryAll(shoppingForm, (el) => hasClass(el, 'shopping-remove-button'))[0];
@@ -1098,6 +1105,85 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		assert.ok(resetBtn, `${scenario.name}: expected inline Reset filters button`);
 		assert.equal(accessibleName(resetBtn, ids), 'Reset filters in filter bar');
 	}
+
+	// 5. Discover 30-tag recipe card caps at 4 badges + +26 more disclosure, promotes active tags, and expands all 30 tags
+	const thirtyTags = Array.from({ length: 30 }, (_, idx) => `tag-${idx + 1}`);
+	const collapsedThirtyDoc = renderPage((api) => {
+		const baseRecipe = structuredClone(dataMod.seedRecipes[0]!);
+		api.page = 'discover';
+		api.showHiddenRecipes = true;
+		api.selectedTags = ['tag-19'];
+		api.kitchen.recipes = [
+			{
+				...baseRecipe,
+				id: 'thirty-tag-dal',
+				title: 'Coconut red lentil dal',
+				hidden: true,
+				tags: thirtyTags
+			}
+		];
+	});
+	const collapsedThirtyIds = assertUniqueIds(collapsedThirtyDoc);
+	const collapsedCard = queryAll(collapsedThirtyDoc, (el) => hasClass(el, 'recipe-card'))[0];
+	assert.ok(collapsedCard, 'expected .recipe-card');
+	const collapsedTagButtons = queryAll(
+		collapsedCard,
+		(el) =>
+			el.tag === 'button' && hasClass(el, 'recipe-badge') && !hasClass(el, 'recipe-tags-toggle')
+	);
+	assert.equal(collapsedTagButtons.length, 4);
+	assert.deepEqual(
+		collapsedTagButtons.map((btn) => ({
+			text: visibleText(btn),
+			pressed: btn.attrs.get('aria-pressed')
+		})),
+		[
+			{ text: 'tag-19', pressed: 'true' },
+			{ text: 'tag-1', pressed: 'false' },
+			{ text: 'tag-2', pressed: 'false' },
+			{ text: 'tag-3', pressed: 'false' }
+		]
+	);
+	const collapsedToggle = queryAll(
+		collapsedCard,
+		(el) => el.tag === 'button' && hasClass(el, 'recipe-tags-toggle')
+	)[0];
+	assert.ok(collapsedToggle, 'expected .recipe-tags-toggle button when tags > 4');
+	assert.equal(visibleText(collapsedToggle), '+26 more');
+	assert.equal(collapsedToggle.attrs.get('aria-expanded'), 'false');
+	assert.ok(accessibleName(collapsedToggle, collapsedThirtyIds).startsWith('+26 more'));
+	const controlledListId = collapsedToggle.attrs.get('aria-controls');
+	assert.ok(controlledListId && collapsedThirtyIds.has(controlledListId));
+
+	const expandedThirtyDoc = renderPage((api) => {
+		const baseRecipe = structuredClone(dataMod.seedRecipes[0]!);
+		api.page = 'discover';
+		api.selectedTags = ['tag-19'];
+		api.expandedCardTagIds = { 'thirty-tag-dal': true };
+		api.kitchen.recipes = [
+			{
+				...baseRecipe,
+				id: 'thirty-tag-dal',
+				title: 'Coconut red lentil dal',
+				tags: thirtyTags
+			}
+		];
+	});
+	const expandedThirtyIds = assertUniqueIds(expandedThirtyDoc);
+	const expandedCard = queryAll(expandedThirtyDoc, (el) => hasClass(el, 'recipe-card'))[0]!;
+	const expandedTagButtons = queryAll(
+		expandedCard,
+		(el) =>
+			el.tag === 'button' && hasClass(el, 'recipe-badge') && !hasClass(el, 'recipe-tags-toggle')
+	);
+	assert.equal(expandedTagButtons.length, 30);
+	const expandedToggle = queryAll(
+		expandedCard,
+		(el) => el.tag === 'button' && hasClass(el, 'recipe-tags-toggle')
+	)[0]!;
+	assert.equal(visibleText(expandedToggle), 'Show fewer');
+	assert.equal(expandedToggle.attrs.get('aria-expanded'), 'true');
+	assert.ok(accessibleName(expandedToggle, expandedThirtyIds).startsWith('Show fewer'));
 });
 
 test('RecipeDetail renders ingredient and HowToSection headings, secondary notes alongside scaled quantities, and continuous step toggles', () => {
