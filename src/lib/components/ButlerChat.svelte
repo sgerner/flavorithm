@@ -10,6 +10,8 @@
 		Trash,
 		Pencil,
 		ArrowRight,
+		LogOut,
+		Download,
 		Pause
 	} from '@lucide/svelte';
 	import { BASIL_CHAT_LABEL } from '#lib/action-labels.ts';
@@ -19,7 +21,6 @@
 	import ChatMarkdown from './ChatMarkdown.svelte';
 	import StatusRegion from './StatusRegion.svelte';
 	import { transitionButlerOwner } from '#lib/ai-continuation.ts';
-	import { previewButlerCommand } from '#lib/butler-actions.ts';
 	import {
 		createButlerChat,
 		matchesButlerSnapshot,
@@ -280,9 +281,6 @@
 	function applyAction(message: Message, action: Action) {
 		return chat.applyAction(message, action);
 	}
-	function preview(command: unknown, batch: unknown[] = []): string {
-		return previewButlerCommand(command, kitchen, batch);
-	}
 </script>
 
 <button
@@ -430,10 +428,7 @@
 											role="region"
 											aria-label={labels?.details ?? `${action.title} details`}
 										>
-											{#each action.commands as command}<pre>{preview(
-														command,
-														action.commands
-													)}</pre>{/each}
+											{#each action.details as detail}<pre>{detail}</pre>{/each}
 										</div>
 									</details>
 									{#if action.status === 'pending'}
@@ -449,7 +444,11 @@
 												{#if applying === `${message.id}:${action.id}`}<LoaderCircle
 														size={15}
 														class="spin"
+													/>{:else if action.label === 'Sign out' || action.label === 'Leave household'}<LogOut
+														size={14}
 													/>{:else if action.destructive}<Trash
+														size={14}
+													/>{:else if action.label.startsWith('Export')}<Download
 														size={14}
 													/>{:else if action.label.startsWith('Add')}<Plus
 														size={14}

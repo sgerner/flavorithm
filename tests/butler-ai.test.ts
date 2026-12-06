@@ -705,6 +705,94 @@ test('Basil can revise an unsaved recipe card in the same conversation', async (
 	assert.equal(updated.recipes.find((recipe) => recipe.id === draft.id)?.servings, 6);
 });
 
+test('butler prompt contract enforces saved recipes, importNotes attribution, and Settings-only AI connections', async () => {
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const { applyButlerCommands } = await import('../src/lib/butler.ts');
+	const kitchen = createInitialState();
+	kitchen.preferences = {
+		...kitchen.preferences,
+		provider: 'openai',
+		model: 'gpt-4o-mini',
+		usePersonalAI: false
+	};
+	await runAIRequest(
+		request,
+		provider({ reply: 'All in order.', commands: [] }, (body) => {
+			const systemPrompt = String(body.messages[0].content);
+			assert.match(systemPrompt, /saved: true/);
+			assert.match(systemPrompt, /whole-number servings between 1 and 24/);
+			assert.match(systemPrompt, /importNotes/);
+			assert.match(systemPrompt, /rather than in source/);
+			assert.match(systemPrompt, /ai-settings/);
+			assert.match(systemPrompt, /grouped in one action card/);
+		})
+	);
+
+	const validSibling = {
+		type: 'preferences.update' as const,
+		preferences: { diet: 'mediterranean' }
+	};
+
+	for (const badCommand of [
+		{ type: 'preferences.update', preferences: { provider: 'anthropic', model: 'claude' } },
+		{ type: 'preferences.update', preferences: { usePersonalAI: true } },
+		{
+			type: 'recipe.upsert',
+			recipe: { ...kitchen.recipes[0], id: 'bad-source', source: 'http://insecure.example/recipe' }
+		},
+		{
+			type: 'recipe.upsert',
+			recipe: { ...kitchen.recipes[0], id: 'bad-servings', servings: 30 }
+		}
+	]) {
+		const soloResult = await runAIRequest(
+			request,
+			provider({ reply: 'Ready.', commands: [badCommand] })
+		);
+		assert.deepEqual(soloResult, {
+			reply: 'Ready.',
+			commands: [],
+			droppedCommands: 1
+		});
+
+		const mixedResult = (await runAIRequest(
+			request,
+			provider({ reply: 'Ready.', commands: [badCommand, validSibling] })
+		)) as { reply: string; commands: unknown[]; droppedCommands?: number };
+		assert.deepEqual(mixedResult, {
+			reply: 'Ready.',
+			commands: [validSibling],
+			droppedCommands: 1
+		});
+		const applied = applyButlerCommands(kitchen, mixedResult.commands).state;
+		assert.equal(applied.preferences.diet, 'mediterranean');
+		assert.equal(applied.preferences.provider, 'openai');
+		assert.equal(applied.preferences.model, 'gpt-4o-mini');
+		assert.equal(applied.preferences.usePersonalAI, false);
+		assert.equal(
+			applied.recipes.some((recipe) => recipe.id === 'bad-source' || recipe.id === 'bad-servings'),
+			false
+		);
+	}
+
+	const plainAttribution = (await runAIRequest(
+		request,
+		provider({
+			reply: 'Ready.',
+			commands: [
+				{
+					type: 'recipe.upsert',
+					recipe: { ...kitchen.recipes[0], id: 'bistro-dish', source: 'Inspired by a local bistro' }
+				}
+			]
+		})
+	)) as { reply: string; commands: unknown[] };
+	const withPlainAttribution = applyButlerCommands(kitchen, plainAttribution.commands).state;
+	const bistroDish = withPlainAttribution.recipes.find((recipe) => recipe.id === 'bistro-dish');
+	assert.equal(bistroDish?.source, undefined);
+	assert.equal(bistroDish?.sourceName, 'Inspired by a local bistro');
+});
+
 test('Basil can propose recipe.complete with explicit deductPantry and rejects omitted deductPantry', async () => {
 	const { createInitialState } = await import('../src/lib/data.ts');
 	const { applyButlerCommands } = await import('../src/lib/butler.ts');
@@ -886,8 +974,14 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 
 	const commandVariants = observedSchema.properties.commands.items.anyOf as any[];
 	assert.equal(observedSchema.properties.commands.items.oneOf, undefined);
-	assert.equal(commandVariants.length, 17);
+	assert.equal(commandVariants.length, 18);
 	assert.equal(commandVariants.length, ButlerCommandSchema.options.length);
+	const mealReopenVariant = commandVariants.find(
+		(variant) => variant.properties?.type?.const === 'meal.reopen'
+	);
+	assert.ok(mealReopenVariant);
+	assert.equal(mealReopenVariant.additionalProperties, false);
+	assert.deepEqual(mealReopenVariant.required, ['type', 'id']);
 	const recipeCompleteVariant = commandVariants.find(
 		(variant) => variant.properties?.type?.const === 'recipe.complete'
 	);
@@ -1077,4 +1171,47 @@ test('butler chat prompt resolves selectedRecipeId references and preserves reci
 	assert.equal(applied.recipes.length, kitchen.recipes.length);
 	assert.ok(updated.tags.includes('Vegan'));
 	assert.ok(updated.ingredients.some((item) => item.name === 'crushed red pepper'));
+});
+
+test('butler chat prompt documents meal.reopen and cascade-drops meal.reopen on invalid meal.upsert', async () => {
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const kitchen = createInitialState();
+	const meal = kitchen.meals[0]!;
+
+	const chatResult = (await runAIRequest(
+		{
+			...request,
+			messages: [{ role: 'user', content: 'Reopen tonight’s dinner on the meal plan.' }],
+			context: JSON.stringify({ ...kitchen, today: '2026-10-23' })
+		},
+		provider(
+			{
+				reply: 'I have prepared to return dinner to your meal plan without altering the pantry.',
+				commands: [
+					{
+						type: 'meal.upsert',
+						meal: {
+							id: 'bad-meal',
+							date: 'not-a-date',
+							slot: 'Dinner',
+							recipeId: meal.recipeId,
+							servings: 2
+						}
+					},
+					{ type: 'meal.reopen', id: 'bad-meal' },
+					{ type: 'meal.reopen', id: meal.id },
+					{ type: 'shopping.generate', weekStart: '2026-10-19' }
+				]
+			},
+			(body) => {
+				const system = String(body.messages[0].content);
+				assert.match(system, /meal\.reopen/);
+			}
+		)
+	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
+	assert.equal(chatResult.droppedCommands, 2);
+	assert.deepEqual(chatResult.commands, [
+		{ type: 'meal.reopen', id: meal.id },
+		{ type: 'shopping.generate', weekStart: '2026-10-19' }
+	]);
 });
