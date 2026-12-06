@@ -5,6 +5,7 @@ import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
 import { render } from 'svelte/server';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import type * as syncMod from '../src/lib/client-sync.ts';
 import { RESET_TOKEN_SESSION_KEY } from '../src/lib/client-workflows.ts';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
@@ -132,6 +133,33 @@ const MobileDrawerServer = loadSvelteServerComponent(
 	{},
 	'MobileDrawer.svelte'
 );
+const AccountDialogsServer = loadSvelteServerComponent(
+	compileSvelteServer(
+		readRepoFile('src/lib/components/AccountDialogs.svelte'),
+		'src/lib/components/AccountDialogs.svelte'
+	),
+	{
+		'@lucide/svelte': iconProxy,
+		'#lib/focus.ts': defaultFocusStub,
+		'./FormField.svelte': componentModule(FormFieldServer)
+	},
+	{ Boolean, Object },
+	'AccountDialogs.svelte'
+);
+const HouseholdDialogsServer = loadSvelteServerComponent(
+	compileSvelteServer(
+		readRepoFile('src/lib/components/HouseholdDialogs.svelte'),
+		'src/lib/components/HouseholdDialogs.svelte'
+	),
+	{
+		'@lucide/svelte': iconProxy,
+		'#lib/aria-labels.ts': ariaLabelsMod,
+		'#lib/focus.ts': defaultFocusStub,
+		'./FormField.svelte': componentModule(FormFieldServer)
+	},
+	{ Intl, Number, Boolean, Object },
+	'HouseholdDialogs.svelte'
+);
 
 const pageServerJs = compileSvelteServer(hookedPageSource, 'src/routes/+page.svelte');
 
@@ -184,6 +212,8 @@ const PageServer = loadSvelteServerComponent(
 			'svelte/animate': svelteAnimate,
 			'#lib/motion.ts': { ...defaultMotionStub, prefersReducedMotion: () => true },
 			'#lib/components/ModalDialog.svelte': componentModule(ModalDialogServer),
+			'#lib/components/AccountDialogs.svelte': componentModule(AccountDialogsServer),
+			'#lib/components/HouseholdDialogs.svelte': componentModule(HouseholdDialogsServer),
 			'#lib/components/MobileDrawer.svelte': componentModule(MobileDrawerServer),
 			'#lib/components/FormField.svelte': componentModule(FormFieldServer)
 		},

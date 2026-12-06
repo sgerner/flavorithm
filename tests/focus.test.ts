@@ -1144,16 +1144,21 @@ function installGlobalDOM() {
 installGlobalDOM();
 initSvelteDomOperations();
 
-function compileClientComponent(filePath: string, extraMods: Record<string, unknown> = {}) {
-	const cjs = compileSvelteClient(readFileSync(filePath, 'utf8'), filePath);
+function compileClientSource(
+	filename: string,
+	source: string,
+	extraMods: Record<string, unknown> = {}
+) {
+	const cjs = compileSvelteClient(source, filename);
 	return loadSvelteClientComponent<any>(cjs, {
 		dom: true,
-		label: filePath,
+		label: filename,
 		allowlist: {
 			'@lucide/svelte': iconProxy,
 			'#lib/action-labels.ts': actionLabelsMod,
 			'#lib/aria-labels.ts': ariaLabelsMod,
 			'#lib/focus.ts': focusMod,
+			'#lib/form-validation.ts': formValidationMod,
 			'#lib/motion.ts': {
 				backdropMotion: () => ({ duration: 0 }),
 				dialogMotion: () => ({ duration: 0 }),
@@ -1163,6 +1168,10 @@ function compileClientComponent(filePath: string, extraMods: Record<string, unkn
 			...extraMods
 		},
 		globals: {
+			Date,
+			Intl,
+			Map,
+			Set,
 			JSON,
 			Array,
 			Object,
@@ -1182,9 +1191,20 @@ function compileClientComponent(filePath: string, extraMods: Record<string, unkn
 	});
 }
 
+function compileClientComponent(filePath: string, extraMods: Record<string, unknown> = {}) {
+	return compileClientSource(filePath, readFileSync(filePath, 'utf8'), extraMods);
+}
+
+const FormField = compileClientComponent('src/lib/components/FormField.svelte');
 const DialogCloseButton = compileClientComponent('src/lib/components/DialogCloseButton.svelte');
 const ModalDialog = compileClientComponent('src/lib/components/ModalDialog.svelte', {
 	'#lib/components/DialogCloseButton.svelte': componentModule(DialogCloseButton)
+});
+const AccountDialogs = compileClientComponent('src/lib/components/AccountDialogs.svelte', {
+	'./FormField.svelte': componentModule(FormField)
+});
+const HouseholdDialogs = compileClientComponent('src/lib/components/HouseholdDialogs.svelte', {
+	'./FormField.svelte': componentModule(FormField)
 });
 const MobileDrawer = compileClientComponent('src/lib/components/MobileDrawer.svelte');
 const ToggleButton = compileClientComponent('src/lib/components/ToggleButton.svelte');
@@ -2975,3 +2995,517 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		dispose();
 	}
 });
+
+test(
+	'extracted AccountDialogs preserves keyboard focus handoff, invalid-field focus, CLI recovery, and Escape dismissal',
+	withMockDOM(async (doc) => {
+		const trigger = doc.el('button', { id: 'account-trigger' });
+		const host = doc.el('div');
+		doc.body.append(trigger, host);
+		trigger.focus();
+
+		let harness!: {
+			modal: string;
+			authMode: string;
+			emailDelivery: boolean;
+			busy: boolean;
+			resetToken: string;
+			authEmailError: string;
+			deletePasswordError: string;
+			cliRecoverCopied: boolean;
+			copyClicks: number;
+			focusInvalid: () => boolean;
+		};
+
+		const AccountHarness = compileClientSource(
+			'AccountHarness.svelte',
+			`<script lang="ts">
+				import ModalDialog from '#lib/components/ModalDialog.svelte';
+				import AccountDialogs from '#lib/components/AccountDialogs.svelte';
+				import { focusFirstInvalid } from '#lib/form-validation.ts';
+
+				let { onReady }: { onReady: (api: unknown) => void } = $props();
+				let modal = $state('auth');
+				let authMode = $state('login');
+				let emailDelivery = $state(false);
+				let busy = $state(false);
+				let resetToken = $state('tok-active');
+				let authEmailError = $state('');
+				let deletePasswordError = $state('');
+				let cliRecoverCopied = $state(false);
+				let copyClicks = $state(0);
+				let formEl = $state<HTMLFormElement | undefined>(undefined);
+
+				(() => onReady)()({
+					get modal() { return modal; },
+					set modal(v: string) { modal = v; },
+					get authMode() { return authMode; },
+					set authMode(v: string) { authMode = v; },
+					get emailDelivery() { return emailDelivery; },
+					set emailDelivery(v: boolean) { emailDelivery = v; },
+					get busy() { return busy; },
+					set busy(v: boolean) { busy = v; },
+					get resetToken() { return resetToken; },
+					set resetToken(v: string) { resetToken = v; },
+					get authEmailError() { return authEmailError; },
+					set authEmailError(v: string) { authEmailError = v; },
+					get deletePasswordError() { return deletePasswordError; },
+					set deletePasswordError(v: string) { deletePasswordError = v; },
+					get cliRecoverCopied() { return cliRecoverCopied; },
+					set cliRecoverCopied(v: boolean) { cliRecoverCopied = v; },
+					get copyClicks() { return copyClicks; },
+					focusInvalid: () => Boolean(focusFirstInvalid(formEl))
+				});
+			</script>
+			<ModalDialog
+				label="Account"
+				viewKey={modal}
+				onclose={() => {
+					modal = '';
+				}}
+			>
+				<AccountDialogs
+					{modal}
+					managedAuth={false}
+					{emailDelivery}
+					{busy}
+					{resetToken}
+					{authEmailError}
+					{deletePasswordError}
+					{cliRecoverCopied}
+					bind:authMode
+					bind:formEl
+					onAuthenticate={(e) => e.preventDefault()}
+					onDeleteAccount={(e) => e.preventDefault()}
+					onRecover={(e) => e.preventDefault()}
+					onOpenRecover={() => { modal = 'recover'; }}
+					onReopenReset={() => { modal = 'reset'; }}
+					onDismissReset={() => { resetToken = ''; }}
+					onCopyCliRecoverCommand={() => {
+						copyClicks += 1;
+						cliRecoverCopied = true;
+					}}
+					onBackToLogin={() => {
+						modal = 'auth';
+						authMode = 'login';
+					}}
+					onToggleAuthMode={() => {
+						authMode = authMode === 'register' ? 'login' : 'register';
+					}}
+				/>
+			</ModalDialog>`,
+			{
+				'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialog },
+				'#lib/components/AccountDialogs.svelte': { __esModule: true, default: AccountDialogs }
+			}
+		);
+
+		const instance = mount(AccountHarness, {
+			target: host as unknown as Element,
+			props: {
+				onReady: (api: typeof harness) => {
+					harness = api;
+				}
+			}
+		});
+		flushSync();
+		await flushMicrotasks();
+
+		// 1. Dismissing active reset reopen banner transfers focus to #auth-email instead of dropping to body
+		const dismissResetBtn = host.querySelector('.reset-reopen-actions .text-button')!;
+		dismissResetBtn.focus();
+		dismissResetBtn.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.resetToken, '');
+		assert.equal(doc.activeElement?.id, 'auth-email');
+
+		// 2. Reopening password reset from banner transfers focus to #reset-password, and Back to sign in returns to #auth-email
+		harness.resetToken = 'tok-active';
+		flushSync();
+		const reopenResetBtn = host.querySelector('.reset-reopen-actions .secondary')!;
+		reopenResetBtn.focus();
+		reopenResetBtn.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.modal, 'reset');
+		assert.equal(doc.activeElement?.id, 'reset-password');
+
+		const backFromResetBtn = host.querySelector('button.text-button.full')!;
+		backFromResetBtn.focus();
+		backFromResetBtn.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.modal, 'auth');
+		assert.equal(doc.activeElement?.id, 'auth-email');
+
+		// 3. Forgot password without emailDelivery opens CLI recovery, focuses #cli-recover-email, retains copy focus, and returns to #auth-email
+		const openRecoverBtn = host.querySelector('form button.text-button')!;
+		openRecoverBtn.focus();
+		openRecoverBtn.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.modal, 'recover');
+		assert.equal(doc.activeElement?.id, 'cli-recover-email');
+
+		const copyCmdBtn = host.querySelector('.cli-recovery-box .icon-button')!;
+		copyCmdBtn.focus();
+		copyCmdBtn.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.copyClicks, 1);
+		assert.equal(doc.activeElement === copyCmdBtn, true);
+		assert.equal(copyCmdBtn.getAttribute('aria-label'), 'Reset command copied');
+
+		const backFromCliBtn = host.querySelector('button.secondary.full')!;
+		backFromCliBtn.focus();
+		backFromCliBtn.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.modal, 'auth');
+		assert.equal(doc.activeElement?.id, 'auth-email');
+
+		// 4. Email-delivery recover view focuses #recover-email, focuses invalid #recover-email via bind:formEl, and hands off Back to sign in -> #auth-email
+		harness.emailDelivery = true;
+		flushSync();
+		const openEmailRecoverBtn = host.querySelector('form button.text-button')!;
+		openEmailRecoverBtn.focus();
+		openEmailRecoverBtn.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.modal, 'recover');
+		assert.equal(doc.activeElement?.id, 'recover-email');
+
+		const backFromEmailRecoverBtn = host.querySelector('button.text-button.full')!;
+		backFromEmailRecoverBtn.focus();
+		backFromEmailRecoverBtn.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.modal, 'auth');
+		assert.equal(doc.activeElement?.id, 'auth-email');
+
+		// 5. bind:formEl + focusFirstInvalid focuses invalid controls across auth and delete dialogs
+		harness.authEmailError = 'Enter your email address.';
+		flushSync();
+		assert.equal(harness.focusInvalid(), true);
+		assert.equal(doc.activeElement?.id, 'auth-email');
+
+		harness.modal = 'delete';
+		harness.deletePasswordError = 'Enter your password to confirm account deletion.';
+		flushSync();
+		assert.equal(harness.focusInvalid(), true);
+		assert.equal(doc.activeElement?.id, 'delete-password');
+
+		// 6. Escape inside extracted dialog invokes ModalDialog onclose, and deactivating dialog restores trigger focus
+		const dialog = host.querySelector('[role="dialog"]')!;
+		const deletePwdInput = host.querySelector('#delete-password')!;
+		deletePwdInput.focus();
+		deletePwdInput.dispatchEvent({
+			type: 'keydown',
+			key: 'Escape',
+			repeat: false,
+			bubbles: true
+		});
+		flushSync();
+		assert.equal(harness.modal, '');
+		dialog.inert = true;
+		await flushMicrotasks();
+		assert.equal(doc.activeElement === trigger, true);
+
+		await unmount(instance);
+	})
+);
+
+test(
+	'extracted HouseholdDialogs preserves invite focus handoff and pending-edit recovery across join, confirmJoin, and leave',
+	withMockDOM(async (doc) => {
+		const trigger = doc.el('button', { id: 'household-trigger' });
+		const host = doc.el('div');
+		doc.body.append(trigger, host);
+		trigger.focus();
+
+		let harness!: {
+			modal: string;
+			householdBusy: boolean;
+			busy: boolean;
+			joinCodeError: string;
+			pendingUnsyncedExit: {
+				kind: 'logout' | 'join' | 'leave';
+				confirmJoinReplace?: boolean;
+			} | null;
+			invites: Array<{ inviteId: string; expiresAt: number }>;
+			exportsCount: number;
+			discardJoinCalls: number;
+			discardConfirmJoinCalls: number;
+			discardLeaveCalls: number;
+			focusInvalid: () => boolean;
+		};
+		const pendingExports: Array<() => void> = [];
+
+		const HouseholdHarness = compileClientSource(
+			'HouseholdHarness.svelte',
+			`<script lang="ts">
+				import ModalDialog from '#lib/components/ModalDialog.svelte';
+				import HouseholdDialogs from '#lib/components/HouseholdDialogs.svelte';
+				import { focusFirstInvalid } from '#lib/form-validation.ts';
+
+				let {
+					onReady,
+					onAsyncExport
+				}: {
+					onReady: (api: unknown) => void;
+					onAsyncExport: (done: () => void) => void;
+				} = $props();
+				let modal = $state('household');
+				let householdBusy = $state(false);
+				let busy = $state(false);
+				let joinCodeError = $state('');
+				let pendingUnsyncedExit = $state<{
+					kind: 'logout' | 'join' | 'leave';
+					confirmJoinReplace?: boolean;
+				} | null>(null);
+				let invites = $state([
+					{ inviteId: 'inv-1', expiresAt: Date.UTC(2026, 11, 20) },
+					{ inviteId: 'inv-2', expiresAt: Date.UTC(2026, 11, 21) }
+				]);
+				let exportsCount = $state(0);
+				let discardJoinCalls = $state(0);
+				let discardConfirmJoinCalls = $state(0);
+				let discardLeaveCalls = $state(0);
+				let formEl = $state<HTMLFormElement | undefined>(undefined);
+
+				const user = { id: 'u-1', name: 'Alex', email: 'alex@example.com', householdId: 'h-1' };
+				const members = [
+					{ id: 'u-1', name: 'Alex', email: 'alex@example.com', role: 'owner' },
+					{ id: 'u-2', name: 'Sam', email: 'sam@example.com', role: 'member' }
+				];
+
+				(() => onReady)()({
+					get modal() { return modal; },
+					set modal(v: string) { modal = v; },
+					get householdBusy() { return householdBusy; },
+					set householdBusy(v: boolean) { householdBusy = v; },
+					get busy() { return busy; },
+					set busy(v: boolean) { busy = v; },
+					get joinCodeError() { return joinCodeError; },
+					set joinCodeError(v: string) { joinCodeError = v; },
+					get pendingUnsyncedExit() { return pendingUnsyncedExit; },
+					set pendingUnsyncedExit(v: typeof pendingUnsyncedExit) { pendingUnsyncedExit = v; },
+					get invites() { return invites; },
+					get exportsCount() { return exportsCount; },
+					get discardJoinCalls() { return discardJoinCalls; },
+					get discardConfirmJoinCalls() { return discardConfirmJoinCalls; },
+					get discardLeaveCalls() { return discardLeaveCalls; },
+					focusInvalid: () => Boolean(focusFirstInvalid(formEl))
+				});
+			</script>
+			<ModalDialog
+				label="Household"
+				viewKey={modal}
+				onclose={() => {
+					modal = '';
+				}}
+			>
+				<HouseholdDialogs
+					{modal}
+					{user}
+					{members}
+					householdInvites={invites}
+					canManageHousehold={true}
+					{householdBusy}
+					{busy}
+					{joinCodeError}
+					{pendingUnsyncedExit}
+					bind:formEl
+					onAskRemoveMember={() => {}}
+					onRevokeInvite={(id) => { invites = invites.filter((item) => item.inviteId !== id); }}
+					onCreateInvite={() => {}}
+					onCopyInvite={() => {}}
+					onJoin={(e) => e.preventDefault()}
+					onConfirmJoin={() => {}}
+					onDiscardAndJoin={() => {
+						discardJoinCalls += 1;
+						householdBusy = true;
+						pendingUnsyncedExit = null;
+					}}
+					onDiscardAndConfirmJoin={() => {
+						discardConfirmJoinCalls += 1;
+						householdBusy = true;
+						pendingUnsyncedExit = null;
+					}}
+					onDiscardAndLeave={() => {
+						discardLeaveCalls += 1;
+						busy = true;
+						householdBusy = true;
+						pendingUnsyncedExit = null;
+					}}
+					onCancelUnsyncedExit={() => { pendingUnsyncedExit = null; }}
+					onOpenLeave={() => { pendingUnsyncedExit = null; modal = 'leave'; }}
+					onCancelSubdialog={() => { pendingUnsyncedExit = null; modal = 'household'; }}
+					onCancelRemoveMember={() => { modal = 'household'; }}
+					onConfirmRemoveMember={() => {}}
+					onLeaveHousehold={() => {}}
+					onExportKitchen={() => {
+						exportsCount += 1;
+						onAsyncExport(() => {
+							pendingUnsyncedExit = null;
+						});
+					}}
+				/>
+			</ModalDialog>`,
+			{
+				'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialog },
+				'#lib/components/HouseholdDialogs.svelte': { __esModule: true, default: HouseholdDialogs }
+			}
+		);
+
+		const instance = mount(HouseholdHarness, {
+			target: host as unknown as Element,
+			props: {
+				onReady: (api: typeof harness) => {
+					harness = api;
+				},
+				onAsyncExport: (done: () => void) => {
+					pendingExports.push(done);
+				}
+			}
+		});
+		flushSync();
+		await flushMicrotasks();
+
+		// 1. Revoking invitations hands focus to the next invite row button, then to Create invitation
+		const firstRevoke = host.querySelectorAll('.invite-row button')[0]!;
+		firstRevoke.focus();
+		firstRevoke.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		const remainingRevoke = host.querySelector('.invite-row button')!;
+		assert.equal(doc.activeElement === remainingRevoke, true);
+
+		remainingRevoke.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		const createInviteBtn = host.querySelector('.household-invites button.primary')!;
+		assert.equal(doc.activeElement === createInviteBtn, true);
+
+		// 2. Household join pending-edit recovery: Cancel -> #household-join-code; async Export backup -> Join household submit; Discard hands off to Join household submit without dropping to body
+		harness.pendingUnsyncedExit = { kind: 'join' };
+		flushSync();
+		const joinCancelExitBtn = host.querySelector('.unsynced-exit-actions .text-button')!;
+		joinCancelExitBtn.focus();
+		joinCancelExitBtn.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.pendingUnsyncedExit, null);
+		assert.equal(doc.activeElement?.id, 'household-join-code');
+
+		harness.pendingUnsyncedExit = { kind: 'join' };
+		flushSync();
+		const joinExportExitBtn = host.querySelector('.unsynced-exit-actions .secondary')!;
+		joinExportExitBtn.focus();
+		joinExportExitBtn.dispatchEvent({ type: 'click', bubbles: true });
+		await flushMicrotasks();
+		// Simulate async archive export resolving after initial click microtasks have already drained
+		pendingExports.shift()?.();
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.exportsCount, 1);
+		assert.equal(harness.pendingUnsyncedExit, null);
+		assert.equal(doc.activeElement === host.querySelector('form button[type="submit"]'), true);
+
+		harness.pendingUnsyncedExit = { kind: 'join' };
+		harness.householdBusy = true;
+		flushSync();
+		const discardJoinBtn = host.querySelector('.unsynced-exit-actions .danger-action')!;
+		discardJoinBtn.focus();
+		discardJoinBtn.dispatchEvent({ type: 'click', bubbles: true });
+		assert.equal(harness.discardJoinCalls, 0);
+		harness.householdBusy = false;
+		flushSync();
+		discardJoinBtn.focus();
+		discardJoinBtn.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.discardJoinCalls, 1);
+		assert.equal(harness.pendingUnsyncedExit, null);
+		assert.equal(doc.activeElement === host.querySelector('form button[type="submit"]'), true);
+		harness.householdBusy = false;
+		flushSync();
+
+		// 3. confirmJoin pending-edit recovery: Cancel -> .dialog-actions .secondary; Discard hands off to .dialog-actions .danger-action while transition is in flight
+		harness.modal = 'confirmJoin';
+		harness.pendingUnsyncedExit = { kind: 'join', confirmJoinReplace: true };
+		flushSync();
+		await flushMicrotasks();
+		const confirmCancelExitBtn = host.querySelector('.unsynced-exit-actions .text-button')!;
+		confirmCancelExitBtn.focus();
+		confirmCancelExitBtn.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.pendingUnsyncedExit, null);
+		assert.equal(doc.activeElement === host.querySelector('.dialog-actions .secondary'), true);
+
+		harness.pendingUnsyncedExit = { kind: 'join', confirmJoinReplace: true };
+		flushSync();
+		const discardConfirmBtn = host.querySelector('.unsynced-exit-actions .danger-action')!;
+		discardConfirmBtn.focus();
+		discardConfirmBtn.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.discardConfirmJoinCalls, 1);
+		assert.equal(harness.pendingUnsyncedExit, null);
+		assert.equal(doc.activeElement === host.querySelector('.dialog-actions .danger-action'), true);
+		harness.householdBusy = false;
+		flushSync();
+
+		// 4. leave pending-edit recovery: async Export backup -> Leave household button; Cancel -> Stay in household button; Discard hands off to Leave household button while in flight
+		harness.modal = 'leave';
+		harness.pendingUnsyncedExit = { kind: 'leave' };
+		flushSync();
+		await flushMicrotasks();
+		const leaveExportExitBtn = host.querySelector('.unsynced-exit-actions .secondary')!;
+		leaveExportExitBtn.focus();
+		leaveExportExitBtn.dispatchEvent({ type: 'click', bubbles: true });
+		await flushMicrotasks();
+		pendingExports.shift()?.();
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.exportsCount, 2);
+		assert.equal(harness.pendingUnsyncedExit, null);
+		assert.equal(doc.activeElement === host.querySelector('.dialog-actions .danger-action'), true);
+
+		harness.pendingUnsyncedExit = { kind: 'leave' };
+		flushSync();
+		const leaveCancelExitBtn = host.querySelector('.unsynced-exit-actions .text-button')!;
+		leaveCancelExitBtn.focus();
+		leaveCancelExitBtn.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.pendingUnsyncedExit, null);
+		assert.equal(doc.activeElement === host.querySelector('.dialog-actions .secondary'), true);
+
+		harness.pendingUnsyncedExit = { kind: 'leave' };
+		flushSync();
+		const discardLeaveBtn = host.querySelector('.unsynced-exit-actions .danger-action')!;
+		discardLeaveBtn.focus();
+		discardLeaveBtn.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.discardLeaveCalls, 1);
+		assert.equal(harness.pendingUnsyncedExit, null);
+		assert.equal(doc.activeElement === host.querySelector('.dialog-actions .danger-action'), true);
+		harness.busy = false;
+		harness.householdBusy = false;
+		flushSync();
+
+		// 5. Invalid invite code focuses #household-join-code via bound formEl
+		harness.modal = 'household';
+		harness.pendingUnsyncedExit = null;
+		harness.joinCodeError = 'Enter an invitation code.';
+		flushSync();
+		assert.equal(harness.focusInvalid(), true);
+		assert.equal(doc.activeElement?.id, 'household-join-code');
+
+		await unmount(instance);
+	})
+);

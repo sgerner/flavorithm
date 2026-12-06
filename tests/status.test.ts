@@ -1,10 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { runInNewContext } from 'node:vm';
-import ts from 'typescript';
-import { compile } from 'svelte/compiler';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as focusMod from '../src/lib/focus.ts';
 import * as motionMod from '../src/lib/motion.ts';
@@ -18,6 +14,15 @@ import {
 	formatWebSearchStatus,
 	isToastVisibleForOwner
 } from '../src/lib/status.ts';
+import {
+	compileSvelteClient,
+	componentModule,
+	iconProxy,
+	initSvelteDomOperations,
+	loadSvelteClientComponent,
+	svelteClient as svelteInternalClient,
+	svelteClientIndex
+} from './helpers/svelte-vm-registry.ts';
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -314,8 +319,20 @@ test('formats recipe, pantry, online search, and Undo status messages clearly', 
 
 	assert.equal(formatShoppingStatus(0, 0, 0, 'all'), 'Your shopping list is empty.');
 	assert.equal(formatShoppingStatus(0, 3, 3, 'unpurchased'), 'All 3 items purchased.');
+	assert.equal(
+		formatShoppingStatus(0, 2, 2, 'unpurchased', 'Lemon chickpea orzo'),
+		'All 2 items purchased in Lemon chickpea orzo.'
+	);
 	assert.equal(formatShoppingStatus(2, 4, 2, 'unpurchased'), '2 unpurchased items shown.');
+	assert.equal(
+		formatShoppingStatus(2, 3, 1, 'unpurchased', 'Week of Dec 7'),
+		'2 unpurchased items shown for Week of Dec 7.'
+	);
 	assert.equal(formatShoppingStatus(4, 4, 2, 'all'), '4 shopping items shown.');
+	assert.equal(
+		formatShoppingStatus(3, 3, 1, 'all', 'Added by you'),
+		'3 shopping items shown for Added by you.'
+	);
 
 	assert.equal(
 		formatWebSearchStatus(0),
@@ -414,12 +431,6 @@ test('status store tracks --toast-clearance, restores focus when dismissing or u
 
 // --- Real Svelte 5 client ModalDialog + StatusRegion 300ms outro handoff harness ---
 
-const nodeRequire = createRequire(import.meta.url);
-const svelteInternalClient = nodeRequire('svelte/internal/client');
-const svelteClientIndex = nodeRequire(
-	`${process.cwd()}/node_modules/svelte/src/index-client.js`
-) as Record<string, unknown>;
-
 type ListenerRecord = { fn: (event: any) => void; capture: boolean };
 type ObserverEntry = { target: MiniElement; callback: () => void };
 const miniObservers = new Set<ObserverEntry>();
@@ -514,6 +525,10 @@ class MiniNode {
 		node.parentNode = this;
 		this.childNodes.push(node);
 		return node;
+	}
+
+	append(...nodes: MiniNode[]) {
+		for (const node of nodes) this.appendChild(node);
 	}
 
 	insertBefore<T extends MiniNode>(node: T, ref: MiniNode | null): T {
@@ -1018,6 +1033,13 @@ function readSlotAnnouncement(container: MiniElement): string {
 
 test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms and announces once on root StatusRegion without re-announcing consumed modal statuses', async (t) => {
 	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const advanceMotion = async () => {
+		// Svelte starts WAAPI transitions on a 16ms frame before running their duration timer.
+		t.mock.timers.tick(20);
+		await flushMicrotasks();
+		t.mock.timers.tick(300);
+		await flushMicrotasks();
+	};
 
 	const doc = new MiniDocument();
 	const win = {
@@ -1065,8 +1087,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		requestAnimationFrame: win.requestAnimationFrame,
 		cancelAnimationFrame: win.cancelAnimationFrame
 	});
-	nodeRequire('svelte/internal/init-operations');
-
+	initSvelteDomOperations();
 	statusMod.resetStatus();
 	statusMod.setStatusDomEnv({
 		document: doc as unknown as Document,
@@ -1079,45 +1100,30 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		source: string,
 		extraMods: Record<string, unknown> = {}
 	) => {
-		const js = compile(source, { filename, generate: 'client' }).js.code;
-		const cjs = ts.transpileModule(js, {
-			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-		}).outputText;
-		const noopIcon = () => {};
-		const iconProxy = new Proxy({}, { get: () => noopIcon });
-		const modMap: Record<string, unknown> = {
-			svelte: svelteClientIndex,
-			'svelte/internal/disclose-version': {},
-			'svelte/internal/init-operations': {},
-			'svelte/internal/client': svelteInternalClient,
-			'@lucide/svelte': iconProxy,
-			'#lib/action-labels.ts': actionLabelsMod,
-			'#lib/focus.ts': focusMod,
-			'#lib/motion.ts': motionMod,
-			'#lib/status.ts': statusMod,
-			...extraMods
-		};
-		const exports: { default?: any } = {};
-		const sandbox: Record<string, unknown> = {
-			exports,
-			module: { exports },
-			require: (id: string) => {
-				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected dependency ${id} in ${filename}`);
+		const cjs = compileSvelteClient(source, filename);
+		return loadSvelteClientComponent<any>(cjs, {
+			dom: true,
+			label: filename,
+			allowlist: {
+				'@lucide/svelte': iconProxy,
+				'#lib/action-labels.ts': actionLabelsMod,
+				'#lib/focus.ts': focusMod,
+				'#lib/motion.ts': motionMod,
+				'#lib/status.ts': statusMod,
+				...extraMods
 			},
-			window: win,
-			document: doc,
-			MutationObserver: MiniMutationObserver,
-			CustomEvent,
-			requestAnimationFrame: win.requestAnimationFrame,
-			cancelAnimationFrame: win.cancelAnimationFrame,
-			queueMicrotask,
-			setTimeout,
-			clearTimeout
-		};
-		sandbox.globalThis = sandbox;
-		runInNewContext(cjs, sandbox);
-		return exports.default;
+			globals: {
+				window: win,
+				document: doc,
+				MutationObserver: MiniMutationObserver,
+				CustomEvent,
+				requestAnimationFrame: win.requestAnimationFrame,
+				cancelAnimationFrame: win.cancelAnimationFrame,
+				queueMicrotask,
+				setTimeout,
+				clearTimeout
+			}
+		});
 	};
 
 	const DialogCloseButton = compileComponent(
@@ -1127,7 +1133,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 	const ModalDialog = compileComponent(
 		'src/lib/components/ModalDialog.svelte',
 		readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'),
-		{ '#lib/components/DialogCloseButton.svelte': { __esModule: true, default: DialogCloseButton } }
+		{ '#lib/components/DialogCloseButton.svelte': componentModule(DialogCloseButton) }
 	);
 	const StatusRegion = compileComponent(
 		'src/lib/components/StatusRegion.svelte',
@@ -1135,7 +1141,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 	);
 	const Harness = compileComponent(
 		'StatusOutroHarness.svelte',
-		`<script>
+		`<script lang="ts">
 			import ModalDialog from '#lib/components/ModalDialog.svelte';
 			import StatusRegion from '#lib/components/StatusRegion.svelte';
 			let {
@@ -1168,16 +1174,12 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 			</div>
 		{/if}`,
 		{
-			'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialog },
-			'#lib/components/StatusRegion.svelte': { __esModule: true, default: StatusRegion }
+			'#lib/components/ModalDialog.svelte': componentModule(ModalDialog),
+			'#lib/components/StatusRegion.svelte': componentModule(StatusRegion)
 		}
 	);
 
-	const { mount, unmount, flushSync } = svelteClientIndex as {
-		mount: (comp: any, opts: any) => any;
-		unmount: (inst: any) => Promise<void>;
-		flushSync: () => void;
-	};
+	const { mount, unmount, flushSync } = svelteClientIndex;
 
 	const target = doc.createElement('div');
 	doc.body.appendChild(target);
@@ -1190,7 +1192,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 
 	let instance: any;
 	try {
-		instance = mount(Harness, { target, props });
+		instance = mount(Harness, { target: target as unknown as Element, props });
 		flushSync();
 		await flushMicrotasks();
 
@@ -1209,8 +1211,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		props.modalOpen = true;
 		flushSync();
 		await flushMicrotasks();
-		t.mock.timers.tick(350);
-		await flushMicrotasks();
+		await advanceMotion();
 
 		const detailHost = target.querySelector('.detail-host')!;
 		assert.ok(detailHost.querySelector('[role="dialog"]'));
@@ -1252,9 +1253,8 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		);
 		assert.equal(rootSlotMutations, 0);
 
-		t.mock.timers.tick(350);
-		await flushMicrotasks();
-		assert.equal(target.querySelector('.detail-host'), null);
+		await advanceMotion();
+		assert.equal(Boolean(target.querySelector('.detail-host')), false);
 		checkRootMutation();
 		assert.equal(rootSlotMutations, 0);
 
@@ -1280,8 +1280,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		props.modalOpen = true;
 		flushSync();
 		await flushMicrotasks();
-		t.mock.timers.tick(350);
-		await flushMicrotasks();
+		await advanceMotion();
 
 		props.modalOpen = false;
 		statusMod.notifyStatus('Preferences saved.');
@@ -1302,21 +1301,16 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		assert.equal(rootSlotMutations, 1);
 
 		// Advance past 16ms WAAPI frame start and full 300ms outro completion: zero duplicate announcement
-		t.mock.timers.tick(20);
-		await flushMicrotasks();
+		await advanceMotion();
 		checkRootMutation();
-		t.mock.timers.tick(350);
-		await flushMicrotasks();
-		checkRootMutation();
-		assert.equal(target.querySelector('.detail-host'), null);
+		assert.equal(Boolean(target.querySelector('.detail-host')), false);
 		assert.equal(rootSlotMutations, 1, 'Single notify never announces twice across outro');
 
 		// 4. Reverse call order (notify -> close after microtask expiry) still announces unconsumed version once
 		props.modalOpen = true;
 		flushSync();
 		await flushMicrotasks();
-		t.mock.timers.tick(350);
-		await flushMicrotasks();
+		await advanceMotion();
 
 		// Simulate notify firing right as dialog closes across microtask boundary
 		statusMod.notifyStatus('Meal marked cooked.');
@@ -1330,8 +1324,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		assert.equal(readSlotAnnouncement(rootHost), 'Meal marked cooked.');
 		assert.equal(rootSlotMutations, 2);
 
-		t.mock.timers.tick(350);
-		await flushMicrotasks();
+		await advanceMotion();
 		checkRootMutation();
 		assert.equal(rootSlotMutations, 2);
 
@@ -1339,14 +1332,12 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		props.modalOpen = true;
 		flushSync();
 		await flushMicrotasks();
-		t.mock.timers.tick(350);
-		await flushMicrotasks();
+		await advanceMotion();
 
 		props.stackedOpen = true;
 		flushSync();
 		await flushMicrotasks();
-		t.mock.timers.tick(350);
-		await flushMicrotasks();
+		await advanceMotion();
 
 		props.stackedOpen = false;
 		statusMod.notifyStatus('Recipe updated.');
