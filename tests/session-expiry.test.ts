@@ -14,6 +14,7 @@ import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as butlerMod from '../src/lib/butler.ts';
+import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
 import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
@@ -555,6 +556,7 @@ function createPageInstance(
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
