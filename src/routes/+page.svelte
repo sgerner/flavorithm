@@ -34,7 +34,11 @@
 </script>
 
 <script lang="ts">
-	import { MAX_AI_PHOTO_INPUT_BYTES, prepareAIPhoto } from '#lib/cover-upload.ts';
+	import {
+		MAX_AI_PHOTO_INPUT_BYTES,
+		prepareAIPhoto,
+		preparePhotoPreview
+	} from '#lib/cover-upload.ts';
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
@@ -67,6 +71,7 @@
 		ACTION_LABELS,
 		accountControlCopy,
 		generateRecipesLabel,
+		pantryPhotoPickerLabel,
 		scanIngredientsLabel
 	} from '#lib/action-labels.ts';
 	import DialogCloseButton from '#lib/components/DialogCloseButton.svelte';
@@ -793,15 +798,23 @@
 	let scanBusy = $state(false);
 	let scanReviewOwner = $state('');
 	let scanController: AbortController | undefined;
+	let previewController: AbortController | undefined;
 	let scanGeneration = 0;
+	function abortStagedScanPreview() {
+		previewController?.abort();
+		previewController = undefined;
+		stagedScanPreview = '';
+	}
 	function cancelScan(silent = false) {
-		if (!scanBusy && !stagedScanFile) return;
+		if (!scanBusy && !stagedScanFile && !previewController) return;
 		const wasBusy = scanBusy;
 		scanGeneration++;
 		scanController?.abort();
 		scanController = undefined;
+		abortStagedScanPreview();
 		scanBusy = false;
 		stagedScanFile = null;
+		stagedScanUntried = false;
 		scanReviewOwner = '';
 		if (imageInput) imageInput.value = '';
 		if (!silent && wasBusy) notify('Photo scan cancelled.');
@@ -1479,15 +1492,47 @@
 	let pendingVoiceContinuation = $state<VoiceContinuation | null>(null);
 	let hostFallbackForcedPersonal = false;
 	let stagedScanFile = $state<File | null>(null);
+	let stagedScanUntried = $state(false);
 	let scanPickerOwner: string | undefined;
 	let stagedScanPreview = $state('');
+	$effect.pre(() => {
+		if (!stagedScanFile) stagedScanUntried = false;
+	});
 	$effect(() => {
 		const file = stagedScanFile;
-		if (!file || modal !== 'pantry' || typeof URL.createObjectURL !== 'function') return;
-		const preview = URL.createObjectURL(file);
-		stagedScanPreview = preview;
+		const inPantryModal = modal === 'pantry';
+		if (!file || !inPantryModal) {
+			abortStagedScanPreview();
+			return;
+		}
+		abortStagedScanPreview();
+		const controller = new AbortController();
+		previewController = controller;
+		void preparePhotoPreview(file, { signal: controller.signal })
+			.then((preview) => {
+				if (
+					!controller.signal.aborted &&
+					previewController === controller &&
+					stagedScanFile === file &&
+					modal === 'pantry'
+				) {
+					stagedScanPreview = preview;
+				}
+			})
+			.catch(() => {
+				if (
+					!controller.signal.aborted &&
+					previewController === controller &&
+					stagedScanFile === file
+				) {
+					stagedScanPreview = '';
+				}
+			});
 		return () => {
-			URL.revokeObjectURL(preview);
+			controller.abort();
+			if (previewController === controller) {
+				previewController = undefined;
+			}
 			stagedScanPreview = '';
 		};
 	});
@@ -2593,7 +2638,7 @@
 		statusStore.setOwner(statusOwner);
 		if (lastPantryOwner && lastPantryOwner !== statusOwner) {
 			if (lastPantryOwner !== 'guest:') {
-				if (scanBusy) cancelScan(true);
+				if (scanBusy || stagedScanFile) cancelScan(true);
 				cancelGenerate(true);
 				cancelNutrition(true);
 				const preservingVoicePantry =
@@ -2657,17 +2702,7 @@
 			}
 		}
 	});
-	function openScanReview(expectedOwner = statusOwner) {
-		if (expectedOwner !== statusOwner) return;
-		if (scanReviewOwner && scanReviewOwner !== statusOwner) return;
-		if (!stagedScanItems.length && !pantryInput.trim()) {
-			scanReviewOwner = '';
-			return;
-		}
-		scanReviewOwner = '';
-		if (statusStore.state.toast?.actionLabel === 'Review ingredients') {
-			dismissToast();
-		}
+	function transitionToPantryModal() {
 		if (modal && modal !== 'pantry') {
 			if (modal === 'generate') {
 				const wasGenerating = generateWorkflow.cancel();
@@ -2723,11 +2758,34 @@
 		mobileNav = false;
 		openModal('pantry');
 	}
+	function openScanReview(expectedOwner = statusOwner) {
+		if (expectedOwner !== statusOwner) return;
+		if (scanReviewOwner && scanReviewOwner !== statusOwner) return;
+		if (!stagedScanItems.length && !pantryInput.trim()) {
+			scanReviewOwner = '';
+			return;
+		}
+		scanReviewOwner = '';
+		if (statusStore.state.toast?.actionLabel === 'Review ingredients') {
+			dismissToast();
+		}
+		transitionToPantryModal();
+	}
 	function dismissScanReview() {
 		scanReviewOwner = '';
 		if (statusStore.state.toast?.actionLabel === 'Review ingredients') {
 			dismissToast();
 		}
+	}
+	function openStagedScan() {
+		if (!stagedScanFile) return;
+		transitionToPantryModal();
+	}
+	function dismissStagedScan() {
+		abortStagedScanPreview();
+		stagedScanFile = null;
+		stagedScanUntried = false;
+		if (imageInput) imageInput.value = '';
 	}
 	function clearEditingShoppingState() {
 		editingShoppingId = '';
@@ -3739,8 +3797,19 @@
 	}
 	async function addIngredients(event?: SubmitEvent) {
 		event?.preventDefault();
-		if (scanBusy || voiceBlocking || busy || (voiceBusy && !pantryInput.trim())) return;
+		if (
+			scanBusy ||
+			voiceBlocking ||
+			busy ||
+			(voiceBusy && !pantryInput.trim() && !stagedScanFile && !hasStagedScanItems)
+		) {
+			return;
+		}
 		if (voiceBusy) voiceController.stopForInteraction();
+		if (stagedScanFile && (stagedScanUntried || (!pantryInput.trim() && !hasStagedScanItems))) {
+			await scanPantryPhoto(stagedScanFile);
+			return;
+		}
 		const boundedInput = pantryInput.slice(0, 20_000);
 		const { items: parsedManual, rejectedCount: rejectedManual } =
 			parseIngredientBatch(boundedInput);
@@ -3783,6 +3852,8 @@
 		const previousStagedScanItems = JSON.parse(
 			JSON.stringify(stagedScanItems)
 		) as StagedPantryItem[];
+		const previousStagedScanFile = stagedScanFile;
+		const savedOwner = statusOwner;
 		const additions = accepted.map((item) => ({
 			name: item.name,
 			quantity: item.quantity,
@@ -3810,12 +3881,17 @@
 				pantryInput = '';
 				stagedScanItems = [];
 				stagedScanFile = null;
+				stagedScanUntried = false;
 				scanReviewOwner = '';
 				openModal('');
 			},
 			afterUndo: () => {
 				if (!pantryInput.trim()) pantryInput = boundedInput;
 				if (!stagedScanItems.length) stagedScanItems = previousStagedScanItems;
+				if (previousStagedScanFile && !stagedScanFile && statusOwner === savedOwner) {
+					stagedScanFile = previousStagedScanFile;
+					stagedScanUntried = false;
+				}
 			},
 			staleMessage: 'Your pantry changed again. Review the current quantities before editing.'
 		});
@@ -3879,6 +3955,10 @@
 						(scanReviewOwner && scanReviewOwner !== nextOwner) ||
 						(previousUser && previousOwner !== nextOwner)
 					) {
+						if (previousUser && previousOwner !== nextOwner) {
+							cancelScan(true);
+							pendingAIContinuation = null;
+						}
 						scanReviewOwner = '';
 						pantryInput = '';
 						stagedScanItems = [];
@@ -4103,10 +4183,12 @@
 	function clearPendingAIState() {
 		cancelGenerate(true);
 		cancelNutrition(true);
+		abortStagedScanPreview();
 		pendingAIContinuation = null;
 		hostFallbackForcedPersonal = false;
 		generateDraftReady = false;
 		stagedScanFile = null;
+		stagedScanUntried = false;
 		stagedScanItems = [];
 		scanReviewOwner = '';
 		if (imageInput) imageInput.value = '';
@@ -5820,6 +5902,11 @@
 			return;
 		}
 		stagedScanFile = file;
+		stagedScanUntried = true;
+		if (isAIReady() && (usingHostAI || connectionModel.selectedModel?.vision !== false)) {
+			await scanPantryPhoto(file);
+			return;
+		}
 		openModal('pantry');
 	}
 	async function scanPantryPhoto(file: File, fromContinuation = false) {
@@ -5828,6 +5915,7 @@
 		const startedInPantryModal = modal === 'pantry';
 		const owner = statusOwner;
 		stagedScanFile = file;
+		stagedScanUntried = false;
 		const continuation: PendingAIContinuation = {
 			kind: 'scan',
 			returnToPantryModal: startedInPantryModal || fromContinuation
@@ -7633,6 +7721,9 @@
 	}
 	function applyClosedModalState(next: ReturnType<typeof closeModalDialog<HouseholdMember>>) {
 		const closingModal = modal;
+		if (closingModal === 'pantry') {
+			abortStagedScanPreview();
+		}
 		if (closingModal === 'generate') {
 			const wasGenerating = generateWorkflow.cancel();
 			if (!wasGenerating && generatedBatch.candidates.length === 0) {
@@ -8924,6 +9015,29 @@
 							onclick={dismissScanReview}>Dismiss</button
 						>
 					</div>
+				</div>{:else if stagedScanFile && modal !== 'pantry'}<div
+					class="scan-status"
+					in:revealMotion
+				>
+					<span
+						><Camera size={17} aria-hidden="true" /><span
+							>Photo staged: <b>{stagedScanFile.name}</b></span
+						></span
+					>
+					<div class="scan-status-actions">
+						<button class="secondary" type="button" onclick={openStagedScan}
+							>Review staged photo</button
+						><button
+							class="text-button"
+							type="button"
+							aria-label={prefixSafeLabel('Dismiss', 'staged photo notice')}
+							use:focusHandoff={{
+								target: `button[aria-label="${ACTION_LABELS.scanIngredients}"], .pantry-summary div button`,
+								fallback: '#kitchen-content'
+							}}
+							onclick={dismissStagedScan}>Dismiss</button
+						>
+					</div>
 				</div>{/if}
 			{#if page === 'discover' || page === 'saved'}
 				{#if page === 'discover' && showPreferenceSetupPrompt}<div
@@ -10150,7 +10264,9 @@
 								onclick={() => {
 									if (!scanBusy && !busy && !voiceBlocking) {
 										voiceController.stopForInteraction();
+										abortStagedScanPreview();
 										stagedScanFile = null;
+										stagedScanUntried = false;
 									}
 								}}>Remove</button
 							>
@@ -10169,14 +10285,15 @@
 					><button
 						type="button"
 						class="secondary"
-						aria-busy={scanBusy}
+						aria-busy={stagedScanFile ? undefined : scanBusy}
 						use:busyAction={scanBusy || busy || voiceBlocking}
 						onclick={openPantryPhotoScan}
-						><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
+						><Camera size={17} aria-hidden="true" />
+						{pantryPhotoPickerLabel(scanBusy, Boolean(stagedScanFile))}</button
 					><button
 						type="submit"
 						class="primary"
-						disabled={voiceBusy && !pantryInput.trim()}
+						disabled={voiceBusy && !pantryInput.trim() && !stagedScanFile && !hasStagedScanItems}
 						use:busyAction={scanBusy || voiceBlocking || busy}
 						>{ACTION_LABELS.addIngredients} <ArrowRight size={17} aria-hidden="true" /></button
 					>
@@ -11280,6 +11397,11 @@
 		min-width: 0;
 		font-weight: 500;
 	}
+	.scan-status > span span,
+	.scan-status b {
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
 	.scan-status-actions {
 		display: inline-flex;
 		align-items: center;
@@ -11290,6 +11412,8 @@
 		min-width: 46px;
 		min-height: 46px;
 		padding: 10px 16px;
+	}
+	.scan-status button.secondary {
 		background: var(--surface);
 	}
 	.scan-status :global(.scan-spin) {

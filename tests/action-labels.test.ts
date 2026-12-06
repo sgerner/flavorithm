@@ -13,6 +13,7 @@ import {
 	ACTION_LABELS,
 	ADD_INGREDIENTS_LABEL,
 	BASIL_CHAT_LABEL,
+	CHOOSE_ANOTHER_PHOTO_LABEL,
 	CLOSE_DIALOG_LABEL,
 	DICTATE_INGREDIENTS_LABEL,
 	EDIT_RECIPE_PREFERENCES_LABEL,
@@ -23,6 +24,7 @@ import {
 	SCANNING_INGREDIENTS_LABEL,
 	accountControlCopy,
 	generateRecipesLabel,
+	pantryPhotoPickerLabel,
 	scanIngredientsLabel
 } from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
@@ -314,6 +316,7 @@ test('action-labels exports canonical labels and state helpers', () => {
 	assert.deepEqual(ACTION_LABELS, {
 		scanIngredients: 'Scan ingredients',
 		scanningIngredients: 'Scanning ingredients…',
+		chooseAnotherPhoto: 'Choose another photo',
 		dictateIngredients: 'Dictate ingredients',
 		addIngredients: 'Add ingredients',
 		generateRecipes: 'Generate recipes',
@@ -326,6 +329,10 @@ test('action-labels exports canonical labels and state helpers', () => {
 
 	assert.equal(scanIngredientsLabel(false), SCAN_INGREDIENTS_LABEL);
 	assert.equal(scanIngredientsLabel(true), SCANNING_INGREDIENTS_LABEL);
+	assert.equal(pantryPhotoPickerLabel(false, false), SCAN_INGREDIENTS_LABEL);
+	assert.equal(pantryPhotoPickerLabel(true, false), SCANNING_INGREDIENTS_LABEL);
+	assert.equal(pantryPhotoPickerLabel(false, true), CHOOSE_ANOTHER_PHOTO_LABEL);
+	assert.equal(pantryPhotoPickerLabel(true, true), CHOOSE_ANOTHER_PHOTO_LABEL);
 
 	assert.equal(generateRecipesLabel(false), GENERATE_RECIPES_LABEL);
 	assert.equal(generateRecipesLabel(true), GENERATING_RECIPES_LABEL);
@@ -765,6 +772,28 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 
 	// 2. Pantry modal idle, stagedScanFile, and busy states
 	for (const busy of [false, true]) {
+		const expectedScan = busy ? SCANNING_INGREDIENTS_LABEL : SCAN_INGREDIENTS_LABEL;
+		const unstaged = renderPage((api) => {
+			api.page = 'pantry';
+			api.modal = 'pantry';
+			api.scanBusy = busy;
+			api.stagedScanFile = null;
+		});
+		assertLabelInName(unstaged.doc, unstaged.idMap);
+		const unstagedDialog = queryAll(unstaged.doc, (el) => hasClass(el, 'flavor-dialog'))[0]!;
+		const unstagedBtns = queryAll(unstagedDialog, (el) => el.tag === 'button');
+		assert.equal(
+			unstagedBtns.filter((btn) => accessibleName(btn, unstaged.idMap) === expectedScan).length,
+			1,
+			'photo picker button uses canonical scan label when no photo is staged'
+		);
+		assert.equal(
+			unstagedBtns.some(
+				(btn) => accessibleName(btn, unstaged.idMap) === CHOOSE_ANOTHER_PHOTO_LABEL
+			),
+			false
+		);
+
 		const { doc, idMap } = renderPage((api) => {
 			api.page = 'pantry';
 			api.modal = 'pantry';
@@ -779,12 +808,19 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 		assert.equal(dialogBtnNames[0], CLOSE_DIALOG_LABEL);
 		assert.equal(dialogBtnNames.includes(DICTATE_INGREDIENTS_LABEL), true);
 		assert.equal(dialogBtnNames.includes(ADD_INGREDIENTS_LABEL), true);
-		const expectedScan = busy ? SCANNING_INGREDIENTS_LABEL : SCAN_INGREDIENTS_LABEL;
 		const scanMatches = dialogBtns.filter((btn) => accessibleName(btn, idMap) === expectedScan);
 		assert.equal(
 			scanMatches.length,
-			2,
-			'both photo picker button and .staged-scan submit button must use canonical scan label'
+			1,
+			'only .staged-scan submit button uses canonical scan label when stagedScanFile exists'
+		);
+		const pickerMatches = dialogBtns.filter(
+			(btn) => accessibleName(btn, idMap) === CHOOSE_ANOTHER_PHOTO_LABEL
+		);
+		assert.equal(
+			pickerMatches.length,
+			1,
+			'dialog-actions photo picker renders "Choose another photo" when stagedScanFile exists'
 		);
 		for (const btn of dialogBtns) assertStartsWithVisible(btn, idMap);
 		const imageInput = queryAll(

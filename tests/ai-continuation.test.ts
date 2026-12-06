@@ -634,6 +634,10 @@ function injectContinuationHook(svelteSource: string): string {
 		set pendingAIContinuation(value: PendingAIContinuation | null) { pendingAIContinuation = value; },
 		get stagedScanFile() { return stagedScanFile; },
 		set stagedScanFile(value: File | null) { stagedScanFile = value; },
+		get stagedScanUntried() { return stagedScanUntried; },
+		set stagedScanUntried(value: boolean) { stagedScanUntried = value; },
+		get stagedScanPreview() { return stagedScanPreview; },
+		set stagedScanPreview(value: string) { stagedScanPreview = value; },
 		get stagedScanItems() { return stagedScanItems; },
 		get pantryInput() { return pantryInput; },
 		set pantryInput(value: string) { pantryInput = value; },
@@ -795,6 +799,8 @@ function injectContinuationHook(svelteSource: string): string {
 		get scanReviewReady() { return scanReviewReady; },
 		openScanReview,
 		dismissScanReview,
+		openStagedScan,
+		dismissStagedScan,
 		dictate,
 		dictateRecipe,
 		dictateShopping,
@@ -863,6 +869,8 @@ type PageContinuationApi = {
 	};
 	pendingAIContinuation: PendingAIContinuation | null;
 	stagedScanFile: File | null;
+	stagedScanUntried: boolean;
+	stagedScanPreview: string;
 	stagedScanItems: StagedPantryItem[];
 	pantryInput: string;
 	pantryDraft: PantryDraft | null;
@@ -991,6 +999,8 @@ type PageContinuationApi = {
 	readonly scanReviewReady: boolean;
 	openScanReview: (expectedOwner?: string) => void;
 	dismissScanReview: () => void;
+	openStagedScan: () => void;
+	dismissStagedScan: () => void;
 	dictate: () => void;
 	dictateRecipe: () => void;
 	dictateShopping: () => void;
@@ -1084,6 +1094,7 @@ function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
 function createReactivePage(options?: {
 	fetchImpl?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 	preparePhotoImpl?: (file: File, opts?: { signal?: AbortSignal }) => Promise<string>;
+	preparePreviewImpl?: (file: File, opts?: { signal?: AbortSignal }) => Promise<string>;
 	documentImpl?: Record<string, unknown>;
 	windowImpl?: Record<string, unknown>;
 	ResizeObserverImpl?: unknown;
@@ -1093,6 +1104,12 @@ function createReactivePage(options?: {
 		(async (_file: File, opts?: { signal?: AbortSignal }) => {
 			opts?.signal?.throwIfAborted();
 			return 'data:image/jpeg;base64,dGVzdA==';
+		});
+	const preparePreview =
+		options?.preparePreviewImpl ??
+		(async (_file: File, opts?: { signal?: AbortSignal }) => {
+			opts?.signal?.throwIfAborted();
+			return 'data:image/jpeg;base64,cHJldmlldw==';
 		});
 	const modMap: Record<string, unknown> = {
 		svelte,
@@ -1104,7 +1121,8 @@ function createReactivePage(options?: {
 		'@lucide/svelte': iconProxy,
 		'#lib/cover-upload.ts': {
 			...coverUploadMod,
-			prepareAIPhoto: preparePhoto
+			prepareAIPhoto: preparePhoto,
+			preparePhotoPreview: preparePreview
 		},
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
@@ -4756,7 +4774,40 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 			assert.match(readyHtml, /Scanned ingredients are ready to review\./);
 			assert.match(readyHtml, />Review ingredients</);
 			assert.match(readyHtml, /aria-label="Dismiss scanned ingredients notice"/);
+
+			const stagedClosedHtml = renderPageHtml((api) => {
+				api.user = { ...userA };
+				api.page = view;
+				api.modal = '';
+				api.scanBusy = false;
+				api.stagedScanFile = new File([new Uint8Array([1, 2])], 'counter-herbs.jpg', {
+					type: 'image/jpeg'
+				});
+			});
+			assert.equal(
+				(stagedClosedHtml.match(/class="scan-status(?:\s|")/g) ?? []).length,
+				1,
+				`expected exactly 1 staged-photo .scan-status banner on ${view}`
+			);
+			assert.match(stagedClosedHtml, /Photo staged:\s*<b[^>]*>counter-herbs\.jpg<\/b>/);
+			assert.match(stagedClosedHtml, />Review staged photo</);
+			assert.match(stagedClosedHtml, /aria-label="Dismiss staged photo notice"/);
+			assert.doesNotMatch(stagedClosedHtml, /class="scan-status[^"]*"[^>]*role="status"/);
 		}
+
+		// Inside modal === 'pantry', stagedScanFile renders data: preview in .staged-scan and zero .scan-status banners when idle
+		const pantryModalStagedHtml = renderPageHtml((api) => {
+			api.user = { ...userA };
+			api.page = 'pantry';
+			api.modal = 'pantry';
+			api.scanBusy = false;
+			api.stagedScanFile = new File([new Uint8Array([1, 2])], 'counter-herbs.jpg', {
+				type: 'image/jpeg'
+			});
+			api.stagedScanPreview = 'data:image/jpeg;base64,cHJldmlldw==';
+		});
+		assert.equal((pantryModalStagedHtml.match(/class="scan-status\b[^"]*"/g) ?? []).length, 0);
+		assert.match(pantryModalStagedHtml, /src="data:image\/jpeg;base64,cHJldmlldw=="/);
 
 		// Inside modal === 'pantry', only the dialog .scan-status renders (not a duplicate .main-content one)
 		const pantryModalBusyHtml = renderPageHtml((api) => {
@@ -6474,6 +6525,341 @@ test('captureImport keeps #204 link-and-notes route ahead of local text extracti
 		assert.equal(api.modal, 'settings');
 		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
 		assert.equal(aiEndpointCalls, 0);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('scan auto-starts ready vision models, stages fallback photos with abortable data: previews, guards addIngredients + Undo, and supports reopen/dismiss', async () => {
+	let visionStatus = 200;
+	let visionIngredients: Array<{
+		name: string;
+		quantity: number;
+		unit: string;
+		category: string;
+	}> = [{ name: 'Roma tomatoes', quantity: 4, unit: 'whole', category: 'Produce' }];
+	let visionCalls = 0;
+
+	type PendingPreview = {
+		file: File;
+		signal: AbortSignal | undefined;
+		resolve: (dataUrl: string) => void;
+	};
+	const pendingPreviews: PendingPreview[] = [];
+	let holdPreviews = false;
+
+	const harness = createReactivePage({
+		preparePreviewImpl: (file, opts) => {
+			if (!holdPreviews) {
+				opts?.signal?.throwIfAborted();
+				return Promise.resolve(
+					`data:image/jpeg;base64,${Buffer.from(file.name).toString('base64')}`
+				);
+			}
+			return new Promise<string>((resolve, reject) => {
+				const signal = opts?.signal;
+				if (signal?.aborted) {
+					reject(new DOMException('Photo preparation aborted.', 'AbortError'));
+					return;
+				}
+				signal?.addEventListener(
+					'abort',
+					() => reject(new DOMException('Photo preparation aborted.', 'AbortError')),
+					{ once: true }
+				);
+				pendingPreviews.push({ file, signal, resolve });
+			});
+		},
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				visionCalls += 1;
+				if (visionStatus !== 200) {
+					return new Response(JSON.stringify({ error: 'Vision temporarily unavailable.' }), {
+						status: visionStatus,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				return new Response(JSON.stringify({ ingredients: visionIngredients }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.includes('/api/models')) {
+				return new Response(
+					JSON.stringify({
+						providers: [
+							{
+								id: 'openai',
+								name: 'OpenAI',
+								supported: true,
+								models: [
+									{ id: 'gpt-4o-mini', name: 'GPT-4o mini', vision: true },
+									{ id: 'gpt-text-only', name: 'GPT Text Only', vision: false }
+								]
+							}
+						],
+						models: []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/household') && init?.method === 'POST') {
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						householdId: 'house-switched',
+						members: [{ id: userA.id, name: userA.name, email: userA.email, role: 'owner' }],
+						invites: [],
+						canManage: true
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
+				return new Response(
+					JSON.stringify({
+						user: harness.api?.user ?? null,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/auth') && init?.method === 'POST') {
+				return new Response(JSON.stringify({ ok: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	const flushEffects = async () => {
+		await Promise.resolve();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	};
+
+	try {
+		const { api } = harness;
+		const makeEvent = (file: File) =>
+			({ currentTarget: { value: file.name, files: [file] } }) as unknown as Event;
+
+		// 1. AI-ready user with vision-capable model auto-starts scanPantryPhoto immediately from scan(event).
+		api.user = { ...userA };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-vision-ready';
+		api.providers = [
+			{
+				id: 'openai',
+				name: 'OpenAI',
+				supported: true,
+				models: [
+					{ id: 'gpt-4o-mini', name: 'GPT-4o mini', vision: true },
+					{ id: 'gpt-text-only', name: 'GPT Text Only', vision: false }
+				]
+			}
+		];
+		api.page = 'pantry';
+		api.modal = '';
+		const readyPhoto = new File([new Uint8Array([1, 2, 3])], 'tomatoes.jpg', {
+			type: 'image/jpeg'
+		});
+		await api.scan(makeEvent(readyPhoto));
+		assert.equal(visionCalls, 1);
+		assert.equal(api.stagedScanFile, null);
+		assert.equal(api.stagedScanUntried, false);
+		assert.equal(api.modal, 'pantry');
+		assert.deepEqual(stagedPantrySummary(api.stagedScanItems), [
+			{ name: 'Roma tomatoes', quantity: 4, unit: 'each', category: 'Produce' }
+		]);
+		api.modal = '';
+		await api.addIngredients(); // clear stagedScanItems by adding
+		api.dismissToast();
+
+		// 2. Host AI auto-starts scanPantryPhoto even when personal preference still names a text-only model.
+		api.kitchen.preferences.model = 'gpt-text-only';
+		api.chatGPT = {
+			configured: true,
+			mode: 'device',
+			host: { model: 'gpt-5-codex' },
+			accounts: []
+		};
+		const hostPhoto = new File([new Uint8Array([4, 5, 6])], 'host-herbs.png', {
+			type: 'image/png'
+		});
+		await api.scan(makeEvent(hostPhoto));
+		assert.equal(visionCalls, 2);
+		assert.equal(api.stagedScanFile, null);
+		assert.equal(api.modal, 'pantry');
+		await api.addIngredients();
+		api.dismissToast();
+		api.chatGPT = { configured: false, mode: 'unavailable', accounts: [] };
+
+		// 3. Text-only personal model keeps fallback staging in modal = 'pantry' with data: preview,
+		//    and submitting addIngredients (even with typed text) triggers scanPantryPhoto -> Settings continuation -> resumes on vision switch.
+		const textOnlyPhoto = new File([new Uint8Array([7, 8, 9])], 'shelf.webp', {
+			type: 'image/webp'
+		});
+		await api.scan(makeEvent(textOnlyPhoto));
+		await flushEffects();
+		assert.equal(visionCalls, 2, 'must not auto-start vision on known text-only model');
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.stagedScanFile, textOnlyPhoto);
+		assert.equal(api.stagedScanUntried, true);
+		assert.match(api.stagedScanPreview, /^data:image\/jpeg;base64,/);
+
+		api.pantryInput = '1 bunch basil';
+		await api.addIngredients();
+		assert.equal(
+			api.modal,
+			'settings',
+			'addIngredients with untried staged photo must route through scanPantryPhoto instead of dropping photo'
+		);
+		assert.equal(api.stagedScanUntried, false);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'scan',
+			returnToPantryModal: true
+		});
+
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		await api.confirmSettings();
+		await flushEffects();
+		assert.equal(visionCalls, 3);
+		assert.equal(api.stagedScanFile, null);
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.pantryInput, '1 bunch basil');
+		await api.addIngredients();
+		api.dismissToast();
+
+		// 4. Preview AbortSignal cancels when stagedScanFile changes, modal closes, and cancelScan runs on logout / household switch.
+		holdPreviews = true;
+		api.user = null;
+		await flushEffects();
+		const previewPhoto1 = new File([new Uint8Array([1])], 'first.jpg', { type: 'image/jpeg' });
+		const previewPhoto2 = new File([new Uint8Array([2])], 'second.jpg', { type: 'image/jpeg' });
+		await api.scan(makeEvent(previewPhoto1));
+		await flushEffects();
+		assert.equal(pendingPreviews.length, 1);
+		assert.equal(pendingPreviews[0]!.signal?.aborted, false);
+
+		// Replacing stagedScanFile aborts first preview
+		await api.scan(makeEvent(previewPhoto2));
+		await flushEffects();
+		assert.equal(pendingPreviews[0]!.signal?.aborted, true);
+		assert.equal(pendingPreviews.length, 2);
+		assert.equal(pendingPreviews[1]!.signal?.aborted, false);
+
+		// Closing modal aborts second preview while retaining stagedScanFile for closed-modal banner
+		api.closeDialog();
+		await flushEffects();
+		assert.equal(api.modal, '');
+		assert.equal(api.stagedScanFile, previewPhoto2);
+		assert.equal(pendingPreviews[1]!.signal?.aborted, true);
+
+		// Reopen and dismiss actions for closed staged-photo banner
+		api.openStagedScan();
+		await flushEffects();
+		assert.equal(api.modal, 'pantry');
+		assert.equal(pendingPreviews.length, 3);
+
+		// cancelScan (and logout / household switch) aborts in-flight preview synchronously and clears stagedScanFile
+		api.user = { ...userA };
+		await flushEffects();
+		await api.logout();
+		assert.equal(pendingPreviews[2]!.signal?.aborted, true);
+		assert.equal(api.stagedScanFile, null);
+		assert.equal(api.stagedScanPreview, '');
+
+		// Signed-in household switch also cancels non-busy stagedScanFile + preview
+		api.user = { ...userA };
+		await flushEffects();
+		api.stagedScanFile = previewPhoto1;
+		api.modal = 'pantry';
+		await flushEffects();
+		const switchPreview = pendingPreviews.at(-1)!;
+		assert.equal(switchPreview.signal?.aborted, false);
+		api.user = { ...userA, householdId: 'house-other' };
+		await flushEffects();
+		assert.equal(switchPreview.signal?.aborted, true);
+		assert.equal(api.stagedScanFile, null);
+		holdPreviews = false;
+
+		// Dismiss staged scan clears stagedScanFile and stagedScanUntried
+		api.stagedScanFile = previewPhoto2;
+		api.stagedScanUntried = true;
+		api.modal = '';
+		api.dismissStagedScan();
+		assert.equal(api.stagedScanFile, null);
+		assert.equal(api.stagedScanUntried, false);
+
+		// 5. Failed scan -> blank addIngredients retries scanPantryPhoto; typed fallback saves and Undo restores stagedScanFile only for matching statusOwner.
+		api.user = { ...userA };
+		await flushEffects();
+		api.kitchen = dataMod.createNewUserState();
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-vision-ready';
+		api.page = 'pantry';
+		api.modal = '';
+		visionStatus = 502;
+		const failedPhoto = new File([new Uint8Array([9, 9])], 'receipt-retry.jpg', {
+			type: 'image/jpeg'
+		});
+		await api.scan(makeEvent(failedPhoto));
+		assert.equal(visionCalls, 4);
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.stagedScanFile, failedPhoto);
+		assert.equal(api.stagedScanUntried, false);
+
+		// Blank pantryInput retries scanPantryPhoto instead of failing empty-text validation
+		api.pantryInput = '   ';
+		await api.addIngredients();
+		assert.equal(visionCalls, 5);
+		assert.equal(api.formSubmitted, false);
+		assert.equal(api.stagedScanFile, failedPhoto);
+
+		// Typed fallback saves items, clears stagedScanFile, and Undo restores stagedScanFile for same statusOwner
+		api.pantryInput = '3 limes';
+		await api.addIngredients();
+		assert.equal(visionCalls, 5);
+		assert.equal(api.modal, '');
+		assert.equal(api.stagedScanFile, null);
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.name === 'limes'),
+			true
+		);
+		assert.ok(api.toastUndo);
+		api.toastUndo();
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.name === 'limes'),
+			false
+		);
+		assert.equal(api.pantryInput, '3 limes');
+		assert.equal(api.stagedScanFile, failedPhoto);
+		assert.equal(api.stagedScanUntried, false);
+
+		// If statusOwner changes before undo is invoked, stagedScanFile is not restored across owners
+		await api.addIngredients();
+		assert.equal(api.stagedScanFile, null);
+		const staleUndo = api.toastUndo;
+		api.user = { ...userB };
+		await flushEffects();
+		staleUndo?.();
+		assert.equal(api.stagedScanFile, null);
 	} finally {
 		harness.dispose();
 	}
