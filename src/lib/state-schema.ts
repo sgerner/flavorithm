@@ -26,11 +26,13 @@ function isPublicHttpsUrl(value: string): boolean {
 	const cached = publicHttpsUrlCache.get(trimmed);
 	if (cached !== undefined) return cached;
 	let valid = false;
-	try {
-		const url = new URL(trimmed);
-		valid = url.protocol === 'https:' && !url.username && !url.password;
-	} catch {
-		valid = false;
+	if (/^https:/i.test(trimmed)) {
+		try {
+			const url = new URL(trimmed);
+			valid = url.protocol === 'https:' && !url.username && !url.password;
+		} catch {
+			valid = false;
+		}
 	}
 	if (publicHttpsUrlCache.size >= URL_VALIDATION_CACHE_LIMIT) {
 		const oldestKey = publicHttpsUrlCache.keys().next().value;
@@ -294,6 +296,8 @@ const rawMealSchema = z.object({
 	sample: z.boolean().optional()
 });
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
+
 const rawShoppingItemSchema = z.object({
 	id: z.string().min(1).max(100),
 	name: z.string().trim().min(1).max(200),
@@ -305,8 +309,22 @@ const rawShoppingItemSchema = z.object({
 	sample: z.boolean().optional(),
 	restockQuantity: z.number().positive().max(1_000_000).optional(),
 	restockUnit: z.string().max(40).optional(),
-	restockSample: z.boolean().optional()
+	restockSample: z.boolean().optional(),
+	requirementKey: z
+		.string()
+		.max(260)
+		.refine((key) => !CONTROL_CHAR_RE.test(key))
+		.optional(),
+	requirementQuantity: z.number().min(0).max(10_000_000_000).optional(),
+	customized: z.boolean().optional()
 });
+
+const rawDismissedShoppingSchema = z
+	.record(z.string().min(1).max(200), z.record(z.string().min(1).max(260), z.boolean()))
+	.refine((scopes) => Object.keys(scopes).length <= 200)
+	.refine((scopes) =>
+		Object.values(scopes).every((entries) => Object.keys(entries).length <= 1_000)
+	);
 
 function reportDuplicateEntityIds(
 	items: ReadonlyArray<{ id: string }>,
@@ -334,6 +352,7 @@ export const appStateSchema = z
 		recipes: z.array(rawRecipeSchema).max(MAX_RECIPES),
 		meals: z.array(rawMealSchema).max(1_000),
 		shopping: z.array(rawShoppingItemSchema).max(1_000),
+		dismissedShopping: rawDismissedShoppingSchema.optional(),
 		preferences: preferencesSchema
 	})
 	.superRefine((raw, ctx) => {
@@ -395,6 +414,11 @@ export const appStateSchema = z
 			const restockUnit =
 				restockQuantity !== undefined ? item.restockUnit?.trim() || undefined : undefined;
 			const restockSample = restockQuantity !== undefined ? item.restockSample : undefined;
+			const requirementKey = item.requirementKey?.trim() || undefined;
+			const requirementQuantity =
+				item.requirementQuantity !== undefined
+					? normalizeZero(item.requirementQuantity)
+					: undefined;
 			return {
 				id: item.id,
 				name: item.name,
@@ -406,15 +430,40 @@ export const appStateSchema = z
 				...(item.sample !== undefined ? { sample: item.sample } : {}),
 				...(restockQuantity !== undefined ? { restockQuantity } : {}),
 				...(restockUnit !== undefined ? { restockUnit } : {}),
-				...(restockSample !== undefined ? { restockSample } : {})
+				...(restockSample !== undefined ? { restockSample } : {}),
+				...(requirementKey !== undefined ? { requirementKey } : {}),
+				...(requirementQuantity !== undefined ? { requirementQuantity } : {}),
+				...(item.customized !== undefined ? { customized: item.customized } : {})
 			};
 		});
+
+		let dismissedShopping: AppState['dismissedShopping'];
+		if (raw.dismissedShopping !== undefined) {
+			const scopes: Record<string, Record<string, boolean>> = {};
+			for (const [rawScope, rawEntries] of Object.entries(raw.dismissedShopping)) {
+				const scope = rawScope.trim();
+				if (!scope) continue;
+				const entries: Record<string, boolean> = {};
+				for (const [rawKey, dismissed] of Object.entries(rawEntries)) {
+					const key = rawKey.trim();
+					if (!key || dismissed !== true) continue;
+					entries[key] = true;
+				}
+				if (Object.keys(entries).length > 0) {
+					scopes[scope] = entries;
+				}
+			}
+			if (Object.keys(scopes).length > 0) {
+				dismissedShopping = scopes;
+			}
+		}
 
 		return {
 			pantry,
 			recipes,
 			meals,
 			shopping,
+			...(dismissedShopping !== undefined ? { dismissedShopping } : {}),
 			preferences: raw.preferences
 		};
 	});
@@ -483,6 +532,33 @@ function isAlreadyTrimmedString(value: unknown, min: number, max: number): value
 		value.length <= max &&
 		value.trim() === value
 	);
+}
+
+function isCanonicalRequirementKey(value: unknown): value is string {
+	return isAlreadyTrimmedString(value, 1, 260) && !CONTROL_CHAR_RE.test(value);
+}
+
+function isCanonicalDismissedShopping(
+	value: unknown
+): value is NonNullable<AppState['dismissedShopping']> {
+	if (!isPlainObject(value)) return false;
+	const scopeKeys = Object.keys(value);
+	if (scopeKeys.length === 0 || scopeKeys.length > 200) return false;
+	for (let i = 0; i < scopeKeys.length; i += 1) {
+		const scopeKey = scopeKeys[i];
+		if (!isAlreadyTrimmedString(scopeKey, 1, 200)) return false;
+		const entries = value[scopeKey];
+		if (!isPlainObject(entries)) return false;
+		const entryKeys = Object.keys(entries);
+		if (entryKeys.length === 0 || entryKeys.length > 1_000) return false;
+		for (let j = 0; j < entryKeys.length; j += 1) {
+			const entryKey = entryKeys[j];
+			if (!isAlreadyTrimmedString(entryKey, 1, 260) || entries[entryKey] !== true) {
+				return false;
+			}
+		}
+	}
+	return true;
 }
 
 function isCanonicalNumber(value: unknown, min: number, max: number): value is number {
@@ -587,6 +663,7 @@ function hasUniqueEntityIds(items: ReadonlyArray<{ id: string }>): boolean {
 }
 
 const ROOT_KEYS = ['pantry', 'recipes', 'meals', 'shopping', 'preferences'] as const;
+const ROOT_OPT = ['dismissedShopping'] as const;
 const PANTRY_REQ = ['id', 'name', 'quantity', 'unit', 'category'] as const;
 const PANTRY_OPT = ['expires', 'sample', 'restockQuantity'] as const;
 const RECIPE_REQ = [
@@ -639,7 +716,10 @@ const SHOPPING_OPT = [
 	'sample',
 	'restockQuantity',
 	'restockUnit',
-	'restockSample'
+	'restockSample',
+	'requirementKey',
+	'requirementQuantity',
+	'customized'
 ] as const;
 const PREFS_REQ = [
 	'diet',
@@ -664,7 +744,7 @@ const EMPTY_KEYS: readonly string[] = [];
 
 function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState {
 	const cleanProto = isObjectPrototypeClean();
-	if (!isPlainObject(value) || !hasExactOptionalKeys(value, ROOT_KEYS, EMPTY_KEYS, cleanProto))
+	if (!isPlainObject(value) || !hasExactOptionalKeys(value, ROOT_KEYS, ROOT_OPT, cleanProto))
 		return false;
 	if (!Array.isArray(value.pantry) || value.pantry.length > 1_000) return false;
 	for (let i = 0; i < value.pantry.length; i += 1) {
@@ -857,13 +937,22 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			(item.restockUnit !== undefined &&
 				(item.restockQuantity === undefined || !isAlreadyTrimmedString(item.restockUnit, 1, 40))) ||
 			(item.restockSample !== undefined &&
-				(item.restockQuantity === undefined || typeof item.restockSample !== 'boolean'))
+				(item.restockQuantity === undefined || typeof item.restockSample !== 'boolean')) ||
+			(item.requirementKey !== undefined && !isCanonicalRequirementKey(item.requirementKey)) ||
+			(item.requirementQuantity !== undefined &&
+				!isCanonicalNumber(item.requirementQuantity, 0, 10_000_000_000)) ||
+			(item.customized !== undefined && typeof item.customized !== 'boolean')
 		) {
 			return false;
 		}
 	}
 	if (!hasUniqueEntityIds(value.shopping as ReadonlyArray<{ id: string }>)) return false;
-
+	if (
+		value.dismissedShopping !== undefined &&
+		!isCanonicalDismissedShopping(value.dismissedShopping)
+	) {
+		return false;
+	}
 	const prefs = value.preferences;
 	if (
 		!isPlainObject(prefs) ||
@@ -1004,8 +1093,23 @@ function cloneNormalizedState(state: AppState): AppState {
 			...(item.sample !== undefined ? { sample: item.sample } : {}),
 			...(item.restockQuantity !== undefined ? { restockQuantity: item.restockQuantity } : {}),
 			...(item.restockUnit !== undefined ? { restockUnit: item.restockUnit } : {}),
-			...(item.restockSample !== undefined ? { restockSample: item.restockSample } : {})
+			...(item.restockSample !== undefined ? { restockSample: item.restockSample } : {}),
+			...(item.requirementKey !== undefined ? { requirementKey: item.requirementKey } : {}),
+			...(item.requirementQuantity !== undefined
+				? { requirementQuantity: item.requirementQuantity }
+				: {}),
+			...(item.customized !== undefined ? { customized: item.customized } : {})
 		})),
+		...(state.dismissedShopping !== undefined
+			? {
+					dismissedShopping: Object.fromEntries(
+						Object.entries(state.dismissedShopping).map(([scopeKey, entries]) => [
+							scopeKey,
+							{ ...entries }
+						])
+					)
+				}
+			: {}),
 		preferences: {
 			diet: state.preferences.diet,
 			allergies: state.preferences.allergies,

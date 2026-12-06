@@ -1366,20 +1366,27 @@ export function saveStateWithEtag(
 	conditions: { ifMatch: string | null; ifNoneMatch: string | null }
 ): { state: AppState; etag: string } {
 	const canonical = validateKitchenState(value) ?? value;
-	const { preferences, ...stateWithoutPreferences } = canonical;
+	const {
+		preferences,
+		dismissedShopping: canonicalDismissedShopping,
+		...stateWithoutPreferences
+	} = canonical;
 	const rawRatings: Array<[string, number]> = [];
 	const sharedRecipes = stateWithoutPreferences.recipes.map((recipe) => {
 		const { rating, ...sharedRecipe } = recipe;
 		if (rating !== undefined) rawRatings.push([recipe.id, rating]);
 		return sharedRecipe;
 	});
+	const hasDismissedShopping =
+		canonicalDismissedShopping !== undefined && Object.keys(canonicalDismissedShopping).length > 0;
 	rawRatings.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 	const ratings: Record<string, number> = Object.fromEntries(rawRatings);
 	const shared = {
 		pantry: stateWithoutPreferences.pantry,
 		recipes: sharedRecipes,
 		meals: stateWithoutPreferences.meals,
-		shopping: stateWithoutPreferences.shopping
+		shopping: stateWithoutPreferences.shopping,
+		...(hasDismissedShopping ? { dismissedShopping: canonicalDismissedShopping } : {})
 	};
 	const { ratings: _ignoredRatings, ...preferencesWithoutRatings } = preferences;
 	const personalPreferences = sanitizePersonalPreferences(
@@ -1451,7 +1458,14 @@ export function saveStateWithEtag(
 				: snapshot.preferences_version + (Number(preferencesResult.changes) > 0 ? 1 : 0);
 		db.exec('COMMIT');
 		return {
-			state: { ...canonical, preferences: personalPreferences },
+			state: {
+				pantry: canonical.pantry,
+				recipes: canonical.recipes,
+				meals: canonical.meals,
+				shopping: canonical.shopping,
+				...(hasDismissedShopping ? { dismissedShopping: canonicalDismissedShopping } : {}),
+				preferences: personalPreferences
+			},
 			etag: formatStateEtag(user.householdId, user.id, nextHouseholdVersion, nextPreferencesVersion)
 		};
 	} catch (error) {
@@ -1555,6 +1569,7 @@ function isPopulatedHousehold(householdId: string): boolean {
 		if ((shared.pantry?.length ?? 0) > 0) return true;
 		if ((shared.meals?.length ?? 0) > 0) return true;
 		if ((shared.shopping?.length ?? 0) > 0) return true;
+		if (shared.dismissedShopping && Object.keys(shared.dismissedShopping).length > 0) return true;
 		for (const recipe of shared.recipes ?? []) {
 			if (recipe.saved) return true;
 			const starter = starterRecipesById.get(recipe.id);

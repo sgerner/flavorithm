@@ -3,6 +3,7 @@ import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import {
 	clampLeftoverServings,
 	convertCompatibleQuantity,
+	dismissedKeysForScope,
 	parseMealPlanScope,
 	reconcileShoppingList,
 	scopeCoversDate,
@@ -296,6 +297,16 @@ function cloneShallowNormalizedState(
 				: {})
 		})),
 		shopping: state.shopping.map((item) => ({ ...item })),
+		...(state.dismissedShopping !== undefined
+			? {
+					dismissedShopping: Object.fromEntries(
+						Object.entries(state.dismissedShopping).map(([scopeKey, entries]) => [
+							scopeKey,
+							{ ...entries }
+						])
+					)
+				}
+			: {}),
 		preferences: {
 			...state.preferences,
 			...(state.preferences.cuisines !== undefined
@@ -1385,15 +1396,16 @@ function cloneInner<T>(value: T, cleanProto: boolean): T {
 		for (const prop in source) {
 			const child = source[prop];
 			if (child && typeof child === 'object') {
+				const clonedChild = cloneInner(child, cleanProto);
 				if (prop === '__proto__') {
-					Object.defineProperty(out, prop, {
-						value: cloneInner(child, cleanProto),
+					Object.defineProperty(out, '__proto__', {
+						value: clonedChild,
+						writable: true,
 						enumerable: true,
-						configurable: true,
-						writable: true
+						configurable: true
 					});
 				} else {
-					out[prop] = cloneInner(child, cleanProto);
+					out[prop] = clonedChild;
 				}
 			}
 		}
@@ -1405,15 +1417,16 @@ function cloneInner<T>(value: T, cleanProto: boolean): T {
 		const prop = keys[i];
 		const child = source[prop];
 		if (child && typeof child === 'object') {
+			const clonedChild = cloneInner(child, cleanProto);
 			if (prop === '__proto__') {
-				Object.defineProperty(out, prop, {
-					value: cloneInner(child, cleanProto),
+				Object.defineProperty(out, '__proto__', {
+					value: clonedChild,
+					writable: true,
 					enumerable: true,
-					configurable: true,
-					writable: true
+					configurable: true
 				});
 			} else {
-				out[prop] = cloneInner(child, cleanProto);
+				out[prop] = clonedChild;
 			}
 		}
 	}
@@ -1432,8 +1445,17 @@ export function cloneKitchenValue<T>(value: T): T {
 	if (isStructuredCloneSpied()) {
 		return globalThis.structuredClone(value);
 	}
-	return cloneInner(value, isObjectPrototypeClean());
+	try {
+		return cloneInner(value, isObjectPrototypeClean());
+	} catch (error) {
+		if (error instanceof RangeError) {
+			return globalThis.structuredClone(value);
+		}
+		throw error;
+	}
 }
+
+export { cloneKitchenValue as cloneSnapshot };
 
 function isIdRecord(item: unknown): item is Record<string, unknown> & { id: string } {
 	return object(item) && typeof item.id === 'string';
@@ -1634,7 +1656,12 @@ function refreshMergedMealPlanScope(state: AppState, sourceKey: string): void {
 		meals.some((meal) => meal.recipeId === recipe.id)
 	);
 	const additions = buildShoppingList(recipes, state.pantry, meals);
-	state.shopping = reconcileShoppingList(state.shopping, additions, scope.sourceKey);
+	state.shopping = reconcileShoppingList(
+		state.shopping,
+		additions,
+		scope.sourceKey,
+		dismissedKeysForScope(state.dismissedShopping, scope.sourceKey)
+	);
 }
 
 const isShoppingEntityPath = /^kitchen\.shopping\[[^\]]+\]$/;
@@ -1741,6 +1768,25 @@ function assignAtSegments(
 				(!remote || (remote.preferences as Record<string, unknown>)[segments[1].key] === undefined)
 			) {
 				delete (state.preferences as Record<string, unknown>)[segments[1].key];
+			}
+			if (
+				value === undefined &&
+				segments.length === 3 &&
+				segments[0].kind === 'prop' &&
+				segments[0].key === 'dismissedShopping' &&
+				segments[1].kind === 'prop' &&
+				object(stateCurrent) &&
+				Object.keys(stateCurrent).length === 0 &&
+				(!remote?.dismissedShopping || remote.dismissedShopping[segments[1].key] === undefined)
+			) {
+				delete (state.dismissedShopping as Record<string, unknown>)[segments[1].key];
+				if (
+					state.dismissedShopping &&
+					Object.keys(state.dismissedShopping).length === 0 &&
+					(!remote || remote.dismissedShopping === undefined)
+				) {
+					delete state.dismissedShopping;
+				}
 			}
 			return;
 		}
@@ -2678,6 +2724,7 @@ function mergeKitchenStatesDetailed(
 			if (
 				getPlanningInputsChanged() &&
 				!oldItem?.checked &&
+				!(!oldItem?.customized && localItem?.customized && remoteItem?.customized) &&
 				(!localItem ||
 					(!localItem.checked && Boolean(parseValidMealPlanScope(localItem.sourceKey)))) &&
 				(!remoteItem ||
@@ -2688,7 +2735,17 @@ function mergeKitchenStatesDetailed(
 					)
 				)
 			) {
-				return prefer === 'local' ? localItem : (remoteItem ?? localItem);
+				const localCustomized = Boolean(localItem?.customized);
+				const remoteCustomized = Boolean(remoteItem?.customized);
+				const localPlanningChanged =
+					getLocalMealsChanged() || getLocalPantryChanged() || getLocalRecipesChanged();
+				const remotePlanningChanged =
+					getRemoteMealsChanged() || getRemotePantryChanged() || getRemoteRecipesChanged();
+				if (localCustomized && !remoteCustomized && remotePlanningChanged) return localItem;
+				if (remoteCustomized && !localCustomized && localPlanningChanged) return remoteItem;
+				if (!localCustomized && !remoteCustomized) {
+					return prefer === 'local' ? localItem : (remoteItem ?? localItem);
+				}
 			}
 			return conflict(path, segments, localItem, remoteItem);
 		}
@@ -2920,7 +2977,12 @@ function mergeKitchenStatesDetailed(
 			const sourceItems = (branch === 'local' ? local : remote).shopping.filter(
 				(item) => item.sourceKey === sourceKey
 			);
-			state.shopping = reconcileShoppingList(state.shopping, sourceItems, sourceKey);
+			state.shopping = reconcileShoppingList(
+				state.shopping,
+				sourceItems,
+				sourceKey,
+				dismissedKeysForScope(state.dismissedShopping, sourceKey)
+			);
 		}
 	}
 
@@ -3241,7 +3303,10 @@ export function derivePostHandoffBase(
 ): { base: AppState; needsPeerSupersede: boolean } {
 	let needsPeerSupersede = false;
 	const isOptionalPreferenceMap = (path: string): boolean =>
-		path === 'kitchen.preferences.ratings' || path === 'kitchen.preferences.reasoning';
+		path === 'kitchen.preferences.ratings' ||
+		path === 'kitchen.preferences.reasoning' ||
+		path === 'kitchen.dismissedShopping' ||
+		path.startsWith('kitchen.dismissedShopping.');
 	const derive = (b1: unknown, l1: unknown, b2: unknown, l2: unknown, path: string): unknown => {
 		if (equal(b2, l1)) return b1 === undefined ? undefined : cloneKitchenValue(b1);
 		if (equal(l1, b1)) return b2 === undefined ? undefined : cloneKitchenValue(b2);
@@ -3555,7 +3620,10 @@ function composeDeltaPair(
 ): { base: AppState; local: AppState; conflicts: DetailedConflict[] } {
 	const conflicts: DetailedConflict[] = [];
 	const isOptionalPreferenceMap = (path: string): boolean =>
-		path === 'kitchen.preferences.ratings' || path === 'kitchen.preferences.reasoning';
+		path === 'kitchen.preferences.ratings' ||
+		path === 'kitchen.preferences.reasoning' ||
+		path === 'kitchen.dismissedShopping' ||
+		path.startsWith('kitchen.dismissedShopping.');
 	const chooseConflict = (
 		path: string,
 		segments: PathSegment[],

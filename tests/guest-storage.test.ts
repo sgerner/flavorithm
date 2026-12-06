@@ -774,9 +774,21 @@ test('server validation, SQLite state retrieval, and client sanitization produce
 				quantity: 1,
 				unit: '  bunch  ',
 				checked: true,
-				sourceKey: 'recipe:  recipe-soup  '
+				sourceKey: 'recipe:  recipe-soup  ',
+				requirementKey: '  basil::count  ',
+				requirementQuantity: -0,
+				customized: true
 			}
 		],
+		dismissedShopping: {
+			'  week:2026-05-01  ': {
+				'  garlic::count:clove  ': true,
+				'onion::count': false
+			},
+			'week:2026-05-08': {
+				'pepper::mass': false
+			}
+		},
 		preferences: {
 			...starter.preferences,
 			theme: '   ', // blank -> 'nosh'
@@ -827,6 +839,14 @@ test('server validation, SQLite state retrieval, and client sanitization produce
 	assert.equal(sanitizeKitchenState(withBlankSourceName).recipes[0]?.sourceName, undefined);
 	assert.equal(schemaValidated.shopping[0]?.id, '  shop-tomatoes  ');
 	assert.equal(schemaValidated.shopping[1]?.sourceKey, 'recipe:  recipe-soup  ');
+	assert.equal(schemaValidated.shopping[1]?.requirementKey, 'basil::count');
+	assert.equal(schemaValidated.shopping[1]?.requirementQuantity, 0);
+	assert.equal(schemaValidated.shopping[1]?.customized, true);
+	assert.deepEqual(schemaValidated.dismissedShopping, {
+		'week:2026-05-01': {
+			'garlic::count:clove': true
+		}
+	});
 	assert.deepEqual(schemaValidated.preferences.ratings, {
 		'  recipe-soup  ': 4,
 		'recipe-soup': 5
@@ -1082,4 +1102,64 @@ test('appStateSchema, validateAppState, repairLegacyKitchenState, and getState r
 	).run(account.user.id, JSON.stringify(rawPrefs), Date.now());
 
 	assert.equal(backend.getState(account.user), null);
+});
+
+test('sanitizeKitchenState and validateAppState preserve shopping provenance and restock floor metadata in identical key order', () => {
+	const base = createNewUserState();
+	base.shopping = [
+		{
+			id: 'unedited-1',
+			name: 'lime',
+			quantity: 2,
+			unit: 'each',
+			checked: false,
+			sourceKey: 'week:2026-10-19',
+			requirementKey: 'lime::count',
+			requirementQuantity: 2
+		},
+		{
+			id: 'edited-1',
+			name: 'organic avocado',
+			quantity: 0.123456,
+			unit: 'bag',
+			checked: false,
+			category: 'Produce',
+			sourceKey: 'week:2026-10-19',
+			restockQuantity: 4,
+			restockUnit: 'each',
+			restockSample: false,
+			requirementKey: 'avocado::count',
+			requirementQuantity: 2,
+			customized: true
+		}
+	];
+
+	const validated = validateAppState(base);
+	assert.ok(validated);
+	const sanitized = sanitizeKitchenState(base);
+	assert.equal(JSON.stringify(sanitized), JSON.stringify(base));
+	assert.equal(JSON.stringify(validated), JSON.stringify(base));
+	assert.equal('customized' in validated.shopping[0], false);
+
+	// Reject legacy \u0000 separator or control characters at server boundary while upgrading/sanitizing in guest storage
+	const legacySeparator = structuredClone(base);
+	legacySeparator.shopping[1].requirementKey = 'avocado\u0000count';
+	assert.equal(validateAppState(legacySeparator), null);
+	const sanitizedLegacy = sanitizeKitchenState(legacySeparator);
+	assert.ok(validateAppState(sanitizedLegacy));
+	assert.equal(sanitizedLegacy.shopping[1].requirementKey, 'avocado::count');
+
+	const nonPrintable = structuredClone(base);
+	nonPrintable.shopping[1].requirementKey = 'avocado\u0007::count';
+	assert.equal(validateAppState(nonPrintable), null);
+	const sanitizedControl = sanitizeKitchenState(nonPrintable);
+	assert.ok(validateAppState(sanitizedControl));
+	assert.equal(sanitizedControl.shopping[1].requirementKey, 'avocado ::count');
+
+	const oversized = structuredClone(base);
+	oversized.shopping[1].requirementKey = 'o'.repeat(300);
+	assert.equal(validateAppState(oversized), null);
+	const sanitizedOversized = sanitizeKitchenState(oversized);
+	assert.ok(validateAppState(sanitizedOversized));
+	assert.equal(sanitizedOversized.shopping[1].requirementKey?.length, 260);
 });

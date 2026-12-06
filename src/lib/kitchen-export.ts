@@ -205,13 +205,33 @@ function sanitizePreferences(preferences: Preferences): Preferences {
 	return sanitized;
 }
 
+function sanitizeDismissedShopping(
+	dismissedShopping: AppState['dismissedShopping']
+): AppState['dismissedShopping'] {
+	if (!dismissedShopping || typeof dismissedShopping !== 'object') return undefined;
+	const scopes: Record<string, Record<string, boolean>> = {};
+	for (const [rawScope, rawEntries] of Object.entries(dismissedShopping)) {
+		const scope = rawScope.trim().slice(0, 200);
+		if (!scope || !rawEntries || typeof rawEntries !== 'object') continue;
+		const entries: Record<string, boolean> = {};
+		for (const [rawKey, dismissed] of Object.entries(rawEntries)) {
+			const key = rawKey.trim().slice(0, 260);
+			if (key && dismissed === true) entries[key] = true;
+		}
+		if (Object.keys(entries).length > 0) scopes[scope] = entries;
+	}
+	return Object.keys(scopes).length > 0 ? scopes : undefined;
+}
+
 /** Deep-clone kitchen collections and strip any transient provider API keys or secrets. */
 export function sanitizeKitchenState(state: AppState): AppState {
+	const dismissedShopping = sanitizeDismissedShopping(state.dismissedShopping);
 	return {
 		pantry: structuredClone(state.pantry),
 		recipes: structuredClone(state.recipes),
 		meals: structuredClone(state.meals),
 		shopping: structuredClone(state.shopping),
+		...(dismissedShopping !== undefined ? { dismissedShopping } : {}),
 		preferences: sanitizePreferences(state.preferences)
 	};
 }
