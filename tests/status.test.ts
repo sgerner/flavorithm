@@ -1,10 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { runInNewContext } from 'node:vm';
-import ts from 'typescript';
-import { compile } from 'svelte/compiler';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as focusMod from '../src/lib/focus.ts';
 import * as motionMod from '../src/lib/motion.ts';
@@ -19,6 +15,15 @@ import {
 	formatWebSearchStatus,
 	isToastVisibleForOwner
 } from '../src/lib/status.ts';
+import {
+	compileSvelteClient,
+	componentModule,
+	iconProxy,
+	initSvelteDomOperations,
+	loadSvelteClientComponent,
+	svelteClient as svelteInternalClient,
+	svelteClientIndex
+} from './helpers/svelte-vm-registry.ts';
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -446,12 +451,6 @@ test('status store tracks --toast-clearance, restores focus when dismissing or u
 });
 
 // --- Real Svelte 5 client ModalDialog + StatusRegion 300ms outro handoff harness ---
-
-const nodeRequire = createRequire(import.meta.url);
-const svelteInternalClient = nodeRequire('svelte/internal/client');
-const svelteClientIndex = nodeRequire(
-	`${process.cwd()}/node_modules/svelte/src/index-client.js`
-) as Record<string, unknown>;
 
 type ListenerRecord = { fn: (event: any) => void; capture: boolean };
 type ObserverEntry = { target: MiniElement; callback: () => void };
@@ -1109,7 +1108,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		requestAnimationFrame: win.requestAnimationFrame,
 		cancelAnimationFrame: win.cancelAnimationFrame
 	});
-	nodeRequire('svelte/internal/init-operations');
+	initSvelteDomOperations();
 	statusMod.resetStatus();
 	nodeRequire('svelte/internal/init-operations');
 	statusMod.setStatusDomEnv({
@@ -1123,46 +1122,30 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		source: string,
 		extraMods: Record<string, unknown> = {}
 	) => {
-		const js = compile(source, { filename, generate: 'client' }).js.code;
-		const cjs = ts.transpileModule(js, {
-			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-		}).outputText;
-		const noopIcon = () => {};
-		const iconProxy = new Proxy({}, { get: () => noopIcon });
-		const modMap: Record<string, unknown> = {
-			svelte: svelteClientIndex,
-			'svelte/internal/disclose-version': {},
-			'svelte/internal/init-operations': nodeRequire('svelte/internal/init-operations'),
-			'svelte/internal/client': svelteInternalClient,
-			'@lucide/svelte': iconProxy,
-			'#lib/action-labels.ts': actionLabelsMod,
-			'#lib/focus.ts': focusMod,
-			'#lib/motion.ts': motionMod,
-			'#lib/status.ts': statusMod,
-			...extraMods
-		};
-		const exports: { default?: any } = {};
-		const sandbox: Record<string, unknown> = {
-			exports,
-			module: { exports },
-			require: (id: string) => {
-				if (id === 'svelte/internal/init-operations') return nodeRequire(id);
-				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected dependency ${id} in ${filename}`);
+		const cjs = compileSvelteClient(source, filename);
+		return loadSvelteClientComponent<any>(cjs, {
+			dom: true,
+			label: filename,
+			allowlist: {
+				'@lucide/svelte': iconProxy,
+				'#lib/action-labels.ts': actionLabelsMod,
+				'#lib/focus.ts': focusMod,
+				'#lib/motion.ts': motionMod,
+				'#lib/status.ts': statusMod,
+				...extraMods
 			},
-			window: win,
-			document: doc,
-			MutationObserver: MiniMutationObserver,
-			CustomEvent,
-			requestAnimationFrame: win.requestAnimationFrame,
-			cancelAnimationFrame: win.cancelAnimationFrame,
-			queueMicrotask,
-			setTimeout,
-			clearTimeout
-		};
-		sandbox.globalThis = sandbox;
-		runInNewContext(cjs, sandbox);
-		return exports.default;
+			globals: {
+				window: win,
+				document: doc,
+				MutationObserver: MiniMutationObserver,
+				CustomEvent,
+				requestAnimationFrame: win.requestAnimationFrame,
+				cancelAnimationFrame: win.cancelAnimationFrame,
+				queueMicrotask,
+				setTimeout,
+				clearTimeout
+			}
+		});
 	};
 
 	const DialogCloseButton = compileComponent(
@@ -1172,7 +1155,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 	const ModalDialog = compileComponent(
 		'src/lib/components/ModalDialog.svelte',
 		readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'),
-		{ '#lib/components/DialogCloseButton.svelte': { __esModule: true, default: DialogCloseButton } }
+		{ '#lib/components/DialogCloseButton.svelte': componentModule(DialogCloseButton) }
 	);
 	const StatusRegion = compileComponent(
 		'src/lib/components/StatusRegion.svelte',
@@ -1180,7 +1163,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 	);
 	const Harness = compileComponent(
 		'StatusOutroHarness.svelte',
-		`<script>
+		`<script lang="ts">
 			import ModalDialog from '#lib/components/ModalDialog.svelte';
 			import StatusRegion from '#lib/components/StatusRegion.svelte';
 			let {
@@ -1213,16 +1196,12 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 			</div>
 		{/if}`,
 		{
-			'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialog },
-			'#lib/components/StatusRegion.svelte': { __esModule: true, default: StatusRegion }
+			'#lib/components/ModalDialog.svelte': componentModule(ModalDialog),
+			'#lib/components/StatusRegion.svelte': componentModule(StatusRegion)
 		}
 	);
 
-	const { mount, unmount, flushSync } = svelteClientIndex as {
-		mount: (comp: any, opts: any) => any;
-		unmount: (inst: any) => Promise<void>;
-		flushSync: () => void;
-	};
+	const { mount, unmount, flushSync } = svelteClientIndex;
 
 	const target = doc.createElement('div');
 	doc.body.appendChild(target);
@@ -1235,7 +1214,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 
 	let instance: any;
 	try {
-		instance = mount(Harness, { target, props });
+		instance = mount(Harness, { target: target as unknown as Element, props });
 		flushSync();
 		await flushMicrotasks();
 

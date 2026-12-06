@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
-import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import * as svelteRuntime from 'svelte';
-import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
+import {
+	compileSvelteServer,
+	componentModule,
+	iconProxy,
+	loadSvelteServerComponent,
+	noopComponentModule,
+	readRepoFile
+} from './helpers/svelte-vm-registry.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import { rankRecipes } from '../src/lib/discovery.ts';
 import * as focusMod from '../src/lib/focus.ts';
@@ -392,41 +395,10 @@ test('parseNutritionEstimate validates all eight flat NutritionSchema fields and
 });
 
 test('RecipeDetail Nutrition facts tab renders Cancel while busy and stages current-vs-estimated diff card with Apply estimate and Discard', () => {
-	const compileServer = (filePath: string, filename: string) => {
-		const source = readFileSync(filePath, 'utf8');
-		const js = compile(source, { filename, generate: 'server' }).js.code;
-		return ts.transpileModule(js, {
-			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-		}).outputText;
-	};
-	const noopIcon = () => {};
-	const iconProxy = new Proxy({}, { get: () => noopIcon });
-	const loadServer = (cjsCode: string, modMap: Record<string, unknown>) => {
-		const exports: { default?: any } = {};
-		const sandbox: Record<string, unknown> = {
-			exports,
-			module: { exports },
-			require: (id: string) => {
-				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected SSR import: ${id}`);
-			},
-			JSON,
-			Object,
-			Array,
-			String,
-			Number,
-			Boolean,
-			Math
-		};
-		sandbox.globalThis = sandbox;
-		runInNewContext(cjsCode, sandbox);
-		return (sandbox.module as { exports: { default?: any } }).exports.default ?? exports.default;
-	};
-
-	const svelteInternalServer = createRequire(import.meta.url)('svelte/internal/server');
+	const compileServer = (filePath: string, filename: string) =>
+		compileSvelteServer(readRepoFile(filePath), filename);
 	const baseMods: Record<string, unknown> = {
 		svelte: svelteRuntime,
-		'svelte/internal/server': svelteInternalServer,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/discovery.ts': discoveryMod,
@@ -437,32 +409,37 @@ test('RecipeDetail Nutrition facts tab renders Cancel while busy and stages curr
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/recipe-detail.ts': recipeDetailMod
 	};
-	const DialogCloseButtonServer = loadServer(
+	const DialogCloseButtonServer = loadSvelteServerComponent(
 		compileServer('src/lib/components/DialogCloseButton.svelte', 'DialogCloseButton.svelte'),
-		baseMods
+		baseMods,
+		{},
+		'DialogCloseButton.svelte'
 	);
-	const ModalDialogServer = loadServer(
+	const ModalDialogServer = loadSvelteServerComponent(
 		compileServer('src/lib/components/ModalDialog.svelte', 'ModalDialog.svelte'),
 		{
 			...baseMods,
-			'#lib/components/DialogCloseButton.svelte': {
-				__esModule: true,
-				default: DialogCloseButtonServer
-			}
-		}
+			'#lib/components/DialogCloseButton.svelte': componentModule(DialogCloseButtonServer)
+		},
+		{},
+		'ModalDialog.svelte'
 	);
-	const ToggleButtonServer = loadServer(
+	const ToggleButtonServer = loadSvelteServerComponent(
 		compileServer('src/lib/components/ToggleButton.svelte', 'ToggleButton.svelte'),
-		baseMods
+		baseMods,
+		{},
+		'ToggleButton.svelte'
 	);
-	const RecipeDetailServer = loadServer(
+	const RecipeDetailServer = loadSvelteServerComponent(
 		compileServer('src/lib/components/RecipeDetail.svelte', 'RecipeDetail.svelte'),
 		{
 			...baseMods,
-			'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
-			'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopIcon },
-			'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
-		}
+			'#lib/components/ModalDialog.svelte': componentModule(ModalDialogServer),
+			'#lib/components/StatusRegion.svelte': noopComponentModule,
+			'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer)
+		},
+		{},
+		'RecipeDetail.svelte'
 	);
 
 	const recipe = sampleRecipe({ nutritionStale: true });

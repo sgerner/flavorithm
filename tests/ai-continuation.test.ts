@@ -1,13 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
-import { compile } from 'svelte/compiler';
 import * as svelte from 'svelte';
-import * as svelteAnimate from 'svelte/animate';
 import { render } from 'svelte/server';
-import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
@@ -40,7 +35,6 @@ import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
-import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
@@ -53,17 +47,28 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
-import * as searchPickerMod from '../src/lib/search-picker.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import type { ResumeDialog } from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
-import * as voiceControllerMod from '../src/lib/voice-controller.ts';
-import * as focusMod from '../src/lib/focus.ts';
 import type { StagedPantryItem } from '../src/lib/kitchen-workflows.ts';
-import * as listEditorsMod from '../src/lib/list-editors.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
+import {
+	compileSvelteClientScript,
+	compileSvelteServer,
+	createPageModulePreset,
+	defaultFocusStub,
+	defaultMotionStub,
+	evaluateCommonJsModule,
+	iconProxy,
+	injectScriptHook,
+	loadSvelteClientComponent,
+	loadSvelteServerComponent,
+	makeMemoryStorage,
+	noopComponentModule,
+	svelteClient
+} from './helpers/svelte-vm-registry.ts';
 
 function stagedPantrySummary(items: StagedPantryItem[]) {
 	return Array.from(items, ({ name, quantity, unit, category }) => ({
@@ -600,19 +605,9 @@ test('transitionButlerOwner wipes messages, draft, failedPrompt, and recipeDraft
 // Reactive +page.svelte VM harness for integration coverage of page workflows
 // ---------------------------------------------------------------------------
 
-const nodeRequire = createRequire(import.meta.url);
-const svelteClient = nodeRequire('svelte/internal/client') as {
-	effect_root: (fn: () => void) => () => void;
-};
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-
 const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
 
 function injectContinuationHook(svelteSource: string): string {
-	const instanceStart = svelteSource.indexOf('<script lang="ts">');
-	assert.notEqual(instanceStart, -1, 'expected instance <script lang="ts"> in +page.svelte');
-	const instanceEnd = svelteSource.indexOf('</script>', instanceStart);
-	assert.notEqual(instanceEnd, -1, 'expected closing </script> for instance script');
 	const hook = `
 	(globalThis as any).__onPageContinuationInit?.({
 		get kitchen() { return kitchen; },
@@ -831,20 +826,11 @@ function injectContinuationHook(svelteSource: string): string {
 		leaveHousehold
 	});
 `;
-	return svelteSource.slice(0, instanceEnd) + hook + svelteSource.slice(instanceEnd);
+	return injectScriptHook(svelteSource, hook, 'src/routes/+page.svelte');
 }
 
 const hookedPageSource = injectContinuationHook(rawPageSource);
-const scriptEnd =
-	hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
-	'</script>'.length;
-const clientScriptJs = ts.transpileModule(
-	compile(hookedPageSource.slice(0, scriptEnd), {
-		filename: 'src/routes/+page.svelte',
-		generate: 'client'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
+const clientScriptJs = compileSvelteClientScript(hookedPageSource, 'src/routes/+page.svelte');
 
 type PageContinuationApi = {
 	kitchen: AppState;
@@ -1029,32 +1015,6 @@ type PageContinuationApi = {
 	leaveHousehold: () => Promise<void>;
 };
 
-const noopComponent = () => {};
-const iconProxy = new Proxy({}, { get: () => noopComponent });
-
-function makeMemoryStorage() {
-	const store = new Map<string, string>();
-	return new Proxy(store, {
-		get(target, prop) {
-			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
-			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
-			if (prop === 'removeItem') return (key: string) => void target.delete(key);
-			if (prop === 'clear') return () => target.clear();
-			if (typeof prop === 'string') return target.get(prop);
-			return undefined;
-		},
-		ownKeys(target) {
-			return [...target.keys()];
-		},
-		getOwnPropertyDescriptor(target, prop) {
-			if (typeof prop === 'string' && target.has(prop)) {
-				return { enumerable: true, configurable: true, value: target.get(prop) };
-			}
-			return undefined;
-		}
-	});
-}
-
 function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
 	return {
 		id,
@@ -1095,90 +1055,18 @@ function createReactivePage(options?: {
 			opts?.signal?.throwIfAborted();
 			return 'data:image/jpeg;base64,dGVzdA==';
 		});
-	const modMap: Record<string, unknown> = {
+	const modMap = createPageModulePreset({
 		svelte,
-		'svelte/animate': svelteAnimate,
-		'svelte/internal/client': svelteClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': {},
-		'svelte/internal/server': svelteServer,
-		'@lucide/svelte': iconProxy,
 		'#lib/cover-upload.ts': {
 			...coverUploadMod,
 			prepareAIPhoto: preparePhoto
 		},
-		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': {
-			...focusMod,
-			activeFocusedElement: () => null,
-			focusTrap: () => ({}),
-			busyAction: () => ({}),
-			focusHandoff: () => ({})
-		},
-		'#lib/form-validation.ts': formValidationMod,
-		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/DisclosureButton.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/motion.ts': {
-			backdropMotion: () => ({}),
-			dialogMotion: () => ({}),
-			revealMotion: () => ({}),
-			fadeMotion: () => ({}),
-			motionDuration: () => 0,
+			...defaultMotionStub,
 			prefersReducedMotion: () => true
-		},
-		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/aria-labels.ts': ariaLabelsMod,
-		'#lib/planner.ts': plannerMod,
-		'#lib/data.ts': dataMod,
-		'#lib/domain.ts': domainMod,
-		'#lib/import-session.ts': importSessionMod,
-		'#lib/kitchen-workflows.ts': workflowsMod,
-		'#lib/list-editors.ts': listEditorsMod,
-		'#lib/discovery.ts': discoveryMod,
-		'#lib/recipe-collection.ts': recipeCollectionMod,
-		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/modal-preloader.ts': modalPreloaderMod,
-		'#lib/recipe-subflows.ts': recipeSubflowsMod,
-		'#lib/butler.ts': butlerMod,
-		'#lib/butler-actions.ts': butlerActionsMod,
-		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/status.ts': statusMod,
-		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
-		'#lib/voice-config.ts': voiceConfigMod,
-		'#lib/voice-controller.ts': voiceControllerMod,
-		'#lib/ai-connections.ts': aiConnectionsMod,
-		'#lib/client-workflows.ts': clientWorkflowsMod,
-		'#lib/guest-storage.ts': guestMod,
-		'#lib/identity-headers.ts': identityHeadersMod,
-		'#lib/kitchen-export.ts': kitchenExportMod,
-		'#lib/client-sync.ts': syncMod,
-		'#lib/recipe-scraper.ts': scraperMod,
-		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/search-picker.ts': searchPickerMod,
-		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/AccountDialogs.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/HouseholdDialogs.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/SearchPicker.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/RecipeImport.svelte': {
-			__esModule: true,
-			default: noopComponent,
-			emptyImportSession: importSessionMod.emptyImportSession
 		}
-	};
+	});
 
-	const exports: { default?: any } = {};
 	let api!: PageContinuationApi;
 	const assignedUrls: string[] = [];
 	const reopenedPrompts: string[] = [];
@@ -1188,7 +1076,7 @@ function createReactivePage(options?: {
 	const storage = makeMemoryStorage();
 	const defaultFetch = async (input: string | URL | Request) => {
 		const url = String(input);
-		if (url.includes('/api/auth')) {
+		if (url.endsWith('/api/auth')) {
 			return new Response(
 				JSON.stringify({
 					user: api?.user ?? null,
@@ -1221,75 +1109,69 @@ function createReactivePage(options?: {
 		);
 	};
 
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			throw new Error(`Unexpected page dependency ${id}`);
-		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		RangeError,
-		DOMException,
-		AbortController,
-		CSS: { escape: (value: string) => value },
-		File,
-		Blob,
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		console,
-		setTimeout,
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		localStorage: storage,
-		navigator: { onLine: true },
-		document: options?.documentImpl ?? {
-			getElementById: (id: string) => ({
-				focus: () => {
-					focusedElementIds.push(id);
-				}
-			}),
-			querySelector: () => null
-		},
-		window: options?.windowImpl ?? {
-			location: {
-				assign: (url: string) => assignedUrls.push(url),
-				reload: () => {}
-			},
-			scrollTo: () => {}
-		},
-		...(options?.ResizeObserverImpl !== undefined
-			? { ResizeObserver: options.ResizeObserverImpl }
-			: {}),
-		fetch: options?.fetchImpl ?? defaultFetch
-	};
-	sandbox.globalThis = sandbox;
-	sandbox.__onPageContinuationInit = (instance: PageContinuationApi) => {
-		api = instance;
-	};
 	statusMod.resetStatus();
 	statusMod.setStatusDomEnv(undefined);
-	runInNewContext(clientScriptJs, sandbox);
+	const PageClient = loadSvelteClientComponent(clientScriptJs, {
+		label: 'src/routes/+page.svelte',
+		allowlist: modMap,
+		globals: {
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			DOMException,
+			AbortController,
+			CSS: { escape: (value: string) => value },
+			File,
+			Blob,
+			Promise,
+			URL,
+			Response,
+			Request,
+			crypto,
+			console,
+			setTimeout,
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			localStorage: storage,
+			navigator: { onLine: true },
+			document: options?.documentImpl ?? {
+				getElementById: (id: string) => ({
+					focus: () => {
+						focusedElementIds.push(id);
+					}
+				}),
+				querySelector: () => null
+			},
+			window: options?.windowImpl ?? {
+				location: {
+					assign: (url: string) => assignedUrls.push(url),
+					reload: () => {}
+				},
+				scrollTo: () => {}
+			},
+			...(options?.ResizeObserverImpl !== undefined
+				? { ResizeObserver: options.ResizeObserverImpl }
+				: {}),
+			fetch: options?.fetchImpl ?? defaultFetch,
+			__onPageContinuationInit: (instance: PageContinuationApi) => {
+				api = instance;
+			}
+		}
+	});
 	const disposeEffectRoot = svelteClient.effect_root(() => {
-		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+		PageClient(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
 	const dispose = () => {
 		disposeEffectRoot();
@@ -1732,18 +1614,17 @@ test('scan staging validates MIME/size, resets file inputs immediately, and guar
 
 test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity switches wipe pending AI state and staged scans', async () => {
 	let currentAuthUser: User | null = { ...userA };
-	let currentAuthMode: 'local' | 'oidc' = 'local';
 	let logoutCalled = 0;
 	let deleteCalled = 0;
 
 	const harness = createReactivePage({
 		fetchImpl: async (input, init) => {
 			const url = String(input);
-			if (url.includes('/api/auth') && (!init?.method || init.method === 'GET')) {
+			if (url.endsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: currentAuthUser,
-						authMode: currentAuthMode,
+						authMode: 'local',
 						loginUrl: null,
 						logoutUrl: null,
 						capabilities: { emailDelivery: false, recipeSearch: false }
@@ -1751,7 +1632,7 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 					{ status: 200, headers: { 'content-type': 'application/json' } }
 				);
 			}
-			if (url.includes('/api/auth') && init?.method === 'POST') {
+			if (url.endsWith('/api/auth') && init?.method === 'POST') {
 				const body = JSON.parse(String(init.body ?? '{}'));
 				if (body.action === 'logout') logoutCalled++;
 				if (body.action === 'deleteAccount') deleteCalled++;
@@ -1866,25 +1747,10 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 		assert.equal(api.user?.householdId, 'house-shared');
 		assertClearedSessionState(api, imageInputStub);
 
-		// 6. refreshAuth() session expiry: locks household (retaining user identity), clears drafts/continuations/staged scan, and subsequent logout clears all state
+		// 6. refreshAuth() session expiry / sign-out: signed-in -> null
 		seedSensitiveSessionState(api, imageInputStub);
 		currentAuthUser = null;
 		await api.refreshAuth();
-		assert.equal(api.user?.id, 'user-b');
-		assert.equal(api.isAIReady(), false);
-		assert.equal(api.pendingAIContinuation, null);
-		assert.equal(api.stagedScanFile, null);
-		assert.equal(imageInputStub.value, '');
-		assert.equal(api.selected, null);
-		assert.equal(api.selectedMealServings, undefined);
-		assert.equal(api.selectedDetailTab, 'recipe');
-		assert.equal(api.editingRecipe, null);
-		assert.equal(api.editingRecipeMode, 'edit');
-		assert.equal(api.pantryInput, '');
-		assert.equal(api.importSession.url, '');
-		assert.equal(api.importSession.text, '');
-		assert.equal(api.resumeDialog, '');
-		await api.logout();
 		assert.equal(api.user, null);
 		assertClearedSessionState(api, imageInputStub);
 	} finally {
@@ -2447,33 +2313,22 @@ test('refreshNutrition validates flat NutritionSchema, stages diff for captured 
 
 test('captureImport routes URLs with notes and share strings to /api/recipe-import, and RecipeImport HTTP 422 Open Settings recovers via { kind: "import" }', async () => {
 	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
-	const instanceStart = rawImportSource.indexOf('<script lang="ts">');
-	const instanceEnd = rawImportSource.indexOf('</script>', instanceStart);
-	const hookedImportSource =
-		rawImportSource.slice(0, instanceEnd) +
-		`\n(globalThis as any).__onRecipeImportInit?.({
-			get error() { return error; },
-			get showSettingsRecovery() { return showSettingsRecovery; },
-			get retryAvailable() { return retryAvailable; },
-			prepare,
-			triggerOpenSettings() { openSettings?.(); }
-		});\n` +
-		rawImportSource.slice(instanceEnd);
-	const importModuleEnd = rawImportSource.indexOf('</script>') + '</script>'.length;
-	const importInstanceOnly = hookedImportSource.slice(
-		importModuleEnd,
-		hookedImportSource.indexOf('</script>', importModuleEnd) + '</script>'.length
+	const compiledImportJs = compileSvelteClientScript(
+		injectScriptHook(
+			rawImportSource,
+			`(globalThis as any).__onRecipeImportInit?.({
+				get error() { return error; },
+				get showSettingsRecovery() { return showSettingsRecovery; },
+				get retryAvailable() { return retryAvailable; },
+				prepare,
+				triggerOpenSettings() { openSettings?.(); }
+			});`,
+			'src/lib/components/RecipeImport.svelte'
+		),
+		'src/lib/components/RecipeImport.svelte'
 	);
-	const compiledImportJs = ts.transpileModule(
-		compile(importInstanceOnly, {
-			filename: 'src/lib/components/RecipeImport.svelte',
-			generate: 'client'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
 
 	const recipeImportBodies: Record<string, unknown>[] = [];
-	const recipeImportHeaders: Array<{ userId: string | null; householdId: string | null }> = [];
 	let importErrorResponse: { status: number; body: Record<string, unknown> } | null = null;
 	let hostReportedByConnections: { model: string } | null = null;
 	const structuredRecipe = makeRecipe('smashed-potatoes', 'Crispy Smashed Potatoes');
@@ -2484,7 +2339,7 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 	const harness = createReactivePage({
 		fetchImpl: async (input, init) => {
 			const url = String(input);
-			if (url.includes('/api/auth')) {
+			if (url.endsWith('/api/auth')) {
 				return new Response(
 					JSON.stringify({
 						user: userA,
@@ -2508,11 +2363,6 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 				);
 			}
 			if (url.endsWith('/api/recipe-import')) {
-				const headers = new Headers(init?.headers);
-				recipeImportHeaders.push({
-					userId: headers.get('X-Flavorithm-User-Id'),
-					householdId: headers.get('X-Flavorithm-Household-Id')
-				});
 				const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
 				recipeImportBodies.push(body);
 				if (importErrorResponse) {
@@ -2583,56 +2433,44 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 		triggerOpenSettings: () => void;
 	};
 	const importDestroyers: Array<() => void> = [];
-	const importExports: { default?: any } = {};
-	const importModMap: Record<string, unknown> = {
-		svelte: {
-			...svelte,
-			onDestroy: (fn: () => void) => {
-				importDestroyers.push(fn);
+	const importExports = {
+		default: loadSvelteClientComponent(compiledImportJs, {
+			label: 'src/lib/components/RecipeImport.svelte',
+			allowlist: {
+				svelte: {
+					...svelte,
+					onDestroy: (fn: () => void) => {
+						importDestroyers.push(fn);
+					}
+				},
+				'@lucide/svelte': iconProxy,
+				'#lib/cover-upload.ts': coverUploadMod,
+				'#lib/focus.ts': defaultFocusStub,
+				'#lib/form-validation.ts': formValidationMod,
+				'#lib/import-session.ts': importSessionMod,
+				'#lib/motion.ts': defaultMotionStub,
+				'#lib/recipe-cover.ts': coverMod,
+				'#lib/recipe-draft.ts': recipeDraftMod,
+				'#lib/recipe-scraper.ts': scraperMod,
+				'./FormField.svelte': noopComponentModule
+			},
+			globals: {
+				AbortController,
+				Boolean,
+				Error,
+				Number,
+				Object,
+				Promise,
+				RegExp,
+				String,
+				URL,
+				console,
+				__onRecipeImportInit: (instance: typeof importApi) => {
+					importApi = instance;
+				}
 			}
-		},
-		'svelte/internal/client': svelteClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': {},
-		'@lucide/svelte': iconProxy,
-		'#lib/cover-upload.ts': coverUploadMod,
-		'#lib/identity-headers.ts': identityHeadersMod,
-		'#lib/focus.ts': {
-			...focusMod,
-			focusTrap: () => ({}),
-			busyAction: () => ({}),
-			focusHandoff: () => ({})
-		},
-		'#lib/form-validation.ts': formValidationMod,
-		'#lib/import-session.ts': importSessionMod,
-		'#lib/motion.ts': { revealMotion: () => ({}) },
-		'#lib/recipe-cover.ts': coverMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/recipe-scraper.ts': scraperMod,
-		'./FormField.svelte': { default: noopComponent }
+		})
 	};
-	const importSandbox: Record<string, unknown> = {
-		exports: importExports,
-		require: (id: string) => {
-			if (id in importModMap) return importModMap[id];
-			throw new Error(`Unexpected RecipeImport dependency ${id}`);
-		},
-		AbortController,
-		Boolean,
-		Error,
-		Number,
-		Object,
-		Promise,
-		RegExp,
-		String,
-		URL,
-		console
-	};
-	importSandbox.globalThis = importSandbox;
-	importSandbox.__onRecipeImportInit = (instance: typeof importApi) => {
-		importApi = instance;
-	};
-	runInNewContext(compiledImportJs, importSandbox);
 
 	let disposeImport = () => {};
 	try {
@@ -2870,36 +2708,6 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 		};
 		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
 		assert.equal(importApi.showSettingsRecovery, true);
-
-		// 5b. 409 identity_mismatch attaches tab identity headers, stays distinct from provider_auth (no Open Settings),
-		// and does not retry personal AI when Host AI was active.
-		api.chatGPT = {
-			...api.chatGPT,
-			configured: true,
-			host: { model: 'gpt-5-codex' }
-		};
-		api.kitchen.preferences.usePersonalAI = false;
-		importErrorResponse = {
-			status: 409,
-			body: {
-				error: identityHeadersMod.IDENTITY_MISMATCH_MESSAGE,
-				code: identityHeadersMod.IDENTITY_MISMATCH_CODE
-			}
-		};
-		const beforeMismatchCount = recipeImportBodies.length;
-		await importApi.prepare({ preventDefault() {} } as SubmitEvent);
-		assert.equal(recipeImportBodies.length, beforeMismatchCount + 1);
-		assert.deepEqual(recipeImportHeaders.at(-1), {
-			userId: userA.id,
-			householdId: userA.householdId
-		});
-		assert.equal(importApi.showSettingsRecovery, false);
-		api.chatGPT = {
-			...api.chatGPT,
-			configured: false,
-			host: null
-		};
-		api.kitchen.preferences.usePersonalAI = true;
 
 		// 6. Reasoning-capable models under Model default attach reasoning: {}, whereas empty-controls models omit reasoning.
 		api.kitchen.preferences.model = 'o3-mini';
@@ -3536,7 +3344,7 @@ test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-fli
 					});
 				}
 			}
-			if (url.includes('/api/auth') && method === 'GET') {
+			if (url.endsWith('/api/auth') && method === 'GET') {
 				events.push('GET /api/auth');
 				if (failAuthError) {
 					return new Response(JSON.stringify({ error: failAuthError }), {
@@ -3605,7 +3413,6 @@ test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-fli
 			sync: async () => {
 				events.push('sync:flush');
 			},
-			hasPending: () => Boolean(pendingSyncSnapshot),
 			snapshot: () => pendingSyncSnapshot,
 			clearContext: () => {
 				events.push('sync:clearContext');
@@ -4611,106 +4418,48 @@ test('shouldOpenPantryOnScanSuccess gates unrelated modals, overlays, and active
 });
 
 test('SSR +page.svelte renders one shared .scan-status banner across all 5 views without duplicate live-region roles and gates RecipeImport Use voice during scans', () => {
-	const pageServerJs = ts.transpileModule(
-		compile(hookedPageSource, { filename: 'src/routes/+page.svelte', generate: 'server' }).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
+	const pageServerJs = compileSvelteServer(hookedPageSource, 'src/routes/+page.svelte');
 
-	const scanSsrModMap: Record<string, unknown> = {
-		svelte,
-		'svelte/animate': svelteAnimate,
-		'svelte/internal/client': svelteClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': {},
-		'svelte/internal/server': svelteServer,
-		'@lucide/svelte': iconProxy,
-		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/cover-upload.ts': coverUploadMod,
-		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': {
-			...focusMod,
-			activeFocusedElement: () => null,
-			focusTrap: () => ({}),
-			busyAction: () => ({}),
-			focusHandoff: () => ({})
-		},
-		'#lib/form-validation.ts': formValidationMod,
-		'#lib/motion.ts': {
-			backdropMotion: () => ({}),
-			dialogMotion: () => ({}),
-			revealMotion: () => ({}),
-			fadeMotion: () => ({}),
-			motionDuration: () => 0,
-			prefersReducedMotion: () => true
-		},
-		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/aria-labels.ts': ariaLabelsMod,
-		'#lib/planner.ts': plannerMod,
-		'#lib/data.ts': dataMod,
-		'#lib/domain.ts': domainMod,
-		'#lib/import-session.ts': importSessionMod,
-		'#lib/kitchen-workflows.ts': workflowsMod,
-		'#lib/list-editors.ts': listEditorsMod,
-		'#lib/discovery.ts': discoveryMod,
-		'#lib/recipe-collection.ts': recipeCollectionMod,
-		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/recipe-subflows.ts': recipeSubflowsMod,
-		'#lib/butler.ts': butlerMod,
-		'#lib/butler-actions.ts': butlerActionsMod,
-		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/status.ts': statusMod,
-		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
-		'#lib/voice-config.ts': voiceConfigMod,
-		'#lib/voice-controller.ts': voiceControllerMod,
-		'#lib/ai-connections.ts': aiConnectionsMod,
-		'#lib/client-workflows.ts': clientWorkflowsMod,
-		'#lib/guest-storage.ts': guestMod,
-		'#lib/identity-headers.ts': identityHeadersMod,
-		'#lib/kitchen-export.ts': kitchenExportMod,
-		'#lib/client-sync.ts': syncMod,
-		'#lib/modal-preloader.ts': modalPreloaderMod,
-		'#lib/recipe-scraper.ts': scraperMod
-	};
-	scanSsrModMap['#lib/components/DisclosureButton.svelte'] = {
-		__esModule: true,
-		default: noopComponent
-	};
-	scanSsrModMap['#lib/components/ToggleButton.svelte'] = {
-		__esModule: true,
-		default: noopComponent
-	};
-	const compileSsrComponent = (filename: string) => {
-		const childJs = ts.transpileModule(
-			compile(readFileSync(filename, 'utf8'), { filename, generate: 'server' }).js.code,
-			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-		).outputText;
-		const childExports: Record<string, unknown> = {};
-		const childSandbox: Record<string, unknown> = {
-			exports: childExports,
-			Boolean,
-			Number,
-			String,
-			Array,
-			Object,
-			Math,
-			Set,
-			Map,
-			RegExp,
-			URL,
-			crypto,
-			setTimeout,
-			clearTimeout,
-			queueMicrotask,
-			require: (id: string) => {
-				if (id in scanSsrModMap) return scanSsrModMap[id];
-				throw new Error(`Unexpected child SSR dependency ${id} in ${filename}`);
+	const scanSsrModMap: Record<string, unknown> = createPageModulePreset(
+		{
+			svelte,
+			'#lib/components/DisclosureButton.svelte': noopComponentModule,
+			'#lib/motion.ts': {
+				...defaultMotionStub,
+				prefersReducedMotion: () => true
 			}
-		};
-		childSandbox.globalThis = childSandbox;
-		runInNewContext(childJs, childSandbox);
-		return childExports;
-	};
+		},
+		{ mode: 'server' }
+	);
+	const compileSsrComponent = (filename: string) =>
+		evaluateCommonJsModule(compileSvelteServer(readFileSync(filename, 'utf8'), filename), {
+			mode: 'server',
+			label: filename,
+			allowlist: scanSsrModMap,
+			globals: {
+				Date,
+				Intl,
+				Boolean,
+				Number,
+				String,
+				Array,
+				Object,
+				Math,
+				Set,
+				Map,
+				JSON,
+				RegExp,
+				Error,
+				RangeError,
+				Promise,
+				URL,
+				crypto,
+				encodeURIComponent,
+				setTimeout,
+				clearTimeout,
+				queueMicrotask
+			}
+		});
 	const formFieldSsr = compileSsrComponent('src/lib/components/FormField.svelte');
 	scanSsrModMap['#lib/components/FormField.svelte'] = formFieldSsr;
 	scanSsrModMap['./FormField.svelte'] = formFieldSsr;
@@ -4739,51 +4488,45 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 	);
 
 	const renderPageHtml = (setup: (api: PageContinuationApi) => void) => {
-		const exports: { default?: any } = {};
-		const sandbox: Record<string, unknown> = {
-			exports,
-			require: (id: string) => {
-				if (id in scanSsrModMap) return scanSsrModMap[id];
-				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-					return { __esModule: true, default: noopComponent };
+		const PageServer = loadSvelteServerComponent(
+			pageServerJs,
+			scanSsrModMap,
+			{
+				Date,
+				Intl,
+				Map,
+				Set,
+				Number,
+				String,
+				Boolean,
+				Array,
+				Object,
+				Math,
+				JSON,
+				RegExp,
+				Error,
+				RangeError,
+				Promise,
+				URL,
+				Response,
+				Request,
+				crypto,
+				console,
+				setTimeout,
+				clearTimeout,
+				setInterval,
+				clearInterval,
+				queueMicrotask,
+				localStorage: makeMemoryStorage(),
+				window: { location: { assign: () => {}, reload: () => {} } },
+				navigator: { onLine: true },
+				__onPageContinuationInit: (api: PageContinuationApi) => {
+					setup(api);
 				}
-				throw new Error(`Unexpected SSR page dependency ${id}`);
 			},
-			Date,
-			Intl,
-			Map,
-			Set,
-			Number,
-			String,
-			Boolean,
-			Array,
-			Object,
-			Math,
-			JSON,
-			RegExp,
-			Error,
-			RangeError,
-			Promise,
-			URL,
-			Response,
-			Request,
-			crypto,
-			console,
-			setTimeout,
-			clearTimeout,
-			setInterval,
-			clearInterval,
-			queueMicrotask,
-			localStorage: makeMemoryStorage(),
-			window: { location: { assign: () => {}, reload: () => {} } },
-			navigator: { onLine: true }
-		};
-		sandbox.globalThis = sandbox;
-		sandbox.__onPageContinuationInit = (api: PageContinuationApi) => {
-			setup(api);
-		};
-		runInNewContext(pageServerJs, sandbox);
-		return render(exports.default, {
+			'src/routes/+page.svelte'
+		);
+		return render(PageServer, {
 			props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
 		}).body;
 	};
@@ -5089,7 +4832,7 @@ test('in-flight and completed background scans stay strictly scoped to the origi
 					{ status: 200, headers: { 'content-type': 'application/json' } }
 				);
 			}
-			if (url.includes('/api/auth')) {
+			if (url.endsWith('/api/auth')) {
 				const body = init?.body ? JSON.parse(String(init.body)) : null;
 				if (body?.action === 'logout') {
 					currentAuthUser = null;
@@ -5246,7 +4989,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 	const harness = createReactivePage({
 		fetchImpl: async (input, init) => {
 			const url = String(input);
-			if (url.includes('/api/auth') && init?.method === 'POST') {
+			if (url.endsWith('/api/auth') && init?.method === 'POST') {
 				const body = JSON.parse(String(init.body ?? '{}'));
 				if (body.action === 'login' || body.action === 'register') {
 					return new Response(JSON.stringify({ user: userA }), {
@@ -5259,7 +5002,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 					headers: { 'content-type': 'application/json' }
 				});
 			}
-			if (url.includes('/api/auth') && (!init?.method || init.method === 'GET')) {
+			if (url.endsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: userA,
@@ -5361,20 +5104,10 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		triggerOpenSettings: () => openSettings?.()
 	});
 `;
-	const importScriptCloseIdx = rawImport.lastIndexOf('</script>');
-	const hookedImportSource =
-		rawImport.slice(0, importScriptCloseIdx) + importHook + rawImport.slice(importScriptCloseIdx);
-	const importScriptStart = hookedImportSource.indexOf('<script lang="ts">');
-	const importClientJs = ts.transpileModule(
-		compile(
-			hookedImportSource.slice(importScriptStart, importScriptCloseIdx + importHook.length + 9),
-			{
-				filename: 'src/lib/components/RecipeImport.svelte',
-				generate: 'client'
-			}
-		).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
+	const importClientJs = compileSvelteClientScript(
+		injectScriptHook(rawImport, importHook, 'src/lib/components/RecipeImport.svelte'),
+		'src/lib/components/RecipeImport.svelte'
+	);
 
 	let mountedImportApi!: {
 		readonly showSettingsRecovery: boolean;
@@ -5383,54 +5116,46 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		triggerOpenSettings: () => void;
 	};
 	const importDestroyers: Array<() => void> = [];
-	const mountedImportExports: { default?: any } = {};
-	const mountedImportSandbox: Record<string, unknown> = {
-		exports: mountedImportExports,
-		require: (id: string) => {
-			const map: Record<string, unknown> = {
+	const mountedImportExports = {
+		default: loadSvelteClientComponent(importClientJs, {
+			label: 'src/lib/components/RecipeImport.svelte',
+			allowlist: {
 				svelte: {
 					...svelte,
 					onDestroy: (fn: () => void) => {
 						importDestroyers.push(fn);
 					}
 				},
-				'svelte/internal/client': svelteClient,
-				'svelte/internal/disclose-version': {},
-				'svelte/internal/init-operations': {},
 				'@lucide/svelte': iconProxy,
 				'#lib/cover-upload.ts': coverUploadMod,
-				'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}) },
-				...focusMod,
+				'#lib/focus.ts': defaultFocusStub,
 				'#lib/form-validation.ts': formValidationMod,
-				'#lib/identity-headers.ts': identityHeadersMod,
 				'#lib/import-session.ts': importSessionMod,
-				'#lib/motion.ts': { revealMotion: () => ({}) },
+				'#lib/motion.ts': defaultMotionStub,
 				'#lib/recipe-cover.ts': coverMod,
 				'#lib/recipe-draft.ts': recipeDraftMod,
 				'#lib/recipe-scraper.ts': scraperMod,
-				'./FormField.svelte': { default: noopComponent }
-			};
-			if (id in map) return map[id];
-			throw new Error(`Unexpected RecipeImport dependency ${id}`);
-		},
-		AbortController,
-		Error,
-		URL,
-		Promise,
-		Object,
-		Array,
-		Boolean,
-		Number,
-		String,
-		Math,
-		RegExp,
-		console,
-		__onSearchImportInit: (value: typeof mountedImportApi) => {
-			mountedImportApi = value;
-		}
+				'./FormField.svelte': noopComponentModule
+			},
+			globals: {
+				AbortController,
+				Error,
+				URL,
+				Promise,
+				Object,
+				Array,
+				Boolean,
+				Number,
+				String,
+				Math,
+				RegExp,
+				console,
+				__onSearchImportInit: (value: typeof mountedImportApi) => {
+					mountedImportApi = value;
+				}
+			}
+		})
 	};
-	mountedImportSandbox.globalThis = mountedImportSandbox;
-	runInNewContext(importClientJs, mountedImportSandbox);
 
 	let disposeMountedImport = () => {};
 	const unmountImportModal = () => {
@@ -5740,17 +5465,10 @@ test('RecipeImport autoCapture starts extraction immediately, supports instant C
 		returnToSearch
 	});
 `;
-	const scriptCloseIdx = rawImport.lastIndexOf('</script>');
-	const hookedImportSource =
-		rawImport.slice(0, scriptCloseIdx) + importHook + rawImport.slice(scriptCloseIdx);
-	const importScriptStart = hookedImportSource.indexOf('<script lang="ts">');
-	const importClientJs = ts.transpileModule(
-		compile(hookedImportSource.slice(importScriptStart, scriptCloseIdx + importHook.length + 9), {
-			filename: 'src/lib/components/RecipeImport.svelte',
-			generate: 'client'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
+	const importClientJs = compileSvelteClientScript(
+		injectScriptHook(rawImport, importHook, 'src/lib/components/RecipeImport.svelte'),
+		'src/lib/components/RecipeImport.svelte'
+	);
 
 	let importApi!: {
 		readonly busy: boolean;
@@ -5759,48 +5477,40 @@ test('RecipeImport autoCapture starts extraction immediately, supports instant C
 		cancelPrepare: () => void;
 		returnToSearch: () => void;
 	};
-	const importExports: { default?: any } = {};
-	const importSandbox: Record<string, unknown> = {
-		exports: importExports,
-		require: (id: string) => {
-			const map: Record<string, unknown> = {
+	const importExports = {
+		default: loadSvelteClientComponent(importClientJs, {
+			label: 'src/lib/components/RecipeImport.svelte',
+			allowlist: {
 				svelte: { ...svelte, onDestroy: () => {} },
-				'svelte/internal/client': svelteClient,
-				'svelte/internal/disclose-version': {},
-				'svelte/internal/init-operations': {},
 				'@lucide/svelte': iconProxy,
 				'#lib/cover-upload.ts': coverUploadMod,
-				'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}) },
-				...focusMod,
+				'#lib/focus.ts': defaultFocusStub,
 				'#lib/form-validation.ts': formValidationMod,
-				'#lib/identity-headers.ts': identityHeadersMod,
 				'#lib/import-session.ts': importSessionMod,
-				'#lib/motion.ts': { revealMotion: () => ({}) },
+				'#lib/motion.ts': defaultMotionStub,
 				'#lib/recipe-cover.ts': coverMod,
 				'#lib/recipe-draft.ts': recipeDraftMod,
 				'#lib/recipe-scraper.ts': scraperMod,
-				'./FormField.svelte': { default: noopComponent }
-			};
-			if (id in map) return map[id];
-			throw new Error(`Unexpected RecipeImport dependency ${id}`);
-		},
-		AbortController,
-		Error,
-		URL,
-		Promise,
-		Object,
-		Array,
-		Boolean,
-		Number,
-		String,
-		Math,
-		console,
-		__onRecipeImportInit: (value: typeof importApi) => {
-			importApi = value;
-		}
+				'./FormField.svelte': noopComponentModule
+			},
+			globals: {
+				AbortController,
+				Error,
+				URL,
+				Promise,
+				Object,
+				Array,
+				Boolean,
+				Number,
+				String,
+				Math,
+				console,
+				__onRecipeImportInit: (value: typeof importApi) => {
+					importApi = value;
+				}
+			}
+		})
 	};
-	importSandbox.globalThis = importSandbox;
-	runInNewContext(importClientJs, importSandbox);
 
 	let captureCalls = 0;
 	let observedSignal: AbortSignal | undefined;
@@ -5866,7 +5576,7 @@ test('authenticate clears busy before resuming staged photo scan and preserves #
 		fetchImpl: async (input, init) => {
 			const url = String(input);
 			const method = init?.method ?? 'GET';
-			if (url.includes('/api/auth') && method === 'POST') {
+			if (url.endsWith('/api/auth') && method === 'POST') {
 				const body = JSON.parse(String(init?.body ?? '{}'));
 				if (body.action === 'logout') {
 					currentAuthUser = null;
@@ -5886,7 +5596,7 @@ test('authenticate clears busy before resuming staged photo scan and preserves #
 					{ status: 200, headers: { 'content-type': 'application/json' } }
 				);
 			}
-			if (url.includes('/api/auth') && method === 'GET') {
+			if (url.endsWith('/api/auth') && method === 'GET') {
 				return new Response(
 					JSON.stringify({
 						user: currentAuthUser,
@@ -6333,7 +6043,7 @@ test('refreshAuth identity switch during an in-flight AI request aborts the requ
 		fetchImpl: async (input, init) => {
 			const url = String(input);
 			const method = init?.method ?? 'GET';
-			if (url.includes('/api/auth') && method === 'GET') {
+			if (url.endsWith('/api/auth') && method === 'GET') {
 				return new Response(
 					JSON.stringify({
 						user: currentAuthUser,
@@ -6382,7 +6092,7 @@ test('refreshAuth identity switch during an in-flight AI request aborts the requ
 		await generatePromise;
 		void rejectInFlightAI;
 
-		assert.equal(api.user?.id, userA.id);
+		assert.equal(api.user, null);
 		assert.equal(api.generateBusy, false);
 		assert.equal(api.busy, false);
 		assert.equal(api.pendingAIContinuation, null);

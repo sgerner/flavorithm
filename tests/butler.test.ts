@@ -2612,101 +2612,69 @@ test('shopping.generate validates custom date ranges (1..31 days), preserves JSO
 });
 
 test('RecipeDetail Ask Basil button and ButlerChat pinned recipe banner render accessible mobile-sized controls', async () => {
-	const { readFileSync } = await import('node:fs');
-	const { createRequire } = await import('node:module');
-	const { runInNewContext } = await import('node:vm');
 	const svelte = await import('svelte');
-	const svelteAnimate = await import('svelte/animate');
-	const { compile } = await import('svelte/compiler');
 	const { render } = await import('svelte/server');
-	const ts = (await import('typescript')).default;
+	const butlerActionsMod = await import('../src/lib/butler-actions.ts');
+	const {
+		compileSvelteServer,
+		componentModule,
+		createPageModulePreset,
+		loadSvelteServerComponent,
+		noopComponentModule,
+		readRepoFile
+	} = await import('./helpers/svelte-vm-registry.ts');
 
-	const nodeRequire = createRequire(import.meta.url);
-	const svelteClient = nodeRequire('svelte/internal/client') as Record<string, unknown>;
-	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-	const noopComponent = () => {};
-	const iconProxy = new Proxy({}, { get: () => noopComponent });
+	const baseSsrAllowlist = createPageModulePreset(
+		{
+			svelte,
+			'#lib/butler-actions.ts': butlerActionsMod,
+			'./BasilAvatar.svelte': noopComponentModule,
+			'./ChatMarkdown.svelte': noopComponentModule,
+			'./StatusRegion.svelte': noopComponentModule
+		},
+		{ mode: 'server' }
+	);
 
 	function compileSsrComponent(filePath: string, modOverrides: Record<string, unknown> = {}) {
-		const source = readFileSync(filePath, 'utf8');
-		const compiled = compile(source, { filename: filePath, generate: 'server' });
-		assert.equal(compiled.warnings.length, 0);
-		const serverJs = ts.transpileModule(compiled.js.code, {
-			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-		}).outputText;
-		const exports: { default?: any } = {};
-		const sandbox: Record<string, unknown> = {
-			exports,
-			require: (id: string) => {
-				if (id in modOverrides) return modOverrides[id];
-				if (id === 'svelte') return svelte;
-				if (id === 'svelte/animate') return svelteAnimate;
-				if (id === 'svelte/internal/client') return svelteClient;
-				if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations')
-					return {};
-				if (id === 'svelte/internal/server') return svelteServer;
-				if (id === '@lucide/svelte') return iconProxy;
-				if (id === '#lib/focus.ts') {
-					return {
-						focusTrap: () => ({}),
-						busyAction: () => ({}),
-						focusHandoff: () => ({})
-					};
-				}
-				if (id === '#lib/motion.ts') {
-					return {
-						backdropMotion: () => ({}),
-						dialogMotion: () => ({}),
-						revealMotion: () => ({}),
-						fadeMotion: () => ({}),
-						motionDuration: () => 0,
-						prefersReducedMotion: () => true
-					};
-				}
-				if (id.startsWith('./') && id.endsWith('.svelte')) {
-					return { __esModule: true, default: noopComponent };
-				}
-				if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-					return { __esModule: true, default: noopComponent };
-				}
-				if (id.startsWith('#lib/')) {
-					return nodeRequire(
-						new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
-					);
-				}
-				throw new Error(`Unexpected SSR dependency ${id}`);
+		const source = readRepoFile(filePath);
+		const Component = loadSvelteServerComponent(
+			compileSvelteServer(source, filePath),
+			{
+				...baseSsrAllowlist,
+				...modOverrides
 			},
-			Date,
-			Intl,
-			Map,
-			Set,
-			Number,
-			String,
-			Boolean,
-			Array,
-			Object,
-			Math,
-			JSON,
-			RegExp,
-			Error,
-			RangeError,
-			Promise,
-			URL,
-			crypto,
-			console,
-			setTimeout,
-			clearTimeout,
-			localStorage: {
-				getItem: () => null,
-				setItem: () => {},
-				removeItem: () => {},
-				clear: () => {}
+			{
+				Date,
+				Intl,
+				Map,
+				Set,
+				Number,
+				String,
+				Boolean,
+				Array,
+				Object,
+				Math,
+				JSON,
+				RegExp,
+				Error,
+				RangeError,
+				Promise,
+				URL,
+				crypto,
+				console,
+				setTimeout,
+				clearTimeout,
+				localStorage: {
+					getItem: () => null,
+					setItem: () => {},
+					removeItem: () => {},
+					clear: () => {}
+				},
+				window: { matchMedia: () => ({ matches: true }), innerHeight: 800 }
 			},
-			window: { matchMedia: () => ({ matches: true }), innerHeight: 800 }
-		};
-		sandbox.globalThis = sandbox;
-		runInNewContext(serverJs, sandbox);
-		return { Component: exports.default, source };
+			filePath
+		);
+		return { Component, source };
 	}
 
 	const kitchen = createInitialState();
@@ -2722,16 +2690,13 @@ test('RecipeDetail Ask Basil button and ButlerChat pinned recipe banner render a
 	const { Component: ModalDialogServer } = compileSsrComponent(
 		'src/lib/components/ModalDialog.svelte',
 		{
-			'#lib/components/DialogCloseButton.svelte': {
-				__esModule: true,
-				default: DialogCloseButtonServer
-			}
+			'#lib/components/DialogCloseButton.svelte': componentModule(DialogCloseButtonServer)
 		}
 	);
 	const { Component: RecipeDetailServer, source: detailSource } = compileSsrComponent(
 		'src/lib/components/RecipeDetail.svelte',
 		{
-			'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer }
+			'#lib/components/ModalDialog.svelte': componentModule(ModalDialogServer)
 		}
 	);
 	const detailHtml = render(RecipeDetailServer, {
@@ -2810,28 +2775,20 @@ test('RecipeDetail Ask Basil button and ButlerChat pinned recipe banner render a
 });
 
 test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialog state, applies adaptations, and clears on lifecycle resets', async () => {
-	const { readFileSync } = await import('node:fs');
-	const { createRequire } = await import('node:module');
-	const { runInNewContext } = await import('node:vm');
 	const svelte = await import('svelte');
-	const svelteAnimate = await import('svelte/animate');
-	const { compile } = await import('svelte/compiler');
-	const ts = (await import('typescript')).default;
-	const importSessionMod = await import('../src/lib/import-session.ts');
+	const statusMod = await import('../src/lib/status.ts');
+	const {
+		compileSvelteClientScript,
+		createPageModulePreset,
+		injectScriptHook,
+		loadSvelteClientComponent,
+		makeMemoryStorage,
+		readRepoFile,
+		svelteClient
+	} = await import('./helpers/svelte-vm-registry.ts');
 
-	const nodeRequire = createRequire(import.meta.url);
-	const svelteClient = nodeRequire('svelte/internal/client') as {
-		effect_root: (fn: () => void) => () => void;
-	};
-	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-	const noopComponent = () => {};
-	const iconProxy = new Proxy({}, { get: () => noopComponent });
-
-	const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
-	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
-	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
-	const hookedPageSource =
-		rawPageSource.slice(0, instanceEnd) +
+	const hookedPageSource = injectScriptHook(
+		readRepoFile('src/routes/+page.svelte'),
 		`
 	(globalThis as any).__onButlerPageInit?.({
 		get kitchen() { return kitchen; },
@@ -2875,200 +2832,123 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		logout,
 		deleteAccount
 	});
-` +
-		rawPageSource.slice(instanceEnd);
+`,
+		'src/routes/+page.svelte'
+	);
 
-	const scriptEnd =
-		hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
-		'</script>'.length;
-	const clientScriptJs = ts.transpileModule(
-		compile(hookedPageSource.slice(0, scriptEnd), {
-			filename: 'src/routes/+page.svelte',
-			generate: 'client'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
+	const clientScriptJs = compileSvelteClientScript(hookedPageSource, 'src/routes/+page.svelte');
 
 	const aiPayloads: Array<Record<string, any>> = [];
 	let abortedSignals = 0;
 	let holdNextNutritionRequest = false;
 	let api: any;
-	const store = new Map<string, string>();
-	const storage = new Proxy(store, {
-		get(target, prop) {
-			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
-			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
-			if (prop === 'removeItem') return (key: string) => void target.delete(key);
-			if (prop === 'clear') return () => target.clear();
-			if (typeof prop === 'string') return target.get(prop);
-			return undefined;
-		},
-		ownKeys(target) {
-			return [...target.keys()];
-		},
-		getOwnPropertyDescriptor(target, prop) {
-			if (typeof prop === 'string' && target.has(prop)) {
-				return { enumerable: true, configurable: true, value: target.get(prop) };
-			}
-			return undefined;
-		}
-	});
+	const storage = makeMemoryStorage();
 
-	const exports: { default?: any } = {};
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id === 'svelte') return svelte;
-			if (id === 'svelte/animate') return svelteAnimate;
-			if (id === 'svelte/internal/client') return svelteClient;
-			if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations')
-				return {};
-			if (id === 'svelte/internal/server') return svelteServer;
-			if (id === '@lucide/svelte') return iconProxy;
-			if (id === '#lib/focus.ts') {
-				return {
-					activeFocusedElement: () => null,
-					focusTrap: () => ({}),
-					busyAction: () => ({}),
-					focusHandoff: () => ({})
-				};
-			}
-			if (id === '#lib/motion.ts') {
-				return {
-					backdropMotion: () => ({}),
-					dialogMotion: () => ({}),
-					revealMotion: () => ({}),
-					fadeMotion: () => ({}),
-					motionDuration: () => 0,
-					prefersReducedMotion: () => true
-				};
-			}
-			if (id === '#lib/voice-capture.ts') {
-				const voiceMod = nodeRequire(
-					new URL('../src/lib/voice-capture.ts', import.meta.url).pathname
-				);
-				return { ...voiceMod, VoiceCapture: class {} };
-			}
-			if (id === '#lib/components/RecipeImport.svelte') {
-				return {
-					__esModule: true,
-					default: noopComponent,
-					emptyImportSession: importSessionMod.emptyImportSession
-				};
-			}
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			if (id.startsWith('#lib/')) {
-				return nodeRequire(
-					new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
-				);
-			}
-			throw new Error(`Unexpected page dependency ${id}`);
-		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		RangeError,
-		DOMException,
-		AbortController,
-		CSS: { escape: (value: string) => value },
-		File,
-		Blob,
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		structuredClone,
-		console,
-		setTimeout,
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		localStorage: storage,
-		navigator: { onLine: true },
-		document: { getElementById: () => null, querySelector: () => null },
-		window: {
-			location: { assign: () => {}, reload: () => {} },
-			scrollTo: () => {},
-			matchMedia: () => ({
-				matches: false,
-				addEventListener: () => {},
-				removeEventListener: () => {}
-			})
-		},
-		fetch: async (input: string | URL | Request, init?: RequestInit) => {
-			const url = String(input);
-			if (url.endsWith('/api/ai')) {
-				const parsed = JSON.parse(String(init?.body ?? '{}'));
-				if (parsed.action === 'nutrition' && holdNextNutritionRequest) {
-					holdNextNutritionRequest = false;
-					return await new Promise<Response>((_, reject) => {
-						init?.signal?.addEventListener(
-							'abort',
-							() => {
-								abortedSignals += 1;
-								reject(new DOMException('Aborted', 'AbortError'));
-							},
-							{ once: true }
-						);
+	const PageClient = loadSvelteClientComponent(clientScriptJs, {
+		allowlist: createPageModulePreset({ svelte }),
+		globals: {
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			DOMException,
+			AbortController,
+			CSS: { escape: (value: string) => value },
+			File,
+			Blob,
+			Promise,
+			URL,
+			Response,
+			Request,
+			crypto,
+			console,
+			setTimeout,
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			localStorage: storage,
+			navigator: { onLine: true },
+			document: { getElementById: () => null, querySelector: () => null },
+			window: {
+				location: { assign: () => {}, reload: () => {} },
+				scrollTo: () => {},
+				matchMedia: () => ({
+					matches: false,
+					addEventListener: () => {},
+					removeEventListener: () => {}
+				})
+			},
+			fetch: async (input: string | URL | Request, init?: RequestInit) => {
+				const url = String(input);
+				if (url.endsWith('/api/ai')) {
+					const parsed = JSON.parse(String(init?.body ?? '{}'));
+					if (parsed.action === 'nutrition' && holdNextNutritionRequest) {
+						holdNextNutritionRequest = false;
+						return await new Promise<Response>((_, reject) => {
+							init?.signal?.addEventListener(
+								'abort',
+								() => {
+									abortedSignals += 1;
+									reject(new DOMException('Aborted', 'AbortError'));
+								},
+								{ once: true }
+							);
+						});
+					}
+					aiPayloads.push(parsed);
+					return new Response(
+						JSON.stringify({
+							reply: 'Use oat cream in step 2, Master Ada.',
+							commands: []
+						}),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					);
+				}
+				if (url.endsWith('/api/auth')) {
+					return new Response(
+						JSON.stringify({ ok: true, user: api?.user ?? null, authMode: 'local' }),
+						{
+							status: 200,
+							headers: { 'content-type': 'application/json' }
+						}
+					);
+				}
+				if (url.endsWith('/api/state')) {
+					return new Response(JSON.stringify({ state: api?.kitchen ?? null }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
 					});
 				}
-				aiPayloads.push(parsed);
 				return new Response(
 					JSON.stringify({
-						reply: 'Use oat cream in step 2, Master Ada.',
-						commands: []
+						ok: true,
+						providers: [],
+						accounts: [],
+						configured: false,
+						mode: 'unavailable'
 					}),
 					{ status: 200, headers: { 'content-type': 'application/json' } }
 				);
+			},
+			__onButlerPageInit: (instance: any) => {
+				api = instance;
 			}
-			if (url.includes('/api/auth')) {
-				return new Response(
-					JSON.stringify({ ok: true, user: api?.user ?? null, authMode: 'local' }),
-					{
-						status: 200,
-						headers: { 'content-type': 'application/json' }
-					}
-				);
-			}
-			if (url.endsWith('/api/state')) {
-				return new Response(JSON.stringify({ state: api?.kitchen ?? null }), {
-					status: 200,
-					headers: { 'content-type': 'application/json' }
-				});
-			}
-			return new Response(
-				JSON.stringify({
-					ok: true,
-					providers: [],
-					accounts: [],
-					configured: false,
-					mode: 'unavailable'
-				}),
-				{ status: 200, headers: { 'content-type': 'application/json' } }
-			);
 		},
-		__onButlerPageInit: (instance: any) => {
-			api = instance;
-		}
-	};
-	sandbox.globalThis = sandbox;
-	runInNewContext(clientScriptJs, sandbox);
+		label: 'src/routes/+page.svelte'
+	});
 
 	const dispose = svelteClient.effect_root(() => {
-		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+		PageClient(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
 
 	try {
@@ -3137,7 +3017,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		assert.ok(api.activeButlerRecipe?.ingredients.some((i: any) => i.name === 'nutritional yeast'));
 
 		// Closing ButlerChat restores updated recipe, scaled servings (6), and completedSteps ([0, 1])
-		await sandbox.require; // no-op tick boundary
+		await Promise.resolve(); // no-op tick boundary
 		api.butlerOpen = false;
 		api.restorePinnedButlerRecipe();
 		assert.equal(api.pinnedButlerRecipeId, undefined);
@@ -3257,11 +3137,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 		assert.equal(api.pinnedButlerRecipeId, undefined);
 	} finally {
 		dispose();
-		(
-			nodeRequire(new URL('../src/lib/status.ts', import.meta.url).pathname) as {
-				resetStatus: () => void;
-			}
-		).resetStatus();
+		statusMod.resetStatus();
 	}
 });
 

@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { runInNewContext } from 'node:vm';
 import { generateKeyPair } from 'jose';
 import { exportJWK, SignJWT } from 'jose';
 import { test } from 'node:test';
-import * as svelte from 'svelte';
-import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
-import ts from 'typescript';
+import {
+	compileSvelteClient,
+	compileSvelteServer,
+	componentModule,
+	loadSvelteClientComponent,
+	loadSvelteServerComponent,
+	readRepoFile,
+	svelteClient
+} from './helpers/svelte-vm-registry.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 process.env.ORIGIN = 'https://kitchen.example.test';
@@ -638,61 +642,24 @@ test('ssoErrorHtmlResponse escapes HTML characters, deduplicates app.html fallba
 	assert.deepEqual(extractHeadTitles(identicalRouteTitledShell), ['Flavorithm']);
 
 	// 3. Layout <svelte:boundary> SSR fallback title/link and client boundary title recovery
-	const nodeRequire = createRequire(import.meta.url);
-	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-	const svelteClient = nodeRequire('svelte/internal/client') as {
-		effect_root: (fn: () => void | (() => void)) => () => void;
-		flush_sync?: (fn?: () => void) => void;
-		user_effect: (fn: () => void | (() => void)) => void;
-	};
-	const boundarySource = readFileSync(
-		new URL('../src/lib/components/BoundaryFallback.svelte', import.meta.url),
-		'utf8'
-	);
-	const layoutSource = readFileSync(
-		new URL('../src/routes/+layout.svelte', import.meta.url),
-		'utf8'
-	);
+	const boundarySource = readRepoFile('src/lib/components/BoundaryFallback.svelte');
+	const layoutSource = readRepoFile('src/routes/+layout.svelte');
 
-	function loadSsrComponent(
-		source: string,
-		filename: string,
-		extraModules: Record<string, unknown> = {}
-	) {
-		const compiled = compile(source, { filename, generate: 'server' });
-		assert.equal(compiled.warnings.length, 0);
-		const transpiled = ts.transpileModule(compiled.js.code, {
-			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-		}).outputText;
-		const exports: { default?: unknown } = {};
-		const modMap: Record<string, unknown> = {
-			svelte,
-			'svelte/internal/server': svelteServer,
-			'svelte/internal/disclose-version': {},
-			'svelte/internal/init-operations': {},
+	const BoundaryFallbackServer = loadSvelteServerComponent(
+		compileSvelteServer(boundarySource, 'src/lib/components/BoundaryFallback.svelte'),
+		{},
+		{},
+		'BoundaryFallback.svelte'
+	);
+	const LayoutServer = loadSvelteServerComponent(
+		compileSvelteServer(layoutSource, 'src/routes/+layout.svelte'),
+		{
 			'../app.css': {},
-			...extraModules
-		};
-		runInNewContext(transpiled, {
-			exports,
-			require: (id: string) => {
-				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected SSR import ${id}`);
-			}
-		});
-		return exports.default as Parameters<typeof render>[0];
-	}
-
-	const BoundaryFallbackServer = loadSsrComponent(
-		boundarySource,
-		'src/lib/components/BoundaryFallback.svelte'
+			'#lib/components/BoundaryFallback.svelte': componentModule(BoundaryFallbackServer)
+		},
+		{},
+		'+layout.svelte'
 	);
-	const LayoutServer = loadSsrComponent(layoutSource, 'src/routes/+layout.svelte', {
-		'#lib/components/BoundaryFallback.svelte': {
-			__esModule: true,
-			default: BoundaryFallbackServer
-		}
-	});
 
 	const ssrBoundaryRendered = render(LayoutServer, {
 		props: {
@@ -714,14 +681,10 @@ test('ssoErrorHtmlResponse escapes HTML characters, deduplicates app.html fallba
 	assert.deepEqual(extractHeadTitles(boundaryShellHtml), ['Kitchen unavailable · Flavorithm']);
 
 	// Client-side boundary mount syncs document.title and unmounting via Try again (reset) restores active view title
-	const compiledClientBoundary = compile(boundarySource, {
-		filename: 'src/lib/components/BoundaryFallback.svelte',
-		generate: 'client'
-	});
-	assert.equal(compiledClientBoundary.warnings.length, 0);
-	const clientBoundaryJs = ts.transpileModule(compiledClientBoundary.js.code, {
-		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-	}).outputText;
+	const clientBoundaryJs = compileSvelteClient(
+		boundarySource,
+		'src/lib/components/BoundaryFallback.svelte'
+	);
 	const mockDoc = { title: 'My pantry · Flavorithm' };
 	let resetCalls = 0;
 	let boundaryCleanup: (() => void) | undefined;
@@ -765,20 +728,18 @@ test('ssoErrorHtmlResponse escapes HTML characters, deduplicates app.html fallba
 			return target[prop as string];
 		}
 	});
-	const clientExports: { default?: (anchor: unknown, props: { reset: () => void }) => void } = {};
-	runInNewContext(clientBoundaryJs, {
-		exports: clientExports,
-		require: (id: string) => {
-			if (id === 'svelte/internal/client') return clientStub;
-			if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations')
-				return {};
-			throw new Error(`Unexpected client import ${id}`);
+	const BoundaryFallbackClient = loadSvelteClientComponent<
+		(anchor: unknown, props: { reset: () => void }) => void
+	>(clientBoundaryJs, {
+		svelteClient: clientStub,
+		globals: {
+			document: mockDoc,
+			window: { location: { reload: () => {} } }
 		},
-		document: mockDoc,
-		window: { location: { reload: () => {} } }
+		label: 'BoundaryFallback.svelte'
 	});
 	const disposeBoundaryRoot = svelteClient.effect_root(() => {
-		clientExports.default!(domStub, {
+		BoundaryFallbackClient(domStub, {
 			reset: () => {
 				resetCalls += 1;
 				boundaryCleanup?.();

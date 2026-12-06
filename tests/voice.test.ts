@@ -1,43 +1,19 @@
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { beforeEach, test } from 'node:test';
-import { runInNewContext } from 'node:vm';
-import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
-import ts from 'typescript';
-import * as actionLabelsMod from '../src/lib/action-labels.ts';
-import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
-import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
-import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
-import * as butlerActionsMod from '../src/lib/butler-actions.ts';
-import * as butlerMod from '../src/lib/butler.ts';
-import * as butlerChatMod from '../src/lib/butler-chat.ts';
-import * as syncMod from '../src/lib/client-sync.ts';
-import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
 import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
-import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
-import * as guestMod from '../src/lib/guest-storage.ts';
-import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
-import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
-import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
-import * as plannerMod from '../src/lib/planner.ts';
-import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
-import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
-import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
-import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
@@ -45,9 +21,22 @@ import * as voiceConfigMod from '../src/lib/voice-config.ts';
 import type { VoiceProvider } from '../src/lib/voice-config.ts';
 import * as voiceControllerMod from '../src/lib/voice-controller.ts';
 import type { VoiceControllerSnapshot } from '../src/lib/voice-controller.ts';
-import * as focusMod from '../src/lib/focus.ts';
-import * as listEditorsMod from '../src/lib/list-editors.ts';
-
+import {
+	compileSvelteClientScript,
+	compileSvelteServer,
+	componentModule,
+	createPageModulePreset,
+	defaultFocusStub,
+	defaultMotionStub,
+	iconProxy,
+	injectScriptHook,
+	loadSvelteClientComponent,
+	loadSvelteServerComponent,
+	makeMemoryStorage,
+	noopComponentModule,
+	readRepoFile,
+	svelteClient
+} from './helpers/svelte-vm-registry.ts';
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 const {
 	transcribeVoice,
@@ -88,97 +77,8 @@ function form(provider = 'groq', model = 'whisper-large-v3-turbo') {
 	);
 	return value;
 }
-type VoicePageHarnessApi = {
-	user: User | null;
-	modal: string;
-	page: string;
-	resumeDialog: string;
-	pendingAIContinuation: unknown;
-	voiceProvider: VoiceProvider;
-	voiceModel: string;
-	voiceApiKey: string;
-	voiceTarget: string;
-	voiceError: string;
-	voiceRetained: boolean;
-	importReviewingDraft: boolean;
-	readonly localVoiceAvailable: boolean;
-	readonly toastText: string;
-	dictate: () => void;
-	dictateRecipe: () => void;
-	dictateShopping: () => void;
-	retryVoiceTranscription: () => Promise<void>;
-	openVoiceSettings: () => void;
-	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
-	openButlerControl: (target: string) => void;
-	closeDialog: () => void;
-	seedRetainedVoiceCapture: (capture: unknown, target: 'pantry' | 'import' | 'shopping') => void;
-};
 
-function injectVoicePageHook(svelteSource: string): string {
-	const instanceStart = svelteSource.indexOf('<script lang="ts">');
-	assert.notEqual(instanceStart, -1);
-	const instanceEnd = svelteSource.indexOf('</script>', instanceStart);
-	assert.notEqual(instanceEnd, -1);
-	const hook = `
-	(globalThis as any).__onVoicePageInit?.({
-		get user() { return user; },
-		set user(value: User | null) { user = value; },
-		get modal() { return modal; },
-		set modal(value: string) { modal = value; },
-		get page() { return page; },
-		set page(value: string) { page = value as typeof page; },
-		get resumeDialog() { return resumeDialog; },
-		set resumeDialog(value: string) { resumeDialog = value as ResumeDialog; },
-		get pendingAIContinuation() { return pendingAIContinuation; },
-		set pendingAIContinuation(value: unknown) { pendingAIContinuation = value as any; },
-		get voiceProvider() { return voiceProvider; },
-		set voiceProvider(value: VoiceProvider) { voiceProvider = value; },
-		get voiceModel() { return voiceModel; },
-		set voiceModel(value: string) { voiceModel = value; },
-		get voiceApiKey() { return voiceApiKey; },
-		set voiceApiKey(value: string) { voiceApiKey = value; },
-		get voiceTarget() { return voiceTarget; },
-		set voiceTarget(value: string) { voiceTarget = value as typeof voiceTarget; },
-		get voiceError() { return voiceError; },
-		set voiceError(value: string) { voiceError = value; },
-		get voiceRetained() { return voiceRetained; },
-		set voiceRetained(value: boolean) { voiceRetained = value; },
-		get importReviewingDraft() { return importSession.reviewingDraft; },
-		set importReviewingDraft(value: boolean) { importSession.reviewingDraft = value; },
-		get localVoiceAvailable() { return localVoiceAvailable; },
-		get toastText() { return statusStore.state.toast?.message ?? ''; },
-		dictate,
-		dictateRecipe,
-		dictateShopping,
-		retryVoiceTranscription,
-		openVoiceSettings,
-		openSettings,
-		openButlerControl,
-		closeDialog,
-		seedRetainedVoiceCapture: (capture: unknown, target: VoiceTarget) => {
-			voiceCapture = capture as VoiceCapture;
-			voiceTarget = target;
-			voiceRetained = true;
-		}
-	});
-`;
-	return svelteSource.slice(0, instanceEnd) + hook + svelteSource.slice(instanceEnd);
-}
-
-const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
-const hookedVoicePageSource = injectVoicePageHook(rawPageSource);
-
-const hookedScriptEnd =
-	hookedVoicePageSource.indexOf('</script>', hookedVoicePageSource.indexOf('<script lang="ts">')) +
-	'</script>'.length;
-
-const voicePageClientJs = ts.transpileModule(
-	compile(hookedVoicePageSource.slice(0, hookedScriptEnd), {
-		filename: 'src/routes/+page.svelte',
-		generate: 'client'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
+const rawPageSource = readRepoFile('src/routes/+page.svelte');
 
 test('PCM encoder and validator enforce mono 16kHz bounded audio, including corrupt chunk lengths', () => {
 	const wav = pcmWav(new Float32Array([-2, 0, 2]));
@@ -1729,64 +1629,33 @@ test('centralized voice continuation and retained trigger helpers cover pantry, 
 });
 
 test('VoiceSettings SSR renders Sign in to connect for local guests and omits it for managedAuth or signed-in users', async () => {
-	const { readFileSync } = await import('node:fs');
-	const { createRequire } = await import('node:module');
-	const { runInNewContext } = await import('node:vm');
-	const { compile } = await import('svelte/compiler');
-	const svelte = await import('svelte');
-	const ts = (await import('typescript')).default;
-	const voiceConfigMod = await import('../src/lib/voice-config.ts');
-	const formValidationMod = await import('../src/lib/form-validation.ts');
-
-	const nodeRequire = createRequire(import.meta.url);
-	const svelteServer = nodeRequire('svelte/internal/server') as {
-		render: (comp: any, opts: { props: Record<string, unknown> }) => { body: string };
-	};
-
 	function compileSsr(relPath: string, modMap: Record<string, unknown>) {
-		const source = readFileSync(relPath, 'utf8');
-		const code = ts.transpileModule(
-			compile(source, { filename: relPath, generate: 'server' }).js.code,
-			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-		).outputText;
-		const exports: { default?: any } = {};
-		const sandbox: Record<string, unknown> = {
-			exports,
-			require: (id: string) => {
-				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected SSR import ${id}`);
+		return loadSvelteServerComponent(
+			compileSvelteServer(readRepoFile(relPath), relPath),
+			modMap,
+			{
+				String,
+				Boolean,
+				Array,
+				Object,
+				JSON
 			},
-			String,
-			Boolean,
-			Array,
-			Object,
-			JSON
-		};
-		sandbox.globalThis = sandbox;
-		runInNewContext(code, sandbox);
-		return exports.default;
+			relPath
+		);
 	}
 
 	const baseMods: Record<string, unknown> = {
 		svelte,
-		'svelte/internal/server': svelteServer,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': {},
 		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/form-validation.ts': formValidationMod,
-		'#lib/motion.ts': { revealMotion: () => ({}) },
-		'#lib/focus.ts': {
-			...focusMod,
-			focusTrap: () => ({}),
-			busyAction: () => ({}),
-			focusHandoff: () => ({})
-		}
+		'#lib/motion.ts': defaultMotionStub,
+		'#lib/focus.ts': defaultFocusStub
 	};
 	const FormFieldSsr = compileSsr('src/lib/components/FormField.svelte', baseMods);
-	baseMods['./FormField.svelte'] = { __esModule: true, default: FormFieldSsr };
+	baseMods['./FormField.svelte'] = componentModule(FormFieldSsr);
 	const VoiceSettingsSsr = compileSsr('src/lib/components/VoiceSettings.svelte', baseMods);
 
-	const guestLocal = svelteServer.render(VoiceSettingsSsr, {
+	const guestLocal = render(VoiceSettingsSsr, {
 		props: {
 			provider: 'auto',
 			model: '',
@@ -1798,7 +1667,7 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 	}).body;
 	assert.match(guestLocal, /Sign in to connect/);
 
-	const guestManaged = svelteServer.render(VoiceSettingsSsr, {
+	const guestManaged = render(VoiceSettingsSsr, {
 		props: {
 			provider: 'auto',
 			model: '',
@@ -1811,7 +1680,7 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 	assert.doesNotMatch(guestManaged, /Sign in to connect/);
 	assert.match(guestManaged, /Sign in through your organization/);
 
-	const signedIn = svelteServer.render(VoiceSettingsSsr, {
+	const signedIn = render(VoiceSettingsSsr, {
 		props: {
 			provider: 'auto',
 			model: '',
@@ -1823,14 +1692,10 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 	}).body;
 	assert.doesNotMatch(signedIn, /Sign in to connect/);
 
-	const rawCss = readFileSync('src/lib/components/VoiceSettings.svelte', 'utf8');
+	const rawCss = readRepoFile('src/lib/components/VoiceSettings.svelte');
 	assert.match(rawCss, /#voice-settings-heading\s*\{[\s\S]*?scroll-margin-top:\s*16px/);
 
-	const coverUploadMod = await import('../src/lib/cover-upload.ts');
-	const importSessionMod = await import('../src/lib/import-session.ts');
-	const recipeDraftMod = await import('../src/lib/recipe-draft.ts');
-	const noopIcon = () => {};
-	baseMods['@lucide/svelte'] = new Proxy({}, { get: () => noopIcon });
+	baseMods['@lucide/svelte'] = iconProxy;
 	baseMods['#lib/cover-upload.ts'] = coverUploadMod;
 	baseMods['#lib/import-session.ts'] = importSessionMod;
 	baseMods['#lib/recipe-cover.ts'] = coverMod;
@@ -1838,7 +1703,7 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 	baseMods['#lib/recipe-scraper.ts'] = scraperMod;
 	const RecipeImportSsr = compileSsr('src/lib/components/RecipeImport.svelte', baseMods);
 
-	const liveDictationHtml = svelteServer.render(RecipeImportSsr, {
+	const liveDictationHtml = render(RecipeImportSsr, {
 		props: {
 			session: { ...importSessionMod.emptyImportSession(), text: '2 cups flour, 1 cup water' },
 			capture: async () => null,
@@ -1855,7 +1720,7 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 		/<button class="primary full" type="submit" aria-busy="false">Create recipe draft/
 	);
 
-	const bufferedLockHtml = svelteServer.render(RecipeImportSsr, {
+	const bufferedLockHtml = render(RecipeImportSsr, {
 		props: {
 			session: { ...importSessionMod.emptyImportSession(), text: '2 cups flour, 1 cup water' },
 			capture: async () => null,
@@ -1867,7 +1732,7 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 	}).body;
 	assert.match(bufferedLockHtml, /aria-label="Recipe photo"[^>]*disabled=""/);
 
-	const retainedGuardHtml = svelteServer.render(RecipeImportSsr, {
+	const retainedGuardHtml = render(RecipeImportSsr, {
 		props: {
 			session: {
 				...importSessionMod.emptyImportSession(),
@@ -1907,13 +1772,7 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 	assert.match(retainedGuardHtml, /<button type="button" class="text-button">Clear<\/button>/);
 
 	// Verify RecipeImport client runtime & busyAction decoupling (voiceBusy vs voiceBlocking)
-	const nodeReq = createRequire(import.meta.url);
-	const svelteClient = nodeReq('svelte/internal/client') as {
-		effect_root: (fn: () => void) => () => void;
-		untrack: <T>(fn: () => T) => T;
-		tick: () => Promise<void>;
-	};
-	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const rawImportSource = readRepoFile('src/lib/components/RecipeImport.svelte');
 	// Only Use voice uses voiceBusy in busyAction; all other capture/draft controls use voiceBlocking.
 	const busyActionMatches = [...rawImportSource.matchAll(/use:busyAction=\{([^}]+)\}/g)].map((m) =>
 		m[1].trim()
@@ -1924,12 +1783,8 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 	);
 	assert.ok(busyActionMatches.filter((expr) => expr.includes('voiceBlocking')).length >= 6);
 
-	const importScriptEnd = rawImportSource.indexOf(
-		'</script>',
-		rawImportSource.indexOf('<script lang="ts">')
-	);
-	const hookedImportScript =
-		rawImportSource.slice(0, importScriptEnd) +
+	const hookedImportSource = injectScriptHook(
+		rawImportSource,
 		`
 		(globalThis as any).__onRecipeImportInit?.({
 			get session() { return session; },
@@ -1939,14 +1794,13 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 			prepare,
 			saveDraft
 		});
-		</script>`;
-	const importClientJs = ts.transpileModule(
-		compile(hookedImportScript, {
-			filename: 'src/lib/components/RecipeImport.svelte',
-			generate: 'client'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
+		`,
+		'src/lib/components/RecipeImport.svelte'
+	);
+	const importClientJs = compileSvelteClientScript(
+		hookedImportSource,
+		'src/lib/components/RecipeImport.svelte'
+	);
 
 	let importApi: any;
 	let stopCalls = 0;
@@ -1958,42 +1812,36 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 		voiceBlocking: false,
 		voiceRetained: false
 	};
-	const importExports: { default?: any } = {};
-	const importClientMods: Record<string, unknown> = {
-		...baseMods,
-		svelte: {
-			...svelte,
-			onDestroy: () => {},
-			untrack: svelteClient.untrack,
-			tick: svelteClient.tick
+	const ImportClient = loadSvelteClientComponent(importClientJs, {
+		label: 'src/lib/components/RecipeImport.svelte',
+		allowlist: {
+			...baseMods,
+			svelte: {
+				...svelte,
+				onDestroy: () => {},
+				untrack: svelteClient.untrack,
+				tick: svelteClient.tick
+			}
 		},
-		'svelte/internal/client': svelteClient
-	};
-	const importSandbox: Record<string, unknown> = {
-		exports: importExports,
-		require: (id: string) => {
-			if (id in importClientMods) return importClientMods[id];
-			throw new Error(`Unexpected RecipeImport client import ${id}`);
-		},
-		AbortController,
-		URL,
-		Error,
-		Promise,
-		String,
-		Boolean,
-		Number,
-		Array,
-		Object,
-		Math,
-		JSON
-	};
-	importSandbox.globalThis = importSandbox;
-	importSandbox.__onRecipeImportInit = (instance: any) => {
-		importApi = instance;
-	};
-	runInNewContext(importClientJs, importSandbox);
+		globals: {
+			AbortController,
+			URL,
+			Error,
+			Promise,
+			String,
+			Boolean,
+			Number,
+			Array,
+			Object,
+			Math,
+			JSON,
+			__onRecipeImportInit: (instance: any) => {
+				importApi = instance;
+			}
+		}
+	});
 	const disposeImport = svelteClient.effect_root(() => {
-		importExports.default(null, {
+		ImportClient(null, {
 			get session() {
 				return importState.session;
 			},
@@ -2425,48 +2273,23 @@ test('probeLocalWhisper isolates caller AbortSignals without aborting shared pro
 	assert.equal(fetcherInvocations, 1);
 });
 
-const nodeRequire = createRequire(import.meta.url);
-const svelteClient = nodeRequire('svelte/internal/client') as {
-	effect_root: (fn: () => void) => () => void;
-	flush: (fn?: () => void) => void;
-	tick: () => Promise<void>;
-	untrack: <T>(fn: () => T) => T;
-};
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-const noopComponent = () => {};
-const iconProxy = new Proxy({}, { get: () => noopComponent });
-
 test('VoiceSessionBanner renders accessible live status and recovery controls via SSR', () => {
-	const source = readFileSync('src/lib/components/VoiceSessionBanner.svelte', 'utf8');
-	const compiled = compile(source, {
-		filename: 'src/lib/components/VoiceSessionBanner.svelte',
-		generate: 'server'
-	}).js.code;
-	const cjs = ts.transpileModule(compiled, {
-		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-	}).outputText;
-	const exports: Record<string, any> = {};
-	const modMap: Record<string, unknown> = {
-		svelte,
-		'svelte/internal/server': svelteServer,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': {},
-		'@lucide/svelte': iconProxy,
-		'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}) },
-		...focusMod,
-		'#lib/motion.ts': { revealMotion: () => ({}) }
-	};
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			throw new Error(`Unexpected VoiceSessionBanner import ${id}`);
-		}
-	};
-	sandbox.globalThis = sandbox;
-	runInNewContext(cjs, sandbox);
+	const VoiceSessionBannerServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/VoiceSessionBanner.svelte'),
+			'src/lib/components/VoiceSessionBanner.svelte'
+		),
+		{
+			svelte,
+			'@lucide/svelte': iconProxy,
+			'#lib/focus.ts': defaultFocusStub,
+			'#lib/motion.ts': defaultMotionStub
+		},
+		{},
+		'VoiceSessionBanner.svelte'
+	);
 
-	const recordingHtml = render(exports.default, {
+	const recordingHtml = render(VoiceSessionBannerServer, {
 		props: {
 			busy: true,
 			starting: false,
@@ -2487,7 +2310,7 @@ test('VoiceSessionBanner renders accessible live status and recovery controls vi
 	assert.match(recordingHtml, /Stop recording/);
 	assert.match(recordingHtml, /Cancel voice/);
 
-	const recoveryHtml = render(exports.default, {
+	const recoveryHtml = render(VoiceSessionBannerServer, {
 		props: {
 			busy: false,
 			starting: false,
@@ -2508,7 +2331,7 @@ test('VoiceSessionBanner renders accessible live status and recovery controls vi
 	assert.match(recoveryHtml, /Sign in/);
 	assert.match(recoveryHtml, /Discard recording/);
 
-	const browserErrorHtml = render(exports.default, {
+	const browserErrorHtml = render(VoiceSessionBannerServer, {
 		props: {
 			busy: false,
 			starting: false,
@@ -2539,15 +2362,7 @@ type FakeCaptureHandle = {
 	finishStart?: () => void;
 };
 
-const rawRecipeImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
-
-function injectScriptHook(svelteSource: string, hookCode: string): string {
-	const instanceStart = svelteSource.indexOf('<script lang="ts">');
-	assert.notEqual(instanceStart, -1);
-	const instanceEnd = svelteSource.indexOf('</script>', instanceStart);
-	assert.notEqual(instanceEnd, -1);
-	return svelteSource.slice(0, instanceEnd) + `\n${hookCode}\n` + svelteSource.slice(instanceEnd);
-}
+const rawRecipeImportSource = readRepoFile('src/lib/components/RecipeImport.svelte');
 
 const pageVoiceHook = `
 	(globalThis as any).__onVoicePageInit?.({
@@ -2614,36 +2429,23 @@ const pageVoiceHook = `
 	});
 `;
 
-const compiledVoicePageCjs = ts.transpileModule(
-	compile(
-		(() => {
-			const hooked = injectScriptHook(rawPageSource, pageVoiceHook);
-			const scriptEnd =
-				hooked.indexOf('</script>', hooked.indexOf('<script lang="ts">')) + '</script>'.length;
-			return hooked.slice(0, scriptEnd);
-		})(),
-		{ filename: 'src/routes/+page.svelte', generate: 'client' }
-	).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
+const compiledVoicePageCjs = compileSvelteClientScript(
+	injectScriptHook(rawPageSource, pageVoiceHook, 'src/routes/+page.svelte'),
+	'src/routes/+page.svelte'
+);
 
-const compiledRecipeImportCjs = ts.transpileModule(
-	compile(
-		(() => {
-			const hooked = injectScriptHook(
-				rawRecipeImportSource,
-				`(globalThis as any).__onRecipeImportInit?.({
-					clearSource,
-					discardDraft,
-					get session() { return session; }
-				});`
-			);
-			return hooked.slice(0, hooked.lastIndexOf('</script>') + '</script>'.length);
-		})(),
-		{ filename: 'src/lib/components/RecipeImport.svelte', generate: 'client' }
-	).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
+const compiledRecipeImportCjs = compileSvelteClientScript(
+	injectScriptHook(
+		rawRecipeImportSource,
+		`(globalThis as any).__onRecipeImportInit?.({
+			clearSource,
+			discardDraft,
+			get session() { return session; }
+		});`,
+		'src/lib/components/RecipeImport.svelte'
+	),
+	'src/lib/components/RecipeImport.svelte'
+);
 
 type VoicePageApi = {
 	kitchen: AppState;
@@ -2692,30 +2494,6 @@ type VoicePageApi = {
 	applyButler: (commands: unknown[], expectedSnapshot: string) => Promise<string>;
 };
 
-function makeMemoryStorage() {
-	const store = new Map<string, string>();
-	return new Proxy(store, {
-		get(target, prop) {
-			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
-			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
-			if (prop === 'removeItem') return (key: string) => void target.delete(key);
-			if (prop === 'clear') return () => target.clear();
-			if (prop === 'key') return (index: number) => [...target.keys()][index] ?? null;
-			if (prop === 'length') return target.size;
-			return [...target.keys()][prop as any];
-		},
-		ownKeys(target) {
-			return [...target.keys()];
-		},
-		getOwnPropertyDescriptor(target, prop) {
-			if (typeof prop === 'string' && target.has(prop)) {
-				return { configurable: true, enumerable: true, value: target.get(prop) };
-			}
-			return undefined;
-		}
-	}) as unknown as Storage;
-}
-
 type VoicePageHarnessOptions = {
 	fetchImpl?: typeof fetch;
 	includeAbortController?: boolean;
@@ -2726,10 +2504,7 @@ function createVoicePageHarness(input?: typeof fetch | VoicePageHarnessOptions) 
 	const options: VoicePageHarnessOptions =
 		typeof input === 'function' ? { fetchImpl: input } : (input ?? {});
 	const captures: FakeCaptureHandle[] = [];
-	const storage = makeMemoryStorage();
-	for (const [key, value] of Object.entries(options.initialStorage ?? {})) {
-		storage.setItem(key, value);
-	}
+	const storage = makeMemoryStorage(options.initialStorage ?? {});
 
 	class ControlledVoiceCapture {
 		private handle: FakeCaptureHandle;
@@ -2803,7 +2578,7 @@ function createVoicePageHarness(input?: typeof fetch | VoicePageHarnessOptions) 
 		});
 	};
 
-	const modMap: Record<string, unknown> = {
+	const modMap = createPageModulePreset({
 		svelte: {
 			...svelte,
 			onDestroy: () => {},
@@ -2811,54 +2586,15 @@ function createVoicePageHarness(input?: typeof fetch | VoicePageHarnessOptions) 
 			tick: svelteClient.tick
 		},
 		'svelte/animate': svelteAnimate,
-		'svelte/internal/client': svelteClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': {},
-		'svelte/internal/server': svelteServer,
-		'@lucide/svelte': iconProxy,
-		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/cover-upload.ts': coverUploadMod,
-		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': {
-			...focusMod,
-			activeFocusedElement: () => null,
-			focusTrap: () => ({}),
-			busyAction: () => ({}),
-			focusHandoff: () => ({})
-		},
-		'#lib/form-validation.ts': formValidationMod,
-		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
 		'#lib/motion.ts': {
-			backdropMotion: () => ({}),
-			dialogMotion: () => ({}),
-			revealMotion: () => ({}),
-			fadeMotion: () => ({}),
-			motionDuration: () => 0,
+			...defaultMotionStub,
 			prefersReducedMotion: () => true
 		},
-		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/aria-labels.ts': ariaLabelsMod,
-		'#lib/planner.ts': plannerMod,
-		'#lib/data.ts': dataMod,
-		'#lib/domain.ts': domainMod,
-		'#lib/import-session.ts': importSessionMod,
-		'#lib/kitchen-workflows.ts': workflowsMod,
-		'#lib/list-editors.ts': listEditorsMod,
-		'#lib/modal-preloader.ts': modalPreloaderMod,
-		'#lib/discovery.ts': discoveryMod,
-		'#lib/recipe-collection.ts': recipeCollectionMod,
-		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/recipe-subflows.ts': recipeSubflowsMod,
-		'#lib/butler.ts': butlerMod,
-		'#lib/butler-actions.ts': butlerActionsMod,
-		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/status.ts': statusMod,
+		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/voice-capture.ts': {
 			...voiceCaptureMod,
 			VoiceCapture: ControlledVoiceCapture
 		},
-		'#lib/voice-config.ts': voiceConfigMod,
 		'#lib/voice-controller.ts': {
 			...voiceControllerMod,
 			createVoiceController: (host: voiceControllerMod.VoiceControllerHost) =>
@@ -2866,96 +2602,73 @@ function createVoicePageHarness(input?: typeof fetch | VoicePageHarnessOptions) 
 					...host,
 					createCapture: host.createCapture ?? ((cb) => new ControlledVoiceCapture(cb))
 				})
-		},
-		'#lib/ai-connections.ts': aiConnectionsMod,
-		'#lib/client-workflows.ts': clientWorkflowsMod,
-		'#lib/guest-storage.ts': guestMod,
-		'#lib/identity-headers.ts': identityHeadersMod,
-		'#lib/kitchen-export.ts': kitchenExportMod,
-		'#lib/client-sync.ts': syncMod,
-		'#lib/recipe-scraper.ts': scraperMod,
-		'#lib/search-picker.ts': searchPickerMod,
-		'#lib/state-schema.ts': stateSchemaMod,
-		'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
-		'#lib/components/RecipeImport.svelte': {
-			__esModule: true,
-			default: noopComponent,
-			emptyImportSession: importSessionMod.emptyImportSession
 		}
-	};
+	});
 
-	const exports: { default?: any } = {};
 	let api!: VoicePageApi;
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			throw new Error(`Unexpected page dependency ${id}`);
-		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		TypeError,
-		RangeError,
-		DOMException,
-		HTMLElement: class {},
-		AbortSignal,
-		...(options.includeAbortController !== false ? { AbortController } : {}),
-		CSS: { escape: (value: string) => value },
-		Blob,
-		File,
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		console,
-		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		localStorage: storage,
-		navigator: { onLine: true, language: 'en-US' },
-		document: {
-			activeElement: null,
-			body: {},
-			documentElement: { dataset: {}, classList: { toggle: () => {} } },
-			getElementById: () => null,
-			querySelector: () => null
-		},
-		window: {
-			location: { assign: () => {}, reload: () => {} },
-			scrollTo: () => {}
-		},
-		fetch: options.fetchImpl ?? defaultFetch
-	};
-	sandbox.globalThis = sandbox;
-	sandbox.__onVoicePageInit = (instance: VoicePageApi) => {
-		api = instance;
-	};
 	statusMod.resetStatus();
-	runInNewContext(compiledVoicePageCjs, sandbox);
+	const PageClient = loadSvelteClientComponent(compiledVoicePageCjs, {
+		label: 'src/routes/+page.svelte',
+		allowlist: modMap,
+		globals: {
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			TypeError,
+			RangeError,
+			DOMException,
+			HTMLElement: class {},
+			AbortSignal,
+			...(options.includeAbortController !== false ? { AbortController } : {}),
+			CSS: { escape: (value: string) => value },
+			Blob,
+			File,
+			Promise,
+			URL,
+			Response,
+			Request,
+			crypto,
+			console,
+			setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			localStorage: storage,
+			navigator: { onLine: true, language: 'en-US' },
+			document: {
+				activeElement: null,
+				body: {},
+				documentElement: { dataset: {}, classList: { toggle: () => {} } },
+				getElementById: () => null,
+				querySelector: () => null
+			},
+			window: {
+				location: { assign: () => {}, reload: () => {} },
+				scrollTo: () => {}
+			},
+			fetch: options.fetchImpl ?? defaultFetch,
+			__onVoicePageInit: (instance: VoicePageApi) => {
+				api = instance;
+			}
+		},
+		onSandbox: (sb) => {
+			if (options.includeAbortController === false) {
+				delete sb.AbortController;
+			}
+		}
+	});
 	const disposeEffect = svelteClient.effect_root(() => {
-		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+		PageClient(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
 	svelteClient.flush();
 	const dispose = () => {
@@ -3338,48 +3051,46 @@ test('recipe import exits draft review before Settings redirect and clears retai
 		assert.equal(api.voice.retained, true);
 		assert.equal(api.voice.target, 'import');
 
-		const importExports: Record<string, any> = {};
 		let importHooks!: {
 			clearSource: () => void;
 			discardDraft: () => void;
 			readonly session: import('../src/lib/import-session.ts').ImportSession;
 		};
-		const importSandbox: Record<string, unknown> = {
-			exports: importExports,
-			require: (id: string) => {
-				if (id === './FormField.svelte') return { __esModule: true, default: noopComponent };
-				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected RecipeImport module ${id}`);
+		const ImportClient = loadSvelteClientComponent(compiledRecipeImportCjs, {
+			label: 'src/lib/components/RecipeImport.svelte',
+			allowlist: {
+				...modMap,
+				'./FormField.svelte': noopComponentModule
 			},
-			Date,
-			Intl,
-			Map,
-			Set,
-			Number,
-			String,
-			Boolean,
-			Array,
-			Object,
-			Math,
-			JSON,
-			RegExp,
-			Error,
-			AbortController,
-			Promise,
-			URL,
-			crypto,
-			console,
-			setTimeout,
-			clearTimeout,
-			structuredClone
-		};
-		importSandbox.globalThis = importSandbox;
-		importSandbox.__onRecipeImportInit = (instance: typeof importHooks) => {
-			importHooks = instance;
-		};
-		runInNewContext(compiledRecipeImportCjs, importSandbox);
+			globals: {
+				Date,
+				Intl,
+				Map,
+				Set,
+				Number,
+				String,
+				Boolean,
+				Array,
+				Object,
+				Math,
+				JSON,
+				RegExp,
+				Error,
+				AbortController,
+				Promise,
+				URL,
+				crypto,
+				console,
+				setTimeout,
+				clearTimeout,
+				structuredClone,
+				__onRecipeImportInit: (instance: typeof importHooks) => {
+					importHooks = instance;
+				}
+			}
+		});
 		const disposeImport = svelteClient.effect_root(() => {
-			importExports.default(null, {
+			ImportClient(null, {
 				get session() {
 					return api.importSession;
 				},
@@ -3576,11 +3287,7 @@ test('+page.svelte gates /api/voice probes on auto/local/settings, preserves voi
 		fetchImpl: async (input, init) => {
 			if (String(input) === '/api/voice') {
 				noAbortCalls++;
-				assert.equal(init?.signal, undefined);
-				assert.deepEqual(init?.headers, {
-					'X-Flavorithm-User-Id': 'user-vm',
-					'X-Flavorithm-Household-Id': 'hh-vm'
-				});
+				assert.equal(init, undefined);
 				return Response.json({ localAvailable: true });
 			}
 			return Response.json({ ok: true });
