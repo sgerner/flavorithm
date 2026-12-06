@@ -1,13 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { runInNewContext } from 'node:vm';
 import test from 'node:test';
-import ts from 'typescript';
-import { compile } from 'svelte/compiler';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
-import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import {
 	CHATGPT_OAUTH_POLL_INTERVAL_MS,
@@ -18,48 +12,22 @@ import {
 	type ConnectionPollOptions,
 	type ConnectionProvider
 } from '../src/lib/ai-connections.ts';
-import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import type { PendingAIContinuation } from '../src/lib/ai-continuation.ts';
-import * as butlerMod from '../src/lib/butler.ts';
-import * as butlerActionsMod from '../src/lib/butler-actions.ts';
-import * as butlerChatMod from '../src/lib/butler-chat.ts';
-import * as syncMod from '../src/lib/client-sync.ts';
-import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
-import * as coverUploadMod from '../src/lib/cover-upload.ts';
-import * as dataMod from '../src/lib/data.ts';
-import * as discoveryMod from '../src/lib/discovery.ts';
-import * as domainMod from '../src/lib/domain.ts';
-import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
+import type * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
 import * as focusMod from '../src/lib/focus.ts';
-import * as formValidationMod from '../src/lib/form-validation.ts';
-import * as guestMod from '../src/lib/guest-storage.ts';
-import * as importSessionMod from '../src/lib/import-session.ts';
-import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
-import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
-import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
-import * as plannerMod from '../src/lib/planner.ts';
-import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
-import * as coverMod from '../src/lib/recipe-cover.ts';
-import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
-import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
-import * as scraperMod from '../src/lib/recipe-scraper.ts';
-import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
-import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, User } from '../src/lib/types.ts';
-import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import type { ResumeDialog } from '../src/lib/voice-capture.ts';
-import * as voiceConfigMod from '../src/lib/voice-config.ts';
-import * as voiceControllerMod from '../src/lib/voice-controller.ts';
-import * as listEditorsMod from '../src/lib/list-editors.ts';
-
-const nodeRequire = createRequire(import.meta.url);
-const svelteClient = nodeRequire('svelte/internal/client') as {
-	effect_root: (fn: () => void) => () => void;
-};
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-
-const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+import {
+	compileSvelteClientScript,
+	createPageModulePreset,
+	defaultMotionStub,
+	injectScriptHook,
+	loadSvelteClientComponent,
+	makeMemoryStorage,
+	readRepoFile,
+	svelteClient
+} from './helpers/svelte-vm-registry.ts';
 
 type ChatGPTAccountFixture = {
 	id: string;
@@ -148,12 +116,9 @@ type ConnectionHarnessApi = {
 	isAIReady: () => boolean;
 };
 
-function injectConnectionHook(svelteSource: string): string {
-	const instanceStart = svelteSource.indexOf('<script lang="ts">');
-	assert.notEqual(instanceStart, -1, 'expected instance <script lang="ts"> in +page.svelte');
-	const instanceEnd = svelteSource.indexOf('</script>', instanceStart);
-	assert.notEqual(instanceEnd, -1, 'expected closing </script> for instance script');
-	const hook = `
+const hookedPageSource = injectScriptHook(
+	readRepoFile('src/routes/+page.svelte'),
+	`
 	(globalThis as any).__onConnectionHarnessInit?.({
 		get kitchen() { return kitchen; },
 		set kitchen(value: AppState) { kitchen = value; },
@@ -209,47 +174,10 @@ function injectConnectionHook(svelteSource: string): string {
 		closeDialog,
 		isAIReady
 	});
-`;
-	return svelteSource.slice(0, instanceEnd) + hook + svelteSource.slice(instanceEnd);
-}
-
-const hookedPageSource = injectConnectionHook(rawPageSource);
-const scriptEnd =
-	hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
-	'</script>'.length;
-const clientScriptJs = ts.transpileModule(
-	compile(hookedPageSource.slice(0, scriptEnd), {
-		filename: 'src/routes/+page.svelte',
-		generate: 'client'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
-
-const noopComponent = () => {};
-const iconProxy = new Proxy({}, { get: () => noopComponent });
-
-function makeMemoryStorage() {
-	const store = new Map<string, string>();
-	return new Proxy(store, {
-		get(target, prop) {
-			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
-			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
-			if (prop === 'removeItem') return (key: string) => void target.delete(key);
-			if (prop === 'clear') return () => target.clear();
-			if (typeof prop === 'string') return target.get(prop);
-			return undefined;
-		},
-		ownKeys(target) {
-			return [...target.keys()];
-		},
-		getOwnPropertyDescriptor(target, prop) {
-			if (typeof prop === 'string' && target.has(prop)) {
-				return { enumerable: true, configurable: true, value: target.get(prop) };
-			}
-			return undefined;
-		}
-	});
-}
+`,
+	'src/routes/+page.svelte'
+);
+const clientScriptJs = compileSvelteClientScript(hookedPageSource, 'src/routes/+page.svelte');
 
 function createPollEnvironment(initialNow = 10_000) {
 	let currentNow = initialNow;
@@ -376,174 +304,112 @@ function createConnectionHarness(options?: {
 			return jsonResponse({ ok: true });
 		});
 
-	const modMap: Record<string, unknown> = {
-		svelte,
-		'svelte/animate': svelteAnimate,
-		'svelte/internal/client': svelteClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': {},
-		'svelte/internal/server': svelteServer,
-		'@lucide/svelte': iconProxy,
-		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/cover-upload.ts': coverUploadMod,
-		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': focusMod,
-		'#lib/aria-labels.ts': ariaLabelsMod,
-		'#lib/form-validation.ts': formValidationMod,
-		'#lib/components/FormField.svelte': { default: noopComponent },
-		'#lib/motion.ts': {
-			backdropMotion: () => ({}),
-			dialogMotion: () => ({}),
-			revealMotion: () => ({}),
-			fadeMotion: () => ({}),
-			motionDuration: () => 0,
-			prefersReducedMotion: () => true
-		},
-		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/planner.ts': plannerMod,
-		'#lib/data.ts': dataMod,
-		'#lib/domain.ts': domainMod,
-		'#lib/import-session.ts': importSessionMod,
-		'#lib/kitchen-workflows.ts': workflowsMod,
-		'#lib/list-editors.ts': listEditorsMod,
-		'#lib/discovery.ts': discoveryMod,
-		'#lib/recipe-collection.ts': recipeCollectionMod,
-		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/recipe-subflows.ts': recipeSubflowsMod,
-		'#lib/butler.ts': butlerMod,
-		'#lib/butler-actions.ts': butlerActionsMod,
-		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/status.ts': statusMod,
-		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
-		'#lib/voice-config.ts': voiceConfigMod,
-		'#lib/voice-controller.ts': voiceControllerMod,
-		'#lib/ai-connections.ts': {
-			...aiConnectionsMod,
-			startConnectionPoll: (pollOptions: ConnectionPollOptions) =>
-				aiConnectionsMod.startConnectionPoll({
-					document: pollEnv.document,
-					now: pollEnv.now,
-					setInterval: pollEnv.setInterval,
-					clearInterval: pollEnv.clearInterval,
-					...pollOptions
-				})
-		},
-		'#lib/client-workflows.ts': clientWorkflowsMod,
-		'#lib/guest-storage.ts': guestMod,
-		'#lib/kitchen-export.ts': kitchenExportMod,
-		'#lib/modal-preloader.ts': modalPreloaderMod,
-		'#lib/client-sync.ts': syncMod,
-		'#lib/recipe-scraper.ts': scraperMod,
-		'#lib/state-schema.ts': stateSchemaMod,
-		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
-		'#lib/components/ButlerChat.svelte': { default: noopComponent },
-		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
-		'#lib/components/SyncStatus.svelte': { default: noopComponent },
-		'#lib/components/AIConnection.svelte': { default: noopComponent },
-		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
-		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
-		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
-		'#lib/components/RecipeImport.svelte': {
-			default: noopComponent,
-			emptyImportSession: importSessionMod.emptyImportSession
-		}
-	};
-
-	const exports: { default?: any } = {};
 	let api!: ConnectionHarnessApi;
 	const storage = makeMemoryStorage();
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
+	const PageClient = loadSvelteClientComponent(clientScriptJs, {
+		allowlist: createPageModulePreset({
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'#lib/focus.ts': focusMod,
+			'#lib/motion.ts': {
+				...defaultMotionStub,
+				prefersReducedMotion: () => true
+			},
+			'#lib/ai-connections.ts': {
+				...aiConnectionsMod,
+				startConnectionPoll: (pollOptions: ConnectionPollOptions) =>
+					aiConnectionsMod.startConnectionPoll({
+						document: pollEnv.document,
+						now: pollEnv.now,
+						setInterval: pollEnv.setInterval,
+						clearInterval: pollEnv.clearInterval,
+						...pollOptions
+					})
 			}
-			throw new Error(`Unexpected +page.svelte dependency ${id}`);
-		},
-		Date: CustomDate,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		TypeError,
-		RangeError,
-		DOMException,
-		AbortController,
-		AbortSignal,
-		CSS: { escape: (value: string) => value },
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		console,
-		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
-		clearTimeout,
-		setInterval: pollEnv.setInterval,
-		clearInterval: pollEnv.clearInterval,
-		localStorage: storage,
-		navigator: {
-			onLine: true,
-			clipboard: {
-				writeText: async () => {}
-			}
-		},
-		document: pollEnv.document,
-		window: {
-			location: {
-				assign: (url: string) => assignedUrls.push(url),
-				reload: () => {
-					reloads++;
+		}),
+		globals: {
+			Date: CustomDate,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			TypeError,
+			RangeError,
+			DOMException,
+			AbortController,
+			AbortSignal,
+			CSS: { escape: (value: string) => value },
+			Promise,
+			URL,
+			Response,
+			Request,
+			crypto,
+			console,
+			setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
+			clearTimeout,
+			setInterval: pollEnv.setInterval,
+			clearInterval: pollEnv.clearInterval,
+			localStorage: storage,
+			navigator: {
+				onLine: true,
+				clipboard: {
+					writeText: async () => {}
 				}
 			},
-			scrollTo: () => {},
-			open: (url: string, name: string, features: string) => {
-				if (options?.blockPopups) return null;
-				const popup: MockPopup = {
-					url,
-					name,
-					features,
-					closed: false,
-					closeCalls: 0,
-					location: { href: url },
-					close() {
-						popup.closeCalls++;
-						popup.closed = true;
+			document: pollEnv.document,
+			window: {
+				location: {
+					assign: (url: string) => assignedUrls.push(url),
+					reload: () => {
+						reloads++;
 					}
-				};
-				popups.push(popup);
-				return popup;
+				},
+				scrollTo: () => {},
+				open: (url: string, name: string, features: string) => {
+					if (options?.blockPopups) return null;
+					const popup: MockPopup = {
+						url,
+						name,
+						features,
+						closed: false,
+						closeCalls: 0,
+						location: { href: url },
+						close() {
+							popup.closeCalls++;
+							popup.closed = true;
+						}
+					};
+					popups.push(popup);
+					return popup;
+				}
+			},
+			fetch: async (input: string | URL | Request, init?: RequestInit) => {
+				const url = String(input);
+				const method = init?.method ?? 'GET';
+				const body =
+					typeof init?.body === 'string'
+						? (JSON.parse(init.body) as Record<string, unknown>)
+						: undefined;
+				const recorded: RecordedRequest = { url, method, body };
+				requests.push(recorded);
+				return handler(recorded);
+			},
+			__onConnectionHarnessInit: (instance: ConnectionHarnessApi) => {
+				api = instance;
 			}
 		},
-		fetch: async (input: string | URL | Request, init?: RequestInit) => {
-			const url = String(input);
-			const method = init?.method ?? 'GET';
-			const body =
-				typeof init?.body === 'string'
-					? (JSON.parse(init.body) as Record<string, unknown>)
-					: undefined;
-			const recorded: RecordedRequest = { url, method, body };
-			requests.push(recorded);
-			return handler(recorded);
-		}
-	};
-	sandbox.globalThis = sandbox;
-	sandbox.__onConnectionHarnessInit = (instance: ConnectionHarnessApi) => {
-		api = instance;
-	};
-	runInNewContext(clientScriptJs, sandbox);
+		label: 'src/routes/+page.svelte'
+	});
 	const dispose = svelteClient.effect_root(() => {
-		exports.default(null, {
+		PageClient(null, {
 			data: {
 				authMode: options?.authMode ?? 'local',
 				loginUrl: null,
@@ -1237,7 +1103,7 @@ test('managed-auth session vs provider errors and blocked-popup OAuth preserve #
 		assert.equal(blockedHarness.api.connectionPoll?.active, false);
 	}
 
-	// 3. True 401 session_expired under managedAuth clears identity, stops poll, closes popup, and reloads once
+	// 3. True 401 session_expired under managedAuth retains the locked tab identity, stops poll, and closes popup.
 	const popupHarness = createConnectionHarness({
 		authMode: 'proxy',
 		fetch: async (req) => {
@@ -1263,8 +1129,8 @@ test('managed-auth session vs provider errors and blocked-popup OAuth preserve #
 	await popupHarness.api.connectChatGPT();
 	const sessionPopup = popupHarness.popups[0]!;
 	await popupHarness.pollEnv.tickAll();
-	assert.equal(popupHarness.api.user, null);
-	assert.equal(popupHarness.reloads, 1);
+	assert.equal(popupHarness.api.user?.id, TEST_USER.id);
+	assert.equal(popupHarness.reloads, 0);
 	assert.equal(sessionPopup.closeCalls, 1);
 	assert.equal(popupHarness.api.connectionPopup, null);
 	assert.equal(popupHarness.api.connectionPoll, undefined);

@@ -1,5 +1,6 @@
 services:
   flavorithm:
+    env_file: !reset []
     ports: !reset []
     volumes:
       - /home/skynet/opt/appdata/flavorithm:/app/data
@@ -60,13 +61,10 @@ services:
     init: true
     working_dir: /app
     command: ['/bin/sh', '/app/deploy/skynet/update.sh']
-    environment:
-      FLAVORITHM_UPDATE_INTERVAL_SECONDS: ${FLAVORITHM_UPDATE_INTERVAL_SECONDS:-900}
-      FLAVORITHM_UPDATE_COMMAND_TIMEOUT_SECONDS: ${FLAVORITHM_UPDATE_COMMAND_TIMEOUT_SECONDS:-1800}
-      FLAVORITHM_UPDATE_BRANCH: ${FLAVORITHM_UPDATE_BRANCH:-main}
-      FLAVORITHM_UPDATE_REPO_URL: ${FLAVORITHM_UPDATE_REPO_URL:-https://github.com/sgerner/flavorithm.git}
-      # Optional fine-grained token: read-only Actions permission (plus Contents for private HTTPS clones).
-      FLAVORITHM_GITHUB_TOKEN: ${FLAVORITHM_GITHUB_TOKEN:-}
+    # Optional mode-0600 file in repo root for FLAVORITHM_GITHUB_TOKEN (read-only Actions; plus Contents for private HTTPS clones) and FLAVORITHM_UPDATE_* overrides.
+    env_file:
+      - path: .env.updater
+        required: false
     volumes:
       - .:/app
       - /var/run/docker.sock:/var/run/docker.sock
