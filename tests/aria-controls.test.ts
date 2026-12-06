@@ -11,6 +11,7 @@ import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
+import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
@@ -611,6 +612,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/search-picker.ts': searchPickerMod,
 				'#lib/recipe-subflows.ts': recipeSubflowsMod,
 				'#lib/butler.ts': butlerMod,
+				'#lib/butler-actions.ts': butlerActionsMod,
 				'#lib/butler-chat.ts': butlerChatMod,
 				'#lib/status.ts': statusMod,
 				'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },

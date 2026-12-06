@@ -275,7 +275,13 @@
 	import RecipeDetail from '#lib/components/RecipeDetail.svelte';
 	import SearchPicker from '#lib/components/SearchPicker.svelte';
 	import ButlerChat from '#lib/components/ButlerChat.svelte';
-	import { applyButlerCommands } from '#lib/butler.ts';
+	import { applyButlerCommands, type ButlerCommand } from '#lib/butler.ts';
+	import {
+		buildButlerUndoState,
+		reconcileButlerUndoViews,
+		resolveButlerControlTarget,
+		type ButlerExportKind
+	} from '#lib/butler-actions.ts';
 	import {
 		BUTLER_HISTORY_LIMIT,
 		pairButlerHistory,
@@ -749,6 +755,8 @@
 		confirmJoin: 'Replace personal kitchen',
 		removeMember: 'Remove household member',
 		leave: 'Leave household',
+		signOut: 'Sign out',
+		export: 'Export data',
 		delete: 'Delete account',
 		recover: 'Recover your account',
 		reset: 'Reset password',
@@ -951,6 +959,7 @@
 		pendingSyncEchoJson = null;
 		unmodifiedSyncEchoJson = null;
 		pendingUnsyncedExit = null;
+		pendingExport = null;
 		joinDiscardConfirmed = false;
 	}
 	function reconcileRecipeSelection(recipes: Recipe[]) {
@@ -1399,6 +1408,7 @@
 	let editingShoppingDraft = $state<(ShoppingItemDraft & { id: string }) | null>(null);
 	let editingShoppingSnapshot = $state<ShoppingItemSnapshot | null>(null);
 	let deletePassword = $state('');
+	let pendingExport = $state<ButlerExportKind | null>(null);
 	let resetToken = $state('');
 	let cliRecoverCopied = $state(false);
 	let cliRecoverCopyTimer: ReturnType<typeof setTimeout> | undefined;
@@ -4521,7 +4531,24 @@
 		}
 		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
 		const result = applyButlerCommands(JSON.parse(JSON.stringify(kitchen)), commands);
+		if (pantryDraft) {
+			const prevItem = previousKitchen.pantry.find((item) => item.id === pantryDraft?.id);
+			const nextItem = result.state.pantry.find((item) => item.id === pantryDraft?.id);
+			if (!nextItem || JSON.stringify(prevItem) !== JSON.stringify(nextItem)) {
+				pantryDraft = null;
+			}
+		}
+		if (editingShoppingId) {
+			const prevItem = previousKitchen.shopping.find((entry) => entry.id === editingShoppingId);
+			const nextItem = result.state.shopping.find((entry) => entry.id === editingShoppingId);
+			if (!nextItem || JSON.stringify(prevItem) !== JSON.stringify(nextItem)) {
+				clearEditingShoppingState();
+			}
+		}
 		replaceKitchen(result.state);
+		const commandKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const commandSnapshot = JSON.stringify(commandKitchen);
+		let requiresConfirmation = false;
 		for (const effect of result.effects) {
 			if (effect.type === 'navigate') navigate(effect.page);
 			else if (effect.type === 'recipe.open') {
@@ -4574,19 +4601,93 @@
 			} else if (effect.type === 'ui') {
 				clearPinnedButlerRecipe();
 				void butlerChat?.close({ restoreRecipe: false });
-				openButlerControl(effect.action);
+				if (openButlerControl(effect.action)) requiresConfirmation = true;
 			}
 		}
-		const appliedSnapshot = JSON.stringify(kitchen);
-		notify('Basil’s changes applied.', () => {
-			if (JSON.stringify(kitchen) === appliedSnapshot) {
-				replaceKitchen(previousKitchen);
-			} else notify('Your kitchen changed again. Review the current values before editing.');
-		});
+		const postEffectKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const appliedSnapshot = JSON.stringify(postEffectKitchen);
+		if (commandSnapshot !== expectedSnapshot) {
+			const undoKitchen = buildButlerUndoState(previousKitchen, commandKitchen, postEffectKitchen);
+			notify('Basil’s changes applied.', () => {
+				if (JSON.stringify(kitchen) !== appliedSnapshot) {
+					notify('Your kitchen changed again. Review the current values before editing.');
+					return;
+				}
+				const cleanup = reconcileButlerUndoViews(
+					previousKitchen,
+					commandKitchen,
+					{
+						selectedId,
+						editingRecipeId: editingRecipe?.id,
+						editingRecipeMode,
+						recipeToDeleteId,
+						plannedRecipeId,
+						modal,
+						cookingMealId,
+						cookingRecipeId,
+						plannedCookMealId,
+						editingMealId,
+						editingPantryId: pantryDraft?.id,
+						editingShoppingId
+					},
+					result.effects
+				);
+				replaceKitchen(JSON.parse(JSON.stringify(undoKitchen)) as AppState);
+				if (cleanup.closeSelected) closeRecipeDetail();
+				if (cleanup.closeEditor) closeRecipeEditor();
+				if (cleanup.clearRecipeToDelete) recipeToDeleteId = null;
+				if (cleanup.clearPlannedRecipe) {
+					plannedRecipeId = null;
+					if (modal === 'plan') resetMealDialogState();
+				}
+				if (cleanup.clearCookingMeal || cleanup.clearCookingRecipe) {
+					cookingMealId = '';
+					cookingRecipeId = '';
+					plannedCookMealId = '';
+					plannedCookMealDate = '';
+					plannedCookMealSlot = '';
+					completeTodaysPlan = false;
+				}
+				if (cleanup.clearEditingMeal) editingMealId = '';
+				if (cleanup.clearEditingPantry) pantryDraft = null;
+				if (cleanup.clearEditingShopping) clearEditingShoppingState();
+				if (cleanup.closeModal) openModal('');
+				const sessionPrefix = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}:`;
+				for (const recipeId of cleanup.revertedRecipeIds) {
+					if (!previousKitchen.recipes.some((item) => item.id === recipeId))
+						delete cookingSteps[`${sessionPrefix}${recipeId}`];
+				}
+			});
+		} else {
+			notify(requiresConfirmation ? 'Confirm this action to continue.' : 'Opened in your kitchen.');
+		}
 		return appliedSnapshot;
 	}
-	function openButlerControl(target: string) {
-		switch (target) {
+	function openButlerControl(target: Extract<ButlerCommand, { type: 'ui' }>['action']): boolean {
+		const resolution = resolveButlerControlTarget(target);
+		if (resolution.kind === 'confirm-sign-out') {
+			pendingUnsyncedExit = null;
+			error = '';
+			openModal('signOut');
+			return true;
+		}
+		if (resolution.kind === 'confirm-export') {
+			pendingExport = resolution.exportKind;
+			error = '';
+			openModal('export');
+			return true;
+		}
+		if (resolution.kind === 'confirm-delete-account') {
+			error = '';
+			if (!managedAuth) openModal('delete');
+			else void openSettings();
+			return true;
+		}
+		if (resolution.kind === 'confirm-leave-household') {
+			void openLeaveHousehold();
+			return true;
+		}
+		switch (resolution.target) {
 			case 'settings':
 				if (isVoiceDialog(modal)) resumeDialog = modal;
 				void openSettings();
@@ -4615,27 +4716,8 @@
 			case 'join-household':
 				void household();
 				break;
-			case 'export-kitchen':
-				void exportKitchen();
-				break;
-			case 'export-shopping':
-				void exportList();
-				break;
-			case 'export-pending':
-				exportPendingChanges();
-				break;
 			case 'sign-in':
 				openAuthentication();
-				break;
-			case 'sign-out':
-				void logout();
-				break;
-			case 'delete-account':
-				if (!managedAuth) openModal('delete');
-				else void openSettings();
-				break;
-			case 'leave-household':
-				void openLeaveHousehold();
 				break;
 			case 'scan':
 				void openPantryPhotoScan();
@@ -4656,6 +4738,28 @@
 			case 'taste':
 				openModal('taste');
 				break;
+		}
+		return false;
+	}
+	function hasPendingExportData(): boolean {
+		return (
+			pendingSync ||
+			conflicts.length > 0 ||
+			Boolean(kitchenSync?.snapshot()) ||
+			Boolean(kitchenSync?.quarantined().length)
+		);
+	}
+	async function confirmPendingExport() {
+		const kind = pendingExport;
+		if (!kind) return;
+		pendingExport = null;
+		openModal('');
+		error = '';
+		if (kind === 'kitchen') await exportKitchen();
+		else if (kind === 'shopping') downloadShoppingList();
+		else if (kind === 'pending') {
+			if (hasPendingExportData()) await exportKitchen();
+			else notify('There are no pending changes to export.');
 		}
 	}
 
@@ -6740,6 +6844,7 @@
 		) {
 			resetMealDialogState();
 		}
+		if (closingModal === 'export') pendingExport = null;
 		if (closingModal === 'generate') resetGenerateDraft();
 		if (closingModal === 'household') clearActiveInvite();
 		if (closingModal === 'settings') {
@@ -7520,6 +7625,14 @@
 		}
 	}
 
+	function downloadShoppingList() {
+		commitInlineEdits();
+		if (!visibleShopping.length) {
+			notify('There are no shopping items to export.');
+			return;
+		}
+		download(formatShoppingExportText(visibleShopping), 'flavorithm-shopping.txt', 'text/plain');
+	}
 	async function exportList() {
 		commitInlineEdits();
 		if (!visibleShopping.length) return;
@@ -10230,6 +10343,74 @@
 					void exportKitchen();
 				}}
 			/>
+		{:else if modal === 'signOut'}
+			<h2>Sign out of your kitchen?</h2>
+			{#if user && (!managedAuth || providerLogoutUrl)}
+				<p class="muted">
+					Pending kitchen changes will sync before your session ends on this device.
+				</p>
+				{#if error}<p class="error" role="alert">{error}</p>{/if}
+				<div class="dialog-actions">
+					<button class="secondary" onclick={closeDialog} disabled={syncing}>Stay signed in</button
+					><button class="primary danger-action" onclick={logout} disabled={syncing}
+						><LogOut size={16} /> Sign out</button
+					>
+				</div>
+			{:else if user && managedAuth}
+				<p class="muted">Sign-out is managed by your organization's access proxy.</p>
+				<div class="dialog-actions">
+					<button class="secondary" onclick={closeDialog}>Close</button>
+				</div>
+			{:else}
+				<p class="muted">You are already signed out on this device.</p>
+				<div class="dialog-actions">
+					<button class="secondary" onclick={closeDialog}>Close</button>
+				</div>
+			{/if}
+		{:else if modal === 'export'}
+			{@const hasPendingChanges = hasPendingExportData()}
+			<h2>
+				{pendingExport === 'shopping'
+					? 'Export shopping list?'
+					: pendingExport === 'pending'
+						? 'Export pending changes?'
+						: 'Export kitchen data?'}
+			</h2>
+			<p class="muted">
+				{#if pendingExport === 'shopping'}
+					{#if visibleShopping.length}
+						Download your current shopping list ({visibleShopping.length} item{visibleShopping.length ===
+						1
+							? ''
+							: 's'}) as plain text (<code>flavorithm-shopping.txt</code>).
+					{:else}
+						There are no shopping items to export right now.
+					{/if}
+				{:else if pendingExport === 'pending'}
+					{hasPendingChanges
+						? 'Download a JSON backup including your unsynced local kitchen changes (flavorithm-kitchen.json).'
+						: 'There are no unsynced pending changes to export right now.'}
+				{:else}
+					Download a JSON backup of your account, recipes, pantry, meal plan, and shopping list (<code
+						>flavorithm-kitchen.json</code
+					>).
+				{/if}
+			</p>
+			<div class="dialog-actions">
+				<button class="secondary" onclick={closeDialog}>Cancel</button><button
+					class="primary"
+					disabled={exporting ||
+						(pendingExport === 'pending' && !hasPendingChanges) ||
+						(pendingExport === 'shopping' && !visibleShopping.length)}
+					onclick={confirmPendingExport}
+					><Download size={16} />
+					{pendingExport === 'shopping'
+						? 'Export shopping list'
+						: pendingExport === 'pending'
+							? 'Export pending changes'
+							: 'Export kitchen data'}</button
+				>
+			</div>
 		{:else if modal === 'deleteRecipe'}<span class="dialog-spark">✳</span>
 			<h2>Delete saved recipe?</h2>
 			<p class="muted">
