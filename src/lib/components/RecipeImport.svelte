@@ -726,44 +726,44 @@
 			return;
 		}
 		const dropped = parseDroppedUriList(event.dataTransfer?.getData('text/uri-list') ?? '');
-        if (dropped.url) {
-            stopVoice?.();
-            session.url = dropped.url;
-            dropUrlError = '';
-            error = '';
-            captureSubmitted = false;
-            return;
-        }
-        if (dropped.error) {
-            dropUrlError = dropped.error;
-            error = '';
-            void tick().then(() => {
-                if (alive) focusFirstInvalid(captureFormEl);
-            });
-            return;
-        }
-        const text = event.dataTransfer?.getData('text/plain') || '';
-        const trimmedText = text.trim();
-        if (trimmedText && STANDALONE_LINK_PATTERN.test(trimmedText)) {
-            const linkError = validateRecipeLink(trimmedText);
-            if (!linkError) {
-                stopVoice?.();
-                session.url = trimmedText;
-                dropUrlError = '';
-                error = '';
-                captureSubmitted = false;
-            } else {
-                dropUrlError = linkError;
-                error = '';
-                void tick().then(() => {
-                    if (alive) focusFirstInvalid(captureFormEl);
-                });
-            }
-            return;
-        }
-        if (text) {
-            stopVoice?.();
-            error = '';
+		if (dropped.url) {
+			stopVoice?.();
+			session.url = dropped.url;
+			dropUrlError = '';
+			error = '';
+			captureSubmitted = false;
+			return;
+		}
+		if (dropped.error) {
+			dropUrlError = dropped.error;
+			error = '';
+			void tick().then(() => {
+				if (alive) focusFirstInvalid(captureFormEl);
+			});
+			return;
+		}
+		const text = event.dataTransfer?.getData('text/plain') || '';
+		const trimmedText = text.trim();
+		if (trimmedText && STANDALONE_LINK_PATTERN.test(trimmedText)) {
+			const linkError = validateRecipeLink(trimmedText);
+			if (!linkError) {
+				stopVoice?.();
+				session.url = trimmedText;
+				dropUrlError = '';
+				error = '';
+				captureSubmitted = false;
+			} else {
+				dropUrlError = linkError;
+				error = '';
+				void tick().then(() => {
+					if (alive) focusFirstInvalid(captureFormEl);
+				});
+			}
+			return;
+		}
+		if (text) {
+			stopVoice?.();
+			error = '';
 			session.text = [session.text, text].filter(Boolean).join('\n').slice(0, 20_000);
 		}
 	}
@@ -1074,38 +1074,6 @@
 			error = (e as Error).message;
 		}
 	}
-	function clearSource() {
-		if (busy || reading || voiceBusy) return;
-		activeDraftUndo?.invalidate();
-		activeDraftUndo = null;
-		clearImportSourceInPlace(session);
-		clearVoice?.();
-		visionBlocked = false;
-		error = '';
-		needsAISettings = false;
-		captureSubmitted = false;
-		draftSubmitted = false;
-		moreDetailsOpen = false;
-		nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
-		retryAvailable = false;
-		if (photoInput) photoInput.value = '';
-	}
-	function discardDraft() {
-		activeDraftUndo?.invalidate();
-		activeDraftUndo = null;
-		clearVoice?.();
-		session = emptyImportSession();
-		visionBlocked = false;
-		error = '';
-		needsAISettings = false;
-		uploadingCover = false;
-		captureSubmitted = false;
-		draftSubmitted = false;
-		moreDetailsOpen = false;
-		syncDraftInputs(null);
-		nutritionOpen = false;
-		retryAvailable = false;
-	}
 </script>
 
 <div class:draft-heading={isReviewingImportDraft(session)}>
@@ -1157,10 +1125,10 @@
 						spellcheck="false"
 						bind:value={session.url}
 						oninput={() => {
-                            onedit?.();
-                            dropUrlError = '';
-                            if (error) error = '';
-                        }}
+							onedit?.();
+							dropUrlError = '';
+							if (error) error = '';
+						}}
 						maxlength="2048"
 						placeholder="https://example.com/recipe"
 						readonly={busy}
@@ -1181,9 +1149,9 @@
 					<textarea
 						bind:value={session.text}
 						oninput={() => {
-                            onedit?.();
-                            if (error) error = '';
-                        }}
+							onedit?.();
+							if (error) error = '';
+						}}
 						onpaste={paste}
 						maxlength="20000"
 						rows="6"

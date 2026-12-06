@@ -365,16 +365,17 @@
 		applyGeneratedBatchSave,
 		applyImportedRecipeSave,
 		canAppendImportTranscript,
-        emptyGeneratedBatch,
+		emptyGeneratedBatch,
+		emptyImportSession,
 		invalidateImportSessionUndo,
 		isReviewingGeneratedBatch,
 		isReviewingImportDraft,
 		registerImportSessionUndo,
 		replaceImportSessionWithUrl,
 		type ImportSession,
-        stageGeneratedRecipes,
-        toggleGeneratedCandidate,
-        type GeneratedRecipeBatch
+		stageGeneratedRecipes,
+		toggleGeneratedCandidate,
+		type GeneratedRecipeBatch
 	} from '#lib/import-session.ts';
 	import { createModalPreloader, scheduleIdleWarmup } from '#lib/modal-preloader.ts';
 	import {
@@ -2517,16 +2518,16 @@
 			if (lastPantryOwner !== 'guest:') {
 				if (scanBusy) cancelScan(true);
 				cancelGenerate(true);
-                cancelNutrition(true);
-                const preservingVoicePantry =
-                    !user &&
-                    !managedAuth &&
-                    !scanReviewOwner &&
-                    voiceController.hasRetainedSessionIdentity(lastPantryOwner);
-                if (!preservingVoicePantry) {
-                    pantryInput = '';
-                    if (modal === 'pantry') modal = '';
-                }
+				cancelNutrition(true);
+				const preservingVoicePantry =
+					!user &&
+					!managedAuth &&
+					!scanReviewOwner &&
+					voiceController.hasRetainedSessionIdentity(lastPantryOwner);
+				if (!preservingVoicePantry) {
+					pantryInput = '';
+					if (modal === 'pantry') modal = '';
+				}
 			}
 			scanReviewOwner = '';
 		}
@@ -7031,17 +7032,17 @@
 		if (closingModal === 'household') clearActiveInvite();
 		if (closingModal === 'settings') {
 			if (hostFallbackForcedPersonal && !hasPersonalAIReady()) {
-                kitchen.preferences.usePersonalAI = undefined;
-            }
-            hostFallbackForcedPersonal = false;
-            resetAccountForms(user);
-            settingsFocusTarget = false;
-            aiSettingsTouched = false;
-            voiceSettingsTouched = false;
-            lastSettingsModal = '';
-        }
-        if (isVoiceDialog(closingModal) && voice.target === closingModal) {
-            voiceController.clearSession(false);
+				kitchen.preferences.usePersonalAI = undefined;
+			}
+			hostFallbackForcedPersonal = false;
+			resetAccountForms(user);
+			settingsFocusTarget = false;
+			aiSettingsTouched = false;
+			voiceSettingsTouched = false;
+			lastSettingsModal = '';
+		}
+		if (isVoiceDialog(closingModal) && voice.target === closingModal) {
+			voiceController.clearSession(false);
 		}
 		plannedRecipeId = next.plannedRecipeId;
 		editingMealId = next.editingMealId;
@@ -8326,7 +8327,7 @@
 									type="button"
 									aria-label={scanIngredientsLabel(scanBusy)}
 									aria-busy={scanBusy}
-								use:busyAction={scanBusy || busy || voiceBlocking}
+									use:busyAction={scanBusy || busy || voiceBlocking}
 									onclick={openPantryPhotoScan}><Camera size={20} aria-hidden="true" /></button
 								><button
 									class="banner-icon"
@@ -9830,12 +9831,12 @@
 				duplicate={(servings) => openDuplicateRecipe(selected!, servings)}
 				onaskbasil={(servings) => askBasilFromRecipe(selected!, servings)}
 				nutrition={refreshNutrition}
-                cancelNutrition={() => cancelNutrition(false)}
-                pendingNutrition={pendingNutrition?.recipeId === selected.id
-                    ? pendingNutrition.nutrition
-                    : null}
-                applyNutrition={applyStagedNutrition}
-                discardNutrition={discardStagedNutrition}
+				cancelNutrition={() => cancelNutrition(false)}
+				pendingNutrition={pendingNutrition?.recipeId === selected.id
+					? pendingNutrition.nutrition
+					: null}
+				applyNutrition={applyStagedNutrition}
+				discardNutrition={discardStagedNutrition}
 				edit={() => openRecipeEditor(selected!)}
 				remove={() => askDeleteRecipe(selected!)}
 				toggleHidden={() => toggleRecipeHidden(selected!)}
@@ -9927,56 +9928,62 @@
 				/>{/if}
 		{/snippet}
 		{#if modal === 'import'}{#if RecipeImportComponent}<RecipeImportComponent
-                bind:this={recipeImport}
-                bind:session={importSession}
-                visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
-                owner={statusOwner}
-                capture={captureImport}
-                save={saveImportedRecipe}
-                dictate={dictateRecipe}
-                {voiceBusy}
-                voiceBlocking={voiceBlocking}
-                voiceRetained={voice.retained}
-                stopVoice={voiceController.stopForInteraction}
-                onedit={voiceController.stopFinalizingDictation}
-                clearVoice={() => voiceController.clearImportAudio(true)}
-                openSettings={openImportAISettings}
-                notify={(message, undo) => {
-                    const replacedSession = importSession;
-                    const replacedOwner = statusOwner;
-                    notify(
-                        message,
-                        undo
-                            ? () => {
-                                    if (
-                                        statusOwner !== replacedOwner ||
-                                        importSession !== replacedSession ||
-                                        recipeImport?.hasUnappliedInput?.() ||
-                                        undo() === false
-                                    ) {
-                                        notify('Your import changed again. Review the current input before continuing.');
-                                        return;
-                                    }
-                                    voiceController.clearImportAudio();
-                                    resumeDialog = '';
-                                    error = '';
-                                    modal = 'import';
-                                }
-                            : undefined
-                    );
-                }}
-                {scanBusy}
-                canUploadCover={Boolean(user) && online}
-                autoCapture={autoStartImport}
-                onconsumeautocapture={() => {
-                    autoStartImport = false;
-                }}
-                onbacktosearch={importFromSearch && searchResults.length > 0
-                    ? returnFromImportToSearch
-                    : undefined}
-            />{:else}<span class="dialog-spark">✳</span>
-                <h2 id="recipe-import-title">Import recipe</h2>
-                {@render lazyStatus('recipeImport', 'Opening recipe import…', closeDialog)}{/if}{:else if modal === 'onboarding'}
+					bind:this={recipeImport}
+					bind:session={importSession}
+					visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
+					owner={statusOwner}
+					capture={captureImport}
+					save={saveImportedRecipe}
+					dictate={dictateRecipe}
+					{voiceBusy}
+					{voiceBlocking}
+					voiceRetained={voice.retained}
+					stopVoice={voiceController.stopForInteraction}
+					onedit={voiceController.stopFinalizingDictation}
+					clearVoice={() => voiceController.clearImportAudio(true)}
+					openSettings={openImportAISettings}
+					notify={(message, undo) => {
+						const replacedSession = importSession;
+						const replacedOwner = statusOwner;
+						notify(
+							message,
+							undo
+								? () => {
+										if (
+											statusOwner !== replacedOwner ||
+											importSession !== replacedSession ||
+											recipeImport?.hasUnappliedInput?.() ||
+											undo() === false
+										) {
+											notify(
+												'Your import changed again. Review the current input before continuing.'
+											);
+											return;
+										}
+										voiceController.clearImportAudio();
+										resumeDialog = '';
+										error = '';
+										modal = 'import';
+									}
+								: undefined
+						);
+					}}
+					{scanBusy}
+					canUploadCover={Boolean(user) && online}
+					autoCapture={autoStartImport}
+					onconsumeautocapture={() => {
+						autoStartImport = false;
+					}}
+					onbacktosearch={importFromSearch && searchResults.length > 0
+						? returnFromImportToSearch
+						: undefined}
+				/>{:else}<span class="dialog-spark">✳</span>
+				<h2 id="recipe-import-title">Import recipe</h2>
+				{@render lazyStatus(
+					'recipeImport',
+					'Opening recipe import…',
+					closeDialog
+				)}{/if}{:else if modal === 'onboarding'}
 			<span class="dialog-spark">✷</span>
 			<h2>Recipe preferences</h2>
 			<p class="muted onboarding-intro">Optional. Change these preferences anytime in Settings.</p>
@@ -10103,7 +10110,7 @@
 								class="secondary"
 								type="button"
 								aria-busy={scanBusy}
-							use:busyAction={scanBusy || busy || voiceBlocking}
+								use:busyAction={scanBusy || busy || voiceBlocking}
 								use:focusHandoff={{
 									target: '#pantry-ingredients',
 									fallback: '.dialog-actions button'
@@ -10117,7 +10124,7 @@
 							><button
 								class="text-button"
 								type="button"
-							use:busyAction={scanBusy || busy || voiceBlocking}
+								use:busyAction={scanBusy || busy || voiceBlocking}
 								use:focusHandoff={{
 									target: '#pantry-ingredients',
 									fallback: '.dialog-actions button'
@@ -10169,6 +10176,7 @@
 				{authNameError}
 				{authEmailError}
 				{authPasswordError}
+				{authServerTargets}
 				{authValidationSummary}
 				{deletePasswordError}
 				{resetPasswordError}
@@ -10221,7 +10229,13 @@
 				<p class="muted">
 					Uses your pantry and preferences. Recipes may include additional ingredients.
 				</p>
-				<form novalidate bind:this={dialogFormEl} onsubmit={generate} oninput={clearDialogError} onchange={clearDialogError}>
+				<form
+					novalidate
+					bind:this={dialogFormEl}
+					onsubmit={generate}
+					oninput={clearDialogError}
+					onchange={clearDialogError}
+				>
 					<FormField
 						id="generate-prompt"
 						label="What are you in the mood for?"
@@ -10658,65 +10672,65 @@
 					</div>{/if}{/if}
 			<div class="settings-section">
 				{#if VoiceSettingsComponent}
-                    <VoiceSettingsComponent
-                        bind:provider={() => voice.provider, (value) => voiceController.setProvider(value)}
-                        bind:model={() => voice.model, (value) => voiceController.setModel(value)}
-                        bind:apiKey={() => voice.apiKey, (value) => voiceController.setApiKey(value)}
-                        localAvailable={voice.localAvailable}
-                        checking={voice.localChecking}
-                        userId={user?.id}
-                        {managedAuth}
-                        submitted={settingsSubmitted}
-                        requireComplete={voiceSetupRequired}
-                        onsignin={openVoiceSignIn}
-                        onedit={() => {
-                            voiceSettingsTouched = true;
-                        }}
-                    />
-                {:else}
-                    <h3 id="voice-settings-heading" tabindex="-1">Voice input</h3>
-                    {@render lazyStatus('voiceSettings', 'Loading voice settings…')}
-                {/if}
-            </div>
-            <div class="settings-section intelligence-settings">
-                {#if AIConnectionComponent}
-                    <AIConnectionComponent
-                        bind:preferences={kitchen.preferences}
-                        bind:apiKey
-                        bind:budgetInvalid={aiBudgetInvalid}
-                        {providers}
-                        {accountModels}
-                        {chatGPT}
-                        activeAccount={activeChatGPTAccount}
-                        signedIn={Boolean(user)}
-                        {managedAuth}
-                        busy={connectionBusy}
-                        loading={catalogLoading}
-                        {catalogError}
-                        authorizationUrl={chatGPTAuthorizationUrl}
-                        device={chatGPTDevice}
-                        submitted={settingsSubmitted}
-                        requireComplete={aiSetupRequired}
-                        pendingContinuation={Boolean(pendingAIContinuation)}
-                        oncancel={cancelChatGPTDevice}
-                        oncopycode={copyChatGPTDeviceCode}
-                        onselect={(id) => changeConnection(id)}
-                        onaccount={() => changeConnection()}
-                        onconnect={connectChatGPT}
-                        ondisconnect={disconnectChatGPT}
-                        onrefresh={refreshAISettings}
-                        onsignin={openAuthentication}
-                        onedit={() => {
-                            aiSettingsTouched = true;
-                        }}
-                        onoverride={(enabled) => {
-                            if (enabled) void loadModelCatalog();
-                        }}
-                    />
-                {:else}
-                    <h3 id="ai-connection-heading" tabindex="-1">AI connection</h3>
-                    {@render lazyStatus('aiConnection', 'Loading AI connection…')}
-                {/if}
+					<VoiceSettingsComponent
+						bind:provider={() => voice.provider, (value) => voiceController.setProvider(value)}
+						bind:model={() => voice.model, (value) => voiceController.setModel(value)}
+						bind:apiKey={() => voice.apiKey, (value) => voiceController.setApiKey(value)}
+						localAvailable={voice.localAvailable}
+						checking={voice.localChecking}
+						userId={user?.id}
+						{managedAuth}
+						submitted={settingsSubmitted}
+						requireComplete={voiceSetupRequired}
+						onsignin={openVoiceSignIn}
+						onedit={() => {
+							voiceSettingsTouched = true;
+						}}
+					/>
+				{:else}
+					<h3 id="voice-settings-heading" tabindex="-1">Voice input</h3>
+					{@render lazyStatus('voiceSettings', 'Loading voice settings…')}
+				{/if}
+			</div>
+			<div class="settings-section intelligence-settings">
+				{#if AIConnectionComponent}
+					<AIConnectionComponent
+						bind:preferences={kitchen.preferences}
+						bind:apiKey
+						bind:budgetInvalid={aiBudgetInvalid}
+						{providers}
+						{accountModels}
+						{chatGPT}
+						activeAccount={activeChatGPTAccount}
+						signedIn={Boolean(user)}
+						{managedAuth}
+						busy={connectionBusy}
+						loading={catalogLoading}
+						{catalogError}
+						authorizationUrl={chatGPTAuthorizationUrl}
+						device={chatGPTDevice}
+						submitted={settingsSubmitted}
+						requireComplete={aiSetupRequired}
+						pendingContinuation={Boolean(pendingAIContinuation)}
+						oncancel={cancelChatGPTDevice}
+						oncopycode={copyChatGPTDeviceCode}
+						onselect={(id) => changeConnection(id)}
+						onaccount={() => changeConnection()}
+						onconnect={connectChatGPT}
+						ondisconnect={disconnectChatGPT}
+						onrefresh={refreshAISettings}
+						onsignin={openAuthentication}
+						onedit={() => {
+							aiSettingsTouched = true;
+						}}
+						onoverride={(enabled) => {
+							if (enabled) void loadModelCatalog();
+						}}
+					/>
+				{:else}
+					<h3 id="ai-connection-heading" tabindex="-1">AI connection</h3>
+					{@render lazyStatus('aiConnection', 'Loading AI connection…')}
+				{/if}
 			</div>
 
 			{#if hasSampleRecords}<div class="settings-section">
@@ -11978,57 +11992,6 @@
 			height: 44px;
 			min-height: 44px;
 		}
-	}
-	.household-members {
-		margin-top: 10px;
-	}
-	.household-members .member-row {
-		gap: 9px;
-		flex-wrap: wrap;
-		padding: 12px 0;
-	}
-	.member-copy {
-		min-width: 0;
-		flex: 1 1 125px;
-		display: flex;
-		flex-direction: column;
-		gap: 3px;
-	}
-	.member-copy span {
-		font-size: 13px;
-		color: var(--muted);
-		overflow-wrap: anywhere;
-	}
-	.member-remove {
-		min-width: 44px;
-		min-height: 44px;
-		padding-inline: 6px;
-		font-size: 13px;
-	}
-	.household-invites {
-		margin-top: 22px;
-		padding: 18px 0 4px;
-		border-top: 1px solid var(--line);
-	}
-	.household-invites h3 {
-		margin-bottom: 6px;
-	}
-	.invite-list {
-		margin: 8px 0 14px;
-	}
-	.invite-row {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
-		min-height: 44px;
-		border-bottom: 1px solid var(--line);
-		font-size: 14px;
-	}
-	.invite-row button {
-		min-width: 44px;
-		min-height: 44px;
-		padding-inline: 6px;
 	}
 	.butler-launcher {
 		position: fixed;

@@ -2591,7 +2591,7 @@ type VoicePageApi = {
 	addShoppingQuickItem: () => void;
 	movePurchasedToPantry: () => void;
 	saveImportedRecipe: (recipe: Recipe) => void;
-	applyButler: (commands: unknown[], expectedSnapshot: string) => string;
+	applyButler: (commands: unknown[], expectedSnapshot: string) => Promise<string>;
 };
 
 function makeMemoryStorage() {
@@ -3559,6 +3559,10 @@ test('preserves #72 retry/discard recovery and #117 Basil VoiceTarget handoff, o
 	});
 	try {
 		const { api, captures } = harness;
+		const flushMicrotasks = async () => {
+			await new Promise((resolve) => setImmediate(resolve));
+			svelteClient.flush();
+		};
 		api.user = { ...basilUser };
 		api.kitchen = dataMod.createNewUserState();
 		await Promise.resolve();
@@ -3585,8 +3589,7 @@ test('preserves #72 retry/discard recovery and #117 Basil VoiceTarget handoff, o
 		api.voiceApiKey = '';
 
 		// 1. #117 Basil Open Dictate without cloud key redirects to Settings WITHOUT dropping draft or mutating reviewingDraft
-		api.applyButler([{ type: 'ui', action: 'dictate' }], JSON.stringify(api.kitchen));
-		await Promise.resolve();
+		await api.applyButler([{ type: 'ui', action: 'dictate' }], JSON.stringify(api.kitchen));
 		assert.equal(api.butlerOpen, false);
 		assert.equal(api.modal, 'settings');
 		assert.equal(api.resumeDialog, 'import');
@@ -3597,8 +3600,7 @@ test('preserves #72 retry/discard recovery and #117 Basil VoiceTarget handoff, o
 		api.modal = '';
 		api.butlerOpen = true;
 		api.voiceApiKey = 'gsk_basil_117';
-		api.applyButler([{ type: 'ui', action: 'dictate' }], JSON.stringify(api.kitchen));
-		await Promise.resolve();
+		await api.applyButler([{ type: 'ui', action: 'dictate' }], JSON.stringify(api.kitchen));
 		svelteClient.flush();
 		const basilCap = captures.at(-1)!;
 		assert.equal(api.butlerOpen, false);
@@ -3649,7 +3651,7 @@ test('preserves #72 retry/discard recovery and #117 Basil VoiceTarget handoff, o
 		assert.equal(fakeDoc.activeElement, stopBtn);
 
 		api.voiceController.stop();
-		await Promise.resolve();
+		await flushMicrotasks();
 		assert.equal(fakeDoc.activeElement, cancelBtn);
 
 		// Upload fails -> WAV retained and focus moves to Retry transcription
@@ -3672,7 +3674,7 @@ test('preserves #72 retry/discard recovery and #117 Basil VoiceTarget handoff, o
 
 		// Explicit Discard recording frees retained WAV, clears recovery state, and restores focus to Mic button
 		api.voiceController.discardRecording();
-		await Promise.resolve();
+		await flushMicrotasks();
 		assert.equal(shopCap.discarded, true);
 		assert.equal(api.voice.retained, false);
 		assert.equal(api.voice.target, '');

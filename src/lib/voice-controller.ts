@@ -591,14 +591,11 @@ export function createVoiceController(host: VoiceControllerHost) {
 		host.clearPendingAIContinuation();
 		host.setResumeDialog(plan.resumeDialog);
 		const needsSettings =
-			plan.action === 'auth' &&
-			(provider === 'groq' || provider === 'deepgram') &&
-			!apiKey.trim();
+			plan.action === 'auth' && (provider === 'groq' || provider === 'deepgram') && !apiKey.trim();
 		host.recordVoiceContinuation?.(needsSettings, target || plan.resumeDialog);
 		if (plan.action === 'auth') {
 			host.openAuthentication();
-		}
-		else void host.openVoiceSettingsModal();
+		} else void host.openVoiceSettingsModal();
 		host.notify(plan.message);
 		return true;
 	}
@@ -610,8 +607,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 
 	async function retry() {
 		const target = getTarget();
-		if (getBusy() || host.isBlocked?.() || !target || !binding)
-			return;
+		if (getBusy() || host.isBlocked?.() || !target || !binding) return;
 		if (!capture?.hasRetainedAudio) {
 			if (error) await start(target);
 			return;
@@ -671,6 +667,10 @@ export function createVoiceController(host: VoiceControllerHost) {
 		host.setShoppingText(next);
 	}
 
+	function stopFinalizingDictation() {
+		if (capture?.isStopping) capture.abortUpload?.();
+	}
+
 	function onShoppingInput(nextValue: string) {
 		stopFinalizingDictation();
 		const trimmed = nextValue.trim();
@@ -711,9 +711,13 @@ export function createVoiceController(host: VoiceControllerHost) {
 			target
 		});
 		if (
-			redirectVoicePlan(plan, {
-				exitCurrentImportReview: target === 'import' && currentModal === 'import'
-			}, target)
+			redirectVoicePlan(
+				plan,
+				{
+					exitCurrentImportReview: target === 'import' && currentModal === 'import'
+				},
+				target
+			)
 		) {
 			return;
 		}

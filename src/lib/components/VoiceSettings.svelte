@@ -10,10 +10,10 @@
 		checking = false,
 		userId,
 		managedAuth = false,
-        submitted = false,
-        requireComplete = true,
-        onsignin,
-        onedit
+		submitted = false,
+		requireComplete = true,
+		onsignin,
+		onedit
 	}: {
 		provider: VoiceProvider;
 		model: string;
@@ -22,10 +22,10 @@
 		checking?: boolean;
 		userId?: string;
 		managedAuth?: boolean;
-        submitted?: boolean;
-        requireComplete?: boolean;
-        onsignin?: () => void;
-        onedit?: () => void;
+		submitted?: boolean;
+		requireComplete?: boolean;
+		onsignin?: () => void;
+		onedit?: () => void;
 	} = $props();
 	let selected = $derived(voiceProviders.find((item) => item.id === provider)!);
 	let showLocalMissing = $derived(provider === 'local' && !localAvailable);

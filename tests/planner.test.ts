@@ -25,6 +25,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import {
 	calendarDayScrollLeft,
@@ -819,6 +820,7 @@ function createModuleMap() {
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
@@ -3532,7 +3534,6 @@ test('+page.svelte warmModal, warmSettings, offline idle reschedule, and applyBu
 	}
 });
 
-
 test('page notify scopes undo toasts to userId:householdId and suppresses undo across account, household, logout, and deleteAccount changes', async () => {
 	statusMod.resetStatus();
 	const currentToast = () => statusMod.statusStore.state.toast;
@@ -4597,7 +4598,7 @@ test('+page.svelte duplicates saved and unsaved recipes non-destructively, enfor
 
 		// 5. Basil applyButler executes recipe.duplicate and recipe.share effects after confirmation
 		const snapshotBeforeButler = JSON.stringify(api.kitchen);
-		api.applyButler(
+		await api.applyButler(
 			[{ type: 'recipe.duplicate', id: unsavedDiscovery.id, servings: 6 }],
 			snapshotBeforeButler
 		);
@@ -4609,7 +4610,7 @@ test('+page.svelte duplicates saved and unsaved recipes non-destructively, enfor
 		api.editingRecipe = null;
 
 		const snapshotBeforeButlerShare = JSON.stringify(api.kitchen);
-		api.applyButler(
+		await api.applyButler(
 			[{ type: 'recipe.share', id: unsavedDiscovery.id, servings: 4 }],
 			snapshotBeforeButlerShare
 		);

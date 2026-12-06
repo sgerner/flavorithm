@@ -14,6 +14,7 @@
 		authNameError = '',
 		authEmailError = '',
 		authPasswordError = '',
+		authServerTargets = { name: false, email: false, password: false },
 		authValidationSummary = '',
 		deletePasswordError = '',
 		resetPasswordError = '',
@@ -49,6 +50,7 @@
 		authNameError?: string;
 		authEmailError?: string;
 		authPasswordError?: string;
+		authServerTargets?: { name: boolean; email: boolean; password: boolean };
 		authValidationSummary?: string;
 		deletePasswordError?: string;
 		resetPasswordError?: string;
@@ -116,6 +118,8 @@
 				label="Your name"
 				help="Use 2 to 80 characters."
 				error={authNameError}
+				errorId={authServerTargets.name ? 'auth-form-error' : undefined}
+				invalid={authServerTargets.name}
 			>
 				{#snippet children(field)}
 					<input
@@ -132,8 +136,8 @@
 			id="auth-email"
 			label="Email address"
 			error={authEmailError}
-			errorId={error ? 'auth-form-error' : undefined}
-			invalid={Boolean(authEmailError || error)}
+			errorId={authServerTargets.email ? 'auth-form-error' : undefined}
+			invalid={Boolean(authEmailError || authServerTargets.email)}
 		>
 			{#snippet children(field)}
 				<input
@@ -150,8 +154,8 @@
 			label="Password"
 			help={authMode === 'register' ? 'Use 10 to 128 characters.' : 'Enter your account password.'}
 			error={authPasswordError}
-			errorId={error && authMode === 'login' ? 'auth-form-error' : undefined}
-			invalid={Boolean(authPasswordError || (error && authMode === 'login'))}
+			errorId={authServerTargets.password ? 'auth-form-error' : undefined}
+			invalid={Boolean(authPasswordError || authServerTargets.password)}
 		>
 			{#snippet children(field)}
 				<input
@@ -176,7 +180,7 @@
 			>
 		{/if}
 		{#if error || authValidationSummary}
-			<p class="error" id="auth-form-error" role="alert">
+			<p class="error" id="auth-form-error" role="alert" tabindex="-1">
 				{error || authValidationSummary}
 			</p>
 		{/if}

@@ -95,14 +95,16 @@
 {:else if retained || error}
 	<div class="voice-session voice-recovery" bind:this={sessionEl} in:revealMotion>
 		{#if error}<p class="voice-error-copy" role="alert">{error}</p>{:else}<p
-			class="voice-error-copy"
-			role="alert">Voice transcription failed. Your recording is ready to retry.</p
-		>{/if}
+				class="voice-error-copy"
+				role="alert"
+			>
+				Voice transcription failed. Your recording is ready to retry.
+			</p>{/if}
 		{#if retained}<p class="voice-recovery-note">
-			Your recording is kept in this tab so you can retry without speaking again.
-		</p>{:else}<p class="voice-recovery-note">
-			Try recording again or check Voice input in Settings.
-		</p>{/if}
+				Your recording is kept in this tab so you can retry without speaking again.
+			</p>{:else}<p class="voice-recovery-note">
+				Try recording again or check Voice input in Settings.
+			</p>{/if}
 		<div class="dialog-actions voice-recovery-actions">
 			<button
 				bind:this={retryButton}
