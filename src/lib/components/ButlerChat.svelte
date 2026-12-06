@@ -38,8 +38,11 @@
 		request,
 		apply,
 		activeRecipe = null,
+		activeRecipeServings,
+		activeRecipeCompletedSteps = [],
 		onreturn,
 		onclearcontext,
+		onopenrecipe,
 		onclose,
 		userName = '',
 		syncing = false,
@@ -53,8 +56,11 @@
 		pendingSync?: boolean;
 		open?: boolean;
 		activeRecipe?: Recipe | null;
+		activeRecipeServings?: number;
+		activeRecipeCompletedSteps?: number[];
 		onreturn?: () => void;
 		onclearcontext?: () => void;
+		onopenrecipe?: (recipeId: string) => void;
 		onclose?: () => void;
 		request: (
 			prompt: string,
@@ -114,20 +120,48 @@
 	const mood = $derived(working ? 'thinking' : error ? 'concerned' : reaction);
 	const actionLabels = $derived.by(() => {
 		const counts = new Map<string, number>();
-		const labels = new Map<string, { card: string; details: string }>();
+		const labels = new Map<string, { card: string; details: string; openRecipe: string }>();
 		for (const message of messages) {
 			for (const action of message.actions ?? []) {
 				const base = action.title || 'Proposed action';
 				const next = (counts.get(base) ?? 0) + 1;
 				counts.set(base, next);
+				const card = next === 1 ? base : `${base} (${next})`;
 				labels.set(`${message.id}:${action.id}`, {
-					card: next === 1 ? base : `${base} (${next})`,
-					details: next === 1 ? `${base} details` : `${base} details (${next})`
+					card,
+					details: next === 1 ? `${base} details` : `${base} details (${next})`,
+					openRecipe: `Open recipe: ${card}`
 				});
 			}
 		}
 		return labels;
 	});
+	const activeContextSummary = $derived.by(() => {
+		if (!activeRecipe) return '';
+		const rawServings = activeRecipeServings ?? activeRecipe.servings;
+		const servings = Number.isFinite(rawServings) && rawServings >= 1 ? Math.round(rawServings) : 1;
+		const servingsText = `${servings} ${servings === 1 ? 'serving' : 'servings'}`;
+		const totalSteps = activeRecipe.steps.length;
+		if (totalSteps === 0) return servingsText;
+		const completedCount = new Set(
+			activeRecipeCompletedSteps.filter(
+				(step) => Number.isInteger(step) && step >= 0 && step < totalSteps
+			)
+		).size;
+		return `${servingsText} · ${completedCount} of ${totalSteps} ${totalSteps === 1 ? 'step' : 'steps'} done`;
+	});
+	function appliedUpsertRecipeId(action: Action): string | undefined {
+		const deletedIds = new Set<string>();
+		for (let i = action.commands.length - 1; i >= 0; i -= 1) {
+			const command = action.commands[i];
+			if (command.type === 'recipe.delete') {
+				deletedIds.add(command.id);
+			} else if (command.type === 'recipe.upsert' && !deletedIds.has(command.recipe.id)) {
+				return command.recipe.id;
+			}
+		}
+		return undefined;
+	}
 	const address = $derived(
 		userName.trim() ? `Master ${userName.trim().slice(0, 80)}` : 'master of the house'
 	);
@@ -360,6 +394,8 @@
 				<div class="butler-context-copy">
 					<span class="butler-context-label">Recipe:</span>
 					<strong>{activeRecipe.title}</strong>
+					{#if activeContextSummary}<span class="butler-context-meta">{activeContextSummary}</span
+						>{/if}
 				</div>
 				<div class="butler-context-actions">
 					<button
@@ -479,11 +515,24 @@
 												aria-label={`Dismiss ${action.title}`}>Dismiss</button
 											>
 										</div>
-									{:else}<span class="action-result"
-											>{#if action.status === 'applied'}<Check
-													size={13}
-												/>Applied{:else}Dismissed{/if}</span
-										>{/if}
+									{:else}{@const upsertedRecipeId =
+											action.status === 'applied' ? appliedUpsertRecipeId(action) : undefined}
+										<div class="action-applied-footer">
+											<span class="action-result"
+												>{#if action.status === 'applied'}<Check
+														size={13}
+													/>Applied{:else}Dismissed{/if}</span
+											>{#if upsertedRecipeId}<button
+													type="button"
+													class="open-applied-recipe"
+													aria-label={labels?.openRecipe ?? 'Open recipe'}
+													onclick={() => {
+														onclearcontext?.();
+														void close({ restoreRecipe: false });
+														onopenrecipe?.(upsertedRecipeId);
+													}}>Open recipe</button
+												>{/if}
+										</div>{/if}
 								</section>
 							{/each}
 							{#if message.actions.some((action) => action.status === 'pending') && !matchesButlerSnapshot(message.snapshot, kitchen)}<p
@@ -559,13 +608,16 @@
 <style>
 	.butler-launcher {
 		position: fixed;
-		right: 16px;
-		bottom: max(10px, env(safe-area-inset-bottom));
-		z-index: 45;
+		top: 17px;
+		right: 43px;
+		bottom: auto;
+		z-index: 35;
+		min-width: 44px;
+		min-height: 44px;
 		display: flex;
 		align-items: center;
 		gap: 5px;
-		padding: 4px 10px 4px 4px;
+		padding: 5px 11px 5px 5px;
 		border: 1px solid var(--control-border);
 		border-radius: 40px;
 		color: var(--surface);
@@ -584,13 +636,14 @@
 	.butler-panel {
 		animation: butler-arrival 180ms ease-out;
 		position: fixed;
-		right: 16px;
-		bottom: calc(var(--chat-viewport-bottom, 0px) + 60px + env(safe-area-inset-bottom));
+		top: 86px;
+		right: 43px;
+		bottom: auto;
 		z-index: 46;
-		width: min(440px, calc(100vw - 24px));
+		width: min(440px, calc(100vw - 86px));
 		height: min(
-			740px,
-			calc(var(--chat-viewport-height, 100dvh) - 80px - env(safe-area-inset-bottom))
+			690px,
+			calc(var(--chat-viewport-height, 100dvh) - 98px - env(safe-area-inset-bottom))
 		);
 		display: flex;
 		flex-direction: column;
@@ -684,6 +737,10 @@
 		border-radius: 8px;
 		font-size: 12px;
 		white-space: nowrap;
+	}
+	.butler-context-meta {
+		font-size: 11px;
+		color: var(--muted);
 	}
 	.butler-context-return {
 		border: 1px solid var(--control-border);
@@ -848,13 +905,33 @@
 		background: var(--danger-fill);
 		color: var(--on-danger-fill);
 	}
+	.action-applied-footer {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px 10px;
+		margin-top: 10px;
+	}
 	.action-result {
 		display: inline-flex;
 		gap: 5px;
 		align-items: center;
-		margin-top: 10px;
 		font-size: 11px;
 		color: var(--muted);
+	}
+	.open-applied-recipe {
+		min-height: 36px;
+		padding: 6px 10px;
+		border: 1px solid var(--control-border);
+		border-radius: 8px;
+		background: var(--surface);
+		color: var(--ink);
+		font-size: 11px;
+		font-weight: 600;
+		white-space: nowrap;
+	}
+	.open-applied-recipe:hover {
+		background: var(--paper);
 	}
 	.action-dismissed {
 		background: transparent;
@@ -1036,24 +1113,64 @@
 			background-position: 200% 0;
 		}
 	}
-	@media (max-width: 640px) {
+	@media (max-width: 1200px) {
 		.butler-launcher {
-			right: 10px;
-			bottom: max(8px, env(safe-area-inset-bottom));
+			right: 28px;
 		}
 		.butler-panel {
-			right: 8px;
-			bottom: calc(var(--chat-viewport-bottom, 0px) + 8px + env(safe-area-inset-bottom));
-			width: calc(100vw - 16px);
-			height: calc(var(--chat-viewport-height, 100dvh) - 20px - env(safe-area-inset-bottom));
-			border-radius: 14px;
+			right: 28px;
+			width: min(440px, calc(100vw - 56px));
+		}
+	}
+	@media (max-width: 900px) {
+		.butler-launcher {
+			top: 10px;
+			right: 28px;
+		}
+		.butler-panel {
+			top: 73px;
+			height: min(
+				690px,
+				calc(var(--chat-viewport-height, 100dvh) - 85px - env(safe-area-inset-bottom))
+			);
+		}
+	}
+	@media (max-width: 650px) {
+		.butler-launcher {
+			top: 9px;
+			right: max(8px, env(safe-area-inset-right));
+			gap: 4px;
+			padding: 5px 8px 5px 5px;
+		}
+		.butler-launcher :global(.basil-avatar) {
+			max-width: 28px;
+			max-height: 28px;
+		}
+		.butler-panel {
+			top: auto;
+			left: 0;
+			right: 0;
+			bottom: calc(var(--chat-viewport-bottom, 0px) + env(safe-area-inset-bottom));
+			width: 100%;
+			max-width: 100%;
+			height: calc(
+				var(--chat-viewport-height, 100dvh) - max(8px, env(safe-area-inset-top)) -
+					env(safe-area-inset-bottom)
+			);
+			border-radius: 16px 16px 0 0;
 			overflow-y: auto;
 		}
+	}
+	@media (max-width: 640px) {
 		.butler-transcript {
 			padding: 12px;
 		}
 		.butler-context-return,
 		.butler-context-clear {
+			min-width: 44px;
+			min-height: 44px;
+		}
+		.open-applied-recipe {
 			min-width: 44px;
 			min-height: 44px;
 		}
@@ -1080,11 +1197,27 @@
 			min-width: 44px;
 			min-height: 44px;
 		}
+		.open-applied-recipe {
+			min-width: 44px;
+			min-height: 44px;
+		}
+	}
+	@media (max-height: 500px) and (orientation: landscape) {
+		.butler-launcher {
+			top: 5px;
+			right: max(16px, env(safe-area-inset-right));
+		}
+		.butler-panel {
+			top: 60px;
+			right: max(16px, env(safe-area-inset-right));
+			height: calc(var(--chat-viewport-height, 100dvh) - 68px - env(safe-area-inset-bottom));
+		}
 	}
 	@media (max-height: 420px) {
 		.butler-panel {
+			top: 8px;
 			bottom: calc(var(--chat-viewport-bottom, 0px) + 8px + env(safe-area-inset-bottom));
-			height: calc(var(--chat-viewport-height, 100dvh) - 20px - env(safe-area-inset-bottom));
+			height: calc(var(--chat-viewport-height, 100dvh) - 16px - env(safe-area-inset-bottom));
 			overflow-y: auto;
 		}
 		header {
@@ -1115,6 +1248,10 @@
 		}
 		.butler-context-return,
 		.butler-context-clear {
+			min-height: 32px;
+			padding: 4px 8px;
+		}
+		.open-applied-recipe {
 			min-height: 32px;
 			padding: 4px 8px;
 		}
