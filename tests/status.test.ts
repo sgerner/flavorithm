@@ -1109,13 +1109,6 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		requestAnimationFrame: win.requestAnimationFrame,
 		cancelAnimationFrame: win.cancelAnimationFrame
 	});
-	try {
-		nodeRequire('svelte/internal/init-operations');
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException)?.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
-			throw error;
-		}
-	}
 	statusMod.resetStatus();
 	statusMod.setStatusDomEnv({
 		document: doc as unknown as Document,
@@ -1137,7 +1130,6 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		const modMap: Record<string, unknown> = {
 			svelte: svelteClientIndex,
 			'svelte/internal/disclose-version': {},
-			'svelte/internal/init-operations': {},
 			'svelte/internal/client': svelteInternalClient,
 			'@lucide/svelte': iconProxy,
 			'#lib/action-labels.ts': actionLabelsMod,
@@ -1151,6 +1143,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 			exports,
 			module: { exports },
 			require: (id: string) => {
+				if (id === 'svelte/internal/init-operations') return nodeRequire(id);
 				if (id in modMap) return modMap[id];
 				throw new Error(`Unexpected dependency ${id} in ${filename}`);
 			},
