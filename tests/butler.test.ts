@@ -4782,3 +4782,632 @@ test('meal.reopen returns completed scheduled meals to the meal plan without cha
 		/no longer exists/i
 	);
 });
+
+test('butler pantry mutations and cross-week meal moves refresh active and target weekly lists', () => {
+	const current = createInitialState();
+	const omelette = structuredClone(current.recipes[0]);
+	omelette.id = 'omelette';
+	omelette.title = 'Omelette';
+	omelette.servings = 2;
+	omelette.ingredients = [
+		{ name: 'eggs', quantity: 3, unit: 'each' },
+		{ name: 'butter', quantity: 1, unit: 'tbsp' }
+	];
+	current.recipes = [omelette];
+	current.pantry = [
+		{ id: 'pantry-eggs', name: 'eggs', quantity: 3, unit: 'whole', category: 'Dairy & eggs' }
+	];
+	current.meals = [
+		{
+			id: 'tue-breakfast',
+			date: '2026-10-20',
+			slot: 'Breakfast',
+			recipeId: 'omelette',
+			servings: 2
+		}
+	];
+	current.shopping = [];
+
+	const now = new Date('2026-10-20T09:00:00Z');
+	const initialWeek = applyButlerCommands(
+		current,
+		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
+		now
+	).state;
+	assert.deepEqual(
+		initialWeek.shopping.map((item) => item.name),
+		['butter']
+	);
+
+	// Deleting eggs from pantry immediately surfaces eggs in the active week:2026-10-19 list.
+	const afterEggDelete = applyButlerCommands(
+		initialWeek,
+		[{ type: 'pantry.delete', id: 'pantry-eggs' }],
+		now
+	).state;
+	assert.deepEqual(
+		afterEggDelete.shopping.map((item) => ({ name: item.name, quantity: item.quantity })),
+		[
+			{ name: 'butter', quantity: 1 },
+			{ name: 'eggs', quantity: 3 }
+		]
+	);
+
+	// Moving the meal to next week clears week:2026-10-19 and populates previously empty week:2026-10-26.
+	const afterMove = applyButlerCommands(
+		afterEggDelete,
+		[
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: 'tue-breakfast',
+					date: '2026-10-27',
+					slot: 'Breakfast',
+					recipeId: 'omelette',
+					servings: 2
+				}
+			}
+		],
+		now
+	).state;
+	assert.equal(
+		afterMove.shopping.some((item) => item.sourceKey === 'week:2026-10-19'),
+		false
+	);
+	assert.deepEqual(
+		afterMove.shopping
+			.filter((item) => item.sourceKey === 'week:2026-10-26')
+			.map((item) => item.name),
+		['butter', 'eggs']
+	);
+});
+
+test('pairing meal or pantry commands with explicit shopping edits or deletions preserves tombstones and provenance', () => {
+	const current = createInitialState();
+	const pasta = structuredClone(current.recipes[0]);
+	pasta.id = 'pasta';
+	pasta.servings = 2;
+	pasta.ingredients = [
+		{ name: 'olive oil', quantity: 2, unit: 'tbsp' },
+		{ name: 'garlic', quantity: 3, unit: 'cloves' }
+	];
+	current.recipes = [pasta];
+	current.pantry = [];
+	current.meals = [];
+	current.shopping = [];
+
+	const now = new Date('2026-10-20T12:00:00Z');
+	const scheduled = applyButlerCommands(
+		current,
+		[
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: 'wed-dinner',
+					date: '2026-10-21',
+					slot: 'Dinner',
+					recipeId: 'pasta',
+					servings: 2
+				}
+			}
+		],
+		now
+	).state;
+	const oilItem = scheduled.shopping.find((item) => item.name === 'olive oil')!;
+	const garlicItem = scheduled.shopping.find((item) => item.name === 'garlic')!;
+	assert.ok(oilItem);
+	assert.ok(garlicItem);
+
+	const paired = applyButlerCommands(
+		scheduled,
+		[
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: 'fri-dinner',
+					date: '2026-10-23',
+					slot: 'Dinner',
+					recipeId: 'pasta',
+					servings: 2
+				}
+			},
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: oilItem.id,
+					name: 'olive oil',
+					quantity: 1,
+					unit: 'cup',
+					checked: false,
+					sourceKey: oilItem.sourceKey
+				}
+			},
+			{
+				type: 'shopping.delete',
+				id: garlicItem.id
+			}
+		],
+		now
+	).state;
+
+	assert.equal(
+		paired.shopping.some((item) => item.id === garlicItem.id),
+		false
+	);
+	assert.deepEqual(paired.dismissedShopping, {
+		'week:2026-10-19': { 'garlic::count:clove': true }
+	});
+	const updatedOil = paired.shopping.find((item) => item.id === oilItem.id);
+	assert.ok(updatedOil);
+	assert.equal(updatedOil.quantity, 1);
+	assert.equal(updatedOil.unit, 'cup');
+	assert.equal(updatedOil.customized, true);
+
+	// A subsequent refresh triggered by a pantry mutation in a later proposal keeps garlic deleted
+	const afterLaterPantryEdit = applyButlerCommands(
+		paired,
+		[
+			{
+				type: 'pantry.upsert',
+				item: {
+					id: 'pantry-salt',
+					name: 'kosher salt',
+					quantity: 1,
+					unit: 'box',
+					category: 'Spices'
+				}
+			}
+		],
+		now
+	).state;
+	assert.equal(
+		afterLaterPantryEdit.shopping.some((item) => item.name === 'garlic'),
+		false
+	);
+	assert.equal(afterLaterPantryEdit.shopping.find((item) => item.id === oilItem.id)?.quantity, 1);
+
+	// Explicit shopping.generate clears the week's tombstones and regenerates garlic
+	const regenerated = applyButlerCommands(
+		afterLaterPantryEdit,
+		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
+		now
+	).state;
+	assert.equal(regenerated.dismissedShopping, undefined);
+	assert.equal(regenerated.shopping.find((item) => item.name === 'garlic')?.quantity, 6);
+});
+
+test('pantry commands flush before shopping commands and recipe-scope dismissals survive recipe and pantry refreshes', () => {
+	const current = createInitialState();
+	const soup = structuredClone(current.recipes[0]);
+	soup.id = 'soup';
+	soup.servings = 2;
+	soup.ingredients = [
+		{ name: 'carrot', quantity: 4, unit: 'each' },
+		{ name: 'celery', quantity: 2, unit: 'each' }
+	];
+	current.recipes = [soup];
+	current.pantry = [
+		{ id: 'pantry-carrot', name: 'carrot', quantity: 4, unit: 'each', category: 'Produce' }
+	];
+	current.meals = [
+		{ id: 'wed', date: '2026-10-21', slot: 'Dinner', recipeId: 'soup', servings: 2 }
+	];
+	const now = new Date('2026-10-20T12:00:00Z');
+	const seeded = applyButlerCommands(
+		current,
+		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
+		now
+	).state;
+	assert.deepEqual(
+		seeded.shopping.map((item) => item.name),
+		['celery']
+	);
+
+	// Deleting pantry carrots before shopping.upsert flushes the new weekly carrot deficit first
+	const withRecipeRows: typeof seeded = {
+		...seeded,
+		shopping: [
+			...seeded.shopping,
+			{
+				id: 'recipe-celery',
+				name: 'celery',
+				quantity: 2,
+				unit: 'each',
+				checked: false,
+				sourceKey: 'recipe:soup',
+				requirementKey: 'celery::count'
+			}
+		]
+	};
+	const afterBatch = applyButlerCommands(
+		withRecipeRows,
+		[
+			{ type: 'pantry.delete', id: 'pantry-carrot' },
+			{ type: 'shopping.delete', id: 'recipe-celery' }
+		],
+		now
+	).state;
+	assert.ok(
+		afterBatch.shopping.some(
+			(item) =>
+				item.sourceKey === 'week:2026-10-19' && item.name === 'carrot' && item.quantity === 4
+		)
+	);
+	assert.equal(
+		afterBatch.shopping.some((item) => item.id === 'recipe-celery'),
+		false
+	);
+	assert.deepEqual(afterBatch.dismissedShopping, {
+		'recipe:soup': { 'celery::count': true }
+	});
+
+	// Subsequent recipe.upsert and pantry.upsert keep recipe:soup's dismissed celery tombstoned
+	const afterRecipeAndPantryRefresh = applyButlerCommands(
+		afterBatch,
+		[
+			{
+				type: 'recipe.upsert',
+				recipe: {
+					...soup,
+					ingredients: [
+						{ name: 'carrot', quantity: 6, unit: 'each' },
+						{ name: 'celery', quantity: 3, unit: 'each' }
+					]
+				}
+			},
+			{
+				type: 'pantry.upsert',
+				item: {
+					id: 'pantry-carrot',
+					name: 'carrot',
+					quantity: 1,
+					unit: 'each',
+					category: 'Produce'
+				}
+			}
+		],
+		now
+	).state;
+	assert.equal(
+		afterRecipeAndPantryRefresh.shopping.some(
+			(item) => item.sourceKey === 'recipe:soup' && item.name === 'celery'
+		),
+		false
+	);
+	assert.equal(
+		afterRecipeAndPantryRefresh.shopping.find(
+			(item) => item.sourceKey === 'recipe:soup' && item.name === 'carrot'
+		)?.quantity,
+		5
+	);
+
+	// Deleting the recipe clears its recipe:<id> dismissal tombstone cleanly
+	const afterDeleteRecipe = applyButlerCommands(
+		afterRecipeAndPantryRefresh,
+		[{ type: 'recipe.delete', id: 'soup' }],
+		now
+	).state;
+	assert.equal('dismissedShopping' in afterDeleteRecipe, false);
+});
+
+test('butler shopping.delete fails atomically at 200-scope and 1,000-entry dismissal limits and keeps the list consistent on refresh', async () => {
+	const {
+		MAX_DISMISSED_SHOPPING_KEYS_PER_SCOPE,
+		MAX_DISMISSED_SHOPPING_SCOPES,
+		shoppingDismissalLimitMessage
+	} = await import('../src/lib/kitchen-workflows.ts');
+	const now = new Date('2026-10-21T12:00:00Z');
+	const base = createInitialState();
+	const soup = {
+		...base.recipes[0],
+		id: 'soup',
+		title: 'Soup',
+		servings: 2,
+		ingredients: [
+			{ name: 'carrot', quantity: 4, unit: 'each' },
+			{ name: 'celery', quantity: 2, unit: 'each' },
+			{ name: 'garlic', quantity: 3, unit: 'cloves' }
+		]
+	};
+	const meals = [{ id: 'wed', date: '2026-10-21', slot: 'Dinner', recipeId: 'soup', servings: 2 }];
+	const populated = applyButlerCommands(
+		{
+			...base,
+			recipes: [soup],
+			pantry: [
+				{ id: 'pantry-carrot', name: 'carrot', quantity: 4, unit: 'each', category: 'Produce' }
+			],
+			meals,
+			shopping: []
+		},
+		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
+		now
+	).state;
+	const celeryRow = populated.shopping.find((item) => item.name === 'celery')!;
+	assert.ok(celeryRow);
+
+	// 1. 200-scope limit rejects shopping.delete on a 201st scope without mutating caller state
+	const fullScopes: NonNullable<typeof populated.dismissedShopping> = {};
+	for (let i = 0; i < MAX_DISMISSED_SHOPPING_SCOPES; i++) {
+		fullScopes[`recipe:other-${i}`] = { 'salt::mass': true };
+	}
+	const atScopeLimit = { ...populated, dismissedShopping: fullScopes };
+	const snapshotBeforeScopeLimit = structuredClone(atScopeLimit);
+	assert.throws(
+		() =>
+			applyButlerCommands(
+				atScopeLimit,
+				[
+					{ type: 'pantry.delete', id: 'pantry-carrot' },
+					{ type: 'shopping.delete', id: celeryRow.id }
+				],
+				now
+			),
+		new RegExp(shoppingDismissalLimitMessage('scopes').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+	);
+	assert.deepEqual(atScopeLimit, snapshotBeforeScopeLimit);
+
+	// Refreshing the affected weekly list via a pantry mutation keeps celery once and adds carrot
+	const refreshedAtScopeLimit = applyButlerCommands(
+		atScopeLimit,
+		[{ type: 'pantry.delete', id: 'pantry-carrot' }],
+		now
+	).state;
+	assert.deepEqual(refreshedAtScopeLimit.shopping.map((item) => item.name).sort(), [
+		'carrot',
+		'celery',
+		'garlic'
+	]);
+
+	// 2. 1,000-entry limit in week:2026-10-19 rejects shopping.delete on a 1,001st key
+	const fullEntries: Record<string, boolean> = { 'garlic::count:clove': true };
+	for (let i = 1; i < MAX_DISMISSED_SHOPPING_KEYS_PER_SCOPE; i++) {
+		fullEntries[`extra-${i}::count`] = true;
+	}
+	const atEntryLimit = {
+		...populated,
+		shopping: populated.shopping.filter((item) => item.name !== 'garlic'),
+		dismissedShopping: { 'week:2026-10-19': fullEntries }
+	};
+	assert.throws(
+		() => applyButlerCommands(atEntryLimit, [{ type: 'shopping.delete', id: celeryRow.id }], now),
+		new RegExp(shoppingDismissalLimitMessage('entries').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+	);
+
+	// Refreshing week:2026-10-19 keeps celery once, adds carrot, and keeps tombstoned garlic suppressed
+	const refreshedAtEntryLimit = applyButlerCommands(
+		atEntryLimit,
+		[{ type: 'pantry.delete', id: 'pantry-carrot' }],
+		now
+	).state;
+	assert.deepEqual(refreshedAtEntryLimit.shopping.map((item) => item.name).sort(), [
+		'carrot',
+		'celery'
+	]);
+
+	// Rebuilding week:2026-10-19 via shopping.generate clears the 1,000 tombstones so celery can be persistently deleted
+	const afterRebuildAndDelete = applyButlerCommands(
+		refreshedAtEntryLimit,
+		[
+			{ type: 'shopping.generate', weekStart: '2026-10-19' },
+			{ type: 'shopping.delete', id: celeryRow.id }
+		],
+		now
+	).state;
+	assert.deepEqual(afterRebuildAndDelete.dismissedShopping, {
+		'week:2026-10-19': { 'celery::count': true }
+	});
+	const refreshedAfterRebuildDelete = applyButlerCommands(
+		afterRebuildAndDelete,
+		[
+			{
+				type: 'pantry.upsert',
+				item: { id: 'pantry-salt', name: 'salt', quantity: 1, unit: 'box', category: 'Spices' }
+			}
+		],
+		now
+	).state;
+	assert.deepEqual(refreshedAfterRebuildDelete.shopping.map((item) => item.name).sort(), [
+		'carrot',
+		'garlic'
+	]);
+});
+
+test('applyButlerCommands preserves pinned shopping edits and restock floor metadata across background commands and resets unchecked pins on shopping.generate including empty weeks', () => {
+	const now = new Date('2026-10-20T12:00:00Z');
+	const current = createInitialState();
+	const recipe = structuredClone(current.recipes[0]);
+	recipe.id = 'taco-bowl';
+	recipe.servings = 2;
+	recipe.ingredients = [
+		{ name: 'avocado', quantity: 2, unit: 'each' },
+		{ name: 'baby potatoes', quantity: 2, unit: 'lb' },
+		{ name: 'lime', quantity: 2, unit: 'each' }
+	];
+	current.recipes = [recipe];
+	current.pantry = [];
+	current.meals = [
+		{ id: 'm-taco', date: '2026-10-21', slot: 'Dinner', recipeId: 'taco-bowl', servings: 2 }
+	];
+	current.shopping = [];
+
+	// Generate initial weekly list via shopping.generate
+	const generated = applyButlerCommands(
+		current,
+		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
+		now
+	).state;
+	const avo = generated.shopping.find((item) => item.name === 'avocado')!;
+	const potato = generated.shopping.find((item) => item.name === 'baby potatoes')!;
+	const lime = generated.shopping.find((item) => item.name === 'lime')!;
+	assert.equal(avo.requirementKey, 'avocado::count');
+	assert.equal(avo.requirementQuantity, 2);
+	assert.equal('customized' in avo, false);
+
+	// Attach restock floor metadata (#257) to avocado before editing via shopping.upsert
+	avo.category = 'Produce';
+	avo.restockQuantity = 4;
+	avo.restockUnit = 'each';
+	avo.restockSample = false;
+
+	// Reject non-printable or oversized requirementKey or negative requirementQuantity in ButlerCommandSchema
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.upsert',
+			item: { ...avo, customized: true, requirementKey: 'bad\u0000origin' }
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.upsert',
+			item: { ...avo, customized: true, requirementKey: 'x'.repeat(261) }
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.upsert',
+			item: { ...avo, customized: true, requirementQuantity: -1 }
+		}).success,
+		false
+	);
+
+	// Edit avocado -> 0.123456 bag (six-decimal quantity, preserving restock floor metadata), customize lime -> 1 bag organic limes (no restock floor), and rename checked baby potatoes -> fresh baby potatoes
+	const afterBackground = applyButlerCommands(
+		generated,
+		[
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: avo.id,
+					name: avo.name,
+					quantity: 0.123456,
+					unit: 'bag',
+					checked: false,
+					sourceKey: avo.sourceKey
+				}
+			},
+			{
+				type: 'shopping.upsert',
+				item: { ...lime, name: 'organic limes', quantity: 1, unit: 'bag' }
+			},
+			{
+				type: 'shopping.upsert',
+				item: { ...potato, name: 'fresh baby potatoes', checked: true }
+			},
+			{
+				type: 'pantry.upsert',
+				item: { id: 'p-salt', name: 'salt', quantity: 1, unit: 'cup', category: 'Spices' }
+			},
+			{
+				type: 'recipe.upsert',
+				recipe: { ...recipe, title: 'Crispy Taco Bowl' }
+			}
+		],
+		now
+	).state;
+
+	const pinnedAvo = afterBackground.shopping.find((item) => item.id === avo.id);
+	assert.ok(pinnedAvo);
+	assert.equal(pinnedAvo.quantity, 0.123456);
+	assert.equal(pinnedAvo.unit, 'bag');
+	assert.equal(pinnedAvo.category, 'Produce');
+	assert.equal(pinnedAvo.restockQuantity, 4);
+	assert.equal(pinnedAvo.restockUnit, 'each');
+	assert.equal('restockSample' in pinnedAvo, false);
+	assert.equal(pinnedAvo.requirementKey, 'avocado::count');
+	assert.equal(pinnedAvo.requirementQuantity, 2);
+	assert.equal(pinnedAvo.customized, true);
+	assert.equal(
+		afterBackground.shopping.filter((item) => /potato/i.test(item.name)).length,
+		1,
+		'renamed checked row never duplicates baby potatoes'
+	);
+
+	// Deleting the only planned meal in the week keeps customized edits and checked purchases
+	const afterMealDelete = applyButlerCommands(
+		afterBackground,
+		[{ type: 'meal.delete', id: 'm-taco' }],
+		now
+	).state;
+	assert.equal(afterMealDelete.meals.length, 0);
+	assert.ok(
+		afterMealDelete.shopping.some(
+			(item) => item.id === avo.id && item.customized === true && item.quantity === 0.123456
+		),
+		'automatic empty-week refresh keeps customized unchecked avocado edit'
+	);
+	assert.ok(
+		afterMealDelete.shopping.some(
+			(item) => item.id === lime.id && item.customized === true && item.name === 'organic limes'
+		),
+		'automatic empty-week refresh keeps customized unchecked lime edit'
+	);
+	assert.ok(
+		afterMealDelete.shopping.some(
+			(item) => item.name === 'fresh baby potatoes' && item.checked === true
+		),
+		'automatic empty-week refresh keeps checked purchases'
+	);
+
+	// Explicit shopping.generate on the empty week resets unchecked weekly pins (dropping organic limes and demoting avocado's uncovered 4 each restock floor to unscoped) while keeping checked purchases
+	const afterEmptyExplicitGenerate = applyButlerCommands(
+		afterMealDelete,
+		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
+		now
+	).state;
+	assert.deepEqual(
+		afterEmptyExplicitGenerate.shopping.map((item) => ({
+			name: item.name,
+			quantity: item.quantity,
+			unit: item.unit,
+			checked: item.checked,
+			sourceKey: item.sourceKey,
+			customized: item.customized
+		})),
+		[
+			{
+				name: 'avocado',
+				quantity: 4,
+				unit: 'each',
+				checked: false,
+				sourceKey: undefined,
+				customized: undefined
+			},
+			{
+				name: 'fresh baby potatoes',
+				quantity: 2,
+				unit: 'lb',
+				checked: true,
+				sourceKey: 'week:2026-10-19',
+				customized: true
+			}
+		]
+	);
+
+	// Explicit shopping.generate when meals remain clears unchecked pins and recalculates avocado (raised to its 4 each restock floor) and lime (2 each)
+	const afterExplicitGenerate = applyButlerCommands(
+		afterBackground,
+		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
+		now
+	).state;
+	const recalculatedAvo = afterExplicitGenerate.shopping.find((item) => item.name === 'avocado');
+	assert.ok(recalculatedAvo);
+	assert.equal(recalculatedAvo.quantity, 4);
+	assert.equal(recalculatedAvo.unit, 'each');
+	assert.equal(recalculatedAvo.restockQuantity, 4);
+	assert.equal(recalculatedAvo.restockUnit, 'each');
+	assert.equal(recalculatedAvo.requirementKey, 'avocado::count');
+	assert.equal(recalculatedAvo.requirementQuantity, 2);
+	assert.equal('customized' in recalculatedAvo, false);
+	const recalculatedLime = afterExplicitGenerate.shopping.find((item) => item.name === 'lime');
+	assert.ok(recalculatedLime);
+	assert.equal(recalculatedLime.quantity, 2);
+	assert.equal(recalculatedLime.unit, 'each');
+	assert.equal('customized' in recalculatedLime, false);
+	assert.equal(
+		afterExplicitGenerate.shopping.filter((item) => /potato/i.test(item.name)).length,
+		1
+	);
+});
