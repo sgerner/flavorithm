@@ -51,6 +51,7 @@ import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import type { ResumeDialog } from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
 import * as voiceControllerMod from '../src/lib/voice-controller.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
@@ -404,6 +405,7 @@ function createConnectionHarness(options?: {
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,

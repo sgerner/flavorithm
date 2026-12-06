@@ -234,6 +234,159 @@ export function buildRecipeFacetPickerOptions(
 	return options;
 }
 
+export function isRecipeBrowseView(page: string): page is RecipeView {
+	return page === 'discover' || page === 'saved';
+}
+
+export function resolveRecipeBrowseView(
+	page: string,
+	fallbackView: RecipeView = 'discover'
+): RecipeView {
+	return isRecipeBrowseView(page) ? page : fallbackView;
+}
+
+export function removeRecipeTagFilter(tags: string[], rawTag: string): string[] {
+	const targetKey = normalizeRecipeFacetKey(rawTag);
+	if (!targetKey) return [...tags];
+	return tags.filter((entry) => normalizeRecipeFacetKey(entry) !== targetKey);
+}
+
+export function isRecipeTagActive(tags: string[], rawTag: string): boolean {
+	const targetKey = normalizeRecipeFacetKey(rawTag);
+	return Boolean(targetKey && tags.some((entry) => normalizeRecipeFacetKey(entry) === targetKey));
+}
+
+export function isRecipeCuisineActive(activeCuisine: string, rawCuisine: string): boolean {
+	const targetKey = normalizeRecipeFacetKey(rawCuisine);
+	return Boolean(targetKey && normalizeRecipeFacetKey(activeCuisine) === targetKey);
+}
+
+export function resolveRecipeFacetPickerDisplay(active: { tags?: string[]; cuisine?: string }): {
+	count: number;
+	value: string;
+	fallback: string;
+} {
+	const activeTags = (active.tags ?? []).filter((tag) => normalizeRecipeFacetKey(tag).length > 0);
+	const activeCuisineKey = normalizeRecipeFacetKey(active.cuisine ?? '');
+	const count = (activeCuisineKey ? 1 : 0) + activeTags.length;
+	const value =
+		count === 1
+			? activeCuisineKey
+				? `cuisine:${activeCuisineKey}`
+				: `tag:${normalizeRecipeFacetKey(activeTags[0] ?? '')}`
+			: '';
+	const fallback = count > 1 ? `${count} filters active` : '';
+	return { count, value, fallback };
+}
+
+export function applyRecipeFacetOption(
+	options: PickerOption[],
+	optionId: string,
+	active: { tags: string[]; cuisine: string }
+): { tags: string[]; cuisine: string; changed: boolean } {
+	if (optionId === 'all') {
+		return {
+			tags: [],
+			cuisine: '',
+			changed: true
+		};
+	}
+	const match = options.find((item) => item.id === optionId);
+	if (!match) {
+		return {
+			tags: [...active.tags],
+			cuisine: active.cuisine,
+			changed: false
+		};
+	}
+	if (optionId.startsWith('cuisine:')) {
+		return {
+			tags: [...active.tags],
+			cuisine: toggleRecipeCuisineFilter(active.cuisine, match.label, true),
+			changed: true
+		};
+	}
+	if (optionId.startsWith('tag:')) {
+		return {
+			tags: toggleRecipeTagFilter(active.tags, match.label, true),
+			cuisine: active.cuisine,
+			changed: true
+		};
+	}
+	return {
+		tags: [...active.tags],
+		cuisine: active.cuisine,
+		changed: false
+	};
+}
+
+export type RecipeBadgeTransitionInput = {
+	page: string;
+	state: RecipeFilterState;
+	kind: 'tag' | 'cuisine';
+	value: string;
+	fromDetail?: boolean;
+	recipeHidden?: boolean;
+	fallbackView?: RecipeView;
+};
+
+export type RecipeBadgeTransitionResult = {
+	view: RecipeView;
+	crossedViews: boolean;
+	state: Required<RecipeFilterState>;
+};
+
+export function applyRecipeBadgeFilter(
+	input: RecipeBadgeTransitionInput
+): RecipeBadgeTransitionResult {
+	const crossedViews = !isRecipeBrowseView(input.page);
+	const view = resolveRecipeBrowseView(input.page, input.fallbackView ?? 'discover');
+	const showHiddenRecipes =
+		input.state.showHiddenRecipes || Boolean(input.fromDetail && input.recipeHidden);
+	const tags =
+		input.kind === 'tag'
+			? toggleRecipeTagFilter(input.state.tags, input.value, true)
+			: [...input.state.tags];
+	const cuisine =
+		input.kind === 'cuisine'
+			? toggleRecipeCuisineFilter(input.state.cuisine, input.value, true)
+			: input.state.cuisine;
+	return {
+		view,
+		crossedViews,
+		state: {
+			filter: crossedViews ? DEFAULT_RECIPE_FILTER : input.state.filter,
+			query: crossedViews ? '' : input.state.query,
+			showHiddenRecipes,
+			tags,
+			cuisine,
+			hideConflictingRecipes: crossedViews ? false : Boolean(input.state.hideConflictingRecipes)
+		}
+	};
+}
+
+export function toggleSavedRecipe(
+	recipes: Recipe[],
+	recipeId: string
+): { recipes: Recipe[]; saved: boolean } | null {
+	const index = recipes.findIndex((item) => item.id === recipeId);
+	if (index === -1) return null;
+	const current = recipes[index]!;
+	const saved = !current.saved;
+	const { sampleSaved: _sampleSaved, ...rest } = current;
+	const updated: Recipe = { ...rest, saved };
+	if (saved) {
+		return {
+			recipes: [updated, ...recipes.slice(0, index), ...recipes.slice(index + 1)],
+			saved: true
+		};
+	}
+	return {
+		recipes: recipes.map((item, i) => (i === index ? updated : item)),
+		saved: false
+	};
+}
+
 export function toggleRecipeTagFilter(tags: string[], rawTag: string, toggle = true): string[] {
 	const label = normalizeRecipeFacetLabel(rawTag);
 	if (!label) return [...tags];
@@ -262,13 +415,17 @@ export function filterRecipes(
 	recipes: Recipe[],
 	view: RecipeView,
 	state: Pick<RecipeFilterState, 'filter' | 'query' | 'showHiddenRecipes'> &
-		Partial<Pick<RecipeFilterState, 'tags' | 'cuisine'>>
+		Partial<Pick<RecipeFilterState, 'tags' | 'cuisine' | 'hideConflictingRecipes'>>,
+	options?: {
+		hasConflict?: (recipe: Recipe) => boolean;
+		matchPantry?: (recipes: Recipe[]) => Recipe[];
+	}
 ): Recipe[] {
 	const search = state.query.trim().toLowerCase();
 	const activeCuisineKey = normalizeRecipeFacetKey(state.cuisine ?? '');
 	const activeTagKeys = (state.tags ?? []).map(normalizeRecipeFacetKey).filter(Boolean);
 
-	return visibleRecipesForView(recipes, view, state.showHiddenRecipes).filter((recipe) => {
+	const matched = visibleRecipesForView(recipes, view, state.showHiddenRecipes).filter((recipe) => {
 		if (search && !matchesRecipeSearch(recipe, search)) {
 			return false;
 		}
@@ -295,8 +452,17 @@ export function filterRecipes(
 		) {
 			return false;
 		}
+		if (state.hideConflictingRecipes && options?.hasConflict?.(recipe)) {
+			return false;
+		}
 		return true;
 	});
+
+	if (state.filter === PANTRY_RECIPE_FILTER && options?.matchPantry) {
+		const pantryIds = new Set(options.matchPantry(matched).map((item) => item.id));
+		return matched.filter((item) => pantryIds.has(item.id));
+	}
+	return matched;
 }
 
 function effectiveRecipeRating(recipe: Recipe, preferences?: Preferences): number {
@@ -1311,23 +1477,6 @@ export function applyEditedRecipe(
 		? insertRecipes(recipes, [result.recipe])
 		: recipes.map((item) => (item.id === result.recipe.id ? result.recipe : item));
 	return { ...result, recipes: nextRecipes };
-}
-
-export function toggleSavedRecipe(
-	recipes: Recipe[],
-	recipeId: string
-): { recipes: Recipe[]; saved: boolean } | null {
-	const current = recipes.find((item) => item.id === recipeId);
-	if (!current) return null;
-	const saved = !current.saved;
-	return {
-		recipes: recipes.map((item) => {
-			if (item.id !== recipeId) return item;
-			const { sampleSaved: _sampleSaved, ...rest } = item;
-			return { ...rest, saved };
-		}),
-		saved
-	};
 }
 
 export function rateRecipeById(
