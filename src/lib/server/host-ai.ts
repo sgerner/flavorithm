@@ -43,7 +43,10 @@ export function configureHostAI(userId: string, accountId?: string, model?: stri
 		db.prepare('DELETE FROM host_ai WHERE id = 1').run();
 		return;
 	}
-	const account = getChatGPTAccount(userId, accountId);
+	const normalizedAccountId = accountId.trim();
+	if (!normalizedAccountId || normalizedAccountId === HOST_CONNECTION_ID)
+		throw new ApiError(400, 'Connect a Codex device-code account first.');
+	const account = getChatGPTAccount(userId, normalizedAccountId);
 	if (
 		!account?.credentialEnvelope ||
 		account.clientId !== CODEX_CLIENT_ID ||
@@ -55,5 +58,5 @@ export function configureHostAI(userId: string, accountId?: string, model?: stri
 	db.prepare(
 		`INSERT INTO host_ai(id, user_id, account_id, model) VALUES (1, ?, ?, ?)
  ON CONFLICT(id) DO UPDATE SET user_id=excluded.user_id, account_id=excluded.account_id, model=excluded.model`
-	).run(userId, accountId, model.trim());
+	).run(userId, normalizedAccountId, model.trim());
 }

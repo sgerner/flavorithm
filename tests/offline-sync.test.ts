@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { applyButlerCommands } from '../src/lib/butler.ts';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
 import { buildShoppingList } from '../src/lib/domain.ts';
+import { sanitizeKitchenState } from '../src/lib/guest-storage.ts';
 import {
 	completeMeal,
 	completeRecipe,
@@ -13,6 +15,7 @@ import {
 	upsertMeal
 } from '../src/lib/kitchen-workflows.ts';
 import {
+	canonicalEqual,
 	captureJournalWriterRefs,
 	clearPendingJournalRecords,
 	cloneSnapshot,
@@ -34,6 +37,228 @@ import {
 } from '../src/lib/offline-sync.ts';
 import { isStrictlyNormalizedKitchenState, validateKitchenState } from '../src/lib/state-schema.ts';
 import type { AppState, Meal, Recipe } from '../src/lib/types.ts';
+
+function createSeededRng(seed: number): () => number {
+	let state = seed >>> 0;
+	return () => {
+		state = (state + 0x6d2b79f5) >>> 0;
+		let t = Math.imul(state ^ (state >>> 15), 1 | state);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
+function pick<T>(items: readonly T[], rng: () => number): T {
+	return items[Math.floor(rng() * items.length)];
+}
+
+const PROPERTY_DATES = ['2026-11-02', '2026-11-03', '2026-11-04', '2026-11-05', '2026-11-06'];
+
+const PROPERTY_SLOTS = ['Breakfast', 'Lunch', 'Dinner'] as const;
+
+const PROPERTY_UNITS = ['cup', 'piece', 'tbsp', 'lb'] as const;
+
+const PROPERTY_MEAL_IDS = ['meal-0', 'meal-1', 'meal-2', 'meal-3', 'meal-4', 'meal-5'];
+
+const PROPERTY_SHOP_IDS = ['shop-0', 'shop-1', 'shop-2', 'shop-3', 'shop-4', 'shop-5'];
+
+const EXTRA_RECIPE_IDS = ['prop-recipe-4', 'prop-recipe-5'];
+
+function makePropertyRecipe(template: Recipe, id: string, titleSuffix: string): Recipe {
+	return {
+		...structuredClone(template),
+		id,
+		title: `Property ${titleSuffix}`,
+		saved: true,
+		sampleSaved: false
+	};
+}
+
+function createMealShoppingSeedState(rng: () => number): AppState {
+	const starter = createInitialState();
+	const state = createNewUserState();
+	state.recipes = [0, 1, 2, 3].map((index) =>
+		makePropertyRecipe(
+			starter.recipes[index % starter.recipes.length],
+			`prop-recipe-${index}`,
+			`${index}`
+		)
+	);
+	const initialMeals = Math.floor(rng() * 3);
+	for (let i = 0; i < initialMeals; i += 1) {
+		const id = PROPERTY_MEAL_IDS[i];
+		const recipe = pick(state.recipes, rng);
+		state.meals.push({
+			id,
+			date: pick(PROPERTY_DATES, rng),
+			slot: pick(PROPERTY_SLOTS, rng),
+			recipeId: recipe.id,
+			servings: 1 + Math.floor(rng() * 4)
+		});
+	}
+	const initialShop = Math.floor(rng() * 3);
+	for (let i = 0; i < initialShop; i += 1) {
+		const id = PROPERTY_SHOP_IDS[i];
+		state.shopping.push({
+			id,
+			name: `Item ${i}`,
+			quantity: 1 + Math.floor(rng() * 5),
+			unit: pick(PROPERTY_UNITS, rng),
+			checked: rng() < 0.3,
+			...(rng() < 0.4 ? { sourceKey: `week:2026-11-02:${id}` } : {})
+		});
+	}
+	return state;
+}
+
+function mutateMealsAndShoppingStep(
+	current: AppState,
+	baseline: AppState,
+	rng: () => number,
+	allowRecipeDelete = true
+): AppState {
+	const next = structuredClone(current);
+	const ops = 1 + Math.floor(rng() * 3);
+	for (let step = 0; step < ops; step += 1) {
+		const action = Math.floor(rng() * 10);
+		if (action <= 1) {
+			// Plan or replace a meal for an available recipe.
+			if (!next.recipes.length) continue;
+			const mealId = pick(PROPERTY_MEAL_IDS, rng);
+			const recipe = pick(next.recipes, rng);
+			const meal: Meal = {
+				id: mealId,
+				date: pick(PROPERTY_DATES, rng),
+				slot: pick(PROPERTY_SLOTS, rng),
+				recipeId: recipe.id,
+				servings: 1 + Math.floor(rng() * 6),
+				...(rng() < 0.25
+					? {
+							completedAt: `2026-11-0${2 + Math.floor(rng() * 5)}T18:00:00.000Z`,
+							leftoverServings: Math.floor(rng() * 3)
+						}
+					: {})
+			};
+			const existingIndex = next.meals.findIndex((entry) => entry.id === mealId);
+			if (existingIndex === -1) next.meals.push(meal);
+			else next.meals[existingIndex] = meal;
+		} else if (action === 2 && next.meals.length) {
+			// Update meal servings/slot/completion/leftovers.
+			const target = pick(next.meals, rng);
+			const kind = Math.floor(rng() * 3);
+			if (kind === 0) {
+				target.servings = 1 + (((target.servings ?? 2) % 6) + 1);
+			} else if (kind === 1) {
+				target.slot = pick(PROPERTY_SLOTS, rng);
+				target.date = pick(PROPERTY_DATES, rng);
+			} else {
+				target.completedAt = '2026-11-06T19:30:00.000Z';
+				target.leftoverServings = ((target.leftoverServings ?? 0) + 1) % 4;
+			}
+		} else if (action === 3 && next.meals.length) {
+			// Delete a meal.
+			const removeIndex = Math.floor(rng() * next.meals.length);
+			next.meals.splice(removeIndex, 1);
+		} else if (action === 4) {
+			// Revert a meal back to baseline state (if its recipe still exists).
+			const mealId = pick(PROPERTY_MEAL_IDS, rng);
+			const baseMeal = baseline.meals.find((entry) => entry.id === mealId);
+			const idx = next.meals.findIndex((entry) => entry.id === mealId);
+			if (!baseMeal) {
+				if (idx !== -1) next.meals.splice(idx, 1);
+			} else if (next.recipes.some((recipe) => recipe.id === baseMeal.recipeId)) {
+				if (idx === -1) next.meals.push(structuredClone(baseMeal));
+				else next.meals[idx] = structuredClone(baseMeal);
+			}
+		} else if (action === 5) {
+			// Add a recipe (and sometimes plan a meal for it).
+			const extraId = pick(EXTRA_RECIPE_IDS, rng);
+			if (!next.recipes.some((recipe) => recipe.id === extraId)) {
+				const template = createInitialState().recipes[0];
+				next.recipes.push(makePropertyRecipe(template, extraId, extraId));
+				if (rng() < 0.6) {
+					const mealId = pick(PROPERTY_MEAL_IDS, rng);
+					const planned: Meal = {
+						id: mealId,
+						date: pick(PROPERTY_DATES, rng),
+						slot: pick(PROPERTY_SLOTS, rng),
+						recipeId: extraId,
+						servings: 2
+					};
+					const idx = next.meals.findIndex((entry) => entry.id === mealId);
+					if (idx === -1) next.meals.push(planned);
+					else next.meals[idx] = planned;
+				}
+			}
+		} else if (action === 6 && allowRecipeDelete && next.recipes.length > 2) {
+			// Delete a recipe and locally drop any meals referencing it.
+			const removable = next.recipes[Math.floor(rng() * next.recipes.length)];
+			next.recipes = next.recipes.filter((recipe) => recipe.id !== removable.id);
+			next.meals = next.meals.filter((meal) => meal.recipeId !== removable.id);
+		} else if (action === 7) {
+			// Add or update a shopping item.
+			const shopId = pick(PROPERTY_SHOP_IDS, rng);
+			const existing = next.shopping.find((item) => item.id === shopId);
+			if (!existing) {
+				next.shopping.push({
+					id: shopId,
+					name: `Ingredient ${shopId}`,
+					quantity: 1 + Math.floor(rng() * 6),
+					unit: pick(PROPERTY_UNITS, rng),
+					checked: rng() < 0.5,
+					...(rng() < 0.4 ? { sourceKey: `auto:${shopId}` } : {})
+				});
+			} else {
+				if (rng() < 0.5) existing.checked = !existing.checked;
+				else existing.quantity = Math.max(0.5, Math.round((existing.quantity + 1.5) * 10) / 10);
+			}
+		} else if (action === 8 && next.shopping.length) {
+			// Delete a shopping item.
+			next.shopping.splice(Math.floor(rng() * next.shopping.length), 1);
+		} else {
+			// Revert a shopping item back to baseline state.
+			const shopId = pick(PROPERTY_SHOP_IDS, rng);
+			const baseShop = baseline.shopping.find((item) => item.id === shopId);
+			const idx = next.shopping.findIndex((item) => item.id === shopId);
+			if (!baseShop) {
+				if (idx !== -1) next.shopping.splice(idx, 1);
+			} else if (idx === -1) {
+				next.shopping.push(structuredClone(baseShop));
+			} else {
+				next.shopping[idx] = structuredClone(baseShop);
+			}
+		}
+	}
+	assert.equal(isKitchenState(next), true);
+	return next;
+}
+
+function assertSameIdCollection(
+	actual: Array<{ id: string }>,
+	expected: Array<{ id: string }>,
+	label: string
+): void {
+	assert.equal(
+		new Set(actual.map((item) => item.id)).size,
+		actual.length,
+		`${label} must have unique IDs`
+	);
+	assert.equal(actual.length, expected.length, `${label} length mismatch`);
+	const expectedById = new Map(expected.map((item) => [item.id, item]));
+	for (const item of actual) {
+		assert.equal(jsonEqual(item, expectedById.get(item.id)), true, `${label}[${item.id}] mismatch`);
+	}
+}
+
+function assertNoOrphanedMeals(state: AppState): void {
+	const recipeIds = new Set(state.recipes.map((recipe) => recipe.id));
+	for (const meal of state.meals) {
+		assert.ok(
+			!meal.recipeId || recipeIds.has(meal.recipeId),
+			`Meal ${meal.id} references missing recipe ${meal.recipeId}`
+		);
+	}
+}
 
 test('offline snapshots are isolated by both account and household', () => {
 	const values = new Map<string, string>();
@@ -1612,6 +1837,825 @@ test('mergePendingKitchenJournal anchors cross-tab conflict remote values to ser
 	]);
 });
 
+test('mergePendingKitchenJournal orders millisecond-tied dependent edits across pantry deductions and preferences', () => {
+	const base = createNewUserState();
+	base.pantry = [
+		{ id: 'flour', name: 'flour', quantity: 4, unit: 'cup', category: 'Pantry' },
+		{ id: 'eggs', name: 'eggs', quantity: 12, unit: 'piece', category: 'Dairy' }
+	];
+	base.preferences.maxTime = 45;
+
+	const ancestorLocal = structuredClone(base);
+	ancestorLocal.pantry[0].quantity = 3;
+	ancestorLocal.preferences.maxTime = 30;
+
+	const dependentBase = structuredClone(ancestorLocal);
+	const dependentLocal = structuredClone(dependentBase);
+	dependentLocal.pantry[0].quantity = 1;
+	dependentLocal.preferences.maxTime = 20;
+
+	const peerLocal = structuredClone(base);
+	peerLocal.shopping.push({
+		id: 'butter',
+		name: 'butter',
+		quantity: 1,
+		unit: 'block',
+		checked: false
+	});
+
+	const tiedMs = 1_700_000_000_000;
+	// Intentionally give the dependent a lexicographically earlier writerId than its ancestor.
+	const records: PendingJournalRecord[] = [
+		{
+			writerId: 'm-dependent',
+			pending: {
+				userId: 'a',
+				householdId: 'home',
+				base: dependentBase,
+				local: dependentLocal,
+				etag: 'etag-1',
+				createdAt: tiedMs,
+				updatedAt: tiedMs,
+				writerId: 'm-dependent'
+			},
+			keys: []
+		},
+		{
+			writerId: 'z-ancestor',
+			pending: {
+				userId: 'a',
+				householdId: 'home',
+				base,
+				local: ancestorLocal,
+				etag: 'etag-1',
+				createdAt: tiedMs,
+				updatedAt: tiedMs,
+				writerId: 'z-ancestor'
+			},
+			keys: []
+		},
+		{
+			writerId: 'a-independent',
+			pending: {
+				userId: 'a',
+				householdId: 'home',
+				base,
+				local: peerLocal,
+				etag: 'etag-1',
+				createdAt: tiedMs,
+				updatedAt: tiedMs,
+				writerId: 'a-independent'
+			},
+			keys: []
+		}
+	];
+
+	const merged = mergePendingKitchenJournal(records, structuredClone(base));
+	assert.deepEqual(merged.conflicts, []);
+	assert.equal(merged.state.pantry.find((item) => item.id === 'flour')?.quantity, 1);
+	assert.equal(merged.state.preferences.maxTime, 20);
+	assert.deepEqual(
+		merged.state.shopping.map((item) => item.id),
+		['butter']
+	);
+});
+
+test('mergePendingKitchenJournal preserves cross-writer equal pantry deduction conflicts, orphaned meals, and reviewedEtag stale-server rejection', async () => {
+	const base = createNewUserState();
+	const recipe = base.recipes[0];
+	recipe.servings = 2;
+	recipe.ingredients = [{ name: 'flour', quantity: 1, unit: 'cup' }];
+	base.pantry = [{ id: 'flour', name: 'flour', quantity: 2, unit: 'cup', category: 'Pantry' }];
+	base.meals = [
+		{ id: 'meal-one', date: '2026-10-22', slot: 'Dinner', recipeId: recipe.id, servings: 2 },
+		{ id: 'meal-two', date: '2026-10-23', slot: 'Dinner', recipeId: recipe.id, servings: 2 }
+	];
+
+	const writerOneLocal = completeMeal(
+		structuredClone(base),
+		'meal-one',
+		{ deductPantry: false, leftoverServings: 0 },
+		new Date('2026-10-22T18:00:00.000Z')
+	);
+	writerOneLocal.pantry[0].quantity = 1;
+	const writerTwoLocal = completeMeal(
+		structuredClone(base),
+		'meal-two',
+		{ deductPantry: false, leftoverServings: 0 },
+		new Date('2026-10-23T18:00:00.000Z')
+	);
+	writerTwoLocal.pantry[0].quantity = 1;
+
+	const deductionRecords: PendingJournalRecord[] = [
+		{
+			writerId: 'tab-1',
+			pending: {
+				userId: 'a',
+				householdId: 'home',
+				base,
+				local: writerOneLocal,
+				etag: 'etag-1',
+				createdAt: 10,
+				updatedAt: 10,
+				writerId: 'tab-1'
+			},
+			keys: []
+		},
+		{
+			writerId: 'tab-2',
+			pending: {
+				userId: 'a',
+				householdId: 'home',
+				base,
+				local: writerTwoLocal,
+				etag: 'etag-1',
+				createdAt: 10,
+				updatedAt: 10,
+				writerId: 'tab-2'
+			},
+			keys: []
+		}
+	];
+
+	const deductionPreview = mergePendingKitchenJournal(deductionRecords, structuredClone(base));
+	assert.deepEqual(deductionPreview.conflicts, [
+		{
+			path: 'kitchen.pantry[flour].quantity',
+			local: 1,
+			remote: 2
+		}
+	]);
+	assert.equal(deductionPreview.state.pantry[0].quantity, 2);
+	assert.deepEqual(
+		deductionPreview.state.meals
+			.filter((meal) => meal.completedAt)
+			.map((meal) => meal.id)
+			.sort(),
+		['meal-one', 'meal-two']
+	);
+	assert.equal(
+		mergePendingKitchenJournal(deductionRecords, structuredClone(base), 'local').state.pantry[0]
+			.quantity,
+		1
+	);
+
+	// Disjoint pantry non-quantity and quantity edits across writers still merge without conflicts.
+	const renamePantry = structuredClone(base);
+	renamePantry.pantry[0].name = 'bread flour';
+	const updateQtyPantry = structuredClone(base);
+	updateQtyPantry.pantry[0].quantity = 6;
+	const disjointPantry = mergePendingKitchenJournal(
+		[
+			{
+				writerId: 'tab-name',
+				pending: {
+					userId: 'a',
+					householdId: 'home',
+					base,
+					local: renamePantry,
+					etag: 'etag-1',
+					createdAt: 1,
+					updatedAt: 1,
+					writerId: 'tab-name'
+				},
+				keys: []
+			},
+			{
+				writerId: 'tab-qty',
+				pending: {
+					userId: 'a',
+					householdId: 'home',
+					base,
+					local: updateQtyPantry,
+					etag: 'etag-1',
+					createdAt: 2,
+					updatedAt: 2,
+					writerId: 'tab-qty'
+				},
+				keys: []
+			}
+		],
+		structuredClone(base)
+	);
+	assert.deepEqual(disjointPantry.conflicts, []);
+	assert.equal(disjointPantry.state.pantry[0].name, 'bread flour');
+	assert.equal(disjointPantry.state.pantry[0].quantity, 6);
+
+	// Cross-writer orphaned meal: tab-plan adds a meal while tab-delete removes its recipe.
+	const orphanBase = createNewUserState();
+	const deletedRecipeId = orphanBase.recipes[0].id;
+	const deletedRecipeTitle = orphanBase.recipes[0].title;
+	const planWriter = structuredClone(orphanBase);
+	planWriter.meals.push({
+		id: 'planned-orphan',
+		date: '2026-12-01',
+		slot: 'Dinner',
+		recipeId: deletedRecipeId,
+		servings: 2
+	});
+	const deleteWriter = structuredClone(orphanBase);
+	deleteWriter.recipes.shift();
+
+	for (const reverseOrder of [false, true]) {
+		const orphanRecords: PendingJournalRecord[] = [
+			{
+				writerId: reverseOrder ? 'z-plan' : 'a-plan',
+				pending: {
+					userId: 'a',
+					householdId: 'home',
+					base: orphanBase,
+					local: planWriter,
+					etag: 'etag-1',
+					createdAt: reverseOrder ? 20 : 10,
+					updatedAt: reverseOrder ? 20 : 10,
+					writerId: reverseOrder ? 'z-plan' : 'a-plan'
+				},
+				keys: []
+			},
+			{
+				writerId: reverseOrder ? 'a-delete' : 'z-delete',
+				pending: {
+					userId: 'a',
+					householdId: 'home',
+					base: orphanBase,
+					local: deleteWriter,
+					etag: 'etag-1',
+					createdAt: reverseOrder ? 10 : 20,
+					updatedAt: reverseOrder ? 10 : 20,
+					writerId: reverseOrder ? 'a-delete' : 'z-delete'
+				},
+				keys: []
+			}
+		];
+
+		const orphanPreview = mergePendingKitchenJournal(orphanRecords, structuredClone(orphanBase));
+		assert.ok(
+			orphanPreview.conflicts.some(
+				(item) =>
+					item.path === 'kitchen.meals[planned-orphan].recipeId' &&
+					typeof item.local === 'string' &&
+					item.local.startsWith('Meal planned;') &&
+					typeof item.remote === 'string' &&
+					item.remote.includes(deletedRecipeTitle)
+			)
+		);
+		assert.ok(orphanPreview.state.meals.some((meal) => meal.id === 'planned-orphan'));
+		assert.ok(orphanPreview.state.recipes.some((item) => item.id === deletedRecipeId));
+
+		const orphanRemoteChoice = mergePendingKitchenJournal(
+			orphanRecords,
+			structuredClone(orphanBase),
+			'remote'
+		);
+		assert.equal(
+			orphanRemoteChoice.state.meals.some((meal) => meal.id === 'planned-orphan'),
+			false
+		);
+	}
+
+	// Multi-writer prefer sync rejects stale server ETag without PUT and recomputes conflicts.
+	let puts = 0;
+	const newerRemote = structuredClone(base);
+	newerRemote.preferences.allergies = 'sesame';
+	const staleMultiWriter = await syncPendingKitchenJournal(
+		deductionRecords,
+		{
+			identity: { userId: 'a', householdId: 'home' },
+			get: async () => ({
+				state: structuredClone(newerRemote),
+				etag: 'etag-3',
+				userId: 'a',
+				householdId: 'home'
+			}),
+			put: async (state) => {
+				puts += 1;
+				return { state, etag: 'etag-4' };
+			}
+		},
+		'local',
+		'etag-2'
+	);
+	assert.equal(puts, 0);
+	assert.equal(staleMultiWriter.saved, false);
+	assert.equal(staleMultiWriter.staleEtag, true);
+	assert.equal(staleMultiWriter.etag, 'etag-3');
+	assert.deepEqual(staleMultiWriter.conflicts, [
+		{
+			path: 'kitchen.pantry[flour].quantity',
+			local: 1,
+			remote: 2
+		}
+	]);
+});
+
+test('mergePendingKitchenJournal scales linearly across 16 writers on a 308.32 KiB kitchen fixture', () => {
+	const fixture = createNewUserState();
+	fixture.pantry = Array.from({ length: 400 }, (_, i) => ({
+		id: `pantry-${i}`,
+		name: `Pantry staple ${i}`,
+		quantity: (i % 10) + 1,
+		unit: 'cup',
+		category: 'Pantry',
+		...(i % 2 === 0 ? { expires: '2027-06-01' } : {})
+	}));
+	fixture.recipes = Array.from({ length: 30 }, (_, r) => ({
+		...fixture.recipes[0],
+		id: `recipe-${r}`,
+		title: `Recipe #${r}`,
+		description: 'Rich seasonal stew '.repeat(380)
+	}));
+	fixture.meals = Array.from({ length: 24 }, (_, m) => ({
+		id: `meal-${m}`,
+		date: '2026-12-10',
+		slot: 'Dinner',
+		recipeId: `recipe-${m % fixture.recipes.length}`,
+		servings: 2
+	}));
+	fixture.shopping = Array.from({ length: 50 }, (_, s) => ({
+		id: `shop-${s}`,
+		name: `Shopping item ${s}`,
+		quantity: 1,
+		unit: 'piece',
+		checked: false
+	}));
+	const currentBytes = Buffer.byteLength(JSON.stringify(fixture), 'utf8');
+	if (currentBytes < 315_720) {
+		fixture.recipes[0].description += 'x'.repeat(315_720 - currentBytes);
+	}
+	assert.equal(isKitchenState(fixture), true);
+
+	const buildRecords = (count: number): PendingJournalRecord[] =>
+		Array.from({ length: count }, (_, idx) => {
+			const local = structuredClone(fixture);
+			local.pantry[idx].quantity += 5;
+			local.shopping[idx].checked = true;
+			return {
+				writerId: `writer-${String(idx).padStart(2, '0')}`,
+				pending: {
+					userId: 'scale-u',
+					householdId: 'scale-h',
+					base: structuredClone(fixture),
+					local,
+					etag: 'etag-1',
+					createdAt: 1000 + idx,
+					updatedAt: 1000 + idx,
+					writerId: `writer-${String(idx).padStart(2, '0')}`,
+					writeId: `w-${idx}`
+				},
+				keys: []
+			};
+		});
+
+	const remote = structuredClone(fixture);
+	remote.pantry[399].quantity = 99;
+	const records16 = buildRecords(16);
+
+	const start = performance.now();
+	const merged = mergePendingKitchenJournal(records16, remote);
+	const elapsedMs = performance.now() - start;
+
+	assert.equal(merged.conflicts.length, 0);
+	for (let idx = 0; idx < 16; idx += 1) {
+		assert.equal(merged.state.pantry[idx].quantity, fixture.pantry[idx].quantity + 5);
+		assert.equal(merged.state.shopping[idx].checked, true);
+	}
+	assert.equal(merged.state.pantry[399].quantity, 99);
+	assert.ok(
+		elapsedMs < 500,
+		`Expected 16-writer 308.32 KiB journal merge under 500ms, got ${elapsedMs.toFixed(2)}ms`
+	);
+});
+
+test('jsonEqual ignores key order and undefined properties while preserving JSON null/array/number/toJSON semantics', () => {
+	// Key order differs from JSON.stringify, while representing the same JSON object.
+	const orderedA = { id: 'p-1', name: 'flour', quantity: 4, nested: { a: 1, b: 2 } };
+	const orderedB = { nested: { b: 2, a: 1 }, quantity: 4, name: 'flour', id: 'p-1' };
+	assert.notEqual(JSON.stringify(orderedA), JSON.stringify(orderedB));
+	assert.equal(jsonEqual(orderedA, orderedB), true);
+
+	// Undefined object properties match omitted properties, but never null or false.
+	const withUndefined = { id: 'r-1', rating: undefined, notes: undefined };
+	const omitted = { id: 'r-1' };
+	assert.equal(jsonEqual(withUndefined, omitted), true);
+	assert.equal(jsonEqual(omitted, withUndefined), true);
+	assert.equal(jsonEqual(withUndefined, { id: 'r-1', rating: null }), false);
+	assert.equal(jsonEqual(withUndefined, { id: 'r-1', rating: false }), false);
+
+	// Arrays and non-finite numbers follow JSON serialization (undefined/NaN/Infinity -> null, -0 === 0).
+	assert.equal(
+		jsonEqual([1, undefined, NaN, Infinity, -Infinity], [1, null, null, null, null]),
+		true
+	);
+	assert.equal(jsonEqual({ count: -0, bad: NaN }, { count: 0, bad: null }), true);
+	assert.equal(jsonEqual([1, 2], [2, 1]), false);
+
+	// Objects with toJSON (such as Date) compare their JSON representation, and Object.prototype keys never collide.
+	assert.equal(jsonEqual(new Date(1_000), new Date(2_000)), false);
+	assert.equal(jsonEqual(new Date('2026-10-22T00:00:00.000Z'), '2026-10-22T00:00:00.000Z'), true);
+	assert.equal(jsonEqual({ toString: 'custom' }, {}), false);
+	assert.equal(jsonEqual({}, { constructor: 'custom' }), false);
+
+	// Reordered keys and undefined optional fields do not manufacture diffs in mergeKitchenStates.
+	const base = createNewUserState();
+	base.pantry = [{ id: 'flour', name: 'flour', quantity: 4, unit: 'cup', category: 'Pantry' }];
+	const localReordered = structuredClone(base);
+	localReordered.pantry = [
+		{
+			category: 'Pantry',
+			unit: 'cup',
+			quantity: 4,
+			name: 'flour',
+			id: 'flour',
+			expires: undefined
+		}
+	];
+	const remoteEdited = structuredClone(base);
+	remoteEdited.pantry[0].quantity = 2;
+	const merged = mergeKitchenStates(base, localReordered, remoteEdited);
+	assert.equal(merged.conflicts.length, 0);
+	assert.equal(merged.state.pantry[0].quantity, 2);
+});
+
+test('leftover folded ancestors compose without concurrentPantryQuantity conflicts while preserving newer slot writes', () => {
+	const base = createNewUserState();
+	base.pantry = [{ id: 'flour', name: 'flour', quantity: 4, unit: 'cup', category: 'Pantry' }];
+
+	const stepOne = structuredClone(base);
+	stepOne.pantry[0].quantity = 3;
+	const ancestor = journalRecord('z-ancestor', base, stepOne, 1_000);
+
+	// Compacted record written at the same timestamp with lexicographically smaller writerId ('a-compacted' < 'z-ancestor')
+	const stepTwo = structuredClone(stepOne);
+	stepTwo.pantry.push({ id: 'rice', name: 'rice', quantity: 1, unit: 'bag', category: 'Pantry' });
+	const compacted = journalRecord('a-compacted', base, stepTwo, 1_000);
+	compacted.pending.foldedFrom = [
+		{
+			writerId: ancestor.writerId,
+			writeId: ancestor.pending.writeId,
+			updatedAt: ancestor.pending.updatedAt,
+			createdAt: ancestor.pending.createdAt
+		}
+	];
+
+	assert.deepEqual(
+		filterUnfoldedJournalRecords([ancestor, compacted]).map((item) => item.writerId),
+		['a-compacted']
+	);
+	const composed = composePendingKitchenJournal([ancestor, compacted]);
+	assert.ok(composed);
+	assert.equal(composed.conflicts.length, 0);
+	assert.equal(composed.local.pantry.find((item) => item.id === 'flour')?.quantity, 3);
+	assert.ok(composed.local.pantry.some((item) => item.id === 'rice'));
+
+	// If z-ancestor later writes a newer version (different writeId), that newer write is not treated as folded.
+	const newerAncestorState = structuredClone(stepOne);
+	newerAncestorState.shopping.push({
+		id: 'tea',
+		name: 'tea',
+		quantity: 1,
+		unit: 'box',
+		checked: false
+	});
+	const newerWrite = journalRecord('z-ancestor', stepOne, newerAncestorState, 1_001);
+	const withNewer = mergePendingKitchenJournal([newerWrite, compacted], base);
+	assert.equal(withNewer.conflicts.length, 0);
+	assert.deepEqual(
+		withNewer.state.shopping.map((item) => item.id),
+		['tea']
+	);
+});
+
+test('composePendingKitchenJournal and mergePendingKitchenJournal share orphaned-meal protection across cross-tab recipe deletion', () => {
+	const base = createNewUserState();
+	const deletedRecipe = structuredClone(base);
+	deletedRecipe.recipes.shift();
+
+	const plannedMeal = structuredClone(base);
+	plannedMeal.meals.push({
+		id: 'dinner',
+		date: '2026-10-22',
+		slot: 'Dinner',
+		recipeId: base.recipes[0].id,
+		servings: 2
+	});
+
+	const records = [
+		journalRecord('tab-delete', base, deletedRecipe, 10),
+		journalRecord('tab-plan', base, plannedMeal, 20)
+	];
+	const composed = composePendingKitchenJournal(records);
+	assert.ok(composed);
+	assert.equal(composed.conflicts.length, 1);
+	assert.equal(composed.conflicts[0].path, 'kitchen.meals[dinner].recipeId');
+
+	const mergedKeepLocal = mergePendingKitchenJournal(records, deletedRecipe, 'local');
+	assert.equal(mergedKeepLocal.state.meals.length, 1);
+	assert.ok(mergedKeepLocal.state.recipes.some((item) => item.id === base.recipes[0].id));
+
+	const mergedKeepRemote = mergePendingKitchenJournal(records, deletedRecipe, 'remote');
+	assert.equal(mergedKeepRemote.state.meals.length, 0);
+});
+
+test('same-timestamp meal deletion after peer creation and concurrent shopping edit never resurrects the meal', () => {
+	const s0 = createInitialState();
+	s0.meals = [];
+	s0.shopping = [];
+
+	// Peer P adds a shopping item at t = 5000.
+	const peerLocal = structuredClone(s0);
+	peerLocal.shopping.push({
+		id: 'milk',
+		name: 'Milk',
+		quantity: 1,
+		unit: 'bottle',
+		checked: false
+	});
+
+	// Writer M plans a meal at t = 5000.
+	const mealAdded = structuredClone(s0);
+	mealAdded.meals.push({
+		id: 'meal-dinner',
+		date: '2026-11-04',
+		slot: 'Dinner',
+		recipeId: s0.recipes[0].id,
+		servings: 2
+	});
+
+	// Writer A ('writer-a' < 'writer-m' < 'writer-p') sees both Peer P and Writer M at t = 5000 and deletes the meal.
+	const bothVisible = structuredClone(mealAdded);
+	bothVisible.shopping = structuredClone(peerLocal.shopping);
+	const mealDeleted = structuredClone(bothVisible);
+	mealDeleted.meals = [];
+
+	const records = [
+		journalRecord('writer-a', bothVisible, mealDeleted, 5_000),
+		journalRecord('writer-m', s0, mealAdded, 5_000),
+		journalRecord('writer-p', s0, peerLocal, 5_000)
+	];
+	const composed = composePendingKitchenJournal(records);
+	assert.ok(composed);
+	assert.equal(composed.conflicts.length, 0);
+	assert.deepEqual(composed.local.meals, []);
+	assert.deepEqual(
+		composed.local.shopping.map((item) => item.id),
+		['milk']
+	);
+});
+
+test('orphaned meal reconciliation restores a shared deleted recipe once when multiple meals reference it', () => {
+	const base = createInitialState();
+	const sharedRecipe = base.recipes[0];
+	base.meals = [
+		{ id: 'meal-lunch', date: '2026-11-04', slot: 'Lunch', recipeId: sharedRecipe.id, servings: 2 },
+		{
+			id: 'meal-dinner',
+			date: '2026-11-04',
+			slot: 'Dinner',
+			recipeId: sharedRecipe.id,
+			servings: 3
+		}
+	];
+	const local = structuredClone(base);
+	local.recipes = local.recipes.filter((recipe) => recipe.id !== sharedRecipe.id);
+	local.meals = [];
+
+	const remote = structuredClone(base);
+	remote.meals[0].servings = 4;
+	remote.meals[1].servings = 5;
+
+	const single = mergeKitchenStates(base, local, remote);
+	assert.equal(single.state.recipes.filter((recipe) => recipe.id === sharedRecipe.id).length, 1);
+	assert.equal(isKitchenState(single.state), true);
+
+	const journalMerged = mergePendingKitchenJournal(
+		[journalRecord('writer-del', base, local, 100)],
+		remote
+	);
+	assert.equal(
+		journalMerged.state.recipes.filter((recipe) => recipe.id === sharedRecipe.id).length,
+		1
+	);
+	assert.equal(isKitchenState(journalMerged.state), true);
+});
+
+test('property: sequential multi-writer meal and shopping journals match single-delta merges across 200 seeds', () => {
+	const writerPool = ['writer-z', 'writer-a', 'writer-m', 'writer-b', 'writer-q', 'writer-c'];
+	for (let seed = 1; seed <= 200; seed += 1) {
+		const rng = createSeededRng(seed * 977);
+		const s0 = createMealShoppingSeedState(rng);
+		const stepCount = 3 + Math.floor(rng() * 4);
+		const sameTimestamp = seed % 2 === 0;
+		const states: AppState[] = [s0];
+		for (let i = 0; i < stepCount; i += 1) {
+			let candidate = mutateMealsAndShoppingStep(states[states.length - 1], s0, rng, true);
+			// At identical timestamps without foldedFrom metadata, an exact A -> B -> A full-snapshot
+			// cycle is symmetric with B -> A -> B; monotonic timestamps test full state cycles, while
+			// same-timestamp seeds test causal ordering across distinct states (including field reverts).
+			if (sameTimestamp) {
+				for (let retry = 0; retry < 5; retry += 1) {
+					const revisitsPrior = states
+						.slice(0, -1)
+						.some((prior) => jsonEqual(prior, candidate) && !jsonEqual(states.at(-1), candidate));
+					if (!revisitsPrior) break;
+					candidate = mutateMealsAndShoppingStep(states[states.length - 1], s0, rng, true);
+				}
+				if (
+					states
+						.slice(0, -1)
+						.some((prior) => jsonEqual(prior, candidate) && !jsonEqual(states.at(-1), candidate))
+				) {
+					continue;
+				}
+			}
+			states.push(candidate);
+		}
+		const actualSteps = states.length - 1;
+		if (!actualSteps) continue;
+		const sk = states[states.length - 1];
+		const records: PendingJournalRecord[] = [];
+		for (let i = 0; i < actualSteps; i += 1) {
+			const writerId = writerPool[i % writerPool.length];
+			const ts = sameTimestamp ? 5_000 : 5_000 + i * 10;
+			records.push(journalRecord(writerId, states[i], states[i + 1], ts));
+		}
+		// Present records in shuffled order when timestamps are distinct or tied to exercise causal ordering.
+		const shuffled = [...records].sort(() => rng() - 0.5);
+
+		const composed = composePendingKitchenJournal(shuffled);
+		assert.ok(composed, `seed ${seed}: expected non-null composed journal`);
+		assert.equal(
+			composed.conflicts.length,
+			0,
+			`seed ${seed}: sequential chain had local conflicts`
+		);
+		assertSameIdCollection(composed.local.recipes, sk.recipes, `seed ${seed} composed recipes`);
+		assertSameIdCollection(composed.local.meals, sk.meals, `seed ${seed} composed meals`);
+		assertSameIdCollection(composed.local.shopping, sk.shopping, `seed ${seed} composed shopping`);
+		assertNoOrphanedMeals(composed.local);
+
+		// Diverge remote state (including intermediate-state collisions every 5th seed).
+		const remote =
+			seed % 5 === 0
+				? structuredClone(states[1])
+				: mutateMealsAndShoppingStep(mutateMealsAndShoppingStep(s0, s0, rng, true), s0, rng, true);
+
+		for (const prefer of [undefined, 'local', 'remote'] as const) {
+			const fromJournal = mergePendingKitchenJournal(shuffled, remote, prefer);
+			const fromSingleDelta = mergeKitchenStates(s0, sk, remote, prefer);
+			assert.equal(
+				isKitchenState(fromJournal.state),
+				true,
+				`seed ${seed} (${prefer}) invalid state`
+			);
+			assertNoOrphanedMeals(fromJournal.state);
+			assertSameIdCollection(
+				fromJournal.state.recipes,
+				fromSingleDelta.state.recipes,
+				`seed ${seed} (${prefer}) merged recipes`
+			);
+			assertSameIdCollection(
+				fromJournal.state.meals,
+				fromSingleDelta.state.meals,
+				`seed ${seed} (${prefer}) merged meals`
+			);
+			assertSameIdCollection(
+				fromJournal.state.shopping,
+				fromSingleDelta.state.shopping,
+				`seed ${seed} (${prefer}) merged shopping`
+			);
+			const sortConflicts = (items: typeof fromJournal.conflicts) =>
+				[...items].sort((a, b) => a.path.localeCompare(b.path));
+			assert.equal(
+				jsonEqual(sortConflicts(fromJournal.conflicts), sortConflicts(fromSingleDelta.conflicts)),
+				true,
+				`seed ${seed} (${prefer}) conflict mismatch`
+			);
+		}
+	}
+});
+
+test('property: concurrent and folded multi-writer meal and shopping DAGs preserve schema and orphan invariants across 150 seeds', async () => {
+	for (let seed = 1; seed <= 150; seed += 1) {
+		const rng = createSeededRng(seed * 1_301 + 17);
+		const s0 = createMealShoppingSeedState(rng);
+		const branchA1 = mutateMealsAndShoppingStep(s0, s0, rng, true);
+		const branchA2 = mutateMealsAndShoppingStep(branchA1, s0, rng, true);
+		const branchB1 = mutateMealsAndShoppingStep(s0, s0, rng, true);
+		const remote = mutateMealsAndShoppingStep(s0, s0, rng, true);
+
+		const recA1 = journalRecord('tab-a1', s0, branchA1, 100);
+		const recCompactedA = journalRecord('tab-a2', s0, branchA2, 110);
+		recCompactedA.pending.foldedFrom = [
+			{
+				writerId: recA1.writerId,
+				writeId: recA1.pending.writeId,
+				updatedAt: recA1.pending.updatedAt,
+				createdAt: recA1.pending.createdAt
+			}
+		];
+		const recB1 = journalRecord('tab-b1', s0, branchB1, 105);
+
+		// Including leftover folded ancestor recA1 must be idempotent with [recCompactedA, recB1].
+		const withoutFolded = [recCompactedA, recB1];
+		const withFolded = [recA1, recCompactedA, recB1];
+
+		for (const prefer of [undefined, 'local', 'remote'] as const) {
+			const mergedClean = mergePendingKitchenJournal(withoutFolded, remote, prefer);
+			const mergedWithLeftover = mergePendingKitchenJournal(withFolded, remote, prefer);
+			assert.equal(isKitchenState(mergedClean.state), true, `seed ${seed} (${prefer}) invalid`);
+			assertNoOrphanedMeals(mergedClean.state);
+			assert.equal(
+				jsonEqual(mergedClean, mergedWithLeftover),
+				true,
+				`seed ${seed} (${prefer}) leftover folded ancestor changed merge output`
+			);
+		}
+
+		// Syncing with explicit preference must always upload a valid state without orphaned meals.
+		const choice = seed % 2 === 0 ? 'local' : 'remote';
+		let uploaded: AppState | null = null;
+		const synced = await syncPendingKitchenJournal(
+			withFolded,
+			{
+				identity: { userId: 'a', householdId: 'home' },
+				get: async () => ({
+					state: structuredClone(remote),
+					etag: 'etag-r',
+					userId: 'a',
+					householdId: 'home'
+				}),
+				put: async (state) => {
+					uploaded = validateKitchenState(state);
+					assert.ok(uploaded, `seed ${seed}: uploaded state failed schema validation`);
+					assertNoOrphanedMeals(uploaded);
+					return { state: structuredClone(uploaded), etag: 'etag-next' };
+				}
+			},
+			choice,
+			'etag-r'
+		);
+		assert.equal(synced.saved, true);
+		assert.ok(uploaded);
+	}
+});
+
+test('readPendingJournal isolates cached slot snapshots from caller mutations', () => {
+	const values = new Map<string, string>();
+	const storage = {
+		get length() {
+			return values.size;
+		},
+		key: (index: number) => [...values.keys()][index] ?? null,
+		getItem: (key: string) => values.get(key) ?? null,
+		setItem: (key: string, value: string) => {
+			values.set(key, value);
+		},
+		removeItem: (key: string) => {
+			values.delete(key);
+		}
+	};
+	const slotUser = {
+		id: 'cache-user',
+		householdId: 'cache-home',
+		name: 'Cache Chef',
+		email: 'cache@example.test'
+	};
+	const base = createNewUserState();
+	const local = structuredClone(base);
+	local.pantry.push({
+		id: 'olive-oil',
+		name: 'olive oil',
+		quantity: 2,
+		unit: 'bottle',
+		category: 'Pantry'
+	});
+	writePendingJournal(
+		storage,
+		{
+			userId: slotUser.id,
+			householdId: slotUser.householdId,
+			base,
+			local,
+			etag: 'etag-1',
+			createdAt: 10,
+			updatedAt: 10,
+			writerId: 'tab-cache',
+			writeId: 'w-1'
+		},
+		{ prevalidated: true }
+	);
+
+	const firstRead = readPendingJournal(storage, slotUser);
+	assert.equal(firstRead.records.length, 1);
+	firstRead.records[0].pending.local.pantry[0].quantity = 999;
+	firstRead.records[0].pending.base.preferences.maxTime = 5;
+
+	const secondRead = readPendingJournal(storage, slotUser);
+	assert.equal(secondRead.records.length, 1);
+	assert.equal(secondRead.records[0].pending.local.pantry[0].quantity, 2);
+	assert.equal(secondRead.records[0].pending.base.preferences.maxTime, base.preferences.maxTime);
+});
+
 test('mergeKitchenStates merges disjoint prepTime and cookTime edits and reports field conflicts on concurrent edits', () => {
 	const base = createNewUserState();
 	base.recipes = [
@@ -2026,7 +3070,9 @@ test('both branches consuming the last unit surface a meaningful conflict, keep 
 					householdId: user.householdId
 				}),
 				put: async (state, etag) => {
-					assert.equal(etag, 'etag-2');
+					if (etag !== serverEtag) {
+						throw Object.assign(new Error('Precondition failed'), { status: 412 });
+					}
 					const validated = validateKitchenState(state);
 					assert.ok(validated);
 					puts += 1;
@@ -2358,531 +3404,6 @@ test('edited shopping items validate and converge cleanly across three-way merge
 	assert.equal(mergedWithPlanRefresh.state.shopping[0].quantity, 0.123456);
 	assert.equal(mergedWithPlanRefresh.state.shopping[0].unit, 'bag');
 	assert.equal(mergedWithPlanRefresh.state.shopping[0].customized, true);
-});
-
-test('jsonEqual ignores key order and undefined properties while preserving JSON null/array/number/toJSON semantics', () => {
-	// Key order differs from JSON.stringify, while representing the same JSON object.
-	const orderedA = { id: 'p-1', name: 'flour', quantity: 4, nested: { a: 1, b: 2 } };
-	const orderedB = { nested: { b: 2, a: 1 }, quantity: 4, name: 'flour', id: 'p-1' };
-	assert.notEqual(JSON.stringify(orderedA), JSON.stringify(orderedB));
-	assert.equal(jsonEqual(orderedA, orderedB), true);
-
-	// Undefined object properties match omitted properties, but never null or false.
-	const withUndefined = { id: 'r-1', rating: undefined, notes: undefined };
-	const omitted = { id: 'r-1' };
-	assert.equal(jsonEqual(withUndefined, omitted), true);
-	assert.equal(jsonEqual(omitted, withUndefined), true);
-	assert.equal(jsonEqual(withUndefined, { id: 'r-1', rating: null }), false);
-	assert.equal(jsonEqual(withUndefined, { id: 'r-1', rating: false }), false);
-
-	// Arrays and non-finite numbers follow JSON serialization (undefined/NaN/Infinity -> null, -0 === 0).
-	assert.equal(
-		jsonEqual([1, undefined, NaN, Infinity, -Infinity], [1, null, null, null, null]),
-		true
-	);
-	assert.equal(jsonEqual({ count: -0, bad: NaN }, { count: 0, bad: null }), true);
-	assert.equal(jsonEqual([1, 2], [2, 1]), false);
-
-	// Objects with toJSON (such as Date) compare their JSON representation, and Object.prototype keys never collide.
-	assert.equal(jsonEqual(new Date(1_000), new Date(2_000)), false);
-	assert.equal(jsonEqual(new Date('2026-10-22T00:00:00.000Z'), '2026-10-22T00:00:00.000Z'), true);
-	assert.equal(jsonEqual({ toString: 'custom' }, {}), false);
-	assert.equal(jsonEqual({}, { constructor: 'custom' }), false);
-
-	// Reordered keys and undefined optional fields do not manufacture diffs in mergeKitchenStates.
-	const base = createNewUserState();
-	base.pantry = [{ id: 'flour', name: 'flour', quantity: 4, unit: 'cup', category: 'Pantry' }];
-	const localReordered = structuredClone(base);
-	localReordered.pantry = [
-		{
-			category: 'Pantry',
-			unit: 'cup',
-			quantity: 4,
-			name: 'flour',
-			id: 'flour',
-			expires: undefined
-		}
-	];
-	const remoteEdited = structuredClone(base);
-	remoteEdited.pantry[0].quantity = 2;
-	const merged = mergeKitchenStates(base, localReordered, remoteEdited);
-	assert.equal(merged.conflicts.length, 0);
-	assert.equal(merged.state.pantry[0].quantity, 2);
-});
-
-test('leftover folded ancestors compose without concurrentPantryQuantity conflicts while preserving newer slot writes', () => {
-	const base = createNewUserState();
-	base.pantry = [{ id: 'flour', name: 'flour', quantity: 4, unit: 'cup', category: 'Pantry' }];
-
-	const stepOne = structuredClone(base);
-	stepOne.pantry[0].quantity = 3;
-	const ancestor = journalRecord('z-ancestor', base, stepOne, 1_000);
-
-	// Compacted record written at the same timestamp with lexicographically smaller writerId ('a-compacted' < 'z-ancestor')
-	const stepTwo = structuredClone(stepOne);
-	stepTwo.pantry.push({ id: 'rice', name: 'rice', quantity: 1, unit: 'bag', category: 'Pantry' });
-	const compacted = journalRecord('a-compacted', base, stepTwo, 1_000);
-	compacted.pending.foldedFrom = [
-		{
-			writerId: ancestor.writerId,
-			writeId: ancestor.pending.writeId,
-			updatedAt: ancestor.pending.updatedAt,
-			createdAt: ancestor.pending.createdAt
-		}
-	];
-
-	assert.deepEqual(
-		filterUnfoldedJournalRecords([ancestor, compacted]).map((item) => item.writerId),
-		['a-compacted']
-	);
-	const composed = composePendingKitchenJournal([ancestor, compacted]);
-	assert.ok(composed);
-	assert.equal(composed.conflicts.length, 0);
-	assert.equal(composed.local.pantry.find((item) => item.id === 'flour')?.quantity, 3);
-	assert.ok(composed.local.pantry.some((item) => item.id === 'rice'));
-
-	// If z-ancestor later writes a newer version (different writeId), that newer write is not treated as folded.
-	const newerAncestorState = structuredClone(stepOne);
-	newerAncestorState.shopping.push({
-		id: 'tea',
-		name: 'tea',
-		quantity: 1,
-		unit: 'box',
-		checked: false
-	});
-	const newerWrite = journalRecord('z-ancestor', stepOne, newerAncestorState, 1_001);
-	const withNewer = mergePendingKitchenJournal([newerWrite, compacted], base);
-	assert.equal(withNewer.conflicts.length, 0);
-	assert.deepEqual(
-		withNewer.state.shopping.map((item) => item.id),
-		['tea']
-	);
-});
-
-test('composePendingKitchenJournal and mergePendingKitchenJournal share orphaned-meal protection across cross-tab recipe deletion', () => {
-	const base = createNewUserState();
-	const deletedRecipe = structuredClone(base);
-	deletedRecipe.recipes.shift();
-
-	const plannedMeal = structuredClone(base);
-	plannedMeal.meals.push({
-		id: 'dinner',
-		date: '2026-10-22',
-		slot: 'Dinner',
-		recipeId: base.recipes[0].id,
-		servings: 2
-	});
-
-	const records = [
-		journalRecord('tab-delete', base, deletedRecipe, 10),
-		journalRecord('tab-plan', base, plannedMeal, 20)
-	];
-	const composed = composePendingKitchenJournal(records);
-	assert.ok(composed);
-	assert.equal(composed.conflicts.length, 1);
-	assert.equal(composed.conflicts[0].path, 'kitchen.meals[dinner].recipeId');
-
-	const mergedKeepLocal = mergePendingKitchenJournal(records, deletedRecipe, 'local');
-	assert.equal(mergedKeepLocal.state.meals.length, 1);
-	assert.ok(mergedKeepLocal.state.recipes.some((item) => item.id === base.recipes[0].id));
-
-	const mergedKeepRemote = mergePendingKitchenJournal(records, deletedRecipe, 'remote');
-	assert.equal(mergedKeepRemote.state.meals.length, 0);
-});
-
-function createSeededRng(seed: number): () => number {
-	let state = seed >>> 0;
-	return () => {
-		state = (state + 0x6d2b79f5) >>> 0;
-		let t = Math.imul(state ^ (state >>> 15), 1 | state);
-		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-	};
-}
-
-function pick<T>(items: readonly T[], rng: () => number): T {
-	return items[Math.floor(rng() * items.length)];
-}
-
-const PROPERTY_DATES = ['2026-11-02', '2026-11-03', '2026-11-04', '2026-11-05', '2026-11-06'];
-const PROPERTY_SLOTS = ['Breakfast', 'Lunch', 'Dinner'] as const;
-const PROPERTY_UNITS = ['cup', 'piece', 'tbsp', 'lb'] as const;
-const PROPERTY_MEAL_IDS = ['meal-0', 'meal-1', 'meal-2', 'meal-3', 'meal-4', 'meal-5'];
-const PROPERTY_SHOP_IDS = ['shop-0', 'shop-1', 'shop-2', 'shop-3', 'shop-4', 'shop-5'];
-const EXTRA_RECIPE_IDS = ['prop-recipe-4', 'prop-recipe-5'];
-
-function makePropertyRecipe(template: Recipe, id: string, titleSuffix: string): Recipe {
-	return {
-		...structuredClone(template),
-		id,
-		title: `Property ${titleSuffix}`,
-		saved: true,
-		sampleSaved: false
-	};
-}
-
-function createMealShoppingSeedState(rng: () => number): AppState {
-	const starter = createInitialState();
-	const state = createNewUserState();
-	state.recipes = [0, 1, 2, 3].map((index) =>
-		makePropertyRecipe(
-			starter.recipes[index % starter.recipes.length],
-			`prop-recipe-${index}`,
-			`${index}`
-		)
-	);
-	const initialMeals = Math.floor(rng() * 3);
-	for (let i = 0; i < initialMeals; i += 1) {
-		const id = PROPERTY_MEAL_IDS[i];
-		const recipe = pick(state.recipes, rng);
-		state.meals.push({
-			id,
-			date: pick(PROPERTY_DATES, rng),
-			slot: pick(PROPERTY_SLOTS, rng),
-			recipeId: recipe.id,
-			servings: 1 + Math.floor(rng() * 4)
-		});
-	}
-	const initialShop = Math.floor(rng() * 3);
-	for (let i = 0; i < initialShop; i += 1) {
-		const id = PROPERTY_SHOP_IDS[i];
-		state.shopping.push({
-			id,
-			name: `Item ${i}`,
-			quantity: 1 + Math.floor(rng() * 5),
-			unit: pick(PROPERTY_UNITS, rng),
-			checked: rng() < 0.3,
-			...(rng() < 0.4 ? { sourceKey: `week:2026-11-02:${id}` } : {})
-		});
-	}
-	return state;
-}
-
-function mutateMealsAndShoppingStep(
-	current: AppState,
-	baseline: AppState,
-	rng: () => number,
-	allowRecipeDelete = true
-): AppState {
-	const next = structuredClone(current);
-	const ops = 1 + Math.floor(rng() * 3);
-	for (let step = 0; step < ops; step += 1) {
-		const action = Math.floor(rng() * 10);
-		if (action <= 1) {
-			// Plan or replace a meal for an available recipe.
-			if (!next.recipes.length) continue;
-			const mealId = pick(PROPERTY_MEAL_IDS, rng);
-			const recipe = pick(next.recipes, rng);
-			const meal: Meal = {
-				id: mealId,
-				date: pick(PROPERTY_DATES, rng),
-				slot: pick(PROPERTY_SLOTS, rng),
-				recipeId: recipe.id,
-				servings: 1 + Math.floor(rng() * 6),
-				...(rng() < 0.25
-					? {
-							completedAt: `2026-11-0${2 + Math.floor(rng() * 5)}T18:00:00.000Z`,
-							leftoverServings: Math.floor(rng() * 3)
-						}
-					: {})
-			};
-			const existingIndex = next.meals.findIndex((entry) => entry.id === mealId);
-			if (existingIndex === -1) next.meals.push(meal);
-			else next.meals[existingIndex] = meal;
-		} else if (action === 2 && next.meals.length) {
-			// Update meal servings/slot/completion/leftovers.
-			const target = pick(next.meals, rng);
-			const kind = Math.floor(rng() * 3);
-			if (kind === 0) {
-				target.servings = 1 + (((target.servings ?? 2) % 6) + 1);
-			} else if (kind === 1) {
-				target.slot = pick(PROPERTY_SLOTS, rng);
-				target.date = pick(PROPERTY_DATES, rng);
-			} else {
-				target.completedAt = '2026-11-06T19:30:00.000Z';
-				target.leftoverServings = ((target.leftoverServings ?? 0) + 1) % 4;
-			}
-		} else if (action === 3 && next.meals.length) {
-			// Delete a meal.
-			const removeIndex = Math.floor(rng() * next.meals.length);
-			next.meals.splice(removeIndex, 1);
-		} else if (action === 4) {
-			// Revert a meal back to baseline state (if its recipe still exists).
-			const mealId = pick(PROPERTY_MEAL_IDS, rng);
-			const baseMeal = baseline.meals.find((entry) => entry.id === mealId);
-			const idx = next.meals.findIndex((entry) => entry.id === mealId);
-			if (!baseMeal) {
-				if (idx !== -1) next.meals.splice(idx, 1);
-			} else if (next.recipes.some((recipe) => recipe.id === baseMeal.recipeId)) {
-				if (idx === -1) next.meals.push(structuredClone(baseMeal));
-				else next.meals[idx] = structuredClone(baseMeal);
-			}
-		} else if (action === 5) {
-			// Add a recipe (and sometimes plan a meal for it).
-			const extraId = pick(EXTRA_RECIPE_IDS, rng);
-			if (!next.recipes.some((recipe) => recipe.id === extraId)) {
-				const template = createInitialState().recipes[0];
-				next.recipes.push(makePropertyRecipe(template, extraId, extraId));
-				if (rng() < 0.6) {
-					const mealId = pick(PROPERTY_MEAL_IDS, rng);
-					const planned: Meal = {
-						id: mealId,
-						date: pick(PROPERTY_DATES, rng),
-						slot: pick(PROPERTY_SLOTS, rng),
-						recipeId: extraId,
-						servings: 2
-					};
-					const idx = next.meals.findIndex((entry) => entry.id === mealId);
-					if (idx === -1) next.meals.push(planned);
-					else next.meals[idx] = planned;
-				}
-			}
-		} else if (action === 6 && allowRecipeDelete && next.recipes.length > 2) {
-			// Delete a recipe and locally drop any meals referencing it.
-			const removable = next.recipes[Math.floor(rng() * next.recipes.length)];
-			next.recipes = next.recipes.filter((recipe) => recipe.id !== removable.id);
-			next.meals = next.meals.filter((meal) => meal.recipeId !== removable.id);
-		} else if (action === 7) {
-			// Add or update a shopping item.
-			const shopId = pick(PROPERTY_SHOP_IDS, rng);
-			const existing = next.shopping.find((item) => item.id === shopId);
-			if (!existing) {
-				next.shopping.push({
-					id: shopId,
-					name: `Ingredient ${shopId}`,
-					quantity: 1 + Math.floor(rng() * 6),
-					unit: pick(PROPERTY_UNITS, rng),
-					checked: rng() < 0.5,
-					...(rng() < 0.4 ? { sourceKey: `auto:${shopId}` } : {})
-				});
-			} else {
-				if (rng() < 0.5) existing.checked = !existing.checked;
-				else existing.quantity = Math.max(0.5, Math.round((existing.quantity + 1.5) * 10) / 10);
-			}
-		} else if (action === 8 && next.shopping.length) {
-			// Delete a shopping item.
-			next.shopping.splice(Math.floor(rng() * next.shopping.length), 1);
-		} else {
-			// Revert a shopping item back to baseline state.
-			const shopId = pick(PROPERTY_SHOP_IDS, rng);
-			const baseShop = baseline.shopping.find((item) => item.id === shopId);
-			const idx = next.shopping.findIndex((item) => item.id === shopId);
-			if (!baseShop) {
-				if (idx !== -1) next.shopping.splice(idx, 1);
-			} else if (idx === -1) {
-				next.shopping.push(structuredClone(baseShop));
-			} else {
-				next.shopping[idx] = structuredClone(baseShop);
-			}
-		}
-	}
-	assert.equal(isKitchenState(next), true);
-	return next;
-}
-
-function assertSameIdCollection(
-	actual: Array<{ id: string }>,
-	expected: Array<{ id: string }>,
-	label: string
-): void {
-	assert.equal(
-		new Set(actual.map((item) => item.id)).size,
-		actual.length,
-		`${label} must have unique IDs`
-	);
-	assert.equal(actual.length, expected.length, `${label} length mismatch`);
-	const expectedById = new Map(expected.map((item) => [item.id, item]));
-	for (const item of actual) {
-		assert.equal(jsonEqual(item, expectedById.get(item.id)), true, `${label}[${item.id}] mismatch`);
-	}
-}
-
-function assertNoOrphanedMeals(state: AppState): void {
-	const recipeIds = new Set(state.recipes.map((recipe) => recipe.id));
-	for (const meal of state.meals) {
-		assert.ok(
-			!meal.recipeId || recipeIds.has(meal.recipeId),
-			`Meal ${meal.id} references missing recipe ${meal.recipeId}`
-		);
-	}
-}
-
-test('same-timestamp meal deletion after peer creation and concurrent shopping edit never resurrects the meal', () => {
-	const s0 = createInitialState();
-	s0.meals = [];
-	s0.shopping = [];
-
-	// Peer P adds a shopping item at t = 5000.
-	const peerLocal = structuredClone(s0);
-	peerLocal.shopping.push({
-		id: 'milk',
-		name: 'Milk',
-		quantity: 1,
-		unit: 'bottle',
-		checked: false
-	});
-
-	// Writer M plans a meal at t = 5000.
-	const mealAdded = structuredClone(s0);
-	mealAdded.meals.push({
-		id: 'meal-dinner',
-		date: '2026-11-04',
-		slot: 'Dinner',
-		recipeId: s0.recipes[0].id,
-		servings: 2
-	});
-
-	// Writer A ('writer-a' < 'writer-m' < 'writer-p') sees both Peer P and Writer M at t = 5000 and deletes the meal.
-	const bothVisible = structuredClone(mealAdded);
-	bothVisible.shopping = structuredClone(peerLocal.shopping);
-	const mealDeleted = structuredClone(bothVisible);
-	mealDeleted.meals = [];
-
-	const records = [
-		journalRecord('writer-a', bothVisible, mealDeleted, 5_000),
-		journalRecord('writer-m', s0, mealAdded, 5_000),
-		journalRecord('writer-p', s0, peerLocal, 5_000)
-	];
-	const composed = composePendingKitchenJournal(records);
-	assert.ok(composed);
-	assert.equal(composed.conflicts.length, 0);
-	assert.deepEqual(composed.local.meals, []);
-	assert.deepEqual(
-		composed.local.shopping.map((item) => item.id),
-		['milk']
-	);
-});
-
-test('orphaned meal reconciliation restores a shared deleted recipe once when multiple meals reference it', () => {
-	const base = createInitialState();
-	const sharedRecipe = base.recipes[0];
-	base.meals = [
-		{ id: 'meal-lunch', date: '2026-11-04', slot: 'Lunch', recipeId: sharedRecipe.id, servings: 2 },
-		{
-			id: 'meal-dinner',
-			date: '2026-11-04',
-			slot: 'Dinner',
-			recipeId: sharedRecipe.id,
-			servings: 3
-		}
-	];
-	const local = structuredClone(base);
-	local.recipes = local.recipes.filter((recipe) => recipe.id !== sharedRecipe.id);
-	local.meals = [];
-
-	const remote = structuredClone(base);
-	remote.meals[0].servings = 4;
-	remote.meals[1].servings = 5;
-
-	const single = mergeKitchenStates(base, local, remote);
-	assert.equal(single.state.recipes.filter((recipe) => recipe.id === sharedRecipe.id).length, 1);
-	assert.equal(isKitchenState(single.state), true);
-
-	const journalMerged = mergePendingKitchenJournal(
-		[journalRecord('writer-del', base, local, 100)],
-		remote
-	);
-	assert.equal(
-		journalMerged.state.recipes.filter((recipe) => recipe.id === sharedRecipe.id).length,
-		1
-	);
-	assert.equal(isKitchenState(journalMerged.state), true);
-});
-
-test('property: sequential multi-writer meal and shopping journals match single-delta merges across 200 seeds', () => {
-	const writerPool = ['writer-z', 'writer-a', 'writer-m', 'writer-b', 'writer-q', 'writer-c'];
-	for (let seed = 1; seed <= 200; seed += 1) {
-		const rng = createSeededRng(seed * 977);
-		const s0 = createMealShoppingSeedState(rng);
-		const stepCount = 3 + Math.floor(rng() * 4);
-		const sameTimestamp = seed % 2 === 0;
-		const states: AppState[] = [s0];
-		for (let i = 0; i < stepCount; i += 1) {
-			let candidate = mutateMealsAndShoppingStep(states[states.length - 1], s0, rng, true);
-			// At identical timestamps without foldedFrom metadata, an exact A -> B -> A full-snapshot
-			// cycle is symmetric with B -> A -> B; monotonic timestamps test full state cycles, while
-			// same-timestamp seeds test causal ordering across distinct states (including field reverts).
-			if (sameTimestamp) {
-				for (let retry = 0; retry < 5; retry += 1) {
-					const revisitsPrior = states
-						.slice(0, -1)
-						.some((prior) => jsonEqual(prior, candidate) && !jsonEqual(states.at(-1), candidate));
-					if (!revisitsPrior) break;
-					candidate = mutateMealsAndShoppingStep(states[states.length - 1], s0, rng, true);
-				}
-				if (
-					states
-						.slice(0, -1)
-						.some((prior) => jsonEqual(prior, candidate) && !jsonEqual(states.at(-1), candidate))
-				) {
-					continue;
-				}
-			}
-			states.push(candidate);
-		}
-		const actualSteps = states.length - 1;
-		if (!actualSteps) continue;
-		const sk = states[states.length - 1];
-		const records: PendingJournalRecord[] = [];
-		for (let i = 0; i < actualSteps; i += 1) {
-			const writerId = writerPool[i % writerPool.length];
-			const ts = sameTimestamp ? 5_000 : 5_000 + i * 10;
-			records.push(journalRecord(writerId, states[i], states[i + 1], ts));
-		}
-		// Present records in shuffled order when timestamps are distinct or tied to exercise causal ordering.
-		const shuffled = [...records].sort(() => rng() - 0.5);
-
-		const composed = composePendingKitchenJournal(shuffled);
-		assert.ok(composed, `seed ${seed}: expected non-null composed journal`);
-		assert.equal(
-			composed.conflicts.length,
-			0,
-			`seed ${seed}: sequential chain had local conflicts`
-		);
-		assertSameIdCollection(composed.local.recipes, sk.recipes, `seed ${seed} composed recipes`);
-		assertSameIdCollection(composed.local.meals, sk.meals, `seed ${seed} composed meals`);
-		assertSameIdCollection(composed.local.shopping, sk.shopping, `seed ${seed} composed shopping`);
-		assertNoOrphanedMeals(composed.local);
-
-		// Diverge remote state (including intermediate-state collisions every 5th seed).
-		const remote =
-			seed % 5 === 0
-				? structuredClone(states[1])
-				: mutateMealsAndShoppingStep(mutateMealsAndShoppingStep(s0, s0, rng, true), s0, rng, true);
-
-		for (const prefer of [undefined, 'local', 'remote'] as const) {
-			const fromJournal = mergePendingKitchenJournal(shuffled, remote, prefer);
-			const fromSingleDelta = mergeKitchenStates(s0, sk, remote, prefer);
-			assert.equal(
-				isKitchenState(fromJournal.state),
-				true,
-				`seed ${seed} (${prefer}) invalid state`
-			);
-			assertNoOrphanedMeals(fromJournal.state);
-			assertSameIdCollection(
-				fromJournal.state.recipes,
-				fromSingleDelta.state.recipes,
-				`seed ${seed} (${prefer}) merged recipes`
-			);
-			assertSameIdCollection(
-				fromJournal.state.meals,
-				fromSingleDelta.state.meals,
-				`seed ${seed} (${prefer}) merged meals`
-			);
-			assertSameIdCollection(
-				fromJournal.state.shopping,
-				fromSingleDelta.state.shopping,
-				`seed ${seed} (${prefer}) merged shopping`
-			);
-			const sortConflicts = (items: typeof fromJournal.conflicts) =>
-				[...items].sort((a, b) => a.path.localeCompare(b.path));
-			assert.equal(
-				jsonEqual(sortConflicts(fromJournal.conflicts), sortConflicts(fromSingleDelta.conflicts)),
-				true,
-				`seed ${seed} (${prefer}) conflict mismatch`
-			);
-		}
-	}
 });
 
 test('property: concurrent and folded multi-writer meal and shopping DAGs preserve schema and orphan invariants across 200 seeds', async () => {
