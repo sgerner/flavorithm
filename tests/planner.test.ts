@@ -45,6 +45,7 @@ import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
 
 const { MAX_RECIPES } = recipeCollectionMod;
 
@@ -215,20 +216,22 @@ function injectPlannerHook(svelteSource: string): string {
 		get pantryDraft() { return pantryDraft; },
 		set pantryDraft(value: PantryDraft | null) { pantryDraft = value; },
 		closeRecipeDetail,
-		scheduleVoiceIdleFocus,
+		scheduleVoiceIdleFocus: (
+			endedTarget: 'pantry' | 'import' | 'shopping' | '',
+			restoreEl: HTMLElement | null
+		) => voiceController.scheduleIdleFocus(endedTarget, restoreEl),
 		setVoiceStateForTest: (next: {
 			target?: 'pantry' | 'import' | 'shopping' | '';
 			starting?: boolean;
 			retained?: boolean;
 		}) => {
-			if (next.target !== undefined) voiceTarget = next.target;
-			if (next.starting !== undefined) voiceStarting = next.starting;
-			if (next.retained !== undefined) voiceRetained = next.retained;
+			voiceController.setStateForTest(next);
 		},
-		get voiceTarget() { return voiceTarget; },
+		get voiceTarget() { return voice.target; },
 		get voiceBusy() { return voiceBusy; },
 		setPantryVoiceButton: (el: HTMLButtonElement | undefined) => {
 			pantryVoiceButton = el;
+			voiceController.setPantryVoiceButton(el);
 		},
 		exportKitchen,
 		exportPendingChanges,
@@ -816,6 +819,7 @@ function createModuleMap() {
 			}
 		},
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
@@ -838,6 +842,7 @@ function createModuleMap() {
 		'#lib/components/RecipeEditor.svelte': noopComponentModule,
 		'#lib/components/SyncStatus.svelte': noopComponentModule,
 		'#lib/components/AIConnection.svelte': noopComponentModule,
+		'#lib/components/VoiceSessionBanner.svelte': noopComponentModule,
 		'#lib/components/VoiceSettings.svelte': noopComponentModule,
 		'#lib/components/RecipeImport.svelte': {
 			__esModule: true,

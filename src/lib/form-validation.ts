@@ -236,16 +236,24 @@ export function validatePantryDraft(draft: {
 
 export function validatePantryInput(value: string): string {
 	const bounded = value.slice(0, 20_000);
-	let hasToken = false;
-	for (const segment of splitIngredientSegments(bounded)) {
+	const segments = splitIngredientSegments(bounded);
+	let nonEmptyCount = 0;
+	for (const segment of segments) {
+		if (segment.trim()) nonEmptyCount += 1;
+	}
+	if (nonEmptyCount === 0) {
+		return 'Enter at least one ingredient to add to your pantry.';
+	}
+	let index = 0;
+	for (const segment of segments) {
 		const trimmed = segment.trim();
 		if (!trimmed) continue;
-		hasToken = true;
-		if (parseIngredientLine(trimmed)) return '';
+		const normalized =
+			nonEmptyCount > 1 && index > 0 ? trimmed.replace(/^([-*•]\s+)?and\s+/i, '$1') : trimmed;
+		index += 1;
+		if (parseIngredientLine(normalized)) return '';
 	}
-	return hasToken
-		? 'Enter at least one valid ingredient with a quantity above zero.'
-		: 'Enter at least one ingredient to add to your pantry.';
+	return 'Enter at least one valid ingredient with a quantity above zero.';
 }
 
 export function validateInviteCode(value: string): string {
