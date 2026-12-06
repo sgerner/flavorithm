@@ -175,6 +175,23 @@ function reserveRetryDelayMs(retryBudget, attempt, retryAfterMs = null) {
 	return delayMs;
 }
 
+let globalFetchWarmed = false;
+
+/**
+ * Pre-initialize Node's lazy built-in `fetch` / `undici` dispatcher before arming per-request
+ * timeout timers so synchronous first-call module loading cannot consume tight timeout budgets.
+ *
+ * @param {typeof fetch} fetchImpl
+ * @returns {Promise<void>}
+ */
+async function ensureGlobalFetchWarmed(fetchImpl) {
+	if (globalFetchWarmed || fetchImpl !== globalThis.fetch) return;
+	globalFetchWarmed = true;
+	await import('node:http');
+	new Request('http://127.0.0.1');
+	await globalThis.fetch('http://127.0.0.1:1', { signal: AbortSignal.abort() }).catch(() => {});
+}
+
 /**
  * @param {URL | string} url
  * @param {RequestInit} init
@@ -185,25 +202,73 @@ function reserveRetryDelayMs(retryBudget, attempt, retryAfterMs = null) {
  * @returns {Promise<Response>}
  */
 async function fetchWithRetry(url, init, { fetchImpl, retryBudget }) {
+	await ensureGlobalFetchWarmed(fetchImpl);
 	for (let attempt = 0; attempt <= retryBudget.maxRetries; attempt += 1) {
+		const controller = new AbortController();
+		/** @type {ReturnType<typeof setTimeout> | undefined} */
+		let timeoutId;
+		/** @type {ReturnType<typeof setImmediate> | undefined} */
+		let immediateId;
+		let headersSettled = false;
+		const clearRequestTimeout = () => {
+			if (timeoutId !== undefined) {
+				clearTimeout(timeoutId);
+				timeoutId = undefined;
+			}
+			if (immediateId !== undefined) {
+				clearImmediate(immediateId);
+				immediateId = undefined;
+			}
+		};
 		try {
-			const response = await fetchImpl(url, {
+			const responsePromise = fetchImpl(url, {
 				...init,
-				signal: AbortSignal.timeout(retryBudget.requestTimeoutMs)
+				signal: controller.signal
 			});
+			timeoutId = setTimeout(() => {
+				// Keep Immediate ref'd while awaiting headers so libuv polls with a 0ms timeout:
+				// already-buffered fast responses win in poll, while genuinely stalled requests
+				// abort immediately in the check phase without waiting for future network I/O.
+				immediateId = setImmediate(() => {
+					controller.abort(
+						new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+					);
+				});
+				if (headersSettled) {
+					immediateId.unref?.();
+				}
+			}, retryBudget.requestTimeoutMs);
+			timeoutId.unref?.();
+			const response = await responsePromise;
+			headersSettled = true;
+			clearRequestTimeout();
 			const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
 			const isRetryableStatus =
 				response.status === 429 ||
 				(response.status >= 500 && response.status < 600) ||
 				(response.status === 403 && retryAfterMs !== null);
+			const armBodyTimeout = () => {
+				const bodyTimeoutId = setTimeout(() => {
+					controller.abort(
+						new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+					);
+				}, retryBudget.requestTimeoutMs);
+				bodyTimeoutId.unref?.();
+			};
 			if (!isRetryableStatus || attempt === retryBudget.maxRetries) {
+				armBodyTimeout();
 				return response;
 			}
 			const delayMs = reserveRetryDelayMs(retryBudget, attempt, retryAfterMs);
-			if (delayMs === null) return response;
+			if (delayMs === null) {
+				armBodyTimeout();
+				return response;
+			}
 			await response.body?.cancel().catch(() => {});
 			await sleep(delayMs);
 		} catch (error) {
+			headersSettled = true;
+			clearRequestTimeout();
 			if (isRedirectError(error) || attempt === retryBudget.maxRetries) {
 				throw error;
 			}
