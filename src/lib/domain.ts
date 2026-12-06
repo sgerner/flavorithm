@@ -1409,7 +1409,7 @@ export function extractTrailingCategoryBracket(text: string): { body: string; ca
 		.replace(/\s+/g, ' ')
 		.slice(0, 60);
 	return {
-		body: itemText.replace(/[.,;:]$/, '').trim(),
+		body: stripTrailingIngredientPunctuation(itemText).trim(),
 		category: parsedCategory || undefined
 	};
 }
@@ -1567,15 +1567,11 @@ function parseLeadingQuantity(text: string): { quantity: number; rest: string } 
 	return { quantity: roundParsedQuantity(first.value), rest };
 }
 
-function cleanCandidateName(raw: string): string {
+function cleanCandidateName(raw: string, maxNameLength = 100): string {
 	let candidate = raw.replace(/^\.?\s+/, '').trim();
 	if (/^of$/i.test(candidate)) candidate = '';
 	else candidate = candidate.replace(/^of\s+/i, '').trim();
-	return candidate
-		.replace(/[.,;:]$/, '')
-		.trim()
-		.slice(0, 100)
-		.trim();
+	return stripTrailingIngredientPunctuation(candidate).trim().slice(0, maxNameLength).trim();
 }
 
 function secondAlphaWordAfterPrefix(lower: string, prefixLen: number): string {
@@ -1607,7 +1603,10 @@ function isCompoundWholeName(text: string): boolean {
 	return COMPOUND_WHOLE_SECOND_WORDS.has(secondAlphaWordAfterPrefix(lower, 5));
 }
 
-function matchLeadingContainerBase(text: string): { base: string; rest: string } | undefined {
+function matchLeadingContainerBase(
+	text: string,
+	maxNameLength = 100
+): { base: string; rest: string } | undefined {
 	const trimmed = text.trim();
 	if (!trimmed) return undefined;
 	const lower = trimmed.toLowerCase();
@@ -1615,13 +1614,16 @@ function matchLeadingContainerBase(text: string): { base: string; rest: string }
 		if (!lower.startsWith(candidate)) continue;
 		const after = trimmed.slice(candidate.length);
 		if (!/^\.?\s+/.test(after)) continue;
-		const name = cleanCandidateName(after);
+		const name = cleanCandidateName(after, maxNameLength);
 		if (name) return { base: candidate, rest: name };
 	}
 	return undefined;
 }
 
-function matchParenthesizedUnit(text: string): { unit: string; name: string } | undefined {
+function matchParenthesizedUnit(
+	text: string,
+	maxNameLength = 100
+): { unit: string; name: string } | undefined {
 	if (!text.startsWith('(')) return undefined;
 	const closeIdx = text.indexOf(')');
 	if (closeIdx <= 1) return undefined;
@@ -1637,7 +1639,7 @@ function matchParenthesizedUnit(text: string): { unit: string; name: string } | 
 		Boolean(normalizeQuantityUnitClause(entry))
 	);
 	if (annotations.length === 0 || hasSizeAnnotation) {
-		const containerAfterParen = matchLeadingContainerBase(afterParen);
+		const containerAfterParen = matchLeadingContainerBase(afterParen, maxNameLength);
 		if (containerAfterParen) {
 			const resolvedContainer = unitInfo(`${containerAfterParen.base} (${rawUnit})`);
 			return {
@@ -1647,13 +1649,16 @@ function matchParenthesizedUnit(text: string): { unit: string; name: string } | 
 		}
 	}
 
-	const candidateName = cleanCandidateName(afterParen);
+	const candidateName = cleanCandidateName(afterParen, maxNameLength);
 	if (!candidateName) return undefined;
 	const resolved = unitInfo(rawUnit);
 	return { unit: resolved.display.slice(0, 40), name: candidateName };
 }
 
-function matchAdjacentSizedContainer(text: string): { unit: string; name: string } | undefined {
+function matchAdjacentSizedContainer(
+	text: string,
+	maxNameLength = 100
+): { unit: string; name: string } | undefined {
 	if (!canStartQuantity(text)) return undefined;
 	const normalized = normalizeGroupedDigits(text);
 	const qty = consumeSingleNumber(normalized);
@@ -1669,7 +1674,10 @@ function matchAdjacentSizedContainer(text: string): { unit: string; name: string
 		if (!lowerAfterQty.startsWith(alias)) continue;
 		const afterSizeUnit = afterQty.slice(alias.length);
 		if (!/^\.?\s+/.test(afterSizeUnit)) continue;
-		const container = matchLeadingContainerBase(afterSizeUnit.replace(/^\.?\s+/, ''));
+		const container = matchLeadingContainerBase(
+			afterSizeUnit.replace(/^\.?\s+/, ''),
+			maxNameLength
+		);
 		if (container) {
 			const resolved = unitInfo(
 				`${container.base} (${roundParsedQuantity(qty.value)} ${info.display})`
@@ -1682,9 +1690,10 @@ function matchAdjacentSizedContainer(text: string): { unit: string; name: string
 
 function matchUnitAlias(
 	text: string,
-	excludeModifiers: boolean
+	excludeModifiers: boolean,
+	maxNameLength = 100
 ): { unit: string; name: string } | undefined {
-	const parenMatch = matchParenthesizedUnit(text);
+	const parenMatch = matchParenthesizedUnit(text, maxNameLength);
 	if (parenMatch) return parenMatch;
 	if (!text) return undefined;
 
@@ -1708,7 +1717,7 @@ function matchUnitAlias(
 				const parenPart = trimmedAfterAlias.slice(0, closeIdx + 1);
 				const afterParen = trimmedAfterAlias.slice(closeIdx + 1);
 				if (afterParen.startsWith(' ') || afterParen.startsWith('\t')) {
-					const nameAfterParen = cleanCandidateName(afterParen);
+					const nameAfterParen = cleanCandidateName(afterParen, maxNameLength);
 					if (nameAfterParen) {
 						const inner = cleanText(parenPart.slice(1, -1));
 						const annotations = normalizeUnitAnnotation(inner);
@@ -1726,7 +1735,7 @@ function matchUnitAlias(
 				}
 			}
 		}
-		const candidateName = cleanCandidateName(afterAlias);
+		const candidateName = cleanCandidateName(afterAlias, maxNameLength);
 		if (candidateName) {
 			return {
 				unit: unitAliases[alias].display,
@@ -1768,10 +1777,44 @@ function isIngredientDelimiter(code: number): boolean {
 	return code === 44 || code === 59 || code === 10 || code === 13;
 }
 
-export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
+function stripTrailingIngredientPunctuation(value: string): string {
+	let end = value.length;
+	while (end > 0) {
+		const ch = value[end - 1];
+		if (ch !== '.' && ch !== ',' && ch !== ';' && ch !== ':') break;
+		end -= 1;
+	}
+	return end === value.length ? value : value.slice(0, end);
+}
+
+export function hasNonPositiveLeadingQuantity(raw: string): boolean {
 	let working = raw.trim().replace(/\s+/g, ' ');
 	working = working.replace(/^[-*•]\s+/, '').trim();
-	working = working.replace(/[.,;:]$/, '').trim();
+	working = stripTrailingIngredientPunctuation(working).trim();
+	if (!working || isBracketOnlySegment(working)) return false;
+	const outerBracket = extractTrailingCategoryBracket(working);
+	const hadOuterCategory = outerBracket.body !== working;
+	working = outerBracket.body;
+	const strippedPrep = stripTrailingPreparationClauses(working);
+	if (strippedPrep !== working) {
+		working = stripTrailingIngredientPunctuation(strippedPrep).trim();
+		if (!hadOuterCategory) {
+			working = extractTrailingCategoryBracket(working).body;
+		}
+	}
+	if (!working) return false;
+	const leading = parseLeadingQuantity(working);
+	return leading !== undefined && !(leading.quantity > 0);
+}
+
+export function parseIngredientLine(
+	raw: string,
+	options?: { maxNameLength?: number }
+): ParsedIngredient | undefined {
+	const maxNameLength = options?.maxNameLength ?? 100;
+	let working = raw.trim().replace(/\s+/g, ' ');
+	working = working.replace(/^[-*•]\s+/, '').trim();
+	working = stripTrailingIngredientPunctuation(working).trim();
 	if (!working || isBracketOnlySegment(working)) return undefined;
 
 	let category = 'Pantry';
@@ -1782,7 +1825,7 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 
 	const strippedPrep = stripTrailingPreparationClauses(working);
 	if (strippedPrep !== working) {
-		working = strippedPrep.replace(/[.,;:]$/, '').trim();
+		working = stripTrailingIngredientPunctuation(strippedPrep).trim();
 		if (!hadOuterCategory) {
 			const innerBracket = extractTrailingCategoryBracket(working);
 			working = innerBracket.body;
@@ -1795,7 +1838,7 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 
 	const leading = parseLeadingQuantity(working);
 	if (!leading) {
-		const name = working.slice(0, 100).trim();
+		const name = working.slice(0, maxNameLength).trim();
 		return name ? { name, quantity: 1, unit: 'each', category } : undefined;
 	}
 	if (!(leading.quantity > 0)) return undefined;
@@ -1806,7 +1849,7 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 
 	const sizePrefix = /^(?:extra[- ]large|small|medium|large|whole)\s+(.+)$/i.exec(rest);
 	if (sizePrefix) {
-		const realUnitAfterSize = matchUnitAlias(sizePrefix[1].trim(), true);
+		const realUnitAfterSize = matchUnitAlias(sizePrefix[1].trim(), true, maxNameLength);
 		if (realUnitAfterSize) {
 			return {
 				name: realUnitAfterSize.name,
@@ -1817,7 +1860,8 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 		}
 	}
 
-	const matchedUnit = matchUnitAlias(rest, false) ?? matchAdjacentSizedContainer(rest);
+	const matchedUnit =
+		matchUnitAlias(rest, false, maxNameLength) ?? matchAdjacentSizedContainer(rest, maxNameLength);
 	if (matchedUnit) {
 		return {
 			name: matchedUnit.name,
@@ -1827,11 +1871,9 @@ export function parseIngredientLine(raw: string): ParsedIngredient | undefined {
 		};
 	}
 
-	const fallbackName = rest
-		.replace(/^of\s+/i, '')
-		.replace(/[.,;:]$/, '')
+	const fallbackName = stripTrailingIngredientPunctuation(rest.replace(/^of\s+/i, ''))
 		.trim()
-		.slice(0, 100)
+		.slice(0, maxNameLength)
 		.trim();
 	return fallbackName ? { name: fallbackName, quantity, unit: 'each', category } : undefined;
 }
@@ -1954,10 +1996,15 @@ export function splitIngredientSegments(input: string): string[] {
 export function parseIngredientBatch(input: string): ParsedIngredientBatch {
 	const items: ParsedIngredient[] = [];
 	let rejectedCount = 0;
+	const nonEmpty: string[] = [];
 	for (const segment of splitIngredientSegments(input)) {
 		const trimmed = segment.trim();
-		if (!trimmed) continue;
-		const parsed = parseIngredientLine(trimmed);
+		if (trimmed) nonEmpty.push(trimmed);
+	}
+	for (let i = 0; i < nonEmpty.length; i += 1) {
+		const normalized =
+			nonEmpty.length > 1 && i > 0 ? nonEmpty[i].replace(/^([-*•]\s+)?and\s+/i, '$1') : nonEmpty[i];
+		const parsed = parseIngredientLine(normalized);
 		if (parsed) items.push(parsed);
 		else rejectedCount += 1;
 	}

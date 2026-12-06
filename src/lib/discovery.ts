@@ -1,5 +1,6 @@
 import type { Ingredient, Preferences, Recipe } from './types';
 import { seedRecipes } from './data.ts';
+
 import {
 	indexUsablePantry,
 	matchRecipePantry,

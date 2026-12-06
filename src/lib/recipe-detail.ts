@@ -6,6 +6,7 @@ import {
 	isValidServings,
 	MAX_RECIPE_SOURCE_NAME_LENGTH,
 	MAX_SERVINGS,
+	isValidNutrition,
 	recipeDetailTimeBadges,
 	recipeHandsOnTime
 } from './recipe-draft.ts';
@@ -18,6 +19,43 @@ export {
 	recipeDetailTimeBadges,
 	recipeHandsOnTime
 };
+
+export const NUTRITION_COMPARISON_ROWS: readonly {
+	key: keyof Recipe['nutrition'];
+	label: string;
+	unit: string;
+}[] = [
+	{ key: 'calories', label: 'Calories', unit: '' },
+	{ key: 'fat', label: 'Total Fat', unit: 'g' },
+	{ key: 'saturatedFat', label: 'Saturated Fat', unit: 'g' },
+	{ key: 'sodium', label: 'Sodium', unit: 'mg' },
+	{ key: 'carbs', label: 'Total Carbohydrate', unit: 'g' },
+	{ key: 'fiber', label: 'Dietary Fiber', unit: 'g' },
+	{ key: 'sugar', label: 'Total Sugars', unit: 'g' },
+	{ key: 'protein', label: 'Protein', unit: 'g' }
+];
+
+export function parseNutritionEstimate(value: unknown): Recipe['nutrition'] | null {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	const candidate = value as Partial<Recipe['nutrition']>;
+	if (!isValidNutrition(candidate as Recipe['nutrition'])) return null;
+	return {
+		calories: candidate.calories!,
+		fat: candidate.fat!,
+		saturatedFat: candidate.saturatedFat!,
+		sodium: candidate.sodium!,
+		carbs: candidate.carbs!,
+		fiber: candidate.fiber!,
+		sugar: candidate.sugar!,
+		protein: candidate.protein!
+	};
+}
+
+export function formatNutritionDelta(current: number, estimated: number, unit = ''): string {
+	const diff = estimated - current;
+	if (diff === 0) return 'No change';
+	return `${diff > 0 ? '+' : ''}${diff}${unit}`;
+}
 
 export const MIN_RECIPE_SERVINGS = 1;
 export const MAX_RECIPE_SERVINGS = MAX_SERVINGS;
