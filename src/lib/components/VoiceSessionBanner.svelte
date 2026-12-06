@@ -2,7 +2,7 @@
 	import { RefreshCw, Settings } from '@lucide/svelte';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import { revealMotion } from '#lib/motion.ts';
-	import type { VoiceState } from '#lib/voice-capture.ts';
+	import type { VoiceState } from '#lib/voice-config.ts';
 	import type { VoiceBannerElements } from '#lib/voice-controller.ts';
 
 	let {

@@ -1,0 +1,354 @@
+import { escapeSelectorValue } from './focus.ts';
+import {
+	CANONICAL_PANTRY_CATEGORIES,
+	countRemainingShoppingItems,
+	expiryStatus,
+	filterShoppingItems,
+	MIN_SHOPPING_QUANTITY,
+	normalizePantryDraft,
+	normalizeShoppingItem,
+	promoteSampleIngredient,
+	resolvePantryRestockBaseline,
+	resolveShoppingFilter,
+	snapshotShoppingItem,
+	type ExpiryStatus,
+	type PantryCategoryOption,
+	type PantryDraft,
+	type PantrySort,
+	type PantryStockFilter,
+	type PantryStockSummary,
+	type ShoppingFilter,
+	type ShoppingItemDraft,
+	type ShoppingItemSnapshot
+} from './kitchen-workflows.ts';
+import { MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
+import type { Ingredient, ShoppingItem } from './types.ts';
+import { parseQuickShoppingItems } from './voice-config.ts';
+
+export {
+	countRemainingShoppingItems,
+	filterShoppingItems,
+	MIN_SHOPPING_QUANTITY,
+	MAX_SHOPPING_QUANTITY,
+	resolveShoppingFilter,
+	type ShoppingFilter
+};
+
+export const DEFAULT_PANTRY_CATEGORY_SUGGESTIONS = CANONICAL_PANTRY_CATEGORIES;
+
+export const PANTRY_SORT_OPTIONS: ReadonlyArray<{ id: PantrySort; label: string }> = [
+	{ id: 'category', label: 'Category sections' },
+	{ id: 'expires', label: 'Best before' },
+	{ id: 'name', label: 'Name A to Z' },
+	{ id: 'added', label: 'Date added' }
+];
+
+export type PantryStockOption = {
+	id: PantryStockFilter;
+	label: string;
+	count: number;
+};
+
+export function buildPantryStockOptions(summary: PantryStockSummary): PantryStockOption[] {
+	return [
+		{ id: 'all', label: 'All stock', count: summary.total },
+		{ id: 'in-stock', label: 'In stock', count: summary.inStock },
+		{ id: 'out-of-stock', label: 'Out of stock', count: summary.depleted }
+	];
+}
+
+export type ShoppingDraftWithId = ShoppingItemDraft & { id: string };
+
+export type PantryExpiryOption = {
+	id: 'all' | 'soon' | 'expired';
+	label: string;
+	count: number;
+};
+
+export function createPantryDraft(item: Ingredient): PantryDraft {
+	return {
+		id: item.id,
+		name: item.name,
+		fallbackQuantity: item.quantity,
+		quantity: item.quantity,
+		unit: item.unit,
+		category: item.category.trim() || 'Pantry',
+		expires: item.expires ?? ''
+	};
+}
+
+/**
+ * Commit an inline pantry draft into the pantry array, promoting sample ingredients
+ * whenever any editable field (including name) changed and falling back to each row's
+ * existing name and quantity when cleared.
+ */
+export function applyPantryDraft(pantry: readonly Ingredient[], draft: PantryDraft): Ingredient[] {
+	return pantry.map((item) => {
+		if (item.id !== draft.id) return item;
+		const normalized = normalizePantryDraft(draft, {
+			name: item.name,
+			quantity: item.quantity
+		});
+		const resolvedName = normalized.name ?? item.name;
+		const currentCategory = item.category.trim() || 'Pantry';
+		const currentExpires = item.expires?.trim().slice(0, 50) || undefined;
+		const changed =
+			item.name !== resolvedName ||
+			item.quantity !== normalized.quantity ||
+			item.unit !== normalized.unit ||
+			currentCategory !== normalized.category ||
+			currentExpires !== normalized.expires;
+		if (!changed) return item;
+		const restockQuantity = resolvePantryRestockBaseline(
+			{ ...normalized, name: resolvedName },
+			item
+		);
+		const updated: Ingredient = {
+			...promoteSampleIngredient(item),
+			id: item.id,
+			name: resolvedName,
+			quantity: normalized.quantity,
+			unit: normalized.unit,
+			category: normalized.category
+		};
+		if (normalized.expires) updated.expires = normalized.expires;
+		else delete updated.expires;
+		if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
+		else delete updated.restockQuantity;
+		return updated;
+	});
+}
+
+/**
+ * Auto-save any active pantry draft for a different row before opening `nextItem` for editing.
+ */
+export function switchPantryDraft(
+	pantry: Ingredient[],
+	currentDraft: PantryDraft | null,
+	nextItem: Ingredient
+): { pantry: Ingredient[]; draft: PantryDraft } {
+	const nextPantry =
+		currentDraft && currentDraft.id !== nextItem.id
+			? applyPantryDraft(pantry, currentDraft)
+			: pantry;
+	const target = nextPantry.find((entry) => entry.id === nextItem.id) ?? nextItem;
+	return {
+		pantry: nextPantry,
+		draft: createPantryDraft(target)
+	};
+}
+
+export function buildPantryCategorySuggestions(
+	categories: readonly PantryCategoryOption[]
+): string[] {
+	return [...DEFAULT_PANTRY_CATEGORY_SUGGESTIONS, ...categories.map((entry) => entry.label)].filter(
+		(label, index, all) =>
+			all.findIndex((candidate) => candidate.toLowerCase() === label.toLowerCase()) === index
+	);
+}
+
+export function buildPantryExpiryOptions(
+	pantry: readonly Ingredient[],
+	now: Date = new Date()
+): PantryExpiryOption[] {
+	return [
+		{ id: 'all', label: 'All ingredients', count: pantry.length },
+		{
+			id: 'soon',
+			label: 'Expiring soon',
+			count: pantry.filter(
+				(item) => item.quantity > 0 && expiryStatus(item.expires, now) === 'soon'
+			).length
+		},
+		{
+			id: 'expired',
+			label: 'Expired',
+			count: pantry.filter(
+				(item) => item.quantity > 0 && expiryStatus(item.expires, now) === 'expired'
+			).length
+		}
+	];
+}
+
+export function expiryBadgeLabel(status: ExpiryStatus): string {
+	if (status === 'expired') return 'Expired';
+	if (status === 'soon') return 'Use soon';
+	if (status === 'fresh') return 'In date';
+	return 'No date';
+}
+
+export function ingredientEmoji(name: string): string {
+	if (/tomato/i.test(name)) return '🍅';
+	if (/lemon/i.test(name)) return '🍋';
+	if (/spinach|basil|kale/i.test(name)) return '🌿';
+	if (/egg/i.test(name)) return '🥚';
+	return '✳';
+}
+
+export function countPurchasedItems(shopping: readonly ShoppingItem[]): number {
+	return shopping.length - countRemainingShoppingItems(shopping);
+}
+
+export function addQuickShoppingItems(
+	shopping: ShoppingItem[],
+	rawText: string,
+	splitVoiceInput: boolean
+): { cleared: boolean; notice?: string } {
+	const raw = rawText.trim();
+	if (!raw) return { cleared: false };
+	const parsed = parseQuickShoppingItems(raw, { split: splitVoiceInput });
+	if (parsed.error) return { cleared: false, notice: parsed.error };
+	const additions = parsed.items;
+	if (!additions.length) return { cleared: false };
+	if (shopping.length >= 1_000) {
+		return { cleared: false, notice: 'Your shopping list can hold up to 1,000 items.' };
+	}
+	const available = 1_000 - shopping.length;
+	const accepted = additions.slice(0, available);
+	const firstCheckedIndex = shopping.findIndex((item) => item.checked);
+	if (firstCheckedIndex === -1) {
+		shopping.push(...accepted);
+	} else {
+		shopping.splice(firstCheckedIndex, 0, ...accepted);
+	}
+	return {
+		cleared: true,
+		notice:
+			accepted.length < additions.length
+				? 'Your shopping list can hold up to 1,000 items.'
+				: undefined
+	};
+}
+
+export function shoppingProgressPercent(checkedCount: number, totalCount: number): number {
+	return totalCount > 0 ? (checkedCount / totalCount) * 100 : 0;
+}
+
+export function shoppingSourceLabel(sourceKey?: string): string {
+	if (sourceKey?.startsWith('recipe:')) return 'Recipe';
+	if (sourceKey?.startsWith('week:') || sourceKey?.startsWith('range:')) return 'Meal plan';
+	return 'Added by you';
+}
+
+export function commitShoppingDraft(
+	shopping: ShoppingItem[],
+	activeId: string,
+	activeDraft: ShoppingDraftWithId | null
+): boolean {
+	if (!activeId) return false;
+	const item = shopping.find((entry) => entry.id === activeId);
+	if (!item) return false;
+	normalizeShoppingItem(item, activeDraft?.id === item.id ? activeDraft : null);
+	return true;
+}
+
+export function switchShoppingDraft(
+	shopping: ShoppingItem[],
+	activeId: string,
+	activeDraft: ShoppingDraftWithId | null,
+	nextItem: ShoppingItem
+): {
+	id: string;
+	draft: ShoppingDraftWithId;
+	snapshot: ShoppingItemSnapshot;
+} {
+	if (activeId && activeId !== nextItem.id) {
+		commitShoppingDraft(shopping, activeId, activeDraft);
+	}
+	return {
+		id: nextItem.id,
+		snapshot: snapshotShoppingItem(nextItem),
+		draft: {
+			id: nextItem.id,
+			name: nextItem.name,
+			quantity: nextItem.quantity,
+			unit: nextItem.unit
+		}
+	};
+}
+
+/**
+ * Resolve the next surviving row ID before/after an action that may unmount `targetId`.
+ * Prefers `targetId` itself if still visible, then the next surviving row after `targetId`,
+ * then the nearest surviving row before `targetId`, or `null` when no rows remain visible.
+ */
+export function resolveNextSurvivingRowId(
+	previousVisibleIds: readonly string[],
+	targetId: string,
+	survivingIds: Iterable<string>
+): string | null {
+	const surviving = survivingIds instanceof Set ? survivingIds : new Set(survivingIds);
+	if (surviving.size === 0) return null;
+	if (targetId && surviving.has(targetId)) return targetId;
+	const index = targetId ? previousVisibleIds.indexOf(targetId) : -1;
+	if (index !== -1) {
+		for (let i = index + 1; i < previousVisibleIds.length; i += 1) {
+			if (surviving.has(previousVisibleIds[i])) return previousVisibleIds[i];
+		}
+		for (let i = index - 1; i >= 0; i -= 1) {
+			if (surviving.has(previousVisibleIds[i])) return previousVisibleIds[i];
+		}
+	}
+	for (const id of previousVisibleIds) {
+		if (surviving.has(id)) return id;
+	}
+	for (const id of surviving) return id;
+	return null;
+}
+
+export function pantryFocusSelectors(
+	nextRowId: string | null,
+	kind: 'edit' | 'restock' | 'remove' = 'edit'
+): string[] {
+	const fallbacks = ['[data-pantry-reset-filters]', '[data-pantry-add]'];
+	if (!nextRowId) return fallbacks;
+	const escaped = escapeSelectorValue(nextRowId);
+	if (kind === 'restock') {
+		return [
+			`.pantry-row:not([inert]) [data-pantry-restock="${escaped}"]`,
+			`.pantry-row:not([inert]) [data-pantry-edit="${escaped}"]`,
+			`.pantry-row:not([inert]) [data-pantry-remove="${escaped}"]`,
+			`[data-pantry-restock="${escaped}"]`,
+			`[data-pantry-edit="${escaped}"]`,
+			`[data-pantry-remove="${escaped}"]`,
+			...fallbacks
+		];
+	}
+	return [
+		`.pantry-row:not([inert]) [data-pantry-edit="${escaped}"]`,
+		`.pantry-row:not([inert]) [data-pantry-remove="${escaped}"]`,
+		`[data-pantry-edit="${escaped}"]`,
+		`[data-pantry-remove="${escaped}"]`,
+		...fallbacks
+	];
+}
+
+export function shoppingFocusSelectors(
+	nextRowId: string | null,
+	kind: 'check' | 'edit' | 'remove' = 'edit'
+): string[] {
+	const fallbacks = [
+		'[data-shopping-complete-transfer]',
+		'[data-shopping-browse]',
+		'[data-shopping-quick-add]'
+	];
+	if (!nextRowId) return fallbacks;
+	const escaped = escapeSelectorValue(nextRowId);
+	if (kind === 'check') {
+		return [
+			`[data-shopping-check="${escaped}"]`,
+			`[data-shopping-edit="${escaped}"]`,
+			`[data-shopping-remove="${escaped}"]`,
+			...fallbacks
+		];
+	}
+	if (kind === 'remove') {
+		return [
+			`[data-shopping-edit="${escaped}"]`,
+			`[data-shopping-check="${escaped}"]`,
+			`[data-shopping-remove="${escaped}"]`,
+			...fallbacks
+		];
+	}
+	return [`[data-shopping-edit="${escaped}"]`, `[data-shopping-check="${escaped}"]`, ...fallbacks];
+}

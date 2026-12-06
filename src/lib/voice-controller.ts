@@ -6,20 +6,24 @@ import {
 import type { User } from '#lib/types.ts';
 import {
 	appendDictatedText,
+	formatVoiceSessionIdentity,
 	isVoiceDialog,
 	isVoiceTargetActive,
 	parseQuickShoppingItems,
 	planVoiceRetry,
 	planVoiceStart,
-	VoiceCapture,
+	voiceProviders,
 	type QuickShoppingParseResult,
 	type ResumeDialog,
+	type VoiceOptions,
+	type VoiceProvider,
 	type VoiceRetryPlan,
 	type VoiceStartPlan,
 	type VoiceState,
 	type VoiceTarget
-} from '#lib/voice-capture.ts';
-import { voiceProviders, type VoiceOptions, type VoiceProvider } from '#lib/voice-config.ts';
+} from '#lib/voice-config.ts';
+
+export { formatVoiceSessionIdentity };
 
 export type VoiceBannerElements = {
 	sessionEl: HTMLDivElement | null;
@@ -74,11 +78,9 @@ export type VoiceControllerSnapshot = {
 	shoppingDictated: boolean;
 };
 
-export function formatVoiceSessionIdentity(
-	user: Pick<User, 'id' | 'householdId'> | null | undefined
-): string {
-	return user?.id ? `${user.id}:${user.householdId ?? ''}` : 'guest';
-}
+export type VoiceCaptureConstructorLike = new (
+	callbacks: VoiceCaptureCallbacks
+) => VoiceCaptureLike;
 
 export type VoiceControllerHost = {
 	getUser: () => User | null;
@@ -110,6 +112,7 @@ export type VoiceControllerHost = {
 	createAbortController?: () => AbortController | undefined;
 	getStorage?: () => Pick<Storage, 'getItem'> | null;
 	createCapture?: (callbacks: VoiceCaptureCallbacks) => VoiceCaptureLike;
+	loadCaptureConstructor?: () => VoiceCaptureConstructorLike | Promise<VoiceCaptureConstructorLike>;
 	onChange?: (snapshot: VoiceControllerSnapshot) => void;
 };
 
@@ -156,6 +159,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 	let activeProbeAbort: (() => void) | null = null;
 
 	let capture: VoiceCaptureLike | undefined;
+	let startSessionToken = 0;
 	let returnFocus: HTMLElement | null = null;
 	let shoppingMicButton: HTMLButtonElement | null = null;
 	let pantryVoiceButton: HTMLButtonElement | null = null;
@@ -260,6 +264,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 	}
 
 	function clearSession(restoreFocus = true) {
+		startSessionToken += 1;
 		const target = getTarget();
 		const restoreEl = target === 'shopping' ? (shoppingMicButton ?? returnFocus) : returnFocus;
 		const shouldRestore = restoreFocus && Boolean(target) && isFocusManagedByVoice();
@@ -753,6 +758,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 		const startedHouseholdId = startedUser?.householdId ?? '';
 		const startedSessionIdentity = formatVoiceSessionIdentity(startedUser);
 		const startedImportSession = target === 'import' ? host.getImportSession() : null;
+		const sessionToken = ++startSessionToken;
 		starting = true;
 		activeProvider = plan.provider;
 		binding = {
@@ -764,9 +770,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 		};
 		emit();
 
-		const createCaptureInstance =
-			host.createCapture ?? ((callbacks: VoiceCaptureCallbacks) => new VoiceCapture(callbacks));
-		const instance = createCaptureInstance({
+		const callbacks: VoiceCaptureCallbacks = {
 			state: (value) => {
 				if (capture !== instance) return;
 				const focusInVoiceUi = isFocusManagedByVoice();
@@ -880,7 +884,53 @@ export function createVoiceController(host: VoiceControllerHost) {
 					}
 				}
 			}
-		});
+		};
+
+		let instance: VoiceCaptureLike;
+		if (host.createCapture) {
+			instance = host.createCapture(callbacks);
+		} else {
+			const loadedCtor = host.loadCaptureConstructor
+				? host.loadCaptureConstructor()
+				: import('#lib/voice-capture.ts').then((m) => m.VoiceCapture);
+			if (typeof loadedCtor === 'function') {
+				instance = new loadedCtor(callbacks);
+			} else {
+				void nextTick().then(() => {
+					if (sessionToken === startSessionToken && starting && isFocusManagedByVoice()) {
+						bannerElements.cancelButton?.focus();
+					}
+				});
+				let Ctor: VoiceCaptureConstructorLike;
+				try {
+					Ctor = await loadedCtor;
+				} catch {
+					if (sessionToken === startSessionToken) {
+						const message = 'Could not load voice capture. Check your connection and try again.';
+						starting = false;
+						activeProvider = '';
+						error = message;
+						emit();
+						host.notify(message);
+					}
+					return;
+				}
+				if (
+					sessionToken !== startSessionToken ||
+					formatVoiceSessionIdentity(host.getUser()) !== startedSessionIdentity ||
+					!isVoiceTargetActive(target, {
+						modal: host.getModal(),
+						page: host.getPage(),
+						overlay: host.getOverlay(),
+						reviewingDraft: isReviewingImportDraft(host.getImportSession())
+					})
+				) {
+					if (sessionToken === startSessionToken) clearSession(true);
+					return;
+				}
+				instance = new Ctor(callbacks);
+			}
+		}
 
 		capture = instance;
 		void nextTick().then(() => {
