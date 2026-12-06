@@ -899,3 +899,167 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		{ type: 'date', visibleLabel: 'Best before', accessibleLabel: 'Best before for Olive oil' }
 	]);
 });
+
+test('RecipeDetail renders ingredient and HowToSection headings, secondary notes alongside scaled quantities, and continuous step toggles', () => {
+	const detailSource = readRepoFile('src/lib/components/RecipeDetail.svelte');
+	const RecipeDetailServer = loadServerComponent(
+		compileServerComponent(detailSource, 'RecipeDetail.svelte'),
+		{
+			...baseModMap,
+			'#lib/recipe-cover.ts': coverMod,
+			'#lib/recipe-draft.ts': recipeDraftMod,
+			'#lib/recipe-detail.ts': recipeDetailMod,
+			'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
+		}
+	);
+
+	const sectionedRecipe: Recipe = {
+		id: 'cinnamon-rolls',
+		title: 'Cardamom Cinnamon Rolls',
+		description: 'Soft layered rolls with cream cheese frosting.',
+		image: '/covers/cinnamon-rolls.jpg',
+		time: 90,
+		servings: 4,
+		difficulty: 'Medium',
+		cuisine: 'Nordic',
+		tags: ['Baking'],
+		ingredients: [
+			{
+				name: 'all-purpose flour',
+				quantity: 2,
+				unit: 'cups',
+				note: 'sifted',
+				section: 'For the dough'
+			},
+			{
+				name: 'butter',
+				quantity: 3,
+				unit: 'tbsp',
+				note: 'softened, room temperature',
+				section: 'For the filling'
+			},
+			{
+				name: 'black beans',
+				quantity: 1,
+				unit: 'can',
+				note: '15-ounce, drained',
+				section: 'Frosting'
+			}
+		],
+		steps: [
+			'Whisk the flour and yeast together.',
+			'Knead until smooth and elastic.',
+			'Spread frosting over warm rolls.'
+		],
+		stepSections: ['Make the dough', 'Make the dough', 'Bake & frost'],
+		nutrition: {
+			calories: 420,
+			fat: 16,
+			saturatedFat: 9,
+			sodium: 310,
+			carbs: 61,
+			fiber: 3,
+			sugar: 22,
+			protein: 7
+		}
+	};
+
+	const doc = parseHtml(
+		render(RecipeDetailServer, {
+			props: {
+				recipe: sectionedRecipe,
+				initialServings: 8,
+				completedSteps: [1],
+				close: () => {},
+				save: () => {},
+				shop: () => {},
+				plan: () => {},
+				rate: () => {},
+				nutrition: () => {},
+				edit: () => {},
+				remove: () => {},
+				toggleHidden: () => {},
+				busy: false
+			}
+		}).body
+	);
+	const idMap = assertUniqueIds(doc);
+
+	const subheadings = queryAll(
+		doc,
+		(el) => el.tag === 'h4' && hasClass(el, 'recipe-section-subheading')
+	).map((el) => visibleText(el));
+	assert.deepEqual(subheadings, [
+		'For the dough',
+		'For the filling',
+		'Frosting',
+		'Make the dough',
+		'Bake & frost'
+	]);
+
+	const notes = queryAll(doc, (el) => el.tag === 'small' && hasClass(el, 'ingredient-note')).map(
+		(el) => visibleText(el)
+	);
+	assert.deepEqual(notes, ['sifted', 'softened, room temperature', '15-ounce, drained']);
+
+	const ingredientRows = queryAll(doc, (el) => el.tag === 'ul' && hasClass(el, 'ingredients-list'))
+		.flatMap((list) => queryAll(list, (el) => el.tag === 'li'))
+		.map((li) => visibleText(li));
+	assert.deepEqual(ingredientRows, [
+		'4 cups all-purpose flour sifted',
+		'6 tbsp butter softened, room temperature',
+		'2 can black beans 15-ounce, drained'
+	]);
+
+	const stepLists = queryAll(doc, (el) => el.tag === 'ol' && hasClass(el, 'steps-list'));
+	assert.equal(stepLists.length, 2);
+	assert.equal(stepLists[0]!.attrs.get('start'), '1');
+	assert.equal(stepLists[1]!.attrs.get('start'), '3');
+
+	const stepButtons = stepLists.flatMap((list) => queryAll(list, (el) => el.tag === 'button'));
+	assert.deepEqual(
+		stepButtons.map((btn) => ({
+			name: accessibleName(btn, idMap),
+			pressed: btn.attrs.get('aria-pressed'),
+			visible: visibleText(btn)
+		})),
+		[
+			{ name: 'Step 01', pressed: 'false', visible: '01' },
+			{ name: 'Step 02', pressed: 'true', visible: '' },
+			{ name: 'Step 03', pressed: 'false', visible: '03' }
+		]
+	);
+
+	const conflictDoc = parseHtml(
+		render(RecipeDetailServer, {
+			props: {
+				recipe: sectionedRecipe,
+				initialServings: 8,
+				preferences: { diet: 'dairy-free', allergies: '' },
+				close: () => {},
+				save: () => {},
+				shop: () => {},
+				plan: () => {},
+				rate: () => {},
+				nutrition: () => {},
+				edit: () => {},
+				remove: () => {},
+				toggleHidden: () => {},
+				busy: false
+			}
+		}).body
+	);
+	const conflictLis = queryAll(
+		conflictDoc,
+		(el) => el.tag === 'ul' && hasClass(el, 'ingredients-list')
+	).flatMap((list) => queryAll(list, (el) => el.tag === 'li'));
+	assert.deepEqual(
+		conflictLis.map((li) => hasClass(li, 'conflict-ingredient')),
+		[false, true, false]
+	);
+	const conflictTags = queryAll(
+		conflictDoc,
+		(el) => el.tag === 'small' && hasClass(el, 'ingredient-conflict-tag')
+	).map((el) => visibleText(el));
+	assert.equal(conflictTags.length, 1);
+});
