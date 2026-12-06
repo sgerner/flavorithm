@@ -17,9 +17,12 @@
 	} from '@lucide/svelte';
 	import {
 		COVER_PATH,
+		createCoverAbortController,
+		isCoverUploadAbortError,
 		prepareAIPhoto,
 		prepareCover,
-		prepareCoverFromDataUrl
+		prepareCoverFromDataUrl,
+		uploadCoverBlob
 	} from '#lib/cover-upload.ts';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import {
@@ -66,7 +69,7 @@
 		shouldOpenDraftNutrition,
 		validateRecipeDraft
 	} from '#lib/recipe-draft.ts';
-	import { extractRecipeUrlFromText } from '#lib/recipe-scraper.ts';
+	import { extractRecipeUrlFromText, parseStructuredRecipeText } from '#lib/recipe-scraper.ts';
 	import type { Recipe } from '#lib/types.ts';
 	import FormField from './FormField.svelte';
 	let {
@@ -86,6 +89,8 @@
 		onedit,
 		scanBusy = false,
 		canUploadCover = false,
+		signedIn = canUploadCover || Boolean(owner && owner !== 'guest'),
+		close,
 		autoCapture = false,
 		onconsumeautocapture,
 		onbacktosearch
@@ -109,14 +114,18 @@
 		onedit?: () => void;
 		scanBusy?: boolean;
 		canUploadCover?: boolean;
+		signedIn?: boolean;
+		close?: () => void;
 		autoCapture?: boolean;
 		onconsumeautocapture?: () => void;
 		onbacktosearch?: () => void;
 	} = $props();
+	type ImportFooterConfirmation = 'discard' | 'close' | 'offline-cover' | null;
 	const STANDALONE_LINK_PATTERN = /^[a-z][a-z0-9+.-]*:\/\/\S+$/i;
 	let busy = $state(false);
 	let reading = $state(false);
 	let uploadingCover = $state(false);
+	let confirmingAction = $state<ImportFooterConfirmation>(null);
 	let retryAvailable = $state(false);
 	let needsAISettings = $state(false);
 	let error = $state('');
@@ -126,10 +135,12 @@
 	if (untrack(() => session.draft !== null && session.baseline === null)) {
 		session.baseline = untrack(() => createDraftBaseline(session.draft!));
 	}
-	function shouldOpenDraftMoreDetails(target: ImportSession, allowUpload: boolean): boolean {
-		return Boolean(allowUpload && target.draft && target.photo && !target.skipPhotoCover);
+	function shouldOpenDraftMoreDetails(target: ImportSession, showPhotoCover: boolean): boolean {
+		return Boolean(showPhotoCover && target.draft && target.photo && !target.skipPhotoCover);
 	}
-	let moreDetailsOpen = $state(untrack(() => shouldOpenDraftMoreDetails(session, canUploadCover)));
+	let moreDetailsOpen = $state(
+		untrack(() => shouldOpenDraftMoreDetails(session, canUploadCover || signedIn))
+	);
 	let pasteIngredientsOpen = $state(false);
 	let pasteIngredientsText = $state('');
 	let pasteIngredientsError = $state('');
@@ -164,11 +175,17 @@
 	let heading = $state<HTMLHeadingElement>();
 	let captureFormEl = $state<HTMLFormElement>();
 	let draftFormEl = $state<HTMLFormElement>();
+	let keepEditingButton = $state<HTMLButtonElement>();
+	let keepDraftButton = $state<HTMLButtonElement>();
+	let discardTriggerButton = $state<HTMLButtonElement>();
+	let saveSubmitButton = $state<HTMLButtonElement>();
+	let captureSubmitButton = $state<HTMLButtonElement>();
 	let standaloneTextLink = $derived.by(() => {
 		if (session.url.trim() || session.photo) return '';
 		const trimmed = session.text.trim();
 		if (!trimmed) return '';
 		if (STANDALONE_LINK_PATTERN.test(trimmed)) return trimmed;
+		if (parseStructuredRecipeText(trimmed)) return '';
 		const extracted = extractRecipeUrlFromText(trimmed);
 		return !extracted.hasUnsupportedScheme && extracted.urlCount === 1 && extracted.url
 			? extracted.url
@@ -198,6 +215,17 @@
 			!session.skipPhotoCover
 		)
 	);
+	let offlinePhotoCoverBlocked = $derived(
+		Boolean(
+			!canUploadCover &&
+			signedIn &&
+			session.draft &&
+			!session.draft.image.trim() &&
+			session.photo &&
+			!session.skipPhotoCover
+		)
+	);
+	let showingSessionPhotoCover = $derived(promotingPhotoCover || offlinePhotoCoverBlocked);
 	let showLinkFallbackHelp = $derived.by(() => {
 		if (!error || !visionSupported || visionBlocked) return false;
 		const trimmedUrl = session.url.trim();
@@ -205,6 +233,7 @@
 		const trimmedText = session.text.trim();
 		if (!trimmedText) return false;
 		if (STANDALONE_LINK_PATTERN.test(trimmedText)) return !validateRecipeLink(trimmedText);
+		if (parseStructuredRecipeText(trimmedText)) return false;
 		const extracted = extractRecipeUrlFromText(trimmedText);
 		return (
 			!extracted.hasUnsupportedScheme &&
@@ -245,6 +274,101 @@
 		}
 		return false;
 	}
+	$effect(() => {
+		if (confirmingAction === 'close' && !hasUnappliedInput()) {
+			confirmingAction = null;
+		}
+		if (confirmingAction === 'offline-cover' && !offlinePhotoCoverBlocked) {
+			confirmingAction = null;
+		}
+	});
+	async function requestDiscard() {
+		if (voiceBlocking || uploadingCover) return;
+		confirmingAction = 'discard';
+		await tick();
+		if (!alive) return;
+		keepEditingButton?.scrollIntoView({ block: 'nearest' });
+		keepEditingButton?.focus({ preventScroll: true });
+	}
+	export async function requestClose() {
+		if (!hasUnappliedInput()) {
+			confirmingAction = null;
+			close?.();
+			return;
+		}
+		confirmingAction = 'close';
+		await tick();
+		if (!alive) return;
+		keepEditingButton?.scrollIntoView({ block: 'nearest' });
+		keepEditingButton?.focus({ preventScroll: true });
+	}
+	function confirmClose() {
+		if (uploadingCover) {
+			cancelCoverUpload();
+		}
+		if (reading) {
+			abortPhotoRead();
+		}
+		if (busy) {
+			captureGeneration++;
+			controller?.abort();
+			controller = undefined;
+			busy = false;
+		}
+		confirmingAction = null;
+		close?.();
+	}
+	async function keepEditing() {
+		const previous = confirmingAction;
+		confirmingAction = null;
+		await tick();
+		if (!alive) return;
+		if (previous === 'discard') {
+			discardTriggerButton?.focus({ preventScroll: true });
+			return;
+		}
+		if (pasteIngredientsText.trim() && pasteIngredientsOpen) {
+			pasteIngredientsEl?.focus({ preventScroll: true });
+			return;
+		}
+		if (pasteStepsText.trim() && pasteStepsOpen) {
+			pasteStepsEl?.focus({ preventScroll: true });
+			return;
+		}
+		if (isReviewingImportDraft(session)) {
+			saveSubmitButton?.focus({ preventScroll: true });
+			return;
+		}
+		captureSubmitButton?.focus({ preventScroll: true });
+	}
+	async function keepOfflineDraft() {
+		confirmingAction = null;
+		await tick();
+		if (!alive) return;
+		saveSubmitButton?.focus({ preventScroll: true });
+	}
+	export function handleEscape(event?: {
+		defaultPrevented?: boolean;
+		repeat?: boolean;
+		preventDefault?: () => void;
+	}) {
+		if (event?.defaultPrevented) return;
+		event?.preventDefault?.();
+		if (event?.repeat) return;
+		if (confirmingAction === 'offline-cover') {
+			void keepOfflineDraft();
+			return;
+		}
+		if (confirmingAction === 'discard') {
+			discardDraft();
+			return;
+		}
+		if (confirmingAction === 'close') {
+			confirmClose();
+			return;
+		}
+		void requestClose();
+	}
 	function updateTagsText(raw: string) {
 		tagsText = raw;
 		if (session.draft) {
@@ -267,6 +391,7 @@
 	async function addPastedIngredients() {
 		const draft = session.draft;
 		if (!draft) return;
+		confirmingAction = null;
 		const applied = applyPastedIngredientLines(draft.ingredients, pasteIngredientsText);
 		if (!applied.ok) {
 			pasteIngredientsError = applied.error;
@@ -306,6 +431,7 @@
 	async function commitPastedSteps() {
 		const draft = session.draft;
 		if (!draft) return;
+		confirmingAction = null;
 		const applied = applyPastedSteps(draft.steps, pasteStepsText, {
 			stepSections: draft.stepSections ?? []
 		});
@@ -347,24 +473,19 @@
 			draftFormEl?.querySelectorAll<HTMLElement>('.draft-step')[applied.firstInsertedIndex];
 		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('textarea'));
 	}
-	async function postCoverBlob(body: Blob): Promise<string> {
-		const response = await fetch('/api/recipe-covers', {
-			method: 'POST',
-			headers: { 'Content-Type': 'image/jpeg' },
-			body
-		});
-		const result = await response.json().catch(() => null);
-		if (!response.ok) {
-			throw new Error(
-				typeof result?.error === 'string' && result.error
-					? result.error
-					: 'Could not upload the cover photo.'
-			);
-		}
-		if (typeof result?.image !== 'string' || !COVER_PATH.test(result.image)) {
-			throw new Error('Could not upload the cover photo.');
-		}
-		return result.image;
+	let coverController: AbortController | undefined;
+	let coverGeneration = 0;
+	function abortCoverUpload() {
+		coverGeneration++;
+		coverController?.abort();
+		coverController = undefined;
+		uploadingCover = false;
+		if (coverInput) coverInput.value = '';
+	}
+	function cancelCoverUpload() {
+		if (!uploadingCover) return;
+		abortCoverUpload();
+		error = '';
 	}
 	async function uploadCover(event: Event) {
 		const input = event.currentTarget as HTMLInputElement;
@@ -376,14 +497,30 @@
 			input.value = '';
 			return;
 		}
+		const generation = ++coverGeneration;
+		const currentController = createCoverAbortController();
+		coverController = currentController;
 		uploadingCover = true;
+		confirmingAction = null;
 		error = '';
 		try {
-			const body = await prepareCover(file);
-			if (!alive || session !== targetSession || owner !== startedOwner) return;
-			const image = await postCoverBlob(body);
+			const body = await prepareCover(file, currentController.signal);
+			if (
+				!alive ||
+				generation !== coverGeneration ||
+				currentController.signal.aborted ||
+				session !== targetSession ||
+				owner !== startedOwner
+			)
+				return;
+			const image = await uploadCoverBlob(body, {
+				signal: currentController.signal,
+				fetchImpl: fetch
+			});
 			if (
 				alive &&
+				generation === coverGeneration &&
+				!currentController.signal.aborted &&
 				session === targetSession &&
 				session.draft === targetDraft &&
 				owner === startedOwner
@@ -394,6 +531,9 @@
 		} catch (cause) {
 			if (
 				alive &&
+				generation === coverGeneration &&
+				!currentController.signal.aborted &&
+				!isCoverUploadAbortError(cause) &&
 				session === targetSession &&
 				session.draft === targetDraft &&
 				owner === startedOwner
@@ -401,12 +541,16 @@
 				error = cause instanceof Error ? cause.message : 'Could not read that photo.';
 			}
 		} finally {
-			if (alive) uploadingCover = false;
+			if (alive && generation === coverGeneration) {
+				uploadingCover = false;
+				coverController = undefined;
+			}
 			input.value = '';
 		}
 	}
 	function removeCover() {
 		if (uploadingCover || voiceBlocking) return;
+		confirmingAction = null;
 		if (session.photo) session.skipPhotoCover = true;
 		if (session.draft) session.draft.image = '';
 	}
@@ -579,11 +723,12 @@
 		controller?.abort();
 		controller = undefined;
 		abortPhotoRead();
+		abortCoverUpload();
 		busy = false;
-		uploadingCover = false;
+		confirmingAction = null;
 		captureSubmitted = false;
 		draftSubmitted = false;
-		moreDetailsOpen = shouldOpenDraftMoreDetails(nextSession, canUploadCover);
+		moreDetailsOpen = shouldOpenDraftMoreDetails(nextSession, canUploadCover || signedIn);
 		syncDraftInputs(nextSession.draft);
 		nutritionOpen = shouldOpenDraftNutrition(nextSession.draft, nextSession.baseline);
 		visionBlocked = false;
@@ -619,6 +764,7 @@
 		controller?.abort();
 		controller = undefined;
 		abortPhotoRead();
+		abortCoverUpload();
 		busy = false;
 	});
 
@@ -654,13 +800,14 @@
 		if (voiceBlocking) return;
 		stopVoice?.();
 		clearVoice?.();
+		abortCoverUpload();
+		confirmingAction = null;
 		activeDraftUndo?.invalidate();
 		activeDraftUndo = null;
 		session = emptyImportSession();
 		visionBlocked = false;
 		error = '';
 		needsAISettings = false;
-		uploadingCover = false;
 		captureSubmitted = false;
 		draftSubmitted = false;
 		moreDetailsOpen = false;
@@ -867,7 +1014,8 @@
 				activeDraftUndo = applied.canUndo ? applied : null;
 				observedDraft = targetSession.draft;
 				draftSubmitted = false;
-				moreDetailsOpen = shouldOpenDraftMoreDetails(targetSession, canUploadCover);
+				confirmingAction = null;
+				moreDetailsOpen = shouldOpenDraftMoreDetails(targetSession, canUploadCover || signedIn);
 				syncDraftInputs(targetSession.draft);
 				nutritionOpen = shouldOpenDraftNutrition(targetSession.draft, targetSession.baseline);
 				busy = false;
@@ -966,13 +1114,21 @@
 		needsAISettings = false;
 		onbacktosearch?.();
 	}
+	async function saveWithoutOfflineCover() {
+		confirmingAction = null;
+		await performSaveDraft({ skipOfflineCover: true });
+	}
 	async function saveDraft(event: SubmitEvent) {
 		event.preventDefault();
+		await performSaveDraft();
+	}
+	async function performSaveDraft(options?: { skipOfflineCover?: boolean }) {
 		if (voiceBlocking || uploadingCover) return;
 		stopVoice?.();
 		const targetSession = session;
 		const draft = targetSession.draft;
 		if (!draft) return;
+		confirmingAction = null;
 		error = '';
 		if (pasteIngredientsText.trim()) {
 			const applied = applyPastedIngredientLines(draft.ingredients, pasteIngredientsText);
@@ -1053,7 +1209,19 @@
 			error = validation.error;
 			return;
 		}
-		if (
+		if (options?.skipOfflineCover) {
+			targetSession.skipPhotoCover = true;
+			validation.recipe.image = '';
+		} else if (offlinePhotoCoverBlocked) {
+			moreDetailsOpen = true;
+			confirmingAction = 'offline-cover';
+			await tick();
+			if (alive) {
+				keepDraftButton?.scrollIntoView({ block: 'nearest' });
+				keepDraftButton?.focus({ preventScroll: true });
+			}
+			return;
+		} else if (
 			canUploadCover &&
 			!validation.recipe.image &&
 			targetSession.photo &&
@@ -1064,13 +1232,28 @@
 			const draftInputs = () =>
 				JSON.stringify([draft, tagsText, quantityInputs, pasteIngredientsText, pasteStepsText]);
 			const submittedInputs = draftInputs();
+			const generation = ++coverGeneration;
+			const currentController = createCoverAbortController();
+			coverController = currentController;
 			uploadingCover = true;
 			try {
-				const body = await prepareCoverFromDataUrl(photo);
-				if (!alive || session !== targetSession || owner !== startedOwner) return;
-				const image = await postCoverBlob(body);
+				const body = await prepareCoverFromDataUrl(photo, currentController.signal);
 				if (
 					!alive ||
+					generation !== coverGeneration ||
+					currentController.signal.aborted ||
+					session !== targetSession ||
+					owner !== startedOwner
+				)
+					return;
+				const image = await uploadCoverBlob(body, {
+					signal: currentController.signal,
+					fetchImpl: fetch
+				});
+				if (
+					!alive ||
+					generation !== coverGeneration ||
+					currentController.signal.aborted ||
 					session !== targetSession ||
 					owner !== startedOwner ||
 					session.draft !== draft ||
@@ -1086,8 +1269,12 @@
 				}
 				validation.recipe.image = image;
 			} catch (cause) {
+				if (currentController.signal.aborted || isCoverUploadAbortError(cause)) {
+					return;
+				}
 				if (
 					alive &&
+					generation === coverGeneration &&
 					session === targetSession &&
 					session.draft === draft &&
 					owner === startedOwner
@@ -1097,7 +1284,10 @@
 				}
 				return;
 			} finally {
-				if (alive) uploadingCover = false;
+				if (alive && generation === coverGeneration) {
+					uploadingCover = false;
+					coverController = undefined;
+				}
 			}
 		}
 		draftSubmitted = false;
@@ -1284,6 +1474,7 @@
 			<button
 				class="primary full"
 				type="submit"
+				bind:this={captureSubmitButton}
 				disabled={voiceRetained || (!session.url.trim() && !session.text.trim() && !session.photo)}
 				use:busyAction={busy || reading || voiceBlocking}
 				aria-busy={busy}
@@ -1304,7 +1495,8 @@
 					error = '';
 					needsAISettings = false;
 					captureSubmitted = false;
-					if (shouldOpenDraftMoreDetails(session, canUploadCover)) moreDetailsOpen = true;
+					if (shouldOpenDraftMoreDetails(session, canUploadCover || signedIn))
+						moreDetailsOpen = true;
 					if (shouldOpenDraftNutrition(session.draft, session.baseline)) nutritionOpen = true;
 					session.reviewingDraft = true;
 				}}>Return to reviewed draft</button
@@ -1313,6 +1505,22 @@
 			Structured recipe text and recipe links work without AI; unstructured pages, rough notes, and
 			photos require a connected model. You’ll review quantities and steps before saving.
 		</p>
+		{#if confirmingAction === 'close'}
+			<div class="draft-footer confirming-discard">
+				<p class="discard-prompt" role="status">Cancel import and close?</p>
+				<div class="draft-footer-actions">
+					<button
+						class="secondary"
+						type="button"
+						bind:this={keepEditingButton}
+						onclick={() => void keepEditing()}>Keep editing</button
+					>
+					<button class="primary danger-button" type="button" onclick={confirmClose}
+						>Discard changes</button
+					>
+				</div>
+			</div>
+		{/if}
 	</form>
 {:else}
 	{@const draft = session.draft!}
@@ -1327,9 +1535,11 @@
 		bind:this={draftFormEl}
 		onsubmit={saveDraft}
 		oninput={() => {
+			if (confirmingAction) confirmingAction = null;
 			if (error) error = '';
 		}}
 		onchange={() => {
+			if (confirmingAction) confirmingAction = null;
 			if (error) error = '';
 		}}
 		in:revealMotion
@@ -1708,7 +1918,7 @@
 				}}
 			>
 				<img
-					src={(promotingPhotoCover ? session.photo : draft.image) || recipePlaceholder(draft)}
+					src={(showingSessionPhotoCover ? session.photo : draft.image) || recipePlaceholder(draft)}
 					alt="Recipe cover preview"
 				/>
 				{#if canUploadCover}<input
@@ -1723,12 +1933,13 @@
 						type="button"
 						class="secondary"
 						aria-describedby="import-cover-help"
+						aria-busy={uploadingCover}
 						use:busyAction={uploadingCover}
 						onclick={() => {
 							if (!uploadingCover) coverInput?.click();
 						}}>{uploadingCover ? 'Uploading…' : 'Upload cover photo'}</button
 					>{/if}
-				{#if draft.image || promotingPhotoCover}<button
+				{#if draft.image || showingSessionPhotoCover}<button
 						type="button"
 						class="text-button"
 						use:busyAction={uploadingCover}
@@ -1744,7 +1955,9 @@
 						? promotingPhotoCover
 							? 'Using your attached recipe photo as the cover. Upload another photo or remove it before saving.'
 							: 'JPG, PNG, or WebP up to 10 MB. Photos are resized and shared with your household.'
-						: 'Paste a public HTTPS image link below, or sign in while online to upload a cover photo.'}
+						: offlinePhotoCoverBlocked
+							? 'Your attached recipe photo is kept on this draft. Reconnect before saving to upload it as the cover, or remove it.'
+							: 'Paste a public HTTPS image link below, or sign in while online to upload a cover photo.'}
 				</p>
 			</div>
 			{#if !COVER_PATH.test(draft.image)}<FormField
@@ -1820,13 +2033,13 @@
 					</FormField>{/each}
 			</div>
 		</details>
-		<button
-			class="text-button"
-			type="button"
-			use:busyAction={voiceBlocking}
-			use:focusHandoff={{ target: '.recipe-dropzone textarea' }}
-			onclick={discardDraft}>Discard draft</button
-		>
+		{#if confirmingAction === null && !uploadingCover}<button
+				class="text-button"
+				type="button"
+				bind:this={discardTriggerButton}
+				use:busyAction={voiceBlocking}
+				onclick={() => void requestDiscard()}>Discard draft</button
+			>{/if}
 		{#if draftSourceUrl || draftSourceName}<p class="field-help">
 				{#if draftSourceName}Source: {draftSourceName}{#if draftSourceUrl}
 						·
@@ -1846,21 +2059,91 @@
 			>
 				{error || pasteIngredientsError || pasteStepsError || draftValidation.summary}
 			</p>{/if}
-		<div class="draft-footer">
-			<button
-				class="secondary"
-				type="button"
-				use:focusHandoff={{ target: '.recipe-dropzone textarea' }}
-				onclick={() => {
-					session.reviewingDraft = false;
-					pasteStepsError = '';
-					draftSubmitted = false;
-					error = '';
-					needsAISettings = false;
-				}}><ChevronLeft size={18} />Back</button
-			><button class="primary" type="submit" use:busyAction={voiceBlocking || uploadingCover}
-				><Check size={18} />Save recipe</button
-			>
+		<div class="draft-footer" class:confirming-discard={confirmingAction !== null}>
+			{#if confirmingAction === 'offline-cover'}
+				<p class="discard-prompt" role="alert">
+					You’re offline — cover upload needs connectivity. Save without cover?
+				</p>
+				<div class="draft-footer-actions">
+					<button
+						class="secondary"
+						type="button"
+						bind:this={keepDraftButton}
+						onclick={() => void keepOfflineDraft()}>Keep draft</button
+					>
+					<button class="primary" type="button" onclick={() => void saveWithoutOfflineCover()}
+						>Save without cover</button
+					>
+				</div>
+			{:else if confirmingAction === 'discard'}
+				<p class="discard-prompt" role="status">Discard this recipe draft?</p>
+				<div class="draft-footer-actions">
+					<button
+						class="secondary"
+						type="button"
+						bind:this={keepEditingButton}
+						onclick={() => void keepEditing()}>Keep editing</button
+					>
+					<button
+						class="primary danger-button"
+						type="button"
+						use:focusHandoff={{ target: '.recipe-dropzone textarea' }}
+						onclick={discardDraft}>Discard draft</button
+					>
+				</div>
+			{:else if confirmingAction === 'close'}
+				<p class="discard-prompt" role="status">
+					{uploadingCover
+						? 'Cancel cover upload and close?'
+						: 'Discard unapplied changes and close?'}
+				</p>
+				<div class="draft-footer-actions">
+					<button
+						class="secondary"
+						type="button"
+						bind:this={keepEditingButton}
+						onclick={() => void keepEditing()}>Keep editing</button
+					>
+					<button class="primary danger-button" type="button" onclick={confirmClose}
+						>Discard changes</button
+					>
+				</div>
+			{:else}
+				{#if uploadingCover}
+					<button
+						class="secondary"
+						type="button"
+						use:focusHandoff={{
+							within: '.draft-footer',
+							target: 'button[type="submit"]',
+							fallback: '#recipe-import-title'
+						}}
+						onclick={cancelCoverUpload}>Cancel upload</button
+					>
+				{:else}
+					<button
+						class="secondary"
+						type="button"
+						use:focusHandoff={{ target: '.recipe-dropzone textarea' }}
+						onclick={() => {
+							confirmingAction = null;
+							session.reviewingDraft = false;
+							pasteStepsError = '';
+							draftSubmitted = false;
+							error = '';
+							needsAISettings = false;
+						}}><ChevronLeft size={18} />Back</button
+					>
+				{/if}
+				<button
+					class="primary"
+					type="submit"
+					bind:this={saveSubmitButton}
+					aria-busy={uploadingCover}
+					use:busyAction={voiceBlocking || uploadingCover}
+					><Check size={18} />{uploadingCover ? 'Uploading cover…' : 'Save recipe'}</button
+				>
+			{/if}
 		</div>
 	</form>
 {/if}

@@ -443,11 +443,7 @@
 		DEFAULT_SYNC_COALESCE_MS
 	} from '#lib/client-sync.ts';
 	import type { SyncConflict } from '#lib/offline-sync.ts';
-	import {
-		containsEmbeddedUrlScheme,
-		extractRecipeUrlFromText,
-		parseStructuredRecipeText
-	} from '#lib/recipe-scraper.ts';
+	import { extractRecipeUrlFromText, parseStructuredRecipeText } from '#lib/recipe-scraper.ts';
 	import {
 		applyApprovedNutrition,
 		applyGeneratedBatchSave,
@@ -7760,6 +7756,28 @@
 			})
 		);
 	}
+	function requestModalClose() {
+		if (modal === 'import' && typeof recipeImport?.requestClose === 'function') {
+			void recipeImport.requestClose();
+			return;
+		}
+		closeDialog();
+	}
+	function handleModalEscape(event: KeyboardEvent) {
+		if (modal === 'import') {
+			if (recipeImport?.handleEscape) {
+				recipeImport.handleEscape(event);
+				return;
+			}
+			if (typeof recipeImport?.requestClose === 'function') {
+				event.preventDefault();
+				void recipeImport.requestClose();
+				return;
+			}
+		}
+		event.preventDefault();
+		closeDialog();
+	}
 	function handleWindowFocusIn(e: FocusEvent) {
 		handleToastWindowFocusIn(e);
 	}
@@ -7798,8 +7816,15 @@
 			onboardingStatus: kitchen.preferences.onboardingStatus
 		});
 		if (result.dismissed === 'modal') {
-			e.preventDefault?.();
-			applyClosedModalState(result.state);
+			if (modal === 'import' && recipeImport?.handleEscape) {
+				recipeImport.handleEscape(e);
+			} else if (modal === 'import' && typeof recipeImport?.requestClose === 'function') {
+				e.preventDefault?.();
+				void recipeImport.requestClose();
+			} else {
+				e.preventDefault?.();
+				applyClosedModalState(result.state);
+			}
 		} else if (result.dismissed === 'editingRecipe') {
 			if (recipeEditor?.handleEscape) {
 				recipeEditor.handleEscape(e);
@@ -7945,6 +7970,13 @@
 		autoStartImport = false;
 		const explicitUrl = input.url?.trim() || undefined;
 		const trimmedPrompt = input.prompt.trim();
+		if (!input.image && !explicitUrl && trimmedPrompt) {
+			const localDraft = parseStructuredRecipeText(trimmedPrompt);
+			if (localDraft) {
+				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+				return localDraft;
+			}
+		}
 		const extractedExplicit =
 			!input.image && explicitUrl ? extractRecipeUrlFromText(explicitUrl) : null;
 		const extractedPrompt =
@@ -8021,20 +8053,6 @@
 					}
 				}
 				throw err;
-			}
-		}
-		if (
-			!input.image &&
-			!explicitUrl &&
-			trimmedPrompt &&
-			!extractedPrompt?.urlCount &&
-			!extractedPrompt?.hasUnsupportedScheme &&
-			!containsEmbeddedUrlScheme(trimmedPrompt)
-		) {
-			const localDraft = parseStructuredRecipeText(trimmedPrompt);
-			if (localDraft) {
-				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
-				return localDraft;
 			}
 		}
 		const continuation: PendingAIContinuation = { kind: 'import' };
@@ -9883,7 +9901,8 @@
 			.join(' ')}
 		labelledBy={modal === 'import' ? 'recipe-import-title' : undefined}
 		label={dialogNames[modal] || 'Kitchen dialog'}
-		onclose={closeDialog}
+		onclose={requestModalClose}
+		onescape={modal === 'import' ? handleModalEscape : undefined}
 	>
 		{#snippet header()}
 			{#if modal === voice.target && (voice.target !== 'import' || !isReviewingImportDraft(importSession)) && (voice.busy || voice.retained || Boolean(voice.error))}<VoiceSessionBanner
@@ -9945,7 +9964,9 @@
 						);
 					}}
 					{scanBusy}
+					signedIn={Boolean(user)}
 					canUploadCover={Boolean(user) && online}
+					close={closeDialog}
 					autoCapture={autoStartImport}
 					onconsumeautocapture={() => {
 						autoStartImport = false;

@@ -2477,9 +2477,13 @@ const pageHookCode = `
 		set editingRecipe(value: Recipe | null) { editingRecipe = value; },
 		get editingRecipeMode() { return editingRecipeMode; },
 		set recipeEditor(value: unknown) { recipeEditor = value as never; },
+		set recipeImport(value: unknown) { recipeImport = value as never; },
 		get importSession() { return importSession; },
 		set importSession(value: ImportSession) { importSession = value; },
 		get toastUndo() { return statusStore.state.toast?.undo ?? null; },
+		openImport,
+		requestModalClose,
+		handleModalEscape,
 		openNewRecipe,
 		openRecipeEditor,
 		saveEditedRecipe,
@@ -2594,8 +2598,12 @@ type PageFormApi = {
 	editingRecipe: Recipe | null;
 	readonly editingRecipeMode: 'create' | 'edit';
 	recipeEditor: unknown;
+	recipeImport: unknown;
 	importSession: importSessionMod.ImportSession;
 	readonly toastUndo: (() => void) | null;
+	openImport: (text?: string, options?: { fromSearch?: boolean; autoCapture?: boolean }) => void;
+	requestModalClose: () => void;
+	handleModalEscape: (event: KeyboardEvent) => void;
 	openNewRecipe: () => void;
 	openRecipeEditor: (recipe: Recipe) => void;
 	saveEditedRecipe: (recipe: Recipe) => void;
@@ -6589,5 +6597,505 @@ test('RecipeEditor and RecipeImport support multi-line step paste, auto-commit u
 	} finally {
 		disposeImport();
 		importCompiled.clearTimers();
+	}
+});
+
+test('RecipeEditor and RecipeImport surface plain-language HTML 413/502 cover errors, expose aria-busy Uploading cover… and Cancel upload, guard offline photos, and confirm Discard draft and dirty close/Escape', async () => {
+	const rawEditorSource = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
+	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const attachedPhotoDataUrl = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBD';
+
+	// 1. RecipeEditor: HTML 413 / 502 plain-language alert (zero SyntaxError), aria-busy="true", "Uploading cover…", and "Cancel upload".
+	let editorCoverResolver = null as ((response: Response) => void) | null;
+	let editorNextCoverResponse: () => Promise<Response> = async () =>
+		new Response('<html><body><h1>413 Request Entity Too Large</h1></body></html>', {
+			status: 413,
+			headers: { 'content-type': 'text/html' }
+		});
+
+	type EditorCoverApi = {
+		readonly draft: Recipe;
+		readonly uploading: boolean;
+		readonly uploadError: string;
+		uploadCover: (event: Event) => Promise<void>;
+		cancelCoverUpload: () => void;
+	};
+
+	const editorCompiled = compileClientScriptModule(
+		'src/lib/components/RecipeEditor.svelte',
+		rawEditorSource,
+		`(globalThis as any).__onEditorCoverMount?.({
+			get draft() { return draft; },
+			get uploading() { return uploading; },
+			get uploadError() { return uploadError; },
+			uploadCover,
+			cancelCoverUpload
+		});`,
+		{
+			'#lib/cover-upload.ts': {
+				...coverUploadMod,
+				prepareCover: async () => new Blob(['prepared-editor-cover'], { type: 'image/jpeg' })
+			}
+		},
+		{
+			fetch: async (url: string, init?: RequestInit) => {
+				if (url === '/api/recipe-covers' && init?.method === 'POST') {
+					return await editorNextCoverResponse();
+				}
+				return new Response('{}', { status: 200 });
+			}
+		}
+	);
+
+	const editorRecipe = structuredClone(createInitialState().recipes[0]);
+	editorRecipe.image = '';
+	let editorApi!: EditorCoverApi;
+	editorCompiled.sandbox.__onEditorCoverMount = (captured: EditorCoverApi) => {
+		editorApi = captured;
+	};
+	const disposeEditor = svelteClient.effect_root(() => {
+		editorCompiled.exports.default(
+			{},
+			{
+				recipe: editorRecipe,
+				mode: 'edit',
+				canUploadCover: true,
+				cancel: () => {},
+				save: () => {}
+			}
+		);
+	});
+
+	try {
+		const makeFileEvent = () =>
+			({
+				currentTarget: {
+					files: [{ name: 'large.jpg', type: 'image/jpeg', size: 2048 }],
+					value: 'C:\\fakepath\\large.jpg'
+				}
+			}) as unknown as Event;
+
+		await editorApi.uploadCover(makeFileEvent());
+		assert.match(editorApi.uploadError, /too large/i);
+		assert.doesNotMatch(editorApi.uploadError, /SyntaxError|Unexpected token/i);
+
+		editorNextCoverResponse = async () =>
+			new Response('<html><body>502 Bad Gateway</body></html>', {
+				status: 502,
+				headers: { 'content-type': 'text/html' }
+			});
+		await editorApi.uploadCover(makeFileEvent());
+		assert.match(editorApi.uploadError, /temporarily unavailable/i);
+		assert.doesNotMatch(editorApi.uploadError, /SyntaxError|Unexpected token/i);
+
+		let notifyEditorCoverFetch: (() => void) | undefined;
+		const editorCoverFetchStarted = new Promise<void>((resolve) => {
+			notifyEditorCoverFetch = resolve;
+		});
+		editorNextCoverResponse = () => {
+			notifyEditorCoverFetch?.();
+			return new Promise<Response>((resolve) => {
+				editorCoverResolver = resolve;
+			});
+		};
+		const inFlightEditorUpload = editorApi.uploadCover(makeFileEvent());
+		await editorCoverFetchStarted;
+		assert.equal(editorApi.uploading, true);
+		editorApi.cancelCoverUpload();
+		editorCoverResolver?.(
+			new Response(JSON.stringify({ image: `/api/recipe-covers/${'c'.repeat(64)}` }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		await inFlightEditorUpload;
+		assert.equal(editorApi.uploading, false);
+		assert.equal(editorApi.uploadError, '');
+		assert.equal(editorApi.draft.image, '');
+	} finally {
+		disposeEditor();
+		editorCompiled.clearTimers();
+	}
+
+	// Verify SSR markup of RecipeEditor and RecipeImport while uploading renders aria-busy="true", "Uploading cover…", and "Cancel upload".
+	const uploadingEditorSsr = compileServerModule(
+		'src/lib/components/RecipeEditor.svelte',
+		injectScriptHook(rawEditorSource, 'uploading = true;'),
+		{
+			...dialogPrimitivesMap,
+			'./FormField.svelte': formFieldMod,
+			'./StatusRegion.svelte': { __esModule: true, default: noopComponent }
+		}
+	);
+	const editorUploadingHtml = render(uploadingEditorSsr.exports.default, {
+		props: {
+			recipe: editorRecipe,
+			mode: 'create',
+			canUploadCover: true,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	assert.match(editorUploadingHtml, /aria-busy="true"[^>]*>[\s\S]*?Uploading cover…/);
+	assert.match(editorUploadingHtml, />Cancel upload<\/button>/);
+
+	const uploadingImportSsr = compileServerModule(
+		'src/lib/components/RecipeImport.svelte',
+		injectScriptHook(rawImportSource, 'uploadingCover = true;'),
+		{ './FormField.svelte': formFieldMod }
+	);
+	const importUploadingHtml = render(uploadingImportSsr.exports.default, {
+		props: {
+			session: {
+				...importSessionMod.emptyImportSession(),
+				photo: attachedPhotoDataUrl,
+				photoName: 'dish.jpg',
+				draft: structuredClone(editorRecipe),
+				baseline: recipeDraftMod.createDraftBaseline(editorRecipe),
+				reviewingDraft: true
+			},
+			canUploadCover: true,
+			signedIn: true,
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	assert.match(importUploadingHtml, /aria-busy="true"[^>]*>[\s\S]*?Uploading cover…/);
+	assert.match(importUploadingHtml, />Cancel upload<\/button>/);
+
+	// Verify offline signed-in SSR keeps session.photo preview visible in .cover-picker!
+	const offlineImportSsr = compileServerModule(
+		'src/lib/components/RecipeImport.svelte',
+		rawImportSource,
+		{ './FormField.svelte': formFieldMod }
+	);
+	const offlineImportHtml = render(offlineImportSsr.exports.default, {
+		props: {
+			session: {
+				...importSessionMod.emptyImportSession(),
+				photo: attachedPhotoDataUrl,
+				photoName: 'offline-dish.jpg',
+				draft: structuredClone(editorRecipe),
+				baseline: recipeDraftMod.createDraftBaseline(editorRecipe),
+				reviewingDraft: true
+			},
+			canUploadCover: false,
+			signedIn: true,
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	assert.equal(offlineImportHtml.includes(`src="${attachedPhotoDataUrl}"`), true);
+
+	// 2. RecipeImport live behavior: HTML 413/502 plain-language errors, saveDraft Cancel upload preserving draft & session.photo,
+	//    offline signed-in Keep draft / Save without cover, two-step Discard draft, and +page ModalDialog close/Escape guards.
+	let importNextCoverResponse: (signal?: AbortSignal) => Promise<Response> = async () =>
+		new Response('<html><body>413 Entity Too Large</body></html>', {
+			status: 413,
+			headers: { 'content-type': 'text/html' }
+		});
+
+	type GuardedImportApi = {
+		readonly session: importSessionMod.ImportSession;
+		readonly uploadingCover: boolean;
+		readonly confirmingAction: 'discard' | 'close' | 'offline-cover' | null;
+		readonly error: string;
+		pasteIngredientsText: string;
+		pasteStepsText: string;
+		readonly quantityInputs: string[];
+		keepEditingButton: HTMLButtonElement | undefined;
+		keepDraftButton: HTMLButtonElement | undefined;
+		hasUnappliedInput: () => boolean;
+		updateIngredientQuantity: (index: number, raw: string) => void;
+		saveDraft: (event: SubmitEvent) => Promise<void>;
+		cancelCoverUpload: () => void;
+		requestDiscard: () => Promise<void>;
+		discardDraft: () => void;
+		keepEditing: () => Promise<void>;
+		keepOfflineDraft: () => Promise<void>;
+		saveWithoutOfflineCover: () => Promise<void>;
+		requestClose: () => Promise<void>;
+		confirmClose: () => void;
+		handleEscape: (event?: KeyboardEvent) => void;
+	};
+
+	const guardedImportCompiled = compileClientScriptModule(
+		'src/lib/components/RecipeImport.svelte',
+		rawImportSource,
+		`(globalThis as any).__onGuardedImportMount?.({
+			get session() { return session; },
+			get uploadingCover() { return uploadingCover; },
+			get confirmingAction() { return confirmingAction; },
+			get error() { return error; },
+			get pasteIngredientsText() { return pasteIngredientsText; },
+			set pasteIngredientsText(v: string) { pasteIngredientsText = v; },
+			get pasteStepsText() { return pasteStepsText; },
+			set pasteStepsText(v: string) { pasteStepsText = v; },
+			get quantityInputs() { return quantityInputs; },
+			set keepEditingButton(el: HTMLButtonElement | undefined) { keepEditingButton = el; },
+			set keepDraftButton(el: HTMLButtonElement | undefined) { keepDraftButton = el; },
+			hasUnappliedInput,
+			updateIngredientQuantity,
+			saveDraft,
+			cancelCoverUpload,
+			requestDiscard,
+			discardDraft,
+			keepEditing,
+			keepOfflineDraft,
+			saveWithoutOfflineCover,
+			requestClose,
+			confirmClose,
+			handleEscape
+		});`,
+		{
+			'#lib/cover-upload.ts': {
+				...coverUploadMod,
+				prepareCoverFromDataUrl: async () =>
+					new Blob(['prepared-import-cover'], { type: 'image/jpeg' })
+			}
+		},
+		{
+			fetch: async (url: string, init?: RequestInit) => {
+				if (url === '/api/recipe-covers' && init?.method === 'POST') {
+					return await importNextCoverResponse(init.signal ?? undefined);
+				}
+				return new Response('{}', { status: 200 });
+			}
+		}
+	);
+
+	let pageApi!: PageFormApi;
+	const pageClientCompiled = compileClientScriptModule(
+		'src/routes/+page.svelte',
+		hookedPageSource,
+		'',
+		{
+			'#lib/components/RecipeImport.svelte': {
+				__esModule: true,
+				default: noopComponent,
+				emptyImportSession: importSessionMod.emptyImportSession
+			}
+		}
+	);
+	pageClientCompiled.sandbox.__onPageFormInit = (captured: PageFormApi) => {
+		pageApi = captured;
+	};
+
+	const baseDraft = structuredClone(createInitialState().recipes[0]);
+	baseDraft.title = 'Roasted Carrots with Tahini';
+	baseDraft.image = '';
+	const liveSession = svelteClient.proxy<importSessionMod.ImportSession>({
+		...importSessionMod.emptyImportSession(),
+		photo: attachedPhotoDataUrl,
+		photoName: 'carrots.jpg',
+		draft: structuredClone(baseDraft),
+		baseline: recipeDraftMod.createDraftBaseline(baseDraft),
+		reviewingDraft: true
+	});
+	const savedRecipes: Recipe[] = [];
+	let canUploadProps = svelteClient.proxy({ online: true, signedIn: true });
+	let importApi!: GuardedImportApi;
+	guardedImportCompiled.sandbox.__onGuardedImportMount = (captured: GuardedImportApi) => {
+		importApi = captured;
+	};
+
+	const disposePage = svelteClient.effect_root(() => {
+		pageClientCompiled.exports.default(
+			{},
+			{ data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+		);
+	});
+	const disposeGuardedImport = svelteClient.effect_root(() => {
+		guardedImportCompiled.exports.default(
+			{},
+			{
+				get session() {
+					return liveSession;
+				},
+				set session(next: importSessionMod.ImportSession) {
+					Object.assign(liveSession, next);
+				},
+				get canUploadCover() {
+					return canUploadProps.online && canUploadProps.signedIn;
+				},
+				get signedIn() {
+					return canUploadProps.signedIn;
+				},
+				close: () => {
+					pageApi.modal = '';
+				},
+				capture: async () => null,
+				save: (recipe: Recipe) => {
+					savedRecipes.push(recipe);
+				},
+				dictate: () => {}
+			}
+		);
+	});
+
+	try {
+		const submitEvent = { preventDefault: () => {} } as SubmitEvent;
+
+		// HTML 413 & 502 during saveDraft display plain-language alerts with zero SyntaxError.
+		await importApi.saveDraft(submitEvent);
+		assert.match(importApi.error, /too large/i);
+		assert.doesNotMatch(importApi.error, /SyntaxError|Unexpected token/i);
+		assert.equal(savedRecipes.length, 0);
+
+		importNextCoverResponse = async () =>
+			new Response('<html><body>502 Bad Gateway</body></html>', {
+				status: 502,
+				headers: { 'content-type': 'text/html' }
+			});
+		await importApi.saveDraft(submitEvent);
+		assert.match(importApi.error, /temporarily unavailable/i);
+		assert.doesNotMatch(importApi.error, /SyntaxError|Unexpected token/i);
+
+		// Cancel upload during saveDraft aborts in-flight upload and keeps all draft fields and session.photo.
+		let uploadAborted = false;
+		let notifyImportCoverFetch: (() => void) | undefined;
+		const importCoverFetchStarted = new Promise<void>((resolve) => {
+			notifyImportCoverFetch = resolve;
+		});
+		importNextCoverResponse = (signal) => {
+			notifyImportCoverFetch?.();
+			return new Promise<Response>((_resolve, reject) => {
+				signal?.addEventListener('abort', () => {
+					uploadAborted = true;
+					reject(new DOMException('Aborted', 'AbortError'));
+				});
+			});
+		};
+		const inFlightSave = importApi.saveDraft(submitEvent);
+		await importCoverFetchStarted;
+		assert.equal(importApi.uploadingCover, true);
+		importApi.cancelCoverUpload();
+		await inFlightSave;
+		assert.equal(uploadAborted, true);
+		assert.equal(importApi.uploadingCover, false);
+		assert.equal(importApi.error, '');
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(liveSession.photo, attachedPhotoDataUrl);
+		assert.equal(liveSession.draft?.title, 'Roasted Carrots with Tahini');
+
+		// Offline signed-in save pauses first Save recipe click, focuses Keep draft, and offers Keep draft or Save without cover.
+		canUploadProps.online = false;
+		let keepDraftFocused = 0;
+		importApi.keepDraftButton = {
+			scrollIntoView: () => {},
+			focus: () => {
+				keepDraftFocused += 1;
+			}
+		} as unknown as HTMLButtonElement;
+		await importApi.saveDraft(submitEvent);
+		assert.equal(importApi.confirmingAction, 'offline-cover');
+		assert.equal(keepDraftFocused, 1);
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(liveSession.photo, attachedPhotoDataUrl);
+
+		await importApi.keepOfflineDraft();
+		assert.equal(importApi.confirmingAction, null);
+		assert.equal(savedRecipes.length, 0);
+		assert.equal(liveSession.photo, attachedPhotoDataUrl);
+
+		await importApi.saveDraft(submitEvent);
+		assert.equal(importApi.confirmingAction, 'offline-cover');
+		await importApi.saveWithoutOfflineCover();
+		assert.equal(savedRecipes.length, 1);
+		assert.equal(savedRecipes[0].image, '');
+		assert.doesNotMatch(savedRecipes[0].image, /^data:/);
+
+		// Restore skipPhotoCover for remaining discard / close guard assertions.
+		delete liveSession.skipPhotoCover;
+		canUploadProps.online = true;
+
+		// Two-step Discard draft focuses Keep editing without losing draft until confirmed.
+		let keepEditingFocused = 0;
+		importApi.keepEditingButton = {
+			scrollIntoView: () => {},
+			focus: () => {
+				keepEditingFocused += 1;
+			}
+		} as unknown as HTMLButtonElement;
+		await importApi.requestDiscard();
+		assert.equal(importApi.confirmingAction, 'discard');
+		assert.equal(keepEditingFocused, 1);
+		assert.equal(liveSession.draft?.title, 'Roasted Carrots with Tahini');
+		await importApi.keepEditing();
+		assert.equal(importApi.confirmingAction, null);
+		assert.equal(liveSession.draft?.title, 'Roasted Carrots with Tahini');
+
+		// Clean Escape and × close immediately when hasUnappliedInput() is false, preserving importSession.draft.
+		pageApi.importSession = liveSession;
+		pageApi.recipeImport = importApi;
+		pageApi.modal = 'import';
+		assert.equal(importApi.hasUnappliedInput(), false);
+		pageApi.requestModalClose();
+		assert.equal(pageApi.modal, '');
+		assert.equal(liveSession.draft?.title, 'Roasted Carrots with Tahini');
+
+		pageApi.modal = 'import';
+		const makeEsc = () => {
+			let prevented = false;
+			return {
+				key: 'Escape',
+				repeat: false,
+				get defaultPrevented() {
+					return prevented;
+				},
+				preventDefault() {
+					prevented = true;
+				}
+			} as unknown as KeyboardEvent;
+		};
+		pageApi.handleWindowKeydown(makeEsc());
+		assert.equal(pageApi.modal, '');
+		assert.equal(liveSession.draft?.title, 'Roasted Carrots with Tahini');
+
+		// Dirty Escape and × (unapplied pasteIngredientsText or partial fraction) confirm first and focus Keep editing without losing input!
+		pageApi.modal = 'import';
+		importApi.pasteIngredientsText = '2 tbsp tahini';
+		importApi.updateIngredientQuantity(0, '1/');
+		assert.equal(importApi.hasUnappliedInput(), true);
+
+		pageApi.requestModalClose();
+		await svelteClient.tick();
+		await Promise.resolve();
+		assert.equal(pageApi.modal, 'import');
+		assert.equal(importApi.confirmingAction, 'close');
+		assert.equal(keepEditingFocused, 2);
+		assert.equal(importApi.pasteIngredientsText, '2 tbsp tahini');
+		assert.equal(importApi.quantityInputs[0], '1/');
+
+		await importApi.keepEditing();
+		assert.equal(importApi.confirmingAction, null);
+		assert.equal(pageApi.modal, 'import');
+
+		pageApi.handleModalEscape(makeEsc());
+		await svelteClient.tick();
+		await Promise.resolve();
+		assert.equal(pageApi.modal, 'import');
+		assert.equal(importApi.confirmingAction, 'close');
+		assert.equal(keepEditingFocused, 3);
+		assert.equal(importApi.pasteIngredientsText, '2 tbsp tahini');
+		assert.equal(importApi.quantityInputs[0], '1/');
+
+		// Confirming close closes modal while keeping committed draft on importSession.
+		importApi.confirmClose();
+		assert.equal(pageApi.modal, '');
+		assert.equal(liveSession.draft?.title, 'Roasted Carrots with Tahini');
+
+		// Confirming Discard draft clears the session draft.
+		await importApi.requestDiscard();
+		assert.equal(importApi.confirmingAction, 'discard');
+		importApi.discardDraft();
+		assert.equal(liveSession.draft, null);
+	} finally {
+		disposeGuardedImport();
+		disposePage();
+		guardedImportCompiled.clearTimers();
+		pageClientCompiled.clearTimers();
 	}
 });

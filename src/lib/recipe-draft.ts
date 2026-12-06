@@ -30,13 +30,113 @@ export const MAX_RECIPE_SECTION_LENGTH = 100;
 export const MAX_RECIPE_SOURCE_NAME_LENGTH = 200;
 export const MAX_RECIPE_SOURCE_URL_LENGTH = 4_000;
 
+function parseIPv4Value(address: string): number | null {
+	if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(address)) return null;
+	const parts = address.split('.').map((part) => Number(part));
+	if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+	return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+}
+
+function isPublicIPv4Value(value: number): boolean {
+	const inCidr = (base: number, mask: number) => (value & mask) >>> 0 === base >>> 0;
+	if (
+		inCidr(0x00000000, 0xff000000) || // 0.0.0.0/8
+		inCidr(0x0a000000, 0xff000000) || // 10.0.0.0/8
+		inCidr(0x64400000, 0xffc00000) || // 100.64.0.0/10 (CGNAT)
+		inCidr(0x7f000000, 0xff000000) || // 127.0.0.0/8
+		inCidr(0xa9fe0000, 0xffff0000) || // 169.254.0.0/16
+		inCidr(0xac100000, 0xfff00000) || // 172.16.0.0/12
+		inCidr(0xc0000000, 0xffffff00) || // 192.0.0.0/24
+		inCidr(0xc0000200, 0xffffff00) || // 192.0.2.0/24 (TEST-NET-1)
+		inCidr(0xc0586300, 0xffffff00) || // 192.88.99.0/24 (6to4 relay)
+		inCidr(0xc0a80000, 0xffff0000) || // 192.168.0.0/16
+		inCidr(0xc6120000, 0xfffe0000) || // 198.18.0.0/15
+		inCidr(0xc6336400, 0xffffff00) || // 198.51.100.0/24 (TEST-NET-2)
+		inCidr(0xcb007100, 0xffffff00) || // 203.0.113.0/24 (TEST-NET-3)
+		inCidr(0xe0000000, 0xf0000000) || // 224.0.0.0/4 (multicast)
+		inCidr(0xf0000000, 0xf0000000) // 240.0.0.0/4 (reserved/broadcast)
+	) {
+		return false;
+	}
+	return true;
+}
+
+function parseIPv6Words(address: string): number[] | null {
+	if (!address || address.includes('%')) return null;
+	const halves = address.split('::');
+	if (halves.length > 2) return null;
+
+	const expand = (part: string): number[] | null => {
+		if (!part) return [];
+		const tokens = part.split(':');
+		const words: number[] = [];
+		for (let i = 0; i < tokens.length; i++) {
+			const token = tokens[i];
+			if (i === tokens.length - 1 && token.includes('.')) {
+				const ipv4 = parseIPv4Value(token);
+				if (ipv4 === null) return null;
+				words.push((ipv4 >>> 16) & 0xffff, ipv4 & 0xffff);
+			} else {
+				if (!/^[0-9a-f]{1,4}$/i.test(token)) return null;
+				words.push(Number.parseInt(token, 16));
+			}
+		}
+		return words;
+	};
+
+	if (halves.length === 2) {
+		const head = expand(halves[0]);
+		const tail = expand(halves[1]);
+		if (!head || !tail || head.length + tail.length >= 8) return null;
+		return [...head, ...Array<number>(8 - head.length - tail.length).fill(0), ...tail];
+	}
+	const words = expand(halves[0]);
+	if (!words || words.length !== 8) return null;
+	return words;
+}
+
+function isPublicIPv6Words(words: number[]): boolean {
+	// Global unicast 2000::/3 excluding documentation (2001:db8::/32), Teredo (2001::/32), and 6to4 (2002::/16).
+	if (words[0] < 0x2000 || words[0] > 0x3fff) return false;
+	if (words[0] === 0x2001 && words[1] === 0x0db8) return false;
+	if (words[0] === 0x2001 && words[1] === 0x0000) return false;
+	if (words[0] === 0x2002) return false;
+	return true;
+}
+
+export function isPublicHttpsHost(rawHostname: string): boolean {
+	const lowered = rawHostname.toLowerCase();
+	const isBracketedIPv6 = lowered.startsWith('[') && lowered.endsWith(']');
+	const hostname = isBracketedIPv6 ? lowered.slice(1, -1) : lowered;
+	if (
+		!hostname ||
+		hostname.endsWith('.') ||
+		hostname === 'localhost' ||
+		hostname.endsWith('.localhost') ||
+		hostname.endsWith('.local')
+	) {
+		return false;
+	}
+	if (isBracketedIPv6 || hostname.includes(':')) {
+		const words = parseIPv6Words(hostname);
+		return Boolean(words && isPublicIPv6Words(words));
+	}
+	const ipv4 = parseIPv4Value(hostname);
+	if (ipv4 !== null && !isPublicIPv4Value(ipv4)) {
+		return false;
+	}
+	return true;
+}
+
 export function isPublicHttpsSourceUrl(value: string): boolean {
 	const trimmed = value.trim();
 	if (!trimmed) return true;
 	if (trimmed.length > MAX_RECIPE_SOURCE_URL_LENGTH) return false;
 	try {
 		const url = new URL(trimmed);
-		return url.protocol === 'https:' && !url.username && !url.password;
+		return (
+			url.protocol === 'https:' && !url.username && !url.password && isPublicHttpsHost(url.hostname)
+		);
 	} catch {
 		return false;
 	}
@@ -169,7 +269,9 @@ export function isPublicHttpsUrl(value: string): boolean {
 	if (!value || value.length > 4_000) return false;
 	try {
 		const url = new URL(value);
-		return url.protocol === 'https:' && !url.username && !url.password;
+		return (
+			url.protocol === 'https:' && !url.username && !url.password && isPublicHttpsHost(url.hostname)
+		);
 	} catch {
 		return false;
 	}

@@ -1,5 +1,11 @@
 <script lang="ts">
-	import { COVER_PATH, prepareCover } from '#lib/cover-upload.ts';
+	import {
+		COVER_PATH,
+		createCoverAbortController,
+		isCoverUploadAbortError,
+		prepareCover,
+		uploadCoverBlob
+	} from '#lib/cover-upload.ts';
 	import {
 		cloneRecipe,
 		type RecipeEditorSaveResult,
@@ -139,6 +145,15 @@
 	let formEl = $state<HTMLFormElement>();
 	let cancelButton = $state<HTMLButtonElement>();
 	let keepEditingButton = $state<HTMLButtonElement>();
+	let coverController: AbortController | undefined;
+	let uploadGeneration = 0;
+	let alive = true;
+	$effect(() => () => {
+		alive = false;
+		uploadGeneration++;
+		coverController?.abort();
+		coverController = undefined;
+	});
 	$effect(() => {
 		if (
 			!remoteRemoval &&
@@ -385,8 +400,22 @@
 		confirmingDiscard = false;
 		draft.stepSections = setDraftStepSection(draft.stepSections, draft.steps.length, index, value);
 	}
+	function cancelCoverUpload() {
+		if (!uploading) return;
+		uploadGeneration++;
+		coverController?.abort();
+		coverController = undefined;
+		uploading = false;
+		uploadError = '';
+		if (photoInput) photoInput.value = '';
+	}
+	function abortAndCancel() {
+		cancelCoverUpload();
+		cancel();
+	}
 	export async function requestCancel() {
 		if (
+			!uploading &&
 			!hasRecipeEditorChanges(
 				{ draft: initialDraft, tagsText: initialTagsText, pasteText: '', pasteStepsText: '' },
 				{ draft, tagsText, pasteText: pasteIngredientsText, pasteStepsText }
@@ -409,7 +438,7 @@
 		event?.preventDefault?.();
 		if (event?.repeat) return;
 		if (confirmingDiscard) {
-			cancel();
+			abortAndCancel();
 			return;
 		}
 		void requestCancel();
@@ -422,24 +451,40 @@
 	async function uploadCover(event: Event) {
 		const input = event.currentTarget as HTMLInputElement;
 		const file = input.files?.[0];
-		if (!canUploadCover || !file) return;
+		if (!canUploadCover || !file || uploading) {
+			input.value = '';
+			return;
+		}
+		const generation = ++uploadGeneration;
+		const currentController = createCoverAbortController();
+		coverController = currentController;
 		uploading = true;
 		confirmingDiscard = false;
 		uploadError = '';
 		try {
-			const body = await prepareCover(file);
-			const response = await fetch('/api/recipe-covers', {
-				method: 'POST',
-				headers: { 'Content-Type': 'image/jpeg' },
-				body
+			const body = await prepareCover(file, currentController.signal);
+			if (!alive || generation !== uploadGeneration || currentController.signal.aborted) return;
+			const image = await uploadCoverBlob(body, {
+				signal: currentController.signal,
+				fetchImpl: fetch
 			});
-			const result = await response.json();
-			if (!response.ok) throw new Error(result.error || 'Could not upload the cover photo.');
-			draft.image = result.image;
+			if (alive && generation === uploadGeneration && !currentController.signal.aborted) {
+				draft.image = image;
+			}
 		} catch (cause) {
-			uploadError = cause instanceof Error ? cause.message : 'Could not read that photo.';
+			if (
+				alive &&
+				generation === uploadGeneration &&
+				!currentController.signal.aborted &&
+				!isCoverUploadAbortError(cause)
+			) {
+				uploadError = cause instanceof Error ? cause.message : 'Could not read that photo.';
+			}
 		} finally {
-			uploading = false;
+			if (alive && generation === uploadGeneration) {
+				uploading = false;
+				coverController = undefined;
+			}
 			input.value = '';
 		}
 	}
@@ -761,6 +806,7 @@
 						type="button"
 						class="secondary"
 						aria-describedby="editor-cover-help"
+						aria-busy={uploading}
 						use:busyAction={uploading}
 						onclick={() => {
 							if (!uploading) photoInput?.click();
@@ -1152,19 +1198,36 @@
 						bind:this={keepEditingButton}
 						onclick={() => void keepEditing()}>Keep editing</button
 					>
-					<button class="primary danger-button" type="button" onclick={cancel}
+					<button class="primary danger-button" type="button" onclick={abortAndCancel}
 						>Discard changes</button
 					>
 				</div>
 			{:else}
-				<button
-					class="secondary"
-					type="button"
-					bind:this={cancelButton}
-					onclick={() => void requestCancel()}>Cancel</button
-				>
-				<button class="primary" type="submit" use:busyAction={uploading}
-					><Check size={18} />{mode === 'create' ? 'Save recipe' : 'Save changes'}</button
+				{#if uploading}
+					<button
+						class="secondary"
+						type="button"
+						use:focusHandoff={{
+							within: '.draft-footer',
+							target: 'button[type="submit"]',
+							fallback: '#recipe-editor-title'
+						}}
+						onclick={cancelCoverUpload}>Cancel upload</button
+					>
+				{:else}
+					<button
+						class="secondary"
+						type="button"
+						bind:this={cancelButton}
+						onclick={() => void requestCancel()}>Cancel</button
+					>
+				{/if}
+				<button class="primary" type="submit" aria-busy={uploading} use:busyAction={uploading}
+					><Check size={18} />{uploading
+						? 'Uploading cover…'
+						: mode === 'create'
+							? 'Save recipe'
+							: 'Save changes'}</button
 				>
 			{/if}
 		</div>

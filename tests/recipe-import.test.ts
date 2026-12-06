@@ -5236,3 +5236,147 @@ test('POST /api/recipe-import and POST /api/ai share 3-way fallback classificati
 	assert.equal(oauthRefreshCalls, 1);
 	assert.equal(codexFallbackCalls, 1);
 });
+
+test('parseStructuredRecipeText round-trips formatRecipeShareText Source: links, blocks private/non-HTTPS URLs, and warns on unconsumed prose links', () => {
+	const baseRecipe = {
+		...createNewUserState().recipes[0],
+		id: 'shared-lentil-stew',
+		title: 'Smoky Red Lentil Stew',
+		description: 'Hearty weeknight stew with lemon and cumin.',
+		image: '',
+		time: 35,
+		prepTime: 10,
+		cookTime: 25,
+		servings: 4,
+		difficulty: 'Easy' as const,
+		cuisine: 'Mediterranean',
+		tags: ['weeknight', 'stew'],
+		ingredients: [
+			{ name: 'red lentils', quantity: 1, unit: 'cup' },
+			{ name: 'vegetable broth', quantity: 4, unit: 'cup' },
+			{ name: 'ground cumin', quantity: 1, unit: 'tsp' }
+		],
+		steps: ['Simmer lentils in broth with cumin for 20 minutes.', 'Season with lemon and salt.'],
+		nutrition: {
+			calories: 260,
+			fat: 4,
+			saturatedFat: 0.5,
+			sodium: 420,
+			carbs: 42,
+			fiber: 11,
+			sugar: 3,
+			protein: 15
+		},
+		sourceName: 'Nonna Rosa',
+		source: 'https://recipes.example.com/smoky-red-lentil-stew',
+		saved: true,
+		provenance: 'manual' as const
+	};
+
+	// 1. Clean formatRecipeShareText output extracts Source and Source link locally with zero prose-link warning.
+	const sharedText = formatRecipeShareText(baseRecipe);
+	assert.match(
+		sharedText,
+		/Source: Nonna Rosa \(https:\/\/recipes\.example\.com\/smoky-red-lentil-stew\)/
+	);
+	const parsedShared = parseStructuredRecipeText(sharedText);
+	assert.ok(parsedShared);
+	assert.equal(parsedShared.recipe.title, 'Smoky Red Lentil Stew');
+	assert.equal(parsedShared.recipe.sourceName, 'Nonna Rosa');
+	assert.equal(parsedShared.recipe.source, 'https://recipes.example.com/smoky-red-lentil-stew');
+	assert.equal(parsedShared.recipe.provenance, 'manual');
+	assert.equal(
+		parsedShared.assumptions.some((note) => /links in recipe text were not fetched/i.test(note)),
+		false
+	);
+
+	// 2. Source link: label also populates recipe.source cleanly.
+	const withSourceLinkLabel = parseStructuredRecipeText(
+		[
+			'Quick Chickpea Salad',
+			'Servings: 2 | Time: 15 min',
+			'Source: Family Binder',
+			'Source link: https://recipes.example.com/chickpea-salad',
+			'Ingredients:',
+			'- 1 can chickpeas',
+			'- 2 tbsp olive oil',
+			'Steps:',
+			'1. Rinse chickpeas well.',
+			'2. Toss with olive oil and herbs.'
+		].join('\n')
+	);
+	assert.ok(withSourceLinkLabel);
+	assert.equal(withSourceLinkLabel.recipe.sourceName, 'Family Binder');
+	assert.equal(withSourceLinkLabel.recipe.source, 'https://recipes.example.com/chickpea-salad');
+
+	// 3. Private IPs, localhost, credentials, and HTTP URLs never enter recipe.source or recipe.image,
+	//    and trigger an Estimates to check warning when present in pasted text.
+	for (const unsafeUrl of [
+		'http://recipes.example.com/insecure-stew',
+		'https://127.0.0.1/internal-stew',
+		'https://192.168.1.20/router-stew',
+		'https://[::1]/loopback-stew',
+		'https://kitchen.local/mdns-stew',
+		'https://chef:secret@recipes.example.com/private-stew'
+	]) {
+		const unsafePaste = parseStructuredRecipeText(
+			[
+				'Guarded Stew',
+				'Ingredients:',
+				'- 1 cup lentils',
+				'- 3 cups water',
+				'Steps:',
+				'1. Bring water to a boil.',
+				'2. Simmer lentils until tender.',
+				`Source: Home Kitchen (${unsafeUrl})`
+			].join('\n')
+		);
+		assert.ok(unsafePaste, `expected structured recipe to parse locally for ${unsafeUrl}`);
+		assert.equal(unsafePaste.recipe.source, undefined, `must strip unsafe source ${unsafeUrl}`);
+		assert.equal(unsafePaste.recipe.sourceName, 'Home Kitchen');
+		assert.equal(
+			unsafePaste.assumptions.some((note) => /no webpage was fetched/i.test(note)),
+			true,
+			`expected Estimates to check warning for ${unsafeUrl}`
+		);
+
+		const scrapedDraft = buildStructuredRecipeDraft(
+			{
+				title: 'Scraped Image Check',
+				description: '',
+				image: unsafeUrl,
+				yield: '4 servings',
+				time: 20,
+				ingredients: ['1 cup rice'],
+				steps: ['Cook rice.']
+			},
+			''
+		);
+		assert.equal(scrapedDraft.recipe.image, '', `must strip unsafe image ${unsafeUrl}`);
+	}
+
+	// 4. Unconsumed links embedded in prose (steps/description/notes) add Estimates to check warning.
+	const proseWithLink = parseStructuredRecipeText(
+		[
+			'Herby Couscous',
+			'Inspired by https://blog.example.com/herby-couscous-story',
+			'Ingredients:',
+			'- 1 cup couscous',
+			'- 1 cup boiling water',
+			'Steps:',
+			'1. Pour boiling water over couscous and cover 5 minutes.',
+			'2. Fluff with a fork and serve with https://blog.example.com/yogurt-sauce.',
+			'Source: Pantry Notes (https://recipes.example.com/herby-couscous)'
+		].join('\n')
+	);
+	assert.ok(proseWithLink);
+	assert.equal(proseWithLink.recipe.source, 'https://recipes.example.com/herby-couscous');
+	assert.equal(proseWithLink.recipe.sourceName, 'Pantry Notes');
+	assert.equal(
+		proseWithLink.assumptions.some(
+			(note) =>
+				/links in recipe text were not fetched/i.test(note) && /no webpage was fetched/i.test(note)
+		),
+		true
+	);
+});
