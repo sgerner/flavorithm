@@ -448,23 +448,22 @@ export function resolveClientKitchenState(options: {
 	if (validSnapshot && baseState) {
 		const snapshotLocal = sanitizeKitchenState(validSnapshot.local);
 		queuedState = queuedState
-			? sanitizeKitchenState(
-					mergeKitchenStates(baseState, snapshotLocal, queuedState, 'local').state
-				)
+			? deepEqual(snapshotLocal, queuedState)
+				? snapshotLocal
+				: sanitizeKitchenState(
+						mergeKitchenStates(baseState, snapshotLocal, queuedState, 'local').state
+					)
 			: snapshotLocal;
 	}
 
 	const mergedLocal =
 		baseState && queuedState
-			? sanitizeKitchenState(mergeKitchenStates(baseState, activeState, queuedState, 'local').state)
-			: options.confirmed === false &&
-				  confirmedBaseline &&
-				  activeState.pantry.length === 0 &&
-				  activeState.recipes.length === 0 &&
-				  activeState.meals.length === 0 &&
-				  activeState.shopping.length === 0
-				? confirmedBaseline
-				: activeState;
+			? deepEqual(activeState, queuedState)
+				? activeState
+				: sanitizeKitchenState(
+						mergeKitchenStates(baseState, activeState, queuedState, 'local').state
+					)
+			: activeState;
 
 	const hasQueuedChanges =
 		Boolean(validSnapshot && !deepEqual(sanitizeKitchenState(validSnapshot.base), mergedLocal)) ||

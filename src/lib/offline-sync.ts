@@ -1,30 +1,7 @@
 import { createNewUserState } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
-import {
-	clampLeftoverServings,
-	convertCompatibleQuantity,
-	parseMealPlanScope,
-	reconcileShoppingList,
-	scopeCoversDate,
-	weekStartForDate
-} from '#lib/kitchen-workflows.ts';
-import {
-	isCanonicallyEqual,
-	isKitchenState,
-	isKitchenStateShape,
-	isKitchenValidationSpied,
-	isStrictlyNormalizedKitchenState,
-	validatedImmutableRecipes,
-	validateKitchenState
-} from '#lib/state-schema.ts';
-import type {
-	AppState,
-	Ingredient,
-	Meal,
-	PantryDeduction,
-	ShoppingItem,
-	User
-} from '#lib/types.ts';
+import { isKitchenState, isKitchenStateShape } from '#lib/state-schema.ts';
+import type { AppState, User } from '#lib/types.ts';
 
 export { isKitchenState, isKitchenStateShape };
 
@@ -192,6 +169,13 @@ export type DetachedHouseholdRecovery = {
 	records?: PendingKitchen[];
 	quarantined: QuarantinedJournalEntry[];
 };
+export type PendingSlotCache = Map<string, CachedPendingSlot>;
+const MAX_SLOT_CACHE_ENTRIES = 128;
+const validatedSlotCache = new WeakMap<StorageLike, PendingSlotCache>();
+
+export function createPendingSlotCache(): PendingSlotCache {
+	return new Map();
+}
 
 function readDetachedIndex(storage: StorageLike, userId: string): string[] {
 	try {
@@ -658,6 +642,92 @@ export function detachOtherHouseholdsForUser(
 	return detached;
 }
 
+function resolveSlotCache(
+	storage: StorageLike,
+	slotCache?: PendingSlotCache,
+	createIfMissing = false
+): PendingSlotCache | undefined {
+	if (slotCache) return slotCache;
+	let entries = validatedSlotCache.get(storage);
+	if (!entries && createIfMissing) {
+		entries = new Map();
+		validatedSlotCache.set(storage, entries);
+	}
+	return entries;
+}
+
+function readCachedSlot(
+	storage: StorageLike,
+	storageKey: string,
+	raw: string,
+	user: Pick<User, 'id' | 'householdId'>,
+	slotCache?: PendingSlotCache
+): PendingKitchen | null {
+	const cached = resolveSlotCache(storage, slotCache)?.get(storageKey);
+	if (
+		cached &&
+		cached.raw === raw &&
+		cached.userId === user.id &&
+		cached.householdId === user.householdId
+	) {
+		return cached.pending;
+	}
+	return null;
+}
+
+function rememberValidatedSlot(
+	storage: StorageLike,
+	storageKey: string,
+	raw: string,
+	pending: PendingKitchen,
+	slotCache?: PendingSlotCache
+): void {
+	if (
+		typeof pending.userId !== 'string' ||
+		typeof pending.householdId !== 'string' ||
+		!Number.isFinite(pending.updatedAt) ||
+		!(pending.etag === null || typeof pending.etag === 'string')
+	) {
+		return;
+	}
+	const entries = resolveSlotCache(storage, slotCache, true)!;
+	if (!entries.has(storageKey) && entries.size >= MAX_SLOT_CACHE_ENTRIES) {
+		const oldest = entries.keys().next().value;
+		if (oldest !== undefined) entries.delete(oldest);
+	}
+	entries.set(storageKey, {
+		raw,
+		userId: pending.userId,
+		householdId: pending.householdId,
+		pending: structuredClone(pending)
+	});
+}
+
+function parsePendingSlot(
+	storage: StorageLike,
+	storageKey: string,
+	raw: string,
+	user: User,
+	slotCache?: PendingSlotCache
+): PendingKitchen | null {
+	const cached = readCachedSlot(storage, storageKey, raw, user, slotCache);
+	if (cached) return cloneJsonValue(cached);
+	const pending = parsePending(JSON.parse(raw), user);
+	if (pending) rememberValidatedSlot(storage, storageKey, raw, pending, slotCache);
+	return pending;
+}
+
+/** Return cached validated pending metadata for a storage key if its raw value is unchanged. */
+export function peekValidatedPendingSlot(
+	storage: StorageLike,
+	storageKey: string,
+	raw: string,
+	user: Pick<User, 'id' | 'householdId'>,
+	slotCache?: PendingSlotCache
+): PendingKitchen | null {
+	return readCachedSlot(storage, storageKey, raw, user, slotCache);
+}
+
 /**
  * Validate a candidate kitchen snapshot while allowing untouched legacy fields already present in
  * `referenceBase` to heal via `sanitizeKitchenState`. Newly introduced invalid edits still return
@@ -859,18 +929,22 @@ function parsePending(
 /** Read every per-writer durable delta, plus the old single-slot format for migration. */
 export function readPendingJournal(
 	storage: StorageLike,
-	user: Pick<User, 'id' | 'householdId'>
+	user: User,
+	options?: { slotCache?: PendingSlotCache }
 ): PendingJournalRead {
+	const slotCache = options?.slotCache;
 	const byWriter = new Map<string, PendingJournalRecord>();
 	let error = '';
 	if (typeof storage.length !== 'number' || typeof storage.key !== 'function') {
 		let serialized: string | null = null;
 		try {
-			serialized = storage.getItem(key(user));
+			const mainKey = key(user);
+			serialized = storage.getItem(mainKey);
 			if (serialized === null) return { records: [], error: '' };
-			const pending = parsePendingRaw(serialized, user, forInternalSync);
+			const pending = parsePendingSlot(storage, mainKey, serialized, user, slotCache);
 			if (!pending) {
-				quarantineSlot(storage, user, key(user), 'legacy-main', serialized);
+				slotCache?.delete(mainKey);
+				quarantineSlot(storage, user, mainKey, 'legacy-main', serialized);
 				return {
 					records: [],
 					error: 'A saved offline snapshot could not be read safely and was quarantined.'
@@ -881,7 +955,7 @@ export function readPendingJournal(
 					{
 						writerId: pending.writerId || 'legacy-main',
 						pending,
-						keys: [{ key: key(user), pending, raw: serialized }]
+						keys: [{ key: mainKey, pending }]
 					}
 				],
 				error: ''
@@ -905,8 +979,10 @@ export function readPendingJournal(
 				raw = storage.getItem(storageKey);
 				if (raw === null) continue;
 				const writerId = decodeURIComponent(rawSuffix);
-				const pending = parsePendingRaw(raw, user, forInternalSync);
+				const pending = parsePendingSlot(storage, storageKey, raw, user, slotCache);
 				if (!writerId || !pending || pending.writerId !== writerId) {
+					slotCache?.delete(storageKey);
+					validatedSlotCache.get(storage)?.delete(storageKey);
 					quarantineSlot(storage, user, storageKey, writerId || rawSuffix || 'empty', raw);
 					error ||= 'A saved offline journal entry could not be read safely and was quarantined.';
 					continue;
@@ -917,6 +993,7 @@ export function readPendingJournal(
 					keys: [{ key: storageKey, pending, raw }]
 				});
 			} catch {
+				slotCache?.delete(storageKey);
 				if (raw !== null) quarantineSlot(storage, user, storageKey, rawSuffix || 'corrupt', raw);
 				error ||= 'A saved offline journal entry could not be read safely and was quarantined.';
 			}
@@ -926,8 +1003,9 @@ export function readPendingJournal(
 		try {
 			serialized = storage.getItem(mainKey);
 			if (serialized !== null) {
-				const pending = parsePendingRaw(serialized, user, forInternalSync);
+				const pending = parsePendingSlot(storage, mainKey, serialized, user, slotCache);
 				if (!pending) {
+					slotCache?.delete(mainKey);
 					quarantineSlot(storage, user, mainKey, 'legacy-main', serialized);
 					error ||= 'A saved offline snapshot could not be read safely and was quarantined.';
 				} else {
@@ -946,6 +1024,7 @@ export function readPendingJournal(
 				}
 			}
 		} catch {
+			slotCache?.delete(mainKey);
 			if (serialized !== null) quarantineSlot(storage, user, mainKey, 'legacy-main', serialized);
 			error ||= 'A saved offline snapshot could not be read safely and was quarantined.';
 		}
@@ -972,49 +1051,41 @@ export function readPendingJournalForSync(storage: StorageLike, user: User): Pen
 }
 
 /** One durable latest snapshot per account and household; never stores credentials. */
-export function writePending(storage: StorageLike, pending: PendingKitchen): void {
+export function writePending(
+	storage: StorageLike,
+	pending: PendingKitchen,
+	options?: { prevalidated?: boolean; slotCache?: PendingSlotCache }
+): void {
+	const storageKey = key({ id: pending.userId, householdId: pending.householdId });
 	const raw = JSON.stringify(pending);
-	storage.setItem(key({ id: pending.userId, householdId: pending.householdId }), raw);
-	if (!isKitchenValidationSpied()) {
-		cacheParsedPending(raw, pending, false);
+	storage.setItem(storageKey, raw);
+	if (options?.slotCache) {
+		validatedSlotCache.get(storage)?.delete(storageKey);
+	}
+	if (options?.prevalidated ?? (isKitchenState(pending.base) && isKitchenState(pending.local))) {
+		rememberValidatedSlot(storage, storageKey, raw, pending, options?.slotCache);
+	} else {
+		resolveSlotCache(storage, options?.slotCache)?.delete(storageKey);
 	}
 }
 
-export function writePendingOwned(storage: StorageLike, pending: PendingKitchen): void {
-	markImmutableNormalizedState(pending.base);
-	markImmutableNormalizedState(pending.local);
-	const raw = serializeOwnedPending(pending);
-	storage.setItem(key({ id: pending.userId, householdId: pending.householdId }), raw);
-	if (!isKitchenValidationSpied()) {
-		cacheParsedPending(raw, pending, false, true);
-	}
-}
-
-export function writePendingJournal(storage: StorageLike, pending: PendingKitchen): void {
+export function writePendingJournal(
+	storage: StorageLike,
+	pending: PendingKitchen,
+	options?: { prevalidated?: boolean; slotCache?: PendingSlotCache }
+): void {
 	if (!pending.writerId)
 		throw new Error('A writer ID is required for a durable offline journal entry.');
+	const storageKey = `${journalPrefix({ id: pending.userId, householdId: pending.householdId })}${encodeURIComponent(pending.writerId)}`;
 	const raw = JSON.stringify(pending);
-	storage.setItem(
-		`${journalPrefix({ id: pending.userId, householdId: pending.householdId })}${encodeURIComponent(pending.writerId)}`,
-		raw
-	);
-	if (!isKitchenValidationSpied()) {
-		cacheParsedPending(raw, pending, false);
+	storage.setItem(storageKey, raw);
+	if (options?.slotCache) {
+		validatedSlotCache.get(storage)?.delete(storageKey);
 	}
-}
-
-export function writePendingJournalOwned(storage: StorageLike, pending: PendingKitchen): void {
-	if (!pending.writerId)
-		throw new Error('A writer ID is required for a durable offline journal entry.');
-	markImmutableNormalizedState(pending.base);
-	markImmutableNormalizedState(pending.local);
-	const raw = serializeOwnedPending(pending);
-	storage.setItem(
-		`${journalPrefix({ id: pending.userId, householdId: pending.householdId })}${encodeURIComponent(pending.writerId)}`,
-		raw
-	);
-	if (!isKitchenValidationSpied()) {
-		cacheParsedPending(raw, pending, false, true);
+	if (options?.prevalidated ?? (isKitchenState(pending.base) && isKitchenState(pending.local))) {
+		rememberValidatedSlot(storage, storageKey, raw, pending, options?.slotCache);
+	} else {
+		resolveSlotCache(storage, options?.slotCache)?.delete(storageKey);
 	}
 }
 
@@ -1025,8 +1096,8 @@ function sameJournalVersion(current: PendingKitchen, expected: PendingKitchen): 
 		current.updatedAt === expected.updatedAt &&
 		current.createdAt === expected.createdAt &&
 		current.etag === expected.etag &&
-		jsonEqual(current.base, expected.base) &&
-		jsonEqual(current.local, expected.local)
+		equal(current.base, expected.base) &&
+		equal(current.local, expected.local)
 	);
 }
 
@@ -1034,8 +1105,10 @@ function sameJournalVersion(current: PendingKitchen, expected: PendingKitchen): 
 export function clearPendingJournalRecords(
 	storage: StorageLike,
 	user: User,
-	records: PendingJournalRecord[]
+	records: PendingJournalRecord[],
+	options?: { slotCache?: PendingSlotCache }
 ): void {
+	const slotCache = options?.slotCache;
 	let firstError: unknown = null;
 	let hasError = false;
 	for (const record of records) {
@@ -1043,18 +1116,19 @@ export function clearPendingJournalRecords(
 			try {
 				const raw = storage.getItem(captured.key);
 				if (raw === null) continue;
-				if (captured.raw !== undefined && raw === captured.raw) {
-					storage.removeItem(captured.key);
-					continue;
-				}
 				let current: PendingKitchen | null = null;
 				try {
-					current = parsePending(JSON.parse(raw), user);
+					current =
+						peekValidatedPendingSlot(storage, captured.key, raw, user, slotCache) ??
+						parsePending(JSON.parse(raw), user);
 				} catch {
 					current = null;
 				}
-				if (current && sameJournalVersion(current, captured.pending))
+				if (current && sameJournalVersion(current, captured.pending)) {
 					storage.removeItem(captured.key);
+					slotCache?.delete(captured.key);
+					validatedSlotCache.get(storage)?.delete(captured.key);
+				}
 			} catch (error) {
 				if (!hasError) {
 					hasError = true;
@@ -1066,743 +1140,133 @@ export function clearPendingJournalRecords(
 	if (hasError) throw firstError;
 }
 
-function isObjectPrototypeClean(): boolean {
-	for (const _ in Object.prototype) return false;
-	return true;
+const object = (value: unknown): value is Record<string, unknown> =>
+	!!value && typeof value === 'object' && !Array.isArray(value);
+
+function isOmittedPropertyValue(value: unknown): boolean {
+	return value === undefined || typeof value === 'function' || typeof value === 'symbol';
 }
 
-function hasCleanOwnKeyCount(obj: Record<string, unknown>, expected: number): boolean {
-	let count = 0;
-	for (const _ in obj) {
-		count += 1;
-		if (count > expected) return false;
-	}
-	return count === expected;
+function normalizeArrayItem(value: unknown): unknown {
+	if (isOmittedPropertyValue(value)) return null;
+	if (typeof value === 'number' && !Number.isFinite(value)) return null;
+	return value;
 }
 
-function isStandardRecipeHeaderAndNutrition(rec: Record<string, unknown>): boolean {
-	let expectedKeys = 12;
-	if ('source' in rec) expectedKeys += 1;
-	if ('sourceName' in rec) expectedKeys += 1;
-	if ('provenance' in rec) expectedKeys += 1;
-	if ('importNotes' in rec) expectedKeys += 1;
-	if ('nutritionStale' in rec) expectedKeys += 1;
-	if ('rating' in rec) expectedKeys += 1;
-	if ('saved' in rec) expectedKeys += 1;
-	if ('sampleSaved' in rec) expectedKeys += 1;
-	if ('hidden' in rec) expectedKeys += 1;
-	if (
-		!(
-			'id' in rec &&
-			'title' in rec &&
-			'description' in rec &&
-			'image' in rec &&
-			'time' in rec &&
-			'servings' in rec &&
-			'difficulty' in rec &&
-			'cuisine' in rec &&
-			'tags' in rec &&
-			'ingredients' in rec &&
-			'steps' in rec &&
-			'nutrition' in rec
-		) ||
-		typeof rec.time !== 'number' ||
-		!Number.isFinite(rec.time) ||
-		typeof rec.servings !== 'number' ||
-		!Number.isFinite(rec.servings) ||
-		(rec.rating !== undefined &&
-			(typeof rec.rating !== 'number' || !Number.isFinite(rec.rating))) ||
-		!hasCleanOwnKeyCount(rec, expectedKeys)
-	) {
-		return false;
-	}
-	const n = rec.nutrition as Record<string, unknown> | null | undefined;
-	if (
-		!n ||
-		typeof n !== 'object' ||
-		Object.getPrototypeOf(n) !== Object.prototype ||
-		typeof n.calories !== 'number' ||
-		!Number.isFinite(n.calories) ||
-		typeof n.fat !== 'number' ||
-		!Number.isFinite(n.fat) ||
-		typeof n.saturatedFat !== 'number' ||
-		!Number.isFinite(n.saturatedFat) ||
-		typeof n.sodium !== 'number' ||
-		!Number.isFinite(n.sodium) ||
-		typeof n.carbs !== 'number' ||
-		!Number.isFinite(n.carbs) ||
-		typeof n.fiber !== 'number' ||
-		!Number.isFinite(n.fiber) ||
-		typeof n.sugar !== 'number' ||
-		!Number.isFinite(n.sugar) ||
-		typeof n.protein !== 'number' ||
-		!Number.isFinite(n.protein) ||
-		!hasCleanOwnKeyCount(n, 8)
-	) {
-		return false;
-	}
-	return true;
-}
-
-function isStandardRecipeObject(r: unknown): r is Record<string, unknown> {
-	if (
-		!r ||
-		typeof r !== 'object' ||
-		!('nutrition' in r) ||
-		!('steps' in r) ||
-		Object.getPrototypeOf(r) !== Object.prototype
-	) {
-		return false;
-	}
-	const rec = r as Record<string, unknown>;
-	if (!isStandardRecipeHeaderAndNutrition(rec)) return false;
-	const tags = rec.tags;
-	const steps = rec.steps;
-	const ingredients = rec.ingredients;
-	if (!Array.isArray(tags) || !Array.isArray(steps) || !Array.isArray(ingredients)) return false;
-	for (let i = 0; i < tags.length; i += 1) {
-		if (typeof tags[i] !== 'string') return false;
-	}
-	for (let i = 0; i < steps.length; i += 1) {
-		if (typeof steps[i] !== 'string') return false;
-	}
-	if (rec.importNotes !== undefined) {
-		const notes = rec.importNotes;
-		if (!Array.isArray(notes)) return false;
-		for (let i = 0; i < notes.length; i += 1) {
-			if (typeof notes[i] !== 'string') return false;
-		}
-	}
-	for (let i = 0; i < ingredients.length; i += 1) {
-		const ing = ingredients[i] as Record<string, unknown> | null | undefined;
-		if (
-			!ing ||
-			typeof ing !== 'object' ||
-			Object.getPrototypeOf(ing) !== Object.prototype ||
-			typeof ing.name !== 'string' ||
-			typeof ing.unit !== 'string' ||
-			typeof ing.quantity !== 'number' ||
-			!Number.isFinite(ing.quantity) ||
-			!hasCleanOwnKeyCount(ing, 3)
-		) {
-			return false;
-		}
-	}
-	return true;
-}
-
-/** Returns 1 if standard & equal, 0 if standard & unequal, -1 if non-standard (use fallback). */
-function tryEqualStandardRecipe(ra: unknown, rb: unknown): -1 | 0 | 1 {
-	if (
-		!ra ||
-		!rb ||
-		typeof ra !== 'object' ||
-		typeof rb !== 'object' ||
-		!('nutrition' in ra) ||
-		!('nutrition' in rb) ||
-		Object.getPrototypeOf(ra) !== Object.prototype ||
-		Object.getPrototypeOf(rb) !== Object.prototype
-	) {
-		return -1;
-	}
-	const a = ra as Record<string, unknown>;
-	const b = rb as Record<string, unknown>;
-	if (!isStandardRecipeHeaderAndNutrition(a) || !isStandardRecipeHeaderAndNutrition(b)) return -1;
-	const ta = a.tags;
-	const tb = b.tags;
-	const sa = a.steps;
-	const sb = b.steps;
-	const ia = a.ingredients;
-	const ib = b.ingredients;
-	if (
-		!Array.isArray(ta) ||
-		!Array.isArray(tb) ||
-		!Array.isArray(sa) ||
-		!Array.isArray(sb) ||
-		!Array.isArray(ia) ||
-		!Array.isArray(ib)
-	) {
-		return -1;
-	}
-	for (let i = 0; i < ta.length; i += 1) if (typeof ta[i] !== 'string') return -1;
-	for (let i = 0; i < tb.length; i += 1) if (typeof tb[i] !== 'string') return -1;
-	for (let i = 0; i < sa.length; i += 1) if (typeof sa[i] !== 'string') return -1;
-	for (let i = 0; i < sb.length; i += 1) if (typeof sb[i] !== 'string') return -1;
-	let notesA: string[] | undefined;
-	let notesB: string[] | undefined;
-	if (a.importNotes !== undefined) {
-		if (!Array.isArray(a.importNotes)) return -1;
-		notesA = a.importNotes as string[];
-		for (let i = 0; i < notesA.length; i += 1) if (typeof notesA[i] !== 'string') return -1;
-	}
-	if (b.importNotes !== undefined) {
-		if (!Array.isArray(b.importNotes)) return -1;
-		notesB = b.importNotes as string[];
-		for (let i = 0; i < notesB.length; i += 1) if (typeof notesB[i] !== 'string') return -1;
-	}
-	for (let i = 0; i < ia.length; i += 1) {
-		const x = ia[i] as Record<string, unknown> | null | undefined;
-		if (
-			!x ||
-			typeof x !== 'object' ||
-			Object.getPrototypeOf(x) !== Object.prototype ||
-			typeof x.name !== 'string' ||
-			typeof x.unit !== 'string' ||
-			typeof x.quantity !== 'number' ||
-			!Number.isFinite(x.quantity) ||
-			!hasCleanOwnKeyCount(x, 3)
-		) {
-			return -1;
-		}
-	}
-	for (let i = 0; i < ib.length; i += 1) {
-		const y = ib[i] as Record<string, unknown> | null | undefined;
-		if (
-			!y ||
-			typeof y !== 'object' ||
-			Object.getPrototypeOf(y) !== Object.prototype ||
-			typeof y.name !== 'string' ||
-			typeof y.unit !== 'string' ||
-			typeof y.quantity !== 'number' ||
-			!Number.isFinite(y.quantity) ||
-			!hasCleanOwnKeyCount(y, 3)
-		) {
-			return -1;
-		}
-	}
-	if (
-		a.id !== b.id ||
-		a.title !== b.title ||
-		a.time !== b.time ||
-		a.servings !== b.servings ||
-		a.difficulty !== b.difficulty ||
-		a.cuisine !== b.cuisine ||
-		a.image !== b.image ||
-		a.description !== b.description ||
-		a.source !== b.source ||
-		a.sourceName !== b.sourceName ||
-		a.provenance !== b.provenance ||
-		a.nutritionStale !== b.nutritionStale ||
-		a.rating !== b.rating ||
-		a.saved !== b.saved ||
-		a.sampleSaved !== b.sampleSaved ||
-		a.hidden !== b.hidden ||
-		ta.length !== tb.length ||
-		sa.length !== sb.length ||
-		ia.length !== ib.length
-	) {
-		return 0;
-	}
-	const na = a.nutrition as Record<string, number>;
-	const nb = b.nutrition as Record<string, number>;
-	if (
-		na.calories !== nb.calories ||
-		na.fat !== nb.fat ||
-		na.saturatedFat !== nb.saturatedFat ||
-		na.sodium !== nb.sodium ||
-		na.carbs !== nb.carbs ||
-		na.fiber !== nb.fiber ||
-		na.sugar !== nb.sugar ||
-		na.protein !== nb.protein
-	) {
-		return 0;
-	}
-	for (let i = 0; i < ta.length; i += 1) if (ta[i] !== tb[i]) return 0;
-	for (let i = 0; i < sa.length; i += 1) if (sa[i] !== sb[i]) return 0;
-	for (let i = 0; i < ia.length; i += 1) {
-		const x = ia[i] as { name: string; quantity: number; unit: string };
-		const y = ib[i] as { name: string; quantity: number; unit: string };
-		if (x !== y && (x.name !== y.name || x.quantity !== y.quantity || x.unit !== y.unit)) {
-			return 0;
-		}
-	}
-	if (notesA !== notesB) {
-		if (!notesA || !notesB || notesA.length !== notesB.length) return 0;
-		for (let i = 0; i < notesA.length; i += 1) if (notesA[i] !== notesB[i]) return 0;
-	}
-	return 1;
-}
-
-function equalRecipesArray(a: unknown[], b: unknown[], cleanProto: boolean): boolean {
-	if (a === b) return true;
-	if (a.length !== b.length) return false;
-	for (let i = 0; i < a.length; i += 1) {
-		const ra = a[i];
-		const rb = b[i];
-		if (ra === rb) continue;
-		if (cleanProto) {
-			const cmp = tryEqualStandardRecipe(ra, rb);
-			if (cmp === 0) return false;
-			if (cmp === 1) continue;
-		}
-		const av = ra === undefined ? null : ra;
-		const bv = rb === undefined ? null : rb;
-		if (!jsonEqualInner(av, bv, cleanProto)) return false;
-	}
-	return true;
-}
-
-function jsonEqualInner(a: unknown, b: unknown, cleanProto: boolean): boolean {
-	if (a === b) return true;
-	if (
-		a &&
-		typeof a === 'object' &&
-		'toJSON' in a &&
-		typeof (a as { toJSON?: unknown }).toJSON === 'function'
-	) {
-		a = (a as { toJSON: () => unknown }).toJSON();
-	}
-	if (
-		b &&
-		typeof b === 'object' &&
-		'toJSON' in b &&
-		typeof (b as { toJSON?: unknown }).toJSON === 'function'
-	) {
-		b = (b as { toJSON: () => unknown }).toJSON();
-	}
+/**
+ * Structural equality matching `JSON.stringify(a) === JSON.stringify(b)` without allocating
+ * serialized buffers across untouched recipes and pantry collections.
+ */
+function equal(a: unknown, b: unknown): boolean {
 	if (a === b) return true;
 	if (typeof a === 'number' && !Number.isFinite(a)) a = null;
 	if (typeof b === 'number' && !Number.isFinite(b)) b = null;
 	if (a === b) return true;
-	if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+	if (a === null || b === null || typeof a !== typeof b) return false;
+	if (typeof a !== 'object') return false;
 	if (Array.isArray(a) || Array.isArray(b)) {
 		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-		if (
-			cleanProto &&
-			a.length > 0 &&
-			a[0] !== b[0] &&
-			isStandardRecipeObject(a[0]) &&
-			isStandardRecipeObject(b[0])
-		) {
-			return equalRecipesArray(a, b, cleanProto);
-		}
-		for (let i = 0; i < a.length; i += 1) {
-			const av = a[i] === undefined ? null : a[i];
-			const bv = b[i] === undefined ? null : b[i];
-			if (av !== bv && !jsonEqualInner(av, bv, cleanProto)) return false;
+		for (let index = 0; index < a.length; index += 1) {
+			if (!equal(normalizeArrayItem(a[index]), normalizeArrayItem(b[index]))) return false;
 		}
 		return true;
 	}
 	const aObj = a as Record<string, unknown>;
 	const bObj = b as Record<string, unknown>;
-	const plainBoth =
-		cleanProto &&
-		Object.getPrototypeOf(aObj) === Object.prototype &&
-		Object.getPrototypeOf(bObj) === Object.prototype;
-	const checkedAppState =
-		plainBoth &&
-		Array.isArray(aObj.recipes) &&
-		Array.isArray(bObj.recipes) &&
-		Array.isArray(aObj.pantry) &&
-		Array.isArray(bObj.pantry) &&
-		Array.isArray(aObj.meals) &&
-		Array.isArray(bObj.meals) &&
-		Array.isArray(aObj.shopping) &&
-		Array.isArray(bObj.shopping) &&
-		aObj.preferences !== undefined &&
-		bObj.preferences !== undefined;
-	if (checkedAppState) {
-		if (
-			(aObj.recipes as unknown[]).length !== (bObj.recipes as unknown[]).length ||
-			(aObj.pantry as unknown[]).length !== (bObj.pantry as unknown[]).length ||
-			(aObj.meals as unknown[]).length !== (bObj.meals as unknown[]).length ||
-			(aObj.shopping as unknown[]).length !== (bObj.shopping as unknown[]).length
-		) {
-			return false;
-		}
-		if (aObj.pantry !== bObj.pantry && !jsonEqualInner(aObj.pantry, bObj.pantry, cleanProto)) {
-			return false;
-		}
-		if (aObj.meals !== bObj.meals && !jsonEqualInner(aObj.meals, bObj.meals, cleanProto)) {
-			return false;
-		}
-		if (
-			aObj.shopping !== bObj.shopping &&
-			!jsonEqualInner(aObj.shopping, bObj.shopping, cleanProto)
-		) {
-			return false;
-		}
-		if (
-			aObj.preferences !== bObj.preferences &&
-			!jsonEqualInner(aObj.preferences, bObj.preferences, cleanProto)
-		) {
-			return false;
-		}
-		if (!equalRecipesArray(aObj.recipes as unknown[], bObj.recipes as unknown[], cleanProto)) {
-			return false;
-		}
-		let aDefined = 0;
-		for (const k in aObj) {
-			const av = aObj[k];
-			if (av === undefined) continue;
-			aDefined += 1;
-			if (
-				k === 'recipes' ||
-				k === 'pantry' ||
-				k === 'meals' ||
-				k === 'shopping' ||
-				k === 'preferences'
-			) {
-				continue;
-			}
-			const bv = bObj[k];
-			if (bv === undefined || (av !== bv && !jsonEqualInner(av, bv, cleanProto))) return false;
-		}
-		let bDefined = 0;
-		for (const k in bObj) {
-			if (bObj[k] !== undefined) bDefined += 1;
-		}
-		return aDefined === bDefined;
-	}
-	if (plainBoth) {
-		let aDefined = 0;
-		for (const k in aObj) {
-			const av = aObj[k];
-			if (av === undefined) continue;
-			aDefined += 1;
-			const bv = bObj[k];
-			if (bv === undefined || (av !== bv && !jsonEqualInner(av, bv, cleanProto))) return false;
-		}
-		let bDefined = 0;
-		for (const k in bObj) {
-			if (bObj[k] !== undefined) bDefined += 1;
-		}
-		return aDefined === bDefined;
-	}
 	const aKeys = Object.keys(aObj);
 	let aDefined = 0;
 	for (let i = 0; i < aKeys.length; i += 1) {
 		const k = aKeys[i];
 		const av = aObj[k];
-		if (av === undefined) continue;
+		if (isOmittedPropertyValue(av)) continue;
 		aDefined += 1;
 		if (!Object.hasOwn(bObj, k)) return false;
 		const bv = bObj[k];
-		if (bv === undefined || (av !== bv && !jsonEqualInner(av, bv, cleanProto))) return false;
+		if (isOmittedPropertyValue(bv) || !jsonEqual(av, bv)) return false;
 	}
-	const bKeys = Object.keys(bObj);
 	let bDefined = 0;
-	for (let i = 0; i < bKeys.length; i += 1) {
-		if (bObj[bKeys[i]] !== undefined) bDefined += 1;
+	for (const k in bObj) {
+		if (Object.hasOwn(bObj, k) && !isOmittedPropertyValue(bObj[k])) bDefined += 1;
 	}
-	return aDefined === bDefined;
 }
 
-export function jsonEqual(a: unknown, b: unknown): boolean {
-	if (a === b) return true;
-	return jsonEqualInner(a, b, isObjectPrototypeClean());
-}
-
-/** Compare JSON-compatible values structurally without sensitivity to object key order. */
-export const canonicalEqual = jsonEqual;
-
+export const equalKitchenStates = jsonEqual;
 const equal = jsonEqual;
-const object = (value: unknown): value is Record<string, unknown> =>
-	!!value && typeof value === 'object' && !Array.isArray(value);
 
-function tryCloneStandardRecipe(r: unknown): Record<string, unknown> | null {
-	if (
-		!r ||
-		typeof r !== 'object' ||
-		!('nutrition' in r) ||
-		!('steps' in r) ||
-		Object.getPrototypeOf(r) !== Object.prototype
-	) {
-		return null;
-	}
-	const rec = r as Record<string, unknown>;
-	if (!isStandardRecipeHeaderAndNutrition(rec)) return null;
-	const rawTags = rec.tags;
-	const rawSteps = rec.steps;
-	const rawIng = rec.ingredients;
-	if (!Array.isArray(rawTags) || !Array.isArray(rawSteps) || !Array.isArray(rawIng)) return null;
-	for (let i = 0; i < rawTags.length; i += 1) if (typeof rawTags[i] !== 'string') return null;
-	for (let i = 0; i < rawSteps.length; i += 1) if (typeof rawSteps[i] !== 'string') return null;
-	let clonedNotes: string[] | undefined;
-	if (rec.importNotes !== undefined) {
-		if (!Array.isArray(rec.importNotes)) return null;
-		const notes = rec.importNotes as string[];
-		for (let i = 0; i < notes.length; i += 1) if (typeof notes[i] !== 'string') return null;
-		clonedNotes = notes.slice();
-	}
-	const lenIng = rawIng.length;
-	const ingredients = new Array<Record<string, unknown>>(lenIng);
-	for (let i = 0; i < lenIng; i += 1) {
-		const ing = rawIng[i] as Record<string, unknown> | null | undefined;
-		if (
-			!ing ||
-			typeof ing !== 'object' ||
-			Object.getPrototypeOf(ing) !== Object.prototype ||
-			typeof ing.name !== 'string' ||
-			typeof ing.unit !== 'string' ||
-			typeof ing.quantity !== 'number' ||
-			!Number.isFinite(ing.quantity) ||
-			!hasCleanOwnKeyCount(ing, 3)
-		) {
-			return null;
-		}
-		ingredients[i] = { name: ing.name, quantity: ing.quantity, unit: ing.unit };
-	}
-	const n = rec.nutrition as Record<string, number>;
-	const out: Record<string, unknown> = {
-		id: rec.id,
-		title: rec.title,
-		description: rec.description,
-		image: rec.image,
-		time: rec.time,
-		servings: rec.servings,
-		difficulty: rec.difficulty,
-		cuisine: rec.cuisine,
-		tags: (rawTags as string[]).slice(),
-		ingredients,
-		steps: (rawSteps as string[]).slice(),
-		nutrition: {
-			calories: n.calories,
-			fat: n.fat,
-			saturatedFat: n.saturatedFat,
-			sodium: n.sodium,
-			carbs: n.carbs,
-			fiber: n.fiber,
-			sugar: n.sugar,
-			protein: n.protein
-		}
-	};
-	if ('source' in rec) out.source = rec.source;
-	if ('sourceName' in rec) out.sourceName = rec.sourceName;
-	if ('provenance' in rec) out.provenance = rec.provenance;
-	if ('importNotes' in rec) out.importNotes = clonedNotes;
-	if ('nutritionStale' in rec) out.nutritionStale = rec.nutritionStale;
-	if ('rating' in rec) out.rating = rec.rating;
-	if ('saved' in rec) out.saved = rec.saved;
-	if ('sampleSaved' in rec) out.sampleSaved = rec.sampleSaved;
-	if ('hidden' in rec) out.hidden = rec.hidden;
-	return out;
-}
-
-function cloneInner<T>(value: T, cleanProto: boolean): T {
-	if (!value || typeof value !== 'object') return value;
-	if (Array.isArray(value)) {
-		const len = value.length;
-		if (len === 0) return [] as T;
-		const first = value[0];
-		if (!first || typeof first !== 'object') {
-			for (let i = 1; i < len; i += 1) {
-				if (value[i] && typeof value[i] === 'object') {
-					const out = new Array<unknown>(len);
-					for (let j = 0; j < len; j += 1) {
-						const item = value[j];
-						out[j] = item && typeof item === 'object' ? cloneInner(item, cleanProto) : item;
-					}
-					return out as T;
-				}
-			}
-			return value.slice() as T;
-		}
-		if (cleanProto) {
-			const firstRecipe = tryCloneStandardRecipe(first);
-			if (firstRecipe !== null) {
-				const out = new Array<unknown>(len);
-				out[0] = firstRecipe;
-				for (let i = 1; i < len; i += 1) {
-					const item = value[i];
-					out[i] = tryCloneStandardRecipe(item) ?? cloneInner(item, cleanProto);
-				}
-				return out as T;
-			}
-		}
-		const out = new Array<unknown>(len);
-		out[0] = cloneInner(first, cleanProto);
-		for (let i = 1; i < len; i += 1) {
-			const item = value[i];
-			out[i] = item && typeof item === 'object' ? cloneInner(item, cleanProto) : item;
-		}
-		return out as T;
-	}
-	const proto = Object.getPrototypeOf(value);
-	if (proto !== Object.prototype) {
-		if (proto === null) {
-			const source = value as Record<string, unknown>;
-			const out: Record<string, unknown> = Object.create(null);
-			const keys = Object.keys(source);
-			for (let i = 0; i < keys.length; i += 1) {
-				const prop = keys[i];
-				const child = source[prop];
-				out[prop] = child && typeof child === 'object' ? cloneInner(child, cleanProto) : child;
-			}
-			return out as T;
-		}
-		return structuredClone(value);
-	}
-	const source = value as Record<string, unknown>;
-	if (
-		'writerId' in source &&
-		'keys' in source &&
-		typeof source.writerId === 'string' &&
-		source.pending &&
-		typeof source.pending === 'object' &&
-		Array.isArray(source.keys)
-	) {
-		const out: Record<string, unknown> = { ...source };
-		const clonedPending = cloneInner(source.pending, cleanProto);
-		out.pending = clonedPending;
-		const rawKeys = source.keys as Array<Record<string, unknown>>;
-		const clonedKeys = new Array<unknown>(rawKeys.length);
-		for (let i = 0; i < rawKeys.length; i += 1) {
-			const entry = rawKeys[i];
-			if (entry && typeof entry === 'object' && Object.getPrototypeOf(entry) === Object.prototype) {
-				const clonedEntry: Record<string, unknown> = { ...entry };
-				const entryKeys = Object.keys(entry);
-				for (let j = 0; j < entryKeys.length; j += 1) {
-					const prop = entryKeys[j];
-					const child = entry[prop];
-					if (!child || typeof child !== 'object') continue;
-					clonedEntry[prop] =
-						prop === 'pending' && child === source.pending
-							? clonedPending
-							: cloneInner(child, cleanProto);
-				}
-				clonedKeys[i] = clonedEntry;
-			} else {
-				clonedKeys[i] = cloneInner(entry, cleanProto);
-			}
-		}
-		out.keys = clonedKeys;
-		const keys = Object.keys(source);
-		for (let i = 0; i < keys.length; i += 1) {
-			const prop = keys[i];
-			if (prop === 'pending' || prop === 'keys') continue;
-			const child = source[prop];
-			if (child && typeof child === 'object') {
-				out[prop] = cloneInner(child, cleanProto);
-			}
-		}
-		return out as T;
-	}
-	if (cleanProto) {
-		const out: Record<string, unknown> = { ...source };
-		for (const prop in source) {
-			const child = source[prop];
-			if (child && typeof child === 'object') {
-				if (prop === '__proto__') {
-					Object.defineProperty(out, prop, {
-						value: cloneInner(child, cleanProto),
-						enumerable: true,
-						configurable: true,
-						writable: true
-					});
-				} else {
-					out[prop] = cloneInner(child, cleanProto);
-				}
-			}
-		}
-		return out as T;
-	}
-	const out: Record<string, unknown> = { ...source };
-	const keys = Object.keys(source);
-	for (let i = 0; i < keys.length; i += 1) {
-		const prop = keys[i];
-		const child = source[prop];
-		if (child && typeof child === 'object') {
-			if (prop === '__proto__') {
-				Object.defineProperty(out, prop, {
-					value: cloneInner(child, cleanProto),
-					enumerable: true,
-					configurable: true,
-					writable: true
-				});
-			} else {
-				out[prop] = cloneInner(child, cleanProto);
-			}
-		}
-	}
-	return out as T;
-}
-
-const defaultStructuredClone = globalThis.structuredClone;
-
-export function isStructuredCloneSpied(): boolean {
-	return globalThis.structuredClone !== defaultStructuredClone;
-}
-
-/** Deep-clone plain JSON/kitchen structures in JS, falling back to structuredClone for exotic values. */
-export function cloneKitchenValue<T>(value: T): T {
-	if (!value || typeof value !== 'object') return value;
-	if (isStructuredCloneSpied()) {
-		return globalThis.structuredClone(value);
-	}
-	return cloneInner(value, isObjectPrototypeClean());
-}
+const collectionIndexCache = new WeakMap<
+	readonly unknown[],
+	Map<string, Record<string, unknown>> | null
+>();
 
 function isIdRecord(item: unknown): item is Record<string, unknown> & { id: string } {
 	return object(item) && typeof item.id === 'string';
 }
 
 function indexedById(items: unknown[]): Map<string, Record<string, unknown>> | null {
-	if (!items.every(isIdRecord)) return null;
-	if (new Set(items.map((item) => item.id)).size !== items.length) return null;
-	return new Map(items.map((item) => [item.id, item]));
+	const cached = collectionIndexCache.get(items);
+	if (cached !== undefined) return cached;
+	const map = new Map<string, Record<string, unknown>>();
+	for (let index = 0; index < items.length; index += 1) {
+		const item = items[index];
+		if (!isIdRecord(item) || map.has(item.id)) {
+			collectionIndexCache.set(items, null);
+			return null;
+		}
+		map.set(item.id, item);
+	}
+	collectionIndexCache.set(items, map);
+	return map;
+}
+
+function includesDeltaNode(old: unknown, mine: unknown, candidate: unknown): boolean {
+	if (mine === old || mine === candidate) return true;
+	if (equal(mine, old)) return true;
+	if (equal(mine, candidate)) return true;
+	if (mine === undefined || candidate === undefined) return false;
+	if (object(mine) && object(candidate) && (old === undefined || object(old))) {
+		for (const name of new Set([
+			...Object.keys(old || {}),
+			...Object.keys(mine),
+			...Object.keys(candidate)
+		])) {
+			if (
+				!includesDeltaNode(
+					(old as Record<string, unknown> | undefined)?.[name],
+					mine[name],
+					candidate[name]
+				)
+			) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (Array.isArray(mine) && Array.isArray(candidate) && Array.isArray(old)) {
+		const before = indexedById(old);
+		const left = indexedById(mine);
+		const right = indexedById(candidate);
+		if (before && left && right) {
+			for (const [id, oldItem] of before) {
+				const myItem = left.get(id);
+				if (myItem === oldItem) continue;
+				if (!includesDeltaNode(oldItem, myItem, right.get(id))) return false;
+			}
+			for (const [id, myItem] of left) {
+				if (before.has(id)) continue;
+				if (!includesDeltaNode(undefined, myItem, right.get(id))) return false;
+			}
+			return true;
+		}
+	}
+	return false;
 }
 
 /**
  * True when `target` already incorporates every change between `base` and `local`, ignoring
  * independent edits or items on untouched fields and peer collections.
  */
-export function causallyIncludesDelta(
-	base: AppState,
-	local: AppState,
-	target: AppState,
-	skipRecipes = false
-): boolean {
-	const includes = (old: unknown, mine: unknown, candidate: unknown): boolean => {
-		if (mine === old || mine === candidate) return true;
-		if (skipRecipes && old === base.recipes) return true;
-		if (object(mine) && object(candidate) && (old === undefined || object(old))) {
-			const oldRec = old as Record<string, unknown> | undefined;
-			if (oldRec) {
-				for (const name in oldRec) {
-					if (Object.hasOwn(oldRec, name) && !includes(oldRec[name], mine[name], candidate[name])) {
-						return false;
-					}
-				}
-			}
-			for (const name in mine) {
-				if (
-					Object.hasOwn(mine, name) &&
-					!(oldRec && Object.hasOwn(oldRec, name)) &&
-					!includes(undefined, mine[name], candidate[name])
-				) {
-					return false;
-				}
-			}
-			for (const name in candidate) {
-				if (
-					Object.hasOwn(candidate, name) &&
-					!(oldRec && Object.hasOwn(oldRec, name)) &&
-					!Object.hasOwn(mine, name) &&
-					!includes(undefined, undefined, candidate[name])
-				) {
-					return false;
-				}
-			}
-			return true;
-		}
-		if (equal(mine, old)) return true;
-		if (equal(mine, candidate)) return true;
-		if (mine === undefined || candidate === undefined) return false;
-		if (Array.isArray(mine) && Array.isArray(candidate) && Array.isArray(old)) {
-			const before = indexedById(old);
-			const left = indexedById(mine);
-			const right = indexedById(candidate);
-			if (before && left && right) {
-				for (const id of new Set([...before.keys(), ...left.keys()])) {
-					if (!includes(before.get(id), left.get(id), right.get(id))) return false;
-				}
-				return true;
-			}
-		}
-		return false;
-	};
-	return includes(base, local, target);
+export function causallyIncludesDelta(base: AppState, local: AppState, target: AppState): boolean {
+	return includesDeltaNode(base, local, target);
 }
 
 function hasEqualConcurrentPantryQuantityEdit(
@@ -1811,13 +1275,10 @@ function hasEqualConcurrentPantryQuantityEdit(
 	remote: unknown
 ): boolean {
 	if (!Array.isArray(base) || !Array.isArray(local) || !Array.isArray(remote)) return false;
-	const indexed = [base, local, remote].map((items) => {
-		if (!items.every((item) => object(item) && typeof item.id === 'string')) return null;
-		if (new Set(items.map((item) => item.id)).size !== items.length) return null;
-		return new Map(items.map((item) => [item.id as string, item]));
-	});
-	if (indexed.some((items) => items === null)) return false;
-	const [before, left, right] = indexed as Array<Map<string, Record<string, unknown>>>;
+	const before = indexedById(base);
+	const left = indexedById(local);
+	const right = indexedById(remote);
+	if (!before || !left || !right) return false;
 	for (const id of before.keys()) {
 		const oldQuantity = before.get(id)?.quantity;
 		const localQuantity = left.get(id)?.quantity;
@@ -2087,19 +1548,11 @@ function reconcileOrphanedMeals(
 ): void {
 	if (!state.meals.length) return;
 	// Deleting a recipe while someone plans it must never create an orphaned meal.
-	const cachedImmutableIds = validatedImmutableRecipes.has(state.recipes)
-		? (immutableRecipeIdsCache.get(state.recipes) ??
-			(() => {
-				const built = new Set(state.recipes.map((recipe) => recipe.id));
-				immutableRecipeIdsCache.set(state.recipes, built);
-				return built;
-			})())
-		: null;
-	if (cachedImmutableIds && state.meals.every((meal) => cachedImmutableIds.has(meal.recipeId))) {
-		return;
-	}
-	const recipeIds = getStateRecipeIdSet(state.recipes);
-	for (const meal of state.meals.filter((meal) => !recipeIds.has(meal.recipeId))) {
+	const recipeIds = new Set(state.recipes.map((recipe) => recipe.id));
+	const orphanMeals = state.meals.filter((meal) => !recipeIds.has(meal.recipeId));
+	if (!orphanMeals.length) return;
+	let copiedRecipes = false;
+	for (const meal of orphanMeals) {
 		conflicts.push({
 			path: `kitchen.meals[${meal.id}].recipeId`,
 			local: describeMealRecipe(localBranch, meal.id, meal.recipeId),
@@ -2118,7 +1571,11 @@ function reconcileOrphanedMeals(
 		const recipe = candidates.find((item) => item.id === meal.recipeId);
 		if (recipe) {
 			if (!recipeIds.has(recipe.id)) {
-				state.recipes = [...state.recipes, structuredClone(recipe)];
+				if (!copiedRecipes) {
+					state.recipes = [...state.recipes];
+					copiedRecipes = true;
+				}
+				state.recipes.push(cloneJsonValue(recipe));
 			}
 			recipeIds.add(recipe.id);
 		}
@@ -2811,34 +2268,11 @@ function mergeKitchenStatesDetailed(
 	base: AppState,
 	local: AppState,
 	remote: AppState,
-	prefer?: 'local' | 'remote',
-	forInternalSync = false
+	prefer?: 'local' | 'remote'
 ): { state: AppState; conflicts: DetailedConflict[] } {
 	const conflicts: DetailedConflict[] = [];
-	if (
-		!isKitchenValidationSpied() &&
-		!isStructuredCloneSpied() &&
-		isStrictlyNormalizedKitchenState(base) &&
-		isStrictlyNormalizedKitchenState(local) &&
-		isStrictlyNormalizedKitchenState(remote)
-	) {
-		if (equal(remote, base) && newlyCompletedMeals(base, local).length === 0) {
-			const state = forInternalSync
-				? cloneKitchenStateForSync(local, base)
-				: cloneKitchenValue(local);
-			reconcileOrphanedMeals(state, local, remote, conflicts, prefer);
-			state.meals = normalizeMergedMeals(state.meals);
-			return { state, conflicts };
-		}
-		if (equal(local, base) && newlyCompletedMeals(base, remote).length === 0) {
-			const state = forInternalSync
-				? cloneKitchenStateForSync(remote, base)
-				: cloneKitchenValue(remote);
-			reconcileOrphanedMeals(state, local, remote, conflicts, prefer);
-			state.meals = normalizeMergedMeals(state.meals);
-			return { state, conflicts };
-		}
-	}
+	let cachedSnapshotsDiffer: boolean | undefined;
+	const getSnapshotsDiffer = (): boolean => (cachedSnapshotsDiffer ??= !equal(local, remote));
 	const conflict = (path: string, segments: PathSegment[], mine: unknown, theirs: unknown) => {
 		conflicts.push({
 			path,
@@ -2884,120 +2318,38 @@ function mergeKitchenStatesDetailed(
 		path: string,
 		segments: PathSegment[]
 	): unknown => {
-		if (isShoppingEntityPath.test(path)) {
-			const oldItem = old as ShoppingItem | undefined;
-			const localItem = mine as ShoppingItem | undefined;
-			const remoteItem = theirs as ShoppingItem | undefined;
-			if (equal(localItem, remoteItem)) return localItem;
-			if (!oldItem?.checked) {
-				if (localItem?.checked && isMealPlanScopeKey(localItem.sourceKey)) {
-					if (equal(remoteItem, oldItem)) return localItem;
-					if (
-						!remoteItem ||
-						(!remoteItem.checked && remoteItem.sourceKey === localItem.sourceKey)
-					) {
-						refreshedMealPlanScopes.set(localItem.sourceKey, 'remote');
-						return localItem;
-					}
-				}
-				if (remoteItem?.checked && isMealPlanScopeKey(remoteItem.sourceKey)) {
-					if (equal(localItem, oldItem)) return remoteItem;
-					if (!localItem || (!localItem.checked && localItem.sourceKey === remoteItem.sourceKey)) {
-						refreshedMealPlanScopes.set(remoteItem.sourceKey, 'local');
-						return remoteItem;
-					}
-				}
-			}
-			if (equal(localItem, oldItem)) return remoteItem;
-			if (equal(remoteItem, oldItem)) return localItem;
-			if (
-				getPlanningInputsChanged() &&
-				!oldItem?.checked &&
-				(!localItem ||
-					(!localItem.checked && Boolean(parseValidMealPlanScope(localItem.sourceKey)))) &&
-				(!remoteItem ||
-					(!remoteItem.checked && Boolean(parseValidMealPlanScope(remoteItem.sourceKey)))) &&
-				Boolean(
-					parseValidMealPlanScope(
-						localItem?.sourceKey ?? remoteItem?.sourceKey ?? oldItem?.sourceKey
-					)
-				)
-			) {
-				return prefer === 'local' ? localItem : (remoteItem ?? localItem);
-			}
-			return conflict(path, segments, localItem, remoteItem);
-		}
-		if (isMealEntityPath.test(path)) {
-			if (equal(mine, theirs)) return mine;
-			if (equal(mine, old)) return theirs;
-			if (equal(theirs, old)) return mine;
-			const canSurfaceSingleFieldConflict =
-				object(old) &&
-				object(mine) &&
-				object(theirs) &&
-				!old.completedAt &&
-				!mine.completedAt &&
-				!theirs.completedAt &&
-				(() => {
-					const keys = new Set([...Object.keys(old), ...Object.keys(mine), ...Object.keys(theirs)]);
-					let differingKeys = 0;
-					for (const field of keys) {
-						const mineChanged = !equal(mine[field], old[field]);
-						const theirsChanged = !equal(theirs[field], old[field]);
-						if (mineChanged !== theirsChanged) return false;
-						if (!equal(mine[field], theirs[field])) {
-							if (
-								object(mine[field]) ||
-								object(theirs[field]) ||
-								Array.isArray(mine[field]) ||
-								Array.isArray(theirs[field])
-							) {
-								return false;
-							}
-							differingKeys += 1;
-						}
-					}
-					return differingKeys === 1;
-				})();
-			if (!canSurfaceSingleFieldConflict) {
-				return conflict(path, segments, mine, theirs);
-			}
-		}
-		if (path === 'kitchen.recipes') {
-			if (mine === theirs) return mine;
-			if (!getLocalRecipesChanged()) return theirs;
-			if (!getRemoteRecipesChanged()) return mine;
-			if (equal(mine, theirs)) return mine;
-		}
-		const isPantryPath = path === 'kitchen.pantry' || path.startsWith('kitchen.pantry[');
-		if (!isPantryPath) {
-			if (mine === theirs) return mine;
-			if (mine === old) return theirs;
-			if (theirs === old) return mine;
-		}
-		const descendIntoEqualPantry =
-			path === 'kitchen.pantry' &&
-			equal(mine, theirs) &&
-			!equal(local, remote) &&
-			hasEqualConcurrentPantryQuantityEdit(old, mine, theirs);
-		const descendIntoEqualPantryItem =
-			path.startsWith('kitchen.pantry[') &&
-			path.endsWith(']') &&
-			equal(mine, theirs) &&
-			!equal(local, remote) &&
-			hasEqualConcurrentPantryItemQuantityEdit(old, mine, theirs);
 		const sameChangedPantryQuantity =
-			path.startsWith('kitchen.pantry[') &&
-			path.endsWith('].quantity') &&
+			segments.length === 3 &&
+			segments[0].kind === 'prop' &&
+			segments[0].key === 'pantry' &&
+			segments[1].kind === 'id' &&
+			segments[2].kind === 'prop' &&
+			segments[2].key === 'quantity' &&
 			typeof old === 'number' &&
 			typeof mine === 'number' &&
 			typeof theirs === 'number' &&
 			!equal(mine, old) &&
 			!equal(theirs, old) &&
 			equal(mine, theirs) &&
-			!equal(local, remote);
+			getSnapshotsDiffer();
 		if (sameChangedPantryQuantity) return conflict(path, segments, mine, theirs);
-		if (equal(mine, theirs) && !descendIntoEqualPantry && !descendIntoEqualPantryItem) return mine;
+		if (mine === old) return theirs;
+		if (theirs === old) return mine;
+		const mineEqualsTheirs = equal(mine, theirs);
+		const descendIntoEqualPantry =
+			path === 'kitchen.pantry' &&
+			mineEqualsTheirs &&
+			hasEqualConcurrentPantryQuantityEdit(old, mine, theirs) &&
+			getSnapshotsDiffer();
+		const descendIntoEqualPantryItem =
+			segments.length === 2 &&
+			segments[0].kind === 'prop' &&
+			segments[0].key === 'pantry' &&
+			segments[1].kind === 'id' &&
+			mineEqualsTheirs &&
+			hasEqualConcurrentPantryItemQuantityEdit(old, mine, theirs) &&
+			getSnapshotsDiffer();
+		if (mineEqualsTheirs && !descendIntoEqualPantry && !descendIntoEqualPantryItem) return mine;
 		if (equal(mine, old)) return theirs;
 		if (equal(theirs, old)) return mine;
 		if (mine === undefined || theirs === undefined) return conflict(path, segments, mine, theirs);
@@ -3020,16 +2372,10 @@ function mergeKitchenStatesDetailed(
 			return result;
 		}
 		if (Array.isArray(mine) && Array.isArray(theirs) && Array.isArray(old)) {
-			const arrays = [old, mine, theirs];
-			if (
-				arrays.every((items) =>
-					items.every((item) => object(item) && typeof item.id === 'string')
-				) &&
-				arrays.every((items) => new Set(items.map((item) => item.id)).size === items.length)
-			) {
-				const [before, left, right] = arrays.map(
-					(items) => new Map(items.map((item) => [item.id, item]))
-				);
+			const before = indexedById(old);
+			const left = indexedById(mine);
+			const right = indexedById(theirs);
+			if (before && left && right) {
 				const result = [];
 				for (const id of new Set([...right.keys(), ...left.keys(), ...before.keys()])) {
 					const value = merge(before.get(id), left.get(id), right.get(id), `${path}[${id}]`, [
@@ -3455,290 +2801,339 @@ export function sharesMutatedTarget(
 	return analyzeCausalRelation(firstBase, firstLocal, secondBase, secondLocal).sharesMutatedLeaf;
 }
 
-/**
- * Compute the effective baseline for `nextLocal` when a writer with uncommitted delta
- * `(ownBase -> ownLocal)` adopts peer updates in `viewState` and stages `nextLocal`.
- */
-export function derivePostHandoffBase(
-	ownBase: AppState,
-	ownLocal: AppState,
-	viewState: AppState,
-	nextLocal: AppState
-): { base: AppState; needsPeerSupersede: boolean } {
-	let needsPeerSupersede = false;
-	const isOptionalPreferenceMap = (path: string): boolean =>
-		path === 'kitchen.preferences.ratings' || path === 'kitchen.preferences.reasoning';
-	const derive = (b1: unknown, l1: unknown, b2: unknown, l2: unknown, path: string): unknown => {
-		if (equal(b2, l1)) return b1 === undefined ? undefined : cloneKitchenValue(b1);
-		if (equal(l1, b1)) return b2 === undefined ? undefined : cloneKitchenValue(b2);
-		if (
-			(b1 === undefined || object(b1)) &&
-			(b2 === undefined || object(b2)) &&
-			((object(l1) && object(l2)) ||
-				(isOptionalPreferenceMap(path) &&
-					(l1 === undefined || object(l1)) &&
-					(l2 === undefined || object(l2))))
-		) {
-			if (b1 === undefined) {
-				needsPeerSupersede = true;
-				return undefined;
-			}
-			const nextBase: Record<string, unknown> = {};
-			const b1Obj = object(b1) ? b1 : undefined;
-			const l1Obj = object(l1) ? l1 : undefined;
-			const b2Obj = object(b2) ? b2 : undefined;
-			const l2Obj = object(l2) ? l2 : undefined;
-			for (const name of new Set([
-				...Object.keys(b1Obj || {}),
-				...Object.keys(l1Obj || {}),
-				...Object.keys(b2Obj || {}),
-				...Object.keys(l2Obj || {})
-			])) {
-				const child = derive(
-					b1Obj?.[name],
-					l1Obj?.[name],
-					b2Obj?.[name],
-					l2Obj?.[name],
-					`${path}.${name}`
-				);
-				if (child !== undefined) nextBase[name] = child;
-			}
-			return nextBase;
+type CollectionKey = 'pantry' | 'recipes' | 'meals' | 'shopping';
+const COLLECTION_KEYS: readonly CollectionKey[] = ['pantry', 'recipes', 'meals', 'shopping'];
+const APP_STATE_KEY_SET = new Set(['pantry', 'recipes', 'meals', 'shopping', 'preferences']);
+
+function isIndexableAppState(state: AppState): boolean {
+	if (!object(state) || !object(state.preferences)) return false;
+	for (const keyName of Object.keys(state)) {
+		if (!isOmittedPropertyValue((state as Record<string, unknown>)[keyName])) {
+			if (!APP_STATE_KEY_SET.has(keyName)) return false;
 		}
-		if (Array.isArray(b1) && Array.isArray(l1) && Array.isArray(b2) && Array.isArray(l2)) {
-			const b1Map = indexedById(b1);
-			const l1Map = indexedById(l1);
-			const b2Map = indexedById(b2);
-			const l2Map = indexedById(l2);
-			if (b1Map && l1Map && b2Map && l2Map) {
-				const nextBase: unknown[] = [];
-				for (const id of new Set([
-					...b1Map.keys(),
-					...b2Map.keys(),
-					...l1Map.keys(),
-					...l2Map.keys()
-				])) {
-					const child = derive(
-						b1Map.get(id),
-						l1Map.get(id),
-						b2Map.get(id),
-						l2Map.get(id),
-						`${path}[${id}]`
-					);
-					if (child !== undefined) nextBase.push(child);
-				}
-				return nextBase;
-			}
-		}
-		needsPeerSupersede = true;
-		return b1 === undefined ? undefined : cloneKitchenValue(b1);
-	};
-	const derived = derive(ownBase, ownLocal, viewState, nextLocal, 'kitchen') as AppState;
-	const base =
-		(!isKitchenValidationSpied() && isStrictlyNormalizedKitchenState(derived)
-			? derived
-			: validateKitchenState(derived)) ?? sanitizeKitchenState(derived);
-	return { base, needsPeerSupersede };
+	}
+	for (const col of COLLECTION_KEYS) {
+		const items = state[col];
+		if (!Array.isArray(items) || !indexedById(items)) return false;
+	}
+	return true;
 }
 
-/** Order journal snapshots by folded lineage, creation timestamp, and cycle-safe causal inclusion. */
-export function orderPendingJournalRecords(
-	records: PendingJournalRecord[]
-): PendingJournalRecord[] {
-	if (records.length <= 1) return [...records];
+function shareCollectionRefsAgainst(
+	primaryArr: Array<Record<string, unknown>>,
+	targetArr: Array<Record<string, unknown>>,
+	fallbackArr?: Array<Record<string, unknown>>
+): Array<Record<string, unknown>> {
+	if (targetArr === primaryArr) return primaryArr;
+	if (fallbackArr && targetArr === fallbackArr) return fallbackArr;
+	const primaryMap = indexedById(primaryArr)!;
+	const fallbackMap = fallbackArr ? indexedById(fallbackArr) : null;
+	const sharedArr = new Array<Record<string, unknown>>(targetArr.length);
+	const sharedMap = new Map<string, Record<string, unknown>>();
+	let matchesPrimaryOrder = targetArr.length === primaryArr.length;
+	let matchesFallbackOrder = Boolean(fallbackArr && targetArr.length === fallbackArr.length);
+	for (let index = 0; index < targetArr.length; index += 1) {
+		const item = targetArr[index];
+		const id = item.id as string;
+		const primaryItem = primaryMap.get(id);
+		let chosen = item;
+		if (primaryItem !== undefined && (item === primaryItem || equal(item, primaryItem))) {
+			chosen = primaryItem;
+		} else if (fallbackMap) {
+			const fallbackItem = fallbackMap.get(id);
+			if (fallbackItem !== undefined && (item === fallbackItem || equal(item, fallbackItem))) {
+				chosen = fallbackItem;
+			}
+		}
+		sharedArr[index] = chosen;
+		sharedMap.set(id, chosen);
+		if (matchesPrimaryOrder && chosen !== primaryArr[index]) matchesPrimaryOrder = false;
+		if (matchesFallbackOrder && fallbackArr && chosen !== fallbackArr[index]) {
+			matchesFallbackOrder = false;
+		}
+	}
+	if (matchesPrimaryOrder) return primaryArr;
+	if (matchesFallbackOrder && fallbackArr) return fallbackArr;
+	collectionIndexCache.set(sharedArr, sharedMap);
+	return sharedArr;
+}
+
+function shareStateRefsAgainst(
+	primaryRef: AppState,
+	targetState: AppState,
+	fallbackRef?: AppState
+): AppState {
+	if (targetState === primaryRef) return primaryRef;
+	if (fallbackRef && targetState === fallbackRef) return fallbackRef;
+	if (!isIndexableAppState(primaryRef) || !isIndexableAppState(targetState)) return targetState;
+	const validFallback =
+		fallbackRef && fallbackRef !== primaryRef && isIndexableAppState(fallbackRef)
+			? fallbackRef
+			: undefined;
+
+	const pantry = shareCollectionRefsAgainst(
+		primaryRef.pantry as unknown as Array<Record<string, unknown>>,
+		targetState.pantry as unknown as Array<Record<string, unknown>>,
+		validFallback?.pantry as unknown as Array<Record<string, unknown>> | undefined
+	) as unknown as AppState['pantry'];
+	const recipes = shareCollectionRefsAgainst(
+		primaryRef.recipes as unknown as Array<Record<string, unknown>>,
+		targetState.recipes as unknown as Array<Record<string, unknown>>,
+		validFallback?.recipes as unknown as Array<Record<string, unknown>> | undefined
+	) as unknown as AppState['recipes'];
+	const meals = shareCollectionRefsAgainst(
+		primaryRef.meals as unknown as Array<Record<string, unknown>>,
+		targetState.meals as unknown as Array<Record<string, unknown>>,
+		validFallback?.meals as unknown as Array<Record<string, unknown>> | undefined
+	) as unknown as AppState['meals'];
+	const shopping = shareCollectionRefsAgainst(
+		primaryRef.shopping as unknown as Array<Record<string, unknown>>,
+		targetState.shopping as unknown as Array<Record<string, unknown>>,
+		validFallback?.shopping as unknown as Array<Record<string, unknown>> | undefined
+	) as unknown as AppState['shopping'];
+
+	let preferences = targetState.preferences;
+	if (preferences !== primaryRef.preferences) {
+		if (equal(preferences, primaryRef.preferences)) {
+			preferences = primaryRef.preferences;
+		} else if (validFallback && equal(preferences, validFallback.preferences)) {
+			preferences = validFallback.preferences;
+		}
+	}
+
+	if (
+		pantry === primaryRef.pantry &&
+		recipes === primaryRef.recipes &&
+		meals === primaryRef.meals &&
+		shopping === primaryRef.shopping &&
+		preferences === primaryRef.preferences
+	) {
+		return primaryRef;
+	}
+	if (
+		validFallback &&
+		pantry === validFallback.pantry &&
+		recipes === validFallback.recipes &&
+		meals === validFallback.meals &&
+		shopping === validFallback.shopping &&
+		preferences === validFallback.preferences
+	) {
+		return validFallback;
+	}
+	return {
+		...targetState,
+		pantry,
+		recipes,
+		meals,
+		shopping,
+		preferences
+	};
+}
+
+/**
+ * Deduplicate unchanged entity and collection references across a journal batch against the first
+ * writer's baseline without mutating caller-owned records, so O(W^2) causal checks and O(W) delta
+ * compositions skip untouched collections/items via `===` pointer equality and `collectionIndexCache`.
+ */
+function canonicalizeJournalRecords(records: PendingJournalRecord[]): {
+	canonical: PendingJournalRecord[];
+	originalByCanonical: Map<PendingJournalRecord, PendingJournalRecord>;
+} {
+	const originalByCanonical = new Map<PendingJournalRecord, PendingJournalRecord>();
+	if (records.length <= 1) return { canonical: records, originalByCanonical };
+	const refState = records[0].pending.base;
+	if (!isIndexableAppState(refState)) return { canonical: records, originalByCanonical };
+	const canonical = records.map((record) => {
+		const canonBase = shareStateRefsAgainst(refState, record.pending.base);
+		const canonLocal = shareStateRefsAgainst(canonBase, record.pending.local, refState);
+		if (canonBase === record.pending.base && canonLocal === record.pending.local) {
+			originalByCanonical.set(record, record);
+			return record;
+		}
+		const wrapped: PendingJournalRecord = {
+			...record,
+			pending: {
+				...record.pending,
+				base: canonBase,
+				local: canonLocal
+			}
+		};
+		originalByCanonical.set(wrapped, record);
+		return wrapped;
+	});
+	return { canonical, originalByCanonical };
+}
+
+function analyzeCausalRelation(
+	ancestorBase: AppState,
+	ancestorLocal: AppState,
+	dependentBase: AppState,
+	dependentLocal: AppState
+): {
+	hasNonDeletionMutation: boolean;
+	sharesMutatedLeaf: boolean;
+	ancestorHoldsDependentPostImage: boolean;
+} {
+	let hasNonDeletionMutation = false;
+	let sharesMutatedLeaf = false;
+	let ancestorHoldsDependentPostImage = false;
+	const walk = (a0: unknown, a1: unknown, d0: unknown, d1: unknown): void => {
+		if (a0 === a1 && d0 === d1) return;
+		const aChanged = !equal(a0, a1);
+		const dChanged = !equal(d0, d1);
+		if (!aChanged && !dChanged) return;
+		if (
+			(a0 === undefined || Array.isArray(a0)) &&
+			(a1 === undefined || Array.isArray(a1)) &&
+			(d0 === undefined || Array.isArray(d0)) &&
+			(d1 === undefined || Array.isArray(d1))
+		) {
+			const mA0 = indexedById(a0 || []);
+			const mA1 = indexedById(a1 || []);
+			const mD0 = indexedById(d0 || []);
+			const mD1 = indexedById(d1 || []);
+			if (mA0 && mA1 && mD0 && mD1) {
+				const visitId = (id: string) => {
+					const iA0 = mA0.get(id);
+					const iA1 = mA1.get(id);
+					const iD0 = mD0.get(id);
+					const iD1 = mD1.get(id);
+					if (iA0 === iA1 && iD0 === iD1) return;
+					walk(iA0, iA1, iD0, iD1);
+				};
+				for (const id of mA0.keys()) visitId(id);
+				for (const id of mA1.keys()) if (!mA0.has(id)) visitId(id);
+				for (const id of mD0.keys()) if (!mA0.has(id) && !mA1.has(id)) visitId(id);
+				for (const id of mD1.keys()) {
+					if (!mA0.has(id) && !mA1.has(id) && !mD0.has(id)) visitId(id);
+				}
+				return;
+			}
+		}
+		if (
+			(a0 === undefined || object(a0)) &&
+			(a1 === undefined || object(a1)) &&
+			(d0 === undefined || object(d0)) &&
+			(d1 === undefined || object(d1))
+		) {
+			// Whole-entity creation or deletion (e.g. adding or removing an id-keyed item).
+			if (a0 === undefined || a1 === undefined || d0 === undefined || d1 === undefined) {
+				if (aChanged && a1 !== undefined) hasNonDeletionMutation = true;
+				if (aChanged && dChanged) sharesMutatedLeaf = true;
+				if (!aChanged && dChanged && d1 !== undefined && equal(a0, d1)) {
+					ancestorHoldsDependentPostImage = true;
+				}
+				return;
+			}
+			for (const name of new Set([
+				...Object.keys(a0),
+				...Object.keys(a1),
+				...Object.keys(d0),
+				...Object.keys(d1)
+			])) {
+				walk(a0[name], a1[name], d0[name], d1[name]);
+			}
+			return;
+		}
+		if (aChanged && a1 !== undefined) hasNonDeletionMutation = true;
+		if (aChanged && dChanged) sharesMutatedLeaf = true;
+		if (!aChanged && dChanged && d1 !== undefined && equal(a0, d1)) {
+			ancestorHoldsDependentPostImage = true;
+		}
+	};
+	walk(ancestorBase, ancestorLocal, dependentBase, dependentLocal);
+	return { hasNonDeletionMutation, sharesMutatedLeaf, ancestorHoldsDependentPostImage };
+}
+
+function orderPendingJournalRecordsInternal(records: PendingJournalRecord[]): {
+	ordered: PendingJournalRecord[];
+	orderedCanonical: PendingJournalRecord[];
+} {
+	if (records.length <= 1) {
+		const copy = [...records];
+		return { ordered: copy, orderedCanonical: copy };
+	}
 	const createdAtOf = (record: PendingJournalRecord): number =>
 		record.pending.createdAt ?? record.pending.updatedAt;
-	const stableOrder = [...records].sort(
+	const sortedInputs = [...records].sort(
 		(a, b) => createdAtOf(a) - createdAtOf(b) || a.writerId.localeCompare(b.writerId)
 	);
+	const { canonical: stableOrder, originalByCanonical } = canonicalizeJournalRecords(sortedInputs);
 	const dependencies = new Map(stableOrder.map((record) => [record.writerId, new Set<string>()]));
-	const dependsOn = (targetId: string, candidateAncestorId: string): boolean => {
-		const visited = new Set<string>();
-		const stack = [targetId];
-		while (stack.length) {
-			const current = stack.pop()!;
-			if (current === candidateAncestorId) return true;
-			if (visited.has(current)) continue;
-			visited.add(current);
-			for (const prev of dependencies.get(current) || []) stack.push(prev);
-		}
-		return false;
-	};
-	const addDependency = (ancestorId: string, dependentId: string): void => {
-		if (ancestorId === dependentId || dependsOn(ancestorId, dependentId)) return;
-		dependencies.get(dependentId)?.add(ancestorId);
-	};
 
-	// Tier 1: If `ancestor` folded an earlier snapshot of a peer that later woke up and staged a
-	// newer delta, replay `ancestor` before that peer's post-fold continuation.
-	for (const ancestor of stableOrder) {
-		for (const ref of ancestor.pending.foldedFrom ?? []) {
-			for (const dependent of stableOrder) {
-				if (
-					dependent !== ancestor &&
-					dependent.writerId === ref.writerId &&
-					!matchesFoldedRef(dependent, ref) &&
-					dependent.pending.updatedAt >= ref.updatedAt
-				) {
-					addDependency(ancestor.writerId, dependent.writerId);
+	if (indexed) {
+		// Inverted index of keys where a writer's `base` differs from `refState` so independent
+		// concurrent tabs sharing the same baseline perform zero pair probes.
+		const byBaseDiffKey = new Map<string, IndexedWriter[]>();
+		const nonExactBaseOrderWriters = new Set<IndexedWriter>();
+		const pushDiffWriter = (diffKey: string, writer: IndexedWriter) => {
+			let list = byBaseDiffKey.get(diffKey);
+			if (!list) {
+				list = [];
+				byBaseDiffKey.set(diffKey, list);
+			}
+			list.push(writer);
+		};
+		for (const writer of indexed.writers) {
+			if (writer.baseHasOrphanedMeal) continue;
+			for (const col of COLLECTION_KEYS) {
+				for (const id of writer.baseView[col].diffFromRef) {
+					pushDiffWriter(`c:${col}:${id}`, writer);
 				}
+				if (!writer.baseView[col].matchesRefExact && writer.baseView[col].diffFromRef.size === 0) {
+					nonExactBaseOrderWriters.add(writer);
+				}
+			}
+			for (const prefKey of writer.baseDiffPrefKeys) {
+				pushDiffWriter(`p:${prefKey}`, writer);
+			}
+			if (!writer.basePrefsMatchesRef && writer.baseDiffPrefKeys.size === 0) {
+				nonExactBaseOrderWriters.add(writer);
+			}
+		}
+
+	// Tier 2: Same-timestamp exact full-snapshot handoffs (`ancestor.local === dependent.base`).
+	for (const ancestor of stableOrder) {
+		if (equal(ancestor.pending.base, ancestor.pending.local)) continue;
+		for (const dependent of stableOrder) {
+			if (ancestor === dependent || createdAtOf(ancestor) !== createdAtOf(dependent)) continue;
+			if (equal(dependent.pending.base, dependent.pending.local)) continue;
+			if (equal(ancestor.pending.local, dependent.pending.base)) {
+				addDependency(ancestor.writerId, dependent.writerId);
 			}
 		}
 	}
 
-	type CandidateEdge = {
-		ancestor: PendingJournalRecord;
-		dependent: PendingJournalRecord;
-		tier: 2 | 3 | 4 | 5;
-		hasNonDeletionMutation: boolean;
-	};
-	const nonNoop = stableOrder.filter((record) => !equal(record.pending.base, record.pending.local));
-	const unchangedRecipes =
-		nonNoop.length > 1
-			? new Set(
-					nonNoop.filter((record) =>
-						equal(record.pending.base.recipes, record.pending.local.recipes)
-					)
-				)
-			: null;
-	const candidateMap = new Map<string, CandidateEdge>();
-	const edgeKey = (a: string, b: string) => `${a}\u0000${b}`;
-	for (const ancestor of nonNoop) {
-		for (const dependent of nonNoop) {
-			if (ancestor === dependent) continue;
-			const exactHandoff = equal(ancestor.pending.local, dependent.pending.base);
-			const ancestorRecipesUnchanged = Boolean(unchangedRecipes?.has(ancestor));
-			const fullInclusion =
-				exactHandoff ||
-				causallyIncludesDelta(
+	// Tiers 3 & 4: Same-timestamp causal inclusion when concurrent peers also contributed to
+	// `dependent.base`. Apply non-deletion inclusions before pure deletions so an `item -> undefined`
+	// deletion never forms a backward edge ahead of an earlier `undefined -> item` creation.
+	const tier3Edges: Array<[string, string]> = [];
+	const tier4Edges: Array<[string, string]> = [];
+	for (const ancestor of stableOrder) {
+		if (equal(ancestor.pending.base, ancestor.pending.local)) continue;
+		for (const dependent of stableOrder) {
+			if (ancestor === dependent || createdAtOf(ancestor) !== createdAtOf(dependent)) continue;
+			if (equal(dependent.pending.base, dependent.pending.local)) continue;
+			if (
+				!causallyIncludesDelta(
 					ancestor.pending.base,
 					ancestor.pending.local,
-					dependent.pending.base,
-					ancestorRecipesUnchanged
-				);
+					dependent.pending.base
+				)
+			) {
+				continue;
+			}
 			const relation = analyzeCausalRelation(
 				ancestor.pending.base,
 				ancestor.pending.local,
 				dependent.pending.base,
-				dependent.pending.local,
-				Boolean(ancestorRecipesUnchanged && unchangedRecipes?.has(dependent))
+				dependent.pending.local
 			);
-			const partialHandoff =
-				!fullInclusion && relation.hasIncludedNonDeletion && relation.sharesIncludedMutatedLeaf;
-			if (!fullInclusion && !partialHandoff) continue;
-			if (
-				!exactHandoff &&
-				!relation.sharesIncludedMutatedLeaf &&
-				relation.ancestorHoldsDependentPostImage
-			) {
-				continue;
-			}
-			if (
-				!exactHandoff &&
-				!partialHandoff &&
-				!relation.hasNonDeletionMutation &&
-				!relation.sharesMutatedLeaf
-			) {
-				continue;
-			}
-			const tier: 2 | 3 | 4 | 5 = exactHandoff
-				? 2
-				: fullInclusion
-					? relation.hasNonDeletionMutation
-						? 3
-						: 4
-					: 5;
-			candidateMap.set(edgeKey(ancestor.writerId, dependent.writerId), {
-				ancestor,
-				dependent,
-				tier,
-				hasNonDeletionMutation: partialHandoff
-					? relation.hasIncludedNonDeletion
-					: relation.hasNonDeletionMutation
-			});
-		}
-	}
-
-	const forwardOrder = (a: CandidateEdge, b: CandidateEdge): number => {
-		const aForwardUpdated = a.ancestor.pending.updatedAt <= a.dependent.pending.updatedAt ? 0 : 1;
-		const bForwardUpdated = b.ancestor.pending.updatedAt <= b.dependent.pending.updatedAt ? 0 : 1;
-		if (aForwardUpdated !== bForwardUpdated) return aForwardUpdated - bForwardUpdated;
-		const aForwardCreated = createdAtOf(a.ancestor) <= createdAtOf(a.dependent) ? 0 : 1;
-		const bForwardCreated = createdAtOf(b.ancestor) <= createdAtOf(b.dependent) ? 0 : 1;
-		return aForwardCreated - bForwardCreated;
-	};
-
-	const deleterPrecedesCreator = (deleter: CandidateEdge, creator: CandidateEdge): boolean =>
-		deleter.ancestor.pending.updatedAt <= creator.ancestor.pending.updatedAt &&
-		createdAtOf(deleter.ancestor) <= createdAtOf(creator.ancestor);
-
-	const resolveMutualPair = (first: CandidateEdge, second: CandidateEdge): void => {
-		if (first.hasNonDeletionMutation !== second.hasNonDeletionMutation) {
-			const creator = first.hasNonDeletionMutation ? first : second;
-			const deleter = first.hasNonDeletionMutation ? second : first;
-			const deleterFinishedBeforeCreatorStarted =
-				deleter.ancestor.pending.updatedAt < createdAtOf(creator.ancestor) &&
-				createdAtOf(deleter.ancestor) < createdAtOf(creator.ancestor);
-			const chosen = deleterFinishedBeforeCreatorStarted ? deleter : creator;
-			addDependency(chosen.ancestor.writerId, chosen.dependent.writerId);
-			return;
-		}
-		const uDiff = first.ancestor.pending.updatedAt - second.ancestor.pending.updatedAt;
-		if (uDiff < 0) {
-			addDependency(first.ancestor.writerId, first.dependent.writerId);
-		} else if (uDiff > 0) {
-			addDependency(second.ancestor.writerId, second.dependent.writerId);
-		} else {
-			const cDiff = createdAtOf(first.ancestor) - createdAtOf(second.ancestor);
-			if (cDiff < 0) {
-				addDependency(first.ancestor.writerId, first.dependent.writerId);
-			} else if (cDiff > 0) {
-				addDependency(second.ancestor.writerId, second.dependent.writerId);
-			} else {
-				const chosen =
-					stableOrder.indexOf(first.ancestor) <= stableOrder.indexOf(second.ancestor)
-						? first
-						: second;
-				addDependency(chosen.ancestor.writerId, chosen.dependent.writerId);
-			}
-		}
-	};
-
-	// Process tiers from strongest (2: exact handoff) to weakest (5: partial shared-leaf handoff).
-	// A weaker reverse edge never blocks a stronger forward edge unless a later pure-deletion delta
-	// landed back on an earlier creator's baseline; equal-strength mutual edges resolve deterministically.
-	const isSymmetricStrength = (a: CandidateEdge, b: CandidateEdge): boolean => {
-		if (a.tier === b.tier || (a.tier >= 3 && a.tier <= 4 && b.tier >= 3 && b.tier <= 4)) {
-			return true;
-		}
-		if (a.hasNonDeletionMutation !== b.hasNonDeletionMutation) {
-			const creator = a.hasNonDeletionMutation ? a : b;
-			const deleter = a.hasNonDeletionMutation ? b : a;
-			return !deleterPrecedesCreator(deleter, creator);
-		}
-		return false;
-	};
-
-	for (const currentTier of [2, 3, 4, 5] as const) {
-		const unidirectional: CandidateEdge[] = [];
-		const mutualForTier: Array<[CandidateEdge, CandidateEdge]> = [];
-		const seenMutual = new Set<string>();
-		for (const edge of candidateMap.values()) {
-			if (edge.tier !== currentTier) continue;
-			const reverseKey = edgeKey(edge.dependent.writerId, edge.ancestor.writerId);
-			const reverse = candidateMap.get(reverseKey);
-			if (reverse && isSymmetricStrength(edge, reverse)) {
-				// Defer cross-tier inverse pairs until max(tier) so stronger unidirectional edges apply first.
-				if (Math.max(edge.tier, reverse.tier) !== currentTier) continue;
-				const pairId =
-					edge.ancestor.writerId < edge.dependent.writerId
-						? edgeKey(edge.ancestor.writerId, edge.dependent.writerId)
-						: reverseKey;
-				if (!seenMutual.has(pairId)) {
-					seenMutual.add(pairId);
-					mutualForTier.push([edge, reverse]);
-				}
-				continue;
+			if (relation.ancestorHoldsDependentPostImage) continue;
+			if (relation.hasNonDeletionMutation) {
+				tier3Edges.push([ancestor.writerId, dependent.writerId]);
+			} else if (relation.sharesMutatedLeaf) {
+				tier4Edges.push([ancestor.writerId, dependent.writerId]);
 			}
 			if (reverse && reverse.tier < edge.tier) {
 				// Stronger reverse edge was already applied in an earlier tier.
@@ -3754,8 +3149,11 @@ export function orderPendingJournalRecords(
 			resolveMutualPair(first, second);
 		}
 	}
+	for (const [ancestorId, dependentId] of tier3Edges) addDependency(ancestorId, dependentId);
+	for (const [ancestorId, dependentId] of tier4Edges) addDependency(ancestorId, dependentId);
 
 	const ordered: PendingJournalRecord[] = [];
+	const orderedCanonical: PendingJournalRecord[] = [];
 	const remaining = new Map(stableOrder.map((record) => [record.writerId, record]));
 	while (remaining.size) {
 		const ready = stableOrder.filter(
@@ -3764,10 +3162,18 @@ export function orderPendingJournalRecords(
 				[...(dependencies.get(record.writerId) || [])].every((id) => !remaining.has(id))
 		);
 		const next = ready[0] || stableOrder.find((record) => remaining.has(record.writerId))!;
-		ordered.push(next);
+		orderedCanonical.push(next);
+		ordered.push(originalByCanonical.get(next) ?? next);
 		remaining.delete(next.writerId);
 	}
-	return ordered;
+	return { ordered, orderedCanonical };
+}
+
+/** Order journal snapshots by folded lineage, creation timestamp, and same-timestamp causal inclusion. */
+export function orderPendingJournalRecords(
+	records: PendingJournalRecord[]
+): PendingJournalRecord[] {
+	return orderPendingJournalRecordsInternal(records).ordered;
 }
 
 function composeDeltaPair(
@@ -3776,27 +3182,28 @@ function composeDeltaPair(
 	secondBase: AppState,
 	secondLocal: AppState,
 	prefer?: 'local' | 'remote',
-	deletedOfflinePaths?: Set<string>,
-	cloneResult = true
+	cloneOutput = true
 ): { base: AppState; local: AppState; conflicts: DetailedConflict[] } {
 	const conflicts: DetailedConflict[] = [];
-	const isOptionalPreferenceMap = (path: string): boolean =>
-		path === 'kitchen.preferences.ratings' || path === 'kitchen.preferences.reasoning';
+	let cachedLocalsDiffer: boolean | undefined;
+	const getLocalsDiffer = (): boolean => (cachedLocalsDiffer ??= !equal(firstLocal, secondLocal));
 	const chooseConflict = (
 		path: string,
 		segments: PathSegment[],
 		b1: unknown,
 		l1: unknown,
-		_b2: unknown,
+		b2: unknown,
 		l2: unknown
 	): { base: unknown; local: unknown } => {
 		conflicts.push({
 			path,
-			local: l2 === undefined ? undefined : structuredClone(l2),
-			remote: l1 === undefined ? undefined : structuredClone(l1),
+			local: l2 === undefined ? undefined : cloneJsonValue(l2),
+			remote: l1 === undefined ? undefined : cloneJsonValue(l1),
 			segments
 		});
-		return prefer === 'local' ? { base: b1, local: l2 } : { base: b1, local: l1 };
+		return prefer === 'local'
+			? { base: b1 !== undefined ? b1 : b2, local: l2 }
+			: { base: b1, local: l1 };
 	};
 	const compose = (
 		b1: unknown,
@@ -3807,70 +3214,42 @@ function composeDeltaPair(
 		segments: PathSegment[]
 	): { base: unknown; local: unknown } => {
 		if (l2 === b2) return { base: b1, local: l1 };
-		if (l1 === b1 && (b1 !== undefined || !deletedOfflinePaths?.size)) {
-			return { base: b2, local: l2 };
-		}
-		if (b2 === l1 && !deletedOfflinePaths) return { base: b1, local: l2 };
+		if (l1 === b1 && b1 !== undefined) return { base: b2, local: l2 };
+		if (b2 === l1 && b1 !== undefined && l2 !== undefined) return { base: b1, local: l2 };
 		if (equal(l2, b2)) return { base: b1, local: l1 };
-		if (equal(l1, b1)) {
-			if (b1 === undefined && l1 === undefined && deletedOfflinePaths?.has(path)) {
-				if (b2 !== undefined) {
-					const chosen = chooseConflict(path, segments, undefined, undefined, b2, l2);
-					if (chosen.local !== undefined) deletedOfflinePaths.delete(path);
-					return chosen;
-				}
-				if (l2 !== undefined) deletedOfflinePaths.delete(path);
-			}
-			return { base: b2, local: l2 };
-		}
-		if (equal(b2, l1)) {
-			if (b1 === undefined && l1 !== undefined && l2 === undefined) {
-				deletedOfflinePaths?.add(path);
-			} else if (l2 !== undefined) {
-				deletedOfflinePaths?.delete(path);
-			}
-			return { base: b1, local: l2 };
-		}
+		if (equal(l1, b1)) return { base: b2, local: l2 };
+		if (equal(b2, l1)) return { base: b1, local: l2 };
 
-		if (
-			(b1 === undefined || object(b1)) &&
-			(b2 === undefined || object(b2)) &&
-			((object(l1) && object(l2)) ||
-				(isOptionalPreferenceMap(path) &&
-					(l1 === undefined || object(l1)) &&
-					(l2 === undefined || object(l2))))
-		) {
-			const nextBase: Record<string, unknown> = {};
-			const nextLocal: Record<string, unknown> = {};
-			const b1Obj = object(b1) ? b1 : undefined;
-			const l1Obj = object(l1) ? l1 : undefined;
-			const b2Obj = object(b2) ? b2 : undefined;
-			const l2Obj = object(l2) ? l2 : undefined;
-			for (const name of new Set([
-				...Object.keys(b1Obj || {}),
-				...Object.keys(l1Obj || {}),
-				...Object.keys(b2Obj || {}),
-				...Object.keys(l2Obj || {})
-			])) {
-				const entry = compose(
-					b1Obj?.[name],
-					l1Obj?.[name],
-					b2Obj?.[name],
-					l2Obj?.[name],
-					`${path}.${name}`,
-					[...segments, { kind: 'prop', key: name }]
-				);
-				if (entry.base !== undefined) nextBase[name] = entry.base;
-				if (entry.local !== undefined) nextLocal[name] = entry.local;
+		if (object(l1) && object(l2)) {
+			if (object(b1) && object(b2)) {
+				const nextBase: Record<string, unknown> = {};
+				const nextLocal: Record<string, unknown> = {};
+				for (const name of new Set([
+					...Object.keys(b1),
+					...Object.keys(l1),
+					...Object.keys(b2),
+					...Object.keys(l2)
+				])) {
+					const entry = compose(b1[name], l1[name], b2[name], l2[name], `${path}.${name}`, [
+						...segments,
+						{ kind: 'prop', key: name }
+					]);
+					if (entry.base !== undefined) nextBase[name] = entry.base;
+					if (entry.local !== undefined) nextLocal[name] = entry.local;
+				}
+				return { base: nextBase, local: nextLocal };
 			}
-			const omitEmptyOptionalLocal =
-				isOptionalPreferenceMap(path) &&
-				Object.keys(nextLocal).length === 0 &&
-				(l1 === undefined || l2 === undefined);
-			return {
-				base: b1 === undefined ? undefined : nextBase,
-				local: omitEmptyOptionalLocal ? undefined : nextLocal
-			};
+			if (b1 === undefined && b2 === undefined) {
+				const nextLocal: Record<string, unknown> = {};
+				for (const name of new Set([...Object.keys(l1), ...Object.keys(l2)])) {
+					const entry = compose(undefined, l1[name], undefined, l2[name], `${path}.${name}`, [
+						...segments,
+						{ kind: 'prop', key: name }
+					]);
+					if (entry.local !== undefined) nextLocal[name] = entry.local;
+				}
+				return { base: undefined, local: nextLocal };
+			}
 		}
 
 		if (Array.isArray(b1) && Array.isArray(l1) && Array.isArray(b2) && Array.isArray(l2)) {
@@ -3880,12 +3259,8 @@ function composeDeltaPair(
 			const l2Map = indexedById(l2);
 			if (b1Map && l1Map && b2Map && l2Map) {
 				const entries = new Map<string, { base: unknown; local: unknown }>();
-				for (const id of new Set([
-					...l1Map.keys(),
-					...l2Map.keys(),
-					...b1Map.keys(),
-					...b2Map.keys()
-				])) {
+				const visitId = (id: string) => {
+					if (entries.has(id)) return;
 					entries.set(
 						id,
 						compose(b1Map.get(id), l1Map.get(id), b2Map.get(id), l2Map.get(id), `${path}[${id}]`, [
@@ -3893,142 +3268,87 @@ function composeDeltaPair(
 							{ kind: 'id', id }
 						])
 					);
-				}
-				const nextBase = [];
-				for (const id of new Set([
-					...b1Map.keys(),
-					...b2Map.keys(),
-					...l1Map.keys(),
-					...l2Map.keys()
-				])) {
+				};
+				for (const id of l1Map.keys()) visitId(id);
+				for (const id of l2Map.keys()) visitId(id);
+				for (const id of b1Map.keys()) visitId(id);
+				for (const id of b2Map.keys()) visitId(id);
+
+				const nextBase: unknown[] = [];
+				const nextBaseMap = new Map<string, Record<string, unknown>>();
+				let nextBaseIndexable = true;
+				const seenBase = new Set<string>();
+				const pushBase = (id: string) => {
+					if (seenBase.has(id)) return;
+					seenBase.add(id);
 					const value = entries.get(id)?.base;
-					if (value !== undefined) nextBase.push(value);
+					if (value === undefined) return;
+					nextBase.push(value);
+					if (nextBaseIndexable && isIdRecord(value) && value.id === id) {
+						nextBaseMap.set(id, value);
+					} else {
+						nextBaseIndexable = false;
+					}
+				};
+				for (const id of b1Map.keys()) pushBase(id);
+				for (const id of b2Map.keys()) pushBase(id);
+				for (const id of l1Map.keys()) pushBase(id);
+				for (const id of l2Map.keys()) pushBase(id);
+				if (nextBaseIndexable && nextBaseMap.size === nextBase.length) {
+					collectionIndexCache.set(nextBase, nextBaseMap);
 				}
-				const nextLocal = [];
-				for (const id of new Set([
-					...l1Map.keys(),
-					...l2Map.keys(),
-					...b1Map.keys(),
-					...b2Map.keys()
-				])) {
-					const value = entries.get(id)?.local;
-					if (value !== undefined) nextLocal.push(value);
+
+				const nextLocal: unknown[] = [];
+				const nextLocalMap = new Map<string, Record<string, unknown>>();
+				let nextLocalIndexable = true;
+				for (const [id, entry] of entries) {
+					const value = entry.local;
+					if (value === undefined) continue;
+					nextLocal.push(value);
+					if (nextLocalIndexable && isIdRecord(value) && value.id === id) {
+						nextLocalMap.set(id, value);
+					} else {
+						nextLocalIndexable = false;
+					}
+				}
+				if (nextLocalIndexable && nextLocalMap.size === nextLocal.length) {
+					collectionIndexCache.set(nextLocal, nextLocalMap);
 				}
 				return { base: nextBase, local: nextLocal };
 			}
 		}
 
 		const concurrentPantryQuantity =
-			path.startsWith('kitchen.pantry[') &&
-			path.endsWith('].quantity') &&
+			segments.length === 3 &&
+			segments[0].kind === 'prop' &&
+			segments[0].key === 'pantry' &&
+			segments[1].kind === 'id' &&
+			segments[2].kind === 'prop' &&
+			segments[2].key === 'quantity' &&
 			typeof b1 === 'number' &&
 			typeof l1 === 'number' &&
 			typeof b2 === 'number' &&
 			typeof l2 === 'number' &&
-			!equal(firstLocal, secondLocal);
+			getLocalsDiffer();
 		if (equal(l1, l2) && !concurrentPantryQuantity) {
 			return { base: b1, local: l1 };
 		}
 		return chooseConflict(path, segments, b1, l1, b2, l2);
 	};
 
-	if (equal(secondLocal, secondBase)) {
-		return {
-			base: cloneResult ? cloneKitchenValue(firstBase) : firstBase,
-			local: cloneResult ? cloneKitchenValue(firstLocal) : firstLocal,
-			conflicts: []
-		};
-	}
-	if (!deletedOfflinePaths?.size && equal(firstLocal, firstBase)) {
-		return {
-			base: cloneResult ? cloneKitchenValue(secondBase) : secondBase,
-			local: cloneResult ? cloneKitchenValue(secondLocal) : secondLocal,
-			conflicts: []
-		};
-	}
-	if (!deletedOfflinePaths && equal(secondBase, firstLocal)) {
-		return {
-			base: cloneResult ? cloneKitchenValue(firstBase) : firstBase,
-			local: cloneResult ? cloneKitchenValue(secondLocal) : secondLocal,
-			conflicts: []
-		};
-	}
-
-	const firstBaseMealsById = new Map(firstBase.meals.map((meal) => [meal.id, meal]));
-	const secondBaseMealsById = new Map(secondBase.meals.map((meal) => [meal.id, meal]));
-	const sharedMealBase: AppState = {
-		...firstBase,
-		meals: [
-			...firstBase.meals,
-			...secondBase.meals.filter((meal) => !firstBaseMealsById.has(meal.id))
-		].map((meal) => {
-			const other = secondBaseMealsById.get(meal.id);
-			return !meal.completedAt && other?.completedAt ? other : meal;
-		})
-	};
-	const canDecomposeConcurrentMealDeductions =
-		equal(firstBase.pantry, secondBase.pantry) &&
-		(newlyCompletedMeals(sharedMealBase, firstLocal).length > 0 ||
-			newlyCompletedMeals(sharedMealBase, secondLocal).length > 0);
-	const firstEffectiveLocal = canDecomposeConcurrentMealDeductions
-		? restoreMealPantryDeductions(sharedMealBase, firstLocal)
-		: firstLocal;
-	const secondEffectiveLocal = canDecomposeConcurrentMealDeductions
-		? restoreMealPantryDeductions(sharedMealBase, secondLocal)
-		: secondLocal;
-
-	const composed = compose(
-		firstBase,
-		firstEffectiveLocal,
-		secondBase,
-		secondEffectiveLocal,
-		'kitchen',
-		[]
-	);
-	const rawComposedBase = composed.base as AppState;
-	const rawComposedLocal = composed.local as AppState;
-	const base = cloneResult ? (cloneKitchenValue(rawComposedBase) as AppState) : rawComposedBase;
-	const local = cloneResult
-		? (cloneKitchenValue(rawComposedLocal) as AppState)
-		: {
-				...rawComposedLocal,
-				pantry: rawComposedLocal.pantry.slice(),
-				recipes: validatedImmutableRecipes.has(rawComposedLocal.recipes)
-					? rawComposedLocal.recipes
-					: rawComposedLocal.recipes.slice(),
-				meals: rawComposedLocal.meals.slice(),
-				shopping: rawComposedLocal.shopping.slice()
-			};
+	const composed = compose(firstBase, firstLocal, secondBase, secondLocal, 'kitchen', []);
+	const base = (cloneOutput ? cloneJsonValue(composed.base) : composed.base) as AppState;
+	const local = (
+		cloneOutput ? cloneJsonValue(composed.local) : { ...(composed.local as AppState) }
+	) as AppState;
 	reconcileOrphanedMeals(local, secondLocal, firstLocal, conflicts, prefer);
-	if (canDecomposeConcurrentMealDeductions) {
-		local.meals = normalizeMergedMeals(local.meals);
-		const sharedBaseMealsById = new Map(sharedMealBase.meals.map((meal) => [meal.id, meal]));
-		const accepted = local.meals.filter(
-			(meal) =>
-				Boolean(meal.completedAt) &&
-				!sharedBaseMealsById.get(meal.id)?.completedAt &&
-				Boolean(meal.pantryDeductions?.length)
-		);
-		const reconciled = reconcileMealPantryDeductions(local.pantry, local.meals, accepted, {
-			base: sharedMealBase,
-			local: secondLocal,
-			remote: firstLocal,
-			localNormalized: secondEffectiveLocal,
-			remoteNormalized: firstEffectiveLocal,
-			recipes: [...local.recipes, ...secondLocal.recipes, ...firstLocal.recipes],
-			prefer,
-			conflicts
-		});
-		local.pantry = reconciled.pantry;
-		local.meals = reconciled.meals;
-	}
 	return { base, local, conflicts };
 }
 
 function composePendingKitchenJournalDetailed(
 	records: PendingJournalRecord[],
 	prefer?: 'local' | 'remote',
-	cloneSingle: boolean | 'sync' = true
+	cloneResult = true
 ): {
 	ordered: PendingJournalRecord[];
 	base: AppState;
@@ -4037,79 +3357,37 @@ function composePendingKitchenJournalDetailed(
 } | null {
 	const unfolded = filterUnfoldedJournalRecords(records);
 	if (!unfolded.length) return null;
-	const ordered = orderPendingJournalRecords(unfolded);
-	if (ordered.length === 1) {
+	if (unfolded.length === 1) {
 		return {
-			ordered,
-			base:
-				cloneSingle === 'sync'
-					? cloneKitchenStateForSync(ordered[0].pending.base)
-					: cloneSingle
-						? cloneKitchenValue(ordered[0].pending.base)
-						: ordered[0].pending.base,
-			local:
-				cloneSingle === 'sync'
-					? cloneKitchenStateForSync(ordered[0].pending.local, ordered[0].pending.base)
-					: cloneSingle
-						? cloneKitchenValue(ordered[0].pending.local)
-						: ordered[0].pending.local,
+			ordered: [...unfolded],
+			base: cloneResult ? cloneJsonValue(unfolded[0].pending.base) : unfolded[0].pending.base,
+			local: cloneResult ? cloneJsonValue(unfolded[0].pending.local) : unfolded[0].pending.local,
 			conflicts: []
 		};
 	}
-	let effectiveBase = ordered[0].pending.base;
-	let effectiveLocal = ordered[0].pending.local;
+	const { ordered, orderedCanonical } = orderPendingJournalRecordsInternal(unfolded);
+	let effectiveBase = orderedCanonical[0].pending.base;
+	let effectiveLocal = orderedCanonical[0].pending.local;
 	const rawConflicts: DetailedConflict[] = [];
-	const deletedOfflinePaths = ordered.length > 2 ? new Set<string>() : undefined;
-	for (let index = 1; index < ordered.length; index += 1) {
-		const record = ordered[index];
-		const isLastStep = index === ordered.length - 1;
+	for (let index = 1; index < orderedCanonical.length; index += 1) {
+		const record = orderedCanonical[index];
 		const step = composeDeltaPair(
 			effectiveBase,
 			effectiveLocal,
 			record.pending.base,
 			record.pending.local,
 			prefer,
-			deletedOfflinePaths,
-			isLastStep && cloneSingle === true
+			false
 		);
-		effectiveBase =
-			isLastStep && cloneSingle === 'sync' ? cloneKitchenStateForSync(step.base) : step.base;
-		effectiveLocal =
-			isLastStep && cloneSingle === 'sync'
-				? cloneKitchenStateForSync(step.local, effectiveBase)
-				: step.local;
+		effectiveBase = step.base;
+		effectiveLocal = step.local;
 		rawConflicts.push(...step.conflicts);
 	}
-	return { ordered, base: effectiveBase, local: effectiveLocal, conflicts: rawConflicts };
-}
-
-export function composePendingKitchenJournalForSync(
-	records: PendingJournalRecord[],
-	prefer?: 'local' | 'remote'
-): {
-	ordered: PendingJournalRecord[];
-	base: AppState;
-	local: AppState;
-	conflicts: SyncConflict[];
-} | null {
-	const composed = composePendingKitchenJournalDetailed(records, prefer, 'sync');
-	if (!composed) return null;
-	const conflicts: SyncConflict[] = [];
-	for (const conflict of composed.conflicts) {
-		const entry: SyncConflict = {
-			path: conflict.path,
-			local: conflict.local,
-			remote: conflict.remote
-		};
-		const existingIndex = conflicts.findIndex((item) => item.path === conflict.path);
-		if (existingIndex >= 0) conflicts[existingIndex] = entry;
-		else conflicts.push(entry);
-	}
 	return {
-		ordered: composed.ordered,
-		base: composed.base,
-		local: composed.local,
-		conflicts
+		ordered,
+		base: cloneResult ? cloneJsonValue(effectiveBase) : effectiveBase,
+		local: cloneResult ? cloneJsonValue(effectiveLocal) : effectiveLocal,
+		conflicts: rawConflicts
 	};
 }
 
@@ -4123,7 +3401,7 @@ export function composePendingKitchenJournal(
 	local: AppState;
 	conflicts: SyncConflict[];
 } | null {
-	const composed = composePendingKitchenJournalDetailed(records, prefer);
+	const composed = composePendingKitchenJournalDetailed(records, prefer, true);
 	if (!composed) return null;
 	const conflicts: SyncConflict[] = [];
 	for (const conflict of composed.conflicts) {
@@ -4136,41 +3414,22 @@ export function composePendingKitchenJournal(
 		if (existingIndex >= 0) conflicts[existingIndex] = entry;
 		else conflicts.push(entry);
 	}
-	return {
-		ordered: composed.ordered,
-		base: composed.base,
-		local: composed.local,
-		conflicts
-	};
-}
 
 /** Compose writer snapshots into a net baseline/local delta and reconcile once against remote. */
-function mergePendingKitchenJournalImpl(
+export function mergePendingKitchenJournal(
 	records: PendingJournalRecord[],
 	remote: AppState,
-	prefer?: 'local' | 'remote',
-	forInternalSync = false
+	prefer?: 'local' | 'remote'
 ): { state: AppState; conflicts: SyncConflict[] } {
 	const composed = composePendingKitchenJournalDetailed(records, 'local', false);
-	if (!composed) {
-		return {
-			state: forInternalSync ? cloneKitchenStateForSync(remote) : cloneKitchenValue(remote),
-			conflicts: []
-		};
-	}
+	if (!composed) return { state: cloneJsonValue(remote), conflicts: [] };
 	const {
 		ordered,
 		base: composedBase,
 		local: composedLocal,
 		conflicts: rawLocalConflicts
 	} = composed;
-	const remoteMerged = mergeKitchenStatesDetailed(
-		composedBase,
-		composedLocal,
-		remote,
-		prefer,
-		forInternalSync
-	);
+	const remoteMerged = mergeKitchenStatesDetailed(composedBase, composedLocal, remote, prefer);
 	if (!rawLocalConflicts.length) {
 		return {
 			state: remoteMerged.state,

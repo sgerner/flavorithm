@@ -1058,121 +1058,111 @@ test('runLocalAuthenticateWorkflow strips sample records on register, leaves liv
 	);
 });
 
-test('bundled hydration, auth, and household transition workflows avoid redundant /api/state and /api/auth round-trips', async () => {
-	// 1. runSignedInHydration uses bundledState when provided and skips fetchState while running fetchConnections concurrently.
-	const bundledKitchen = createNewUserState();
-	bundledKitchen.pantry.push({
-		id: 'bundled-lentils',
-		name: 'red lentils',
-		quantity: 2,
+test('runReconnectWorkflow with hasPending checks pending edits under 1 ms and runs one server merge on reconnect', async () => {
+	const storage = memoryStorage();
+	const user: User = {
+		id: 'reconnect-fast',
+		householdId: 'home-fast',
+		name: 'Fast Cook',
+		email: 'fast@example.test'
+	};
+	const base = createNewUserState();
+	base.pantry = Array.from({ length: 150 }, (_, i) => ({
+		id: `pantry-${i}`,
+		name: `Item ${i}`,
+		quantity: 3,
 		unit: 'cup',
-		category: 'Grains'
-	});
-	let fetchStateCalls = 0;
-	let adoptedFromBundle: AppState | null = null;
-	let connectionsLoaded = false;
+		category: 'Pantry'
+	}));
 
-	await runSignedInHydration<{ state: AppState | null }, { configured: boolean }>({
-		returnFromChatGPT: false,
-		bundledState: { state: bundledKitchen },
-		fetchState: async () => {
-			fetchStateCalls += 1;
-			throw new Error('fetchState should not run when bundledState is present');
-		},
-		fetchConnections: async () => ({ configured: true }),
-		adoptState: ({ state }) => {
-			adoptedFromBundle = state;
-		},
-		openSettings: async () => {},
-		onConnections: (res) => {
-			connectionsLoaded = res.configured;
-		},
-		onConnectionsError: () => {}
+	let serverState = structuredClone(base);
+	serverState.shopping.push({
+		id: 'server-garlic',
+		name: 'garlic',
+		quantity: 2,
+		unit: 'bulb',
+		checked: false
 	});
-	assert.equal(fetchStateCalls, 0);
-	assert.deepEqual(adoptedFromBundle, bundledKitchen);
-	assert.equal(connectionsLoaded, true);
+	let uiState = structuredClone(base);
+	let stateGets = 0;
+	let statePuts = 0;
+	let remotePantryReads = 0;
 
-	// 2. Bundled login adopts { user, state, etag } directly and failed login seeds empty unhydrated state without starter recipes.
-	const loginUser: User = {
-		id: 'bundled-login-user',
-		householdId: 'bundled-login-home',
-		name: 'Ada Lovelace',
-		email: 'ada@example.test'
-	};
-	let loginFetchCalls = 0;
-	let adoptedLoginEtag: string | null | undefined;
-	let seededInitialKitchen = null as AppState | null;
-	const bundledLoginOutcome = await runLocalAuthenticateWorkflow({
-		authMode: 'login',
-		getKitchen: () => createInitialState(),
-		authenticateRequest: async () => ({
-			user: loginUser,
-			state: bundledKitchen,
-			etag: 'etag-bundled-login'
-		}),
-		onAuthenticated: (_u, initialKitchen) => {
-			seededInitialKitchen = initialKitchen;
+	const sync = createKitchenSync({
+		storage,
+		getUser: () => user,
+		getState: () => uiState,
+		setState: (next) => {
+			uiState = structuredClone(next);
 		},
-		stageGuestKitchen: () => {},
-		hasSyncError: () => false,
-		clearGuestStorage: () => {},
-		fetchState: async () => {
-			loginFetchCalls += 1;
-			return { state: null };
-		},
-		createState: async (state) => ({ state }),
-		adoptKitchen: (_state, etag) => {
-			adoptedLoginEtag = etag;
-		},
-		hasPendingSnapshot: () => false,
-		syncKitchen: async () => {},
-		isOnline: () => true,
-		retrySync: async () => {},
-		failStateLoad: () => {}
+		onStatus: () => {},
+		transport: (owner) => ({
+			identity: { userId: owner.id, householdId: owner.householdId },
+			get: async () => {
+				stateGets += 1;
+				const cloned = structuredClone(serverState);
+				const rawPantry = cloned.pantry;
+				Object.defineProperty(cloned, 'pantry', {
+					configurable: true,
+					enumerable: true,
+					get() {
+						remotePantryReads += 1;
+						return rawPantry;
+					}
+				});
+				return {
+					state: cloned,
+					etag: 'etag-2',
+					userId: owner.id,
+					householdId: owner.householdId
+				};
+			},
+			put: async (next) => {
+				statePuts += 1;
+				serverState = structuredClone(next);
+				return { state: structuredClone(serverState), etag: 'etag-3' };
+			}
+		})
 	});
-	assert.equal(bundledLoginOutcome.stateLoaded, true);
-	assert.equal(loginFetchCalls, 0);
-	assert.equal(adoptedLoginEtag, 'etag-bundled-login');
-	assert.equal(seededInitialKitchen?.recipes.length, 0);
 
-	// 3. Bundled household transition runs onMutated purge before adopting bundled { user, state, etag } with zero follow-up requests.
-	const events: string[] = [];
-	const transitionedUser: User = {
-		id: 'member-1',
-		householdId: 'new-shared-home',
-		name: 'Member One',
-		email: 'member@example.test'
-	};
-	await runHouseholdTransition({
-		mutateHousehold: async () => ({
-			user: transitionedUser,
-			state: bundledKitchen,
-			etag: 'etag-household-v1',
-			members: [{ id: 'member-1' }],
-			invites: [],
-			canManage: false
-		}),
-		onMutated: () => {
-			events.push('purged');
-		},
-		adoptBundledTransition: ({ user, etag }) => {
-			events.push(`adopted:${user.householdId}:${etag}`);
-		},
-		refreshAuth: async () => {
-			events.push('refreshAuth');
-			return { stateLoaded: false };
+	sync.initialize(user, base, 'etag-1');
+	const offlineEdit = structuredClone(base);
+	offlineEdit.pantry[0].quantity = 10;
+	sync.stage(offlineEdit);
+
+	let pendingCheckElapsedMs = 0;
+	await runReconnectWorkflow({
+		hadPreviousUser: true,
+		refreshAuth: async () => ({ stateLoaded: false }),
+		getCurrentUser: () => user,
+		onSignedOut: () => sync.clearContext(),
+		restoreContext: (u) => sync.restore(u),
+		hasPendingEdits: () => {
+			const t0 = performance.now();
+			const has = Boolean(sync.hasPending());
+			pendingCheckElapsedMs = performance.now() - t0;
+			return has;
 		},
 		fetchState: async () => {
-			events.push('fetchState');
-			return { state: bundledKitchen };
+			stateGets += 1;
+			return { state: serverState };
 		},
-		adoptState: () => {
-			events.push('adoptFallback');
-		},
-		applyRoster: () => {
-			events.push('roster');
-		}
+		adoptState: (latest) => sync.initialize(user, latest.state!, 'etag-2'),
+		retrySync: () => sync.sync()
 	});
-	assert.deepEqual(events, ['purged', 'roster', 'adopted:new-shared-home:etag-household-v1']);
+
+	assert.ok(
+		pendingCheckElapsedMs < 1,
+		`Expected hasPending() under 1 ms, got ${pendingCheckElapsedMs.toFixed(3)} ms`
+	);
+	assert.equal(stateGets, 1);
+	assert.equal(statePuts, 1);
+	// Verify remote.state was reconciled in a single server merge (1 equal check + 1 pantry merge read = 2 property reads, plus prepareMergedStateForPut schema check = 3; never re-merged).
+	assert.ok(remotePantryReads >= 1 && remotePantryReads <= 4);
+	assert.equal(sync.hasPending(), false);
+	assert.equal(serverState.pantry[0].quantity, 10);
+	assert.deepEqual(
+		serverState.shopping.map((item) => item.id),
+		['server-garlic']
+	);
 });

@@ -1714,7 +1714,7 @@
 					adoptKitchen(latest.state || createNewUserState(), latest.etag);
 					kitchenLoaded = true;
 					stateLoaded = true;
-					if (online && !sessionExpired && kitchenSync?.snapshot()) await retrySync();
+					if (online && kitchenSync?.hasPending()) await retrySync();
 				} catch (e) {
 					if (!sessionExpired) kitchenSync?.failLoad((e as Error).message);
 					throw e;
@@ -1738,7 +1738,7 @@
 				adoptKitchen(latest.state || createNewUserState(), latest.etag);
 				kitchenLoaded = true;
 				stateLoaded = true;
-				if (online && !sessionExpired && kitchenSync?.snapshot()) await retrySync();
+				if (online && kitchenSync?.hasPending()) await retrySync();
 			} catch (e) {
 				if (!sessionExpired) kitchenSync?.failLoad((e as Error).message);
 				throw e;
@@ -3050,7 +3050,7 @@
 								syncing = false;
 							},
 							openSettings: async () => {
-								if (online && !sessionExpired && kitchenSync?.snapshot()) await retrySync();
+								if (online && kitchenSync?.hasPending()) await retrySync();
 								await openSettings();
 							},
 							onConnections: (result) => {
@@ -3064,7 +3064,7 @@
 								notify('Your ChatGPT connection could not be checked. Open Settings to reconnect.');
 							}
 						});
-						if (!returnFromChatGPT && online && !sessionExpired && kitchenSync?.snapshot()) {
+						if (!returnFromChatGPT && online && kitchenSync?.hasPending()) {
 							await retrySync();
 						}
 						if (
@@ -3269,7 +3269,7 @@
 				restoreContext: (currentUser) => {
 					kitchenSync?.restore(currentUser);
 				},
-				hasPendingEdits: () => Boolean(kitchenSync?.snapshot()),
+				hasPendingEdits: () => Boolean(kitchenSync?.hasPending()),
 				fetchState: () => request('/api/state'),
 				adoptState: (latest) => {
 					adoptKitchen(latest.state || createNewUserState());
@@ -3312,21 +3312,11 @@
 		kitchenPersistence?.flush();
 		await writeChain;
 		if (user && kitchenSync) {
-			const sanitized = sanitizeKitchenState(kitchen);
-			const sanitizedJson = JSON.stringify(sanitized);
-			const isSyncEcho =
-				(pendingSyncEchoJson !== null && sanitizedJson === pendingSyncEchoJson) ||
-				(unmodifiedSyncEchoJson !== null && sanitizedJson === unmodifiedSyncEchoJson);
-			pendingSyncEchoJson = null;
-			if (!isSyncEcho) unmodifiedSyncEchoJson = null;
-			kitchenSync.stage(sanitized, isSyncEcho ? { echo: true } : undefined);
-			if (online) await kitchenSync.sync();
-			if (kitchenSync.snapshot() && !options?.allowUnsynced && !kitchenSync.hasMatchingBackup?.()) {
-				throw Object.assign(
-					new Error(
-						'Sync or back up your pending kitchen changes before switching accounts or households.'
-					),
-					{ code: 'unsynced_changes' }
+			kitchenSync.stage(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))));
+			await kitchenSync.sync();
+			if (kitchenSync.hasPending())
+				throw new Error(
+					'Sync or back up your pending kitchen changes before switching accounts or households.'
 				);
 			}
 		}
@@ -3531,8 +3521,8 @@
 				},
 				fetchState: () => request('/api/state'),
 				createState: (state) => request('/api/state', { state }, 'PUT'),
-				adoptKitchen: (state, etag) => adoptKitchen(state, etag),
-				hasPendingSnapshot: () => Boolean(kitchenSync?.snapshot()),
+				adoptKitchen,
+				hasPendingSnapshot: () => Boolean(kitchenSync?.hasPending()),
 				syncKitchen: async () => {
 					await kitchenSync?.sync();
 				},
@@ -3565,7 +3555,7 @@
 				openModal('');
 			}
 			const syncedCleanly =
-				stateLoaded && !(guestKitchen && (syncErrors || kitchenSync?.snapshot()));
+				stateLoaded && !(guestKitchen && (syncErrors || kitchenSync?.hasPending()));
 			const firstName = authenticatedUser.name.split(' ')[0] || 'chef';
 			notify(
 				syncedCleanly
