@@ -3122,3 +3122,44 @@ test('meal.reopen formats action cards and previews, groups with recipe updates,
 	);
 	assert.equal(reopenThenComplete.length, 1);
 });
+
+test('share-plan and export-calendar ui actions build non-destructive cards with explicit verbs and open control routing', () => {
+	const kitchen = createInitialState();
+	const cards = buildButlerActions(
+		[
+			{ type: 'ui', action: 'share-plan' },
+			{ type: 'ui', action: 'export-calendar' }
+		],
+		kitchen
+	);
+	assert.equal(cards.length, 2);
+
+	assert.equal(cards[0]!.label, 'Share meal plan');
+	assert.equal(cards[0]!.title, 'Share meal plan');
+	assert.equal(cards[0]!.summary, 'Share, copy, or download your weekly meal plan.');
+	assert.equal(cards[0]!.destructive, false);
+	assert.doesNotMatch(cards[0]!.label, /^Open /);
+	assert.equal(
+		cards[0]!.details[0],
+		'Share meal plan: Share, copy, or download your weekly meal plan.'
+	);
+
+	assert.equal(cards[1]!.label, 'Export calendar');
+	assert.equal(cards[1]!.title, 'Export calendar');
+	assert.equal(cards[1]!.summary, 'Download your weekly meal plan as an iCalendar (.ics) file.');
+	assert.equal(cards[1]!.destructive, false);
+	assert.doesNotMatch(cards[1]!.label, /^Open /);
+	assert.equal(
+		cards[1]!.details[0],
+		'Export calendar: Download your weekly meal plan as an iCalendar (.ics) file.'
+	);
+
+	assert.deepEqual(resolveButlerControlTarget('share-plan'), {
+		kind: 'open',
+		target: 'share-plan'
+	});
+	assert.deepEqual(resolveButlerControlTarget('export-calendar'), {
+		kind: 'open',
+		target: 'export-calendar'
+	});
+});
