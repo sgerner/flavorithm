@@ -622,7 +622,7 @@
 			tags: selectedTags,
 			cuisine: selectedCuisine,
 			hideConflictingRecipes:
-				page === 'discover' && hideConflictingRecipes && hasDietaryRestrictions
+				(page === 'discover' || page === 'saved') && hideConflictingRecipes && hasDietaryRestrictions
 		})
 	);
 	function syncFilterOverflow() {
@@ -718,6 +718,9 @@
 			recipeHidden: wasHidden,
 			fallbackView: 'discover'
 		});
+		if (page === 'planner') {
+			recordCalendarScroll();
+		}
 		page = next.view;
 		if (next.crossedViews) {
 			lastActivePill = 'filter';
@@ -767,7 +770,9 @@
 			const currentFilter = filter;
 			const currentHidden = showHiddenRecipes;
 			const currentHideConflicts =
-				currentPage === 'discover' && hideConflictingRecipes && hasDietaryRestrictions;
+				(currentPage === 'discover' || currentPage === 'saved') &&
+				hideConflictingRecipes &&
+				hasDietaryRestrictions;
 			const preferred = lastActivePill;
 			if (currentPage !== 'discover' && currentPage !== 'saved') return null;
 			return preferred === 'hide-conflicts' && currentHideConflicts
@@ -2280,7 +2285,7 @@
 	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
 	let baseFilteredRecipes = $derived.by(() => {
 		const shouldHideConflicts =
-			page === 'discover' && hideConflictingRecipes && hasDietaryRestrictions;
+			(page === 'discover' || page === 'saved') && hideConflictingRecipes && hasDietaryRestrictions;
 		return filterRecipes(
 			kitchen.recipes,
 			activeView,
@@ -9641,7 +9646,7 @@
 													aria-hidden="true"
 												/>{/if}{item}</ToggleButton
 										>{/each}
-									{#if page === 'discover' && hasDietaryRestrictions}<ToggleButton
+									{#if (page === 'discover' || page === 'saved') && hasDietaryRestrictions}<ToggleButton
 											data-filter="hide-conflicts"
 											class={{ active: hideConflictingRecipes }}
 											pressed={hideConflictingRecipes}
@@ -9711,10 +9716,10 @@
 								</div>
 							</div>
 						</div>
-						{#if selectedCuisine.trim() || selectedTags.length}<div
+						{#if activeRecipeFilters}<div
 								class="active-recipe-filters"
 								role="group"
-								aria-label="Active tag and cuisine filters"
+								aria-label="Active recipe filters"
 							>
 								{#if selectedCuisine.trim()}<button
 										type="button"

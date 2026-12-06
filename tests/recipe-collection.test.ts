@@ -1620,3 +1620,98 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 	assert.equal('sampleSaved' in sampleUnbookmarked.recipes[1]!, false);
 	assert.ok(validateAppState({ ...createNewUserState(), recipes: sampleUnbookmarked.recipes }));
 });
+
+test('sortRecipes demotes dietary conflicts across title, recent, time, and rating sorts and keeps recency within each conflict tier', () => {
+	const chicken = seedRecipes.find((r) => r.id === 'lemon-herb-chicken')!;
+	const tofu = seedRecipes.find((r) => r.id === 'maple-chili-tofu')!;
+	const dal = seedRecipes.find((r) => r.id === 'coconut-red-lentil-dal')!;
+	const salmon = seedRecipes.find((r) => r.id === 'sesame-salmon-bowls')!;
+	assert.ok(chicken && tofu && dal && salmon);
+
+	const veganPrefs = {
+		...createNewUserState().preferences,
+		diet: 'vegan' as const,
+		ratings: {
+			[chicken.id]: 5,
+			[salmon.id]: 5,
+			[tofu.id]: 4,
+			[dal.id]: 3
+		}
+	};
+
+	const savedList: Recipe[] = [
+		{ ...structuredClone(chicken), time: 15, saved: true },
+		{ ...structuredClone(tofu), time: 25, saved: true },
+		{ ...structuredClone(salmon), time: 18, saved: true },
+		{ ...structuredClone(dal), time: 35, saved: true }
+	];
+
+	// Title (A-Z): safe vegan dishes precede conflicting dishes even when conflicts sort earlier alphabetically
+	assert.deepEqual(
+		sortRecipes(savedList, 'title', { preferences: veganPrefs }).map((r) => r.title),
+		[dal.title, tofu.title, chicken.title, salmon.title]
+	);
+
+	// Cooking time: fastest safe dishes precede faster conflicting dishes
+	assert.deepEqual(
+		sortRecipes(savedList, 'time', { preferences: veganPrefs }).map((r) => r.id),
+		[tofu.id, dal.id, chicken.id, salmon.id]
+	);
+
+	// Highest rated: top-rated safe dishes precede 5-star conflicting dishes
+	assert.deepEqual(
+		sortRecipes(savedList, 'rating', { preferences: veganPrefs }).map((r) => r.id),
+		[tofu.id, dal.id, chicken.id, salmon.id]
+	);
+
+	// Recently added: preserves newest-first order within safe tier then within conflict tier
+	assert.deepEqual(
+		sortRecipes(savedList, 'recent', { preferences: veganPrefs }).map((r) => r.id),
+		[tofu.id, dal.id, chicken.id, salmon.id]
+	);
+
+	// Bookmarking an older conflicting or safe recipe places it at the front of its conflict tier
+	const withUnsavedSalmon: Recipe[] = [
+		{ ...structuredClone(dal), saved: true },
+		{ ...structuredClone(chicken), saved: true },
+		{ ...structuredClone(salmon), saved: false },
+		{ ...structuredClone(tofu), saved: false }
+	];
+	const salmonSaved = toggleSavedRecipe(withUnsavedSalmon, salmon.id);
+	assert.ok(salmonSaved);
+	assert.deepEqual(
+		sortRecipes(salmonSaved.recipes, 'recent', { preferences: veganPrefs }).map((r) => r.id),
+		[dal.id, tofu.id, salmon.id, chicken.id]
+	);
+	const tofuSaved = toggleSavedRecipe(salmonSaved.recipes, tofu.id);
+	assert.ok(tofuSaved);
+	assert.deepEqual(
+		sortRecipes(tofuSaved.recipes, 'recent', { preferences: veganPrefs }).map((r) => r.id),
+		[tofu.id, dal.id, salmon.id, chicken.id]
+	);
+
+	// Without active restrictions, Title (A-Z) and Recently added keep pure alphabetical / array order
+	const unrestrictedPrefs = createNewUserState().preferences;
+	assert.deepEqual(
+		sortRecipes(savedList, 'title', { preferences: unrestrictedPrefs }).map((r) => r.title),
+		[dal.title, chicken.title, tofu.title, salmon.title]
+	);
+	assert.deepEqual(
+		sortRecipes(savedList, 'recent', { preferences: unrestrictedPrefs }).map((r) => r.id),
+		[chicken.id, tofu.id, salmon.id, dal.id]
+	);
+
+	// Saving an unsaved recipe via applyEditedRecipe also promotes it to index 0
+	const editTarget = cloneRecipe(tofuSaved.recipes.find((r) => r.id === chicken.id)!);
+	editTarget.saved = false;
+	const listWithUnsavedTail = [cloneRecipe(dal), cloneRecipe(tofu), cloneRecipe(editTarget)];
+	const editedSaved = applyEditedRecipe(listWithUnsavedTail, cloneRecipe(editTarget), {
+		...cloneRecipe(editTarget),
+		description: 'Saved via editor'
+	});
+	assert.equal(editedSaved.status, 'merged');
+	assert.deepEqual(
+		editedSaved.recipes.map((r) => r.id),
+		[chicken.id, dal.id, tofu.id]
+	);
+});

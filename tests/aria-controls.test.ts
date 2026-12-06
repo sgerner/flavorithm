@@ -1027,6 +1027,77 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			{ name: 'quick', pressed: 'false' }
 		]
 	);
+
+	// 5. Recipe collection renders Hide conflicts when dietary restrictions are active, and inline Reset filters renders for search, category pill, Hidden recipes, and Hide conflicts even without tag/cuisine chips
+	for (const scenario of [
+		{
+			name: 'Saved Hide conflicts active',
+			configure: (api: PageHarness) => {
+				api.page = 'saved';
+				api.kitchen.preferences.diet = 'vegan';
+				api.hideConflictingRecipes = true;
+			},
+			expectHideConflictsPressed: 'true'
+		},
+		{
+			name: 'Saved search query only',
+			configure: (api: PageHarness) => {
+				api.page = 'saved';
+				api.kitchen.preferences.diet = 'vegan';
+				api.query = 'tofu';
+			},
+			expectHideConflictsPressed: 'false'
+		},
+		{
+			name: 'Discover category pill only',
+			configure: (api: PageHarness) => {
+				api.page = 'discover';
+				api.filter = 'Quick & easy';
+			},
+			expectHideConflictsPressed: null
+		},
+		{
+			name: 'Saved Hidden recipes only',
+			configure: (api: PageHarness) => {
+				api.page = 'saved';
+				api.showHiddenRecipes = true;
+			},
+			expectHideConflictsPressed: null
+		}
+	]) {
+		const doc = renderPage(scenario.configure);
+		const ids = assertUniqueIds(doc);
+		const hideBtn = queryAll(
+			doc,
+			(el) => el.tag === 'button' && el.attrs.get('data-filter') === 'hide-conflicts'
+		)[0];
+		if (scenario.expectHideConflictsPressed === null) {
+			assert.equal(hideBtn, undefined, `${scenario.name}: unexpected Hide conflicts button`);
+		} else {
+			assert.ok(hideBtn, `${scenario.name}: expected Hide conflicts button`);
+			assert.equal(
+				hideBtn.attrs.get('aria-pressed'),
+				scenario.expectHideConflictsPressed,
+				`${scenario.name}: unexpected aria-pressed on Hide conflicts`
+			);
+		}
+		const activeFilterBar = queryAll(
+			doc,
+			(el) => el.attrs.get('role') === 'group' && hasClass(el, 'active-recipe-filters')
+		)[0];
+		assert.ok(activeFilterBar, `${scenario.name}: expected .active-recipe-filters bar`);
+		assert.equal(
+			queryAll(activeFilterBar, (el) => hasClass(el, 'active-filter-chip')).length,
+			0,
+			`${scenario.name}: expected no tag/cuisine chips`
+		);
+		const resetBtn = queryAll(
+			activeFilterBar,
+			(el) => el.tag === 'button' && hasClass(el, 'clear-facet-filters')
+		)[0];
+		assert.ok(resetBtn, `${scenario.name}: expected inline Reset filters button`);
+		assert.equal(accessibleName(resetBtn, ids), 'Reset filters in filter bar');
+	}
 });
 
 test('RecipeDetail renders ingredient and HowToSection headings, secondary notes alongside scaled quantities, and continuous step toggles', () => {

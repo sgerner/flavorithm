@@ -8766,6 +8766,35 @@ test('upsertRecipe and Basil recipe.upsert prepend brand-new recipes for Recentl
 		basilApplied.state.recipes.map((item) => item.id),
 		['basil-second', 'basil-creation', 'older-recipe', 'middle-recipe']
 	);
+
+	// Promoting an existing unsaved recipe to saved: true moves it to index 0, while unsaving stays in place
+	const withUnsavedStarter = state({
+		recipes: [
+			...basilApplied.state.recipes,
+			recipe({ id: 'unsaved-starter', title: 'Starter Tofu Stir-Fry', saved: false })
+		]
+	});
+	const stillUnsavedEdit = upsertRecipe(withUnsavedStarter, {
+		...recipe({ id: 'unsaved-starter', title: 'Starter Tofu Stir-Fry (tweaked)', saved: false })
+	});
+	assert.equal(stillUnsavedEdit.recipes.at(-1)?.id, 'unsaved-starter');
+
+	const promotedStarter = upsertRecipe(stillUnsavedEdit, {
+		...recipe({ id: 'unsaved-starter', title: 'Starter Tofu Stir-Fry (tweaked)', saved: true })
+	});
+	assert.deepEqual(
+		promotedStarter.recipes.map((item) => item.id),
+		['unsaved-starter', 'basil-second', 'basil-creation', 'older-recipe', 'middle-recipe']
+	);
+
+	const unsavedAgain = upsertRecipe(promotedStarter, {
+		...recipe({ id: 'older-recipe', title: 'Older Soup', saved: false })
+	});
+	assert.deepEqual(
+		unsavedAgain.recipes.map((item) => item.id),
+		['unsaved-starter', 'basil-second', 'basil-creation', 'older-recipe', 'middle-recipe']
+	);
+	assert.equal(unsavedAgain.recipes[3]?.saved, false);
 });
 
 test('upsertMeal and applyButlerCommands enforce MAX_MEALS when inserting a 1,001st meal while allowing updates to existing meals', () => {
