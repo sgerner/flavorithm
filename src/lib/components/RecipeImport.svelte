@@ -76,9 +76,14 @@
 		capture,
 		save,
 		dictate,
+		clearVoice,
 		openSettings,
 		notify,
 		voiceBusy = false,
+		voiceBlocking = voiceBusy,
+		voiceRetained = false,
+		stopVoice,
+		onedit,
 		scanBusy = false,
 		canUploadCover = false,
 		autoCapture = false,
@@ -94,9 +99,14 @@
 		) => Promise<{ recipe: Recipe; assumptions: string[] } | null>;
 		save: (recipe: Recipe) => void;
 		dictate: () => void;
+		clearVoice?: () => void;
 		openSettings?: () => void;
 		notify?: (message: string, undo?: () => boolean | void) => void;
 		voiceBusy?: boolean;
+		voiceBlocking?: boolean;
+		voiceRetained?: boolean;
+		stopVoice?: () => void;
+		onedit?: () => void;
 		scanBusy?: boolean;
 		canUploadCover?: boolean;
 		autoCapture?: boolean;
@@ -362,7 +372,7 @@
 		const targetSession = session;
 		const targetDraft = session.draft;
 		const startedOwner = owner;
-		if (!canUploadCover || !file || !targetDraft || uploadingCover || voiceBusy) {
+		if (!canUploadCover || !file || !targetDraft || uploadingCover || voiceBlocking) {
 			input.value = '';
 			return;
 		}
@@ -396,7 +406,7 @@
 		}
 	}
 	function removeCover() {
-		if (uploadingCover || voiceBusy) return;
+		if (uploadingCover || voiceBlocking) return;
 		if (session.photo) session.skipPhotoCover = true;
 		if (session.draft) session.draft.image = '';
 	}
@@ -613,18 +623,54 @@
 	});
 
 	function openPhotoPicker() {
-		if (busy || reading || voiceBusy) return;
+		if (busy || reading || voiceBlocking) return;
 		if (!visionSupported) {
 			visionBlocked = true;
 			needsAISettings = false;
 			error = visionBlockedMessage;
 			return;
 		}
+		stopVoice?.();
 		photoInput?.click();
+	}
+	function clearSource() {
+		if (busy || reading || voiceBlocking) return;
+		stopVoice?.();
+		clearVoice?.();
+		activeDraftUndo?.invalidate();
+		activeDraftUndo = null;
+		clearImportSourceInPlace(session);
+		visionBlocked = false;
+		error = '';
+		needsAISettings = false;
+		captureSubmitted = false;
+		draftSubmitted = false;
+		moreDetailsOpen = false;
+		nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
+		retryAvailable = false;
+		if (photoInput) photoInput.value = '';
+	}
+	function discardDraft() {
+		if (voiceBlocking) return;
+		stopVoice?.();
+		clearVoice?.();
+		activeDraftUndo?.invalidate();
+		activeDraftUndo = null;
+		session = emptyImportSession();
+		visionBlocked = false;
+		error = '';
+		needsAISettings = false;
+		uploadingCover = false;
+		captureSubmitted = false;
+		draftSubmitted = false;
+		moreDetailsOpen = false;
+		syncDraftInputs(null);
+		nutritionOpen = false;
+		retryAvailable = false;
 	}
 
 	async function attachPhoto(file?: File) {
-		if (!file || busy || reading || voiceBusy || !alive) {
+		if (!file || busy || reading || voiceBlocking || !alive) {
 			if (photoInput) photoInput.value = '';
 			return;
 		}
@@ -635,6 +681,7 @@
 			if (photoInput) photoInput.value = '';
 			return;
 		}
+		stopVoice?.();
 		const generation = ++photoGeneration;
 		const currentController = new AbortController();
 		photoController = currentController;
@@ -679,7 +726,7 @@
 		}
 	}
 	function paste(event: ClipboardEvent) {
-		if (busy || reading || voiceBusy) return;
+		if (busy || reading || voiceBlocking) return;
 		const photo = [...(event.clipboardData?.files ?? [])].find((file) =>
 			file.type.startsWith('image/')
 		);
@@ -701,13 +748,10 @@
 		}
 		return { url: '', error: firstError };
 	}
-	function firstDroppedUrl(uriList: string): string {
-		return parseDroppedUriList(uriList).url;
-	}
 	function drop(event: DragEvent) {
 		event.preventDefault();
 		dragging = false;
-		if (busy || reading || voiceBusy) return;
+		if (busy || reading || voiceBlocking) return;
 		const file = event.dataTransfer?.files[0];
 		if (file) {
 			void attachPhoto(file);
@@ -715,6 +759,7 @@
 		}
 		const dropped = parseDroppedUriList(event.dataTransfer?.getData('text/uri-list') ?? '');
 		if (dropped.url) {
+			stopVoice?.();
 			session.url = dropped.url;
 			dropUrlError = '';
 			error = '';
@@ -734,6 +779,7 @@
 		if (trimmedText && STANDALONE_LINK_PATTERN.test(trimmedText)) {
 			const linkError = validateRecipeLink(trimmedText);
 			if (!linkError) {
+				stopVoice?.();
 				session.url = trimmedText;
 				dropUrlError = '';
 				error = '';
@@ -748,6 +794,7 @@
 			return;
 		}
 		if (text) {
+			stopVoice?.();
 			error = '';
 			session.text = [session.text, text].filter(Boolean).join('\n').slice(0, 20_000);
 		}
@@ -758,7 +805,14 @@
 	}
 	async function runCapture() {
 		const url = session.url.trim();
-		if (busy || reading || voiceBusy || !alive || (!url && !session.text.trim() && !session.photo))
+		if (
+			busy ||
+			reading ||
+			voiceBlocking ||
+			voiceRetained ||
+			!alive ||
+			(!url && !session.text.trim() && !session.photo)
+		)
 			return;
 		dropUrlError = '';
 		if (session.photo && !visionSupported) {
@@ -779,6 +833,7 @@
 			focusFirstInvalid(captureFormEl);
 			return;
 		}
+		stopVoice?.();
 		captureSubmitted = false;
 		retryAvailable = false;
 		busy = true;
@@ -913,7 +968,8 @@
 	}
 	async function saveDraft(event: SubmitEvent) {
 		event.preventDefault();
-		if (voiceBusy || uploadingCover) return;
+		if (voiceBlocking || uploadingCover) return;
+		stopVoice?.();
 		const targetSession = session;
 		const draft = targetSession.draft;
 		if (!draft) return;
@@ -1104,6 +1160,7 @@
 						spellcheck="false"
 						bind:value={session.url}
 						oninput={() => {
+							onedit?.();
 							dropUrlError = '';
 							if (error) error = '';
 						}}
@@ -1127,6 +1184,7 @@
 					<textarea
 						bind:value={session.text}
 						oninput={() => {
+							onedit?.();
 							if (error) error = '';
 						}}
 						onpaste={paste}
@@ -1146,13 +1204,13 @@
 					onchange={(e) => attachPhoto(e.currentTarget.files?.[0])}
 					tabindex="-1"
 					aria-label="Recipe photo"
-					disabled={busy || reading || voiceBusy}
+					disabled={busy || reading || voiceBlocking}
 				/>
 				<button
 					class="secondary"
 					type="button"
 					onclick={openPhotoPicker}
-					use:busyAction={busy || reading || voiceBusy}
+					use:busyAction={busy || reading || voiceBlocking}
 					><Camera size={18} />{reading ? 'Reading photo…' : 'Add photo'}</button
 				>
 				<button
@@ -1167,24 +1225,9 @@
 				{#if session.url || session.text || session.photo}<button
 						type="button"
 						class="text-button"
-						use:busyAction={busy || reading || voiceBusy}
+						use:busyAction={busy || reading || voiceBlocking}
 						use:focusHandoff={{ within: '.recipe-dropzone', target: 'textarea' }}
-						onclick={() => {
-							if (busy || reading || voiceBusy) return;
-							activeDraftUndo?.invalidate();
-							activeDraftUndo = null;
-							clearImportSourceInPlace(session);
-							visionBlocked = false;
-							error = '';
-							dropUrlError = '';
-							needsAISettings = false;
-							captureSubmitted = false;
-							draftSubmitted = false;
-							moreDetailsOpen = false;
-							nutritionOpen = shouldOpenDraftNutrition(session.draft, session.baseline);
-							retryAvailable = false;
-							if (photoInput) photoInput.value = '';
-						}}>Clear</button
+						onclick={clearSource}>Clear</button
 					>{/if}
 			</div>
 			{#if session.photo}<div class="capture-photo" in:revealMotion>
@@ -1192,10 +1235,11 @@
 						type="button"
 						class="icon-button"
 						aria-label="Remove recipe photo"
-						use:busyAction={busy || reading || voiceBusy}
+						use:busyAction={busy || reading || voiceBlocking}
 						use:focusHandoff={{ within: '.recipe-dropzone', target: '.capture-tools button' }}
 						onclick={() => {
-							if (busy || reading || voiceBusy) return;
+							if (busy || reading || voiceBlocking) return;
+							stopVoice?.();
 							session.photo = '';
 							session.photoName = '';
 							delete session.skipPhotoCover;
@@ -1240,8 +1284,8 @@
 			<button
 				class="primary full"
 				type="submit"
-				disabled={!session.url.trim() && !session.text.trim() && !session.photo}
-				use:busyAction={busy || reading || voiceBusy}
+				disabled={voiceRetained || (!session.url.trim() && !session.text.trim() && !session.photo)}
+				use:busyAction={busy || reading || voiceBlocking}
 				aria-busy={busy}
 				>{busy ? 'Making your draft…' : retryAvailable ? 'Try again' : 'Create recipe draft'}<Check
 					size={18}
@@ -1251,10 +1295,12 @@
 		{#if session.draft}<button
 				class="text-button"
 				type="button"
-				use:busyAction={busy || reading || voiceBusy}
+				disabled={voiceRetained}
+				use:busyAction={busy || reading || voiceBlocking}
 				use:focusHandoff={{ target: '#recipe-import-title' }}
 				onclick={() => {
-					if (busy || reading || voiceBusy) return;
+					if (busy || reading || voiceBlocking || voiceRetained) return;
+					stopVoice?.();
 					error = '';
 					needsAISettings = false;
 					captureSubmitted = false;
@@ -1777,23 +1823,9 @@
 		<button
 			class="text-button"
 			type="button"
+			use:busyAction={voiceBlocking}
 			use:focusHandoff={{ target: '.recipe-dropzone textarea' }}
-			onclick={() => {
-				activeDraftUndo?.invalidate();
-				activeDraftUndo = null;
-				session = emptyImportSession();
-				visionBlocked = false;
-				error = '';
-				dropUrlError = '';
-				needsAISettings = false;
-				uploadingCover = false;
-				captureSubmitted = false;
-				draftSubmitted = false;
-				moreDetailsOpen = false;
-				syncDraftInputs(null);
-				nutritionOpen = false;
-				retryAvailable = false;
-			}}>Discard draft</button
+			onclick={discardDraft}>Discard draft</button
 		>
 		{#if draftSourceUrl || draftSourceName}<p class="field-help">
 				{#if draftSourceName}Source: {draftSourceName}{#if draftSourceUrl}
@@ -1826,7 +1858,7 @@
 					error = '';
 					needsAISettings = false;
 				}}><ChevronLeft size={18} />Back</button
-			><button class="primary" type="submit" use:busyAction={voiceBusy || uploadingCover}
+			><button class="primary" type="submit" use:busyAction={voiceBlocking || uploadingCover}
 				><Check size={18} />Save recipe</button
 			>
 		</div>

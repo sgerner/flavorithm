@@ -90,8 +90,10 @@ export type PostSetupResolution = 'settings' | 'resume' | 'none';
 
 export function resolvePostSetupAction(
 	continuation: PendingAIContinuation | null,
-	aiReady: boolean
+	aiReady: boolean,
+	returnToSettings = false
 ): PostSetupResolution {
+	if (returnToSettings) return 'settings';
 	if (!continuation) return 'none';
 	if (continuation.kind === 'search') return 'resume';
 	return aiReady ? 'resume' : 'settings';

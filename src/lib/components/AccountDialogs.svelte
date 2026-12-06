@@ -37,8 +37,8 @@
 		onCliEmailInput = () => {},
 		onCopyCliRecoverCommand = () => {},
 		onBackToLogin = () => {},
-		onClearError = () => {},
-		onToggleAuthMode
+		onToggleAuthMode,
+		onClearError = () => {}
 	}: {
 		modal: string;
 		managedAuth: boolean;
@@ -73,8 +73,8 @@
 		onCliEmailInput?: () => void;
 		onCopyCliRecoverCommand?: () => void;
 		onBackToLogin?: () => void;
-		onClearError?: () => void;
 		onToggleAuthMode: () => void;
+		onClearError?: () => void;
 	} = $props();
 
 	let resolvedAuthServerTargets = $derived(
