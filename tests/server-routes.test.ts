@@ -16,6 +16,8 @@ const { handle } = await import('../src/hooks.server.ts');
 const modelsRoute = await import('../src/routes/api/models/+server.ts');
 const aiRoute = await import('../src/routes/api/ai/+server.ts');
 const authApiRoute = await import('../src/routes/api/auth/+server.ts');
+const householdApiRoute = await import('../src/routes/api/household/+server.ts');
+const stateApiRoute = await import('../src/routes/api/state/+server.ts');
 const chatgptRoute = await import('../src/routes/api/connections/chatgpt/+server.ts');
 const chatgptCallbackRoute =
 	await import('../src/routes/api/connections/chatgpt/callback/+server.ts');
@@ -1046,4 +1048,216 @@ test('/api/ai maps ChatGPT 504 timeouts, 499 cancellations, and error codes with
 		error: 'ChatGPT account was not found.',
 		code: 'chatgpt_account_not_found'
 	});
+});
+
+test('bundled state hydration on GET /api/auth?hydrate=1, POST /api/auth, and POST /api/household returns identity, kitchen state, and ETag in one response', async () => {
+	configureMode('local');
+
+	// Signed-out GET /api/auth omits state/etag unless ?hydrate=1 is passed.
+	const anonPlain = await invokeHookedRoute({
+		path: '/api/auth',
+		handler: authApiRoute.GET
+	});
+	assert.equal(anonPlain.response.status, 200);
+	assert.equal(anonPlain.response.headers.get('etag'), null);
+	const anonPlainBody = (await anonPlain.response.json()) as Record<string, unknown>;
+	assert.equal(anonPlainBody.user, null);
+	assert.equal('state' in anonPlainBody, false);
+	assert.equal('etag' in anonPlainBody, false);
+
+	const anonHydrated = await invokeHookedRoute({
+		path: '/api/auth?hydrate=1',
+		handler: authApiRoute.GET
+	});
+	assert.equal(anonHydrated.response.status, 200);
+	assert.equal(anonHydrated.response.headers.get('etag'), null);
+	const anonHydratedBody = (await anonHydrated.response.json()) as Record<string, unknown>;
+	assert.equal(anonHydratedBody.user, null);
+	assert.equal(anonHydratedBody.state, null);
+	assert.equal(anonHydratedBody.etag, null);
+
+	// Local register returns user, initial kitchen state, and ETag in one 201 response.
+	const ownerJar = cookieJar();
+	const registerRes = await invokeHookedRoute({
+		path: '/api/auth',
+		handler: authApiRoute.POST,
+		jar: ownerJar,
+		body: {
+			action: 'register',
+			name: 'Hydrated Owner',
+			email: 'hydrated-owner@example.test',
+			password: 'bundled-hydration-password-123'
+		}
+	});
+	assert.equal(registerRes.response.status, 201);
+	const registerEtagHeader = registerRes.response.headers.get('etag');
+	assert.ok(registerEtagHeader);
+	const registerBody = (await registerRes.response.json()) as {
+		user: { id: string; householdId: string; email: string };
+		state: { pantry: unknown[]; recipes: unknown[]; meals: unknown[]; shopping: unknown[] };
+		etag: string;
+	};
+	assert.equal(registerBody.user.email, 'hydrated-owner@example.test');
+	assert.equal(registerBody.etag, registerEtagHeader);
+	assert.equal(Array.isArray(registerBody.state.recipes), true);
+
+	// Routine GET /api/auth (without ?hydrate=1) continues omitting state/etag even when signed in.
+	const signedInPlain = await invokeHookedRoute({
+		path: '/api/auth',
+		handler: authApiRoute.GET,
+		jar: ownerJar
+	});
+	const signedInPlainBody = (await signedInPlain.response.json()) as Record<string, unknown>;
+	assert.equal((signedInPlainBody.user as { id: string }).id, registerBody.user.id);
+	assert.equal('state' in signedInPlainBody, false);
+	assert.equal('etag' in signedInPlainBody, false);
+	assert.equal(signedInPlain.response.headers.get('etag'), null);
+
+	// Mutate owner's kitchen so login and household join observe non-empty state + updated ETag.
+	const updatedOwnerState = {
+		...registerBody.state,
+		pantry: [
+			{ id: 'bundled-olive-oil', name: 'Olive oil', quantity: 1, unit: 'bottle', category: 'Oils' }
+		]
+	};
+	const putStateRes = await invokeHookedRoute({
+		path: '/api/state',
+		method: 'PUT',
+		handler: stateApiRoute.PUT,
+		jar: ownerJar,
+		headers: { 'if-match': registerBody.etag },
+		body: { state: updatedOwnerState }
+	});
+	assert.equal(putStateRes.response.status, 200);
+	const updatedOwnerEtag = putStateRes.response.headers.get('etag');
+	assert.ok(updatedOwnerEtag);
+	assert.notEqual(updatedOwnerEtag, registerBody.etag);
+
+	// GET /api/auth?hydrate=1 returns user, state, and ETag matching /api/state.
+	const signedInHydrated = await invokeHookedRoute({
+		path: '/api/auth?hydrate=1',
+		handler: authApiRoute.GET,
+		jar: ownerJar
+	});
+	assert.equal(signedInHydrated.response.status, 200);
+	assert.equal(signedInHydrated.response.headers.get('etag'), updatedOwnerEtag);
+	const signedInHydratedBody = (await signedInHydrated.response.json()) as {
+		user: { id: string; householdId: string };
+		state: { pantry: Array<{ id: string }> };
+		etag: string;
+	};
+	assert.equal(signedInHydratedBody.user.id, registerBody.user.id);
+	assert.equal(signedInHydratedBody.etag, updatedOwnerEtag);
+	assert.deepEqual(
+		signedInHydratedBody.state.pantry.map((item) => item.id),
+		['bundled-olive-oil']
+	);
+
+	// Local login returns user, state, and ETag in one 200 response.
+	const loginJar = cookieJar();
+	const loginRes = await invokeHookedRoute({
+		path: '/api/auth',
+		handler: authApiRoute.POST,
+		jar: loginJar,
+		body: {
+			action: 'login',
+			email: 'hydrated-owner@example.test',
+			password: 'bundled-hydration-password-123'
+		}
+	});
+	assert.equal(loginRes.response.status, 200);
+	assert.equal(loginRes.response.headers.get('etag'), updatedOwnerEtag);
+	const loginBody = (await loginRes.response.json()) as {
+		user: { id: string; householdId: string };
+		state: { pantry: Array<{ id: string }> };
+		etag: string;
+	};
+	assert.equal(loginBody.user.id, registerBody.user.id);
+	assert.equal(loginBody.etag, updatedOwnerEtag);
+	assert.deepEqual(
+		loginBody.state.pantry.map((item) => item.id),
+		['bundled-olive-oil']
+	);
+
+	// Household join and leave bundle updated user identity, household kitchen state, ETag, and roster.
+	const inviteRes = await invokeHookedRoute({
+		path: '/api/household',
+		handler: householdApiRoute.POST,
+		jar: ownerJar,
+		body: { action: 'createInvite' }
+	});
+	assert.equal(inviteRes.response.status, 200);
+	const { inviteCode } = (await inviteRes.response.json()) as { inviteCode: string };
+
+	const memberJar = cookieJar();
+	const memberReg = await invokeHookedRoute({
+		path: '/api/auth',
+		handler: authApiRoute.POST,
+		jar: memberJar,
+		body: {
+			action: 'register',
+			name: 'Hydrated Member',
+			email: 'hydrated-member@example.test',
+			password: 'bundled-hydration-password-456'
+		}
+	});
+	const memberOriginal = (await memberReg.response.json()) as {
+		user: { id: string; householdId: string };
+	};
+
+	const joinRes = await invokeHookedRoute({
+		path: '/api/household',
+		handler: householdApiRoute.POST,
+		jar: memberJar,
+		body: { action: 'join', code: inviteCode }
+	});
+	assert.equal(joinRes.response.status, 200);
+	const joinEtag = joinRes.response.headers.get('etag');
+	assert.ok(joinEtag);
+	const joinBody = (await joinRes.response.json()) as {
+		user: { id: string; householdId: string };
+		state: { pantry: Array<{ id: string }> };
+		etag: string;
+		members: Array<{ id: string }>;
+		canManage: boolean;
+	};
+	assert.equal(joinBody.user.id, memberOriginal.user.id);
+	assert.equal(joinBody.user.householdId, registerBody.user.householdId);
+	assert.equal(joinBody.etag, joinEtag);
+	const memberStateRes = await invokeHookedRoute({
+		path: '/api/state',
+		handler: stateApiRoute.GET,
+		jar: memberJar
+	});
+	assert.equal(memberStateRes.response.headers.get('etag'), joinEtag);
+	assert.deepEqual(
+		joinBody.state.pantry.map((item) => item.id),
+		['bundled-olive-oil']
+	);
+	assert.equal(joinBody.members.length, 2);
+	assert.equal(joinBody.canManage, false);
+
+	const leaveRes = await invokeHookedRoute({
+		path: '/api/household',
+		handler: householdApiRoute.POST,
+		jar: memberJar,
+		body: { action: 'leave' }
+	});
+	assert.equal(leaveRes.response.status, 200);
+	const leaveEtag = leaveRes.response.headers.get('etag');
+	assert.ok(leaveEtag);
+	const leaveBody = (await leaveRes.response.json()) as {
+		user: { id: string; householdId: string };
+		state: { pantry: Array<{ id: string }> };
+		etag: string;
+		members: Array<{ id: string }>;
+		canManage: boolean;
+	};
+	assert.equal(leaveBody.user.id, memberOriginal.user.id);
+	assert.notEqual(leaveBody.user.householdId, registerBody.user.householdId);
+	assert.notEqual(leaveBody.user.householdId, memberOriginal.user.householdId);
+	assert.equal(leaveBody.etag, leaveEtag);
+	assert.equal(leaveBody.state.pantry.length, 0);
+	assert.equal(leaveBody.members.length, 1);
+	assert.equal(leaveBody.canManage, true);
 });

@@ -1,14 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
 import * as svelte from 'svelte';
-import * as svelteAnimate from 'svelte/animate';
-import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
-import ts from 'typescript';
-import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import {
 	createLabelDisambiguator,
 	disambiguateLabels,
@@ -39,14 +32,20 @@ import {
 	visibleText,
 	type HtmlElement
 } from './helpers/html-aria.ts';
-
-const nodeRequire = createRequire(import.meta.url);
-const svelteClient = nodeRequire('svelte/internal/client') as Record<string, unknown>;
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-
-function readRepoFile(relativePath: string): string {
-	return readFileSync(new URL(`../${relativePath}`, import.meta.url), 'utf8');
-}
+import {
+	compileSvelteClientScript,
+	compileSvelteServer,
+	componentModule,
+	createPageModulePreset,
+	injectScriptHook,
+	loadSvelteClientComponent,
+	loadSvelteServerComponent,
+	makeMemoryStorage,
+	noopComponentModule,
+	readRepoFile,
+	svelteClient,
+	type ServerComponent
+} from './helpers/svelte-vm-registry.ts';
 
 function assertButtonsUniqueAndPrefixSafe(
 	scope: HtmlElement,
@@ -100,97 +99,54 @@ function assertButtonsUniqueAndPrefixSafe(
 	return names;
 }
 
-const noopComponent = () => {};
-const iconProxy = new Proxy({}, { get: () => noopComponent });
-
 function compileServerComponent(source: string, filename: string): string {
-	const compiled = compile(source, { filename, generate: 'server' });
-	assert.equal(
-		compiled.warnings.length,
-		0,
-		`expected 0 Svelte compiler warnings for ${filename}, got: ${JSON.stringify(compiled.warnings)}`
-	);
-	return ts.transpileModule(compiled.js.code, {
-		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-	}).outputText;
+	return compileSvelteServer(source, filename);
 }
 
 function loadServerComponent(
 	serverJs: string,
 	modMap: Record<string, unknown>,
 	extraGlobals: Record<string, unknown> = {}
-): any {
-	const exports: { default?: any } = {};
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			if (id.startsWith('#lib/')) {
-				return nodeRequire(
-					new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
-				);
-			}
-			throw new Error(`Unexpected SSR dependency ${id}`);
+): ServerComponent {
+	return loadSvelteServerComponent(
+		serverJs,
+		modMap,
+		{
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			Promise,
+			URL,
+			Response,
+			Request,
+			crypto,
+			console,
+			encodeURIComponent,
+			decodeURIComponent,
+			setTimeout,
+			clearTimeout,
+			structuredClone,
+			...extraGlobals
 		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		RangeError,
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		console,
-		encodeURIComponent,
-		decodeURIComponent,
-		setTimeout,
-		clearTimeout,
-		structuredClone,
-		...extraGlobals
-	};
-	(sandbox as Record<string, unknown>).globalThis = sandbox;
-	runInNewContext(serverJs, sandbox);
-	return exports.default;
+		'aria-labels SSR'
+	);
 }
 
-const primitiveModMap: Record<string, unknown> = {
-	svelte,
-	'svelte/animate': svelteAnimate,
-	'svelte/internal/client': svelteClient,
-	'svelte/internal/disclose-version': {},
-	'svelte/internal/init-operations': {},
-	'svelte/internal/server': svelteServer,
-	'@lucide/svelte': iconProxy,
-	'#lib/action-labels.ts': actionLabelsMod,
-	'#lib/focus.ts': {
-		activeFocusedElement: () => null,
-		focusTrap: () => ({}),
-		busyAction: () => ({}),
-		focusHandoff: () => ({})
-	},
-	'#lib/motion.ts': {
-		backdropMotion: () => ({}),
-		dialogMotion: () => ({}),
-		revealMotion: () => ({}),
-		fadeMotion: () => ({}),
-		motionDuration: () => 0,
-		prefersReducedMotion: () => true
-	}
-};
+const primitiveModMap: Record<string, unknown> = createPageModulePreset(
+	{ svelte },
+	{ mode: 'server' }
+);
 
 const DialogCloseButtonServer = loadServerComponent(
 	compileServerComponent(
@@ -199,10 +155,8 @@ const DialogCloseButtonServer = loadServerComponent(
 	),
 	primitiveModMap
 );
-primitiveModMap['#lib/components/DialogCloseButton.svelte'] = {
-	__esModule: true,
-	default: DialogCloseButtonServer
-};
+primitiveModMap['#lib/components/DialogCloseButton.svelte'] =
+	componentModule(DialogCloseButtonServer);
 
 const ToggleButtonServer = loadServerComponent(
 	compileServerComponent(
@@ -246,8 +200,8 @@ const MobileDrawerServer = loadServerComponent(
 
 const dialogChildModMap: Record<string, unknown> = {
 	...primitiveModMap,
-	'./FormField.svelte': { __esModule: true, default: FormFieldServer },
-	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer }
+	'./FormField.svelte': componentModule(FormFieldServer),
+	'#lib/components/FormField.svelte': componentModule(FormFieldServer)
 };
 
 const AccountDialogsServer = loadServerComponent(
@@ -268,22 +222,17 @@ const HouseholdDialogsServer = loadServerComponent(
 
 const baseModMap: Record<string, unknown> = {
 	...primitiveModMap,
-	'./FormField.svelte': { __esModule: true, default: FormFieldServer },
-	'./ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
-	'./MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
-	'./StatusRegion.svelte': { __esModule: true, default: noopComponent },
-	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer },
-	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
-	'#lib/components/MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
-	'#lib/components/DisclosureButton.svelte': { __esModule: true, default: DisclosureButtonServer },
-	'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer },
-	'#lib/components/AccountDialogs.svelte': { __esModule: true, default: AccountDialogsServer },
-	'#lib/components/HouseholdDialogs.svelte': { __esModule: true, default: HouseholdDialogsServer },
-	'#lib/components/RecipeImport.svelte': {
-		__esModule: true,
-		default: noopComponent,
-		emptyImportSession
-	}
+	'./FormField.svelte': componentModule(FormFieldServer),
+	'./ModalDialog.svelte': componentModule(ModalDialogServer),
+	'./MobileDrawer.svelte': componentModule(MobileDrawerServer),
+	'./StatusRegion.svelte': noopComponentModule,
+	'#lib/components/FormField.svelte': componentModule(FormFieldServer),
+	'#lib/components/ModalDialog.svelte': componentModule(ModalDialogServer),
+	'#lib/components/MobileDrawer.svelte': componentModule(MobileDrawerServer),
+	'#lib/components/DisclosureButton.svelte': componentModule(DisclosureButtonServer),
+	'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer),
+	'#lib/components/AccountDialogs.svelte': componentModule(AccountDialogsServer),
+	'#lib/components/HouseholdDialogs.svelte': componentModule(HouseholdDialogsServer)
 };
 
 test('prefixSafeLabel, startsWithVisibleLabel, and createLabelDisambiguator enforce WCAG 2.4.6 & 2.5.3', () => {
@@ -515,11 +464,8 @@ test('RecipeEditor and RecipeImport expose unique prefix-safe section and row Ad
 });
 
 test('+page.svelte renders unique prefix-safe button names across recipe cards, pantry, cooked history, search, and household while respecting guardrails', () => {
-	const rawPageSource = readRepoFile('src/routes/+page.svelte');
-	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
-	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
-	const hookedPageSource =
-		rawPageSource.slice(0, instanceEnd) +
+	const hookedPageSource = injectScriptHook(
+		readRepoFile('src/routes/+page.svelte'),
 		`
 	(globalThis as any).__onAriaLabelsPageInit?.({
 		get kitchen() { return kitchen; },
@@ -544,8 +490,9 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		set editingShoppingDraft(v: ShoppingDraftWithId | null) { editingShoppingDraft = v; },
 		freshKitchen
 	});
-` +
-		rawPageSource.slice(instanceEnd);
+`,
+		'src/routes/+page.svelte'
+	);
 
 	const pageServerJs = compileServerComponent(hookedPageSource, 'src/routes/+page.svelte');
 
@@ -587,18 +534,9 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 
 	const baseModMapWithClose: Record<string, unknown> = {
 		...baseModMap,
-		'#lib/components/DialogCloseButton.svelte': {
-			__esModule: true,
-			default: DialogCloseButtonServer
-		},
-		'#lib/components/PantryView.svelte': {
-			__esModule: true,
-			default: PantryViewServer
-		},
-		'#lib/components/ShoppingView.svelte': {
-			__esModule: true,
-			default: ShoppingViewServer
-		}
+		'#lib/components/DialogCloseButton.svelte': componentModule(DialogCloseButtonServer),
+		'#lib/components/PantryView.svelte': componentModule(PantryViewServer),
+		'#lib/components/ShoppingView.svelte': componentModule(ShoppingViewServer)
 	};
 
 	const renderPage = (setup: (api: PageHarness) => void) => {
@@ -790,116 +728,82 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	assert.equal(dismissedBannerNames.includes('Clear sample data across the kitchen'), true);
 
 	// 2a. Pantry Clear sample data action (freshKitchen) clears sample pantry, planner, and saved-recipe data across the kitchen
-	const scriptEnd =
-		hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
-		'</script>'.length;
-	const compiledClientScript = compile(hookedPageSource.slice(0, scriptEnd), {
-		filename: 'src/routes/+page.svelte',
-		generate: 'client'
-	});
-	assert.equal(compiledClientScript.warnings.length, 0);
-	const pageClientScriptJs = ts.transpileModule(compiledClientScript.js.code, {
-		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-	}).outputText;
+	const pageClientScriptJs = compileSvelteClientScript(hookedPageSource, 'src/routes/+page.svelte');
 
-	const storageData = new Map<string, string>();
-	const memoryStorage = {
-		getItem: (key: string) => storageData.get(key) ?? null,
-		setItem: (key: string, value: string) => void storageData.set(key, value),
-		removeItem: (key: string) => void storageData.delete(key),
-		clear: () => storageData.clear()
-	};
-	const clientExports: { default?: any } = {};
+	const memoryStorage = makeMemoryStorage();
 	let reactiveApi!: PageHarness;
-	const voiceCaptureMod = nodeRequire(
-		new URL('../src/lib/voice-capture.ts', import.meta.url).pathname
-	) as Record<string, unknown>;
-	const clientModMap: Record<string, unknown> = {
-		...baseModMapWithClose,
-		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} }
-	};
-	const clientSandbox: Record<string, unknown> = {
-		exports: clientExports,
-		require: (id: string) => {
-			if (id in clientModMap) return clientModMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			if (id.startsWith('#lib/')) {
-				return nodeRequire(
-					new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
-				);
-			}
-			throw new Error(`Unexpected client dependency ${id}`);
-		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		TypeError,
-		RangeError,
-		DOMException,
-		AbortSignal,
-		CSS: { escape: (value: string) => value },
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		console,
-		encodeURIComponent,
-		decodeURIComponent,
-		structuredClone,
-		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		localStorage: memoryStorage,
-		navigator: { onLine: true },
-		document: {
-			documentElement: {
-				dataset: {},
-				classList: { toggle: () => {} }
+	const PageClient = loadSvelteClientComponent(pageClientScriptJs, {
+		allowlist: createPageModulePreset({
+			...baseModMapWithClose,
+			svelte
+		}),
+		globals: {
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			TypeError,
+			RangeError,
+			DOMException,
+			AbortSignal,
+			CSS: { escape: (value: string) => value },
+			Promise,
+			URL,
+			Response,
+			Request,
+			crypto,
+			console,
+			encodeURIComponent,
+			decodeURIComponent,
+			structuredClone,
+			setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			localStorage: memoryStorage,
+			navigator: { onLine: true },
+			document: {
+				documentElement: {
+					dataset: {},
+					classList: { toggle: () => {} }
+				},
+				fonts: { ready: Promise.resolve() },
+				querySelector: () => null,
+				createElement: () => ({ click: () => {} })
 			},
-			fonts: { ready: Promise.resolve() },
-			querySelector: () => null,
-			createElement: () => ({ click: () => {} })
-		},
-		window: {
-			location: { assign: () => {}, reload: () => {} },
-			scrollTo: () => {},
-			addEventListener: () => {},
-			removeEventListener: () => {},
-			matchMedia: () => ({
-				matches: false,
+			window: {
+				location: { assign: () => {}, reload: () => {} },
+				scrollTo: () => {},
 				addEventListener: () => {},
-				removeEventListener: () => {}
-			})
+				removeEventListener: () => {},
+				matchMedia: () => ({
+					matches: false,
+					addEventListener: () => {},
+					removeEventListener: () => {}
+				})
+			},
+			fetch: async () =>
+				new Response(JSON.stringify({ ok: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				}),
+			__onAriaLabelsPageInit: (instance: PageHarness) => {
+				reactiveApi = instance;
+			}
 		},
-		fetch: async () =>
-			new Response(JSON.stringify({ ok: true }), {
-				status: 200,
-				headers: { 'content-type': 'application/json' }
-			}),
-		__onAriaLabelsPageInit: (instance: PageHarness) => {
-			reactiveApi = instance;
-		}
-	};
-	clientSandbox.globalThis = clientSandbox;
-	runInNewContext(pageClientScriptJs, clientSandbox);
-	const disposeReactivePage = (
-		svelteClient as { effect_root: (fn: () => void) => () => void }
-	).effect_root(() => {
-		clientExports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+		label: 'src/routes/+page.svelte'
+	});
+	const disposeReactivePage = svelteClient.effect_root(() => {
+		PageClient(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
 	try {
 		reactiveApi.page = 'pantry';
