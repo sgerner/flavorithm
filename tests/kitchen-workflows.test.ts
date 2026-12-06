@@ -5,6 +5,7 @@ import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import type * as butlerMod from '../src/lib/butler.ts';
+import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import { ButlerCommandSchema, applyButlerCommands } from '../src/lib/butler.ts';
 import { createInitialState, createNewUserState, seedRecipes } from '../src/lib/data.ts';
 import {
@@ -9805,5 +9806,96 @@ test('disjoint ranges share pantry broth once chronologically, meal-plan retirem
 			now
 		}),
 		['range:2026-11-02..2026-11-06']
+	);
+});
+
+test('meal note workflows schedule, edit, restore deleted notes, skip shopping scopes, and reject cook completion', () => {
+	const now = new Date('2026-12-06T12:00:00Z');
+	const soup = recipe({
+		id: 'soup-1',
+		title: 'Tomato Soup',
+		servings: 2,
+		ingredients: [{ name: 'crushed tomatoes', quantity: 1, unit: 'can' }]
+	});
+	const base = state({ recipes: [soup], meals: [], shopping: [] });
+
+	// Rejects empty/overlong notes and past dates
+	assert.equal(
+		workflowsMod.schedulePlannedMeal(base, { date: '2026-12-06', slot: 'Dinner', note: '   ' }, now)
+			.status,
+		'invalid-note'
+	);
+	assert.equal(
+		workflowsMod.schedulePlannedMeal(
+			base,
+			{ date: '2026-12-06', slot: 'Dinner', note: 'a'.repeat(201) },
+			now
+		).status,
+		'invalid-note'
+	);
+
+	// Schedules trimmed note without recipeId, servings, or shopping additions
+	const scheduled = workflowsMod.schedulePlannedMeal(
+		base,
+		{ date: '2026-12-06', slot: 'Dinner', note: '  Thai takeout  ' },
+		now
+	);
+	assert.equal(scheduled.status, 'scheduled');
+	if (scheduled.status !== 'scheduled') throw new Error('expected scheduled note');
+	assert.equal('recipeId' in scheduled.meal, false);
+	assert.equal('servings' in scheduled.meal, false);
+	assert.equal(scheduled.meal.note, 'Thai takeout');
+	assert.equal(scheduled.state.shopping.length, 0);
+
+	// Refreshing range/week shopping with only notes adds zero items
+	const refreshed = refreshRangeShopping(scheduled.state, '2026-12-06', '2026-12-12', now);
+	assert.equal(refreshed.shopping.length, 0);
+
+	// Editing note reschedules slot/date and updates text cleanly
+	const updated = workflowsMod.savePlannedMealChanges(
+		scheduled.state,
+		{
+			mealId: scheduled.meal.id,
+			date: '2026-12-07',
+			slot: 'Lunch',
+			note: 'Dinner at Sam’s'
+		},
+		now
+	);
+	assert.equal(updated.status, 'updated');
+	if (updated.status !== 'updated') throw new Error('expected updated note');
+	assert.deepEqual(updated.state.meals[0], {
+		id: scheduled.meal.id,
+		date: '2026-12-07',
+		slot: 'Lunch',
+		note: 'Dinner at Sam’s'
+	});
+
+	// Deleting and restoring a note meal works without requiring a recipeId
+	const deleted = workflowsMod.deleteMeal(updated.state, scheduled.meal.id, now);
+	assert.equal(deleted.meals.length, 0);
+	const restored = workflowsMod.restoreDeletedMeal(deleted, updated.state.meals[0]!, now);
+	assert.equal(restored.meals.length, 1);
+	assert.equal(restored.meals[0]?.note, 'Dinner at Sam’s');
+
+	// Note-only meals cannot be marked cooked or reopened
+	assert.equal(
+		workflowsMod.completeMeal(restored, scheduled.meal.id, {
+			deductPantry: false,
+			leftoverServings: 0
+		}),
+		restored
+	);
+	assert.equal(
+		workflowsMod.cookPlannedMeal(restored, {
+			mealId: scheduled.meal.id,
+			deductPantry: false,
+			leftoverServings: 0
+		}).status,
+		'missing'
+	);
+	assert.equal(
+		workflowsMod.canReopenMeal({ ...restored.meals[0]!, completedAt: '2026-12-07T18:00:00Z' }),
+		false
 	);
 });

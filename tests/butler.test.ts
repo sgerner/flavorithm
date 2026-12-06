@@ -6053,3 +6053,104 @@ test('shopping.generate ignores checked-only historical range:* rows on dateless
 	assert.equal(brothDeficits[0].quantity, 2);
 	assert.equal(brothDeficits[0].sourceKey, 'range:2026-12-10..2026-12-13');
 });
+
+test('Butler meal.upsert supports optional note-only entries, keeps 18 command variants, and rejects entries lacking recipeId and note', () => {
+	assert.equal(ButlerCommandSchema.options.length, 18);
+
+	// Valid note-only meal.upsert
+	const validNoteCmd = ButlerCommandSchema.safeParse({
+		type: 'meal.upsert',
+		meal: {
+			id: 'note-fri-dinner',
+			date: '2026-12-11',
+			slot: 'Dinner',
+			note: '  Thai takeout  '
+		}
+	});
+	assert.equal(validNoteCmd.success, true);
+
+	// Rejects meal.upsert missing both recipeId and note
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'meal.upsert',
+			meal: {
+				id: 'empty-meal',
+				date: '2026-12-11',
+				slot: 'Dinner'
+			}
+		}).success,
+		false
+	);
+
+	// Rejects recipe meal.upsert missing integer servings
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'meal.upsert',
+			meal: {
+				id: 'recipe-no-servings',
+				date: '2026-12-11',
+				slot: 'Dinner',
+				recipeId: 'r-1'
+			}
+		}).success,
+		false
+	);
+
+	// Rejects note > 200 characters
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'meal.upsert',
+			meal: {
+				id: 'overlong-note',
+				date: '2026-12-11',
+				slot: 'Dinner',
+				note: 'n'.repeat(201)
+			}
+		}).success,
+		false
+	);
+
+	// applyButlerCommands creates/updates note-only entries without generating shopping items and ignores meal.complete on notes
+	const now = new Date('2026-12-06T12:00:00Z');
+	const initial = createNewUserState();
+	initial.recipes = [structuredClone(createInitialState().recipes[0]!)];
+	const applied = applyButlerCommands(
+		initial,
+		[
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: 'note-fri-dinner',
+					date: '2026-12-11',
+					slot: 'Dinner',
+					note: 'Thai takeout'
+				}
+			},
+			{
+				type: 'shopping.generate',
+				startDate: '2026-12-07',
+				endDate: '2026-12-13'
+			}
+		],
+		now
+	);
+	assert.deepEqual(applied.state.meals, [
+		{
+			id: 'note-fri-dinner',
+			date: '2026-12-11',
+			slot: 'Dinner',
+			note: 'Thai takeout'
+		}
+	]);
+	assert.equal(applied.state.shopping.length, 0);
+
+	assert.throws(
+		() =>
+			applyButlerCommands(
+				applied.state,
+				[{ type: 'meal.complete', id: 'note-fri-dinner', deductPantry: false }],
+				now
+			),
+		/Calendar notes cannot be marked cooked/
+	);
+});

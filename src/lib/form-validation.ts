@@ -115,6 +115,19 @@ export function focusFirstInvalid(container: ParentNode | null | undefined): HTM
 	return target;
 }
 
+export const MAX_MEAL_NOTE_LENGTH = 200;
+
+export function validateMealNote(value: string): string {
+	const trimmed = value.trim();
+	if (!trimmed) {
+		return 'Enter a note from 1 to 200 characters.';
+	}
+	if (trimmed.length > MAX_MEAL_NOTE_LENGTH) {
+		return `Keep notes to ${MAX_MEAL_NOTE_LENGTH} characters or fewer.`;
+	}
+	return '';
+}
+
 export function validateMealDate(value: string, minDate?: string): string {
 	const trimmed = value.trim();
 	if (!trimmed) {

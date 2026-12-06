@@ -1392,6 +1392,15 @@ button.recipe-badge.active,
 	display: block;
 	color: var(--muted);
 }
+.calendar-note-body {
+	min-width: 0;
+	padding-right: 26px;
+	overflow-wrap: anywhere;
+}
+.calendar-meal-note {
+	margin-top: 2px;
+	overflow-wrap: anywhere;
+}
 .remove-meal {
 	position: absolute;
 	top: 3px;
@@ -1778,6 +1787,47 @@ textarea[aria-invalid='true'] {
 .pick-list svg {
 	flex: 0 0 auto;
 	margin-left: auto;
+}
+.picker-note-form {
+	margin-top: 14px;
+}
+.picker-note-form + .pick-list {
+	margin-top: 14px;
+}
+.picker-note-action {
+	display: flex;
+	gap: 15px;
+	align-items: center;
+	width: 100%;
+	margin-top: 10px;
+	padding: 12px 14px;
+	background: var(--wash);
+	border: 1px solid var(--line);
+	text-align: left;
+}
+.picker-note-action > span {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+.picker-note-action b {
+	display: block;
+	font-size: 14px;
+	font-weight: 500;
+}
+.picker-note-action small {
+	display: block;
+	margin-top: 4px;
+	font-size: 13px;
+	color: var(--muted);
+}
+.picker-note-action svg {
+	flex: 0 0 auto;
+	margin-left: auto;
+}
+.picker-empty-hint {
+	margin: 16px 0 0;
+	font-size: 14px;
+	color: var(--muted);
 }
 .taste-summary {
 	padding: 20px;
@@ -3344,6 +3394,10 @@ textarea[aria-invalid='true'] {
 
 	.calendar-meal > button:first-child {
 		min-width: 0;
+	}
+
+	.calendar-note-body {
+		padding-right: 44px;
 	}
 
 	.calendar-meal b {
@@ -4933,6 +4987,7 @@ textarea[aria-invalid='true'] {
 	.tabs button,
 	.theme-grid button,
 	.pick-list > button,
+	.picker-note-action,
 	.recipe-title,
 	.source-link {
 		min-height: 44px;
@@ -4991,6 +5046,10 @@ textarea[aria-invalid='true'] {
 		width: 44px;
 		height: 44px;
 		padding: 14px;
+	}
+
+	.calendar-note-body {
+		padding-right: 44px;
 	}
 
 	.steps-list li button {

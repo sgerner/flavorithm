@@ -1349,3 +1349,57 @@ test('butler chat prompt and schema support selectedRecipeServings, selectedReci
 		{ type: 'shopping.generate', recipeId: 'herb-risotto', servings: 6 }
 	]);
 });
+
+test('butler chat preserves note-only meal.upsert proposals and drops entries lacking both recipeId and note', async () => {
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const kitchen = createInitialState();
+
+	const chatResult = (await runAIRequest(
+		{
+			...request,
+			messages: [{ role: 'user', content: 'Add Thai takeout to Thursday dinner.' }],
+			context: JSON.stringify({ ...kitchen, today: '2026-12-06' })
+		},
+		provider(
+			{
+				reply: 'I have scheduled Thai takeout for Thursday dinner.',
+				commands: [
+					{
+						type: 'meal.upsert',
+						meal: {
+							id: 'thu-takeout',
+							date: '2026-12-10',
+							slot: 'Dinner',
+							note: 'Thai takeout'
+						}
+					},
+					{
+						type: 'meal.upsert',
+						meal: {
+							id: 'invalid-empty',
+							date: '2026-12-11',
+							slot: 'Lunch'
+						}
+					}
+				]
+			},
+			(body) => {
+				const system = String(body.messages[0].content);
+				assert.match(system, /propose meal\.upsert with note \(1–200 characters\)/);
+			}
+		)
+	)) as { reply: string; commands: unknown[]; droppedCommands?: number };
+
+	assert.equal(chatResult.droppedCommands, 1);
+	assert.deepEqual(chatResult.commands, [
+		{
+			type: 'meal.upsert',
+			meal: {
+				id: 'thu-takeout',
+				date: '2026-12-10',
+				slot: 'Dinner',
+				note: 'Thai takeout'
+			}
+		}
+	]);
+});
