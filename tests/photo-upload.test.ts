@@ -6,9 +6,13 @@ import {
 	MAX_AI_PHOTO_EDGE,
 	MAX_AI_PHOTO_INPUT_BYTES,
 	MAX_COVER_BYTES,
+	MAX_PHOTO_PREVIEW_BYTES,
+	MAX_PHOTO_PREVIEW_DATA_URL_LENGTH,
+	MAX_PHOTO_PREVIEW_EDGE,
 	prepareAIPhoto,
 	prepareCover,
-	prepareCoverFromDataUrl
+	prepareCoverFromDataUrl,
+	preparePhotoPreview
 } from '../src/lib/cover-upload.ts';
 
 type MockOptions = {
@@ -247,6 +251,49 @@ test('prepareAIPhoto honors AbortSignal before decoding and during data URL enco
 	);
 	assert.equal(midFlightState.bitmapClosed, 1);
 	assert.equal(midFlightState.readerAborted, 1);
+});
+
+test('preparePhotoPreview encodes bounded CSP-safe JPEG data URLs, validates inputs, and honors AbortSignal', async (t) => {
+	const landscape = installPhotoMocks(t, {
+		bitmapWidth: 4032,
+		bitmapHeight: 3024,
+		blobSizeForQuality: (quality) => (quality > 0.7 ? MAX_PHOTO_PREVIEW_BYTES + 10 : 8_192)
+	});
+	const previewUrl = await preparePhotoPreview(fakeFile(4_000_000, 'image/png', 'pantry.png'));
+	assert.match(previewUrl, /^data:image\/jpeg;base64,/);
+	assert.ok(previewUrl.length <= MAX_PHOTO_PREVIEW_DATA_URL_LENGTH);
+	assert.equal(landscape.canvasWidth, MAX_PHOTO_PREVIEW_EDGE);
+	assert.equal(landscape.canvasHeight, 144);
+	assert.deepEqual(landscape.qualities, [0.85, 0.7]);
+	assert.equal(landscape.bitmapClosed, 1);
+
+	const small = installPhotoMocks(t, { bitmapWidth: 96, bitmapHeight: 64 });
+	await preparePhotoPreview(fakeFile(12_000, 'image/webp', 'tiny.webp'));
+	assert.equal(small.canvasWidth, 96);
+	assert.equal(small.canvasHeight, 64);
+	assert.equal(small.bitmapClosed, 1);
+
+	const invalid = installPhotoMocks(t);
+	await assert.rejects(
+		preparePhotoPreview(fakeFile(MAX_AI_PHOTO_INPUT_BYTES + 1, 'image/jpeg')),
+		/Choose a photo under 20 MB\./
+	);
+	await assert.rejects(
+		preparePhotoPreview({ name: 'stub.jpg' } as File),
+		/Choose a JPG, PNG, or WebP photo\./
+	);
+	assert.equal(invalid.decodeCalls, 0);
+
+	const controller = new AbortController();
+	const abortedState = installPhotoMocks(t, {
+		onReadStart: () => controller.abort()
+	});
+	await assert.rejects(
+		preparePhotoPreview(fakeFile(250_000, 'image/jpeg'), { signal: controller.signal }),
+		(error: unknown) => error instanceof DOMException && error.name === 'AbortError'
+	);
+	assert.equal(abortedState.bitmapClosed, 1);
+	assert.equal(abortedState.readerAborted, 1);
 });
 
 test('prepareCover keeps existing 10 MB input limit, 1200px edge, and 300 KB output cap', async (t) => {
