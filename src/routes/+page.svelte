@@ -4572,6 +4572,9 @@
 					else if (meal) openCookDialog(meal);
 					else openRecipeCookDialog(recipe, recipe.servings);
 				} else {
+					generateWorkflow.cancel();
+					searchWorkflow.cancel();
+					openModal('');
 					const restoredServings =
 						recipe && wasPinnedSameRecipe
 							? resolveRestoredButlerServings(
@@ -5397,7 +5400,10 @@
 	function openRecipeEditor(recipe: Recipe) {
 		const draft = recipeForEdit(kitchen, recipe.id);
 		if (!draft) return;
+		generateWorkflow.cancel();
+		searchWorkflow.cancel();
 		cancelNutrition();
+		openModal('');
 		if (selectedId && selectedId !== recipe.id) openRecipeDetail(null);
 		clearPinnedButlerRecipe();
 		editingRecipeBase = cloneRecipe(draft);
