@@ -18,7 +18,8 @@
 		"test:smoke": "node scripts/smoke-test.mjs",
 		"test:sso": "node scripts/sso-smoke-test.mjs",
 		"test:voice-browser": "node scripts/voice-browser-check.mjs",
-		"readiness": "node --env-file-if-exists=.env scripts/readiness.mjs"
+		"readiness": "node --env-file-if-exists=.env scripts/readiness.mjs",
+		"bench:persistence": "node scripts/benchmark-persistence.mjs"
 	},
 	"keywords": [],
 	"type": "module",

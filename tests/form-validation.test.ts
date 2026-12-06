@@ -56,6 +56,13 @@ import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
 import * as voiceControllerMod from '../src/lib/voice-controller.ts';
+import {
+	assertUniqueIds,
+	buildIdMap,
+	collectText,
+	parseHtml,
+	queryAll
+} from './helpers/html-aria.ts';
 
 const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
@@ -465,215 +472,46 @@ type ParsedTag = {
 	attrs: Record<string, string>;
 };
 
-type HtmlToken =
-	| { kind: 'open'; tag: string; attrs: Record<string, string>; selfClosing: boolean }
-	| { kind: 'close'; tag: string }
-	| { kind: 'text'; text: string };
-
-const VOID_HTML_TAGS = new Set(['input', 'img', 'br', 'hr', 'meta', 'link', 'source']);
-
-function isAsciiAlpha(ch: string | undefined): boolean {
-	if (!ch) return false;
-	const code = ch.charCodeAt(0);
-	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
-}
-
-function isTagNameChar(ch: string | undefined): boolean {
-	if (!ch) return false;
-	if (isAsciiAlpha(ch)) return true;
-	const code = ch.charCodeAt(0);
-	return (code >= 48 && code <= 57) || ch === '-';
-}
-
-function isWhitespaceChar(ch: string | undefined): boolean {
-	return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
-}
-
-function tokenizeHtml(html: string): HtmlToken[] {
-	const tokens: HtmlToken[] = [];
-	let i = 0;
-	while (i < html.length) {
-		if (html.startsWith('<!--', i)) {
-			const endComment = html.indexOf('-->', i + 4);
-			i = endComment === -1 ? html.length : endComment + 3;
-			continue;
-		}
-		if (html[i] === '<') {
-			if (html[i + 1] === '/' && isAsciiAlpha(html[i + 2])) {
-				const closeGt = html.indexOf('>', i + 2);
-				if (closeGt === -1) break;
-				const closeName = html
-					.slice(i + 2, closeGt)
-					.trim()
-					.toLowerCase();
-				tokens.push({ kind: 'close', tag: closeName });
-				i = closeGt + 1;
-				continue;
-			}
-			if (isAsciiAlpha(html[i + 1])) {
-				let cursor = i + 1;
-				while (cursor < html.length && isTagNameChar(html[cursor])) cursor += 1;
-				const tag = html.slice(i + 1, cursor).toLowerCase();
-				const attrs: Record<string, string> = {};
-				let selfClosing = false;
-				while (cursor < html.length) {
-					while (cursor < html.length && isWhitespaceChar(html[cursor])) cursor += 1;
-					if (cursor >= html.length) break;
-					if (html[cursor] === '>') {
-						cursor += 1;
-						break;
-					}
-					if (html[cursor] === '/' && html[cursor + 1] === '>') {
-						selfClosing = true;
-						cursor += 2;
-						break;
-					}
-					const nameStart = cursor;
-					while (
-						cursor < html.length &&
-						!isWhitespaceChar(html[cursor]) &&
-						html[cursor] !== '=' &&
-						html[cursor] !== '>' &&
-						html[cursor] !== '/'
-					) {
-						cursor += 1;
-					}
-					if (cursor === nameStart) {
-						cursor += 1;
-						continue;
-					}
-					const attrName = html.slice(nameStart, cursor).toLowerCase();
-					while (cursor < html.length && isWhitespaceChar(html[cursor])) cursor += 1;
-					let attrValue = '';
-					if (html[cursor] === '=') {
-						cursor += 1;
-						while (cursor < html.length && isWhitespaceChar(html[cursor])) cursor += 1;
-						const quote = html[cursor];
-						if (quote === '"' || quote === "'") {
-							cursor += 1;
-							const valStart = cursor;
-							const closeQuote = html.indexOf(quote, cursor);
-							if (closeQuote === -1) {
-								attrValue = html.slice(valStart);
-								cursor = html.length;
-							} else {
-								attrValue = html.slice(valStart, closeQuote);
-								cursor = closeQuote + 1;
-							}
-						} else {
-							const valStart = cursor;
-							while (
-								cursor < html.length &&
-								!isWhitespaceChar(html[cursor]) &&
-								html[cursor] !== '>'
-							) {
-								cursor += 1;
-							}
-							attrValue = html.slice(valStart, cursor);
-						}
-					}
-					attrs[attrName] = attrValue;
-				}
-				tokens.push({ kind: 'open', tag, attrs, selfClosing });
-				i = cursor;
-				continue;
-			}
-			tokens.push({ kind: 'text', text: '<' });
-			i += 1;
-			continue;
-		}
-		const nextLt = html.indexOf('<', i);
-		const end = nextLt === -1 ? html.length : nextLt;
-		tokens.push({ kind: 'text', text: html.slice(i, end) });
-		i = end;
-	}
-	return tokens;
-}
-
-function parseOpeningTags(html: string): ParsedTag[] {
-	const tags: ParsedTag[] = [];
-	for (const token of tokenizeHtml(html)) {
-		if (token.kind === 'open') {
-			tags.push({ tag: token.tag, attrs: token.attrs });
-		}
-	}
-	return tags;
-}
-
-function findElementTextById(html: string, targetId: string): string | null {
-	const tokens = tokenizeHtml(html);
-	const startIdx = tokens.findIndex(
-		(token) => token.kind === 'open' && token.attrs.id === targetId
-	);
-	if (startIdx === -1) return null;
-	const openToken = tokens[startIdx];
-	if (openToken.kind !== 'open') return null;
-	if (openToken.selfClosing || VOID_HTML_TAGS.has(openToken.tag)) return '';
-
-	let depth = 1;
-	const chunks: string[] = [];
-	for (let idx = startIdx + 1; idx < tokens.length; idx += 1) {
-		const token = tokens[idx];
-		if (token.kind === 'open') {
-			if (!token.selfClosing && !VOID_HTML_TAGS.has(token.tag) && token.tag === openToken.tag) {
-				depth += 1;
-			}
-		} else if (token.kind === 'close') {
-			if (token.tag === openToken.tag) {
-				depth -= 1;
-				if (depth === 0) {
-					return chunks.join(' ').replace(/\s+/g, ' ').trim();
-				}
-			}
-		} else {
-			chunks.push(token.text);
-		}
-	}
-	return null;
-}
-
 function getTagById(tags: ParsedTag[], id: string): ParsedTag | undefined {
 	return tags.find((entry) => entry.attrs.id === id);
 }
 
 function assertValidRenderedAccessibility(html: string, contextLabel: string): ParsedTag[] {
-	const tags = parseOpeningTags(html);
-	const ids = new Set<string>();
-	for (const entry of tags) {
-		if ('id' in entry.attrs) {
-			assert.notEqual(entry.attrs.id.trim(), '', `${contextLabel}: encountered empty id attribute`);
-			assert.equal(
-				ids.has(entry.attrs.id),
-				false,
-				`${contextLabel}: duplicate id="${entry.attrs.id}" in rendered HTML`
-			);
-			ids.add(entry.attrs.id);
-		}
-	}
+	const doc = parseHtml(html);
+	const idMap = assertUniqueIds(doc, contextLabel);
+	const elements = queryAll(doc, () => true);
+	const tags: ParsedTag[] = elements.map((el) => ({
+		tag: el.tag,
+		attrs: Object.fromEntries(el.attrs)
+	}));
 
 	const controlTags = new Set(['input', 'select', 'textarea']);
-	for (const entry of tags) {
-		if (entry.tag === 'label' && entry.attrs.for) {
-			const target = getTagById(tags, entry.attrs.for);
-			assert.ok(
-				target && controlTags.has(target.tag),
-				`${contextLabel}: <label for="${entry.attrs.for}"> did not resolve to a rendered form control`
-			);
+	for (const el of elements) {
+		if (el.tag === 'label') {
+			const forId = el.attrs.get('for');
+			if (forId) {
+				const target = idMap.get(forId);
+				assert.ok(
+					target && controlTags.has(target.tag),
+					`${contextLabel}: <label for="${forId}"> did not resolve to a rendered form control`
+				);
+			}
 		}
-		if ('aria-describedby' in entry.attrs) {
-			const tokens = entry.attrs['aria-describedby'].trim().split(/\s+/).filter(Boolean);
+		if (el.attrs.has('aria-describedby')) {
+			const tokens = el.attrs.get('aria-describedby')!.trim().split(/\s+/).filter(Boolean);
 			assert.ok(
 				tokens.length > 0,
-				`${contextLabel}: empty aria-describedby on <${entry.tag} id="${entry.attrs.id ?? ''}">`
+				`${contextLabel}: empty aria-describedby on <${el.tag} id="${el.attrs.get('id') ?? ''}">`
 			);
 			for (const token of tokens) {
+				const target = idMap.get(token);
 				assert.ok(
-					ids.has(token),
-					`${contextLabel}: aria-describedby token "${token}" on <${entry.tag} id="${entry.attrs.id ?? ''}"> did not resolve to any rendered id`
+					target,
+					`${contextLabel}: aria-describedby token "${token}" on <${el.tag} id="${el.attrs.get('id') ?? ''}"> did not resolve to any rendered id`
 				);
-				const text = findElementTextById(html, token);
+				const text = collectText(target).replace(/\s+/g, ' ').trim();
 				assert.ok(
-					text !== null && text.length > 0,
+					text.length > 0,
 					`${contextLabel}: aria-describedby target #${token} had empty text`
 				);
 			}
@@ -722,6 +560,18 @@ const voiceSettingsSsrMod = compileServerModule(
 const voiceSessionBannerSsrMod = compileServerModule(
 	'src/lib/components/VoiceSessionBanner.svelte',
 	readFileSync('src/lib/components/VoiceSessionBanner.svelte', 'utf8')
+).exports;
+
+const accountDialogsSsrMod = compileServerModule(
+	'src/lib/components/AccountDialogs.svelte',
+	readFileSync('src/lib/components/AccountDialogs.svelte', 'utf8'),
+	{ './FormField.svelte': formFieldMod }
+).exports;
+
+const householdDialogsSsrMod = compileServerModule(
+	'src/lib/components/HouseholdDialogs.svelte',
+	readFileSync('src/lib/components/HouseholdDialogs.svelte', 'utf8'),
+	{ './FormField.svelte': formFieldMod }
 ).exports;
 
 const hostAIDefaultSsrMod = compileServerModule(
@@ -818,6 +668,8 @@ test('rendered components resolve every aria-describedby and label[for] without 
 				tagsText = Array.from({ length: 31 }, (_, i) => 'tag-' + i).join(', ');
 				pasteIngredientsOpen = true;
 				pasteIngredientsError = 'Enter at least one valid ingredient with a quantity above zero.';
+				pasteStepsOpen = true;
+				pasteStepsError = 'Enter at least one cooking step.';
 			}
 		});`
 	);
@@ -872,6 +724,10 @@ test('rendered components resolve every aria-describedby and label[for] without 
 		'editor-paste-ingredients-help editor-paste-ingredients-error'
 	);
 	assert.equal(
+		getTagById(editorInvalidTags, 'editor-paste-steps')?.attrs['aria-describedby'],
+		'editor-paste-steps-help editor-paste-steps-error'
+	);
+	assert.equal(
 		getTagById(editorInvalidTags, 'editor-tags')?.attrs['aria-describedby'],
 		'editor-tags-help editor-tags-error'
 	);
@@ -902,6 +758,8 @@ test('rendered components resolve every aria-describedby and label[for] without 
 				tagsText = Array.from({ length: 31 }, (_, i) => 'tag-' + i).join(', ');
 				pasteIngredientsOpen = true;
 				pasteIngredientsError = 'Enter at least one ingredient line to add.';
+				pasteStepsOpen = true;
+				pasteStepsError = 'Enter at least one cooking step.';
 			}
 		});`
 	);
@@ -1653,6 +1511,8 @@ const syncStatusSsrMod = compileServerModule(
 const hookedPageSource = injectScriptHook(rawPageSource, pageHookCode);
 const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPageSource, {
 	...dialogPrimitivesMap,
+	'#lib/components/AccountDialogs.svelte': accountDialogsSsrMod,
+	'#lib/components/HouseholdDialogs.svelte': householdDialogsSsrMod,
 	'#lib/components/FormField.svelte': formFieldMod,
 	'#lib/components/ToggleButton.svelte': noopComponent,
 	'#lib/components/DisclosureButton.svelte': noopComponent,
@@ -1954,10 +1814,9 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		getTagById(stalePlanTags, 'cook-todays-plan')?.attrs['aria-describedby'],
 		'cook-todays-plan-help cook-todays-plan-error'
 	);
-	assert.match(
-		findElementTextById(stalePlanCookHtml, 'cook-todays-plan-error') ?? '',
-		/already marked cooked/i
-	);
+	const stalePlanError = buildIdMap(parseHtml(stalePlanCookHtml)).get('cook-todays-plan-error');
+	assert.ok(stalePlanError);
+	assert.match(collectText(stalePlanError).replace(/\s+/g, ' ').trim(), /already marked cooked/i);
 
 	const householdHtml = renderPageModal((api) => {
 		api.modal = 'household';
@@ -2008,8 +1867,10 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 		'search-query-help search-guest-help'
 	);
 	assert.doesNotMatch(guestEnabledSearchHtml, /BRAVE_SEARCH_API_KEY/);
+	const guestSearchHelp = buildIdMap(parseHtml(guestEnabledSearchHtml)).get('search-guest-help');
+	assert.ok(guestSearchHelp);
 	assert.match(
-		findElementTextById(guestEnabledSearchHtml, 'search-guest-help') ?? '',
+		collectText(guestSearchHelp).replace(/\s+/g, ' ').trim(),
 		/Sign in or create an account to search recipes online/
 	);
 
@@ -2172,6 +2033,8 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/SearchPicker.svelte': { default: noopComponent },
@@ -2335,8 +2198,10 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 			'auth-password-help auth-form-error'
 		);
 		assert.equal(getTagById(serverErrorTags, 'auth-form-error')?.attrs.role, 'alert');
+		const serverAuthError = buildIdMap(parseHtml(serverLoginErrorHtml)).get('auth-form-error');
+		assert.ok(serverAuthError);
 		assert.equal(
-			findElementTextById(serverLoginErrorHtml, 'auth-form-error'),
+			collectText(serverAuthError).replace(/\s+/g, ' ').trim(),
 			'Invalid email or password.'
 		);
 
@@ -2487,8 +2352,10 @@ test('RecipeEditor, RecipeImport, and RecipeDetail validate Source and Source UR
 		}
 	}).body;
 	assertValidRenderedAccessibility(captureErrorHtml, 'RecipeImport blocked link help');
+	const importLinkHelp = buildIdMap(parseHtml(captureErrorHtml)).get('import-link-help');
+	assert.ok(importLinkHelp);
 	assert.match(
-		findElementTextById(captureErrorHtml, 'import-link-help') ?? '',
+		collectText(importLinkHelp).replace(/\s+/g, ' ').trim(),
 		/keep its HTTPS link in Recipe link.*paste the recipe text or attach a screenshot/i
 	);
 
@@ -2877,6 +2744,8 @@ function compileClientScriptModule(
 		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
@@ -3729,6 +3598,8 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/client-sync.ts': syncMod,
+		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
@@ -4048,6 +3919,113 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 				`${surfaceName} missing summary "${expected.summary}" for ${scenario.name}`
 			);
 		}
+	}
+});
+
+test('AccountDialogs and HouseholdDialogs render valid labels, descriptions, and alerts directly', () => {
+	const baseAccountProps = {
+		managedAuth: false,
+		onAuthenticate: () => {},
+		onDeleteAccount: () => {},
+		onRecover: () => {},
+		onOpenRecover: () => {},
+		onToggleAuthMode: () => {}
+	};
+	for (const [label, props] of [
+		[
+			'AccountDialogs(auth:login+resetToken)',
+			{
+				...baseAccountProps,
+				modal: 'auth',
+				authMode: 'login',
+				resetToken: 'tok-123',
+				authEmailError: 'Enter a valid email address.',
+				error: 'Invalid credentials.'
+			}
+		],
+		[
+			'AccountDialogs(recover:cli)',
+			{
+				...baseAccountProps,
+				modal: 'recover',
+				emailDelivery: false,
+				cliRecoverCopied: true,
+				cliRecoverEmailError: 'Enter a valid email address.'
+			}
+		],
+		[
+			'AccountDialogs(reset)',
+			{
+				...baseAccountProps,
+				modal: 'reset',
+				resetPasswordError: 'Use 10 to 128 characters.'
+			}
+		],
+		[
+			'AccountDialogs(delete)',
+			{
+				...baseAccountProps,
+				modal: 'delete',
+				deletePasswordError: 'Enter your password to confirm account deletion.'
+			}
+		]
+	] as const) {
+		const html = render(accountDialogsSsrMod.default, { props }).body;
+		assertValidRenderedAccessibility(html, label);
+	}
+
+	const baseHouseholdProps = {
+		user: { id: 'u-1', name: 'Alex', email: 'alex@example.com', householdId: 'h-1' },
+		members: [
+			{ id: 'u-1', name: 'Alex', email: 'alex@example.com', role: 'owner' },
+			{ id: 'u-2', name: 'Sam', email: 'sam@example.com', role: 'member' }
+		],
+		householdInvites: [{ inviteId: 'inv-1', expiresAt: Date.UTC(2026, 11, 25) }],
+		canManageHousehold: true,
+		inviteCode: 'INV-123',
+		onAskRemoveMember: () => {},
+		onRevokeInvite: () => {},
+		onCreateInvite: () => {},
+		onCopyInvite: () => {},
+		onJoin: () => {},
+		onConfirmJoin: () => {},
+		onOpenLeave: () => {},
+		onCancelSubdialog: () => {},
+		onCancelRemoveMember: () => {},
+		onConfirmRemoveMember: () => {},
+		onLeaveHousehold: () => {},
+		onExportKitchen: () => {}
+	};
+	for (const [label, props] of [
+		[
+			'HouseholdDialogs(household+unsyncedJoin)',
+			{
+				...baseHouseholdProps,
+				modal: 'household',
+				joinCodeError: 'Enter an invitation code.',
+				pendingUnsyncedExit: { kind: 'join' as const }
+			}
+		],
+		[
+			'HouseholdDialogs(confirmJoin+unsyncedJoin)',
+			{
+				...baseHouseholdProps,
+				modal: 'confirmJoin',
+				pendingUnsyncedExit: { kind: 'join' as const, confirmJoinReplace: true }
+			}
+		],
+		[
+			'HouseholdDialogs(leave+unsyncedLeave)',
+			{
+				...baseHouseholdProps,
+				modal: 'leave',
+				pendingUnsyncedExit: { kind: 'leave' as const }
+			}
+		]
+	] as const) {
+		const html = render(householdDialogsSsrMod.default, { props }).body;
+		assertValidRenderedAccessibility(html, label);
+		assert.match(html, /class="unsynced-exit-confirm"/);
 	}
 });
 
@@ -4709,5 +4687,255 @@ test('RecipeImport supports cancellable photo preparation and scopes draft repla
 	} finally {
 		disposePage();
 		pageCompiled.clearTimers();
+	}
+});
+
+test('RecipeEditor and RecipeImport support multi-line step paste, auto-commit unapplied Paste steps on save, surface >40-step paste errors, and preserve six-decimal quantities', async () => {
+	const rawEditorSource = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
+	type StepEditorApi = {
+		readonly draft: Recipe;
+		readonly quantityInputs: string[];
+		pasteStepsText: string;
+		readonly pasteStepsOpen: boolean;
+		readonly pasteStepsError: string;
+		readonly confirmingDiscard: boolean;
+		requestCancel: () => Promise<void>;
+		keepEditing: () => Promise<void>;
+		updateIngredientQuantity: (index: number, raw: string) => void;
+		normalizeIngredientQuantity: (index: number) => void;
+		commitPastedSteps: () => Promise<void>;
+		handleStepPaste: (event: ClipboardEvent, index: number) => Promise<void>;
+		saveDraft: (event: SubmitEvent) => Promise<void>;
+	};
+
+	const editorCompiled = compileClientScriptModule(
+		'src/lib/components/RecipeEditor.svelte',
+		rawEditorSource,
+		`(globalThis as any).__onStepEditorMount?.({
+			get draft() { return draft; },
+			get quantityInputs() { return quantityInputs; },
+			get pasteStepsText() { return pasteStepsText; },
+			set pasteStepsText(v: string) { pasteStepsText = v; },
+			get pasteStepsOpen() { return pasteStepsOpen; },
+			get pasteStepsError() { return pasteStepsError; },
+			get confirmingDiscard() { return confirmingDiscard; },
+			requestCancel,
+			keepEditing,
+			updateIngredientQuantity,
+			normalizeIngredientQuantity,
+			commitPastedSteps,
+			handleStepPaste,
+			saveDraft
+		});`
+	);
+
+	const preciseQuantities = [0.5, 0.333, 0.1254, 0.577325, 0.005, 0.000001];
+	const baseRecipe = structuredClone(createInitialState().recipes[0]);
+	delete baseRecipe.nutritionStale;
+	baseRecipe.ingredients = preciseQuantities.map((quantity, i) => ({
+		name: `spice-${i + 1}`,
+		quantity,
+		unit: 'tsp'
+	}));
+	baseRecipe.steps = [''];
+
+	let cancelledCount = 0;
+	const savedEditorRecipes: Recipe[] = [];
+	let editorApi!: StepEditorApi;
+	editorCompiled.sandbox.__onStepEditorMount = (captured: StepEditorApi) => {
+		editorApi = captured;
+	};
+
+	const disposeEditor = svelteClient.effect_root(() => {
+		editorCompiled.exports.default(
+			{},
+			{
+				recipe: baseRecipe,
+				mode: 'edit',
+				canUploadCover: false,
+				cancel: () => {
+					cancelledCount += 1;
+				},
+				save: (updated: Recipe) => {
+					savedEditorRecipes.push(updated);
+				}
+			}
+		);
+	});
+
+	try {
+		// 1. Typing equivalent '1/2' over 0.5 does not dirty the editor on cancel, whereas unapplied pasteStepsText prompts discard confirmation.
+		editorApi.updateIngredientQuantity(0, '1/2');
+		editorApi.normalizeIngredientQuantity(0);
+		assert.equal(editorApi.quantityInputs[0], '0.5');
+		await editorApi.requestCancel();
+		assert.equal(editorApi.confirmingDiscard, false);
+		assert.equal(cancelledCount, 1);
+
+		editorApi.pasteStepsText = '1. Toast spices.';
+		await editorApi.requestCancel();
+		assert.equal(editorApi.confirmingDiscard, true);
+		assert.equal(cancelledCount, 1);
+		await editorApi.keepEditing();
+		editorApi.pasteStepsText = '';
+
+		// 2. Direct multi-line paste onto a blank step textarea splits into discrete step rows.
+		let stepPastePrevented = false;
+		await editorApi.handleStepPaste(
+			{
+				clipboardData: {
+					getData: (type: string) =>
+						type === 'text/plain'
+							? 'Instructions:\n1. Toast whole spices.\n2) Grind and stir into warm oil.'
+							: ''
+				},
+				preventDefault: () => {
+					stepPastePrevented = true;
+				}
+			} as unknown as ClipboardEvent,
+			0
+		);
+		assert.equal(stepPastePrevented, true);
+		assert.deepEqual(editorApi.draft.steps, [
+			'Toast whole spices.',
+			'Grind and stir into warm oil.'
+		]);
+
+		// 3. Over-40 pasted steps in Paste steps disclosure blocks saveDraft and surfaces explicit error.
+		editorApi.pasteStepsText = Array.from(
+			{ length: 40 },
+			(_, i) => `${i + 1}. Extra ${i + 1}`
+		).join('\n');
+		await editorApi.saveDraft({ preventDefault: () => {} } as SubmitEvent);
+		assert.equal(savedEditorRecipes.length, 0);
+		assert.equal(editorApi.pasteStepsOpen, true);
+		assert.equal(editorApi.pasteStepsError, 'Use 40 steps or fewer.');
+
+		// 4. Valid unapplied pasteStepsText auto-commits on saveDraft while preserving exact six-decimal quantities and non-stale nutrition.
+		editorApi.pasteStepsText = '3. Garnish with cilantro.';
+		await editorApi.saveDraft({ preventDefault: () => {} } as SubmitEvent);
+		assert.equal(savedEditorRecipes.length, 1);
+		assert.equal(Boolean(savedEditorRecipes[0].nutritionStale), false);
+		assert.deepEqual(
+			savedEditorRecipes[0].ingredients.map((item) => item.quantity),
+			preciseQuantities
+		);
+		assert.deepEqual(savedEditorRecipes[0].steps, [
+			'Toast whole spices.',
+			'Grind and stir into warm oil.',
+			'Garnish with cilantro.'
+		]);
+	} finally {
+		disposeEditor();
+		editorCompiled.clearTimers();
+	}
+
+	// 5. RecipeImport review supports direct multi-line step paste and commitPastedSteps.
+	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	type StepImportApi = {
+		pasteStepsText: string;
+		readonly pasteStepsOpen: boolean;
+		readonly pasteStepsError: string;
+		hasUnappliedInput: () => boolean;
+		setDraftFormEl: (el: HTMLFormElement) => void;
+		commitPastedSteps: () => Promise<void>;
+		handleStepPaste: (event: ClipboardEvent, index: number) => Promise<void>;
+		saveDraft: (event: SubmitEvent) => Promise<void>;
+	};
+	const importCompiled = compileClientScriptModule(
+		'src/lib/components/RecipeImport.svelte',
+		rawImportSource,
+		`(globalThis as any).__onStepImportMount?.({
+			get pasteStepsText() { return pasteStepsText; },
+			set pasteStepsText(v: string) { pasteStepsText = v; },
+			get pasteStepsOpen() { return pasteStepsOpen; },
+			get pasteStepsError() { return pasteStepsError; },
+			hasUnappliedInput,
+			setDraftFormEl: (el: HTMLFormElement) => { draftFormEl = el; },
+			commitPastedSteps,
+			handleStepPaste,
+			saveDraft
+		});`
+	);
+
+	const importDraft = structuredClone(createInitialState().recipes[0]);
+	importDraft.steps = [''];
+	const session: importSessionMod.ImportSession = {
+		...importSessionMod.emptyImportSession(),
+		draft: importDraft,
+		baseline: recipeDraftMod.createDraftBaseline(importDraft),
+		reviewingDraft: true
+	};
+	const savedImportRecipes: Recipe[] = [];
+	let importApi!: StepImportApi;
+	importCompiled.sandbox.__onStepImportMount = (captured: StepImportApi) => {
+		importApi = captured;
+	};
+	const disposeImport = svelteClient.effect_root(() => {
+		importCompiled.exports.default(
+			{},
+			{
+				session,
+				canUploadCover: false,
+				capture: async () => null,
+				save: (recipe: Recipe) => {
+					savedImportRecipes.push(recipe);
+				},
+				dictate: () => {}
+			}
+		);
+	});
+	try {
+		const focusedStepIndices: number[] = [];
+		importApi.setDraftFormEl({
+			querySelectorAll: (selector: string) =>
+				selector === '.draft-step'
+					? Array.from({ length: 5 }, (_, rowIdx) => ({
+							scrollIntoView: () => {},
+							querySelector: (inner: string) =>
+								inner === 'textarea'
+									? {
+											scrollIntoView: () => {},
+											focus: () => {
+												focusedStepIndices.push(rowIdx);
+											}
+										}
+									: null
+						}))
+					: []
+		} as unknown as HTMLFormElement);
+
+		await importApi.handleStepPaste(
+			{
+				clipboardData: {
+					getData: (type: string) =>
+						type === 'text/plain' ? '[Method]\n1. Whisk marinade.\n2. Bake 20 minutes.' : ''
+				},
+				preventDefault: () => {}
+			} as unknown as ClipboardEvent,
+			0
+		);
+		assert.deepEqual(session.draft?.steps, ['Whisk marinade.', 'Bake 20 minutes.']);
+		assert.deepEqual(focusedStepIndices, [0]);
+
+		assert.equal(importApi.hasUnappliedInput(), false);
+		importApi.pasteStepsText = '3. Rest 5 minutes.';
+		assert.equal(importApi.hasUnappliedInput(), true);
+		await importApi.commitPastedSteps();
+		assert.equal(importApi.hasUnappliedInput(), false);
+		assert.deepEqual(focusedStepIndices, [0, 2]);
+
+		importApi.pasteStepsText = '4. Slice and serve.';
+		await importApi.saveDraft({ preventDefault: () => {} } as SubmitEvent);
+		assert.equal(savedImportRecipes.length, 1);
+		assert.deepEqual(savedImportRecipes[0].steps, [
+			'Whisk marinade.',
+			'Bake 20 minutes.',
+			'Rest 5 minutes.',
+			'Slice and serve.'
+		]);
+	} finally {
+		disposeImport();
+		importCompiled.clearTimers();
 	}
 });
