@@ -1,4 +1,10 @@
-import { randomBytes, scrypt as scryptCallback, createHash, timingSafeEqual } from 'node:crypto';
+import {
+	createHash,
+	hash,
+	randomBytes,
+	scrypt as scryptCallback,
+	timingSafeEqual
+} from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -175,23 +181,64 @@ if (!sessionColumns.some((column) => column.name === 'client_id')) {
 
 const id = () => randomBytes(16).toString('hex');
 const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
-const PASSWORD_RESET_TOKEN_SALT = Buffer.from('flavorithm:password-reset-token:v1');
-async function hashPasswordResetToken(token: string): Promise<string> {
-	return (await deriveScrypt(token, PASSWORD_RESET_TOKEN_SALT, 32)).toString('hex');
+const RESET_TOKEN_V2_PREFIX = 'v2:';
+const RESET_TOKEN_V2_DOMAIN = 'flavorithm:reset-token:v2:';
+function hashResetToken(token: string): string {
+	return `${RESET_TOKEN_V2_PREFIX}${hash('sha256', `${RESET_TOKEN_V2_DOMAIN}${token}`, 'hex')}`;
+}
+
+const LEGACY_RESET_TOKEN_SALT = Buffer.from('flavorithm:password-reset-token:v1');
+async function deriveLegacyResetTokenHash(token: string): Promise<string> {
+	return (await deriveScrypt(token, LEGACY_RESET_TOKEN_SALT, 32)).toString('hex');
+}
+
+const MAX_CONCURRENT_SCRYPT = 2;
+let activeScryptJobs = 0;
+let pumpingScryptQueue = false;
+const scryptQueue: Array<() => void> = [];
+
+function pumpScryptQueue(): void {
+	if (pumpingScryptQueue) return;
+	pumpingScryptQueue = true;
+	try {
+		while (activeScryptJobs < MAX_CONCURRENT_SCRYPT && scryptQueue.length > 0) {
+			const next = scryptQueue.shift()!;
+			activeScryptJobs += 1;
+			next();
+		}
+	} finally {
+		pumpingScryptQueue = false;
+	}
 }
 
 function deriveScrypt(password: string, salt: Buffer, length: number): Promise<Buffer> {
 	return new Promise((resolve, reject) => {
-		scryptCallback(
-			password,
-			salt,
-			length,
-			{ N: 16_384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 },
-			(error, derived) => {
-				if (error) reject(error);
-				else resolve(derived);
+		scryptQueue.push(() => {
+			let released = false;
+			const releaseSlot = () => {
+				if (released) return;
+				released = true;
+				activeScryptJobs -= 1;
+				pumpScryptQueue();
+			};
+			try {
+				scryptCallback(
+					password,
+					salt,
+					length,
+					{ N: 16_384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 },
+					(error, derived) => {
+						releaseSlot();
+						if (error) reject(error);
+						else resolve(derived);
+					}
+				);
+			} catch (error) {
+				releaseSlot();
+				reject(error);
 			}
-		);
+		});
+		pumpScryptQueue();
 	});
 }
 
@@ -873,8 +920,14 @@ export async function issuePasswordReset(
 	emailInput: string
 ): Promise<{ email: string; token: string } | null> {
 	const email = emailInput.trim().toLowerCase();
+	const candidate = db
+		.prepare('SELECT id, email, sso_only FROM users WHERE email = ?')
+		.get(email) as { id: string; email: string; sso_only: number } | undefined;
+	if (!candidate || candidate.sso_only) {
+		return null;
+	}
 	const token = randomBytes(32).toString('base64url');
-	const tokenHash = await hashPasswordResetToken(token);
+	const tokenHash = hashResetToken(token);
 	const now = Date.now();
 	db.exec('BEGIN IMMEDIATE');
 	try {
@@ -903,24 +956,37 @@ export async function resetUserPassword(token: string, password: string): Promis
 		throw new ApiError(400, invalidResetMessage);
 	}
 	assertPasswordLength(password, invalidResetMessage);
-	const tokenHash = await hashPasswordResetToken(token);
+	let matchedHash = hashResetToken(token);
 	const now = Date.now();
-	const existing = db
-		.prepare(
-			`SELECT password_reset_tokens.user_id, users.sso_only
-			 FROM password_reset_tokens JOIN users ON users.id = password_reset_tokens.user_id
-			 WHERE password_reset_tokens.token_hash = ? AND password_reset_tokens.expires_at > ?`
-		)
-		.get(tokenHash, now) as { user_id: string; sso_only: number } | undefined;
+	const lookupResetRow = db.prepare(
+		`SELECT password_reset_tokens.user_id, users.sso_only
+		 FROM password_reset_tokens JOIN users ON users.id = password_reset_tokens.user_id
+		 WHERE password_reset_tokens.token_hash = ? AND password_reset_tokens.expires_at > ?`
+	);
+	let existing = lookupResetRow.get(matchedHash, now) as
+		{ user_id: string; sso_only: number } | undefined;
+	if (!existing) {
+		const hasUnexpiredLegacyRow = db
+			.prepare(
+				`SELECT 1 FROM password_reset_tokens
+				 WHERE expires_at > ? AND token_hash NOT LIKE 'v2:%'
+				 LIMIT 1`
+			)
+			.get(now);
+		if (hasUnexpiredLegacyRow) {
+			matchedHash = await deriveLegacyResetTokenHash(token);
+			existing = lookupResetRow.get(matchedHash, Date.now()) as
+				{ user_id: string; sso_only: number } | undefined;
+		}
+	}
 	if (!existing || existing.sso_only) throw new ApiError(400, invalidResetMessage);
 	const passwordHash = await passwordDigest(password);
 
 	db.exec('BEGIN IMMEDIATE');
 	try {
-		const current = db
-			.prepare('SELECT user_id FROM password_reset_tokens WHERE token_hash = ? AND expires_at > ?')
-			.get(tokenHash, Date.now()) as { user_id: string } | undefined;
-		if (!current || current.user_id !== existing.user_id) {
+		const current = lookupResetRow.get(matchedHash, Date.now()) as
+			{ user_id: string; sso_only: number } | undefined;
+		if (!current || current.user_id !== existing.user_id || current.sso_only) {
 			throw new ApiError(400, invalidResetMessage);
 		}
 		db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(

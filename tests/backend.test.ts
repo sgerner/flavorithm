@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHook } from 'node:async_hooks';
+import { createHash, hash, randomBytes, scrypt as scryptCallback } from 'node:crypto';
 import { test } from 'node:test';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
@@ -1118,4 +1119,246 @@ test('pre-deploy SHA-256 password reset token rows are rejected with invalid or 
 			(error as { status?: number }).status === 400 &&
 			/invalid or expired/i.test(String((error as { message?: string }).message))
 	);
+});
+
+async function measureScryptRequests<T>(
+	fn: () => Promise<T>
+): Promise<{ result: T; total: number; peak: number }> {
+	let active = 0;
+	let peak = 0;
+	let total = 0;
+	const activeIds = new Set<number>();
+	const hook = createHook({
+		init(asyncId, type) {
+			if (type === 'SCRYPTREQUEST') {
+				total += 1;
+				active += 1;
+				activeIds.add(asyncId);
+				if (active > peak) peak = active;
+			}
+		},
+		before(asyncId) {
+			if (activeIds.delete(asyncId)) {
+				active -= 1;
+			}
+		},
+		destroy(asyncId) {
+			if (activeIds.delete(asyncId)) {
+				active -= 1;
+			}
+		}
+	});
+	hook.enable();
+	try {
+		const result = await fn();
+		return { result, total, peak };
+	} finally {
+		hook.disable();
+	}
+}
+
+function deriveTestV1ResetHash(token: string): Promise<string> {
+	return new Promise((resolve, reject) => {
+		scryptCallback(
+			token,
+			Buffer.from('flavorithm:password-reset-token:v1'),
+			32,
+			{ N: 16_384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 },
+			(error, derived) => {
+				if (error) reject(error);
+				else resolve(derived.toString('hex'));
+			}
+		);
+	});
+}
+
+test('password reset uses zero-scrypt v2 digests, skips unknown and SSO users, honors unexpired v1 links, and rejects raw SHA-256 rows', async () => {
+	const db = backend.getDatabase();
+	const localAccount = await backend.registerUser(
+		'Reset V2 User',
+		'reset-v2-user@example.com',
+		'initial v2 reset password'
+	);
+	const extraAccount = await backend.registerUser(
+		'Reset V1 User',
+		'reset-v1-user@example.com',
+		'initial v1 reset password'
+	);
+	const ssoUser = backend.resolveExternalIdentity({
+		issuer: 'https://idp.example.com',
+		subject: 'reset-sso-skip',
+		email: 'reset-sso-skip@example.com',
+		name: 'Reset SSO User',
+		emailVerified: true
+	});
+
+	// Clear any prior test rows so legacy fallback assertions start from a known table state.
+	db.prepare('DELETE FROM password_reset_tokens').run();
+
+	const legacyProbePlan = db
+		.prepare(
+			`EXPLAIN QUERY PLAN SELECT 1 FROM password_reset_tokens
+			 WHERE expires_at > ? AND token_hash NOT LIKE 'v2:%'
+			 LIMIT 1`
+		)
+		.all() as Array<{ detail: string }>;
+	assert.equal(
+		legacyProbePlan.some((step) =>
+			step.detail.includes('SEARCH password_reset_tokens USING INDEX password_reset_expiry_idx')
+		),
+		true,
+		`Expected password_reset_expiry_idx search plan: ${JSON.stringify(legacyProbePlan)}`
+	);
+	for (const step of legacyProbePlan) {
+		assert.doesNotMatch(step.detail, /\bSCAN\b/);
+	}
+
+	const unknownIssue = await measureScryptRequests(() =>
+		backend.issuePasswordReset('nonexistent-reset-user@example.com')
+	);
+	assert.equal(unknownIssue.result, null);
+	assert.equal(unknownIssue.total, 0);
+
+	const ssoIssue = await measureScryptRequests(() => backend.issuePasswordReset(ssoUser.email));
+	assert.equal(ssoIssue.result, null);
+	assert.equal(ssoIssue.total, 0);
+	assert.equal(
+		(db.prepare('SELECT COUNT(*) AS count FROM password_reset_tokens').get() as { count: number })
+			.count,
+		0
+	);
+
+	const v2Issued = await measureScryptRequests<{ email: string; token: string } | null>(() =>
+		backend.issuePasswordReset('  RESET-V2-USER@EXAMPLE.COM  ')
+	);
+	assert.equal(v2Issued.total, 0);
+	assert.ok(v2Issued.result);
+	const storedV2Row = db
+		.prepare('SELECT token_hash FROM password_reset_tokens WHERE user_id = ?')
+		.get(localAccount.user.id) as { token_hash: string } | undefined;
+	assert.ok(storedV2Row);
+	assert.match(storedV2Row.token_hash, /^v2:[0-9a-f]{64}$/);
+	assert.notEqual(
+		storedV2Row.token_hash,
+		`v2:${hash('sha256', v2Issued.result.token, 'hex')}`,
+		'v2 reset digests must be domain-separated from unprefixed SHA-256'
+	);
+	assert.notEqual(
+		storedV2Row.token_hash,
+		createHash('sha256').update(v2Issued.result.token).digest('hex')
+	);
+
+	// Expired legacy v1 rows must not trigger scrypt fallback on invalid reset tokens.
+	const expiredV1Token = randomBytes(32).toString('base64url');
+	const expiredV1Hash = await deriveTestV1ResetHash(expiredV1Token);
+	const now = Date.now();
+	db.prepare(
+		'INSERT INTO password_reset_tokens(token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
+	).run(expiredV1Hash, extraAccount.user.id, now - 5_000, now - 65_000);
+
+	const invalidAttempt = await measureScryptRequests(() =>
+		assert.rejects(
+			() =>
+				backend.resetUserPassword(
+					randomBytes(32).toString('base64url'),
+					'valid replacement password'
+				),
+			{ status: 400 }
+		)
+	);
+	assert.equal(invalidAttempt.total, 0);
+
+	const expiredV1Attempt = await measureScryptRequests(() =>
+		assert.rejects(() => backend.resetUserPassword(expiredV1Token, 'valid replacement password'), {
+			status: 400
+		})
+	);
+	assert.equal(expiredV1Attempt.total, 0);
+
+	// Valid v2 reset runs scrypt once for the new password digest and zero times for token lookup.
+	const v2Completion = await measureScryptRequests(() =>
+		backend.resetUserPassword(v2Issued.result!.token, 'rotated v2 account password')
+	);
+	assert.equal(v2Completion.total, 1);
+	assert.equal(backend.getUserFromSession(localAccount.token), null);
+	assert.equal(
+		(await backend.loginUser(localAccount.user.email, 'rotated v2 account password')).user.id,
+		localAccount.user.id
+	);
+
+	// Unexpired pre-deploy v1 rows still succeed via fallback while raw unsalted SHA-256 rows fail.
+	db.prepare('DELETE FROM password_reset_tokens').run();
+	const activeV1Token = randomBytes(32).toString('base64url');
+	const activeV1Hash = await deriveTestV1ResetHash(activeV1Token);
+	const rawShaToken = randomBytes(32).toString('base64url');
+	const rawShaHash = createHash('sha256').update(rawShaToken).digest('hex');
+	const freshNow = Date.now();
+	db.prepare(
+		'INSERT INTO password_reset_tokens(token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
+	).run(activeV1Hash, extraAccount.user.id, freshNow + 60 * 60 * 1000, freshNow);
+	db.prepare(
+		'INSERT INTO password_reset_tokens(token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
+	).run(rawShaHash, localAccount.user.id, freshNow + 60 * 60 * 1000, freshNow);
+
+	await assert.rejects(
+		() => backend.resetUserPassword(rawShaToken, 'rejected raw sha256 password'),
+		{ status: 400 }
+	);
+
+	const v1Completion = await measureScryptRequests(() =>
+		backend.resetUserPassword(activeV1Token, 'rotated v1 fallback password')
+	);
+	assert.equal(v1Completion.total, 2);
+	assert.equal(backend.getUserFromSession(extraAccount.token), null);
+	assert.equal(
+		(await backend.loginUser(extraAccount.user.email, 'rotated v1 fallback password')).user.id,
+		extraAccount.user.id
+	);
+	db.prepare('DELETE FROM password_reset_tokens WHERE token_hash = ?').run(rawShaHash);
+});
+
+test('deriveScrypt caps concurrent scrypt jobs at two in FIFO order and releases slots on errors', async () => {
+	const target = await backend.registerUser(
+		'Queue Target',
+		'queue-target@example.com',
+		'queue target password'
+	);
+	const corruptUser = await backend.registerUser(
+		'Corrupt Hash User',
+		'corrupt-hash@example.com',
+		'corrupt initial password'
+	);
+	backend
+		.getDatabase()
+		.prepare('UPDATE users SET password_hash = ? WHERE id = ?')
+		.run('scrypt$16384$8$1$Y29ycnVwdC1zYWx0$AAA', corruptUser.user.id);
+
+	const completionOrder: number[] = [];
+	const burst = await measureScryptRequests(async () => {
+		const tasks = Array.from({ length: 8 }, (_, index) =>
+			(index % 3 === 0
+				? backend.loginUser(target.user.email, 'queue target password')
+				: index % 3 === 1
+					? backend.loginUser(`unknown-queue-${index}@example.com`, 'wrong password attempt')
+					: backend.loginUser(corruptUser.user.email, 'corrupt initial password')
+			).then(
+				() => {
+					completionOrder.push(index);
+				},
+				() => {
+					completionOrder.push(index);
+				}
+			)
+		);
+		await Promise.all(tasks);
+	});
+
+	assert.equal(burst.total, 8);
+	assert.equal(burst.peak, 2);
+	assert.equal(completionOrder.length, 8);
+	// Pairs complete in bounded two-wide waves rather than all 8 racing at once; follow-up login still works.
+	assert.ok(completionOrder.indexOf(0) < completionOrder.indexOf(6));
+	assert.ok(completionOrder.indexOf(1) < completionOrder.indexOf(7));
+	const followUp = await backend.loginUser(target.user.email, 'queue target password');
+	assert.equal(followUp.user.id, target.user.id);
 });
