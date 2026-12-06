@@ -1,15 +1,24 @@
+import { createLabelDisambiguator, prefixSafeLabel } from './aria-labels.ts';
 import { escapeSelectorValue } from './focus.ts';
 import {
 	CANONICAL_PANTRY_CATEGORIES,
 	countRemainingShoppingItems,
+	createShoppingAttributionIndex,
+	deriveShoppingItemAttribution,
 	expiryStatus,
 	filterShoppingItems,
+	formatMealPlanScopeDateLabel,
+	isClearableShoppingScope,
+	listShoppingSourceScopes,
+	MANUAL_SHOPPING_SCOPE,
 	MIN_SHOPPING_QUANTITY,
 	normalizePantryDraft,
 	normalizeShoppingItem,
 	promoteSampleIngredient,
 	resolvePantryRestockBaseline,
 	resolveShoppingFilter,
+	resolveShoppingRecipeScope,
+	resolveShoppingSourceFilter,
 	snapshotShoppingItem,
 	type ExpiryStatus,
 	type PantryCategoryOption,
@@ -17,21 +26,37 @@ import {
 	type PantrySort,
 	type PantryStockFilter,
 	type PantryStockSummary,
+	type ShoppingAttributionIndex,
+	type ShoppingDishLink,
 	type ShoppingFilter,
+	type ShoppingItemAttribution,
 	type ShoppingItemDraft,
-	type ShoppingItemSnapshot
+	type ShoppingItemSnapshot,
+	type ShoppingSourceScopeOption
 } from './kitchen-workflows.ts';
 import { MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
-import type { Ingredient, ShoppingItem } from './types.ts';
+import type { Ingredient, Meal, Recipe, ShoppingItem } from './types.ts';
 import { parseQuickShoppingItems } from './voice-capture.ts';
 
 export {
 	countRemainingShoppingItems,
+	createShoppingAttributionIndex,
+	deriveShoppingItemAttribution,
 	filterShoppingItems,
+	formatMealPlanScopeDateLabel,
+	isClearableShoppingScope,
+	listShoppingSourceScopes,
+	MANUAL_SHOPPING_SCOPE,
 	MIN_SHOPPING_QUANTITY,
 	MAX_SHOPPING_QUANTITY,
 	resolveShoppingFilter,
-	type ShoppingFilter
+	resolveShoppingRecipeScope,
+	resolveShoppingSourceFilter,
+	type ShoppingAttributionIndex,
+	type ShoppingDishLink,
+	type ShoppingFilter,
+	type ShoppingItemAttribution,
+	type ShoppingSourceScopeOption
 };
 
 export const DEFAULT_PANTRY_CATEGORY_SUGGESTIONS = CANONICAL_PANTRY_CATEGORIES;
@@ -58,6 +83,12 @@ export function buildPantryStockOptions(summary: PantryStockSummary): PantryStoc
 }
 
 export type ShoppingDraftWithId = ShoppingItemDraft & { id: string };
+
+export type ShoppingViewRow = {
+	item: ShoppingItem;
+	attribution: ShoppingItemAttribution;
+	dishes: Array<ShoppingDishLink & { ariaLabel: string }>;
+};
 
 export type PantryExpiryOption = {
 	id: 'all' | 'soon' | 'expired';
@@ -225,9 +256,36 @@ export function shoppingProgressPercent(checkedCount: number, totalCount: number
 }
 
 export function shoppingSourceLabel(sourceKey?: string): string {
-	if (sourceKey?.startsWith('recipe:')) return 'Recipe';
-	if (sourceKey?.startsWith('week:') || sourceKey?.startsWith('range:')) return 'Meal plan';
+	if (!sourceKey) return 'Added by you';
+	if (sourceKey.startsWith('week:') || sourceKey.startsWith('range:')) return 'Meal plan';
+	if (sourceKey.startsWith('recipe:')) return 'Recipe';
 	return 'Added by you';
+}
+
+export function buildVisibleShoppingRows(
+	visibleShopping: readonly ShoppingItem[],
+	recipesById: ReadonlyMap<string, Pick<Recipe, 'id' | 'title' | 'ingredients'>>,
+	meals: readonly Meal[],
+	attributionIndex: ShoppingAttributionIndex,
+	editingId: string,
+	editingDraftId?: string
+): ShoppingViewRow[] {
+	const nextDishLabel = createLabelDisambiguator();
+	return visibleShopping.map((item) => {
+		const attribution = deriveShoppingItemAttribution(item, recipesById, meals, attributionIndex);
+		const isEditing = Boolean(editingId && editingId === item.id && editingDraftId === item.id);
+		const dishes = isEditing
+			? []
+			: attribution.dishes.map((dish) => ({
+					...dish,
+					ariaLabel: nextDishLabel(prefixSafeLabel(dish.title, undefined, `for ${item.name}`))
+				}));
+		return {
+			item,
+			attribution,
+			dishes
+		};
+	});
 }
 
 export function commitShoppingDraft(

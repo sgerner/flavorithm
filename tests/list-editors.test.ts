@@ -253,6 +253,7 @@ test('ShoppingView SSR renders min="0.000001" and step="any" on inline quantity 
 		'svelte/internal/disclose-version': {},
 		'svelte/internal/server': svelteServer,
 		'@lucide/svelte': iconProxy,
+		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/domain.ts': domainMod,
 		'#lib/focus.ts': focusMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
@@ -276,7 +277,12 @@ test('ShoppingView SSR renders min="0.000001" and step="any" on inline quantity 
 		Array,
 		Object,
 		Math,
-		JSON
+		JSON,
+		Date,
+		Intl,
+		Map,
+		Set,
+		RegExp
 	};
 	sandbox.globalThis = sandbox;
 	runInNewContext(cjs, sandbox);
@@ -628,6 +634,8 @@ test('+page.svelte auto-saves pantryDraft on startPantryEdit row switch and befo
 		'#lib/components/ToggleButton.svelte': { default: noopComponent },
 		'#lib/components/DisclosureButton.svelte': { default: noopComponent },
 		'#lib/components/ModalDialog.svelte': { default: noopComponent },
+		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
 		'#lib/components/MobileDrawer.svelte': { default: noopComponent },
 		'#lib/components/HostAIDefault.svelte': { default: noopComponent },
 		'#lib/components/AIConnection.svelte': { default: noopComponent },

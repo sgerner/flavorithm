@@ -8,6 +8,7 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync
 } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -15,6 +16,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import {
 	validateCronExpression,
 	validateDependabotYaml,
@@ -264,6 +266,7 @@ async function withMockApis<T>(
 async function runGate(options: {
 	event?: unknown;
 	env?: Record<string, string | undefined>;
+	entryPath?: string;
 }): Promise<{ status: number | null; stdout: string; stderr: string; outputFile: string }> {
 	const directory = mkdtempSync(join(tmpdir(), 'flavorithm-publish-gate-'));
 	const eventPath = join(directory, 'event.json');
@@ -292,10 +295,14 @@ async function runGate(options: {
 			stdout: string;
 			stderr: string;
 		}>((resolveRun, rejectRun) => {
-			const child = spawn(process.execPath, ['--experimental-strip-types', scriptPath], {
-				env: childEnv,
-				stdio: ['ignore', 'pipe', 'pipe']
-			});
+			const child = spawn(
+				process.execPath,
+				['--experimental-strip-types', options.entryPath ?? scriptPath],
+				{
+					env: childEnv,
+					stdio: ['ignore', 'pipe', 'pipe']
+				}
+			);
 			let out = '';
 			let err = '';
 			child.stdout.setEncoding('utf8');
@@ -312,6 +319,57 @@ async function runGate(options: {
 		rmSync(directory, { recursive: true, force: true });
 	}
 }
+
+test('publish gate skips main() on module import and executes main() when invoked via a symlink', async () => {
+	const scriptUrl = pathToFileURL(scriptPath).href;
+	const importProbe = spawnSync(
+		process.execPath,
+		[
+			'--input-type=module',
+			'-e',
+			`const mod = await import(${JSON.stringify(scriptUrl)});
+			if (typeof mod.verifyPublishGates !== 'function') {
+				throw new Error('Expected verifyPublishGates export');
+			}`
+		],
+		{
+			encoding: 'utf8',
+			env: { ...process.env, GITHUB_TOKEN: '' }
+		}
+	);
+	assert.equal(importProbe.status, 0, importProbe.stderr);
+	assert.equal(importProbe.stdout, '');
+	assert.equal(importProbe.stderr, '');
+
+	const symlinkDir = mkdtempSync(join(tmpdir(), 'flavorithm-publish-gate-symlink-'));
+	const symlinkEntry = join(symlinkDir, 'verify-publish-gates-link.mjs');
+	symlinkSync(scriptPath, symlinkEntry);
+	try {
+		await withMockApis(
+			{
+				pages: [[makeRun('CI'), makeRun('Security')]],
+				ghcrManifestStatus: 404
+			},
+			async ({ baseUrl, requests }) => {
+				const result = await runGate({
+					entryPath: symlinkEntry,
+					event: buildEvent(),
+					env: {
+						GITHUB_API_URL: baseUrl,
+						GHCR_URL: baseUrl
+					}
+				});
+
+				assert.equal(result.status, 0, result.stderr);
+				assert.equal(result.outputFile, `ready=true\ncommit_sha=${defaultSha}\n`);
+				assert.match(result.stdout, /ready=true/);
+				assert.equal(requests.length, 3);
+			}
+		);
+	} finally {
+		rmSync(symlinkDir, { recursive: true, force: true });
+	}
+});
 
 test('publish gate sets ready=true when CI and Security succeeded and GHCR lacks the commit tag', async () => {
 	const mixedCaseRepo = 'Sgerner/Flavorithm';
