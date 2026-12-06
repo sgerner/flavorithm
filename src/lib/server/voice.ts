@@ -253,7 +253,7 @@ export async function transcribeVoice(form: FormData, fetcher: typeof fetch, sig
 	if (provider !== 'local' && !key.trim())
 		throw new ApiError(400, 'Enter a voice API key in Settings.');
 	let url: URL;
-	let body: BodyInit;
+	let body: Blob | FormData;
 	const headers = new Headers();
 	if (provider === 'deepgram') {
 		url = new URL('https://api.deepgram.com/v1/listen');

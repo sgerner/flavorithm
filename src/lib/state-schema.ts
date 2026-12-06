@@ -1,7 +1,6 @@
 import { z } from 'zod';
 import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
-import { COVER_PATH } from '#lib/cover-upload.ts';
-import { MAX_RECIPES } from '#lib/recipe-collection.ts';
+import { COVER_PATH, MAX_RECIPES } from '#lib/domain.ts';
 import type {
 	AppState,
 	Ingredient,
