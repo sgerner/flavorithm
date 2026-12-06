@@ -225,6 +225,7 @@ test('ShoppingView SSR renders min="0.000001" and step="any" on inline quantity 
 			svelte,
 			'svelte/animate': svelteAnimate,
 			'@lucide/svelte': iconProxy,
+			'#lib/aria-labels.ts': ariaLabelsMod,
 			'#lib/domain.ts': domainMod,
 			'#lib/focus.ts': focusMod,
 			'#lib/kitchen-workflows.ts': workflowsMod,
