@@ -572,6 +572,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		set selectedCuisine(v: string) { selectedCuisine = v; },
 		set selectedTags(v: string[]) { selectedTags = v; },
 		set selectedId(v: string | null) { selectedId = v; },
+		set RecipeDetailComponent(v: any) { RecipeDetailComponent = v; },
 		set modal(v: string) { modal = v; },
 		set pantryQuery(v: string) { pantryQuery = v; },
 		set pantryDraft(v: typeof pantryDraft) { pantryDraft = v; }
@@ -591,6 +592,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		selectedCuisine: string;
 		selectedTags: string[];
 		selectedId: string | null;
+		RecipeDetailComponent: any;
 		modal: string;
 		pantryQuery: string;
 		pantryDraft: {
@@ -969,6 +971,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		api.hideConflictingRecipes = true;
 		api.selectedCuisine = 'Mediterranean';
 		api.selectedTags = ['vegetarian'];
+		api.RecipeDetailComponent = RecipeDetailPageServer;
 		api.selectedId = 'med-quick';
 	});
 	const detailIds = assertUniqueIds(multiFilterDetailDoc);
