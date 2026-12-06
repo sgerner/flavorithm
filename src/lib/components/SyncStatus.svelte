@@ -78,6 +78,7 @@
 			category: 'Category',
 			restockQuantity: 'Restock amount',
 			recipeId: 'Recipe',
+			note: 'Note',
 			completedAt: 'Cooking status',
 			leftoverServings: 'Leftovers',
 			title: 'Title',

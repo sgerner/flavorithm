@@ -12,7 +12,7 @@ import * as hasA11yPropMod from '../node_modules/@lucide/svelte/dist/utils/hasA1
 import * as mergeClassesMod from '../node_modules/@lucide/svelte/dist/utils/mergeClasses.js';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
-import { createInitialState } from '../src/lib/data.ts';
+import { createInitialState, createNewUserState } from '../src/lib/data.ts';
 import { applyButlerCommands, resolvePantryUpsertTargetId } from '../src/lib/butler.ts';
 import {
 	MAX_COMMAND_DETAIL_LENGTH,
@@ -3201,6 +3201,47 @@ test('meal.reopen formats action cards and previews, groups with recipe updates,
 	assert.equal(reopenThenComplete.length, 1);
 });
 
+test('share-plan and export-calendar ui actions build non-destructive cards with explicit verbs and open control routing', () => {
+	const kitchen = createInitialState();
+	const cards = buildButlerActions(
+		[
+			{ type: 'ui', action: 'share-plan' },
+			{ type: 'ui', action: 'export-calendar' }
+		],
+		kitchen
+	);
+	assert.equal(cards.length, 2);
+
+	assert.equal(cards[0]!.label, 'Share meal plan');
+	assert.equal(cards[0]!.title, 'Share meal plan');
+	assert.equal(cards[0]!.summary, 'Share, copy, or download your weekly meal plan.');
+	assert.equal(cards[0]!.destructive, false);
+	assert.doesNotMatch(cards[0]!.label, /^Open /);
+	assert.equal(
+		cards[0]!.details[0],
+		'Share meal plan: Share, copy, or download your weekly meal plan.'
+	);
+
+	assert.equal(cards[1]!.label, 'Export calendar');
+	assert.equal(cards[1]!.title, 'Export calendar');
+	assert.equal(cards[1]!.summary, 'Download your weekly meal plan as an iCalendar (.ics) file.');
+	assert.equal(cards[1]!.destructive, false);
+	assert.doesNotMatch(cards[1]!.label, /^Open /);
+	assert.equal(
+		cards[1]!.details[0],
+		'Export calendar: Download your weekly meal plan as an iCalendar (.ics) file.'
+	);
+
+	assert.deepEqual(resolveButlerControlTarget('share-plan'), {
+		kind: 'open',
+		target: 'share-plan'
+	});
+	assert.deepEqual(resolveButlerControlTarget('export-calendar'), {
+		kind: 'open',
+		target: 'export-calendar'
+	});
+});
+
 test('recipe-scoped shopping.generate groups under recipe:<id> and formats recipe title and servings', () => {
 	const kitchen = createInitialState();
 	const first = structuredClone(kitchen.recipes[0]!);
@@ -3347,4 +3388,48 @@ test('applied recipe.upsert cards render disambiguated Open recipe buttons next 
 	assert.equal(openButtons[0][2].trim(), 'Open recipe');
 	assert.equal(openButtons[1][1], 'Open recipe: Herb Risotto (2)');
 	assert.equal(openButtons[1][2].trim(), 'Open recipe');
+});
+
+test('buildButlerActions and previewButlerCommand format note-only meal.upsert and meal.delete cards cleanly', () => {
+	const now = new Date('2026-12-06T12:00:00Z');
+	const kitchen = createNewUserState();
+	const upsertCmd = {
+		type: 'meal.upsert' as const,
+		meal: {
+			id: 'note-1',
+			date: '2026-12-08',
+			slot: 'Dinner' as const,
+			note: 'Thai takeout'
+		}
+	};
+
+	const [planCard] = buildButlerActions([upsertCmd], kitchen, now);
+	assert.equal(planCard.label, 'Schedule note');
+	assert.equal(planCard.title, 'Thai takeout');
+	assert.equal(planCard.summary, 'Dinner · 2026-12-08');
+	assert.equal(
+		previewButlerCommand(upsertCmd, kitchen, [upsertCmd]),
+		'Thai takeout\nMeal: Dinner · 2026-12-08'
+	);
+
+	const withNote = applyButlerCommands(kitchen, [upsertCmd], now).state;
+	const updateCmd = {
+		type: 'meal.upsert' as const,
+		meal: {
+			id: 'note-1',
+			date: '2026-12-09',
+			slot: 'Lunch' as const,
+			note: 'Dinner at Sam’s'
+		}
+	};
+	const [updateCard] = buildButlerActions([updateCmd], withNote, now);
+	assert.equal(updateCard.label, 'Update note');
+	assert.equal(updateCard.title, 'Dinner at Sam’s');
+	assert.equal(updateCard.summary, 'Lunch · 2026-12-09');
+
+	const deleteCmd = { type: 'meal.delete' as const, id: 'note-1' };
+	const [deleteCard] = buildButlerActions([deleteCmd], withNote, now);
+	assert.equal(deleteCard.label, 'Remove note');
+	assert.equal(deleteCard.title, 'Thai takeout');
+	assert.equal(deleteCard.summary, 'Dinner · 2026-12-08');
 });

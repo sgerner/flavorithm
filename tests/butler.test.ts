@@ -4,7 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { z } from 'zod';
-import { createInitialState } from '../src/lib/data.ts';
+import { createInitialState, createNewUserState } from '../src/lib/data.ts';
+import type { AppState, Recipe } from '../src/lib/types.ts';
 import {
 	applyButlerCommands,
 	ButlerCommandSchema,
@@ -2512,7 +2513,7 @@ test('shopping.generate validates custom date ranges (1..31 days), preserves JSO
 		6
 	);
 
-	// Overlapping range:* scopes stay independent from week:* and recipe:* scopes, and moving a meal out of an active range shrinks it without synthesizing week:*
+	// Explicit shopping.generate supersedes intersecting range:* scopes while keeping recipe:* and historical checked scopes independent, and moving a meal out of an active range shrinks it without synthesizing week:*
 	const overlapping = applyButlerCommands(
 		{
 			...crossWeek,
@@ -2547,9 +2548,8 @@ test('shopping.generate validates custom date ranges (1..31 days), preserves JSO
 		saturdayNow
 	).state;
 	assert.equal(
-		overlapping.shopping.find((i) => i.sourceKey === 'range:2026-10-24..2026-10-29' && !i.checked)
-			?.quantity,
-		4
+		overlapping.shopping.some((i) => i.sourceKey === 'range:2026-10-24..2026-10-29'),
+		false
 	);
 	assert.equal(
 		overlapping.shopping.find((i) => i.sourceKey === 'range:2026-10-23..2026-10-26' && !i.checked)
@@ -2577,22 +2577,11 @@ test('shopping.generate validates custom date ranges (1..31 days), preserves JSO
 		],
 		saturdayNow
 	).state;
-	// sat-dinner moved out of both ranges to uncovered 2026-10-31:
+	// sat-dinner moved out of range:2026-10-23..2026-10-26 to uncovered 2026-10-31:
 	// - range:2026-10-23..2026-10-26 now has 0 meals -> unchecked row cleared
-	// - range:2026-10-24..2026-10-29 still has thu-dinner (3 - 2 = 1 carrot)
-	// - no week:* scope is synthesized for 2026-10-31
 	// - checked historical purchase, recipe:* item, and unscoped restock item remain intact
 	assert.equal(
 		movedSatOut.shopping.some((i) => i.sourceKey === 'range:2026-10-23..2026-10-26'),
-		false
-	);
-	assert.equal(
-		movedSatOut.shopping.find((i) => i.sourceKey === 'range:2026-10-24..2026-10-29' && !i.checked)
-			?.quantity,
-		1
-	);
-	assert.equal(
-		movedSatOut.shopping.some((i) => i.sourceKey?.startsWith('week:')),
 		false
 	);
 	assert.equal(
@@ -5288,6 +5277,26 @@ test('applyButlerCommands preserves pinned shopping edits and restock floor meta
 	);
 });
 
+test('ButlerCommandSchema accepts share-plan and export-calendar ui actions without mutating kitchen state', () => {
+	const kitchen = createInitialState();
+	assert.equal(ButlerCommandSchema.options.length, 18);
+
+	for (const action of ['share-plan', 'export-calendar'] as const) {
+		const parsed = ButlerCommandSchema.safeParse({ type: 'ui', action });
+		assert.equal(parsed.success, true, `expected ui action ${action} to parse`);
+	}
+
+	const applied = applyButlerCommands(kitchen, [
+		{ type: 'ui', action: 'share-plan' },
+		{ type: 'ui', action: 'export-calendar' }
+	]);
+	assert.deepEqual(applied.state, kitchen);
+	assert.deepEqual(applied.effects, [
+		{ type: 'ui', action: 'share-plan' },
+		{ type: 'ui', action: 'export-calendar' }
+	]);
+});
+
 test('shopping.generate with recipeId validates bounds, reconciles recipe:<id> via shopForScope with zero duplicates, and preserves scaled servings across batch pantry edits', () => {
 	const now = new Date('2026-10-21T12:00:00Z');
 	for (const valid of [
@@ -5866,4 +5875,191 @@ test('+page.svelte Ask Basil handoff serializes servings and steps and handles n
 		dispose();
 		statusMod.resetStatus();
 	}
+});
+
+test('shopping.generate ignores checked-only historical range:* rows on dateless requests, canonicalizes Monday-Sunday ranges to week:<monday>, and shares pantry stock across disjoint ranges', () => {
+	const now = new Date('2026-12-07T12:00:00Z');
+	const soup: Recipe = {
+		...createInitialState().recipes[0],
+		id: 'garlic-broth-soup',
+		title: 'Garlic Broth Soup',
+		servings: 2,
+		ingredients: [
+			{ name: 'garlic', quantity: 4, unit: 'clove' },
+			{ name: 'broth', quantity: 2, unit: 'cup' }
+		],
+		saved: true
+	};
+
+	// 1. Retained checked range:* row from a prior month does NOT block dateless shopping.generate from populating week:<monday>
+	const withHistoricalRange: AppState = {
+		...createNewUserState(),
+		recipes: [soup],
+		pantry: [{ id: 'p-broth', name: 'broth', quantity: 2, unit: 'cup', category: 'Pantry' }],
+		meals: [
+			{ id: 'm-next-fri', date: '2026-12-18', slot: 'Dinner', recipeId: soup.id, servings: 2 }
+		],
+		shopping: [
+			{
+				id: 'prior-month-checked',
+				name: 'olive oil',
+				quantity: 1,
+				unit: 'bottle',
+				checked: true,
+				sourceKey: 'range:2026-11-02..2026-11-06'
+			}
+		]
+	};
+	const datelessGenerated = applyButlerCommands(
+		withHistoricalRange,
+		[{ type: 'shopping.generate' }],
+		now
+	).state;
+	assert.equal(
+		datelessGenerated.shopping.find(
+			(item) => item.sourceKey === 'week:2026-12-14' && item.name === 'garlic' && !item.checked
+		)?.quantity,
+		4
+	);
+	assert.equal(
+		datelessGenerated.shopping.some((item) => item.id === 'prior-month-checked' && item.checked),
+		true
+	);
+
+	// 2. Monday-Sunday 7-day custom range canonicalizes to week:2026-12-07, and disjoint split ranges deduct 2-cup broth once chronologically
+	const splitRangesState: AppState = {
+		...createNewUserState(),
+		recipes: [soup],
+		pantry: [{ id: 'p-broth', name: 'broth', quantity: 2, unit: 'cup', category: 'Pantry' }],
+		meals: [
+			{ id: 'm-tue', date: '2026-12-08', slot: 'Dinner', recipeId: soup.id, servings: 2 },
+			{ id: 'm-fri', date: '2026-12-11', slot: 'Dinner', recipeId: soup.id, servings: 2 }
+		],
+		shopping: []
+	};
+	const mondaySunday = applyButlerCommands(
+		splitRangesState,
+		[{ type: 'shopping.generate', startDate: '2026-12-07', endDate: '2026-12-13' }],
+		now
+	).state;
+	assert.equal(
+		mondaySunday.shopping.every((item) => item.sourceKey === 'week:2026-12-07'),
+		true
+	);
+
+	const splitGenerated = applyButlerCommands(
+		splitRangesState,
+		[
+			{ type: 'shopping.generate', startDate: '2026-12-07', endDate: '2026-12-09' },
+			{ type: 'shopping.generate', startDate: '2026-12-10', endDate: '2026-12-13' }
+		],
+		now
+	).state;
+	const brothDeficits = splitGenerated.shopping.filter(
+		(item) => item.name === 'broth' && !item.checked
+	);
+	assert.equal(brothDeficits.length, 1);
+	assert.equal(brothDeficits[0].quantity, 2);
+	assert.equal(brothDeficits[0].sourceKey, 'range:2026-12-10..2026-12-13');
+});
+
+test('Butler meal.upsert supports optional note-only entries, keeps 18 command variants, and rejects entries lacking recipeId and note', () => {
+	assert.equal(ButlerCommandSchema.options.length, 18);
+
+	// Valid note-only meal.upsert
+	const validNoteCmd = ButlerCommandSchema.safeParse({
+		type: 'meal.upsert',
+		meal: {
+			id: 'note-fri-dinner',
+			date: '2026-12-11',
+			slot: 'Dinner',
+			note: '  Thai takeout  '
+		}
+	});
+	assert.equal(validNoteCmd.success, true);
+
+	// Rejects meal.upsert missing both recipeId and note
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'meal.upsert',
+			meal: {
+				id: 'empty-meal',
+				date: '2026-12-11',
+				slot: 'Dinner'
+			}
+		}).success,
+		false
+	);
+
+	// Rejects recipe meal.upsert missing integer servings
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'meal.upsert',
+			meal: {
+				id: 'recipe-no-servings',
+				date: '2026-12-11',
+				slot: 'Dinner',
+				recipeId: 'r-1'
+			}
+		}).success,
+		false
+	);
+
+	// Rejects note > 200 characters
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'meal.upsert',
+			meal: {
+				id: 'overlong-note',
+				date: '2026-12-11',
+				slot: 'Dinner',
+				note: 'n'.repeat(201)
+			}
+		}).success,
+		false
+	);
+
+	// applyButlerCommands creates/updates note-only entries without generating shopping items and ignores meal.complete on notes
+	const now = new Date('2026-12-06T12:00:00Z');
+	const initial = createNewUserState();
+	initial.recipes = [structuredClone(createInitialState().recipes[0]!)];
+	const applied = applyButlerCommands(
+		initial,
+		[
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: 'note-fri-dinner',
+					date: '2026-12-11',
+					slot: 'Dinner',
+					note: 'Thai takeout'
+				}
+			},
+			{
+				type: 'shopping.generate',
+				startDate: '2026-12-07',
+				endDate: '2026-12-13'
+			}
+		],
+		now
+	);
+	assert.deepEqual(applied.state.meals, [
+		{
+			id: 'note-fri-dinner',
+			date: '2026-12-11',
+			slot: 'Dinner',
+			note: 'Thai takeout'
+		}
+	]);
+	assert.equal(applied.state.shopping.length, 0);
+
+	assert.throws(
+		() =>
+			applyButlerCommands(
+				applied.state,
+				[{ type: 'meal.complete', id: 'note-fri-dinner', deductPantry: false }],
+				now
+			),
+		/Calendar notes cannot be marked cooked/
+	);
 });
