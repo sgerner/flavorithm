@@ -260,9 +260,21 @@ const mobileDrawerSsrMod = compileServerModule(
 	'src/lib/components/MobileDrawer.svelte',
 	readFileSync('src/lib/components/MobileDrawer.svelte', 'utf8')
 ).exports;
+const accountDialogsSsrMod = compileServerModule(
+	'src/lib/components/AccountDialogs.svelte',
+	readFileSync('src/lib/components/AccountDialogs.svelte', 'utf8'),
+	{ './FormField.svelte': formFieldMod }
+).exports;
+const householdDialogsSsrMod = compileServerModule(
+	'src/lib/components/HouseholdDialogs.svelte',
+	readFileSync('src/lib/components/HouseholdDialogs.svelte', 'utf8'),
+	{ './FormField.svelte': formFieldMod }
+).exports;
 
 const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPageSource, {
 	'#lib/components/ModalDialog.svelte': modalDialogSsrMod,
+	'#lib/components/AccountDialogs.svelte': accountDialogsSsrMod,
+	'#lib/components/HouseholdDialogs.svelte': householdDialogsSsrMod,
 	'#lib/components/MobileDrawer.svelte': mobileDrawerSsrMod,
 	'#lib/components/FormField.svelte': formFieldMod,
 	'#lib/components/ToggleButton.svelte': noopComponent,
@@ -419,6 +431,8 @@ function mountClientPage(options: {
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/components/BasilAvatar.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/SearchPicker.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
