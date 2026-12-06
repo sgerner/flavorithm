@@ -310,7 +310,7 @@ test('short-height landscape collapses sidebar, hides inspiration banner, stacks
 
 	assert.equal(
 		shortDialog.get('scroll-padding-bottom'),
-		'calc(5.5rem + env(safe-area-inset-bottom))'
+		'calc(5.5rem + env(safe-area-inset-bottom) + var(--toast-clearance, 0px))'
 	);
 	assert.ok(shortDialog.get('padding')?.startsWith('24px 16px'));
 	assert.equal(shortFooter.get('bottom'), '-20px');
@@ -326,8 +326,8 @@ test('short-height landscape collapses sidebar, hides inspiration banner, stacks
 
 test('portrait, household, and settings controls reach 44x44px minimums', () => {
 	const appRules = parseCssRules(readFileSync('src/app.css', 'utf8'));
-	const pageRules = parseCssRules(
-		extractSvelteStyle(readFileSync('src/routes/+page.svelte', 'utf8'))
+	const householdRules = parseCssRules(
+		extractSvelteStyle(readFileSync('src/lib/components/HouseholdDialogs.svelte', 'utf8'))
 	);
 	const voiceRules = parseCssRules(
 		extractSvelteStyle(readFileSync('src/lib/components/VoiceSettings.svelte', 'utf8'))
@@ -364,7 +364,7 @@ test('portrait, household, and settings controls reach 44x44px minimums', () => 
 	assert.ok(parsePx(mobileStarterBtn.get('min-height')) >= 44);
 
 	for (const selector of ['.member-remove', '.invite-row button']) {
-		const decls = mergedMediaDeclarations(pageRules, null, selector);
+		const decls = mergedMediaDeclarations(householdRules, null, selector);
 		assert.ok(parsePx(decls.get('min-width')) >= 44, `Expected >= 44px min-width on "${selector}"`);
 		assert.ok(
 			parsePx(decls.get('min-height')) >= 44,

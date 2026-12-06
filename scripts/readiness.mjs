@@ -1,7 +1,4 @@
 // Deployment checks print configuration status, never secret values.
-import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 /**
  * @typedef {Record<string, string | undefined>} ReadinessEnv
@@ -387,21 +384,7 @@ export function evaluateReadiness(env = {}) {
 	};
 }
 
-/**
- * @returns {boolean}
- */
-function isDirectExecution() {
-	const entry = process.argv[1];
-	if (!entry) return false;
-	const modulePath = fileURLToPath(import.meta.url);
-	try {
-		return realpathSync(resolve(entry)) === realpathSync(modulePath);
-	} catch {
-		return resolve(entry) === modulePath;
-	}
-}
-
-if (isDirectExecution()) {
+if (import.meta.main) {
 	const { checks, ok } = evaluateReadiness(process.env);
 	for (const { label, ready, hint } of checks) {
 		console.log(`${ready ? 'CONFIGURED' : 'SETUP NEEDED'}: ${label}`);
