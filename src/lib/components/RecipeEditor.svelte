@@ -1,5 +1,11 @@
 <script lang="ts">
 	import { COVER_PATH, prepareCover } from '#lib/cover-upload.ts';
+	import {
+		cloneRecipe,
+		type RecipeEditorSaveResult,
+		type RecipeFieldConflict,
+		type RecipeMergeOptions
+	} from '#lib/recipe-collection.ts';
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { tick, untrack } from 'svelte';
 	import { busyAction, focusHandoff, type FocusTrapOptions } from '#lib/focus.ts';
@@ -22,18 +28,26 @@
 		formatDraftQuantityInput,
 		hasRecipeEditorChanges,
 		insertDraftItem,
+		insertDraftStep,
 		isValidNutrition,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
 		moveDraftItem,
+		moveDraftStep,
+		normalizeDraftIngredients,
+		normalizeDraftStepsAndSections,
+		normalizeOptionalMinutes,
 		parseDraftIngredientQuantity,
-		parseDraftTags
+		parseDraftTags,
+		removeDraftStep,
+		setDraftStepSection
 	} from '#lib/recipe-draft.ts';
 	import { ArrowDown, ArrowUp, Check, Plus, X } from '@lucide/svelte';
 	import type { Recipe } from '#lib/types.ts';
 	import FormField from './FormField.svelte';
 	let {
 		recipe,
+		liveRecipe = recipe,
 		mode = 'edit',
 		canUploadCover = false,
 		returnFocus,
@@ -42,30 +56,33 @@
 		save
 	}: {
 		recipe: Recipe;
+		liveRecipe?: Recipe | null;
 		mode?: 'create' | 'edit';
 		canUploadCover?: boolean;
 		returnFocus?: FocusTrapOptions['returnFocus'];
 		fallbackFocus?: FocusTrapOptions['fallbackFocus'];
 		cancel: () => void;
-		save: (recipe: Recipe) => void;
+		save: (recipe: Recipe, options?: RecipeMergeOptions) => RecipeEditorSaveResult | void;
 	} = $props();
 	const initialDraft = untrack(() => ({
-		...recipe,
+		...cloneRecipe(recipe),
 		source: recipe.source ?? '',
 		sourceName: recipe.sourceName ?? '',
 		tags: [...recipe.tags],
 		ingredients: recipe.ingredients.map((item) => ({ ...item })),
 		steps: [...recipe.steps],
+		...(recipe.stepSections ? { stepSections: [...recipe.stepSections] } : {}),
 		nutrition: { ...recipe.nutrition }
 	}));
 	const initialTagsText = initialDraft.tags.join(', ');
 	let draft = $state<Recipe>({
-		...initialDraft,
+		...cloneRecipe(initialDraft),
 		source: initialDraft.source ?? '',
 		sourceName: initialDraft.sourceName ?? '',
 		tags: [...initialDraft.tags],
 		ingredients: initialDraft.ingredients.map((item) => ({ ...item })),
 		steps: [...initialDraft.steps],
+		...(initialDraft.stepSections ? { stepSections: [...initialDraft.stepSections] } : {}),
 		nutrition: { ...initialDraft.nutrition }
 	});
 	let tagsText = $state(initialTagsText);
@@ -99,15 +116,57 @@
 		)
 	);
 	let uploadError = $state('');
+	let conflicts = $state<RecipeFieldConflict[]>([]);
+	let promptedRemoval = $state<'unsaved' | 'deleted' | null>(null);
+	let remoteRemoval = $derived(
+		mode === 'edit'
+			? !liveRecipe
+				? 'deleted'
+				: initialDraft.saved && !liveRecipe.saved
+					? 'unsaved'
+					: null
+			: null
+	);
+	let activeRemoval = $derived(mode === 'edit' ? (remoteRemoval ?? promptedRemoval) : null);
 	let uploading = $state(false);
 	let confirmingDiscard = $state(false);
 	let nutritionOpen = $state(untrack(() => !isValidNutrition(draft.nutrition)));
 	let photoInput = $state<HTMLInputElement>();
+	let alertBox = $state<HTMLElement>();
+	let errorBox = $state<HTMLElement>();
 	let pasteIngredientsEl = $state<HTMLTextAreaElement>();
 	let pasteStepsEl = $state<HTMLTextAreaElement>();
 	let formEl = $state<HTMLFormElement>();
 	let cancelButton = $state<HTMLButtonElement>();
 	let keepEditingButton = $state<HTMLButtonElement>();
+	$effect(() => {
+		if (
+			!remoteRemoval &&
+			promptedRemoval &&
+			liveRecipe &&
+			(!initialDraft.saved || liveRecipe.saved)
+		) {
+			promptedRemoval = null;
+		}
+	});
+	function summarizeValue(value: unknown): string {
+		if (value === undefined || value === null || value === '') return 'None';
+		if (Array.isArray(value)) {
+			if (!value.length) return 'None';
+			const text = value
+				.map((entry) => {
+					if (entry && typeof entry === 'object' && 'name' in entry) {
+						const item = entry as { name: string; quantity: number; unit: string };
+						return `${item.quantity} ${item.unit} ${item.name}`;
+					}
+					return String(entry);
+				})
+				.join('; ');
+			return text.length > 180 ? `${text.slice(0, 180)}…` : text;
+		}
+		const text = String(value);
+		return text.length > 180 ? `${text.slice(0, 180)}…` : text;
+	}
 	let validation = $derived(
 		submitted
 			? validateRecipeDraftFields(draft, {
@@ -169,7 +228,9 @@
 	}
 	async function commitPastedSteps() {
 		confirmingDiscard = false;
-		const applied = applyPastedSteps(draft.steps, pasteStepsText);
+		const applied = applyPastedSteps(draft.steps, pasteStepsText, {
+			stepSections: draft.stepSections ?? []
+		});
 		if (!applied.ok) {
 			pasteStepsError = applied.error;
 			pasteStepsOpen = true;
@@ -178,6 +239,7 @@
 			return;
 		}
 		draft.steps = applied.steps;
+		draft.stepSections = applied.stepSections;
 		pasteStepsText = '';
 		pasteStepsError = '';
 		pasteStepsOpen = false;
@@ -188,11 +250,15 @@
 	async function handleStepPaste(event: ClipboardEvent, index: number) {
 		const text = event.clipboardData?.getData('text/plain') ?? '';
 		if (!/[\r\n]/.test(text)) return;
-		const applied = applyPastedSteps(draft.steps, text, { replaceIndex: index });
+		const applied = applyPastedSteps(draft.steps, text, {
+			replaceIndex: index,
+			stepSections: draft.stepSections ?? []
+		});
 		if (!applied.ok) return;
 		event.preventDefault();
 		confirmingDiscard = false;
 		draft.steps = applied.steps;
+		draft.stepSections = applied.stepSections;
 		await tick();
 		const row = formEl?.querySelectorAll<HTMLElement>('.draft-step')[applied.firstInsertedIndex];
 		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('textarea'));
@@ -251,24 +317,26 @@
 		}
 	}
 	async function addStep(afterIndex?: number) {
-		const inserted = insertDraftItem(
+		const inserted = insertDraftStep(
 			draft.steps,
+			draft.stepSections,
 			afterIndex ?? draft.steps.length - 1,
-			'',
 			MAX_DRAFT_STEPS
 		);
 		if (!inserted) return;
 		confirmingDiscard = false;
-		draft.steps = inserted.items;
+		draft.steps = inserted.steps;
+		draft.stepSections = inserted.stepSections;
 		await tick();
 		const row = formEl?.querySelectorAll<HTMLElement>('.draft-step')[inserted.index];
 		scrollAndFocus(row, row?.querySelector<HTMLTextAreaElement>('textarea'));
 	}
 	async function moveStep(index: number, direction: -1 | 1) {
-		const moved = moveDraftItem(draft.steps, index, direction);
+		const moved = moveDraftStep(draft.steps, draft.stepSections, index, direction);
 		if (!moved) return;
 		confirmingDiscard = false;
-		draft.steps = moved.items;
+		draft.steps = moved.steps;
+		draft.stepSections = moved.stepSections;
 		await tick();
 		const row = formEl?.querySelectorAll<HTMLElement>('.draft-step')[moved.index];
 		const buttons = row?.querySelectorAll<HTMLButtonElement>('.draft-row-actions > button');
@@ -285,7 +353,9 @@
 	}
 	async function removeStep(index: number) {
 		confirmingDiscard = false;
-		draft.steps = draft.steps.filter((_, i) => i !== index);
+		const removed = removeDraftStep(draft.steps, draft.stepSections, index);
+		draft.steps = removed.steps;
+		draft.stepSections = removed.stepSections;
 		await tick();
 		const rows = formEl?.querySelectorAll<HTMLElement>('.draft-step');
 		if (rows?.length) {
@@ -296,6 +366,24 @@
 				?.querySelectorAll<HTMLButtonElement>('.draft-list-add')[1]
 				?.focus({ preventScroll: true });
 		}
+	}
+	function updateIngredientNote(index: number, value: string) {
+		confirmingDiscard = false;
+		const item = draft.ingredients[index];
+		if (!item) return;
+		if (value) item.note = value;
+		else delete item.note;
+	}
+	function updateIngredientSection(index: number, value: string) {
+		confirmingDiscard = false;
+		const item = draft.ingredients[index];
+		if (!item) return;
+		if (value) item.section = value;
+		else delete item.section;
+	}
+	function updateStepSection(index: number, value: string) {
+		confirmingDiscard = false;
+		draft.stepSections = setDraftStepSection(draft.stepSections, draft.steps.length, index, value);
 	}
 	export async function requestCancel() {
 		if (
@@ -355,8 +443,7 @@
 			input.value = '';
 		}
 	}
-	async function saveDraft(event: SubmitEvent) {
-		event.preventDefault();
+	async function submitDraft(options?: RecipeMergeOptions) {
 		if (uploading) return;
 		uploadError = '';
 		confirmingDiscard = false;
@@ -385,7 +472,9 @@
 			pasteIngredientsOpen = false;
 		}
 		if (pasteStepsText.trim()) {
-			const applied = applyPastedSteps(draft.steps, pasteStepsText);
+			const applied = applyPastedSteps(draft.steps, pasteStepsText, {
+				stepSections: draft.stepSections ?? []
+			});
 			if (!applied.ok) {
 				const check = validateRecipeDraftFields(draft, {
 					tagsText,
@@ -403,6 +492,7 @@
 				return;
 			}
 			draft.steps = applied.steps;
+			draft.stepSections = applied.stepSections;
 			pasteStepsText = '';
 			pasteStepsError = '';
 			pasteStepsOpen = false;
@@ -426,33 +516,72 @@
 		submitted = false;
 		const title = draft.title.trim();
 		const tags = parseDraftTags(tagsText);
-		const ingredients = draft.ingredients.map((item) => ({
-			...item,
-			name: item.name.trim(),
-			unit: item.unit.trim()
-		}));
-		const steps = draft.steps.map((step) => step.trim()).filter(Boolean);
+		const ingredients = normalizeDraftIngredients(draft.ingredients);
+		const { steps, stepSections } = normalizeDraftStepsAndSections(draft.steps, draft.stepSections);
 		const image = draft.image.trim();
-		const { source: rawSource, sourceName: rawSourceName, ...restDraft } = draft;
+		const prepTime = normalizeOptionalMinutes(draft.prepTime);
+		const cookTime = normalizeOptionalMinutes(draft.cookTime);
+		const {
+			prepTime: _rawPrep,
+			cookTime: _rawCook,
+			stepSections: _ignoredStepSections,
+			source: rawSource,
+			sourceName: rawSourceName,
+			...restDraft
+		} = draft;
 		const source = typeof rawSource === 'string' ? rawSource.trim() : '';
 		const sourceName = typeof rawSourceName === 'string' ? rawSourceName.trim().slice(0, 200) : '';
+		const validated = cloneRecipe({
+			...restDraft,
+			...(prepTime !== undefined ? { prepTime } : {}),
+			...(cookTime !== undefined ? { cookTime } : {}),
+			...(source ? { source } : {}),
+			...(sourceName ? { sourceName } : {}),
+			title,
+			description: draft.description.trim().slice(0, 10000),
+			image,
+			cuisine: draft.cuisine.trim().slice(0, 100),
+			difficulty: draft.difficulty.trim().slice(0, 80),
+			tags,
+			ingredients,
+			steps,
+			...(stepSections ? { stepSections } : {})
+		});
 		try {
-			save({
-				...restDraft,
-				title,
-				description: draft.description.trim().slice(0, 10000),
-				image,
-				cuisine: draft.cuisine.trim().slice(0, 100),
-				difficulty: draft.difficulty.trim().slice(0, 80),
-				...(source ? { source } : {}),
-				...(sourceName ? { sourceName } : {}),
-				tags,
-				ingredients,
-				steps
-			});
+			const result = save(validated, options);
+			if (!result || result.status === 'saved') {
+				conflicts = [];
+				promptedRemoval = null;
+				uploadError = '';
+				return;
+			}
+			if (result.status === 'error') {
+				uploadError = result.error;
+				await tick();
+				errorBox?.scrollIntoView({ block: 'nearest' });
+				return;
+			}
+			if (result.status === 'unsaved' || result.status === 'deleted') {
+				promptedRemoval = result.status;
+				conflicts = result.conflicts ? [...result.conflicts] : [];
+				await tick();
+				alertBox?.scrollIntoView({ block: 'nearest' });
+				return;
+			}
+			if (result.status === 'conflict') {
+				conflicts = [...result.conflicts];
+				await tick();
+				alertBox?.scrollIntoView({ block: 'nearest' });
+			}
 		} catch (cause) {
 			uploadError = cause instanceof Error ? cause.message : 'Could not save this recipe.';
+			await tick();
+			errorBox?.scrollIntoView({ block: 'nearest' });
 		}
+	}
+	function saveDraft(event: SubmitEvent) {
+		event.preventDefault();
+		void submitDraft();
 	}
 </script>
 
@@ -472,6 +601,69 @@
 			? 'Add a personal recipe to your collection.'
 			: 'Changes are saved to your recipe collection.'}
 	</p>
+	{#if conflicts.length}
+		<section class="editor-alert" role="alert" bind:this={alertBox}>
+			<strong>Competing household edits need your choice</strong>
+			<p>
+				A household member updated the same fields while you were editing. Independent edits on
+				other fields will be preserved either way.
+			</p>
+			<ul>
+				{#each conflicts as conflict (conflict.field)}
+					<li>
+						<b>{conflict.label}</b>
+						<div>Your draft: {summarizeValue(conflict.draft)}</div>
+						<div>Household: {summarizeValue(conflict.household)}</div>
+					</li>
+				{/each}
+			</ul>
+			<div class="editor-alert-actions">
+				<button
+					class="secondary"
+					type="button"
+					disabled={uploading}
+					onclick={() =>
+						void submitDraft({
+							prefer: 'household',
+							...(activeRemoval ? { resave: true } : {})
+						})}>Use household values</button
+				>
+				<button
+					class="primary"
+					type="button"
+					disabled={uploading}
+					onclick={() =>
+						void submitDraft({
+							prefer: 'draft',
+							...(activeRemoval ? { resave: true } : {})
+						})}><Check size={18} />Keep my draft</button
+				>
+			</div>
+		</section>
+	{:else if activeRemoval}
+		<section class="editor-alert" role="alert" bind:this={alertBox}>
+			<strong
+				>{activeRemoval === 'deleted'
+					? 'A household member deleted this recipe'
+					: 'A household member unsaved this recipe'}</strong
+			>
+			<p>
+				{activeRemoval === 'deleted'
+					? 'This recipe was removed from your household while you were editing. Your draft and cover photo are still here — re-save to keep it, or discard your draft.'
+					: 'This recipe was removed from your saved collection while you were editing. Your draft and cover photo are still here — re-save to keep it, or discard your draft.'}
+			</p>
+			<div class="editor-alert-actions">
+				<button class="secondary" type="button" onclick={cancel}>Discard draft</button>
+				<button
+					class="primary"
+					type="button"
+					disabled={uploading}
+					onclick={() => void submitDraft({ resave: true })}
+					><Check size={18} />Re-save recipe</button
+				>
+			</div>
+		</section>
+	{/if}
 	<form
 		novalidate
 		bind:this={formEl}
@@ -482,6 +674,32 @@
 			<FormField id="editor-title" class="draft-title" label="Title" error={validation.title}>
 				{#snippet children(field)}
 					<input bind:value={draft.title} maxlength="200" {...field} />
+				{/snippet}
+			</FormField>
+			<FormField id="editor-prep-time" label="Prep time (minutes)" error={validation.prepTime}>
+				{#snippet children(field)}
+					<input
+						type="number"
+						bind:value={draft.prepTime}
+						min="0"
+						max="100000"
+						step="1"
+						placeholder="Optional"
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
+			<FormField id="editor-cook-time" label="Cook time (minutes)" error={validation.cookTime}>
+				{#snippet children(field)}
+					<input
+						type="number"
+						bind:value={draft.cookTime}
+						min="0"
+						max="100000"
+						step="1"
+						placeholder="Optional"
+						{...field}
+					/>
 				{/snippet}
 			</FormField>
 			<FormField id="editor-time" label="Time (minutes)" error={validation.time}>
@@ -685,6 +903,10 @@
 					error: rowError?.quantity
 				})}{@const unitAria = fieldAria(`editor-ingredient-${i}-unit`, {
 					error: rowError?.unit
+				})}{@const noteAria = fieldAria(`editor-ingredient-${i}-note`, {
+					error: rowError?.note
+				})}{@const sectionAria = fieldAria(`editor-ingredient-${i}-section`, {
+					error: rowError?.section
 				})}
 				<div class="draft-ingredient">
 					<input
@@ -713,6 +935,24 @@
 						maxlength="40"
 						placeholder="Unit"
 						{...unitAria.props}
+					/>
+					<input
+						class="ingredient-note"
+						aria-label={`Note for ingredient ${i + 1}`}
+						value={item.note ?? ''}
+						oninput={(e) => updateIngredientNote(i, e.currentTarget.value)}
+						maxlength="200"
+						placeholder="Note (optional, e.g. 15-ounce, drained)"
+						{...noteAria.props}
+					/>
+					<input
+						class="ingredient-section"
+						aria-label={`Section for ingredient ${i + 1}`}
+						value={item.section ?? ''}
+						oninput={(e) => updateIngredientSection(i, e.currentTarget.value)}
+						maxlength="100"
+						placeholder="Section (optional, e.g. Dough)"
+						{...sectionAria.props}
 					/>
 					<div class="draft-row-actions">
 						<button
@@ -750,6 +990,10 @@
 						{rowError.quantity}
 					</p>{/if}{#if rowError?.unit}<p class="error draft-row-error" id={unitAria.errorId}>
 						{rowError.unit}
+					</p>{/if}{#if rowError?.note}<p class="error draft-row-error" id={noteAria.errorId}>
+						{rowError.note}
+					</p>{/if}{#if rowError?.section}<p class="error draft-row-error" id={sectionAria.errorId}>
+						{rowError.section}
 					</p>{/if}{/each}
 		</div>
 		<button
@@ -802,9 +1046,21 @@
 			</p>{/if}
 		<div class="draft-steps">
 			{#each draft.steps as _, i}{@const stepError = validation.steps[i] || ''}{@const stepAria =
-					fieldAria(`editor-step-${i}`, { error: stepError })}
+					fieldAria(`editor-step-${i}`, { error: stepError })}{@const stepSectionError =
+					validation.stepSections[i] || ''}{@const stepSectionAria = fieldAria(
+					`editor-step-${i}-section`,
+					{ error: stepSectionError }
+				)}
 				<div class="draft-step">
-					<span>{i + 1}</span><textarea
+					<span>{i + 1}</span><input
+						class="step-section"
+						aria-label={`Section for step ${i + 1}`}
+						value={draft.stepSections?.[i] ?? ''}
+						oninput={(e) => updateStepSection(i, e.currentTarget.value)}
+						maxlength="100"
+						placeholder="Step section (optional, e.g. Simmer)"
+						{...stepSectionAria.props}
+					/><textarea
 						aria-label={`Step ${i + 1}`}
 						bind:value={draft.steps[i]}
 						onpaste={(event) => void handleStepPaste(event, i)}
@@ -841,7 +1097,9 @@
 						>
 					</div>
 				</div>
-				{#if stepError}<p class="error draft-row-error" id={stepAria.errorId}>
+				{#if stepSectionError}<p class="error draft-row-error" id={stepSectionAria.errorId}>
+						{stepSectionError}
+					</p>{/if}{#if stepError}<p class="error draft-row-error" id={stepAria.errorId}>
 						{stepError}
 					</p>{/if}{/each}
 		</div>
@@ -880,6 +1138,7 @@
 		{#if uploadError || pasteIngredientsError || pasteStepsError || validation.summary}<p
 				class="error"
 				role="alert"
+				bind:this={errorBox}
 			>
 				{uploadError || pasteIngredientsError || pasteStepsError || validation.summary}
 			</p>{/if}
@@ -914,6 +1173,44 @@
 </ModalDialog>
 
 <style>
+	.editor-alert {
+		padding: 14px 16px;
+		margin: 0 0 18px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+		border-left: 3px solid var(--green);
+		font-size: 14px;
+	}
+	.editor-alert strong {
+		display: block;
+		font-size: 15px;
+		margin-bottom: 4px;
+	}
+	.editor-alert p {
+		color: var(--muted);
+		font-size: 14px;
+		line-height: 1.6;
+	}
+	.editor-alert ul {
+		margin: 10px 0 0;
+		padding-inline-start: 18px;
+		max-height: 14rem;
+		overflow: auto;
+	}
+	.editor-alert li {
+		padding-block: 4px;
+		overflow-wrap: anywhere;
+	}
+	.editor-alert-actions {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: flex-end;
+		gap: 8px;
+		margin-top: 12px;
+	}
+	.editor-alert-actions button {
+		min-height: 44px;
+	}
 	.cover-picker img {
 		width: 100%;
 		height: 180px;
@@ -941,6 +1238,9 @@
 	@media (max-width: 650px) {
 		:global(.flavor-dialog.wide.recipe-editor-dialog) {
 			padding: 48px 16px max(20px, env(safe-area-inset-bottom));
+		}
+		.editor-alert-actions button {
+			width: 100%;
 		}
 	}
 	@media (max-height: 500px) {
