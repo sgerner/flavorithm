@@ -401,16 +401,38 @@ export function runSampleCleanupWorkflow(options: {
 	return true;
 }
 
+const baselineNewUserKitchen = sanitizeKitchenState(createNewUserState());
+
+/**
+ * Return true when a guest kitchen contains user-added or edited pantry items, recipes, meals,
+ * or shopping list entries beyond untouched starter sample data.
+ */
+export function hasGuestKitchenEdits(kitchen: AppState, now?: Date): boolean {
+	const cleaned = clearSampleData(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))), now);
+	if (cleaned.pantry.length > 0) return true;
+	if (cleaned.meals.length > 0) return true;
+	if (cleaned.shopping.length > 0) return true;
+	if (cleaned.dismissedShopping && Object.keys(cleaned.dismissedShopping).length > 0) return true;
+	const normalizeRecipes = (recipes: AppState['recipes']) =>
+		recipes.map(({ rating: _rating, ...recipe }) => recipe);
+	return !canonicalEqual(
+		normalizeRecipes(cleaned.recipes),
+		normalizeRecipes(baselineNewUserKitchen.recipes)
+	);
+}
+
 /**
  * Sanitize and strip untouched sample records from a guest kitchen before local registration,
- * or return null for sign-in so guest items never leak into an existing account.
+ * or return null for sign-in or invite-code registration so guest items never leak into a shared household.
  */
 export function prepareGuestKitchenForAuth(
 	authMode: string,
 	kitchen: AppState,
-	now?: Date
+	now?: Date,
+	inviteCode?: string
 ): AppState | null {
 	if (authMode !== 'register') return null;
+	if (inviteCode?.trim()) return null;
 	return clearSampleData(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))), now);
 }
 
@@ -420,6 +442,7 @@ export function prepareGuestKitchenForAuth(
  */
 export async function runLocalAuthenticateWorkflow(options: {
 	authMode: string;
+	inviteCode?: string;
 	getKitchen: () => AppState;
 	authenticateRequest: () => Promise<{ user: User }>;
 	onAuthenticated: (user: User, initialKitchen: AppState) => void;
@@ -436,10 +459,12 @@ export async function runLocalAuthenticateWorkflow(options: {
 	failStateLoad: (message: string) => void;
 	now?: Date;
 }): Promise<{ user: User; guestKitchen: AppState | null; stateLoaded: boolean }> {
+	const redeemingInvite = options.authMode === 'register' && Boolean(options.inviteCode?.trim());
 	const guestKitchen = prepareGuestKitchenForAuth(
 		options.authMode,
 		options.getKitchen(),
-		options.now
+		options.now,
+		options.inviteCode
 	);
 	const result = await options.authenticateRequest();
 	const authenticatedUser = result.user;
@@ -449,6 +474,8 @@ export async function runLocalAuthenticateWorkflow(options: {
 		if (!options.hasSyncError()) {
 			options.clearGuestStorage();
 		}
+	} else if (redeemingInvite) {
+		options.clearGuestStorage();
 	}
 	let stateLoaded = false;
 	try {

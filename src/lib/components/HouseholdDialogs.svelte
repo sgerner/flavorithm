@@ -34,6 +34,7 @@
 	let {
 		modal,
 		user = null,
+		householdName = '',
 		members = [],
 		householdInvites = [],
 		canManageHousehold = false,
@@ -41,11 +42,19 @@
 		busy = false,
 		inviteCode = '',
 		memberToRemove = null,
+		householdNameError = '',
+		householdRenameError = '',
 		joinCodeError = '',
 		error = '',
+		targetHouseholdName = '',
+		targetOwnerName = '',
 		pendingUnsyncedExit = null,
+		householdNameDraft = $bindable(''),
 		joinCode = $bindable(''),
+		renameFormEl = $bindable<HTMLElement | undefined>(undefined),
 		formEl = $bindable<HTMLFormElement | undefined>(undefined),
+		onRenameHousehold = () => {},
+		onClearRenameError = () => {},
 		onAskRemoveMember,
 		onRevokeInvite,
 		onCreateInvite,
@@ -66,6 +75,7 @@
 	}: {
 		modal: string;
 		user?: User | null;
+		householdName?: string;
 		members?: HouseholdMemberItem[];
 		householdInvites?: HouseholdInviteItem[];
 		canManageHousehold?: boolean;
@@ -73,11 +83,19 @@
 		busy?: boolean;
 		inviteCode?: string;
 		memberToRemove?: HouseholdMemberItem | null;
+		householdNameError?: string;
+		householdRenameError?: string;
 		joinCodeError?: string;
 		error?: string;
+		targetHouseholdName?: string;
+		targetOwnerName?: string;
 		pendingUnsyncedExit?: PendingUnsyncedHouseholdExit;
+		householdNameDraft?: string;
 		joinCode?: string;
+		renameFormEl?: HTMLElement;
 		formEl?: HTMLFormElement;
+		onRenameHousehold?: (event?: Event) => void;
+		onClearRenameError?: () => void;
 		onAskRemoveMember: (member: HouseholdMemberItem) => void;
 		onRevokeInvite: (inviteId: string) => void;
 		onCreateInvite: () => void;
@@ -96,6 +114,8 @@
 		onExportKitchen: () => void;
 		onClearError?: () => void;
 	} = $props();
+
+	let resolvedHouseholdName = $derived(householdName.trim() || user?.householdName?.trim() || '');
 
 	let householdMemberLabels = $derived.by(() => {
 		const disambiguateRemove = createLabelDisambiguator();
@@ -135,8 +155,54 @@
 	{@const showSoloHouseholdHelp = members.length <= 1 && (members.length === 1 || !householdBusy)}
 	<span class="dialog-spark">✳</span>
 	<h2>Your household</h2>
-	<p class="muted">Shared pantry, recipes, meals, and shopping.</p>
+	<p class="muted">
+		{#if resolvedHouseholdName}
+			<b>{resolvedHouseholdName}</b> · Shared pantry, recipes, meals, and shopping.
+		{:else}
+			Shared pantry, recipes, meals, and shopping.
+		{/if}
+	</p>
 	{#if householdBusy}<p class="muted" role="status">Updating household…</p>{/if}
+	{#if canManageHousehold}
+		<div class="household-rename-form" bind:this={renameFormEl}>
+			<FormField
+				id="household-name"
+				label="Household name"
+				help="Use 2 to 80 characters."
+				error={householdNameError}
+				errorId={householdRenameError ? 'household-rename-error' : undefined}
+				invalid={Boolean(householdNameError || householdRenameError)}
+				alert={!householdRenameError}
+			>
+				{#snippet children(field)}
+					<input
+						maxlength="80"
+						autocomplete="off"
+						bind:value={householdNameDraft}
+						oninput={onClearRenameError}
+						onkeydown={(e) => {
+							if (e.key === 'Enter') {
+								e.preventDefault();
+								onRenameHousehold(e);
+							}
+						}}
+						{...field}
+					/>
+				{/snippet}
+			</FormField>
+			{#if householdRenameError}<p class="error" id="household-rename-error" role="alert">
+					{householdRenameError}
+				</p>{/if}
+			<button
+				type="button"
+				class="secondary full"
+				disabled={Boolean(resolvedHouseholdName) &&
+					householdNameDraft.trim() === resolvedHouseholdName}
+				use:busyAction={householdBusy}
+				onclick={(e) => onRenameHousehold(e)}>Save household name</button
+			>
+		</div>
+	{/if}
 	<div class="household-members">
 		{#each members as member (member.id)}
 			<div class="member-row">
@@ -292,9 +358,19 @@
 {:else if modal === 'confirmJoin'}
 	<h2>Replace your personal kitchen?</h2>
 	<p class="muted">
-		Joining this household will replace your current personal kitchen, including any saved recipes,
-		cover photos, pantry items, planned meals, and shopping list. Download a backup first if you
-		want to keep a copy.
+		{#if targetHouseholdName && targetOwnerName}
+			Joining <b>{targetHouseholdName}</b> (owned by <b>{targetOwnerName}</b>) will replace your
+			current personal kitchen, including any saved recipes, cover photos, pantry items, planned
+			meals, and shopping list. Download a backup first if you want to keep a copy.
+		{:else if targetHouseholdName}
+			Joining <b>{targetHouseholdName}</b> will replace your current personal kitchen, including any saved
+			recipes, cover photos, pantry items, planned meals, and shopping list. Download a backup first if
+			you want to keep a copy.
+		{:else}
+			Joining this household will replace your current personal kitchen, including any saved
+			recipes, cover photos, pantry items, planned meals, and shopping list. Download a backup first
+			if you want to keep a copy.
+		{/if}
 	</p>
 	<button
 		class="secondary full"
@@ -431,6 +507,9 @@
 {/if}
 
 <style>
+	.household-rename-form {
+		margin: 12px 0 6px;
+	}
 	.household-members {
 		margin-top: 10px;
 	}

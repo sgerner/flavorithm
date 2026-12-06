@@ -9,7 +9,7 @@ import { MAX_VOICE_SECONDS, type VoiceOptions, type VoiceProvider } from './voic
 export type VoiceState = 'idle' | 'recording' | 'transcribing';
 export type VoiceDialog = 'pantry' | 'import';
 export type VoiceTarget = VoiceDialog | 'shopping';
-export type ResumeDialog = '' | VoiceDialog;
+export type ResumeDialog = '' | VoiceDialog | 'household';
 
 export function formatVoiceSessionIdentity(
 	user: Pick<User, 'id' | 'householdId'> | null | undefined
@@ -364,7 +364,8 @@ export function planVoiceRetry(input: {
 
 export function resolveClosedDialog(
 	currentModal: string,
-	resumeDialog: ResumeDialog
+	resumeDialog: ResumeDialog,
+	signedIn = false
 ): { modal: string; resumeDialog: ResumeDialog } {
 	if (
 		resumeDialog &&
@@ -373,11 +374,19 @@ export function resolveClosedDialog(
 			currentModal === 'recover' ||
 			currentModal === 'onboarding')
 	) {
+		if (resumeDialog === 'household' && !signedIn) {
+			return { modal: '', resumeDialog: '' };
+		}
 		return { modal: resumeDialog, resumeDialog: '' };
 	}
 	return {
 		modal: '',
-		resumeDialog: isVoiceDialog(currentModal) ? '' : resumeDialog
+		resumeDialog:
+			isVoiceDialog(currentModal) ||
+			currentModal === 'household' ||
+			(resumeDialog === 'household' && !signedIn)
+				? ''
+				: resumeDialog
 	};
 }
 

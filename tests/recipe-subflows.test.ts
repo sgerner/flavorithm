@@ -470,6 +470,60 @@ test('settings, onboarding, resumeDialog, and identity reset helpers preserve or
 	assert.equal(closedPantry.resumeDialog, '');
 	assert.equal(closedPantry.selectedId, activeRecipe.id);
 
+	// Unauthenticated dismissal of auth, recover, settings, or onboarding clears resumeDialog === 'household'.
+	const guestClosedAuth = closeModalDialog(
+		makeEscapeState({
+			modal: 'auth',
+			resumeDialog: 'household',
+			signedIn: false
+		})
+	);
+	assert.equal(guestClosedAuth.modal, '');
+	assert.equal(guestClosedAuth.resumeDialog, '');
+
+	const guestEscapeAuth = dismissEscapeLayer(
+		{ key: 'Escape' },
+		makeEscapeState({
+			modal: 'auth',
+			resumeDialog: 'household',
+			signedIn: false
+		})
+	);
+	assert.equal(guestEscapeAuth.dismissed, 'modal');
+	assert.equal(guestEscapeAuth.state.modal, '');
+	assert.equal(guestEscapeAuth.state.resumeDialog, '');
+
+	const guestClosedRecover = closeModalDialog(
+		makeEscapeState({
+			modal: 'recover',
+			resumeDialog: 'household',
+			signedIn: false
+		})
+	);
+	assert.equal(guestClosedRecover.modal, '');
+	assert.equal(guestClosedRecover.resumeDialog, '');
+
+	const guestClosedOnboarding = closeModalDialog(
+		makeEscapeState({
+			modal: 'onboarding',
+			resumeDialog: 'household',
+			signedIn: false
+		})
+	);
+	assert.equal(guestClosedOnboarding.modal, '');
+	assert.equal(guestClosedOnboarding.resumeDialog, '');
+
+	// Signed-in close of auth resumes household.
+	const signedInClosedAuth = closeModalDialog(
+		makeEscapeState({
+			modal: 'auth',
+			resumeDialog: 'household',
+			signedIn: true
+		})
+	);
+	assert.equal(signedInClosedAuth.modal, 'household');
+	assert.equal(signedInClosedAuth.resumeDialog, '');
+
 	// Account, household, and freshKitchen reset helper clears all transient recipe state.
 	assert.deepEqual(clearRecipeSubflowState(), {
 		selectedId: null,

@@ -232,6 +232,7 @@ test('auth and household endpoints expose status, hashed invites, and one-use ve
 	const householdGet = await householdRoute.GET({ locals: { user: owner.user } } as never);
 	assert.equal(householdGet.status, 200);
 	assert.deepEqual(await householdGet.json(), {
+		name: 'Route Owner’s household',
 		members: [{ id: owner.user.id, name: owner.user.name, email: owner.user.email, role: 'owner' }],
 		invites: [],
 		canManage: true
@@ -481,8 +482,15 @@ test('household endpoint blocks solo leave and requires confirmReplace before re
 		) as never
 	);
 	assert.equal(unconfirmedJoin.status, 409);
-	const unconfirmedBody = (await unconfirmedJoin.json()) as { error: string; code?: string };
+	const unconfirmedBody = (await unconfirmedJoin.json()) as {
+		error: string;
+		code?: string;
+		householdName?: string;
+		ownerName?: string;
+	};
 	assert.equal(unconfirmedBody.code, 'confirm_replace');
+	assert.equal(unconfirmedBody.householdName, 'Shared Host’s household');
+	assert.equal(unconfirmedBody.ownerName, 'Shared Host');
 
 	const db = backend.getDatabase();
 	const inviteRowBefore = db
@@ -1012,4 +1020,247 @@ test('rate limit stays enforced at capacity and expired slots are reclaimed on a
 		backend.consumeRateLimit('rate-cap:cleanup', 1, 1);
 		Date.now = originalDateNow;
 	}
+});
+
+test('register with inviteCode redeems atomically without orphan solo rows, rolls back on invalid invites, and enforces auth rate limits first', async () => {
+	const db = backend.getDatabase();
+	const host = await backend.registerUser(
+		'Invite Host',
+		'invite-host-signup@example.com',
+		'a secure invite host password'
+	);
+	const renamed = backend.renameHousehold(host.user, '  Maple Street Kitchen  ');
+	assert.equal(renamed.householdName, 'Maple Street Kitchen');
+	assert.equal(backend.getHouseholdName(host.user), 'Maple Street Kitchen');
+	assert.equal(backend.getUserFromSession(host.token)?.householdName, 'Maple Street Kitchen');
+
+	const validInvite = backend.createHouseholdInvite(host.user);
+	const beforeCounts = {
+		users: (db.prepare('SELECT COUNT(*) AS count FROM users').get() as { count: number }).count,
+		households: (db.prepare('SELECT COUNT(*) AS count FROM households').get() as { count: number })
+			.count,
+		states: (db.prepare('SELECT COUNT(*) AS count FROM household_state').get() as { count: number })
+			.count,
+		prefs: (db.prepare('SELECT COUNT(*) AS count FROM user_preferences').get() as { count: number })
+			.count,
+		sessions: (db.prepare('SELECT COUNT(*) AS count FROM sessions').get() as { count: number })
+			.count
+	};
+
+	// Invalid / expired / short inviteCode fails HTTP 400 and rolls back BEGIN IMMEDIATE completely.
+	const badSignup = await authRoute.POST(
+		postEvent(
+			'/api/auth',
+			{},
+			{
+				action: 'register',
+				name: 'Rollback Guest',
+				email: 'rollback-guest@example.com',
+				password: 'a secure rollback password',
+				inviteCode: 'not-a-real-invite'
+			},
+			'198.51.100.81'
+		) as never
+	);
+	assert.equal(badSignup.status, 400);
+	assert.deepEqual(await badSignup.json(), { error: 'Invalid or expired invite code' });
+	assert.deepEqual(
+		{
+			users: (db.prepare('SELECT COUNT(*) AS count FROM users').get() as { count: number }).count,
+			households: (
+				db.prepare('SELECT COUNT(*) AS count FROM households').get() as { count: number }
+			).count,
+			states: (
+				db.prepare('SELECT COUNT(*) AS count FROM household_state').get() as { count: number }
+			).count,
+			prefs: (
+				db.prepare('SELECT COUNT(*) AS count FROM user_preferences').get() as { count: number }
+			).count,
+			sessions: (db.prepare('SELECT COUNT(*) AS count FROM sessions').get() as { count: number })
+				.count
+		},
+		beforeCounts
+	);
+
+	// Valid inviteCode binds invite.household_id directly, sets uses_remaining = 0, and creates zero solo households or household_state rows.
+	const goodSignup = await authRoute.POST(
+		postEvent(
+			'/api/auth',
+			{},
+			{
+				action: 'register',
+				name: 'Joined Signup Member',
+				email: 'joined-signup@example.com',
+				password: 'a secure joined member password',
+				inviteCode: `  ${validInvite.inviteCode}  `
+			},
+			'198.51.100.82'
+		) as never
+	);
+	assert.equal(goodSignup.status, 201);
+	const goodBody = (await goodSignup.json()) as {
+		user: { id: string; householdId: string; householdName?: string };
+	};
+	assert.equal(goodBody.user.householdId, host.user.householdId);
+	assert.equal(goodBody.user.householdName, 'Maple Street Kitchen');
+	assert.equal(
+		(db.prepare('SELECT COUNT(*) AS count FROM households').get() as { count: number }).count,
+		beforeCounts.households,
+		'must create zero solo households rows'
+	);
+	assert.equal(
+		(db.prepare('SELECT COUNT(*) AS count FROM household_state').get() as { count: number }).count,
+		beforeCounts.states,
+		'must create zero solo household_state rows'
+	);
+	assert.equal(
+		(
+			db
+				.prepare('SELECT uses_remaining FROM household_invites WHERE invite_id = ?')
+				.get(validInvite.inviteId) as { uses_remaining: number }
+		).uses_remaining,
+		0
+	);
+	assert.ok(
+		db.prepare('SELECT 1 FROM user_preferences WHERE user_id = ?').get(goodBody.user.id),
+		'must initialize user_preferences for the joined user'
+	);
+
+	// Reusing the consumed inviteCode at signup returns HTTP 400 without creating a user.
+	const replaySignup = await authRoute.POST(
+		postEvent(
+			'/api/auth',
+			{},
+			{
+				action: 'register',
+				name: 'Replay Guest',
+				email: 'replay-guest@example.com',
+				password: 'a secure replay password',
+				inviteCode: validInvite.inviteCode
+			},
+			'198.51.100.83'
+		) as never
+	);
+	assert.equal(replaySignup.status, 400);
+
+	// Rate limits (register-ip:, auth-email:, auth-ip:) run BEFORE checking household_invites so a valid invite remains unconsumed on HTTP 429.
+	const rateLimitedInvite = backend.createHouseholdInvite(host.user);
+	for (let index = 0; index < 5; index++) {
+		backend.consumeRateLimit('register-ip:198.51.100.84', 5, 60 * 60 * 1000);
+	}
+	const rateLimitedSignup = await authRoute.POST(
+		postEvent(
+			'/api/auth',
+			{},
+			{
+				action: 'register',
+				name: 'Rate Limited Guest',
+				email: 'rate-limited-guest@example.com',
+				password: 'a secure rate limit password',
+				inviteCode: rateLimitedInvite.inviteCode
+			},
+			'198.51.100.84'
+		) as never
+	);
+	assert.equal(rateLimitedSignup.status, 429);
+	assert.equal(
+		(
+			db
+				.prepare('SELECT uses_remaining FROM household_invites WHERE invite_id = ?')
+				.get(rateLimitedInvite.inviteId) as { uses_remaining: number }
+		).uses_remaining,
+		1
+	);
+
+	// External identity provisioning (OIDC / proxy) stays unchanged and provisions a named solo household.
+	const oidcUser = backend.resolveExternalIdentity({
+		issuer: 'https://idp.example',
+		subject: 'oidc-sub-unchanged-1',
+		email: 'oidc-unchanged@example.com',
+		name: 'OIDC Chef',
+		emailVerified: true
+	});
+	assert.equal(oidcUser.householdName, 'OIDC Chef’s household');
+	assert.notEqual(oidcUser.householdId, host.user.householdId);
+});
+
+test('household rename enforces 2..80 trimmed bounds, owner/successor authorization, and household-user rate limits', async () => {
+	const originalOwner = await backend.registerUser(
+		'Original Owner',
+		'rename-owner@example.com',
+		'a secure rename owner password'
+	);
+	const invite = backend.createHouseholdInvite(originalOwner.user);
+	const successor = await backend.registerUser(
+		'Successor Member',
+		'rename-successor@example.com',
+		'a secure successor password',
+		invite.inviteCode
+	);
+
+	// Non-owner cannot rename.
+	const memberRename = await householdRoute.POST(
+		postEvent(
+			'/api/household',
+			{ user: successor.user },
+			{ action: 'rename', name: 'Unauthorized Name' }
+		) as never
+	);
+	assert.equal(memberRename.status, 403);
+
+	// Bounds: < 2 trimmed chars and > 80 trimmed chars fail HTTP 400.
+	const tooShort = await householdRoute.POST(
+		postEvent(
+			'/api/household',
+			{ user: originalOwner.user },
+			{ action: 'rename', name: ' X ' }
+		) as never
+	);
+	assert.equal(tooShort.status, 400);
+	const tooLong = await householdRoute.POST(
+		postEvent(
+			'/api/household',
+			{ user: originalOwner.user },
+			{ action: 'rename', name: 'K'.repeat(81) }
+		) as never
+	);
+	assert.equal(tooLong.status, 400);
+
+	// Original owner renames household; successor owner promoted after leaveHousehold can also rename.
+	const ownerRename = await householdRoute.POST(
+		postEvent(
+			'/api/household',
+			{ user: originalOwner.user },
+			{ action: 'rename', name: '  Cedar House Kitchen  ' }
+		) as never
+	);
+	assert.equal(ownerRename.status, 200);
+	assert.equal(((await ownerRename.json()) as { name: string }).name, 'Cedar House Kitchen');
+
+	backend.leaveHousehold(originalOwner.user);
+	const refreshedSuccessor = backend.getUserFromSession(successor.token)!;
+	const successorRename = await householdRoute.POST(
+		postEvent(
+			'/api/household',
+			{ user: refreshedSuccessor },
+			{ action: 'rename', name: 'Successor’s Shared Table' }
+		) as never
+	);
+	assert.equal(successorRename.status, 200);
+	const successorData = (await successorRename.json()) as { name: string; canManage: boolean };
+	assert.equal(successorData.name, 'Successor’s Shared Table');
+	assert.equal(successorData.canManage, true);
+
+	// Rate limit under household-user: (40 per hour; 2 already consumed above).
+	for (let index = 0; index < 38; index++) {
+		backend.consumeRateLimit(`household-user:${refreshedSuccessor.id}`, 40, 60 * 60 * 1000);
+	}
+	const limitedRename = await householdRoute.POST(
+		postEvent(
+			'/api/household',
+			{ user: refreshedSuccessor },
+			{ action: 'rename', name: 'Rate Limited Rename' }
+		) as never
+	);
+	assert.equal(limitedRename.status, 429);
 });

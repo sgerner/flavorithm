@@ -32,6 +32,7 @@ import {
 	fieldIds,
 	focusFirstInvalid,
 	validateEmail,
+	validateHouseholdName,
 	validateInviteCode,
 	validateLeftoverServings,
 	validateMealDate,
@@ -278,6 +279,17 @@ test('meal, leftover, pantry, invite, thinking budget, and auth validators enfor
 		classifyAuthServerError('register', 'Enter a name between 2 and 80 characters.', 400),
 		{ name: true, email: false, password: false }
 	);
+	assert.deepEqual(classifyAuthServerError('register', 'Invalid or expired invite code', 400), {
+		name: false,
+		email: false,
+		password: false,
+		inviteCode: true
+	});
+
+	assert.equal(validateHouseholdName('Maple Street Kitchen'), '');
+	assert.equal(validateHouseholdName('  AB  '), '');
+	assert.match(validateHouseholdName(' A '), /2 to 80/);
+	assert.match(validateHouseholdName('H'.repeat(81)), /2 to 80/);
 
 	assert.equal(validateRegistrationName('Ada Lovelace'), '');
 	assert.match(validateRegistrationName('A'), /2 to 80/);
@@ -6590,4 +6602,104 @@ test('RecipeEditor and RecipeImport support multi-line step paste, auto-commit u
 		disposeImport();
 		importCompiled.clearTimers();
 	}
+});
+
+test('AccountDialogs and HouseholdDialogs render accessible inviteCode signup, guest backup prompt, household rename, and confirmJoin target identity', () => {
+	// 1. AccountDialogs register mode with #auth-invite-code + server error targeting inviteCode
+	const registerInviteErrorHtml = render(accountDialogsSsrMod.default, {
+		props: {
+			modal: 'auth',
+			managedAuth: false,
+			authMode: 'register',
+			name: 'Ada Lovelace',
+			email: 'ada@example.com',
+			password: 'a secure password',
+			authInviteCode: 'bad-code',
+			error: 'Invalid or expired invite code',
+			authServerTargets: { name: false, email: false, password: false, inviteCode: true },
+			pendingInviteSignupConfirm: true,
+			onAuthenticate: () => {},
+			onDeleteAccount: () => {},
+			onRecover: () => {},
+			onOpenRecover: () => {},
+			onToggleAuthMode: () => {}
+		}
+	}).body;
+	const registerInviteTags = assertValidRenderedAccessibility(
+		registerInviteErrorHtml,
+		'AccountDialogs register with inviteCode error and backup prompt'
+	);
+	assert.equal(
+		registerInviteTags.find((t) => t.attrs.id === 'auth-invite-code')?.attrs['aria-invalid'],
+		'true'
+	);
+	assert.match(
+		registerInviteTags.find((t) => t.attrs.id === 'auth-invite-code')?.attrs['aria-describedby'] ??
+			'',
+		/\bauth-form-error\b/
+	);
+	assert.match(registerInviteErrorHtml, /Export backup/);
+	assert.match(registerInviteErrorHtml, /Continue and join household/);
+
+	// 2. HouseholdDialogs owner rename controls + invalid draft
+	const ownerHouseholdHtml = render(householdDialogsSsrMod.default, {
+		props: {
+			modal: 'household',
+			user: {
+				id: 'owner-1',
+				householdId: 'hh-1',
+				householdName: 'Maple Street Kitchen',
+				name: 'Ada Lovelace',
+				email: 'ada@example.com',
+				emailVerified: true
+			},
+			householdName: 'Maple Street Kitchen',
+			householdNameDraft: 'M',
+			householdNameError: 'Enter a household name from 2 to 80 characters.',
+			members: [{ id: 'owner-1', name: 'Ada Lovelace', email: 'ada@example.com', role: 'owner' }],
+			canManageHousehold: true,
+			onAskRemoveMember: () => {},
+			onRevokeInvite: () => {},
+			onCreateInvite: () => {},
+			onCopyInvite: () => {},
+			onJoin: () => {},
+			onConfirmJoin: () => {},
+			onCancelConfirmJoin: () => {},
+			onLeaveHousehold: () => {},
+			onConfirmRemoveMember: () => {},
+			onCancelRemoveMember: () => {}
+		}
+	}).body;
+	const ownerHouseholdTags = assertValidRenderedAccessibility(
+		ownerHouseholdHtml,
+		'HouseholdDialogs owner rename error'
+	);
+	assert.equal(
+		ownerHouseholdTags.find((t) => t.attrs.id === 'household-name')?.attrs['aria-invalid'],
+		'true'
+	);
+	assert.match(ownerHouseholdHtml, /Save household name/);
+	assert.match(ownerHouseholdHtml, /Maple Street Kitchen/);
+
+	// 3. HouseholdDialogs confirmJoin displaying target householdName and ownerName
+	const confirmJoinHtml = render(householdDialogsSsrMod.default, {
+		props: {
+			modal: 'confirmJoin',
+			targetHouseholdName: 'Cedar House Kitchen',
+			targetOwnerName: 'Grace Hopper',
+			onAskRemoveMember: () => {},
+			onRevokeInvite: () => {},
+			onCreateInvite: () => {},
+			onCopyInvite: () => {},
+			onJoin: () => {},
+			onConfirmJoin: () => {},
+			onCancelConfirmJoin: () => {},
+			onLeaveHousehold: () => {},
+			onConfirmRemoveMember: () => {},
+			onCancelRemoveMember: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(confirmJoinHtml, 'HouseholdDialogs confirmJoin target identity');
+	assert.match(confirmJoinHtml, /Cedar House Kitchen/);
+	assert.match(confirmJoinHtml, /Grace Hopper/);
 });

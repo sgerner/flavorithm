@@ -27,7 +27,8 @@ const authActionSchema = z.discriminatedUnion('action', [
 		action: z.literal('register'),
 		name: z.string().trim().min(2).max(80),
 		email: z.string().trim().max(254).pipe(z.email()),
-		password: z.string().min(10).max(128)
+		password: z.string().min(10).max(128),
+		inviteCode: z.string().trim().max(1000).optional()
 	}),
 	z.object({
 		action: z.literal('login'),
@@ -226,7 +227,7 @@ export const POST: RequestHandler = async (event) => {
 		consumeRateLimit(`auth-email:${email}`, 10, 15 * 60 * 1000);
 		if (payload.action === 'register') {
 			consumeRateLimit(`register-ip:${ip}`, 5, 60 * 60 * 1000);
-			const result = await registerUser(payload.name, email, payload.password);
+			const result = await registerUser(payload.name, email, payload.password, payload.inviteCode);
 			setSessionCookie(event.cookies, event.request, result.token, result.expiresAt);
 			return Response.json({ user: result.user }, { status: 201 });
 		}

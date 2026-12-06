@@ -9,6 +9,7 @@ import {
 	clearSessionResetToken,
 	createScopedWorkflow,
 	entitledChatGPTAccountId,
+	hasGuestKitchenEdits,
 	isConnectivityLogoutError,
 	matchesWorkflowOwner,
 	persistSessionResetToken,
@@ -1861,5 +1862,167 @@ test('isConnectivityLogoutError distinguishes unreachable offline logout failure
 	assert.equal(
 		isConnectivityLogoutError(Object.assign(new Error('Forbidden'), { status: 403 })),
 		false
+	);
+});
+
+test('hasGuestKitchenEdits detects any guest pantry, recipe, meal, or shopping customization while ignoring untouched starter kitchens', () => {
+	assert.equal(hasGuestKitchenEdits(createInitialState()), false);
+	assert.equal(hasGuestKitchenEdits(createNewUserState()), false);
+
+	const pantryEdit = createInitialState();
+	pantryEdit.pantry.push({
+		id: 'guest-garlic',
+		name: 'Garlic',
+		quantity: 3,
+		unit: 'cloves',
+		category: 'Produce'
+	});
+	assert.equal(hasGuestKitchenEdits(pantryEdit), true);
+
+	const recipeSavedEdit = createInitialState();
+	const unsavedSeed = recipeSavedEdit.recipes.find((recipe) => !recipe.saved)!;
+	unsavedSeed.saved = true;
+	assert.equal(hasGuestKitchenEdits(recipeSavedEdit), true);
+
+	const mealEdit = createInitialState();
+	mealEdit.meals.push({
+		id: 'guest-meal',
+		date: '2026-12-06',
+		slot: 'Dinner',
+		recipeId: mealEdit.recipes[0].id,
+		servings: 2
+	});
+	assert.equal(hasGuestKitchenEdits(mealEdit), true);
+
+	const shoppingEdit = createInitialState();
+	shoppingEdit.shopping.push({
+		id: 'guest-shop',
+		name: 'Lemons',
+		quantity: 2,
+		unit: 'each',
+		checked: false
+	});
+	assert.equal(hasGuestKitchenEdits(shoppingEdit), true);
+});
+
+test('runLocalAuthenticateWorkflow with inviteCode skips staging guest edits, preserves guest storage on 400 failure, and adopts shared household state on success', async () => {
+	const guestKitchen = createInitialState();
+	guestKitchen.pantry.push({
+		id: 'guest-basil',
+		name: 'Fresh basil',
+		quantity: 1,
+		unit: 'bunch',
+		category: 'Produce'
+	});
+	assert.equal(
+		prepareGuestKitchenForAuth('register', guestKitchen, undefined, 'INVITE-RAW-CODE'),
+		null
+	);
+	assert.ok(prepareGuestKitchenForAuth('register', guestKitchen, undefined, '   '));
+
+	const sharedState = createNewUserState();
+	sharedState.pantry.push({
+		id: 'shared-olive-oil',
+		name: 'Olive oil',
+		quantity: 1,
+		unit: 'bottle',
+		category: 'Pantry'
+	});
+
+	let guestCleared = 0;
+	let stagedCalls = 0;
+	let createStateCalls = 0;
+	let syncKitchenCalls = 0;
+	let adoptedState: AppState | null = null;
+
+	// Failed invite signup (HTTP 400) must not clear guest storage or touch /api/state.
+	await assert.rejects(
+		() =>
+			runLocalAuthenticateWorkflow({
+				authMode: 'register',
+				inviteCode: 'bad-invite-code',
+				getKitchen: () => guestKitchen,
+				authenticateRequest: async () => {
+					throw Object.assign(new Error('Invalid or expired invite code'), { status: 400 });
+				},
+				onAuthenticated: () => {},
+				stageGuestKitchen: () => {
+					stagedCalls += 1;
+				},
+				hasSyncError: () => false,
+				clearGuestStorage: () => {
+					guestCleared += 1;
+				},
+				fetchState: async () => ({ state: sharedState }),
+				createState: async () => {
+					createStateCalls += 1;
+					return { state: sharedState };
+				},
+				adoptKitchen: (nextState: AppState) => {
+					adoptedState = nextState;
+				},
+				hasPendingSnapshot: () => false,
+				syncKitchen: async () => {
+					syncKitchenCalls += 1;
+				},
+				isOnline: () => true,
+				retrySync: async () => {},
+				failStateLoad: () => {}
+			}),
+		/Invalid or expired invite code/
+	);
+	assert.equal(guestCleared, 0);
+	assert.equal(stagedCalls, 0);
+	assert.equal(adoptedState, null);
+
+	// Valid invite signup clears guest storage after auth and adopts shared state without PUT /api/state.
+	const joinedUser: User = {
+		id: 'user-joined',
+		householdId: 'hh-shared',
+		householdName: 'Maple Street Kitchen',
+		name: 'Taylor Cook',
+		email: 'taylor@example.com',
+		emailVerified: false
+	};
+	const outcome = await runLocalAuthenticateWorkflow({
+		authMode: 'register',
+		inviteCode: '  VALID-INVITE-123  ',
+		getKitchen: () => guestKitchen,
+		authenticateRequest: async () => ({ user: joinedUser }),
+		onAuthenticated: () => {},
+		stageGuestKitchen: () => {
+			stagedCalls += 1;
+		},
+		hasSyncError: () => false,
+		clearGuestStorage: () => {
+			guestCleared += 1;
+		},
+		fetchState: async () => ({ state: sharedState }),
+		createState: async () => {
+			createStateCalls += 1;
+			return { state: sharedState };
+		},
+		adoptKitchen: (nextState: AppState) => {
+			adoptedState = nextState;
+		},
+		hasPendingSnapshot: () => false,
+		syncKitchen: async () => {
+			syncKitchenCalls += 1;
+		},
+		isOnline: () => true,
+		retrySync: async () => {},
+		failStateLoad: () => {}
+	});
+
+	assert.equal(outcome.stateLoaded, true);
+	assert.equal(outcome.guestKitchen, null);
+	assert.equal(stagedCalls, 0);
+	assert.equal(guestCleared, 1);
+	assert.equal(createStateCalls, 0);
+	assert.equal(syncKitchenCalls, 0);
+	const verifiedAdopted = adoptedState as AppState | null;
+	assert.deepEqual(
+		verifiedAdopted?.pantry.map((item) => item.id),
+		['shared-olive-oil']
 	);
 });
