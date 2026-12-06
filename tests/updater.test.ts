@@ -116,16 +116,29 @@ interface Harness {
 	cleanup: () => Promise<void>;
 }
 
+interface ContainerInspectSnapshot {
+	status: string;
+	health?: string | null;
+}
+
 interface DockerSimState {
 	containerImage: string;
+	containerStatus: string;
 	containerHealth: string;
+	containerLogs: string;
+	inspectSequence?: ContainerInspectSnapshot[];
+	inspectIndex?: number;
 	tags: Record<string, string>;
 	imageHealthMap: Record<string, string>;
+	imageStatusMap?: Record<string, string>;
+	imageLogsMap?: Record<string, string>;
+	imageInspectSequenceMap?: Record<string, ContainerInspectSnapshot[]>;
 	nextBuildImage: string;
 	failBuild: boolean;
 	failUpCount: number;
 	failRollbackHealthCount: number;
 	failRollbackTag: boolean;
+	failLogs?: boolean;
 }
 
 function git(cwd: string, args: string[]) {
@@ -193,7 +206,9 @@ async function createHarness(): Promise<Harness> {
 
 	const initialDockerState: DockerSimState = {
 		containerImage: initialImage,
+		containerStatus: 'running',
 		containerHealth: 'healthy',
+		containerLogs: '',
 		tags: {
 			'flavorithm:local': initialImage,
 			'flavorithm:rollback': initialImage
@@ -201,11 +216,15 @@ async function createHarness(): Promise<Harness> {
 		imageHealthMap: {
 			[initialImage]: 'healthy'
 		},
+		imageStatusMap: {},
+		imageLogsMap: {},
+		imageInspectSequenceMap: {},
 		nextBuildImage: 'sha256:2222222222222222222222222222222222222222222222222222222222222222',
 		failBuild: false,
 		failUpCount: 0,
 		failRollbackHealthCount: 0,
-		failRollbackTag: false
+		failRollbackTag: false,
+		failLogs: false
 	};
 	writeFileSync(dockerStateFile, JSON.stringify(initialDockerState, null, 2));
 	writeFileSync(dockerLogFile, '');
@@ -256,24 +275,72 @@ function validateComposeFiles(composePaths) {
 if (args[0] === 'inspect') {
 	const fmtIdx = args.indexOf('--format');
 	const fmt = fmtIdx >= 0 ? args[fmtIdx + 1] : '';
+	if (state.containerStatus === 'missing') {
+		process.exit(1);
+	}
 	if (fmt.includes('.Image')) {
 		process.stdout.write(state.containerImage + '\\n');
 		process.exit(0);
 	}
-	if (fmt.includes('.State.Health')) {
-		if (
-			state.containerImage === state.tags['flavorithm:rollback'] &&
-			state.failRollbackHealthCount > 0
-		) {
-			state.failRollbackHealthCount -= 1;
-			saveState();
-			process.stdout.write('unhealthy\\n');
-			process.exit(0);
+	let status = state.containerStatus ?? 'running';
+	let health = state.containerHealth ?? '';
+	if (
+		state.containerImage === state.tags['flavorithm:rollback'] &&
+		state.failRollbackHealthCount > 0
+	) {
+		state.failRollbackHealthCount -= 1;
+		saveState();
+		status = 'running';
+		health = 'unhealthy';
+	} else if (Array.isArray(state.inspectSequence) && state.inspectSequence.length > 0) {
+		const idx = Math.min(state.inspectIndex ?? 0, state.inspectSequence.length - 1);
+		const snap = state.inspectSequence[idx];
+		state.inspectIndex = (state.inspectIndex ?? 0) + 1;
+		saveState();
+		if (snap.status === 'missing') {
+			process.exit(1);
 		}
-		process.stdout.write(state.containerHealth + '\\n');
+		status = snap.status;
+		health = snap.health ?? '';
+	}
+	if (fmt === '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}') {
+		process.stdout.write(status + '|' + health + '\\n');
+		process.exit(0);
+	}
+	if (fmt.includes('.State.Health')) {
+		process.stdout.write((health || status) + '\\n');
+		process.exit(0);
+	}
+	if (fmt.includes('.State.Status')) {
+		process.stdout.write(status + '\\n');
 		process.exit(0);
 	}
 	process.exit(1);
+}
+
+if (args[0] === 'logs') {
+	const container = args[args.length - 1];
+	if (container !== 'flavorithm' || state.failLogs || state.containerStatus === 'missing') {
+		if (state.containerLogs) {
+			process.stderr.write(state.containerLogs);
+		} else {
+			process.stderr.write('Error response from daemon: No such container: ' + container + '\\n');
+		}
+		process.exit(1);
+	}
+	const tailIdx = args.indexOf('--tail');
+	const tailCount = tailIdx >= 0 ? Number(args[tailIdx + 1]) : NaN;
+	let output = state.containerLogs ?? '';
+	if (Number.isInteger(tailCount) && tailCount >= 0 && output) {
+		const hasTrailingNewline = output.endsWith('\\n');
+		const lines = hasTrailingNewline ? output.slice(0, -1).split('\\n') : output.split('\\n');
+		const sliced = tailCount === 0 ? [] : lines.slice(-tailCount);
+		output = sliced.join('\\n') + (hasTrailingNewline && sliced.length > 0 ? '\\n' : '');
+	}
+	if (output) {
+		process.stderr.write(output);
+	}
+	process.exit(0);
 }
 
 if (args[0] === 'tag') {
@@ -329,7 +396,20 @@ if (args[0] === 'compose') {
 			process.exit(1);
 		}
 		state.containerImage = localImage;
-		state.containerHealth = state.imageHealthMap[localImage] ?? 'healthy';
+		state.containerStatus =
+			(state.imageStatusMap && state.imageStatusMap[localImage]) || 'running';
+		state.containerHealth =
+			state.imageHealthMap[localImage] !== undefined
+				? state.imageHealthMap[localImage]
+				: 'healthy';
+		if (state.imageLogsMap && Object.prototype.hasOwnProperty.call(state.imageLogsMap, localImage)) {
+			state.containerLogs = state.imageLogsMap[localImage];
+		}
+		state.inspectSequence =
+			state.imageInspectSequenceMap && state.imageInspectSequenceMap[localImage]
+				? state.imageInspectSequenceMap[localImage]
+				: undefined;
+		state.inspectIndex = 0;
 		saveState();
 		process.exit(0);
 	}
@@ -1184,8 +1264,8 @@ test('preserves deployed-state image when Poll 1 rollback fails and retries reco
 				...h.readDockerState().imageHealthMap,
 				[brokenImage]: 'unhealthy'
 			},
-			// Rollback health check fails across both attempts on Poll 1 (health_max_attempts=2)
-			failRollbackHealthCount: 2
+			// Rollback health check stops immediately after one unhealthy poll on Poll 1
+			failRollbackHealthCount: 1
 		});
 
 		const brokenSha = h.commitAndPush({ 'version.txt': 'rollback-retry\n' }, 'Broken release');

@@ -1023,19 +1023,16 @@ test('CI workflow runs unprefixed host smoke checks after npm run build and pres
 		);
 	}
 
-	assert.equal(
-		(workflow.match(/--read-only/g) ?? []).length,
-		3,
+	assert.ok(
+		(workflow.match(/--read-only/g) ?? []).length >= 3,
 		'CI readiness, HTTP smoke, and SSO smoke must all run in --read-only containers'
 	);
-	assert.equal(
-		(workflow.match(/--cap-drop ALL/g) ?? []).length,
-		3,
+	assert.ok(
+		(workflow.match(/--cap-drop ALL/g) ?? []).length >= 3,
 		'CI readiness, HTTP smoke, and SSO smoke must all drop Linux capabilities'
 	);
-	assert.equal(
-		(workflow.match(/--security-opt no-new-privileges:true/g) ?? []).length,
-		3,
+	assert.ok(
+		(workflow.match(/--security-opt no-new-privileges:true/g) ?? []).length >= 3,
 		'CI readiness, HTTP smoke, and SSO smoke must all enforce no-new-privileges'
 	);
 

@@ -13,6 +13,7 @@ import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import type * as butlerMod from '../src/lib/butler.ts';
 import { ButlerCommandSchema, applyButlerCommands } from '../src/lib/butler.ts';
 import { createInitialState, createNewUserState, seedRecipes } from '../src/lib/data.ts';
+import * as discoveryMod from '../src/lib/discovery.ts';
 import {
 	DIET_OPTIONS,
 	evaluateRecipeConflicts,
