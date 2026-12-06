@@ -1,6 +1,13 @@
 import type { PickerOption } from './search-picker.ts';
 import type { Ingredient, Preferences, Recipe } from './types.ts';
 
+export {
+	buildCookFromPantryPrompt,
+	buildUseFirstPrompt,
+	normalizeGenerateContext,
+	normalizeSearchPrompt
+} from './ai-requests.ts';
+
 export const HOST_CONNECTION_ID = 'host-chatgpt';
 
 export function formatRetryWait(seconds: number): string {

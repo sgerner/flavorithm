@@ -446,10 +446,7 @@ type PantryMutation =
 			beforeStep?: AppState['pantry'][number];
 	  };
 
-function reducesIngredientStock(
-	before: AppState['pantry'][number] | undefined,
-	after: AppState['pantry'][number]
-): boolean {
+export function reducesIngredientStock(before: Ingredient | undefined, after: Ingredient): boolean {
 	if (!before || !(before.quantity > 0)) return false;
 	if (normalizeName(after.name) !== normalizeName(before.name)) return true;
 	const nextInBeforeUnit = convertCompatibleQuantity(after.quantity, after.unit, before.unit);
@@ -498,6 +495,35 @@ export function applyButlerCommands(
 	};
 	recordShoppingScopes(state);
 
+	const runTrackedCompletion = (
+		deductRecipeId: string | undefined,
+		deductPantry: boolean,
+		complete: (currentState: AppState) => AppState
+	) => {
+		const beforePantry = state.pantry;
+		if (deductPantry && deductRecipeId) {
+			const recipe = state.recipes.find((item) => item.id === deductRecipeId);
+			for (const ingredient of recipe?.ingredients ?? []) {
+				if (
+					Number.isFinite(ingredient.quantity) &&
+					ingredient.quantity > 0 &&
+					ingredient.unit.trim()
+				) {
+					deductedIngredientNames.add(normalizeName(ingredient.name));
+				}
+			}
+		}
+		state = complete(state);
+		if (state.pantry !== beforePantry) {
+			for (const item of state.pantry) {
+				const prev = beforePantry.find((entry) => entry.id === item.id);
+				if (prev && item.quantity < prev.quantity) deductedPantryIds.add(item.id);
+			}
+			state = refreshMealPlanScopes(state, touchedScopes, safeNow);
+		}
+		recordShoppingScopes(state);
+	};
+
 	for (const command of commands) {
 		switch (command.type) {
 			case 'recipe.upsert': {
@@ -536,42 +562,22 @@ export function applyButlerCommands(
 				state = deleteRecipe(state, command.id, safeNow);
 				recordShoppingScopes(state);
 				break;
-			case 'recipe.complete': {
+			case 'recipe.complete':
 				requireId(state.recipes, command.id);
 				recordShoppingScopes(state);
-				const beforePantry = state.pantry;
-				if (command.deductPantry) {
-					const recipe = state.recipes.find((item) => item.id === command.id);
-					for (const ingredient of recipe?.ingredients ?? []) {
-						if (
-							Number.isFinite(ingredient.quantity) &&
-							ingredient.quantity > 0 &&
-							ingredient.unit.trim()
-						) {
-							deductedIngredientNames.add(normalizeName(ingredient.name));
-						}
-					}
-				}
-				state = completeRecipe(
-					state,
-					command.id,
-					{
-						servings: command.servings,
-						deductPantry: command.deductPantry,
-						leftoverServings: command.leftoverServings ?? 0
-					},
-					safeNow
+				runTrackedCompletion(command.id, command.deductPantry, (currentState) =>
+					completeRecipe(
+						currentState,
+						command.id,
+						{
+							servings: command.servings,
+							deductPantry: command.deductPantry,
+							leftoverServings: command.leftoverServings ?? 0
+						},
+						safeNow
+					)
 				);
-				if (state.pantry !== beforePantry) {
-					for (const item of state.pantry) {
-						const prev = beforePantry.find((entry) => entry.id === item.id);
-						if (prev && item.quantity < prev.quantity) deductedPantryIds.add(item.id);
-					}
-					state = refreshMealPlanScopes(state, touchedScopes, safeNow);
-				}
-				recordShoppingScopes(state);
 				break;
-			}
 			case 'pantry.upsert': {
 				recordShoppingScopes(state);
 				const previous = state.pantry.find((item) => item.id === command.item.id);
@@ -632,36 +638,20 @@ export function applyButlerCommands(
 				recordShoppingScopes(state);
 				const targetMeal = state.meals.find((item) => item.id === command.id);
 				if (targetMeal) recordAffectedDates([targetMeal.date]);
-				const beforePantry = state.pantry;
-				if (command.deductPantry && targetMeal && !targetMeal.completedAt) {
-					const recipe = state.recipes.find((item) => item.id === targetMeal.recipeId);
-					for (const ingredient of recipe?.ingredients ?? []) {
-						if (
-							Number.isFinite(ingredient.quantity) &&
-							ingredient.quantity > 0 &&
-							ingredient.unit.trim()
-						) {
-							deductedIngredientNames.add(normalizeName(ingredient.name));
-						}
-					}
-				}
-				state = completeMeal(
-					state,
-					command.id,
-					{
-						deductPantry: command.deductPantry,
-						leftoverServings: command.leftoverServings ?? 0
-					},
-					safeNow
+				runTrackedCompletion(
+					targetMeal && !targetMeal.completedAt ? targetMeal.recipeId : undefined,
+					command.deductPantry,
+					(currentState) =>
+						completeMeal(
+							currentState,
+							command.id,
+							{
+								deductPantry: command.deductPantry,
+								leftoverServings: command.leftoverServings ?? 0
+							},
+							safeNow
+						)
 				);
-				if (state.pantry !== beforePantry) {
-					for (const item of state.pantry) {
-						const prev = beforePantry.find((entry) => entry.id === item.id);
-						if (prev && item.quantity < prev.quantity) deductedPantryIds.add(item.id);
-					}
-					state = refreshMealPlanScopes(state, touchedScopes, safeNow);
-				}
-				recordShoppingScopes(state);
 				break;
 			}
 			case 'shopping.upsert': {
