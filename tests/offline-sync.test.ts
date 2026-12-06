@@ -1563,6 +1563,830 @@ test('mergePendingKitchenJournal anchors cross-tab conflict remote values to ser
 	]);
 });
 
+test('syncPendingKitchenJournal sends optimistic PUT with 0 GETs when baseline and record ETags are confirmed', async () => {
+	const base = createNewUserState();
+	const local = structuredClone(base);
+	local.shopping.push({
+		id: 'optimistic-bread',
+		name: 'sourdough',
+		quantity: 1,
+		unit: 'loaf',
+		checked: true
+	});
+	const record: PendingJournalRecord = {
+		writerId: 'tab-online',
+		pending: {
+			userId: 'a',
+			householdId: 'home',
+			base,
+			local,
+			etag: 'etag-confirmed',
+			updatedAt: 10,
+			writerId: 'tab-online'
+		},
+		keys: []
+	};
+	let gets = 0;
+	const puts: Array<{ etag: string; shoppingIds: string[] }> = [];
+	const result = await syncPendingKitchenJournal(
+		[record],
+		{
+			identity: { userId: 'a', householdId: 'home' },
+			get: async () => {
+				gets += 1;
+				throw new Error('Unexpected GET during uncontended optimistic save');
+			},
+			put: async (state, etag) => {
+				puts.push({ etag, shoppingIds: state.shopping.map((item) => item.id) });
+				return { state, etag: 'etag-next' };
+			}
+		},
+		undefined,
+		undefined,
+		{
+			baseline: { state: base, etag: 'etag-confirmed' }
+		}
+	);
+	assert.equal(gets, 0);
+	assert.deepEqual(puts, [{ etag: 'etag-confirmed', shoppingIds: ['optimistic-bread'] }]);
+	assert.equal(result.saved, true);
+	assert.equal(result.etag, 'etag-next');
+	assert.equal(result.conflicts.length, 0);
+});
+
+test('syncPendingKitchenJournal fetches GET before PUT when pending records have null or empty ETag', async () => {
+	for (const missingEtag of [null, '', '   '] as const) {
+		const base = createNewUserState();
+		const local = structuredClone(base);
+		local.pantry.push({
+			id: 'provisional-item',
+			name: 'cumin',
+			quantity: 1,
+			unit: 'jar',
+			category: 'Spices'
+		});
+		const remote = structuredClone(base);
+		remote.shopping.push({
+			id: 'household-item',
+			name: 'limes',
+			quantity: 4,
+			unit: 'piece',
+			checked: false
+		});
+		let gets = 0;
+		const putEtags: string[] = [];
+		const result = await syncPendingKitchenJournal(
+			[
+				{
+					writerId: 'tab-provisional',
+					pending: {
+						userId: 'a',
+						householdId: 'home',
+						base,
+						local,
+						etag: missingEtag,
+						updatedAt: 1,
+						writerId: 'tab-provisional'
+					},
+					keys: []
+				}
+			],
+			{
+				identity: { userId: 'a', householdId: 'home' },
+				get: async () => {
+					gets += 1;
+					return {
+						state: structuredClone(remote),
+						etag: 'etag-remote',
+						userId: 'a',
+						householdId: 'home'
+					};
+				},
+				put: async (state, etag) => {
+					putEtags.push(etag);
+					return { state, etag: 'etag-saved' };
+				}
+			},
+			undefined,
+			undefined,
+			{
+				baseline: { state: base, etag: 'etag-baseline' }
+			}
+		);
+		assert.equal(gets, 1);
+		assert.deepEqual(putEtags, ['etag-remote']);
+		assert.equal(result.saved, true);
+		assert.deepEqual(
+			result.state.pantry.map((item) => item.id),
+			['provisional-item']
+		);
+		assert.deepEqual(
+			result.state.shopping.map((item) => item.id),
+			['household-item']
+		);
+	}
+});
+
+test('syncPendingKitchenJournal pauses cross-tab local conflicts via GET without sending an unreviewed PUT', async () => {
+	const base = createNewUserState();
+	const tabA = structuredClone(base);
+	tabA.preferences.maxTime = 20;
+	const tabB = structuredClone(base);
+	tabB.preferences.maxTime = 55;
+	const remote = structuredClone(base);
+	remote.pantry.push({ id: 'oats', name: 'oats', quantity: 1, unit: 'bag', category: 'Grains' });
+	let gets = 0;
+	let puts = 0;
+	const result = await syncPendingKitchenJournal(
+		[
+			{
+				writerId: 'tab-a',
+				pending: {
+					userId: 'a',
+					householdId: 'home',
+					base,
+					local: tabA,
+					etag: 'etag-1',
+					createdAt: 1,
+					updatedAt: 1,
+					writerId: 'tab-a'
+				},
+				keys: []
+			},
+			{
+				writerId: 'tab-b',
+				pending: {
+					userId: 'a',
+					householdId: 'home',
+					base,
+					local: tabB,
+					etag: 'etag-1',
+					createdAt: 2,
+					updatedAt: 2,
+					writerId: 'tab-b'
+				},
+				keys: []
+			}
+		],
+		{
+			identity: { userId: 'a', householdId: 'home' },
+			get: async () => {
+				gets += 1;
+				return {
+					state: structuredClone(remote),
+					etag: 'etag-2',
+					userId: 'a',
+					householdId: 'home'
+				};
+			},
+			put: async (state) => {
+				puts += 1;
+				return { state, etag: 'etag-3' };
+			}
+		},
+		undefined,
+		undefined,
+		{ baseline: { state: base, etag: 'etag-1' } }
+	);
+	assert.equal(gets, 1);
+	assert.equal(puts, 0);
+	assert.equal(result.saved, false);
+	assert.equal(result.etag, 'etag-2');
+	assert.equal(result.conflicts.length, 1);
+	assert.equal(result.conflicts[0].path, 'kitchen.preferences.maxTime');
+});
+
+test('optimistic routine sync retries HTTP 412 up to twice and throws after exhausting retries', async () => {
+	const base = createNewUserState();
+	const local = structuredClone(base);
+	local.preferences.maxTime = 25;
+
+	// Case 1: Initial optimistic PUT hits 412, retry 1 hits 412, retry 2 succeeds (2 GETs, 3 PUTs).
+	const remote = structuredClone(base);
+	let gets = 0;
+	const putEtags: string[] = [];
+	const recovered = await syncPendingKitchenJournal(
+		[
+			{
+				writerId: 'tab-1',
+				pending: {
+					userId: 'a',
+					householdId: 'home',
+					base,
+					local,
+					etag: 'etag-1',
+					updatedAt: 1,
+					writerId: 'tab-1'
+				},
+				keys: []
+			}
+		],
+		{
+			identity: { userId: 'a', householdId: 'home' },
+			get: async () => {
+				gets += 1;
+				if (gets === 1) {
+					remote.pantry = [
+						{ id: 'garlic', name: 'garlic', quantity: 3, unit: 'clove', category: 'Produce' }
+					];
+					return {
+						state: structuredClone(remote),
+						etag: 'etag-2',
+						userId: 'a',
+						householdId: 'home'
+					};
+				}
+				remote.shopping = [
+					{ id: 'pasta', name: 'pasta', quantity: 1, unit: 'box', checked: false }
+				];
+				return {
+					state: structuredClone(remote),
+					etag: 'etag-3',
+					userId: 'a',
+					householdId: 'home'
+				};
+			},
+			put: async (state, etag) => {
+				putEtags.push(etag);
+				if (putEtags.length < 3) {
+					throw Object.assign(new Error('Precondition Failed'), { status: 412 });
+				}
+				return { state, etag: 'etag-4' };
+			}
+		},
+		undefined,
+		undefined,
+		{ baseline: { state: base, etag: 'etag-1' } }
+	);
+	assert.equal(gets, 2);
+	assert.deepEqual(putEtags, ['etag-1', 'etag-2', 'etag-3']);
+	assert.equal(recovered.saved, true);
+	assert.equal(recovered.state.preferences.maxTime, 25);
+	assert.deepEqual(
+		recovered.state.pantry.map((item) => item.id),
+		['garlic']
+	);
+	assert.deepEqual(
+		recovered.state.shopping.map((item) => item.id),
+		['pasta']
+	);
+
+	// Case 2: Optimistic PUT + 2 retries all hit 412 -> throws 412 after 2 GETs and 3 PUTs.
+	let exhaustedGets = 0;
+	let exhaustedPuts = 0;
+	await assert.rejects(
+		() =>
+			syncPendingKitchenJournal(
+				[
+					{
+						writerId: 'tab-1',
+						pending: {
+							userId: 'a',
+							householdId: 'home',
+							base,
+							local,
+							etag: 'etag-1',
+							updatedAt: 1,
+							writerId: 'tab-1'
+						},
+						keys: []
+					}
+				],
+				{
+					identity: { userId: 'a', householdId: 'home' },
+					get: async () => {
+						exhaustedGets += 1;
+						return {
+							state: structuredClone(remote),
+							etag: `etag-${exhaustedGets + 1}`,
+							userId: 'a',
+							householdId: 'home'
+						};
+					},
+					put: async () => {
+						exhaustedPuts += 1;
+						throw Object.assign(new Error('Precondition Failed'), { status: 412 });
+					}
+				},
+				undefined,
+				undefined,
+				{ baseline: { state: base, etag: 'etag-1' } }
+			),
+		{ status: 412 }
+	);
+	assert.equal(exhaustedGets, 2);
+	assert.equal(exhaustedPuts, 3);
+});
+
+test('prefer resolution with reviewedState sends resolved PUT directly and refreshes conflicts via 1 GET on 412', async () => {
+	const base = createNewUserState();
+	const local = structuredClone(base);
+	local.preferences.maxTime = 20;
+	const reviewedState = structuredClone(base);
+	reviewedState.preferences.maxTime = 60;
+	reviewedState.pantry.push({
+		id: 'beans',
+		name: 'beans',
+		quantity: 2,
+		unit: 'can',
+		category: 'Pantry'
+	});
+	const record: PendingJournalRecord = {
+		writerId: 'tab-1',
+		pending: {
+			userId: 'a',
+			householdId: 'home',
+			base,
+			local,
+			etag: 'etag-1',
+			updatedAt: 1,
+			writerId: 'tab-1'
+		},
+		keys: []
+	};
+
+	let directGets = 0;
+	const directPuts: Array<{ etag: string; maxTime: number; pantryIds: string[] }> = [];
+	const saved = await syncPendingKitchenJournal(
+		[record],
+		{
+			identity: { userId: 'a', householdId: 'home' },
+			get: async () => {
+				directGets += 1;
+				throw new Error('Unexpected GET during reviewed conflict resolution');
+			},
+			put: async (state, etag) => {
+				directPuts.push({
+					etag,
+					maxTime: state.preferences.maxTime,
+					pantryIds: state.pantry.map((item) => item.id)
+				});
+				return { state, etag: 'etag-3' };
+			}
+		},
+		'local',
+		'etag-2',
+		{ reviewedState }
+	);
+	assert.equal(directGets, 0);
+	assert.deepEqual(directPuts, [{ etag: 'etag-2', maxTime: 20, pantryIds: ['beans'] }]);
+	assert.equal(saved.saved, true);
+	assert.equal(saved.etag, 'etag-3');
+
+	const latestRemote = structuredClone(reviewedState);
+	latestRemote.preferences.allergies = 'sesame';
+	let staleGets = 0;
+	const stalePutEtags: string[] = [];
+	const stale = await syncPendingKitchenJournal(
+		[record],
+		{
+			identity: { userId: 'a', householdId: 'home' },
+			get: async () => {
+				staleGets += 1;
+				return {
+					state: structuredClone(latestRemote),
+					etag: 'etag-3',
+					userId: 'a',
+					householdId: 'home'
+				};
+			},
+			put: async (_state, etag) => {
+				stalePutEtags.push(etag);
+				throw Object.assign(new Error('Precondition Failed'), { status: 412 });
+			}
+		},
+		'remote',
+		'etag-2',
+		{ reviewedState }
+	);
+	assert.equal(staleGets, 1);
+	assert.deepEqual(stalePutEtags, ['etag-2']);
+	assert.equal(stale.saved, false);
+	assert.equal(stale.staleEtag, true);
+	assert.equal(stale.etag, 'etag-3');
+	assert.equal(stale.conflicts.length, 1);
+});
+
+test('syncPendingKitchenJournal verifies identity around optimistic PUT', async () => {
+	const base = createNewUserState();
+	const local = structuredClone(base);
+	local.preferences.maxTime = 20;
+	const identity = { userId: 'a', householdId: 'home' };
+	await assert.rejects(
+		() =>
+			syncPendingKitchenJournal(
+				[
+					{
+						writerId: 'tab-1',
+						pending: {
+							userId: 'a',
+							householdId: 'home',
+							base,
+							local,
+							etag: 'etag-1',
+							updatedAt: 1,
+							writerId: 'tab-1'
+						},
+						keys: []
+					}
+				],
+				{
+					identity,
+					get: async () => {
+						throw new Error('Unexpected GET');
+					},
+					put: async (state) => {
+						identity.householdId = 'switched-home';
+						return { state, etag: 'etag-2' };
+					}
+				},
+				undefined,
+				undefined,
+				{ baseline: { state: base, etag: 'etag-1' } }
+			),
+		{ status: 409 }
+	);
+});
+
+test('uncontended optimistic save against /api/state runs 0 GETs, 1 PUT, 4 SQLite statements, and 1 server safeParse pass', async () => {
+	process.env.FLAVORITHM_DB_PATH ??= ':memory:';
+	const { DatabaseSync } = await import('node:sqlite');
+	const { appStateSchema } = await import('../src/lib/state-schema.ts');
+	const backend = await import('../src/lib/server/db.ts');
+	const route = await import('../src/routes/api/state/+server.ts');
+
+	const { user, token: sessionToken } = await backend.registerUser(
+		'Optimistic Cook',
+		`optimistic-${Date.now()}@example.test`,
+		'a sufficiently long password'
+	);
+	const initialGet = await route.GET({
+		locals: { user: backend.getUserFromSession(sessionToken) }
+	} as never);
+	assert.equal(initialGet.status, 200);
+	const initialPayload = (await initialGet.json()) as {
+		state: ReturnType<typeof createNewUserState>;
+		userId: string;
+		householdId: string;
+	};
+	const initialEtag = initialGet.headers.get('etag');
+	assert.ok(initialEtag);
+
+	const edited = structuredClone(initialPayload.state);
+	edited.shopping.push({
+		id: 'milk-1',
+		name: 'whole milk',
+		quantity: 1,
+		unit: 'gallon',
+		checked: true
+	});
+	const record: PendingJournalRecord = {
+		writerId: 'tab-perf',
+		pending: {
+			userId: user.id,
+			householdId: user.householdId,
+			base: initialPayload.state,
+			local: edited,
+			etag: initialEtag,
+			updatedAt: Date.now(),
+			writerId: 'tab-perf'
+		},
+		keys: []
+	};
+
+	const originalPrepare = DatabaseSync.prototype.prepare;
+	const originalSafeParse = appStateSchema.safeParse.bind(appStateSchema);
+	let sqliteStatements = 0;
+	let serverSafeParses = 0;
+	let inServerRoute = false;
+	let getCalls = 0;
+	let putCalls = 0;
+
+	DatabaseSync.prototype.prepare = function (sql: string) {
+		const stmt = originalPrepare.call(this, sql);
+		for (const method of ['get', 'all', 'run'] as const) {
+			const orig = stmt[method].bind(stmt) as (...args: unknown[]) => unknown;
+			stmt[method] = ((...args: unknown[]) => {
+				if (inServerRoute) sqliteStatements += 1;
+				return orig(...args);
+			}) as never;
+		}
+		return stmt;
+	};
+	appStateSchema.safeParse = ((value: unknown) => {
+		if (inServerRoute) serverSafeParses += 1;
+		return originalSafeParse(value);
+	}) as typeof appStateSchema.safeParse;
+
+	const transport = {
+		identity: { userId: user.id, householdId: user.householdId },
+		get: async () => {
+			getCalls += 1;
+			inServerRoute = true;
+			try {
+				const sessionUser = backend.getUserFromSession(sessionToken);
+				const res = await route.GET({ locals: { user: sessionUser } } as never);
+				const body = await res.json();
+				return {
+					state: body.state,
+					etag: res.headers.get('etag') || '',
+					userId: body.userId,
+					householdId: body.householdId
+				};
+			} finally {
+				inServerRoute = false;
+			}
+		},
+		put: async (state: AppState, etag: string) => {
+			putCalls += 1;
+			inServerRoute = true;
+			try {
+				const sessionUser = backend.getUserFromSession(sessionToken);
+				const res = await route.PUT({
+					locals: { user: sessionUser },
+					request: new Request('https://flavorithm.example/api/state', {
+						method: 'PUT',
+						headers: {
+							origin: 'https://flavorithm.example',
+							'content-type': 'application/json',
+							'if-match': etag
+						},
+						body: JSON.stringify({
+							state,
+							expectedUserId: user.id,
+							expectedHouseholdId: user.householdId
+						})
+					})
+				} as never);
+				const body = await res.json();
+				if (!res.ok) {
+					throw Object.assign(new Error(body.error || 'Save failed'), { status: res.status });
+				}
+				return { state: body.state, etag: res.headers.get('etag') || '' };
+			} finally {
+				inServerRoute = false;
+			}
+		}
+	};
+
+	try {
+		const synced = await syncPendingKitchenJournal([record], transport, undefined, undefined, {
+			baseline: { state: initialPayload.state, etag: initialEtag }
+		});
+
+		assert.equal(synced.saved, true);
+		assert.equal(getCalls, 0);
+		assert.equal(putCalls, 1);
+		assert.equal(sqliteStatements, 4);
+		assert.equal(serverSafeParses, 1);
+		assert.equal(synced.state.shopping[0]?.id, 'milk-1');
+
+		// Compare against a non-optimistic save without a confirmed baseline (1 GET + 1 PUT = 9 SQLite statements, 2 safeParse passes).
+		sqliteStatements = 0;
+		serverSafeParses = 0;
+		getCalls = 0;
+		putCalls = 0;
+		const secondEdited = structuredClone(synced.state);
+		secondEdited.shopping.push({
+			id: 'bread-1',
+			name: 'sourdough',
+			quantity: 1,
+			unit: 'loaf',
+			checked: false
+		});
+		const nonOptimisticRecord: PendingJournalRecord = {
+			writerId: 'tab-perf',
+			pending: {
+				userId: user.id,
+				householdId: user.householdId,
+				base: synced.state,
+				local: secondEdited,
+				etag: synced.etag,
+				updatedAt: Date.now(),
+				writerId: 'tab-perf'
+			},
+			keys: []
+		};
+		const nonOptimistic = await syncPendingKitchenJournal([nonOptimisticRecord], transport);
+		assert.equal(nonOptimistic.saved, true);
+		assert.equal(getCalls, 1);
+		assert.equal(putCalls, 1);
+		assert.equal(sqliteStatements, 9);
+		assert.equal(serverSafeParses, 2);
+	} finally {
+		DatabaseSync.prototype.prepare = originalPrepare;
+		appStateSchema.safeParse = originalSafeParse;
+	}
+});
+
+test('optimistic /api/state saves honor #158 per-user preference vs shared household ETag versions and idempotent remote resolution', async () => {
+	process.env.FLAVORITHM_DB_PATH ??= ':memory:';
+	const backend = await import('../src/lib/server/db.ts');
+	const route = await import('../src/routes/api/state/+server.ts');
+
+	const aliceReg = await backend.registerUser(
+		'Alice Optimistic',
+		`alice-opt-${Date.now()}@example.test`,
+		'a sufficiently long password'
+	);
+	const bobReg = await backend.registerUser(
+		'Bob Optimistic',
+		`bob-opt-${Date.now()}@example.test`,
+		'a sufficiently long password'
+	);
+	const invite = backend.createHouseholdInvite(aliceReg.user);
+	const bob = backend.joinHousehold(bobReg.user, invite.inviteCode);
+	const alice = aliceReg.user;
+
+	const makeTransport = (
+		member: typeof bob,
+		token: string,
+		counters: { gets: number; puts: number }
+	) => ({
+		identity: { userId: member.id, householdId: member.householdId },
+		get: async () => {
+			counters.gets += 1;
+			const sessionUser = backend.getUserFromSession(token);
+			const res = await route.GET({ locals: { user: sessionUser } } as never);
+			const body = (await res.json()) as {
+				state: AppState;
+				userId: string;
+				householdId: string;
+			};
+			return {
+				state: body.state,
+				etag: res.headers.get('etag') || '',
+				userId: body.userId,
+				householdId: body.householdId
+			};
+		},
+		put: async (state: AppState, etag: string) => {
+			counters.puts += 1;
+			const sessionUser = backend.getUserFromSession(token);
+			const res = await route.PUT({
+				locals: { user: sessionUser },
+				request: new Request('https://flavorithm.example/api/state', {
+					method: 'PUT',
+					headers: {
+						origin: 'https://flavorithm.example',
+						'content-type': 'application/json',
+						'if-match': etag
+					},
+					body: JSON.stringify({
+						state,
+						expectedUserId: member.id,
+						expectedHouseholdId: member.householdId
+					})
+				})
+			} as never);
+			const body = (await res.json()) as { state: AppState; error?: string };
+			if (!res.ok) {
+				throw Object.assign(new Error(body.error || 'Save failed'), { status: res.status });
+			}
+			return { state: body.state, etag: res.headers.get('etag') || '' };
+		}
+	});
+
+	const aliceCounters = { gets: 0, puts: 0 };
+	const bobCounters = { gets: 0, puts: 0 };
+	const aliceTransport = makeTransport(alice, aliceReg.token, aliceCounters);
+	const bobTransport = makeTransport(bob, bobReg.token, bobCounters);
+
+	const aliceInitial = await aliceTransport.get();
+	const bobInitial = await bobTransport.get();
+	aliceCounters.gets = 0;
+	bobCounters.gets = 0;
+
+	// 1. Alice saves personal preferences only -> increments Alice's user_preferences.version, leaving Bob's ETag valid.
+	const alicePrefEdit = structuredClone(aliceInitial.state);
+	alicePrefEdit.preferences.dark = true;
+	alicePrefEdit.preferences.diet = 'Pescatarian';
+	const aliceSaved = await aliceTransport.put(alicePrefEdit, aliceInitial.etag);
+	assert.notEqual(aliceSaved.etag, aliceInitial.etag);
+	assert.equal(backend.getStateEtag(bob), bobInitial.etag);
+
+	// Bob saves a shared shopping item optimistically -> 0 GETs, 1 PUT, no 412, Alice's preferences untouched.
+	const bobShopEdit = structuredClone(bobInitial.state);
+	bobShopEdit.shopping.push({
+		id: 'oats-1',
+		name: 'rolled oats',
+		quantity: 2,
+		unit: 'cup',
+		checked: false
+	});
+	const bobRecord1: PendingJournalRecord = {
+		writerId: 'bob-tab-1',
+		pending: {
+			userId: bob.id,
+			householdId: bob.householdId,
+			base: bobInitial.state,
+			local: bobShopEdit,
+			etag: bobInitial.etag,
+			updatedAt: Date.now(),
+			writerId: 'bob-tab-1'
+		},
+		keys: []
+	};
+	const bobSynced1 = await syncPendingKitchenJournal(
+		[bobRecord1],
+		bobTransport,
+		undefined,
+		undefined,
+		{ baseline: { state: bobInitial.state, etag: bobInitial.etag } }
+	);
+	assert.equal(bobSynced1.saved, true);
+	assert.equal(bobCounters.gets, 0);
+	assert.equal(bobCounters.puts, 1);
+	assert.equal(backend.getState(alice)?.preferences.diet, 'Pescatarian');
+
+	// 2. Bob updates his own personal preferences in another tab -> increments Bob's user_preferences.version.
+	const bobPrefTab = structuredClone(bobSynced1.state);
+	bobPrefTab.preferences.allergies = 'sesame';
+	const bobAfterPref = await bobTransport.put(bobPrefTab, bobSynced1.etag);
+	assert.notEqual(bobAfterPref.etag, bobSynced1.etag);
+
+	// Bob's first tab stages a disjoint pantry edit against stale bobSynced1.etag -> 412 triggers 1 GET fallback and merges cleanly.
+	bobCounters.gets = 0;
+	bobCounters.puts = 0;
+	const bobPantryEdit = structuredClone(bobSynced1.state);
+	bobPantryEdit.pantry.push({
+		id: 'lentils-1',
+		name: 'red lentils',
+		quantity: 1,
+		unit: 'lb',
+		category: 'Pantry'
+	});
+	const bobRecord2: PendingJournalRecord = {
+		writerId: 'bob-tab-1',
+		pending: {
+			userId: bob.id,
+			householdId: bob.householdId,
+			base: bobSynced1.state,
+			local: bobPantryEdit,
+			etag: bobSynced1.etag,
+			updatedAt: Date.now(),
+			writerId: 'bob-tab-1'
+		},
+		keys: []
+	};
+	const bobSynced2 = await syncPendingKitchenJournal(
+		[bobRecord2],
+		bobTransport,
+		undefined,
+		undefined,
+		{ baseline: { state: bobSynced1.state, etag: bobSynced1.etag } }
+	);
+	assert.equal(bobSynced2.saved, true);
+	assert.equal(bobCounters.gets, 1);
+	assert.equal(bobCounters.puts, 2);
+	assert.equal(bobSynced2.state.preferences.allergies, 'sesame');
+	assert.ok(bobSynced2.state.pantry.some((item) => item.id === 'lentils-1'));
+
+	// 3. Idempotent 'remote' conflict resolution against /api/state sends 0 GETs + 1 PUT and returns an unchanged ETag.
+	const aliceLatest = await aliceTransport.get();
+	const aliceConflictState = structuredClone(aliceLatest.state);
+	aliceConflictState.pantry = aliceConflictState.pantry.map((item) =>
+		item.id === 'lentils-1' ? { ...item, quantity: 5 } : item
+	);
+	await aliceTransport.put(aliceConflictState, aliceLatest.etag);
+
+	const bobReviewed = await bobTransport.get();
+	const bobConflictingLocal = structuredClone(bobSynced2.state);
+	bobConflictingLocal.pantry = bobConflictingLocal.pantry.map((item) =>
+		item.id === 'lentils-1' ? { ...item, quantity: 3 } : item
+	);
+	const bobConflictRecord: PendingJournalRecord = {
+		writerId: 'bob-tab-1',
+		pending: {
+			userId: bob.id,
+			householdId: bob.householdId,
+			base: bobSynced2.state,
+			local: bobConflictingLocal,
+			etag: bobSynced2.etag,
+			updatedAt: Date.now(),
+			writerId: 'bob-tab-1'
+		},
+		keys: []
+	};
+	bobCounters.gets = 0;
+	bobCounters.puts = 0;
+	const resolvedRemote = await syncPendingKitchenJournal(
+		[bobConflictRecord],
+		bobTransport,
+		'remote',
+		bobReviewed.etag,
+		{
+			baseline: { state: bobSynced2.state, etag: bobSynced2.etag },
+			reviewedState: bobReviewed.state
+		}
+	);
+	assert.equal(resolvedRemote.saved, true);
+	assert.equal(bobCounters.gets, 0);
+	assert.equal(bobCounters.puts, 1);
+	assert.equal(resolvedRemote.etag, bobReviewed.etag);
+	assert.equal(resolvedRemote.state.pantry.find((item) => item.id === 'lentils-1')?.quantity, 5);
+});
+
 test('clamping pantry drift during meal deduction raises a conflict instead of silently disagreeing with stock', async () => {
 	const base = createNewUserState();
 	const recipe = base.recipes[0];
@@ -1846,7 +2670,9 @@ test('both branches consuming the last unit surface a meaningful conflict, keep 
 					householdId: user.householdId
 				}),
 				put: async (state, etag) => {
-					assert.equal(etag, 'etag-2');
+					if (etag !== serverEtag) {
+						throw Object.assign(new Error('Precondition Failed'), { status: 412 });
+					}
 					const validated = validateKitchenState(state);
 					assert.ok(validated);
 					puts += 1;

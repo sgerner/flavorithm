@@ -10,7 +10,10 @@ function isPublicHttpsUrl(value: string): boolean {
 	try {
 		const url = new URL(value);
 		const valid = url.protocol === 'https:' && !url.username && !url.password;
-		if (valid && validPublicHttpsUrls.size < 1_024) {
+		if (valid) {
+			if (validPublicHttpsUrls.size >= 1_024) {
+				validPublicHttpsUrls.clear();
+			}
 			validPublicHttpsUrls.add(value);
 		}
 		return valid;

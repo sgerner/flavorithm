@@ -2855,9 +2855,13 @@
 							code: data.code
 						});
 					}
+					const nextEtag = response.headers.get('etag') || '';
+					if (user?.id === owner.id && user?.householdId === owner.householdId) {
+						stateEtag = data.state ? nextEtag || null : null;
+					}
 					return {
 						state: data.state || createNewUserState(),
-						etag: response.headers.get('etag') || '',
+						etag: nextEtag,
 						userId: data.userId,
 						householdId: data.householdId
 					};
@@ -2895,7 +2899,11 @@
 							code: data.code
 						});
 					}
-					return { state: data.state, etag: response.headers.get('etag') || '' };
+					const nextEtag = response.headers.get('etag') || '';
+					if (user?.id === owner.id && user?.householdId === owner.householdId) {
+						stateEtag = data.state ? nextEtag || null : null;
+					}
+					return { state: data.state, etag: nextEtag };
 				}
 			})
 		});

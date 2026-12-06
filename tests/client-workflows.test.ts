@@ -358,7 +358,7 @@ test('join and leaveHousehold perform 1 /api/state read via refreshAuth and 0 GE
 	}
 });
 
-test('reconnectKitchen performs 1 /api/state read whether household identity changed or pending offline edits sync', async () => {
+test('reconnectKitchen performs 1 /api/state read when household identity changed and 0 /api/state reads when pending offline edits sync from a confirmed baseline', async () => {
 	// Scenario 1: Household identity changed during refreshAuth -> keeps adopted context and performs 1 /api/state read.
 	const storage1 = memoryStorage();
 	let currentUser1: User | null = {
@@ -431,7 +431,7 @@ test('reconnectKitchen performs 1 /api/state read whether household identity cha
 	sync1.stage(edited1);
 	assert.equal(sync1.snapshot()?.local.preferences.maxTime, 30);
 
-	// Scenario 2: Same household with pending offline journal edits -> skips pre-sync /api/state so retrySync reads /api/state once.
+	// Scenario 2: Same household with pending offline journal edits and confirmed baseline -> skips pre-sync /api/state and saves conditionally with 0 GETs.
 	const storage2 = memoryStorage();
 	const user2: User = {
 		id: 'user-2',
@@ -444,6 +444,7 @@ test('reconnectKitchen performs 1 /api/state read whether household identity cha
 	let uiState2 = structuredClone(base2);
 	let stateReads2 = 0;
 	let stateWrites2 = 0;
+	const writeIfMatches2: string[] = [];
 
 	const sync2 = createKitchenSync({
 		storage: storage2,
@@ -464,8 +465,9 @@ test('reconnectKitchen performs 1 /api/state read whether household identity cha
 					householdId: owner.householdId
 				};
 			},
-			put: async (next) => {
+			put: async (next, ifMatch) => {
 				stateWrites2 += 1;
+				writeIfMatches2.push(ifMatch);
 				serverState2 = structuredClone(next);
 				return { state: structuredClone(serverState2), etag: 'etag-2' };
 			}
@@ -498,8 +500,9 @@ test('reconnectKitchen performs 1 /api/state read whether household identity cha
 		retrySync: () => sync2.sync()
 	});
 
-	assert.equal(stateReads2, 1);
+	assert.equal(stateReads2, 0);
 	assert.equal(stateWrites2, 1);
+	assert.deepEqual(writeIfMatches2, ['etag-1']);
 	assert.equal(sync2.snapshot(), null);
 	assert.equal(serverState2.pantry[0]?.name, 'Bread flour');
 });
