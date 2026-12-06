@@ -2354,13 +2354,22 @@ export function shareStateRefsAgainst(
 			preferences = validFallback.preferences;
 		}
 	}
+	let dismissedShopping = targetState.dismissedShopping;
+	if (dismissedShopping !== primaryRef.dismissedShopping) {
+		if (equal(dismissedShopping, primaryRef.dismissedShopping)) {
+			dismissedShopping = primaryRef.dismissedShopping;
+		} else if (validFallback && equal(dismissedShopping, validFallback.dismissedShopping)) {
+			dismissedShopping = validFallback.dismissedShopping;
+		}
+	}
 
 	if (
 		pantry === primaryRef.pantry &&
 		recipes === primaryRef.recipes &&
 		meals === primaryRef.meals &&
 		shopping === primaryRef.shopping &&
-		preferences === primaryRef.preferences
+		preferences === primaryRef.preferences &&
+		dismissedShopping === primaryRef.dismissedShopping
 	) {
 		return primaryRef;
 	}
@@ -2370,7 +2379,8 @@ export function shareStateRefsAgainst(
 		recipes === validFallback.recipes &&
 		meals === validFallback.meals &&
 		shopping === validFallback.shopping &&
-		preferences === validFallback.preferences
+		preferences === validFallback.preferences &&
+		dismissedShopping === validFallback.dismissedShopping
 	) {
 		return validFallback;
 	}
@@ -2380,7 +2390,8 @@ export function shareStateRefsAgainst(
 		recipes,
 		meals,
 		shopping,
-		preferences
+		preferences,
+		...(dismissedShopping !== undefined ? { dismissedShopping } : {})
 	};
 }
 

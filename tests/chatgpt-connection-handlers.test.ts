@@ -1103,7 +1103,7 @@ test('managed-auth session vs provider errors and blocked-popup OAuth preserve #
 		assert.equal(blockedHarness.api.connectionPoll?.active, false);
 	}
 
-	// 3. True 401 session_expired under managedAuth clears identity, stops poll, closes popup, and reloads once
+	// 3. True 401 session_expired under managedAuth retains the locked tab identity, stops poll, and closes popup.
 	const popupHarness = createConnectionHarness({
 		authMode: 'proxy',
 		fetch: async (req) => {
@@ -1129,8 +1129,8 @@ test('managed-auth session vs provider errors and blocked-popup OAuth preserve #
 	await popupHarness.api.connectChatGPT();
 	const sessionPopup = popupHarness.popups[0]!;
 	await popupHarness.pollEnv.tickAll();
-	assert.equal(popupHarness.api.user, null);
-	assert.equal(popupHarness.reloads, 1);
+	assert.equal(popupHarness.api.user?.id, TEST_USER.id);
+	assert.equal(popupHarness.reloads, 0);
 	assert.equal(sessionPopup.closeCalls, 1);
 	assert.equal(popupHarness.api.connectionPopup, null);
 	assert.equal(popupHarness.api.connectionPoll, undefined);

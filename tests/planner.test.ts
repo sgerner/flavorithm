@@ -84,6 +84,8 @@ function injectPlannerHook(svelteSource: string): string {
 		get runtimeLogoutUrl() { return runtimeLogoutUrl; },
 		set runtimeLogoutUrl(value: string | null) { runtimeLogoutUrl = value; },
 		get authMetadataLoaded() { return authMetadataLoaded; },
+		get syncing() { return syncing; },
+		flushKitchen: () => flushKitchen(),
 		set authMetadataLoaded(value: boolean) { authMetadataLoaded = value; },
 		get week() { return week; },
 		get weekOffset() { return weekOffset; },
@@ -210,6 +212,7 @@ function injectPlannerHook(svelteSource: string): string {
 		get editingRecipeMode() { return editingRecipeMode; },
 		set editingRecipeMode(value: 'create' | 'edit') { editingRecipeMode = value; },
 		get pendingSync() { return pendingSync; },
+		clearSessionExpired,
 		set pendingSync(value: boolean) { pendingSync = value; },
 		setPendingSyncSnapshot: (localState: AppState | null) => {
 			const plainLocal = localState ? (JSON.parse(JSON.stringify(localState)) as AppState) : null;
@@ -476,6 +479,7 @@ function injectPlannerHook(svelteSource: string): string {
 				},
 				onStatus: (status) => {
 					syncReady = status.ready;
+					syncEditable = status.ready || status.pending || Boolean(kitchenSync?.canEdit());
 					pendingSync = status.pending;
 					sendingSync = status.syncing;
 					conflicts = status.conflicts;
@@ -505,6 +509,8 @@ type PlannerHarnessApi = {
 	runtimeAuthMode: 'local' | 'oidc' | 'proxy' | 'invalid' | null;
 	runtimeLogoutUrl: string | null;
 	authMetadataLoaded: boolean;
+	readonly syncing: boolean;
+	flushKitchen: () => Promise<void>;
 	readonly week: Date[];
 	weekOffset: number;
 	modal: string;
@@ -624,6 +630,7 @@ type PlannerHarnessApi = {
 	freshKitchen: () => void;
 	leaveHousehold: () => Promise<void>;
 	refreshAuth: () => Promise<{ stateLoaded?: boolean }>;
+	clearSessionExpired: () => void;
 	reconnectKitchen: () => Promise<void>;
 	warmModal: (key: string) => void;
 	warmSettings: () => void;
@@ -4007,7 +4014,7 @@ test('+page.svelte warmModal, warmSettings, offline idle reschedule, and applyBu
 			},
 			fetch: async (input: unknown) => {
 				const url = String(input);
-				if (url === '/api/auth') {
+				if (url.startsWith('/api/auth')) {
 					return new Response(
 						JSON.stringify({
 							user: null,
@@ -4580,7 +4587,7 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		assert.equal(accountEnvelope.state.shopping[0]?.id, 'cilantro');
 		assert.match(api.toast, /merged account and kitchen data exported/i);
 
-		// 3. Expired session (401) while online via exportPendingChanges: no retry, distinct session-expired toast.
+		// 3. Expired session (401) while online via exportPendingChanges: no retry and household export locks.
 		let auth401Calls = 0;
 		setFetch((async () => {
 			auth401Calls += 1;
@@ -4593,13 +4600,13 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		await new Promise((resolve) => setImmediate(resolve));
 
 		assert.equal(auth401Calls, 1);
-		assert.equal(downloads.length, 3);
-		const expiredEnvelope = JSON.parse(downloads[2].content);
-		assert.equal(expiredEnvelope.source, 'offline');
-		assert.match(api.toast, /session expired/i);
+		assert.equal(downloads.length, 2);
+		assert.match(api.toast, /sign in again/i);
 		assert.doesNotMatch(api.toast, /offline device kitchen data/i);
 
 		// 4. Slow/timed-out /api/export retries once and shows distinct timeout toast on fallback.
+		api.clearSessionExpired();
+		api.modal = '';
 		let timeoutAttempts = 0;
 		setFetch((async (input) => {
 			if (input !== '/api/export') return Response.json({ ok: true });
@@ -4609,8 +4616,8 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 
 		await api.exportKitchen();
 		assert.equal(timeoutAttempts, 2);
-		assert.equal(downloads.length, 4);
-		assert.equal(JSON.parse(downloads[3].content).source, 'offline');
+		assert.equal(downloads.length, 3);
+		assert.equal(JSON.parse(downloads[2].content).source, 'offline');
 		assert.match(api.toast, /took too long/i);
 
 		// 5. Offline mode skips network calls and shows offline backup toast.
@@ -4623,8 +4630,8 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 
 		await api.exportKitchen();
 		assert.equal(offlineCalls, 0);
-		assert.equal(downloads.length, 5);
-		assert.equal(JSON.parse(downloads[4].content).source, 'offline');
+		assert.equal(downloads.length, 4);
+		assert.equal(JSON.parse(downloads[3].content).source, 'offline');
 		assert.match(api.toast, /offline device kitchen data/i);
 	} finally {
 		harness.dispose();
@@ -4649,14 +4656,14 @@ test('mounted +page.svelte preserves conflicted journal entries across unmodifie
 		fetch: async (input, init) => {
 			const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 			const method = (init?.method || 'GET').toUpperCase();
-			if (url.endsWith('/api/auth') && method === 'GET') {
+			if (url.startsWith('/api/auth') && method === 'GET') {
 				return Response.json({
 					authMode: 'local',
 					user: signedInUser,
 					capabilities: { emailDelivery: false, recipeSearch: false }
 				});
 			}
-			if (url.endsWith('/api/auth') && method === 'POST') {
+			if (url.startsWith('/api/auth') && method === 'POST') {
 				logoutCalls += 1;
 				return Response.json({ ok: true });
 			}
@@ -5452,7 +5459,7 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 				pendingAI = createAbortPendingResponse(init.signal);
 				return pendingAI.promise;
 			}
-			if (url === '/api/auth') {
+			if (url.startsWith('/api/auth')) {
 				return Response.json({ authMode: 'local', user: null });
 			}
 			if (url === '/api/household') {
@@ -5565,7 +5572,7 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 						);
 				});
 			}
-			if (url === '/api/auth') {
+			if (url.startsWith('/api/auth')) {
 				return Response.json({ authMode: 'local', user: null });
 			}
 			if (url.startsWith('/api/models')) {
@@ -5580,7 +5587,7 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 		assert.equal(aiSignals[4]?.aborted, true);
 		releaseLateResponse();
 		await run5;
-		assert.equal(api.user, null);
+		assert.equal(api.user?.id, signedInUser.id);
 		assert.equal(api.page, 'planner');
 		assert.equal(
 			api.kitchen.recipes.some((recipe) => recipe.id === 'private-generated-recipe'),
@@ -5597,6 +5604,7 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 
 		// 5. deleteAccount() and leaveHousehold() also abort active generate() requests.
 		api.user = { ...signedInUser };
+		api.clearSessionExpired();
 		api.kitchen.preferences.provider = 'openai';
 		api.kitchen.preferences.model = 'gpt-4o-mini';
 		api.apiKey = 'sk-test-key';
@@ -5610,7 +5618,7 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 			if (url === '/api/household') {
 				return Response.json({ ok: true, members: [], invites: [], canManage: true });
 			}
-			if (url === '/api/auth') {
+			if (url.startsWith('/api/auth')) {
 				const body = init?.body ? JSON.parse(String(init.body)) : null;
 				if (body?.action === 'deleteAccount') return Response.json({ ok: true });
 				return Response.json({

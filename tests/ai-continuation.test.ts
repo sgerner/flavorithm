@@ -35,6 +35,7 @@ import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
@@ -1076,7 +1077,7 @@ function createReactivePage(options?: {
 	const storage = makeMemoryStorage();
 	const defaultFetch = async (input: string | URL | Request) => {
 		const url = String(input);
-		if (url.endsWith('/api/auth')) {
+		if (url.startsWith('/api/auth')) {
 			return new Response(
 				JSON.stringify({
 					user: api?.user ?? null,
@@ -1620,7 +1621,7 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 	const harness = createReactivePage({
 		fetchImpl: async (input, init) => {
 			const url = String(input);
-			if (url.endsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
+			if (url.startsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: currentAuthUser,
@@ -1632,7 +1633,7 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 					{ status: 200, headers: { 'content-type': 'application/json' } }
 				);
 			}
-			if (url.endsWith('/api/auth') && init?.method === 'POST') {
+			if (url.startsWith('/api/auth') && init?.method === 'POST') {
 				const body = JSON.parse(String(init.body ?? '{}'));
 				if (body.action === 'logout') logoutCalled++;
 				if (body.action === 'deleteAccount') deleteCalled++;
@@ -1747,11 +1748,11 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 		assert.equal(api.user?.householdId, 'house-shared');
 		assertClearedSessionState(api, imageInputStub);
 
-		// 6. refreshAuth() session expiry / sign-out: signed-in -> null
+		// 6. Confirmed expiry keeps the tab identity so the household can stay locked.
 		seedSensitiveSessionState(api, imageInputStub);
 		currentAuthUser = null;
 		await api.refreshAuth();
-		assert.equal(api.user, null);
+		assert.equal(api.user?.id, 'user-b');
 		assertClearedSessionState(api, imageInputStub);
 	} finally {
 		harness.dispose();
@@ -2339,7 +2340,7 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 	const harness = createReactivePage({
 		fetchImpl: async (input, init) => {
 			const url = String(input);
-			if (url.endsWith('/api/auth')) {
+			if (url.startsWith('/api/auth')) {
 				return new Response(
 					JSON.stringify({
 						user: userA,
@@ -2445,6 +2446,7 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 				},
 				'@lucide/svelte': iconProxy,
 				'#lib/cover-upload.ts': coverUploadMod,
+				'#lib/identity-headers.ts': identityHeadersMod,
 				'#lib/focus.ts': defaultFocusStub,
 				'#lib/form-validation.ts': formValidationMod,
 				'#lib/import-session.ts': importSessionMod,
@@ -3106,7 +3108,7 @@ test('confirmSettings preserves #134 explicit personal-AI selection without cred
 	const harness = createReactivePage({
 		fetchImpl: async (input, init) => {
 			const url = String(input);
-			if (url.endsWith('/api/auth')) {
+			if (url.startsWith('/api/auth')) {
 				return new Response(
 					JSON.stringify({
 						user: harness.api?.user ?? null,
@@ -3344,7 +3346,7 @@ test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-fli
 					});
 				}
 			}
-			if (url.endsWith('/api/auth') && method === 'GET') {
+			if (url.startsWith('/api/auth') && method === 'GET') {
 				events.push('GET /api/auth');
 				if (failAuthError) {
 					return new Response(JSON.stringify({ error: failAuthError }), {
@@ -4832,7 +4834,7 @@ test('in-flight and completed background scans stay strictly scoped to the origi
 					{ status: 200, headers: { 'content-type': 'application/json' } }
 				);
 			}
-			if (url.endsWith('/api/auth')) {
+			if (url.startsWith('/api/auth')) {
 				const body = init?.body ? JSON.parse(String(init.body)) : null;
 				if (body?.action === 'logout') {
 					currentAuthUser = null;
@@ -4989,7 +4991,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 	const harness = createReactivePage({
 		fetchImpl: async (input, init) => {
 			const url = String(input);
-			if (url.endsWith('/api/auth') && init?.method === 'POST') {
+			if (url.startsWith('/api/auth') && init?.method === 'POST') {
 				const body = JSON.parse(String(init.body ?? '{}'));
 				if (body.action === 'login' || body.action === 'register') {
 					return new Response(JSON.stringify({ user: userA }), {
@@ -5002,7 +5004,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 					headers: { 'content-type': 'application/json' }
 				});
 			}
-			if (url.endsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
+			if (url.startsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: userA,
@@ -5128,6 +5130,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 				},
 				'@lucide/svelte': iconProxy,
 				'#lib/cover-upload.ts': coverUploadMod,
+				'#lib/identity-headers.ts': identityHeadersMod,
 				'#lib/focus.ts': defaultFocusStub,
 				'#lib/form-validation.ts': formValidationMod,
 				'#lib/import-session.ts': importSessionMod,
@@ -5484,6 +5487,7 @@ test('RecipeImport autoCapture starts extraction immediately, supports instant C
 				svelte: { ...svelte, onDestroy: () => {} },
 				'@lucide/svelte': iconProxy,
 				'#lib/cover-upload.ts': coverUploadMod,
+				'#lib/identity-headers.ts': identityHeadersMod,
 				'#lib/focus.ts': defaultFocusStub,
 				'#lib/form-validation.ts': formValidationMod,
 				'#lib/import-session.ts': importSessionMod,
@@ -5576,7 +5580,7 @@ test('authenticate clears busy before resuming staged photo scan and preserves #
 		fetchImpl: async (input, init) => {
 			const url = String(input);
 			const method = init?.method ?? 'GET';
-			if (url.endsWith('/api/auth') && method === 'POST') {
+			if (url.startsWith('/api/auth') && method === 'POST') {
 				const body = JSON.parse(String(init?.body ?? '{}'));
 				if (body.action === 'logout') {
 					currentAuthUser = null;
@@ -5596,7 +5600,7 @@ test('authenticate clears busy before resuming staged photo scan and preserves #
 					{ status: 200, headers: { 'content-type': 'application/json' } }
 				);
 			}
-			if (url.endsWith('/api/auth') && method === 'GET') {
+			if (url.startsWith('/api/auth') && method === 'GET') {
 				return new Response(
 					JSON.stringify({
 						user: currentAuthUser,
@@ -6043,7 +6047,7 @@ test('refreshAuth identity switch during an in-flight AI request aborts the requ
 		fetchImpl: async (input, init) => {
 			const url = String(input);
 			const method = init?.method ?? 'GET';
-			if (url.endsWith('/api/auth') && method === 'GET') {
+			if (url.startsWith('/api/auth') && method === 'GET') {
 				return new Response(
 					JSON.stringify({
 						user: currentAuthUser,
@@ -6092,7 +6096,7 @@ test('refreshAuth identity switch during an in-flight AI request aborts the requ
 		await generatePromise;
 		void rejectInFlightAI;
 
-		assert.equal(api.user, null);
+		assert.equal(api.user?.id, userA.id);
 		assert.equal(api.generateBusy, false);
 		assert.equal(api.busy, false);
 		assert.equal(api.pendingAIContinuation, null);

@@ -1411,7 +1411,7 @@ async function createSettingsWorkflowHarness() {
 
 	const mockFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = String(input);
-		if (url === '/api/auth') {
+		if (url.startsWith('/api/auth')) {
 			return Response.json({
 				user: api.user,
 				authMode: 'local',
@@ -1449,9 +1449,9 @@ async function createSettingsWorkflowHarness() {
 				status: 200,
 				redirected: false,
 				headers: new Headers({ 'content-type': 'application/json' }),
-				json: async () => {
+				text: async () => {
 					catalogParses += 1;
-					return JSON.parse(compactCatalogPayload);
+					return compactCatalogPayload;
 				}
 			} as Response;
 		}
@@ -1644,7 +1644,7 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 		assert.equal(harness.chatgptStatusRequests, 3, 'onaccount must skip /api/connections/chatgpt');
 		assert.deepEqual(harness.accountCatalogRequests, ['acct-1', 'acct-1', 'acct-2']);
 		assert.deepEqual(
-			api.accountModels.map((m) => m.id),
+			[...api.accountModels].map((m) => m.id),
 			['codex-acct-2']
 		);
 
@@ -1711,7 +1711,7 @@ test('Settings sequence openSettings, changeConnection(openai), changeConnection
 		assert.equal(harness.accountCatalogRequests.length, priorAccountCalls + 1);
 		assert.equal(harness.accountCatalogRequests.at(-1), 'acct-1');
 		assert.deepEqual(
-			api.accountModels.map((m) => m.id),
+			[...api.accountModels].map((m) => m.id),
 			['codex-acct-1']
 		);
 	} finally {

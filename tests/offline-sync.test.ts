@@ -38,6 +38,228 @@ import {
 import { isStrictlyNormalizedKitchenState, validateKitchenState } from '../src/lib/state-schema.ts';
 import type { AppState, Meal, Recipe } from '../src/lib/types.ts';
 
+function createSeededRng(seed: number): () => number {
+	let state = seed >>> 0;
+	return () => {
+		state = (state + 0x6d2b79f5) >>> 0;
+		let t = Math.imul(state ^ (state >>> 15), 1 | state);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
+function pick<T>(items: readonly T[], rng: () => number): T {
+	return items[Math.floor(rng() * items.length)];
+}
+
+const PROPERTY_DATES = ['2026-11-02', '2026-11-03', '2026-11-04', '2026-11-05', '2026-11-06'];
+
+const PROPERTY_SLOTS = ['Breakfast', 'Lunch', 'Dinner'] as const;
+
+const PROPERTY_UNITS = ['cup', 'piece', 'tbsp', 'lb'] as const;
+
+const PROPERTY_MEAL_IDS = ['meal-0', 'meal-1', 'meal-2', 'meal-3', 'meal-4', 'meal-5'];
+
+const PROPERTY_SHOP_IDS = ['shop-0', 'shop-1', 'shop-2', 'shop-3', 'shop-4', 'shop-5'];
+
+const EXTRA_RECIPE_IDS = ['prop-recipe-4', 'prop-recipe-5'];
+
+function makePropertyRecipe(template: Recipe, id: string, titleSuffix: string): Recipe {
+	return {
+		...structuredClone(template),
+		id,
+		title: `Property ${titleSuffix}`,
+		saved: true,
+		sampleSaved: false
+	};
+}
+
+function createMealShoppingSeedState(rng: () => number): AppState {
+	const starter = createInitialState();
+	const state = createNewUserState();
+	state.recipes = [0, 1, 2, 3].map((index) =>
+		makePropertyRecipe(
+			starter.recipes[index % starter.recipes.length],
+			`prop-recipe-${index}`,
+			`${index}`
+		)
+	);
+	const initialMeals = Math.floor(rng() * 3);
+	for (let i = 0; i < initialMeals; i += 1) {
+		const id = PROPERTY_MEAL_IDS[i];
+		const recipe = pick(state.recipes, rng);
+		state.meals.push({
+			id,
+			date: pick(PROPERTY_DATES, rng),
+			slot: pick(PROPERTY_SLOTS, rng),
+			recipeId: recipe.id,
+			servings: 1 + Math.floor(rng() * 4)
+		});
+	}
+	const initialShop = Math.floor(rng() * 3);
+	for (let i = 0; i < initialShop; i += 1) {
+		const id = PROPERTY_SHOP_IDS[i];
+		state.shopping.push({
+			id,
+			name: `Item ${i}`,
+			quantity: 1 + Math.floor(rng() * 5),
+			unit: pick(PROPERTY_UNITS, rng),
+			checked: rng() < 0.3,
+			...(rng() < 0.4 ? { sourceKey: `week:2026-11-02:${id}` } : {})
+		});
+	}
+	return state;
+}
+
+function mutateMealsAndShoppingStep(
+	current: AppState,
+	baseline: AppState,
+	rng: () => number,
+	allowRecipeDelete = true
+): AppState {
+	const next = structuredClone(current);
+	const ops = 1 + Math.floor(rng() * 3);
+	for (let step = 0; step < ops; step += 1) {
+		const action = Math.floor(rng() * 10);
+		if (action <= 1) {
+			// Plan or replace a meal for an available recipe.
+			if (!next.recipes.length) continue;
+			const mealId = pick(PROPERTY_MEAL_IDS, rng);
+			const recipe = pick(next.recipes, rng);
+			const meal: Meal = {
+				id: mealId,
+				date: pick(PROPERTY_DATES, rng),
+				slot: pick(PROPERTY_SLOTS, rng),
+				recipeId: recipe.id,
+				servings: 1 + Math.floor(rng() * 6),
+				...(rng() < 0.25
+					? {
+							completedAt: `2026-11-0${2 + Math.floor(rng() * 5)}T18:00:00.000Z`,
+							leftoverServings: Math.floor(rng() * 3)
+						}
+					: {})
+			};
+			const existingIndex = next.meals.findIndex((entry) => entry.id === mealId);
+			if (existingIndex === -1) next.meals.push(meal);
+			else next.meals[existingIndex] = meal;
+		} else if (action === 2 && next.meals.length) {
+			// Update meal servings/slot/completion/leftovers.
+			const target = pick(next.meals, rng);
+			const kind = Math.floor(rng() * 3);
+			if (kind === 0) {
+				target.servings = 1 + ((target.servings % 6) + 1);
+			} else if (kind === 1) {
+				target.slot = pick(PROPERTY_SLOTS, rng);
+				target.date = pick(PROPERTY_DATES, rng);
+			} else {
+				target.completedAt = '2026-11-06T19:30:00.000Z';
+				target.leftoverServings = ((target.leftoverServings ?? 0) + 1) % 4;
+			}
+		} else if (action === 3 && next.meals.length) {
+			// Delete a meal.
+			const removeIndex = Math.floor(rng() * next.meals.length);
+			next.meals.splice(removeIndex, 1);
+		} else if (action === 4) {
+			// Revert a meal back to baseline state (if its recipe still exists).
+			const mealId = pick(PROPERTY_MEAL_IDS, rng);
+			const baseMeal = baseline.meals.find((entry) => entry.id === mealId);
+			const idx = next.meals.findIndex((entry) => entry.id === mealId);
+			if (!baseMeal) {
+				if (idx !== -1) next.meals.splice(idx, 1);
+			} else if (next.recipes.some((recipe) => recipe.id === baseMeal.recipeId)) {
+				if (idx === -1) next.meals.push(structuredClone(baseMeal));
+				else next.meals[idx] = structuredClone(baseMeal);
+			}
+		} else if (action === 5) {
+			// Add a recipe (and sometimes plan a meal for it).
+			const extraId = pick(EXTRA_RECIPE_IDS, rng);
+			if (!next.recipes.some((recipe) => recipe.id === extraId)) {
+				const template = createInitialState().recipes[0];
+				next.recipes.push(makePropertyRecipe(template, extraId, extraId));
+				if (rng() < 0.6) {
+					const mealId = pick(PROPERTY_MEAL_IDS, rng);
+					const planned: Meal = {
+						id: mealId,
+						date: pick(PROPERTY_DATES, rng),
+						slot: pick(PROPERTY_SLOTS, rng),
+						recipeId: extraId,
+						servings: 2
+					};
+					const idx = next.meals.findIndex((entry) => entry.id === mealId);
+					if (idx === -1) next.meals.push(planned);
+					else next.meals[idx] = planned;
+				}
+			}
+		} else if (action === 6 && allowRecipeDelete && next.recipes.length > 2) {
+			// Delete a recipe and locally drop any meals referencing it.
+			const removable = next.recipes[Math.floor(rng() * next.recipes.length)];
+			next.recipes = next.recipes.filter((recipe) => recipe.id !== removable.id);
+			next.meals = next.meals.filter((meal) => meal.recipeId !== removable.id);
+		} else if (action === 7) {
+			// Add or update a shopping item.
+			const shopId = pick(PROPERTY_SHOP_IDS, rng);
+			const existing = next.shopping.find((item) => item.id === shopId);
+			if (!existing) {
+				next.shopping.push({
+					id: shopId,
+					name: `Ingredient ${shopId}`,
+					quantity: 1 + Math.floor(rng() * 6),
+					unit: pick(PROPERTY_UNITS, rng),
+					checked: rng() < 0.5,
+					...(rng() < 0.4 ? { sourceKey: `auto:${shopId}` } : {})
+				});
+			} else {
+				if (rng() < 0.5) existing.checked = !existing.checked;
+				else existing.quantity = Math.max(0.5, Math.round((existing.quantity + 1.5) * 10) / 10);
+			}
+		} else if (action === 8 && next.shopping.length) {
+			// Delete a shopping item.
+			next.shopping.splice(Math.floor(rng() * next.shopping.length), 1);
+		} else {
+			// Revert a shopping item back to baseline state.
+			const shopId = pick(PROPERTY_SHOP_IDS, rng);
+			const baseShop = baseline.shopping.find((item) => item.id === shopId);
+			const idx = next.shopping.findIndex((item) => item.id === shopId);
+			if (!baseShop) {
+				if (idx !== -1) next.shopping.splice(idx, 1);
+			} else if (idx === -1) {
+				next.shopping.push(structuredClone(baseShop));
+			} else {
+				next.shopping[idx] = structuredClone(baseShop);
+			}
+		}
+	}
+	assert.equal(isKitchenState(next), true);
+	return next;
+}
+
+function assertSameIdCollection(
+	actual: Array<{ id: string }>,
+	expected: Array<{ id: string }>,
+	label: string
+): void {
+	assert.equal(
+		new Set(actual.map((item) => item.id)).size,
+		actual.length,
+		`${label} must have unique IDs`
+	);
+	assert.equal(actual.length, expected.length, `${label} length mismatch`);
+	const expectedById = new Map(expected.map((item) => [item.id, item]));
+	for (const item of actual) {
+		assert.equal(jsonEqual(item, expectedById.get(item.id)), true, `${label}[${item.id}] mismatch`);
+	}
+}
+
+function assertNoOrphanedMeals(state: AppState): void {
+	const recipeIds = new Set(state.recipes.map((recipe) => recipe.id));
+	for (const meal of state.meals) {
+		assert.ok(
+			recipeIds.has(meal.recipeId),
+			`Meal ${meal.id} references missing recipe ${meal.recipeId}`
+		);
+	}
+}
+
 test('offline snapshots are isolated by both account and household', () => {
 	const values = new Map<string, string>();
 	const storage = {
@@ -2848,7 +3070,9 @@ test('both branches consuming the last unit surface a meaningful conflict, keep 
 					householdId: user.householdId
 				}),
 				put: async (state, etag) => {
-					assert.equal(etag, 'etag-2');
+					if (etag !== serverEtag) {
+						throw Object.assign(new Error('Precondition failed'), { status: 412 });
+					}
 					const validated = validateKitchenState(state);
 					assert.ok(validated);
 					puts += 1;

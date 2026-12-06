@@ -1110,7 +1110,6 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 	});
 	initSvelteDomOperations();
 	statusMod.resetStatus();
-	nodeRequire('svelte/internal/init-operations');
 	statusMod.setStatusDomEnv({
 		document: doc as unknown as Document,
 		window: win as unknown as Window & typeof globalThis

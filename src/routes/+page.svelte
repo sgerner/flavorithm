@@ -1360,7 +1360,6 @@
 		}
 		clearTimeout(saveTimer);
 		cancelAllAIWorkflows();
-		clearVoiceSession(false);
 		clearAIConnectionState();
 		clearPendingAIState();
 		stagedScanFile = null;
@@ -1413,9 +1412,9 @@
 		clearPinnedButlerRecipe();
 		clearHouseholdViewState();
 		closeRecipeEditor();
-		clearVoiceSession(false);
+		voiceController.clearSession(false);
 		shoppingText = '';
-		shoppingVoiceInput = false;
+		voiceController.resetShoppingDraft();
 		pantryInput = '';
 		prompt = '';
 		invalidateImportSessionUndo(importSession);
@@ -1531,98 +1530,6 @@
 	let voiceBlocking = $derived(voice.blocking);
 	let shoppingMicButton = $state<HTMLButtonElement>();
 	let pantryVoiceButton = $state<HTMLButtonElement>();
-	let voiceSessionEl = $state<HTMLDivElement>();
-	let voiceStopButton = $state<HTMLButtonElement>();
-	let voiceCancelButton = $state<HTMLButtonElement>();
-	let voiceRetryButton = $state<HTMLButtonElement>();
-	let voiceReturnFocus: HTMLElement | null = null;
-	let voiceCapture: VoiceCapture | undefined;
-	let activeVoiceImportSession: ImportSession | undefined;
-	let voiceOwner = $derived(user?.id ?? '');
-	let probedVoiceOwner = $state('');
-	let shouldProbeLocalVoice = $derived(
-		Boolean(voiceOwner) &&
-			probedVoiceOwner !== voiceOwner &&
-			(voiceProvider === 'auto' || voiceProvider === 'local' || modal === 'settings')
-	);
-	$effect(() => {
-		const owner = voiceOwner;
-		if (typeof window === 'undefined') return;
-		untrack(() => {
-			clearVoiceSession(false);
-			shoppingVoiceInput = false;
-			voiceApiKey = '';
-			voiceProvider = 'auto';
-			voiceModel = '';
-			localVoiceAvailable = false;
-			localVoiceChecking = false;
-			probedVoiceOwner = '';
-		});
-		if (owner) {
-			try {
-				const saved = JSON.parse(
-					safeBrowserStorage('localStorage')?.getItem(`flavorithm-voice:${owner}`) || '{}'
-				);
-				const spec = voiceProviders.find((item) => item.id === saved.provider);
-				if (spec) {
-					voiceProvider = spec.id;
-					voiceModel =
-						'models' in spec
-							? (spec.models as readonly string[]).includes(saved.model)
-								? saved.model
-								: spec.models[0]
-							: '';
-				}
-			} catch {}
-		}
-		return () => untrack(() => clearVoiceSession(false));
-	});
-	$effect(() => {
-		const owner = voiceOwner;
-		if (!shouldProbeLocalVoice || typeof window === 'undefined') return;
-		let aborted = false;
-		let mismatched = false;
-		localVoiceChecking = true;
-		const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
-		const initialVoiceHeaders = untrack(() => identityHeaders(user));
-		const hasVoiceHeaders = Object.keys(initialVoiceHeaders).length > 0;
-		const probeInit: RequestInit | undefined =
-			controller || hasVoiceHeaders
-				? {
-						...(controller ? { signal: controller.signal } : {}),
-						...(hasVoiceHeaders ? { headers: initialVoiceHeaders } : {})
-					}
-				: undefined;
-		fetch('/api/voice', probeInit)
-			.then(async (r) => {
-				const data = await r.json().catch(() => null);
-				if (!r.ok && isIdentityMismatch(r.status, data?.code)) {
-					mismatched = true;
-					if (!aborted) handleIdentityMismatch(false);
-					return null;
-				}
-				return r.ok ? data : null;
-			})
-			.then((data) => {
-				if (!aborted && !mismatched && user?.id === owner) {
-					localVoiceAvailable = Boolean(data?.localAvailable);
-				}
-			})
-			.catch(() => {})
-			.finally(() => {
-				if (!aborted && user?.id === owner) {
-					localVoiceChecking = false;
-					if (!mismatched) {
-						probedVoiceOwner = owner;
-					}
-				}
-			});
-		return () => {
-			aborted = true;
-			localVoiceChecking = false;
-			controller?.abort();
-		};
-	});
 	type AccountCapabilities = { emailDelivery: boolean; recipeSearch: boolean };
 	let capabilities = $state<AccountCapabilities>(
 		untrack(() => ({
@@ -2089,7 +1996,7 @@
 		openAuthentication();
 	}
 	const voiceController = createVoiceController({
-		getUser: () => user,
+		getUser: () => (sessionExpired ? null : user),
 		getModal: () => modal,
 		setModal: (value) => {
 			openModal(value);
@@ -3133,9 +3040,6 @@
 			activeFocusDoc()
 		);
 	}
-	function applyShoppingEdit(item: AppState['shopping'][number]) {
-		normalizeShoppingItem(item, editingShoppingDraft?.id === item.id ? editingShoppingDraft : null);
-	}
 	async function focusShoppingEditButton(id: string) {
 		await tick();
 		focusFirstMatching(shoppingFocusSelectors(id, 'edit'), activeFocusDoc());
@@ -3912,7 +3816,6 @@
 				void reconnectKitchen();
 			} else {
 				cancelIdleWarmup();
-				if (managedAuth) clearManagedIdentity();
 			}
 		};
 		let activeDateKey = dateKey(new Date());
@@ -5994,6 +5897,9 @@
 		expectedSnapshot: string,
 		onUndo?: () => void
 	): Promise<string> {
+		if (!requireActiveHouseholdSession()) {
+			throw new Error(HOUSEHOLD_LOCKED_EDIT_MESSAGE);
+		}
 		if (!matchesButlerSnapshot(expectedSnapshot, kitchen)) {
 			return Promise.reject(
 				new Error('Your kitchen changed since this proposal. Ask Basil for an updated proposal.')
@@ -6553,7 +6459,9 @@
 		openRecipeEditor(recipe);
 	}
 	function saveEditedRecipe(updated: Recipe, options?: RecipeMergeOptions): RecipeEditorSaveResult {
-		if (!requireActiveHouseholdSession()) return;
+		if (!requireActiveHouseholdSession()) {
+			return { status: 'error', error: HOUSEHOLD_LOCKED_EDIT_MESSAGE };
+		}
 		if (editingRecipeMode === 'create') {
 			void loadModal('recipeDetail');
 			const saved = finalizeManualRecipe(updated, editingRecipeBaseline);
@@ -8444,7 +8352,7 @@
 	}
 	function importRecipe(url: string) {
 		if (!requireActiveHouseholdSession()) return;
-		if (voiceTarget === 'import') clearVoiceSession();
+		if (voice.target === 'import') voiceController.clearImportAudio();
 		voiceController.clearImportAudio();
 		const launchedFromSearch = modal === 'search' || searchResults.length > 0;
 		const replacedOwner = statusOwner;
@@ -9259,7 +9167,7 @@
 	</FormField>
 {/snippet}
 
-{#if ready}
+{#if ready && !householdLocked}
 	<div inert={!!modal || !!selected || !!editingRecipe || mobileDrawerOpen}>
 		{#if butlerActivated && ButlerChatComponent}
 			<ButlerChatComponent
@@ -10435,7 +10343,7 @@
 	owner={statusOwner}
 	muted={Boolean(modal || selected || editingRecipe || butlerOpen)}
 />
-{#if selected}<div inert={isRecipeDetailInert(modal, editingRecipe)}>
+{#if selected && !householdLocked}<div inert={isRecipeDetailInert(modal, editingRecipe)}>
 		{#if RecipeDetailComponent}<RecipeDetailComponent
 				recipe={selected}
 				preferences={kitchen.preferences}
@@ -10490,7 +10398,7 @@
 				detailReturnFocus
 			)}{/if}
 	</div>{/if}
-{#if editingRecipe}<div inert={Boolean(modal)}>
+{#if editingRecipe && !householdLocked}<div inert={Boolean(modal)}>
 		{#key editingRecipe.id}{#if RecipeEditorComponent}<RecipeEditorComponent
 					bind:this={recipeEditor}
 					recipe={editingRecipe}
@@ -11928,38 +11836,6 @@
 	.kitchen-lock-overlay p {
 		max-width: 34rem;
 		margin: 0;
-	}
-	.voice-session {
-		position: sticky;
-		top: 0;
-		z-index: 5;
-		background: var(--surface);
-		padding: 16px;
-		margin-bottom: 16px;
-		border-bottom: 2px solid var(--accent);
-	}
-	.voice-session.voice-recovery {
-		border-bottom-color: var(--danger-ink);
-	}
-	.voice-session p {
-		font-size: 16px;
-		margin: 0 0 10px;
-	}
-	.voice-session .voice-error-copy {
-		color: var(--danger-ink);
-		font-weight: 500;
-	}
-	.voice-session .voice-recovery-note {
-		font-size: 14px;
-		color: var(--muted);
-		margin-bottom: 12px;
-	}
-	.voice-session .dialog-actions {
-		flex-wrap: wrap;
-		margin-top: 12px;
-	}
-	.voice-session .voice-recovery-actions .primary:last-child {
-		margin-left: 0;
 	}
 	.scan-status {
 		display: flex;

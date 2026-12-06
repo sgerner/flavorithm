@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { render } from 'svelte/server';
+import { handle } from '../src/hooks.server.ts';
 import {
 	compileSvelteServer,
 	defaultFocusStub,
@@ -377,15 +379,16 @@ test('online export with no pending snapshot, journal, or confirmed baseline use
 	assert.equal(result.notice, exportNoticeForSource('account'));
 });
 
-test('online export merges provisional #121 edits staged before initial load completes onto server state', async () => {
+test('online export merges confirmed pending edits onto server state', async () => {
 	const user: User = {
-		id: 'cook-provisional',
-		name: 'Provisional Cook',
-		email: 'provisional@example.test',
-		householdId: 'home-provisional'
+		id: 'cook-pending-export',
+		name: 'Pending Export Cook',
+		email: 'pending-export@example.test',
+		householdId: 'home-pending-export'
 	};
 	const storage = memoryStorage();
-	let currentState = createNewUserState();
+	const baseline = createNewUserState();
+	let currentState = structuredClone(baseline);
 	const sync = createKitchenSync({
 		storage,
 		getUser: () => user,
@@ -398,19 +401,18 @@ test('online export merges provisional #121 edits staged before initial load com
 			throw new Error('Unused transport');
 		}
 	});
-	sync.prepare(user);
-	sync.failLoad('Could not load your kitchen.');
+	sync.initialize(user, baseline, 'etag-export-baseline');
 
-	const provisionalEdit = structuredClone(currentState);
-	provisionalEdit.pantry.push({
+	const pendingEdit = structuredClone(currentState);
+	pendingEdit.pantry.push({
 		id: 'shallots',
 		name: 'Shallots',
 		quantity: 5,
 		unit: 'piece',
 		category: 'Produce'
 	});
-	currentState = provisionalEdit;
-	sync.stage(provisionalEdit);
+	currentState = pendingEdit;
+	sync.stage(pendingEdit);
 
 	const serverState = createNewUserState();
 	serverState.pantry.push({
@@ -770,7 +772,7 @@ test('server GET /api/export enforces HTTP 401 for guests and returns confirmed 
 
 	const registered = await backend.registerUser(
 		'Server Export User',
-		'server-export@example.test',
+		`server-export-${randomUUID()}@example.test`,
 		'very secure export password'
 	);
 	const authenticated = await exportRoute.GET({ locals: { user: registered.user } } as never);
@@ -988,14 +990,15 @@ test('SyncStatus preserves full stored precision for scalar and object quantity 
 
 test('exportKitchenArchive attaches identity headers, does not retry 409 mismatches, leaks zero foreign allergies on the wire, and falls back to offline export', async () => {
 	process.env.FLAVORITHM_AUTH_MODE = 'local';
+	const exportRunId = randomUUID();
 	const accountA = await backend.registerUser(
 		'Export Tab A',
-		'export-tab-a@example.test',
+		`export-tab-a-${exportRunId}@example.test`,
 		'very secure export tab a'
 	);
 	const accountB = await backend.registerUser(
 		'Export Tab B',
-		'export-tab-b@example.test',
+		`export-tab-b-${exportRunId}@example.test`,
 		'very secure export tab b'
 	);
 
@@ -1065,7 +1068,7 @@ test('exportKitchenArchive attaches identity headers, does not retry 409 mismatc
 	assert.equal(wireBodies.length, 1);
 	assert.doesNotMatch(
 		wireBodies[0],
-		/Cashews|crustaceans|Private Saffron|export-tab-b@example\.test/i
+		/Cashews|crustaceans|Private Saffron|export-tab-b-[a-f0-9-]+@example\.test/i
 	);
 	assert.equal(result.fallbackReason, 'invalid-server-state');
 	assert.equal(result.envelope.source, 'offline');

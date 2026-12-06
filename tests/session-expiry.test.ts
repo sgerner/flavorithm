@@ -27,6 +27,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import { readPendingJournal } from '../src/lib/offline-sync.ts';
 import * as plannerMod from '../src/lib/planner.ts';
@@ -41,6 +42,7 @@ import * as statusMod from '../src/lib/status.ts';
 import type { AppState, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import { createPageModulePreset } from './helpers/svelte-vm-registry.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 process.env.FLAVORITHM_AUTH_MODE = 'local';
@@ -513,6 +515,7 @@ function createPageInstance(
 	const instanceStatusStore = statusMod.createStatusStore();
 
 	const modMap: Record<string, unknown> = {
+		...createPageModulePreset(),
 		svelte: {
 			...svelte,
 			onMount: (fn: () => void) => {
@@ -565,6 +568,7 @@ function createPageInstance(
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/state-schema.ts': stateSchemaMod,

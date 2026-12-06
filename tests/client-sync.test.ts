@@ -4457,7 +4457,10 @@ test('ID-keyed recipe actions and three-way editor merge persist cleanly after s
 				userId: user.id,
 				householdId: user.householdId
 			}),
-			put: async (next) => {
+			put: async (next, ifMatch) => {
+				if (ifMatch !== etag) {
+					throw Object.assign(new Error('Precondition failed'), { status: 412 });
+				}
 				server = requireValidState(structuredClone(next));
 				etag = `${etag}-next`;
 				return { state: structuredClone(server), etag };

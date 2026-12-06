@@ -510,7 +510,9 @@ export function appendDictatedText(target: VoiceTarget, current: string, incomin
 		return [base, text].filter(Boolean).join('\n').slice(0, 20000);
 	}
 	const maxLength = target === 'shopping' ? 2000 : 20000;
-	const cleaned = stripTrailingChars(text, '.').trim();
+	let cleaned = stripTrailingChars(text, '.').trim();
+	if (!cleaned) return current.slice(0, maxLength);
+	if (!current.trim()) cleaned = cleaned.replace(/^and\b[\s,;:]*/i, '');
 	if (!cleaned) return current.slice(0, maxLength);
 	return appendVoiceTranscript(current, cleaned, ', ', maxLength);
 }

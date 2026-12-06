@@ -483,7 +483,7 @@ test('CLI recovery view wraps long commands on desktop/mobile CSS and copies wit
 			copiedText = text;
 		},
 		fetchHandler: async (url) => {
-			if (url === '/api/auth') {
+			if (url.startsWith('/api/auth')) {
 				return new Response(
 					JSON.stringify({
 						user: null,
@@ -569,7 +569,7 @@ test('password reset links scrub ?reset from URL, preserve tab-scoped reopen acr
 		localStorage: sharedLocalStorage,
 		sessionStorage: sharedSessionStorage,
 		fetchHandler: async (url) => {
-			if (url === '/api/auth') {
+			if (url.startsWith('/api/auth')) {
 				return new Response(
 					JSON.stringify({
 						user: activeUser,
@@ -644,7 +644,7 @@ test('password reset links scrub ?reset from URL, preserve tab-scoped reopen acr
 		localStorage: sharedLocalStorage,
 		sessionStorage: sharedSessionStorage,
 		fetchHandler: async (url, init) => {
-			if (url === '/api/auth' && (!init?.method || init.method === 'GET')) {
+			if (url.startsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: activeUser,
@@ -654,7 +654,7 @@ test('password reset links scrub ?reset from URL, preserve tab-scoped reopen acr
 					{ status: 200, headers: { 'Content-Type': 'application/json' } }
 				);
 			}
-			if (url === '/api/auth' && init?.method === 'POST') {
+			if (url.startsWith('/api/auth') && init?.method === 'POST') {
 				const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
 				assert.equal(body.action, 'resetPassword');
 				assert.equal(body.token, 'secret-reset-token-999');
@@ -740,7 +740,7 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 	const tab = mountClientPage({
 		localStorage,
 		fetchHandler: async (url, init) => {
-			if (url === '/api/auth' && (!init?.method || init.method === 'GET')) {
+			if (url.startsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: currentUser,
@@ -750,7 +750,7 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 					{ status: 200, headers: { 'Content-Type': 'application/json' } }
 				);
 			}
-			if (url === '/api/auth' && init?.method === 'POST') {
+			if (url.startsWith('/api/auth') && init?.method === 'POST') {
 				const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
 				if (body.action === 'logout') {
 					if (!tab.api.online) throw new TypeError('Failed to fetch');
@@ -903,7 +903,15 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 				`Expected departing household home-1 pending key ${key} to be discarded`
 			);
 		}
-		assert.equal(localStorage.getItem(otherHouseholdPendingKey), '{"preserved":true}');
+		assert.equal(localStorage.getItem(otherHouseholdPendingKey), null);
+		const detachedOtherHousehold = JSON.parse(
+			localStorage.getItem('flavorithm-detached-recovery:v1:chef-exit:home-other') || 'null'
+		) as { householdId?: string; quarantined?: Array<{ raw?: string }> } | null;
+		assert.equal(detachedOtherHousehold?.householdId, 'home-other');
+		assert.equal(
+			detachedOtherHousehold?.quarantined?.some((entry) => entry.raw === '{"preserved":true}'),
+			true
+		);
 		assert.ok(localStorage.getItem('flavorithm-guest-kitchen'));
 
 		// 2. Conflict-stalled household leave: blocked -> export backup -> immediate leave without needing discard.
@@ -970,7 +978,7 @@ test('reconnecting online and editing the kitchen after a blocked sign-out attem
 
 	const tab = mountClientPage({
 		fetchHandler: async (url, init) => {
-			if (url === '/api/auth' && (!init?.method || init.method === 'GET')) {
+			if (url.startsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: signedInUser,

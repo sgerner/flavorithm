@@ -29,6 +29,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import * as offlineMod from '../src/lib/offline-sync.ts';
 import * as plannerMod from '../src/lib/planner.ts';
@@ -42,6 +43,7 @@ import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import { createPageModulePreset } from './helpers/svelte-vm-registry.ts';
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
 import type { PantryDraft, ShoppingItemDraft } from '../src/lib/kitchen-workflows.ts';
 import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
@@ -361,6 +363,7 @@ function renderPageSsrHtml(
 	);
 	const noopModule = Object.assign(() => {}, { __esModule: true, default: noopComponent });
 	const modMap: Record<string, unknown> = {
+		...createPageModulePreset({}, { mode: 'server' }),
 		svelte,
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/server': svelteServer,
@@ -408,6 +411,7 @@ function renderPageSsrHtml(
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/offline-sync.ts': offlineMod,
 		'#lib/recipe-scraper.ts': scraperMod,
@@ -837,6 +841,7 @@ async function mountManagedHarness(options: {
 	};
 
 	const modMap: Record<string, unknown> = {
+		...createPageModulePreset(),
 		svelte: svelteWithLifecycle,
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': svelteClient,
@@ -887,6 +892,7 @@ async function mountManagedHarness(options: {
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/offline-sync.ts': offlineMod,
 		'#lib/recipe-scraper.ts': scraperMod,
@@ -2100,9 +2106,9 @@ test('SSR locked household view (#107) hides household contents, ButlerChat, ove
 	});
 	assert.doesNotMatch(unlockedHtml, /Household kitchen locked/);
 	assert.match(unlockedHtml, /Secret Nonna Ragu/);
-	assert.match(unlockedHtml, /data-test-marker="butler-chat"/);
-	assert.match(unlockedHtml, /data-test-marker="recipe-detail"/);
-	assert.match(unlockedHtml, /data-test-marker="recipe-editor"/);
+	assert.match(unlockedHtml, /Basil kitchen chat/);
+	assert.match(unlockedHtml, /<h2>Secret Nonna Ragu<\/h2>/);
+	assert.match(unlockedHtml, /<h2 id="recipe-editor-title">Edit saved recipe<\/h2>/);
 
 	for (const pageId of ['recipes', 'pantry', 'planner', 'shopping'] as const) {
 		const lockedHtml = renderPageSsrHtml({ authMode: 'oidc' }, (api) => {
@@ -2127,9 +2133,9 @@ test('SSR locked household view (#107) hides household contents, ButlerChat, ove
 		api.sessionExpired = true;
 		api.modal = 'settings';
 	});
-	assert.match(lockedSettingsHtml, /Account session/);
+	assert.match(lockedSettingsHtml, /Household kitchen locked/);
 	assert.match(lockedSettingsHtml, /Sign in to unlock/);
-	assert.match(lockedSettingsHtml, /Sign out/);
+	assert.match(lockedSettingsHtml, /Sign out to guest kitchen/);
 	assert.doesNotMatch(lockedSettingsHtml, /Export my data/);
 	assert.doesNotMatch(lockedSettingsHtml, /Your profile/);
 	assert.doesNotMatch(lockedSettingsHtml, /Update password/);

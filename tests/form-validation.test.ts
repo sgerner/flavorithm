@@ -11,6 +11,7 @@ import { createInitialState } from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import {
 	MAX_THINKING_BUDGET_TOKENS,
 	classifyAuthServerError,
@@ -704,6 +705,7 @@ test('RecipeEditor and RecipeImport validate note/section caps, wire aria-descri
 
 	const draftClientAllowlist = createPageModulePreset({
 		svelte: { ...svelte, onDestroy: () => {} },
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'./FormField.svelte': noopComponentModule,
 		'./StatusRegion.svelte': noopComponentModule,
 		'#lib/motion.ts': {
@@ -1134,7 +1136,7 @@ const hostAIDefaultSsrMod = compileServerModule(
 const rawAIConnectionSource = readFileSync('src/lib/components/AIConnection.svelte', 'utf8');
 const hookedAIConnectionSource = injectScriptHook(
 	rawAIConnectionSource,
-	`(globalThis as any).__onAIConnectionInit?.({ togglePersonalOverride });`
+	`(globalThis as any).__onAIConnectionInit?.({ togglePersonalOverride, setHost, get selectedHostAccount() { return selectedHostAccount; }, get hostError() { return hostError; } });`
 );
 const aiConnectionCompiled = compileServerModule(
 	'src/lib/components/AIConnection.svelte',
@@ -2868,7 +2870,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 			window: { location: { assign: () => {}, reload: () => {} } },
 			navigator: { onLine: true },
 			fetch: async (url: string, init?: RequestInit) => {
-				if (url === '/api/auth' && init?.method === 'POST') {
+				if (url.startsWith('/api/auth') && init?.method === 'POST') {
 					const parsed = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
 					authCalls.push({ url, body: parsed });
 					return new Response(JSON.stringify({ error: 'Invalid email or password.' }), {
@@ -3088,7 +3090,7 @@ test('registration server errors follow W3C ARIA21 field scoping and editing inp
 			window: { location: { assign: () => {}, reload: () => {} } },
 			navigator: { onLine: true },
 			fetch: async (url: string, init?: RequestInit) => {
-				if (url === '/api/auth' && init?.method === 'POST') {
+				if (url.startsWith('/api/auth') && init?.method === 'POST') {
 					return new Response(JSON.stringify({ error: serverAuthResponse.error }), {
 						status: serverAuthResponse.status,
 						headers: { 'Content-Type': 'application/json' }
@@ -3295,6 +3297,7 @@ test('AIConnection keeps invalid thinking budget text in local draft state and R
 			svelte,
 			'@lucide/svelte': iconProxy,
 			'#lib/ai-connections.ts': aiConnectionsMod,
+			'#lib/identity-headers.ts': identityHeadersMod,
 			'#lib/focus.ts': defaultFocusStub,
 			'#lib/form-validation.ts': formValidationMod,
 			'#lib/motion.ts': defaultMotionStub,
@@ -3444,6 +3447,7 @@ test('AIConnection keeps invalid thinking budget text in local draft state and R
 			svelte: { ...svelte, onDestroy: () => {} },
 			'@lucide/svelte': iconProxy,
 			'#lib/cover-upload.ts': coverUploadMod,
+			'#lib/identity-headers.ts': identityHeadersMod,
 			'#lib/focus.ts': defaultFocusStub,
 			'#lib/form-validation.ts': formValidationMod,
 			'#lib/import-session.ts': importSessionMod,
@@ -3707,6 +3711,7 @@ test('RecipeEditor, RecipeImport, and RecipeDetail validate Source and Source UR
 			svelte: { ...svelte, onMount: () => {}, onDestroy: () => {} },
 			'@lucide/svelte': iconProxy,
 			'#lib/cover-upload.ts': coverUploadMod,
+			'#lib/identity-headers.ts': identityHeadersMod,
 			'#lib/focus.ts': defaultFocusStub,
 			'#lib/form-validation.ts': formValidationMod,
 			'#lib/import-session.ts': importSessionMod,
@@ -4819,7 +4824,7 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 			window: { location: { assign: () => {}, reload: () => {} } },
 			navigator: { onLine: true },
 			fetch: async (url: string, init?: RequestInit) => {
-				if (url === '/api/auth' && init?.method === 'POST') {
+				if (url.startsWith('/api/auth') && init?.method === 'POST') {
 					return new Response(
 						JSON.stringify({
 							user: {

@@ -9,6 +9,7 @@ import * as dataMod from '../src/lib/data.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
@@ -1697,6 +1698,7 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 
 	baseMods['@lucide/svelte'] = iconProxy;
 	baseMods['#lib/cover-upload.ts'] = coverUploadMod;
+	baseMods['#lib/identity-headers.ts'] = identityHeadersMod;
 	baseMods['#lib/import-session.ts'] = importSessionMod;
 	baseMods['#lib/recipe-cover.ts'] = coverMod;
 	baseMods['#lib/recipe-draft.ts'] = recipeDraftMod;
@@ -2557,7 +2559,7 @@ function createVoicePageHarness(input?: typeof fetch | VoicePageHarnessOptions) 
 		if (url.endsWith('/api/voice')) {
 			return Response.json({ localAvailable: false });
 		}
-		if (url.endsWith('/api/auth')) {
+		if (url.startsWith('/api/auth')) {
 			return Response.json({
 				user: null,
 				authMode: 'local',
@@ -2679,7 +2681,7 @@ function createVoicePageHarness(input?: typeof fetch | VoicePageHarnessOptions) 
 	return { api, captures, storage, modMap, dispose };
 }
 
-test('voice controller in +page.svelte preserves retained WAV audio and drafts across HTTP 401 Settings checks and same-account sign-in, and clears on sign-out or account switch', async () => {
+test('voice controller in +page.svelte retains WAV audio across expiry while clearing household drafts, and clears it on account switch', async () => {
 	const userA: User = {
 		id: 'user-a',
 		householdId: 'house-a',
@@ -2696,7 +2698,7 @@ test('voice controller in +page.svelte preserves retained WAV audio and drafts a
 
 	const harness = createVoicePageHarness(async (input, init) => {
 		const url = String(input);
-		if (url.endsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
+		if (url.startsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
 			return Response.json({
 				user: serverUser,
 				authMode: 'local',
@@ -2705,7 +2707,7 @@ test('voice controller in +page.svelte preserves retained WAV audio and drafts a
 				capabilities: { emailDelivery: false, recipeSearch: false }
 			});
 		}
-		if (url.endsWith('/api/auth') && init?.method === 'POST') {
+		if (url.startsWith('/api/auth') && init?.method === 'POST') {
 			const body = JSON.parse(String(init.body ?? '{}'));
 			if (body.action === 'login') {
 				serverUser = body.email === userB.email ? { ...userB } : { ...userA };
@@ -2755,14 +2757,14 @@ test('voice controller in +page.svelte preserves retained WAV audio and drafts a
 		await startPromise;
 		await new Promise((resolve) => setTimeout(resolve, 10));
 
-		// Passive 401 refreshAuth set user to null WITHOUT dropping retained WAV or draft
-		assert.equal(api.user, null);
+		// Confirmed expiry keeps tab identity without dropping retained WAV or draft
+		assert.equal(api.user?.id, userA.id);
 		assert.equal(api.voice.retained, true);
 		assert.equal(api.voice.ownerId, 'user-a');
 		assert.equal(api.voice.apiKey, 'gsk_initial_key');
-		assert.equal(api.pantryInput, '2 avocados');
+		assert.equal(api.pantryInput, '');
 
-		// Opening Voice input Settings also preserves retained WAV, updated key, draft, and resume target
+		// Opening Voice input Settings preserves retained WAV and resume target after expiry clears drafts.
 		api.voiceController.openSettings();
 		await new Promise((resolve) => setTimeout(resolve, 10));
 		assert.equal(api.modal, 'settings');
@@ -2780,7 +2782,7 @@ test('voice controller in +page.svelte preserves retained WAV audio and drafts a
 		assert.equal(api.resumeDialog, 'pantry');
 		assert.equal(api.voice.retained, true);
 
-		// Signing back into the SAME account (userA) preserves retained WAV and draft and reopens pantry
+		// Signing back into the SAME account (userA) preserves retained WAV and reopens pantry without restoring cleared drafts.
 		api.authMode = 'login';
 		api.email = userA.email;
 		api.password = 'ValidPassword123!';
@@ -2789,9 +2791,9 @@ test('voice controller in +page.svelte preserves retained WAV audio and drafts a
 		assert.equal(api.modal, 'pantry');
 		assert.equal(api.voice.retained, true);
 		assert.equal(api.voice.apiKey, 'gsk_updated_key');
-		assert.equal(api.pantryInput, '2 avocados');
+		assert.equal(api.pantryInput, '');
 
-		// Retrying now uploads with updated key and appends punctuated conjunction cleanly
+		// Retrying now uploads with the updated key and drops the conjunction from the cleared draft.
 		const retryPromise = api.voiceController.retry();
 		await Promise.resolve();
 		assert.deepEqual(cap1.retryCalls, [
@@ -2804,13 +2806,12 @@ test('voice controller in +page.svelte preserves retained WAV audio and drafts a
 		cap1.finishStart?.();
 		await retryPromise;
 		assert.equal(api.voice.retained, false);
-		assert.equal(api.pantryInput, '2 avocados, and 1 1/2 cups milk');
+		assert.equal(api.pantryInput, '1 1/2 cups milk');
 
 		await api.addIngredients();
 		const avocado = api.kitchen.pantry.find((i) => !i.sample && i.name === 'avocados');
 		const milk = api.kitchen.pantry.find((i) => !i.sample && i.name === 'milk');
-		assert.equal(avocado?.quantity, 2);
-		assert.equal(avocado?.unit, 'each');
+		assert.equal(avocado, undefined);
 		assert.equal(milk?.quantity, 1.5);
 		assert.equal(milk?.unit, 'cup');
 
@@ -2981,7 +2982,7 @@ test('recipe import exits draft review before Settings redirect and clears retai
 	};
 	const harness = createVoicePageHarness(async (input) => {
 		const url = String(input);
-		if (url.endsWith('/api/auth')) {
+		if (url.startsWith('/api/auth')) {
 			return Response.json({
 				user: importerUser,
 				authMode: 'local',
@@ -3347,7 +3348,7 @@ test('preserves #72 retry/discard recovery and #117 Basil VoiceTarget handoff, o
 	};
 	const harness = createVoicePageHarness(async (input) => {
 		const url = String(input);
-		if (url.endsWith('/api/auth')) {
+		if (url.startsWith('/api/auth')) {
 			return Response.json({
 				user: basilUser,
 				authMode: 'local',
@@ -3528,7 +3529,7 @@ test('binds voice sessions to userId:householdId identity so household switches 
 	let voiceProbeCalls = 0;
 	const harness = createVoicePageHarness(async (input, init) => {
 		const url = String(input);
-		if (url.endsWith('/api/auth')) {
+		if (url.startsWith('/api/auth')) {
 			if (init?.method === 'POST') {
 				const body = JSON.parse(String(init.body || '{}'));
 				if (body.action === 'login') {
@@ -3624,10 +3625,10 @@ test('binds voice sessions to userId:householdId identity so household switches 
 		await retainedTask;
 		await new Promise((resolve) => setTimeout(resolve, 10));
 
-		assert.equal(api.user, null);
+		assert.equal(api.user?.id, house1User.id);
 		assert.equal(api.voice.retained, true);
 		assert.equal(api.voice.sessionIdentity, 'user-hh:house-1');
-		assert.equal(api.pantryInput, 'house-1 secret herbs');
+		assert.equal(api.pantryInput, '');
 
 		// User joined house-2 in another session before signing back in here
 		api.modal = 'auth';

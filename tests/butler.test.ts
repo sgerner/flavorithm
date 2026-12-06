@@ -2914,7 +2914,7 @@ test('+page.svelte Ask Basil handoff pins recipe context, preserves single-dialo
 						{ status: 200, headers: { 'content-type': 'application/json' } }
 					);
 				}
-				if (url.endsWith('/api/auth')) {
+				if (url.startsWith('/api/auth')) {
 					return new Response(
 						JSON.stringify({ ok: true, user: api?.user ?? null, authMode: 'local' }),
 						{

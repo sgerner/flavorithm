@@ -120,7 +120,7 @@ const rawRecipeSchema = z
 		time: z.number().min(0).max(100_000),
 		prepTime: z.number().int().min(0).max(100_000).optional(),
 		cookTime: z.number().int().min(0).max(100_000).optional(),
-		servings: z.number().min(1).max(10_000),
+		servings: z.number().int().min(1).max(10_000),
 		difficulty: z.string().max(80),
 		cuisine: z.string().max(100),
 		tags: z.array(z.string().max(100)).max(100),
@@ -227,10 +227,11 @@ export const preferencesSchema = z
 
 		let ratings: Record<string, number> | undefined;
 		if (raw.ratings !== undefined) {
-			ratings = {};
-			for (const [key, score] of Object.entries(raw.ratings)) {
-				ratings[key] = normalizeZero(score);
-			}
+			ratings = Object.fromEntries(
+				Object.entries(raw.ratings)
+					.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+					.map(([key, score]) => [key, normalizeZero(score)])
+			);
 		}
 
 		return {
@@ -245,9 +246,9 @@ export const preferencesSchema = z
 			provider: raw.provider,
 			model,
 			...(reasoning !== undefined ? { reasoning } : {}),
+			...(ratings !== undefined ? { ratings } : {}),
 			...(chatgptAccountId !== undefined ? { chatgptAccountId } : {}),
-			...(raw.usePersonalAI !== undefined ? { usePersonalAI: raw.usePersonalAI } : {}),
-			...(ratings !== undefined ? { ratings } : {})
+			...(raw.usePersonalAI !== undefined ? { usePersonalAI: raw.usePersonalAI } : {})
 		};
 	});
 
@@ -274,7 +275,7 @@ const rawMealSchema = z.object({
 	date: z.string().max(50),
 	slot: z.string().max(100),
 	recipeId: z.string().max(100),
-	servings: z.number().min(1).max(10_000),
+	servings: z.number().int().min(1).max(10_000),
 	completedAt: z.string().max(50).optional(),
 	leftoverServings: z.number().min(0).max(10_000).optional(),
 	pantryDeductions: z.array(rawPantryDeductionSchema).max(250).optional(),
@@ -404,15 +405,15 @@ export const appStateSchema = z
 				checked: item.checked,
 				...(category !== undefined ? { category } : {}),
 				...(sourceKey !== undefined ? { sourceKey } : {}),
+				...(item.sample !== undefined ? { sample: item.sample } : {}),
+				...(restockQuantity !== undefined ? { restockQuantity } : {}),
+				...(restockUnit !== undefined ? { restockUnit } : {}),
+				...(restockSample !== undefined ? { restockSample } : {}),
 				...(item.requirementKey !== undefined ? { requirementKey: item.requirementKey } : {}),
 				...(item.requirementQuantity !== undefined
 					? { requirementQuantity: normalizeZero(item.requirementQuantity) }
 					: {}),
-				...(item.customized !== undefined ? { customized: item.customized } : {}),
-				...(item.sample !== undefined ? { sample: item.sample } : {}),
-				...(restockQuantity !== undefined ? { restockQuantity } : {}),
-				...(restockUnit !== undefined ? { restockUnit } : {}),
-				...(restockSample !== undefined ? { restockSample } : {})
+				...(item.customized !== undefined ? { customized: item.customized } : {})
 			};
 		});
 
@@ -591,18 +592,18 @@ const RECIPE_REQ = [
 	'description',
 	'image',
 	'time',
-	'prepTime',
-	'cookTime',
 	'servings',
 	'difficulty',
 	'cuisine',
 	'tags',
 	'ingredients',
 	'steps',
-	'stepSections',
 	'nutrition'
 ] as const;
 const RECIPE_OPT = [
+	'prepTime',
+	'cookTime',
+	'stepSections',
 	'source',
 	'sourceName',
 	'provenance',
@@ -719,6 +720,7 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 				(recipe.prepTime ?? 0) + (recipe.cookTime ?? 0) > 100_000 ||
 				recipe.time < (recipe.prepTime ?? 0) + (recipe.cookTime ?? 0) ||
 				!isCanonicalNumber(recipe.servings, 1, 10_000) ||
+				!Number.isInteger(recipe.servings) ||
 				!isBoundedString(recipe.difficulty, 0, 80) ||
 				!isBoundedString(recipe.cuisine, 0, 100)
 			) {
@@ -808,6 +810,7 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			!isBoundedString(meal.slot, 0, 100) ||
 			!isBoundedString(meal.recipeId, 0, 100) ||
 			!isCanonicalNumber(meal.servings, 1, 10_000) ||
+			!Number.isInteger(meal.servings) ||
 			(meal.completedAt !== undefined && !isAlreadyTrimmedString(meal.completedAt, 1, 50)) ||
 			(meal.leftoverServings !== undefined &&
 				!isCanonicalNumber(meal.leftoverServings, 0, 10_000)) ||
@@ -919,13 +922,28 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 	}
 	if (prefs.ratings !== undefined) {
 		if (!isPlainObject(prefs.ratings)) return false;
+		let previousKey = '';
 		if (cleanProto) {
 			for (const k in prefs.ratings) {
-				if (!isBoundedString(k, 1, 100) || !isCanonicalNumber(prefs.ratings[k], 0, 5)) return false;
+				if (
+					!isBoundedString(k, 1, 100) ||
+					(k !== Object.keys(prefs.ratings)[0] && k < previousKey) ||
+					!isCanonicalNumber(prefs.ratings[k], 0, 5)
+				) {
+					return false;
+				}
+				previousKey = k;
 			}
 		} else {
 			for (const [k, v] of Object.entries(prefs.ratings)) {
-				if (!isBoundedString(k, 1, 100) || !isCanonicalNumber(v, 0, 5)) return false;
+				if (
+					!isBoundedString(k, 1, 100) ||
+					(k !== Object.keys(prefs.ratings)[0] && k < previousKey) ||
+					!isCanonicalNumber(v, 0, 5)
+				) {
+					return false;
+				}
+				previousKey = k;
 			}
 		}
 	}
@@ -1013,15 +1031,15 @@ function cloneNormalizedState(state: AppState): AppState {
 			checked: item.checked,
 			...(item.category !== undefined ? { category: item.category } : {}),
 			...(item.sourceKey !== undefined ? { sourceKey: item.sourceKey } : {}),
+			...(item.sample !== undefined ? { sample: item.sample } : {}),
+			...(item.restockQuantity !== undefined ? { restockQuantity: item.restockQuantity } : {}),
+			...(item.restockUnit !== undefined ? { restockUnit: item.restockUnit } : {}),
+			...(item.restockSample !== undefined ? { restockSample: item.restockSample } : {}),
 			...(item.requirementKey !== undefined ? { requirementKey: item.requirementKey } : {}),
 			...(item.requirementQuantity !== undefined
 				? { requirementQuantity: item.requirementQuantity }
 				: {}),
-			...(item.customized !== undefined ? { customized: item.customized } : {}),
-			...(item.sample !== undefined ? { sample: item.sample } : {}),
-			...(item.restockQuantity !== undefined ? { restockQuantity: item.restockQuantity } : {}),
-			...(item.restockUnit !== undefined ? { restockUnit: item.restockUnit } : {}),
-			...(item.restockSample !== undefined ? { restockSample: item.restockSample } : {})
+			...(item.customized !== undefined ? { customized: item.customized } : {})
 		})),
 		...(state.dismissedShopping !== undefined
 			? {
@@ -1063,14 +1081,14 @@ function cloneNormalizedState(state: AppState): AppState {
 						}
 					}
 				: {}),
-			...(state.preferences.chatgptAccountId !== undefined
-				? { chatgptAccountId: state.preferences.chatgptAccountId }
-				: {}),
-			...(state.preferences.usePersonalAI !== undefined
-				? { usePersonalAI: state.preferences.usePersonalAI }
-				: {}),
 			...(state.preferences.ratings !== undefined
-				? { ratings: { ...state.preferences.ratings } }
+				? {
+						ratings: Object.fromEntries(
+							Object.entries(state.preferences.ratings).sort(([a], [b]) =>
+								a < b ? -1 : a > b ? 1 : 0
+							)
+						)
+					}
 				: {}),
 			...(state.preferences.chatgptAccountId !== undefined
 				? { chatgptAccountId: state.preferences.chatgptAccountId }
