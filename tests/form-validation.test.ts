@@ -4916,8 +4916,10 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 			}
 		}
 
-		// Session hideConflictingRecipes toggle removes chicken conflicts on both Discover and
-		// Recipe collection without mutating existing recipe records or removing saved bookmarks.
+
+		// Session hideConflictingRecipes toggle removes chicken conflicts on both Discover and Saved
+		// without mutating existing recipe records or removing saved bookmarks.
+
 		api.kitchen.recipes.find((r) => r.id === 'lemon-herb-chicken')!.saved = true;
 		const recipesBeforeFilter = JSON.stringify(api.kitchen.recipes);
 		api.filter = 'High protein';
@@ -4939,7 +4941,9 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 			api.recipes.some((r) => r.id === 'lemon-herb-chicken'),
 			false
 		);
+
 		assert.equal(api.kitchen.recipes.find((r) => r.id === 'lemon-herb-chicken')?.saved, true);
+
 		api.hideConflictingRecipes = false;
 		assert.equal(
 			api.recipes.some((r) => r.id === 'lemon-herb-chicken'),
