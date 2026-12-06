@@ -11,10 +11,12 @@ import {
 	IDENTITY_MISMATCH_MESSAGE,
 	hasIdentityPreconditionMismatch
 } from '#lib/identity-headers.ts';
-import { appStateSchema, validateKitchenState } from '#lib/state-schema.ts';
+import { appStateSchema, preferencesSchema, validateKitchenState } from '#lib/state-schema.ts';
 import type { AppState, Preferences, User } from '#lib/types.ts';
 
 export { formatRetryWait };
+
+type SessionAuthSource = 'local' | 'oidc' | 'proxy';
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const INVITE_TTL_MS = 48 * 60 * 60 * 1000;
@@ -322,22 +324,6 @@ export function assertIdentityPreconditions(
 	if (hasIdentityPreconditionMismatch(user, input)) {
 		throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
 	}
-}
-
-export function getUserFromSession(token: string | undefined): User | null {
-	const now = Date.now();
-	cleanupExpiredSessions(now);
-	if (!token || token.length > 200) return null;
-	const row = db
-		.prepare(
-			`
-			SELECT users.id, users.name, users.email, users.household_id, users.email_verified_at
-    FROM sessions JOIN users ON users.id = sessions.user_id
-    WHERE sessions.token_hash = ? AND sessions.expires_at > ? AND sessions.auth_source = 'local'
-  `
-		)
-		.get(hashToken(token), now) as DbUserRow | undefined;
-	return row ? toUser(row) : null;
 }
 
 let lastSessionCleanupAt = 0;

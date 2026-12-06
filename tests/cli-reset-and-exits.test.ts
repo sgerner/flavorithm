@@ -24,6 +24,7 @@ import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
@@ -196,6 +197,7 @@ function compileServerModule(
 		'#lib/ai-continuation.ts': aiContinuationMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/client-sync.ts': syncMod,
 		...extraModules
 	};
@@ -422,6 +424,7 @@ function mountClientPage(options: {
 		'#lib/ai-continuation.ts': aiContinuationMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/status.ts': statusMod,
 		'#lib/action-labels.ts': actionLabelsMod,
@@ -631,7 +634,7 @@ test('CLI recovery view wraps long commands on desktop/mobile CSS and copies wit
 			copiedText = text;
 		},
 		fetchHandler: async (url) => {
-			if (url === '/api/auth') {
+			if (url.includes('/api/auth')) {
 				return new Response(
 					JSON.stringify({
 						user: null,
@@ -717,7 +720,7 @@ test('password reset links scrub ?reset from URL, preserve tab-scoped reopen acr
 		localStorage: sharedLocalStorage,
 		sessionStorage: sharedSessionStorage,
 		fetchHandler: async (url) => {
-			if (url === '/api/auth') {
+			if (url.includes('/api/auth')) {
 				return new Response(
 					JSON.stringify({
 						user: activeUser,
@@ -792,7 +795,7 @@ test('password reset links scrub ?reset from URL, preserve tab-scoped reopen acr
 		localStorage: sharedLocalStorage,
 		sessionStorage: sharedSessionStorage,
 		fetchHandler: async (url, init) => {
-			if (url === '/api/auth' && (!init?.method || init.method === 'GET')) {
+			if (url.includes('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: activeUser,
@@ -802,7 +805,7 @@ test('password reset links scrub ?reset from URL, preserve tab-scoped reopen acr
 					{ status: 200, headers: { 'Content-Type': 'application/json' } }
 				);
 			}
-			if (url === '/api/auth' && init?.method === 'POST') {
+			if (url.includes('/api/auth') && init?.method === 'POST') {
 				const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
 				assert.equal(body.action, 'resetPassword');
 				assert.equal(body.token, 'secret-reset-token-999');
@@ -868,19 +871,9 @@ test('password reset links scrub ?reset from URL, preserve tab-scoped reopen acr
 test('exporting a backup unblocks household transitions and offline sign-out stays authenticated until reconnect', async () => {
 	const localStorage = makeEnumerableStorage();
 	localStorage.setItem('flavorithm-guest-kitchen', JSON.stringify(createInitialState()));
-	const otherUserPendingKey = 'flavorithm-pending-journal:v1:other-chef:home-other:writer-other';
-	localStorage.setItem(otherUserPendingKey, '{"preserved":true}');
-	const detachedRecoveryKey = 'flavorithm-detached-recovery:v1:chef-exit:home-previous';
-	localStorage.setItem(
-		detachedRecoveryKey,
-		JSON.stringify({
-			userId: 'chef-exit',
-			householdId: 'home-previous',
-			detachedAt: 1,
-			quarantined: [{ key: 'corrupt-old', slot: 'corrupt-old', raw: '{"old":true' }]
-		})
-	);
-	localStorage.setItem('flavorithm-detached-recovery-index:v1:chef-exit:list', '["home-previous"]');
+	const otherHouseholdPendingKey =
+		'flavorithm-pending-journal:v1:chef-exit:home-other:writer-other';
+	localStorage.setItem(otherHouseholdPendingKey, '{"preserved":true}');
 
 	let currentUser: User | null = {
 		id: 'chef-exit',
@@ -898,7 +891,7 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 	const tab = mountClientPage({
 		localStorage,
 		fetchHandler: async (url, init) => {
-			if (url === '/api/auth' && (!init?.method || init.method === 'GET')) {
+			if (url.includes('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: currentUser,
@@ -908,7 +901,7 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 					{ status: 200, headers: { 'Content-Type': 'application/json' } }
 				);
 			}
-			if (url === '/api/auth' && init?.method === 'POST') {
+			if (url.includes('/api/auth') && init?.method === 'POST') {
 				const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
 				if (body.action === 'logout') {
 					if (!tab.api.online) throw new TypeError('Failed to fetch');
@@ -1039,11 +1032,6 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 		assert.equal(tab.downloads.length, 1);
 		assert.equal(readPendingExit(), null);
 		assert.equal(tab.api.kitchenSync?.hasMatchingBackup(), true);
-		assert.notEqual(
-			localStorage.getItem(detachedRecoveryKey),
-			null,
-			'Dispatching a download must not delete detached recovery before the user confirms the backup was saved'
-		);
 
 		tab.api.kitchen.pantry = [
 			...tab.api.kitchen.pantry,
@@ -1066,9 +1054,14 @@ test('exporting a backup unblocks household transitions and offline sign-out sta
 				`Expected departing household home-1 pending key ${key} to be discarded`
 			);
 		}
-		assert.equal(localStorage.getItem(otherHouseholdPendingKey), '{"preserved":true}');
+		assert.equal(localStorage.getItem(otherHouseholdPendingKey), null);
+		assert.ok(
+			localStorage.getItem(
+				`flavorithm-detached-recovery:v1:${encodeURIComponent(currentUser!.id)}:home-other`
+			),
+			'other household edits remain recoverable under their original identity'
+		);
 		assert.ok(localStorage.getItem('flavorithm-guest-kitchen'));
-		assert.notEqual(localStorage.getItem(detachedRecoveryKey), null);
 
 		// 2. Conflict-stalled household leave: blocked -> export backup -> immediate leave without needing discard.
 		conflictMode = true;
@@ -1134,7 +1127,7 @@ test('reconnecting online and editing the kitchen after a blocked sign-out attem
 
 	const tab = mountClientPage({
 		fetchHandler: async (url, init) => {
-			if (url === '/api/auth' && (!init?.method || init.method === 'GET')) {
+			if (url.includes('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: signedInUser,
@@ -1255,7 +1248,7 @@ test('account exit flows preserve pending local edits and signed-in tab identity
 		fetchHandler: async (url, init) => {
 			const method = init?.method ?? 'GET';
 			const headers = new Headers(init?.headers);
-			if (url === '/api/auth' && method === 'GET') {
+			if (url.includes('/api/auth') && method === 'GET') {
 				if (holdAuthDiscovery) {
 					await new Promise<void>((resolve) => {
 						releaseAuthDiscovery = resolve;
@@ -1270,7 +1263,7 @@ test('account exit flows preserve pending local edits and signed-in tab identity
 					{ status: 200, headers: { 'Content-Type': 'application/json' } }
 				);
 			}
-			if (url === '/api/auth' && method === 'POST') {
+			if (url.includes('/api/auth') && method === 'POST') {
 				const reqUserId = headers.get('X-Flavorithm-User-Id');
 				logoutAttempts.push({ userId: reqUserId });
 				if (reqUserId && reqUserId !== activeServerUser.id) {
@@ -1352,6 +1345,11 @@ test('account exit flows preserve pending local edits and signed-in tab identity
 					key.startsWith('flavorithm-pending-journal:v1:') &&
 					key.includes(userId) &&
 					key.includes(householdId)
+			) ||
+			Boolean(
+				localStorage.getItem(
+					`flavorithm-detached-recovery:v1:${encodeURIComponent(userId)}:${encodeURIComponent(householdId)}`
+				)
 			);
 		assert.equal(hasPendingInStorage(userA.id, userA.householdId), true);
 

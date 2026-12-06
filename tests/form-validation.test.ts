@@ -2125,7 +2125,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		window: { location: { assign: () => {}, reload: () => {} } },
 		navigator: { onLine: true },
 		fetch: async (url: string, init?: RequestInit) => {
-			if (url === '/api/auth' && init?.method === 'POST') {
+			if (url.includes('/api/auth') && init?.method === 'POST') {
 				const parsed = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
 				authCalls.push({ url, body: parsed });
 				return new Response(JSON.stringify({ error: 'Invalid email or password.' }), {
@@ -2950,6 +2950,7 @@ function compileClientScriptModule(
 		'#lib/ai-continuation.ts': aiContinuationMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/status.ts': statusMod,
@@ -3807,6 +3808,7 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		'#lib/ai-continuation.ts': aiContinuationMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
 		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
@@ -3859,7 +3861,7 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		window: { location: { assign: () => {}, reload: () => {} } },
 		navigator: { onLine: true },
 		fetch: async (url: string, init?: RequestInit) => {
-			if (url === '/api/auth' && init?.method === 'POST') {
+			if (url.includes('/api/auth') && init?.method === 'POST') {
 				return new Response(
 					JSON.stringify({
 						user: {

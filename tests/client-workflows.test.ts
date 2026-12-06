@@ -1076,6 +1076,7 @@ test('runReconnectWorkflow with hasPending checks pending edits under 1 ms and r
 	}));
 
 	let serverState = structuredClone(base);
+	let serverEtag = 'etag-2';
 	serverState.shopping.push({
 		id: 'server-garlic',
 		name: 'garlic',
@@ -1112,15 +1113,19 @@ test('runReconnectWorkflow with hasPending checks pending edits under 1 ms and r
 				});
 				return {
 					state: cloned,
-					etag: 'etag-2',
+					etag: serverEtag,
 					userId: owner.id,
 					householdId: owner.householdId
 				};
 			},
-			put: async (next) => {
+			put: async (next, ifMatch) => {
 				statePuts += 1;
+				if (ifMatch !== serverEtag) {
+					throw Object.assign(new Error('Precondition failed'), { status: 412 });
+				}
 				serverState = structuredClone(next);
-				return { state: structuredClone(serverState), etag: 'etag-3' };
+				serverEtag = 'etag-3';
+				return { state: structuredClone(serverState), etag: serverEtag };
 			}
 		})
 	});
@@ -1156,7 +1161,7 @@ test('runReconnectWorkflow with hasPending checks pending edits under 1 ms and r
 		`Expected hasPending() under 1 ms, got ${pendingCheckElapsedMs.toFixed(3)} ms`
 	);
 	assert.equal(stateGets, 1);
-	assert.equal(statePuts, 1);
+	assert.equal(statePuts, 2, 'the stale optimistic PUT is retried after one remote read');
 	// Verify remote.state was reconciled in a single server merge (1 equal check + 1 pantry merge read = 2 property reads, plus prepareMergedStateForPut schema check = 3; never re-merged).
 	assert.ok(remotePantryReads >= 1 && remotePantryReads <= 4);
 	assert.equal(sync.hasPending(), false);

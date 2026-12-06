@@ -1089,6 +1089,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		cancelAnimationFrame: win.cancelAnimationFrame
 	});
 	statusMod.resetStatus();
+	nodeRequire('svelte/internal/init-operations');
 	statusMod.setStatusDomEnv({
 		document: doc as unknown as Document,
 		window: win as unknown as Window & typeof globalThis
@@ -1109,7 +1110,7 @@ test('closing ModalDialog under 300ms normal motion releases modal scope at 0ms 
 		const modMap: Record<string, unknown> = {
 			svelte: svelteClientIndex,
 			'svelte/internal/disclose-version': {},
-			'svelte/internal/init-operations': {},
+			'svelte/internal/init-operations': nodeRequire('svelte/internal/init-operations'),
 			'svelte/internal/client': svelteInternalClient,
 			'@lucide/svelte': iconProxy,
 			'#lib/action-labels.ts': actionLabelsMod,

@@ -24,6 +24,7 @@ import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
@@ -477,6 +478,7 @@ function createPageInstance(
 	let nextTimerId = 1;
 	const activeTimers = new Set<number>();
 	const activeAutoSyncTimers = new Set<number>();
+	const autoSyncCallbacks = new Map<number, () => void>();
 	const downloads: Array<{ filename: string; content: string; type: string }> = [];
 	const blobUrls = new Map<string, { content: string; type: string }>();
 	class RecordedBlob {
@@ -561,6 +563,7 @@ function createPageInstance(
 		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
@@ -641,18 +644,20 @@ function createPageInstance(
 		crypto,
 		console,
 		queueMicrotask,
-		setTimeout: (_fn: () => void, ms?: number) => {
+		setTimeout: (fn: () => void, ms?: number) => {
 			const id = nextTimerId++;
 			activeTimers.add(id);
-			if (ms === 500) {
+			if (ms === syncMod.DEFAULT_SYNC_COALESCE_MS) {
 				autoSyncCount += 1;
 				activeAutoSyncTimers.add(id);
+				autoSyncCallbacks.set(id, fn);
 			}
 			return id;
 		},
 		clearTimeout: (id: number) => {
 			activeTimers.delete(id);
 			activeAutoSyncTimers.delete(id);
+			autoSyncCallbacks.delete(id);
 		},
 		setInterval: () => nextTimerId++,
 		clearInterval: () => {},
@@ -824,6 +829,18 @@ function createPageInstance(
 			mutator(next);
 			api.kitchen = next;
 			svelteClient.flush();
+		},
+		async flushKitchen() {
+			for (let iteration = 0; iteration < 5 && autoSyncCallbacks.size; iteration += 1) {
+				const callbacks = [...autoSyncCallbacks.entries()];
+				for (const [id, callback] of callbacks) {
+					autoSyncCallbacks.delete(id);
+					activeTimers.delete(id);
+					activeAutoSyncTimers.delete(id);
+					callback();
+				}
+				await settleAsyncWork();
+			}
 		},
 		async authenticate(args: {
 			action: 'login' | 'register';
@@ -1205,6 +1222,7 @@ test('real +page.svelte local session expiry locks household view, pauses auto-s
 				checked: false
 			});
 		});
+		await app.flushKitchen();
 		assert.equal(app.pendingSync, true);
 		const journalRecordsBeforeExpiry = readPendingJournal(storage, accountUser).records;
 		assert.equal(journalRecordsBeforeExpiry.length, 1);
@@ -1294,7 +1312,7 @@ test('real +page.svelte local session expiry locks household view, pauses auto-s
 		assert.match(renderedSyncStatus.body, /Session expired/);
 		assert.match(
 			renderedSyncStatus.body,
-			/<button class="primary" type="button">Sign in<\/button>/
+			/<button class="primary" type="button">Sign in to unlock<\/button>/
 		);
 		assert.doesNotMatch(renderedSyncStatus.body, /Back up my changes/);
 		assert.doesNotMatch(renderedSyncStatus.body, /bread flour/);
@@ -1332,7 +1350,7 @@ test('real +page.svelte local session expiry locks household view, pauses auto-s
 		app.modal = '';
 		await app.shareRecipe(app.kitchen.recipes[0]);
 		assert.equal(app.modal, 'auth');
-		assert.equal(app.toast, 'Sign in again to share recipes.');
+		assert.equal(app.toast, 'Sign in again to export your kitchen.');
 
 		app.modal = '';
 		app.openImport();
@@ -1531,6 +1549,7 @@ test('real +page.svelte switching accounts, household reassignment, registering,
 				}
 			];
 		});
+		await app.flushKitchen();
 		assert.equal(readPendingJournal(storage, alice).records.length, 1);
 
 		app.online = true;
@@ -1581,6 +1600,7 @@ test('real +page.svelte switching accounts, household reassignment, registering,
 				}
 			];
 		});
+		await app.flushKitchen();
 		assert.equal(readPendingJournal(storage, alice).records.length, 1);
 		app.online = true;
 		server.expireSession();
@@ -1646,8 +1666,13 @@ test('real +page.svelte switching accounts, household reassignment, registering,
 			app.kitchen.pantry.some((item) => item.id === 'alice-truffle'),
 			false
 		);
-		// Original { alice.id, alice.householdId } pending edits remain untouched and never leak into Bob's household!
-		assert.equal(readPendingJournal(storage, alice).records.length, 1);
+		// Alice's old household journal is detached until she rejoins that exact household.
+		assert.equal(readPendingJournal(storage, alice).records.length, 0);
+		assert.ok(
+			storage.getItem(
+				`flavorithm-detached-recovery:v1:${encodeURIComponent(alice.id)}:${encodeURIComponent(alice.householdId)}`
+			)
+		);
 		assert.equal((await server.getState()).data.state.pantry.length, 0);
 
 		// 5. When Alice rejoins her original { id, householdId } and signs back in, her pending truffle edit recovers and syncs!
@@ -1670,6 +1695,12 @@ test('real +page.svelte switching accounts, household reassignment, registering,
 		assert.equal(app.householdLocked, false);
 		assert.equal(app.kitchen.pantry[0].id, 'alice-truffle');
 		assert.equal(readPendingJournal(storage, alice).records.length, 0);
+		assert.equal(
+			storage.getItem(
+				`flavorithm-detached-recovery:v1:${encodeURIComponent(alice.id)}:${encodeURIComponent(alice.householdId)}`
+			),
+			null
+		);
 		assert.equal((await server.getState()).data.state.pantry[0].id, 'alice-truffle');
 
 		// 6. Registering a new account while Alice is locked in sessionExpired seeds from flavorithm-guest-kitchen without leaking Alice's household data.
@@ -2041,6 +2072,7 @@ test('real +page.svelte keeps sessionExpired false and sync active on /api/ai an
 				}
 			];
 		});
+		await app.flushKitchen();
 		assert.ok(app.autoSyncCount > syncCountBeforeEdit);
 		assert.equal(app.activeAutoSyncTimers, 1);
 		await app.retrySync();

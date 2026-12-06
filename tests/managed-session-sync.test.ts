@@ -26,6 +26,7 @@ import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
@@ -214,6 +215,7 @@ const pageHookBody = `{
 		get butlerOwner() { return \`\${user?.id ?? 'guest'}:\${user?.householdId ?? ''}\`; },
 		get syncBannerError() { return syncErrors || (sessionExpired ? SESSION_EXPIRED_MESSAGE : ''); },
 		get kitchenSync() { return kitchenSync; },
+		flushKitchen: () => kitchenPersistence?.flush(),
 		get toast() { return statusStore.state.toast?.message ?? ''; },
 		request,
 		refreshAuth,
@@ -404,11 +406,14 @@ function renderPageSsrHtml(
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/offline-sync.ts': offlineMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/state-schema.ts': stateSchemaMod,
+		'#lib/components/AccountDialogs.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/FormField.svelte': noopModule,
 		'#lib/components/DialogCloseButton.svelte': noopModule,
 		'#lib/components/ModalDialog.svelte': passthroughDialog,
@@ -597,6 +602,7 @@ type ManagedPageApi = {
 	readonly butlerOwner: string;
 	readonly syncBannerError: string;
 	readonly kitchenSync: ReturnType<typeof syncMod.createKitchenSync> | undefined;
+	flushKitchen: () => void;
 	readonly toast: string;
 	request: (url: string, body?: unknown, method?: string, signal?: AbortSignal) => Promise<any>;
 	refreshAuth: () => Promise<any>;
@@ -879,6 +885,7 @@ async function mountManagedHarness(options: {
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/offline-sync.ts': offlineMod,
@@ -1111,7 +1118,7 @@ for (const authMode of ['oidc', 'proxy'] as const) {
 				if (offlineFetchBlocked) throw new TypeError('Failed to fetch');
 				const url =
 					typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
-				if (url.endsWith('/api/auth')) {
+				if (url.includes('/api/auth')) {
 					return Response.json({
 						user: userAlice,
 						authMode,
@@ -1130,6 +1137,9 @@ for (const authMode of ['oidc', 'proxy'] as const) {
 					);
 				}
 				if (url.endsWith('/api/state') && init?.method === 'PUT') {
+					if (new Headers(init.headers).get('If-Match') !== serverEtag) {
+						return Response.json({ error: 'Precondition failed' }, { status: 412 });
+					}
 					const body = JSON.parse(String(init.body));
 					assert.equal(body.expectedUserId, userAlice.id);
 					assert.equal(body.expectedHouseholdId, userAlice.householdId);
@@ -1215,6 +1225,7 @@ for (const authMode of ['oidc', 'proxy'] as const) {
 					category: 'Pantry'
 				}
 			];
+			page.flushKitchen();
 			await flushMicrotasks();
 
 			assert.equal(page.pendingSync, true);
@@ -1254,6 +1265,7 @@ for (const authMode of ['oidc', 'proxy'] as const) {
 					}
 				]
 			};
+			serverEtag = '"etag-3"';
 			offlineFetchBlocked = false;
 			harness.setOnline(true);
 			await flushMicrotasks();
@@ -1288,7 +1300,7 @@ test('503 errors in reconnectKitchen and retrySync keep SyncStatus visible with 
 		fetchImpl: async (input, init) => {
 			const url =
 				typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
-			if (url.endsWith('/api/auth')) {
+			if (url.includes('/api/auth')) {
 				if (authStatus === 503) {
 					return plainText503
 						? new Response('Authentication is unavailable', {
@@ -1425,7 +1437,7 @@ test('expired session returning 401 stages pre-expiry committed changes, locks h
 		fetchImpl: async (input) => {
 			const url =
 				typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
-			if (url.endsWith('/api/auth')) {
+			if (url.includes('/api/auth')) {
 				return Response.json({
 					user: expired ? null : userAlice,
 					authMode: 'oidc',
@@ -1600,7 +1612,7 @@ test('switching SSO account or household clears prior tab context and PUT /api/s
 		fetchImpl: async (input, init) => {
 			const url =
 				typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
-			if (url.endsWith('/api/auth')) {
+			if (url.includes('/api/auth')) {
 				return Response.json({
 					user: activeServerUser,
 					authMode: 'oidc',
@@ -1754,7 +1766,7 @@ test('AI provider credential errors (#101 409/502/503 and bare local 401) never 
 			fetchImpl: async (input) => {
 				const url =
 					typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
-				if (url.endsWith('/api/auth')) {
+				if (url.includes('/api/auth')) {
 					return Response.json({
 						user: userAlice,
 						authMode,
@@ -1897,7 +1909,7 @@ test('quarantined journal backups (#129) during 503, blocked expired-session exp
 		fetchImpl: async (input) => {
 			const url =
 				typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
-			if (url.endsWith('/api/auth')) {
+			if (url.includes('/api/auth')) {
 				return Response.json({
 					user: session401 ? null : userAlice,
 					authMode: 'oidc',
@@ -2002,7 +2014,7 @@ test('quarantined journal backups (#129) during 503, blocked expired-session exp
 		fetchImpl: async (input) => {
 			const url =
 				typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
-			if (url.endsWith('/api/auth')) {
+			if (url.includes('/api/auth')) {
 				return Response.json({
 					user: userAlice,
 					authMode: 'proxy',
@@ -2208,7 +2220,7 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 		fetchImpl: async (input, init) => {
 			const url =
 				typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
-			if (url.endsWith('/api/auth') && init?.method === 'POST') {
+			if (url.includes('/api/auth') && init?.method === 'POST') {
 				const body = JSON.parse(String(init.body ?? '{}'));
 				if (body.password === 'wrong-password-123') {
 					return Response.json({ error: 'Invalid credentials' }, { status: 401 });
@@ -2227,7 +2239,7 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 				activeServerUser = userAlice;
 				return Response.json({ user: userAlice });
 			}
-			if (url.endsWith('/api/auth')) {
+			if (url.includes('/api/auth')) {
 				return Response.json({
 					user: sessionExpiredOnServer ? null : activeServerUser,
 					authMode: 'local',
@@ -2472,7 +2484,7 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 			'every edit pathway is blocked while sessionExpired locks the household'
 		);
 		assert.equal(
-			localStore.get(aliceJournalKey),
+			localStore.get(aliceJournalKey) ?? null,
 			journalOnLock,
 			'post-expiry edit attempts never write to Alice durable journal'
 		);
@@ -2529,9 +2541,15 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 			'same user.id in a reassigned household never exposes the old household state or pre-expiry journal'
 		);
 		assert.equal(
-			localStore.get(aliceJournalKey),
-			journalOnLock,
-			'old household journal remains isolated when same user.id authenticates in a different household'
+			localStore.get(aliceJournalKey) ?? null,
+			null,
+			'old household journal is detached from active storage when the same user.id changes households'
+		);
+		assert.ok(
+			localStore.get(
+				`flavorithm-detached-recovery:v1:${encodeURIComponent(userAlice.id)}:${encodeURIComponent(userAlice.householdId)}`
+			),
+			'old household journal remains recoverable under its original identity'
 		);
 		await page.exportKitchen();
 		assert.equal(downloads.length, 1);
@@ -2563,9 +2581,9 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 		);
 		assert.equal(page.kitchen.pantry[0]?.id, 'bob-rice');
 		assert.equal(
-			localStore.get(aliceJournalKey),
-			journalOnLock,
-			"Alice's pre-expiry journal remains intact while Bob uses the tab"
+			localStore.get(aliceJournalKey) ?? null,
+			null,
+			"Alice's pre-expiry journal stays detached while Bob uses the tab"
 		);
 
 		// Re-authenticating as the SAME (user.id, householdId) unlocks Alice's original household and flushes pre-expiry journal
@@ -2686,7 +2704,7 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 		fetchImpl: async (input, init) => {
 			const url =
 				typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
-			if (url.endsWith('/api/auth')) {
+			if (url.includes('/api/auth')) {
 				return Response.json({
 					user: oidcExpired ? null : oidcUser,
 					authMode: 'oidc',

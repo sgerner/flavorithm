@@ -135,10 +135,10 @@ export const POST: RequestHandler = async (event) => {
 			throw new ApiError(400, 'Please provide a valid auth action, email and password');
 		const payload = parsed.data;
 		if (
-			(payload.action === 'logout' ||
-				payload.action === 'deleteAccount' ||
-				payload.action === 'requestEmailVerification') &&
-			event.locals.user
+			event.locals.user &&
+			!['register', 'login', 'requestPasswordReset', 'resetPassword', 'verifyEmail'].includes(
+				payload.action
+			)
 		) {
 			assertIdentityPreconditions(event.locals.user, {
 				request: event.request,

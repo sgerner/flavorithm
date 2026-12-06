@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { CloudOff, RefreshCw, Download } from '@lucide/svelte';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
+	import { revealMotion } from '#lib/motion.ts';
 	import DisclosureButton from '#lib/components/DisclosureButton.svelte';
 	import type { AppState } from '#lib/types.ts';
 	import type { SyncConflict } from '#lib/offline-sync.ts';
@@ -40,7 +41,14 @@
 	const reviewPanelId = $props.id();
 	let review = $state(false);
 	let saved = $derived(
-		online && ready && !sessionExpired && !pending && !syncing && !conflicts.length && !error && !detachedRecovery
+		online &&
+			ready &&
+			!sessionExpired &&
+			!pending &&
+			!syncing &&
+			!conflicts.length &&
+			!error &&
+			!detachedRecovery
 	);
 	let reviewOpen = $derived(!sessionExpired && review && conflicts.length > 0);
 	let conflictLabels = $derived.by(() => {
@@ -131,11 +139,11 @@
 	}
 </script>
 
-	{#if online && ready && !sessionExpired && !pending && !syncing && !conflicts.length && !error && !detachedRecovery}
+{#if online && ready && !sessionExpired && !pending && !syncing && !conflicts.length && !error && !detachedRecovery}
 	<p class="muted" role="status">Kitchen saved</p>
 {:else}
 	<section class="sync-notice" aria-label="Kitchen synchronization" in:revealMotion|global>
-		<div role="status">
+		<div role="status" aria-live="polite" aria-atomic="true">
 			{#if !online}<CloudOff size={18} /><span
 					>Offline{pending
 						? ' · Changes pending on this device'
@@ -168,8 +176,12 @@
 					when ready.</span
 				>{/if}
 		</div>
-		{#if error && (!sessionExpired || error !== 'Authentication required')}<p class="error" role="alert"
-			>{error}</p>{/if}
+		{#if error && (!sessionExpired || error !== 'Authentication required')}<p
+				class="error"
+				role="alert"
+			>
+				{error}
+			</p>{/if}
 		{#if sessionExpired && signIn}
 			<button class="primary" type="button" onclick={signIn}>Sign in to unlock</button>
 		{:else if conflicts.length}
@@ -185,7 +197,7 @@
 				use:focusHandoff={{ fallback: '#kitchen-content' }}
 				onclick={retry}>Retry sync</button
 			>{/if}
-		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (ready && Boolean(error)) || error.includes('quarantined')) && !reviewOpen}
+		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (ready && Boolean(error)) || (Boolean(error) && error !== 'Could not load your kitchen.')) && !reviewOpen}
 			<button
 				class="secondary"
 				type="button"
@@ -268,8 +280,8 @@
 				</div>
 			</div>
 		{/if}
-	{/if}
-</div>
+	</section>
+{/if}
 
 <style>
 	.sync-notice {
@@ -281,16 +293,6 @@
 		align-items: center;
 		flex-wrap: wrap;
 		gap: 0.75rem;
-	}
-	.sync-status-line.muted {
-		line-height: 1.7;
-	}
-	.sync-notice > .sync-status-line {
-		display: flex;
-		gap: 0.5rem;
-		align-items: center;
-		flex: 1;
-		min-width: 12rem;
 	}
 	.sync-review {
 		flex-basis: 100%;

@@ -390,7 +390,7 @@ test('waitForExternalServer polls custom paths without local build checks and ti
 			res.end('booting');
 			return;
 		}
-		if (req.url === '/api/auth') {
+		if (req.url?.includes('/api/auth')) {
 			res.writeHead(200, { 'Content-Type': 'application/json' });
 			res.end(JSON.stringify({ user: null }));
 			return;

@@ -1,3 +1,4 @@
+import { extractIngredientCategoryTag } from './domain.ts';
 import { identityHeaders, isIdentityMismatch, type TabIdentity } from './identity-headers.ts';
 import type { ShoppingItem } from './types.ts';
 import { MAX_VOICE_SECONDS, type VoiceOptions, type VoiceProvider } from './voice-config.ts';

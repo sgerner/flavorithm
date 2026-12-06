@@ -3,7 +3,7 @@ import {
 	type CatalogProvider,
 	type ConnectionModel
 } from '#lib/ai-connections.ts';
-import { createNewUserState, createUnhydratedState } from '#lib/data.ts';
+import { createNewUserState, createUnhydratedState, defaultPreferences } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { clearSampleData, hasSampleData } from '#lib/kitchen-workflows.ts';
 import { canonicalEqual, mergeKitchenStates } from '#lib/offline-sync.ts';
@@ -26,6 +26,28 @@ export type ChatGPTConnectionSummary = {
 	host?: { model: string } | null;
 	accounts: ChatGPTAccountSummary[];
 };
+
+export function reconcileChatGPTPreferences(
+	preferences: Preferences,
+	chatGPT: ChatGPTConnectionSummary
+): void {
+	const personalAccounts = chatGPT.accounts.filter((account) => account.id !== HOST_CONNECTION_ID);
+	if (preferences.chatgptAccountId === HOST_CONNECTION_ID) {
+		preferences.chatgptAccountId = undefined;
+		if (preferences.provider === 'chatgpt') preferences.model = '';
+	}
+	if (
+		personalAccounts.length &&
+		(preferences.provider === 'chatgpt' || preferences.chatgptAccountId) &&
+		!personalAccounts.some((account) => account.id === preferences.chatgptAccountId)
+	) {
+		preferences.chatgptAccountId =
+			personalAccounts.find((account) => account.connected && account.planEnabled)?.id ||
+			personalAccounts[0]?.id;
+	} else if (!personalAccounts.length && preferences.chatgptAccountId) {
+		preferences.chatgptAccountId = undefined;
+	}
+}
 
 export type SettledValue<T> =
 	{ status: 'fulfilled'; value: T } | { status: 'rejected'; reason: unknown };

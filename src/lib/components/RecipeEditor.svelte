@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { COVER_PATH, prepareCover } from '#lib/cover-upload.ts';
 	import { identityHeaders, type TabIdentity } from '#lib/identity-headers.ts';
-	import { recipePlaceholder, recipeImageError } from '#lib/recipe-cover.ts';
+	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { tick, untrack } from 'svelte';
 	import { busyAction, focusHandoff, type FocusTrapOptions } from '#lib/focus.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
@@ -38,6 +38,8 @@
 		mode = 'edit',
 		canUploadCover = false,
 		identity = null,
+		returnFocus,
+		fallbackFocus,
 		cancel,
 		save
 	}: {
@@ -45,6 +47,8 @@
 		mode?: 'create' | 'edit';
 		canUploadCover?: boolean;
 		identity?: TabIdentity | null;
+		returnFocus?: FocusTrapOptions['returnFocus'];
+		fallbackFocus?: FocusTrapOptions['fallbackFocus'];
 		cancel: () => void;
 		save: (recipe: Recipe) => void;
 	} = $props();

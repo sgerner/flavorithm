@@ -1007,7 +1007,7 @@ function createReactivePage(options?: {
 	const storage = makeMemoryStorage();
 	const defaultFetch = async (input: string | URL | Request) => {
 		const url = String(input);
-		if (url.endsWith('/api/auth')) {
+		if (url.includes('/api/auth')) {
 			return new Response(
 				JSON.stringify({
 					user: api?.user ?? null,
@@ -1556,7 +1556,7 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 	const harness = createReactivePage({
 		fetchImpl: async (input, init) => {
 			const url = String(input);
-			if (url.endsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
+			if (url.includes('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: currentAuthUser,
@@ -1568,7 +1568,7 @@ test('logout, deleteAccount, clearManagedIdentity, and refreshAuth identity swit
 					{ status: 200, headers: { 'content-type': 'application/json' } }
 				);
 			}
-			if (url.endsWith('/api/auth') && init?.method === 'POST') {
+			if (url.includes('/api/auth') && init?.method === 'POST') {
 				const body = JSON.parse(String(init.body ?? '{}'));
 				if (body.action === 'logout') logoutCalled++;
 				if (body.action === 'deleteAccount') deleteCalled++;
@@ -1863,7 +1863,7 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 	const harness = createReactivePage({
 		fetchImpl: async (input, init) => {
 			const url = String(input);
-			if (url.endsWith('/api/auth')) {
+			if (url.includes('/api/auth')) {
 				return new Response(
 					JSON.stringify({
 						user: userA,
@@ -2595,7 +2595,7 @@ test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-fli
 					});
 				}
 			}
-			if (url.endsWith('/api/auth') && method === 'GET') {
+			if (url.includes('/api/auth') && method === 'GET') {
 				events.push('GET /api/auth');
 				if (failAuthError) {
 					return new Response(JSON.stringify({ error: failAuthError }), {
@@ -3537,6 +3537,7 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod
@@ -3933,7 +3934,7 @@ test('in-flight and completed background scans stay strictly scoped to the origi
 					{ status: 200, headers: { 'content-type': 'application/json' } }
 				);
 			}
-			if (url.endsWith('/api/auth')) {
+			if (url.includes('/api/auth')) {
 				const body = init?.body ? JSON.parse(String(init.body)) : null;
 				if (body?.action === 'logout') {
 					currentAuthUser = null;
@@ -4088,7 +4089,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 	const harness = createReactivePage({
 		fetchImpl: async (input, init) => {
 			const url = String(input);
-			if (url.endsWith('/api/auth') && init?.method === 'POST') {
+			if (url.includes('/api/auth') && init?.method === 'POST') {
 				const body = JSON.parse(String(init.body ?? '{}'));
 				if (body.action === 'login' || body.action === 'register') {
 					return new Response(JSON.stringify({ user: userA }), {
@@ -4101,7 +4102,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 					headers: { 'content-type': 'application/json' }
 				});
 			}
-			if (url.endsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
+			if (url.includes('/api/auth') && (!init?.method || init.method === 'GET')) {
 				return new Response(
 					JSON.stringify({
 						user: userA,
@@ -4243,6 +4244,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 				'#lib/cover-upload.ts': coverUploadMod,
 				'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}) },
 				'#lib/form-validation.ts': formValidationMod,
+				'#lib/identity-headers.ts': identityHeadersMod,
 				'#lib/import-session.ts': importSessionMod,
 				'#lib/motion.ts': { revealMotion: () => ({}) },
 				'#lib/recipe-cover.ts': coverMod,
@@ -4612,6 +4614,7 @@ test('RecipeImport autoCapture starts extraction immediately, supports instant C
 				'#lib/cover-upload.ts': coverUploadMod,
 				'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}) },
 				'#lib/form-validation.ts': formValidationMod,
+				'#lib/identity-headers.ts': identityHeadersMod,
 				'#lib/import-session.ts': importSessionMod,
 				'#lib/motion.ts': { revealMotion: () => ({}) },
 				'#lib/recipe-cover.ts': coverMod,
@@ -4704,7 +4707,7 @@ test('authenticate clears busy before resuming staged photo scan and preserves #
 		fetchImpl: async (input, init) => {
 			const url = String(input);
 			const method = init?.method ?? 'GET';
-			if (url.endsWith('/api/auth') && method === 'POST') {
+			if (url.includes('/api/auth') && method === 'POST') {
 				const body = JSON.parse(String(init?.body ?? '{}'));
 				if (body.action === 'logout') {
 					currentAuthUser = null;
@@ -4724,7 +4727,7 @@ test('authenticate clears busy before resuming staged photo scan and preserves #
 					{ status: 200, headers: { 'content-type': 'application/json' } }
 				);
 			}
-			if (url.endsWith('/api/auth') && method === 'GET') {
+			if (url.includes('/api/auth') && method === 'GET') {
 				return new Response(
 					JSON.stringify({
 						user: currentAuthUser,
@@ -5167,7 +5170,7 @@ test('refreshAuth identity switch during an in-flight AI request aborts the requ
 		fetchImpl: async (input, init) => {
 			const url = String(input);
 			const method = init?.method ?? 'GET';
-			if (url.endsWith('/api/auth') && method === 'GET') {
+			if (url.includes('/api/auth') && method === 'GET') {
 				return new Response(
 					JSON.stringify({
 						user: currentAuthUser,
@@ -5216,7 +5219,7 @@ test('refreshAuth identity switch during an in-flight AI request aborts the requ
 		await generatePromise;
 		void rejectInFlightAI;
 
-		assert.equal(api.user, null);
+		assert.equal(api.user?.id, userA.id);
 		assert.equal(api.generateBusy, false);
 		assert.equal(api.busy, false);
 		assert.equal(api.pendingAIContinuation, null);

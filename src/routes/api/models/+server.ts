@@ -1,7 +1,7 @@
 import { getHostAIFor, HOST_CONNECTION_ID } from '#lib/server/host-ai.ts';
 import { mapSignedInAIRouteError, sessionExpiredResponse } from '#lib/server/ai-route-errors.ts';
-import { withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
-import { listChatGPTModels } from '#lib/server/chatgpt-inference.ts';
+import { ChatGPTOAuthError, withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
+import { getChatGPTAccount } from '#lib/server/oauth-storage.ts';
 import { ApiError, assertIdentityPreconditions } from '#lib/server/db.ts';
 import type { RequestHandler } from './$types';
 import {
@@ -21,6 +21,9 @@ export const GET: RequestHandler = async ({ locals, fetch, url, request }) => {
 
 	try {
 		assertIdentityPreconditions(currentUser, { request, url });
+		if (request?.signal?.aborted) {
+			throw new AIRequestError('The AI request was cancelled.', 499, { code: 'request_cancelled' });
+		}
 		if (isChatGPTProvider) {
 			const accountId = url.searchParams.get('accountId');
 			if (!accountId) throw new ApiError(400, 'Select a connected ChatGPT account.');

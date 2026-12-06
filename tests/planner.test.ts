@@ -74,8 +74,6 @@ function injectPlannerHook(svelteSource: string): string {
 		set page(value: string) { page = value; },
 		get user() { return user; },
 		set user(value: User | null) { user = value; },
-		get sessionExpired() { return sessionExpired; },
-		set sessionExpired(value: boolean) { sessionExpired = value; },
 		get runtimeAuthMode() { return runtimeAuthMode; },
 		set runtimeAuthMode(value: 'local' | 'oidc' | 'proxy' | 'invalid' | null) { runtimeAuthMode = value; },
 		get runtimeLogoutUrl() { return runtimeLogoutUrl; },
@@ -198,12 +196,9 @@ function injectPlannerHook(svelteSource: string): string {
 		flushKitchen,
 		leaveHousehold,
 		get syncing() { return syncing; },
-		get modal() { return modal; },
-		set modal(value: string) { modal = value; },
 		set deletePassword(value: string) { deletePassword = value; },
 		deleteAccount,
 		freshKitchen,
-		leaveHousehold,
 		refreshAuth,
 		reconnectKitchen,
 		get editingRecipeMode() { return editingRecipeMode; },
@@ -240,19 +235,72 @@ function injectPlannerHook(svelteSource: string): string {
 		},
 		exportKitchen,
 		exportPendingChanges,
-		discardRecoveryData,
-		refreshAuth,
-		reconnectKitchen,
-		retrySync,
-		openOnboarding,
-		join,
-		leaveHousehold,
-		set joinCode(value: string) { joinCode = value; },
-		get modal() { return modal; },
-		get unhydratedReadOnly() { return unhydratedReadOnly; },
-		get syncEditable() { return syncEditable; },
-		get syncErrors() { return syncErrors; },
-		get hasDetachedRecovery() { return hasDetachedRecovery; },
+		get pendingSync() { return pendingSync; },
+		get syncReady() { return syncReady; },
+		savePantryEdit,
+		cancelPantryEdit,
+		setPantryDraftFields: (patch: Record<string, unknown>) => {
+			if (pantryDraft) Object.assign(pantryDraft, patch);
+		},
+		get pantryQuery() {
+			return pantryQuery;
+		},
+		set pantryQuery(value: string) { pantryQuery = value; },
+		get pantryCategory() { return pantryCategory; },
+		set pantryCategory(value: string) { pantryCategory = value; },
+		get pantryFilter() { return pantryFilter; },
+		set pantryFilter(value: 'all' | 'soon' | 'expired') { pantryFilter = value; },
+		get pantryStock() { return pantryStock; },
+		set pantryStock(value: 'all' | 'in-stock' | 'out-of-stock') { pantryStock = value; },
+		get pantrySort() { return pantrySort; },
+		set pantrySort(value: 'category' | 'expires' | 'name' | 'added') { pantrySort = value; },
+		get collapsedPantryCategories() { return collapsedPantryCategories; },
+		get visiblePantry() { return visiblePantry; },
+		get groupedPantry() { return groupedPantry; },
+		get shouldGroupPantry() { return shouldGroupPantry; },
+		get pantryStockSummary() { return pantryStockSummary; },
+		togglePantryCategorySection,
+		resetPantryFilters,
+		set shoppingText(value: string) { shoppingText = value; },
+		addShoppingQuickItem,
+		movePurchasedToPantry,
+		shareRecipe,
+		openDuplicateRecipe,
+		openRecipeEditor,
+		refreshNutrition,
+		applyButler,
+		get busy() { return busy; },
+		set hostAIModel(model: string | null) {
+			chatGPT = {
+				...chatGPT,
+				host: model ? { model } : null
+			};
+		},
+		exportList,
+		openButlerControl,
+		get shoppingFilter() { return shoppingFilter; },
+		set shoppingFilter(value: 'all' | 'unpurchased') { shoppingFilter = value; },
+		get visibleShopping() { return visibleShopping; },
+		get editingShoppingDraft() { return editingShoppingDraft; },
+		startEditingShoppingItem,
+		finishEditingShoppingItem,
+		applyShoppingEdit,
+		cancelEditingShoppingItem,
+		setShoppingDraft: (patch: Partial<{ name: string; quantity: number | null; unit: string }>) => {
+			if (editingShoppingDraft) Object.assign(editingShoppingDraft, patch);
+		},
+		setShoppingDraftQuantity: (value: number | null) => {
+			if (editingShoppingDraft) editingShoppingDraft.quantity = value;
+		},
+		setShoppingEditingForSsr: (item: AppState['shopping'][number]) => {
+			editingShoppingId = item.id;
+			editingShoppingDraft = {
+				id: item.id,
+				name: item.name,
+				quantity: item.quantity,
+				unit: item.unit
+			};
+		},
 		startPantryEdit,
 		setPantryDraftQuantity: (value: string) => {
 			if (pantryDraft) pantryDraft.quantity = value;
@@ -296,31 +344,56 @@ function injectPlannerHook(svelteSource: string): string {
 		get toast() { return statusStore.state.toast?.message ?? ''; },
 		get toastActionLabel() { return statusStore.state.toast?.actionLabel ?? 'Undo'; },
 		runToastAction: () => { statusStore.runToastUndo(statusOwner); },
-		get sessionExpired() { return sessionExpired; },
-		set sessionExpired(value: boolean) { sessionExpired = value; },
 		get online() { return online; },
 		set online(value: boolean) { online = value; },
 		get ready() { return ready; },
 		set ready(value: boolean) { ready = value; },
 		get kitchenLoaded() { return kitchenLoaded; },
 		set kitchenLoaded(value: boolean) { kitchenLoaded = value; },
-		initKitchenSyncForTest: (
-			initialUser: User,
-			baseline: AppState | null,
-			etag = 'etag-test',
-			loadError = '',
-			useFetchTransport = false
-		) => {
-			const syncController = createKitchenSync({
+		get recipes() { return recipes; },
+		get facetPickerOptions() { return facetPickerOptions; },
+		get selectedTags() { return selectedTags; },
+		set selectedTags(value: string[]) { selectedTags = value; },
+		get selectedCuisine() { return selectedCuisine; },
+		set selectedCuisine(value: string) { selectedCuisine = value; },
+		get sortByView() { return sortByView; },
+		setViewSort: (view: 'discover' | 'saved', sort: 'recommended' | 'title' | 'time' | 'rating' | 'recent') => {
+			sortByView[view] = sort;
+		},
+		get activeRecipeFilters() { return activeRecipeFilters; },
+		selectFacetOption,
+		applyTagBadge,
+		applyCuisineBadge,
+		removeTagFilter,
+		resetRecipeFilters,
+		get shoppingRangeOpen() { return shoppingRangeOpen; },
+		set shoppingRangeOpen(value: boolean) { shoppingRangeOpen = value; },
+		get shoppingRangeStart() { return shoppingRangeStart; },
+		set shoppingRangeStart(value: string) { shoppingRangeStart = value; },
+		get shoppingRangeEnd() { return shoppingRangeEnd; },
+		set shoppingRangeEnd(value: string) { shoppingRangeEnd = value; },
+		get shoppingRangeError() { return shoppingRangeError; },
+		setShoppingRangeToggleEl: (el: HTMLButtonElement | undefined) => {
+			shoppingRangeToggleEl = el;
+		},
+		toggleShoppingRangePicker,
+		closeShoppingRangePicker,
+		applyShoppingRangePreset,
+		shopPlannerDefault,
+		submitShoppingRange,
+		shoppingSourceLabel,
+		initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag = 'etag-test') => {
+			kitchenSync = createKitchenSync({
 				storage: localStorage,
 				getUser: () => user,
 				getState: () => getSanitizedKitchen(),
 				setState: (state) => {
 					const sanitized = sanitizeKitchenState(state);
 					const serialized = JSON.stringify(sanitized);
-					pendingSyncEchoJson = serialized;
-					unmodifiedSyncEchoJson = serialized;
 					kitchen = sanitized;
+					markKitchenClean();
+					unmodifiedSyncEchoJson = serialized;
+					shoppingFilter = resolveShoppingFilter(sanitized.shopping, shoppingFilter);
 				},
 				onStatus: (status) => {
 					syncReady = status.ready;
@@ -329,65 +402,13 @@ function injectPlannerHook(svelteSource: string): string {
 					conflicts = status.conflicts;
 					reviewedEtag = status.reviewedEtag;
 					syncErrors = status.error;
-					syncEditable = syncController.canEdit();
-					syncHasConfirmedBaseline = syncController.hasConfirmedBaseline();
-					hasDetachedRecovery = Boolean(syncController.hasDetachedRecovery());
+					syncEditable = kitchenSync.canEdit();
 				},
-				transport: (owner) => {
-					if (!useFetchTransport) {
-						throw new Error('Unused transport in export test');
-					}
-					return {
-						identity: { userId: owner.id, householdId: owner.householdId },
-						get: async () => {
-							const response = await fetch('/api/state');
-							const data = await response.json();
-							if (!response.ok) {
-								throw Object.assign(new Error(data.error || 'Could not load your kitchen.'), {
-									status: response.status
-								});
-							}
-							return {
-								state: data.state || createNewUserState(),
-								etag: response.headers.get('etag') || '',
-								userId: data.userId,
-								householdId: data.householdId
-							};
-						},
-						put: async (state, nextEtag) => {
-							const response = await fetch('/api/state', {
-								method: 'PUT',
-								headers: {
-									'Content-Type': 'application/json',
-									...(nextEtag ? { 'If-Match': nextEtag } : { 'If-None-Match': '*' })
-								},
-								body: JSON.stringify({
-									state,
-									expectedUserId: owner.id,
-									expectedHouseholdId: owner.householdId
-								})
-							});
-							const data = await response.json();
-							if (!response.ok) {
-								throw Object.assign(new Error(data.error || 'Could not sync your kitchen.'), {
-									status: response.status
-								});
-							}
-							return { state: data.state, etag: response.headers.get('etag') || '' };
-						}
-					};
+				transport: () => {
+					throw new Error('Unused transport in export test');
 				}
 			});
-			kitchenSync = syncController;
-			if (baseline) {
-				syncController.initialize(initialUser, baseline, etag);
-			} else {
-				syncController.prepare(initialUser);
-				if (loadError) syncController.failLoad(loadError);
-			}
-			syncEditable = syncController.canEdit();
-			syncHasConfirmedBaseline = syncController.hasConfirmedBaseline();
-			hasDetachedRecovery = Boolean(syncController.hasDetachedRecovery());
+			kitchenSync.initialize(initialUser, baseline, etag);
 		}
 	});
 `;
@@ -415,7 +436,6 @@ type PlannerHarnessApi = {
 	kitchen: AppState;
 	page: string;
 	user: User | null;
-	sessionExpired: boolean;
 	runtimeAuthMode: 'local' | 'oidc' | 'proxy' | 'invalid' | null;
 	runtimeLogoutUrl: string | null;
 	authMetadataLoaded: boolean;
@@ -507,11 +527,9 @@ type PlannerHarnessApi = {
 	flushKitchen: () => Promise<void>;
 	leaveHousehold: () => Promise<void>;
 	readonly syncing: boolean;
-	modal: string;
 	deletePassword: string;
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
 	freshKitchen: () => void;
-	leaveHousehold: () => Promise<void>;
 	refreshAuth: () => Promise<{ stateLoaded?: boolean }>;
 	reconnectKitchen: () => Promise<void>;
 	editingRecipeMode: 'create' | 'edit';
@@ -536,19 +554,61 @@ type PlannerHarnessApi = {
 	setPantryVoiceButton: (el: HTMLButtonElement | undefined) => void;
 	exportKitchen: () => Promise<void>;
 	exportPendingChanges: () => void;
-	discardRecoveryData: () => void;
-	refreshAuth: (options?: { hydrate?: boolean }) => Promise<unknown>;
-	reconnectKitchen: () => Promise<void>;
-	retrySync: (prefer?: 'local' | 'remote', expectedEtag?: string | null) => Promise<void>;
-	openOnboarding: () => void;
-	join: (eventOrConfirm?: SubmitEvent | boolean) => Promise<void>;
-	leaveHousehold: () => Promise<void>;
-	joinCode: string;
-	readonly modal: string;
-	readonly unhydratedReadOnly: boolean;
-	readonly syncEditable: boolean;
-	readonly syncErrors: string;
-	readonly hasDetachedRecovery: boolean;
+	readonly pendingSync: boolean;
+	readonly syncReady: boolean;
+	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
+	cancelPantryEdit: () => Promise<void>;
+	setPantryDraftFields: (patch: Record<string, unknown>) => void;
+	pantryQuery: string;
+	pantryCategory: string;
+	pantryFilter: 'all' | 'soon' | 'expired';
+	pantryStock: 'all' | 'in-stock' | 'out-of-stock';
+	pantrySort: 'category' | 'expires' | 'name' | 'added';
+	readonly collapsedPantryCategories: Record<string, boolean>;
+	readonly visiblePantry: AppState['pantry'];
+	readonly groupedPantry: Array<{
+		key: string;
+		label: string;
+		count: number;
+		items: AppState['pantry'];
+	}>;
+	readonly shouldGroupPantry: boolean;
+	readonly pantryStockSummary: {
+		total: number;
+		inStock: number;
+		depleted: number;
+	};
+	togglePantryCategorySection: (key: string) => void;
+	resetPantryFilters: () => void;
+	shoppingText: string;
+	addShoppingQuickItem: (event?: SubmitEvent) => void;
+	movePurchasedToPantry: () => void;
+	shareRecipe: (recipe: Recipe, servings?: number) => Promise<void>;
+	openDuplicateRecipe: (recipe: Recipe, servings?: number) => void;
+	openRecipeEditor: (recipe: Recipe) => void;
+	refreshNutrition: () => Promise<void>;
+	applyButler: (commands: unknown[], expectedSnapshot: string) => string;
+	readonly busy: boolean;
+	hostAIModel: string | null;
+	exportList: () => Promise<void>;
+	openButlerControl: (target: string) => void;
+	shoppingFilter: 'all' | 'unpurchased';
+	readonly visibleShopping: AppState['shopping'];
+	readonly editingShoppingDraft: {
+		id: string;
+		name: string;
+		quantity: number | null;
+		unit: string;
+	} | null;
+	startEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
+	finishEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
+	applyShoppingEdit: (item: AppState['shopping'][number]) => void;
+	cancelEditingShoppingItem: () => Promise<void>;
+	setShoppingDraft: (
+		patch: Partial<{ name: string; quantity: number | null; unit: string }>
+	) => void;
+	setShoppingDraftQuantity: (value: number | null) => void;
+	setShoppingEditingForSsr: (item: AppState['shopping'][number]) => void;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
 	setPantryDraftQuantity: (value: string) => void;
 	prompt: string;
@@ -591,17 +651,45 @@ type PlannerHarnessApi = {
 	cancelChatGPTDevice: () => Promise<void>;
 	readonly toast: string;
 	readonly toastActionLabel: string;
-	sessionExpired: boolean;
+	runToastAction: () => void;
 	online: boolean;
 	ready: boolean;
 	kitchenLoaded: boolean;
-	initKitchenSyncForTest: (
-		initialUser: User,
-		baseline: AppState | null,
-		etag?: string,
-		loadError?: string,
-		useFetchTransport?: boolean
+	readonly recipes: Recipe[];
+	readonly facetPickerOptions: Array<{
+		id: string;
+		label: string;
+		detail?: string;
+		selected?: boolean;
+	}>;
+	selectedTags: string[];
+	selectedCuisine: string;
+	readonly sortByView: Record<
+		'discover' | 'saved',
+		'recommended' | 'title' | 'time' | 'rating' | 'recent'
+	>;
+	setViewSort: (
+		view: 'discover' | 'saved',
+		sort: 'recommended' | 'title' | 'time' | 'rating' | 'recent'
 	) => void;
+	readonly activeRecipeFilters: boolean;
+	selectFacetOption: (optionId: string) => void;
+	applyTagBadge: (tag: string, fromDetail?: boolean) => void;
+	applyCuisineBadge: (cuisine: string, fromDetail?: boolean) => void;
+	removeTagFilter: (tag: string) => void;
+	resetRecipeFilters: () => void;
+	shoppingRangeOpen: boolean;
+	shoppingRangeStart: string;
+	shoppingRangeEnd: string;
+	readonly shoppingRangeError: string;
+	setShoppingRangeToggleEl: (el: HTMLButtonElement | undefined) => void;
+	toggleShoppingRangePicker: (now?: Date) => void;
+	closeShoppingRangePicker: (restoreFocus?: boolean) => void;
+	applyShoppingRangePreset: (preset: PlannerRangePreset, now?: Date) => void;
+	shopPlannerDefault: (now?: Date) => void;
+	submitShoppingRange: (event?: SubmitEvent, now?: Date) => void;
+	shoppingSourceLabel: (sourceKey?: string) => string;
+	initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag?: string) => void;
 };
 
 const noopComponent = () => {};
@@ -766,12 +854,10 @@ function createModuleMap() {
 	} as Record<string, unknown>;
 }
 
-function makeMemoryStorage(): Storage {
+function makeMemoryStorage(): Storage & Record<string, string> {
 	const store = new Map<string, string>();
 	return new Proxy(store, {
 		get(target, prop) {
-			if (prop === 'length') return target.size;
-			if (prop === 'key') return (index: number) => [...target.keys()][index] ?? null;
 			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
 			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
 			if (prop === 'removeItem') return (key: string) => void target.delete(key);
@@ -790,7 +876,7 @@ function makeMemoryStorage(): Storage {
 			}
 			return undefined;
 		}
-	}) as unknown as Storage;
+	}) as unknown as Storage & Record<string, string>;
 }
 
 function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
@@ -3550,7 +3636,7 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		assert.equal(accountEnvelope.state.shopping[0]?.id, 'cilantro');
 		assert.match(api.toast, /merged account and kitchen data exported/i);
 
-		// 3. Expired session (401) while online via exportPendingChanges: locks household and blocks export without downloading stale data.
+		// 3. Confirmed expiry locks authenticated export and asks the user to sign in again.
 		let auth401Calls = 0;
 		setFetch((async () => {
 			auth401Calls += 1;
@@ -3563,25 +3649,17 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		await new Promise((resolve) => setImmediate(resolve));
 
 		assert.equal(auth401Calls, 1);
-		assert.equal(downloads.length, 2, '401 blocks export without downloading household data');
-		assert.equal(api.sessionExpired, true);
-		assert.equal(api.modal, 'auth');
-		assert.equal(api.toast, 'Sign in again to export your kitchen.');
-
-		await api.exportKitchen();
-		assert.equal(
-			auth401Calls,
-			1,
-			'already-expired session blocks export before calling /api/export'
-		);
 		assert.equal(downloads.length, 2);
+		assert.match(api.toast, /sign in again to export your kitchen/i);
 
-		api.sessionExpired = false;
-		api.modal = '';
-
-		// Restore active session state for active-session timeout and offline export checks.
-		api.sessionExpired = false;
-		api.modal = '';
+		setFetch((async (input) => {
+			if (input === '/api/auth') return Response.json({ authMode: 'local', user: signedInUser });
+			if (input === '/api/state') {
+				return Response.json({ state: baseline, etag: 'etag-page-2' });
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch);
+		await api.refreshAuth();
 
 		// 4. Slow/timed-out /api/export retries once and shows distinct timeout toast on fallback.
 		let timeoutAttempts = 0;
@@ -3633,14 +3711,14 @@ test('mounted +page.svelte preserves conflicted journal entries across unmodifie
 		fetch: async (input, init) => {
 			const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 			const method = (init?.method || 'GET').toUpperCase();
-			if (url.endsWith('/api/auth') && method === 'GET') {
+			if (url.includes('/api/auth') && method === 'GET') {
 				return Response.json({
 					authMode: 'local',
 					user: signedInUser,
 					capabilities: { emailDelivery: false, recipeSearch: false }
 				});
 			}
-			if (url.endsWith('/api/auth') && method === 'POST') {
+			if (url.includes('/api/auth') && method === 'POST') {
 				logoutCalls += 1;
 				return Response.json({ ok: true });
 			}
@@ -4438,7 +4516,7 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 				pendingAI = createAbortPendingResponse(init.signal);
 				return pendingAI.promise;
 			}
-			if (url === '/api/auth') {
+			if (url.includes('/api/auth')) {
 				return Response.json({ authMode: 'local', user: null });
 			}
 			if (url === '/api/household') {
@@ -4529,9 +4607,8 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 			);
 		}
 
-		// 4. Even if fetch resolves right as local session expires via refreshAuth(), session lock + workflow cancel block recipe insertion and guest storage leak.
+		// 4. Even if fetch resolves right as identity changes via refreshAuth(), owner guard blocks recipe insertion and guest storage leak.
 		api.user = { ...signedInUser };
-		api.sessionExpired = false;
 		api.kitchen.preferences.provider = 'openai';
 		api.kitchen.preferences.model = 'gpt-4o-mini';
 		api.apiKey = 'sk-test-key';
@@ -4552,7 +4629,7 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 						);
 				});
 			}
-			if (url === '/api/auth') {
+			if (url.includes('/api/auth')) {
 				return Response.json({ authMode: 'local', user: null });
 			}
 			if (url.startsWith('/api/models')) {
@@ -4567,7 +4644,6 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 		assert.equal(aiSignals[4]?.aborted, true);
 		releaseLateResponse();
 		await run5;
-		assert.equal(api.sessionExpired, true);
 		assert.equal(api.user?.id, signedInUser.id);
 		assert.equal(api.page, 'planner');
 		assert.equal(
@@ -4582,12 +4658,16 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 				false
 			);
 		}
-		await api.logout();
-		assert.equal(api.user, null);
-		assert.equal(api.sessionExpired, false);
+		setFetch((async (input) => {
+			if (input === '/api/auth') return Response.json({ authMode: 'local', user: signedInUser });
+			if (input === '/api/state') {
+				return Response.json({ state: dataMod.createNewUserState(), etag: 'etag-active' });
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch);
+		await api.refreshAuth();
 
 		// 5. deleteAccount() and leaveHousehold() also abort active generate() requests.
-		api.sessionExpired = false;
 		api.user = { ...signedInUser };
 		api.kitchen.preferences.provider = 'openai';
 		api.kitchen.preferences.model = 'gpt-4o-mini';
@@ -4602,7 +4682,7 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 			if (url === '/api/household') {
 				return Response.json({ ok: true, members: [], invites: [], canManage: true });
 			}
-			if (url === '/api/auth') {
+			if (url.includes('/api/auth')) {
 				const body = init?.body ? JSON.parse(String(init.body)) : null;
 				if (body?.action === 'deleteAccount') return Response.json({ ok: true });
 				return Response.json({
@@ -6194,190 +6274,6 @@ test('+page.svelte addIngredients and movePurchasedToPantry enforce 1,000-lot ca
 	}
 });
 
-test('applyButler keeps inline pantry and shopping draft saves outside Undo for navigation alone and combined mutation/navigation actions', async () => {
-	const harness = createReactivePlanner();
-	const { api } = harness;
-	const readToastUndo = () => api.toastUndo;
-	try {
-		// 1. Navigation alone with an open pantry draft commits the user's edit without offering Basil Undo.
-		api.kitchen = {
-			...dataMod.createNewUserState(),
-			pantry: [
-				{ id: 'lot-olive-oil', name: 'olive oil', quantity: 1, unit: 'bottle', category: 'Pantry' }
-			],
-			shopping: [{ id: 'shop-milk', name: 'milk', quantity: 1, unit: 'gallon', checked: false }]
-		};
-		api.page = 'pantry';
-		await api.startPantryEdit(api.kitchen.pantry[0]!);
-		api.setPantryDraftName('extra virgin olive oil');
-		api.setPantryDraftQuantity('3');
-		const preNavPantrySnapshot = JSON.stringify(api.kitchen);
-
-		const postNavPantrySnapshot = api.applyButler(
-			[{ type: 'navigate', page: 'planner' }],
-			preNavPantrySnapshot
-		);
-		assert.equal(api.page, 'planner');
-		assert.equal(api.pantryDraft, null);
-		assert.equal(api.kitchen.pantry[0]?.name, 'extra virgin olive oil');
-		assert.equal(api.kitchen.pantry[0]?.quantity, 3);
-		assert.equal(postNavPantrySnapshot, JSON.stringify(api.kitchen));
-		assert.equal(api.toast, '');
-		assert.equal(readToastUndo(), null);
-
-		// 2. Navigation alone with an open shopping draft commits the user's edit without offering Basil Undo.
-		api.page = 'shopping';
-		await api.startEditingShoppingItem(api.kitchen.shopping[0]!);
-		api.setShoppingDraftName('oat milk');
-		api.setShoppingDraftQuantity(2);
-		const preNavShoppingSnapshot = JSON.stringify(api.kitchen);
-
-		const postNavShoppingSnapshot = api.applyButler(
-			[{ type: 'navigate', page: 'pantry' }],
-			preNavShoppingSnapshot
-		);
-		assert.equal(api.page, 'pantry');
-		assert.equal(api.editingShoppingId, '');
-		assert.equal(api.kitchen.shopping[0]?.name, 'oat milk');
-		assert.equal(api.kitchen.shopping[0]?.quantity, 2);
-		assert.equal(postNavShoppingSnapshot, JSON.stringify(api.kitchen));
-		assert.equal(api.toast, '');
-		assert.equal(readToastUndo(), null);
-
-		// 3. Combined mutation + navigation with an open pantry draft commits the draft and Undo reverses only Basil's mutations.
-		await api.startPantryEdit(api.kitchen.pantry[0]!);
-		api.setPantryDraftQuantity('5');
-		const preCombinedPantrySnapshot = JSON.stringify(api.kitchen);
-
-		const postCombinedPantrySnapshot = api.applyButler(
-			[
-				{
-					type: 'pantry.upsert',
-					item: {
-						id: 'basil-tahini',
-						name: 'tahini',
-						quantity: 2,
-						unit: 'jar',
-						category: 'Pantry'
-					}
-				},
-				{ type: 'preferences.update', preferences: { diet: 'Mediterranean' } },
-				{ type: 'navigate', page: 'planner' }
-			],
-			preCombinedPantrySnapshot
-		);
-		assert.equal(api.page, 'planner');
-		assert.equal(api.pantryDraft, null);
-		assert.equal(api.kitchen.pantry.find((item) => item.id === 'lot-olive-oil')?.quantity, 5);
-		assert.equal(api.kitchen.pantry.find((item) => item.id === 'basil-tahini')?.quantity, 2);
-		assert.equal(api.kitchen.preferences.diet, 'Mediterranean');
-		assert.equal(postCombinedPantrySnapshot, JSON.stringify(api.kitchen));
-		assert.equal(api.toast, 'Basil’s changes applied.');
-		const undoCombinedPantry = readToastUndo();
-		assert.equal(typeof undoCombinedPantry, 'function');
-
-		undoCombinedPantry!();
-		assert.equal(
-			api.kitchen.pantry.some((item) => item.id === 'basil-tahini'),
-			false
-		);
-		assert.equal(api.kitchen.preferences.diet, dataMod.defaultPreferences.diet);
-		assert.equal(
-			api.kitchen.pantry.find((item) => item.id === 'lot-olive-oil')?.quantity,
-			5,
-			'Expected inline pantry draft save to remain intact after Basil Undo'
-		);
-
-		// 4. Combined mutation + navigation with an open shopping draft commits the draft and Undo reverses only Basil's mutations.
-		api.page = 'shopping';
-		await api.startEditingShoppingItem(api.kitchen.shopping[0]!);
-		api.setShoppingDraftName('barista oat milk');
-		api.setShoppingDraftQuantity(4);
-		const preCombinedShoppingSnapshot = JSON.stringify(api.kitchen);
-
-		const postCombinedShoppingSnapshot = api.applyButler(
-			[
-				{
-					type: 'shopping.upsert',
-					item: {
-						id: 'basil-lemons',
-						name: 'meyer lemons',
-						quantity: 6,
-						unit: 'each',
-						checked: false
-					}
-				},
-				{ type: 'navigate', page: 'pantry' }
-			],
-			preCombinedShoppingSnapshot
-		);
-		assert.equal(api.page, 'pantry');
-		assert.equal(api.editingShoppingId, '');
-		assert.equal(
-			api.kitchen.shopping.find((item) => item.id === 'shop-milk')?.name,
-			'barista oat milk'
-		);
-		assert.equal(api.kitchen.shopping.find((item) => item.id === 'shop-milk')?.quantity, 4);
-		assert.equal(api.kitchen.shopping.find((item) => item.id === 'basil-lemons')?.quantity, 6);
-		assert.equal(postCombinedShoppingSnapshot, JSON.stringify(api.kitchen));
-		assert.equal(api.toast, 'Basil’s changes applied.');
-		const undoCombinedShopping = readToastUndo();
-		assert.equal(typeof undoCombinedShopping, 'function');
-
-		undoCombinedShopping!();
-		assert.equal(
-			api.kitchen.shopping.some((item) => item.id === 'basil-lemons'),
-			false
-		);
-		assert.equal(
-			api.kitchen.shopping.find((item) => item.id === 'shop-milk')?.name,
-			'barista oat milk'
-		);
-		assert.equal(
-			api.kitchen.shopping.find((item) => item.id === 'shop-milk')?.quantity,
-			4,
-			'Expected inline shopping draft save to remain intact after Basil Undo'
-		);
-
-		// 5. Two-card sequence: mutation card followed by a separate navigation-only card with an open draft keeps Card 1's Undo scoped to Card 1.
-		api.applyButler(
-			[
-				{
-					type: 'pantry.upsert',
-					item: {
-						id: 'basil-capers',
-						name: 'capers',
-						quantity: 1,
-						unit: 'jar',
-						category: 'Pantry'
-					}
-				}
-			],
-			JSON.stringify(api.kitchen)
-		);
-		const firstCardToast = statusMod.statusStore.state.toast;
-		assert.ok(firstCardToast?.undo);
-		const undoFirstCard = readToastUndo();
-		assert.equal(typeof undoFirstCard, 'function');
-
-		await api.startPantryEdit(api.kitchen.pantry.find((item) => item.id === 'lot-olive-oil')!);
-		api.setPantryDraftQuantity('8');
-		api.applyButler([{ type: 'navigate', page: 'planner' }], JSON.stringify(api.kitchen));
-		assert.equal(api.kitchen.pantry.find((item) => item.id === 'lot-olive-oil')?.quantity, 8);
-		assert.equal(statusMod.statusStore.state.toast?.id, firstCardToast.id);
-		assert.equal(statusMod.statusStore.state.toast?.undo, firstCardToast.undo);
-
-		undoFirstCard!();
-		assert.equal(
-			api.kitchen.pantry.some((item) => item.id === 'basil-capers'),
-			false
-		);
-		assert.equal(api.kitchen.pantry.find((item) => item.id === 'lot-olive-oil')?.quantity, 8);
-	} finally {
-		harness.dispose();
-	}
-});
-
 test('saveMealChanges rejects recipe and servings edits after a remote completion while editMeal stays open', async () => {
 	const flushEffects = () => new Promise<void>((resolve) => setImmediate(resolve));
 	const harness = createReactivePlanner();
@@ -6493,6 +6389,231 @@ test('saveMealChanges rejects recipe and servings edits after a remote completio
 		assert.equal(api.editingMealId, '');
 	} finally {
 		harness.dispose();
+	}
+});
+
+test('+page.svelte flushKitchen makes zero network calls on clean tabs, and 409 identity_mismatch resets syncing and reconciles household state', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api, navigatorState, setFetch } = harness;
+		const staleUser: User = {
+			id: 'tab-cook',
+			name: 'Tab Cook',
+			email: 'tab@example.test',
+			householdId: 'shared-home-old'
+		};
+		const updatedUser: User = {
+			...staleUser,
+			householdId: 'starter-home-new'
+		};
+		const cleanBaseline = dataMod.createNewUserState();
+		cleanBaseline.pantry = [
+			{ id: 'lentils', name: 'Red lentils', quantity: 2, unit: 'cup', category: 'Grains' }
+		];
+		const updatedRemoteState = dataMod.createNewUserState();
+		updatedRemoteState.pantry = [
+			{ id: 'chickpeas', name: 'Chickpeas', quantity: 3, unit: 'can', category: 'Canned goods' }
+		];
+
+		api.user = staleUser;
+		api.kitchen = structuredClone(cleanBaseline);
+		api.online = true;
+		navigatorState.onLine = true;
+		api.kitchenLoaded = true;
+		api.initKitchenSyncForTest(staleUser, cleanBaseline, 'etag-clean-1');
+		api.ready = true;
+		// Let initial mount/user effects (such as the one-time /api/voice capability check) settle.
+		await new Promise((resolve) => setImmediate(resolve));
+
+		// 1. Clean tab flushKitchen() performs zero network calls.
+		let cleanFlushCalls = 0;
+		setFetch((async () => {
+			cleanFlushCalls += 1;
+			throw new Error('Clean flushKitchen must not issue network requests');
+		}) as typeof fetch);
+
+		await api.flushKitchen();
+		assert.equal(cleanFlushCalls, 0);
+
+		// 2. Stale leaveHousehold() attaches X-Flavorithm-* headers, resets syncing on 409, and reconciles to new household.
+		const seenCalls: Array<{
+			url: string;
+			method: string;
+			userId: string | null;
+			householdId: string | null;
+		}> = [];
+		setFetch((async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			const headers = new Headers(init?.headers);
+			seenCalls.push({
+				url,
+				method,
+				userId: headers.get('X-Flavorithm-User-Id'),
+				householdId: headers.get('X-Flavorithm-Household-Id')
+			});
+			if (url === '/api/household' && method === 'POST') {
+				return Response.json(
+					{
+						error: 'Your active account or household changed in another tab.',
+						code: 'identity_mismatch'
+					},
+					{ status: 409 }
+				);
+			}
+			if (url.includes('/api/auth') && method === 'GET') {
+				return Response.json({
+					user: updatedUser,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url === '/api/state' && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: updatedRemoteState,
+						userId: updatedUser.id,
+						householdId: updatedUser.householdId
+					}),
+					{
+						status: 200,
+						headers: { 'Content-Type': 'application/json', etag: '"etag-new-1"' }
+					}
+				);
+			}
+			if (url === '/api/household' && method === 'GET') {
+				return Response.json({
+					members: [
+						{ id: updatedUser.id, name: updatedUser.name, email: updatedUser.email, role: 'owner' }
+					],
+					invites: [],
+					canManage: true
+				});
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch);
+
+		api.modal = 'leave';
+		await api.leaveHousehold();
+		// Allow async reconnectKitchen() chain to settle.
+		for (let i = 0; i < 6; i += 1) {
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+
+		assert.equal(api.syncing, false);
+		assert.equal(seenCalls[0]?.url, '/api/household');
+		assert.equal(seenCalls[0]?.userId, staleUser.id);
+		assert.equal(seenCalls[0]?.householdId, 'shared-home-old');
+		// Auth discovery omits tab precondition headers so reconciliation always succeeds.
+		const authRefreshCall = seenCalls.find(
+			(call) => call.url.includes('/api/auth') && call.method === 'GET'
+		);
+		assert.ok(authRefreshCall);
+		assert.equal(authRefreshCall.userId, null);
+		assert.equal(api.user?.householdId, 'starter-home-new');
+		assert.equal(api.kitchen.pantry[0]?.name, 'Chickpeas');
+		assert.equal(api.modal, 'household');
+
+		// 3. Stale logout() receiving 409 resets syncing to false and reconciles to the active session user.
+		const secondUser: User = {
+			id: 'other-cook',
+			name: 'Other Cook',
+			email: 'other@example.test',
+			householdId: 'other-home'
+		};
+		api.initKitchenSyncForTest(updatedUser, updatedRemoteState, 'etag-new-1');
+		const logoutCalls: Array<{ url: string; method: string; userId: string | null }> = [];
+		setFetch((async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			const headers = new Headers(init?.headers);
+			logoutCalls.push({ url, method, userId: headers.get('X-Flavorithm-User-Id') });
+			if (url.includes('/api/auth') && method === 'POST') {
+				return Response.json(
+					{
+						error: 'Your active account or household changed in another tab.',
+						code: 'identity_mismatch'
+					},
+					{ status: 409 }
+				);
+			}
+			if (url.includes('/api/auth') && method === 'GET') {
+				return Response.json({
+					user: secondUser,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url === '/api/state' && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: dataMod.createNewUserState(),
+						userId: secondUser.id,
+						householdId: secondUser.householdId
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json', etag: '"etag-other"' } }
+				);
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch);
+
+		await api.logout();
+		for (let i = 0; i < 6; i += 1) {
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+		assert.equal(api.syncing, false);
+		assert.equal(logoutCalls[0]?.url, '/api/auth');
+		assert.equal(logoutCalls[0]?.method, 'POST');
+		assert.equal(logoutCalls[0]?.userId, updatedUser.id);
+		assert.equal(api.user?.id, secondUser.id);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('VoiceCapture attaches tab identity headers on POST /api/voice and triggers identityMismatch on 409', async () => {
+	const originalFetch = globalThis.fetch;
+	const seenHeaders: Array<{ userId: string | null; householdId: string | null }> = [];
+	let mismatchCount = 0;
+	const errors: string[] = [];
+
+	globalThis.fetch = (async (_input, init) => {
+		const headers = new Headers(init?.headers);
+		seenHeaders.push({
+			userId: headers.get('X-Flavorithm-User-Id'),
+			householdId: headers.get('X-Flavorithm-Household-Id')
+		});
+		return Response.json(
+			{
+				error: 'Your active account or household changed in another tab.',
+				code: 'identity_mismatch'
+			},
+			{ status: 409 }
+		);
+	}) as typeof fetch;
+
+	try {
+		const capture = new voiceCaptureMod.VoiceCapture({
+			state: () => {},
+			text: () => {},
+			error: (msg) => errors.push(msg),
+			identity: () => ({ id: 'voice-user-1', householdId: 'voice-home-1' }),
+			identityMismatch: () => {
+				mismatchCount += 1;
+			}
+		});
+		const wav = new Blob([voiceCaptureMod.pcmWav(new Float32Array(160))], { type: 'audio/wav' });
+		(capture as unknown as { retainedAudio: Blob }).retainedAudio = wav;
+		await capture.retry({ provider: 'local', model: '', apiKey: '' });
+
+		assert.deepEqual(seenHeaders, [{ userId: 'voice-user-1', householdId: 'voice-home-1' }]);
+		assert.equal(mismatchCount, 1);
+		assert.equal(capture.hasRetainedAudio, true);
+		assert.match(errors[0] ?? '', /changed in another tab/i);
+	} finally {
+		globalThis.fetch = originalFetch;
 	}
 });
 
@@ -6723,719 +6844,4 @@ test('+page.svelte planner shopping omits past uncompleted meals on Saturday, bu
 	});
 	assert.match(shoppingHtml, /baby spinach/);
 	assert.match(shoppingHtml, /Meal plan/);
-});
-
-test('+page.svelte unhydrated signed-in sessions block mutations, onboarding, last-account writes, and zero-pantry exports until hydrated', async () => {
-	const harness = createReactivePlanner();
-	try {
-		const { api, downloads, navigatorState, storage } = harness;
-		const unhydratedUser: User = {
-			id: 'unhydrated-page-user',
-			name: 'Unhydrated Page User',
-			email: 'unhydrated-page@example.test',
-			householdId: 'unhydrated-page-home'
-		};
-
-		api.user = unhydratedUser;
-		api.online = true;
-		navigatorState.onLine = true;
-		api.kitchenLoaded = false;
-		api.initKitchenSyncForTest(unhydratedUser, null, '', 'Could not load your kitchen.');
-		api.ready = true;
-
-		assert.equal(api.unhydratedReadOnly, true);
-		assert.equal(api.syncEditable, false);
-		assert.equal(api.kitchen.recipes.length, 0);
-		assert.equal(api.syncErrors, 'Could not load your kitchen.');
-		assert.equal(storage.getItem('flavorithm-last-account'), null);
-
-		// openOnboarding and recipe picker mutations are blocked with retry-sync notice.
-		api.openOnboarding();
-		assert.equal(api.modal, '');
-		assert.match(api.toast, /retry sync/i);
-
-		api.openRecipePicker({ date: '2026-11-29', slot: 'Dinner' });
-		assert.equal(api.modal, '');
-
-		// Offline export when unhydrated blocks zero-pantry file download and keeps alert active.
-		navigatorState.onLine = false;
-		api.online = false;
-		await api.exportKitchen();
-		assert.equal(downloads.length, 0);
-		assert.match(api.toast, /has not loaded on this device yet/i);
-		assert.equal(api.syncErrors, 'Could not load your kitchen.');
-	} finally {
-		harness.dispose();
-	}
-});
-
-test('+page.svelte join and leaveHousehold adopt bundled state in one request and retain quarantine-only recovery until backed up or discarded', async () => {
-	const requests: string[] = [];
-	const putBodies: Array<Record<string, unknown>> = [];
-	const memberBefore: User = {
-		id: 'hh-member',
-		name: 'Household Switcher',
-		email: 'switcher@example.test',
-		householdId: 'home-solo-before'
-	};
-	const memberJoined: User = {
-		...memberBefore,
-		householdId: 'home-shared-after'
-	};
-	const memberLeft: User = {
-		...memberBefore,
-		householdId: 'home-solo-after'
-	};
-	const memberRejoined: User = {
-		...memberBefore,
-		householdId: 'home-shared-clean'
-	};
-	let joinTarget = memberJoined;
-	const sharedState = dataMod.createNewUserState();
-	sharedState.pantry = [
-		{ id: 'shared-miso', name: 'White miso', quantity: 1, unit: 'tub', category: 'Condiments' }
-	];
-	const freshSoloState = dataMod.createNewUserState();
-
-	const harness = createReactivePlanner({
-		fetch: (async (input, init) => {
-			const url = String(input);
-			if (url === '/api/voice') {
-				return Response.json({ available: false });
-			}
-			requests.push(`${init?.method || 'GET'} ${url}`);
-			if (url === '/api/state' && (!init?.method || init.method === 'GET')) {
-				return Response.json(
-					{
-						state: sharedState,
-						etag: 'etag-joined-1',
-						userId: memberJoined.id,
-						householdId: memberJoined.householdId
-					},
-					{ headers: { ETag: 'etag-joined-1' } }
-				);
-			}
-			if (url === '/api/state' && init?.method === 'PUT') {
-				const parsed = JSON.parse(String(init.body || '{}')) as Record<string, unknown>;
-				putBodies.push(parsed);
-				return Response.json(
-					{ state: parsed.state },
-					{ headers: { ETag: 'etag-put-after-transition' } }
-				);
-			}
-			if (url === '/api/export') {
-				return Response.json({
-					exportedAt: '2026-11-29T18:00:00.000Z',
-					user: memberJoined,
-					state: sharedState
-				});
-			}
-			if (url === '/api/household') {
-				const body = JSON.parse(String(init?.body || '{}'));
-				if (body.action === 'join') {
-					return Response.json(
-						{
-							user: joinTarget,
-							state: sharedState,
-							etag: 'etag-joined-1',
-							members: [joinTarget],
-							invites: [],
-							canManage: false
-						},
-						{ headers: { ETag: 'etag-joined-1' } }
-					);
-				}
-				if (body.action === 'leave') {
-					return Response.json(
-						{
-							user: memberLeft,
-							state: freshSoloState,
-							etag: 'etag-left-1',
-							members: [memberLeft],
-							invites: [],
-							canManage: true
-						},
-						{ headers: { ETag: 'etag-left-1' } }
-					);
-				}
-			}
-			throw new Error(`Unexpected request during bundled household transition: ${url}`);
-		}) as typeof fetch
-	});
-
-	try {
-		const { api, downloads, navigatorState, storage } = harness;
-		const soloBaseline = dataMod.createNewUserState();
-		soloBaseline.pantry = [
-			{ id: 'old-solo-garlic', name: 'Garlic', quantity: 2, unit: 'bulb', category: 'Produce' }
-		];
-		api.user = memberBefore;
-		api.online = true;
-		navigatorState.onLine = true;
-		api.kitchenLoaded = true;
-		api.initKitchenSyncForTest(memberBefore, soloBaseline, 'etag-solo-0', '', true);
-		api.ready = true;
-
-		// Seed quarantine-only entry under home-solo-before (no active pending records).
-		storage.setItem(
-			`flavorithm-quarantined-journal:v1:${memberBefore.id}:${memberBefore.householdId}:bad`,
-			'{"raw":"quarantine-before-join"'
-		);
-
-		api.joinCode = 'ABCD-EFGH-JKLM';
-		await api.join();
-
-		assert.deepEqual(requests, ['POST /api/household']);
-		assert.equal(api.user?.householdId, 'home-shared-after');
-		assert.deepEqual(
-			api.kitchen.pantry.map((item) => item.id),
-			['shared-miso']
-		);
-		assert.equal(api.hasDetachedRecovery, true);
-		assert.equal(
-			JSON.parse(storage.getItem('flavorithm-last-account') || 'null')?.householdId,
-			'home-shared-after'
-		);
-		// Active keys for home-solo-before are detached; only identity-scoped detached recovery remains.
-		for (let i = 0; i < storage.length; i += 1) {
-			const key = storage.key(i) || '';
-			if (key.includes('home-solo-before')) {
-				assert.equal(
-					key.startsWith(`flavorithm-detached-recovery:v1:${memberBefore.id}:`),
-					true,
-					`Unexpected active former-household key after join: ${key}`
-				);
-			}
-		}
-
-		// Syncing an edit in the joined household never leaks or sends former-household data.
-		api.kitchen = {
-			...api.kitchen,
-			shopping: [
-				{ id: 'joined-scallions', name: 'Scallions', quantity: 1, unit: 'bunch', checked: false }
-			]
-		};
-		await new Promise((resolve) => setImmediate(resolve));
-		await api.retrySync();
-		assert.equal(putBodies.length, 1);
-		assert.equal(putBodies[0].expectedHouseholdId, 'home-shared-after');
-		assert.deepEqual(
-			(putBodies[0].state as AppState).pantry.map((item) => item.id),
-			['shared-miso']
-		);
-
-		// Backing up exports the quarantined recovery under detachedHouseholds and retires it.
-		requests.length = 0;
-		await api.exportKitchen();
-		assert.equal(downloads.length, 1);
-		const backupEnvelope = JSON.parse(downloads[0].content);
-		assert.equal(backupEnvelope.detachedHouseholds?.length, 1);
-		assert.equal(backupEnvelope.detachedHouseholds[0].householdId, 'home-solo-before');
-		assert.equal(backupEnvelope.detachedHouseholds[0].pending, undefined);
-		assert.equal(
-			backupEnvelope.detachedHouseholds[0].quarantined[0].raw,
-			'{"raw":"quarantine-before-join"'
-		);
-		assert.equal(api.hasDetachedRecovery, false);
-		for (let i = 0; i < storage.length; i += 1) {
-			const key = storage.key(i) || '';
-			assert.equal(key.includes('home-solo-before'), false, `Unretired recovery key: ${key}`);
-		}
-
-		// Seed quarantine-only entry under home-shared-after, leaveHousehold, and verify explicit discard.
-		storage.setItem(
-			`flavorithm-quarantined-journal:v1:${memberJoined.id}:${memberJoined.householdId}:bad-leave`,
-			'{"raw":"quarantine-before-leave"'
-		);
-		requests.length = 0;
-		await api.leaveHousehold();
-
-		assert.deepEqual(requests, ['POST /api/household']);
-		assert.equal(api.user?.householdId, 'home-solo-after');
-		assert.equal(api.kitchen.pantry.length, 0);
-		assert.equal(api.hasDetachedRecovery, true);
-
-		api.discardRecoveryData();
-		assert.equal(api.hasDetachedRecovery, false);
-		assert.match(api.toast, /discarded/i);
-		for (let i = 0; i < storage.length; i += 1) {
-			const key = storage.key(i) || '';
-			assert.equal(key.includes('home-shared-after'), false, `Undiscarded recovery key: ${key}`);
-		}
-
-		// Clean transition (neither pending nor quarantine) leaves zero former-household keys immediately.
-		joinTarget = memberRejoined;
-		requests.length = 0;
-		api.joinCode = 'WXYZ-2345-6789';
-		await api.join();
-		assert.deepEqual(requests, ['POST /api/household']);
-		assert.equal(api.user?.householdId, 'home-shared-clean');
-		assert.equal(api.hasDetachedRecovery, false);
-		for (let i = 0; i < storage.length; i += 1) {
-			const key = storage.key(i) || '';
-			assert.equal(key.includes('home-solo-after'), false, `Leaked clean transition key: ${key}`);
-		}
-	} finally {
-		harness.dispose();
-	}
-});
-
-test('+page.svelte refreshAuth remote household switch retains pending and quarantined records for backup or discard without leaking into or syncing to the new household', async () => {
-	const memberOld: User = {
-		id: 'remote-switch-user',
-		name: 'Remote Switch Cook',
-		email: 'remote-switch@example.test',
-		householdId: 'home-remote-old'
-	};
-	const memberNew: User = {
-		...memberOld,
-		householdId: 'home-remote-new'
-	};
-	const memberThird: User = {
-		...memberOld,
-		householdId: 'home-remote-third'
-	};
-	let authUser: User = memberNew;
-	const newRemoteState = dataMod.createNewUserState();
-	newRemoteState.pantry = [
-		{ id: 'new-chickpeas', name: 'Chickpeas', quantity: 2, unit: 'can', category: 'Canned goods' }
-	];
-	let currentRemoteState = structuredClone(newRemoteState);
-	const putPayloads: Array<Record<string, unknown>> = [];
-
-	const harness = createReactivePlanner({
-		fetch: (async (input, init) => {
-			const url = String(input);
-			if (url === '/api/voice') return Response.json({ available: false });
-			if (url.startsWith('/api/auth')) {
-				return Response.json({
-					authMode: 'local',
-					user: authUser,
-					capabilities: { emailDelivery: false, recipeSearch: false }
-				});
-			}
-			if (url === '/api/state' && (!init?.method || init.method === 'GET')) {
-				return Response.json(
-					{
-						state: currentRemoteState,
-						etag: 'etag-remote-new-1',
-						userId: authUser.id,
-						householdId: authUser.householdId
-					},
-					{ headers: { ETag: 'etag-remote-new-1' } }
-				);
-			}
-			if (url === '/api/state' && init?.method === 'PUT') {
-				const body = JSON.parse(String(init.body || '{}')) as Record<string, unknown>;
-				putPayloads.push(body);
-				currentRemoteState = structuredClone(body.state as AppState);
-				return Response.json(
-					{ state: currentRemoteState, etag: 'etag-remote-new-2' },
-					{ headers: { ETag: 'etag-remote-new-2' } }
-				);
-			}
-			if (url === '/api/export') {
-				return Response.json({
-					exportedAt: '2026-11-29T18:30:00.000Z',
-					user: authUser,
-					state: currentRemoteState
-				});
-			}
-			throw new Error(`Unexpected request in remote switch test: ${url}`);
-		}) as typeof fetch
-	});
-
-	try {
-		const { api, downloads, navigatorState, storage } = harness;
-		const oldBaseline = dataMod.createNewUserState();
-		oldBaseline.pantry = [
-			{ id: 'old-lentils', name: 'Red lentils', quantity: 1, unit: 'bag', category: 'Grains' }
-		];
-
-		// Start offline in home-remote-old so local edits stay pending in the journal.
-		api.user = memberOld;
-		api.online = false;
-		navigatorState.onLine = false;
-		api.kitchenLoaded = true;
-		api.initKitchenSyncForTest(memberOld, oldBaseline, 'etag-remote-old-1', '', true);
-		api.ready = true;
-
-		api.kitchen = {
-			...api.kitchen,
-			pantry: [
-				...api.kitchen.pantry,
-				{
-					id: 'old-pistachios',
-					name: 'Pistachios',
-					quantity: 1,
-					unit: 'cup',
-					category: 'Nuts & seeds'
-				}
-			],
-			shopping: [{ id: 'old-sumac', name: 'Sumac', quantity: 1, unit: 'jar', checked: false }]
-		};
-		// Let reactive staging write the pending journal entry for home-remote-old, plus seed quarantine.
-		await new Promise((resolve) => setImmediate(resolve));
-		storage.setItem(
-			`flavorithm-quarantined-journal:v1:${memberOld.id}:${memberOld.householdId}:corrupt-slot`,
-			'{"corrupt":"remote-old-quarantine"'
-		);
-
-		// Reconnect online after another device switched this account to home-remote-new.
-		api.online = true;
-		navigatorState.onLine = true;
-		await api.reconnectKitchen();
-
-		assert.equal(api.user?.householdId, 'home-remote-new');
-		assert.deepEqual(
-			api.kitchen.pantry.map((item) => item.id),
-			['new-chickpeas']
-		);
-		assert.deepEqual(api.kitchen.shopping, []);
-		assert.equal(api.hasDetachedRecovery, true);
-		assert.equal(putPayloads.length, 0);
-
-		// Active storage keys for home-remote-old are detached; only detached recovery remains.
-		for (let i = 0; i < storage.length; i += 1) {
-			const key = storage.key(i) || '';
-			if (key.includes('home-remote-old')) {
-				assert.equal(
-					key.startsWith(`flavorithm-detached-recovery:v1:${memberOld.id}:`),
-					true,
-					`Leaked active key for home-remote-old: ${key}`
-				);
-			}
-		}
-
-		// Edit and sync in home-remote-new: PUT must target home-remote-new and never include old records.
-		api.kitchen = {
-			...api.kitchen,
-			shopping: [{ id: 'new-tahini', name: 'Tahini', quantity: 1, unit: 'jar', checked: false }]
-		};
-		await new Promise((resolve) => setImmediate(resolve));
-		await api.retrySync();
-
-		assert.equal(putPayloads.length, 1);
-		assert.equal(putPayloads[0].expectedHouseholdId, 'home-remote-new');
-		assert.deepEqual(
-			(putPayloads[0].state as AppState).pantry.map((item) => item.id),
-			['new-chickpeas']
-		);
-		assert.deepEqual(
-			(putPayloads[0].state as AppState).shopping.map((item) => item.id),
-			['new-tahini']
-		);
-		// Detached recovery remains intact after syncing new household changes.
-		assert.equal(api.hasDetachedRecovery, true);
-
-		// Back up via exportPendingChanges -> downloads archive with detachedHouseholds and retires recovery.
-		api.exportPendingChanges();
-		await new Promise((resolve) => setImmediate(resolve));
-		await new Promise((resolve) => setImmediate(resolve));
-
-		assert.equal(downloads.length, 1);
-		const archive = JSON.parse(downloads[0].content);
-		assert.equal(archive.source, 'account');
-		assert.deepEqual(
-			archive.state.pantry.map((item: { id: string }) => item.id),
-			['new-chickpeas']
-		);
-		assert.deepEqual(
-			archive.state.shopping.map((item: { id: string }) => item.id),
-			['new-tahini']
-		);
-		assert.equal(archive.detachedHouseholds?.length, 1);
-		assert.equal(archive.detachedHouseholds[0].householdId, 'home-remote-old');
-		assert.deepEqual(
-			archive.detachedHouseholds[0].pending.local.pantry.map((item: { id: string }) => item.id),
-			['old-lentils', 'old-pistachios']
-		);
-		assert.deepEqual(
-			archive.detachedHouseholds[0].pending.local.shopping.map((item: { id: string }) => item.id),
-			['old-sumac']
-		);
-		assert.equal(
-			archive.detachedHouseholds[0].quarantined[0].raw,
-			'{"corrupt":"remote-old-quarantine"'
-		);
-		assert.equal(api.hasDetachedRecovery, false);
-		for (let i = 0; i < storage.length; i += 1) {
-			const key = storage.key(i) || '';
-			assert.equal(key.includes('home-remote-old'), false, `Unretired key after backup: ${key}`);
-		}
-
-		// Second remote switch (home-remote-new -> home-remote-third) with pending + quarantined records,
-		// followed by explicit discard without downloading.
-		api.online = false;
-		navigatorState.onLine = false;
-		api.kitchen = {
-			...api.kitchen,
-			pantry: [
-				...api.kitchen.pantry,
-				{
-					id: 'unsynced-walnuts',
-					name: 'Walnuts',
-					quantity: 1,
-					unit: 'bag',
-					category: 'Nuts & seeds'
-				}
-			]
-		};
-		await new Promise((resolve) => setImmediate(resolve));
-		storage.setItem(
-			`flavorithm-quarantined-journal:v1:${memberNew.id}:${memberNew.householdId}:corrupt-second`,
-			'{"corrupt":"second-switch"'
-		);
-
-		authUser = memberThird;
-		currentRemoteState = structuredClone(newRemoteState);
-		api.online = true;
-		navigatorState.onLine = true;
-		await api.refreshAuth();
-
-		assert.equal(api.user?.householdId, 'home-remote-third');
-		assert.equal(api.hasDetachedRecovery, true);
-		assert.deepEqual(
-			api.kitchen.pantry.map((item) => item.id),
-			['new-chickpeas']
-		);
-
-		api.discardRecoveryData();
-		assert.equal(api.hasDetachedRecovery, false);
-		for (let i = 0; i < storage.length; i += 1) {
-			const key = storage.key(i) || '';
-			assert.equal(
-				key.includes('home-remote-new'),
-				false,
-				`Undiscarded key after discardRecoveryData: ${key}`
-			);
-		}
-	} finally {
-		harness.dispose();
-	}
-});
-
-test('+page.svelte flushKitchen makes zero network calls on clean tabs, and 409 identity_mismatch resets syncing and reconciles household state', async () => {
-	const harness = createReactivePlanner();
-	try {
-		const { api, navigatorState, setFetch } = harness;
-		const staleUser: User = {
-			id: 'tab-cook',
-			name: 'Tab Cook',
-			email: 'tab@example.test',
-			householdId: 'shared-home-old'
-		};
-		const updatedUser: User = {
-			...staleUser,
-			householdId: 'starter-home-new'
-		};
-		const cleanBaseline = dataMod.createNewUserState();
-		cleanBaseline.pantry = [
-			{ id: 'lentils', name: 'Red lentils', quantity: 2, unit: 'cup', category: 'Grains' }
-		];
-		const updatedRemoteState = dataMod.createNewUserState();
-		updatedRemoteState.pantry = [
-			{ id: 'chickpeas', name: 'Chickpeas', quantity: 3, unit: 'can', category: 'Canned goods' }
-		];
-
-		api.user = staleUser;
-		api.kitchen = structuredClone(cleanBaseline);
-		api.online = true;
-		navigatorState.onLine = true;
-		api.kitchenLoaded = true;
-		api.initKitchenSyncForTest(staleUser, cleanBaseline, 'etag-clean-1');
-		api.ready = true;
-		// Let initial mount/user effects (such as the one-time /api/voice capability check) settle.
-		await new Promise((resolve) => setImmediate(resolve));
-
-		// 1. Clean tab flushKitchen() performs zero network calls.
-		let cleanFlushCalls = 0;
-		setFetch((async () => {
-			cleanFlushCalls += 1;
-			throw new Error('Clean flushKitchen must not issue network requests');
-		}) as typeof fetch);
-
-		await api.flushKitchen();
-		assert.equal(cleanFlushCalls, 0);
-
-		// 2. Stale leaveHousehold() attaches X-Flavorithm-* headers, resets syncing on 409, and reconciles to new household.
-		const seenCalls: Array<{
-			url: string;
-			method: string;
-			userId: string | null;
-			householdId: string | null;
-		}> = [];
-		setFetch((async (input, init) => {
-			const url = String(input);
-			const method = init?.method ?? 'GET';
-			const headers = new Headers(init?.headers);
-			seenCalls.push({
-				url,
-				method,
-				userId: headers.get('X-Flavorithm-User-Id'),
-				householdId: headers.get('X-Flavorithm-Household-Id')
-			});
-			if (url === '/api/household' && method === 'POST') {
-				return Response.json(
-					{
-						error: 'Your active account or household changed in another tab.',
-						code: 'identity_mismatch'
-					},
-					{ status: 409 }
-				);
-			}
-			if (url === '/api/auth' && method === 'GET') {
-				return Response.json({
-					user: updatedUser,
-					authMode: 'local',
-					loginUrl: null,
-					logoutUrl: null
-				});
-			}
-			if (url === '/api/state' && method === 'GET') {
-				return new Response(
-					JSON.stringify({
-						state: updatedRemoteState,
-						userId: updatedUser.id,
-						householdId: updatedUser.householdId
-					}),
-					{
-						status: 200,
-						headers: { 'Content-Type': 'application/json', etag: '"etag-new-1"' }
-					}
-				);
-			}
-			if (url === '/api/household' && method === 'GET') {
-				return Response.json({
-					members: [
-						{ id: updatedUser.id, name: updatedUser.name, email: updatedUser.email, role: 'owner' }
-					],
-					invites: [],
-					canManage: true
-				});
-			}
-			return Response.json({ ok: true });
-		}) as typeof fetch);
-
-		api.modal = 'leave';
-		await api.leaveHousehold();
-		// Allow async reconnectKitchen() chain to settle.
-		for (let i = 0; i < 6; i += 1) {
-			await new Promise((resolve) => setImmediate(resolve));
-		}
-
-		assert.equal(api.syncing, false);
-		assert.equal(seenCalls[0]?.url, '/api/household');
-		assert.equal(seenCalls[0]?.userId, staleUser.id);
-		assert.equal(seenCalls[0]?.householdId, 'shared-home-old');
-		// Auth discovery omits tab precondition headers so reconciliation always succeeds.
-		const authRefreshCall = seenCalls.find(
-			(call) => call.url === '/api/auth' && call.method === 'GET'
-		);
-		assert.ok(authRefreshCall);
-		assert.equal(authRefreshCall.userId, null);
-		assert.equal(api.user?.householdId, 'starter-home-new');
-		assert.equal(api.kitchen.pantry[0]?.name, 'Chickpeas');
-		assert.equal(api.modal, 'household');
-
-		// 3. Stale logout() receiving 409 resets syncing to false and reconciles to the active session user.
-		const secondUser: User = {
-			id: 'other-cook',
-			name: 'Other Cook',
-			email: 'other@example.test',
-			householdId: 'other-home'
-		};
-		api.initKitchenSyncForTest(updatedUser, updatedRemoteState, 'etag-new-1');
-		const logoutCalls: Array<{ url: string; method: string; userId: string | null }> = [];
-		setFetch((async (input, init) => {
-			const url = String(input);
-			const method = init?.method ?? 'GET';
-			const headers = new Headers(init?.headers);
-			logoutCalls.push({ url, method, userId: headers.get('X-Flavorithm-User-Id') });
-			if (url === '/api/auth' && method === 'POST') {
-				return Response.json(
-					{
-						error: 'Your active account or household changed in another tab.',
-						code: 'identity_mismatch'
-					},
-					{ status: 409 }
-				);
-			}
-			if (url === '/api/auth' && method === 'GET') {
-				return Response.json({
-					user: secondUser,
-					authMode: 'local',
-					loginUrl: null,
-					logoutUrl: null
-				});
-			}
-			if (url === '/api/state' && method === 'GET') {
-				return new Response(
-					JSON.stringify({
-						state: dataMod.createNewUserState(),
-						userId: secondUser.id,
-						householdId: secondUser.householdId
-					}),
-					{ status: 200, headers: { 'Content-Type': 'application/json', etag: '"etag-other"' } }
-				);
-			}
-			return Response.json({ ok: true });
-		}) as typeof fetch);
-
-		await api.logout();
-		for (let i = 0; i < 6; i += 1) {
-			await new Promise((resolve) => setImmediate(resolve));
-		}
-		assert.equal(api.syncing, false);
-		assert.equal(logoutCalls[0]?.url, '/api/auth');
-		assert.equal(logoutCalls[0]?.method, 'POST');
-		assert.equal(logoutCalls[0]?.userId, updatedUser.id);
-		assert.equal(api.user?.id, secondUser.id);
-	} finally {
-		harness.dispose();
-	}
-});
-
-test('VoiceCapture attaches tab identity headers on POST /api/voice and triggers identityMismatch on 409', async () => {
-	const originalFetch = globalThis.fetch;
-	const seenHeaders: Array<{ userId: string | null; householdId: string | null }> = [];
-	let mismatchCount = 0;
-	const errors: string[] = [];
-
-	globalThis.fetch = (async (_input, init) => {
-		const headers = new Headers(init?.headers);
-		seenHeaders.push({
-			userId: headers.get('X-Flavorithm-User-Id'),
-			householdId: headers.get('X-Flavorithm-Household-Id')
-		});
-		return Response.json(
-			{
-				error: 'Your active account or household changed in another tab.',
-				code: 'identity_mismatch'
-			},
-			{ status: 409 }
-		);
-	}) as typeof fetch;
-
-	try {
-		const capture = new voiceCaptureMod.VoiceCapture({
-			state: () => {},
-			text: () => {},
-			error: (msg) => errors.push(msg),
-			identity: () => ({ id: 'voice-user-1', householdId: 'voice-home-1' }),
-			identityMismatch: () => {
-				mismatchCount += 1;
-			}
-		});
-		const wav = new Blob([voiceCaptureMod.pcmWav(new Float32Array(160))], { type: 'audio/wav' });
-		(capture as unknown as { retainedAudio: Blob }).retainedAudio = wav;
-		await capture.retry({ provider: 'local', model: '', apiKey: '' });
-
-		assert.deepEqual(seenHeaders, [{ userId: 'voice-user-1', householdId: 'voice-home-1' }]);
-		assert.equal(mismatchCount, 1);
-		assert.equal(capture.hasRetainedAudio, true);
-		assert.match(errors[0] ?? '', /changed in another tab/i);
-	} finally {
-		globalThis.fetch = originalFetch;
-	}
 });

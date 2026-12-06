@@ -1287,6 +1287,7 @@ test('legacy whitespace-bearing recipe ID round-trips intact across meals, recip
 	const archive = await exportKitchenArchive({
 		state: reloaded,
 		user: account.user,
+		confirmed: true,
 		storage: memoryStorage(new Map()),
 		fetcher: async () =>
 			new Response(

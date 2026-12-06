@@ -7,11 +7,13 @@ import {
 	type TabIdentity
 } from '#lib/identity-headers.ts';
 import {
+	clearDetachedHouseholdRecovery,
 	mergeKitchenStates,
 	mergePendingKitchenJournal,
 	readDetachedHouseholdRecovery,
 	readPendingJournal,
 	readQuarantinedJournal,
+	type DetachedHouseholdRecovery,
 	type PendingKitchen,
 	type QuarantinedJournalEntry
 } from '#lib/offline-sync.ts';
