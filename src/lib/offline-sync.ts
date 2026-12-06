@@ -1,5 +1,4 @@
 import { createNewUserState } from '#lib/data.ts';
-import { buildShoppingList } from '#lib/domain.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import {
 	clampLeftoverServings,
@@ -7,6 +6,8 @@ import {
 	dismissedKeysForScope,
 	parseMealPlanScope,
 	reconcileShoppingList,
+	refreshMealPlanScope,
+	refreshMealPlanScopes,
 	scopeCoversDate,
 	weekStartForDate
 } from '#lib/kitchen-workflows.ts';
@@ -2650,22 +2651,30 @@ const isMealPlanScopeKey = (sourceKey: unknown): sourceKey is string =>
 const parseValidMealPlanScope = (sourceKey: unknown) =>
 	typeof sourceKey === 'string' ? parseMealPlanScope(sourceKey) : undefined;
 
-function refreshMergedMealPlanScope(state: AppState, sourceKey: string): void {
-	const scope = parseMealPlanScope(sourceKey);
-	if (!scope) return;
-	const meals = state.meals.filter(
-		(meal) => !meal.completedAt && scopeCoversDate(scope, meal.date)
-	);
-	const recipes = state.recipes.filter((recipe) =>
-		meals.some((meal) => meal.recipeId === recipe.id)
-	);
-	const additions = buildShoppingList(recipes, state.pantry, meals);
-	state.shopping = reconcileShoppingList(
-		state.shopping,
-		additions,
-		scope.sourceKey,
-		dismissedKeysForScope(state.dismissedShopping, scope.sourceKey)
-	);
+function localDateKeyForSync(value: Date): string {
+	return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
+}
+
+function refreshMergedMealPlanScope(
+	state: AppState,
+	sourceKey: string,
+	now: Date = new Date()
+): void {
+	const next = refreshMealPlanScope(state, sourceKey, now);
+	if (next !== state) {
+		state.shopping = next.shopping;
+	}
+}
+
+function refreshMergedMealPlanScopes(
+	state: AppState,
+	scopeKeys: Iterable<string>,
+	now: Date = new Date()
+): void {
+	const next = refreshMealPlanScopes(state, scopeKeys, now);
+	if (next !== state) {
+		state.shopping = next.shopping;
+	}
 }
 
 const isShoppingEntityPath = /^kitchen\.shopping\[[^\]]+\]$/;
@@ -2850,27 +2859,33 @@ function reconcileOrphanedMeals(
 				return built;
 			})())
 		: null;
-	if (cachedImmutableIds && state.meals.every((meal) => cachedImmutableIds.has(meal.recipeId))) {
+	if (
+		cachedImmutableIds &&
+		state.meals.every((meal) => !meal.recipeId || cachedImmutableIds.has(meal.recipeId))
+	) {
 		return;
 	}
 	const recipeIds = getStateRecipeIdSet(state.recipes);
-	for (const meal of state.meals.filter((meal) => !recipeIds.has(meal.recipeId))) {
+	for (const meal of state.meals.filter(
+		(meal) => Boolean(meal.recipeId) && !recipeIds.has(meal.recipeId!)
+	)) {
+		const mealRecipeId = meal.recipeId!;
 		conflicts.push({
 			path: `kitchen.meals[${meal.id}].recipeId`,
-			local: describeMealRecipe(localBranch, meal.id, meal.recipeId),
-			remote: describeMealRecipe(remoteBranch, meal.id, meal.recipeId),
+			local: describeMealRecipe(localBranch, meal.id, mealRecipeId),
+			remote: describeMealRecipe(remoteBranch, meal.id, mealRecipeId),
 			segments: [
 				{ kind: 'prop', key: 'meals' },
 				{ kind: 'id', id: meal.id },
 				{ kind: 'prop', key: 'recipeId' }
 			],
-			orphanedMeal: { mealId: meal.id, recipeId: meal.recipeId }
+			orphanedMeal: { mealId: meal.id, recipeId: mealRecipeId }
 		});
 		// Keep the complete proposed meal available for review and backup until a choice is made.
 		const candidates = prefer
 			? (prefer === 'local' ? localBranch : remoteBranch).recipes
 			: [...localBranch.recipes, ...remoteBranch.recipes];
-		const recipe = candidates.find((item) => item.id === meal.recipeId);
+		const recipe = candidates.find((item) => item.id === mealRecipeId);
 		if (recipe) {
 			if (!recipeIds.has(recipe.id)) {
 				state.recipes = [...state.recipes, structuredClone(recipe)];
@@ -2878,34 +2893,78 @@ function reconcileOrphanedMeals(
 			recipeIds.add(recipe.id);
 		}
 	}
-	state.meals = state.meals.filter((meal) => recipeIds.has(meal.recipeId));
+	state.meals = state.meals.filter((meal) => !meal.recipeId || recipeIds.has(meal.recipeId));
 }
 
 function normalizeMergedMeals(meals: Meal[]): Meal[] {
-	return meals.map((meal) => {
-		if (!meal.completedAt) {
-			if (meal.leftoverServings === undefined && meal.pantryDeductions === undefined) {
-				return meal;
-			}
-			const next = { ...meal };
-			delete next.leftoverServings;
-			delete next.pantryDeductions;
-			return next;
+	const normalized: Meal[] = [];
+	for (const meal of meals) {
+		const recipeId =
+			typeof meal.recipeId === 'string'
+				? meal.recipeId.trim().slice(0, 100) || undefined
+				: undefined;
+		const note =
+			typeof meal.note === 'string' ? meal.note.trim().slice(0, 200) || undefined : undefined;
+		if (!recipeId && !note) continue;
+		const servings =
+			recipeId !== undefined
+				? typeof meal.servings === 'number' && Number.isFinite(meal.servings)
+					? Math.round(Math.min(10_000, Math.max(1, meal.servings)))
+					: 2
+				: typeof meal.servings === 'number' && Number.isFinite(meal.servings)
+					? Math.round(Math.min(10_000, Math.max(1, meal.servings)))
+					: undefined;
+		const completedAt =
+			recipeId !== undefined && typeof meal.completedAt === 'string' && meal.completedAt.trim()
+				? meal.completedAt
+				: undefined;
+		const leftoverServings =
+			completedAt !== undefined &&
+			servings !== undefined &&
+			typeof meal.leftoverServings === 'number' &&
+			Number.isFinite(meal.leftoverServings)
+				? clampLeftoverServings(meal.leftoverServings, servings)
+				: undefined;
+		const pantryDeductions =
+			completedAt !== undefined && meal.pantryDeductions?.length
+				? meal.pantryDeductions
+				: undefined;
+		const sample = typeof meal.sample === 'boolean' ? meal.sample : undefined;
+
+		if (
+			recipeId === meal.recipeId &&
+			'recipeId' in meal === (recipeId !== undefined) &&
+			servings === meal.servings &&
+			'servings' in meal === (servings !== undefined) &&
+			note === meal.note &&
+			'note' in meal === (note !== undefined) &&
+			completedAt === meal.completedAt &&
+			'completedAt' in meal === (completedAt !== undefined) &&
+			leftoverServings === meal.leftoverServings &&
+			'leftoverServings' in meal === (leftoverServings !== undefined) &&
+			pantryDeductions === meal.pantryDeductions &&
+			'pantryDeductions' in meal === (pantryDeductions !== undefined) &&
+			sample === meal.sample &&
+			'sample' in meal === (sample !== undefined)
+		) {
+			normalized.push(meal);
+			continue;
 		}
-		if (meal.leftoverServings === undefined) {
-			if (!('leftoverServings' in meal)) return meal;
-			const next = { ...meal };
-			delete next.leftoverServings;
-			return next;
-		}
-		const normalizedLeftovers = clampLeftoverServings(meal.leftoverServings, meal.servings);
-		return normalizedLeftovers === meal.leftoverServings
-			? meal
-			: {
-					...meal,
-					leftoverServings: normalizedLeftovers
-				};
-	});
+
+		normalized.push({
+			id: meal.id,
+			date: meal.date,
+			slot: meal.slot,
+			...(recipeId !== undefined ? { recipeId } : {}),
+			...(servings !== undefined ? { servings } : {}),
+			...(note !== undefined ? { note } : {}),
+			...(completedAt !== undefined ? { completedAt } : {}),
+			...(leftoverServings !== undefined ? { leftoverServings } : {}),
+			...(pantryDeductions !== undefined ? { pantryDeductions } : {}),
+			...(sample !== undefined ? { sample } : {})
+		});
+	}
+	return normalized;
 }
 
 type MealDeductionOrigin = 'local' | 'remote' | 'shared';
@@ -2935,7 +2994,9 @@ function buildMealLabels(
 	const baseLabels = new Map<string, string>();
 	const counts = new Map<string, number>();
 	for (const meal of meals) {
-		const title = recipesById.get(meal.recipeId)?.title?.trim();
+		const title =
+			(meal.recipeId ? recipesById.get(meal.recipeId)?.title?.trim() : undefined) ||
+			meal.note?.trim();
 		const schedule = [meal.date, meal.slot].filter(Boolean).join(' ');
 		const base = `${schedule}${title ? `${schedule ? ' ' : ''}(${title})` : ''}`.trim() || meal.id;
 		baseLabels.set(meal.id, base);
@@ -3630,7 +3691,8 @@ function mergeKitchenStatesDetailed(
 	local: AppState,
 	remote: AppState,
 	prefer?: 'local' | 'remote',
-	forInternalSync = false
+	forInternalSync = false,
+	now: Date = new Date()
 ): { state: AppState; conflicts: DetailedConflict[] } {
 	const conflicts: DetailedConflict[] = [];
 	if (
@@ -3976,11 +4038,23 @@ function mergeKitchenStatesDetailed(
 			(stateInputsChanged || getPlanningInputsChanged()) &&
 			bothBranchesDiverged
 		) {
+			const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+			const todayKey = localDateKeyForSync(safeNow);
+			const uncheckedScopeKeys = new Set<string>();
+			for (const item of [...state.shopping, ...local.shopping, ...remote.shopping]) {
+				if (!item.checked && item.sourceKey) uncheckedScopeKeys.add(item.sourceKey);
+			}
 			const affectedScopes = new Set<string>();
 			let hasRangeScope = false;
 			for (const item of [...base.shopping, ...local.shopping, ...remote.shopping]) {
 				const parsed = parseValidMealPlanScope(item.sourceKey);
 				if (parsed) {
+					const isHistoricalCheckedRange =
+						parsed.kind === 'range' &&
+						parsed.endDate < todayKey &&
+						!uncheckedScopeKeys.has(parsed.sourceKey) &&
+						!state.meals.some((meal) => !meal.completedAt && scopeCoversDate(parsed, meal.date));
+					if (isHistoricalCheckedRange) continue;
 					affectedScopes.add(parsed.sourceKey);
 					if (parsed.kind === 'range') hasRangeScope = true;
 				}
@@ -4001,9 +4075,13 @@ function mergeKitchenStatesDetailed(
 					}
 				}
 			}
-			for (const scopeKey of [...affectedScopes].sort()) {
-				refreshMergedMealPlanScope(state, scopeKey);
-				reconciledScopes.add(scopeKey);
+			const sortedAffectedScopes = [...affectedScopes].sort();
+			if (sortedAffectedScopes.length === 1) {
+				refreshMergedMealPlanScope(state, sortedAffectedScopes[0]!, safeNow);
+				reconciledScopes.add(sortedAffectedScopes[0]!);
+			} else if (sortedAffectedScopes.length > 1) {
+				refreshMergedMealPlanScopes(state, sortedAffectedScopes, safeNow);
+				for (const scopeKey of sortedAffectedScopes) reconciledScopes.add(scopeKey);
 			}
 		}
 		for (const [sourceKey, branch] of refreshedMealPlanScopes) {
@@ -4027,9 +4105,10 @@ export function mergeKitchenStatesForSync(
 	base: AppState,
 	local: AppState,
 	remote: AppState,
-	prefer?: 'local' | 'remote'
+	prefer?: 'local' | 'remote',
+	now?: Date
 ): { state: AppState; conflicts: SyncConflict[] } {
-	const merged = mergeKitchenStatesDetailed(base, local, remote, prefer, true);
+	const merged = mergeKitchenStatesDetailed(base, local, remote, prefer, true, now);
 	return {
 		state: merged.state,
 		conflicts: merged.conflicts.map(({ path, local: mine, remote: theirs }) => ({
@@ -4045,9 +4124,10 @@ export function mergeKitchenStates(
 	base: AppState,
 	local: AppState,
 	remote: AppState,
-	prefer?: 'local' | 'remote'
+	prefer?: 'local' | 'remote',
+	now?: Date
 ): { state: AppState; conflicts: SyncConflict[] } {
-	const merged = mergeKitchenStatesDetailed(base, local, remote, prefer);
+	const merged = mergeKitchenStatesDetailed(base, local, remote, prefer, false, now);
 	return {
 		state: merged.state,
 		conflicts: merged.conflicts.map(({ path, local: mine, remote: theirs }) => ({
@@ -5241,7 +5321,9 @@ function mergePendingKitchenJournalImpl(
 		combined.push(remoteConflict);
 	}
 	const recipeIds = new Set(state.recipes.map((recipe) => recipe.id));
-	state.meals = normalizeMergedMeals(state.meals.filter((meal) => recipeIds.has(meal.recipeId)));
+	state.meals = normalizeMergedMeals(
+		state.meals.filter((meal) => !meal.recipeId || recipeIds.has(meal.recipeId))
+	);
 	return {
 		state,
 		conflicts: combined.map(({ path, local: mine, remote: theirs }) => ({

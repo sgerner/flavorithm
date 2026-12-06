@@ -2660,7 +2660,7 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 	const cookInvalidHtml = renderPageModal((api) => {
 		const meal = api.kitchen.meals[0];
 		api.cookingMealId = meal.id;
-		api.leftoverServings = meal.servings + 2;
+		api.leftoverServings = (meal.servings ?? 2) + 2;
 		api.modal = 'cookMeal';
 		api.formSubmitted = true;
 	});
