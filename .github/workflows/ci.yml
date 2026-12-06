@@ -40,6 +40,8 @@ jobs:
         run: npm run build
       - name: Build production container
         run: docker build --tag flavorithm:ci .
+      - name: Build Skynet updater container
+        run: docker build --file deploy/skynet/Dockerfile.updater --tag flavorithm-updater:ci deploy/skynet
       - name: Verify container readiness check
         run: |
           docker run --rm \
@@ -127,3 +129,231 @@ jobs:
             FLAVORITHM_PROXY_SHARED_SECRET="$sso_secret" \
             ORIGIN=https://kitchen.example.test \
             npm run test:sso
+      - name: Smoke-test Skynet updater container
+        run: |
+          work_dir="$(mktemp -d)"
+          server_pid=""
+          cleanup() {
+            if [ -n "$server_pid" ]; then
+              kill "$server_pid" >/dev/null 2>&1 || true
+              wait "$server_pid" 2>/dev/null || true
+            fi
+            docker run --rm \
+              --cap-drop ALL \
+              --cap-add DAC_OVERRIDE \
+              --cap-add FOWNER \
+              --security-opt no-new-privileges:true \
+              -v "$work_dir:/cleanup" \
+              flavorithm-updater:ci \
+              /bin/sh -eu -c 'find /cleanup -mindepth 1 -maxdepth 1 -exec rm -rf {} +' >/dev/null 2>&1 || true
+            rm -rf "$work_dir"
+          }
+          trap cleanup EXIT
+
+          docker run --rm \
+            --init \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=32m \
+            --tmpfs /root/.docker:rw,noexec,nosuid,size=32m,mode=0700 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            flavorithm-updater:ci \
+            /bin/sh -eu -c 'docker --version && docker compose version && git --version && curl --version | head -n 1 && jq --version'
+
+          mkdir -p "$work_dir/origin.git" "$work_dir/seed/deploy/skynet" "$work_dir/state" "$work_dir/mock-bin" "$work_dir/mock-state"
+          git init --bare --initial-branch=main "$work_dir/origin.git" >/dev/null
+          git init --initial-branch=main "$work_dir/seed" >/dev/null
+          git -C "$work_dir/seed" config user.name "CI Smoke"
+          git -C "$work_dir/seed" config user.email "ci@flavorithm.test"
+          cp compose.yml "$work_dir/seed/compose.yml"
+          cp deploy/skynet/compose.override.yml "$work_dir/seed/deploy/skynet/compose.override.yml"
+          cp deploy/skynet/Dockerfile.updater "$work_dir/seed/deploy/skynet/Dockerfile.updater"
+          cp deploy/skynet/update.sh "$work_dir/seed/deploy/skynet/update.sh"
+          chmod 0755 "$work_dir/seed/deploy/skynet/update.sh"
+          printf 'v1\n' > "$work_dir/seed/release.txt"
+          git -C "$work_dir/seed" add .
+          git -C "$work_dir/seed" commit -m "Initial release" >/dev/null
+          initial_sha="$(git -C "$work_dir/seed" rev-parse HEAD)"
+          git -C "$work_dir/seed" push "$work_dir/origin.git" HEAD:refs/heads/main >/dev/null 2>&1
+
+          git clone "$work_dir/origin.git" "$work_dir/app" >/dev/null 2>&1
+          printf 'ORIGIN=https://eat.flavorithm.test\n' > "$work_dir/app/.env"
+
+          printf 'v2\n' > "$work_dir/seed/release.txt"
+          git -C "$work_dir/seed" add release.txt
+          git -C "$work_dir/seed" commit -m "Candidate release" >/dev/null
+          target_sha="$(git -C "$work_dir/seed" rev-parse HEAD)"
+          git -C "$work_dir/seed" push "$work_dir/origin.git" HEAD:refs/heads/main >/dev/null 2>&1
+
+          initial_image="sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          next_image="sha256:2222222222222222222222222222222222222222222222222222222222222222"
+          printf '%s\n%s\n' "$initial_sha" "$initial_image" > "$work_dir/state/deployed-state"
+          printf '%s\n' "$initial_image" > "$work_dir/mock-state/current-image"
+
+          cat > "$work_dir/mock-bin/docker" <<'EOF'
+          #!/bin/sh
+          set -eu
+          printf '%s\n' "$*" >> /mock-state/docker.log
+          find_compose_subcmd() {
+            shift
+            while [ "$#" -gt 0 ]; do
+              case "$1" in
+                -p|-f|--project-name|--file|--env-file|--profile|--project-directory)
+                  shift 2
+                  ;;
+                -*)
+                  shift
+                  ;;
+                *)
+                  printf '%s' "$1"
+                  return 0
+                  ;;
+              esac
+            done
+            return 1
+          }
+          if [ "${1:-}" = "compose" ]; then
+            subcmd="$(find_compose_subcmd "$@" || true)"
+            case "$subcmd" in
+              config)
+                exec /usr/local/bin/docker "$@"
+                ;;
+              build)
+                exit 0
+                ;;
+              up)
+                printf '%s\n' "$MOCK_NEXT_IMAGE" > /mock-state/current-image
+                exit 0
+                ;;
+              *)
+                printf 'unexpected docker compose invocation: %s\n' "$*" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          case "${1:-}" in
+            inspect)
+              case "${3:-}" in
+                *Health*) printf 'healthy\n' ;;
+                *Image*) cat /mock-state/current-image ;;
+                *) exit 1 ;;
+              esac
+              ;;
+            tag)
+              exit 0
+              ;;
+            *)
+              printf 'unexpected docker invocation: %s\n' "$*" >&2
+              exit 1
+              ;;
+          esac
+          EOF
+          chmod 0755 "$work_dir/mock-bin/docker"
+
+          TARGET_SHA="$target_sha" PORT_FILE="$work_dir/api.port" node -e '
+            const { writeFileSync } = require("node:fs");
+            const { createServer } = require("node:http");
+            const sha = process.env.TARGET_SHA;
+            const body = JSON.stringify({
+              total_count: 2,
+              workflow_runs: [
+                ".github/workflows/ci.yml",
+                ".github/workflows/security.yml"
+              ].map((path, i) => ({
+                id: 1001 + i,
+                path,
+                head_sha: sha,
+                event: "push",
+                head_branch: "main",
+                run_number: 1,
+                run_attempt: 1,
+                status: "completed",
+                conclusion: "success",
+                head_repository: { full_name: "sgerner/flavorithm", fork: false }
+              }))
+            });
+            const server = createServer((req, res) => {
+              const url = new URL(req.url || "/", "http://127.0.0.1");
+              if (
+                url.pathname === "/repos/sgerner/flavorithm/actions/runs" &&
+                url.searchParams.get("head_sha") === sha &&
+                url.searchParams.get("event") === "push" &&
+                url.searchParams.get("branch") === "main"
+              ) {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(body);
+                return;
+              }
+              res.writeHead(404);
+              res.end("not found");
+            });
+            server.listen(0, "127.0.0.1", () => {
+              writeFileSync(process.env.PORT_FILE, String(server.address().port));
+            });
+          ' &
+          server_pid=$!
+          for _ in $(seq 1 50); do
+            [ -s "$work_dir/api.port" ] && break
+            sleep 0.1
+          done
+          if [ ! -s "$work_dir/api.port" ]; then
+            printf 'Local GitHub API mock server did not write a port\n' >&2
+            exit 1
+          fi
+          api_port="$(cat "$work_dir/api.port")"
+
+          if ! updater_output="$(
+            docker run --rm \
+              --init \
+              --network host \
+              --read-only \
+              --tmpfs /tmp:rw,noexec,nosuid,size=32m \
+              --tmpfs /root/.docker:rw,noexec,nosuid,size=32m,mode=0700 \
+              --cap-drop ALL \
+              --cap-add DAC_OVERRIDE \
+              --cap-add FOWNER \
+              --security-opt no-new-privileges:true \
+              -w /app \
+              -v "$work_dir/app:/app" \
+              -v "$work_dir/state:/state" \
+              -v "$work_dir/origin.git:/origin.git:ro" \
+              -v "$work_dir/mock-bin:/mock-bin:ro" \
+              -v "$work_dir/mock-state:/mock-state" \
+              -e PATH=/mock-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+              -e MOCK_NEXT_IMAGE="$next_image" \
+              -e FLAVORITHM_UPDATE_INTERVAL_SECONDS=0 \
+              -e FLAVORITHM_UPDATE_COMMAND_TIMEOUT_SECONDS=30 \
+              -e FLAVORITHM_UPDATE_BRANCH=main \
+              -e FLAVORITHM_UPDATE_REPO_URL=https://github.com/sgerner/flavorithm.git \
+              -e FLAVORITHM_GITHUB_API_URL="http://127.0.0.1:$api_port" \
+              -e FLAVORITHM_HEALTH_MAX_ATTEMPTS=2 \
+              -e FLAVORITHM_HEALTH_INTERVAL_SECONDS=0 \
+              -e FLAVORITHM_UPDATE_MAX_POLLS=1 \
+              -e GIT_CONFIG_COUNT=2 \
+              -e GIT_CONFIG_KEY_0=url./origin.git.insteadOf \
+              -e GIT_CONFIG_VALUE_0=https://github.com/sgerner/flavorithm.git \
+              -e GIT_CONFIG_KEY_1=safe.directory \
+              -e GIT_CONFIG_VALUE_1=/origin.git \
+              flavorithm-updater:ci \
+              /bin/sh /app/deploy/skynet/update.sh 2>&1
+          )"; then
+            printf '%s\n' "$updater_output" >&2
+            exit 1
+          fi
+          printf '%s\n' "$updater_output"
+          printf '%s\n' "$updater_output" | grep -Fq "[flavorithm-updater] Deploying verified commit $target_sha (last successful deploy: $initial_sha)."
+          printf '%s\n' "$updater_output" | grep -Fq "[flavorithm-updater] Flavorithm updated successfully ($target_sha)."
+          [ "$(git -C "$work_dir/app" -c safe.directory="$work_dir/app" rev-parse HEAD)" = "$target_sha" ]
+          deployed_state="$(
+            docker run --rm \
+              --cap-drop ALL \
+              --cap-add DAC_OVERRIDE \
+              --security-opt no-new-privileges:true \
+              -v "$work_dir/state:/state:ro" \
+              flavorithm-updater:ci \
+              /bin/sh -eu -c 'test ! -e /state/rollback-pending && test ! -e /state/failed-sha && cat /state/deployed-state'
+          )"
+          [ "$deployed_state" = "$(printf '%s\n%s' "$target_sha" "$next_image")" ]
+          grep -Fq 'compose -p flavorithm -f /app/compose.yml -f /app/deploy/skynet/compose.override.yml config --quiet' "$work_dir/mock-state/docker.log"
+          grep -Fq 'compose -p flavorithm -f /app/compose.yml -f /app/deploy/skynet/compose.override.yml build --pull flavorithm' "$work_dir/mock-state/docker.log"
+          grep -Fq 'compose -p flavorithm -f /app/compose.yml -f /app/deploy/skynet/compose.override.yml up -d --no-deps flavorithm' "$work_dir/mock-state/docker.log"
