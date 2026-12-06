@@ -53,6 +53,7 @@
 			configured: boolean;
 			mode: string;
 			hostAdmin?: boolean;
+			hostShared?: boolean;
 			host?: { model: string } | null;
 			safeReason?: string;
 			accounts: Account[];
@@ -290,8 +291,13 @@
 	<div class="device-login">
 		<h4>Host AI administration</h4>
 		<p class="muted">
-			Use one Codex connection and model for this admin account, or for every signed-in account when
-			<code>FLAVORITHM_HOST_AI_SHARED=true</code>.
+			{#if chatGPT.hostShared}
+				Shared with every signed-in account on this server by default. Individual cooks can still
+				choose a personal AI connection.
+			{:else}
+				Active for this admin account only. The server operator can enable server-wide sharing in
+				host configuration so every signed-in account can use this connection.
+			{/if}
 		</p>
 		{#if chatGPT.host}<p>Host connection enabled · {chatGPT.host.model}</p>
 			<button

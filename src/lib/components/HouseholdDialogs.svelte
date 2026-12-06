@@ -11,7 +11,9 @@
 
 	const inviteExpiryFormatter = new Intl.DateTimeFormat('en', {
 		month: 'short',
-		day: 'numeric'
+		day: 'numeric',
+		hour: 'numeric',
+		minute: '2-digit'
 	});
 
 	export type HouseholdMemberItem = {
@@ -40,6 +42,9 @@
 		householdBusy = false,
 		busy = false,
 		inviteCode = '',
+		inviteCopied = false,
+		confirmCloseUncopiedInvite = false,
+		inviteGuardBannerEl = $bindable<HTMLDivElement | undefined>(undefined),
 		memberToRemove = null,
 		joinCodeError = '',
 		error = '',
@@ -50,6 +55,8 @@
 		onRevokeInvite,
 		onCreateInvite,
 		onCopyInvite,
+		onKeepInviteOpen = () => {},
+		onCloseWithoutCopyingInvite = () => {},
 		onJoin,
 		onConfirmJoin,
 		onDiscardAndJoin = () => {},
@@ -72,6 +79,9 @@
 		householdBusy?: boolean;
 		busy?: boolean;
 		inviteCode?: string;
+		inviteCopied?: boolean;
+		confirmCloseUncopiedInvite?: boolean;
+		inviteGuardBannerEl?: HTMLDivElement;
 		memberToRemove?: HouseholdMemberItem | null;
 		joinCodeError?: string;
 		error?: string;
@@ -82,6 +92,8 @@
 		onRevokeInvite: (inviteId: string) => void;
 		onCreateInvite: () => void;
 		onCopyInvite: () => void;
+		onKeepInviteOpen?: () => void;
+		onCloseWithoutCopyingInvite?: () => void;
 		onJoin: (event: SubmitEvent) => void;
 		onConfirmJoin: () => void;
 		onDiscardAndJoin?: () => void;
@@ -195,13 +207,48 @@
 			{#if inviteCode}
 				<div class="invite-code">
 					<code>{inviteCode}</code><button
+						type="button"
 						class="icon-button"
-						aria-label="Copy invitation"
+						aria-label={inviteCopied ? 'Invitation copied' : 'Copy invitation'}
 						aria-describedby="household-invite-help"
 						onclick={onCopyInvite}><Copy size={17} /></button
 					>
 				</div>
-				<p class="field-help" id="household-invite-help">Share privately. This code works once.</p>
+				<p class="field-help" id="household-invite-help">
+					{inviteCopied
+						? 'Invite code copied. Share privately—this one-time code won’t be shown again after closing.'
+						: 'Copy and share privately before closing. This one-time code works once and won’t be shown again.'}
+				</p>
+				{#if confirmCloseUncopiedInvite && !inviteCopied}
+					<div
+						class="unsynced-exit-confirm"
+						role="alert"
+						tabindex="-1"
+						bind:this={inviteGuardBannerEl}
+					>
+						<p>
+							You haven’t copied this one-time invitation code yet. Closing Your household hides it
+							permanently.
+						</p>
+						<div class="unsynced-exit-actions">
+							<button type="button" class="secondary" onclick={onCopyInvite}
+								><Copy size={16} aria-hidden="true" /> Copy invitation</button
+							><button
+								type="button"
+								class="secondary"
+								use:focusHandoff={{
+									target: '.invite-code .icon-button',
+									fallback: '.dialog-close'
+								}}
+								onclick={onKeepInviteOpen}>Keep open</button
+							><button
+								type="button"
+								class="primary danger-action"
+								onclick={onCloseWithoutCopyingInvite}>Close without copying</button
+							>
+						</div>
+					</div>
+				{/if}
 			{/if}
 		</section>
 	{:else}
