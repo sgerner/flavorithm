@@ -2,7 +2,6 @@ import { randomBytes, scrypt as scryptCallback } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { pathToFileURL } from 'node:url';
 
 const usage =
 	'Usage: npm run auth:reset-password -- --email <user@example.com> [--db /path/to/flavorithm.sqlite] [--password-stdin]';
@@ -248,11 +247,6 @@ export async function resetLocalUserPasswordInDatabase(databasePath, emailInput,
 	}
 }
 
-function isDirectExecution() {
-	const entry = process.argv[1];
-	return Boolean(entry && import.meta.url === pathToFileURL(resolve(entry)).href);
-}
-
 async function main() {
 	const { email, databasePath, passwordStdin } = parseArguments(process.argv.slice(2));
 	if (passwordStdin) {
@@ -272,7 +266,7 @@ async function main() {
 	console.log(`Generated password (shown once): ${generated}`);
 }
 
-if (isDirectExecution()) {
+if (import.meta.main) {
 	main().catch((error) => {
 		console.error(error instanceof Error ? error.message : error);
 		process.exitCode = 1;
