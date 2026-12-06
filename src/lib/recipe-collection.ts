@@ -1,4 +1,5 @@
 import { COVER_PATH } from '#lib/cover-upload.ts';
+import { evaluateRecipeConflicts, hasActiveDietaryRestrictions } from '#lib/discovery.ts';
 import { formatRecipeQuantity } from '#lib/domain.ts';
 import { validateRecipeDraftFields } from '#lib/form-validation.ts';
 import { prefersReducedMotion } from '#lib/motion.ts';
@@ -484,22 +485,40 @@ export function sortRecipes(
 		rank?: (items: Recipe[]) => Recipe[];
 	}
 ): Recipe[] {
-	if (sort === 'recommended') {
-		return options?.rank ? options.rank(recipes) : [...recipes];
+	if (sort === 'recommended' && options?.rank) {
+		return options.rank(recipes);
 	}
-	if (sort === 'recent') {
+	const preferences = options?.preferences;
+	const checkConflicts = Boolean(preferences && hasActiveDietaryRestrictions(preferences));
+	if ((sort === 'recent' || sort === 'recommended') && !checkConflicts) {
 		return [...recipes];
 	}
-	const indexed = recipes.map((recipe, index) => ({ recipe, index }));
+	const indexed = recipes.map((recipe, index) => ({
+		recipe,
+		index,
+		conflict:
+			checkConflicts && preferences && evaluateRecipeConflicts(recipe, preferences).hasConflict
+				? 1
+				: 0
+	}));
+	if (sort === 'recent' || sort === 'recommended') {
+		return indexed
+			.sort((a, b) => a.conflict - b.conflict || a.index - b.index)
+			.map(({ recipe }) => recipe);
+	}
 	if (sort === 'title') {
 		return indexed
-			.sort((a, b) => compareRecipeTitles(a.recipe, b.recipe) || a.index - b.index)
+			.sort(
+				(a, b) =>
+					a.conflict - b.conflict || compareRecipeTitles(a.recipe, b.recipe) || a.index - b.index
+			)
 			.map(({ recipe }) => recipe);
 	}
 	if (sort === 'time') {
 		return indexed
 			.sort(
 				(a, b) =>
+					a.conflict - b.conflict ||
 					a.recipe.time - b.recipe.time ||
 					compareRecipeTitles(a.recipe, b.recipe) ||
 					a.index - b.index
@@ -509,8 +528,9 @@ export function sortRecipes(
 	return indexed
 		.sort(
 			(a, b) =>
-				effectiveRecipeRating(b.recipe, options?.preferences) -
-					effectiveRecipeRating(a.recipe, options?.preferences) ||
+				a.conflict - b.conflict ||
+				effectiveRecipeRating(b.recipe, preferences) -
+					effectiveRecipeRating(a.recipe, preferences) ||
 				compareRecipeTitles(a.recipe, b.recipe) ||
 				a.index - b.index
 		)
@@ -1475,7 +1495,9 @@ export function applyEditedRecipe(
 	}
 	const nextRecipes = !live
 		? insertRecipes(recipes, [result.recipe])
-		: recipes.map((item) => (item.id === result.recipe.id ? result.recipe : item));
+		: !live.saved && result.recipe.saved
+			? [result.recipe, ...recipes.filter((item) => item.id !== result.recipe.id)]
+			: recipes.map((item) => (item.id === result.recipe.id ? result.recipe : item));
 	return { ...result, recipes: nextRecipes };
 }
 

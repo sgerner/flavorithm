@@ -8796,8 +8796,14 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 			}
 		}
 
-		// 4. Cross-view badge handoff from Meal planner clears stale query, filter, hideConflictingRecipes, and priorityPantryIds
+		// 4. Cross-view badge handoff from Meal planner records horizontal scroll, clears stale query, filter, hideConflictingRecipes, and priorityPantryIds
+		const plannerDates = api.week.map((day) => api.dateKey(day));
+		const plannerGrid = createMockMobileCalendarGrid(plannerDates, 0);
+		api.setCalendarGridForTest(plannerGrid);
 		api.page = 'planner';
+		svelteClient.flush();
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		plannerGrid.scrollLeft = 1392;
 		api.query = 'stale-search-term';
 		api.filter = 'High protein';
 		api.hideConflictingRecipes = true;
@@ -8807,6 +8813,7 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 
 		api.applyTagBadge('stew', true);
 		svelteClient.flush();
+		assert.equal(api.getPlannerScrollMapForTest().get(0), 1392);
 		assert.equal(api.page, 'discover');
 		assert.equal(api.query, '');
 		assert.equal(api.filter, 'For you');
@@ -8817,6 +8824,41 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 			api.recipes.map((r) => r.id),
 			['r-mid']
 		);
+
+		// 4b. Recipe collection (page === 'saved') demotes Vegan conflicts in Title (A-Z) and filters + announces on Hide conflicts
+		api.resetRecipeFilters();
+		const starterChicken = {
+			...structuredClone(dataMod.seedRecipes.find((r) => r.id === 'lemon-herb-chicken')!),
+			saved: true
+		};
+		const starterTofu = {
+			...structuredClone(dataMod.seedRecipes.find((r) => r.id === 'maple-chili-tofu')!),
+			saved: true
+		};
+		api.kitchen.preferences.diet = 'vegan';
+		api.kitchen.preferences.allergies = '';
+		api.kitchen.recipes = [starterChicken, starterTofu];
+		api.page = 'saved';
+		api.setViewSort('saved', 'title');
+		svelteClient.flush();
+		assert.deepEqual(
+			api.recipes.map((r) => r.title),
+			['Maple-chili tofu & crunchy broccoli', 'Lemon-herb chicken & crispy potatoes']
+		);
+		api.hideConflictingRecipes = true;
+		api.announceRecipeFilter(false);
+		svelteClient.flush();
+		assert.equal(api.activeRecipeFilters, true);
+		assert.deepEqual(
+			api.recipes.map((r) => r.title),
+			['Maple-chili tofu & crunchy broccoli']
+		);
+		assert.equal(api.statusAnnouncement, '1 saved recipe shown.');
+		api.hideConflictingRecipes = false;
+		api.kitchen.preferences.diet = 'none';
+		api.kitchen.preferences.allergies = 'shellfish';
+		api.kitchen.recipes = [{ ...rMid, saved: true }, rOld, { ...rConflict, saved: false }];
+		svelteClient.flush();
 
 		// 5. Generate stages a review batch and clears stale browse filters without saving it early.
 		api.user = {
