@@ -98,18 +98,26 @@ export function formatShoppingStatus(
 	visibleCount: number,
 	totalCount: number,
 	checkedCount: number,
-	filter: string
+	filter: string,
+	sourceLabel?: string
 ): string {
+	const cleanSource = sourceLabel?.trim();
 	if (totalCount === 0) {
 		return 'Your shopping list is empty.';
 	}
 	if (visibleCount === 0) {
-		return `All ${checkedCount} ${checkedCount === 1 ? 'item' : 'items'} purchased.`;
+		return cleanSource
+			? `All ${checkedCount} ${checkedCount === 1 ? 'item' : 'items'} purchased in ${cleanSource}.`
+			: `All ${checkedCount} ${checkedCount === 1 ? 'item' : 'items'} purchased.`;
 	}
 	if (filter === 'unpurchased') {
-		return `${visibleCount} unpurchased ${visibleCount === 1 ? 'item' : 'items'} shown.`;
+		return cleanSource
+			? `${visibleCount} unpurchased ${visibleCount === 1 ? 'item' : 'items'} shown for ${cleanSource}.`
+			: `${visibleCount} unpurchased ${visibleCount === 1 ? 'item' : 'items'} shown.`;
 	}
-	return `${visibleCount} shopping ${visibleCount === 1 ? 'item' : 'items'} shown.`;
+	return cleanSource
+		? `${visibleCount} shopping ${visibleCount === 1 ? 'item' : 'items'} shown for ${cleanSource}.`
+		: `${visibleCount} shopping ${visibleCount === 1 ? 'item' : 'items'} shown.`;
 }
 
 export function formatWebSearchStatus(count: number): string {
