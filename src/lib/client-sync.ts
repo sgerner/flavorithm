@@ -50,13 +50,6 @@ import {
 	writePendingOwned
 } from '#lib/offline-sync.ts';
 
-type StorageLike = {
-	getItem(key: string): string | null;
-	setItem(key: string, value: string): void;
-	removeItem(key: string): void;
-	key?(index: number): string | null;
-	readonly length?: number;
-};
 export {
 	clearDetachedHouseholdRecovery,
 	detachHouseholdStorage,
@@ -64,6 +57,13 @@ export {
 	purgeHouseholdStorage,
 	readDetachedHouseholdRecovery,
 	type DetachedHouseholdRecovery
+};
+type StorageLike = {
+	getItem(key: string): string | null;
+	setItem(key: string, value: string): void;
+	removeItem(key: string): void;
+	key?(index: number): string | null;
+	readonly length?: number;
 };
 type SessionStorageLike = {
 	getItem(key: string): string | null;

@@ -1,8 +1,8 @@
 import { HOST_CONNECTION_ID } from './ai-connections.ts';
 import { createInitialState, defaultPreferences, themes } from './data.ts';
-import { COVER_PATH, MAX_RECIPES } from './domain.ts';
 import { backfillSampleData, clearSampleData } from './kitchen-workflows.ts';
 import { readPendingJournal } from './offline-sync.ts';
+import { COVER_PATH, MAX_RECIPES } from './domain.ts';
 import type {
 	AppState,
 	Ingredient,

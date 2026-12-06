@@ -1097,6 +1097,34 @@ test('parsePastedSteps and applyPastedSteps split numbered and bulleted steps, s
 		}),
 		true
 	);
+
+	// Single-pass decoding preserves literal encoded angle brackets in both parsePastedSteps and applyPastedSteps
+	const encodedTagsPaste =
+		'For the crust:\n1. Keep &lt;b&gt;crispy&lt;/b&gt; edges &amp; bake < 425°F.';
+	assert.deepEqual(parsePastedSteps(encodedTagsPaste), [
+		'Keep <b>crispy</b> edges & bake < 425°F.'
+	]);
+	assert.deepEqual(applyPastedSteps([''], encodedTagsPaste, { stepSections: [''] }), {
+		ok: true,
+		steps: ['Keep <b>crispy</b> edges & bake < 425°F.'],
+		stepSections: ['For the crust'],
+		firstInsertedIndex: 0
+	});
+
+	// Unclosed 20,000-character HTML step paste completes in linear time
+	const unclosedStepPaste = `1. Simmer sauce <span ${' '.repeat(19_980)}`;
+	const pasteStart = performance.now();
+	const unclosedPasteResult = applyPastedSteps([''], unclosedStepPaste);
+	const unclosedParsedSteps = parsePastedSteps(unclosedStepPaste);
+	assert.ok(
+		performance.now() - pasteStart < 200,
+		'expected linear-time applyPastedSteps and parsePastedSteps on 20,000-char unclosed HTML input'
+	);
+	assert.equal(unclosedPasteResult.ok, true);
+	if (unclosedPasteResult.ok) {
+		assert.deepEqual(unclosedPasteResult.steps, ['Simmer sauce <span']);
+	}
+	assert.deepEqual(unclosedParsedSteps, ['Simmer sauce <span']);
 });
 
 test('hasRecipeEditorChanges and validateRecipeDraft handle sourceName and source URL validation, dirty tracking, and undefined normalization', () => {
