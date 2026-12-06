@@ -114,6 +114,7 @@ test('responsive CSS keeps recipe badges, section headings, and page-heading des
 		(rule) => rule.media === null && rule.selector === '.recipe-card .recipe-tags'
 	);
 	assert.ok(desktopCardTags);
+	assert.match(desktopCardTags.body, /position\s*:\s*static\b/);
 	assert.doesNotMatch(desktopCardTags.body, /position\s*:\s*absolute\b/);
 	assert.doesNotMatch(
 		desktopCardTags.body,
@@ -296,7 +297,7 @@ test('Discover and Saved cards expose clean h2 headings and reflowed tag chips i
 	const kickerIndex = cardMarkup.indexOf('<div class="recipe-kicker">');
 	const titleIndex = cardMarkup.indexOf('class="recipe-title"');
 	const descriptionIndex = cardMarkup.indexOf('<p>{recipe.description}</p>');
-	const tagsIndex = cardMarkup.indexOf('<ul class="recipe-tags">');
+	const tagsIndex = cardMarkup.indexOf('class="recipe-tags"');
 	const metaIndex = cardMarkup.indexOf('<div class="recipe-meta">');
 	assert.ok(
 		infoIndex !== -1 &&
@@ -310,7 +311,7 @@ test('Discover and Saved cards expose clean h2 headings and reflowed tag chips i
 	assert.match(cardMarkup, /class="cuisine-badge"/);
 	assert.match(
 		cardMarkup,
-		/\{#if recipe\.hidden \|\| recipe\.tags\.length\}<ul class="recipe-tags">[\s\S]*?\{#if recipe\.hidden\}<li class="recipe-badge">Hidden<\/li>\{\/if\}[\s\S]*?\{#each recipe\.tags as tag(?:,\s*\w+)?\}<li>[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?class="recipe-badge"[\s\S]*?>\{tag\}<\/button\s*>[\s\S]*?<\/li>\{\/each\}[\s\S]*?<\/ul>\{\/if\}/
+		/\{#if recipe\.hidden \|\| recipe\.tags\.length\}<ul[\s\S]*?class="recipe-tags"[\s\S]*?>[\s\S]*?\{#if recipe\.hidden\}<li class="recipe-badge">Hidden<\/li>\{\/if\}[\s\S]*?\{#each tagDisplay\.visible as entry[\s\S]*?\}<li>[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?class="recipe-badge"[\s\S]*?>\{entry\.tag\}<\/button\s*>[\s\S]*?<\/li>\{\/each\}[\s\S]*?\{#if tagDisplay\.hasOverflow\}<li>[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?class="recipe-badge recipe-tags-toggle"[\s\S]*?<\/button\s*>[\s\S]*?<\/li>\{\/if\}[\s\S]*?<\/ul>\{\/if\}/
 	);
 });
 
