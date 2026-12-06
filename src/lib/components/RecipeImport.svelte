@@ -35,6 +35,7 @@
 		clearImportSourceInPlace,
 		emptyImportSession,
 		isReviewingImportDraft,
+		MAX_IMPORT_ADJUSTMENTS_LENGTH,
 		snapshotImportForCaptureUndo,
 		type ImportSession,
 		type PreparedImportDraftApplication
@@ -67,7 +68,7 @@
 		shouldOpenDraftNutrition,
 		validateRecipeDraft
 	} from '#lib/recipe-draft.ts';
-	import { extractRecipeUrlFromText } from '#lib/recipe-scraper.ts';
+	import { extractRecipeUrlFromText, hasOnlyAttributedSourceUrl } from '#lib/recipe-scraper.ts';
 	import type { Recipe } from '#lib/types.ts';
 	import FormField from './FormField.svelte';
 	let {
@@ -96,7 +97,7 @@
 		visionSupported?: boolean;
 		owner?: string;
 		capture: (
-			input: { url?: string; prompt: string; image?: string },
+			input: { url?: string; prompt: string; adjustments?: string; image?: string },
 			signal: AbortSignal
 		) => Promise<{ recipe: Recipe; assumptions: string[] } | null>;
 		save: (recipe: Recipe) => void;
@@ -172,6 +173,7 @@
 		const trimmed = session.text.trim();
 		if (!trimmed) return '';
 		if (STANDALONE_LINK_PATTERN.test(trimmed)) return trimmed;
+		if (hasOnlyAttributedSourceUrl(trimmed)) return '';
 		const extracted = extractRecipeUrlFromText(trimmed);
 		return !extracted.hasUnsupportedScheme && extracted.urlCount === 1 && extracted.url
 			? extracted.url
@@ -208,6 +210,7 @@
 		const trimmedText = session.text.trim();
 		if (!trimmedText) return false;
 		if (STANDALONE_LINK_PATTERN.test(trimmedText)) return !validateRecipeLink(trimmedText);
+		if (hasOnlyAttributedSourceUrl(trimmedText)) return false;
 		const extracted = extractRecipeUrlFromText(trimmedText);
 		return (
 			!extracted.hasUnsupportedScheme &&
@@ -809,13 +812,14 @@
 	}
 	async function runCapture() {
 		const url = session.url.trim();
+		const adjustments = (session.adjustments ?? '').trim().slice(0, MAX_IMPORT_ADJUSTMENTS_LENGTH);
 		if (
 			busy ||
 			reading ||
 			voiceBlocking ||
 			voiceRetained ||
 			!alive ||
-			(!url && !session.text.trim() && !session.photo)
+			(!url && !session.text.trim() && !adjustments && !session.photo)
 		)
 			return;
 		dropUrlError = '';
@@ -852,6 +856,7 @@
 				{
 					...(url ? { url } : {}),
 					prompt: targetSession.text,
+					...(adjustments ? { adjustments } : {}),
 					...(targetSession.photo ? { image: targetSession.photo } : {})
 				},
 				currentController.signal
@@ -1177,7 +1182,7 @@
 			</FormField>
 			<FormField
 				id="import-recipe-text"
-				label="Recipe text or notes"
+				label="Recipe text"
 				helpIds={['import-source-help', showLinkFallbackHelp ? 'import-link-help' : undefined]}
 				error={textError}
 				errorId={!textError && error && !session.url.trim() ? 'import-capture-error' : undefined}
@@ -1194,7 +1199,27 @@
 						onpaste={paste}
 						maxlength="20000"
 						rows="6"
-						placeholder={'Paste recipe text or notes for a linked page…\n\nOr try: chickpeas, tomatoes, spinach. Make a quick dinner for two.'}
+						placeholder={'Paste a full recipe or rough ingredient notes…\n\nOr try: chickpeas, tomatoes, spinach. Make a quick dinner for two.'}
+						readonly={busy}
+						{...field}></textarea>
+				{/snippet}
+			</FormField>
+			<FormField
+				id="import-recipe-adjustments"
+				label="Changes for AI (optional)"
+				helpIds={['import-source-help']}
+			>
+				{#snippet children(field)}
+					<textarea
+						value={session.adjustments ?? ''}
+						oninput={(e) => {
+							session.adjustments = e.currentTarget.value;
+							onedit?.();
+							if (error) error = '';
+						}}
+						maxlength={MAX_IMPORT_ADJUSTMENTS_LENGTH}
+						rows="2"
+						placeholder="Make it vegan, halve for 2 servings, swap chicken for crispy tofu…"
 						readonly={busy}
 						{...field}></textarea>
 				{/snippet}
@@ -1226,7 +1251,7 @@
 					use:busyAction={busy || reading || voiceBusy || scanBusy}
 					><Mic size={18} />Use voice</button
 				>
-				{#if session.url || session.text || session.photo}<button
+				{#if session.url || session.text || session.adjustments || session.photo}<button
 						type="button"
 						class="text-button"
 						use:busyAction={busy || reading || voiceBlocking}
@@ -1288,7 +1313,11 @@
 			<button
 				class="primary full"
 				type="submit"
-				disabled={voiceRetained || (!session.url.trim() && !session.text.trim() && !session.photo)}
+				disabled={voiceRetained ||
+					(!session.url.trim() &&
+						!session.text.trim() &&
+						!(session.adjustments ?? '').trim() &&
+						!session.photo)}
 				use:busyAction={busy || reading || voiceBlocking}
 				aria-busy={busy}
 				>{busy ? 'Making your draft…' : retryAvailable ? 'Try again' : 'Create recipe draft'}<Check
