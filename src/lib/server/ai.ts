@@ -1,5 +1,16 @@
-import { chatGPTResponse, listChatGPTModels, unwrapCatalogFetcher } from './chatgpt-inference.ts';
+import {
+	chatGPTResponse,
+	evictChatGPTModelCatalog,
+	getWrappedCatalogTransport,
+	listChatGPTModels,
+	registerChatGPTCatalogEvictor,
+	unwrapCatalogFetcher,
+	type WrappedCatalogTransport
+} from './chatgpt-inference.ts';
+import { createHash } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
+
+export { evictChatGPTModelCatalog };
 import { request as httpsRequest, type RequestOptions } from 'node:https';
 import { isIP } from 'node:net';
 import { z } from 'zod';
@@ -928,6 +939,8 @@ export function validateAIRequest(
 
 export type ChatGPTConnectionContext = {
 	accessToken: string;
+	userId?: string;
+	accountId?: string;
 	codex?: boolean;
 	catalogFetcher?: Fetcher;
 };
@@ -1102,31 +1115,265 @@ export function enrichChatGPTModelCatalog<
 	return accountCatalog;
 }
 
+type RawChatGPTModelCatalog = Awaited<ReturnType<typeof listChatGPTModels>>;
+
+export type ChatGPTModelCatalogOptions = {
+	userId?: string;
+	accountId?: string;
+	codex?: boolean;
+	refresh?: boolean;
+};
+
+type ChatGPTCatalogCacheEntry = {
+	readonly userId?: string;
+	readonly accountId?: string;
+	readonly pending: Promise<RawChatGPTModelCatalog>;
+	resolved?: RawChatGPTModelCatalog;
+	readonly expiresAt: number;
+};
+
+const CHATGPT_MODEL_CATALOG_TTL_MS = 15 * 60 * 1000;
+const CHATGPT_MODEL_CATALOG_MAX_ENTRIES = 256;
+let chatgptCatalogCache = new WeakMap<Fetcher, Map<string, ChatGPTCatalogCacheEntry>>();
+const activeChatGPTCatalogMaps = new Set<WeakRef<Map<string, ChatGPTCatalogCacheEntry>>>();
+
+function clearChatGPTCatalogEntries(userId?: string, accountId?: string): void {
+	if (userId === undefined && accountId === undefined) {
+		for (const ref of activeChatGPTCatalogMaps) {
+			ref.deref()?.clear();
+		}
+		activeChatGPTCatalogMaps.clear();
+		chatgptCatalogCache = new WeakMap();
+		return;
+	}
+	for (const ref of activeChatGPTCatalogMaps) {
+		const map = ref.deref();
+		if (!map) {
+			activeChatGPTCatalogMaps.delete(ref);
+			continue;
+		}
+		for (const [key, entry] of map) {
+			if (entry.userId === userId && (accountId === undefined || entry.accountId === accountId)) {
+				map.delete(key);
+			}
+		}
+	}
+}
+
+registerChatGPTCatalogEvictor(clearChatGPTCatalogEntries);
+
+function cloneChatGPTModelCatalog(catalog: RawChatGPTModelCatalog): RawChatGPTModelCatalog {
+	return {
+		providers: catalog.providers.map((provider) => ({
+			...provider,
+			models: provider.models.map((model) => ({
+				...model,
+				...(model.reasoning
+					? {
+							reasoning: {
+								...model.reasoning,
+								efforts: [...model.reasoning.efforts]
+							}
+						}
+					: {})
+			}))
+		}))
+	};
+}
+
+function unwrapAccountCatalogTransport(
+	accountFetcher: Fetcher,
+	codexHint?: boolean
+): {
+	baseFetcher: Fetcher;
+	cacheFetcherKey: Fetcher;
+	transportId: string;
+	upstreamFetcher: Fetcher;
+} {
+	let current = accountFetcher;
+	let transport: WrappedCatalogTransport | undefined;
+	for (let depth = 0; depth < 8; depth += 1) {
+		transport ??= getWrappedCatalogTransport(current);
+		const next = underlyingFetchers.get(current) ?? unwrapCatalogFetcher(current);
+		if (!next || next === current) break;
+		current = next;
+	}
+	const baseFetcher = unwrapBaseFetcher(accountFetcher);
+	const cacheFetcherKey = publicCatalogKey(baseFetcher);
+	const transportId = transport?.transportId ?? (codexHint ? 'codex' : 'siwc');
+	const upstreamFetcher = transport?.rebind ? transport.rebind(baseFetcher) : baseFetcher;
+	return { baseFetcher, cacheFetcherKey, transportId, upstreamFetcher };
+}
+
+function getChatGPTCatalogMap(
+	cacheFetcherKey: Fetcher,
+	createIfMissing: boolean
+): Map<string, ChatGPTCatalogCacheEntry> | undefined {
+	let map = chatgptCatalogCache.get(cacheFetcherKey);
+	if (!map && createIfMissing) {
+		map = new Map();
+		chatgptCatalogCache.set(cacheFetcherKey, map);
+		activeChatGPTCatalogMaps.add(new WeakRef(map));
+	}
+	return map;
+}
+
+function buildChatGPTCatalogCacheKey(
+	userId: string | undefined,
+	accountId: string | undefined,
+	transportId: string,
+	accessToken: string
+): string {
+	const credentialFingerprint = createHash('sha256')
+		.update(`${transportId}\0${accessToken}`)
+		.digest('hex');
+	return JSON.stringify([userId ?? '', accountId ?? '', transportId, credentialFingerprint]);
+}
+
+function pruneChatGPTCatalogMap(map: Map<string, ChatGPTCatalogCacheEntry>, now: number): void {
+	if (map.size < CHATGPT_MODEL_CATALOG_MAX_ENTRIES) return;
+	for (const [key, entry] of map) {
+		if (now >= entry.expiresAt) map.delete(key);
+	}
+	while (map.size >= CHATGPT_MODEL_CATALOG_MAX_ENTRIES) {
+		const oldestKey = map.keys().next().value;
+		if (oldestKey === undefined) break;
+		map.delete(oldestKey);
+	}
+}
+
+function getWarmChatGPTModelCatalog(
+	accessToken: string,
+	accountFetcher: Fetcher,
+	options?: ChatGPTModelCatalogOptions
+): RawChatGPTModelCatalog | undefined {
+	if (options?.refresh) return undefined;
+	const { cacheFetcherKey, transportId } = unwrapAccountCatalogTransport(
+		accountFetcher,
+		options?.codex
+	);
+	const map = getChatGPTCatalogMap(cacheFetcherKey, false);
+	if (!map) return undefined;
+	const entryKey = buildChatGPTCatalogCacheKey(
+		options?.userId,
+		options?.accountId,
+		transportId,
+		accessToken
+	);
+	const cached = map.get(entryKey);
+	if (!cached) return undefined;
+	if (Date.now() >= cached.expiresAt) {
+		map.delete(entryKey);
+		return undefined;
+	}
+	return cached.resolved;
+}
+
+function getChatGPTModelCatalogEntry(
+	accessToken: string,
+	accountFetcher: Fetcher,
+	options?: ChatGPTModelCatalogOptions
+): ChatGPTCatalogCacheEntry {
+	const cache = chatgptCatalogCache;
+	const { cacheFetcherKey, transportId, upstreamFetcher } = unwrapAccountCatalogTransport(
+		accountFetcher,
+		options?.codex
+	);
+	const map = getChatGPTCatalogMap(cacheFetcherKey, true)!;
+	const entryKey = buildChatGPTCatalogCacheKey(
+		options?.userId,
+		options?.accountId,
+		transportId,
+		accessToken
+	);
+	const now = Date.now();
+	if (!options?.refresh) {
+		const cached = map.get(entryKey);
+		if (cached && now < cached.expiresAt) return cached;
+	}
+
+	pruneChatGPTCatalogMap(map, now);
+	const expiresAt = now + CHATGPT_MODEL_CATALOG_TTL_MS;
+	let entry!: ChatGPTCatalogCacheEntry;
+	const pending = listChatGPTModels(accessToken, upstreamFetcher).then(
+		(catalog) => {
+			entry.resolved = catalog;
+			return catalog;
+		},
+		(error) => {
+			if (chatgptCatalogCache === cache && map.get(entryKey) === entry) {
+				map.delete(entryKey);
+			}
+			throw error;
+		}
+	);
+	pending.catch(() => undefined);
+	entry = {
+		userId: options?.userId,
+		accountId: options?.accountId,
+		pending,
+		expiresAt
+	};
+	map.set(entryKey, entry);
+	return entry;
+}
+
+function catalogNeedsReasoningEnrichment(
+	catalog: RawChatGPTModelCatalog,
+	targetModelId?: string
+): boolean {
+	const models = catalog.providers[0]?.models ?? [];
+	if (targetModelId !== undefined) {
+		const matched = models.find((candidate) => candidate.id === targetModelId);
+		return Boolean(matched && !hasReasoningControls(matched.reasoning));
+	}
+	return models.some((candidate) => !hasReasoningControls(candidate.reasoning));
+}
+
 export async function resolveChatGPTModelCatalog(
 	accessToken: string,
 	accountFetcher: Fetcher,
 	loadPublicCatalog: () => Promise<SupportedModelResponse | null>,
 	targetModelId?: string,
-	requestSignal?: AbortSignal
-): Promise<Awaited<ReturnType<typeof listChatGPTModels>>> {
+	requestSignal?: AbortSignal,
+	options?: ChatGPTModelCatalogOptions
+): Promise<RawChatGPTModelCatalog> {
 	assertRequestActive(requestSignal);
-	const accountCatalog = await awaitWithRequestSignal(
-		listChatGPTModels(accessToken, withRequestSignal(accountFetcher, requestSignal)),
-		requestSignal
-	);
+	const safeLoadPublicCatalog = (): Promise<SupportedModelResponse | null> => {
+		try {
+			return Promise.resolve(loadPublicCatalog()).catch((error) =>
+				error instanceof AIRequestError && error.status === 499 ? Promise.reject(error) : null
+			);
+		} catch (error) {
+			return error instanceof AIRequestError && error.status === 499
+				? Promise.reject(error)
+				: Promise.resolve(null);
+		}
+	};
+
+	const warmCatalog = getWarmChatGPTModelCatalog(accessToken, accountFetcher, options);
+	if (warmCatalog) {
+		const clonedWarm = cloneChatGPTModelCatalog(warmCatalog);
+		if (!catalogNeedsReasoningEnrichment(clonedWarm, targetModelId)) {
+			return clonedWarm;
+		}
+		const publicCatalog = await awaitWithRequestSignal(safeLoadPublicCatalog(), requestSignal);
+		assertRequestActive(requestSignal);
+		return enrichChatGPTModelCatalog(clonedWarm, publicCatalog);
+	}
+
+	const publicCatalogPromise = safeLoadPublicCatalog();
+	publicCatalogPromise.catch(() => undefined);
+	const entry = getChatGPTModelCatalogEntry(accessToken, accountFetcher, options);
+	const rawCatalog = await awaitWithRequestSignal(entry.pending, requestSignal);
 	assertRequestActive(requestSignal);
-	const models = accountCatalog.providers[0]?.models ?? [];
-	const needsEnrichment =
-		targetModelId !== undefined
-			? (() => {
-					const matched = models.find((candidate) => candidate.id === targetModelId);
-					return Boolean(matched && !hasReasoningControls(matched.reasoning));
-				})()
-			: models.some((candidate) => !hasReasoningControls(candidate.reasoning));
-	if (!needsEnrichment) return accountCatalog;
-	const publicCatalog = await awaitWithRequestSignal(loadPublicCatalog(), requestSignal);
+	const clonedCatalog = cloneChatGPTModelCatalog(rawCatalog);
+	if (!catalogNeedsReasoningEnrichment(clonedCatalog, targetModelId)) {
+		return clonedCatalog;
+	}
+	const publicCatalog = await awaitWithRequestSignal(publicCatalogPromise, requestSignal);
 	assertRequestActive(requestSignal);
-	return enrichChatGPTModelCatalog(accountCatalog, publicCatalog);
+	return enrichChatGPTModelCatalog(clonedCatalog, publicCatalog);
 }
 
 function validateProviderBasics(
@@ -1209,7 +1456,12 @@ async function validateProviderAndReasoning(
 									: null
 							),
 						selectedModel,
-						requestSignal
+						requestSignal,
+						{
+							userId: connection?.userId,
+							accountId: connection?.accountId,
+							codex: connection?.codex
+						}
 					)
 				: getPublicModelCatalog(baseCatalogFetcher, requestSignal),
 			requestSignal
@@ -6405,4 +6657,5 @@ export function getCompactPublicModelCatalogJson(
 export function resetPublicModelCatalogCache(): void {
 	publicCatalogCache = new WeakMap();
 	cachedReasoningModels.clear();
+	clearChatGPTCatalogEntries();
 }

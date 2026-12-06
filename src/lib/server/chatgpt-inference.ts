@@ -1,17 +1,47 @@
 import { formatRetryWait, parseRetryAfter, type ReasoningSettings } from '#lib/ai-connections.ts';
 
+export type WrappedCatalogTransport = {
+	transportId: string;
+	rebind?: (baseFetcher: typeof fetch) => typeof fetch;
+};
+
 const wrappedCatalogFetchers = new WeakMap<typeof fetch, typeof fetch>();
+const wrappedCatalogTransports = new WeakMap<typeof fetch, WrappedCatalogTransport>();
+const catalogEvictors = new Set<(userId?: string, accountId?: string) => void>();
 
 export function registerWrappedCatalogFetcher(
 	wrapped: typeof fetch,
-	underlying: typeof fetch
+	underlying: typeof fetch,
+	transport?: WrappedCatalogTransport
 ): typeof fetch {
 	wrappedCatalogFetchers.set(wrapped, wrappedCatalogFetchers.get(underlying) ?? underlying);
+	const resolvedTransport = transport ?? wrappedCatalogTransports.get(underlying);
+	if (resolvedTransport) {
+		wrappedCatalogTransports.set(wrapped, resolvedTransport);
+	}
 	return wrapped;
 }
 
 export function unwrapCatalogFetcher(fetcher: typeof fetch): typeof fetch | undefined {
 	return wrappedCatalogFetchers.get(fetcher);
+}
+
+export function getWrappedCatalogTransport(
+	fetcher: typeof fetch
+): WrappedCatalogTransport | undefined {
+	return wrappedCatalogTransports.get(fetcher);
+}
+
+export function registerChatGPTCatalogEvictor(
+	evictor: (userId?: string, accountId?: string) => void
+): void {
+	catalogEvictors.add(evictor);
+}
+
+export function evictChatGPTModelCatalog(userId?: string, accountId?: string): void {
+	for (const evictor of catalogEvictors) {
+		evictor(userId, accountId);
+	}
 }
 
 /** Official Sign in with ChatGPT plan inference, over the public Responses API. */

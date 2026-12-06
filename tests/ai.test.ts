@@ -5700,3 +5700,369 @@ test('capture extracts social/video captions and JSON-LD fallbacks within 20,000
 		)
 	);
 });
+
+test('resolveChatGPTModelCatalog caches raw account models by transport and hashed credential, clones lists, survives models.dev outage without poisoning cache, and rebinds Codex transport cleanly', async () => {
+	let publicCatalogCalls = 0;
+	let siwcModelsCalls = 0;
+	let codexModelsCalls = 0;
+	let failPublicCatalog = true;
+	let modelVersion = 'v1';
+
+	const baseFetch: typeof fetch = async (input, init) => {
+		const url = String(input);
+		if (url === 'https://models.dev/api.json') {
+			publicCatalogCalls += 1;
+			if (failPublicCatalog) {
+				return new Response('models.dev outage', { status: 503 });
+			}
+			return jsonResponse({
+				openai: {
+					name: 'OpenAI',
+					models: {
+						'gpt-5-codex': {
+							name: 'GPT-5 Codex',
+							reasoning: true,
+							reasoning_options: [{ type: 'effort', values: ['low', 'medium', 'high'] }],
+							modalities: { input: ['text', 'image'], output: ['text'] }
+						}
+					}
+				}
+			});
+		}
+		if (url === 'https://api.openai.com/v1/models') {
+			siwcModelsCalls += 1;
+			return jsonResponse({
+				models: [
+					{
+						slug: 'gpt-5-codex',
+						display_name: `SIWC ${modelVersion}`,
+						visibility: 'list',
+						input_modalities: ['text', 'image']
+					}
+				]
+			});
+		}
+		if (url === 'https://chatgpt.com/backend-api/codex/models?client_version=0.164.0') {
+			codexModelsCalls += 1;
+			const headers = new Headers(init?.headers);
+			assert.equal(headers.get('ChatGPT-Account-Id'), 'codex-org-1');
+			assert.equal(headers.get('Authorization'), 'Bearer secret-token-1');
+			return jsonResponse({
+				models: [
+					{
+						slug: 'gpt-5-codex',
+						display_name: `Codex ${modelVersion}`,
+						visibility: 'list',
+						input_modalities: ['text', 'image']
+					}
+				]
+			});
+		}
+		throw new Error(`Unexpected fetch URL: ${url}`);
+	};
+
+	const loadPublic = () => getPublicModelCatalog(baseFetch);
+
+	// 1. Cold call during models.dev outage returns unenriched raw models AND caches raw account models without caching the outage.
+	const unenriched = await resolveChatGPTModelCatalog(
+		'secret-token-1',
+		baseFetch,
+		loadPublic,
+		undefined,
+		undefined,
+		{
+			userId: 'user-1',
+			accountId: 'acct-1',
+			codex: false
+		}
+	);
+	assert.equal(publicCatalogCalls, 1);
+	assert.equal(siwcModelsCalls, 1);
+	assert.equal(unenriched.providers[0]?.models[0]?.id, 'gpt-5-codex');
+	assert.equal(unenriched.providers[0]?.models[0]?.name, 'SIWC v1');
+	assert.equal(unenriched.providers[0]?.models[0]?.reasoning, undefined);
+
+	// 2. When models.dev recovers, warm call enriches the cached raw models without re-querying /v1/models.
+	failPublicCatalog = false;
+	const enriched = await resolveChatGPTModelCatalog(
+		'secret-token-1',
+		baseFetch,
+		loadPublic,
+		undefined,
+		undefined,
+		{
+			userId: 'user-1',
+			accountId: 'acct-1',
+			codex: false
+		}
+	);
+	assert.equal(publicCatalogCalls, 2);
+	assert.equal(siwcModelsCalls, 1, 'warm account catalog must not re-query /v1/models');
+	assert.deepEqual(enriched.providers[0]?.models[0]?.reasoning?.efforts, ['low', 'medium', 'high']);
+
+	// 3. Mutating returned model array or nested reasoning efforts never mutates the cached raw catalog.
+	enriched.providers[0]!.models[0]!.name = 'MUTATED';
+	enriched.providers[0]!.models[0]!.reasoning!.efforts.push('xhigh');
+	enriched.providers[0]!.models.pop();
+
+	const afterMutation = await resolveChatGPTModelCatalog(
+		'secret-token-1',
+		baseFetch,
+		loadPublic,
+		undefined,
+		undefined,
+		{
+			userId: 'user-1',
+			accountId: 'acct-1',
+			codex: false
+		}
+	);
+	assert.equal(siwcModelsCalls, 1);
+	assert.equal(afterMutation.providers[0]?.models.length, 1);
+	assert.equal(afterMutation.providers[0]?.models[0]?.name, 'SIWC v1');
+	assert.deepEqual(afterMutation.providers[0]?.models[0]?.reasoning?.efforts, [
+		'low',
+		'medium',
+		'high'
+	]);
+
+	// 4. Codex subscription transport with identical userId/accountId/token uses a distinct transport key and never hits SIWC /v1/models.
+	const codexFetcher = codexSubscriptionFetch('secret-token-1', 'codex-org-1', baseFetch);
+	const abortController = new AbortController();
+	const codexModels = await resolveChatGPTModelCatalog(
+		'secret-token-1',
+		codexFetcher,
+		loadPublic,
+		undefined,
+		abortController.signal,
+		{
+			userId: 'user-1',
+			accountId: 'acct-1',
+			codex: true
+		}
+	);
+	assert.equal(codexModelsCalls, 1);
+	assert.equal(siwcModelsCalls, 1, 'Codex catalog fetch must never hit api.openai.com/v1/models');
+	assert.equal(codexModels.providers[0]?.models[0]?.name, 'Codex v1');
+	assert.deepEqual(codexModels.providers[0]?.models[0]?.reasoning?.efforts, [
+		'low',
+		'medium',
+		'high'
+	]);
+
+	// 5. refresh: true bypasses and replaces the cached raw account catalog.
+	modelVersion = 'v2';
+	const refreshed = await resolveChatGPTModelCatalog(
+		'secret-token-1',
+		baseFetch,
+		loadPublic,
+		undefined,
+		undefined,
+		{
+			userId: 'user-1',
+			accountId: 'acct-1',
+			codex: false,
+			refresh: true
+		}
+	);
+	assert.equal(siwcModelsCalls, 2);
+	assert.equal(refreshed.providers[0]?.models[0]?.name, 'SIWC v2');
+
+	const warmAfterRefresh = await resolveChatGPTModelCatalog(
+		'secret-token-1',
+		baseFetch,
+		loadPublic,
+		undefined,
+		undefined,
+		{
+			userId: 'user-1',
+			accountId: 'acct-1',
+			codex: false
+		}
+	);
+	assert.equal(siwcModelsCalls, 2);
+	assert.equal(warmAfterRefresh.providers[0]?.models[0]?.name, 'SIWC v2');
+
+	// 6. evictChatGPTModelCatalog and resetPublicModelCatalogCache clear cached account entries immediately.
+	evictChatGPTModelCatalog('user-1', 'acct-1');
+	await resolveChatGPTModelCatalog(
+		'secret-token-1',
+		codexFetcher,
+		loadPublic,
+		undefined,
+		undefined,
+		{
+			userId: 'user-1',
+			accountId: 'acct-1',
+			codex: true
+		}
+	);
+	assert.equal(codexModelsCalls, 2);
+
+	resetPublicModelCatalogCache();
+	await resolveChatGPTModelCatalog('secret-token-1', baseFetch, loadPublic, undefined, undefined, {
+		userId: 'user-1',
+		accountId: 'acct-1',
+		codex: false
+	});
+	assert.equal(siwcModelsCalls, 3);
+});
+
+test('runAIRequest with ChatGPT reasoning overrides validates basics before catalog calls, coalesces 5 concurrent cold lookups, and isolates caller aborts', async () => {
+	let publicCatalogCalls = 0;
+	let openAIModelsCalls = 0;
+	let openAIModelsSignalAborted = false;
+	let inferenceCalls = 0;
+
+	let releaseModels!: (response: Response) => void;
+	const modelsGate = new Promise<Response>((resolve) => {
+		releaseModels = resolve;
+	});
+	let releaseCatalog!: (response: Response) => void;
+	const catalogGate = new Promise<Response>((resolve) => {
+		releaseCatalog = resolve;
+	});
+
+	const startedUrls: string[] = [];
+	const baseFetch: typeof fetch = async (input, init) => {
+		const url = String(input);
+		startedUrls.push(url);
+		if (url === 'https://models.dev/api.json') {
+			publicCatalogCalls += 1;
+			return catalogGate;
+		}
+		if (url === 'https://api.openai.com/v1/models') {
+			openAIModelsCalls += 1;
+			init?.signal?.addEventListener('abort', () => {
+				openAIModelsSignalAborted = true;
+			});
+			return modelsGate;
+		}
+		if (url === 'https://api.openai.com/v1/responses') {
+			inferenceCalls += 1;
+			assert.deepEqual(JSON.parse(String(init?.body)).reasoning, { effort: 'high' });
+			const ssePayload = { recipes: [generatedRecipe] };
+			return new Response(
+				`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: JSON.stringify(ssePayload) })}\n\n` +
+					`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed' } })}\n\n`,
+				{ headers: { 'content-type': 'text/event-stream' } }
+			);
+		}
+		throw new Error(`Unexpected fetch URL: ${url}`);
+	};
+
+	const sharedConnection = {
+		userId: 'user-coalesce',
+		accountId: 'acct-coalesce',
+		accessToken: 'chatgpt-token',
+		catalogFetcher: baseFetch
+	};
+
+	// 1. Invalid basics fail before starting loadPublicCatalog or listChatGPTModels.
+	await assert.rejects(
+		() =>
+			runAIRequest(
+				{
+					action: 'generate',
+					provider: 'chatgpt',
+					model: '   ',
+					prompt: 'dinner',
+					reasoning: { effort: 'high' }
+				},
+				baseFetch,
+				undefined,
+				sharedConnection
+			),
+		(err: unknown) => err instanceof AIRequestError && err.status === 400
+	);
+	assert.equal(publicCatalogCalls, 0);
+	assert.equal(openAIModelsCalls, 0);
+
+	// 2. Five concurrent cold reasoning-override calls coalesce onto 1 /v1/models request and overlap models.dev.
+	const controllers = Array.from({ length: 5 }, () => new AbortController());
+	const requests = controllers.map((controller, idx) =>
+		runAIRequest(
+			{
+				action: 'generate',
+				provider: 'chatgpt',
+				model: 'gpt-5-codex',
+				prompt: `weeknight dinner ${idx}`,
+				pantry: [],
+				preferences: createInitialState().preferences,
+				reasoning: { effort: 'high' }
+			},
+			baseFetch,
+			undefined,
+			sharedConnection,
+			controller.signal
+		)
+	);
+
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.equal(publicCatalogCalls, 1);
+	assert.equal(openAIModelsCalls, 1);
+	assert.deepEqual(startedUrls.slice(0, 2), [
+		'https://models.dev/api.json',
+		'https://api.openai.com/v1/models'
+	]);
+
+	// Aborting caller #0 rejects caller #0 with 499 while keeping the shared upstream fetch alive for callers #1..#4.
+	controllers[0]!.abort();
+	await assert.rejects(
+		() => requests[0]!,
+		(err: unknown) =>
+			err instanceof AIRequestError && err.status === 499 && err.code === 'request_cancelled'
+	);
+	assert.equal(openAIModelsSignalAborted, false);
+
+	releaseCatalog(
+		jsonResponse({
+			openai: {
+				name: 'OpenAI',
+				models: {
+					'gpt-5-codex': {
+						name: 'GPT-5 Codex',
+						reasoning: true,
+						reasoning_options: [{ type: 'effort', values: ['low', 'medium', 'high'] }],
+						modalities: { input: ['text', 'image'], output: ['text'] }
+					}
+				}
+			}
+		})
+	);
+	releaseModels(
+		jsonResponse({
+			models: [
+				{
+					slug: 'gpt-5-codex',
+					display_name: 'GPT-5 Codex',
+					visibility: 'list',
+					input_modalities: ['text', 'image']
+				}
+			]
+		})
+	);
+
+	const siblingResults = await Promise.all(requests.slice(1));
+	assert.equal(siblingResults.length, 4);
+	assert.equal(inferenceCalls, 4);
+	assert.equal(openAIModelsCalls, 1);
+
+	// Warm subsequent reasoning-override call performs 0 additional /v1/models calls.
+	await runAIRequest(
+		{
+			action: 'generate',
+			provider: 'chatgpt',
+			model: 'gpt-5-codex',
+			prompt: 'warm reasoning prompt',
+			pantry: [],
+			preferences: createInitialState().preferences,
+			reasoning: { effort: 'high' }
+		},
+		baseFetch,
+		undefined,
+		sharedConnection
+	);
+	assert.equal(openAIModelsCalls, 1);
+	assert.equal(inferenceCalls, 5);
+});

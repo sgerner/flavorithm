@@ -11,6 +11,7 @@ import { dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { formatRetryWait, HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
+import { evictChatGPTModelCatalog } from './chatgpt-inference.ts';
 import { createNewUserState } from '#lib/data.ts';
 import {
 	IDENTITY_MISMATCH_CODE,
@@ -1002,6 +1003,7 @@ export async function deleteUserAccount(userId: string, password: string): Promi
 		db.prepare('DELETE FROM users WHERE id = ?').run(userId);
 		removeUserFromOldHousehold({ id: userId }, current.household_id);
 		db.exec('COMMIT');
+		evictChatGPTModelCatalog(userId);
 	} catch (error) {
 		db.exec('ROLLBACK');
 		throw error;
