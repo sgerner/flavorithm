@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { beforeEach, test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { compile } from 'svelte/compiler';
+import { render } from 'svelte/server';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
 import ts from 'typescript';
@@ -26,6 +27,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -33,12 +35,18 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
+import * as searchPickerMod from '../src/lib/search-picker.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
-import type { User } from '../src/lib/types.ts';
+import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
 import type { VoiceProvider } from '../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
+import type { VoiceControllerSnapshot } from '../src/lib/voice-controller.ts';
+import * as focusMod from '../src/lib/focus.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
+
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 const {
 	transcribeVoice,
@@ -51,13 +59,17 @@ beforeEach(() => resetLocalWhisperProbeCache());
 const {
 	appendDictatedText,
 	appendVoiceTranscript,
+	captureVoiceContinuation,
 	isVoiceDialog,
 	isVoiceTargetActive,
 	parseQuickShoppingItems,
 	pcmWav,
+	planRetainedVoiceTrigger,
 	planVoiceRetry,
 	planVoiceStart,
 	resolveClosedDialog,
+	resolveClosedVoiceContinuation,
+	resolveVoicePostAuth,
 	VoiceCapture
 } = await import('../src/lib/voice-capture.ts');
 const { MAX_WAV_BYTES, voiceProviders } = await import('../src/lib/voice-config.ts');
@@ -75,6 +87,98 @@ function form(provider = 'groq', model = 'whisper-large-v3-turbo') {
 	);
 	return value;
 }
+type VoicePageHarnessApi = {
+	user: User | null;
+	modal: string;
+	page: string;
+	resumeDialog: string;
+	pendingAIContinuation: unknown;
+	voiceProvider: VoiceProvider;
+	voiceModel: string;
+	voiceApiKey: string;
+	voiceTarget: string;
+	voiceError: string;
+	voiceRetained: boolean;
+	importReviewingDraft: boolean;
+	readonly localVoiceAvailable: boolean;
+	readonly toastText: string;
+	dictate: () => void;
+	dictateRecipe: () => void;
+	dictateShopping: () => void;
+	retryVoiceTranscription: () => Promise<void>;
+	openVoiceSettings: () => void;
+	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
+	openButlerControl: (target: string) => void;
+	closeDialog: () => void;
+	seedRetainedVoiceCapture: (capture: unknown, target: 'pantry' | 'import' | 'shopping') => void;
+};
+
+function injectVoicePageHook(svelteSource: string): string {
+	const instanceStart = svelteSource.indexOf('<script lang="ts">');
+	assert.notEqual(instanceStart, -1);
+	const instanceEnd = svelteSource.indexOf('</script>', instanceStart);
+	assert.notEqual(instanceEnd, -1);
+	const hook = `
+	(globalThis as any).__onVoicePageInit?.({
+		get user() { return user; },
+		set user(value: User | null) { user = value; },
+		get modal() { return modal; },
+		set modal(value: string) { modal = value; },
+		get page() { return page; },
+		set page(value: string) { page = value as typeof page; },
+		get resumeDialog() { return resumeDialog; },
+		set resumeDialog(value: string) { resumeDialog = value as ResumeDialog; },
+		get pendingAIContinuation() { return pendingAIContinuation; },
+		set pendingAIContinuation(value: unknown) { pendingAIContinuation = value as any; },
+		get voiceProvider() { return voiceProvider; },
+		set voiceProvider(value: VoiceProvider) { voiceProvider = value; },
+		get voiceModel() { return voiceModel; },
+		set voiceModel(value: string) { voiceModel = value; },
+		get voiceApiKey() { return voiceApiKey; },
+		set voiceApiKey(value: string) { voiceApiKey = value; },
+		get voiceTarget() { return voiceTarget; },
+		set voiceTarget(value: string) { voiceTarget = value as typeof voiceTarget; },
+		get voiceError() { return voiceError; },
+		set voiceError(value: string) { voiceError = value; },
+		get voiceRetained() { return voiceRetained; },
+		set voiceRetained(value: boolean) { voiceRetained = value; },
+		get importReviewingDraft() { return importSession.reviewingDraft; },
+		set importReviewingDraft(value: boolean) { importSession.reviewingDraft = value; },
+		get localVoiceAvailable() { return localVoiceAvailable; },
+		get toastText() { return statusStore.state.toast?.message ?? ''; },
+		dictate,
+		dictateRecipe,
+		dictateShopping,
+		retryVoiceTranscription,
+		openVoiceSettings,
+		openSettings,
+		openButlerControl,
+		closeDialog,
+		seedRetainedVoiceCapture: (capture: unknown, target: VoiceTarget) => {
+			voiceCapture = capture as VoiceCapture;
+			voiceTarget = target;
+			voiceRetained = true;
+		}
+	});
+`;
+	return svelteSource.slice(0, instanceEnd) + hook + svelteSource.slice(instanceEnd);
+}
+
+const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+const hookedVoicePageSource = injectVoicePageHook(rawPageSource);
+
+const hookedScriptEnd =
+	hookedVoicePageSource.indexOf('</script>', hookedVoicePageSource.indexOf('<script lang="ts">')) +
+	'</script>'.length;
+
+const voicePageClientJs = ts.transpileModule(
+	compile(hookedVoicePageSource.slice(0, hookedScriptEnd), {
+		filename: 'src/routes/+page.svelte',
+		generate: 'client'
+	}).js.code,
+	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+).outputText;
+
 test('PCM encoder and validator enforce mono 16kHz bounded audio, including corrupt chunk lengths', () => {
 	const wav = pcmWav(new Float32Array([-2, 0, 2]));
 	validateVoiceAudio(wav);
@@ -530,7 +634,7 @@ test('appendVoiceTranscript merges transcripts cleanly without duplicate separat
 	assert.equal(appendVoiceTranscript('abcde', 'fghij', '\n', 8), 'abcde\nfg');
 });
 
-test('parseQuickShoppingItems splits voice lists, preserves commas in typed mode, and rejects zero quantities', () => {
+test('parseQuickShoppingItems delegates to canonical domain units, supports mixed typed prefixes, merges loaves in pantry transfers, and rejects zero quantities', () => {
 	let seq = 0;
 	const parsed = parseQuickShoppingItems(
 		'200g pasta, 2 lemons; 1.5 kg potatoes\nand 2 cans of black beans, olive oil.',
@@ -539,17 +643,54 @@ test('parseQuickShoppingItems splits voice lists, preserves commas in typed mode
 	assert.deepEqual(parsed, {
 		items: [
 			{ id: 'item-1', name: 'pasta', quantity: 200, unit: 'g', checked: false },
-			{ id: 'item-2', name: 'lemons', quantity: 2, unit: 'piece', checked: false },
+			{ id: 'item-2', name: 'lemons', quantity: 2, unit: 'each', checked: false },
 			{ id: 'item-3', name: 'potatoes', quantity: 1.5, unit: 'kg', checked: false },
-			{ id: 'item-4', name: 'black beans', quantity: 2, unit: 'cans', checked: false },
-			{ id: 'item-5', name: 'olive oil', quantity: 1, unit: 'piece', checked: false }
+			{ id: 'item-4', name: 'black beans', quantity: 2, unit: 'can', checked: false },
+			{ id: 'item-5', name: 'olive oil', quantity: 1, unit: 'each', checked: false }
 		]
 	});
 	assert.deepEqual(parseQuickShoppingItems(' , ; \n '), { items: [] });
 	assert.deepEqual(
 		parseQuickShoppingItems('2% milk', () => 'milk-1'),
 		{
-			items: [{ id: 'milk-1', name: '2% milk', quantity: 1, unit: 'piece', checked: false }]
+			items: [{ id: 'milk-1', name: '2% milk', quantity: 1, unit: 'each', checked: false }]
+		}
+	);
+
+	// Fractions, fluid ounces, and container count aliases canonicalize and merge loaves on transfer
+	let containerSeq = 0;
+	const containers = parseQuickShoppingItems(
+		'1/2 loaf sourdough, 12 fluid ounces sparkling water, and 2 loaves sourdough, 2 bottles olive oil, 3 packets firm tofu, 2 bags spinach, 2 boxes pasta, 2 jars tahini.',
+		() => `c-${++containerSeq}`
+	);
+	assert.deepEqual(containers, {
+		items: [
+			{ id: 'c-1', name: 'sourdough', quantity: 0.5, unit: 'loaf', checked: false },
+			{ id: 'c-2', name: 'sparkling water', quantity: 12, unit: 'fl oz', checked: false },
+			{ id: 'c-3', name: 'sourdough', quantity: 2, unit: 'loaf', checked: false },
+			{ id: 'c-4', name: 'olive oil', quantity: 2, unit: 'bottle', checked: false },
+			{ id: 'c-5', name: 'firm tofu', quantity: 3, unit: 'package', checked: false },
+			{ id: 'c-6', name: 'spinach', quantity: 2, unit: 'bag', checked: false },
+			{ id: 'c-7', name: 'pasta', quantity: 2, unit: 'box', checked: false },
+			{ id: 'c-8', name: 'tahini', quantity: 2, unit: 'jar', checked: false }
+		]
+	});
+	const transferred = workflowsMod.transferPurchasedItemsToPantry(
+		[{ id: 'stock-bread', name: 'Sourdough', quantity: 1, unit: 'loaf', category: 'Bakery' }],
+		containers.items.slice(0, 3).map((item) => ({ ...item, checked: true })),
+		() => 'pantry-water'
+	);
+	assert.equal(transferred.find((item) => item.id === 'stock-bread')?.quantity, 3.5);
+	assert.equal(transferred.find((item) => item.id === 'stock-bread')?.unit, 'loaf');
+	assert.deepEqual(
+		transferred.find((item) => item.id === 'pantry-water'),
+		{
+			id: 'pantry-water',
+			name: 'sparkling water',
+			quantity: 12,
+			unit: 'fl oz',
+			category: 'Pantry',
+			restockQuantity: 12
 		}
 	);
 
@@ -565,7 +706,7 @@ test('parseQuickShoppingItems splits voice lists, preserves commas in typed mode
 					id: 'typed-1',
 					name: 'chicken, boneless thighs',
 					quantity: 1,
-					unit: 'piece',
+					unit: 'each',
 					checked: false
 				}
 			]
@@ -582,9 +723,32 @@ test('parseQuickShoppingItems splits voice lists, preserves commas in typed mode
 					id: 'typed-2',
 					name: 'chicken, boneless thighs',
 					quantity: 2,
-					unit: 'lbs',
+					unit: 'lb',
 					checked: false
 				}
+			]
+		}
+	);
+
+	// Mixed typed prefix + dictated suffix keeps typed commas while splitting dictated phrases
+	let mixedSeq = 0;
+	assert.deepEqual(
+		parseQuickShoppingItems('chicken, boneless thighs, 2 lemons, and 1/2 loaf brioche', {
+			split: true,
+			typedPrefix: 'chicken, boneless thighs',
+			createId: () => `mixed-${++mixedSeq}`
+		}),
+		{
+			items: [
+				{
+					id: 'mixed-1',
+					name: 'chicken, boneless thighs',
+					quantity: 1,
+					unit: 'each',
+					checked: false
+				},
+				{ id: 'mixed-2', name: 'lemons', quantity: 2, unit: 'each', checked: false },
+				{ id: 'mixed-3', name: 'brioche', quantity: 0.5, unit: 'loaf', checked: false }
 			]
 		}
 	);
@@ -601,7 +765,7 @@ test('parseQuickShoppingItems splits voice lists, preserves commas in typed mode
 					id: 'tag-1',
 					name: 'avocados',
 					quantity: 2,
-					unit: 'piece',
+					unit: 'each',
 					checked: false,
 					category: 'Produce'
 				},
@@ -627,7 +791,7 @@ test('parseQuickShoppingItems splits voice lists, preserves commas in typed mode
 					id: 'tag-comma',
 					name: 'tahini',
 					quantity: 1,
-					unit: 'piece',
+					unit: 'each',
 					checked: false,
 					category: 'Oils, condiments'
 				}
@@ -635,7 +799,7 @@ test('parseQuickShoppingItems splits voice lists, preserves commas in typed mode
 		}
 	);
 
-	// Zero quantities return an actionable error in both voice and typed modes
+	// Zero quantities return an actionable error in typed, voice, and mixed modes
 	assert.deepEqual(parseQuickShoppingItems('0 lemons'), {
 		items: [],
 		error: 'Enter a quantity above zero.'
@@ -648,6 +812,16 @@ test('parseQuickShoppingItems splits voice lists, preserves commas in typed mode
 		items: [],
 		error: 'Enter a quantity above zero.'
 	});
+	assert.deepEqual(
+		parseQuickShoppingItems('chicken, boneless thighs, 0 lemons', {
+			split: true,
+			typedPrefix: 'chicken, boneless thighs'
+		}),
+		{
+			items: [],
+			error: 'Enter a quantity above zero.'
+		}
+	);
 });
 
 test('failed uploads retain 16kHz WAV across 401/429/502/503/HTML/empty/malformed/network errors, surface readable messages, retry manually without re-encoding, and free memory on success/discard/cancel/new capture', async (t) => {
@@ -730,6 +904,7 @@ test('failed uploads retain 16kHz WAV across 401/429/502/503/HTML/empty/malforme
 	const states: string[] = [];
 	const transcripts: string[] = [];
 	const errors: string[] = [];
+	const statuses: (number | undefined)[] = [];
 	const retainedFlags: boolean[] = [];
 	let resolveIdle: (() => void) | undefined;
 	const waitForIdle = () =>
@@ -745,7 +920,10 @@ test('failed uploads retain 16kHz WAV across 401/429/502/503/HTML/empty/malforme
 			}
 		},
 		text: (value) => transcripts.push(value),
-		error: (value) => errors.push(value),
+		error: (value, status) => {
+			errors.push(value);
+			statuses.push(status);
+		},
 		retained: (value) => retainedFlags.push(value)
 	});
 
@@ -760,6 +938,7 @@ test('failed uploads retain 16kHz WAV across 401/429/502/503/HTML/empty/malforme
 	assert.equal(retainedFlags.at(-1), true);
 	assert.equal(states.at(-1), 'idle');
 	assert.match(errors.at(-1)!, /rejected its API key/);
+	assert.equal(statuses.at(-1), 401);
 
 	// Manual retries across 429, 502 HTML gateway, 503 empty body, 200 malformed JSON, 200 empty body, and network failure
 	for (const failure of [
@@ -919,7 +1098,7 @@ test('browser dictation stays active across pauses and appends multiple phrases 
 test('voice dialog context helpers preserve pantry/import across Settings and Sign-in redirects and open import for recipe dictation', () => {
 	// Pantry missing cloud key -> redirects to Settings and restores pantry on close
 	const pantryPlan = planVoiceStart({
-		forRecipe: false,
+		target: 'pantry',
 		modal: 'pantry',
 		provider: 'groq',
 		localAvailable: false,
@@ -939,7 +1118,7 @@ test('voice dialog context helpers preserve pantry/import across Settings and Si
 
 	// Recipe dictation started with no dialog open -> targets and remembers import
 	const recipeNoModal = planVoiceStart({
-		forRecipe: true,
+		target: 'import',
 		modal: '',
 		provider: 'deepgram',
 		localAvailable: false,
@@ -959,7 +1138,7 @@ test('voice dialog context helpers preserve pantry/import across Settings and Si
 
 	// Signed-out cloud voice redirects to auth and restores originating dialog
 	const authRedirect = planVoiceStart({
-		forRecipe: false,
+		target: 'pantry',
 		modal: 'pantry',
 		provider: 'groq',
 		localAvailable: false,
@@ -997,21 +1176,25 @@ test('voice dialog context helpers preserve pantry/import across Settings and Si
 		{ action: 'retry', provider: 'groq' }
 	);
 
-	// Appending phrases formats pantry with commas (without stripping trailing periods), shopping with commas, and import with newlines
+	// Appending phrases strips trailing sentence periods on pantry and shopping lists while keeping prose periods in import
 	let pantryText = '';
-	pantryText = appendDictatedText('pantry', pantryText, '2 eggs');
-	pantryText = appendDictatedText('pantry', pantryText, 'spinach');
-	assert.equal(pantryText, '2 eggs, spinach');
-	assert.equal(appendDictatedText('pantry', '2 oz.', 'cheddar'), '2 oz., cheddar');
+	pantryText = appendDictatedText('pantry', pantryText, '2 eggs.');
+	pantryText = appendDictatedText('pantry', pantryText, 'and 1 cup milk.');
+	assert.equal(pantryText, '2 eggs, and 1 cup milk');
+	assert.deepEqual(domainMod.parseIngredientLines(pantryText), [
+		{ name: 'eggs', quantity: 2, unit: 'each', category: 'Pantry' },
+		{ name: 'milk', quantity: 1, unit: 'cup', category: 'Pantry' }
+	]);
 
 	let shoppingText = '';
 	shoppingText = appendDictatedText('shopping', shoppingText, '2 lemons.');
 	shoppingText = appendDictatedText('shopping', shoppingText, 'olive oil.');
-	assert.equal(shoppingText, '2 lemons, olive oil.');
+	assert.equal(shoppingText, '2 lemons, olive oil');
+	assert.equal(appendVoiceTranscript('milk;', '2 avocados'), 'milk, 2 avocados');
 
-	let importText = '1 tbsp olive oil\n';
-	importText = appendDictatedText('import', importText, '2 cloves garlic');
-	assert.equal(importText, '1 tbsp olive oil\n2 cloves garlic');
+	let importText = '1 tbsp olive oil.\n';
+	importText = appendDictatedText('import', importText, 'Roast for 20 minutes.');
+	assert.equal(importText, '1 tbsp olive oil.\nRoast for 20 minutes.');
 
 	// Shopping inline voice returns directly to shopping page (resumeDialog '') after Settings
 	const shoppingPlan = planVoiceStart({
@@ -1288,6 +1471,683 @@ test('planVoiceStart and planVoiceRetry preserve exact readiness, auth, and brow
 	assert.equal(capture.hasRetainedAudio, true);
 	assert.equal(errors.at(-1), browserRetryError);
 	assert.deepEqual(retainedNotifications, [true]);
+});
+
+test('VoiceCapture.start invokes error callback before setState(idle) and abortUpload preserves retained WAV', async (t) => {
+	const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+	const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+	const previousRecorder = Object.getOwnPropertyDescriptor(globalThis, 'MediaRecorder');
+	const previousAudioCtx = Object.getOwnPropertyDescriptor(globalThis, 'OfflineAudioContext');
+	const previousFetch = globalThis.fetch;
+
+	t.after(() => {
+		if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+		else Reflect.deleteProperty(globalThis, 'window');
+		if (previousNavigator) Object.defineProperty(globalThis, 'navigator', previousNavigator);
+		else Reflect.deleteProperty(globalThis, 'navigator');
+		if (previousRecorder) Object.defineProperty(globalThis, 'MediaRecorder', previousRecorder);
+		else Reflect.deleteProperty(globalThis, 'MediaRecorder');
+		if (previousAudioCtx)
+			Object.defineProperty(globalThis, 'OfflineAudioContext', previousAudioCtx);
+		else Reflect.deleteProperty(globalThis, 'OfflineAudioContext');
+		globalThis.fetch = previousFetch;
+	});
+
+	Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+	Object.defineProperty(globalThis, 'navigator', {
+		configurable: true,
+		value: {
+			language: 'en-US',
+			mediaDevices: {
+				async getUserMedia() {
+					throw new DOMException('Permission denied', 'NotAllowedError');
+				}
+			}
+		}
+	});
+	Object.defineProperty(globalThis, 'MediaRecorder', {
+		configurable: true,
+		value: class {
+			static isTypeSupported() {
+				return true;
+			}
+		}
+	});
+
+	const events: string[] = [];
+	const captureMissingSpeech = new VoiceCapture({
+		state: (value) => events.push(`state:${value}`),
+		text: () => {},
+		error: (msg) => events.push(`error:${msg}`)
+	});
+	await captureMissingSpeech.start({ provider: 'browser', model: '', apiKey: '' });
+	assert.equal(events.length, 2);
+	assert.match(events[0], /^error:Choose Groq, Deepgram, or Local Whisper/);
+	assert.equal(events[1], 'state:idle');
+
+	events.length = 0;
+	const captureDenied = new VoiceCapture({
+		state: (value) => events.push(`state:${value}`),
+		text: () => {},
+		error: (msg) => events.push(`error:${msg}`)
+	});
+	await captureDenied.start({ provider: 'local', model: '', apiKey: '' });
+	assert.deepEqual(events, [
+		'error:Allow microphone access in your browser to use voice input.',
+		'state:idle'
+	]);
+
+	// abortUpload preserves retainedAudio when aborting an in-flight retry
+	Object.defineProperty(globalThis, 'navigator', {
+		configurable: true,
+		value: {
+			language: 'en-US',
+			mediaDevices: {
+				async getUserMedia() {
+					return { getTracks: () => [{ stop() {} }] };
+				}
+			}
+		}
+	});
+	Object.defineProperty(globalThis, 'MediaRecorder', {
+		configurable: true,
+		value: class {
+			state = 'inactive';
+			mimeType = 'audio/webm;codecs=opus';
+			ondataavailable?: (e: { data: Blob }) => void;
+			onstop?: () => void;
+			onerror?: () => void;
+			static isTypeSupported() {
+				return true;
+			}
+			start() {
+				this.state = 'recording';
+			}
+			stop() {
+				this.state = 'inactive';
+				queueMicrotask(() => {
+					this.ondataavailable?.({ data: new Blob(['audio-data']) });
+					this.onstop?.();
+				});
+			}
+		}
+	});
+	Object.defineProperty(globalThis, 'OfflineAudioContext', {
+		configurable: true,
+		value: class {
+			destination = {};
+			async decodeAudioData() {
+				return { duration: 0.1 };
+			}
+			createBufferSource() {
+				return { buffer: null, connect() {}, start() {} };
+			}
+			async startRendering() {
+				return { getChannelData: () => new Float32Array(1600).fill(0.1) };
+			}
+		}
+	});
+
+	let callCount = 0;
+	let retryAborted = false;
+	globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+		callCount++;
+		if (callCount === 1) {
+			return new Response(JSON.stringify({ error: 'Upstream unavailable' }), { status: 503 });
+		}
+		return await new Promise<Response>((_resolve, reject) => {
+			init?.signal?.addEventListener('abort', () => {
+				retryAborted = true;
+				reject(new DOMException('Aborted', 'AbortError'));
+			});
+		});
+	}) as typeof fetch;
+
+	let idleResolve: (() => void) | undefined;
+	let retainedFlag = false;
+	const captureAbort = new VoiceCapture({
+		state: (value) => {
+			if (value === 'idle') idleResolve?.();
+		},
+		retained: (value) => {
+			retainedFlag = value;
+		},
+		text: () => {},
+		error: () => {}
+	});
+	await captureAbort.start({ provider: 'local', model: '', apiKey: '' });
+	const firstIdle = new Promise<void>((resolve) => {
+		idleResolve = resolve;
+	});
+	captureAbort.stop();
+	await firstIdle;
+	assert.equal(captureAbort.hasRetainedAudio, true);
+	assert.equal(retainedFlag, true);
+
+	const retryPromise = captureAbort.retry({ provider: 'local', model: '', apiKey: '' });
+	captureAbort.abortUpload();
+	await retryPromise;
+	assert.equal(retryAborted, true);
+	assert.equal(captureAbort.hasRetainedAudio, true);
+	assert.equal(retainedFlag, true);
+});
+
+test('centralized voice continuation and retained trigger helpers cover pantry, import, and shopping', () => {
+	for (const surface of ['pantry', 'import', 'shopping'] as const) {
+		const initial = captureVoiceContinuation({
+			modal: surface === 'shopping' ? '' : surface,
+			page: surface === 'shopping' ? 'shopping' : 'discover',
+			voiceTarget: surface,
+			reopenSettings: false
+		});
+		assert.deepEqual(initial, { surface, reopenSettings: false });
+
+		// Guest chains Settings -> Sign in to connect
+		const chained = captureVoiceContinuation({
+			modal: 'settings',
+			page: surface === 'shopping' ? 'shopping' : 'discover',
+			voiceTarget: '',
+			existing: initial,
+			reopenSettings: true
+		});
+		assert.deepEqual(chained, { surface, reopenSettings: true });
+
+		// Post-auth reopens Settings while keeping originating surface
+		const postAuth = resolveVoicePostAuth(chained);
+		assert.deepEqual(postAuth, {
+			action: 'settings',
+			continuation: { surface, reopenSettings: false }
+		});
+
+		// Closing Settings restores originating pantry, import, or shopping surface
+		const closed = resolveClosedVoiceContinuation(
+			'settings',
+			postAuth.action === 'settings' ? postAuth.continuation : null
+		);
+		assert.equal(closed.handled, true);
+		assert.equal(closed.continuation, null);
+		if (surface === 'shopping') {
+			assert.equal(closed.modal, '');
+			assert.equal(closed.navigateShopping, true);
+		} else {
+			assert.equal(closed.modal, surface);
+			assert.equal(closed.navigateShopping, false);
+		}
+	}
+
+	// Retained trigger reopens same inactive target, proceeds when starting a different target (#214), and confirms before in-place replacement
+	assert.equal(
+		planRetainedVoiceTrigger({
+			hasRetainedAudio: true,
+			retainedTarget: 'shopping',
+			target: 'shopping',
+			modal: '',
+			page: 'discover',
+			overlay: false,
+			reviewingDraft: false
+		}),
+		'reopen'
+	);
+	assert.equal(
+		planRetainedVoiceTrigger({
+			hasRetainedAudio: true,
+			retainedTarget: 'shopping',
+			target: 'pantry',
+			modal: 'pantry',
+			page: 'discover',
+			overlay: false,
+			reviewingDraft: false
+		}),
+		'proceed'
+	);
+	assert.equal(
+		planRetainedVoiceTrigger({
+			hasRetainedAudio: true,
+			retainedTarget: 'pantry',
+			target: 'pantry',
+			modal: 'pantry',
+			page: 'discover',
+			overlay: false,
+			reviewingDraft: false
+		}),
+		'confirm-replace'
+	);
+	assert.equal(
+		planRetainedVoiceTrigger({
+			hasRetainedAudio: true,
+			retainedTarget: 'pantry',
+			target: 'pantry',
+			confirmedReplace: true,
+			modal: 'pantry',
+			page: 'discover',
+			overlay: false,
+			reviewingDraft: false
+		}),
+		'proceed'
+	);
+});
+
+test('VoiceSettings SSR renders Sign in to connect for local guests and omits it for managedAuth or signed-in users', async () => {
+	const { readFileSync } = await import('node:fs');
+	const { createRequire } = await import('node:module');
+	const { runInNewContext } = await import('node:vm');
+	const { compile } = await import('svelte/compiler');
+	const svelte = await import('svelte');
+	const ts = (await import('typescript')).default;
+	const voiceConfigMod = await import('../src/lib/voice-config.ts');
+	const formValidationMod = await import('../src/lib/form-validation.ts');
+
+	const nodeRequire = createRequire(import.meta.url);
+	const svelteServer = nodeRequire('svelte/internal/server') as {
+		render: (comp: any, opts: { props: Record<string, unknown> }) => { body: string };
+	};
+
+	function compileSsr(relPath: string, modMap: Record<string, unknown>) {
+		const source = readFileSync(relPath, 'utf8');
+		const code = ts.transpileModule(
+			compile(source, { filename: relPath, generate: 'server' }).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+		const exports: { default?: any } = {};
+		const sandbox: Record<string, unknown> = {
+			exports,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected SSR import ${id}`);
+			},
+			String,
+			Boolean,
+			Array,
+			Object,
+			JSON
+		};
+		sandbox.globalThis = sandbox;
+		runInNewContext(code, sandbox);
+		return exports.default;
+	}
+
+	const baseMods: Record<string, unknown> = {
+		svelte,
+		'svelte/internal/server': svelteServer,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
+		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/form-validation.ts': formValidationMod,
+		'#lib/motion.ts': { revealMotion: () => ({}) },
+		'#lib/focus.ts': {
+			...focusMod,
+			focusTrap: () => ({}),
+			busyAction: () => ({}),
+			focusHandoff: () => ({})
+		}
+	};
+	const FormFieldSsr = compileSsr('src/lib/components/FormField.svelte', baseMods);
+	baseMods['./FormField.svelte'] = { __esModule: true, default: FormFieldSsr };
+	const VoiceSettingsSsr = compileSsr('src/lib/components/VoiceSettings.svelte', baseMods);
+
+	const guestLocal = svelteServer.render(VoiceSettingsSsr, {
+		props: {
+			provider: 'auto',
+			model: '',
+			apiKey: '',
+			localAvailable: false,
+			userId: undefined,
+			managedAuth: false
+		}
+	}).body;
+	assert.match(guestLocal, /Sign in to connect/);
+
+	const guestManaged = svelteServer.render(VoiceSettingsSsr, {
+		props: {
+			provider: 'auto',
+			model: '',
+			apiKey: '',
+			localAvailable: false,
+			userId: undefined,
+			managedAuth: true
+		}
+	}).body;
+	assert.doesNotMatch(guestManaged, /Sign in to connect/);
+	assert.match(guestManaged, /Sign in through your organization/);
+
+	const signedIn = svelteServer.render(VoiceSettingsSsr, {
+		props: {
+			provider: 'auto',
+			model: '',
+			apiKey: '',
+			localAvailable: false,
+			userId: 'user-1',
+			managedAuth: false
+		}
+	}).body;
+	assert.doesNotMatch(signedIn, /Sign in to connect/);
+
+	const rawCss = readFileSync('src/lib/components/VoiceSettings.svelte', 'utf8');
+	assert.match(rawCss, /#voice-settings-heading\s*\{[\s\S]*?scroll-margin-top:\s*16px/);
+
+	const coverUploadMod = await import('../src/lib/cover-upload.ts');
+	const importSessionMod = await import('../src/lib/import-session.ts');
+	const recipeDraftMod = await import('../src/lib/recipe-draft.ts');
+	const noopIcon = () => {};
+	baseMods['@lucide/svelte'] = new Proxy({}, { get: () => noopIcon });
+	baseMods['#lib/cover-upload.ts'] = coverUploadMod;
+	baseMods['#lib/import-session.ts'] = importSessionMod;
+	baseMods['#lib/recipe-cover.ts'] = coverMod;
+	baseMods['#lib/recipe-draft.ts'] = recipeDraftMod;
+	baseMods['#lib/recipe-scraper.ts'] = scraperMod;
+	const RecipeImportSsr = compileSsr('src/lib/components/RecipeImport.svelte', baseMods);
+
+	const liveDictationHtml = svelteServer.render(RecipeImportSsr, {
+		props: {
+			session: { ...importSessionMod.emptyImportSession(), text: '2 cups flour, 1 cup water' },
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {},
+			voiceBusy: true,
+			voiceBlocking: false
+		}
+	}).body;
+	// File input and non-empty submit stay enabled in SSR when voiceBlocking is false!
+	assert.doesNotMatch(liveDictationHtml, /aria-label="Recipe photo"[^>]*disabled/);
+	assert.match(
+		liveDictationHtml,
+		/<button class="primary full" type="submit" aria-busy="false">Create recipe draft/
+	);
+
+	const bufferedLockHtml = svelteServer.render(RecipeImportSsr, {
+		props: {
+			session: { ...importSessionMod.emptyImportSession(), text: '2 cups flour, 1 cup water' },
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {},
+			voiceBusy: true,
+			voiceBlocking: true
+		}
+	}).body;
+	assert.match(bufferedLockHtml, /aria-label="Recipe photo"[^>]*disabled=""/);
+
+	const retainedGuardHtml = svelteServer.render(RecipeImportSsr, {
+		props: {
+			session: {
+				...importSessionMod.emptyImportSession(),
+				text: '2 cups flour, 1 cup water',
+				draft: {
+					id: 'draft-1',
+					title: 'Flatbread',
+					description: '',
+					cuisine: 'Mediterranean',
+					difficulty: 'Easy',
+					time: 20,
+					servings: 2,
+					tags: [],
+					ingredients: [{ name: 'flour', quantity: 2, unit: 'cup' }],
+					steps: ['Mix and bake.'],
+					saved: false,
+					nutrition: { calories: 200, protein: 6, carbs: 40, fat: 1, fiber: 2 }
+				},
+				reviewingDraft: false
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {},
+			voiceBusy: false,
+			voiceBlocking: false,
+			voiceRetained: true
+		}
+	}).body;
+	assert.match(
+		retainedGuardHtml,
+		/<button class="primary full" type="submit" disabled="" aria-busy="false">Create recipe draft/
+	);
+	assert.match(
+		retainedGuardHtml,
+		/<button class="text-button" type="button" disabled="">Return to reviewed draft/
+	);
+	assert.match(retainedGuardHtml, /<button type="button" class="text-button">Clear<\/button>/);
+
+	// Verify RecipeImport client runtime & busyAction decoupling (voiceBusy vs voiceBlocking)
+	const nodeReq = createRequire(import.meta.url);
+	const svelteClient = nodeReq('svelte/internal/client') as {
+		effect_root: (fn: () => void) => () => void;
+		untrack: <T>(fn: () => T) => T;
+		tick: () => Promise<void>;
+	};
+	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	// Only Use voice uses voiceBusy in busyAction; all other capture/draft controls use voiceBlocking.
+	const busyActionMatches = [...rawImportSource.matchAll(/use:busyAction=\{([^}]+)\}/g)].map((m) =>
+		m[1].trim()
+	);
+	assert.deepEqual(
+		busyActionMatches.filter((expr) => expr.includes('voiceBusy')),
+		['busy || reading || voiceBusy || scanBusy']
+	);
+	assert.ok(busyActionMatches.filter((expr) => expr.includes('voiceBlocking')).length >= 6);
+
+	const importScriptEnd = rawImportSource.indexOf(
+		'</script>',
+		rawImportSource.indexOf('<script lang="ts">')
+	);
+	const hookedImportScript =
+		rawImportSource.slice(0, importScriptEnd) +
+		`
+		(globalThis as any).__onRecipeImportInit?.({
+			get session() { return session; },
+			openPhotoPicker,
+			clearSource,
+			discardDraft,
+			prepare,
+			saveDraft
+		});
+		</script>`;
+	const importClientJs = ts.transpileModule(
+		compile(hookedImportScript, {
+			filename: 'src/lib/components/RecipeImport.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	let importApi: any;
+	let stopCalls = 0;
+	let clearCalls = 0;
+	let captureCalls = 0;
+	const importState = {
+		session: { ...importSessionMod.emptyImportSession(), text: '2 cups flour, 1 cup water' },
+		voiceBusy: true,
+		voiceBlocking: false,
+		voiceRetained: false
+	};
+	const importExports: { default?: any } = {};
+	const importClientMods: Record<string, unknown> = {
+		...baseMods,
+		svelte: {
+			...svelte,
+			onDestroy: () => {},
+			untrack: svelteClient.untrack,
+			tick: svelteClient.tick
+		},
+		'svelte/internal/client': svelteClient
+	};
+	const importSandbox: Record<string, unknown> = {
+		exports: importExports,
+		require: (id: string) => {
+			if (id in importClientMods) return importClientMods[id];
+			throw new Error(`Unexpected RecipeImport client import ${id}`);
+		},
+		AbortController,
+		URL,
+		Error,
+		Promise,
+		String,
+		Boolean,
+		Number,
+		Array,
+		Object,
+		Math,
+		JSON
+	};
+	importSandbox.globalThis = importSandbox;
+	importSandbox.__onRecipeImportInit = (instance: any) => {
+		importApi = instance;
+	};
+	runInNewContext(importClientJs, importSandbox);
+	const disposeImport = svelteClient.effect_root(() => {
+		importExports.default(null, {
+			get session() {
+				return importState.session;
+			},
+			set session(v: any) {
+				importState.session = v;
+			},
+			get voiceBusy() {
+				return importState.voiceBusy;
+			},
+			get voiceBlocking() {
+				return importState.voiceBlocking;
+			},
+			get voiceRetained() {
+				return importState.voiceRetained;
+			},
+			stopVoice: () => {
+				stopCalls += 1;
+			},
+			clearVoice: () => {
+				clearCalls += 1;
+			},
+			capture: async () => {
+				captureCalls += 1;
+				return null;
+			},
+			save: () => {},
+			dictate: () => {}
+		});
+	});
+	try {
+		// Buffered lock (voiceBlocking = true) blocks prepare & clearSource
+		importState.voiceBlocking = true;
+		await importApi.prepare({ preventDefault() {} });
+		importApi.clearSource();
+		assert.equal(captureCalls, 0);
+		assert.equal(stopCalls, 0);
+		assert.equal(importState.session.text, '2 cups flour, 1 cup water');
+
+		// Retained voice guard (voiceRetained = true) blocks prepare while keeping clearSource enabled
+		importState.voiceBlocking = false;
+		importState.voiceBusy = false;
+		importState.voiceRetained = true;
+		await importApi.prepare({ preventDefault() {} });
+		assert.equal(captureCalls, 0);
+
+		// Live browser dictation (voiceBusy = true, voiceBlocking = false, voiceRetained = false) stops voice & submits/clears!
+		importState.voiceRetained = false;
+		importState.voiceBusy = true;
+		importState.voiceBlocking = false;
+		await importApi.prepare({ preventDefault() {} });
+		assert.equal(captureCalls, 1);
+		assert.equal(stopCalls, 1);
+
+		importState.voiceRetained = true;
+		importApi.clearSource();
+		assert.equal(stopCalls, 2);
+		assert.equal(clearCalls, 1);
+		assert.equal(importState.session.text, '');
+	} finally {
+		disposeImport();
+	}
+});
+
+test('voice controller allows browser dictation to yield to edits and retains buffered uploads', async () => {
+	const user: User = {
+		id: 'voice-user',
+		householdId: 'voice-household',
+		name: 'Voice User',
+		email: 'voice@example.test'
+	};
+	let modal = '';
+	let page = 'shopping';
+	let shoppingText = '';
+	let stopCalls = 0;
+	let abortCalls = 0;
+	const captures: Array<{
+		hasRetainedAudio: boolean;
+		isStopping: boolean;
+		start: () => Promise<void>;
+		retry: () => Promise<void>;
+		stop: () => void;
+		abortUpload: () => void;
+		cancel: () => void;
+		discard: () => void;
+	}> = [];
+	const controller = voiceControllerMod.createVoiceController({
+		getUser: () => user,
+		getModal: () => modal,
+		setModal: (value) => (modal = value),
+		getPage: () => page,
+		navigate: (value) => (page = value),
+		getOverlay: () => false,
+		getResumeDialog: () => '',
+		setResumeDialog: () => {},
+		clearPendingAIContinuation: () => {},
+		clearModalError: () => {},
+		closeMobileNav: () => {},
+		openAuthentication: () => {},
+		openVoiceSettingsModal: () => {},
+		openImportModal: () => {},
+		getImportSession: () => importSessionMod.emptyImportSession(),
+		getPantryInput: () => '',
+		setPantryInput: () => {},
+		getShoppingText: () => shoppingText,
+		setShoppingText: (value) => (shoppingText = value),
+		notify: () => {},
+		createCapture: (callbacks) => {
+			const capture = {
+				hasRetainedAudio: false,
+				isStopping: false,
+				async start() {
+					callbacks.state('recording');
+				},
+				async retry() {},
+				stop() {
+					stopCalls += 1;
+					callbacks.state('idle');
+				},
+				abortUpload() {
+					abortCalls += 1;
+					capture.hasRetainedAudio = true;
+					callbacks.retained?.(true);
+					callbacks.state('idle');
+				},
+				cancel() {},
+				discard() {}
+			};
+			captures.push(capture);
+			return capture;
+		}
+	});
+	try {
+		controller.setProvider('browser');
+		await controller.start('shopping');
+		assert.equal(controller.snapshot.busy, true);
+		assert.equal(controller.snapshot.blocking, false);
+		shoppingText = '2 lemons';
+		controller.stopForInteraction();
+		assert.equal(stopCalls, 1);
+		assert.equal(controller.snapshot.busy, false);
+
+		controller.setProvider('groq');
+		controller.setApiKey('test-key');
+		await controller.start('shopping');
+		assert.equal(controller.snapshot.blocking, true);
+		controller.stopForInteraction();
+		assert.equal(stopCalls, 1);
+		captures[1].isStopping = true;
+		controller.stopFinalizingDictation();
+		assert.equal(abortCalls, 1);
+		assert.equal(controller.snapshot.retained, true);
+		assert.equal(controller.snapshot.blocking, false);
+	} finally {
+		controller.destroy();
+	}
 });
 
 test('probeLocalWhisper coalesces SvelteKit server_fetch wrappers, enforces 30s/5s TTLs, bounds 16 keys, and honors resetLocalWhisperProbeCache', async (t) => {
@@ -1568,120 +2428,387 @@ const nodeRequire = createRequire(import.meta.url);
 const svelteClient = nodeRequire('svelte/internal/client') as {
 	effect_root: (fn: () => void) => () => void;
 	flush: (fn?: () => void) => void;
+	tick: () => Promise<void>;
 	untrack: <T>(fn: () => T) => T;
 };
 const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+const noopComponent = () => {};
+const iconProxy = new Proxy({}, { get: () => noopComponent });
 
-type VoicePageHarnessApi = {
-	user: User | null;
-	modal: string;
-	page: string;
-	resumeDialog: string;
-	pendingAIContinuation: unknown;
-	voiceProvider: VoiceProvider;
-	voiceModel: string;
-	voiceApiKey: string;
-	voiceTarget: string;
-	voiceError: string;
-	voiceRetained: boolean;
-	importReviewingDraft: boolean;
-	readonly localVoiceAvailable: boolean;
-	readonly toastText: string;
-	dictate: () => void;
-	dictateRecipe: () => void;
-	dictateShopping: () => void;
-	retryVoiceTranscription: () => Promise<void>;
-	openVoiceSettings: () => void;
-	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
-	openButlerControl: (target: string) => void;
-	closeDialog: () => void;
-	seedRetainedVoiceCapture: (capture: unknown, target: 'pantry' | 'import' | 'shopping') => void;
+test('VoiceSessionBanner renders accessible live status and recovery controls via SSR', () => {
+	const source = readFileSync('src/lib/components/VoiceSessionBanner.svelte', 'utf8');
+	const compiled = compile(source, {
+		filename: 'src/lib/components/VoiceSessionBanner.svelte',
+		generate: 'server'
+	}).js.code;
+	const cjs = ts.transpileModule(compiled, {
+		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+	}).outputText;
+	const exports: Record<string, any> = {};
+	const modMap: Record<string, unknown> = {
+		svelte,
+		'svelte/internal/server': svelteServer,
+		'svelte/internal/disclose-version': {},
+		'svelte/internal/init-operations': {},
+		'@lucide/svelte': iconProxy,
+		'#lib/focus.ts': { busyAction: () => ({}), focusHandoff: () => ({}) },
+		...focusMod,
+		'#lib/motion.ts': { revealMotion: () => ({}) }
+	};
+	const sandbox: Record<string, unknown> = {
+		exports,
+		require: (id: string) => {
+			if (id in modMap) return modMap[id];
+			throw new Error(`Unexpected VoiceSessionBanner import ${id}`);
+		}
+	};
+	sandbox.globalThis = sandbox;
+	runInNewContext(cjs, sandbox);
+
+	const recordingHtml = render(exports.default, {
+		props: {
+			busy: true,
+			starting: false,
+			state: 'recording',
+			retained: false,
+			error: '',
+			onstop: () => {},
+			oncancel: () => {},
+			onretry: () => {},
+			onsettings: () => {},
+			onsignin: () => {},
+			showSignin: true,
+			ondiscard: () => {}
+		}
+	}).body;
+	assert.match(recordingHtml, /role="status"[^>]*aria-live="polite"/);
+	assert.match(recordingHtml, /Listening… up to 2 minutes/);
+	assert.match(recordingHtml, /Stop recording/);
+	assert.match(recordingHtml, /Cancel voice/);
+
+	const recoveryHtml = render(exports.default, {
+		props: {
+			busy: false,
+			starting: false,
+			state: 'idle',
+			retained: true,
+			error: 'Sign in to use voice transcription.',
+			onstop: () => {},
+			oncancel: () => {},
+			onretry: () => {},
+			onsettings: () => {},
+			ondiscard: () => {}
+		}
+	}).body;
+	assert.match(recoveryHtml, /class="voice-session voice-recovery[^"]*"/);
+	assert.match(recoveryHtml, /role="alert"[^>]*>Sign in to use voice transcription\.</);
+	assert.match(recoveryHtml, /Retry transcription/);
+	assert.match(recoveryHtml, /Open Settings/);
+	assert.match(recoveryHtml, /Sign in/);
+	assert.match(recoveryHtml, /Discard recording/);
+
+	const browserErrorHtml = render(exports.default, {
+		props: {
+			busy: false,
+			starting: false,
+			state: 'idle',
+			retained: false,
+			error: 'Dictation failed. Try again.',
+			onstop: () => {},
+			oncancel: () => {},
+			onretry: () => {},
+			onsettings: () => {},
+			onsignin: () => {},
+			showSignin: true,
+			ondiscard: () => {}
+		}
+	}).body;
+	assert.match(browserErrorHtml, /Try again/);
+	assert.match(browserErrorHtml, /Dictation failed/);
+	assert.match(browserErrorHtml, /Sign in/);
+});
+
+type FakeCaptureHandle = {
+	callbacks: voiceControllerMod.VoiceCaptureCallbacks;
+	hasRetained: boolean;
+	cancelled: boolean;
+	discarded: boolean;
+	startCalls: voiceConfigMod.VoiceOptions[];
+	retryCalls: voiceConfigMod.VoiceOptions[];
+	finishStart?: () => void;
 };
 
-function injectVoicePageHook(svelteSource: string): string {
+const rawRecipeImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+
+function injectScriptHook(svelteSource: string, hookCode: string): string {
 	const instanceStart = svelteSource.indexOf('<script lang="ts">');
 	assert.notEqual(instanceStart, -1);
 	const instanceEnd = svelteSource.indexOf('</script>', instanceStart);
 	assert.notEqual(instanceEnd, -1);
-	const hook = `
+	return svelteSource.slice(0, instanceEnd) + `\n${hookCode}\n` + svelteSource.slice(instanceEnd);
+}
+
+const pageVoiceHook = `
 	(globalThis as any).__onVoicePageInit?.({
+		get kitchen() { return kitchen; },
+		set kitchen(value: AppState) { kitchen = value; },
 		get user() { return user; },
 		set user(value: User | null) { user = value; },
+		get page() { return page; },
+		set page(value: string) { page = value; },
 		get modal() { return modal; },
 		set modal(value: string) { modal = value; },
-		get page() { return page; },
-		set page(value: string) { page = value as typeof page; },
 		get resumeDialog() { return resumeDialog; },
-		set resumeDialog(value: string) { resumeDialog = value as ResumeDialog; },
+		set resumeDialog(value: ResumeDialog) { resumeDialog = value; },
 		get pendingAIContinuation() { return pendingAIContinuation; },
 		set pendingAIContinuation(value: unknown) { pendingAIContinuation = value as any; },
-		get voiceProvider() { return voiceProvider; },
-		set voiceProvider(value: VoiceProvider) { voiceProvider = value; },
-		get voiceModel() { return voiceModel; },
-		set voiceModel(value: string) { voiceModel = value; },
-		get voiceApiKey() { return voiceApiKey; },
-		set voiceApiKey(value: string) { voiceApiKey = value; },
-		get voiceTarget() { return voiceTarget; },
-		set voiceTarget(value: string) { voiceTarget = value as typeof voiceTarget; },
-		get voiceError() { return voiceError; },
-		set voiceError(value: string) { voiceError = value; },
-		get voiceRetained() { return voiceRetained; },
-		set voiceRetained(value: boolean) { voiceRetained = value; },
-		get importReviewingDraft() { return importSession.reviewingDraft; },
-		set importReviewingDraft(value: boolean) { importSession.reviewingDraft = value; },
-		get localVoiceAvailable() { return localVoiceAvailable; },
-		get toastText() { return statusStore.state.toast?.message ?? ''; },
-		dictate,
-		dictateRecipe,
-		dictateShopping,
-		retryVoiceTranscription,
-		openVoiceSettings,
+		get pantryInput() { return pantryInput; },
+		set pantryInput(value: string) { pantryInput = value; },
+		get shoppingText() { return shoppingText; },
+		set shoppingText(value: string) { shoppingText = value; },
+		get importSession() { return importSession; },
+		set importSession(value: ImportSession) { importSession = value; },
+		get butlerOpen() { return butlerOpen; },
+		set butlerOpen(value: boolean) { butlerOpen = value; },
+		get selected() { return selected; },
+		set selected(value: Recipe | null) { selected = value; },
+		get editingRecipe() { return editingRecipe; },
+		set editingRecipe(value: Recipe | null) { editingRecipe = value; },
+		get mobileNav() { return mobileNav; },
+		set mobileNav(value: boolean) { mobileNav = value; },
+		get voice() { return voice; },
+		get voiceController() { return voiceController; },
+		get voiceProvider() { return voice.provider; },
+		set voiceProvider(value: import('#lib/voice-config.ts').VoiceProvider) { voiceController.setProvider(value); },
+		get voiceModel() { return voice.model; },
+		set voiceModel(value: string) { voiceController.setModel(value); },
+		get voiceApiKey() { return voice.apiKey; },
+		set voiceApiKey(value: string) { voiceController.setApiKey(value); },
+		get localVoiceAvailable() { return voice.localAvailable; },
+		get toast() { return statusStore.state.toast?.message ?? ''; },
+		set authMode(value: string) { authMode = value; },
+		set email(value: string) { email = value; },
+		set password(value: string) { password = value; },
+		set deletePassword(value: string) { deletePassword = value; },
+		set runtimeAuthMode(value: 'local' | 'oidc' | 'proxy' | 'invalid' | null) { runtimeAuthMode = value; },
+		set runtimeLogoutUrl(value: string | null) { runtimeLogoutUrl = value; },
+		set authMetadataLoaded(value: boolean) { authMetadataLoaded = value; },
+		navigate,
 		openSettings,
 		openButlerControl,
 		closeDialog,
-		seedRetainedVoiceCapture: (capture: unknown, target: VoiceTarget) => {
-			voiceCapture = capture as VoiceCapture;
-			voiceTarget = target;
-			voiceRetained = true;
-		}
+		refreshAuth,
+		authenticate,
+		logout,
+		deleteAccount,
+		clearManagedIdentity,
+		dictate,
+		dictateRecipe,
+		dictateShopping,
+		addIngredients,
+		addShoppingQuickItem,
+		movePurchasedToPantry,
+		saveImportedRecipe,
+		applyButler
 	});
 `;
-	return svelteSource.slice(0, instanceEnd) + hook + svelteSource.slice(instanceEnd);
-}
 
-const hookedVoicePageSource = injectVoicePageHook(rawPageSource);
-const hookedScriptEnd =
-	hookedVoicePageSource.indexOf('</script>', hookedVoicePageSource.indexOf('<script lang="ts">')) +
-	'</script>'.length;
-const voicePageClientJs = ts.transpileModule(
-	compile(hookedVoicePageSource.slice(0, hookedScriptEnd), {
-		filename: 'src/routes/+page.svelte',
-		generate: 'client'
-	}).js.code,
+const compiledVoicePageCjs = ts.transpileModule(
+	compile(
+		(() => {
+			const hooked = injectScriptHook(rawPageSource, pageVoiceHook);
+			const scriptEnd =
+				hooked.indexOf('</script>', hooked.indexOf('<script lang="ts">')) + '</script>'.length;
+			return hooked.slice(0, scriptEnd);
+		})(),
+		{ filename: 'src/routes/+page.svelte', generate: 'client' }
+	).js.code,
 	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
 ).outputText;
 
+const compiledRecipeImportCjs = ts.transpileModule(
+	compile(
+		(() => {
+			const hooked = injectScriptHook(
+				rawRecipeImportSource,
+				`(globalThis as any).__onRecipeImportInit?.({
+					clearSource,
+					discardDraft,
+					get session() { return session; }
+				});`
+			);
+			return hooked.slice(0, hooked.lastIndexOf('</script>') + '</script>'.length);
+		})(),
+		{ filename: 'src/lib/components/RecipeImport.svelte', generate: 'client' }
+	).js.code,
+	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+).outputText;
+
+type VoicePageApi = {
+	kitchen: AppState;
+	user: User | null;
+	page: string;
+	modal: string;
+	resumeDialog: import('../src/lib/voice-capture.ts').ResumeDialog;
+	pendingAIContinuation: unknown;
+	pantryInput: string;
+	shoppingText: string;
+	importSession: import('../src/lib/import-session.ts').ImportSession;
+	butlerOpen: boolean;
+	selected: Recipe | null;
+	editingRecipe: Recipe | null;
+	mobileNav: boolean;
+	readonly voice: VoiceControllerSnapshot;
+	readonly voiceController: ReturnType<typeof voiceControllerMod.createVoiceController>;
+	voiceProvider: VoiceProvider;
+	voiceModel: string;
+	voiceApiKey: string;
+	readonly localVoiceAvailable: boolean;
+	readonly toast: string;
+	authMode: string;
+	email: string;
+	password: string;
+	deletePassword: string;
+	runtimeAuthMode: 'local' | 'oidc' | 'proxy' | 'invalid' | null;
+	runtimeLogoutUrl: string | null;
+	authMetadataLoaded: boolean;
+	navigate: (nextPage: string) => void;
+	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
+	openButlerControl: (target: string) => void;
+	closeDialog: () => void;
+	refreshAuth: () => Promise<void>;
+	authenticate: (event: SubmitEvent) => Promise<void>;
+	logout: () => Promise<void>;
+	deleteAccount: (event: SubmitEvent) => Promise<void>;
+	clearManagedIdentity: () => void;
+	dictate: () => void;
+	dictateRecipe: () => void;
+	dictateShopping: () => void;
+	addIngredients: (event?: SubmitEvent) => Promise<void>;
+	addShoppingQuickItem: () => void;
+	movePurchasedToPantry: () => void;
+	saveImportedRecipe: (recipe: Recipe) => void;
+	applyButler: (commands: unknown[], expectedSnapshot: string) => Promise<string>;
+};
+
 function makeMemoryStorage() {
 	const store = new Map<string, string>();
-	return {
-		getItem: (key: string) => store.get(key) ?? null,
-		setItem: (key: string, value: string) => void store.set(key, value),
-		removeItem: (key: string) => void store.delete(key),
-		clear: () => store.clear()
-	};
+	return new Proxy(store, {
+		get(target, prop) {
+			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
+			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
+			if (prop === 'removeItem') return (key: string) => void target.delete(key);
+			if (prop === 'clear') return () => target.clear();
+			if (prop === 'key') return (index: number) => [...target.keys()][index] ?? null;
+			if (prop === 'length') return target.size;
+			return [...target.keys()][prop as any];
+		},
+		ownKeys(target) {
+			return [...target.keys()];
+		},
+		getOwnPropertyDescriptor(target, prop) {
+			if (typeof prop === 'string' && target.has(prop)) {
+				return { configurable: true, enumerable: true, value: target.get(prop) };
+			}
+			return undefined;
+		}
+	}) as unknown as Storage;
 }
 
-function createVoicePageHarness(options: {
-	fetchImpl: typeof fetch;
+type VoicePageHarnessOptions = {
+	fetchImpl?: typeof fetch;
 	includeAbortController?: boolean;
 	initialStorage?: Record<string, string>;
-	VoiceCaptureImpl?: unknown;
-}) {
-	const noopComponent = () => {};
-	const iconProxy = new Proxy({}, { get: () => noopComponent });
+};
+
+function createVoicePageHarness(input?: typeof fetch | VoicePageHarnessOptions) {
+	const options: VoicePageHarnessOptions =
+		typeof input === 'function' ? { fetchImpl: input } : (input ?? {});
+	const captures: FakeCaptureHandle[] = [];
+	const storage = makeMemoryStorage();
+	for (const [key, value] of Object.entries(options.initialStorage ?? {})) {
+		storage.setItem(key, value);
+	}
+
+	class ControlledVoiceCapture {
+		private handle: FakeCaptureHandle;
+		constructor(callbacks: voiceControllerMod.VoiceCaptureCallbacks) {
+			this.handle = {
+				callbacks,
+				hasRetained: false,
+				cancelled: false,
+				discarded: false,
+				startCalls: [],
+				retryCalls: []
+			};
+			captures.push(this.handle);
+		}
+		get hasRetainedAudio() {
+			return this.handle.hasRetained;
+		}
+		async start(opts: voiceConfigMod.VoiceOptions) {
+			this.handle.startCalls.push(opts);
+			this.handle.callbacks.state('recording');
+			await new Promise<void>((resolve) => {
+				this.handle.finishStart = resolve;
+			});
+		}
+		async retry(opts: voiceConfigMod.VoiceOptions) {
+			this.handle.retryCalls.push(opts);
+			this.handle.callbacks.state('transcribing');
+			await new Promise<void>((resolve) => {
+				this.handle.finishStart = resolve;
+			});
+		}
+		stop() {
+			this.handle.callbacks.state('transcribing');
+		}
+		cancel() {
+			this.handle.cancelled = true;
+			this.handle.hasRetained = false;
+			this.handle.callbacks.retained?.(false);
+			this.handle.finishStart?.();
+		}
+		discard() {
+			this.handle.discarded = true;
+			this.handle.hasRetained = false;
+			this.handle.callbacks.retained?.(false);
+		}
+	}
+
+	const defaultFetch: typeof fetch = async (reqInput) => {
+		const url = String(reqInput);
+		if (url.endsWith('/api/voice')) {
+			return Response.json({ localAvailable: false });
+		}
+		if (url.endsWith('/api/auth')) {
+			return Response.json({
+				user: null,
+				authMode: 'local',
+				loginUrl: null,
+				logoutUrl: null,
+				capabilities: { emailDelivery: false, recipeSearch: false }
+			});
+		}
+		if (url.endsWith('/api/state')) {
+			return Response.json({ state: null });
+		}
+		return Response.json({
+			ok: true,
+			providers: [],
+			accounts: [],
+			configured: false,
+			mode: 'unavailable'
+		});
+	};
+
 	const modMap: Record<string, unknown> = {
-		svelte: { ...svelte, untrack: svelteClient.untrack },
+		svelte: {
+			...svelte,
+			onDestroy: () => {},
+			untrack: svelteClient.untrack,
+			tick: svelteClient.tick
+		},
 		'svelte/animate': svelteAnimate,
 		'svelte/internal/client': svelteClient,
 		'svelte/internal/disclose-version': {},
@@ -1692,6 +2819,7 @@ function createVoicePageHarness(options: {
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			...focusMod,
 			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
@@ -1714,6 +2842,8 @@ function createVoicePageHarness(options: {
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
@@ -1725,28 +2855,41 @@ function createVoicePageHarness(options: {
 		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': {
 			...voiceCaptureMod,
-			VoiceCapture: options.VoiceCaptureImpl ?? class {}
+			VoiceCapture: ControlledVoiceCapture
 		},
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': {
+			...voiceControllerMod,
+			createVoiceController: (host: voiceControllerMod.VoiceControllerHost) =>
+				voiceControllerMod.createVoiceController({
+					...host,
+					createCapture: host.createCapture ?? ((cb) => new ControlledVoiceCapture(cb))
+				})
+		},
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/state-schema.ts': stateSchemaMod,
+		'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
 			__esModule: true,
 			default: noopComponent,
 			emptyImportSession: importSessionMod.emptyImportSession
 		}
 	};
-	const storage = makeMemoryStorage();
-	for (const [key, value] of Object.entries(options.initialStorage ?? {})) {
-		storage.setItem(key, value);
-	}
+
 	const exports: { default?: any } = {};
-	let api!: VoicePageHarnessApi;
+	let api!: VoicePageApi;
 	const sandbox: Record<string, unknown> = {
 		exports,
 		require: (id: string) => {
@@ -1789,8 +2932,10 @@ function createVoicePageHarness(options: {
 		setInterval,
 		clearInterval,
 		localStorage: storage,
-		navigator: { onLine: true },
+		navigator: { onLine: true, language: 'en-US' },
 		document: {
+			activeElement: null,
+			body: {},
 			documentElement: { dataset: {}, classList: { toggle: () => {} } },
 			getElementById: () => null,
 			querySelector: () => null
@@ -1799,14 +2944,14 @@ function createVoicePageHarness(options: {
 			location: { assign: () => {}, reload: () => {} },
 			scrollTo: () => {}
 		},
-		fetch: options.fetchImpl
+		fetch: options.fetchImpl ?? defaultFetch
 	};
 	sandbox.globalThis = sandbox;
-	sandbox.__onVoicePageInit = (instance: VoicePageHarnessApi) => {
+	sandbox.__onVoicePageInit = (instance: VoicePageApi) => {
 		api = instance;
 	};
 	statusMod.resetStatus();
-	runInNewContext(voicePageClientJs, sandbox);
+	runInNewContext(compiledVoicePageCjs, sandbox);
 	const disposeEffect = svelteClient.effect_root(() => {
 		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
@@ -1815,8 +2960,489 @@ function createVoicePageHarness(options: {
 		disposeEffect();
 		statusMod.resetStatus();
 	};
-	return { api, storage, dispose };
+
+	return { api, captures, storage, modMap, dispose };
 }
+
+test('voice controller in +page.svelte preserves retained WAV audio and drafts across HTTP 401 Settings checks and same-account sign-in, and clears on sign-out or account switch', async () => {
+	const userA: User = {
+		id: 'user-a',
+		householdId: 'house-a',
+		name: 'Ada Lovelace',
+		email: 'ada@example.test'
+	};
+	const userB: User = {
+		id: 'user-b',
+		householdId: 'house-b',
+		name: 'Grace Hopper',
+		email: 'grace@example.test'
+	};
+	let serverUser: User | null = { ...userA };
+
+	const harness = createVoicePageHarness(async (input, init) => {
+		const url = String(input);
+		if (url.endsWith('/api/auth') && (!init?.method || init.method === 'GET')) {
+			return Response.json({
+				user: serverUser,
+				authMode: 'local',
+				loginUrl: null,
+				logoutUrl: null,
+				capabilities: { emailDelivery: false, recipeSearch: false }
+			});
+		}
+		if (url.endsWith('/api/auth') && init?.method === 'POST') {
+			const body = JSON.parse(String(init.body ?? '{}'));
+			if (body.action === 'login') {
+				serverUser = body.email === userB.email ? { ...userB } : { ...userA };
+				return Response.json({ user: serverUser });
+			}
+			serverUser = null;
+			return Response.json({ ok: true });
+		}
+		if (url.endsWith('/api/voice')) {
+			return Response.json({ localAvailable: true });
+		}
+		if (url.endsWith('/api/state')) {
+			return Response.json({ state: null });
+		}
+		return Response.json({
+			ok: true,
+			providers: [],
+			accounts: [],
+			configured: false,
+			mode: 'unavailable'
+		});
+	});
+
+	try {
+		const { api, captures } = harness;
+		api.user = { ...userA };
+		await Promise.resolve();
+		api.voiceController.setProvider('groq');
+		api.voiceController.setModel('whisper-large-v3-turbo');
+		api.voiceController.setApiKey('gsk_initial_key');
+		api.pantryInput = '2 avocados';
+		api.modal = 'pantry';
+
+		const startPromise = api.voiceController.start('pantry');
+		await Promise.resolve();
+		const cap1 = captures.at(-1)!;
+		assert.equal(api.voice.busy, true);
+		assert.equal(api.voice.ownerId, 'user-a');
+
+		// Simulate HTTP 401 upload failure: WAV retained, server session expired
+		serverUser = null;
+		cap1.hasRetained = true;
+		cap1.callbacks.retained?.(true);
+		cap1.callbacks.error('Sign in to use voice transcription.', 401);
+		cap1.callbacks.state('idle');
+		cap1.finishStart?.();
+		await startPromise;
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		// Passive 401 refreshAuth set user to null WITHOUT dropping retained WAV or draft
+		assert.equal(api.user, null);
+		assert.equal(api.voice.retained, true);
+		assert.equal(api.voice.ownerId, 'user-a');
+		assert.equal(api.voice.apiKey, 'gsk_initial_key');
+		assert.equal(api.pantryInput, '2 avocados');
+
+		// Opening Voice input Settings also preserves retained WAV, updated key, draft, and resume target
+		api.voiceController.openSettings();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, 'pantry');
+		assert.equal(api.voice.retained, true);
+		api.voiceController.setApiKey('gsk_updated_key');
+		api.closeDialog();
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.voice.retained, true);
+		assert.equal(api.voice.apiKey, 'gsk_updated_key');
+
+		// Clicking Retry while signed out redirects to Auth with resumeDialog = 'pantry'
+		await api.voiceController.retry();
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.resumeDialog, 'pantry');
+		assert.equal(api.voice.retained, true);
+
+		// Signing back into the SAME account (userA) preserves retained WAV and draft and reopens pantry
+		api.authMode = 'login';
+		api.email = userA.email;
+		api.password = 'ValidPassword123!';
+		await api.authenticate({ preventDefault: () => {} } as unknown as SubmitEvent);
+		assert.equal((api.user as User | null)?.id, 'user-a');
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.voice.retained, true);
+		assert.equal(api.voice.apiKey, 'gsk_updated_key');
+		assert.equal(api.pantryInput, '2 avocados');
+
+		// Retrying now uploads with updated key and appends punctuated conjunction cleanly
+		const retryPromise = api.voiceController.retry();
+		await Promise.resolve();
+		assert.deepEqual(cap1.retryCalls, [
+			{ provider: 'groq', model: 'whisper-large-v3-turbo', apiKey: 'gsk_updated_key' }
+		]);
+		cap1.hasRetained = false;
+		cap1.callbacks.retained?.(false);
+		cap1.callbacks.text('and 1 1/2 cups milk.');
+		cap1.callbacks.state('idle');
+		cap1.finishStart?.();
+		await retryPromise;
+		assert.equal(api.voice.retained, false);
+		assert.equal(api.pantryInput, '2 avocados, and 1 1/2 cups milk');
+
+		await api.addIngredients();
+		const avocado = api.kitchen.pantry.find((i) => !i.sample && i.name === 'avocados');
+		const milk = api.kitchen.pantry.find((i) => !i.sample && i.name === 'milk');
+		assert.equal(avocado?.quantity, 2);
+		assert.equal(avocado?.unit, 'each');
+		assert.equal(milk?.quantity, 1.5);
+		assert.equal(milk?.unit, 'cup');
+
+		// Signing into ANOTHER account (userB) after a retained error clears WAV, API key, and drafts
+		api.pantryInput = 'secret saffron';
+		const start2 = api.voiceController.start('pantry');
+		await Promise.resolve();
+		const cap2 = captures.at(-1)!;
+		serverUser = null;
+		cap2.hasRetained = true;
+		cap2.callbacks.retained?.(true);
+		cap2.callbacks.error('Sign in to use voice transcription.', 401);
+		cap2.callbacks.state('idle');
+		cap2.finishStart?.();
+		await start2;
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(api.voice.retained, true);
+
+		api.modal = 'auth';
+		api.authMode = 'login';
+		api.email = userB.email;
+		api.password = 'ValidPassword123!';
+		await api.authenticate({ preventDefault: () => {} } as unknown as SubmitEvent);
+		assert.equal((api.user as User | null)?.id, 'user-b');
+		assert.equal(api.voice.retained, false);
+		assert.equal(api.voice.apiKey, '');
+		assert.equal(api.voice.target, '');
+		assert.equal(api.pantryInput, '');
+
+		// Explicit logout clears retained WAV, API key, and recovery target
+		api.voiceController.setProvider('groq');
+		api.voiceController.setApiKey('gsk_user_b');
+		const start3 = api.voiceController.start('pantry');
+		await Promise.resolve();
+		const cap3 = captures.at(-1)!;
+		cap3.hasRetained = true;
+		cap3.callbacks.retained?.(true);
+		cap3.callbacks.error('Network glitch.');
+		cap3.callbacks.state('idle');
+		cap3.finishStart?.();
+		await start3;
+		assert.equal(api.voice.retained, true);
+		await api.logout();
+		assert.equal(api.voice.retained, false);
+		assert.equal(api.voice.apiKey, '');
+		assert.equal(api.voice.target, '');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('shopping navigation cancels active capture, keeps idle retained WAV audio, and preserves typed commas alongside dictated items', async () => {
+	const harness = createVoicePageHarness();
+	try {
+		const { api, captures } = harness;
+		api.user = {
+			id: 'shopper-1',
+			householdId: 'house-1',
+			name: 'Chef',
+			email: 'chef@example.test'
+		};
+		api.kitchen = dataMod.createNewUserState();
+		api.page = 'shopping';
+		await Promise.resolve();
+		api.voiceController.setProvider('groq');
+		api.voiceController.setModel('whisper-large-v3-turbo');
+		api.voiceController.setApiKey('gsk_shop');
+
+		// 1. Active shopping capture is cancelled on leaving Shopping list
+		const activePromise = api.voiceController.start('shopping');
+		await Promise.resolve();
+		const activeCap = captures.at(-1)!;
+		assert.equal(api.voice.busy, true);
+		assert.equal(api.voice.target, 'shopping');
+		api.navigate('pantry');
+		await Promise.resolve();
+		assert.equal(activeCap.cancelled, true);
+		assert.equal(api.voice.busy, false);
+		assert.equal(api.voice.target, '');
+		await activePromise;
+
+		// 2. Idle retained WAV audio survives shopping view switches and retries on return
+		api.navigate('shopping');
+		api.shoppingText = 'chicken, boneless thighs';
+		api.voiceController.onShoppingInput(api.shoppingText);
+
+		const retainedPromise = api.voiceController.start('shopping');
+		await Promise.resolve();
+		const retainedCap = captures.at(-1)!;
+		retainedCap.hasRetained = true;
+		retainedCap.callbacks.retained?.(true);
+		retainedCap.callbacks.error('Temporary service error.');
+		retainedCap.callbacks.state('idle');
+		retainedCap.finishStart?.();
+		await retainedPromise;
+
+		assert.equal(api.voice.retained, true);
+		assert.equal(api.voice.target, 'shopping');
+
+		// Switch to Pantry and Discover and back to Shopping list
+		api.navigate('pantry');
+		await Promise.resolve();
+		assert.equal(api.voice.retained, true);
+		assert.equal(api.voice.target, 'shopping');
+		api.navigate('discover');
+		await Promise.resolve();
+		assert.equal(api.voice.retained, true);
+		api.navigate('shopping');
+		await Promise.resolve();
+		assert.equal(api.voice.retained, true);
+		assert.equal(api.voice.target, 'shopping');
+		assert.equal(api.shoppingText, 'chicken, boneless thighs');
+
+		// Retry succeeds and appends '2 lemons.' -> quick-add creates 1 'chicken, boneless thighs' + 1 'lemons'
+		const retryTask = api.voiceController.retry();
+		await Promise.resolve();
+		retainedCap.hasRetained = false;
+		retainedCap.callbacks.retained?.(false);
+		retainedCap.callbacks.text('2 lemons.');
+		retainedCap.callbacks.state('idle');
+		retainedCap.finishStart?.();
+		await retryTask;
+
+		assert.equal(api.shoppingText, 'chicken, boneless thighs, 2 lemons');
+		api.addShoppingQuickItem();
+		assert.equal(api.shoppingText, '');
+		assert.deepEqual(
+			api.kitchen.shopping.map((i) => ({ name: i.name, quantity: i.quantity, unit: i.unit })),
+			[
+				{ name: 'chicken, boneless thighs', quantity: 1, unit: 'each' },
+				{ name: 'lemons', quantity: 2, unit: 'each' }
+			]
+		);
+
+		// 3. Dictating fractions, fluid ounces, and plural loaves merges loaves during pantry transfer
+		const loafTask = api.voiceController.start('shopping');
+		await Promise.resolve();
+		const loafCap = captures.at(-1)!;
+		loafCap.callbacks.text(
+			'1/2 loaf sourdough, 12 fluid ounces sparkling water, and 2 loaves sourdough.'
+		);
+		loafCap.callbacks.state('idle');
+		loafCap.finishStart?.();
+		await loafTask;
+
+		api.addShoppingQuickItem();
+		for (const item of api.kitchen.shopping) {
+			if (item.name === 'sourdough' || item.name === 'sparkling water') item.checked = true;
+		}
+		api.movePurchasedToPantry();
+		const sourdough = api.kitchen.pantry.find((i) => i.name === 'sourdough');
+		const water = api.kitchen.pantry.find((i) => i.name === 'sparkling water');
+		assert.equal(sourdough?.quantity, 2.5);
+		assert.equal(sourdough?.unit, 'loaf');
+		assert.equal(water?.quantity, 12);
+		assert.equal(water?.unit, 'fl oz');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('recipe import exits draft review before Settings redirect and clears retained import audio on Clear, Discard draft, and Save', async () => {
+	const importerUser: User = {
+		id: 'importer-1',
+		householdId: 'house-1',
+		name: 'Baker',
+		email: 'baker@example.test'
+	};
+	const harness = createVoicePageHarness(async (input) => {
+		const url = String(input);
+		if (url.endsWith('/api/auth')) {
+			return Response.json({
+				user: importerUser,
+				authMode: 'local',
+				loginUrl: null,
+				logoutUrl: null,
+				capabilities: { emailDelivery: false, recipeSearch: false }
+			});
+		}
+		if (url.endsWith('/api/voice')) {
+			return Response.json({ localAvailable: false });
+		}
+		if (url.endsWith('/api/state')) {
+			return Response.json({ state: null });
+		}
+		return Response.json({
+			ok: true,
+			providers: [],
+			accounts: [],
+			configured: false,
+			mode: 'unavailable'
+		});
+	});
+	try {
+		const { api, captures, modMap } = harness;
+		api.user = { ...importerUser };
+		api.kitchen = dataMod.createNewUserState();
+		await Promise.resolve();
+
+		const sampleDraft: Recipe = {
+			...structuredClone(dataMod.createInitialState().recipes[0]),
+			id: 'draft-1',
+			title: 'Reviewed Focaccia'
+		};
+		api.importSession = {
+			...importSessionMod.emptyImportSession(),
+			text: 'Old recipe notes',
+			draft: sampleDraft,
+			reviewingDraft: true
+		};
+		api.modal = 'import';
+		api.voiceController.setProvider('groq');
+		api.voiceController.setModel('whisper-large-v3-turbo');
+		api.voiceController.setApiKey('');
+
+		// 1. Starting voice input from a reviewed recipe draft without a cloud key exits draft review BEFORE redirecting to Settings
+		api.dictateRecipe();
+		await Promise.resolve();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, 'import');
+		assert.equal(api.importSession.reviewingDraft, false);
+
+		api.closeDialog();
+		assert.equal(api.modal, 'import');
+		assert.equal(importSessionMod.isReviewingImportDraft(api.importSession), false);
+
+		// 2.Mount real RecipeImport.svelte wired to api.importSession and clearVoice -> verify Clear & Discard draft clear retained import audio
+		api.voiceController.setApiKey('gsk_import');
+		const importStart1 = api.voiceController.start('import');
+		await Promise.resolve();
+		const importCap1 = captures.at(-1)!;
+		importCap1.hasRetained = true;
+		importCap1.callbacks.retained?.(true);
+		importCap1.callbacks.error('Temporary upstream failure.');
+		importCap1.callbacks.state('idle');
+		importCap1.finishStart?.();
+		await importStart1;
+		assert.equal(api.voice.retained, true);
+		assert.equal(api.voice.target, 'import');
+
+		const importExports: Record<string, any> = {};
+		let importHooks!: {
+			clearSource: () => void;
+			discardDraft: () => void;
+			readonly session: import('../src/lib/import-session.ts').ImportSession;
+		};
+		const importSandbox: Record<string, unknown> = {
+			exports: importExports,
+			require: (id: string) => {
+				if (id === './FormField.svelte') return { __esModule: true, default: noopComponent };
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected RecipeImport module ${id}`);
+			},
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			AbortController,
+			Promise,
+			URL,
+			crypto,
+			console,
+			setTimeout,
+			clearTimeout,
+			structuredClone
+		};
+		importSandbox.globalThis = importSandbox;
+		importSandbox.__onRecipeImportInit = (instance: typeof importHooks) => {
+			importHooks = instance;
+		};
+		runInNewContext(compiledRecipeImportCjs, importSandbox);
+		const disposeImport = svelteClient.effect_root(() => {
+			importExports.default(null, {
+				get session() {
+					return api.importSession;
+				},
+				set session(value: import('../src/lib/import-session.ts').ImportSession) {
+					api.importSession = value;
+				},
+				capture: async () => null,
+				save: (recipe: Recipe) => api.saveImportedRecipe(recipe),
+				dictate: () => api.dictateRecipe(),
+				clearVoice: () => api.voiceController.clearImportAudio(true),
+				get voiceBusy() {
+					return api.voice.busy;
+				}
+			});
+		});
+
+		try {
+			// Clear removes retained import audio
+			importHooks.clearSource();
+			assert.equal(api.voice.retained, false);
+			assert.equal(api.voice.target, '');
+			assert.equal(api.importSession.text, '');
+
+			// Discard draft removes retained import audio and resets session so retry cannot leak stale transcripts
+			const importStart2 = api.voiceController.start('import');
+			await Promise.resolve();
+			const importCap2 = captures.at(-1)!;
+			importCap2.hasRetained = true;
+			importCap2.callbacks.retained?.(true);
+			importCap2.callbacks.error('Temporary upstream failure.');
+			importCap2.callbacks.state('idle');
+			importCap2.finishStart?.();
+			await importStart2;
+			assert.equal(api.voice.retained, true);
+
+			importHooks.discardDraft();
+			assert.equal(api.voice.retained, false);
+			assert.equal(api.voice.target, '');
+			await api.voiceController.retry();
+			assert.equal(importCap2.retryCalls.length, 0);
+			assert.equal(api.importSession.text, '');
+
+			// Saving an imported recipe draft also clears retained import audio
+			const importStart3 = api.voiceController.start('import');
+			await Promise.resolve();
+			const importCap3 = captures.at(-1)!;
+			importCap3.hasRetained = true;
+			importCap3.callbacks.retained?.(true);
+			importCap3.callbacks.error('Temporary upstream failure.');
+			importCap3.callbacks.state('idle');
+			importCap3.finishStart?.();
+			await importStart3;
+			assert.equal(api.voice.retained, true);
+
+			api.saveImportedRecipe(sampleDraft);
+			assert.equal(api.voice.retained, false);
+			assert.equal(api.voice.target, '');
+			assert.equal(api.importSession.text, '');
+		} finally {
+			disposeImport();
+		}
+	} finally {
+		harness.dispose();
+	}
+});
 
 test('+page.svelte gates /api/voice probes on auto/local/settings, preserves voiceApiKey, aborts in-flight probes on cleanup, and tolerates missing AbortController', async () => {
 	const voiceRequests: Array<{ signal?: AbortSignal; resolve: (response: Response) => void }> = [];
@@ -1877,12 +3503,14 @@ test('+page.svelte gates /api/voice probes on auto/local/settings, preserves voi
 		assert.equal(api.voiceApiKey, 'gsk_in_memory_secret');
 		assert.equal(voiceRequests.length, 1);
 		assert.equal(voiceRequests[0].signal?.aborted, false);
+		assert.equal(api.voice.localChecking, true);
 
 		// Closing Settings before settlement aborts in-flight /api/voice without marking owner probed.
 		svelteClient.flush(() => {
 			api.modal = '';
 		});
 		assert.equal(voiceRequests[0].signal?.aborted, true);
+		assert.equal(api.voice.localChecking, false);
 		voiceRequests[0].resolve(Response.json({ localAvailable: true }));
 		await flushMicrotasks();
 		assert.equal(api.localVoiceAvailable, false);
@@ -1893,9 +3521,11 @@ test('+page.svelte gates /api/voice probes on auto/local/settings, preserves voi
 			api.modal = 'settings';
 		});
 		assert.equal(voiceRequests.length, 2);
+		assert.equal(api.voice.localChecking, true);
 		voiceRequests[1].resolve(Response.json({ localAvailable: true }));
 		await flushMicrotasks();
 		assert.equal(api.localVoiceAvailable, true);
+		assert.equal(api.voice.localChecking, false);
 		assert.equal(api.voiceApiKey, 'gsk_in_memory_secret');
 
 		// After non-aborted settlement, closing/reopening Settings or switching to local/auto does not re-probe.
@@ -1969,28 +3599,345 @@ test('+page.svelte gates /api/voice probes on auto/local/settings, preserves voi
 	}
 });
 
-test('+page.svelte preserves #117 voice targets, import reviewingDraft handoff, and dialog/auth/AI guards', async () => {
-	const startedProviders: string[] = [];
-	const retriedProviders: string[] = [];
-	let cancelledCount = 0;
-
-	class StubVoiceCapture {
-		hasRetainedAudio = false;
-		async start(opts: { provider: string }) {
-			startedProviders.push(opts.provider);
+test('preserves #72 retry/discard recovery and #117 Basil VoiceTarget handoff, overlay cancellation, and keyboard focus restoration', async (t) => {
+	const previousDocument = (globalThis as any).document;
+	const previousHTMLElement = (globalThis as any).HTMLElement;
+	class FakeElement {
+		isConnected = true;
+		disabled = false;
+		children = new Set<FakeElement>();
+		contains(node: unknown): boolean {
+			return node === this || this.children.has(node as FakeElement);
 		}
-		async retry(opts: { provider: string }) {
-			retriedProviders.push(opts.provider);
+		focus() {
+			fakeDoc.activeElement = this;
 		}
-		cancel() {
-			cancelledCount++;
-		}
-		discard() {}
 	}
+	const fakeDoc = {
+		activeElement: null as FakeElement | null,
+		body: new FakeElement()
+	};
+	(globalThis as any).HTMLElement = FakeElement;
+	(globalThis as any).document = fakeDoc;
+	t.after(() => {
+		if (previousDocument === undefined) delete (globalThis as any).document;
+		else (globalThis as any).document = previousDocument;
+		if (previousHTMLElement === undefined) delete (globalThis as any).HTMLElement;
+		else (globalThis as any).HTMLElement = previousHTMLElement;
+	});
 
+	const basilUser: User = {
+		id: 'chef-117',
+		householdId: 'house-117',
+		name: 'Basil Chef',
+		email: 'basil@example.test'
+	};
+	const harness = createVoicePageHarness(async (input) => {
+		const url = String(input);
+		if (url.endsWith('/api/auth')) {
+			return Response.json({
+				user: basilUser,
+				authMode: 'local',
+				loginUrl: null,
+				logoutUrl: null,
+				capabilities: { emailDelivery: false, recipeSearch: false }
+			});
+		}
+		if (url.endsWith('/api/voice')) {
+			return Response.json({ localAvailable: false });
+		}
+		if (url.endsWith('/api/state')) {
+			return Response.json({ state: null });
+		}
+		return Response.json({
+			ok: true,
+			providers: [],
+			accounts: [],
+			configured: false,
+			mode: 'unavailable'
+		});
+	});
+	try {
+		const { api, captures } = harness;
+		const flushMicrotasks = async () => {
+			await new Promise((resolve) => setImmediate(resolve));
+			svelteClient.flush();
+		};
+		api.user = { ...basilUser };
+		api.kitchen = dataMod.createNewUserState();
+		await Promise.resolve();
+
+		const reviewedDraft: Recipe = {
+			...structuredClone(dataMod.createInitialState().recipes[0]),
+			id: 'reviewed-117',
+			title: 'Preserved Lemon Orzo'
+		};
+		api.importSession = {
+			...importSessionMod.emptyImportSession(),
+			text: '1 cup orzo',
+			url: 'https://example.com/orzo',
+			photo: 'data:image/png;base64,iVBORw0KGgo=',
+			photoName: 'orzo.png',
+			assumptions: ['Assumed 2 servings'],
+			draft: reviewedDraft,
+			reviewingDraft: true
+		};
+		api.modal = '';
+		api.butlerOpen = true;
+		api.voiceProvider = 'groq';
+		api.voiceModel = 'whisper-large-v3-turbo';
+		api.voiceApiKey = '';
+
+		// 1. #117 Basil Open Dictate without cloud key redirects to Settings WITHOUT dropping draft or mutating reviewingDraft
+		await api.applyButler([{ type: 'ui', action: 'dictate' }], JSON.stringify(api.kitchen));
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.resumeDialog, 'import');
+		assert.equal(api.importSession.draft?.title, 'Preserved Lemon Orzo');
+		assert.equal(api.importSession.reviewingDraft, true);
+
+		// 2. #117 Basil Open Dictate with cloud key opens Import on source form while preserving reviewed draft & source fields
+		api.modal = '';
+		api.butlerOpen = true;
+		api.voiceApiKey = 'gsk_basil_117';
+		await api.applyButler([{ type: 'ui', action: 'dictate' }], JSON.stringify(api.kitchen));
+		svelteClient.flush();
+		const basilCap = captures.at(-1)!;
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.modal, 'import');
+		assert.equal(api.voice.busy, true);
+		assert.equal(api.voice.target, 'import');
+		assert.equal(api.importSession.reviewingDraft, false);
+		assert.equal(api.importSession.draft?.title, 'Preserved Lemon Orzo');
+		assert.equal(api.importSession.url, 'https://example.com/orzo');
+		assert.equal(api.importSession.photoName, 'orzo.png');
+		assert.deepEqual(api.importSession.assumptions, ['Assumed 2 servings']);
+
+		basilCap.callbacks.text('2 tbsp olive oil');
+		assert.equal(api.importSession.text, '1 cup orzo\n2 tbsp olive oil');
+
+		// Returning to reviewed draft during active capture cancels active voice session
+		svelteClient.flush(() => {
+			api.importSession.reviewingDraft = true;
+		});
+		assert.equal(basilCap.cancelled, true);
+		assert.equal(api.voice.busy, false);
+		assert.equal(api.voice.target, '');
+
+		// 3. #72 & #117 shopping focus transitions, browser-retry guard, and Discard recording cleanup
+		api.modal = '';
+		api.navigate('shopping');
+		const micBtn = new FakeElement() as unknown as HTMLButtonElement;
+		const sessionEl = new FakeElement();
+		const stopBtn = new FakeElement();
+		const cancelBtn = new FakeElement();
+		const retryBtn = new FakeElement();
+		sessionEl.children.add(stopBtn);
+		sessionEl.children.add(cancelBtn);
+		sessionEl.children.add(retryBtn);
+		api.voiceController.setShoppingMicButton(micBtn);
+		api.voiceController.registerBannerElements({
+			sessionEl: sessionEl as unknown as HTMLDivElement,
+			stopButton: stopBtn as unknown as HTMLButtonElement,
+			cancelButton: cancelBtn as unknown as HTMLButtonElement,
+			retryButton: retryBtn as unknown as HTMLButtonElement
+		});
+		(micBtn as unknown as FakeElement).focus();
+
+		const shopPromise = api.voiceController.start('shopping');
+		await Promise.resolve();
+		await Promise.resolve();
+		const shopCap = captures.at(-1)!;
+		assert.equal(fakeDoc.activeElement, stopBtn);
+
+		api.voiceController.stop();
+		await flushMicrotasks();
+		assert.equal(fakeDoc.activeElement, cancelBtn);
+
+		// Upload fails -> WAV retained and focus moves to Retry transcription
+		shopCap.hasRetained = true;
+		shopCap.callbacks.retained?.(true);
+		shopCap.callbacks.error('Service unavailable.', 503);
+		shopCap.callbacks.state('idle');
+		shopCap.finishStart?.();
+		await shopPromise;
+		await Promise.resolve();
+		assert.equal(api.voice.retained, true);
+		assert.equal(fakeDoc.activeElement, retryBtn);
+
+		// Switching to browser provider blocks retry with actionable message while preserving retained WAV
+		api.voiceProvider = 'browser';
+		await api.voiceController.retry();
+		assert.equal(api.voice.retained, true);
+		assert.equal(shopCap.retryCalls.length, 0);
+		assert.match(api.voice.error, /Browser dictation cannot transcribe a saved recording/);
+
+		// Explicit Discard recording frees retained WAV, clears recovery state, and restores focus to Mic button
+		api.voiceController.discardRecording();
+		await flushMicrotasks();
+		assert.equal(shopCap.discarded, true);
+		assert.equal(api.voice.retained, false);
+		assert.equal(api.voice.target, '');
+		assert.equal(api.voice.error, '');
+		assert.equal(fakeDoc.activeElement, micBtn);
+
+		// 4. Overlay opens (Basil chat) cancel active shopping capture immediately
+		api.voiceProvider = 'groq';
+		const overlayStart = api.voiceController.start('shopping');
+		await Promise.resolve();
+		const overlayCap = captures.at(-1)!;
+		assert.equal(api.voice.busy, true);
+		svelteClient.flush(() => {
+			api.butlerOpen = true;
+		});
+		assert.equal(overlayCap.cancelled, true);
+		assert.equal(api.voice.busy, false);
+		assert.equal(api.voice.target, '');
+		await overlayStart;
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('binds voice sessions to userId:householdId identity so household switches isolate drafts/recordings while preserving user voice settings', async () => {
+	const house1User: User = {
+		id: 'user-hh',
+		householdId: 'house-1',
+		name: 'Chef One',
+		email: 'hh@example.test',
+		emailVerified: true
+	};
+	const house2User: User = {
+		...house1User,
+		householdId: 'house-2'
+	};
+	let serverUser: User | null = house1User;
+	let voiceProbeCalls = 0;
+	const harness = createVoicePageHarness(async (input, init) => {
+		const url = String(input);
+		if (url.endsWith('/api/auth')) {
+			if (init?.method === 'POST') {
+				const body = JSON.parse(String(init.body || '{}'));
+				if (body.action === 'login') {
+					serverUser = house2User;
+					return Response.json({ user: serverUser });
+				}
+			}
+			return Response.json({
+				user: serverUser,
+				authMode: 'local',
+				loginUrl: null,
+				logoutUrl: null,
+				capabilities: { emailDelivery: false, recipeSearch: false }
+			});
+		}
+		if (url.endsWith('/api/voice')) {
+			voiceProbeCalls++;
+			return Response.json({ localAvailable: true });
+		}
+		if (url.endsWith('/api/state')) {
+			return Response.json({ state: null });
+		}
+		return Response.json({
+			ok: true,
+			providers: [],
+			accounts: [],
+			configured: false,
+			mode: 'unavailable'
+		});
+	});
+
+	try {
+		const { api, captures } = harness;
+		svelteClient.flush(() => {
+			api.user = { ...house1User };
+		});
+		await new Promise((resolve) => setImmediate(resolve));
+		svelteClient.flush();
+		assert.equal(voiceProbeCalls, 1);
+		assert.equal(api.localVoiceAvailable, true);
+
+		api.voiceProvider = 'groq';
+		api.voiceModel = 'whisper-large-v3-turbo';
+		api.voiceApiKey = 'gsk_household_owner_key';
+		api.pantryInput = '2 cans chickpeas';
+		api.shoppingText = 'chicken, boneless thighs';
+		api.voiceController.onShoppingInput(api.shoppingText);
+		api.modal = 'pantry';
+
+		// 1. Active capture in house-1 carries sessionIdentity 'user-hh:house-1'; switching to house-2 cancels capture & clears drafts without wiping user-hh's API key
+		const activeTask = api.voiceController.start('pantry');
+		await Promise.resolve();
+		const activeCap = captures.at(-1)!;
+		assert.equal(api.voice.busy, true);
+		assert.equal(api.voice.ownerId, 'user-hh');
+		assert.equal(api.voice.householdId, 'house-1');
+		assert.equal(api.voice.sessionIdentity, 'user-hh:house-1');
+
+		serverUser = house2User;
+		await api.refreshAuth();
+		assert.equal((api.user as User | null)?.householdId, 'house-2');
+		assert.equal(activeCap.cancelled, true);
+		assert.equal(api.voice.busy, false);
+		assert.equal(api.voice.retained, false);
+		assert.equal(api.voice.sessionIdentity, '');
+		assert.equal(api.pantryInput, '');
+		assert.equal(api.shoppingText, '');
+		assert.equal(api.voice.apiKey, 'gsk_household_owner_key');
+		assert.equal(api.voice.provider, 'groq');
+		assert.equal(api.voice.model, 'whisper-large-v3-turbo');
+		assert.equal(api.localVoiceAvailable, true);
+		assert.equal(voiceProbeCalls, 1);
+		await activeTask;
+
+		// 2. Retained WAV bound to house-1 after passive 401 is cleared if same user re-authenticates into house-2, while preserving user's voice API key
+		serverUser = house1User;
+		await api.refreshAuth();
+		api.voiceApiKey = 'gsk_household_owner_key';
+		api.pantryInput = 'house-1 secret herbs';
+		api.modal = 'pantry';
+
+		const retainedTask = api.voiceController.start('pantry');
+		await Promise.resolve();
+		const retainedCap = captures.at(-1)!;
+		assert.equal(api.voice.sessionIdentity, 'user-hh:house-1');
+
+		serverUser = null;
+		retainedCap.hasRetained = true;
+		retainedCap.callbacks.retained?.(true);
+		retainedCap.callbacks.error('Sign in to use voice transcription.', 401);
+		retainedCap.callbacks.state('idle');
+		retainedCap.finishStart?.();
+		await retainedTask;
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		assert.equal(api.user, null);
+		assert.equal(api.voice.retained, true);
+		assert.equal(api.voice.sessionIdentity, 'user-hh:house-1');
+		assert.equal(api.pantryInput, 'house-1 secret herbs');
+
+		// User joined house-2 in another session before signing back in here
+		api.modal = 'auth';
+		api.authMode = 'login';
+		api.email = house1User.email;
+		api.password = 'ValidPassword123!';
+		await api.authenticate({ preventDefault: () => {} } as unknown as SubmitEvent);
+
+		assert.equal((api.user as User | null)?.id, 'user-hh');
+		assert.equal((api.user as User | null)?.householdId, 'house-2');
+		assert.equal(api.voice.retained, false);
+		assert.equal(api.voice.sessionIdentity, '');
+		assert.equal(api.pantryInput, '');
+		assert.equal(api.resumeDialog, '');
+		assert.equal(api.voice.apiKey, 'gsk_household_owner_key');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte preserves #117 voice targets, import reviewingDraft handoff, and dialog/auth/AI guards', async () => {
 	let authUser: User | null = null;
 	const harness = createVoicePageHarness({
-		VoiceCaptureImpl: StubVoiceCapture,
 		fetchImpl: async (input) => {
 			if (String(input) === '/api/auth') {
 				return Response.json({
@@ -2001,12 +3948,18 @@ test('+page.svelte preserves #117 voice targets, import reviewingDraft handoff, 
 					capabilities: { emailDelivery: false, recipeSearch: false }
 				});
 			}
-			return Response.json({ ok: true });
+			return Response.json({
+				ok: true,
+				providers: [],
+				accounts: [],
+				configured: false,
+				mode: 'unavailable'
+			});
 		}
 	});
 
 	try {
-		const { api } = harness;
+		const { api, captures } = harness;
 
 		// 1. Signed-out recipe dictation redirects to auth with resumeDialog='import', clears
 		// pendingAIContinuation, and leaves #117's reviewed recipe draft untouched.
@@ -2015,15 +3968,15 @@ test('+page.svelte preserves #117 voice targets, import reviewingDraft handoff, 
 			api.user = null;
 			api.modal = '';
 			api.voiceProvider = 'groq';
-			api.importReviewingDraft = true;
+			api.importSession.reviewingDraft = true;
 			api.pendingAIContinuation = { kind: 'butler' };
 			api.dictateRecipe();
 		});
 		assert.equal(api.modal, 'auth');
 		assert.equal(api.resumeDialog, 'import');
 		assert.equal(api.pendingAIContinuation, null);
-		assert.equal(api.importReviewingDraft, true);
-		assert.equal(api.toastText, 'Sign in to use voice transcription.');
+		assert.equal(api.importSession.reviewingDraft, true);
+		assert.equal(api.toast, 'Sign in to use voice transcription.');
 
 		// Closing auth restores 'import', and closing 'import' clears resumeDialog.
 		svelteClient.flush(() => api.closeDialog());
@@ -2055,7 +4008,7 @@ test('+page.svelte preserves #117 voice targets, import reviewingDraft handoff, 
 		assert.equal(api.modal, 'settings');
 		assert.equal(api.resumeDialog, '');
 		assert.equal(api.pendingAIContinuation, null);
-		assert.equal(api.toastText, 'Add a voice API key in Voice input settings.');
+		assert.equal(api.toast, 'Add a voice API key in Voice input settings.');
 		svelteClient.flush(() => api.closeDialog());
 		assert.equal(api.modal, '');
 		assert.equal(api.page, 'shopping');
@@ -2066,14 +4019,21 @@ test('+page.svelte preserves #117 voice targets, import reviewingDraft handoff, 
 			api.modal = '';
 			api.voiceProvider = 'groq';
 			api.voiceApiKey = 'gsk_ready';
-			api.importReviewingDraft = true;
+			api.importSession.reviewingDraft = true;
 			api.dictateRecipe();
 		});
 		await new Promise((resolve) => setImmediate(resolve));
 		svelteClient.flush();
+		const importCap = captures.at(-1)!;
 		assert.equal(api.modal, 'import');
-		assert.equal(api.importReviewingDraft, false);
-		assert.deepEqual(startedProviders, ['groq']);
+		assert.equal(api.importSession.reviewingDraft, false);
+		assert.deepEqual(
+			importCap.startCalls.map((call) => call.provider),
+			['groq']
+		);
+		svelteClient.flush(() => api.closeDialog());
+		assert.equal(importCap.cancelled, true);
+		assert.equal(api.voice.target, '');
 
 		const settleAsync = async () => {
 			for (let i = 0; i < 4; i++) await new Promise((resolve) => setImmediate(resolve));
@@ -2103,63 +4063,199 @@ test('+page.svelte preserves #117 voice targets, import reviewingDraft handoff, 
 		assert.equal(api.resumeDialog, '');
 		assert.equal(api.pendingAIContinuation, null);
 
-		// 5. openVoiceSettings falls back to voiceTarget for 'pantry'/'import' and '' for 'shopping'.
+		// 5. voiceController.openSettings falls back to voice.target for 'pantry'/'import' and '' for 'shopping'.
 		svelteClient.flush(() => {
 			api.modal = '';
-			api.voiceTarget = 'import';
-			api.openVoiceSettings();
+			api.voiceController.setStateForTest({ target: 'import' });
+			api.voiceController.openSettings();
 		});
 		assert.equal(api.resumeDialog, 'import');
 		await settleAsync();
 		svelteClient.flush(() => {
 			api.modal = '';
-			api.voiceTarget = 'shopping';
-			api.openVoiceSettings();
+			api.voiceController.setStateForTest({ target: 'shopping' });
+			api.voiceController.openSettings();
 		});
 		assert.equal(api.resumeDialog, '');
 		await settleAsync();
+		api.voiceController.clearSession(false);
 
-		// 6. retryVoiceTranscription routes auth/settings redirects through redirectVoicePlan, surfaces
-		// the 142-char browser retry error, and retries cloud transcription when ready.
-		const retained = new StubVoiceCapture();
-		retained.hasRetainedAudio = true;
+		// 6. voiceController.retry routes auth/settings redirects through redirectVoicePlan, surfaces
+		// the 142-char browser retry error, retries cloud transcription when ready, and closeDialog clears retained session.
 		svelteClient.flush(() => {
 			api.modal = 'pantry';
-			api.voiceProvider = 'browser';
-			api.seedRetainedVoiceCapture(retained, 'pantry');
+			api.voiceProvider = 'groq';
+			api.voiceApiKey = 'gsk_ready';
 		});
-		await api.retryVoiceTranscription();
+		const pantryStart = api.voiceController.start('pantry');
+		await Promise.resolve();
+		const retainedCap = captures.at(-1)!;
+		retainedCap.hasRetained = true;
+		retainedCap.callbacks.retained?.(true);
+		retainedCap.callbacks.error('Service unavailable.', 503);
+		retainedCap.callbacks.state('idle');
+		retainedCap.finishStart?.();
+		await pantryStart;
+
+		svelteClient.flush(() => {
+			api.voiceProvider = 'browser';
+		});
+		await api.voiceController.retry();
 		svelteClient.flush();
-		assert.equal(api.voiceError.length, 142);
-		assert.equal(api.voiceRetained, true);
+		assert.equal(api.voice.error.length, 142);
+		assert.equal(api.voice.retained, true);
 
 		svelteClient.flush(() => {
 			api.voiceProvider = 'groq';
 			api.voiceApiKey = '';
 		});
-		await api.retryVoiceTranscription();
+		await api.voiceController.retry();
 		svelteClient.flush();
 		assert.equal(api.modal, 'settings');
 		assert.equal(api.resumeDialog, 'pantry');
+		await settleAsync();
 
 		svelteClient.flush(() => {
 			api.closeDialog();
 			api.voiceApiKey = 'gsk_ready';
 		});
-		await api.retryVoiceTranscription();
-		svelteClient.flush();
-		assert.deepEqual(retriedProviders, ['groq']);
+		const retryTask = api.voiceController.retry();
+		await Promise.resolve();
+		assert.deepEqual(
+			retainedCap.retryCalls.map((call) => call.provider),
+			['groq']
+		);
+		retainedCap.callbacks.state('idle');
+		retainedCap.finishStart?.();
+		await retryTask;
 
-		const beforeCancel = cancelledCount;
 		svelteClient.flush(() => {
-			api.modal = 'pantry';
-			api.seedRetainedVoiceCapture(retained, 'pantry');
 			api.closeDialog();
 		});
-		assert.equal(cancelledCount, beforeCancel + 1);
-		assert.equal(api.voiceTarget, '');
+		assert.equal(retainedCap.cancelled, true);
+		assert.equal(api.voice.target, '');
 		await settleAsync();
 	} finally {
 		harness.dispose();
 	}
+});
+
+test('parseQuickShoppingItems splits voice lists, preserves commas in typed mode, and rejects zero quantities', () => {
+	let seq = 0;
+	const parsed = parseQuickShoppingItems(
+		'200g pasta, 2 lemons; 1.5 kg potatoes\nand 2 cans of black beans, olive oil.',
+		() => `item-${++seq}`
+	);
+	assert.deepEqual(parsed, {
+		items: [
+			{ id: 'item-1', name: 'pasta', quantity: 200, unit: 'g', checked: false },
+			{ id: 'item-2', name: 'lemons', quantity: 2, unit: 'each', checked: false },
+			{ id: 'item-3', name: 'potatoes', quantity: 1.5, unit: 'kg', checked: false },
+			{ id: 'item-4', name: 'black beans', quantity: 2, unit: 'can', checked: false },
+			{ id: 'item-5', name: 'olive oil', quantity: 1, unit: 'each', checked: false }
+		]
+	});
+	assert.deepEqual(parseQuickShoppingItems(' , ; \n '), { items: [] });
+	assert.deepEqual(
+		parseQuickShoppingItems('2% milk', () => 'milk-1'),
+		{
+			items: [{ id: 'milk-1', name: '2% milk', quantity: 1, unit: 'each', checked: false }]
+		}
+	);
+
+	// Typed quick-add (split: false) keeps commas/semicolons inside a single item name
+	assert.deepEqual(
+		parseQuickShoppingItems('chicken, boneless thighs', {
+			split: false,
+			createId: () => 'typed-1'
+		}),
+		{
+			items: [
+				{
+					id: 'typed-1',
+					name: 'chicken, boneless thighs',
+					quantity: 1,
+					unit: 'each',
+					checked: false
+				}
+			]
+		}
+	);
+	assert.deepEqual(
+		parseQuickShoppingItems('2 lbs chicken, boneless thighs', {
+			split: false,
+			createId: () => 'typed-2'
+		}),
+		{
+			items: [
+				{
+					id: 'typed-2',
+					name: 'chicken, boneless thighs',
+					quantity: 2,
+					unit: 'lb',
+					checked: false
+				}
+			]
+		}
+	);
+
+	// Optional trailing [Category] tags attach canonical/custom categories without breaking comma handling
+	let tagId = 0;
+	assert.deepEqual(
+		parseQuickShoppingItems('2 avocados [Produce], 1 qt milk [dairy]', {
+			createId: () => `tag-${++tagId}`
+		}),
+		{
+			items: [
+				{
+					id: 'tag-1',
+					name: 'avocados',
+					quantity: 2,
+					unit: 'each',
+					checked: false,
+					category: 'Produce'
+				},
+				{
+					id: 'tag-2',
+					name: 'milk',
+					quantity: 1,
+					unit: 'qt',
+					checked: false,
+					category: 'Dairy & eggs'
+				}
+			]
+		}
+	);
+	assert.deepEqual(
+		parseQuickShoppingItems('tahini [Oils, condiments]', {
+			split: true,
+			createId: () => 'tag-comma'
+		}),
+		{
+			items: [
+				{
+					id: 'tag-comma',
+					name: 'tahini',
+					quantity: 1,
+					unit: 'each',
+					checked: false,
+					category: 'Oils, condiments'
+				}
+			]
+		}
+	);
+
+	// Zero quantities return an actionable error in both voice and typed modes
+	assert.deepEqual(parseQuickShoppingItems('0 lemons'), {
+		items: [],
+		error: 'Enter a quantity above zero.'
+	});
+	assert.deepEqual(parseQuickShoppingItems('0.0 kg potatoes', { split: false }), {
+		items: [],
+		error: 'Enter a quantity above zero.'
+	});
+	assert.deepEqual(parseQuickShoppingItems('2 lemons, 0 apples'), {
+		items: [],
+		error: 'Enter a quantity above zero.'
+	});
 });
