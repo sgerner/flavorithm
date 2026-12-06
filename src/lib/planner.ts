@@ -141,10 +141,12 @@ export function defaultPlannerShoppingRange(
 	visibleWeekEnd: string,
 	todayKey: string
 ): { startDate: string; endDate: string } {
-	if (todayKey >= visibleWeekStart && todayKey <= visibleWeekEnd) {
-		return { startDate: todayKey, endDate: visibleWeekEnd };
+	const monday = weekStartForDate(visibleWeekStart) || visibleWeekStart;
+	const sunday = addDaysToCalendarKey(monday, 6) || visibleWeekEnd;
+	if (todayKey >= monday && todayKey <= sunday) {
+		return { startDate: todayKey, endDate: sunday };
 	}
-	return { startDate: visibleWeekStart, endDate: visibleWeekEnd };
+	return { startDate: monday, endDate: sunday };
 }
 
 /**
@@ -169,8 +171,11 @@ export function resolvePlannerShoppingPreset(
 			const end = addDaysToCalendarKey(todayKey, 6) || todayKey;
 			return { startDate: todayKey, endDate: end };
 		}
-		case 'visibleWeek':
-			return { startDate: visibleWeekStart, endDate: visibleWeekEnd };
+		case 'visibleWeek': {
+			const monday = weekStartForDate(visibleWeekStart) || visibleWeekStart;
+			const sunday = addDaysToCalendarKey(monday, 6) || visibleWeekEnd;
+			return { startDate: monday, endDate: sunday };
+		}
 	}
 }
 
