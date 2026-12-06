@@ -80,16 +80,21 @@
 		formatMealPlanShareText,
 		hasPlannerMealCapacity,
 		isPastPlannerDate,
+		isPastPlannerWeek,
 		KITCHEN_CHANGED_MESSAGE,
+		maxPlannerShoppingEndDate,
 		MEAL_PLAN_CHANGED_MESSAGE,
 		MEAL_STORAGE_LIMIT_MESSAGE,
 		mealMatchesSnapshot,
 		mealPlanIcsFilename,
 		mealPlanShareFilename,
 		minPlannerMealDate,
+		plannerShoppingRangeInvalidFields,
+		plannerWeekShopLabel,
 		resolveCookMaxServings,
 		resolvePlannerShoppingPreset,
 		scheduledMealsForWeek,
+		syncPlannerShoppingRange,
 		undoCookCompletion,
 		undoEditedMeal,
 		undoScheduledMeal,
@@ -1777,6 +1782,7 @@
 	let shoppingRangePreset = $state<PlannerRangePreset | ''>('');
 	let shoppingRangeError = $state('');
 	let shoppingRangeToggleEl = $state<HTMLButtonElement | undefined>();
+	let shoppingRangeFormEl = $state<HTMLFormElement | undefined>();
 	let previousPage = '';
 	let plannerVisited = false;
 	const plannerScrollByWeek = new Map<number, number>();
@@ -6687,10 +6693,25 @@
 		).length;
 		announce(formatPlannerWeekStatus(week[0], week[6], plannedCount, weekOffset === 0));
 	}
-	function stepWeek(delta: number) {
+	function syncShoppingRangeToVisibleWeek(now: Date = new Date()) {
+		const synced = syncPlannerShoppingRange({
+			visibleWeekStart,
+			visibleWeekEnd,
+			todayKey: dateKey(now),
+			preset: shoppingRangePreset,
+			startDate: shoppingRangeStart,
+			endDate: shoppingRangeEnd
+		});
+		shoppingRangeStart = synced.startDate;
+		shoppingRangeEnd = synced.endDate;
+		shoppingRangePreset = synced.preset;
+		shoppingRangeError = '';
+	}
+	function stepWeek(delta: number, now: Date = new Date()) {
 		weekOffset += delta;
+		syncShoppingRangeToVisibleWeek(now);
 		if (weekOffset === 0) {
-			void scrollCalendarToDate(dateKey(new Date()), true);
+			void scrollCalendarToDate(dateKey(now), true);
 		} else {
 			plannerScrollByWeek.delete(weekOffset);
 			calendarScrollToken++;
@@ -6698,9 +6719,11 @@
 		}
 		announcePlannerWeek();
 	}
-	function showCurrentWeek() {
+	function showCurrentWeek(nowOrEvent?: Date | Event) {
+		const now = nowOrEvent instanceof Date ? nowOrEvent : new Date();
 		weekOffset = 0;
-		void scrollCalendarToDate(dateKey(new Date()), true);
+		syncShoppingRangeToVisibleWeek(now);
+		void scrollCalendarToDate(dateKey(now), true);
 		announcePlannerWeek();
 	}
 	function readVisibleCalendarDate(): string | undefined {
@@ -7080,26 +7103,22 @@
 	function closeShoppingRangePicker(restoreFocus = false) {
 		shoppingRangeOpen = false;
 		shoppingRangeError = '';
-		if (restoreFocus) shoppingRangeToggleEl?.focus();
+		if (restoreFocus) shoppingRangeToggleEl?.focus({ preventScroll: true });
 	}
 	function toggleShoppingRangePicker(now: Date = new Date()) {
 		if (shoppingRangeOpen) {
 			closeShoppingRangePicker();
 			return;
 		}
-		if (!shoppingRangeStart || !shoppingRangeEnd) {
-			const todayKey = dateKey(now);
-			const initial = defaultPlannerShoppingRange(visibleWeekStart, visibleWeekEnd, todayKey);
-			shoppingRangeStart = initial.startDate;
-			shoppingRangeEnd = initial.endDate;
-			shoppingRangePreset =
-				todayKey >= visibleWeekStart && todayKey <= visibleWeekEnd ? 'upcoming' : 'visibleWeek';
-		}
-		shoppingRangeError = '';
+		syncShoppingRangeToVisibleWeek(now);
 		shoppingRangeOpen = true;
 	}
 	function shopPlannerDefault(now: Date = new Date()) {
 		const todayKey = dateKey(now);
+		if (isPastPlannerWeek(visibleWeekEnd, todayKey)) {
+			notify('Choose this week or an upcoming date range to build a shopping list.');
+			return;
+		}
 		const { startDate, endDate } = defaultPlannerShoppingRange(
 			visibleWeekStart,
 			visibleWeekEnd,
@@ -7118,11 +7137,19 @@
 				kitchen.meals.some(
 					(m) => !m.completedAt && m.date >= visibleWeekStart && m.date < startDate
 				);
-			notify(
-				hasSkippedEarlierMeals
-					? 'No upcoming meals planned for the rest of this week. Use Date range to include earlier days.'
-					: 'Plan a meal first to build your weekly shopping list.'
-			);
+			if (hasSkippedEarlierMeals) {
+				notify(
+					'No upcoming meals planned for the rest of this week. Use Date range to include earlier days.',
+					() => {
+						if (page !== 'planner') page = 'planner';
+						applyShoppingRangePreset('visibleWeek', now);
+						shoppingRangeOpen = true;
+					},
+					'Open Date range'
+				);
+			} else {
+				notify('Plan a meal first to build your weekly shopping list.');
+			}
 			return;
 		}
 		shoppingRangeOpen = false;
@@ -7134,11 +7161,13 @@
 			now
 		);
 	}
-	function submitShoppingRange(event?: SubmitEvent, now: Date = new Date()) {
+	async function submitShoppingRange(event?: SubmitEvent, now: Date = new Date()) {
 		event?.preventDefault();
 		const validated = validateShoppingDateRange(shoppingRangeStart, shoppingRangeEnd);
 		if (!validated.ok) {
 			shoppingRangeError = validated.error;
+			await tick();
+			focusFirstInvalid(shoppingRangeFormEl);
 			return;
 		}
 		shoppingRangeError = '';
@@ -8254,6 +8283,27 @@
 			})
 		);
 	}
+	function isInsideShoppingRange(node: unknown): boolean {
+		if (!node || typeof node !== 'object') return false;
+		if (
+			shoppingRangeFormEl &&
+			(node === shoppingRangeFormEl ||
+				(typeof shoppingRangeFormEl.contains === 'function' &&
+					shoppingRangeFormEl.contains(node as Node)))
+		) {
+			return true;
+		}
+		const candidate = node as { closest?: (selector: string) => unknown };
+		return (
+			typeof candidate.closest === 'function' &&
+			Boolean(candidate.closest('#planner-shopping-range'))
+		);
+	}
+	function isFocusInShoppingRange(eventTarget?: unknown): boolean {
+		if (isInsideShoppingRange(eventTarget)) return true;
+		const active = typeof document !== 'undefined' ? document.activeElement : null;
+		return isInsideShoppingRange(active);
+	}
 	function handleWindowFocusIn(e: FocusEvent) {
 		handleToastWindowFocusIn(e);
 	}
@@ -8323,6 +8373,12 @@
 		} else if (result.dismissed === 'pantryDraft') {
 			e.preventDefault?.();
 			void cancelPantryEdit();
+		} else if (
+			activeToast?.undo &&
+			!(page === 'planner' && shoppingRangeOpen && isFocusInShoppingRange(e.target))
+		) {
+			e.preventDefault?.();
+			dismissToast(false, true);
 		} else if (page === 'planner' && shoppingRangeOpen) {
 			e.preventDefault?.();
 			closeShoppingRangePicker(true);
@@ -9239,7 +9295,7 @@
 	</FormField>
 {/snippet}
 
-{#if ready && !householdLocked}
+{#if ready}
 	<div inert={!!modal || !!selected || !!editingRecipe || mobileDrawerOpen}>
 		{#if butlerActivated && ButlerChatComponent}
 			<ButlerChatComponent
@@ -9334,753 +9390,705 @@
 />
 <a
 	class="skip-link"
-	inert={!!modal ||
-		!!selected ||
-		!!editingRecipe ||
-		butlerOpen ||
-		mobileDrawerOpen ||
-		householdLocked ||
-		unhydratedReadOnly}
+	inert={!!modal || !!selected || !!editingRecipe || butlerOpen || mobileDrawerOpen}
 	href="#kitchen-content">Skip to kitchen content</a
 >
-
-{#if (householdLocked && !['auth', 'recover', 'reset'].includes(modal)) || unhydratedReadOnly}
-	<section class="kitchen-lock-overlay" role="status" aria-live="polite">
-		{#if householdLocked}
-			<h1>Household kitchen locked</h1>
-			<p>Session expired · Sign in to unlock.</p>
-			<p>
-				Your session for <b>{user?.email}</b> expired.{pendingSync
-					? ' Pending edits stay saved on this device for your account and household.'
-					: ''} Sign in again to view, edit, or export this household, or sign out to return to your guest
-				kitchen.
-			</p>
-			<div class="locked-household-actions">
-				<button class="primary" type="button" onclick={startSessionRenewal}
-					>Sign in to unlock</button
-				>
-				<button class="secondary" type="button" onclick={() => void logout()}
-					>Sign out to guest kitchen</button
-				>
-			</div>
-		{:else}
-			<p>Your confirmed kitchen is still loading. Editing will unlock after sync finishes.</p>
-			<button class="secondary" type="button" onclick={() => void reconnectKitchen()}
-				>Retry sync</button
-			>
-		{/if}
-	</section>
-{/if}
-{#if !householdLocked}
-	<div
-		class="app-shell"
-		inert={!!modal ||
-			!!selected ||
-			!!editingRecipe ||
-			butlerOpen ||
-			householdLocked ||
-			unhydratedReadOnly}
+<div class="app-shell" inert={!!modal || !!selected || !!editingRecipe || butlerOpen}>
+	<MobileDrawer
+		open={mobileNav}
+		modal={mobileDrawerOpen}
+		hidden={mobileViewport && !mobileNav}
+		trigger={mobileMenuButton}
+		onclose={() => (mobileNav = false)}
 	>
-		<MobileDrawer
-			open={mobileNav}
-			modal={mobileDrawerOpen}
-			hidden={mobileViewport && !mobileNav}
-			trigger={mobileMenuButton}
-			onclose={() => (mobileNav = false)}
+		<a class="brand" href="/" aria-label="Flavorithm home"
+			><img src="/favicon.svg" alt="" /><span>flavorithm<span class="brand-dot">✳</span></span></a
 		>
-			<a class="brand" href="/" aria-label="Flavorithm home"
-				><img src="/favicon.svg" alt="" /><span>flavorithm<span class="brand-dot">✳</span></span></a
+		<nav>
+			{#each nav as item}<button
+					class:current={page === item.id}
+					aria-current={page === item.id ? 'page' : undefined}
+					onclick={() => navigate(item.id)}
+					><item.icon size={19} strokeWidth={1.65} /><span>{item.name}</span
+					>{#if item.id === 'shopping' && remainingShoppingCount}<small
+							>{remainingShoppingCount}</small
+						>{/if}</button
+				>{/each}
+		</nav>
+		<div class="bottom-nav">
+			<button type="button" onclick={household}
+				><Users size={18} aria-hidden="true" />
+				{ACTION_LABELS.myHousehold}
+				<Plus size={15} aria-hidden="true" /></button
+			><button
+				type="button"
+				onpointerenter={warmSettings}
+				onfocusin={warmSettings}
+				onclick={() => openSettings()}
+				><Settings size={18} aria-hidden="true" /> Settings & themes</button
+			><ToggleButton
+				pressed={kitchen.preferences.dark}
+				onclick={() => {
+					kitchen.preferences.dark = !kitchen.preferences.dark;
+				}}
+				>{#if kitchen.preferences.dark}<Sun size={18} aria-hidden="true" />{:else}<Moon
+						size={18}
+						aria-hidden="true"
+					/>{/if}Dark mode<span
+					class="mode-toggle"
+					class:on={kitchen.preferences.dark}
+					aria-hidden="true"
+				></span></ToggleButton
 			>
-			<nav>
-				{#each nav as item}<button
-						class:current={page === item.id}
-						aria-current={page === item.id ? 'page' : undefined}
-						onclick={() => navigate(item.id)}
-						><item.icon size={19} strokeWidth={1.65} /><span>{item.name}</span
-						>{#if item.id === 'shopping' && remainingShoppingCount}<small
-								>{remainingShoppingCount}</small
-							>{/if}</button
-					>{/each}
-			</nav>
-			<div class="bottom-nav">
-				<button type="button" onclick={household}
-					><Users size={18} aria-hidden="true" />
-					{ACTION_LABELS.myHousehold}
-					<Plus size={15} aria-hidden="true" /></button
-				><button
-					type="button"
-					onpointerenter={warmSettings}
-					onfocusin={warmSettings}
-					onclick={() => openSettings()}
-					><Settings size={18} aria-hidden="true" /> Settings & themes</button
-				><ToggleButton
+		</div>
+		<button
+			type="button"
+			class="profile-button"
+			onpointerenter={() => {
+				if (user) warmSettings();
+			}}
+			onfocusin={() => {
+				if (user) warmSettings();
+			}}
+			onclick={() => (user ? openSettings() : openAuthentication())}
+			><span class="profile-avatar">{accountCopy.initial}</span><span class="visually-hidden"
+				>{' '}</span
+			><span
+				><b>{accountCopy.title}</b><span class="visually-hidden">{' '}</span><small
+					>{accountCopy.subtitle}</small
+				></span
+			><ArrowUpRight size={16} aria-hidden="true" /></button
+		>
+	</MobileDrawer>
+	<main id="kitchen-content" tabindex="-1" inert={mobileDrawerOpen}>
+		<header class="topbar">
+			<button
+				class="icon-button mobile-menu"
+				bind:this={mobileMenuButton}
+				aria-expanded={mobileNav}
+				aria-controls="kitchen-sidebar"
+				onclick={() => (mobileNav = !mobileNav)}
+				aria-label="Toggle navigation"><Menu size={22} /></button
+			>
+			<div class="breadcrumb">
+				<b>{nav.find((n) => n.id === page)?.name || 'Discover'}</b>
+			</div>
+			<div class="topbar-actions">
+				<ToggleButton
+					class="icon-button"
+					label="Dark color mode"
 					pressed={kitchen.preferences.dark}
-					onclick={() => {
-						kitchen.preferences.dark = !kitchen.preferences.dark;
-					}}
+					onclick={() => (kitchen.preferences.dark = !kitchen.preferences.dark)}
 					>{#if kitchen.preferences.dark}<Sun size={18} aria-hidden="true" />{:else}<Moon
 							size={18}
 							aria-hidden="true"
-						/>{/if}Dark mode<span
-						class="mode-toggle"
-						class:on={kitchen.preferences.dark}
-						aria-hidden="true"
-					></span></ToggleButton
+						/>{/if}</ToggleButton
+				><button
+					type="button"
+					class="icon-button"
+					aria-label={ACTION_LABELS.myHousehold}
+					onclick={household}><Users size={18} aria-hidden="true" /></button
+				><button
+					type="button"
+					class="top-avatar"
+					onpointerenter={() => {
+						if (user) warmSettings();
+					}}
+					onfocusin={() => {
+						if (user) warmSettings();
+					}}
+					onclick={() => (user ? openSettings() : openAuthentication())}
+					><span>{accountCopy.initial}</span><span class="visually-hidden"
+						>{` ${accountCopy.title} ${accountCopy.subtitle}`}</span
+					></button
 				>
 			</div>
-			<button
-				type="button"
-				class="profile-button"
-				onpointerenter={() => {
-					if (user) warmSettings();
-				}}
-				onfocusin={() => {
-					if (user) warmSettings();
-				}}
-				onclick={() => (user ? openSettings() : openAuthentication())}
-				><span class="profile-avatar">{accountCopy.initial}</span><span class="visually-hidden"
-					>{' '}</span
-				><span
-					><b>{accountCopy.title}</b><span class="visually-hidden">{' '}</span><small
-						>{accountCopy.subtitle}</small
-					></span
-				><ArrowUpRight size={16} aria-hidden="true" /></button
-			>
-		</MobileDrawer>
-		<main id="kitchen-content" tabindex="-1" inert={mobileDrawerOpen}>
-			<header class="topbar">
-				<button
-					class="icon-button mobile-menu"
-					bind:this={mobileMenuButton}
-					aria-expanded={mobileNav}
-					aria-controls="kitchen-sidebar"
-					onclick={() => (mobileNav = !mobileNav)}
-					aria-label="Toggle navigation"><Menu size={22} /></button
-				>
-				<div class="breadcrumb">
-					<b>{nav.find((n) => n.id === page)?.name || 'Discover'}</b>
-				</div>
-				<div class="topbar-actions">
-					<ToggleButton
-						class="icon-button"
-						label="Dark color mode"
-						pressed={kitchen.preferences.dark}
-						onclick={() => (kitchen.preferences.dark = !kitchen.preferences.dark)}
-						>{#if kitchen.preferences.dark}<Sun size={18} aria-hidden="true" />{:else}<Moon
-								size={18}
-								aria-hidden="true"
-							/>{/if}</ToggleButton
+		</header>
+		<div class="main-content">
+			{#if user}<SyncStatus
+					{kitchen}
+					{online}
+					ready={syncReady}
+					pending={pendingSync}
+					syncing={sendingSync}
+					{conflicts}
+					error={syncErrors}
+					retry={() => {
+						void reconnectKitchen();
+					}}
+					resolve={(choice) => {
+						void retrySync(choice, reviewedEtag);
+					}}
+					exportPending={exportPendingChanges}
+				/>{/if}
+			{#if showStarter && hasSampleRecords}<div class="starter-note">
+					<span><Sparkles size={14} /> Sample kitchen</span><button
+						use:focusHandoff={{ fallback: '#kitchen-content' }}
+						onclick={freshKitchen}>Clear sample data</button
 					><button
-						type="button"
-						class="icon-button"
-						aria-label={ACTION_LABELS.myHousehold}
-						onclick={household}><Users size={18} aria-hidden="true" /></button
-					><button
-						type="button"
-						class="top-avatar"
-						onpointerenter={() => {
-							if (user) warmSettings();
-						}}
-						onfocusin={() => {
-							if (user) warmSettings();
-						}}
-						onclick={() => (user ? openSettings() : openAuthentication())}
-						><span>{accountCopy.initial}</span><span class="visually-hidden"
-							>{` ${accountCopy.title} ${accountCopy.subtitle}`}</span
-						></button
+						aria-label="Dismiss sample kitchen notice"
+						use:focusHandoff={{ fallback: '#kitchen-content' }}
+						onclick={() => {
+							showStarter = false;
+							localStorage.setItem('flavorithm-started', 'yes');
+						}}><X size={13} /></button
 					>
-				</div>
-			</header>
-			<div class="main-content">
-				{#if user}<SyncStatus
-						sessionExpired={householdLocked}
-						signIn={openAuthentication}
-						{kitchen}
-						{online}
-						ready={syncReady}
-						pending={pendingSync}
-						syncing={sendingSync}
-						{conflicts}
-						error={syncErrors}
-						retry={() => {
-							void reconnectKitchen();
-						}}
-						resolve={(choice) => {
-							void retrySync(choice, reviewedEtag);
-						}}
-						exportPending={exportPendingChanges}
-					/>{/if}
-				{#if showStarter && hasSampleRecords}<div class="starter-note">
-						<span><Sparkles size={14} /> Sample kitchen</span><button
-							use:focusHandoff={{ fallback: '#kitchen-content' }}
-							onclick={freshKitchen}>Clear sample data</button
+				</div>{/if}
+			{#if scanBusy && modal !== 'pantry'}{@render scanStatusBanner(
+					`button[aria-label="${ACTION_LABELS.scanIngredients}"], .pantry-summary div button`,
+					'#kitchen-content'
+				)}{:else if scanReviewReady && modal !== 'pantry'}<div class="scan-status" in:revealMotion>
+					<span
+						><Sparkles size={17} aria-hidden="true" />Scanned ingredients are ready to review.</span
+					>
+					<div class="scan-status-actions">
+						<button class="secondary" type="button" onclick={() => openScanReview()}
+							>Review ingredients</button
 						><button
-							aria-label="Dismiss sample kitchen notice"
-							use:focusHandoff={{ fallback: '#kitchen-content' }}
-							onclick={() => {
-								showStarter = false;
-								localStorage.setItem('flavorithm-started', 'yes');
-							}}><X size={13} /></button
+							class="text-button"
+							type="button"
+							aria-label={prefixSafeLabel('Dismiss', 'scanned ingredients notice')}
+							use:focusHandoff={{
+								target: `button[aria-label="${ACTION_LABELS.scanIngredients}"], .pantry-summary div button`,
+								fallback: '#kitchen-content'
+							}}
+							onclick={dismissScanReview}>Dismiss</button
 						>
-					</div>{/if}
-				{#if scanBusy && modal !== 'pantry'}{@render scanStatusBanner(
-						`button[aria-label="${ACTION_LABELS.scanIngredients}"], .pantry-summary div button`,
-						'#kitchen-content'
-					)}{:else if scanReviewReady && modal !== 'pantry'}<div
-						class="scan-status"
-						in:revealMotion
+					</div>
+				</div>{/if}
+			{#if page === 'discover' || page === 'saved'}
+				{#if page === 'discover' && showPreferenceSetupPrompt}<div
+						class="preference-setup-prompt"
+						role="region"
+						aria-label="Set up recipe preferences"
 					>
-						<span
-							><Sparkles size={17} aria-hidden="true" />Scanned ingredients are ready to review.</span
-						>
-						<div class="scan-status-actions">
-							<button class="secondary" type="button" onclick={() => openScanReview()}
-								>Review ingredients</button
+						<div class="preference-setup-copy">
+							<strong>Personalize your kitchen</strong>
+							<span
+								>Save your cooking time, favorite cuisines, dietary style, or ingredients to avoid.</span
+							>
+						</div>
+						<div class="preference-setup-actions">
+							<button type="button" class="secondary" onclick={openOnboarding}
+								><SlidersHorizontal size={15} aria-hidden="true" /> Set preferences</button
 							><button
-								class="text-button"
 								type="button"
-								aria-label={prefixSafeLabel('Dismiss', 'scanned ingredients notice')}
-								use:focusHandoff={{
-									target: `button[aria-label="${ACTION_LABELS.scanIngredients}"], .pantry-summary div button`,
-									fallback: '#kitchen-content'
-								}}
-								onclick={dismissScanReview}>Dismiss</button
+								class="text-button"
+								aria-label={prefixSafeLabel('Dismiss', 'recipe preferences prompt')}
+								use:focusHandoff={{ fallback: '#kitchen-content' }}
+								onclick={dismissPreferencePrompt}>Dismiss</button
 							>
 						</div>
 					</div>{/if}
-				{#if page === 'discover' || page === 'saved'}
-					{#if page === 'discover' && showPreferenceSetupPrompt}<div
-							class="preference-setup-prompt"
-							role="region"
-							aria-label="Set up recipe preferences"
+				<section class="page-heading" in:revealMotion|global={{ y: 16, duration: 450 }}>
+					<div>
+						<h1>
+							<span class="desktop-title"
+								>{page === 'saved' ? 'Your recipe collection' : 'Discover recipes'}</span
+							><span class="mobile-title">{page === 'saved' ? 'Saved recipes' : 'Recipes'}</span
+							><span class="heading-spark" aria-hidden="true">✴</span>
+						</h1>
+					</div>
+					<button class="text-button taste-note" type="button" onclick={openOnboarding}
+						><span class="preference-label">{ACTION_LABELS.editRecipePreferences}</span
+						><SlidersHorizontal size={18} aria-hidden="true" /></button
+					>
+				</section>
+				{#if page === 'discover'}<div class="mobile-pantry-actions">
+						<button class="secondary" type="button" onclick={() => openModal('pantry')}
+							><Plus size={18} aria-hidden="true" />{ACTION_LABELS.addIngredients}</button
 						>
-							<div class="preference-setup-copy">
-								<strong>Personalize your kitchen</strong>
-								<span
-									>Save your cooking time, favorite cuisines, dietary style, or ingredients to
-									avoid.</span
-								>
-							</div>
-							<div class="preference-setup-actions">
-								<button type="button" class="secondary" onclick={openOnboarding}
-									><SlidersHorizontal size={15} aria-hidden="true" /> Set preferences</button
+						<button
+							class="secondary"
+							type="button"
+							aria-label={scanIngredientsLabel(scanBusy)}
+							aria-busy={scanBusy}
+							use:busyAction={scanBusy || busy || voiceBlocking}
+							onclick={openPantryPhotoScan}><Camera size={19} aria-hidden="true" /></button
+						>
+						<button
+							class="secondary"
+							type="button"
+							aria-label={ACTION_LABELS.dictateIngredients}
+							use:busyAction={scanBusy || busy || voiceBusy}
+							onpointerenter={() => warmModal('voiceCapture')}
+							onfocusin={() => warmModal('voiceCapture')}
+							onclick={dictate}><Mic size={19} aria-hidden="true" /></button
+						>
+					</div>{/if}
+				{#if page === 'discover'}<section
+						class="inspiration-banner"
+						in:revealMotion|global={{ y: 20, delay: 100, duration: 500 }}
+					>
+						<div class="banner-copy">
+							<h2>What’s in your kitchen?</h2>
+							<p>Add ingredients to inspire your recipes.</p>
+							<div class="banner-actions">
+								<button class="cream-button" type="button" onclick={() => openModal('pantry')}
+									><Plus size={17} aria-hidden="true" />
+									{ACTION_LABELS.addIngredients}
+									<ArrowRight size={17} aria-hidden="true" /></button
 								><button
+									class="banner-icon"
 									type="button"
-									class="text-button"
-									aria-label={prefixSafeLabel('Dismiss', 'recipe preferences prompt')}
-									use:focusHandoff={{ fallback: '#kitchen-content' }}
-									onclick={dismissPreferencePrompt}>Dismiss</button
+									aria-label={scanIngredientsLabel(scanBusy)}
+									aria-busy={scanBusy}
+									use:busyAction={scanBusy || busy || voiceBlocking}
+									onclick={openPantryPhotoScan}><Camera size={20} aria-hidden="true" /></button
+								><button
+									class="banner-icon"
+									type="button"
+									aria-label={ACTION_LABELS.dictateIngredients}
+									use:busyAction={scanBusy || busy || voiceBusy}
+									onpointerenter={() => warmModal('voiceCapture')}
+									onfocusin={() => warmModal('voiceCapture')}
+									onclick={dictate}><Mic size={20} aria-hidden="true" /></button
 								>
 							</div>
-						</div>{/if}
-					<section class="page-heading" in:revealMotion|global={{ y: 16, duration: 450 }}>
+						</div>
+						<div class="banner-visual" use:recipeCover={'/recipe-covers/garden.svg'}>
+							<img
+								src="https://images.unsplash.com/photo-1540420773420-3366772f4999?auto=format&fit=crop&w=800&q=85"
+								alt="A colorful bowl of fresh vegetables and greens"
+							/><span class="visual-spark">✳</span>
+						</div>
+					</section>{/if}
+				<section class="recipe-section">
+					<div class="section-heading">
 						<div>
-							<h1>
-								<span class="desktop-title"
-									>{page === 'saved' ? 'Your recipe collection' : 'Discover recipes'}</span
-								><span class="mobile-title">{page === 'saved' ? 'Saved recipes' : 'Recipes'}</span
-								><span class="heading-spark" aria-hidden="true">✴</span>
-							</h1>
+							<h2>
+								{page === 'saved' ? 'Saved recipes' : 'Recipe ideas'}<span
+									class="small-spark"
+									aria-hidden="true">✷</span
+								>
+							</h2>
 						</div>
-						<button class="text-button taste-note" type="button" onclick={openOnboarding}
-							><span class="preference-label">{ACTION_LABELS.editRecipePreferences}</span
-							><SlidersHorizontal size={18} aria-hidden="true" /></button
-						>
-					</section>
-					{#if page === 'discover'}<div class="mobile-pantry-actions">
-							<button class="secondary" type="button" onclick={() => openModal('pantry')}
-								><Plus size={18} aria-hidden="true" />{ACTION_LABELS.addIngredients}</button
+						<div class="recipe-actions">
+							<button
+								class="secondary"
+								type="button"
+								onpointerenter={() => warmModal('recipeEditor')}
+								onfocusin={() => warmModal('recipeEditor')}
+								onclick={openNewRecipe}><Plus size={17} aria-hidden="true" />New recipe</button
 							>
 							<button
 								class="secondary"
 								type="button"
-								aria-label={scanIngredientsLabel(scanBusy)}
-								aria-busy={scanBusy}
-								use:busyAction={scanBusy || busy || voiceBlocking}
-								onclick={openPantryPhotoScan}><Camera size={19} aria-hidden="true" /></button
+								onpointerenter={() => warmModal('recipeImport')}
+								onfocusin={() => warmModal('recipeImport')}
+								onclick={() => openImport()}><Plus size={17} aria-hidden="true" />Import</button
 							>
-							<button
-								class="secondary"
-								type="button"
-								aria-label={ACTION_LABELS.dictateIngredients}
-								use:busyAction={scanBusy || busy || voiceBusy}
-								onpointerenter={() => warmModal('voiceCapture')}
-								onfocusin={() => warmModal('voiceCapture')}
-								onclick={dictate}><Mic size={19} aria-hidden="true" /></button
+							{#if capabilities.recipeSearch}<button
+									class="secondary recipe-search-action"
+									type="button"
+									onclick={() => openOnlineSearch()}
+									><Search size={17} aria-hidden="true" />Find recipes online</button
+								>{/if}
+							<button class="primary" type="button" onclick={() => openGenerate()}
+								><Sparkles size={17} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
 							>
-						</div>{/if}
-					{#if page === 'discover'}<section
-							class="inspiration-banner"
-							in:revealMotion|global={{ y: 20, delay: 100, duration: 500 }}
-						>
-							<div class="banner-copy">
-								<h2>What’s in your kitchen?</h2>
-								<p>Add ingredients to inspire your recipes.</p>
-								<div class="banner-actions">
-									<button class="cream-button" type="button" onclick={() => openModal('pantry')}
-										><Plus size={17} aria-hidden="true" />
-										{ACTION_LABELS.addIngredients}
-										<ArrowRight size={17} aria-hidden="true" /></button
-									><button
-										class="banner-icon"
-										type="button"
-										aria-label={scanIngredientsLabel(scanBusy)}
-										aria-busy={scanBusy}
-										use:busyAction={scanBusy || busy || voiceBlocking}
-										onclick={openPantryPhotoScan}><Camera size={20} aria-hidden="true" /></button
-									><button
-										class="banner-icon"
-										type="button"
-										aria-label={ACTION_LABELS.dictateIngredients}
-										use:busyAction={scanBusy || busy || voiceBusy}
-										onpointerenter={() => warmModal('voiceCapture')}
-										onfocusin={() => warmModal('voiceCapture')}
-										onclick={dictate}><Mic size={20} aria-hidden="true" /></button
-									>
-								</div>
-							</div>
-							<div class="banner-visual" use:recipeCover={'/recipe-covers/garden.svg'}>
-								<img
-									src="https://images.unsplash.com/photo-1540420773420-3366772f4999?auto=format&fit=crop&w=800&q=85"
-									alt="A colorful bowl of fresh vegetables and greens"
-								/><span class="visual-spark">✳</span>
-							</div>
-						</section>{/if}
-					<section class="recipe-section">
-						<div class="section-heading">
-							<div>
-								<h2>
-									{page === 'saved' ? 'Saved recipes' : 'Recipe ideas'}<span
-										class="small-spark"
-										aria-hidden="true">✷</span
-									>
-								</h2>
-							</div>
-							<div class="recipe-actions">
-								<button
-									class="secondary"
-									type="button"
-									onpointerenter={() => warmModal('recipeEditor')}
-									onfocusin={() => warmModal('recipeEditor')}
-									onclick={openNewRecipe}><Plus size={17} aria-hidden="true" />New recipe</button
-								>
-								<button
-									class="secondary"
-									type="button"
-									onpointerenter={() => warmModal('recipeImport')}
-									onfocusin={() => warmModal('recipeImport')}
-									onclick={() => openImport()}><Plus size={17} aria-hidden="true" />Import</button
-								>
-								{#if capabilities.recipeSearch}<button
-										class="secondary recipe-search-action"
-										type="button"
-										onclick={() => openOnlineSearch()}
-										><Search size={17} aria-hidden="true" />Find recipes online</button
-									>{/if}
-								<button class="primary" type="button" onclick={() => openGenerate()}
-									><Sparkles size={17} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
-								>
-							</div>
 						</div>
-						<div class="recipe-toolbar">
+					</div>
+					<div class="recipe-toolbar">
+						<div
+							class="filter-tabs-scroll"
+							class:can-scroll-left={filterOverflow.left}
+							class:can-scroll-right={filterOverflow.right}
+						>
 							<div
-								class="filter-tabs-scroll"
-								class:can-scroll-left={filterOverflow.left}
-								class:can-scroll-right={filterOverflow.right}
+								class="filter-tabs"
+								role="group"
+								aria-label="Filter recipes"
+								bind:this={filterTabs}
+								onscroll={syncFilterOverflow}
 							>
-								<div
-									class="filter-tabs"
-									role="group"
-									aria-label="Filter recipes"
-									bind:this={filterTabs}
-									onscroll={syncFilterOverflow}
-								>
-									{#each ['For you', PANTRY_FILTER, 'Quick & easy', 'Plant-powered', 'Comfort food', 'High protein'] as item}<ToggleButton
-											data-filter={item}
-											class={{ active: filter === item }}
-											pressed={filter === item}
-											onclick={() => {
-												lastActivePill = 'filter';
-												priorityPantryIds = [];
-												filter = item;
-												announceRecipeFilter(false);
-											}}
-											>{#if item === 'For you'}<Sparkles
-													size={14}
-													aria-hidden="true"
-												/>{:else if item === PANTRY_FILTER}<Carrot
-													size={14}
-													aria-hidden="true"
-												/>{/if}{item}</ToggleButton
-										>{/each}
-									{#if page === 'discover' && hasDietaryRestrictions}<ToggleButton
-											data-filter="hide-conflicts"
-											class={{ active: hideConflictingRecipes }}
-											pressed={hideConflictingRecipes}
-											onclick={() => {
-												lastActivePill = 'hide-conflicts';
-												hideConflictingRecipes = !hideConflictingRecipes;
-												announceRecipeFilter(false);
-											}}>Hide conflicts</ToggleButton
-										>{/if}
-									<ToggleButton
-										data-filter="hidden"
-										class={{ active: showHiddenRecipes }}
-										pressed={showHiddenRecipes}
+								{#each ['For you', PANTRY_FILTER, 'Quick & easy', 'Plant-powered', 'Comfort food', 'High protein'] as item}<ToggleButton
+										data-filter={item}
+										class={{ active: filter === item }}
+										pressed={filter === item}
 										onclick={() => {
-											lastActivePill = 'hidden';
-											showHiddenRecipes = !showHiddenRecipes;
-											announceRecipeFilter(false);
-										}}>Hidden recipes</ToggleButton
-									>
-								</div>
-							</div>
-							<div class="recipe-toolbar-controls">
-								<div class="search-box" class:has-clear={query.length > 0}>
-									<Search size={17} aria-hidden="true" /><input
-										type="search"
-										aria-label="Search recipes"
-										placeholder="Search recipes"
-										bind:value={query}
-										oninput={() => announceRecipeFilter(true)}
-									/>{#if query}<button
-											type="button"
-											class="search-clear"
-											aria-label="Clear search"
-											use:focusHandoff={{ within: '.search-box', target: 'input' }}
-											onclick={() => {
-												query = '';
-												announceRecipeFilter(false);
-											}}><X size={16} aria-hidden="true" /></button
-										>{/if}
-								</div>
-								<div class="recipe-facet-picker">
-									<SearchPicker
-										compact
-										label="Filter by tag or cuisine"
-										placeholder="Tag or cuisine…"
-										emptyMessage="No matching tags or cuisines."
-										options={facetPickerOptions}
-										value={facetPickerValue}
-										fallback={facetPickerFallback}
-										onselect={selectFacetOption}
-									/>
-								</div>
-								<div class="recipe-sort-control">
-									<label for="recipe-sort-select">Sort</label><select
-										id="recipe-sort-select"
-										aria-invalid="false"
-										value={activeSort}
-										onchange={(event) => {
-											sortByView[activeView] = event.currentTarget.value as RecipeSortMode;
+											lastActivePill = 'filter';
+											priorityPantryIds = [];
+											filter = item;
 											announceRecipeFilter(false);
 										}}
-									>
-										{#each RECIPE_SORT_OPTIONS as option (option.id)}<option value={option.id}
-												>{option.label}</option
-											>{/each}
-									</select>
-								</div>
+										>{#if item === 'For you'}<Sparkles
+												size={14}
+												aria-hidden="true"
+											/>{:else if item === PANTRY_FILTER}<Carrot
+												size={14}
+												aria-hidden="true"
+											/>{/if}{item}</ToggleButton
+									>{/each}
+								{#if page === 'discover' && hasDietaryRestrictions}<ToggleButton
+										data-filter="hide-conflicts"
+										class={{ active: hideConflictingRecipes }}
+										pressed={hideConflictingRecipes}
+										onclick={() => {
+											lastActivePill = 'hide-conflicts';
+											hideConflictingRecipes = !hideConflictingRecipes;
+											announceRecipeFilter(false);
+										}}>Hide conflicts</ToggleButton
+									>{/if}
+								<ToggleButton
+									data-filter="hidden"
+									class={{ active: showHiddenRecipes }}
+									pressed={showHiddenRecipes}
+									onclick={() => {
+										lastActivePill = 'hidden';
+										showHiddenRecipes = !showHiddenRecipes;
+										announceRecipeFilter(false);
+									}}>Hidden recipes</ToggleButton
+								>
 							</div>
 						</div>
-						{#if selectedCuisine.trim() || selectedTags.length}<div
-								class="active-recipe-filters"
-								role="group"
-								aria-label="Active tag and cuisine filters"
-							>
-								{#if selectedCuisine.trim()}<button
+						<div class="recipe-toolbar-controls">
+							<div class="search-box" class:has-clear={query.length > 0}>
+								<Search size={17} aria-hidden="true" /><input
+									type="search"
+									aria-label="Search recipes"
+									placeholder="Search recipes"
+									bind:value={query}
+									oninput={() => announceRecipeFilter(true)}
+								/>{#if query}<button
 										type="button"
-										class="active-filter-chip"
-										aria-label={`Cuisine: ${selectedCuisine}, remove filter`}
-										use:focusHandoff={{
-											row: '.active-filter-chip',
-											target: '.active-filter-chip',
-											fallback:
-												'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
-										}}
-										onclick={clearCuisineFilter}
-										><span>Cuisine: {selectedCuisine}</span><X
-											size={14}
-											aria-hidden="true"
-										/></button
+										class="search-clear"
+										aria-label="Clear search"
+										use:focusHandoff={{ within: '.search-box', target: 'input' }}
+										onclick={() => {
+											query = '';
+											announceRecipeFilter(false);
+										}}><X size={16} aria-hidden="true" /></button
 									>{/if}
-								{#each selectedTags as activeTag (normalizeRecipeFacetKey(activeTag))}<button
-										type="button"
-										class="active-filter-chip"
-										aria-label={`Tag: ${activeTag}, remove filter`}
-										use:focusHandoff={{
-											row: '.active-filter-chip',
-											target: '.active-filter-chip',
-											fallback:
-												'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
-										}}
-										onclick={() => removeTagFilter(activeTag)}
-										><span>Tag: {activeTag}</span><X size={14} aria-hidden="true" /></button
-									>{/each}
-								<button
+							</div>
+							<div class="recipe-facet-picker">
+								<SearchPicker
+									compact
+									label="Filter by tag or cuisine"
+									placeholder="Tag or cuisine…"
+									emptyMessage="No matching tags or cuisines."
+									options={facetPickerOptions}
+									value={facetPickerValue}
+									fallback={facetPickerFallback}
+									onselect={selectFacetOption}
+								/>
+							</div>
+							<div class="recipe-sort-control">
+								<label for="recipe-sort-select">Sort</label><select
+									id="recipe-sort-select"
+									aria-invalid="false"
+									value={activeSort}
+									onchange={(event) => {
+										sortByView[activeView] = event.currentTarget.value as RecipeSortMode;
+										announceRecipeFilter(false);
+									}}
+								>
+									{#each RECIPE_SORT_OPTIONS as option (option.id)}<option value={option.id}
+											>{option.label}</option
+										>{/each}
+								</select>
+							</div>
+						</div>
+					</div>
+					{#if selectedCuisine.trim() || selectedTags.length}<div
+							class="active-recipe-filters"
+							role="group"
+							aria-label="Active tag and cuisine filters"
+						>
+							{#if selectedCuisine.trim()}<button
 									type="button"
-									class="text-button clear-facet-filters"
-									aria-label={prefixSafeLabel('Reset filters', 'in filter bar')}
+									class="active-filter-chip"
+									aria-label={`Cuisine: ${selectedCuisine}, remove filter`}
 									use:focusHandoff={{
-										within: '.recipe-section',
-										target:
+										row: '.active-filter-chip',
+										target: '.active-filter-chip',
+										fallback:
 											'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
 									}}
-									onclick={resetRecipeFilters}>Reset filters</button
-								>
-							</div>{/if}
-						{#if filter === PANTRY_FILTER}
-							<div class="discover-pantry-bar">
-								<span>
-									{#if activePriorityPantry.length}
-										Prioritizing expiring ingredients: <b
-											>{activePriorityPantry.map((item) => item.name).join(', ')}</b
-										>
-									{:else}
-										Showing local recipes matching your stocked pantry ingredients.
-									{/if}
-								</span>
-								<div class="discover-pantry-actions">
-									{#if activePriorityPantry.length}<button
-											class="text-button"
-											use:focusHandoff={{ within: '.discover-pantry-actions', target: 'button' }}
-											onclick={() => {
-												priorityPantryIds = [];
-												announceRecipeFilter(false);
-											}}>All pantry matches</button
-										>{/if}
-									<button class="secondary" onclick={() => openGenerate()}
-										><Sparkles size={16} aria-hidden="true" />
-										{ACTION_LABELS.generateRecipes}</button
-									>
-								</div>
-							</div>
-						{/if}
-						{#if hasDietaryRestrictions}
-							<p class="discover-scope-note">
-								Dietary and allergy filtering scans ingredients and tags only — recipe steps and
-								notes are not scanned. Always check package labels before cooking.
-							</p>
-						{/if}
-						<div class="recipe-grid">
-							{#each recipes as recipe, i (recipe.id)}{@const conflict = evaluateRecipeConflicts(
-									recipe,
-									kitchen.preferences
-								)}{@const cardLabels = recipeCardLabels.get(recipe.id)}
-								<article
-									class="recipe-card"
-									onpointerenter={() => warmModal('recipeDetail')}
-									onfocusin={() => warmModal('recipeDetail')}
-									animate:flip={{ duration: motionDuration(250) }}
-									in:revealMotion|global={{ y: 20, duration: 400, delay: Math.min(i * 65, 350) }}
-								>
-									<div class="recipe-image">
-										<button
-											class="image-open"
-											use:recipeCover={recipe}
-											onclick={() => openRecipeDetail(recipe.id)}
-											aria-label={cardLabels?.open ?? prefixSafeLabel('Open', recipe.title)}
-											><img
-												src={recipe.image || recipePlaceholder(recipe)}
-												alt={recipe.title}
-												loading={i > 2 ? 'lazy' : 'eager'}
-											/></button
-										><button
-											class:saved={recipe.saved}
-											class="save-recipe"
-											onclick={() => saveRecipe(recipe)}
-											aria-label={cardLabels?.save ??
-												prefixSafeLabel(bookmarkLabel(recipe.saved), recipe.title)}
-											><Bookmark size={18} fill={recipe.saved ? 'currentColor' : 'none'} /></button
-										>
-									</div>
-									<div class="recipe-info">
-										<div class="recipe-kicker">
-											{#if recipe.cuisine.trim()}<button
-													type="button"
-													class="cuisine-badge"
-													class:active={isCuisineActive(recipe.cuisine)}
-													aria-pressed={isCuisineActive(recipe.cuisine)}
-													aria-label={cardLabels?.cuisine ??
-														prefixSafeLabel(recipe.cuisine, 'cuisine filter', recipe.title)}
-													onclick={() => applyCuisineBadge(recipe.cuisine)}>{recipe.cuisine}</button
-												>{/if}<span> {recipe.rating ? `★ ${recipe.rating.toFixed(1)}` : ''}</span>
-										</div>
-										<button
-											class="recipe-title"
-											aria-label={cardLabels?.titleAria}
-											onclick={() => openRecipeDetail(recipe.id)}
-											>{recipe.title}<ArrowUpRight size={18} /></button
-										>
-										{#if conflict.hasConflict}<div class="card-conflict-warning">
-												<span class="conflict-pill">{conflict.badge}</span>
-												<span
-													>{conflict.summary} · Ingredients/tags only (steps &amp; notes not scanned);
-													check labels before cooking.</span
-												>
-											</div>{/if}
-										<p>{recipe.description}</p>
-										{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
-												{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
-												{#each recipe.tags as tag, tagIndex}<li>
-														<button
-															type="button"
-															class="recipe-badge"
-															class:active={isTagActive(tag)}
-															aria-pressed={isTagActive(tag)}
-															aria-label={cardLabels?.tags[tagIndex] ||
-																prefixSafeLabel(tag, 'tag filter', recipe.title)}
-															onclick={() => applyTagBadge(tag)}>{tag}</button
-														>
-													</li>{/each}
-											</ul>{/if}
-										<div class="recipe-meta">
-											<span><Clock size={14} />{formatCompactRecipeTime(recipe)}</span
-											>{#if recipe.difficulty}<span><ChefHat size={14} />{recipe.difficulty}</span
-												>{/if}<span class="pantry-match"
-												><Leaf size={13} />{matchRecipePantry(recipe, usablePantryIndex)
-													.matchedCount} in your pantry</span
-											>
-										</div>
-									</div>
-								</article>{/each}
-						</div>
-						{#if !recipes.length}{#if page === 'saved' && !kitchen.recipes.some((r) => r.saved && !r.hidden)}<div
-									class="empty-state"
-								>
-									<Heart size={36} />
-									<h2>No saved recipes yet</h2>
-									<p>Tap the bookmark on any recipe to keep it close, or add your own.</p>
-									<button
-										type="button"
-										class="secondary"
-										onpointerenter={() => warmModal('recipeEditor')}
-										onfocusin={() => warmModal('recipeEditor')}
-										onclick={openNewRecipe}><Plus size={17} />New recipe</button
-									>
-								</div>{:else if activeRecipeFilters}<div class="empty-state filtered-recipe-empty">
-									<Heart size={36} />
-									<h2>
-										{page === 'saved' ? 'No matching saved recipes' : 'No matching recipes'}
-									</h2>
-									<p>
-										{page === 'saved'
-											? 'Your current search or filters hid your saved recipes.'
-											: filter === PANTRY_FILTER
-												? 'No local recipes match those pantry ingredients yet. Reset filters or generate with AI.'
-												: 'No recipes match your current search or filters.'}
-									</p>
-									<div class="empty-state-actions">
-										{#if capabilities.recipeSearch}<button
-												type="button"
-												class="primary"
-												onclick={() => openOnlineSearch(query.trim())}
-												><Search size={17} aria-hidden="true" />Find recipes online</button
-											>{/if}
-										<button
-											type="button"
-											class="secondary"
-											use:focusHandoff={{
-												within: '.recipe-section',
-												target: '.filter-tabs button.active, .search-box input'
-											}}
-											onclick={resetRecipeFilters}>Reset filters</button
-										>
-									</div>
-								</div>{:else}<div class="empty-state">
-									<Heart size={36} />
-									<h2>No recipes found</h2>
-									<p>Add a new recipe, import a link, or generate ideas to get started.</p>
-									<button
-										type="button"
-										class="secondary"
-										onpointerenter={() => warmModal('recipeEditor')}
-										onfocusin={() => warmModal('recipeEditor')}
-										onclick={openNewRecipe}><Plus size={17} />New recipe</button
-									>
-								</div>{/if}{/if}{#if capabilities.recipeSearch}<button
-								class="browse-link"
-								type="button"
-								onclick={() => openOnlineSearch()}
-								>Find recipes online <ArrowUpRight size={16} aria-hidden="true" /></button
-							>{/if}
-					</section>
-				{:else if page === 'pantry'}
-					<PantryView
-						bind:pantry={kitchen.pantry}
-						bind:pantryDraft
-						bind:pantryEditSubmitted
-						bind:pantryEditForm
-						bind:pantryFilter
-						bind:pantryStock
-						bind:pantrySort
-						bind:pantryQuery
-						bind:pantryCategory
-						bind:collapsedPantryCategories
-						bind:pantryCategoryTabs
-						bind:pantryCategoryOverflow
-						{hasSampleRecords}
-						{scanBusy}
-						{busy}
-						{voiceBusy}
-						{commitInlineEdits}
-						now={currentCalendarNow()}
-						onSyncCategoryOverflow={syncPantryCategoryOverflow}
-						onAnnounceFilter={announcePantryFilter}
-						onAddIngredients={() => openModal('pantry')}
-						onRestock={restockPantryItems}
-						onRemoveItem={removePantryItem}
-						onClearDepleted={clearDepletedPantryItems}
-						onFreshKitchen={freshKitchen}
-						onScanClick={openPantryPhotoScan}
-						onDictate={dictate}
-						onCancelScan={() => cancelScan()}
-						onUseFirst={useFirstIngredients}
-						onCookFromPantry={cookFromPantry}
-						onStartEdit={startPantryEdit}
-						onSaveEdit={savePantryEdit}
-						onCancelEdit={cancelPantryEdit}
-					/>
-				{:else if page === 'planner'}
-					{@const todayKey = dateKey(new Date())}
-					<section class="page-heading" in:revealMotion|global={{ y: 12, duration: 300 }}>
-						<div>
-							<h1>Meal planner<span class="heading-spark" aria-hidden="true">✷</span></h1>
-							<p>Schedule meals and build your weekly shopping list.</p>
-						</div>
-						<button class="primary" onclick={() => openRecipePicker()}
-							><Plus size={17} /> Plan a meal</button
-						>
-					</section>
-					<div class="calendar-toolbar">
-						<div>
-							<button class="icon-button" onclick={() => stepWeek(-1)} aria-label="Previous week"
-								><ChevronLeft size={20} /></button
-							>
-							<h2>{visibleWeekLabel}</h2>
-							<button class="icon-button" onclick={() => stepWeek(1)} aria-label="Next week"
-								><ChevronRight size={20} /></button
-							><button
-								class="text-button"
-								class:active={weekOffset === 0}
-								aria-current={weekOffset === 0 ? 'date' : undefined}
-								onclick={showCurrentWeek}>This week</button
-							>
-						</div>
-						<span class="calendar-shop-actions">
-							<button type="button" class="secondary" onclick={() => shopPlannerDefault()}
-								><ShoppingBasket size={17} /> Shop this week</button
-							>
+									onclick={clearCuisineFilter}
+									><span>Cuisine: {selectedCuisine}</span><X size={14} aria-hidden="true" /></button
+								>{/if}
+							{#each selectedTags as activeTag (normalizeRecipeFacetKey(activeTag))}<button
+									type="button"
+									class="active-filter-chip"
+									aria-label={`Tag: ${activeTag}, remove filter`}
+									use:focusHandoff={{
+										row: '.active-filter-chip',
+										target: '.active-filter-chip',
+										fallback:
+											'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
+									}}
+									onclick={() => removeTagFilter(activeTag)}
+									><span>Tag: {activeTag}</span><X size={14} aria-hidden="true" /></button
+								>{/each}
 							<button
 								type="button"
-								class="secondary"
-								class:active={shoppingRangeOpen}
-								aria-expanded={shoppingRangeOpen}
-								aria-controls="planner-shopping-range"
-								bind:this={shoppingRangeToggleEl}
-								onclick={() => toggleShoppingRangePicker()}
-								><CalendarDays size={17} /> Date range</button
+								class="text-button clear-facet-filters"
+								aria-label={prefixSafeLabel('Reset filters', 'in filter bar')}
+								use:focusHandoff={{
+									within: '.recipe-section',
+									target:
+										'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
+								}}
+								onclick={resetRecipeFilters}>Reset filters</button
 							>
+						</div>{/if}
+					{#if filter === PANTRY_FILTER}
+						<div class="discover-pantry-bar">
+							<span>
+								{#if activePriorityPantry.length}
+									Prioritizing expiring ingredients: <b
+										>{activePriorityPantry.map((item) => item.name).join(', ')}</b
+									>
+								{:else}
+									Showing local recipes matching your stocked pantry ingredients.
+								{/if}
+							</span>
+							<div class="discover-pantry-actions">
+								{#if activePriorityPantry.length}<button
+										class="text-button"
+										use:focusHandoff={{ within: '.discover-pantry-actions', target: 'button' }}
+										onclick={() => {
+											priorityPantryIds = [];
+											announceRecipeFilter(false);
+										}}>All pantry matches</button
+									>{/if}
+								<button class="secondary" onclick={() => openGenerate()}
+									><Sparkles size={16} aria-hidden="true" /> {ACTION_LABELS.generateRecipes}</button
+								>
+							</div>
+						</div>
+					{/if}
+					{#if hasDietaryRestrictions}
+						<p class="discover-scope-note">
+							Dietary and allergy filtering scans ingredients and tags only — recipe steps and notes
+							are not scanned. Always check package labels before cooking.
+						</p>
+					{/if}
+					<div class="recipe-grid">
+						{#each recipes as recipe, i (recipe.id)}{@const conflict = evaluateRecipeConflicts(
+								recipe,
+								kitchen.preferences
+							)}{@const cardLabels = recipeCardLabels.get(recipe.id)}
+							<article
+								class="recipe-card"
+								onpointerenter={() => warmModal('recipeDetail')}
+								onfocusin={() => warmModal('recipeDetail')}
+								animate:flip={{ duration: motionDuration(250) }}
+								in:revealMotion|global={{ y: 20, duration: 400, delay: Math.min(i * 65, 350) }}
+							>
+								<div class="recipe-image">
+									<button
+										class="image-open"
+										use:recipeCover={recipe}
+										onclick={() => openRecipeDetail(recipe.id)}
+										aria-label={cardLabels?.open ?? prefixSafeLabel('Open', recipe.title)}
+										><img
+											src={recipe.image || recipePlaceholder(recipe)}
+											alt={recipe.title}
+											loading={i > 2 ? 'lazy' : 'eager'}
+										/></button
+									><button
+										class:saved={recipe.saved}
+										class="save-recipe"
+										onclick={() => saveRecipe(recipe)}
+										aria-label={cardLabels?.save ??
+											prefixSafeLabel(bookmarkLabel(recipe.saved), recipe.title)}
+										><Bookmark size={18} fill={recipe.saved ? 'currentColor' : 'none'} /></button
+									>
+								</div>
+								<div class="recipe-info">
+									<div class="recipe-kicker">
+										{#if recipe.cuisine.trim()}<button
+												type="button"
+												class="cuisine-badge"
+												class:active={isCuisineActive(recipe.cuisine)}
+												aria-pressed={isCuisineActive(recipe.cuisine)}
+												aria-label={cardLabels?.cuisine ??
+													prefixSafeLabel(recipe.cuisine, 'cuisine filter', recipe.title)}
+												onclick={() => applyCuisineBadge(recipe.cuisine)}>{recipe.cuisine}</button
+											>{/if}<span> {recipe.rating ? `★ ${recipe.rating.toFixed(1)}` : ''}</span>
+									</div>
+									<button
+										class="recipe-title"
+										aria-label={cardLabels?.titleAria}
+										onclick={() => openRecipeDetail(recipe.id)}
+										>{recipe.title}<ArrowUpRight size={18} /></button
+									>
+									{#if conflict.hasConflict}<div class="card-conflict-warning">
+											<span class="conflict-pill">{conflict.badge}</span>
+											<span
+												>{conflict.summary} · Ingredients/tags only (steps &amp; notes not scanned); check
+												labels before cooking.</span
+											>
+										</div>{/if}
+									<p>{recipe.description}</p>
+									{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
+											{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
+											{#each recipe.tags as tag, tagIndex}<li>
+													<button
+														type="button"
+														class="recipe-badge"
+														class:active={isTagActive(tag)}
+														aria-pressed={isTagActive(tag)}
+														aria-label={cardLabels?.tags[tagIndex] ||
+															prefixSafeLabel(tag, 'tag filter', recipe.title)}
+														onclick={() => applyTagBadge(tag)}>{tag}</button
+													>
+												</li>{/each}
+										</ul>{/if}
+									<div class="recipe-meta">
+										<span><Clock size={14} />{formatCompactRecipeTime(recipe)}</span
+										>{#if recipe.difficulty}<span><ChefHat size={14} />{recipe.difficulty}</span
+											>{/if}<span class="pantry-match"
+											><Leaf size={13} />{matchRecipePantry(recipe, usablePantryIndex).matchedCount} in
+											your pantry</span
+										>
+									</div>
+								</div>
+							</article>{/each}
+					</div>
+					{#if !recipes.length}{#if page === 'saved' && !kitchen.recipes.some((r) => r.saved && !r.hidden)}<div
+								class="empty-state"
+							>
+								<Heart size={36} />
+								<h2>No saved recipes yet</h2>
+								<p>Tap the bookmark on any recipe to keep it close, or add your own.</p>
+								<button
+									type="button"
+									class="secondary"
+									onpointerenter={() => warmModal('recipeEditor')}
+									onfocusin={() => warmModal('recipeEditor')}
+									onclick={openNewRecipe}><Plus size={17} />New recipe</button
+								>
+							</div>{:else if activeRecipeFilters}<div class="empty-state filtered-recipe-empty">
+								<Heart size={36} />
+								<h2>
+									{page === 'saved' ? 'No matching saved recipes' : 'No matching recipes'}
+								</h2>
+								<p>
+									{page === 'saved'
+										? 'Your current search or filters hid your saved recipes.'
+										: filter === PANTRY_FILTER
+											? 'No local recipes match those pantry ingredients yet. Reset filters or generate with AI.'
+											: 'No recipes match your current search or filters.'}
+								</p>
+								<div class="empty-state-actions">
+									{#if capabilities.recipeSearch}<button
+											type="button"
+											class="primary"
+											onclick={() => openOnlineSearch(query.trim())}
+											><Search size={17} aria-hidden="true" />Find recipes online</button
+										>{/if}
+									<button
+										type="button"
+										class="secondary"
+										use:focusHandoff={{
+											within: '.recipe-section',
+											target: '.filter-tabs button.active, .search-box input'
+										}}
+										onclick={resetRecipeFilters}>Reset filters</button
+									>
+								</div>
+							</div>{:else}<div class="empty-state">
+								<Heart size={36} />
+								<h2>No recipes found</h2>
+								<p>Add a new recipe, import a link, or generate ideas to get started.</p>
+								<button
+									type="button"
+									class="secondary"
+									onpointerenter={() => warmModal('recipeEditor')}
+									onfocusin={() => warmModal('recipeEditor')}
+									onclick={openNewRecipe}><Plus size={17} />New recipe</button
+								>
+							</div>{/if}{/if}{#if capabilities.recipeSearch}<button
+							class="browse-link"
+							type="button"
+							onclick={() => openOnlineSearch()}
+							>Find recipes online <ArrowUpRight size={16} aria-hidden="true" /></button
+						>{/if}
+				</section>
+			{:else if page === 'pantry'}
+				<PantryView
+					bind:pantry={kitchen.pantry}
+					bind:pantryDraft
+					bind:pantryEditSubmitted
+					bind:pantryEditForm
+					bind:pantryFilter
+					bind:pantryStock
+					bind:pantrySort
+					bind:pantryQuery
+					bind:pantryCategory
+					bind:collapsedPantryCategories
+					bind:pantryCategoryTabs
+					bind:pantryCategoryOverflow
+					{hasSampleRecords}
+					{scanBusy}
+					{busy}
+					{voiceBusy}
+					{commitInlineEdits}
+					now={currentCalendarNow()}
+					onSyncCategoryOverflow={syncPantryCategoryOverflow}
+					onAnnounceFilter={announcePantryFilter}
+					onAddIngredients={() => openModal('pantry')}
+					onRestock={restockPantryItems}
+					onRemoveItem={removePantryItem}
+					onClearDepleted={clearDepletedPantryItems}
+					onFreshKitchen={freshKitchen}
+					onScanClick={openPantryPhotoScan}
+					onDictate={dictate}
+					onCancelScan={() => cancelScan()}
+					onUseFirst={useFirstIngredients}
+					onCookFromPantry={cookFromPantry}
+					onStartEdit={startPantryEdit}
+					onSaveEdit={savePantryEdit}
+					onCancelEdit={cancelPantryEdit}
+				/>
+			{:else if page === 'planner'}
+				{@const todayKey = dateKey(new Date())}
+				<section class="page-heading" in:revealMotion|global={{ y: 12, duration: 300 }}>
+					<div>
+						<h1>Meal planner<span class="heading-spark" aria-hidden="true">✷</span></h1>
+						<p>Schedule meals and build your weekly shopping list.</p>
+					</div>
+					<button class="primary" onclick={() => openRecipePicker()}
+						><Plus size={17} /> Plan a meal</button
+					>
+				</section>
+				<div class="calendar-toolbar">
+					<div>
+						<button class="icon-button" onclick={() => stepWeek(-1)} aria-label="Previous week"
+							><ChevronLeft size={20} /></button
+						>
+						<h2>{visibleWeekLabel}</h2>
+						<button class="icon-button" onclick={() => stepWeek(1)} aria-label="Next week"
+							><ChevronRight size={20} /></button
+						><button
+							class="text-button"
+							class:active={weekOffset === 0}
+							aria-current={weekOffset === 0 ? 'date' : undefined}
+							onclick={showCurrentWeek}>This week</button
+						>
+					</div>
+					<span class="calendar-shop-actions">
+						<button
+							type="button"
+							class="secondary"
+							disabled={isPastPlannerWeek(visibleWeekEnd, todayKey)}
+							onclick={() => shopPlannerDefault()}
+							><ShoppingBasket size={17} />
+							{plannerWeekShopLabel(visibleWeekStart, visibleWeekEnd, todayKey)}</button
+						>
+						<button
+							type="button"
+							class="secondary"
+							class:active={shoppingRangeOpen}
+							aria-expanded={shoppingRangeOpen}
+							aria-controls="planner-shopping-range"
+							bind:this={shoppingRangeToggleEl}
+							onclick={() => toggleShoppingRangePicker()}
+							><CalendarDays size={17} /> Date range</button
+						>
 
 						<button
 							type="button"
@@ -10103,332 +10111,346 @@
 							><Download size={17} aria-hidden="true" /> {ACTION_LABELS.exportCalendar}</button
 						>
 </span>
-					</div>
-					{#if shoppingRangeOpen}
-						{@const rangeInvalid = Boolean(
-							shoppingRangeError || (shoppingRangeCheck && !shoppingRangeCheck.ok)
-						)}
-						<form
-							id="planner-shopping-range"
-							class="shopping-range-panel"
-							aria-label="Custom shopping date range"
-							novalidate
-							onsubmit={(e) => submitShoppingRange(e)}
-							in:revealMotion={{ y: -6, duration: 180 }}
-						>
-							<div class="shopping-range-presets" role="group" aria-label="Quick date ranges">
-								<button
-									type="button"
-									class:active={isShoppingPresetActive('upcoming', todayKey)}
-									aria-pressed={isShoppingPresetActive('upcoming', todayKey)}
-									onclick={() => applyShoppingRangePreset('upcoming')}>Upcoming this week</button
-								>
-								<button
-									type="button"
-									class:active={isShoppingPresetActive('next7', todayKey)}
-									aria-pressed={isShoppingPresetActive('next7', todayKey)}
-									onclick={() => applyShoppingRangePreset('next7')}>Next 7 days</button
-								>
-								<button
-									type="button"
-									class:active={isShoppingPresetActive('visibleWeek', todayKey)}
-									aria-pressed={isShoppingPresetActive('visibleWeek', todayKey)}
-									onclick={() => applyShoppingRangePreset('visibleWeek')}>Visible week</button
-								>
-							</div>
-							<div class="shopping-range-fields">
-								<label class="field" for="shopping-range-start">
-									<span>Start date</span>
-									<input
-										id="shopping-range-start"
-										type="date"
-										bind:value={shoppingRangeStart}
-										aria-invalid={rangeInvalid ? 'true' : undefined}
-										aria-describedby="shopping-range-feedback"
-										oninput={() => {
-											shoppingRangePreset = '';
-											shoppingRangeError = '';
-										}}
-									/>
-								</label>
-								<label class="field" for="shopping-range-end">
-									<span>End date</span>
-									<input
-										id="shopping-range-end"
-										type="date"
-										min={shoppingRangeStart || undefined}
-										bind:value={shoppingRangeEnd}
-										aria-invalid={rangeInvalid ? 'true' : undefined}
-										aria-describedby="shopping-range-feedback"
-										oninput={() => {
-											shoppingRangePreset = '';
-											shoppingRangeError = '';
-										}}
-									/>
-								</label>
-								<div class="shopping-range-actions">
-									<button type="submit" class="primary"
-										><ShoppingBasket size={16} /> Build shopping list</button
-									>
-									<button
-										type="button"
-										class="text-button"
-										onclick={() => closeShoppingRangePicker(true)}>Close</button
-									>
-								</div>
-							</div>
-							<p
-								id="shopping-range-feedback"
-								class={rangeInvalid ? 'error' : 'shopping-range-summary'}
-								role={shoppingRangeError ? 'alert' : undefined}
+				</div>
+				{#if shoppingRangeOpen}
+					{@const rangeFieldErrors = plannerShoppingRangeInvalidFields(
+						shoppingRangeStart,
+						shoppingRangeEnd,
+						Boolean(shoppingRangeError)
+					)}
+					{@const rangeInvalid = Boolean(
+						shoppingRangeError || (shoppingRangeCheck && !shoppingRangeCheck.ok)
+					)}
+					{@const shoppingRangeEndMax = maxPlannerShoppingEndDate(shoppingRangeStart)}
+					<form
+						id="planner-shopping-range"
+						class="shopping-range-panel"
+						aria-label="Custom shopping date range"
+						bind:this={shoppingRangeFormEl}
+						novalidate
+						onsubmit={(e) => void submitShoppingRange(e)}
+						in:revealMotion={{ y: -6, duration: 180 }}
+					>
+						<div class="shopping-range-presets" role="group" aria-label="Quick date ranges">
+							<button
+								type="button"
+								class:active={isShoppingPresetActive('upcoming', todayKey)}
+								aria-pressed={isShoppingPresetActive('upcoming', todayKey)}
+								onclick={() => applyShoppingRangePreset('upcoming')}>Upcoming this week</button
 							>
-								{#if shoppingRangeError}
-									{shoppingRangeError}
-								{:else if shoppingRangeCheck && !shoppingRangeCheck.ok}
-									{shoppingRangeCheck.error}
-								{:else if shoppingRangeCheck?.ok}
-									{shoppingRangeCheck.spanDays} day{shoppingRangeCheck.spanDays === 1 ? '' : 's'} selected
-									(up to {MAX_SHOPPING_RANGE_DAYS} days) · {shoppingRangeMealCount} planned meal{shoppingRangeMealCount ===
-									1
-										? ''
-										: 's'}
-								{:else}
-									Select up to {MAX_SHOPPING_RANGE_DAYS} days to combine into one pantry-adjusted shopping
-									list.
-								{/if}
-							</p>
-						</form>
-					{/if}
-					{#key weekOffset}<div
-							bind:this={calendarGrid}
-							class="calendar-grid"
-							onscroll={recordCalendarScroll}
-							in:revealMotion|global={{ y: 8, duration: 220 }}
-						>
-							{#each week as day, dayIndex}{@const dayKey = weekDayKeys[dayIndex]!}
-								<div data-date={dayKey} class:today={dayKey === todayKey} class="calendar-day">
-									<div class="day-heading">
-										<span>{weekdayFormatter.format(day)}</span><b>{day.getDate()}</b>
-									</div>
-									{#each MEAL_SLOTS as slot}<div class="meal-slot">
-											<span class="meal-label">{slot}</span
-											>{#each mealsByDateSlot.get(mealSlotKey(dayKey, slot)) ?? [] as meal}{@const recipe =
-													recipesById.get(meal.recipeId)}{#if recipe}<div class="calendar-meal">
-														<button
-															class="meal-open"
-															use:recipeCover={recipe}
-															onpointerenter={() => warmModal('recipeDetail')}
-															onfocusin={() => warmModal('recipeDetail')}
-															onclick={() => openRecipeDetail(recipe.id, meal.servings)}
-															>{#if !mobileCalendar}<img
-																	src={recipe.image || recipePlaceholder(recipe)}
-																	alt=""
-																	width="180"
-																	height="65"
-																	loading="lazy"
-																	decoding="async"
-																/>{/if}<b>{recipe.title}</b><small
-																>{formatCompactRecipeTime(recipe)} · {meal.servings} servings</small
-															></button
-														>
-														<div class="calendar-meal-actions">
-															{#if meal.completedAt}{@const cookedDate = formatCompletedDate(
-																	meal.completedAt,
-																	cookedBadgeFormatter,
-																	''
-																)}{@const calendarLabels = calendarMealLabels.get(meal.id)}<small
-																	class="cooked-badge"
-																	>{cookedDate ? `Cooked ${cookedDate}` : 'Cooked'}</small
-																>{#if calendarLabels?.reopen}<button
-																		type="button"
-																		class="text-button calendar-reopen"
-																		aria-label={calendarLabels.reopen}
-																		use:focusHandoff={{
-																			within: '.calendar-meal-actions',
-																			target: 'button',
-																			fallback: '.meal-open'
-																		}}
-																		onclick={() => reopenCookedMeal(meal)}>Reopen</button
-																	>{/if}{:else}<button
-																	class="text-button"
-																	onclick={() => editPlannedMeal(meal)}>Edit</button
-																><button class="text-button" onclick={() => openCookDialog(meal)}
-																	>Cooked</button
-																>{/if}
-															<button
-																class="remove-meal"
-																aria-label={meal.completedAt
-																	? (calendarMealLabels.get(meal.id)?.removeCooked ??
-																		'Remove cooked meal')
-																	: 'Remove planned meal'}
-																use:focusHandoff={{
-																	row: '.calendar-meal',
-																	target: '.remove-meal',
-																	within: '.meal-slot',
-																	fallback: '.add-meal'
-																}}
-																onclick={() => removePlannedMeal(meal)}><X size={13} /></button
-															>
-														</div>
-													</div>{/if}{/each}<button
-												class="add-meal"
-												disabled={isPastPlannerDate(dayKey, todayKey)}
-												onclick={() => openRecipePicker({ date: dayKey, slot })}
-												aria-label={`Plan ${slot} for ${day.toDateString()}`}
-												><Plus size={17} /></button
-											>
-										</div>{/each}
-								</div>{/each}
-						</div>{/key}
-					<section class="cooked-history">
-						<div class="section-line">
-							<h2>Cooked history</h2>
-							<span class="muted"
-								>{`${completedMeals.length} ${completedMeals.length === 1 ? 'meal' : 'meals'}`}</span
+							<button
+								type="button"
+								class:active={isShoppingPresetActive('next7', todayKey)}
+								aria-pressed={isShoppingPresetActive('next7', todayKey)}
+								onclick={() => applyShoppingRangePreset('next7')}>Next 7 days</button
+							>
+							<button
+								type="button"
+								aria-label={prefixSafeLabel('Next week', undefined, 'date range')}
+								class:active={isShoppingPresetActive('nextWeek', todayKey)}
+								aria-pressed={isShoppingPresetActive('nextWeek', todayKey)}
+								onclick={() => applyShoppingRangePreset('nextWeek')}>Next week</button
+							>
+							<button
+								type="button"
+								class:active={isShoppingPresetActive('visibleWeek', todayKey)}
+								aria-pressed={isShoppingPresetActive('visibleWeek', todayKey)}
+								onclick={() => applyShoppingRangePreset('visibleWeek')}>Visible week</button
 							>
 						</div>
-						{#if renderableCompletedMeals.length}<div class="cooked-history-list">
-								{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = recipesById.get(
-										meal.recipeId
-									)}{@const historyLabels = cookedHistoryLabels.get(meal.id)}{#if recipe}<article
-											class="cooked-history-row"
-											use:recipeCover={recipe}
+						<div class="shopping-range-fields">
+							<label class="field" for="shopping-range-start">
+								<span>Start date</span>
+								<input
+									id="shopping-range-start"
+									type="date"
+									bind:value={shoppingRangeStart}
+									aria-invalid={rangeFieldErrors.startInvalid ? 'true' : undefined}
+									aria-describedby="shopping-range-feedback"
+									oninput={() => {
+										shoppingRangePreset = '';
+										shoppingRangeError = '';
+									}}
+								/>
+							</label>
+							<label class="field" for="shopping-range-end">
+								<span>End date</span>
+								<input
+									id="shopping-range-end"
+									type="date"
+									min={shoppingRangeStart || undefined}
+									max={shoppingRangeEndMax}
+									bind:value={shoppingRangeEnd}
+									aria-invalid={rangeFieldErrors.endInvalid ? 'true' : undefined}
+									aria-describedby="shopping-range-feedback"
+									oninput={() => {
+										shoppingRangePreset = '';
+										shoppingRangeError = '';
+									}}
+								/>
+							</label>
+							<div class="shopping-range-actions">
+								<button type="submit" class="primary"
+									><ShoppingBasket size={16} /> Build shopping list</button
+								>
+								<button
+									type="button"
+									class="text-button"
+									onclick={() => closeShoppingRangePicker(true)}>Close</button
+								>
+							</div>
+						</div>
+						<p
+							id="shopping-range-feedback"
+							class={rangeInvalid ? 'error' : 'shopping-range-summary'}
+							role={shoppingRangeError ? 'alert' : undefined}
+						>
+							{#if shoppingRangeError}
+								{shoppingRangeError}
+							{:else if shoppingRangeCheck && !shoppingRangeCheck.ok}
+								{shoppingRangeCheck.error}
+							{:else if shoppingRangeCheck?.ok}
+								{shoppingRangeCheck.spanDays} day{shoppingRangeCheck.spanDays === 1 ? '' : 's'} selected
+								(up to {MAX_SHOPPING_RANGE_DAYS} days) · {shoppingRangeMealCount} planned meal{shoppingRangeMealCount ===
+								1
+									? ''
+									: 's'}
+							{:else}
+								Select up to {MAX_SHOPPING_RANGE_DAYS} days to combine into one pantry-adjusted shopping
+								list.
+							{/if}
+						</p>
+					</form>
+				{/if}
+				{#key weekOffset}<div
+						bind:this={calendarGrid}
+						class="calendar-grid"
+						onscroll={recordCalendarScroll}
+						in:revealMotion|global={{ y: 8, duration: 220 }}
+					>
+						{#each week as day, dayIndex}{@const dayKey = weekDayKeys[dayIndex]!}
+							<div data-date={dayKey} class:today={dayKey === todayKey} class="calendar-day">
+								<div class="day-heading">
+									<span>{weekdayFormatter.format(day)}</span><b>{day.getDate()}</b>
+								</div>
+								{#each MEAL_SLOTS as slot}<div class="meal-slot">
+										<span class="meal-label">{slot}</span
+										>{#each mealsByDateSlot.get(mealSlotKey(dayKey, slot)) ?? [] as meal}{@const recipe =
+												recipesById.get(meal.recipeId)}{#if recipe}<div class="calendar-meal">
+													<button
+														class="meal-open"
+														use:recipeCover={recipe}
+														onpointerenter={() => warmModal('recipeDetail')}
+														onfocusin={() => warmModal('recipeDetail')}
+														onclick={() => openRecipeDetail(recipe.id, meal.servings)}
+														>{#if !mobileCalendar}<img
+																src={recipe.image || recipePlaceholder(recipe)}
+																alt=""
+																width="180"
+																height="65"
+																loading="lazy"
+																decoding="async"
+															/>{/if}<b>{recipe.title}</b><small
+															>{formatCompactRecipeTime(recipe)} · {meal.servings} servings</small
+														></button
+													>
+													<div class="calendar-meal-actions">
+														{#if meal.completedAt}{@const cookedDate = formatCompletedDate(
+																meal.completedAt,
+																cookedBadgeFormatter,
+																''
+															)}{@const calendarLabels = calendarMealLabels.get(meal.id)}<small
+																class="cooked-badge"
+																>{cookedDate ? `Cooked ${cookedDate}` : 'Cooked'}</small
+															>{#if calendarLabels?.reopen}<button
+																	type="button"
+																	class="text-button calendar-reopen"
+																	aria-label={calendarLabels.reopen}
+																	use:focusHandoff={{
+																		within: '.calendar-meal-actions',
+																		target: 'button',
+																		fallback: '.meal-open'
+																	}}
+																	onclick={() => reopenCookedMeal(meal)}>Reopen</button
+																>{/if}{:else}<button
+																class="text-button"
+																onclick={() => editPlannedMeal(meal)}>Edit</button
+															><button class="text-button" onclick={() => openCookDialog(meal)}
+																>Cooked</button
+															>{/if}
+														<button
+															class="remove-meal"
+															aria-label={meal.completedAt
+																? (calendarMealLabels.get(meal.id)?.removeCooked ??
+																	'Remove cooked meal')
+																: 'Remove planned meal'}
+															use:focusHandoff={{
+																row: '.calendar-meal',
+																target: '.remove-meal',
+																within: '.meal-slot',
+																fallback: '.add-meal'
+															}}
+															onclick={() => removePlannedMeal(meal)}><X size={13} /></button
+														>
+													</div>
+												</div>{/if}{/each}<button
+											class="add-meal"
+											disabled={isPastPlannerDate(dayKey, todayKey)}
+											onclick={() => openRecipePicker({ date: dayKey, slot })}
+											aria-label={`Plan ${slot} for ${day.toDateString()}`}
+											><Plus size={17} /></button
 										>
-											<img
-												src={recipe.image || recipePlaceholder(recipe)}
-												alt=""
-												width="54"
-												height="48"
-												loading="lazy"
-												decoding="async"
-											/>
-											<button
-												type="button"
-												class="cooked-history-open"
-												aria-label={historyLabels?.open}
-												onpointerenter={() => warmModal('recipeDetail')}
-												onfocusin={() => warmModal('recipeDetail')}
-												onclick={() => openCookedRecipe(recipe, meal.servings, false)}
+									</div>{/each}
+							</div>{/each}
+					</div>{/key}
+				<section class="cooked-history">
+					<div class="section-line">
+						<h2>Cooked history</h2>
+						<span class="muted"
+							>{`${completedMeals.length} ${completedMeals.length === 1 ? 'meal' : 'meals'}`}</span
+						>
+					</div>
+					{#if renderableCompletedMeals.length}<div class="cooked-history-list">
+							{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = recipesById.get(
+									meal.recipeId
+								)}{@const historyLabels = cookedHistoryLabels.get(meal.id)}{#if recipe}<article
+										class="cooked-history-row"
+										use:recipeCover={recipe}
+									>
+										<img
+											src={recipe.image || recipePlaceholder(recipe)}
+											alt=""
+											width="54"
+											height="48"
+											loading="lazy"
+											decoding="async"
+										/>
+										<button
+											type="button"
+											class="cooked-history-open"
+											aria-label={historyLabels?.open}
+											onpointerenter={() => warmModal('recipeDetail')}
+											onfocusin={() => warmModal('recipeDetail')}
+											onclick={() => openCookedRecipe(recipe, meal.servings, false)}
+										>
+											<b>{recipe.title}</b>{' '}<span
+												>{historyLabels?.completedDate ??
+													formatCompletedDate(meal.completedAt, historyDateFormatter)} · {meal.servings}
+												servings{meal.leftoverServings
+													? ` · ${meal.leftoverServings} leftover`
+													: ''}</span
 											>
-												<b>{recipe.title}</b>{' '}<span
-													>{historyLabels?.completedDate ??
-														formatCompletedDate(meal.completedAt, historyDateFormatter)} · {meal.servings}
-													servings{meal.leftoverServings
-														? ` · ${meal.leftoverServings} leftover`
-														: ''}</span
-												>
-											</button>
-											<div class="cooked-history-actions">
-												{#if meal.leftoverServings}<button
-														class="text-button"
-														aria-label={historyLabels?.useLeftover}
-														use:focusHandoff={{
-															within: '.cooked-history-actions',
-															target: 'button'
-														}}
-														onclick={() => consumeLeftoverServing(meal)}>Use 1 leftover</button
-													><button
-														class="text-button"
-														aria-label={historyLabels?.clearLeftovers}
-														use:focusHandoff={{
-															within: '.cooked-history-actions',
-															target: 'button'
-														}}
-														onclick={() => clearMealLeftovers(meal)}
-														>Clear leftovers <Check size={15} /></button
-													>{/if}{#if historyLabels?.reopen}<button
-														type="button"
-														class="text-button history-reopen"
-														aria-label={historyLabels.reopen}
-														use:focusHandoff={{
-															row: '.cooked-history-row',
-															target: '.history-reopen, .history-remove, button',
-															within: '.cooked-history',
-															fallback: '#kitchen-content'
-														}}
-														onclick={() => reopenCookedMeal(meal)}>Reopen</button
-													>{/if}<button
+										</button>
+										<div class="cooked-history-actions">
+											{#if meal.leftoverServings}<button
 													class="text-button"
-													aria-label={historyLabels?.rating}
-													onpointerenter={() => warmModal('recipeDetail')}
-													onfocusin={() => warmModal('recipeDetail')}
-													onclick={() => openCookedRecipe(recipe, meal.servings, true)}
-													>{recipe.rating ? 'View rating' : 'Rate recipe'}
-													<Star size={15} /></button
+													aria-label={historyLabels?.useLeftover}
+													use:focusHandoff={{
+														within: '.cooked-history-actions',
+														target: 'button'
+													}}
+													onclick={() => consumeLeftoverServing(meal)}>Use 1 leftover</button
 												><button
+													class="text-button"
+													aria-label={historyLabels?.clearLeftovers}
+													use:focusHandoff={{
+														within: '.cooked-history-actions',
+														target: 'button'
+													}}
+													onclick={() => clearMealLeftovers(meal)}
+													>Clear leftovers <Check size={15} /></button
+												>{/if}{#if historyLabels?.reopen}<button
 													type="button"
-													class="text-button history-remove"
-													aria-label={historyLabels?.remove}
+													class="text-button history-reopen"
+													aria-label={historyLabels.reopen}
 													use:focusHandoff={{
 														row: '.cooked-history-row',
-														target: '.history-remove, button',
+														target: '.history-reopen, .history-remove, button',
 														within: '.cooked-history',
 														fallback: '#kitchen-content'
 													}}
-													onclick={() => removePlannedMeal(meal)}>Remove</button
-												>
-											</div>
-										</article>{/if}{/each}
-							</div>
-							{#if renderableCompletedMeals.length > cookedHistoryLimit}<button
-									type="button"
-									class="secondary history-more"
-									use:focusHandoff={{ within: '.cooked-history', fallback: '#kitchen-content' }}
-									onclick={() => (cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE)}>Show more</button
-								>{/if}{:else}<p class="muted history-empty">
-								Meals marked cooked will appear here. You can add leftovers and update pantry stock
-								when you finish a meal.
-							</p>{/if}
-					</section>
-				{:else if page === 'shopping'}
-					<ShoppingView
-						bind:kitchen
-						bind:shoppingFilter
-						bind:shoppingText
-						bind:shoppingMicButton
-						bind:editingShoppingId
-						bind:editingShoppingDraft
-						bind:editingShoppingSnapshot
-						bind:shoppingSourceFilter
-						sourceOptions={shoppingSourceOptions}
-						activeSourceOption={activeShoppingScopeOption}
-						{visibleShoppingRows}
-						{scopedShoppingItems}
-						{scopedRemainingCount}
-						{scopedCheckedCount}
-						{checkedCount}
-						{scanBusy}
-						{voiceBusy}
-						showVoiceBanner={voice.target === 'shopping' &&
-							!modal &&
-							(voice.busy || voice.retained || Boolean(voice.error))}
-						{voiceSession}
-						{commitInlineEdits}
-						{notify}
-						onAnnounceFilter={announceShoppingFilter}
-						onExportList={exportList}
-						onDictateShopping={dictateShopping}
-						onMovePurchasedToPantry={movePurchasedToPantry}
-						onBrowseRecipes={() => navigate('discover')}
-						onAddQuickItem={addShoppingQuickItem}
-						onShoppingInput={(value) => voiceController.onShoppingInput(value)}
-						onRemoveItem={removeShoppingItem}
-						onStartEdit={startEditingShoppingItem}
-						onFinishEdit={finishEditingShoppingItem}
-						onCancelEdit={cancelEditingShoppingItem}
-						onSelectSource={selectShoppingSourceFilter}
-						onClearScope={clearActiveShoppingScope}
-						onOpenAttributionRecipe={openShoppingAttributionRecipe}
-					/>
-				{/if}
-			</div>
-		</main>
-	</div>{/if}
+													onclick={() => reopenCookedMeal(meal)}>Reopen</button
+												>{/if}<button
+												class="text-button"
+												aria-label={historyLabels?.rating}
+												onpointerenter={() => warmModal('recipeDetail')}
+												onfocusin={() => warmModal('recipeDetail')}
+												onclick={() => openCookedRecipe(recipe, meal.servings, true)}
+												>{recipe.rating ? 'View rating' : 'Rate recipe'} <Star size={15} /></button
+											><button
+												type="button"
+												class="text-button history-remove"
+												aria-label={historyLabels?.remove}
+												use:focusHandoff={{
+													row: '.cooked-history-row',
+													target: '.history-remove, button',
+													within: '.cooked-history',
+													fallback: '#kitchen-content'
+												}}
+												onclick={() => removePlannedMeal(meal)}>Remove</button
+											>
+										</div>
+									</article>{/if}{/each}
+						</div>
+						{#if renderableCompletedMeals.length > cookedHistoryLimit}<button
+								type="button"
+								class="secondary history-more"
+								use:focusHandoff={{ within: '.cooked-history', fallback: '#kitchen-content' }}
+								onclick={() => (cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE)}>Show more</button
+							>{/if}{:else}<p class="muted history-empty">
+							Meals marked cooked will appear here. You can add leftovers and update pantry stock
+							when you finish a meal.
+						</p>{/if}
+				</section>
+			{:else if page === 'shopping'}
+				<ShoppingView
+					bind:kitchen
+					bind:shoppingFilter
+					bind:shoppingText
+					bind:shoppingMicButton
+					bind:editingShoppingId
+					bind:editingShoppingDraft
+					bind:editingShoppingSnapshot
+					bind:shoppingSourceFilter
+					sourceOptions={shoppingSourceOptions}
+					activeSourceOption={activeShoppingScopeOption}
+					{visibleShoppingRows}
+					{scopedShoppingItems}
+					{scopedRemainingCount}
+					{scopedCheckedCount}
+					{checkedCount}
+					{scanBusy}
+					{voiceBusy}
+					showVoiceBanner={voice.target === 'shopping' &&
+						!modal &&
+						(voice.busy || voice.retained || Boolean(voice.error))}
+					{voiceSession}
+					{commitInlineEdits}
+					{notify}
+					onAnnounceFilter={announceShoppingFilter}
+					onExportList={exportList}
+					onDictateShopping={dictateShopping}
+					onMovePurchasedToPantry={movePurchasedToPantry}
+					onBrowseRecipes={() => navigate('discover')}
+					onAddQuickItem={addShoppingQuickItem}
+					onShoppingInput={(value) => voiceController.onShoppingInput(value)}
+					onRemoveItem={removeShoppingItem}
+					onStartEdit={startEditingShoppingItem}
+					onFinishEdit={finishEditingShoppingItem}
+					onCancelEdit={cancelEditingShoppingItem}
+					onSelectSource={selectShoppingSourceFilter}
+					onClearScope={clearActiveShoppingScope}
+					onOpenAttributionRecipe={openShoppingAttributionRecipe}
+				/>
+			{/if}
+		</div>
+	</main>
+</div>
 <StatusRegion
 	owner={statusOwner}
 	muted={Boolean(modal || selected || editingRecipe || butlerOpen)}
 />
-{#if selected && !householdLocked}<div inert={isRecipeDetailInert(modal, editingRecipe)}>
+{#if selected}<div inert={isRecipeDetailInert(modal, editingRecipe)}>
 		{#if RecipeDetailComponent}<RecipeDetailComponent
 				recipe={selected}
 				preferences={kitchen.preferences}
@@ -10483,14 +10505,13 @@
 				detailReturnFocus
 			)}{/if}
 	</div>{/if}
-{#if editingRecipe && !householdLocked}<div inert={Boolean(modal)}>
+{#if editingRecipe}<div inert={Boolean(modal)}>
 		{#key editingRecipe.id}{#if RecipeEditorComponent}<RecipeEditorComponent
 					bind:this={recipeEditor}
 					recipe={editingRecipe}
 					liveRecipe={editingLiveRecipe}
 					mode={editingRecipeMode}
 					canUploadCover={Boolean(user) && online}
-					identity={user}
 					returnFocus={editorReturnFocus}
 					cancel={closeRecipeEditor}
 					save={saveEditedRecipe}
@@ -10506,7 +10527,7 @@
 					editorReturnFocus
 				)}{/if}{/key}
 	</div>{/if}
-{#if modal && (!householdLocked || ['auth', 'recover', 'reset'].includes(modal))}<ModalDialog
+{#if modal}<ModalDialog
 		viewKey={modal}
 		returnFocus={modalReturnFocus}
 		dialogClass={[
@@ -11381,8 +11402,6 @@
 						ondisconnect={disconnectChatGPT}
 						onrefresh={refreshAISettings}
 						onsignin={openAuthentication}
-						identity={user}
-						onidentitymismatch={() => handleIdentityMismatch(false)}
 						onedit={() => {
 							aiSettingsTouched = true;
 						}}
@@ -11905,23 +11924,6 @@
 	</ModalDialog>{/if}
 
 <style>
-	.kitchen-lock-overlay {
-		position: fixed;
-		inset: 0;
-		z-index: 1000;
-		display: grid;
-		place-content: center;
-		justify-items: center;
-		gap: 12px;
-		padding: 24px;
-		background: var(--surface);
-		color: var(--ink);
-		text-align: center;
-	}
-	.kitchen-lock-overlay p {
-		max-width: 34rem;
-		margin: 0;
-	}
 	.scan-status {
 		display: flex;
 		align-items: center;

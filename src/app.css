@@ -1280,8 +1280,11 @@ button.recipe-badge.active,
 }
 .shopping-range-fields .field {
 	margin: 0;
+	min-width: 0;
 }
 .shopping-range-fields .field input {
+	width: 100%;
+	min-width: 0;
 	min-height: 44px;
 	background: var(--surface);
 }
@@ -3213,17 +3216,68 @@ textarea[aria-invalid='true'] {
 		justify-content: center;
 	}
 
+	.main-content:has(.shopping-range-panel) {
+		padding-bottom: max(
+			calc(15.5rem + env(safe-area-inset-bottom)),
+			calc(14rem + var(--toast-clearance, 0px))
+		);
+	}
+
 	.shopping-range-panel {
-		padding: 14px;
-		margin: -4px 0 14px;
+		position: fixed;
+		left: 0;
+		right: 0;
+		bottom: 0;
+		z-index: 60;
+		margin: 0;
+		gap: 8px;
+		max-height: min(62dvh, calc(100dvh - 68px));
+		overflow-y: auto;
+		overscroll-behavior: contain;
+		padding: 10px max(12px, env(safe-area-inset-right))
+			calc(max(12px, env(safe-area-inset-bottom)) + var(--toast-clearance, 0px))
+			max(12px, env(safe-area-inset-left));
+		border-width: 1px 0 0;
+		background: var(--paper);
+		box-shadow: 0 -10px 32px #0002;
+	}
+
+	.shopping-range-presets {
+		flex-wrap: nowrap;
+		overflow-x: auto;
+		overflow-y: hidden;
+		overscroll-behavior-x: contain;
+		scrollbar-width: none;
+		-webkit-overflow-scrolling: touch;
+		gap: 6px;
+	}
+
+	.shopping-range-presets::-webkit-scrollbar {
+		display: none;
+	}
+
+	.shopping-range-presets button {
+		flex: 0 0 auto;
+		white-space: nowrap;
+		padding: 8px 10px;
+	}
+
+	.shopping-range-presets button.active {
+		padding: 7px 9px;
 	}
 
 	.shopping-range-fields {
-		grid-template-columns: minmax(0, 1fr);
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 8px;
+	}
+
+	.shopping-range-fields .field input {
+		padding-inline: 8px;
 	}
 
 	.shopping-range-actions {
-		grid-column: auto;
+		grid-column: 1 / -1;
+		gap: 8px;
 	}
 
 	.shopping-range-actions .primary {
@@ -5124,6 +5178,101 @@ textarea[aria-invalid='true'] {
 
 	.calendar-toolbar {
 		margin: 12px 0;
+	}
+
+	.main-content:has(.shopping-range-panel) {
+		padding-top: 8px;
+		padding-bottom: max(
+			calc(11.5rem + env(safe-area-inset-bottom)),
+			calc(10.5rem + var(--toast-clearance, 0px))
+		);
+	}
+
+	.main-content:has(.shopping-range-panel) .starter-note {
+		display: none;
+	}
+
+	.main-content:has(.shopping-range-panel) .page-heading {
+		margin-bottom: 6px;
+	}
+
+	.main-content:has(.shopping-range-panel) .page-heading > div {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 2px 12px;
+	}
+
+	.main-content:has(.shopping-range-panel) .page-heading p {
+		margin-top: 0;
+		font-size: 13px;
+	}
+
+	.main-content:has(.shopping-range-panel) .calendar-toolbar {
+		margin: 6px 0;
+	}
+
+	.shopping-range-panel {
+		position: fixed;
+		left: 0;
+		right: 0;
+		bottom: 0;
+		z-index: 60;
+		margin: 0;
+		gap: 5px;
+		max-height: min(68dvh, calc(100dvh - 58px));
+		overflow-y: auto;
+		overscroll-behavior: contain;
+		padding: 6px max(16px, env(safe-area-inset-right))
+			calc(max(6px, env(safe-area-inset-bottom)) + var(--toast-clearance, 0px))
+			max(16px, env(safe-area-inset-left));
+		border-width: 1px 0 0;
+		background: var(--paper);
+		box-shadow: 0 -10px 32px #0002;
+	}
+
+	.shopping-range-presets {
+		flex-wrap: nowrap;
+		overflow-x: auto;
+		overflow-y: hidden;
+		overscroll-behavior-x: contain;
+		scrollbar-width: none;
+		-webkit-overflow-scrolling: touch;
+		gap: 6px;
+	}
+
+	.shopping-range-presets::-webkit-scrollbar {
+		display: none;
+	}
+
+	.shopping-range-presets button {
+		flex: 0 0 auto;
+		white-space: nowrap;
+		padding: 6px 10px;
+	}
+
+	.shopping-range-presets button.active {
+		padding: 5px 9px;
+	}
+
+	.shopping-range-fields {
+		grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+		gap: 8px;
+	}
+
+	.shopping-range-fields .field {
+		gap: 2px;
+	}
+
+	.shopping-range-actions {
+		grid-column: auto;
+		flex-wrap: nowrap;
+		gap: 8px;
+	}
+
+	.shopping-range-summary {
+		font-size: 12px;
+		line-height: 1.3;
 	}
 
 	.calendar-grid {

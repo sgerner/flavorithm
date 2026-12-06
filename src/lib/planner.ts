@@ -1,4 +1,4 @@
-import { formatRecipeQuantity } from './domain.ts';
+import { formatRecipeQuantity, parseCalendarDate } from './domain.ts';
 import {
 	validateLeftoverServings,
 	validateMealDate,
@@ -8,7 +8,9 @@ import {
 	addDaysToCalendarKey,
 	deleteMeal,
 	MAX_MEALS,
+	MAX_SHOPPING_RANGE_DAYS,
 	upsertMeal,
+	validateShoppingDateRange,
 	weekStartForDate
 } from './kitchen-workflows.ts';
 import { isValidServings, MAX_SERVINGS } from './recipe-draft.ts';
@@ -64,7 +66,7 @@ export type MealSnapshotShape = {
 	completedAt?: string;
 	leftoverServings?: number;
 };
-export type PlannerRangePreset = 'upcoming' | 'next7' | 'visibleWeek';
+export type PlannerRangePreset = 'upcoming' | 'next7' | 'nextWeek' | 'visibleWeek';
 
 export type MealPlanRecipeInfo = Pick<Recipe, 'id' | 'title'> &
 	Partial<Pick<Recipe, 'time' | 'description' | 'source' | 'sourceName'>>;
@@ -452,23 +454,24 @@ export function mealMatchesSnapshot(
 /**
  * Compute the default planner shopping window for a visible Monday-through-Sunday week:
  * starts at `todayKey` when viewing the current week (excluding uncompleted past meals),
- * or uses the full visible week when viewing a past or future week.
+ * clamps past weeks before `todayKey` to `todayKey`, and uses the full visible week
+ * when viewing a future week.
  */
 export function defaultPlannerShoppingRange(
 	visibleWeekStart: string,
 	visibleWeekEnd: string,
 	todayKey: string
 ): { startDate: string; endDate: string } {
-	if (todayKey >= visibleWeekStart && todayKey <= visibleWeekEnd) {
-		return { startDate: todayKey, endDate: visibleWeekEnd };
-	}
-	return { startDate: visibleWeekStart, endDate: visibleWeekEnd };
+	const startDate = visibleWeekStart < todayKey ? todayKey : visibleWeekStart;
+	const endDate = visibleWeekEnd < todayKey ? todayKey : visibleWeekEnd;
+	return { startDate, endDate: endDate < startDate ? startDate : endDate };
 }
 
 /**
  * Resolve one of the planner's quick date-range presets:
  * - 'upcoming': today through Sunday of the current week
  * - 'next7': rolling 7-day window from today through today + 6 days
+ * - 'nextWeek': Monday through Sunday of next week relative to `todayKey`
  * - 'visibleWeek': Monday through Sunday of the currently displayed week
  */
 export function resolvePlannerShoppingPreset(
@@ -487,9 +490,120 @@ export function resolvePlannerShoppingPreset(
 			const end = addDaysToCalendarKey(todayKey, 6) || todayKey;
 			return { startDate: todayKey, endDate: end };
 		}
+		case 'nextWeek': {
+			const currentMonday = weekStartForDate(todayKey);
+			const nextMonday = addDaysToCalendarKey(currentMonday, 7) || todayKey;
+			const nextSunday = addDaysToCalendarKey(nextMonday, 6) || nextMonday;
+			return { startDate: nextMonday, endDate: nextSunday };
+		}
 		case 'visibleWeek':
 			return { startDate: visibleWeekStart, endDate: visibleWeekEnd };
 	}
+}
+
+/** Return true when an entire visible Monday-through-Sunday week precedes `todayKey`. */
+export function isPastPlannerWeek(visibleWeekEnd: string, todayKey: string): boolean {
+	return Boolean(visibleWeekEnd) && visibleWeekEnd < todayKey;
+}
+
+/** Resolve the default quick-range preset corresponding to the currently displayed week. */
+export function defaultPlannerRangePreset(
+	visibleWeekStart: string,
+	visibleWeekEnd: string,
+	todayKey: string
+): PlannerRangePreset {
+	if (visibleWeekEnd < todayKey || (todayKey >= visibleWeekStart && todayKey <= visibleWeekEnd)) {
+		return 'upcoming';
+	}
+	const nextMonday = addDaysToCalendarKey(weekStartForDate(todayKey), 7);
+	if (nextMonday && visibleWeekStart === nextMonday) {
+		return 'nextWeek';
+	}
+	return 'visibleWeek';
+}
+
+/**
+ * Recompute active shopping range dates and preset when `visibleWeekStart` changes or when
+ * opening the picker, while preserving custom manual edits (`preset === ''` with non-empty dates).
+ */
+export function syncPlannerShoppingRange(input: {
+	visibleWeekStart: string;
+	visibleWeekEnd: string;
+	todayKey: string;
+	preset: PlannerRangePreset | '';
+	startDate: string;
+	endDate: string;
+}): { startDate: string; endDate: string; preset: PlannerRangePreset | '' } {
+	if (input.preset === '' && Boolean(input.startDate || input.endDate)) {
+		return {
+			startDate: input.startDate,
+			endDate: input.endDate,
+			preset: ''
+		};
+	}
+	const { startDate, endDate } = defaultPlannerShoppingRange(
+		input.visibleWeekStart,
+		input.visibleWeekEnd,
+		input.todayKey
+	);
+	const preset = defaultPlannerRangePreset(
+		input.visibleWeekStart,
+		input.visibleWeekEnd,
+		input.todayKey
+	);
+	return { startDate, endDate, preset };
+}
+
+/** Compute the contextual toolbar shop label for the visible week. */
+export function plannerWeekShopLabel(
+	visibleWeekStart: string,
+	visibleWeekEnd: string,
+	todayKey: string
+): string {
+	if (todayKey >= visibleWeekStart && todayKey <= visibleWeekEnd) {
+		return 'Shop this week';
+	}
+	const nextMonday = addDaysToCalendarKey(weekStartForDate(todayKey), 7);
+	if (nextMonday && visibleWeekStart === nextMonday) {
+		return 'Shop next week';
+	}
+	return 'Shop visible week';
+}
+
+/** Compute the inclusive 31-day upper bound (`max`) for `#shopping-range-end` from `startDate`. */
+export function maxPlannerShoppingEndDate(startDate: string): string | undefined {
+	const trimmed = startDate.trim();
+	if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed) || !parseCalendarDate(trimmed)) {
+		return undefined;
+	}
+	return addDaysToCalendarKey(trimmed, MAX_SHOPPING_RANGE_DAYS - 1) || undefined;
+}
+
+/** Compute field-specific `aria-invalid` states for `#shopping-range-start` and `#shopping-range-end`. */
+export function plannerShoppingRangeInvalidFields(
+	startDate: string,
+	endDate: string,
+	hasSubmittedError = false
+): { startInvalid: boolean; endInvalid: boolean } {
+	const trimmedStart = startDate.trim();
+	const trimmedEnd = endDate.trim();
+	if (!hasSubmittedError && !trimmedStart && !trimmedEnd) {
+		return { startInvalid: false, endInvalid: false };
+	}
+	const startValid =
+		/^\d{4}-\d{2}-\d{2}$/.test(trimmedStart) && Boolean(parseCalendarDate(trimmedStart));
+	const endValid = /^\d{4}-\d{2}-\d{2}$/.test(trimmedEnd) && Boolean(parseCalendarDate(trimmedEnd));
+	if (!startValid || !endValid) {
+		return {
+			startInvalid: !startValid,
+			endInvalid: !endValid
+		};
+	}
+	const check = validateShoppingDateRange(trimmedStart, trimmedEnd);
+	if (!check.ok) {
+		return { startInvalid: false, endInvalid: true };
+	}
+	return { startInvalid: false, endInvalid: false };
 }
 
 /** Return true when a YYYY-MM-DD slot date precedes the minimum selectable scheduling date. */
