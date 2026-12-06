@@ -1154,7 +1154,6 @@ function compileClientSource(
 	const modMap: Record<string, unknown> = {
 		svelte: svelteClientIndex,
 		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': {},
 		'svelte/internal/client': svelteInternalClient,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
@@ -1176,6 +1175,9 @@ function compileClientSource(
 		module: { exports },
 		require: (id: string) => {
 			if (id in modMap) return modMap[id];
+			if (id === 'svelte/internal/init-operations') {
+				return nodeRequire('svelte/internal/init-operations');
+			}
 			throw new Error(`Unexpected dependency ${id} in ${filename}`);
 		},
 		Date,

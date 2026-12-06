@@ -7,6 +7,8 @@ import { sanitizeKitchenState } from '../src/lib/guest-storage.ts';
 import {
 	completeMeal,
 	completeRecipe,
+	createShoppingAttributionIndex,
+	deriveShoppingItemAttribution,
 	normalizeName,
 	reconcileShoppingList,
 	recipeForEdit,
@@ -2236,6 +2238,38 @@ test('editing, saving, reloading from SQLite, and cooking a noted recipe preserv
 		buildShoppingList(reloaded.recipes, reloaded.pantry, reloaded.meals, now),
 		baselineShopping
 	);
+	const weekScope = 'week:2026-11-30';
+	const baselineReconciled = reconcileShoppingList(
+		baseKitchen.shopping,
+		baselineShopping,
+		weekScope
+	);
+	const notedShopping = buildShoppingList(reloaded.recipes, reloaded.pantry, reloaded.meals, now);
+	const reloadedReconciled = reconcileShoppingList(reloaded.shopping, notedShopping, weekScope);
+	const baselineRecipesById = new Map(baseKitchen.recipes.map((r) => [r.id, r]));
+	const reloadedRecipesById = new Map(reloaded.recipes.map((r) => [r.id, r]));
+	const baselineAttrIndex = createShoppingAttributionIndex(
+		baselineReconciled,
+		baselineRecipesById,
+		baseKitchen.meals
+	);
+	const reloadedAttrIndex = createShoppingAttributionIndex(
+		reloadedReconciled,
+		reloadedRecipesById,
+		reloaded.meals
+	);
+	const reloadedAttributions = reloadedReconciled.map((item) =>
+		deriveShoppingItemAttribution(item, reloadedRecipesById, reloaded.meals, reloadedAttrIndex)
+	);
+	assert.deepEqual(
+		reloadedAttributions,
+		baselineReconciled.map((item) =>
+			deriveShoppingItemAttribution(item, baselineRecipesById, baseKitchen.meals, baselineAttrIndex)
+		)
+	);
+	assert.deepEqual(reloadedAttributions[0]?.dishes, [
+		{ id: unnotedRecipe.id, title: 'Smoky Chickpea Skillet', servings: 2 }
+	]);
 
 	// 4. Direct cook (#84 completeRecipe) and scheduled cook (completeMeal) keep exact identical deductions
 	const directOptOut = completeRecipe(
