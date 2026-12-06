@@ -1,13 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { runInNewContext } from 'node:vm';
 import test from 'node:test';
-import ts from 'typescript';
 import { compile, parse } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import * as svelte from 'svelte';
-import * as svelteAnimate from 'svelte/animate';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
@@ -42,25 +38,28 @@ import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
-import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
-import * as voiceControllerMod from '../src/lib/voice-controller.ts';
 import * as focusMod from '../src/lib/focus.ts';
-import * as listEditorsMod from '../src/lib/list-editors.ts';
+import {
+	compileSvelteClientScript,
+	compileSvelteServer,
+	componentModule,
+	createPageModulePreset,
+	defaultFocusStub,
+	defaultMotionStub,
+	iconProxy,
+	injectScriptHook,
+	loadSvelteClientComponent,
+	loadSvelteServerComponent,
+	makeMemoryStorage,
+	noopComponentModule,
+	svelteClient
+} from './helpers/svelte-vm-registry.ts';
 
 const { MAX_RECIPES } = recipeCollectionMod;
-
-const nodeRequire = createRequire(import.meta.url);
-const svelteClient = nodeRequire('svelte/internal/client') as {
-	effect_root: (fn: () => void) => () => void;
-	flush: (fn?: () => void) => void;
-	untrack: <T>(fn: () => T) => T;
-	user_effect: (fn: () => void | (() => void)) => void;
-};
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
 
 // Compile and execute the real planner inside src/routes/+page.svelte rather than a copy of its logic.
 const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
@@ -85,6 +84,8 @@ function injectPlannerHook(svelteSource: string): string {
 		get runtimeLogoutUrl() { return runtimeLogoutUrl; },
 		set runtimeLogoutUrl(value: string | null) { runtimeLogoutUrl = value; },
 		get authMetadataLoaded() { return authMetadataLoaded; },
+		get syncing() { return syncing; },
+		flushKitchen: () => flushKitchen(),
 		set authMetadataLoaded(value: boolean) { authMetadataLoaded = value; },
 		get week() { return week; },
 		get weekOffset() { return weekOffset; },
@@ -211,6 +212,7 @@ function injectPlannerHook(svelteSource: string): string {
 		get editingRecipeMode() { return editingRecipeMode; },
 		set editingRecipeMode(value: 'create' | 'edit') { editingRecipeMode = value; },
 		get pendingSync() { return pendingSync; },
+		clearSessionExpired,
 		set pendingSync(value: boolean) { pendingSync = value; },
 		setPendingSyncSnapshot: (localState: AppState | null) => {
 			const plainLocal = localState ? (JSON.parse(JSON.stringify(localState)) as AppState) : null;
@@ -479,6 +481,7 @@ function injectPlannerHook(svelteSource: string): string {
 				},
 				onStatus: (status) => {
 					syncReady = status.ready;
+					syncEditable = status.ready || status.pending || Boolean(kitchenSync?.canEdit());
 					pendingSync = status.pending;
 					sendingSync = status.syncing;
 					conflicts = status.conflicts;
@@ -497,21 +500,8 @@ function injectPlannerHook(svelteSource: string): string {
 }
 
 const hookedPageSource = injectPlannerHook(rawPageSource);
-const serverJs = ts.transpileModule(
-	compile(hookedPageSource, { filename: 'src/routes/+page.svelte', generate: 'server' }).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
-
-const scriptEnd =
-	hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
-	'</script>'.length;
-const clientScriptJs = ts.transpileModule(
-	compile(hookedPageSource.slice(0, scriptEnd), {
-		filename: 'src/routes/+page.svelte',
-		generate: 'client'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
+const serverJs = compileSvelteServer(hookedPageSource, 'src/routes/+page.svelte');
+const clientScriptJs = compileSvelteClientScript(hookedPageSource, 'src/routes/+page.svelte');
 
 type PlannerHarnessApi = {
 	kitchen: AppState;
@@ -521,6 +511,8 @@ type PlannerHarnessApi = {
 	runtimeAuthMode: 'local' | 'oidc' | 'proxy' | 'invalid' | null;
 	runtimeLogoutUrl: string | null;
 	authMetadataLoaded: boolean;
+	readonly syncing: boolean;
+	flushKitchen: () => Promise<void>;
 	readonly week: Date[];
 	weekOffset: number;
 	modal: string;
@@ -640,6 +632,7 @@ type PlannerHarnessApi = {
 	freshKitchen: () => void;
 	leaveHousehold: () => Promise<void>;
 	refreshAuth: () => Promise<{ stateLoaded?: boolean }>;
+	clearSessionExpired: () => void;
 	reconnectKitchen: () => Promise<void>;
 	warmModal: (key: string) => void;
 	warmSettings: () => void;
@@ -826,233 +819,99 @@ type PlannerHarnessApi = {
 	initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag?: string) => void;
 };
 
-const noopComponent = () => {};
-const noopComponentModule = Object.assign(noopComponent, {
-	__esModule: true,
-	default: noopComponent
-});
-const iconProxy = new Proxy({}, { get: () => noopComponent });
-
-const dialogCloseButtonServerJs = ts.transpileModule(
-	compile(readFileSync('src/lib/components/DialogCloseButton.svelte', 'utf8'), {
-		filename: 'src/lib/components/DialogCloseButton.svelte',
-		generate: 'server'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
-const dialogCloseButtonExports: { default?: (...args: unknown[]) => unknown } = {};
-const dialogCloseButtonDeps: Record<string, unknown> = {
-	svelte,
-	'svelte/internal/disclose-version': {},
-	'svelte/internal/server': svelteServer,
-	'@lucide/svelte': iconProxy,
-	'#lib/action-labels.ts': actionLabelsMod
-};
-runInNewContext(dialogCloseButtonServerJs, {
-	exports: dialogCloseButtonExports,
-	require: (id: string) => {
-		if (id in dialogCloseButtonDeps) return dialogCloseButtonDeps[id];
-		throw new Error(`Unexpected DialogCloseButton dependency ${id}`);
-	},
-	Boolean,
-	Object
-});
-const dialogCloseButtonModule = Object.assign(dialogCloseButtonExports.default!, {
-	__esModule: true,
-	default: dialogCloseButtonExports.default!
-});
-
-const modalDialogServerJs = ts.transpileModule(
-	compile(readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'), {
-		filename: 'src/lib/components/ModalDialog.svelte',
-		generate: 'server'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
-const modalDialogExports: { default?: (...args: unknown[]) => unknown } = {};
-const modalDialogDeps: Record<string, unknown> = {
-	svelte,
-	'svelte/internal/disclose-version': {},
-	'svelte/internal/server': svelteServer,
-	'@lucide/svelte': iconProxy,
-	'#lib/action-labels.ts': actionLabelsMod,
-	'#lib/components/DialogCloseButton.svelte': dialogCloseButtonModule,
-	'#lib/focus.ts': { focusTrap: () => ({}) },
-	'#lib/motion.ts': {
-		backdropMotion: () => ({}),
-		dialogMotion: () => ({})
-	}
-};
-runInNewContext(modalDialogServerJs, {
-	exports: modalDialogExports,
-	require: (id: string) => {
-		if (id in modalDialogDeps) return modalDialogDeps[id];
-		throw new Error(`Unexpected ModalDialog dependency ${id}`);
-	},
-	Boolean,
-	Object
-});
-const modalDialogModule = Object.assign(modalDialogExports.default!, {
-	__esModule: true,
-	default: modalDialogExports.default!
-});
-
-const statusRegionServerJs = ts.transpileModule(
-	compile(readFileSync('src/lib/components/StatusRegion.svelte', 'utf8'), {
-		filename: 'src/lib/components/StatusRegion.svelte',
-		generate: 'server'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
-const statusRegionExports: { default?: (...args: unknown[]) => unknown } = {};
-runInNewContext(statusRegionServerJs, {
-	exports: statusRegionExports,
-	Boolean,
-	Math,
-	Object,
-	Promise,
-	require: (id: string) => {
-		const coreMap: Record<string, unknown> = {
-			svelte,
-			'svelte/internal/disclose-version': {},
-			'svelte/internal/server': svelteServer,
-			'@lucide/svelte': iconProxy,
-			'#lib/focus.ts': { focusHandoff: () => ({}) },
-			'#lib/motion.ts': { revealMotion: () => ({}) },
-			'#lib/status.ts': statusMod
-		};
-		if (id in coreMap) return coreMap[id];
-		throw new Error(`Unexpected StatusRegion dependency ${id}`);
-	}
-});
-const statusRegionModule = Object.assign(statusRegionExports.default!, {
-	__esModule: true,
-	default: statusRegionExports.default!
-});
-
-function createModuleMap() {
-	return {
+const DialogCloseButtonServer = loadSvelteServerComponent(
+	compileSvelteServer(
+		readFileSync('src/lib/components/DialogCloseButton.svelte', 'utf8'),
+		'src/lib/components/DialogCloseButton.svelte'
+	),
+	{
 		svelte,
-		'svelte/animate': svelteAnimate,
-		'svelte/internal/client': svelteClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': {},
-		'svelte/internal/server': svelteServer,
+		'@lucide/svelte': iconProxy,
+		'#lib/action-labels.ts': actionLabelsMod
+	},
+	{ Boolean, Object },
+	'DialogCloseButton.svelte'
+);
+const dialogCloseButtonModule = componentModule(DialogCloseButtonServer);
+
+const ModalDialogServer = loadSvelteServerComponent(
+	compileSvelteServer(
+		readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'),
+		'src/lib/components/ModalDialog.svelte'
+	),
+	{
+		svelte,
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/cover-upload.ts': coverUploadMod,
-		'#lib/recipe-cover.ts': coverMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/focus.ts': {
-			...focusMod,
-			activeFocusedElement: () => {
-				const doc = (
-					globalThis as {
-						document?: { activeElement?: unknown; body?: unknown; documentElement?: unknown };
-					}
-				).document;
-				const active = doc?.activeElement ?? null;
-				if (!active || active === doc?.body || active === doc?.documentElement) return null;
-				return active;
-			},
-			focusTrap: () => ({}),
-			busyAction: () => ({}),
-			focusHandoff: () => ({})
-		},
-		'#lib/form-validation.ts': formValidationMod,
-		'#lib/components/FormField.svelte': noopComponentModule,
 		'#lib/components/DialogCloseButton.svelte': dialogCloseButtonModule,
-		'#lib/motion.ts': {
-			backdropMotion: () => ({}),
-			dialogMotion: () => ({}),
-			revealMotion: () => ({}),
-			fadeMotion: () => ({}),
-			motionDuration: () => 0,
-			prefersReducedMotion: () => true
-		},
-		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/aria-labels.ts': ariaLabelsMod,
-		'#lib/planner.ts': plannerMod,
-		'#lib/data.ts': dataMod,
-		'#lib/domain.ts': domainMod,
-		'#lib/import-session.ts': importSessionMod,
-		'#lib/kitchen-workflows.ts': workflowsMod,
-		'#lib/list-editors.ts': listEditorsMod,
-		'#lib/modal-preloader.ts': modalPreloaderMod,
-		'#lib/discovery.ts': discoveryMod,
-		'#lib/recipe-collection.ts': recipeCollectionMod,
-		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-subflows.ts': recipeSubflowsMod,
-		'#lib/butler.ts': butlerMod,
-		'#lib/butler-actions.ts': butlerActionsMod,
-		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/status.ts': statusMod,
-		'#lib/voice-capture.ts': {
-			...voiceCaptureMod,
-			VoiceCapture: class {
-				cancel() {}
-				discard() {}
-				stop() {}
-				hasRetainedAudio = false;
-			}
-		},
-		'#lib/voice-config.ts': voiceConfigMod,
-		'#lib/voice-controller.ts': voiceControllerMod,
-		'#lib/ai-connections.ts': aiConnectionsMod,
-		'#lib/client-workflows.ts': clientWorkflowsMod,
-		'#lib/guest-storage.ts': guestMod,
-		'#lib/kitchen-export.ts': kitchenExportMod,
-		'#lib/client-sync.ts': syncMod,
-		'#lib/recipe-scraper.ts': scraperMod,
-		'#lib/search-picker.ts': searchPickerMod,
-		'#lib/state-schema.ts': stateSchemaMod,
-		'#lib/components/ModalDialog.svelte': modalDialogModule,
-		'#lib/components/AccountDialogs.svelte': noopComponentModule,
-		'#lib/components/HouseholdDialogs.svelte': noopComponentModule,
-		'#lib/components/MobileDrawer.svelte': noopComponentModule,
-		'#lib/components/ToggleButton.svelte': noopComponentModule,
-		'#lib/components/DisclosureButton.svelte': noopComponentModule,
-		'#lib/components/StatusRegion.svelte': statusRegionModule,
-		'./StatusRegion.svelte': statusRegionModule,
-		'#lib/components/RecipeDetail.svelte': noopComponentModule,
-		'#lib/components/SearchPicker.svelte': noopComponentModule,
-		'#lib/components/ButlerChat.svelte': noopComponentModule,
-		'#lib/components/RecipeEditor.svelte': noopComponentModule,
-		'#lib/components/SyncStatus.svelte': noopComponentModule,
-		'#lib/components/AIConnection.svelte': noopComponentModule,
-		'#lib/components/VoiceSessionBanner.svelte': noopComponentModule,
-		'#lib/components/VoiceSettings.svelte': noopComponentModule,
-		'#lib/components/RecipeImport.svelte': {
-			__esModule: true,
-			default: noopComponent,
-			emptyImportSession: importSessionMod.emptyImportSession
-		}
-	} as Record<string, unknown>;
-}
+		'#lib/focus.ts': defaultFocusStub,
+		'#lib/motion.ts': defaultMotionStub
+	},
+	{ Boolean, Object },
+	'ModalDialog.svelte'
+);
+const modalDialogModule = componentModule(ModalDialogServer);
 
-function makeMemoryStorage(): Storage & Record<string, string> {
-	const store = new Map<string, string>();
-	return new Proxy(store, {
-		get(target, prop) {
-			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
-			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
-			if (prop === 'removeItem') return (key: string) => void target.delete(key);
-			if (prop === 'clear') return () => target.clear();
-			if (prop === 'length') return target.size;
-			if (prop === 'key') return (index: number) => [...target.keys()][index] ?? null;
-			if (typeof prop === 'string') return target.get(prop);
-			return undefined;
+const StatusRegionServer = loadSvelteServerComponent(
+	compileSvelteServer(
+		readFileSync('src/lib/components/StatusRegion.svelte', 'utf8'),
+		'src/lib/components/StatusRegion.svelte'
+	),
+	{
+		svelte,
+		'@lucide/svelte': iconProxy,
+		'#lib/focus.ts': defaultFocusStub,
+		'#lib/motion.ts': defaultMotionStub,
+		'#lib/status.ts': statusMod
+	},
+	{ Boolean, Math, Object, Promise },
+	'StatusRegion.svelte'
+);
+const statusRegionModule = componentModule(StatusRegionServer);
+
+function createModuleMap(mode: 'server' | 'client-script' = 'client-script') {
+	const regionMod = mode === 'server' ? statusRegionModule : noopComponentModule;
+	return createPageModulePreset(
+		{
+			svelte,
+			'#lib/focus.ts': {
+				...focusMod,
+				activeFocusedElement: () => {
+					const doc = (
+						globalThis as {
+							document?: { activeElement?: unknown; body?: unknown; documentElement?: unknown };
+						}
+					).document;
+					const active = doc?.activeElement ?? null;
+					if (!active || active === doc?.body || active === doc?.documentElement) return null;
+					return active;
+				},
+				focusTrap: () => ({}),
+				busyAction: () => ({}),
+				focusHandoff: () => ({})
+			},
+			'#lib/components/DialogCloseButton.svelte': dialogCloseButtonModule,
+			'#lib/components/DisclosureButton.svelte': noopComponentModule,
+			'#lib/components/ModalDialog.svelte': modalDialogModule,
+			'#lib/components/StatusRegion.svelte': regionMod,
+			'#lib/motion.ts': {
+				...defaultMotionStub,
+				prefersReducedMotion: () => true
+			},
+			'#lib/voice-capture.ts': {
+				...voiceCaptureMod,
+				VoiceCapture: class {
+					cancel() {}
+					discard() {}
+					stop() {}
+					hasRetainedAudio = false;
+				}
+			},
+			'#lib/search-picker.ts': searchPickerMod,
+			'./StatusRegion.svelte': regionMod
 		},
-		ownKeys(target) {
-			return [...target.keys()];
-		},
-		getOwnPropertyDescriptor(target, prop) {
-			if (typeof prop === 'string' && target.has(prop)) {
-				return { enumerable: true, configurable: true, value: target.get(prop) };
-			}
-			return undefined;
-		}
-	}) as unknown as Storage & Record<string, string>;
+		{ mode }
+	);
 }
 
 function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
@@ -1088,72 +947,58 @@ function renderPlannerHtml(
 	options?: { withFormField?: boolean }
 ) {
 	statusMod.resetStatus();
-	const modMap = createModuleMap();
-	modMap['#lib/components/PantryView.svelte'] = {
-		__esModule: true,
-		default: pantryViewServer
-	};
-	modMap['#lib/components/ShoppingView.svelte'] = {
-		__esModule: true,
-		default: shoppingViewServer
-	};
+	const modMap = createModuleMap('server');
+	modMap['#lib/components/PantryView.svelte'] = componentModule(pantryViewServer);
+	modMap['#lib/components/ShoppingView.svelte'] = componentModule(shoppingViewServer);
 	if (options?.withFormField) {
 		modMap['#lib/components/FormField.svelte'] = formFieldModule;
 	}
-	const exports: { default?: any } = {};
 	let captured!: PlannerHarnessApi;
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
+	const PageServer = loadSvelteServerComponent(
+		serverJs,
+		modMap,
+		{
+			Date: customDate ?? Date,
+			Intl,
+			Map,
+			Set,
+			WeakSet,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			Promise,
+			URL,
+			Response,
+			Request,
+			AbortController,
+			AbortSignal,
+			crypto,
+			console,
+			setTimeout,
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			localStorage: makeMemoryStorage(),
+			CSS: { escape: (value: string) => value },
+			document: { querySelector: () => null },
+			window: { location: { assign: () => {}, reload: () => {} } },
+			navigator: { onLine: true },
+			__onPlannerInit: (api: PlannerHarnessApi) => {
+				captured = api;
+				api.page = 'planner';
+				setup(api);
 			}
-			throw new Error(`Unexpected planner dependency ${id}`);
 		},
-		Date: customDate ?? Date,
-		Intl,
-		Map,
-		Set,
-		WeakSet,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		RangeError,
-		structuredClone,
-		Promise,
-		URL,
-		Response,
-		Request,
-		AbortController,
-		AbortSignal,
-		crypto,
-		console,
-		queueMicrotask,
-		setTimeout,
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		localStorage: makeMemoryStorage(),
-		CSS: { escape: (value: string) => value },
-		document: { querySelector: () => null },
-		window: { location: { assign: () => {}, reload: () => {} } },
-		navigator: { onLine: true }
-	};
-	sandbox.globalThis = sandbox;
-	sandbox.__onPlannerInit = (api: PlannerHarnessApi) => {
-		captured = api;
-		api.page = 'planner';
-		setup(api);
-	};
-	runInNewContext(serverJs, sandbox);
-	const rendered = render(exports.default, {
+		'src/routes/+page.svelte'
+	);
+	const rendered = render(PageServer, {
 		props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
 	});
 	return { html: rendered.body, api: captured };
@@ -1166,8 +1011,7 @@ function createReactivePlanner(options?: {
 	querySelector?: (selector: string) => unknown;
 	customDate?: unknown;
 }) {
-	const modMap = createModuleMap();
-	const exports: { default?: any } = {};
+	const modMap = createModuleMap('client-script');
 	let api!: PlannerHarnessApi;
 	const assignedUrls: string[] = [];
 	const popups: Array<{ location: { href: string }; closed: boolean; close: () => void }> = [];
@@ -1307,91 +1151,83 @@ function createReactivePlanner(options?: {
 			}
 		}
 	);
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			throw new Error(`Unexpected planner dependency ${id}`);
-		},
-		Date: options?.customDate ?? Date,
-		Intl,
-		Map,
-		Set,
-		WeakSet,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		TypeError,
-		RangeError,
-		DOMException,
-		structuredClone,
-		Blob: RecordedBlob,
-		CSS: { escape: (value: string) => value },
-		Promise,
-		URL: customUrl,
-		Response,
-		Request,
-		AbortController,
-		AbortSignal,
-		crypto,
-		console,
-		queueMicrotask,
-		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		localStorage: storage,
-		navigator: navigatorState,
-		document: mockDocument,
-		window: {
-			location: {
-				assign: (url: string) => assignedUrls.push(url),
-				reload: () => {}
-			},
-			open: (url: string) => {
-				const popup = {
-					location: { href: url },
-					closed: false,
-					close() {
-						popup.closed = true;
-					}
-				};
-				popups.push(popup);
-				return popup;
-			},
-			addEventListener: () => {},
-			removeEventListener: () => {},
-			scrollTo: () => {},
-			matchMedia: (query: string) => ({
-				matches: mobileViewport && (query.includes('900px') || query.includes('650px')),
-				media: query,
-				addEventListener: () => {},
-				removeEventListener: () => {}
-			}),
-			getComputedStyle: () => ({
-				scrollPaddingInlineStart: '16px',
-				scrollPaddingLeft: '16px'
-			})
-		},
-		fetch: (...args: Parameters<typeof fetch>) => fetchImpl(...args)
-	};
-	sandbox.globalThis = sandbox;
-	sandbox.__onPlannerInit = (instance: PlannerHarnessApi) => {
-		api = instance;
-	};
 	statusMod.resetStatus();
-	runInNewContext(clientScriptJs, sandbox);
+	const PageClient = loadSvelteClientComponent(clientScriptJs, {
+		label: 'src/routes/+page.svelte',
+		allowlist: modMap,
+		globals: {
+			Date: options?.customDate ?? Date,
+			Intl,
+			Map,
+			Set,
+			WeakSet,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			TypeError,
+			RangeError,
+			DOMException,
+			Blob: RecordedBlob,
+			CSS: { escape: (value: string) => value },
+			Promise,
+			URL: customUrl,
+			Response,
+			Request,
+			AbortController,
+			AbortSignal,
+			crypto,
+			console,
+			setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			localStorage: storage,
+			navigator: navigatorState,
+			document: mockDocument,
+			window: {
+				location: {
+					assign: (url: string) => assignedUrls.push(url),
+					reload: () => {}
+				},
+				open: (url: string) => {
+					const popup = {
+						location: { href: url },
+						closed: false,
+						close() {
+							popup.closed = true;
+						}
+					};
+					popups.push(popup);
+					return popup;
+				},
+				addEventListener: () => {},
+				removeEventListener: () => {},
+				scrollTo: () => {},
+				matchMedia: (query: string) => ({
+					matches: mobileViewport && (query.includes('900px') || query.includes('650px')),
+					media: query,
+					addEventListener: () => {},
+					removeEventListener: () => {}
+				}),
+				getComputedStyle: () => ({
+					scrollPaddingInlineStart: '16px',
+					scrollPaddingLeft: '16px'
+				})
+			},
+			fetch: (...args: Parameters<typeof fetch>) => fetchImpl(...args),
+			__onPlannerInit: (instance: PlannerHarnessApi) => {
+				api = instance;
+			}
+		}
+	});
 	const disposeEffect = svelteClient.effect_root(() => {
-		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+		PageClient(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
 	const dispose = () => {
 		disposeEffect();
@@ -1419,87 +1255,61 @@ function createReactivePlanner(options?: {
 	};
 }
 const rawPantryViewSource = readFileSync('src/lib/components/PantryView.svelte', 'utf8');
-
-const pantryViewServerJs = ts.transpileModule(
-	compile(rawPantryViewSource, {
-		filename: 'src/lib/components/PantryView.svelte',
-		generate: 'server'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
+const pantryViewServerJs = compileSvelteServer(
+	rawPantryViewSource,
+	'src/lib/components/PantryView.svelte'
+);
 
 const rawShoppingViewSource = readFileSync('src/lib/components/ShoppingView.svelte', 'utf8');
+const shoppingViewServerJs = compileSvelteServer(
+	rawShoppingViewSource,
+	'src/lib/components/ShoppingView.svelte'
+);
 
-const shoppingViewServerJs = ts.transpileModule(
-	compile(rawShoppingViewSource, {
-		filename: 'src/lib/components/ShoppingView.svelte',
-		generate: 'server'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
-
-const formFieldServerJs = ts.transpileModule(
-	compile(readFileSync('src/lib/components/FormField.svelte', 'utf8'), {
-		filename: 'src/lib/components/FormField.svelte',
-		generate: 'server'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
-
-const formFieldExports: { default?: (...args: unknown[]) => unknown } = {};
-
-const formFieldDeps: Record<string, unknown> = {
-	'svelte/internal/server': svelteServer,
-	'#lib/form-validation.ts': formValidationMod
-};
-runInNewContext(formFieldServerJs, {
-	exports: formFieldExports,
-	require: (id: string) => {
-		if (id in formFieldDeps) return formFieldDeps[id];
-		throw new Error(`Unexpected FormField dependency ${id}`);
+const formFieldServerJs = compileSvelteServer(
+	readFileSync('src/lib/components/FormField.svelte', 'utf8'),
+	'src/lib/components/FormField.svelte'
+);
+const FormFieldServer = loadSvelteServerComponent(
+	formFieldServerJs,
+	{
+		'#lib/form-validation.ts': formValidationMod
 	},
-	Boolean,
-	Object
-});
-
-const formFieldModule = Object.assign(formFieldExports.default!, {
-	__esModule: true,
-	default: formFieldExports.default!
-});
+	{
+		Boolean,
+		Object
+	},
+	'FormField.svelte'
+);
+const formFieldModule = componentModule(FormFieldServer);
 
 function loadChildViewServer(compiledJs: string, label: string) {
-	const modMap = createModuleMap();
-	const exports: { default?: unknown } = {};
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			throw new Error(`Unexpected ${label} SSR dependency ${id}`);
+	return loadSvelteServerComponent(
+		compiledJs,
+		createModuleMap('server'),
+		{
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			Promise,
+			encodeURIComponent
 		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		RangeError,
-		Promise,
-		encodeURIComponent
-	};
-	sandbox.globalThis = sandbox;
-	runInNewContext(compiledJs, sandbox);
-	return exports.default;
+		label
+	);
 }
 
 const pantryViewServer = loadChildViewServer(pantryViewServerJs, 'PantryView');
-
 const shoppingViewServer = loadChildViewServer(shoppingViewServerJs, 'ShoppingView');
 
 test('unmodified +page.svelte compiles cleanly and avoids linear recipe scans and per-item toLocaleDateString in planner', () => {
@@ -3446,7 +3256,6 @@ function createMountedPageHarness(options: {
 			});
 		}
 	};
-	const exports: { default?: any } = {};
 	let api!: PlannerHarnessApi;
 	let isOnline = options.online ?? true;
 	const storageStore = new Map<string, string>();
@@ -3523,60 +3332,54 @@ function createMountedPageHarness(options: {
 			return isOnline;
 		}
 	};
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			throw new Error(`Unexpected planner dependency ${id}`);
-		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		WeakSet,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		TypeError,
-		RangeError,
-		DOMException,
-		AbortController,
-		AbortSignal,
-		CSS: { escape: (value: string) => value },
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		console,
-		queueMicrotask,
-		setTimeout,
-		clearTimeout,
-		setInterval: unrefSetInterval,
-		clearInterval,
-		localStorage: storage,
-		navigator: navigatorMock,
-		window: windowMock,
-		document: documentMock,
-		fetch: options.fetch
-	};
-	sandbox.globalThis = sandbox;
-	sandbox.__onPlannerInit = (instance: PlannerHarnessApi) => {
-		api = instance;
-	};
 	statusMod.resetStatus();
-	runInNewContext(clientScriptJs, sandbox);
+	const PageClient = loadSvelteClientComponent(clientScriptJs, {
+		label: 'src/routes/+page.svelte',
+		allowlist: modMap,
+		globals: {
+			Date,
+			Intl,
+			Map,
+			Set,
+			WeakSet,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			TypeError,
+			RangeError,
+			DOMException,
+			AbortController,
+			AbortSignal,
+			CSS: { escape: (value: string) => value },
+			Promise,
+			URL,
+			Response,
+			Request,
+			crypto,
+			console,
+			queueMicrotask,
+			setTimeout,
+			clearTimeout,
+			setInterval: unrefSetInterval,
+			clearInterval,
+			localStorage: storage,
+			navigator: navigatorMock,
+			window: windowMock,
+			document: documentMock,
+			fetch: options.fetch,
+			__onPlannerInit: (instance: PlannerHarnessApi) => {
+				api = instance;
+			}
+		}
+	});
 	const disposeEffect = svelteClient.effect_root(() => {
-		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+		PageClient(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
 	const dispose = () => {
 		disposeEffect();
@@ -4123,128 +3926,130 @@ test('+page.svelte warmModal, warmSettings, offline idle reschedule, and applyBu
 	let nextIdleId = 1;
 	const windowListeners = new Map<string, Set<() => void>>();
 
-	const exports: { default?: any } = {};
 	let api!: PlannerHarnessApi;
 	let initialized = false;
 	const storage = makeMemoryStorage() as unknown as Storage;
 	storage.setItem('flavorithm-started', 'yes');
 
 	const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (initialized && trackedChunks.has(id)) {
-				chunkLoads.push(id);
-				if (id === '#lib/butler.ts' && failButlerChunk) {
-					throw new TypeError('Failed to fetch dynamically imported module: butler.js');
-				}
-			}
-			if (id in modMap) return modMap[id];
-			throw new Error(`Unexpected planner dependency ${id}`);
-		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		RangeError,
-		TypeError,
-		Promise,
-		URL,
-		Response,
-		Request,
-		AbortController,
-		AbortSignal,
-		crypto,
-		console,
-		setTimeout: (fn: () => void, ms?: number) => {
-			const handle = setTimeout(() => {
+	const PageClient = loadSvelteClientComponent(clientScriptJs, {
+		label: 'src/routes/+page.svelte',
+		allowlist: modMap,
+		globals: {
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			TypeError,
+			Promise,
+			URL,
+			Response,
+			Request,
+			AbortController,
+			AbortSignal,
+			crypto,
+			console,
+			setTimeout: (fn: () => void, ms?: number) => {
+				const handle = setTimeout(() => {
+					pendingTimers.delete(handle);
+					fn();
+				}, ms);
+				pendingTimers.add(handle);
+				return handle;
+			},
+			clearTimeout: (handle: ReturnType<typeof setTimeout>) => {
 				pendingTimers.delete(handle);
-				fn();
-			}, ms);
-			pendingTimers.add(handle);
-			return handle;
-		},
-		clearTimeout: (handle: ReturnType<typeof setTimeout>) => {
-			pendingTimers.delete(handle);
-			clearTimeout(handle);
-		},
-		setInterval: (fn: (...args: unknown[]) => void, ms?: number) => setInterval(fn, ms).unref(),
-		clearInterval,
-		requestIdleCallback: (cb: () => void) => {
-			const id = nextIdleId++;
-			idleScheduled.set(id, cb);
-			return id;
-		},
-		cancelIdleCallback: (id: number) => {
-			idleCancelled.push(id);
-			idleScheduled.delete(id);
-		},
-		localStorage: storage,
-		navigator: navState,
-		document: {
-			documentElement: {
-				dataset: {},
-				style: { setProperty: () => {}, removeProperty: () => {} },
-				classList: { toggle: () => {} }
+				clearTimeout(handle);
 			},
-			visibilityState: 'visible',
-			activeElement: null,
-			getElementById: () => null,
-			addEventListener: () => {},
-			removeEventListener: () => {}
-		},
-		window: {
-			location: {
-				href: 'http://127.0.0.1:4173/',
-				assign: () => {},
-				reload: () => {}
-			},
-			history: { replaceState: () => {} },
-			scrollTo: () => {},
 			setInterval: (fn: (...args: unknown[]) => void, ms?: number) => setInterval(fn, ms).unref(),
 			clearInterval,
-			addEventListener: (type: string, fn: () => void) => {
-				if (!windowListeners.has(type)) windowListeners.set(type, new Set());
-				windowListeners.get(type)!.add(fn);
+			requestIdleCallback: (cb: () => void) => {
+				const id = nextIdleId++;
+				idleScheduled.set(id, cb);
+				return id;
 			},
-			removeEventListener: (type: string, fn: () => void) => {
-				windowListeners.get(type)?.delete(fn);
+			cancelIdleCallback: (id: number) => {
+				idleCancelled.push(id);
+				idleScheduled.delete(id);
+			},
+			localStorage: storage,
+			navigator: navState,
+			document: {
+				documentElement: {
+					dataset: {},
+					style: { setProperty: () => {}, removeProperty: () => {} },
+					classList: { toggle: () => {} }
+				},
+				visibilityState: 'visible',
+				activeElement: null,
+				getElementById: () => null,
+				addEventListener: () => {},
+				removeEventListener: () => {}
+			},
+			window: {
+				location: {
+					href: 'http://127.0.0.1:4173/',
+					assign: () => {},
+					reload: () => {}
+				},
+				history: { replaceState: () => {} },
+				scrollTo: () => {},
+				setInterval: (fn: (...args: unknown[]) => void, ms?: number) => setInterval(fn, ms).unref(),
+				clearInterval,
+				addEventListener: (type: string, fn: () => void) => {
+					if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+					windowListeners.get(type)!.add(fn);
+				},
+				removeEventListener: (type: string, fn: () => void) => {
+					windowListeners.get(type)?.delete(fn);
+				}
+			},
+			fetch: async (input: unknown) => {
+				const url = String(input);
+				if (url.startsWith('/api/auth')) {
+					return new Response(
+						JSON.stringify({
+							user: null,
+							authMode: 'local',
+							capabilities: { emailDelivery: false, recipeSearch: false }
+						}),
+						{ status: 200, headers: { 'content-type': 'application/json' } }
+					);
+				}
+				return new Response(JSON.stringify({ ok: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			},
+			__onPlannerInit: (instance: PlannerHarnessApi) => {
+				api = instance;
 			}
 		},
-		fetch: async (input: unknown) => {
-			const url = String(input);
-			if (url === '/api/auth') {
-				return new Response(
-					JSON.stringify({
-						user: null,
-						authMode: 'local',
-						capabilities: { emailDelivery: false, recipeSearch: false }
-					}),
-					{ status: 200, headers: { 'content-type': 'application/json' } }
-				);
-			}
-			return new Response(JSON.stringify({ ok: true }), {
-				status: 200,
-				headers: { 'content-type': 'application/json' }
-			});
+		onSandbox: (sandbox) => {
+			const baseRequire = sandbox.require as (id: string) => unknown;
+			sandbox.require = (id: string) => {
+				if (initialized && trackedChunks.has(id)) {
+					chunkLoads.push(id);
+					if (id === '#lib/butler.ts' && failButlerChunk) {
+						throw new TypeError('Failed to fetch dynamically imported module: butler.js');
+					}
+				}
+				return baseRequire(id);
+			};
 		}
-	};
-	sandbox.globalThis = sandbox;
-	sandbox.__onPlannerInit = (instance: PlannerHarnessApi) => {
-		api = instance;
-	};
-	runInNewContext(clientScriptJs, sandbox);
+	});
 	const dispose = svelteClient.effect_root(() => {
-		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+		PageClient(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
 	initialized = true;
 
@@ -4784,7 +4589,7 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		assert.equal(accountEnvelope.state.shopping[0]?.id, 'cilantro');
 		assert.match(api.toast, /merged account and kitchen data exported/i);
 
-		// 3. Expired session (401) while online via exportPendingChanges: no retry, distinct session-expired toast.
+		// 3. Expired session (401) while online via exportPendingChanges: no retry and household export locks.
 		let auth401Calls = 0;
 		setFetch((async () => {
 			auth401Calls += 1;
@@ -4797,13 +4602,13 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 		await new Promise((resolve) => setImmediate(resolve));
 
 		assert.equal(auth401Calls, 1);
-		assert.equal(downloads.length, 3);
-		const expiredEnvelope = JSON.parse(downloads[2].content);
-		assert.equal(expiredEnvelope.source, 'offline');
-		assert.match(api.toast, /session expired/i);
+		assert.equal(downloads.length, 2);
+		assert.match(api.toast, /sign in again/i);
 		assert.doesNotMatch(api.toast, /offline device kitchen data/i);
 
 		// 4. Slow/timed-out /api/export retries once and shows distinct timeout toast on fallback.
+		api.clearSessionExpired();
+		api.modal = '';
 		let timeoutAttempts = 0;
 		setFetch((async (input) => {
 			if (input !== '/api/export') return Response.json({ ok: true });
@@ -4813,8 +4618,8 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 
 		await api.exportKitchen();
 		assert.equal(timeoutAttempts, 2);
-		assert.equal(downloads.length, 4);
-		assert.equal(JSON.parse(downloads[3].content).source, 'offline');
+		assert.equal(downloads.length, 3);
+		assert.equal(JSON.parse(downloads[2].content).source, 'offline');
 		assert.match(api.toast, /took too long/i);
 
 		// 5. Offline mode skips network calls and shows offline backup toast.
@@ -4827,8 +4632,8 @@ test('+page.svelte exportKitchen commits inline edits, merges account state, and
 
 		await api.exportKitchen();
 		assert.equal(offlineCalls, 0);
-		assert.equal(downloads.length, 5);
-		assert.equal(JSON.parse(downloads[4].content).source, 'offline');
+		assert.equal(downloads.length, 4);
+		assert.equal(JSON.parse(downloads[3].content).source, 'offline');
 		assert.match(api.toast, /offline device kitchen data/i);
 	} finally {
 		harness.dispose();
@@ -4853,14 +4658,14 @@ test('mounted +page.svelte preserves conflicted journal entries across unmodifie
 		fetch: async (input, init) => {
 			const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 			const method = (init?.method || 'GET').toUpperCase();
-			if (url.endsWith('/api/auth') && method === 'GET') {
+			if (url.startsWith('/api/auth') && method === 'GET') {
 				return Response.json({
 					authMode: 'local',
 					user: signedInUser,
 					capabilities: { emailDelivery: false, recipeSearch: false }
 				});
 			}
-			if (url.endsWith('/api/auth') && method === 'POST') {
+			if (url.startsWith('/api/auth') && method === 'POST') {
 				logoutCalls += 1;
 				return Response.json({ ok: true });
 			}
@@ -5656,7 +5461,7 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 				pendingAI = createAbortPendingResponse(init.signal);
 				return pendingAI.promise;
 			}
-			if (url === '/api/auth') {
+			if (url.startsWith('/api/auth')) {
 				return Response.json({ authMode: 'local', user: null });
 			}
 			if (url === '/api/household') {
@@ -5769,7 +5574,7 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 						);
 				});
 			}
-			if (url === '/api/auth') {
+			if (url.startsWith('/api/auth')) {
 				return Response.json({ authMode: 'local', user: null });
 			}
 			if (url.startsWith('/api/models')) {
@@ -5784,7 +5589,7 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 		assert.equal(aiSignals[4]?.aborted, true);
 		releaseLateResponse();
 		await run5;
-		assert.equal(api.user, null);
+		assert.equal(api.user?.id, signedInUser.id);
 		assert.equal(api.page, 'planner');
 		assert.equal(
 			api.kitchen.recipes.some((recipe) => recipe.id === 'private-generated-recipe'),
@@ -5801,6 +5606,7 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 
 		// 5. deleteAccount() and leaveHousehold() also abort active generate() requests.
 		api.user = { ...signedInUser };
+		api.clearSessionExpired();
 		api.kitchen.preferences.provider = 'openai';
 		api.kitchen.preferences.model = 'gpt-4o-mini';
 		api.apiKey = 'sk-test-key';
@@ -5814,7 +5620,7 @@ test('generate() scopes generateBusy, aborts on Cancel and closeDialog(), keeps 
 			if (url === '/api/household') {
 				return Response.json({ ok: true, members: [], invites: [], canManage: true });
 			}
-			if (url === '/api/auth') {
+			if (url.startsWith('/api/auth')) {
 				const body = init?.body ? JSON.parse(String(init.body)) : null;
 				if (body?.action === 'deleteAccount') return Response.json({ ok: true });
 				return Response.json({
@@ -6073,34 +5879,14 @@ test('SSR renders aria-busy="true", loading copy, and Cancel buttons across gene
 
 	// 3. RecipeDetail.svelte Nutrition tab busy state
 	const detailSource = readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8');
-	const detailServerJs = ts.transpileModule(
-		compile(detailSource, {
-			filename: 'src/lib/components/RecipeDetail.svelte',
-			generate: 'server'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-	const detailExports: { default?: any } = {};
-	const modMap = createModuleMap();
-	const detailSandbox: Record<string, unknown> = {
-		exports: detailExports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			throw new Error(`Unexpected RecipeDetail dependency ${id}`);
-		},
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math
-	};
-	detailSandbox.globalThis = detailSandbox;
-	runInNewContext(detailServerJs, detailSandbox);
-	const detailRendered = render(detailExports.default, {
+	const modMap = createModuleMap('server');
+	const DetailServer = loadSvelteServerComponent(
+		compileSvelteServer(detailSource, 'src/lib/components/RecipeDetail.svelte'),
+		modMap,
+		{ Number, String, Boolean, Array, Object, Math },
+		'src/lib/components/RecipeDetail.svelte'
+	);
+	const detailRendered = render(DetailServer, {
 		props: {
 			recipe: makeRecipe('focaccia', 'Rosemary Focaccia'),
 			tab: 'nutrition',
@@ -6122,7 +5908,7 @@ test('SSR renders aria-busy="true", loading copy, and Cancel buttons across gene
 		detailRendered,
 		/class="secondary nutrition-cancel-button[^"]*"[^>]*>Cancel<\/button>/
 	);
-	const detailLegacyCancelRendered = render(detailExports.default, {
+	const detailLegacyCancelRendered = render(DetailServer, {
 		props: {
 			recipe: makeRecipe('focaccia', 'Rosemary Focaccia'),
 			tab: 'nutrition',
@@ -6143,7 +5929,7 @@ test('SSR renders aria-busy="true", loading copy, and Cancel buttons across gene
 		detailLegacyCancelRendered,
 		/class="secondary nutrition-cancel-button[^"]*"[^>]*>Cancel<\/button>/
 	);
-	const detailWithoutCancelRendered = render(detailExports.default, {
+	const detailWithoutCancelRendered = render(DetailServer, {
 		props: {
 			recipe: makeRecipe('focaccia', 'Rosemary Focaccia'),
 			tab: 'nutrition',
@@ -6163,36 +5949,18 @@ test('SSR renders aria-busy="true", loading copy, and Cancel buttons across gene
 
 	// 4. AIConnection.svelte non-device busy state renders Cancel beside Connecting…
 	const aiConnSource = readFileSync('src/lib/components/AIConnection.svelte', 'utf8');
-	const aiConnServerJs = ts.transpileModule(
-		compile(aiConnSource, {
-			filename: 'src/lib/components/AIConnection.svelte',
-			generate: 'server'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-	const aiConnExports: { default?: any } = {};
-	const aiConnSandbox: Record<string, unknown> = {
-		exports: aiConnExports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('./') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			throw new Error(`Unexpected AIConnection dependency ${id}`);
+	const AIConnectionServer = loadSvelteServerComponent(
+		compileSvelteServer(aiConnSource, 'src/lib/components/AIConnection.svelte'),
+		{
+			...modMap,
+			'./FormField.svelte': noopComponentModule,
+			'./HostAIDefault.svelte': noopComponentModule,
+			'./SearchPicker.svelte': noopComponentModule
 		},
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math
-	};
-	aiConnSandbox.globalThis = aiConnSandbox;
-	runInNewContext(aiConnServerJs, aiConnSandbox);
-	const aiConnRendered = render(aiConnExports.default, {
+		{ Number, String, Boolean, Array, Object, Math },
+		'src/lib/components/AIConnection.svelte'
+	);
+	const aiConnRendered = render(AIConnectionServer, {
 		props: {
 			preferences: { ...dataMod.defaultPreferences, provider: 'chatgpt', usePersonalAI: true },
 			apiKey: '',
@@ -6581,71 +6349,60 @@ test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp an
 
 test('mounted RecipeDetail and RecipeEditor enforce serving validation on Share/Duplicate and surface 250-recipe limit alerts inline', async () => {
 	// 1. Real RecipeDetail SSR for saved and unsaved recipes across valid and invalid servings
-	const detailServerJs = ts.transpileModule(
-		compile(readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8'), {
-			filename: 'src/lib/components/RecipeDetail.svelte',
-			generate: 'server'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-	const dialogCloseServerJs = ts.transpileModule(
-		compile(readFileSync('src/lib/components/DialogCloseButton.svelte', 'utf8'), {
-			filename: 'src/lib/components/DialogCloseButton.svelte',
-			generate: 'server'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-	const modalDialogServerJs = ts.transpileModule(
-		compile(readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'), {
-			filename: 'src/lib/components/ModalDialog.svelte',
-			generate: 'server'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-	const toggleServerJs = ts.transpileModule(
-		compile(readFileSync('src/lib/components/ToggleButton.svelte', 'utf8'), {
-			filename: 'src/lib/components/ToggleButton.svelte',
-			generate: 'server'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-	const baseModMap = createModuleMap();
-	const dialogCloseExports: { __esModule?: boolean; default?: any } = { __esModule: true };
-	runInNewContext(dialogCloseServerJs, {
-		exports: dialogCloseExports,
-		Boolean,
-		require: (id: string) => baseModMap[id]
-	});
-	const modalDialogExports: { __esModule?: boolean; default?: any } = { __esModule: true };
-	runInNewContext(modalDialogServerJs, {
-		exports: modalDialogExports,
-		Boolean,
-		require: (id: string) =>
-			id === '#lib/components/DialogCloseButton.svelte' ? dialogCloseExports : baseModMap[id]
-	});
-	const toggleExports: { __esModule?: boolean; default?: any } = { __esModule: true };
-	runInNewContext(toggleServerJs, {
-		exports: toggleExports,
-		require: (id: string) => baseModMap[id]
-	});
-	const detailExports: { default?: any } = {};
-	runInNewContext(detailServerJs, {
-		exports: detailExports,
-		require: (id: string) => {
-			if (id === '#lib/components/ModalDialog.svelte') return modalDialogExports;
-			if (id === '#lib/components/ToggleButton.svelte') return toggleExports;
-			return baseModMap[id];
+	const baseServerModMap = createModuleMap('server');
+	const baseClientModMap = createModuleMap('client-script');
+	const dialogCloseMod = componentModule(
+		loadSvelteServerComponent(
+			compileSvelteServer(
+				readFileSync('src/lib/components/DialogCloseButton.svelte', 'utf8'),
+				'src/lib/components/DialogCloseButton.svelte'
+			),
+			baseServerModMap,
+			{ Boolean },
+			'src/lib/components/DialogCloseButton.svelte'
+		)
+	);
+	const modalDialogMod = componentModule(
+		loadSvelteServerComponent(
+			compileSvelteServer(
+				readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'),
+				'src/lib/components/ModalDialog.svelte'
+			),
+			{
+				...baseServerModMap,
+				'#lib/components/DialogCloseButton.svelte': dialogCloseMod
+			},
+			{ Boolean },
+			'src/lib/components/ModalDialog.svelte'
+		)
+	);
+	const toggleMod = componentModule(
+		loadSvelteServerComponent(
+			compileSvelteServer(
+				readFileSync('src/lib/components/ToggleButton.svelte', 'utf8'),
+				'src/lib/components/ToggleButton.svelte'
+			),
+			baseServerModMap,
+			{},
+			'src/lib/components/ToggleButton.svelte'
+		)
+	);
+	const DetailServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8'),
+			'src/lib/components/RecipeDetail.svelte'
+		),
+		{
+			...baseServerModMap,
+			'#lib/components/ModalDialog.svelte': modalDialogMod,
+			'#lib/components/ToggleButton.svelte': toggleMod
 		},
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		JSON
-	});
+		{ Number, String, Boolean, Array, Object, JSON },
+		'src/lib/components/RecipeDetail.svelte'
+	);
 
 	const unsavedRecipe = { ...makeRecipe('unsaved-card', 'Crispy Tofu'), saved: false };
-	const validDetailHtml = render(detailExports.default, {
+	const validDetailHtml = render(DetailServer, {
 		props: {
 			recipe: unsavedRecipe,
 			initialServings: 4,
@@ -6665,9 +6422,10 @@ test('mounted RecipeDetail and RecipeEditor enforce serving validation on Share/
 	}).body;
 	assert.match(validDetailHtml, />\s*Share<\/button>/);
 	assert.match(validDetailHtml, />\s*Duplicate<\/button>/);
-	assert.doesNotMatch(validDetailHtml, />\s*Edit<\/button>/);
+	assert.match(validDetailHtml, />\s*Edit<\/button>/);
+	assert.match(validDetailHtml, />\s*Delete<\/button>/);
 
-	const invalidDetailHtml = render(detailExports.default, {
+	const invalidDetailHtml = render(DetailServer, {
 		props: {
 			recipe: unsavedRecipe,
 			initialServings: 0,
@@ -6696,42 +6454,41 @@ test('mounted RecipeDetail and RecipeEditor enforce serving validation on Share/
 
 	// 2. Real RecipeEditor client VM + SSR verifying inline storage limit alert when save throws
 	const rawEditor = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
-	const hookedEditor = rawEditor.replace(
-		'</script>',
-		`
+	const editorClientJs = compileSvelteClientScript(
+		injectScriptHook(
+			rawEditor,
+			`
 	(globalThis as any).__onEditorMount?.({
 		submit: (event: SubmitEvent) => saveDraft(event),
 		get uploadError() { return uploadError; }
-	});
-</script>`
+	});`,
+			'src/lib/components/RecipeEditor.svelte'
+		),
+		'src/lib/components/RecipeEditor.svelte'
 	);
-	const editorClientJs = ts.transpileModule(
-		compile(hookedEditor.slice(0, hookedEditor.indexOf('</script>') + '</script>'.length), {
-			filename: 'src/lib/components/RecipeEditor.svelte',
-			generate: 'client'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-	const editorExports: { default?: any } = {};
 	let editorApi!: { submit: (event: SubmitEvent) => Promise<void>; readonly uploadError: string };
-	const editorSandbox: Record<string, unknown> = {
-		exports: editorExports,
-		require: (id: string) =>
-			id === './FormField.svelte' ? { default: noopComponent } : baseModMap[id],
-		Error,
-		Set,
-		Array,
-		Object,
-		String,
-		Number,
-		Boolean,
-		URL
+	const editorExports = {
+		default: loadSvelteClientComponent(editorClientJs, {
+			label: 'src/lib/components/RecipeEditor.svelte',
+			allowlist: {
+				...baseClientModMap,
+				'./FormField.svelte': noopComponentModule
+			},
+			globals: {
+				Error,
+				Set,
+				Array,
+				Object,
+				String,
+				Number,
+				Boolean,
+				URL,
+				__onEditorMount: (instance: typeof editorApi) => {
+					editorApi = instance;
+				}
+			}
+		})
 	};
-	editorSandbox.globalThis = editorSandbox;
-	editorSandbox.__onEditorMount = (instance: typeof editorApi) => {
-		editorApi = instance;
-	};
-	runInNewContext(editorClientJs, editorSandbox);
 
 	const fullCollection = Array.from({ length: MAX_RECIPES }, (_, index) =>
 		makeRecipe(`existing-${index}`)
@@ -6760,43 +6517,27 @@ test('mounted RecipeDetail and RecipeEditor enforce serving validation on Share/
 	}
 
 	// 3. Real RecipeEditor SSR + client VM immediately surfaces actionable validation for scaled >1,000,000 quantities and blocks submit
-	const editorServerJs = ts.transpileModule(
-		compile(rawEditor, {
-			filename: 'src/lib/components/RecipeEditor.svelte',
-			generate: 'server'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-	const formFieldServerJs = ts.transpileModule(
-		compile(readFileSync('src/lib/components/FormField.svelte', 'utf8'), {
-			filename: 'src/lib/components/FormField.svelte',
-			generate: 'server'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-	const formFieldExports: { __esModule?: boolean; default?: any } = { __esModule: true };
-	runInNewContext(formFieldServerJs, {
-		exports: formFieldExports,
-		Boolean,
-		require: (id: string) => baseModMap[id]
-	});
-	const editorServerExports: { default?: any } = {};
-	runInNewContext(editorServerJs, {
-		exports: editorServerExports,
-		require: (id: string) => {
-			if (id === '#lib/components/ModalDialog.svelte') return modalDialogExports;
-			if (id === './FormField.svelte') return formFieldExports;
-			return baseModMap[id];
+	const formFieldMod = componentModule(
+		loadSvelteServerComponent(
+			compileSvelteServer(
+				readFileSync('src/lib/components/FormField.svelte', 'utf8'),
+				'src/lib/components/FormField.svelte'
+			),
+			baseServerModMap,
+			{ Boolean },
+			'src/lib/components/FormField.svelte'
+		)
+	);
+	const EditorServer = loadSvelteServerComponent(
+		compileSvelteServer(rawEditor, 'src/lib/components/RecipeEditor.svelte'),
+		{
+			...baseServerModMap,
+			'#lib/components/ModalDialog.svelte': modalDialogMod,
+			'./FormField.svelte': formFieldMod
 		},
-		Error,
-		Set,
-		Array,
-		Object,
-		String,
-		Number,
-		Boolean,
-		URL
-	});
+		{ Error, Set, Array, Object, String, Number, Boolean, URL },
+		'src/lib/components/RecipeEditor.svelte'
+	);
 
 	const overflowSource: Recipe = {
 		...makeRecipe('overflow-source', 'Poolish Starter'),
@@ -6807,7 +6548,7 @@ test('mounted RecipeDetail and RecipeEditor enforce serving validation on Share/
 		id: 'overflow-scaled-draft',
 		servings: 2
 	});
-	const overflowEditorHtml = render(editorServerExports.default, {
+	const overflowEditorHtml = render(EditorServer, {
 		props: {
 			recipe: overflowDuplicateDraft,
 			mode: 'create',
@@ -8591,22 +8332,30 @@ test('usablePantryIndex and visiblePantry refresh across local midnight rollover
 
 test('browse helpers consolidate bookmark recency, detail badge toggles, cross-view handoffs, contextual facets, generate resets, and polite announcements', async () => {
 	let activeChipEl: HTMLElement | null = null;
+	let activeBarEl: HTMLElement | null = null;
+	let recipeToolbarEl: HTMLElement | null = null;
 	let searchInputEl: HTMLElement | null = null;
 	let focusedTarget: string | null = null;
+	const scrolledTargets: Array<{ id: string; options: unknown }> = [];
 
-	const makeFocusable = (name: string): HTMLElement =>
+	const makeFocusable = (name: string, facetChip?: string): HTMLElement =>
 		({
 			id: name,
+			dataset: facetChip ? { facetChip } : {},
 			isConnected: true,
 			disabled: false,
 			hasAttribute: () => false,
 			closest: () => null,
+			scrollIntoView: (options?: unknown) => {
+				scrolledTargets.push({ id: name, options });
+			},
 			focus: () => {
 				focusedTarget = name;
 			}
 		}) as unknown as HTMLElement;
 
 	searchInputEl = makeFocusable('search-input');
+	recipeToolbarEl = makeFocusable('recipe-toolbar');
 
 	const generatedRecipe = {
 		...makeRecipe('gen-new', 'Generated Herb Pasta'),
@@ -8617,6 +8366,8 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 
 	const harness = createReactivePlanner({
 		querySelector: (selector: string) => {
+			if (selector === '.active-recipe-filters') return activeBarEl;
+			if (selector === '.recipe-toolbar') return recipeToolbarEl;
 			if (selector === '.active-filter-chip') return activeChipEl;
 			if (selector === '.search-box input') return searchInputEl;
 			return null;
@@ -8726,6 +8477,106 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 		assert.equal(api.selectedCuisine, '');
 		assert.equal(api.statusAnnouncement, '1 recipe shown.');
 
+		// Contextual facet scoping across From my pantry, query, active cuisine, and Saved Hide conflicts
+		const rAsianVegan = {
+			...makeRecipe('r-asian-vegan', 'Sesame Ginger Noodles'),
+			cuisine: 'Asian-inspired',
+			tags: ['vegetarian', 'vegan', 'quick'],
+			time: 18,
+			ingredients: [{ name: 'chickpeas', quantity: 1, unit: 'cup' }],
+			saved: true
+		};
+		rOld.ingredients = [{ name: 'chickpeas', quantity: 1, unit: 'cup' }];
+		rMid.ingredients = [{ name: 'lentils', quantity: 2, unit: 'cup' }];
+		const savedMid = api.kitchen.recipes[0]!;
+		api.kitchen.pantry = [
+			{ id: 'p-chickpeas', name: 'chickpeas', quantity: 4, unit: 'cup', category: 'Pantry' }
+		];
+		api.kitchen.recipes = [
+			{ ...savedMid, ingredients: [{ name: 'lentils', quantity: 2, unit: 'cup' }] },
+			rOld,
+			rAsianVegan,
+			rConflict
+		];
+		api.filter = 'From my pantry';
+		api.query = '';
+		api.selectedTags = ['vegetarian'];
+		api.selectedCuisine = 'Asian-inspired';
+		svelteClient.flush();
+
+		// Alternate cuisine 'Mediterranean' still matches stocked pantry + 'vegetarian' tag so users can switch cuisines
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'cuisine:asian-inspired')?.detail,
+			'Cuisine · 1 recipe'
+		);
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'cuisine:mediterranean')?.detail,
+			'Cuisine · 1 recipe'
+		);
+		// Tag counts narrow conjunctively to Asian-inspired + vegetarian ('vegan' has 1, 'stew' has 0 and is omitted)
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'tag:vegan')?.detail,
+			'Tag · 1 recipe'
+		);
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'tag:stew'),
+			undefined
+		);
+
+		// Search query scopes facet counts too
+		api.selectedCuisine = '';
+		api.selectedTags = [];
+		api.query = 'Ginger';
+		svelteClient.flush();
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'cuisine:asian-inspired')?.detail,
+			'Cuisine · 1 recipe'
+		);
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'cuisine:mediterranean'),
+			undefined
+		);
+		api.query = '';
+		api.filter = 'Quick & easy';
+		api.selectedTags = ['vegetarian'];
+		svelteClient.flush();
+
+		// Saved view supports Hide conflicts parity and announces updated counts
+		api.kitchen.recipes = [savedMid, rOld, { ...rConflict, saved: true }];
+		api.page = 'saved';
+		api.filter = 'For you';
+		api.selectedTags = [];
+		api.selectedCuisine = '';
+		api.hideConflictingRecipes = false;
+		svelteClient.flush();
+		assert.deepEqual(
+			api.recipes.map((r) => r.id),
+			['r-mid', 'r-old', 'r-conflict']
+		);
+		assert.equal(api.activeRecipeFilters, false);
+
+		api.hideConflictingRecipes = true;
+		api.announceRecipeFilter(false);
+		svelteClient.flush();
+		assert.deepEqual(
+			api.recipes.map((r) => r.id),
+			['r-mid', 'r-old']
+		);
+		assert.equal(api.activeRecipeFilters, true);
+		assert.equal(api.statusAnnouncement, '2 saved recipes shown.');
+		assert.equal(
+			api.facetPickerOptions.find((o) => o.id === 'tag:seafood'),
+			undefined
+		);
+
+		// Restore Discover setup for RecipeDetail badge toggle, scroll, and chip focus tests
+		api.kitchen.recipes = [savedMid, rOld, { ...rConflict, saved: false }];
+		api.page = 'discover';
+		api.filter = 'Quick & easy';
+		api.hideConflictingRecipes = true;
+		api.selectedTags = ['vegetarian'];
+		svelteClient.flush();
+
 		// 3. RecipeDetail badge clicks toggle active filters off and restore focus via fallbackFocus when opener unmounts
 		api.selectedCuisine = 'Mediterranean';
 		api.selectedId = 'r-old';
@@ -8735,12 +8586,53 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 		assert.equal(api.selectedId, null);
 		assert.equal(api.selectedCuisine, '');
 
+		scrolledTargets.length = 0;
+		activeBarEl = null;
 		api.selectedId = 'r-old';
 		svelteClient.flush();
 		api.applyTagBadge('vegetarian', true);
 		svelteClient.flush();
+		await new Promise((resolve) => setImmediate(resolve));
 		assert.equal(api.selectedId, null);
 		assert.deepEqual([...api.selectedTags], []);
+		assert.equal(scrolledTargets.at(-1)?.id, 'recipe-toolbar');
+
+		// Activating a badge from a lower card on Saved preserves 'saved', scrolls .active-recipe-filters into view, and targets the new chip
+		const medChip = makeFocusable('chip-mediterranean', 'cuisine:mediterranean');
+		const quickChip = makeFocusable('chip-quick', 'tag:quick');
+		activeBarEl = {
+			...makeFocusable('active-recipe-filters'),
+			querySelectorAll: () => [medChip, quickChip]
+		} as unknown as HTMLElement;
+		activeChipEl = medChip;
+		scrolledTargets.length = 0;
+
+		api.page = 'saved';
+		api.filter = 'For you';
+		api.hideConflictingRecipes = false;
+		api.selectedCuisine = 'Mediterranean';
+		api.selectedTags = [];
+		api.openRecipeDetail('r-old');
+		svelteClient.flush();
+		api.applyTagBadge('quick', true);
+		svelteClient.flush();
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(api.page, 'saved');
+		assert.equal(api.selectedId, null);
+		assert.deepEqual([...api.selectedTags], ['quick']);
+		assert.equal(scrolledTargets.at(-1)?.id, 'active-recipe-filters');
+		assert.deepEqual(JSON.parse(JSON.stringify(scrolledTargets.at(-1)?.options)), {
+			behavior: 'instant',
+			block: 'nearest'
+		});
+		assert.equal(api.resolveRecipeDetailFallbackFocus(), quickChip);
+		activeBarEl = null;
+		api.page = 'discover';
+		api.filter = 'Quick & easy';
+		api.hideConflictingRecipes = true;
+		api.selectedCuisine = '';
+		api.selectedTags = [];
+		svelteClient.flush();
 
 		// Fallback focus prioritizes .active-filter-chip when chips remain, otherwise .search-box input
 		activeChipEl = makeFocusable('active-chip');
@@ -8803,8 +8695,14 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 			}
 		}
 
-		// 4. Cross-view badge handoff from Meal planner clears stale query, filter, hideConflictingRecipes, and priorityPantryIds
+		// 4. Cross-view badge handoff from Meal planner records horizontal scroll, clears stale query, filter, hideConflictingRecipes, and priorityPantryIds
+		const plannerDates = api.week.map((day) => api.dateKey(day));
+		const plannerGrid = createMockMobileCalendarGrid(plannerDates, 0);
+		api.setCalendarGridForTest(plannerGrid);
 		api.page = 'planner';
+		svelteClient.flush();
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		plannerGrid.scrollLeft = 1392;
 		api.query = 'stale-search-term';
 		api.filter = 'High protein';
 		api.hideConflictingRecipes = true;
@@ -8814,6 +8712,7 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 
 		api.applyTagBadge('stew', true);
 		svelteClient.flush();
+		assert.equal(api.getPlannerScrollMapForTest().get(0), 1392);
 		assert.equal(api.page, 'discover');
 		assert.equal(api.query, '');
 		assert.equal(api.filter, 'For you');
@@ -8824,6 +8723,41 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 			api.recipes.map((r) => r.id),
 			['r-mid']
 		);
+
+		// 4b. Recipe collection (page === 'saved') demotes Vegan conflicts in Title (A-Z) and filters + announces on Hide conflicts
+		api.resetRecipeFilters();
+		const starterChicken = {
+			...structuredClone(dataMod.seedRecipes.find((r) => r.id === 'lemon-herb-chicken')!),
+			saved: true
+		};
+		const starterTofu = {
+			...structuredClone(dataMod.seedRecipes.find((r) => r.id === 'maple-chili-tofu')!),
+			saved: true
+		};
+		api.kitchen.preferences.diet = 'vegan';
+		api.kitchen.preferences.allergies = '';
+		api.kitchen.recipes = [starterChicken, starterTofu];
+		api.page = 'saved';
+		api.setViewSort('saved', 'title');
+		svelteClient.flush();
+		assert.deepEqual(
+			api.recipes.map((r) => r.title),
+			['Maple-chili tofu & crunchy broccoli', 'Lemon-herb chicken & crispy potatoes']
+		);
+		api.hideConflictingRecipes = true;
+		api.announceRecipeFilter(false);
+		svelteClient.flush();
+		assert.equal(api.activeRecipeFilters, true);
+		assert.deepEqual(
+			api.recipes.map((r) => r.title),
+			['Maple-chili tofu & crunchy broccoli']
+		);
+		assert.equal(api.statusAnnouncement, '1 saved recipe shown.');
+		api.hideConflictingRecipes = false;
+		api.kitchen.preferences.diet = 'none';
+		api.kitchen.preferences.allergies = 'shellfish';
+		api.kitchen.recipes = [{ ...rMid, saved: true }, rOld, { ...rConflict, saved: false }];
+		svelteClient.flush();
 
 		// 5. Generate stages a review batch and clears stale browse filters without saving it early.
 		api.user = {
@@ -9612,6 +9546,423 @@ test('+page.svelte replaces overlapping meal scopes on Shop this week and Build 
 		assert.equal(targetRow.quantity, 0.75);
 		assert.equal(targetRow.unit, 'lb');
 		assert.equal(targetRow.customized, true);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('+page.svelte flushKitchen makes zero network calls on clean tabs, and 409 identity_mismatch resets syncing and reconciles household state', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api, navigatorState, setFetch } = harness;
+		const staleUser: User = {
+			id: 'tab-cook',
+			name: 'Tab Cook',
+			email: 'tab@example.test',
+			householdId: 'shared-home-old'
+		};
+		const updatedUser: User = {
+			...staleUser,
+			householdId: 'starter-home-new'
+		};
+		const cleanBaseline = dataMod.createNewUserState();
+		cleanBaseline.pantry = [
+			{ id: 'lentils', name: 'Red lentils', quantity: 2, unit: 'cup', category: 'Grains' }
+		];
+		const updatedRemoteState = dataMod.createNewUserState();
+		updatedRemoteState.pantry = [
+			{ id: 'chickpeas', name: 'Chickpeas', quantity: 3, unit: 'can', category: 'Canned goods' }
+		];
+
+		api.user = staleUser;
+		api.kitchen = structuredClone(cleanBaseline);
+		api.online = true;
+		navigatorState.onLine = true;
+		api.kitchenLoaded = true;
+		api.initKitchenSyncForTest(staleUser, cleanBaseline, 'etag-clean-1');
+		api.ready = true;
+		// Let initial mount/user effects (such as the one-time /api/voice capability check) settle.
+		await new Promise((resolve) => setImmediate(resolve));
+
+		// 1. Clean tab flushKitchen() performs zero network calls.
+		let cleanFlushCalls = 0;
+		setFetch((async () => {
+			cleanFlushCalls += 1;
+			throw new Error('Clean flushKitchen must not issue network requests');
+		}) as typeof fetch);
+
+		await api.flushKitchen();
+		assert.equal(cleanFlushCalls, 0);
+
+		// 2. Stale leaveHousehold() attaches X-Flavorithm-* headers, resets syncing on 409, and reconciles to new household.
+		const seenCalls: Array<{
+			url: string;
+			method: string;
+			userId: string | null;
+			householdId: string | null;
+		}> = [];
+		setFetch((async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			const headers = new Headers(init?.headers);
+			seenCalls.push({
+				url,
+				method,
+				userId: headers.get('X-Flavorithm-User-Id'),
+				householdId: headers.get('X-Flavorithm-Household-Id')
+			});
+			if (url === '/api/household' && method === 'POST') {
+				return Response.json(
+					{
+						error: 'Your active account or household changed in another tab.',
+						code: 'identity_mismatch'
+					},
+					{ status: 409 }
+				);
+			}
+			if (url.includes('/api/auth') && method === 'GET') {
+				return Response.json({
+					user: updatedUser,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url === '/api/state' && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: updatedRemoteState,
+						userId: updatedUser.id,
+						householdId: updatedUser.householdId
+					}),
+					{
+						status: 200,
+						headers: { 'Content-Type': 'application/json', etag: '"etag-new-1"' }
+					}
+				);
+			}
+			if (url === '/api/household' && method === 'GET') {
+				return Response.json({
+					members: [
+						{ id: updatedUser.id, name: updatedUser.name, email: updatedUser.email, role: 'owner' }
+					],
+					invites: [],
+					canManage: true
+				});
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch);
+
+		api.modal = 'leave';
+		await api.leaveHousehold();
+		// Allow async reconnectKitchen() chain to settle.
+		for (let i = 0; i < 6; i += 1) {
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+
+		assert.equal(api.syncing, false);
+		assert.equal(seenCalls[0]?.url, '/api/household');
+		assert.equal(seenCalls[0]?.userId, staleUser.id);
+		assert.equal(seenCalls[0]?.householdId, 'shared-home-old');
+		// Auth discovery omits tab precondition headers so reconciliation always succeeds.
+		const authRefreshCall = seenCalls.find(
+			(call) => call.url.includes('/api/auth') && call.method === 'GET'
+		);
+		assert.ok(authRefreshCall);
+		assert.equal(authRefreshCall.userId, null);
+		assert.equal(api.user?.householdId, 'starter-home-new');
+		assert.equal(api.kitchen.pantry[0]?.name, 'Chickpeas');
+		assert.equal(api.modal, 'household');
+
+		// 3. Stale logout() receiving 409 resets syncing to false and reconciles to the active session user.
+		const secondUser: User = {
+			id: 'other-cook',
+			name: 'Other Cook',
+			email: 'other@example.test',
+			householdId: 'other-home'
+		};
+		api.initKitchenSyncForTest(updatedUser, updatedRemoteState, 'etag-new-1');
+		const logoutCalls: Array<{ url: string; method: string; userId: string | null }> = [];
+		setFetch((async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			const headers = new Headers(init?.headers);
+			logoutCalls.push({ url, method, userId: headers.get('X-Flavorithm-User-Id') });
+			if (url.includes('/api/auth') && method === 'POST') {
+				return Response.json(
+					{
+						error: 'Your active account or household changed in another tab.',
+						code: 'identity_mismatch'
+					},
+					{ status: 409 }
+				);
+			}
+			if (url.includes('/api/auth') && method === 'GET') {
+				return Response.json({
+					user: secondUser,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url === '/api/state' && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: dataMod.createNewUserState(),
+						userId: secondUser.id,
+						householdId: secondUser.householdId
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json', etag: '"etag-other"' } }
+				);
+			}
+			return Response.json({ ok: true });
+		}) as typeof fetch);
+
+		await api.logout();
+		for (let i = 0; i < 6; i += 1) {
+			await new Promise((resolve) => setImmediate(resolve));
+		}
+		assert.equal(api.syncing, false);
+		assert.equal(logoutCalls[0]?.url, '/api/auth');
+		assert.equal(logoutCalls[0]?.method, 'POST');
+		assert.equal(logoutCalls[0]?.userId, updatedUser.id);
+		assert.equal(api.user?.id, secondUser.id);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('VoiceCapture attaches tab identity headers on POST /api/voice and triggers identityMismatch on 409', async () => {
+	const originalFetch = globalThis.fetch;
+	const seenHeaders: Array<{ userId: string | null; householdId: string | null }> = [];
+	let mismatchCount = 0;
+	const errors: string[] = [];
+
+	globalThis.fetch = (async (_input, init) => {
+		const headers = new Headers(init?.headers);
+		seenHeaders.push({
+			userId: headers.get('X-Flavorithm-User-Id'),
+			householdId: headers.get('X-Flavorithm-Household-Id')
+		});
+		return Response.json(
+			{
+				error: 'Your active account or household changed in another tab.',
+				code: 'identity_mismatch'
+			},
+			{ status: 409 }
+		);
+	}) as typeof fetch;
+
+	try {
+		const capture = new voiceCaptureMod.VoiceCapture({
+			state: () => {},
+			text: () => {},
+			error: (msg) => errors.push(msg),
+			identity: () => ({ id: 'voice-user-1', householdId: 'voice-home-1' }),
+			identityMismatch: () => {
+				mismatchCount += 1;
+			}
+		});
+		const wav = new Blob([voiceCaptureMod.pcmWav(new Float32Array(160))], { type: 'audio/wav' });
+		(capture as unknown as { retainedAudio: Blob }).retainedAudio = wav;
+		await capture.retry({ provider: 'local', model: '', apiKey: '' });
+
+		assert.deepEqual(seenHeaders, [{ userId: 'voice-user-1', householdId: 'voice-home-1' }]);
+		assert.equal(mismatchCount, 1);
+		assert.equal(capture.hasRetainedAudio, true);
+		assert.match(errors[0] ?? '', /changed in another tab/i);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+test('unsaved recipes support edit promotion, askDeleteRecipe dialog copy, 250-recipe slot recovery, and starter deletion persistence', async () => {
+	// 1. SSR deleteRecipe dialog copy distinguishes unsaved kitchen removal from saved collection removal
+	const unsavedTarget = {
+		...makeRecipe('r-unsaved-del', 'Charred Broccoli Noodle Bowl'),
+		saved: false,
+		provenance: 'ai-generated' as const
+	};
+	const savedTarget = {
+		...makeRecipe('r-saved-del', 'Heirloom Tomato Galette'),
+		saved: true
+	};
+	const { html: unsavedDeleteHtml } = renderPlannerHtml((api) => {
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [unsavedTarget, savedTarget],
+			meals: [
+				{
+					id: 'm-unsaved-del',
+					date: '2026-11-24',
+					slot: 'Dinner',
+					recipeId: unsavedTarget.id,
+					servings: 2
+				}
+			]
+		};
+		api.askDeleteRecipe(unsavedTarget);
+	});
+	assert.match(unsavedDeleteHtml, /<h2>Delete recipe\?<\/h2>/);
+	assert.match(
+		unsavedDeleteHtml,
+		/Charred Broccoli Noodle Bowl will be removed from your kitchen\. This also removes 1 planned or cooked meal entries and your personal rating\./
+	);
+
+	const { html: savedDeleteHtml } = renderPlannerHtml((api) => {
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [unsavedTarget, savedTarget]
+		};
+		api.askDeleteRecipe(savedTarget);
+	});
+	assert.match(savedDeleteHtml, /<h2>Delete saved recipe\?<\/h2>/);
+	assert.match(savedDeleteHtml, /Heirloom Tomato Galette will be removed from your collection\./);
+
+	// 2. Reactive edit/delete at MAX_RECIPES = 250 and starter deletion persistence
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const initialStarterState = dataMod.createInitialState();
+		const starterUnsaved = initialStarterState.recipes.find((r) => !r.saved)!;
+		assert.ok(starterUnsaved);
+
+		// Build a 250-recipe kitchen containing starter recipes + unsaved AI entries up to MAX_RECIPES
+		const fillerCount = MAX_RECIPES - initialStarterState.recipes.length - 1;
+		const fillers = Array.from({ length: fillerCount }, (_, idx) => ({
+			...makeRecipe(`filler-${idx}`, `Filler Recipe ${idx}`),
+			saved: idx % 2 === 0
+		}));
+		const aiUnsaved: Recipe = {
+			...makeRecipe('ai-cap-250', 'Crispy Miso Eggplant'),
+			saved: false,
+			provenance: 'ai-generated',
+			rating: 4
+		};
+		api.kitchen = {
+			...initialStarterState,
+			recipes: [...initialStarterState.recipes, ...fillers, aiUnsaved],
+			meals: [
+				{
+					id: 'm-ai-cap',
+					date: '2026-11-25',
+					slot: 'Dinner',
+					recipeId: aiUnsaved.id,
+					servings: 2
+				}
+			],
+			shopping: [
+				{
+					id: 'shop-ai-unchecked',
+					name: 'eggplant',
+					quantity: 2,
+					unit: 'each',
+					checked: false,
+					sourceKey: `recipe:${aiUnsaved.id}`
+				}
+			],
+			preferences: {
+				...initialStarterState.preferences,
+				ratings: { [aiUnsaved.id]: 4 }
+			}
+		};
+		assert.equal(api.kitchen.recipes.length, MAX_RECIPES);
+		assert.throws(
+			() =>
+				recipeCollectionMod.insertRecipes(api.kitchen.recipes, [
+					makeRecipe('overflow-251', 'Overflow Dish')
+				]),
+			/250 recipes/
+		);
+
+		// Canceling editSavedRecipe on an unsaved starter recipe leaves it unsaved; saving promotes in place at 250
+		api.openRecipeDetail(starterUnsaved.id);
+		api.editSavedRecipe(starterUnsaved);
+		assert.equal(api.editingRecipe?.id, starterUnsaved.id);
+		api.closeRecipeEditor();
+		assert.equal(api.kitchen.recipes.find((r) => r.id === starterUnsaved.id)?.saved, false);
+
+		api.editSavedRecipe(starterUnsaved);
+		const promoteResult = api.saveEditedRecipe({
+			...starterUnsaved,
+			title: `${starterUnsaved.title} (Tweaked)`
+		});
+		assert.equal(promoteResult.status, 'saved');
+		assert.equal(api.kitchen.recipes.length, MAX_RECIPES);
+		assert.equal(api.kitchen.recipes.find((r) => r.id === starterUnsaved.id)?.saved, true);
+
+		// Pin Basil context to aiUnsaved, open deleteRecipe modal, verify unsaved reconciliation keeps modal open
+		await api.askBasilFromRecipe(aiUnsaved, 2);
+		assert.equal(api.pinnedButlerRecipeId, aiUnsaved.id);
+		api.openRecipeDetail(aiUnsaved.id);
+		api.askDeleteRecipe(aiUnsaved);
+		assert.equal(api.modal, 'deleteRecipe');
+		assert.equal(api.recipeToDelete?.id, aiUnsaved.id);
+
+		api.replaceKitchen({ ...api.kitchen, recipes: [...api.kitchen.recipes] });
+		svelteClient.flush();
+		assert.equal(api.modal, 'deleteRecipe');
+		assert.equal(api.recipeToDelete?.id, aiUnsaved.id);
+
+		// Confirming deletion clears meals, ratings, recipe: shopping scope, pinned Basil context, and frees slot #250
+		api.confirmDeleteRecipe();
+		assert.equal(api.modal, '');
+		assert.equal(api.selectedId, null);
+		assert.equal(api.recipeToDelete, null);
+		assert.equal(api.pinnedButlerRecipeId, undefined);
+		assert.equal(api.kitchen.recipes.length, MAX_RECIPES - 1);
+		assert.equal(
+			api.kitchen.recipes.some((r) => r.id === aiUnsaved.id),
+			false
+		);
+		assert.equal(
+			api.kitchen.meals.some((m) => m.recipeId === aiUnsaved.id),
+			false
+		);
+		assert.equal(
+			api.kitchen.shopping.some((s) => s.sourceKey === `recipe:${aiUnsaved.id}`),
+			false
+		);
+		assert.equal(api.kitchen.preferences.ratings?.[aiUnsaved.id], undefined);
+
+		const refilled = recipeCollectionMod.insertRecipes(api.kitchen.recipes, [
+			{
+				...makeRecipe('recovered-slot', 'Fresh Ginger Congee'),
+				saved: false,
+				provenance: 'ai-generated'
+			}
+		]);
+		assert.equal(refilled.length, MAX_RECIPES);
+		assert.equal(refilled[0]?.id, 'recovered-slot');
+
+		// Deleting another unsaved starter recipe persists across sanitizeKitchenState and backfillSampleData
+		const secondStarterUnsaved = api.kitchen.recipes.find(
+			(r) => !r.saved && initialStarterState.recipes.some((seed) => seed.id === r.id)
+		)!;
+		assert.ok(secondStarterUnsaved);
+		api.askDeleteRecipe(secondStarterUnsaved);
+		api.confirmDeleteRecipe();
+		assert.equal(
+			api.kitchen.recipes.some((r) => r.id === secondStarterUnsaved.id),
+			false
+		);
+
+		const sanitizedReload = guestMod.sanitizeKitchenState(JSON.parse(JSON.stringify(api.kitchen)));
+		assert.equal(
+			sanitizedReload.recipes.some((r) => r.id === secondStarterUnsaved.id),
+			false
+		);
+		const legacyUntagged = {
+			...sanitizedReload,
+			pantry: sanitizedReload.pantry.map(({ sample: _sample, ...rest }) => rest),
+			meals: sanitizedReload.meals.map(({ sample: _sample, ...rest }) => rest),
+			recipes: sanitizedReload.recipes.map(({ sampleSaved: _sampleSaved, ...rest }) => rest)
+		};
+		const backfilled = workflowsMod.backfillSampleData(legacyUntagged);
+		assert.equal(
+			backfilled.recipes.some((r) => r.id === secondStarterUnsaved.id),
+			false
+		);
 	} finally {
 		harness.dispose();
 	}

@@ -1,12 +1,18 @@
 import type { RequestHandler } from './$types';
-import { ApiError, assertSameOrigin, errorResponse } from '#lib/server/db.ts';
+import {
+	ApiError,
+	assertIdentityPreconditions,
+	assertSameOrigin,
+	errorResponse
+} from '#lib/server/db.ts';
 import { storeCover } from '#lib/server/recipe-covers.ts';
-import { MAX_COVER_BYTES } from '#lib/cover-upload.ts';
+import { MAX_COVER_BYTES } from '#lib/domain.ts';
 
-export const POST: RequestHandler = async ({ request, locals }) => {
+export const POST: RequestHandler = async ({ request, locals, url }) => {
 	try {
 		assertSameOrigin(request);
 		if (!locals.user) throw new ApiError(401, 'Sign in to upload a cover photo.');
+		assertIdentityPreconditions(locals.user, { request, url });
 		if (request.headers.get('content-type') !== 'image/jpeg')
 			throw new ApiError(400, 'Upload a JPEG cover photo.');
 		const reader = request.body?.getReader();
@@ -28,7 +34,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 			reader.releaseLock();
 		}
 		return Response.json({
-			image: await storeCover(locals.user.householdId, Buffer.concat(chunks))
+			image: await storeCover(locals.user.householdId, Buffer.concat(chunks), locals.user.id)
 		});
 	} catch (error) {
 		return errorResponse(error);

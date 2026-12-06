@@ -32,8 +32,10 @@ const ciWorkflowPath = resolve('.github/workflows/ci.yml');
 const securityWorkflowPath = resolve('.github/workflows/security.yml');
 const containerWorkflowPath = resolve('.github/workflows/container.yml');
 const dockerfilePath = resolve('Dockerfile');
+const composeOverridePath = resolve('deploy/skynet/compose.override.yml');
 const packageJsonPath = resolve('package.json');
 const agentsDocPath = resolve('AGENTS.md');
+const githubAutomationDocPath = resolve('docs/github-automation.md');
 const defaultSha = '0123456789abcdef0123456789abcdef01234567';
 const defaultRepository = 'sgerner/flavorithm';
 const testGithubToken = 'ghs_test_publish_gate_secret_token';
@@ -924,6 +926,139 @@ test('publish gate validates workflow_dispatch ref, commit_sha format, main ance
 	}
 });
 
+test('CI workflow runs unprefixed host smoke checks after npm run build and preserves hardened container smoke checks', () => {
+	const workflow = readFileSync(ciWorkflowPath, 'utf8');
+	const parsed = validateWorkflowYaml(workflow, '.github/workflows/ci.yml');
+
+	const topLevelEnv =
+		parsed.env && typeof parsed.env === 'object' ? (parsed.env as Record<string, unknown>) : {};
+	assert.equal(
+		topLevelEnv.FLAVORITHM_SMOKE_URL,
+		undefined,
+		'CI workflow must not set FLAVORITHM_SMOKE_URL at top level'
+	);
+
+	const jobs =
+		parsed.jobs && typeof parsed.jobs === 'object' ? (parsed.jobs as Record<string, unknown>) : {};
+	const verifyJob =
+		jobs.verify && typeof jobs.verify === 'object' ? (jobs.verify as Record<string, unknown>) : {};
+	const jobEnv =
+		verifyJob.env && typeof verifyJob.env === 'object'
+			? (verifyJob.env as Record<string, unknown>)
+			: {};
+	assert.equal(
+		jobEnv.FLAVORITHM_SMOKE_URL,
+		undefined,
+		'CI verify job must not set FLAVORITHM_SMOKE_URL at job level'
+	);
+
+	const steps = Array.isArray(verifyJob.steps)
+		? (verifyJob.steps as Array<Record<string, unknown>>)
+		: [];
+	const findStepIndex = (predicate: (step: Record<string, unknown>) => boolean): number =>
+		steps.findIndex(predicate);
+
+	const buildIndex = findStepIndex((step) => step.run === 'npm run build');
+	const hostSmokeIndex = findStepIndex((step) => step.run === 'npm run test:smoke');
+	const hostSsoIndex = findStepIndex((step) => step.run === 'npm run test:sso');
+	const dockerBuildIndex = findStepIndex(
+		(step) => step.run === 'docker build --tag flavorithm:ci .'
+	);
+	const readinessIndex = findStepIndex(
+		(step) => typeof step.run === 'string' && /\bnpm run readiness\b/.test(step.run)
+	);
+	const containerSmokeIndex = findStepIndex(
+		(step) =>
+			typeof step.run === 'string' &&
+			/FLAVORITHM_SMOKE_URL=http:\/\/127\.0\.0\.1:5187\s+npm run test:smoke/.test(step.run)
+	);
+	const containerSsoIndex = findStepIndex(
+		(step) =>
+			typeof step.run === 'string' &&
+			/FLAVORITHM_SMOKE_URL=http:\/\/127\.0\.0\.1:5188[\s\S]*?npm run test:sso/.test(step.run)
+	);
+
+	assert.notEqual(buildIndex, -1, 'expected npm run build step in ci.yml');
+	assert.equal(
+		hostSmokeIndex,
+		buildIndex + 1,
+		'unprefixed host npm run test:smoke must run immediately after npm run build'
+	);
+	assert.equal(
+		hostSsoIndex,
+		hostSmokeIndex + 1,
+		'unprefixed host npm run test:sso must run immediately after host npm run test:smoke'
+	);
+	assert.equal(
+		dockerBuildIndex,
+		hostSsoIndex + 1,
+		'host smoke checks must precede docker build --tag flavorithm:ci .'
+	);
+	assert.ok(readinessIndex > dockerBuildIndex, 'container readiness must run after docker build');
+	assert.ok(
+		containerSmokeIndex > readinessIndex,
+		'container HTTP smoke must run after container readiness'
+	);
+	assert.ok(
+		containerSsoIndex > containerSmokeIndex,
+		'container SSO smoke must run after container HTTP smoke'
+	);
+
+	for (const [label, stepIndex] of [
+		['host HTTP smoke', hostSmokeIndex],
+		['host SSO smoke', hostSsoIndex]
+	] as const) {
+		const step = steps[stepIndex] ?? {};
+		const stepEnv =
+			step.env && typeof step.env === 'object' ? (step.env as Record<string, unknown>) : {};
+		assert.equal(
+			stepEnv.FLAVORITHM_SMOKE_URL,
+			undefined,
+			`${label} step must not set FLAVORITHM_SMOKE_URL in step env`
+		);
+		assert.doesNotMatch(
+			String(step.run ?? ''),
+			/FLAVORITHM_SMOKE_URL/,
+			`${label} step must not prefix FLAVORITHM_SMOKE_URL`
+		);
+	}
+
+	assert.ok(
+		(workflow.match(/--read-only/g) ?? []).length >= 3,
+		'CI readiness, HTTP smoke, and SSO smoke must all run in --read-only containers'
+	);
+	assert.ok(
+		(workflow.match(/--cap-drop ALL/g) ?? []).length >= 3,
+		'CI readiness, HTTP smoke, and SSO smoke must all drop Linux capabilities'
+	);
+	assert.ok(
+		(workflow.match(/--security-opt no-new-privileges:true/g) ?? []).length >= 3,
+		'CI readiness, HTTP smoke, and SSO smoke must all enforce no-new-privileges'
+	);
+
+	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
+	const agentsLines = agentsDoc.split(/\r?\n/);
+	const smokeDocLine = agentsLines.find((line) => line.startsWith('6. `npm run test:smoke`')) ?? '';
+	const ssoDocLine = agentsLines.find((line) => line.startsWith('7. `npm run test:sso`')) ?? '';
+	const dockerDocLine =
+		agentsLines.find((line) => line.startsWith('8. `docker build --tag flavorithm:ci .`')) ?? '';
+	assert.match(smokeDocLine, /\.github\/workflows\/ci\.yml[\s\S]*before `docker build`/);
+	assert.match(ssoDocLine, /\.github\/workflows\/ci\.yml[\s\S]*before `docker build`/);
+	assert.match(dockerDocLine, /\.github\/workflows\/ci\.yml[\s\S]*`FLAVORITHM_SMOKE_URL`/);
+
+	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
+	const ciAutomationParagraph = automationDoc.split(/\r?\n\r?\n/)[1] ?? '';
+	assert.match(ciAutomationParagraph, /\.github\/workflows\/ci\.yml/);
+	assert.match(
+		ciAutomationParagraph,
+		/`npm run test:smoke`[\s\S]*`npm run test:sso`[\s\S]*`\.\/build\/handler\.js`[\s\S]*before `docker build`/
+	);
+	assert.match(
+		ciAutomationParagraph,
+		/hardened[\s\S]*`flavorithm:ci`[\s\S]*`FLAVORITHM_SMOKE_URL`/
+	);
+});
+
 test('container workflow filters gate and publish, supports workflow_dispatch recovery, and isolates write permissions', () => {
 	const workflow = readFileSync(containerWorkflowPath, 'utf8');
 	assert.match(workflow, /workflows:\s*\[CI,\s*Security\]/);
@@ -1587,6 +1722,7 @@ test('security workflow projects Svelte components to TypeScript before CodeQL i
 	const setupNodeIdx = codeqlJob.indexOf('uses: actions/setup-node@');
 	const nodeVersionMatch = codeqlJob.match(/node-version:\s*24\b/);
 	const npmCiIdx = codeqlJob.indexOf('run: npm ci --ignore-scripts');
+	const svelteKitSyncIdx = codeqlJob.indexOf('run: npx svelte-kit sync');
 	const projectIdx = codeqlJob.indexOf('run: node scripts/project-svelte-for-codeql.mjs');
 	const initIdx = codeqlJob.indexOf('uses: github/codeql-action/init@');
 	const analyzeIdx = codeqlJob.indexOf('uses: github/codeql-action/analyze@');
@@ -1595,8 +1731,12 @@ test('security workflow projects Svelte components to TypeScript before CodeQL i
 	assert.ok(nodeVersionMatch, 'Expected codeql job to use node-version: 24');
 	assert.ok(npmCiIdx > setupNodeIdx, 'Expected npm ci --ignore-scripts after setup-node');
 	assert.ok(
-		projectIdx > npmCiIdx,
-		'Expected scripts/project-svelte-for-codeql.mjs to run after npm ci --ignore-scripts'
+		svelteKitSyncIdx > npmCiIdx,
+		'Expected npx svelte-kit sync after npm ci --ignore-scripts'
+	);
+	assert.ok(
+		projectIdx > svelteKitSyncIdx,
+		'Expected scripts/project-svelte-for-codeql.mjs to run after npx svelte-kit sync'
 	);
 	assert.ok(
 		initIdx > projectIdx,
@@ -1625,6 +1765,113 @@ test('security workflow and AGENTS.md audit the full lockfile at high severity w
 	assert.doesNotMatch(
 		agentsDoc,
 		/npm audit[^\n]*(?:--omit(?:=|\s+)dev|--production|--only(?:=|\s+)prod)/
+	);
+});
+
+test('CI workflow builds flavorithm-updater:ci, smoke-tests update.sh in a hardened socketless container, and stays aligned with AGENTS.md and docs/github-automation.md', () => {
+	const ciDoc = validateWorkflowYaml(
+		readFileSync(ciWorkflowPath, 'utf8'),
+		'.github/workflows/ci.yml'
+	);
+	const jobs = ciDoc.jobs as Record<string, { steps?: Array<{ name?: string; run?: string }> }>;
+	const steps = jobs.verify?.steps ?? [];
+
+	const updaterBuildIdx = steps.findIndex((step) =>
+		(step.run ?? '').includes(
+			'docker build --file deploy/skynet/Dockerfile.updater --tag flavorithm-updater:ci deploy/skynet'
+		)
+	);
+	assert.notEqual(
+		updaterBuildIdx,
+		-1,
+		'Expected CI workflow to build flavorithm-updater:ci from deploy/skynet/Dockerfile.updater with deploy/skynet context'
+	);
+
+	const updaterSmokeIdx = steps.findIndex((step) =>
+		(step.run ?? '').includes('/bin/sh /app/deploy/skynet/update.sh')
+	);
+	assert.notEqual(
+		updaterSmokeIdx,
+		-1,
+		'Expected CI workflow to smoke-test /app/deploy/skynet/update.sh in flavorithm-updater:ci'
+	);
+	assert.ok(
+		updaterSmokeIdx > updaterBuildIdx,
+		'Updater smoke test must run after building flavorithm-updater:ci'
+	);
+
+	const smokeRun = steps[updaterSmokeIdx]?.run ?? '';
+	assert.doesNotMatch(
+		smokeRun,
+		/\/var\/run\/docker\.sock/,
+		'Updater CI smoke test must not mount /var/run/docker.sock'
+	);
+
+	const composeOverride = readFileSync(composeOverridePath, 'utf8');
+	assert.ok(composeOverride.includes('read_only: true'));
+	assert.ok(composeOverride.includes('/tmp:rw,noexec,nosuid,size=32m'));
+	assert.ok(composeOverride.includes('/root/.docker:rw,noexec,nosuid,size=32m,mode=0700'));
+	assert.ok(composeOverride.includes('DAC_OVERRIDE'));
+	assert.ok(composeOverride.includes('FOWNER'));
+	assert.ok(composeOverride.includes('no-new-privileges:true'));
+
+	for (const requiredFragment of [
+		'--init',
+		'--network host',
+		'--read-only',
+		'--tmpfs /tmp:rw,noexec,nosuid,size=32m',
+		'--tmpfs /root/.docker:rw,noexec,nosuid,size=32m,mode=0700',
+		'--cap-drop ALL',
+		'--cap-add DAC_OVERRIDE',
+		'--cap-add FOWNER',
+		'--security-opt no-new-privileges:true',
+		'flavorithm-updater:ci',
+		'/bin/sh /app/deploy/skynet/update.sh',
+		'docker --version',
+		'docker compose version',
+		'git --version',
+		'curl --version',
+		'jq --version',
+		'exec /usr/local/bin/docker "$@"',
+		'GIT_CONFIG_KEY_0=url./origin.git.insteadOf',
+		'Flavorithm updated successfully',
+		'/state/deployed-state',
+		'trap cleanup EXIT'
+	]) {
+		assert.ok(
+			smokeRun.includes(requiredFragment),
+			`Expected CI updater smoke step to include '${requiredFragment}'`
+		);
+	}
+
+	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
+	const agentsLines = agentsDoc.split(/\r?\n/);
+	const containerStepLine = agentsLines.find((line) => line.startsWith('8. ')) ?? '';
+	const dockerAvailabilityLine =
+		agentsLines.find((line) => line.startsWith('- Docker availability:')) ?? '';
+	assert.ok(
+		containerStepLine.includes(
+			'`docker build --file deploy/skynet/Dockerfile.updater --tag flavorithm-updater:ci deploy/skynet`'
+		),
+		'Expected AGENTS.md step 8 to document flavorithm-updater:ci build command'
+	);
+	assert.ok(
+		containerStepLine.includes('`deploy/skynet/update.sh`') &&
+			containerStepLine.includes('`flavorithm-updater:ci`'),
+		'Expected AGENTS.md step 8 to document hardened flavorithm-updater:ci smoke check'
+	);
+	assert.ok(
+		dockerAvailabilityLine.includes(
+			'`docker build --file deploy/skynet/Dockerfile.updater --tag flavorithm-updater:ci deploy/skynet`'
+		),
+		'Expected AGENTS.md Docker availability note to mention flavorithm-updater:ci'
+	);
+
+	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
+	assert.ok(
+		automationDoc.includes('`flavorithm-updater:ci`') &&
+			automationDoc.includes('`deploy/skynet/update.sh`'),
+		'Expected docs/github-automation.md to document flavorithm-updater:ci build and update.sh smoke check'
 	);
 });
 
@@ -1867,6 +2114,27 @@ test('Dependabot validator enforces YAML validity, schedule policies, tracked ta
 				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      all-dev:\n        dependency-type: development\n        patterns: ['*']"
 			),
 			expectedError: /all-dev.*exclude-patterns/
+		},
+		{
+			label: 'wildcard pattern added to groups.formatters.patterns',
+			yaml: liveDependabot.replace(
+				"      formatters:\n        patterns: ['prettier*']",
+				"      formatters:\n        patterns: ['prettier*', '*']"
+			),
+			expectedError: /groups\.formatters\.patterns/
+		},
+		{
+			label: 'non-prettier pattern added to groups.formatters.patterns',
+			yaml: liveDependabot.replace(
+				"      formatters:\n        patterns: ['prettier*']",
+				"      formatters:\n        patterns: ['prettier*', 'eslint*']"
+			),
+			expectedError: /groups\.formatters\.patterns/
+		},
+		{
+			label: 'path traversal in Dependabot directory',
+			yaml: liveDependabot.replace('directory: /deploy/skynet', 'directory: /deploy/../skynet'),
+			expectedError: /directory paths must start with '\/' without '\.\.' traversal/
 		}
 	];
 
@@ -1876,6 +2144,22 @@ test('Dependabot validator enforces YAML validity, schedule policies, tracked ta
 			mutation.expectedError,
 			`Expected Dependabot validator to reject ${mutation.label}`
 		);
+	}
+
+	assert.doesNotThrow(() =>
+		validateDependabotYaml(liveDependabot, '.github/dependabot.yml', { rootDir: resolve('.') })
+	);
+	const emptyDependabotRoot = mkdtempSync(join(tmpdir(), 'flavorithm-dependabot-root-'));
+	try {
+		assert.throws(
+			() =>
+				validateDependabotYaml(liveDependabot, '.github/dependabot.yml', {
+					rootDir: emptyDependabotRoot
+				}),
+			/directory '\/deploy\/skynet' does not exist/
+		);
+	} finally {
+		rmSync(emptyDependabotRoot, { recursive: true, force: true });
 	}
 });
 
@@ -1897,6 +2181,61 @@ test('workflow validator enforces YAML validity, repo CI security policies, and 
 	const withBenignUpstreamKeys = `${liveCi}\nrun-name: CI #${'${{ github.run_number }}'}\ndefaults:\n  run:\n    shell: bash\n`;
 	assert.doesNotThrow(() =>
 		validateWorkflowYaml(withBenignUpstreamKeys, '.github/workflows/ci.yml')
+	);
+
+	assert.doesNotThrow(() =>
+		validateWorkflowYaml(
+			liveCi.replace('    runs-on: ubuntu-24.04', '    runs-on: [ubuntu-24.04]'),
+			'.github/workflows/ci.yml'
+		)
+	);
+	assert.doesNotThrow(() =>
+		validateWorkflowYaml(
+			liveCi.replace(
+				'    runs-on: ubuntu-24.04',
+				'    runs-on:\n      group: ubuntu-runners\n      labels: [ubuntu-24.04]'
+			),
+			'.github/workflows/ci.yml'
+		)
+	);
+	assert.doesNotThrow(() =>
+		validateWorkflowYaml(
+			[
+				'name: Diamond DAG',
+				'on: push',
+				'permissions:',
+				'  contents: read',
+				'concurrency:',
+				'  group: dag-${{ github.run_id }}',
+				'  cancel-in-progress: true',
+				'jobs:',
+				'  base:',
+				'    runs-on: ubuntu-24.04',
+				'    timeout-minutes: 5',
+				'    steps:',
+				'      - run: echo base',
+				'  left:',
+				'    needs: base',
+				'    runs-on: ubuntu-24.04',
+				'    timeout-minutes: 5',
+				'    steps:',
+				'      - run: echo left',
+				'  right:',
+				'    needs: base',
+				'    runs-on: ubuntu-24.04',
+				'    timeout-minutes: 5',
+				'    steps:',
+				'      - run: echo right',
+				'  join:',
+				'    needs: [left, right]',
+				'    runs-on: ubuntu-24.04',
+				'    timeout-minutes: 5',
+				'    steps:',
+				'      - run: echo join',
+				''
+			].join('\n'),
+			'.github/workflows/dag.yml'
+		)
 	);
 
 	const rejectedWorkflowMutations: Array<{
@@ -1998,6 +2337,155 @@ test('workflow validator enforces YAML validity, repo CI security policies, and 
 				'        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        run: echo invalid'
 			),
 			expectedError: /must define either 'uses' or 'run', not both/
+		},
+		{
+			label: 'job permissions write-all string shorthand',
+			yaml: liveContainer.replace(
+				'    permissions:\n      contents: read\n      actions: read\n      packages: read',
+				'    permissions: write-all'
+			),
+			expectedError: /permissions must be a mapping object/
+		},
+		{
+			label: 'job permissions read-all string shorthand',
+			yaml: liveContainer.replace(
+				'    permissions:\n      contents: read\n      actions: read\n      packages: read',
+				'    permissions: read-all'
+			),
+			expectedError: /permissions must be a mapping object/
+		},
+		{
+			label: 'unauthorized job contents: write scope',
+			yaml: liveContainer.replace('      contents: read', '      contents: write'),
+			expectedError: /permission 'contents: write' is not allowed/
+		},
+		{
+			label: 'unauthorized job id-token: write scope',
+			yaml: liveContainer.replace('      packages: read', '      id-token: write'),
+			expectedError: /permission 'id-token: write' is not allowed/
+		},
+		{
+			label: 'security-events: write on non-codeql job',
+			yaml: liveSecurity.replace(
+				'  audit:\n    runs-on: ubuntu-24.04',
+				'  audit:\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n      security-events: write'
+			),
+			expectedError: /security-events: write is restricted to the 'codeql' job/
+		},
+		{
+			label: 'pull_request_target in mapping on block',
+			yaml: liveCi.replace('  pull_request:\n', '  pull_request_target:\n'),
+			expectedError: /pull_request_target/
+		},
+		{
+			label: 'pull_request_target as string on trigger',
+			yaml: liveCi.replace(
+				'on:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n  workflow_dispatch:',
+				'on: pull_request_target'
+			),
+			expectedError: /pull_request_target/
+		},
+		{
+			label: 'pull_request_target in array on trigger',
+			yaml: liveCi.replace(
+				'on:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n  workflow_dispatch:',
+				'on: [push, pull_request_target]'
+			),
+			expectedError: /pull_request_target/
+		},
+		{
+			label: 'inline ${{ expression in step.run',
+			yaml: liveCi.replace(
+				'run: npm test',
+				'run: echo "${{ github.event.pull_request.title }}" && npm test'
+			),
+			expectedError: /run script must not inline '\$\{\{'/
+		},
+		{
+			label: 'missing job runs-on',
+			yaml: liveCi.replace('    runs-on: ubuntu-24.04\n', ''),
+			expectedError: /runs-on/
+		},
+		{
+			label: 'empty job runs-on label list',
+			yaml: liveCi.replace('    runs-on: ubuntu-24.04', '    runs-on: []'),
+			expectedError: /runs-on/
+		},
+		{
+			label: 'empty job runs-on mapping',
+			yaml: liveCi.replace('    runs-on: ubuntu-24.04', '    runs-on: {}'),
+			expectedError: /runs-on/
+		},
+		{
+			label: '2-job circular needs cycle',
+			yaml: liveContainer.replace('  gate:\n', '  gate:\n    needs: publish\n'),
+			expectedError: /circular job dependency detected in needs/
+		},
+		{
+			label: '3-job circular needs cycle',
+			yaml: [
+				'name: Cycle 3',
+				'on: push',
+				'permissions:',
+				'  contents: read',
+				'concurrency:',
+				'  group: cycle-${{ github.run_id }}',
+				'  cancel-in-progress: true',
+				'jobs:',
+				'  alpha:',
+				'    needs: gamma',
+				'    runs-on: ubuntu-24.04',
+				'    timeout-minutes: 5',
+				'    steps:',
+				'      - run: echo alpha',
+				'  beta:',
+				'    needs: alpha',
+				'    runs-on: ubuntu-24.04',
+				'    timeout-minutes: 5',
+				'    steps:',
+				'      - run: echo beta',
+				'  gamma:',
+				'    needs: beta',
+				'    runs-on: ubuntu-24.04',
+				'    timeout-minutes: 5',
+				'    steps:',
+				'      - run: echo gamma',
+				''
+			].join('\n'),
+			expectedError: /circular job dependency detected in needs/
+		},
+		{
+			label: 'npm install in step.run',
+			yaml: liveCi.replace('run: npm ci --ignore-scripts', 'run: npm install --ignore-scripts'),
+			expectedError: /'npm install' is prohibited/
+		},
+		{
+			label: 'npm i shorthand in step.run',
+			yaml: liveCi.replace('run: npm ci --ignore-scripts', 'run: npm i'),
+			expectedError: /'npm i' is prohibited/
+		},
+		{
+			label: 'npm add shorthand in step.run',
+			yaml: liveCi.replace('run: npm ci --ignore-scripts', 'run: npm add zod'),
+			expectedError: /'npm add' is prohibited/
+		},
+		{
+			label: 'npm --prefix install in step.run',
+			yaml: liveCi.replace('run: npm ci --ignore-scripts', 'run: npm --prefix ./sub install'),
+			expectedError: /'npm install' is prohibited/
+		},
+		{
+			label: 'local ./ action with @ ref suffix',
+			yaml: liveCi.replace('        run: npm test', '        uses: ./.github/actions/local@v1'),
+			expectedError: /local action.*must not include an '@' ref suffix/
+		},
+		{
+			label: 'local ./ action with .. traversal',
+			yaml: liveCi.replace(
+				'        run: npm test',
+				'        uses: ./.github/actions/../../outside'
+			),
+			expectedError: /local action.*without '\.\.' traversal/
 		}
 	];
 
@@ -2075,7 +2563,146 @@ test('verify-github-configs rejects missing files, misplaced packages: write, an
 		});
 		assert.equal(failedCli.status, 1);
 		assert.match(failedCli.stderr, /\.github\/workflows\/broken\.yml/);
+		rmSync(join(workflowsDir, 'broken.yml'));
+
+		writeFileSync(
+			join(workflowsDir, 'rogue-security.yml'),
+			readFileSync(securityWorkflowPath, 'utf8'),
+			'utf8'
+		);
+		assert.throws(
+			() => verifyGithubConfigs({ rootDir: tempRoot }),
+			/rogue-security\.yml.*security-events: write is only permitted in \.github\/workflows\/security\.yml/
+		);
+		const rogueSecurityCli = spawnSync(
+			process.execPath,
+			[githubConfigsScriptPath, '--root', tempRoot],
+			{ encoding: 'utf8' }
+		);
+		assert.equal(rogueSecurityCli.status, 1);
+		assert.match(rogueSecurityCli.stderr, /security-events: write is only permitted/);
+		rmSync(join(workflowsDir, 'rogue-security.yml'));
+
+		const localActionCi = `${readFileSync(ciWorkflowPath, 'utf8')}      - name: Run local action\n        uses: ./.github/actions/local-check\n`;
+		writeFileSync(join(workflowsDir, 'ci.yml'), localActionCi, 'utf8');
+		assert.throws(
+			() => verifyGithubConfigs({ rootDir: tempRoot }),
+			/local action directory '\.\/\.github\/actions\/local-check' does not exist/
+		);
+		const missingActionCli = spawnSync(
+			process.execPath,
+			[githubConfigsScriptPath, '--root', tempRoot],
+			{ encoding: 'utf8' }
+		);
+		assert.equal(missingActionCli.status, 1);
+		assert.match(
+			missingActionCli.stderr,
+			/local action directory '\.\/\.github\/actions\/local-check' does not exist/
+		);
+
+		mkdirSync(join(githubDir, 'actions', 'local-check'), { recursive: true });
+		assert.throws(
+			() => verifyGithubConfigs({ rootDir: tempRoot }),
+			/\.github\/dependabot\.yml.*directory '\/deploy\/skynet' does not exist/
+		);
+		const missingDependabotDirCli = spawnSync(
+			process.execPath,
+			[githubConfigsScriptPath, '--root', tempRoot],
+			{ encoding: 'utf8' }
+		);
+		assert.equal(missingDependabotDirCli.status, 1);
+		assert.match(missingDependabotDirCli.stderr, /directory '\/deploy\/skynet' does not exist/);
+
+		mkdirSync(join(tempRoot, 'deploy', 'skynet'), { recursive: true });
+		writeFileSync(
+			join(workflowsDir, 'container.yml'),
+			readFileSync(containerWorkflowPath, 'utf8'),
+			'utf8'
+		);
+		writeFileSync(
+			join(workflowsDir, 'security.yml'),
+			readFileSync(securityWorkflowPath, 'utf8'),
+			'utf8'
+		);
+		const validResult = verifyGithubConfigs({ rootDir: tempRoot });
+		assert.equal(validResult.dependabotFile, '.github/dependabot.yml');
+		assert.deepEqual(validResult.workflowFiles, [
+			'.github/workflows/ci.yml',
+			'.github/workflows/container.yml',
+			'.github/workflows/security.yml'
+		]);
+		const validCli = spawnSync(process.execPath, [githubConfigsScriptPath, '--root', tempRoot], {
+			encoding: 'utf8'
+		});
+		assert.equal(validCli.status, 0, validCli.stderr);
+		assert.equal(validCli.stderr, '');
 	} finally {
 		rmSync(tempRoot, { recursive: true, force: true });
 	}
+});
+
+test('verifyPublishGates arms request timeouts after synchronous fetch initialization so cold dispatch does not spuriously retry', async () => {
+	const { verifyPublishGates } = await import('../scripts/verify-publish-gates.mjs');
+	let calls = 0;
+	const coldFetchImpl: typeof fetch = (input, init) => {
+		calls += 1;
+		if (calls === 1) {
+			const end = Date.now() + 45;
+			while (Date.now() < end) {
+				// Simulate Node 24's synchronous lazyUndici() cold-start module load before dispatch.
+			}
+		}
+		if (init?.signal?.aborted) {
+			return Promise.reject(init.signal.reason);
+		}
+		const url = String(input);
+		const buildResponse = (): Response => {
+			if (url.includes('/actions/runs')) {
+				return new Response(
+					JSON.stringify({
+						total_count: 2,
+						workflow_runs: [makeRun('CI'), makeRun('Security')]
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (url.includes('/token')) {
+				return new Response(JSON.stringify({ token: testRegistryToken }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' }
+				});
+			}
+			return new Response(JSON.stringify({ errors: [{ code: 'MANIFEST_UNKNOWN' }] }), {
+				status: 404,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		};
+		return new Promise<Response>((resolveResponse, rejectResponse) => {
+			const onAbort = () => rejectResponse(init?.signal?.reason);
+			init?.signal?.addEventListener('abort', onAbort, { once: true });
+			setTimeout(() => {
+				init?.signal?.removeEventListener('abort', onAbort);
+				if (init?.signal?.aborted) {
+					rejectResponse(init.signal.reason);
+					return;
+				}
+				resolveResponse(buildResponse());
+			}, 2);
+		});
+	};
+
+	const result = await verifyPublishGates({
+		env: {
+			GITHUB_TOKEN: testGithubToken,
+			GITHUB_REPOSITORY: defaultRepository,
+			GITHUB_ACTOR: 'sgerner',
+			GITHUB_EVENT_NAME: 'workflow_run',
+			PUBLISH_GATE_REQUEST_TIMEOUT_MS: '25',
+			PUBLISH_GATE_RETRY_BASE_DELAY_MS: '5'
+		},
+		event: buildEvent(),
+		fetchImpl: coldFetchImpl
+	});
+	assert.equal(result.ready, true);
+	assert.equal(calls, 3, 'cold synchronous fetch setup must not consume requestTimeoutMs');
 });

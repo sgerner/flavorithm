@@ -394,7 +394,7 @@
 			<Plus size={18} /><input
 				data-shopping-quick-add
 				aria-label="Add shopping item"
-				placeholder="Anything else for the basket?"
+				placeholder="Add shopping item…"
 				maxlength="2000"
 				bind:value={shoppingText}
 				oninput={() => {

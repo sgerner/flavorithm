@@ -1,43 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
 import * as svelte from 'svelte';
-import * as svelteAnimate from 'svelte/animate';
 import { compile, parse, type AST } from 'svelte/compiler';
 import { render } from 'svelte/server';
-import ts from 'typescript';
-import * as actionLabelsMod from '../src/lib/action-labels.ts';
-import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
-import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
-import * as butlerActionsMod from '../src/lib/butler-actions.ts';
-import * as butlerMod from '../src/lib/butler.ts';
-import * as butlerChatMod from '../src/lib/butler-chat.ts';
-import * as syncMod from '../src/lib/client-sync.ts';
-import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
-import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
-import * as discoveryMod from '../src/lib/discovery.ts';
-import * as domainMod from '../src/lib/domain.ts';
-import * as focusMod from '../src/lib/focus.ts';
-import * as guestMod from '../src/lib/guest-storage.ts';
-import * as importSessionMod from '../src/lib/import-session.ts';
-import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
-import * as listEditorsMod from '../src/lib/list-editors.ts';
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
-import * as plannerMod from '../src/lib/planner.ts';
-import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
-import * as coverMod from '../src/lib/recipe-cover.ts';
-import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
-import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
-import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
-import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
-import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
-import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
-import * as voiceConfigMod from '../src/lib/voice-config.ts';
 import {
 	accessibleName,
 	accessibleText,
@@ -48,90 +17,69 @@ import {
 	visibleText,
 	type HtmlElement
 } from './helpers/html-aria.ts';
-
-const nodeRequire = createRequire(import.meta.url);
-const svelteClient = nodeRequire('svelte/internal/client') as Record<string, unknown>;
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-
-function readRepoFile(relativePath: string): string {
-	return readFileSync(new URL(`../${relativePath}`, import.meta.url), 'utf8');
-}
+import {
+	compileSvelteServer,
+	componentModule,
+	createPageModulePreset,
+	injectScriptHook,
+	loadSvelteServerComponent,
+	noopComponentModule,
+	readRepoFile,
+	type ServerComponent
+} from './helpers/svelte-vm-registry.ts';
 
 function compileServerComponent(source: string, filename: string): string {
-	const compiled = compile(source, { filename, generate: 'server' });
-	assert.equal(
-		compiled.warnings.length,
-		0,
-		`expected 0 Svelte compiler warnings for ${filename}, got: ${JSON.stringify(compiled.warnings)}`
-	);
-	return ts.transpileModule(compiled.js.code, {
-		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-	}).outputText;
+	return compileSvelteServer(source, filename);
 }
 
 function loadServerComponent(
 	serverJs: string,
 	modMap: Record<string, unknown>,
 	extraGlobals: Record<string, unknown> = {}
-): any {
-	const exports: { default?: any } = {};
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
-			}
-			if (id.startsWith('#lib/')) {
-				return nodeRequire(
-					new URL(`../src/lib/${id.slice('#lib/'.length)}`, import.meta.url).pathname
-				);
-			}
-			throw new Error(`Unexpected SSR dependency ${id}`);
+): ServerComponent {
+	return loadSvelteServerComponent(
+		serverJs,
+		modMap,
+		{
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			Promise,
+			URL,
+			Response,
+			Request,
+			crypto,
+			console,
+			encodeURIComponent,
+			decodeURIComponent,
+			setTimeout,
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			localStorage: {
+				getItem: () => null,
+				setItem: () => {},
+				removeItem: () => {},
+				clear: () => {}
+			},
+			window: { location: { assign: () => {}, reload: () => {} } },
+			navigator: { onLine: true },
+			...extraGlobals
 		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		RangeError,
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		console,
-		encodeURIComponent,
-		decodeURIComponent,
-		setTimeout,
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		localStorage: {
-			getItem: () => null,
-			setItem: () => {},
-			removeItem: () => {},
-			clear: () => {}
-		},
-		window: { location: { assign: () => {}, reload: () => {} } },
-		navigator: { onLine: true },
-		...extraGlobals
-	};
-	sandbox.globalThis = sandbox;
-	runInNewContext(serverJs, sandbox);
-	return exports.default;
+		'aria-controls SSR'
+	);
 }
-
-const noopComponent = () => {};
-const iconProxy = new Proxy({}, { get: () => noopComponent });
 
 const toggleSource = readRepoFile('src/lib/components/ToggleButton.svelte');
 const disclosureSource = readRepoFile('src/lib/components/DisclosureButton.svelte');
@@ -142,45 +90,19 @@ const formFieldSource = readRepoFile('src/lib/components/FormField.svelte');
 const pantryViewSource = readRepoFile('src/lib/components/PantryView.svelte');
 const shoppingViewSource = readRepoFile('src/lib/components/ShoppingView.svelte');
 
-const coreModMap: Record<string, unknown> = {
-	svelte,
-	'svelte/animate': svelteAnimate,
-	'svelte/internal/client': svelteClient,
-	'svelte/internal/disclose-version': {},
-	'svelte/internal/server': svelteServer,
-	'@lucide/svelte': iconProxy,
-	'#lib/action-labels.ts': actionLabelsMod,
-	'#lib/aria-labels.ts': ariaLabelsMod,
-	'#lib/domain.ts': domainMod,
-	'#lib/focus.ts': {
-		...focusMod,
-		activeFocusedElement: () => null,
-		focusTrap: () => ({}),
-		busyAction: () => ({}),
-		focusHandoff: () => ({})
+const coreModMap: Record<string, unknown> = createPageModulePreset(
+	{
+		svelte,
+		'#lib/search-picker.ts': searchPickerMod
 	},
-	'#lib/kitchen-workflows.ts': workflowsMod,
-	'#lib/list-editors.ts': listEditorsMod,
-	'#lib/recipe-collection.ts': recipeCollectionMod,
-	'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
-	'#lib/motion.ts': {
-		backdropMotion: () => ({}),
-		dialogMotion: () => ({}),
-		revealMotion: () => ({}),
-		fadeMotion: () => ({}),
-		motionDuration: () => 0,
-		prefersReducedMotion: () => true
-	}
-};
+	{ mode: 'server' }
+);
 
 const DialogCloseButtonServer = loadServerComponent(
 	compileServerComponent(dialogCloseSource, 'DialogCloseButton.svelte'),
 	coreModMap
 );
-coreModMap['#lib/components/DialogCloseButton.svelte'] = {
-	__esModule: true,
-	default: DialogCloseButtonServer
-};
+coreModMap['#lib/components/DialogCloseButton.svelte'] = componentModule(DialogCloseButtonServer);
 
 const ToggleButtonServer = loadServerComponent(
 	compileServerComponent(toggleSource, 'ToggleButton.svelte'),
@@ -205,9 +127,9 @@ const FormFieldServer = loadServerComponent(
 
 const baseModMap: Record<string, unknown> = {
 	...coreModMap,
-	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialogServer },
-	'#lib/components/MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
-	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer }
+	'#lib/components/ModalDialog.svelte': componentModule(ModalDialogServer),
+	'#lib/components/MobileDrawer.svelte': componentModule(MobileDrawerServer),
+	'#lib/components/FormField.svelte': componentModule(FormFieldServer)
 };
 
 const PantryViewServer = loadServerComponent(
@@ -333,11 +255,8 @@ test('RecipeDetail renders ToggleButton cooking steps with invariant zero-padded
 		compileServerComponent(detailSource, 'RecipeDetail.svelte'),
 		{
 			...baseModMap,
-			'#lib/recipe-cover.ts': coverMod,
-			'#lib/recipe-draft.ts': recipeDraftMod,
-			'#lib/recipe-detail.ts': recipeDetailMod,
-			'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
-			'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
+			'#lib/components/StatusRegion.svelte': noopComponentModule,
+			'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer)
 		}
 	);
 
@@ -376,6 +295,8 @@ test('RecipeDetail renders ToggleButton cooking steps with invariant zero-padded
 		edit: () => {},
 		remove: () => {},
 		toggleHidden: () => {},
+		filterByCuisine: () => {},
+		filterByTag: () => {},
 		busy: false
 	};
 
@@ -483,6 +404,43 @@ test('RecipeDetail renders ToggleButton cooking steps with invariant zero-padded
 	)[0];
 	assert.ok(staticHiddenBadge, 'expected static <li class="recipe-badge">Hidden</li>');
 	assert.equal(visibleText(staticHiddenBadge), 'Hidden');
+
+	// Omitting filterByCuisine and filterByTag renders static non-interactive span pills without aria-pressed
+	const staticBadgesDoc = parseHtml(
+		render(RecipeDetailServer, {
+			props: {
+				...baseProps,
+				filterByCuisine: undefined,
+				filterByTag: undefined
+			}
+		}).body
+	);
+	assertUniqueIds(staticBadgesDoc);
+	assert.equal(
+		queryAll(staticBadgesDoc, (el) => el.tag === 'button' && hasClass(el, 'cuisine-badge')).length,
+		0
+	);
+	assert.equal(
+		queryAll(staticBadgesDoc, (el) => el.tag === 'button' && hasClass(el, 'recipe-badge')).length,
+		0
+	);
+	const staticCuisineSpan = queryAll(
+		staticBadgesDoc,
+		(el) => el.tag === 'span' && hasClass(el, 'cuisine-badge')
+	)[0];
+	assert.ok(
+		staticCuisineSpan,
+		'expected static <span class="cuisine-badge"> when filterByCuisine omitted'
+	);
+	assert.equal(staticCuisineSpan.attrs.get('aria-pressed'), undefined);
+	assert.equal(visibleText(staticCuisineSpan), 'Italian');
+	const staticTagSpan = queryAll(
+		staticBadgesDoc,
+		(el) => el.tag === 'span' && hasClass(el, 'recipe-badge')
+	)[0];
+	assert.ok(staticTagSpan, 'expected static <span class="recipe-badge"> when filterByTag omitted');
+	assert.equal(staticTagSpan.attrs.get('aria-pressed'), undefined);
+	assert.equal(visibleText(staticTagSpan), 'Bread');
 });
 
 test('SyncStatus renders DisclosureButton synchronized to reviewOpen without duplicate $effect gating', () => {
@@ -504,11 +462,11 @@ test('SyncStatus renders DisclosureButton synchronized to reviewOpen without dup
 	}
 	assert.equal(effectCalls, 0, 'SyncStatus should gate reviewOpen via $derived alone');
 
-	const scriptEnd = syncSource.indexOf('</script>', syncSource.indexOf('<script lang="ts">'));
-	const hookedSyncSource =
-		syncSource.slice(0, scriptEnd) +
-		`\n\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; } });\n` +
-		syncSource.slice(scriptEnd);
+	const hookedSyncSource = injectScriptHook(
+		syncSource,
+		`\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; } });`,
+		'SyncStatus.svelte'
+	);
 
 	const syncServerJs = compileServerComponent(hookedSyncSource, 'SyncStatus.svelte');
 	const sampleConflict: SyncConflict = {
@@ -523,10 +481,7 @@ test('SyncStatus renders DisclosureButton synchronized to reviewOpen without dup
 			syncServerJs,
 			{
 				...baseModMap,
-				'#lib/components/DisclosureButton.svelte': {
-					__esModule: true,
-					default: DisclosureButtonServer
-				}
+				'#lib/components/DisclosureButton.svelte': componentModule(DisclosureButtonServer)
 			},
 			{
 				__onSyncStatusInit: (api: { setReview: (v: boolean) => void }) => {
@@ -582,11 +537,8 @@ test('SyncStatus renders DisclosureButton synchronized to reviewOpen without dup
 });
 
 test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pantry labels, and distinct dark-mode toggle names', () => {
-	const rawPageSource = readRepoFile('src/routes/+page.svelte');
-	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
-	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
-	const hookedPageSource =
-		rawPageSource.slice(0, instanceEnd) +
+	const hookedPageSource = injectScriptHook(
+		readRepoFile('src/routes/+page.svelte'),
 		`
 	(globalThis as any).__onAriaPageInit?.({
 		get kitchen() { return kitchen; },
@@ -598,6 +550,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		set query(v: string) { query = v; },
 		set selectedCuisine(v: string) { selectedCuisine = v; },
 		set selectedTags(v: string[]) { selectedTags = v; },
+		set expandedCardTagIds(v: Record<string, boolean>) { expandedCardTagIds = v; },
 		set selectedId(v: string | null) { selectedId = v; },
 		setRecipeDetailComponentForTest: (component: unknown) => {
 			RecipeDetailComponent = component as typeof RecipeDetailComponent;
@@ -608,10 +561,38 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		set editingShoppingId(v: string) { editingShoppingId = v; },
 		set editingShoppingDraft(v: typeof editingShoppingDraft) { editingShoppingDraft = v; }
 	});
-` +
-		rawPageSource.slice(instanceEnd);
+`,
+		'src/routes/+page.svelte'
+	);
 
 	const pageServerJs = compileServerComponent(hookedPageSource, 'src/routes/+page.svelte');
+	const SearchPickerServer = loadServerComponent(
+		compileServerComponent(
+			readRepoFile('src/lib/components/SearchPicker.svelte'),
+			'SearchPicker.svelte'
+		),
+		baseModMap
+	);
+	const RecipeDetailPageServer = loadServerComponent(
+		compileServerComponent(
+			readRepoFile('src/lib/components/RecipeDetail.svelte'),
+			'RecipeDetail.svelte'
+		),
+		{
+			...baseModMap,
+			'#lib/components/StatusRegion.svelte': noopComponentModule,
+			'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer)
+		}
+	);
+	const pageModMap: Record<string, unknown> = {
+		...baseModMap,
+		'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer),
+		'#lib/components/SearchPicker.svelte': componentModule(SearchPickerServer),
+		'#lib/components/DisclosureButton.svelte': componentModule(DisclosureButtonServer),
+		'#lib/components/RecipeDetail.svelte': componentModule(RecipeDetailPageServer),
+		'#lib/components/PantryView.svelte': componentModule(PantryViewServer),
+		'#lib/components/ShoppingView.svelte': componentModule(ShoppingViewServer)
+	};
 
 	type PageHarness = {
 		kitchen: AppState;
@@ -622,6 +603,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		query: string;
 		selectedCuisine: string;
 		selectedTags: string[];
+		expandedCardTagIds: Record<string, boolean>;
 		selectedId: string | null;
 		setRecipeDetailComponentForTest: (component: unknown) => void;
 		modal: string;
@@ -643,96 +625,13 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		} | null;
 	};
 
-	const SearchPickerServer = loadServerComponent(
-		compileServerComponent(
-			readRepoFile('src/lib/components/SearchPicker.svelte'),
-			'SearchPicker.svelte'
-		),
-		{ ...baseModMap, '#lib/search-picker.ts': searchPickerMod }
-	);
-	const RecipeDetailPageServer = loadServerComponent(
-		compileServerComponent(
-			readRepoFile('src/lib/components/RecipeDetail.svelte'),
-			'RecipeDetail.svelte'
-		),
-		{
-			...baseModMap,
-			'#lib/recipe-cover.ts': coverMod,
-			'#lib/recipe-draft.ts': recipeDraftMod,
-			'#lib/recipe-detail.ts': recipeDetailMod,
-			'#lib/discovery.ts': discoveryMod,
-			'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
-			'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
-		}
-	);
-
 	const renderPage = (setup: (api: PageHarness) => void) => {
-		const PageServer = loadServerComponent(
-			pageServerJs,
-			{
-				...baseModMap,
-				'#lib/aria-labels.ts': ariaLabelsMod,
-				'#lib/cover-upload.ts': coverUploadMod,
-				'#lib/recipe-cover.ts': coverMod,
-				'#lib/planner.ts': plannerMod,
-				'#lib/data.ts': dataMod,
-				'#lib/domain.ts': domainMod,
-				'#lib/import-session.ts': importSessionMod,
-				'#lib/kitchen-workflows.ts': workflowsMod,
-				'#lib/list-editors.ts': listEditorsMod,
-				'#lib/discovery.ts': discoveryMod,
-				'#lib/recipe-collection.ts': recipeCollectionMod,
-				'#lib/recipe-detail.ts': recipeDetailMod,
-				'#lib/recipe-draft.ts': recipeDraftMod,
-				'#lib/recipe-scraper.ts': scraperMod,
-				'#lib/search-picker.ts': searchPickerMod,
-				'#lib/recipe-subflows.ts': recipeSubflowsMod,
-				'#lib/butler.ts': butlerMod,
-				'#lib/butler-actions.ts': butlerActionsMod,
-				'#lib/butler-chat.ts': butlerChatMod,
-				'#lib/status.ts': statusMod,
-				'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
-				'#lib/voice-config.ts': voiceConfigMod,
-				'#lib/ai-connections.ts': aiConnectionsMod,
-				'#lib/client-workflows.ts': clientWorkflowsMod,
-				'#lib/guest-storage.ts': guestMod,
-				'#lib/client-sync.ts': syncMod,
-				'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer },
-				'#lib/components/SearchPicker.svelte': {
-					__esModule: true,
-					default: SearchPickerServer
-				},
-				'#lib/components/DisclosureButton.svelte': {
-					__esModule: true,
-					default: DisclosureButtonServer
-				},
-				'#lib/components/RecipeDetail.svelte': {
-					__esModule: true,
-					default: RecipeDetailPageServer
-				},
-				'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
-				'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
-				'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
-				'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
-				'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
-				'#lib/components/PantryView.svelte': { __esModule: true, default: PantryViewServer },
-				'#lib/components/ShoppingView.svelte': { __esModule: true, default: ShoppingViewServer },
-				'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
-				'#lib/components/AccountDialogs.svelte': { __esModule: true, default: noopComponent },
-				'#lib/components/HouseholdDialogs.svelte': { __esModule: true, default: noopComponent },
-				'#lib/components/RecipeImport.svelte': {
-					__esModule: true,
-					default: noopComponent,
-					emptyImportSession: importSessionMod.emptyImportSession
-				}
-			},
-			{
-				__onAriaPageInit: (api: PageHarness) => {
-					api.setRecipeDetailComponentForTest(RecipeDetailPageServer);
-					setup(api);
-				}
+		const PageServer = loadServerComponent(pageServerJs, pageModMap, {
+			__onAriaPageInit: (api: PageHarness) => {
+				api.setRecipeDetailComponentForTest(RecipeDetailPageServer);
+				setup(api);
 			}
-		);
+		});
 		return parseHtml(
 			render(PageServer, {
 				props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
@@ -1011,6 +910,11 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 
 	const shoppingForm = queryAll(shoppingEditDoc, (el) => hasClass(el, 'shopping-edit-form'))[0];
 	assert.ok(shoppingForm, 'expected .shopping-edit-form');
+	const quickAddInput = queryAll(shoppingEditDoc, (el) =>
+		el.attrs.has('data-shopping-quick-add')
+	)[0];
+	assert.ok(quickAddInput, 'expected [data-shopping-quick-add] input');
+	assert.equal(quickAddInput.attrs.get('placeholder'), 'Add shopping item…');
 	const doneBtn = queryAll(shoppingForm, (el) => hasClass(el, 'shopping-done-button'))[0];
 	const cancelBtn = queryAll(shoppingForm, (el) => hasClass(el, 'shopping-cancel-button'))[0];
 	const removeBtn = queryAll(shoppingForm, (el) => hasClass(el, 'shopping-remove-button'))[0];
@@ -1169,6 +1073,244 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			{ name: 'quick', pressed: 'false' }
 		]
 	);
+
+	// 5. Recipe collection renders Hide conflicts when dietary restrictions are active, and inline Reset filters renders for search, category pill, Hidden recipes, and Hide conflicts even without tag/cuisine chips
+	for (const scenario of [
+		{
+			name: 'Saved Hide conflicts active',
+			configure: (api: PageHarness) => {
+				api.page = 'saved';
+				api.kitchen.preferences.diet = 'vegan';
+				api.hideConflictingRecipes = true;
+			},
+			expectHideConflictsPressed: 'true'
+		},
+		{
+			name: 'Saved search query only',
+			configure: (api: PageHarness) => {
+				api.page = 'saved';
+				api.kitchen.preferences.diet = 'vegan';
+				api.query = 'tofu';
+			},
+			expectHideConflictsPressed: 'false'
+		},
+		{
+			name: 'Discover category pill only',
+			configure: (api: PageHarness) => {
+				api.page = 'discover';
+				api.filter = 'Quick & easy';
+			},
+			expectHideConflictsPressed: null
+		},
+		{
+			name: 'Saved Hidden recipes only',
+			configure: (api: PageHarness) => {
+				api.page = 'saved';
+				api.showHiddenRecipes = true;
+			},
+			expectHideConflictsPressed: null
+		}
+	]) {
+		const doc = renderPage(scenario.configure);
+		const ids = assertUniqueIds(doc);
+		const hideBtn = queryAll(
+			doc,
+			(el) => el.tag === 'button' && el.attrs.get('data-filter') === 'hide-conflicts'
+		)[0];
+		if (scenario.expectHideConflictsPressed === null) {
+			assert.equal(hideBtn, undefined, `${scenario.name}: unexpected Hide conflicts button`);
+		} else {
+			assert.ok(hideBtn, `${scenario.name}: expected Hide conflicts button`);
+			assert.equal(
+				hideBtn.attrs.get('aria-pressed'),
+				scenario.expectHideConflictsPressed,
+				`${scenario.name}: unexpected aria-pressed on Hide conflicts`
+			);
+		}
+		const activeFilterBar = queryAll(
+			doc,
+			(el) => el.attrs.get('role') === 'group' && hasClass(el, 'active-recipe-filters')
+		)[0];
+		assert.ok(activeFilterBar, `${scenario.name}: expected .active-recipe-filters bar`);
+		assert.equal(
+			queryAll(activeFilterBar, (el) => hasClass(el, 'active-filter-chip')).length,
+			0,
+			`${scenario.name}: expected no tag/cuisine chips`
+		);
+		const resetBtn = queryAll(
+			activeFilterBar,
+			(el) => el.tag === 'button' && hasClass(el, 'clear-facet-filters')
+		)[0];
+		assert.ok(resetBtn, `${scenario.name}: expected inline Reset filters button`);
+		assert.equal(accessibleName(resetBtn, ids), 'Reset filters in filter bar');
+	}
+
+	// 5. Discover 30-tag recipe card caps at 4 badges + +26 more disclosure, promotes active tags, and expands all 30 tags
+	const thirtyTags = Array.from({ length: 30 }, (_, idx) => `tag-${idx + 1}`);
+	const collapsedThirtyDoc = renderPage((api) => {
+		const baseRecipe = structuredClone(dataMod.seedRecipes[0]!);
+		api.page = 'discover';
+		api.showHiddenRecipes = true;
+		api.selectedTags = ['tag-19'];
+		api.kitchen.recipes = [
+			{
+				...baseRecipe,
+				id: 'thirty-tag-dal',
+				title: 'Coconut red lentil dal',
+				hidden: true,
+				tags: thirtyTags
+			}
+		];
+	});
+	const collapsedThirtyIds = assertUniqueIds(collapsedThirtyDoc);
+	const collapsedCard = queryAll(collapsedThirtyDoc, (el) => hasClass(el, 'recipe-card'))[0];
+	assert.ok(collapsedCard, 'expected .recipe-card');
+	const collapsedTagButtons = queryAll(
+		collapsedCard,
+		(el) =>
+			el.tag === 'button' && hasClass(el, 'recipe-badge') && !hasClass(el, 'recipe-tags-toggle')
+	);
+	assert.equal(collapsedTagButtons.length, 4);
+	assert.deepEqual(
+		collapsedTagButtons.map((btn) => ({
+			text: visibleText(btn),
+			pressed: btn.attrs.get('aria-pressed')
+		})),
+		[
+			{ text: 'tag-19', pressed: 'true' },
+			{ text: 'tag-1', pressed: 'false' },
+			{ text: 'tag-2', pressed: 'false' },
+			{ text: 'tag-3', pressed: 'false' }
+		]
+	);
+	const collapsedToggle = queryAll(
+		collapsedCard,
+		(el) => el.tag === 'button' && hasClass(el, 'recipe-tags-toggle')
+	)[0];
+	assert.ok(collapsedToggle, 'expected .recipe-tags-toggle button when tags > 4');
+	assert.equal(visibleText(collapsedToggle), '+26 more');
+	assert.equal(collapsedToggle.attrs.get('aria-expanded'), 'false');
+	assert.ok(accessibleName(collapsedToggle, collapsedThirtyIds).startsWith('+26 more'));
+	const controlledListId = collapsedToggle.attrs.get('aria-controls');
+	assert.ok(controlledListId && collapsedThirtyIds.has(controlledListId));
+
+	const expandedThirtyDoc = renderPage((api) => {
+		const baseRecipe = structuredClone(dataMod.seedRecipes[0]!);
+		api.page = 'discover';
+		api.selectedTags = ['tag-19'];
+		api.expandedCardTagIds = { 'thirty-tag-dal': true };
+		api.kitchen.recipes = [
+			{
+				...baseRecipe,
+				id: 'thirty-tag-dal',
+				title: 'Coconut red lentil dal',
+				tags: thirtyTags
+			}
+		];
+	});
+	const expandedThirtyIds = assertUniqueIds(expandedThirtyDoc);
+	const expandedCard = queryAll(expandedThirtyDoc, (el) => hasClass(el, 'recipe-card'))[0]!;
+	const expandedTagButtons = queryAll(
+		expandedCard,
+		(el) =>
+			el.tag === 'button' && hasClass(el, 'recipe-badge') && !hasClass(el, 'recipe-tags-toggle')
+	);
+	assert.equal(expandedTagButtons.length, 30);
+	const expandedToggle = queryAll(
+		expandedCard,
+		(el) => el.tag === 'button' && hasClass(el, 'recipe-tags-toggle')
+	)[0]!;
+	assert.equal(visibleText(expandedToggle), 'Show fewer');
+	assert.equal(expandedToggle.attrs.get('aria-expanded'), 'true');
+	assert.ok(accessibleName(expandedToggle, expandedThirtyIds).startsWith('Show fewer'));
+	assert.deepEqual(
+		activeChips.map((chip) => chip.attrs.get('data-facet-chip')),
+		['cuisine:mediterranean', 'tag:vegetarian']
+	);
+
+	// 5. Saved view with 1 active facet keeps combobox input empty with '1 filter active' placeholder and renders Hide conflicts pill
+	const savedSingleFacetDoc = renderPage((api) => {
+		const baseRecipe = structuredClone(dataMod.seedRecipes[0]!);
+		api.page = 'saved';
+		api.kitchen.preferences.allergies = 'shellfish';
+		api.kitchen.recipes = [
+			{
+				...baseRecipe,
+				id: 'saved-asian',
+				title: 'Ginger Scallion Noodles',
+				cuisine: 'Asian-inspired',
+				tags: ['vegan', 'quick'],
+				saved: true
+			}
+		];
+		api.hideConflictingRecipes = true;
+		api.selectedCuisine = 'Asian-inspired';
+		api.selectedTags = [];
+	});
+	assertUniqueIds(savedSingleFacetDoc);
+	const savedFacetCombobox = queryAll(
+		savedSingleFacetDoc,
+		(el) => el.tag === 'input' && el.attrs.get('role') === 'combobox'
+	)[0];
+	assert.ok(savedFacetCombobox, 'expected SearchPicker combobox in Saved toolbar');
+	assert.equal(savedFacetCombobox.attrs.get('placeholder'), '1 filter active');
+	assert.equal(savedFacetCombobox.attrs.get('value') ?? '', '');
+	const savedHideConflictsBtn = queryAll(
+		savedSingleFacetDoc,
+		(el) => el.tag === 'button' && el.attrs.get('data-filter') === 'hide-conflicts'
+	)[0];
+	assert.ok(savedHideConflictsBtn, 'expected Hide conflicts ToggleButton on Saved view');
+	assert.equal(savedHideConflictsBtn.attrs.get('aria-pressed'), 'true');
+
+	// 6. Meal planner RecipeDetail omits filter callbacks so cuisine and tag pills render as static spans
+	const plannerDetailDoc = renderPage((api) => {
+		const baseRecipe = structuredClone(dataMod.seedRecipes[0]!);
+		api.page = 'planner';
+		api.kitchen.recipes = [
+			{
+				...baseRecipe,
+				id: 'planned-med',
+				title: 'Mediterranean Chickpea Skillet',
+				cuisine: 'Mediterranean',
+				tags: ['vegetarian', 'quick']
+			}
+		];
+		api.selectedCuisine = 'Mediterranean';
+		api.selectedTags = ['vegetarian'];
+		api.selectedId = 'planned-med';
+	});
+	const plannerDetailIds = assertUniqueIds(plannerDetailDoc);
+	const plannerDetailDialog = queryAll(
+		plannerDetailDoc,
+		(el) => el.attrs.get('role') === 'dialog' && hasClass(el, 'recipe-dialog')
+	)[0];
+	assert.ok(plannerDetailDialog, 'expected RecipeDetail dialog on Meal planner');
+	assert.equal(
+		accessibleName(plannerDetailDialog, plannerDetailIds),
+		'Mediterranean Chickpea Skillet'
+	);
+	assert.equal(
+		queryAll(plannerDetailDialog, (el) => el.tag === 'button' && hasClass(el, 'cuisine-badge'))
+			.length,
+		0
+	);
+	assert.equal(
+		queryAll(plannerDetailDialog, (el) => el.tag === 'button' && hasClass(el, 'recipe-badge'))
+			.length,
+		0
+	);
+	assert.equal(
+		visibleText(
+			queryAll(plannerDetailDialog, (el) => el.tag === 'span' && hasClass(el, 'cuisine-badge'))[0]!
+		),
+		'Mediterranean'
+	);
+	assert.deepEqual(
+		queryAll(plannerDetailDialog, (el) => el.tag === 'span' && hasClass(el, 'recipe-badge')).map(
+			(el) => visibleText(el)
+		),
+		['vegetarian', 'quick']
+	);
 });
 
 test('RecipeDetail renders ingredient and HowToSection headings, secondary notes alongside scaled quantities, and continuous step toggles', () => {
@@ -1177,10 +1319,7 @@ test('RecipeDetail renders ingredient and HowToSection headings, secondary notes
 		compileServerComponent(detailSource, 'RecipeDetail.svelte'),
 		{
 			...baseModMap,
-			'#lib/recipe-cover.ts': coverMod,
-			'#lib/recipe-draft.ts': recipeDraftMod,
-			'#lib/recipe-detail.ts': recipeDetailMod,
-			'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
+			'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer)
 		}
 	);
 
