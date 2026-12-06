@@ -32,7 +32,7 @@ import {
 	writePending,
 	writePendingJournal
 } from '../src/lib/offline-sync.ts';
-import { validateKitchenState } from '../src/lib/state-schema.ts';
+import { isStrictlyNormalizedKitchenState, validateKitchenState } from '../src/lib/state-schema.ts';
 import type { AppState, Meal, Recipe } from '../src/lib/types.ts';
 
 test('offline snapshots are isolated by both account and household', () => {
@@ -2257,6 +2257,107 @@ test('mergeKitchenStates preserves omitted leftoverServings on completed meals s
 	await sync.sync();
 	assert.equal(puts, 0);
 	assert.equal('leftoverServings' in currentState.meals[0], false);
+});
+
+test('edited shopping items validate and converge cleanly across three-way merge and journal retirement', () => {
+	const values = new Map<string, string>();
+	const storage = {
+		getItem: (key: string) => values.get(key) ?? null,
+		setItem: (key: string, value: string) => {
+			values.set(key, value);
+		},
+		removeItem: (key: string) => {
+			values.delete(key);
+		}
+	};
+	const user = { id: 'u1', householdId: 'h1', name: 'Alex', email: 'alex@example.test' };
+	const base = createNewUserState();
+	const avoToast: Recipe = {
+		...base.recipes[0],
+		id: 'avo-toast',
+		title: 'Avocado Toast',
+		servings: 2,
+		ingredients: [{ name: 'avocado', quantity: 2, unit: 'each' }],
+		saved: true
+	};
+	base.recipes = [avoToast, ...base.recipes.slice(1)];
+	base.meals = [
+		{ id: 'tue-avo', date: '2026-10-20', slot: 'Lunch', recipeId: avoToast.id, servings: 2 }
+	];
+	base.shopping = [
+		{
+			id: 'gen-avo',
+			name: 'avocado',
+			quantity: 2,
+			unit: 'each',
+			checked: false,
+			category: 'Produce',
+			sourceKey: 'week:2026-10-19',
+			restockQuantity: 4,
+			restockUnit: 'each',
+			restockSample: false,
+			requirementKey: 'avocado::count',
+			requirementQuantity: 2
+		}
+	];
+
+	const local = structuredClone(base);
+	local.shopping[0] = {
+		id: 'gen-avo',
+		name: 'avocado',
+		quantity: 0.123456,
+		unit: 'bag',
+		checked: false,
+		category: 'Produce',
+		sourceKey: 'week:2026-10-19',
+		restockQuantity: 4,
+		restockUnit: 'each',
+		restockSample: false,
+		requirementKey: 'avocado::count',
+		requirementQuantity: 2,
+		customized: true
+	};
+
+	assert.equal(isKitchenState(local), true);
+	assert.equal(isStrictlyNormalizedKitchenState(local), true);
+	const corruptLegacy = structuredClone(local);
+	corruptLegacy.shopping[0].requirementKey = 'avocado\u0000count';
+	assert.equal(isKitchenState(corruptLegacy), false);
+	assert.equal(isStrictlyNormalizedKitchenState(corruptLegacy), false);
+
+	const serverValidated = validateKitchenState(local);
+	assert.ok(serverValidated);
+	assert.equal(JSON.stringify(serverValidated), JSON.stringify(local));
+
+	writePending(storage, {
+		userId: user.id,
+		householdId: user.householdId,
+		base,
+		local,
+		etag: 'v1',
+		updatedAt: 10
+	});
+	const loaded = readPendingJournal(storage, user);
+	assert.equal(loaded.records.length, 1);
+
+	const mergedWithServer = mergePendingKitchenJournal(loaded.records, serverValidated);
+	assert.equal(mergedWithServer.conflicts.length, 0);
+	assert.equal(JSON.stringify(mergedWithServer.state), JSON.stringify(serverValidated));
+
+	// Concurrent peer meal plan refresh keeps customized unchecked shopping pin in place without false conflicts.
+	const remotePlanned = structuredClone(base);
+	remotePlanned.meals[0].servings = 4;
+	remotePlanned.shopping = reconcileShoppingList(
+		remotePlanned.shopping,
+		buildShoppingList([avoToast], remotePlanned.pantry, remotePlanned.meals),
+		'week:2026-10-19'
+	);
+	const mergedWithPlanRefresh = mergeKitchenStates(base, local, remotePlanned);
+	assert.equal(mergedWithPlanRefresh.conflicts.length, 0);
+	assert.equal(mergedWithPlanRefresh.state.shopping.length, 1);
+	assert.equal(mergedWithPlanRefresh.state.shopping[0].quantity, 0.123456);
+	assert.equal(mergedWithPlanRefresh.state.shopping[0].unit, 'bag');
+	assert.equal(mergedWithPlanRefresh.state.shopping[0].customized, true);
 });
 
 test('jsonEqual ignores key order and undefined properties while preserving JSON null/array/number/toJSON semantics', () => {

@@ -2714,9 +2714,17 @@ function mergeKitchenStatesDetailed(
 					)
 				)
 			) {
-				if (localItem?.customized && !remoteItem?.customized) return localItem;
-				if (remoteItem?.customized && !localItem?.customized) return remoteItem;
-				return prefer === 'local' ? localItem : (remoteItem ?? localItem);
+				const localCustomized = Boolean(localItem?.customized);
+				const remoteCustomized = Boolean(remoteItem?.customized);
+				const localPlanningChanged =
+					getLocalMealsChanged() || getLocalPantryChanged() || getLocalRecipesChanged();
+				const remotePlanningChanged =
+					getRemoteMealsChanged() || getRemotePantryChanged() || getRemoteRecipesChanged();
+				if (localCustomized && !remoteCustomized && remotePlanningChanged) return localItem;
+				if (remoteCustomized && !localCustomized && localPlanningChanged) return remoteItem;
+				if (!localCustomized && !remoteCustomized) {
+					return prefer === 'local' ? localItem : (remoteItem ?? localItem);
+				}
 			}
 			return conflict(path, segments, localItem, remoteItem);
 		}

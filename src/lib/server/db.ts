@@ -1356,10 +1356,10 @@ export function saveStateWithEtag(
 		if (rating !== undefined) rawRatings.push([recipe.id, rating]);
 		return sharedRecipe;
 	});
-	rawRatings.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-	const ratings: Record<string, number> = Object.fromEntries(rawRatings);
 	const hasDismissedShopping =
 		value.dismissedShopping !== undefined && Object.keys(value.dismissedShopping).length > 0;
+	rawRatings.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+	const ratings: Record<string, number> = Object.fromEntries(rawRatings);
 	const shared = {
 		pantry: value.pantry,
 		recipes: sharedRecipes,

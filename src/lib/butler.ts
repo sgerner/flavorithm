@@ -18,6 +18,7 @@ import {
 	expiryStatus,
 	findPantryMergeDestination,
 	formatRangeScopeKey,
+	MAX_MEALS,
 	normalizeName,
 	parseMealPlanScope,
 	promoteSampleIngredient,
@@ -29,6 +30,8 @@ import {
 	resolvePantryRestockBaseline,
 	retireCheckedShoppingItems,
 	shoppingDismissalLimitMessage,
+	shoppingRequirementKey,
+	toCanonicalShoppingItem,
 	transferPurchasedItemsToPantry,
 	unitInfo,
 	upsertMeal,
@@ -215,7 +218,11 @@ const shopping = z.object({
 	checked: z.boolean(),
 	category: z.string().max(100).optional(),
 	sourceKey: z.string().max(200).optional(),
-	requirementKey: z.string().max(260).optional(),
+	requirementKey: z
+		.string()
+		.max(260)
+		.refine((key) => !/[\u0000-\u001f\u007f-\u009f]/.test(key))
+		.optional(),
 	requirementQuantity: z.number().nonnegative().max(10_000_000_000).optional(),
 	customized: z.boolean().optional(),
 	sample: z.boolean().optional(),
@@ -720,31 +727,6 @@ export function applyButlerCommands(
 	};
 	recordShoppingScopes(state);
 
-	const pruneExplicitDeletedShopping = () => {
-		if (explicitDeletedShoppingIds.size > 0) {
-			state = {
-				...state,
-				shopping: state.shopping.filter((item) => !explicitDeletedShoppingIds.has(item.id))
-			};
-		}
-	};
-
-	const flushPendingShoppingRefreshes = () => {
-		if (pantryChanged) {
-			recordShoppingScopes(state);
-			state = refreshMealPlanScopes(state, touchedScopes, safeNow);
-			for (const recipeId of touchedRecipes) {
-				if (state.recipes.some((item) => item.id === recipeId)) {
-					state = refreshRecipeShopping(state, recipeId, safeNow, {
-						force: activeRecipeScopes.has(recipeId)
-					});
-				}
-			}
-			pantryChanged = false;
-		}
-		pruneExplicitDeletedShopping();
-	};
-
 	const runTrackedCompletion = (
 		deductRecipeId: string | undefined,
 		deductPantry: boolean,
@@ -773,6 +755,31 @@ export function applyButlerCommands(
 		}
 		pruneExplicitDeletedShopping();
 		recordShoppingScopes(state);
+	};
+
+	const pruneExplicitDeletedShopping = () => {
+		if (explicitDeletedShoppingIds.size > 0) {
+			state = {
+				...state,
+				shopping: state.shopping.filter((item) => !explicitDeletedShoppingIds.has(item.id))
+			};
+		}
+	};
+
+	const flushPendingShoppingRefreshes = () => {
+		if (pantryChanged) {
+			recordShoppingScopes(state);
+			state = refreshMealPlanScopes(state, touchedScopes, safeNow);
+			for (const recipeId of touchedRecipes) {
+				if (state.recipes.some((item) => item.id === recipeId)) {
+					state = refreshRecipeShopping(state, recipeId, safeNow, {
+						force: activeRecipeScopes.has(recipeId)
+					});
+				}
+			}
+			pantryChanged = false;
+		}
+		pruneExplicitDeletedShopping();
 	};
 
 	for (const command of orderedCommands) {
@@ -892,6 +899,11 @@ export function applyButlerCommands(
 			case 'meal.upsert': {
 				requireId(state.recipes, command.meal.recipeId);
 				const previous = state.meals.find((item) => item.id === command.meal.id);
+				if (!previous && state.meals.length >= MAX_MEALS) {
+					throw new Error(
+						'This proposal exceeds the kitchen storage limit. Please make room first.'
+					);
+				}
 				if (!previous?.completedAt) {
 					recordAffectedDates(previous ? [previous.date, command.meal.date] : [command.meal.date]);
 				}
@@ -960,35 +972,48 @@ export function applyButlerCommands(
 				flushPendingShoppingRefreshes();
 				explicitDeletedShoppingIds.delete(command.item.id);
 				const { sample: _sample, restockSample: _restockSample, ...cleanItem } = command.item;
-				const previous = state.shopping.find((value) => value.id === cleanItem.id);
-				const sourceKey = cleanItem.sourceKey ?? previous?.sourceKey;
-				const nextItem: ShoppingItem = {
+				const existingItem = state.shopping.find((item) => item.id === cleanItem.id);
+				const sourceKey = cleanItem.sourceKey ?? existingItem?.sourceKey;
+				const sameScopeExisting =
+					sourceKey && existingItem?.sourceKey === sourceKey ? existingItem : undefined;
+				const changed = Boolean(
+					sameScopeExisting &&
+					(sameScopeExisting.name !== cleanItem.name ||
+						sameScopeExisting.quantity !== cleanItem.quantity ||
+						sameScopeExisting.unit !== cleanItem.unit)
+				);
+				const shouldCustomize = Boolean(
+					sourceKey && (changed || cleanItem.customized || sameScopeExisting?.customized)
+				);
+				const requirementKey =
+					cleanItem.requirementKey ??
+					sameScopeExisting?.requirementKey ??
+					(shouldCustomize
+						? shoppingRequirementKey(
+								sameScopeExisting?.name ?? cleanItem.name,
+								sameScopeExisting?.unit ?? cleanItem.unit
+							)
+						: undefined);
+				const requirementQuantity =
+					cleanItem.requirementQuantity ?? sameScopeExisting?.requirementQuantity;
+				const restockQuantity = cleanItem.restockQuantity ?? existingItem?.restockQuantity;
+				const restockUnit =
+					restockQuantity !== undefined
+						? (cleanItem.restockUnit ?? existingItem?.restockUnit)
+						: undefined;
+				const nextItem = toCanonicalShoppingItem({
 					...cleanItem,
-					...(sourceKey ? { sourceKey } : {}),
-					...((cleanItem.requirementKey ?? previous?.requirementKey)
-						? { requirementKey: cleanItem.requirementKey ?? previous?.requirementKey }
-						: {}),
-					...((cleanItem.requirementQuantity ?? previous?.requirementQuantity) !== undefined
-						? {
-								requirementQuantity: cleanItem.requirementQuantity ?? previous?.requirementQuantity
-							}
-						: {})
-				};
-				if (
-					sourceKey &&
-					(cleanItem.customized ??
-						((!previous && !nextItem.checked) ||
-							Boolean(previous?.customized) ||
-							(previous !== undefined &&
-								(previous.name !== nextItem.name ||
-									previous.quantity !== nextItem.quantity ||
-									previous.unit !== nextItem.unit))))
-				) {
-					nextItem.customized = true;
-				}
+					category: cleanItem.category ?? existingItem?.category,
+					sourceKey,
+					restockQuantity,
+					restockUnit,
+					requirementKey,
+					requirementQuantity,
+					...(shouldCustomize ? { customized: true } : {})
+				});
 				let nextDismissed = state.dismissedShopping;
-				if (previous?.sourceKey) {
-					nextDismissed = clearShoppingDismissal(nextDismissed, previous);
+				if (existingItem?.sourceKey) {
+					nextDismissed = clearShoppingDismissal(nextDismissed, existingItem);
 				}
 				if (nextItem.sourceKey) {
 					nextDismissed = clearShoppingDismissal(nextDismissed, nextItem);
@@ -1038,7 +1063,6 @@ export function applyButlerCommands(
 							recordShoppingScopes(state);
 						} else if (
 							recipeId &&
-							!removed.checked &&
 							mutatedRecipes.has(recipeId) &&
 							state.recipes.some((recipe) => recipe.id === recipeId)
 						) {
@@ -1068,7 +1092,7 @@ export function applyButlerCommands(
 					);
 					touchedScopes.add(validated.sourceKey);
 					mutatedScopes.add(validated.sourceKey);
-					state = refreshMealPlanScope(state, validated.sourceKey, safeNow);
+					state = refreshMealPlanScope(state, validated.sourceKey, safeNow, { resetEdits: true });
 				} else if (command.weekStart !== undefined) {
 					const scopeKey = `week:${command.weekStart}`;
 					state = withDismissedShopping(
@@ -1077,7 +1101,7 @@ export function applyButlerCommands(
 					);
 					touchedScopes.add(scopeKey);
 					mutatedScopes.add(scopeKey);
-					state = refreshMealPlanScope(state, scopeKey, safeNow);
+					state = refreshMealPlanScope(state, scopeKey, safeNow, { resetEdits: true });
 				} else {
 					const activeScopes = activeMealPlanScopes(state.shopping);
 					if (activeScopes.length > 0) {
@@ -1088,7 +1112,7 @@ export function applyButlerCommands(
 							mutatedScopes.add(scopeKey);
 						}
 						state = withDismissedShopping(state, nextDismissed);
-						state = refreshMealPlanScopes(state, activeScopes, safeNow);
+						state = refreshMealPlanScopes(state, activeScopes, safeNow, { resetEdits: true });
 					} else {
 						const todayKey = localDateKey(safeNow);
 						const mondayKey = weekStartForDate(todayKey);
@@ -1100,7 +1124,7 @@ export function applyButlerCommands(
 						);
 						touchedScopes.add(scopeKey);
 						mutatedScopes.add(scopeKey);
-						state = refreshMealPlanScope(state, scopeKey, safeNow);
+						state = refreshMealPlanScope(state, scopeKey, safeNow, { resetEdits: true });
 					}
 				}
 				recordShoppingScopes(state);
