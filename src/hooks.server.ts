@@ -1,14 +1,19 @@
 import type { Handle } from '@sveltejs/kit/hooks';
+import {
+	IDENTITY_MISMATCH_CODE,
+	IDENTITY_MISMATCH_MESSAGE,
+	hasIdentityPreconditionMismatch
+} from '#lib/identity-headers.ts';
 import { getUserFromSession } from '#lib/server/db.ts';
 import {
 	SESSION_COOKIE,
+	authenticateOidcSession,
 	authenticateProxyRequest,
 	ensureProxyRequestBinding,
 	getAuthMode,
 	isAuthModeConfigured,
 	requestOriginIsSecure,
 	setOidcSessionCookie,
-	getSsoUserFromSession,
 	revokeProxyRequestBinding
 } from '#lib/server/sso.ts';
 
@@ -32,6 +37,13 @@ function isHostedChatGPTCallbackRequest(request: Request, pathname: string): boo
 	return pathname === '/api/connections/chatgpt/callback' && request.method === 'GET';
 }
 
+function isCoverDownloadRequest(request: Request, pathname: string): boolean {
+	return (
+		pathname.startsWith('/api/recipe-covers/') &&
+		(request.method === 'GET' || request.method === 'HEAD')
+	);
+}
+
 function isFrameworkAsset(pathname: string): boolean {
 	return (
 		pathname.startsWith('/_app/') ||
@@ -50,6 +62,13 @@ function unauthorizedApiResponse(): Response {
 	return Response.json(
 		{ error: 'Authentication required', code: 'session_expired' },
 		{ status: 401 }
+	);
+}
+
+function identityMismatchApiResponse(): Response {
+	return Response.json(
+		{ error: IDENTITY_MISMATCH_MESSAGE, code: IDENTITY_MISMATCH_CODE },
+		{ status: 409 }
 	);
 }
 
@@ -179,9 +198,24 @@ export const handle: Handle = async ({ event, resolve }) => {
 		if (mode === 'local') {
 			event.locals.user = getUserFromSession(event.cookies.get(SESSION_COOKIE));
 		} else if (mode === 'oidc') {
-			// The cookie name is shared for compatibility with the existing app, but
-			// only a session created for this configured issuer and client is accepted.
-			event.locals.user = getSsoUserFromSession(event.cookies.get(SESSION_COOKIE));
+			if (isFrameworkAsset(path)) {
+				event.locals.user = null;
+			} else {
+				// The cookie name is shared for compatibility with the existing app, but
+				// only a session created for this configured issuer and client is accepted.
+				const session = authenticateOidcSession(event.cookies.get(SESSION_COOKIE), {
+					renew: path !== '/auth/logout'
+				});
+				event.locals.user = session?.user ?? null;
+				if (session?.setCookie) {
+					setOidcSessionCookie(
+						event.cookies,
+						session.token,
+						session.expiresAt,
+						requestOriginIsSecure(event.url, event.request)
+					);
+				}
+			}
 		} else if (isFrameworkAsset(path)) {
 			event.locals.user = null;
 		} else {
@@ -212,6 +246,17 @@ export const handle: Handle = async ({ event, resolve }) => {
 
 		if (api && !publicRequest && !event.locals.user) {
 			response = unauthorizedApiResponse();
+		} else if (
+			api &&
+			event.locals.user &&
+			!publicRequest &&
+			!isCoverDownloadRequest(event.request, path) &&
+			hasIdentityPreconditionMismatch(event.locals.user, {
+				request: event.request,
+				url: event.url
+			})
+		) {
+			response = identityMismatchApiResponse();
 		} else if (
 			!event.locals.user &&
 			!publicRequest &&

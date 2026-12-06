@@ -1,6 +1,7 @@
 import type { RequestHandler } from './$types';
 import {
 	ApiError,
+	assertIdentityPreconditions,
 	assertSameOrigin,
 	errorResponse,
 	getState,
@@ -10,9 +11,10 @@ import {
 	validateAppState
 } from '#lib/server/db.ts';
 
-export const GET: RequestHandler = async ({ locals }) => {
+export const GET: RequestHandler = async ({ locals, request, url }) => {
 	try {
 		if (!locals.user) return Response.json({ error: 'Authentication required' }, { status: 401 });
+		assertIdentityPreconditions(locals.user, { request, url });
 		const state = getState(locals.user);
 		return Response.json(
 			{ state, userId: locals.user.id, householdId: locals.user.householdId },
@@ -23,18 +25,15 @@ export const GET: RequestHandler = async ({ locals }) => {
 	}
 };
 
-export const PUT: RequestHandler = async ({ request, locals }) => {
+export const PUT: RequestHandler = async ({ request, locals, url }) => {
 	try {
 		assertSameOrigin(request);
 		if (!locals.user) throw new ApiError(401, 'Authentication required');
+		assertIdentityPreconditions(locals.user, { request, url });
 		const body = await readJson(request);
 		if (typeof body !== 'object' || body === null || !('state' in body))
 			throw new ApiError(400, 'A state object is required');
-		if (
-			('expectedUserId' in body && body.expectedUserId !== locals.user.id) ||
-			('expectedHouseholdId' in body && body.expectedHouseholdId !== locals.user.householdId)
-		)
-			throw new ApiError(409, 'Your account or household changed. Reload before syncing.');
+		assertIdentityPreconditions(locals.user, { body });
 		const state = validateAppState(body.state);
 		if (!state) throw new ApiError(400, 'State data is invalid or too large');
 		const { state: saved, etag } = saveStateWithEtag(locals.user, state, {
