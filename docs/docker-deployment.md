@@ -215,14 +215,16 @@ complete with `success` on the non-fork repository. It then fetches and checks
 out the verified commit, validates Compose syntax with
 `docker compose config --quiet`, rebuilds `flavorithm:local`, and atomically
 writes both the deployed SHA and image ID to `deployed-state` (clearing
-`rollback-pending` and tagging `flavorithm:rollback` non-fatally) only after the
-health check passes, re-executing its isolated runtime copy if
-`deploy/skynet/update.sh` changed. If Compose validation, image build, or the
-health check fails, it resets `/app` to the deployed SHA before retagging
-`flavorithm:rollback` to `flavorithm:local`, recreates `flavorithm`, verifies
-recovery health, and records `failed-sha` to skip the broken commit (retrying
-recovery on subsequent polls if rollback fails, or clearing `rollback-pending`
-when no valid deployed SHA exists yet). The updater needs the Docker socket to
+`rollback-pending` and tagging `flavorithm:rollback` non-fatally) only after a
+`running` `flavorithm` container passes its `healthy` check (stopping polling
+immediately on `unhealthy`, `exited`, or `dead` terminal states), re-executing
+its isolated runtime copy if `deploy/skynet/update.sh` changed. If Compose
+validation, image build, or the health check fails, it resets `/app` to the
+deployed SHA before retagging `flavorithm:rollback` to `flavorithm:local`,
+captures up to 60 redacted container log lines from `flavorithm` to `stderr`,
+recreates `flavorithm`, verifies recovery health, and records `failed-sha` to
+skip the broken commit (retrying recovery on subsequent polls if rollback fails,
+or clearing `rollback-pending` when no valid deployed SHA exists yet). The updater needs the Docker socket to
 build and replace the app container, so keep its compose file and host checkout
 writable only by trusted administrators.
 
