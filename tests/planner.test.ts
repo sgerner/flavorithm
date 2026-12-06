@@ -6176,7 +6176,7 @@ test('+page.svelte formats pantry and shopping quantities, renders sub-cent shop
 	await editInitPromise;
 	assert.match(
 		shoppingEditRender.html,
-		/<input[^>]*type="number"[^>]*data-shopping-quantity="s1"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
+		/<input[^>]*aria-label="Quantity of Saffron, Added by you, 0\.0025 tsp"[^>]*type="number"[^>]*data-shopping-quantity="s1"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
 	);
 
 	const allPurchasedHiddenRender = renderPlannerHtml((api) => {
@@ -6302,7 +6302,7 @@ test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp an
 	});
 	assert.match(
 		renderedEdit.html,
-		/<input[^>]*type="number"[^>]*data-shopping-quantity="milk-cup"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
+		/<input[^>]*aria-label="Quantity of milk, Meal plan, 0\.58 cup"[^>]*type="number"[^>]*data-shopping-quantity="milk-cup"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
 	);
 
 	const harness = createReactivePlanner();

@@ -874,7 +874,9 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 	const removeBtn = queryAll(shoppingForm, (el) => hasClass(el, 'shopping-remove-button'))[0];
 	assert.ok(doneBtn && accessibleName(doneBtn, shoppingIds) === 'Done');
 	assert.ok(cancelBtn && accessibleName(cancelBtn, shoppingIds) === 'Cancel');
-	assert.ok(removeBtn && accessibleName(removeBtn, shoppingIds) === 'Remove Avocado');
+	assert.ok(
+		removeBtn && accessibleName(removeBtn, shoppingIds) === 'Remove Avocado, Meal plan, 2 each'
+	);
 
 	const shoppingFieldsGroup = queryAll(
 		shoppingForm,
