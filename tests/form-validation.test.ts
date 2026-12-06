@@ -1596,6 +1596,34 @@ test('rendered components resolve every aria-describedby and label[for] without 
 	assertValidRenderedAccessibility(visionDisabledHtml, 'RecipeImport vision disabled');
 	assert.match(visionDisabledHtml, /class="text-button"[^>]*>Settings<\/button>/);
 
+	const adjustmentsOnlyHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				adjustments: 'Swap chicken for tofu and halve for 2'
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const adjustmentsOnlyTags = assertValidRenderedAccessibility(
+		adjustmentsOnlyHtml,
+		'RecipeImport adjustments field'
+	);
+	assert.match(
+		adjustmentsOnlyHtml,
+		/<label[^>]*for="import-recipe-text"[^>]*>Recipe text<\/label>/
+	);
+	assert.match(
+		adjustmentsOnlyHtml,
+		/<label[^>]*for="import-recipe-adjustments"[^>]*>Changes for AI \(optional\)<\/label>/
+	);
+	const importAdjustmentsTextarea = getTagById(adjustmentsOnlyTags, 'import-recipe-adjustments');
+	assert.equal(importAdjustmentsTextarea?.attrs.maxlength, '2000');
+	assert.equal(importAdjustmentsTextarea?.attrs['aria-describedby'], 'import-source-help');
+	assert.match(adjustmentsOnlyHtml, /<button type="button" class="text-button">Clear<\/button>/);
+
 	importCompiled.sandbox.__onImportInit = (api: { markDraftInvalid: () => void }) =>
 		api.markDraftInvalid();
 	const importDraftHtml = render(importCompiled.exports.default, {

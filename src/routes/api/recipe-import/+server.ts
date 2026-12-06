@@ -17,6 +17,7 @@ const MAX_IMPORT_REQUEST_BYTES = 64_000;
 const recipeImportRequestSchema = z.object({
 	url: z.string().trim().min(1).max(2_048),
 	notes: z.string().trim().max(20_000).optional(),
+	adjustments: z.string().trim().max(2_000).optional(),
 	provider: z
 		.string()
 		.regex(/^[a-z0-9-]{1,100}$/)
@@ -89,7 +90,15 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 
 		const parsed = recipeImportRequestSchema.safeParse(rawBody);
 		if (!parsed.success) {
-			throw new AIRequestError('Provide a valid recipe URL to import.', 400);
+			const hasAdjustmentsIssue = parsed.error.issues.some(
+				(issue) => issue.path[0] === 'adjustments'
+			);
+			throw new AIRequestError(
+				hasAdjustmentsIssue
+					? 'Changes for AI must be 2,000 characters or fewer.'
+					: 'Provide a valid recipe URL to import.',
+				400
+			);
 		}
 		const payload = parsed.data;
 
@@ -104,6 +113,7 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 			{
 				url: payload.url,
 				...(payload.notes ? { notes: payload.notes } : {}),
+				...(payload.adjustments ? { adjustments: payload.adjustments } : {}),
 				authenticated: true,
 				runFallback: async (execute) => {
 					const host = getHostAIFor(currentUser.id);

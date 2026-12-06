@@ -14,6 +14,7 @@ import {
 import {
 	clampSubTimesWithinMax,
 	isDraftNutritionStale,
+	isValidNutrition,
 	MAX_COOKING_TIME,
 	MAX_DRAFT_INGREDIENTS,
 	MAX_DRAFT_STEPS,
@@ -1085,6 +1086,35 @@ export function formatRecipeShareText(recipe: Recipe, servings?: number): string
 	}
 	if (stepLines.length) {
 		sections.push(`Steps\n${stepLines.join('\n')}`);
+	}
+
+	const noteLines = (recipe.importNotes ?? [])
+		.map((note) => note.replace(/\s+/g, ' ').trim())
+		.filter(Boolean);
+	if (noteLines.length) {
+		sections.push(`Notes\n${noteLines.map((note) => `- ${note}`).join('\n')}`);
+	}
+
+	if (
+		!recipe.nutritionStale &&
+		isValidNutrition(recipe.nutrition) &&
+		!hasZeroNutrition(recipe.nutrition)
+	) {
+		const n = recipe.nutrition;
+		const formatMacro = (value: number) => String(Math.round(value * 100) / 100);
+		sections.push(
+			[
+				'Nutrition (per serving)',
+				`- Calories: ${formatMacro(n.calories)} kcal`,
+				`- Fat: ${formatMacro(n.fat)} g`,
+				`- Saturated fat: ${formatMacro(n.saturatedFat)} g`,
+				`- Sodium: ${formatMacro(n.sodium)} mg`,
+				`- Carbs: ${formatMacro(n.carbs)} g`,
+				`- Fiber: ${formatMacro(n.fiber)} g`,
+				`- Sugar: ${formatMacro(n.sugar)} g`,
+				`- Protein: ${formatMacro(n.protein)} g`
+			].join('\n')
+		);
 	}
 
 	const trimmedSourceName = recipe.sourceName?.trim().slice(0, 200) || '';

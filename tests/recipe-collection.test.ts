@@ -1620,3 +1620,76 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 	assert.equal('sampleSaved' in sampleUnbookmarked.recipes[1]!, false);
 	assert.ok(validateAppState({ ...createNewUserState(), recipes: sampleUnbookmarked.recipes }));
 });
+
+test('formatRecipeShareText exports importNotes and valid per-serving Nutrition before Source while omitting stale or zero nutrition', () => {
+	const baseDish = {
+		...structuredClone(seedRecipes[0]),
+		title: 'Herbed White Bean Stew',
+		description: 'Cozy lemony stew.',
+		time: 30,
+		servings: 4,
+		cuisine: 'Mediterranean',
+		difficulty: 'Easy',
+		tags: ['stew', 'vegetarian'],
+		ingredients: [
+			{ name: 'cannellini beans', quantity: 2, unit: 'can (15 oz)', note: 'drained' },
+			{ name: 'vegetable broth', quantity: 3, unit: 'cup' }
+		],
+		steps: ['Simmer beans with broth and herbs.', 'Finish with lemon zest.'],
+		importNotes: [
+			'Mash a handful of beans against the pot to thicken the broth.',
+			'Keeps refrigerated for up to 4 days.'
+		],
+		nutrition: {
+			calories: 310,
+			fat: 7,
+			saturatedFat: 1,
+			sodium: 480,
+			carbs: 46,
+			fiber: 11,
+			sugar: 3,
+			protein: 15
+		},
+		nutritionStale: false,
+		source: 'https://recipes.example.com/white-bean-stew',
+		sourceName: ' Mediterranean Pantry '
+	};
+
+	const exported = formatRecipeShareText(baseDish, 2);
+	assert.match(
+		exported,
+		/Notes\n- Mash a handful of beans against the pot to thicken the broth\.\n- Keeps refrigerated for up to 4 days\./
+	);
+	assert.match(
+		exported,
+		/Nutrition \(per serving\)\n- Calories: 310 kcal\n- Fat: 7 g\n- Saturated fat: 1 g\n- Sodium: 480 mg\n- Carbs: 46 g\n- Fiber: 11 g\n- Sugar: 3 g\n- Protein: 15 g/
+	);
+	assert.match(
+		exported,
+		/Source: Mediterranean Pantry \(https:\/\/recipes\.example\.com\/white-bean-stew\)$/
+	);
+
+	// Stale or all-zero nutrition is omitted from shared text while Notes and Source remain.
+	const staleExport = formatRecipeShareText({ ...baseDish, nutritionStale: true });
+	assert.match(staleExport, /Notes\n- Mash a handful/);
+	assert.doesNotMatch(staleExport, /Nutrition \(per serving\)/);
+	assert.match(
+		staleExport,
+		/Source: Mediterranean Pantry \(https:\/\/recipes\.example\.com\/white-bean-stew\)$/
+	);
+
+	const zeroExport = formatRecipeShareText({
+		...baseDish,
+		nutrition: {
+			calories: 0,
+			fat: 0,
+			saturatedFat: 0,
+			sodium: 0,
+			carbs: 0,
+			fiber: 0,
+			sugar: 0,
+			protein: 0
+		}
+	});
+	assert.doesNotMatch(zeroExport, /Nutrition \(per serving\)/);
+});

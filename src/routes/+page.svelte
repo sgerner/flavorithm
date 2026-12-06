@@ -446,6 +446,8 @@
 	import {
 		containsEmbeddedUrlScheme,
 		extractRecipeUrlFromText,
+		hasBoundaryRecipeAdjustmentDirective,
+		hasOnlyAttributedSourceUrl,
 		parseStructuredRecipeText
 	} from '#lib/recipe-scraper.ts';
 	import {
@@ -7939,16 +7941,32 @@
 		void openSettings('ai');
 	}
 	async function captureImport(
-		input: { url?: string; prompt: string; image?: string },
+		input: { url?: string; prompt: string; adjustments?: string; image?: string },
 		signal: AbortSignal
 	) {
 		autoStartImport = false;
 		const explicitUrl = input.url?.trim() || undefined;
 		const trimmedPrompt = input.prompt.trim();
+		const trimmedAdjustments = input.adjustments?.trim() ?? '';
+		const continuation: PendingAIContinuation = { kind: 'import' };
+		if (trimmedAdjustments) {
+			if (!(await needAI(continuation))) {
+				return null;
+			}
+			if (!explicitUrl && !trimmedPrompt && !input.image) {
+				throw new Error('Add a recipe link, recipe text, or a photo to apply AI changes.');
+			}
+		}
+		const promptHasOnlyAttributedSource =
+			!input.image && !explicitUrl && trimmedPrompt
+				? hasOnlyAttributedSourceUrl(trimmedPrompt)
+				: false;
 		const extractedExplicit =
 			!input.image && explicitUrl ? extractRecipeUrlFromText(explicitUrl) : null;
 		const extractedPrompt =
-			!input.image && !explicitUrl ? extractRecipeUrlFromText(trimmedPrompt) : null;
+			!input.image && !explicitUrl && !promptHasOnlyAttributedSource
+				? extractRecipeUrlFromText(trimmedPrompt)
+				: null;
 		const targetUrl = !input.image
 			? explicitUrl
 				? extractedExplicit &&
@@ -7991,6 +8009,7 @@
 				return {
 					url: targetUrl,
 					...(importNotes ? { notes: importNotes } : {}),
+					...(trimmedAdjustments ? { adjustments: trimmedAdjustments } : {}),
 					...(hostMode && chatGPT.host
 						? {
 								usePersonalAI: false,
@@ -8012,12 +8031,34 @@
 				};
 			};
 			try {
-				return await request('/api/recipe-import', buildImportPayload(useHost), 'POST', signal);
+				const imported = await request(
+					'/api/recipe-import',
+					buildImportPayload(useHost),
+					'POST',
+					signal
+				);
+				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+				return imported;
 			} catch (err) {
 				if (useHost && isHostAIFallbackError(err)) {
 					await refreshConnections().catch(() => {});
 					if (hasPersonalAIReady()) {
-						return await request('/api/recipe-import', buildImportPayload(false), 'POST', signal);
+						const imported = await request(
+							'/api/recipe-import',
+							buildImportPayload(false),
+							'POST',
+							signal
+						);
+						if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+						return imported;
+					}
+					if (trimmedAdjustments) {
+						try {
+							return await redirectAfterHostAIFallback(err, continuation);
+						} catch (redirectErr) {
+							if (isAISetupRedirectError(redirectErr)) return null;
+							throw redirectErr;
+						}
 					}
 				}
 				throw err;
@@ -8026,10 +8067,12 @@
 		if (
 			!input.image &&
 			!explicitUrl &&
+			!trimmedAdjustments &&
 			trimmedPrompt &&
 			!extractedPrompt?.urlCount &&
 			!extractedPrompt?.hasUnsupportedScheme &&
-			!containsEmbeddedUrlScheme(trimmedPrompt)
+			(promptHasOnlyAttributedSource || !containsEmbeddedUrlScheme(trimmedPrompt)) &&
+			!(isAIReady() && hasBoundaryRecipeAdjustmentDirective(trimmedPrompt))
 		) {
 			const localDraft = parseStructuredRecipeText(trimmedPrompt);
 			if (localDraft) {
@@ -8037,8 +8080,7 @@
 				return localDraft;
 			}
 		}
-		const continuation: PendingAIContinuation = { kind: 'import' };
-		if (!(await needAI(continuation))) {
+		if (!trimmedAdjustments && !(await needAI(continuation))) {
 			return null;
 		}
 		if (input.image && !usingHostAI) {
@@ -8058,7 +8100,15 @@
 			}
 		}
 		try {
-			return await ai('capture', input, signal, continuation);
+			return await ai(
+				'capture',
+				{
+					...input,
+					...(trimmedAdjustments ? { adjustments: trimmedAdjustments } : {})
+				},
+				signal,
+				continuation
+			);
 		} catch (e) {
 			if (isAISetupRedirectError(e)) return null;
 			throw e;
