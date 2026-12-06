@@ -37,12 +37,14 @@ import * as dataMod from '../src/lib/data.ts';
 import { defaultPreferences } from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
+import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import type { PantryDraft, StagedPantryItem } from '../src/lib/kitchen-workflows.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -51,6 +53,7 @@ import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
+import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
@@ -939,6 +942,7 @@ function createReactivePage(options?: {
 		},
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			...focusMod,
 			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
@@ -962,6 +966,7 @@ function createReactivePage(options?: {
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
@@ -978,11 +983,16 @@ function createReactivePage(options?: {
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/state-schema.ts': stateSchemaMod,
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/AccountDialogs.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/HouseholdDialogs.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/DisclosureButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/HostAIDefault.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/SearchPicker.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
@@ -990,6 +1000,8 @@ function createReactivePage(options?: {
 		'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/PantryView.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ShoppingView.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
 			__esModule: true,
@@ -1966,6 +1978,8 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 		'@lucide/svelte': iconProxy,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/focus.ts': {
+			...focusMod,
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -3503,7 +3517,10 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
-		'#lib/recipe-scraper.ts': scraperMod
+		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/list-editors.ts': listEditorsMod,
+		'#lib/search-picker.ts': searchPickerMod,
+		'#lib/state-schema.ts': stateSchemaMod
 	};
 	const compileSsrComponent = (filename: string) => {
 		const childJs = ts.transpileModule(
@@ -3513,6 +3530,9 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		const childExports: Record<string, unknown> = {};
 		const childSandbox: Record<string, unknown> = {
 			exports: childExports,
+			Date,
+			JSON,
+			encodeURIComponent,
 			Boolean,
 			Number,
 			String,
@@ -3555,6 +3575,16 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 	);
 	scanSsrModMap['#lib/components/RecipeImport.svelte'] = compileSsrComponent(
 		'src/lib/components/RecipeImport.svelte'
+	);
+	const toggleButtonSsr = compileSsrComponent('src/lib/components/ToggleButton.svelte');
+	scanSsrModMap['#lib/components/ToggleButton.svelte'] = toggleButtonSsr;
+	const disclosureButtonSsr = compileSsrComponent('src/lib/components/DisclosureButton.svelte');
+	scanSsrModMap['#lib/components/DisclosureButton.svelte'] = disclosureButtonSsr;
+	scanSsrModMap['#lib/components/PantryView.svelte'] = compileSsrComponent(
+		'src/lib/components/PantryView.svelte'
+	);
+	scanSsrModMap['#lib/components/ShoppingView.svelte'] = compileSsrComponent(
+		'src/lib/components/ShoppingView.svelte'
 	);
 
 	const renderPageHtml = (setup: (api: PageContinuationApi) => void) => {

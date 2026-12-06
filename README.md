@@ -288,6 +288,7 @@ Give the process a persistent writable volume for `FLAVORITHM_DB_PATH`; the defa
 | `npm run build`               | Build the SvelteKit Node adapter app.                                                                                                                          |
 | `npm start`                   | Run the built app with `server.mjs`.                                                                                                                           |
 | `npm run test:smoke`          | Start the built app with an isolated in-memory database and exercise production HTTP routes. Build first.                                                      |
+| `npm run test:browser`        | Run headless Chrome CDP checks (`scripts/browser-test.mjs`) for pantry, shopping, and keyboard focus flows. Build first.                                       |
 | `npm run seed:dev`            | Create a disposable prefilled local demo account; see [development fixtures](docs/dev-fixtures.md).                                                            |
 | `npm run auth:reset-password` | Reset a local account password from the terminal and revoke active sessions.                                                                                   |
 | `npm run readiness`           | Check deployment configuration without printing credentials.                                                                                                   |

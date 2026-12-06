@@ -19,9 +19,11 @@ import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
+import * as focusMod from '../src/lib/focus.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
@@ -136,6 +138,8 @@ const dialogCloseSource = readRepoFile('src/lib/components/DialogCloseButton.sve
 const modalDialogSource = readRepoFile('src/lib/components/ModalDialog.svelte');
 const mobileDrawerSource = readRepoFile('src/lib/components/MobileDrawer.svelte');
 const formFieldSource = readRepoFile('src/lib/components/FormField.svelte');
+const pantryViewSource = readRepoFile('src/lib/components/PantryView.svelte');
+const shoppingViewSource = readRepoFile('src/lib/components/ShoppingView.svelte');
 
 const coreModMap: Record<string, unknown> = {
 	svelte,
@@ -145,12 +149,19 @@ const coreModMap: Record<string, unknown> = {
 	'svelte/internal/server': svelteServer,
 	'@lucide/svelte': iconProxy,
 	'#lib/action-labels.ts': actionLabelsMod,
+	'#lib/aria-labels.ts': ariaLabelsMod,
+	'#lib/domain.ts': domainMod,
 	'#lib/focus.ts': {
+		...focusMod,
 		activeFocusedElement: () => null,
 		focusTrap: () => ({}),
 		busyAction: () => ({}),
 		focusHandoff: () => ({})
 	},
+	'#lib/kitchen-workflows.ts': workflowsMod,
+	'#lib/list-editors.ts': listEditorsMod,
+	'#lib/recipe-collection.ts': recipeCollectionMod,
+	'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 	'#lib/motion.ts': {
 		backdropMotion: () => ({}),
 		dialogMotion: () => ({}),
@@ -197,6 +208,22 @@ const baseModMap: Record<string, unknown> = {
 	'#lib/components/MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
 	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer }
 };
+
+const PantryViewServer = loadServerComponent(
+	compileServerComponent(pantryViewSource, 'src/lib/components/PantryView.svelte'),
+	{
+		...baseModMap,
+		'#lib/components/DisclosureButton.svelte': {
+			__esModule: true,
+			default: DisclosureButtonServer
+		},
+		'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
+	}
+);
+const ShoppingViewServer = loadServerComponent(
+	compileServerComponent(shoppingViewSource, 'src/lib/components/ShoppingView.svelte'),
+	baseModMap
+);
 
 function walkAst(node: unknown, visit: (entry: Record<string, any>) => void) {
 	if (!node || typeof node !== 'object') return;
@@ -603,6 +630,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/domain.ts': domainMod,
 				'#lib/import-session.ts': importSessionMod,
 				'#lib/kitchen-workflows.ts': workflowsMod,
+				'#lib/list-editors.ts': listEditorsMod,
 				'#lib/discovery.ts': discoveryMod,
 				'#lib/recipe-collection.ts': recipeCollectionMod,
 				'#lib/recipe-detail.ts': recipeDetailMod,
@@ -640,6 +668,8 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
+				'#lib/components/PantryView.svelte': { __esModule: true, default: PantryViewServer },
+				'#lib/components/ShoppingView.svelte': { __esModule: true, default: ShoppingViewServer },
 				'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/AccountDialogs.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/HouseholdDialogs.svelte': { __esModule: true, default: noopComponent },

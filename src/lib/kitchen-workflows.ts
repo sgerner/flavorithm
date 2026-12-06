@@ -1019,7 +1019,7 @@ export interface ShoppingItemDraft {
 	unit: string;
 }
 
-const MIN_SHOPPING_QUANTITY = 0.000001;
+export const MIN_SHOPPING_QUANTITY = 0.000001;
 
 /** Clamp and trim a shopping item's editable fields so inline edits remain valid. */
 export function normalizeShoppingItem(
@@ -1039,11 +1039,14 @@ export function normalizeShoppingItem(
 		(typeof rawQuantity === 'string' && !rawQuantity.trim())
 			? Number.NaN
 			: Number(rawQuantity);
+	const roundedExisting = Number.isFinite(item.quantity)
+		? roundShoppingQuantity(item.quantity)
+		: Number.NaN;
 	const fallbackQuantity =
-		Number.isFinite(item.quantity) &&
-		item.quantity >= MIN_SHOPPING_QUANTITY &&
-		item.quantity <= MAX_SHOPPING_QUANTITY
-			? roundShoppingQuantity(item.quantity)
+		Number.isFinite(roundedExisting) &&
+		roundedExisting >= MIN_SHOPPING_QUANTITY &&
+		roundedExisting <= MAX_SHOPPING_QUANTITY
+			? roundedExisting
 			: 1;
 	const quantity =
 		Number.isFinite(parsed) && parsed > 0
@@ -1104,7 +1107,9 @@ export function revertShoppingItem(
 	snapshot: ShoppingItemSnapshot
 ): ShoppingItem {
 	item.name = snapshot.name;
-	item.quantity = snapshot.quantity;
+	item.quantity = Number.isFinite(snapshot.quantity)
+		? roundShoppingQuantity(snapshot.quantity)
+		: snapshot.quantity;
 	item.unit = snapshot.unit;
 	normalizeShoppingItem(item);
 	if (snapshot.customized !== undefined) item.customized = snapshot.customized;
