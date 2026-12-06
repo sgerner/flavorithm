@@ -18,6 +18,7 @@ import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
@@ -29,6 +30,7 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
+import * as searchPickerMod from '../src/lib/search-picker.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
@@ -480,11 +482,16 @@ class MockElement extends MockNode {
 	private _inert = false;
 	open = false;
 	disabled = false;
+	selected = false;
 	scrollTop = 0;
 	offsetParent: object | null = {};
 	lastFocusOptions: { preventScroll?: boolean } | undefined = undefined;
 	content: MockDocumentFragment | null = null;
 	private _innerHTML = '';
+
+	get options(): MockElement[] {
+		return this.tagName === 'SELECT' ? this.querySelectorAll('option') : [];
+	}
 
 	constructor(doc: MockDocument, tagName: string, attrs: Record<string, string> = {}) {
 		super(doc, 1);
@@ -1159,6 +1166,7 @@ function compileClientSource(
 			'#lib/aria-labels.ts': ariaLabelsMod,
 			'#lib/focus.ts': focusMod,
 			'#lib/form-validation.ts': formValidationMod,
+			'#lib/identity-headers.ts': identityHeadersMod,
 			'#lib/motion.ts': {
 				backdropMotion: () => ({ duration: 0 }),
 				dialogMotion: () => ({ duration: 0 }),
@@ -1186,6 +1194,7 @@ function compileClientSource(
 			cancelAnimationFrame: mockWin.cancelAnimationFrame,
 			queueMicrotask,
 			setTimeout,
+			fetch: (...args: unknown[]) => (mockWin as any).fetch(...args),
 			clearTimeout
 		}
 	});
@@ -1214,6 +1223,7 @@ const RecipeDetail = compileClientComponent('src/lib/components/RecipeDetail.sve
 	'#lib/components/ToggleButton.svelte': componentModule(ToggleButton),
 	'#lib/discovery.ts': discoveryMod,
 	'#lib/form-validation.ts': formValidationMod,
+	'#lib/identity-headers.ts': identityHeadersMod,
 	'#lib/recipe-cover.ts': coverMod,
 	'#lib/recipe-draft.ts': recipeDraftMod,
 	'#lib/recipe-detail.ts': recipeDetailMod
@@ -3381,18 +3391,64 @@ test(
 		flushSync();
 		await flushMicrotasks();
 
-		// 1. Revoking invitations hands focus to the next invite row button, then to Create invitation
+		// 1. Revoking invitations stages inline confirmation, returns focus on Keep/Escape, and hands focus to the next invite row button then Create invitation on confirm
 		const firstRevoke = host.querySelectorAll('.invite-row button')[0]!;
 		firstRevoke.focus();
 		firstRevoke.dispatchEvent({ type: 'click', bubbles: true });
 		flushSync();
 		await flushMicrotasks();
+		assert.equal(harness.invites.length, 2);
+		const keepFirstBtn = host.querySelector('.invite-row .unsynced-exit-actions .secondary')!;
+		assert.equal(keepFirstBtn.textContent?.trim(), 'Keep invitation');
+		assert.equal(doc.activeElement === keepFirstBtn, true);
+
+		keepFirstBtn.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.invites.length, 2);
+		assert.equal(host.querySelector('.invite-row .unsynced-exit-confirm'), null);
+		const restoredFirstRevoke = host.querySelectorAll('.invite-row button')[0]!;
+		assert.equal(doc.activeElement === restoredFirstRevoke, true);
+
+		restoredFirstRevoke.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		const escapeKeepBtn = host.querySelector('.invite-row .unsynced-exit-actions .secondary')!;
+		assert.equal(doc.activeElement === escapeKeepBtn, true);
+		escapeKeepBtn.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.modal, 'household');
+		assert.equal(harness.invites.length, 2);
+		assert.equal(host.querySelector('.invite-row .unsynced-exit-confirm'), null);
+		const afterEscapeRevoke = host.querySelectorAll('.invite-row button')[0]!;
+		assert.equal(doc.activeElement === afterEscapeRevoke, true);
+
+		afterEscapeRevoke.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		const confirmFirstRevoke = host.querySelector(
+			'.invite-row .unsynced-exit-actions .danger-action'
+		)!;
+		confirmFirstRevoke.focus();
+		confirmFirstRevoke.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.invites.length, 1);
 		const remainingRevoke = host.querySelector('.invite-row button')!;
 		assert.equal(doc.activeElement === remainingRevoke, true);
 
 		remainingRevoke.dispatchEvent({ type: 'click', bubbles: true });
 		flushSync();
 		await flushMicrotasks();
+		const confirmSecondRevoke = host.querySelector(
+			'.invite-row .unsynced-exit-actions .danger-action'
+		)!;
+		confirmSecondRevoke.focus();
+		confirmSecondRevoke.dispatchEvent({ type: 'click', bubbles: true });
+		flushSync();
+		await flushMicrotasks();
+		assert.equal(harness.invites.length, 0);
 		const createInviteBtn = host.querySelector('.household-invites button.primary')!;
 		assert.equal(doc.activeElement === createInviteBtn, true);
 
@@ -3515,5 +3571,323 @@ test(
 		assert.equal(doc.activeElement?.id, 'household-join-code');
 
 		await unmount(instance);
+	})
+);
+
+test(
+	'AIConnection stages inline confirmations for personal disconnect and host disable with focusHandoff, busyAction, Escape, and prop resets',
+	withMockDOM(async (doc, win) => {
+		const host = doc.el('div');
+		doc.body.append(host);
+
+		const HostAIDefault = compileClientComponent('src/lib/components/HostAIDefault.svelte', {
+			'./FormField.svelte': { __esModule: true, default: FormField }
+		});
+		const SearchPicker = compileClientComponent('src/lib/components/SearchPicker.svelte', {
+			'#lib/search-picker.ts': searchPickerMod
+		});
+		const AIConnection = compileClientComponent('src/lib/components/AIConnection.svelte', {
+			'./FormField.svelte': { __esModule: true, default: FormField },
+			'./HostAIDefault.svelte': { __esModule: true, default: HostAIDefault },
+			'./SearchPicker.svelte': { __esModule: true, default: SearchPicker },
+			'#lib/ai-connections.ts': aiConnectionsMod
+		});
+
+		const hostRequests: Array<Record<string, unknown>> = [];
+		const pendingHostResolvers: Array<(ok: boolean) => void> = [];
+		const prevFetch = (globalThis as any).fetch;
+		(win as any).fetch = async (_url: string, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+			hostRequests.push(body);
+			const ok = await new Promise<boolean>((resolve) => pendingHostResolvers.push(resolve));
+			return new Response(JSON.stringify(ok ? { ok: true } : { error: 'Host disable failed.' }), {
+				status: ok ? 200 : 500,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		};
+		(globalThis as any).fetch = (win as any).fetch;
+
+		let harness!: {
+			signedIn: boolean;
+			busy: boolean;
+			provider: string;
+			model: string;
+			usePersonalAI: boolean | undefined;
+			accountId: string;
+			connected: boolean;
+			hostAdmin: boolean;
+			hostModel: string | null;
+			disconnectCalls: number;
+			refreshCalls: number;
+		};
+
+		const AIHarness = compileClientSource(
+			'AIConnectionHarness.svelte',
+			`<script lang="ts">
+				import ModalDialog from '#lib/components/ModalDialog.svelte';
+				import AIConnection from '#lib/components/AIConnection.svelte';
+				import { createInitialState } from '#lib/data.ts';
+
+				let {
+					onReady,
+					onDisconnectTrigger
+				}: {
+					onReady: (api: unknown) => void;
+					onDisconnectTrigger: () => void;
+				} = $props();
+
+				let preferences = $state({
+					...createInitialState().preferences,
+					provider: 'chatgpt',
+					chatgptAccountId: 'acct-1',
+					model: 'gpt-5-codex'
+				});
+				let apiKey = $state('');
+				let signedIn = $state(true);
+				let busy = $state(false);
+				let connected = $state(true);
+				let accountId = $state('acct-1');
+				let hostAdmin = $state(true);
+				let hostModel = $state<string | null>(null);
+				let disconnectCalls = $state(0);
+				let refreshCalls = $state(0);
+
+				let accounts = $derived([
+					{ id: 'acct-1', label: 'Personal Plus', connected: accountId === 'acct-1' ? connected : true, planEnabled: true },
+					{ id: 'acct-2', label: 'Work Team', connected: true, planEnabled: true }
+				]);
+				let activeAccount = $derived(accounts.find((a) => a.id === preferences.chatgptAccountId));
+
+				$effect(() => onReady({
+					get signedIn() { return signedIn; },
+					set signedIn(v: boolean) { signedIn = v; },
+					get busy() { return busy; },
+					set busy(v: boolean) { busy = v; },
+					get provider() { return preferences.provider; },
+					set provider(v: string) { preferences.provider = v; },
+					get model() { return preferences.model; },
+					set model(v: string) { preferences.model = v; },
+					get usePersonalAI() { return preferences.usePersonalAI; },
+					set usePersonalAI(v: boolean | undefined) { preferences.usePersonalAI = v; },
+					get accountId() { return preferences.chatgptAccountId ?? ''; },
+					set accountId(v: string) {
+						accountId = v;
+						preferences.chatgptAccountId = v;
+					},
+					get connected() { return connected; },
+					set connected(v: boolean) { connected = v; },
+					get hostAdmin() { return hostAdmin; },
+					set hostAdmin(v: boolean) { hostAdmin = v; },
+					get hostModel() { return hostModel; },
+					set hostModel(v: string | null) { hostModel = v; },
+					get disconnectCalls() { return disconnectCalls; },
+					get refreshCalls() { return refreshCalls; }
+				}));
+			</script>
+			<ModalDialog label="Settings" viewKey="settings" onclose={() => {}}>
+				<AIConnection
+					bind:preferences
+					bind:apiKey
+					providers={[]}
+					accountModels={[{ id: 'gpt-5-codex', name: 'GPT-5 Codex', vision: true }]}
+					chatGPT={{
+						configured: true,
+						mode: 'device',
+						hostAdmin,
+						host: hostModel ? { model: hostModel } : null,
+						accounts
+					}}
+					{activeAccount}
+					{signedIn}
+					managedAuth={false}
+					{busy}
+					loading={false}
+					catalogError=""
+					authorizationUrl=""
+					device={null}
+					oncancel={() => {}}
+					oncopycode={() => {}}
+					onselect={(id) => { preferences.provider = id; }}
+					onaccount={() => {}}
+					onconnect={() => {}}
+					ondisconnect={() => {
+						disconnectCalls += 1;
+						onDisconnectTrigger();
+					}}
+					onrefresh={() => {
+						refreshCalls += 1;
+						hostModel = null;
+					}}
+					onsignin={() => {}}
+				/>
+			</ModalDialog>`,
+			{
+				'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialog },
+				'#lib/components/AIConnection.svelte': { __esModule: true, default: AIConnection },
+				'#lib/data.ts': dataMod
+			}
+		);
+
+		const disconnectControl: { finish: (() => void) | null } = { finish: null };
+		const instance = mount(AIHarness, {
+			target: host as unknown as Element,
+			props: {
+				onReady: (api: typeof harness) => {
+					harness = api;
+				},
+				onDisconnectTrigger: () => {
+					harness.busy = true;
+					disconnectControl.finish = () => {
+						harness.connected = false;
+						harness.model = '';
+						harness.busy = false;
+					};
+				}
+			}
+		});
+		try {
+			flushSync();
+			await flushMicrotasks();
+
+			// 1. Personal Disconnect stages confirmation, hands focus to Keep connection, and restores Disconnect on Keep/Escape
+			const disconnectBtn = host.querySelector(
+				'.connection-setup .connection-actions button.danger'
+			)!;
+			assert.equal(disconnectBtn.textContent?.trim(), 'Disconnect');
+			disconnectBtn.focus();
+			disconnectBtn.dispatchEvent({ type: 'click', bubbles: true });
+			flushSync();
+			await flushMicrotasks();
+			assert.equal(harness.disconnectCalls, 0);
+			const keepConnBtn = host.querySelector(
+				'.connection-setup .unsynced-exit-actions .secondary'
+			)!;
+			assert.equal(keepConnBtn.textContent?.trim(), 'Keep connection');
+			assert.equal(doc.activeElement === keepConnBtn, true);
+
+			keepConnBtn.dispatchEvent({ type: 'click', bubbles: true });
+			flushSync();
+			await flushMicrotasks();
+			assert.equal(host.querySelector('.connection-setup .unsynced-exit-confirm'), null);
+			const restoredDisconnectBtn = host.querySelector(
+				'.connection-setup .connection-actions button.danger'
+			)!;
+			assert.equal(doc.activeElement === restoredDisconnectBtn, true);
+
+			// Escape on staged confirmation cancels without invoking ondisconnect and restores focus to Disconnect
+			restoredDisconnectBtn.dispatchEvent({ type: 'click', bubbles: true });
+			flushSync();
+			await flushMicrotasks();
+			const escapeKeepConnBtn = host.querySelector(
+				'.connection-setup .unsynced-exit-actions .secondary'
+			)!;
+			escapeKeepConnBtn.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+			flushSync();
+			await flushMicrotasks();
+			assert.equal(harness.disconnectCalls, 0);
+			assert.equal(host.querySelector('.connection-setup .unsynced-exit-confirm'), null);
+			assert.equal(
+				doc.activeElement ===
+					host.querySelector('.connection-setup .connection-actions button.danger'),
+				true
+			);
+
+			// Switching accounts resets staged personal disconnect confirmation
+			const stageAgainBtn = host.querySelector(
+				'.connection-setup .connection-actions button.danger'
+			)!;
+			stageAgainBtn.focus();
+			stageAgainBtn.dispatchEvent({ type: 'click', bubbles: true });
+			flushSync();
+			assert.notEqual(host.querySelector('.connection-setup .unsynced-exit-confirm'), null);
+			harness.accountId = 'acct-2';
+			flushSync();
+			await flushMicrotasks();
+			assert.equal(host.querySelector('.connection-setup .unsynced-exit-confirm'), null);
+			harness.accountId = 'acct-1';
+			flushSync();
+
+			// Confirming Disconnect account guards repeat clicks via busyAction and hands focus to .connection-actions button
+			const stageConfirmBtn = host.querySelector(
+				'.connection-setup .connection-actions button.danger'
+			)!;
+			stageConfirmBtn.focus();
+			stageConfirmBtn.dispatchEvent({ type: 'click', bubbles: true });
+			flushSync();
+			await flushMicrotasks();
+			const confirmDisconnectBtn = host.querySelector(
+				'.connection-setup .unsynced-exit-actions .danger-button'
+			)!;
+			confirmDisconnectBtn.focus();
+			confirmDisconnectBtn.dispatchEvent({ type: 'click', bubbles: true });
+			flushSync();
+			assert.equal(harness.disconnectCalls, 1);
+			assert.equal(confirmDisconnectBtn.getAttribute('aria-disabled'), 'true');
+			// Duplicate click while busy is blocked by busyAction
+			confirmDisconnectBtn.dispatchEvent({ type: 'click', bubbles: true });
+			assert.equal(harness.disconnectCalls, 1);
+			disconnectControl.finish?.();
+			flushSync();
+			await flushMicrotasks();
+			assert.equal(host.querySelector('.connection-setup .unsynced-exit-confirm'), null);
+			const reconnectBtn = host.querySelector('.connection-setup .connection-actions button')!;
+			assert.equal(doc.activeElement === reconnectBtn, true);
+
+			// 2. Host AI disable stages inline confirmation, cancels cleanly, guards repeat clicks, and restores focus on confirm
+			harness.connected = true;
+			harness.model = 'gpt-5-codex';
+			harness.usePersonalAI = true;
+			harness.hostModel = 'gpt-5-codex';
+			flushSync();
+			await flushMicrotasks();
+
+			const disableHostTrigger = host.querySelector('.device-login button.secondary')!;
+			assert.equal(disableHostTrigger.textContent?.trim(), 'Disable host connection');
+			disableHostTrigger.focus();
+			disableHostTrigger.dispatchEvent({ type: 'click', bubbles: true });
+			flushSync();
+			await flushMicrotasks();
+			assert.equal(hostRequests.length, 0);
+			const keepHostBtn = host.querySelector('.device-login .unsynced-exit-actions .secondary')!;
+			assert.equal(keepHostBtn.textContent?.trim(), 'Keep host connection');
+			assert.equal(doc.activeElement === keepHostBtn, true);
+
+			keepHostBtn.dispatchEvent({ type: 'click', bubbles: true });
+			flushSync();
+			await flushMicrotasks();
+			assert.equal(host.querySelector('.device-login .unsynced-exit-confirm'), null);
+			const restoredHostTrigger = host.querySelector('.device-login button.secondary')!;
+			assert.equal(doc.activeElement === restoredHostTrigger, true);
+
+			restoredHostTrigger.dispatchEvent({ type: 'click', bubbles: true });
+			flushSync();
+			await flushMicrotasks();
+			const confirmHostDisableBtn = host.querySelector(
+				'.device-login .unsynced-exit-actions .danger-button'
+			)!;
+			confirmHostDisableBtn.focus();
+			confirmHostDisableBtn.dispatchEvent({ type: 'click', bubbles: true });
+			flushSync();
+			await flushMicrotasks();
+			assert.equal(hostRequests.length, 1);
+			assert.deepEqual(hostRequests[0], { action: 'host' });
+			assert.equal(confirmHostDisableBtn.getAttribute('aria-disabled'), 'true');
+			// Repeat click while hostBusy is true is blocked
+			confirmHostDisableBtn.dispatchEvent({ type: 'click', bubbles: true });
+			assert.equal(hostRequests.length, 1);
+
+			pendingHostResolvers.shift()?.(true);
+			await flushMicrotasks(6);
+			flushSync();
+			await flushMicrotasks();
+			assert.equal(harness.refreshCalls, 1);
+			assert.equal(host.querySelector('.device-login .unsynced-exit-confirm'), null);
+			const enableHostBtn = host.querySelector('.device-login button.secondary')!;
+			assert.equal(enableHostBtn.textContent?.trim(), 'Use selected connection for this host');
+			assert.equal(doc.activeElement === enableHostBtn, true);
+		} finally {
+			(globalThis as any).fetch = prevFetch;
+			await unmount(instance);
+		}
 	})
 );

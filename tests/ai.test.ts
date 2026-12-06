@@ -4,11 +4,7 @@ import { beforeEach, test } from 'node:test';
 import { buildAIPayload } from '../src/lib/ai-connections.ts';
 import { createInitialState } from '../src/lib/data.ts';
 import { normalizeDiet } from '../src/lib/discovery.ts';
-import {
-	ChatGPTInferenceError,
-	evictChatGPTModelCatalog
-} from '../src/lib/server/chatgpt-inference.ts';
-import { codexSubscriptionFetch } from '../src/lib/server/codex-device.ts';
+import { ChatGPTInferenceError } from '../src/lib/server/chatgpt-inference.ts';
 import {
 	AIRequestError,
 	AIRequestSchema,
@@ -24,14 +20,16 @@ import {
 	parseDataImage,
 	parseModelJson,
 	readPublicModelCatalogVariant,
-	resetPublicModelCatalogCache,
 	resolveChatGPTModelCatalog,
+	resetPublicModelCatalogCache,
 	runAIRequest,
 	transformModelCatalog,
 	validateAIRequest,
 	validateCaptureRecipeUrl,
 	withHostAIOverride
 } from '../src/lib/server/ai.ts';
+import { codexSubscriptionFetch } from '../src/lib/server/codex-device.ts';
+import { evictChatGPTModelCatalog } from '../src/lib/server/chatgpt-inference.ts';
 
 beforeEach(() => resetPublicModelCatalogCache());
 
@@ -5518,6 +5516,194 @@ test('capture extracts PropertyValue/ItemList ingredients and QuantitativeValue 
 	assert.match(fallbackPrompt, /Fallback Bowl/);
 });
 
+test('capture extracts social/video captions and JSON-LD fallbacks within 20,000 chars, passes metaTitle, deduplicates SSR captions, and retains empty-shell metaImage/sourceUrl on notes or photo fallback', async () => {
+	const tinyPngDataUrl =
+		'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+	// 1. YouTube VideoObject client shell with empty <body> forwards metaTitle + description caption and retains validated thumbnailUrl & og:site_name.
+	let youtubePrompt = '';
+	const youtubeVideoShell = `<!doctype html><html><head>
+		<link rel="canonical" href="https://www.youtube.com/watch?v=cap99">
+		<meta property="og:site_name" content="YouTube">
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': ['https://schema.org/VideoObject'],
+			name: 'Brown Butter Sage Gnocchi',
+			description:
+				'Pan-sear shelf-stable gnocchi in olive oil, then baste with foaming brown butter, crispy sage leaves, and lemon juice.',
+			thumbnailUrl: [
+				'https://user:pass@i.ytimg.com/vi/cap99/bad.jpg',
+				'https://i.ytimg.com/vi/cap99/hqdefault.jpg'
+			]
+		})}</script>
+	</head><body><div id="app"></div></body></html>`;
+
+	const ytCapture = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://www.youtube.com/watch?v=cap99&t=12s'
+		},
+		async (_input, init) => {
+			youtubePrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								...capturedRecipe,
+								title: 'Brown Butter Sage Gnocchi',
+								image: 'https://hallucinated.example.com/fake.jpg'
+							})
+						}
+					}
+				]
+			});
+		},
+		async () => new Response(youtubeVideoShell, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.match(
+		youtubePrompt,
+		/Page title metadata from the fetched page: "Brown Butter Sage Gnocchi"/
+	);
+	assert.match(youtubePrompt, /Pan-sear shelf-stable gnocchi/);
+	assert.equal(ytCapture.recipe.source, 'https://www.youtube.com/watch?v=cap99');
+	assert.equal(ytCapture.recipe.sourceName, 'YouTube');
+	assert.equal(ytCapture.recipe.image, 'https://i.ytimg.com/vi/cap99/hqdefault.jpg');
+	assert.equal(ytCapture.recipe.provenance, 'web-import');
+
+	// 2. Instagram SocialMediaPosting / Article fallback places caption ahead of sparse body chrome, caps combined text at 20,000 chars, and deduplicates SSR-repeated captions.
+	const longSocialCaption = `Whipped feta dip with hot honey and pistachios! ${'c'.repeat(19_960)}`;
+	const socialSparseHtml = `<!doctype html><html><head>
+		<meta property="og:title" content="Whipped Feta Dip">
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'SocialMediaPosting',
+			articleBody: longSocialCaption,
+			image: { '@type': 'ImageObject', contentUrl: 'https://cdn.example.test/feta-dip.jpg' }
+		})}</script>
+	</head><body><div>Sign up to see photos and videos from friends • BODY_CHROME_TAIL</div></body></html>`;
+
+	let socialPrompt = '';
+	const socialCapture = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://social.example.test/p/feta-dip'
+		},
+		async (_input, init) => {
+			socialPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
+			});
+		},
+		async () => new Response(socialSparseHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.match(socialPrompt, /Page title metadata from the fetched page: "Whipped Feta Dip"/);
+	const readableTextMatch =
+		/Readable text from the fetched page: ("[\s\S]*")\nCanonical source URL/.exec(socialPrompt);
+	assert.ok(readableTextMatch);
+	const socialReadable = JSON.parse(readableTextMatch[1]) as string;
+	assert.equal(socialReadable.length, 20_000);
+	assert.match(socialReadable, /^Whipped Feta Dip\n\nWhipped feta dip with hot honey/);
+	assert.equal(socialReadable.includes('BODY_CHROME_TAIL'), false);
+	assert.equal(socialCapture.recipe.image, 'https://cdn.example.test/feta-dip.jpg');
+
+	const repeatedBlogCaption =
+		'Char sweet corn in a dry cast-iron skillet and toss with lime crema.';
+	const ssrBlogHtml = `<!doctype html><html><head>
+		<meta property="og:title" content="Skillet Street Corn">
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'BlogPosting',
+			headline: 'Skillet Street Corn',
+			description: repeatedBlogCaption
+		})}</script>
+	</head><body><main><h1>Skillet Street Corn</h1><p>${repeatedBlogCaption}</p></main></body></html>`;
+	let ssrBlogPrompt = '';
+	await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://blog.example.test/street-corn'
+		},
+		async (_input, init) => {
+			ssrBlogPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
+			});
+		},
+		async () => new Response(ssrBlogHtml, { headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(ssrBlogPrompt.split(repeatedBlogCaption).length - 1, 1);
+
+	// 3. Standalone empty shell (even with og:title and og:image) rejects with HTTP 422 and 0 model calls,
+	//    while accompanying photo OR notes retains loadedPage.metaImage and canonical loadedPage.sourceUrl.
+	const emptyReelShell = `<!doctype html><html><head>
+		<link rel="canonical" href="https://social.example.test/reel/shell-42">
+		<meta property="og:site_name" content="Instagram">
+		<meta property="og:title" content="Instagram">
+		<meta property="og:image" content="https://cdn.example.test/reel-shell-42.jpg">
+	</head><body><div id="root"></div></body></html>`;
+
+	let emptyShellModelCalls = 0;
+	await assert.rejects(
+		runAIRequest(
+			{
+				action: 'capture',
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'capture-key',
+				url: 'https://social.example.test/reel/shell-42?utm_source=ig'
+			},
+			async () => {
+				emptyShellModelCalls += 1;
+				return jsonResponse({
+					choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
+				});
+			},
+			async () => new Response(emptyReelShell, { headers: { 'content-type': 'text/html' } })
+		),
+		(err: unknown) =>
+			err instanceof AIRequestError &&
+			err.status === 422 &&
+			/does not contain readable recipe content/i.test(err.message)
+	);
+	assert.equal(emptyShellModelCalls, 0);
+
+	const photoWithEmptyShell = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4o-mini',
+			apiKey: 'capture-key',
+			url: 'https://social.example.test/reel/shell-42?utm_source=ig',
+			image: tinyPngDataUrl
+		},
+		async () =>
+			jsonResponse({ choices: [{ message: { content: JSON.stringify(capturedRecipe) } }] }),
+		async () => new Response(emptyReelShell, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.equal(photoWithEmptyShell.recipe.source, 'https://social.example.test/reel/shell-42');
+	assert.equal(photoWithEmptyShell.recipe.image, 'https://cdn.example.test/reel-shell-42.jpg');
+	assert.equal(photoWithEmptyShell.recipe.sourceName, 'Instagram');
+	assert.equal(photoWithEmptyShell.recipe.provenance, 'ai-generated');
+	assert.ok(
+		photoWithEmptyShell.assumptions.some((note: string) =>
+			/Could not read the linked webpage/i.test(note)
+		)
+	);
+});
+
 test('resolveChatGPTModelCatalog caches raw account models by transport and hashed credential, clones lists, survives models.dev outage without poisoning cache, and rebinds Codex transport cleanly', async () => {
 	let publicCatalogCalls = 0;
 	let siwcModelsCalls = 0;
@@ -5899,192 +6085,4 @@ test('runAIRequest with ChatGPT reasoning overrides validates basics before cata
 	);
 	assert.equal(openAIModelsCalls, 1);
 	assert.equal(inferenceCalls, 5);
-});
-
-test('capture extracts social/video captions and JSON-LD fallbacks within 20,000 chars, passes metaTitle, deduplicates SSR captions, and retains empty-shell metaImage/sourceUrl on notes or photo fallback', async () => {
-	const tinyPngDataUrl =
-		'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
-
-	// 1. YouTube VideoObject client shell with empty <body> forwards metaTitle + description caption and retains validated thumbnailUrl & og:site_name.
-	let youtubePrompt = '';
-	const youtubeVideoShell = `<!doctype html><html><head>
-		<link rel="canonical" href="https://www.youtube.com/watch?v=cap99">
-		<meta property="og:site_name" content="YouTube">
-		<script type="application/ld+json">${JSON.stringify({
-			'@context': 'https://schema.org',
-			'@type': ['https://schema.org/VideoObject'],
-			name: 'Brown Butter Sage Gnocchi',
-			description:
-				'Pan-sear shelf-stable gnocchi in olive oil, then baste with foaming brown butter, crispy sage leaves, and lemon juice.',
-			thumbnailUrl: [
-				'https://user:pass@i.ytimg.com/vi/cap99/bad.jpg',
-				'https://i.ytimg.com/vi/cap99/hqdefault.jpg'
-			]
-		})}</script>
-	</head><body><div id="app"></div></body></html>`;
-
-	const ytCapture = (await runAIRequest(
-		{
-			action: 'capture',
-			provider: 'openai',
-			model: 'gpt-4.1-mini',
-			apiKey: 'capture-key',
-			url: 'https://www.youtube.com/watch?v=cap99&t=12s'
-		},
-		async (_input, init) => {
-			youtubePrompt = JSON.parse(String(init?.body)).messages[1].content;
-			return jsonResponse({
-				choices: [
-					{
-						message: {
-							content: JSON.stringify({
-								...capturedRecipe,
-								title: 'Brown Butter Sage Gnocchi',
-								image: 'https://hallucinated.example.com/fake.jpg'
-							})
-						}
-					}
-				]
-			});
-		},
-		async () => new Response(youtubeVideoShell, { headers: { 'content-type': 'text/html' } })
-	)) as any;
-
-	assert.match(
-		youtubePrompt,
-		/Page title metadata from the fetched page: "Brown Butter Sage Gnocchi"/
-	);
-	assert.match(youtubePrompt, /Pan-sear shelf-stable gnocchi/);
-	assert.equal(ytCapture.recipe.source, 'https://www.youtube.com/watch?v=cap99');
-	assert.equal(ytCapture.recipe.sourceName, 'YouTube');
-	assert.equal(ytCapture.recipe.image, 'https://i.ytimg.com/vi/cap99/hqdefault.jpg');
-	assert.equal(ytCapture.recipe.provenance, 'web-import');
-
-	// 2. Instagram SocialMediaPosting / Article fallback places caption ahead of sparse body chrome, caps combined text at 20,000 chars, and deduplicates SSR-repeated captions.
-	const longSocialCaption = `Whipped feta dip with hot honey and pistachios! ${'c'.repeat(19_960)}`;
-	const socialSparseHtml = `<!doctype html><html><head>
-		<meta property="og:title" content="Whipped Feta Dip">
-		<script type="application/ld+json">${JSON.stringify({
-			'@context': 'https://schema.org',
-			'@type': 'SocialMediaPosting',
-			articleBody: longSocialCaption,
-			image: { '@type': 'ImageObject', contentUrl: 'https://cdn.example.test/feta-dip.jpg' }
-		})}</script>
-	</head><body><div>Sign up to see photos and videos from friends • BODY_CHROME_TAIL</div></body></html>`;
-
-	let socialPrompt = '';
-	const socialCapture = (await runAIRequest(
-		{
-			action: 'capture',
-			provider: 'openai',
-			model: 'gpt-4.1-mini',
-			apiKey: 'capture-key',
-			url: 'https://social.example.test/p/feta-dip'
-		},
-		async (_input, init) => {
-			socialPrompt = JSON.parse(String(init?.body)).messages[1].content;
-			return jsonResponse({
-				choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
-			});
-		},
-		async () => new Response(socialSparseHtml, { headers: { 'content-type': 'text/html' } })
-	)) as any;
-
-	assert.match(socialPrompt, /Page title metadata from the fetched page: "Whipped Feta Dip"/);
-	const readableTextMatch =
-		/Readable text from the fetched page: ("[\s\S]*")\nCanonical source URL/.exec(socialPrompt);
-	assert.ok(readableTextMatch);
-	const socialReadable = JSON.parse(readableTextMatch[1]) as string;
-	assert.equal(socialReadable.length, 20_000);
-	assert.match(socialReadable, /^Whipped Feta Dip\n\nWhipped feta dip with hot honey/);
-	assert.equal(socialReadable.includes('BODY_CHROME_TAIL'), false);
-	assert.equal(socialCapture.recipe.image, 'https://cdn.example.test/feta-dip.jpg');
-
-	const repeatedBlogCaption =
-		'Char sweet corn in a dry cast-iron skillet and toss with lime crema.';
-	const ssrBlogHtml = `<!doctype html><html><head>
-		<meta property="og:title" content="Skillet Street Corn">
-		<script type="application/ld+json">${JSON.stringify({
-			'@context': 'https://schema.org',
-			'@type': 'BlogPosting',
-			headline: 'Skillet Street Corn',
-			description: repeatedBlogCaption
-		})}</script>
-	</head><body><main><h1>Skillet Street Corn</h1><p>${repeatedBlogCaption}</p></main></body></html>`;
-	let ssrBlogPrompt = '';
-	await runAIRequest(
-		{
-			action: 'capture',
-			provider: 'openai',
-			model: 'gpt-4.1-mini',
-			apiKey: 'capture-key',
-			url: 'https://blog.example.test/street-corn'
-		},
-		async (_input, init) => {
-			ssrBlogPrompt = JSON.parse(String(init?.body)).messages[1].content;
-			return jsonResponse({
-				choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
-			});
-		},
-		async () => new Response(ssrBlogHtml, { headers: { 'content-type': 'text/html' } })
-	);
-	assert.equal(ssrBlogPrompt.split(repeatedBlogCaption).length - 1, 1);
-
-	// 3. Standalone empty shell (even with og:title and og:image) rejects with HTTP 422 and 0 model calls,
-	//    while accompanying photo OR notes retains loadedPage.metaImage and canonical loadedPage.sourceUrl.
-	const emptyReelShell = `<!doctype html><html><head>
-		<link rel="canonical" href="https://social.example.test/reel/shell-42">
-		<meta property="og:site_name" content="Instagram">
-		<meta property="og:title" content="Instagram">
-		<meta property="og:image" content="https://cdn.example.test/reel-shell-42.jpg">
-	</head><body><div id="root"></div></body></html>`;
-
-	let emptyShellModelCalls = 0;
-	await assert.rejects(
-		runAIRequest(
-			{
-				action: 'capture',
-				provider: 'openai',
-				model: 'gpt-4.1-mini',
-				apiKey: 'capture-key',
-				url: 'https://social.example.test/reel/shell-42?utm_source=ig'
-			},
-			async () => {
-				emptyShellModelCalls += 1;
-				return jsonResponse({
-					choices: [{ message: { content: JSON.stringify(capturedRecipe) } }]
-				});
-			},
-			async () => new Response(emptyReelShell, { headers: { 'content-type': 'text/html' } })
-		),
-		(err: unknown) =>
-			err instanceof AIRequestError &&
-			err.status === 422 &&
-			/does not contain readable recipe content/i.test(err.message)
-	);
-	assert.equal(emptyShellModelCalls, 0);
-
-	const photoWithEmptyShell = (await runAIRequest(
-		{
-			action: 'capture',
-			provider: 'openai',
-			model: 'gpt-4o-mini',
-			apiKey: 'capture-key',
-			url: 'https://social.example.test/reel/shell-42?utm_source=ig',
-			image: tinyPngDataUrl
-		},
-		async () =>
-			jsonResponse({ choices: [{ message: { content: JSON.stringify(capturedRecipe) } }] }),
-		async () => new Response(emptyReelShell, { headers: { 'content-type': 'text/html' } })
-	)) as any;
-
-	assert.equal(photoWithEmptyShell.recipe.source, 'https://social.example.test/reel/shell-42');
-	assert.equal(photoWithEmptyShell.recipe.image, 'https://cdn.example.test/reel-shell-42.jpg');
-	assert.equal(photoWithEmptyShell.recipe.sourceName, 'Instagram');
-	assert.equal(photoWithEmptyShell.recipe.provenance, 'ai-generated');
-	assert.ok(
-		photoWithEmptyShell.assumptions.some((note: string) =>
-			/Could not read the linked webpage/i.test(note)
-		)
-	);
 });

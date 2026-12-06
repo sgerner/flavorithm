@@ -469,13 +469,15 @@ export async function runConcurrentModelCatalog(options: {
 }
 
 /**
- * Run refreshAuth, refreshConnections, and loadModelCatalog concurrently when opening Settings
- * for a signed-in user, while handling identity changes or offline auth errors cleanly.
+ * Run refreshAuth, remote household revalidation, refreshConnections, and loadModelCatalog
+ * concurrently when opening Settings for a signed-in user, while handling identity changes or
+ * offline auth errors cleanly.
  */
 export async function runOpenSettingsWorkflow(options: {
 	initialUserId: string | null;
 	getCurrentUserId: () => string | null;
 	refreshAuth: () => Promise<{ stateLoaded?: boolean; sessionExpired?: boolean }>;
+	revalidateState?: () => Promise<unknown> | void;
 	loadConnectionsAndCatalog: () => Promise<void>;
 	onReadyToFocus?: () => Promise<void>;
 	onAuthError?: (error: unknown) => void;
@@ -500,6 +502,11 @@ export async function runOpenSettingsWorkflow(options: {
 
 	const authReloadedState =
 		authResult.status === 'fulfilled' && Boolean(authResult.value.stateLoaded);
+	const revalidateTask =
+		!authReloadedState && options.revalidateState
+			? settle(Promise.resolve().then(() => options.revalidateState!()))
+			: null;
+
 	if (!initialCatalogTask || authReloadedState || currentUserId !== options.initialUserId) {
 		if (options.onReadyToFocus) {
 			await options.onReadyToFocus();
@@ -509,12 +516,28 @@ export async function runOpenSettingsWorkflow(options: {
 		} catch (error) {
 			if (options.getCurrentUserId()) options.onError(error);
 		}
+		if (revalidateTask) {
+			const revalidateResult = await revalidateTask;
+			if (revalidateResult.status === 'rejected' && options.getCurrentUserId() === currentUserId) {
+				options.onError(revalidateResult.reason);
+			}
+		}
 		return;
 	}
 
-	const catalogResult = await initialCatalogTask;
+	const [catalogResult, revalidateResult] = await Promise.all([
+		initialCatalogTask,
+		revalidateTask ?? Promise.resolve(null)
+	]);
 	if (catalogResult.status === 'rejected' && options.getCurrentUserId() === options.initialUserId) {
 		options.onError(catalogResult.reason);
+	}
+	if (
+		revalidateResult &&
+		revalidateResult.status === 'rejected' &&
+		options.getCurrentUserId() === options.initialUserId
+	) {
+		options.onError(revalidateResult.reason);
 	}
 }
 
@@ -646,16 +669,38 @@ export function runSampleCleanupWorkflow(options: {
 	return true;
 }
 
+const baselineNewUserKitchen = sanitizeKitchenState(createNewUserState());
+
+/**
+ * Return true when a guest kitchen contains user-added or edited pantry items, recipes, meals,
+ * or shopping list entries beyond untouched starter sample data.
+ */
+export function hasGuestKitchenEdits(kitchen: AppState, now?: Date): boolean {
+	const cleaned = clearSampleData(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))), now);
+	if (cleaned.pantry.length > 0) return true;
+	if (cleaned.meals.length > 0) return true;
+	if (cleaned.shopping.length > 0) return true;
+	if (cleaned.dismissedShopping && Object.keys(cleaned.dismissedShopping).length > 0) return true;
+	const normalizeRecipes = (recipes: AppState['recipes']) =>
+		recipes.map(({ rating: _rating, ...recipe }) => recipe);
+	return !canonicalEqual(
+		normalizeRecipes(cleaned.recipes),
+		normalizeRecipes(baselineNewUserKitchen.recipes)
+	);
+}
+
 /**
  * Sanitize and strip untouched sample records from a guest kitchen before local registration,
- * or return null for sign-in so guest items never leak into an existing account.
+ * or return null for sign-in or invite-code registration so guest items never leak into a shared household.
  */
 export function prepareGuestKitchenForAuth(
 	authMode: string,
 	kitchen: AppState,
-	now?: Date
+	now?: Date,
+	inviteCode?: string
 ): AppState | null {
 	if (authMode !== 'register') return null;
+	if (inviteCode?.trim()) return null;
 	return clearSampleData(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))), now);
 }
 
@@ -665,6 +710,7 @@ export function prepareGuestKitchenForAuth(
  */
 export async function runLocalAuthenticateWorkflow(options: {
 	authMode: string;
+	inviteCode?: string;
 	getKitchen: () => AppState;
 	authenticateRequest: () => Promise<{
 		user: User;
@@ -685,10 +731,12 @@ export async function runLocalAuthenticateWorkflow(options: {
 	failStateLoad: (message: string) => void;
 	now?: Date;
 }): Promise<{ user: User; guestKitchen: AppState | null; stateLoaded: boolean }> {
+	const redeemingInvite = options.authMode === 'register' && Boolean(options.inviteCode?.trim());
 	const guestKitchen = prepareGuestKitchenForAuth(
 		options.authMode,
 		options.getKitchen(),
-		options.now
+		options.now,
+		options.inviteCode
 	);
 	const newAccountBaseline = guestKitchen ? createNewUserState() : undefined;
 	const result = await options.authenticateRequest();
@@ -703,6 +751,8 @@ export async function runLocalAuthenticateWorkflow(options: {
 		if (!options.hasSyncError()) {
 			options.clearGuestStorage();
 		}
+	} else if (redeemingInvite) {
+		options.clearGuestStorage();
 	}
 	let stateLoaded = false;
 	try {

@@ -115,5 +115,6 @@ export type User = {
 	name: string;
 	email: string;
 	householdId: string;
+	householdName?: string;
 	emailVerified?: boolean;
 };
