@@ -336,16 +336,6 @@ function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingIte
 			typeof raw.sourceKey === 'string' && raw.sourceKey.trim()
 				? raw.sourceKey.trim().slice(0, 200)
 				: undefined;
-		const requirementKey =
-			typeof raw.requirementKey === 'string' && raw.requirementKey.trim()
-				? raw.requirementKey.trim().slice(0, 260)
-				: undefined;
-		const parsedRequirementQuantity = parseFiniteNumber(raw.requirementQuantity);
-		const requirementQuantity =
-			parsedRequirementQuantity !== undefined
-				? Math.min(10_000_000_000, Math.max(0, parsedRequirementQuantity))
-				: undefined;
-		const customized = typeof raw.customized === 'boolean' ? raw.customized : undefined;
 		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
 		const parsedRestock = parseFiniteNumber(raw.restockQuantity);
 		const restockQuantity =
@@ -384,9 +374,6 @@ function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingIte
 			checked,
 			...(category !== undefined ? { category } : {}),
 			...(sourceKey !== undefined ? { sourceKey } : {}),
-			...(requirementKey !== undefined ? { requirementKey } : {}),
-			...(requirementQuantity !== undefined ? { requirementQuantity } : {}),
-			...(customized !== undefined ? { customized } : {}),
 			...(sample !== undefined ? { sample } : {}),
 			...(restockQuantity !== undefined ? { restockQuantity } : {}),
 			...(restockUnit !== undefined ? { restockUnit } : {}),

@@ -704,7 +704,6 @@ type PlannerHarnessApi = {
 	cookFromPantry: () => void;
 	readonly activePriorityPantry: AppState['pantry'];
 	readonly availablePantryNames: Set<string>;
-	priorityPantryIds: string[];
 	scanBusy: boolean;
 	confirmDeleteRecipe: () => void;
 	connectChatGPT: (accountId?: string, reconsent?: boolean) => Promise<void>;
@@ -768,7 +767,6 @@ type PlannerHarnessApi = {
 	readonly leftoverError: string;
 	readonly effectiveCookMaxServings: number;
 	readonly rankedPickerRecipes: Recipe[];
-	readonly statusAnnouncement: string;
 	readonly statusVersion: number;
 	initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag?: string) => void;
 };
@@ -5468,7 +5466,7 @@ test('+page.svelte formats pantry and shopping quantities, renders sub-cent shop
 	await editInitPromise;
 	assert.match(
 		shoppingEditRender.html,
-		/<label[^>]*for="shopping-quantity-s1"[^>]*><span>Quantity<\/span><span[^>]*>\s*of Saffron<\/span><\/label><input[^>]*id="shopping-quantity-s1"[^>]*type="number"[^>]*data-shopping-quantity="s1"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
+		/<label[^>]*for="shopping-quantity-s1"[^>]*><span>Quantity<\/span><span[^>]*>\s*of Saffron<\/span><\/label>\s*<input[^>]*id="shopping-quantity-s1"[^>]*type="number"[^>]*data-shopping-quantity="s1"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
 	);
 
 	const allPurchasedHiddenRender = renderPlannerHtml((api) => {
@@ -5594,7 +5592,7 @@ test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp an
 	});
 	assert.match(
 		renderedEdit.html,
-		/<label[^>]*for="shopping-quantity-milk-cup"[^>]*><span>Quantity<\/span><span[^>]*>\s*of milk<\/span><\/label><input[^>]*id="shopping-quantity-milk-cup"[^>]*type="number"[^>]*data-shopping-quantity="milk-cup"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
+		/<label[^>]*for="shopping-quantity-milk-cup"[^>]*><span>Quantity<\/span><span[^>]*>\s*of milk<\/span><\/label>\s*<input[^>]*id="shopping-quantity-milk-cup"[^>]*type="number"[^>]*data-shopping-quantity="milk-cup"[^>]*min="0\.000001"[^>]*max="1000000"[^>]*step="any"/
 	);
 
 	const harness = createReactivePlanner();

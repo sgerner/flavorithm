@@ -114,7 +114,11 @@ function normalizeLegacyBucketKey(key: string): string {
 			}
 		}
 	}
-	return normalized.replace(PRINTABLE_ORIGIN_STRIP_RE, ' ').replace(/\s+/g, ' ').trim().slice(0, 260);
+	return normalized
+		.replace(PRINTABLE_ORIGIN_STRIP_RE, ' ')
+		.replace(/\s+/g, ' ')
+		.trim()
+		.slice(0, 260);
 }
 
 function splitBucketKey(key: string): { ingredient: string; dimension: string } | undefined {
@@ -125,6 +129,10 @@ function splitBucketKey(key: string): { ingredient: string; dimension: string } 
 	const dimension = normalized.slice(sep + REQUIREMENT_KEY_SEPARATOR.length);
 	if (!ingredient || !dimension) return undefined;
 	return { ingredient, dimension };
+}
+
+function normalizeBucketBudget(budget: ReadonlyMap<string, number>): Map<string, number> {
+	return new Map([...budget].map(([key, quantity]) => [normalizeLegacyBucketKey(key), quantity]));
 }
 
 function specificCategory(category?: string): string | undefined {
@@ -409,7 +417,6 @@ export function clearScopeDismissals(
 	return Object.keys(nextScopes).length > 0 ? nextScopes : undefined;
 }
 
-export type ExpiryStatus = 'expired' | 'soon' | 'fresh' | 'unknown';
 export type PantrySort = 'category' | 'expires' | 'name' | 'added';
 export type PantryStockFilter = 'all' | 'in-stock' | 'out-of-stock';
 
@@ -655,23 +662,6 @@ export function sortPantryItems(pantry: Ingredient[], sort: PantrySort = 'catego
 	return indexed.map((entry) => entry.item);
 }
 
-function calendarDate(value: Date): { year: number; month: number; day: number } | undefined {
-	if (!Number.isFinite(value.getTime())) return undefined;
-	return { year: value.getFullYear(), month: value.getMonth(), day: value.getDate() };
-}
-
-/** Classify an expiry by local calendar day; date-only and ISO strings never shift by timezone. */
-export function expiryStatus(expires?: string, now: Date = new Date()): ExpiryStatus {
-	if (!expires?.trim()) return 'unknown';
-	const expiry = parseCalendarDate(expires);
-	const today = calendarDate(now);
-	if (!expiry || !today) return 'unknown';
-	const daysUntilExpiry = dateOrdinal(expiry) - dateOrdinal(today);
-	if (daysUntilExpiry < 0) return 'expired';
-	if (daysUntilExpiry <= 3) return 'soon';
-	return 'fresh';
-}
-
 function isCustomizedRow(
 	item: ShoppingItem,
 	checkedByBucket?: ReadonlyMap<string, { quantityBase: number }>
@@ -707,7 +697,10 @@ function isCustomizedRow(
 				if (item.quantity + 1e-6 < expectedReqQuantity || item.quantity - 1e-6 > maxExpected) {
 					return true;
 				}
-			} else if (Math.abs(item.quantity - maxExpected) > 1e-6) {
+			} else if (
+				Math.abs(item.quantity - expectedReqQuantity) > 1e-6 &&
+				Math.abs(item.quantity - floorInItemUnit) > 1e-6
+			) {
 				return true;
 			}
 		} else if (Math.abs(item.quantity - expectedReqQuantity) > 1e-6) {
@@ -743,8 +736,12 @@ export function reconcileShoppingList(
 		? (dismissedKeysOrOptions as Iterable<string>)
 		: undefined;
 	const resetEdits = Boolean(
-		(isDismissedKeyIterable ? options : dismissedKeysOrOptions as { resetEdits?: boolean } | undefined)
-			?.resetEdits
+		(
+			options ??
+			(isDismissedKeyIterable
+				? undefined
+				: (dismissedKeysOrOptions as { resetEdits?: boolean } | undefined))
+		)?.resetEdits
 	);
 	const dismissedSet = new Set(Array.from(dismissedKeys ?? [], normalizeLegacyBucketKey));
 	const floorsByBucket = new Map<
@@ -760,8 +757,7 @@ export function reconcileShoppingList(
 			restockSample?: boolean;
 		}
 	>();
-	for (const item of existing) {
-		if (item.sourceKey !== sourceKey) continue;
+	for (const item of [...existing.filter((entry) => entry.sourceKey === sourceKey), ...additions]) {
 		if (
 			item.restockQuantity !== undefined &&
 			Number.isFinite(item.restockQuantity) &&
@@ -1179,10 +1175,7 @@ export function normalizeShoppingItem(
 			Number.isFinite(prevQuantity) &&
 			prevQuantity > 0
 		) {
-			requirementQuantity = Math.min(
-				10_000_000_000,
-				prevQuantity * unitInfo(originUnit).factor
-			);
+			requirementQuantity = Math.min(10_000_000_000, prevQuantity * unitInfo(originUnit).factor);
 		}
 		customized = true;
 	}
@@ -2455,7 +2448,9 @@ export function shopForScope(
 	const baseline = clearCompletedRecipeScope
 		? existing.filter((item) => item.sourceKey !== sourceKey)
 		: existing;
-	const shopping = reconcileShoppingList(baseline, additions, sourceKey, dismissedKeys, { resetEdits: true });
+	const shopping = reconcileShoppingList(baseline, additions, sourceKey, dismissedKeys, {
+		resetEdits: true
+	});
 	const uncheckedCount = shopping.filter(
 		(item) => item.sourceKey === sourceKey && !item.checked
 	).length;
@@ -2567,7 +2562,7 @@ export function retireCheckedShoppingItems(
 		const normalizedName = normalizeName(item.name);
 		if (!normalizedName) continue;
 		const unit = unitInfo(item.unit);
-		const key = `${normalizedName}\u0000${unit.dimension}`;
+		const key = bucketKey(item.name, item.unit);
 		addedByBucket.set(key, (addedByBucket.get(key) ?? 0) + item.quantity * unit.factor);
 	}
 	if (addedByBucket.size === 0) return shopping.map((item) => ({ ...item }));
@@ -2737,7 +2732,7 @@ export function mergePantryAdditions(
 			});
 			continue;
 		}
-		const key = `${normalizedName}\u0000${unit.dimension}`;
+		const key = bucketKey(trimmedName, trimmedUnit);
 		const bucket = buckets.get(key) ?? {
 			name: trimmedName,
 			unit,
@@ -3543,7 +3538,7 @@ export function completeMeal(
 				if (!scope || !scopeCoversDate(scope, targetDate)) return undefined;
 				let budget = budgetsByScope.get(scope.sourceKey);
 				if (!budget) {
-					budget = new Map(consumed.uncoveredByBucket);
+					budget = normalizeBucketBudget(consumed.uncoveredByBucket);
 					budgetsByScope.set(scope.sourceKey, budget);
 				}
 				return budget;
@@ -3627,7 +3622,7 @@ export function completeRecipe(
 	const pantry = consumed.pantry;
 	let shopping = state.shopping;
 	if (consumed.uncoveredByBucket.size > 0) {
-		const recipeBudget = new Map(consumed.uncoveredByBucket);
+		const recipeBudget = normalizeBucketBudget(consumed.uncoveredByBucket);
 		shopping = retireCheckedByScopeBudget(shopping, (scopeKey) =>
 			scopeKey === recipeScopeKey ? recipeBudget : undefined
 		);

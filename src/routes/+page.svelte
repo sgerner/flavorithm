@@ -476,6 +476,7 @@
 				recipes: JSON.stringify(kitchen.recipes),
 				meals: JSON.stringify(kitchen.meals),
 				shopping: JSON.stringify(kitchen.shopping),
+				dismissedShopping: JSON.stringify(kitchen.dismissedShopping ?? {}),
 				preferences: JSON.stringify(kitchen.preferences)
 			}
 		};
@@ -1731,6 +1732,14 @@
 		const expiry = expiryStatus(item.expires, currentCalendarNow());
 		return expiry !== 'expired' && !(Boolean(item.expires?.trim()) && expiry === 'unknown');
 	}
+	let availablePantryNames = $derived(
+		new Set(
+			kitchen.pantry
+				.filter(isStockedPantryLot)
+				.map((item) => normalizeName(item.name))
+				.filter(Boolean)
+		)
+	);
 	let activePriorityPantry = $derived.by(() => {
 		if (!priorityPantryIds.length) return [];
 		return kitchen.pantry.filter(
@@ -1803,9 +1812,15 @@
 			return rankedPantryMatches;
 		}
 		if (activeSort === 'recommended') {
-			return rankRecipes(matchingRecipes, kitchen.pantry, kitchen.preferences, currentCalendarNow(), {
-				includeConflicts: true
-			});
+			return rankRecipes(
+				matchingRecipes,
+				kitchen.pantry,
+				kitchen.preferences,
+				currentCalendarNow(),
+				{
+					includeConflicts: true
+				}
+			);
 		}
 		return sortRecipes(matchingRecipes, activeSort, {
 			preferences: kitchen.preferences
@@ -1924,7 +1939,7 @@
 			activeFocusDoc()
 		);
 	}
-	async function focusPantryEditButton(id: string, kind: 'edit' | 'restock' = 'edit') {
+	async function focusPantryEditButton(id: string | null, kind: 'edit' | 'restock' = 'edit') {
 		await tick();
 		focusFirstMatching(pantryFocusSelectors(id, kind), activeFocusDoc());
 	}
@@ -2395,7 +2410,10 @@
 		});
 		return true;
 	}
-	async function startEditingShoppingItem(item: AppState['shopping'][number]) {
+	async function startEditingShoppingItem(
+		item: AppState['shopping'][number],
+		field: 'name' | 'quantity' | 'unit' = 'quantity'
+	) {
 		const switched = switchShoppingDraft(
 			kitchen.shopping,
 			editingShoppingId,
@@ -2407,7 +2425,7 @@
 		editingShoppingDraft = switched.draft;
 		await tick();
 		focusFirstMatching(
-			[`[data-shopping-name="${escapeSelectorValue(item.id)}"]`],
+			[`[data-shopping-${field}="${escapeSelectorValue(item.id)}"]`],
 			activeFocusDoc()
 		);
 	}
@@ -2456,9 +2474,11 @@
 			kitchen.shopping = restored.shopping;
 			pruneEditingShoppingState();
 		});
-		const survivingIds = filterShoppingItems(kitchen.shopping, shoppingFilter, shoppingSourceFilter).map(
-			(entry) => entry.id
-		);
+		const survivingIds = filterShoppingItems(
+			kitchen.shopping,
+			shoppingFilter,
+			shoppingSourceFilter
+		).map((entry) => entry.id);
 		const nextRowId = resolveNextSurvivingRowId(previousIds, removed.id, survivingIds);
 		await tick();
 		focusFirstMatching(shoppingFocusSelectors(nextRowId, 'remove'), activeFocusDoc());
@@ -3309,8 +3329,7 @@
 		const previousStagedScanItems = JSON.parse(
 			JSON.stringify(stagedScanItems)
 		) as StagedPantryItem[];
-		const additions: AppState['shopping'] = accepted.map((item) => ({
-			id: crypto.randomUUID(),
+		const additions = accepted.map((item) => ({
 			name: item.name,
 			quantity: item.quantity,
 			unit: item.unit,
@@ -5787,7 +5806,9 @@
 		).length;
 		if (!removedCount) return;
 		const previousShopping = JSON.parse(JSON.stringify(kitchen.shopping)) as AppState['shopping'];
-		kitchen.shopping = reconcileShoppingList(kitchen.shopping, [], clearedScopeKey);
+		kitchen.shopping = reconcileShoppingList(kitchen.shopping, [], clearedScopeKey, {
+			resetEdits: true
+		});
 		pruneEditingShoppingState();
 		const appliedShopping = JSON.stringify(kitchen.shopping);
 		notify(
@@ -6126,12 +6147,8 @@
 		openModal('');
 		void scrollCalendarToDate(updatedDate);
 		notify(`Meal plan updated${retiredCustomizedClause(retired)}.`, () => {
-			const current = kitchen.meals.find((item) => item.id === previousMeal.id);
-			if (
-				appliedSnapshot &&
-				mealMatchesSnapshot(current, appliedSnapshot) &&
-				kitchen.recipes.some((recipe) => recipe.id === previousMeal.recipeId)
-			) {
+			const restored = undoEditedMeal(kitchen, previousMeal, appliedSnapshot);
+			if (restored) {
 				if (
 					JSON.stringify(kitchen.meals) === appliedMeals &&
 					JSON.stringify(kitchen.shopping) === appliedShopping &&
@@ -6141,11 +6158,6 @@
 					kitchen.shopping = previousShopping;
 					trackedScopes = activeMealPlanScopes(previousShopping);
 				} else {
-					const restored = undoEditedMeal(kitchen, previousMeal, appliedSnapshot);
-					if (!restored) {
-						notify(MEAL_PLAN_CHANGED_MESSAGE);
-						return;
-					}
 					kitchen = restored;
 					refreshActiveScopes();
 				}
@@ -7984,10 +7996,7 @@
 			{#if scanBusy && modal !== 'pantry'}{@render scanStatusBanner(
 					`button[aria-label="${ACTION_LABELS.scanIngredients}"], .pantry-summary div button`,
 					'#kitchen-content'
-				)}{:else if scanReviewReady && modal !== 'pantry'}<div
-					class="scan-status"
-					in:revealMotion
-				>
+				)}{:else if scanReviewReady && modal !== 'pantry'}<div class="scan-status" in:revealMotion>
 					<span
 						><Sparkles size={17} aria-hidden="true" />Scanned ingredients are ready to review.</span
 					>
@@ -8768,8 +8777,8 @@
 					bind:editingShoppingDraft
 					bind:editingShoppingSnapshot
 					bind:shoppingSourceFilter
-					{shoppingSourceOptions}
-					{activeShoppingScopeOption}
+					sourceOptions={shoppingSourceOptions}
+					activeSourceOption={activeShoppingScopeOption}
 					{visibleShoppingRows}
 					{scopedShoppingItems}
 					{scopedRemainingCount}
@@ -9019,7 +9028,10 @@
 			</form>
 		{:else if modal === 'pantry'}<span class="dialog-spark">✳</span>
 			<h2>Add ingredients</h2>
-			{#if scanBusy}{@render scanStatusBanner('.dialog-actions button:nth-child(2)', 'textarea')}{/if}
+			{#if scanBusy}{@render scanStatusBanner(
+					'.dialog-actions button:nth-child(2)',
+					'textarea'
+				)}{/if}
 			<form novalidate bind:this={dialogFormEl} onsubmit={addIngredients}>
 				{#if stagedScanItems.length > 0}<div class="staged-scan-section">
 						<div class="staged-scan-header">
@@ -10144,24 +10156,8 @@
 		font-weight: 500;
 		color: var(--muted);
 	}
-	.pantry-field input {
-		width: 100%;
-		max-width: none;
-		min-width: 0;
-		min-height: 40px;
-		padding: 7px 9px;
-		font-size: 14px;
-		font-weight: 400;
-		color: var(--ink);
-		background: var(--surface);
-		border: 1px solid var(--control-border);
-	}
 	.filtered-pantry-empty {
 		padding: 32px 12px;
-	}
-	.filtered-pantry-empty button {
-		min-height: 44px;
-		padding: 8px 14px;
 	}
 	.shopping-edit-form {
 		display: contents;
@@ -10173,20 +10169,6 @@
 		flex-direction: column;
 		gap: 3px;
 	}
-	button.shopping-name {
-		width: 100%;
-		min-width: 0;
-		min-height: 44px;
-		padding: 8px 5px;
-		display: flex;
-		align-items: center;
-		text-align: left;
-		font-weight: 500;
-		overflow-wrap: anywhere;
-	}
-	.shopping-row.checked button.shopping-name {
-		color: var(--muted);
-	}
 	input.shopping-name {
 		width: 100%;
 		min-width: 0;
@@ -10197,9 +10179,6 @@
 		font-size: 16px;
 		font-weight: 500;
 	}
-	.shopping-layout > div {
-		min-width: 0;
-	}
 	.shopping-filter-bar {
 		display: flex;
 		align-items: center;
@@ -10207,9 +10186,6 @@
 		gap: 8px;
 		margin: 0 0 6px;
 		min-width: 0;
-	}
-	.shopping-filter-bar .shopping-filters {
-		margin: 0;
 	}
 	.shopping-scope-controls {
 		display: flex;
@@ -10274,27 +10250,6 @@
 	.shopping-dish-link:hover,
 	.shopping-dish-link:focus-visible {
 		color: var(--ink);
-	}
-	.shopping-row .shopping-quantity {
-		margin-left: auto;
-		display: flex;
-		align-items: center;
-		gap: 5px;
-		white-space: nowrap;
-	}
-	.shopping-quantity input {
-		min-width: 0;
-		min-height: 44px;
-		width: 72px;
-		padding: 7px 5px;
-		border: 1px solid var(--control-border);
-		background: var(--surface);
-		text-align: right;
-		font-size: 16px;
-	}
-	.shopping-quantity input:last-child {
-		width: 70px;
-		text-align: left;
 	}
 	.calendar-meal-actions {
 		min-height: 34px;
@@ -10434,9 +10389,6 @@
 			max-width: none;
 			width: 100%;
 		}
-		.pantry-search input {
-			font-size: 16px;
-		}
 		.pantry-sort {
 			width: 100%;
 			justify-content: space-between;
@@ -10520,19 +10472,11 @@
 			grid-template-columns: repeat(2, minmax(0, 1fr));
 			gap: 8px 10px;
 		}
-		.pantry-field input {
-			min-height: 44px;
-			padding: 8px;
-			font-size: 16px;
-		}
 		.shopping-filter-bar {
 			flex-direction: column;
 			align-items: stretch;
 			gap: 8px;
 			margin: 0 0 4px;
-		}
-		.shopping-filter-bar .shopping-filters {
-			width: 100%;
 		}
 		.shopping-scope-controls {
 			width: 100%;
@@ -10570,9 +10514,6 @@
 		}
 	}
 	@media (pointer: coarse) {
-		.pantry-search input {
-			font-size: 16px;
-		}
 		.use-first,
 		.restock-item {
 			min-height: 44px;
@@ -10594,8 +10535,7 @@
 		}
 		.pantry-sort-select,
 		.shopping-source-select,
-		.pantry-name-input,
-		.pantry-field input {
+		.pantry-name-input {
 			min-height: 44px;
 			padding: 8px;
 			font-size: 16px;
@@ -10626,22 +10566,12 @@
 	.household-members {
 		margin-top: 10px;
 	}
-	.household-members .member-row {
-		gap: 9px;
-		flex-wrap: wrap;
-		padding: 12px 0;
-	}
 	.member-copy {
 		min-width: 0;
 		flex: 1 1 125px;
 		display: flex;
 		flex-direction: column;
 		gap: 3px;
-	}
-	.member-copy span {
-		font-size: 13px;
-		color: var(--muted);
-		overflow-wrap: anywhere;
 	}
 	.member-remove {
 		min-width: 44px;
@@ -10654,9 +10584,6 @@
 		padding: 18px 0 4px;
 		border-top: 1px solid var(--line);
 	}
-	.household-invites h3 {
-		margin-bottom: 6px;
-	}
 	.invite-list {
 		margin: 8px 0 14px;
 	}
@@ -10668,11 +10595,6 @@
 		min-height: 44px;
 		border-bottom: 1px solid var(--line);
 		font-size: 14px;
-	}
-	.invite-row button {
-		min-width: 44px;
-		min-height: 44px;
-		padding-inline: 6px;
 	}
 	.staged-scan-section {
 		margin: 18px 0 8px;

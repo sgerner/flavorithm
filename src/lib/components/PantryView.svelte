@@ -244,12 +244,16 @@
 
 	function computeSurvivingIds(nextPantry: AppState['pantry']): string[] {
 		return sortPantryItems(
-			filterPantryItems(nextPantry, {
-				query: pantryQuery,
-				category: pantryCategory,
-				expiry: pantryFilter,
-				stock: pantryStock
-			}, now),
+			filterPantryItems(
+				nextPantry,
+				{
+					query: pantryQuery,
+					category: pantryCategory,
+					expiry: pantryFilter,
+					stock: pantryStock
+				},
+				now
+			),
 			pantrySort
 		).map((entry) => entry.id);
 	}
@@ -364,7 +368,8 @@
 		if (onClearDepleted) {
 			const previousIds = visiblePantry.map((entry) => entry.id);
 			const firstDepletedId =
-				visiblePantry.find((item) => Number.isFinite(item.quantity) && item.quantity <= 0)?.id ?? '';
+				visiblePantry.find((item) => Number.isFinite(item.quantity) && item.quantity <= 0)?.id ??
+				'';
 			await onClearDepleted();
 			const survivingIds = computeSurvivingIds(pantry);
 			const nextRowId = resolveNextSurvivingRowId(previousIds, firstDepletedId, survivingIds);

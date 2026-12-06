@@ -193,7 +193,11 @@ const shopping = z.object({
 	checked: z.boolean(),
 	category: z.string().max(100).optional(),
 	sourceKey: z.string().max(200).optional(),
-	requirementKey: z.string().max(260).optional(),
+	requirementKey: z
+		.string()
+		.max(260)
+		.refine((key) => !/[\u0000-\u001f\u007f-\u009f]/.test(key))
+		.optional(),
 	requirementQuantity: z.number().nonnegative().max(10_000_000_000).optional(),
 	customized: z.boolean().optional(),
 	sample: z.boolean().optional(),

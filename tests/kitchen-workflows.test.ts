@@ -1590,9 +1590,9 @@ test('structured photo scan staging preserves clean names, valid units, and cate
 	assert.equal(pasta.quantity, 200);
 	assert.equal(pasta.unit, 'g');
 	assert.equal(pasta.category, 'Pantry');
-	});
+});
 
-	test('deleted unchecked generated rows stay tombstoned across refreshes until undone or rebuilt', () => {
+test('deleted unchecked generated rows stay tombstoned across refreshes until undone or rebuilt', () => {
 	const now = new Date('2026-10-20T12:00:00Z');
 	const scope = 'week:2026-10-19';
 	const stew = recipe({
@@ -2015,7 +2015,7 @@ test('legacy customized rows lacking requirementKey are kept verbatim while the 
 	assert.ok(refreshed.some((item) => item.name === 'carrot' && item.quantity === 3));
 
 	// Once the week has no active requirements left, legacy customized rows in that scope retire
-	const afterWeekInactive = reconcileShoppingList(refreshed, [], scope);
+	const afterWeekInactive = reconcileShoppingList(refreshed, [], scope, { resetEdits: true });
 	assert.deepEqual(afterWeekInactive, []);
 });
 
@@ -2116,7 +2116,7 @@ test('weekly refresh preserves customized unchecked rows while active and credit
 		remainingWeekRows.some((item) => item.checked && item.unit === 'can'),
 		true
 	);
-	});
+});
 
 test('transferring merged weekly purchases moves only the checked quantity and links meal deductions safely', () => {
 	const pastaRecipe = recipe({
@@ -5767,7 +5767,7 @@ function createShoppingPageHarness() {
 			focusHandoff: () => ({})
 		},
 		'#lib/form-validation.ts': formValidationMod,
-		'#lib/components/FormField.svelte': { default: noopComponent },
+		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
 			dialogMotion: () => ({}),
@@ -8038,7 +8038,6 @@ test('upsertRecipe and Basil recipe.upsert prepend brand-new recipes for Recentl
 		basilApplied.state.recipes.map((item) => item.id),
 		['basil-second', 'basil-creation', 'older-recipe', 'middle-recipe']
 	);
-
 });
 
 test('upsertMeal and applyButlerCommands enforce MAX_MEALS when inserting a 1,001st meal while allowing updates to existing meals', () => {
@@ -8592,9 +8591,9 @@ test('+page.svelte shopping attribution links open RecipeDetail without toggling
 		statusMod.statusStore.reset();
 		harness.dispose();
 	}
-	});
+});
 
-	test('custom date-range scopes honor per-scope tombstones, customized provenance, and Butler rebuilds', () => {
+test('custom date-range scopes honor per-scope tombstones, customized provenance, and Butler rebuilds', () => {
 	const now = new Date('2026-12-04T12:00:00Z');
 	const curry = recipe({
 		id: 'range-curry',
@@ -8717,7 +8716,7 @@ test('+page.svelte shopping attribution links open RecipeDetail without toggling
 		),
 		true
 	);
-	});
+});
 test('edited shopping rows stay pinned across background workflows and reset only on shopForScope', () => {
 	const now = new Date('2026-10-20T12:00:00Z');
 	const weekScope = 'week:2026-10-19';
@@ -9240,7 +9239,10 @@ test('+page.svelte pantry and shopping mutations share undo snapshots and reject
 		assert.ok(staleMoveUndo);
 		api.kitchen.pantry[0] = { ...api.kitchen.pantry[0]!, quantity: 6 };
 		staleMoveUndo();
-		assert.equal(api.toast, 'Your kitchen changed again. Review the current values before editing.');
+		assert.equal(
+			api.toast,
+			'Your kitchen changed again. Review the current values before editing.'
+		);
 
 		api.pantryInput = '1 bunch cilantro';
 		await api.addIngredients();
@@ -9248,7 +9250,10 @@ test('+page.svelte pantry and shopping mutations share undo snapshots and reject
 		assert.ok(staleAddUndo);
 		api.kitchen.pantry[0] = { ...api.kitchen.pantry[0]!, quantity: 9 };
 		staleAddUndo();
-		assert.equal(api.toast, 'Your pantry changed again. Review the current quantities before editing.');
+		assert.equal(
+			api.toast,
+			'Your pantry changed again. Review the current quantities before editing.'
+		);
 	} finally {
 		harness.dispose();
 		statusMod.resetStatus();

@@ -4811,7 +4811,15 @@ test('authenticate clears busy before resuming staged photo scan and preserves #
 		assert.equal(aiPayloads[0].action, 'vision');
 		assert.equal(api.modal, 'pantry');
 		assert.equal(api.stagedScanFile, null);
-		assert.match(api.pantryInput, /200 g Baby spinach \[Produce\]/);
+		assert.ok(
+			api.stagedScanItems.some(
+				(item) =>
+					item.name === 'Baby spinach' &&
+					item.quantity === 200 &&
+					item.unit === 'g' &&
+					item.category === 'Produce'
+			)
+		);
 
 		// 2. Guest buffers Generate filters (#210), navigates Forgot password -> Escape back to Sign in, then signs in without Host AI -> Settings -> Done -> Generate
 		await api.logout();
@@ -5092,7 +5100,15 @@ test('host AI 400 and 503 fallbacks redirect cleanly to Settings with continuati
 		await new Promise((resolve) => setTimeout(resolve, 10));
 		assert.equal(api.modal, 'pantry');
 		assert.equal(api.stagedScanFile, null);
-		assert.match(api.pantryInput, /3 each Carrots \[Produce\]/);
+		assert.ok(
+			api.stagedScanItems.some(
+				(item) =>
+					item.name === 'Carrots' &&
+					item.quantity === 3 &&
+					item.unit === 'each' &&
+					item.category === 'Produce'
+			)
+		);
 
 		// 4. Non-URL captureImport & refreshNutrition under 503 host_ai_unavailable redirect cleanly to Settings
 		api.apiKey = '';

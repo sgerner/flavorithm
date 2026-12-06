@@ -143,7 +143,11 @@ export const appStateSchema = z.object({
 				checked: z.boolean(),
 				category: z.string().max(100).optional(),
 				sourceKey: z.string().max(200).optional(),
-				requirementKey: z.string().max(260).optional(),
+				requirementKey: z
+					.string()
+					.max(260)
+					.refine((key) => !/[\u0000-\u001f\u007f-\u009f]/.test(key))
+					.optional(),
 				requirementQuantity: z.number().min(0).max(10_000_000_000).optional(),
 				customized: z.boolean().optional(),
 				sample: z.boolean().optional(),
@@ -176,6 +180,10 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function isBoundedString(value: unknown, min: number, max: number): value is string {
 	return typeof value === 'string' && value.length >= min && value.length <= max;
+}
+
+function isPrintableRequirementKey(value: unknown): value is string {
+	return isBoundedString(value, 0, 260) && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
 }
 
 function isTrimmedString(value: unknown, min: number, max: number): value is string {
@@ -360,7 +368,7 @@ function isFastValidKitchenState(value: unknown): boolean {
 			typeof item.checked !== 'boolean' ||
 			(item.category !== undefined && !isBoundedString(item.category, 0, 100)) ||
 			(item.sourceKey !== undefined && !isBoundedString(item.sourceKey, 0, 200)) ||
-			(item.requirementKey !== undefined && !isBoundedString(item.requirementKey, 0, 260)) ||
+			(item.requirementKey !== undefined && !isPrintableRequirementKey(item.requirementKey)) ||
 			(item.requirementQuantity !== undefined &&
 				!isBoundedNumber(item.requirementQuantity, 0, 10_000_000_000)) ||
 			(item.customized !== undefined && typeof item.customized !== 'boolean') ||
@@ -697,7 +705,7 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			typeof item.checked !== 'boolean' ||
 			(item.category !== undefined && !isBoundedString(item.category, 0, 100)) ||
 			(item.sourceKey !== undefined && !isBoundedString(item.sourceKey, 0, 200)) ||
-			(item.requirementKey !== undefined && !isBoundedString(item.requirementKey, 0, 260)) ||
+			(item.requirementKey !== undefined && !isPrintableRequirementKey(item.requirementKey)) ||
 			(item.requirementQuantity !== undefined &&
 				!isBoundedNumber(item.requirementQuantity, 0, 10_000_000_000)) ||
 			(item.customized !== undefined && typeof item.customized !== 'boolean') ||
