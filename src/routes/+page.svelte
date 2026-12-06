@@ -326,7 +326,8 @@
 	import {
 		createLabelDisambiguator,
 		normalizeLabelPart,
-		prefixSafeLabel
+		prefixSafeLabel,
+		shoppingRowLabels
 	} from '#lib/aria-labels.ts';
 	import {
 		bookmarkLabel,
@@ -2417,6 +2418,19 @@
 	);
 	let shoppingAttributionIndex = $derived(
 		createShoppingAttributionIndex(kitchen.shopping, recipesById, kitchen.meals)
+	);
+	let shoppingRowLabelMap = $derived(
+		shoppingRowLabels(
+			visibleShopping.map((item) => ({
+				id: item.id,
+				name: item.name,
+				source: shoppingSourceLabel(item.sourceKey),
+				quantity: formatRecipeQuantity(item.quantity),
+				unit: item.unit,
+				checked: item.checked,
+				editing: editingShoppingId === item.id && editingShoppingDraft?.id === item.id
+			}))
+		)
 	);
 	let visibleShoppingRows = $derived.by(() => {
 		const nextDishLabel = createLabelDisambiguator();
@@ -9750,6 +9764,7 @@
 					bind:shoppingSourceFilter
 					sourceOptions={shoppingSourceOptions}
 					activeSourceOption={activeShoppingScopeOption}
+					rowLabels={shoppingRowLabelMap}
 					{visibleShoppingRows}
 					{scopedShoppingItems}
 					{scopedRemainingCount}
