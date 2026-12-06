@@ -122,17 +122,44 @@ test('evaluateReadiness is pure and accepts device-flow HTTPS or hosted SIWC und
 	const deviceStrict = evaluateReadiness(strictDeviceEnv());
 	assert.equal(deviceStrict.ok, true);
 	assert.equal(
-		deviceStrict.checks.some((check) => check.id === 'whisper' || check.id === 'hostAdmin'),
+		deviceStrict.checks.some(
+			(check) =>
+				check.id === 'whisper' || check.id === 'hostAdmin' || check.id === 'updaterIsolation'
+		),
 		false
 	);
 
 	const emptyOptionals = evaluateReadiness(
 		strictDeviceEnv({
 			WHISPER_TRANSCRIPTION_URL: '',
-			FLAVORITHM_HOST_ADMIN_USER_ID: ''
+			FLAVORITHM_HOST_ADMIN_USER_ID: '',
+			FLAVORITHM_GITHUB_TOKEN: '',
+			FLAVORITHM_UPDATE_BRANCH: ''
 		})
 	);
 	assert.equal(emptyOptionals.ok, true);
+	assert.equal(
+		emptyOptionals.checks.some((check) => check.id === 'updaterIsolation'),
+		false
+	);
+
+	for (const misplaced of [
+		{ FLAVORITHM_GITHUB_TOKEN: 'tok-misplaced-updater-9911' },
+		{ FLAVORITHM_GITHUB_TOKEN: '   ' },
+		{ FLAVORITHM_UPDATE_BRANCH: 'main' },
+		{ FLAVORITHM_UPDATE_INTERVAL_SECONDS: '900' },
+		{ FLAVORITHM_UPDATE_REPO_URL: 'https://user:tok-repo-pass-7722@github.com/org/repo.git' },
+		{ FLAVORITHM_UPDATER_RUNTIME_SCRIPT: '/tmp/update.sh' },
+		{ FLAVORITHM_GITHUB_API_URL: 'https://ghe.internal/api/v3' }
+	] as const) {
+		const report = evaluateReadiness(strictDeviceEnv(misplaced));
+		assert.equal(report.ok, false, `expected ok=false for ${JSON.stringify(misplaced)}`);
+		const check = report.checks.find((item) => item.id === 'updaterIsolation');
+		assert.ok(check, `expected updaterIsolation check for ${JSON.stringify(misplaced)}`);
+		assert.equal(check.ready, false);
+		assert.equal(check.label.includes('tok-'), false);
+		assert.equal(check.hint.includes('tok-'), false);
+	}
 
 	const hostedStrict = evaluateReadiness(strictHostedOAuthEnv());
 	assert.equal(hostedStrict.ok, true);
@@ -528,7 +555,8 @@ test('CLI entrypoint enforces --strict exit codes and never prints secret values
 		'secret-openai-client-1100',
 		canonicalKey,
 		'secret-whisper-token-8877',
-		'secret-host-admin-user-6655'
+		'secret-host-admin-user-6655',
+		'secret-updater-pat-4411'
 	];
 	const cliEnv: NodeJS.ProcessEnv = {
 		PATH: process.env.PATH,
@@ -548,7 +576,9 @@ test('CLI entrypoint enforces --strict exit codes and never prints secret values
 		FLAVORITHM_OAUTH_ENCRYPTION_KEY: secrets[5],
 		WHISPER_TRANSCRIPTION_URL: 'https://user:secret-url-pass@whisper.internal/inference',
 		WHISPER_API_KEY: secrets[6],
-		FLAVORITHM_HOST_ADMIN_USER_ID: secrets[7]
+		FLAVORITHM_HOST_ADMIN_USER_ID: secrets[7],
+		FLAVORITHM_GITHUB_TOKEN: secrets[8],
+		FLAVORITHM_UPDATE_REPO_URL: 'https://user:secret-updater-repo-pass@github.com/org/repo.git'
 	};
 
 	const nonStrict = spawnSync(process.execPath, [readinessScriptPath], {
@@ -559,7 +589,8 @@ test('CLI entrypoint enforces --strict exit codes and never prints secret values
 	assert.match(nonStrict.stdout, /CONFIGURED: Trusted proxy sign-in/);
 	assert.match(nonStrict.stdout, /SETUP NEEDED: Local Whisper transcription/);
 	assert.match(nonStrict.stdout, /SETUP NEEDED: Host-wide ChatGPT administration/);
-	for (const secret of [...secrets, 'secret-url-pass']) {
+	assert.match(nonStrict.stdout, /SETUP NEEDED: Updater credential isolation/);
+	for (const secret of [...secrets, 'secret-url-pass', 'secret-updater-repo-pass']) {
 		assert.equal(nonStrict.stdout.includes(secret), false, `leaked ${secret} to stdout`);
 		assert.equal(nonStrict.stderr.includes(secret), false, `leaked ${secret} to stderr`);
 	}
@@ -570,11 +601,24 @@ test('CLI entrypoint enforces --strict exit codes and never prints secret values
 	});
 	assert.equal(strictFail.status, 1);
 
-	const strictPass = spawnSync(process.execPath, [readinessScriptPath, '--strict'], {
+	const strictFailOnUpdaterOnly = spawnSync(process.execPath, [readinessScriptPath, '--strict'], {
 		env: {
 			...cliEnv,
 			FLAVORITHM_CHATGPT_AUTH_FLOW: 'device',
 			WHISPER_TRANSCRIPTION_URL: 'http://whisper:8080/inference'
+		},
+		encoding: 'utf8'
+	});
+	assert.equal(strictFailOnUpdaterOnly.status, 1);
+	assert.equal(strictFailOnUpdaterOnly.stdout.includes(secrets[8]!), false);
+
+	const strictPass = spawnSync(process.execPath, [readinessScriptPath, '--strict'], {
+		env: {
+			...cliEnv,
+			FLAVORITHM_CHATGPT_AUTH_FLOW: 'device',
+			WHISPER_TRANSCRIPTION_URL: 'http://whisper:8080/inference',
+			FLAVORITHM_GITHUB_TOKEN: '',
+			FLAVORITHM_UPDATE_REPO_URL: ''
 		},
 		encoding: 'utf8'
 	});

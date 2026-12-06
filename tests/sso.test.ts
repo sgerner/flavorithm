@@ -1,25 +1,31 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { runInNewContext } from 'node:vm';
 import { generateKeyPair } from 'jose';
 import { exportJWK, SignJWT } from 'jose';
 import { test } from 'node:test';
-import * as svelte from 'svelte';
-import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
-import ts from 'typescript';
+import {
+	compileSvelteClient,
+	compileSvelteServer,
+	componentModule,
+	loadSvelteClientComponent,
+	loadSvelteServerComponent,
+	readRepoFile,
+	svelteClient
+} from './helpers/svelte-vm-registry.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 process.env.ORIGIN = 'https://kitchen.example.test';
 
 const dbPath = '../src/lib/server/db.ts';
 const ssoPath = '../src/lib/server/sso.ts';
+const oauthStoragePath = '../src/lib/server/oauth-storage.ts';
 const hooksPath = '../src/hooks.server.ts';
 const authRoutePath = '../src/routes/api/auth/+server.ts';
 const backend = await import(dbPath);
 const sso = await import(ssoPath);
+const oauthStorage = await import(oauthStoragePath);
 const { handle } = await import(hooksPath);
 const authRoute = await import(authRoutePath);
 
@@ -636,61 +642,24 @@ test('ssoErrorHtmlResponse escapes HTML characters, deduplicates app.html fallba
 	assert.deepEqual(extractHeadTitles(identicalRouteTitledShell), ['Flavorithm']);
 
 	// 3. Layout <svelte:boundary> SSR fallback title/link and client boundary title recovery
-	const nodeRequire = createRequire(import.meta.url);
-	const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-	const svelteClient = nodeRequire('svelte/internal/client') as {
-		effect_root: (fn: () => void | (() => void)) => () => void;
-		flush_sync?: (fn?: () => void) => void;
-		user_effect: (fn: () => void | (() => void)) => void;
-	};
-	const boundarySource = readFileSync(
-		new URL('../src/lib/components/BoundaryFallback.svelte', import.meta.url),
-		'utf8'
-	);
-	const layoutSource = readFileSync(
-		new URL('../src/routes/+layout.svelte', import.meta.url),
-		'utf8'
-	);
+	const boundarySource = readRepoFile('src/lib/components/BoundaryFallback.svelte');
+	const layoutSource = readRepoFile('src/routes/+layout.svelte');
 
-	function loadSsrComponent(
-		source: string,
-		filename: string,
-		extraModules: Record<string, unknown> = {}
-	) {
-		const compiled = compile(source, { filename, generate: 'server' });
-		assert.equal(compiled.warnings.length, 0);
-		const transpiled = ts.transpileModule(compiled.js.code, {
-			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-		}).outputText;
-		const exports: { default?: unknown } = {};
-		const modMap: Record<string, unknown> = {
-			svelte,
-			'svelte/internal/server': svelteServer,
-			'svelte/internal/disclose-version': {},
-			'svelte/internal/init-operations': {},
+	const BoundaryFallbackServer = loadSvelteServerComponent(
+		compileSvelteServer(boundarySource, 'src/lib/components/BoundaryFallback.svelte'),
+		{},
+		{},
+		'BoundaryFallback.svelte'
+	);
+	const LayoutServer = loadSvelteServerComponent(
+		compileSvelteServer(layoutSource, 'src/routes/+layout.svelte'),
+		{
 			'../app.css': {},
-			...extraModules
-		};
-		runInNewContext(transpiled, {
-			exports,
-			require: (id: string) => {
-				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected SSR import ${id}`);
-			}
-		});
-		return exports.default as Parameters<typeof render>[0];
-	}
-
-	const BoundaryFallbackServer = loadSsrComponent(
-		boundarySource,
-		'src/lib/components/BoundaryFallback.svelte'
+			'#lib/components/BoundaryFallback.svelte': componentModule(BoundaryFallbackServer)
+		},
+		{},
+		'+layout.svelte'
 	);
-	const LayoutServer = loadSsrComponent(layoutSource, 'src/routes/+layout.svelte', {
-		'#lib/components/BoundaryFallback.svelte': {
-			__esModule: true,
-			default: BoundaryFallbackServer
-		}
-	});
 
 	const ssrBoundaryRendered = render(LayoutServer, {
 		props: {
@@ -712,14 +681,10 @@ test('ssoErrorHtmlResponse escapes HTML characters, deduplicates app.html fallba
 	assert.deepEqual(extractHeadTitles(boundaryShellHtml), ['Kitchen unavailable · Flavorithm']);
 
 	// Client-side boundary mount syncs document.title and unmounting via Try again (reset) restores active view title
-	const compiledClientBoundary = compile(boundarySource, {
-		filename: 'src/lib/components/BoundaryFallback.svelte',
-		generate: 'client'
-	});
-	assert.equal(compiledClientBoundary.warnings.length, 0);
-	const clientBoundaryJs = ts.transpileModule(compiledClientBoundary.js.code, {
-		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-	}).outputText;
+	const clientBoundaryJs = compileSvelteClient(
+		boundarySource,
+		'src/lib/components/BoundaryFallback.svelte'
+	);
 	const mockDoc = { title: 'My pantry · Flavorithm' };
 	let resetCalls = 0;
 	let boundaryCleanup: (() => void) | undefined;
@@ -763,20 +728,18 @@ test('ssoErrorHtmlResponse escapes HTML characters, deduplicates app.html fallba
 			return target[prop as string];
 		}
 	});
-	const clientExports: { default?: (anchor: unknown, props: { reset: () => void }) => void } = {};
-	runInNewContext(clientBoundaryJs, {
-		exports: clientExports,
-		require: (id: string) => {
-			if (id === 'svelte/internal/client') return clientStub;
-			if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations')
-				return {};
-			throw new Error(`Unexpected client import ${id}`);
+	const BoundaryFallbackClient = loadSvelteClientComponent<
+		(anchor: unknown, props: { reset: () => void }) => void
+	>(clientBoundaryJs, {
+		svelteClient: clientStub,
+		globals: {
+			document: mockDoc,
+			window: { location: { reload: () => {} } }
 		},
-		document: mockDoc,
-		window: { location: { reload: () => {} } }
+		label: 'BoundaryFallback.svelte'
 	});
 	const disposeBoundaryRoot = svelteClient.effect_root(() => {
-		clientExports.default!(domStub, {
+		BoundaryFallbackClient(domStub, {
 			reset: () => {
 				resetCalls += 1;
 				boundaryCleanup?.();
@@ -1311,4 +1274,262 @@ test('proxy binding renews only below half TTL and revokes immediately on logout
 			.get(tokenHash)?.count,
 		0
 	);
+});
+
+test('OIDC login with a 300s ID token and 3600s TTL stays valid past 300s, renews below half TTL with zero steady-state writes, skips assets, and caps at max session age', async () => {
+	process.env.FLAVORITHM_AUTH_MODE = 'oidc';
+	process.env.FLAVORITHM_OIDC_ISSUER = oidcIssuer;
+	process.env.FLAVORITHM_OIDC_CLIENT_ID = oidcClientId;
+	process.env.FLAVORITHM_OIDC_CLIENT_SECRET = '';
+	process.env.FLAVORITHM_OIDC_CLIENT_AUTH_METHOD = 'none';
+	process.env.FLAVORITHM_OIDC_SESSION_TTL_SECONDS = '3600';
+	process.env.FLAVORITHM_OIDC_REDIRECT_URI = 'https://kitchen.example.test/auth/callback';
+
+	const { privateKey, publicKey } = await generateKeyPair('RS256', { modulusLength: 2048 });
+	const jwk = await exportJWK(publicKey);
+	jwk.kid = 'oidc-sliding-key';
+	jwk.alg = 'RS256';
+	jwk.use = 'sig';
+
+	let authorizationRequest: URL | null = null;
+	const mockFetch: typeof fetch = async (input) => {
+		const url = new URL(input.toString());
+		if (url.pathname.endsWith('/.well-known/openid-configuration')) {
+			return Response.json({
+				issuer: oidcIssuer,
+				authorization_endpoint: 'https://idp.example.test/authorize',
+				token_endpoint: 'https://idp.example.test/token',
+				userinfo_endpoint: 'https://idp.example.test/userinfo',
+				jwks_uri: 'https://idp.example.test/jwks',
+				end_session_endpoint: 'https://idp.example.test/logout',
+				response_types_supported: ['code'],
+				subject_types_supported: ['public'],
+				id_token_signing_alg_values_supported: ['RS256'],
+				token_endpoint_auth_methods_supported: ['none']
+			});
+		}
+		if (url.pathname === '/jwks') return Response.json({ keys: [jwk] });
+		if (url.pathname === '/token') {
+			const nowSeconds = Math.floor(Date.now() / 1000);
+			const nonce = authorizationRequest?.searchParams.get('nonce') ?? '';
+			const idToken = await new SignJWT({
+				nonce,
+				email: 'sliding.chef@example.test',
+				name: 'Sliding Chef',
+				email_verified: true
+			})
+				.setProtectedHeader({ alg: 'RS256', kid: 'oidc-sliding-key' })
+				.setIssuer(oidcIssuer)
+				.setSubject('oidc-sliding-user')
+				.setAudience(oidcClientId)
+				.setIssuedAt(nowSeconds)
+				.setExpirationTime(nowSeconds + 300)
+				.sign(privateKey);
+			return Response.json({
+				access_token: 'sliding-access-token',
+				token_type: 'Bearer',
+				expires_in: 300,
+				id_token: idToken
+			});
+		}
+		throw new Error(`Unexpected mocked OIDC request: ${url.origin}${url.pathname}`);
+	};
+	sso.setSsoFetchForTests(mockFetch);
+
+	const realDateNow = Date.now;
+	let fakeNow = realDateNow();
+	Date.now = () => fakeNow;
+
+	try {
+		const loginCookies = cookieJar();
+		const authorize = await sso.createOidcAuthorizationRedirect({
+			requestUrl: new URL('https://kitchen.example.test/auth/login'),
+			cookies: loginCookies.cookies as never
+		});
+		authorizationRequest = authorize;
+		const callbackUrl = new URL('https://kitchen.example.test/auth/callback');
+		callbackUrl.searchParams.set('code', 'sliding-code');
+		callbackUrl.searchParams.set('state', authorize.searchParams.get('state')!);
+
+		const login = await sso.completeOidcLogin({
+			callbackUrl,
+			cookies: loginCookies.cookies as never
+		});
+		assert.equal(
+			login.expiresAt - fakeNow,
+			3_600_000,
+			'session uses full 3600s TTL despite 300s ID token'
+		);
+
+		const token = login.token;
+		const tokenHash = createHash('sha256').update(token).digest('hex');
+		const initialBindingHash = backend.getSessionBinding(token);
+		assert.equal(initialBindingHash, tokenHash);
+
+		// Advance past the 300s ID token lifetime (e.g. +600s = 3000s remaining > 1800s half-TTL).
+		fakeNow += 600_000;
+		const pastIdTokenExp = await captureSql(() =>
+			runHook({
+				url: 'https://kitchen.example.test/api/state',
+				headers: { Cookie: `flavorithm_session=${token}` }
+			})
+		);
+		assert.equal(pastIdTokenExp.result.response.status, 200);
+		assert.equal((pastIdTokenExp.result.event.locals.user as { id: string }).id, login.user.id);
+		assert.deepEqual(
+			pastIdTokenExp.writes,
+			[],
+			'steady-state OIDC requests above half TTL must execute zero SQLite writes'
+		);
+		assert.equal(
+			pastIdTokenExp.selects.length,
+			1,
+			'steady-state OIDC session lookup uses a single joined SELECT'
+		);
+		assert.equal(
+			pastIdTokenExp.result.jar.setCalls.length,
+			0,
+			'steady-state OIDC requests above half TTL do not re-emit Set-Cookie'
+		);
+
+		// Framework assets execute zero SQLite queries in OIDC mode as well.
+		for (const assetPath of ['/_app/immutable/entry/start.js', '/favicon.ico']) {
+			const assetResult = await captureSql(() =>
+				runHook({
+					url: `https://kitchen.example.test${assetPath}`,
+					headers: { Cookie: `flavorithm_session=${token}` }
+				})
+			);
+			assert.equal(assetResult.result.response.status, 200);
+			assert.deepEqual(assetResult.statements, []);
+			assert.equal(assetResult.result.jar.setCalls.length, 0);
+		}
+
+		// Advance to 1790s remaining (< 1800s half-TTL): session slides forward by 3600s.
+		fakeNow = login.expiresAt - 1_790_000;
+		const renewed = await captureSql(() =>
+			runHook({
+				url: 'https://kitchen.example.test/api/state',
+				headers: { Cookie: `flavorithm_session=${token}` }
+			})
+		);
+		assert.equal(renewed.result.response.status, 200);
+		assert.equal(renewed.writes.length, 1);
+		assert.match(
+			renewed.writes[0] ?? '',
+			/^UPDATE sessions SET expires_at = MAX\(expires_at, \?\)/i
+		);
+		assert.equal(renewed.result.jar.setCalls.length, 1);
+		assert.equal(renewed.result.jar.setCalls[0]?.value, token);
+		assert.equal(renewed.result.jar.setCalls[0]?.options.maxAge, 3600);
+		assert.equal(
+			backend.getSessionBinding(token),
+			initialBindingHash,
+			'sliding OIDC renewal preserves token_hash for OAuth session bindings'
+		);
+		assert.equal(
+			oauthStorage.isSessionBindingActive(login.user.id, initialBindingHash),
+			true,
+			'ChatGPT OAuth session binding remains active across OIDC half-TTL sliding renewal'
+		);
+		const renewedExpiresAt = backend
+			.getDatabase()
+			.prepare('SELECT expires_at FROM sessions WHERE token_hash = ?')
+			.get(tokenHash)?.expires_at as number;
+		assert.equal(renewedExpiresAt, fakeNow + 3_600_000);
+
+		// Advance near the 7-day absolute cap (created_at + OIDC_MAX_SESSION_AGE_MS - 600s):
+		// renewal clamps expires_at to created_at + OIDC_MAX_SESSION_AGE_MS, and subsequent requests
+		// at the ceiling execute zero SQLite writes.
+		const createdAt = backend
+			.getDatabase()
+			.prepare('SELECT created_at FROM sessions WHERE token_hash = ?')
+			.get(tokenHash)?.created_at as number;
+		const maxExpiresAt = createdAt + sso.OIDC_MAX_SESSION_AGE_MS;
+		fakeNow = maxExpiresAt - 600_000;
+		backend
+			.getDatabase()
+			.prepare("UPDATE sessions SET expires_at = ? WHERE token_hash = ? AND auth_source = 'oidc'")
+			.run(maxExpiresAt - 300_000, tokenHash);
+
+		const clampedRenewal = await captureSql(() =>
+			runHook({
+				url: 'https://kitchen.example.test/api/state',
+				headers: { Cookie: `flavorithm_session=${token}` }
+			})
+		);
+		assert.equal(clampedRenewal.result.response.status, 200);
+		assert.equal(clampedRenewal.writes.length, 1);
+		assert.equal(
+			backend
+				.getDatabase()
+				.prepare('SELECT expires_at FROM sessions WHERE token_hash = ?')
+				.get(tokenHash)?.expires_at,
+			maxExpiresAt,
+			'sliding renewal is capped at created_at + OIDC_MAX_SESSION_AGE_MS'
+		);
+
+		const atCeiling = await captureSql(() =>
+			runHook({
+				url: 'https://kitchen.example.test/api/state',
+				headers: { Cookie: `flavorithm_session=${token}` }
+			})
+		);
+		assert.equal(atCeiling.result.response.status, 200);
+		assert.deepEqual(
+			atCeiling.writes,
+			[],
+			'requests once expires_at reaches max session age must not repeatedly write to SQLite'
+		);
+		assert.equal(atCeiling.result.jar.setCalls.length, 0);
+
+		// Past max session age, even if expires_at in DB were tampered further out, session is rejected.
+		backend
+			.getDatabase()
+			.prepare("UPDATE sessions SET expires_at = ? WHERE token_hash = ? AND auth_source = 'oidc'")
+			.run(maxExpiresAt + 3_600_000, tokenHash);
+		fakeNow = maxExpiresAt + 1_000;
+
+		const expiredApi = await runHook({
+			url: 'https://kitchen.example.test/api/state',
+			headers: { Cookie: `flavorithm_session=${token}` }
+		});
+		assert.equal(expiredApi.response.status, 401);
+		assert.equal(backend.getSessionBinding(token), null);
+
+		const expiredHtml = await runHook({
+			url: 'https://kitchen.example.test/pantry',
+			headers: { Accept: 'text/html', Cookie: `flavorithm_session=${token}` }
+		});
+		assert.equal(expiredHtml.response.status, 303);
+		assert.equal(
+			expiredHtml.response.headers.get('location'),
+			'https://kitchen.example.test/auth/login?returnTo=%2Fpantry'
+		);
+
+		// Atomic revocation: a revoked OIDC session below half-TTL cannot be resurrected on renewal.
+		fakeNow = realDateNow();
+		const freshSession = backend.createOidcSession(
+			login.user,
+			oidcIssuer,
+			'oidc-sliding-user',
+			oidcClientId,
+			3_600_000
+		);
+		const freshBindingHash = backend.getSessionBinding(freshSession.token)!;
+		assert.equal(oauthStorage.isSessionBindingActive(login.user.id, freshBindingHash), true);
+		fakeNow += 2_000_000;
+		sso.revokeOidcSession(freshSession.token);
+		assert.equal(oauthStorage.isSessionBindingActive(login.user.id, freshBindingHash), false);
+		const afterRevoke = await runHook({
+			url: 'https://kitchen.example.test/api/state',
+			headers: { Cookie: `flavorithm_session=${freshSession.token}` }
+		});
+		assert.equal(afterRevoke.response.status, 401);
+		assert.equal(afterRevoke.jar.setCalls.length, 0);
+		assert.equal(backend.getSessionBinding(freshSession.token), null);
+	} finally {
+		Date.now = realDateNow;
+		sso.setSsoFetchForTests(undefined);
+	}
 });

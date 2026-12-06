@@ -2,7 +2,7 @@ import { getHostAIFor, HOST_CONNECTION_ID } from '#lib/server/host-ai.ts';
 import { mapSignedInAIRouteError, sessionExpiredResponse } from '#lib/server/ai-route-errors.ts';
 import { ChatGPTOAuthError, withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
 import { getChatGPTAccount } from '#lib/server/oauth-storage.ts';
-import { ApiError } from '#lib/server/db.ts';
+import { ApiError, assertIdentityPreconditions } from '#lib/server/db.ts';
 import type { RequestHandler } from './$types';
 import {
 	AIRequestError,
@@ -20,6 +20,7 @@ export const GET: RequestHandler = async ({ locals, fetch, url, request }) => {
 	const isChatGPTProvider = url.searchParams.get('connection') === 'chatgpt';
 
 	try {
+		assertIdentityPreconditions(currentUser, { request, url });
 		if (request?.signal?.aborted) {
 			throw new AIRequestError('The AI request was cancelled.', 499, { code: 'request_cancelled' });
 		}

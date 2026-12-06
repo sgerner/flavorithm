@@ -1,4 +1,10 @@
-import { randomBytes, scrypt as scryptCallback, createHash, timingSafeEqual } from 'node:crypto';
+import {
+	createHash,
+	hash,
+	randomBytes,
+	scrypt as scryptCallback,
+	timingSafeEqual
+} from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -7,10 +13,17 @@ import { z } from 'zod';
 import { formatRetryWait, HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { evictChatGPTModelCatalog } from './chatgpt-inference.ts';
 import { createNewUserState } from '#lib/data.ts';
-import { appStateSchema, validateKitchenState } from '#lib/state-schema.ts';
+import {
+	IDENTITY_MISMATCH_CODE,
+	IDENTITY_MISMATCH_MESSAGE,
+	hasIdentityPreconditionMismatch
+} from '#lib/identity-headers.ts';
+import { appStateSchema, preferencesSchema, validateKitchenState } from '#lib/state-schema.ts';
 import type { AppState, Preferences, User } from '#lib/types.ts';
 
 export { formatRetryWait };
+
+type SessionAuthSource = 'local' | 'oidc' | 'proxy';
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const INVITE_TTL_MS = 48 * 60 * 60 * 1000;
@@ -176,23 +189,64 @@ if (!sessionColumns.some((column) => column.name === 'client_id')) {
 
 const id = () => randomBytes(16).toString('hex');
 const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
-const PASSWORD_RESET_TOKEN_SALT = Buffer.from('flavorithm:password-reset-token:v1');
-async function hashPasswordResetToken(token: string): Promise<string> {
-	return (await deriveScrypt(token, PASSWORD_RESET_TOKEN_SALT, 32)).toString('hex');
+const RESET_TOKEN_V2_PREFIX = 'v2:';
+const RESET_TOKEN_V2_DOMAIN = 'flavorithm:reset-token:v2:';
+function hashResetToken(token: string): string {
+	return `${RESET_TOKEN_V2_PREFIX}${hash('sha256', `${RESET_TOKEN_V2_DOMAIN}${token}`, 'hex')}`;
+}
+
+const LEGACY_RESET_TOKEN_SALT = Buffer.from('flavorithm:password-reset-token:v1');
+async function deriveLegacyResetTokenHash(token: string): Promise<string> {
+	return (await deriveScrypt(token, LEGACY_RESET_TOKEN_SALT, 32)).toString('hex');
+}
+
+const MAX_CONCURRENT_SCRYPT = 2;
+let activeScryptJobs = 0;
+let pumpingScryptQueue = false;
+const scryptQueue: Array<() => void> = [];
+
+function pumpScryptQueue(): void {
+	if (pumpingScryptQueue) return;
+	pumpingScryptQueue = true;
+	try {
+		while (activeScryptJobs < MAX_CONCURRENT_SCRYPT && scryptQueue.length > 0) {
+			const next = scryptQueue.shift()!;
+			activeScryptJobs += 1;
+			next();
+		}
+	} finally {
+		pumpingScryptQueue = false;
+	}
 }
 
 function deriveScrypt(password: string, salt: Buffer, length: number): Promise<Buffer> {
 	return new Promise((resolve, reject) => {
-		scryptCallback(
-			password,
-			salt,
-			length,
-			{ N: 16_384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 },
-			(error, derived) => {
-				if (error) reject(error);
-				else resolve(derived);
+		scryptQueue.push(() => {
+			let released = false;
+			const releaseSlot = () => {
+				if (released) return;
+				released = true;
+				activeScryptJobs -= 1;
+				pumpScryptQueue();
+			};
+			try {
+				scryptCallback(
+					password,
+					salt,
+					length,
+					{ N: 16_384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 },
+					(error, derived) => {
+						releaseSlot();
+						if (error) reject(error);
+						else resolve(derived);
+					}
+				);
+			} catch (error) {
+				releaseSlot();
+				reject(error);
 			}
-		);
+		});
+		pumpScryptQueue();
 	});
 }
 
@@ -296,12 +350,29 @@ function getCurrentUser(userId: string): DbUserRow | undefined {
 function assertCurrentHousehold(user: User): DbUserRow {
 	const current = getCurrentUser(user.id);
 	if (!current) throw new ApiError(401, 'Authentication required');
-	if (current.household_id !== user.householdId)
-		throw new ApiError(409, 'Your household changed. Reload the latest kitchen and try again.');
+	if (current.household_id !== user.householdId) {
+		throw new ApiError(
+			409,
+			'Your household changed. Reload the latest kitchen and try again.',
+			IDENTITY_MISMATCH_CODE
+		);
+	}
 	return current;
 }
 
-type SessionAuthSource = 'local' | 'oidc' | 'proxy';
+export function assertIdentityPreconditions(
+	user: Pick<User, 'id'> & { householdId?: string },
+	input?: {
+		request?: Request;
+		url?: URL;
+		body?: unknown;
+		checkHousehold?: boolean;
+	}
+): void {
+	if (hasIdentityPreconditionMismatch(user, input)) {
+		throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
+	}
+}
 
 let lastSessionCleanupAt = 0;
 function cleanupExpiredSessions(now: number): void {
@@ -311,12 +382,17 @@ function cleanupExpiredSessions(now: number): void {
 	lastSessionCleanupAt = now;
 }
 
+export const OIDC_MAX_SESSION_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
 function findSessionUser(
 	token: string | undefined,
-	scope: { source: 'local' } | { source: 'oidc'; issuer: string; clientId: string }
+	scope:
+		{ source: 'local' } | { source: 'oidc'; issuer: string; clientId: string; maxAgeMs: number }
 ): User | null {
 	const now = Date.now();
-	cleanupExpiredSessions(now);
+	if (scope.source === 'local') {
+		cleanupExpiredSessions(now);
+	}
 	if (!token || token.length > 200) return null;
 	const baseSql = `SELECT users.id, users.name, users.email, users.household_id, users.email_verified_at
 		FROM sessions JOIN users ON users.id = sessions.user_id
@@ -324,8 +400,17 @@ function findSessionUser(
 	const row = (
 		scope.source === 'oidc'
 			? db
-					.prepare(`${baseSql} AND sessions.issuer = ? AND sessions.client_id = ?`)
-					.get(hashToken(token), now, scope.source, scope.issuer, scope.clientId)
+					.prepare(
+						`${baseSql} AND sessions.created_at > ? AND sessions.issuer = ? AND sessions.client_id = ?`
+					)
+					.get(
+						hashToken(token),
+						now,
+						scope.source,
+						now - scope.maxAgeMs,
+						scope.issuer,
+						scope.clientId
+					)
 			: db.prepare(baseSql).get(hashToken(token), now, scope.source)
 	) as DbUserRow | undefined;
 	return row ? toUser(row) : null;
@@ -338,9 +423,61 @@ export function getUserFromSession(token: string | undefined): User | null {
 export function getUserFromOidcSession(
 	token: string | undefined,
 	issuer: string,
-	clientId: string
+	clientId: string,
+	maxAgeMs = OIDC_MAX_SESSION_AGE_MS
 ): User | null {
-	return findSessionUser(token, { source: 'oidc', issuer, clientId });
+	return findSessionUser(token, { source: 'oidc', issuer, clientId, maxAgeMs });
+}
+
+export function refreshOidcSession(
+	token: string | undefined,
+	issuer: string,
+	clientId: string,
+	ttlMs: number,
+	maxAgeMs = OIDC_MAX_SESSION_AGE_MS,
+	allowRenew = true
+): { user: User; token: string; expiresAt: number; setCookie: boolean } | null {
+	if (!token || token.length > 200) return null;
+	const now = Date.now();
+	const tokenHash = hashToken(token);
+	const row = db
+		.prepare(
+			`SELECT users.id, users.name, users.email, users.household_id, users.email_verified_at,
+			        sessions.expires_at, sessions.created_at
+			 FROM sessions JOIN users ON users.id = sessions.user_id
+			 WHERE sessions.token_hash = ? AND sessions.expires_at > ?
+			   AND sessions.auth_source = 'oidc' AND sessions.issuer = ? AND sessions.client_id = ?`
+		)
+		.get(tokenHash, now, issuer, clientId) as
+		(DbUserRow & { expires_at: number; created_at: number }) | undefined;
+	if (!row) return null;
+	const maxExpiresAt = row.created_at + maxAgeMs;
+	if (maxExpiresAt <= now) return null;
+	const effectiveExpiresAt = Math.min(row.expires_at, maxExpiresAt);
+	const user = toUser(row);
+	if (!allowRenew || effectiveExpiresAt - now >= ttlMs / 2) {
+		return { user, token, expiresAt: effectiveExpiresAt, setCookie: false };
+	}
+	const nextExpiresAt = Math.min(now + ttlMs, maxExpiresAt);
+	if (nextExpiresAt <= row.expires_at) {
+		return { user, token, expiresAt: effectiveExpiresAt, setCookie: false };
+	}
+	const updated = db
+		.prepare(
+			`UPDATE sessions SET expires_at = MAX(expires_at, ?)
+			 WHERE token_hash = ? AND auth_source = 'oidc' AND issuer = ? AND client_id = ?
+			   AND expires_at > ? AND created_at > ?
+			 RETURNING expires_at`
+		)
+		.get(nextExpiresAt, tokenHash, issuer, clientId, now, now - maxAgeMs) as
+		{ expires_at: number } | undefined;
+	if (!updated) return null;
+	return {
+		user,
+		token,
+		expiresAt: Math.min(updated.expires_at, maxExpiresAt),
+		setCookie: true
+	};
 }
 
 /** Return the stored hash for a live session without exposing its bearer token. */
@@ -357,6 +494,7 @@ export function getSessionBinding(token: string | undefined): string | null {
 					? 'proxy'
 					: null;
 	if (!source) return null;
+	const now = Date.now();
 	const binding = hashToken(token);
 	let oidcIssuer = '';
 	if (source === 'oidc') {
@@ -369,10 +507,11 @@ export function getSessionBinding(token: string | undefined): string | null {
 	const query =
 		source === 'oidc'
 			? {
-					sql: 'SELECT 1 AS active FROM sessions WHERE token_hash = ? AND expires_at > ? AND auth_source = ? AND issuer = ? AND client_id = ?',
+					sql: 'SELECT 1 AS active FROM sessions WHERE token_hash = ? AND expires_at > ? AND created_at > ? AND auth_source = ? AND issuer = ? AND client_id = ?',
 					parameters: [
 						binding,
-						Date.now(),
+						now,
+						now - OIDC_MAX_SESSION_AGE_MS,
 						source,
 						oidcIssuer,
 						process.env.FLAVORITHM_OIDC_CLIENT_ID?.trim() ?? ''
@@ -383,14 +522,14 @@ export function getSessionBinding(token: string | undefined): string | null {
 						sql: 'SELECT 1 AS active FROM sessions WHERE token_hash = ? AND expires_at > ? AND auth_source = ? AND issuer = ?',
 						parameters: [
 							binding,
-							Date.now(),
+							now,
 							source,
 							process.env.FLAVORITHM_PROXY_ISSUER?.trim() || 'flavorithm:proxy'
 						]
 					}
 				: {
 						sql: 'SELECT 1 AS active FROM sessions WHERE token_hash = ? AND expires_at > ? AND auth_source = ?',
-						parameters: [binding, Date.now(), source]
+						parameters: [binding, now, source]
 					};
 	const row = db.prepare(query.sql).get(...query.parameters) as { active: number } | undefined;
 	return row ? binding : null;
@@ -635,7 +774,7 @@ function requireLocalUser(userId: string, ssoForbiddenMessage: string): DbLocalU
 			'SELECT id, name, email, household_id, email_verified_at, password_hash, sso_only FROM users WHERE id = ?'
 		)
 		.get(userId) as DbLocalUserRow | undefined;
-	if (!row) throw new ApiError(401, 'Authentication required');
+	if (!row) throw new ApiError(401, 'Authentication required', 'session_expired');
 	if (row.sso_only) {
 		throw new ApiError(403, ssoForbiddenMessage);
 	}
@@ -785,7 +924,7 @@ export function resolveExternalIdentity(input: {
 				'UPDATE external_identities SET email = ?, updated_at = ? WHERE issuer = ? AND subject = ?'
 			).run(email, now, issuer, subject);
 			const updated = getCurrentUser(identity.id);
-			if (!updated) throw new ApiError(401, 'Authentication required');
+			if (!updated) throw new ApiError(401, 'Authentication required', 'session_expired');
 			db.exec('COMMIT');
 			return toUser(updated);
 		}
@@ -875,8 +1014,14 @@ export async function issuePasswordReset(
 	emailInput: string
 ): Promise<{ email: string; token: string } | null> {
 	const email = emailInput.trim().toLowerCase();
+	const candidate = db
+		.prepare('SELECT id, email, sso_only FROM users WHERE email = ?')
+		.get(email) as { id: string; email: string; sso_only: number } | undefined;
+	if (!candidate || candidate.sso_only) {
+		return null;
+	}
 	const token = randomBytes(32).toString('base64url');
-	const tokenHash = await hashPasswordResetToken(token);
+	const tokenHash = hashResetToken(token);
 	const now = Date.now();
 	db.exec('BEGIN IMMEDIATE');
 	try {
@@ -905,24 +1050,37 @@ export async function resetUserPassword(token: string, password: string): Promis
 		throw new ApiError(400, invalidResetMessage);
 	}
 	assertPasswordLength(password, invalidResetMessage);
-	const tokenHash = await hashPasswordResetToken(token);
+	let matchedHash = hashResetToken(token);
 	const now = Date.now();
-	const existing = db
-		.prepare(
-			`SELECT password_reset_tokens.user_id, users.sso_only
-			 FROM password_reset_tokens JOIN users ON users.id = password_reset_tokens.user_id
-			 WHERE password_reset_tokens.token_hash = ? AND password_reset_tokens.expires_at > ?`
-		)
-		.get(tokenHash, now) as { user_id: string; sso_only: number } | undefined;
+	const lookupResetRow = db.prepare(
+		`SELECT password_reset_tokens.user_id, users.sso_only
+		 FROM password_reset_tokens JOIN users ON users.id = password_reset_tokens.user_id
+		 WHERE password_reset_tokens.token_hash = ? AND password_reset_tokens.expires_at > ?`
+	);
+	let existing = lookupResetRow.get(matchedHash, now) as
+		{ user_id: string; sso_only: number } | undefined;
+	if (!existing) {
+		const hasUnexpiredLegacyRow = db
+			.prepare(
+				`SELECT 1 FROM password_reset_tokens
+				 WHERE expires_at > ? AND token_hash NOT LIKE 'v2:%'
+				 LIMIT 1`
+			)
+			.get(now);
+		if (hasUnexpiredLegacyRow) {
+			matchedHash = await deriveLegacyResetTokenHash(token);
+			existing = lookupResetRow.get(matchedHash, Date.now()) as
+				{ user_id: string; sso_only: number } | undefined;
+		}
+	}
 	if (!existing || existing.sso_only) throw new ApiError(400, invalidResetMessage);
 	const passwordHash = await passwordDigest(password);
 
 	db.exec('BEGIN IMMEDIATE');
 	try {
-		const current = db
-			.prepare('SELECT user_id FROM password_reset_tokens WHERE token_hash = ? AND expires_at > ?')
-			.get(tokenHash, Date.now()) as { user_id: string } | undefined;
-		if (!current || current.user_id !== existing.user_id) {
+		const current = lookupResetRow.get(matchedHash, Date.now()) as
+			{ user_id: string; sso_only: number } | undefined;
+		if (!current || current.user_id !== existing.user_id || current.sso_only) {
 			throw new ApiError(400, invalidResetMessage);
 		}
 		db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
@@ -1012,7 +1170,7 @@ export async function updateAccountProfile(
 			db.prepare('DELETE FROM email_verification_tokens WHERE user_id = ?').run(userId);
 			revokeUserSessionsAndPasswordResets(userId);
 			const updated = getCurrentUser(userId);
-			if (!updated) throw new ApiError(401, 'Authentication required');
+			if (!updated) throw new ApiError(401, 'Authentication required', 'session_expired');
 			const user = toUser(updated);
 			const session = createSession(user);
 			db.exec('COMMIT');
@@ -1020,7 +1178,7 @@ export async function updateAccountProfile(
 		}
 		db.prepare('UPDATE users SET name = ? WHERE id = ?').run(nextName, userId);
 		const updated = getCurrentUser(userId);
-		if (!updated) throw new ApiError(401, 'Authentication required');
+		if (!updated) throw new ApiError(401, 'Authentication required', 'session_expired');
 		db.exec('COMMIT');
 		return { user: toUser(updated) };
 	} catch (error) {
@@ -1136,7 +1294,7 @@ export function issueEmailVerification(userId: string): { email: string; token: 
 		const user = db
 			.prepare('SELECT email, email_verified_at FROM users WHERE id = ?')
 			.get(userId) as { email: string; email_verified_at: number | null } | undefined;
-		if (!user) throw new ApiError(401, 'Authentication required');
+		if (!user) throw new ApiError(401, 'Authentication required', 'session_expired');
 		if (user.email_verified_at != null) {
 			db.exec('COMMIT');
 			return null;
@@ -1252,9 +1410,21 @@ export function consumeRateLimit(key: string, limit: number, windowMs: number): 
 }
 
 function sanitizePersonalPreferences(preferences: Preferences): Preferences {
-	if (preferences.chatgptAccountId !== HOST_CONNECTION_ID) return preferences;
+	const parsed = preferencesSchema.safeParse(preferences);
+	if (parsed.success) return parsed.data;
+	const trimmedAccountId =
+		typeof preferences.chatgptAccountId === 'string' && preferences.chatgptAccountId.trim()
+			? preferences.chatgptAccountId.trim().slice(0, 100)
+			: undefined;
+	if (trimmedAccountId && trimmedAccountId !== HOST_CONNECTION_ID) {
+		return trimmedAccountId === preferences.chatgptAccountId
+			? preferences
+			: { ...preferences, chatgptAccountId: trimmedAccountId };
+	}
 	const { chatgptAccountId: _hostAccountId, ...rest } = preferences;
-	return rest.provider === 'chatgpt' ? { ...rest, model: '' } : rest;
+	return trimmedAccountId === HOST_CONNECTION_ID && rest.provider === 'chatgpt'
+		? { ...rest, model: '' }
+		: rest;
 }
 
 export function getState(user: User): AppState | null {
@@ -1273,16 +1443,19 @@ export function getState(user: User): AppState | null {
 				? (JSON.parse(preferenceRow.preferences_json) as Preferences)
 				: DEFAULT_PREFERENCES
 		);
-		const ratings = preferences.ratings ?? {};
+		const rawRatings =
+			preferences.ratings && typeof preferences.ratings === 'object' ? preferences.ratings : {};
 		const recipes = shared.recipes.map((recipe) => {
 			const { rating: _householdRating, ...householdRecipe } = recipe;
-			const personalRating = ratings[recipe.id];
+			const rawScore = typeof recipe.id === 'string' ? rawRatings[recipe.id] : undefined;
+			const personalRating =
+				typeof rawScore === 'number' && Number.isFinite(rawScore) ? rawScore : undefined;
 			return personalRating === undefined
 				? householdRecipe
 				: { ...householdRecipe, rating: personalRating };
 		});
 		const parsed = appStateSchema.safeParse({ ...shared, recipes, preferences });
-		return parsed.success ? (parsed.data as AppState) : null;
+		return parsed.success ? parsed.data : null;
 	} catch {
 		return null;
 	}
@@ -1315,7 +1488,7 @@ function readStateVersions(user: User): StateVersionRow {
 			 WHERE users.id = ?`
 		)
 		.get(user.id) as StateVersionRow | undefined;
-	if (!row) throw new ApiError(401, 'Authentication required');
+	if (!row) throw new ApiError(401, 'Authentication required', 'session_expired');
 	if (row.household_id !== user.householdId)
 		throw new ApiError(409, 'Your household changed. Reload the latest kitchen and try again.');
 	return row;
@@ -1352,27 +1525,32 @@ export function saveStateWithEtag(
 	value: AppState,
 	conditions: { ifMatch: string | null; ifNoneMatch: string | null }
 ): { state: AppState; etag: string } {
+	const canonical = validateKitchenState(value) ?? value;
+	const { preferences, ...stateWithoutPreferences } = canonical;
 	const rawRatings: Array<[string, number]> = [];
-	const sharedRecipes = value.recipes.map((recipe) => {
+	const sharedRecipes = stateWithoutPreferences.recipes.map((recipe) => {
 		const { rating, ...sharedRecipe } = recipe;
 		if (rating !== undefined) rawRatings.push([recipe.id, rating]);
 		return sharedRecipe;
 	});
 	const hasDismissedShopping =
-		value.dismissedShopping !== undefined && Object.keys(value.dismissedShopping).length > 0;
+		canonical.dismissedShopping !== undefined &&
+		Object.keys(canonical.dismissedShopping).length > 0;
 	rawRatings.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 	const ratings: Record<string, number> = Object.fromEntries(rawRatings);
 	const shared = {
-		pantry: value.pantry,
+		pantry: stateWithoutPreferences.pantry,
 		recipes: sharedRecipes,
-		meals: value.meals,
-		shopping: value.shopping,
-		...(hasDismissedShopping ? { dismissedShopping: value.dismissedShopping } : {})
+		meals: stateWithoutPreferences.meals,
+		shopping: stateWithoutPreferences.shopping,
+		...(hasDismissedShopping ? { dismissedShopping: canonical.dismissedShopping } : {})
 	};
-	const sanitizedPreferences = sanitizePersonalPreferences(value.preferences);
-	const { ratings: _ignoredRatings, ...preferencesWithoutRatings } = sanitizedPreferences;
+	const sanitizedPreferences = sanitizePersonalPreferences(preferences);
+	const { ratings: existingRatings, ...preferencesWithoutRatings } = sanitizedPreferences;
 	const personalPreferences: Preferences =
-		rawRatings.length > 0 ? { ...preferencesWithoutRatings, ratings } : preferencesWithoutRatings;
+		rawRatings.length > 0 || existingRatings !== undefined
+			? { ...preferencesWithoutRatings, ratings }
+			: preferencesWithoutRatings;
 	const sharedJson = JSON.stringify(shared);
 	const personalPreferencesJson = JSON.stringify(personalPreferences);
 	const now = Date.now();
@@ -1438,13 +1616,8 @@ export function saveStateWithEtag(
 				? 1
 				: snapshot.preferences_version + (Number(preferencesResult.changes) > 0 ? 1 : 0);
 		db.exec('COMMIT');
-		const { dismissedShopping: _ignoredDismissed, ...valueWithoutDismissed } = value;
 		return {
-			state: {
-				...valueWithoutDismissed,
-				...(hasDismissedShopping ? { dismissedShopping: value.dismissedShopping } : {}),
-				preferences: personalPreferences
-			},
+			state: { ...canonical, preferences: personalPreferences },
 			etag: formatStateEtag(user.householdId, user.id, nextHouseholdVersion, nextPreferencesVersion)
 		};
 	} catch (error) {
@@ -1664,7 +1837,7 @@ export function leaveHousehold(user: User): User {
 	}
 	const row = db.prepare('SELECT household_id FROM users WHERE id = ?').get(user.id) as
 		{ household_id: string } | undefined;
-	if (!row) throw new ApiError(401, 'Authentication required');
+	if (!row) throw new ApiError(401, 'Authentication required', 'session_expired');
 	return { ...user, householdId: row.household_id };
 }
 

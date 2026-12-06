@@ -11,7 +11,12 @@ import {
 	withHostAIOverride,
 	type SecureRecipePageFetcher
 } from '#lib/server/ai.ts';
-import { ApiError, assertSameOrigin, consumeRateLimit } from '#lib/server/db.ts';
+import {
+	ApiError,
+	assertIdentityPreconditions,
+	assertSameOrigin,
+	consumeRateLimit
+} from '#lib/server/db.ts';
 
 const MAX_REQUEST_BYTES = 9_000_000;
 
@@ -30,6 +35,7 @@ export const POST = async (event: RequestEvent, options: AIRouteOptions = {}) =>
 		user = event.locals.user;
 		if (!user) return sessionExpiredResponse();
 		const currentUser = user;
+		assertIdentityPreconditions(currentUser, { request: event.request, url: event.url });
 
 		if (event.request.signal.aborted) {
 			throw new AIRequestError('The AI request was cancelled.', 499, { code: 'request_cancelled' });
@@ -53,6 +59,7 @@ export const POST = async (event: RequestEvent, options: AIRouteOptions = {}) =>
 			}
 			throw new AIRequestError('Request body must contain valid JSON.');
 		}
+		assertIdentityPreconditions(currentUser, { body });
 
 		let request = parseAIRequest(body, event.request.signal);
 		const isSearch = request.action === 'search';

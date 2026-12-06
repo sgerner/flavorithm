@@ -1,9 +1,11 @@
 import {
 	canonicalizePantryCategory,
+	extractIngredientCategoryTag,
 	hasNonPositiveLeadingQuantity,
 	parseIngredientLine,
 	roundShoppingQuantity
 } from './domain.ts';
+import { identityHeaders, isIdentityMismatch, type TabIdentity } from './identity-headers.ts';
 import type { ShoppingItem, User } from './types.ts';
 import { MAX_VOICE_SECONDS, type VoiceOptions, type VoiceProvider } from './voice-config.ts';
 export type VoiceState = 'idle' | 'recording' | 'transcribing';
@@ -82,38 +84,38 @@ function isQuickShoppingDelimiter(code: number): boolean {
 	return code === 44 || code === 59 || code === 10 || code === 13;
 }
 
-function splitQuickShoppingSegments(chunk: string): string[] {
-	const length = chunk.length;
+export function splitQuickShoppingSegments(input: string): string[] {
+	const length = input.length;
 	if (length === 0) return [];
 	const segments: string[] = [];
 	let segmentStart = 0;
 	let bracketCursor = 0;
 	let i = 0;
 	while (i < length) {
-		if (!isQuickShoppingDelimiter(chunk.charCodeAt(i))) {
+		if (!isQuickShoppingDelimiter(input.charCodeAt(i))) {
 			i += 1;
 			continue;
 		}
 		let runEnd = i + 1;
-		while (runEnd < length && isQuickShoppingDelimiter(chunk.charCodeAt(runEnd))) {
+		while (runEnd < length && isQuickShoppingDelimiter(input.charCodeAt(runEnd))) {
 			runEnd += 1;
 		}
 		if (bracketCursor < runEnd) bracketCursor = runEnd;
 		while (bracketCursor < length) {
-			const code = chunk.charCodeAt(bracketCursor);
+			const code = input.charCodeAt(bracketCursor);
 			if (code === 91 || code === 93) break;
 			bracketCursor += 1;
 		}
-		if (bracketCursor < length && chunk.charCodeAt(bracketCursor) === 93) {
+		if (bracketCursor < length && input.charCodeAt(bracketCursor) === 93) {
 			i = runEnd;
 			continue;
 		}
-		const part = chunk.slice(segmentStart, i).trim();
+		const part = input.slice(segmentStart, i).trim();
 		if (part) segments.push(part);
 		segmentStart = runEnd;
 		i = runEnd;
 	}
-	const tail = chunk.slice(segmentStart).trim();
+	const tail = input.slice(segmentStart).trim();
 	if (tail) segments.push(tail);
 	return segments;
 }
@@ -159,11 +161,13 @@ function parseQuickShoppingChunk(
 		if (!value) continue;
 		const tagged = extractQuickShoppingCategory(value);
 		if (!tagged.body) continue;
-		if (hasNonPositiveLeadingQuantity(tagged.body)) {
-			return { items: [], error: 'Enter a quantity above zero.' };
-		}
 		const parsed = parseIngredientLine(tagged.body, { maxNameLength: 200 });
-		if (!parsed) continue;
+		if (!parsed) {
+			if (hasNonPositiveLeadingQuantity(tagged.body)) {
+				return { items: [], error: 'Enter a quantity above zero.' };
+			}
+			continue;
+		}
 		const quantity = Math.min(1_000_000, roundShoppingQuantity(parsed.quantity) || parsed.quantity);
 		items.push({
 			id: createId(),
@@ -508,7 +512,9 @@ export function appendDictatedText(target: VoiceTarget, current: string, incomin
 		return [base, text].filter(Boolean).join('\n').slice(0, 20000);
 	}
 	const maxLength = target === 'shopping' ? 2000 : 20000;
-	const cleaned = stripTrailingChars(text, '.').trim();
+	let cleaned = stripTrailingChars(text, '.').trim();
+	if (!cleaned) return current.slice(0, maxLength);
+	if (!current.trim()) cleaned = cleaned.replace(/^and\b[\s,;:]*/i, '');
 	if (!cleaned) return current.slice(0, maxLength);
 	return appendVoiceTranscript(current, cleaned, ', ', maxLength);
 }
@@ -516,6 +522,9 @@ export function appendDictatedText(target: VoiceTarget, current: string, incomin
 function statusFallbackMessage(status: number): string {
 	if (status === 401 || status === 403) {
 		return 'Voice transcription was rejected. Check your sign-in or Voice input key in Settings, then retry.';
+	}
+	if (status === 409) {
+		return 'Your account or household changed. Reload the latest kitchen and try again.';
 	}
 	if (status === 413) {
 		return 'Recording is too large. Discard this recording and try a shorter one.';
@@ -569,12 +578,16 @@ export class VoiceCapture {
 		text: (value: string) => void;
 		error: (value: string, status?: number) => void;
 		retained?: (value: boolean) => void;
+		identity?: () => TabIdentity | null | undefined;
+		identityMismatch?: () => void;
 	};
 	constructor(callbacks: {
 		state: (value: VoiceState) => void;
 		text: (value: string) => void;
 		error: (value: string, status?: number) => void;
 		retained?: (value: boolean) => void;
+		identity?: () => TabIdentity | null | undefined;
+		identityMismatch?: () => void;
 	}) {
 		this.callbacks = callbacks;
 	}
@@ -845,9 +858,11 @@ export class VoiceCapture {
 			form.set('audio', wav, 'recording.wav');
 			let response: Response;
 			let raw: string;
+			const headers = identityHeaders(this.callbacks.identity?.());
 			try {
 				response = await fetch('/api/voice', {
 					method: 'POST',
+					...(Object.keys(headers).length ? { headers } : {}),
 					body: form,
 					signal: this.abort.signal
 				});
@@ -869,6 +884,14 @@ export class VoiceCapture {
 				}
 			}
 			if (!response.ok) {
+				if (
+					validJson &&
+					parsed !== null &&
+					typeof parsed === 'object' &&
+					isIdentityMismatch(response.status, (parsed as { code?: unknown }).code)
+				) {
+					this.callbacks.identityMismatch?.();
+				}
 				const serverMessage =
 					validJson &&
 					parsed !== null &&
