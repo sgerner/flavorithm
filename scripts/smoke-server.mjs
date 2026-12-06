@@ -545,7 +545,7 @@ export async function withSmokeServer(options, run) {
 			]);
 		} catch (runError) {
 			if (unexpectedExitError) throw unexpectedExitError;
-			await waitForPipeDrain(closedPromise, 500);
+			await waitForPipeDrain(closedPromise, 1_000);
 			if (unexpectedExitError) throw unexpectedExitError;
 			if (child.exitCode !== null || child.signalCode !== null) {
 				await waitForPipeDrain(closedPromise, 100);

@@ -1,6 +1,4 @@
-import { realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { fileURLToPath } from 'node:url';
 import {
 	constants as zlibConstants,
 	createBrotliCompress,
@@ -485,15 +483,6 @@ async function startServer() {
 	process.on('SIGINT', shutdown);
 }
 
-function isEntrypoint() {
-	if (!process.argv[1]) return false;
-	try {
-		return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
-	} catch {
-		return false;
-	}
-}
-
-if (isEntrypoint()) {
+if (import.meta.main) {
 	await startServer();
 }
