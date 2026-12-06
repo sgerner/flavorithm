@@ -1363,7 +1363,7 @@ button.recipe-badge.active,
 	color: var(--icon-subtle);
 	border: 1px dashed var(--control-border);
 }
-.add-meal:hover {
+.add-meal:hover:not(:disabled):not([aria-disabled='true']) {
 	background: var(--wash);
 }
 .calendar-meal {
@@ -3387,13 +3387,30 @@ textarea[aria-invalid='true'] {
 		white-space: nowrap;
 	}
 
-	.shopping-row > .icon-button {
+	.shopping-row > .icon-button,
+	.shopping-row .icon-button {
+		width: 44px;
+		min-width: 44px;
+		height: 44px;
+		min-height: 44px;
 		flex: 0 0 44px;
 	}
 
-	.shopping-row .text-button {
+	.shopping-row .text-button,
+	.shopping-row .shopping-done-button,
+	.shopping-row .shopping-cancel-button {
 		min-width: 44px;
+		min-height: 44px;
 		padding-inline: 10px;
+	}
+
+	.shopping-row input[type='number'] {
+		appearance: textfield;
+	}
+
+	.shopping-row input[type='number']::-webkit-inner-spin-button,
+	.shopping-row input[type='number']::-webkit-outer-spin-button {
+		appearance: none;
 	}
 
 	.check-box {
@@ -5356,6 +5373,9 @@ textarea[aria-invalid='true'] {
 }
 .shopping-row.checked .shopping-name {
 	text-decoration: line-through;
+}
+.shopping-row.checked input.shopping-name {
+	text-decoration: none;
 }
 @media (forced-colors: active) {
 	button:focus-visible,

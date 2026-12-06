@@ -24,11 +24,13 @@ import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
+import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as offlineMod from '../src/lib/offline-sync.ts';
 import * as plannerMod from '../src/lib/planner.ts';
@@ -230,9 +232,13 @@ const pageHookBody = `{
 		addIngredients,
 		startPantryEdit,
 		savePantryEdit,
+		cancelPantryEdit,
 		removePantryItem,
+		clearDepletedPantryItems,
 		restockPantryItems,
 		cookFromPantry,
+		normalizeStagedScanItem,
+		removeStagedScanItem,
 		saveRecipe,
 		toggleRecipeHidden,
 		openNewRecipe,
@@ -260,8 +266,9 @@ const pageHookBody = `{
 		consumeLeftoverServing,
 		clearMealLeftovers,
 		addShoppingQuickItem,
-		toggleShoppingChecked,
 		startEditingShoppingItem,
+		finishEditingShoppingItem,
+		cancelEditingShoppingItem,
 		applyShoppingEdit,
 		removeShoppingItem,
 		movePurchasedToPantry,
@@ -394,6 +401,7 @@ function renderPageSsrHtml(
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/focus.ts': {
+			...focusMod,
 			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
@@ -416,6 +424,7 @@ function renderPageSsrHtml(
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
@@ -449,6 +458,8 @@ function renderPageSsrHtml(
 		'./StatusRegion.svelte': noopModule,
 		'#lib/components/BasilAvatar.svelte': noopModule,
 		'#lib/components/VoiceSessionBanner.svelte': noopModule,
+		'#lib/components/PantryView.svelte': markerComponent('pantry-view'),
+		'#lib/components/ShoppingView.svelte': markerComponent('shopping-view'),
 		'#lib/components/SyncStatus.svelte': { __esModule: true, default: syncExports.default },
 		'#lib/components/ButlerChat.svelte': markerComponent('butler-chat'),
 		'#lib/components/RecipeDetail.svelte': markerComponent('recipe-detail'),
@@ -650,9 +661,13 @@ type ManagedPageApi = {
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
 	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
+	cancelPantryEdit: () => Promise<void>;
 	removePantryItem: (item: AppState['pantry'][number]) => void;
-	restockPantryItems: (selectedIds?: string[]) => void;
+	clearDepletedPantryItems: () => void;
+	restockPantryItems: (selectedIds?: string[]) => Promise<void>;
 	cookFromPantry: () => void;
+	normalizeStagedScanItem: (item: any) => void;
+	removeStagedScanItem: (id: string) => void;
 	saveRecipe: (r: Recipe) => void;
 	toggleRecipeHidden: (recipe: Recipe) => void;
 	openNewRecipe: () => void;
@@ -683,10 +698,11 @@ type ManagedPageApi = {
 	consumeLeftoverServing: (meal: Meal) => void;
 	clearMealLeftovers: (meal: Meal) => void;
 	addShoppingQuickItem: () => void;
-	toggleShoppingChecked: (item: AppState['shopping'][number]) => void;
 	startEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
+	finishEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
+	cancelEditingShoppingItem: () => Promise<void>;
 	applyShoppingEdit: (item: AppState['shopping'][number]) => void;
-	removeShoppingItem: (item: AppState['shopping'][number]) => void;
+	removeShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
 	movePurchasedToPantry: () => void;
 	clearActiveShoppingScope: () => void;
 	openShoppingAttributionRecipe: (dish: {
@@ -903,6 +919,7 @@ async function mountManagedHarness(options: {
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			...focusMod,
 			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
@@ -925,6 +942,7 @@ async function mountManagedHarness(options: {
 		'#lib/domain.ts': domainMod,
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
@@ -955,6 +973,8 @@ async function mountManagedHarness(options: {
 		'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/BasilAvatar.svelte': { default: noopComponent },
 		'#lib/components/VoiceSessionBanner.svelte': { default: noopComponent },
+		'#lib/components/PantryView.svelte': { default: noopComponent },
+		'#lib/components/ShoppingView.svelte': { default: noopComponent },
 		'#lib/components/SyncStatus.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
@@ -2157,7 +2177,21 @@ test('SSR locked household view (#107) hides household contents, ButlerChat, ove
 	assert.match(unlockedHtml, /data-test-marker="recipe-detail"/);
 	assert.match(unlockedHtml, /data-test-marker="recipe-editor"/);
 
-	for (const pageId of ['recipes', 'pantry', 'planner', 'shopping'] as const) {
+	const unlockedPantryHtml = renderPageSsrHtml({ authMode: 'oidc' }, (api) => {
+		populateSensitiveKitchen(api);
+		api.page = 'pantry';
+		api.sessionExpired = false;
+	});
+	assert.match(unlockedPantryHtml, /data-test-marker="pantry-view"/);
+
+	const unlockedShoppingHtml = renderPageSsrHtml({ authMode: 'oidc' }, (api) => {
+		populateSensitiveKitchen(api);
+		api.page = 'shopping';
+		api.sessionExpired = false;
+	});
+	assert.match(unlockedShoppingHtml, /data-test-marker="shopping-view"/);
+
+	for (const pageId of ['discover', 'saved', 'pantry', 'planner', 'shopping'] as const) {
 		const lockedHtml = renderPageSsrHtml({ authMode: 'oidc' }, (api) => {
 			populateSensitiveKitchen(api);
 			api.page = pageId;
@@ -2170,6 +2204,8 @@ test('SSR locked household view (#107) hides household contents, ButlerChat, ove
 		assert.doesNotMatch(lockedHtml, /Private Aged Balsamic/);
 		assert.doesNotMatch(lockedHtml, /Private Truffle Butter/);
 		assert.doesNotMatch(lockedHtml, /Back up my changes/);
+		assert.doesNotMatch(lockedHtml, /data-test-marker="pantry-view"/);
+		assert.doesNotMatch(lockedHtml, /data-test-marker="shopping-view"/);
 		assert.doesNotMatch(lockedHtml, /data-test-marker="butler-chat"/);
 		assert.doesNotMatch(lockedHtml, /butler-launcher/);
 		assert.doesNotMatch(lockedHtml, /data-test-marker="recipe-detail"/);
@@ -2456,9 +2492,19 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 		await page.addIngredients(fakeSubmit);
 		await page.startPantryEdit(page.kitchen.pantry[0]);
 		await page.savePantryEdit();
+		await page.cancelPantryEdit();
 		page.removePantryItem(page.kitchen.pantry[0]);
-		page.restockPantryItems(['pantry-butter']);
+		page.clearDepletedPantryItems();
+		await page.restockPantryItems(['pantry-butter']);
 		page.cookFromPantry();
+		page.normalizeStagedScanItem({
+			id: 'scan-1',
+			name: 'Avocado',
+			quantity: 2,
+			unit: 'each',
+			category: 'Produce'
+		});
+		page.removeStagedScanItem('scan-1');
 
 		page.saveRecipe(makeRecipe('injected-recipe', 'Injected Recipe'));
 		page.toggleRecipeHidden(initialRecipe);
@@ -2490,11 +2536,12 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 
 		page.shoppingText = 'Injected Milk';
 		page.addShoppingQuickItem();
-		page.toggleShoppingChecked(page.kitchen.shopping[0]);
 		await page.startEditingShoppingItem(page.kitchen.shopping[0]);
+		await page.finishEditingShoppingItem(page.kitchen.shopping[0]);
+		await page.cancelEditingShoppingItem();
 		page.applyShoppingEdit(page.kitchen.shopping[0]);
 		page.movePurchasedToPantry();
-		page.removeShoppingItem(page.kitchen.shopping[0]);
+		await page.removeShoppingItem(page.kitchen.shopping[0]);
 		page.shoppingFor([initialRecipe], undefined, 'locked-test');
 
 		page.dismissPreferencePrompt();

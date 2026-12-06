@@ -1424,13 +1424,16 @@ export function saveStateWithEtag(
 		if (rating !== undefined) rawRatings.push([recipe.id, rating]);
 		return sharedRecipe;
 	});
+	const hasDismissedShopping =
+		value.dismissedShopping !== undefined && Object.keys(value.dismissedShopping).length > 0;
 	rawRatings.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 	const ratings: Record<string, number> = Object.fromEntries(rawRatings);
 	const shared = {
 		pantry: value.pantry,
 		recipes: sharedRecipes,
 		meals: value.meals,
-		shopping: value.shopping
+		shopping: value.shopping,
+		...(hasDismissedShopping ? { dismissedShopping: value.dismissedShopping } : {})
 	};
 	const sanitizedPreferences = sanitizePersonalPreferences(value.preferences);
 	const { ratings: _ignoredRatings, ...preferencesWithoutRatings } = sanitizedPreferences;
@@ -1501,8 +1504,13 @@ export function saveStateWithEtag(
 				? 1
 				: snapshot.preferences_version + (Number(preferencesResult.changes) > 0 ? 1 : 0);
 		db.exec('COMMIT');
+		const { dismissedShopping: _ignoredDismissed, ...valueWithoutDismissed } = value;
 		return {
-			state: { ...value, preferences: personalPreferences },
+			state: {
+				...valueWithoutDismissed,
+				...(hasDismissedShopping ? { dismissedShopping: value.dismissedShopping } : {}),
+				preferences: personalPreferences
+			},
 			etag: formatStateEtag(user.householdId, user.id, nextHouseholdVersion, nextPreferencesVersion)
 		};
 	} catch (error) {
@@ -1606,6 +1614,7 @@ function isPopulatedHousehold(householdId: string): boolean {
 		if ((shared.pantry?.length ?? 0) > 0) return true;
 		if ((shared.meals?.length ?? 0) > 0) return true;
 		if ((shared.shopping?.length ?? 0) > 0) return true;
+		if (shared.dismissedShopping && Object.keys(shared.dismissedShopping).length > 0) return true;
 		for (const recipe of shared.recipes ?? []) {
 			if (recipe.saved) return true;
 			const starter = starterRecipesById.get(recipe.id);
