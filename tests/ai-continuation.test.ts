@@ -18,7 +18,10 @@ import {
 	applyGenerateGuestFilters,
 	captureGenerateGuestFilters,
 	hasAIConnection,
+	isHostAIFallbackError,
 	isSupportedScanPhotoType,
+	resolveContinuationDialogExit,
+	resolveDismissedScanModal,
 	resolvePostSetupAction,
 	shouldOpenPantryOnScanError,
 	shouldOpenPantryOnScanSuccess,
@@ -162,6 +165,130 @@ test('resolvePostSetupAction chains Settings when AI is unready and resumes all 
 		'resume'
 	);
 	assert.equal(resolvePostSetupAction({ kind: 'search', query: 'chickpea curry' }, true), 'resume');
+});
+
+test('resolveContinuationDialogExit, resolveDismissedScanModal, and isHostAIFallbackError separate confirmation from dismissal', () => {
+	const continuations: PendingAIContinuation[] = [
+		{ kind: 'import' },
+		{ kind: 'generate', prompt: 'Herb frittata' },
+		{ kind: 'butler', prompt: 'Scale this recipe', recipeId: 'r-1', servings: 6 },
+		{ kind: 'scan', returnToPantryModal: false },
+		{ kind: 'nutrition', recipeId: 'r-1', servings: 4 }
+	];
+
+	// Recover dismissal always returns to Sign in without consuming continuation
+	assert.deepEqual(
+		resolveContinuationDialogExit({
+			modal: 'recover',
+			intent: 'dismiss',
+			continuation: { kind: 'scan', returnToPantryModal: false },
+			aiReady: false
+		}),
+		{ action: 'return-to-login' }
+	);
+	assert.deepEqual(
+		resolveContinuationDialogExit({
+			modal: 'recover',
+			intent: 'dismiss',
+			continuation: null,
+			aiReady: true
+		}),
+		{ action: 'return-to-login' }
+	);
+
+	// Delete account cancellation returns to Settings when a continuation is pending
+	assert.deepEqual(
+		resolveContinuationDialogExit({
+			modal: 'delete',
+			intent: 'dismiss',
+			continuation: { kind: 'import' },
+			aiReady: true
+		}),
+		{ action: 'return-to-settings' }
+	);
+	assert.deepEqual(
+		resolveContinuationDialogExit({
+			modal: 'delete',
+			intent: 'dismiss',
+			continuation: null,
+			aiReady: true
+		}),
+		{ action: 'close' }
+	);
+
+	// Settings confirm resumes AI workflows only when aiReady, and always resumes online search
+	for (const continuation of continuations) {
+		assert.deepEqual(
+			resolveContinuationDialogExit({
+				modal: 'settings',
+				intent: 'confirm',
+				continuation,
+				aiReady: false
+			}),
+			{ action: 'dismiss' }
+		);
+		assert.deepEqual(
+			resolveContinuationDialogExit({
+				modal: 'settings',
+				intent: 'confirm',
+				continuation,
+				aiReady: true
+			}),
+			{ action: 'resume' }
+		);
+		// Dismissing Settings or Auth never executes a pending continuation even when AI is ready
+		assert.deepEqual(
+			resolveContinuationDialogExit({
+				modal: 'settings',
+				intent: 'dismiss',
+				continuation,
+				aiReady: true
+			}),
+			{ action: 'dismiss' }
+		);
+		assert.deepEqual(
+			resolveContinuationDialogExit({
+				modal: 'auth',
+				intent: 'dismiss',
+				continuation,
+				aiReady: true
+			}),
+			{ action: 'dismiss' }
+		);
+	}
+
+	assert.deepEqual(
+		resolveContinuationDialogExit({
+			modal: 'settings',
+			intent: 'confirm',
+			continuation: { kind: 'search', query: 'miso soup' },
+			aiReady: false
+		}),
+		{ action: 'resume' }
+	);
+	assert.deepEqual(
+		resolveContinuationDialogExit({
+			modal: 'settings',
+			intent: 'confirm',
+			continuation: null,
+			aiReady: true
+		}),
+		{ action: 'close' }
+	);
+
+	// Staged scan dismissal opens Pantry whenever a staged file exists or scan started in Pantry modal
+	assert.equal(resolveDismissedScanModal(true, false), 'pantry');
+	assert.equal(resolveDismissedScanModal(false, true), 'pantry');
+	assert.equal(resolveDismissedScanModal(true, true), 'pantry');
+	assert.equal(resolveDismissedScanModal(false, false), '');
+
+	// Host AI fallback classification matches 400, 503, and host_ai_unavailable
+	assert.equal(isHostAIFallbackError({ status: 400 }), true);
+	assert.equal(isHostAIFallbackError({ status: 503 }), true);
+	assert.equal(isHostAIFallbackError({ status: 502, code: 'host_ai_unavailable' }), true);
+	assert.equal(isHostAIFallbackError({ status: 429 }), false);
+	assert.equal(isHostAIFallbackError({ status: 422 }), false);
+	assert.equal(isHostAIFallbackError(null), false);
 });
 
 test('scan MIME allowlist matches hidden file input accept attribute and excludes gif', () => {
@@ -457,6 +584,9 @@ function injectContinuationHook(svelteSource: string): string {
 		set error(value: string) { error = value; },
 		get busy() { return busy; },
 		set busy(value: boolean) { busy = value; },
+		get generateBusy() { return generateBusy; },
+		get nutritionBusy() { return nutritionBusy; },
+		get searchBusy() { return searchBusy; },
 		get householdBusy() { return householdBusy; },
 		set householdBusy(value: boolean) { householdBusy = value; },
 		get syncing() { return syncing; },
@@ -489,6 +619,7 @@ function injectContinuationHook(svelteSource: string): string {
 		isAIReady,
 		restoreAIContinuation,
 		dismissAIContinuation,
+		finishSettings,
 		closeDialog,
 		useFirstIngredients,
 		cookFromPantry,
@@ -621,6 +752,9 @@ type PageContinuationApi = {
 	readonly editingShoppingId: string;
 	error: string;
 	busy: boolean;
+	readonly generateBusy: boolean;
+	readonly nutritionBusy: boolean;
+	readonly searchBusy: boolean;
 	householdBusy: boolean;
 	readonly syncing: boolean;
 	formSubmitted: boolean;
@@ -647,8 +781,9 @@ type PageContinuationApi = {
 	startEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
 	handleWindowFocusIn: (event: FocusEvent) => void;
 	isAIReady: () => boolean;
-	restoreAIContinuation: () => void;
+	restoreAIContinuation: () => Promise<void>;
 	dismissAIContinuation: () => void;
+	finishSettings: () => void;
 	closeDialog: () => void;
 	useFirstIngredients: (items?: AppState['pantry']) => void;
 	cookFromPantry: () => void;
@@ -845,6 +980,8 @@ function createReactivePage(options?: {
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/AccountDialogs.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/SearchPicker.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
@@ -1005,7 +1142,7 @@ test('+page.svelte file input binds accept to SCAN_PHOTO_ACCEPT', () => {
 	assert.match(rawPageSource, /type="file"\s+accept=\{SCAN_PHOTO_ACCEPT\}/);
 });
 
-test('restoreAIContinuation and closeDialog resume all five workflows when AI is ready', async () => {
+test('finishSettings resumes all five AI workflows when ready while closeDialog and Escape dismiss without executing', async () => {
 	let aiCalls = 0;
 	const harness = createReactivePage({
 		fetchImpl: async (input) => {
@@ -1044,7 +1181,29 @@ test('restoreAIContinuation and closeDialog resume all five workflows when AI is
 		api.apiKey = 'sk-ready-key';
 		assert.equal(api.isAIReady(), true);
 
-		// 1. import continuation
+		// Dismissing Settings via closeDialog or Escape when AI is ready does NOT execute AI calls or reopen Generate/Butler
+		const dismissedPhoto = new File([new Uint8Array([7, 8, 9])], 'dismissed.jpg', {
+			type: 'image/jpeg'
+		});
+		api.stagedScanFile = dismissedPhoto;
+		api.pendingAIContinuation = { kind: 'scan', returnToPantryModal: false };
+		api.modal = 'settings';
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(aiCalls, 0);
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.stagedScanFile, dismissedPhoto);
+		assert.equal(api.pendingAIContinuation, null);
+		api.stagedScanFile = null;
+
+		api.pendingAIContinuation = { kind: 'generate', prompt: 'Saved prompt on Escape' };
+		api.modal = 'settings';
+		api.closeDialog();
+		assert.equal(api.modal, '');
+		assert.equal(api.prompt, 'Saved prompt on Escape');
+		assert.equal(api.pendingAIContinuation, null);
+
+		// 1. import continuation via finishSettings (Done)
 		api.importSession = {
 			...api.importSession,
 			url: 'https://example.test/pasta',
@@ -1052,25 +1211,25 @@ test('restoreAIContinuation and closeDialog resume all five workflows when AI is
 		};
 		api.pendingAIContinuation = { kind: 'import' };
 		api.modal = 'settings';
-		api.closeDialog();
+		api.finishSettings();
 		assert.equal(api.modal, 'import');
 		assert.equal(api.pendingAIContinuation, null);
 		assert.equal(api.importSession.url, 'https://example.test/pasta');
 
-		// 2. generate continuation
+		// 2. generate continuation via finishSettings (Done)
 		api.prompt = '';
 		api.pendingAIContinuation = { kind: 'generate', prompt: 'Smoky lentil tacos' };
 		api.modal = 'settings';
-		api.closeDialog();
+		api.finishSettings();
 		assert.equal(api.modal, 'generate');
 		assert.equal(api.prompt, 'Smoky lentil tacos');
 		assert.equal(api.pendingAIContinuation, null);
 
-		// 3. butler continuation
+		// 3. butler continuation via finishSettings (Done)
 		api.butlerOpen = false;
 		api.pendingAIContinuation = { kind: 'butler', prompt: 'Plan three quick dinners.' };
 		api.modal = 'settings';
-		api.closeDialog();
+		api.finishSettings();
 		await Promise.resolve();
 		assert.equal(api.modal, '');
 		assert.equal(api.butlerOpen, true);
@@ -1078,7 +1237,7 @@ test('restoreAIContinuation and closeDialog resume all five workflows when AI is
 		assert.equal(api.pendingAIContinuation, null);
 		api.butlerOpen = false;
 
-		// 4. scan continuation auto-runs vision recognition and populates pantryInput
+		// 4. scan continuation via finishSettings (Done) auto-runs vision recognition and populates pantryInput
 		const photo = new File([new Uint8Array([1, 2, 3])], 'farmers-market.jpg', {
 			type: 'image/jpeg'
 		});
@@ -1086,7 +1245,7 @@ test('restoreAIContinuation and closeDialog resume all five workflows when AI is
 		api.pantryInput = '';
 		api.pendingAIContinuation = { kind: 'scan', returnToPantryModal: false };
 		api.modal = 'settings';
-		api.closeDialog();
+		api.finishSettings();
 		await new Promise((resolve) => setTimeout(resolve, 10));
 		assert.equal(aiCalls, 1);
 		assert.equal(api.modal, 'pantry');
@@ -1094,13 +1253,13 @@ test('restoreAIContinuation and closeDialog resume all five workflows when AI is
 		assert.equal(api.pendingAIContinuation, null);
 		assert.match(api.pantryInput, /4 each Roma tomatoes \[Produce\]/);
 
-		// 5. nutrition continuation restores RecipeDetail on Nutrition facts tab
+		// 5. nutrition continuation via finishSettings (Done) restores RecipeDetail on Nutrition facts tab
 		api.selected = null;
 		api.selectedMealServings = undefined;
 		api.selectedDetailTab = 'recipe';
 		api.pendingAIContinuation = { kind: 'nutrition', recipeId: 'herb-pasta', servings: 6 };
 		api.modal = 'settings';
-		api.closeDialog();
+		api.finishSettings();
 		assert.equal(api.modal, '');
 		assert.equal((api.selected as Recipe | null)?.id, 'herb-pasta');
 		assert.equal(api.selectedMealServings, 6);
@@ -1110,7 +1269,7 @@ test('restoreAIContinuation and closeDialog resume all five workflows when AI is
 		// Missing recipe ID falls back safely
 		api.pendingAIContinuation = { kind: 'nutrition', recipeId: 'deleted-recipe', servings: 3 };
 		api.modal = 'settings';
-		api.closeDialog();
+		api.finishSettings();
 		assert.equal(api.modal, '');
 		assert.equal(api.selected, null);
 		assert.equal(api.selectedMealServings, undefined);
@@ -1158,7 +1317,7 @@ test('closeDialog guards pending continuations when Settings or Auth closes with
 		assert.deepEqual(reopenedPrompts, []);
 		assert.equal(api.pendingAIContinuation, null);
 
-		// scan initiated outside pantry modal: clears stagedScanFile and closes to ''
+		// scan initiated outside pantry modal: keeps stagedScanFile in Add ingredients modal for retry or removal
 		const inlinePhoto = new File([new Uint8Array([9, 8, 7])], 'counter.png', { type: 'image/png' });
 		api.page = 'pantry';
 		api.modal = '';
@@ -1166,8 +1325,16 @@ test('closeDialog guards pending continuations when Settings or Auth closes with
 		assert.equal(api.modal, 'settings');
 		assert.equal(api.stagedScanFile, inlinePhoto);
 		api.closeDialog();
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.stagedScanFile, inlinePhoto);
+		assert.equal(api.pendingAIContinuation, null);
+		api.stagedScanFile = null;
+
+		// scan continuation without stagedScanFile and returnToPantryModal=false closes cleanly to ''
+		api.pendingAIContinuation = { kind: 'scan', returnToPantryModal: false };
+		api.modal = 'settings';
+		api.closeDialog();
 		assert.equal(api.modal, '');
-		assert.equal(api.stagedScanFile, null);
 		assert.equal(api.pendingAIContinuation, null);
 
 		// scan initiated from inside Add ingredients modal: returns to pantry modal with staged file intact
@@ -1962,7 +2129,7 @@ test('captureImport routes URLs with notes and share strings to /api/recipe-impo
 		api.apiKey = 'sk-connected-after-422';
 		assert.equal(api.isAIReady(), true);
 
-		api.closeDialog();
+		api.finishSettings();
 		assert.equal(api.modal, 'import');
 		assert.equal(api.pendingAIContinuation, null);
 		assert.equal(api.importSession.url, 'https://blog.example.test/unstructured-chili');
@@ -4278,7 +4445,7 @@ test('online search isolates query from pantry prompts, resumes after guest sign
 		api.apiKey = 'test-key';
 		assert.equal(api.isAIReady(), true);
 
-		api.closeDialog();
+		api.finishSettings();
 		assert.equal(api.modal, 'import');
 		assert.equal(api.pendingAIContinuation, null);
 		assert.equal(api.importSession.url, 'https://recipes.example/enchiladas');
@@ -4506,5 +4673,687 @@ test('RecipeImport autoCapture starts extraction immediately, supports instant C
 		assert.equal(backCount, 1);
 	} finally {
 		disposeFirst();
+	}
+});
+
+test('authenticate clears busy before resuming staged photo scan and preserves #210 guest Generate filters without mutating saved preferences', async () => {
+	let aiPayloads: Array<Record<string, any>> = [];
+	let statePutCalls = 0;
+	let currentAuthUser: User | null = null;
+	let hostConfig: { model: string } | null = { model: 'gpt-5-codex' };
+	const remoteAccountState = dataMod.createNewUserState();
+	remoteAccountState.preferences.maxTime = 60;
+	remoteAccountState.preferences.diet = 'none';
+	remoteAccountState.preferences.allergies = 'shellfish';
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			if (url.endsWith('/api/auth') && method === 'POST') {
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				if (body.action === 'logout') {
+					currentAuthUser = null;
+					return new Response(JSON.stringify({ ok: true }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				currentAuthUser = { ...userA };
+				return new Response(
+					JSON.stringify({
+						user: currentAuthUser,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/auth') && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						user: currentAuthUser,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/state') && method === 'GET') {
+				return new Response(JSON.stringify({ state: structuredClone(remoteAccountState) }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"etag-1"' }
+				});
+			}
+			if (url.endsWith('/api/state') && method === 'PUT') {
+				statePutCalls++;
+				return new Response(JSON.stringify({ state: structuredClone(remoteAccountState) }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"etag-2"' }
+				});
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return new Response(
+					JSON.stringify({
+						configured: true,
+						mode: 'local',
+						host: hostConfig,
+						accounts: []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/ai') && method === 'POST') {
+				const parsed = JSON.parse(String(init?.body ?? '{}'));
+				aiPayloads.push(parsed);
+				return new Response(
+					JSON.stringify({
+						ingredients: [{ name: 'Baby spinach', quantity: 200, unit: 'g', category: 'Produce' }],
+						recipes: [makeRecipe('gen-vegan', 'Quick Vegan Bowl')]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(JSON.stringify({ ok: true, providers: [] }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+
+	try {
+		const { api } = harness;
+
+		// 1. Guest stages a pantry photo, signs in with Host AI active -> busy is false before scanPantryPhoto runs, so vision executes immediately
+		api.user = null;
+		api.modal = '';
+		const photo = new File([new Uint8Array([1, 2, 3])], 'spinach.jpg', { type: 'image/jpeg' });
+		await api.scanPantryPhoto(photo);
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.stagedScanFile, photo);
+
+		api.authMode = 'login';
+		api.email = userA.email;
+		api.password = 'TestablePassword123!';
+		await api.authenticate({ preventDefault() {} } as SubmitEvent);
+		assert.equal(api.busy, false);
+		assert.equal(aiPayloads.length, 1);
+		assert.equal(aiPayloads[0].action, 'vision');
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.stagedScanFile, null);
+		assert.match(api.pantryInput, /200 g Baby spinach \[Produce\]/);
+
+		// 2. Guest buffers Generate filters (#210), navigates Forgot password -> Escape back to Sign in, then signs in without Host AI -> Settings -> Done -> Generate
+		await api.logout();
+		aiPayloads = [];
+		statePutCalls = 0;
+		hostConfig = null;
+
+		api.openGenerate();
+		api.prompt = '30-minute smoky tofu bowl';
+		api.generateMaxTime = 30;
+		api.generateDiet = 'vegan';
+		await api.generate();
+		assert.equal(api.modal, 'auth');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'generate',
+			prompt: '30-minute smoky tofu bowl',
+			guestFilters: { maxTime: 30, diet: 'vegan' }
+		});
+
+		// Opening Forgot your password? and dismissing via Close or Escape returns to Sign in (login) with continuation intact
+		api.modal = 'recover';
+		api.closeDialog();
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.authMode, 'login');
+		assert.equal(api.pendingAIContinuation?.kind, 'generate');
+
+		api.modal = 'recover';
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.authMode, 'login');
+		assert.equal(api.pendingAIContinuation?.kind, 'generate');
+
+		// Completing Sign in without AI chains into Settings, then Done (finishSettings) reopens Generate with guest filter overrides while saved preferences stay untouched
+		let stagedSyncWrites = 0;
+		api.setKitchenSync({
+			prepare: () => {},
+			initialize: (_u: User, state: AppState) => {
+				api.kitchen = state;
+			},
+			stage: (_state: AppState, opts?: { echo?: boolean }) => {
+				if (!opts?.echo) stagedSyncWrites++;
+			},
+			snapshot: () => null,
+			sync: async () => {},
+			clearContext: () => {}
+		});
+		api.email = userA.email;
+		api.password = 'TestablePassword123!';
+		await api.authenticate({ preventDefault() {} } as SubmitEvent);
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.kitchen.preferences.maxTime, 60);
+		assert.equal(api.kitchen.preferences.diet, 'none');
+		assert.equal(api.kitchen.preferences.allergies, 'shellfish');
+
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-personal-key';
+		stagedSyncWrites = 0;
+
+		api.finishSettings();
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.prompt, '30-minute smoky tofu bowl');
+		assert.equal(api.generateMaxTime, 30);
+		assert.equal(api.generateDiet, 'vegan');
+		assert.equal(api.generateAllergies, 'shellfish');
+		// Saved account preferences were NOT mutated by buffered Generate overrides
+		assert.equal(api.kitchen.preferences.maxTime, 60);
+		assert.equal(api.kitchen.preferences.diet, 'none');
+		assert.equal(api.kitchen.preferences.allergies, 'shellfish');
+		assert.equal(stagedSyncWrites, 0);
+		assert.equal(statePutCalls, 0);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('host AI 400 and 503 fallbacks redirect cleanly to Settings with continuations across generate, scan, import, butler (#180), and nutrition', async () => {
+	let failHostWith: { status: number; error: string; code?: string } | null = {
+		status: 503,
+		error: 'Host AI is temporarily unavailable. Connect a personal model in Settings.',
+		code: 'host_ai_unavailable'
+	};
+	let hostReported: { model: string } | null = { model: 'gpt-5-codex' };
+	const aiCalls: Array<Record<string, any>> = [];
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return new Response(
+					JSON.stringify({
+						configured: true,
+						mode: 'local',
+						host: hostReported,
+						accounts: []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/models')) {
+				return new Response(
+					JSON.stringify({
+						providers: [
+							{
+								id: 'openai',
+								name: 'OpenAI',
+								models: [
+									{ id: 'gpt-4o-mini', name: 'GPT-4o mini', vision: true },
+									{ id: 'gpt-text-only', name: 'Text Only', vision: false }
+								]
+							}
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/ai') && method === 'POST') {
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				aiCalls.push(body);
+				if (!body.usePersonalAI && failHostWith) {
+					return new Response(
+						JSON.stringify({
+							error: failHostWith.error,
+							...(failHostWith.code ? { code: failHostWith.code } : {})
+						}),
+						{ status: failHostWith.status, headers: { 'content-type': 'application/json' } }
+					);
+				}
+				return new Response(
+					JSON.stringify({
+						recipes: [makeRecipe('fallback-stew', 'Fallback Stew')],
+						ingredients: [{ name: 'Carrots', quantity: 3, unit: 'whole', category: 'Produce' }],
+						recipe: makeRecipe('captured-tart', 'Captured Tart'),
+						assumptions: [],
+						reply: 'Ready with personal AI.',
+						commands: [],
+						nutrition: {
+							calories: 510,
+							fat: 18,
+							saturatedFat: 3,
+							sodium: 410,
+							carbs: 52,
+							fiber: 9,
+							sugar: 6,
+							protein: 28
+						}
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/state')) {
+				return new Response(JSON.stringify({ state: harness?.api?.kitchen ?? null }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					user: userA,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				}),
+				{
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				}
+			);
+		}
+	});
+
+	try {
+		const { api, reopenedPrompts } = harness;
+		const recipe = makeRecipe('braised-beans', 'Braised Beans');
+		api.user = { ...userA };
+		api.kitchen.recipes = [recipe];
+		api.chatGPT = {
+			configured: true,
+			mode: 'local',
+			host: { model: 'gpt-5-codex' },
+			accounts: []
+		};
+
+		// 1. Generate under transient 503 host_ai_unavailable (host still reported by /api/connections/chatgpt):
+		// redirects to Settings with error === '', forces personal mode while in Settings, and reverts usePersonalAI if dismissed without personal AI
+		api.openGenerate();
+		api.prompt = 'Herby white bean soup';
+		api.generateDiet = 'vegetarian';
+		await api.generate();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.error, '');
+		assert.equal(api.kitchen.preferences.usePersonalAI, true);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'generate',
+			prompt: 'Herby white bean soup',
+			guestFilters: { diet: 'vegetarian' }
+		});
+		assert.match(api.toastMessage, /Host AI is temporarily unavailable/);
+
+		// Dismissing Settings without configuring personal AI reverts forced usePersonalAI override
+		api.closeDialog();
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.preferences.usePersonalAI, undefined);
+		assert.equal(api.prompt, 'Herby white bean soup');
+
+		// 2. Butler (#180 pinned recipe context) under 400 host disabled -> Settings -> Done reopens Butler with prompt & pinned recipe
+		failHostWith = {
+			status: 400,
+			error: 'Host AI is not enabled. Connect a personal model in Settings.'
+		};
+		hostReported = null;
+		api.chatGPT = {
+			configured: true,
+			mode: 'local',
+			host: { model: 'gpt-5-codex' },
+			accounts: []
+		};
+		api.selected = recipe;
+		api.selectedMealServings = 6;
+		api.selectedDetailTab = 'nutrition';
+		api.butlerOpen = true;
+		const butlerFallback = await api.askButler('Pair a salad with these beans.', []);
+		assert.equal(butlerFallback, null);
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.error, '');
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.selected, null);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'butler',
+			prompt: 'Pair a salad with these beans.',
+			recipeId: 'braised-beans',
+			servings: 6,
+			baseServings: 4,
+			fromMeal: true,
+			tab: 'nutrition'
+		});
+
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-personal-fallback';
+		api.finishSettings();
+		await Promise.resolve();
+		assert.equal(api.modal, '');
+		assert.equal(api.butlerOpen, true);
+		assert.deepEqual(reopenedPrompts, ['Pair a salad with these beans.']);
+		api.butlerOpen = false;
+
+		// 3. Scan under 503 host_ai_unavailable without personal AI -> Settings -> Done auto-scans staged photo
+		api.apiKey = '';
+		api.kitchen.preferences.usePersonalAI = undefined;
+		hostReported = { model: 'gpt-5-codex' };
+		failHostWith = {
+			status: 503,
+			error: 'Host AI is temporarily unavailable. Connect a personal model in Settings.',
+			code: 'host_ai_unavailable'
+		};
+		api.chatGPT = {
+			configured: true,
+			mode: 'local',
+			host: { model: 'gpt-5-codex' },
+			accounts: []
+		};
+		const scanFile = new File([new Uint8Array([4, 5, 6])], 'carrots.jpg', { type: 'image/jpeg' });
+		api.pantryInput = '';
+		api.modal = '';
+		await api.scanPantryPhoto(scanFile);
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.error, '');
+		assert.equal(api.stagedScanFile, scanFile);
+		assert.equal(api.pendingAIContinuation?.kind, 'scan');
+
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-personal-fallback';
+		api.finishSettings();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.stagedScanFile, null);
+		assert.match(api.pantryInput, /3 each Carrots \[Produce\]/);
+
+		// 4. Non-URL captureImport & refreshNutrition under 503 host_ai_unavailable redirect cleanly to Settings
+		api.apiKey = '';
+		api.kitchen.preferences.usePersonalAI = undefined;
+		api.chatGPT = {
+			configured: true,
+			mode: 'local',
+			host: { model: 'gpt-5-codex' },
+			accounts: []
+		};
+		api.modal = 'import';
+		api.importSession = { ...api.importSession, text: 'Handwritten tart notes' };
+		const importFallback = await api.captureImport(
+			{ prompt: 'Handwritten tart notes' },
+			new AbortController().signal
+		);
+		assert.equal(importFallback, null);
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.error, '');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
+		api.closeDialog();
+		assert.equal(api.modal, 'import');
+
+		api.modal = '';
+		api.selected = recipe;
+		api.selectedMealServings = 5;
+		await api.refreshNutrition();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.error, '');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), {
+			kind: 'nutrition',
+			recipeId: 'braised-beans',
+			servings: 5
+		});
+		api.closeDialog();
+		assert.equal(api.modal, '');
+		assert.equal(api.selected?.id, 'braised-beans');
+		assert.equal(api.selectedMealServings, 5);
+		assert.equal(api.selectedDetailTab, 'nutrition');
+
+		// 5. Text-only model (vision === false) records scan & import continuations before opening Settings
+		hostReported = null;
+		api.chatGPT = { configured: false, mode: 'unavailable', host: null, accounts: [] };
+		api.kitchen.preferences.usePersonalAI = true;
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-text-only';
+		api.apiKey = 'sk-personal-fallback';
+		await api.openSettings(true);
+		api.closeDialog();
+
+		const visionBlockedPhoto = new File([new Uint8Array([1, 1])], 'blocked.png', {
+			type: 'image/png'
+		});
+		await api.scanPantryPhoto(visionBlockedPhoto);
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.error, '');
+		assert.equal(api.pendingAIContinuation?.kind, 'scan');
+		assert.match(api.toastMessage, /cannot scan photos/);
+		api.closeDialog();
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.stagedScanFile, visionBlockedPhoto);
+		api.stagedScanFile = null;
+
+		api.modal = 'import';
+		const photoImportBlocked = await api.captureImport(
+			{ prompt: '', image: 'data:image/jpeg;base64,dGVzdA==' },
+			new AbortController().signal
+		);
+		assert.equal(photoImportBlocked, null);
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.error, '');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
+		assert.match(api.toastMessage, /cannot read photos/);
+		api.closeDialog();
+		assert.equal(api.modal, 'import');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('refreshAuth identity switch during an in-flight AI request aborts the request and resets busy to false', async () => {
+	let currentAuthUser: User | null = null;
+	let rejectInFlightAI!: (err: Error) => void;
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			if (url.endsWith('/api/auth') && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						user: currentAuthUser,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/ai') && method === 'POST') {
+				return await new Promise<Response>((_, reject) => {
+					rejectInFlightAI = reject;
+					init?.signal?.addEventListener(
+						'abort',
+						() => reject(new DOMException('Aborted', 'AbortError')),
+						{ once: true }
+					);
+				});
+			}
+			return new Response(JSON.stringify({ ok: true, state: null }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+
+	try {
+		const { api } = harness;
+		api.user = { ...userA };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-in-flight';
+		api.openGenerate();
+		api.prompt = 'Slow braised short ribs';
+
+		const generatePromise = api.generate();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(api.generateBusy, true);
+		assert.equal(api.busy, false);
+
+		// Session expires passively via refreshAuth while generate() is still in flight
+		currentAuthUser = null;
+		await api.refreshAuth();
+		await generatePromise;
+		void rejectInFlightAI;
+
+		assert.equal(api.user, null);
+		assert.equal(api.generateBusy, false);
+		assert.equal(api.busy, false);
+		assert.equal(api.pendingAIContinuation, null);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('captureImport keeps #204 link-and-notes route ahead of local text extraction, extracts photo-free structured recipe text locally without AI, and gates freeform prompts on needAI()', async () => {
+	const recipeImportCalls: Array<{ url: string; notes?: string }> = [];
+	let aiEndpointCalls = 0;
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/recipe-import')) {
+				const body = JSON.parse(String(init?.body ?? '{}')) as { url: string; notes?: string };
+				recipeImportCalls.push(body);
+				return new Response(
+					JSON.stringify({
+						recipe: {
+							...makeRecipe('web-imported', 'Web Imported Soup'),
+							saved: false,
+							provenance: 'web-import'
+						},
+						assumptions: []
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/ai')) {
+				aiEndpointCalls += 1;
+				return new Response(JSON.stringify({ error: 'Unexpected /api/ai call' }), {
+					status: 500,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		const structuredNotesText = [
+			'Weeknight Garlic Noodles',
+			'Servings: 2',
+			'Ingredients:',
+			'- 1/2 lb spaghetti',
+			'- 3 cloves garlic',
+			'- 2 tbsp butter',
+			'Steps:',
+			'1. Boil pasta until al dente.',
+			'2. Toss with garlic butter and pasta water.'
+		].join('\n');
+
+		// 1. #204 link-and-notes priority: when input.url or an embedded share URL is present alongside structured notes,
+		//    captureImport takes the #204 URL route first (prompting auth for guests and calling /api/recipe-import for signed-in users)
+		//    instead of intercepting with local text extraction.
+		api.user = null;
+		api.modal = 'import';
+		const guestUrlPlusNotes = await api.captureImport(
+			{
+				url: 'https://recipes.example.com/garlic-noodles',
+				prompt: structuredNotesText
+			},
+			new AbortController().signal
+		);
+		assert.equal(guestUrlPlusNotes, null);
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.resumeDialog, 'import');
+		assert.equal(recipeImportCalls.length, 0);
+
+		api.user = { ...userA };
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = '';
+		assert.equal(api.isAIReady(), false);
+		api.modal = 'import';
+
+		const urlPlusNotes = (await api.captureImport(
+			{
+				url: 'https://recipes.example.com/garlic-noodles',
+				prompt: structuredNotesText
+			},
+			new AbortController().signal
+		)) as { recipe: Recipe } | null;
+		assert.ok(urlPlusNotes);
+		assert.equal(urlPlusNotes.recipe.provenance, 'web-import');
+		assert.equal(recipeImportCalls.length, 1);
+		assert.equal(recipeImportCalls[0].url, 'https://recipes.example.com/garlic-noodles');
+		assert.equal(recipeImportCalls[0].notes, structuredNotesText);
+
+		// Share string with embedded URL inside prompt also takes #204's link-and-notes route first.
+		const shareStringResult = (await api.captureImport(
+			{
+				prompt: `https://recipes.example.com/garlic-noodles\n${structuredNotesText}`
+			},
+			new AbortController().signal
+		)) as { recipe: Recipe } | null;
+		assert.ok(shareStringResult);
+		assert.equal(shareStringResult.recipe.provenance, 'web-import');
+		assert.equal(recipeImportCalls.length, 2);
+		assert.equal(recipeImportCalls[1].url, 'https://recipes.example.com/garlic-noodles');
+		assert.equal(recipeImportCalls[1].notes, structuredNotesText);
+
+		// 2. Guest (api.user = null) pasting photo-free, link-free structured recipe text extracts locally without auth or network.
+		api.user = null;
+		api.modal = 'import';
+		const guestLocal = (await api.captureImport(
+			{ prompt: structuredNotesText },
+			new AbortController().signal
+		)) as { recipe: Recipe; assumptions: string[] } | null;
+		assert.ok(guestLocal);
+		assert.equal(guestLocal.recipe.title, 'Weeknight Garlic Noodles');
+		assert.equal(guestLocal.recipe.provenance, 'manual');
+		assert.equal(guestLocal.recipe.servings, 2);
+		assert.equal(api.modal, 'import');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.equal(recipeImportCalls.length, 2);
+		assert.equal(aiEndpointCalls, 0);
+
+		// 3. Signed-in household without AI extracts structured recipe text locally, while freeform prompts still gate on needAI().
+		api.user = { ...userA };
+		assert.equal(api.isAIReady(), false);
+
+		const nonAiLocal = (await api.captureImport(
+			{ prompt: structuredNotesText },
+			new AbortController().signal
+		)) as { recipe: Recipe } | null;
+		assert.ok(nonAiLocal);
+		assert.equal(nonAiLocal.recipe.provenance, 'manual');
+		assert.equal(api.modal, 'import');
+		assert.equal(api.pendingAIContinuation, null);
+
+		const freeformBlocked = await api.captureImport(
+			{ prompt: 'Invent a smoky chipotle bean soup for four' },
+			new AbortController().signal
+		);
+		assert.equal(freeformBlocked, null);
+		assert.equal(api.modal, 'settings');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
+		assert.equal(aiEndpointCalls, 0);
+	} finally {
+		harness.dispose();
 	}
 });
