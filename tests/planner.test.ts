@@ -827,6 +827,8 @@ function createModuleMap() {
 		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/state-schema.ts': stateSchemaMod,
 		'#lib/components/ModalDialog.svelte': modalDialogModule,
+		'#lib/components/AccountDialogs.svelte': noopComponentModule,
+		'#lib/components/HouseholdDialogs.svelte': noopComponentModule,
 		'#lib/components/MobileDrawer.svelte': noopComponentModule,
 		'#lib/components/ToggleButton.svelte': noopComponentModule,
 		'#lib/components/DisclosureButton.svelte': noopComponentModule,

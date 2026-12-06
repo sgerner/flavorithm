@@ -56,23 +56,29 @@ import {
 	consumePantry,
 	convertCompatibleQuantity,
 	countRemainingShoppingItems,
+	createShoppingAttributionIndex,
 	deleteMeal,
 	restoreDeletedMeal,
 	deleteRecipe,
 	deleteShoppingItem,
 	deleteShoppingRow,
+	deriveShoppingItemAttribution,
 	dismissedKeysForScope,
 	expiryStatus,
 	extractIngredientCategoryTag,
 	filterPantryItems,
 	filterShoppingItems,
+	formatMealPlanScopeDateLabel,
 	formatRangeScopeKey,
 	formatShoppingExportText,
 	gatePantryIntake,
 	groupPantryByCategory,
 	hasSampleData,
 	inferIngredientCategory,
+	isClearableShoppingScope,
 	listPantryCategories,
+	listShoppingSourceScopes,
+	MANUAL_SHOPPING_SCOPE,
 	MAX_DISMISSED_SHOPPING_KEYS_PER_SCOPE,
 	MAX_DISMISSED_SHOPPING_SCOPES,
 	MAX_SHOPPING_RANGE_DAYS,
@@ -97,6 +103,8 @@ import {
 	refreshWeeks,
 	resolvePantryRestockBaseline,
 	resolveShoppingFilter,
+	resolveShoppingRecipeScope,
+	resolveShoppingSourceFilter,
 	restockDepletedPantryItems,
 	restoreShoppingItem,
 	restoreShoppingRow,
@@ -115,7 +123,10 @@ import {
 	upsertRecipe,
 	validateShoppingDateRange,
 	weekStartForDate,
-	type ShoppingFilter
+	type ShoppingDishLink,
+	type ShoppingFilter,
+	type ShoppingItemAttribution,
+	type ShoppingSourceScopeOption
 } from '../src/lib/kitchen-workflows.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import { mergeKitchenStates } from '../src/lib/offline-sync.ts';
@@ -4946,6 +4957,7 @@ type ShoppingHarnessApi = {
 	page: string;
 	user: User | null;
 	shoppingFilter: ShoppingFilter;
+	shoppingSourceFilter: string;
 	shoppingText: string;
 	deductPantry: boolean;
 	readonly checkedCount: number;
@@ -4953,12 +4965,24 @@ type ShoppingHarnessApi = {
 	readonly visibleShopping: ShoppingItem[];
 	readonly toast: string;
 	readonly toastUndo: (() => void) | null;
+	readonly shoppingSourceOptions: ShoppingSourceScopeOption[];
+	readonly visibleShoppingRows: Array<{
+		item: ShoppingItem;
+		attribution: ShoppingItemAttribution;
+		dishes: Array<ShoppingDishLink & { ariaLabel: string }>;
+	}>;
+	readonly selected: Recipe | null;
+	readonly selectedMealServings: number | undefined;
 	addShoppingQuickItem: () => void;
 	exportList: () => Promise<void>;
 	movePurchasedToPantry: () => void;
 	removePantryItem: (item: AppState['pantry'][number]) => void;
 	removeShoppingItem: (item: ShoppingItem) => void;
 	shoppingFor: (items: Recipe[], meals: AppState['meals'] | undefined, sourceKey: string) => void;
+	selectShoppingSourceFilter: (nextSource: string) => void;
+	clearActiveShoppingScope: () => void;
+	openShoppingAttributionRecipe: (dish: ShoppingDishLink) => void;
+	commitInlineEdits: () => void;
 	freshKitchen: () => void;
 	clearHouseholdViewState: () => void;
 	openButlerControl: (target: string) => void;
@@ -4992,6 +5016,8 @@ function createShoppingPageHarness() {
 		set user(value: User | null) { user = value; },
 		get shoppingFilter() { return shoppingFilter; },
 		set shoppingFilter(value: ShoppingFilter) { shoppingFilter = value; },
+		get shoppingSourceFilter() { return shoppingSourceFilter; },
+		set shoppingSourceFilter(value: string) { shoppingSourceFilter = value; },
 		get shoppingText() { return shoppingText; },
 		set shoppingText(value: string) { shoppingText = value; },
 		get deductPantry() { return deductPantry; },
@@ -5007,12 +5033,20 @@ function createShoppingPageHarness() {
 					}
 				: null;
 		},
+		get shoppingSourceOptions() { return shoppingSourceOptions; },
+		get visibleShoppingRows() { return visibleShoppingRows; },
+		get selected() { return selected; },
+		get selectedMealServings() { return selectedMealServings; },
 		addShoppingQuickItem,
 		exportList,
 		movePurchasedToPantry,
 		removePantryItem,
 		removeShoppingItem,
 		shoppingFor,
+		selectShoppingSourceFilter,
+		clearActiveShoppingScope,
+		openShoppingAttributionRecipe,
+		commitInlineEdits,
 		freshKitchen,
 		clearHouseholdViewState,
 		openButlerControl,
@@ -5095,6 +5129,8 @@ function createShoppingPageHarness() {
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
 		'#lib/state-schema.ts': stateSchemaMod,
+		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
+		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { default: noopComponent },
 		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
@@ -7409,4 +7445,483 @@ test('custom date-range scopes honor per-scope tombstones, customized provenance
 		),
 		true
 	);
+});
+
+test('deriveShoppingItemAttribution, listShoppingSourceScopes, and source filters derive render-time provenance without schema changes', () => {
+	const orzo = recipe({
+		id: 'r-orzo',
+		title: 'Lemon chickpea orzo',
+		servings: 2,
+		ingredients: [
+			{ name: 'baby spinach', quantity: 4, unit: 'oz' },
+			{ name: 'olive oil', quantity: 2, unit: 'tbsp' }
+		]
+	});
+	const greens = recipe({
+		id: 'r-greens',
+		title: 'Garlic greens',
+		servings: 4,
+		ingredients: [
+			{ name: 'baby spinach', quantity: 6, unit: 'oz' },
+			{ name: 'olive oil', quantity: 3, unit: 'tsp' }
+		]
+	});
+	const duplicateTitle = recipe({
+		id: 'r-orzo-2',
+		title: 'Lemon chickpea orzo',
+		servings: 2,
+		ingredients: [{ name: 'lemon', quantity: 1, unit: 'piece' }]
+	});
+	const recipesById = new Map(
+		[orzo, greens, duplicateTitle].map((entry) => [entry.id, entry] as const)
+	);
+
+	assert.equal(
+		resolveShoppingRecipeScope('recipe:r-orzo', recipesById)?.title,
+		'Lemon chickpea orzo'
+	);
+	assert.equal(resolveShoppingRecipeScope('recipe:missing', recipesById), undefined);
+	assert.equal(resolveShoppingRecipeScope('recipe:', recipesById), undefined);
+	assert.equal(resolveShoppingRecipeScope('week:2026-12-07', recipesById), undefined);
+	assert.equal(resolveShoppingRecipeScope(undefined, recipesById), undefined);
+
+	assert.equal(isClearableShoppingScope('recipe:r-orzo'), true);
+	assert.equal(isClearableShoppingScope('recipe:'), false);
+	assert.equal(isClearableShoppingScope('week:2026-12-07'), true);
+	assert.equal(isClearableShoppingScope('range:2026-12-05..2026-12-08'), true);
+	assert.equal(isClearableShoppingScope('week:not-a-date'), false);
+	assert.equal(isClearableShoppingScope(undefined), false);
+
+	assert.equal(
+		formatMealPlanScopeDateLabel({
+			kind: 'week',
+			startDate: '2026-12-07',
+			endDate: '2026-12-13'
+		}),
+		'Week of Dec 7'
+	);
+	assert.equal(
+		formatMealPlanScopeDateLabel({
+			kind: 'range',
+			startDate: '2026-12-05',
+			endDate: '2026-12-08'
+		}),
+		'Dec 5 – Dec 8'
+	);
+	assert.equal(
+		formatMealPlanScopeDateLabel({
+			kind: 'range',
+			startDate: '2026-12-05',
+			endDate: '2026-12-05'
+		}),
+		'Dec 5'
+	);
+
+	const meals: Meal[] = [
+		{ id: 'm-late', date: '2026-12-09', slot: 'Dinner', recipeId: greens.id, servings: 4 },
+		{ id: 'm-early', date: '2026-12-07', slot: 'Lunch', recipeId: orzo.id, servings: 3 },
+		{ id: 'm-range-1', date: '2026-12-05', slot: 'Dinner', recipeId: orzo.id, servings: 2 },
+		{ id: 'm-range-2', date: '2026-12-06', slot: 'Lunch', recipeId: orzo.id, servings: 4 }
+	];
+
+	const items: ShoppingItem[] = [
+		shopping('manual-milk', 'oat milk', 1, 'cup', false),
+		shopping('recipe-oil', 'olive oil', 2, 'tbsp', false, 'recipe:r-orzo'),
+		shopping('recipe-dup', 'lemon', 1, 'piece', false, 'recipe:r-orzo-2'),
+		shopping('recipe-missing', 'capers', 1, 'tbsp', false, 'recipe:deleted-id'),
+		shopping('week-spinach', 'baby spinach', 10, 'oz', false, 'week:2026-12-07'),
+		shopping('week-oil', 'olive oil', 3, 'tbsp', false, 'week:2026-12-07'),
+		shopping('week-renamed', 'organic Tuscan kale', 1, 'bunch', false, 'week:2026-12-07'),
+		shopping('week-checked', 'baby spinach', 4, 'oz', true, 'week:2026-12-07'),
+		shopping('range-spinach', 'baby spinach', 8, 'oz', false, 'range:2026-12-05..2026-12-06'),
+		shopping('cooked-week', 'baby spinach', 4, 'oz', false, 'week:2026-12-14')
+	];
+
+	const mealsWithCookedWeek: Meal[] = [
+		...meals,
+		{
+			id: 'm-cooked',
+			date: '2026-12-15',
+			slot: 'Dinner',
+			recipeId: orzo.id,
+			servings: 2,
+			completedAt: '2026-12-15T19:00:00Z'
+		}
+	];
+
+	const index = createShoppingAttributionIndex(items, recipesById, mealsWithCookedWeek);
+
+	// 1. Manual row
+	assert.deepEqual(
+		deriveShoppingItemAttribution(items[0]!, recipesById, mealsWithCookedWeek, index),
+		{
+			kind: 'manual',
+			label: 'Added by you',
+			dishes: []
+		}
+	);
+
+	// 2. Direct recipe:<id> row and missing recipe:<id> fallback
+	assert.deepEqual(
+		deriveShoppingItemAttribution(items[1]!, recipesById, mealsWithCookedWeek, index),
+		{
+			kind: 'recipe',
+			sourceKey: 'recipe:r-orzo',
+			label: 'Recipe · Lemon chickpea orzo',
+			dishes: [{ id: 'r-orzo', title: 'Lemon chickpea orzo' }]
+		}
+	);
+	assert.deepEqual(
+		deriveShoppingItemAttribution(items[3]!, recipesById, mealsWithCookedWeek, index),
+		{
+			kind: 'recipe',
+			sourceKey: 'recipe:deleted-id',
+			label: 'Recipe',
+			dishes: []
+		}
+	);
+
+	// 3. Multi-dish week:<startDate> row ordered chronologically by meal date and matching compatible volume units (tbsp + tsp)
+	assert.deepEqual(
+		deriveShoppingItemAttribution(items[4]!, recipesById, mealsWithCookedWeek, index),
+		{
+			kind: 'meal-plan',
+			sourceKey: 'week:2026-12-07',
+			scopeKind: 'week',
+			dateLabel: 'Week of Dec 7',
+			label: 'Week of Dec 7 · From Lemon chickpea orzo, Garlic greens',
+			dishes: [
+				{ id: 'r-orzo', title: 'Lemon chickpea orzo', servings: 3 },
+				{ id: 'r-greens', title: 'Garlic greens', servings: 4 }
+			]
+		}
+	);
+	assert.deepEqual(
+		deriveShoppingItemAttribution(items[5]!, recipesById, mealsWithCookedWeek, index).dishes.map(
+			(dish) => dish.id
+		),
+		['r-orzo', 'r-greens']
+	);
+
+	// 4. Inline-renamed row, checked weekly row, and cooked-meal week all fall back cleanly to Meal plan · Week of <date>
+	for (const fallbackItem of [items[6]!, items[7]!, items[9]!]) {
+		const expectedDate = fallbackItem.id === 'cooked-week' ? 'Week of Dec 14' : 'Week of Dec 7';
+		const attr = deriveShoppingItemAttribution(
+			fallbackItem,
+			recipesById,
+			mealsWithCookedWeek,
+			index
+		);
+		assert.equal(attr.kind, 'meal-plan');
+		assert.equal(attr.label, `Meal plan · ${expectedDate}`);
+		assert.deepEqual(attr.dishes, []);
+	}
+
+	// 5. Custom range:<start>..<end> with same recipe scheduled twice at different servings omits ambiguous servings override
+	assert.deepEqual(
+		deriveShoppingItemAttribution(items[8]!, recipesById, mealsWithCookedWeek, index),
+		{
+			kind: 'meal-plan',
+			sourceKey: 'range:2026-12-05..2026-12-06',
+			scopeKind: 'range',
+			dateLabel: 'Dec 5 – Dec 6',
+			label: 'Dec 5 – Dec 6 · From Lemon chickpea orzo',
+			dishes: [{ id: 'r-orzo', title: 'Lemon chickpea orzo' }]
+		}
+	);
+
+	// 6. Malformed meal-plan scope degrades safely
+	assert.equal(
+		deriveShoppingItemAttribution(
+			shopping('bad-week', 'salt', 1, 'tsp', false, 'week:invalid'),
+			recipesById,
+			mealsWithCookedWeek
+		).label,
+		'Meal plan'
+	);
+
+	// 7. Source scope options sort meal-plan -> recipe -> manual and disambiguate duplicate recipe titles
+	const options = listShoppingSourceScopes(items, recipesById);
+	assert.deepEqual(
+		options.map((opt) => ({
+			key: opt.key,
+			shortLabel: opt.shortLabel,
+			count: opt.count,
+			uncheckedCount: opt.uncheckedCount,
+			clearable: opt.clearable
+		})),
+		[
+			{ key: 'all', shortLabel: 'All', count: 10, uncheckedCount: 9, clearable: false },
+			{
+				key: 'range:2026-12-05..2026-12-06',
+				shortLabel: 'Dec 5 – Dec 6',
+				count: 1,
+				uncheckedCount: 1,
+				clearable: true
+			},
+			{
+				key: 'week:2026-12-07',
+				shortLabel: 'Week of Dec 7',
+				count: 4,
+				uncheckedCount: 3,
+				clearable: true
+			},
+			{
+				key: 'week:2026-12-14',
+				shortLabel: 'Week of Dec 14',
+				count: 1,
+				uncheckedCount: 1,
+				clearable: true
+			},
+			{
+				key: 'recipe:r-orzo',
+				shortLabel: 'Lemon chickpea orzo',
+				count: 1,
+				uncheckedCount: 1,
+				clearable: true
+			},
+			{
+				key: 'recipe:r-orzo-2',
+				shortLabel: 'Lemon chickpea orzo (2)',
+				count: 1,
+				uncheckedCount: 1,
+				clearable: true
+			},
+			{
+				key: 'recipe:deleted-id',
+				shortLabel: 'Recipe',
+				count: 1,
+				uncheckedCount: 1,
+				clearable: true
+			},
+			{
+				key: MANUAL_SHOPPING_SCOPE,
+				shortLabel: 'Added by you',
+				count: 1,
+				uncheckedCount: 1,
+				clearable: false
+			}
+		]
+	);
+
+	// 8. Source filtering combines with Show all / Hide purchased and auto-resets missing scopes
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'week:2026-12-07').map((item) => item.id),
+		['week-spinach', 'week-oil', 'week-renamed', 'week-checked']
+	);
+	assert.deepEqual(
+		filterShoppingItems(items, 'unpurchased', 'week:2026-12-07').map((item) => item.id),
+		['week-spinach', 'week-oil', 'week-renamed']
+	);
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', MANUAL_SHOPPING_SCOPE).map((item) => item.id),
+		['manual-milk']
+	);
+	assert.equal(resolveShoppingSourceFilter(items, 'week:2026-12-07'), 'week:2026-12-07');
+	assert.equal(resolveShoppingSourceFilter(items, MANUAL_SHOPPING_SCOPE), MANUAL_SHOPPING_SCOPE);
+	assert.equal(resolveShoppingSourceFilter(items, 'recipe:nonexistent'), 'all');
+	assert.equal(resolveShoppingSourceFilter([], 'week:2026-12-07'), 'all');
+
+	// 9. AppState schema validation accepts shopping state with zero extra fields on ShoppingItem
+	const validated = validateAppState(
+		state({
+			recipes: [orzo, greens],
+			meals: mealsWithCookedWeek,
+			shopping: items
+		})
+	);
+	assert.ok(validated);
+	assert.equal(validated.shopping.length, items.length);
+});
+
+test('+page.svelte shopping attribution links open RecipeDetail without toggling checkboxes, filter by sourceKey, and Clear scope supports Undo', async () => {
+	const { renderShoppingHtml, createReactiveShopping } = createShoppingPageHarness();
+	const orzo = recipe({
+		id: 'r-orzo',
+		title: 'Lemon chickpea orzo',
+		servings: 2,
+		ingredients: [
+			{ name: 'baby spinach', quantity: 4, unit: 'oz' },
+			{ name: 'lemon', quantity: 2, unit: 'piece' }
+		]
+	});
+	const soup = recipe({
+		id: 'r-soup',
+		title: 'Tuscan white bean soup',
+		servings: 4,
+		ingredients: [{ name: 'baby spinach', quantity: 6, unit: 'oz' }]
+	});
+
+	const buildShoppingFixture = () =>
+		state({
+			recipes: [orzo, soup],
+			meals: [
+				{ id: 'm-orzo', date: '2026-12-07', slot: 'Dinner', recipeId: orzo.id, servings: 3 },
+				{ id: 'm-soup', date: '2026-12-08', slot: 'Dinner', recipeId: soup.id, servings: 4 }
+			],
+			shopping: [
+				shopping('manual-bread', 'sourdough loaf', 1, 'loaf', false),
+				shopping('rec-spinach', 'baby spinach', 4, 'oz', false, 'recipe:r-orzo'),
+				shopping('rec-lemon', 'lemon', 2, 'piece', false, 'recipe:r-orzo'),
+				shopping('rec-checked', 'olive oil', 1, 'tbsp', true, 'recipe:r-orzo'),
+				shopping('wk-spinach', 'baby spinach', 10, 'oz', false, 'week:2026-12-07'),
+				shopping('wk-checked', 'garlic', 3, 'clove', true, 'week:2026-12-07')
+			]
+		});
+
+	// SSR verification: source selector, prefix-safe dish links outside <label class="check">, fallbacks, and Clear scope visibility
+	const ssrAll = renderShoppingHtml((api) => {
+		api.kitchen = buildShoppingFixture();
+	});
+	assert.match(ssrAll.html, /id="shopping-source-select"/);
+	assert.match(ssrAll.html, /aria-label="Filter shopping list by source"/);
+	assert.match(ssrAll.html, /Source: All \(6\)/);
+	assert.match(ssrAll.html, /Source: Week of Dec 7 \(2\)/);
+	assert.match(ssrAll.html, /Source: Lemon chickpea orzo \(3\)/);
+	assert.match(ssrAll.html, /Source: Added by you \(1\)/);
+	assert.doesNotMatch(ssrAll.html, />Clear scope</);
+	// Dish links render as buttons outside <label class="check"> with prefix-safe accessible names
+	assert.doesNotMatch(
+		ssrAll.html,
+		/<label class="check">[\s\S]*?shopping-dish-link[\s\S]*?<\/label>/
+	);
+	assert.match(ssrAll.html, /aria-label="Lemon chickpea orzo, for baby spinach"/);
+	assert.match(
+		ssrAll.html,
+		/Lemon chickpea orzo<\/button>(?:<!--[^>]*-->)*, (?:<!--[^>]*-->)*<button[^>]*>Tuscan white bean soup<\/button>/
+	);
+	assert.match(ssrAll.html, /aria-label="Lemon chickpea orzo, for lemon"/);
+	assert.match(ssrAll.html, /aria-label="Tuscan white bean soup, for baby spinach"/);
+	assert.match(ssrAll.html, /Meal plan · Week of Dec 7/);
+	assert.match(ssrAll.html, /Added by you/);
+
+	const ssrScoped = renderShoppingHtml((api) => {
+		api.kitchen = buildShoppingFixture();
+		api.shoppingSourceFilter = 'recipe:r-orzo';
+	});
+	assert.match(ssrScoped.html, /Show all<span class="filter-count">3<\/span>/);
+	assert.match(ssrScoped.html, /Hide purchased<span class="filter-count">2<\/span>/);
+	assert.match(
+		ssrScoped.html,
+		/aria-label="Clear scope Lemon chickpea orzo"[^>]*>Clear scope<\/button>/
+	);
+
+	// Reactive verification: dish click opens RecipeDetail without toggling checked, live title updates, scoped export, and Clear scope + Undo
+	const harness = createReactiveShopping();
+	try {
+		const { api, copiedTexts } = harness;
+		api.page = 'shopping';
+		api.kitchen = buildShoppingFixture();
+		statusMod.statusStore.reset();
+		statusMod.statusStore.setOwner('guest:');
+
+		// Every rendered dish button aria-label starts with its visible title and is unique across the view
+		const dishButtons = api.visibleShoppingRows.flatMap((row) => row.dishes);
+		assert.equal(dishButtons.length, 5);
+		const seenAria = new Set<string>();
+		for (const dish of dishButtons) {
+			assert.ok(ariaLabelsMod.startsWithVisibleLabel(dish.ariaLabel, dish.title));
+			assert.ok(!seenAria.has(dish.ariaLabel), `Duplicate aria-label: ${dish.ariaLabel}`);
+			seenAria.add(dish.ariaLabel);
+		}
+
+		// Clicking an inline meal-plan dish link opens RecipeDetail with planned servings and leaves checkbox untouched
+		const weekRow = api.visibleShoppingRows.find((row) => row.item.id === 'wk-spinach')!;
+		assert.equal(weekRow.item.checked, false);
+		api.openShoppingAttributionRecipe(weekRow.dishes[0]!);
+		assert.equal(api.selected?.id, 'r-orzo');
+		assert.equal(api.selectedMealServings, 3);
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 'wk-spinach')?.checked, false);
+
+		// Live recipe title edits immediately update attribution and source selector options
+		api.kitchen.recipes = api.kitchen.recipes.map((entry) =>
+			entry.id === 'r-orzo' ? { ...entry, title: 'Herbed lemon orzo' } : entry
+		);
+		assert.equal(
+			api.visibleShoppingRows.find((row) => row.item.id === 'rec-lemon')?.attribution.label,
+			'Recipe · Herbed lemon orzo'
+		);
+		assert.ok(
+			api.shoppingSourceOptions.some(
+				(opt) => opt.key === 'recipe:r-orzo' && opt.shortLabel === 'Herbed lemon orzo'
+			)
+		);
+
+		// Inline editing suppresses dish links on the active row and commits edits if scope filter hides the row
+		await api.startEditingShoppingItem(
+			api.kitchen.shopping.find((item) => item.id === 'rec-lemon')!
+		);
+		assert.equal(
+			api.visibleShoppingRows.find((row) => row.item.id === 'rec-lemon')?.dishes.length,
+			0
+		);
+		api.setEditingDraftName('Meyer lemon');
+		api.selectShoppingSourceFilter('week:2026-12-07');
+		assert.equal(api.kitchen.shopping.find((item) => item.id === 'rec-lemon')?.name, 'Meyer lemon');
+		assert.deepEqual(
+			api.visibleShopping.map((item) => item.id),
+			['wk-spinach', 'wk-checked']
+		);
+
+		// Share list exports only the active source + status filtered items
+		api.shoppingFilter = 'unpurchased';
+		copiedTexts.length = 0;
+		await api.exportList();
+		assert.deepEqual(copiedTexts, ['☐ 10 oz baby spinach']);
+
+		// Clear scope reconciles only the active scope's unchecked rows, preserving checked rows, manual rows, and other scopes
+		api.shoppingFilter = 'all';
+		api.selectShoppingSourceFilter('recipe:r-orzo');
+		api.clearActiveShoppingScope();
+		assert.deepEqual(
+			api.kitchen.shopping.map((item) => item.id),
+			['manual-bread', 'wk-spinach', 'rec-checked', 'wk-checked']
+		);
+		// Checked row in recipe:r-orzo remains, so scope stays selectable with 1 checked item
+		assert.equal(api.shoppingSourceFilter, 'recipe:r-orzo');
+		assert.equal(
+			statusMod.statusStore.state.toast?.message,
+			'Cleared 2 items from Herbed lemon orzo.'
+		);
+
+		// Undo restores cleared unchecked rows and keeps active scope selected
+		assert.equal(statusMod.runToastUndo(), true);
+		assert.deepEqual(
+			api.kitchen.shopping.filter((item) => item.sourceKey === 'recipe:r-orzo').map((i) => i.id),
+			['rec-spinach', 'rec-lemon', 'rec-checked']
+		);
+		assert.equal(api.shoppingSourceFilter, 'recipe:r-orzo');
+
+		// Clearing a scope that has ONLY unchecked rows removes the scope completely and resets shoppingSourceFilter to 'all', then Undo restores both
+		api.kitchen.shopping = api.kitchen.shopping.filter((item) => item.id !== 'wk-checked');
+		api.selectShoppingSourceFilter('week:2026-12-07');
+		assert.equal(api.shoppingSourceFilter, 'week:2026-12-07');
+		api.clearActiveShoppingScope();
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.sourceKey === 'week:2026-12-07'),
+			false
+		);
+		// Trigger reactive effect flush via resolveShoppingSourceFilter check / state read
+		assert.equal(
+			resolveShoppingSourceFilter(api.kitchen.shopping, api.shoppingSourceFilter),
+			'all'
+		);
+		assert.equal(statusMod.runToastUndo(), true);
+		assert.ok(api.kitchen.shopping.some((item) => item.id === 'wk-spinach'));
+		assert.equal(api.shoppingSourceFilter, 'week:2026-12-07');
+
+		// Snapshot guard prevents stale Undo from clobbering intervening shopping edits
+		api.clearActiveShoppingScope();
+		api.shoppingText = '2 avocados';
+		api.addShoppingQuickItem();
+		assert.equal(statusMod.runToastUndo(), true);
+		assert.ok(api.kitchen.shopping.some((item) => item.name === 'avocados'));
+		assert.equal(
+			statusMod.statusStore.state.toast?.message,
+			'Your shopping list changed again. Review the current items before editing.'
+		);
+	} finally {
+		statusMod.statusStore.reset();
+		harness.dispose();
+	}
 });
