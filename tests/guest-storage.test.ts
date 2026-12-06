@@ -413,6 +413,66 @@ test('sanitizeKitchenState preserves manual recipe provenance and sample flags o
 	assert.equal(manualAfterCleanup?.provenance, 'manual');
 });
 
+test('sanitizeKitchenState and validateAppState preserve shopping provenance and restock floor metadata in identical key order', () => {
+	const base = createNewUserState();
+	base.shopping = [
+		{
+			id: 'unedited-1',
+			name: 'lime',
+			quantity: 2,
+			unit: 'each',
+			checked: false,
+			sourceKey: 'week:2026-10-19',
+			requirementKey: 'lime::count',
+			requirementQuantity: 2
+		},
+		{
+			id: 'edited-1',
+			name: 'organic avocado',
+			quantity: 0.123456,
+			unit: 'bag',
+			checked: false,
+			category: 'Produce',
+			sourceKey: 'week:2026-10-19',
+			restockQuantity: 4,
+			restockUnit: 'each',
+			restockSample: false,
+			requirementKey: 'avocado::count',
+			requirementQuantity: 2,
+			customized: true
+		}
+	];
+
+	const validated = validateAppState(base);
+	assert.ok(validated);
+	const sanitized = sanitizeKitchenState(base);
+	assert.equal(JSON.stringify(sanitized), JSON.stringify(base));
+	assert.equal(JSON.stringify(validated), JSON.stringify(base));
+	assert.equal('customized' in validated.shopping[0], false);
+
+	// Reject legacy \u0000 separator or control characters at server boundary while upgrading/sanitizing in guest storage
+	const legacySeparator = structuredClone(base);
+	legacySeparator.shopping[1].requirementKey = 'avocado\u0000count';
+	assert.equal(validateAppState(legacySeparator), null);
+	const sanitizedLegacy = sanitizeKitchenState(legacySeparator);
+	assert.ok(validateAppState(sanitizedLegacy));
+	assert.equal(sanitizedLegacy.shopping[1].requirementKey, 'avocado::count');
+
+	const nonPrintable = structuredClone(base);
+	nonPrintable.shopping[1].requirementKey = 'avocado\u0007::count';
+	assert.equal(validateAppState(nonPrintable), null);
+	const sanitizedControl = sanitizeKitchenState(nonPrintable);
+	assert.ok(validateAppState(sanitizedControl));
+	assert.equal(sanitizedControl.shopping[1].requirementKey, 'avocado ::count');
+
+	const oversized = structuredClone(base);
+	oversized.shopping[1].requirementKey = 'o'.repeat(300);
+	assert.equal(validateAppState(oversized), null);
+	const sanitizedOversized = sanitizeKitchenState(oversized);
+	assert.ok(validateAppState(sanitizedOversized));
+	assert.equal(sanitizedOversized.shopping[1].requirementKey?.length, 260);
+});
+
 test('sanitizeKitchenState preserves valid sourceName and public HTTPS source URLs while clamping or omitting invalid values', () => {
 	const guest = createInitialState();
 	const base = structuredClone(guest.recipes[0]);

@@ -26,6 +26,8 @@ import {
 	resolvePantryRestockBaseline,
 	retireCheckedShoppingItems,
 	shoppingDismissalLimitMessage,
+	shoppingRequirementKey,
+	toCanonicalShoppingItem,
 	unitInfo,
 	upsertMeal,
 	upsertRecipe,
@@ -691,34 +693,48 @@ export function applyButlerCommands(
 				flushPendingShoppingRefreshes();
 				explicitDeletedShoppingIds.delete(command.item.id);
 				const { sample: _sample, restockSample: _restockSample, ...cleanItem } = command.item;
-				const previous = state.shopping.find((value) => value.id === cleanItem.id);
-				const sourceKey = cleanItem.sourceKey ?? previous?.sourceKey;
-				const nextItem: ShoppingItem = {
+				const existingItem = state.shopping.find((item) => item.id === cleanItem.id);
+				const sourceKey = cleanItem.sourceKey ?? existingItem?.sourceKey;
+				const sameScopeExisting =
+					sourceKey && existingItem?.sourceKey === sourceKey ? existingItem : undefined;
+				const changed = Boolean(
+					sameScopeExisting &&
+					(sameScopeExisting.name !== cleanItem.name ||
+						sameScopeExisting.quantity !== cleanItem.quantity ||
+						sameScopeExisting.unit !== cleanItem.unit)
+				);
+				const shouldCustomize = Boolean(
+					sourceKey && (changed || cleanItem.customized || sameScopeExisting?.customized)
+				);
+				const requirementKey =
+					cleanItem.requirementKey ??
+					sameScopeExisting?.requirementKey ??
+					(shouldCustomize
+						? shoppingRequirementKey(
+								sameScopeExisting?.name ?? cleanItem.name,
+								sameScopeExisting?.unit ?? cleanItem.unit
+							)
+						: undefined);
+				const requirementQuantity =
+					cleanItem.requirementQuantity ?? sameScopeExisting?.requirementQuantity;
+				const restockQuantity = cleanItem.restockQuantity ?? existingItem?.restockQuantity;
+				const restockUnit =
+					restockQuantity !== undefined
+						? (cleanItem.restockUnit ?? existingItem?.restockUnit)
+						: undefined;
+				const nextItem = toCanonicalShoppingItem({
 					...cleanItem,
-					...(sourceKey ? { sourceKey } : {}),
-					...((cleanItem.requirementKey ?? previous?.requirementKey)
-						? { requirementKey: cleanItem.requirementKey ?? previous?.requirementKey }
-						: {}),
-					...((cleanItem.requirementQuantity ?? previous?.requirementQuantity) !== undefined
-						? {
-								requirementQuantity: cleanItem.requirementQuantity ?? previous?.requirementQuantity
-							}
-						: {})
-				};
-				if (
-					sourceKey &&
-					(cleanItem.customized ??
-						(!previous ||
-							Boolean(previous.customized) ||
-							previous.name !== nextItem.name ||
-							previous.quantity !== nextItem.quantity ||
-							previous.unit !== nextItem.unit))
-				) {
-					nextItem.customized = true;
-				}
+					category: cleanItem.category ?? existingItem?.category,
+					sourceKey,
+					restockQuantity,
+					restockUnit,
+					requirementKey,
+					requirementQuantity,
+					...(shouldCustomize ? { customized: true } : {})
+				});
 				let nextDismissed = state.dismissedShopping;
-				if (previous?.sourceKey) {
-					nextDismissed = clearShoppingDismissal(nextDismissed, previous);
+				if (existingItem?.sourceKey) {
+					nextDismissed = clearShoppingDismissal(nextDismissed, existingItem);
 				}
 				if (nextItem.sourceKey) {
 					nextDismissed = clearShoppingDismissal(nextDismissed, nextItem);
@@ -771,7 +787,7 @@ export function applyButlerCommands(
 						clearScopeDismissals(state.dismissedShopping, validated.sourceKey)
 					);
 					touchedScopes.add(validated.sourceKey);
-					state = refreshMealPlanScope(state, validated.sourceKey, safeNow);
+					state = refreshMealPlanScope(state, validated.sourceKey, safeNow, { resetEdits: true });
 				} else if (command.weekStart !== undefined) {
 					const scopeKey = `week:${command.weekStart}`;
 					state = withDismissedShopping(
@@ -779,7 +795,7 @@ export function applyButlerCommands(
 						clearScopeDismissals(state.dismissedShopping, scopeKey)
 					);
 					touchedScopes.add(scopeKey);
-					state = refreshMealPlanScope(state, scopeKey, safeNow);
+					state = refreshMealPlanScope(state, scopeKey, safeNow, { resetEdits: true });
 				} else {
 					const activeScopes = activeMealPlanScopes(state.shopping);
 					if (activeScopes.length > 0) {
@@ -789,7 +805,7 @@ export function applyButlerCommands(
 							touchedScopes.add(scopeKey);
 						}
 						state = withDismissedShopping(state, nextDismissed);
-						state = refreshMealPlanScopes(state, activeScopes, safeNow);
+						state = refreshMealPlanScopes(state, activeScopes, safeNow, { resetEdits: true });
 					} else {
 						const todayKey = localDateKey(safeNow);
 						const mondayKey = weekStartForDate(todayKey);
@@ -800,7 +816,7 @@ export function applyButlerCommands(
 							clearScopeDismissals(state.dismissedShopping, scopeKey)
 						);
 						touchedScopes.add(scopeKey);
-						state = refreshMealPlanScope(state, scopeKey, safeNow);
+						state = refreshMealPlanScope(state, scopeKey, safeNow, { resetEdits: true });
 					}
 				}
 				recordShoppingScopes(state);

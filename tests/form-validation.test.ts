@@ -432,6 +432,7 @@ function compileServerModule(
 		Response,
 		Request,
 		crypto,
+		structuredClone,
 		console,
 		setTimeout,
 		clearTimeout,
@@ -1476,7 +1477,6 @@ const pageHookCode = `
 		set recipeEditor(value: unknown) { recipeEditor = value as never; },
 		get importSession() { return importSession; },
 		set importSession(value: ImportSession) { importSession = value; },
-		get toastUndo() { return statusStore.state.toast?.undo ?? null; },
 		openNewRecipe,
 		openRecipeEditor,
 		saveEditedRecipe,
@@ -1491,6 +1491,17 @@ const pageHookCode = `
 		resetRecipeFilters,
 		openRecipePicker,
 		openRecipeCookDialog,
+		get editingShoppingId() { return editingShoppingId; },
+		get editingShoppingDraft() { return editingShoppingDraft; },
+		get toastUndo() {
+			return statusStore.state.toast?.undo ? () => { runToastUndo(statusOwner); } : null;
+		},
+		startEditingShoppingItem,
+		finishEditingShoppingItem,
+		cancelEditingShoppingItem,
+		removeShoppingItem,
+		navigate,
+		exportList,
 		get generateMaxTime() { return generateMaxTime; },
 		set generateMaxTime(value: number) { generateMaxTime = value as any; },
 		get generateDiet() { return generateDiet; },
@@ -1587,7 +1598,6 @@ type PageFormApi = {
 	readonly editingRecipeMode: 'create' | 'edit';
 	recipeEditor: unknown;
 	importSession: importSessionMod.ImportSession;
-	readonly toastUndo: (() => void) | null;
 	openNewRecipe: () => void;
 	openRecipeEditor: (recipe: Recipe) => void;
 	saveEditedRecipe: (recipe: Recipe) => void;
@@ -1602,6 +1612,23 @@ type PageFormApi = {
 	resetRecipeFilters: () => void;
 	openRecipePicker: (slotTarget?: { date: string; slot: string }) => void;
 	openRecipeCookDialog: (recipe: Recipe, servings?: number) => void;
+	readonly editingShoppingId: string;
+	readonly editingShoppingDraft: {
+		id: string;
+		name: string;
+		quantity: number | string | null;
+		unit: string;
+	} | null;
+	readonly toastUndo: (() => void) | null;
+	startEditingShoppingItem: (
+		item: AppState['shopping'][number],
+		field?: 'name' | 'quantity' | 'unit'
+	) => Promise<void>;
+	finishEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
+	cancelEditingShoppingItem: () => Promise<void>;
+	removeShoppingItem: (item: AppState['shopping'][number]) => void;
+	navigate: (id: string) => void;
+	exportList: () => Promise<void>;
 	generateMaxTime: number;
 	generateDiet: string;
 	generateAllergies: string;
@@ -2078,6 +2105,7 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 		Response,
 		Request,
 		crypto,
+		structuredClone,
 		console,
 		setTimeout,
 		clearTimeout,
@@ -2256,6 +2284,122 @@ test('login flow allows non-standard non-empty emails to reach server and links 
 			)?.category,
 			'Dairy, eggs'
 		);
+
+		// 5. Shopping inline edit buffers drafts, focuses quantity/field, supports Cancel, preserves six-decimal quantities & restock floor metadata without replacing origin provenance, and restores pre-edit values on Remove + Undo.
+		const focusedSelectors: string[] = [];
+		let copiedText = '';
+		sandbox.CSS = { escape: (val: string) => val };
+		sandbox.document = {
+			querySelector: (selector: string) => ({
+				focus: () => {
+					focusedSelectors.push(selector);
+				}
+			})
+		};
+		(sandbox.navigator as Record<string, unknown>).clipboard = {
+			writeText: async (text: string) => {
+				copiedText = text;
+			}
+		};
+
+		api.page = 'shopping';
+		api.kitchen.shopping = [
+			{
+				id: 'row-avo',
+				name: 'avocado',
+				quantity: 2,
+				unit: 'each',
+				checked: false,
+				category: 'Produce',
+				sourceKey: 'week:2026-10-19',
+				restockQuantity: 4,
+				restockUnit: 'each',
+				restockSample: false,
+				requirementKey: 'avocado::count',
+				requirementQuantity: 2
+			},
+			{
+				id: 'row-spinach',
+				name: 'spinach',
+				quantity: 2,
+				unit: 'cup',
+				checked: false,
+				sourceKey: 'week:2026-10-19',
+				requirementKey: 'spinach::volume',
+				requirementQuantity: 473.176473
+			}
+		];
+
+		// Opening Edit from quantity area focuses [data-shopping-quantity]
+		await api.startEditingShoppingItem(api.kitchen.shopping[0]);
+		assert.equal(focusedSelectors.at(-1), '[data-shopping-quantity="row-avo"]');
+
+		// Clearing draft fields leaves kitchen.shopping unchanged until committed; Cancel restores original row and focuses [data-shopping-edit]
+		api.editingShoppingDraft!.name = '';
+		api.editingShoppingDraft!.quantity = null;
+		api.editingShoppingDraft!.unit = '';
+		assert.equal(api.kitchen.shopping[0].name, 'avocado');
+		assert.equal(api.kitchen.shopping[0].quantity, 2);
+		assert.equal(api.kitchen.shopping[0].unit, 'each');
+
+		await api.cancelEditingShoppingItem();
+		assert.equal(api.editingShoppingId, '');
+		assert.equal(focusedSelectors.at(-1), '[data-shopping-edit="row-avo"]');
+		assert.equal(api.kitchen.shopping[0].name, 'avocado');
+		assert.equal(api.kitchen.shopping[0].quantity, 2);
+		assert.equal(api.kitchen.shopping[0].unit, 'each');
+		assert.equal('customized' in api.kitchen.shopping[0], false);
+
+		// Mid-edit Remove + Undo restores pre-edit values (not draft 88 crate) and keeps restock floor metadata intact
+		await api.startEditingShoppingItem(api.kitchen.shopping[0], 'unit');
+		assert.equal(focusedSelectors.at(-1), '[data-shopping-unit="row-avo"]');
+		api.editingShoppingDraft!.quantity = 88;
+		api.editingShoppingDraft!.unit = 'crate';
+		api.removeShoppingItem(api.kitchen.shopping[0]);
+		assert.equal(
+			api.kitchen.shopping.some((entry) => entry.id === 'row-avo'),
+			false
+		);
+		assert.ok(api.toastUndo);
+		api.toastUndo();
+		const restoredAvo = api.kitchen.shopping.find((entry) => entry.id === 'row-avo');
+		assert.ok(restoredAvo);
+		assert.equal(restoredAvo.name, 'avocado');
+		assert.equal(restoredAvo.quantity, 2);
+		assert.equal(restoredAvo.unit, 'each');
+		assert.equal(restoredAvo.restockQuantity, 4);
+		assert.equal(restoredAvo.restockUnit, 'each');
+		assert.equal('customized' in restoredAvo, false);
+
+		// Submitting Done normalizes blank name against pre-edit value, preserves six-decimal quantity, keeps restock floor metadata, and pins origin
+		await api.startEditingShoppingItem(restoredAvo);
+		api.editingShoppingDraft!.name = '   ';
+		api.editingShoppingDraft!.quantity = '0.123456';
+		api.editingShoppingDraft!.unit = 'bag';
+		await api.finishEditingShoppingItem(restoredAvo);
+		assert.equal(restoredAvo.name, 'avocado');
+		assert.equal(restoredAvo.quantity, 0.123456);
+		assert.equal(restoredAvo.unit, 'bag');
+		assert.equal(restoredAvo.category, 'Produce');
+		assert.equal(restoredAvo.restockQuantity, 4);
+		assert.equal(restoredAvo.restockUnit, 'each');
+		assert.equal(restoredAvo.restockSample, false);
+		assert.equal(restoredAvo.requirementKey, 'avocado::count');
+		assert.equal(restoredAvo.requirementQuantity, 2);
+		assert.equal(restoredAvo.customized, true);
+
+		// Exporting commits active draft edits first
+		const spinachRow = api.kitchen.shopping.find((entry) => entry.id === 'row-spinach')!;
+		await api.startEditingShoppingItem(spinachRow);
+		api.editingShoppingDraft!.name = 'baby spinach';
+		api.editingShoppingDraft!.quantity = 3;
+		await api.exportList();
+		assert.equal(api.editingShoppingId, '');
+		assert.equal(spinachRow.name, 'baby spinach');
+		assert.equal(spinachRow.quantity, 3);
+		assert.equal(spinachRow.customized, true);
+		assert.equal(spinachRow.requirementKey, 'spinach::volume');
+		assert.match(copiedText, /3 cup baby spinach/);
 	} finally {
 		dispose();
 		statusMod.resetStatus();
