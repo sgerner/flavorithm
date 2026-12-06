@@ -26,9 +26,9 @@ import {
 	bookmarkLabel,
 	clampServings,
 	formatNutritionDelta,
-	formatScaledIngredientQuantity,
 	groupRecipeIngredients,
 	groupRecipeSteps,
+	formatScaledIngredientQuantity,
 	isValidServings,
 	nextRatingStarForKey,
 	nextRecipeTabForKey,
@@ -313,6 +313,57 @@ test('clearing a rating deletes keys across recipe, preferences, discovery, offl
 	assert.equal(emptiedRatings, undefined);
 });
 
+test('groupRecipeIngredients and groupRecipeSteps group consecutive sections and carry sparse headings forward', () => {
+	const ingredientGroups = groupRecipeIngredients([
+		{ name: 'Salt', quantity: 1, unit: 'tsp' },
+		{ name: 'Flour', quantity: 3, unit: 'cup', note: 'sifted', section: 'For the dough' },
+		{ name: 'Butter', quantity: 0.5, unit: 'cup', note: 'softened' },
+		{ name: 'Cinnamon', quantity: 2, unit: 'tbsp', section: 'For the filling' },
+		{ name: 'Cream cheese', quantity: 4, unit: 'oz', note: 'room temperature', section: 'Frosting' }
+	]);
+	assert.deepEqual(
+		ingredientGroups.map((g) => ({
+			heading: g.heading,
+			startIndex: g.startIndex,
+			names: g.items.map((item) => item.name),
+			notes: g.items.map((item) => item.note)
+		})),
+		[
+			{ heading: undefined, startIndex: 0, names: ['Salt'], notes: [undefined] },
+			{
+				heading: 'For the dough',
+				startIndex: 1,
+				names: ['Flour', 'Butter'],
+				notes: ['sifted', 'softened']
+			},
+			{ heading: 'For the filling', startIndex: 3, names: ['Cinnamon'], notes: [undefined] },
+			{
+				heading: 'Frosting',
+				startIndex: 4,
+				names: ['Cream cheese'],
+				notes: ['room temperature']
+			}
+		]
+	);
+
+	const stepGroups = groupRecipeSteps(
+		['Preheat oven.', 'Mix dough.', 'Let rise.', 'Bake rolls.'],
+		['', 'Make the dough', '', 'Bake']
+	);
+	assert.deepEqual(stepGroups, [
+		{ startIndex: 0, steps: [{ index: 0, text: 'Preheat oven.' }] },
+		{
+			heading: 'Make the dough',
+			startIndex: 1,
+			steps: [
+				{ index: 1, text: 'Mix dough.' },
+				{ index: 2, text: 'Let rise.' }
+			]
+		},
+		{ heading: 'Bake', startIndex: 3, steps: [{ index: 3, text: 'Bake rolls.' }] }
+	]);
+});
+
 test('parseNutritionEstimate validates all eight flat NutritionSchema fields and rejects nested or malformed values', () => {
 	const validFlat = {
 		calories: 480,
@@ -471,55 +522,4 @@ test('RecipeDetail Nutrition facts tab renders Cancel while busy and stages curr
 	assert.match(stagedHtml, /-30mg/);
 	assert.match(stagedHtml, /No change/);
 	assert.doesNotMatch(stagedHtml, />Cancel<\/button>/);
-});
-
-test('groupRecipeIngredients and groupRecipeSteps group consecutive sections and carry sparse headings forward', () => {
-	const ingredientGroups = groupRecipeIngredients([
-		{ name: 'Salt', quantity: 1, unit: 'tsp' },
-		{ name: 'Flour', quantity: 3, unit: 'cup', note: 'sifted', section: 'For the dough' },
-		{ name: 'Butter', quantity: 0.5, unit: 'cup', note: 'softened' },
-		{ name: 'Cinnamon', quantity: 2, unit: 'tbsp', section: 'For the filling' },
-		{ name: 'Cream cheese', quantity: 4, unit: 'oz', note: 'room temperature', section: 'Frosting' }
-	]);
-	assert.deepEqual(
-		ingredientGroups.map((g) => ({
-			heading: g.heading,
-			startIndex: g.startIndex,
-			names: g.items.map((item) => item.name),
-			notes: g.items.map((item) => item.note)
-		})),
-		[
-			{ heading: undefined, startIndex: 0, names: ['Salt'], notes: [undefined] },
-			{
-				heading: 'For the dough',
-				startIndex: 1,
-				names: ['Flour', 'Butter'],
-				notes: ['sifted', 'softened']
-			},
-			{ heading: 'For the filling', startIndex: 3, names: ['Cinnamon'], notes: [undefined] },
-			{
-				heading: 'Frosting',
-				startIndex: 4,
-				names: ['Cream cheese'],
-				notes: ['room temperature']
-			}
-		]
-	);
-
-	const stepGroups = groupRecipeSteps(
-		['Preheat oven.', 'Mix dough.', 'Let rise.', 'Bake rolls.'],
-		['', 'Make the dough', '', 'Bake']
-	);
-	assert.deepEqual(stepGroups, [
-		{ startIndex: 0, steps: [{ index: 0, text: 'Preheat oven.' }] },
-		{
-			heading: 'Make the dough',
-			startIndex: 1,
-			steps: [
-				{ index: 1, text: 'Mix dough.' },
-				{ index: 2, text: 'Let rise.' }
-			]
-		},
-		{ heading: 'Bake', startIndex: 3, steps: [{ index: 3, text: 'Bake rolls.' }] }
-	]);
 });

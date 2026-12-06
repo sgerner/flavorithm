@@ -43,6 +43,7 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
@@ -57,6 +58,7 @@ import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import type { ResumeDialog } from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
 
 const userA: User = {
 	id: 'user-a',
@@ -141,11 +143,100 @@ test('hasAIConnection enforces sign-in, model selection, and active key or ChatG
 		}),
 		false
 	);
+
+	// Thinking budget readiness checks
+	const budgetReasoning = {
+		supportsReasoning: true,
+		kind: 'budget' as const,
+		budgetMin: 1024,
+		budgetMax: 16384
+	};
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: true, budgetTokens: 2048 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning
+		}),
+		true
+	);
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: true, budgetTokens: 50000 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning
+		}),
+		false
+	);
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: true, budgetTokens: 512 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning
+		}),
+		false
+	);
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: true, budgetTokens: 1024.5 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning
+		}),
+		false
+	);
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: false, budgetTokens: 50000 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning
+		}),
+		true
+	);
+	assert.equal(
+		hasAIConnection({
+			user: userA,
+			preferences: {
+				provider: 'anthropic',
+				model: 'claude-sonnet-4-5',
+				reasoning: { enabled: true, budgetTokens: 2048 }
+			},
+			apiKey: 'sk-ant',
+			modelReasoning: budgetReasoning,
+			hasInvalidSettings: true
+		}),
+		false
+	);
 });
 
 test('resolvePostSetupAction chains Settings when AI is unready and resumes all five workflows when ready', () => {
 	assert.equal(resolvePostSetupAction(null, false), 'none');
 	assert.equal(resolvePostSetupAction(null, true), 'none');
+	assert.equal(resolvePostSetupAction(null, false, true), 'settings');
+	assert.equal(resolvePostSetupAction(null, true, true), 'settings');
 
 	const continuations: PendingAIContinuation[] = [
 		{ kind: 'import' },
@@ -158,6 +249,8 @@ test('resolvePostSetupAction chains Settings when AI is unready and resumes all 
 	for (const continuation of continuations) {
 		assert.equal(resolvePostSetupAction(continuation, false), 'settings');
 		assert.equal(resolvePostSetupAction(continuation, true), 'resume');
+		assert.equal(resolvePostSetupAction(continuation, false, true), 'settings');
+		assert.equal(resolvePostSetupAction(continuation, true, true), 'settings');
 	}
 
 	assert.equal(
@@ -574,6 +667,26 @@ function injectContinuationHook(svelteSource: string): string {
 		set runtimeLogoutUrl(value: string | null) { runtimeLogoutUrl = value; },
 		get authMetadataLoaded() { return authMetadataLoaded; },
 		set authMetadataLoaded(value: boolean) { authMetadataLoaded = value; },
+		get settingsSubmitted() { return settingsSubmitted; },
+		set settingsSubmitted(value: boolean) { settingsSubmitted = value; },
+		get aiBudgetInvalid() { return aiBudgetInvalid; },
+		set aiBudgetInvalid(value: boolean) { aiBudgetInvalid = value; },
+		get profileName() { return profileName; },
+		set profileName(value: string) { profileName = value; },
+		get profileSubmitted() { return profileSubmitted; },
+		get newPassword() { return newPassword; },
+		set newPassword(value: string) { newPassword = value; },
+		get passwordSubmitted() { return passwordSubmitted; },
+		get voiceProvider() { return voice.provider; },
+		set voiceProvider(value: 'auto' | 'browser' | 'local' | 'groq' | 'deepgram') { voiceController.setProvider(value); },
+		get voiceModel() { return voice.model; },
+		set voiceModel(value: string) { voiceController.setModel(value); },
+		get voiceApiKey() { return voice.apiKey; },
+		set voiceApiKey(value: string) { voiceController.setApiKey(value); },
+		get providers() { return providers; },
+		set providers(value: any[]) { providers = value; },
+		get dialogEl() { return dialogEl; },
+		set dialogEl(value: HTMLDivElement) { dialogEl = value; },
 		get error() { return error; },
 		set error(value: string) { error = value; },
 		get toastMessage() { return statusStore.state.toast?.message ?? ''; },
@@ -624,6 +737,9 @@ function injectContinuationHook(svelteSource: string): string {
 		restoreAIContinuation,
 		dismissAIContinuation,
 		finishSettings,
+		openSettings,
+		changeConnection,
+		confirmSettings,
 		closeDialog,
 		useFirstIngredients,
 		cookFromPantry,
@@ -647,7 +763,6 @@ function injectContinuationHook(svelteSource: string): string {
 		discardGeneratedBatch,
 		internetSearch,
 		askButler,
-		openSettings,
 		openImportAISettings,
 		captureImport,
 		refreshNutrition,
@@ -669,12 +784,17 @@ function injectContinuationHook(svelteSource: string): string {
 		dictate,
 		dictateRecipe,
 		dictateShopping,
-		startDictation,
-		retryVoiceTranscription,
-		get voiceTarget() { return voiceTarget; },
-		set voiceTarget(value: any) { voiceTarget = value; },
-		setVoiceCapture(value: any) { voiceCapture = value; },
+		startDictation: (target: any) => voiceController.start(target),
+		retryVoiceTranscription: () => voiceController.retry(),
+		get voiceTarget() { return voice.target; },
+		set voiceTarget(value: any) {
+			voiceController.setStateForTest({ target: value, retained: Boolean(value) });
+		},
+		setVoiceCapture(value: any) {
+			voiceController.setStateForTest({ capture: value });
+		},
 		setRecipeEditor(value: any) { recipeEditor = value; },
+		setRecipeImportComponent(value: any) { RecipeImportComponent = value; },
 		addIngredients,
 		startPantryEdit,
 		savePantryEdit,
@@ -758,6 +878,17 @@ type PageContinuationApi = {
 	runtimeAuthMode: 'local' | 'oidc' | 'proxy' | 'invalid' | null;
 	runtimeLogoutUrl: string | null;
 	authMetadataLoaded: boolean;
+	settingsSubmitted: boolean;
+	aiBudgetInvalid: boolean;
+	profileName: string;
+	readonly profileSubmitted: boolean;
+	newPassword: string;
+	readonly passwordSubmitted: boolean;
+	voiceProvider: 'auto' | 'browser' | 'local' | 'groq' | 'deepgram';
+	voiceModel: string;
+	voiceApiKey: string;
+	providers: any[];
+	dialogEl: HTMLDivElement;
 	error: string;
 	readonly toastMessage: string;
 	readonly toastUndo: (() => void) | null;
@@ -798,6 +929,9 @@ type PageContinuationApi = {
 	restoreAIContinuation: () => Promise<void>;
 	dismissAIContinuation: () => void;
 	finishSettings: () => void;
+	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
+	changeConnection: (providerId?: string) => Promise<void>;
+	confirmSettings: () => Promise<void>;
 	closeDialog: () => void;
 	useFirstIngredients: (items?: AppState['pantry']) => void;
 	cookFromPantry: () => void;
@@ -823,7 +957,6 @@ type PageContinuationApi = {
 		signal?: AbortSignal,
 		recipeDrafts?: Recipe[]
 	) => Promise<{ reply: string; commands: unknown[] } | null>;
-	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
 	openImportAISettings: () => void;
 	captureImport: (
 		input: { url?: string; prompt: string; image?: string },
@@ -854,6 +987,7 @@ type PageContinuationApi = {
 		handleEscape?: (event: KeyboardEvent) => void;
 		requestCancel?: () => Promise<void> | void;
 	}) => void;
+	setRecipeImportComponent: (value: unknown) => void;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
 	savePantryEdit: (restoreFocus?: boolean) => Promise<void>;
@@ -966,6 +1100,7 @@ function createReactivePage(options?: {
 		},
 		'#lib/form-validation.ts': formValidationMod,
 		'#lib/components/FormField.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/DisclosureButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ToggleButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/motion.ts': {
 			backdropMotion: () => ({}),
@@ -986,6 +1121,7 @@ function createReactivePage(options?: {
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
 		'#lib/butler-actions.ts': butlerActionsMod,
@@ -993,6 +1129,7 @@ function createReactivePage(options?: {
 		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
@@ -1004,6 +1141,8 @@ function createReactivePage(options?: {
 		'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/AccountDialogs.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/HouseholdDialogs.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/ModalDialog.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/MobileDrawer.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/SearchPicker.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
@@ -1011,6 +1150,7 @@ function createReactivePage(options?: {
 		'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
+		'#lib/components/VoiceSessionBanner.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
 		'#lib/components/RecipeImport.svelte': {
 			__esModule: true,
@@ -2928,6 +3068,325 @@ test('Escape toast dismissal preserves active focus, restores non-inert focus fr
 	}
 });
 
+test('confirmSettings blocks Done when AI or Voice settings are invalid, preserves pendingAIContinuation and live theme previews, and allows clean close via X or Escape', async () => {
+	let aiRequestCalls = 0;
+	const harness = createReactivePage({
+		fetchImpl: async (input) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				aiRequestCalls += 1;
+				return new Response(JSON.stringify({ recipes: [] }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+
+	try {
+		const { api } = harness;
+		let focusedCount = 0;
+		api.dialogEl = {
+			querySelector: (selector: string) =>
+				selector.includes('aria-invalid="true"')
+					? {
+							closest: () => null,
+							scrollIntoView: () => {},
+							focus: () => {
+								focusedCount += 1;
+							}
+						}
+					: null
+		} as unknown as HTMLDivElement;
+
+		api.user = { ...userA };
+		api.providers = [
+			{
+				id: 'anthropic',
+				name: 'Anthropic',
+				supported: true,
+				models: [
+					{
+						id: 'claude-sonnet-4-5',
+						name: 'Claude Sonnet 4.5',
+						vision: true,
+						reasoning: {
+							efforts: [],
+							toggle: true,
+							budgetMin: 1024,
+							budgetMax: 16384
+						}
+					}
+				]
+			}
+		];
+		api.kitchen.preferences.provider = 'anthropic';
+		api.kitchen.preferences.model = 'claude-sonnet-4-5';
+		api.kitchen.preferences.reasoning = { enabled: true, budgetTokens: 2048 };
+		api.pendingAIContinuation = { kind: 'generate', prompt: 'Herb roasted salmon' };
+		api.modal = 'settings';
+		await svelte.tick();
+
+		// 1. Missing API key blocks Done, focuses first invalid control, keeps Settings open & continuation intact, suppresses toast
+		api.apiKey = '';
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.settingsSubmitted, true);
+		assert.equal(focusedCount, 1);
+		assert.deepEqual(api.pendingAIContinuation, {
+			kind: 'generate',
+			prompt: 'Herb roasted salmon'
+		});
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
+		assert.equal(aiRequestCalls, 0);
+
+		// 2. Live theme and dark-mode previews still apply while invalid thinking budget draft blocks Done
+		api.apiKey = 'sk-ant-valid';
+		api.aiBudgetInvalid = true;
+		api.kitchen.preferences.theme = 'terracotta';
+		api.kitchen.preferences.dark = true;
+		assert.equal(api.isAIReady(), false);
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(focusedCount, 2);
+		assert.equal(api.kitchen.preferences.theme, 'terracotta');
+		assert.equal(api.kitchen.preferences.dark, true);
+		assert.equal(api.kitchen.preferences.reasoning?.budgetTokens, 2048);
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
+
+		// 3. Cloud voice provider (groq / deepgram) without voice API key blocks Done
+		api.aiBudgetInvalid = false;
+		api.voiceProvider = 'groq';
+		api.voiceModel = 'whisper-large-v3-turbo';
+		api.voiceApiKey = '   ';
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(focusedCount, 3);
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
+
+		// 4. Closing via X (closeDialog) with invalid budget closes cleanly without "Preferences saved." and dismisses unready continuation
+		api.voiceProvider = 'auto';
+		api.aiBudgetInvalid = true;
+		api.closeDialog();
+		await svelte.tick();
+		assert.equal(api.modal, '');
+		assert.equal(api.pendingAIContinuation, null);
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
+		assert.equal(aiRequestCalls, 0);
+
+		// 5. Escape also closes Settings cleanly without "Preferences saved."
+		api.modal = 'settings';
+		await svelte.tick();
+		api.handleWindowKeydown({ key: 'Escape' } as KeyboardEvent);
+		await svelte.tick();
+		assert.equal(api.modal, '');
+		assert.notEqual(api.toastMessage, 'Preferences saved.');
+
+		// 6. Valid settings allow Done to save and show "Preferences saved." when no continuation is pending
+		api.aiBudgetInvalid = false;
+		api.modal = 'settings';
+		await svelte.tick();
+		await api.confirmSettings();
+		assert.equal(api.modal, '');
+		assert.equal(api.toastMessage, 'Preferences saved.');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('confirmSettings preserves #134 explicit personal-AI selection without credentials, allows reload-safe non-AI Settings saves, and guards openSettings(ai/voice) and #103/#130 account forms', async () => {
+	const recipeImportPayloads: Array<Record<string, unknown>> = [];
+	let serverChatGPT = {
+		configured: true,
+		mode: 'device',
+		host: { model: 'gpt-5.4' } as { model: string } | null,
+		accounts: [] as unknown[]
+	};
+	const providerCatalog = [
+		{
+			id: 'openai',
+			name: 'OpenAI',
+			supported: true,
+			models: [{ id: 'gpt-4o-mini', name: 'GPT-4o mini', vision: true }]
+		},
+		{
+			id: 'anthropic',
+			name: 'Anthropic',
+			supported: true,
+			models: [{ id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', vision: true }]
+		}
+	];
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/auth')) {
+				return new Response(
+					JSON.stringify({
+						user: harness.api?.user ?? null,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.endsWith('/api/state')) {
+				return new Response(JSON.stringify({ state: harness.api?.kitchen ?? null }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return new Response(JSON.stringify(serverChatGPT), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.includes('/api/models')) {
+				return new Response(JSON.stringify({ providers: providerCatalog }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			if (url.endsWith('/api/recipe-import')) {
+				recipeImportPayloads.push(
+					JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+				);
+				return new Response(JSON.stringify({ recipe: makeRecipe('imp-1', 'Toast') }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		}
+	});
+
+	try {
+		const { api } = harness;
+		let focusedCount = 0;
+		api.dialogEl = {
+			querySelector: (selector: string) =>
+				selector.includes('aria-invalid="true"')
+					? {
+							closest: () => null,
+							scrollIntoView: () => {},
+							focus: () => {
+								focusedCount += 1;
+							}
+						}
+					: null
+		} as unknown as HTMLDivElement;
+
+		await svelte.tick();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		(harness.storage as unknown as Storage).setItem(
+			`flavorithm-voice:${userA.id}`,
+			JSON.stringify({ provider: 'groq', model: 'whisper-large-v3-turbo' })
+		);
+		api.user = { ...userA };
+		api.apiKey = '';
+		api.voiceApiKey = '';
+		await svelte.tick();
+		assert.equal(api.voiceProvider, 'groq');
+		assert.equal(api.voiceModel, 'whisper-large-v3-turbo');
+
+		// 1. Default without personal-AI override: when Host AI is active and usePersonalAI is unset,
+		//    captureImport routes with Host AI (#134).
+		serverChatGPT = { configured: true, mode: 'device', host: { model: 'gpt-5.4' }, accounts: [] };
+		api.chatGPT = { configured: true, mode: 'device', host: { model: 'gpt-5.4' }, accounts: [] };
+		api.kitchen.preferences.usePersonalAI = undefined;
+		await api.captureImport(
+			{ url: 'https://recipes.example.com/unstructured-ricotta-toast', prompt: '' },
+			new AbortController().signal
+		);
+		assert.deepEqual(recipeImportPayloads.at(-1), {
+			url: 'https://recipes.example.com/unstructured-ricotta-toast',
+			usePersonalAI: false,
+			provider: 'chatgpt',
+			model: 'gpt-5.4',
+			connectionId: aiConnectionsMod.HOST_CONNECTION_ID
+		});
+
+		// 2. Host AI active + signed-in user opens Settings, checks "Use a personal AI connection instead" (#134)
+		//    without personal AI credentials, and clicks Done -> succeeds and sends usePersonalAI: true on import.
+		serverChatGPT = { configured: true, mode: 'device', host: { model: 'gpt-5.4' }, accounts: [] };
+		await api.openSettings(false);
+		await svelte.tick();
+		api.kitchen.preferences.usePersonalAI = true;
+		api.kitchen.preferences.dark = true;
+		await api.confirmSettings();
+		assert.equal(api.modal, '');
+		assert.equal(api.settingsSubmitted, false);
+		assert.equal(api.kitchen.preferences.usePersonalAI, true);
+		assert.equal(api.kitchen.preferences.dark, true);
+		assert.equal(api.toastMessage, 'Preferences saved.');
+
+		await api.captureImport(
+			{ url: 'https://recipes.example.com/unstructured-ricotta-toast', prompt: '' },
+			new AbortController().signal
+		);
+		assert.deepEqual(recipeImportPayloads.at(-1), {
+			url: 'https://recipes.example.com/unstructured-ricotta-toast',
+			usePersonalAI: true
+		});
+
+		// 3. Opening Settings specifically for AI (openSettings(true)) or Voice (openSettings('voice'))
+		//    or actively changing connection requires missing tab-memory API keys before Done.
+		await api.openSettings(true);
+		await svelte.tick();
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.settingsSubmitted, true);
+		assert.equal(focusedCount, 1);
+		api.closeDialog();
+
+		await api.openSettings('voice');
+		await svelte.tick();
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.settingsSubmitted, true);
+		assert.equal(focusedCount, 2);
+		api.closeDialog();
+
+		await api.openSettings(false);
+		await svelte.tick();
+		await api.changeConnection('anthropic');
+		await svelte.tick();
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(focusedCount, 3);
+		api.closeDialog();
+
+		// 4. Dirty invalid #103/#130 Account profile or Change password inputs block Done and surface FormField errors.
+		api.kitchen.preferences.usePersonalAI = false;
+		await api.openSettings(false);
+		await svelte.tick();
+		api.profileName = 'A';
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.profileSubmitted, true);
+		assert.equal(focusedCount, 4);
+
+		api.profileName = userA.name;
+		api.newPassword = 'short';
+		await api.confirmSettings();
+		assert.equal(api.modal, 'settings');
+		assert.equal(api.passwordSubmitted, true);
+		assert.equal(focusedCount, 5);
+	} finally {
+		harness.dispose();
+	}
+});
+
 test('join and leaveHousehold consolidate transitions, 409 confirmation, pre-flight sync, and partial-failure modal recovery', async () => {
 	const events: string[] = [];
 	let currentAuthUser: User | null = { ...userA };
@@ -4093,6 +4552,7 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
+			activeFocusedElement: () => null,
 			focusTrap: () => ({}),
 			busyAction: () => ({}),
 			focusHandoff: () => ({})
@@ -4124,11 +4584,13 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/recipe-scraper.ts': scraperMod
 	};
 	const compileSsrComponent = (filename: string) => {
@@ -4283,9 +4745,18 @@ test('SSR +page.svelte renders one shared .scan-status banner across all 5 views
 		assert.match(stackedOverEditorHtml, /<div inert(?:\s|>|=)/);
 		assert.match(stackedOverEditorHtml, /3 cloves garlic/);
 
-		// RecipeImport inside modal === 'import' renders Use voice alongside scanBusy prop
+		// RecipeImport inside modal === 'import' renders lazy status before load and Use voice alongside scanBusy prop once loaded
+		const importFallbackHtml = renderPageHtml((api) => {
+			api.user = { ...userA };
+			api.modal = 'import';
+			api.scanBusy = true;
+		});
+		assert.match(importFallbackHtml, /Opening recipe import…/);
 		const importBusyHtml = renderPageHtml((api) => {
 			api.user = { ...userA };
+			api.setRecipeImportComponent(
+				(scanSsrModMap['#lib/components/RecipeImport.svelte'] as { default: unknown }).default
+			);
 			api.modal = 'import';
 			api.scanBusy = true;
 		});
