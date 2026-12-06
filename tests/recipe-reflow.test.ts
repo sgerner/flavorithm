@@ -98,17 +98,42 @@ test('responsive CSS keeps recipe badges, section headings, and page-heading des
 	assert.match(baseBadge.body, /min-width\s*:\s*0\b/);
 	assert.match(baseBadge.body, /overflow-wrap\s*:\s*anywhere\b/);
 
+	const absoluteTagRules = rules.filter(
+		(rule) => rule.selector.includes('.recipe-tags') && /position\s*:\s*absolute\b/.test(rule.body)
+	);
+	assert.deepEqual(absoluteTagRules, []);
+
+	const baseBadgeButton = rules.find(
+		(rule) => rule.media === null && rule.selector === 'button.recipe-badge'
+	);
+	assert.ok(baseBadgeButton);
+	assert.match(baseBadgeButton.body, /min-width\s*:\s*44px\b/);
+	assert.match(baseBadgeButton.body, /min-height\s*:\s*44px\b/);
+
 	const desktopCardTags = rules.find(
 		(rule) => rule.media === null && rule.selector === '.recipe-card .recipe-tags'
 	);
 	assert.ok(desktopCardTags);
-	assert.match(desktopCardTags.body, /pointer-events\s*:\s*none\b/);
+	assert.doesNotMatch(desktopCardTags.body, /position\s*:\s*absolute\b/);
+	assert.doesNotMatch(
+		desktopCardTags.body,
+		/(?:^|[;\s{])(?:top|left|right|bottom|inset|z-index)\s*:/
+	);
+	assert.doesNotMatch(desktopCardTags.body, /pointer-events\s*:/);
+	assert.match(desktopCardTags.body, /margin-top\s*:\s*10px\b/);
+
+	const desktopCardBadge = rules.find(
+		(rule) => rule.media === null && rule.selector === '.recipe-card .recipe-badge'
+	);
+	assert.ok(desktopCardBadge);
+	assert.doesNotMatch(desktopCardBadge.body, /pointer-events\s*:/);
 
 	const desktopCardBadgeButton = rules.find(
 		(rule) => rule.media === null && rule.selector === '.recipe-card button.recipe-badge'
 	);
 	assert.ok(desktopCardBadgeButton);
-	assert.match(desktopCardBadgeButton.body, /pointer-events\s*:\s*auto\b/);
+	assert.doesNotMatch(desktopCardBadgeButton.body, /pointer-events\s*:/);
+	assert.match(desktopCardBadgeButton.body, /min-width\s*:\s*44px\b/);
 	assert.match(desktopCardBadgeButton.body, /min-height\s*:\s*44px\b/);
 
 	const nowrapStarterNotes = rules.filter(
@@ -217,18 +242,27 @@ test('responsive CSS keeps recipe badges, section headings, and page-heading des
 			(rule) => rule.selector === '.page-heading p' && /font-size\s*:\s*14px\b/.test(rule.body)
 		)
 	);
-	assert.ok(
-		mobileRules.some(
-			(rule) =>
-				rule.selector === '.recipe-card .recipe-tags' && /position\s*:\s*static\b/.test(rule.body)
-		)
-	);
+	const mobileCardTags = mobileRules.find((rule) => rule.selector === '.recipe-card .recipe-tags');
+	assert.ok(mobileCardTags);
+	assert.match(mobileCardTags.body, /margin-top\s*:\s*6px\b/);
+	assert.doesNotMatch(mobileCardTags.body, /position\s*:/);
+	assert.doesNotMatch(mobileCardTags.body, /pointer-events\s*:/);
+
 	assert.ok(
 		mobileRules.some(
 			(rule) =>
 				rule.selector === '.recipe-badge' &&
 				/white-space\s*:\s*normal\b/.test(rule.body) &&
 				!/text-overflow\s*:\s*ellipsis\b/.test(rule.body)
+		)
+	);
+	assert.ok(
+		mobileRules.some(
+			(rule) =>
+				rule.selector === '.recipe-card button.recipe-badge' &&
+				/min-width\s*:\s*44px\b/.test(rule.body) &&
+				/min-height\s*:\s*44px\b/.test(rule.body) &&
+				!/pointer-events\s*:/.test(rule.body)
 		)
 	);
 	assert.ok(
@@ -259,9 +293,19 @@ test('Discover and Saved cards expose clean h2 headings and reflowed tag chips i
 	assert.doesNotMatch(imageBlock[1], /recipe-badge|recipe-tags/);
 
 	const infoIndex = cardMarkup.indexOf('<div class="recipe-info">');
+	const kickerIndex = cardMarkup.indexOf('<div class="recipe-kicker">');
+	const titleIndex = cardMarkup.indexOf('class="recipe-title"');
+	const descriptionIndex = cardMarkup.indexOf('<p>{recipe.description}</p>');
 	const tagsIndex = cardMarkup.indexOf('<ul class="recipe-tags">');
 	const metaIndex = cardMarkup.indexOf('<div class="recipe-meta">');
-	assert.ok(infoIndex !== -1 && tagsIndex > infoIndex && metaIndex > tagsIndex);
+	assert.ok(
+		infoIndex !== -1 &&
+			kickerIndex > infoIndex &&
+			titleIndex > kickerIndex &&
+			descriptionIndex > titleIndex &&
+			tagsIndex > descriptionIndex &&
+			metaIndex > tagsIndex
+	);
 
 	assert.match(cardMarkup, /class="cuisine-badge"/);
 	assert.match(

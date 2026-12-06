@@ -1,13 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { runInNewContext } from 'node:vm';
 import test from 'node:test';
-import ts from 'typescript';
-import { compile } from 'svelte/compiler';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
-import * as actionLabelsMod from '../src/lib/action-labels.ts';
+import { render } from 'svelte/server';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import {
 	CHATGPT_OAUTH_POLL_INTERVAL_MS,
@@ -18,48 +13,29 @@ import {
 	type ConnectionPollOptions,
 	type ConnectionProvider
 } from '../src/lib/ai-connections.ts';
-import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import type { PendingAIContinuation } from '../src/lib/ai-continuation.ts';
-import * as butlerMod from '../src/lib/butler.ts';
-import * as butlerActionsMod from '../src/lib/butler-actions.ts';
-import * as butlerChatMod from '../src/lib/butler-chat.ts';
-import * as syncMod from '../src/lib/client-sync.ts';
-import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
-import * as coverUploadMod from '../src/lib/cover-upload.ts';
+import type * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
 import * as dataMod from '../src/lib/data.ts';
-import * as discoveryMod from '../src/lib/discovery.ts';
-import * as domainMod from '../src/lib/domain.ts';
-import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
-import * as guestMod from '../src/lib/guest-storage.ts';
-import * as importSessionMod from '../src/lib/import-session.ts';
-import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
-import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
-import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
-import * as plannerMod from '../src/lib/planner.ts';
-import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
-import * as coverMod from '../src/lib/recipe-cover.ts';
-import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
-import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
-import * as scraperMod from '../src/lib/recipe-scraper.ts';
-import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
-import * as stateSchemaMod from '../src/lib/state-schema.ts';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, User } from '../src/lib/types.ts';
-import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import type { ResumeDialog } from '../src/lib/voice-capture.ts';
-import * as voiceConfigMod from '../src/lib/voice-config.ts';
-import * as voiceControllerMod from '../src/lib/voice-controller.ts';
-import * as listEditorsMod from '../src/lib/list-editors.ts';
-
-const nodeRequire = createRequire(import.meta.url);
-const svelteClient = nodeRequire('svelte/internal/client') as {
-	effect_root: (fn: () => void) => () => void;
-};
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-
-const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+import {
+	compileSvelteClientScript,
+	compileSvelteServer,
+	createPageModulePreset,
+	defaultMotionStub,
+	iconProxy,
+	injectScriptHook,
+	loadSvelteClientComponent,
+	loadSvelteServerComponent,
+	makeMemoryStorage,
+	noopComponentModule,
+	readRepoFile,
+	svelteClient
+} from './helpers/svelte-vm-registry.ts';
 
 type ChatGPTAccountFixture = {
 	id: string;
@@ -148,12 +124,9 @@ type ConnectionHarnessApi = {
 	isAIReady: () => boolean;
 };
 
-function injectConnectionHook(svelteSource: string): string {
-	const instanceStart = svelteSource.indexOf('<script lang="ts">');
-	assert.notEqual(instanceStart, -1, 'expected instance <script lang="ts"> in +page.svelte');
-	const instanceEnd = svelteSource.indexOf('</script>', instanceStart);
-	assert.notEqual(instanceEnd, -1, 'expected closing </script> for instance script');
-	const hook = `
+const hookedPageSource = injectScriptHook(
+	readRepoFile('src/routes/+page.svelte'),
+	`
 	(globalThis as any).__onConnectionHarnessInit?.({
 		get kitchen() { return kitchen; },
 		set kitchen(value: AppState) { kitchen = value; },
@@ -209,47 +182,10 @@ function injectConnectionHook(svelteSource: string): string {
 		closeDialog,
 		isAIReady
 	});
-`;
-	return svelteSource.slice(0, instanceEnd) + hook + svelteSource.slice(instanceEnd);
-}
-
-const hookedPageSource = injectConnectionHook(rawPageSource);
-const scriptEnd =
-	hookedPageSource.indexOf('</script>', hookedPageSource.indexOf('<script lang="ts">')) +
-	'</script>'.length;
-const clientScriptJs = ts.transpileModule(
-	compile(hookedPageSource.slice(0, scriptEnd), {
-		filename: 'src/routes/+page.svelte',
-		generate: 'client'
-	}).js.code,
-	{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-).outputText;
-
-const noopComponent = () => {};
-const iconProxy = new Proxy({}, { get: () => noopComponent });
-
-function makeMemoryStorage() {
-	const store = new Map<string, string>();
-	return new Proxy(store, {
-		get(target, prop) {
-			if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
-			if (prop === 'setItem') return (key: string, value: string) => void target.set(key, value);
-			if (prop === 'removeItem') return (key: string) => void target.delete(key);
-			if (prop === 'clear') return () => target.clear();
-			if (typeof prop === 'string') return target.get(prop);
-			return undefined;
-		},
-		ownKeys(target) {
-			return [...target.keys()];
-		},
-		getOwnPropertyDescriptor(target, prop) {
-			if (typeof prop === 'string' && target.has(prop)) {
-				return { enumerable: true, configurable: true, value: target.get(prop) };
-			}
-			return undefined;
-		}
-	});
-}
+`,
+	'src/routes/+page.svelte'
+);
+const clientScriptJs = compileSvelteClientScript(hookedPageSource, 'src/routes/+page.svelte');
 
 function createPollEnvironment(initialNow = 10_000) {
 	let currentNow = initialNow;
@@ -376,174 +312,112 @@ function createConnectionHarness(options?: {
 			return jsonResponse({ ok: true });
 		});
 
-	const modMap: Record<string, unknown> = {
-		svelte,
-		'svelte/animate': svelteAnimate,
-		'svelte/internal/client': svelteClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': {},
-		'svelte/internal/server': svelteServer,
-		'@lucide/svelte': iconProxy,
-		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/cover-upload.ts': coverUploadMod,
-		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': focusMod,
-		'#lib/aria-labels.ts': ariaLabelsMod,
-		'#lib/form-validation.ts': formValidationMod,
-		'#lib/components/FormField.svelte': { default: noopComponent },
-		'#lib/motion.ts': {
-			backdropMotion: () => ({}),
-			dialogMotion: () => ({}),
-			revealMotion: () => ({}),
-			fadeMotion: () => ({}),
-			motionDuration: () => 0,
-			prefersReducedMotion: () => true
-		},
-		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/planner.ts': plannerMod,
-		'#lib/data.ts': dataMod,
-		'#lib/domain.ts': domainMod,
-		'#lib/import-session.ts': importSessionMod,
-		'#lib/kitchen-workflows.ts': workflowsMod,
-		'#lib/list-editors.ts': listEditorsMod,
-		'#lib/discovery.ts': discoveryMod,
-		'#lib/recipe-collection.ts': recipeCollectionMod,
-		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/recipe-subflows.ts': recipeSubflowsMod,
-		'#lib/butler.ts': butlerMod,
-		'#lib/butler-actions.ts': butlerActionsMod,
-		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/status.ts': statusMod,
-		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
-		'#lib/voice-config.ts': voiceConfigMod,
-		'#lib/voice-controller.ts': voiceControllerMod,
-		'#lib/ai-connections.ts': {
-			...aiConnectionsMod,
-			startConnectionPoll: (pollOptions: ConnectionPollOptions) =>
-				aiConnectionsMod.startConnectionPoll({
-					document: pollEnv.document,
-					now: pollEnv.now,
-					setInterval: pollEnv.setInterval,
-					clearInterval: pollEnv.clearInterval,
-					...pollOptions
-				})
-		},
-		'#lib/client-workflows.ts': clientWorkflowsMod,
-		'#lib/guest-storage.ts': guestMod,
-		'#lib/kitchen-export.ts': kitchenExportMod,
-		'#lib/modal-preloader.ts': modalPreloaderMod,
-		'#lib/client-sync.ts': syncMod,
-		'#lib/recipe-scraper.ts': scraperMod,
-		'#lib/state-schema.ts': stateSchemaMod,
-		'#lib/components/RecipeDetail.svelte': { default: noopComponent },
-		'#lib/components/ButlerChat.svelte': { default: noopComponent },
-		'#lib/components/RecipeEditor.svelte': { default: noopComponent },
-		'#lib/components/SyncStatus.svelte': { default: noopComponent },
-		'#lib/components/AIConnection.svelte': { default: noopComponent },
-		'#lib/components/VoiceSettings.svelte': { default: noopComponent },
-		'#lib/components/AccountDialogs.svelte': { default: noopComponent },
-		'#lib/components/HouseholdDialogs.svelte': { default: noopComponent },
-		'#lib/components/RecipeImport.svelte': {
-			default: noopComponent,
-			emptyImportSession: importSessionMod.emptyImportSession
-		}
-	};
-
-	const exports: { default?: any } = {};
 	let api!: ConnectionHarnessApi;
 	const storage = makeMemoryStorage();
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			if (id.startsWith('#lib/components/') && id.endsWith('.svelte')) {
-				return { __esModule: true, default: noopComponent };
+	const PageClient = loadSvelteClientComponent(clientScriptJs, {
+		allowlist: createPageModulePreset({
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'#lib/focus.ts': focusMod,
+			'#lib/motion.ts': {
+				...defaultMotionStub,
+				prefersReducedMotion: () => true
+			},
+			'#lib/ai-connections.ts': {
+				...aiConnectionsMod,
+				startConnectionPoll: (pollOptions: ConnectionPollOptions) =>
+					aiConnectionsMod.startConnectionPoll({
+						document: pollEnv.document,
+						now: pollEnv.now,
+						setInterval: pollEnv.setInterval,
+						clearInterval: pollEnv.clearInterval,
+						...pollOptions
+					})
 			}
-			throw new Error(`Unexpected +page.svelte dependency ${id}`);
-		},
-		Date: CustomDate,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		TypeError,
-		RangeError,
-		DOMException,
-		AbortController,
-		AbortSignal,
-		CSS: { escape: (value: string) => value },
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		console,
-		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
-		clearTimeout,
-		setInterval: pollEnv.setInterval,
-		clearInterval: pollEnv.clearInterval,
-		localStorage: storage,
-		navigator: {
-			onLine: true,
-			clipboard: {
-				writeText: async () => {}
-			}
-		},
-		document: pollEnv.document,
-		window: {
-			location: {
-				assign: (url: string) => assignedUrls.push(url),
-				reload: () => {
-					reloads++;
+		}),
+		globals: {
+			Date: CustomDate,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			TypeError,
+			RangeError,
+			DOMException,
+			AbortController,
+			AbortSignal,
+			CSS: { escape: (value: string) => value },
+			Promise,
+			URL,
+			Response,
+			Request,
+			crypto,
+			console,
+			setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
+			clearTimeout,
+			setInterval: pollEnv.setInterval,
+			clearInterval: pollEnv.clearInterval,
+			localStorage: storage,
+			navigator: {
+				onLine: true,
+				clipboard: {
+					writeText: async () => {}
 				}
 			},
-			scrollTo: () => {},
-			open: (url: string, name: string, features: string) => {
-				if (options?.blockPopups) return null;
-				const popup: MockPopup = {
-					url,
-					name,
-					features,
-					closed: false,
-					closeCalls: 0,
-					location: { href: url },
-					close() {
-						popup.closeCalls++;
-						popup.closed = true;
+			document: pollEnv.document,
+			window: {
+				location: {
+					assign: (url: string) => assignedUrls.push(url),
+					reload: () => {
+						reloads++;
 					}
-				};
-				popups.push(popup);
-				return popup;
+				},
+				scrollTo: () => {},
+				open: (url: string, name: string, features: string) => {
+					if (options?.blockPopups) return null;
+					const popup: MockPopup = {
+						url,
+						name,
+						features,
+						closed: false,
+						closeCalls: 0,
+						location: { href: url },
+						close() {
+							popup.closeCalls++;
+							popup.closed = true;
+						}
+					};
+					popups.push(popup);
+					return popup;
+				}
+			},
+			fetch: async (input: string | URL | Request, init?: RequestInit) => {
+				const url = String(input);
+				const method = init?.method ?? 'GET';
+				const body =
+					typeof init?.body === 'string'
+						? (JSON.parse(init.body) as Record<string, unknown>)
+						: undefined;
+				const recorded: RecordedRequest = { url, method, body };
+				requests.push(recorded);
+				return handler(recorded);
+			},
+			__onConnectionHarnessInit: (instance: ConnectionHarnessApi) => {
+				api = instance;
 			}
 		},
-		fetch: async (input: string | URL | Request, init?: RequestInit) => {
-			const url = String(input);
-			const method = init?.method ?? 'GET';
-			const body =
-				typeof init?.body === 'string'
-					? (JSON.parse(init.body) as Record<string, unknown>)
-					: undefined;
-			const recorded: RecordedRequest = { url, method, body };
-			requests.push(recorded);
-			return handler(recorded);
-		}
-	};
-	sandbox.globalThis = sandbox;
-	sandbox.__onConnectionHarnessInit = (instance: ConnectionHarnessApi) => {
-		api = instance;
-	};
-	runInNewContext(clientScriptJs, sandbox);
+		label: 'src/routes/+page.svelte'
+	});
 	const dispose = svelteClient.effect_root(() => {
-		exports.default(null, {
+		PageClient(null, {
 			data: {
 				authMode: options?.authMode ?? 'local',
 				loginUrl: null,
@@ -1237,7 +1111,7 @@ test('managed-auth session vs provider errors and blocked-popup OAuth preserve #
 		assert.equal(blockedHarness.api.connectionPoll?.active, false);
 	}
 
-	// 3. True 401 session_expired under managedAuth clears identity, stops poll, closes popup, and reloads once
+	// 3. True 401 session_expired under managedAuth retains the locked tab identity, stops poll, and closes popup.
 	const popupHarness = createConnectionHarness({
 		authMode: 'proxy',
 		fetch: async (req) => {
@@ -1263,8 +1137,8 @@ test('managed-auth session vs provider errors and blocked-popup OAuth preserve #
 	await popupHarness.api.connectChatGPT();
 	const sessionPopup = popupHarness.popups[0]!;
 	await popupHarness.pollEnv.tickAll();
-	assert.equal(popupHarness.api.user, null);
-	assert.equal(popupHarness.reloads, 1);
+	assert.equal(popupHarness.api.user?.id, TEST_USER.id);
+	assert.equal(popupHarness.reloads, 0);
 	assert.equal(sessionPopup.closeCalls, 1);
 	assert.equal(popupHarness.api.connectionPopup, null);
 	assert.equal(popupHarness.api.connectionPoll, undefined);
@@ -1419,13 +1293,10 @@ test('AIConnection stages inline confirmations for personal disconnect and host 
 	});
 	t.after(() => harness.dispose());
 
-	const rawAiSource = readFileSync('src/lib/components/AIConnection.svelte', 'utf8');
-	const aiInstanceStart = rawAiSource.indexOf('<script lang="ts">');
-	const aiInstanceEnd = rawAiSource.indexOf('</script>', aiInstanceStart);
-	const hookedAiSource =
-		rawAiSource.slice(0, aiInstanceEnd) +
-		`
-	(globalThis as any).__onAIConnectionTestInit?.({
+	const rawAiSource = readRepoFile('src/lib/components/AIConnection.svelte');
+	const hookedAiSource = injectScriptHook(
+		rawAiSource,
+		`(globalThis as any).__onAIConnectionTestInit?.({
 		get confirmingDisconnect() { return confirmingDisconnect; },
 		set confirmingDisconnect(v: boolean) { confirmingDisconnect = v; },
 		get confirmingHostDisable() { return confirmingHostDisable; },
@@ -1433,61 +1304,43 @@ test('AIConnection stages inline confirmations for personal disconnect and host 
 		get hostBusy() { return hostBusy; },
 		get hostError() { return hostError; },
 		setHost
-	});
-` +
-		rawAiSource.slice(aiInstanceEnd);
+	});`,
+		'src/lib/components/AIConnection.svelte'
+	);
 
 	// 1. Verify rendered SSR banners and focusHandoff target/fallback contracts in AIConnection.svelte
-	const ssrFocusTargets: Array<Record<string, unknown>> = [];
-	const aiSsrJs = ts.transpileModule(
-		compile(hookedAiSource, {
-			filename: 'src/lib/components/AIConnection.svelte',
-			generate: 'server'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-	const aiSsrExports: { default?: any } = {};
-	const aiSsrModMap: Record<string, unknown> = {
-		svelte,
-		'svelte/internal/server': svelteServer,
-		'svelte/internal/disclose-version': {},
+	const aiVmAllowlist: Record<string, unknown> = {
 		'@lucide/svelte': iconProxy,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/focus.ts': focusMod,
 		'#lib/form-validation.ts': formValidationMod,
-		'#lib/motion.ts': { revealMotion: () => ({}) },
-		'./FormField.svelte': { __esModule: true, default: noopComponent },
-		'./HostAIDefault.svelte': { __esModule: true, default: noopComponent },
-		'./SearchPicker.svelte': { __esModule: true, default: noopComponent }
+		'#lib/identity-headers.ts': identityHeadersMod,
+		'#lib/motion.ts': defaultMotionStub,
+		'./FormField.svelte': noopComponentModule,
+		'./HostAIDefault.svelte': noopComponentModule,
+		'./SearchPicker.svelte': noopComponentModule
 	};
-	const aiSsrSandbox: Record<string, unknown> = {
-		exports: aiSsrExports,
-		require: (id: string) => {
-			if (id in aiSsrModMap) return aiSsrModMap[id];
-			throw new Error(`Unexpected AIConnection SSR module ${id}`);
+	let ssrHook:
+		((ai: { confirmingDisconnect: boolean; confirmingHostDisable: boolean }) => void) | undefined;
+	const AiSsrComponent = loadSvelteServerComponent(
+		compileSvelteServer(hookedAiSource, 'src/lib/components/AIConnection.svelte'),
+		aiVmAllowlist,
+		{
+			__onAIConnectionTestInit: (ai: {
+				confirmingDisconnect: boolean;
+				confirmingHostDisable: boolean;
+			}) => {
+				ssrHook?.(ai);
+			}
 		},
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error
-	};
-	aiSsrSandbox.globalThis = aiSsrSandbox;
-	runInNewContext(aiSsrJs, aiSsrSandbox);
-	const { render } = nodeRequire('svelte/server') as typeof import('svelte/server');
+		'src/lib/components/AIConnection.svelte'
+	);
 
-	aiSsrSandbox.__onAIConnectionTestInit = (ai: {
-		confirmingDisconnect: boolean;
-		confirmingHostDisable: boolean;
-	}) => {
+	ssrHook = (ai) => {
 		ai.confirmingDisconnect = true;
 		ai.confirmingHostDisable = true;
 	};
-	const stagedHtml = render(aiSsrExports.default, {
+	const stagedHtml = render(AiSsrComponent, {
 		props: {
 			preferences: {
 				...dataMod.createInitialState().preferences,
@@ -1524,7 +1377,7 @@ test('AIConnection stages inline confirmations for personal disconnect and host 
 			onsignin: () => {}
 		}
 	}).body;
-	aiSsrSandbox.__onAIConnectionTestInit = undefined;
+	ssrHook = undefined;
 	assert.match(stagedHtml, /class="unsynced-exit-confirm" role="status"/);
 	assert.match(
 		stagedHtml,
@@ -1550,18 +1403,8 @@ test('AIConnection stages inline confirmations for personal disconnect and host 
 		rawAiSource,
 		/within:\s*'\.connection-setup',\s*target:\s*'\.connection-actions button',\s*fallback:\s*'#ai-connection-heading'/
 	);
-	void ssrFocusTargets;
 
 	// 2. Reactive AIConnection script state resets confirmingDisconnect / confirmingHostDisable when props change and executes mutations on confirm
-	const aiScriptEnd = hookedAiSource.indexOf('</script>', aiInstanceStart) + '</script>'.length;
-	const aiClientJs = ts.transpileModule(
-		compile(hookedAiSource.slice(0, aiScriptEnd), {
-			filename: 'src/lib/components/AIConnection.svelte',
-			generate: 'client'
-		}).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-
 	type AIClientApi = {
 		confirmingDisconnect: boolean;
 		confirmingHostDisable: boolean;
@@ -1570,51 +1413,27 @@ test('AIConnection stages inline confirmations for personal disconnect and host 
 		setHost: (enabled: boolean) => Promise<void>;
 	};
 	let aiApi!: AIClientApi;
-	const aiClientExports: { default?: any } = {};
-	const aiClientModMap: Record<string, unknown> = {
-		svelte,
-		'svelte/internal/client': svelteClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': {},
-		'@lucide/svelte': iconProxy,
-		'#lib/ai-connections.ts': aiConnectionsMod,
-		'#lib/focus.ts': focusMod,
-		'#lib/form-validation.ts': formValidationMod,
-		'#lib/motion.ts': { revealMotion: () => ({}) },
-		'./FormField.svelte': { __esModule: true, default: noopComponent },
-		'./HostAIDefault.svelte': { __esModule: true, default: noopComponent },
-		'./SearchPicker.svelte': { __esModule: true, default: noopComponent }
-	};
-	const aiClientSandbox: Record<string, unknown> = {
-		exports: aiClientExports,
-		require: (id: string) => {
-			if (id in aiClientModMap) return aiClientModMap[id];
-			throw new Error(`Unexpected AIConnection client module ${id}`);
-		},
-		fetch: async (url: string, init?: RequestInit) => {
-			const body = init?.body
-				? (JSON.parse(String(init.body)) as Record<string, unknown>)
-				: undefined;
-			hostPayloads.push(body ?? {});
-			if (failHostDisable) return jsonResponse({ error: failHostDisable }, 500);
-			hostState = body?.model ? { model: String(body.model) } : null;
-			return jsonResponse({ ok: true, host: hostState });
-		},
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error
-	};
-	aiClientSandbox.globalThis = aiClientSandbox;
-	aiClientSandbox.__onAIConnectionTestInit = (captured: AIClientApi) => {
-		aiApi = captured;
-	};
-	runInNewContext(aiClientJs, aiClientSandbox);
+	const AiClientComponent = loadSvelteClientComponent(
+		compileSvelteClientScript(hookedAiSource, 'src/lib/components/AIConnection.svelte'),
+		{
+			label: 'src/lib/components/AIConnection.svelte',
+			allowlist: aiVmAllowlist,
+			globals: {
+				__onAIConnectionTestInit: (captured: AIClientApi) => {
+					aiApi = captured;
+				},
+				fetch: async (_url: string, init?: RequestInit) => {
+					const body = init?.body
+						? (JSON.parse(String(init.body)) as Record<string, unknown>)
+						: undefined;
+					hostPayloads.push(body ?? {});
+					if (failHostDisable) return jsonResponse({ error: failHostDisable }, 500);
+					hostState = body?.model ? { model: String(body.model) } : null;
+					return jsonResponse({ ok: true, host: hostState });
+				}
+			}
+		}
+	);
 
 	harness.api.user = TEST_USER;
 	harness.api.modal = 'settings';
@@ -1631,8 +1450,8 @@ test('AIConnection stages inline confirmations for personal disconnect and host 
 	harness.api.kitchen.preferences.reasoning = { effort: 'high' };
 	harness.api.kitchen.preferences.usePersonalAI = true;
 
-	const svelteInternal = nodeRequire('svelte/internal/client') as {
-		proxy: <T>(v: T) => T;
+	const svelteInternal = svelteClient as unknown as {
+		proxy: <T extends object>(v: T) => T;
 		get: <T>(s: unknown) => T;
 		set: (s: unknown, v: unknown) => void;
 		state: <T>(v: T) => unknown;
@@ -1696,7 +1515,7 @@ test('AIConnection stages inline confirmations for personal disconnect and host 
 			onrefresh: () => void harness.api.refreshAISettings(),
 			onsignin: () => {}
 		};
-		aiClientExports.default({}, props);
+		AiClientComponent({}, props);
 	});
 	t.after(() => disposeAi());
 	svelteInternal.flush();

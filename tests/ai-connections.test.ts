@@ -323,6 +323,27 @@ test('buildAIPayload scopes task-required fields per action and signals default 
 		recipe: rated
 	});
 
+	const derivedChatGPTPayload = buildAIPayload('nutrition', {
+		preferences: {
+			...prefs,
+			provider: 'chatgpt',
+			model: 'gpt-5-codex',
+			chatgptAccountId: 'acct-stale'
+		},
+		apiKey: 'unused-api-key',
+		connectionId: 'acct-derived-primary',
+		usePersonalAI: true,
+		extra: { recipe: rated }
+	});
+	assert.deepEqual(derivedChatGPTPayload, {
+		action: 'nutrition',
+		usePersonalAI: true,
+		connectionId: 'acct-derived-primary',
+		provider: 'chatgpt',
+		model: 'gpt-5-codex',
+		recipe: rated
+	});
+
 	assert.equal(parseRetryAfter('45'), 45);
 	assert.equal(parseRetryAfter('Thu, 01 Jan 1970 00:02:00 GMT', 0), 120);
 	assert.equal(formatRetryWait(45), '45 seconds');
