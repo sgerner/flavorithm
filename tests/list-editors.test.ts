@@ -829,3 +829,39 @@ test('+page.svelte auto-saves pantryDraft on startPantryEdit row switch and befo
 		cleanup();
 	}
 });
+
+test('shoppingSourceLabel formats concise meal-plan date spans and recipe titles with safe fallbacks', () => {
+	const recipes = [
+		{ id: 'r-orzo', title: 'Lemon Chickpea Orzo' },
+		{ id: 'r-blank', title: '   ' }
+	];
+	assert.equal(listEditorsMod.shoppingSourceLabel(undefined, recipes), 'Added by you');
+	assert.equal(
+		listEditorsMod.shoppingSourceLabel('week:2026-12-07', recipes),
+		'Meal plan · Dec 7 to 13'
+	);
+	assert.equal(
+		listEditorsMod.shoppingSourceLabel('range:2026-12-05..2026-12-05', recipes),
+		'Meal plan · Dec 5'
+	);
+	assert.equal(
+		listEditorsMod.shoppingSourceLabel('range:2026-12-07..2026-12-13', recipes),
+		'Meal plan · Dec 7 to 13'
+	);
+	assert.equal(
+		listEditorsMod.shoppingSourceLabel('range:2026-11-29..2026-12-03', recipes),
+		'Meal plan · Nov 29 to Dec 3'
+	);
+	assert.equal(
+		listEditorsMod.shoppingSourceLabel('range:2026-12-28..2027-01-03', recipes),
+		'Meal plan · Dec 28 to Jan 3'
+	);
+	assert.equal(listEditorsMod.shoppingSourceLabel('week:invalid', recipes), 'Meal plan');
+	assert.equal(
+		listEditorsMod.shoppingSourceLabel('recipe:r-orzo', recipes),
+		'Recipe · Lemon Chickpea Orzo'
+	);
+	assert.equal(listEditorsMod.shoppingSourceLabel('recipe:r-blank', recipes), 'Recipe');
+	assert.equal(listEditorsMod.shoppingSourceLabel('recipe:missing', recipes), 'Recipe');
+	assert.equal(listEditorsMod.shoppingSourceLabel('recipe:r-orzo'), 'Recipe');
+});

@@ -6907,13 +6907,19 @@ test('overlapping range:* scopes keep separate identities from week:* and recipe
 		1
 	);
 
-	let movedAllOut = upsertMeal(
+	let movedFirstOut = upsertMeal(
 		withPartialChecked,
 		{ id: 'm-fri', date: '2026-10-30', slot: 'Dinner', recipeId: 'risotto', servings: 2 },
 		now
 	);
-	movedAllOut = upsertMeal(
-		movedAllOut,
+	// Moving m-fri out while range B still had an unchecked row did not synthesize week:2026-10-26;
+	// range B is now checked-only (covered by rangeB-checked), so subsequent upsertMeal unlocks weekly sync!
+	assert.equal(
+		movedFirstOut.shopping.some((i) => i.sourceKey?.startsWith('week:')),
+		false
+	);
+	const movedAllOut = upsertMeal(
+		movedFirstOut,
 		{ id: 'm-tue-next', date: '2026-10-31', slot: 'Dinner', recipeId: 'soup', servings: 2 },
 		now
 	);
@@ -6938,8 +6944,8 @@ test('overlapping range:* scopes keep separate identities from week:* and recipe
 		1
 	);
 	assert.equal(
-		movedAllOut.shopping.some((i) => i.sourceKey?.startsWith('week:')),
-		false
+		movedAllOut.shopping.find((i) => i.sourceKey === 'week:2026-10-26' && !i.checked)?.quantity,
+		2
 	);
 });
 
@@ -6982,7 +6988,12 @@ test('refreshMealPlanScopes skips checked-only historical range:* scopes, clears
 		initial
 	);
 
-	const allScopes = [...activeMealPlanScopes(initial.shopping), activeRange];
+	assert.deepEqual(activeMealPlanScopes(initial.shopping), [staleEmptyRange]);
+	const allScopes = [
+		...historicalRanges.map((item) => item.sourceKey!),
+		...activeMealPlanScopes(initial.shopping),
+		activeRange
+	];
 	assert.equal(new Set(allScopes).size, 42);
 	const refreshed = refreshMealPlanScopes(initial, allScopes, now);
 
@@ -7276,7 +7287,7 @@ test('deriveShoppingItemAttribution, listShoppingSourceScopes, and source filter
 			startDate: '2026-12-07',
 			endDate: '2026-12-13'
 		}),
-		'Week of Dec 7'
+		'Dec 7 to 13'
 	);
 	assert.equal(
 		formatMealPlanScopeDateLabel({
@@ -7284,7 +7295,7 @@ test('deriveShoppingItemAttribution, listShoppingSourceScopes, and source filter
 			startDate: '2026-12-05',
 			endDate: '2026-12-08'
 		}),
-		'Dec 5 – Dec 8'
+		'Dec 5 to 8'
 	);
 	assert.equal(
 		formatMealPlanScopeDateLabel({
@@ -7366,8 +7377,8 @@ test('deriveShoppingItemAttribution, listShoppingSourceScopes, and source filter
 			kind: 'meal-plan',
 			sourceKey: 'week:2026-12-07',
 			scopeKind: 'week',
-			dateLabel: 'Week of Dec 7',
-			label: 'Week of Dec 7 · From Lemon chickpea orzo, Garlic greens',
+			dateLabel: 'Dec 7 to 13',
+			label: 'Meal plan · Dec 7 to 13 · From Lemon chickpea orzo, Garlic greens',
 			dishes: [
 				{ id: 'r-orzo', title: 'Lemon chickpea orzo', servings: 3 },
 				{ id: 'r-greens', title: 'Garlic greens', servings: 4 }
@@ -7381,9 +7392,9 @@ test('deriveShoppingItemAttribution, listShoppingSourceScopes, and source filter
 		['r-orzo', 'r-greens']
 	);
 
-	// 4. Inline-renamed row, checked weekly row, and cooked-meal week all fall back cleanly to Meal plan · Week of <date>
+	// 4. Inline-renamed row, checked weekly row, and cooked-meal week all fall back cleanly to Meal plan · <span>
 	for (const fallbackItem of [items[6]!, items[7]!, items[9]!]) {
-		const expectedDate = fallbackItem.id === 'cooked-week' ? 'Week of Dec 14' : 'Week of Dec 7';
+		const expectedDate = fallbackItem.id === 'cooked-week' ? 'Dec 14 to 20' : 'Dec 7 to 13';
 		const attr = deriveShoppingItemAttribution(
 			fallbackItem,
 			recipesById,
@@ -7402,8 +7413,8 @@ test('deriveShoppingItemAttribution, listShoppingSourceScopes, and source filter
 			kind: 'meal-plan',
 			sourceKey: 'range:2026-12-05..2026-12-06',
 			scopeKind: 'range',
-			dateLabel: 'Dec 5 – Dec 6',
-			label: 'Dec 5 – Dec 6 · From Lemon chickpea orzo',
+			dateLabel: 'Dec 5 to 6',
+			label: 'Meal plan · Dec 5 to 6 · From Lemon chickpea orzo',
 			dishes: [{ id: 'r-orzo', title: 'Lemon chickpea orzo' }]
 		}
 	);
@@ -7432,21 +7443,21 @@ test('deriveShoppingItemAttribution, listShoppingSourceScopes, and source filter
 			{ key: 'all', shortLabel: 'All', count: 10, uncheckedCount: 9, clearable: false },
 			{
 				key: 'range:2026-12-05..2026-12-06',
-				shortLabel: 'Dec 5 – Dec 6',
+				shortLabel: 'Dec 5 to 6',
 				count: 1,
 				uncheckedCount: 1,
 				clearable: true
 			},
 			{
 				key: 'week:2026-12-07',
-				shortLabel: 'Week of Dec 7',
+				shortLabel: 'Dec 7 to 13',
 				count: 4,
 				uncheckedCount: 3,
 				clearable: true
 			},
 			{
 				key: 'week:2026-12-14',
-				shortLabel: 'Week of Dec 14',
+				shortLabel: 'Dec 14 to 20',
 				count: 1,
 				uncheckedCount: 1,
 				clearable: true
@@ -7554,7 +7565,7 @@ test('+page.svelte shopping attribution links open RecipeDetail without toggling
 	assert.match(ssrAll.html, /id="shopping-source-select"/);
 	assert.match(ssrAll.html, /aria-label="Filter shopping list by source"/);
 	assert.match(ssrAll.html, /Source: All \(6\)/);
-	assert.match(ssrAll.html, /Source: Week of Dec 7 \(2\)/);
+	assert.match(ssrAll.html, /Source: Dec 7 to 13 \(2\)/);
 	assert.match(ssrAll.html, /Source: Lemon chickpea orzo \(3\)/);
 	assert.match(ssrAll.html, /Source: Added by you \(1\)/);
 	assert.doesNotMatch(ssrAll.html, />Clear scope</);
@@ -7570,7 +7581,7 @@ test('+page.svelte shopping attribution links open RecipeDetail without toggling
 	);
 	assert.match(ssrAll.html, /aria-label="Lemon chickpea orzo, for lemon"/);
 	assert.match(ssrAll.html, /aria-label="Tuscan white bean soup, for baby spinach"/);
-	assert.match(ssrAll.html, /Meal plan · Week of Dec 7/);
+	assert.match(ssrAll.html, /Meal plan · Dec 7 to 13/);
 	assert.match(ssrAll.html, /Added by you/);
 
 	const ssrScoped = renderShoppingHtml((api) => {
@@ -9631,4 +9642,142 @@ test('+page.svelte pantry and shopping mutations share undo snapshots and reject
 		harness.dispose();
 		statusMod.resetStatus();
 	}
+});
+
+test('shopForScope, resolvePlannerDefaultShoppingWindow, checked-only unlock, and deriveMealPlanScopeBarState maintain one active meal-plan window', () => {
+	const now = new Date('2026-12-05T12:00:00Z');
+	const stew = recipe({
+		id: 'stew',
+		title: 'Winter Stew',
+		servings: 2,
+		ingredients: [{ name: 'carrot', quantity: 3, unit: 'each' }]
+	});
+	const sideSalad = recipe({
+		id: 'salad',
+		title: 'Citrus Salad',
+		servings: 2,
+		ingredients: [{ name: 'carrot', quantity: 2, unit: 'each' }]
+	});
+
+	// 1. Scheduling meals in two weeks creates week:* rows, then shopForScope replaces prior unchecked week:* and range:* rows while preserving recipe:*, manual, and checked rows
+	let current = state({
+		recipes: [stew, sideSalad],
+		pantry: [pantry('carrot', 2, 'each')],
+		meals: [],
+		shopping: [
+			shopping('manual-bread', 'sourdough', 1, 'loaf', false),
+			shopping('recipe-salad', 'carrot', 2, 'each', false, 'recipe:salad'),
+			shopping('checked-prior', 'olive oil', 1, 'bottle', true, 'range:2026-11-20..2026-11-24')
+		]
+	});
+	current = upsertMeal(
+		current,
+		{ id: 'm-sun', date: '2026-12-06', slot: 'Dinner', recipeId: 'stew', servings: 2 },
+		now
+	);
+	current = upsertMeal(
+		current,
+		{ id: 'm-thu', date: '2026-12-10', slot: 'Dinner', recipeId: 'stew', servings: 2 },
+		now
+	);
+	assert.deepEqual(activeMealPlanScopes(current.shopping), ['week:2026-11-30', 'week:2026-12-07']);
+
+	// Consolidate uncompleted planned meals from today onward (2026-12-05..2026-12-10) when no unchecked custom range exists
+	const defaultWindow = workflowsMod.resolvePlannerDefaultShoppingWindow(
+		current,
+		'2026-11-30',
+		'2026-12-06',
+		'2026-12-05'
+	);
+	assert.deepEqual(defaultWindow, {
+		startDate: '2026-12-05',
+		endDate: '2026-12-10',
+		sourceKey: 'range:2026-12-05..2026-12-10'
+	});
+
+	const consolidatedAdditions = buildShoppingList(
+		current.recipes,
+		current.pantry,
+		current.meals,
+		now
+	);
+	const activated = workflowsMod.shopForScope(
+		current.shopping,
+		consolidatedAdditions,
+		defaultWindow.sourceKey
+	);
+	current = { ...current, shopping: activated.shopping };
+
+	assert.deepEqual(activeMealPlanScopes(current.shopping), ['range:2026-12-05..2026-12-10']);
+	// Single-pass pantry deduction: (3 + 3) - 2 = 4 carrots, zero leftover week:* rows
+	assert.equal(
+		current.shopping.filter((i) => !i.checked && i.sourceKey?.startsWith('week:')).length,
+		0
+	);
+	assert.equal(
+		current.shopping.find((i) => !i.checked && i.sourceKey === 'range:2026-12-05..2026-12-10')
+			?.quantity,
+		4
+	);
+	assert.ok(current.shopping.some((i) => i.id === 'recipe-salad' && !i.checked));
+	assert.ok(current.shopping.some((i) => i.id === 'manual-bread' && !i.checked));
+	assert.ok(current.shopping.some((i) => i.id === 'checked-prior' && i.checked));
+
+	// 2. Switching to a narrower custom range replaces prior unchecked range:* rows and surfaces one-tap scope-bar expansion for outside meal
+	const narrowMeals = current.meals.filter((m) => m.date <= '2026-12-06');
+	const narrowShop = workflowsMod.shopForScope(
+		current.shopping,
+		buildShoppingList(current.recipes, current.pantry, narrowMeals, now),
+		'range:2026-12-05..2026-12-06'
+	);
+	current = { ...current, shopping: narrowShop.shopping };
+	assert.deepEqual(activeMealPlanScopes(current.shopping), ['range:2026-12-05..2026-12-06']);
+	assert.equal(
+		current.shopping.find((i) => !i.checked && i.sourceKey === 'range:2026-12-05..2026-12-06')
+			?.quantity,
+		1
+	);
+
+	const barWithExpansion = workflowsMod.deriveMealPlanScopeBarState(
+		current.shopping,
+		current.meals,
+		'2026-12-05'
+	);
+	assert.equal(barWithExpansion.activeScope?.dateLabel, 'Dec 5 to 6');
+	assert.deepEqual(barWithExpansion.expansion, {
+		startDate: '2026-12-05',
+		endDate: '2026-12-10',
+		sourceKey: 'range:2026-12-05..2026-12-10',
+		dateLabel: 'Dec 5 to 10',
+		outsideMealCount: 1
+	});
+
+	// 3. Checking off all rows in range:2026-12-05..2026-12-06 unlocks upsertMeal to sync newly scheduled meals
+	current = {
+		...current,
+		shopping: current.shopping.map((item) =>
+			item.sourceKey === 'range:2026-12-05..2026-12-06' ? { ...item, checked: true } : item
+		)
+	};
+	assert.deepEqual(activeMealPlanScopes(current.shopping), []);
+	const afterPostCheckoffMeal = upsertMeal(
+		current,
+		{ id: 'm-fri-next', date: '2026-12-11', slot: 'Dinner', recipeId: 'salad', servings: 2 },
+		now
+	);
+	assert.equal(
+		afterPostCheckoffMeal.shopping.find((i) => i.sourceKey === 'week:2026-12-07' && !i.checked)
+			?.quantity,
+		3
+	);
+
+	// 4. Cross-month and cross-year concise date span formatting
+	assert.equal(
+		formatMealPlanScopeDateLabel({ startDate: '2026-12-29', endDate: '2027-01-03' }),
+		'Dec 29 to Jan 3'
+	);
+	assert.equal(
+		formatMealPlanScopeDateLabel({ startDate: '2026-11-29', endDate: '2026-12-03' }),
+		'Nov 29 to Dec 3'
+	);
 });

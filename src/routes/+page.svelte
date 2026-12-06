@@ -177,6 +177,7 @@
 		deleteRecipe,
 		deleteShoppingItem,
 		deleteShoppingRow,
+		deriveMealPlanScopeBarState,
 		deriveShoppingItemAttribution,
 		expiryStatus,
 		filterPantryItems,
@@ -205,6 +206,7 @@
 		refreshMealPlanScope,
 		reconcileSavedRecipe,
 		refreshMealPlanScopes,
+		resolvePlannerDefaultShoppingWindow,
 		resolveShoppingFilter,
 		resolveShoppingSourceFilter,
 		restockDepletedPantryItems,
@@ -239,7 +241,7 @@
 		pantryFocusSelectors,
 		resolveNextSurvivingRowId,
 		shoppingFocusSelectors,
-		shoppingSourceLabel,
+		shoppingSourceLabel as formatShoppingSourceLabel,
 		switchShoppingDraft,
 		type ShoppingDraftWithId
 	} from '#lib/list-editors.ts';
@@ -2410,6 +2412,19 @@
 		).length;
 	});
 	let recipesById = $derived(new Map(kitchen.recipes.map((recipe) => [recipe.id, recipe])));
+	let mealPlanScopeBar = $derived(
+		deriveMealPlanScopeBarState(kitchen.shopping, kitchen.meals, dateKey(new Date()))
+	);
+	let activeScopeBarPreset = $derived.by((): '' | PlannerRangePreset => {
+		const today = dateKey(new Date());
+		if (isShoppingPresetActive('upcoming', today)) return 'upcoming';
+		if (isShoppingPresetActive('next7', today)) return 'next7';
+		if (isShoppingPresetActive('visibleWeek', today)) return 'visibleWeek';
+		return '';
+	});
+	function shoppingSourceLabel(sourceKey?: string): string {
+		return formatShoppingSourceLabel(sourceKey, recipesById);
+	}
 	let shoppingSourceOptions = $derived(listShoppingSourceScopes(kitchen.shopping, recipesById));
 	let activeShoppingScopeOption = $derived(
 		shoppingSourceOptions.find((option) => option.key === shoppingSourceFilter) ??
@@ -2926,7 +2941,7 @@
 		const previousPantry = JSON.stringify(kitchen.pantry);
 		const customizedBefore = customizedMealPlanIds(kitchen.shopping);
 		kitchen = deleteMeal(kitchen, meal.id);
-		refreshActiveScopes(affectedMealPlanScopes(previousShopping, [removed.date]));
+		syncTrackedScopesWithActiveShopping();
 		pruneEditingShoppingState();
 		const retired = countRetiredIds(customizedBefore, kitchen.shopping);
 		const appliedMeals = JSON.stringify(kitchen.meals);
@@ -2955,7 +2970,7 @@
 					return;
 				}
 				kitchen = restored;
-				refreshActiveScopes();
+				syncTrackedScopesWithActiveShopping();
 			}
 			pruneEditingShoppingState();
 		});
@@ -2967,6 +2982,7 @@
 		const nextKitchen = reopenMeal(kitchen, current.id);
 		if (nextKitchen === kitchen) return;
 		kitchen = nextKitchen;
+		syncTrackedScopesWithActiveShopping();
 		const reopened = kitchen.meals.find((entry) => entry.id === previousMeal.id);
 		const appliedSnapshot: Meal | null = reopened
 			? (JSON.parse(JSON.stringify(reopened)) as Meal)
@@ -6140,9 +6156,24 @@
 	}
 	function trackMealPlanScope(sourceKey: string) {
 		const parsed = parseMealPlanScope(sourceKey);
-		if (parsed && !trackedScopes.includes(parsed.sourceKey)) {
-			trackedScopes = [...trackedScopes, parsed.sourceKey];
+		if (parsed) {
+			const active = activeMealPlanScopes(kitchen.shopping);
+			trackedScopes = active.length > 0 ? active : [parsed.sourceKey];
 		}
+	}
+	function syncTrackedScopesWithActiveShopping() {
+		const active = activeMealPlanScopes(kitchen.shopping);
+		if (active.length > 0) {
+			trackedScopes = active;
+			return;
+		}
+		trackedScopes = trackedScopes.filter(
+			(key) =>
+				parseMealPlanScope(key)?.kind === 'range' &&
+				!kitchen.shopping.some(
+					(item) => item.checked && parseMealPlanScope(item.sourceKey)?.sourceKey === key
+				)
+		);
 	}
 	function weekOffsetForDate(value: string, today = new Date()) {
 		const start = weekStartForDate(value);
@@ -6449,6 +6480,7 @@
 		const impactedMealCount = kitchen.meals.filter((meal) => meal.recipeId === recipe.id).length;
 		const closingSelected = selectedId === recipe.id;
 		kitchen = deleteRecipe(kitchen, recipe.id);
+		syncTrackedScopesWithActiveShopping();
 		pruneEditingShoppingState();
 		if (closingSelected) {
 			detailReturnFocus = null;
@@ -6490,6 +6522,9 @@
 		kitchen.shopping = reconcileShoppingList(kitchen.shopping, [], clearedScopeKey, {
 			resetEdits: true
 		});
+		if (parseMealPlanScope(clearedScopeKey)) {
+			trackedScopes = trackedScopes.filter((scopeKey) => scopeKey !== clearedScopeKey);
+		}
 		pruneEditingShoppingState();
 		const appliedShopping = JSON.stringify(kitchen.shopping);
 		notify(
@@ -6587,11 +6622,11 @@
 			return;
 		}
 		commitInlineEdits();
-		trackMealPlanScope(sourceKey);
 		setDismissedShopping(clearScopeDismissals(kitchen.dismissedShopping, sourceKey));
 		const additions = buildShoppingList(items, kitchen.pantry, meals, now);
 		const { shopping, uncheckedCount } = shopForScope(kitchen.shopping, additions, sourceKey);
 		kitchen.shopping = shopping;
+		trackMealPlanScope(sourceKey);
 		pruneEditingShoppingState();
 		if (page === 'planner') {
 			recordCalendarScroll();
@@ -6645,23 +6680,49 @@
 		}
 		if (!shoppingRangeStart || !shoppingRangeEnd) {
 			const todayKey = dateKey(now);
-			const initial = defaultPlannerShoppingRange(visibleWeekStart, visibleWeekEnd, todayKey);
-			shoppingRangeStart = initial.startDate;
-			shoppingRangeEnd = initial.endDate;
-			shoppingRangePreset =
-				todayKey >= visibleWeekStart && todayKey <= visibleWeekEnd ? 'upcoming' : 'visibleWeek';
+			const activeBar = deriveMealPlanScopeBarState(kitchen.shopping, kitchen.meals, todayKey);
+			if (page === 'shopping' && activeBar.activeScope) {
+				shoppingRangeStart = activeBar.activeScope.startDate;
+				shoppingRangeEnd = activeBar.activeScope.endDate;
+				shoppingRangePreset = '';
+			} else {
+				const initial = defaultPlannerShoppingRange(visibleWeekStart, visibleWeekEnd, todayKey);
+				shoppingRangeStart = initial.startDate;
+				shoppingRangeEnd = initial.endDate;
+				shoppingRangePreset =
+					todayKey >= visibleWeekStart && todayKey <= visibleWeekEnd ? 'upcoming' : 'visibleWeek';
+			}
 		}
 		shoppingRangeError = '';
 		shoppingRangeOpen = true;
 	}
+	function expandActiveShoppingRange(now: Date = new Date()) {
+		const currentBar = deriveMealPlanScopeBarState(kitchen.shopping, kitchen.meals, dateKey(now));
+		const target = currentBar.expansion;
+		if (!target) return;
+		const meals = kitchen.meals.filter(
+			(m) => !m.completedAt && m.date >= target.startDate && m.date <= target.endDate
+		);
+		shoppingRangeOpen = false;
+		shoppingRangeError = '';
+		shoppingRangeStart = target.startDate;
+		shoppingRangeEnd = target.endDate;
+		shoppingRangePreset = '';
+		shoppingFor(
+			kitchen.recipes.filter((r) => meals.some((m) => m.recipeId === r.id)),
+			meals,
+			target.sourceKey,
+			now
+		);
+	}
 	function shopPlannerDefault(now: Date = new Date()) {
 		const todayKey = dateKey(now);
-		const { startDate, endDate } = defaultPlannerShoppingRange(
+		const { startDate, endDate, sourceKey } = resolvePlannerDefaultShoppingWindow(
+			kitchen,
 			visibleWeekStart,
 			visibleWeekEnd,
 			todayKey
 		);
-		const sourceKey = formatRangeScopeKey(startDate, endDate);
 		const meals = kitchen.meals.filter(
 			(m) => !m.completedAt && m.date >= startDate && m.date <= endDate
 		);
@@ -6764,7 +6825,7 @@
 			const currentTitle =
 				kitchen.recipes.find((item) => item.id === recipe.id)?.title ?? recipe.title;
 			kitchen = result.state;
-			refreshActiveScopes();
+			syncTrackedScopesWithActiveShopping();
 			const savedMeal = kitchen.meals.find((entry) => entry.id === created.id);
 			const appliedSnapshot: Meal | null = savedMeal ? { ...$state.snapshot(savedMeal) } : null;
 			finishScheduledMeal(scheduledDate);
@@ -6772,7 +6833,7 @@
 				const restored = undoScheduledMeal(kitchen, appliedSnapshot);
 				if (restored) {
 					kitchen = restored;
-					refreshActiveScopes();
+					syncTrackedScopesWithActiveShopping();
 					pruneEditingShoppingState();
 				} else {
 					notify(MEAL_PLAN_CHANGED_MESSAGE);
@@ -6874,7 +6935,7 @@
 		}
 		formSubmitted = false;
 		kitchen = result.state;
-		refreshActiveScopes(affectedMealPlanScopes(previousShopping, [previousMeal.date, updatedDate]));
+		syncTrackedScopesWithActiveShopping();
 		const savedMeal = kitchen.meals.find((item) => item.id === previousMeal.id);
 		const appliedSnapshot: Meal | null = savedMeal ? { ...$state.snapshot(savedMeal) } : null;
 		const appliedMeals = JSON.stringify(kitchen.meals);
@@ -6898,7 +6959,7 @@
 					trackedScopes = activeMealPlanScopes(previousShopping);
 				} else {
 					kitchen = restored;
-					refreshActiveScopes();
+					syncTrackedScopesWithActiveShopping();
 				}
 				pruneEditingShoppingState();
 				weekOffset = weekOffsetForDate(previousMeal.date);
@@ -7025,9 +7086,9 @@
 			if (result.status !== 'cooked') return;
 			formSubmitted = false;
 			kitchen = result.state;
+			syncTrackedScopesWithActiveShopping();
 		} else if (mealToComplete) {
 			formSubmitted = false;
-			const previousShopping = kitchen.shopping;
 			let nextKitchen = kitchen;
 			if (mealToComplete.servings !== targetServings) {
 				nextKitchen = upsertMeal(
@@ -7041,7 +7102,7 @@
 				deductPantry,
 				leftoverServings: Math.round(leftoverServings as number)
 			});
-			refreshActiveScopes(affectedMealPlanScopes(previousShopping, [mealToComplete.date]));
+			syncTrackedScopesWithActiveShopping();
 		} else {
 			formSubmitted = false;
 			try {
@@ -7829,7 +7890,7 @@
 		} else if (result.dismissed === 'pantryDraft') {
 			e.preventDefault?.();
 			void cancelPantryEdit();
-		} else if (page === 'planner' && shoppingRangeOpen) {
+		} else if ((page === 'planner' || page === 'shopping') && shoppingRangeOpen) {
 			e.preventDefault?.();
 			closeShoppingRangePicker(true);
 		} else if (activeToast) {
@@ -9456,7 +9517,7 @@
 							class="secondary"
 							class:active={shoppingRangeOpen}
 							aria-expanded={shoppingRangeOpen}
-							aria-controls="planner-shopping-range"
+							aria-controls={shoppingRangeOpen ? 'planner-shopping-range' : undefined}
 							bind:this={shoppingRangeToggleEl}
 							onclick={() => toggleShoppingRangePicker()}
 							><CalendarDays size={17} /> Date range</button
@@ -9777,6 +9838,23 @@
 					onSelectSource={selectShoppingSourceFilter}
 					onClearScope={clearActiveShoppingScope}
 					onOpenAttributionRecipe={openShoppingAttributionRecipe}
+					scopeBar={mealPlanScopeBar}
+					scopeRangeOpen={shoppingRangeOpen}
+					bind:scopeRangeStart={shoppingRangeStart}
+					bind:scopeRangeEnd={shoppingRangeEnd}
+					scopeRangeError={shoppingRangeError}
+					scopeRangeMealCount={shoppingRangeMealCount}
+					bind:scopeRangeToggleEl={shoppingRangeToggleEl}
+					activeScopePreset={activeScopeBarPreset}
+					onToggleScopePicker={() => toggleShoppingRangePicker()}
+					onCloseScopePicker={(restoreFocus) => closeShoppingRangePicker(restoreFocus)}
+					onApplyScopePreset={(preset) => applyShoppingRangePreset(preset)}
+					onScopeDateInput={() => {
+						shoppingRangePreset = '';
+						shoppingRangeError = '';
+					}}
+					onSubmitScopeRange={(e) => submitShoppingRange(e)}
+					onExpandScopeRange={() => expandActiveShoppingRange()}
 				/>
 			{/if}
 		</div>

@@ -2928,7 +2928,7 @@ function mergeKitchenStatesDetailed(
 				const parsed = parseValidMealPlanScope(item.sourceKey);
 				if (parsed) {
 					affectedScopes.add(parsed.sourceKey);
-					if (parsed.kind === 'range') hasRangeScope = true;
+					if (!item.checked && parsed.kind === 'range') hasRangeScope = true;
 				}
 			}
 			const localPlanningChanged =

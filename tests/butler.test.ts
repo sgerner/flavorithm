@@ -2474,15 +2474,15 @@ test('shopping.generate validates custom date ranges (1..31 days), preserves JSO
 	assert.equal(crossWeek.shopping[0].sourceKey, 'range:2026-10-24..2026-10-29');
 	assert.equal(crossWeek.shopping[0].quantity, 4); // (3 + 3) - 2 = 4
 
-	// Default omitted-date shopping.generate when shopping is empty starts at today (2026-10-24..2026-10-25), excluding Tuesday
+	// Default omitted-date shopping.generate when no unchecked custom range exists consolidates uncompleted meals from today onward (2026-10-24..2026-10-29), excluding Tuesday
 	const defaultToday = applyButlerCommands(
 		current,
 		[{ type: 'shopping.generate' }],
 		saturdayNow
 	).state;
 	assert.equal(defaultToday.shopping.length, 1);
-	assert.equal(defaultToday.shopping[0].sourceKey, 'range:2026-10-24..2026-10-25');
-	assert.equal(defaultToday.shopping[0].quantity, 1); // 3 - 2 = 1 (tue-skipped excluded!)
+	assert.equal(defaultToday.shopping[0].sourceKey, 'range:2026-10-24..2026-10-29');
+	assert.equal(defaultToday.shopping[0].quantity, 4); // (3 + 3) - 2 = 4 (tue-skipped excluded!)
 
 	// shopping.delete on a checked range:* row reconciles the range scope
 	const checkedItem = { ...crossWeek.shopping[0], quantity: 2, checked: true };
@@ -2512,7 +2512,7 @@ test('shopping.generate validates custom date ranges (1..31 days), preserves JSO
 		6
 	);
 
-	// Overlapping range:* scopes stay independent from week:* and recipe:* scopes, and moving a meal out of an active range shrinks it without synthesizing week:*
+	// Activating a new range:* via shopping.generate replaces prior unchecked meal-plan rows while keeping checked purchases, recipe:* scopes, and manual items intact
 	const overlapping = applyButlerCommands(
 		{
 			...crossWeek,
@@ -2547,9 +2547,8 @@ test('shopping.generate validates custom date ranges (1..31 days), preserves JSO
 		saturdayNow
 	).state;
 	assert.equal(
-		overlapping.shopping.find((i) => i.sourceKey === 'range:2026-10-24..2026-10-29' && !i.checked)
-			?.quantity,
-		4
+		overlapping.shopping.some((i) => i.sourceKey === 'range:2026-10-24..2026-10-29' && !i.checked),
+		false
 	);
 	assert.equal(
 		overlapping.shopping.find((i) => i.sourceKey === 'range:2026-10-23..2026-10-26' && !i.checked)
@@ -2561,6 +2560,7 @@ test('shopping.generate validates custom date ranges (1..31 days), preserves JSO
 		1
 	);
 
+	// Moving sat-dinner out of the active range:2026-10-23..2026-10-26 while it is still unchecked clears its unchecked row without synthesizing week:*
 	const movedSatOut = applyButlerCommands(
 		overlapping,
 		[
@@ -2577,19 +2577,9 @@ test('shopping.generate validates custom date ranges (1..31 days), preserves JSO
 		],
 		saturdayNow
 	).state;
-	// sat-dinner moved out of both ranges to uncovered 2026-10-31:
-	// - range:2026-10-23..2026-10-26 now has 0 meals -> unchecked row cleared
-	// - range:2026-10-24..2026-10-29 still has thu-dinner (3 - 2 = 1 carrot)
-	// - no week:* scope is synthesized for 2026-10-31
-	// - checked historical purchase, recipe:* item, and unscoped restock item remain intact
 	assert.equal(
 		movedSatOut.shopping.some((i) => i.sourceKey === 'range:2026-10-23..2026-10-26'),
 		false
-	);
-	assert.equal(
-		movedSatOut.shopping.find((i) => i.sourceKey === 'range:2026-10-24..2026-10-29' && !i.checked)
-			?.quantity,
-		1
 	);
 	assert.equal(
 		movedSatOut.shopping.some((i) => i.sourceKey?.startsWith('week:')),
@@ -5408,6 +5398,133 @@ test('applyButlerCommands preserves pinned shopping edits and restock floor meta
 	assert.equal('customized' in recalculatedLime, false);
 	assert.equal(
 		afterExplicitGenerate.shopping.filter((item) => /potato/i.test(item.name)).length,
+		1
+	);
+});
+
+test('shopping.generate replaces prior unchecked week:* and range:* rows with single pantry deduction and checked-off range:* unlocks meal.upsert sync', () => {
+	const saturdayNow = new Date('2026-12-05T12:00:00Z');
+	const curry = {
+		id: 'curry',
+		title: 'Chickpea Curry',
+		description: 'Warm spiced chickpeas',
+		image: '',
+		time: 30,
+		prepTime: 10,
+		cookTime: 20,
+		servings: 2,
+		difficulty: 'Easy' as const,
+		cuisine: 'Indian',
+		tags: [],
+		ingredients: [{ name: 'chickpeas', quantity: 2, unit: 'can' }],
+		steps: ['Simmer'],
+		nutrition: {
+			calories: 320,
+			fat: 8,
+			saturatedFat: 1,
+			sodium: 410,
+			carbs: 48,
+			fiber: 11,
+			sugar: 6,
+			protein: 14
+		},
+		saved: true
+	};
+	const base = createInitialState();
+	base.recipes = [curry];
+	base.pantry = [
+		{ id: 'p-chickpeas', name: 'chickpeas', quantity: 1, unit: 'can', category: 'Canned goods' }
+	];
+	base.meals = [];
+	base.shopping = [
+		{
+			id: 'rec-item',
+			name: 'chickpeas',
+			quantity: 2,
+			unit: 'can',
+			checked: false,
+			sourceKey: 'recipe:curry'
+		},
+		{
+			id: 'manual-item',
+			name: 'naan',
+			quantity: 4,
+			unit: 'each',
+			checked: false
+		},
+		{
+			id: 'checked-hist',
+			name: 'cumin',
+			quantity: 1,
+			unit: 'jar',
+			checked: true,
+			sourceKey: 'week:2026-11-23'
+		}
+	];
+
+	// Schedule two meals across two weeks -> creates two week:* scopes initially
+	const withTwoWeeks = applyButlerCommands(
+		base,
+		[
+			{
+				type: 'meal.upsert',
+				meal: { id: 'm-sun', date: '2026-12-06', slot: 'Dinner', recipeId: 'curry', servings: 2 }
+			},
+			{
+				type: 'meal.upsert',
+				meal: { id: 'm-wed', date: '2026-12-09', slot: 'Dinner', recipeId: 'curry', servings: 2 }
+			}
+		],
+		saturdayNow
+	).state;
+	assert.equal(
+		withTwoWeeks.shopping.filter((i) => !i.checked && i.sourceKey?.startsWith('week:')).length,
+		2
+	);
+
+	// Omitted-date shopping.generate consolidates from today onward into range:2026-12-05..2026-12-09, retiring both week:* scopes and deducting 1 can pantry stock once ((2 + 2) - 1 = 3)
+	const consolidated = applyButlerCommands(
+		withTwoWeeks,
+		[{ type: 'shopping.generate' }],
+		saturdayNow
+	).state;
+	assert.equal(
+		consolidated.shopping.some((i) => !i.checked && i.sourceKey?.startsWith('week:')),
+		false
+	);
+	const rangeRow = consolidated.shopping.find(
+		(i) => !i.checked && i.sourceKey === 'range:2026-12-05..2026-12-09'
+	);
+	assert.ok(rangeRow);
+	assert.equal(rangeRow.quantity, 3);
+	assert.ok(consolidated.shopping.some((i) => i.id === 'rec-item' && !i.checked));
+	assert.ok(consolidated.shopping.some((i) => i.id === 'manual-item' && !i.checked));
+	assert.ok(consolidated.shopping.some((i) => i.id === 'checked-hist' && i.checked));
+
+	// Check off all rows in range:2026-12-05..2026-12-09 via shopping.upsert, then schedule a new meal via meal.upsert -> syncs week:2026-12-14
+	const afterCheckoffAndNewMeal = applyButlerCommands(
+		consolidated,
+		[
+			{
+				type: 'shopping.upsert',
+				item: { ...rangeRow, checked: true }
+			},
+			{
+				type: 'meal.upsert',
+				meal: { id: 'm-mon-2', date: '2026-12-14', slot: 'Dinner', recipeId: 'curry', servings: 2 }
+			}
+		],
+		saturdayNow
+	).state;
+	assert.equal(
+		afterCheckoffAndNewMeal.shopping.find(
+			(i) => i.id === rangeRow.id && i.checked && i.sourceKey === 'range:2026-12-05..2026-12-09'
+		)?.quantity,
+		3
+	);
+	assert.equal(
+		afterCheckoffAndNewMeal.shopping.find((i) => !i.checked && i.sourceKey === 'week:2026-12-14')
+			?.quantity,
 		1
 	);
 });

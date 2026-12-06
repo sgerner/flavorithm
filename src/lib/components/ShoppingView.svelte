@@ -1,7 +1,16 @@
 <script lang="ts">
 	import { tick, type Snippet } from 'svelte';
 	import { flip } from 'svelte/animate';
-	import { ArrowRight, Check, Mic, Plus, Share2, ShoppingBasket, X } from '@lucide/svelte';
+	import {
+		ArrowRight,
+		CalendarDays,
+		Check,
+		Mic,
+		Plus,
+		Share2,
+		ShoppingBasket,
+		X
+	} from '@lucide/svelte';
 	import {
 		busyAction,
 		escapeSelectorValue,
@@ -13,12 +22,16 @@
 	import {
 		countRemainingShoppingItems,
 		deleteShoppingItem,
+		deriveMealPlanScopeBarState,
 		filterShoppingItems,
+		MAX_SHOPPING_RANGE_DAYS,
 		normalizeShoppingItem,
 		revertShoppingItem,
 		resolveShoppingFilter,
 		restoreShoppingItem,
 		setShoppingItemChecked,
+		validateShoppingDateRange,
+		type MealPlanScopeBarState,
 		type ShoppingDishLink,
 		type ShoppingFilter,
 		type ShoppingItemAttribution,
@@ -75,7 +88,21 @@
 		onCancelEdit,
 		onSelectSource,
 		onClearScope,
-		onOpenAttributionRecipe
+		onOpenAttributionRecipe,
+		scopeBar: scopeBarInput,
+		scopeRangeOpen = false,
+		scopeRangeStart = $bindable(''),
+		scopeRangeEnd = $bindable(''),
+		scopeRangeError = '',
+		scopeRangeMealCount = 0,
+		scopeRangeToggleEl = $bindable<HTMLButtonElement | undefined>(undefined),
+		activeScopePreset = '',
+		onToggleScopePicker,
+		onCloseScopePicker,
+		onApplyScopePreset,
+		onScopeDateInput,
+		onSubmitScopeRange,
+		onExpandScopeRange
 	}: {
 		kitchen: AppState;
 		shoppingFilter?: ShoppingFilter;
@@ -120,6 +147,20 @@
 		onSelectSource?: (sourceKey: string) => void;
 		onClearScope?: () => void;
 		onOpenAttributionRecipe?: (dish: ShoppingDishLink) => void;
+		scopeBar?: MealPlanScopeBarState;
+		scopeRangeOpen?: boolean;
+		scopeRangeStart?: string;
+		scopeRangeEnd?: string;
+		scopeRangeError?: string;
+		scopeRangeMealCount?: number;
+		scopeRangeToggleEl?: HTMLButtonElement | undefined;
+		activeScopePreset?: '' | 'upcoming' | 'next7' | 'visibleWeek';
+		onToggleScopePicker?: () => void;
+		onCloseScopePicker?: (restoreFocus?: boolean) => void;
+		onApplyScopePreset?: (preset: 'upcoming' | 'next7' | 'visibleWeek') => void;
+		onScopeDateInput?: () => void;
+		onSubmitScopeRange?: (event?: SubmitEvent) => void;
+		onExpandScopeRange?: () => void;
 	} = $props();
 
 	let remainingShoppingCount = $derived(countRemainingShoppingItems(kitchen.shopping));
@@ -142,11 +183,34 @@
 		visibleShoppingRows ??
 			visibleShopping.map((item) => ({
 				item,
-				attribution: { kind: 'manual' as const, label: shoppingSourceLabel(), dishes: [] },
+				attribution: {
+					kind: 'manual' as const,
+					label: shoppingSourceLabel(item.sourceKey, kitchen.recipes),
+					dishes: []
+				},
 				dishes: []
 			}))
 	);
 	let progressPercent = $derived(shoppingProgressPercent(checkedCount, kitchen.shopping.length));
+	let scopeBar = $derived(
+		scopeBarInput ?? deriveMealPlanScopeBarState(kitchen.shopping, kitchen.meals ?? [], '')
+	);
+	let showScopeBar = $derived(
+		Boolean(
+			scopeBar.activeScope ||
+			scopeBar.upcomingMealCount > 0 ||
+			scopeRangeOpen ||
+			onToggleScopePicker
+		)
+	);
+	let scopeRangeCheck = $derived(
+		scopeRangeStart || scopeRangeEnd
+			? validateShoppingDateRange(scopeRangeStart, scopeRangeEnd)
+			: null
+	);
+	let scopeRangeInvalid = $derived(
+		Boolean(scopeRangeError || (scopeRangeCheck && !scopeRangeCheck.ok))
+	);
 
 	function selectSource(sourceKey: string) {
 		if (onSelectSource) onSelectSource(sourceKey);
@@ -380,6 +444,130 @@
 					</div>{/if}
 			</div>
 		{/if}
+		{#if showScopeBar}
+			<div class="shopping-scope-bar" data-shopping-scope-bar>
+				<span class="shopping-scope-summary">
+					{#if scopeBar.activeScope}
+						Meal plan · <b>{scopeBar.activeScope.dateLabel}</b>
+					{:else if scopeBar.upcomingMealCount > 0}
+						Meal plan · {scopeBar.upcomingMealCount} planned {scopeBar.upcomingMealCount === 1
+							? 'meal'
+							: 'meals'}
+					{:else}
+						Meal plan · No active dates
+					{/if}
+				</span>
+				<div class="shopping-scope-bar-actions">
+					{#if scopeBar.expansion && onExpandScopeRange}
+						<button
+							type="button"
+							class="text-button shopping-scope-expand"
+							data-shopping-scope-expand
+							onclick={() => onExpandScopeRange()}
+							>Include {scopeBar.expansion.outsideMealCount}
+							{scopeBar.expansion.outsideMealCount === 1 ? 'meal' : 'meals'} ({scopeBar.expansion
+								.dateLabel})</button
+						>
+					{/if}
+					{#if onToggleScopePicker}
+						<button
+							type="button"
+							class="text-button shopping-scope-picker-toggle"
+							class:active={scopeRangeOpen}
+							aria-expanded={scopeRangeOpen}
+							aria-controls={scopeRangeOpen ? 'shopping-scope-range' : undefined}
+							bind:this={scopeRangeToggleEl}
+							onclick={() => onToggleScopePicker()}><CalendarDays size={15} /> Date range</button
+						>
+					{/if}
+				</div>
+			</div>
+			{#if scopeRangeOpen && onSubmitScopeRange}
+				<form
+					id="shopping-scope-range"
+					class="shopping-range-panel shopping-scope-range-panel"
+					aria-label="Meal plan shopping dates"
+					novalidate
+					onsubmit={(e) => onSubmitScopeRange(e)}
+					in:revealMotion={{ y: -6, duration: 180 }}
+				>
+					{#if onApplyScopePreset}
+						<div class="shopping-range-presets" role="group" aria-label="Quick date ranges">
+							<button
+								type="button"
+								class:active={activeScopePreset === 'upcoming'}
+								aria-pressed={activeScopePreset === 'upcoming'}
+								onclick={() => onApplyScopePreset('upcoming')}>Upcoming this week</button
+							>
+							<button
+								type="button"
+								class:active={activeScopePreset === 'next7'}
+								aria-pressed={activeScopePreset === 'next7'}
+								onclick={() => onApplyScopePreset('next7')}>Next 7 days</button
+							>
+							<button
+								type="button"
+								class:active={activeScopePreset === 'visibleWeek'}
+								aria-pressed={activeScopePreset === 'visibleWeek'}
+								onclick={() => onApplyScopePreset('visibleWeek')}>Visible week</button
+							>
+						</div>
+					{/if}
+					<div class="shopping-range-fields">
+						<label class="field" for="shopping-scope-start">
+							<span>Start date</span>
+							<input
+								id="shopping-scope-start"
+								type="date"
+								bind:value={scopeRangeStart}
+								aria-invalid={scopeRangeInvalid ? 'true' : undefined}
+								aria-describedby="shopping-scope-feedback"
+								oninput={() => onScopeDateInput?.()}
+							/>
+						</label>
+						<label class="field" for="shopping-scope-end">
+							<span>End date</span>
+							<input
+								id="shopping-scope-end"
+								type="date"
+								min={scopeRangeStart || undefined}
+								bind:value={scopeRangeEnd}
+								aria-invalid={scopeRangeInvalid ? 'true' : undefined}
+								aria-describedby="shopping-scope-feedback"
+								oninput={() => onScopeDateInput?.()}
+							/>
+						</label>
+						<div class="shopping-range-actions">
+							<button type="submit" class="primary"><ShoppingBasket size={16} /> Update list</button
+							>
+							<button type="button" class="text-button" onclick={() => onCloseScopePicker?.(true)}
+								>Close</button
+							>
+						</div>
+					</div>
+					<p
+						id="shopping-scope-feedback"
+						class={scopeRangeInvalid ? 'error' : 'shopping-range-summary'}
+						role={scopeRangeError ? 'alert' : undefined}
+					>
+						{#if scopeRangeError}
+							{scopeRangeError}
+						{:else if scopeRangeCheck && !scopeRangeCheck.ok}
+							{scopeRangeCheck.error}
+						{:else if scopeRangeCheck?.ok}
+							{scopeRangeCheck.spanDays} day{scopeRangeCheck.spanDays === 1 ? '' : 's'} selected (up to
+							{MAX_SHOPPING_RANGE_DAYS} days) · {scopeRangeMealCount} planned meal{scopeRangeMealCount ===
+							1
+								? ''
+								: 's'}
+						{:else}
+							Select up to {MAX_SHOPPING_RANGE_DAYS} days to combine into one pantry-adjusted shopping
+							list.
+						{/if}
+					</p>
+				</form>
+			{/if}
+		{/if}
 		{#if showVoiceBanner && voiceSession}{@render voiceSession()}{/if}
 		<form
 			class="inline-add"
@@ -540,7 +728,7 @@
 									class="shopping-dish-link"
 									aria-label={row.dishes[0].ariaLabel}
 									onclick={() => openAttributionRecipe(row.dishes[0])}>{row.dishes[0].title}</button
-								>{:else if row.attribution.kind === 'meal-plan' && row.dishes.length > 0}{row
+								>{:else if row.attribution.kind === 'meal-plan' && row.dishes.length > 0}Meal plan · {row
 									.attribution.dateLabel} · From {#each row.dishes as dish, index (dish.id)}{#if index > 0}{', '}{/if}<button
 										type="button"
 										class="shopping-dish-link"
@@ -601,6 +789,61 @@
 </div>
 
 <style>
+	.shopping-scope-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 6px 10px;
+		padding: 3px 10px;
+		margin: 0 0 8px;
+		border: 1px solid var(--line);
+		background: var(--wash);
+		font-size: 13px;
+		min-width: 0;
+	}
+	.shopping-scope-summary {
+		color: var(--muted);
+		line-height: 1.35;
+		min-width: 0;
+	}
+	.shopping-scope-summary b {
+		color: var(--ink);
+		font-weight: 600;
+	}
+	.shopping-scope-bar-actions {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 6px 10px;
+		margin-left: auto;
+	}
+	.shopping-scope-expand,
+	.shopping-scope-picker-toggle {
+		min-height: 40px;
+		padding: 6px 4px;
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		font-size: 13px;
+		white-space: nowrap;
+	}
+	.shopping-scope-expand {
+		padding: 5px 9px;
+		border: 1px solid var(--chip-active-border);
+		background: var(--chip-active-bg);
+		color: var(--ink);
+		font-weight: 600;
+	}
+	.shopping-scope-picker-toggle.active {
+		color: var(--ink);
+		font-weight: 700;
+		text-decoration: underline;
+		text-underline-offset: 3px;
+	}
+	.shopping-scope-range-panel {
+		margin: 0 0 12px;
+	}
 	.shopping-filter-bar {
 		display: flex;
 		align-items: center;
@@ -761,6 +1004,14 @@
 		text-align: left;
 	}
 	@media (max-width: 650px) {
+		.shopping-scope-bar {
+			padding: 2px 8px;
+			margin: 0 0 6px;
+		}
+		.shopping-scope-expand,
+		.shopping-scope-picker-toggle {
+			min-height: 44px;
+		}
 		.shopping-filter-bar {
 			flex-direction: column;
 			align-items: stretch;
