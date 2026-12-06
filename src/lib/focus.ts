@@ -370,7 +370,12 @@ export function focusTrap(node: HTMLElement, param?: FocusTrapOptions | boolean)
 		const index = activeTraps.indexOf(entry);
 		if (index === -1) return;
 
-		const returnTarget = entry.returnFocus ?? resolveReturnElement(options.returnFocus, null);
+		const dynamicReturn =
+			typeof options.returnFocus === 'function' ? options.returnFocus() : undefined;
+		const returnTarget =
+			dynamicReturn === null
+				? null
+				: (dynamicReturn ?? entry.returnFocus ?? resolveReturnElement(options.returnFocus, null));
 		const wasTop = index === activeTraps.length - 1;
 		if (!wasTop) {
 			const next = activeTraps[index + 1];
