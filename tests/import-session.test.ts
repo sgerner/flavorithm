@@ -16,6 +16,7 @@ import {
 	hasUnsavedImportContent,
 	isReviewingGeneratedBatch,
 	isReviewingImportDraft,
+	MAX_IMPORT_ADJUSTMENTS_LENGTH,
 	MAX_IMPORT_TEXT_LENGTH,
 	replaceImportSessionWithUrl,
 	snapshotImportDraftForUndo,
@@ -705,4 +706,94 @@ test('automatic search capture carries the replaced import through to draft undo
 		ok: true,
 		session: handwritten
 	});
+});
+
+test('ImportSession tracks adjustments across unsaved checks, cloning, Clear, URL replacement, and undo snapshots', () => {
+	assert.equal(MAX_IMPORT_ADJUSTMENTS_LENGTH, 2_000);
+
+	const session = emptyImportSession();
+	session.adjustments = 'Swap chicken for crispy tofu and halve for 2';
+	assert.equal(hasUnsavedImportContent(session), true);
+
+	const cloned = cloneImportSession(session);
+	assert.equal(cloned.adjustments, 'Swap chicken for crispy tofu and halve for 2');
+
+	// Replacing a session that only has adjustments snapshots the prior session for undo.
+	const replaced = replaceImportSessionWithUrl(
+		session,
+		'https://recipes.example.com/chicken-soup',
+		{ owner: 'cook:hh-1' }
+	);
+	assert.equal(replaced.previous?.adjustments, 'Swap chicken for crispy tofu and halve for 2');
+	assert.equal(replaced.session.adjustments, undefined);
+
+	const restoredUrl = replaced.rollback(replaced.session, { currentOwner: 'cook:hh-1' });
+	assert.equal(restoredUrl.ok, true);
+	if (restoredUrl.ok) {
+		assert.equal(restoredUrl.session.adjustments, 'Swap chicken for crispy tofu and halve for 2');
+	}
+
+	// Draft replacement undo restores adjustments and invalidates if adjustments changes afterward.
+	const working: ImportSession = {
+		...emptyImportSession(),
+		url: 'https://recipes.example.com/chicken-soup',
+		text: 'Extra ginger',
+		adjustments: 'Swap chicken for tofu'
+	};
+	const draftA = makeRecipe('draft-adj-a', { title: 'Tofu Noodle Soup', servings: 2 });
+	applyPreparedImportDraft(
+		working,
+		{ recipe: draftA, assumptions: ['Swapped chicken for tofu'] },
+		{ owner: 'cook:hh-1' }
+	);
+	const priorSnapshot = snapshotImportDraftForUndo(working);
+	assert.equal(priorSnapshot?.adjustments, 'Swap chicken for tofu');
+
+	working.reviewingDraft = false;
+	working.adjustments = 'Swap chicken for chickpeas and make it spicy';
+	const draftB = makeRecipe('draft-adj-b', { title: 'Spicy Chickpea Soup', servings: 2 });
+	const secondApplied = applyPreparedImportDraft(
+		working,
+		{ recipe: draftB, assumptions: ['Swapped chicken for chickpeas'] },
+		{ previousSnapshot: priorSnapshot, owner: 'cook:hh-1' }
+	);
+	assert.equal(secondApplied.canUndo, true);
+
+	const mutatedAdjustments = cloneImportSession(working);
+	mutatedAdjustments.reviewingDraft = false;
+	mutatedAdjustments.adjustments = 'Edited adjustments after draft';
+	assert.deepEqual(secondApplied.rollback(mutatedAdjustments, { currentOwner: 'cook:hh-1' }), {
+		ok: false
+	});
+
+	const rolledBackDraft = secondApplied.rollback(working, { currentOwner: 'cook:hh-1' });
+	assert.equal(rolledBackDraft.ok, true);
+	if (rolledBackDraft.ok) {
+		assert.equal(rolledBackDraft.session.draft?.title, 'Tofu Noodle Soup');
+		assert.equal(rolledBackDraft.session.adjustments, 'Swap chicken for tofu');
+		assert.equal(rolledBackDraft.session.url, 'https://recipes.example.com/chicken-soup');
+		assert.equal(rolledBackDraft.session.text, 'Extra ginger');
+	}
+
+	// Save undo also restores adjustments alongside url and text.
+	const kitchen = createNewUserState();
+	const savedResult = applyImportedRecipeSave(kitchen, working, draftB);
+	const rolledBackSave = savedResult.rollback({
+		...kitchen,
+		recipes: savedResult.nextRecipes
+	});
+	assert.equal(rolledBackSave.ok, true);
+	if (rolledBackSave.ok) {
+		assert.equal(
+			rolledBackSave.session.adjustments,
+			'Swap chicken for chickpeas and make it spicy'
+		);
+	}
+
+	// Clear resets adjustments in place while preserving reviewed draft metadata.
+	clearImportSourceInPlace(working);
+	assert.equal(working.url, '');
+	assert.equal(working.text, '');
+	assert.equal(working.adjustments, '');
+	assert.equal(working.draft?.title, 'Spicy Chickpea Soup');
 });

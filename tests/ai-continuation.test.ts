@@ -964,7 +964,7 @@ type PageContinuationApi = {
 	) => Promise<{ reply: string; commands: unknown[] } | null>;
 	openImportAISettings: () => void;
 	captureImport: (
-		input: { url?: string; prompt: string; image?: string },
+		input: { url?: string; prompt: string; adjustments?: string; image?: string },
 		signal: AbortSignal
 	) => Promise<unknown>;
 	refreshNutrition: () => Promise<void>;
@@ -6307,6 +6307,276 @@ test('captureImport keeps #204 link-and-notes route ahead of local text extracti
 		assert.equal(api.modal, 'settings');
 		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
 		assert.equal(aiEndpointCalls, 0);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('captureImport gates Changes for AI (optional) on needAI(), preserves url/text/adjustments across auth and Settings detours, adapts structured text via AI, and imports Source:-attributed share text locally for guests and signed-in users', async () => {
+	const recipeImportCalls: Array<Record<string, unknown>> = [];
+	const aiCaptureCalls: Array<Record<string, unknown>> = [];
+	let currentUser: User | null = null;
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.includes('/api/auth')) {
+				return new Response(
+					JSON.stringify({
+						user: currentUser,
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null,
+						capabilities: { emailDelivery: false, recipeSearch: false }
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.includes('/api/recipe-import')) {
+				const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+				recipeImportCalls.push(body);
+				return new Response(
+					JSON.stringify({
+						recipe: {
+							...makeRecipe('adapted-url', 'Crispy Tofu Noodle Soup'),
+							servings: 2,
+							saved: false,
+							provenance: 'web-import'
+						},
+						assumptions: ['Adapted structured recipe for 2 vegan servings.']
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.includes('/api/ai') && !url.includes('/api/ai-connections')) {
+				const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+				aiCaptureCalls.push(body);
+				return new Response(
+					JSON.stringify({
+						recipe: {
+							...makeRecipe('adapted-text', 'Vegan Garlic Noodles'),
+							servings: 2,
+							saved: false,
+							provenance: 'ai-generated'
+						},
+						assumptions: ['Replaced butter with toasted sesame oil.']
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (url.includes('/api/models')) {
+				return new Response(
+					JSON.stringify({
+						providers: [
+							{
+								id: 'openai',
+								name: 'OpenAI',
+								supported: true,
+								models: [{ id: 'gpt-4o-mini', name: 'GPT-4o mini', vision: true }]
+							}
+						]
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		const structuredText = [
+			'Weeknight Garlic Noodles',
+			'Servings: 2',
+			'Time: 15 minutes',
+			'Ingredients:',
+			'- 200 g pasta',
+			'- 3 cloves garlic',
+			'- 2 tbsp butter',
+			'Steps:',
+			'1. Boil pasta until al dente.',
+			'2. Toss with garlic butter and pasta water.'
+		].join('\n');
+
+		// 1. Signed-out user submitting Changes for AI (optional) opens auth with { kind: 'import' } and preserves url, text, and adjustments.
+		api.user = null;
+		api.modal = 'import';
+		api.importSession = {
+			...api.importSession,
+			url: 'https://recipes.example.com/chicken-soup',
+			text: 'Extra scallions',
+			adjustments: 'Swap chicken for tofu and halve for 2'
+		};
+		const guestAdjustmentResult = await api.captureImport(
+			{
+				url: api.importSession.url,
+				prompt: api.importSession.text,
+				adjustments: api.importSession.adjustments
+			},
+			new AbortController().signal
+		);
+		assert.equal(guestAdjustmentResult, null);
+		assert.equal(api.modal, 'auth');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
+		assert.equal(api.importSession.url, 'https://recipes.example.com/chicken-soup');
+		assert.equal(api.importSession.text, 'Extra scallions');
+		assert.equal(api.importSession.adjustments, 'Swap chicken for tofu and halve for 2');
+		assert.equal(recipeImportCalls.length, 0);
+
+		// Closing auth returns to import with url, text, and adjustments intact.
+		api.closeDialog();
+		assert.equal(api.modal, 'import');
+		assert.equal(api.importSession.url, 'https://recipes.example.com/chicken-soup');
+		assert.equal(api.importSession.text, 'Extra scallions');
+		assert.equal(api.importSession.adjustments, 'Swap chicken for tofu and halve for 2');
+
+		// 2. Signed-in user without connected AI submitting Changes for AI (optional) opens Settings and restores url, text, and adjustments on return.
+		currentUser = { ...userA };
+		api.user = currentUser;
+		api.apiKey = '';
+		assert.equal(api.isAIReady(), false);
+		const disconnectedAdjustmentResult = await api.captureImport(
+			{
+				url: api.importSession.url,
+				prompt: api.importSession.text,
+				adjustments: api.importSession.adjustments
+			},
+			new AbortController().signal
+		);
+		assert.equal(disconnectedAdjustmentResult, null);
+		assert.equal(api.modal, 'settings');
+		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingAIContinuation)), { kind: 'import' });
+		assert.equal(recipeImportCalls.length, 0);
+
+		// 3. Connecting AI and finishing Settings returns directly to import with url, text, and adjustments preserved.
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.apiKey = 'sk-test-connected-adjustments';
+		assert.equal(api.isAIReady(), true);
+		api.finishSettings();
+		assert.equal(api.modal, 'import');
+		assert.equal(api.importSession.url, 'https://recipes.example.com/chicken-soup');
+		assert.equal(api.importSession.text, 'Extra scallions');
+		assert.equal(api.importSession.adjustments, 'Swap chicken for tofu and halve for 2');
+
+		const connectedUrlAdapted = (await api.captureImport(
+			{
+				url: api.importSession.url,
+				prompt: api.importSession.text,
+				adjustments: api.importSession.adjustments
+			},
+			new AbortController().signal
+		)) as { recipe: Recipe } | null;
+		assert.ok(connectedUrlAdapted);
+		assert.equal(recipeImportCalls.length, 1);
+		assert.equal(recipeImportCalls[0].url, 'https://recipes.example.com/chicken-soup');
+		assert.equal(recipeImportCalls[0].notes, 'Extra scallions');
+		assert.equal(recipeImportCalls[0].adjustments, 'Swap chicken for tofu and halve for 2');
+
+		const connectedTextAdapted = (await api.captureImport(
+			{
+				prompt: structuredText,
+				adjustments: 'Make it vegan using sesame oil instead of butter'
+			},
+			new AbortController().signal
+		)) as { recipe: Recipe } | null;
+		assert.ok(connectedTextAdapted);
+		assert.equal(connectedTextAdapted.recipe.title, 'Vegan Garlic Noodles');
+		assert.equal(aiCaptureCalls.length, 1);
+		assert.equal(aiCaptureCalls[0].action, 'capture');
+		assert.equal(aiCaptureCalls[0].prompt, structuredText);
+		assert.equal(aiCaptureCalls[0].adjustments, 'Make it vegan using sesame oil instead of butter');
+
+		// 4. Empty adjustments + boundary AI directive in Recipe text calls ai('capture', ...) when isAIReady() is true.
+		const boundaryDirectiveAdapted = (await api.captureImport(
+			{
+				prompt: `Make this vegan and gluten-free\n\n${structuredText}`
+			},
+			new AbortController().signal
+		)) as { recipe: Recipe } | null;
+		assert.ok(boundaryDirectiveAdapted);
+		assert.equal(aiCaptureCalls.length, 2);
+		assert.equal(aiCaptureCalls[1].action, 'capture');
+
+		// 5. Pasting formatRecipeShareText output with Source: imports locally for BOTH guests and signed-in users without hitting /api/recipe-import or /api/ai.
+		const sharedRecipeWithSource = [
+			'Edited Lemon Herb Orzo',
+			'',
+			'Bright skillet orzo customized with spinach.',
+			'',
+			'25 min · 3 servings · Mediterranean · Easy',
+			'Tags: weeknight, vegetarian',
+			'',
+			'Ingredients',
+			'- 1.5 cup orzo',
+			'- 2 cup baby spinach',
+			'- 2 tbsp lemon juice',
+			'',
+			'Steps',
+			'1. Toast orzo in olive oil.',
+			'2. Simmer with broth, fold in baby spinach, and finish with lemon juice.',
+			'',
+			'Notes',
+			'- Stir in spinach right at the end so it stays bright.',
+			'',
+			'Nutrition (per serving)',
+			'- Calories: 335 kcal',
+			'- Fat: 8 g',
+			'- Saturated fat: 1 g',
+			'- Sodium: 420 mg',
+			'- Carbs: 54 g',
+			'- Fiber: 4 g',
+			'- Sugar: 2 g',
+			'- Protein: 10 g',
+			'',
+			'Source: Grandma Rose (https://recipes.example.com/lemon-orzo)'
+		].join('\n');
+
+		const callsBeforeShare = recipeImportCalls.length;
+		const aiCallsBeforeShare = aiCaptureCalls.length;
+
+		currentUser = null;
+		api.user = null;
+		api.modal = 'import';
+		const guestShareImport = (await api.captureImport(
+			{ prompt: sharedRecipeWithSource },
+			new AbortController().signal
+		)) as { recipe: Recipe; assumptions: string[] } | null;
+		assert.ok(guestShareImport);
+		assert.equal(api.modal, 'import');
+		assert.equal(guestShareImport.recipe.title, 'Edited Lemon Herb Orzo');
+		assert.equal(guestShareImport.recipe.source, 'https://recipes.example.com/lemon-orzo');
+		assert.equal(guestShareImport.recipe.sourceName, 'Grandma Rose');
+		assert.equal(guestShareImport.recipe.ingredients.length, 3);
+		assert.equal(guestShareImport.recipe.ingredients[1]?.name, 'baby spinach');
+		assert.equal(guestShareImport.recipe.nutrition.calories, 335);
+		assert.equal(guestShareImport.recipe.nutrition.protein, 10);
+		assert.deepEqual(guestShareImport.assumptions, [
+			'Stir in spinach right at the end so it stays bright.'
+		]);
+		assert.equal(recipeImportCalls.length, callsBeforeShare);
+		assert.equal(aiCaptureCalls.length, aiCallsBeforeShare);
+
+		currentUser = { ...userA };
+		api.user = currentUser;
+		const signedInShareImport = (await api.captureImport(
+			{ prompt: sharedRecipeWithSource },
+			new AbortController().signal
+		)) as { recipe: Recipe; assumptions: string[] } | null;
+		assert.ok(signedInShareImport);
+		assert.equal(signedInShareImport.recipe.source, 'https://recipes.example.com/lemon-orzo');
+		assert.equal(signedInShareImport.recipe.sourceName, 'Grandma Rose');
+		assert.equal(signedInShareImport.recipe.ingredients[1]?.name, 'baby spinach');
+		assert.equal(recipeImportCalls.length, callsBeforeShare);
+		assert.equal(aiCaptureCalls.length, aiCallsBeforeShare);
 	} finally {
 		harness.dispose();
 	}

@@ -1449,6 +1449,34 @@ test('rendered components resolve every aria-describedby and label[for] without 
 	assertValidRenderedAccessibility(visionDisabledHtml, 'RecipeImport vision disabled');
 	assert.match(visionDisabledHtml, /class="text-button"[^>]*>Settings<\/button>/);
 
+	const adjustmentsOnlyHtml = render(importCompiled.exports.default, {
+		props: {
+			session: {
+				...importCompiled.exports.emptyImportSession(),
+				adjustments: 'Swap chicken for tofu and halve for 2'
+			},
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const adjustmentsOnlyTags = assertValidRenderedAccessibility(
+		adjustmentsOnlyHtml,
+		'RecipeImport adjustments field'
+	);
+	assert.match(
+		adjustmentsOnlyHtml,
+		/<label[^>]*for="import-recipe-text"[^>]*>Recipe text<\/label>/
+	);
+	assert.match(
+		adjustmentsOnlyHtml,
+		/<label[^>]*for="import-recipe-adjustments"[^>]*>Changes for AI \(optional\)<\/label>/
+	);
+	const importAdjustmentsTextarea = getTagById(adjustmentsOnlyTags, 'import-recipe-adjustments');
+	assert.equal(importAdjustmentsTextarea?.attrs.maxlength, '2000');
+	assert.equal(importAdjustmentsTextarea?.attrs['aria-describedby'], 'import-source-help');
+	assert.match(adjustmentsOnlyHtml, /<button type="button" class="text-button">Clear<\/button>/);
+
 	importCompiled.sandbox.__onImportInit = (api: { markDraftInvalid: () => void }) =>
 		api.markDraftInvalid();
 	const importDraftHtml = render(importCompiled.exports.default, {
@@ -2331,18 +2359,18 @@ const pageHookCode = `
 		set editingRecipe(value: Recipe | null) { editingRecipe = value; },
 		get editingRecipeMode() { return editingRecipeMode; },
 		set recipeEditor(value: unknown) { recipeEditor = value as never; },
-		set recipeImport(value: unknown) { recipeImport = value as never; },
 		get importSession() { return importSession; },
 		set importSession(value: ImportSession) { importSession = value; },
+		get recipeImport() { return recipeImport; },
+		set recipeImport(value: unknown) { recipeImport = value as never; },
 		get toastUndo() { return statusStore.state.toast?.undo ?? null; },
-		openImport,
-		requestModalClose,
-		handleModalEscape,
 		openNewRecipe,
 		openRecipeEditor,
 		saveEditedRecipe,
 		saveImportedRecipe,
 		handleWindowKeydown,
+		requestModalClose,
+		handleModalEscape,
 		authenticate,
 		recover,
 		openOnboarding,
@@ -2452,17 +2480,16 @@ type PageFormApi = {
 	editingRecipe: Recipe | null;
 	readonly editingRecipeMode: 'create' | 'edit';
 	recipeEditor: unknown;
-	recipeImport: unknown;
 	importSession: importSessionMod.ImportSession;
+	recipeImport: { hasUnappliedInput: () => boolean } | undefined;
 	readonly toastUndo: (() => void) | null;
-	openImport: (text?: string, options?: { fromSearch?: boolean; autoCapture?: boolean }) => void;
-	requestModalClose: () => void;
-	handleModalEscape: (event: KeyboardEvent) => void;
 	openNewRecipe: () => void;
 	openRecipeEditor: (recipe: Recipe) => void;
 	saveEditedRecipe: (recipe: Recipe) => void;
 	saveImportedRecipe: (recipe: Recipe) => void;
 	handleWindowKeydown: (event: KeyboardEvent) => void;
+	requestModalClose: () => void;
+	handleModalEscape: (event: KeyboardEvent) => void;
 	authenticate: (event: SubmitEvent) => Promise<void>;
 	recover: (event: SubmitEvent) => Promise<void>;
 	openOnboarding: () => void;
@@ -4924,8 +4951,9 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 			}
 		}
 
-		// Session hideConflictingRecipes toggle removes chicken conflicts on Discover without mutating
-		// existing recipe records or removing saved bookmarks from Saved.
+		// Session hideConflictingRecipes toggle removes chicken conflicts on both Discover and Saved
+		// without mutating existing recipe records or removing saved bookmarks.
+
 		api.kitchen.recipes.find((r) => r.id === 'lemon-herb-chicken')!.saved = true;
 		const recipesBeforeFilter = JSON.stringify(api.kitchen.recipes);
 		api.filter = 'High protein';
@@ -4945,8 +4973,17 @@ test('Discover filter tabs, hide-conflicts toggle, planner picker, Settings, onb
 		api.page = 'saved';
 		assert.equal(
 			api.recipes.some((r) => r.id === 'lemon-herb-chicken'),
+			false
+		);
+
+		assert.equal(api.kitchen.recipes.find((r) => r.id === 'lemon-herb-chicken')?.saved, true);
+
+		api.hideConflictingRecipes = false;
+		assert.equal(
+			api.recipes.some((r) => r.id === 'lemon-herb-chicken'),
 			true
 		);
+		api.hideConflictingRecipes = true;
 		api.page = 'discover';
 		assert.equal(JSON.stringify(api.kitchen.recipes), recipesBeforeFilter);
 
@@ -6121,6 +6158,181 @@ test('RecipeEditor and RecipeImport support multi-line step paste, auto-commit u
 	}
 });
 
+test('AIConnection keeps host account selection strictly scoped to the current user personal accounts', async () => {
+	const basePrefs = {
+		...structuredClone(createInitialState().preferences),
+		provider: 'chatgpt',
+		model: 'gpt-5-codex'
+	};
+	const postedBodies: unknown[] = [];
+	let refreshCalls = 0;
+	aiConnectionCompiled.sandbox.fetch = async (_url: string, init?: { body?: string }) => {
+		postedBodies.push(init?.body ? JSON.parse(init.body) : null);
+		return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+	};
+
+	let capturedApi:
+		| {
+				setHost: (enabled: boolean) => Promise<void>;
+				readonly selectedHostAccount: { id: string } | undefined;
+				readonly hostError: string;
+		  }
+		| undefined;
+	aiConnectionCompiled.sandbox.__onAIConnectionInit = (api: typeof capturedApi) => {
+		capturedApi = api;
+	};
+
+	const selectedHostId = () => capturedApi?.selectedHostAccount?.id;
+
+	try {
+		// Foreign/stale activeAccount not in current user's chatGPT.accounts cannot be selected for host sharing.
+		const foreignHtml = render(aiConnectionSsrMod.default, {
+			props: {
+				preferences: structuredClone(basePrefs),
+				apiKey: '',
+				providers: [],
+				accountModels: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', vision: true }],
+				chatGPT: {
+					configured: true,
+					mode: 'device',
+					hostAdmin: true,
+					host: null,
+					accounts: [
+						{ id: 'acct-admin-own', label: 'Admin Own', connected: true, planEnabled: true }
+					]
+				},
+				activeAccount: {
+					id: 'acct-foreign-user',
+					label: 'Foreign User',
+					connected: true,
+					planEnabled: true
+				},
+				userId: 'admin-user',
+				signedIn: true,
+				managedAuth: false,
+				busy: false,
+				loading: false,
+				catalogError: '',
+				authorizationUrl: '',
+				device: null,
+				oncancel: () => {},
+				oncopycode: () => {},
+				onselect: () => {},
+				onaccount: () => {},
+				onconnect: () => {},
+				ondisconnect: () => {},
+				onrefresh: () => {
+					refreshCalls += 1;
+				},
+				onsignin: () => {}
+			}
+		}).body;
+		assertValidRenderedAccessibility(foreignHtml, 'AIConnection foreign activeAccount');
+		assert.equal(selectedHostId(), undefined);
+		assert.match(
+			foreignHtml,
+			/<button[^>]*disabled[^>]*>Use selected connection for this host<\/button>/
+		);
+		await capturedApi!.setHost(true);
+		assert.equal(postedBodies.length, 0);
+
+		// Synthetic host-chatgpt account cannot be selected for host sharing either.
+		render(aiConnectionSsrMod.default, {
+			props: {
+				preferences: structuredClone(basePrefs),
+				apiKey: '',
+				providers: [],
+				accountModels: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', vision: true }],
+				chatGPT: {
+					configured: true,
+					mode: 'device',
+					hostAdmin: true,
+					host: null,
+					accounts: [{ id: 'host-chatgpt', label: 'Host', connected: true, planEnabled: true }]
+				},
+				activeAccount: { id: 'host-chatgpt', label: 'Host', connected: true, planEnabled: true },
+				userId: 'admin-user',
+				signedIn: true,
+				managedAuth: false,
+				busy: false,
+				loading: false,
+				catalogError: '',
+				authorizationUrl: '',
+				device: null,
+				oncancel: () => {},
+				oncopycode: () => {},
+				onselect: () => {},
+				onaccount: () => {},
+				onconnect: () => {},
+				ondisconnect: () => {},
+				onrefresh: () => {
+					refreshCalls += 1;
+				},
+				onsignin: () => {}
+			}
+		});
+		assert.equal(selectedHostId(), undefined);
+		await capturedApi!.setHost(true);
+		assert.equal(postedBodies.length, 0);
+
+		// Current user's own connected personal account enables host sharing and posts exact accountId.
+		const ownedAccount = {
+			id: 'acct-admin-own',
+			label: 'Admin Own',
+			connected: true,
+			planEnabled: true
+		};
+		const ownedHtml = render(aiConnectionSsrMod.default, {
+			props: {
+				preferences: structuredClone(basePrefs),
+				apiKey: '',
+				providers: [],
+				accountModels: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', vision: true }],
+				chatGPT: {
+					configured: true,
+					mode: 'device',
+					hostAdmin: true,
+					host: null,
+					accounts: [ownedAccount]
+				},
+				activeAccount: ownedAccount,
+				userId: 'admin-user',
+				signedIn: true,
+				managedAuth: false,
+				busy: false,
+				loading: false,
+				catalogError: '',
+				authorizationUrl: '',
+				device: null,
+				oncancel: () => {},
+				oncopycode: () => {},
+				onselect: () => {},
+				onaccount: () => {},
+				onconnect: () => {},
+				ondisconnect: () => {},
+				onrefresh: () => {
+					refreshCalls += 1;
+				},
+				onsignin: () => {}
+			}
+		}).body;
+		assertValidRenderedAccessibility(ownedHtml, 'AIConnection owned activeAccount');
+		assert.equal(selectedHostId(), 'acct-admin-own');
+		assert.doesNotMatch(
+			ownedHtml,
+			/<button[^>]*disabled[^>]*>Use selected connection for this host<\/button>/
+		);
+		await capturedApi!.setHost(true);
+		assert.deepEqual(postedBodies, [
+			{ action: 'host', accountId: 'acct-admin-own', model: 'gpt-5-codex' }
+		]);
+		assert.equal(refreshCalls, 1);
+	} finally {
+		aiConnectionCompiled.sandbox.__onAIConnectionInit = undefined;
+		delete aiConnectionCompiled.sandbox.fetch;
+	}
+});
+
 test('RecipeEditor and RecipeImport surface plain-language HTML 413/502 cover errors, expose aria-busy Uploading cover… and Cancel upload, guard offline photos, and confirm Discard draft and dirty close/Escape', async () => {
 	const rawEditorSource = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
 	const rawImportSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
@@ -6618,180 +6830,5 @@ test('RecipeEditor and RecipeImport surface plain-language HTML 413/502 cover er
 		disposePage();
 		guardedImportCompiled.clearTimers();
 		pageClientCompiled.clearTimers();
-	}
-});
-
-test('AIConnection keeps host account selection strictly scoped to the current user personal accounts', async () => {
-	const basePrefs = {
-		...structuredClone(createInitialState().preferences),
-		provider: 'chatgpt',
-		model: 'gpt-5-codex'
-	};
-	const postedBodies: unknown[] = [];
-	let refreshCalls = 0;
-	aiConnectionCompiled.sandbox.fetch = async (_url: string, init?: { body?: string }) => {
-		postedBodies.push(init?.body ? JSON.parse(init.body) : null);
-		return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
-	};
-
-	let capturedApi:
-		| {
-				setHost: (enabled: boolean) => Promise<void>;
-				readonly selectedHostAccount: { id: string } | undefined;
-				readonly hostError: string;
-		  }
-		| undefined;
-	aiConnectionCompiled.sandbox.__onAIConnectionInit = (api: typeof capturedApi) => {
-		capturedApi = api;
-	};
-
-	const selectedHostId = () => capturedApi?.selectedHostAccount?.id;
-
-	try {
-		// Foreign/stale activeAccount not in current user's chatGPT.accounts cannot be selected for host sharing.
-		const foreignHtml = render(aiConnectionSsrMod.default, {
-			props: {
-				preferences: structuredClone(basePrefs),
-				apiKey: '',
-				providers: [],
-				accountModels: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', vision: true }],
-				chatGPT: {
-					configured: true,
-					mode: 'device',
-					hostAdmin: true,
-					host: null,
-					accounts: [
-						{ id: 'acct-admin-own', label: 'Admin Own', connected: true, planEnabled: true }
-					]
-				},
-				activeAccount: {
-					id: 'acct-foreign-user',
-					label: 'Foreign User',
-					connected: true,
-					planEnabled: true
-				},
-				userId: 'admin-user',
-				signedIn: true,
-				managedAuth: false,
-				busy: false,
-				loading: false,
-				catalogError: '',
-				authorizationUrl: '',
-				device: null,
-				oncancel: () => {},
-				oncopycode: () => {},
-				onselect: () => {},
-				onaccount: () => {},
-				onconnect: () => {},
-				ondisconnect: () => {},
-				onrefresh: () => {
-					refreshCalls += 1;
-				},
-				onsignin: () => {}
-			}
-		}).body;
-		assertValidRenderedAccessibility(foreignHtml, 'AIConnection foreign activeAccount');
-		assert.equal(selectedHostId(), undefined);
-		assert.match(
-			foreignHtml,
-			/<button[^>]*disabled[^>]*>Use selected connection for this host<\/button>/
-		);
-		await capturedApi!.setHost(true);
-		assert.equal(postedBodies.length, 0);
-
-		// Synthetic host-chatgpt account cannot be selected for host sharing either.
-		render(aiConnectionSsrMod.default, {
-			props: {
-				preferences: structuredClone(basePrefs),
-				apiKey: '',
-				providers: [],
-				accountModels: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', vision: true }],
-				chatGPT: {
-					configured: true,
-					mode: 'device',
-					hostAdmin: true,
-					host: null,
-					accounts: [{ id: 'host-chatgpt', label: 'Host', connected: true, planEnabled: true }]
-				},
-				activeAccount: { id: 'host-chatgpt', label: 'Host', connected: true, planEnabled: true },
-				userId: 'admin-user',
-				signedIn: true,
-				managedAuth: false,
-				busy: false,
-				loading: false,
-				catalogError: '',
-				authorizationUrl: '',
-				device: null,
-				oncancel: () => {},
-				oncopycode: () => {},
-				onselect: () => {},
-				onaccount: () => {},
-				onconnect: () => {},
-				ondisconnect: () => {},
-				onrefresh: () => {
-					refreshCalls += 1;
-				},
-				onsignin: () => {}
-			}
-		});
-		assert.equal(selectedHostId(), undefined);
-		await capturedApi!.setHost(true);
-		assert.equal(postedBodies.length, 0);
-
-		// Current user's own connected personal account enables host sharing and posts exact accountId.
-		const ownedAccount = {
-			id: 'acct-admin-own',
-			label: 'Admin Own',
-			connected: true,
-			planEnabled: true
-		};
-		const ownedHtml = render(aiConnectionSsrMod.default, {
-			props: {
-				preferences: structuredClone(basePrefs),
-				apiKey: '',
-				providers: [],
-				accountModels: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex', vision: true }],
-				chatGPT: {
-					configured: true,
-					mode: 'device',
-					hostAdmin: true,
-					host: null,
-					accounts: [ownedAccount]
-				},
-				activeAccount: ownedAccount,
-				userId: 'admin-user',
-				signedIn: true,
-				managedAuth: false,
-				busy: false,
-				loading: false,
-				catalogError: '',
-				authorizationUrl: '',
-				device: null,
-				oncancel: () => {},
-				oncopycode: () => {},
-				onselect: () => {},
-				onaccount: () => {},
-				onconnect: () => {},
-				ondisconnect: () => {},
-				onrefresh: () => {
-					refreshCalls += 1;
-				},
-				onsignin: () => {}
-			}
-		}).body;
-		assertValidRenderedAccessibility(ownedHtml, 'AIConnection owned activeAccount');
-		assert.equal(selectedHostId(), 'acct-admin-own');
-		assert.doesNotMatch(
-			ownedHtml,
-			/<button[^>]*disabled[^>]*>Use selected connection for this host<\/button>/
-		);
-		await capturedApi!.setHost(true);
-		assert.deepEqual(postedBodies, [
-			{ action: 'host', accountId: 'acct-admin-own', model: 'gpt-5-codex' }
-		]);
-		assert.equal(refreshCalls, 1);
-	} finally {
-		aiConnectionCompiled.sandbox.__onAIConnectionInit = undefined;
-		delete aiConnectionCompiled.sandbox.fetch;
 	}
 });

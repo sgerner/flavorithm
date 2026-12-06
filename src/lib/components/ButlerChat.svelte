@@ -559,13 +559,16 @@
 <style>
 	.butler-launcher {
 		position: fixed;
-		right: 16px;
-		bottom: max(10px, env(safe-area-inset-bottom));
-		z-index: 45;
+		top: 17px;
+		right: 43px;
+		bottom: auto;
+		z-index: 35;
+		min-width: 44px;
+		min-height: 44px;
 		display: flex;
 		align-items: center;
 		gap: 5px;
-		padding: 4px 10px 4px 4px;
+		padding: 5px 11px 5px 5px;
 		border: 1px solid var(--control-border);
 		border-radius: 40px;
 		color: var(--surface);
@@ -584,13 +587,14 @@
 	.butler-panel {
 		animation: butler-arrival 180ms ease-out;
 		position: fixed;
-		right: 16px;
-		bottom: calc(var(--chat-viewport-bottom, 0px) + 60px + env(safe-area-inset-bottom));
+		top: 86px;
+		right: 43px;
+		bottom: auto;
 		z-index: 46;
-		width: min(440px, calc(100vw - 24px));
+		width: min(440px, calc(100vw - 86px));
 		height: min(
-			740px,
-			calc(var(--chat-viewport-height, 100dvh) - 80px - env(safe-area-inset-bottom))
+			690px,
+			calc(var(--chat-viewport-height, 100dvh) - 98px - env(safe-area-inset-bottom))
 		);
 		display: flex;
 		flex-direction: column;
@@ -1036,19 +1040,55 @@
 			background-position: 200% 0;
 		}
 	}
-	@media (max-width: 640px) {
+	@media (max-width: 1200px) {
 		.butler-launcher {
-			right: 10px;
-			bottom: max(8px, env(safe-area-inset-bottom));
+			right: 28px;
 		}
 		.butler-panel {
-			right: 8px;
-			bottom: calc(var(--chat-viewport-bottom, 0px) + 8px + env(safe-area-inset-bottom));
-			width: calc(100vw - 16px);
-			height: calc(var(--chat-viewport-height, 100dvh) - 20px - env(safe-area-inset-bottom));
-			border-radius: 14px;
+			right: 28px;
+			width: min(440px, calc(100vw - 56px));
+		}
+	}
+	@media (max-width: 900px) {
+		.butler-launcher {
+			top: 10px;
+			right: 28px;
+		}
+		.butler-panel {
+			top: 73px;
+			height: min(
+				690px,
+				calc(var(--chat-viewport-height, 100dvh) - 85px - env(safe-area-inset-bottom))
+			);
+		}
+	}
+	@media (max-width: 650px) {
+		.butler-launcher {
+			top: 9px;
+			right: max(8px, env(safe-area-inset-right));
+			gap: 4px;
+			padding: 5px 8px 5px 5px;
+		}
+		.butler-launcher :global(.basil-avatar) {
+			max-width: 28px;
+			max-height: 28px;
+		}
+		.butler-panel {
+			top: auto;
+			left: 0;
+			right: 0;
+			bottom: calc(var(--chat-viewport-bottom, 0px) + env(safe-area-inset-bottom));
+			width: 100%;
+			max-width: 100%;
+			height: calc(
+				var(--chat-viewport-height, 100dvh) - max(8px, env(safe-area-inset-top)) -
+					env(safe-area-inset-bottom)
+			);
+			border-radius: 16px 16px 0 0;
 			overflow-y: auto;
 		}
+	}
+	@media (max-width: 640px) {
 		.butler-transcript {
 			padding: 12px;
 		}
@@ -1081,10 +1121,22 @@
 			min-height: 44px;
 		}
 	}
+	@media (max-height: 500px) and (orientation: landscape) {
+		.butler-launcher {
+			top: 5px;
+			right: max(16px, env(safe-area-inset-right));
+		}
+		.butler-panel {
+			top: 60px;
+			right: max(16px, env(safe-area-inset-right));
+			height: calc(var(--chat-viewport-height, 100dvh) - 68px - env(safe-area-inset-bottom));
+		}
+	}
 	@media (max-height: 420px) {
 		.butler-panel {
+			top: 8px;
 			bottom: calc(var(--chat-viewport-bottom, 0px) + 8px + env(safe-area-inset-bottom));
-			height: calc(var(--chat-viewport-height, 100dvh) - 20px - env(safe-area-inset-bottom));
+			height: calc(var(--chat-viewport-height, 100dvh) - 16px - env(safe-area-inset-bottom));
 			overflow-y: auto;
 		}
 		header {

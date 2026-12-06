@@ -338,7 +338,7 @@ test('real repository components preserve module and instance scripts, store bin
 			/export \{ emptyImportSession, type ImportSession \} from '#lib\/import-session\.ts';/
 		);
 		assert.match(recipeImportTs, /const draft = session\.draft!;/);
-		assert.match(recipeImportTs, /return \{ hasUnappliedInput, requestClose, handleEscape \};/);
+		assert.match(recipeImportTs, /return \{[^}]*\bhasUnappliedInput\b[^}]*\};/);
 		assert.match(recipeImportTs, /export default __svelteComponent;/);
 
 		const butlerChatTs = readFileSync(

@@ -3449,9 +3449,11 @@ export function upsertRecipe(
 	} else {
 		delete updated.rating;
 	}
-	const recipes = previous
-		? state.recipes.map((item) => (item.id === updated.id ? updated : item))
-		: [updated, ...state.recipes];
+	const recipes = !previous
+		? [updated, ...state.recipes]
+		: !previous.saved && Boolean(updated.saved)
+			? [updated, ...state.recipes.filter((item) => item.id !== updated.id)]
+			: state.recipes.map((item) => (item.id === updated.id ? updated : item));
 	return reconcileSavedRecipe({ ...state, preferences }, recipes, updated, safeNow);
 }
 

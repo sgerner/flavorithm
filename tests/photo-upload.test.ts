@@ -313,9 +313,12 @@ test('uploadCoverBlob enforces 20s timeout, honors caller AbortSignal, and maps 
 	const validCoverPath = `/api/recipe-covers/${'b'.repeat(64)}`;
 	const sampleBlob = new Blob(['jpeg-bytes'], { type: 'image/jpeg' });
 
-	// 1. Valid upload returns validated cover path and forwards TabIdentity headers when provided.
+	// 1. Valid upload returns validated cover path and forwards custom headers (such as TabIdentity) when provided.
 	const uploaded = await uploadCoverBlob(sampleBlob, {
-		identity: { id: 'user-cover-1', householdId: 'home-cover-1' },
+		headers: {
+			'X-Flavorithm-User-Id': 'user-cover-1',
+			'X-Flavorithm-Household-Id': 'home-cover-1'
+		},
 		fetchImpl: async (input, init) => {
 			assert.equal(input, '/api/recipe-covers');
 			assert.equal(init?.method, 'POST');

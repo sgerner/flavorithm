@@ -6,7 +6,7 @@
 		prepareCover,
 		uploadCoverBlob
 	} from '#lib/cover-upload.ts';
-	import type { TabIdentity } from '#lib/identity-headers.ts';
+	import { identityHeaders, type TabIdentity } from '#lib/identity-headers.ts';
 	import {
 		cloneRecipe,
 		type RecipeEditorSaveResult,
@@ -470,7 +470,7 @@
 			const image = await uploadCoverBlob(body, {
 				signal: currentController.signal,
 				fetchImpl: fetch,
-				identity
+				headers: identityHeaders(identity)
 			});
 			if (alive && generation === uploadGeneration && !currentController.signal.aborted) {
 				draft.image = image;
