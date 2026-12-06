@@ -10,9 +10,11 @@
 	import { evaluateRecipeConflicts, normalizeDiet, parseAllergies } from '#lib/discovery.ts';
 	import { fadeMotion, revealMotion } from '#lib/motion.ts';
 	import {
+		NUTRITION_COMPARISON_ROWS,
 		RATING_STARS,
 		bookmarkLabel,
 		cleanRecipeSourceName,
+		formatNutritionDelta,
 		formatScaledIngredientQuantity,
 		groupRecipeIngredients,
 		groupRecipeSteps,
@@ -72,6 +74,9 @@
 		readOnly = false,
 		cancelNutrition,
 		oncancel,
+		pendingNutrition = null,
+		applyNutrition,
+		discardNutrition,
 		initialServings,
 		focusRating = false,
 		preferences,
@@ -102,6 +107,9 @@
 		readOnly?: boolean;
 		cancelNutrition?: () => void;
 		oncancel?: () => void;
+		pendingNutrition?: Recipe['nutrition'] | null;
+		applyNutrition?: () => void;
+		discardNutrition?: () => void;
 		initialServings?: number;
 		focusRating?: boolean;
 		preferences?: Pick<Preferences, 'diet' | 'allergies'>;
@@ -481,6 +489,57 @@
 						><option value="recipe">Whole recipe</option></select
 					></label
 				>
+				{#if pendingNutrition && !busy}<section
+						class="nutrition-diff"
+						aria-labelledby="nutrition-diff-heading"
+					>
+						<div class="nutrition-diff-header">
+							<h3 id="nutrition-diff-heading">Review AI nutrition estimate</h3>
+							<p class="nutrition-diff-caption">
+								{nutritionAmountHeading(nutritionMode, activeServings)}: current vs. estimated
+							</p>
+						</div>
+						<ul class="nutrition-diff-list">
+							{#each NUTRITION_COMPARISON_ROWS as row}{@const currentVal = scaleNutritionValue(
+									recipe.nutrition[row.key],
+									nutritionMultiplier
+								)}{@const estimatedVal = scaleNutritionValue(
+									pendingNutrition[row.key],
+									nutritionMultiplier
+								)}
+								<li class="nutrition-diff-row">
+									<b>{row.label}</b>
+									<span class="nutrition-diff-values"
+										>{currentVal}{row.unit} → <strong>{estimatedVal}{row.unit}</strong></span
+									>
+									<span class="nutrition-diff-delta"
+										>{formatNutritionDelta(currentVal, estimatedVal, row.unit)}</span
+									>
+								</li>{/each}
+						</ul>
+						<div class="nutrition-diff-actions">
+							<button
+								type="button"
+								class="primary"
+								disabled={readOnly}
+								use:focusHandoff={{
+									within: '.nutrition-panel',
+									target: '.nutrition-refresh-button'
+								}}
+								onclick={() => {
+									if (!readOnly) applyNutrition?.();
+								}}>Apply estimate</button
+							><button
+								type="button"
+								class="secondary"
+								use:focusHandoff={{
+									within: '.nutrition-panel',
+									target: '.nutrition-refresh-button'
+								}}
+								onclick={discardNutrition}>Discard</button
+							>
+						</div>
+					</section>{/if}
 				<div class="nutrition-label">
 					<h3>Nutrition Facts</h3>
 					<div>{recipe.servings} servings per recipe</div>
@@ -621,6 +680,61 @@
 		background: var(--wash);
 		color: var(--muted);
 		font-size: 14px;
+	}
+	.nutrition-diff {
+		padding: 14px;
+		margin-bottom: 14px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+	}
+	.nutrition-diff-header h3 {
+		margin: 0 0 4px;
+		font-size: 16px;
+	}
+	.nutrition-diff-caption {
+		margin: 0 0 10px;
+		font-size: 13px;
+		color: var(--muted);
+	}
+	.nutrition-diff-list {
+		display: grid;
+		gap: 6px;
+		margin: 0 0 14px;
+		padding: 0;
+		list-style: none;
+	}
+	.nutrition-diff-row {
+		display: grid;
+		grid-template-columns: minmax(0, 1.3fr) auto auto;
+		gap: 10px;
+		align-items: baseline;
+		padding: 6px 8px;
+		background: var(--surface);
+		border: 1px solid var(--line);
+		font-size: 14px;
+	}
+	.nutrition-diff-values {
+		color: var(--ink);
+		font-variant-numeric: tabular-nums;
+		white-space: nowrap;
+	}
+	.nutrition-diff-delta {
+		color: var(--muted);
+		font-size: 13px;
+		font-variant-numeric: tabular-nums;
+		white-space: nowrap;
+		text-align: right;
+	}
+	.nutrition-diff-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+	}
+	.nutrition-diff-actions button {
+		min-width: 44px;
+		min-height: 44px;
+		flex: 1 1 140px;
+		justify-content: center;
 	}
 	.recipe-source-credit {
 		margin: 20px 0 0;

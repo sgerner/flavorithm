@@ -61,7 +61,8 @@
 		onCancelRemoveMember,
 		onConfirmRemoveMember,
 		onLeaveHousehold,
-		onExportKitchen
+		onExportKitchen,
+		onClearError = () => {}
 	}: {
 		modal: string;
 		user?: User | null;
@@ -93,6 +94,7 @@
 		onConfirmRemoveMember: () => void;
 		onLeaveHousehold: () => void;
 		onExportKitchen: () => void;
+		onClearError?: () => void;
 	} = $props();
 
 	let householdMemberLabels = $derived.by(() => {
@@ -207,7 +209,7 @@
 	{/if}
 	<hr />
 	<h3>Have an invitation?</h3>
-	<form novalidate bind:this={formEl} onsubmit={onJoin}>
+	<form novalidate bind:this={formEl} onsubmit={onJoin} oninput={onClearError}>
 		<FormField
 			id="household-join-code"
 			label="Invite code"
