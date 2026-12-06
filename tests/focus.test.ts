@@ -28,6 +28,7 @@ import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -35,10 +36,13 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
+import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import * as voiceControllerMod from '../src/lib/voice-controller.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 
 const {
 	HANDOFF_FOCUSABLE_SELECTOR,
@@ -1176,6 +1180,7 @@ function compileClientSource(
 		exports,
 		module: { exports },
 		require: (id: string) => {
+			if (id === 'svelte/internal/init-operations') return nodeRequire(id);
 			if (id in modMap) return modMap[id];
 			throw new Error(`Unexpected dependency ${id} in ${filename}`);
 		},
@@ -2878,15 +2883,19 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/import-session.ts': importSessionMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/kitchen-workflows.ts': workflowsMod,
+		'#lib/list-editors.ts': listEditorsMod,
+		'#lib/modal-preloader.ts': modalPreloaderMod,
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
+		'#lib/voice-controller.ts': voiceControllerMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,
 		'#lib/ai-continuation.ts': aiContinuationMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
@@ -2894,11 +2903,13 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
+		'#lib/state-schema.ts': stateSchemaMod,
 		'#lib/status.ts': statusMod,
 		'#lib/components/ModalDialog.svelte': { default: noop },
 		'#lib/components/AccountDialogs.svelte': { default: noop },
 		'#lib/components/HouseholdDialogs.svelte': { default: noop },
 		'#lib/components/DialogCloseButton.svelte': { default: noop },
+		'#lib/components/BasilAvatar.svelte': { default: noop },
 		'#lib/components/MobileDrawer.svelte': { default: noop },
 		'#lib/components/FormField.svelte': { default: noop },
 		'#lib/components/RecipeDetail.svelte': { default: noop },
@@ -2910,6 +2921,7 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		'#lib/components/ToggleButton.svelte': { default: noop },
 		'#lib/components/DisclosureButton.svelte': { default: noop },
 		'#lib/components/AIConnection.svelte': { default: noop },
+		'#lib/components/VoiceSessionBanner.svelte': { default: noop },
 		'#lib/components/VoiceSettings.svelte': { default: noop },
 		'#lib/components/RecipeImport.svelte': {
 			default: noop,
@@ -3064,6 +3076,14 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		pressEscape();
 		await flushMicrotasks();
 		assert.equal(butlerClosed, 1);
+		assert.equal(api.butlerOpen, false);
+		assert.equal(api.mobileNav, true);
+
+		// 5b. Window Escape before ButlerChat loads dismisses the fallback Basil panel while keeping mobileNav open.
+		api.butlerChat = undefined;
+		api.butlerOpen = true;
+		pressEscape();
+		await flushMicrotasks();
 		assert.equal(api.butlerOpen, false);
 		assert.equal(api.mobileNav, true);
 

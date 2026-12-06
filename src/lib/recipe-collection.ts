@@ -3,18 +3,29 @@ import { formatRecipeQuantity } from '#lib/domain.ts';
 import { validateRecipeDraftFields } from '#lib/form-validation.ts';
 import { prefersReducedMotion } from '#lib/motion.ts';
 import {
+	applyRecipeRating,
 	formatScaledIngredientQuantity,
+	groupRecipeIngredients,
+	groupRecipeSteps,
 	isValidServings,
 	resolveServingsFallback,
 	scaleIngredientQuantity
 } from '#lib/recipe-detail.ts';
 import {
+	clampSubTimesWithinMax,
 	isDraftNutritionStale,
 	MAX_COOKING_TIME,
 	MAX_DRAFT_INGREDIENTS,
 	MAX_DRAFT_STEPS,
+	MAX_INGREDIENT_NOTE_LENGTH,
 	MAX_INGREDIENT_QUANTITY,
+	MAX_RECIPE_SECTION_LENGTH,
 	MIN_INGREDIENT_QUANTITY,
+	normalizeOptionalMinutes,
+	recipeDetailTimeBadges,
+	recipeHandsOnTime,
+	normalizeDraftIngredients,
+	normalizeDraftStepsAndSections,
 	type RecipeDraftBaseline
 } from '#lib/recipe-draft.ts';
 import type { PickerOption } from '#lib/search-picker.ts';
@@ -223,6 +234,159 @@ export function buildRecipeFacetPickerOptions(
 	return options;
 }
 
+export function isRecipeBrowseView(page: string): page is RecipeView {
+	return page === 'discover' || page === 'saved';
+}
+
+export function resolveRecipeBrowseView(
+	page: string,
+	fallbackView: RecipeView = 'discover'
+): RecipeView {
+	return isRecipeBrowseView(page) ? page : fallbackView;
+}
+
+export function removeRecipeTagFilter(tags: string[], rawTag: string): string[] {
+	const targetKey = normalizeRecipeFacetKey(rawTag);
+	if (!targetKey) return [...tags];
+	return tags.filter((entry) => normalizeRecipeFacetKey(entry) !== targetKey);
+}
+
+export function isRecipeTagActive(tags: string[], rawTag: string): boolean {
+	const targetKey = normalizeRecipeFacetKey(rawTag);
+	return Boolean(targetKey && tags.some((entry) => normalizeRecipeFacetKey(entry) === targetKey));
+}
+
+export function isRecipeCuisineActive(activeCuisine: string, rawCuisine: string): boolean {
+	const targetKey = normalizeRecipeFacetKey(rawCuisine);
+	return Boolean(targetKey && normalizeRecipeFacetKey(activeCuisine) === targetKey);
+}
+
+export function resolveRecipeFacetPickerDisplay(active: { tags?: string[]; cuisine?: string }): {
+	count: number;
+	value: string;
+	fallback: string;
+} {
+	const activeTags = (active.tags ?? []).filter((tag) => normalizeRecipeFacetKey(tag).length > 0);
+	const activeCuisineKey = normalizeRecipeFacetKey(active.cuisine ?? '');
+	const count = (activeCuisineKey ? 1 : 0) + activeTags.length;
+	const value =
+		count === 1
+			? activeCuisineKey
+				? `cuisine:${activeCuisineKey}`
+				: `tag:${normalizeRecipeFacetKey(activeTags[0] ?? '')}`
+			: '';
+	const fallback = count > 1 ? `${count} filters active` : '';
+	return { count, value, fallback };
+}
+
+export function applyRecipeFacetOption(
+	options: PickerOption[],
+	optionId: string,
+	active: { tags: string[]; cuisine: string }
+): { tags: string[]; cuisine: string; changed: boolean } {
+	if (optionId === 'all') {
+		return {
+			tags: [],
+			cuisine: '',
+			changed: true
+		};
+	}
+	const match = options.find((item) => item.id === optionId);
+	if (!match) {
+		return {
+			tags: [...active.tags],
+			cuisine: active.cuisine,
+			changed: false
+		};
+	}
+	if (optionId.startsWith('cuisine:')) {
+		return {
+			tags: [...active.tags],
+			cuisine: toggleRecipeCuisineFilter(active.cuisine, match.label, true),
+			changed: true
+		};
+	}
+	if (optionId.startsWith('tag:')) {
+		return {
+			tags: toggleRecipeTagFilter(active.tags, match.label, true),
+			cuisine: active.cuisine,
+			changed: true
+		};
+	}
+	return {
+		tags: [...active.tags],
+		cuisine: active.cuisine,
+		changed: false
+	};
+}
+
+export type RecipeBadgeTransitionInput = {
+	page: string;
+	state: RecipeFilterState;
+	kind: 'tag' | 'cuisine';
+	value: string;
+	fromDetail?: boolean;
+	recipeHidden?: boolean;
+	fallbackView?: RecipeView;
+};
+
+export type RecipeBadgeTransitionResult = {
+	view: RecipeView;
+	crossedViews: boolean;
+	state: Required<RecipeFilterState>;
+};
+
+export function applyRecipeBadgeFilter(
+	input: RecipeBadgeTransitionInput
+): RecipeBadgeTransitionResult {
+	const crossedViews = !isRecipeBrowseView(input.page);
+	const view = resolveRecipeBrowseView(input.page, input.fallbackView ?? 'discover');
+	const showHiddenRecipes =
+		input.state.showHiddenRecipes || Boolean(input.fromDetail && input.recipeHidden);
+	const tags =
+		input.kind === 'tag'
+			? toggleRecipeTagFilter(input.state.tags, input.value, true)
+			: [...input.state.tags];
+	const cuisine =
+		input.kind === 'cuisine'
+			? toggleRecipeCuisineFilter(input.state.cuisine, input.value, true)
+			: input.state.cuisine;
+	return {
+		view,
+		crossedViews,
+		state: {
+			filter: crossedViews ? DEFAULT_RECIPE_FILTER : input.state.filter,
+			query: crossedViews ? '' : input.state.query,
+			showHiddenRecipes,
+			tags,
+			cuisine,
+			hideConflictingRecipes: crossedViews ? false : Boolean(input.state.hideConflictingRecipes)
+		}
+	};
+}
+
+export function toggleSavedRecipe(
+	recipes: Recipe[],
+	recipeId: string
+): { recipes: Recipe[]; saved: boolean } | null {
+	const index = recipes.findIndex((item) => item.id === recipeId);
+	if (index === -1) return null;
+	const current = recipes[index]!;
+	const saved = !current.saved;
+	const { sampleSaved: _sampleSaved, ...rest } = current;
+	const updated: Recipe = { ...rest, saved };
+	if (saved) {
+		return {
+			recipes: [updated, ...recipes.slice(0, index), ...recipes.slice(index + 1)],
+			saved: true
+		};
+	}
+	return {
+		recipes: recipes.map((item, i) => (i === index ? updated : item)),
+		saved: false
+	};
+}
+
 export function toggleRecipeTagFilter(tags: string[], rawTag: string, toggle = true): string[] {
 	const label = normalizeRecipeFacetLabel(rawTag);
 	if (!label) return [...tags];
@@ -251,13 +415,17 @@ export function filterRecipes(
 	recipes: Recipe[],
 	view: RecipeView,
 	state: Pick<RecipeFilterState, 'filter' | 'query' | 'showHiddenRecipes'> &
-		Partial<Pick<RecipeFilterState, 'tags' | 'cuisine'>>
+		Partial<Pick<RecipeFilterState, 'tags' | 'cuisine' | 'hideConflictingRecipes'>>,
+	options?: {
+		hasConflict?: (recipe: Recipe) => boolean;
+		matchPantry?: (recipes: Recipe[]) => Recipe[];
+	}
 ): Recipe[] {
 	const search = state.query.trim().toLowerCase();
 	const activeCuisineKey = normalizeRecipeFacetKey(state.cuisine ?? '');
 	const activeTagKeys = (state.tags ?? []).map(normalizeRecipeFacetKey).filter(Boolean);
 
-	return visibleRecipesForView(recipes, view, state.showHiddenRecipes).filter((recipe) => {
+	const matched = visibleRecipesForView(recipes, view, state.showHiddenRecipes).filter((recipe) => {
 		if (search && !matchesRecipeSearch(recipe, search)) {
 			return false;
 		}
@@ -268,7 +436,7 @@ export function filterRecipes(
 			const recipeTagKeys = new Set(recipe.tags.map(normalizeRecipeFacetKey));
 			if (!activeTagKeys.every((key) => recipeTagKeys.has(key))) return false;
 		}
-		if (state.filter === 'Quick & easy' && recipe.time > 30) return false;
+		if (state.filter === 'Quick & easy' && recipeHandsOnTime(recipe) > 30) return false;
 		if (
 			state.filter === 'Plant-powered' &&
 			!recipe.tags.some((tag) => /vegetarian|vegan|plant/i.test(tag))
@@ -284,8 +452,17 @@ export function filterRecipes(
 		) {
 			return false;
 		}
+		if (state.hideConflictingRecipes && options?.hasConflict?.(recipe)) {
+			return false;
+		}
 		return true;
 	});
+
+	if (state.filter === PANTRY_RECIPE_FILTER && options?.matchPantry) {
+		const pantryIds = new Set(options.matchPantry(matched).map((item) => item.id));
+		return matched.filter((item) => pantryIds.has(item.id));
+	}
+	return matched;
 }
 
 function effectiveRecipeRating(recipe: Recipe, preferences?: Preferences): number {
@@ -455,6 +632,109 @@ export function observeFilterTabsOverflow(
 	};
 }
 
+export type RecipeFieldConflict = {
+	field: string;
+	label: string;
+	draft: unknown;
+	household: unknown;
+};
+
+export type RecipeMergePreference = 'draft' | 'household';
+
+export type RecipeMergeOptions = {
+	prefer?: RecipeMergePreference;
+	resave?: boolean;
+};
+
+export type RecipeEditorSaveResult =
+	| { status: 'saved' }
+	| { status: 'conflict'; conflicts: RecipeFieldConflict[] }
+	| { status: 'unsaved' | 'deleted'; conflicts?: RecipeFieldConflict[] }
+	| { status: 'error'; error: string };
+
+export type MergedRecipeResult =
+	| {
+			status: 'merged';
+			recipe: Recipe;
+			conflicts: [];
+			nutritionNeedsRefresh: boolean;
+	  }
+	| {
+			status: 'conflict';
+			recipe: Recipe;
+			conflicts: RecipeFieldConflict[];
+			nutritionNeedsRefresh: boolean;
+	  }
+	| {
+			status: 'unsaved' | 'deleted';
+			recipe: Recipe;
+			conflicts: RecipeFieldConflict[];
+			nutritionNeedsRefresh: boolean;
+	  };
+
+const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+export function cloneRecipe(recipe: Recipe): Recipe {
+	return {
+		...recipe,
+		tags: [...recipe.tags],
+		ingredients: recipe.ingredients.map((item) => ({ ...item })),
+		steps: [...recipe.steps],
+		nutrition: { ...recipe.nutrition },
+		...(recipe.importNotes ? { importNotes: [...recipe.importNotes] } : {})
+	};
+}
+
+function normalizeRecipeSource(value: string | undefined): string | undefined {
+	const trimmed = typeof value === 'string' ? value.trim() : '';
+	return trimmed ? trimmed : undefined;
+}
+
+function normalizeRecipeSourceName(value: string | undefined): string | undefined {
+	const trimmed = typeof value === 'string' ? value.trim().slice(0, 200) : '';
+	return trimmed ? trimmed : undefined;
+}
+
+function normalizeEditorComparable(recipe: Recipe) {
+	return {
+		title: recipe.title.trim(),
+		description: recipe.description.trim().slice(0, 10000),
+		image: recipe.image.trim(),
+		source: normalizeRecipeSource(recipe.source),
+		sourceName: normalizeRecipeSourceName(recipe.sourceName),
+		time: recipe.time,
+		servings: recipe.servings,
+		difficulty: recipe.difficulty.trim().slice(0, 80),
+		cuisine: recipe.cuisine.trim().slice(0, 100),
+		tags: [
+			...new Set(
+				recipe.tags
+					.join(', ')
+					.split(',')
+					.map((tag) => tag.trim())
+					.filter(Boolean)
+			)
+		],
+		ingredients: recipe.ingredients.map((item) => ({
+			...item,
+			name: item.name.trim(),
+			unit: item.unit.trim()
+		})),
+		steps: recipe.steps.map((step) => step.trim()).filter(Boolean),
+		nutrition: { ...recipe.nutrition }
+	};
+}
+
+const nutritionConflictLabels: [keyof Recipe['nutrition'], string][] = [
+	['calories', 'Calories'],
+	['fat', 'Fat'],
+	['saturatedFat', 'Saturated fat'],
+	['sodium', 'Sodium'],
+	['carbs', 'Carbohydrates'],
+	['fiber', 'Fiber'],
+	['sugar', 'Sugar'],
+	['protein', 'Protein']
+];
 export function hasZeroNutrition(nutrition: Recipe['nutrition']): boolean {
 	return (
 		nutrition.calories === 0 &&
@@ -576,10 +856,14 @@ export function createDuplicateRecipeDraft(
 		if (!isRepresentableIngredientQuantity(quantity)) {
 			hasUnrepresentableQuantity = true;
 		}
+		const note = item.note?.trim().slice(0, MAX_INGREDIENT_NOTE_LENGTH);
+		const section = item.section?.trim().slice(0, MAX_RECIPE_SECTION_LENGTH);
 		return {
 			name: item.name.trim().slice(0, 100),
 			quantity,
-			unit: item.unit.trim().slice(0, 40)
+			unit: item.unit.trim().slice(0, 40),
+			...(note ? { note } : {}),
+			...(section ? { section } : {})
 		};
 	});
 	const ingredients = mappedIngredients.length
@@ -589,11 +873,19 @@ export function createDuplicateRecipeDraft(
 		truncatedIngredients || hasUnrepresentableQuantity || !mappedIngredients.length
 			? true
 			: recipe.nutritionStale;
-	const clampedSteps = recipe.steps
-		.map((step) => step.trim().slice(0, 10_000))
-		.filter(Boolean)
-		.slice(0, MAX_DRAFT_STEPS);
+	const clampedSteps: string[] = [];
+	const clampedStepSections: string[] = [];
+	for (let i = 0; i < recipe.steps.length && clampedSteps.length < MAX_DRAFT_STEPS; i++) {
+		const step = recipe.steps[i].trim().slice(0, 10_000);
+		if (!step) continue;
+		clampedSteps.push(step);
+		clampedStepSections.push(
+			(recipe.stepSections?.[i] ?? '').trim().slice(0, MAX_RECIPE_SECTION_LENGTH)
+		);
+	}
 	const steps = clampedSteps.length ? clampedSteps : [''];
+	const stepSections =
+		clampedSteps.length && clampedStepSections.some(Boolean) ? clampedStepSections : undefined;
 	const tags = [
 		...new Set(recipe.tags.map((tag) => tag.trim().slice(0, 100)).filter(Boolean))
 	].slice(0, 30);
@@ -608,15 +900,20 @@ export function createDuplicateRecipeDraft(
 		?.map((note) => note.trim().slice(0, 300))
 		.filter(Boolean)
 		.slice(0, 30);
-	const time =
+	const subTimes = clampSubTimesWithinMax(recipe.prepTime, recipe.cookTime, MAX_COOKING_TIME);
+	const minTotalTime = Math.max(1, (subTimes.prepTime ?? 0) + (subTimes.cookTime ?? 0));
+	const baseTime =
 		typeof recipe.time === 'number' && Number.isFinite(recipe.time) && recipe.time >= 1
 			? Math.min(MAX_COOKING_TIME, Math.round(recipe.time))
 			: 30;
+	const time = Math.min(MAX_COOKING_TIME, Math.max(baseTime, minTotalTime));
 	return {
 		id,
 		title: formatDuplicateRecipeTitle(recipe.title),
 		description: recipe.description.trim().slice(0, 10_000),
 		image,
+		...(subTimes.prepTime !== undefined ? { prepTime: subTimes.prepTime } : {}),
+		...(subTimes.cookTime !== undefined ? { cookTime: subTimes.cookTime } : {}),
 		time,
 		servings: targetServings,
 		difficulty: recipe.difficulty.trim().slice(0, 80),
@@ -624,6 +921,7 @@ export function createDuplicateRecipeDraft(
 		tags,
 		ingredients,
 		steps,
+		...(stepSections ? { stepSections } : {}),
 		nutrition: { ...recipe.nutrition },
 		...(source ? { source } : {}),
 		...(sourceName ? { sourceName } : {}),
@@ -641,7 +939,7 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 	});
 	if (check.hasErrors) {
 		const ingredientError = check.ingredients
-			.map((row) => row.quantity || row.name || row.unit)
+			.map((row) => row.quantity || row.name || row.unit || row.note || row.section)
 			.find(Boolean);
 		throw new Error(ingredientError || check.summary);
 	}
@@ -649,22 +947,25 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 		rating: _rating,
 		hidden: _hidden,
 		sampleSaved: _sampleSaved,
+		prepTime: rawPrep,
+		cookTime: rawCook,
+		stepSections: _ignoredStepSections,
 		source: rawSource,
 		sourceName: rawSourceName,
 		...clean
 	} = draft;
-	const source = typeof rawSource === 'string' ? rawSource.trim() : '';
-	const sourceName = typeof rawSourceName === 'string' ? rawSourceName.trim().slice(0, 200) : '';
-	const ingredients = draft.ingredients.map((item) => ({
-		...item,
-		name: item.name.trim(),
-		unit: item.unit.trim()
-	}));
-	const steps = draft.steps.map((step) => step.trim()).filter(Boolean);
+	const prepTime = normalizeOptionalMinutes(rawPrep);
+	const cookTime = normalizeOptionalMinutes(rawCook);
+	const source = normalizeRecipeSource(rawSource);
+	const sourceName = normalizeRecipeSourceName(rawSourceName);
+	const ingredients = normalizeDraftIngredients(draft.ingredients);
+	const { steps, stepSections } = normalizeDraftStepsAndSections(draft.steps, draft.stepSections);
 	return {
 		...clean,
-		...(source ? { source } : {}),
-		...(sourceName ? { sourceName } : {}),
+		...(prepTime !== undefined ? { prepTime } : {}),
+		...(cookTime !== undefined ? { cookTime } : {}),
+		...(source !== undefined ? { source } : {}),
+		...(sourceName !== undefined ? { sourceName } : {}),
 		title: draft.title.trim(),
 		description: draft.description.trim().slice(0, 10_000),
 		image: draft.image.trim(),
@@ -672,6 +973,7 @@ export function finalizeManualRecipe(draft: Recipe, baseline?: RecipeDraftBaseli
 		difficulty: draft.difficulty.trim().slice(0, 80),
 		ingredients,
 		steps,
+		...(stepSections ? { stepSections } : {}),
 		saved: true,
 		provenance: 'manual',
 		nutritionStale:
@@ -727,8 +1029,20 @@ export function formatRecipeShareText(recipe: Recipe, servings?: number): string
 	const description = recipe.description.trim();
 	if (description) sections.push(description);
 
+	const hasSubTimes =
+		(typeof recipe.prepTime === 'number' && Number.isFinite(recipe.prepTime)) ||
+		(typeof recipe.cookTime === 'number' && Number.isFinite(recipe.cookTime));
+	const timeParts = hasSubTimes
+		? recipeDetailTimeBadges({
+				prepTime: recipe.prepTime,
+				cookTime: recipe.cookTime,
+				time: Number.isFinite(recipe.time) && recipe.time > 0 ? Math.round(recipe.time) : 0
+			})
+		: Number.isFinite(recipe.time) && recipe.time > 0
+			? [`${Math.round(recipe.time)} min`]
+			: [];
 	const metaParts = [
-		Number.isFinite(recipe.time) && recipe.time > 0 ? `${Math.round(recipe.time)} min` : '',
+		...timeParts,
 		`${targetServings} ${targetServings === 1 ? 'serving' : 'servings'}`,
 		recipe.cuisine.trim(),
 		recipe.difficulty.trim()
@@ -739,27 +1053,36 @@ export function formatRecipeShareText(recipe: Recipe, servings?: number): string
 	);
 	if (metaLines.length) sections.push(metaLines.join('\n'));
 
-	const ingredientLines = recipe.ingredients
-		.map((item) => {
+	const nonEmptyIngredients = recipe.ingredients.filter((item) => item.name.trim().length > 0);
+	const ingredientLines: string[] = [];
+	for (const group of groupRecipeIngredients(nonEmptyIngredients)) {
+		if (group.heading) ingredientLines.push(`${group.heading}:`);
+		for (const item of group.items) {
 			const name = item.name.trim();
-			if (!name) return '';
 			const quantity = formatScaledIngredientQuantity(
 				item.quantity,
 				recipe.servings,
 				targetServings
 			);
 			const unit = item.unit.trim();
-			return `- ${[quantity, unit, name].filter(Boolean).join(' ')}`;
-		})
-		.filter(Boolean);
+			const note = item.note?.trim();
+			const baseLine = [quantity, unit, name].filter(Boolean).join(' ');
+			ingredientLines.push(`- ${note ? `${baseLine}, ${note}` : baseLine}`);
+		}
+	}
 	if (ingredientLines.length) {
 		sections.push(`Ingredients\n${ingredientLines.join('\n')}`);
 	}
 
-	const stepLines = recipe.steps
-		.map((step) => step.trim())
-		.filter(Boolean)
-		.map((step, index) => `${index + 1}. ${step}`);
+	const { steps: nonEmptySteps, stepSections: alignedStepSections } =
+		normalizeDraftStepsAndSections(recipe.steps, recipe.stepSections);
+	const stepLines: string[] = [];
+	for (const group of groupRecipeSteps(nonEmptySteps, alignedStepSections)) {
+		if (group.heading) stepLines.push(`${group.heading}:`);
+		for (const entry of group.steps) {
+			stepLines.push(`${entry.index + 1}. ${entry.text}`);
+		}
+	}
 	if (stepLines.length) {
 		sections.push(`Steps\n${stepLines.join('\n')}`);
 	}
@@ -858,4 +1181,394 @@ export function insertRecipes(existing: Recipe[], incoming: Recipe[]): Recipe[] 
 		);
 	}
 	return recipes;
+}
+
+/**
+ * Three-way merge an open RecipeEditor draft against its immutable opening baseline and the
+ * current live recipe in kitchen.recipes, keeping live household values for untouched fields.
+ */
+export function mergeEditedRecipe(
+	base: Recipe,
+	draft: Recipe,
+	live: Recipe | undefined,
+	options?: RecipeMergeOptions | RecipeMergePreference
+): MergedRecipeResult {
+	const resolved: RecipeMergeOptions =
+		typeof options === 'string' ? { prefer: options } : (options ?? {});
+	const draftSource = normalizeRecipeSource(draft.source);
+	const draftSourceName = normalizeRecipeSourceName(draft.sourceName);
+
+	if (!live) {
+		const nutritionNeedsRefresh =
+			base.servings !== draft.servings || !equal(base.ingredients, draft.ingredients);
+		const nutritionChanged = !equal(base.nutrition, draft.nutrition);
+		const zeroNutrition = hasZeroNutrition(draft.nutrition);
+		const provenance =
+			base.provenance === 'manual' || draft.provenance === 'manual'
+				? 'manual'
+				: (draft.provenance ?? base.provenance);
+		const nutritionStale = nutritionNeedsRefresh
+			? true
+			: provenance === 'manual' && zeroNutrition
+				? true
+				: nutritionChanged && !zeroNutrition
+					? false
+					: base.nutritionStale;
+		const { source: _baseSource, sourceName: _baseSourceName, ...restBase } = base;
+		const { source: _draftSource, sourceName: _draftSourceName, ...restDraft } = draft;
+		const candidate = cloneRecipe({
+			...restBase,
+			...restDraft,
+			...(draftSource !== undefined ? { source: draftSource } : {}),
+			...(draftSourceName !== undefined ? { sourceName: draftSourceName } : {}),
+			saved: true,
+			...(provenance !== undefined ? { provenance } : {}),
+			...(nutritionStale !== undefined ? { nutritionStale } : {})
+		});
+		delete candidate.sampleSaved;
+		if (provenance === undefined) delete candidate.provenance;
+		if (nutritionStale === undefined) delete candidate.nutritionStale;
+		if (!resolved.resave) {
+			return {
+				status: 'deleted',
+				recipe: candidate,
+				conflicts: [],
+				nutritionNeedsRefresh
+			};
+		}
+		return {
+			status: 'merged',
+			recipe: candidate,
+			conflicts: [],
+			nutritionNeedsRefresh
+		};
+	}
+
+	const normalizedBase = normalizeEditorComparable(base);
+	const conflicts: RecipeFieldConflict[] = [];
+
+	function mergeField<T>(
+		field: string,
+		label: string,
+		oldVal: T,
+		normalizedOldVal: T,
+		draftVal: T,
+		liveVal: T,
+		cloneVal: (val: T) => T
+	): T {
+		if (equal(draftVal, liveVal)) return cloneVal(liveVal);
+		if (equal(draftVal, oldVal) || equal(draftVal, normalizedOldVal)) return cloneVal(liveVal);
+		if (equal(liveVal, oldVal)) return cloneVal(draftVal);
+		conflicts.push({
+			field,
+			label,
+			draft: cloneVal(draftVal),
+			household: cloneVal(liveVal)
+		});
+		return cloneVal(resolved.prefer === 'household' ? liveVal : draftVal);
+	}
+
+	const title = mergeField(
+		'title',
+		'Title',
+		base.title,
+		normalizedBase.title,
+		draft.title,
+		live.title,
+		(v) => v
+	);
+	const description = mergeField(
+		'description',
+		'Description',
+		base.description,
+		normalizedBase.description,
+		draft.description,
+		live.description,
+		(v) => v
+	);
+	const image = mergeField(
+		'image',
+		'Cover photo',
+		base.image,
+		normalizedBase.image,
+		draft.image,
+		live.image,
+		(v) => v
+	);
+	const source = mergeField(
+		'source',
+		'Source link',
+		base.source,
+		normalizedBase.source,
+		draftSource,
+		live.source,
+		(v) => v
+	);
+	const sourceName = mergeField(
+		'sourceName',
+		'Source',
+		base.sourceName,
+		normalizedBase.sourceName,
+		draftSourceName,
+		live.sourceName,
+		(v) => v
+	);
+	const time = mergeField(
+		'time',
+		'Cooking time',
+		base.time,
+		normalizedBase.time,
+		draft.time,
+		live.time,
+		(v) => v
+	);
+	const servings = mergeField(
+		'servings',
+		'Servings',
+		base.servings,
+		normalizedBase.servings,
+		draft.servings,
+		live.servings,
+		(v) => v
+	);
+	const difficulty = mergeField(
+		'difficulty',
+		'Difficulty',
+		base.difficulty,
+		normalizedBase.difficulty,
+		draft.difficulty,
+		live.difficulty,
+		(v) => v
+	);
+	const cuisine = mergeField(
+		'cuisine',
+		'Cuisine',
+		base.cuisine,
+		normalizedBase.cuisine,
+		draft.cuisine,
+		live.cuisine,
+		(v) => v
+	);
+	const tags = mergeField(
+		'tags',
+		'Tags',
+		base.tags,
+		normalizedBase.tags,
+		draft.tags,
+		live.tags,
+		(v) => [...v]
+	);
+	const ingredients = mergeField(
+		'ingredients',
+		'Ingredients',
+		base.ingredients,
+		normalizedBase.ingredients,
+		draft.ingredients,
+		live.ingredients,
+		(v) => v.map((item) => ({ ...item }))
+	);
+	const steps = mergeField(
+		'steps',
+		'Steps',
+		base.steps,
+		normalizedBase.steps,
+		draft.steps,
+		live.steps,
+		(v) => [...v]
+	);
+
+	const nutrition = { ...live.nutrition };
+	for (const [key, label] of nutritionConflictLabels) {
+		nutrition[key] = mergeField(
+			`nutrition.${key}`,
+			label,
+			base.nutrition[key],
+			normalizedBase.nutrition[key],
+			draft.nutrition[key],
+			live.nutrition[key],
+			(v) => v
+		);
+	}
+
+	const changedFromLive = live.servings !== servings || !equal(live.ingredients, ingredients);
+	const changedFromBaseWithoutNewNutrition =
+		(base.servings !== servings || !equal(base.ingredients, ingredients)) &&
+		equal(nutrition, base.nutrition);
+	const nutritionNeedsRefresh = changedFromLive || changedFromBaseWithoutNewNutrition;
+	const nutritionChanged =
+		!equal(live.nutrition, nutrition) || !equal(base.nutrition, draft.nutrition);
+	const zeroNutrition = hasZeroNutrition(nutrition);
+	const provenance =
+		live.provenance === 'manual' || base.provenance === 'manual' || draft.provenance === 'manual'
+			? 'manual'
+			: (live.provenance ?? draft.provenance ?? base.provenance);
+	const nutritionStale = nutritionNeedsRefresh
+		? true
+		: provenance === 'manual' && zeroNutrition
+			? true
+			: nutritionChanged && !zeroNutrition
+				? false
+				: live.nutritionStale;
+
+	const merged: Recipe = cloneRecipe({
+		...live,
+		id: live.id,
+		title,
+		description,
+		image,
+		time,
+		servings,
+		difficulty,
+		cuisine,
+		tags,
+		ingredients,
+		steps,
+		nutrition,
+		saved: true
+	});
+	delete merged.sampleSaved;
+	if (source !== undefined) merged.source = source;
+	else delete merged.source;
+	if (sourceName !== undefined) merged.sourceName = sourceName;
+	else delete merged.sourceName;
+	if (provenance !== undefined) merged.provenance = provenance;
+	else delete merged.provenance;
+	if (nutritionStale !== undefined) merged.nutritionStale = nutritionStale;
+	else delete merged.nutritionStale;
+
+	if (base.saved && !live.saved && !resolved.resave) {
+		return {
+			status: 'unsaved',
+			recipe: merged,
+			conflicts,
+			nutritionNeedsRefresh: Boolean(nutritionStale)
+		};
+	}
+
+	if (conflicts.length && !resolved.prefer) {
+		return {
+			status: 'conflict',
+			recipe: merged,
+			conflicts,
+			nutritionNeedsRefresh: Boolean(nutritionStale)
+		};
+	}
+
+	return {
+		status: 'merged',
+		recipe: merged,
+		conflicts: [],
+		nutritionNeedsRefresh: Boolean(nutritionStale)
+	};
+}
+
+export function applyEditedRecipe(
+	recipes: Recipe[],
+	base: Recipe,
+	draft: Recipe,
+	options?: RecipeMergeOptions | RecipeMergePreference
+): MergedRecipeResult & { recipes: Recipe[] } {
+	const live = recipes.find((item) => item.id === draft.id);
+	const result = mergeEditedRecipe(base, draft, live, options);
+	if (result.status !== 'merged') {
+		return { ...result, recipes };
+	}
+	const nextRecipes = !live
+		? insertRecipes(recipes, [result.recipe])
+		: recipes.map((item) => (item.id === result.recipe.id ? result.recipe : item));
+	return { ...result, recipes: nextRecipes };
+}
+
+export function rateRecipeById(
+	recipes: Recipe[],
+	preferences: Preferences,
+	recipeId: string,
+	rating: number | undefined
+): { recipes: Recipe[]; preferences: Preferences } | null {
+	const current = recipes.find((item) => item.id === recipeId);
+	if (!current) return null;
+	const nextRecipe = { ...current };
+	const nextRatings = applyRecipeRating(nextRecipe, preferences.ratings, rating);
+	const nextPreferences: Preferences = { ...preferences };
+	if (nextRatings === undefined) delete nextPreferences.ratings;
+	else nextPreferences.ratings = nextRatings;
+	return {
+		recipes: recipes.map((item) => (item.id === recipeId ? nextRecipe : item)),
+		preferences: nextPreferences
+	};
+}
+
+export type AppliedNutritionRefresh = {
+	recipes: Recipe[];
+	applied: boolean;
+	nutritionStale: boolean;
+	reason?: 'quantities-changed' | 'nutrition-changed';
+};
+
+/**
+ * Apply a completed per-serving nutrition refresh by recipe ID.
+ *
+ * Compares `servings`, `ingredients`, `nutrition`, and `nutritionStale` on the live recipe
+ * against the `requested` snapshot captured when the AI request started:
+ * - If `nutrition` values changed (or only the `nutritionStale` flag changed), keeps the
+ *   household's newer `nutrition` and `nutritionStale` untouched (`applied: false`,
+ *   `reason: 'nutrition-changed'`).
+ * - Otherwise, if `servings` or `ingredients` changed while the request was in flight, discards
+ *   the stale AI estimate, keeps `latest.nutrition` untouched, and sets `nutritionStale: true`
+ *   (`applied: false`, `reason: 'quantities-changed'`).
+ * - Otherwise, writes the refreshed `nutrition` and sets `nutritionStale: false` (`applied: true`).
+ */
+export function applyNutritionRefresh(
+	recipes: Recipe[],
+	recipeId: string,
+	requested: Pick<Recipe, 'servings' | 'ingredients' | 'nutrition' | 'nutritionStale'>,
+	nutrition: Recipe['nutrition']
+): AppliedNutritionRefresh | null {
+	const latest = recipes.find((item) => item.id === recipeId);
+	if (!latest) return null;
+	const quantitiesChanged =
+		latest.servings !== requested.servings || !equal(latest.ingredients, requested.ingredients);
+	const nutritionValuesChanged = !equal(latest.nutrition, requested.nutrition);
+	const staleFlagChanged = Boolean(latest.nutritionStale) !== Boolean(requested.nutritionStale);
+	if (nutritionValuesChanged || (!quantitiesChanged && staleFlagChanged)) {
+		return {
+			recipes,
+			applied: false,
+			nutritionStale: Boolean(latest.nutritionStale),
+			reason: 'nutrition-changed'
+		};
+	}
+	if (quantitiesChanged) {
+		const nextRecipes =
+			latest.nutritionStale === true
+				? recipes
+				: recipes.map((item) =>
+						item.id === recipeId
+							? {
+									...item,
+									nutrition: { ...item.nutrition },
+									nutritionStale: true
+								}
+							: item
+					);
+		return {
+			recipes: nextRecipes,
+			applied: false,
+			nutritionStale: true,
+			reason: 'quantities-changed'
+		};
+	}
+	return {
+		recipes: recipes.map((item) =>
+			item.id === recipeId
+				? {
+						...item,
+						nutrition: { ...nutrition },
+						nutritionStale: false
+					}
+				: item
+		),
+		applied: true,
+		nutritionStale: false
+	};
 }

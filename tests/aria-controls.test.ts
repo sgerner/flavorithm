@@ -11,6 +11,7 @@ import ts from 'typescript';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
+import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
@@ -19,10 +20,12 @@ import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
+import * as focusMod from '../src/lib/focus.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
@@ -137,6 +140,8 @@ const dialogCloseSource = readRepoFile('src/lib/components/DialogCloseButton.sve
 const modalDialogSource = readRepoFile('src/lib/components/ModalDialog.svelte');
 const mobileDrawerSource = readRepoFile('src/lib/components/MobileDrawer.svelte');
 const formFieldSource = readRepoFile('src/lib/components/FormField.svelte');
+const pantryViewSource = readRepoFile('src/lib/components/PantryView.svelte');
+const shoppingViewSource = readRepoFile('src/lib/components/ShoppingView.svelte');
 
 const coreModMap: Record<string, unknown> = {
 	svelte,
@@ -145,8 +150,21 @@ const coreModMap: Record<string, unknown> = {
 	'svelte/internal/disclose-version': {},
 	'svelte/internal/server': svelteServer,
 	'@lucide/svelte': iconProxy,
-	'#lib/focus.ts': { focusTrap: () => ({}) },
+	'#lib/action-labels.ts': actionLabelsMod,
+	'#lib/aria-labels.ts': ariaLabelsMod,
+	'#lib/domain.ts': domainMod,
+	'#lib/focus.ts': {
+		...focusMod,
+		activeFocusedElement: () => null,
+		focusTrap: () => ({}),
+		busyAction: () => ({}),
+		focusHandoff: () => ({})
+	},
 	'#lib/identity-headers.ts': identityHeadersMod,
+	'#lib/kitchen-workflows.ts': workflowsMod,
+	'#lib/list-editors.ts': listEditorsMod,
+	'#lib/recipe-collection.ts': recipeCollectionMod,
+	'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 	'#lib/motion.ts': {
 		backdropMotion: () => ({}),
 		dialogMotion: () => ({}),
@@ -193,6 +211,22 @@ const baseModMap: Record<string, unknown> = {
 	'#lib/components/MobileDrawer.svelte': { __esModule: true, default: MobileDrawerServer },
 	'#lib/components/FormField.svelte': { __esModule: true, default: FormFieldServer }
 };
+
+const PantryViewServer = loadServerComponent(
+	compileServerComponent(pantryViewSource, 'src/lib/components/PantryView.svelte'),
+	{
+		...baseModMap,
+		'#lib/components/DisclosureButton.svelte': {
+			__esModule: true,
+			default: DisclosureButtonServer
+		},
+		'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
+	}
+);
+const ShoppingViewServer = loadServerComponent(
+	compileServerComponent(shoppingViewSource, 'src/lib/components/ShoppingView.svelte'),
+	baseModMap
+);
 
 function walkAst(node: unknown, visit: (entry: Record<string, any>) => void) {
 	if (!node || typeof node !== 'object') return;
@@ -561,9 +595,20 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		set kitchen(v: AppState) { kitchen = v; },
 		set page(v: string) { page = v; },
 		set showHiddenRecipes(v: boolean) { showHiddenRecipes = v; },
+		set hideConflictingRecipes(v: boolean) { hideConflictingRecipes = v; },
+		set filter(v: string) { filter = v; },
+		set query(v: string) { query = v; },
+		set selectedCuisine(v: string) { selectedCuisine = v; },
+		set selectedTags(v: string[]) { selectedTags = v; },
+		set selectedId(v: string | null) { selectedId = v; },
+		setRecipeDetailComponentForTest: (component: unknown) => {
+			RecipeDetailComponent = component as typeof RecipeDetailComponent;
+		},
 		set modal(v: string) { modal = v; },
 		set pantryQuery(v: string) { pantryQuery = v; },
-		set pantryDraft(v: typeof pantryDraft) { pantryDraft = v; }
+		set pantryDraft(v: typeof pantryDraft) { pantryDraft = v; },
+		set editingShoppingId(v: string) { editingShoppingId = v; },
+		set editingShoppingDraft(v: typeof editingShoppingDraft) { editingShoppingDraft = v; }
 	});
 ` +
 		rawPageSource.slice(instanceEnd);
@@ -574,6 +619,13 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		kitchen: AppState;
 		page: string;
 		showHiddenRecipes: boolean;
+		hideConflictingRecipes: boolean;
+		filter: string;
+		query: string;
+		selectedCuisine: string;
+		selectedTags: string[];
+		selectedId: string | null;
+		setRecipeDetailComponentForTest: (component: unknown) => void;
 		modal: string;
 		pantryQuery: string;
 		pantryDraft: {
@@ -584,7 +636,37 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			category: string;
 			expires: string;
 		} | null;
+		editingShoppingId: string;
+		editingShoppingDraft: {
+			id: string;
+			name: string;
+			quantity: number | null;
+			unit: string;
+		} | null;
 	};
+
+	const SearchPickerServer = loadServerComponent(
+		compileServerComponent(
+			readRepoFile('src/lib/components/SearchPicker.svelte'),
+			'SearchPicker.svelte'
+		),
+		{ ...baseModMap, '#lib/search-picker.ts': searchPickerMod }
+	);
+	const RecipeDetailPageServer = loadServerComponent(
+		compileServerComponent(
+			readRepoFile('src/lib/components/RecipeDetail.svelte'),
+			'RecipeDetail.svelte'
+		),
+		{
+			...baseModMap,
+			'#lib/recipe-cover.ts': coverMod,
+			'#lib/recipe-draft.ts': recipeDraftMod,
+			'#lib/recipe-detail.ts': recipeDetailMod,
+			'#lib/discovery.ts': discoveryMod,
+			'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
+			'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
+		}
+	);
 
 	const renderPage = (setup: (api: PageHarness) => void) => {
 		const PageServer = loadServerComponent(
@@ -599,6 +681,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/domain.ts': domainMod,
 				'#lib/import-session.ts': importSessionMod,
 				'#lib/kitchen-workflows.ts': workflowsMod,
+				'#lib/list-editors.ts': listEditorsMod,
 				'#lib/discovery.ts': discoveryMod,
 				'#lib/recipe-collection.ts': recipeCollectionMod,
 				'#lib/recipe-detail.ts': recipeDetailMod,
@@ -607,6 +690,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/search-picker.ts': searchPickerMod,
 				'#lib/recipe-subflows.ts': recipeSubflowsMod,
 				'#lib/butler.ts': butlerMod,
+				'#lib/butler-actions.ts': butlerActionsMod,
 				'#lib/butler-chat.ts': butlerChatMod,
 				'#lib/status.ts': statusMod,
 				'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
@@ -618,24 +702,23 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 				'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer },
 				'#lib/components/SearchPicker.svelte': {
 					__esModule: true,
-					default: loadServerComponent(
-						compileServerComponent(
-							readRepoFile('src/lib/components/SearchPicker.svelte'),
-							'SearchPicker.svelte'
-						),
-						{ ...baseModMap, '#lib/search-picker.ts': searchPickerMod }
-					)
+					default: SearchPickerServer
 				},
 				'#lib/components/DisclosureButton.svelte': {
 					__esModule: true,
 					default: DisclosureButtonServer
 				},
-				'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
+				'#lib/components/RecipeDetail.svelte': {
+					__esModule: true,
+					default: RecipeDetailPageServer
+				},
 				'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/RecipeEditor.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/SyncStatus.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/StatusRegion.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/AIConnection.svelte': { __esModule: true, default: noopComponent },
+				'#lib/components/PantryView.svelte': { __esModule: true, default: PantryViewServer },
+				'#lib/components/ShoppingView.svelte': { __esModule: true, default: ShoppingViewServer },
 				'#lib/components/VoiceSettings.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/AccountDialogs.svelte': { __esModule: true, default: noopComponent },
 				'#lib/components/HouseholdDialogs.svelte': { __esModule: true, default: noopComponent },
@@ -647,6 +730,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			},
 			{
 				__onAriaPageInit: (api: PageHarness) => {
+					api.setRecipeDetailComponentForTest(RecipeDetailPageServer);
 					setup(api);
 				}
 			}
@@ -892,4 +976,363 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		{ type: 'text', visibleLabel: 'Category', accessibleLabel: 'Category for Olive oil' },
 		{ type: 'date', visibleLabel: 'Best before', accessibleLabel: 'Best before for Olive oil' }
 	]);
+
+	// 3. Shopping view (read-only & inline editing): unique ids, Done + Cancel + Remove controls, and labeled inputs
+	const shoppingEditDoc = renderPage((api) => {
+		api.page = 'shopping';
+		api.kitchen.shopping = [
+			{
+				id: 'avocado#week',
+				name: 'Avocado',
+				quantity: 2,
+				unit: 'each',
+				checked: false,
+				sourceKey: 'week:2026-10-19'
+			},
+			{
+				id: 'potato#week',
+				name: 'Baby potatoes',
+				quantity: 2,
+				unit: 'lb',
+				checked: true,
+				sourceKey: 'week:2026-10-19',
+				requirementKey: 'baby potato::mass',
+				requirementQuantity: 907.18474,
+				customized: true
+			}
+		];
+		api.editingShoppingId = 'avocado#week';
+		api.editingShoppingDraft = {
+			id: 'avocado#week',
+			name: 'Avocado',
+			quantity: 3,
+			unit: 'bag'
+		};
+	});
+	const shoppingIds = assertUniqueIds(shoppingEditDoc);
+
+	const shoppingForm = queryAll(shoppingEditDoc, (el) => hasClass(el, 'shopping-edit-form'))[0];
+	assert.ok(shoppingForm, 'expected .shopping-edit-form');
+	const doneBtn = queryAll(shoppingForm, (el) => hasClass(el, 'shopping-done-button'))[0];
+	const cancelBtn = queryAll(shoppingForm, (el) => hasClass(el, 'shopping-cancel-button'))[0];
+	const removeBtn = queryAll(shoppingForm, (el) => hasClass(el, 'shopping-remove-button'))[0];
+	assert.ok(doneBtn && accessibleName(doneBtn, shoppingIds) === 'Done');
+	assert.ok(cancelBtn && accessibleName(cancelBtn, shoppingIds) === 'Cancel');
+	assert.ok(removeBtn && accessibleName(removeBtn, shoppingIds) === 'Remove Avocado');
+
+	const shoppingFieldsGroup = queryAll(
+		shoppingForm,
+		(el) => hasClass(el, 'shopping-edit-fields') && el.attrs.get('role') === 'group'
+	)[0];
+	assert.ok(shoppingFieldsGroup, 'expected .shopping-edit-fields[role="group"]');
+	assert.equal(accessibleName(shoppingFieldsGroup, shoppingIds), 'Avocado');
+
+	const shoppingLabelsByFor = new Map<string, HtmlElement[]>();
+	for (const label of queryAll(shoppingEditDoc, (el) => el.tag === 'label')) {
+		const target = label.attrs.get('for');
+		if (!target) continue;
+		const list = shoppingLabelsByFor.get(target) ?? [];
+		list.push(label);
+		shoppingLabelsByFor.set(target, list);
+	}
+	const shoppingInputs = queryAll(shoppingFieldsGroup, (el) => el.tag === 'input').map((input) => {
+		const inputId = input.attrs.get('id');
+		assert.ok(inputId, 'each shopping edit input must have an id');
+		const matching = shoppingLabelsByFor.get(inputId) ?? [];
+		assert.equal(matching.length, 1);
+		return {
+			type: input.attrs.get('type'),
+			visibleLabel: visibleText(matching[0]!),
+			accessibleLabel: accessibleText(matching[0]!),
+			dataName: input.attrs.get('data-shopping-name'),
+			dataQuantity: input.attrs.get('data-shopping-quantity'),
+			dataUnit: input.attrs.get('data-shopping-unit')
+		};
+	});
+	assert.deepEqual(shoppingInputs, [
+		{
+			type: 'text',
+			visibleLabel: 'Item',
+			accessibleLabel: 'Item name for Avocado',
+			dataName: 'avocado#week',
+			dataQuantity: undefined,
+			dataUnit: undefined
+		},
+		{
+			type: 'number',
+			visibleLabel: 'Quantity',
+			accessibleLabel: 'Quantity of Avocado',
+			dataName: undefined,
+			dataQuantity: 'avocado#week',
+			dataUnit: undefined
+		},
+		{
+			type: 'text',
+			visibleLabel: 'Unit',
+			accessibleLabel: 'Unit for Avocado',
+			dataName: undefined,
+			dataQuantity: undefined,
+			dataUnit: 'avocado#week'
+		}
+	]);
+
+	// 4. Discover with multi-filter SearchPicker and open RecipeDetail mounted simultaneously
+	const multiFilterDetailDoc = renderPage((api) => {
+		const baseRecipe = structuredClone(dataMod.seedRecipes[0]!);
+		api.page = 'discover';
+		api.kitchen.preferences.allergies = 'shellfish';
+		api.kitchen.recipes = [
+			{
+				...baseRecipe,
+				id: 'med-quick',
+				title: 'Mediterranean Chickpea Skillet',
+				cuisine: 'Mediterranean',
+				tags: ['vegetarian', 'quick'],
+				time: 20,
+				ingredients: [{ name: 'chickpeas', quantity: 2, unit: 'cup' }]
+			},
+			{
+				...baseRecipe,
+				id: 'med-slow',
+				title: 'Slow Roasted Eggplant',
+				cuisine: 'Mediterranean',
+				tags: ['vegetarian', 'sunday'],
+				time: 55,
+				ingredients: [{ name: 'eggplant', quantity: 2, unit: 'each' }]
+			},
+			{
+				...baseRecipe,
+				id: 'med-conflict',
+				title: 'Garlic Shrimp Orzo',
+				cuisine: 'Mediterranean',
+				tags: ['vegetarian', 'seafood'],
+				time: 18,
+				ingredients: [{ name: 'shrimp', quantity: 250, unit: 'g' }]
+			}
+		];
+		api.filter = 'Quick & easy';
+		api.hideConflictingRecipes = true;
+		api.selectedCuisine = 'Mediterranean';
+		api.selectedTags = ['vegetarian'];
+		api.selectedId = 'med-quick';
+	});
+	const detailIds = assertUniqueIds(multiFilterDetailDoc);
+
+	const multiFilterCombobox = queryAll(
+		multiFilterDetailDoc,
+		(el) => el.tag === 'input' && el.attrs.get('role') === 'combobox'
+	)[0];
+	assert.ok(multiFilterCombobox, 'expected SearchPicker combobox in Discover toolbar');
+	assert.equal(multiFilterCombobox.attrs.get('placeholder'), '2 filters active');
+	assert.equal(multiFilterCombobox.attrs.get('value') ?? '', '');
+
+	const activeChips = queryAll(
+		multiFilterDetailDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'active-filter-chip')
+	);
+	assert.deepEqual(
+		activeChips.map((chip) => accessibleName(chip, detailIds)),
+		['Cuisine: Mediterranean, remove filter', 'Tag: vegetarian, remove filter']
+	);
+
+	const hideConflictsBtn = queryAll(
+		multiFilterDetailDoc,
+		(el) => el.tag === 'button' && el.attrs.get('data-filter') === 'hide-conflicts'
+	)[0];
+	assert.ok(hideConflictsBtn, 'expected Hide conflicts ToggleButton');
+	assert.equal(hideConflictsBtn.attrs.get('aria-pressed'), 'true');
+
+	const detailDialog = queryAll(
+		multiFilterDetailDoc,
+		(el) => el.attrs.get('role') === 'dialog' && hasClass(el, 'recipe-dialog')
+	)[0];
+	assert.ok(detailDialog, 'expected mounted RecipeDetail dialog');
+	assert.equal(accessibleName(detailDialog, detailIds), 'Mediterranean Chickpea Skillet');
+
+	const detailCuisineBadge = queryAll(
+		detailDialog,
+		(el) => el.tag === 'button' && hasClass(el, 'cuisine-badge')
+	)[0];
+	assert.ok(detailCuisineBadge, 'expected .cuisine-badge button inside RecipeDetail');
+	assert.equal(detailCuisineBadge.attrs.get('aria-pressed'), 'true');
+	assert.equal(accessibleName(detailCuisineBadge, detailIds), 'Mediterranean');
+
+	const detailTagBadges = queryAll(
+		detailDialog,
+		(el) => el.tag === 'button' && hasClass(el, 'recipe-badge')
+	);
+	assert.deepEqual(
+		detailTagBadges.map((badge) => ({
+			name: accessibleName(badge, detailIds),
+			pressed: badge.attrs.get('aria-pressed')
+		})),
+		[
+			{ name: 'vegetarian', pressed: 'true' },
+			{ name: 'quick', pressed: 'false' }
+		]
+	);
+});
+
+test('RecipeDetail renders ingredient and HowToSection headings, secondary notes alongside scaled quantities, and continuous step toggles', () => {
+	const detailSource = readRepoFile('src/lib/components/RecipeDetail.svelte');
+	const RecipeDetailServer = loadServerComponent(
+		compileServerComponent(detailSource, 'RecipeDetail.svelte'),
+		{
+			...baseModMap,
+			'#lib/recipe-cover.ts': coverMod,
+			'#lib/recipe-draft.ts': recipeDraftMod,
+			'#lib/recipe-detail.ts': recipeDetailMod,
+			'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButtonServer }
+		}
+	);
+
+	const sectionedRecipe: Recipe = {
+		id: 'cinnamon-rolls',
+		title: 'Cardamom Cinnamon Rolls',
+		description: 'Soft layered rolls with cream cheese frosting.',
+		image: '/covers/cinnamon-rolls.jpg',
+		time: 90,
+		servings: 4,
+		difficulty: 'Medium',
+		cuisine: 'Nordic',
+		tags: ['Baking'],
+		ingredients: [
+			{
+				name: 'all-purpose flour',
+				quantity: 2,
+				unit: 'cups',
+				note: 'sifted',
+				section: 'For the dough'
+			},
+			{
+				name: 'butter',
+				quantity: 3,
+				unit: 'tbsp',
+				note: 'softened, room temperature',
+				section: 'For the filling'
+			},
+			{
+				name: 'black beans',
+				quantity: 1,
+				unit: 'can',
+				note: '15-ounce, drained',
+				section: 'Frosting'
+			}
+		],
+		steps: [
+			'Whisk the flour and yeast together.',
+			'Knead until smooth and elastic.',
+			'Spread frosting over warm rolls.'
+		],
+		stepSections: ['Make the dough', 'Make the dough', 'Bake & frost'],
+		nutrition: {
+			calories: 420,
+			fat: 16,
+			saturatedFat: 9,
+			sodium: 310,
+			carbs: 61,
+			fiber: 3,
+			sugar: 22,
+			protein: 7
+		}
+	};
+
+	const doc = parseHtml(
+		render(RecipeDetailServer, {
+			props: {
+				recipe: sectionedRecipe,
+				initialServings: 8,
+				completedSteps: [1],
+				close: () => {},
+				save: () => {},
+				shop: () => {},
+				plan: () => {},
+				rate: () => {},
+				nutrition: () => {},
+				edit: () => {},
+				remove: () => {},
+				toggleHidden: () => {},
+				busy: false
+			}
+		}).body
+	);
+	const idMap = assertUniqueIds(doc);
+
+	const subheadings = queryAll(
+		doc,
+		(el) => el.tag === 'h4' && hasClass(el, 'recipe-section-subheading')
+	).map((el) => visibleText(el));
+	assert.deepEqual(subheadings, [
+		'For the dough',
+		'For the filling',
+		'Frosting',
+		'Make the dough',
+		'Bake & frost'
+	]);
+
+	const notes = queryAll(doc, (el) => el.tag === 'small' && hasClass(el, 'ingredient-note')).map(
+		(el) => visibleText(el)
+	);
+	assert.deepEqual(notes, ['sifted', 'softened, room temperature', '15-ounce, drained']);
+
+	const ingredientRows = queryAll(doc, (el) => el.tag === 'ul' && hasClass(el, 'ingredients-list'))
+		.flatMap((list) => queryAll(list, (el) => el.tag === 'li'))
+		.map((li) => visibleText(li));
+	assert.deepEqual(ingredientRows, [
+		'4 cups all-purpose flour sifted',
+		'6 tbsp butter softened, room temperature',
+		'2 can black beans 15-ounce, drained'
+	]);
+
+	const stepLists = queryAll(doc, (el) => el.tag === 'ol' && hasClass(el, 'steps-list'));
+	assert.equal(stepLists.length, 2);
+	assert.equal(stepLists[0]!.attrs.get('start'), '1');
+	assert.equal(stepLists[1]!.attrs.get('start'), '3');
+
+	const stepButtons = stepLists.flatMap((list) => queryAll(list, (el) => el.tag === 'button'));
+	assert.deepEqual(
+		stepButtons.map((btn) => ({
+			name: accessibleName(btn, idMap),
+			pressed: btn.attrs.get('aria-pressed'),
+			visible: visibleText(btn)
+		})),
+		[
+			{ name: 'Step 01', pressed: 'false', visible: '01' },
+			{ name: 'Step 02', pressed: 'true', visible: '' },
+			{ name: 'Step 03', pressed: 'false', visible: '03' }
+		]
+	);
+
+	const conflictDoc = parseHtml(
+		render(RecipeDetailServer, {
+			props: {
+				recipe: sectionedRecipe,
+				initialServings: 8,
+				preferences: { diet: 'dairy-free', allergies: '' },
+				close: () => {},
+				save: () => {},
+				shop: () => {},
+				plan: () => {},
+				rate: () => {},
+				nutrition: () => {},
+				edit: () => {},
+				remove: () => {},
+				toggleHidden: () => {},
+				busy: false
+			}
+		}).body
+	);
+	const conflictLis = queryAll(
+		conflictDoc,
+		(el) => el.tag === 'ul' && hasClass(el, 'ingredients-list')
+	).flatMap((list) => queryAll(list, (el) => el.tag === 'li'));
+	assert.deepEqual(
+		conflictLis.map((li) => hasClass(li, 'conflict-ingredient')),
+		[false, true, false]
+	);
+	const conflictTags = queryAll(
+		conflictDoc,
+		(el) => el.tag === 'small' && hasClass(el, 'ingredient-conflict-tag')
+	).map((el) => visibleText(el));
+	assert.equal(conflictTags.length, 1);
 });

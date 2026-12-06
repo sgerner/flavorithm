@@ -88,7 +88,9 @@ function trimmedNonEmptyString(maxLength: number) {
 const rawRecipeIngredientSchema = z.object({
 	name: trimmedNonEmptyString(200),
 	quantity: z.number().min(0).max(1_000_000),
-	unit: z.string().max(40)
+	unit: z.string().max(40),
+	note: z.string().max(200).optional(),
+	section: z.string().max(100).optional()
 });
 
 function normalizeRecipeIngredient(
@@ -97,39 +99,51 @@ function normalizeRecipeIngredient(
 	return {
 		name: ingredient.name.trim(),
 		quantity: normalizeZero(ingredient.quantity),
-		unit: ingredient.unit
+		unit: ingredient.unit,
+		...(ingredient.note !== undefined ? { note: ingredient.note } : {}),
+		...(ingredient.section !== undefined ? { section: ingredient.section } : {})
 	};
 }
 
 export const recipeIngredientSchema =
 	rawRecipeIngredientSchema.transform(normalizeRecipeIngredient);
 
-const rawRecipeSchema = z.object({
-	id: z.string().min(1).max(100),
-	title: trimmedNonEmptyString(200),
-	description: z.string().max(10_000),
-	image: z
-		.string()
-		.max(4_000)
-		.refine(isValidRecipeImage, 'Only public HTTPS URLs or recipe cover paths are allowed'),
-	time: z.number().min(0).max(100_000),
-	servings: z.number().min(1).max(10_000),
-	difficulty: z.string().max(80),
-	cuisine: z.string().max(100),
-	tags: z.array(z.string().max(100)).max(100),
-	ingredients: z.array(rawRecipeIngredientSchema).max(250),
-	steps: z.array(z.string().max(10_000)).max(200),
-	nutrition: rawNutritionSchema,
-	source: rawPublicUrlSchema.optional(),
-	sourceName: trimmedNonEmptyString(200).optional(),
-	provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
-	importNotes: z.array(trimmedNonEmptyString(300)).max(30).optional(),
-	nutritionStale: z.boolean().optional(),
-	rating: z.number().min(0).max(5).optional(),
-	saved: z.boolean().optional(),
-	sampleSaved: z.boolean().optional(),
-	hidden: z.boolean().optional()
-});
+const rawRecipeSchema = z
+	.object({
+		id: z.string().min(1).max(100),
+		title: trimmedNonEmptyString(200),
+		description: z.string().max(10_000),
+		image: z
+			.string()
+			.max(4_000)
+			.refine(isValidRecipeImage, 'Only public HTTPS URLs or recipe cover paths are allowed'),
+		time: z.number().min(0).max(100_000),
+		prepTime: z.number().int().min(0).max(100_000).optional(),
+		cookTime: z.number().int().min(0).max(100_000).optional(),
+		servings: z.number().min(1).max(10_000),
+		difficulty: z.string().max(80),
+		cuisine: z.string().max(100),
+		tags: z.array(z.string().max(100)).max(100),
+		ingredients: z.array(rawRecipeIngredientSchema).max(250),
+		steps: z.array(z.string().max(10_000)).max(200),
+		stepSections: z.array(z.string().max(100)).max(200).optional(),
+		nutrition: rawNutritionSchema,
+		source: rawPublicUrlSchema.optional(),
+		sourceName: trimmedNonEmptyString(200).optional(),
+		provenance: z.enum(['web-import', 'ai-generated', 'manual']).optional(),
+		importNotes: z.array(trimmedNonEmptyString(300)).max(30).optional(),
+		nutritionStale: z.boolean().optional(),
+		rating: z.number().min(0).max(5).optional(),
+		saved: z.boolean().optional(),
+		sampleSaved: z.boolean().optional(),
+		hidden: z.boolean().optional()
+	})
+	.refine(
+		(recipe) =>
+			(recipe.prepTime ?? 0) + (recipe.cookTime ?? 0) <= 100_000 &&
+			recipe.time >= (recipe.prepTime ?? 0) + (recipe.cookTime ?? 0),
+		'Recipe total time must cover prep and cook time within 100,000 minutes.'
+	);
 
 function normalizeRecipe(raw: z.output<typeof rawRecipeSchema>): Recipe {
 	const source = raw.source?.trim() || undefined;
@@ -140,12 +154,15 @@ function normalizeRecipe(raw: z.output<typeof rawRecipeSchema>): Recipe {
 		description: raw.description,
 		image: raw.image.trim(),
 		time: normalizeZero(raw.time),
+		...(raw.prepTime !== undefined ? { prepTime: raw.prepTime } : {}),
+		...(raw.cookTime !== undefined ? { cookTime: raw.cookTime } : {}),
 		servings: normalizeZero(raw.servings),
 		difficulty: raw.difficulty,
 		cuisine: raw.cuisine,
 		tags: raw.tags,
 		ingredients: raw.ingredients.map(normalizeRecipeIngredient),
 		steps: raw.steps,
+		...(raw.stepSections !== undefined ? { stepSections: raw.stepSections.slice() } : {}),
 		nutrition: normalizeNutrition(raw.nutrition),
 		...(source !== undefined ? { source } : {}),
 		...(sourceName !== undefined ? { sourceName } : {}),
@@ -272,6 +289,13 @@ const rawShoppingItemSchema = z.object({
 	checked: z.boolean(),
 	category: z.string().max(100).optional(),
 	sourceKey: z.string().max(200).optional(),
+	requirementKey: z
+		.string()
+		.max(260)
+		.refine((key) => !/[\u0000-\u001f\u007f-\u009f]/.test(key))
+		.optional(),
+	requirementQuantity: z.number().min(0).max(10_000_000_000).optional(),
+	customized: z.boolean().optional(),
 	sample: z.boolean().optional(),
 	restockQuantity: z.number().positive().max(1_000_000).optional(),
 	restockUnit: z.string().max(40).optional(),
@@ -304,6 +328,13 @@ export const appStateSchema = z
 		recipes: z.array(rawRecipeSchema).max(MAX_RECIPES),
 		meals: z.array(rawMealSchema).max(1_000),
 		shopping: z.array(rawShoppingItemSchema).max(1_000),
+		dismissedShopping: z
+			.record(z.string().min(1).max(200), z.record(z.string().min(1).max(260), z.boolean()))
+			.refine((scopes) => Object.keys(scopes).length <= 200)
+			.refine((scopes) =>
+				Object.values(scopes).every((entries) => Object.keys(entries).length <= 1_000)
+			)
+			.optional(),
 		preferences: preferencesSchema
 	})
 	.superRefine((raw, ctx) => {
@@ -373,6 +404,11 @@ export const appStateSchema = z
 				checked: item.checked,
 				...(category !== undefined ? { category } : {}),
 				...(sourceKey !== undefined ? { sourceKey } : {}),
+				...(item.requirementKey !== undefined ? { requirementKey: item.requirementKey } : {}),
+				...(item.requirementQuantity !== undefined
+					? { requirementQuantity: normalizeZero(item.requirementQuantity) }
+					: {}),
+				...(item.customized !== undefined ? { customized: item.customized } : {}),
 				...(item.sample !== undefined ? { sample: item.sample } : {}),
 				...(restockQuantity !== undefined ? { restockQuantity } : {}),
 				...(restockUnit !== undefined ? { restockUnit } : {}),
@@ -385,6 +421,16 @@ export const appStateSchema = z
 			recipes,
 			meals,
 			shopping,
+			...(raw.dismissedShopping !== undefined
+				? {
+						dismissedShopping: Object.fromEntries(
+							Object.entries(raw.dismissedShopping).map(([scope, entries]) => [
+								scope,
+								{ ...entries }
+							])
+						)
+					}
+				: {}),
 			preferences: raw.preferences
 		};
 	});
@@ -536,6 +582,7 @@ function hasUniqueEntityIds(items: ReadonlyArray<{ id: string }>): boolean {
 }
 
 const ROOT_KEYS = ['pantry', 'recipes', 'meals', 'shopping', 'preferences'] as const;
+const ROOT_OPT = ['dismissedShopping'] as const;
 const PANTRY_REQ = ['id', 'name', 'quantity', 'unit', 'category'] as const;
 const PANTRY_OPT = ['expires', 'sample', 'restockQuantity'] as const;
 const RECIPE_REQ = [
@@ -544,12 +591,15 @@ const RECIPE_REQ = [
 	'description',
 	'image',
 	'time',
+	'prepTime',
+	'cookTime',
 	'servings',
 	'difficulty',
 	'cuisine',
 	'tags',
 	'ingredients',
 	'steps',
+	'stepSections',
 	'nutrition'
 ] as const;
 const RECIPE_OPT = [
@@ -564,6 +614,7 @@ const RECIPE_OPT = [
 	'hidden'
 ] as const;
 const ING_REQ = ['name', 'quantity', 'unit'] as const;
+const ING_OPT = ['note', 'section'] as const;
 const NUTRITION_REQ = [
 	'calories',
 	'fat',
@@ -581,6 +632,9 @@ const SHOPPING_REQ = ['id', 'name', 'quantity', 'unit', 'checked'] as const;
 const SHOPPING_OPT = [
 	'category',
 	'sourceKey',
+	'requirementKey',
+	'requirementQuantity',
+	'customized',
 	'sample',
 	'restockQuantity',
 	'restockUnit',
@@ -609,8 +663,20 @@ const EMPTY_KEYS: readonly string[] = [];
 
 function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState {
 	const cleanProto = isObjectPrototypeClean();
-	if (!isPlainObject(value) || !hasExactOptionalKeys(value, ROOT_KEYS, EMPTY_KEYS, cleanProto))
+	if (!isPlainObject(value) || !hasExactOptionalKeys(value, ROOT_KEYS, ROOT_OPT, cleanProto))
 		return false;
+	if (value.dismissedShopping !== undefined) {
+		const scopes = value.dismissedShopping;
+		if (!isPlainObject(scopes) || Object.keys(scopes).length > 200) return false;
+		for (const [scope, entries] of Object.entries(scopes)) {
+			if (!isBoundedString(scope, 1, 200) || !isPlainObject(entries)) return false;
+			const keys = Object.keys(entries);
+			if (keys.length > 1_000) return false;
+			for (const key of keys) {
+				if (!isBoundedString(key, 1, 260) || typeof entries[key] !== 'boolean') return false;
+			}
+		}
+	}
 	if (!Array.isArray(value.pantry) || value.pantry.length > 1_000) return false;
 	for (let i = 0; i < value.pantry.length; i += 1) {
 		const item = value.pantry[i];
@@ -644,6 +710,14 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 				!isBoundedString(recipe.description, 0, 10_000) ||
 				!isCanonicalRecipeImage(recipe.image) ||
 				!isCanonicalNumber(recipe.time, 0, 100_000) ||
+				(recipe.prepTime !== undefined &&
+					(!isCanonicalNumber(recipe.prepTime, 0, 100_000) ||
+						!Number.isInteger(recipe.prepTime))) ||
+				(recipe.cookTime !== undefined &&
+					(!isCanonicalNumber(recipe.cookTime, 0, 100_000) ||
+						!Number.isInteger(recipe.cookTime))) ||
+				(recipe.prepTime ?? 0) + (recipe.cookTime ?? 0) > 100_000 ||
+				recipe.time < (recipe.prepTime ?? 0) + (recipe.cookTime ?? 0) ||
 				!isCanonicalNumber(recipe.servings, 1, 10_000) ||
 				!isBoundedString(recipe.difficulty, 0, 80) ||
 				!isBoundedString(recipe.cuisine, 0, 100)
@@ -659,10 +733,12 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 				const ing = recipe.ingredients[j];
 				if (
 					!isPlainObject(ing) ||
-					!hasExactOptionalKeys(ing, ING_REQ, EMPTY_KEYS, cleanProto) ||
+					!hasExactOptionalKeys(ing, ING_REQ, ING_OPT, cleanProto) ||
 					!isAlreadyTrimmedString(ing.name, 1, 200) ||
 					!isCanonicalNumber(ing.quantity, 0, 1_000_000) ||
-					!isBoundedString(ing.unit, 0, 40)
+					!isBoundedString(ing.unit, 0, 40) ||
+					(ing.note !== undefined && !isBoundedString(ing.note, 0, 200)) ||
+					(ing.section !== undefined && !isBoundedString(ing.section, 0, 100))
 				) {
 					return false;
 				}
@@ -670,6 +746,12 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			if (!Array.isArray(recipe.steps) || recipe.steps.length > 200) return false;
 			for (let j = 0; j < recipe.steps.length; j += 1) {
 				if (!isBoundedString(recipe.steps[j], 0, 10_000)) return false;
+			}
+			if (recipe.stepSections !== undefined) {
+				if (!Array.isArray(recipe.stepSections) || recipe.stepSections.length > 200) return false;
+				for (let j = 0; j < recipe.stepSections.length; j += 1) {
+					if (!isBoundedString(recipe.stepSections[j], 0, 100)) return false;
+				}
 			}
 			const n = recipe.nutrition;
 			if (
@@ -773,6 +855,12 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			(item.category !== undefined && !isAlreadyTrimmedString(item.category, 1, 100)) ||
 			(item.sourceKey !== undefined &&
 				!(isBoundedString(item.sourceKey, 1, 200) && item.sourceKey.trim().length > 0)) ||
+			(item.requirementKey !== undefined &&
+				(!isBoundedString(item.requirementKey, 1, 260) ||
+					/[\u0000-\u001f\u007f-\u009f]/.test(item.requirementKey))) ||
+			(item.requirementQuantity !== undefined &&
+				!isCanonicalNumber(item.requirementQuantity, 0, 10_000_000_000)) ||
+			(item.customized !== undefined && typeof item.customized !== 'boolean') ||
 			(item.sample !== undefined && typeof item.sample !== 'boolean') ||
 			(item.restockQuantity !== undefined &&
 				!(isCanonicalNumber(item.restockQuantity, 0, 1_000_000) && item.restockQuantity > 0)) ||
@@ -862,6 +950,8 @@ function cloneNormalizedState(state: AppState): AppState {
 			description: recipe.description,
 			image: recipe.image,
 			time: recipe.time,
+			...(recipe.prepTime !== undefined ? { prepTime: recipe.prepTime } : {}),
+			...(recipe.cookTime !== undefined ? { cookTime: recipe.cookTime } : {}),
 			servings: recipe.servings,
 			difficulty: recipe.difficulty,
 			cuisine: recipe.cuisine,
@@ -869,9 +959,12 @@ function cloneNormalizedState(state: AppState): AppState {
 			ingredients: recipe.ingredients.map((ing) => ({
 				name: ing.name,
 				quantity: ing.quantity,
-				unit: ing.unit
+				unit: ing.unit,
+				...(ing.note !== undefined ? { note: ing.note } : {}),
+				...(ing.section !== undefined ? { section: ing.section } : {})
 			})),
 			steps: recipe.steps.slice(),
+			...(recipe.stepSections !== undefined ? { stepSections: recipe.stepSections.slice() } : {}),
 			nutrition: {
 				calories: recipe.nutrition.calories,
 				fat: recipe.nutrition.fat,
@@ -920,11 +1013,26 @@ function cloneNormalizedState(state: AppState): AppState {
 			checked: item.checked,
 			...(item.category !== undefined ? { category: item.category } : {}),
 			...(item.sourceKey !== undefined ? { sourceKey: item.sourceKey } : {}),
+			...(item.requirementKey !== undefined ? { requirementKey: item.requirementKey } : {}),
+			...(item.requirementQuantity !== undefined
+				? { requirementQuantity: item.requirementQuantity }
+				: {}),
+			...(item.customized !== undefined ? { customized: item.customized } : {}),
 			...(item.sample !== undefined ? { sample: item.sample } : {}),
 			...(item.restockQuantity !== undefined ? { restockQuantity: item.restockQuantity } : {}),
 			...(item.restockUnit !== undefined ? { restockUnit: item.restockUnit } : {}),
 			...(item.restockSample !== undefined ? { restockSample: item.restockSample } : {})
 		})),
+		...(state.dismissedShopping !== undefined
+			? {
+					dismissedShopping: Object.fromEntries(
+						Object.entries(state.dismissedShopping).map(([scope, entries]) => [
+							scope,
+							{ ...entries }
+						])
+					)
+				}
+			: {}),
 		preferences: {
 			diet: state.preferences.diet,
 			allergies: state.preferences.allergies,

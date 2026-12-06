@@ -460,7 +460,7 @@ export function createUnhydratedState(): AppState {
 		recipes: [],
 		meals: [],
 		shopping: [],
-		preferences: structuredClone(defaultPreferences)
+		preferences: cloneDefaultPreferences()
 	};
 }
 
