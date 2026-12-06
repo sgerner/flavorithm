@@ -11,7 +11,9 @@
 
 	const inviteExpiryFormatter = new Intl.DateTimeFormat('en', {
 		month: 'short',
-		day: 'numeric'
+		day: 'numeric',
+		hour: 'numeric',
+		minute: '2-digit'
 	});
 
 	export type HouseholdMemberItem = {
@@ -41,6 +43,10 @@
 		householdBusy = false,
 		busy = false,
 		inviteCode = '',
+		confirmingInviteId = $bindable(''),
+		inviteCopied = false,
+		confirmCloseUncopiedInvite = false,
+		inviteGuardBannerEl = $bindable<HTMLDivElement | undefined>(undefined),
 		memberToRemove = null,
 		householdNameError = '',
 		householdRenameError = '',
@@ -59,6 +65,8 @@
 		onRevokeInvite,
 		onCreateInvite,
 		onCopyInvite,
+		onKeepInviteOpen = () => {},
+		onCloseWithoutCopyingInvite = () => {},
 		onJoin,
 		onConfirmJoin,
 		onDiscardAndJoin = () => {},
@@ -82,6 +90,10 @@
 		householdBusy?: boolean;
 		busy?: boolean;
 		inviteCode?: string;
+		confirmingInviteId?: string;
+		inviteCopied?: boolean;
+		confirmCloseUncopiedInvite?: boolean;
+		inviteGuardBannerEl?: HTMLDivElement;
 		memberToRemove?: HouseholdMemberItem | null;
 		householdNameError?: string;
 		householdRenameError?: string;
@@ -100,6 +112,8 @@
 		onRevokeInvite: (inviteId: string) => void;
 		onCreateInvite: () => void;
 		onCopyInvite: () => void;
+		onKeepInviteOpen?: () => void;
+		onCloseWithoutCopyingInvite?: () => void;
 		onJoin: (event: SubmitEvent) => void;
 		onConfirmJoin: () => void;
 		onDiscardAndJoin?: () => void;
@@ -148,6 +162,16 @@
 			});
 		}
 		return map;
+	});
+
+	$effect(() => {
+		if (
+			confirmingInviteId &&
+			(!canManageHousehold ||
+				!householdInvites.some((invite) => invite.inviteId === confirmingInviteId))
+		) {
+			confirmingInviteId = '';
+		}
 	});
 </script>
 
@@ -233,22 +257,79 @@
 				<div class="invite-list">
 					{#each householdInvites as invite (invite.inviteId)}
 						{@const inviteLabel = householdInviteLabels.get(invite.inviteId)}
-						<div class="invite-row">
+						{@const confirmingRevoke = confirmingInviteId === invite.inviteId}
+						<div class="invite-row" class:confirming={confirmingRevoke}>
 							<span
 								>Expires {inviteLabel?.expiryText ??
 									inviteExpiryFormatter.format(invite.expiresAt)}</span
-							><button
-								class="text-button danger"
-								aria-label={inviteLabel?.revoke}
-								use:busyAction={householdBusy}
-								use:focusHandoff={{
-									row: '.invite-row',
-									target: 'button',
-									within: '.household-invites',
-									fallback: 'button.primary'
-								}}
-								onclick={() => onRevokeInvite(invite.inviteId)}>Revoke</button
-							>
+							>{#if confirmingRevoke}
+								<div class="unsynced-exit-confirm" role="status">
+									<p>
+										Revoke this invitation? Anyone with this one-time code will no longer be able to
+										join your household.
+									</p>
+									<div class="unsynced-exit-actions">
+										<button
+											type="button"
+											class="secondary"
+											use:busyAction={householdBusy}
+											use:focusHandoff={{
+												within: '.invite-row',
+												target: 'button',
+												fallback: 'button.primary'
+											}}
+											onkeydown={(event) => {
+												if (event.key === 'Escape' && !householdBusy) {
+													event.preventDefault();
+													event.stopPropagation();
+													confirmingInviteId = '';
+												}
+											}}
+											onclick={() => {
+												if (!householdBusy) confirmingInviteId = '';
+											}}>Keep invitation</button
+										><button
+											type="button"
+											class="primary danger-action"
+											aria-label={inviteLabel?.revoke}
+											aria-busy={householdBusy}
+											use:busyAction={householdBusy}
+											use:focusHandoff={{
+												row: '.invite-row',
+												target: 'button',
+												within: '.household-invites',
+												fallback: 'button.primary'
+											}}
+											onkeydown={(event) => {
+												if (event.key === 'Escape' && !householdBusy) {
+													event.preventDefault();
+													event.stopPropagation();
+													confirmingInviteId = '';
+												}
+											}}
+											onclick={() => {
+												if (!householdBusy) onRevokeInvite(invite.inviteId);
+											}}>Revoke invitation</button
+										>
+									</div>
+								</div>
+							{:else}<button
+									type="button"
+									class="text-button danger"
+									aria-label={inviteLabel?.revoke}
+									use:busyAction={householdBusy}
+									use:focusHandoff={{
+										within: '.invite-row',
+										target: '.unsynced-exit-actions .secondary',
+										fallback: 'button.primary'
+									}}
+									onclick={() => {
+										if (!householdBusy) {
+											onClearError();
+											confirmingInviteId = invite.inviteId;
+										}
+									}}>Revoke</button
+								>{/if}
 						</div>
 					{/each}
 				</div>
@@ -261,13 +342,48 @@
 			{#if inviteCode}
 				<div class="invite-code">
 					<code>{inviteCode}</code><button
+						type="button"
 						class="icon-button"
-						aria-label="Copy invitation"
+						aria-label={inviteCopied ? 'Invitation copied' : 'Copy invitation'}
 						aria-describedby="household-invite-help"
 						onclick={onCopyInvite}><Copy size={17} /></button
 					>
 				</div>
-				<p class="field-help" id="household-invite-help">Share privately. This code works once.</p>
+				<p class="field-help" id="household-invite-help">
+					{inviteCopied
+						? 'Invite code copied. Share privately—this one-time code won’t be shown again after closing.'
+						: 'Copy and share privately before closing. This one-time code works once and won’t be shown again.'}
+				</p>
+				{#if confirmCloseUncopiedInvite && !inviteCopied}
+					<div
+						class="unsynced-exit-confirm"
+						role="alert"
+						tabindex="-1"
+						bind:this={inviteGuardBannerEl}
+					>
+						<p>
+							You haven’t copied this one-time invitation code yet. Closing Your household hides it
+							permanently.
+						</p>
+						<div class="unsynced-exit-actions">
+							<button type="button" class="secondary" onclick={onCopyInvite}
+								><Copy size={16} aria-hidden="true" /> Copy invitation</button
+							><button
+								type="button"
+								class="secondary"
+								use:focusHandoff={{
+									target: '.invite-code .icon-button',
+									fallback: '.dialog-close'
+								}}
+								onclick={onKeepInviteOpen}>Keep open</button
+							><button
+								type="button"
+								class="primary danger-action"
+								onclick={onCloseWithoutCopyingInvite}>Close without copying</button
+							>
+						</div>
+					</div>
+				{/if}
 			{/if}
 		</section>
 	{:else}
@@ -549,6 +665,7 @@
 	}
 	.invite-row {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
 		gap: 12px;
@@ -556,9 +673,18 @@
 		border-bottom: 1px solid var(--line);
 		font-size: 14px;
 	}
+	.invite-row.confirming {
+		padding-block: 10px 2px;
+	}
+	.invite-row :global(.unsynced-exit-confirm) {
+		flex: 1 1 100%;
+		margin: 2px 0 10px;
+	}
 	.invite-row button {
 		min-width: 44px;
 		min-height: 44px;
+	}
+	.invite-row .text-button {
 		padding-inline: 6px;
 	}
 </style>

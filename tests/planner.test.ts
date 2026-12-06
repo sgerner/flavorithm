@@ -386,6 +386,8 @@ function injectPlannerHook(svelteSource: string): string {
 		set pantryInput(value: string) { pantryInput = value; },
 		get stagedScanFile() { return stagedScanFile; },
 		set stagedScanFile(value: File | null) { stagedScanFile = value; },
+		get stagedScanUntried() { return stagedScanUntried; },
+		set stagedScanUntried(value: boolean) { stagedScanUntried = value; },
 		get apiKey() { return apiKey; },
 		set apiKey(value: string) { apiKey = value; },
 		get generateBusy() { return generateBusy; },
@@ -755,6 +757,7 @@ type PlannerHarnessApi = {
 	error: string;
 	pantryInput: string;
 	stagedScanFile: File | null;
+	stagedScanUntried: boolean;
 	apiKey: string;
 	generateBusy: boolean;
 	nutritionBusy: boolean;
@@ -7127,6 +7130,21 @@ test('+page.svelte addIngredients and movePurchasedToPantry enforce 1,000-lot ca
 		assert.equal(api.kitchen.pantry.find((item) => item.id === 'lot-0')?.quantity, 1);
 		assert.equal(api.kitchen.shopping.length, 1);
 		assert.equal(api.kitchen.shopping[0].id, 'checked-saffron');
+		assert.equal((api.stagedScanFile as File | null)?.name, 'receipt.jpg');
+		assert.equal(api.stagedScanUntried, false);
+
+		// Untried staged photo routes addIngredients through scanPantryPhoto (opening auth for guest) without dropping photo
+		api.stagedScanUntried = true;
+		api.modal = 'pantry';
+		api.pantryInput = '1 avocado';
+		await api.addIngredients();
+		assert.equal(api.modal, 'auth');
+		assert.equal((api.stagedScanFile as File | null)?.name, 'receipt.jpg');
+		assert.equal(api.stagedScanUntried, false);
+		assert.equal(api.kitchen.pantry.length, 999);
+		api.stagedScanFile = null;
+		api.modal = '';
+		api.pantryInput = '';
 
 		// 3. movePurchasedToPantry full overflow vs zero/sub-minimum quantity early returns (even at 1,000 lots),
 		// then partial move with 0.005 / 6-decimal precision + Undo snapshot restoration.

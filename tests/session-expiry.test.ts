@@ -1206,6 +1206,7 @@ test('real +page.svelte local session expiry locks household view, pauses auto-s
 		assert.equal(app.documentTheme, 'terracotta');
 		assert.equal(app.documentDark, true);
 		const accountUser = structuredClone(JSON.parse(JSON.stringify(app.user)) as User);
+		accountUser.householdName = 'Ada Lovelace’s household';
 
 		// Stage offline household edits BEFORE session expiry so pending edits exist under accountUser.
 		app.online = false;

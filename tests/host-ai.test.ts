@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 const db = await import('../src/lib/server/db.ts');
 const storage = await import('../src/lib/server/oauth-storage.ts');
@@ -1501,6 +1502,182 @@ test('unreadable host-chatgpt envelopes deactivate Host AI cleanly without HTTP 
 	} finally {
 		host.configureHostAI(admin.user.id);
 		delete process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY;
+		delete process.env.FLAVORITHM_HOST_ADMIN_USER_ID;
+		delete process.env.FLAVORITHM_HOST_AI_SHARED;
+	}
+});
+
+test('GET /api/connections/chatgpt exposes hostShared only to hostAdmin and AIConnection.svelte renders plain-language sharing status without env-var syntax', async () => {
+	const { readFileSync } = await import('node:fs');
+	const { createRequire } = await import('node:module');
+	const { runInNewContext } = await import('node:vm');
+	const { compile } = await import('svelte/compiler');
+	const { render } = await import('svelte/server');
+	const svelteServer = createRequire(import.meta.url)('svelte/internal/server');
+	const svelte = await import('svelte');
+	const ts = (await import('typescript')).default;
+	const focusMod = await import('../src/lib/focus.ts');
+	const formValidationMod = await import('../src/lib/form-validation.ts');
+	const aiConnectionsMod = await import('../src/lib/ai-connections.ts');
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const connectionsRoute = await import('../src/routes/api/connections/chatgpt/+server.ts');
+
+	const admin = await db.registerUser(
+		'Host Admin Copy',
+		'host-admin-copy@example.com',
+		'correct horse battery'
+	);
+	const member = await db.registerUser(
+		'Host Member Copy',
+		'host-member-copy@example.com',
+		'correct horse battery'
+	);
+	process.env.FLAVORITHM_HOST_ADMIN_USER_ID = admin.user.id;
+	const origin = 'https://flavorithm.example';
+
+	try {
+		delete process.env.FLAVORITHM_HOST_AI_SHARED;
+		const adminUnsharedRes = await connectionsRoute.GET({
+			locals: { user: admin.user },
+			url: new URL(`${origin}/api/connections/chatgpt`),
+			getClientAddress: () => '127.0.0.1'
+		} as any);
+		const adminUnsharedJson = (await adminUnsharedRes.json()) as Record<string, unknown>;
+		assert.equal(adminUnsharedJson.hostAdmin, true);
+		assert.equal(adminUnsharedJson.hostShared, false);
+
+		const memberUnsharedRes = await connectionsRoute.GET({
+			locals: { user: member.user },
+			url: new URL(`${origin}/api/connections/chatgpt`),
+			getClientAddress: () => '127.0.0.1'
+		} as any);
+		const memberUnsharedJson = (await memberUnsharedRes.json()) as Record<string, unknown>;
+		assert.equal(memberUnsharedJson.hostAdmin, false);
+		assert.equal('hostShared' in memberUnsharedJson, false);
+
+		process.env.FLAVORITHM_HOST_AI_SHARED = 'true';
+		const adminSharedRes = await connectionsRoute.GET({
+			locals: { user: admin.user },
+			url: new URL(`${origin}/api/connections/chatgpt`),
+			getClientAddress: () => '127.0.0.1'
+		} as any);
+		const adminSharedJson = (await adminSharedRes.json()) as Record<string, unknown>;
+		assert.equal(adminSharedJson.hostAdmin, true);
+		assert.equal(adminSharedJson.hostShared, true);
+
+		const memberSharedRes = await connectionsRoute.GET({
+			locals: { user: member.user },
+			url: new URL(`${origin}/api/connections/chatgpt`),
+			getClientAddress: () => '127.0.0.1'
+		} as any);
+		const memberSharedJson = (await memberSharedRes.json()) as Record<string, unknown>;
+		assert.equal(memberSharedJson.hostAdmin, false);
+		assert.equal('hostShared' in memberSharedJson, false);
+
+		const aiSource = readFileSync('src/lib/components/AIConnection.svelte', 'utf8');
+		assert.equal(aiSource.includes('FLAVORITHM_HOST_AI_SHARED'), false);
+
+		const noop = () => {};
+		const iconProxy = new Proxy(
+			{},
+			{
+				get: () => noop
+			}
+		);
+		const compiledJs = ts.transpileModule(
+			compile(aiSource, {
+				filename: 'src/lib/components/AIConnection.svelte',
+				generate: 'server'
+			}).js.code,
+			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+		).outputText;
+		const modMap: Record<string, unknown> = {
+			svelte,
+			'svelte/internal/server': svelteServer,
+			'svelte/internal/disclose-version': {},
+			'@lucide/svelte': iconProxy,
+			'./FormField.svelte': { __esModule: true, default: noop },
+			'./HostAIDefault.svelte': { __esModule: true, default: noop },
+			'./SearchPicker.svelte': { __esModule: true, default: noop },
+			'#lib/focus.ts': focusMod,
+			'#lib/form-validation.ts': formValidationMod,
+			'#lib/identity-headers.ts': identityHeadersMod,
+			'#lib/motion.ts': { revealMotion: () => ({}) },
+			'#lib/ai-connections.ts': aiConnectionsMod
+		};
+		const exportsObj: { default?: any } = {};
+		const sandbox: Record<string, unknown> = {
+			exports: exportsObj,
+			require: (id: string) => {
+				if (id in modMap) return modMap[id];
+				throw new Error(`Unexpected module ${id}`);
+			},
+			Number,
+			String,
+			Boolean,
+			Object,
+			Array
+		};
+		sandbox.globalThis = sandbox;
+		runInNewContext(compiledJs, sandbox);
+
+		const baseProps = {
+			preferences: createInitialState().preferences,
+			apiKey: '',
+			providers: [],
+			accountModels: [],
+			signedIn: true,
+			managedAuth: false,
+			busy: false,
+			loading: false,
+			catalogError: '',
+			authorizationUrl: '',
+			device: null,
+			oncancel: () => {},
+			oncopycode: () => {},
+			onselect: () => {},
+			onaccount: () => {},
+			onconnect: () => {},
+			ondisconnect: () => {},
+			onrefresh: () => {},
+			onsignin: () => {}
+		};
+
+		const unsharedHtml = render(exportsObj.default, {
+			props: {
+				...baseProps,
+				chatGPT: {
+					configured: true,
+					mode: 'device',
+					hostAdmin: true,
+					hostShared: false,
+					host: null,
+					accounts: []
+				}
+			}
+		}).body;
+		assert.match(unsharedHtml, /Host AI administration/);
+		assert.match(unsharedHtml, /server operator/i);
+		assert.match(unsharedHtml, /admin account only/i);
+		assert.equal(unsharedHtml.includes('FLAVORITHM_HOST_AI_SHARED'), false);
+
+		const sharedHtml = render(exportsObj.default, {
+			props: {
+				...baseProps,
+				chatGPT: {
+					configured: true,
+					mode: 'device',
+					hostAdmin: true,
+					hostShared: true,
+					host: { model: 'gpt-5-codex' },
+					accounts: []
+				}
+			}
+		}).body;
+		assert.match(sharedHtml, /Host AI administration/);
+		assert.match(sharedHtml, /Shared with every signed-in account on this server by default/);
+		assert.equal(sharedHtml.includes('FLAVORITHM_HOST_AI_SHARED'), false);
+	} finally {
 		delete process.env.FLAVORITHM_HOST_ADMIN_USER_ID;
 		delete process.env.FLAVORITHM_HOST_AI_SHARED;
 	}

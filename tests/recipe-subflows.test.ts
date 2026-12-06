@@ -15,7 +15,8 @@ import {
 	isRecipeDetailInert,
 	pickRecipeForPlan,
 	resolveSelectedRecipe,
-	type EscapeLayerState
+	type EscapeLayerState,
+	type ParentModal
 } from '../src/lib/recipe-subflows.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 
@@ -721,4 +722,47 @@ test('layered Escape ignores defaultPrevented and dismisses modal, editingRecipe
 	// 9th Escape with nothing open is a no-op.
 	step = dismissEscapeLayer({ key: 'Escape' }, state);
 	assert.equal(step.dismissed, 'none');
+});
+
+test('closeModalDialog and dismissEscapeLayer restore parentModal on onboarding, delete, confirmJoin, removeMember, and leave exits', () => {
+	const cases: Array<{
+		modal: string;
+		parentModal: ParentModal;
+		expectedModal: string;
+	}> = [
+		{ modal: 'onboarding', parentModal: 'settings', expectedModal: 'settings' },
+		{ modal: 'onboarding', parentModal: 'taste', expectedModal: 'taste' },
+		{ modal: 'onboarding', parentModal: '', expectedModal: '' },
+		{ modal: 'delete', parentModal: 'settings', expectedModal: 'settings' },
+		{ modal: 'delete', parentModal: '', expectedModal: '' },
+		{ modal: 'confirmJoin', parentModal: 'household', expectedModal: 'household' },
+		{ modal: 'confirmJoin', parentModal: '', expectedModal: '' },
+		{ modal: 'removeMember', parentModal: 'household', expectedModal: 'household' },
+		{ modal: 'removeMember', parentModal: '', expectedModal: '' },
+		{ modal: 'leave', parentModal: 'household', expectedModal: 'household' },
+		{ modal: 'leave', parentModal: '', expectedModal: '' }
+	];
+
+	for (const { modal, parentModal, expectedModal } of cases) {
+		const initial = makeEscapeState({
+			modal,
+			parentModal,
+			memberToRemove: modal === 'removeMember' ? { id: 'member-2', name: 'Sam' } : null,
+			onboardingStatus: modal === 'onboarding' ? undefined : 'completed'
+		});
+		const closed = closeModalDialog(initial);
+		assert.equal(closed.modal, expectedModal, `${modal} with parentModal=${parentModal}`);
+		assert.equal(closed.parentModal, '');
+		if (modal === 'removeMember') {
+			assert.equal(closed.memberToRemove, null);
+		}
+		if (modal === 'onboarding') {
+			assert.equal(closed.onboardingStatus, 'skipped');
+		}
+
+		const escaped = dismissEscapeLayer({ key: 'Escape' }, initial);
+		assert.equal(escaped.dismissed, 'modal');
+		assert.equal(escaped.state.modal, expectedModal);
+		assert.equal(escaped.state.parentModal, '');
+	}
 });

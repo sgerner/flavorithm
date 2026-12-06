@@ -15,12 +15,16 @@
 		retry,
 		resolve,
 		exportPending,
+		syncNow,
+		lastCheckedAt = null,
+		now,
+		revalidating = false,
 		sessionExpired = false,
 		signIn,
 		discardRecovery,
 		detachedRecovery = false,
-		error = '',
-		quarantined = false
+		quarantined = false,
+		error = ''
 	}: {
 		kitchen: AppState;
 		online: boolean;
@@ -31,12 +35,16 @@
 		retry: () => void;
 		resolve: (choice: 'local' | 'remote') => void;
 		exportPending: () => void;
+		syncNow?: () => void;
+		lastCheckedAt?: number | null;
+		now?: number;
+		revalidating?: boolean;
 		sessionExpired?: boolean;
 		signIn?: () => void;
 		discardRecovery?: () => void;
 		detachedRecovery?: boolean;
-		error?: string;
 		quarantined?: boolean;
+		error?: string;
 	} = $props();
 	const reviewPanelId = $props.id();
 	let review = $state(false);
@@ -46,10 +54,29 @@
 			!sessionExpired &&
 			!pending &&
 			!syncing &&
+			!revalidating &&
 			!conflicts.length &&
 			!error &&
 			!detachedRecovery
 	);
+	let busySyncing = $derived(syncing || revalidating);
+	let showSyncNow = $derived(
+		ready && !sessionExpired && !detachedRecovery && !conflicts.length && !error
+	);
+	let lastCheckedCopy = $derived.by(() => {
+		if (lastCheckedAt === null || lastCheckedAt === undefined) return '';
+		const referenceNow =
+			now !== undefined ? now : typeof Date !== 'undefined' ? Date.now() : lastCheckedAt;
+		const elapsedMs = referenceNow > lastCheckedAt ? referenceNow - lastCheckedAt : 0;
+		const elapsedSeconds = (elapsedMs / 1000) | 0;
+		if (elapsedSeconds < 45) return 'Checked just now';
+		const elapsedMinutes = (elapsedSeconds / 60) | 0;
+		if (elapsedMinutes < 60) return `Checked ${elapsedMinutes}m ago`;
+		const elapsedHours = (elapsedMinutes / 60) | 0;
+		if (elapsedHours < 24) return `Checked ${elapsedHours}h ago`;
+		const elapsedDays = (elapsedHours / 24) | 0;
+		return `Checked ${elapsedDays}d ago`;
+	});
 	let reviewOpen = $derived(!sessionExpired && review && conflicts.length > 0);
 	let conflictLabels = $derived.by(() => {
 		const counts = new Map<string, number>();
@@ -143,12 +170,24 @@
 	}
 </script>
 
-{#if online && ready && !sessionExpired && !pending && !syncing && !conflicts.length && !error && !detachedRecovery}
-	<p class="muted" role="status">Kitchen saved</p>
-{:else}
-	<section class="sync-notice" aria-label="Kitchen synchronization" in:revealMotion|global>
-		<div role="status" aria-live="polite" aria-atomic="true">
-			{#if !online}<CloudOff size={18} /><span
+<section
+	class:sync-bar={saved}
+	class:sync-notice={!saved}
+	role={saved ? undefined : 'region'}
+	aria-label={saved ? undefined : 'Kitchen synchronization'}
+	in:revealMotion|global
+>
+	<div class="sync-status-group">
+		<div
+			class="sync-status-line"
+			class:muted={saved}
+			role="status"
+			aria-live="polite"
+			aria-atomic="true"
+		>
+			{#if saved}
+				<span>Kitchen saved</span>
+			{:else if !online}<CloudOff size={18} aria-hidden="true" /><span
 					>Offline{pending
 						? ' · Changes pending on this device'
 						: detachedRecovery
@@ -161,7 +200,9 @@
 						: 'Session expired · Sign in again to sync'}</span
 				>
 			{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
-			{:else if syncing}<RefreshCw size={18} /><span>Syncing your kitchen…</span>
+			{:else if busySyncing}<RefreshCw size={18} aria-hidden="true" /><span
+					>Syncing your kitchen…</span
+				>
 			{:else if pending}<span
 					>{error
 						? 'Kitchen sync failed. Your changes are pending.'
@@ -180,12 +221,22 @@
 					when ready.</span
 				>{/if}
 		</div>
-		{#if error && (!sessionExpired || error !== 'Authentication required')}<p
-				class="error"
-				role="alert"
-			>
-				{error}
-			</p>{/if}
+		{#if lastCheckedCopy}
+			<span class="sync-last-checked muted">· {lastCheckedCopy}</span>
+		{/if}
+	</div>
+	{#if showSyncNow}
+		<button
+			class="secondary sync-now-button"
+			type="button"
+			disabled={!online || busySyncing}
+			use:busyAction={busySyncing}
+			onclick={() => {
+				if (online && !busySyncing) (syncNow ?? retry)();
+			}}>Sync now</button
+		>
+	{/if}
+	{#if !saved}
 		{#if sessionExpired && signIn}
 			<button class="primary" type="button" onclick={signIn}>Sign in to unlock</button>
 		{:else if conflicts.length}
@@ -195,26 +246,27 @@
 				controls={reviewOpen ? reviewPanelId : undefined}
 				onclick={() => (review = !review)}>Review changes</DisclosureButton
 			>
-		{:else if online && !syncing && (!ready || pending || Boolean(error))}<button
+		{:else if !showSyncNow && online && !busySyncing && (!ready || pending || Boolean(error))}<button
 				class="secondary"
 				type="button"
 				use:focusHandoff={{ fallback: '#kitchen-content' }}
 				onclick={retry}>Retry sync</button
-			>{/if}
-		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (ready && Boolean(error)) || (Boolean(error) && error !== 'Could not load your kitchen.')) && !reviewOpen}
-			<button
-				class="secondary"
-				type="button"
-				use:focusHandoff={{ fallback: '#kitchen-content' }}
-				onclick={exportPending}><Download size={16} /> Back up my changes</button
+			>
+		{/if}
+		{#if error && (!sessionExpired || error !== 'Authentication required')}<p
+				class="error"
+				role="alert"
+			>
+				{error}
+			</p>{/if}
+		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (Boolean(error) && (ready || error !== 'Could not load your kitchen.')) || error.includes('quarantined')) && !reviewOpen}
+			<button class="secondary" type="button" onclick={exportPending}
+				><Download size={16} /> Back up my changes</button
 			>
 		{/if}
 		{#if !sessionExpired && detachedRecovery && discardRecovery && !reviewOpen}
-			<button
-				class="secondary"
-				type="button"
-				use:focusHandoff={{ fallback: '#kitchen-content' }}
-				onclick={discardRecovery}>Discard recovery data</button
+			<button class="secondary" type="button" onclick={discardRecovery}
+				>Discard recovery data</button
 			>
 		{/if}
 		{#if reviewOpen}
@@ -265,29 +317,37 @@
 						class="secondary"
 						type="button"
 						disabled={!online}
-						use:busyAction={syncing}
+						use:busyAction={busySyncing}
 						use:focusHandoff={{ fallback: '#kitchen-content' }}
 						onclick={() => {
-							if (!syncing && online) resolve('remote');
+							if (!busySyncing && online) resolve('remote');
 						}}>Use household values</button
 					>
 					<button
 						class="primary"
 						type="button"
 						disabled={!online}
-						use:busyAction={syncing}
+						use:busyAction={busySyncing}
 						use:focusHandoff={{ fallback: '#kitchen-content' }}
 						onclick={() => {
-							if (!syncing && online) resolve('local');
+							if (!busySyncing && online) resolve('local');
 						}}>Use my values</button
 					>
 				</div>
 			</div>
 		{/if}
-	</section>
-{/if}
+	{/if}
+</section>
 
 <style>
+	.sync-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.5rem 0.75rem;
+		margin-block-end: 0.5rem;
+	}
 	.sync-notice {
 		padding: 1rem;
 		border-block: 1px solid var(--line);
@@ -297,6 +357,31 @@
 		align-items: center;
 		flex-wrap: wrap;
 		gap: 0.75rem;
+	}
+	.sync-status-group {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.35rem;
+	}
+	.sync-notice > .sync-status-group {
+		flex: 1;
+		min-width: 12rem;
+	}
+	.sync-status-line {
+		display: inline-flex;
+		gap: 0.5rem;
+		align-items: center;
+	}
+	.sync-status-line.muted,
+	.sync-last-checked {
+		line-height: 1.7;
+		font-size: 0.9375rem;
+	}
+	.sync-now-button {
+		padding: 0.35rem 0.75rem;
+		font-size: 0.875rem;
+		min-height: 2.25rem;
 	}
 	.sync-review {
 		flex-basis: 100%;

@@ -92,8 +92,8 @@ export const POST: RequestHandler = async (event) => {
 		const etag = isTransition && state ? getStateEtag(event.locals.user) : null;
 		return Response.json(
 			{
-				name: getHouseholdName(event.locals.user),
 				...(isTransition ? { user: event.locals.user, state, etag } : {}),
+				name: getHouseholdName(event.locals.user),
 				members,
 				invites: listHouseholdInvites(event.locals.user),
 				canManage: members.some(

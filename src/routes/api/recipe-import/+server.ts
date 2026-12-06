@@ -177,6 +177,8 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 										provider: 'chatgpt',
 										model: host.model,
 										connection: {
+											userId: host.userId,
+											accountId: host.accountId,
 											accessToken: resolved.accessToken,
 											codex: resolved.codex,
 											catalogFetcher: event.fetch
@@ -246,6 +248,8 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 										model,
 										reasoning: payload.reasoning,
 										connection: {
+											userId: currentUser.id,
+											accountId,
 											accessToken: resolved.accessToken,
 											codex: resolved.codex,
 											catalogFetcher: event.fetch
