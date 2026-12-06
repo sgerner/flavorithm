@@ -38,8 +38,9 @@
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
-	import { activeFocusedElement, busyAction, focusHandoff } from '#lib/focus.ts';
+	import { activeFocusedElement, busyAction, focusHandoff, focusTrap } from '#lib/focus.ts';
 	import {
+		classifyAuthServerError,
 		describeBy,
 		fieldAria,
 		focusFirstInvalid,
@@ -51,7 +52,8 @@
 		validatePantryInput,
 		validatePassword,
 		validatePlannedServings,
-		validateRegistrationName
+		validateRegistrationName,
+		validateThinkingBudget
 	} from '#lib/form-validation.ts';
 	import FormField from '#lib/components/FormField.svelte';
 	import {
@@ -60,6 +62,7 @@
 		generateRecipesLabel,
 		scanIngredientsLabel
 	} from '#lib/action-labels.ts';
+	import DialogCloseButton from '#lib/components/DialogCloseButton.svelte';
 	import { revealMotion, fadeMotion, motionDuration, prefersReducedMotion } from '#lib/motion.ts';
 	import {
 		calendarDayScrollLeft,
@@ -99,13 +102,14 @@
 		ChevronRight,
 		LogOut,
 		Download,
+		Copy,
 		Share2,
 		Leaf,
 		SlidersHorizontal,
-		Flame,
 		ChefHat,
 		Star,
 		Menu,
+		LoaderCircle,
 		RefreshCw
 	} from '@lucide/svelte';
 	import type { AppState, Meal, Preferences, Recipe, User } from '#lib/types.ts';
@@ -274,11 +278,17 @@
 		normalizeLabelPart,
 		prefixSafeLabel
 	} from '#lib/aria-labels.ts';
-	import { applyRecipeRating, bookmarkLabel, formatCompactRecipeTime } from '#lib/recipe-detail.ts';
-	import RecipeDetail from '#lib/components/RecipeDetail.svelte';
+	import {
+		bookmarkLabel,
+		formatCompactRecipeTime,
+		parseNutritionEstimate
+	} from '#lib/recipe-detail.ts';
 	import SearchPicker from '#lib/components/SearchPicker.svelte';
-	import ButlerChat from '#lib/components/ButlerChat.svelte';
-	import { applyButlerCommands, type ButlerCommand } from '#lib/butler.ts';
+	import BasilAvatar from '#lib/components/BasilAvatar.svelte';
+	import type ButlerChatType from '#lib/components/ButlerChat.svelte';
+	import type RecipeEditorType from '#lib/components/RecipeEditor.svelte';
+	import type RecipeImportType from '#lib/components/RecipeImport.svelte';
+	import type { ButlerCommand } from '#lib/butler.ts';
 	import {
 		buildButlerUndoState,
 		reconcileButlerUndoViews,
@@ -286,19 +296,15 @@
 		type ButlerExportKind
 	} from '#lib/butler-actions.ts';
 	import {
-		BUTLER_HISTORY_LIMIT,
 		matchesButlerSnapshot,
-		pairButlerHistory,
 		snapshotButlerKitchen,
 		type ButlerChatResult
 	} from '#lib/butler-chat.ts';
-	import RecipeEditor from '#lib/components/RecipeEditor.svelte';
 	import SyncStatus from '#lib/components/SyncStatus.svelte';
 	import StatusRegion from '#lib/components/StatusRegion.svelte';
 	import DisclosureButton from '#lib/components/DisclosureButton.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
-	import AIConnection from '#lib/components/AIConnection.svelte';
-	import VoiceSettings from '#lib/components/VoiceSettings.svelte';
+	import VoiceSessionBanner from '#lib/components/VoiceSessionBanner.svelte';
 	import {
 		announce,
 		announceDeferred,
@@ -316,27 +322,17 @@
 		trackToastClearance
 	} from '#lib/status.ts';
 	import {
-		appendDictatedText,
 		captureVoiceContinuation,
-		formatVoiceSessionIdentity,
 		isVoiceDialog,
-		isVoiceTargetActive,
-		parseQuickShoppingItems,
-		planRetainedVoiceTrigger,
-		planVoiceRetry,
-		planVoiceStart,
 		resolveClosedDialog,
 		resolveClosedVoiceContinuation,
 		resolveVoicePostAuth,
-		VoiceCapture,
 		type ResumeDialog,
 		type VoiceContinuation,
-		type VoiceRetryPlan,
-		type VoiceStartPlan,
-		type VoiceState,
 		type VoiceTarget
 	} from '#lib/voice-capture.ts';
-	import { voiceProviders, type VoiceProvider } from '#lib/voice-config.ts';
+	import { createInitialVoiceSnapshot, createVoiceController } from '#lib/voice-controller.ts';
+	import { voiceProviders } from '#lib/voice-config.ts';
 	import {
 		CHATGPT_OAUTH_POLL_INTERVAL_MS,
 		CHATGPT_OAUTH_TTL_MS,
@@ -357,7 +353,6 @@
 		type ConnectionPollHandle
 	} from '#lib/ai-connections.ts';
 	import {
-		applyScopedNutritionResult,
 		canonicalEqual,
 		clearSessionResetToken,
 		consumeHostAIDefaultNotice,
@@ -390,23 +385,29 @@
 		DEFAULT_SYNC_COALESCE_MS
 	} from '#lib/client-sync.ts';
 	import type { SyncConflict } from '#lib/offline-sync.ts';
-	import RecipeImport, {
-		emptyImportSession,
-		type ImportSession
-	} from '#lib/components/RecipeImport.svelte';
 	import {
 		containsEmbeddedUrlScheme,
 		extractRecipeUrlFromText,
 		parseStructuredRecipeText
 	} from '#lib/recipe-scraper.ts';
 	import {
+		applyApprovedNutrition,
+		applyGeneratedBatchSave,
 		applyImportedRecipeSave,
 		canAppendImportTranscript,
+		emptyGeneratedBatch,
+		emptyImportSession,
 		invalidateImportSessionUndo,
+		isReviewingGeneratedBatch,
 		isReviewingImportDraft,
 		registerImportSessionUndo,
-		replaceImportSessionWithUrl
+		replaceImportSessionWithUrl,
+		type ImportSession,
+		stageGeneratedRecipes,
+		toggleGeneratedCandidate,
+		type GeneratedRecipeBatch
 	} from '#lib/import-session.ts';
+	import { createModalPreloader, scheduleIdleWarmup } from '#lib/modal-preloader.ts';
 	import {
 		createDraftBaseline,
 		isValidNutrition,
@@ -733,19 +734,24 @@
 		if (imageInput) imageInput.value = '';
 		if (!silent && wasBusy) notify('Photo scan cancelled.');
 	}
-	function cancelGenerate() {
+	let generatedBatch = $state<GeneratedRecipeBatch>(emptyGeneratedBatch());
+	let generateReviewHeading = $state<HTMLHeadingElement>();
+	let pendingNutrition = $state<{ recipeId: string; nutrition: Recipe['nutrition'] } | null>(null);
+	function cancelGenerate(clearBatch: boolean | Event = false) {
 		if (generateWorkflow.cancel() && modal === 'generate') error = '';
+		if (clearBatch === true) generatedBatch = emptyGeneratedBatch();
 	}
-	function cancelNutrition() {
+	function cancelNutrition(clearStaged: boolean | Event = true) {
 		nutritionWorkflow.cancel();
+		if (clearStaged !== false) pendingNutrition = null;
 	}
 	function cancelSearch() {
 		if (searchWorkflow.cancel() && modal === 'search') error = '';
 	}
 	function cancelAllAIWorkflows() {
 		cancelScan(true);
-		generateWorkflow.cancel();
-		nutritionWorkflow.cancel();
+		cancelGenerate(true);
+		cancelNutrition(true);
 		searchWorkflow.cancel();
 	}
 	let mobileNav = $state(false);
@@ -783,6 +789,129 @@
 		taste: 'Recipe preferences',
 		search: 'Find recipes online'
 	};
+	type LazyModalKey =
+		| 'recipeDetail'
+		| 'recipeEditor'
+		| 'recipeImport'
+		| 'voiceSettings'
+		| 'aiConnection'
+		| 'butlerChat';
+	let RecipeDetailComponent = $state.raw<
+		(typeof import('#lib/components/RecipeDetail.svelte'))['default'] | null
+	>(null);
+	let ButlerChatComponent = $state.raw<
+		(typeof import('#lib/components/ButlerChat.svelte'))['default'] | null
+	>(null);
+	let RecipeEditorComponent = $state.raw<
+		(typeof import('#lib/components/RecipeEditor.svelte'))['default'] | null
+	>(null);
+	let RecipeImportComponent = $state.raw<
+		(typeof import('#lib/components/RecipeImport.svelte'))['default'] | null
+	>(null);
+	let VoiceSettingsComponent = $state.raw<
+		(typeof import('#lib/components/VoiceSettings.svelte'))['default'] | null
+	>(null);
+	let AIConnectionComponent = $state.raw<
+		(typeof import('#lib/components/AIConnection.svelte'))['default'] | null
+	>(null);
+	type VoiceCaptureConstructor = (typeof import('#lib/voice-capture.ts'))['VoiceCapture'];
+	let VoiceCaptureClass: VoiceCaptureConstructor | null = null;
+	let modalErrors = $state<Record<LazyModalKey, string>>({
+		recipeDetail: '',
+		recipeEditor: '',
+		recipeImport: '',
+		voiceSettings: '',
+		aiConnection: '',
+		butlerChat: ''
+	});
+	const modalPreloader = createModalPreloader({
+		recipeDetail: () =>
+			import('#lib/components/RecipeDetail.svelte').then(
+				(m) => (RecipeDetailComponent = m.default)
+			),
+		recipeEditor: () =>
+			import('#lib/components/RecipeEditor.svelte').then(
+				(m) => (RecipeEditorComponent = m.default)
+			),
+		recipeImport: () =>
+			import('#lib/components/RecipeImport.svelte').then(
+				(m) => (RecipeImportComponent = m.default)
+			),
+		voiceSettings: () =>
+			import('#lib/components/VoiceSettings.svelte').then((m) => {
+				const restoreHeading =
+					typeof document !== 'undefined' &&
+					document.activeElement?.id === 'voice-settings-heading';
+				VoiceSettingsComponent = m.default;
+				if (restoreHeading) {
+					void tick().then(() => {
+						if (modal === 'settings') {
+							const heading = document.getElementById('voice-settings-heading');
+							heading?.scrollIntoView?.({ block: 'start', behavior: 'instant' });
+							heading?.focus({ preventScroll: true });
+						}
+					});
+				}
+				return m.default;
+			}),
+		aiConnection: () =>
+			import('#lib/components/AIConnection.svelte').then((m) => {
+				const restoreHeading =
+					typeof document !== 'undefined' && document.activeElement?.id === 'ai-connection-heading';
+				AIConnectionComponent = m.default;
+				if (restoreHeading) {
+					void tick().then(() => {
+						if (modal === 'settings') document.getElementById('ai-connection-heading')?.focus();
+					});
+				}
+				return m.default;
+			}),
+		butlerChat: () =>
+			import('#lib/components/ButlerChat.svelte').then((m) => (ButlerChatComponent = m.default)),
+		butlerChatHelpers: () => import('#lib/butler-chat.ts'),
+		butlerCommands: () => import('#lib/butler.ts'),
+		voiceCapture: (): Promise<VoiceCaptureConstructor> =>
+			import('#lib/voice-capture.ts').then((m) => {
+				VoiceCaptureClass = m.VoiceCapture;
+				return m.VoiceCapture;
+			})
+	});
+	const warmModal = (key: Parameters<typeof modalPreloader.warm>[0]) => {
+		modalPreloader.warm(key, typeof navigator !== 'undefined' ? navigator : null);
+	};
+	const warmSettings = () => {
+		warmModal('voiceSettings');
+		warmModal('aiConnection');
+	};
+	async function loadModal(key: LazyModalKey) {
+		modalErrors[key] = '';
+		try {
+			await modalPreloader.load(key);
+			return true;
+		} catch {
+			modalErrors[key] = 'Could not load this view. Check your connection and try again.';
+			return false;
+		}
+	}
+	const loadSettingsModules = () =>
+		Promise.all([loadModal('voiceSettings'), loadModal('aiConnection')]).then(
+			([voiceOk, aiOk]) => voiceOk && aiOk
+		);
+	function focusSettingsHeading(headingId: string) {
+		if (typeof document === 'undefined') return;
+		const active = document.activeElement as { tagName?: string } | null | undefined;
+		const tag = active?.tagName?.toUpperCase();
+		const inField = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+		if (!inField) {
+			const heading = document.getElementById(headingId);
+			if (headingId === 'voice-settings-heading') {
+				heading?.scrollIntoView?.({ block: 'start', behavior: 'instant' });
+				heading?.focus({ preventScroll: true });
+			} else {
+				heading?.focus();
+			}
+		}
+	}
 	let quizTime = $state<CookingTimeOption>(45);
 	let quizComplexity = $state('Easy');
 	let quizCuisines = $state<string[]>([]);
@@ -793,8 +922,13 @@
 	let generateDiet = $state<DietValue>('none');
 	let generateAllergies = $state('');
 	let generateDraftReady = false;
+	let dialogEl: HTMLDivElement | undefined;
+	let settingsHeadingEl = $state<HTMLHeadingElement>();
 	let dialogFormEl = $state<HTMLFormElement>();
 	let formSubmitted = $state(false);
+	let settingsSubmitted = $state(false);
+	let aiBudgetInvalid = $state(false);
+	let authErrorStatus = $state<number | null>(null);
 	let lastModal = '';
 	function syncGenerateDraft(overrides?: GenerateGuestFilters) {
 		const nextDraft = createGenerateDraft(kitchen.preferences);
@@ -825,11 +959,19 @@
 			}
 			if (modal === 'onboarding') {
 				quizDietaryOpen = quizDiet !== 'none' || Boolean(quizAllergies.trim());
+			} else if (lastModal === 'onboarding') {
+				onboardingFromSettings = false;
 			}
 			lastModal = modal;
 			formSubmitted = false;
+			settingsSubmitted = false;
+			authErrorStatus = null;
 		}
 	});
+	function clearDialogError() {
+		if (error) error = '';
+		authErrorStatus = null;
+	}
 	$effect(() => {
 		if (generateBusy && modal !== 'generate') {
 			generateWorkflow.cancel();
@@ -841,14 +983,24 @@
 		}
 	});
 	$effect(() => {
+		const detailInert = isRecipeDetailInert(modal, editingRecipe);
 		if (
 			nutritionBusy &&
 			(!selected ||
 				selected.id !== nutritionRecipeId ||
-				Boolean(modal) ||
+				detailInert ||
 				!kitchen.recipes.some((recipe) => recipe.id === nutritionRecipeId))
 		) {
 			nutritionWorkflow.cancel();
+		}
+		const stagedRecipeId = pendingNutrition?.recipeId;
+		if (
+			stagedRecipeId &&
+			(!selected ||
+				selected.id !== stagedRecipeId ||
+				!kitchen.recipes.some((recipe) => recipe.id === stagedRecipeId))
+		) {
+			pendingNutrition = null;
 		}
 	});
 	const cuisineChoices = [
@@ -861,16 +1013,12 @@
 		'Middle Eastern',
 		'American'
 	];
-	let onboardingFromSettings = $state(false);
-	$effect(() => {
-		if (modal !== 'onboarding' && onboardingFromSettings) {
-			onboardingFromSettings = false;
-		}
-	});
 	function openModal(nextModal: string, trigger: HTMLElement | null = activeFocusedElement()) {
 		if (nextModal && !modal) modalReturnFocus = trigger;
 		else if (!nextModal) modalReturnFocus = null;
 		if (nextModal !== modal) formSubmitted = false;
+		if (nextModal === 'import') void loadModal('recipeImport');
+		else if (nextModal === 'settings') void loadSettingsModules();
 		modal = nextModal;
 	}
 	function openRecipeDetail(
@@ -880,15 +1028,17 @@
 	) {
 		if (id && !selected) detailReturnFocus = activeFocusedElement();
 		else if (!id) detailReturnFocus = null;
+		if (id) void loadModal('recipeDetail');
 		selectedMealServings = id ? servings : undefined;
 		selectedDetailTab = id ? tab : 'recipe';
 		selectedId = id;
 	}
 	function closeRecipeDetail() {
-		cancelNutrition();
+		cancelNutrition(true);
 		openRecipeDetail(null);
 	}
 	function startRecipeEditor(draft: Recipe, mode: 'create' | 'edit') {
+		void loadModal('recipeEditor');
 		if (!editingRecipe) editorReturnFocus = activeFocusedElement();
 		editingRecipeMode = mode;
 		editingRecipe = draft;
@@ -904,12 +1054,7 @@
 	function openOnboarding(eventOrTrigger?: Event | HTMLElement | null) {
 		const trigger =
 			eventOrTrigger && 'focus' in eventOrTrigger ? eventOrTrigger : activeFocusedElement();
-		const fromSettings = modal === 'settings';
-		onboardingFromSettings = fromSettings;
-		if (!fromSettings && modal !== 'auth' && modal !== 'recover') {
-			resumeDialog = '';
-			pendingVoiceContinuation = null;
-		}
+		onboardingFromSettings = modal === 'settings';
 		quizTime = normalizeCookingTimeOption(kitchen.preferences.maxTime);
 		quizComplexity = normalizeComplexityOption(kitchen.preferences.complexity);
 		quizCuisines = [...(kitchen.preferences.cuisines ?? [])];
@@ -954,6 +1099,7 @@
 		nutritionWorkflow.cancel();
 		const cleared = clearRecipeSubflowState();
 		if (!preserveSelected) {
+			cancelNutrition(true);
 			detailReturnFocus = null;
 			selectedId = cleared.selectedId;
 			selectedMealServings = cleared.selectedMealServings;
@@ -1027,12 +1173,13 @@
 		clearTimeout(saveTimer);
 		kitchenPersistence?.cancel();
 		cancelAllAIWorkflows();
-		resetVoiceAccountState();
+		voiceController.signOut();
 		pantryInput = '';
 		importSession = emptyImportSession();
 		shoppingText = '';
 		resumeDialog = '';
 		pendingVoiceContinuation = null;
+		onboardingFromSettings = false;
 		clearOnlineSearchState();
 		clearPendingAIState();
 		clearAIConnectionState();
@@ -1111,7 +1258,7 @@
 	let editingRecipeBase = $state<Recipe | null>(null);
 	let editingRecipeBaseline = $state<RecipeDraftBaseline | null>(null);
 	let editingRecipeMode = $state<'create' | 'edit'>('edit');
-	let recipeEditor = $state<RecipeEditor>();
+	let recipeEditor = $state<RecipeEditorType>();
 	let recipeToDeleteId = $state<string | null>(null);
 	let plannedRecipeId = $state<string | null>(null);
 	let pantryInput = $state('');
@@ -1121,240 +1268,11 @@
 	let password = $state('');
 	let error = $state('');
 	let apiKey = $state('');
-	let voiceProvider = $state<VoiceProvider>('auto');
-	let voiceModel = $state('');
-	let voiceApiKey = $state('');
-	let localVoiceAvailable = $state(false);
-	let localVoiceChecking = $state(false);
-	let voiceState = $state<VoiceState>('idle');
-	let voiceStarting = $state(false);
-	let voiceRetained = $state(false);
-	let voiceError = $state('');
-	let activeVoiceProvider = $state<Exclude<VoiceProvider, 'auto'> | ''>('');
-	let voiceBusy = $derived(voiceStarting || voiceState !== 'idle');
-	let voiceBlocking = $derived(
-		voiceStarting ||
-			voiceState === 'transcribing' ||
-			(voiceState === 'recording' && activeVoiceProvider !== 'browser')
-	);
-	let voiceTarget = $state<VoiceTarget | ''>('');
-	let confirmingVoiceReplaceTarget = $state<VoiceTarget | ''>('');
-	let shoppingVoiceInput = $state(false);
+	let voice = $state(createInitialVoiceSnapshot());
+	let voiceBusy = $derived(voice.busy);
+	let voiceBlocking = $derived(voice.blocking);
 	let shoppingMicButton = $state<HTMLButtonElement>();
 	let pantryVoiceButton = $state<HTMLButtonElement>();
-	let voiceSessionEl = $state<HTMLDivElement>();
-	let voiceStopButton = $state<HTMLButtonElement>();
-	let voiceCancelButton = $state<HTMLButtonElement>();
-	let voiceRetryButton = $state<HTMLButtonElement>();
-	let voiceKeepRecordingButton = $state<HTMLButtonElement>();
-	let voiceReturnFocus: HTMLElement | null = null;
-	type VoiceSessionBinding = {
-		ownerId: string;
-		householdId: string;
-		sessionIdentity: string;
-		importSession: ImportSession | null;
-	};
-	let voiceCapture: VoiceCapture | undefined;
-	let voiceBinding: VoiceSessionBinding | null = null;
-	let activeVoiceAccountId = '';
-	let activeVoiceHouseholdId = '';
-	let voiceOwner = $derived(user?.id ?? '');
-	let probedVoiceOwner = $state('');
-	let shouldProbeLocalVoice = $derived(
-		Boolean(voiceOwner) &&
-			probedVoiceOwner !== voiceOwner &&
-			(voiceProvider === 'auto' || voiceProvider === 'local' || modal === 'settings')
-	);
-	function hasRetainedVoiceForSession(
-		candidateUser: Pick<User, 'id' | 'householdId'> | null | undefined
-	): boolean {
-		if (!candidateUser?.id) return false;
-		return Boolean(
-			(voiceRetained || voiceCapture?.hasRetainedAudio) &&
-			voiceBinding?.ownerId === candidateUser.id &&
-			voiceBinding.sessionIdentity === formatVoiceSessionIdentity(candidateUser)
-		);
-	}
-	function hasGuestRetainedVoice(): boolean {
-		return Boolean(
-			(voiceRetained || voiceCapture?.hasRetainedAudio) &&
-			voiceBinding &&
-			!voiceBinding.ownerId &&
-			!activeVoiceAccountId
-		);
-	}
-	function loadSavedVoicePreferences(owner: string) {
-		voiceProvider = 'auto';
-		voiceModel = '';
-		const store = safeBrowserStorage('localStorage');
-		if (!owner || !store) return;
-		try {
-			const saved = JSON.parse(store.getItem(`flavorithm-voice:${owner}`) || '{}');
-			const spec = voiceProviders.find((item) => item.id === saved.provider);
-			if (spec) {
-				voiceProvider = spec.id;
-				voiceModel =
-					'models' in spec
-						? (spec.models as readonly string[]).includes(saved.model)
-							? saved.model
-							: spec.models[0]
-						: '';
-			}
-		} catch {}
-	}
-	function resetVoiceAccountState(restoreFocus = true) {
-		clearVoiceSession(restoreFocus);
-		activeVoiceAccountId = '';
-		activeVoiceHouseholdId = '';
-		shoppingVoiceInput = false;
-		voiceApiKey = '';
-		voiceProvider = 'auto';
-		voiceModel = '';
-		localVoiceAvailable = false;
-		probedVoiceOwner = '';
-	}
-	function syncVoiceUser(nextUser: User | null): {
-		preservedRetained: boolean;
-		switchedAccount: boolean;
-		switchedHousehold: boolean;
-	} {
-		const nextId = nextUser?.id ?? '';
-		const nextHouseholdId = nextUser?.householdId ?? '';
-		const nextSessionIdentity = formatVoiceSessionIdentity(nextUser);
-		const hasRetained = Boolean(voiceRetained || voiceCapture?.hasRetainedAudio);
-		if (!nextId) {
-			localVoiceAvailable = false;
-			probedVoiceOwner = '';
-			if (hasRetained && voiceBinding?.ownerId && !managedAuth) {
-				activeVoiceAccountId = voiceBinding.ownerId;
-				activeVoiceHouseholdId = voiceBinding.householdId;
-				return { preservedRetained: true, switchedAccount: false, switchedHousehold: false };
-			}
-			if (activeVoiceAccountId) {
-				clearVoiceSession(false);
-				shoppingVoiceInput = false;
-				voiceApiKey = '';
-				voiceProvider = 'auto';
-				voiceModel = '';
-				activeVoiceAccountId = '';
-				activeVoiceHouseholdId = '';
-			}
-			return { preservedRetained: false, switchedAccount: false, switchedHousehold: false };
-		}
-
-		const foreignRetained = Boolean(voiceBinding?.ownerId && voiceBinding.ownerId !== nextId);
-		const switchedAccount = Boolean(
-			(activeVoiceAccountId && activeVoiceAccountId !== nextId) || foreignRetained
-		);
-		if (switchedAccount) {
-			clearVoiceSession(false);
-			shoppingVoiceInput = false;
-			voiceApiKey = '';
-			localVoiceAvailable = false;
-			localVoiceChecking = false;
-			probedVoiceOwner = '';
-			activeVoiceAccountId = nextId;
-			activeVoiceHouseholdId = nextHouseholdId;
-			loadSavedVoicePreferences(nextId);
-			return { preservedRetained: false, switchedAccount: true, switchedHousehold: false };
-		}
-
-		const foreignHouseholdRetained = Boolean(
-			voiceBinding?.ownerId === nextId && voiceBinding.sessionIdentity !== nextSessionIdentity
-		);
-		const switchedHousehold = Boolean(
-			(activeVoiceAccountId === nextId &&
-				activeVoiceHouseholdId &&
-				activeVoiceHouseholdId !== nextHouseholdId) ||
-			foreignHouseholdRetained
-		);
-		if (switchedHousehold) {
-			clearVoiceSession(false);
-			shoppingVoiceInput = false;
-			activeVoiceAccountId = nextId;
-			activeVoiceHouseholdId = nextHouseholdId;
-			return { preservedRetained: false, switchedAccount: false, switchedHousehold: true };
-		}
-
-		if (hasRetainedVoiceForSession(nextUser)) {
-			activeVoiceAccountId = nextId;
-			activeVoiceHouseholdId = nextHouseholdId;
-			return { preservedRetained: true, switchedAccount: false, switchedHousehold: false };
-		}
-
-		if (hasGuestRetainedVoice() && voiceBinding) {
-			voiceBinding = {
-				...voiceBinding,
-				ownerId: nextId,
-				householdId: nextHouseholdId,
-				sessionIdentity: nextSessionIdentity
-			};
-			localVoiceAvailable = false;
-			probedVoiceOwner = '';
-			activeVoiceAccountId = nextId;
-			activeVoiceHouseholdId = nextHouseholdId;
-			if (!voiceApiKey && voiceProvider === 'auto' && !voiceModel) {
-				loadSavedVoicePreferences(nextId);
-			}
-			return { preservedRetained: true, switchedAccount: false, switchedHousehold: false };
-		}
-
-		if (activeVoiceAccountId !== nextId) {
-			if (
-				(voiceBusy || Boolean(voiceError)) &&
-				(!voiceBinding?.ownerId || voiceBinding.sessionIdentity !== nextSessionIdentity)
-			) {
-				clearVoiceSession(false);
-			}
-			localVoiceAvailable = false;
-			probedVoiceOwner = '';
-			activeVoiceAccountId = nextId;
-			activeVoiceHouseholdId = nextHouseholdId;
-			loadSavedVoicePreferences(nextId);
-			return { preservedRetained: false, switchedAccount: false, switchedHousehold: false };
-		}
-
-		activeVoiceHouseholdId = nextHouseholdId;
-		return {
-			preservedRetained: hasRetained,
-			switchedAccount: false,
-			switchedHousehold: false
-		};
-	}
-	$effect(() => {
-		const currentUser = user;
-		if (typeof window === 'undefined') return;
-		untrack(() => {
-			syncVoiceUser(currentUser);
-		});
-	});
-	$effect(() => () => untrack(() => clearVoiceSession(false)));
-	$effect(() => {
-		const owner = voiceOwner;
-		if (!shouldProbeLocalVoice || typeof window === 'undefined') return;
-		let aborted = false;
-		localVoiceChecking = true;
-		const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
-		fetch('/api/voice', controller ? { signal: controller.signal } : undefined)
-			.then((r) => (r.ok ? r.json() : null))
-			.then((data) => {
-				if (!aborted && user?.id === owner) {
-					localVoiceAvailable = Boolean(data?.localAvailable);
-				}
-			})
-			.catch(() => {})
-			.finally(() => {
-				if (!aborted && user?.id === owner) {
-					probedVoiceOwner = owner;
-					localVoiceChecking = false;
-				}
-			});
-		return () => {
-			aborted = true;
-			localVoiceChecking = false;
-			controller?.abort();
-		};
-	});
 	type AccountCapabilities = { emailDelivery: boolean; recipeSearch: boolean };
 	let capabilities = $state<AccountCapabilities>(
 		untrack(() => ({
@@ -1482,10 +1400,14 @@
 	let connectionModel = $derived(
 		resolveConnectionModel(kitchen.preferences, providers, accountModels)
 	);
+	let activeModelReasoning = $derived(
+		connectionModel.selectedModel ? (connectionModel.selectedModel.reasoning ?? null) : undefined
+	);
 	let prompt = $state('');
 	let importSession = $state<ImportSession>(emptyImportSession());
 	let pendingAIContinuation = $state<PendingAIContinuation | null>(null);
 	let pendingVoiceContinuation = $state<VoiceContinuation | null>(null);
+	let onboardingFromSettings = false;
 	let hostFallbackForcedPersonal = false;
 	let stagedScanFile = $state<File | null>(null);
 	let scanPickerOwner: string | undefined;
@@ -1501,6 +1423,62 @@
 		};
 	});
 	let resumeDialog = $state<ResumeDialog>('');
+	let settingsFocusTarget = $state<boolean | 'ai' | 'voice'>(false);
+	let aiSettingsTouched = $state(false);
+	let voiceSettingsTouched = $state(false);
+	let settingsInitialAI = $state({
+		provider: '',
+		model: '',
+		chatgptAccountId: undefined as string | undefined
+	});
+	let settingsInitialVoice = $state({
+		provider: 'auto',
+		model: ''
+	});
+	function snapshotSettingsInitialState() {
+		settingsInitialAI = {
+			provider: kitchen.preferences.provider,
+			model: kitchen.preferences.model,
+			chatgptAccountId: kitchen.preferences.chatgptAccountId
+		};
+		settingsInitialVoice = {
+			provider: voice.provider,
+			model: voice.model
+		};
+	}
+	let lastSettingsModal = '';
+	$effect(() => {
+		if (modal !== lastSettingsModal) {
+			const openedSettings = modal === 'settings';
+			lastSettingsModal = modal;
+			if (openedSettings) {
+				aiSettingsTouched = false;
+				voiceSettingsTouched = false;
+				snapshotSettingsInitialState();
+			} else {
+				settingsFocusTarget = false;
+				aiSettingsTouched = false;
+				voiceSettingsTouched = false;
+			}
+		}
+	});
+	let aiSetupRequired = $derived(
+		Boolean(pendingAIContinuation) ||
+			settingsFocusTarget === true ||
+			settingsFocusTarget === 'ai' ||
+			aiSettingsTouched ||
+			(modal === 'settings' &&
+				(kitchen.preferences.provider !== settingsInitialAI.provider ||
+					kitchen.preferences.model !== settingsInitialAI.model ||
+					kitchen.preferences.chatgptAccountId !== settingsInitialAI.chatgptAccountId))
+	);
+	let voiceSetupRequired = $derived(
+		settingsFocusTarget === 'voice' ||
+			voiceSettingsTouched ||
+			(modal === 'settings' &&
+				(voice.provider !== settingsInitialVoice.provider ||
+					voice.model !== settingsInitialVoice.model))
+	);
 	let searchQuery = $state('');
 	let searchedQuery = $state('');
 	let searchResults = $state<{ title: string; url: string; description: string }[]>([]);
@@ -1670,6 +1648,11 @@
 			? 'Fix the highlighted account fields before continuing.'
 			: ''
 	);
+	let authServerTargets = $derived(
+		modal === 'auth' && error
+			? classifyAuthServerError(authMode, error, authErrorStatus)
+			: { name: false, email: false, password: false }
+	);
 	let deletePasswordError = $derived(
 		formSubmitted && modal === 'delete' ? validatePassword(deletePassword, 'delete') : ''
 	);
@@ -1726,6 +1709,114 @@
 	let showStarter = $state(true);
 	let imageInput: HTMLInputElement;
 	let deferredInstall = $state<any>(null);
+	function recordVoiceContinuation(reopenSettings: boolean, fallbackTarget: VoiceTarget | '') {
+		pendingAIContinuation = null;
+		pendingVoiceContinuation = captureVoiceContinuation({
+			modal,
+			page,
+			voiceTarget: voice.target || fallbackTarget,
+			existing: pendingVoiceContinuation,
+			reopenSettings
+		});
+		resumeDialog = isVoiceDialog(pendingVoiceContinuation.surface)
+			? pendingVoiceContinuation.surface
+			: '';
+	}
+	function needsVoiceSettingsAfterAuth(): boolean {
+		return (voice.provider === 'groq' || voice.provider === 'deepgram') && !voice.apiKey.trim();
+	}
+	function restoreVoiceSurface(surface: VoiceTarget | '') {
+		if (surface === 'pantry') {
+			mobileNav = false;
+			error = '';
+			openModal('pantry');
+		} else if (surface === 'import') {
+			openImport();
+		} else if (surface === 'shopping') {
+			mobileNav = false;
+			error = '';
+			openModal('');
+			if (page !== 'shopping') navigate('shopping');
+		} else {
+			openModal('');
+		}
+	}
+	function openVoiceSignIn() {
+		const reopenSettings = modal === 'settings' || !voice.retained || needsVoiceSettingsAfterAuth();
+		recordVoiceContinuation(reopenSettings, voice.target);
+		if (!voice.retained && voice.error) voiceController.clearSession(false);
+		openAuthentication();
+	}
+	const voiceController = createVoiceController({
+		getUser: () => user,
+		getModal: () => modal,
+		setModal: (value) => {
+			openModal(value);
+		},
+		getPage: () => page,
+		navigate: (nextPage) => navigate(nextPage),
+		getOverlay: () => voiceOverlay,
+		getResumeDialog: () => resumeDialog,
+		setResumeDialog: (value) => {
+			resumeDialog = value;
+		},
+		clearPendingAIContinuation: () => {
+			pendingAIContinuation = null;
+		},
+		clearModalError: () => {
+			error = '';
+		},
+		closeMobileNav: () => {
+			mobileNav = false;
+		},
+		openAuthentication: () => openAuthentication(),
+		openVoiceSettingsModal: () => openSettings('voice'),
+		recordVoiceContinuation,
+		clearVoiceContinuation: () => {
+			pendingVoiceContinuation = null;
+		},
+		openImportModal: () => openImport(),
+		getImportSession: () => importSession,
+		getPantryInput: () => pantryInput,
+		setPantryInput: (value) => {
+			pantryInput = value;
+		},
+		getShoppingText: () => shoppingText,
+		setShoppingText: (value) => {
+			shoppingText = value;
+		},
+		notify: (message) => notify(message),
+		isBlocked: () => scanBusy,
+		onUnauthorized: () => {
+			void refreshAuth().catch(() => {});
+		},
+		tick,
+		fetchImpl: (input, init) => (init === undefined ? fetch(input) : fetch(input, init)),
+		createAbortController: () =>
+			typeof AbortController !== 'undefined' ? new AbortController() : undefined,
+		getStorage: () => safeBrowserStorage('localStorage'),
+		onChange: (next) => {
+			voice = next;
+		}
+	});
+	$effect(() => {
+		voiceController.setShoppingMicButton(shoppingMicButton);
+	});
+	$effect(() => {
+		voiceController.setPantryVoiceButton(pantryVoiceButton);
+	});
+	$effect(() => {
+		const currentUser = user;
+		if (typeof window === 'undefined') return;
+		untrack(() => {
+			voiceController.syncUser(currentUser);
+		});
+	});
+	$effect(() => {
+		return () => {
+			voiceController.destroy();
+		};
+	});
 	async function refreshAuth() {
 		kitchenPersistence?.flush();
 		const data = await request('/api/auth');
@@ -1751,20 +1842,22 @@
 			changedIdentity &&
 			!(modeChanged && managedAuth) &&
 			!managedAuth &&
-			((previousUser !== null && nextUser === null && hasRetainedVoiceForSession(previousUser)) ||
+			((previousUser !== null &&
+				nextUser === null &&
+				voiceController.hasRetainedForSession(previousUser)) ||
 				(previousUser === null &&
 					nextUser !== null &&
-					(hasRetainedVoiceForSession(nextUser) || hasGuestRetainedVoice())));
+					voiceController.hasRetainedForSession(nextUser)));
 		const sameAccountHouseholdSwitch = Boolean(
-			nextUser &&
 			!(modeChanged && managedAuth) &&
+			nextUser &&
 			((previousUser &&
 				previousUser.id === nextUser.id &&
 				previousUser.householdId !== nextUser.householdId) ||
 				(!previousUser &&
-					activeVoiceAccountId === nextUser.id &&
-					activeVoiceHouseholdId &&
-					activeVoiceHouseholdId !== nextUser.householdId))
+					!managedAuth &&
+					voiceController.hasRetainedForOwner(nextUser.id) &&
+					!voiceController.hasRetainedForSession(nextUser)))
 		);
 		if (changedIdentity) {
 			clearTimeout(saveTimer);
@@ -1776,10 +1869,10 @@
 			kitchenSync?.clearContext();
 			if (!preserveVoiceRecovery) {
 				if (sameAccountHouseholdSwitch) {
-					clearVoiceSession(false);
-					shoppingVoiceInput = false;
+					voiceController.clearSession(false);
+					voiceController.resetShoppingDraft();
 				} else {
-					resetVoiceAccountState(false);
+					voiceController.signOut();
 				}
 				pantryInput = '';
 				importSession = emptyImportSession();
@@ -1799,7 +1892,7 @@
 			}
 		}
 		user = nextUser;
-		syncVoiceUser(nextUser);
+		voiceController.syncUser(nextUser);
 		if (changedIdentity) syncStatusOwner(true);
 		if (managedAuth && !user) {
 			clearManagedIdentity();
@@ -2514,42 +2607,30 @@
 	}
 	let statusOwner = $derived(`${user?.id ?? 'guest'}:${user?.householdId ?? ''}`);
 	let lastPantryOwner = '';
-	let preservedPantryOwner = '';
 	function syncStatusOwner(resetState = false) {
 		if (resetState) statusStore.reset();
 		statusStore.setOwner(statusOwner);
 	}
 	$effect.pre(() => {
-		const nextOwner = statusOwner;
-		statusStore.setOwner(nextOwner);
-		if (lastPantryOwner && lastPantryOwner !== nextOwner) {
-			untrack(() => {
-				const effectivePreviousOwner =
-					lastPantryOwner === 'guest:' && preservedPantryOwner
-						? preservedPantryOwner
-						: lastPantryOwner;
-				if (effectivePreviousOwner !== 'guest:') {
-					const preservingExpiredVoicePantry =
-						nextOwner === 'guest:' &&
-						!managedAuth &&
-						Boolean(voiceRetained || voiceCapture?.hasRetainedAudio) &&
-						voiceBinding?.sessionIdentity === effectivePreviousOwner;
-					if (preservingExpiredVoicePantry) {
-						if (scanBusy) cancelScan(true);
-						preservedPantryOwner = effectivePreviousOwner;
-					} else if (effectivePreviousOwner !== nextOwner) {
-						if (scanBusy) cancelScan(true);
-						pantryInput = '';
-						if (modal === 'pantry') modal = '';
-						preservedPantryOwner = '';
-					} else {
-						preservedPantryOwner = '';
-					}
+		statusStore.setOwner(statusOwner);
+		if (lastPantryOwner && lastPantryOwner !== statusOwner) {
+			if (lastPantryOwner !== 'guest:') {
+				if (scanBusy) cancelScan(true);
+				cancelGenerate(true);
+				cancelNutrition(true);
+				const preservingVoicePantry =
+					!user &&
+					!managedAuth &&
+					!scanReviewOwner &&
+					voiceController.hasRetainedSessionIdentity(lastPantryOwner);
+				if (!preservingVoicePantry) {
+					pantryInput = '';
+					if (modal === 'pantry') modal = '';
 				}
-				scanReviewOwner = '';
-			});
+			}
+			scanReviewOwner = '';
 		}
-		lastPantryOwner = nextOwner;
+		lastPantryOwner = statusOwner;
 	});
 	function notify(
 		message: string,
@@ -2605,10 +2686,23 @@
 		}
 		if (modal && modal !== 'pantry') {
 			if (modal === 'generate') {
-				generateWorkflow.cancel();
-				prompt = '';
+				const wasGenerating = generateWorkflow.cancel();
+				if (!wasGenerating && generatedBatch.candidates.length === 0) {
+					prompt = '';
+				}
+			} else if (modal === 'search') {
+				searchWorkflow.cancel();
+				if (searchResults.length > 0) {
+					searchQuery = searchedQuery;
+				} else {
+					searchQuery = '';
+					searchedQuery = '';
+					hasSearchedOnline = false;
+				}
 			}
-			if (modal === 'search') searchWorkflow.cancel();
+			if (nutritionBusy) {
+				cancelNutrition(modal === 'plan');
+			}
 			if (
 				modal === 'settings' &&
 				(connectionActive ||
@@ -2627,13 +2721,14 @@
 			) {
 				resetMealDialogState();
 			}
+			if (modal === 'plan') plannedRecipeId = null;
 			if (modal === 'deleteRecipe') recipeToDeleteId = null;
 			if (modal === 'removeMember') memberToRemove = null;
 			if (modal === 'generate') resetGenerateDraft();
 			if (modal === 'household') clearActiveInvite();
 			if (modal === 'settings') resetAccountForms(user);
-			if (isVoiceDialog(modal) && voiceTarget === modal) {
-				clearVoiceSession(false);
+			if (isVoiceDialog(modal) && voice.target === modal) {
+				voiceController.clearSession(false);
 			}
 			if (modal === 'onboarding') dismissOnboarding();
 		}
@@ -2642,7 +2737,7 @@
 		formSubmitted = false;
 		error = '';
 		mobileNav = false;
-		modal = 'pantry';
+		openModal('pantry');
 	}
 	function dismissScanReview() {
 		scanReviewOwner = '';
@@ -3089,6 +3184,12 @@
 		const verificationToken = pageUrl.searchParams.get('verify');
 		if (returnFromChatGPT) {
 			modal = 'settings';
+			void loadSettingsModules().then(async (loaded) => {
+				if (loaded && modal === 'settings') {
+					await tick();
+					focusSettingsHeading('ai-connection-heading');
+				}
+			});
 		}
 		const resolvedReset = resolveInitialResetToken({
 			urlResetToken: reset,
@@ -3166,7 +3267,7 @@
 							},
 							openSettings: async () => {
 								if (online && kitchenSync?.snapshot()) await retrySync();
-								await openSettings();
+								await openSettings(true);
 							},
 							onConnections: (result) => {
 								if (attempt !== connectionAttempt || user?.id !== owner) return;
@@ -3248,14 +3349,42 @@
 			navigator.serviceWorker.register('/service-worker.js').catch(() => {
 				/* Offline installation is retried on the next visit. */
 			});
+		const idleModalOrder = [
+			'recipeDetail',
+			'recipeImport',
+			'butlerChat',
+			'aiConnection',
+			'voiceSettings',
+			'recipeEditor',
+			'butlerChatHelpers',
+			'butlerCommands',
+			'voiceCapture'
+		] as const;
+		const startIdleWarmup = () =>
+			scheduleIdleWarmup(idleModalOrder, (key) => modalPreloader.load(key), {
+				nav: typeof navigator !== 'undefined' ? navigator : undefined,
+				requestIdle:
+					typeof requestIdleCallback === 'function'
+						? (cb, opts) => requestIdleCallback(cb, opts)
+						: undefined,
+				cancelIdle:
+					typeof cancelIdleCallback === 'function' ? (id) => cancelIdleCallback(id) : undefined
+			});
+		let cancelIdleWarmup = startIdleWarmup();
 		const install = (e: Event) => {
 			e.preventDefault();
 			deferredInstall = e;
 		};
 		const connectionChanged = () => {
 			online = navigator.onLine;
-			if (online) void reconnectKitchen();
-			else if (managedAuth) clearManagedIdentity();
+			if (online) {
+				cancelIdleWarmup();
+				cancelIdleWarmup = startIdleWarmup();
+				void reconnectKitchen();
+			} else {
+				cancelIdleWarmup();
+				if (managedAuth) clearManagedIdentity();
+			}
 		};
 		const mobileMedia =
 			typeof window.matchMedia === 'function'
@@ -3300,6 +3429,7 @@
 		document.addEventListener('visibilitychange', refreshSyncLease);
 		return () => {
 			unbindLifecycle();
+			cancelIdleWarmup();
 			mobileMedia?.removeEventListener('change', syncMobileViewport);
 			calendarMedia?.removeEventListener('change', calendarMediaChanged);
 			window.removeEventListener('beforeinstallprompt', install);
@@ -3318,7 +3448,7 @@
 			connectionPoll?.stop();
 			connectionPopup?.close();
 			cancelAllAIWorkflows();
-			voiceCapture?.cancel();
+			voiceController.destroy();
 		};
 	});
 	function adoptKitchen(state: AppState) {
@@ -3478,6 +3608,7 @@
 	async function addIngredients(event?: SubmitEvent) {
 		event?.preventDefault();
 		if (scanBusy || voiceBlocking || busy || (voiceBusy && !pantryInput.trim())) return;
+		if (voiceBusy) voiceController.stopForInteraction();
 		const boundedInput = pantryInput.slice(0, 20_000);
 		const { items: parsed, rejectedCount: rejectedInput } = parseIngredientBatch(boundedInput);
 		if (!parsed.length) {
@@ -3486,7 +3617,6 @@
 			focusFirstInvalid(dialogFormEl);
 			return;
 		}
-		stopActiveDictation();
 		formSubmitted = false;
 		commitInlineEdits();
 		const { accepted, skippedCapacity } = gatePantryIntake(kitchen.pantry, parsed, {
@@ -3516,7 +3646,6 @@
 		pruneEditingShoppingState();
 		const appliedPantry = JSON.stringify(kitchen.pantry);
 		const appliedShopping = JSON.stringify(kitchen.shopping);
-		if (voiceTarget === 'pantry') clearVoiceSession(false);
 		pantryInput = '';
 		stagedScanFile = null;
 		scanReviewOwner = '';
@@ -3552,6 +3681,7 @@
 			return;
 		}
 		error = '';
+		authErrorStatus = null;
 		const nameErr = authMode === 'register' ? validateRegistrationName(name) : '';
 		const emailErr = validateEmail(email, authMode === 'register' ? 'register' : 'login');
 		const passErr = validatePassword(password, authMode === 'register' ? 'register' : 'login');
@@ -3593,15 +3723,11 @@
 					if (previousOwner !== nextOwner && pendingAIContinuation?.kind !== 'scan' && scanBusy) {
 						cancelScan(true);
 					}
-					const voiceTransition = syncVoiceUser(nextUser);
-					if (voiceTransition.switchedAccount || voiceTransition.switchedHousehold) {
-						scanReviewOwner = '';
-						pantryInput = '';
-						importSession = emptyImportSession();
-						shoppingText = '';
-						resumeDialog = '';
-						pendingVoiceContinuation = null;
-					} else if (
+					if (previousOwner !== nextOwner) {
+						cancelGenerate(true);
+						cancelNutrition(true);
+					}
+					if (
 						(scanReviewOwner && scanReviewOwner !== nextOwner) ||
 						(previousUser && previousOwner !== nextOwner)
 					) {
@@ -3619,6 +3745,13 @@
 					kitchen = initialKitchen;
 					markKitchenClean();
 					user = nextUser;
+					const voiceTransition = voiceController.syncUser(nextUser);
+					if (voiceTransition.switchedAccount || voiceTransition.switchedHousehold) {
+						pantryInput = '';
+						importSession = emptyImportSession();
+						shoppingText = '';
+						resumeDialog = '';
+					}
 					syncStatusOwner(true);
 					kitchenSync?.prepare(nextUser);
 					kitchenLoaded = true;
@@ -3686,8 +3819,13 @@
 			);
 		} catch (e) {
 			error = (e as Error).message;
+			authErrorStatus = (e as { status?: number }).status ?? null;
 			await tick();
-			focusFirstInvalid(dialogFormEl);
+			if (!focusFirstInvalid(dialogFormEl)) {
+				dialogFormEl
+					?.querySelector<HTMLElement>('#auth-form-error')
+					?.focus({ preventScroll: true });
+			}
 		} finally {
 			busy = false;
 			syncing = false;
@@ -3700,6 +3838,7 @@
 		clearTimeout(saveTimer);
 		kitchenPersistence?.cancel();
 		cancelAllAIWorkflows();
+		voiceController.signOut();
 		kitchenSync?.clearContext();
 		clearPinnedButlerRecipe();
 		clearHouseholdViewState();
@@ -3718,7 +3857,6 @@
 		members = [];
 		householdInvites = [];
 		canManageHousehold = false;
-		resetVoiceAccountState();
 		pantryInput = '';
 		importSession = emptyImportSession();
 		shoppingText = '';
@@ -3812,7 +3950,10 @@
 	}
 
 	function clearPendingAIState() {
+		cancelGenerate(true);
+		cancelNutrition(true);
 		pendingAIContinuation = null;
+		onboardingFromSettings = false;
 		hostFallbackForcedPersonal = false;
 		generateDraftReady = false;
 		stagedScanFile = null;
@@ -4022,18 +4163,25 @@
 	}
 	async function openSettings(
 		focusTarget: boolean | 'ai' | 'voice' = false,
-		trigger: HTMLElement | null = activeFocusedElement()
+		trigger: HTMLElement | null = activeFocusedElement(),
+		preserveContinuation = false
 	) {
 		mobileNav = false;
 		if (modal === 'import') autoStartImport = false;
-		if (!focusTarget && !isVoiceDialog(modal) && modal !== 'settings' && modal !== 'onboarding') {
+		if (!focusTarget && !preserveContinuation && !isVoiceDialog(modal) && modal !== 'settings') {
 			resumeDialog = '';
 			pendingAIContinuation = null;
-			pendingVoiceContinuation = null;
 		}
+		settingsFocusTarget = focusTarget;
+		aiSettingsTouched = false;
+		voiceSettingsTouched = false;
+		snapshotSettingsInitialState();
+		lastSettingsModal = 'settings';
 		openModal('settings', trigger);
+		settingsSubmitted = false;
 		error = '';
 		resetAccountForms(user);
+		const settingsReady = loadSettingsModules();
 		const headingId =
 			focusTarget === true || focusTarget === 'ai'
 				? 'ai-connection-heading'
@@ -4048,16 +4196,26 @@
 				resetAccountForms(user);
 				return result;
 			},
-			loadConnectionsAndCatalog: () => loadModelCatalog(refreshConnections()),
+			loadConnectionsAndCatalog: async () => {
+				await loadModelCatalog(refreshConnections());
+				if (modal === 'settings' && !aiSettingsTouched) {
+					settingsInitialAI = {
+						provider: kitchen.preferences.provider,
+						model: kitchen.preferences.model,
+						chatgptAccountId: kitchen.preferences.chatgptAccountId
+					};
+				}
+			},
 			onReadyToFocus: headingId
 				? async () => {
 						if (modal !== 'settings') return;
 						await tick();
 						await Promise.resolve();
-						if (modal !== 'settings') return;
-						const heading = document.getElementById(headingId);
-						heading?.scrollIntoView?.({ block: 'start', behavior: 'instant' });
-						heading?.focus({ preventScroll: true });
+						if (modal === 'settings') focusSettingsHeading(headingId);
+						await settingsReady;
+						await tick();
+						await Promise.resolve();
+						if (modal === 'settings') focusSettingsHeading(headingId);
 					}
 				: undefined,
 			onAuthError: (e) => {
@@ -4069,6 +4227,7 @@
 		});
 	}
 	async function changeConnection(providerId?: string) {
+		if (modal === 'settings') aiSettingsTouched = true;
 		if (providerId === kitchen.preferences.provider) return;
 		const currentDevice = chatGPTDevice;
 		if (providerId && providerId !== kitchen.preferences.provider) {
@@ -4097,6 +4256,7 @@
 			openAuthentication();
 			return;
 		}
+		if (modal === 'settings') aiSettingsTouched = true;
 		const currentDevice = chatGPTDevice;
 		resetChatGPTConnectionAttempt({
 			advanceAttempt: true,
@@ -4346,12 +4506,15 @@
 		}
 	}
 	function hasPersonalAIReady() {
-		const isPlan = kitchen.preferences.provider === 'chatgpt';
-		return (
-			(isPlan
-				? Boolean(activeChatGPTAccount?.connected && activeChatGPTAccount.planEnabled)
-				: Boolean(apiKey)) && Boolean(kitchen.preferences.model)
-		);
+		return hasAIConnection({
+			user: user ?? ({ id: 'personal-check', name: '', email: '', householdId: '' } as User),
+			preferences: kitchen.preferences,
+			apiKey,
+			activeChatGPTAccount,
+			usingHostAI: false,
+			modelReasoning: activeModelReasoning,
+			hasInvalidSettings: aiBudgetInvalid
+		});
 	}
 	function isAIReady() {
 		return hasAIConnection({
@@ -4359,13 +4522,117 @@
 			preferences: kitchen.preferences,
 			apiKey,
 			activeChatGPTAccount,
-			usingHostAI
+			usingHostAI,
+			modelReasoning: activeModelReasoning,
+			hasInvalidSettings: aiBudgetInvalid
 		});
+	}
+	function hasInvalidAccountProfileFields(): boolean {
+		if (!user || managedAuth || (!profileDirty && !profileCurrentPassword)) return false;
+		return Boolean(
+			validateRegistrationName(profileName) ||
+			validateEmail(profileEmail, 'register') ||
+			(profileEmailChanged &&
+				(!profileCurrentPassword || validatePassword(profileCurrentPassword, 'login')))
+		);
+	}
+	function hasInvalidPasswordFields(): boolean {
+		if (!user || managedAuth || (!currentPassword && !newPassword && !confirmNewPassword)) {
+			return false;
+		}
+		return Boolean(
+			validatePassword(currentPassword, 'login') ||
+			validatePassword(newPassword, 'register') ||
+			confirmNewPassword !== newPassword ||
+			validatePassword(confirmNewPassword, 'register')
+		);
+	}
+	function hasInvalidSettingsFields(): boolean {
+		if (hasInvalidAccountProfileFields() || hasInvalidPasswordFields()) {
+			return true;
+		}
+		if (
+			!usingHostAI &&
+			kitchen.preferences.reasoning?.enabled !== false &&
+			(aiBudgetInvalid ||
+				Boolean(
+					kitchen.preferences.reasoning?.budgetTokens !== undefined &&
+					validateThinkingBudget(kitchen.preferences.reasoning.budgetTokens, activeModelReasoning, {
+						enabled: kitchen.preferences.reasoning.enabled
+					})
+				))
+		) {
+			return true;
+		}
+		if (!user) return false;
+		const voiceSpec = voiceProviders.find((item) => item.id === voice.provider);
+		if (voiceSpec && 'models' in voiceSpec) {
+			if (
+				(voiceSetupRequired || Boolean(voice.apiKey.trim())) &&
+				!(voiceSpec.models as readonly string[]).includes(voice.model)
+			) {
+				return true;
+			}
+			if (voiceSetupRequired && !voice.apiKey.trim()) {
+				return true;
+			}
+		}
+		if (usingHostAI) return false;
+		const subscription = kitchen.preferences.provider === 'chatgpt';
+		const catalogOutage =
+			!subscription &&
+			!providers.length &&
+			!catalogLoading &&
+			Boolean(kitchen.preferences.provider);
+		const providerOmitted =
+			!subscription &&
+			providers.length > 0 &&
+			Boolean(kitchen.preferences.provider) &&
+			!connectionModel.provider;
+		if (
+			!subscription &&
+			(aiSetupRequired || Boolean(apiKey.trim())) &&
+			((connectionModel.provider && !connectionModel.provider.supported) || providerOmitted)
+		) {
+			return true;
+		}
+		if (!subscription && (connectionModel.provider?.supported || catalogOutage)) {
+			if (aiSetupRequired && !apiKey.trim()) return true;
+			if ((aiSetupRequired || Boolean(apiKey.trim())) && !kitchen.preferences.model.trim()) {
+				return true;
+			}
+		}
+		if (
+			subscription &&
+			activeChatGPTAccount?.connected &&
+			activeChatGPTAccount.planEnabled &&
+			connectionModel.models.length > 0 &&
+			!kitchen.preferences.model.trim()
+		) {
+			return true;
+		}
+		if ((pendingAIContinuation || aiSetupRequired) && !isAIReady()) {
+			return true;
+		}
+		return false;
+	}
+	async function confirmSettings() {
+		const invalidProfile = hasInvalidAccountProfileFields();
+		const invalidPassword = hasInvalidPasswordFields();
+		if (invalidProfile) profileSubmitted = true;
+		if (invalidPassword) passwordSubmitted = true;
+		if (invalidProfile || invalidPassword || hasInvalidSettingsFields()) {
+			settingsSubmitted = true;
+			await tick();
+			focusFirstInvalid(dialogEl ?? settingsHeadingEl?.closest<HTMLElement>('.flavor-dialog'));
+			return;
+		}
+		settingsSubmitted = false;
+		finishSettings();
 	}
 	function recordAIContinuation(continuation: PendingAIContinuation) {
 		if (modal === 'auth' || modal === 'settings') {
 			resumeDialog = '';
-			pendingVoiceContinuation = null;
 			pendingAIContinuation = continuation;
 			return true;
 		}
@@ -4405,7 +4672,7 @@
 				selectedDetailTab = 'recipe';
 				selectedId = null;
 				openModal('');
-				await butlerChat?.reopen(continuation.prompt);
+				reopenBasil(continuation.prompt);
 				break;
 			}
 			case 'scan':
@@ -4494,7 +4761,7 @@
 		onboardingFromSettings = false;
 		const next = resolvePostSetupAction(pendingAIContinuation, isAIReady(), returnToSettings);
 		if (next === 'settings') {
-			void openSettings(returnToSettings ? false : true);
+			void openSettings(returnToSettings ? false : true, undefined, returnToSettings);
 		} else if (next === 'resume') {
 			void restoreAIContinuation();
 		} else {
@@ -4656,7 +4923,7 @@
 		try {
 			return await request('/api/ai', buildPayload(useHost), 'POST', signal);
 		} catch (err) {
-			if (signal?.aborted) throw err;
+			if (signal?.aborted || (err as { name?: string })?.name === 'AbortError') throw err;
 			const code = (err as { code?: string })?.code;
 			if (useHost && isHostAIFallbackError(err)) {
 				await refreshConnections().catch(() => {});
@@ -4675,35 +4942,44 @@
 			throw err;
 		}
 	}
-	let butlerChat = $state<ButlerChat>();
+	let butlerChat = $state<ButlerChatType>();
 	let butlerOpen = $state(false);
+	let butlerActivated = $state(false);
+	let butlerFallbackLauncher = $state<HTMLButtonElement>();
+	function openBasil() {
+		butlerActivated = true;
+		butlerOpen = true;
+		void loadModal('butlerChat');
+	}
+	function reopenBasil(draft?: string) {
+		butlerActivated = true;
+		if (butlerChat) {
+			void butlerChat.reopen(draft);
+		} else {
+			butlerOpen = true;
+			void loadModal('butlerChat').then(async () => {
+				await tick();
+				if (butlerOpen) await butlerChat?.reopen(draft);
+			});
+		}
+	}
+	function closeBasilFallback(options?: { restoreRecipe?: boolean }) {
+		butlerOpen = false;
+		if (!ButlerChatComponent) butlerActivated = false;
+		if (options?.restoreRecipe !== false) {
+			restorePinnedButlerRecipe();
+		}
+	}
 	let voiceOverlay = $derived(
 		Boolean(butlerOpen || editingRecipe || (!modal && (selected || mobileNav)))
 	);
 	$effect(() => {
-		if (!voiceTarget) return;
-		const targetActive = isVoiceTargetActive(voiceTarget, {
+		voiceController.syncView({
 			modal,
 			page,
 			overlay: voiceOverlay,
 			reviewingDraft: isReviewingImportDraft(importSession)
 		});
-		if (voiceRetained) {
-			if (!targetActive) {
-				confirmingVoiceReplaceTarget = '';
-				if (voiceBusy) {
-					voiceCapture?.abortUpload();
-					voiceStarting = false;
-					voiceState = 'idle';
-					activeVoiceProvider = '';
-					voiceRetained = true;
-				}
-			}
-			return;
-		}
-		if (!targetActive) {
-			clearVoiceSession();
-		}
 	});
 	let cookingSteps = $state<Record<string, number[]>>({});
 	let focusCookedRecipeRating = $state(false);
@@ -4747,7 +5023,7 @@
 		return targetServings;
 	}
 	function askBasilFromRecipe(recipe: Recipe, servings: number) {
-		cancelNutrition();
+		cancelNutrition(true);
 		pinnedButlerRecipeId = recipe.id;
 		resumeSelectedServings = servings;
 		pinnedButlerBaseServings = recipe.servings;
@@ -4756,7 +5032,7 @@
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
 		selectedId = null;
-		void butlerChat?.reopen();
+		reopenBasil();
 	}
 	function restorePinnedButlerRecipe() {
 		if (!pinnedButlerRecipeId) return;
@@ -4787,6 +5063,22 @@
 	let cookingSessionKey = $derived(sessionKeyForRecipe(selected?.id ?? ''));
 	$effect(() => {
 		if (selected && !cookingSteps[cookingSessionKey]) cookingSteps[cookingSessionKey] = [];
+	});
+	$effect(() => {
+		if (selected) {
+			void loadModal('recipeDetail');
+			if (!modal) {
+				warmModal('butlerChat');
+				warmModal('recipeEditor');
+			}
+		}
+		if (editingRecipe) void loadModal('recipeEditor');
+		if (modal === 'import') {
+			void loadModal('recipeImport');
+			warmModal('voiceCapture');
+		} else if (modal === 'pantry') warmModal('voiceCapture');
+		else if (modal === 'settings') void loadSettingsModules();
+		if (butlerOpen) void loadModal('butlerChat');
 	});
 	async function askButler(
 		message: string,
@@ -4826,9 +5118,21 @@
 			if (modal === 'auth' || modal === 'settings') {
 				return handoffButlerToSetup();
 			}
-			await butlerChat?.close();
+			butlerOpen = false;
+			if (butlerChat?.close) {
+				await butlerChat.close();
+			}
 			restorePinnedButlerRecipe();
 			throw new Error('Sign in and connect a model in Settings to speak with Basil.');
+		}
+		warmModal('butlerCommands');
+		let pairButlerHistory: (typeof import('#lib/butler-chat.ts'))['pairButlerHistory'];
+		let BUTLER_HISTORY_LIMIT: (typeof import('#lib/butler-chat.ts'))['BUTLER_HISTORY_LIMIT'];
+		try {
+			({ BUTLER_HISTORY_LIMIT, pairButlerHistory } =
+				await modalPreloader.load('butlerChatHelpers'));
+		} catch {
+			throw new Error('Could not load Basil’s chat. Check your connection and try again.');
 		}
 		const owner = `${user?.id}:${user?.householdId}`;
 		const snapshot = JSON.stringify(kitchen);
@@ -4882,7 +5186,16 @@
 			throw new Error('The active kitchen changed. Ask Basil again.');
 		return result as ButlerChatResult;
 	}
-	function applyButler(commands: unknown[], expectedSnapshot: string, onUndo?: () => void) {
+	function runApplyButlerCommands(
+		applyButlerCommands: (typeof import('#lib/butler.ts'))['applyButlerCommands'],
+		commands: unknown[],
+		expectedSnapshot: string,
+		activeOwner: string,
+		onUndo?: () => void
+	) {
+		if (`${user?.id ?? 'guest'}:${user?.householdId ?? ''}` !== activeOwner) {
+			throw new Error('The active kitchen changed. Ask Basil again.');
+		}
 		if (!matchesButlerSnapshot(expectedSnapshot, kitchen)) {
 			throw new Error(
 				'Your kitchen changed since this proposal. Ask Basil for an updated proposal.'
@@ -4923,6 +5236,7 @@
 				const savedBaseServings = pinnedButlerBaseServings;
 				const savedFromMeal = pinnedButlerFromMeal;
 				clearPinnedButlerRecipe();
+				butlerOpen = false;
 				void butlerChat?.close({ restoreRecipe: false });
 				const recipe = kitchen.recipes.find((recipe) => recipe.id === effect.id);
 				if (recipe && effect.mode === 'edit') openRecipeEditor(recipe);
@@ -4960,15 +5274,19 @@
 					}
 				}
 			} else if (effect.type === 'recipe.duplicate') {
-				butlerChat?.close();
+				clearPinnedButlerRecipe();
+				butlerOpen = false;
+				void butlerChat?.close({ restoreRecipe: false });
 				const recipe = kitchen.recipes.find((item) => item.id === effect.id);
 				if (recipe) openDuplicateRecipe(recipe, effect.servings);
 			} else if (effect.type === 'recipe.share') {
-				butlerChat?.close();
+				butlerOpen = false;
+				void butlerChat?.close();
 				const recipe = kitchen.recipes.find((item) => item.id === effect.id);
 				if (recipe) void shareRecipe(recipe, effect.servings);
 			} else if (effect.type === 'ui') {
 				clearPinnedButlerRecipe();
+				butlerOpen = false;
 				void butlerChat?.close({ restoreRecipe: false });
 				if (openButlerControl(effect.action)) requiresConfirmation = true;
 			}
@@ -5041,6 +5359,51 @@
 			notify(requiresConfirmation ? 'Confirm this action to continue.' : 'Opened in your kitchen.');
 		}
 		return appliedSnapshot;
+	}
+	function applyButler(
+		commands: unknown[],
+		expectedSnapshot: string,
+		onUndo?: () => void
+	): Promise<string> {
+		if (!matchesButlerSnapshot(expectedSnapshot, kitchen)) {
+			return Promise.reject(
+				new Error('Your kitchen changed since this proposal. Ask Basil for an updated proposal.')
+			);
+		}
+		const activeOwner = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}`;
+		const cached = modalPreloader.peek('butlerCommands');
+		if (cached) {
+			try {
+				return Promise.resolve(
+					runApplyButlerCommands(
+						cached.applyButlerCommands,
+						commands,
+						expectedSnapshot,
+						activeOwner,
+						onUndo
+					)
+				);
+			} catch (err) {
+				return Promise.reject(err);
+			}
+		}
+		return (async () => {
+			let applyButlerCommands: (typeof import('#lib/butler.ts'))['applyButlerCommands'];
+			try {
+				({ applyButlerCommands } = await modalPreloader.load('butlerCommands'));
+			} catch {
+				throw new Error(
+					'Could not load Basil’s kitchen actions. Check your connection and try again.'
+				);
+			}
+			return runApplyButlerCommands(
+				applyButlerCommands,
+				commands,
+				expectedSnapshot,
+				activeOwner,
+				onUndo
+			);
+		})();
 	}
 	function openButlerControl(target: Extract<ButlerCommand, { type: 'ui' }>['action']): boolean {
 		const resolution = resolveButlerControlTarget(target);
@@ -5197,35 +5560,100 @@
 			) {
 				return;
 			}
-			kitchen.recipes = insertRecipes(kitchen.recipes, result.recipes);
-			prompt = '';
-			resetGenerateDraft();
-			openModal('');
-			page = 'discover';
-			priorityPantryIds = [];
-			filter = 'For you';
-			selectedTags = [];
-			selectedCuisine = '';
-			notify('Recipes generated.');
+			const incoming = Array.isArray(result?.recipes) ? (result.recipes as Recipe[]) : [];
+			if (!incoming.length) {
+				throw new Error('The AI provider did not return any recipes to review.');
+			}
+			generatedBatch = stageGeneratedRecipes(incoming);
+			if (pendingAIContinuation?.kind === 'generate') pendingAIContinuation = null;
+			await tick();
+			generateReviewHeading?.focus();
 		} catch (e) {
 			if (
 				isAISetupRedirectError(e) ||
 				!generateWorkflow.isCurrent(attempt, user) ||
+				(e as { name?: string })?.name === 'AbortError' ||
 				(startedInGenerateModal && modal !== 'generate')
 			) {
 				return;
 			}
-			error = (e as Error).message;
+			error = (e as Error).message || 'Could not generate recipes.';
 			notify(error);
-			await tick();
-			if (modal === 'generate') focusFirstInvalid(dialogFormEl);
+			if (modal === 'generate') {
+				await tick();
+				focusFirstInvalid(dialogFormEl);
+			}
 		} finally {
 			generateWorkflow.finish(attempt.id);
 		}
 	}
+	function discardGeneratedBatch() {
+		generatedBatch = emptyGeneratedBatch();
+		error = '';
+	}
+	function saveGeneratedBatch() {
+		error = '';
+		let applied: ReturnType<typeof applyGeneratedBatchSave>;
+		try {
+			applied = applyGeneratedBatchSave(
+				$state.snapshot(kitchen),
+				$state.snapshot(generatedBatch),
+				prompt
+			);
+		} catch (e) {
+			error = (e as Error).message;
+			return;
+		}
+		const savedDraft = generateDraftReady
+			? {
+					maxTime: generateMaxTime,
+					diet: generateDiet,
+					allergies: generateAllergies
+				}
+			: null;
+		kitchen.recipes = applied.nextRecipes;
+		generatedBatch = applied.nextBatch;
+		prompt = '';
+		if (pendingAIContinuation?.kind === 'generate') pendingAIContinuation = null;
+		resetGenerateDraft();
+		resumeDialog = '';
+		openModal('');
+		const savedCount = applied.savedRecipes.length;
+		const savedIds = new Set(applied.savedRecipes.map((recipe) => recipe.id));
+		notify(
+			savedCount === 1
+				? '1 recipe saved to your collection.'
+				: `${savedCount} recipes saved to your collection.`,
+			() => {
+				const rolledBack = applied.rollback($state.snapshot(kitchen));
+				if (!rolledBack.ok) {
+					notify('Your kitchen changed again. Review the current values before editing.');
+					return;
+				}
+				replaceKitchen(rolledBack.kitchen);
+				if (selectedId && savedIds.has(selectedId)) {
+					openRecipeDetail(null);
+				}
+				if (editingRecipeMode === 'edit' && editingRecipe && savedIds.has(editingRecipe.id)) {
+					closeRecipeEditor();
+				}
+				generatedBatch = rolledBack.batch;
+				prompt = rolledBack.prompt;
+				if (savedDraft) {
+					generateMaxTime = savedDraft.maxTime;
+					generateDiet = savedDraft.diet;
+					generateAllergies = savedDraft.allergies;
+					generateDraftReady = true;
+				}
+				resumeDialog = '';
+				error = '';
+				openModal('generate');
+			}
+		);
+	}
 	function openPantryPhotoScan() {
 		if (scanBusy || busy || voiceBlocking || !imageInput) return;
-		stopActiveDictation();
+		voiceController.stopForInteraction();
 		scanPickerOwner = statusOwner;
 		imageInput.click();
 	}
@@ -5238,7 +5666,7 @@
 		scanPickerOwner = undefined;
 		if (startedOwner !== undefined && startedOwner !== statusOwner) return;
 		if (!file || scanBusy || busy || voiceBlocking) return;
-		stopActiveDictation();
+		voiceController.stopForInteraction();
 		if (!isSupportedScanPhotoType(file.type)) {
 			notify('Choose a JPG, PNG, or WebP photo.');
 			return;
@@ -5252,7 +5680,7 @@
 	}
 	async function scanPantryPhoto(file: File, fromContinuation = false) {
 		if (scanBusy || busy || voiceBlocking) return;
-		stopActiveDictation();
+		voiceController.stopForInteraction();
 		const startedInPantryModal = modal === 'pantry';
 		const owner = statusOwner;
 		stagedScanFile = file;
@@ -5406,510 +5834,17 @@
 			if (imageInput) imageInput.value = '';
 		}
 	}
-	function isFocusManagedByVoice(): boolean {
-		if (typeof document === 'undefined') return false;
-		const active = document.activeElement;
-		return (
-			!active ||
-			active === document.body ||
-			active === voiceReturnFocus ||
-			active === shoppingMicButton ||
-			Boolean(voiceSessionEl?.contains(active))
-		);
-	}
-	function isInteractiveFocusElement(el: HTMLElement | null | undefined): el is HTMLElement {
-		return Boolean(
-			el &&
-			el.isConnected &&
-			!(el as HTMLButtonElement).disabled &&
-			!el.closest?.('[inert], [hidden]')
-		);
-	}
-	function scheduleVoiceIdleFocus(endedTarget: VoiceTarget | '', restoreEl: HTMLElement | null) {
-		if (!endedTarget) return;
-		void tick().then(() => {
-			if (
-				voiceBusy ||
-				voiceRetained ||
-				Boolean(voiceError) ||
-				!isVoiceTargetActive(endedTarget, {
-					modal,
-					page,
-					overlay: voiceOverlay,
-					reviewingDraft: isReviewingImportDraft(importSession)
-				})
-			) {
-				return;
-			}
-			if (isInteractiveFocusElement(restoreEl)) {
-				restoreEl.focus({ preventScroll: true });
-				return;
-			}
-			if (endedTarget === 'pantry' && isInteractiveFocusElement(pantryVoiceButton)) {
-				pantryVoiceButton.focus({ preventScroll: true });
-				return;
-			}
-			if (typeof document !== 'undefined') {
-				const activeDialog = document.querySelector<HTMLElement>('[aria-modal="true"]');
-				if (activeDialog && !activeDialog.contains(document.activeElement)) {
-					const dialogControl = activeDialog.querySelector<HTMLElement>(
-						'button:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"])'
-					);
-					(isInteractiveFocusElement(dialogControl) ? dialogControl : activeDialog).focus({
-						preventScroll: true
-					});
-				}
-			}
-		});
-	}
-	function stopActiveDictation() {
-		if (!voiceBusy || voiceBlocking) return;
-		const current = voiceCapture;
-		voiceCapture = undefined;
-		voiceBinding = null;
-		voiceStarting = false;
-		voiceState = 'idle';
-		voiceTarget = '';
-		confirmingVoiceReplaceTarget = '';
-		voiceReturnFocus = null;
-		activeVoiceProvider = '';
-		current?.stop();
-	}
-	function stopFinalizingDictation() {
-		if (voiceCapture?.isStopping) stopActiveDictation();
-	}
-	function clearVoiceSession(restoreFocus = true) {
-		const { endedTarget, restoreEl, shouldRestore } = untrack(() => {
-			const target = voiceTarget;
-			const el = target === 'shopping' ? (shoppingMicButton ?? voiceReturnFocus) : voiceReturnFocus;
-			return {
-				endedTarget: target,
-				restoreEl: el,
-				shouldRestore: restoreFocus && Boolean(target) && isFocusManagedByVoice()
-			};
-		});
-		const current = voiceCapture;
-		voiceCapture = undefined;
-		voiceBinding = null;
-		current?.cancel();
-		voiceStarting = false;
-		voiceState = 'idle';
-		voiceRetained = false;
-		voiceError = '';
-		voiceTarget = '';
-		confirmingVoiceReplaceTarget = '';
-		voiceReturnFocus = null;
-		activeVoiceProvider = '';
-		if (shouldRestore) {
-			scheduleVoiceIdleFocus(endedTarget, restoreEl);
-		}
-	}
-	function clearImportVoiceAudio(restoreFocus = false) {
-		if (voiceTarget !== 'import') return;
-		voiceCapture?.discard();
-		clearVoiceSession(restoreFocus);
-	}
-	function restoreVoiceSurface(surface: VoiceTarget | '') {
-		if (surface === 'pantry') {
-			mobileNav = false;
-			error = '';
-			openModal('pantry');
-		} else if (surface === 'import') {
-			openImport();
-		} else if (surface === 'shopping') {
-			mobileNav = false;
-			error = '';
-			openModal('');
-			if (page !== 'shopping') navigate('shopping');
-		} else {
-			openModal('');
-		}
-	}
-	function recordVoiceContinuation(reopenSettings: boolean, fallbackTarget: VoiceTarget | '' = '') {
-		pendingAIContinuation = null;
-		const fallbackSurface = fallbackTarget || (isVoiceDialog(resumeDialog) ? resumeDialog : '');
-		pendingVoiceContinuation = captureVoiceContinuation({
-			modal,
-			page,
-			voiceTarget: voiceTarget || fallbackSurface,
-			existing: pendingVoiceContinuation,
-			reopenSettings
-		});
-		resumeDialog = isVoiceDialog(pendingVoiceContinuation.surface)
-			? pendingVoiceContinuation.surface
-			: '';
-	}
-	function needsVoiceSettingsAfterAuth(): boolean {
-		return (voiceProvider === 'groq' || voiceProvider === 'deepgram') && !voiceApiKey.trim();
-	}
-	function openVoiceSettings() {
-		confirmingVoiceReplaceTarget = '';
-		if (voiceTarget === 'import' && importSession.reviewingDraft) {
-			importSession.reviewingDraft = false;
-		}
-		recordVoiceContinuation(false);
-		if (!voiceRetained && voiceError) {
-			clearVoiceSession(false);
-		}
-		return openSettings('voice');
-	}
-	function openVoiceSignIn() {
-		confirmingVoiceReplaceTarget = '';
-		if (voiceTarget === 'import' && importSession.reviewingDraft) {
-			importSession.reviewingDraft = false;
-		}
-		const reopenSettings =
-			modal === 'settings' || !voiceRetained ? true : needsVoiceSettingsAfterAuth();
-		recordVoiceContinuation(reopenSettings);
-		if (!voiceRetained && voiceError) {
-			clearVoiceSession(false);
-		}
-		openAuthentication();
-	}
-	function discardVoiceRecording() {
-		confirmingVoiceReplaceTarget = '';
-		voiceCapture?.discard();
-		clearVoiceSession();
-	}
-	function cancelVoiceReplace() {
-		confirmingVoiceReplaceTarget = '';
-		void tick().then(() => {
-			voiceRetryButton?.focus({ preventScroll: true });
-		});
-	}
-	function confirmVoiceReplace() {
-		const nextTarget = confirmingVoiceReplaceTarget || voiceTarget;
-		confirmingVoiceReplaceTarget = '';
-		if (nextTarget) return startDictation(nextTarget, true);
-	}
-	function reopenRetainedVoiceSurface() {
-		if (!voiceTarget) return;
-		confirmingVoiceReplaceTarget = '';
-		if (voiceTarget === 'import') {
-			importSession.reviewingDraft = false;
-			if (modal !== 'import') openImport();
-		} else if (voiceTarget === 'pantry') {
-			mobileNav = false;
-			error = '';
-			openModal('pantry');
-		} else if (voiceTarget === 'shopping') {
-			mobileNav = false;
-			error = '';
-			openModal('');
-			if (page !== 'shopping') navigate('shopping');
-		}
-		void tick().then(() => {
-			voiceRetryButton?.focus({ preventScroll: true });
-		});
-	}
-	function voicePlanInput() {
-		return {
-			modal,
-			provider: voiceProvider,
-			localAvailable: localVoiceAvailable,
-			signedIn: Boolean(user),
-			apiKey: voiceApiKey
-		};
-	}
-	function redirectVoicePlan(
-		plan: VoiceStartPlan | VoiceRetryPlan,
-		fallbackTarget: VoiceTarget,
-		options?: { exitCurrentImportReview?: boolean }
-	): plan is Extract<VoiceStartPlan | VoiceRetryPlan, { action: 'auth' | 'settings' }> {
-		if (plan.action !== 'auth' && plan.action !== 'settings') return false;
-		if (options?.exitCurrentImportReview && importSession.reviewingDraft) {
-			importSession.reviewingDraft = false;
-		}
-		recordVoiceContinuation(
-			plan.action === 'auth' ? needsVoiceSettingsAfterAuth() : false,
-			fallbackTarget
-		);
-		resumeDialog = plan.resumeDialog;
-		if (plan.action === 'auth') openAuthentication();
-		else void openSettings('voice');
-		notify(plan.message);
-		return true;
-	}
-	async function retryVoiceTranscription() {
-		if (scanBusy || voiceBusy || !voiceCapture?.hasRetainedAudio || !voiceTarget || !voiceBinding)
-			return;
-		if (voiceBinding.ownerId && user) {
-			if (user.id !== voiceBinding.ownerId) {
-				resetVoiceAccountState(false);
-				syncVoiceUser(user);
-				return;
-			}
-			if (formatVoiceSessionIdentity(user) !== voiceBinding.sessionIdentity) {
-				clearVoiceSession(false);
-				shoppingVoiceInput = false;
-				syncVoiceUser(user);
-				return;
-			}
-		}
-		if (
-			voiceTarget === 'import' &&
-			(!voiceBinding.importSession || importSession !== voiceBinding.importSession)
-		) {
-			clearImportVoiceAudio(false);
-			return;
-		}
-		confirmingVoiceReplaceTarget = '';
-		const plan = planVoiceRetry({
-			...voicePlanInput(),
-			voiceTarget
-		});
-		if (redirectVoicePlan(plan, voiceTarget)) return;
-		if (plan.action === 'error') {
-			voiceError = plan.message;
-			notify(plan.message);
-			return;
-		}
-		voiceError = '';
-		activeVoiceProvider = plan.provider;
-		if (voiceTarget === 'import') {
-			importSession.reviewingDraft = false;
-			voiceBinding = {
-				...voiceBinding,
-				importSession
-			};
-		}
-		await voiceCapture.retry({
-			provider: plan.provider,
-			model: voiceModel,
-			apiKey: voiceApiKey
-		});
-	}
 	function dictate() {
-		if (scanBusy || busy || voiceBusy) return;
-		void startDictation('pantry');
+		if (scanBusy || voiceBusy) return;
+		voiceController.dictate();
 	}
 	function dictateRecipe() {
-		if (scanBusy || busy || voiceBusy) return;
-		void startDictation('import');
+		if (scanBusy || voiceBusy) return;
+		voiceController.dictateRecipe();
 	}
 	function dictateShopping() {
 		if (scanBusy || voiceBusy) return;
-		void startDictation('shopping');
-	}
-	async function startDictation(target: VoiceTarget, confirmedReplace = false) {
-		if (scanBusy || voiceBusy) return;
-		const retainedTrigger = planRetainedVoiceTrigger({
-			hasRetainedAudio: Boolean(voiceRetained || voiceCapture?.hasRetainedAudio),
-			retainedTarget: voiceTarget,
-			target,
-			confirmedReplace,
-			modal,
-			page,
-			overlay: voiceOverlay,
-			reviewingDraft: isReviewingImportDraft(importSession)
-		});
-		if (retainedTrigger === 'reopen') {
-			reopenRetainedVoiceSurface();
-			return;
-		}
-		if (retainedTrigger === 'confirm-replace') {
-			confirmingVoiceReplaceTarget = target;
-			void tick().then(() => {
-				voiceKeepRecordingButton?.focus({ preventScroll: true });
-			});
-			return;
-		}
-		const plan = planVoiceStart({
-			...voicePlanInput(),
-			target
-		});
-		if (
-			redirectVoicePlan(plan, target, {
-				exitCurrentImportReview: target === 'import' && modal === 'import'
-			})
-		)
-			return;
-		const activeEl =
-			typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
-				? document.activeElement
-				: null;
-		clearVoiceSession(false);
-		resumeDialog = '';
-		pendingVoiceContinuation = null;
-		voiceReturnFocus = target === 'shopping' ? (shoppingMicButton ?? activeEl) : activeEl;
-		if (target === 'import') {
-			importSession.reviewingDraft = false;
-			if (modal !== 'import') openImport();
-		} else if (target === 'pantry') {
-			mobileNav = false;
-			error = '';
-			openModal('pantry');
-		} else {
-			mobileNav = false;
-			error = '';
-			openModal('');
-			if (page !== 'shopping') navigate('shopping');
-		}
-		voiceStarting = true;
-		voiceTarget = target;
-		activeVoiceProvider = plan.provider;
-		voiceBinding = {
-			ownerId: user?.id ?? '',
-			householdId: user?.householdId ?? '',
-			sessionIdentity: formatVoiceSessionIdentity(user),
-			importSession: target === 'import' ? importSession : null
-		};
-		const capture = new VoiceCapture({
-			state: (value) => {
-				if (voiceCapture !== capture) return;
-				const focusInVoiceUi = isFocusManagedByVoice();
-				voiceState = value;
-				if (value === 'recording') {
-					voiceStarting = false;
-					if (focusInVoiceUi) {
-						void tick().then(() => {
-							if (voiceCapture === capture && voiceState === 'recording') {
-								voiceStopButton?.focus();
-							}
-						});
-					}
-				} else if (value === 'transcribing') {
-					voiceStarting = false;
-					if (focusInVoiceUi) {
-						void tick().then(() => {
-							if (voiceCapture === capture && voiceState === 'transcribing') {
-								voiceCancelButton?.focus();
-							}
-						});
-					}
-				} else if (value === 'idle') {
-					voiceStarting = false;
-					activeVoiceProvider = '';
-					if (capture.hasRetainedAudio) {
-						if (focusInVoiceUi) {
-							void tick().then(() => {
-								if (voiceCapture === capture && voiceRetained) {
-									voiceRetryButton?.focus();
-								}
-							});
-						}
-					} else if (Boolean(voiceError)) {
-						voiceCapture = undefined;
-						voiceBinding = null;
-						if (focusInVoiceUi) {
-							void tick().then(() => {
-								if (Boolean(voiceError) && !voiceBusy && !voiceRetained) {
-									voiceRetryButton?.focus();
-								}
-							});
-						}
-					} else {
-						const endedTarget = voiceTarget;
-						const restoreEl =
-							endedTarget === 'shopping'
-								? (shoppingMicButton ?? voiceReturnFocus)
-								: voiceReturnFocus;
-						voiceCapture = undefined;
-						voiceBinding = null;
-						voiceTarget = '';
-						voiceReturnFocus = null;
-						if (focusInVoiceUi) {
-							scheduleVoiceIdleFocus(endedTarget, restoreEl);
-						}
-					}
-				}
-			},
-			retained: (value) => {
-				if (voiceCapture === capture) {
-					voiceRetained = value;
-					if (value && voiceBinding && !voiceBinding.ownerId && user?.id) {
-						voiceBinding = {
-							...voiceBinding,
-							ownerId: user.id,
-							householdId: user.householdId ?? '',
-							sessionIdentity: formatVoiceSessionIdentity(user)
-						};
-					}
-				}
-			},
-			text: (text) => {
-				if (
-					voiceCapture !== capture ||
-					!voiceBinding ||
-					voiceTarget !== target ||
-					!isVoiceTargetActive(target, {
-						modal,
-						page,
-						overlay: voiceOverlay,
-						reviewingDraft: isReviewingImportDraft(importSession)
-					})
-				)
-					return;
-				if (formatVoiceSessionIdentity(user) !== voiceBinding.sessionIdentity) return;
-				if (target === 'import') {
-					if (
-						!voiceBinding.importSession ||
-						!canAppendImportTranscript({
-							modal,
-							currentSession: importSession,
-							startedSession: voiceBinding.importSession,
-							currentUserId: user?.id,
-							startedUserId: voiceBinding.ownerId || undefined
-						})
-					)
-						return;
-					voiceError = '';
-					importSession.text = appendDictatedText('import', importSession.text, text);
-				} else if (target === 'pantry') {
-					voiceError = '';
-					pantryInput = appendDictatedText('pantry', pantryInput, text).slice(0, 20000);
-					notify('Review your ingredients, then add them.');
-				} else {
-					voiceError = '';
-					shoppingText = appendDictatedText('shopping', shoppingText, text);
-					shoppingVoiceInput = true;
-					notify('Review your items, then add them.');
-				}
-			},
-			error: (message, status) => {
-				if (voiceCapture === capture) {
-					voiceError = message;
-					notify(message);
-					if (status === 401 && user) {
-						void refreshAuth().catch(() => {});
-					}
-				}
-			}
-		});
-		voiceCapture = capture;
-		void tick().then(() => {
-			if (voiceCapture === capture && isFocusManagedByVoice()) {
-				if (voiceState === 'recording') voiceStopButton?.focus();
-				else if (voiceStarting) voiceCancelButton?.focus();
-			}
-		});
-		try {
-			await capture.start({ provider: plan.provider, model: voiceModel, apiKey: voiceApiKey });
-		} finally {
-			if (voiceCapture === capture) {
-				const focusInVoiceUi = isFocusManagedByVoice();
-				voiceStarting = false;
-				if (voiceState === 'idle') {
-					activeVoiceProvider = '';
-					if (!capture.hasRetainedAudio) {
-						voiceCapture = undefined;
-						voiceBinding = null;
-						if (!voiceError) {
-							const endedTarget = voiceTarget;
-							const restoreEl =
-								endedTarget === 'shopping'
-									? (shoppingMicButton ?? voiceReturnFocus)
-									: voiceReturnFocus;
-							voiceTarget = '';
-							voiceReturnFocus = null;
-							if (focusInVoiceUi) {
-								scheduleVoiceIdleFocus(endedTarget, restoreEl);
-							}
-						}
-					}
-				}
-			}
-		}
+		voiceController.dictateShopping();
 	}
 
 	function saveRecipe(r: Recipe) {
@@ -5949,9 +5884,10 @@
 	}
 	function openNewRecipe() {
 		const trigger = activeFocusedElement();
-		generateWorkflow.cancel();
+		void loadModal('recipeEditor');
+		cancelGenerate(false);
 		searchWorkflow.cancel();
-		cancelNutrition();
+		cancelNutrition(true);
 		const blank = createBlankRecipe();
 		mobileNav = false;
 		resetMealDialogState();
@@ -5967,9 +5903,10 @@
 		editingRecipe = blank;
 	}
 	function openDuplicateRecipe(recipe: Recipe, servings?: number) {
-		generateWorkflow.cancel();
+		void loadModal('recipeEditor');
+		cancelGenerate(false);
 		searchWorkflow.cancel();
-		cancelNutrition();
+		cancelNutrition(true);
 		const source = kitchen.recipes.find((item) => item.id === recipe.id) ?? recipe;
 		const existingIds = new Set(kitchen.recipes.map((item) => item.id));
 		let nextId = crypto.randomUUID();
@@ -5989,9 +5926,10 @@
 	function openRecipeEditor(recipe: Recipe) {
 		const draft = recipeForEdit(kitchen, recipe.id);
 		if (!draft) return;
+		void loadModal('recipeEditor');
 		generateWorkflow.cancel();
 		searchWorkflow.cancel();
-		cancelNutrition();
+		cancelNutrition(true);
 		openModal('');
 		if (selectedId && selectedId !== recipe.id) openRecipeDetail(null);
 		clearPinnedButlerRecipe();
@@ -6005,6 +5943,7 @@
 	}
 	function saveEditedRecipe(updated: Recipe, options?: RecipeMergeOptions): RecipeEditorSaveResult {
 		if (editingRecipeMode === 'create') {
+			void loadModal('recipeDetail');
 			const saved = finalizeManualRecipe(updated, editingRecipeBaseline);
 			kitchen.recipes = insertRecipes(kitchen.recipes, [saved]);
 			const returnTarget = editorReturnFocus;
@@ -6396,17 +6335,16 @@
 		}
 	}
 	function addShoppingQuickItem() {
-		if (voiceBlocking) return;
 		const raw = shoppingText.trim();
 		if (!raw) return;
-		const parsed = parseQuickShoppingItems(raw, { split: shoppingVoiceInput });
+		voiceController.stopForInteraction();
+		const parsed = voiceController.parseShoppingQuickAdd(raw);
 		if (parsed.error) {
 			notify(parsed.error);
 			return;
 		}
 		const additions = parsed.items;
 		if (!additions.length) return;
-		stopActiveDictation();
 		if (kitchen.shopping.length >= 1_000) {
 			notify('Your shopping list can hold up to 1,000 items.');
 			return;
@@ -6420,7 +6358,7 @@
 			kitchen.shopping.splice(firstCheckedIndex, 0, ...accepted);
 		}
 		shoppingText = '';
-		shoppingVoiceInput = false;
+		voiceController.resetShoppingDraft();
 		if (accepted.length < additions.length) {
 			notify('Your shopping list can hold up to 1,000 items.');
 		}
@@ -7216,8 +7154,8 @@
 					statusStore.reset();
 					options?.beforeClearContext?.();
 					kitchenSync?.clearContext();
-					clearVoiceSession(false);
-					shoppingVoiceInput = false;
+					voiceController.clearSession(false);
+					voiceController.resetShoppingDraft();
 					pantryInput = '';
 					importSession = emptyImportSession();
 					shoppingText = '';
@@ -7332,7 +7270,9 @@
 		};
 		const reservedAttempt = nutritionWorkflow.reserve();
 		const isAttemptReserved = () =>
-			nutritionWorkflow.isReserved(reservedAttempt) && selected?.id === targetId && !modal;
+			nutritionWorkflow.isReserved(reservedAttempt) &&
+			selected?.id === targetId &&
+			!isRecipeDetailInert(modal, editingRecipe);
 		if (!(await needAI(continuation, isAttemptReserved))) {
 			if (nutritionWorkflow.isReserved(reservedAttempt)) {
 				nutritionWorkflow.cancel();
@@ -7357,7 +7297,7 @@
 			if (
 				!nutritionWorkflow.isCurrent(attempt, user) ||
 				selected?.id !== targetId ||
-				Boolean(modal)
+				isRecipeDetailInert(modal, editingRecipe)
 			) {
 				return;
 			}
@@ -7368,45 +7308,69 @@
 				(result as { nutrition?: unknown }).nutrition !== undefined
 					? (result as { nutrition: unknown }).nutrition
 					: result;
-			if (
-				!rawNutrition ||
-				typeof rawNutrition !== 'object' ||
-				!isValidNutrition(rawNutrition as Recipe['nutrition'])
-			) {
-				throw new Error('The AI provider returned invalid nutrition values.');
+			const parsed = parseNutritionEstimate(rawNutrition);
+			if (!parsed) {
+				throw new Error('The AI nutrition estimate did not match the expected format.');
 			}
-			const updated = applyNutritionRefresh(
-				kitchen.recipes,
-				targetId,
-				requested,
-				rawNutrition as Recipe['nutrition']
-			);
+			const updated = applyNutritionRefresh(kitchen.recipes, targetId, requested, parsed);
 			if (!updated) return;
-			if (updated.recipes !== kitchen.recipes) {
-				kitchen.recipes = updated.recipes;
+			if (updated.applied) {
+				pendingNutrition = { recipeId: targetId, nutrition: parsed };
+				if (pendingAIContinuation?.kind === 'nutrition') pendingAIContinuation = null;
+			} else {
+				if (updated.recipes !== kitchen.recipes) kitchen.recipes = updated.recipes;
+				notify(
+					updated.reason === 'nutrition-changed'
+						? 'Nutrition changed while refreshing. Kept newer nutrition values.'
+						: 'Ingredients or servings changed while refreshing. Refresh nutrition again.'
+				);
 			}
-			notify(
-				updated.reason === 'nutrition-changed'
-					? 'Nutrition changed while refreshing. Kept newer nutrition values.'
-					: updated.nutritionStale
-						? 'Ingredients or servings changed while refreshing. Refresh nutrition again.'
-						: 'Nutrition estimate refreshed, per serving.'
-			);
 		} catch (e) {
 			if (
 				isAISetupRedirectError(e) ||
 				!nutritionWorkflow.isCurrent(attempt, user) ||
+				(e as { name?: string })?.name === 'AbortError' ||
 				selected?.id !== targetId ||
-				Boolean(modal)
+				isRecipeDetailInert(modal, editingRecipe)
 			) {
 				return;
 			}
-			notify((e as Error).message);
+			notify((e as Error).message || 'Could not estimate nutrition.');
 		} finally {
 			nutritionWorkflow.finish(attempt.id);
 		}
 	}
-	let recipeImport = $state<RecipeImport>();
+	function discardStagedNutrition() {
+		pendingNutrition = null;
+	}
+	function applyStagedNutrition() {
+		if (!pendingNutrition) return;
+		const { recipeId, nutrition } = $state.snapshot(pendingNutrition);
+		let applied: ReturnType<typeof applyApprovedNutrition>;
+		try {
+			applied = applyApprovedNutrition($state.snapshot(kitchen), recipeId, nutrition);
+		} catch (e) {
+			notify((e as Error).message);
+			return;
+		}
+		kitchen.recipes = applied.nextRecipes;
+		pendingNutrition = null;
+		notify('Nutrition estimate updated, per serving.', () => {
+			const rolledBack = applied.rollback($state.snapshot(kitchen));
+			if (!rolledBack.ok) {
+				notify('Your kitchen changed again. Review the current values before editing.');
+				return;
+			}
+			replaceKitchen(rolledBack.kitchen);
+			if (selectedId === recipeId && kitchen.recipes.some((item) => item.id === recipeId)) {
+				pendingNutrition = {
+					recipeId,
+					nutrition: { ...rolledBack.nutrition }
+				};
+			}
+		});
+	}
+	let recipeImport = $state<RecipeImportType>();
 	function finishSettings() {
 		if (modal !== 'settings') return;
 		if (
@@ -7455,7 +7419,10 @@
 	function applyClosedModalState(next: ReturnType<typeof closeModalDialog<HouseholdMember>>) {
 		const closingModal = modal;
 		if (closingModal === 'generate') {
-			if (!generateWorkflow.cancel()) prompt = '';
+			const wasGenerating = generateWorkflow.cancel();
+			if (!wasGenerating && generatedBatch.candidates.length === 0) {
+				prompt = '';
+			}
 		} else if (closingModal === 'search') {
 			searchWorkflow.cancel();
 			if (searchResults.length > 0) {
@@ -7465,6 +7432,9 @@
 				searchedQuery = '';
 				hasSearchedOnline = false;
 			}
+		}
+		if (nutritionBusy) {
+			cancelNutrition(closingModal === 'plan');
 		}
 		if (
 			closingModal === 'settings' &&
@@ -7493,9 +7463,13 @@
 			}
 			hostFallbackForcedPersonal = false;
 			resetAccountForms(user);
+			settingsFocusTarget = false;
+			aiSettingsTouched = false;
+			voiceSettingsTouched = false;
+			lastSettingsModal = '';
 		}
-		if (isVoiceDialog(closingModal) && voiceTarget === closingModal) {
-			clearVoiceSession(false);
+		if (isVoiceDialog(closingModal) && voice.target === closingModal) {
+			voiceController.clearSession(false);
 		}
 		plannedRecipeId = next.plannedRecipeId;
 		editingMealId = next.editingMealId;
@@ -7505,6 +7479,8 @@
 		inviteCode = next.inviteCode;
 		currentInviteId = next.currentInviteId;
 		formSubmitted = false;
+		settingsSubmitted = false;
+		authErrorStatus = null;
 		error = '';
 		pendingUnsyncedExit = null;
 		joinDiscardConfirmed = false;
@@ -7597,7 +7573,7 @@
 			selectedMealServings,
 			butlerOpen,
 			mobileNav,
-			shoppingVoiceActive: page === 'shopping' && voiceTarget === 'shopping' && voiceBusy,
+			shoppingVoiceActive: page === 'shopping' && voice.target === 'shopping' && voiceBusy,
 			shoppingEditActive: page === 'shopping' && Boolean(editingShoppingId),
 			pantryDraft,
 			plannedRecipeId,
@@ -7629,16 +7605,13 @@
 		} else if (result.dismissed === 'butler') {
 			e.preventDefault?.();
 			if (butlerChat?.close) void butlerChat.close();
-			else {
-				butlerOpen = false;
-				restorePinnedButlerRecipe();
-			}
+			else closeBasilFallback();
 		} else if (result.dismissed === 'mobileNav') {
 			e.preventDefault?.();
 			mobileNav = result.state.mobileNav;
 		} else if (result.dismissed === 'shoppingVoice') {
 			e.preventDefault?.();
-			clearVoiceSession();
+			voiceController.clearSession();
 		} else if (result.dismissed === 'shoppingEdit') {
 			e.preventDefault?.();
 			void cancelEditingShoppingItem();
@@ -7681,7 +7654,7 @@
 		error = '';
 	}
 	function returnFromImportToSearch() {
-		clearImportVoiceAudio(false);
+		voiceController.clearImportAudio();
 		importFromSearch = false;
 		autoStartImport = false;
 		resumeDialog = '';
@@ -7698,7 +7671,7 @@
 		autoStartImport = Boolean(options?.autoCapture);
 		resumeDialog = '';
 		if (text !== undefined) {
-			clearImportVoiceAudio(false);
+			voiceController.clearImportAudio();
 			invalidateImportSessionUndo(importSession);
 			importSession = { ...emptyImportSession(), text };
 		}
@@ -7709,7 +7682,7 @@
 		openModal('import');
 	}
 	function importRecipe(url: string) {
-		clearImportVoiceAudio(false);
+		voiceController.clearImportAudio();
 		const launchedFromSearch = modal === 'search' || searchResults.length > 0;
 		const replacedOwner = statusOwner;
 		invalidateImportSessionUndo(importSession);
@@ -7739,7 +7712,7 @@
 					notify('Your import changed again. Review the current input before continuing.');
 					return;
 				}
-				clearImportVoiceAudio(false);
+				voiceController.clearImportAudio();
 				importFromSearch = false;
 				autoStartImport = false;
 				importSession = rolledBack.session;
@@ -7895,7 +7868,7 @@
 			recipe
 		);
 		kitchen.recipes = applied.nextRecipes;
-		clearImportVoiceAudio(false);
+		voiceController.clearImportAudio();
 		const returnTarget = modalReturnFocus;
 		invalidateImportSessionUndo(importSession);
 		importSession = applied.nextSession;
@@ -7904,6 +7877,7 @@
 		autoStartImport = false;
 		resumeDialog = '';
 		openModal('');
+		void loadModal('recipeDetail');
 		detailReturnFocus = returnTarget;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
@@ -7923,7 +7897,7 @@
 					notify('Your kitchen changed again. Review the current values before editing.');
 					return;
 				}
-				clearImportVoiceAudio(false);
+				voiceController.clearImportAudio();
 				replaceKitchen(rolledBack.kitchen);
 				if (selectedId === applied.saved.id) {
 					openRecipeDetail(null);
@@ -8011,6 +7985,8 @@
 			return;
 		}
 		formSubmitted = false;
+		cancelGenerate(true);
+		cancelNutrition(true);
 		busy = true;
 		try {
 			syncing = true;
@@ -8047,6 +8023,7 @@
 			} catch {
 				// Ignore blocked browser storage.
 			}
+			voiceController.signOut();
 			user = null;
 			syncStatusOwner(true);
 			editingRecipe = null;
@@ -8057,12 +8034,10 @@
 			members = [];
 			householdInvites = [];
 			canManageHousehold = false;
-			resetVoiceAccountState();
 			pantryInput = '';
 			importSession = emptyImportSession();
 			shoppingText = '';
 			resumeDialog = '';
-			pendingVoiceContinuation = null;
 			clearOnlineSearchState();
 			clearPendingAIState();
 			clearAIConnectionState();
@@ -8378,118 +8353,40 @@
 	}
 </script>
 
-{#snippet voiceSession()}
-	{#if voiceBusy}<div class="voice-session" bind:this={voiceSessionEl} in:revealMotion>
-			<p role="status" aria-live="polite">
-				{voiceStarting
-					? 'Opening microphone…'
-					: voiceState === 'recording'
-						? 'Listening… up to 2 minutes'
-						: 'Transcribing…'}
-			</p>
-			<div class="dialog-actions">
-				{#if voiceState === 'recording'}<button
-						bind:this={voiceStopButton}
-						type="button"
-						class="primary"
-						use:focusHandoff={{
-							within: '.voice-session',
-							target: 'button',
-							fallback: '.dialog-close, #kitchen-content'
-						}}
-						onclick={() => voiceCapture?.stop()}>Stop recording</button
-					>{/if}<button
-					bind:this={voiceCancelButton}
-					type="button"
-					class="secondary"
-					use:focusHandoff={{ fallback: '.dialog-close, #kitchen-content' }}
-					onclick={() => clearVoiceSession()}>Cancel voice</button
-				>
-			</div>
-		</div>{:else if voiceRetained}<div
-			class="voice-session voice-recovery"
-			bind:this={voiceSessionEl}
-			in:revealMotion
-		>
-			<p class="voice-error-copy" role="alert">
-				{voiceError || 'Voice transcription failed. Your recording is ready to retry.'}
-			</p>
-			{#if confirmingVoiceReplaceTarget}<p class="voice-recovery-note" role="status">
-					Replace your saved recording and start a new one?
-				</p>
-				<div class="dialog-actions voice-recovery-actions">
-					<button
-						bind:this={voiceKeepRecordingButton}
-						class="secondary"
-						type="button"
-						onclick={cancelVoiceReplace}>Keep saved recording</button
-					><button class="primary" type="button" onclick={confirmVoiceReplace}
-						>Replace recording</button
-					>
-				</div>{:else}<p class="voice-recovery-note">
-					Your recording is kept in this tab so you can retry without speaking again.
-				</p>
-				<div class="dialog-actions voice-recovery-actions">
-					<button
-						bind:this={voiceRetryButton}
-						class="primary"
-						type="button"
-						use:busyAction={scanBusy || voiceBusy}
-						use:focusHandoff={{
-							target: '.voice-session button',
-							fallback: '.dialog-close, #kitchen-content'
-						}}
-						onclick={() => {
-							void retryVoiceTranscription();
-						}}><RefreshCw size={16} /> Retry transcription</button
-					><button class="secondary" type="button" onclick={openVoiceSettings}
-						><Settings size={16} /> Open Settings</button
-					>{#if !user && !managedAuth}<button
-							class="secondary"
-							type="button"
-							onclick={openVoiceSignIn}>Sign in</button
-						>{/if}<button
-						class="text-button"
-						type="button"
-						use:focusHandoff={{ fallback: '.dialog-close, #kitchen-content' }}
-						onclick={discardVoiceRecording}>Discard recording</button
-					>
-				</div>{/if}
-		</div>{:else if voiceError}<div
-			class="voice-session voice-recovery"
-			bind:this={voiceSessionEl}
-			in:revealMotion
-		>
-			<p class="voice-error-copy" role="alert">{voiceError}</p>
-			<div class="dialog-actions voice-recovery-actions">
-				<button
-					bind:this={voiceRetryButton}
-					class="primary"
-					type="button"
-					use:busyAction={scanBusy || voiceBusy}
-					use:focusHandoff={{
-						target: '.voice-session button',
-						fallback: '.dialog-close, #kitchen-content'
-					}}
-					onclick={() => {
-						if (voiceTarget) void startDictation(voiceTarget, true);
-					}}><RefreshCw size={16} /> Try again</button
-				><button class="secondary" type="button" onclick={openVoiceSettings}
-					><Settings size={16} /> Open Settings</button
-				>{#if !user && !managedAuth}<button
-						class="secondary"
-						type="button"
-						onclick={openVoiceSignIn}>Sign in</button
-					>{/if}<button
-					class="text-button"
-					type="button"
-					use:focusHandoff={{ fallback: '.dialog-close, #kitchen-content' }}
-					onclick={() => clearVoiceSession()}>Dismiss</button
-				>
-			</div>
-		</div>{/if}
+{#snippet lazyStatus(key: LazyModalKey, label: string, onclose?: () => void)}
+	{#if modalErrors[key]}
+		<p class="error" role="alert">{modalErrors[key]}</p>
+		<div class="dialog-actions">
+			{#if onclose}<button class="secondary" onclick={onclose}>Close</button>{/if}
+			<button
+				class="primary"
+				use:focusHandoff={{ fallback: '.dialog-close, .butler-fallback-header button' }}
+				onclick={() => void loadModal(key)}><RefreshCw size={15} /> Try again</button
+			>
+		</div>
+	{:else}
+		<p class="muted" role="status">{label}</p>
+	{/if}
 {/snippet}
-
+{#snippet lazyDialog(
+	key: LazyModalKey,
+	title: string,
+	onclose: () => void,
+	headingId?: string,
+	returnFocus?: HTMLElement | null
+)}
+	<ModalDialog
+		dialogClass="flavor-dialog wide"
+		labelledBy={headingId}
+		label={title}
+		{returnFocus}
+		{onclose}
+	>
+		<h2 id={headingId}>{title}</h2>
+		{@render lazyStatus(key, 'Loading…', onclose)}
+		<StatusRegion modal owner={statusOwner} />
+	</ModalDialog>
+{/snippet}
 {#snippet mealPlanFields(idPrefix: 'edit-meal' | 'plan', minDate: string)}
 	<FormField id={`${idPrefix}-date`} label="When are we cooking?" error={mealDateError} alert>
 		{#snippet children(field)}
@@ -8525,27 +8422,74 @@
 
 {#if ready}
 	<div inert={!!modal || !!selected || !!editingRecipe || mobileDrawerOpen}>
-		<ButlerChat
-			bind:this={butlerChat}
-			bind:open={butlerOpen}
-			{kitchen}
-			activeRecipe={activeButlerRecipe}
-			onreturn={() => {
-				if (butlerChat?.close) void butlerChat.close();
-				else {
-					butlerOpen = false;
-					restorePinnedButlerRecipe();
-				}
-			}}
-			onclearcontext={clearPinnedButlerRecipe}
-			onclose={restorePinnedButlerRecipe}
-			owner={`${user?.id ?? 'guest'}:${user?.householdId ?? ''}`}
-			request={askButler}
-			apply={applyButler}
-			userName={user?.name ?? ''}
-			syncing={sendingSync}
-			{pendingSync}
-		/>
+		{#if butlerActivated && ButlerChatComponent}
+			<ButlerChatComponent
+				bind:this={butlerChat}
+				bind:open={butlerOpen}
+				{kitchen}
+				activeRecipe={activeButlerRecipe}
+				onreturn={() => {
+					if (butlerChat?.close) void butlerChat.close();
+					else closeBasilFallback();
+				}}
+				onclearcontext={clearPinnedButlerRecipe}
+				onclose={restorePinnedButlerRecipe}
+				owner={`${user?.id ?? 'guest'}:${user?.householdId ?? ''}`}
+				request={askButler}
+				apply={applyButler}
+				userName={user?.name ?? ''}
+				syncing={sendingSync}
+				{pendingSync}
+			/>
+		{:else}
+			<button
+				type="button"
+				class="butler-launcher"
+				class:waiting={sendingSync}
+				bind:this={butlerFallbackLauncher}
+				onpointerenter={() => warmModal('butlerChat')}
+				onfocusin={() => warmModal('butlerChat')}
+				onclick={openBasil}
+				aria-expanded={butlerOpen}
+				aria-controls={butlerOpen ? 'butler-panel' : undefined}
+				aria-label={ACTION_LABELS.basilChat}
+				title={ACTION_LABELS.basilChat}
+			>
+				<BasilAvatar size={32} active={false} /><span>Basil</span>
+				{#if sendingSync}<LoaderCircle
+						size={13}
+						class="spin launcher-spinner"
+						aria-hidden="true"
+					/>{/if}
+			</button>
+			{#if butlerOpen}
+				<div
+					class="butler-fallback-panel"
+					id="butler-panel"
+					use:focusTrap={{ returnFocus: () => butlerFallbackLauncher }}
+					role="dialog"
+					aria-modal="true"
+					tabindex="-1"
+					aria-label="Chat with Basil"
+					onkeydown={(event) => {
+						if (event.key === 'Escape' && !event.defaultPrevented) {
+							event.stopPropagation();
+							event.preventDefault();
+							closeBasilFallback();
+						}
+					}}
+				>
+					<div class="butler-fallback-header">
+						<strong>Basil</strong>
+						<DialogCloseButton size={20} onclick={() => closeBasilFallback()} />
+					</div>
+					<div class="butler-fallback-body">
+						{@render lazyStatus('butlerChat', 'Summoning Basil…', () => closeBasilFallback())}
+					</div>
+					<StatusRegion modal owner={statusOwner} />
+				</div>
+			{/if}
+		{/if}
 	</div>
 {/if}
 
@@ -8601,7 +8545,11 @@
 				><Users size={18} aria-hidden="true" />
 				{ACTION_LABELS.myHousehold}
 				<Plus size={15} aria-hidden="true" /></button
-			><button type="button" onclick={() => openSettings()}
+			><button
+				type="button"
+				onpointerenter={warmSettings}
+				onfocusin={warmSettings}
+				onclick={() => openSettings()}
 				><Settings size={18} aria-hidden="true" /> Settings & themes</button
 			><ToggleButton
 				pressed={kitchen.preferences.dark}
@@ -8621,6 +8569,12 @@
 		<button
 			type="button"
 			class="profile-button"
+			onpointerenter={() => {
+				if (user) warmSettings();
+			}}
+			onfocusin={() => {
+				if (user) warmSettings();
+			}}
 			onclick={() => (user ? openSettings() : openAuthentication())}
 			><span class="profile-avatar">{accountCopy.initial}</span><span class="visually-hidden"
 				>{' '}</span
@@ -8662,6 +8616,12 @@
 				><button
 					type="button"
 					class="top-avatar"
+					onpointerenter={() => {
+						if (user) warmSettings();
+					}}
+					onfocusin={() => {
+						if (user) warmSettings();
+					}}
 					onclick={() => (user ? openSettings() : openAuthentication())}
 					><span>{accountCopy.initial}</span><span class="visually-hidden"
 						>{` ${accountCopy.title} ${accountCopy.subtitle}`}</span
@@ -8787,6 +8747,8 @@
 							type="button"
 							aria-label={ACTION_LABELS.dictateIngredients}
 							use:busyAction={scanBusy || busy || voiceBusy}
+							onpointerenter={() => warmModal('voiceCapture')}
+							onfocusin={() => warmModal('voiceCapture')}
 							onclick={dictate}><Mic size={19} aria-hidden="true" /></button
 						>
 					</div>{/if}
@@ -8814,6 +8776,8 @@
 									type="button"
 									aria-label={ACTION_LABELS.dictateIngredients}
 									use:busyAction={scanBusy || busy || voiceBusy}
+									onpointerenter={() => warmModal('voiceCapture')}
+									onfocusin={() => warmModal('voiceCapture')}
 									onclick={dictate}><Mic size={20} aria-hidden="true" /></button
 								>
 							</div>
@@ -8836,11 +8800,19 @@
 							</h2>
 						</div>
 						<div class="recipe-actions">
-							<button class="secondary" type="button" onclick={openNewRecipe}
-								><Plus size={17} aria-hidden="true" />New recipe</button
+							<button
+								class="secondary"
+								type="button"
+								onpointerenter={() => warmModal('recipeEditor')}
+								onfocusin={() => warmModal('recipeEditor')}
+								onclick={openNewRecipe}><Plus size={17} aria-hidden="true" />New recipe</button
 							>
-							<button class="secondary" type="button" onclick={() => openImport()}
-								><Plus size={17} aria-hidden="true" />Import</button
+							<button
+								class="secondary"
+								type="button"
+								onpointerenter={() => warmModal('recipeImport')}
+								onfocusin={() => warmModal('recipeImport')}
+								onclick={() => openImport()}><Plus size={17} aria-hidden="true" />Import</button
 							>
 							{#if capabilities.recipeSearch}<button
 									class="secondary recipe-search-action"
@@ -9035,6 +9007,8 @@
 							)}{@const cardLabels = recipeCardLabels.get(recipe.id)}
 							<article
 								class="recipe-card"
+								onpointerenter={() => warmModal('recipeDetail')}
+								onfocusin={() => warmModal('recipeDetail')}
 								animate:flip={{ duration: motionDuration(250) }}
 								in:revealMotion|global={{ y: 20, duration: 400, delay: Math.min(i * 65, 350) }}
 							>
@@ -9116,8 +9090,12 @@
 								<Heart size={36} />
 								<h2>No saved recipes yet</h2>
 								<p>Tap the bookmark on any recipe to keep it close, or add your own.</p>
-								<button type="button" class="secondary" onclick={openNewRecipe}
-									><Plus size={17} />New recipe</button
+								<button
+									type="button"
+									class="secondary"
+									onpointerenter={() => warmModal('recipeEditor')}
+									onfocusin={() => warmModal('recipeEditor')}
+									onclick={openNewRecipe}><Plus size={17} />New recipe</button
 								>
 							</div>{:else if activeRecipeFilters}<div class="empty-state filtered-recipe-empty">
 								<Heart size={36} />
@@ -9152,8 +9130,12 @@
 								<Heart size={36} />
 								<h2>No recipes found</h2>
 								<p>Add a new recipe, import a link, or generate ideas to get started.</p>
-								<button type="button" class="secondary" onclick={openNewRecipe}
-									><Plus size={17} />New recipe</button
+								<button
+									type="button"
+									class="secondary"
+									onpointerenter={() => warmModal('recipeEditor')}
+									onfocusin={() => warmModal('recipeEditor')}
+									onclick={openNewRecipe}><Plus size={17} />New recipe</button
 								>
 							</div>{/if}{/if}{#if capabilities.recipeSearch}<button
 							class="browse-link"
@@ -9461,6 +9443,8 @@
 							class="secondary"
 							type="button"
 							use:busyAction={scanBusy || busy || voiceBusy}
+							onpointerenter={() => warmModal('voiceCapture')}
+							onfocusin={() => warmModal('voiceCapture')}
 							onclick={dictate}
 							><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
 						>
@@ -9829,6 +9813,8 @@
 													<button
 														class="meal-open"
 														use:recipeCover={recipe}
+														onpointerenter={() => warmModal('recipeDetail')}
+														onfocusin={() => warmModal('recipeDetail')}
 														onclick={() => openRecipeDetail(recipe.id, meal.servings)}
 														>{#if !mobileCalendar}<img
 																src={recipe.image || recipePlaceholder(recipe)}
@@ -9913,6 +9899,8 @@
 											type="button"
 											class="cooked-history-open"
 											aria-label={historyLabels?.open}
+											onpointerenter={() => warmModal('recipeDetail')}
+											onfocusin={() => warmModal('recipeDetail')}
 											onclick={() => openCookedRecipe(recipe, meal.servings, false)}
 										>
 											<b>{recipe.title}</b>{' '}<span
@@ -9955,6 +9943,8 @@
 												>{/if}<button
 												class="text-button"
 												aria-label={historyLabels?.rating}
+												onpointerenter={() => warmModal('recipeDetail')}
+												onfocusin={() => warmModal('recipeDetail')}
 												onclick={() => openCookedRecipe(recipe, meal.servings, true)}
 												>{recipe.rating ? 'View rating' : 'Rate recipe'} <Star size={15} /></button
 											><button
@@ -10064,7 +10054,25 @@
 								</div>
 							</div>
 						{/if}
-						{#if voiceTarget === 'shopping' && !modal && (voiceBusy || voiceRetained || Boolean(voiceError))}{@render voiceSession()}{/if}
+						{#if voice.target === 'shopping' && !modal && (voice.busy || voice.retained || Boolean(voice.error))}<VoiceSessionBanner
+								busy={voice.busy}
+								starting={voice.starting}
+								state={voice.state}
+								retained={voice.retained}
+								error={voice.error}
+								confirmReplace={voice.confirmingReplaceTarget === 'shopping'}
+								retryDisabled={scanBusy}
+								onstop={voiceController.stop}
+								oncancel={() => voiceController.clearSession()}
+								onretry={() => void voiceController.retry()}
+								onsettings={() => void voiceController.openSettings()}
+								onsignin={openVoiceSignIn}
+								showSignin={!user && !managedAuth}
+								ondiscard={voiceController.discardRecording}
+								onkeepreplace={voiceController.cancelReplace}
+								onconfirmreplace={() => void voiceController.confirmReplace()}
+								registerElements={voiceController.registerBannerElements}
+							/>{/if}
 						<form
 							class="inline-add"
 							onsubmit={(e) => {
@@ -10078,8 +10086,7 @@
 								maxlength="2000"
 								bind:value={shoppingText}
 								oninput={() => {
-									stopFinalizingDictation();
-									if (!shoppingText.trim()) shoppingVoiceInput = false;
+									voiceController.onShoppingInput(shoppingText);
 								}}
 							/><button
 								bind:this={shoppingMicButton}
@@ -10088,6 +10095,8 @@
 								aria-label="Dictate shopping items"
 								aria-disabled={scanBusy || voiceBusy || undefined}
 								use:busyAction={scanBusy || voiceBusy}
+								onpointerenter={() => warmModal('voiceCapture')}
+								onfocusin={() => warmModal('voiceCapture')}
 								onclick={dictateShopping}><Mic size={18} /></button
 							><button
 								type="submit"
@@ -10274,59 +10283,80 @@
 	muted={Boolean(modal || selected || editingRecipe || butlerOpen)}
 />
 {#if selected}<div inert={isRecipeDetailInert(modal, editingRecipe)}>
-		<RecipeDetail
-			recipe={selected}
-			preferences={kitchen.preferences}
-			initialServings={selectedMealServings ?? selected.servings}
-			returnFocus={detailReturnFocus}
-			focusRating={focusCookedRecipeRating}
-			bind:tab={selectedDetailTab}
-			bind:completedSteps={
-				() => cookingSteps[cookingSessionKey] ?? [],
-				(steps) => {
-					cookingSteps[cookingSessionKey] = steps;
+		{#if RecipeDetailComponent}<RecipeDetailComponent
+				recipe={selected}
+				preferences={kitchen.preferences}
+				initialServings={selectedMealServings ?? selected.servings}
+				returnFocus={detailReturnFocus}
+				focusRating={focusCookedRecipeRating}
+				bind:tab={selectedDetailTab}
+				bind:completedSteps={
+					() => cookingSteps[cookingSessionKey] ?? [],
+					(steps) => {
+						cookingSteps[cookingSessionKey] = steps;
+					}
 				}
-			}
-			close={closeRecipeDetail}
-			save={() => saveRecipe(selected!)}
-			shop={(servings) => {
-				const current = selectedId ? recipesById.get(selectedId) : undefined;
-				if (!current) return;
-				shoppingFor(
-					[current],
-					[{ id: crypto.randomUUID(), recipeId: current.id, date: '', slot: '', servings }],
-					`recipe:${current.id}`
-				);
-			}}
-			plan={(servings) => planRecipe(selected!, servings)}
-			cook={(servings) => openRecipeCookDialog(selected!, servings)}
-			share={(servings) => void shareRecipe(selected!, servings)}
-			duplicate={(servings) => openDuplicateRecipe(selected!, servings)}
-			onaskbasil={(servings) => askBasilFromRecipe(selected!, servings)}
-			nutrition={refreshNutrition}
-			{cancelNutrition}
-			edit={() => openRecipeEditor(selected!)}
-			remove={() => askDeleteRecipe(selected!)}
-			toggleHidden={() => toggleRecipeHidden(selected!)}
-			filterByTag={(tag) => applyTagBadge(tag, true)}
-			filterByCuisine={(cuisine) => applyCuisineBadge(cuisine, true)}
-			activeTags={selectedTags}
-			activeCuisine={selectedCuisine}
-			busy={nutritionBusy && nutritionRecipeId === selected.id}
-			rate={(n) => rateRecipe(selected!, n)}
-		/>
+				close={closeRecipeDetail}
+				save={() => saveRecipe(selected!)}
+				shop={(servings) => {
+					const current = selectedId ? recipesById.get(selectedId) : undefined;
+					if (!current) return;
+					shoppingFor(
+						[current],
+						[{ id: crypto.randomUUID(), recipeId: current.id, date: '', slot: '', servings }],
+						`recipe:${current.id}`
+					);
+				}}
+				plan={(servings) => planRecipe(selected!, servings)}
+				cook={(servings) => openRecipeCookDialog(selected!, servings)}
+				share={(servings) => void shareRecipe(selected!, servings)}
+				duplicate={(servings) => openDuplicateRecipe(selected!, servings)}
+				onaskbasil={(servings) => askBasilFromRecipe(selected!, servings)}
+				nutrition={refreshNutrition}
+				cancelNutrition={() => cancelNutrition(false)}
+				pendingNutrition={pendingNutrition?.recipeId === selected.id
+					? pendingNutrition.nutrition
+					: null}
+				applyNutrition={applyStagedNutrition}
+				discardNutrition={discardStagedNutrition}
+				edit={() => openRecipeEditor(selected!)}
+				remove={() => askDeleteRecipe(selected!)}
+				toggleHidden={() => toggleRecipeHidden(selected!)}
+				filterByTag={(tag) => applyTagBadge(tag, true)}
+				filterByCuisine={(cuisine) => applyCuisineBadge(cuisine, true)}
+				activeTags={selectedTags}
+				activeCuisine={selectedCuisine}
+				busy={nutritionBusy && (!nutritionRecipeId || nutritionRecipeId === selected.id)}
+				rate={(n) => rateRecipe(selected!, n)}
+			/>{:else}{@render lazyDialog(
+				'recipeDetail',
+				selected.title,
+				closeRecipeDetail,
+				undefined,
+				detailReturnFocus
+			)}{/if}
 	</div>{/if}
 {#if editingRecipe}<div inert={Boolean(modal)}>
-		{#key editingRecipe.id}<RecipeEditor
-				bind:this={recipeEditor}
-				recipe={editingRecipe}
-				liveRecipe={editingLiveRecipe}
-				mode={editingRecipeMode}
-				canUploadCover={Boolean(user) && online}
-				returnFocus={editorReturnFocus}
-				cancel={closeRecipeEditor}
-				save={saveEditedRecipe}
-			/>{/key}
+		{#key editingRecipe.id}{#if RecipeEditorComponent}<RecipeEditorComponent
+					bind:this={recipeEditor}
+					recipe={editingRecipe}
+					liveRecipe={editingLiveRecipe}
+					mode={editingRecipeMode}
+					canUploadCover={Boolean(user) && online}
+					returnFocus={editorReturnFocus}
+					cancel={closeRecipeEditor}
+					save={saveEditedRecipe}
+				/>{:else}{@render lazyDialog(
+					'recipeEditor',
+					editingRecipeMode === 'create'
+						? 'New recipe'
+						: editingRecipe.saved
+							? 'Edit saved recipe'
+							: 'Edit recipe',
+					closeRecipeEditor,
+					'recipe-editor-title',
+					editorReturnFocus
+				)}{/if}{/key}
 	</div>{/if}
 {#if modal}<ModalDialog
 		viewKey={modal}
@@ -10338,7 +10368,8 @@
 				modal === 'pickRecipe' ||
 				modal === 'import' ||
 				modal === 'editMeal' ||
-				modal === 'cookMeal') &&
+				modal === 'cookMeal' ||
+				(modal === 'generate' && isReviewingGeneratedBatch(generatedBatch))) &&
 				'wide',
 			modal === 'import' && 'capture-dialog'
 		]
@@ -10349,59 +10380,83 @@
 		onclose={closeDialog}
 	>
 		{#snippet header()}
-			{#if modal === voiceTarget && (voiceTarget !== 'import' || !isReviewingImportDraft(importSession)) && (voiceBusy || voiceRetained || Boolean(voiceError))}{@render voiceSession()}{/if}
+			{#if modal === voice.target && (voice.target !== 'import' || !isReviewingImportDraft(importSession)) && (voice.busy || voice.retained || Boolean(voice.error))}<VoiceSessionBanner
+					busy={voice.busy}
+					starting={voice.starting}
+					state={voice.state}
+					retained={voice.retained}
+					error={voice.error}
+					confirmReplace={voice.confirmingReplaceTarget === modal}
+					retryDisabled={scanBusy}
+					onstop={voiceController.stop}
+					oncancel={() => voiceController.clearSession()}
+					onretry={() => void voiceController.retry()}
+					onsettings={() => void voiceController.openSettings()}
+					onsignin={openVoiceSignIn}
+					showSignin={!user && !managedAuth}
+					ondiscard={voiceController.discardRecording}
+					onkeepreplace={voiceController.cancelReplace}
+					onconfirmreplace={() => void voiceController.confirmReplace()}
+					registerElements={voiceController.registerBannerElements}
+				/>{/if}
 		{/snippet}
-		{#if modal === 'import'}<RecipeImport
-				bind:this={recipeImport}
-				bind:session={importSession}
-				visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
-				owner={statusOwner}
-				capture={captureImport}
-				save={saveImportedRecipe}
-				dictate={dictateRecipe}
-				openSettings={openImportAISettings}
-				clearVoice={() => clearImportVoiceAudio(true)}
-				notify={(message, undo) => {
-					const replacedSession = importSession;
-					const replacedOwner = statusOwner;
-					notify(
-						message,
-						undo
-							? () => {
-									if (
-										statusOwner !== replacedOwner ||
-										importSession !== replacedSession ||
-										recipeImport?.hasUnappliedInput?.() ||
-										undo() === false
-									) {
-										notify(
-											'Your import changed again. Review the current input before continuing.'
-										);
-										return;
+		{#if modal === 'import'}{#if RecipeImportComponent}<RecipeImportComponent
+					bind:this={recipeImport}
+					bind:session={importSession}
+					visionSupported={usingHostAI || connectionModel.selectedModel?.vision !== false}
+					owner={statusOwner}
+					capture={captureImport}
+					save={saveImportedRecipe}
+					dictate={dictateRecipe}
+					{voiceBusy}
+					{voiceBlocking}
+					voiceRetained={voice.retained && voice.target === 'import'}
+					stopVoice={voiceController.stopForInteraction}
+					onedit={voiceController.stopFinalizingDictation}
+					clearVoice={() => voiceController.clearImportAudio(true)}
+					openSettings={openImportAISettings}
+					notify={(message, undo) => {
+						const replacedSession = importSession;
+						const replacedOwner = statusOwner;
+						notify(
+							message,
+							undo
+								? () => {
+										if (
+											statusOwner !== replacedOwner ||
+											importSession !== replacedSession ||
+											recipeImport?.hasUnappliedInput?.() ||
+											undo() === false
+										) {
+											notify(
+												'Your import changed again. Review the current input before continuing.'
+											);
+											return;
+										}
+										voiceController.clearImportAudio();
+										resumeDialog = '';
+										error = '';
+										modal = 'import';
 									}
-									clearImportVoiceAudio(false);
-									resumeDialog = '';
-									error = '';
-									openModal('import');
-								}
-							: undefined
-					);
-				}}
-				{voiceBusy}
-				{voiceBlocking}
-				voiceRetained={voiceRetained && voiceTarget === 'import'}
-				stopVoice={stopActiveDictation}
-				onedit={stopFinalizingDictation}
-				{scanBusy}
-				canUploadCover={Boolean(user) && online}
-				autoCapture={autoStartImport}
-				onconsumeautocapture={() => {
-					autoStartImport = false;
-				}}
-				onbacktosearch={importFromSearch && searchResults.length > 0
-					? returnFromImportToSearch
-					: undefined}
-			/>{:else if modal === 'onboarding'}
+								: undefined
+						);
+					}}
+					{scanBusy}
+					canUploadCover={Boolean(user) && online}
+					autoCapture={autoStartImport}
+					onconsumeautocapture={() => {
+						autoStartImport = false;
+					}}
+					onbacktosearch={importFromSearch && searchResults.length > 0
+						? returnFromImportToSearch
+						: undefined}
+				/>{:else}<span class="dialog-spark">✳</span>
+				<h2 id="recipe-import-title">Import recipe</h2>
+				{@render lazyStatus(
+					'recipeImport',
+					'Opening recipe import…',
+					closeDialog
+				)}{/if}{:else if modal === 'onboarding'}
 			<span class="dialog-spark">✷</span>
 			<h2>Recipe preferences</h2>
 			<p class="muted onboarding-intro">Optional. Change these preferences anytime in Settings.</p>
@@ -10506,10 +10561,10 @@
 					{#snippet children(field)}
 						<textarea
 							bind:value={pantryInput}
-							oninput={stopFinalizingDictation}
 							maxlength="20000"
 							placeholder={'Tomatoes, spinach, 200 g pasta, 2 eggs…'}
 							rows="5"
+							oninput={voiceController.stopFinalizingDictation}
 							{...field}></textarea>
 					{/snippet}
 				</FormField>
@@ -10535,6 +10590,7 @@
 								}}
 								onclick={() => {
 									if (!scanBusy && !busy && !voiceBlocking && stagedScanFile) {
+										voiceController.stopForInteraction();
 										void scanPantryPhoto(stagedScanFile);
 									}
 								}}>{scanIngredientsLabel(scanBusy)}</button
@@ -10548,7 +10604,7 @@
 								}}
 								onclick={() => {
 									if (!scanBusy && !busy && !voiceBlocking) {
-										stopActiveDictation();
+										voiceController.stopForInteraction();
 										stagedScanFile = null;
 									}
 								}}>Remove</button
@@ -10561,6 +10617,8 @@
 						type="button"
 						class="secondary"
 						use:busyAction={scanBusy || voiceBusy || busy}
+						onpointerenter={() => warmModal('voiceCapture')}
+						onfocusin={() => warmModal('voiceCapture')}
 						onclick={dictate}
 						><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
 					><button
@@ -10591,6 +10649,7 @@
 				{authNameError}
 				{authEmailError}
 				{authPasswordError}
+				{authServerTargets}
 				{authValidationSummary}
 				{deletePasswordError}
 				{resetPasswordError}
@@ -10598,6 +10657,7 @@
 				{cliRecoverEmailError}
 				{cliRecoverCommand}
 				{cliRecoverCopied}
+				onClearError={clearDialogError}
 				bind:authMode
 				bind:name
 				bind:email
@@ -10631,98 +10691,224 @@
 				onToggleAuthMode={() => {
 					authMode = authMode === 'register' ? 'login' : 'register';
 					formSubmitted = false;
+					authErrorStatus = null;
 					error = '';
 				}}
 			/>
-		{:else if modal === 'generate'}<span class="dialog-spark">✴</span>
-			<h2>Generate recipes</h2>
-			<p class="muted">
-				Uses your pantry and preferences. Recipes may include additional ingredients.
-			</p>
-			<form novalidate bind:this={dialogFormEl} onsubmit={generate}>
-				<FormField
-					id="generate-prompt"
-					label="What are you in the mood for?"
-					helpIds={[
-						!usingHostAI && connectionModel.modelOmitted ? 'generate-omitted-model-help' : undefined
-					]}
-					errorId={error ? 'generate-form-error' : undefined}
-					invalid={Boolean(error)}
+		{:else if modal === 'generate'}{#if !isReviewingGeneratedBatch(generatedBatch)}<span
+					class="dialog-spark">✴</span
 				>
-					{#snippet children(field)}
-						<textarea
-							rows="3"
-							maxlength="2000"
-							bind:value={prompt}
-							placeholder="e.g. a spicy vegetarian dinner in 30 minutes"
-							{...field}></textarea>
-					{/snippet}
-				</FormField>
-				<div class="two-fields">
-					<FormField id="generate-time" label="Time to cook">
+				<h2>Generate recipes</h2>
+				<p class="muted">
+					Uses your pantry and preferences. Recipes may include additional ingredients.
+				</p>
+				<form
+					novalidate
+					bind:this={dialogFormEl}
+					onsubmit={generate}
+					oninput={clearDialogError}
+					onchange={clearDialogError}
+				>
+					<FormField
+						id="generate-prompt"
+						label="What are you in the mood for?"
+						helpIds={[
+							!usingHostAI && connectionModel.modelOmitted
+								? 'generate-omitted-model-help'
+								: undefined
+						]}
+						errorId={error ? 'generate-form-error' : undefined}
+						invalid={Boolean(error)}
+					>
 						{#snippet children(field)}
-							<select bind:value={generateMaxTime} {...field}
-								>{#each COOKING_TIME_OPTIONS as option}<option value={option.value}
-										>{option.label}</option
-									>{/each}</select
-							>
+							<textarea
+								rows="3"
+								maxlength="2000"
+								bind:value={prompt}
+								disabled={generateBusy}
+								placeholder="e.g. a spicy vegetarian dinner in 30 minutes"
+								{...field}></textarea>
 						{/snippet}
 					</FormField>
-					<FormField id="generate-diet" label="Dietary style">
+					<div class="two-fields">
+						<FormField id="generate-time" label="Time to cook">
+							{#snippet children(field)}
+								<select bind:value={generateMaxTime} disabled={generateBusy} {...field}
+									>{#each COOKING_TIME_OPTIONS as option}<option value={option.value}
+											>{option.label}</option
+										>{/each}</select
+								>
+							{/snippet}
+						</FormField>
+						<FormField id="generate-diet" label="Dietary style">
+							{#snippet children(field)}
+								<select bind:value={generateDiet} disabled={generateBusy} {...field}
+									>{#each DIET_OPTIONS as option}<option value={option.value}>{option.label}</option
+										>{/each}</select
+								>
+							{/snippet}
+						</FormField>
+					</div>
+					<FormField
+						id="generate-allergies"
+						label="Allergies & ingredients to avoid"
+						help="Checks ingredients and tags only (not steps or notes). Verify all ingredients, substitutions, and package labels before cooking."
+					>
 						{#snippet children(field)}
-							<select bind:value={generateDiet} {...field}
-								>{#each DIET_OPTIONS as option}<option value={option.value}>{option.label}</option
-									>{/each}</select
-							>
+							<input
+								bind:value={generateAllergies}
+								disabled={generateBusy}
+								maxlength={MAX_ALLERGIES_LENGTH}
+								placeholder="e.g. peanuts, shellfish"
+								{...field}
+							/>
 						{/snippet}
 					</FormField>
-				</div>
-				<FormField
-					id="generate-allergies"
-					label="Allergies & ingredients to avoid"
-					help="Checks ingredients and tags only (not steps or notes). Verify all ingredients, substitutions, and package labels before cooking."
-				>
-					{#snippet children(field)}
-						<input
-							bind:value={generateAllergies}
-							maxlength={MAX_ALLERGIES_LENGTH}
-							placeholder="e.g. peanuts, shellfish"
-							{...field}
-						/>
-					{/snippet}
-				</FormField>
-				{#if !usingHostAI && connectionModel.modelOmitted}<p
-						class="field-help"
-						id="generate-omitted-model-help"
-						role="status"
-					>
-						Model “{kitchen.preferences.model}” is not in the loaded catalog. Choose an available
-						model in Settings if generation fails.
-					</p>{/if}
-				{#if error}<p class="error" id="generate-form-error" role="alert">
-						{error}
-					</p>{/if}
-				<div class="dialog-submit-actions">
-					<button
-						type="submit"
-						class="primary full"
-						use:busyAction={generateBusy}
-						aria-busy={generateBusy}
-						><Sparkles size={18} aria-hidden="true" />{generateRecipesLabel(generateBusy)}</button
-					>
-					{#if generateBusy}<button
+					{#if !usingHostAI && connectionModel.modelOmitted}<p
+							class="field-help"
+							id="generate-omitted-model-help"
+							role="status"
+						>
+							Model “{kitchen.preferences.model}” is not in the loaded catalog. Choose an available
+							model in Settings if generation fails.
+						</p>{/if}
+					{#if error}<p class="error" id="generate-form-error" role="alert">
+							{error}
+						</p>{/if}
+					<div class="dialog-submit-actions">
+						<button
+							type="submit"
+							class="primary full"
+							use:busyAction={generateBusy}
+							aria-busy={generateBusy}
+							><Sparkles size={18} aria-hidden="true" />{generateRecipesLabel(generateBusy)}</button
+						>
+						{#if generateBusy}<button
+								type="button"
+								class="secondary cancel-workflow-button"
+								use:focusHandoff={{
+									within: '.dialog-submit-actions',
+									target: 'button[type="submit"]'
+								}}
+								onclick={() => cancelGenerate(false)}>Cancel</button
+							>{/if}
+					</div>
+					{#if generatedBatch.candidates.length > 0 && !generateBusy}<button
 							type="button"
-							class="secondary cancel-workflow-button"
-							use:focusHandoff={{
-								within: '.dialog-submit-actions',
-								target: 'button[type="submit"]'
-							}}
-							onclick={cancelGenerate}>Cancel</button
+							class="text-button generate-return"
+							use:focusHandoff={{ target: '#generate-review-heading', fallback: '.dialog-close' }}
+							onclick={() => {
+								error = '';
+								generatedBatch.reviewing = true;
+							}}>Return to generated recipes ({generatedBatch.candidates.length})</button
 						>{/if}
-				</div>
-			</form>
+				</form>
+			{:else}{@const selectedCount = generatedBatch.candidates.filter((item) =>
+					generatedBatch.selectedIds.includes(item.id)
+				).length}
+				<div class="generate-review" in:revealMotion>
+					<span class="dialog-spark">✴</span>
+					<div class="generate-review-header">
+						<div>
+							<h2 id="generate-review-heading" bind:this={generateReviewHeading} tabindex="-1">
+								Review generated recipes
+							</h2>
+							<p class="muted">
+								Choose the recipes you want to save to your collection ({selectedCount} of {generatedBatch
+									.candidates.length} selected).
+							</p>
+						</div>
+						<button
+							type="button"
+							class="secondary generate-discard"
+							use:focusHandoff={{ target: '#generate-prompt', fallback: '.dialog-close' }}
+							onclick={discardGeneratedBatch}>Discard</button
+						>
+					</div>
+					<div class="generated-candidates">
+						{#each generatedBatch.candidates as candidate, index (candidate.id)}{@const checkboxId = `generated-recipe-${index}`}{@const checked =
+								generatedBatch.selectedIds.includes(candidate.id)}
+							<article class="generated-candidate" class:unselected={!checked}>
+								<div class="generated-candidate-top">
+									<div>
+										{#if candidate.cuisine || candidate.difficulty}<div class="eyebrow">
+												{[candidate.cuisine, candidate.difficulty].filter(Boolean).join(' · ')}
+											</div>{/if}
+										<h3>{candidate.title}</h3>
+										{#if candidate.description}<p class="muted generated-candidate-desc">
+												{candidate.description}
+											</p>{/if}
+									</div>
+									<label class="generated-select-toggle" for={checkboxId}
+										><input
+											id={checkboxId}
+											type="checkbox"
+											{checked}
+											aria-invalid="false"
+											onchange={() => {
+												error = '';
+												generatedBatch.selectedIds = toggleGeneratedCandidate(
+													generatedBatch.selectedIds,
+													candidate.id
+												);
+											}}
+										/><span>{checked ? 'Selected' : 'Select'}</span></label
+									>
+								</div>
+								<div class="detail-meta">
+									<span><Clock size={15} aria-hidden="true" />{candidate.time} min</span><span
+										><Users size={15} aria-hidden="true" />{candidate.servings} servings</span
+									>
+								</div>
+								{#if candidate.tags.length}<ul class="recipe-tags">
+										{#each candidate.tags as tag}<li class="recipe-badge">{tag}</li>{/each}
+									</ul>{/if}
+								<div class="generated-candidate-columns">
+									<div>
+										<h4>Ingredients</h4>
+										<ul class="generated-ingredients">
+											{#each candidate.ingredients as item}<li>
+													<span>{formatRecipeQuantity(item.quantity)} {item.unit}</span>
+													{item.name}
+												</li>{/each}
+										</ul>
+									</div>
+									<div>
+										<h4>Steps</h4>
+										<ol class="generated-steps">
+											{#each candidate.steps as step}<li>{step}</li>{/each}
+										</ol>
+									</div>
+								</div>
+							</article>{/each}
+					</div>
+					{#if error}<p class="error" id="generate-review-error" role="alert">
+							{error}
+						</p>{/if}
+					<div class="draft-footer">
+						<button
+							type="button"
+							class="secondary"
+							use:focusHandoff={{ target: '#generate-prompt', fallback: '.dialog-close' }}
+							onclick={() => {
+								error = '';
+								generatedBatch.reviewing = false;
+							}}><ChevronLeft size={18} aria-hidden="true" />Back</button
+						><button
+							type="button"
+							class="primary"
+							disabled={selectedCount === 0}
+							onclick={saveGeneratedBatch}
+							><Check size={18} aria-hidden="true" />{selectedCount === 1
+								? 'Save 1 recipe'
+								: selectedCount > 1
+									? `Save ${selectedCount} recipes`
+									: 'Select recipes to save'}</button
+						>
+					</div>
+				</div>{/if}
 		{:else if modal === 'settings'}
-			<h2>Settings</h2>
+			<h2 bind:this={settingsHeadingEl}>Settings</h2>
 			<div class="settings-section">
 				<h3>Appearance</h3>
 				<div class="theme-grid" role="group" aria-label="Color theme">
@@ -10806,7 +10992,15 @@
 								alert={!profileError}
 							>
 								{#snippet children(field)}
-									<input maxlength="80" autocomplete="name" bind:value={profileName} {...field} />
+									<input
+										maxlength="80"
+										autocomplete="name"
+										bind:value={profileName}
+										oninput={() => {
+											if (profileError) profileError = '';
+										}}
+										{...field}
+									/>
 								{/snippet}
 							</FormField>
 							<FormField
@@ -10823,6 +11017,9 @@
 										maxlength="254"
 										autocomplete="email"
 										bind:value={profileEmail}
+										oninput={() => {
+											if (profileError) profileError = '';
+										}}
 										{...field}
 									/>
 								{/snippet}
@@ -10844,6 +11041,9 @@
 										maxlength="128"
 										autocomplete="current-password"
 										bind:value={profileCurrentPassword}
+										oninput={() => {
+											if (profileError) profileError = '';
+										}}
 										{...field}
 									/>
 								{/snippet}
@@ -10885,6 +11085,9 @@
 										maxlength="128"
 										autocomplete="current-password"
 										bind:value={currentPassword}
+										oninput={() => {
+											if (passwordError) passwordError = '';
+										}}
 										{...field}
 									/>
 								{/snippet}
@@ -10904,6 +11107,9 @@
 										maxlength="128"
 										autocomplete="new-password"
 										bind:value={newPassword}
+										oninput={() => {
+											if (passwordError) passwordError = '';
+										}}
 										{...field}
 									/>
 								{/snippet}
@@ -10922,6 +11128,9 @@
 										maxlength="128"
 										autocomplete="new-password"
 										bind:value={confirmNewPassword}
+										oninput={() => {
+											if (passwordError) passwordError = '';
+										}}
 										{...field}
 									/>
 								{/snippet}
@@ -10935,44 +11144,66 @@
 						</form>
 					</div>{/if}{/if}
 			<div class="settings-section">
-				<VoiceSettings
-					bind:provider={voiceProvider}
-					bind:model={voiceModel}
-					bind:apiKey={voiceApiKey}
-					localAvailable={localVoiceAvailable}
-					checking={localVoiceChecking}
-					userId={user?.id}
-					{managedAuth}
-					onsignin={openVoiceSignIn}
-				/>
+				{#if VoiceSettingsComponent}
+					<VoiceSettingsComponent
+						bind:provider={() => voice.provider, (value) => voiceController.setProvider(value)}
+						bind:model={() => voice.model, (value) => voiceController.setModel(value)}
+						bind:apiKey={() => voice.apiKey, (value) => voiceController.setApiKey(value)}
+						localAvailable={voice.localAvailable}
+						checking={voice.localChecking}
+						userId={user?.id}
+						{managedAuth}
+						submitted={settingsSubmitted}
+						requireComplete={voiceSetupRequired}
+						onsignin={openVoiceSignIn}
+						onedit={() => {
+							voiceSettingsTouched = true;
+						}}
+					/>
+				{:else}
+					<h3 id="voice-settings-heading" tabindex="-1">Voice input</h3>
+					{@render lazyStatus('voiceSettings', 'Loading voice settings…')}
+				{/if}
 			</div>
 			<div class="settings-section intelligence-settings">
-				<AIConnection
-					bind:preferences={kitchen.preferences}
-					bind:apiKey
-					{providers}
-					{accountModels}
-					{chatGPT}
-					activeAccount={activeChatGPTAccount}
-					signedIn={Boolean(user)}
-					{managedAuth}
-					busy={connectionBusy}
-					loading={catalogLoading}
-					{catalogError}
-					authorizationUrl={chatGPTAuthorizationUrl}
-					device={chatGPTDevice}
-					oncancel={cancelChatGPTDevice}
-					oncopycode={copyChatGPTDeviceCode}
-					onselect={(id) => changeConnection(id)}
-					onaccount={() => changeConnection()}
-					onconnect={connectChatGPT}
-					ondisconnect={disconnectChatGPT}
-					onrefresh={refreshAISettings}
-					onsignin={openAuthentication}
-					onoverride={(enabled) => {
-						if (enabled) void loadModelCatalog();
-					}}
-				/>
+				{#if AIConnectionComponent}
+					<AIConnectionComponent
+						bind:preferences={kitchen.preferences}
+						bind:apiKey
+						bind:budgetInvalid={aiBudgetInvalid}
+						{providers}
+						{accountModels}
+						{chatGPT}
+						activeAccount={activeChatGPTAccount}
+						signedIn={Boolean(user)}
+						{managedAuth}
+						busy={connectionBusy}
+						loading={catalogLoading}
+						{catalogError}
+						authorizationUrl={chatGPTAuthorizationUrl}
+						device={chatGPTDevice}
+						submitted={settingsSubmitted}
+						requireComplete={aiSetupRequired}
+						pendingContinuation={Boolean(pendingAIContinuation)}
+						oncancel={cancelChatGPTDevice}
+						oncopycode={copyChatGPTDeviceCode}
+						onselect={(id) => changeConnection(id)}
+						onaccount={() => changeConnection()}
+						onconnect={connectChatGPT}
+						ondisconnect={disconnectChatGPT}
+						onrefresh={refreshAISettings}
+						onsignin={openAuthentication}
+						onedit={() => {
+							aiSettingsTouched = true;
+						}}
+						onoverride={(enabled) => {
+							if (enabled) void loadModelCatalog();
+						}}
+					/>
+				{:else}
+					<h3 id="ai-connection-heading" tabindex="-1">AI connection</h3>
+					{@render lazyStatus('aiConnection', 'Loading AI connection…')}
+				{/if}
 			</div>
 
 			{#if hasSampleRecords}<div class="settings-section">
@@ -11045,7 +11276,7 @@
 					>{/if}{#if deferredInstall}<button
 						class="secondary"
 						onclick={() => deferredInstall.prompt()}>Install app</button
-					>{/if}<button class="primary" onclick={finishSettings}>Done <Check size={17} /></button>
+					>{/if}<button class="primary" onclick={confirmSettings}>Done <Check size={17} /></button>
 			</div>
 		{:else if modal === 'household' || modal === 'confirmJoin' || modal === 'removeMember' || modal === 'leave'}
 			<HouseholdDialogs
@@ -11061,6 +11292,7 @@
 				{joinCodeError}
 				{error}
 				{pendingUnsyncedExit}
+				onClearError={clearDialogError}
 				bind:joinCode
 				bind:formEl={dialogFormEl}
 				onAskRemoveMember={askRemoveMember}
@@ -11362,7 +11594,12 @@
 		{:else if modal === 'search'}<span class="dialog-spark">✳</span>
 			<h2>Find recipes online</h2>
 			<p class="muted">Search real recipes across the web, with links to the original creators.</p>
-			<form novalidate bind:this={dialogFormEl} onsubmit={internetSearch}>
+			<form
+				novalidate
+				bind:this={dialogFormEl}
+				onsubmit={internetSearch}
+				oninput={clearDialogError}
+			>
 				{#if !capabilities.recipeSearch}<p class="field-help" id="search-unavailable-help">
 						Web search is unavailable. Ask the server operator to enable online recipe search.
 					</p>{:else if !user}<p class="field-help" id="search-guest-help">
@@ -11388,6 +11625,7 @@
 						<input
 							bind:value={searchQuery}
 							maxlength="2000"
+							oninput={clearDialogError}
 							placeholder="Lemony weeknight pasta…"
 							{...field}
 						/>
@@ -11424,6 +11662,8 @@
 			<button
 				type="button"
 				class="secondary full"
+				onpointerenter={() => warmModal('recipeImport')}
+				onfocusin={() => warmModal('recipeImport')}
 				onclick={() => openImport(undefined, { fromSearch: searchResults.length > 0 })}
 				><Plus size={17} aria-hidden="true" />Import text, a link, or a photo</button
 			>
@@ -11437,6 +11677,8 @@
 							class="secondary"
 							aria-label={searchResultLabels[i]}
 							use:busyAction={searchBusy}
+							onpointerenter={() => warmModal('recipeImport')}
+							onfocusin={() => warmModal('recipeImport')}
 							onclick={() => {
 								if (!searchBusy) importRecipe(result.url);
 							}}><Plus size={16} aria-hidden="true" /> Import recipe</button
@@ -11453,38 +11695,6 @@
 	</ModalDialog>{/if}
 
 <style>
-	.voice-session {
-		position: sticky;
-		top: 0;
-		z-index: 5;
-		background: var(--surface);
-		padding: 16px;
-		margin-bottom: 16px;
-		border-bottom: 2px solid var(--accent);
-	}
-	.voice-session.voice-recovery {
-		border-bottom-color: var(--danger-ink);
-	}
-	.voice-session p {
-		font-size: 16px;
-		margin: 0 0 10px;
-	}
-	.voice-session .voice-error-copy {
-		color: var(--danger-ink);
-		font-weight: 500;
-	}
-	.voice-session .voice-recovery-note {
-		font-size: 14px;
-		color: var(--muted);
-		margin-bottom: 12px;
-	}
-	.voice-session .dialog-actions {
-		flex-wrap: wrap;
-		margin-top: 12px;
-	}
-	.voice-session .voice-recovery-actions .primary:last-child {
-		margin-left: 0;
-	}
 	.scan-status {
 		display: flex;
 		align-items: center;
@@ -12340,6 +12550,75 @@
 			padding: 6px 8px;
 		}
 	}
+	.butler-launcher {
+		position: fixed;
+		right: 16px;
+		bottom: max(10px, env(safe-area-inset-bottom));
+		z-index: 45;
+		display: flex;
+		align-items: center;
+		gap: 5px;
+		padding: 4px 10px 4px 4px;
+		border: 1px solid var(--control-border);
+		border-radius: 40px;
+		color: var(--surface);
+		background: var(--ink);
+		box-shadow: 0 4px 20px #0002;
+		font-size: 12px;
+		font-weight: 650;
+	}
+	.butler-launcher:focus-visible {
+		outline: 2px solid var(--focus-outer);
+		outline-offset: 2px;
+		box-shadow:
+			0 0 0 2px var(--focus-inner),
+			0 4px 20px #0002;
+	}
+	@media (forced-colors: active) {
+		.butler-launcher:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+			box-shadow: none;
+		}
+	}
+	.butler-fallback-panel {
+		position: fixed;
+		right: 16px;
+		bottom: calc(60px + env(safe-area-inset-bottom));
+		z-index: 46;
+		width: min(440px, calc(100vw - 24px));
+		background: var(--surface);
+		color: var(--ink);
+		border: 1px solid var(--line);
+		border-radius: 18px;
+		box-shadow: 0 18px 70px #0003;
+	}
+	.butler-fallback-header {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		padding: 10px 12px;
+		border-bottom: 1px solid var(--line);
+	}
+	.butler-fallback-body {
+		padding: 16px;
+	}
+	@media (max-width: 640px) {
+		.butler-launcher {
+			right: 10px;
+			bottom: max(8px, env(safe-area-inset-bottom));
+		}
+		.butler-fallback-panel {
+			right: 8px;
+			bottom: calc(8px + env(safe-area-inset-bottom));
+			width: calc(100vw - 16px);
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.butler-launcher :global(.spin) {
+			animation: none;
+		}
+	}
 	.card-conflict-warning {
 		margin-top: 8px;
 		padding: 7px 9px;
@@ -12428,6 +12707,113 @@
 		.cancel-workflow-button {
 			flex: 1 1 100%;
 		}
+	}
+	.generate-return {
+		min-width: 44px;
+		min-height: 44px;
+		margin-top: 8px;
+	}
+	.generate-review-header {
+		display: flex;
+		align-items: flex-start;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 12px;
+		margin-bottom: 14px;
+	}
+	.generate-review-header h2 {
+		margin-bottom: 4px;
+	}
+	.generate-review-header p {
+		margin: 0;
+	}
+	.generate-discard {
+		min-width: 44px;
+		min-height: 44px;
+	}
+	.generated-candidates {
+		display: grid;
+		gap: 14px;
+		margin-bottom: 14px;
+	}
+	.generated-candidate {
+		padding: 16px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+		display: grid;
+		gap: 10px;
+	}
+	.generated-candidate.unselected {
+		opacity: 0.72;
+	}
+	.generated-candidate-top {
+		display: flex;
+		align-items: flex-start;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 12px;
+	}
+	.generated-candidate-top > div {
+		flex: 1 1 190px;
+		min-width: 0;
+	}
+	.generated-candidate-top h3 {
+		margin: 0 0 4px;
+		font-size: 18px;
+	}
+	.generated-candidate-desc {
+		margin: 0;
+		font-size: 14px;
+	}
+	.generated-select-toggle {
+		display: inline-flex;
+		flex: 0 0 auto;
+		width: fit-content;
+		align-items: center;
+		gap: 8px;
+		min-width: 44px;
+		min-height: 44px;
+		padding: 8px 12px;
+		background: var(--surface);
+		border: 1px solid var(--control-border);
+		color: var(--ink);
+		font-size: 14px;
+		font-weight: 600;
+		cursor: pointer;
+		white-space: nowrap;
+	}
+	.generated-select-toggle input {
+		width: 18px;
+		height: 18px;
+		margin: 0;
+	}
+	.generated-candidate-columns {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+		gap: 14px;
+		padding-top: 8px;
+		border-top: 1px solid var(--line);
+	}
+	.generated-candidate-columns h4 {
+		margin: 0 0 6px;
+		font-size: 14px;
+	}
+	.generated-ingredients,
+	.generated-steps {
+		margin: 0;
+		padding-left: 18px;
+		display: grid;
+		gap: 4px;
+		font-size: 14px;
+		color: var(--ink);
+	}
+	.generated-ingredients {
+		list-style: none;
+		padding-left: 0;
+	}
+	.generated-ingredients span {
+		color: var(--muted);
+		font-variant-numeric: tabular-nums;
 	}
 	@media (forced-colors: active) {
 		.pantry-section-heading :global(.pantry-section-toggle) {
