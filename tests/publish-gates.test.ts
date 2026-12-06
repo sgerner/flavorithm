@@ -34,6 +34,7 @@ const containerWorkflowPath = resolve('.github/workflows/container.yml');
 const dockerfilePath = resolve('Dockerfile');
 const packageJsonPath = resolve('package.json');
 const agentsDocPath = resolve('AGENTS.md');
+const githubAutomationDocPath = resolve('docs/github-automation.md');
 const defaultSha = '0123456789abcdef0123456789abcdef01234567';
 const defaultRepository = 'sgerner/flavorithm';
 const testGithubToken = 'ghs_test_publish_gate_secret_token';
@@ -922,6 +923,142 @@ test('publish gate validates workflow_dispatch ref, commit_sha format, main ance
 			}
 		);
 	}
+});
+
+test('CI workflow runs unprefixed host smoke checks after npm run build and preserves hardened container smoke checks', () => {
+	const workflow = readFileSync(ciWorkflowPath, 'utf8');
+	const parsed = validateWorkflowYaml(workflow, '.github/workflows/ci.yml');
+
+	const topLevelEnv =
+		parsed.env && typeof parsed.env === 'object' ? (parsed.env as Record<string, unknown>) : {};
+	assert.equal(
+		topLevelEnv.FLAVORITHM_SMOKE_URL,
+		undefined,
+		'CI workflow must not set FLAVORITHM_SMOKE_URL at top level'
+	);
+
+	const jobs =
+		parsed.jobs && typeof parsed.jobs === 'object' ? (parsed.jobs as Record<string, unknown>) : {};
+	const verifyJob =
+		jobs.verify && typeof jobs.verify === 'object' ? (jobs.verify as Record<string, unknown>) : {};
+	const jobEnv =
+		verifyJob.env && typeof verifyJob.env === 'object'
+			? (verifyJob.env as Record<string, unknown>)
+			: {};
+	assert.equal(
+		jobEnv.FLAVORITHM_SMOKE_URL,
+		undefined,
+		'CI verify job must not set FLAVORITHM_SMOKE_URL at job level'
+	);
+
+	const steps = Array.isArray(verifyJob.steps)
+		? (verifyJob.steps as Array<Record<string, unknown>>)
+		: [];
+	const findStepIndex = (predicate: (step: Record<string, unknown>) => boolean): number =>
+		steps.findIndex(predicate);
+
+	const buildIndex = findStepIndex((step) => step.run === 'npm run build');
+	const hostSmokeIndex = findStepIndex((step) => step.run === 'npm run test:smoke');
+	const hostSsoIndex = findStepIndex((step) => step.run === 'npm run test:sso');
+	const dockerBuildIndex = findStepIndex(
+		(step) => step.run === 'docker build --tag flavorithm:ci .'
+	);
+	const readinessIndex = findStepIndex(
+		(step) => typeof step.run === 'string' && /\bnpm run readiness\b/.test(step.run)
+	);
+	const containerSmokeIndex = findStepIndex(
+		(step) =>
+			typeof step.run === 'string' &&
+			/FLAVORITHM_SMOKE_URL=http:\/\/127\.0\.0\.1:5187\s+npm run test:smoke/.test(step.run)
+	);
+	const containerSsoIndex = findStepIndex(
+		(step) =>
+			typeof step.run === 'string' &&
+			/FLAVORITHM_SMOKE_URL=http:\/\/127\.0\.0\.1:5188[\s\S]*?npm run test:sso/.test(step.run)
+	);
+
+	assert.notEqual(buildIndex, -1, 'expected npm run build step in ci.yml');
+	assert.equal(
+		hostSmokeIndex,
+		buildIndex + 1,
+		'unprefixed host npm run test:smoke must run immediately after npm run build'
+	);
+	assert.equal(
+		hostSsoIndex,
+		hostSmokeIndex + 1,
+		'unprefixed host npm run test:sso must run immediately after host npm run test:smoke'
+	);
+	assert.equal(
+		dockerBuildIndex,
+		hostSsoIndex + 1,
+		'host smoke checks must precede docker build --tag flavorithm:ci .'
+	);
+	assert.ok(readinessIndex > dockerBuildIndex, 'container readiness must run after docker build');
+	assert.ok(
+		containerSmokeIndex > readinessIndex,
+		'container HTTP smoke must run after container readiness'
+	);
+	assert.ok(
+		containerSsoIndex > containerSmokeIndex,
+		'container SSO smoke must run after container HTTP smoke'
+	);
+
+	for (const [label, stepIndex] of [
+		['host HTTP smoke', hostSmokeIndex],
+		['host SSO smoke', hostSsoIndex]
+	] as const) {
+		const step = steps[stepIndex] ?? {};
+		const stepEnv =
+			step.env && typeof step.env === 'object' ? (step.env as Record<string, unknown>) : {};
+		assert.equal(
+			stepEnv.FLAVORITHM_SMOKE_URL,
+			undefined,
+			`${label} step must not set FLAVORITHM_SMOKE_URL in step env`
+		);
+		assert.doesNotMatch(
+			String(step.run ?? ''),
+			/FLAVORITHM_SMOKE_URL/,
+			`${label} step must not prefix FLAVORITHM_SMOKE_URL`
+		);
+	}
+
+	assert.equal(
+		(workflow.match(/--read-only/g) ?? []).length,
+		3,
+		'CI readiness, HTTP smoke, and SSO smoke must all run in --read-only containers'
+	);
+	assert.equal(
+		(workflow.match(/--cap-drop ALL/g) ?? []).length,
+		3,
+		'CI readiness, HTTP smoke, and SSO smoke must all drop Linux capabilities'
+	);
+	assert.equal(
+		(workflow.match(/--security-opt no-new-privileges:true/g) ?? []).length,
+		3,
+		'CI readiness, HTTP smoke, and SSO smoke must all enforce no-new-privileges'
+	);
+
+	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
+	const agentsLines = agentsDoc.split(/\r?\n/);
+	const smokeDocLine = agentsLines.find((line) => line.startsWith('6. `npm run test:smoke`')) ?? '';
+	const ssoDocLine = agentsLines.find((line) => line.startsWith('7. `npm run test:sso`')) ?? '';
+	const dockerDocLine =
+		agentsLines.find((line) => line.startsWith('8. `docker build --tag flavorithm:ci .`')) ?? '';
+	assert.match(smokeDocLine, /\.github\/workflows\/ci\.yml[\s\S]*before `docker build`/);
+	assert.match(ssoDocLine, /\.github\/workflows\/ci\.yml[\s\S]*before `docker build`/);
+	assert.match(dockerDocLine, /\.github\/workflows\/ci\.yml[\s\S]*`FLAVORITHM_SMOKE_URL`/);
+
+	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
+	const ciAutomationParagraph = automationDoc.split(/\r?\n\r?\n/)[1] ?? '';
+	assert.match(ciAutomationParagraph, /\.github\/workflows\/ci\.yml/);
+	assert.match(
+		ciAutomationParagraph,
+		/`npm run test:smoke`[\s\S]*`npm run test:sso`[\s\S]*`\.\/build\/handler\.js`[\s\S]*before `docker build`/
+	);
+	assert.match(
+		ciAutomationParagraph,
+		/hardened[\s\S]*`flavorithm:ci`[\s\S]*`FLAVORITHM_SMOKE_URL`/
+	);
 });
 
 test('container workflow filters gate and publish, supports workflow_dispatch recovery, and isolates write permissions', () => {
