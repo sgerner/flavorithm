@@ -400,6 +400,7 @@ capture_redacted_container_logs() {
 	add_secret_candidate "${BRAVE_SEARCH_API_KEY:-}"
 	add_secret_candidate "${WHISPER_API_KEY:-}"
 	collect_env_file_secrets "$app_dir/.env"
+	collect_env_file_secrets "$app_dir/.env.updater"
 
 	while [ -n "$secret_candidates" ]; do
 		best_secret=""

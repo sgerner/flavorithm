@@ -1,13 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
-import { runInNewContext } from 'node:vm';
-import ts from 'typescript';
 import * as svelte from 'svelte';
-import * as svelteAnimate from 'svelte/animate';
-import { compile } from 'svelte/compiler';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
@@ -27,7 +22,6 @@ import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
 import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
-import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
@@ -35,13 +29,25 @@ import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
-import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
-import * as voiceControllerMod from '../src/lib/voice-controller.ts';
-import * as listEditorsMod from '../src/lib/list-editors.ts';
+
+import {
+	compileSvelteClient,
+	compileSvelteClientScript,
+	componentModule,
+	createPageModulePreset,
+	iconProxy,
+	initSvelteDomOperations,
+	injectScriptHook,
+	loadSvelteClientComponent,
+	makeMemoryStorage,
+	noopComponentModule,
+	svelteClient as svelteInternalClient,
+	svelteClientIndex
+} from './helpers/svelte-vm-registry.ts';
 
 const {
 	HANDOFF_FOCUSABLE_SELECTOR,
@@ -53,12 +59,6 @@ const {
 	getFocusableControls,
 	isFocusable
 } = focusMod;
-const nodeRequire = createRequire(import.meta.url);
-const svelteInternalClient = nodeRequire('svelte/internal/client');
-const svelteServer = nodeRequire('svelte/internal/server') as Record<string, unknown>;
-const svelteClientIndex = nodeRequire(
-	'../node_modules/svelte/src/index-client.js'
-) as typeof import('svelte');
 const { createRawSnippet, flushSync, mount, unmount } = svelteClientIndex;
 
 type ListenerEntry = {
@@ -1142,70 +1142,53 @@ function installGlobalDOM() {
 }
 
 installGlobalDOM();
+initSvelteDomOperations();
 
 function compileClientSource(
 	filename: string,
 	source: string,
 	extraMods: Record<string, unknown> = {}
 ) {
-	const compiled = compile(source, { filename, generate: 'client' }).js.code;
-	const cjs = ts.transpileModule(compiled, {
-		compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
-	}).outputText;
-
-	const noopIcon = () => {};
-	const iconProxy = new Proxy({}, { get: () => noopIcon });
-	const modMap: Record<string, unknown> = {
-		svelte: svelteClientIndex,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': nodeRequire('svelte/internal/init-operations'),
-		'svelte/internal/client': svelteInternalClient,
-		'@lucide/svelte': iconProxy,
-		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/aria-labels.ts': ariaLabelsMod,
-		'#lib/focus.ts': focusMod,
-		'#lib/form-validation.ts': formValidationMod,
-		'#lib/motion.ts': {
-			backdropMotion: () => ({ duration: 0 }),
-			dialogMotion: () => ({ duration: 0 }),
-			fadeMotion: () => ({ duration: 0 }),
-			revealMotion: () => ({ duration: 0 })
+	const cjs = compileSvelteClient(source, filename);
+	return loadSvelteClientComponent<any>(cjs, {
+		dom: true,
+		label: filename,
+		allowlist: {
+			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/aria-labels.ts': ariaLabelsMod,
+			'#lib/focus.ts': focusMod,
+			'#lib/form-validation.ts': formValidationMod,
+			'#lib/motion.ts': {
+				backdropMotion: () => ({ duration: 0 }),
+				dialogMotion: () => ({ duration: 0 }),
+				fadeMotion: () => ({ duration: 0 }),
+				revealMotion: () => ({ duration: 0 })
+			},
+			...extraMods
 		},
-		...extraMods
-	};
-
-	const exports: { default?: any } = {};
-	const sandbox: Record<string, unknown> = {
-		exports,
-		module: { exports },
-		require: (id: string) => {
-			if (id === 'svelte/internal/init-operations') return nodeRequire(id);
-			if (id in modMap) return modMap[id];
-			throw new Error(`Unexpected dependency ${id} in ${filename}`);
-		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		JSON,
-		Array,
-		Object,
-		String,
-		Number,
-		Boolean,
-		Math,
-		window: mockWin,
-		document: mockDoc,
-		MutationObserver: MockMutationObserver,
-		requestAnimationFrame: mockWin.requestAnimationFrame,
-		cancelAnimationFrame: mockWin.cancelAnimationFrame,
-		queueMicrotask,
-		setTimeout,
-		clearTimeout
-	};
-	sandbox.globalThis = sandbox;
-	runInNewContext(cjs, sandbox);
-	return exports.default;
+		globals: {
+			Date,
+			Intl,
+			Map,
+			Set,
+			JSON,
+			Array,
+			Object,
+			String,
+			Number,
+			Boolean,
+			Math,
+			window: mockWin,
+			document: mockDoc,
+			MutationObserver: MockMutationObserver,
+			requestAnimationFrame: mockWin.requestAnimationFrame,
+			cancelAnimationFrame: mockWin.cancelAnimationFrame,
+			queueMicrotask,
+			setTimeout,
+			clearTimeout
+		}
+	});
 }
 
 function compileClientComponent(filePath: string, extraMods: Record<string, unknown> = {}) {
@@ -1215,20 +1198,20 @@ function compileClientComponent(filePath: string, extraMods: Record<string, unkn
 const FormField = compileClientComponent('src/lib/components/FormField.svelte');
 const DialogCloseButton = compileClientComponent('src/lib/components/DialogCloseButton.svelte');
 const ModalDialog = compileClientComponent('src/lib/components/ModalDialog.svelte', {
-	'#lib/components/DialogCloseButton.svelte': { __esModule: true, default: DialogCloseButton }
+	'#lib/components/DialogCloseButton.svelte': componentModule(DialogCloseButton)
 });
 const AccountDialogs = compileClientComponent('src/lib/components/AccountDialogs.svelte', {
-	'./FormField.svelte': { __esModule: true, default: FormField }
+	'./FormField.svelte': componentModule(FormField)
 });
 const HouseholdDialogs = compileClientComponent('src/lib/components/HouseholdDialogs.svelte', {
-	'./FormField.svelte': { __esModule: true, default: FormField }
+	'./FormField.svelte': componentModule(FormField)
 });
 const MobileDrawer = compileClientComponent('src/lib/components/MobileDrawer.svelte');
 const ToggleButton = compileClientComponent('src/lib/components/ToggleButton.svelte');
 const RecipeDetail = compileClientComponent('src/lib/components/RecipeDetail.svelte', {
-	'#lib/components/ModalDialog.svelte': { __esModule: true, default: ModalDialog },
-	'#lib/components/StatusRegion.svelte': { __esModule: true, default: () => {} },
-	'#lib/components/ToggleButton.svelte': { __esModule: true, default: ToggleButton },
+	'#lib/components/ModalDialog.svelte': componentModule(ModalDialog),
+	'#lib/components/StatusRegion.svelte': noopComponentModule,
+	'#lib/components/ToggleButton.svelte': componentModule(ToggleButton),
 	'#lib/discovery.ts': discoveryMod,
 	'#lib/form-validation.ts': formValidationMod,
 	'#lib/recipe-cover.ts': coverMod,
@@ -2647,11 +2630,8 @@ test(
 test(
 	'compiled ButlerChat.svelte restores launcher focus across close/toggle and skips inert wrappers',
 	withMockDOM(async (doc) => {
-		const rawButler = readFileSync('src/lib/components/ButlerChat.svelte', 'utf8');
-		const scriptStart = rawButler.indexOf('<script lang="ts">');
-		const scriptEnd = rawButler.indexOf('</script>', scriptStart);
-		const hookedButlerScript =
-			rawButler.slice(scriptStart, scriptEnd) +
+		const hookedButlerSource = injectScriptHook(
+			readFileSync('src/lib/components/ButlerChat.svelte', 'utf8'),
 			`
 	(globalThis as any).__onButlerInit?.({
 		get open() { return open; },
@@ -2660,39 +2640,13 @@ test(
 		set input(el: HTMLTextAreaElement | undefined) { input = el; },
 		close,
 		toggle
-	});
-</script>`;
-		const butlerJs = ts.transpileModule(
-			compile(hookedButlerScript, {
-				filename: 'src/lib/components/ButlerChat.svelte',
-				generate: 'client'
-			}).js.code,
-			{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-		).outputText;
-
-		const noop = () => {};
-		const iconProxy = new Proxy({}, { get: () => noop });
-		const modMap: Record<string, unknown> = {
-			svelte: {
-				...svelte,
-				onDestroy: () => {},
-				tick: () => new Promise<void>((resolve) => queueMicrotask(resolve))
-			},
-			'svelte/internal/client': svelteInternalClient,
-			'svelte/internal/disclose-version': {},
-			'svelte/internal/init-operations': nodeRequire('svelte/internal/init-operations'),
-			'@lucide/svelte': iconProxy,
-			'./BasilAvatar.svelte': { default: noop },
-			'./ChatMarkdown.svelte': { default: noop },
-			'./StatusRegion.svelte': { default: noop },
-			'#lib/action-labels.ts': actionLabelsMod,
-			'#lib/components/DialogCloseButton.svelte': { default: noop },
-			'#lib/components/ToggleButton.svelte': { default: noop },
-			'#lib/ai-continuation.ts': aiContinuationMod,
-			'#lib/butler-actions.ts': butlerActionsMod,
-			'#lib/butler-chat.ts': butlerChatMod,
-			'#lib/focus.ts': focusMod
-		};
+	});`,
+			'src/lib/components/ButlerChat.svelte'
+		);
+		const butlerJs = compileSvelteClientScript(
+			hookedButlerSource,
+			'src/lib/components/ButlerChat.svelte'
+		);
 
 		let butlerApi!: {
 			open: boolean;
@@ -2701,38 +2655,51 @@ test(
 			close: () => Promise<void>;
 			toggle: () => Promise<void>;
 		};
-		const exports: { default?: any } = {};
-		const sandbox: Record<string, unknown> = {
-			exports,
-			require: (id: string) => {
-				if (id in modMap) return modMap[id];
-				throw new Error(`Unexpected ButlerChat dependency ${id}`);
+		const ButlerChatClient = loadSvelteClientComponent(butlerJs, {
+			label: 'ButlerChat.svelte',
+			allowlist: {
+				svelte: {
+					...svelte,
+					onDestroy: () => {},
+					tick: () => new Promise<void>((resolve) => queueMicrotask(resolve))
+				},
+				'@lucide/svelte': iconProxy,
+				'./BasilAvatar.svelte': noopComponentModule,
+				'./ChatMarkdown.svelte': noopComponentModule,
+				'./StatusRegion.svelte': noopComponentModule,
+				'#lib/action-labels.ts': actionLabelsMod,
+				'#lib/components/DialogCloseButton.svelte': noopComponentModule,
+				'#lib/components/ToggleButton.svelte': noopComponentModule,
+				'#lib/ai-continuation.ts': aiContinuationMod,
+				'#lib/butler-actions.ts': butlerActionsMod,
+				'#lib/butler-chat.ts': butlerChatMod,
+				'#lib/focus.ts': focusMod
 			},
-			window: globalThis.window,
-			document: globalThis.document,
-			AbortController,
-			Object,
-			Array,
-			Error,
-			Map,
-			Set,
-			Math,
-			JSON,
-			String,
-			Boolean,
-			Promise,
-			setTimeout,
-			clearTimeout
-		};
-		sandbox.globalThis = sandbox;
-		sandbox.__onButlerInit = (api: typeof butlerApi) => {
-			butlerApi = api;
-		};
-		runInNewContext(butlerJs, sandbox);
+			globals: {
+				window: globalThis.window,
+				document: globalThis.document,
+				AbortController,
+				Object,
+				Array,
+				Error,
+				Map,
+				Set,
+				Math,
+				JSON,
+				String,
+				Boolean,
+				Promise,
+				setTimeout,
+				clearTimeout,
+				__onButlerInit: (api: typeof butlerApi) => {
+					butlerApi = api;
+				}
+			}
+		});
 
 		const kitchen = dataMod.createNewUserState();
 		const dispose = svelteInternalClient.effect_root(() => {
-			exports.default(null, {
+			ButlerChatClient(null, {
 				get kitchen() {
 					return kitchen;
 				},
@@ -2800,11 +2767,8 @@ test(
 );
 
 test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a time across overlays, mobileNav, and inline edits', async () => {
-	const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
-	const instanceStart = rawPageSource.indexOf('<script lang="ts">');
-	const instanceEnd = rawPageSource.indexOf('</script>', instanceStart);
-	const hookedScript =
-		rawPageSource.slice(0, instanceEnd) +
+	const hookedPageSource = injectScriptHook(
+		readFileSync('src/routes/+page.svelte', 'utf8'),
 		`
 	(globalThis as any).__onPageEscapeInit?.({
 		get kitchen() { return kitchen; },
@@ -2838,94 +2802,11 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		get editingShoppingId() { return editingShoppingId; },
 		set editingShoppingId(v: string) { editingShoppingId = v; },
 		handleWindowKeydown
-	});
-</script>`;
-	const clientScriptJs = ts.transpileModule(
-		compile(hookedScript, { filename: 'src/routes/+page.svelte', generate: 'client' }).js.code,
-		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
-	).outputText;
-
-	const noop = () => {};
-	const iconProxy = new Proxy({}, { get: () => noop });
-	const store = new Map<string, string>();
-	const storage = {
-		getItem: (k: string) => store.get(k) ?? null,
-		setItem: (k: string, v: string) => void store.set(k, v),
-		removeItem: (k: string) => void store.delete(k),
-		clear: () => store.clear()
-	};
-	const modMap: Record<string, unknown> = {
-		svelte,
-		'svelte/animate': svelteAnimate,
-		'svelte/internal/client': svelteInternalClient,
-		'svelte/internal/disclose-version': {},
-		'svelte/internal/init-operations': nodeRequire('svelte/internal/init-operations'),
-		'svelte/internal/server': svelteServer,
-		'@lucide/svelte': iconProxy,
-		'#lib/action-labels.ts': actionLabelsMod,
-		'#lib/aria-labels.ts': ariaLabelsMod,
-		'#lib/cover-upload.ts': coverUploadMod,
-		'#lib/recipe-cover.ts': coverMod,
-		'#lib/focus.ts': focusMod,
-		'#lib/form-validation.ts': formValidationMod,
-		'#lib/motion.ts': {
-			backdropMotion: () => ({}),
-			dialogMotion: () => ({}),
-			revealMotion: () => ({}),
-			fadeMotion: () => ({}),
-			motionDuration: () => 0,
-			prefersReducedMotion: () => true
-		},
-		'#lib/planner.ts': plannerMod,
-		'#lib/data.ts': dataMod,
-		'#lib/domain.ts': domainMod,
-		'#lib/import-session.ts': importSessionMod,
-		'#lib/kitchen-export.ts': kitchenExportMod,
-		'#lib/kitchen-workflows.ts': workflowsMod,
-		'#lib/list-editors.ts': listEditorsMod,
-		'#lib/modal-preloader.ts': modalPreloaderMod,
-		'#lib/discovery.ts': discoveryMod,
-		'#lib/recipe-collection.ts': recipeCollectionMod,
-		'#lib/recipe-detail.ts': recipeDetailMod,
-		'#lib/recipe-draft.ts': recipeDraftMod,
-		'#lib/recipe-subflows.ts': recipeSubflowsMod,
-		'#lib/butler.ts': butlerMod,
-		'#lib/butler-actions.ts': butlerActionsMod,
-		'#lib/butler-chat.ts': butlerChatMod,
-		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
-		'#lib/voice-config.ts': voiceConfigMod,
-		'#lib/voice-controller.ts': voiceControllerMod,
-		'#lib/ai-connections.ts': aiConnectionsMod,
-		'#lib/ai-continuation.ts': aiContinuationMod,
-		'#lib/client-workflows.ts': clientWorkflowsMod,
-		'#lib/guest-storage.ts': guestMod,
-		'#lib/client-sync.ts': syncMod,
-		'#lib/recipe-scraper.ts': scraperMod,
-		'#lib/state-schema.ts': stateSchemaMod,
-		'#lib/status.ts': statusMod,
-		'#lib/components/ModalDialog.svelte': { default: noop },
-		'#lib/components/AccountDialogs.svelte': { default: noop },
-		'#lib/components/HouseholdDialogs.svelte': { default: noop },
-		'#lib/components/DialogCloseButton.svelte': { default: noop },
-		'#lib/components/BasilAvatar.svelte': { default: noop },
-		'#lib/components/MobileDrawer.svelte': { default: noop },
-		'#lib/components/FormField.svelte': { default: noop },
-		'#lib/components/RecipeDetail.svelte': { default: noop },
-		'#lib/components/SearchPicker.svelte': { default: noop },
-		'#lib/components/ButlerChat.svelte': { default: noop },
-		'#lib/components/RecipeEditor.svelte': { default: noop },
-		'#lib/components/StatusRegion.svelte': { default: noop },
-		'#lib/components/SyncStatus.svelte': { default: noop },
-		'#lib/components/ToggleButton.svelte': { default: noop },
-		'#lib/components/DisclosureButton.svelte': { default: noop },
-		'#lib/components/AIConnection.svelte': { default: noop },
-		'#lib/components/VoiceSessionBanner.svelte': { default: noop },
-		'#lib/components/VoiceSettings.svelte': { default: noop },
-		'#lib/components/RecipeImport.svelte': {
-			default: noop,
-			emptyImportSession: importSessionMod.emptyImportSession
-		}
-	};
+	});`,
+		'src/routes/+page.svelte'
+	);
+	const clientScriptJs = compileSvelteClientScript(hookedPageSource, 'src/routes/+page.svelte');
+	const storage = makeMemoryStorage();
 
 	let api!: {
 		kitchen: AppState;
@@ -2943,58 +2824,65 @@ test('compiled +page.svelte handleWindowKeydown dismisses one Escape layer at a 
 		editingShoppingId: string;
 		handleWindowKeydown: (e: KeyboardEvent) => void;
 	};
-	const exports: { default?: any } = {};
-	const sandbox: Record<string, unknown> = {
-		exports,
-		require: (id: string) => {
-			if (id in modMap) return modMap[id];
-			throw new Error(`Unexpected +page dependency ${id}`);
-		},
-		Date,
-		Intl,
-		Map,
-		Set,
-		Number,
-		String,
-		Boolean,
-		Array,
-		Object,
-		Math,
-		JSON,
-		RegExp,
-		Error,
-		RangeError,
-		Promise,
-		URL,
-		Response,
-		Request,
-		crypto,
-		CSS: { escape: (v: string) => String(v) },
-		console,
-		setTimeout,
-		clearTimeout,
-		setInterval,
-		clearInterval,
-		localStorage: storage,
-		navigator: { onLine: true },
-		document: { querySelector: () => null },
-		window: {
-			location: { assign: () => {}, reload: () => {} },
-			scrollTo: () => {}
-		},
-		fetch: async () =>
-			new Response(JSON.stringify({ ok: true }), {
-				status: 200,
-				headers: { 'content-type': 'application/json' }
-			})
-	};
-	sandbox.globalThis = sandbox;
-	sandbox.__onPageEscapeInit = (instance: typeof api) => {
-		api = instance;
-	};
-	runInNewContext(clientScriptJs, sandbox);
+	const PageClient = loadSvelteClientComponent(clientScriptJs, {
+		label: 'src/routes/+page.svelte',
+		allowlist: createPageModulePreset({
+			svelte,
+			'#lib/focus.ts': focusMod,
+			'#lib/motion.ts': {
+				backdropMotion: () => ({}),
+				dialogMotion: () => ({}),
+				revealMotion: () => ({}),
+				fadeMotion: () => ({}),
+				motionDuration: () => 0,
+				prefersReducedMotion: () => true
+			}
+		}),
+		globals: {
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			Promise,
+			URL,
+			Response,
+			Request,
+			crypto,
+			CSS: { escape: (v: string) => String(v) },
+			console,
+			setTimeout,
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			localStorage: storage,
+			navigator: { onLine: true },
+			document: { querySelector: () => null },
+			window: {
+				location: { assign: () => {}, reload: () => {} },
+				scrollTo: () => {}
+			},
+			fetch: async () =>
+				new Response(JSON.stringify({ ok: true }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				}),
+			__onPageEscapeInit: (instance: typeof api) => {
+				api = instance;
+			}
+		}
+	});
 	const dispose = svelteInternalClient.effect_root(() => {
-		exports.default(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+		PageClient(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
 	});
 
 	const pressEscape = (defaultPrevented = false) => {
@@ -3156,7 +3044,7 @@ test(
 				let copyClicks = $state(0);
 				let formEl = $state<HTMLFormElement | undefined>(undefined);
 
-				onReady({
+				(() => onReady)()({
 					get modal() { return modal; },
 					set modal(v: string) { modal = v; },
 					get authMode() { return authMode; },
@@ -3400,7 +3288,7 @@ test(
 					{ id: 'u-2', name: 'Sam', email: 'sam@example.com', role: 'member' }
 				];
 
-				onReady({
+				(() => onReady)()({
 					get modal() { return modal; },
 					set modal(v: string) { modal = v; },
 					get householdBusy() { return householdBusy; },

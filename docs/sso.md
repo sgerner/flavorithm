@@ -83,10 +83,13 @@ collision returns a generic error and leaves the existing account untouched.
 Preserve the provider and subject for each user when changing IdPs or issuer
 configuration.
 
-`FLAVORITHM_OIDC_SESSION_TTL_SECONDS` sets the maximum local application-session
-lifetime. It defaults to one hour and accepts values from 300 to 86400 seconds;
-the session also expires with the ID token if that happens sooner. The identity
-provider's own browser session has its own lifetime and policy.
+`FLAVORITHM_OIDC_SESSION_TTL_SECONDS` sets the local application-session
+lifetime. It defaults to one hour and accepts values from 300 to 86400 seconds.
+Flavorithm verifies the provider's ID token at sign-in, issues the local session
+for the configured TTL even when the login ID token has a shorter `exp`, and
+renews active sessions when less than half of that TTL remains, up to a maximum
+session age of 7 days. The identity provider's own browser session has its own
+lifetime and policy.
 
 ## Trusted reverse-proxy authentication
 

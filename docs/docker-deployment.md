@@ -203,11 +203,15 @@ dictation until `setup-whisper.sh` completes.
 Built from `deploy/skynet/Dockerfile.updater` with `git`, `curl`, and `jq`
 baked into a read-only container image, the updater copies itself into an
 isolated `0700` temporary directory (`mktemp -d`) at startup and checks the
-public `main` branch every 15 minutes without requiring GitHub credentials. Private deployments (or deployments
-needing authenticated GitHub API rate limits) can optionally set
-`FLAVORITHM_GITHUB_TOKEN` in `.env` using a fine-grained token scoped to the
+public `main` branch every 15 minutes without requiring GitHub credentials.
+Private deployments (or deployments needing authenticated GitHub API rate limits
+or custom `FLAVORITHM_UPDATE_*` settings) can optionally create a dedicated
+`.env.updater` file in the repository root (mode `0600`; do not commit it) and
+set `FLAVORITHM_GITHUB_TOKEN` there using a fine-grained token scoped to the
 repository with read-only **Actions** permission (plus read-only **Contents**
-for private HTTPS clones). When a new commit differs from the deployed SHA in
+for private HTTPS clones). Keep updater variables out of `.env` so the web
+container and host scripts never load repository credentials. When a new commit
+differs from the deployed SHA in
 `deployed-state` and `failed-sha`, it queries GitHub's Actions workflow-runs API
 and deploys only after the latest `push` runs on `main` for both `CI`
 (`.github/workflows/ci.yml`) and `Security` (`.github/workflows/security.yml`)

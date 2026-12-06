@@ -17,13 +17,15 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { isSeq, parseDocument } from 'yaml';
 
 const updaterScriptPath = resolve('deploy/skynet/update.sh');
 const updaterDockerfilePath = resolve('deploy/skynet/Dockerfile.updater');
 const realComposePath = resolve('compose.yml');
 const realOverridePath = resolve('deploy/skynet/compose.override.yml');
-const dependabotPath = resolve('.github/dependabot.yml');
+const envExamplePath = resolve('.env.example');
 const dockerDeploymentDocPath = resolve('docs/docker-deployment.md');
+const dependabotPath = resolve('.github/dependabot.yml');
 
 interface WorkflowRunFixture {
 	id?: number;
@@ -1804,7 +1806,81 @@ test('bakes updater tools in Dockerfile.updater, configures Dependabot, and hard
 		'dependabot.yml must retain /deploy/skynet docker-compose ecosystem weekly'
 	);
 
+	const composeRaw = readFileSync(realComposePath, 'utf8');
+	const composeDoc = parseDocument(composeRaw, { uniqueKeys: true });
+	assert.deepEqual(composeDoc.errors, [], 'compose.yml must be valid YAML');
+	const composeJs = composeDoc.toJS() as {
+		services?: {
+			flavorithm?: {
+				env_file?: unknown;
+				environment?: Record<string, unknown>;
+			};
+		};
+	};
+	const baseAppService = composeJs.services?.flavorithm;
+	assert.ok(baseAppService, 'Expected flavorithm service in compose.yml');
+	assert.equal(
+		baseAppService.env_file,
+		undefined,
+		'compose.yml must not load .env via env_file on services.flavorithm'
+	);
+	const baseEnv = baseAppService.environment ?? {};
+	assert.equal(baseEnv.NODE_ENV, 'production');
+	assert.equal(baseEnv.HOST, '0.0.0.0');
+	assert.equal(baseEnv.PORT, 3000);
+	assert.equal(baseEnv.FLAVORITHM_DB_PATH, '/app/data/flavorithm.sqlite');
+
+	const envExampleKeys = Array.from(
+		readFileSync(envExamplePath, 'utf8').matchAll(/^(?:#\s*)?([A-Z][A-Z0-9_]*)=/gm),
+		(m) => m[1]!
+	);
+	const uniqueExamplePassThroughKeys = [
+		...new Set(
+			envExampleKeys.filter((key) => !['FLAVORITHM_DB_PATH', 'HOST', 'PORT'].includes(key))
+		),
+		'BODY_SIZE_LIMIT',
+		'ADDRESS_HEADER',
+		'XFF_DEPTH'
+	];
+	for (const key of uniqueExamplePassThroughKeys) {
+		assert.equal(
+			Object.hasOwn(baseEnv, key) && baseEnv[key] === null,
+			true,
+			`compose.yml services.flavorithm.environment must allowlist passthrough key ${key}`
+		);
+	}
+	for (const key of Object.keys(baseEnv)) {
+		assert.equal(
+			key === 'FLAVORITHM_GITHUB_TOKEN' ||
+				key === 'FLAVORITHM_GITHUB_API_URL' ||
+				key.startsWith('FLAVORITHM_UPDATE_') ||
+				key.startsWith('FLAVORITHM_UPDATER_'),
+			false,
+			`compose.yml services.flavorithm must not expose updater key ${key}`
+		);
+	}
+
 	const composeOverride = readFileSync(realOverridePath, 'utf8');
+	const overrideDoc = parseDocument(composeOverride, { uniqueKeys: true });
+	assert.deepEqual(overrideDoc.errors, [], 'deploy/skynet/compose.override.yml must be valid YAML');
+	const overrideAppEnvFileNode = overrideDoc.getIn(['services', 'flavorithm', 'env_file'], true);
+	assert.equal(
+		isSeq(overrideAppEnvFileNode) &&
+			overrideAppEnvFileNode.tag === '!reset' &&
+			overrideAppEnvFileNode.items.length === 0,
+		true,
+		'deploy/skynet/compose.override.yml must reset services.flavorithm.env_file with !reset []'
+	);
+
+	const appSectionMatch = composeOverride.match(/^  flavorithm:\n((?:    .*\n|\n)*)/m);
+	assert.ok(appSectionMatch, 'Expected flavorithm service in compose.override.yml');
+	assert.match(appSectionMatch[1], /^\s*env_file:\s*!reset\s*\[\]\s*$/m);
+	assert.doesNotMatch(
+		appSectionMatch[1],
+		/\bFLAVORITHM_GITHUB_TOKEN\b|\bFLAVORITHM_UPDATE_/,
+		'services.flavorithm in compose.override.yml must omit updater keys'
+	);
+
 	const updaterSectionMatch = composeOverride.match(/^  flavorithm-updater:\n((?:    .*\n|\n)*)/m);
 	assert.ok(updaterSectionMatch, 'Expected flavorithm-updater service in compose.override.yml');
 	const updaterBlock = updaterSectionMatch[1];
@@ -1815,6 +1891,21 @@ test('bakes updater tools in Dockerfile.updater, configures Dependabot, and hard
 		/^\s*build:\s*\n\s*context:\s*\.\/deploy\/skynet\s*\n\s*dockerfile:\s*Dockerfile\.updater\s*$/m
 	);
 	assert.match(updaterBlock, /^\s*init:\s*true\s*$/m);
+	assert.match(
+		updaterBlock,
+		/^\s*env_file:\s*\n\s*-\s*path:\s*\.env\.updater\s*\n\s*required:\s*false\s*$/m,
+		'flavorithm-updater must load optional .env.updater via env_file'
+	);
+	assert.doesNotMatch(
+		updaterBlock,
+		/^\s*environment:\s*$/m,
+		'flavorithm-updater must not interpolate updater keys from .env'
+	);
+	assert.doesNotMatch(
+		updaterBlock,
+		/\$\{FLAVORITHM_GITHUB_TOKEN|\$\{FLAVORITHM_UPDATE_/,
+		'flavorithm-updater must not interpolate FLAVORITHM_GITHUB_TOKEN or FLAVORITHM_UPDATE_* from .env'
+	);
 	assert.match(updaterBlock, /^\s*read_only:\s*true\s*$/m);
 	assert.match(updaterBlock, /^\s*-\s*\/tmp:rw,noexec,nosuid,size=32m\s*$/m);
 	assert.match(updaterBlock, /^\s*-\s*\/root\/\.docker:rw,noexec,nosuid,size=32m,mode=0700\s*$/m);
@@ -1826,6 +1917,8 @@ test('bakes updater tools in Dockerfile.updater, configures Dependabot, and hard
 	assert.match(updaterBlock, /^\s*mem_limit:\s*512m\s*$/m);
 
 	const deploymentDoc = readFileSync(dockerDeploymentDocPath, 'utf8');
+	assert.match(deploymentDoc, /`\.env\.updater`[^\n]*mode `0600`/);
+	assert.doesNotMatch(deploymentDoc, /`FLAVORITHM_GITHUB_TOKEN`\s+in\s+`\.env`/);
 	assert.match(
 		deploymentDoc,
 		/only after a\s+`running` `flavorithm` container passes its `healthy` check \(stopping polling\s+immediately on `unhealthy`, `exited`, or `dead` terminal states\)/
@@ -1834,6 +1927,162 @@ test('bakes updater tools in Dockerfile.updater, configures Dependabot, and hard
 		deploymentDoc,
 		/captures up to 60 redacted container log lines from `flavorithm` to `stderr`,\s+recreates `flavorithm`/
 	);
+
+	const composeCliProbe = spawnSync('docker', ['compose', 'version'], { encoding: 'utf8' });
+	if (composeCliProbe.status === 0) {
+		const stackDir = mkdtempSync(join(tmpdir(), 'flavorithm-compose-isolation-'));
+		try {
+			mkdirSync(join(stackDir, 'deploy', 'skynet'), { recursive: true });
+			copyFileSync(realComposePath, join(stackDir, 'compose.yml'));
+			copyFileSync(realOverridePath, join(stackDir, 'deploy', 'skynet', 'compose.override.yml'));
+			writeFileSync(
+				join(stackDir, '.env'),
+				[
+					'ORIGIN=https://eat.flavorithm.test',
+					'BODY_SIZE_LIMIT=12M',
+					'FLAVORITHM_GITHUB_TOKEN=tok-misplaced-dotenv',
+					'FLAVORITHM_UPDATE_BRANCH=misplaced-dotenv-branch',
+					'UNALLOWLISTED_SECRET=tok-unallowlisted'
+				].join('\n') + '\n',
+				'utf8'
+			);
+
+			const cleanHostEnv: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: process.env.HOME };
+
+			const baseConfig = spawnSync(
+				'docker',
+				['compose', '-f', 'compose.yml', 'config', '--format', 'json'],
+				{
+					cwd: stackDir,
+					env: cleanHostEnv,
+					encoding: 'utf8'
+				}
+			);
+			assert.equal(baseConfig.status, 0, baseConfig.stderr);
+			const baseParsed = JSON.parse(baseConfig.stdout) as {
+				services: { flavorithm: { environment: Record<string, string | null> } };
+			};
+			assert.equal(
+				baseParsed.services.flavorithm.environment.ORIGIN,
+				'https://eat.flavorithm.test'
+			);
+			assert.equal(baseParsed.services.flavorithm.environment.BODY_SIZE_LIMIT, '12M');
+			assert.equal(
+				Object.hasOwn(baseParsed.services.flavorithm.environment, 'FLAVORITHM_GITHUB_TOKEN'),
+				false
+			);
+			assert.equal(
+				Object.hasOwn(baseParsed.services.flavorithm.environment, 'FLAVORITHM_UPDATE_BRANCH'),
+				false
+			);
+			assert.equal(
+				Object.hasOwn(baseParsed.services.flavorithm.environment, 'UNALLOWLISTED_SECRET'),
+				false
+			);
+
+			// Public Skynet deployment without .env.updater must pass docker compose config
+			const publicSkynet = spawnSync(
+				'docker',
+				[
+					'compose',
+					'-p',
+					'flavorithm',
+					'-f',
+					'compose.yml',
+					'-f',
+					'deploy/skynet/compose.override.yml',
+					'config',
+					'--format',
+					'json'
+				],
+				{
+					cwd: stackDir,
+					env: cleanHostEnv,
+					encoding: 'utf8'
+				}
+			);
+			assert.equal(publicSkynet.status, 0, publicSkynet.stderr);
+			const publicParsed = JSON.parse(publicSkynet.stdout) as {
+				services: {
+					flavorithm: { environment: Record<string, string | null> };
+					'flavorithm-updater': { environment?: Record<string, string | null> | null };
+				};
+			};
+			assert.equal(
+				publicParsed.services.flavorithm.environment.WHISPER_TRANSCRIPTION_URL,
+				'http://flavorithm-whisper:8080/inference'
+			);
+			assert.equal(publicParsed.services.flavorithm.environment.WHISPER_MODEL, 'base');
+			assert.equal(
+				Object.hasOwn(publicParsed.services.flavorithm.environment, 'FLAVORITHM_GITHUB_TOKEN'),
+				false
+			);
+			assert.equal(
+				Object.hasOwn(publicParsed.services.flavorithm.environment, 'FLAVORITHM_UPDATE_BRANCH'),
+				false
+			);
+			assert.equal(
+				Object.hasOwn(
+					publicParsed.services['flavorithm-updater'].environment ?? {},
+					'FLAVORITHM_GITHUB_TOKEN'
+				),
+				false
+			);
+
+			// Private/authenticated Skynet deployment with mode-0600 .env.updater isolates keys to updater
+			const updaterEnvPath = join(stackDir, '.env.updater');
+			writeFileSync(
+				updaterEnvPath,
+				'FLAVORITHM_GITHUB_TOKEN=tok-isolated-updater\nFLAVORITHM_UPDATE_BRANCH=release\n',
+				{ encoding: 'utf8', mode: 0o600 }
+			);
+			const privateSkynet = spawnSync(
+				'docker',
+				[
+					'compose',
+					'-p',
+					'flavorithm',
+					'-f',
+					'compose.yml',
+					'-f',
+					'deploy/skynet/compose.override.yml',
+					'config',
+					'--format',
+					'json'
+				],
+				{
+					cwd: stackDir,
+					env: cleanHostEnv,
+					encoding: 'utf8'
+				}
+			);
+			assert.equal(privateSkynet.status, 0, privateSkynet.stderr);
+			const privateParsed = JSON.parse(privateSkynet.stdout) as {
+				services: {
+					flavorithm: { environment: Record<string, string | null> };
+					'flavorithm-updater': { environment?: Record<string, string | null> | null };
+				};
+			};
+			assert.equal(
+				privateParsed.services['flavorithm-updater'].environment?.FLAVORITHM_GITHUB_TOKEN,
+				'tok-isolated-updater'
+			);
+			assert.equal(
+				privateParsed.services['flavorithm-updater'].environment?.FLAVORITHM_UPDATE_BRANCH,
+				'release'
+			);
+			assert.equal(
+				Object.hasOwn(privateParsed.services.flavorithm.environment, 'FLAVORITHM_GITHUB_TOKEN'),
+				false
+			);
+			assert.equal(
+				Object.hasOwn(privateParsed.services.flavorithm.environment, 'FLAVORITHM_UPDATE_BRANCH'),
+				false
+			);
+		} finally {
+			rmSync(stackDir, { recursive: true, force: true });
+		}
+	}
 });
 
 test('rejects stopped dead|healthy and exited|healthy containers and stops polling immediately on terminal states while continuing non-terminal states', async () => {
@@ -2060,6 +2309,10 @@ test('captures last 60 redacted crash log lines to stderr right before rollback 
 		const initialState = h.readDeployedState();
 		const ghToken = 'ghp_secretTestToken123';
 		const ghAuthB64 = Buffer.from(`x-access-token:${ghToken}`, 'utf8').toString('base64');
+		const updaterFileToken = 'tok-updater-file-val';
+		const updaterFileAuthB64 = Buffer.from(`x-access-token:${updaterFileToken}`, 'utf8').toString(
+			'base64'
+		);
 		const proxySecret = 'tok-proxy-shared-val-longer';
 		const oidcSecret = 'tok-oidc-client-val';
 		const openaiSecret = 'tok-openai-oauth-val';
@@ -2082,12 +2335,16 @@ test('captures last 60 redacted crash log lines to stderr right before rollback 
 				'WHISPER_API_KEY=""'
 			].join('\r\n') + '\r\n'
 		);
+		writeFileSync(join(h.appDir, '.env.updater'), `FLAVORITHM_GITHUB_TOKEN=${updaterFileToken}\n`, {
+			encoding: 'utf8',
+			mode: 0o600
+		});
 
 		const eightyLines: string[] = [];
 		for (let lineNum = 1; lineNum <= 80; lineNum += 1) {
 			eightyLines.push(`log-line-${lineNum}: normal diagnostic entry`);
 		}
-		eightyLines[75] = `auth-leak token=${ghToken} basic=${ghAuthB64}`;
+		eightyLines[75] = `auth-leak token=${ghToken} basic=${ghAuthB64} fileToken=${updaterFileToken} fileBasic=${updaterFileAuthB64}`;
 		eightyLines[76] = `dotenv-leak proxy=${proxySecret} short=${resendKey} oidc=${oidcSecret} openai=${openaiSecret} enc=${oauthEncKey}`;
 		eightyLines[77] = `env-leak brave=${braveKey} whisper=${whisperKey}`;
 
@@ -2125,10 +2382,12 @@ test('captures last 60 redacted crash log lines to stderr right before rollback 
 		assert.match(res.stderr, /\blog-line-21:/);
 		assert.match(res.stderr, /\blog-line-80:/);
 
-		// Verify every secret value (including base64 git auth, longest-first prefix overlap, and glob metacharacters) is redacted
+		// Verify every secret value (including base64 git auth, .env.updater, longest-first prefix overlap, and glob metacharacters) is redacted
 		for (const secret of [
 			ghToken,
 			ghAuthB64,
+			updaterFileToken,
+			updaterFileAuthB64,
 			proxySecret,
 			oidcSecret,
 			openaiSecret,
@@ -2143,7 +2402,10 @@ test('captures last 60 redacted crash log lines to stderr right before rollback 
 				`Expected secret to be redacted from stderr: ${secret}`
 			);
 		}
-		assert.match(res.stderr, /auth-leak token=\[redacted\] basic=\[redacted\]/);
+		assert.match(
+			res.stderr,
+			/auth-leak token=\[redacted\] basic=\[redacted\] fileToken=\[redacted\] fileBasic=\[redacted\]/
+		);
 		assert.match(
 			res.stderr,
 			/dotenv-leak proxy=\[redacted\] short=\[redacted\] oidc=\[redacted\] openai=\[redacted\] enc=\[redacted\]/
