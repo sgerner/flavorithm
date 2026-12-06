@@ -949,6 +949,58 @@ test('exportKitchenArchive attaches identity headers, does not retry 409 mismatc
 	assert.equal(result.envelope.state.pantry[0]?.name, 'Tahini');
 });
 
+test('SyncStatus labels concurrent recipe time, prepTime, and cookTime edits distinctly from preferences.maxTime', () => {
+	const kitchen = createNewUserState();
+	kitchen.recipes = [
+		{
+			id: 'oats',
+			title: 'Overnight Oats',
+			description: '',
+			image: '',
+			prepTime: 10,
+			cookTime: 0,
+			time: 490,
+			servings: 2,
+			difficulty: 'Easy',
+			cuisine: 'American',
+			tags: [],
+			ingredients: [{ name: 'oats', quantity: 1, unit: 'cup' }],
+			steps: ['Mix.'],
+			nutrition: {
+				calories: 250,
+				fat: 5,
+				saturatedFat: 1,
+				sodium: 80,
+				carbs: 42,
+				fiber: 6,
+				sugar: 8,
+				protein: 9
+			},
+			saved: true
+		}
+	];
+
+	const html = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: true,
+		syncing: false,
+		review: true,
+		conflicts: [
+			{ path: 'kitchen.recipes[oats].time', local: 490, remote: 500 },
+			{ path: 'kitchen.recipes[oats].prepTime', local: 10, remote: 15 },
+			{ path: 'kitchen.recipes[oats].cookTime', local: 0, remote: 5 },
+			{ path: 'kitchen.preferences.maxTime', local: 30, remote: 45 }
+		]
+	});
+
+	assert.match(html, /Overnight Oats · Total time/);
+	assert.match(html, /Overnight Oats · Prep time/);
+	assert.match(html, /Overnight Oats · Cook time/);
+	assert.match(html, />Cooking time</);
+});
+
 test('SyncStatus preserves full stored precision for scalar and object quantity conflicts even when values round to the same display quantity', () => {
 	assert.equal(formatRecipeQuantity(1.001), '1');
 	assert.equal(formatRecipeQuantity(1.004), '1');

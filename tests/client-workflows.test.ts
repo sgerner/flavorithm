@@ -1178,6 +1178,7 @@ async function createSettingsWorkflowHarness() {
 	const ariaLabelsMod = await import('../src/lib/aria-labels.ts');
 	const aiConnectionsMod = await import('../src/lib/ai-connections.ts');
 	const aiContinuationMod = await import('../src/lib/ai-continuation.ts');
+	const butlerActionsMod = await import('../src/lib/butler-actions.ts');
 	const butlerMod = await import('../src/lib/butler.ts');
 	const butlerChatMod = await import('../src/lib/butler-chat.ts');
 	const syncMod = await import('../src/lib/client-sync.ts');
@@ -1188,6 +1189,7 @@ async function createSettingsWorkflowHarness() {
 	const domainMod = await import('../src/lib/domain.ts');
 	const formValidationMod = await import('../src/lib/form-validation.ts');
 	const guestMod = await import('../src/lib/guest-storage.ts');
+	const identityHeadersMod = await import('../src/lib/identity-headers.ts');
 	const importSessionMod = await import('../src/lib/import-session.ts');
 	const kitchenExportMod = await import('../src/lib/kitchen-export.ts');
 	const workflowsMod = await import('../src/lib/kitchen-workflows.ts');
@@ -1377,6 +1379,7 @@ async function createSettingsWorkflowHarness() {
 		'#lib/recipe-detail.ts': recipeDetailMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/butler.ts': butlerMod,
+		'#lib/butler-actions.ts': butlerActionsMod,
 		'#lib/butler-chat.ts': butlerChatMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,
@@ -1386,6 +1389,7 @@ async function createSettingsWorkflowHarness() {
 		},
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/guest-storage.ts': guestMod,
+		'#lib/identity-headers.ts': identityHeadersMod,
 		'#lib/kitchen-export.ts': kitchenExportMod,
 		'#lib/client-sync.ts': syncMod,
 		'#lib/recipe-scraper.ts': scraperMod,
