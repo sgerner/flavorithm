@@ -1724,6 +1724,7 @@ test('security workflow projects Svelte components to TypeScript before CodeQL i
 	const setupNodeIdx = codeqlJob.indexOf('uses: actions/setup-node@');
 	const nodeVersionMatch = codeqlJob.match(/node-version:\s*24\b/);
 	const npmCiIdx = codeqlJob.indexOf('run: npm ci --ignore-scripts');
+	const svelteKitSyncIdx = codeqlJob.indexOf('run: npx svelte-kit sync');
 	const projectIdx = codeqlJob.indexOf('run: node scripts/project-svelte-for-codeql.mjs');
 	const initIdx = codeqlJob.indexOf('uses: github/codeql-action/init@');
 	const analyzeIdx = codeqlJob.indexOf('uses: github/codeql-action/analyze@');
@@ -1732,8 +1733,12 @@ test('security workflow projects Svelte components to TypeScript before CodeQL i
 	assert.ok(nodeVersionMatch, 'Expected codeql job to use node-version: 24');
 	assert.ok(npmCiIdx > setupNodeIdx, 'Expected npm ci --ignore-scripts after setup-node');
 	assert.ok(
-		projectIdx > npmCiIdx,
-		'Expected scripts/project-svelte-for-codeql.mjs to run after npm ci --ignore-scripts'
+		svelteKitSyncIdx > npmCiIdx,
+		'Expected npx svelte-kit sync after npm ci --ignore-scripts'
+	);
+	assert.ok(
+		projectIdx > svelteKitSyncIdx,
+		'Expected scripts/project-svelte-for-codeql.mjs to run after npx svelte-kit sync'
 	);
 	assert.ok(
 		initIdx > projectIdx,
