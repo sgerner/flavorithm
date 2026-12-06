@@ -242,13 +242,15 @@ export async function runConcurrentModelCatalog(options: {
 }
 
 /**
- * Run refreshAuth, refreshConnections, and loadModelCatalog concurrently when opening Settings
- * for a signed-in user, while handling identity changes or offline auth errors cleanly.
+ * Run refreshAuth, remote household revalidation, refreshConnections, and loadModelCatalog
+ * concurrently when opening Settings for a signed-in user, while handling identity changes or
+ * offline auth errors cleanly.
  */
 export async function runOpenSettingsWorkflow(options: {
 	initialUserId: string | null;
 	getCurrentUserId: () => string | null;
 	refreshAuth: () => Promise<{ stateLoaded?: boolean }>;
+	revalidateState?: () => Promise<unknown> | void;
 	loadConnectionsAndCatalog: () => Promise<void>;
 	onReadyToFocus?: () => Promise<void>;
 	onAuthError?: (error: unknown) => void;
@@ -272,6 +274,11 @@ export async function runOpenSettingsWorkflow(options: {
 
 	const authReloadedState =
 		authResult.status === 'fulfilled' && Boolean(authResult.value.stateLoaded);
+	const revalidateTask =
+		!authReloadedState && options.revalidateState
+			? settle(Promise.resolve().then(() => options.revalidateState!()))
+			: null;
+
 	if (!initialCatalogTask || authReloadedState || currentUserId !== options.initialUserId) {
 		if (options.onReadyToFocus) {
 			await options.onReadyToFocus();
@@ -281,12 +288,28 @@ export async function runOpenSettingsWorkflow(options: {
 		} catch (error) {
 			if (options.getCurrentUserId()) options.onError(error);
 		}
+		if (revalidateTask) {
+			const revalidateResult = await revalidateTask;
+			if (revalidateResult.status === 'rejected' && options.getCurrentUserId() === currentUserId) {
+				options.onError(revalidateResult.reason);
+			}
+		}
 		return;
 	}
 
-	const catalogResult = await initialCatalogTask;
+	const [catalogResult, revalidateResult] = await Promise.all([
+		initialCatalogTask,
+		revalidateTask ?? Promise.resolve(null)
+	]);
 	if (catalogResult.status === 'rejected' && options.getCurrentUserId() === options.initialUserId) {
 		options.onError(catalogResult.reason);
+	}
+	if (
+		revalidateResult &&
+		revalidateResult.status === 'rejected' &&
+		options.getCurrentUserId() === options.initialUserId
+	) {
+		options.onError(revalidateResult.reason);
 	}
 }
 

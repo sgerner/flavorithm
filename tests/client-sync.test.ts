@@ -10,6 +10,7 @@ import { createInitialState, createNewUserState, seedRecipes } from '../src/lib/
 import {
 	createKitchenPersistence,
 	createKitchenSync,
+	DEFAULT_REVALIDATE_COOLDOWN_MS,
 	MAX_SYNC_CONTINUATIONS,
 	type SyncStatus
 } from '../src/lib/client-sync.ts';
@@ -6977,4 +6978,736 @@ test('discardPending removes pending and quarantined entries only for the depart
 	assert.equal(storage.getItem('flavorithm-quarantined-legacy-kitchen'), '{"pantry":[]}');
 	assert.equal(otherHouseholdTab.controller.snapshot()?.local.pantry[0]?.id, 'stay-olive-oil');
 	assert.equal(otherUserTab.controller.snapshot()?.local.pantry[0]?.id, 'user2-rice');
+});
+
+test('revalidate enforces 15s cooldown, skips setState on matching ETag, coalesces concurrent pulls, and honors force', async () => {
+	assert.equal(DEFAULT_REVALIDATE_COOLDOWN_MS, 15_000);
+	const user = makeUser('rev-u', 'rev-h');
+	const storage = memoryStorage();
+	let now = 1_000_000;
+	let serverState = createNewUserState();
+	serverState.pantry.push({
+		id: 'garlic',
+		name: 'Garlic',
+		quantity: 3,
+		unit: 'cloves',
+		category: 'Produce'
+	});
+	let serverEtag = '"etag-1"';
+	let getCount = 0;
+	let gateGet: ReturnType<typeof deferred<void>> | null = null;
+	const checkedEvents: Array<{ checkedAt: number | null; etag?: string | null }> = [];
+	let state = createNewUserState();
+	const setStates: AppState[] = [];
+
+	const controller = createKitchenSync({
+		storage,
+		now: () => now,
+		getUser: () => user,
+		getState: () => state,
+		onChecked: (checkedAt, etag) => {
+			checkedEvents.push({ checkedAt, etag });
+		},
+		setState: (next) => {
+			state = structuredClone(next);
+			setStates.push(structuredClone(next));
+		},
+		onStatus: () => {},
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => {
+				getCount += 1;
+				if (gateGet) await gateGet.promise;
+				return {
+					state: structuredClone(serverState),
+					etag: serverEtag,
+					userId: user.id,
+					householdId: user.householdId
+				};
+			},
+			put: async (next) => {
+				serverState = structuredClone(next);
+				serverEtag = `"etag-${getCount + 10}"`;
+				return { state: structuredClone(serverState), etag: serverEtag };
+			}
+		})
+	});
+
+	controller.initialize(user, serverState, serverEtag);
+	assert.equal(setStates.length, 1);
+	assert.equal(controller.lastCheckedAt(), 1_000_000);
+
+	// Within 15s cooldown: automatic revalidate skips GET /api/state completely.
+	now += 14_999;
+	const throttled = await controller.revalidate();
+	assert.deepEqual(throttled, { checked: false, updated: false, deferred: false });
+	assert.equal(getCount, 0);
+	assert.equal(setStates.length, 1);
+
+	// At 15s with unchanged ETag: records check time and never calls setState.
+	now = 1_015_000;
+	const unchanged = await controller.revalidate();
+	assert.deepEqual(unchanged, { checked: true, updated: false, deferred: false });
+	assert.equal(getCount, 1);
+	assert.equal(setStates.length, 1, 'unchanged ETag must not call setState');
+	assert.equal(controller.lastCheckedAt(), 1_015_000);
+	assert.equal(checkedEvents.at(-1)?.checkedAt, 1_015_000);
+	assert.equal(checkedEvents.at(-1)?.etag, '"etag-1"');
+
+	// Partner adds Coconut milk; overlapping wake + navigation + timer calls coalesce into one GET.
+	now = 1_031_000;
+	serverState = structuredClone(serverState);
+	serverState.shopping.push({
+		id: 'coconut-milk',
+		name: 'Coconut milk',
+		quantity: 2,
+		unit: 'cans',
+		checked: false
+	});
+	serverEtag = '"etag-2"';
+	gateGet = deferred<void>();
+
+	const p1 = controller.revalidate();
+	const p2 = controller.revalidate();
+	const p3 = controller.revalidate();
+	assert.equal(getCount, 2, 'p2 and p3 must coalesce onto p1 single in-flight GET');
+	gateGet.resolve();
+	const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+	assert.equal(getCount, 2, 'concurrent revalidate calls must issue at most one GET /api/state');
+	assert.deepEqual(r1, { checked: true, updated: true, deferred: false });
+	assert.deepEqual(r2, r1);
+	assert.deepEqual(r3, r1);
+	assert.equal(setStates.length, 2);
+	assert.equal(state.shopping[0]?.id, 'coconut-milk');
+
+	// Force option (Sync now) bypasses the 15s cooldown immediately.
+	now += 2_000;
+	serverState = structuredClone(serverState);
+	serverState.pantry.push({
+		id: 'lemongrass',
+		name: 'Lemongrass',
+		quantity: 2,
+		unit: 'stalks',
+		category: 'Produce'
+	});
+	serverEtag = '"etag-3"';
+	const forced = await controller.revalidate({ force: true });
+	assert.deepEqual(forced, { checked: true, updated: true, deferred: false });
+	assert.equal(getCount, 3);
+	assert.equal(
+		state.pantry.some((item) => item.id === 'lemongrass'),
+		true
+	);
+});
+
+test('revalidate reconciles pending journal entries without losing local edits and preserves reviewedEtag on unresolved conflicts', async () => {
+	const user = makeUser('conflict-u', 'conflict-h');
+	const storage = memoryStorage();
+	let now = 2_000_000;
+	const initial = createNewUserState();
+	initial.pantry.push({
+		id: 'rice',
+		name: 'Jasmine rice',
+		quantity: 2,
+		unit: 'cups',
+		category: 'Grains'
+	});
+	let serverState = structuredClone(initial);
+	let serverEtag = '"v1"';
+	let getCount = 0;
+	let putCount = 0;
+
+	const sync = harness({
+		user,
+		storage,
+		now: () => now,
+		transport: () => ({
+			identity: { userId: user.id, householdId: user.householdId },
+			get: async () => {
+				getCount += 1;
+				return {
+					state: structuredClone(serverState),
+					etag: serverEtag,
+					userId: user.id,
+					householdId: user.householdId
+				};
+			},
+			put: async (next, ifMatch) => {
+				assert.equal(ifMatch, serverEtag);
+				putCount += 1;
+				serverState = structuredClone(next);
+				serverEtag = `"v${putCount + 10}"`;
+				return { state: structuredClone(serverState), etag: serverEtag };
+			}
+		})
+	});
+	sync.controller.initialize(user, initial, serverEtag);
+
+	// Non-conflicting local journal entry + partner remote shopping item reconcile via syncPendingKitchenJournal.
+	const localEdit = structuredClone(sync.state);
+	localEdit.pantry.push({
+		id: 'cilantro',
+		name: 'Cilantro',
+		quantity: 1,
+		unit: 'bunch',
+		category: 'Produce'
+	});
+	sync.controller.stage(localEdit);
+
+	serverState = structuredClone(serverState);
+	serverState.shopping.push({
+		id: 'limes',
+		name: 'Limes',
+		quantity: 4,
+		unit: 'whole',
+		checked: false
+	});
+	serverEtag = '"v2"';
+
+	now += 20_000;
+	const reconciled = await sync.controller.revalidate();
+	assert.equal(reconciled.checked, true);
+	assert.equal(reconciled.updated, true);
+	assert.equal(putCount, 1);
+	assert.equal(
+		sync.state.pantry.some((item) => item.id === 'cilantro'),
+		true
+	);
+	assert.equal(
+		sync.state.shopping.some((item) => item.id === 'limes'),
+		true
+	);
+	assert.equal(sync.statuses.at(-1)?.pending, false);
+
+	// Overlapping diet preference edit creates an unresolved SyncConflict with pinned reviewedEtag.
+	const conflictingLocal = structuredClone(sync.state);
+	conflictingLocal.preferences.diet = 'vegan';
+	sync.controller.stage(conflictingLocal);
+
+	serverState = structuredClone(serverState);
+	serverState.preferences.diet = 'mediterranean';
+	serverEtag = '"v-conflict-1"';
+	await sync.controller.sync();
+
+	assert.equal(sync.statuses.at(-1)?.conflicts.length, 1);
+	assert.equal(sync.statuses.at(-1)?.reviewedEtag, '"v-conflict-1"');
+	const getCountAfterConflict = getCount;
+
+	// Partner edits again while user is still reviewing conflicts: automatic background revalidation
+	// must NOT overwrite reviewedEtag before the user selects a resolution choice.
+	serverState = structuredClone(serverState);
+	serverState.shopping.push({
+		id: 'olive-oil',
+		name: 'Olive oil',
+		quantity: 1,
+		unit: 'bottle',
+		checked: false
+	});
+	serverEtag = '"v-conflict-2"';
+
+	now += 30_000;
+	const skippedDuringConflict = await sync.controller.revalidate();
+	assert.deepEqual(skippedDuringConflict, { checked: false, updated: false, deferred: false });
+	assert.equal(getCount, getCountAfterConflict);
+	assert.equal(
+		sync.statuses.at(-1)?.reviewedEtag,
+		'"v-conflict-1"',
+		'reviewedEtag must remain pinned until user selects a resolution choice'
+	);
+
+	// When user selects a choice against the pinned reviewedEtag, staleEtag detection catches v-conflict-2,
+	// refreshes conflicts to v-conflict-2, and then resolves cleanly on the second choice.
+	await sync.controller.sync('local', sync.statuses.at(-1)?.reviewedEtag);
+	assert.equal(sync.statuses.at(-1)?.reviewedEtag, '"v-conflict-2"');
+	await sync.controller.sync('local', '"v-conflict-2"');
+	assert.equal(sync.statuses.at(-1)?.conflicts.length, 0);
+	assert.equal(sync.statuses.at(-1)?.reviewedEtag, null);
+	assert.equal(sync.state.preferences.diet, 'vegan');
+	assert.equal(
+		sync.state.shopping.some((item) => item.id === 'olive-oil'),
+		true
+	);
+});
+
+test('six 30-second foreground ticks synchronize two idle household devices while +page.svelte protects active drafts and Sync now commits inline edits', async () => {
+	const sharedUser = makeUser('home-cook', 'shared-kitchen');
+	const partnerUser = makeUser('partner-cook', 'shared-kitchen');
+	let clock = 5_000_000;
+	let serverState = createNewUserState();
+	let serverEtag = '"tick-0"';
+	let version = 0;
+
+	const makeDeviceTransport = (owner: User): KitchenTransport => ({
+		identity: { userId: owner.id, householdId: owner.householdId },
+		get: async () => ({
+			state: structuredClone(serverState),
+			etag: serverEtag,
+			userId: owner.id,
+			householdId: owner.householdId
+		}),
+		put: async (next, expectedEtag) => {
+			if (expectedEtag && expectedEtag !== serverEtag) {
+				throw Object.assign(new Error('Precondition Failed'), { status: 412 });
+			}
+			version += 1;
+			serverState = structuredClone(next);
+			serverEtag = `"tick-${version}"`;
+			return { state: structuredClone(serverState), etag: serverEtag };
+		}
+	});
+
+	const deviceA = harness({
+		user: sharedUser,
+		now: () => clock,
+		transport: makeDeviceTransport
+	});
+	const deviceB = harness({
+		user: partnerUser,
+		now: () => clock,
+		transport: makeDeviceTransport
+	});
+	deviceA.controller.initialize(sharedUser, serverState, serverEtag);
+	deviceB.controller.initialize(partnerUser, serverState, serverEtag);
+
+	// Simulate 6 foreground 30-second timer ticks across two devices without manual reloads.
+	for (let tickIndex = 1; tickIndex <= 6; tickIndex += 1) {
+		if (tickIndex % 2 === 1) {
+			const nextA = structuredClone(deviceA.state);
+			nextA.pantry.push({
+				id: `item-${tickIndex}`,
+				name: `Ingredient ${tickIndex}`,
+				quantity: tickIndex,
+				unit: 'pcs',
+				category: 'Produce'
+			});
+			deviceA.controller.stage(nextA);
+			await deviceA.controller.sync();
+		} else {
+			const nextB = structuredClone(deviceB.state);
+			nextB.shopping.push({
+				id: `shop-${tickIndex}`,
+				name: `Shopping ${tickIndex}`,
+				quantity: 1,
+				unit: 'bag',
+				checked: false
+			});
+			deviceB.controller.stage(nextB);
+			await deviceB.controller.sync();
+		}
+		clock += 30_000;
+		deviceA.controller.refreshLease({ reconcileDurable: true });
+		deviceB.controller.refreshLease({ reconcileDurable: true });
+		await Promise.all([deviceA.controller.revalidate(), deviceB.controller.revalidate()]);
+		assert.deepEqual(deviceA.state, serverState);
+		assert.deepEqual(deviceB.state, serverState);
+	}
+	assert.equal(deviceA.state.pantry.length, 3);
+	assert.equal(deviceB.state.shopping.length, 3);
+
+	// Verify +page.svelte lifecycle/navigation coalescing, draft deferral, and Sync now inline commit.
+	const nodeRequire = createRequire(import.meta.url);
+	const svelteClient = nodeRequire('svelte/internal/client') as {
+		effect_root: (fn: () => void) => () => void;
+		flushSync?: (fn?: () => void) => void;
+	};
+	const importSessionMod = nodeRequire(
+		'#lib/import-session.ts'
+	) as typeof import('../src/lib/import-session.ts');
+	const rawPageSource = readFileSync('src/routes/+page.svelte', 'utf8');
+	const scriptEnd =
+		rawPageSource.indexOf('</script>', rawPageSource.indexOf('<script lang="ts">')) +
+		'</script>'.length;
+	const instanceEnd = rawPageSource.lastIndexOf('</script>', scriptEnd);
+	const hookedScript =
+		rawPageSource.slice(0, instanceEnd) +
+		`\n;(globalThis as any).__captureForegroundSyncPage?.({
+			get kitchen() { return kitchen; },
+			get pantryDraft() { return pantryDraft; },
+			set pantryDraft(v) { pantryDraft = v; },
+			get editingShoppingId() { return editingShoppingId; },
+			set editingShoppingId(v) { editingShoppingId = v; },
+			get editingShoppingDraft() { return editingShoppingDraft; },
+			set editingShoppingDraft(v) { editingShoppingDraft = v; },
+			get editingRecipe() { return editingRecipe; },
+			set editingRecipe(v) { editingRecipe = v; },
+			get importSession() { return importSession; },
+			set importSession(v) { importSession = v; },
+			get revalidatingSync() { return revalidatingSync; },
+			get lastSyncCheckedAt() { return lastSyncCheckedAt; },
+			navigate: (id: string) => navigate(id),
+			syncKitchenNow: () => syncKitchenNow(),
+			startEditingShoppingItem: (item: any) => startEditingShoppingItem(item),
+			startPantryEdit: (item: any) => startPantryEdit(item)
+		});\n` +
+		rawPageSource.slice(instanceEnd, scriptEnd);
+	const clientScriptJs = ts.transpileModule(
+		compile(hookedScript, {
+			filename: 'src/routes/+page.svelte',
+			generate: 'client'
+		}).js.code,
+		{ compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }
+	).outputText;
+
+	const noopComponent = Object.assign(() => {}, { __esModule: true, default: () => {} });
+	const iconProxy = new Proxy({}, { get: () => noopComponent });
+	const storage = memoryStorage();
+	const sessionStore = memoryStorage();
+	const windowListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+	const documentListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+	const intervals: Array<() => void> = [];
+	const mountCallbacks: Array<() => void | (() => void)> = [];
+	let visibilityState: 'visible' | 'hidden' = 'visible';
+	let fakeNow = 10_000_000;
+	let stateGets = 0;
+	let statePuts = 0;
+
+	let pageServer = createNewUserState();
+	pageServer.pantry.push({
+		id: 'p-1',
+		name: 'Carrots',
+		quantity: 3,
+		unit: 'whole',
+		category: 'Produce'
+	});
+	pageServer.shopping.push({
+		id: 's-1',
+		name: 'Milk',
+		quantity: 1,
+		unit: 'carton',
+		checked: false
+	});
+	pageServer.recipes = structuredClone(seedRecipes.slice(0, 1));
+	let pageEtag = '"page-v1"';
+
+	let pageApi!: {
+		readonly kitchen: AppState;
+		pantryDraft: any;
+		editingShoppingId: string;
+		editingShoppingDraft: any;
+		editingRecipe: Recipe | null;
+		importSession: ReturnType<typeof importSessionMod.emptyImportSession>;
+		readonly revalidatingSync: boolean;
+		readonly lastSyncCheckedAt: number | null;
+		navigate: (id: string) => void;
+		syncKitchenNow: () => Promise<void>;
+		startEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
+		startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
+	};
+
+	const FakeDate = new Proxy(Date, {
+		construct(target, args) {
+			return args.length === 0 ? new target(fakeNow) : Reflect.construct(target, args);
+		},
+		apply(target, thisArg, args) {
+			return Reflect.apply(target, thisArg, args);
+		},
+		get(target, prop, receiver) {
+			if (prop === 'now') return () => fakeNow;
+			return Reflect.get(target, prop, receiver);
+		}
+	});
+
+	const customSvelte = {
+		...svelte,
+		onMount: (fn: () => void | (() => void)) => {
+			mountCallbacks.push(fn);
+		}
+	};
+	const exportsObj: { default?: (...args: unknown[]) => unknown } = {};
+	const sandbox: Record<string, unknown> = {
+		exports: exportsObj,
+		require: (id: string) => {
+			if (id === 'svelte') return customSvelte;
+			if (id === 'svelte/internal/client') return svelteClient;
+			if (id === 'svelte/internal/disclose-version' || id === 'svelte/internal/init-operations') {
+				return {};
+			}
+			if (id === '@lucide/svelte') return iconProxy;
+			if (id === '#lib/focus.ts') {
+				return {
+					...nodeRequire('#lib/focus.ts'),
+					activeFocusedElement: () => null,
+					focusTrap: () => ({}),
+					busyAction: () => ({}),
+					focusHandoff: () => ({}),
+					focusFirstMatching: () => false,
+					focusFirstInvalid: () => false
+				};
+			}
+			if (id === '#lib/motion.ts') {
+				return {
+					backdropMotion: () => ({}),
+					dialogMotion: () => ({}),
+					revealMotion: () => ({}),
+					fadeMotion: () => ({}),
+					motionDuration: () => 0,
+					prefersReducedMotion: () => true
+				};
+			}
+			if (id === '#lib/components/RecipeImport.svelte') {
+				return {
+					__esModule: true,
+					default: noopComponent,
+					emptyImportSession: importSessionMod.emptyImportSession
+				};
+			}
+			if (id.endsWith('.svelte')) return noopComponent;
+			return nodeRequire(id);
+		},
+		Date: FakeDate,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		TypeError,
+		RangeError,
+		DOMException,
+		Promise,
+		URL,
+		Response,
+		Request,
+		Headers,
+		AbortController,
+		AbortSignal,
+		crypto,
+		console,
+		queueMicrotask,
+		setTimeout: (fn: (...args: unknown[]) => void, ms?: number) => setTimeout(fn, ms).unref(),
+		clearTimeout,
+		setInterval: (fn: () => void) => {
+			intervals.push(fn);
+			return intervals.length;
+		},
+		clearInterval: () => {},
+		localStorage: storage,
+		sessionStorage: sessionStore,
+		navigator: { onLine: true },
+		document: {
+			get hidden() {
+				return visibilityState === 'hidden';
+			},
+			get visibilityState() {
+				return visibilityState;
+			},
+			documentElement: { dataset: {}, classList: { toggle: () => {} } },
+			querySelector: () => null,
+			getElementById: () => null,
+			addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+				if (!documentListeners.has(type)) documentListeners.set(type, new Set());
+				documentListeners.get(type)!.add(fn);
+			},
+			removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+				documentListeners.get(type)?.delete(fn);
+			}
+		},
+		window: {
+			localStorage: storage,
+			sessionStorage: sessionStore,
+			location: { href: 'http://127.0.0.1:5173/', assign: () => {}, reload: () => {} },
+			history: { replaceState: () => {} },
+			scrollTo: () => {},
+			setInterval: (fn: () => void) => {
+				intervals.push(fn);
+				return intervals.length;
+			},
+			matchMedia: () => ({
+				matches: false,
+				addEventListener: () => {},
+				removeEventListener: () => {}
+			}),
+			addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+				if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+				windowListeners.get(type)!.add(fn);
+			},
+			removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
+				windowListeners.get(type)?.delete(fn);
+			}
+		},
+		fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+			const pathname =
+				input instanceof URL
+					? input.pathname
+					: new URL(typeof input === 'string' ? input : input.url, 'http://127.0.0.1:5173')
+							.pathname;
+			if (pathname === '/api/auth') {
+				return new Response(
+					JSON.stringify({ user: sharedUser, authMode: 'local', capabilities: {} }),
+					{ status: 200, headers: { 'content-type': 'application/json' } }
+				);
+			}
+			if (pathname === '/api/state') {
+				if ((init?.method ?? 'GET') === 'PUT') {
+					statePuts += 1;
+					const parsed = JSON.parse(String(init?.body ?? '{}'));
+					pageServer = structuredClone(parsed.state);
+					pageEtag = `"page-put-${statePuts}"`;
+					return new Response(JSON.stringify({ state: pageServer }), {
+						status: 200,
+						headers: { 'content-type': 'application/json', etag: pageEtag }
+					});
+				}
+				stateGets += 1;
+				return new Response(
+					JSON.stringify({
+						state: pageServer,
+						userId: sharedUser.id,
+						householdId: sharedUser.householdId
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json', etag: pageEtag } }
+				);
+			}
+			if (pathname === '/api/models') {
+				return new Response(JSON.stringify({ providers: [] }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				});
+			}
+			return new Response(
+				JSON.stringify({ configured: false, mode: 'unavailable', accounts: [] }),
+				{
+					status: 200,
+					headers: { 'content-type': 'application/json' }
+				}
+			);
+		}
+	};
+	sandbox.globalThis = sandbox;
+	sandbox.__captureForegroundSyncPage = (captured: typeof pageApi) => {
+		pageApi = captured;
+	};
+	runInNewContext(clientScriptJs, sandbox);
+
+	const cleanups: Array<() => void> = [];
+	const dispose = svelteClient.effect_root(() => {
+		exportsObj.default!(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+		for (const fn of mountCallbacks) {
+			const cleanup = fn();
+			if (typeof cleanup === 'function') cleanups.push(cleanup);
+		}
+	});
+
+	try {
+		await new Promise((resolve) => setTimeout(resolve, 35));
+		assert.equal(stateGets, 1, 'initial hydration fetches /api/state once');
+		assert.equal(pageApi.lastSyncCheckedAt, 10_000_000);
+
+		// Hidden tabs must skip automatic timer and lifecycle polling until visible again.
+		visibilityState = 'hidden';
+		fakeNow += 30_000;
+		intervals[0]?.();
+		for (const fn of documentListeners.get('visibilitychange') ?? []) fn();
+		await new Promise((resolve) => setTimeout(resolve, 15));
+		assert.equal(stateGets, 1, 'hidden tabs must not poll /api/state');
+		visibilityState = 'visible';
+
+		// Overlapping wake events (visibilitychange + pageshow + focus) after cooldown issue 1 GET and adopt partner items.
+		fakeNow += 20_000;
+		pageServer = structuredClone(pageServer);
+		pageServer.shopping.push({
+			id: 's-partner-1',
+			name: 'Sourdough bread',
+			quantity: 1,
+			unit: 'loaf',
+			checked: false
+		});
+		pageEtag = '"page-v2"';
+		for (const fn of documentListeners.get('visibilitychange') ?? []) fn();
+		for (const fn of windowListeners.get('pageshow') ?? []) fn({ preventDefault: () => {} });
+		for (const fn of windowListeners.get('focus') ?? []) fn({ preventDefault: () => {} });
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		assert.equal(stateGets, 2, 'overlapping wake listeners must coalesce into one GET /api/state');
+		assert.equal(
+			pageApi.kitchen.shopping.some((item) => item.id === 's-partner-1'),
+			true
+		);
+
+		// Active drafts in pantryDraft, editingShoppingDraft, editingRecipe, and importSession stay intact during background polls.
+		await pageApi.startPantryEdit(pageApi.kitchen.pantry[0]);
+		pageApi.pantryDraft.name = 'Heirloom carrots';
+		await pageApi.startEditingShoppingItem(pageApi.kitchen.shopping[0]);
+		pageApi.editingShoppingDraft.name = 'Oat milk';
+		pageApi.editingRecipe = structuredClone(seedRecipes[0]);
+		pageApi.editingRecipe.title = 'Unsaved Chef Draft';
+		pageApi.importSession = {
+			...importSessionMod.emptyImportSession(),
+			text: '2 cups flour\n1 tsp salt'
+		};
+		svelteClient.flushSync?.();
+
+		fakeNow += 30_000;
+		pageServer = structuredClone(pageServer);
+		pageServer.pantry.push({
+			id: 'p-partner-deferred',
+			name: 'Tahini',
+			quantity: 1,
+			unit: 'jar',
+			category: 'Pantry'
+		});
+		pageEtag = '"page-v3"';
+		intervals[0]();
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		assert.equal(stateGets, 3);
+		assert.equal(
+			pageApi.kitchen.pantry.some((item) => item.id === 'p-partner-deferred'),
+			false,
+			'background poll must defer state replacement while active drafts exist'
+		);
+		assert.equal(pageApi.pantryDraft?.name, 'Heirloom carrots');
+		assert.equal(pageApi.editingShoppingDraft?.name, 'Oat milk');
+		assert.equal(pageApi.editingRecipe?.title, 'Unsaved Chef Draft');
+		assert.equal(pageApi.importSession.text, '2 cups flour\n1 tsp salt');
+
+		// Clearing non-inline drafts and clicking Sync now commits inline edits (pantryDraft + editingShoppingDraft)
+		// and reconciles them with the partner's Tahini update!
+		pageApi.editingRecipe = null;
+		pageApi.importSession = importSessionMod.emptyImportSession();
+		svelteClient.flushSync?.();
+
+		const manualPromise = pageApi.syncKitchenNow();
+		await manualPromise;
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		assert.equal(pageApi.pantryDraft, null);
+		assert.equal(pageApi.editingShoppingId, '');
+		assert.equal(pageApi.revalidatingSync, false);
+		assert.equal(
+			pageApi.kitchen.pantry.find((item) => item.id === 'p-1')?.name,
+			'Heirloom carrots'
+		);
+		assert.equal(pageApi.kitchen.shopping.find((item) => item.id === 's-1')?.name, 'Oat milk');
+		assert.equal(
+			pageApi.kitchen.pantry.some((item) => item.id === 'p-partner-deferred'),
+			true
+		);
+
+		// Navigating views after cooldown triggers throttled revalidation and adopts newer items.
+		fakeNow += 20_000;
+		pageServer = structuredClone(pageServer);
+		pageServer.shopping.push({
+			id: 's-nav-item',
+			name: 'Fresh ginger',
+			quantity: 1,
+			unit: 'knob',
+			checked: false
+		});
+		pageEtag = '"page-v4"';
+		const getsBeforeNav = stateGets;
+		pageApi.navigate('shopping');
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		assert.equal(stateGets, getsBeforeNav + 1);
+		assert.equal(
+			pageApi.kitchen.shopping.some((item) => item.id === 's-nav-item'),
+			true
+		);
+	} finally {
+		for (const fn of cleanups) fn();
+		dispose();
+	}
 });

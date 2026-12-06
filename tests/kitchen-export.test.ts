@@ -59,6 +59,9 @@ function renderSyncStatusHtml(props: {
 	pending: boolean;
 	syncing: boolean;
 	conflicts: SyncConflict[];
+	lastCheckedAt?: number | null;
+	now?: number;
+	revalidating?: boolean;
 	error?: string;
 	review?: boolean;
 }): string {
@@ -1015,4 +1018,72 @@ test('SyncStatus preserves full stored precision for scalar and object quantity 
 	assert.match(reviewHtml, /1\.001 tsp<\/pre>/);
 	assert.match(reviewHtml, /1\.004 tsp<\/pre>/);
 	assert.match(reviewHtml, /Your value: 4<\/div>/);
+});
+
+test('SyncStatus renders last-checked copy and a Sync now button that disables while syncing, revalidating, or offline', () => {
+	const kitchen = createNewUserState();
+	const baseTime = 1_700_000_000_000;
+
+	const savedJustNowHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		lastCheckedAt: baseTime,
+		now: baseTime + 10_000
+	});
+	assert.match(savedJustNowHtml, /Kitchen saved/);
+	assert.match(savedJustNowHtml, /Checked just now/);
+	assert.match(savedJustNowHtml, />Sync now<\/button>/);
+	assert.doesNotMatch(savedJustNowHtml, /disabled/);
+
+	const savedMinutesAgoHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		lastCheckedAt: baseTime,
+		now: baseTime + 180_000
+	});
+	assert.match(savedMinutesAgoHtml, /Checked 3m ago/);
+
+	const offlineHtml = renderSyncStatusHtml({
+		kitchen,
+		online: false,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		lastCheckedAt: baseTime,
+		now: baseTime + 60_000
+	});
+	assert.match(offlineHtml, /Offline/);
+	assert.match(offlineHtml, /Checked 1m ago/);
+	assert.match(offlineHtml, /<button[^>]*disabled[^>]*>Sync now<\/button>/);
+
+	const syncingHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: true,
+		syncing: true,
+		conflicts: []
+	});
+	assert.match(syncingHtml, /Syncing your kitchen…/);
+	assert.match(syncingHtml, /<button[^>]*disabled[^>]*>Sync now<\/button>/);
+
+	const revalidatingHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		revalidating: true,
+		conflicts: []
+	});
+	assert.match(revalidatingHtml, /<button[^>]*disabled[^>]*>Sync now<\/button>/);
 });

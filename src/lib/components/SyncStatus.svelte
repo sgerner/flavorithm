@@ -14,6 +14,10 @@
 		retry,
 		resolve,
 		exportPending,
+		syncNow,
+		lastCheckedAt = null,
+		now,
+		revalidating = false,
 		error = ''
 	}: {
 		kitchen: AppState;
@@ -25,11 +29,31 @@
 		retry: () => void;
 		resolve: (choice: 'local' | 'remote') => void;
 		exportPending: () => void;
+		syncNow?: () => void;
+		lastCheckedAt?: number | null;
+		now?: number;
+		revalidating?: boolean;
 		error?: string;
 	} = $props();
 	const reviewPanelId = $props.id();
 	let review = $state(false);
 	let saved = $derived(online && ready && !pending && !syncing && !conflicts.length && !error);
+	let busySyncing = $derived(syncing || revalidating);
+	let showSyncNow = $derived(ready && !conflicts.length && !error);
+	let lastCheckedCopy = $derived.by(() => {
+		if (lastCheckedAt === null || lastCheckedAt === undefined) return '';
+		const referenceNow =
+			now !== undefined ? now : typeof Date !== 'undefined' ? Date.now() : lastCheckedAt;
+		const elapsedMs = referenceNow > lastCheckedAt ? referenceNow - lastCheckedAt : 0;
+		const elapsedSeconds = (elapsedMs / 1000) | 0;
+		if (elapsedSeconds < 45) return 'Checked just now';
+		const elapsedMinutes = (elapsedSeconds / 60) | 0;
+		if (elapsedMinutes < 60) return `Checked ${elapsedMinutes}m ago`;
+		const elapsedHours = (elapsedMinutes / 60) | 0;
+		if (elapsedHours < 24) return `Checked ${elapsedHours}h ago`;
+		const elapsedDays = (elapsedHours / 24) | 0;
+		return `Checked ${elapsedDays}d ago`;
+	});
 	let reviewOpen = $derived(review && conflicts.length > 0);
 	let conflictLabels = $derived.by(() => {
 		const counts = new Map<string, number>();
@@ -123,38 +147,55 @@
 </script>
 
 <div
+	class:sync-bar={saved}
 	class:sync-notice={!saved}
 	role={saved ? undefined : 'region'}
 	aria-label={saved ? undefined : 'Kitchen synchronization'}
 >
-	<div
-		class="sync-status-line"
-		class:muted={saved}
-		role="status"
-		aria-live="polite"
-		aria-atomic="true"
-	>
-		{#if saved}
-			<span>Kitchen saved</span>
-		{:else if !online}<CloudOff size={18} aria-hidden="true" /><span
-				>Offline{pending ? ' · Changes pending on this device' : ''}</span
-			>
-		{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
-		{:else if syncing}<RefreshCw size={18} aria-hidden="true" /><span>Syncing your kitchen…</span>
-		{:else if pending}<span
-				>{error
-					? 'Kitchen sync failed. Your changes are pending.'
-					: 'Changes pending on this device. Waiting to sync.'}</span
-			>
-		{:else if error}<span
-				>{error.includes('invalid')
-					? 'That kitchen change was rejected. No pending changes are queued.'
-					: !ready
-						? 'Kitchen sync failed. No pending changes are queued.'
-						: 'Kitchen storage or sync needs attention. No pending changes are queued.'}</span
-			>
-		{:else}<span>Kitchen sync has not finished. Retry sync to load your kitchen.</span>{/if}
+	<div class="sync-status-group">
+		<div
+			class="sync-status-line"
+			class:muted={saved}
+			role="status"
+			aria-live="polite"
+			aria-atomic="true"
+		>
+			{#if saved}
+				<span>Kitchen saved</span>
+			{:else if !online}<CloudOff size={18} aria-hidden="true" /><span
+					>Offline{pending ? ' · Changes pending on this device' : ''}</span
+				>
+			{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
+			{:else if syncing}<RefreshCw size={18} aria-hidden="true" /><span>Syncing your kitchen…</span>
+			{:else if pending}<span
+					>{error
+						? 'Kitchen sync failed. Your changes are pending.'
+						: 'Changes pending on this device. Waiting to sync.'}</span
+				>
+			{:else if error}<span
+					>{error.includes('invalid')
+						? 'That kitchen change was rejected. No pending changes are queued.'
+						: !ready
+							? 'Kitchen sync failed. No pending changes are queued.'
+							: 'Kitchen storage or sync needs attention. No pending changes are queued.'}</span
+				>
+			{:else}<span>Kitchen sync has not finished. Retry sync to load your kitchen.</span>{/if}
+		</div>
+		{#if lastCheckedCopy}
+			<span class="sync-last-checked muted">· {lastCheckedCopy}</span>
+		{/if}
 	</div>
+	{#if showSyncNow}
+		<button
+			class="secondary sync-now-button"
+			type="button"
+			disabled={!online || busySyncing}
+			use:busyAction={busySyncing}
+			onclick={() => {
+				if (online && !busySyncing) (syncNow ?? retry)();
+			}}>Sync now</button
+		>
+	{/if}
 	{#if !saved}
 		{#if error}<p class="error" role="alert">{error}</p>{/if}
 		{#if conflicts.length}
@@ -164,7 +205,7 @@
 				controls={reviewOpen ? reviewPanelId : undefined}
 				onclick={() => (review = !review)}>Review changes</DisclosureButton
 			>
-		{:else if online && !syncing}<button
+		{:else if !showSyncNow && online && !syncing}<button
 				class="secondary"
 				type="button"
 				use:focusHandoff={{ fallback: '#kitchen-content' }}
@@ -246,6 +287,14 @@
 </div>
 
 <style>
+	.sync-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 0.5rem 0.75rem;
+		margin-block-end: 0.5rem;
+	}
 	.sync-notice {
 		padding: 1rem;
 		border-block: 1px solid var(--line);
@@ -256,15 +305,30 @@
 		flex-wrap: wrap;
 		gap: 0.75rem;
 	}
-	.sync-status-line.muted {
-		line-height: 1.7;
-	}
-	.sync-notice > .sync-status-line {
+	.sync-status-group {
 		display: flex;
-		gap: 0.5rem;
 		align-items: center;
+		flex-wrap: wrap;
+		gap: 0.35rem;
+	}
+	.sync-notice > .sync-status-group {
 		flex: 1;
 		min-width: 12rem;
+	}
+	.sync-status-line {
+		display: inline-flex;
+		gap: 0.5rem;
+		align-items: center;
+	}
+	.sync-status-line.muted,
+	.sync-last-checked {
+		line-height: 1.7;
+		font-size: 0.9375rem;
+	}
+	.sync-now-button {
+		padding: 0.35rem 0.75rem;
+		font-size: 0.875rem;
+		min-height: 2.25rem;
 	}
 	.sync-review {
 		flex-basis: 100%;
