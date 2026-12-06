@@ -1563,7 +1563,7 @@ button.recipe-badge.active,
 	width: min(100%, 520px);
 	background: var(--paper);
 	padding: 40px;
-	scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
+	scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom) + var(--toast-clearance, 0px));
 	position: relative;
 	max-height: calc(100dvh - 56px);
 	overflow: auto;
@@ -1571,6 +1571,9 @@ button.recipe-badge.active,
 }
 .flavor-dialog.wide {
 	width: min(100%, 690px);
+}
+.flavor-dialog:not(:has(.draft-footer)) {
+	padding-bottom: calc(40px + var(--toast-clearance, 0px));
 }
 .dialog-close {
 	position: absolute;
@@ -1827,6 +1830,8 @@ textarea[aria-invalid='true'] {
 	font-size: 14px;
 	width: max-content;
 	max-width: calc(100vw - 40px);
+	max-height: 40dvh;
+	overflow: auto;
 }
 .toast > span {
 	color: var(--paper);
@@ -1859,6 +1864,8 @@ textarea[aria-invalid='true'] {
 	max-width: 980px;
 	width: 100%;
 	max-height: calc(100dvh - 56px);
+	padding-bottom: var(--toast-clearance, 0px);
+	scroll-padding-bottom: var(--toast-clearance, 0px);
 	overflow: auto;
 	background: var(--paper);
 	box-shadow: 0 25px 100px #0003;
@@ -3408,8 +3415,12 @@ textarea[aria-invalid='true'] {
 		max-width: none;
 		max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
 		padding: 48px 16px max(20px, env(safe-area-inset-bottom));
-		scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
+		scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom) + var(--toast-clearance, 0px));
 		overscroll-behavior: contain;
+	}
+
+	.flavor-dialog:not(:has(.draft-footer)) {
+		padding-bottom: calc(max(20px, env(safe-area-inset-bottom)) + var(--toast-clearance, 0px));
 	}
 
 	.flavor-dialog h2 {
@@ -4274,7 +4285,7 @@ textarea[aria-invalid='true'] {
 .flavor-dialog.capture-dialog {
 	width: min(100%, 690px);
 	max-width: 690px;
-	scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
+	scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom) + var(--toast-clearance, 0px));
 }
 
 .capture-dialog .capture-help {
@@ -4376,7 +4387,7 @@ textarea[aria-invalid='true'] {
 
 .capture-dialog .draft-summary .field {
 	min-width: 0;
-	scroll-margin-bottom: 108px;
+	scroll-margin-bottom: calc(108px + var(--toast-clearance, 0px));
 }
 
 .import-assumptions {
@@ -4421,7 +4432,7 @@ textarea[aria-invalid='true'] {
 	align-items: center;
 	gap: 8px;
 	margin: 8px 0;
-	scroll-margin-bottom: 108px;
+	scroll-margin-bottom: calc(108px + var(--toast-clearance, 0px));
 }
 
 .draft-ingredient input {
@@ -4467,7 +4478,7 @@ textarea[aria-invalid='true'] {
 	align-items: start;
 	gap: 8px;
 	margin: 10px 0;
-	scroll-margin-bottom: 108px;
+	scroll-margin-bottom: calc(108px + var(--toast-clearance, 0px));
 }
 
 .draft-step > span {
@@ -4527,7 +4538,7 @@ textarea[aria-invalid='true'] {
 	flex-wrap: wrap;
 	gap: 10px;
 	margin: 20px -40px -40px;
-	padding: 12px 40px max(14px, env(safe-area-inset-bottom));
+	padding: 12px 40px calc(max(14px, env(safe-area-inset-bottom)) + var(--toast-clearance, 0px));
 	background: var(--paper);
 	border-top: 1px solid var(--line);
 	z-index: 2;
@@ -4676,7 +4687,7 @@ textarea[aria-invalid='true'] {
 	.draft-footer {
 		bottom: -20px;
 		margin: 18px -16px -20px;
-		padding: 10px 16px max(12px, env(safe-area-inset-bottom));
+		padding: 10px 16px calc(max(12px, env(safe-area-inset-bottom)) + var(--toast-clearance, 0px));
 	}
 
 	.draft-footer.confirming-discard {
@@ -5110,8 +5121,12 @@ textarea[aria-invalid='true'] {
 	.flavor-dialog.wide {
 		max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
 		padding: 24px 16px max(20px, env(safe-area-inset-bottom));
-		scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
+		scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom) + var(--toast-clearance, 0px));
 		overscroll-behavior: contain;
+	}
+
+	.flavor-dialog:not(:has(.draft-footer)) {
+		padding-bottom: calc(max(20px, env(safe-area-inset-bottom)) + var(--toast-clearance, 0px));
 	}
 
 	.dialog-close {
@@ -5132,7 +5147,14 @@ textarea[aria-invalid='true'] {
 	.draft-footer {
 		bottom: -20px;
 		margin: 16px -16px -20px;
-		padding: 10px 16px max(12px, env(safe-area-inset-bottom));
+		padding: 10px 16px calc(max(12px, env(safe-area-inset-bottom)) + var(--toast-clearance, 0px));
+	}
+
+	.toast {
+		bottom: max(12px, env(safe-area-inset-bottom));
+		padding: 10px 14px;
+		max-height: min(104px, 25dvh);
+		overflow: auto;
 	}
 
 	.recipe-dialog {
