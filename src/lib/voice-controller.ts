@@ -6,20 +6,24 @@ import {
 import type { User } from '#lib/types.ts';
 import {
 	appendDictatedText,
-	isVoiceDialog,
 	isVoiceTargetActive,
 	parseQuickShoppingItems,
 	planVoiceRetry,
 	planVoiceStart,
 	VoiceCapture,
 	type QuickShoppingParseResult,
-	type ResumeDialog,
 	type VoiceRetryPlan,
 	type VoiceStartPlan,
 	type VoiceState,
 	type VoiceTarget
 } from '#lib/voice-capture.ts';
-import { voiceProviders, type VoiceOptions, type VoiceProvider } from '#lib/voice-config.ts';
+import {
+	isVoiceDialog,
+	voiceProviders,
+	type ResumeDialog,
+	type VoiceOptions,
+	type VoiceProvider
+} from '#lib/voice-config.ts';
 
 export type VoiceBannerElements = {
 	sessionEl: HTMLDivElement | null;

@@ -449,19 +449,21 @@
 	} from '#lib/status.ts';
 	import {
 		captureVoiceContinuation,
-		isVoiceDialog,
 		isVoiceTargetActive,
 		planVoiceRetry,
 		planVoiceStart,
-		resolveClosedDialog,
 		resolveClosedVoiceContinuation,
 		resolveVoicePostAuth,
-		type ResumeDialog,
 		type VoiceContinuation,
 		type VoiceTarget
 	} from '#lib/voice-capture.ts';
 	import { createInitialVoiceSnapshot, createVoiceController } from '#lib/voice-controller.ts';
-	import { voiceProviders } from '#lib/voice-config.ts';
+	import {
+		isVoiceDialog,
+		resolveClosedDialog,
+		voiceProviders,
+		type ResumeDialog
+	} from '#lib/voice-config.ts';
 	import {
 		CHATGPT_OAUTH_POLL_INTERVAL_MS,
 		CHATGPT_OAUTH_TTL_MS,

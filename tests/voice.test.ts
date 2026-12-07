@@ -51,19 +51,18 @@ const {
 	appendDictatedText,
 	appendVoiceTranscript,
 	captureVoiceContinuation,
-	isVoiceDialog,
 	isVoiceTargetActive,
 	parseQuickShoppingItems,
 	pcmWav,
 	planVoiceRetry,
 	planVoiceStart,
-	resolveClosedDialog,
 	resolveClosedVoiceContinuation,
 	resolveVoicePostAuth,
 	splitQuickShoppingSegments,
 	VoiceCapture
 } = await import('../src/lib/voice-capture.ts');
-const { MAX_WAV_BYTES, voiceProviders } = await import('../src/lib/voice-config.ts');
+const { isVoiceDialog, MAX_WAV_BYTES, resolveClosedDialog, voiceProviders } =
+	await import('../src/lib/voice-config.ts');
 const route = await import('../src/routes/api/voice/+server.ts');
 function form(provider = 'groq', model = 'whisper-large-v3-turbo') {
 	const value = new FormData();
@@ -2547,7 +2546,7 @@ type VoicePageApi = {
 	user: User | null;
 	page: string;
 	modal: string;
-	resumeDialog: import('../src/lib/voice-capture.ts').ResumeDialog;
+	resumeDialog: import('../src/lib/voice-config.ts').ResumeDialog;
 	pendingAIContinuation: unknown;
 	pantryInput: string;
 	shoppingText: string;
@@ -4068,19 +4067,35 @@ test('parseQuickShoppingItems splits voice lists, preserves commas in typed mode
 });
 
 test('resolveClosedDialog resumes household only when signed in and clears household resume for unauthenticated guests', () => {
-	for (const fn of [voiceConfigMod.resolveClosedDialog, voiceCaptureMod.resolveClosedDialog]) {
-		assert.deepEqual(fn('auth', 'household', false), { modal: '', resumeDialog: '' });
-		assert.deepEqual(fn('auth', 'household'), { modal: '', resumeDialog: '' });
-		assert.deepEqual(fn('recover', 'household', false), { modal: '', resumeDialog: '' });
-		assert.deepEqual(fn('settings', 'household', false), { modal: '', resumeDialog: '' });
-		assert.deepEqual(fn('onboarding', 'household', false), { modal: '', resumeDialog: '' });
-		assert.deepEqual(fn('auth', 'household', true), { modal: 'household', resumeDialog: '' });
-		assert.deepEqual(fn('recover', 'household', true), {
-			modal: 'household',
-			resumeDialog: ''
-		});
-		assert.deepEqual(fn('household', 'household', true), { modal: '', resumeDialog: '' });
-	}
+	assert.deepEqual(resolveClosedDialog('auth', 'household', false), {
+		modal: '',
+		resumeDialog: ''
+	});
+	assert.deepEqual(resolveClosedDialog('auth', 'household'), { modal: '', resumeDialog: '' });
+	assert.deepEqual(resolveClosedDialog('recover', 'household', false), {
+		modal: '',
+		resumeDialog: ''
+	});
+	assert.deepEqual(resolveClosedDialog('settings', 'household', false), {
+		modal: '',
+		resumeDialog: ''
+	});
+	assert.deepEqual(resolveClosedDialog('onboarding', 'household', false), {
+		modal: '',
+		resumeDialog: ''
+	});
+	assert.deepEqual(resolveClosedDialog('auth', 'household', true), {
+		modal: 'household',
+		resumeDialog: ''
+	});
+	assert.deepEqual(resolveClosedDialog('recover', 'household', true), {
+		modal: 'household',
+		resumeDialog: ''
+	});
+	assert.deepEqual(resolveClosedDialog('household', 'household', true), {
+		modal: '',
+		resumeDialog: ''
+	});
 });
 
 test('parseQuickShoppingItems and splitQuickShoppingSegments extract parenthetical and dash shopper notes without polluting item names or breaking container sizes and pantry merges', () => {
