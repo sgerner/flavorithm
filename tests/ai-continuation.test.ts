@@ -51,8 +51,8 @@ import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
-import type { ResumeDialog } from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import type { ResumeDialog } from '../src/lib/voice-config.ts';
 import type { StagedPantryItem } from '../src/lib/kitchen-workflows.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import {
