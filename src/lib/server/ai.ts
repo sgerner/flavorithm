@@ -19,6 +19,7 @@ import { normalizeName } from '#lib/domain.ts';
 import { clampSubTimesWithinMax, MAX_COOKING_TIME } from '#lib/recipe-draft.ts';
 import {
 	buildStructuredRecipeDraft,
+	containsEmbeddedUrlScheme,
 	decodeRecipeText,
 	extractAttributedSourceFromRecipeText,
 	extractRecipeUrlFromText,
@@ -3324,10 +3325,13 @@ async function captureRecipe(
 		assertRequestActive(requestSignal);
 		try {
 			const loadedPage = await fetchDecodedRecipePage(selectedUrl, pageFetcher, requestSignal);
-			sourceRecipe = extractJsonLdRecipe(loadedPage.html);
+			const structuredRecord = findStructuredRecipeRecord(loadedPage.html);
+			sourceRecipe = structuredRecord?.base;
 			metaImage = loadedPage.metaImage;
 			sourceUrl = loadedPage.sourceUrl;
-			siteName = loadedPage.siteName;
+			siteName = structuredRecord
+				? resolveStructuredSourceName(structuredRecord.attribution, loadedPage.siteName)
+				: sanitizeSourceNameCandidate(loadedPage.siteName);
 			loadedPageFallbackUrl = loadedPage.sourceUrl;
 			loadedPageMetaImage = loadedPage.metaImage;
 			loadedPageSiteName = loadedPage.siteName;
@@ -3676,7 +3680,7 @@ export async function importRecipeFromUrl(
 		loadedPageMetaImage = loadedPage.metaImage;
 		loadedPageSiteName = loadedPage.siteName;
 		const htmlPageTitles = combinedNotes ? extractHtmlPageTitles(loadedPage.html) : [];
-		const structured = extractScrapedRecipe(loadedPage.html);
+		const structured = extractScrapedRecipe(loadedPage.html, siteName);
 		if (structured) {
 			const structuredImage = safeHttpsUrl(structured.image, 4_000) ?? metaImage;
 			const result = buildStructuredRecipeDraft(
@@ -3705,9 +3709,11 @@ export async function importRecipeFromUrl(
 				: result;
 			if (!trimmedAdjustments) return deterministicWithNotes;
 			sourceRecipe = extractJsonLdRecipe(loadedPage.html);
+			siteName = structured.sourceName ?? '';
 			effectiveNotes = userNotes.join('\n');
 			deterministicFallbackDraft = deterministicWithNotes;
 		} else {
+			siteName = sanitizeSourceNameCandidate(siteName);
 			const fallbackMeta = resolveFallbackPageMetadata(loadedPage);
 			metaImage = fallbackMeta.metaImage;
 			loadedPageMetaImage = fallbackMeta.metaImage;
@@ -4510,10 +4516,157 @@ function normalizeStructuredRecipe(value: Record<string, unknown>): ImportedReci
 	return normalized;
 }
 
-function extractScrapedRecipe(html: string): ScrapedRecipeMetadata | undefined {
+type StructuredRecipeAttribution = {
+	authors: string[];
+	websiteNames: string[];
+	publishers: string[];
+};
+
+const MAX_SOURCE_NAME_LENGTH = 200;
+const SOURCE_NAME_SEPARATOR = ' · ';
+
+function isWebSiteNode(value: Record<string, unknown>): boolean {
+	const types = Array.isArray(value['@type']) ? value['@type'] : [value['@type']];
+	return types.some((type) => typeof type === 'string' && /(?:^|\/)WebSite$/i.test(type));
+}
+
+function sanitizeSourceNameCandidate(raw: string): string {
+	if (!raw) return '';
+	const decoded = decodeRecipeText(raw);
+	const cleaned = collapseSingleLineText(decoded);
+	if (!cleaned) return '';
+	if (
+		containsEmbeddedUrlScheme(raw) ||
+		containsEmbeddedUrlScheme(cleaned) ||
+		containsRecipeUrl(cleaned) ||
+		/^\/\//.test(cleaned)
+	) {
+		return '';
+	}
+	return cleaned;
+}
+
+function extractAttributionNames(
+	value: unknown,
+	idMap?: ReadonlyMap<string, Record<string, unknown>>,
+	visitedIds = new Set<string>(),
+	depth = 0
+): string[] {
+	if (value === undefined || value === null || depth > 8) return [];
+	if (typeof value === 'string') {
+		const trimmed = value.trim();
+		if (!trimmed) return [];
+		if (idMap && idMap.has(trimmed) && !visitedIds.has(trimmed)) {
+			visitedIds.add(trimmed);
+			const target = idMap.get(trimmed)!;
+			return extractAttributionNames(target, idMap, visitedIds, depth + 1);
+		}
+		const cleaned = sanitizeSourceNameCandidate(trimmed);
+		return cleaned ? [cleaned] : [];
+	}
+	if (Array.isArray(value)) {
+		const names: string[] = [];
+		for (const item of value.slice(0, 20)) {
+			names.push(...extractAttributionNames(item, idMap, visitedIds, depth + 1));
+			if (names.length >= 20) break;
+		}
+		return names.slice(0, 20);
+	}
+	if (typeof value === 'object') {
+		const record = value as Record<string, unknown>;
+		const directNames = extractAttributionNames(
+			record.name ?? record.legalName ?? record.alternateName,
+			idMap,
+			visitedIds,
+			depth + 1
+		);
+		if (directNames.length > 0) return directNames;
+		const given = typeof record.givenName === 'string' ? record.givenName.trim() : '';
+		const family = typeof record.familyName === 'string' ? record.familyName.trim() : '';
+		const fullName = sanitizeSourceNameCandidate([given, family].filter(Boolean).join(' '));
+		if (fullName) return [fullName];
+		const textFallback = extractAttributionNames(record.text, idMap, visitedIds, depth + 1);
+		if (textFallback.length > 0) return textFallback;
+		const refId = typeof record['@id'] === 'string' ? record['@id'].trim() : '';
+		if (refId && idMap && idMap.has(refId) && !visitedIds.has(refId)) {
+			visitedIds.add(refId);
+			return extractAttributionNames(idMap.get(refId)!, idMap, visitedIds, depth + 1);
+		}
+	}
+	return [];
+}
+
+function extractStructuredAttribution(
+	record: Record<string, unknown>,
+	idMap?: ReadonlyMap<string, Record<string, unknown>>,
+	websiteNames: readonly string[] = []
+): StructuredRecipeAttribution {
+	const authors = [
+		...extractAttributionNames(record.author, idMap),
+		...extractAttributionNames(record.creator, idMap)
+	];
+	const publishers = extractAttributionNames(record.publisher, idMap);
+	return {
+		authors,
+		websiteNames: [...websiteNames],
+		publishers
+	};
+}
+
+function resolveStructuredSourceName(
+	attribution: StructuredRecipeAttribution | undefined,
+	siteName = ''
+): string {
+	const cleanedSiteName = sanitizeSourceNameCandidate(siteName);
+	const rawCandidates = [
+		...(attribution?.authors ?? []),
+		...(cleanedSiteName ? [cleanedSiteName] : (attribution?.websiteNames ?? [])),
+		...(attribution?.publishers ?? [])
+	];
+	const seen = new Set<string>();
+	const uniqueParts: string[] = [];
+	for (const candidate of rawCandidates) {
+		const cleaned = sanitizeSourceNameCandidate(candidate);
+		if (!cleaned) continue;
+		const key = cleaned.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		uniqueParts.push(cleaned);
+	}
+	if (!uniqueParts.length) return '';
+
+	let result = '';
+	for (const part of uniqueParts) {
+		if (!result) {
+			result = part
+				.slice(0, MAX_SOURCE_NAME_LENGTH)
+				.trim()
+				.replace(/(?:\s*·\s*)+$/, '')
+				.trim();
+			continue;
+		}
+		if (result.length + SOURCE_NAME_SEPARATOR.length + part.length <= MAX_SOURCE_NAME_LENGTH) {
+			result += `${SOURCE_NAME_SEPARATOR}${part}`;
+		}
+	}
+	return result;
+}
+
+function isRicherJsonLdNode(
+	candidate: Record<string, unknown>,
+	existing: Record<string, unknown>
+): boolean {
+	const hasName = (node: Record<string, unknown>) =>
+		Boolean(node.name ?? node.legalName ?? node.alternateName ?? node.givenName ?? node.familyName);
+	if (hasName(candidate) && !hasName(existing)) return true;
+	if (!hasName(candidate) && hasName(existing)) return false;
+	return Object.keys(candidate).length > Object.keys(existing).length;
+}
+
+function extractScrapedRecipe(html: string, siteName = ''): ScrapedRecipeMetadata | undefined {
 	const found = findStructuredRecipeRecord(html);
 	if (!found) return undefined;
-	const { record, base } = found;
+	const { record, base, attribution } = found;
 	const { servings } = parseRecipeServings(base.yield);
 	const mergeNutrition = canMergeSourceNutrition(base, servings);
 	const nutritionNote = skippedScrapedNutritionNote(base, servings, mergeNutrition);
@@ -4521,18 +4674,24 @@ function extractScrapedRecipe(html: string): ScrapedRecipeMetadata | undefined {
 	const categoryTags = extractTagList(record.recipeCategory);
 	const keywordTags = extractTagList(record.keywords);
 	const tags = [...new Set([...categoryTags, ...keywordTags])].slice(0, 30);
+	const sourceName = resolveStructuredSourceName(attribution, siteName);
 	return {
 		...base,
 		nutrition: mergeNutrition ? base.nutrition : undefined,
 		...(nutritionNote ? { nutritionNote } : {}),
 		...(cuisine ? { cuisine } : {}),
+		...(sourceName ? { sourceName } : {}),
 		...(tags.length ? { tags } : {})
 	};
 }
 
-function findStructuredRecipeRecord(
-	html: string
-): { record: Record<string, unknown>; base: ImportedRecipeData } | undefined {
+function findStructuredRecipeRecord(html: string):
+	| {
+			record: Record<string, unknown>;
+			base: ImportedRecipeData;
+			attribution: StructuredRecipeAttribution;
+	  }
+	| undefined {
 	return findJsonLdRecipeRecord(html) ?? findMicrodataRecipeRecord(html);
 }
 
@@ -4573,11 +4732,18 @@ function parseJsonLdScripts(html: string): unknown[] {
 	return candidates;
 }
 
-function findJsonLdRecipeRecord(
-	html: string
-): { record: Record<string, unknown>; base: ImportedRecipeData } | undefined {
+function findJsonLdRecipeRecord(html: string):
+	| {
+			record: Record<string, unknown>;
+			base: ImportedRecipeData;
+			attribution: StructuredRecipeAttribution;
+	  }
+	| undefined {
 	const candidates = parseJsonLdScripts(html);
 	const stack = [...candidates];
+	const idMap = new Map<string, Record<string, unknown>>();
+	const websiteNames: string[] = [];
+	let foundRecipe: { record: Record<string, unknown>; base: ImportedRecipeData } | undefined;
 	let visited = 0;
 	let enqueued = stack.length;
 	while (stack.length && visited < 10_000) {
@@ -4592,18 +4758,38 @@ function findJsonLdRecipeRecord(
 		}
 		if (!value || typeof value !== 'object') continue;
 		const record = value as Record<string, unknown>;
-		if (isRecipeNode(record)) {
-			const base = normalizeStructuredRecipe(record);
-			if (base) return { record, base };
+		const rawId = typeof record['@id'] === 'string' ? record['@id'].trim() : '';
+		if (rawId && idMap.size < 2_000) {
+			const existing = idMap.get(rawId);
+			if (!existing || isRicherJsonLdNode(record, existing)) {
+				idMap.set(rawId, record);
+			}
 		}
-		for (const child of Object.values(record).slice(0, 100)) {
+		if (isWebSiteNode(record) && websiteNames.length < 10) {
+			websiteNames.push(...extractAttributionNames(record.name));
+		}
+		let matchedRecipe = false;
+		if (!foundRecipe && isRecipeNode(record)) {
+			const base = normalizeStructuredRecipe(record);
+			if (base) {
+				foundRecipe = { record, base };
+				matchedRecipe = true;
+			}
+		}
+		for (const key of Object.keys(record).slice(0, 100)) {
+			if (matchedRecipe && key === 'name') continue;
+			const child = record[key];
 			if (child && typeof child === 'object' && enqueued < 10_000) {
 				stack.push(child);
 				enqueued += 1;
 			}
 		}
 	}
-	return undefined;
+	if (!foundRecipe) return undefined;
+	return {
+		...foundRecipe,
+		attribution: extractStructuredAttribution(foundRecipe.record, idMap, websiteNames)
+	};
 }
 
 type JsonLdCaptionNodeKind = 'video' | 'social' | 'article';
@@ -4849,9 +5035,16 @@ function addMicrodataProperty(
 	}
 }
 
+function isAttributionTextAnchorPropList(propNames: readonly string[]): boolean {
+	return propNames.some(
+		(prop) => prop === 'author' || prop === 'creator' || prop === 'publisher' || prop === 'name'
+	);
+}
+
 function readMicrodataElementAttributeValue(
 	tagName: string,
-	attributes: string
+	attributes: string,
+	propNames: readonly string[] = []
 ): string | undefined {
 	const content = readHtmlAttribute(attributes, 'content');
 	if (content !== undefined) return decodeHtmlEntities(content).trim();
@@ -4870,6 +5063,9 @@ function readMicrodataElementAttributeValue(
 	}
 
 	if (tagName === 'a' || tagName === 'area' || tagName === 'link') {
+		if (tagName === 'a' && isAttributionTextAnchorPropList(propNames)) {
+			return undefined;
+		}
 		const href = readHtmlAttribute(attributes, 'href');
 		if (href !== undefined) return decodeHtmlEntities(href).trim();
 	}
@@ -4935,7 +5131,8 @@ function shouldFallbackScopeText(scope: MicrodataScope): boolean {
 	if (
 		rawTypes.some(
 			(type) =>
-				typeof type === 'string' && /^(?:PropertyValue|QuantitativeValue|ListItem)$/i.test(type)
+				typeof type === 'string' &&
+				/^(?:PropertyValue|QuantitativeValue|ListItem|Person|Organization)$/i.test(type)
 		)
 	) {
 		return true;
@@ -4947,6 +5144,9 @@ function shouldFallbackScopeText(scope: MicrodataScope): boolean {
 		scope.propNames.includes('yield') ||
 		scope.propNames.includes('item') ||
 		scope.propNames.includes('servingSize') ||
+		scope.propNames.includes('author') ||
+		scope.propNames.includes('creator') ||
+		scope.propNames.includes('publisher') ||
 		Object.values(STRUCTURED_NUTRITION_FIELDS)
 			.flat()
 			.some((field) => scope.propNames.includes(field))
@@ -4976,9 +5176,13 @@ function finalizeMicrodataRecipeCandidate(
 	return prepared;
 }
 
-function findMicrodataRecipeRecord(
-	html: string
-): { record: Record<string, unknown>; base: ImportedRecipeData } | undefined {
+function findMicrodataRecipeRecord(html: string):
+	| {
+			record: Record<string, unknown>;
+			base: ImportedRecipeData;
+			attribution: StructuredRecipeAttribution;
+	  }
+	| undefined {
 	if (!/itemscope/i.test(html)) return undefined;
 
 	const allScopes: MicrodataScope[] = [];
@@ -5200,7 +5404,11 @@ function findMicrodataRecipeRecord(
 		}
 
 		if (propNames.length > 0 && parentScope) {
-			const immediateValue = readMicrodataElementAttributeValue(token.name, token.attributes);
+			const immediateValue = readMicrodataElementAttributeValue(
+				token.name,
+				token.attributes,
+				propNames
+			);
 			if (immediateValue !== undefined) {
 				addMicrodataProperty(parentScope.record, propNames, immediateValue);
 				if (!isVoid && openElements.length < 2_000) {
@@ -5232,7 +5440,13 @@ function findMicrodataRecipeRecord(
 		if (!isRecipeNode(scope.record)) continue;
 		const prepared = finalizeMicrodataRecipeCandidate(scope.record);
 		const base = normalizeStructuredRecipe(prepared);
-		if (base) return { record: prepared, base };
+		if (base) {
+			return {
+				record: prepared,
+				base,
+				attribution: extractStructuredAttribution(prepared)
+			};
+		}
 	}
 
 	return undefined;

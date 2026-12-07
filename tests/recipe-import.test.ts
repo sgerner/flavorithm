@@ -6915,3 +6915,189 @@ test('POST /api/recipe-import consolidated ChatGPT fallback preserves host vs pe
 		else process.env.FLAVORITHM_HOST_AI_SHARED = prevShared;
 	}
 });
+
+test('importRecipeFromUrl preserves structured sourceName across JSON-LD, @graph, Microdata, truncation, URL rejection, and AI-adapted imports', async () => {
+	// 1. JSON-LD author + og:site_name + case-insensitive duplicate publisher + entity decoding.
+	const jsonLdHtml = `<!doctype html><html><head>
+		<meta property="og:site_name" content="Serious Eats">
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Crispy Smashed Potatoes',
+			author: { '@type': 'Person', name: 'J. Kenji L&#243;pez-Alt' },
+			publisher: { '@type': 'Organization', name: 'serious eats' },
+			recipeYield: '4 servings',
+			totalTime: 'PT45M',
+			recipeIngredient: ['2 lb Yukon Gold potatoes', '3 tbsp olive oil'],
+			recipeInstructions: ['Boil potatoes until tender.', 'Smash and roast until crisp.']
+		})}</script>
+	</head><body></body></html>`;
+
+	const jsonLdDraft = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/smashed-potatoes' },
+		async () => new Response(jsonLdHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(jsonLdDraft.recipe.sourceName, 'J. Kenji López-Alt · Serious Eats');
+
+	// 2. JSON-LD @graph with Recipe before @id targets and WebSite.name fallback when og:site_name is absent.
+	const graphHtml = `<!doctype html><html><head>
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@graph': [
+				{
+					'@type': 'Recipe',
+					name: 'Brown Butter Tart',
+					creator: { '@id': 'https://recipes.example.com/#/schema/person/claire' },
+					publisher: { '@id': 'https://recipes.example.com/#org' },
+					recipeYield: '8 servings',
+					totalTime: 'PT50M',
+					recipeIngredient: ['1 cup flour', '8 tbsp butter'],
+					recipeInstructions: ['Brown the butter.', 'Bake the tart until golden.']
+				},
+				{
+					'@type': 'WebSite',
+					'@id': 'https://recipes.example.com/#website',
+					name: 'Dessert Kitchen'
+				},
+				{
+					'@type': 'Person',
+					'@id': 'https://recipes.example.com/#/schema/person/claire',
+					name: 'Claire Saffitz'
+				},
+				{
+					'@type': 'Organization',
+					'@id': 'https://recipes.example.com/#org',
+					name: 'Test Publisher'
+				}
+			]
+		})}</script>
+	</head><body></body></html>`;
+
+	const graphDraft = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/brown-butter-tart' },
+		async () => new Response(graphHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(graphDraft.recipe.sourceName, 'Claire Saffitz · Dessert Kitchen · Test Publisher');
+
+	// 3. Reject URL-only author, publisher, and og:site_name values cleanly.
+	const urlOnlyHtml = `<!doctype html><html><head>
+		<meta property="og:site_name" content="https://recipes.example.com">
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Simple Broth',
+			author: 'https://recipes.example.com/authors/anon',
+			publisher: { '@type': 'Organization', name: 'http://recipes.example.com/pub' },
+			recipeYield: '4 servings',
+			totalTime: 'PT30M',
+			recipeIngredient: ['4 cups water', '1 tsp salt'],
+			recipeInstructions: ['Simmer water with salt.']
+		})}</script>
+	</head><body></body></html>`;
+
+	const urlOnlyDraft = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/simple-broth' },
+		async () => new Response(urlOnlyHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(urlOnlyDraft.recipe.sourceName, undefined);
+
+	// 4. Truncate combined credits cleanly within 200 characters without trailing separators.
+	const longAuthor = 'A'.repeat(190);
+	const longCreditHtml = `<!doctype html><html><head>
+		<meta property="og:site_name" content="Serious Eats Kitchen">
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Long Credit Soup',
+			author: longAuthor,
+			recipeYield: '4 servings',
+			totalTime: 'PT20M',
+			recipeIngredient: ['2 cups broth', '1 carrot'],
+			recipeInstructions: ['Simmer until tender.']
+		})}</script>
+	</head><body></body></html>`;
+
+	const longCreditDraft = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/long-credit-soup' },
+		async () =>
+			new Response(longCreditHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(longCreditDraft.recipe.sourceName, longAuthor);
+	assert.ok((longCreditDraft.recipe.sourceName?.length ?? 0) <= 200);
+	assert.ok(!longCreditDraft.recipe.sourceName?.endsWith('·'));
+
+	// 5. Microdata visible text for <a itemprop="author"> and nested Organization publisher without itemprop="name".
+	const microdataHtml = `<!doctype html><html><head></head><body>
+		<article itemscope itemtype="https://schema.org/Recipe">
+			<h1 itemprop="name">Herby Roast Chicken</h1>
+			<a itemprop="author" href="https://recipes.example.com/authors/samin">Samin Nosrat</a>
+			<div itemprop="publisher" itemscope itemtype="https://schema.org/Organization">Salt Fat Kitchen</div>
+			<span itemprop="recipeYield">4 servings</span>
+			<meta itemprop="totalTime" content="PT60M">
+			<ul>
+				<li itemprop="recipeIngredient">1 whole chicken</li>
+				<li itemprop="recipeIngredient">2 tbsp kosher salt</li>
+			</ul>
+			<ol>
+				<li itemprop="recipeInstructions">Season chicken and roast until golden.</li>
+			</ol>
+		</article>
+	</body></html>`;
+
+	const microdataDraft = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/roast-chicken' },
+		async () =>
+			new Response(microdataHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(microdataDraft.recipe.sourceName, 'Samin Nosrat · Salt Fat Kitchen');
+
+	// 6. AI-adapted structured import forwards combined author + site attribution to buildCapturedRecipeDraft.
+	const adaptedDraft = await importRecipeFromUrl(
+		{
+			url: 'https://recipes.example.com/smashed-potatoes',
+			adjustments: 'Make it dairy-free',
+			resolveFallback: async () => ({
+				provider: 'openai',
+				model: 'gpt-4.1-mini',
+				apiKey: 'test-key',
+				fetcher: async () =>
+					Response.json({
+						choices: [
+							{
+								message: {
+									content: JSON.stringify({
+										title: 'Crispy Smashed Potatoes (Dairy-Free)',
+										description: 'Crispy olive-oil roasted potatoes.',
+										image: '',
+										time: 45,
+										servings: 4,
+										difficulty: 'Easy',
+										cuisine: 'American',
+										tags: ['potatoes'],
+										ingredients: [
+											{ name: 'Yukon Gold potatoes', quantity: 2, unit: 'lb' },
+											{ name: 'olive oil', quantity: 3, unit: 'tbsp' }
+										],
+										steps: ['Boil potatoes until tender.', 'Smash and roast with olive oil.'],
+										nutrition: {
+											calories: 260,
+											protein: 5,
+											carbs: 38,
+											fat: 10,
+											fiber: 4,
+											sugar: 2,
+											sodium: 180,
+											saturatedFat: 1
+										},
+										assumptions: ['Kept recipe dairy-free with olive oil.']
+									})
+								}
+							}
+						]
+					})
+			})
+		},
+		async () => new Response(jsonLdHtml, { status: 200, headers: { 'content-type': 'text/html' } })
+	);
+	assert.equal(adaptedDraft.recipe.sourceName, 'J. Kenji López-Alt · Serious Eats');
+});
