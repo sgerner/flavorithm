@@ -5,7 +5,7 @@ import {
 	assertSameOrigin,
 	errorResponse
 } from '#lib/server/db.ts';
-import { storeCover } from '#lib/server/recipe-covers.ts';
+import { restoreVerifiedCover, storeCover } from '#lib/server/recipe-covers.ts';
 import { MAX_COVER_BYTES } from '#lib/domain.ts';
 
 export const POST: RequestHandler = async ({ request, locals, url }) => {
@@ -33,9 +33,12 @@ export const POST: RequestHandler = async ({ request, locals, url }) => {
 		} finally {
 			reader.releaseLock();
 		}
-		return Response.json({
-			image: await storeCover(locals.user.householdId, Buffer.concat(chunks), locals.user.id)
-		});
+		const bytes = Buffer.concat(chunks);
+		const expectedCoverId = request.headers.get('x-flavorithm-cover-id')?.trim();
+		const image = expectedCoverId
+			? await restoreVerifiedCover(locals.user.householdId, expectedCoverId, bytes, locals.user.id)
+			: await storeCover(locals.user.householdId, bytes, locals.user.id);
+		return Response.json({ image });
 	} catch (error) {
 		return errorResponse(error);
 	}

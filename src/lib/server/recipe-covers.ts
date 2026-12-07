@@ -2,7 +2,12 @@ import sharp from 'sharp';
 import { createHash } from 'node:crypto';
 import { IDENTITY_MISMATCH_CODE, IDENTITY_MISMATCH_MESSAGE } from '../identity-headers.ts';
 import { ApiError, getDatabase } from './db.ts';
-import { MAX_COVER_BYTES } from '../domain.ts';
+import { COVER_PATH, MAX_COVER_BYTES } from '../domain.ts';
+import type { AppState } from '../types.ts';
+
+const COVER_ID_PATTERN = /^[a-f0-9]{64}$/;
+const COVER_PATH_PREFIX = '/api/recipe-covers/';
+const MAX_HOUSEHOLD_COVER_BYTES = 50_000_000;
 
 const db = getDatabase();
 db.exec(`CREATE TABLE IF NOT EXISTS recipe_covers (
@@ -10,27 +15,12 @@ db.exec(`CREATE TABLE IF NOT EXISTS recipe_covers (
  id TEXT NOT NULL, bytes BLOB NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (household_id, id)
 )`);
 
-export async function storeCover(
+function insertCoverBytes(
 	householdId: string,
+	id: string,
 	bytes: Uint8Array,
 	userId?: string
-): Promise<string> {
-	if (!bytes.length || bytes.length > MAX_COVER_BYTES)
-		throw new ApiError(413, 'Cover photo is too large.');
-	try {
-		const image = sharp(bytes, { limitInputPixels: 40_000_000, failOn: 'warning' });
-		const metadata = await image.metadata();
-		if (metadata.format !== 'jpeg') throw new Error('Invalid JPEG');
-		bytes = await image
-			.rotate()
-			.resize({ width: 1200, height: 1200, fit: 'inside', withoutEnlargement: true })
-			.jpeg({ quality: 80 })
-			.toBuffer();
-	} catch {
-		throw new ApiError(400, 'Could not read this JPEG photo.');
-	}
-	if (bytes.length > MAX_COVER_BYTES) throw new ApiError(413, 'Cover photo is too large.');
-	const id = createHash('sha256').update(bytes).digest('hex');
+): string {
 	const now = Date.now();
 	db.exec('BEGIN IMMEDIATE');
 	try {
@@ -62,7 +52,7 @@ export async function storeCover(
 					'SELECT COALESCE(SUM(length(bytes)), 0) AS total FROM recipe_covers WHERE household_id = ?'
 				)
 				.get(householdId) as { total: number };
-			if (usage.total + bytes.length > 50_000_000)
+			if (usage.total + bytes.length > MAX_HOUSEHOLD_COVER_BYTES)
 				throw new ApiError(413, 'This household has reached its cover photo storage limit.');
 			db.prepare(
 				'INSERT INTO recipe_covers (household_id, id, bytes, created_at) VALUES (?, ?, ?, ?)'
@@ -73,7 +63,74 @@ export async function storeCover(
 		db.exec('ROLLBACK');
 		throw error;
 	}
-	return `/api/recipe-covers/${id}`;
+	return `${COVER_PATH_PREFIX}${id}`;
+}
+
+export async function storeCover(
+	householdId: string,
+	bytes: Uint8Array,
+	userId?: string
+): Promise<string> {
+	if (!bytes.length || bytes.length > MAX_COVER_BYTES)
+		throw new ApiError(413, 'Cover photo is too large.');
+	try {
+		const image = sharp(bytes, { limitInputPixels: 40_000_000, failOn: 'warning' });
+		const metadata = await image.metadata();
+		if (metadata.format !== 'jpeg') throw new Error('Invalid JPEG');
+		bytes = await image
+			.rotate()
+			.resize({ width: 1200, height: 1200, fit: 'inside', withoutEnlargement: true })
+			.jpeg({ quality: 80 })
+			.toBuffer();
+	} catch {
+		throw new ApiError(400, 'Could not read this JPEG photo.');
+	}
+	if (bytes.length > MAX_COVER_BYTES) throw new ApiError(413, 'Cover photo is too large.');
+	const id = createHash('sha256').update(bytes).digest('hex');
+	return insertCoverBytes(householdId, id, bytes, userId);
+}
+
+/**
+ * Restore a previously exported JPEG cover photo verbatim without lossy re-compression,
+ * verifying both its SHA-256 content ID and JPEG integrity before storing.
+ */
+export async function restoreVerifiedCover(
+	householdId: string,
+	expectedId: string,
+	bytes: Uint8Array,
+	userId?: string
+): Promise<string> {
+	const normalizedId = expectedId.trim().toLowerCase();
+	if (!COVER_ID_PATTERN.test(normalizedId)) {
+		throw new ApiError(400, 'Invalid cover photo identifier.');
+	}
+	if (!bytes.length) {
+		throw new ApiError(400, 'A photo is required.');
+	}
+	if (bytes.length > MAX_COVER_BYTES) {
+		throw new ApiError(413, 'Cover photo is too large.');
+	}
+	const actualId = createHash('sha256').update(bytes).digest('hex');
+	if (actualId !== normalizedId) {
+		throw new ApiError(400, 'Cover photo checksum does not match its identifier.');
+	}
+	try {
+		const image = sharp(bytes, { limitInputPixels: 40_000_000, failOn: 'warning' });
+		const metadata = await image.metadata();
+		if (
+			metadata.format !== 'jpeg' ||
+			!metadata.width ||
+			!metadata.height ||
+			metadata.width <= 0 ||
+			metadata.height <= 0
+		) {
+			throw new Error('Invalid JPEG');
+		}
+		await image.stats();
+	} catch {
+		throw new ApiError(400, 'Could not read this JPEG photo.');
+	}
+	return insertCoverBytes(householdId, normalizedId, bytes, userId);
 }
 
 export function readCover(householdId: string, id: string): Uint8Array | undefined {
@@ -81,4 +138,29 @@ export function readCover(householdId: string, id: string): Uint8Array | undefin
 		.prepare('SELECT bytes FROM recipe_covers WHERE household_id = ? AND id = ?')
 		.get(householdId, id) as { bytes: Uint8Array } | undefined;
 	return row?.bytes;
+}
+
+/**
+ * Read all household cover blobs referenced by `state.recipes` as base64-encoded JPEGs keyed by
+ * their 64-character SHA-256 ID.
+ */
+export function readCoversForState(
+	householdId: string,
+	state: Pick<AppState, 'recipes'> | null | undefined
+): Record<string, string> {
+	const covers: Record<string, string> = {};
+	if (!state || !Array.isArray(state.recipes)) return covers;
+	const seen = new Set<string>();
+	for (const recipe of state.recipes) {
+		const image = recipe?.image;
+		if (typeof image !== 'string' || !COVER_PATH.test(image)) continue;
+		const id = image.slice(COVER_PATH_PREFIX.length);
+		if (seen.has(id)) continue;
+		seen.add(id);
+		const bytes = readCover(householdId, id);
+		if (bytes && bytes.length > 0 && bytes.length <= MAX_COVER_BYTES) {
+			covers[id] = Buffer.from(bytes).toString('base64');
+		}
+	}
+	return covers;
 }
