@@ -1,7 +1,11 @@
 import { z } from 'zod';
 import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { COVER_PATH, MAX_RECIPES } from '#lib/domain.ts';
-import { normalizeRecipeTagLabel, normalizeRecipeTagMatchKey } from '#lib/recipe-draft.ts';
+import {
+	normalizePinnedTags,
+	normalizeRecipeTagLabel,
+	normalizeRecipeTagMatchKey
+} from '#lib/recipe-draft.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -235,21 +239,7 @@ export const preferencesSchema = z
 			);
 		}
 
-		let pinnedTags: string[] | undefined;
-		if (raw.pinnedTags && raw.pinnedTags.length > 0) {
-			const seen = new Set<string>();
-			const deduped: string[] = [];
-			for (const entry of raw.pinnedTags) {
-				const normalized = normalizeRecipeTagLabel(entry);
-				if (!normalized || normalized.length > 60) continue;
-				const key = normalizeRecipeTagMatchKey(normalized) || normalized.toLowerCase();
-				if (seen.has(key)) continue;
-				seen.add(key);
-				deduped.push(normalized);
-				if (deduped.length >= 24) break;
-			}
-			if (deduped.length > 0) pinnedTags = deduped;
-		}
+		const pinnedTags = normalizePinnedTags(raw.pinnedTags);
 
 		return {
 			diet: raw.diet,
