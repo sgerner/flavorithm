@@ -340,7 +340,7 @@ export const ButlerCommandSchema = z.discriminatedUnion('type', [
 			id: id.describe('ID of the completed scheduled meal in kitchen.meals to reopen as planned.')
 		})
 		.describe(
-			'Reopen a completed scheduled meal back onto the meal plan without changing pantry stock.'
+			'Reopen a completed scheduled meal back onto the meal plan and restore any recorded pantry deductions and retired checked purchases.'
 		),
 	z.object({ type: z.literal('shopping.upsert'), item: shopping }),
 	z.object({ type: z.literal('shopping.delete'), id }),
@@ -997,10 +997,13 @@ export function applyButlerCommands(
 					);
 				}
 				const dates = previous ? [previous.date, command.meal.date] : [command.meal.date];
-				if (!previous?.completedAt) {
+				if (!previous?.completedAt || command.meal.recipeId === undefined) {
+					recordShoppingScopes(state);
 					recordAffectedDates(dates);
 				}
+				const beforePantry = state.pantry;
 				state = upsertMeal(state, command.meal, safeNow);
+				if (state.pantry !== beforePantry) pantryChanged = true;
 				pruneExplicitDeletedShopping();
 				recordShoppingScopes(state);
 				break;
@@ -1029,7 +1032,10 @@ export function applyButlerCommands(
 					recordShoppingScopes(state);
 					recordAffectedDates([targetMeal.date]);
 				}
+				const beforePantry = state.pantry;
 				state = reopenMeal(state, command.id, safeNow);
+				if (state.pantry !== beforePantry) pantryChanged = true;
+				pruneExplicitDeletedShopping();
 				recordShoppingScopes(state);
 				break;
 			}
