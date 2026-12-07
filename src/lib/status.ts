@@ -99,16 +99,32 @@ export function formatShoppingStatus(
 	totalCount: number,
 	checkedCount: number,
 	filter: string,
-	sourceLabel?: string
+	sourceLabel?: string,
+	hasQuery = false
 ): string {
 	const cleanSource = sourceLabel?.trim();
 	if (totalCount === 0) {
 		return 'Your shopping list is empty.';
 	}
 	if (visibleCount === 0) {
+		if (hasQuery) {
+			return cleanSource
+				? `No matching shopping items in ${cleanSource}. Try another search.`
+				: 'No matching shopping items. Try another search.';
+		}
 		return cleanSource
 			? `All ${checkedCount} ${checkedCount === 1 ? 'item' : 'items'} purchased in ${cleanSource}.`
 			: `All ${checkedCount} ${checkedCount === 1 ? 'item' : 'items'} purchased.`;
+	}
+	if (hasQuery) {
+		if (filter === 'unpurchased') {
+			return cleanSource
+				? `${visibleCount} matching unpurchased ${visibleCount === 1 ? 'item' : 'items'} shown for ${cleanSource}.`
+				: `${visibleCount} matching unpurchased ${visibleCount === 1 ? 'item' : 'items'} shown.`;
+		}
+		return cleanSource
+			? `${visibleCount} matching shopping ${visibleCount === 1 ? 'item' : 'items'} shown for ${cleanSource}.`
+			: `${visibleCount} matching shopping ${visibleCount === 1 ? 'item' : 'items'} shown.`;
 	}
 	if (filter === 'unpurchased') {
 		return cleanSource

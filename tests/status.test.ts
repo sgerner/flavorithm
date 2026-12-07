@@ -334,6 +334,22 @@ test('formats recipe, pantry, online search, and Undo status messages clearly', 
 		formatShoppingStatus(3, 3, 1, 'all', 'Added by you'),
 		'3 shopping items shown for Added by you.'
 	);
+	assert.equal(
+		formatShoppingStatus(0, 4, 1, 'all', undefined, true),
+		'No matching shopping items. Try another search.'
+	);
+	assert.equal(
+		formatShoppingStatus(0, 4, 1, 'unpurchased', 'Week of Dec 7', true),
+		'No matching shopping items in Week of Dec 7. Try another search.'
+	);
+	assert.equal(
+		formatShoppingStatus(2, 4, 1, 'all', undefined, true),
+		'2 matching shopping items shown.'
+	);
+	assert.equal(
+		formatShoppingStatus(1, 4, 1, 'unpurchased', 'Week of Dec 7', true),
+		'1 matching unpurchased item shown for Week of Dec 7.'
+	);
 
 	assert.equal(
 		formatWebSearchStatus(0),

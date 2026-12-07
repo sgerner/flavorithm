@@ -7,6 +7,7 @@
 		Check,
 		Mic,
 		Plus,
+		Search,
 		Share2,
 		ShoppingBasket,
 		X
@@ -40,12 +41,14 @@
 		resolveShoppingFilter,
 		restoreShoppingItem,
 		setShoppingItemChecked,
+		sortShoppingItems,
 		validateShoppingDateRange,
 		type MealPlanScopeBarState,
 		type ShoppingDishLink,
 		type ShoppingFilter,
 		type ShoppingItemAttribution,
 		type ShoppingItemSnapshot,
+		type ShoppingSort,
 		type ShoppingSourceScopeOption
 	} from '#lib/kitchen-workflows.ts';
 	import {
@@ -54,6 +57,7 @@
 		commitShoppingDraft,
 		commitShoppingNoteDraft,
 		resolveNextSurvivingRowId,
+		SHOPPING_SORT_OPTIONS,
 		shoppingFocusSelectors,
 		shoppingProgressPercent,
 		shoppingSourceLabel,
@@ -68,6 +72,9 @@
 	let {
 		kitchen = $bindable<AppState>(),
 		shoppingFilter = $bindable<ShoppingFilter>('all'),
+		shoppingQuery = $bindable(''),
+		shoppingSort = $bindable<ShoppingSort>('unpurchased-first'),
+		pinnedShoppingRow = $bindable<{ id: string; index: number } | null>(null),
 		shoppingText = $bindable(''),
 		shoppingVoiceInput = $bindable(false),
 		shoppingMicButton = $bindable<HTMLButtonElement | undefined>(undefined),
@@ -128,6 +135,9 @@
 	}: {
 		kitchen: AppState;
 		shoppingFilter?: ShoppingFilter;
+		shoppingQuery?: string;
+		shoppingSort?: ShoppingSort;
+		pinnedShoppingRow?: { id: string; index: number } | null;
 		shoppingText?: string;
 		shoppingVoiceInput?: boolean;
 		shoppingMicButton?: HTMLButtonElement | undefined;
@@ -157,7 +167,7 @@
 		voiceSession?: Snippet;
 		commitInlineEdits: () => void;
 		notify: (message: string, undo?: () => void) => void;
-		onAnnounceFilter?: () => void;
+		onAnnounceFilter?: (debounced?: boolean) => void;
 		onExportList: () => void;
 		onDictateShopping: () => void;
 		onMovePurchasedToPantry: () => void;
@@ -207,19 +217,32 @@
 	let scopedCheckedCount = $derived(
 		scopedCheckedCountInput ?? scopedItems.length - scopedRemainingCount
 	);
+	let recipesById = $derived(new Map(kitchen.recipes.map((recipe) => [recipe.id, recipe])));
+	let attributionIndex = $derived(
+		createShoppingAttributionIndex(kitchen.shopping, recipesById, kitchen.meals)
+	);
+	let activePinnedIds = $derived([editingShoppingId, editingShoppingNoteId].filter(Boolean));
+	let hasShoppingQuery = $derived(shoppingQuery.trim().length > 0);
+	let computedVisibleShopping = $derived(
+		sortShoppingItems(
+			filterShoppingItems(kitchen.shopping, shoppingFilter, shoppingSourceFilter, {
+				query: shoppingQuery,
+				recipesById,
+				meals: kitchen.meals,
+				attributionIndex,
+				pinnedIds: activePinnedIds
+			}),
+			shoppingSort,
+			{ pinnedRow: pinnedShoppingRow }
+		)
+	);
 	let visibleShopping = $derived(
-		filterShoppingItems(kitchen.shopping, shoppingFilter, shoppingSourceFilter)
+		visibleShoppingRows ? visibleShoppingRows.map((row) => row.item) : computedVisibleShopping
 	);
 	let visibleRows = $derived.by(() => {
 		if (visibleShoppingRows) return visibleShoppingRows;
-		const recipesById = new Map(kitchen.recipes.map((recipe) => [recipe.id, recipe]));
-		const attributionIndex = createShoppingAttributionIndex(
-			kitchen.shopping,
-			recipesById,
-			kitchen.meals
-		);
 		const nextDishLabel = createLabelDisambiguator();
-		return visibleShopping.map((item) => {
+		return computedVisibleShopping.map((item) => {
 			const attribution = deriveShoppingItemAttribution(
 				item,
 				recipesById,
@@ -308,6 +331,7 @@
 		editingShoppingId = '';
 		editingShoppingDraft = null;
 		editingShoppingSnapshot = null;
+		if (!editingShoppingNoteId) pinnedShoppingRow = null;
 	}
 
 	function applyShoppingNoteEdit(item: AppState['shopping'][number]) {
@@ -318,6 +342,27 @@
 		editingShoppingNoteId = '';
 		editingShoppingNoteDraft = null;
 		editingShoppingNoteSnapshot = null;
+		if (!editingShoppingId) pinnedShoppingRow = null;
+	}
+
+	function capturePinnedShoppingRow(itemId: string) {
+		if (pinnedShoppingRow?.id === itemId) return;
+		const index = visibleShopping.findIndex((entry) => entry.id === itemId);
+		pinnedShoppingRow = index >= 0 ? { id: itemId, index } : null;
+	}
+
+	function computeSurvivingShoppingIds(): string[] {
+		const pinnedIds = [editingShoppingId, editingShoppingNoteId].filter(Boolean);
+		const filtered = filterShoppingItems(kitchen.shopping, shoppingFilter, shoppingSourceFilter, {
+			query: shoppingQuery,
+			recipesById,
+			meals: kitchen.meals,
+			attributionIndex,
+			pinnedIds
+		});
+		return sortShoppingItems(filtered, shoppingSort, { pinnedRow: pinnedShoppingRow }).map(
+			(entry) => entry.id
+		);
 	}
 
 	function activeFocusDoc() {
@@ -332,9 +377,12 @@
 			await onStartEdit(item, field);
 			return;
 		}
+		capturePinnedShoppingRow(item.id);
 		if (editingShoppingNoteId) {
 			commitShoppingNoteDraft(kitchen.shopping, editingShoppingNoteId, editingShoppingNoteDraft);
-			clearEditingShoppingNoteState();
+			editingShoppingNoteId = '';
+			editingShoppingNoteDraft = null;
+			editingShoppingNoteSnapshot = null;
 		}
 		const switched = switchShoppingDraft(
 			kitchen.shopping,
@@ -357,9 +405,12 @@
 			await onStartEditNote(item);
 			return;
 		}
+		capturePinnedShoppingRow(item.id);
 		if (editingShoppingId) {
 			commitShoppingDraft(kitchen.shopping, editingShoppingId, editingShoppingDraft);
-			clearEditingShoppingState();
+			editingShoppingId = '';
+			editingShoppingDraft = null;
+			editingShoppingSnapshot = null;
 		}
 		const switched = switchShoppingNoteDraft(
 			kitchen.shopping,
@@ -453,9 +504,7 @@
 			clearEditingShoppingNoteState();
 		}
 		if (!willUnmount) return;
-		const survivingIds = filterShoppingItems(kitchen.shopping, shoppingFilter).map(
-			(entry) => entry.id
-		);
+		const survivingIds = computeSurvivingShoppingIds();
 		const nextRowId = resolveNextSurvivingRowId(previousIds, item.id, survivingIds);
 		await tick();
 		focusFirstMatching(shoppingFocusSelectors(nextRowId, 'check'), activeFocusDoc());
@@ -479,6 +528,7 @@
 		)
 			clearEditingShoppingNoteState();
 		shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
+		if (kitchen.shopping.length === 0 && shoppingQuery) shoppingQuery = '';
 		notify(`${item.name} removed.`, () => {
 			if (editingShoppingId === removed.id) clearEditingShoppingState();
 			if (editingShoppingNoteId === removed.id) clearEditingShoppingNoteState();
@@ -492,9 +542,7 @@
 				clearEditingShoppingNoteState();
 			shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 		});
-		const survivingIds = filterShoppingItems(kitchen.shopping, shoppingFilter).map(
-			(entry) => entry.id
-		);
+		const survivingIds = computeSurvivingShoppingIds();
 		const nextRowId = resolveNextSurvivingRowId(previousIds, removed.id, survivingIds);
 		await tick();
 		focusFirstMatching(shoppingFocusSelectors(nextRowId, 'remove'), activeFocusDoc());
@@ -519,9 +567,7 @@
 		await tick();
 		const doc = activeFocusDoc();
 		if (hasLostFocus(doc)) {
-			const survivingIds = filterShoppingItems(kitchen.shopping, shoppingFilter).map(
-				(entry) => entry.id
-			);
+			const survivingIds = computeSurvivingShoppingIds();
 			focusFirstMatching(shoppingFocusSelectors(survivingIds[0] ?? null, 'check'), doc);
 		}
 	}
@@ -569,6 +615,38 @@
 				aria-valuenow={checkedCount}
 			>
 				<span style={`width:${progressPercent}%`}></span>
+			</div>
+			<div class="shopping-search-bar">
+				<div class="search-box shopping-search" class:has-clear={shoppingQuery.length > 0}>
+					<Search size={17} aria-hidden="true" /><input
+						type="search"
+						aria-label="Search shopping list"
+						placeholder="Search shopping list"
+						bind:value={shoppingQuery}
+						oninput={() => onAnnounceFilter?.(true)}
+					/>{#if shoppingQuery}<button
+							type="button"
+							class="search-clear"
+							aria-label="Clear search"
+							use:focusHandoff={{ within: '.search-box', target: 'input' }}
+							onclick={() => {
+								shoppingQuery = '';
+								onAnnounceFilter?.();
+							}}><X size={16} aria-hidden="true" /></button
+						>{/if}
+				</div>
+				<div class="shopping-sort">
+					<label class="shopping-sort-label" for="shopping-sort-select">Sort by</label><select
+						id="shopping-sort-select"
+						class="shopping-sort-select"
+						bind:value={shoppingSort}
+						onchange={() => onAnnounceFilter?.()}
+					>
+						{#each SHOPPING_SORT_OPTIONS as option (option.id)}<option value={option.id}
+								>{option.label}</option
+							>{/each}
+					</select>
+				</div>
 			</div>
 			<div class="shopping-filter-bar">
 				<div class="shopping-filters" role="group" aria-label="Filter shopping list">
@@ -800,7 +878,7 @@
 						row: '.shopping-row',
 						target: '.check-box',
 						fallback:
-							'[data-shopping-complete-transfer], [data-shopping-browse], [data-shopping-quick-add]'
+							'[data-shopping-reset-search], [data-shopping-complete-transfer], [data-shopping-browse], [data-shopping-quick-add]'
 					}}
 					onclick={() => void toggleShoppingItemChecked(item)}
 					>{#if item.checked}<Check size={16} />{/if}</button
@@ -1012,7 +1090,7 @@
 							row: '.shopping-row',
 							target: '[data-shopping-edit], :scope > .icon-button',
 							fallback:
-								'[data-shopping-complete-transfer], [data-shopping-browse], [data-shopping-quick-add]'
+								'[data-shopping-reset-search], [data-shopping-complete-transfer], [data-shopping-browse], [data-shopping-quick-add]'
 						}}
 						onclick={() => void removeShoppingItem(item)}><X size={15} /></button
 					>
@@ -1024,19 +1102,40 @@
 				<button class="secondary" data-shopping-browse onclick={onBrowseRecipes}
 					>Browse recipes <ArrowRight size={16} /></button
 				>
-			</div>{:else if !visibleShopping.length}<div class="shopping-complete">
-				<p>
-					<Check size={16} />All {shoppingSourceFilter !== 'all'
-						? scopedCheckedCount
-						: checkedCount}
-					{(shoppingSourceFilter !== 'all' ? scopedCheckedCount : checkedCount) === 1
-						? 'item'
-						: 'items'} purchased{shoppingSourceFilter !== 'all' && activeSourceOption
-						? ` in ${activeSourceOption.shortLabel}`
-						: ''}.
-				</p>
-				{@render shoppingTransferButton(false, true)}
-			</div>{/if}
+			</div>{:else if !visibleShopping.length}{#if hasShoppingQuery}<div
+					class="empty-state filtered-shopping-empty"
+				>
+					<Search size={34} aria-hidden="true" />
+					<h2>No matching shopping items</h2>
+					<p>Try another search or reset to see your shopping list.</p>
+					<button
+						type="button"
+						class="secondary"
+						data-shopping-reset-search
+						use:focusHandoff={{
+							target: '.shopping-search input, .shopping-filters button.active',
+							fallback: '#kitchen-content'
+						}}
+						onclick={() => {
+							shoppingQuery = '';
+							onAnnounceFilter?.();
+						}}>Reset search</button
+					>
+				</div>{:else if scopedItems.length > 0 && scopedRemainingCount === 0}<div
+					class="shopping-complete"
+				>
+					<p>
+						<Check size={16} />All {shoppingSourceFilter !== 'all'
+							? scopedCheckedCount
+							: checkedCount}
+						{(shoppingSourceFilter !== 'all' ? scopedCheckedCount : checkedCount) === 1
+							? 'item'
+							: 'items'} purchased{shoppingSourceFilter !== 'all' && activeSourceOption
+							? ` in ${activeSourceOption.shortLabel}`
+							: ''}.
+					</p>
+					{@render shoppingTransferButton(false, true)}
+				</div>{/if}{/if}
 		{#if visibleShopping.length}{@render shoppingTransferButton(true)}{/if}
 	</div>
 </div>
@@ -1096,6 +1195,47 @@
 	}
 	.shopping-scope-range-panel {
 		margin: 0 0 12px;
+	}
+	.shopping-search-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		flex-wrap: wrap;
+		margin: 0 0 10px;
+		min-width: 0;
+	}
+	.shopping-search {
+		flex: 1 1 220px;
+		max-width: 320px;
+		min-height: 44px;
+	}
+	.shopping-search input {
+		flex: 1 1 auto;
+		width: 100%;
+		min-width: 0;
+		font-size: 14px;
+		padding: 9px 10px;
+	}
+	.shopping-sort {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+	.shopping-sort-label {
+		font-size: 13px;
+		font-weight: 500;
+		color: var(--muted);
+		white-space: nowrap;
+	}
+	.shopping-sort-select {
+		min-height: 44px;
+		min-width: 170px;
+		padding: 8px 12px;
+		font-size: 14px;
+		color: var(--ink);
+		background: var(--surface);
+		border: 1px solid var(--control-border);
 	}
 	.shopping-filter-bar {
 		display: flex;
@@ -1324,6 +1464,23 @@
 		.shopping-scope-picker-toggle {
 			min-height: 44px;
 		}
+		.shopping-search {
+			max-width: none;
+			width: 100%;
+		}
+		.shopping-search input {
+			font-size: 16px;
+		}
+		.shopping-sort {
+			width: 100%;
+			justify-content: space-between;
+		}
+		.shopping-sort-select {
+			flex: 1 1 auto;
+			min-height: 44px;
+			min-width: 44px;
+			font-size: 16px;
+		}
 		.shopping-filter-bar {
 			flex-direction: column;
 			align-items: stretch;
@@ -1369,6 +1526,11 @@
 		}
 	}
 	@media (pointer: coarse) {
+		.shopping-search input,
+		.shopping-sort-select {
+			min-height: 44px;
+			font-size: 16px;
+		}
 		.shopping-dish-link {
 			display: inline-flex;
 			align-items: center;
