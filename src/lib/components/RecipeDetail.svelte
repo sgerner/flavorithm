@@ -90,6 +90,8 @@
 		applyNutrition,
 		discardNutrition,
 		initialServings,
+		scheduledMeal = null,
+		onreopen,
 		focusRating = false,
 		preferences,
 		returnFocus,
@@ -124,6 +126,13 @@
 		applyNutrition?: () => void;
 		discardNutrition?: () => void;
 		initialServings?: number;
+		scheduledMeal?: {
+			label: string;
+			cookedLabel?: string;
+			canReopen?: boolean;
+			reopenLabel?: string;
+		} | null;
+		onreopen?: () => void;
 		focusRating?: boolean;
 		preferences?: Pick<Preferences, 'diet' | 'allergies'>;
 		returnFocus?: FocusTrapOptions['returnFocus'];
@@ -451,6 +460,20 @@
 				{#if !canAddMoreTags}<p class="field-help detail-tag-limit">
 						Up to {MAX_DRAFT_UI_TAGS} tags can be applied from the quick editor.
 					</p>{/if}
+			</div>{/if}
+		{#if scheduledMeal}<div class="detail-scheduled-strip">
+				<div class="detail-scheduled-copy">
+					<span class="detail-scheduled-label">{scheduledMeal.label}</span
+					>{#if scheduledMeal.cookedLabel}<span class="detail-scheduled-badge"
+							>{scheduledMeal.cookedLabel}</span
+						>{/if}
+				</div>
+				{#if scheduledMeal.canReopen && onreopen}<button
+						type="button"
+						class="secondary detail-reopen-button"
+						aria-label={scheduledMeal.reopenLabel}
+						onclick={() => onreopen()}>Reopen</button
+					>{/if}
 			</div>{/if}
 		<div class="detail-actions">
 			<button
@@ -843,6 +866,40 @@
 	.detail-actions {
 		flex-wrap: wrap;
 		align-items: center;
+	}
+	.detail-scheduled-strip {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px 14px;
+		margin-top: 16px;
+		padding: 10px 14px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+	}
+	.detail-scheduled-copy {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 6px 10px;
+		min-width: 0;
+	}
+	.detail-scheduled-label {
+		font-size: 13px;
+		color: var(--muted);
+	}
+	.detail-scheduled-badge {
+		font-size: 12px;
+		font-weight: 600;
+		color: var(--ink);
+	}
+	.detail-reopen-button {
+		min-width: 44px;
+		min-height: 44px;
+		padding: 6px 12px;
+		font-size: 13px;
+		white-space: nowrap;
 	}
 	.detail-tags-bar {
 		display: flex;

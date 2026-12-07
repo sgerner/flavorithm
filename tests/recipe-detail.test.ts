@@ -522,6 +522,33 @@ test('RecipeDetail Nutrition facts tab renders Cancel while busy and stages curr
 	assert.match(browseHtml, /Edit tags<\/button>/);
 	assert.match(browseHtml, /aria-pressed="true"[^>]*>weeknight<\/button>/);
 	assert.match(browseHtml, /aria-pressed="false"[^>]*>pasta<\/button>/);
+
+	// Scheduled slot strip renders above detail-actions with cooked status and Reopen button
+	const scheduledHtml = render(RecipeDetailServer, {
+		props: {
+			...baseProps,
+			tab: 'recipe' as const,
+			busy: false,
+			scheduledMeal: {
+				label: 'Scheduled · Tue, Dec 8 · Dinner · 2 servings',
+				cookedLabel: 'Cooked Dec 8',
+				canReopen: true,
+				reopenLabel: 'Reopen Lemon Herb Pasta Dinner 2026-12-08'
+			},
+			onreopen: () => {}
+		}
+	}).body;
+	const stripIdx = scheduledHtml.indexOf('class="detail-scheduled-strip');
+	const actionsIdx = scheduledHtml.indexOf('class="detail-actions');
+	assert.notEqual(stripIdx, -1, 'expected scheduled slot strip');
+	assert.notEqual(actionsIdx, -1, 'expected detail-actions');
+	assert.ok(stripIdx < actionsIdx, 'expected scheduled slot strip above detail-actions');
+	assert.ok(scheduledHtml.includes('Scheduled · Tue, Dec 8 · Dinner · 2 servings'));
+	assert.ok(scheduledHtml.includes('Cooked Dec 8'));
+	assert.match(
+		scheduledHtml,
+		/<button[^>]*class="secondary detail-reopen-button[^"]*"[^>]*aria-label="Reopen Lemon Herb Pasta Dinner 2026-12-08"[^>]*>Reopen<\/button>/
+	);
 });
 
 test('RecipeDetail inline Edit tags resolves canonical variants and dismisses on Escape before closing dialog, and RecipeImport/RecipeEditor render searchable tag suggestions', () => {

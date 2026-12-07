@@ -604,6 +604,7 @@ test('settings, onboarding, resumeDialog, and identity reset helpers preserve or
 	// Account, household, and freshKitchen reset helper clears all transient recipe state.
 	assert.deepEqual(clearRecipeSubflowState(), {
 		selectedId: null,
+		selectedMealId: null,
 		selectedMealServings: undefined,
 		editingRecipe: null,
 		editingRecipeMode: 'edit',
