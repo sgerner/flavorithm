@@ -11131,3 +11131,191 @@ test('shopForScope, resolvePlannerDefaultShoppingWindow, checked-only unlock, an
 		'Nov 29 to Dec 3'
 	);
 });
+
+test('scaleWeekPlannedMeals batch-updates uncompleted recipe meals in a Monday-Sunday week, skips cooked and note entries, promotes samples, and refreshes active shopping scopes', () => {
+	const now = new Date('2026-12-01T12:00:00.000Z');
+	const pasta = recipe({
+		id: 'pasta',
+		title: 'Lemon Pasta',
+		servings: 2,
+		ingredients: [{ name: 'spaghetti', quantity: 200, unit: 'g' }]
+	});
+	const tacos = recipe({
+		id: 'tacos',
+		title: 'Black Bean Tacos',
+		servings: 2,
+		ingredients: [{ name: 'black beans', quantity: 1, unit: 'can' }]
+	});
+
+	let current = state({
+		recipes: [pasta, tacos],
+		pantry: [{ id: 'p-pasta', name: 'spaghetti', quantity: 100, unit: 'g', category: 'Pantry' }],
+		meals: [
+			{
+				id: 'm-mon-sample',
+				date: '2026-11-30',
+				slot: 'Dinner',
+				recipeId: 'pasta',
+				servings: 2,
+				sample: true
+			},
+			{
+				id: 'm-wed-already-4',
+				date: '2026-12-02',
+				slot: 'Lunch',
+				recipeId: 'tacos',
+				servings: 4,
+				sample: true
+			},
+			{
+				id: 'm-thu-tacos',
+				date: '2026-12-03',
+				slot: 'Dinner',
+				recipeId: 'tacos',
+				servings: 2
+			},
+			{
+				id: 'm-fri-cooked',
+				date: '2026-12-04',
+				slot: 'Dinner',
+				recipeId: 'pasta',
+				servings: 2,
+				completedAt: '2026-12-04T19:00:00.000Z'
+			},
+			{
+				id: 'm-sat-note',
+				date: '2026-12-05',
+				slot: 'Dinner',
+				note: 'Thai takeout'
+			},
+			{
+				id: 'm-next-week',
+				date: '2026-12-07',
+				slot: 'Dinner',
+				recipeId: 'pasta',
+				servings: 2
+			}
+		],
+		shopping: []
+	});
+
+	current = workflowsMod.refreshWeekShopping(current, '2026-11-30', now);
+	// Before scaling: pasta (2 servings = 200g - 100g pantry = 100g), tacos (4 + 2 = 6 servings = 3 cans)
+	assert.equal(
+		current.shopping.find((i) => i.sourceKey === 'week:2026-11-30' && i.name === 'spaghetti')
+			?.quantity,
+		100
+	);
+	assert.equal(
+		current.shopping.find((i) => i.sourceKey === 'week:2026-11-30' && i.name === 'black beans')
+			?.quantity,
+		3
+	);
+
+	// Reject out-of-range servings (< 1, > 24, fractional) and non-Monday week bounds
+	assert.equal(
+		workflowsMod.scaleWeekPlannedMeals(current, { weekStart: '2026-11-30', servings: 0 }, now)
+			.status,
+		'invalid-servings'
+	);
+	assert.equal(
+		workflowsMod.scaleWeekPlannedMeals(current, { weekStart: '2026-11-30', servings: 25 }, now)
+			.status,
+		'invalid-servings'
+	);
+	assert.equal(
+		workflowsMod.scaleWeekPlannedMeals(current, { weekStart: '2026-11-30', servings: 2.5 }, now)
+			.status,
+		'invalid-servings'
+	);
+	assert.equal(
+		workflowsMod.scaleWeekPlannedMeals(current, { weekStart: '2026-12-01', servings: 4 }, now)
+			.status,
+		'invalid-week'
+	);
+	assert.equal(
+		workflowsMod.scaleWeekPlannedMeals(
+			current,
+			{ weekStart: '2026-11-30', weekEnd: '2026-12-05', servings: 4 },
+			now
+		).status,
+		'invalid-week'
+	);
+
+	// Batch scale visible week 2026-11-30..2026-12-06 to 4 servings
+	const scaled = workflowsMod.scaleWeekPlannedMeals(
+		current,
+		{ weekStart: '2026-11-30', weekEnd: '2026-12-06', servings: 4 },
+		now
+	);
+	assert.equal(scaled.status, 'updated');
+	assert.equal(scaled.totalEligible, 3);
+	assert.equal(scaled.updatedCount, 2);
+	assert.deepEqual(scaled.mutatedDates, ['2026-11-30', '2026-12-03']);
+
+	const byId = new Map(scaled.state.meals.map((meal) => [meal.id, meal]));
+	// Mutated sample meal was promoted (sample flag removed) and scaled to 4
+	assert.equal(byId.get('m-mon-sample')?.servings, 4);
+	assert.equal(byId.get('m-mon-sample')?.sample, undefined);
+	// Already-at-4 sample meal was left untouched so three-way Undo only diffs mutated entities
+	assert.equal(byId.get('m-wed-already-4')?.servings, 4);
+	assert.equal(byId.get('m-wed-already-4')?.sample, true);
+	// Other uncompleted recipe meal in week scaled to 4
+	assert.equal(byId.get('m-thu-tacos')?.servings, 4);
+	// Cooked meal, note-only meal, and next-week meal remained completely unchanged
+	assert.equal(byId.get('m-fri-cooked')?.servings, 2);
+	assert.equal(byId.get('m-sat-note')?.servings, undefined);
+	assert.equal(byId.get('m-sat-note')?.note, 'Thai takeout');
+	assert.equal(byId.get('m-next-week')?.servings, 2);
+
+	// Active week:2026-11-30 shopping quantities updated: pasta (4 servings = 400g - 100g = 300g), tacos (4 + 4 = 8 servings = 4 cans)
+	assert.equal(
+		scaled.state.shopping.find((i) => i.sourceKey === 'week:2026-11-30' && i.name === 'spaghetti')
+			?.quantity,
+		300
+	);
+	assert.equal(
+		scaled.state.shopping.find((i) => i.sourceKey === 'week:2026-11-30' && i.name === 'black beans')
+			?.quantity,
+		4
+	);
+
+	// Re-applying the same 4 servings reports 'unchanged'
+	const unchanged = workflowsMod.scaleWeekPlannedMeals(
+		scaled.state,
+		{ weekStart: '2026-11-30', weekEnd: '2026-12-06', servings: 4 },
+		now
+	);
+	assert.equal(unchanged.status, 'unchanged');
+	assert.equal(unchanged.totalEligible, 3);
+	assert.equal(unchanged.updatedCount, 0);
+
+	// Also reconciles active custom range:* scopes covering the week
+	let rangedState = workflowsMod.refreshRangeShopping(
+		{ ...scaled.state, shopping: [] },
+		'2026-11-30',
+		'2026-12-07',
+		now
+	);
+	const scaledRange = workflowsMod.scaleWeekPlannedMeals(
+		rangedState,
+		{ weekStart: '2026-11-30', weekEnd: '2026-12-06', servings: 6 },
+		now
+	);
+	assert.equal(scaledRange.status, 'updated');
+	// Pasta: Mon 6 servings (600g) + next Mon 2 servings (200g) - 100g pantry = 700g
+	assert.equal(
+		scaledRange.state.shopping.find(
+			(i) => i.sourceKey === 'range:2026-11-30..2026-12-07' && i.name === 'spaghetti'
+		)?.quantity,
+		700
+	);
+
+	// Empty week with no uncompleted recipe meals returns 'no-meals'
+	const emptyWeek = workflowsMod.scaleWeekPlannedMeals(
+		scaled.state,
+		{ weekStart: '2026-12-14', weekEnd: '2026-12-20', servings: 4 },
+		now
+	);
+	assert.equal(emptyWeek.status, 'no-meals');
+});
