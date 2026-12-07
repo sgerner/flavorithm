@@ -1744,7 +1744,20 @@ test('preferences.pinnedTags enforces 1..60 chars up to 24 shortcuts, omits empt
 	assert.equal(sanitized.preferences.pinnedTags?.length, 24);
 	assert.equal(sanitized.preferences.pinnedTags?.[0], 'weeknight');
 	assert.equal(sanitized.preferences.pinnedTags?.[1], 'high-protein');
+	assert.equal(sanitized.preferences.pinnedTags?.[2], 'extra-0');
+	assert.equal(sanitized.preferences.pinnedTags?.includes('z'.repeat(60)), false);
 	assert.equal(isStrictlyNormalizedKitchenState(sanitized), true);
+
+	const onlyOverlongPin = sanitizeKitchenState({
+		...structuredClone(base),
+		preferences: {
+			...structuredClone(base.preferences),
+			pinnedTags: ['   ', 'z'.repeat(61)]
+		}
+	});
+	assert.equal(onlyOverlongPin.preferences.pinnedTags, undefined);
+	assert.equal('pinnedTags' in onlyOverlongPin.preferences, false);
+	assert.equal(isStrictlyNormalizedKitchenState(onlyOverlongPin), true);
 
 	// Database scopes pinnedTags to user_preferences per cook within a shared household
 	const ownerAccount = await registerUser(
