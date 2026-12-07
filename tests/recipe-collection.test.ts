@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createNewUserState, seedRecipes } from '#lib/data.ts';
+import { sanitizeKitchenState } from '#lib/guest-storage.ts';
+import { upsertRecipe } from '#lib/kitchen-workflows.ts';
 import { mergeKitchenStates } from '#lib/offline-sync.ts';
+import { groupRecipeIngredients, groupRecipeSteps } from '#lib/recipe-detail.ts';
+import { AIRequestSchema } from '#lib/server/ai.ts';
+import { validateKitchenState } from '#lib/state-schema.ts';
 import type { Recipe } from '#lib/types.ts';
 import {
 	applyEditedRecipe,
@@ -46,8 +51,10 @@ import {
 } from '#lib/recipe-collection.ts';
 import {
 	createDraftBaseline,
+	insertDraftStep,
 	MAX_DRAFT_INGREDIENTS,
 	MAX_DRAFT_STEPS,
+	recipeDetailTimeBadges,
 	validateRecipeDraft
 } from '#lib/recipe-draft.ts';
 import {
@@ -2054,4 +2061,275 @@ test('canonical tag variant matching unifies singular, plural, and hyphen/space 
 		'dessert',
 		'meal-prep'
 	]);
+});
+
+test('cloneRecipe deep-copies stepSections and upsertRecipe strips undefined stepSections', () => {
+	const source = {
+		...recipe('clone-sections'),
+		steps: ['Mix filling.', 'Bake shells.'],
+		stepSections: ['Filling', 'Bake']
+	};
+	const cloned = cloneRecipe(source);
+	assert.deepEqual(cloned.stepSections, ['Filling', 'Bake']);
+	assert.notEqual(cloned.stepSections, source.stepSections);
+	cloned.stepSections![0] = 'Mutated';
+	assert.deepEqual(source.stepSections, ['Filling', 'Bake']);
+
+	const withExplicitUndefined = {
+		...recipe('undef-sections'),
+		stepSections: undefined
+	} as Recipe;
+	const clonedUndef = cloneRecipe(withExplicitUndefined);
+	assert.equal('stepSections' in clonedUndef, false);
+
+	const state = createNewUserState();
+	const upserted = upsertRecipe(state, withExplicitUndefined);
+	assert.equal('stepSections' in upserted.recipes[0], false);
+	assert.ok(validateKitchenState(upserted));
+});
+
+test('editing starter and sectioned recipes preserves split times, keeps inserted Step 1 ungrouped above Filling, and passes validateKitchenState, AIRequestSchema, and reload', () => {
+	// 1. Starter recipe edited with prepTime: 10, cookTime: 20, time: 30, and two sections
+	const starter = structuredClone(seedRecipes[0]);
+	const editedStarterDraft: Recipe = {
+		...cloneRecipe(starter),
+		prepTime: 10,
+		cookTime: 20,
+		time: 30,
+		ingredients: [
+			{ ...starter.ingredients[0], section: 'Sauce', note: 'crushed' },
+			...starter.ingredients.slice(1).map((ing) => ({ ...ing, section: 'Base' }))
+		],
+		steps: [starter.steps[0], ...starter.steps.slice(1)],
+		stepSections: ['Sauce', ...starter.steps.slice(1).map(() => 'Finish')]
+	};
+	const appliedStarter = applyEditedRecipe([structuredClone(starter)], starter, editedStarterDraft);
+	assert.equal(appliedStarter.status, 'merged');
+	assert.deepEqual(recipeDetailTimeBadges(appliedStarter.recipe), [
+		'Prep 10 min',
+		'Cook 20 min',
+		'Total 30 min'
+	]);
+	assert.deepEqual(
+		groupRecipeIngredients(appliedStarter.recipe.ingredients).map((group) => group.heading),
+		['Sauce', 'Base']
+	);
+	assert.deepEqual(
+		groupRecipeSteps(appliedStarter.recipe.steps, appliedStarter.recipe.stepSections).map(
+			(group) => group.heading
+		),
+		['Sauce', 'Finish']
+	);
+
+	// 2. Shortening 20/40/60 to 10/15/25 and inserting Step 1 above Filling
+	const baseSectioned: Recipe = {
+		...recipe('lasagna-bake'),
+		saved: true,
+		prepTime: 20,
+		cookTime: 40,
+		time: 60,
+		steps: ['Mix ricotta and herbs.', 'Bake until bubbling.'],
+		stepSections: ['Filling', 'Bake']
+	};
+	const inserted = insertDraftStep(baseSectioned.steps, baseSectioned.stepSections, -1, 40)!;
+	inserted.steps[0] = 'Preheat oven to 375°F.';
+	const shortenedDraft: Recipe = {
+		...cloneRecipe(baseSectioned),
+		prepTime: 10,
+		cookTime: 15,
+		time: 25,
+		steps: inserted.steps,
+		stepSections: inserted.stepSections
+	};
+	const liveConcurrentTitle: Recipe = {
+		...cloneRecipe(baseSectioned),
+		description: 'Weeknight pan lasagna.'
+	};
+
+	const mergedShortened = mergeEditedRecipe(baseSectioned, shortenedDraft, liveConcurrentTitle);
+	assert.equal(mergedShortened.status, 'merged');
+	assert.equal(mergedShortened.recipe.prepTime, 10);
+	assert.equal(mergedShortened.recipe.cookTime, 15);
+	assert.equal(mergedShortened.recipe.time, 25);
+	assert.equal(mergedShortened.recipe.description, 'Weeknight pan lasagna.');
+	assert.deepEqual(mergedShortened.recipe.stepSections, ['', 'Filling', 'Bake']);
+	assert.deepEqual(
+		groupRecipeSteps(mergedShortened.recipe.steps, mergedShortened.recipe.stepSections),
+		[
+			{ startIndex: 0, steps: [{ index: 0, text: 'Preheat oven to 375°F.' }] },
+			{
+				heading: 'Filling',
+				startIndex: 1,
+				steps: [{ index: 1, text: 'Mix ricotta and herbs.' }]
+			},
+			{
+				heading: 'Bake',
+				startIndex: 2,
+				steps: [{ index: 2, text: 'Bake until bubbling.' }]
+			}
+		]
+	);
+
+	const savedState = upsertRecipe(
+		{ ...createNewUserState(), recipes: [liveConcurrentTitle] },
+		mergedShortened.recipe
+	);
+	assert.ok(validateKitchenState(savedState));
+	assert.equal(
+		AIRequestSchema.safeParse({
+			action: 'generate',
+			recipes: savedState.recipes,
+			pantry: savedState.pantry,
+			preferences: savedState.preferences
+		}).success,
+		true
+	);
+	assert.equal(
+		AIRequestSchema.safeParse({
+			action: 'nutrition',
+			recipe: savedState.recipes[0]
+		}).success,
+		true
+	);
+
+	const reloaded = sanitizeKitchenState(JSON.parse(JSON.stringify(savedState)));
+	assert.deepEqual(recipeDetailTimeBadges(reloaded.recipes[0]), [
+		'Prep 10 min',
+		'Cook 15 min',
+		'Total 25 min'
+	]);
+});
+
+test('mergeEditedRecipe reconciles prepTime, cookTime, stepSections, note/section normalization, total floors, and cleared optionals in live and deleted branches', () => {
+	const baseWithWhitespace: Recipe = {
+		...recipe('merge-optionals'),
+		saved: true,
+		prepTime: 15,
+		cookTime: 20,
+		time: 35,
+		source: 'https://recipes.example.com/shells',
+		sourceName: 'Sunday Kitchen',
+		ingredients: [
+			{
+				name: 'ricotta cheese',
+				quantity: 15,
+				unit: 'oz',
+				note: ' drained ',
+				section: ' Filling '
+			}
+		],
+		steps: ['Mix ricotta.', 'Bake shells.'],
+		stepSections: [' Filling ', ' Bake ']
+	};
+
+	// Untouched normalized draft preserves concurrent household edits to note, section, prepTime, cookTime, and stepSections
+	const normalizedUntouchedDraft: Recipe = {
+		...cloneRecipe(baseWithWhitespace),
+		title: 'Baked Ricotta Shells',
+		ingredients: [
+			{
+				name: 'ricotta cheese',
+				quantity: 15,
+				unit: 'oz',
+				note: 'drained',
+				section: 'Filling'
+			}
+		],
+		stepSections: ['Filling', 'Bake']
+	};
+	const householdUpdated: Recipe = {
+		...cloneRecipe(baseWithWhitespace),
+		prepTime: 10,
+		cookTime: 30,
+		time: 40,
+		ingredients: [
+			{
+				name: 'ricotta cheese',
+				quantity: 15,
+				unit: 'oz',
+				note: 'whole milk, drained',
+				section: 'Cheese Filling'
+			}
+		],
+		stepSections: ['Cheese Filling', 'Bake']
+	};
+	const cleanMerge = mergeEditedRecipe(
+		baseWithWhitespace,
+		normalizedUntouchedDraft,
+		householdUpdated
+	);
+	assert.equal(cleanMerge.status, 'merged');
+	assert.equal(cleanMerge.recipe.title, 'Baked Ricotta Shells');
+	assert.equal(cleanMerge.recipe.prepTime, 10);
+	assert.equal(cleanMerge.recipe.cookTime, 30);
+	assert.equal(cleanMerge.recipe.time, 40);
+	assert.equal(cleanMerge.recipe.ingredients[0].note, 'whole milk, drained');
+	assert.equal(cleanMerge.recipe.ingredients[0].section, 'Cheese Filling');
+	assert.deepEqual(cleanMerge.recipe.stepSections, ['Cheese Filling', 'Bake']);
+
+	// Clearing optional fields removes own keys in both live and deleted branches
+	const clearedDraft: Recipe = {
+		...cloneRecipe(baseWithWhitespace),
+		prepTime: undefined,
+		cookTime: undefined,
+		stepSections: undefined,
+		source: '',
+		sourceName: ''
+	};
+	const liveCleared = mergeEditedRecipe(
+		baseWithWhitespace,
+		clearedDraft,
+		cloneRecipe(baseWithWhitespace)
+	);
+	assert.equal(liveCleared.status, 'merged');
+	for (const key of ['prepTime', 'cookTime', 'stepSections', 'source', 'sourceName'] as const) {
+		assert.equal(key in liveCleared.recipe, false, `expected ${key} omitted in live branch`);
+	}
+	assert.ok(validateKitchenState({ ...createNewUserState(), recipes: [liveCleared.recipe] }));
+
+	const deletedCleared = mergeEditedRecipe(baseWithWhitespace, clearedDraft, undefined, {
+		resave: true
+	});
+	assert.equal(deletedCleared.status, 'merged');
+	for (const key of ['prepTime', 'cookTime', 'stepSections', 'source', 'sourceName'] as const) {
+		assert.equal(key in deletedCleared.recipe, false, `expected ${key} omitted in deleted branch`);
+	}
+	assert.ok(validateKitchenState({ ...createNewUserState(), recipes: [deletedCleared.recipe] }));
+
+	// Independent prep + cook increases raise merged total time to cover prepTime + cookTime
+	const raisedPrepDraft = { ...cloneRecipe(baseWithWhitespace), prepTime: 25, time: 45 };
+	const raisedCookLive = { ...cloneRecipe(baseWithWhitespace), cookTime: 30, time: 45 };
+	const floorMerged = mergeEditedRecipe(baseWithWhitespace, raisedPrepDraft, raisedCookLive);
+	assert.equal(floorMerged.status, 'merged');
+	assert.equal(floorMerged.recipe.prepTime, 25);
+	assert.equal(floorMerged.recipe.cookTime, 30);
+	assert.equal(floorMerged.recipe.time, 55);
+});
+
+test('sortRecipes(recipes, "time") orders recipes by hands-on active time before total time', () => {
+	const stovetopNinety: Recipe = {
+		...recipe('stovetop-90'),
+		title: 'Braised Short Ribs',
+		time: 90
+	};
+	const slowCookerMeal: Recipe = {
+		...recipe('slow-cooker-15'),
+		title: 'Slow-Cooker Chipotle Chili',
+		prepTime: 15,
+		cookTime: 360,
+		time: 375
+	};
+	const quickPanMeal: Recipe = {
+		...recipe('skillet-15'),
+		title: 'Garlic Shrimp Skillet',
+		prepTime: 5,
+		cookTime: 10,
+		time: 15
+	};
+
+	const sorted = sortRecipes([stovetopNinety, slowCookerMeal, quickPanMeal], 'time');
+	assert.deepEqual(
+		sorted.map((item) => item.id),
+		['skillet-15', 'slow-cooker-15', 'stovetop-90']
+	);
 });

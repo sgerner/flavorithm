@@ -1,5 +1,6 @@
 import { createNewUserState } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
+import { reconcileMergedRecipeDurations, reconcileMergedStepSections } from '#lib/recipe-draft.ts';
 import {
 	clampLeftoverServings,
 	convertCompatibleQuantity,
@@ -4215,25 +4216,22 @@ function normalizeMergedRecipeDurations(
 	) {
 		return;
 	}
-	let prep = typeof result.prepTime === 'number' ? result.prepTime : 0;
-	let cook = typeof result.cookTime === 'number' ? result.cookTime : 0;
-	if (prep + cook > 100_000) {
-		const preferLocal =
-			prefer === 'local'
-				? !equal(localRec.prepTime, oldRec?.prepTime)
-				: equal(remoteRec.cookTime, oldRec?.cookTime);
-		if (preferLocal && typeof result.cookTime === 'number') {
-			cook = Math.max(0, 100_000 - prep);
-			result.cookTime = cook;
-		} else if (typeof result.prepTime === 'number') {
-			prep = Math.max(0, 100_000 - cook);
-			result.prepTime = prep;
+	const reconciled = reconcileMergedRecipeDurations(
+		{
+			time: result.time,
+			...(typeof result.prepTime === 'number' ? { prepTime: result.prepTime } : {}),
+			...(typeof result.cookTime === 'number' ? { cookTime: result.cookTime } : {})
+		},
+		{
+			base: oldRec,
+			primary: localRec,
+			secondary: remoteRec,
+			prefer: prefer === 'local' ? 'primary' : 'secondary'
 		}
-	}
-	const combined = prep + cook;
-	if (combined > result.time) {
-		result.time = Math.min(100_000, combined);
-	}
+	);
+	result.time = reconciled.time;
+	if (reconciled.prepTime !== undefined) result.prepTime = reconciled.prepTime;
+	if (reconciled.cookTime !== undefined) result.cookTime = reconciled.cookTime;
 }
 
 function mergeKitchenStatesDetailed(
@@ -4513,18 +4511,71 @@ function mergeKitchenStatesDetailed(
 		if (object(mine) && object(theirs) && (old === undefined || object(old))) {
 			const result: Record<string, unknown> = {};
 			const oldObj = old as Record<string, unknown> | undefined;
+			const isRecipeEntity = path.startsWith('kitchen.recipes[') && path.endsWith(']');
+			const reconcileRecipeSections =
+				isRecipeEntity &&
+				oldObj !== undefined &&
+				Array.isArray(oldObj.steps) &&
+				Array.isArray(mine.steps) &&
+				Array.isArray(theirs.steps) &&
+				(!equal(mine.steps, theirs.steps) || !equal(mine.stepSections, theirs.stepSections));
 			for (const name of new Set([
 				...Object.keys(oldObj || {}),
 				...Object.keys(mine),
 				...Object.keys(theirs)
 			])) {
+				if (reconcileRecipeSections && name === 'stepSections') continue;
 				const value = merge(oldObj?.[name], mine[name], theirs[name], `${path}.${name}`, [
 					...segments,
 					{ kind: 'prop', key: name }
 				]);
 				if (value !== undefined) result[name] = value;
 			}
-			if (path.startsWith('kitchen.recipes[') && path.endsWith(']')) {
+			if (isRecipeEntity) {
+				if (reconcileRecipeSections && Array.isArray(result.steps)) {
+					const secResult = reconcileMergedStepSections({
+						baseSteps: oldObj.steps as string[],
+						baseSections: Array.isArray(oldObj.stepSections)
+							? (oldObj.stepSections as string[])
+							: undefined,
+						primarySteps: mine.steps as string[],
+						primarySections: Array.isArray(mine.stepSections)
+							? (mine.stepSections as string[])
+							: undefined,
+						secondarySteps: theirs.steps as string[],
+						secondarySections: Array.isArray(theirs.stepSections)
+							? (theirs.stepSections as string[])
+							: undefined,
+						mergedSteps: result.steps as string[],
+						prefer: prefer === 'local' ? 'primary' : 'secondary'
+					});
+					if (secResult.stepSections !== undefined) {
+						result.stepSections = secResult.stepSections;
+					} else {
+						delete result.stepSections;
+					}
+					if (secResult.conflict) {
+						conflicts.push({
+							path: `${path}.stepSections`,
+							local: secResult.conflict.primary
+								? cloneKitchenValue(secResult.conflict.primary)
+								: undefined,
+							remote: secResult.conflict.secondary
+								? cloneKitchenValue(secResult.conflict.secondary)
+								: undefined,
+							segments: [...segments, { kind: 'prop', key: 'stepSections' }]
+						});
+					}
+				} else if (Array.isArray(result.steps) && Array.isArray(result.stepSections)) {
+					const bounded = (result.stepSections as unknown[])
+						.slice(0, result.steps.length)
+						.map((entry) => (typeof entry === 'string' ? entry : ''));
+					if (bounded.some((entry) => entry.length > 0)) {
+						result.stepSections = bounded;
+					} else {
+						delete result.stepSections;
+					}
+				}
 				normalizeMergedRecipeDurations(
 					result,
 					old as Record<string, unknown> | undefined,

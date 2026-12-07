@@ -36,8 +36,11 @@
 		applyPastedIngredientLines,
 		applyPastedSteps,
 		buildDraftTagPickerOptions,
+		createDraftTimeSyncState,
 		formatAddDraftTagLabel,
+		formatAutoSyncedTotalTimeHelp,
 		formatDraftQuantityInput,
+		formatDurationMinutes,
 		formatRemoveDraftTagLabel,
 		hasRecipeEditorChanges,
 		insertDraftItem,
@@ -51,8 +54,10 @@
 		normalizeOptionalMinutes,
 		parseDraftIngredientQuantity,
 		parseDraftTags,
+		recordManualDraftTotalTime,
 		removeDraftStep,
 		setDraftStepSection,
+		syncDraftTimeFromSubTimes,
 		toggleDraftTagList
 	} from '#lib/recipe-draft.ts';
 	import SearchPicker from '#lib/components/SearchPicker.svelte';
@@ -104,6 +109,9 @@
 		nutrition: { ...initialDraft.nutrition }
 	});
 	let tagsText = $state(initialTagsText);
+	const initialTimeSync = untrack(() => createDraftTimeSyncState(initialDraft));
+	let fallbackTotalTime = $state(initialTimeSync.fallbackTime);
+	let hasCustomHigherTotal = $state(initialTimeSync.hasCustomHigherTotal);
 	let quantityInputs = $state(
 		untrack(() => initialDraft.ingredients.map((item) => formatDraftQuantityInput(item.quantity)))
 	);
@@ -176,23 +184,124 @@
 			promptedRemoval = null;
 		}
 	});
-	function summarizeValue(value: unknown): string {
+	function setPrepTime(value: number | undefined) {
+		draft.prepTime = value ?? undefined;
+		hasCustomHigherTotal = syncDraftTimeFromSubTimes(draft, {
+			fallbackTime: fallbackTotalTime,
+			hasCustomHigherTotal
+		});
+	}
+	function setCookTime(value: number | undefined) {
+		draft.cookTime = value ?? undefined;
+		hasCustomHigherTotal = syncDraftTimeFromSubTimes(draft, {
+			fallbackTime: fallbackTotalTime,
+			hasCustomHigherTotal
+		});
+	}
+	function setTotalTime(value: number) {
+		draft.time = value;
+		const next = recordManualDraftTotalTime(draft, {
+			fallbackTime: fallbackTotalTime,
+			hasCustomHigherTotal
+		});
+		fallbackTotalTime = next.fallbackTime;
+		hasCustomHigherTotal = next.hasCustomHigherTotal;
+	}
+	function formatRawConflictSummary(
+		value: unknown,
+		field?: string,
+		side: 'draft' | 'household' = 'draft'
+	): string {
 		if (value === undefined || value === null || value === '') return 'None';
+		if (
+			(field === 'prepTime' || field === 'cookTime' || field === 'time') &&
+			typeof value === 'number' &&
+			Number.isFinite(value)
+		) {
+			return formatDurationMinutes(value);
+		}
+		if (field === 'stepSections') {
+			if (
+				!Array.isArray(value) ||
+				!value.some((entry) => typeof entry === 'string' && entry.trim())
+			) {
+				return 'None';
+			}
+			const sideSteps = side === 'draft' ? draft.steps : (liveRecipe?.steps ?? draft.steps);
+			const count = Math.max(value.length, sideSteps.length);
+			const parts: string[] = [];
+			for (let i = 0; i < count; i += 1) {
+				const sec = typeof value[i] === 'string' ? value[i].trim() : '';
+				const step = typeof sideSteps[i] === 'string' ? sideSteps[i].trim() : '';
+				if (!sec && !step) continue;
+				const stepLabel = step || `Step ${i + 1}`;
+				parts.push(sec ? `[${sec}] ${stepLabel}` : stepLabel);
+			}
+			return parts.length ? parts.join('; ') : 'None';
+		}
 		if (Array.isArray(value)) {
 			if (!value.length) return 'None';
-			const text = value
-				.map((entry) => {
+			const sideSections =
+				field === 'steps'
+					? side === 'draft'
+						? draft.stepSections
+						: liveRecipe?.stepSections
+					: undefined;
+			return value
+				.map((entry, index) => {
 					if (entry && typeof entry === 'object' && 'name' in entry) {
-						const item = entry as { name: string; quantity: number; unit: string };
-						return `${item.quantity} ${item.unit} ${item.name}`;
+						const item = entry as {
+							name: string;
+							quantity: number;
+							unit: string;
+							note?: string;
+							section?: string;
+						};
+						const section = typeof item.section === 'string' ? item.section.trim() : '';
+						const note = typeof item.note === 'string' ? item.note.trim() : '';
+						const prefix = section ? `[${section}] ` : '';
+						const suffix = note ? ` (${note})` : '';
+						return `${prefix}${item.quantity} ${item.unit} ${item.name}${suffix}`;
 					}
-					return String(entry);
+					const text = String(entry);
+					if (field === 'steps') {
+						const sec = typeof sideSections?.[index] === 'string' ? sideSections[index].trim() : '';
+						return sec ? `[${sec}] ${text}` : text;
+					}
+					return text;
 				})
 				.join('; ');
-			return text.length > 180 ? `${text.slice(0, 180)}…` : text;
 		}
-		const text = String(value);
+		return String(value);
+	}
+	function summarizeValue(
+		value: unknown,
+		field?: string,
+		side: 'draft' | 'household' = 'draft'
+	): string {
+		const text = formatRawConflictSummary(value, field, side);
 		return text.length > 180 ? `${text.slice(0, 180)}…` : text;
+	}
+	function summarizeConflictSide(
+		conflict: RecipeFieldConflict,
+		side: 'draft' | 'household'
+	): string {
+		const rawDraft = formatRawConflictSummary(conflict.draft, conflict.field, 'draft');
+		const rawHousehold = formatRawConflictSummary(conflict.household, conflict.field, 'household');
+		const target = side === 'draft' ? rawDraft : rawHousehold;
+		const truncatedDraft = summarizeValue(conflict.draft, conflict.field, 'draft');
+		const truncatedHousehold = summarizeValue(conflict.household, conflict.field, 'household');
+		if (rawDraft !== rawHousehold && truncatedDraft === truncatedHousehold) {
+			let diffIndex = 0;
+			const limit = Math.min(rawDraft.length, rawHousehold.length);
+			while (diffIndex < limit && rawDraft[diffIndex] === rawHousehold[diffIndex]) {
+				diffIndex += 1;
+			}
+			const start = Math.max(0, diffIndex - 60);
+			const slice = target.slice(start, start + 178);
+			return `${start > 0 ? '…' : ''}${slice}${start + 178 < target.length ? '…' : ''}`;
+		}
+		return side === 'draft' ? truncatedDraft : truncatedHousehold;
 	}
 	let validation = $derived(
 		submitted
@@ -684,8 +793,8 @@
 				{#each conflicts as conflict (conflict.field)}
 					<li>
 						<b>{conflict.label}</b>
-						<div>Your draft: {summarizeValue(conflict.draft)}</div>
-						<div>Household: {summarizeValue(conflict.household)}</div>
+						<div>Your draft: {summarizeConflictSide(conflict, 'draft')}</div>
+						<div>Household: {summarizeConflictSide(conflict, 'household')}</div>
 					</li>
 				{/each}
 			</ul>
@@ -752,7 +861,7 @@
 				{#snippet children(field)}
 					<input
 						type="number"
-						bind:value={draft.prepTime}
+						bind:value={() => draft.prepTime, setPrepTime}
 						min="0"
 						max="100000"
 						step="1"
@@ -765,7 +874,7 @@
 				{#snippet children(field)}
 					<input
 						type="number"
-						bind:value={draft.cookTime}
+						bind:value={() => draft.cookTime, setCookTime}
 						min="0"
 						max="100000"
 						step="1"
@@ -774,9 +883,21 @@
 					/>
 				{/snippet}
 			</FormField>
-			<FormField id="editor-time" label="Time (minutes)" error={validation.time}>
+			<FormField
+				id="editor-time"
+				label="Total time (minutes)"
+				help={formatAutoSyncedTotalTimeHelp(draft, hasCustomHigherTotal)}
+				error={validation.time}
+			>
 				{#snippet children(field)}
-					<input type="number" bind:value={draft.time} min="1" max="100000" step="1" {...field} />
+					<input
+						type="number"
+						bind:value={() => draft.time, setTotalTime}
+						min="1"
+						max="100000"
+						step="1"
+						{...field}
+					/>
 				{/snippet}
 			</FormField>
 			<FormField id="editor-servings" label="Servings" error={validation.servings}>

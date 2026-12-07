@@ -15,8 +15,10 @@ import {
 	applyPastedIngredientLines,
 	applyPastedSteps,
 	createDraftBaseline,
+	createDraftTimeSyncState,
 	describeInvalidControl,
 	findMatchingSavedRecipe,
+	formatAutoSyncedTotalTimeHelp,
 	formatDraftQuantityInput,
 	hasIngredientsOrServingsChanged,
 	hasNutritionChanged,
@@ -46,10 +48,14 @@ import {
 	parsePastedSteps,
 	recipeDetailTimeBadges,
 	recipeHandsOnTime,
+	reconcileMergedRecipeDurations,
+	reconcileMergedStepSections,
+	recordManualDraftTotalTime,
 	removeDraftStep,
 	setDraftStepSection,
 	shouldOpenDraftNutrition,
 	validateHttpsUrl,
+	syncDraftTimeFromSubTimes,
 	validateRecipeDraft
 } from '#lib/recipe-draft.ts';
 import type { Recipe } from '#lib/types.ts';
@@ -915,7 +921,7 @@ test('hasRecipeEditorChanges and validateRecipeDraft handle optional prepTime an
 test('recipeHandsOnTime, formatCompactRecipeTime, and recipeDetailTimeBadges handle legacy, make-ahead, and slow-cooker recipes', () => {
 	const legacy = sampleDraft({ time: 90 });
 	assert.equal(recipeHandsOnTime(legacy), 90);
-	assert.equal(formatCompactRecipeTime(legacy), '90 min');
+	assert.equal(formatCompactRecipeTime(legacy), '1 hr 30 min');
 	assert.deepEqual(recipeDetailTimeBadges(legacy), ['90 min']);
 
 	const chilled = sampleDraft({ prepTime: 15, cookTime: 10, time: 265 });
@@ -1374,4 +1380,117 @@ test('shared parameterized HTTPS URL and IP helpers preserve client and server v
 		'127.0.0.1'
 	);
 	assert.equal(parseHttpsUrl('https://127.0.0.1:8443/path'), null);
+});
+
+test('reconcileMergedRecipeDurations, reconcileMergedStepSections, and draft total-time auto-sync helpers enforce total floors, cap overflow, and align sections', () => {
+	// Duration normalizer enforces prep + cook <= 100_000 and time >= prep + cook
+	assert.deepEqual(
+		reconcileMergedRecipeDurations(
+			{ time: 30, prepTime: 20, cookTime: 25 },
+			{
+				base: { prepTime: 10, cookTime: 15 },
+				primary: { prepTime: 20, cookTime: 15 },
+				secondary: { prepTime: 10, cookTime: 25 },
+				prefer: 'primary'
+			}
+		),
+		{ time: 45, prepTime: 20, cookTime: 25 }
+	);
+	assert.deepEqual(
+		reconcileMergedRecipeDurations(
+			{ time: 90_000, prepTime: 70_000, cookTime: 60_000 },
+			{
+				base: { prepTime: 10_000, cookTime: 10_000 },
+				primary: { prepTime: 70_000, cookTime: 10_000 },
+				secondary: { prepTime: 10_000, cookTime: 60_000 },
+				prefer: 'primary'
+			}
+		),
+		{ time: 100_000, prepTime: 70_000, cookTime: 30_000 }
+	);
+	assert.deepEqual(
+		reconcileMergedRecipeDurations(
+			{ time: 90_000, prepTime: 70_000, cookTime: 60_000 },
+			{
+				base: { prepTime: 10_000, cookTime: 10_000 },
+				primary: { prepTime: 70_000, cookTime: 10_000 },
+				secondary: { prepTime: 10_000, cookTime: 60_000 },
+				prefer: 'secondary'
+			}
+		),
+		{ time: 100_000, prepTime: 40_000, cookTime: 60_000 }
+	);
+
+	// Step section alignment across inserted/moved steps and independent section edits when steps match
+	const insertedAboveSection = reconcileMergedStepSections({
+		baseSteps: ['Mix ricotta', 'Bake until golden'],
+		baseSections: ['Filling', 'Bake'],
+		primarySteps: ['Preheat oven', 'Mix ricotta', 'Bake until golden'],
+		primarySections: ['', 'Filling', 'Bake'],
+		secondarySteps: ['Mix ricotta', 'Bake until golden'],
+		secondarySections: ['Filling', 'Finish'],
+		mergedSteps: ['Preheat oven', 'Mix ricotta', 'Bake until golden'],
+		prefer: 'primary'
+	});
+	assert.deepEqual(insertedAboveSection, {
+		stepSections: ['', 'Filling', 'Finish'],
+		conflict: null
+	});
+
+	const independentMatchingSteps = reconcileMergedStepSections({
+		baseSteps: ['Mix ricotta', 'Simmer marinara', 'Bake'],
+		baseSections: ['Prep', 'Sauce', 'Oven'],
+		primarySteps: ['Mix ricotta', 'Simmer marinara', 'Bake'],
+		primarySections: ['Filling', 'Sauce', 'Oven'],
+		secondarySteps: ['Mix ricotta', 'Simmer marinara', 'Bake'],
+		secondarySections: ['Prep', 'Sauce', 'Bake'],
+		mergedSteps: ['Mix ricotta', 'Simmer marinara', 'Bake'],
+		prefer: 'primary'
+	});
+	assert.deepEqual(independentMatchingSteps, {
+		stepSections: ['Filling', 'Sauce', 'Bake'],
+		conflict: null
+	});
+
+	// Draft total-time auto-sync avoids 30-min blank trap while preserving higher manual resting totals
+	const blankDraft = {
+		time: 30,
+		prepTime: undefined as number | undefined,
+		cookTime: undefined as number | undefined
+	};
+	let syncState = createDraftTimeSyncState(blankDraft);
+	blankDraft.prepTime = 15;
+	syncState.hasCustomHigherTotal = syncDraftTimeFromSubTimes(blankDraft, syncState);
+	blankDraft.cookTime = 25;
+	syncState.hasCustomHigherTotal = syncDraftTimeFromSubTimes(blankDraft, syncState);
+	assert.equal(blankDraft.time, 40);
+	assert.equal(
+		formatAutoSyncedTotalTimeHelp(blankDraft, syncState.hasCustomHigherTotal),
+		'Auto-synced to 15 min prep + 25 min cook'
+	);
+
+	const quickDraft = {
+		time: 30,
+		prepTime: undefined as number | undefined,
+		cookTime: undefined as number | undefined
+	};
+	let quickSync = createDraftTimeSyncState(quickDraft);
+	quickDraft.prepTime = 5;
+	quickSync.hasCustomHigherTotal = syncDraftTimeFromSubTimes(quickDraft, quickSync);
+	quickDraft.cookTime = 10;
+	quickSync.hasCustomHigherTotal = syncDraftTimeFromSubTimes(quickDraft, quickSync);
+	assert.equal(quickDraft.time, 15);
+	assert.equal(
+		formatAutoSyncedTotalTimeHelp(quickDraft, quickSync.hasCustomHigherTotal),
+		'Auto-synced to 5 min prep + 10 min cook'
+	);
+
+	// Manual higher total for resting time is preserved when sub-times change below it
+	quickDraft.time = 75;
+	quickSync = recordManualDraftTotalTime(quickDraft, quickSync);
+	assert.equal(quickSync.hasCustomHigherTotal, true);
+	assert.equal(formatAutoSyncedTotalTimeHelp(quickDraft, quickSync.hasCustomHigherTotal), '');
+	quickDraft.prepTime = 10;
+	quickSync.hasCustomHigherTotal = syncDraftTimeFromSubTimes(quickDraft, quickSync);
+	assert.equal(quickDraft.time, 75);
 });

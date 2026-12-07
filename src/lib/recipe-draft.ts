@@ -401,13 +401,179 @@ export function formatCompactRecipeTime(recipe: RecipeTimingInput): string {
 	const hasPrep = typeof recipe.prepTime === 'number' && Number.isFinite(recipe.prepTime);
 	const hasCook = typeof recipe.cookTime === 'number' && Number.isFinite(recipe.cookTime);
 	if (!hasPrep && !hasCook) {
-		return `${recipe.time} min`;
+		return formatDurationMinutes(recipe.time);
 	}
 	const handsOn = recipeHandsOnTime(recipe);
 	if (handsOn < recipe.time) {
 		return `${formatDurationMinutes(handsOn)} active · ${formatDurationMinutes(recipe.time)} total`;
 	}
 	return formatDurationMinutes(recipe.time);
+}
+
+export type RecipeDurationMergeBranch = {
+	prepTime?: unknown;
+	cookTime?: unknown;
+};
+
+export function reconcileMergedRecipeDurations(
+	target: { time: number; prepTime?: number; cookTime?: number },
+	options?: {
+		base?: RecipeDurationMergeBranch;
+		primary?: RecipeDurationMergeBranch;
+		secondary?: RecipeDurationMergeBranch;
+		prefer?: 'primary' | 'secondary';
+	}
+): { time: number; prepTime?: number; cookTime?: number } {
+	const hasPrep = typeof target.prepTime === 'number' && Number.isFinite(target.prepTime);
+	const hasCook = typeof target.cookTime === 'number' && Number.isFinite(target.cookTime);
+	let prep = hasPrep
+		? Math.min(MAX_COOKING_TIME, Math.max(0, Math.round(target.prepTime!)))
+		: undefined;
+	let cook = hasCook
+		? Math.min(MAX_COOKING_TIME, Math.max(0, Math.round(target.cookTime!)))
+		: undefined;
+	if (prep !== undefined && cook !== undefined && prep + cook > MAX_COOKING_TIME) {
+		const preferPrimary = options?.prefer === 'primary';
+		const keepPrep = preferPrimary
+			? !Object.is(options?.primary?.prepTime, options?.base?.prepTime)
+			: Object.is(options?.secondary?.cookTime, options?.base?.cookTime);
+		if (keepPrep) {
+			cook = Math.max(0, MAX_COOKING_TIME - prep);
+		} else {
+			prep = Math.max(0, MAX_COOKING_TIME - cook);
+		}
+	}
+	const combined = (prep ?? 0) + (cook ?? 0);
+	const safeTime = Number.isFinite(target.time)
+		? Math.min(MAX_COOKING_TIME, Math.max(0, target.time))
+		: combined;
+	const time = Math.min(MAX_COOKING_TIME, Math.max(safeTime, combined));
+	return {
+		time,
+		...(prep !== undefined ? { prepTime: prep } : {}),
+		...(cook !== undefined ? { cookTime: cook } : {})
+	};
+}
+
+export type DraftTimeSyncState = {
+	fallbackTime: number;
+	hasCustomHigherTotal: boolean;
+};
+
+function validDraftSubMinutes(value: unknown): number | undefined {
+	const normalized = normalizeOptionalMinutes(value);
+	if (normalized === undefined) return undefined;
+	return Number.isInteger(normalized) && normalized >= 0 && normalized <= MAX_COOKING_TIME
+		? normalized
+		: undefined;
+}
+
+export function createDraftTimeSyncState(
+	recipe: Pick<Recipe, 'time' | 'prepTime' | 'cookTime'> | null | undefined
+): DraftTimeSyncState {
+	if (!recipe) {
+		return { fallbackTime: 30, hasCustomHigherTotal: false };
+	}
+	const fallbackTime =
+		typeof recipe.time === 'number' &&
+		Number.isInteger(recipe.time) &&
+		recipe.time >= 1 &&
+		recipe.time <= MAX_COOKING_TIME
+			? recipe.time
+			: 30;
+	const prep = validDraftSubMinutes(recipe.prepTime);
+	const cook = validDraftSubMinutes(recipe.cookTime);
+	if (prep === undefined && cook === undefined) {
+		return { fallbackTime, hasCustomHigherTotal: false };
+	}
+	const sum = (prep ?? 0) + (cook ?? 0);
+	return {
+		fallbackTime,
+		hasCustomHigherTotal:
+			typeof recipe.time === 'number' && Number.isFinite(recipe.time) && recipe.time > sum
+	};
+}
+
+export function syncDraftTimeFromSubTimes(
+	draft: Pick<Recipe, 'time' | 'prepTime' | 'cookTime'>,
+	state: DraftTimeSyncState
+): boolean {
+	if (!isValidOptionalMinutes(draft.prepTime) || !isValidOptionalMinutes(draft.cookTime)) {
+		return state.hasCustomHigherTotal;
+	}
+	const prep = validDraftSubMinutes(draft.prepTime);
+	const cook = validDraftSubMinutes(draft.cookTime);
+	if (prep === undefined && cook === undefined) {
+		if (!state.hasCustomHigherTotal) {
+			draft.time = state.fallbackTime;
+		}
+		return state.hasCustomHigherTotal;
+	}
+	const sum = (prep ?? 0) + (cook ?? 0);
+	if (sum > MAX_COOKING_TIME) {
+		return state.hasCustomHigherTotal;
+	}
+	if (sum === 0) {
+		if (!state.hasCustomHigherTotal || !(draft.time >= 1)) {
+			draft.time = Math.max(1, state.fallbackTime);
+		}
+		return state.hasCustomHigherTotal;
+	}
+	if (
+		state.hasCustomHigherTotal &&
+		typeof draft.time === 'number' &&
+		Number.isFinite(draft.time) &&
+		draft.time > sum
+	) {
+		return true;
+	}
+	draft.time = sum;
+	return false;
+}
+
+export function recordManualDraftTotalTime(
+	draft: Pick<Recipe, 'time' | 'prepTime' | 'cookTime'>,
+	state: DraftTimeSyncState
+): DraftTimeSyncState {
+	const prep = validDraftSubMinutes(draft.prepTime);
+	const cook = validDraftSubMinutes(draft.cookTime);
+	const hasSubTimes = prep !== undefined || cook !== undefined;
+	const validTotal =
+		typeof draft.time === 'number' &&
+		Number.isInteger(draft.time) &&
+		draft.time >= 1 &&
+		draft.time <= MAX_COOKING_TIME;
+	if (!validTotal) {
+		return { fallbackTime: state.fallbackTime, hasCustomHigherTotal: false };
+	}
+	if (!hasSubTimes) {
+		return { fallbackTime: draft.time, hasCustomHigherTotal: true };
+	}
+	const sum = (prep ?? 0) + (cook ?? 0);
+	return {
+		fallbackTime: state.fallbackTime,
+		hasCustomHigherTotal: draft.time > sum
+	};
+}
+
+export function formatAutoSyncedTotalTimeHelp(
+	draft: Pick<Recipe, 'time' | 'prepTime' | 'cookTime'>,
+	hasCustomHigherTotal = false
+): string {
+	if (hasCustomHigherTotal) return '';
+	if (!isValidOptionalMinutes(draft.prepTime) || !isValidOptionalMinutes(draft.cookTime)) return '';
+	const prep = validDraftSubMinutes(draft.prepTime);
+	const cook = validDraftSubMinutes(draft.cookTime);
+	if (prep === undefined && cook === undefined) return '';
+	const sum = (prep ?? 0) + (cook ?? 0);
+	if (sum < 1 || sum > MAX_COOKING_TIME || draft.time !== sum) return '';
+	if (prep !== undefined && cook !== undefined) {
+		return `Auto-synced to ${formatDurationMinutes(prep)} prep + ${formatDurationMinutes(cook)} cook`;
+	}
+	if (prep !== undefined) {
+		return `Auto-synced to ${formatDurationMinutes(prep)} prep`;
+	}
+	return `Auto-synced to ${formatDurationMinutes(cook!)} cook`;
 }
 
 export function recipeDetailTimeBadges(
@@ -1220,6 +1386,322 @@ export function normalizeDraftStepsAndSections(
 	return {
 		steps,
 		...(sections.some(Boolean) ? { stepSections: sections } : {})
+	};
+}
+
+function stringListEqual(
+	a: readonly string[] | undefined,
+	b: readonly string[] | undefined
+): boolean {
+	if (a === b) return true;
+	if (!a || !b || a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i += 1) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
+
+function finalizeAlignedStepSections(
+	sections: readonly string[] | undefined,
+	stepCount: number,
+	padToSteps: boolean
+): string[] | undefined {
+	if (!sections?.length || stepCount <= 0) return undefined;
+	const bounded = sections
+		.slice(0, stepCount)
+		.map((entry) => (typeof entry === 'string' ? entry : ''));
+	if (!bounded.some((entry) => entry.length > 0)) return undefined;
+	return padToSteps ? padStepSections(bounded, stepCount) : bounded;
+}
+
+function mapBaseStepsToEditedSteps(
+	baseSteps: readonly string[],
+	editedSteps: readonly string[]
+): Map<number, number> {
+	const m = baseSteps.length;
+	const n = editedSteps.length;
+	const oldToNew = new Map<number, number>();
+	if (m === 0 || n === 0) return oldToNew;
+
+	const normBase = baseSteps.map((s) => s.trim());
+	const normEdited = editedSteps.map((s) => s.trim());
+
+	const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+	for (let i = m - 1; i >= 0; i -= 1) {
+		for (let j = n - 1; j >= 0; j -= 1) {
+			dp[i][j] =
+				normBase[i] === normEdited[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+		}
+	}
+
+	const usedOld = new Set<number>();
+	const usedNew = new Set<number>();
+	const anchors: Array<[number, number]> = [[-1, -1]];
+	let ci = 0;
+	let cj = 0;
+	while (ci < m && cj < n) {
+		if (normBase[ci] === normEdited[cj]) {
+			oldToNew.set(ci, cj);
+			usedOld.add(ci);
+			usedNew.add(cj);
+			anchors.push([ci, cj]);
+			ci += 1;
+			cj += 1;
+		} else if (dp[ci + 1][cj] >= dp[ci][cj + 1]) {
+			ci += 1;
+		} else {
+			cj += 1;
+		}
+	}
+	anchors.push([m, n]);
+
+	// Match uniquely moved steps whose normalized text appears once in unmatched base and edited slots.
+	const unmatchedNewByText = new Map<string, number | null>();
+	for (let j = 0; j < n; j += 1) {
+		if (usedNew.has(j) || !normEdited[j]) continue;
+		const key = normEdited[j];
+		unmatchedNewByText.set(key, unmatchedNewByText.has(key) ? null : j);
+	}
+	const unmatchedOldByText = new Map<string, number | null>();
+	for (let i = 0; i < m; i += 1) {
+		if (usedOld.has(i) || !normBase[i]) continue;
+		const key = normBase[i];
+		unmatchedOldByText.set(key, unmatchedOldByText.has(key) ? null : i);
+	}
+	for (const [text, oldIdx] of unmatchedOldByText) {
+		if (oldIdx === null) continue;
+		const newIdx = unmatchedNewByText.get(text);
+		if (newIdx !== undefined && newIdx !== null) {
+			oldToNew.set(oldIdx, newIdx);
+			usedOld.add(oldIdx);
+			usedNew.add(newIdx);
+		}
+	}
+
+	// Pair remaining in-place step text edits when an anchor gap has equal unmatched counts.
+	for (let a = 0; a < anchors.length - 1; a += 1) {
+		const [oldStart, newStart] = anchors[a];
+		const [oldEnd, newEnd] = anchors[a + 1];
+		const remOld: number[] = [];
+		const remNew: number[] = [];
+		for (let i = oldStart + 1; i < oldEnd; i += 1) {
+			if (!usedOld.has(i)) remOld.push(i);
+		}
+		for (let j = newStart + 1; j < newEnd; j += 1) {
+			if (!usedNew.has(j)) remNew.push(j);
+		}
+		if (remOld.length > 0 && remOld.length === remNew.length) {
+			for (let k = 0; k < remOld.length; k += 1) {
+				oldToNew.set(remOld[k], remNew[k]);
+				usedOld.add(remOld[k]);
+				usedNew.add(remNew[k]);
+			}
+		}
+	}
+
+	return oldToNew;
+}
+
+export type ReconciledStepSectionsResult = {
+	stepSections: string[] | undefined;
+	conflict: { primary: string[] | undefined; secondary: string[] | undefined } | null;
+};
+
+export function reconcileMergedStepSections(options: {
+	baseSteps: readonly string[] | undefined;
+	normalizedBaseSteps?: readonly string[];
+	baseSections: readonly string[] | undefined;
+	normalizedBaseSections?: readonly string[];
+	primarySteps: readonly string[];
+	primarySections: readonly string[] | undefined;
+	secondarySteps: readonly string[];
+	secondarySections: readonly string[] | undefined;
+	mergedSteps: readonly string[];
+	prefer: 'primary' | 'secondary';
+	padToSteps?: boolean;
+}): ReconciledStepSectionsResult {
+	const {
+		baseSteps,
+		normalizedBaseSteps,
+		baseSections,
+		normalizedBaseSections,
+		primarySteps,
+		primarySections,
+		secondarySteps,
+		secondarySections,
+		mergedSteps,
+		prefer,
+		padToSteps = false
+	} = options;
+
+	const primaryEditedSteps =
+		!stringListEqual(primarySteps, baseSteps) &&
+		!(normalizedBaseSteps !== undefined && stringListEqual(primarySteps, normalizedBaseSteps));
+	const secondaryEditedSteps = !stringListEqual(secondarySteps, baseSteps);
+	const stepsMatch =
+		stringListEqual(primarySteps, secondarySteps) || (!primaryEditedSteps && !secondaryEditedSteps);
+
+	if (stepsMatch) {
+		const cleanPrimary = finalizeAlignedStepSections(
+			primarySections,
+			mergedSteps.length,
+			padToSteps
+		);
+		const cleanSecondary = finalizeAlignedStepSections(
+			secondarySections,
+			mergedSteps.length,
+			padToSteps
+		);
+		if (
+			stringListEqual(primarySections, secondarySections) ||
+			stringListEqual(cleanPrimary, cleanSecondary)
+		) {
+			return { stepSections: cleanSecondary, conflict: null };
+		}
+		if (
+			stringListEqual(primarySections, baseSections) ||
+			(normalizedBaseSections !== undefined &&
+				stringListEqual(primarySections, normalizedBaseSections))
+		) {
+			return { stepSections: cleanSecondary, conflict: null };
+		}
+		if (stringListEqual(secondarySections, baseSections)) {
+			return { stepSections: cleanPrimary, conflict: null };
+		}
+		const mergedAligned: string[] = new Array(mergedSteps.length);
+		let hasConflict = false;
+		for (let i = 0; i < mergedSteps.length; i += 1) {
+			const oldSec = typeof baseSections?.[i] === 'string' ? baseSections[i] : '';
+			const normOldSec =
+				normalizedBaseSections !== undefined
+					? typeof normalizedBaseSections[i] === 'string'
+						? normalizedBaseSections[i]
+						: ''
+					: oldSec.trim();
+			const pSec = typeof primarySections?.[i] === 'string' ? primarySections[i] : '';
+			const sSec = typeof secondarySections?.[i] === 'string' ? secondarySections[i] : '';
+			const pChanged = pSec !== oldSec && pSec !== normOldSec;
+			const sChanged = sSec !== oldSec;
+			if (!pChanged && sChanged) {
+				mergedAligned[i] = sSec;
+			} else if (pChanged && !sChanged) {
+				mergedAligned[i] = pSec;
+			} else if (!pChanged && !sChanged) {
+				mergedAligned[i] = sSec;
+			} else if (pSec === sSec) {
+				mergedAligned[i] = sSec;
+			} else {
+				hasConflict = true;
+				mergedAligned[i] = prefer === 'secondary' ? sSec : pSec;
+			}
+		}
+		return {
+			stepSections: finalizeAlignedStepSections(mergedAligned, mergedSteps.length, true),
+			conflict: hasConflict ? { primary: cleanPrimary, secondary: cleanSecondary } : null
+		};
+	}
+
+	if (primaryEditedSteps && secondaryEditedSteps) {
+		const cleanPrimary = finalizeAlignedStepSections(
+			primarySections,
+			primarySteps.length,
+			padToSteps
+		);
+		const cleanSecondary = finalizeAlignedStepSections(
+			secondarySections,
+			secondarySteps.length,
+			padToSteps
+		);
+		const primaryChangedSec =
+			!stringListEqual(primarySections, baseSections) &&
+			!(
+				normalizedBaseSections !== undefined &&
+				stringListEqual(primarySections, normalizedBaseSections)
+			);
+		const secondaryChangedSec = !stringListEqual(secondarySections, baseSections);
+		const hasSecConflict =
+			primaryChangedSec && secondaryChangedSec && !stringListEqual(cleanPrimary, cleanSecondary);
+		return {
+			stepSections: prefer === 'secondary' ? cleanSecondary : cleanPrimary,
+			conflict: hasSecConflict ? { primary: cleanPrimary, secondary: cleanSecondary } : null
+		};
+	}
+
+	const editorIsPrimary = primaryEditedSteps;
+	const editorSections = editorIsPrimary ? primarySections : secondarySections;
+	const otherSections = editorIsPrimary ? secondarySections : primarySections;
+	const otherChangedSections = editorIsPrimary
+		? !stringListEqual(secondarySections, baseSections)
+		: !stringListEqual(primarySections, baseSections) &&
+			!(
+				normalizedBaseSections !== undefined &&
+				stringListEqual(primarySections, normalizedBaseSections)
+			);
+
+	if (!otherChangedSections) {
+		return {
+			stepSections: finalizeAlignedStepSections(editorSections, mergedSteps.length, padToSteps),
+			conflict: null
+		};
+	}
+
+	const oldToNew = mapBaseStepsToEditedSteps(baseSteps ?? [], mergedSteps);
+	const newToOld = new Map<number, number>();
+	for (const [oldIdx, newIdx] of oldToNew) {
+		newToOld.set(newIdx, oldIdx);
+	}
+
+	const primaryAligned: string[] = new Array(mergedSteps.length);
+	const secondaryAligned: string[] = new Array(mergedSteps.length);
+	let hasConflict = false;
+
+	for (let newIdx = 0; newIdx < mergedSteps.length; newIdx += 1) {
+		const editorSec = typeof editorSections?.[newIdx] === 'string' ? editorSections[newIdx] : '';
+		const oldIdx = newToOld.get(newIdx);
+		if (oldIdx === undefined) {
+			primaryAligned[newIdx] = editorSec;
+			secondaryAligned[newIdx] = editorSec;
+			continue;
+		}
+		const oldSec = typeof baseSections?.[oldIdx] === 'string' ? baseSections[oldIdx] : '';
+		const normOldSec =
+			normalizedBaseSections !== undefined
+				? typeof normalizedBaseSections[oldIdx] === 'string'
+					? normalizedBaseSections[oldIdx]
+					: ''
+				: oldSec.trim();
+		const otherSec = typeof otherSections?.[oldIdx] === 'string' ? otherSections[oldIdx] : '';
+		const editorChanged = editorIsPrimary
+			? editorSec !== oldSec && editorSec !== normOldSec
+			: editorSec !== oldSec;
+		const otherChanged = editorIsPrimary
+			? otherSec !== oldSec
+			: otherSec !== oldSec && otherSec !== normOldSec;
+
+		if (!editorChanged && otherChanged) {
+			primaryAligned[newIdx] = otherSec;
+			secondaryAligned[newIdx] = otherSec;
+		} else if (editorChanged && !otherChanged) {
+			primaryAligned[newIdx] = editorSec;
+			secondaryAligned[newIdx] = editorSec;
+		} else if (!editorChanged && !otherChanged) {
+			primaryAligned[newIdx] = editorSec;
+			secondaryAligned[newIdx] = editorSec;
+		} else if (editorSec === otherSec) {
+			primaryAligned[newIdx] = editorSec;
+			secondaryAligned[newIdx] = editorSec;
+		} else {
+			hasConflict = true;
+			primaryAligned[newIdx] = editorIsPrimary ? editorSec : otherSec;
+			secondaryAligned[newIdx] = editorIsPrimary ? otherSec : editorSec;
+		}
+	}
+
+	const cleanPrimary = finalizeAlignedStepSections(primaryAligned, mergedSteps.length, true);
+	const cleanSecondary = finalizeAlignedStepSections(secondaryAligned, mergedSteps.length, true);
+	return {
+		stepSections: prefer === 'secondary' ? cleanSecondary : cleanPrimary,
+		conflict: hasConflict ? { primary: cleanPrimary, secondary: cleanSecondary } : null
 	};
 }
 
