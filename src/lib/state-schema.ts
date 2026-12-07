@@ -307,6 +307,7 @@ const rawShoppingItemSchema = z.object({
 	quantity: z.number().min(0).max(1_000_000),
 	unit: z.string().max(40),
 	checked: z.boolean(),
+	note: z.string().max(200).optional(),
 	category: z.string().max(100).optional(),
 	sourceKey: z.string().max(200).optional(),
 	requirementKey: z
@@ -410,6 +411,7 @@ export const appStateSchema = z
 		});
 
 		const shopping: ShoppingItem[] = raw.shopping.map((item) => {
+			const note = item.note?.trim() || undefined;
 			const category = item.category?.trim() || undefined;
 			const sourceKey = item.sourceKey?.trim() ? item.sourceKey : undefined;
 			const restockQuantity =
@@ -423,6 +425,7 @@ export const appStateSchema = z
 				quantity: normalizeZero(item.quantity),
 				unit: item.unit.trim() || 'piece',
 				checked: item.checked,
+				...(note !== undefined ? { note } : {}),
 				...(category !== undefined ? { category } : {}),
 				...(sourceKey !== undefined ? { sourceKey } : {}),
 				...(item.sample !== undefined ? { sample: item.sample } : {}),
@@ -659,6 +662,7 @@ const MEAL_OPT = [
 const DED_REQ = ['pantryId', 'name', 'quantity', 'unit'] as const;
 const SHOPPING_REQ = ['id', 'name', 'quantity', 'unit', 'checked'] as const;
 const SHOPPING_OPT = [
+	'note',
 	'category',
 	'sourceKey',
 	'requirementKey',
@@ -886,6 +890,7 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			!isCanonicalNumber(item.quantity, 0, 1_000_000) ||
 			!isAlreadyTrimmedString(item.unit, 1, 40) ||
 			typeof item.checked !== 'boolean' ||
+			(item.note !== undefined && !isAlreadyTrimmedString(item.note, 1, 200)) ||
 			(item.category !== undefined && !isAlreadyTrimmedString(item.category, 1, 100)) ||
 			(item.sourceKey !== undefined &&
 				!(isBoundedString(item.sourceKey, 1, 200) && item.sourceKey.trim().length > 0)) ||

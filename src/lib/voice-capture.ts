@@ -78,21 +78,49 @@ function isQuickShoppingDelimiter(code: number): boolean {
 	return code === 44 || code === 59 || code === 10 || code === 13;
 }
 
+function isLineBreakCode(code: number): boolean {
+	return code === 10 || code === 13;
+}
+
+function hasMatchingClosingParens(input: string, from: number, needed: number): boolean {
+	let depth = needed;
+	for (let idx = from; idx < input.length; idx += 1) {
+		const code = input.charCodeAt(idx);
+		if (isLineBreakCode(code)) return false;
+		if (code === 40) depth += 1;
+		else if (code === 41) {
+			depth -= 1;
+			if (depth <= 0) return true;
+		}
+	}
+	return false;
+}
+
 export function splitQuickShoppingSegments(input: string): string[] {
 	const length = input.length;
 	if (length === 0) return [];
 	const segments: string[] = [];
 	let segmentStart = 0;
 	let bracketCursor = 0;
+	let parenDepth = 0;
 	let i = 0;
 	while (i < length) {
-		if (!isQuickShoppingDelimiter(input.charCodeAt(i))) {
+		const chCode = input.charCodeAt(i);
+		if (!isQuickShoppingDelimiter(chCode)) {
+			if (chCode === 40) parenDepth += 1;
+			else if (chCode === 41 && parenDepth > 0) parenDepth -= 1;
 			i += 1;
 			continue;
 		}
+		let hasNewline = isLineBreakCode(chCode);
 		let runEnd = i + 1;
 		while (runEnd < length && isQuickShoppingDelimiter(input.charCodeAt(runEnd))) {
+			if (isLineBreakCode(input.charCodeAt(runEnd))) hasNewline = true;
 			runEnd += 1;
+		}
+		if (!hasNewline && parenDepth > 0 && hasMatchingClosingParens(input, runEnd, parenDepth)) {
+			i = runEnd;
+			continue;
 		}
 		if (bracketCursor < runEnd) bracketCursor = runEnd;
 		while (bracketCursor < length) {
@@ -107,11 +135,107 @@ export function splitQuickShoppingSegments(input: string): string[] {
 		const part = input.slice(segmentStart, i).trim();
 		if (part) segments.push(part);
 		segmentStart = runEnd;
+		parenDepth = 0;
 		i = runEnd;
 	}
 	const tail = input.slice(segmentStart).trim();
 	if (tail) segments.push(tail);
 	return segments;
+}
+
+const QUICK_SHOPPING_CONTAINER_SIZE_RE =
+	/^\d+(?:\.\d+)?(?:\s*[-/]\s*\d+(?:\.\d+)?)?\s*(?:fl\.?\s*oz|oz|ounces?|g|grams?|kg|kilograms?|mg|ml|milliliters?|millilitres?|l|liters?|litres?|lbs?|pounds?|pt|pints?|qt|quarts?|gal|gallons?)\.?$/i;
+const QUICK_SHOPPING_TRAILING_CONTAINER_RE =
+	/(?:^\d+(?:[./]\d+)?|\b(?:cans?|jars?|bottles?|packs?|packages?|bags?|boxes?|containers?|cartons?|tubs?|tins?|pouches?))$/i;
+
+function normalizeQuickShoppingNote(raw: string): string | undefined {
+	const cleaned = raw.replace(/\s+/g, ' ').trim().slice(0, 200).trim();
+	return cleaned || undefined;
+}
+
+function extractQuickShoppingNote(raw: string): {
+	body: string;
+	note?: string;
+} {
+	const trimmed = raw.trim();
+	if (!trimmed) return { body: '' };
+	const bulletMatch = /^([-*•]\s+)(.+)$/s.exec(trimmed);
+	const bullet = bulletMatch ? bulletMatch[1] : '';
+	const core = bulletMatch ? bulletMatch[2].trim() : trimmed;
+	if (!core) return { body: trimmed };
+
+	let parenDepth = 0;
+	let bracketDepth = 0;
+	for (let idx = 0; idx < core.length; idx += 1) {
+		const ch = core[idx];
+		if (ch === '(') {
+			parenDepth += 1;
+			continue;
+		}
+		if (ch === ')') {
+			if (parenDepth > 0) parenDepth -= 1;
+			continue;
+		}
+		if (ch === '[') {
+			bracketDepth += 1;
+			continue;
+		}
+		if (ch === ']') {
+			if (bracketDepth > 0) bracketDepth -= 1;
+			continue;
+		}
+		if (
+			parenDepth === 0 &&
+			bracketDepth === 0 &&
+			(ch === '-' || ch === '\u2013' || ch === '\u2014') &&
+			idx > 0 &&
+			idx + 1 < core.length &&
+			/\s/.test(core[idx - 1]) &&
+			/\s/.test(core[idx + 1])
+		) {
+			const left = stripTrailingChars(core.slice(0, idx).trim(), '.,;:').trim();
+			const right = core.slice(idx + 1).trim();
+			if (left && /\p{L}/u.test(left)) {
+				const note = normalizeQuickShoppingNote(right);
+				return {
+					body: `${bullet}${left}`.trim(),
+					...(note ? { note } : {})
+				};
+			}
+		}
+	}
+
+	if (core.endsWith(')')) {
+		let depth = 0;
+		let openParen = -1;
+		for (let idx = core.length - 1; idx >= 0; idx -= 1) {
+			const ch = core[idx];
+			if (ch === ')') depth += 1;
+			else if (ch === '(') {
+				depth -= 1;
+				if (depth === 0) {
+					openParen = idx;
+					break;
+				}
+			}
+		}
+		if (openParen > 0) {
+			const beforeParen = stripTrailingChars(core.slice(0, openParen).trim(), '.,;:').trim();
+			const insideParen = core.slice(openParen + 1, -1).trim();
+			const isContainerSize =
+				QUICK_SHOPPING_CONTAINER_SIZE_RE.test(insideParen) &&
+				QUICK_SHOPPING_TRAILING_CONTAINER_RE.test(beforeParen);
+			if (beforeParen && !isContainerSize) {
+				const note = normalizeQuickShoppingNote(insideParen);
+				return {
+					body: `${bullet}${beforeParen}`.trim(),
+					...(note ? { note } : {})
+				};
+			}
+		}
+	}
+
+	return { body: trimmed };
 }
 
 function extractQuickShoppingCategory(raw: string): {
@@ -153,11 +277,17 @@ function parseQuickShoppingChunk(
 			value = value.replace(/^([-*•]\s+)?and\s+/i, '$1').trim();
 		}
 		if (!value) continue;
-		const tagged = extractQuickShoppingCategory(value);
-		if (!tagged.body) continue;
-		const parsed = parseIngredientLine(tagged.body, { maxNameLength: 200 });
+		const outerTagged = extractQuickShoppingCategory(value);
+		if (!outerTagged.body) continue;
+		const noted = extractQuickShoppingNote(outerTagged.body);
+		if (!noted.body) continue;
+		const innerTagged = outerTagged.category
+			? { body: noted.body, category: outerTagged.category }
+			: extractQuickShoppingCategory(noted.body);
+		if (!innerTagged.body) continue;
+		const parsed = parseIngredientLine(innerTagged.body, { maxNameLength: 200 });
 		if (!parsed) {
-			if (hasNonPositiveLeadingQuantity(tagged.body)) {
+			if (hasNonPositiveLeadingQuantity(innerTagged.body)) {
 				return { items: [], error: 'Enter a quantity above zero.' };
 			}
 			continue;
@@ -169,7 +299,8 @@ function parseQuickShoppingChunk(
 			quantity,
 			unit: parsed.unit.slice(0, 40),
 			checked: false,
-			...(tagged.category ? { category: tagged.category } : {})
+			...(noted.note ? { note: noted.note } : {}),
+			...(innerTagged.category ? { category: innerTagged.category } : {})
 		});
 	}
 	return { items };

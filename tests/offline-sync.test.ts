@@ -4466,3 +4466,95 @@ test('note-only meals merge without orphanedMeal conflicts and retire synced pen
 	]);
 	sync.releaseLease();
 });
+
+test('ShoppingItem.note normalizes trimmed notes up to 200 chars, omits empty keys on legacy rows, and merges cleanly across 3-way sync', () => {
+	const base = createNewUserState();
+	base.shopping = [
+		{
+			id: 'legacy-milk',
+			name: 'milk',
+			quantity: 1,
+			unit: 'L',
+			checked: false,
+			sourceKey: 'week:2026-12-07'
+		},
+		{
+			id: 'legacy-butter',
+			name: 'butter',
+			quantity: 2,
+			unit: 'tbsp',
+			checked: false,
+			sourceKey: 'week:2026-12-07'
+		}
+	];
+
+	// 1. validateKitchenState trims valid notes, omits blank notes, and rejects notes > 200 chars
+	const rawCandidate = structuredClone(base);
+	rawCandidate.shopping[0] = { ...rawCandidate.shopping[0], note: '   ' };
+	rawCandidate.shopping[1] = { ...rawCandidate.shopping[1], note: '  Costco Kirkland unsalted  ' };
+	const validated = validateKitchenState(rawCandidate);
+	assert.ok(validated);
+	assert.equal('note' in validated.shopping[0], false);
+	assert.equal(validated.shopping[1].note, 'Costco Kirkland unsalted');
+	assert.equal(isStrictlyNormalizedKitchenState(validated), true);
+
+	// Fast strict check rejects untrimmed, empty-string, >200-char notes, and extra keys
+	const untrimmedState = structuredClone(validated);
+	untrimmedState.shopping[1].note = ' padded ';
+	assert.equal(isStrictlyNormalizedKitchenState(untrimmedState), false);
+
+	const emptyNoteKeyState = structuredClone(validated);
+	emptyNoteKeyState.shopping[0] = { ...emptyNoteKeyState.shopping[0], note: '' };
+	assert.equal(isStrictlyNormalizedKitchenState(emptyNoteKeyState), false);
+
+	const overlongNoteState = structuredClone(validated);
+	overlongNoteState.shopping[1].note = 'x'.repeat(201);
+	assert.equal(isStrictlyNormalizedKitchenState(overlongNoteState), false);
+	assert.equal(validateKitchenState(overlongNoteState), null);
+
+	// 2. Guest storage sanitizeKitchenState trims up to 200 chars and omits blank note keys
+	const guestSanitized = sanitizeKitchenState({
+		...structuredClone(base),
+		shopping: [
+			{ ...base.shopping[0], note: '   \n\t  ' },
+			{ ...base.shopping[1], note: `  ${'a'.repeat(220)}  ` }
+		]
+	});
+	assert.ok(guestSanitized);
+	assert.equal('note' in guestSanitized.shopping[0], false);
+	assert.equal(guestSanitized.shopping[1].note, 'a'.repeat(200));
+	assert.equal(isStrictlyNormalizedKitchenState(guestSanitized), true);
+
+	// 3. Omitting empty note keys preserves jsonEqual(merged.state, remoteState) on legacy rows
+	const localBlankNormalized = validateKitchenState({
+		...structuredClone(base),
+		shopping: base.shopping.map((item) => ({ ...item, note: '   ' }))
+	})!;
+	const remoteLegacy = structuredClone(base);
+	remoteLegacy.shopping[0].quantity = 2;
+	const legacyMerged = mergeKitchenStates(base, localBlankNormalized, remoteLegacy);
+	assert.equal(legacyMerged.conflicts.length, 0);
+	assert.equal(jsonEqual(legacyMerged.state, remoteLegacy), true);
+	assert.equal('note' in legacyMerged.state.shopping[0], false);
+
+	// 4. Disjoint 3-way merge: local adds shopper note while remote rescales uncustomized quantity
+	const localWithNote = structuredClone(base);
+	localWithNote.shopping[1].note = 'aisle 4 coupon';
+	const remoteRescaled = structuredClone(base);
+	remoteRescaled.shopping[1].quantity = 4;
+	const disjointMerged = mergeKitchenStates(base, localWithNote, remoteRescaled);
+	assert.equal(disjointMerged.conflicts.length, 0);
+	assert.equal(disjointMerged.state.shopping[1].note, 'aisle 4 coupon');
+	assert.equal(disjointMerged.state.shopping[1].quantity, 4);
+
+	// Clearing a shopper note propagates cleanly across 3-way sync and omits the empty key
+	const clearedBase = structuredClone(disjointMerged.state);
+	const clearedLocal = structuredClone(clearedBase);
+	delete clearedLocal.shopping[1].note;
+	const clearedRemote = structuredClone(clearedBase);
+	clearedRemote.shopping[0].checked = true;
+	const afterClearMerge = mergeKitchenStates(clearedBase, clearedLocal, clearedRemote);
+	assert.equal(afterClearMerge.conflicts.length, 0);
+	assert.equal('note' in afterClearMerge.state.shopping[1], false);
+	assert.equal(afterClearMerge.state.shopping[0].checked, true);
+});

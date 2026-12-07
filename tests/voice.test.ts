@@ -4081,3 +4081,113 @@ test('resolveClosedDialog resumes household only when signed in and clears house
 		assert.deepEqual(fn('household', 'household', true), { modal: '', resumeDialog: '' });
 	}
 });
+
+test('parseQuickShoppingItems and splitQuickShoppingSegments extract parenthetical and dash shopper notes without polluting item names or breaking container sizes and pantry merges', () => {
+	for (const [mod, unitlessDefault, canonicalDairy] of [
+		[voiceCaptureMod, 'each', 'Dairy & eggs']
+	] as const) {
+		let seq = 0;
+		const nextId = () => `n-${++seq}`;
+
+		// 1. Trailing parenthetical notes (including commas inside balanced parentheses in split mode)
+		assert.deepEqual(
+			mod.parseQuickShoppingItems('milk (lactose-free, organic), 2 eggs', {
+				split: true,
+				createId: nextId
+			}),
+			{
+				items: [
+					{
+						id: 'n-1',
+						name: 'milk',
+						quantity: 1,
+						unit: unitlessDefault,
+						checked: false,
+						note: 'lactose-free, organic'
+					},
+					{
+						id: 'n-2',
+						name: 'eggs',
+						quantity: 2,
+						unit: unitlessDefault,
+						checked: false
+					}
+				]
+			}
+		);
+
+		// 2. Dash / en-dash / em-dash notes with optional [Category] tags in either order
+		seq = 0;
+		assert.deepEqual(
+			mod.parseQuickShoppingItems(
+				'2 tbsp butter - Costco unsalted; 1 qt milk (lactose-free) [Dairy]; greek yogurt [Dairy] — aisle 4 coupon',
+				{ split: true, createId: nextId }
+			),
+			{
+				items: [
+					{
+						id: 'n-1',
+						name: 'butter',
+						quantity: 2,
+						unit: 'tbsp',
+						checked: false,
+						note: 'Costco unsalted'
+					},
+					{
+						id: 'n-2',
+						name: 'milk',
+						quantity: 1,
+						unit: 'qt',
+						checked: false,
+						category: canonicalDairy,
+						note: 'lactose-free'
+					},
+					{
+						id: 'n-3',
+						name: 'greek yogurt',
+						quantity: 1,
+						unit: unitlessDefault,
+						checked: false,
+						category: canonicalDairy,
+						note: 'aisle 4 coupon'
+					}
+				]
+			}
+		);
+
+		// 4. Notes longer than 200 characters truncate cleanly and empty parentheses/dashes omit note
+		const longNote = mod.parseQuickShoppingItems(`milk (${'x'.repeat(240)})`, { split: false });
+		assert.equal(longNote.items[0]?.name, 'milk');
+		assert.equal(longNote.items[0]?.note?.length, 200);
+	}
+
+	// 3. Domain-backed parseQuickShoppingItems preserves hyphenated ingredient names and sized container units
+	let seq = 0;
+	const tricky = voiceCaptureMod.parseQuickShoppingItems(
+		'2 cups all-purpose flour, 1 bottle extra-virgin olive oil, 2 (14 oz) cans diced tomatoes, 1 can (15 oz) black beans (low-sodium)',
+		{ split: true, createId: () => `t-${++seq}` }
+	);
+	assert.equal(tricky.error, undefined);
+	assert.equal(tricky.items.length, 4);
+	assert.equal(tricky.items[0]?.name, 'all-purpose flour');
+	assert.equal('note' in tricky.items[0]!, false);
+	assert.equal(tricky.items[1]?.name, 'extra-virgin olive oil');
+	assert.equal('note' in tricky.items[1]!, false);
+	assert.equal(tricky.items[2]?.name, 'diced tomatoes');
+	assert.equal(tricky.items[2]?.quantity, 2);
+	assert.equal('note' in tricky.items[2]!, false);
+	assert.equal(tricky.items[3]?.name, 'black beans');
+	assert.equal(tricky.items[3]?.note, 'low-sodium');
+
+	// 5. Pantry transfer parity: quick-added items with notes merge cleanly into existing pantry stock
+	const parsedForPantry = parseQuickShoppingItems('2 L milk (lactose-free)', { split: false });
+	const base = dataMod.createNewUserState();
+	base.pantry = [{ id: 'p-milk', name: 'milk', quantity: 1, unit: 'L', category: 'Dairy & eggs' }];
+	base.shopping = parsedForPantry.items.map((item) => ({ ...item, checked: true }));
+	const transferred = workflowsMod.movePurchasesToPantry(base, new Date('2026-12-07T12:00:00Z'));
+	assert.equal(transferred.shopping.length, 0);
+	assert.equal(transferred.pantry.length, 1);
+	assert.equal(transferred.pantry[0]?.name, 'milk');
+	assert.equal(transferred.pantry[0]?.quantity, 3);
+	assert.equal(transferred.pantry[0]?.unit, 'L');
+});

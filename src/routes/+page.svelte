@@ -279,14 +279,18 @@
 	} from '#lib/kitchen-workflows.ts';
 	import {
 		applyPantryDraft,
+		clearShoppingItemNote,
 		commitShoppingDraft,
+		commitShoppingNoteDraft,
 		createPantryDraft,
 		pantryFocusSelectors,
 		resolveNextSurvivingRowId,
 		shoppingFocusSelectors,
 		shoppingSourceLabel as formatShoppingSourceLabel,
 		switchShoppingDraft,
-		type ShoppingDraftWithId
+		switchShoppingNoteDraft,
+		type ShoppingDraftWithId,
+		type ShoppingNoteDraft
 	} from '#lib/list-editors.ts';
 	import {
 		COMPLEXITY_VALUES,
@@ -2088,6 +2092,9 @@
 	let editingShoppingId = $state('');
 	let editingShoppingDraft = $state<ShoppingDraftWithId | null>(null);
 	let editingShoppingSnapshot = $state<ShoppingItemSnapshot | null>(null);
+	let editingShoppingNoteId = $state('');
+	let editingShoppingNoteDraft = $state<ShoppingNoteDraft | null>(null);
+	let editingShoppingNoteSnapshot = $state<ShoppingItemSnapshot | null>(null);
 	let trackedScopes = $state<string[]>([]);
 	let trackedRecipeScopes = $state<string[]>([]);
 	let deletePassword = $state('');
@@ -3388,10 +3395,18 @@
 			applyShoppingEdit(item);
 			clearEditingShoppingState();
 		}
+		if (shoppingFilter === 'unpurchased' && item.checked && editingShoppingNoteId === item.id) {
+			applyShoppingNoteEdit(item);
+			clearEditingShoppingNoteState();
+		}
 	}
 	function applyShoppingEdit(item: AppState['shopping'][number]) {
 		if (!requireActiveHouseholdSession()) return;
 		normalizeShoppingItem(item, editingShoppingDraft?.id === item.id ? editingShoppingDraft : null);
+	}
+	function applyShoppingNoteEdit(item: AppState['shopping'][number]) {
+		if (!requireActiveHouseholdSession()) return;
+		commitShoppingNoteDraft(kitchen.shopping, item.id, editingShoppingNoteDraft);
 	}
 	function openStagedScan() {
 		if (!stagedScanFile) return;
@@ -3408,9 +3423,19 @@
 		editingShoppingDraft = null;
 		editingShoppingSnapshot = null;
 	}
+	function clearEditingShoppingNoteState() {
+		editingShoppingNoteId = '';
+		editingShoppingNoteDraft = null;
+		editingShoppingNoteSnapshot = null;
+	}
 	function pruneEditingShoppingState() {
 		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
 			clearEditingShoppingState();
+		if (
+			editingShoppingNoteId &&
+			!kitchen.shopping.some((entry) => entry.id === editingShoppingNoteId)
+		)
+			clearEditingShoppingNoteState();
 		shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 		shoppingSourceFilter = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
 	}
@@ -3469,6 +3494,10 @@
 		field: 'name' | 'quantity' | 'unit' = 'quantity'
 	) {
 		if (!requireActiveHouseholdSession()) return;
+		if (editingShoppingNoteId) {
+			commitShoppingNoteDraft(kitchen.shopping, editingShoppingNoteId, editingShoppingNoteDraft);
+			clearEditingShoppingNoteState();
+		}
 		const switched = switchShoppingDraft(
 			kitchen.shopping,
 			editingShoppingId,
@@ -3488,6 +3517,10 @@
 		await tick();
 		focusFirstMatching(shoppingFocusSelectors(id, 'edit'), activeFocusDoc());
 	}
+	async function focusShoppingNoteButton(id: string) {
+		await tick();
+		focusFirstMatching(shoppingFocusSelectors(id, 'note'), activeFocusDoc());
+	}
 	async function finishEditingShoppingItem(item: AppState['shopping'][number]) {
 		if (!requireActiveHouseholdSession()) return;
 		const id = item.id;
@@ -3503,6 +3536,50 @@
 		clearEditingShoppingState();
 		await focusShoppingEditButton(id);
 	}
+	async function startEditingShoppingNote(item: AppState['shopping'][number]) {
+		if (!requireActiveHouseholdSession()) return;
+		if (editingShoppingId) {
+			commitShoppingDraft(kitchen.shopping, editingShoppingId, editingShoppingDraft);
+			clearEditingShoppingState();
+		}
+		const switched = switchShoppingNoteDraft(
+			kitchen.shopping,
+			editingShoppingNoteId,
+			editingShoppingNoteDraft,
+			item
+		);
+		editingShoppingNoteSnapshot = switched.snapshot;
+		editingShoppingNoteId = switched.id;
+		editingShoppingNoteDraft = switched.draft;
+		await tick();
+		focusFirstMatching(
+			[`[data-shopping-note="${escapeSelectorValue(item.id)}"]`],
+			activeFocusDoc()
+		);
+	}
+	async function finishEditingShoppingNote(item: AppState['shopping'][number]) {
+		if (!requireActiveHouseholdSession()) return;
+		const id = item.id;
+		applyShoppingNoteEdit(item);
+		clearEditingShoppingNoteState();
+		await focusShoppingNoteButton(id);
+	}
+	async function clearEditingShoppingNote(item: AppState['shopping'][number]) {
+		if (!requireActiveHouseholdSession()) return;
+		const id = item.id;
+		clearShoppingItemNote(kitchen.shopping, id);
+		clearEditingShoppingNoteState();
+		await focusShoppingNoteButton(id);
+	}
+	async function cancelEditingShoppingNote() {
+		const id = editingShoppingNoteId;
+		if (!id) return;
+		const active = kitchen.shopping.find((entry) => entry.id === id);
+		if (active && editingShoppingNoteSnapshot)
+			revertShoppingItem(active, editingShoppingNoteSnapshot);
+		clearEditingShoppingNoteState();
+		await focusShoppingNoteButton(id);
+	}
 	function setDismissedShopping(next: AppState['dismissedShopping']) {
 		if (next) kitchen.dismissedShopping = next;
 		else delete kitchen.dismissedShopping;
@@ -3511,6 +3588,7 @@
 		if (!requireActiveHouseholdSession()) return;
 		const previousIds = visibleShopping.map((entry) => entry.id);
 		if (editingShoppingId === item.id) clearEditingShoppingState();
+		if (editingShoppingNoteId === item.id) clearEditingShoppingNoteState();
 		const removed = structuredClone($state.snapshot(item));
 		const next = deleteShoppingRow(kitchen, removed.id);
 		if (!next.removed) {
@@ -3518,11 +3596,13 @@
 			return;
 		}
 		if (editingShoppingId === item.id) clearEditingShoppingState();
+		if (editingShoppingNoteId === item.id) clearEditingShoppingNoteState();
 		setDismissedShopping(next.dismissedShopping);
 		kitchen.shopping = next.shopping;
 		pruneEditingShoppingState();
 		notify(`${item.name} removed.`, () => {
 			if (editingShoppingId === removed.id) clearEditingShoppingState();
+			if (editingShoppingNoteId === removed.id) clearEditingShoppingNoteState();
 			const restored = restoreShoppingRow(kitchen, removed);
 			setDismissedShopping(restored.dismissedShopping);
 			kitchen.shopping = restored.shopping;
@@ -7913,6 +7993,10 @@
 			commitShoppingDraft(kitchen.shopping, editingShoppingId, editingShoppingDraft);
 			clearEditingShoppingState();
 		}
+		if (editingShoppingNoteId) {
+			commitShoppingNoteDraft(kitchen.shopping, editingShoppingNoteId, editingShoppingNoteDraft);
+			clearEditingShoppingNoteState();
+		}
 	}
 	function addShoppingQuickItem() {
 		if (!requireActiveHouseholdSession()) return;
@@ -10976,13 +11060,25 @@
 			notify('There are no shopping items to export.');
 			return;
 		}
-		download(formatShoppingExportText(visibleShopping), 'flavorithm-shopping.txt', 'text/plain');
+		download(
+			formatShoppingExportText(visibleShopping, {
+				recipesById,
+				meals: kitchen.meals,
+				attributionIndex: shoppingAttributionIndex
+			}),
+			'flavorithm-shopping.txt',
+			'text/plain'
+		);
 	}
 	async function exportList() {
 		if (!requireActiveHouseholdSession('Sign in again to share your shopping list.')) return;
 		commitInlineEdits();
 		if (!visibleShopping.length) return;
-		const text = formatShoppingExportText(visibleShopping);
+		const text = formatShoppingExportText(visibleShopping, {
+			recipesById,
+			meals: kitchen.meals,
+			attributionIndex: shoppingAttributionIndex
+		});
 		const outcome = await sharePlainText(
 			{ title: 'Shopping list', text, filename: 'flavorithm-shopping.txt' },
 			{ navigator: typeof navigator !== 'undefined' ? navigator : undefined, download }
@@ -12586,6 +12682,9 @@
 						bind:editingShoppingId
 						bind:editingShoppingDraft
 						bind:editingShoppingSnapshot
+						bind:editingShoppingNoteId
+						bind:editingShoppingNoteDraft
+						bind:editingShoppingNoteSnapshot
 						bind:shoppingSourceFilter
 						sourceOptions={shoppingSourceOptions}
 						activeSourceOption={activeShoppingScopeOption}
@@ -12614,6 +12713,10 @@
 						onStartEdit={startEditingShoppingItem}
 						onFinishEdit={finishEditingShoppingItem}
 						onCancelEdit={cancelEditingShoppingItem}
+						onStartEditNote={startEditingShoppingNote}
+						onFinishEditNote={finishEditingShoppingNote}
+						onClearNote={clearEditingShoppingNote}
+						onCancelEditNote={cancelEditingShoppingNote}
 						onSelectSource={selectShoppingSourceFilter}
 						onClearScope={clearActiveShoppingScope}
 						onOpenAttributionRecipe={openShoppingAttributionRecipe}

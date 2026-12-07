@@ -656,3 +656,75 @@ test('shoppingSourceLabel formats meal-plan date spans and recipe titles, and Sh
 	const editFormMarkup = shoppingViewSource.slice(formStart, formEnd);
 	assert.equal(editFormMarkup.includes('onblur'), false);
 });
+
+test('switchShoppingNoteDraft, commitShoppingNoteDraft, and clearShoppingItemNote manage shopper notes without marking generated quantities customized', () => {
+	const items: ShoppingItem[] = [
+		{
+			id: 'wk-butter',
+			name: 'butter',
+			quantity: 2,
+			unit: 'tbsp',
+			checked: false,
+			sourceKey: 'week:2026-12-07',
+			requirementKey: 'butter::tbsp',
+			requirementQuantity: 2
+		},
+		{
+			id: 'sample-milk',
+			name: 'milk',
+			quantity: 1,
+			unit: 'L',
+			checked: false,
+			sample: true,
+			note: 'whole milk'
+		}
+	];
+
+	assert.deepEqual(shoppingFocusSelectors('wk-butter', 'note'), [
+		'[data-shopping-note-toggle="wk-butter"]',
+		'[data-shopping-edit="wk-butter"]',
+		'[data-shopping-check="wk-butter"]',
+		'[data-shopping-complete-transfer]',
+		'[data-shopping-browse]',
+		'[data-shopping-quick-add]'
+	]);
+
+	// 1. Open note draft on generated week:* row, enter note, and switch to sample-milk -> auto-commits note without customized: true
+	const firstSwitch = listEditorsMod.switchShoppingNoteDraft(items, '', null, items[0]);
+	assert.equal(firstSwitch.id, 'wk-butter');
+	assert.deepEqual(firstSwitch.draft, { id: 'wk-butter', note: '' });
+	assert.equal(firstSwitch.snapshot.customized, undefined);
+
+	const secondSwitch = listEditorsMod.switchShoppingNoteDraft(
+		items,
+		firstSwitch.id,
+		{ id: 'wk-butter', note: '  aisle 4 coupon  ' },
+		items[1]
+	);
+	assert.equal(items[0].note, 'aisle 4 coupon');
+	assert.equal('customized' in items[0], false);
+	assert.equal(secondSwitch.id, 'sample-milk');
+	assert.deepEqual(secondSwitch.draft, { id: 'sample-milk', note: 'whole milk' });
+
+	// 2. Editing a sample row's note promotes sample while omitting empty note on clear
+	const committed = listEditorsMod.commitShoppingNoteDraft(items, 'sample-milk', {
+		id: 'sample-milk',
+		note: 'lactose-free'
+	});
+	assert.equal(committed, true);
+	assert.equal(items[1].note, 'lactose-free');
+	assert.equal('sample' in items[1], false);
+
+	const cleared = listEditorsMod.clearShoppingItemNote(items, 'sample-milk');
+	assert.equal(cleared, true);
+	assert.equal('note' in items[1], false);
+	assert.equal(listEditorsMod.clearShoppingItemNote(items, 'missing-id'), false);
+
+	// 3. ShoppingView note form also omits blur auto-commits so Save, Clear, and Escape remain explicit
+	const shoppingViewSource = readRepoFile('src/lib/components/ShoppingView.svelte');
+	const noteFormStart = shoppingViewSource.indexOf('class="shopping-note-form"');
+	const noteFormEnd = shoppingViewSource.indexOf('</form>', noteFormStart);
+	assert.notEqual(noteFormStart, -1);
+	assert.notEqual(noteFormEnd, -1);
+	assert.equal(shoppingViewSource.slice(noteFormStart, noteFormEnd).includes('onblur'), false);
+});
