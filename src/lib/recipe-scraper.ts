@@ -5,7 +5,12 @@ import {
 	parseIngredientLine,
 	unitInfo
 } from './domain.ts';
-import { clampSubTimesWithinMax, isPublicHttpsHost, recipeHandsOnTime } from './recipe-draft.ts';
+import {
+	clampSubTimesWithinMax,
+	MAX_RECIPE_SOURCE_URL_LENGTH,
+	parseHttpsUrl,
+	recipeHandsOnTime
+} from './recipe-draft.ts';
 import type { Recipe, RecipeIngredient } from './types.ts';
 
 export type ScrapedRecipeMetadata = {
@@ -2283,18 +2288,7 @@ function inferDifficulty(timeMinutes: number, stepCount: number, ingredientCount
 }
 
 function safeHttpsImage(value: string): string {
-	if (!value || value.length > 4_000) return '';
-	try {
-		const url = new URL(value);
-		return url.protocol === 'https:' &&
-			!url.username &&
-			!url.password &&
-			isPublicHttpsHost(url.hostname)
-			? url.toString()
-			: '';
-	} catch {
-		return '';
-	}
+	return parseHttpsUrl(value, { maxLength: MAX_RECIPE_SOURCE_URL_LENGTH })?.toString() ?? '';
 }
 
 const NUTRITION_KEYS: Array<keyof Recipe['nutrition']> = [

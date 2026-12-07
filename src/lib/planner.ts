@@ -13,7 +13,12 @@ import {
 	validateShoppingDateRange,
 	weekStartForDate
 } from './kitchen-workflows.ts';
-import { isValidServings, MAX_SERVINGS } from './recipe-draft.ts';
+import {
+	isHttpsUrl,
+	isValidServings,
+	MAX_RECIPE_SOURCE_URL_LENGTH,
+	MAX_SERVINGS
+} from './recipe-draft.ts';
 import type { AppState, Ingredient, Meal, Recipe, ShoppingItem } from './types.ts';
 
 export const MEAL_STORAGE_LIMIT_MESSAGE =
@@ -141,16 +146,6 @@ function slotSortRank(slot: string): number {
 			return 2;
 		default:
 			return 3;
-	}
-}
-
-function isSafeHttpsUrl(value: string | undefined): value is string {
-	if (!value || value.length > 4_000) return false;
-	try {
-		const parsed = new URL(value);
-		return parsed.protocol === 'https:' && !parsed.username && !parsed.password;
-	} catch {
-		return false;
 	}
 }
 
@@ -396,7 +391,12 @@ export function formatMealPlanIcs(input: MealPlanIcsInput): string {
 			const recipeDescription = entry.recipe.description?.trim();
 			if (recipeDescription) descriptionParts.push(recipeDescription);
 			const trimmedSource = entry.recipe.source?.trim();
-			if (isSafeHttpsUrl(trimmedSource)) {
+			if (
+				isHttpsUrl(trimmedSource, {
+					maxLength: MAX_RECIPE_SOURCE_URL_LENGTH,
+					requirePublicHost: false
+				})
+			) {
 				descriptionParts.push(`Source: ${trimmedSource}`);
 			}
 		}

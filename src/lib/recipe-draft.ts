@@ -27,14 +27,37 @@ export const MAX_RECIPE_SECTION_LENGTH = 100;
 export const MAX_RECIPE_SOURCE_NAME_LENGTH = 200;
 export const MAX_RECIPE_SOURCE_URL_LENGTH = 4_000;
 
-function parseIPv4Value(address: string): number | null {
-	if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(address)) return null;
+export interface PublicHostOptions {
+	blockIpv4Reserved192_0_0_16?: boolean;
+	blockExtendedIpv6Reserved?: boolean;
+}
+
+export interface HttpsUrlOptions {
+	allowEmpty?: boolean;
+	trim?: boolean;
+	maxLength?: number;
+	requirePublicHost?: boolean;
+	requireStandardPort?: boolean;
+	hostOptions?: PublicHostOptions;
+}
+
+export type HttpsUrlValidationFailure =
+	'empty' | 'too_long' | 'invalid' | 'protocol' | 'credentials' | 'port' | 'host';
+
+export type HttpsUrlValidationResult =
+	{ ok: true; url: URL | null } | { ok: false; reason: HttpsUrlValidationFailure };
+
+function parseIPv4Value(address: string, strictOctets = false): number | null {
+	const pattern = strictOctets
+		? /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/
+		: /^\d{1,3}(?:\.\d{1,3}){3}$/;
+	if (!pattern.test(address)) return null;
 	const parts = address.split('.').map((part) => Number(part));
 	if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
 	return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
 }
 
-function isPublicIPv4Value(value: number): boolean {
+function isPublicIPv4Value(value: number, options?: PublicHostOptions): boolean {
 	const inCidr = (base: number, mask: number) => (value & mask) >>> 0 === base >>> 0;
 	if (
 		inCidr(0x00000000, 0xff000000) || // 0.0.0.0/8
@@ -43,8 +66,10 @@ function isPublicIPv4Value(value: number): boolean {
 		inCidr(0x7f000000, 0xff000000) || // 127.0.0.0/8
 		inCidr(0xa9fe0000, 0xffff0000) || // 169.254.0.0/16
 		inCidr(0xac100000, 0xfff00000) || // 172.16.0.0/12
-		inCidr(0xc0000000, 0xffffff00) || // 192.0.0.0/24
-		inCidr(0xc0000200, 0xffffff00) || // 192.0.2.0/24 (TEST-NET-1)
+		(options?.blockIpv4Reserved192_0_0_16
+			? inCidr(0xc0000000, 0xffff0000) // 192.0.0.0/16
+			: inCidr(0xc0000000, 0xffffff00) || // 192.0.0.0/24
+				inCidr(0xc0000200, 0xffffff00)) || // 192.0.2.0/24 (TEST-NET-1)
 		inCidr(0xc0586300, 0xffffff00) || // 192.88.99.0/24 (6to4 relay)
 		inCidr(0xc0a80000, 0xffff0000) || // 192.168.0.0/16
 		inCidr(0xc6120000, 0xfffe0000) || // 198.18.0.0/15
@@ -58,8 +83,9 @@ function isPublicIPv4Value(value: number): boolean {
 	return true;
 }
 
-function parseIPv6Words(address: string): number[] | null {
+function parseIPv6Words(address: string, allowEmbeddedIPv4 = true): number[] | null {
 	if (!address || address.includes('%')) return null;
+	if (!allowEmbeddedIPv4 && address.includes('.')) return null;
 	const halves = address.split('::');
 	if (halves.length > 2) return null;
 
@@ -92,16 +118,32 @@ function parseIPv6Words(address: string): number[] | null {
 	return words;
 }
 
-function isPublicIPv6Words(words: number[]): boolean {
-	// Global unicast 2000::/3 excluding documentation (2001:db8::/32), Teredo (2001::/32), and 6to4 (2002::/16).
+function isPublicIPv6Words(words: number[], options?: PublicHostOptions): boolean {
+	// Global unicast 2000::/3 excluding documentation, protocol assignments/Teredo, and 6to4 (2002::/16).
 	if (words[0] < 0x2000 || words[0] > 0x3fff) return false;
+	if (words[0] === 0x2002) return false;
+	if (options?.blockExtendedIpv6Reserved) {
+		if (words[0] === 0x2001 && words[1] < 0x0200) return false; // 2001::/23
+		if (words[0] === 0x2001 && words[1] >= 0x0db8 && words[1] < 0x0dc0) return false; // 2001:db8::/29
+		if (words[0] === 0x3fff && words[1] < 0x0010) return false; // 3fff::/28
+		return true;
+	}
 	if (words[0] === 0x2001 && words[1] === 0x0db8) return false;
 	if (words[0] === 0x2001 && words[1] === 0x0000) return false;
-	if (words[0] === 0x2002) return false;
 	return true;
 }
 
-export function isPublicHttpsHost(rawHostname: string): boolean {
+export function isPublicIpAddress(value: string, options?: PublicHostOptions): boolean {
+	if (!value) return false;
+	if (value.includes(':')) {
+		const words = parseIPv6Words(value, !options?.blockExtendedIpv6Reserved);
+		return Boolean(words && isPublicIPv6Words(words, options));
+	}
+	const ipv4 = parseIPv4Value(value, true);
+	return ipv4 !== null && isPublicIPv4Value(ipv4, options);
+}
+
+export function isPublicHttpsHost(rawHostname: string, options?: PublicHostOptions): boolean {
 	const lowered = rawHostname.toLowerCase();
 	const isBracketedIPv6 = lowered.startsWith('[') && lowered.endsWith(']');
 	const hostname = isBracketedIPv6 ? lowered.slice(1, -1) : lowered;
@@ -115,28 +157,73 @@ export function isPublicHttpsHost(rawHostname: string): boolean {
 		return false;
 	}
 	if (isBracketedIPv6 || hostname.includes(':')) {
-		const words = parseIPv6Words(hostname);
-		return Boolean(words && isPublicIPv6Words(words));
+		const words = parseIPv6Words(hostname, !options?.blockExtendedIpv6Reserved);
+		return Boolean(words && isPublicIPv6Words(words, options));
 	}
 	const ipv4 = parseIPv4Value(hostname);
-	if (ipv4 !== null && !isPublicIPv4Value(ipv4)) {
+	if (ipv4 !== null && !isPublicIPv4Value(ipv4, options)) {
 		return false;
 	}
 	return true;
 }
 
-export function isPublicHttpsSourceUrl(value: string): boolean {
-	const trimmed = value.trim();
-	if (!trimmed) return true;
-	if (trimmed.length > MAX_RECIPE_SOURCE_URL_LENGTH) return false;
-	try {
-		const url = new URL(trimmed);
-		return (
-			url.protocol === 'https:' && !url.username && !url.password && isPublicHttpsHost(url.hostname)
-		);
-	} catch {
-		return false;
+export function validateHttpsUrl(
+	value: string | undefined,
+	options: HttpsUrlOptions = {}
+): HttpsUrlValidationResult {
+	const raw = typeof value === 'string' ? (options.trim ? value.trim() : value) : '';
+	if (!raw) {
+		return options.allowEmpty ? { ok: true, url: null } : { ok: false, reason: 'empty' };
 	}
+	if (options.maxLength !== undefined && raw.length > options.maxLength) {
+		return { ok: false, reason: 'too_long' };
+	}
+	let url: URL;
+	try {
+		url = new URL(raw);
+	} catch {
+		return { ok: false, reason: 'invalid' };
+	}
+	if (url.protocol !== 'https:') {
+		return { ok: false, reason: 'protocol' };
+	}
+	if (url.username || url.password) {
+		return { ok: false, reason: 'credentials' };
+	}
+	if (options.requireStandardPort && url.port) {
+		return { ok: false, reason: 'port' };
+	}
+	if (
+		options.requirePublicHost !== false &&
+		!isPublicHttpsHost(url.hostname, options.hostOptions)
+	) {
+		return { ok: false, reason: 'host' };
+	}
+	return { ok: true, url };
+}
+
+export function parseHttpsUrl(
+	value: string | undefined,
+	options?: Omit<HttpsUrlOptions, 'allowEmpty'>
+): URL | null {
+	const result = validateHttpsUrl(value, { ...options, allowEmpty: false });
+	return result.ok ? result.url : null;
+}
+
+export function isHttpsUrl(
+	value: string | undefined,
+	options?: Omit<HttpsUrlOptions, 'allowEmpty'>
+): value is string {
+	return validateHttpsUrl(value, { ...options, allowEmpty: false }).ok;
+}
+
+export function isPublicHttpsSourceUrl(value: string): boolean {
+	return validateHttpsUrl(value, {
+		allowEmpty: true,
+		trim: true,
+		maxLength: MAX_RECIPE_SOURCE_URL_LENGTH,
+		requirePublicHost: true
+	}).ok;
 }
 
 export type SavedRecipeLookupItem = Pick<Recipe, 'id' | 'title' | 'source' | 'saved'>;
@@ -339,15 +426,10 @@ export function recipeDetailTimeBadges(
 }
 
 export function isPublicHttpsUrl(value: string): boolean {
-	if (!value || value.length > 4_000) return false;
-	try {
-		const url = new URL(value);
-		return (
-			url.protocol === 'https:' && !url.username && !url.password && isPublicHttpsHost(url.hostname)
-		);
-	} catch {
-		return false;
-	}
+	return isHttpsUrl(value, {
+		maxLength: MAX_RECIPE_SOURCE_URL_LENGTH,
+		requirePublicHost: true
+	});
 }
 
 const INVARIANT_SINGULAR_TAG_WORDS = new Set([

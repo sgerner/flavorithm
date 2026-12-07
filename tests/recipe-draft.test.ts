@@ -24,7 +24,10 @@ import {
 	insertDraftItem,
 	insertDraftStep,
 	isDraftNutritionStale,
+	isHttpsUrl,
+	isPublicHttpsHost,
 	isPublicHttpsUrl,
+	isPublicIpAddress,
 	isValidNutrition,
 	isValidServings,
 	MAX_DRAFT_INGREDIENTS,
@@ -39,12 +42,14 @@ import {
 	formatCompactRecipeTime,
 	parseDraftIngredientLines,
 	parseDraftIngredientQuantity,
+	parseHttpsUrl,
 	parsePastedSteps,
 	recipeDetailTimeBadges,
 	recipeHandsOnTime,
 	removeDraftStep,
 	setDraftStepSection,
 	shouldOpenDraftNutrition,
+	validateHttpsUrl,
 	validateRecipeDraft
 } from '#lib/recipe-draft.ts';
 import type { Recipe } from '#lib/types.ts';
@@ -1300,4 +1305,73 @@ test('findMatchingSavedRecipe matches saved recipes by normalized URL or title a
 		}),
 		null
 	);
+});
+
+test('shared parameterized HTTPS URL and IP helpers preserve client and server validation parity', () => {
+	// Default client host rules accept 192.0.1.1, 3fff::1, 2001:100::1, 2001:dbf::1
+	assert.equal(isPublicHttpsHost('192.0.1.1'), true);
+	assert.equal(isPublicHttpsHost('[3fff::1]'), true);
+	assert.equal(isPublicHttpsHost('[2001:100::1]'), true);
+	assert.equal(isPublicHttpsHost('[2001:dbf::1]'), true);
+	assert.equal(isPublicHttpsHost('192.0.2.1'), false);
+	assert.equal(isPublicHttpsHost('[2001:db8::1]'), false);
+	assert.equal(isPublicHttpsHost('[2001::1]'), false);
+	assert.equal(isPublicHttpsHost('[2002::1]'), false);
+
+	// Server host options block 192.0.0.0/16 and extended IPv6 reserved/documentation prefixes
+	const serverOpts = {
+		blockIpv4Reserved192_0_0_16: true,
+		blockExtendedIpv6Reserved: true
+	};
+	assert.equal(isPublicHttpsHost('192.0.1.1', serverOpts), false);
+	assert.equal(isPublicHttpsHost('[3fff::1]', serverOpts), false);
+	assert.equal(isPublicHttpsHost('[2001:100::1]', serverOpts), false);
+	assert.equal(isPublicHttpsHost('[2001:dbf::1]', serverOpts), false);
+	assert.equal(isPublicHttpsHost('93.184.216.34', serverOpts), true);
+	assert.equal(isPublicHttpsHost('[2606:4700:4700::1111]', serverOpts), true);
+
+	// isPublicIpAddress accepts only valid public IP literals, never domain names
+	assert.equal(isPublicIpAddress('93.184.216.34', serverOpts), true);
+	assert.equal(isPublicIpAddress('2606:4700:4700::1111', serverOpts), true);
+	assert.equal(isPublicIpAddress('example.com', serverOpts), false);
+	assert.equal(isPublicIpAddress('127.0.0.1', serverOpts), false);
+	assert.equal(isPublicIpAddress('192.0.1.1', serverOpts), false);
+	assert.equal(isPublicIpAddress('3fff::1', serverOpts), false);
+	assert.equal(isPublicIpAddress('010.0.0.1', serverOpts), false);
+
+	// validateHttpsUrl reports exact failure reasons
+	assert.deepEqual(validateHttpsUrl(''), { ok: false, reason: 'empty' });
+	assert.deepEqual(validateHttpsUrl('   ', { trim: true, allowEmpty: true }), {
+		ok: true,
+		url: null
+	});
+	assert.deepEqual(validateHttpsUrl('https://example.com/abcdef', { maxLength: 10 }), {
+		ok: false,
+		reason: 'too_long'
+	});
+	assert.deepEqual(validateHttpsUrl('not-a-url'), { ok: false, reason: 'invalid' });
+	assert.deepEqual(validateHttpsUrl('http://example.com'), { ok: false, reason: 'protocol' });
+	assert.deepEqual(validateHttpsUrl('https://user:pass@example.com'), {
+		ok: false,
+		reason: 'credentials'
+	});
+	assert.deepEqual(validateHttpsUrl('https://example.com:8443', { requireStandardPort: true }), {
+		ok: false,
+		reason: 'port'
+	});
+	assert.equal(validateHttpsUrl('https://example.com:443', { requireStandardPort: true }).ok, true);
+	assert.deepEqual(validateHttpsUrl('https://localhost/recipe'), { ok: false, reason: 'host' });
+
+	// Hostless mode accepts localhost/private hosts while still enforcing https and no credentials
+	assert.equal(isHttpsUrl('https://localhost:8443/recipe', { requirePublicHost: false }), true);
+	assert.equal(
+		isHttpsUrl('https://user:pass@localhost/recipe', { requirePublicHost: false }),
+		false
+	);
+	assert.equal(isHttpsUrl('http://localhost/recipe', { requirePublicHost: false }), false);
+	assert.equal(
+		parseHttpsUrl('https://127.0.0.1:8443/path', { requirePublicHost: false })?.hostname,
+		'127.0.0.1'
+	);
+	assert.equal(parseHttpsUrl('https://127.0.0.1:8443/path'), null);
 });

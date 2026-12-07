@@ -2884,6 +2884,36 @@ test('capture URL validation allows arbitrary public HTTPS hosts while blocking 
 	}
 });
 
+test('capture URL and DNS validation preserve server IPv4 192.0.0.0/16 and extended IPv6 reserved prefix blocks', async () => {
+	for (const url of [
+		'https://192.0.1.1/recipe',
+		'https://[3fff::1]/recipe',
+		'https://[2001:100::1]/recipe',
+		'https://[2001:dbf::1]/recipe'
+	]) {
+		assert.throws(
+			() => validateCaptureRecipeUrl(url),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 400 &&
+				error.message === 'Recipe page host must be public.',
+			url
+		);
+	}
+	for (const address of ['192.0.1.1', '3fff::1', '2001:100::1', '2001:dbf::1']) {
+		await assert.rejects(
+			fetchCaptureRecipePage('https://recipes.example.test/recipe', {
+				resolveAddresses: async () => [address],
+				requestPinned: async () => new Response('<html></html>')
+			}),
+			(error: unknown) =>
+				error instanceof AIRequestError &&
+				error.status === 400 &&
+				error.message === 'Recipe page host did not resolve to a public address.'
+		);
+	}
+});
+
 test('capture page transport rejects private DNS answers and unsafe redirects', async () => {
 	let requests = 0;
 	await assert.rejects(

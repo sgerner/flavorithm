@@ -17,6 +17,7 @@ import {
 	clampSubTimesWithinMax,
 	collectHouseholdRecipeTags,
 	isDraftNutritionStale,
+	isHttpsUrl,
 	isValidNutrition,
 	MAX_COOKING_TIME,
 	MAX_DRAFT_INGREDIENTS,
@@ -26,6 +27,7 @@ import {
 	MAX_PINNED_TAG_LENGTH,
 	MAX_PINNED_TAGS,
 	MAX_RECIPE_SECTION_LENGTH,
+	MAX_RECIPE_SOURCE_URL_LENGTH,
 	MAX_RECIPE_TAG_LENGTH,
 	MAX_RECIPE_UI_TAGS,
 	MIN_INGREDIENT_QUANTITY,
@@ -33,6 +35,7 @@ import {
 	normalizePinnedTags,
 	normalizeRecipeTagLabel,
 	normalizeRecipeTagMatchKey,
+	parseHttpsUrl,
 	prefersCanonicalTagLabel,
 	recipeDetailTimeBadges,
 	recipeHandsOnTime,
@@ -1137,16 +1140,6 @@ export function createBlankRecipe(id: string = crypto.randomUUID()): Recipe {
 	};
 }
 
-function isPublicHttpsLink(value: string | undefined): value is string {
-	if (!value || value.length > 4_000) return false;
-	try {
-		const parsed = new URL(value);
-		return parsed.protocol === 'https:' && !parsed.username && !parsed.password;
-	} catch {
-		return false;
-	}
-}
-
 export function formatDuplicateRecipeTitle(title: string): string {
 	const base = title.trim() || 'Recipe';
 	const maxBaseLength = MAX_RECIPE_TITLE_LENGTH - COPY_RECIPE_SUFFIX.length;
@@ -1254,9 +1247,20 @@ export function createDuplicateRecipeDraft(
 	].slice(0, 30);
 	const trimmedImage = recipe.image.trim();
 	const image =
-		COVER_PATH.test(trimmedImage) || isPublicHttpsLink(trimmedImage) ? trimmedImage : '';
+		COVER_PATH.test(trimmedImage) ||
+		isHttpsUrl(trimmedImage, {
+			maxLength: MAX_RECIPE_SOURCE_URL_LENGTH,
+			requirePublicHost: false
+		})
+			? trimmedImage
+			: '';
 	const trimmedSource = recipe.source?.trim();
-	const source = isPublicHttpsLink(trimmedSource) ? trimmedSource : undefined;
+	const source = isHttpsUrl(trimmedSource, {
+		maxLength: MAX_RECIPE_SOURCE_URL_LENGTH,
+		requirePublicHost: false
+	})
+		? trimmedSource
+		: undefined;
 	const trimmedSourceName = recipe.sourceName?.trim().slice(0, 200);
 	const sourceName = trimmedSourceName || undefined;
 	const importNotes = recipe.importNotes
@@ -1356,15 +1360,11 @@ function safeDecodeUrlPart(value: string): string {
 export function recipeSourceSearchText(source: string | undefined): string {
 	const trimmed = typeof source === 'string' ? source.trim() : '';
 	if (!trimmed) return '';
-	try {
-		const url = new URL(trimmed);
-		if (url.protocol !== 'https:' || url.username || url.password) return '';
-		const raw = [url.hostname, safeDecodeUrlPart(url.pathname)].filter(Boolean).join(' ');
-		const tokenized = raw.replace(/[./?&=_-]+/g, ' ');
-		return `${raw} ${tokenized}`.trim();
-	} catch {
-		return '';
-	}
+	const url = parseHttpsUrl(trimmed, { requirePublicHost: false });
+	if (!url) return '';
+	const raw = [url.hostname, safeDecodeUrlPart(url.pathname)].filter(Boolean).join(' ');
+	const tokenized = raw.replace(/[./?&=_-]+/g, ' ');
+	return `${raw} ${tokenized}`.trim();
 }
 
 function normalizeRecipeSearchText(value: string): string {
@@ -1489,7 +1489,12 @@ export function formatRecipeShareText(recipe: Recipe, servings?: number): string
 
 	const trimmedSourceName = recipe.sourceName?.trim().slice(0, 200) || '';
 	const trimmedSource = recipe.source?.trim();
-	const safeSource = isPublicHttpsLink(trimmedSource) ? trimmedSource : '';
+	const safeSource = isHttpsUrl(trimmedSource, {
+		maxLength: MAX_RECIPE_SOURCE_URL_LENGTH,
+		requirePublicHost: false
+	})
+		? trimmedSource
+		: '';
 	if (trimmedSourceName && safeSource) {
 		sections.push(`Source: ${trimmedSourceName} (${safeSource})`);
 	} else if (trimmedSourceName) {

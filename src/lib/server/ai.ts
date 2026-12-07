@@ -16,7 +16,14 @@ import { isIP } from 'node:net';
 import { z } from 'zod';
 import { ButlerCommandSchema, ButlerResponseSchema, type ButlerCommand } from '#lib/butler.ts';
 import { normalizeName } from '#lib/domain.ts';
-import { clampSubTimesWithinMax, MAX_COOKING_TIME } from '#lib/recipe-draft.ts';
+import {
+	clampSubTimesWithinMax,
+	isPublicIpAddress,
+	MAX_COOKING_TIME,
+	parseHttpsUrl,
+	validateHttpsUrl,
+	type PublicHostOptions
+} from '#lib/recipe-draft.ts';
 import {
 	buildStructuredRecipeDraft,
 	containsEmbeddedUrlScheme,
@@ -2901,32 +2908,35 @@ async function searchRecipes(prompt: string, fetcher: Fetcher, requestSignal?: A
 	return { results };
 }
 
+const SERVER_PUBLIC_HOST_OPTIONS: PublicHostOptions = {
+	blockIpv4Reserved192_0_0_16: true,
+	blockExtendedIpv6Reserved: true
+};
+
 export function validateCaptureRecipeUrl(value: string): URL {
-	if (value.length > 2_048) throw new AIRequestError('Recipe page URL is too long.', 400);
-	let url: URL;
-	try {
-		url = new URL(value);
-	} catch {
-		throw new AIRequestError('Choose a valid recipe page URL.', 400);
+	const check = validateHttpsUrl(value, {
+		maxLength: 2_048,
+		requireStandardPort: true,
+		hostOptions: SERVER_PUBLIC_HOST_OPTIONS
+	});
+	if (!check.ok) {
+		switch (check.reason) {
+			case 'too_long':
+				throw new AIRequestError('Recipe page URL is too long.', 400);
+			case 'protocol':
+			case 'credentials':
+			case 'port':
+				throw new AIRequestError(
+					'Recipe capture only supports public HTTPS pages on the standard port, without embedded credentials.',
+					400
+				);
+			case 'host':
+				throw new AIRequestError('Recipe page host must be public.', 400);
+			default:
+				throw new AIRequestError('Choose a valid recipe page URL.', 400);
+		}
 	}
-	const hostname = unbracketHostname(url.hostname.toLowerCase());
-	const ipVersion = isIP(hostname);
-	const hasCredentials = Boolean(url.username) || Boolean(url.password);
-	if (url.protocol !== 'https:' || hasCredentials || url.port) {
-		throw new AIRequestError(
-			'Recipe capture only supports public HTTPS pages on the standard port, without embedded credentials.',
-			400
-		);
-	}
-	if (
-		hostname.endsWith('.') ||
-		hostname === 'localhost' ||
-		hostname.endsWith('.localhost') ||
-		hostname.endsWith('.local') ||
-		(ipVersion !== 0 && !isPublicAddress(hostname))
-	) {
-		throw new AIRequestError('Recipe page host must be public.', 400);
-	}
+	const url = check.url!;
 	url.hash = '';
 	return url;
 }
@@ -3063,7 +3073,10 @@ async function resolvePublicAddress(
 				);
 			})
 		]);
-		if (!addresses.length || addresses.some((address) => !isPublicAddress(address))) {
+		if (
+			!addresses.length ||
+			addresses.some((address) => !isPublicIpAddress(address, SERVER_PUBLIC_HOST_OPTIONS))
+		) {
 			throw new AIRequestError('Recipe page host did not resolve to a public address.', 400);
 		}
 		return addresses[0];
@@ -3075,61 +3088,6 @@ async function resolvePublicAddress(
 	} finally {
 		if (timeout) clearTimeout(timeout);
 	}
-}
-
-function isPublicAddress(value: string): boolean {
-	const version = isIP(value);
-	if (version === 4) {
-		const parts = value.split('.').map(Number);
-		const [a, b] = parts;
-		if (parts.length !== 4 || parts.some((part) => part < 0 || part > 255)) return false;
-		if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
-		if (a === 100 && b >= 64 && b <= 127) return false;
-		if (a === 169 && b === 254) return false;
-		if (a === 172 && b >= 16 && b <= 31) return false;
-		if (a === 192 && (b === 0 || b === 168)) return false;
-		if (a === 192 && b === 88 && parts[2] === 99) return false;
-		if (a === 198 && (b === 18 || b === 19 || (b === 51 && parts[2] === 100))) return false;
-		if (a === 203 && b === 0 && parts[2] === 113) return false;
-		return true;
-	}
-	if (version !== 6) return false;
-	const parsed = parseIPv6(value);
-	if (parsed === undefined) return false;
-	const globalUnicastStart = 0x20000000000000000000000000000000n;
-	const globalUnicastEnd = 0x40000000000000000000000000000000n;
-	if (parsed < globalUnicastStart || parsed >= globalUnicastEnd) return false;
-	const protocolAssignmentsStart = 0x20010000000000000000000000000000n;
-	const protocolAssignmentsEnd = 0x20010200000000000000000000000000n;
-	const documentationStart = 0x20010db8000000000000000000000000n;
-	const documentationEnd = 0x20010dc0000000000000000000000000n;
-	const sixToFourStart = 0x20020000000000000000000000000000n;
-	const sixToFourEnd = 0x20030000000000000000000000000000n;
-	const documentationV6Start = 0x3fff0000000000000000000000000000n;
-	const documentationV6End = 0x3fff0010000000000000000000000000n;
-	if (
-		(parsed >= protocolAssignmentsStart && parsed < protocolAssignmentsEnd) ||
-		(parsed >= documentationStart && parsed < documentationEnd) ||
-		(parsed >= sixToFourStart && parsed < sixToFourEnd) ||
-		(parsed >= documentationV6Start && parsed < documentationV6End)
-	)
-		return false;
-	return true;
-}
-
-function parseIPv6(value: string): bigint | undefined {
-	if (value.includes('%') || value.includes('.')) return undefined;
-	const halves = value.toLowerCase().split('::');
-	if (halves.length > 2) return undefined;
-	const left = halves[0] ? halves[0].split(':') : [];
-	const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
-	const fill = halves.length === 2 ? 8 - left.length - right.length : 0;
-	if ((halves.length === 1 && left.length !== 8) || (halves.length === 2 && fill < 1))
-		return undefined;
-	const groups = [...left, ...Array.from({ length: fill }, () => '0'), ...right];
-	if (groups.length !== 8 || groups.some((group) => !/^[a-f\d]{1,4}$/.test(group)))
-		return undefined;
-	return groups.reduce((result, group) => (result << 16n) | BigInt(`0x${group}`), 0n);
 }
 
 function requestPinnedHttps(
@@ -6641,28 +6599,15 @@ function readHtmlAttribute(
 	return undefined;
 }
 
-function safeHttpsUrl(value: string, maxLength = 2_000) {
-	if (!value || value.length > maxLength) return undefined;
-	try {
-		const url = new URL(value);
-		if (url.protocol !== 'https:' || url.username || url.password || url.port) return undefined;
-		const hostname = unbracketHostname(url.hostname.toLowerCase());
-		const ipVersion = isIP(hostname);
-		if (
-			!hostname ||
-			hostname.endsWith('.') ||
-			hostname === 'localhost' ||
-			hostname.endsWith('.localhost') ||
-			hostname.endsWith('.local') ||
-			(ipVersion !== 0 && !isPublicAddress(hostname))
-		) {
-			return undefined;
-		}
-		const normalized = url.toString();
-		return normalized.length <= maxLength ? normalized : undefined;
-	} catch {
-		return undefined;
-	}
+function safeHttpsUrl(value: string, maxLength = 2_000): string | undefined {
+	const parsed = parseHttpsUrl(value, {
+		maxLength,
+		requireStandardPort: true,
+		hostOptions: SERVER_PUBLIC_HOST_OPTIONS
+	});
+	if (!parsed) return undefined;
+	const normalized = parsed.toString();
+	return normalized.length <= maxLength ? normalized : undefined;
 }
 
 function extractErrorDetail(body: unknown): string {

@@ -5,8 +5,10 @@ import { applyRecipeRating } from './recipe-detail.ts';
 import {
 	applyBatchRecipeTagChanges,
 	collectHouseholdRecipeTags,
+	isHttpsUrl,
 	MAX_PINNED_TAG_LENGTH,
 	MAX_PINNED_TAGS,
+	MAX_RECIPE_SOURCE_URL_LENGTH,
 	MAX_RECIPE_TAG_LENGTH,
 	MAX_RECIPE_UI_TAGS,
 	MAX_SERVINGS,
@@ -70,16 +72,6 @@ const nutrition = z.object({
 	sugar: quantity,
 	protein: quantity
 });
-function isPublicHttpsButlerUrl(value: string): boolean {
-	if (!value || value.length > 4000) return false;
-	try {
-		const url = new URL(value);
-		return url.protocol === 'https:' && !url.username && !url.password;
-	} catch {
-		return false;
-	}
-}
-
 const recipeImagePattern = /^(?:$|\/api\/recipe-covers\/[a-f0-9]{64}$|https:\/\/\S+$)/;
 const imageUrl = z
 	.string()
@@ -87,7 +79,9 @@ const imageUrl = z
 	.max(4000)
 	.regex(recipeImagePattern, 'Use a public HTTPS image URL or an uploaded recipe cover.')
 	.refine(
-		(value) => !value || isPublicHttpsButlerUrl(value),
+		(value) =>
+			!value ||
+			isHttpsUrl(value, { maxLength: MAX_RECIPE_SOURCE_URL_LENGTH, requirePublicHost: false }),
 		'Use a public HTTPS image URL or an uploaded recipe cover.'
 	);
 
@@ -104,7 +98,10 @@ export function isAllowedButlerSource(value: string): boolean {
 		return false;
 	}
 	if (/^https?:/i.test(compact)) {
-		return /^https:\/\//i.test(trimmed) && isPublicHttpsButlerUrl(trimmed);
+		return (
+			/^https:\/\//i.test(trimmed) &&
+			isHttpsUrl(trimmed, { maxLength: MAX_RECIPE_SOURCE_URL_LENGTH, requirePublicHost: false })
+		);
 	}
 	if (/^[a-zA-Z][a-zA-Z0-9+.-]*:[^\s]/.test(trimmed)) {
 		return false;
@@ -124,7 +121,13 @@ function normalizeButlerRecipeAttribution(
 		const trimmedSource = rawSource.trim();
 		if (!trimmedSource) {
 			source = '';
-		} else if (/^https:\/\//i.test(trimmedSource) && isPublicHttpsButlerUrl(trimmedSource)) {
+		} else if (
+			/^https:\/\//i.test(trimmedSource) &&
+			isHttpsUrl(trimmedSource, {
+				maxLength: MAX_RECIPE_SOURCE_URL_LENGTH,
+				requirePublicHost: false
+			})
+		) {
 			source = trimmedSource;
 		} else {
 			sourceName = (sourceName || trimmedSource).slice(0, 200);
