@@ -4691,6 +4691,147 @@ export function savePlannedMealChanges(
 	return { status: 'updated', state: nextState };
 }
 
+/**
+ * Batch-update uncompleted recipe-backed planned meals in a Monday-through-Sunday week to an
+ * integer serving count from 1 to 24, skipping cooked meals and note-only entries while
+ * reconciling affected meal-plan shopping scopes.
+ */
+export function scaleWeekPlannedMeals(
+	state: AppState,
+	input: {
+		weekStart: string;
+		weekEnd?: string;
+		servings: number;
+	},
+	now: Date = new Date(),
+	options?: RefreshMealPlanOptions
+):
+	| {
+			status: 'updated';
+			state: AppState;
+			updatedCount: number;
+			totalEligible: number;
+			mutatedDates: string[];
+	  }
+	| {
+			status: 'unchanged';
+			state: AppState;
+			updatedCount: 0;
+			totalEligible: number;
+			mutatedDates: [];
+	  }
+	| { status: 'no-meals'; state: AppState; updatedCount: 0; totalEligible: 0; mutatedDates: [] }
+	| { status: 'invalid-week'; state: AppState; updatedCount: 0; totalEligible: 0; mutatedDates: [] }
+	| {
+			status: 'invalid-servings';
+			state: AppState;
+			updatedCount: 0;
+			totalEligible: 0;
+			mutatedDates: [];
+	  } {
+	if (
+		typeof input.servings !== 'number' ||
+		!Number.isInteger(input.servings) ||
+		input.servings < 1 ||
+		input.servings > 24
+	) {
+		return {
+			status: 'invalid-servings',
+			state,
+			updatedCount: 0,
+			totalEligible: 0,
+			mutatedDates: []
+		};
+	}
+	const startDate = typeof input.weekStart === 'string' ? input.weekStart.trim() : '';
+	if (!isExactCalendarKey(startDate) || weekStartForDate(startDate) !== startDate) {
+		return {
+			status: 'invalid-week',
+			state,
+			updatedCount: 0,
+			totalEligible: 0,
+			mutatedDates: []
+		};
+	}
+	const expectedEnd = addDaysToCalendarKey(startDate, 6);
+	const endDate =
+		input.weekEnd !== undefined
+			? typeof input.weekEnd === 'string'
+				? input.weekEnd.trim()
+				: ''
+			: expectedEnd;
+	if (!expectedEnd || endDate !== expectedEnd) {
+		return {
+			status: 'invalid-week',
+			state,
+			updatedCount: 0,
+			totalEligible: 0,
+			mutatedDates: []
+		};
+	}
+
+	const targetServings = input.servings;
+	let totalEligible = 0;
+	let updatedCount = 0;
+	const mutatedDateSet = new Set<string>();
+
+	const nextMeals = state.meals.map((meal) => {
+		if (meal.completedAt) return meal;
+		const normalizedRecipeId = typeof meal.recipeId === 'string' ? meal.recipeId.trim() : undefined;
+		if (!normalizedRecipeId) return meal;
+		const date = typeof meal.date === 'string' ? meal.date.trim() : '';
+		if (!isExactCalendarKey(date) || date < startDate || date > endDate) return meal;
+		totalEligible += 1;
+		if (meal.servings === targetServings) return meal;
+		updatedCount += 1;
+		mutatedDateSet.add(date);
+		const promoted = promoteSampleMeal(meal);
+		return {
+			...promoted,
+			servings: targetServings
+		};
+	});
+
+	if (totalEligible === 0) {
+		return {
+			status: 'no-meals',
+			state,
+			updatedCount: 0,
+			totalEligible: 0,
+			mutatedDates: []
+		};
+	}
+	if (updatedCount === 0) {
+		return {
+			status: 'unchanged',
+			state,
+			updatedCount: 0,
+			totalEligible,
+			mutatedDates: []
+		};
+	}
+
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const mutatedDates = [...mutatedDateSet];
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, mutatedDates, {
+		meals: [...state.meals, ...nextMeals],
+		now: safeNow
+	});
+	const nextState = refreshMealPlanScopes(
+		{ ...state, meals: nextMeals },
+		scopesToRefresh,
+		safeNow,
+		options
+	);
+	return {
+		status: 'updated',
+		state: nextState,
+		updatedCount,
+		totalEligible,
+		mutatedDates
+	};
+}
+
 export function cookPlannedMeal(
 	state: AppState,
 	input: {
