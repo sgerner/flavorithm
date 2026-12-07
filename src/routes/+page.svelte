@@ -416,7 +416,6 @@
 		isVoiceTargetActive,
 		planVoiceRetry,
 		planVoiceStart,
-		planRetainedVoiceTrigger,
 		resolveClosedDialog,
 		resolveClosedVoiceContinuation,
 		resolveVoicePostAuth,
