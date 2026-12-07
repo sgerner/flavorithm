@@ -1,7 +1,11 @@
-import { getHostAIFor, HOST_CONNECTION_ID } from '#lib/server/host-ai.ts';
+import {
+	createAIRouteState,
+	createAIUserQuotaConsumer,
+	resolveChatGPTRouteTarget,
+	resolveHostAIPrecedence,
+	runWithChatGPTTarget
+} from '#lib/server/host-ai.ts';
 import { mapSignedInAIRouteError, sessionExpiredResponse } from '#lib/server/ai-route-errors.ts';
-import { ChatGPTOAuthError, withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
-import { getChatGPTAccount } from '#lib/server/oauth-storage.ts';
 import type { RequestEvent } from './$types';
 import {
 	AIRequestError,
@@ -11,12 +15,7 @@ import {
 	withHostAIOverride,
 	type SecureRecipePageFetcher
 } from '#lib/server/ai.ts';
-import {
-	ApiError,
-	assertIdentityPreconditions,
-	assertSameOrigin,
-	consumeRateLimit
-} from '#lib/server/db.ts';
+import { assertIdentityPreconditions, assertSameOrigin } from '#lib/server/db.ts';
 
 const MAX_REQUEST_BYTES = 9_000_000;
 
@@ -26,10 +25,7 @@ export type AIRouteOptions = {
 
 export const POST = async (event: RequestEvent, options: AIRouteOptions = {}) => {
 	let user: NonNullable<typeof event.locals.user> | null = null;
-	let usingHostAI = false;
-	let hostTarget: { userId: string; accountId: string } | null = null;
-	let personalAccountId = '';
-	let isChatGPTProvider = false;
+	const routeState = createAIRouteState();
 	try {
 		assertSameOrigin(event.request);
 		user = event.locals.user;
@@ -63,64 +59,24 @@ export const POST = async (event: RequestEvent, options: AIRouteOptions = {}) =>
 
 		let request = parseAIRequest(body, event.request.signal);
 		const isSearch = request.action === 'search';
-		const host = isSearch ? null : getHostAIFor(currentUser.id);
-
-		if (!isSearch) {
-			const explicitPersonal = request.usePersonalAI === true;
-			const explicitHost =
-				request.usePersonalAI === false || request.connectionId === HOST_CONNECTION_ID;
-			const hasPersonalApiKey =
-				typeof request.provider === 'string' &&
-				request.provider !== 'chatgpt' &&
-				typeof request.apiKey === 'string' &&
-				request.apiKey.trim().length > 0;
-			const hasPersonalChatGPT =
-				request.provider === 'chatgpt' &&
-				typeof request.connectionId === 'string' &&
-				request.connectionId.trim().length > 0 &&
-				request.connectionId !== HOST_CONNECTION_ID;
-			const usePersonal =
-				explicitPersonal || (!explicitHost && (hasPersonalApiKey || hasPersonalChatGPT));
-
-			if (host && !usePersonal) {
-				request = withHostAIOverride(request, host, event.request.signal);
-				usingHostAI = true;
-				hostTarget = { userId: host.userId, accountId: host.accountId };
-			} else if (!host && explicitHost) {
-				throw new ApiError(400, 'Host AI is not enabled. Connect a personal model in Settings.');
-			}
+		const precedence = isSearch
+			? null
+			: resolveHostAIPrecedence(currentUser.id, request, routeState);
+		if (precedence?.usingHostAI) {
+			request = withHostAIOverride(request, precedence.host, event.request.signal);
 		}
 
-		let quotaConsumed = false;
-		const consumeQuotaOnce = () => {
-			if (quotaConsumed) return;
-			quotaConsumed = true;
-			consumeRateLimit(`ai-user:${currentUser.id}`, 30, 60 * 60 * 1000);
-		};
+		const consumeQuotaOnce = createAIUserQuotaConsumer(currentUser.id);
+		routeState.isChatGPTProvider = request.provider === 'chatgpt' && !isSearch;
 
-		isChatGPTProvider = request.provider === 'chatgpt' && !isSearch;
-
-		if (isChatGPTProvider) {
-			const accountId = request.connectionId?.trim() ?? '';
-			if (!accountId) throw new ApiError(400, 'Select a connected ChatGPT account.');
-			if (!usingHostAI && accountId === HOST_CONNECTION_ID) {
-				throw new ApiError(
-					400,
-					host
-						? 'Select a personal ChatGPT account or another provider.'
-						: 'Host AI is not enabled. Connect a personal model in Settings.'
-				);
-			}
-			if (!usingHostAI) personalAccountId = accountId;
-			const targetUserId = usingHostAI && host ? host.userId : currentUser.id;
-			const targetAccountId = usingHostAI && host ? host.accountId : accountId;
-			if (!getChatGPTAccount(targetUserId, targetAccountId)) {
-				throw new ChatGPTOAuthError(
-					404,
-					'ChatGPT account was not found.',
-					'chatgpt_account_not_found'
-				);
-			}
+		if (routeState.isChatGPTProvider) {
+			const target = resolveChatGPTRouteTarget({
+				userId: currentUser.id,
+				accountId: request.connectionId,
+				routeState,
+				host: precedence?.host ?? null,
+				usingHostAI: routeState.usingHostAI
+			});
 			const validatedRequest = validateAIRequest(request, {
 				signal: event.request.signal,
 				requireRouteConnectionId: true
@@ -133,50 +89,22 @@ export const POST = async (event: RequestEvent, options: AIRouteOptions = {}) =>
 					undefined,
 					event.request.signal,
 					consumeQuotaOnce,
-					(execute) =>
-						withChatGPTConnection(
-							targetUserId,
-							targetAccountId,
-							event.fetch,
-							(resolved) =>
-								execute(
-									{
-										accessToken: resolved.accessToken,
-										userId: targetUserId,
-										accountId: targetAccountId,
-										codex: resolved.codex,
-										catalogFetcher: event.fetch
-									},
-									resolved.fetcher
-								),
-							{ sharedHost: usingHostAI }
-						)
+					(execute) => runWithChatGPTTarget(target, event.fetch, execute)
 				);
 				return Response.json(result, {
 					headers: { 'cache-control': 'no-store' }
 				});
 			}
 			consumeQuotaOnce();
-			const result = await withChatGPTConnection(
-				targetUserId,
-				targetAccountId,
-				event.fetch,
-				(resolved) =>
-					runAIRequest(
-						validatedRequest,
-						resolved.fetcher,
-						options.pageFetcher,
-						{
-							accessToken: resolved.accessToken,
-							userId: targetUserId,
-							accountId: targetAccountId,
-							codex: resolved.codex,
-							catalogFetcher: event.fetch
-						},
-						event.request.signal,
-						consumeQuotaOnce
-					),
-				{ sharedHost: usingHostAI }
+			const result = await runWithChatGPTTarget(target, event.fetch, (connection, fetcher) =>
+				runAIRequest(
+					validatedRequest,
+					fetcher,
+					options.pageFetcher,
+					connection,
+					event.request.signal,
+					consumeQuotaOnce
+				)
 			);
 			return Response.json(result, {
 				headers: { 'cache-control': 'no-store' }
@@ -203,10 +131,7 @@ export const POST = async (event: RequestEvent, options: AIRouteOptions = {}) =>
 	} catch (error) {
 		return mapSignedInAIRouteError(error, {
 			userId: user?.id ?? '',
-			usingHostAI,
-			hostTarget,
-			personalAccountId,
-			isChatGPTProvider,
+			...routeState,
 			fallbackMessage: 'The AI request could not be completed.'
 		});
 	}
