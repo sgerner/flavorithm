@@ -78,7 +78,7 @@ function roundQuantity(value: number): number {
 	return Object.is(rounded, -0) ? 0 : rounded;
 }
 
-function roundPantryQuantity(value: number): number {
+export function roundPantryQuantity(value: number): number {
 	const rounded = Math.round(value * 1_000_000) / 1_000_000;
 	return Object.is(rounded, -0) ? 0 : rounded;
 }
@@ -334,6 +334,17 @@ export function shoppingDismissalLimitMessage(limit: ShoppingDismissalLimit): st
 	return limit === 'scopes'
 		? `Your kitchen can remember dismissed items across up to ${MAX_DISMISSED_SHOPPING_SCOPES} lists. Rebuild an older list to make room.`
 		: `This list can remember up to ${MAX_DISMISSED_SHOPPING_KEYS_PER_SCOPE.toLocaleString('en-US')} dismissed items. Rebuild this list to make room.`;
+}
+
+/** Return whether a scoped shopping row matches an active dismissal tombstone. */
+export function isShoppingItemDismissed(
+	dismissedShopping: AppState['dismissedShopping'],
+	item: Pick<ShoppingItem, 'sourceKey' | 'name' | 'unit' | 'requirementKey'>
+): boolean {
+	if (!item.sourceKey) return false;
+	const dismissedKeys = dismissedKeysForScope(dismissedShopping, item.sourceKey);
+	if (dismissedKeys.length === 0) return false;
+	return dismissedKeys.includes(shoppingTombstoneKey(item));
 }
 
 /** Return normalized requirement keys tombstoned in a shopping scope. */

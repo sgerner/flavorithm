@@ -4776,3 +4776,89 @@ test('mergeKitchenStates and composePendingKitchenJournal reconcile signed per-l
 	assert.equal(composed.conflicts.length, 0);
 	assert.equal(composed.local.pantry.find((p) => p.id === 'lot-rigatoni')?.quantity, 650);
 });
+
+test('mergeKitchenStates restores positive meal deduction deltas by pantryId after inline lot renames without double-deducting, while keeping name check on negative reopen deltas', () => {
+	const template = createInitialState().recipes[0];
+	const recipe = {
+		...structuredClone(template),
+		id: 'r-pancake',
+		title: 'Pancakes',
+		servings: 2,
+		ingredients: [{ name: 'milk', quantity: 2, unit: 'cup' }],
+		saved: true
+	};
+
+	const base = createNewUserState();
+	base.recipes = [recipe];
+	base.pantry = [
+		{ id: 'lot-milk', name: 'Milk', quantity: 5, unit: 'cup', category: 'Dairy & eggs' }
+	];
+	base.meals = [
+		{ id: 'm-breakfast', date: '2026-12-06', slot: 'Breakfast', recipeId: 'r-pancake', servings: 2 }
+	];
+
+	// Local cooks the meal (-2 cups -> 3 cups) and renames the lot inline to "Whole milk".
+	const localCookedAndRenamed = structuredClone(base);
+	localCookedAndRenamed.pantry[0] = {
+		...localCookedAndRenamed.pantry[0],
+		name: 'Whole milk',
+		quantity: 3
+	};
+	localCookedAndRenamed.meals[0] = {
+		...localCookedAndRenamed.meals[0],
+		completedAt: '2026-12-06T08:30:00.000Z',
+		pantryDeductions: [{ pantryId: 'lot-milk', name: 'Milk', quantity: 2, unit: 'cup' }]
+	};
+
+	// Remote makes an unrelated pantry addition.
+	const remote = structuredClone(base);
+	remote.pantry.push({
+		id: 'lot-butter',
+		name: 'Butter',
+		quantity: 1,
+		unit: 'stick',
+		category: 'Dairy & eggs'
+	});
+
+	const mergedCook = mergeKitchenStates(base, localCookedAndRenamed, remote, 'local');
+	assert.equal(mergedCook.conflicts.length, 0);
+	const mergedMilk = mergedCook.state.pantry.find((p) => p.id === 'lot-milk');
+	assert.equal(mergedMilk?.name, 'Whole milk');
+	assert.equal(mergedMilk?.quantity, 3);
+
+	// Negative reopen delta still checks target.name so reopening after a lot was repurposed to another ingredient does not corrupt the repurposed lot's quantity.
+	const cookedBase = structuredClone(base);
+	cookedBase.pantry[0].quantity = 3;
+	cookedBase.meals[0] = {
+		...cookedBase.meals[0],
+		completedAt: '2026-12-06T08:30:00.000Z',
+		pantryDeductions: [{ pantryId: 'lot-milk', name: 'Milk', quantity: 2, unit: 'cup' }]
+	};
+
+	const localReopenedRenamed = structuredClone(cookedBase);
+	localReopenedRenamed.pantry[0] = {
+		...localReopenedRenamed.pantry[0],
+		name: 'Orange juice',
+		quantity: 3
+	};
+	delete localReopenedRenamed.meals[0].completedAt;
+	delete localReopenedRenamed.meals[0].pantryDeductions;
+
+	const remoteUnchanged = structuredClone(cookedBase);
+	remoteUnchanged.pantry.push({
+		id: 'lot-jam',
+		name: 'Jam',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Pantry'
+	});
+
+	const mergedReopen = mergeKitchenStates(
+		cookedBase,
+		localReopenedRenamed,
+		remoteUnchanged,
+		'local'
+	);
+	assert.equal(mergedReopen.state.pantry.find((p) => p.id === 'lot-milk')?.name, 'Orange juice');
+	assert.equal(mergedReopen.state.pantry.find((p) => p.id === 'lot-milk')?.quantity, 3);
+});

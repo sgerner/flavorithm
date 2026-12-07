@@ -8,6 +8,17 @@ import {
 	type TabIdentity
 } from '#lib/identity-headers.ts';
 import {
+	activeMealPlanScopes,
+	activeRecipeScopeIds,
+	convertCompatibleQuantity,
+	findPantryMergeDestination,
+	isShoppingItemDismissed,
+	pantryAffectedMealPlanScopes,
+	refreshMealPlanScopes,
+	refreshRecipeShopping,
+	roundPantryQuantity
+} from '#lib/kitchen-workflows.ts';
+import {
 	clearDetachedHouseholdRecovery,
 	equalKitchenStates,
 	mergeKitchenStates,
@@ -16,6 +27,7 @@ import {
 	readPendingJournal,
 	readQuarantinedJournal,
 	type DetachedHouseholdRecovery,
+	type PendingJournalRecord,
 	type PendingKitchen,
 	type QuarantinedJournalEntry
 } from '#lib/offline-sync.ts';
@@ -109,6 +121,8 @@ export type ParsedKitchenBackup =
 			hasPendingChanges?: boolean;
 			user?: User;
 			state: AppState;
+			quarantined?: QuarantinedJournalEntry[];
+			detachedHouseholds?: DetachedHouseholdRecovery[];
 	  }
 	| {
 			ok: false;
@@ -826,7 +840,10 @@ export async function exportKitchenArchive(
 		const serverState = sanitizeKitchenState(serverPayload.state);
 
 		const mergeBase =
-			resolved.baseline ?? (resolved.hasQueuedChanges ? createNewUserState() : null);
+			resolved.baseline ??
+			(resolved.hasQueuedChanges
+				? buildBaselinelessExportMergeBase(resolved.state, serverState)
+				: null);
 		const mergedState = mergeBase
 			? sanitizeKitchenState(
 					mergeKitchenStates(mergeBase, resolved.state, serverState, 'local').state
@@ -860,6 +877,165 @@ export async function exportKitchenArchive(
 			fallbackReason
 		);
 	}
+}
+
+function buildBaselinelessExportMergeBase(localState: AppState, serverState: AppState): AppState {
+	const base = createNewUserState();
+	const localCompletedIds = new Set(
+		localState.meals.filter((meal) => Boolean(meal.completedAt)).map((meal) => meal.id)
+	);
+	base.meals = serverState.meals
+		.filter((meal) => Boolean(meal.completedAt) && localCompletedIds.has(meal.id))
+		.map((meal) => structuredClone(meal));
+	return base;
+}
+
+function sanitizeParsedQuarantinedEntries(raw: unknown): QuarantinedJournalEntry[] {
+	if (!Array.isArray(raw)) return [];
+	const seen = new Set<string>();
+	const entries: QuarantinedJournalEntry[] = [];
+	for (const item of raw) {
+		if (
+			!isRecordObject(item) ||
+			typeof item.key !== 'string' ||
+			!item.key ||
+			typeof item.slot !== 'string' ||
+			!item.slot ||
+			typeof item.raw !== 'string'
+		) {
+			continue;
+		}
+		const dedupKey = `${item.slot}\u0000${item.raw}`;
+		if (seen.has(dedupKey)) continue;
+		seen.add(dedupKey);
+		entries.push({
+			key: item.key,
+			slot: item.slot,
+			raw: item.raw,
+			...(Object.hasOwn(item, 'parsed') && item.parsed !== undefined
+				? { parsed: structuredClone(item.parsed) }
+				: {})
+		});
+	}
+	return entries;
+}
+
+function sanitizeParsedDetachedPendingSnapshot(
+	raw: unknown,
+	userId: string,
+	householdId: string
+): PendingKitchen | undefined {
+	if (!isRecordObject(raw)) return undefined;
+	if (raw.userId !== userId || raw.householdId !== householdId) return undefined;
+	const baseValidation = validateStateBoundsAndSchema(raw.base, 'backup');
+	const localValidation = validateStateBoundsAndSchema(raw.local, 'backup');
+	if (!baseValidation.ok || !localValidation.ok) return undefined;
+	const snapshot = raw as unknown as PendingKitchen;
+	return {
+		...structuredClone(snapshot),
+		userId,
+		householdId,
+		base: baseValidation.state,
+		local: localValidation.state,
+		etag: typeof snapshot.etag === 'string' ? snapshot.etag : null,
+		updatedAt:
+			typeof snapshot.updatedAt === 'number' && Number.isFinite(snapshot.updatedAt)
+				? snapshot.updatedAt
+				: 0
+	};
+}
+
+function sanitizeParsedDetachedHouseholds(raw: unknown): DetachedHouseholdRecovery[] {
+	if (!Array.isArray(raw)) return [];
+	const byHousehold = new Map<string, DetachedHouseholdRecovery>();
+	for (const item of raw) {
+		if (
+			!isRecordObject(item) ||
+			typeof item.userId !== 'string' ||
+			!item.userId.trim() ||
+			typeof item.householdId !== 'string' ||
+			!item.householdId.trim()
+		) {
+			continue;
+		}
+		const userId = item.userId;
+		const householdId = item.householdId;
+		const pending = sanitizeParsedDetachedPendingSnapshot(item.pending, userId, householdId);
+		const records = Array.isArray(item.records)
+			? item.records
+					.map((record) => sanitizeParsedDetachedPendingSnapshot(record, userId, householdId))
+					.filter((record): record is PendingKitchen => record !== undefined)
+			: undefined;
+		const quarantined = sanitizeParsedQuarantinedEntries(item.quarantined);
+		if (!pending && (!records || records.length === 0) && quarantined.length === 0) {
+			continue;
+		}
+		const sanitized: DetachedHouseholdRecovery = {
+			userId,
+			householdId,
+			detachedAt:
+				typeof item.detachedAt === 'number' && Number.isFinite(item.detachedAt)
+					? item.detachedAt
+					: 0,
+			...(pending ? { pending } : {}),
+			...(records?.length ? { records } : {}),
+			quarantined
+		};
+		const existing = byHousehold.get(householdId);
+		if (!existing) {
+			byHousehold.set(householdId, sanitized);
+			continue;
+		}
+		const newer = sanitized.detachedAt >= existing.detachedAt ? sanitized : existing;
+		const older = newer === sanitized ? existing : sanitized;
+		byHousehold.set(householdId, {
+			...newer,
+			...(newer.pending
+				? { pending: newer.pending }
+				: older.pending
+					? { pending: older.pending }
+					: {}),
+			...(newer.records?.length
+				? { records: newer.records }
+				: older.records?.length
+					? { records: older.records }
+					: {}),
+			quarantined: sanitizeParsedQuarantinedEntries([...older.quarantined, ...newer.quarantined])
+		});
+	}
+	return [...byHousehold.values()].sort(
+		(a, b) => a.detachedAt - b.detachedAt || a.householdId.localeCompare(b.householdId)
+	);
+}
+
+/**
+ * Reconstruct a detached household's kitchen state from `pending.local` when present,
+ * or by folding `records` via `mergePendingKitchenJournal`.
+ */
+export function reconstructDetachedHouseholdState(
+	entry: DetachedHouseholdRecovery
+): AppState | null {
+	if (entry.pending && isValidAppState(entry.pending.local)) {
+		return sanitizeKitchenState(entry.pending.local);
+	}
+	if (Array.isArray(entry.records) && entry.records.length > 0) {
+		const validRecords = entry.records.filter(
+			(record) => isValidAppState(record.base) && isValidAppState(record.local)
+		);
+		if (validRecords.length === 0) return null;
+		const journalRecords: PendingJournalRecord[] = validRecords.map((record, index) => ({
+			writerId: record.writerId || `detached-${entry.householdId}-${index + 1}`,
+			pending: {
+				...record,
+				base: sanitizeKitchenState(record.base),
+				local: sanitizeKitchenState(record.local)
+			},
+			keys: []
+		}));
+		const seed = sanitizeKitchenState(validRecords[0].base);
+		return sanitizeKitchenState(mergePendingKitchenJournal(journalRecords, seed, 'local').state);
+	}
+	return null;
 }
 
 const KITCHEN_ARCHIVE_KEYS = new Set([
@@ -1097,6 +1273,10 @@ export function parseKitchenBackupJson(rawJson: string): ParsedKitchenBackup {
 
 	const exportedAt = (parsed.exportedAt as string).trim();
 	const user = sanitizeExportUser(parsed.user as User | null | undefined);
+	const quarantined =
+		format === 'kitchen-archive' ? sanitizeParsedQuarantinedEntries(parsed.quarantined) : [];
+	const detachedHouseholds =
+		format === 'kitchen-archive' ? sanitizeParsedDetachedHouseholds(parsed.detachedHouseholds) : [];
 	return {
 		ok: true,
 		format,
@@ -1108,7 +1288,9 @@ export function parseKitchenBackupJson(rawJson: string): ParsedKitchenBackup {
 				}
 			: {}),
 		...(user ? { user } : {}),
-		state: stateValidation.state
+		state: stateValidation.state,
+		...(quarantined.length ? { quarantined } : {}),
+		...(detachedHouseholds.length ? { detachedHouseholds } : {})
 	};
 }
 
@@ -1116,10 +1298,24 @@ function pluralizeCount(count: number, singular: string, plural = `${singular}s`
 	return `${count.toLocaleString('en-US')} ${count === 1 ? singular : plural}`;
 }
 
+export type BackupImportItemCounts = {
+	recipes: number;
+	pantry: number;
+	meals: number;
+	shopping: number;
+};
+
+function formatCountList(parts: string[]): string {
+	if (parts.length <= 1) return parts[0] ?? '';
+	if (parts.length === 2) return `${parts[0]} and ${parts[1]}`;
+	return `${parts.slice(0, -1).join(', ')}, and ${parts[parts.length - 1]}`;
+}
+
 export function formatBackupImportSummary(
 	mode: KitchenBackupImportMode,
 	backupState: Pick<AppState, 'recipes' | 'pantry' | 'meals' | 'shopping'>,
-	filename = KITCHEN_EXPORT_FILENAME
+	filename = KITCHEN_EXPORT_FILENAME,
+	recoveredDetached?: Partial<BackupImportItemCounts>
 ): string {
 	const safeFilename = filename.trim() || KITCHEN_EXPORT_FILENAME;
 	const parts = [
@@ -1130,13 +1326,149 @@ export function formatBackupImportSummary(
 	if (backupState.shopping.length > 0) {
 		parts.push(pluralizeCount(backupState.shopping.length, 'shopping item'));
 	}
-	const list =
-		parts.length === 3
-			? `${parts[0]}, ${parts[1]}, and ${parts[2]}`
-			: `${parts.slice(0, -1).join(', ')}, and ${parts[parts.length - 1]}`;
-	return mode === 'merge'
-		? `Merged ${list} from ${safeFilename}.`
-		: `Replaced kitchen with ${list} from ${safeFilename}.`;
+	const list = formatCountList(parts);
+	const baseSummary =
+		mode === 'merge'
+			? `Merged ${list} from ${safeFilename}.`
+			: `Replaced kitchen with ${list} from ${safeFilename}.`;
+	const detachedParts: string[] = [];
+	if ((recoveredDetached?.recipes ?? 0) > 0) {
+		detachedParts.push(pluralizeCount(recoveredDetached!.recipes!, 'recipe'));
+	}
+	if ((recoveredDetached?.pantry ?? 0) > 0) {
+		detachedParts.push(pluralizeCount(recoveredDetached!.pantry!, 'pantry item'));
+	}
+	if ((recoveredDetached?.meals ?? 0) > 0) {
+		detachedParts.push(pluralizeCount(recoveredDetached!.meals!, 'planned meal'));
+	}
+	if ((recoveredDetached?.shopping ?? 0) > 0) {
+		detachedParts.push(pluralizeCount(recoveredDetached!.shopping!, 'shopping item'));
+	}
+	if (detachedParts.length === 0) {
+		return baseSummary;
+	}
+	return `${baseSummary} Recovered ${formatCountList(detachedParts)} from detached household data.`;
+}
+
+function refreshExistingShoppingScopes(state: AppState, now: Date): AppState {
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const mealScopes = activeMealPlanScopes(state.shopping, { meals: state.meals, now: safeNow });
+	if (mealScopes.length === 0) {
+		mealScopes.push(...pantryAffectedMealPlanScopes(state.shopping, state.meals));
+	}
+	let next = mealScopes.length > 0 ? refreshMealPlanScopes(state, mealScopes, safeNow) : state;
+	const recipeScopeIds = activeRecipeScopeIds(next.shopping, next.recipes);
+	for (const recipeId of recipeScopeIds) {
+		next = refreshRecipeShopping(next, recipeId, safeNow, { force: true });
+	}
+	return next;
+}
+
+function mergeBackupIntoLiveKitchenDetailed(
+	currentState: AppState,
+	backupState: AppState,
+	options?: { now?: Date; refreshScopes?: boolean }
+): { state: AppState; addedCounts: BackupImportItemCounts } {
+	const live = sanitizeKitchenState(currentState);
+	const backup = sanitizeKitchenState(backupState);
+
+	const addedCounts: BackupImportItemCounts = {
+		recipes: 0,
+		pantry: 0,
+		meals: 0,
+		shopping: 0
+	};
+
+	const recipes = live.recipes;
+	const recipeIds = new Set(recipes.map((recipe) => recipe.id));
+	for (const recipe of backup.recipes) {
+		if (recipeIds.has(recipe.id)) continue;
+		recipes.push(recipe);
+		recipeIds.add(recipe.id);
+		addedCounts.recipes += 1;
+	}
+
+	const pantry = live.pantry;
+	const pantryIds = new Set(pantry.map((item) => item.id));
+	for (const item of backup.pantry) {
+		if (pantryIds.has(item.id)) continue;
+		const canConsolidate = !item.sample && !item.expires?.trim();
+		if (canConsolidate) {
+			const destination = findPantryMergeDestination(pantry, item.name, item.unit);
+			if (destination) {
+				const converted = convertCompatibleQuantity(item.quantity, item.unit, destination.unit);
+				if (converted !== undefined) {
+					if (converted > 0) {
+						const baseline = Number.isFinite(destination.quantity)
+							? Math.max(0, destination.quantity)
+							: 0;
+						const nextQty = Math.min(1_000_000, roundPantryQuantity(baseline + converted));
+						destination.quantity = nextQty;
+						if (
+							destination.restockQuantity !== undefined &&
+							nextQty > destination.restockQuantity
+						) {
+							destination.restockQuantity = nextQty;
+						}
+					}
+					if (!destination.category?.trim() && item.category?.trim()) {
+						destination.category = item.category;
+					}
+					addedCounts.pantry += 1;
+					continue;
+				}
+			}
+		}
+		pantry.push(item);
+		pantryIds.add(item.id);
+		addedCounts.pantry += 1;
+	}
+
+	const meals = live.meals;
+	const mealIds = new Set(meals.map((meal) => meal.id));
+	for (const meal of backup.meals) {
+		if (mealIds.has(meal.id)) continue;
+		if (meal.recipeId && !recipeIds.has(meal.recipeId)) continue;
+		meals.push(meal);
+		mealIds.add(meal.id);
+		addedCounts.meals += 1;
+	}
+
+	const shopping = live.shopping;
+	const shoppingIds = new Set(shopping.map((item) => item.id));
+	for (const item of backup.shopping) {
+		if (shoppingIds.has(item.id)) continue;
+		if (isShoppingItemDismissed(live.dismissedShopping, item)) continue;
+		shopping.push(item);
+		shoppingIds.add(item.id);
+		addedCounts.shopping += 1;
+	}
+
+	let merged: AppState = {
+		pantry,
+		recipes,
+		meals,
+		shopping,
+		...(live.dismissedShopping ? { dismissedShopping: live.dismissedShopping } : {}),
+		preferences: live.preferences
+	};
+	if (options?.refreshScopes !== false) {
+		merged = refreshExistingShoppingScopes(merged, options?.now ?? new Date());
+	}
+	return { state: merged, addedCounts };
+}
+
+/**
+ * Additively merge a backup kitchen into a live kitchen while keeping live records authoritative
+ * on shared IDs, consolidating compatible non-expiring pantry lots, skipping dismissed shopping
+ * rows, avoiding historical deduction replays, and refreshing only existing shopping scopes.
+ */
+export function mergeBackupIntoLiveKitchen(
+	currentState: AppState,
+	backupState: AppState,
+	options?: { now?: Date; refreshScopes?: boolean }
+): AppState {
+	return mergeBackupIntoLiveKitchenDetailed(currentState, backupState, options).state;
 }
 
 /**
@@ -1159,6 +1491,40 @@ export function isPopulatedKitchenState(state: AppState): boolean {
 	return false;
 }
 
+function foldDetachedHouseholdsIntoState(
+	baseState: AppState,
+	detachedHouseholds: readonly DetachedHouseholdRecovery[] | undefined,
+	now: Date
+): { state: AppState; recoveredCounts: BackupImportItemCounts } {
+	const recoveredCounts: BackupImportItemCounts = {
+		recipes: 0,
+		pantry: 0,
+		meals: 0,
+		shopping: 0
+	};
+	if (!detachedHouseholds || detachedHouseholds.length === 0) {
+		return { state: baseState, recoveredCounts };
+	}
+	const ordered = [...detachedHouseholds].sort(
+		(a, b) => b.detachedAt - a.detachedAt || a.householdId.localeCompare(b.householdId)
+	);
+	let current = baseState;
+	for (const entry of ordered) {
+		const detachedState = reconstructDetachedHouseholdState(entry);
+		if (!detachedState) continue;
+		const folded = mergeBackupIntoLiveKitchenDetailed(current, detachedState, {
+			now,
+			refreshScopes: false
+		});
+		current = folded.state;
+		recoveredCounts.recipes += folded.addedCounts.recipes;
+		recoveredCounts.pantry += folded.addedCounts.pantry;
+		recoveredCounts.meals += folded.addedCounts.meals;
+		recoveredCounts.shopping += folded.addedCounts.shopping;
+	}
+	return { state: current, recoveredCounts };
+}
+
 /**
  * Prepare a validated merged or replacement kitchen state from a parsed backup state.
  * In `merge` mode, distinct existing items stay intact and active personal `preferences`
@@ -1168,49 +1534,54 @@ export function prepareKitchenBackupImport(options: {
 	mode: KitchenBackupImportMode;
 	currentState: AppState;
 	backupState: AppState;
+	detachedHouseholds?: DetachedHouseholdRecovery[];
 	filename?: string;
+	now?: Date;
 }): PreparedKitchenBackupImport {
-	const { mode, currentState, backupState, filename } = options;
+	const { mode, currentState, backupState, detachedHouseholds, filename } = options;
+	const safeNow = options.now && Number.isFinite(options.now.getTime()) ? options.now : new Date();
 	const validatedBackup = validateStateBoundsAndSchema(backupState, 'backup');
 	if (!validatedBackup.ok) return validatedBackup;
+
 	if (mode === 'replace') {
+		if (!detachedHouseholds?.length) {
+			return {
+				ok: true,
+				mode: 'replace',
+				state: validatedBackup.state,
+				summary: formatBackupImportSummary('replace', validatedBackup.state, filename)
+			};
+		}
+		const folded = foldDetachedHouseholdsIntoState(
+			validatedBackup.state,
+			detachedHouseholds,
+			safeNow
+		);
+		const refreshed = refreshExistingShoppingScopes(folded.state, safeNow);
+		const combinedValidation = validateStateBoundsAndSchema(refreshed, 'merge');
+		if (!combinedValidation.ok) return combinedValidation;
 		return {
 			ok: true,
 			mode: 'replace',
-			state: validatedBackup.state,
-			summary: formatBackupImportSummary('replace', validatedBackup.state, filename)
+			state: combinedValidation.state,
+			summary: formatBackupImportSummary(
+				'replace',
+				validatedBackup.state,
+				filename,
+				folded.recoveredCounts
+			)
 		};
 	}
 
 	const preservedPreferences = structuredClone(currentState.preferences);
-	const currentRecipeIds = new Set(currentState.recipes.map((recipe) => recipe.id));
-	const backupRecipeIds = new Set(validatedBackup.state.recipes.map((recipe) => recipe.id));
-	const commonStarterRecipes: Recipe[] = [];
-	for (const [id, starterRecipe] of STARTER_RECIPES_BY_ID.entries()) {
-		if (currentRecipeIds.has(id) && backupRecipeIds.has(id)) {
-			commonStarterRecipes.push(structuredClone(starterRecipe));
-		}
-	}
-
-	const mergeBase: AppState = {
-		pantry: [],
-		recipes: commonStarterRecipes,
-		meals: [],
-		shopping: [],
-		preferences: structuredClone(preservedPreferences)
-	};
-	const backupWithPreservedPreferences: AppState = {
-		...validatedBackup.state,
-		preferences: structuredClone(preservedPreferences)
-	};
-	const mergedRaw = mergeKitchenStates(
-		mergeBase,
-		backupWithPreservedPreferences,
-		sanitizeKitchenState(currentState),
-		'local'
-	).state;
+	const mergedPrimary = mergeBackupIntoLiveKitchenDetailed(currentState, validatedBackup.state, {
+		now: safeNow,
+		refreshScopes: false
+	}).state;
+	const folded = foldDetachedHouseholdsIntoState(mergedPrimary, detachedHouseholds, safeNow);
+	const refreshed = refreshExistingShoppingScopes(folded.state, safeNow);
 	const mergedCandidate: AppState = {
-		...mergedRaw,
+		...refreshed,
 		preferences: structuredClone(preservedPreferences)
 	};
 
@@ -1227,6 +1598,11 @@ export function prepareKitchenBackupImport(options: {
 		ok: true,
 		mode: 'merge',
 		state: mergedState,
-		summary: formatBackupImportSummary('merge', validatedBackup.state, filename)
+		summary: formatBackupImportSummary(
+			'merge',
+			validatedBackup.state,
+			filename,
+			folded.recoveredCounts
+		)
 	};
 }

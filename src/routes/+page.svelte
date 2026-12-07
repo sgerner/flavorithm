@@ -11175,6 +11175,7 @@
 			mode,
 			currentState: previousKitchen,
 			backupState: parsedBackup.state,
+			detachedHouseholds: parsedBackup.detachedHouseholds,
 			filename
 		});
 		if (!prepared.ok) {
@@ -11283,6 +11284,7 @@
 				mode: 'replace',
 				currentState: sanitizeKitchenState($state.snapshot(kitchen) as AppState),
 				backupState: loaded.backup.state,
+				detachedHouseholds: loaded.backup.detachedHouseholds,
 				filename
 			});
 			if (!precheck.ok) {
