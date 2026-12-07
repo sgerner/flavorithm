@@ -8424,7 +8424,7 @@ test('markMealCooked exposes snapshot Undo restoring meals, pantry, and shopping
 			{ name: 'garlic', quantity: 2, unit: 'clove' }
 		];
 
-		api.kitchen = workflowsMod.refreshRangeShopping(
+		api.kitchen = workflowsMod.refreshMealPlanScope(
 			{
 				...dataMod.createNewUserState(),
 				recipes: [chili],
@@ -8451,8 +8451,7 @@ test('markMealCooked exposes snapshot Undo restoring meals, pantry, and shopping
 					}
 				]
 			},
-			todayKey,
-			sundayKey,
+			rangeKey,
 			now
 		);
 
@@ -11524,7 +11523,7 @@ test('Set week servings popover batch-updates visible week meals, reconciles sho
 			],
 			shopping: []
 		};
-		initial = workflowsMod.refreshWeekShopping(initial, monday);
+		initial = workflowsMod.shopMealPlanScope(initial, `week:${monday}`).state;
 		api.kitchen = initial;
 		api.page = 'planner';
 

@@ -21,7 +21,6 @@ import {
 	inferIngredientCategory,
 	normalizeName,
 	parseCalendarDate,
-	parseIngredientLines,
 	resolveShoppingQuantity,
 	roundShoppingQuantity,
 	unitInfo,
@@ -2194,18 +2193,6 @@ export function clearOverlappingMealScopeDismissals(
 	return next;
 }
 
-/** Extract valid YYYY-MM-DD start dates for all active week:<startDate> scopes in shopping. */
-export function activeWeeklyScopes(shopping: ShoppingItem[]): string[] {
-	const weeks = new Set<string>();
-	for (const item of shopping) {
-		const match = item.sourceKey?.match(/^week:(\d{4}-\d{2}-\d{2})$/);
-		if (match && parseCalendarKey(match[1])) weeks.add(match[1]);
-	}
-	return [...weeks];
-}
-
-export const activeShoppingWeeks = activeWeeklyScopes;
-
 /**
  * Extract live sourceKeys for active `range:*` and `week:*` meal-plan scopes in `shopping`,
  * filtering out checked-only historical `range:*` scopes (`endDate < todayKey` with zero
@@ -2673,30 +2660,6 @@ export function refreshMealPlanScope(
 	return shopping ? { ...state, shopping } : state;
 }
 
-/** Refresh one custom date-range shopping scope (1 to 31 inclusive days) from incomplete planned meals. */
-export function refreshRangeShopping(
-	state: AppState,
-	startDate: string | undefined,
-	endDate: string | undefined,
-	now: Date = new Date(),
-	options?: RefreshMealPlanOptions
-): AppState {
-	const validated = validateShoppingDateRange(startDate, endDate);
-	if (!validated.ok) return state;
-	return refreshMealPlanScope(state, validated.sourceKey, now, options);
-}
-
-/** Refresh one weekly shopping-list scope from incomplete planned meals in that 7-day window. */
-export function refreshWeekShopping(
-	state: AppState,
-	startDate: string | undefined,
-	now: Date = new Date(),
-	options?: RefreshMealPlanOptions
-): AppState {
-	if (!startDate) return state;
-	return refreshMealPlanScope(state, `week:${startDate}`, now, options);
-}
-
 /**
  * Refresh multiple meal-plan shopping scopes (`range:<start>..<end>` and `week:<start>`) while
  * skipping checked-only historical scopes with zero uncompleted meals and allocating usable
@@ -2710,23 +2673,6 @@ export function refreshMealPlanScopes(
 ): AppState {
 	const shopping = refreshMealPlanScopesShopping(state, scopeKeys, now, options);
 	return shopping ? { ...state, shopping } : state;
-}
-
-/**
- * Refresh multiple weekly shopping-list scopes while skipping checked-only historical weeks
- * with zero uncompleted meals and pre-indexing recipes and pantry lots once across active weeks.
- */
-export function refreshWeeks(
-	state: AppState,
-	weekStarts: Iterable<string>,
-	now: Date = new Date(),
-	options?: { resetEdits?: boolean }
-): AppState {
-	const scopeKeys: string[] = [];
-	for (const startDate of weekStarts) {
-		if (startDate) scopeKeys.push(`week:${startDate}`);
-	}
-	return refreshMealPlanScopes(state, scopeKeys, now, options);
 }
 
 function nextFreeItemId(item: ShoppingItem, usedIds: Set<string>): string {
@@ -2985,11 +2931,6 @@ export function stageScannedIngredients(
 		});
 	}
 	return staged;
-}
-
-/** Parse comma-, semicolon-, or newline-separated manual pantry entries. */
-export function parseManualPantryInput(input: string): PantryAddition[] {
-	return parseIngredientLines(input);
 }
 
 /**
