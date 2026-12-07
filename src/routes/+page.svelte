@@ -549,6 +549,7 @@
 		hasOnlyAttributedSourceUrl,
 		parseStructuredRecipeText
 	} from '#lib/recipe-scraper.ts';
+	import { findMatchingSavedRecipe } from '#lib/recipe-draft.ts';
 	import {
 		applyApprovedNutrition,
 		applyGeneratedBatchSave,
@@ -2014,11 +2015,20 @@
 		importFromSearch = false;
 		autoStartImport = false;
 	}
+	let savedRecipes = $derived(kitchen.recipes.filter((recipe) => recipe.saved));
+	let searchResultMatches = $derived(
+		searchResults.map((result) => findMatchingSavedRecipe(savedRecipes, { url: result.url }))
+	);
 	let searchResultLabels = $derived.by(() => {
 		const disambiguate = createLabelDisambiguator();
-		return searchResults.map((result) =>
-			disambiguate(prefixSafeLabel('Import recipe', result.title || result.url))
-		);
+		return searchResults.map((result, index) => {
+			const match = searchResultMatches[index];
+			return match
+				? disambiguate(
+						prefixSafeLabel('Open saved', match.recipe.title || result.title || result.url)
+					)
+				: disambiguate(prefixSafeLabel('Import recipe', result.title || result.url));
+		});
 	});
 	type HouseholdMember = { id: string; name: string; email: string; role: string };
 	type HouseholdInvite = { inviteId: string; expiresAt: number };
@@ -10421,6 +10431,22 @@
 		mobileNav = false;
 		openModal('import');
 	}
+	function openSavedRecipe(recipeId: string) {
+		const target = recipesById.get(recipeId);
+		if (!target) return;
+		if (voice.target === 'import') voiceController.stopForInteraction();
+		const returnTarget = modalReturnFocus;
+		resumeDialog = '';
+		error = '';
+		openModal('');
+		void loadModal('recipeDetail');
+		detailBadgeClosing = false;
+		pendingBadgeChipKey = null;
+		detailReturnFocus = returnTarget;
+		selectedMealServings = undefined;
+		selectedDetailTab = 'recipe';
+		selectedId = target.id;
+	}
 	function importRecipe(url: string) {
 		if (!requireActiveHouseholdSession()) return;
 		if (voice.target === 'import') voiceController.clearImportAudio();
@@ -13410,6 +13436,8 @@
 					}}
 					{scanBusy}
 					{householdTags}
+					{savedRecipes}
+					{openSavedRecipe}
 					signedIn={Boolean(user)}
 					canUploadCover={Boolean(user) && online}
 					close={closeDialog}
@@ -14985,21 +15013,32 @@
 				><Plus size={17} aria-hidden="true" />Import text, a link, or a photo</button
 			>
 			<div class="web-results">
-				{#each searchResults as result, i}<div class="web-result">
+				{#each searchResults as result, i}{@const savedMatch = searchResultMatches[i]}
+					<div class="web-result">
 						<a href={result.url} target="_blank" rel="noreferrer"
 							><b>{result.title}<ArrowUpRight size={17} aria-hidden="true" /></b>
 							<p>{result.description}</p></a
-						><button
-							type="button"
-							class="secondary"
-							aria-label={searchResultLabels[i]}
-							use:busyAction={searchBusy}
-							onpointerenter={() => warmModal('recipeImport')}
-							onfocusin={() => warmModal('recipeImport')}
-							onclick={() => {
-								if (!searchBusy) importRecipe(result.url);
-							}}><Plus size={16} aria-hidden="true" /> Import recipe</button
-						>
+						>{#if savedMatch}<button
+								type="button"
+								class="secondary"
+								aria-label={searchResultLabels[i]}
+								use:busyAction={searchBusy}
+								onpointerenter={() => warmModal('recipeDetail')}
+								onfocusin={() => warmModal('recipeDetail')}
+								onclick={() => {
+									if (!searchBusy) openSavedRecipe(savedMatch.recipe.id);
+								}}><Bookmark size={16} aria-hidden="true" /> Open saved</button
+							>{:else}<button
+								type="button"
+								class="secondary"
+								aria-label={searchResultLabels[i]}
+								use:busyAction={searchBusy}
+								onpointerenter={() => warmModal('recipeImport')}
+								onfocusin={() => warmModal('recipeImport')}
+								onclick={() => {
+									if (!searchBusy) importRecipe(result.url);
+								}}><Plus size={16} aria-hidden="true" /> Import recipe</button
+							>{/if}
 					</div>{/each}
 				{#if hasSearchedOnline && !searchBusy && !error && !searchResults.length}
 					<p class="field-help">
