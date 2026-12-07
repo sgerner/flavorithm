@@ -143,6 +143,7 @@ import {
 	MAX_DISMISSED_SHOPPING_SCOPES,
 	MAX_MEALS,
 	mergePantryAdditions,
+	normalizePantryExpiryDate,
 	normalizeStagedScanDraft,
 	parseManualPantryInput,
 	recordShoppingDismissal,
@@ -7943,21 +7944,24 @@ test('structured photo scan staging preserves clean names, valid units, and cate
 		name: 'avocado',
 		quantity: 2,
 		unit: 'each',
-		category: 'Produce'
+		category: 'Produce',
+		expires: ''
 	});
 	assert.deepEqual(secondBatch[1], {
 		id: 'scan-2',
 		name: 'chickpeas',
 		quantity: 1,
 		unit: 'can (15 oz)',
-		category: 'Canned goods'
+		category: 'Canned goods',
+		expires: ''
 	});
 	assert.deepEqual(secondBatch[2], {
 		id: 'scan-3',
 		name: 'fresh cilantro',
 		quantity: 1,
 		unit: 'bunch',
-		category: 'Produce'
+		category: 'Produce',
+		expires: ''
 	});
 
 	const manual = parseManualPantryInput('1 whole avocados, 200 g pasta');
@@ -8694,7 +8698,8 @@ test('normalizeStagedScanDraft leaves empty quantities null on blur instead of c
 		name: 'avocados',
 		quantity: null,
 		unit: 'each',
-		category: 'Pantry'
+		category: 'Pantry',
+		expires: ''
 	});
 
 	const clearedString = normalizeStagedScanDraft({
@@ -8702,19 +8707,51 @@ test('normalizeStagedScanDraft leaves empty quantities null on blur instead of c
 		name: '   ',
 		quantity: '   ',
 		unit: 'can',
-		category: 'Canned goods'
+		category: 'Canned goods',
+		expires: '2026-02-30'
 	});
 	assert.equal(clearedString.name, '');
 	assert.equal(clearedString.quantity, null);
+	assert.equal(clearedString.expires, '');
 
 	const boundedPositive = normalizeStagedScanDraft({
 		id: 'scan-valid',
 		name: 'pasta',
 		quantity: 2_500_000,
 		unit: 'g',
-		category: 'Grains'
+		category: 'Grains',
+		expires: ' 2026-12-11 '
 	});
 	assert.equal(boundedPositive.quantity, 1_000_000);
+	assert.equal(boundedPositive.expires, '2026-12-11');
+});
+
+test('normalizePantryExpiryDate and stageScannedIngredients validate YYYY-MM-DD and preserve existing staged expiry dates', () => {
+	assert.equal(normalizePantryExpiryDate('2026-12-11'), '2026-12-11');
+	assert.equal(normalizePantryExpiryDate('  2026-12-11  '), '2026-12-11');
+	assert.equal(normalizePantryExpiryDate(''), '');
+	assert.equal(normalizePantryExpiryDate(undefined), '');
+	assert.equal(normalizePantryExpiryDate('2026-02-30'), '');
+	assert.equal(normalizePantryExpiryDate('2026-12-11T00:00:00Z'), '');
+	assert.equal(normalizePantryExpiryDate('not-a-date'), '');
+
+	let idCounter = 0;
+	const nextId = () => `exp-scan-${++idCounter}`;
+	const first = stageScannedIngredients(
+		[],
+		[{ name: 'baby spinach', quantity: 200, unit: 'g', category: 'Produce' }],
+		nextId
+	);
+	assert.equal(first[0]?.expires, '');
+	first[0]!.expires = '2026-12-11';
+
+	const second = stageScannedIngredients(
+		first,
+		[{ name: 'rice', quantity: 500, unit: 'g', category: 'Grains' }],
+		nextId
+	);
+	assert.equal(second[0]?.expires, '2026-12-11');
+	assert.equal(second[1]?.expires, '');
 });
 
 test('legacy aliases coalesce into stored pantry lots while preserving #81 scoped checked-row retirement and meal completion rules', () => {
