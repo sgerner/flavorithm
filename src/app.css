@@ -5244,12 +5244,6 @@ textarea[aria-invalid='true'] {
 		min-height: 46px;
 		padding-inline: 12px;
 	}
-
-	.batch-tag-popover {
-		left: 0;
-		right: auto;
-		width: min(340px, calc(100vw - 56px));
-	}
 }
 
 /* Coarse-pointer sizing: prevent automatic zoom with 16px fields and enforce

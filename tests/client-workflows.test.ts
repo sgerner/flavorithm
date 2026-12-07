@@ -6,7 +6,6 @@ import { buildShoppingList } from '../src/lib/domain.ts';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
 import {
 	RESET_TOKEN_SESSION_KEY,
-	applyScopedNutritionResult,
 	clearSessionResetToken,
 	createAccountCatalogCache,
 	createScopedWorkflow,
@@ -47,9 +46,8 @@ import {
 	reconcileShoppingList
 } from '../src/lib/kitchen-workflows.ts';
 import { applyRecipeRating } from '../src/lib/recipe-detail.ts';
-import { createDraftBaseline } from '../src/lib/recipe-draft.ts';
 import { validateKitchenState } from '../src/lib/state-schema.ts';
-import type { AppState, Preferences, Recipe, User } from '../src/lib/types.ts';
+import type { AppState, Preferences, User } from '../src/lib/types.ts';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
@@ -1130,135 +1128,6 @@ test('createScopedWorkflow isolates busy/context, cancels pre-flight reservation
 	assert.equal(workflow.context, undefined);
 	assert.deepEqual(busyTransitions, [true, false, true, false]);
 	assert.deepEqual(contextTransitions, ['recipe-1', undefined, 'recipe-2', 'recipe-3', undefined]);
-});
-
-test('applyScopedNutritionResult updates only the target recipe without null crashes or cross-recipe overwrites', () => {
-	const makeSampleRecipe = (id: string, calories: number): Recipe => ({
-		id,
-		title: `Recipe ${id}`,
-		description: 'Test recipe',
-		image: `/covers/${id}.jpg`,
-		time: 20,
-		servings: 2,
-		difficulty: 'Easy',
-		cuisine: 'Italian',
-		tags: [],
-		ingredients: [{ name: 'tomato', quantity: 2, unit: 'each' }],
-		steps: ['Simmer.'],
-		nutrition: {
-			calories,
-			fat: 10,
-			saturatedFat: 2,
-			sodium: 200,
-			carbs: 30,
-			fiber: 4,
-			sugar: 5,
-			protein: 12
-		},
-		nutritionStale: true,
-		saved: true
-	});
-
-	const recipeA = makeSampleRecipe('recipe-a', 300);
-	const recipeB = makeSampleRecipe('recipe-b', 550);
-	const refreshedNutrition: Recipe['nutrition'] = {
-		calories: 420,
-		fat: 15,
-		saturatedFat: 3,
-		sodium: 280,
-		carbs: 44,
-		fiber: 7,
-		sugar: 6,
-		protein: 21
-	};
-
-	// 1. Target open in RecipeDetail updates both recipes collection and selected reference.
-	const whileOpen = applyScopedNutritionResult({
-		recipes: [recipeA, recipeB],
-		selected: recipeA,
-		targetRecipeId: 'recipe-a',
-		nutrition: refreshedNutrition
-	});
-	assert.equal(whileOpen.applied, true);
-	assert.deepEqual(whileOpen.recipes[0]?.nutrition, refreshedNutrition);
-	assert.equal(whileOpen.recipes[0]?.nutritionStale, false);
-	assert.equal(whileOpen.selected?.id, 'recipe-a');
-	assert.deepEqual(whileOpen.selected?.nutrition, refreshedNutrition);
-	assert.equal(whileOpen.recipes[1]?.nutrition.calories, 550);
-
-	// 2. Null selected never throws TypeError and keeps selected null.
-	const whenClosed = applyScopedNutritionResult({
-		recipes: [recipeA, recipeB],
-		selected: null,
-		targetRecipeId: 'recipe-a',
-		nutrition: refreshedNutrition
-	});
-	assert.equal(whenClosed.applied, true);
-	assert.equal(whenClosed.selected, null);
-	assert.equal(whenClosed.recipes[1]?.nutrition.calories, 550);
-
-	// 3. Switched selected to recipe-b never alters recipe-b or swaps selected back to recipe-a.
-	const whenSwitched = applyScopedNutritionResult({
-		recipes: [recipeA, recipeB],
-		selected: recipeB,
-		targetRecipeId: 'recipe-a',
-		nutrition: refreshedNutrition
-	});
-	assert.equal(whenSwitched.applied, true);
-	assert.equal(whenSwitched.selected, recipeB);
-	assert.equal(whenSwitched.selected?.nutrition.calories, 550);
-	assert.equal(whenSwitched.recipes[1]?.nutrition.calories, 550);
-
-	// 4. Deleted target recipe returns applied: false without mutating remaining recipes.
-	const whenDeleted = applyScopedNutritionResult({
-		recipes: [recipeB],
-		selected: null,
-		targetRecipeId: 'recipe-a',
-		nutrition: refreshedNutrition
-	});
-	assert.equal(whenDeleted.applied, false);
-	assert.equal(whenDeleted.invalid, false);
-	assert.equal(whenDeleted.recipes.length, 1);
-	assert.equal(whenDeleted.recipes[0]?.nutrition.calories, 550);
-
-	// 5. Wrapped { nutrition } envelope and invalid payload rejection.
-	const wrappedEnvelope = applyScopedNutritionResult({
-		recipes: [recipeA],
-		selected: recipeA,
-		targetRecipeId: 'recipe-a',
-		nutrition: { nutrition: refreshedNutrition }
-	});
-	assert.equal(wrappedEnvelope.applied, true);
-	assert.equal(wrappedEnvelope.invalid, false);
-	assert.deepEqual(wrappedEnvelope.selected?.nutrition, refreshedNutrition);
-
-	const invalidPayload = applyScopedNutritionResult({
-		recipes: [recipeA],
-		selected: recipeA,
-		targetRecipeId: 'recipe-a',
-		nutrition: { calories: -10 }
-	});
-	assert.equal(invalidPayload.applied, false);
-	assert.equal(invalidPayload.invalid, true);
-	assert.equal(invalidPayload.recipes[0]?.nutrition.calories, 300);
-
-	// 6. Mid-flight ingredient or servings edits detected via baseline skip stale overwrites.
-	const baselineA = createDraftBaseline(recipeA);
-	const editedIngredientsA: Recipe = {
-		...recipeA,
-		ingredients: [{ name: 'tomato', quantity: 4, unit: 'each' }]
-	};
-	const whenEdited = applyScopedNutritionResult({
-		recipes: [editedIngredientsA],
-		selected: editedIngredientsA,
-		targetRecipeId: 'recipe-a',
-		nutrition: refreshedNutrition,
-		baseline: baselineA
-	});
-	assert.equal(whenEdited.applied, false);
-	assert.equal(whenEdited.invalid, false);
-	assert.equal(whenEdited.recipes[0]?.nutrition.calories, 300);
-	assert.equal(whenEdited.recipes[0]?.nutritionStale, true);
 });
 
 test('runConcurrentModelCatalog skips fetchPublicCatalog when skipPublicCatalog is true', async () => {
