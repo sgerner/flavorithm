@@ -152,6 +152,7 @@
 		ChevronRight,
 		LogOut,
 		Download,
+		Upload,
 		Copy,
 		Share2,
 		Leaf,
@@ -497,7 +498,15 @@
 		shouldStageHouseholdKitchen,
 		teardownToGuestKitchen
 	} from '#lib/guest-storage.ts';
-	import { exportKitchenArchive } from '#lib/kitchen-export.ts';
+	import {
+		MAX_BACKUP_FILE_BYTES,
+		exportKitchenArchive,
+		isPopulatedKitchenState,
+		parseKitchenBackupJson,
+		prepareKitchenBackupImport,
+		type KitchenBackupImportMode,
+		type ParsedKitchenBackup
+	} from '#lib/kitchen-export.ts';
 	import {
 		IDENTITY_MISMATCH_CODE,
 		IDENTITY_MISMATCH_MESSAGE,
@@ -572,6 +581,27 @@
 	let sendingSync = $state(false);
 	let syncErrors = $state('');
 	let quarantinedSync = $state(false);
+	let detachedRecovery = $state(false);
+	let mergeBackupInput = $state<HTMLInputElement | null>(null);
+	let replaceBackupInput = $state<HTMLInputElement | null>(null);
+	let backupBusy = $state(false);
+	let backupImportError = $state('');
+	let backupImportNotice = $state('');
+	let backupImportToastId = $state<number | null>(null);
+	let pendingBackupReplace = $state<{
+		filename: string;
+		backup: Extract<ParsedKitchenBackup, { ok: true }>;
+	} | null>(null);
+	function resetBackupImportDialogState(clearNotice = true) {
+		backupImportError = '';
+		pendingBackupReplace = null;
+		if (clearNotice) {
+			backupImportNotice = '';
+			backupImportToastId = null;
+		}
+		if (mergeBackupInput) mergeBackupInput.value = '';
+		if (replaceBackupInput) replaceBackupInput.value = '';
+	}
 	let conflicts = $state<SyncConflict[]>([]);
 	let reviewedEtag = $state<string | null>(null);
 	function hasPendingKitchenSync(): boolean {
@@ -1422,6 +1452,9 @@
 		clearAIConnectionState();
 		clearHouseholdViewState();
 		kitchenSync?.clearContext();
+		quarantinedSync = false;
+		detachedRecovery = false;
+		resetBackupImportDialogState();
 		user = null;
 		sessionExpired = false;
 		syncEditable = false;
@@ -1537,6 +1570,9 @@
 			clearSyncContext: () => kitchenSync?.clearContext()
 		});
 		clearSessionExpired();
+		quarantinedSync = false;
+		detachedRecovery = false;
+		resetBackupImportDialogState();
 		user = null;
 		syncEditable = false;
 		syncStatusOwner(true);
@@ -3897,6 +3933,7 @@
 				syncErrors = status.error;
 				syncEditable = status.ready || status.pending || Boolean(kitchenSync?.canEdit());
 				quarantinedSync = Boolean(kitchenSync?.quarantined().length);
+				detachedRecovery = Boolean(user && kitchenSync?.hasDetachedRecovery(user));
 			},
 			transport: (owner) => ({
 				identity: { userId: owner.id, householdId: owner.householdId },
@@ -4485,7 +4522,9 @@
 					Boolean(currentPassword || newPassword || confirmNewPassword) ||
 					aiSettingsTouched ||
 					voiceSettingsTouched ||
-					Boolean(apiKey.trim()))) ||
+					Boolean(apiKey.trim()) ||
+					Boolean(pendingBackupReplace) ||
+					backupBusy)) ||
 			((modal === 'household' || modal === 'confirmJoin') && Boolean(joinCode.trim())) ||
 			(modal === 'delete' && Boolean(deletePassword))
 	);
@@ -4562,6 +4601,13 @@
 	function exportPendingChanges() {
 		kitchenPersistence?.flush();
 		void exportKitchen();
+	}
+	function discardRecovery() {
+		if (!requireActiveHouseholdSession()) return;
+		if (!user || !kitchenSync) return;
+		kitchenSync.discardDetachedRecovery(undefined, user);
+		detachedRecovery = Boolean(user && kitchenSync.hasDetachedRecovery(user));
+		notify('Previous household recovery data discarded.');
 	}
 	function scheduleAutoSyncIfReady() {
 		scheduleSyncRetry();
@@ -5397,6 +5443,7 @@
 		openModal('settings', trigger);
 		settingsSubmitted = false;
 		error = '';
+		resetBackupImportDialogState(false);
 		resetAccountForms(user);
 		if (sessionExpired) {
 			try {
@@ -9629,6 +9676,7 @@
 			}
 			hostFallbackForcedPersonal = false;
 			pendingSettingsDiscard = null;
+			resetBackupImportDialogState();
 			resetAccountForms(user);
 			settingsFocusTarget = false;
 			aiSettingsTouched = false;
@@ -10280,6 +10328,7 @@
 				online: online && navigator.onLine,
 				pendingSnapshot: currentUser ? (kitchenSync?.snapshot() ?? null) : null,
 				quarantined: currentUser ? kitchenSync?.quarantined?.() : undefined,
+				detachedHouseholds: currentUser ? kitchenSync?.detachedRecovery?.(currentUser) : undefined,
 				hasPendingSync: currentUser ? pendingSync : false,
 				storage: currentUser ? safeBrowserStorage('localStorage') : null,
 				fetcher: currentUser
@@ -10337,6 +10386,294 @@
 			);
 		} finally {
 			exporting = false;
+		}
+	}
+	function triggerMergeBackup() {
+		if (!requireActiveHouseholdSession() || backupBusy) return;
+		if (unhydratedReadOnly) {
+			backupImportError = 'Wait for your kitchen to finish loading before importing a backup.';
+			pendingBackupReplace = null;
+			return;
+		}
+		backupImportError = '';
+		pendingBackupReplace = null;
+		if (mergeBackupInput) {
+			mergeBackupInput.value = '';
+			mergeBackupInput.click();
+		}
+	}
+	function triggerReplaceBackup() {
+		if (!requireActiveHouseholdSession() || backupBusy) return;
+		if (unhydratedReadOnly) {
+			backupImportError = 'Wait for your kitchen to finish loading before importing a backup.';
+			pendingBackupReplace = null;
+			return;
+		}
+		backupImportError = '';
+		pendingBackupReplace = null;
+		if (replaceBackupInput) {
+			replaceBackupInput.value = '';
+			replaceBackupInput.click();
+		}
+	}
+	function cancelBackupReplace() {
+		if (backupBusy) return;
+		pendingBackupReplace = null;
+	}
+	async function readSelectedBackupFile(
+		file: File
+	): Promise<
+		{ ok: true; backup: Extract<ParsedKitchenBackup, { ok: true }> } | { ok: false; error: string }
+	> {
+		const lowerName = file.name.trim().toLowerCase();
+		if (lowerName.endsWith('.paprikarecipes')) {
+			return {
+				ok: false,
+				error:
+					'Paprika (.paprikarecipes) files are not supported. Import a Flavorithm flavorithm-kitchen.json or flavorithm-data.json archive.'
+			};
+		}
+		if (lowerName && !lowerName.endsWith('.json')) {
+			return {
+				ok: false,
+				error:
+					'Unsupported backup format. Import a Flavorithm flavorithm-kitchen.json or flavorithm-data.json archive.'
+			};
+		}
+		if (typeof file.size === 'number' && file.size > MAX_BACKUP_FILE_BYTES) {
+			return {
+				ok: false,
+				error: 'This backup file is too large to import (maximum 5 MB archive, 1 MB kitchen state).'
+			};
+		}
+		let rawText = '';
+		try {
+			rawText =
+				typeof file.text === 'function' ? await file.text() : await new Response(file).text();
+		} catch {
+			return {
+				ok: false,
+				error: 'Could not read the selected backup file. Try selecting the JSON file again.'
+			};
+		}
+		const parsed = parseKitchenBackupJson(rawText);
+		if (!parsed.ok) {
+			return { ok: false, error: parsed.error };
+		}
+		return { ok: true, backup: parsed };
+	}
+	async function verifyReplaceHouseholdPermission(): Promise<string> {
+		if (!user) return '';
+		const currentUserId = user.id;
+		if (!members.some((member) => member.id === currentUserId)) {
+			if (!online || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+				return 'Connect to verify household ownership before replacing a shared kitchen, or use Merge backup.';
+			}
+			try {
+				await refreshHousehold();
+			} catch (e) {
+				if (sessionExpired) return HOUSEHOLD_LOCKED_EDIT_MESSAGE;
+				return (
+					(e as Error).message ||
+					'Could not verify household permissions. Use Merge backup or try again.'
+				);
+			}
+		}
+		if (!user || user.id !== currentUserId) {
+			return 'Your account changed while checking household permissions. Try again.';
+		}
+		const currentMember = members.find((member) => member.id === currentUserId);
+		const isOwner = canManageHousehold || currentMember?.role === 'owner';
+		if (members.length > 1 && !isOwner) {
+			return 'Only a household owner can replace a shared household kitchen from backup. Use Merge backup instead.';
+		}
+		return '';
+	}
+	function persistImportedKitchenNow() {
+		kitchenPersistence?.persist();
+		if (
+			user &&
+			online &&
+			(typeof navigator === 'undefined' || navigator.onLine) &&
+			!sessionExpired &&
+			!unhydratedReadOnly
+		) {
+			clearTimeout(saveTimer);
+			void retrySync();
+		}
+	}
+	function applyValidatedBackupImport(
+		mode: KitchenBackupImportMode,
+		parsedBackup: Extract<ParsedKitchenBackup, { ok: true }>,
+		filename: string
+	) {
+		if (!requireActiveHouseholdSession()) return;
+		if (unhydratedReadOnly) {
+			backupImportError = 'Wait for your kitchen to finish loading before importing a backup.';
+			pendingBackupReplace = null;
+			return;
+		}
+		commitInlineEdits();
+		clearEditingShoppingState();
+		pantryDraft = null;
+		const previousKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+		const previousShowStarter = showStarter;
+		const storage = safeBrowserStorage('localStorage');
+		const previousStartedFlag = storage?.getItem('flavorithm-started') ?? null;
+		const prepared = prepareKitchenBackupImport({
+			mode,
+			currentState: previousKitchen,
+			backupState: parsedBackup.state,
+			filename
+		});
+		if (!prepared.ok) {
+			backupImportError = prepared.error;
+			pendingBackupReplace = null;
+			return;
+		}
+		pendingBackupReplace = null;
+		backupImportError = '';
+		replaceKitchen(prepared.state);
+		resetPantryFilters();
+		shoppingFilter = resolveShoppingFilter(prepared.state.shopping, shoppingFilter);
+		shoppingSourceFilter = resolveShoppingSourceFilter(
+			prepared.state.shopping,
+			shoppingSourceFilter
+		);
+		if (mode === 'replace') {
+			snapshotSettingsInitialState();
+		}
+		if (!user && !managedAuth) {
+			showStarter = false;
+			storage?.setItem('flavorithm-started', 'yes');
+		}
+		persistImportedKitchenNow();
+		const appliedKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+		notify(prepared.summary, () => {
+			if (!requireActiveHouseholdSession()) return;
+			commitInlineEdits();
+			clearEditingShoppingState();
+			pantryDraft = null;
+			const currentKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+			const reverted = mergeKitchenUndo(appliedKitchen, previousKitchen, currentKitchen);
+			if (!reverted) {
+				backupImportNotice = '';
+				backupImportToastId = null;
+				notify('Your kitchen changed again. Review the current values before editing.');
+				return;
+			}
+			replaceKitchen(reverted);
+			resetPantryFilters();
+			shoppingFilter = resolveShoppingFilter(reverted.shopping, shoppingFilter);
+			shoppingSourceFilter = resolveShoppingSourceFilter(reverted.shopping, shoppingSourceFilter);
+			if (mode === 'replace') {
+				snapshotSettingsInitialState();
+			}
+			if (!user && !managedAuth && showStarter === false && previousShowStarter) {
+				showStarter = true;
+				if (previousStartedFlag === null) storage?.removeItem('flavorithm-started');
+				else storage?.setItem('flavorithm-started', previousStartedFlag);
+			}
+			persistImportedKitchenNow();
+			backupImportNotice = '';
+			backupImportToastId = null;
+			notify('Backup import undone.');
+		});
+		backupImportNotice = prepared.summary;
+		backupImportToastId = statusStore.state.toast?.id ?? null;
+	}
+	async function handleMergeBackupInput(event: Event) {
+		const input = event.currentTarget as HTMLInputElement | null;
+		const file = input?.files?.[0] ?? null;
+		if (input) input.value = '';
+		if (!file || backupBusy) return;
+		if (!requireActiveHouseholdSession()) return;
+		if (unhydratedReadOnly) {
+			backupImportError = 'Wait for your kitchen to finish loading before importing a backup.';
+			pendingBackupReplace = null;
+			return;
+		}
+		backupBusy = true;
+		backupImportError = '';
+		pendingBackupReplace = null;
+		try {
+			const loaded = await readSelectedBackupFile(file);
+			if (!loaded.ok) {
+				backupImportError = loaded.error;
+				return;
+			}
+			applyValidatedBackupImport('merge', loaded.backup, file.name || 'flavorithm-kitchen.json');
+		} finally {
+			backupBusy = false;
+		}
+	}
+	async function handleReplaceBackupInput(event: Event) {
+		const input = event.currentTarget as HTMLInputElement | null;
+		const file = input?.files?.[0] ?? null;
+		if (input) input.value = '';
+		if (!file || backupBusy) return;
+		if (!requireActiveHouseholdSession()) return;
+		if (unhydratedReadOnly) {
+			backupImportError = 'Wait for your kitchen to finish loading before importing a backup.';
+			pendingBackupReplace = null;
+			return;
+		}
+		backupBusy = true;
+		backupImportError = '';
+		pendingBackupReplace = null;
+		try {
+			const loaded = await readSelectedBackupFile(file);
+			if (!loaded.ok) {
+				backupImportError = loaded.error;
+				return;
+			}
+			const filename = file.name || 'flavorithm-kitchen.json';
+			const precheck = prepareKitchenBackupImport({
+				mode: 'replace',
+				currentState: sanitizeKitchenState($state.snapshot(kitchen) as AppState),
+				backupState: loaded.backup.state,
+				filename
+			});
+			if (!precheck.ok) {
+				backupImportError = precheck.error;
+				return;
+			}
+			const permissionError = await verifyReplaceHouseholdPermission();
+			if (permissionError) {
+				backupImportError = permissionError;
+				return;
+			}
+			commitInlineEdits();
+			if (isPopulatedKitchenState(kitchen)) {
+				backupImportNotice = '';
+				backupImportToastId = null;
+				pendingBackupReplace = {
+					filename,
+					backup: loaded.backup
+				};
+				return;
+			}
+			applyValidatedBackupImport('replace', loaded.backup, filename);
+		} finally {
+			backupBusy = false;
+		}
+	}
+	async function confirmBackupReplace() {
+		const pending = pendingBackupReplace;
+		if (!pending || backupBusy) return;
+		if (!requireActiveHouseholdSession()) return;
+		backupBusy = true;
+		backupImportError = '';
+		try {
+			const permissionError = await verifyReplaceHouseholdPermission();
+			if (permissionError) {
+				backupImportError = permissionError;
+				pendingBackupReplace = null;
+				return;
+			}
+			applyValidatedBackupImport('replace', pending.backup, pending.filename);
+		} finally {
+			backupBusy = false;
 		}
 	}
 	function download(content: string, filename: string, type: string) {
@@ -11145,7 +11482,13 @@
 						lastCheckedAt={lastSyncCheckedAt}
 						now={syncClockNow}
 						{conflicts}
-						error={syncErrors}
+						error={syncErrors ||
+							(!householdLocked && quarantinedSync
+								? 'A saved offline journal entry could not be read safely and was quarantined.'
+								: '')}
+						quarantined={quarantinedSync}
+						{detachedRecovery}
+						{discardRecovery}
 						syncNow={() => {
 							void syncKitchenNow();
 						}}
@@ -13315,22 +13658,34 @@
 			<div class="settings-section">
 				<h3>Your data</h3>
 				<p class="muted">
-					{#if !user}
-						Export the kitchen saved in this browser as JSON.
-					{:else if managedAuth}
-						Export your account and shared kitchen.
+					{#if user && !managedAuth}
+						Export your kitchen as JSON, import a saved Flavorithm backup file directly, or
+						permanently remove your account.
 					{:else}
-						Export your account and shared kitchen, or permanently remove your account.
+						Export your kitchen as JSON, or import a saved Flavorithm backup file directly.
 					{/if}
 				</p>
 				<div class="dialog-actions">
-					<button class="secondary" onclick={exportKitchen}
-						><Download size={16} /> Export my data</button
+					<button type="button" class="secondary" onclick={exportKitchen}
+						><Download size={16} aria-hidden="true" /> Export my data</button
+					><button
+						type="button"
+						class="secondary"
+						disabled={backupBusy}
+						onclick={triggerMergeBackup}
+						><Upload size={16} aria-hidden="true" /> Merge backup</button
+					><button
+						type="button"
+						class="secondary"
+						disabled={backupBusy}
+						onclick={triggerReplaceBackup}>Replace from backup...</button
 					>{#if user && !managedAuth}<button
+							type="button"
 							class="text-button danger"
 							onclick={() => {
 								pendingUnsyncedExit = null;
 								pendingSettingsDiscard = null;
+								pendingBackupReplace = null;
 								parentModal = 'settings';
 								deletePassword = '';
 								error = '';
@@ -13338,6 +13693,60 @@
 							}}>Delete account</button
 						>{/if}
 				</div>
+				<input
+					bind:this={mergeBackupInput}
+					hidden
+					type="file"
+					accept=".json,application/json"
+					aria-label="Merge Flavorithm backup JSON file"
+					onchange={(event) => void handleMergeBackupInput(event)}
+				/>
+				<input
+					bind:this={replaceBackupInput}
+					hidden
+					type="file"
+					accept=".json,application/json"
+					aria-label="Replace kitchen from Flavorithm backup JSON file"
+					onchange={(event) => void handleReplaceBackupInput(event)}
+				/>
+				<p class="field-help backup-import-help">
+					Supports flavorithm-kitchen.json and flavorithm-data.json archives. Personal preferences
+					stay unchanged when merging.
+				</p>
+				{#if backupImportError}<p class="error backup-import-error" role="alert">
+						{backupImportError}
+					</p>{/if}
+				{#if pendingBackupReplace}
+					<div class="unsynced-exit-confirm backup-replace-confirm" role="alert">
+						<p>
+							Replace your current kitchen with <b>{pendingBackupReplace.filename}</b>? Existing
+							recipes, pantry items, planned meals, shopping items, and preferences will be
+							overwritten. You can undo right after importing.
+						</p>
+						<div class="unsynced-exit-actions">
+							<button
+								type="button"
+								class="primary danger-action"
+								disabled={backupBusy}
+								onclick={() => void confirmBackupReplace()}>Replace kitchen</button
+							><button
+								type="button"
+								class="secondary"
+								disabled={backupBusy}
+								onclick={cancelBackupReplace}>Cancel</button
+							>
+						</div>
+					</div>
+				{/if}
+				{#if backupImportNotice && $statusStore.toast?.id === backupImportToastId}
+					<div class="backup-status-banner" role="status">
+						<span class="backup-status-copy"
+							><Check size={16} aria-hidden="true" /> <span>{backupImportNotice}</span></span
+						><button type="button" class="secondary small" onclick={() => runToastUndo()}
+							>Undo</button
+						>
+					</div>
+				{/if}
 			</div>
 			{#if error}<p class="error" role="alert">{error}</p>{/if}
 			{#if pendingSettingsDiscard && accountFormsDirty}
@@ -13996,7 +14405,13 @@
 				{/if}
 			</div>
 		{/if}
-		<StatusRegion modal open={Boolean(modal)} owner={statusOwner} />
+		<StatusRegion
+			modal
+			open={Boolean(modal)}
+			muted={modal === 'settings' &&
+				Boolean(backupImportNotice && $statusStore.toast?.id === backupImportToastId)}
+			owner={statusOwner}
+		/>
 	</ModalDialog>{/if}
 
 <style>
@@ -14971,6 +15386,40 @@
 	.generated-ingredients span {
 		color: var(--muted);
 		font-variant-numeric: tabular-nums;
+	}
+	.backup-import-help {
+		margin: 10px 0 0;
+	}
+	.backup-import-error {
+		margin: 10px 0 0;
+	}
+	.backup-replace-confirm {
+		margin: 12px 0 0;
+	}
+	.backup-status-banner {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		flex-wrap: wrap;
+		margin-top: 12px;
+		padding: 10px 14px;
+		background: var(--wash);
+		color: var(--ink);
+		border: 1px solid var(--line);
+		border-left: 3px solid var(--green);
+		font-size: 14px;
+	}
+	.backup-status-copy {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		min-width: 0;
+		flex: 1 1 220px;
+	}
+	.backup-status-copy span {
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 	@media (forced-colors: active) {
 		.card-conflict-warning,

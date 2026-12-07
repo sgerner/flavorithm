@@ -1,0 +1,995 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import test from 'node:test';
+import { render } from 'svelte/server';
+import * as svelte from 'svelte';
+import * as svelteAnimate from 'svelte/animate';
+
+process.env.FLAVORITHM_DB_PATH = ':memory:';
+
+import { createInitialState, createNewUserState } from '../src/lib/data.ts';
+import { exportKitchenArchive, type ParsedKitchenBackup } from '../src/lib/kitchen-export.ts';
+import {
+	detachHouseholdStorage,
+	readDetachedHouseholdRecovery,
+	writePendingJournal
+} from '../src/lib/offline-sync.ts';
+import { runToastUndo, statusStore } from '../src/lib/status.ts';
+import type { PantryDraft, ShoppingItemDraft } from '../src/lib/kitchen-workflows.ts';
+import type { AppState, Recipe, User } from '../src/lib/types.ts';
+
+type HouseholdMember = { id: string; name: string; email: string; role: string };
+import {
+	compileSvelteClientScript,
+	compileSvelteServer,
+	componentModule,
+	createPageModulePreset,
+	defaultFocusStub,
+	evaluateCommonJsModule,
+	iconProxy,
+	injectScriptHook,
+	loadSvelteServerComponent,
+	noopComponentModule,
+	readRepoFile
+} from './helpers/svelte-vm-registry.ts';
+
+const nodeRequire = createRequire(import.meta.url);
+const svelteClient = nodeRequire('svelte/internal/client') as {
+	effect_root: (fn: () => void) => () => void;
+};
+
+type BackupPageApi = {
+	user: User | null;
+	kitchen: AppState;
+	ready: boolean;
+	kitchenLoaded: boolean;
+	online: boolean;
+	syncReady: boolean;
+	pendingSync: boolean;
+	sendingSync: boolean;
+	syncErrors: string;
+	quarantinedSync: boolean;
+	detachedRecovery: boolean;
+	modal: string;
+	members: HouseholdMember[];
+	canManageHousehold: boolean;
+	backupImportError: string;
+	backupImportNotice: string;
+	pendingBackupReplace: {
+		filename: string;
+		backup: Extract<ParsedKitchenBackup, { ok: true }>;
+	} | null;
+	pantryDraft: PantryDraft | null;
+	editingShoppingId: string;
+	editingShoppingDraft: (ShoppingItemDraft & { id: string }) | null;
+	openSettings: (focusTarget?: boolean | 'ai' | 'voice') => Promise<void>;
+	handleMergeBackupInput: (event: Event) => Promise<void>;
+	handleReplaceBackupInput: (event: Event) => Promise<void>;
+	confirmBackupReplace: () => Promise<void>;
+	cancelBackupReplace: () => void;
+	discardRecovery: () => void;
+	exportKitchen: () => Promise<void>;
+	startEditingShoppingItem: (item: AppState['shopping'][number]) => Promise<void>;
+};
+
+const pageHookBody = `{
+	get user() { return user; },
+	set user(value: User | null) { user = value; },
+	get kitchen() { return kitchen; },
+	set kitchen(value: AppState) { kitchen = value; },
+	get ready() { return ready; },
+	set ready(value: boolean) { ready = value; },
+	get kitchenLoaded() { return kitchenLoaded; },
+	set kitchenLoaded(value: boolean) { kitchenLoaded = value; },
+	get online() { return online; },
+	set online(value: boolean) { online = value; },
+	get syncReady() { return syncReady; },
+	set syncReady(value: boolean) { syncReady = value; },
+	get pendingSync() { return pendingSync; },
+	set pendingSync(value: boolean) { pendingSync = value; },
+	get sendingSync() { return sendingSync; },
+	set sendingSync(value: boolean) { sendingSync = value; },
+	get syncErrors() { return syncErrors; },
+	set syncErrors(value: string) { syncErrors = value; },
+	get quarantinedSync() { return quarantinedSync; },
+	set quarantinedSync(value: boolean) { quarantinedSync = value; },
+	get detachedRecovery() { return detachedRecovery; },
+	set detachedRecovery(value: boolean) { detachedRecovery = value; },
+	get modal() { return modal; },
+	set modal(value: string) { modal = value; },
+	get members() { return members; },
+	set members(value: HouseholdMember[]) { members = value; },
+	get canManageHousehold() { return canManageHousehold; },
+	set canManageHousehold(value: boolean) { canManageHousehold = value; },
+	get backupImportError() { return backupImportError; },
+	set backupImportError(value: string) { backupImportError = value; },
+	get backupImportNotice() { return backupImportNotice; },
+	set backupImportNotice(value: string) { backupImportNotice = value; },
+	get pendingBackupReplace() { return pendingBackupReplace; },
+	set pendingBackupReplace(value: any) { pendingBackupReplace = value; },
+	get pantryDraft() { return pantryDraft; },
+	set pantryDraft(value: PantryDraft | null) { pantryDraft = value; },
+	get editingShoppingId() { return editingShoppingId; },
+	set editingShoppingId(value: string) { editingShoppingId = value; },
+	get editingShoppingDraft() { return editingShoppingDraft; },
+	set editingShoppingDraft(value: (ShoppingItemDraft & { id: string }) | null) { editingShoppingDraft = value; },
+	openSettings,
+	handleMergeBackupInput,
+	handleReplaceBackupInput,
+	confirmBackupReplace,
+	cancelBackupReplace,
+	discardRecovery,
+	exportKitchen,
+	startEditingShoppingItem
+}`;
+
+const pageSource = readRepoFile('src/routes/+page.svelte');
+const hookedClientJs = compileSvelteClientScript(
+	injectScriptHook(
+		pageSource,
+		`(globalThis as any).__onBackupPageInit?.(${pageHookBody});`,
+		'src/routes/+page.svelte'
+	),
+	'src/routes/+page.svelte'
+);
+const hookedServerJs = compileSvelteServer(
+	injectScriptHook(
+		pageSource,
+		`(globalThis as any).__onBackupPageSsrInit?.(${pageHookBody});`,
+		'src/routes/+page.svelte'
+	),
+	'src/routes/+page.svelte'
+);
+const syncStatusServerJs = compileSvelteServer(
+	readRepoFile('src/lib/components/SyncStatus.svelte'),
+	'src/lib/components/SyncStatus.svelte'
+);
+const passthroughModalServerJs = compileSvelteServer(
+	`<script>let { header, children } = $props();</script><div role="dialog">{@render header?.()}{@render children()}</div>`,
+	'PassthroughModalDialog.svelte'
+);
+
+function renderPageSsr(setup: (api: BackupPageApi) => void): string {
+	const SyncStatusServer = loadSvelteServerComponent(
+		syncStatusServerJs,
+		{
+			'@lucide/svelte': iconProxy,
+			'#lib/focus.ts': defaultFocusStub,
+			'#lib/components/DisclosureButton.svelte': noopComponentModule
+		},
+		{ Map, Object, Array, String, Boolean, RegExp },
+		'SyncStatus.svelte'
+	);
+	const PassthroughDialogServer = loadSvelteServerComponent(
+		passthroughModalServerJs,
+		{},
+		{},
+		'PassthroughModalDialog.svelte'
+	);
+	const modMap: Record<string, unknown> = {
+		...createPageModulePreset({ svelte, 'svelte/animate': svelteAnimate }, { mode: 'server' }),
+		'#lib/components/SyncStatus.svelte': componentModule(SyncStatusServer),
+		'#lib/components/ModalDialog.svelte': componentModule(PassthroughDialogServer)
+	};
+	const { storage } = makeEnumerableStorage();
+	const globals: Record<string, unknown> = {
+		__onBackupPageSsrInit: setup,
+		localStorage: storage,
+		sessionStorage: storage,
+		navigator: { onLine: true },
+		URL,
+		URLSearchParams,
+		Headers,
+		Request,
+		Response,
+		AbortController,
+		AbortSignal,
+		DOMException,
+		RangeError,
+		Blob,
+		File,
+		CSS: { escape: (v: string) => v },
+		crypto,
+		structuredClone,
+		setTimeout,
+		clearTimeout,
+		setInterval,
+		clearInterval,
+		queueMicrotask,
+		Promise,
+		JSON,
+		Math,
+		Date,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Map,
+		Set,
+		RegExp,
+		Error,
+		TypeError,
+		Intl
+	};
+	globals.globalThis = globals;
+	const PageServer = loadSvelteServerComponent(
+		hookedServerJs,
+		modMap,
+		globals,
+		'src/routes/+page.svelte'
+	);
+	return render(PageServer, {
+		props: {
+			data: {
+				authMode: 'local',
+				loginUrl: null,
+				logoutUrl: null
+			}
+		}
+	}).body;
+}
+
+function makeEnumerableStorage() {
+	const store = new Map<string, string>();
+	return {
+		store,
+		storage: new Proxy(store, {
+			get(target, prop) {
+				if (prop === 'getItem') return (key: string) => target.get(key) ?? null;
+				if (prop === 'setItem')
+					return (key: string, value: string) => void target.set(key, String(value));
+				if (prop === 'removeItem') return (key: string) => void target.delete(key);
+				if (prop === 'clear') return () => target.clear();
+				if (prop === 'length') return target.size;
+				if (prop === 'key') return (index: number) => [...target.keys()][index] ?? null;
+				if (typeof prop === 'string') return target.get(prop);
+				return undefined;
+			},
+			ownKeys(target) {
+				return [...target.keys()];
+			},
+			getOwnPropertyDescriptor(target, prop) {
+				if (typeof prop === 'string' && target.has(prop)) {
+					return { enumerable: true, configurable: true, value: target.get(prop) };
+				}
+				return undefined;
+			}
+		}) as unknown as Storage
+	};
+}
+
+function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
+	return {
+		id,
+		title,
+		description: `Description for ${title}`,
+		image: '',
+		time: 25,
+		servings: 4,
+		difficulty: 'Easy',
+		cuisine: 'Mediterranean',
+		tags: ['Weeknight'],
+		ingredients: [{ name: 'olive oil', quantity: 1, unit: 'tbsp' }],
+		steps: ['Cook and serve.'],
+		nutrition: {
+			calories: 400,
+			fat: 14,
+			saturatedFat: 2,
+			sodium: 320,
+			carbs: 42,
+			fiber: 6,
+			sugar: 4,
+			protein: 18
+		},
+		saved: true
+	};
+}
+
+function makeFileInputEvent(filename: string, contents: string): Event {
+	const file = new File([contents], filename, { type: 'application/json' });
+	const input = {
+		files: [file],
+		value: `C:\\fakepath\\${filename}`
+	};
+	return { currentTarget: input, target: input } as unknown as Event;
+}
+
+function flushAsync(ms = 25): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function mountBackupPageHarness(options: {
+	seedLocalStorage?: Record<string, string>;
+	fetchImpl: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+}) {
+	statusStore.reset();
+	const { store: localStore, storage: localStorage } = makeEnumerableStorage();
+	for (const [key, value] of Object.entries(options.seedLocalStorage ?? {})) {
+		localStore.set(key, value);
+	}
+	const { storage: sessionStorage } = makeEnumerableStorage();
+	const downloads: Array<{ filename: string; blob?: Blob }> = [];
+	const blobObjects = new Map<string, Blob>();
+	const mountCallbacks: Array<() => void | (() => void)> = [];
+	const destroyCallbacks: Array<() => void> = [];
+
+	const svelteWithLifecycle = {
+		...svelte,
+		onMount: (fn: () => void | (() => void)) => {
+			mountCallbacks.push(fn);
+		},
+		onDestroy: (fn: () => void) => {
+			destroyCallbacks.push(fn);
+		}
+	};
+
+	const windowStub = {
+		localStorage,
+		sessionStorage,
+		location: {
+			href: 'https://kitchen.example.test/',
+			origin: 'https://kitchen.example.test',
+			pathname: '/',
+			search: '',
+			hash: '',
+			assign: () => {},
+			reload: () => {}
+		},
+		history: { replaceState: () => {} },
+		matchMedia: () => ({
+			matches: false,
+			addEventListener: () => {},
+			removeEventListener: () => {}
+		}),
+		addEventListener: () => {},
+		removeEventListener: () => {},
+		scrollTo: () => {},
+		open: () => null,
+		setInterval: (fn: (...args: unknown[]) => void, ms?: number) => setInterval(fn, ms).unref(),
+		clearInterval
+	};
+
+	const documentStub = {
+		documentElement: {
+			dataset: {} as Record<string, string>,
+			classList: { toggle: () => {} }
+		},
+		visibilityState: 'visible',
+		hidden: false,
+		activeElement: null,
+		addEventListener: () => {},
+		removeEventListener: () => {},
+		getElementById: () => null,
+		querySelector: () => null,
+		createElement: (tag: string) => {
+			if (tag === 'a') {
+				const anchor = {
+					href: '',
+					download: '',
+					click: () => {
+						downloads.push({
+							filename: anchor.download,
+							blob: blobObjects.get(anchor.href)
+						});
+					}
+				};
+				return anchor;
+			}
+			return {};
+		}
+	};
+
+	const urlWithBlobs = Object.assign(
+		function URLProxy(url: string | URL, base?: string | URL) {
+			return new URL(url, base);
+		},
+		{
+			prototype: URL.prototype,
+			createObjectURL: (blob: Blob) => {
+				const id = `blob:test/${blobObjects.size + 1}`;
+				blobObjects.set(id, blob);
+				return id;
+			},
+			revokeObjectURL: () => {}
+		}
+	);
+
+	const modMap = createPageModulePreset({
+		svelte: svelteWithLifecycle,
+		'svelte/animate': svelteAnimate
+	});
+
+	let api!: BackupPageApi;
+	const globals: Record<string, unknown> = {
+		__onBackupPageInit: (captured: BackupPageApi) => {
+			api = captured;
+		},
+		window: windowStub,
+		document: documentStub,
+		localStorage,
+		sessionStorage,
+		navigator: { onLine: true },
+		fetch: options.fetchImpl,
+		URL: urlWithBlobs,
+		URLSearchParams,
+		Headers,
+		Request,
+		Response,
+		AbortController,
+		AbortSignal,
+		DOMException,
+		RangeError,
+		Blob,
+		File,
+		TextEncoder,
+		TextDecoder,
+		CSS: { escape: (v: string) => v },
+		crypto,
+		structuredClone,
+		setTimeout,
+		clearTimeout,
+		setInterval: windowStub.setInterval,
+		clearInterval,
+		queueMicrotask,
+		Promise,
+		JSON,
+		Math,
+		Date,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Map,
+		Set,
+		WeakMap,
+		WeakSet,
+		RegExp,
+		Error,
+		TypeError,
+		Intl
+	};
+	globals.globalThis = globals;
+
+	const PageModule = evaluateCommonJsModule<{ default: (anchor: unknown, props: unknown) => void }>(
+		hookedClientJs,
+		{
+			mode: 'client-script',
+			allowlist: modMap,
+			globals,
+			label: 'src/routes/+page.svelte'
+		}
+	);
+
+	const cleanups: Array<() => void> = [];
+	const disposeEffects = svelteClient.effect_root(() => {
+		PageModule.default({}, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+		for (const fn of mountCallbacks) {
+			const cleanup = fn();
+			if (typeof cleanup === 'function') cleanups.push(cleanup);
+		}
+	});
+	await flushAsync();
+
+	return {
+		api,
+		localStore,
+		localStorage,
+		downloads,
+		cleanup: () => {
+			for (const fn of cleanups) fn();
+			for (const fn of destroyCallbacks) fn();
+			disposeEffects();
+			statusStore.reset();
+		}
+	};
+}
+
+test('guest Merge backup commits inline edits before snapshotting, keeps personal preferences unchanged, persists to localStorage, and rolls back cleanly on Undo', async () => {
+	const harness = await mountBackupPageHarness({
+		fetchImpl: async (input) => {
+			const url = String(input);
+			if (url.startsWith('/api/auth')) {
+				return Response.json({ user: null, authMode: 'local', loginUrl: null, logoutUrl: null });
+			}
+			throw new Error(`Unexpected guest fetch: ${url}`);
+		}
+	});
+
+	try {
+		const { api, localStore } = harness;
+		api.kitchen.preferences.theme = 'catppuccin';
+		api.kitchen.preferences.dark = true;
+		api.kitchen.preferences.provider = 'anthropic';
+		api.kitchen.preferences.model = 'claude-sonnet-4-6';
+		api.kitchen.preferences.allergies = 'tree nuts';
+		api.kitchen.pantry.push({
+			id: 'existing-capers',
+			name: 'Capers',
+			quantity: 1,
+			unit: 'jar',
+			category: 'Pantry'
+		});
+		api.kitchen.shopping.push({
+			id: 'inline-shop-1',
+			name: 'Lemons',
+			quantity: 2,
+			unit: 'piece',
+			checked: false
+		});
+
+		// Begin an inline shopping edit that has NOT been committed yet.
+		await api.startEditingShoppingItem(api.kitchen.shopping[0]);
+		assert.ok(api.editingShoppingDraft);
+		api.editingShoppingDraft.name = 'Meyer lemons';
+		api.editingShoppingDraft.quantity = 5;
+
+		const backupState = createNewUserState();
+		backupState.preferences = {
+			...backupState.preferences,
+			theme: 'dracula',
+			dark: false,
+			provider: 'openai',
+			model: 'gpt-5',
+			allergies: 'shellfish'
+		};
+		backupState.pantry = [
+			{ id: 'backup-tahini', name: 'Tahini', quantity: 1, unit: 'jar', category: 'Pantry' }
+		];
+		backupState.recipes = [makeRecipe('backup-shakshuka', 'Green Shakshuka')];
+		backupState.meals = [
+			{
+				id: 'backup-meal-1',
+				date: '2026-12-09',
+				slot: 'Dinner',
+				recipeId: 'backup-shakshuka',
+				servings: 2
+			}
+		];
+		const archive = await exportKitchenArchive({
+			user: null,
+			state: backupState,
+			online: false
+		});
+
+		await api.handleMergeBackupInput(makeFileInputEvent('flavorithm-kitchen.json', archive.json));
+
+		assert.equal(api.backupImportError, '');
+		assert.match(
+			api.backupImportNotice,
+			/Merged 1 recipe, 1 pantry item, and 1 planned meal from flavorithm-kitchen\.json\./
+		);
+		// Inline shopping edit was committed before snapshotting and preserved through merge.
+		assert.equal(api.editingShoppingId, '');
+		const mergedLemon = api.kitchen.shopping.find((item) => item.id === 'inline-shop-1');
+		assert.equal(mergedLemon?.name, 'Meyer lemons');
+		assert.equal(mergedLemon?.quantity, 5);
+		// Existing distinct items and imported items both exist.
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'existing-capers'),
+			true
+		);
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'backup-tahini'),
+			true
+		);
+		assert.equal(
+			api.kitchen.recipes.some((recipe) => recipe.id === 'backup-shakshuka'),
+			true
+		);
+		// Personal preferences stayed unchanged.
+		assert.equal(api.kitchen.preferences.theme, 'catppuccin');
+		assert.equal(api.kitchen.preferences.dark, true);
+		assert.equal(api.kitchen.preferences.provider, 'anthropic');
+		assert.equal(api.kitchen.preferences.model, 'claude-sonnet-4-6');
+		assert.equal(api.kitchen.preferences.allergies, 'tree nuts');
+		// Saved to guest localStorage immediately.
+		const savedGuest = JSON.parse(localStore.get('flavorithm-guest-kitchen') || '{}') as AppState;
+		assert.equal(
+			savedGuest.recipes.some((recipe) => recipe.id === 'backup-shakshuka'),
+			true
+		);
+		// Untimed mergeKitchenUndo toast is active.
+		assert.ok(statusStore.state.toast);
+		assert.equal(typeof statusStore.state.toast?.undo, 'function');
+
+		// Make an unrelated post-import pantry addition; mergeKitchenUndo must preserve it on Undo!
+		api.kitchen.pantry.push({
+			id: 'post-import-parsley',
+			name: 'Flat-leaf parsley',
+			quantity: 1,
+			unit: 'bunch',
+			category: 'Produce'
+		});
+
+		assert.equal(runToastUndo(), true);
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'backup-tahini'),
+			false
+		);
+		assert.equal(
+			api.kitchen.recipes.some((recipe) => recipe.id === 'backup-shakshuka'),
+			false
+		);
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'existing-capers'),
+			true
+		);
+		assert.equal(
+			api.kitchen.pantry.some((item) => item.id === 'post-import-parsley'),
+			true
+		);
+		assert.equal(
+			api.kitchen.shopping.find((item) => item.id === 'inline-shop-1')?.name,
+			'Meyer lemons'
+		);
+		const revertedGuest = JSON.parse(
+			localStore.get('flavorithm-guest-kitchen') || '{}'
+		) as AppState;
+		assert.equal(
+			revertedGuest.recipes.some((recipe) => recipe.id === 'backup-shakshuka'),
+			false
+		);
+	} finally {
+		harness.cleanup();
+	}
+});
+
+test('Replace from backup blocks non-owner members of a shared multi-member household, prompts for confirmation on populated kitchens, and syncs on confirm with Undo', async () => {
+	const signedInUser: User = {
+		id: 'cook-1',
+		name: 'Sam',
+		email: 'sam@example.test',
+		householdId: 'shared-home-1'
+	};
+	let serverState = createNewUserState();
+	serverState.pantry = [
+		{ id: 'server-salt', name: 'Kosher salt', quantity: 1, unit: 'box', category: 'Spices' }
+	];
+	let householdRole: 'member' | 'owner' = 'member';
+	const putBodies: AppState[] = [];
+
+	const harness = await mountBackupPageHarness({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			const method = (init?.method || 'GET').toUpperCase();
+			if (url.startsWith('/api/auth')) {
+				return Response.json({
+					user: signedInUser,
+					state: serverState,
+					etag: '"etag-1"',
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url === '/api/state' && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: serverState,
+						userId: signedInUser.id,
+						householdId: signedInUser.householdId
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json', etag: '"etag-1"' } }
+				);
+			}
+			if (url === '/api/state' && method === 'PUT') {
+				const parsed = JSON.parse(String(init?.body || '{}')) as { state: AppState };
+				putBodies.push(parsed.state);
+				serverState = parsed.state;
+				return new Response(JSON.stringify({ state: serverState }), {
+					status: 200,
+					headers: {
+						'content-type': 'application/json',
+						etag: `"etag-${putBodies.length + 1}"`
+					}
+				});
+			}
+			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+				return Response.json({ connected: false, accounts: [], providers: [] });
+			}
+			if (url === '/api/household' && method === 'GET') {
+				return Response.json({
+					householdName: 'Shared Kitchen',
+					canManageHousehold: householdRole === 'owner',
+					members: [
+						{
+							id: 'owner-99',
+							name: 'Alex',
+							email: 'alex@example.test',
+							role: householdRole === 'owner' ? 'member' : 'owner'
+						},
+						{
+							id: signedInUser.id,
+							name: signedInUser.name,
+							email: signedInUser.email,
+							role: householdRole
+						}
+					],
+					invites: []
+				});
+			}
+			throw new Error(`Unexpected fetch: ${method} ${url}`);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		await flushAsync(40);
+		assert.equal(api.user?.id, signedInUser.id);
+		assert.equal(api.kitchen.pantry[0]?.id, 'server-salt');
+
+		const replacementState = createNewUserState();
+		replacementState.preferences.theme = 'cerberus';
+		replacementState.preferences.allergies = 'sesame';
+		replacementState.pantry = [
+			{
+				id: 'replaced-olive-oil',
+				name: 'Olive oil',
+				quantity: 2,
+				unit: 'bottle',
+				category: 'Pantry'
+			}
+		];
+		replacementState.recipes = [makeRecipe('replaced-focaccia', 'Rosemary Focaccia')];
+		const serverExportJson = JSON.stringify({
+			exportedAt: '2026-12-06T12:00:00.000Z',
+			user: signedInUser,
+			state: replacementState
+		});
+
+		// 1. Non-owner member of a 2-member shared household is blocked immediately.
+		await api.handleReplaceBackupInput(
+			makeFileInputEvent('flavorithm-data.json', serverExportJson)
+		);
+		assert.match(api.backupImportError, /only a household owner can replace a shared household/i);
+		assert.equal(api.pendingBackupReplace, null);
+		assert.equal(putBodies.length, 0);
+		assert.equal(api.kitchen.pantry[0]?.id, 'server-salt');
+
+		// 2. Promote to household owner: populated kitchen requires inline confirmation before replacing.
+		householdRole = 'owner';
+		api.members = [];
+		api.canManageHousehold = false;
+		await api.handleReplaceBackupInput(
+			makeFileInputEvent('flavorithm-data.json', serverExportJson)
+		);
+		assert.equal(api.backupImportError, '');
+		const stagedPending = api.pendingBackupReplace as { filename: string } | null;
+		assert.equal(stagedPending?.filename, 'flavorithm-data.json');
+		assert.equal(putBodies.length, 0);
+		assert.equal(api.kitchen.pantry[0]?.id, 'server-salt');
+
+		// Verify SSR Settings dialog renders the inline confirmation banner and file inputs.
+		const confirmHtml = renderPageSsr((ssrApi) => {
+			ssrApi.user = signedInUser;
+			ssrApi.modal = 'settings';
+			ssrApi.pendingBackupReplace = {
+				filename: 'flavorithm-data.json',
+				backup: {
+					ok: true,
+					format: 'server-export',
+					exportedAt: '2026-12-06T12:00:00.000Z',
+					state: replacementState
+				}
+			};
+		});
+		assert.match(confirmHtml, /accept="\.json,application\/json"/);
+		assert.match(confirmHtml, /Merge backup/);
+		assert.match(confirmHtml, /Replace from backup\.\.\./);
+		assert.match(confirmHtml, /Replace your current kitchen with <b>flavorithm-data\.json<\/b>\?/);
+		assert.match(confirmHtml, />Replace kitchen<\/button>/);
+
+		// Confirm replacement -> overwrites state, syncs via PUT /api/state, and supports Undo.
+		await api.confirmBackupReplace();
+		await flushAsync(40);
+		assert.equal(api.pendingBackupReplace, null);
+		assert.equal(api.kitchen.pantry.length, 1);
+		assert.equal(api.kitchen.pantry[0]?.id, 'replaced-olive-oil');
+		assert.equal(api.kitchen.preferences.theme, 'cerberus');
+		assert.equal(api.kitchen.preferences.allergies, 'sesame');
+		assert.equal(putBodies.length, 1);
+		assert.equal(putBodies[0].pantry[0]?.id, 'replaced-olive-oil');
+
+		assert.equal(runToastUndo(), true);
+		await flushAsync(40);
+		assert.equal(api.kitchen.pantry[0]?.id, 'server-salt');
+		assert.equal(putBodies.length, 2);
+		assert.equal(putBodies[1].pantry[0]?.id, 'server-salt');
+	} finally {
+		harness.cleanup();
+	}
+});
+
+test('Settings Your data surfaces inline role="alert" errors for .paprikarecipes, malformed JSON, and oversized backups without mutating kitchen state', async () => {
+	const harness = await mountBackupPageHarness({
+		fetchImpl: async (input) => {
+			const url = String(input);
+			if (url.startsWith('/api/auth')) {
+				return Response.json({ user: null, authMode: 'local', loginUrl: null, logoutUrl: null });
+			}
+			throw new Error(`Unexpected fetch: ${url}`);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		const beforeSnapshot = JSON.parse(JSON.stringify(api.kitchen)) as AppState;
+
+		await api.handleMergeBackupInput(
+			makeFileInputEvent('dinner.paprikarecipes', 'PK\u0003\u0004binary')
+		);
+		assert.match(api.backupImportError, /paprika/i);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.kitchen)), beforeSnapshot);
+
+		const oversizedRecipesState = createNewUserState();
+		oversizedRecipesState.recipes = Array.from({ length: 251 }, (_, index) =>
+			makeRecipe(`r-${index + 1}`)
+		);
+		await api.handleReplaceBackupInput(
+			makeFileInputEvent(
+				'flavorithm-data.json',
+				JSON.stringify({ exportedAt: '2026-12-06T00:00:00.000Z', state: oversizedRecipesState })
+			)
+		);
+		assert.match(api.backupImportError, /250-recipe limit/i);
+		assert.equal(api.pendingBackupReplace, null);
+		assert.deepEqual(JSON.parse(JSON.stringify(api.kitchen)), beforeSnapshot);
+
+		const errorHtml = renderPageSsr((ssrApi) => {
+			ssrApi.modal = 'settings';
+			ssrApi.backupImportError = api.backupImportError;
+		});
+		assert.match(
+			errorHtml,
+			/<p class="error backup-import-error[^"]*" role="alert">[^<]*250-recipe limit[^<]*<\/p>/
+		);
+	} finally {
+		harness.cleanup();
+	}
+});
+
+test('mounting +page.svelte with active detachedRecovery or quarantinedSync renders SyncStatus recovery actions instead of "Kitchen saved" and wires discardRecovery', async () => {
+	const signedInUser: User = {
+		id: 'cook-rec',
+		name: 'Riley',
+		email: 'riley@example.test',
+		householdId: 'current-home'
+	};
+	const serverState = createNewUserState();
+
+	// 1. Seed detached household recovery in localStorage before mounting +page.svelte.
+	const seedStorage = makeEnumerableStorage();
+	writePendingJournal(seedStorage.storage, {
+		userId: signedInUser.id,
+		householdId: 'previous-home',
+		base: createNewUserState(),
+		local: createInitialState(),
+		etag: '"old-etag"',
+		createdAt: 1_700_000_000_000,
+		updatedAt: 1_700_000_000_000,
+		writerId: 'old-tab',
+		writeId: 'old-write-1'
+	});
+	detachHouseholdStorage(
+		seedStorage.storage,
+		{ id: signedInUser.id, householdId: 'previous-home' },
+		{ now: 1_700_000_000_000 }
+	);
+
+	const detachedHarness = await mountBackupPageHarness({
+		seedLocalStorage: Object.fromEntries(seedStorage.store.entries()),
+		fetchImpl: async (input) => {
+			const url = String(input);
+			if (url.startsWith('/api/auth')) {
+				return Response.json({
+					user: signedInUser,
+					state: serverState,
+					etag: '"etag-1"',
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url === '/api/export') {
+				return Response.json({
+					exportedAt: '2026-12-06T12:00:00.000Z',
+					user: signedInUser,
+					state: serverState
+				});
+			}
+			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+				return Response.json({ connected: false, accounts: [], providers: [] });
+			}
+			throw new Error(`Unexpected fetch: ${url}`);
+		}
+	});
+
+	try {
+		const { api, localStorage, downloads } = detachedHarness;
+		await flushAsync(40);
+		assert.equal(api.detachedRecovery, true);
+		assert.equal(api.syncReady, true);
+
+		const detachedHtml = renderPageSsr((ssrApi) => {
+			ssrApi.user = signedInUser;
+			ssrApi.online = true;
+			ssrApi.syncReady = true;
+			ssrApi.detachedRecovery = api.detachedRecovery;
+		});
+		assert.doesNotMatch(detachedHtml, /Kitchen saved/);
+		assert.match(detachedHtml, /Unsynced data from a previous household is saved on this device\./);
+		assert.match(detachedHtml, /Back up my changes<\/button>/);
+		assert.match(detachedHtml, />Discard recovery data<\/button>/);
+
+		await api.exportKitchen();
+		await flushAsync(20);
+		assert.equal(downloads.length, 1);
+		const downloadedText = (await downloads[0].blob?.text()) ?? '';
+		const exportedEnvelope = JSON.parse(downloadedText) as {
+			detachedHouseholds?: Array<{ householdId: string }>;
+		};
+		assert.equal(exportedEnvelope.detachedHouseholds?.[0]?.householdId, 'previous-home');
+
+		api.discardRecovery();
+		assert.equal(api.detachedRecovery, false);
+		assert.equal(readDetachedHouseholdRecovery(localStorage, signedInUser).length, 0);
+	} finally {
+		detachedHarness.cleanup();
+	}
+
+	// 2. Seed an existing quarantined offline journal key in localStorage before mounting +page.svelte.
+	const quarantinedSlot = `flavorithm-quarantined-journal:v1:${encodeURIComponent(signedInUser.id)}:${encodeURIComponent(signedInUser.householdId)}:slot-corrupt`;
+	const quarantinedEntry = JSON.stringify({
+		key: `flavorithm-pending-journal:v1:${encodeURIComponent(signedInUser.id)}:${encodeURIComponent(signedInUser.householdId)}:corrupt-writer`,
+		slot: quarantinedSlot,
+		raw: '{corrupt-json'
+	});
+	const quarantinedHarness = await mountBackupPageHarness({
+		seedLocalStorage: {
+			[quarantinedSlot]: quarantinedEntry
+		},
+		fetchImpl: async (input) => {
+			const url = String(input);
+			if (url.startsWith('/api/auth')) {
+				return Response.json({
+					user: signedInUser,
+					state: serverState,
+					etag: '"etag-1"',
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+				return Response.json({ connected: false, accounts: [], providers: [] });
+			}
+			throw new Error(`Unexpected fetch: ${url}`);
+		}
+	});
+
+	try {
+		const { api } = quarantinedHarness;
+		await flushAsync(40);
+		assert.equal(api.quarantinedSync, true);
+		assert.equal(api.syncErrors, '');
+
+		const quarantinedHtml = renderPageSsr((ssrApi) => {
+			ssrApi.user = signedInUser;
+			ssrApi.online = true;
+			ssrApi.syncReady = true;
+			ssrApi.quarantinedSync = api.quarantinedSync;
+			ssrApi.syncErrors = api.syncErrors;
+		});
+		assert.doesNotMatch(quarantinedHtml, /Kitchen saved/);
+		assert.match(quarantinedHtml, /Kitchen storage or sync needs attention\./);
+		assert.match(
+			quarantinedHtml,
+			/A saved offline journal entry could not be read safely and was quarantined\./
+		);
+		assert.match(quarantinedHtml, /Back up my changes<\/button>/);
+	} finally {
+		quarantinedHarness.cleanup();
+	}
+});
