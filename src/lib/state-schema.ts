@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { COVER_PATH, MAX_RECIPES } from '#lib/domain.ts';
+import { normalizeRecipeTagLabel, normalizeRecipeTagMatchKey } from '#lib/recipe-draft.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -186,6 +187,7 @@ export const preferencesSchema = z
 		maxTime: z.number().min(0).max(100_000),
 		complexity: z.string().max(100),
 		cuisines: z.array(z.string().trim().min(1).max(80)).max(8).optional(),
+		pinnedTags: z.array(z.string().trim().min(1).max(60)).max(24).optional(),
 		onboardingStatus: z.enum(['completed', 'skipped']).optional(),
 		theme: z.string().max(100),
 		dark: z.boolean(),
@@ -233,12 +235,29 @@ export const preferencesSchema = z
 			);
 		}
 
+		let pinnedTags: string[] | undefined;
+		if (raw.pinnedTags && raw.pinnedTags.length > 0) {
+			const seen = new Set<string>();
+			const deduped: string[] = [];
+			for (const entry of raw.pinnedTags) {
+				const normalized = normalizeRecipeTagLabel(entry);
+				if (!normalized || normalized.length > 60) continue;
+				const key = normalizeRecipeTagMatchKey(normalized) || normalized.toLowerCase();
+				if (seen.has(key)) continue;
+				seen.add(key);
+				deduped.push(normalized);
+				if (deduped.length >= 24) break;
+			}
+			if (deduped.length > 0) pinnedTags = deduped;
+		}
+
 		return {
 			diet: raw.diet,
 			allergies: raw.allergies,
 			maxTime: normalizeZero(raw.maxTime),
 			complexity: raw.complexity,
 			...(raw.cuisines !== undefined ? { cuisines: raw.cuisines } : {}),
+			...(pinnedTags !== undefined ? { pinnedTags } : {}),
 			...(raw.onboardingStatus !== undefined ? { onboardingStatus: raw.onboardingStatus } : {}),
 			theme,
 			dark: raw.dark,
@@ -681,6 +700,7 @@ const PREFS_REQ = [
 ] as const;
 const PREFS_OPT = [
 	'cuisines',
+	'pinnedTags',
 	'onboardingStatus',
 	'reasoning',
 	'chatgptAccountId',
@@ -936,6 +956,25 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			if (!isAlreadyTrimmedString(prefs.cuisines[i], 1, 80)) return false;
 		}
 	}
+	if (prefs.pinnedTags !== undefined) {
+		if (
+			!Array.isArray(prefs.pinnedTags) ||
+			prefs.pinnedTags.length === 0 ||
+			prefs.pinnedTags.length > 24
+		) {
+			return false;
+		}
+		const seenKeys = new Set<string>();
+		for (let i = 0; i < prefs.pinnedTags.length; i += 1) {
+			const tag = prefs.pinnedTags[i];
+			if (!isAlreadyTrimmedString(tag, 1, 60) || normalizeRecipeTagLabel(tag) !== tag) {
+				return false;
+			}
+			const key = normalizeRecipeTagMatchKey(tag) || tag.toLowerCase();
+			if (seenKeys.has(key)) return false;
+			seenKeys.add(key);
+		}
+	}
 	if (prefs.reasoning !== undefined) {
 		const r = prefs.reasoning;
 		if (
@@ -1090,6 +1129,9 @@ function cloneNormalizedState(state: AppState): AppState {
 			complexity: state.preferences.complexity,
 			...(state.preferences.cuisines !== undefined
 				? { cuisines: state.preferences.cuisines.slice() }
+				: {}),
+			...(state.preferences.pinnedTags !== undefined
+				? { pinnedTags: state.preferences.pinnedTags.slice() }
 				: {}),
 			...(state.preferences.onboardingStatus !== undefined
 				? { onboardingStatus: state.preferences.onboardingStatus }

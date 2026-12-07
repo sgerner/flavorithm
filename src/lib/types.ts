@@ -92,6 +92,7 @@ export type Preferences = {
 	maxTime: number;
 	complexity: string;
 	cuisines?: string[];
+	pinnedTags?: string[];
 	onboardingStatus?: 'completed' | 'skipped';
 	theme: string;
 	dark: boolean;

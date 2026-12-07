@@ -1903,3 +1903,143 @@ test('formatRecipeShareText exports importNotes and valid per-serving Nutrition 
 	});
 	assert.doesNotMatch(zeroExport, /Nutrition \(per serving\)/);
 });
+
+test('canonical tag variant matching unifies singular, plural, and hyphen/space tags across facets, drafts, pinned pills, and batch tagging', async () => {
+	const {
+		applyBatchRecipeTagChanges,
+		applySingleRecipeTags,
+		buildPinnedTagPills,
+		collectHouseholdRecipeTags,
+		isPinnedRecipeTag,
+		MAX_PINNED_TAGS,
+		normalizePinnedTags,
+		summarizeBatchRecipeTagSelection,
+		togglePinnedRecipeTag
+	} = await import('#lib/recipe-collection.ts');
+	const {
+		buildDraftTagPickerOptions,
+		listSuggestedDraftTags,
+		normalizeRecipeTagMatchKey,
+		parseDraftTags,
+		resolveCanonicalRecipeTag,
+		toggleDraftTagList
+	} = await import('#lib/recipe-draft.ts');
+
+	assert.equal(normalizeRecipeTagMatchKey('desserts'), 'dessert');
+	assert.equal(normalizeRecipeTagMatchKey('high-protein'), 'high protein');
+	assert.equal(normalizeRecipeTagMatchKey('Weeknight Dinners'), 'weeknight dinner');
+	assert.equal(normalizeRecipeTagMatchKey('berries'), 'berry');
+
+	const existing = ['dessert', 'high-protein', 'weeknight dinner'];
+	assert.equal(resolveCanonicalRecipeTag('desserts', existing), 'dessert');
+	assert.equal(resolveCanonicalRecipeTag('high protein', existing), 'high-protein');
+	assert.equal(resolveCanonicalRecipeTag('weeknight-dinners', existing), 'weeknight dinner');
+	assert.deepEqual(parseDraftTags('desserts, high protein, Quick', existing), [
+		'dessert',
+		'high-protein',
+		'Quick'
+	]);
+
+	// Draft validation resolves plural/hyphen variants against existing household tags
+	const draft = recipe('draft-canonical');
+	const baseline = createDraftBaseline(draft);
+	const validated = validateRecipeDraft(draft, {
+		baseline,
+		tagsText: 'desserts, high protein',
+		existingTags: existing
+	});
+	assert.equal(validated.ok, true);
+	if (validated.ok) {
+		assert.deepEqual(validated.recipe.tags, ['dessert', 'high-protein']);
+	}
+
+	// Facet aggregation unifies plural/hyphen duplicates and prefers canonical singular
+	const r1: Recipe = { ...recipe('r-1'), saved: true, tags: ['dessert', 'high-protein'] };
+	const r2: Recipe = { ...recipe('r-2'), saved: true, tags: ['desserts', 'high protein'] };
+	const r3: Recipe = { ...recipe('r-3'), saved: true, tags: ['weeknight'] };
+	const tagsSummary = listRecipeTags([r1, r2, r3]);
+	assert.deepEqual(
+		tagsSummary.map((item) => [item.label, item.count]),
+		[
+			['dessert', 2],
+			['high-protein', 2],
+			['weeknight', 1]
+		]
+	);
+
+	// Filtering matches singular/plural/hyphen variants in both directions
+	const filteredByPlural = filterRecipes([r1, r2, r3], 'saved', {
+		filter: DEFAULT_RECIPE_FILTER,
+		query: '',
+		showHiddenRecipes: false,
+		tags: ['desserts', 'high protein'],
+		cuisine: ''
+	});
+	assert.deepEqual(
+		filteredByPlural.map((item) => item.id),
+		['r-1', 'r-2']
+	);
+
+	// Pinned tags cap at 24 (1..60 chars), omit empty arrays, and compute saved pill counts
+	assert.equal(normalizePinnedTags([]), undefined);
+	assert.equal(normalizePinnedTags(['   ', 'x'.repeat(61)]), undefined);
+	const household = collectHouseholdRecipeTags([r1, r2, r3]);
+	const pin1 = togglePinnedRecipeTag(undefined, 'desserts', household);
+	assert.equal(pin1.pinned, true);
+	assert.deepEqual(pin1.pinnedTags, ['dessert']);
+	assert.equal(isPinnedRecipeTag(pin1.pinnedTags, 'Desserts'), true);
+
+	const pills = buildPinnedTagPills([r1, r2, r3], ['dessert', 'weeknight', 'brunch'], ['desserts']);
+	assert.deepEqual(pills, [
+		{ key: 'dessert', label: 'dessert', count: 2, active: true },
+		{ key: 'weeknight', label: 'weeknight', count: 1, active: false },
+		{ key: 'brunch', label: 'brunch', count: 0, active: false }
+	]);
+
+	const fullPins = Array.from({ length: MAX_PINNED_TAGS }, (_, idx) => `pin-${idx}`);
+	const overCap = togglePinnedRecipeTag(fullPins, 'extra-pin', household);
+	assert.equal(overCap.limitReached, true);
+	assert.equal(overCap.pinnedTags?.length, MAX_PINNED_TAGS);
+
+	// Draft tag picker options & suggestions
+	const pickerOpts = buildDraftTagPickerOptions(household, ['dessert']);
+	assert.equal(pickerOpts[0]?.label, 'dessert');
+	assert.equal(pickerOpts[0]?.selected, true);
+	assert.deepEqual(listSuggestedDraftTags(household, ['dessert']), ['high-protein', 'weeknight']);
+	assert.deepEqual(toggleDraftTagList(['dessert'], 'desserts', household), []);
+
+	// Single & batch recipe tagging
+	const singleRes = applySingleRecipeTags(
+		[r1, r2, r3],
+		'r-3',
+		['weeknight', 'desserts'],
+		household
+	);
+	assert.equal(singleRes.changed, true);
+	assert.deepEqual(singleRes.tags, ['weeknight', 'dessert']);
+
+	const batchSummary = summarizeBatchRecipeTagSelection(
+		[r1, r2, r3],
+		new Set(['r-1', 'r-3']),
+		household
+	);
+	assert.equal(batchSummary.find((row) => row.key === 'dessert')?.initialState, 'some');
+	assert.equal(batchSummary.find((row) => row.key === 'weeknight')?.initialState, 'some');
+
+	const batchApplied = applyBatchRecipeTagChanges(
+		[r1, r2, r3],
+		['r-1', 'r-3'],
+		{ addTags: ['desserts', 'meal-prep'], removeTags: ['high protein'] },
+		household
+	);
+	assert.equal(batchApplied.updatedCount, 2);
+	assert.deepEqual(batchApplied.recipes.find((r) => r.id === 'r-1')?.tags, [
+		'dessert',
+		'meal-prep'
+	]);
+	assert.deepEqual(batchApplied.recipes.find((r) => r.id === 'r-3')?.tags, [
+		'weeknight',
+		'dessert',
+		'meal-prep'
+	]);
+});

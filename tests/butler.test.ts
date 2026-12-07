@@ -204,7 +204,7 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 	assert.equal(schema.properties.commands.maxItems, 50);
 
 	const variants = schema.properties.commands.items.oneOf as Array<Record<string, any>>;
-	assert.equal(variants.length, 18);
+	assert.equal(variants.length, 19);
 
 	const recipeComplete = variants.find((item) => item.properties.type.const === 'recipe.complete')!;
 	assert.ok(recipeComplete);
@@ -5284,7 +5284,7 @@ test('applyButlerCommands preserves pinned shopping edits and restock floor meta
 
 test('ButlerCommandSchema accepts share-plan and export-calendar ui actions without mutating kitchen state', () => {
 	const kitchen = createInitialState();
-	assert.equal(ButlerCommandSchema.options.length, 18);
+	assert.equal(ButlerCommandSchema.options.length, 19);
 
 	for (const action of ['share-plan', 'export-calendar'] as const) {
 		const parsed = ButlerCommandSchema.safeParse({ type: 'ui', action });
@@ -6058,8 +6058,8 @@ test('shopping.generate ignores checked-only historical range:* rows on dateless
 	assert.equal(brothDeficits[0].sourceKey, 'range:2026-12-10..2026-12-13');
 });
 
-test('Butler meal.upsert supports optional note-only entries, keeps 18 command variants, and rejects entries lacking recipeId and note', () => {
-	assert.equal(ButlerCommandSchema.options.length, 18);
+test('Butler meal.upsert supports optional note-only entries, keeps 19 command variants, and rejects entries lacking recipeId and note', () => {
+	assert.equal(ButlerCommandSchema.options.length, 19);
 
 	// Valid note-only meal.upsert
 	const validNoteCmd = ButlerCommandSchema.safeParse({

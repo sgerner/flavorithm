@@ -20,6 +20,7 @@ import {
 	isStrictlyNormalizedKitchenState,
 	validatedImmutableRecipes
 } from '#lib/state-schema.ts';
+import { normalizeRecipeTagLabel, normalizeRecipeTagMatchKey } from '#lib/recipe-draft.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -970,6 +971,9 @@ function cloneShallowNormalizedState(
 			...state.preferences,
 			...(state.preferences.cuisines !== undefined
 				? { cuisines: state.preferences.cuisines.slice() }
+				: {}),
+			...(state.preferences.pinnedTags !== undefined
+				? { pinnedTags: state.preferences.pinnedTags.slice() }
 				: {}),
 			...(state.preferences.reasoning !== undefined
 				? { reasoning: { ...state.preferences.reasoning } }
@@ -2458,6 +2462,90 @@ function forEachUniqueId4(
 	}
 }
 
+function isStringTagArray(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+function tagDeltaKey(rawTag: string): string {
+	return normalizeRecipeTagMatchKey(rawTag) || normalizeRecipeTagLabel(rawTag).toLowerCase();
+}
+
+function causallyIncludesTagSetDelta(
+	oldTags: readonly string[],
+	mineTags: readonly string[],
+	candidateTags: readonly string[]
+): boolean {
+	const baseKeys = new Set(oldTags.map(tagDeltaKey).filter(Boolean));
+	const mineKeys = new Set(mineTags.map(tagDeltaKey).filter(Boolean));
+	const candidateKeys = new Set(candidateTags.map(tagDeltaKey).filter(Boolean));
+	for (const key of mineKeys) {
+		if (!baseKeys.has(key) && !candidateKeys.has(key)) return false;
+	}
+	for (const key of baseKeys) {
+		if (!mineKeys.has(key) && candidateKeys.has(key)) return false;
+	}
+	return true;
+}
+
+function mergeTagSetDelta(
+	oldTags: readonly string[],
+	mineTags: readonly string[],
+	theirsTags: readonly string[],
+	options: { maxItems: number; maxLength: number }
+): string[] {
+	const baseKeys = new Set(oldTags.map(tagDeltaKey).filter(Boolean));
+	const mineEntries: Array<{ key: string; label: string }> = [];
+	const mineKeys = new Set<string>();
+	for (const raw of mineTags) {
+		const label = normalizeRecipeTagLabel(raw);
+		if (!label || label.length > options.maxLength) continue;
+		const key = tagDeltaKey(label);
+		if (!key || mineKeys.has(key)) continue;
+		mineKeys.add(key);
+		mineEntries.push({ key, label });
+	}
+	const theirsEntries: Array<{ key: string; label: string }> = [];
+	const theirsKeys = new Set<string>();
+	for (const raw of theirsTags) {
+		const label = normalizeRecipeTagLabel(raw);
+		if (!label || label.length > options.maxLength) continue;
+		const key = tagDeltaKey(label);
+		if (!key || theirsKeys.has(key)) continue;
+		theirsKeys.add(key);
+		theirsEntries.push({ key, label });
+	}
+	const removedByMine = new Set<string>();
+	for (const key of baseKeys) {
+		if (!mineKeys.has(key)) removedByMine.add(key);
+	}
+	const merged: string[] = [];
+	const emitted = new Set<string>();
+	for (const entry of theirsEntries) {
+		if (removedByMine.has(entry.key) || emitted.has(entry.key)) continue;
+		emitted.add(entry.key);
+		merged.push(entry.label);
+		if (merged.length >= options.maxItems) return merged;
+	}
+	for (const entry of mineEntries) {
+		if (baseKeys.has(entry.key) || emitted.has(entry.key)) continue;
+		emitted.add(entry.key);
+		merged.push(entry.label);
+		if (merged.length >= options.maxItems) return merged;
+	}
+	return merged;
+}
+
+function isRecipeTagsPathSegments(segments: readonly PathSegment[]): boolean {
+	return (
+		segments.length === 3 &&
+		segments[0]?.kind === 'prop' &&
+		segments[0].key === 'recipes' &&
+		segments[1]?.kind === 'id' &&
+		segments[2]?.kind === 'prop' &&
+		segments[2].key === 'tags'
+	);
+}
+
 /**
  * True when `target` already incorporates every change between `base` and `local`, ignoring
  * independent edits or items on untouched fields and peer collections.
@@ -2468,14 +2556,25 @@ export function causallyIncludesDelta(
 	target: AppState,
 	skipRecipes = false
 ): boolean {
-	const includes = (old: unknown, mine: unknown, candidate: unknown): boolean => {
+	const includes = (old: unknown, mine: unknown, candidate: unknown, propKey?: string): boolean => {
 		if (mine === old || mine === candidate) return true;
 		if (skipRecipes && old === base.recipes) return true;
+		if (propKey === 'pinnedTags') {
+			const oldArr = isStringTagArray(old) ? old : [];
+			const mineArr = isStringTagArray(mine) ? mine : mine === undefined ? [] : null;
+			const candArr = isStringTagArray(candidate) ? candidate : candidate === undefined ? [] : null;
+			if (mineArr && candArr) {
+				return causallyIncludesTagSetDelta(oldArr, mineArr, candArr);
+			}
+		}
 		if (object(mine) && object(candidate) && (old === undefined || object(old))) {
 			const oldRec = old as Record<string, unknown> | undefined;
 			if (oldRec) {
 				for (const name in oldRec) {
-					if (Object.hasOwn(oldRec, name) && !includes(oldRec[name], mine[name], candidate[name])) {
+					if (
+						Object.hasOwn(oldRec, name) &&
+						!includes(oldRec[name], mine[name], candidate[name], name)
+					) {
 						return false;
 					}
 				}
@@ -2484,7 +2583,7 @@ export function causallyIncludesDelta(
 				if (
 					Object.hasOwn(mine, name) &&
 					!(oldRec && Object.hasOwn(oldRec, name)) &&
-					!includes(undefined, mine[name], candidate[name])
+					!includes(undefined, mine[name], candidate[name], name)
 				) {
 					return false;
 				}
@@ -2494,7 +2593,7 @@ export function causallyIncludesDelta(
 					Object.hasOwn(candidate, name) &&
 					!(oldRec && Object.hasOwn(oldRec, name)) &&
 					!Object.hasOwn(mine, name) &&
-					!includes(undefined, undefined, candidate[name])
+					!includes(undefined, undefined, candidate[name], name)
 				) {
 					return false;
 				}
@@ -2505,6 +2604,14 @@ export function causallyIncludesDelta(
 		if (equal(mine, candidate)) return true;
 		if (mine === undefined || candidate === undefined) return false;
 		if (Array.isArray(mine) && Array.isArray(candidate) && Array.isArray(old)) {
+			if (
+				propKey === 'tags' &&
+				isStringTagArray(old) &&
+				isStringTagArray(mine) &&
+				isStringTagArray(candidate)
+			) {
+				return causallyIncludesTagSetDelta(old, mine, candidate);
+			}
 			const before = indexedById(old);
 			const left = indexedById(mine);
 			const right = indexedById(candidate);
@@ -3907,7 +4014,30 @@ function mergeKitchenStatesDetailed(
 		if (mineEqualsTheirs && !descendIntoEqualPantry && !descendIntoEqualPantryItem) return mine;
 		if (equal(mine, old)) return theirs;
 		if (equal(theirs, old)) return mine;
+		if (
+			path === 'kitchen.preferences.pinnedTags' &&
+			(old === undefined || isStringTagArray(old)) &&
+			(mine === undefined || isStringTagArray(mine)) &&
+			(theirs === undefined || isStringTagArray(theirs))
+		) {
+			const mergedPinned = mergeTagSetDelta(old ?? [], mine ?? [], theirs ?? [], {
+				maxItems: 24,
+				maxLength: 60
+			});
+			return mergedPinned.length > 0 ? mergedPinned : undefined;
+		}
 		if (mine === undefined || theirs === undefined) return conflict(path, segments, mine, theirs);
+		if (
+			isRecipeTagsPathSegments(segments) &&
+			isStringTagArray(mine) &&
+			isStringTagArray(theirs) &&
+			(old === undefined || isStringTagArray(old))
+		) {
+			return mergeTagSetDelta(old ?? [], mine, theirs, {
+				maxItems: 100,
+				maxLength: 100
+			});
+		}
 		if (object(mine) && object(theirs) && (old === undefined || object(old))) {
 			const result: Record<string, unknown> = {};
 			const oldObj = old as Record<string, unknown> | undefined;

@@ -3,6 +3,7 @@ import { createInitialState, defaultPreferences, themes } from './data.ts';
 import { backfillSampleData, clearSampleData } from './kitchen-workflows.ts';
 import { readPendingJournal } from './offline-sync.ts';
 import { COVER_PATH, MAX_RECIPES } from './domain.ts';
+import { normalizeRecipeTagLabel, normalizeRecipeTagMatchKey } from './recipe-draft.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -704,6 +705,22 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 				.filter(Boolean)
 				.slice(0, 8)
 		: undefined;
+	let pinnedTags: string[] | undefined;
+	if (Array.isArray(value.pinnedTags)) {
+		const seen = new Set<string>();
+		const deduped: string[] = [];
+		for (const item of value.pinnedTags) {
+			if (typeof item !== 'string') continue;
+			const normalized = normalizeRecipeTagLabel(item).slice(0, 60).trim();
+			if (!normalized) continue;
+			const key = normalizeRecipeTagMatchKey(normalized) || normalized.toLowerCase();
+			if (seen.has(key)) continue;
+			seen.add(key);
+			deduped.push(normalized);
+			if (deduped.length >= 24) break;
+		}
+		if (deduped.length > 0) pinnedTags = deduped;
+	}
 	const onboardingStatus =
 		value.onboardingStatus === 'completed' || value.onboardingStatus === 'skipped'
 			? value.onboardingStatus
@@ -765,6 +782,7 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 		maxTime,
 		complexity,
 		...(cuisines !== undefined ? { cuisines } : {}),
+		...(pinnedTags !== undefined ? { pinnedTags } : {}),
 		...(onboardingStatus !== undefined ? { onboardingStatus } : {}),
 		theme,
 		dark,

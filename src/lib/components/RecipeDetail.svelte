@@ -1,7 +1,16 @@
 <script lang="ts">
 	import { recipePlaceholder } from '#lib/recipe-cover.ts';
-	import { MAX_SERVINGS } from '#lib/recipe-draft.ts';
-	import { untrack } from 'svelte';
+	import {
+		MAX_DRAFT_TAG_LENGTH,
+		MAX_DRAFT_UI_TAGS,
+		MAX_SERVINGS,
+		canonicalizeRecipeTagList,
+		normalizeRecipeTagLabel,
+		normalizeRecipeTagMatchKey,
+		resolveCanonicalRecipeTag,
+		toggleDraftTagList
+	} from '#lib/recipe-draft.ts';
+	import { tick, untrack } from 'svelte';
 	import { busyAction, focusHandoff, type FocusTrapOptions } from '#lib/focus.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import { describeBy, fieldAria, validatePlannedServings } from '#lib/form-validation.ts';
@@ -49,7 +58,9 @@
 		ArrowUpRight,
 		ChefHat,
 		Check,
-		MessageSquare
+		MessageSquare,
+		Plus,
+		Tag
 	} from '@lucide/svelte';
 	let {
 		recipe,
@@ -69,6 +80,8 @@
 		filterByCuisine,
 		activeTags = [],
 		activeCuisine = '',
+		householdTags = [],
+		onUpdateTags,
 		onaskbasil,
 		busy,
 		cancelNutrition,
@@ -101,6 +114,8 @@
 		filterByCuisine?: (cuisine: string) => void;
 		activeTags?: string[];
 		activeCuisine?: string;
+		householdTags?: string[];
+		onUpdateTags?: (tags: string[]) => void;
 		onaskbasil?: (servings: number) => void;
 		busy: boolean;
 		cancelNutrition?: () => void;
@@ -131,15 +146,24 @@
 	let previousRecipeId = untrack(() => recipe.id);
 	let previousRecipeServings = untrack(() => recipe.servings);
 	let previousInitialServings = untrack(() => initialServings);
+	let editingTags = $state(false);
+	let tagQuery = $state('');
+	let editTagsButton = $state<HTMLButtonElement | null>(null);
+	let tagSearchInput = $state<HTMLInputElement | null>(null);
 	$effect(() => {
+		const recipeChanged = recipe.id !== previousRecipeId;
 		if (
-			recipe.id !== previousRecipeId ||
+			recipeChanged ||
 			recipe.servings !== previousRecipeServings ||
 			initialServings !== previousInitialServings
 		) {
 			previousRecipeId = recipe.id;
 			previousRecipeServings = recipe.servings;
 			previousInitialServings = initialServings;
+			if (recipeChanged) {
+				editingTags = false;
+				tagQuery = '';
+			}
 			const nextServings = initialServings ?? recipe.servings;
 			servingCount = nextServings;
 			lastValidServings = resolveServingsFallback(nextServings, recipe.servings);
@@ -203,8 +227,112 @@
 	}
 
 	function isTagActive(tag: string): boolean {
-		const target = normalizeFacetKey(tag);
-		return Boolean(target) && activeTags.some((entry) => normalizeFacetKey(entry) === target);
+		const target = normalizeRecipeTagMatchKey(tag) || normalizeFacetKey(tag);
+		return (
+			Boolean(target) &&
+			activeTags.some(
+				(entry) => (normalizeRecipeTagMatchKey(entry) || normalizeFacetKey(entry)) === target
+			)
+		);
+	}
+
+	let allKnownTags = $derived(
+		canonicalizeRecipeTagList(
+			[...recipe.tags, ...householdTags],
+			[...householdTags, ...recipe.tags]
+		)
+	);
+	let selectedTagKeys = $derived(
+		new Set(
+			recipe.tags
+				.map((entry) => normalizeRecipeTagMatchKey(entry) || normalizeFacetKey(entry))
+				.filter(Boolean)
+		)
+	);
+	let filteredChecklistTags = $derived.by(() => {
+		const lowered = tagQuery.trim().toLowerCase();
+		if (!lowered) return allKnownTags;
+		const queryKey = normalizeRecipeTagMatchKey(tagQuery);
+		return allKnownTags.filter(
+			(tag) =>
+				tag.toLowerCase().includes(lowered) ||
+				(Boolean(queryKey) && normalizeRecipeTagMatchKey(tag).includes(queryKey))
+		);
+	});
+	let newTagCandidate = $derived.by(() => {
+		const cleaned = normalizeRecipeTagLabel(tagQuery).slice(0, MAX_DRAFT_TAG_LENGTH);
+		if (!cleaned) return '';
+		const resolved = resolveCanonicalRecipeTag(cleaned, [...householdTags, ...recipe.tags]);
+		const key = normalizeRecipeTagMatchKey(resolved) || resolved.toLowerCase();
+		if (selectedTagKeys.has(key)) return '';
+		if (
+			allKnownTags.some(
+				(entry) => (normalizeRecipeTagMatchKey(entry) || entry.toLowerCase()) === key
+			)
+		) {
+			return '';
+		}
+		return resolved;
+	});
+	let canAddMoreTags = $derived(recipe.tags.length < MAX_DRAFT_UI_TAGS);
+	let canEditTags = $derived(Boolean(onUpdateTags));
+
+	async function toggleTagEditor() {
+		editingTags = !editingTags;
+		if (!editingTags) {
+			tagQuery = '';
+			return;
+		}
+		await tick();
+		tagSearchInput?.focus({ preventScroll: true });
+	}
+
+	function commitTagToggle(rawTag: string, clearQuery = false) {
+		if (!onUpdateTags) return;
+		const next = toggleDraftTagList(recipe.tags, rawTag, householdTags);
+		onUpdateTags(next);
+		if (clearQuery) {
+			tagQuery = '';
+			tagSearchInput?.focus({ preventScroll: true });
+		}
+	}
+
+	function handleTagQueryKeydown(event: KeyboardEvent) {
+		if (event.key !== 'Enter') return;
+		const cleaned = normalizeRecipeTagLabel(tagQuery).slice(0, MAX_DRAFT_TAG_LENGTH);
+		if (!cleaned) return;
+		event.preventDefault();
+		const exactExisting = filteredChecklistTags.find(
+			(entry) =>
+				(normalizeRecipeTagMatchKey(entry) || entry.toLowerCase()) ===
+				(normalizeRecipeTagMatchKey(cleaned) || cleaned.toLowerCase())
+		);
+		if (exactExisting) {
+			const key = normalizeRecipeTagMatchKey(exactExisting) || exactExisting.toLowerCase();
+			if (!selectedTagKeys.has(key) && !canAddMoreTags) return;
+			commitTagToggle(exactExisting, true);
+			return;
+		}
+		if (newTagCandidate && canAddMoreTags) {
+			commitTagToggle(newTagCandidate, true);
+		}
+	}
+
+	export function handleEscape(event?: {
+		defaultPrevented?: boolean;
+		repeat?: boolean;
+		preventDefault?: () => void;
+	}) {
+		if (event?.defaultPrevented) return;
+		event?.preventDefault?.();
+		if (event?.repeat) return;
+		if (editingTags) {
+			editingTags = false;
+			tagQuery = '';
+			editTagsButton?.focus({ preventScroll: true });
+			return;
+		}
+		close();
 	}
 </script>
 
@@ -216,6 +344,7 @@
 	{returnFocus}
 	{fallbackFocus}
 	onclose={close}
+	onescape={handleEscape}
 >
 	<div
 		class="detail-photo"
@@ -247,18 +376,82 @@
 				>{/each}<span><Users size={16} />{recipe.servings} servings</span
 			>{#if recipe.difficulty}<span><ChefHat size={16} />{recipe.difficulty}</span>{/if}
 		</div>
-		{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
-				{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
-				{#each recipe.tags as tag}<li>
-						{#if filterByTag}<button
-								type="button"
-								class="recipe-badge"
-								class:active={isTagActive(tag)}
-								aria-pressed={isTagActive(tag)}
-								onclick={() => filterByTag(tag)}>{tag}</button
-							>{:else}<span class="recipe-badge">{tag}</span>{/if}
-					</li>{/each}
-			</ul>{/if}
+		{#if recipe.hidden || recipe.tags.length || canEditTags}<div class="detail-tags-bar">
+				{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
+						{#if recipe.hidden}<li class="recipe-badge">Hidden</li>{/if}
+						{#each recipe.tags as tag}<li>
+								{#if filterByTag}<button
+										type="button"
+										class="recipe-badge"
+										class:active={isTagActive(tag)}
+										aria-pressed={isTagActive(tag)}
+										onclick={() => filterByTag(tag)}>{tag}</button
+									>{:else}<span class="recipe-badge">{tag}</span>{/if}
+							</li>{/each}
+					</ul>{/if}
+				{#if canEditTags}<button
+						bind:this={editTagsButton}
+						type="button"
+						class="secondary edit-recipe-tags-button"
+						aria-expanded={editingTags}
+						aria-controls={editingTags ? 'recipe-detail-tags-editor' : undefined}
+						onclick={() => void toggleTagEditor()}
+						><Tag size={14} aria-hidden="true" />{editingTags
+							? 'Done editing tags'
+							: 'Edit tags'}</button
+					>{/if}
+			</div>{/if}
+		{#if editingTags && canEditTags}<div
+				id="recipe-detail-tags-editor"
+				class="detail-tags-editor"
+				role="region"
+				aria-label="Edit recipe tags"
+			>
+				<label class="detail-tag-search-label" for="recipe-detail-tag-query"
+					>Search or add tags</label
+				>
+				<div class="detail-tag-search-row">
+					<input
+						bind:this={tagSearchInput}
+						id="recipe-detail-tag-query"
+						type="text"
+						maxlength={MAX_DRAFT_TAG_LENGTH}
+						bind:value={tagQuery}
+						placeholder="Search household tags or type a new tag…"
+						onkeydown={handleTagQueryKeydown}
+					/>
+					{#if newTagCandidate}<button
+							type="button"
+							class="secondary detail-add-tag-button"
+							disabled={!canAddMoreTags}
+							onclick={() => commitTagToggle(newTagCandidate, true)}
+							><Plus size={15} aria-hidden="true" />Add "{newTagCandidate}"</button
+						>{/if}
+				</div>
+				{#if filteredChecklistTags.length > 0}<div
+						class="detail-tag-checklist"
+						role="group"
+						aria-label="Available tags"
+					>
+						{#each filteredChecklistTags as tag (tag)}{@const selected = selectedTagKeys.has(
+								normalizeRecipeTagMatchKey(tag) || normalizeFacetKey(tag)
+							)}<ToggleButton
+								class={{ 'detail-tag-option': true, active: selected }}
+								pressed={selected}
+								disabled={!selected && !canAddMoreTags}
+								onclick={() => commitTagToggle(tag, false)}
+								>{#if selected}<Check size={14} aria-hidden="true" />{:else}<Plus
+										size={14}
+										aria-hidden="true"
+									/>{/if}<span>{tag}</span></ToggleButton
+							>{/each}
+					</div>{:else if !newTagCandidate}<p class="muted detail-tag-empty">
+						Type a tag name above to add your first tag.
+					</p>{/if}
+				{#if !canAddMoreTags}<p class="field-help detail-tag-limit">
+						Up to {MAX_DRAFT_UI_TAGS} tags can be applied from the quick editor.
+					</p>{/if}
+			</div>{/if}
 		<div class="detail-actions">
 			<button
 				class="primary"
@@ -650,6 +843,94 @@
 	.detail-actions {
 		flex-wrap: wrap;
 		align-items: center;
+	}
+	.detail-tags-bar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px;
+		margin-top: 14px;
+	}
+	.detail-tags-bar :global(.recipe-tags) {
+		margin-top: 0;
+	}
+	.edit-recipe-tags-button {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 44px;
+		min-height: 44px;
+		padding: 6px 12px;
+		font-size: 13px;
+		font-weight: 600;
+	}
+	.detail-tags-editor {
+		margin-top: 12px;
+		padding: 14px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+		display: grid;
+		gap: 10px;
+	}
+	.detail-tag-search-label {
+		font-size: 13px;
+		font-weight: 600;
+		color: var(--ink);
+	}
+	.detail-tag-search-row {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		align-items: center;
+	}
+	.detail-tag-search-row input {
+		flex: 1 1 200px;
+		min-width: 0;
+		min-height: 44px;
+		padding: 9px 12px;
+		font-size: 14px;
+		background: var(--surface);
+		color: var(--ink);
+		border: 1px solid var(--control-border);
+	}
+	.detail-add-tag-button {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 44px;
+		min-height: 44px;
+		padding: 8px 12px;
+		font-size: 13px;
+		font-weight: 600;
+		background: var(--surface);
+	}
+	.detail-tag-checklist {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+	}
+	.detail-tags-editor :global(.detail-tag-option) {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 44px;
+		min-height: 44px;
+		padding: 6px 11px;
+		background: var(--surface);
+		color: var(--ink);
+		border: 1px solid var(--control-border);
+		font-size: 13px;
+	}
+	.detail-tags-editor :global(.detail-tag-option.active) {
+		background: var(--chip-active-bg);
+		color: var(--ink);
+		border: 2px solid var(--chip-active-border);
+		font-weight: 700;
+		padding: 5px 10px;
+	}
+	.detail-tag-empty,
+	.detail-tag-limit {
+		margin: 0;
 	}
 	.recipe-manage-button {
 		min-height: 44px;

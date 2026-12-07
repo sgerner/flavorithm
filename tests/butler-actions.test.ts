@@ -3434,3 +3434,64 @@ test('buildButlerActions and previewButlerCommand format note-only meal.upsert a
 	assert.equal(deleteCard.title, 'Thai takeout');
 	assert.equal(deleteCard.summary, 'Dinner · 2026-12-08');
 });
+
+test('buildButlerActions and previewButlerCommand format recipe.tag batch/single cards and preferences.update pinnedTags summaries', () => {
+	const now = new Date('2026-12-06T12:00:00Z');
+	const kitchen = createInitialState();
+	const first = kitchen.recipes[0]!;
+	const second = kitchen.recipes[1]!;
+	const third = kitchen.recipes[2]!;
+
+	const singleTagCmd = {
+		type: 'recipe.tag' as const,
+		ids: [first.id],
+		addTags: ['weeknight', 'high-protein']
+	};
+	const [singleCard] = buildButlerActions([singleTagCmd], kitchen, now);
+	assert.equal(singleCard.label, 'Tag recipe');
+	assert.equal(singleCard.title, first.title);
+	assert.match(singleCard.summary ?? '', /\+weeknight, \+high-protein/);
+	assert.match(
+		previewButlerCommand(singleTagCmd, kitchen, [singleTagCmd]),
+		/Add tags: weeknight, high-protein/
+	);
+
+	const pairTagCmd = {
+		type: 'recipe.tag' as const,
+		ids: [first.id, second.id],
+		addTags: ['meal-prep'],
+		removeTags: ['quick']
+	};
+	const [pairCard] = buildButlerActions([pairTagCmd], kitchen, now);
+	assert.equal(pairCard.label, 'Tag recipes');
+	assert.equal(pairCard.title, `${first.title} and ${second.title}`);
+	assert.match(pairCard.summary ?? '', /\+meal-prep/);
+	assert.match(pairCard.summary ?? '', /-quick/);
+	assert.match(
+		previewButlerCommand(pairTagCmd, kitchen, [pairTagCmd]),
+		new RegExp(first.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+	);
+
+	const batchTagCmd = {
+		type: 'recipe.tag' as const,
+		ids: [first.id, second.id, third.id],
+		addTags: ['meal-prep']
+	};
+	const [batchCard] = buildButlerActions([batchTagCmd], kitchen, now);
+	assert.equal(batchCard.label, 'Tag recipes');
+	assert.equal(batchCard.title, '3 recipes');
+
+	const pinPrefsCmd = {
+		type: 'preferences.update' as const,
+		preferences: {
+			pinnedTags: ['weeknight', 'vegetarian']
+		}
+	};
+	const [prefsCard] = buildButlerActions([pinPrefsCmd], kitchen, now);
+	assert.equal(prefsCard.summary, '1 preference changed');
+	assert.deepEqual(prefsCard.details, ['Update preferences: pinned tags: weeknight, vegetarian']);
+	assert.match(
+		previewButlerCommand(pinPrefsCmd, kitchen, [pinPrefsCmd]),
+		/pinned Tags:\s*\n1\. weeknight\n2\. vegetarian/
+	);
+});

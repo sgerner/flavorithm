@@ -17,7 +17,12 @@ import {
 	promoteSampleIngredient,
 	scopeCoversDate
 } from './kitchen-workflows.ts';
-import { validateDuplicateRecipeScaling } from './recipe-collection.ts';
+import {
+	applyBatchRecipeTagChanges,
+	collectHouseholdRecipeTags,
+	normalizePinnedTags,
+	validateDuplicateRecipeScaling
+} from './recipe-collection.ts';
 import { formatCompactRecipeTime } from './recipe-draft.ts';
 import type { AppState, Ingredient, Meal, Preferences, Recipe, ShoppingItem } from './types.ts';
 
@@ -150,6 +155,25 @@ function recordCommandInLookup(command: ButlerCommand, lookup: LookupState) {
 		case 'recipe.delete':
 			lookup.deletedRecipes.add(command.id);
 			break;
+		case 'recipe.tag': {
+			const knownRecipes = [...lookup.initialRecipes.values(), ...lookup.proposedRecipes.values()];
+			const existingTags = collectHouseholdRecipeTags(knownRecipes);
+			for (const targetId of new Set(command.ids)) {
+				if (lookup.deletedRecipes.has(targetId)) continue;
+				const current = findRecipe(targetId, lookup);
+				if (!current) continue;
+				const updated = applyBatchRecipeTagChanges(
+					[current],
+					[targetId],
+					{ addTags: command.addTags, removeTags: command.removeTags },
+					existingTags
+				);
+				if (updated.recipes[0]) {
+					lookup.proposedRecipes.set(targetId, updated.recipes[0]);
+				}
+			}
+			break;
+		}
 		case 'pantry.upsert':
 			lookup.deletedPantry.delete(command.item.id);
 			lookup.proposedPantry.set(command.item.id, command.item);
@@ -470,6 +494,15 @@ export function buildButlerActions(
 				share(index, `recipe:${command.id}`);
 				recipeChanges.set(command.id, [...(recipeChanges.get(command.id) ?? []), index]);
 				break;
+			case 'recipe.tag': {
+				const uniqueIds = [...new Set(command.ids)];
+				if (uniqueIds.length === 1) {
+					const singleId = uniqueIds[0]!;
+					share(index, `recipe:${singleId}`);
+					recipeChanges.set(singleId, [...(recipeChanges.get(singleId) ?? []), index]);
+				}
+				break;
+			}
 			case 'recipe.open':
 			case 'recipe.duplicate':
 			case 'recipe.share':
@@ -922,6 +955,12 @@ function stepSimulatedKitchen(
 		case 'recipe.delete':
 			recipes = recipes.filter((item) => item.id !== entry.id);
 			meals = meals.filter((item) => item.recipeId !== entry.id);
+			break;
+		case 'recipe.tag':
+			recipes = applyBatchRecipeTagChanges(recipes, new Set(entry.ids), {
+				addTags: entry.addTags,
+				removeTags: entry.removeTags
+			}).recipes;
 			break;
 		case 'pantry.upsert': {
 			const promoted = promoteSampleIngredient(entry.item);
@@ -1382,6 +1421,25 @@ export function previewButlerCommand(
 			.filter(Boolean)
 			.join('\n');
 	}
+	if (type === 'recipe.tag') {
+		const rawIds = Array.isArray(record?.ids)
+			? [...new Set(record.ids.filter((entry): entry is string => typeof entry === 'string'))]
+			: [];
+		const titles = rawIds.map((recipeId) => findBatchRecipe(recipeId)?.title ?? recipeId);
+		const addTags = Array.isArray(record?.addTags)
+			? record.addTags.filter((entry): entry is string => typeof entry === 'string')
+			: [];
+		const removeTags = Array.isArray(record?.removeTags)
+			? record.removeTags.filter((entry): entry is string => typeof entry === 'string')
+			: [];
+		return [
+			titles.length === 1 ? titles[0] : `Recipes (${titles.length}): ${titles.join(', ')}`,
+			addTags.length > 0 ? `Add tags: ${addTags.join(', ')}` : '',
+			removeTags.length > 0 ? `Remove tags: ${removeTags.join(', ')}` : ''
+		]
+			.filter(Boolean)
+			.join('\n');
+	}
 	if (type === 'shopping.generate') {
 		const recipeId = typeof record?.recipeId === 'string' ? record.recipeId : undefined;
 		if (recipeId) {
@@ -1488,6 +1546,9 @@ function formatPreferencesSummary(preferences: Partial<Preferences>, lookup: Loo
 		if (value === undefined) continue;
 		if (key === 'cuisines' && Array.isArray(value)) {
 			parts.push(`cuisines: ${value.length ? value.join(', ') : 'any'}`);
+		} else if (key === 'pinnedTags' && Array.isArray(value)) {
+			const cleaned = normalizePinnedTags(value) ?? [];
+			parts.push(`pinned tags: ${cleaned.length ? cleaned.join(', ') : 'none'}`);
 		} else if (key === 'maxTime' && typeof value === 'number') {
 			parts.push(`max time: ${value} min`);
 		} else if (key === 'dark' && typeof value === 'boolean') {
@@ -1512,6 +1573,15 @@ function formatPreferencesSummary(preferences: Partial<Preferences>, lookup: Loo
 		}
 	}
 	return parts.join(' · ') || 'Kitchen preferences';
+}
+
+function formatRecipeTagDelta(command: Extract<ButlerCommand, { type: 'recipe.tag' }>): string {
+	return [
+		...(command.addTags ?? []).map((tag) => `+${cleanInline(tag)}`),
+		...(command.removeTags ?? []).map((tag) => `-${cleanInline(tag)}`)
+	]
+		.filter((entry) => entry.length > 1)
+		.join(', ');
 }
 
 function formatCommandDetail(
@@ -1574,6 +1644,22 @@ function formatCommandDetail(
 					? ` · removes ${mealCount} scheduled meal${mealCount === 1 ? '' : 's'}`
 					: '';
 				return `Remove recipe: ${title}${mealNote}`;
+			}
+			case 'recipe.tag': {
+				const uniqueIds = [...new Set(command.ids)];
+				const titles = uniqueIds.map((id) => cleanInline(findRecipe(id, lookup)?.title ?? id));
+				const targetLabel =
+					titles.length === 1
+						? (titles[0] ?? 'Recipe')
+						: titles.length === 2
+							? `${titles[0]} and ${titles[1]}`
+							: `${titles.length} recipes (${truncateInline(titles.slice(0, 3).join(', '), 72)}${
+									titles.length > 3 ? `, +${titles.length - 3} more` : ''
+								})`;
+				const delta = formatRecipeTagDelta(command);
+				return [`${uniqueIds.length === 1 ? 'Tag recipe' : 'Tag recipes'}: ${targetLabel}`, delta]
+					.filter(Boolean)
+					.join(' · ');
 			}
 			case 'recipe.complete': {
 				const recipe = findRecipe(command.id, lookup);
@@ -1792,6 +1878,23 @@ function describe(
 				label: 'Remove recipe',
 				title,
 				summary: 'Remove this recipe and its scheduled meals.'
+			};
+		}
+		case 'recipe.tag': {
+			const uniqueIds = [...new Set(command.ids)];
+			const firstTitle = findRecipe(uniqueIds[0] ?? '', lookup)?.title ?? 'Recipe';
+			const secondTitle =
+				uniqueIds.length === 2 ? findRecipe(uniqueIds[1]!, lookup)?.title : undefined;
+			const title =
+				uniqueIds.length === 1
+					? firstTitle
+					: uniqueIds.length === 2 && secondTitle
+						? `${firstTitle} and ${secondTitle}`
+						: `${uniqueIds.length} recipes`;
+			return {
+				label: uniqueIds.length === 1 ? 'Tag recipe' : 'Tag recipes',
+				title,
+				summary: formatRecipeTagDelta(command) || 'Update recipe tags.'
 			};
 		}
 		case 'recipe.complete': {
