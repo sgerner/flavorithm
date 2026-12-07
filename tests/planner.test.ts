@@ -93,6 +93,9 @@ function injectPlannerHook(svelteSource: string): string {
 		set page(value: string) { page = value; },
 		get user() { return user; },
 		set user(value: User | null) { user = value; },
+		get sessionExpired() { return sessionExpired; },
+		set sessionExpired(value: boolean) { sessionExpired = value; },
+		get householdLocked() { return householdLocked; },
 		get runtimeAuthMode() { return runtimeAuthMode; },
 		set runtimeAuthMode(value: 'local' | 'oidc' | 'proxy' | 'invalid' | null) { runtimeAuthMode = value; },
 		get runtimeLogoutUrl() { return runtimeLogoutUrl; },
@@ -547,6 +550,8 @@ type PlannerHarnessApi = {
 	page: string;
 	filter: string;
 	user: User | null;
+	sessionExpired: boolean;
+	readonly householdLocked: boolean;
 	runtimeAuthMode: 'local' | 'oidc' | 'proxy' | 'invalid' | null;
 	runtimeLogoutUrl: string | null;
 	authMetadataLoaded: boolean;
@@ -8561,7 +8566,7 @@ test('reopenCookedMeal and Cooked history Remove keep pantry stock intact, updat
 		assert.equal(api.page, 'planner');
 		assert.equal(api.toast, 'Plan a meal first to build your weekly shopping list.');
 
-		// Reopening m-scheduled clears completedAt/leftoverServings/pantryDeductions, keeps pantry at 0, and enables Shop this week
+		// Reopening m-scheduled clears completedAt/leftoverServings/pantryDeductions, restores pantry to 50 g, and enables Shop this week
 		const cookedScheduled = api.kitchen.meals.find((meal) => meal.id === 'm-scheduled')!;
 		api.reopenCookedMeal(cookedScheduled);
 		assert.equal(api.toast, 'Meal reopened.');
@@ -8572,9 +8577,9 @@ test('reopenCookedMeal and Cooked history Remove keep pantry stock intact, updat
 		assert.equal(reopened.completedAt, undefined);
 		assert.equal(reopened.leftoverServings, undefined);
 		assert.equal(reopened.pantryDeductions, undefined);
-		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-lentils')?.quantity, 0);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-lentils')?.quantity, 50);
 
-		// Undo on Meal reopened restores completedAt, leftoverServings, and pantryDeductions without touching pantry
+		// Undo on Meal reopened restores completedAt, leftoverServings, and re-deducts pantryDeductions back to 0 g
 		reopenUndo();
 		const undoneReopen = api.kitchen.meals.find((meal) => meal.id === 'm-scheduled')!;
 		assert.equal(undoneReopen.completedAt, cookedScheduled.completedAt);
@@ -8582,11 +8587,11 @@ test('reopenCookedMeal and Cooked history Remove keep pantry stock intact, updat
 		assert.deepEqual(undoneReopen.pantryDeductions, cookedScheduled.pantryDeductions);
 		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-lentils')?.quantity, 0);
 
-		// Reopen again, build Shop this week (adds 200g lentils), then reopen once more and mutate the meal while the toast is active to verify mealMatchesSnapshot blocks stale Undo
+		// Reopen again (restores 50 g lentils), build Shop this week (adds 200 - 50 = 150 g lentils), then cook & reopen once more and mutate the meal while the toast is active to verify mealMatchesSnapshot blocks stale Undo
 		api.reopenCookedMeal(undoneReopen);
 		api.shopPlannerDefault(now);
 		assert.equal(api.page, 'shopping');
-		assert.equal(api.kitchen.shopping.find((item) => item.name === 'lentils')?.quantity, 200);
+		assert.equal(api.kitchen.shopping.find((item) => item.name === 'lentils')?.quantity, 150);
 
 		api.page = 'planner';
 		api.openCookDialog(api.kitchen.meals.find((meal) => meal.id === 'm-scheduled')!);
@@ -11236,5 +11241,130 @@ test('unsaved recipes support edit promotion, askDeleteRecipe dialog copy, 250-r
 		);
 	} finally {
 		harness.dispose();
+	}
+});
+
+test('reopenCookedMeal enforces requireActiveHouseholdSession when locked, restores 500 g deductions + retired purchases, guards Undo on pantry/shopping changes, and preserves deductPantry = false default', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		api.page = 'planner';
+		const now = new Date();
+		const todayKey = api.dateKey(now);
+		const weekKey = `week:${workflowsMod.weekStartForDate(todayKey)}`;
+
+		const pasta = makeRecipe('r-rigatoni', 'Rigatoni al Forno');
+		pasta.saved = true;
+		pasta.servings = 2;
+		pasta.ingredients = [
+			{ name: 'rigatoni', quantity: 500, unit: 'g' },
+			{ name: 'tomato passata', quantity: 500, unit: 'g' }
+		];
+
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [pasta],
+			pantry: [
+				{ id: 'lot-rigatoni', name: 'rigatoni', quantity: 1_000, unit: 'g', category: 'Grains' }
+			],
+			meals: [
+				{
+					id: 'm-rigatoni',
+					date: todayKey,
+					slot: 'Dinner',
+					recipeId: pasta.id,
+					servings: 2
+				}
+			],
+			shopping: [
+				{
+					id: 'chk-passata',
+					name: 'tomato passata',
+					quantity: 500,
+					unit: 'g',
+					checked: true,
+					sourceKey: weekKey,
+					requirementKey: 'tomato passata::mass'
+				}
+			]
+		};
+
+		// openCookDialog preserves deductPantry = false by default
+		api.openCookDialog(api.kitchen.meals[0]!);
+		assert.equal(api.deductPantry, false);
+		api.deductPantry = true;
+		api.leftoverServings = 0;
+		await api.markMealCooked();
+
+		assert.equal(api.kitchen.pantry.find((p) => p.id === 'lot-rigatoni')?.quantity, 500);
+		assert.equal(
+			api.kitchen.shopping.some((s) => s.id === 'chk-passata'),
+			false
+		);
+		const cookedSnapshot = JSON.parse(JSON.stringify(api.kitchen.meals[0]!)) as Meal;
+		assert.ok(cookedSnapshot.completedAt);
+
+		// Calling reopenCookedMeal while householdLocked is true leaves kitchen.meals unchanged and opens session recovery
+		api.user = {
+			id: 'u-locked',
+			name: 'Ada',
+			email: 'ada@example.com',
+			householdId: 'h-locked'
+		};
+		api.sessionExpired = true;
+		assert.equal(api.householdLocked, true);
+		const mealsBeforeLockedAttempt = api.kitchen.meals;
+		api.reopenCookedMeal(api.kitchen.meals[0]!);
+		assert.equal(api.kitchen.meals, mealsBeforeLockedAttempt);
+		assert.equal(api.kitchen.meals[0]?.completedAt, cookedSnapshot.completedAt);
+		assert.equal(api.kitchen.pantry[0]?.quantity, 500);
+		assert.equal(api.modal, 'auth');
+
+		// Unlock session and reopen: restores 1,000 g rigatoni and 500 g checked passata with zero unchecked deficits
+		api.sessionExpired = false;
+		api.user = null;
+		api.modal = '';
+		api.reopenCookedMeal(api.kitchen.meals[0]!);
+		assert.equal(api.toast, 'Meal reopened.');
+		assert.equal(api.kitchen.pantry.find((p) => p.id === 'lot-rigatoni')?.quantity, 1_000);
+		assert.equal(
+			api.kitchen.shopping.find((s) => s.id === 'chk-passata' && s.checked)?.quantity,
+			500
+		);
+		assert.equal(
+			api.kitchen.shopping.some((s) => !s.checked),
+			false
+		);
+
+		// Mutating pantry after reopen blocks Undo with KITCHEN_CHANGED_MESSAGE
+		const stalePantryUndo = api.toastUndo;
+		assert.ok(stalePantryUndo);
+		api.kitchen = {
+			...api.kitchen,
+			pantry: api.kitchen.pantry.map((lot) => ({ ...lot, quantity: 950 }))
+		};
+		stalePantryUndo();
+		assert.equal(
+			api.toast,
+			'Your kitchen changed again. Review the current values before editing.'
+		);
+		assert.equal(api.kitchen.meals[0]?.completedAt, undefined);
+
+		// Restore lot to 1,000 g, edit meal (invalidating undoCookCompletion), and re-cook with deductPantry: true -> leaves 500 g
+		api.kitchen = {
+			...api.kitchen,
+			pantry: api.kitchen.pantry.map((lot) => ({ ...lot, quantity: 1_000 }))
+		};
+		api.editPlannedMeal(api.kitchen.meals[0]!);
+		api.mealNote = 'With fresh basil';
+		api.saveMealChanges();
+		api.openCookDialog(api.kitchen.meals[0]!);
+		assert.equal(api.deductPantry, false);
+		api.deductPantry = true;
+		await api.markMealCooked();
+		assert.equal(api.kitchen.pantry.find((p) => p.id === 'lot-rigatoni')?.quantity, 500);
+	} finally {
+		harness.dispose();
+		statusMod.resetStatus();
 	}
 });

@@ -603,6 +603,18 @@ function sanitizeMeals(value: unknown, fallback: Meal[]): Meal[] {
 			}
 			if (!pantryDeductions.length) pantryDeductions = undefined;
 		}
+		let retiredShopping: ShoppingItem[] | undefined;
+		if (completedAt !== undefined && Array.isArray(raw.retiredShopping)) {
+			retiredShopping = [];
+			const usedRetiredIds = new Set<string>();
+			for (let j = 0; j < raw.retiredShopping.length && retiredShopping.length < 1_000; j++) {
+				const entry = raw.retiredShopping[j];
+				if (!isRecord(entry) || entry.checked !== true) continue;
+				const item = sanitizeShoppingItemRecord(entry, j, usedRetiredIds, 'retired-shopping');
+				if (item && item.checked) retiredShopping.push(item);
+			}
+			if (!retiredShopping.length) retiredShopping = undefined;
+		}
 		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
 		result.push({
 			id,
@@ -614,10 +626,80 @@ function sanitizeMeals(value: unknown, fallback: Meal[]): Meal[] {
 			...(completedAt !== undefined ? { completedAt } : {}),
 			...(leftoverServings !== undefined ? { leftoverServings } : {}),
 			...(pantryDeductions !== undefined ? { pantryDeductions } : {}),
+			...(retiredShopping !== undefined ? { retiredShopping } : {}),
 			...(sample !== undefined ? { sample } : {})
 		});
 	}
 	return result;
+}
+
+function sanitizeShoppingItemRecord(
+	raw: unknown,
+	index: number,
+	usedIds: Set<string>,
+	idPrefix = 'shopping'
+): ShoppingItem | null {
+	if (!isRecord(raw)) return null;
+	const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 200) : '';
+	if (!name) return null;
+	const id = sanitizeId(raw.id, idPrefix, index, usedIds);
+	const quantity = clampNumber(raw.quantity, 0, 1_000_000, 0);
+	const unit = (typeof raw.unit === 'string' ? raw.unit.trim().slice(0, 40) : '') || 'piece';
+	const checked = Boolean(raw.checked);
+	const category =
+		typeof raw.category === 'string' && raw.category.trim()
+			? raw.category.trim().slice(0, 100)
+			: undefined;
+	const sourceKey =
+		typeof raw.sourceKey === 'string' && raw.sourceKey.trim()
+			? raw.sourceKey.slice(0, 200)
+			: undefined;
+	const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
+	const parsedRestock = parseFiniteNumber(raw.restockQuantity);
+	const restockQuantity =
+		parsedRestock !== undefined && parsedRestock > 0
+			? Math.min(1_000_000, parsedRestock)
+			: undefined;
+	const restockUnit =
+		restockQuantity !== undefined && typeof raw.restockUnit === 'string' && raw.restockUnit.trim()
+			? raw.restockUnit.trim().slice(0, 40)
+			: undefined;
+	const restockSample =
+		restockQuantity !== undefined && typeof raw.restockSample === 'boolean'
+			? raw.restockSample
+			: undefined;
+	const cleanedRequirementKey =
+		typeof raw.requirementKey === 'string'
+			? raw.requirementKey
+					.replace(/\u0000/g, '::')
+					.replace(/[\u0001-\u001f\u007f-\u009f]+/g, ' ')
+					.trim()
+					.slice(0, 260)
+					.trim()
+			: '';
+	const requirementKey = cleanedRequirementKey || undefined;
+	const parsedRequirementQuantity = parseFiniteNumber(raw.requirementQuantity);
+	const requirementQuantity =
+		parsedRequirementQuantity !== undefined
+			? Math.min(10_000_000_000, Math.max(0, parsedRequirementQuantity))
+			: undefined;
+	const customized = typeof raw.customized === 'boolean' ? raw.customized : undefined;
+	return {
+		id,
+		name,
+		quantity,
+		unit,
+		checked,
+		...(category !== undefined ? { category } : {}),
+		...(sourceKey !== undefined ? { sourceKey } : {}),
+		...(sample !== undefined ? { sample } : {}),
+		...(restockQuantity !== undefined ? { restockQuantity } : {}),
+		...(restockUnit !== undefined ? { restockUnit } : {}),
+		...(restockSample !== undefined ? { restockSample } : {}),
+		...(requirementKey !== undefined ? { requirementKey } : {}),
+		...(requirementQuantity !== undefined ? { requirementQuantity } : {}),
+		...(customized !== undefined ? { customized } : {})
+	};
 }
 
 function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingItem[] {
@@ -625,68 +707,8 @@ function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingIte
 	const result: ShoppingItem[] = [];
 	const usedIds = new Set<string>();
 	for (let i = 0; i < value.length && result.length < 1_000; i++) {
-		const raw = value[i];
-		if (!isRecord(raw)) continue;
-		const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 200) : '';
-		if (!name) continue;
-		const id = sanitizeId(raw.id, 'shopping', i, usedIds);
-		const quantity = clampNumber(raw.quantity, 0, 1_000_000, 0);
-		const unit = (typeof raw.unit === 'string' ? raw.unit.trim().slice(0, 40) : '') || 'piece';
-		const checked = Boolean(raw.checked);
-		const category =
-			typeof raw.category === 'string' && raw.category.trim()
-				? raw.category.trim().slice(0, 100)
-				: undefined;
-		const sourceKey =
-			typeof raw.sourceKey === 'string' && raw.sourceKey.trim()
-				? raw.sourceKey.slice(0, 200)
-				: undefined;
-		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
-		const parsedRestock = parseFiniteNumber(raw.restockQuantity);
-		const restockQuantity =
-			parsedRestock !== undefined && parsedRestock > 0
-				? Math.min(1_000_000, parsedRestock)
-				: undefined;
-		const restockUnit =
-			restockQuantity !== undefined && typeof raw.restockUnit === 'string' && raw.restockUnit.trim()
-				? raw.restockUnit.trim().slice(0, 40)
-				: undefined;
-		const restockSample =
-			restockQuantity !== undefined && typeof raw.restockSample === 'boolean'
-				? raw.restockSample
-				: undefined;
-		const cleanedRequirementKey =
-			typeof raw.requirementKey === 'string'
-				? raw.requirementKey
-						.replace(/\u0000/g, '::')
-						.replace(/[\u0001-\u001f\u007f-\u009f]+/g, ' ')
-						.trim()
-						.slice(0, 260)
-						.trim()
-				: '';
-		const requirementKey = cleanedRequirementKey || undefined;
-		const parsedRequirementQuantity = parseFiniteNumber(raw.requirementQuantity);
-		const requirementQuantity =
-			parsedRequirementQuantity !== undefined
-				? Math.min(10_000_000_000, Math.max(0, parsedRequirementQuantity))
-				: undefined;
-		const customized = typeof raw.customized === 'boolean' ? raw.customized : undefined;
-		result.push({
-			id,
-			name,
-			quantity,
-			unit,
-			checked,
-			...(category !== undefined ? { category } : {}),
-			...(sourceKey !== undefined ? { sourceKey } : {}),
-			...(sample !== undefined ? { sample } : {}),
-			...(restockQuantity !== undefined ? { restockQuantity } : {}),
-			...(restockUnit !== undefined ? { restockUnit } : {}),
-			...(restockSample !== undefined ? { restockSample } : {}),
-			...(requirementKey !== undefined ? { requirementKey } : {}),
-			...(requirementQuantity !== undefined ? { requirementQuantity } : {}),
-			...(customized !== undefined ? { customized } : {})
-		});
+		const item = sanitizeShoppingItemRecord(value[i], i, usedIds);
+		if (item) result.push(item);
 	}
 	return result;
 }

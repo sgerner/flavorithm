@@ -3200,6 +3200,68 @@ test('meal.reopen formats action cards and previews, groups with recipe updates,
 		now
 	);
 	assert.equal(reopenThenComplete.length, 1);
+
+	// When cooked with deductPantry: true, meal.reopen previews Restores pantry stock and simulates restored stock for rescaling batches
+	const deductedBase = createInitialState();
+	const deductedMeal = { ...deductedBase.meals[0]!, servings: 2 };
+	deductedBase.meals = [deductedMeal];
+	const deductedRecipe = deductedBase.recipes.find((entry) => entry.id === deductedMeal.recipeId)!;
+	deductedRecipe.servings = 2;
+	deductedRecipe.ingredients = [{ name: 'flour', quantity: 500, unit: 'g' }];
+	deductedBase.pantry = [
+		{ id: 'p-flour', name: 'flour', quantity: 1_000, unit: 'g', category: 'Baking' }
+	];
+	const deductedCooked = applyButlerCommands(
+		deductedBase,
+		[{ type: 'meal.complete', id: deductedMeal.id, deductPantry: true, leftoverServings: 0 }],
+		now
+	).state;
+
+	const [restoreCard] = buildButlerActions(
+		[{ type: 'meal.reopen', id: deductedMeal.id }],
+		deductedCooked,
+		now
+	);
+	assert.equal(
+		restoreCard.summary,
+		`${deductedMeal.slot} · ${deductedMeal.date} · Restores pantry stock`
+	);
+	assert.match(
+		previewButlerCommand(restoreCard.commands[0], deductedCooked, restoreCard.commands),
+		/Pantry stock: Restored/
+	);
+
+	// Simulated kitchen credits pantryDeductions on meal.reopen so shopping.generate sees the restored 1,000 g stock covering the 500 g meal
+	const reopenAndShopBatch = [
+		{ type: 'meal.reopen' as const, id: deductedMeal.id },
+		{
+			type: 'shopping.generate' as const,
+			startDate: deductedMeal.date,
+			endDate: deductedMeal.date
+		}
+	];
+	const reopenAndShopCards = buildButlerActions(reopenAndShopBatch, deductedCooked, now);
+	assert.equal(reopenAndShopCards.length, 1);
+	assert.doesNotMatch(reopenAndShopCards[0]!.details.join('\n'), /flour/);
+
+	const rescaleBatch = [
+		{ type: 'meal.reopen' as const, id: deductedMeal.id },
+		{
+			type: 'meal.upsert' as const,
+			meal: {
+				id: deductedMeal.id,
+				date: deductedMeal.date,
+				slot: deductedMeal.slot as 'Breakfast' | 'Lunch' | 'Dinner',
+				recipeId: deductedMeal.recipeId,
+				servings: 4
+			}
+		},
+		{ type: 'meal.complete' as const, id: deductedMeal.id, deductPantry: true }
+	];
+	assert.match(
+		previewButlerCommand(rescaleBatch[2]!, deductedCooked, rescaleBatch),
+		/4 servings\nPantry deduction: Deducts pantry stock/
+	);
 });
 
 test('share-plan and export-calendar ui actions build non-destructive cards with explicit verbs and open control routing', () => {

@@ -12,6 +12,7 @@ import {
 	canReopenMeal,
 	consumePantry,
 	convertCompatibleQuantity,
+	creditPantryDeductions,
 	normalizeName,
 	parseMealPlanScope,
 	promoteSampleIngredient,
@@ -19,7 +20,15 @@ import {
 } from './kitchen-workflows.ts';
 import { validateDuplicateRecipeScaling } from './recipe-collection.ts';
 import { formatCompactRecipeTime } from './recipe-draft.ts';
-import type { AppState, Ingredient, Meal, Preferences, Recipe, ShoppingItem } from './types.ts';
+import type {
+	AppState,
+	Ingredient,
+	Meal,
+	PantryDeduction,
+	Preferences,
+	Recipe,
+	ShoppingItem
+} from './types.ts';
 
 export type ButlerAction = {
 	id: string;
@@ -167,6 +176,22 @@ function recordCommandInLookup(command: ButlerCommand, lookup: LookupState) {
 		case 'meal.complete':
 			lookup.completedMeals.add(command.id);
 			break;
+		case 'meal.reopen': {
+			lookup.completedMeals.delete(command.id);
+			const existing = lookup.proposedMeals.get(command.id) ?? lookup.initialMeals.get(command.id);
+			if (existing && canReopenMeal(existing)) {
+				const {
+					completedAt: _completedAt,
+					leftoverServings: _leftoverServings,
+					pantryDeductions: _pantryDeductions,
+					retiredShopping: _retiredShopping,
+					sample: _sample,
+					...reopened
+				} = existing;
+				lookup.proposedMeals.set(command.id, reopened);
+			}
+			break;
+		}
 		case 'shopping.upsert':
 			lookup.deletedShopping.delete(command.item.id);
 			lookup.proposedShopping.set(command.item.id, command.item);
@@ -940,9 +965,17 @@ function stepSimulatedKitchen(
 		case 'meal.upsert': {
 			const previous = meals.find((item) => item.id === entry.meal.id);
 			const { completedAt: _completedAt, ...baseMeal } = entry.meal;
+			if (previous?.completedAt && !baseMeal.recipeId) {
+				pantry = creditPantryDeductions(pantry, previous.pantryDeductions);
+			}
 			const nextMeal: Meal =
 				previous?.completedAt && baseMeal.recipeId
-					? { ...baseMeal, completedAt: previous.completedAt }
+					? {
+							...baseMeal,
+							completedAt: previous.completedAt,
+							...(previous.pantryDeductions ? { pantryDeductions: previous.pantryDeductions } : {}),
+							...(previous.retiredShopping ? { retiredShopping: previous.retiredShopping } : {})
+						}
 					: baseMeal;
 			meals = previous
 				? meals.map((item) => (item.id === nextMeal.id ? nextMeal : item))
@@ -955,12 +988,14 @@ function stepSimulatedKitchen(
 		case 'meal.reopen': {
 			const targetMeal = meals.find((item) => item.id === entry.id);
 			if (targetMeal && canReopenMeal(targetMeal)) {
+				pantry = creditPantryDeductions(pantry, targetMeal.pantryDeductions);
 				meals = meals.map((item) => {
 					if (item.id !== entry.id) return item;
 					const {
 						completedAt: _completedAt,
 						leftoverServings: _leftoverServings,
 						pantryDeductions: _pantryDeductions,
+						retiredShopping: _retiredShopping,
 						sample: _sample,
 						...reopened
 					} = item;
@@ -972,16 +1007,42 @@ function stepSimulatedKitchen(
 		case 'meal.complete':
 		case 'recipe.complete': {
 			const target = entry.deductPantry ? resolveCompletionTarget(state, entry) : undefined;
+			let simulatedDeductions: PantryDeduction[] = [];
+			if (target) {
+				const nextPantry = consumePantry(pantry, target.recipe, target.servings, now);
+				for (let index = 0; index < pantry.length; index += 1) {
+					const before = pantry[index];
+					const after = nextPantry[index];
+					if (!before || !after) continue;
+					const deducted = Math.round((before.quantity - after.quantity) * 1_000_000) / 1_000_000;
+					if (Number.isFinite(deducted) && deducted > 0) {
+						simulatedDeductions.push({
+							pantryId: before.id,
+							name: before.name,
+							quantity: deducted,
+							unit: before.unit
+						});
+					}
+				}
+				pantry = nextPantry;
+			}
 			if (entry.type === 'meal.complete') {
 				const targetMeal = meals.find((item) => item.id === entry.id);
 				if (targetMeal && !targetMeal.completedAt) {
-					meals = meals.map((item) =>
-						item.id === entry.id ? { ...item, completedAt: now.toISOString() } : item
-					);
+					meals = meals.map((item) => {
+						if (item.id !== entry.id) return item;
+						const {
+							pantryDeductions: _pantryDeductions,
+							retiredShopping: _retiredShopping,
+							...restMeal
+						} = item;
+						return {
+							...restMeal,
+							completedAt: now.toISOString(),
+							...(simulatedDeductions.length ? { pantryDeductions: simulatedDeductions } : {})
+						};
+					});
 				}
-			}
-			if (target) {
-				pantry = consumePantry(pantry, target.recipe, target.servings, now);
 			}
 			break;
 		}
@@ -1344,12 +1405,13 @@ export function previewButlerCommand(
 		const mealId = typeof record?.id === 'string' ? record.id : undefined;
 		const meal = findMealInKitchenBatch(mealId, kitchen, batch);
 		const title = findRecipeInKitchenBatch(meal?.recipeId, kitchen, batch)?.title ?? 'Meal';
+		const restoresStock = Boolean(meal?.pantryDeductions?.length);
 		return [
 			title,
 			meal
 				? `Meal: ${meal.slot} · ${meal.date} · ${meal.servings} servings`
 				: 'Reopen planned meal',
-			'Pantry stock: Unchanged'
+			restoresStock ? 'Pantry stock: Restored' : 'Pantry stock: Unchanged'
 		]
 			.filter(Boolean)
 			.join('\n');
@@ -1660,6 +1722,24 @@ function formatCommandDetail(
 						: '';
 				return `Remove meal: ${recipeTitle} · ${meal.slot} · ${meal.date}${servingsSuffix}`;
 			}
+			case 'meal.reopen': {
+				const meal = findMeal(command.id, lookup);
+				const pantryNote = meal?.pantryDeductions?.length
+					? 'Restores pantry stock'
+					: 'Pantry stock unchanged';
+				if (!meal) return `Reopen meal: ${cleanInline(command.id)} · ${pantryNote}`;
+				const recipeTitle = cleanInline(
+					(meal.recipeId ? findRecipe(meal.recipeId, lookup)?.title : undefined) ??
+						meal.recipeId ??
+						meal.note ??
+						meal.id
+				);
+				const servingsSuffix =
+					meal.servings !== undefined
+						? ` · ${meal.servings} serving${meal.servings === 1 ? '' : 's'}`
+						: '';
+				return `Reopen meal: ${recipeTitle} · ${meal.slot} · ${meal.date}${servingsSuffix} · ${pantryNote}`;
+			}
 			case 'meal.complete': {
 				const meal = findMeal(command.id, lookup);
 				const { deductNote, leftoverDetail } = formatMealCompletionNotes(command, meal?.servings);
@@ -1874,12 +1954,13 @@ function describe(
 				(meal?.recipeId ? findRecipe(meal.recipeId, lookup)?.title : undefined) ??
 				meal?.note ??
 				'Meal';
+			const pantryNote = meal?.pantryDeductions?.length
+				? 'Restores pantry stock'
+				: 'Pantry stock unchanged';
 			return {
 				label: 'Reopen meal',
 				title,
-				summary: meal
-					? `${meal.slot} · ${meal.date} · Pantry stock unchanged`
-					: 'Return to meal plan.'
+				summary: meal ? `${meal.slot} · ${meal.date} · ${pantryNote}` : 'Return to meal plan.'
 			};
 		}
 		case 'meal.complete': {

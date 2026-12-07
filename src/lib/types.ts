@@ -68,6 +68,7 @@ export type Meal = {
 	completedAt?: string;
 	leftoverServings?: number;
 	pantryDeductions?: PantryDeduction[];
+	retiredShopping?: ShoppingItem[];
 	sample?: boolean;
 };
 export type ShoppingItem = {

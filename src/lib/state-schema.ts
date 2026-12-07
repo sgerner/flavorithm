@@ -269,38 +269,6 @@ const rawPantryDeductionSchema = z.object({
 	unit: z.string().max(40)
 });
 
-export const MAX_MEAL_NOTE_LENGTH = 200;
-
-const rawMealSchema = z
-	.object({
-		id: z.string().min(1).max(100),
-		date: z.string().max(50),
-		slot: z.string().max(100),
-		recipeId: z.string().min(1).max(100).optional(),
-		servings: z.number().int().min(1).max(10_000).optional(),
-		note: z.string().trim().min(1).max(MAX_MEAL_NOTE_LENGTH).optional(),
-		completedAt: z.string().max(50).optional(),
-		leftoverServings: z.number().min(0).max(10_000).optional(),
-		pantryDeductions: z.array(rawPantryDeductionSchema).max(250).optional(),
-		sample: z.boolean().optional()
-	})
-	.superRefine((meal, ctx) => {
-		if (!meal.recipeId && !meal.note) {
-			ctx.addIssue({
-				code: 'custom',
-				path: ['note'],
-				message: 'Planned meal requires a recipe or note.'
-			});
-		}
-		if (meal.recipeId !== undefined && meal.servings === undefined) {
-			ctx.addIssue({
-				code: 'custom',
-				path: ['servings'],
-				message: 'Recipe meals require whole-number servings.'
-			});
-		}
-	});
-
 const rawShoppingItemSchema = z.object({
 	id: z.string().min(1).max(100),
 	name: z.string().trim().min(1).max(200),
@@ -321,6 +289,58 @@ const rawShoppingItemSchema = z.object({
 	restockUnit: z.string().max(40).optional(),
 	restockSample: z.boolean().optional()
 });
+
+const rawRetiredShoppingItemSchema = rawShoppingItemSchema.extend({
+	checked: z.literal(true)
+});
+
+export const MAX_MEAL_NOTE_LENGTH = 200;
+
+const rawMealSchema = z
+	.object({
+		id: z.string().min(1).max(100),
+		date: z.string().max(50),
+		slot: z.string().max(100),
+		recipeId: z.string().min(1).max(100).optional(),
+		servings: z.number().int().min(1).max(10_000).optional(),
+		note: z.string().trim().min(1).max(MAX_MEAL_NOTE_LENGTH).optional(),
+		completedAt: z.string().max(50).optional(),
+		leftoverServings: z.number().min(0).max(10_000).optional(),
+		pantryDeductions: z.array(rawPantryDeductionSchema).max(250).optional(),
+		retiredShopping: z.array(rawRetiredShoppingItemSchema).max(1_000).optional(),
+		sample: z.boolean().optional()
+	})
+	.superRefine((meal, ctx) => {
+		if (!meal.recipeId && !meal.note) {
+			ctx.addIssue({
+				code: 'custom',
+				path: ['note'],
+				message: 'Planned meal requires a recipe or note.'
+			});
+		}
+		if (meal.recipeId !== undefined && meal.servings === undefined) {
+			ctx.addIssue({
+				code: 'custom',
+				path: ['servings'],
+				message: 'Recipe meals require whole-number servings.'
+			});
+		}
+		if (meal.retiredShopping) {
+			const seen = new Set<string>();
+			for (let index = 0; index < meal.retiredShopping.length; index += 1) {
+				const { id } = meal.retiredShopping[index];
+				if (seen.has(id)) {
+					ctx.addIssue({
+						code: 'custom',
+						path: ['retiredShopping', index, 'id'],
+						message: `Duplicate retiredShopping id "${id}".`
+					});
+				} else {
+					seen.add(id);
+				}
+			}
+		}
+	});
 
 function reportDuplicateEntityIds(
 	items: ReadonlyArray<{ id: string }>,
@@ -382,34 +402,9 @@ export const appStateSchema = z
 
 		const recipes: Recipe[] = raw.recipes.map((recipe) => normalizeRecipe(recipe));
 
-		const meals: Meal[] = raw.meals.map((meal) => {
-			const completedAt = meal.completedAt?.trim() || undefined;
-			const pantryDeductions: PantryDeduction[] | undefined =
-				completedAt !== undefined && meal.pantryDeductions?.length
-					? meal.pantryDeductions.map((ded) => ({
-							pantryId: ded.pantryId,
-							name: ded.name.trim(),
-							quantity: normalizeZero(ded.quantity),
-							unit: ded.unit
-						}))
-					: undefined;
-			return {
-				id: meal.id,
-				date: meal.date,
-				slot: meal.slot,
-				...(meal.recipeId !== undefined ? { recipeId: meal.recipeId } : {}),
-				...(meal.servings !== undefined ? { servings: normalizeZero(meal.servings) } : {}),
-				...(meal.note !== undefined ? { note: meal.note } : {}),
-				...(completedAt !== undefined ? { completedAt } : {}),
-				...(meal.leftoverServings !== undefined
-					? { leftoverServings: normalizeZero(meal.leftoverServings) }
-					: {}),
-				...(pantryDeductions !== undefined ? { pantryDeductions } : {}),
-				...(meal.sample !== undefined ? { sample: meal.sample } : {})
-			};
-		});
-
-		const shopping: ShoppingItem[] = raw.shopping.map((item) => {
+		const normalizeRawShoppingItem = (
+			item: z.infer<typeof rawShoppingItemSchema>
+		): ShoppingItem => {
 			const category = item.category?.trim() || undefined;
 			const sourceKey = item.sourceKey?.trim() ? item.sourceKey : undefined;
 			const restockQuantity =
@@ -435,7 +430,41 @@ export const appStateSchema = z
 					: {}),
 				...(item.customized !== undefined ? { customized: item.customized } : {})
 			};
+		};
+
+		const meals: Meal[] = raw.meals.map((meal) => {
+			const completedAt = meal.completedAt?.trim() || undefined;
+			const pantryDeductions: PantryDeduction[] | undefined =
+				completedAt !== undefined && meal.pantryDeductions?.length
+					? meal.pantryDeductions.map((ded) => ({
+							pantryId: ded.pantryId,
+							name: ded.name.trim(),
+							quantity: normalizeZero(ded.quantity),
+							unit: ded.unit
+						}))
+					: undefined;
+			const retiredShopping: ShoppingItem[] | undefined =
+				completedAt !== undefined && meal.retiredShopping?.length
+					? meal.retiredShopping.map((item) => normalizeRawShoppingItem(item))
+					: undefined;
+			return {
+				id: meal.id,
+				date: meal.date,
+				slot: meal.slot,
+				...(meal.recipeId !== undefined ? { recipeId: meal.recipeId } : {}),
+				...(meal.servings !== undefined ? { servings: normalizeZero(meal.servings) } : {}),
+				...(meal.note !== undefined ? { note: meal.note } : {}),
+				...(completedAt !== undefined ? { completedAt } : {}),
+				...(meal.leftoverServings !== undefined
+					? { leftoverServings: normalizeZero(meal.leftoverServings) }
+					: {}),
+				...(pantryDeductions !== undefined ? { pantryDeductions } : {}),
+				...(retiredShopping !== undefined ? { retiredShopping } : {}),
+				...(meal.sample !== undefined ? { sample: meal.sample } : {})
+			};
 		});
+
+		const shopping: ShoppingItem[] = raw.shopping.map((item) => normalizeRawShoppingItem(item));
 
 		return {
 			pantry,
@@ -654,6 +683,7 @@ const MEAL_OPT = [
 	'completedAt',
 	'leftoverServings',
 	'pantryDeductions',
+	'retiredShopping',
 	'sample'
 ] as const;
 const DED_REQ = ['pantryId', 'name', 'quantity', 'unit'] as const;
@@ -689,6 +719,34 @@ const PREFS_OPT = [
 ] as const;
 const REASONING_OPT = ['effort', 'enabled', 'budgetTokens'] as const;
 const EMPTY_KEYS: readonly string[] = [];
+
+function isFastNormalizedShoppingItem(item: unknown, cleanProto: boolean): item is ShoppingItem {
+	return !(
+		!isPlainObject(item) ||
+		!hasExactOptionalKeys(item, SHOPPING_REQ, SHOPPING_OPT, cleanProto) ||
+		!isBoundedString(item.id, 1, 100) ||
+		!isAlreadyTrimmedString(item.name, 1, 200) ||
+		!isCanonicalNumber(item.quantity, 0, 1_000_000) ||
+		!isAlreadyTrimmedString(item.unit, 1, 40) ||
+		typeof item.checked !== 'boolean' ||
+		(item.category !== undefined && !isAlreadyTrimmedString(item.category, 1, 100)) ||
+		(item.sourceKey !== undefined &&
+			!(isBoundedString(item.sourceKey, 1, 200) && item.sourceKey.trim().length > 0)) ||
+		(item.requirementKey !== undefined &&
+			(!isBoundedString(item.requirementKey, 1, 260) ||
+				/[\u0000-\u001f\u007f-\u009f]/.test(item.requirementKey))) ||
+		(item.requirementQuantity !== undefined &&
+			!isCanonicalNumber(item.requirementQuantity, 0, 10_000_000_000)) ||
+		(item.customized !== undefined && typeof item.customized !== 'boolean') ||
+		(item.sample !== undefined && typeof item.sample !== 'boolean') ||
+		(item.restockQuantity !== undefined &&
+			!(isCanonicalNumber(item.restockQuantity, 0, 1_000_000) && item.restockQuantity > 0)) ||
+		(item.restockUnit !== undefined &&
+			(item.restockQuantity === undefined || !isAlreadyTrimmedString(item.restockUnit, 1, 40))) ||
+		(item.restockSample !== undefined &&
+			(item.restockQuantity === undefined || typeof item.restockSample !== 'boolean'))
+	);
+}
 
 function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState {
 	const cleanProto = isObjectPrototypeClean();
@@ -872,37 +930,34 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 				}
 			}
 		}
+		if (meal.retiredShopping !== undefined) {
+			if (
+				meal.completedAt === undefined ||
+				!Array.isArray(meal.retiredShopping) ||
+				meal.retiredShopping.length < 1 ||
+				meal.retiredShopping.length > 1_000
+			) {
+				return false;
+			}
+			for (let j = 0; j < meal.retiredShopping.length; j += 1) {
+				const retiredItem = meal.retiredShopping[j];
+				if (
+					!isFastNormalizedShoppingItem(retiredItem, cleanProto) ||
+					retiredItem.checked !== true
+				) {
+					return false;
+				}
+			}
+			if (!hasUniqueEntityIds(meal.retiredShopping as ReadonlyArray<{ id: string }>)) {
+				return false;
+			}
+		}
 	}
 	if (!hasUniqueEntityIds(value.meals as ReadonlyArray<{ id: string }>)) return false;
 
 	if (!Array.isArray(value.shopping) || value.shopping.length > 1_000) return false;
 	for (let i = 0; i < value.shopping.length; i += 1) {
-		const item = value.shopping[i];
-		if (
-			!isPlainObject(item) ||
-			!hasExactOptionalKeys(item, SHOPPING_REQ, SHOPPING_OPT, cleanProto) ||
-			!isBoundedString(item.id, 1, 100) ||
-			!isAlreadyTrimmedString(item.name, 1, 200) ||
-			!isCanonicalNumber(item.quantity, 0, 1_000_000) ||
-			!isAlreadyTrimmedString(item.unit, 1, 40) ||
-			typeof item.checked !== 'boolean' ||
-			(item.category !== undefined && !isAlreadyTrimmedString(item.category, 1, 100)) ||
-			(item.sourceKey !== undefined &&
-				!(isBoundedString(item.sourceKey, 1, 200) && item.sourceKey.trim().length > 0)) ||
-			(item.requirementKey !== undefined &&
-				(!isBoundedString(item.requirementKey, 1, 260) ||
-					/[\u0000-\u001f\u007f-\u009f]/.test(item.requirementKey))) ||
-			(item.requirementQuantity !== undefined &&
-				!isCanonicalNumber(item.requirementQuantity, 0, 10_000_000_000)) ||
-			(item.customized !== undefined && typeof item.customized !== 'boolean') ||
-			(item.sample !== undefined && typeof item.sample !== 'boolean') ||
-			(item.restockQuantity !== undefined &&
-				!(isCanonicalNumber(item.restockQuantity, 0, 1_000_000) && item.restockQuantity > 0)) ||
-			(item.restockUnit !== undefined &&
-				(item.restockQuantity === undefined || !isAlreadyTrimmedString(item.restockUnit, 1, 40))) ||
-			(item.restockSample !== undefined &&
-				(item.restockQuantity === undefined || typeof item.restockSample !== 'boolean'))
-		) {
+		if (!isFastNormalizedShoppingItem(value.shopping[i], cleanProto)) {
 			return false;
 		}
 	}
@@ -981,6 +1036,27 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 	return true;
 }
 
+function cloneNormalizedShoppingItem(item: ShoppingItem): ShoppingItem {
+	return {
+		id: item.id,
+		name: item.name,
+		quantity: item.quantity,
+		unit: item.unit,
+		checked: item.checked,
+		...(item.category !== undefined ? { category: item.category } : {}),
+		...(item.sourceKey !== undefined ? { sourceKey: item.sourceKey } : {}),
+		...(item.sample !== undefined ? { sample: item.sample } : {}),
+		...(item.restockQuantity !== undefined ? { restockQuantity: item.restockQuantity } : {}),
+		...(item.restockUnit !== undefined ? { restockUnit: item.restockUnit } : {}),
+		...(item.restockSample !== undefined ? { restockSample: item.restockSample } : {}),
+		...(item.requirementKey !== undefined ? { requirementKey: item.requirementKey } : {}),
+		...(item.requirementQuantity !== undefined
+			? { requirementQuantity: item.requirementQuantity }
+			: {}),
+		...(item.customized !== undefined ? { customized: item.customized } : {})
+	};
+}
+
 function cloneNormalizedState(state: AppState): AppState {
 	return {
 		pantry: state.pantry.map((item) => ({
@@ -1053,26 +1129,14 @@ function cloneNormalizedState(state: AppState): AppState {
 						}))
 					}
 				: {}),
+			...(meal.retiredShopping !== undefined
+				? {
+						retiredShopping: meal.retiredShopping.map((item) => cloneNormalizedShoppingItem(item))
+					}
+				: {}),
 			...(meal.sample !== undefined ? { sample: meal.sample } : {})
 		})),
-		shopping: state.shopping.map((item) => ({
-			id: item.id,
-			name: item.name,
-			quantity: item.quantity,
-			unit: item.unit,
-			checked: item.checked,
-			...(item.category !== undefined ? { category: item.category } : {}),
-			...(item.sourceKey !== undefined ? { sourceKey: item.sourceKey } : {}),
-			...(item.sample !== undefined ? { sample: item.sample } : {}),
-			...(item.restockQuantity !== undefined ? { restockQuantity: item.restockQuantity } : {}),
-			...(item.restockUnit !== undefined ? { restockUnit: item.restockUnit } : {}),
-			...(item.restockSample !== undefined ? { restockSample: item.restockSample } : {}),
-			...(item.requirementKey !== undefined ? { requirementKey: item.requirementKey } : {}),
-			...(item.requirementQuantity !== undefined
-				? { requirementQuantity: item.requirementQuantity }
-				: {}),
-			...(item.customized !== undefined ? { customized: item.customized } : {})
-		})),
+		shopping: state.shopping.map((item) => cloneNormalizedShoppingItem(item)),
 		...(state.dismissedShopping !== undefined
 			? {
 					dismissedShopping: Object.fromEntries(

@@ -3613,6 +3613,7 @@
 		}
 	}
 	function reopenCookedMeal(meal: Meal) {
+		if (!requireActiveHouseholdSession()) return;
 		const current = kitchen.meals.find((entry) => entry.id === meal.id);
 		if (!current || !canReopenMeal(current)) return;
 		const previousMeal = JSON.parse(JSON.stringify(current)) as Meal;
@@ -3624,28 +3625,38 @@
 		const appliedSnapshot: Meal | null = reopened
 			? (JSON.parse(JSON.stringify(reopened)) as Meal)
 			: null;
+		const appliedPantry = JSON.stringify(kitchen.pantry);
+		const appliedShopping = JSON.stringify(kitchen.shopping);
 		pruneEditingShoppingState();
 		notify('Meal reopened.', () => {
 			const latest = kitchen.meals.find((entry) => entry.id === previousMeal.id);
 			if (
-				appliedSnapshot &&
-				mealMatchesSnapshot(latest, appliedSnapshot) &&
-				Boolean(previousMeal.recipeId) &&
-				kitchen.recipes.some((recipe) => recipe.id === previousMeal.recipeId)
+				!appliedSnapshot ||
+				!mealMatchesSnapshot(latest, appliedSnapshot) ||
+				!Boolean(previousMeal.recipeId) ||
+				!kitchen.recipes.some((recipe) => recipe.id === previousMeal.recipeId)
 			) {
-				const restored = restoreReopenedMeal(
-					kitchen,
-					JSON.parse(JSON.stringify(previousMeal)) as Meal
-				);
-				if (restored === kitchen) {
-					notify('Meal plan changed again. Review the current schedule before editing.');
-					return;
-				}
-				kitchen = restored;
-				pruneEditingShoppingState();
-			} else {
-				notify('Meal plan changed again. Review the current schedule before editing.');
+				notify(MEAL_PLAN_CHANGED_MESSAGE);
+				return;
 			}
+			if (
+				JSON.stringify(kitchen.pantry) !== appliedPantry ||
+				JSON.stringify(kitchen.shopping) !== appliedShopping
+			) {
+				notify(KITCHEN_CHANGED_MESSAGE);
+				return;
+			}
+			const restored = restoreReopenedMeal(
+				kitchen,
+				JSON.parse(JSON.stringify(previousMeal)) as Meal
+			);
+			if (restored === kitchen) {
+				notify(KITCHEN_CHANGED_MESSAGE);
+				return;
+			}
+			kitchen = restored;
+			syncTrackedScopesWithActiveShopping();
+			pruneEditingShoppingState();
 		});
 	}
 	async function request(

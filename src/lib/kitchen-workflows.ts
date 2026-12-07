@@ -2976,11 +2976,27 @@ export function shopMealPlanScope(
 	};
 }
 
-function retireCheckedByScopeBudget(
+function retireCheckedByScopeBudgetDetailed(
 	shopping: ShoppingItem[],
 	budgetForScope: (scopeKey: string) => Map<string, number> | undefined
-): ShoppingItem[] {
+): { shopping: ShoppingItem[]; retired: ShoppingItem[] } {
 	const result: ShoppingItem[] = [];
+	const retired: ShoppingItem[] = [];
+	const usedRetiredIds = new Set<string>();
+	const recordRetired = (item: ShoppingItem) => {
+		if (retired.length >= MAX_SHOPPING_ITEMS) return;
+		if (!Number.isFinite(item.quantity) || !(item.quantity > 0)) return;
+		const canonical = toCanonicalShoppingItem({
+			...item,
+			checked: true,
+			quantity: roundShoppingQuantity(Math.min(MAX_SHOPPING_QUANTITY, item.quantity))
+		});
+		if (!(canonical.quantity > 0)) return;
+		const id = usedRetiredIds.has(canonical.id)
+			? nextFreeItemId(canonical, usedRetiredIds)
+			: (usedRetiredIds.add(canonical.id), canonical.id);
+		retired.push(id === canonical.id ? canonical : { ...canonical, id });
+	};
 	for (const item of shopping) {
 		if (
 			!item.checked ||
@@ -3020,6 +3036,15 @@ function retireCheckedByScopeBudget(
 				remainingBase > 0.00001 ? roundShoppingQuantity(remainingBase / currentUnit.factor) : 0;
 			if (remainingQuantity > 0) {
 				result.push({ ...item, quantity: remainingQuantity });
+				const retiredQuantity = roundShoppingQuantity(
+					Math.max(0, item.quantity - remainingQuantity)
+				);
+				if (retiredQuantity > 0) {
+					const { requirementQuantity: _reqQty, ...partialItem } = item;
+					recordRetired({ ...partialItem, quantity: retiredQuantity });
+				}
+			} else {
+				recordRetired(item);
 			}
 			continue;
 		}
@@ -3042,12 +3067,31 @@ function retireCheckedByScopeBudget(
 					quantity: remainingQuantity,
 					requirementQuantity: remainingBase
 				});
+				const retiredQuantity = roundShoppingQuantity(
+					Math.max(0, item.quantity - remainingQuantity)
+				);
+				if (retiredQuantity > 0) {
+					recordRetired({
+						...item,
+						quantity: retiredQuantity,
+						requirementQuantity: Math.max(0, itemBase - remainingBase)
+					});
+				}
+			} else {
+				recordRetired(item);
 			}
 			continue;
 		}
 		result.push({ ...item });
 	}
-	return result;
+	return { shopping: result, retired };
+}
+
+function retireCheckedByScopeBudget(
+	shopping: ShoppingItem[],
+	budgetForScope: (scopeKey: string) => Map<string, number> | undefined
+): ShoppingItem[] {
+	return retireCheckedByScopeBudgetDetailed(shopping, budgetForScope).shopping;
 }
 
 /**
@@ -3791,8 +3835,10 @@ export function affectedMealPlanScopes(
 		.map((key) => parseMealPlanScope(key))
 		.filter((scope): scope is MealPlanScope => Boolean(scope));
 	const rangeScopes = existingScopes.filter((scope) => scope.kind === 'range');
-	const hasRangeScope = existingScopes.some((scope) => scope.kind === 'range');
-	const checkedScopes = hasRangeScope ? [] : checkedOnlyMealPlanScopes(shopping);
+	const checkedScopes = checkedOnlyMealPlanScopes(shopping).filter(
+		(checkedScope) =>
+			!rangeScopes.some((rangeScope) => mealPlanScopesOverlap(checkedScope, rangeScope))
+	);
 	const scopes = new Set<string>();
 	for (const date of targetDates) {
 		let covered = false;
@@ -4359,7 +4405,8 @@ export function upsertMeal(
 			...baseMeal,
 			completedAt: previous.completedAt,
 			...(leftoverServings !== undefined ? { leftoverServings } : {}),
-			...(previous.pantryDeductions ? { pantryDeductions: previous.pantryDeductions } : {})
+			...(previous.pantryDeductions ? { pantryDeductions: previous.pantryDeductions } : {}),
+			...(previous.retiredShopping ? { retiredShopping: previous.retiredShopping } : {})
 		};
 		const meals = state.meals.map((item) => (item.id === nextMeal.id ? nextMeal : item));
 		return { ...state, meals };
@@ -4369,6 +4416,36 @@ export function upsertMeal(
 		? state.meals.map((item) => (item.id === nextMeal.id ? nextMeal : item))
 		: [...state.meals, nextMeal];
 	const dates = previous ? [previous.date, nextMeal.date] : [nextMeal.date];
+	if (previous?.completedAt) {
+		const reversed = reverseCompletedMealConsumption(state.pantry, state.shopping, previous);
+		const pantryChanged = reversed.pantry !== state.pantry;
+		const activeRecipeIds = pantryChanged
+			? activeRecipeScopeIds(reversed.shopping, state.recipes)
+			: [];
+		const nextBase: AppState = {
+			...state,
+			meals,
+			pantry: reversed.pantry,
+			shopping: reversed.shopping
+		};
+		const withRecipesRefreshed =
+			activeRecipeIds.length > 0
+				? refreshActiveRecipeScopes(nextBase, activeRecipeIds, safeNow)
+				: nextBase;
+		const scopesToRefresh = new Set<string>([
+			...affectedMealPlanScopes(withRecipesRefreshed.shopping, dates, {
+				meals: [...state.meals, nextMeal],
+				now: safeNow
+			}),
+			...(pantryChanged
+				? [
+						...activeMealPlanScopes(withRecipesRefreshed.shopping, { meals, now: safeNow }),
+						...pantryAffectedMealPlanScopes(withRecipesRefreshed.shopping, meals)
+					]
+				: [])
+		]);
+		return refreshMealPlanScopes(withRecipesRefreshed, scopesToRefresh, safeNow);
+	}
 	const scopesToRefresh = affectedMealPlanScopes(state.shopping, dates, {
 		meals: [...state.meals, nextMeal],
 		now: safeNow
@@ -4420,9 +4497,238 @@ export function canReopenMeal(
 	);
 }
 
+function allocateRestoredPantryId(baseId: string, usedIds: Set<string>): string {
+	const cleanedBase = baseId.trim().slice(0, 100) || 'pantry-restored';
+	if (!usedIds.has(cleanedBase)) {
+		usedIds.add(cleanedBase);
+		return cleanedBase;
+	}
+	const prefix = cleanedBase.slice(0, 90) || 'pantry-restored';
+	let suffix = 2;
+	let suffixText = `-${suffix}`;
+	let candidate = `${prefix.slice(0, 100 - suffixText.length)}${suffixText}`;
+	while (usedIds.has(candidate)) {
+		suffix += 1;
+		suffixText = `-${suffix}`;
+		candidate = `${prefix.slice(0, 100 - suffixText.length)}${suffixText}`;
+	}
+	usedIds.add(candidate);
+	return candidate;
+}
+
+/**
+ * Credit recorded per-lot `pantryDeductions` back onto `pantry`, converting compatible units,
+ * restoring `restockQuantity` baselines, and recreating cleared lots within the 1,000-lot cap.
+ */
+export function creditPantryDeductions(
+	pantry: Ingredient[],
+	deductions: readonly PantryDeduction[] | undefined
+): Ingredient[] {
+	if (!deductions?.length) return pantry;
+	const nextPantry = pantry.map((item) => ({ ...item }));
+	const usedIds = new Set(nextPantry.map((item) => item.id));
+	let changed = false;
+
+	const creditExistingLot = (lot: Ingredient, addedInLotUnit: number) => {
+		const baseQty = Number.isFinite(lot.quantity) ? Math.max(0, lot.quantity) : 0;
+		const nextQty = roundPantryQuantity(Math.min(MAX_SHOPPING_QUANTITY, baseQty + addedInLotUnit));
+		const prevRestock =
+			lot.restockQuantity !== undefined &&
+			Number.isFinite(lot.restockQuantity) &&
+			lot.restockQuantity > 0
+				? lot.restockQuantity
+				: 0;
+		const nextRestock = roundPantryQuantity(
+			Math.min(MAX_SHOPPING_QUANTITY, Math.max(prevRestock, nextQty))
+		);
+		if (nextQty !== lot.quantity || (nextRestock > 0 && nextRestock !== lot.restockQuantity)) {
+			lot.quantity = nextQty;
+			if (nextRestock > 0) lot.restockQuantity = nextRestock;
+			changed = true;
+		}
+	};
+
+	for (const deduction of deductions) {
+		const trimmedName = deduction.name.trim().slice(0, 200);
+		const trimmedUnit = deduction.unit.trim().slice(0, 40);
+		if (
+			!trimmedName ||
+			!trimmedUnit ||
+			!Number.isFinite(deduction.quantity) ||
+			!(deduction.quantity > 0)
+		) {
+			continue;
+		}
+		const normalizedDeductionName = normalizeName(trimmedName);
+		if (!normalizedDeductionName) continue;
+		const clampedQty = roundPantryQuantity(Math.min(MAX_SHOPPING_QUANTITY, deduction.quantity));
+		if (!(clampedQty > 0)) continue;
+
+		const directLot = nextPantry.find((lot) => lot.id === deduction.pantryId);
+		if (directLot && normalizeName(directLot.name) === normalizedDeductionName) {
+			const converted = convertCompatibleQuantity(clampedQty, trimmedUnit, directLot.unit);
+			if (converted !== undefined && Number.isFinite(converted) && converted > 0) {
+				creditExistingLot(directLot, converted);
+				continue;
+			}
+		}
+
+		if (!directLot && nextPantry.length < MAX_PANTRY_ITEMS) {
+			const id = allocateRestoredPantryId(deduction.pantryId, usedIds);
+			nextPantry.push({
+				id,
+				name: trimmedName,
+				quantity: clampedQty,
+				unit: trimmedUnit,
+				category: resolveTransferredPantryCategory(nextPantry, {
+					name: trimmedName,
+					unit: trimmedUnit
+				}),
+				restockQuantity: clampedQty
+			});
+			changed = true;
+			continue;
+		}
+
+		const mergeDest = findPantryMergeDestination(nextPantry, trimmedName, trimmedUnit);
+		if (mergeDest) {
+			const converted = convertCompatibleQuantity(clampedQty, trimmedUnit, mergeDest.unit);
+			if (converted !== undefined && Number.isFinite(converted) && converted > 0) {
+				creditExistingLot(mergeDest, converted);
+				continue;
+			}
+		}
+
+		if (nextPantry.length < MAX_PANTRY_ITEMS) {
+			const id = allocateRestoredPantryId(`${deduction.pantryId.slice(0, 90)}-restored`, usedIds);
+			nextPantry.push({
+				id,
+				name: trimmedName,
+				quantity: clampedQty,
+				unit: trimmedUnit,
+				category: resolveTransferredPantryCategory(nextPantry, {
+					name: trimmedName,
+					unit: trimmedUnit
+				}),
+				restockQuantity: clampedQty
+			});
+			changed = true;
+		}
+	}
+
+	return changed ? nextPantry : pantry;
+}
+
+function restoreRetiredShoppingRows(
+	shopping: ShoppingItem[],
+	retiredShopping: readonly ShoppingItem[] | undefined
+): ShoppingItem[] {
+	if (!retiredShopping?.length) return shopping;
+	const nextShopping = shopping.map((item) => ({ ...item }));
+	const usedIds = new Set(nextShopping.map((item) => item.id));
+	let changed = false;
+
+	const mergeIntoCheckedRow = (targetIndex: number, retiredItem: ShoppingItem): boolean => {
+		const target = nextShopping[targetIndex];
+		if (!target || !target.checked) return false;
+		if ((target.sourceKey ?? '') !== (retiredItem.sourceKey ?? '')) return false;
+		if (normalizeName(target.name) !== normalizeName(retiredItem.name)) return false;
+		const addedQty = convertCompatibleQuantity(retiredItem.quantity, retiredItem.unit, target.unit);
+		if (addedQty === undefined || !Number.isFinite(addedQty) || !(addedQty > 0)) return false;
+		const baseQty = Number.isFinite(target.quantity) ? Math.max(0, target.quantity) : 0;
+		const nextQty = roundShoppingQuantity(Math.min(MAX_SHOPPING_QUANTITY, baseQty + addedQty));
+		const nextReqQty =
+			target.requirementQuantity !== undefined && retiredItem.requirementQuantity !== undefined
+				? Math.min(10_000_000_000, target.requirementQuantity + retiredItem.requirementQuantity)
+				: target.requirementQuantity;
+		nextShopping[targetIndex] = toCanonicalShoppingItem({
+			...target,
+			quantity: nextQty,
+			...(nextReqQty !== undefined ? { requirementQuantity: nextReqQty } : {})
+		});
+		changed = true;
+		return true;
+	};
+
+	for (const rawRetired of retiredShopping) {
+		const trimmedName = rawRetired.name.trim().slice(0, 200);
+		const trimmedUnit = rawRetired.unit.trim().slice(0, 40);
+		if (
+			!trimmedName ||
+			!trimmedUnit ||
+			!Number.isFinite(rawRetired.quantity) ||
+			!(rawRetired.quantity > 0)
+		) {
+			continue;
+		}
+		const clampedQty = roundShoppingQuantity(Math.min(MAX_SHOPPING_QUANTITY, rawRetired.quantity));
+		if (!(clampedQty > 0)) continue;
+		const retiredItem = toCanonicalShoppingItem({
+			...rawRetired,
+			name: trimmedName,
+			unit: trimmedUnit,
+			quantity: clampedQty,
+			checked: true
+		});
+
+		const sameIdIndex = nextShopping.findIndex((item) => item.id === retiredItem.id);
+		if (sameIdIndex !== -1) {
+			if (mergeIntoCheckedRow(sameIdIndex, retiredItem)) continue;
+			const compatibleIndex = nextShopping.findIndex(
+				(item, index) =>
+					index !== sameIdIndex &&
+					item.checked &&
+					(item.sourceKey ?? '') === (retiredItem.sourceKey ?? '') &&
+					normalizeName(item.name) === normalizeName(retiredItem.name) &&
+					convertCompatibleQuantity(retiredItem.quantity, retiredItem.unit, item.unit) !== undefined
+			);
+			if (nextShopping.length >= MAX_SHOPPING_ITEMS) {
+				if (compatibleIndex !== -1) mergeIntoCheckedRow(compatibleIndex, retiredItem);
+				continue;
+			}
+			const freshId = nextFreeItemId(retiredItem, usedIds);
+			nextShopping.push({ ...retiredItem, id: freshId });
+			changed = true;
+			continue;
+		}
+
+		if (nextShopping.length < MAX_SHOPPING_ITEMS) {
+			usedIds.add(retiredItem.id);
+			nextShopping.push(retiredItem);
+			changed = true;
+			continue;
+		}
+
+		const compatibleIndex = nextShopping.findIndex(
+			(item) =>
+				item.checked &&
+				(item.sourceKey ?? '') === (retiredItem.sourceKey ?? '') &&
+				normalizeName(item.name) === normalizeName(retiredItem.name) &&
+				convertCompatibleQuantity(retiredItem.quantity, retiredItem.unit, item.unit) !== undefined
+		);
+		if (compatibleIndex !== -1) {
+			mergeIntoCheckedRow(compatibleIndex, retiredItem);
+		}
+	}
+
+	return changed ? nextShopping : shopping;
+}
+
+function reverseCompletedMealConsumption(
+	pantry: Ingredient[],
+	shopping: ShoppingItem[],
+	meal: Pick<Meal, 'pantryDeductions' | 'retiredShopping'>
+): { pantry: Ingredient[]; shopping: ShoppingItem[] } {
+	return {
+		pantry: creditPantryDeductions(pantry, meal.pantryDeductions),
+		shopping: restoreRetiredShoppingRows(shopping, meal.retiredShopping)
+	};
+}
+
 /**
  * Reopen a completed scheduled meal back onto the meal plan by clearing completion metadata,
- * keeping pantry stock unchanged, and refreshing covering meal-plan shopping scopes.
+ * crediting recorded pantry deductions back to pantry stock, restoring retired checked shopping
+ * rows, and refreshing covering meal-plan and active recipe shopping scopes.
  */
 export function reopenMeal(state: AppState, mealId: string, now: Date = new Date()): AppState {
 	const target = state.meals.find((meal) => meal.id === mealId);
@@ -4430,40 +4736,184 @@ export function reopenMeal(state: AppState, mealId: string, now: Date = new Date
 		return state;
 	}
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const reversed = reverseCompletedMealConsumption(state.pantry, state.shopping, target);
+	const pantryChanged = reversed.pantry !== state.pantry;
 	const {
 		completedAt: _completedAt,
 		leftoverServings: _leftoverServings,
 		pantryDeductions: _pantryDeductions,
+		retiredShopping: _retiredShopping,
 		...reopenedMeal
 	} = promoteSampleMeal(target);
 	const meals = state.meals.map((meal) => (meal.id === mealId ? reopenedMeal : meal));
-	const scopesToRefresh = affectedMealPlanScopes(state.shopping, [target.date], {
+	const activeRecipeIds = pantryChanged
+		? activeRecipeScopeIds(reversed.shopping, state.recipes)
+		: [];
+	const baseReopened: AppState = {
+		...state,
 		meals,
-		now: safeNow
-	});
-	return refreshMealPlanScopes({ ...state, meals }, scopesToRefresh, safeNow);
+		pantry: reversed.pantry,
+		shopping: reversed.shopping
+	};
+	const withRecipesRefreshed =
+		activeRecipeIds.length > 0
+			? refreshActiveRecipeScopes(baseReopened, activeRecipeIds, safeNow)
+			: baseReopened;
+	const scopesToRefresh = new Set<string>([
+		...affectedMealPlanScopes(withRecipesRefreshed.shopping, [target.date], {
+			meals,
+			now: safeNow
+		}),
+		...(pantryChanged
+			? [
+					...activeMealPlanScopes(withRecipesRefreshed.shopping, { meals, now: safeNow }),
+					...pantryAffectedMealPlanScopes(withRecipesRefreshed.shopping, meals)
+				]
+			: [])
+	]);
+	return refreshMealPlanScopes(withRecipesRefreshed, scopesToRefresh, safeNow);
 }
 
 /**
- * Restore a previously completed scheduled meal when undoing `reopenMeal`, preserving its
- * completion metadata without re-deducting pantry stock and reconciling covering shopping scopes.
+ * Restore a previously completed scheduled meal when undoing `reopenMeal`, re-applying saved
+ * pantry deductions and checked-purchase retirements only when affected meal, pantry, and
+ * shopping state still supports the reversal cleanly.
  */
 export function restoreReopenedMeal(state: AppState, meal: Meal, now: Date = new Date()): AppState {
 	if (
 		!meal.completedAt ||
 		!meal.recipeId ||
-		!state.recipes.some((recipe) => recipe.id === meal.recipeId) ||
-		!state.meals.some((entry) => entry.id === meal.id)
+		!state.recipes.some((recipe) => recipe.id === meal.recipeId)
 	) {
 		return state;
 	}
+	const current = state.meals.find((entry) => entry.id === meal.id);
+	if (
+		!current ||
+		current.completedAt !== undefined ||
+		current.recipeId !== meal.recipeId ||
+		current.date !== meal.date ||
+		current.slot !== meal.slot ||
+		current.servings !== meal.servings ||
+		current.note !== meal.note
+	) {
+		return state;
+	}
+
+	let pantry = state.pantry;
+	if (meal.pantryDeductions?.length) {
+		const nextPantry = state.pantry.map((lot) => ({ ...lot }));
+		for (const deduction of meal.pantryDeductions) {
+			if (!Number.isFinite(deduction.quantity) || !(deduction.quantity > 0)) continue;
+			const lot = nextPantry.find((item) => item.id === deduction.pantryId);
+			if (!lot || normalizeName(lot.name) !== normalizeName(deduction.name)) {
+				return state;
+			}
+			const deductInLotUnit = convertCompatibleQuantity(
+				deduction.quantity,
+				deduction.unit,
+				lot.unit
+			);
+			if (
+				deductInLotUnit === undefined ||
+				!Number.isFinite(deductInLotUnit) ||
+				!Number.isFinite(lot.quantity) ||
+				lot.quantity + 0.000001 < deductInLotUnit
+			) {
+				return state;
+			}
+			const baseline = Math.max(
+				lot.restockQuantity !== undefined && Number.isFinite(lot.restockQuantity)
+					? lot.restockQuantity
+					: 0,
+				roundPantryQuantity(Math.min(MAX_SHOPPING_QUANTITY, lot.quantity))
+			);
+			lot.quantity = roundPantryQuantity(Math.max(0, lot.quantity - deductInLotUnit));
+			if (baseline > 0) lot.restockQuantity = baseline;
+		}
+		pantry = nextPantry;
+	}
+
+	let shopping = state.shopping;
+	if (meal.retiredShopping?.length) {
+		const nextShopping = state.shopping.map((item) => ({ ...item }));
+		for (const retired of meal.retiredShopping) {
+			if (!Number.isFinite(retired.quantity) || !(retired.quantity > 0)) continue;
+			const rowIndex = nextShopping.findIndex(
+				(item) =>
+					item.id === retired.id &&
+					item.checked &&
+					(item.sourceKey ?? '') === (retired.sourceKey ?? '') &&
+					normalizeName(item.name) === normalizeName(retired.name)
+			);
+			if (rowIndex === -1) return state;
+			const row = nextShopping[rowIndex];
+			const retireInRowUnit = convertCompatibleQuantity(retired.quantity, retired.unit, row.unit);
+			if (
+				retireInRowUnit === undefined ||
+				!Number.isFinite(retireInRowUnit) ||
+				!Number.isFinite(row.quantity) ||
+				row.quantity + 0.00001 < retireInRowUnit
+			) {
+				return state;
+			}
+			const remainingQty = roundShoppingQuantity(Math.max(0, row.quantity - retireInRowUnit));
+			if (remainingQty <= 0.00001) {
+				nextShopping.splice(rowIndex, 1);
+			} else {
+				const nextReqQty =
+					row.requirementQuantity !== undefined && retired.requirementQuantity !== undefined
+						? Math.max(0, row.requirementQuantity - retired.requirementQuantity)
+						: row.requirementQuantity;
+				nextShopping[rowIndex] = toCanonicalShoppingItem({
+					...row,
+					quantity: remainingQty,
+					...(nextReqQty !== undefined ? { requirementQuantity: nextReqQty } : {})
+				});
+			}
+		}
+		shopping = nextShopping;
+	}
+
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
-	const meals = state.meals.map((entry) => (entry.id === meal.id ? meal : entry));
-	const scopesToRefresh = affectedMealPlanScopes(state.shopping, [meal.date], {
-		meals,
-		now: safeNow
-	});
-	return refreshMealPlanScopes({ ...state, meals }, scopesToRefresh, safeNow);
+	const {
+		pantryDeductions: rawDeductions,
+		retiredShopping: rawRetiredShopping,
+		...mealCore
+	} = meal;
+	const restoredMeal: Meal = {
+		...mealCore,
+		...(rawDeductions?.length ? { pantryDeductions: rawDeductions.map((d) => ({ ...d })) } : {}),
+		...(rawRetiredShopping?.length
+			? {
+					retiredShopping: rawRetiredShopping.map((item) =>
+						toCanonicalShoppingItem({ ...item, checked: true })
+					)
+				}
+			: {})
+	};
+	const meals = state.meals.map((entry) => (entry.id === meal.id ? restoredMeal : entry));
+	const pantryChanged = pantry !== state.pantry;
+	const activeRecipeIds = pantryChanged ? activeRecipeScopeIds(shopping, state.recipes) : [];
+	const baseRestored: AppState = { ...state, meals, pantry, shopping };
+	const withRecipesRefreshed =
+		activeRecipeIds.length > 0
+			? refreshActiveRecipeScopes(baseRestored, activeRecipeIds, safeNow)
+			: baseRestored;
+	const scopesToRefresh = new Set<string>([
+		...affectedMealPlanScopes(state.shopping, [meal.date], { meals: state.meals, now: safeNow }),
+		...affectedMealPlanScopes(withRecipesRefreshed.shopping, [meal.date], {
+			meals,
+			now: safeNow
+		}),
+		...(pantryChanged
+			? [
+					...activeMealPlanScopes(withRecipesRefreshed.shopping, { meals, now: safeNow }),
+					...pantryAffectedMealPlanScopes(withRecipesRefreshed.shopping, meals)
+				]
+			: [])
+	]);
+	return refreshMealPlanScopes(withRecipesRefreshed, scopesToRefresh, safeNow);
 }
 
 /**
@@ -4501,6 +4951,7 @@ export function completeMeal(
 	let pantry = state.pantry;
 	let shopping = state.shopping;
 	let deductions: PantryDeduction[] = [];
+	let retiredShopping: ShoppingItem[] = [];
 
 	// Intentionally gate meal-plan checked-row retirement alongside pantry deduction:
 	// checked rows represent unconsumed groceries on hand, and uncovered demand is only
@@ -4514,22 +4965,30 @@ export function completeMeal(
 		deductions = consumed.deductions;
 		if (isExactCalendarKey(targetDate) && consumed.uncoveredByBucket.size > 0) {
 			const mealPlanBudget = normalizeBucketBudget(consumed.uncoveredByBucket);
-			shopping = retireCheckedByScopeBudget(shopping, (scopeKey) => {
+			const retiredResult = retireCheckedByScopeBudgetDetailed(shopping, (scopeKey) => {
 				const scope = parseMealPlanScope(scopeKey);
 				if (!scope || !scopeCoversDate(scope, targetDate)) return undefined;
 				return mealPlanBudget;
 			});
+			shopping = retiredResult.shopping;
+			retiredShopping = retiredResult.retired;
 		}
 	}
 
 	const meals = state.meals.map((meal) => {
 		if (meal.id !== mealId) return meal;
-		const { sample: _sample, pantryDeductions: _pantryDeductions, ...userMeal } = meal;
+		const {
+			sample: _sample,
+			pantryDeductions: _pantryDeductions,
+			retiredShopping: _retiredShopping,
+			...userMeal
+		} = meal;
 		return {
 			...userMeal,
 			completedAt: safeNow.toISOString(),
 			leftoverServings,
-			...(options.deductPantry && deductions.length ? { pantryDeductions: deductions } : {})
+			...(options.deductPantry && deductions.length ? { pantryDeductions: deductions } : {}),
+			...(options.deductPantry && retiredShopping.length ? { retiredShopping } : {})
 		};
 	});
 
