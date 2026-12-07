@@ -6286,6 +6286,176 @@ test('shopping.generate replaces prior unchecked week:* and range:* rows with si
 	);
 });
 
+test('shopping.upsert sets, preserves, and clears ShoppingItem.note without pinning generated quantities while keeping all 18 strict command variants', () => {
+	const jsonSchema = z.toJSONSchema(ButlerResponseSchema) as Record<string, any>;
+	const variants: Record<string, any>[] =
+		jsonSchema.properties?.commands?.items?.oneOf ??
+		jsonSchema.properties?.commands?.items?.anyOf ??
+		[];
+	assert.equal(variants.length, 18);
+	for (const variant of variants) {
+		assert.equal(variant.additionalProperties, false);
+	}
+	const upsertVariant = variants.find(
+		(variant) => variant.properties?.type?.const === 'shopping.upsert'
+	);
+	assert.ok(upsertVariant);
+	assert.equal(upsertVariant.properties?.item?.additionalProperties, false);
+	assert.equal(upsertVariant.properties?.item?.properties?.note?.maxLength, 200);
+
+	// Rejects >200 char notes and unknown extra keys
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.upsert',
+			item: {
+				id: 'milk-1',
+				name: 'milk',
+				quantity: 1,
+				unit: 'L',
+				checked: false,
+				note: 'x'.repeat(201)
+			}
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.upsert',
+			item: {
+				id: 'milk-1',
+				name: 'milk',
+				quantity: 1,
+				unit: 'L',
+				checked: false,
+				extraField: 'nope'
+			}
+		}).success,
+		false
+	);
+
+	// Schedule a meal so week:2026-12-07 has an uncustomized generated row
+	const now = new Date(2026, 11, 7, 12, 0, 0);
+	const initial = createNewUserState();
+	const pasta: Recipe = {
+		...createInitialState().recipes[0],
+		id: 'garlic-pasta',
+		title: 'Garlic Butter Pasta',
+		servings: 2,
+		ingredients: [{ name: 'butter', quantity: 2, unit: 'tbsp', note: 'unsalted' }]
+	};
+	initial.recipes = [pasta];
+	const scheduled = applyButlerCommands(
+		initial,
+		[
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: 'mon-pasta',
+					date: '2026-12-07',
+					slot: 'Dinner',
+					recipeId: 'garlic-pasta',
+					servings: 2
+				}
+			}
+		],
+		now
+	).state;
+	const butterRow = scheduled.shopping.find((item) => item.name === 'butter')!;
+	assert.ok(butterRow);
+	assert.equal('customized' in butterRow, false);
+	assert.equal('note' in butterRow, false);
+
+	// 1. Adding a shopper note via shopping.upsert does NOT mark the generated row customized
+	const withNote = applyButlerCommands(
+		scheduled,
+		[
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: butterRow.id,
+					name: butterRow.name,
+					quantity: butterRow.quantity,
+					unit: butterRow.unit,
+					checked: false,
+					sourceKey: butterRow.sourceKey,
+					note: '  Kerrygold foil block  '
+				}
+			}
+		],
+		now
+	).state;
+	const notedButter = withNote.shopping.find((item) => item.id === butterRow.id)!;
+	assert.equal(notedButter.note, 'Kerrygold foil block');
+	assert.equal('customized' in notedButter, false);
+
+	// 2. Scaling planned meal servings automatically rescales quantity (2 -> 4 tbsp) while keeping note intact
+	const rescaled = applyButlerCommands(
+		withNote,
+		[
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: 'mon-pasta',
+					date: '2026-12-07',
+					slot: 'Dinner',
+					recipeId: 'garlic-pasta',
+					servings: 4
+				}
+			}
+		],
+		now
+	).state;
+	const rescaledButter = rescaled.shopping.find((item) => item.name === 'butter')!;
+	assert.equal(rescaledButter.quantity, 4);
+	assert.equal(rescaledButter.note, 'Kerrygold foil block');
+	assert.equal('customized' in rescaledButter, false);
+
+	// 3. Omitting note on shopping.upsert (e.g. checking off row) preserves existing note
+	const checkedKeepNote = applyButlerCommands(
+		rescaled,
+		[
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: rescaledButter.id,
+					name: rescaledButter.name,
+					quantity: rescaledButter.quantity,
+					unit: rescaledButter.unit,
+					checked: true,
+					sourceKey: rescaledButter.sourceKey
+				}
+			}
+		],
+		now
+	).state;
+	assert.equal(
+		checkedKeepNote.shopping.find((item) => item.id === rescaledButter.id)?.note,
+		'Kerrygold foil block'
+	);
+
+	// 4. Passing note: "" clears ShoppingItem.note and omits the empty key
+	const clearedNote = applyButlerCommands(
+		rescaled,
+		[
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: rescaledButter.id,
+					name: rescaledButter.name,
+					quantity: rescaledButter.quantity,
+					unit: rescaledButter.unit,
+					checked: false,
+					sourceKey: rescaledButter.sourceKey,
+					note: ''
+				}
+			}
+		],
+		now
+	).state;
+	const clearedButter = clearedNote.shopping.find((item) => item.id === rescaledButter.id)!;
+	assert.equal('note' in clearedButter, false);
+});
+
 test('Ask Basil [meal.reopen, meal.upsert, meal.complete] batch scales a cooked meal from 2 to 4 servings cleanly, keeps duplicate-reduction guard active, and reverses on note conversion', () => {
 	const now = new Date('2026-10-23T18:00:00Z');
 	let current = createInitialState();

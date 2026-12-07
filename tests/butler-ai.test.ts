@@ -1408,3 +1408,84 @@ test('butler chat preserves note-only meal.upsert proposals and drops entries la
 		}
 	]);
 });
+
+test('butler chat wire schema preserves additionalProperties: false across all 18 variants and round-trips shopping.upsert item.note', async () => {
+	const { createNewUserState } = await import('../src/lib/data.ts');
+	const { buildButlerActions } = await import('../src/lib/butler-actions.ts');
+	const kitchen = createNewUserState();
+
+	const anthropicPayload = {
+		reply: 'I have prepared a lactose-free milk entry for your shopping list.',
+		commands: [
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: 'milk-note',
+					name: 'milk',
+					quantity: 1,
+					unit: 'qt',
+					checked: false,
+					category: 'Dairy & eggs',
+					note: 'lactose-free'
+				}
+			}
+		]
+	};
+
+	let observedBody: any;
+	const chatResult = (await runAIRequest(
+		{
+			...request,
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-5',
+			messages: [{ role: 'user', content: 'Add lactose-free milk to my shopping list.' }],
+			context: JSON.stringify({ ...kitchen, today: '2026-12-06' })
+		},
+		async (_url, init) => {
+			observedBody = JSON.parse(String(init?.body));
+			return new Response(
+				JSON.stringify({
+					stop_reason: 'end_turn',
+					content: [{ type: 'text', text: JSON.stringify(anthropicPayload) }]
+				}),
+				{ headers: { 'Content-Type': 'application/json' } }
+			);
+		}
+	)) as { reply: string; commands: any[]; droppedCommands?: number };
+
+	assert.match(
+		String(observedBody.system),
+		/For shopping\.upsert, keep item\.name as the clean canonical ingredient name.*optional item\.note/
+	);
+	const schema = observedBody.output_config?.format?.schema;
+	assert.ok(schema);
+	assert.equal(schema.additionalProperties, false);
+	const variants =
+		schema.properties?.commands?.items?.anyOf ?? schema.properties?.commands?.items?.oneOf ?? [];
+	assert.equal(variants.length, 18);
+	for (const variant of variants) {
+		assert.equal(variant.additionalProperties, false);
+	}
+	const shoppingUpsert = variants.find(
+		(variant: any) =>
+			variant.properties?.type?.const === 'shopping.upsert' ||
+			variant.properties?.type?.enum?.[0] === 'shopping.upsert'
+	);
+	assert.ok(shoppingUpsert);
+	assert.equal(shoppingUpsert.properties.item.additionalProperties, false);
+	assert.ok('note' in shoppingUpsert.properties.item.properties);
+
+	assert.equal(chatResult.droppedCommands, undefined);
+	assert.equal(chatResult.commands.length, 1);
+	assert.equal(chatResult.commands[0].item.name, 'milk');
+	assert.equal(chatResult.commands[0].item.note, 'lactose-free');
+
+	const actions = buildButlerActions(
+		chatResult.commands,
+		kitchen,
+		new Date('2026-12-06T12:00:00Z')
+	);
+	assert.equal(actions.length, 1);
+	assert.match(actions[0].summary, /lactose-free/);
+	assert.match(actions[0].details[0] ?? '', /lactose-free/);
+});

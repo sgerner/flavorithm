@@ -646,6 +646,10 @@ function sanitizeShoppingItemRecord(
 	const quantity = clampNumber(raw.quantity, 0, 1_000_000, 0);
 	const unit = (typeof raw.unit === 'string' ? raw.unit.trim().slice(0, 40) : '') || 'piece';
 	const checked = Boolean(raw.checked);
+	const note =
+		typeof raw.note === 'string' && raw.note.trim()
+			? raw.note.trim().slice(0, 200).trim()
+			: undefined;
 	const category =
 		typeof raw.category === 'string' && raw.category.trim()
 			? raw.category.trim().slice(0, 100)
@@ -690,6 +694,7 @@ function sanitizeShoppingItemRecord(
 		quantity,
 		unit,
 		checked,
+		...(note !== undefined ? { note } : {}),
 		...(category !== undefined ? { category } : {}),
 		...(sourceKey !== undefined ? { sourceKey } : {}),
 		...(sample !== undefined ? { sample } : {}),

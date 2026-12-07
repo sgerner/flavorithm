@@ -1389,4 +1389,85 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		noteCalendarNames.includes(`Remove planned note Thai takeout, Dinner ${noteDayKey} (2)`),
 		true
 	);
+
+	// 7. Shopping list rows with live recipe qualifiers, saved shopper notes, and an open inline note editor preserve unique, prefix-safe ARIA labels
+	const shoppingNotesDoc = renderPage((api) => {
+		api.page = 'shopping';
+		const state = createNewUserState();
+		const baseRecipe = createInitialState().recipes[0]!;
+		state.recipes = [
+			{
+				...baseRecipe,
+				id: 'r-toast',
+				title: 'Avocado Toast',
+				servings: 2,
+				ingredients: [
+					{ name: 'avocado', quantity: 2, unit: 'each', note: 'ripe, sliced' },
+					{ name: 'butter', quantity: 2, unit: 'tbsp', note: 'unsalted' }
+				]
+			}
+		];
+		state.meals = [
+			{ id: 'm-toast', date: '2026-12-08', slot: 'Breakfast', recipeId: 'r-toast', servings: 2 }
+		];
+		state.shopping = [
+			{
+				id: 's-avo',
+				name: 'avocado',
+				quantity: 2,
+				unit: 'each',
+				checked: false,
+				sourceKey: 'week:2026-12-07'
+			},
+			{
+				id: 's-butter',
+				name: 'butter',
+				quantity: 2,
+				unit: 'tbsp',
+				checked: false,
+				sourceKey: 'week:2026-12-07',
+				note: 'Kerrygold foil block'
+			},
+			{
+				id: 's-milk-1',
+				name: 'milk',
+				quantity: 1,
+				unit: 'L',
+				checked: false
+			},
+			{
+				id: 's-milk-2',
+				name: 'milk',
+				quantity: 1,
+				unit: 'L',
+				checked: false,
+				note: 'lactose-free'
+			}
+		];
+		api.kitchen = state;
+	});
+	const shoppingNotesIds = buildIdMap(shoppingNotesDoc);
+	const shoppingNotesNames = assertPageLandmarksUniqueAndPrefixSafe(
+		shoppingNotesDoc,
+		shoppingNotesIds,
+		'Shopping list with qualifiers and notes'
+	);
+	assert.equal(
+		shoppingNotesNames.some((label) => label.startsWith('Add note avocado,')),
+		true
+	);
+	assert.equal(
+		shoppingNotesNames.some((label) => label.startsWith('Edit note butter,')),
+		true
+	);
+	const qualifiers = queryAll(shoppingNotesDoc, (el) => hasClass(el, 'shopping-qualifier'));
+	assert.deepEqual(
+		qualifiers.map((el) => visibleText(el)),
+		['ripe, sliced', 'unsalted']
+	);
+	const savedNotes = queryAll(shoppingNotesDoc, (el) => hasClass(el, 'shopping-note'));
+	assert.deepEqual(
+		savedNotes.map((el) => visibleText(el)),
+		['Kerrygold foil block', 'lactose-free']
+	);
 });

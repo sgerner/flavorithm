@@ -156,8 +156,15 @@ function specificCategory(category?: string): string | undefined {
 	return trimmed && trimmed.toLowerCase() !== 'pantry' ? trimmed : undefined;
 }
 
+function normalizeShoppingNote(note: string | undefined): string | undefined {
+	if (typeof note !== 'string') return undefined;
+	const trimmed = note.trim().slice(0, 200).trim();
+	return trimmed || undefined;
+}
+
 /** Normalize a shopping item into canonical property order without undefined keys. */
 export function toCanonicalShoppingItem(item: ShoppingItem): ShoppingItem {
+	const note = normalizeShoppingNote(item.note);
 	const category = item.category?.trim() ? item.category.trim().slice(0, 100) : undefined;
 	const sourceKey = item.sourceKey?.trim() ? item.sourceKey.trim().slice(0, 200) : undefined;
 	const restockQuantity =
@@ -189,6 +196,7 @@ export function toCanonicalShoppingItem(item: ShoppingItem): ShoppingItem {
 		quantity: item.quantity,
 		unit: item.unit,
 		checked: item.checked,
+		...(note !== undefined ? { note } : {}),
 		...(category !== undefined ? { category } : {}),
 		...(sourceKey !== undefined ? { sourceKey } : {}),
 		...(item.sample !== undefined ? { sample: item.sample } : {}),
@@ -744,8 +752,17 @@ export function reconcileShoppingList(
 	additions: ShoppingItem[],
 	sourceKey: string,
 	dismissedKeysOrOptions?:
-		Iterable<string> | { resetEdits?: boolean; floorItems?: Iterable<ShoppingItem> },
-	options?: { resetEdits?: boolean; floorItems?: Iterable<ShoppingItem> }
+		| Iterable<string>
+		| {
+				resetEdits?: boolean;
+				floorItems?: Iterable<ShoppingItem>;
+				noteItems?: Iterable<ShoppingItem>;
+		  },
+	options?: {
+		resetEdits?: boolean;
+		floorItems?: Iterable<ShoppingItem>;
+		noteItems?: Iterable<ShoppingItem>;
+	}
 ): ShoppingItem[] {
 	const isDismissedKeyIterable =
 		dismissedKeysOrOptions !== undefined &&
@@ -758,7 +775,12 @@ export function reconcileShoppingList(
 		(isDismissedKeyIterable
 			? undefined
 			: (dismissedKeysOrOptions as
-					{ resetEdits?: boolean; floorItems?: Iterable<ShoppingItem> } | undefined));
+					| {
+							resetEdits?: boolean;
+							floorItems?: Iterable<ShoppingItem>;
+							noteItems?: Iterable<ShoppingItem>;
+					  }
+					| undefined));
 	const resetEdits = Boolean(resolvedOptions?.resetEdits);
 	const dismissedSet = new Set(Array.from(dismissedKeys ?? [], normalizeLegacyBucketKey));
 	const floorsByBucket = new Map<
@@ -886,6 +908,19 @@ export function reconcileShoppingList(
 	};
 
 	const existingUncheckedIds = new Map<string, string>();
+	const existingUncheckedNotes = new Map<string, string>();
+	const recordUncheckedNote = (item: ShoppingItem) => {
+		const existingNote = normalizeShoppingNote(item.note);
+		if (!existingNote) return;
+		const origKey = item.requirementKey
+			? normalizeLegacyBucketKey(item.requirementKey)
+			: bucketKey(item.name, item.unit);
+		if (!existingUncheckedNotes.has(origKey)) existingUncheckedNotes.set(origKey, existingNote);
+		const currentKey = bucketKey(item.name, item.unit);
+		if (!existingUncheckedNotes.has(currentKey)) {
+			existingUncheckedNotes.set(currentKey, existingNote);
+		}
+	};
 	const retained: ShoppingItem[] = [];
 	const coveredByCustomized = new Set<string>();
 	const coveredFloorKeys = new Set<string>();
@@ -895,6 +930,7 @@ export function reconcileShoppingList(
 			retained.push(item);
 			continue;
 		}
+		recordUncheckedNote(item);
 		if (!resetEdits && isCustomizedRow(item, checkedByBucket)) {
 			const itemFloorKey =
 				item.restockQuantity !== undefined &&
@@ -978,6 +1014,13 @@ export function reconcileShoppingList(
 		}
 	}
 
+	for (const carryItem of [
+		...(resolvedOptions?.noteItems ?? []),
+		...(resolvedOptions?.floorItems ?? [])
+	]) {
+		if (!carryItem.checked) recordUncheckedNote(carryItem);
+	}
+
 	const uncheckedRetained = retained.filter((item) => !item.checked).map((item) => ({ ...item }));
 	const checkedRetained = retained.filter((item) => item.checked);
 	const usedIds = new Set(retained.map((item) => item.id));
@@ -1034,6 +1077,10 @@ export function reconcileShoppingList(
 			)
 		};
 		delete nextRow.sample;
+		const preservedNote =
+			normalizeShoppingNote(bucket.item.note) ?? existingUncheckedNotes.get(key);
+		if (preservedNote) nextRow.note = preservedNote;
+		else delete nextRow.note;
 		if (cat) nextRow.category = cat;
 		else delete nextRow.category;
 		if (floor && uncoveredFloorQty >= MIN_SHOPPING_QUANTITY) {
@@ -1090,6 +1137,10 @@ export function reconcileShoppingList(
 			if (!specificCategory(existingUnscoped.category) && floor.category) {
 				existingUnscoped.category = floor.category;
 			}
+			const floorNote = existingUncheckedNotes.get(key);
+			if (!normalizeShoppingNote(existingUnscoped.note) && floorNote) {
+				existingUnscoped.note = floorNote;
+			}
 			if (existingUnscoped.sample && !floor.sample) {
 				delete existingUnscoped.sample;
 			}
@@ -1112,12 +1163,14 @@ export function reconcileShoppingList(
 				usedIds
 			);
 		}
+		const fallbackNote = existingUncheckedNotes.get(key);
 		fallbackUnscoped.push({
 			id,
 			name: floor.name,
 			quantity: uncoveredQty,
 			unit: floor.unit,
 			checked: false,
+			...(fallbackNote ? { note: fallbackNote } : {}),
 			...(floor.category ? { category: floor.category } : {}),
 			...(floor.sample ? { sample: true } : {})
 		});
@@ -1134,6 +1187,7 @@ export type ShoppingItemSnapshot = Pick<
 	| 'name'
 	| 'quantity'
 	| 'unit'
+	| 'note'
 	| 'category'
 	| 'sample'
 	| 'restockQuantity'
@@ -1148,6 +1202,7 @@ export interface ShoppingItemDraft {
 	name: string;
 	quantity: number | string | null;
 	unit: string;
+	note?: string;
 }
 
 export const MIN_SHOPPING_QUANTITY = 0.000001;
@@ -1160,10 +1215,12 @@ export function normalizeShoppingItem(
 	const prevName = item.name;
 	const prevQuantity = item.quantity;
 	const prevUnit = item.unit;
+	const prevNote = normalizeShoppingNote(item.note);
 	const wasCustomized = Boolean(item.customized);
 	const fallbackName = item.name.trim().slice(0, 200) || 'Shopping item';
 	const name = (draft ? draft.name : item.name).trim().slice(0, 200) || fallbackName;
 	const unit = (draft ? draft.unit : item.unit).trim().slice(0, 40) || 'piece';
+	const note = draft && draft.note !== undefined ? normalizeShoppingNote(draft.note) : prevNote;
 	const rawQuantity: unknown = draft ? draft.quantity : item.quantity;
 	const parsed =
 		typeof rawQuantity === 'number' ||
@@ -1185,10 +1242,11 @@ export function normalizeShoppingItem(
 				)
 			: fallbackQuantity;
 	const changed = name !== prevName || quantity !== prevQuantity || unit !== prevUnit;
+	const noteChanged = note !== prevNote;
 
 	let sample = item.sample;
 	let restockSample = item.restockSample;
-	if (draft && changed) {
+	if (draft && (changed || noteChanged)) {
 		sample = undefined;
 		if (restockSample === true) restockSample = undefined;
 	}
@@ -1220,6 +1278,7 @@ export function normalizeShoppingItem(
 		quantity,
 		unit,
 		checked: item.checked,
+		note,
 		category: item.category,
 		sourceKey: item.sourceKey,
 		sample,
@@ -1234,6 +1293,10 @@ export function normalizeShoppingItem(
 		draft.name = name;
 		draft.unit = unit;
 		draft.quantity = quantity;
+		if (draft.note !== undefined) {
+			if (note !== undefined) draft.note = note;
+			else delete draft.note;
+		}
 	}
 	return item;
 }
@@ -1250,10 +1313,12 @@ export function setShoppingItemChecked(item: ShoppingItem, checked = !item.check
 
 /** Capture editable fields and provenance before inline editing begins. */
 export function snapshotShoppingItem(item: ShoppingItem): ShoppingItemSnapshot {
+	const note = normalizeShoppingNote(item.note);
 	return {
 		name: item.name,
 		quantity: item.quantity,
 		unit: item.unit,
+		...(note !== undefined ? { note } : {}),
 		...(item.category !== undefined ? { category: item.category } : {}),
 		...(item.sample !== undefined ? { sample: item.sample } : {}),
 		...(item.restockQuantity !== undefined ? { restockQuantity: item.restockQuantity } : {}),
@@ -1286,6 +1351,7 @@ export function revertShoppingItem(
 		quantity,
 		unit,
 		checked: item.checked,
+		note: snapshot.note,
 		category: snapshot.category,
 		sourceKey: item.sourceKey,
 		sample: snapshot.sample,
@@ -1313,12 +1379,14 @@ export type ShoppingItemAttribution =
 			kind: 'manual';
 			label: string;
 			dishes: ShoppingDishLink[];
+			qualifier?: string;
 	  }
 	| {
 			kind: 'recipe';
 			sourceKey: string;
 			label: string;
 			dishes: ShoppingDishLink[];
+			qualifier?: string;
 	  }
 	| {
 			kind: 'meal-plan';
@@ -1327,6 +1395,7 @@ export type ShoppingItemAttribution =
 			dateLabel: string;
 			label: string;
 			dishes: ShoppingDishLink[];
+			qualifier?: string;
 	  };
 
 export type ShoppingSourceScopeOption = {
@@ -1338,7 +1407,15 @@ export type ShoppingSourceScopeOption = {
 	clearable: boolean;
 };
 
-export type ShoppingAttributionIndex = ReadonlyMap<string, ReadonlyMap<string, ShoppingDishLink[]>>;
+export type ShoppingAttributionBucket = {
+	dishes: ShoppingDishLink[];
+	qualifier?: string;
+};
+
+export type ShoppingAttributionIndex = ReadonlyMap<
+	string,
+	ReadonlyMap<string, ShoppingAttributionBucket>
+>;
 
 const shoppingShortDateFormatter = new Intl.DateTimeFormat('en', {
 	month: 'short',
@@ -1438,11 +1515,104 @@ export function formatMealPlanScopeDateLabel(
 	return `${startLabel} to ${endLabel}`;
 }
 
-function buildMealPlanScopeDishMap(
+const MAX_RECIPE_QUALIFIER_LENGTH = 200;
+
+function cleanRecipeQualifierToken(raw: string | undefined): string | undefined {
+	if (typeof raw !== 'string') return undefined;
+	const cleaned = raw.replace(/\s+/g, ' ').trim();
+	return cleaned || undefined;
+}
+
+function recordRecipeBucketQualifier(
+	qualifiersByBucket: Map<string, string[]>,
+	seenByBucket: Map<string, Set<string>>,
+	key: string,
+	rawNote: string | undefined
+): void {
+	const token = cleanRecipeQualifierToken(rawNote);
+	if (!token) return;
+	const lower = token.toLowerCase();
+	let seen = seenByBucket.get(key);
+	if (!seen) {
+		seen = new Set<string>();
+		seenByBucket.set(key, seen);
+	}
+	if (seen.has(lower)) return;
+	seen.add(lower);
+	const list = qualifiersByBucket.get(key);
+	if (list) list.push(token);
+	else qualifiersByBucket.set(key, [token]);
+}
+
+function joinRecipeQualifiers(notes: readonly string[] | undefined): string | undefined {
+	if (!notes || notes.length === 0) return undefined;
+	let combined = '';
+	for (const token of notes) {
+		if (!token) continue;
+		if (!combined) {
+			if (token.length <= MAX_RECIPE_QUALIFIER_LENGTH) {
+				combined = token;
+			} else {
+				combined = `${token.slice(0, MAX_RECIPE_QUALIFIER_LENGTH - 1).trimEnd()}…`;
+				break;
+			}
+			continue;
+		}
+		const candidate = `${combined}, ${token}`;
+		if (candidate.length <= MAX_RECIPE_QUALIFIER_LENGTH) {
+			combined = candidate;
+			continue;
+		}
+		const remaining = MAX_RECIPE_QUALIFIER_LENGTH - combined.length - 3;
+		if (remaining >= 4) {
+			combined = `${combined}, ${token.slice(0, remaining).trimEnd()}…`;
+		}
+		break;
+	}
+	return combined || undefined;
+}
+
+function buildRecipeScopeBucketMap(
+	recipe: Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
+): Map<string, ShoppingAttributionBucket> {
+	const byBucket = new Map<string, ShoppingAttributionBucket>();
+	if (!recipe.ingredients || recipe.ingredients.length === 0) return byBucket;
+	const title = recipe.title.trim() || 'Recipe';
+	const dish: ShoppingDishLink = { id: recipe.id, title };
+	const qualifiersByBucket = new Map<string, string[]>();
+	const seenQualifiersByBucket = new Map<string, Set<string>>();
+	const keys = new Set<string>();
+	for (const ingredient of recipe.ingredients) {
+		if (
+			!ingredient.name.trim() ||
+			!Number.isFinite(ingredient.quantity) ||
+			!(ingredient.quantity > 0) ||
+			!ingredient.unit.trim()
+		) {
+			continue;
+		}
+		const key = bucketKey(ingredient.name, ingredient.unit);
+		keys.add(key);
+		recordRecipeBucketQualifier(qualifiersByBucket, seenQualifiersByBucket, key, ingredient.note);
+	}
+	for (const key of keys) {
+		const qualifier = joinRecipeQualifiers(qualifiersByBucket.get(key));
+		byBucket.set(key, {
+			dishes: [dish],
+			...(qualifier ? { qualifier } : {})
+		});
+	}
+	return byBucket;
+}
+
+function buildMealPlanScopeBucketMap(
 	scope: MealPlanScope,
-	recipesById: ReadonlyMap<string, Pick<Recipe, 'id' | 'title' | 'ingredients'>>,
+	recipesById: ReadonlyMap<
+		string,
+		Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
+	>,
 	meals: readonly Meal[]
-): Map<string, ShoppingDishLink[]> {
+): Map<string, ShoppingAttributionBucket> {
 	const activeMeals: Array<{ meal: Meal & { recipeId: string; servings: number }; index: number }> =
 		[];
 	for (let index = 0; index < meals.length; index += 1) {
@@ -1476,12 +1646,14 @@ function buildMealPlanScopeDishMap(
 		}
 	}
 
-	const byBucket = new Map<string, ShoppingDishLink[]>();
+	const dishesByBucket = new Map<string, ShoppingDishLink[]>();
+	const qualifiersByBucket = new Map<string, string[]>();
+	const seenQualifiersByBucket = new Map<string, Set<string>>();
 	const seenRecipeIds = new Set<string>();
 	for (const { meal } of activeMeals) {
 		if (seenRecipeIds.has(meal.recipeId)) continue;
 		const recipe = recipesById.get(meal.recipeId);
-		if (!recipe) continue;
+		if (!recipe || !recipe.ingredients) continue;
 		seenRecipeIds.add(meal.recipeId);
 		const title = recipe.title.trim() || 'Recipe';
 		const uniformServings = servingsByRecipeId.get(meal.recipeId);
@@ -1493,6 +1665,7 @@ function buildMealPlanScopeDishMap(
 		const seenBucketsForRecipe = new Set<string>();
 		for (const ingredient of recipe.ingredients) {
 			if (
+				!ingredient.name.trim() ||
 				!Number.isFinite(ingredient.quantity) ||
 				!(ingredient.quantity > 0) ||
 				!ingredient.unit.trim()
@@ -1500,37 +1673,60 @@ function buildMealPlanScopeDishMap(
 				continue;
 			}
 			const key = bucketKey(ingredient.name, ingredient.unit);
+			recordRecipeBucketQualifier(qualifiersByBucket, seenQualifiersByBucket, key, ingredient.note);
 			if (seenBucketsForRecipe.has(key)) continue;
 			seenBucketsForRecipe.add(key);
-			const existing = byBucket.get(key);
+			const existing = dishesByBucket.get(key);
 			if (existing) existing.push(dish);
-			else byBucket.set(key, [dish]);
+			else dishesByBucket.set(key, [dish]);
 		}
 	}
 
+	const byBucket = new Map<string, ShoppingAttributionBucket>();
+	for (const [key, dishes] of dishesByBucket) {
+		const qualifier = joinRecipeQualifiers(qualifiersByBucket.get(key));
+		byBucket.set(key, {
+			dishes,
+			...(qualifier ? { qualifier } : {})
+		});
+	}
 	return byBucket;
 }
 
-/** Pre-index uncompleted meal-plan dishes per active scope so row attribution runs in O(1) per row. */
+/** Pre-index active recipe and meal-plan buckets so row attribution and qualifiers run in O(1) per row. */
 export function createShoppingAttributionIndex(
 	shopping: readonly Pick<ShoppingItem, 'checked' | 'sourceKey'>[],
-	recipesById: ReadonlyMap<string, Pick<Recipe, 'id' | 'title' | 'ingredients'>>,
+	recipesById: ReadonlyMap<
+		string,
+		Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
+	>,
 	meals: readonly Meal[]
 ): ShoppingAttributionIndex {
-	const index = new Map<string, ReadonlyMap<string, ShoppingDishLink[]>>();
+	const index = new Map<string, ReadonlyMap<string, ShoppingAttributionBucket>>();
 	for (const item of shopping) {
 		if (item.checked || !item.sourceKey) continue;
+		if (item.sourceKey.startsWith('recipe:')) {
+			if (index.has(item.sourceKey)) continue;
+			const recipe = resolveShoppingRecipeScope(item.sourceKey, recipesById);
+			if (recipe) {
+				index.set(item.sourceKey, buildRecipeScopeBucketMap(recipe));
+			}
+			continue;
+		}
 		const scope = parseMealPlanScope(item.sourceKey);
 		if (!scope || index.has(scope.sourceKey)) continue;
-		index.set(scope.sourceKey, buildMealPlanScopeDishMap(scope, recipesById, meals));
+		index.set(scope.sourceKey, buildMealPlanScopeBucketMap(scope, recipesById, meals));
 	}
 	return index;
 }
 
-/** Derive render-time recipe or meal-plan dish attribution for a shopping row without schema changes. */
+/** Derive render-time recipe or meal-plan dish attribution and live recipe qualifiers without schema changes. */
 export function deriveShoppingItemAttribution(
 	item: Pick<ShoppingItem, 'name' | 'quantity' | 'unit' | 'checked' | 'sourceKey'>,
-	recipesById: ReadonlyMap<string, Pick<Recipe, 'id' | 'title' | 'ingredients'>>,
+	recipesById: ReadonlyMap<
+		string,
+		Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
+	>,
 	meals: readonly Meal[],
 	index?: ShoppingAttributionIndex
 ): ShoppingItemAttribution {
@@ -1542,11 +1738,25 @@ export function deriveShoppingItemAttribution(
 		const recipe = resolveShoppingRecipeScope(sourceKey, recipesById);
 		if (recipe) {
 			const title = recipe.title.trim() || 'Recipe';
+			let qualifier: string | undefined;
+			if (
+				!item.checked &&
+				item.name.trim() &&
+				Number.isFinite(item.quantity) &&
+				item.quantity > 0
+			) {
+				const scopeMap = index?.has(sourceKey)
+					? index.get(sourceKey)
+					: buildRecipeScopeBucketMap(recipe);
+				const key = bucketKey(item.name, item.unit.trim() || 'piece');
+				qualifier = scopeMap?.get(key)?.qualifier;
+			}
 			return {
 				kind: 'recipe',
 				sourceKey,
 				label: `Recipe · ${title}`,
-				dishes: [{ id: recipe.id, title }]
+				dishes: [{ id: recipe.id, title }],
+				...(qualifier ? { qualifier } : {})
 			};
 		}
 		return { kind: 'recipe', sourceKey, label: 'Recipe', dishes: [] };
@@ -1572,9 +1782,11 @@ export function deriveShoppingItemAttribution(
 		}
 		const scopeMap = index?.has(scope.sourceKey)
 			? index.get(scope.sourceKey)
-			: buildMealPlanScopeDishMap(scope, recipesById, meals);
+			: buildMealPlanScopeBucketMap(scope, recipesById, meals);
 		const key = bucketKey(item.name, item.unit.trim() || 'piece');
-		const dishes = scopeMap?.get(key) ?? [];
+		const bucket = scopeMap?.get(key);
+		const dishes = bucket?.dishes ?? [];
+		const qualifier = bucket?.qualifier;
 		if (dishes.length > 0) {
 			return {
 				kind: 'meal-plan',
@@ -1582,7 +1794,8 @@ export function deriveShoppingItemAttribution(
 				scopeKind: scope.kind,
 				dateLabel,
 				label: `Meal plan · ${dateLabel} · From ${dishes.map((dish) => dish.title).join(', ')}`,
-				dishes: [...dishes]
+				dishes: [...dishes],
+				...(qualifier ? { qualifier } : {})
 			};
 		}
 		return {
@@ -1591,7 +1804,8 @@ export function deriveShoppingItemAttribution(
 			scopeKind: scope.kind,
 			dateLabel,
 			label: fallbackLabel,
-			dishes: []
+			dishes: [],
+			...(qualifier ? { qualifier } : {})
 		};
 	}
 	if (sourceKey.startsWith('week:') || sourceKey.startsWith('range:')) {
@@ -1732,15 +1946,53 @@ export function listShoppingSourceScopes(
 	return options;
 }
 
+export type ShoppingExportOptions = {
+	recipesById?: ReadonlyMap<
+		string,
+		Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
+	>;
+	meals?: readonly Meal[];
+	attributionIndex?: ShoppingAttributionIndex;
+};
+
 /** Format visible shopping rows for plain-text sharing, clipboard copy, or file download. */
 export function formatShoppingExportText(
-	items: readonly Pick<ShoppingItem, 'checked' | 'quantity' | 'unit' | 'name'>[]
+	items: readonly (Pick<ShoppingItem, 'checked' | 'quantity' | 'unit' | 'name'> &
+		Partial<Pick<ShoppingItem, 'note' | 'sourceKey'>>)[],
+	options?: ShoppingExportOptions
 ): string {
+	const recipesById = options?.recipesById;
+	const meals = options?.meals ?? [];
+	const attributionIndex =
+		options?.attributionIndex ??
+		(recipesById
+			? createShoppingAttributionIndex(
+					items.map((item) => ({ checked: item.checked, sourceKey: item.sourceKey })),
+					recipesById,
+					meals
+				)
+			: undefined);
 	return items
-		.map(
-			(item) =>
-				`${item.checked ? '✓' : '☐'} ${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''} ${item.name}`
-		)
+		.map((item) => {
+			const base = `${item.checked ? '✓' : '☐'} ${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''} ${item.name}`;
+			const qualifier =
+				recipesById && item.sourceKey
+					? deriveShoppingItemAttribution(
+							{
+								name: item.name,
+								quantity: item.quantity,
+								unit: item.unit,
+								checked: item.checked,
+								sourceKey: item.sourceKey
+							},
+							recipesById,
+							meals,
+							attributionIndex
+						).qualifier
+					: undefined;
+			const shopperNote = normalizeShoppingNote(item.note);
+			return `${base}${qualifier ? ` (${qualifier})` : ''}${shopperNote ? ` — ${shopperNote}` : ''}`;
+		})
 		.join('\n');
 }
 
@@ -2385,6 +2637,7 @@ function shoppingScopeRowsEqual(
 			a.quantity !== b.quantity ||
 			a.unit !== b.unit ||
 			a.checked !== b.checked ||
+			a.note !== b.note ||
 			a.sourceKey !== b.sourceKey ||
 			Boolean(a.customized) !== Boolean(b.customized) ||
 			a.requirementKey !== b.requirementKey ||
@@ -2785,6 +3038,7 @@ export function shopForScope(
 				: targetScope.sourceKey;
 		const baseline: ShoppingItem[] = [];
 		const floorItems: ShoppingItem[] = [];
+		const noteItems: ShoppingItem[] = [];
 		for (const item of existing) {
 			const itemScope = parseMealPlanScope(item.sourceKey);
 			if (
@@ -2798,6 +3052,9 @@ export function shopForScope(
 			if (item.checked) {
 				baseline.push({ ...item, sourceKey: effectiveSourceKey });
 				continue;
+			}
+			if (normalizeShoppingNote(item.note)) {
+				noteItems.push(item);
 			}
 			if (
 				item.restockQuantity !== undefined &&
@@ -2817,7 +3074,8 @@ export function shopForScope(
 			dismissedKeys,
 			{
 				resetEdits: true,
-				floorItems
+				floorItems,
+				noteItems
 			}
 		);
 		const uncheckedCount = shopping.filter(
@@ -5148,6 +5406,147 @@ export function savePlannedMealChanges(
 	};
 	const nextState = upsertMeal(state, updatedMeal, now);
 	return { status: 'updated', state: nextState };
+}
+
+/**
+ * Batch-update uncompleted recipe-backed planned meals in a Monday-through-Sunday week to an
+ * integer serving count from 1 to 24, skipping cooked meals and note-only entries while
+ * reconciling affected meal-plan shopping scopes.
+ */
+export function scaleWeekPlannedMeals(
+	state: AppState,
+	input: {
+		weekStart: string;
+		weekEnd?: string;
+		servings: number;
+	},
+	now: Date = new Date(),
+	options?: RefreshMealPlanOptions
+):
+	| {
+			status: 'updated';
+			state: AppState;
+			updatedCount: number;
+			totalEligible: number;
+			mutatedDates: string[];
+	  }
+	| {
+			status: 'unchanged';
+			state: AppState;
+			updatedCount: 0;
+			totalEligible: number;
+			mutatedDates: [];
+	  }
+	| { status: 'no-meals'; state: AppState; updatedCount: 0; totalEligible: 0; mutatedDates: [] }
+	| { status: 'invalid-week'; state: AppState; updatedCount: 0; totalEligible: 0; mutatedDates: [] }
+	| {
+			status: 'invalid-servings';
+			state: AppState;
+			updatedCount: 0;
+			totalEligible: 0;
+			mutatedDates: [];
+	  } {
+	if (
+		typeof input.servings !== 'number' ||
+		!Number.isInteger(input.servings) ||
+		input.servings < 1 ||
+		input.servings > 24
+	) {
+		return {
+			status: 'invalid-servings',
+			state,
+			updatedCount: 0,
+			totalEligible: 0,
+			mutatedDates: []
+		};
+	}
+	const startDate = typeof input.weekStart === 'string' ? input.weekStart.trim() : '';
+	if (!isExactCalendarKey(startDate) || weekStartForDate(startDate) !== startDate) {
+		return {
+			status: 'invalid-week',
+			state,
+			updatedCount: 0,
+			totalEligible: 0,
+			mutatedDates: []
+		};
+	}
+	const expectedEnd = addDaysToCalendarKey(startDate, 6);
+	const endDate =
+		input.weekEnd !== undefined
+			? typeof input.weekEnd === 'string'
+				? input.weekEnd.trim()
+				: ''
+			: expectedEnd;
+	if (!expectedEnd || endDate !== expectedEnd) {
+		return {
+			status: 'invalid-week',
+			state,
+			updatedCount: 0,
+			totalEligible: 0,
+			mutatedDates: []
+		};
+	}
+
+	const targetServings = input.servings;
+	let totalEligible = 0;
+	let updatedCount = 0;
+	const mutatedDateSet = new Set<string>();
+
+	const nextMeals = state.meals.map((meal) => {
+		if (meal.completedAt) return meal;
+		const normalizedRecipeId = typeof meal.recipeId === 'string' ? meal.recipeId.trim() : undefined;
+		if (!normalizedRecipeId) return meal;
+		const date = typeof meal.date === 'string' ? meal.date.trim() : '';
+		if (!isExactCalendarKey(date) || date < startDate || date > endDate) return meal;
+		totalEligible += 1;
+		if (meal.servings === targetServings) return meal;
+		updatedCount += 1;
+		mutatedDateSet.add(date);
+		const promoted = promoteSampleMeal(meal);
+		return {
+			...promoted,
+			servings: targetServings
+		};
+	});
+
+	if (totalEligible === 0) {
+		return {
+			status: 'no-meals',
+			state,
+			updatedCount: 0,
+			totalEligible: 0,
+			mutatedDates: []
+		};
+	}
+	if (updatedCount === 0) {
+		return {
+			status: 'unchanged',
+			state,
+			updatedCount: 0,
+			totalEligible,
+			mutatedDates: []
+		};
+	}
+
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const mutatedDates = [...mutatedDateSet];
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, mutatedDates, {
+		meals: [...state.meals, ...nextMeals],
+		now: safeNow
+	});
+	const nextState = refreshMealPlanScopes(
+		{ ...state, meals: nextMeals },
+		scopesToRefresh,
+		safeNow,
+		options
+	);
+	return {
+		status: 'updated',
+		state: nextState,
+		updatedCount,
+		totalEligible,
+		mutatedDates
+	};
 }
 
 export function cookPlannedMeal(

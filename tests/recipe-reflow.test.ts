@@ -2,51 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { parse } from 'svelte/compiler';
-
-type CssRule = {
-	media: string | null;
-	selector: string;
-	body: string;
-};
-
-function extractCssRules(css: string): CssRule[] {
-	const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '');
-	const rules: CssRule[] = [];
-	let index = 0;
-
-	const parseBlock = (source: string, media: string | null) => {
-		let cursor = 0;
-		while (cursor < source.length) {
-			const open = source.indexOf('{', cursor);
-			if (open === -1) break;
-			const prelude = source.slice(cursor, open).trim();
-			let depth = 1;
-			let pos = open + 1;
-			while (pos < source.length && depth > 0) {
-				if (source[pos] === '{') depth += 1;
-				else if (source[pos] === '}') depth -= 1;
-				pos += 1;
-			}
-			const inner = source.slice(open + 1, pos - 1);
-			if (prelude.startsWith('@media')) {
-				parseBlock(inner, prelude);
-			} else if (!prelude.startsWith('@')) {
-				for (const selector of prelude.split(',').map((part) => part.trim())) {
-					if (selector) rules.push({ media, selector, body: inner });
-				}
-			}
-			cursor = pos;
-		}
-	};
-
-	parseBlock(stripped.slice(index), null);
-	return rules;
-}
-
-function extractSvelteStyle(source: string): string {
-	const match = source.match(/<style[^>]*>([\s\S]*?)<\/style>/);
-	return match ? match[1] : '';
-}
+import { extractCssRuleBlocks, extractSvelteStyle } from './helpers/css-rules.ts';
 
 const appCss = readFileSync('src/app.css', 'utf8');
 const pageSource = readFileSync('src/routes/+page.svelte', 'utf8');
@@ -54,9 +10,13 @@ const detailSource = readFileSync('src/lib/components/RecipeDetail.svelte', 'utf
 const aiConnectionSource = readFileSync('src/lib/components/AIConnection.svelte', 'utf8');
 
 test('responsive CSS keeps recipe badges, section headings, and page-heading descriptions visible while reflowing banners and status pills below 650px', () => {
-	const rules = extractCssRules(appCss);
-	const pageRules = extractCssRules(extractSvelteStyle(pageSource));
-	const aiConnectionRules = extractCssRules(extractSvelteStyle(aiConnectionSource));
+	const rules = extractCssRuleBlocks(appCss, { expandSelectors: true });
+	const pageRules = extractCssRuleBlocks(extractSvelteStyle(pageSource), {
+		expandSelectors: true
+	});
+	const aiConnectionRules = extractCssRuleBlocks(extractSvelteStyle(aiConnectionSource), {
+		expandSelectors: true
+	});
 
 	const hiddenBadges = rules.filter(
 		(rule) => rule.selector.includes('.recipe-badge') && /display\s*:\s*none\b/.test(rule.body)

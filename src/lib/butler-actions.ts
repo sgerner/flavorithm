@@ -76,11 +76,6 @@ export type ButlerHistoryInputMessage = {
 	actions?: readonly ButlerHistoryAction[];
 };
 
-export type ButlerHistoryTurn = {
-	role: 'user' | 'assistant';
-	content: string;
-};
-
 export const MAX_COMMAND_DETAIL_LENGTH = 360;
 const MAX_RECIPE_DETAIL_INGREDIENTS = 4;
 const MAX_RECIPE_DETAIL_STEPS = 3;
@@ -232,17 +227,6 @@ export function formatButlerHistoryContent(
 		opened?.length ? `[User opened: ${opened.join('; ')}]` : ''
 	].filter(Boolean);
 	return notes.length ? `${message.content}\n\n${notes.join('\n')}` : message.content;
-}
-
-/** Build the prior 20-turn Basil conversation history with split `[User applied]`/`[User opened]` annotations. */
-export function buildButlerHistory(
-	messages: readonly ButlerHistoryInputMessage[],
-	retry = false
-): ButlerHistoryTurn[] {
-	return messages.slice(retry ? -21 : -20, retry ? -1 : undefined).map((message) => ({
-		role: message.role,
-		content: formatButlerHistoryContent(message)
-	}));
 }
 
 function isDestructiveCommand(command: ButlerCommand): boolean {
@@ -852,12 +836,6 @@ export function buildButlerActions(
 		);
 }
 
-function isKitchenMutation(command: ButlerCommand): boolean {
-	return !['navigate', 'recipe.open', 'recipe.duplicate', 'recipe.share', 'ui'].includes(
-		command.type
-	);
-}
-
 type CompletionCommand = Extract<ButlerCommand, { type: 'recipe.complete' | 'meal.complete' }>;
 
 function isCompletionCommand(command: ButlerCommand): command is CompletionCommand {
@@ -1147,7 +1125,7 @@ function dependentPantryIndicesForCompletion(
 
 	const baselineDeductions = deductedPantryAmounts(baseline.pantry, targetRecipe, servings, now);
 	const dependent: number[] = [];
-	for (const [pantryId, indices] of candidatesByPantryId) {
+	for (const [, indices] of candidatesByPantryId) {
 		const withoutItem = simulateBefore(new Set(indices));
 		const withoutDeductions = deductedPantryAmounts(
 			withoutItem.pantry,
@@ -1241,20 +1219,6 @@ function formatLeftovers(count: number): string {
 	return `${count} leftover${count === 1 ? '' : 's'}`;
 }
 
-function completionDetails(
-	deductPantry: unknown,
-	leftoverServings: unknown,
-	servings: number | undefined
-): { previewLines: [string, string]; summarySuffix: string } {
-	const deduction = deductPantry === true ? 'Deducts pantry stock' : 'Pantry stock unchanged';
-	const leftovers =
-		clampLeftovers(typeof leftoverServings === 'number' ? leftoverServings : 0, servings) ?? 0;
-	return {
-		previewLines: [`Pantry deduction: ${deduction}`, `Leftover servings: ${leftovers}`],
-		summarySuffix: `${deduction} · ${formatLeftovers(leftovers)}`
-	};
-}
-
 function findInBatchOrKitchen<T extends { id: string }>(
 	id: string | undefined,
 	items: T[],
@@ -1282,204 +1246,6 @@ function findRecipeInKitchenBatch(
 
 function findMealInKitchenBatch(id: string | undefined, kitchen: AppState, batch: unknown[] = []) {
 	return findInBatchOrKitchen(id, kitchen.meals, batch, 'meal.upsert', 'meal');
-}
-
-function words(value: string): string {
-	return value.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[._-]/g, ' ');
-}
-
-/** Format a single Butler command into a human-readable read-only Details preview. */
-export function previewButlerCommand(
-	command: unknown,
-	kitchen: AppState,
-	batch: unknown[] = []
-): string {
-	function findBatchRecipe(id: string | undefined) {
-		if (!id) return undefined;
-		for (let i = batch.length - 1; i >= 0; i--) {
-			const entry = batch[i] as Record<string, unknown> | undefined;
-			const recipe =
-				entry?.type === 'recipe.upsert' ? (entry.recipe as AppState['recipes'][number]) : undefined;
-			if (recipe?.id === id) return recipe;
-		}
-		return kitchen.recipes.find((item) => item.id === id);
-	}
-
-	function findBatchMeal(id: string | undefined) {
-		if (!id) return undefined;
-		for (let i = batch.length - 1; i >= 0; i--) {
-			const entry = batch[i] as Record<string, unknown> | undefined;
-			const meal =
-				entry?.type === 'meal.upsert' ? (entry.meal as AppState['meals'][number]) : undefined;
-			if (meal?.id === id) return meal;
-		}
-		return kitchen.meals.find((item) => item.id === id);
-	}
-
-	function format(value: unknown, depth = 0): string {
-		if (Array.isArray(value))
-			return value.map((item, i) => `${i + 1}. ${format(item, depth)}`).join('\n');
-		if (value && typeof value === 'object')
-			return Object.entries(value)
-				.filter(([key]) => key !== 'type' && key !== 'id' && key !== 'image')
-				.map(([key, item]) => {
-					if (key === 'recipeId')
-						return `Recipe: ${findBatchRecipe(String(item))?.title ?? String(item)}`;
-					if (key === 'quantity' && typeof item === 'number')
-						return `${words(key)}: ${formatRecipeQuantity(item)}`;
-					return `${words(key)}: ${typeof item === 'object' ? '\n' : ''}${format(item, depth + 1)}`;
-				})
-				.join('\n');
-		return typeof value === 'boolean' ? (value ? 'Yes' : 'No') : String(value ?? '');
-	}
-
-	const record = command as Record<string, unknown> | undefined;
-	const type = record?.type;
-	if (type === 'recipe.complete' || type === 'meal.complete') {
-		const targetId = typeof record?.id === 'string' ? record.id : undefined;
-		const meal =
-			type === 'meal.complete' ? findMealInKitchenBatch(targetId, kitchen, batch) : undefined;
-		const recipe = findRecipeInKitchenBatch(
-			type === 'meal.complete' ? meal?.recipeId : targetId,
-			kitchen,
-			batch
-		);
-		const servings =
-			type === 'meal.complete'
-				? meal?.servings
-				: typeof record?.servings === 'number'
-					? record.servings
-					: recipe?.servings;
-		const detail =
-			type === 'meal.complete'
-				? meal
-					? `Meal: ${meal.slot} · ${meal.date} · ${meal.servings} servings`
-					: ''
-				: servings !== undefined
-					? `Servings: ${servings}`
-					: '';
-		return [
-			recipe?.title ?? (type === 'meal.complete' ? 'Meal' : 'Recipe'),
-			detail,
-			...completionDetails(record?.deductPantry, record?.leftoverServings, servings).previewLines
-		]
-			.filter(Boolean)
-			.join('\n');
-	}
-	if (type === 'meal.upsert' && record?.meal && typeof record.meal === 'object') {
-		const mealData = record.meal as Record<string, unknown>;
-		const existing =
-			typeof mealData.id === 'string'
-				? kitchen.meals.find((item) => item.id === mealData.id)
-				: undefined;
-		const recipeId = typeof mealData.recipeId === 'string' ? mealData.recipeId : undefined;
-		const noteText =
-			typeof mealData.note === 'string' ? mealData.note.trim() || undefined : undefined;
-		const recipeTitle = findBatchRecipe(recipeId)?.title;
-		const title = recipeTitle ?? noteText ?? 'Meal';
-		const servings = typeof mealData.servings === 'number' ? mealData.servings : undefined;
-		const requestedLeftovers =
-			typeof mealData.leftoverServings === 'number' ? mealData.leftoverServings : undefined;
-		const leftovers =
-			existing?.completedAt && recipeId
-				? clampLeftovers(requestedLeftovers ?? existing.leftoverServings, servings)
-				: undefined;
-		return [
-			title,
-			`Meal: ${String(mealData.slot ?? '')} · ${String(mealData.date ?? '')}${servings !== undefined ? ` · ${servings} servings` : ''}`,
-			recipeTitle && noteText ? `Note: ${noteText}` : '',
-			leftovers !== undefined ? `Leftover servings: ${leftovers}` : ''
-		]
-			.filter(Boolean)
-			.join('\n');
-	}
-	if (type === 'meal.delete') {
-		const mealId = typeof record?.id === 'string' ? record.id : undefined;
-		const meal = findBatchMeal(mealId);
-		const title = findBatchRecipe(meal?.recipeId)?.title ?? meal?.note ?? 'Meal';
-		return [title, meal ? `Meal: ${meal.slot} · ${meal.date}` : 'Remove from meal plan']
-			.filter(Boolean)
-			.join('\n');
-	}
-	if (type === 'meal.reopen') {
-		const mealId = typeof record?.id === 'string' ? record.id : undefined;
-		const meal = findMealInKitchenBatch(mealId, kitchen, batch);
-		const title = findRecipeInKitchenBatch(meal?.recipeId, kitchen, batch)?.title ?? 'Meal';
-		const restoresStock = Boolean(meal?.pantryDeductions?.length);
-		return [
-			title,
-			meal
-				? `Meal: ${meal.slot} · ${meal.date} · ${meal.servings} servings`
-				: 'Reopen planned meal',
-			restoresStock ? 'Pantry stock: Restored' : 'Pantry stock: Unchanged'
-		]
-			.filter(Boolean)
-			.join('\n');
-	}
-	if (type === 'recipe.duplicate') {
-		const recipeId = typeof record?.id === 'string' ? record.id : undefined;
-		const recipe = findBatchRecipe(recipeId);
-		const title = recipe?.title ?? 'Recipe';
-		const servings = typeof record?.servings === 'number' ? record.servings : recipe?.servings;
-		const scalingWarning = recipe ? validateDuplicateRecipeScaling(recipe, servings) : '';
-		return [
-			title,
-			'Action: Open a copy in the recipe editor',
-			servings !== undefined ? `Servings: ${servings}` : '',
-			scalingWarning ? `Note: ${scalingWarning}` : ''
-		]
-			.filter(Boolean)
-			.join('\n');
-	}
-	if (type === 'recipe.share') {
-		const recipeId = typeof record?.id === 'string' ? record.id : undefined;
-		const recipe = findBatchRecipe(recipeId);
-		const title = recipe?.title ?? 'Recipe';
-		const servings = typeof record?.servings === 'number' ? record.servings : recipe?.servings;
-		return [
-			title,
-			'Action: Share plain-text recipe',
-			servings !== undefined ? `Servings: ${servings}` : ''
-		]
-			.filter(Boolean)
-			.join('\n');
-	}
-	if (type === 'shopping.generate') {
-		const recipeId = typeof record?.recipeId === 'string' ? record.recipeId : undefined;
-		if (recipeId) {
-			const recipe = findBatchRecipe(recipeId);
-			const title = recipe?.title ?? recipeId;
-			const servings = typeof record?.servings === 'number' ? record.servings : recipe?.servings;
-			return [
-				'Shopping list',
-				`Recipe: ${title}`,
-				servings !== undefined ? `Servings: ${servings}` : ''
-			]
-				.filter(Boolean)
-				.join('\n');
-		}
-		const startDate = typeof record?.startDate === 'string' ? record.startDate : undefined;
-		const endDate = typeof record?.endDate === 'string' ? record.endDate : undefined;
-		const weekStart = typeof record?.weekStart === 'string' ? record.weekStart : undefined;
-		const rangeDetail =
-			startDate && endDate
-				? startDate === endDate
-					? `Dates: ${startDate}`
-					: `Dates: ${startDate} to ${endDate}`
-				: weekStart
-					? `Week of: ${weekStart}`
-					: 'Refresh from your meal plan and pantry';
-		return ['Shopping list', rangeDetail].join('\n');
-	}
-
-	const target = typeof record?.id === 'string' ? record.id : undefined;
-	const mealTarget = findBatchMeal(target);
-	const name =
-		findBatchRecipe(target)?.title ??
-		(mealTarget ? (findBatchRecipe(mealTarget.recipeId)?.title ?? mealTarget.note) : undefined) ??
-		kitchen.pantry.find((item) => item.id === target)?.name ??
-		kitchen.shopping.find((item) => item.id === target)?.name;
-	return [name, format(command)].filter(Boolean).join('\n') || 'Kitchen update';
 }
 
 function hasExistingRecord<T>(
@@ -1767,9 +1533,11 @@ function formatCommandDetail(
 					lookup.deletedShopping
 				);
 				const verb = exists ? 'Update shopping item' : 'Add shopping item';
+				const noteText = item.note ? cleanInline(item.note) : '';
 				return [
 					`${verb}: ${cleanInline(item.name)}`,
 					cleanInline(`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`),
+					noteText,
 					item.checked ? 'purchased' : ''
 				]
 					.filter(Boolean)
@@ -1984,10 +1752,17 @@ function describe(
 				lookup.proposedShopping,
 				lookup.deletedShopping
 			);
+			const noteText = item.note ? cleanInline(item.note) : '';
 			return {
 				label: exists ? 'Update item' : 'Add item',
 				title: item.name,
-				summary: `Shopping list · ${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`
+				summary: [
+					'Shopping list',
+					`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`,
+					noteText
+				]
+					.filter(Boolean)
+					.join(' · ')
 			};
 		}
 		case 'shopping.delete': {
