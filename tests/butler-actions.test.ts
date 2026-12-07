@@ -17,10 +17,8 @@ import { applyButlerCommands, resolvePantryUpsertTargetId } from '../src/lib/but
 import {
 	MAX_COMMAND_DETAIL_LENGTH,
 	buildButlerActions,
-	buildButlerHistory,
 	buildButlerUndoState,
 	formatButlerHistoryContent,
-	previewButlerCommand,
 	reconcileButlerUndoViews,
 	resolveButlerControlTarget
 } from '../src/lib/butler-actions.ts';
@@ -724,7 +722,7 @@ test('invalid command payloads fail validation', () => {
 	);
 });
 
-test('meal completion and leftover cards and previews show recipe title, deduction status, and leftover count', () => {
+test('meal completion and leftover cards show recipe title, deduction status, and leftover count', () => {
 	const kitchen = createInitialState();
 	const meal = kitchen.meals[0];
 	const recipe = kitchen.recipes.find((item) => item.id === meal.recipeId)!;
@@ -737,15 +735,6 @@ test('meal completion and leftover cards and previews show recipe title, deducti
 	assert.equal(deductAction.title, recipe.title);
 	assert.match(deductAction.summary, /Deducts pantry stock/);
 	assert.match(deductAction.summary, /0 leftovers/);
-	const deductPreview = previewButlerCommand(
-		deductAction.commands[0],
-		kitchen,
-		deductAction.commands
-	);
-	assert.match(deductPreview, new RegExp(recipe.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-	assert.match(deductPreview, /Pantry deduction: Deducts pantry stock/);
-	assert.match(deductPreview, /Leftover servings: 0/);
-	assert.doesNotMatch(deductPreview, /Kitchen update/);
 
 	const [skipAction] = buildButlerActions(
 		[{ type: 'meal.complete', id: meal.id, deductPantry: false, leftoverServings: 1 }],
@@ -754,11 +743,8 @@ test('meal completion and leftover cards and previews show recipe title, deducti
 	assert.equal(skipAction.title, recipe.title);
 	assert.match(skipAction.summary, /Pantry stock unchanged/);
 	assert.match(skipAction.summary, /1 leftover\b/);
-	const skipPreview = previewButlerCommand(skipAction.commands[0], kitchen, skipAction.commands);
-	assert.match(skipPreview, /Pantry deduction: Pantry stock unchanged/);
-	assert.match(skipPreview, /Leftover servings: 1/);
 
-	// Cooked meal leftover update card and preview show updated leftover count
+	// Cooked meal leftover update card shows updated leftover count
 	const cookedKitchen = structuredClone(kitchen);
 	cookedKitchen.meals[0] = {
 		...meal,
@@ -778,17 +764,6 @@ test('meal completion and leftover cards and previews show recipe title, deducti
 	assert.equal(leftoverAction.label, 'Update meal');
 	assert.equal(leftoverAction.title, recipe.title);
 	assert.match(leftoverAction.summary, /2 leftovers/);
-	const leftoverPreview = previewButlerCommand(
-		leftoverAction.commands[0],
-		cookedKitchen,
-		leftoverAction.commands
-	);
-	assert.match(leftoverPreview, /Leftover servings: 2/);
-
-	// Meal deletion preview also resolves the meal's recipe title instead of Kitchen update
-	const deletePreview = previewButlerCommand({ type: 'meal.delete', id: meal.id }, kitchen);
-	assert.match(deletePreview, new RegExp(recipe.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-	assert.doesNotMatch(deletePreview, /Kitchen update/);
 });
 
 test('recipe.upsert preserves optional prepTime and cookTime and summarizes hands-on plus total duration', () => {
@@ -1195,7 +1170,7 @@ test('recipe.upsert detail lines truncate verbose ingredient and step text clean
 	assert.equal(detail.includes('(+6 more)'), true);
 });
 
-test('buildButlerHistory splits [User applied] mutations from [User opened] UI/navigation actions and slices retry windows', () => {
+test('formatButlerHistoryContent splits [User applied] mutations from [User opened] UI/navigation actions', () => {
 	const kitchen = createInitialState();
 	const [pantryAction, navAction, signOutAction, dismissedAction] = buildButlerActions(
 		[
@@ -1229,34 +1204,6 @@ test('buildButlerHistory splits [User applied] mutations from [User opened] UI/n
 		actions: [{ ...pantryAction, status: 'pending' }]
 	});
 	assert.equal(pendingOnlyContent, 'Nothing clicked yet.');
-
-	const messages = Array.from({ length: 22 }, (_, index) =>
-		index % 2 === 0
-			? { role: 'user' as const, content: `Prompt ${index}` }
-			: {
-					role: 'assistant' as const,
-					content: `Reply ${index}`,
-					actions:
-						index === 19
-							? [{ ...pantryAction, status: 'applied' as const }]
-							: index === 21
-								? [{ ...navAction, status: 'applied' as const }]
-								: undefined
-				}
-	);
-	messages.push({ role: 'user', content: 'Failed trailing prompt' });
-
-	const normalHistory = buildButlerHistory(messages, false);
-	assert.equal(normalHistory.length, 20);
-	assert.equal(normalHistory[0].content, 'Reply 3');
-	assert.equal(normalHistory[18].content, 'Reply 21\n\n[User opened: Meal planner]');
-	assert.equal(normalHistory[19].content, 'Failed trailing prompt');
-
-	const retryHistory = buildButlerHistory(messages, true);
-	assert.equal(retryHistory.length, 20);
-	assert.equal(retryHistory[0].content, 'Prompt 2');
-	assert.equal(retryHistory[17].content, 'Reply 19\n\n[User applied: Sea Salt]');
-	assert.equal(retryHistory[19].content, 'Reply 21\n\n[User opened: Meal planner]');
 });
 
 test('buildButlerUndoState reverts command mutations while preserving inline pantry and shopping commits', () => {
@@ -1311,7 +1258,7 @@ test('buildButlerUndoState reverts command mutations while preserving inline pan
 	]);
 });
 
-test('recipe.duplicate and recipe.share build non-destructive action cards and previews without mutating kitchen state', () => {
+test('recipe.duplicate and recipe.share build non-destructive action cards without mutating kitchen state', () => {
 	const kitchen = createInitialState();
 	const snapshot = structuredClone(kitchen);
 	const first = kitchen.recipes[0];
@@ -1341,34 +1288,17 @@ test('recipe.duplicate and recipe.share build non-destructive action cards and p
 	assert.match(actions[1].details[0], /^Share recipe:/);
 	assert.doesNotMatch(actions[1].details[0], /Kitchen update/);
 
-	const duplicatePreview = previewButlerCommand(
-		actions[0].commands[0],
-		kitchen,
-		actions[0].commands
-	);
-	assert.match(duplicatePreview, /Action: Open a copy in the recipe editor/);
-	assert.match(duplicatePreview, /Servings: 6/);
-	assert.doesNotMatch(duplicatePreview, /Kitchen update/);
-
 	const bulkKitchen = structuredClone(kitchen);
 	bulkKitchen.recipes[0].servings = 1;
 	bulkKitchen.recipes[0].ingredients = [{ name: 'Water', quantity: 600_000, unit: 'g' }];
-	const overflowDuplicatePreview = previewButlerCommand(
-		{ type: 'recipe.duplicate', id: bulkKitchen.recipes[0].id, servings: 2 },
+	const [overflowDuplicateAction] = buildButlerActions(
+		[{ type: 'recipe.duplicate', id: bulkKitchen.recipes[0].id, servings: 2 }],
 		bulkKitchen
 	);
 	assert.match(
-		overflowDuplicatePreview,
+		overflowDuplicateAction.details[0],
 		/Note: Scaling "Water" to 2 servings produces 1,200,000 g/
 	);
-
-	const shareDefaultPreview = previewButlerCommand(
-		{ type: 'recipe.share', id: second.id },
-		kitchen
-	);
-	assert.match(shareDefaultPreview, /Action: Share plain-text recipe/);
-	assert.match(shareDefaultPreview, new RegExp(`Servings: ${second.servings}`));
-	assert.doesNotMatch(shareDefaultPreview, /Kitchen update/);
 
 	// Non-mutating duplicate/share effects do not get absorbed into shopping.generate plan mutations
 	const withShoppingRefresh = buildButlerActions(
@@ -1381,7 +1311,7 @@ test('recipe.duplicate and recipe.share build non-destructive action cards and p
 	assert.equal(withShoppingRefresh.length, 2);
 });
 
-test('shopping.generate cards and previews summarize multi-day ranges, single-day spans, legacy weeks, and default refreshes', () => {
+test('shopping.generate cards summarize multi-day ranges, single-day spans, legacy weeks, and default refreshes', () => {
 	const kitchen = createInitialState();
 
 	const [rangeAction] = buildButlerActions(
@@ -1395,10 +1325,6 @@ test('shopping.generate cards and previews summarize multi-day ranges, single-da
 		rangeAction.details[0],
 		'Update shopping list: 2026-10-24 to 2026-10-29 · refresh from meal plan and pantry'
 	);
-	assert.equal(
-		previewButlerCommand(rangeAction.commands[0], kitchen, rangeAction.commands),
-		'Shopping list\nDates: 2026-10-24 to 2026-10-29'
-	);
 
 	const [singleDayAction] = buildButlerActions(
 		[{ type: 'shopping.generate', startDate: '2026-10-24', endDate: '2026-10-24' }],
@@ -1408,10 +1334,6 @@ test('shopping.generate cards and previews summarize multi-day ranges, single-da
 	assert.equal(
 		singleDayAction.details[0],
 		'Update shopping list: Meals on 2026-10-24 · refresh from meal plan and pantry'
-	);
-	assert.equal(
-		previewButlerCommand(singleDayAction.commands[0], kitchen, singleDayAction.commands),
-		'Shopping list\nDates: 2026-10-24'
 	);
 
 	const [weekAction] = buildButlerActions(
@@ -1423,10 +1345,6 @@ test('shopping.generate cards and previews summarize multi-day ranges, single-da
 		weekAction.details[0],
 		'Update shopping list: Week of 2026-10-19 · refresh from meal plan and pantry'
 	);
-	assert.equal(
-		previewButlerCommand(weekAction.commands[0], kitchen, weekAction.commands),
-		'Shopping list\nWeek of: 2026-10-19'
-	);
 
 	const [defaultAction] = buildButlerActions([{ type: 'shopping.generate' }], kitchen);
 	assert.equal(defaultAction.summary, 'Refresh from your meal plan and pantry.');
@@ -1434,13 +1352,9 @@ test('shopping.generate cards and previews summarize multi-day ranges, single-da
 		defaultAction.details[0],
 		'Update shopping list: Current week · refresh from meal plan and pantry'
 	);
-	assert.equal(
-		previewButlerCommand(defaultAction.commands[0], kitchen, defaultAction.commands),
-		'Shopping list\nRefresh from your meal plan and pantry'
-	);
 });
 
-test('pantry and shopping action summaries and previews format 6-decimal quantities while preserving stored values', () => {
+test('pantry and shopping action summaries and details format 6-decimal quantities while preserving stored values', () => {
 	const kitchen = createInitialState();
 	const actions = buildButlerActions(
 		[
@@ -1509,10 +1423,6 @@ test('pantry and shopping action summaries and previews format 6-decimal quantit
 	assert.match(actions[2].details[0], /0\.0025 tsp/);
 	assert.equal(actions[4].summary, 'Shopping list · 1.67');
 
-	assert.match(previewButlerCommand(actions[0].commands[0], kitchen), /quantity: 0\.33\b/);
-	assert.doesNotMatch(previewButlerCommand(actions[0].commands[0], kitchen), /0\.333333/);
-	assert.match(previewButlerCommand(actions[2].commands[0], kitchen), /quantity: 0\.0025\b/);
-
 	let updated = kitchen;
 	for (const action of actions) updated = applyButlerCommands(updated, action.commands).state;
 	assert.equal(updated.pantry.find((item) => item.id === 'pantry-oil')?.quantity, 0.333333);
@@ -1538,11 +1448,6 @@ test('recipe.complete and cook-mode recipe.open produce clear action cards and g
 	assert.equal(single.title, 'Tomato butter beans with garlicky toast');
 	assert.equal(single.summary, '4 servings · Deducts pantry stock · 1 leftover');
 	assert.equal(single.destructive, false);
-	const singlePreview = previewButlerCommand(single.commands[0], kitchen, single.commands);
-	assert.match(singlePreview, /Tomato butter beans with garlicky toast/);
-	assert.match(singlePreview, /Servings: 4/);
-	assert.match(singlePreview, /Pantry deduction: Deducts pantry stock/);
-	assert.match(singlePreview, /Leftover servings: 1/);
 
 	const ungroupedWithoutDeduction = buildButlerActions(
 		[
@@ -1566,13 +1471,6 @@ test('recipe.complete and cook-mode recipe.open produce clear action cards and g
 		ungroupedWithoutDeduction[1].summary,
 		'2 servings · Pantry stock unchanged · 0 leftovers'
 	);
-	const skipPreview = previewButlerCommand(
-		ungroupedWithoutDeduction[1].commands[0],
-		kitchen,
-		ungroupedWithoutDeduction[1].commands
-	);
-	assert.match(skipPreview, /Pantry deduction: Pantry stock unchanged/);
-	assert.match(skipPreview, /Leftover servings: 0/);
 
 	const [openCook] = buildButlerActions(
 		[{ type: 'recipe.open', id: 'tomato-butter-beans', mode: 'cook' }],
@@ -3143,7 +3041,7 @@ test('generated range:* shopping removals group with covering meal mutations wit
 	);
 });
 
-test('meal.reopen formats action cards and previews, groups with recipe updates, and updates simulated state', () => {
+test('meal.reopen formats action cards, groups with recipe updates, and updates simulated state', () => {
 	const now = new Date('2026-10-23T18:00:00Z');
 	const base = createInitialState();
 	const meal = base.meals[0]!;
@@ -3159,12 +3057,6 @@ test('meal.reopen formats action cards and previews, groups with recipe updates,
 	assert.equal(single.title, recipe.title);
 	assert.equal(single.summary, `${meal.slot} · ${meal.date} · Pantry stock unchanged`);
 	assert.equal(single.destructive, false);
-
-	const preview = previewButlerCommand(single.commands[0], cookedKitchen, single.commands);
-	assert.equal(
-		preview,
-		`${recipe.title}\nMeal: ${meal.slot} · ${meal.date} · ${meal.servings} servings\nPantry stock: Unchanged`
-	);
 
 	// Joins with recipe.upsert touching the meal's recipe
 	const groupedWithRecipe = buildButlerActions(
@@ -3263,10 +3155,6 @@ test('recipe-scoped shopping.generate groups under recipe:<id> and formats recip
 		scaledAction.details[0],
 		'Update shopping list: Herb Risotto · 6 servings · refresh from recipe and pantry'
 	);
-	assert.equal(
-		previewButlerCommand(scaledAction.commands[0], kitchen, scaledAction.commands),
-		'Shopping list\nRecipe: Herb Risotto\nServings: 6'
-	);
 
 	const [defaultServingsAction] = buildButlerActions(
 		[{ type: 'shopping.generate', recipeId: 'herb-risotto' }],
@@ -3274,12 +3162,8 @@ test('recipe-scoped shopping.generate groups under recipe:<id> and formats recip
 	);
 	assert.equal(defaultServingsAction.summary, 'Herb Risotto · 2 servings');
 	assert.equal(
-		previewButlerCommand(
-			defaultServingsAction.commands[0],
-			kitchen,
-			defaultServingsAction.commands
-		),
-		'Shopping list\nRecipe: Herb Risotto\nServings: 2'
+		defaultServingsAction.details[0],
+		'Update shopping list: Herb Risotto · 2 servings · refresh from recipe and pantry'
 	);
 
 	// Stays isolated from meal-plan shopping.generate and unrelated meal mutations
@@ -3391,7 +3275,7 @@ test('applied recipe.upsert cards render disambiguated Open recipe buttons next 
 	assert.equal(openButtons[1][2].trim(), 'Open recipe');
 });
 
-test('buildButlerActions and previewButlerCommand format note-only meal.upsert and meal.delete cards cleanly', () => {
+test('buildButlerActions formats note-only meal.upsert and meal.delete cards cleanly', () => {
 	const now = new Date('2026-12-06T12:00:00Z');
 	const kitchen = createNewUserState();
 	const upsertCmd = {
@@ -3408,10 +3292,7 @@ test('buildButlerActions and previewButlerCommand format note-only meal.upsert a
 	assert.equal(planCard.label, 'Schedule note');
 	assert.equal(planCard.title, 'Thai takeout');
 	assert.equal(planCard.summary, 'Dinner · 2026-12-08');
-	assert.equal(
-		previewButlerCommand(upsertCmd, kitchen, [upsertCmd]),
-		'Thai takeout\nMeal: Dinner · 2026-12-08'
-	);
+	assert.equal(planCard.details[0], 'Schedule note: Thai takeout · Dinner · 2026-12-08');
 
 	const withNote = applyButlerCommands(kitchen, [upsertCmd], now).state;
 	const updateCmd = {
