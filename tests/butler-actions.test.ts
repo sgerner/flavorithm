@@ -3355,7 +3355,7 @@ test('buildButlerActions formats note-only meal.upsert and meal.delete cards cle
 	assert.equal(deleteCard.summary, 'Dinner · 2026-12-08');
 });
 
-test('buildButlerActions format recipe.tag batch/single cards and preferences.update pinnedTags summaries', () => {
+test('buildButlerActions formats recipe.tag batch/single cards and preferences.update pinnedTags summaries', () => {
 	const now = new Date('2026-12-06T12:00:00Z');
 	const kitchen = createInitialState();
 	const first = kitchen.recipes[0]!;
@@ -3371,6 +3371,7 @@ test('buildButlerActions format recipe.tag batch/single cards and preferences.up
 	assert.equal(singleCard.label, 'Tag recipe');
 	assert.equal(singleCard.title, first.title);
 	assert.match(singleCard.summary ?? '', /\+weeknight, \+high-protein/);
+	assert.match(singleCard.details[0] ?? '', /\+weeknight, \+high-protein/);
 
 	const pairTagCmd = {
 		type: 'recipe.tag' as const,
@@ -3383,6 +3384,10 @@ test('buildButlerActions format recipe.tag batch/single cards and preferences.up
 	assert.equal(pairCard.title, `${first.title} and ${second.title}`);
 	assert.match(pairCard.summary ?? '', /\+meal-prep/);
 	assert.match(pairCard.summary ?? '', /-quick/);
+	assert.match(
+		pairCard.details[0] ?? '',
+		new RegExp(first.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+	);
 
 	const batchTagCmd = {
 		type: 'recipe.tag' as const,

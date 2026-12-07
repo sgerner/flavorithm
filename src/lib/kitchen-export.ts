@@ -1,8 +1,8 @@
 import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { createNewUserState } from '#lib/data.ts';
-import { normalizePinnedTags } from '#lib/recipe-draft.ts';
 import { MAX_RECIPES } from '#lib/domain.ts';
 import { sanitizeKitchenState as normalizeClientKitchenState } from '#lib/guest-storage.ts';
+import { normalizePinnedTags } from '#lib/recipe-draft.ts';
 import {
 	IDENTITY_MISMATCH_CODE,
 	identityHeaders,
