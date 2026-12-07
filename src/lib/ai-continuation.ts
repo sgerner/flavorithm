@@ -17,13 +17,14 @@ export type PendingAIContinuation =
 			kind: 'butler';
 			prompt: string;
 			recipeId?: string;
+			mealId?: string | null;
 			servings?: number;
 			baseServings?: number;
 			fromMeal?: boolean;
 			tab?: 'recipe' | 'nutrition';
 	  }
 	| { kind: 'scan'; returnToPantryModal?: boolean }
-	| { kind: 'nutrition'; recipeId: string; servings?: number }
+	| { kind: 'nutrition'; recipeId: string; mealId?: string | null; servings?: number }
 	| { kind: 'search'; query: string };
 
 export type ChatGPTConnectionStatus = {

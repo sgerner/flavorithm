@@ -91,6 +91,9 @@
 		formatMealPlanIcs,
 		formatMealPlanShareText,
 		formatPickerSlotSubtitle,
+		formatPlannedCookOptionLabel,
+		formatPlannedCookSubject,
+		formatScheduledMealContext,
 		hasPlannerMealCapacity,
 		isPastPlannerDate,
 		isPastPlannerWeek,
@@ -1285,7 +1288,8 @@
 	function openRecipeDetail(
 		id: string | null,
 		servings?: number,
-		tab: 'recipe' | 'nutrition' = 'recipe'
+		tab: 'recipe' | 'nutrition' = 'recipe',
+		mealId?: string | null
 	) {
 		if (id) {
 			detailBadgeClosing = false;
@@ -1295,6 +1299,7 @@
 		else if (!id) detailReturnFocus = null;
 		if (id) void loadModal('recipeDetail');
 		selectedMealServings = id ? servings : undefined;
+		selectedMealId = id ? (mealId ?? null) : null;
 		selectedDetailTab = id ? tab : 'recipe';
 		selectedId = id;
 	}
@@ -1378,6 +1383,7 @@
 			cancelNutrition(true);
 			detailReturnFocus = null;
 			selectedId = cleared.selectedId;
+			selectedMealId = cleared.selectedMealId;
 			selectedMealServings = cleared.selectedMealServings;
 			selectedDetailTab = 'recipe';
 			focusCookedRecipeRating = false;
@@ -1427,6 +1433,7 @@
 		if (selectedId && !byId.has(selectedId)) {
 			detailReturnFocus = null;
 			selectedId = null;
+			selectedMealId = null;
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
 		}
@@ -3467,6 +3474,7 @@
 		if (selectedId && !recipesById.has(selectedId)) {
 			detailReturnFocus = null;
 			selectedId = null;
+			selectedMealId = null;
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
 		}
@@ -6462,6 +6470,7 @@
 					: null;
 				if (recipe) {
 					pinnedButlerRecipeId = recipe.id;
+					resumeSelectedMealId = continuation.mealId ?? null;
 					resumeSelectedServings = continuation.servings;
 					pinnedButlerBaseServings = continuation.baseServings ?? recipe.servings;
 					pinnedButlerFromMeal = Boolean(continuation.fromMeal);
@@ -6470,6 +6479,7 @@
 					detailReturnFocus = null;
 					clearPinnedButlerRecipe();
 				}
+				selectedMealId = null;
 				selectedMealServings = undefined;
 				selectedDetailTab = 'recipe';
 				selectedId = null;
@@ -6485,6 +6495,12 @@
 				break;
 			case 'nutrition': {
 				const recipe = kitchen.recipes.find((item) => item.id === continuation.recipeId) ?? null;
+				selectedMealId =
+					recipe &&
+					continuation.mealId &&
+					kitchen.meals.some((m) => m.id === continuation.mealId && m.recipeId === recipe.id)
+						? continuation.mealId
+						: null;
 				selectedMealServings = recipe ? continuation.servings : undefined;
 				selectedDetailTab = recipe ? 'nutrition' : 'recipe';
 				if (!recipe) detailReturnFocus = null;
@@ -6523,6 +6539,12 @@
 					? (recipesById.get(continuation.recipeId) ?? null)
 					: null;
 				clearPinnedButlerRecipe();
+				selectedMealId =
+					recipe &&
+					continuation.mealId &&
+					kitchen.meals.some((m) => m.id === continuation.mealId && m.recipeId === recipe.id)
+						? continuation.mealId
+						: null;
 				selectedMealServings = recipe
 					? resolveRestoredButlerServings(
 							recipe,
@@ -6544,6 +6566,12 @@
 				break;
 			case 'nutrition': {
 				const recipe = kitchen.recipes.find((item) => item.id === continuation.recipeId) ?? null;
+				selectedMealId =
+					recipe &&
+					continuation.mealId &&
+					kitchen.meals.some((m) => m.id === continuation.mealId && m.recipeId === recipe.id)
+						? continuation.mealId
+						: null;
 				selectedMealServings = recipe ? continuation.servings : undefined;
 				selectedDetailTab = recipe ? 'nutrition' : 'recipe';
 				if (!recipe) detailReturnFocus = null;
@@ -6786,17 +6814,54 @@
 		openRecipeDetail(recipe.id, servings);
 		focusCookedRecipeRating = focusRating;
 	}
+	let selectedMealId = $state<string | null>(null);
 	let selectedMealServings = $state<number | undefined>();
 	let pinnedButlerRecipeId = $state<string | undefined>();
+	let resumeSelectedMealId = $state<string | null>(null);
 	let resumeSelectedServings = $state<number | undefined>();
 	let pinnedButlerBaseServings = $state<number | undefined>();
 	let pinnedButlerFromMeal = $state(false);
 	let resumeSelectedDetailTab = $state<'recipe' | 'nutrition'>('recipe');
+	let selectedMeal = $derived.by(() => {
+		if (!selected || !selectedMealId) return null;
+		const meal = kitchen.meals.find((item) => item.id === selectedMealId);
+		if (!meal || meal.recipeId !== selected.id) return null;
+		return meal;
+	});
+	let selectedMealDetail = $derived.by(() => {
+		if (!selected || !selectedMeal) return null;
+		const cookedDate = selectedMeal.completedAt
+			? formatCompletedDate(selectedMeal.completedAt, cookedBadgeFormatter, '')
+			: '';
+		const reopenable = canReopenMeal(selectedMeal);
+		return {
+			label: formatScheduledMealContext(
+				selectedMeal.date,
+				selectedMeal.slot,
+				selectedMeal.servings,
+				dateKey(currentCalendarNow())
+			),
+			cookedLabel: selectedMeal.completedAt
+				? cookedDate
+					? `Cooked ${cookedDate}`
+					: 'Cooked'
+				: undefined,
+			canReopen: reopenable,
+			reopenLabel: reopenable
+				? prefixSafeLabel(
+						'Reopen',
+						normalizeLabelPart(selected.title) || 'Untitled recipe',
+						`${selectedMeal.slot} ${selectedMeal.date}`
+					)
+				: undefined
+		};
+	});
 	let activeButlerRecipe = $derived(
 		pinnedButlerRecipeId ? (recipesById.get(pinnedButlerRecipeId) ?? null) : null
 	);
 	function clearPinnedButlerRecipe() {
 		pinnedButlerRecipeId = undefined;
+		resumeSelectedMealId = null;
 		resumeSelectedServings = undefined;
 		pinnedButlerBaseServings = undefined;
 		pinnedButlerFromMeal = false;
@@ -6821,10 +6886,12 @@
 	function askBasilFromRecipe(recipe: Recipe, servings: number) {
 		cancelNutrition(true);
 		pinnedButlerRecipeId = recipe.id;
+		resumeSelectedMealId = selectedMealId;
 		resumeSelectedServings = servings;
 		pinnedButlerBaseServings = recipe.servings;
 		pinnedButlerFromMeal = selectedMealServings !== undefined;
 		resumeSelectedDetailTab = selectedDetailTab;
+		selectedMealId = null;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
 		selectedId = null;
@@ -6833,6 +6900,7 @@
 	function restorePinnedButlerRecipe() {
 		if (!pinnedButlerRecipeId) return;
 		const targetId = pinnedButlerRecipeId;
+		const targetMealId = resumeSelectedMealId;
 		const targetServings = resumeSelectedServings;
 		const baseServings = pinnedButlerBaseServings;
 		const fromMeal = pinnedButlerFromMeal;
@@ -6844,6 +6912,10 @@
 			if (!selectedId) detailReturnFocus = null;
 			return;
 		}
+		selectedMealId =
+			targetMealId && kitchen.meals.some((m) => m.id === targetMealId && m.recipeId === recipe.id)
+				? targetMealId
+				: null;
 		selectedMealServings = resolveRestoredButlerServings(
 			recipe,
 			targetServings,
@@ -6887,6 +6959,7 @@
 		}
 		commitInlineEdits();
 		const continuationRecipeId = selected?.id ?? activeButlerRecipe?.id;
+		const continuationMealId = selected ? selectedMealId : resumeSelectedMealId;
 		const continuationServings = selected ? selectedMealServings : resumeSelectedServings;
 		const continuationBaseServings = selected ? selected.servings : pinnedButlerBaseServings;
 		const continuationFromMeal = selected
@@ -6899,6 +6972,7 @@
 			...(continuationRecipeId
 				? {
 						recipeId: continuationRecipeId,
+						...(continuationMealId ? { mealId: continuationMealId } : {}),
 						servings: continuationServings,
 						baseServings: continuationBaseServings,
 						fromMeal: continuationFromMeal,
@@ -6908,6 +6982,7 @@
 		};
 		const handoffButlerToSetup = () => {
 			clearPinnedButlerRecipe();
+			selectedMealId = null;
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
 			selectedId = null;
@@ -7057,6 +7132,7 @@
 				navigate(effect.page);
 			} else if (effect.type === 'recipe.open') {
 				const wasPinnedSameRecipe = effect.id === pinnedButlerRecipeId;
+				const savedMealId = resumeSelectedMealId;
 				const savedServings = resumeSelectedServings;
 				const savedBaseServings = pinnedButlerBaseServings;
 				const savedFromMeal = pinnedButlerFromMeal;
@@ -7095,6 +7171,12 @@
 							: undefined;
 					if (recipe) {
 						if (!selected && !wasPinnedSameRecipe) detailReturnFocus = activeFocusedElement();
+						selectedMealId =
+							wasPinnedSameRecipe &&
+							savedMealId &&
+							kitchen.meals.some((m) => m.id === savedMealId && m.recipeId === recipe.id)
+								? savedMealId
+								: null;
 						selectedMealServings = restoredServings;
 						selectedDetailTab = 'recipe';
 						selectedId = recipe.id;
@@ -7801,6 +7883,7 @@
 			const returnTarget = editorReturnFocus;
 			closeRecipeEditor();
 			if (!selectedId) detailReturnFocus = returnTarget;
+			selectedMealId = null;
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
 			selectedId = saved.id;
@@ -8261,21 +8344,21 @@
 		expectedDate: string,
 		expectedSlot: string
 	): { meal?: Meal; error: string } {
-		const slotLabel = (expectedSlot.trim() || 'meal').toLowerCase();
+		const subject = formatPlannedCookSubject(expectedSlot, expectedDate, dateKey(new Date()));
 		if (!targetMealId) {
 			return {
-				error: `Today’s planned ${slotLabel} is no longer available. Uncheck this option to log an unscheduled cook instead.`
+				error: `${subject} is no longer available. Uncheck this option to log an unscheduled cook instead.`
 			};
 		}
 		const target = meals.find((item) => item.id === targetMealId);
 		if (!target) {
 			return {
-				error: `Today’s planned ${slotLabel} was deleted. Uncheck this option to log an unscheduled cook instead.`
+				error: `${subject} was deleted. Uncheck this option to log an unscheduled cook instead.`
 			};
 		}
 		if (target.completedAt) {
 			return {
-				error: `Today’s planned ${slotLabel} was already marked cooked. Uncheck this option to log a separate unscheduled cook, and review pantry deduction before saving.`
+				error: `${subject} was already marked cooked. Uncheck this option to log a separate unscheduled cook, and review pantry deduction before saving.`
 			};
 		}
 		if (
@@ -8284,7 +8367,7 @@
 			(expectedSlot && target.slot !== expectedSlot)
 		) {
 			return {
-				error: `Today’s planned ${slotLabel} was moved. Uncheck this option to log an unscheduled cook instead.`
+				error: `${subject} was moved. Uncheck this option to log an unscheduled cook instead.`
 			};
 		}
 		return { meal: target, error: '' };
@@ -8333,6 +8416,7 @@
 		if (closingSelected) {
 			detailReturnFocus = null;
 			selectedId = null;
+			selectedMealId = null;
 			selectedMealServings = undefined;
 			selectedDetailTab = 'recipe';
 		}
@@ -8419,7 +8503,7 @@
 	function openShoppingAttributionRecipe(dish: ShoppingDishLink) {
 		commitInlineEdits();
 		if (!recipesById.has(dish.id)) return;
-		openRecipeDetail(dish.id, dish.servings);
+		openRecipeDetail(dish.id, dish.servings, 'recipe', dish.mealId ?? null);
 	}
 	function commitInlineEdits() {
 		if (pantryDraft) void savePantryEdit(false);
@@ -9235,17 +9319,25 @@
 		const normalizedServings = isValidServings(servings)
 			? servings
 			: Math.min(MAX_SERVINGS, Math.max(1, Math.round(recipe.servings || 1)));
+		const boundMeal =
+			selectedMealId && selectedId === recipe.id
+				? kitchen.meals.find(
+						(item) => item.id === selectedMealId && item.recipeId === recipe.id && !item.completedAt
+					)
+				: undefined;
 		const todayDate = dateKey(new Date());
-		const todaysMeal = kitchen.meals.find(
-			(item) => item.recipeId === recipe.id && !item.completedAt && item.date === todayDate
-		);
+		const plannedMeal =
+			boundMeal ??
+			kitchen.meals.find(
+				(item) => item.recipeId === recipe.id && !item.completedAt && item.date === todayDate
+			);
 		resetMealDialogState();
 		cookingRecipeId = recipe.id;
 		cookingServings = normalizedServings;
-		plannedCookMealId = todaysMeal?.id ?? '';
-		plannedCookMealDate = todaysMeal?.date ?? '';
-		plannedCookMealSlot = todaysMeal?.slot ?? '';
-		completeTodaysPlan = Boolean(todaysMeal);
+		plannedCookMealId = plannedMeal?.id ?? '';
+		plannedCookMealDate = plannedMeal?.date ?? '';
+		plannedCookMealSlot = plannedMeal?.slot ?? '';
+		completeTodaysPlan = Boolean(plannedMeal);
 		deductPantry = false;
 		leftoverServings = 0;
 		formSubmitted = false;
@@ -9378,6 +9470,11 @@
 		const recipe = recipesById.get(recipeId);
 		if (recipe) {
 			if (!selectedId) detailReturnFocus = returnTarget;
+			selectedMealId = mealToComplete
+				? mealToComplete.id
+				: selectedId === recipe.id
+					? selectedMealId
+					: null;
 			selectedMealServings = targetServings;
 			selectedDetailTab = 'recipe';
 			selectedId = recipe.id;
@@ -9991,11 +10088,13 @@
 		if (!requireActiveHouseholdSession()) return;
 		if (!selected || nutritionBusy) return;
 		const targetId = selected.id;
+		const targetMealId = selectedMealId;
 		const targetServings = selectedMealServings;
 		selectedDetailTab = 'nutrition';
 		const continuation: PendingAIContinuation = {
 			kind: 'nutrition',
 			recipeId: targetId,
+			...(targetMealId ? { mealId: targetMealId } : {}),
 			servings: targetServings
 		};
 		const reservedAttempt = nutritionWorkflow.reserve();
@@ -10383,6 +10482,7 @@
 			editingRecipe,
 			editingRecipeMode,
 			selectedId,
+			selectedMealId,
 			selectedMealServings,
 			butlerOpen,
 			mobileNav,
@@ -10803,6 +10903,7 @@
 		openModal('');
 		void loadModal('recipeDetail');
 		detailReturnFocus = returnTarget;
+		selectedMealId = null;
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
 		selectedId = applied.saved.id;
@@ -13124,7 +13225,8 @@
 															use:recipeCover={recipe}
 															onpointerenter={() => warmModal('recipeDetail')}
 															onfocusin={() => warmModal('recipeDetail')}
-															onclick={() => openRecipeDetail(recipe.id, meal.servings)}
+															onclick={() =>
+																openRecipeDetail(recipe.id, meal.servings, 'recipe', meal.id)}
 															>{#if !mobileCalendar}<img
 																	src={recipe.image || recipePlaceholder(recipe)}
 																	alt=""
@@ -13395,6 +13497,10 @@
 				{householdTags}
 				onUpdateTags={(nextTags) => updateRecipeTagsInline(selected!, nextTags)}
 				initialServings={selectedMealServings ?? selected.servings}
+				scheduledMeal={selectedMealDetail}
+				onreopen={selectedMeal && canReopenMeal(selectedMeal)
+					? () => reopenCookedMeal(selectedMeal!)
+					: undefined}
 				returnFocus={() => (detailBadgeClosing ? null : (detailReturnFocus ?? undefined))}
 				fallbackFocus={resolveRecipeDetailFallbackFocus}
 				focusRating={focusCookedRecipeRating}
@@ -14801,13 +14907,36 @@
 				: undefined}
 			{@const targetRecipeId = cookingMeal?.recipeId ?? cookingRecipeId}
 			{@const cookingRecipe = targetRecipeId ? recipesById.get(targetRecipeId) : undefined}
-			{@const plannedCookSlotLabel = (plannedCookMealSlot.trim() || 'meal').toLowerCase()}
 			{@const displayCookServings =
 				typeof cookingServings === 'number' && isValidServings(cookingServings)
 					? cookingServings
 					: (cookingMeal?.servings ?? cookingRecipe?.servings ?? 1)}
+			{@const cookTodayKey = dateKey(currentCalendarNow())}
+			{@const cookScheduledContext = cookingMeal
+				? formatScheduledMealContext(
+						cookingMeal.date,
+						cookingMeal.slot,
+						displayCookServings,
+						cookTodayKey
+					)
+				: (plannedCookMealId || completeTodaysPlan) && plannedCookMealDate
+					? formatScheduledMealContext(
+							plannedCookMealDate,
+							plannedCookMealSlot,
+							displayCookServings,
+							cookTodayKey
+						)
+					: ''}
+			{@const plannedCookOptionLabel = formatPlannedCookOptionLabel(
+				plannedCookMealSlot,
+				plannedCookMealDate,
+				cookTodayKey
+			)}
 			<h2>Mark meal cooked</h2>
 			<p class="muted">{cookingRecipe?.title}</p>
+			{#if cookScheduledContext}<p class="muted cook-scheduled-context">
+					{cookScheduledContext}
+				</p>{/if}
 			<form novalidate bind:this={dialogFormEl} onsubmit={markMealCooked}>
 				<FormField
 					id="cook-servings"
@@ -14840,8 +14969,7 @@
 							aria-invalid={cookPlanError ? 'true' : 'false'}
 							bind:checked={() => completeTodaysPlan, setCompleteTodaysPlan}
 						/><span
-							><b>Complete today’s planned {plannedCookSlotLabel}</b><small
-								id="cook-todays-plan-help"
+							><b>{plannedCookOptionLabel}</b><small id="cook-todays-plan-help"
 								>Marks your scheduled meal cooked instead of adding a duplicate history entry.</small
 							></span
 						></label
@@ -15546,6 +15674,10 @@
 	.history-more {
 		margin-top: 16px;
 		min-height: 44px;
+	}
+	.cook-scheduled-context {
+		margin: -10px 0 18px;
+		font-size: 13px;
 	}
 	.cook-option {
 		display: flex;

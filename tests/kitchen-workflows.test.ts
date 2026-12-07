@@ -7317,8 +7317,8 @@ test('deriveShoppingItemAttribution, listShoppingSourceScopes, and source filter
 			dateLabel: 'Dec 7 to 13',
 			label: 'Meal plan · Dec 7 to 13 · From Lemon chickpea orzo, Garlic greens',
 			dishes: [
-				{ id: 'r-orzo', title: 'Lemon chickpea orzo', servings: 3 },
-				{ id: 'r-greens', title: 'Garlic greens', servings: 4 }
+				{ id: 'r-orzo', title: 'Lemon chickpea orzo', servings: 3, mealId: 'm-early' },
+				{ id: 'r-greens', title: 'Garlic greens', servings: 4, mealId: 'm-late' }
 			]
 		}
 	);
@@ -7328,6 +7328,16 @@ test('deriveShoppingItemAttribution, listShoppingSourceScopes, and source filter
 		),
 		['r-orzo', 'r-greens']
 	);
+
+	// Two active meals sharing a recipe at identical servings keep uniform servings but omit mealId
+	const sameServingsMeals: Meal[] = [
+		{ id: 'm-dup-1', date: '2026-12-07', slot: 'Lunch', recipeId: orzo.id, servings: 2 },
+		{ id: 'm-dup-2', date: '2026-12-08', slot: 'Dinner', recipeId: orzo.id, servings: 2 }
+	];
+	const sameServingsAttr = deriveShoppingItemAttribution(items[4]!, recipesById, sameServingsMeals);
+	assert.deepEqual(sameServingsAttr.dishes, [
+		{ id: 'r-orzo', title: 'Lemon chickpea orzo', servings: 2 }
+	]);
 
 	// 4. Inline-renamed row, checked weekly row, and cooked-meal week all fall back cleanly to Meal plan · <span>
 	for (const fallbackItem of [items[6]!, items[7]!, items[9]!]) {

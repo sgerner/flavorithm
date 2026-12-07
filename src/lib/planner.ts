@@ -966,3 +966,54 @@ export function formatPickerSlotSubtitle(slot: string, date: string): string {
 	const formattedDate = parsed ? pickerSlotDayFormatter.format(parsed) : date.trim();
 	return formattedDate ? `Planning ${cleanSlot} · ${formattedDate}` : `Planning ${cleanSlot}`;
 }
+
+/** Format a calendar key as `<Weekday, Mon D>` (e.g. `Tue, Dec 8`), falling back to the trimmed key. */
+export function formatPlannedMealDate(date: string): string {
+	const trimmed = date.trim();
+	const parsed = parseExactCalendarKeyUtcNoon(trimmed);
+	return parsed ? pickerSlotDayFormatter.format(parsed) : trimmed;
+}
+
+/** Format the `#cook-todays-plan` checkbox label, preserving today's wording when `date === todayDate`. */
+export function formatPlannedCookOptionLabel(
+	slot: string,
+	date: string,
+	todayDate: string
+): string {
+	const slotLabel = (slot.trim() || 'meal').toLowerCase();
+	const trimmedDate = date.trim();
+	if (!trimmedDate || trimmedDate === todayDate.trim()) {
+		return `Complete today’s planned ${slotLabel}`;
+	}
+	return `Complete planned ${slotLabel} for ${formatPlannedMealDate(trimmedDate)}`;
+}
+
+/** Format the subject phrase used in `validatePlannedCookTarget` errors, preserving today's wording. */
+export function formatPlannedCookSubject(slot: string, date: string, todayDate: string): string {
+	const slotLabel = (slot.trim() || 'meal').toLowerCase();
+	const trimmedDate = date.trim();
+	if (!trimmedDate || trimmedDate === todayDate.trim()) {
+		return `Today’s planned ${slotLabel}`;
+	}
+	return `Planned ${slotLabel} for ${formatPlannedMealDate(trimmedDate)}`;
+}
+
+/** Format a compact scheduled-slot context line such as `Scheduled · Tue, Dec 8 · Dinner · 2 servings`. */
+export function formatScheduledMealContext(
+	date: string,
+	slot: string,
+	servings?: number,
+	todayDate?: string
+): string {
+	const trimmedDate = date.trim();
+	const cleanSlot = slot.trim() || 'Meal';
+	const datePart =
+		trimmedDate && todayDate && trimmedDate === todayDate.trim()
+			? 'Today'
+			: formatPlannedMealDate(trimmedDate);
+	const servingsPart =
+		typeof servings === 'number' && Number.isFinite(servings) && servings > 0
+			? `${servings} ${servings === 1 ? 'serving' : 'servings'}`
+			: '';
+	return ['Scheduled', datePart, cleanSlot, servingsPart].filter(Boolean).join(' · ');
+}

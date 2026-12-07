@@ -113,6 +113,9 @@ function injectPlannerHook(svelteSource: string): string {
 		set mobileCalendar(value: boolean) { mobileCalendar = value; },
 		get selectedId() { return selectedId; },
 		set selectedId(value: string | null) { selectedId = value; },
+		get selectedMealId() { return selectedMealId; },
+		get selectedMeal() { return selectedMeal; },
+		get selectedMealDetail() { return selectedMealDetail; },
 		get selected() { return selected; },
 		set selected(value: Recipe | null) { selectedId = value?.id ?? null; },
 		get editingRecipe() { return editingRecipe; },
@@ -148,6 +151,8 @@ function injectPlannerHook(svelteSource: string): string {
 		mealSlotKey,
 		formatCompletedDate,
 		openRecipeDetail,
+		openShoppingAttributionRecipe,
+		restorePinnedButlerRecipe,
 		adoptKitchen,
 		replaceKitchen,
 		editSavedRecipe,
@@ -593,6 +598,14 @@ type PlannerHarnessApi = {
 	modal: string;
 	mobileCalendar: boolean;
 	selectedId: string | null;
+	readonly selectedMealId: string | null;
+	readonly selectedMeal: Meal | null;
+	readonly selectedMealDetail: {
+		label: string;
+		cookedLabel?: string;
+		canReopen?: boolean;
+		reopenLabel?: string;
+	} | null;
 	selected: Recipe | null;
 	editingRecipe: Recipe | null;
 	recipeToDelete: Recipe | null;
@@ -622,7 +635,14 @@ type PlannerHarnessApi = {
 		formatter: Intl.DateTimeFormat,
 		fallback?: string
 	) => string;
-	openRecipeDetail: (id: string | null, servings?: number) => void;
+	openRecipeDetail: (
+		id: string | null,
+		servings?: number,
+		tab?: 'recipe' | 'nutrition',
+		mealId?: string | null
+	) => void;
+	openShoppingAttributionRecipe: (dish: workflowsMod.ShoppingDishLink) => void;
+	restorePinnedButlerRecipe: () => void;
 	adoptKitchen: (state: AppState) => void;
 	replaceKitchen: (state: AppState) => void;
 	editSavedRecipe: (recipe: Recipe) => void;
@@ -12078,6 +12098,228 @@ test('meal-plan notes are included in share text and iCalendar exports, enable t
 		assert.equal('note' in api.kitchen.meals[0]!, false);
 		api.toastUndo?.();
 		assert.equal(api.kitchen.meals[0]?.note, 'Defrost chicken thighs');
+	} finally {
+		harness.dispose();
+		statusMod.resetStatus();
+	}
+});
+
+test('planner recipe detail binds non-today scheduled meals, disambiguates same-day slots, binds single-meal shopping links, and supports inline reopen', async () => {
+	// 1. Date-aware label helpers keep today wording and format non-today dates cleanly
+	assert.equal(
+		plannerMod.formatPlannedCookOptionLabel('Dinner', '2026-12-07', '2026-12-07'),
+		'Complete today’s planned dinner'
+	);
+	assert.equal(
+		plannerMod.formatPlannedCookOptionLabel('Dinner', '2026-12-08', '2026-12-07'),
+		'Complete planned dinner for Tue, Dec 8'
+	);
+	assert.equal(
+		plannerMod.formatPlannedCookSubject('Lunch', '2026-12-07', '2026-12-07'),
+		'Today’s planned lunch'
+	);
+	assert.equal(
+		plannerMod.formatPlannedCookSubject('Dinner', '2026-12-08', '2026-12-07'),
+		'Planned dinner for Tue, Dec 8'
+	);
+	assert.equal(
+		plannerMod.formatScheduledMealContext('2026-12-08', 'Dinner', 2, '2026-12-07'),
+		'Scheduled · Tue, Dec 8 · Dinner · 2 servings'
+	);
+	assert.equal(
+		plannerMod.formatScheduledMealContext('2026-12-07', 'Lunch', 1, '2026-12-07'),
+		'Scheduled · Today · Lunch · 1 serving'
+	);
+
+	const harness = createReactivePlanner();
+	const { api } = harness;
+	try {
+		const today = api.dateKey(new Date());
+		const tomorrow = workflowsMod.addDaysToCalendarKey(today, 1);
+		assert.ok(tomorrow);
+		const tomorrowWeekStart = workflowsMod.weekStartForDate(tomorrow);
+		const tomorrowScopeKey = `week:${tomorrowWeekStart}`;
+
+		const chicken: Recipe = {
+			id: 'r-lemon-chicken',
+			title: 'Lemon-herb chicken & crispy potatoes',
+			description: 'Roast chicken with crispy potatoes.',
+			image: '',
+			time: 40,
+			servings: 2,
+			difficulty: 'Easy',
+			cuisine: 'Mediterranean',
+			tags: ['dinner'],
+			ingredients: [{ name: 'yukon potatoes', quantity: 500, unit: 'g' }],
+			steps: ['Roast chicken and potatoes.'],
+			nutrition: {
+				calories: 560,
+				fat: 18,
+				saturatedFat: 4,
+				sodium: 480,
+				carbs: 42,
+				fiber: 5,
+				sugar: 2,
+				protein: 48
+			},
+			saved: true
+		};
+
+		const tomorrowDinner: Meal = {
+			id: 'meal-tomorrow-dinner',
+			date: tomorrow,
+			slot: 'Dinner',
+			recipeId: chicken.id,
+			servings: 2
+		};
+
+		const baseKitchen: AppState = {
+			...api.kitchen,
+			recipes: [chicken],
+			pantry: [],
+			meals: [tomorrowDinner],
+			shopping: [
+				{
+					id: 'shop-potatoes',
+					name: 'yukon potatoes',
+					quantity: 500,
+					unit: 'g',
+					category: 'Produce',
+					checked: false,
+					sourceKey: tomorrowScopeKey
+				}
+			]
+		};
+		api.kitchen = baseKitchen;
+
+		// 2. Open non-today meal from planner: binds selectedMealId and preserves across Basil handoff
+		api.openRecipeDetail(chicken.id, tomorrowDinner.servings, 'recipe', tomorrowDinner.id);
+		assert.equal(api.selectedMealId, tomorrowDinner.id);
+		assert.equal(api.selectedMeal?.id, tomorrowDinner.id);
+		assert.equal(
+			api.selectedMealDetail?.label,
+			plannerMod.formatScheduledMealContext(tomorrow, 'Dinner', 2, today)
+		);
+		assert.equal(api.selectedMealDetail?.canReopen, false);
+
+		api.askBasilFromRecipe(chicken, 2);
+		assert.equal(api.selectedId, null);
+		assert.equal(api.selectedMealId, null);
+		api.restorePinnedButlerRecipe();
+		assert.equal(api.selectedId, chicken.id);
+		assert.equal(api.selectedMealId, tomorrowDinner.id);
+
+		// 3. Render cook dialog for non-today meal: shows scheduled subtitle and date-aware checkbox
+		const expectedDateLabel = plannerMod.formatPlannedMealDate(tomorrow);
+		const nonTodayDialogRender = renderPlannerHtml((planner) => {
+			planner.kitchen = JSON.parse(JSON.stringify(baseKitchen));
+			planner.openRecipeDetail(chicken.id, tomorrowDinner.servings, 'recipe', tomorrowDinner.id);
+			planner.openRecipeCookDialog(chicken, tomorrowDinner.servings);
+		});
+		assert.ok(
+			nonTodayDialogRender.html.includes(`Scheduled · ${expectedDateLabel} · Dinner · 2 servings`)
+		);
+		assert.ok(nonTodayDialogRender.html.includes('id="cook-todays-plan"'));
+		assert.ok(
+			nonTodayDialogRender.html.includes(`Complete planned dinner for ${expectedDateLabel}`)
+		);
+
+		// 4. Stale non-today target blocks submit with date-aware error
+		api.openRecipeCookDialog(chicken, 2);
+		assert.equal(api.plannedCookMealId, tomorrowDinner.id);
+		assert.equal(api.completeTodaysPlan, true);
+		api.kitchen = {
+			...api.kitchen,
+			meals: api.kitchen.meals.map((m) =>
+				m.id === tomorrowDinner.id ? { ...m, slot: 'Lunch' } : m
+			)
+		};
+		await api.markMealCooked();
+		assert.equal(api.modal, 'cookMeal');
+		assert.match(
+			api.cookPlanError,
+			new RegExp(
+				`Planned dinner for ${expectedDateLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} was moved`
+			)
+		);
+
+		// Restore slot, complete non-today meal: updates slot in-place, retires weekly groceries, keeps bound for Reopen
+		api.kitchen = JSON.parse(JSON.stringify(baseKitchen));
+		api.openRecipeDetail(chicken.id, 2, 'recipe', tomorrowDinner.id);
+		api.openRecipeCookDialog(chicken, 2);
+		await api.markMealCooked();
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(api.kitchen.meals[0]?.id, tomorrowDinner.id);
+		assert.equal(api.kitchen.meals[0]?.slot, 'Dinner');
+		assert.ok(api.kitchen.meals[0]?.completedAt);
+		assert.equal(
+			api.kitchen.shopping.some((item) => !item.checked && item.sourceKey === tomorrowScopeKey),
+			false
+		);
+		assert.equal(api.selectedMealId, tomorrowDinner.id);
+		assert.equal(api.selectedMealDetail?.canReopen, true);
+		assert.ok(api.selectedMealDetail?.cookedLabel?.startsWith('Cooked'));
+
+		// 5. Inline reopen from RecipeDetail restores slot and weekly shopping groceries
+		api.reopenCookedMeal(api.selectedMeal!);
+		assert.equal(api.kitchen.meals[0]?.completedAt, undefined);
+		assert.equal(api.selectedMealDetail?.canReopen, false);
+		assert.equal(
+			api.kitchen.shopping.some(
+				(item) =>
+					!item.checked && item.sourceKey === tomorrowScopeKey && item.name === 'yukon potatoes'
+			),
+			true
+		);
+
+		// 6. Single-meal ShoppingDishLink binds selectedMealId; multi-meal link omits mealId
+		api.openRecipeDetail(null);
+		assert.equal(api.selectedMealId, null);
+		const singleDishAttr = workflowsMod.deriveShoppingItemAttribution(
+			api.kitchen.shopping[0]!,
+			new Map([[chicken.id, chicken]]),
+			api.kitchen.meals
+		);
+		assert.equal(singleDishAttr.dishes[0]?.mealId, tomorrowDinner.id);
+		api.openShoppingAttributionRecipe(singleDishAttr.dishes[0]!);
+		assert.equal(api.selectedMealId, tomorrowDinner.id);
+		api.openRecipeCookDialog(chicken, 2);
+		assert.equal(api.plannedCookMealId, tomorrowDinner.id);
+		api.closeDialog();
+
+		// 7. Same-day slot disambiguation: opening today's Dinner binds to Dinner instead of Lunch
+		const todayLunch: Meal = {
+			id: 'meal-today-lunch',
+			date: today,
+			slot: 'Lunch',
+			recipeId: chicken.id,
+			servings: 2
+		};
+		const todayDinner: Meal = {
+			id: 'meal-today-dinner',
+			date: today,
+			slot: 'Dinner',
+			recipeId: chicken.id,
+			servings: 4
+		};
+		api.kitchen = {
+			...api.kitchen,
+			meals: [todayLunch, todayDinner]
+		};
+		api.openRecipeDetail(chicken.id, todayDinner.servings, 'recipe', todayDinner.id);
+		api.openRecipeCookDialog(chicken, todayDinner.servings);
+		assert.equal(api.plannedCookMealId, todayDinner.id);
+		await api.markMealCooked();
+		assert.ok(api.kitchen.meals.find((m) => m.id === todayDinner.id)?.completedAt);
+		assert.equal(api.kitchen.meals.find((m) => m.id === todayLunch.id)?.completedAt, undefined);
+
+		// Opening without mealId (Discover/Saved) falls back to today's remaining uncompleted Lunch
+		api.openRecipeDetail(chicken.id);
+		assert.equal(api.selectedMealId, null);
+		api.openRecipeCookDialog(chicken, 2);
+		assert.equal(api.plannedCookMealId, todayLunch.id);
+		api.closeDialog();
 	} finally {
 		harness.dispose();
 		statusMod.resetStatus();

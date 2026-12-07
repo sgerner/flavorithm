@@ -5,6 +5,7 @@ import { resolveClosedDialog, type ResumeDialog } from '#lib/voice-config.ts';
 
 export type RecipeSubflowReset = {
 	selectedId: null;
+	selectedMealId: null;
 	selectedMealServings: undefined;
 	editingRecipe: null;
 	editingRecipeMode: 'edit';
@@ -18,6 +19,7 @@ export type ModalDialogState<TMember = unknown> = {
 	modal: string;
 	parentModal?: ParentModal;
 	selectedId: string | null;
+	selectedMealId?: string | null;
 	selectedMealServings?: number;
 	plannedRecipeId: string | null;
 	recipeToDeleteId: string | null;
@@ -56,6 +58,7 @@ export function resolveSelectedRecipe(recipes: Recipe[], selectedId: string | nu
 export function clearRecipeSubflowState(): RecipeSubflowReset {
 	return {
 		selectedId: null,
+		selectedMealId: null,
 		selectedMealServings: undefined,
 		editingRecipe: null,
 		editingRecipeMode: 'edit',
@@ -173,7 +176,8 @@ export function confirmDeleteSavedRecipe(
 	selectedId: string | null,
 	selectedMealServings: number | undefined,
 	recipeToDeleteId: string | null,
-	weekStartForDate: (date: string) => string
+	weekStartForDate: (date: string) => string,
+	selectedMealId: string | null = null
 ): {
 	recipes: Recipe[];
 	meals: Meal[];
@@ -183,6 +187,7 @@ export function confirmDeleteSavedRecipe(
 	impactedMealsCount: number;
 	deletedRecipe: Recipe;
 	selectedId: string | null;
+	selectedMealId: string | null;
 	selectedMealServings: number | undefined;
 	recipeToDeleteId: null;
 	modal: '';
@@ -213,6 +218,7 @@ export function confirmDeleteSavedRecipe(
 		impactedMealsCount: impactedMeals.length,
 		deletedRecipe: recipe,
 		selectedId: closingSelected ? null : selectedId,
+		selectedMealId: closingSelected ? null : selectedMealId,
 		selectedMealServings: closingSelected ? undefined : selectedMealServings,
 		recipeToDeleteId: null,
 		modal: ''
@@ -275,6 +281,7 @@ export function completePlanMeal(
 			meal: Meal;
 			plannedRecipeId: null;
 			selectedId: null;
+			selectedMealId: null;
 			selectedMealServings: undefined;
 			modal: '';
 			page: 'planner';
@@ -299,6 +306,7 @@ export function completePlanMeal(
 		},
 		plannedRecipeId: null,
 		selectedId: null,
+		selectedMealId: null,
 		selectedMealServings: undefined,
 		modal: '',
 		page: 'planner'
@@ -383,6 +391,7 @@ export function dismissEscapeLayer<TMember = unknown, TPantryDraft = unknown>(
 			state: {
 				...state,
 				selectedId: null,
+				selectedMealId: null,
 				selectedMealServings: undefined
 			}
 		};

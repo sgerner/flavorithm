@@ -1371,6 +1371,7 @@ export type ShoppingDishLink = {
 	id: string;
 	title: string;
 	servings?: number;
+	mealId?: string;
 };
 
 export type ShoppingItemAttribution =
@@ -1770,12 +1771,17 @@ function buildMealPlanScopeBucketMap(
 	activeMeals.sort((a, b) => a.meal.date.localeCompare(b.meal.date) || a.index - b.index);
 
 	const servingsByRecipeId = new Map<string, number | null>();
+	const mealIdByRecipeId = new Map<string, string | null>();
 	for (const { meal } of activeMeals) {
 		const prev = servingsByRecipeId.get(meal.recipeId);
 		if (prev === undefined) {
 			servingsByRecipeId.set(meal.recipeId, meal.servings);
-		} else if (prev !== null && prev !== meal.servings) {
-			servingsByRecipeId.set(meal.recipeId, null);
+			mealIdByRecipeId.set(meal.recipeId, meal.id);
+		} else {
+			mealIdByRecipeId.set(meal.recipeId, null);
+			if (prev !== null && prev !== meal.servings) {
+				servingsByRecipeId.set(meal.recipeId, null);
+			}
 		}
 	}
 
@@ -1790,10 +1796,12 @@ function buildMealPlanScopeBucketMap(
 		seenRecipeIds.add(meal.recipeId);
 		const title = recipe.title.trim() || 'Recipe';
 		const uniformServings = servingsByRecipeId.get(meal.recipeId);
+		const singleMealId = mealIdByRecipeId.get(meal.recipeId);
 		const dish: ShoppingDishLink = {
 			id: recipe.id,
 			title,
-			...(typeof uniformServings === 'number' ? { servings: uniformServings } : {})
+			...(typeof uniformServings === 'number' ? { servings: uniformServings } : {}),
+			...(singleMealId ? { mealId: singleMealId } : {})
 		};
 		const seenBucketsForRecipe = new Set<string>();
 		for (const ingredient of recipe.ingredients) {
