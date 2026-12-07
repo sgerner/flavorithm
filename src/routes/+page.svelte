@@ -236,6 +236,7 @@
 		movePurchasesToPantry,
 		msUntilNextLocalMidnight,
 		normalizePantryDraft,
+		normalizePantryExpiryDate,
 		parseMealPlanScope,
 		normalizeShoppingItem,
 		normalizeStagedScanDraft,
@@ -1468,6 +1469,7 @@
 		cancelAllAIWorkflows();
 		voiceController.signOut();
 		pantryInput = '';
+		pantryExpires = '';
 		importSession = emptyImportSession();
 		shoppingText = '';
 		resumeDialog = '';
@@ -1561,6 +1563,7 @@
 		stagedScanFile = null;
 		if (imageInput) imageInput.value = '';
 		pantryInput = '';
+		pantryExpires = '';
 		prompt = '';
 		invalidateImportSessionUndo(importSession);
 		importSession = emptyImportSession();
@@ -1615,6 +1618,7 @@
 		shoppingText = '';
 		voiceController.resetShoppingDraft();
 		pantryInput = '';
+		pantryExpires = '';
 		prompt = '';
 		invalidateImportSessionUndo(importSession);
 		importSession = emptyImportSession();
@@ -1708,6 +1712,7 @@
 	let recipeToDeleteId = $state<string | null>(null);
 	let plannedRecipeId = $state<string | null>(null);
 	let pantryInput = $state('');
+	let pantryExpires = $state('');
 	let stagedScanItems = $state<StagedPantryItem[]>([]);
 	let hasStagedScanItems = $derived(
 		stagedScanItems.some(
@@ -2192,6 +2197,14 @@
 			? validatePantryInput(pantryInput)
 			: ''
 	);
+	let pantryExpiresError = $derived(
+		formSubmitted &&
+			modal === 'pantry' &&
+			Boolean(pantryExpires.trim()) &&
+			!normalizePantryExpiryDate(pantryExpires)
+			? 'Enter a valid best-before date.'
+			: ''
+	);
 	let authNameError = $derived(
 		formSubmitted && modal === 'auth' && authMode === 'register'
 			? validateRegistrationName(name)
@@ -2459,6 +2472,7 @@
 					voiceController.signOut();
 				}
 				pantryInput = '';
+				pantryExpires = '';
 				importSession = emptyImportSession();
 				shoppingText = '';
 				resumeDialog = '';
@@ -3573,6 +3587,7 @@
 					voiceController.hasRetainedSessionIdentity(lastPantryOwner);
 				if (!preservingVoicePantry) {
 					pantryInput = '';
+					pantryExpires = '';
 					stagedScanItems = [];
 					if (modal === 'pantry') openModal('');
 				}
@@ -3617,6 +3632,7 @@
 		if (scanReviewOwner !== statusOwner) {
 			scanReviewOwner = '';
 			pantryInput = '';
+			pantryExpires = '';
 			stagedScanItems = [];
 			return;
 		}
@@ -5152,26 +5168,39 @@
 			return;
 		}
 		const boundedInput = pantryInput.slice(0, 20_000);
+		const trimmedBatchExpires = pantryExpires.trim();
+		const batchExpires = normalizePantryExpiryDate(trimmedBatchExpires);
 		const { items: parsedManual, rejectedCount: rejectedManual } =
 			parseIngredientBatch(boundedInput);
-		if (!hasStagedScanItems && (!parsedManual.length || validatePantryInput(boundedInput))) {
+		if (
+			(trimmedBatchExpires && !batchExpires) ||
+			(!hasStagedScanItems && (!parsedManual.length || validatePantryInput(boundedInput)))
+		) {
 			formSubmitted = true;
 			await tick();
 			focusFirstInvalid(dialogFormEl);
 			return;
 		}
 		formSubmitted = false;
-		const scannedRaw = stagedScanItems.map((item) => ({
-			name: item.name.trim().slice(0, 200),
-			quantity:
-				item.quantity === null ||
-				item.quantity === undefined ||
-				(typeof item.quantity === 'string' && item.quantity.trim() === '')
-					? Number.NaN
-					: Number(item.quantity),
-			unit: item.unit.trim().slice(0, 40) || 'each',
-			category: item.category.trim().slice(0, 100) || 'Pantry'
+		const manualAdditions = parsedManual.map((item) => ({
+			...item,
+			...(batchExpires ? { expires: batchExpires } : {})
 		}));
+		const scannedRaw = stagedScanItems.map((item) => {
+			const expires = normalizePantryExpiryDate(item.expires);
+			return {
+				name: item.name.trim().slice(0, 200),
+				quantity:
+					item.quantity === null ||
+					item.quantity === undefined ||
+					(typeof item.quantity === 'string' && item.quantity.trim() === '')
+						? Number.NaN
+						: Number(item.quantity),
+				unit: item.unit.trim().slice(0, 40) || 'each',
+				category: item.category.trim().slice(0, 100) || 'Pantry',
+				...(expires ? { expires } : {})
+			};
+		});
 		const validScanned = scannedRaw.filter(
 			(item) => item.name && Number.isFinite(item.quantity) && item.quantity >= 0.000001
 		);
@@ -5179,7 +5208,7 @@
 		commitInlineEdits();
 		const { accepted, skippedCapacity } = gatePantryIntake(
 			kitchen.pantry,
-			[...validScanned, ...parsedManual],
+			[...validScanned, ...manualAdditions],
 			{ fallbackUnit: 'each' }
 		);
 		if (!accepted.length) {
@@ -5190,6 +5219,7 @@
 			);
 			return;
 		}
+		const previousPantryExpires = batchExpires;
 		const previousStagedScanItems = JSON.parse(
 			JSON.stringify(stagedScanItems)
 		) as StagedPantryItem[];
@@ -5199,7 +5229,8 @@
 			name: item.name,
 			quantity: item.quantity,
 			unit: item.unit,
-			category: item.category.trim().slice(0, 100) || 'Pantry'
+			category: item.category.trim().slice(0, 100) || 'Pantry',
+			...(item.expires ? { expires: item.expires } : {})
 		}));
 		const acceptedCount = additions.length;
 		const suffix =
@@ -5220,6 +5251,7 @@
 			refreshScopes: true,
 			afterApply: () => {
 				pantryInput = '';
+				pantryExpires = '';
 				stagedScanItems = [];
 				stagedScanFile = null;
 				stagedScanUntried = false;
@@ -5228,6 +5260,7 @@
 			},
 			afterUndo: () => {
 				if (!pantryInput.trim()) pantryInput = boundedInput;
+				if (!pantryExpires.trim()) pantryExpires = previousPantryExpires;
 				if (!stagedScanItems.length) stagedScanItems = previousStagedScanItems;
 				if (previousStagedScanFile && !stagedScanFile && statusOwner === savedOwner) {
 					stagedScanFile = previousStagedScanFile;
@@ -5347,6 +5380,7 @@
 						}
 						scanReviewOwner = '';
 						pantryInput = '';
+						pantryExpires = '';
 						stagedScanItems = [];
 					}
 					hostFallbackForcedPersonal = false;
@@ -5373,6 +5407,7 @@
 					const voiceTransition = voiceController.syncUser(nextUser);
 					if (voiceTransition.switchedAccount || voiceTransition.switchedHousehold) {
 						pantryInput = '';
+						pantryExpires = '';
 						importSession = emptyImportSession();
 						shoppingText = '';
 						if (previousUser || resumeDialog !== 'household') {
@@ -9733,6 +9768,7 @@
 					kitchenPersistence?.cancel();
 					cancelAllAIWorkflows();
 					pantryInput = '';
+					pantryExpires = '';
 					stagedScanItems = [];
 					statusStore.reset();
 					options?.beforeClearContext?.();
@@ -9740,6 +9776,7 @@
 					voiceController.clearSession(false);
 					voiceController.resetShoppingDraft();
 					pantryInput = '';
+					pantryExpires = '';
 					importSession = emptyImportSession();
 					shoppingText = '';
 					resumeDialog = '';
@@ -13563,6 +13600,17 @@
 										bind:value={item.category}
 										maxlength="60"
 										onblur={() => normalizeStagedScanItem(item)}
+									/><input
+										class="staged-scan-expires"
+										type="date"
+										aria-label={`Best before for ${item.name || 'ingredient'}`}
+										bind:value={
+											() => item.expires ?? '',
+											(value) => {
+												item.expires = value;
+											}
+										}
+										onblur={() => normalizeStagedScanItem(item)}
 									/><button
 										type="button"
 										class="icon-button"
@@ -13588,6 +13636,19 @@
 							rows={stagedScanItems.length > 0 ? 3 : 5}
 							oninput={voiceController.stopFinalizingDictation}
 							{...field}></textarea>
+					{/snippet}
+				</FormField>
+				<FormField
+					id="pantry-expires"
+					label="Best before (optional)"
+					help={stagedScanItems.length > 0
+						? 'Applies to additional ingredients entered above.'
+						: 'Applies this best-before date to all ingredients added in this batch.'}
+					error={pantryExpiresError}
+					alert
+				>
+					{#snippet children(field)}
+						<input type="date" bind:value={pantryExpires} {...field} />
 					{/snippet}
 				</FormField>
 				{#if stagedScanFile}<div class="staged-scan" role="status">
@@ -15761,7 +15822,7 @@
 	}
 	.staged-scan-row {
 		display: grid;
-		grid-template-columns: minmax(0, 1.8fr) 76px 86px minmax(0, 1.2fr) 44px;
+		grid-template-columns: minmax(0, 1.5fr) 66px 76px minmax(0, 1fr) minmax(134px, 1.1fr) 44px;
 		align-items: center;
 		gap: 8px;
 	}
@@ -15777,13 +15838,17 @@
 	}
 	@media (max-width: 650px) {
 		.staged-scan-row {
-			grid-template-columns: minmax(0, 1fr) 72px 76px 44px;
+			grid-template-columns: 72px 76px minmax(0, 1fr) 44px;
 		}
 		.staged-scan-name {
 			grid-column: 1 / -1;
 		}
 		.staged-scan-category {
+			grid-column: 3 / -1;
 			min-width: 0;
+		}
+		.staged-scan-expires {
+			grid-column: 1 / -2;
 		}
 	}
 	@media (pointer: coarse) {

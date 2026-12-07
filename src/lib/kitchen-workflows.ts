@@ -2863,7 +2863,15 @@ export type StagedPantryItem = {
 	quantity: number | string | null;
 	unit: string;
 	category: string;
+	expires?: string;
 };
+
+/** Normalize a manual or staged pantry best-before date to strict YYYY-MM-DD or empty string. */
+export function normalizePantryExpiryDate(value?: string): string {
+	const trimmed = (value ?? '').trim();
+	if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return '';
+	return parseCalendarDate(trimmed) ? trimmed : '';
+}
 
 export type PantryAddition = {
 	id?: string;
@@ -2887,6 +2895,7 @@ export function normalizeStagedScanDraft(item: StagedPantryItem): StagedPantryIt
 	item.name = (item.name ?? '').trim().slice(0, 100);
 	item.unit = (item.unit ?? '').trim().slice(0, 40) || 'each';
 	item.category = (item.category ?? '').trim().slice(0, 60) || 'Pantry';
+	item.expires = normalizePantryExpiryDate(item.expires);
 	if (
 		item.quantity === null ||
 		item.quantity === undefined ||
@@ -2927,7 +2936,8 @@ export function stageScannedIngredients(
 			name,
 			quantity: roundPantryQuantity(item.quantity),
 			unit: unitInfo(item.unit).display.slice(0, 40) || 'each',
-			category: item.category.trim().slice(0, 60) || 'Pantry'
+			category: item.category.trim().slice(0, 60) || 'Pantry',
+			expires: ''
 		});
 	}
 	return staged;
