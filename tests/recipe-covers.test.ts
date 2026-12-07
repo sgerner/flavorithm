@@ -6,12 +6,14 @@ import sharp from 'sharp';
 import { compile, parse, type AST } from 'svelte/compiler';
 import { recipeCover, recipeImageError, recipePlaceholder } from '../src/lib/recipe-cover.ts';
 import { COVER_PATH, MAX_COVER_BYTES } from '../src/lib/cover-upload.ts';
+import { clearMemoryCoverCacheForTests, putCachedCoverBytes } from '../src/lib/cover-cache.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 process.env.FLAVORITHM_AUTH_MODE = 'local';
 const backend = await import('../src/lib/server/db.ts');
 const { handle } = await import('../src/hooks.server.ts');
-const { storeCover, readCover } = await import('../src/lib/server/recipe-covers.ts');
+const { storeCover, readCover, readCoversForState, restoreVerifiedCover } =
+	await import('../src/lib/server/recipe-covers.ts');
 const upload = await import('../src/routes/api/recipe-covers/+server.ts');
 const download = await import('../src/routes/api/recipe-covers/[id]/+server.ts');
 
@@ -796,4 +798,152 @@ test('POST /api/recipe-covers returns 409 identity_mismatch when uploader leaves
 	const deletedHouseholdResponse = await pendingSoloUpload;
 	assert.equal(deletedHouseholdResponse.status, 409);
 	assert.equal((await deletedHouseholdResponse.json()).code, 'identity_mismatch');
+});
+
+test('readCoversForState and restoreVerifiedCover preserve verbatim SHA-256 JPEG bytes across household switches and enforce validation', async () => {
+	const { user: solo } = await backend.registerUser(
+		'Backup Cover Owner',
+		'backup-cover-owner@example.com',
+		'secure backup cover password'
+	);
+	const { user: partner } = await backend.registerUser(
+		'Backup Partner Owner',
+		'backup-partner-owner@example.com',
+		'secure backup partner password'
+	);
+
+	const rawJpeg = await sharp({
+		create: { width: 320, height: 240, channels: 3, background: '#c76d3b' }
+	})
+		.jpeg({ quality: 82 })
+		.toBuffer();
+	const coverPath = await storeCover(solo.householdId, rawJpeg, solo.id);
+	const coverId = coverPath.split('/').at(-1)!;
+	const originalBytes = readCover(solo.householdId, coverId)!;
+	assert.ok(originalBytes && originalBytes.length > 0);
+
+	// Unreferenced cover should not appear in readCoversForState.
+	const unreferencedPath = await storeCover(
+		solo.householdId,
+		await sharp({ create: { width: 32, height: 32, channels: 3, background: '#336699' } })
+			.jpeg()
+			.toBuffer(),
+		solo.id
+	);
+	const unreferencedId = unreferencedPath.split('/').at(-1)!;
+
+	const soloState = backend.getState(solo)!;
+	soloState.recipes[0].image = coverPath;
+	backend.saveState(solo, soloState, {
+		ifMatch: backend.getStateEtag(solo),
+		ifNoneMatch: null
+	});
+
+	const exportedCovers = readCoversForState(solo.householdId, soloState);
+	assert.deepEqual(Object.keys(exportedCovers), [coverId]);
+	assert.equal(exportedCovers[unreferencedId], undefined);
+	assert.deepEqual(Buffer.from(exportedCovers[coverId], 'base64'), Buffer.from(originalBytes));
+
+	// Join partner household (deletes old solo household & its recipe_covers rows).
+	const invite = backend.createHouseholdInvite(partner);
+	const joinedUser = backend.joinHousehold(solo, invite.inviteCode, { confirmReplace: true });
+	assert.equal(joinedUser.householdId, partner.householdId);
+	assert.equal(readCover(solo.householdId, coverId), undefined);
+	assert.equal(readCover(joinedUser.householdId, coverId), undefined);
+
+	// Restore via POST /api/recipe-covers with X-Flavorithm-Cover-Id -> verbatim bytes, same ID.
+	const restoreResponse = await upload.POST({
+		locals: { user: joinedUser },
+		url: new URL('http://localhost/api/recipe-covers'),
+		request: new Request('http://localhost/api/recipe-covers', {
+			method: 'POST',
+			headers: {
+				Origin: 'http://localhost',
+				'Content-Type': 'image/jpeg',
+				'X-Flavorithm-Cover-Id': coverId,
+				'X-Flavorithm-User-Id': joinedUser.id,
+				'X-Flavorithm-Household-Id': joinedUser.householdId
+			},
+			body: new Uint8Array(originalBytes)
+		})
+	} as never);
+	assert.equal(restoreResponse.status, 200);
+	assert.deepEqual(await restoreResponse.json(), { image: coverPath });
+	const restoredBytes = readCover(joinedUser.householdId, coverId)!;
+	assert.deepEqual(Buffer.from(restoredBytes), Buffer.from(originalBytes));
+
+	// Download restored cover returns 200 with Cache-Control: private, no-store.
+	const restoredDownload = await download.GET({
+		locals: { user: joinedUser },
+		params: { id: coverId }
+	} as never);
+	assert.equal(restoredDownload.status, 200);
+	assert.equal(restoredDownload.headers.get('cache-control'), 'private, no-store');
+
+	// Digest mismatch, invalid ID, and corrupt JPEG bytes are rejected with 400.
+	await assert.rejects(
+		restoreVerifiedCover(joinedUser.householdId, 'f'.repeat(64), originalBytes, joinedUser.id),
+		{ status: 400 }
+	);
+	await assert.rejects(
+		restoreVerifiedCover(joinedUser.householdId, 'not-a-sha256', originalBytes, joinedUser.id),
+		{ status: 400 }
+	);
+	await assert.rejects(
+		restoreVerifiedCover(
+			joinedUser.householdId,
+			coverId,
+			new Uint8Array(MAX_COVER_BYTES + 1),
+			joinedUser.id
+		),
+		{ status: 413 }
+	);
+});
+
+test('recipeCover resolves cached cover bytes as a base64 JPEG data URL before SVG fallback', async () => {
+	clearMemoryCoverCacheForTests();
+	try {
+		const jpeg = await sharp({
+			create: { width: 24, height: 24, channels: 3, background: '#2d6a4f' }
+		})
+			.jpeg()
+			.toBuffer();
+		const coverId = 'b'.repeat(64);
+		const coverPath = `/api/recipe-covers/${coverId}`;
+		await putCachedCoverBytes(coverId, new Uint8Array(jpeg));
+
+		let currentSrc: string | null = coverPath;
+		const listeners = new Set<(event?: Event) => void>();
+		const mockImg = {
+			tagName: 'IMG',
+			complete: false,
+			naturalWidth: 0,
+			getAttribute: (name: string) => (name === 'src' ? currentSrc : null),
+			setAttribute: (name: string, value: string) => {
+				if (name === 'src') currentSrc = value;
+			},
+			get src() {
+				return currentSrc ?? '';
+			},
+			set src(value: string) {
+				currentSrc = value;
+			},
+			addEventListener(type: string, listener: (event?: Event) => void) {
+				if (type === 'error') listeners.add(listener);
+			},
+			removeEventListener(type: string, listener: (event?: Event) => void) {
+				if (type === 'error') listeners.delete(listener);
+			}
+		} as unknown as HTMLImageElement;
+
+		const action = recipeCover(mockImg, {
+			id: 'guest-recipe-1',
+			title: 'Tomato pasta',
+			image: coverPath
+		});
+		assert.equal(currentSrc, `data:image/jpeg;base64,${Buffer.from(jpeg).toString('base64')}`);
+		action.destroy();
+	} finally {
+		clearMemoryCoverCacheForTests();
+	}
 });

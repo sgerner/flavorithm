@@ -1,3 +1,12 @@
+import {
+	cacheCoverFromUrl,
+	coverBase64ToDataUrl,
+	extractCoverId,
+	getCachedCover,
+	getCachedCoverSync,
+	hasIndexedDbCoverCache
+} from '#lib/cover-cache.ts';
+
 /** Pick a stable local illustration for recipes that have no uploaded image. */
 export function recipePlaceholder(recipe: { id: string; title: string; tags?: string[] }): string {
 	const text = `${recipe.title} ${(recipe.tags ?? []).join(' ')}`.toLowerCase();
@@ -49,7 +58,7 @@ function resolveImage(node: HTMLElement): HTMLImageElement | null {
 	return isDirectImage(node) ? node : node.querySelector('img');
 }
 
-/** Replace failed remote or private images with local illustrations without inline event attributes. */
+/** Replace failed remote or private images with cached JPEG data URLs or local illustrations without inline event attributes. */
 export function recipeCover(
 	node: HTMLElement,
 	target: RecipeCoverTarget
@@ -59,7 +68,15 @@ export function recipeCover(
 } {
 	let currentTarget = target;
 	let fallbackActive = false;
+	let destroyed = false;
+	let generation = 0;
+	let attemptedCacheId: string | null = null;
+	let pendingCacheId: string | null = null;
 	const directImage = isDirectImage(node);
+
+	function resolveCoverId(image: HTMLImageElement, coverTarget: RecipeCoverTarget): string | null {
+		return extractCoverId(targetImage(coverTarget)) ?? extractCoverId(image.getAttribute('src'));
+	}
 
 	function applyFallback(image: HTMLImageElement, fallback: string): void {
 		fallbackActive = true;
@@ -68,23 +85,105 @@ export function recipeCover(
 		}
 	}
 
+	function applyCachedDataUrl(image: HTMLImageElement, coverId: string, base64: string): void {
+		fallbackActive = false;
+		const dataUrl = coverBase64ToDataUrl(base64);
+		if (image.getAttribute('src') !== dataUrl) {
+			image.src = dataUrl;
+		}
+		const token = generation;
+		queueMicrotask(() => {
+			if (destroyed || token !== generation) return;
+			const activeImage = resolveImage(node);
+			if (!activeImage) return;
+			if (extractCoverId(activeImage.getAttribute('src')) === coverId) {
+				activeImage.src = dataUrl;
+			}
+		});
+	}
+
+	function tryCachedOrFallback(image: HTMLImageElement, fallback: string, isBroken: boolean): void {
+		const currentSrc = image.getAttribute('src') ?? '';
+		const alreadyDataUrl = currentSrc.startsWith('data:');
+		const coverId = resolveCoverId(image, currentTarget);
+		if (coverId && !alreadyDataUrl && attemptedCacheId !== coverId) {
+			const syncCached = getCachedCoverSync(coverId);
+			if (syncCached) {
+				applyCachedDataUrl(image, coverId, syncCached);
+				return;
+			}
+			if (hasIndexedDbCoverCache()) {
+				const token = ++generation;
+				pendingCacheId = coverId;
+				void getCachedCover(coverId).then((cached) => {
+					if (destroyed || token !== generation) return;
+					pendingCacheId = null;
+					const activeImage = resolveImage(node);
+					if (!activeImage) return;
+					if (cached) {
+						applyCachedDataUrl(activeImage, coverId, cached);
+					} else {
+						attemptedCacheId = coverId;
+						if (isBroken || (activeImage.complete && activeImage.naturalWidth === 0)) {
+							applyFallback(activeImage, resolveFallback(currentTarget));
+						}
+					}
+				});
+				return;
+			}
+		}
+		if (isBroken) {
+			if (coverId && alreadyDataUrl) {
+				attemptedCacheId = coverId;
+			}
+			applyFallback(image, fallback);
+		}
+	}
+
 	function onError(event?: Event): void {
 		const image = resolveImage(node);
 		if (!image) return;
 		if (!directImage && event?.target && event.target !== image) return;
-		applyFallback(image, resolveFallback(currentTarget));
+		const coverId = resolveCoverId(image, currentTarget);
+		if (coverId && pendingCacheId === coverId) return;
+		tryCachedOrFallback(image, resolveFallback(currentTarget), true);
+	}
+
+	function onLoad(event?: Event): void {
+		if (!hasIndexedDbCoverCache()) return;
+		const image = resolveImage(node);
+		if (!image) return;
+		if (!directImage && event?.target && event.target !== image) return;
+		const loadedId = extractCoverId(image.getAttribute('src'));
+		if (loadedId) {
+			void cacheCoverFromUrl(loadedId);
+		}
 	}
 
 	const initialImage = resolveImage(node);
 	const initialSrc = initialImage?.getAttribute('src');
-	if (initialImage && initialSrc && initialImage.complete && initialImage.naturalWidth === 0) {
-		applyFallback(initialImage, resolveFallback(currentTarget));
+	if (initialImage && initialSrc) {
+		const initialBroken = initialImage.complete && initialImage.naturalWidth === 0;
+		tryCachedOrFallback(initialImage, resolveFallback(currentTarget), initialBroken);
+		if (
+			!initialBroken &&
+			initialImage.complete &&
+			initialImage.naturalWidth > 0 &&
+			hasIndexedDbCoverCache()
+		) {
+			const loadedId = extractCoverId(initialSrc);
+			if (loadedId) {
+				void cacheCoverFromUrl(loadedId);
+			}
+		}
 	}
 
 	if (directImage) {
 		node.addEventListener('error', onError);
+		node.addEventListener('load', onLoad);
 	} else {
 		node.addEventListener('error', onError, true);
+		node.addEventListener('load', onLoad, true);
 	}
 
 	return {
@@ -96,7 +195,10 @@ export function recipeCover(
 			const nextImage = targetImage(currentTarget);
 			const imageChanged = previousImage !== nextImage;
 			if (imageChanged) {
+				generation += 1;
 				fallbackActive = false;
+				attemptedCacheId = null;
+				pendingCacheId = null;
 			}
 			const image = resolveImage(node);
 			if (!image) return;
@@ -106,15 +208,23 @@ export function recipeCover(
 				(!imageChanged || currentSrc !== previousFallback) &&
 				image.complete &&
 				image.naturalWidth === 0;
+			if (imageChanged && currentSrc) {
+				tryCachedOrFallback(image, nextFallback, brokenCurrent);
+				return;
+			}
 			if ((fallbackActive && !imageChanged && currentSrc === previousFallback) || brokenCurrent) {
-				applyFallback(image, nextFallback);
+				tryCachedOrFallback(image, nextFallback, true);
 			}
 		},
 		destroy(): void {
+			destroyed = true;
+			generation += 1;
 			if (directImage) {
 				node.removeEventListener('error', onError);
+				node.removeEventListener('load', onLoad);
 			} else {
 				node.removeEventListener('error', onError, true);
+				node.removeEventListener('load', onLoad, true);
 			}
 		}
 	};

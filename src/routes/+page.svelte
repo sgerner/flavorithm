@@ -36,9 +36,17 @@
 <script lang="ts">
 	import {
 		MAX_AI_PHOTO_INPUT_BYTES,
+		isCoverUploadAbortError,
 		prepareAIPhoto,
-		preparePhotoPreview
+		preparePhotoPreview,
+		uploadCoverBlob
 	} from '#lib/cover-upload.ts';
+	import {
+		base64ToBytes,
+		collectReferencedCoverIds,
+		getCachedCovers,
+		putCachedCovers
+	} from '#lib/cover-cache.ts';
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
@@ -532,6 +540,7 @@
 	import {
 		MAX_BACKUP_FILE_BYTES,
 		exportKitchenArchive,
+		formatBackupReplacePreview,
 		isPopulatedKitchenState,
 		parseKitchenBackupJson,
 		prepareKitchenBackupImport,
@@ -620,10 +629,29 @@
 	let backupImportError = $state('');
 	let backupImportNotice = $state('');
 	let backupImportToastId = $state<number | null>(null);
+	let coverRestoreActive = $state(false);
+	let coverRestoreTotal = $state(0);
+	let coverRestoreUploaded = $state(0);
+	let coverRestoreFailedIds = $state<string[]>([]);
+	let coverRestoreError = $state('');
+	let coverRestoreAbortController: AbortController | null = null;
+	let coverRestoreRunId = 0;
 	let pendingBackupReplace = $state<{
 		filename: string;
 		backup: Extract<ParsedKitchenBackup, { ok: true }>;
 	} | null>(null);
+	function abortCoverRestore(resetState = true) {
+		coverRestoreRunId += 1;
+		coverRestoreAbortController?.abort();
+		coverRestoreAbortController = null;
+		if (resetState) {
+			coverRestoreActive = false;
+			coverRestoreTotal = 0;
+			coverRestoreUploaded = 0;
+			coverRestoreFailedIds = [];
+			coverRestoreError = '';
+		}
+	}
 	function resetBackupImportDialogState(clearNotice = true) {
 		backupImportError = '';
 		pendingBackupReplace = null;
@@ -1610,6 +1638,7 @@
 		clearSessionExpired();
 		quarantinedSync = false;
 		detachedRecovery = false;
+		abortCoverRestore(true);
 		resetBackupImportDialogState();
 		user = null;
 		syncEditable = false;
@@ -5432,6 +5461,7 @@
 					if (previousOwner !== nextOwner) {
 						cancelGenerate(true);
 						cancelNutrition(true);
+						abortCoverRestore(true);
 					}
 					if (
 						(scanReviewOwner && scanReviewOwner !== nextOwner) ||
@@ -5509,6 +5539,27 @@
 			});
 			syncing = false;
 			if (stateLoaded) {
+				if (
+					authMode === 'register' &&
+					guestKitchen &&
+					!trimmedInviteCode &&
+					online &&
+					(typeof navigator === 'undefined' || navigator.onLine)
+				) {
+					const promotedCoverIds = collectReferencedCoverIds(kitchen);
+					if (promotedCoverIds.length > 0) {
+						void getCachedCovers(promotedCoverIds).then((cached) => {
+							const ids = Object.keys(cached);
+							if (
+								ids.length > 0 &&
+								user?.id === authenticatedUser.id &&
+								user?.householdId === authenticatedUser.householdId
+							) {
+								void uploadStagedCovers(ids, cached);
+							}
+						});
+					}
+				}
 				await refreshConnections().catch(() =>
 					notify('Your ChatGPT connection could not be checked. Open Settings to reconnect.')
 				);
@@ -11094,7 +11145,8 @@
 		if (typeof file.size === 'number' && file.size > MAX_BACKUP_FILE_BYTES) {
 			return {
 				ok: false,
-				error: 'This backup file is too large to import (maximum 5 MB archive, 1 MB kitchen state).'
+				error:
+					'This backup file is too large to import (maximum 75 MB archive, 1 MB kitchen state).'
 			};
 		}
 		let rawText = '';
@@ -11153,6 +11205,99 @@
 			void retrySync();
 		}
 	}
+	async function uploadStagedCovers(coverIds: string[], prefetchedCovers?: Record<string, string>) {
+		const uniqueIds = Array.from(new Set(coverIds));
+		if (uniqueIds.length === 0) return;
+		const activeUser = user ? ($state.snapshot(user) as User) : null;
+		if (!activeUser || sessionExpired || unhydratedReadOnly) return;
+
+		abortCoverRestore(false);
+		const runId = ++coverRestoreRunId;
+		const controller = new AbortController();
+		coverRestoreAbortController = controller;
+		coverRestoreActive = true;
+		coverRestoreTotal = uniqueIds.length;
+		coverRestoreUploaded = 0;
+		coverRestoreFailedIds = [];
+		coverRestoreError = '';
+
+		const coverMap: Record<string, string> = { ...(prefetchedCovers ?? {}) };
+		const missingFromPrefetch = uniqueIds.filter((id) => !coverMap[id]);
+		if (missingFromPrefetch.length > 0) {
+			const loaded = await getCachedCovers(missingFromPrefetch);
+			Object.assign(coverMap, loaded);
+		}
+		if (controller.signal.aborted || runId !== coverRestoreRunId) return;
+
+		const queue = [...uniqueIds];
+		const failed: string[] = [];
+		let lastError = '';
+		const workerCount = Math.min(3, queue.length);
+
+		const runWorker = async () => {
+			while (queue.length > 0) {
+				if (controller.signal.aborted || runId !== coverRestoreRunId) return;
+				const id = queue.shift();
+				if (!id) return;
+				const base64 = coverMap[id];
+				const bytes = base64 ? base64ToBytes(base64) : null;
+				if (!bytes) {
+					failed.push(id);
+					if (!lastError) lastError = 'Cached cover photo data was unavailable.';
+					continue;
+				}
+				try {
+					const blob = new Blob([new Uint8Array(bytes)], { type: 'image/jpeg' });
+					await uploadCoverBlob(blob, {
+						coverId: id,
+						headers: identityHeaders(activeUser),
+						signal: controller.signal,
+						fetchImpl: fetch
+					});
+					if (runId === coverRestoreRunId && !controller.signal.aborted) {
+						coverRestoreUploaded += 1;
+					}
+				} catch (cause) {
+					if (
+						isCoverUploadAbortError(cause) ||
+						controller.signal.aborted ||
+						runId !== coverRestoreRunId
+					) {
+						return;
+					}
+					const status =
+						cause &&
+						typeof cause === 'object' &&
+						typeof (cause as { status?: unknown }).status === 'number'
+							? (cause as { status: number }).status
+							: 0;
+					const code =
+						cause && typeof cause === 'object' ? (cause as { code?: unknown }).code : undefined;
+					if (isIdentityMismatch(status, code)) {
+						handleIdentityMismatch(false);
+						failed.push(id);
+						lastError = (cause as Error).message || IDENTITY_MISMATCH_MESSAGE;
+						controller.abort();
+						return;
+					}
+					failed.push(id);
+					lastError = (cause as Error)?.message || 'Could not upload a cover photo.';
+				}
+			}
+		};
+
+		await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+		if (runId !== coverRestoreRunId) return;
+		coverRestoreActive = false;
+		coverRestoreAbortController = null;
+		coverRestoreFailedIds = failed;
+		coverRestoreError = failed.length > 0 ? lastError : '';
+	}
+	function retryMissingCovers() {
+		if (coverRestoreActive || coverRestoreFailedIds.length === 0) return;
+		if (!requireActiveHouseholdSession()) return;
+		void uploadStagedCovers([...coverRestoreFailedIds]);
+	}
 	function applyValidatedBackupImport(
 		mode: KitchenBackupImportMode,
 		parsedBackup: Extract<ParsedKitchenBackup, { ok: true }>,
@@ -11185,6 +11330,20 @@
 		}
 		pendingBackupReplace = null;
 		backupImportError = '';
+		abortCoverRestore(true);
+		const stagedCovers: Record<string, string> = {};
+		if (parsedBackup.covers) {
+			for (const id of collectReferencedCoverIds(prepared.state)) {
+				const base64 = parsedBackup.covers[id];
+				if (typeof base64 === 'string' && base64.length > 0) {
+					stagedCovers[id] = base64;
+				}
+			}
+		}
+		const stagedCoverIds = Object.keys(stagedCovers);
+		if (stagedCoverIds.length > 0) {
+			void putCachedCovers(stagedCovers);
+		}
 		replaceKitchen(prepared.state);
 		resetPantryFilters();
 		shoppingFilter = resolveShoppingFilter(prepared.state.shopping, shoppingFilter);
@@ -11200,9 +11359,20 @@
 			storage?.setItem('flavorithm-started', 'yes');
 		}
 		persistImportedKitchenNow();
+		if (
+			stagedCoverIds.length > 0 &&
+			user &&
+			online &&
+			(typeof navigator === 'undefined' || navigator.onLine) &&
+			!sessionExpired &&
+			!unhydratedReadOnly
+		) {
+			void uploadStagedCovers(stagedCoverIds, stagedCovers);
+		}
 		const appliedKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
 		notify(prepared.summary, () => {
 			if (!requireActiveHouseholdSession()) return;
+			abortCoverRestore(true);
 			commitInlineEdits();
 			clearEditingShoppingState();
 			pantryDraft = null;
@@ -14541,10 +14711,11 @@
 				<h3>Your data</h3>
 				<p class="muted">
 					{#if user && !managedAuth}
-						Export your kitchen as JSON, import a saved Flavorithm backup file directly, or
-						permanently remove your account.
+						Export your kitchen and custom recipe cover photos as JSON, import a saved Flavorithm
+						backup file directly, or permanently remove your account.
 					{:else}
-						Export your kitchen as JSON, or import a saved Flavorithm backup file directly.
+						Export your kitchen and custom recipe cover photos as JSON, or import a saved Flavorithm
+						backup file directly.
 					{/if}
 				</p>
 				<div class="dialog-actions">
@@ -14592,18 +14763,23 @@
 					onchange={(event) => void handleReplaceBackupInput(event)}
 				/>
 				<p class="field-help backup-import-help">
-					Supports flavorithm-kitchen.json and flavorithm-data.json archives. Personal preferences
-					stay unchanged when merging.
+					Supports flavorithm-kitchen.json and flavorithm-data.json archives, including embedded
+					recipe cover photos. Personal preferences stay unchanged when merging.
 				</p>
 				{#if backupImportError}<p class="error backup-import-error" role="alert">
 						{backupImportError}
 					</p>{/if}
 				{#if pendingBackupReplace}
 					<div class="unsynced-exit-confirm backup-replace-confirm" role="alert">
-						<p>
-							Replace your current kitchen with <b>{pendingBackupReplace.filename}</b>? Existing
-							recipes, pantry items, planned meals, shopping items, and preferences will be
-							overwritten. You can undo right after importing.
+						<p class="backup-replace-title">
+							Replace your current kitchen with <b>{pendingBackupReplace.filename}</b>?
+						</p>
+						<p class="backup-replace-summary">
+							{formatBackupReplacePreview(pendingBackupReplace.backup)}
+						</p>
+						<p class="backup-replace-warning">
+							Existing recipes, cover photos, pantry items, planned meals, shopping items, and
+							preferences will be overwritten. You can undo right after importing.
 						</p>
 						<div class="unsynced-exit-actions">
 							<button
@@ -14618,6 +14794,34 @@
 								onclick={cancelBackupReplace}>Cancel</button
 							>
 						</div>
+					</div>
+				{/if}
+				{#if coverRestoreActive && coverRestoreTotal > 0}
+					<div class="backup-cover-progress" role="status">
+						<div class="backup-cover-progress-copy">
+							Restoring cover photos ({coverRestoreUploaded} of {coverRestoreTotal})…
+						</div>
+						<progress
+							class="backup-cover-progress-bar"
+							value={coverRestoreUploaded}
+							max={coverRestoreTotal}
+							aria-label="Cover photo restore progress"
+						></progress>
+					</div>
+				{:else if coverRestoreFailedIds.length > 0}
+					<div class="backup-cover-retry" role="alert">
+						<span class="backup-status-copy">
+							<span>
+								{coverRestoreFailedIds.length === 1
+									? '1 cover photo could not be uploaded.'
+									: `${coverRestoreFailedIds.length} cover photos could not be uploaded.`}
+								{#if coverRestoreError}
+									{coverRestoreError}{/if}
+							</span>
+						</span>
+						<button type="button" class="secondary small" onclick={retryMissingCovers}
+							>Retry missing covers</button
+						>
 					</div>
 				{/if}
 				{#if backupImportNotice && $statusStore.toast?.id === backupImportToastId}
@@ -16318,6 +16522,50 @@
 	}
 	.backup-replace-confirm {
 		margin: 12px 0 0;
+	}
+	.backup-replace-title {
+		margin: 0;
+		font-weight: 600;
+	}
+	.backup-replace-summary {
+		margin: 6px 0 0;
+		font-size: 13px;
+		color: var(--ink);
+	}
+	.backup-replace-warning {
+		margin: 6px 0 0;
+		font-size: 13px;
+		color: var(--muted);
+	}
+	.backup-cover-progress {
+		display: grid;
+		gap: 8px;
+		margin-top: 12px;
+		padding: 10px 14px;
+		background: var(--wash);
+		color: var(--ink);
+		border: 1px solid var(--line);
+		border-left: 3px solid var(--green);
+		font-size: 13px;
+	}
+	.backup-cover-progress-bar {
+		width: 100%;
+		height: 8px;
+		accent-color: var(--green);
+	}
+	.backup-cover-retry {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		flex-wrap: wrap;
+		margin-top: 12px;
+		padding: 10px 14px;
+		background: var(--wash);
+		color: var(--ink);
+		border: 1px solid var(--line);
+		border-left: 3px solid var(--accent);
+		font-size: 13px;
 	}
 	.backup-status-banner {
 		display: flex;

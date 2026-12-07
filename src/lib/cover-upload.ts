@@ -1,6 +1,13 @@
 import { COVER_PATH, MAX_COVER_BYTES } from '#lib/domain.ts';
+import {
+	cacheCoverFromUrl,
+	extractCoverId,
+	hasIndexedDbCoverCache,
+	putCachedCoverBytes
+} from '#lib/cover-cache.ts';
 
 export { COVER_PATH, MAX_COVER_BYTES };
+export const COVER_ID_HEADER = 'X-Flavorithm-Cover-Id';
 export const MAX_AI_PHOTO_INPUT_BYTES = 20_000_000;
 export const MAX_AI_PHOTO_EDGE = 1600;
 export const MAX_AI_PHOTO_BYTES = 1_500_000;
@@ -207,6 +214,7 @@ export async function uploadCoverBlob(
 		timeoutMs?: number;
 		fetchImpl?: typeof fetch;
 		headers?: HeadersInit;
+		coverId?: string;
 	}
 ): Promise<string> {
 	const callerSignal = options?.signal;
@@ -229,11 +237,22 @@ export async function uploadCoverBlob(
 				}, timeoutMs)
 			: undefined;
 
+	const requestHeaders: Record<string, string> = { 'Content-Type': 'image/jpeg' };
+	if (options?.headers) {
+		const extra = new Headers(options.headers);
+		extra.forEach((value, key) => {
+			requestHeaders[key] = value;
+		});
+	}
+	if (options?.coverId) {
+		requestHeaders[COVER_ID_HEADER] = options.coverId;
+	}
+
 	let response: Response;
 	try {
 		response = await fetchFn('/api/recipe-covers', {
 			method: 'POST',
-			headers: { 'Content-Type': 'image/jpeg', ...options?.headers },
+			headers: requestHeaders,
 			body,
 			signal: requestController.signal
 		});
@@ -257,6 +276,7 @@ export async function uploadCoverBlob(
 	const result = (await response.json().catch(() => null)) as {
 		image?: unknown;
 		error?: unknown;
+		code?: unknown;
 	} | null;
 
 	if (!response.ok) {
@@ -264,11 +284,30 @@ export async function uploadCoverBlob(
 			typeof result?.error === 'string' && result.error.trim()
 				? result.error.trim()
 				: mapCoverUploadStatusError(response.status);
-		throw new Error(message);
+		throw Object.assign(new Error(message), {
+			status: response.status,
+			...(typeof result?.code === 'string' ? { code: result.code } : {})
+		});
 	}
 
 	if (typeof result?.image !== 'string' || !COVER_PATH.test(result.image)) {
 		throw new Error('Could not upload the cover photo.');
+	}
+
+	const uploadedId = extractCoverId(result.image);
+	if (uploadedId && hasIndexedDbCoverCache()) {
+		if (
+			options?.coverId &&
+			options.coverId === uploadedId &&
+			typeof body.arrayBuffer === 'function'
+		) {
+			void body
+				.arrayBuffer()
+				.then((buffer) => putCachedCoverBytes(uploadedId, new Uint8Array(buffer)))
+				.catch(() => {});
+		} else if (!options?.fetchImpl) {
+			void cacheCoverFromUrl(uploadedId);
+		}
 	}
 
 	return result.image;

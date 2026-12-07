@@ -2024,3 +2024,108 @@ test('parseKitchenBackupJson and prepareKitchenBackupImport recover valid detach
 		/Recovered 2 recipes, 2 pantry items, 1 planned meal, and 1 shopping item from detached household data\./
 	);
 });
+
+test('GET /api/export and exportKitchenArchive embed referenced covers, merge cached blobs offline/guest, and parseKitchenBackupJson validates covers with 75 MB cap', async () => {
+	const { default: sharp } = await import('sharp');
+	const { storeCover, readCover } = await import('../src/lib/server/recipe-covers.ts');
+	const {
+		MAX_BACKUP_FILE_BYTES: maxBackupBytes,
+		countReferencedBackupCovers,
+		formatBackupReplacePreview
+	} = await import('../src/lib/kitchen-export.ts');
+	assert.equal(maxBackupBytes, 75_000_000);
+
+	const { user } = await backend.registerUser(
+		'Cover Export Cook',
+		`cover-export-cook-${Date.now()}-${Math.random().toString(36).slice(2)}@example.com`,
+		'secure cover export password'
+	);
+	const jpeg1 = await sharp({
+		create: { width: 64, height: 48, channels: 3, background: '#9c4a2f' }
+	})
+		.jpeg()
+		.toBuffer();
+	const jpeg2 = await sharp({
+		create: { width: 48, height: 64, channels: 3, background: '#3a6b4c' }
+	})
+		.jpeg()
+		.toBuffer();
+
+	const serverCoverPath = await storeCover(user.householdId, jpeg1, user.id);
+	const serverCoverId = serverCoverPath.split('/').at(-1)!;
+	const serverCoverBase64 = Buffer.from(readCover(user.householdId, serverCoverId)!).toString(
+		'base64'
+	);
+
+	const cachedOnlyId = 'c'.repeat(64);
+	const cachedOnlyPath = `/api/recipe-covers/${cachedOnlyId}`;
+	const cachedOnlyBase64 = Buffer.from(jpeg2).toString('base64');
+
+	const state = backend.getState(user)!;
+	state.recipes[0].image = serverCoverPath;
+	backend.saveState(user, state, {
+		ifMatch: backend.getStateEtag(user),
+		ifNoneMatch: null
+	});
+
+	// 1. Server GET /api/export includes top-level covers map for referenced covers.
+	const exportRes = await exportRoute.GET({
+		locals: { user },
+		request: new Request('http://localhost/api/export', {
+			headers: {
+				'X-Flavorithm-User-Id': user.id,
+				'X-Flavorithm-Household-Id': user.householdId
+			}
+		}),
+		url: new URL('http://localhost/api/export')
+	} as never);
+	assert.equal(exportRes.status, 200);
+	const serverJson = await exportRes.text();
+	const parsedServer = parseKitchenBackupJson(serverJson);
+	assert.equal(parsedServer.ok, true);
+	if (parsedServer.ok) {
+		assert.equal(parsedServer.format, 'server-export');
+		assert.equal(parsedServer.covers?.[serverCoverId], serverCoverBase64);
+		assert.equal(countReferencedBackupCovers(parsedServer.state, parsedServer.covers), 1);
+		assert.match(formatBackupReplacePreview(parsedServer), /1 cover photo/);
+	}
+
+	// 2. Guest and offline exportKitchenArchive embed cached IndexedDB blobs for referenced covers.
+	const guestState = createNewUserState();
+	guestState.recipes[0].image = cachedOnlyPath;
+	const guestResult = await exportKitchenArchive({
+		state: guestState,
+		user: null,
+		readCachedCovers: async (ids) => {
+			assert.deepEqual(ids, [cachedOnlyId]);
+			return { [cachedOnlyId]: cachedOnlyBase64 };
+		}
+	});
+	assert.equal(guestResult.envelope.covers?.[cachedOnlyId], cachedOnlyBase64);
+	const parsedGuest = parseKitchenBackupJson(guestResult.json);
+	assert.equal(parsedGuest.ok, true);
+	if (parsedGuest.ok) {
+		assert.equal(parsedGuest.covers?.[cachedOnlyId], cachedOnlyBase64);
+	}
+
+	// 3. Invalid covers entries are rejected by parseKitchenBackupJson.
+	const badCoverKey = parseKitchenBackupJson(
+		JSON.stringify({
+			exportedAt: '2026-12-07T00:00:00.000Z',
+			state: guestState,
+			covers: { 'bad-id': cachedOnlyBase64 }
+		})
+	);
+	assert.equal(badCoverKey.ok, false);
+	if (!badCoverKey.ok) assert.equal(badCoverKey.reason, 'invalid-state');
+
+	const badCoverBytes = parseKitchenBackupJson(
+		JSON.stringify({
+			exportedAt: '2026-12-07T00:00:00.000Z',
+			state: guestState,
+			covers: { [cachedOnlyId]: Buffer.from('not-a-jpeg').toString('base64') }
+		})
+	);
+	assert.equal(badCoverBytes.ok, false);
+	if (!badCoverBytes.ok) assert.equal(badCoverBytes.reason, 'invalid-state');
+});
