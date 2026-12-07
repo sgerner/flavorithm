@@ -8,6 +8,7 @@ import {
 } from '#lib/domain.ts';
 import {
 	classifyIngredientSourceLine,
+	expandComparableTitleVariants,
 	parseRecipeIngredientLine,
 	parseStepSourceLines
 } from '#lib/recipe-scraper.ts';
@@ -223,6 +224,82 @@ export function isPublicHttpsSourceUrl(value: string): boolean {
 		maxLength: MAX_RECIPE_SOURCE_URL_LENGTH,
 		requirePublicHost: true
 	}).ok;
+}
+
+export type SavedRecipeLookupItem = Pick<Recipe, 'id' | 'title' | 'source' | 'saved'>;
+
+export type SavedRecipeDuplicateMatch = {
+	recipe: SavedRecipeLookupItem;
+	matchedBy: 'url' | 'title';
+};
+
+function isTrackingQueryParam(name: string): boolean {
+	const lowered = name.toLowerCase();
+	return lowered.startsWith('utm_') || lowered === 'fbclid' || lowered === 'gclid';
+}
+
+export function normalizeRecipeSourceUrl(value: string | null | undefined): string | null {
+	if (typeof value !== 'string') return null;
+	const trimmed = value.trim();
+	if (!trimmed || trimmed.length > MAX_RECIPE_SOURCE_URL_LENGTH) return null;
+	try {
+		const url = new URL(trimmed);
+		if (
+			url.protocol !== 'https:' ||
+			url.username ||
+			url.password ||
+			!isPublicHttpsHost(url.hostname)
+		) {
+			return null;
+		}
+		url.hash = '';
+		const trackingKeys: string[] = [];
+		for (const key of url.searchParams.keys()) {
+			if (isTrackingQueryParam(key)) {
+				trackingKeys.push(key);
+			}
+		}
+		for (const key of trackingKeys) {
+			url.searchParams.delete(key);
+		}
+		url.searchParams.sort();
+		const pathname = url.pathname.replace(/\/+$/, '');
+		return `${url.origin}${pathname}${url.search}`;
+	} catch {
+		return null;
+	}
+}
+
+export function findMatchingSavedRecipe(
+	recipes: readonly SavedRecipeLookupItem[],
+	candidate: { url?: string | null; title?: string | null }
+): SavedRecipeDuplicateMatch | null {
+	const candidateUrl = normalizeRecipeSourceUrl(candidate.url);
+	if (candidateUrl) {
+		for (const recipe of recipes) {
+			if (!recipe.saved) continue;
+			if (normalizeRecipeSourceUrl(recipe.source) === candidateUrl) {
+				return { recipe, matchedBy: 'url' };
+			}
+		}
+	}
+
+	const candidateTitle = typeof candidate.title === 'string' ? candidate.title : '';
+	const candidateTitleVariants = candidateTitle
+		? expandComparableTitleVariants(candidateTitle)
+		: [];
+	if (candidateTitleVariants.length > 0) {
+		const variantSet = new Set(candidateTitleVariants);
+		for (const recipe of recipes) {
+			if (!recipe.saved) continue;
+			const recipeVariants = expandComparableTitleVariants(recipe.title);
+			if (recipeVariants.some((variant) => variantSet.has(variant))) {
+				return { recipe, matchedBy: 'title' };
+			}
+		}
+	}
+
+	return null;
 }
 
 export const DRAFT_ADD_INGREDIENT_LABEL = prefixSafeLabel('Add', 'ingredient');

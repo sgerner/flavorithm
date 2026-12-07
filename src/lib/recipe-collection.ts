@@ -1367,19 +1367,27 @@ export function recipeSourceSearchText(source: string | undefined): string {
 	return `${raw} ${tokenized}`.trim();
 }
 
-export function matchesRecipeSearch(recipe: Recipe, query: string): boolean {
-	const needle = query.trim().toLowerCase();
-	if (!needle) return true;
-	const haystack = [
-		recipe.title,
-		recipe.cuisine,
-		recipe.tags.join(' '),
-		recipe.sourceName ?? '',
-		recipeSourceSearchText(recipe.source)
-	]
-		.filter(Boolean)
-		.join(' ')
+function normalizeRecipeSearchText(value: string): string {
+	return value
+		.normalize('NFD')
+		.replace(/[\u0300-\u036f]/g, '')
 		.toLowerCase();
+}
+
+export function matchesRecipeSearch(recipe: Recipe, query: string): boolean {
+	const needle = normalizeRecipeSearchText(query.trim());
+	if (!needle) return true;
+	const haystack = normalizeRecipeSearchText(
+		[
+			recipe.title,
+			recipe.cuisine,
+			recipe.tags.join(' '),
+			recipe.sourceName ?? '',
+			recipeSourceSearchText(recipe.source)
+		]
+			.filter(Boolean)
+			.join(' ')
+	);
 	return haystack.includes(needle);
 }
 

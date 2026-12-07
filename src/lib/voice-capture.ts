@@ -7,15 +7,16 @@ import {
 } from './domain.ts';
 import { identityHeaders, isIdentityMismatch, type TabIdentity } from './identity-headers.ts';
 import type { ShoppingItem } from './types.ts';
-import { MAX_VOICE_SECONDS, type VoiceOptions, type VoiceProvider } from './voice-config.ts';
+import {
+	isVoiceDialog,
+	MAX_VOICE_SECONDS,
+	type ResumeDialog,
+	type VoiceDialog,
+	type VoiceOptions,
+	type VoiceProvider
+} from './voice-config.ts';
 export type VoiceState = 'idle' | 'recording' | 'transcribing';
-export type VoiceDialog = 'pantry' | 'import';
 export type VoiceTarget = VoiceDialog | 'shopping';
-export type ResumeDialog = '' | VoiceDialog | 'household';
-
-export function isVoiceDialog(value: string): value is VoiceDialog {
-	return value === 'pantry' || value === 'import';
-}
 
 class VoiceUserError extends Error {
 	readonly status?: number;
@@ -488,34 +489,6 @@ export function planVoiceRetry(input: {
 	return {
 		action: 'retry',
 		provider: resolved
-	};
-}
-
-export function resolveClosedDialog(
-	currentModal: string,
-	resumeDialog: ResumeDialog,
-	signedIn = false
-): { modal: string; resumeDialog: ResumeDialog } {
-	if (
-		resumeDialog &&
-		(currentModal === 'settings' ||
-			currentModal === 'auth' ||
-			currentModal === 'recover' ||
-			currentModal === 'onboarding')
-	) {
-		if (resumeDialog === 'household' && !signedIn) {
-			return { modal: '', resumeDialog: '' };
-		}
-		return { modal: resumeDialog, resumeDialog: '' };
-	}
-	return {
-		modal: '',
-		resumeDialog:
-			isVoiceDialog(currentModal) ||
-			currentModal === 'household' ||
-			(resumeDialog === 'household' && !signedIn)
-				? ''
-				: resumeDialog
 	};
 }
 

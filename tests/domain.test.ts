@@ -30,6 +30,7 @@ import {
 	parseIngredientLines,
 	preferenceSummary,
 	resolveShoppingQuantity,
+	singularizeWord,
 	splitIngredientSegments,
 	unitInfo
 } from '../src/lib/domain.ts';
@@ -553,6 +554,81 @@ test('normalizes regular plurals, parentheticals, clauses, and prep modifiers wh
 	assert.equal(normalizeName('asparagus'), 'asparagus');
 	assert.equal(normalizeName('molasses'), 'molasses');
 	assert.equal(normalizeName('rolled oats'), 'rolled oats');
+	assert.equal(normalizeName('sea bass'), 'sea bass');
+	assert.equal(normalizeName('houmous'), 'houmous');
+	assert.equal(normalizeName('collard greens'), 'collard greens');
+	assert.equal(normalizeName('pierogies'), 'pierogi');
+	assert.equal(normalizeName('blondies'), 'blondie');
+	assert.equal(normalizeName('calves'), 'calf');
+	assert.equal(normalizeName('bow ties'), 'bow tie');
+	assert.equal(singularizeWord('was'), 'was');
+	assert.equal(singularizeWord('its'), 'its');
+	assert.equal(singularizeWord('has'), 'has');
+	assert.equal(singularizeWord('eggs'), 'egg');
+	assert.equal(singularizeWord('peas'), 'pea');
+	assert.equal(singularizeWord('figs'), 'fig');
+	assert.equal(singularizeWord('pies'), 'pie');
+	assert.equal(singularizeWord('ties'), 'tie');
+
+	const now = new Date('2026-06-01T12:00:00Z');
+	const pantryStock = [
+		{
+			id: 'p-pierogi',
+			name: 'pierogi',
+			quantity: 12,
+			unit: 'each',
+			category: 'Frozen' as const,
+			expiry: '2026-06-20'
+		},
+		{
+			id: 'p-blondie',
+			name: 'blondie',
+			quantity: 4,
+			unit: 'each',
+			category: 'Pantry' as const,
+			expiry: '2026-06-20'
+		},
+		{
+			id: 'p-calf',
+			name: 'calf',
+			quantity: 1,
+			unit: 'lb',
+			category: 'Protein' as const,
+			expiry: '2026-06-20'
+		},
+		{
+			id: 'p-bowtie',
+			name: 'bow tie',
+			quantity: 16,
+			unit: 'oz',
+			category: 'Pantry' as const,
+			expiry: '2026-06-20'
+		},
+		{
+			id: 'p-greens',
+			name: 'collard greens',
+			quantity: 1,
+			unit: 'bunch',
+			category: 'Produce' as const,
+			expiry: '2026-06-20'
+		}
+	];
+	const pluralRecipe = recipe({
+		id: 'unified-plurals',
+		servings: 2,
+		ingredients: [
+			{ name: 'pierogies', quantity: 6, unit: 'each' },
+			{ name: 'blondies', quantity: 2, unit: 'each' },
+			{ name: 'calves', quantity: 0.5, unit: 'lb' },
+			{ name: 'bow ties', quantity: 8, unit: 'oz' },
+			{ name: 'collard greens', quantity: 1, unit: 'bunch' }
+		]
+	});
+	assert.deepEqual(matchRecipePantry(pluralRecipe, pantryStock, now), {
+		matchedCount: 5,
+		available: 1,
+		expiring: 0
+	});
 });
 
 test('maps item and legacy size units to count while separating bunch, head, clove, and sized package dimensions', () => {

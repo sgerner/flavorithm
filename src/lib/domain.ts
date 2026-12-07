@@ -231,10 +231,12 @@ const trailingUsageClauses = [
 
 const uncountableWords = new Set([
 	'asparagus',
+	'bass',
 	'citrus',
 	'couscous',
 	'greens',
 	'grits',
+	'houmous',
 	'hummus',
 	'lemongrass',
 	'molasses',
@@ -246,8 +248,10 @@ const uncountableWords = new Set([
 const irregularSingulars: Record<string, string> = {
 	avocadoes: 'avocado',
 	avocados: 'avocado',
+	blondies: 'blondie',
 	brioches: 'brioche',
 	brownies: 'brownie',
+	calves: 'calf',
 	chilies: 'chili',
 	chillies: 'chilli',
 	cookies: 'cookie',
@@ -259,10 +263,12 @@ const irregularSingulars: Record<string, string> = {
 	loaves: 'loaf',
 	mangoes: 'mango',
 	mangos: 'mango',
+	pierogies: 'pierogi',
 	pies: 'pie',
 	potatoes: 'potato',
 	quiches: 'quiche',
 	smoothies: 'smoothie',
+	ties: 'tie',
 	tomatoes: 'tomato',
 	veggies: 'veggie'
 };
@@ -359,12 +365,12 @@ function stripModifiers(cleaned: string): string {
 	return keptTokens.length > 0 ? keptTokens.join(' ') : allTokens.join(' ');
 }
 
-function singularizeWord(word: string): string {
-	if (word.length <= 2 || uncountableWords.has(word)) return word;
+export function singularizeWord(word: string): string {
+	if (word.length <= 3 || uncountableWords.has(word)) return word;
 	const irregular = irregularSingulars[word];
 	if (irregular) return irregular;
 	if (word.endsWith('ss') || word.endsWith('us') || word.endsWith('is')) return word;
-	if (word.length > 3 && word.endsWith('ies') && !/[aeiou]ies$/.test(word)) {
+	if (word.length > 4 && word.endsWith('ies') && !/[aeiou]ies$/.test(word)) {
 		return `${word.slice(0, -3)}y`;
 	}
 	if (/(?:sh|ch|x|ss|zz)es$/.test(word)) {

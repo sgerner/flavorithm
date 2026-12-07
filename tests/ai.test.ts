@@ -6099,3 +6099,93 @@ test('runAIRequest with ChatGPT reasoning overrides validates basics before cata
 	assert.equal(openAIModelsCalls, 1);
 	assert.equal(inferenceCalls, 5);
 });
+
+test('captureRecipe preserves structured author, site, and publisher attribution without altering ImportedRecipeData prompt serialization', async () => {
+	const structuredHtml = `<!doctype html><html><head>
+		<meta property="og:site_name" content="Bon App&#233;tit">
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@graph': [
+				{
+					'@type': 'Recipe',
+					name: 'Miso Caramel Tart',
+					author: { '@id': 'https://recipes.example.com/#chef' },
+					publisher: { '@id': 'https://recipes.example.com/#pub' },
+					recipeYield: '8 servings',
+					totalTime: 'PT45M',
+					recipeIngredient: ['1 cup sugar', '2 tbsp white miso'],
+					recipeInstructions: ['Caramelize sugar.', 'Whisk in miso and chill.']
+				},
+				{
+					'@type': 'Person',
+					'@id': 'https://recipes.example.com/#chef',
+					name: 'J. Kenji López-Alt'
+				},
+				{
+					'@type': 'Organization',
+					'@id': 'https://recipes.example.com/#pub',
+					name: 'Condé Nast &amp; Friends'
+				}
+			]
+		})}</script>
+	</head><body></body></html>`;
+
+	let capturedPrompt = '';
+	const result = (await runAIRequest(
+		{
+			action: 'capture',
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'capture-key',
+			url: 'https://recipes.example.com/miso-caramel-tart'
+		},
+		async (_input, init) => {
+			capturedPrompt = JSON.parse(String(init?.body)).messages[1].content;
+			return jsonResponse({
+				choices: [
+					{
+						message: {
+							content: JSON.stringify({
+								title: 'Miso Caramel Tart',
+								description: 'Rich miso caramel tart.',
+								image: '',
+								time: 45,
+								servings: 8,
+								difficulty: 'Medium',
+								cuisine: 'Dessert',
+								tags: ['tart'],
+								ingredients: [
+									{ name: 'sugar', quantity: 1, unit: 'cup' },
+									{ name: 'white miso', quantity: 2, unit: 'tbsp' }
+								],
+								steps: ['Caramelize sugar.', 'Whisk in miso and chill.'],
+								nutrition: {
+									calories: 320,
+									protein: 4,
+									carbs: 44,
+									fat: 14,
+									fiber: 1,
+									sugar: 30,
+									sodium: 240,
+									saturatedFat: 8
+								},
+								assumptions: []
+							})
+						}
+					}
+				]
+			});
+		},
+		async () => new Response(structuredHtml, { headers: { 'content-type': 'text/html' } })
+	)) as any;
+
+	assert.equal(result.recipe.sourceName, 'J. Kenji López-Alt · Bon Appétit · Condé Nast & Friends');
+	const promptMatch = capturedPrompt.match(
+		/Structured recipe data from the fetched page: (\{.*\})/
+	);
+	assert.ok(promptMatch, 'expected serialized ImportedRecipeData in capture prompt');
+	const serializedRecipe = JSON.parse(promptMatch[1]);
+	assert.equal('sourceName' in serializedRecipe, false);
+	assert.equal('author' in serializedRecipe, false);
+	assert.equal('publisher' in serializedRecipe, false);
+});

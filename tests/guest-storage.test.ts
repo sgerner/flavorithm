@@ -5,22 +5,17 @@ import { createInitialState, createNewUserState, defaultPreferences } from '../s
 import { buildShoppingList } from '../src/lib/domain.ts';
 import { writePendingJournal } from '../src/lib/offline-sync.ts';
 import {
-	clearAccountStorage,
 	clearGuestData,
 	clearGuestKitchen,
 	HOUSEHOLD_LOCKED_EDIT_MESSAGE,
 	HOUSEHOLD_LOCKED_EXPORT_MESSAGE,
-	isHouseholdViewLocked,
 	isLocalSessionExpiredResponse,
 	quarantineLegacyKitchen,
 	readCachedAccount,
-	resolveLocalAuthTransition,
-	resolveRegistrationGuestSeed,
 	restoreExpiredSessionAccount,
 	restoreGuestKitchen,
 	sanitizeKitchenState,
 	SESSION_EXPIRED_CODE,
-	shouldPersistGuestKitchen,
 	shouldScheduleAutoSync,
 	shouldStageHouseholdKitchen,
 	teardownToGuestKitchen
@@ -206,128 +201,6 @@ test('restoreExpiredSessionAccount only restores cached accounts that have unsyn
 		writeId: 'w-1'
 	});
 	assert.deepEqual(restoreExpiredSessionAccount(storage), user);
-});
-
-test('clearAccountStorage deletes user-scoped keys without touching guest or other accounts', () => {
-	const values = new Map<string, string>([
-		['flavorithm-confirmed:v1:user%3A1:home-1', '{"ok":true}'],
-		['flavorithm-pending-journal:v1:user%3A1:home-1:tab-a', '{"pending":true}'],
-		['flavorithm-voice:user:1', '{"provider":"groq"}'],
-		['flavorithm-pending-journal:v1:user-2:home-2:tab-b', '{"other":true}'],
-		['flavorithm-guest-kitchen', '{"guest":true}'],
-		['flavorithm-started', 'yes'],
-		['flavorithm-legacy-kitchen-backup', '{"legacy":true}']
-	]);
-	clearAccountStorage(memoryStorage(values), 'user:1');
-	assert.equal(values.has('flavorithm-confirmed:v1:user%3A1:home-1'), false);
-	assert.equal(values.has('flavorithm-pending-journal:v1:user%3A1:home-1:tab-a'), false);
-	assert.equal(values.has('flavorithm-voice:user:1'), false);
-	assert.equal(values.get('flavorithm-pending-journal:v1:user-2:home-2:tab-b'), '{"other":true}');
-	assert.equal(values.get('flavorithm-guest-kitchen'), '{"guest":true}');
-	assert.equal(values.get('flavorithm-started'), 'yes');
-	assert.equal(values.get('flavorithm-legacy-kitchen-backup'), '{"legacy":true}');
-});
-
-test('resolveLocalAuthTransition and resolveRegistrationGuestSeed isolate expired household state', () => {
-	const alice: User = {
-		id: 'alice',
-		householdId: 'home-a',
-		name: 'Alice',
-		email: 'a@example.test'
-	};
-	const bob: User = { id: 'bob', householdId: 'home-b', name: 'Bob', email: 'b@example.test' };
-
-	assert.deepEqual(
-		resolveLocalAuthTransition({
-			previousMode: 'local',
-			nextMode: 'local',
-			previousUser: alice,
-			nextUser: null
-		}),
-		{
-			managedAuth: false,
-			modeChanged: false,
-			localSessionExpired: true,
-			changedIdentity: false
-		}
-	);
-	assert.deepEqual(
-		resolveLocalAuthTransition({
-			previousMode: 'local',
-			nextMode: 'local',
-			previousUser: alice,
-			nextUser: bob
-		}),
-		{
-			managedAuth: false,
-			modeChanged: false,
-			localSessionExpired: false,
-			changedIdentity: true
-		}
-	);
-	assert.deepEqual(
-		resolveLocalAuthTransition({
-			previousMode: 'local',
-			nextMode: 'local',
-			previousUser: alice,
-			nextUser: { ...alice }
-		}),
-		{
-			managedAuth: false,
-			modeChanged: false,
-			localSessionExpired: false,
-			changedIdentity: false
-		}
-	);
-	assert.deepEqual(
-		resolveLocalAuthTransition({
-			previousMode: 'local',
-			nextMode: 'local',
-			previousUser: alice,
-			nextUser: { ...alice, householdId: 'home-reassigned' }
-		}),
-		{
-			managedAuth: false,
-			modeChanged: false,
-			localSessionExpired: false,
-			changedIdentity: true
-		}
-	);
-	assert.deepEqual(
-		resolveLocalAuthTransition({
-			previousMode: 'oidc',
-			nextMode: 'oidc',
-			previousUser: alice,
-			nextUser: null
-		}),
-		{
-			managedAuth: true,
-			modeChanged: false,
-			localSessionExpired: false,
-			changedIdentity: true
-		}
-	);
-
-	const guestSaved = createInitialState();
-	guestSaved.pantry = [
-		{ id: 'guest-rice', name: 'basmati rice', quantity: 5, unit: 'cups', category: 'Grains' }
-	];
-	const householdState = createInitialState();
-	householdState.pantry = [
-		{ id: 'secret-truffle', name: 'black truffle', quantity: 2, unit: 'oz', category: 'Produce' }
-	];
-	const storage = memoryStorage(
-		new Map([['flavorithm-guest-kitchen', JSON.stringify(guestSaved)]])
-	);
-	const seededDuringExpiry = resolveRegistrationGuestSeed(storage, householdState, {
-		sessionExpired: true,
-		user: alice
-	});
-	assert.deepEqual(seededDuringExpiry.pantry, guestSaved.pantry);
-	assert.equal(
-		seededDuringExpiry.pantry.some((item) => item.id === 'secret-truffle'),
-		false
-	);
 });
 
 test('clearGuestKitchen and clearGuestData remove only guest keys and tolerate storage errors', () => {
@@ -689,34 +562,6 @@ test('extracted session-expiry decision helpers distinguish session_expired 401s
 	);
 
 	assert.equal(
-		shouldPersistGuestKitchen({
-			managedAuth: false,
-			user: null,
-			sessionExpired: false,
-			guestPersistenceReady: true
-		}),
-		true
-	);
-	assert.equal(
-		shouldPersistGuestKitchen({
-			managedAuth: false,
-			user: null,
-			sessionExpired: true,
-			guestPersistenceReady: true
-		}),
-		false
-	);
-	assert.equal(
-		shouldPersistGuestKitchen({
-			managedAuth: false,
-			user,
-			sessionExpired: false,
-			guestPersistenceReady: true
-		}),
-		false
-	);
-
-	assert.equal(
 		shouldScheduleAutoSync({
 			user,
 			sessionExpired: false,
@@ -738,11 +583,6 @@ test('extracted session-expiry decision helpers distinguish session_expired 401s
 		}),
 		false
 	);
-
-	assert.equal(isHouseholdViewLocked({ user: null, sessionExpired: false }), false);
-	assert.equal(isHouseholdViewLocked({ user: null, sessionExpired: true }), false);
-	assert.equal(isHouseholdViewLocked({ user, sessionExpired: false }), false);
-	assert.equal(isHouseholdViewLocked({ user, sessionExpired: true }), true);
 
 	assert.equal(shouldStageHouseholdKitchen({ user: null, sessionExpired: false }), false);
 	assert.equal(shouldStageHouseholdKitchen({ user, sessionExpired: false }), true);
@@ -1744,7 +1584,20 @@ test('preferences.pinnedTags enforces 1..60 chars up to 24 shortcuts, omits empt
 	assert.equal(sanitized.preferences.pinnedTags?.length, 24);
 	assert.equal(sanitized.preferences.pinnedTags?.[0], 'weeknight');
 	assert.equal(sanitized.preferences.pinnedTags?.[1], 'high-protein');
+	assert.equal(sanitized.preferences.pinnedTags?.[2], 'extra-0');
+	assert.equal(sanitized.preferences.pinnedTags?.includes('z'.repeat(60)), false);
 	assert.equal(isStrictlyNormalizedKitchenState(sanitized), true);
+
+	const onlyOverlongPin = sanitizeKitchenState({
+		...structuredClone(base),
+		preferences: {
+			...structuredClone(base.preferences),
+			pinnedTags: ['   ', 'z'.repeat(61)]
+		}
+	});
+	assert.equal(onlyOverlongPin.preferences.pinnedTags, undefined);
+	assert.equal('pinnedTags' in onlyOverlongPin.preferences, false);
+	assert.equal(isStrictlyNormalizedKitchenState(onlyOverlongPin), true);
 
 	// Database scopes pinnedTags to user_preferences per cook within a shared household
 	const ownerAccount = await registerUser(

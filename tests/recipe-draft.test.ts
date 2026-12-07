@@ -16,6 +16,7 @@ import {
 	applyPastedSteps,
 	createDraftBaseline,
 	describeInvalidControl,
+	findMatchingSavedRecipe,
 	formatDraftQuantityInput,
 	hasIngredientsOrServingsChanged,
 	hasNutritionChanged,
@@ -35,6 +36,7 @@ import {
 	MAX_SHOPPING_QUANTITY,
 	moveDraftItem,
 	moveDraftStep,
+	normalizeRecipeSourceUrl,
 	NUTRITION_FIELDS,
 	openClosedImportNotes,
 	formatCompactRecipeTime,
@@ -1289,4 +1291,87 @@ test('shared parameterized HTTPS URL and IP helpers preserve client and server v
 		'127.0.0.1'
 	);
 	assert.equal(parseHttpsUrl('https://127.0.0.1:8443/path'), null);
+});
+
+test('normalizeRecipeSourceUrl strips hashes, trailing slashes, and tracking params on public HTTPS URLs', () => {
+	assert.equal(
+		normalizeRecipeSourceUrl(
+			'HTTPS://Recipes.Example.COM/tomato-butter-beans/?utm_source=newsletter&UTM_MEDIUM=email&fbclid=abc123&gclid=xyz&servings=4&page=2#recipe-card'
+		),
+		'https://recipes.example.com/tomato-butter-beans?page=2&servings=4'
+	);
+	assert.equal(
+		normalizeRecipeSourceUrl('https://recipes.example.com/tomato-butter-beans///'),
+		'https://recipes.example.com/tomato-butter-beans'
+	);
+	assert.equal(
+		normalizeRecipeSourceUrl('https://recipes.example.com/'),
+		'https://recipes.example.com'
+	);
+	assert.equal(normalizeRecipeSourceUrl('http://recipes.example.com/tomato-butter-beans'), null);
+	assert.equal(normalizeRecipeSourceUrl('https://localhost/recipe'), null);
+	assert.equal(normalizeRecipeSourceUrl('https://127.0.0.1/recipe'), null);
+	assert.equal(normalizeRecipeSourceUrl('https://user:pass@recipes.example.com/recipe'), null);
+	assert.equal(normalizeRecipeSourceUrl('not a url'), null);
+	assert.equal(normalizeRecipeSourceUrl(''), null);
+	assert.equal(normalizeRecipeSourceUrl(undefined), null);
+});
+
+test('findMatchingSavedRecipe matches saved recipes by normalized URL or title and ignores unsaved entries', () => {
+	const savedUrlRecipe = sampleDraft({
+		id: 'saved-beans',
+		title: 'Tomato butter beans with garlicky toast',
+		source: 'https://recipes.example.com/tomato-butter-beans/',
+		saved: true
+	});
+	const savedTitleRecipe = sampleDraft({
+		id: 'saved-chili',
+		title: 'Weeknight Smoky Black Bean Chili',
+		source: undefined,
+		saved: true
+	});
+	const unsavedSeedRecipe = sampleDraft({
+		id: 'unsaved-pasta',
+		title: 'Lemon Garlic Pasta',
+		source: 'https://recipes.example.com/lemon-garlic-pasta',
+		saved: false
+	});
+	const recipes = [unsavedSeedRecipe, savedUrlRecipe, savedTitleRecipe];
+
+	// Matches saved URL ignoring hash, trailing slash, and tracking parameters
+	const byUrl = findMatchingSavedRecipe(recipes, {
+		url: 'https://recipes.example.com/tomato-butter-beans?utm_source=ig&fbclid=999#steps'
+	});
+	assert.deepEqual(byUrl, { recipe: savedUrlRecipe, matchedBy: 'url' });
+
+	// Prefers URL match when URL and title point to different saved recipes
+	const urlPriority = findMatchingSavedRecipe(recipes, {
+		url: 'https://recipes.example.com/tomato-butter-beans',
+		title: 'Weeknight Smoky Black Bean Chili'
+	});
+	assert.deepEqual(urlPriority, { recipe: savedUrlRecipe, matchedBy: 'url' });
+
+	// Matches normalized title with brand suffix, case, and whitespace differences
+	const byTitle = findMatchingSavedRecipe(recipes, {
+		title: '  weeknight   smoky black bean chili | Example Kitchen '
+	});
+	assert.deepEqual(byTitle, { recipe: savedTitleRecipe, matchedBy: 'title' });
+
+	// Ignores unsaved recipes even when URL and title match
+	assert.equal(
+		findMatchingSavedRecipe(recipes, {
+			url: 'https://recipes.example.com/lemon-garlic-pasta',
+			title: 'Lemon Garlic Pasta'
+		}),
+		null
+	);
+
+	// Returns null when nothing matches
+	assert.equal(
+		findMatchingSavedRecipe(recipes, {
+			url: 'https://recipes.example.com/brand-new-dish',
+			title: 'Brand New Dish'
+		}),
+		null
+	);
 });

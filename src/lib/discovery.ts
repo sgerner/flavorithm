@@ -5,6 +5,7 @@ import {
 	indexUsablePantry,
 	matchRecipePantry,
 	normalizeName,
+	singularizeWord,
 	type PantryLotIndex
 } from './domain.ts';
 import {
@@ -235,62 +236,6 @@ export function mergeGeneratePreferences(
 		diet,
 		allergies
 	};
-}
-
-const IRREGULAR_SINGULARS: Record<string, string> = {
-	anchovies: 'anchovy',
-	berries: 'berry',
-	cherries: 'cherry',
-	cranberries: 'cranberry',
-	strawberries: 'strawberry',
-	blueberries: 'blueberry',
-	raspberries: 'raspberry',
-	blackberries: 'blackberry',
-	pastries: 'pastry',
-	cookies: 'cookie',
-	brownies: 'brownie',
-	blondies: 'blondie',
-	pierogies: 'pierogi',
-	tomatoes: 'tomato',
-	potatoes: 'potato',
-	avocadoes: 'avocado',
-	mangoes: 'mango',
-	halves: 'half',
-	loaves: 'loaf',
-	leaves: 'leaf',
-	calves: 'calf',
-	knives: 'knife'
-};
-
-const INVARIANT_S_WORDS = new Set([
-	'couscous',
-	'asparagus',
-	'hummus',
-	'houmous',
-	'molasses',
-	'swiss',
-	'bass',
-	'citrus',
-	'lemongrass',
-	'watercress',
-	'oats',
-	'grits'
-]);
-
-function singularizeWord(word: string): string {
-	if (IRREGULAR_SINGULARS[word]) return IRREGULAR_SINGULARS[word];
-	if (INVARIANT_S_WORDS.has(word)) return word;
-	if (word.length > 4 && word.endsWith('ies')) return `${word.slice(0, -3)}y`;
-	if (
-		word.length > 3 &&
-		word.endsWith('s') &&
-		!word.endsWith('ss') &&
-		!word.endsWith('us') &&
-		!word.endsWith('is')
-	) {
-		return word.slice(0, -1);
-	}
-	return word;
 }
 
 function wordTokens(value: string): string[] {
@@ -1937,6 +1882,7 @@ const KNOWN_CULINARY_TERMS: Set<string> = (() => {
 		'kale',
 		'spinach',
 		'chard',
+		'greens',
 		'arugula',
 		'rocket',
 		'lettuce',

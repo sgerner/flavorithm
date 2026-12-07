@@ -1,14 +1,9 @@
 import { HOST_CONNECTION_ID } from './ai-connections.ts';
 import { createInitialState, defaultPreferences, themes } from './data.ts';
-import { backfillSampleData, clearSampleData } from './kitchen-workflows.ts';
+import { backfillSampleData } from './kitchen-workflows.ts';
 import { readPendingJournal } from './offline-sync.ts';
 import { COVER_PATH, MAX_RECIPES } from './domain.ts';
-import {
-	isHttpsUrl,
-	MAX_RECIPE_SOURCE_URL_LENGTH,
-	normalizeRecipeTagLabel,
-	normalizeRecipeTagMatchKey
-} from './recipe-draft.ts';
+import { isHttpsUrl, MAX_RECIPE_SOURCE_URL_LENGTH, normalizePinnedTags } from './recipe-draft.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -194,49 +189,12 @@ export function restoreExpiredSessionAccount(storage: StorageLike): User | null 
 	return journal.records.length > 0 ? cached : null;
 }
 
-export function clearAccountStorage(storage: StorageLike, userId: string): void {
-	if (!userId) return;
-	const encodedId = encodeURIComponent(userId);
-	const matchesUserKey = (key: string) =>
-		key.startsWith('flavorithm-') &&
-		key !== 'flavorithm-guest-kitchen' &&
-		key !== 'flavorithm-started' &&
-		key !== 'flavorithm-legacy-kitchen-backup' &&
-		(key.includes(`:${userId}:`) ||
-			key.includes(`:${encodedId}:`) ||
-			key === `flavorithm-voice:${userId}` ||
-			key === `flavorithm-voice:${encodedId}`);
-	try {
-		if (typeof storage.length === 'number' && typeof storage.key === 'function') {
-			const toRemove: string[] = [];
-			for (let index = 0; index < storage.length; index += 1) {
-				const key = storage.key(index);
-				if (key && matchesUserKey(key)) toRemove.push(key);
-			}
-			for (const key of toRemove) storage.removeItem(key);
-			return;
-		}
-		for (const key of Object.keys(storage)) {
-			if (matchesUserKey(key)) storage.removeItem(key);
-		}
-	} catch {
-		// Best-effort local cleanup after server account deletion.
-	}
-}
-
 export const SESSION_EXPIRED_CODE = 'session_expired';
 export const SESSION_EXPIRED_MESSAGE =
 	'Your session expired. Sign in again to sync edits saved on this device.';
 export const HOUSEHOLD_LOCKED_EDIT_MESSAGE =
 	'Your session expired. Sign in again to view or edit your household kitchen.';
 export const HOUSEHOLD_LOCKED_EXPORT_MESSAGE = 'Sign in again to export your kitchen.';
-
-export function isHouseholdViewLocked(options: {
-	user: User | null;
-	sessionExpired: boolean;
-}): boolean {
-	return Boolean(options.user) && options.sessionExpired;
-}
 
 export function shouldStageHouseholdKitchen(options: {
 	user: User | null;
@@ -260,20 +218,6 @@ export function isLocalSessionExpiredResponse(options: {
 	);
 }
 
-export function shouldPersistGuestKitchen(options: {
-	managedAuth: boolean;
-	user: User | null;
-	sessionExpired: boolean;
-	guestPersistenceReady: boolean;
-}): boolean {
-	return (
-		!options.managedAuth &&
-		!options.user &&
-		!options.sessionExpired &&
-		options.guestPersistenceReady
-	);
-}
-
 export function shouldScheduleAutoSync(options: {
 	user: User | null;
 	sessionExpired: boolean;
@@ -290,43 +234,6 @@ export function shouldScheduleAutoSync(options: {
 		!options.syncErrors &&
 		options.online
 	);
-}
-
-export function resolveLocalAuthTransition(options: {
-	previousMode: string;
-	nextMode: string;
-	previousUser: User | null;
-	nextUser: User | null;
-}): {
-	managedAuth: boolean;
-	modeChanged: boolean;
-	localSessionExpired: boolean;
-	changedIdentity: boolean;
-} {
-	const managedAuth = options.nextMode !== 'local';
-	const modeChanged = options.previousMode !== options.nextMode;
-	const localSessionExpired = !managedAuth && Boolean(options.previousUser) && !options.nextUser;
-	const changedIdentity =
-		!localSessionExpired &&
-		Boolean(
-			(options.previousUser &&
-				(options.previousUser.id !== options.nextUser?.id ||
-					options.previousUser.householdId !== options.nextUser?.householdId)) ||
-			(modeChanged && managedAuth && options.nextUser)
-		);
-	return { managedAuth, modeChanged, localSessionExpired, changedIdentity };
-}
-
-export function resolveRegistrationGuestSeed(
-	storage: StorageLike,
-	currentKitchen: AppState,
-	options: { sessionExpired: boolean; user: User | null }
-): AppState {
-	const seed =
-		options.sessionExpired || options.user
-			? restoreGuestKitchen(storage).kitchen
-			: sanitizeKitchenState(currentKitchen);
-	return clearSampleData(seed);
 }
 
 function parseFiniteNumber(value: unknown): number | undefined {
@@ -734,22 +641,7 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 				.filter(Boolean)
 				.slice(0, 8)
 		: undefined;
-	let pinnedTags: string[] | undefined;
-	if (Array.isArray(value.pinnedTags)) {
-		const seen = new Set<string>();
-		const deduped: string[] = [];
-		for (const item of value.pinnedTags) {
-			if (typeof item !== 'string') continue;
-			const normalized = normalizeRecipeTagLabel(item).slice(0, 60).trim();
-			if (!normalized) continue;
-			const key = normalizeRecipeTagMatchKey(normalized) || normalized.toLowerCase();
-			if (seen.has(key)) continue;
-			seen.add(key);
-			deduped.push(normalized);
-			if (deduped.length >= 24) break;
-		}
-		if (deduped.length > 0) pinnedTags = deduped;
-	}
+	const pinnedTags = normalizePinnedTags(value.pinnedTags);
 	const onboardingStatus =
 		value.onboardingStatus === 'completed' || value.onboardingStatus === 'skipped'
 			? value.onboardingStatus

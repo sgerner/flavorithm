@@ -21,7 +21,6 @@ import {
 	inferIngredientCategory,
 	normalizeName,
 	parseCalendarDate,
-	parseIngredientLines,
 	resolveShoppingQuantity,
 	roundShoppingQuantity,
 	unitInfo,
@@ -1434,11 +1433,81 @@ export function countRemainingShoppingItems(
 	return remaining;
 }
 
-/** Filter shopping rows according to the active shopping status and source scope filters. */
+export type ShoppingSort = 'unpurchased-first' | 'name' | 'order';
+
+export type FilterShoppingOptions = {
+	query?: string;
+	recipesById?: ReadonlyMap<
+		string,
+		Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
+	>;
+	meals?: readonly Meal[];
+	attributionIndex?: ShoppingAttributionIndex;
+	pinnedIds?: Iterable<string>;
+};
+
+export type SortShoppingOptions = {
+	pinnedRow?: { id: string; index: number } | null;
+};
+
+function normalizeShoppingSearchText(raw: string | undefined): string {
+	return typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim().toLowerCase() : '';
+}
+
+function shoppingItemMatchesQuery(
+	item: ShoppingItem,
+	normalizedQuery: string,
+	recipesById?: ReadonlyMap<
+		string,
+		Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
+	>,
+	attributionIndex?: ShoppingAttributionIndex
+): boolean {
+	if (normalizeShoppingSearchText(item.name).includes(normalizedQuery)) return true;
+	if (item.note && normalizeShoppingSearchText(item.note).includes(normalizedQuery)) return true;
+	const sourceKey = item.sourceKey;
+	if (!sourceKey) return false;
+	if (sourceKey.startsWith('recipe:')) {
+		const recipe = recipesById ? resolveShoppingRecipeScope(sourceKey, recipesById) : undefined;
+		if (recipe && normalizeShoppingSearchText(recipe.title).includes(normalizedQuery)) return true;
+		const scopeMap = attributionIndex?.get(sourceKey);
+		if (scopeMap && item.name.trim()) {
+			const bucket = scopeMap.get(bucketKey(item.name, item.unit.trim() || 'piece'));
+			if (bucket) {
+				if (
+					bucket.qualifier &&
+					normalizeShoppingSearchText(bucket.qualifier).includes(normalizedQuery)
+				) {
+					return true;
+				}
+				for (const dish of bucket.dishes) {
+					if (normalizeShoppingSearchText(dish.title).includes(normalizedQuery)) return true;
+				}
+			}
+		}
+		return false;
+	}
+	const scope = parseMealPlanScope(sourceKey);
+	if (!scope) return false;
+	const scopeMap = attributionIndex?.get(scope.sourceKey);
+	if (!scopeMap || !item.name.trim()) return false;
+	const bucket = scopeMap.get(bucketKey(item.name, item.unit.trim() || 'piece'));
+	if (!bucket) return false;
+	if (bucket.qualifier && normalizeShoppingSearchText(bucket.qualifier).includes(normalizedQuery)) {
+		return true;
+	}
+	for (const dish of bucket.dishes) {
+		if (normalizeShoppingSearchText(dish.title).includes(normalizedQuery)) return true;
+	}
+	return false;
+}
+
+/** Filter shopping rows according to purchase status, source scope, and optional search query. */
 export function filterShoppingItems(
 	shopping: ShoppingItem[],
 	filter: ShoppingFilter,
-	sourceFilter = 'all'
+	sourceFilter = 'all',
+	options?: FilterShoppingOptions
 ): ShoppingItem[] {
 	const normalizedSource = sourceFilter.trim() || 'all';
 	const bySource =
@@ -1447,7 +1516,71 @@ export function filterShoppingItems(
 			: normalizedSource === MANUAL_SHOPPING_SCOPE
 				? shopping.filter((item) => !item.sourceKey)
 				: shopping.filter((item) => item.sourceKey === normalizedSource);
-	return filter === 'unpurchased' ? bySource.filter((item) => !item.checked) : bySource;
+	const byStatus = filter === 'unpurchased' ? bySource.filter((item) => !item.checked) : bySource;
+	const normalizedQuery = normalizeShoppingSearchText(options?.query);
+	if (!normalizedQuery) return byStatus;
+
+	const pinnedSet = new Set<string>();
+	if (options?.pinnedIds) {
+		for (const id of options.pinnedIds) {
+			if (id) pinnedSet.add(id);
+		}
+	}
+	const attributionIndex =
+		options?.attributionIndex ??
+		(options?.recipesById
+			? createShoppingAttributionIndex(byStatus, options.recipesById, options.meals ?? [])
+			: undefined);
+
+	return byStatus.filter(
+		(item) =>
+			pinnedSet.has(item.id) ||
+			shoppingItemMatchesQuery(item, normalizedQuery, options?.recipesById, attributionIndex)
+	);
+}
+
+/** Sort shopping rows for display while optionally pinning an actively edited row at its pre-edit index. */
+export function sortShoppingItems(
+	items: readonly ShoppingItem[],
+	sort: ShoppingSort = 'unpurchased-first',
+	options?: SortShoppingOptions
+): ShoppingItem[] {
+	const pinnedRow = options?.pinnedRow;
+	let pinnedItem: ShoppingItem | undefined;
+	let sortable: readonly ShoppingItem[] = items;
+	if (pinnedRow && pinnedRow.id) {
+		const foundIndex = items.findIndex((item) => item.id === pinnedRow.id);
+		if (foundIndex !== -1) {
+			pinnedItem = items[foundIndex];
+			sortable = items.filter((item) => item.id !== pinnedRow.id);
+		}
+	}
+
+	let sorted: ShoppingItem[];
+	if (sort === 'order') {
+		sorted = [...sortable];
+	} else {
+		const indexed = sortable.map((item, index) => ({ item, index }));
+		if (sort === 'name') {
+			indexed.sort(
+				(a, b) =>
+					(a.item.checked ? 1 : 0) - (b.item.checked ? 1 : 0) ||
+					comparePantryText(a.item.name.trim(), b.item.name.trim()) ||
+					a.index - b.index
+			);
+		} else {
+			indexed.sort(
+				(a, b) => (a.item.checked ? 1 : 0) - (b.item.checked ? 1 : 0) || a.index - b.index
+			);
+		}
+		sorted = indexed.map((entry) => entry.item);
+	}
+
+	if (pinnedItem && pinnedRow) {
+		const targetIndex = Math.max(0, Math.min(pinnedRow.index, sorted.length));
+		sorted.splice(targetIndex, 0, pinnedItem);
+	}
+	return sorted;
 }
 
 /** Reset the shopping filter to 'all' whenever the shopping list is empty. */
@@ -1693,7 +1826,7 @@ function buildMealPlanScopeBucketMap(
 	return byBucket;
 }
 
-/** Pre-index active recipe and meal-plan buckets so row attribution and qualifiers run in O(1) per row. */
+/** Pre-index recipe and meal-plan buckets across checked and unchecked rows so attribution and search run in O(1) per row. */
 export function createShoppingAttributionIndex(
 	shopping: readonly Pick<ShoppingItem, 'checked' | 'sourceKey'>[],
 	recipesById: ReadonlyMap<
@@ -1704,7 +1837,7 @@ export function createShoppingAttributionIndex(
 ): ShoppingAttributionIndex {
 	const index = new Map<string, ReadonlyMap<string, ShoppingAttributionBucket>>();
 	for (const item of shopping) {
-		if (item.checked || !item.sourceKey) continue;
+		if (!item.sourceKey) continue;
 		if (item.sourceKey.startsWith('recipe:')) {
 			if (index.has(item.sourceKey)) continue;
 			const recipe = resolveShoppingRecipeScope(item.sourceKey, recipesById);
@@ -2194,18 +2327,6 @@ export function clearOverlappingMealScopeDismissals(
 	return next;
 }
 
-/** Extract valid YYYY-MM-DD start dates for all active week:<startDate> scopes in shopping. */
-export function activeWeeklyScopes(shopping: ShoppingItem[]): string[] {
-	const weeks = new Set<string>();
-	for (const item of shopping) {
-		const match = item.sourceKey?.match(/^week:(\d{4}-\d{2}-\d{2})$/);
-		if (match && parseCalendarKey(match[1])) weeks.add(match[1]);
-	}
-	return [...weeks];
-}
-
-export const activeShoppingWeeks = activeWeeklyScopes;
-
 /**
  * Extract live sourceKeys for active `range:*` and `week:*` meal-plan scopes in `shopping`,
  * filtering out checked-only historical `range:*` scopes (`endDate < todayKey` with zero
@@ -2673,30 +2794,6 @@ export function refreshMealPlanScope(
 	return shopping ? { ...state, shopping } : state;
 }
 
-/** Refresh one custom date-range shopping scope (1 to 31 inclusive days) from incomplete planned meals. */
-export function refreshRangeShopping(
-	state: AppState,
-	startDate: string | undefined,
-	endDate: string | undefined,
-	now: Date = new Date(),
-	options?: RefreshMealPlanOptions
-): AppState {
-	const validated = validateShoppingDateRange(startDate, endDate);
-	if (!validated.ok) return state;
-	return refreshMealPlanScope(state, validated.sourceKey, now, options);
-}
-
-/** Refresh one weekly shopping-list scope from incomplete planned meals in that 7-day window. */
-export function refreshWeekShopping(
-	state: AppState,
-	startDate: string | undefined,
-	now: Date = new Date(),
-	options?: RefreshMealPlanOptions
-): AppState {
-	if (!startDate) return state;
-	return refreshMealPlanScope(state, `week:${startDate}`, now, options);
-}
-
 /**
  * Refresh multiple meal-plan shopping scopes (`range:<start>..<end>` and `week:<start>`) while
  * skipping checked-only historical scopes with zero uncompleted meals and allocating usable
@@ -2710,23 +2807,6 @@ export function refreshMealPlanScopes(
 ): AppState {
 	const shopping = refreshMealPlanScopesShopping(state, scopeKeys, now, options);
 	return shopping ? { ...state, shopping } : state;
-}
-
-/**
- * Refresh multiple weekly shopping-list scopes while skipping checked-only historical weeks
- * with zero uncompleted meals and pre-indexing recipes and pantry lots once across active weeks.
- */
-export function refreshWeeks(
-	state: AppState,
-	weekStarts: Iterable<string>,
-	now: Date = new Date(),
-	options?: { resetEdits?: boolean }
-): AppState {
-	const scopeKeys: string[] = [];
-	for (const startDate of weekStarts) {
-		if (startDate) scopeKeys.push(`week:${startDate}`);
-	}
-	return refreshMealPlanScopes(state, scopeKeys, now, options);
 }
 
 function nextFreeItemId(item: ShoppingItem, usedIds: Set<string>): string {
@@ -2917,7 +2997,15 @@ export type StagedPantryItem = {
 	quantity: number | string | null;
 	unit: string;
 	category: string;
+	expires?: string;
 };
+
+/** Normalize a manual or staged pantry best-before date to strict YYYY-MM-DD or empty string. */
+export function normalizePantryExpiryDate(value?: string): string {
+	const trimmed = (value ?? '').trim();
+	if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return '';
+	return parseCalendarDate(trimmed) ? trimmed : '';
+}
 
 export type PantryAddition = {
 	id?: string;
@@ -2941,6 +3029,7 @@ export function normalizeStagedScanDraft(item: StagedPantryItem): StagedPantryIt
 	item.name = (item.name ?? '').trim().slice(0, 100);
 	item.unit = (item.unit ?? '').trim().slice(0, 40) || 'each';
 	item.category = (item.category ?? '').trim().slice(0, 60) || 'Pantry';
+	item.expires = normalizePantryExpiryDate(item.expires);
 	if (
 		item.quantity === null ||
 		item.quantity === undefined ||
@@ -2981,15 +3070,11 @@ export function stageScannedIngredients(
 			name,
 			quantity: roundPantryQuantity(item.quantity),
 			unit: unitInfo(item.unit).display.slice(0, 40) || 'each',
-			category: item.category.trim().slice(0, 60) || 'Pantry'
+			category: item.category.trim().slice(0, 60) || 'Pantry',
+			expires: ''
 		});
 	}
 	return staged;
-}
-
-/** Parse comma-, semicolon-, or newline-separated manual pantry entries. */
-export function parseManualPantryInput(input: string): PantryAddition[] {
-	return parseIngredientLines(input);
 }
 
 /**
