@@ -1694,6 +1694,73 @@ test('parses conversational free-text allergies, medical synonyms, parenthetical
 		}).hasConflict,
 		false
 	);
+
+	// Unified singularization aligns -es/-ies plurals, invariant greens, and 3-letter stopwords.
+	const stopwordAllergyText =
+		'I was diagnosed its reaction has radishes, peaches, chilies, and greens';
+	assert.deepEqual(parseAllergies(stopwordAllergyText), ['radish', 'peach', 'chili', 'greens']);
+
+	const radishSalad = recipe({
+		id: 'radish-salad',
+		ingredients: [{ name: 'sliced radish', quantity: 4, unit: 'each' }]
+	});
+	const peachCrisp = recipe({
+		id: 'peach-crisp',
+		ingredients: [{ name: 'ripe peach', quantity: 2, unit: 'each' }]
+	});
+	const chiliStew = recipe({
+		id: 'chili-stew',
+		ingredients: [{ name: 'red chili', quantity: 1, unit: 'each' }]
+	});
+	const collardDish = recipe({
+		id: 'collard-dish',
+		ingredients: [{ name: 'collard greens', quantity: 1, unit: 'bunch' }]
+	});
+	const greenBeansDish = recipe({
+		id: 'green-beans-dish',
+		ingredients: [{ name: 'green beans', quantity: 8, unit: 'oz' }]
+	});
+
+	for (const [candidate, allergyInput, expectedStem] of [
+		[radishSalad, 'radishes', 'radish'],
+		[peachCrisp, 'peaches', 'peach'],
+		[chiliStew, 'chilies', 'chili'],
+		[collardDish, 'greens', 'greens']
+	] as const) {
+		const report = evaluateRecipeConflicts(candidate, {
+			diet: 'none',
+			allergies: allergyInput
+		});
+		assert.equal(report.hasConflict, true, `expected "${allergyInput}" to flag "${candidate.id}"`);
+		assert.deepEqual(report.allergenMatches, [expectedStem]);
+		assert.deepEqual(report.unrecognizedAllergens, []);
+	}
+
+	const greenBeansReport = evaluateRecipeConflicts(greenBeansDish, {
+		diet: 'none',
+		allergies: 'greens'
+	});
+	assert.equal(greenBeansReport.hasConflict, false);
+	assert.deepEqual(greenBeansReport.unrecognizedAllergens, []);
+
+	const plainWaterGreensReport = evaluateRecipeConflicts(plainWater, {
+		diet: 'none',
+		allergies: 'greens'
+	});
+	assert.equal(plainWaterGreensReport.hasConflict, false);
+	assert.deepEqual(plainWaterGreensReport.unrecognizedAllergens, []);
+
+	const rankedSafe = rankRecipes(
+		[radishSalad, peachCrisp, chiliStew, collardDish, greenBeansDish],
+		[],
+		preferences({
+			allergies: stopwordAllergyText
+		})
+	);
+	assert.deepEqual(
+		rankedSafe.map((item) => item.id),
+		['green-beans-dish']
+	);
 });
 
 test('covers nut/peanut expansions, span-scoped exemptions, seafood/fish species, dairy/egg/gluten/meat gaps, prepared foods, and oats/buckwheat/soba label checks', () => {
