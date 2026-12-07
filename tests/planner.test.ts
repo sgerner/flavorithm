@@ -199,6 +199,7 @@ function injectPlannerHook(svelteSource: string): string {
 		get planningNote() { return planningNote; },
 		get mealNote() { return mealNote; },
 		set mealNote(value: string) { mealNote = value; },
+		get mealNoteError() { return mealNoteError; },
 		get plannedServings() { return plannedServings; },
 		set plannedServings(value: number | null) { plannedServings = value; },
 		get editingMealRecipeId() { return editingMealRecipeId; },
@@ -662,6 +663,7 @@ type PlannerHarnessApi = {
 	mealSlot: string;
 	readonly planningNote: boolean;
 	mealNote: string;
+	readonly mealNoteError: string;
 	plannedServings: number | null;
 	editingMealRecipeId: string;
 	pickingForSlot: boolean;
@@ -11786,6 +11788,296 @@ test('reopenCookedMeal enforces requireActiveHouseholdSession when locked, resto
 		api.deductPantry = true;
 		await api.markMealCooked();
 		assert.equal(api.kitchen.pantry.find((p) => p.id === 'lot-rigatoni')?.quantity, 500);
+	} finally {
+		harness.dispose();
+		statusMod.resetStatus();
+	}
+});
+
+test('meal-plan notes are included in share text and iCalendar exports, enable toolbar exports on note-only weeks, and are editable on recipe dialogs with Undo', async () => {
+	const encoder = new TextEncoder();
+	const decoder = new TextDecoder('utf-8', { fatal: true });
+	const chicken = {
+		...makeRecipe('r-lemon-chicken', 'Lemon-herb chicken & crispy potatoes'),
+		time: 40,
+		description: 'Crispy skin, bright herbs.',
+		source: 'https://recipes.example.com/lemon-chicken'
+	};
+	const soup = makeRecipe('r-tomato-soup', 'Roasted Tomato Soup');
+	const recipes = [chicken, soup];
+
+	// 1. Pure planner helpers: note-only week skips blank/completed/unscheduled/orphaned entries and exports standalone notes
+	const noteOnlyMeals: Meal[] = [
+		{ id: 'n-blank', date: '2026-12-07', slot: 'Breakfast', note: '   ' },
+		{
+			id: 'n-completed',
+			date: '2026-12-07',
+			slot: 'Lunch',
+			note: 'Done note',
+			completedAt: '2026-12-07T12:00:00.000Z'
+		},
+		{ id: 'n-unscheduled', date: '2026-12-07', slot: 'Unscheduled', note: 'Ignored log' },
+		{
+			id: 'n-orphaned-recipe',
+			date: '2026-12-07',
+			slot: 'Dinner',
+			recipeId: 'r-deleted',
+			servings: 2,
+			note: 'Should not export when recipe was deleted'
+		},
+		{
+			id: 'n-dinner',
+			date: '2026-12-08',
+			slot: 'Dinner',
+			note: '  Thai takeout; extra lime, peanut\\sauce 🥘  '
+		},
+		{
+			id: 'n-breakfast',
+			date: '2026-12-08',
+			slot: 'Breakfast',
+			note: 'Coffee & croissants'
+		}
+	];
+	const noteOnlyScheduled = scheduledMealsForWeek({
+		weekStart: '2026-12-07',
+		meals: noteOnlyMeals,
+		recipes
+	});
+	assert.equal(noteOnlyScheduled.length, 2);
+	assert.equal(noteOnlyScheduled[0]?.slot, 'Breakfast');
+	assert.equal(noteOnlyScheduled[0]?.recipe, undefined);
+	assert.equal(noteOnlyScheduled[0]?.servings, undefined);
+	assert.equal(noteOnlyScheduled[0]?.title, 'Coffee & croissants');
+	assert.equal(noteOnlyScheduled[0]?.note, 'Coffee & croissants');
+	assert.equal(noteOnlyScheduled[1]?.slot, 'Dinner');
+	assert.equal(noteOnlyScheduled[1]?.title, 'Thai takeout; extra lime, peanut\\sauce 🥘');
+
+	const noteOnlyShare = formatMealPlanShareText({
+		weekStart: '2026-12-07',
+		meals: noteOnlyMeals,
+		recipes
+	});
+	assert.equal(
+		noteOnlyShare,
+		[
+			'Meal plan · Dec 7 – 13, 2026',
+			[
+				'Tuesday, Dec 8',
+				'- Breakfast: Coffee & croissants',
+				'- Dinner: Thai takeout; extra lime, peanut\\sauce 🥘'
+			].join('\n')
+		].join('\n\n')
+	);
+
+	// 2. Mixed week: recipe meal with note, recipe meal without note, and standalone note
+	const longUtf8Note = `Defrost chicken thighs; double pan sauce, serve with salad — ${'🥘é日'.repeat(20)}`;
+	const mixedMeals: Meal[] = [
+		...noteOnlyMeals,
+		{
+			id: 'm-mon-dinner',
+			date: '2026-12-07',
+			slot: 'Dinner',
+			recipeId: chicken.id,
+			servings: 2,
+			note: `  ${longUtf8Note}  `
+		},
+		{
+			id: 'm-wed-lunch',
+			date: '2026-12-09',
+			slot: 'Lunch',
+			recipeId: soup.id,
+			servings: 1,
+			note: '   '
+		}
+	];
+	const mixedShare = formatMealPlanShareText({
+		weekStart: '2026-12-07',
+		meals: mixedMeals,
+		recipes
+	});
+	assert.equal(
+		mixedShare,
+		[
+			'Meal plan · Dec 7 – 13, 2026',
+			[
+				'Monday, Dec 7',
+				`- Dinner: Lemon-herb chicken & crispy potatoes (2 servings) — ${longUtf8Note}`
+			].join('\n'),
+			[
+				'Tuesday, Dec 8',
+				'- Breakfast: Coffee & croissants',
+				'- Dinner: Thai takeout; extra lime, peanut\\sauce 🥘'
+			].join('\n'),
+			['Wednesday, Dec 9', '- Lunch: Roasted Tomato Soup (1 serving)'].join('\n')
+		].join('\n\n')
+	);
+
+	const mixedIcs = formatMealPlanIcs({
+		weekStart: '2026-12-07',
+		meals: mixedMeals,
+		recipes,
+		dtstamp: '2026-12-06T08:15:30.000Z'
+	});
+	assert.equal(mixedIcs.endsWith('\r\n'), true);
+	for (const rawLine of mixedIcs.slice(0, -2).split('\r\n')) {
+		const bytes = encoder.encode(rawLine);
+		assert.ok(bytes.byteLength <= 75, `line exceeded 75 octets: ${bytes.byteLength}`);
+		assert.equal(decoder.decode(bytes), rawLine);
+	}
+	const unfoldedMixed = mixedIcs.replace(/\r\n /g, '').trimEnd().split('\r\n');
+	assert.equal(unfoldedMixed.filter((l) => l === 'BEGIN:VEVENT').length, 4);
+	assert.equal(
+		unfoldedMixed.includes('SUMMARY:Dinner: Thai takeout\\; extra lime\\, peanut\\\\sauce 🥘'),
+		true
+	);
+	assert.equal(
+		unfoldedMixed.includes('DESCRIPTION:Note: Thai takeout\\; extra lime\\, peanut\\\\sauce 🥘'),
+		true
+	);
+	assert.equal(
+		unfoldedMixed.includes(
+			`DESCRIPTION:2 servings\\nTime: 40 min\\nCrispy skin\\, bright herbs.\\nSource: https://recipes.example.com/lemon-chicken\\nNote: ${escapeIcsText(longUtf8Note)}`
+		),
+		true
+	);
+	const soupDesc = unfoldedMixed.find((line) => line.startsWith('DESCRIPTION:1 serving'));
+	assert.ok(soupDesc, 'expected DESCRIPTION line for Roasted Tomato Soup');
+	assert.equal(soupDesc.includes('Note:'), false);
+
+	// 3. SSR: toolbar export buttons are enabled on note-only weeks, and recipe dialogs expose optional Note field + helper copy
+	const noteOnlyWeekRender = renderPlannerHtml((api) => {
+		const mondayKey = api.dateKey(api.week[0]);
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [chicken],
+			meals: [{ id: 'note-only-1', date: mondayKey, slot: 'Dinner', note: 'Thai takeout' }]
+		};
+	});
+	const noteShareBtn = noteOnlyWeekRender.html.match(
+		/<button[^>]*aria-label="(Share meal plan, [^"]+)"[^>]*>/
+	);
+	const noteExportBtn = noteOnlyWeekRender.html.match(
+		/<button[^>]*aria-label="(Export calendar, [^"]+)"[^>]*>/
+	);
+	assert.ok(noteShareBtn);
+	assert.ok(noteExportBtn);
+	assert.equal(noteShareBtn[0].includes('disabled'), false);
+	assert.equal(noteExportBtn[0].includes('disabled'), false);
+
+	const scheduleDialogRender = renderPlannerHtml(
+		(api) => {
+			api.kitchen = { ...dataMod.createNewUserState(), recipes: [chicken], meals: [] };
+			api.planRecipe(chicken);
+		},
+		undefined,
+		{ withFormField: true }
+	);
+	assert.match(scheduleDialogRender.html, /<h2>Schedule a recipe<\/h2>/);
+	assert.match(scheduleDialogRender.html, /id="plan-note"/);
+	assert.match(
+		scheduleDialogRender.html,
+		/Optional note up to 200 characters, such as prep reminders or side dishes\./
+	);
+
+	const editDialogRender = renderPlannerHtml(
+		(api) => {
+			const mondayKey = api.dateKey(api.week[0]);
+			const planned: Meal = {
+				id: 'm-edit-ssr',
+				date: mondayKey,
+				slot: 'Dinner',
+				recipeId: chicken.id,
+				servings: 2,
+				note: 'Defrost chicken thighs'
+			};
+			api.kitchen = { ...dataMod.createNewUserState(), recipes: [chicken], meals: [planned] };
+			api.editPlannedMeal(planned);
+		},
+		undefined,
+		{ withFormField: true }
+	);
+	assert.match(editDialogRender.html, /<h2>Edit planned meal<\/h2>/);
+	assert.match(editDialogRender.html, /id="edit-meal-note"/);
+	assert.match(editDialogRender.html, /value="Defrost chicken thighs"/);
+	assert.match(
+		editDialogRender.html,
+		/Optional note up to 200 characters, such as prep reminders or side dishes\./
+	);
+
+	// 4. Reactive runtime: note-only Basil export actions + scheduling, editing, clearing, validating, and undoing recipe meal notes
+	const harness = createReactivePlanner();
+	try {
+		const { api, downloads, navigatorState } = harness;
+		const todayKey = api.dateKey(new Date());
+		const mondayKey = api.dateKey(api.week[0]);
+
+		// Note-only week Basil share-plan and export-calendar succeed instead of empty-week warning
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [chicken],
+			meals: [{ id: 'n-visible', date: mondayKey, slot: 'Dinner', note: 'Dinner at Sam’s' }]
+		};
+		let copiedPlan = '';
+		navigatorState.clipboard = {
+			writeText: async (text) => {
+				copiedPlan = text;
+			}
+		};
+		await api.applyButler([{ type: 'ui', action: 'share-plan' }], JSON.stringify(api.kitchen));
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.match(copiedPlan, /- Dinner: Dinner at Sam’s/);
+		assert.equal(api.toast, 'Meal plan copied.');
+
+		await api.applyButler([{ type: 'ui', action: 'export-calendar' }], JSON.stringify(api.kitchen));
+		assert.equal(downloads.length, 1);
+		assert.match(downloads[0]!.content, /SUMMARY:Dinner: Dinner at Sam’s\r\n/);
+		assert.match(downloads[0]!.content, /DESCRIPTION:Note: Dinner at Sam’s\r\n/);
+
+		// Schedule a recipe with an optional note (and verify >200-char rejection first)
+		api.kitchen = { ...dataMod.createNewUserState(), recipes: [chicken], meals: [] };
+		api.planRecipe(chicken, 2, todayKey);
+		await svelte.tick();
+		assert.equal(api.modal, 'plan');
+		assert.equal(api.planningNote, false);
+		api.mealNote = 'x'.repeat(201);
+		await api.addMeal();
+		assert.equal(api.modal, 'plan');
+		assert.equal(api.kitchen.meals.length, 0);
+		assert.match(api.mealNoteError, /200 characters or fewer/);
+
+		api.mealNote = '  Defrost chicken thighs  ';
+		await api.addMeal();
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(api.kitchen.meals[0]?.recipeId, chicken.id);
+		assert.equal(api.kitchen.meals[0]?.note, 'Defrost chicken thighs');
+
+		// Edit planned recipe meal: reject >200-char note, then update note and verify Undo
+		api.editPlannedMeal(api.kitchen.meals[0]!);
+		await svelte.tick();
+		assert.equal(api.modal, 'editMeal');
+		assert.equal(api.mealNote, 'Defrost chicken thighs');
+		api.mealNote = 'y'.repeat(201);
+		await api.saveMealChanges();
+		assert.equal(api.modal, 'editMeal');
+		assert.match(api.mealNoteError, /200 characters or fewer/);
+
+		api.mealNote = '  Double pan sauce  ';
+		await api.saveMealChanges();
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.meals[0]?.note, 'Double pan sauce');
+		api.toastUndo?.();
+		assert.equal(api.kitchen.meals[0]?.note, 'Defrost chicken thighs');
+
+		// Clear note on recipe meal and verify Undo restores it
+		api.editPlannedMeal(api.kitchen.meals[0]!);
+		api.mealNote = '   ';
+		await api.saveMealChanges();
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.meals[0]?.note, undefined);
+		assert.equal('note' in api.kitchen.meals[0]!, false);
+		api.toastUndo?.();
+		assert.equal(api.kitchen.meals[0]?.note, 'Defrost chicken thighs');
 	} finally {
 		harness.dispose();
 		statusMod.resetStatus();
