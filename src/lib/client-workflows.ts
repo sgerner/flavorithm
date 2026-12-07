@@ -7,12 +7,7 @@ import { createNewUserState, createUnhydratedState, defaultPreferences } from '#
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { clearSampleData, hasSampleData } from '#lib/kitchen-workflows.ts';
 import { canonicalEqual, mergeKitchenStates } from '#lib/offline-sync.ts';
-import {
-	hasIngredientsOrServingsChanged,
-	isValidNutrition,
-	type RecipeDraftBaseline
-} from '#lib/recipe-draft.ts';
-import type { AppState, Preferences, Recipe, User } from '#lib/types.ts';
+import type { AppState, Preferences, User } from '#lib/types.ts';
 
 export { canonicalEqual };
 
@@ -997,73 +992,6 @@ export function createScopedWorkflow<Context = void>(options?: {
 			setBusy(false);
 			return hadPending;
 		}
-	};
-}
-
-/** Apply a completed nutrition refresh only to the matching recipe in the active collection. */
-export function applyScopedNutritionResult(options: {
-	recipes: Recipe[];
-	selected: Recipe | null;
-	targetRecipeId: string;
-	nutrition: unknown;
-	baseline?: RecipeDraftBaseline;
-}): { applied: boolean; invalid: boolean; recipes: Recipe[]; selected: Recipe | null } {
-	const raw =
-		options.nutrition &&
-		typeof options.nutrition === 'object' &&
-		'nutrition' in options.nutrition &&
-		(options.nutrition as { nutrition?: unknown }).nutrition !== undefined
-			? (options.nutrition as { nutrition: unknown }).nutrition
-			: options.nutrition;
-	const candidate =
-		raw && typeof raw === 'object'
-			? (raw as Recipe['nutrition'])
-			: (null as Recipe['nutrition'] | null);
-	if (!candidate || !isValidNutrition(candidate)) {
-		return {
-			applied: false,
-			invalid: true,
-			recipes: options.recipes,
-			selected: options.selected
-		};
-	}
-	const index = options.recipes.findIndex((recipe) => recipe.id === options.targetRecipeId);
-	if (index === -1) {
-		return {
-			applied: false,
-			invalid: false,
-			recipes: options.recipes,
-			selected: options.selected
-		};
-	}
-	const target = options.recipes[index]!;
-	if (
-		options.baseline &&
-		(hasIngredientsOrServingsChanged(target, options.baseline) ||
-			(options.selected?.id === options.targetRecipeId &&
-				hasIngredientsOrServingsChanged(options.selected, options.baseline)))
-	) {
-		return {
-			applied: false,
-			invalid: false,
-			recipes: options.recipes,
-			selected: options.selected
-		};
-	}
-	const updatedRecipe: Recipe = {
-		...target,
-		nutrition: { ...candidate },
-		nutritionStale: false
-	};
-	const nextRecipes = options.recipes.slice();
-	nextRecipes[index] = updatedRecipe;
-	const nextSelected =
-		options.selected?.id === options.targetRecipeId ? updatedRecipe : options.selected;
-	return {
-		applied: true,
-		invalid: false,
-		recipes: nextRecipes,
-		selected: nextSelected
 	};
 }
 
