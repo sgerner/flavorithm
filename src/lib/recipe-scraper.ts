@@ -761,7 +761,7 @@ function isTitleDecorationChar(ch: string): boolean {
 	);
 }
 
-function normalizeComparableTitle(value: string): string {
+export function normalizeComparableTitle(value: string): string {
 	const decoded = decodeRecipeText(value);
 	const compact: string[] = [];
 	let pendingSpace = false;
@@ -791,7 +791,7 @@ function normalizeComparableTitle(value: string): string {
 
 const TITLE_BRAND_SEPARATORS = [' | ', ' - ', ' – ', ' — ', ' • ', ' · ', ' :: '];
 
-function expandComparableTitleVariants(value: string): string[] {
+export function expandComparableTitleVariants(value: string): string[] {
 	const full = normalizeComparableTitle(value);
 	if (!full) return [];
 	const variants = [full];

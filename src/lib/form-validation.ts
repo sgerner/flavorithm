@@ -129,6 +129,17 @@ export function validateMealNote(value: string): string {
 	return '';
 }
 
+export function validateOptionalMealNote(value: string): string {
+	const trimmed = value.trim();
+	if (!trimmed) {
+		return '';
+	}
+	if (trimmed.length > MAX_MEAL_NOTE_LENGTH) {
+		return `Keep notes to ${MAX_MEAL_NOTE_LENGTH} characters or fewer.`;
+	}
+	return '';
+}
+
 export function validateMealDate(value: string, minDate?: string): string {
 	const trimmed = value.trim();
 	if (!trimmed) {
