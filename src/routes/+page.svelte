@@ -63,6 +63,7 @@
 		validateLeftoverServings,
 		validateMealDate,
 		validateMealNote,
+		validateOptionalMealNote,
 		validatePantryInput,
 		validatePassword,
 		validatePlannedServings,
@@ -2149,9 +2150,10 @@
 		formSubmitted && modal === 'pickRecipe' ? validateMealNote(pickerQuery) : ''
 	);
 	let mealNoteError = $derived(
-		formSubmitted &&
-			((modal === 'plan' && planningNote) || (modal === 'editMeal' && editingNoteMeal))
-			? validateMealNote(mealNote)
+		formSubmitted && (modal === 'plan' || modal === 'editMeal')
+			? (modal === 'plan' && planningNote) || (modal === 'editMeal' && editingNoteMeal)
+				? validateMealNote(mealNote)
+				: validateOptionalMealNote(mealNote)
 			: ''
 	);
 	let mealServingsError = $derived(
@@ -8201,6 +8203,7 @@
 		return (
 			!validateMealDate(mealDate, minDate) &&
 			!validatePlannedServings(servings) &&
+			!validateOptionalMealNote(mealNote) &&
 			typeof servings === 'number'
 		);
 	}
@@ -9048,7 +9051,7 @@
 			date: updatedDate,
 			slot: mealSlot,
 			servings: plannedServings,
-			...(meal.note !== undefined ? { note: meal.note } : {})
+			note: mealNote.trim() || null
 		});
 		if (result.status !== 'updated') {
 			await focusInvalidMealField();
@@ -9443,11 +9446,13 @@
 			return;
 		}
 		const scheduledDate = mealDate;
+		const trimmedNote = mealNote.trim();
 		const result = schedulePlannedMeal(kitchen, {
 			recipeId: targetRecipe.id,
 			date: scheduledDate,
 			slot: mealSlot,
-			servings: Math.round(plannedServings)
+			servings: Math.round(plannedServings),
+			...(trimmedNote ? { note: trimmedNote } : {})
 		});
 		if (result.status !== 'scheduled') {
 			await focusInvalidMealField();
@@ -11631,6 +11636,17 @@
 					bind:value={plannedServings}
 					{...field}
 				/>
+			{/snippet}
+		</FormField>
+		<FormField
+			id={`${idPrefix}-note`}
+			label="Note"
+			help={`Optional note up to ${MAX_MEAL_NOTE_LENGTH} characters, such as prep reminders or side dishes.`}
+			error={mealNoteError}
+			alert={!mealDateError && !mealServingsError}
+		>
+			{#snippet children(field)}
+				<input type="text" maxlength={MAX_MEAL_NOTE_LENGTH} bind:value={mealNote} {...field} />
 			{/snippet}
 		</FormField>{/if}
 {/snippet}
