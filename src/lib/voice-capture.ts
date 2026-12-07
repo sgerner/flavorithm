@@ -6,18 +6,12 @@ import {
 	roundShoppingQuantity
 } from './domain.ts';
 import { identityHeaders, isIdentityMismatch, type TabIdentity } from './identity-headers.ts';
-import type { ShoppingItem, User } from './types.ts';
+import type { ShoppingItem } from './types.ts';
 import { MAX_VOICE_SECONDS, type VoiceOptions, type VoiceProvider } from './voice-config.ts';
 export type VoiceState = 'idle' | 'recording' | 'transcribing';
 export type VoiceDialog = 'pantry' | 'import';
 export type VoiceTarget = VoiceDialog | 'shopping';
 export type ResumeDialog = '' | VoiceDialog | 'household';
-
-export function formatVoiceSessionIdentity(
-	user: Pick<User, 'id' | 'householdId'> | null | undefined
-): string {
-	return user?.id ? `${user.id}:${user.householdId ?? ''}` : 'guest';
-}
 
 export function isVoiceDialog(value: string): value is VoiceDialog {
 	return value === 'pantry' || value === 'import';
@@ -617,31 +611,6 @@ export function resolveClosedVoiceContinuation(
 		navigateShopping: false,
 		continuation: isVoiceDialog(currentModal) ? null : continuation
 	};
-}
-
-export function planRetainedVoiceTrigger(input: {
-	hasRetainedAudio: boolean;
-	retainedTarget: VoiceTarget | '';
-	target?: VoiceTarget;
-	confirmedReplace?: boolean;
-	modal: string;
-	page: string;
-	overlay: boolean;
-	reviewingDraft: boolean;
-}): 'proceed' | 'reopen' | 'confirm-replace' {
-	if (!input.hasRetainedAudio || !input.retainedTarget || input.confirmedReplace) {
-		return 'proceed';
-	}
-	if (input.target && input.target !== input.retainedTarget) {
-		return 'proceed';
-	}
-	const active = isVoiceTargetActive(input.retainedTarget, {
-		modal: input.modal,
-		page: input.page,
-		overlay: input.overlay,
-		reviewingDraft: input.reviewingDraft
-	});
-	return active ? 'confirm-replace' : 'reopen';
 }
 
 export function appendDictatedText(target: VoiceTarget, current: string, incoming: string): string {

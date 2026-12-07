@@ -82,32 +82,45 @@
 	import {
 		calendarDayScrollLeft,
 		captureCookUndoSnapshot,
+		clampQuickPlannerServings,
+		countUncompletedWeekRecipeMeals,
+		DEFAULT_WEEK_SERVINGS,
 		defaultPlannerMealDate,
 		defaultPlannerShoppingRange,
 		formatMealPlanIcs,
 		formatMealPlanShareText,
+		formatPickerSlotSubtitle,
 		hasPlannerMealCapacity,
 		isPastPlannerDate,
 		isPastPlannerWeek,
+		isValidQuickPlannerServings,
 		KITCHEN_CHANGED_MESSAGE,
+		MAX_QUICK_PLANNER_SERVINGS,
 		maxPlannerShoppingEndDate,
 		MEAL_PLAN_CHANGED_MESSAGE,
 		MEAL_STORAGE_LIMIT_MESSAGE,
 		mealMatchesSnapshot,
 		mealPlanIcsFilename,
 		mealPlanShareFilename,
+		MIN_QUICK_PLANNER_SERVINGS,
 		minPlannerMealDate,
+		parseQuickPlannerServingsInput,
 		plannerShoppingRangeInvalidFields,
 		plannerWeekShopLabel,
+		QUICK_WEEK_SERVING_PRESETS,
 		resolveCookMaxServings,
+		resolveInitialWeekServingsDraft,
 		resolvePlannerShoppingPreset,
+		resolveSlotPickerServings,
 		scheduledMealsForWeek,
+		stepQuickPlannerServings,
 		syncPlannerShoppingRange,
 		undoCookCompletion,
 		undoEditedMeal,
 		undoScheduledMeal,
 		validateCookCompletionForm,
 		validatePlannerSlotPick,
+		validateQuickPlannerServings,
 		visibleCalendarDayDate,
 		visiblePlannerRecipes,
 		weekOffsetFromStarts,
@@ -139,6 +152,7 @@
 		ChevronRight,
 		LogOut,
 		Download,
+		Upload,
 		Copy,
 		Share2,
 		Leaf,
@@ -240,6 +254,7 @@
 		revertShoppingItem,
 		saveEditedRecipe as upsertEditedRecipe,
 		savePlannedMealChanges,
+		scaleWeekPlannedMeals,
 		schedulePlannedMeal,
 		scopeCoversDate,
 		setShoppingItemChecked,
@@ -420,7 +435,6 @@
 		isVoiceTargetActive,
 		planVoiceRetry,
 		planVoiceStart,
-		planRetainedVoiceTrigger,
 		resolveClosedDialog,
 		resolveClosedVoiceContinuation,
 		resolveVoicePostAuth,
@@ -488,7 +502,15 @@
 		shouldStageHouseholdKitchen,
 		teardownToGuestKitchen
 	} from '#lib/guest-storage.ts';
-	import { exportKitchenArchive } from '#lib/kitchen-export.ts';
+	import {
+		MAX_BACKUP_FILE_BYTES,
+		exportKitchenArchive,
+		isPopulatedKitchenState,
+		parseKitchenBackupJson,
+		prepareKitchenBackupImport,
+		type KitchenBackupImportMode,
+		type ParsedKitchenBackup
+	} from '#lib/kitchen-export.ts';
 	import {
 		IDENTITY_MISMATCH_CODE,
 		IDENTITY_MISMATCH_MESSAGE,
@@ -563,6 +585,27 @@
 	let sendingSync = $state(false);
 	let syncErrors = $state('');
 	let quarantinedSync = $state(false);
+	let detachedRecovery = $state(false);
+	let mergeBackupInput = $state<HTMLInputElement | null>(null);
+	let replaceBackupInput = $state<HTMLInputElement | null>(null);
+	let backupBusy = $state(false);
+	let backupImportError = $state('');
+	let backupImportNotice = $state('');
+	let backupImportToastId = $state<number | null>(null);
+	let pendingBackupReplace = $state<{
+		filename: string;
+		backup: Extract<ParsedKitchenBackup, { ok: true }>;
+	} | null>(null);
+	function resetBackupImportDialogState(clearNotice = true) {
+		backupImportError = '';
+		pendingBackupReplace = null;
+		if (clearNotice) {
+			backupImportNotice = '';
+			backupImportToastId = null;
+		}
+		if (mergeBackupInput) mergeBackupInput.value = '';
+		if (replaceBackupInput) replaceBackupInput.value = '';
+	}
 	let conflicts = $state<SyncConflict[]>([]);
 	let reviewedEtag = $state<string | null>(null);
 	function hasPendingKitchenSync(): boolean {
@@ -1326,6 +1369,7 @@
 	}
 	function clearHouseholdViewState(preserveSelected = false) {
 		resetRecipeSubflows(preserveSelected);
+		resetQuickPlannerServingsState();
 		butlerOpen = false;
 		weekOffset = 0;
 		plannerVisited = false;
@@ -1412,6 +1456,9 @@
 		clearAIConnectionState();
 		clearHouseholdViewState();
 		kitchenSync?.clearContext();
+		quarantinedSync = false;
+		detachedRecovery = false;
+		resetBackupImportDialogState();
 		user = null;
 		sessionExpired = false;
 		syncEditable = false;
@@ -1527,6 +1574,9 @@
 			clearSyncContext: () => kitchenSync?.clearContext()
 		});
 		clearSessionExpired();
+		quarantinedSync = false;
+		detachedRecovery = false;
+		resetBackupImportDialogState();
 		user = null;
 		syncEditable = false;
 		syncStatusOwner(true);
@@ -1985,6 +2035,16 @@
 	let shoppingRangeError = $state('');
 	let shoppingRangeToggleEl = $state<HTMLButtonElement | undefined>();
 	let shoppingRangeFormEl = $state<HTMLFormElement | undefined>();
+	let weekServingsOpen = $state(false);
+	let weekServingsDraft = $state<number | null>(DEFAULT_WEEK_SERVINGS);
+	let weekServingsTouched = $state(false);
+	let weekServingsError = $state('');
+	let weekServingsToggleEl = $state<HTMLButtonElement | undefined>();
+	let weekServingsFormEl = $state<HTMLFormElement | undefined>();
+	let sessionPickerServings = $state<number | null>(null);
+	let pickerServingsDraft = $state('');
+	let pickerServingsError = $state('');
+	let pickerServingsInputEl = $state<HTMLInputElement | undefined>();
 	let previousPage = '';
 	let plannerVisited = false;
 	const plannerScrollByWeek = new Map<number, number>();
@@ -2954,6 +3014,9 @@
 				meal.date <= endDate
 		).length;
 	});
+	let uncompletedVisibleWeekMealCount = $derived(
+		countUncompletedWeekRecipeMeals(kitchen.meals, visibleWeekStart, visibleWeekEnd)
+	);
 	let recipesById = $derived(new Map(kitchen.recipes.map((recipe) => [recipe.id, recipe])));
 	let visibleWeekMeals = $derived(
 		scheduledMealsForWeek({
@@ -3184,6 +3247,7 @@
 	$effect.pre(() => {
 		statusStore.setOwner(statusOwner);
 		if (lastPantryOwner && lastPantryOwner !== statusOwner) {
+			resetQuickPlannerServingsState();
 			if (lastPantryOwner !== 'guest:') {
 				if (scanBusy || stagedScanFile) cancelScan(true);
 				cancelGenerate(true);
@@ -3949,6 +4013,7 @@
 				syncErrors = status.error;
 				syncEditable = status.ready || status.pending || Boolean(kitchenSync?.canEdit());
 				quarantinedSync = Boolean(kitchenSync?.quarantined().length);
+				detachedRecovery = Boolean(user && kitchenSync?.hasDetachedRecovery(user));
 			},
 			transport: (owner) => ({
 				identity: { userId: owner.id, householdId: owner.householdId },
@@ -4537,7 +4602,9 @@
 					Boolean(currentPassword || newPassword || confirmNewPassword) ||
 					aiSettingsTouched ||
 					voiceSettingsTouched ||
-					Boolean(apiKey.trim()))) ||
+					Boolean(apiKey.trim()) ||
+					Boolean(pendingBackupReplace) ||
+					backupBusy)) ||
 			((modal === 'household' || modal === 'confirmJoin') && Boolean(joinCode.trim())) ||
 			(modal === 'delete' && Boolean(deletePassword))
 	);
@@ -4614,6 +4681,13 @@
 	function exportPendingChanges() {
 		kitchenPersistence?.flush();
 		void exportKitchen();
+	}
+	function discardRecovery() {
+		if (!requireActiveHouseholdSession()) return;
+		if (!user || !kitchenSync) return;
+		kitchenSync.discardDetachedRecovery(undefined, user);
+		detachedRecovery = Boolean(user && kitchenSync.hasDetachedRecovery(user));
+		notify('Previous household recovery data discarded.');
 	}
 	function scheduleAutoSyncIfReady() {
 		scheduleSyncRetry();
@@ -5449,6 +5523,7 @@
 		openModal('settings', trigger);
 		settingsSubmitted = false;
 		error = '';
+		resetBackupImportDialogState(false);
 		resetAccountForms(user);
 		if (sessionExpired) {
 			try {
@@ -8101,6 +8176,9 @@
 			closeShoppingRangePicker();
 			return;
 		}
+		if (weekServingsOpen) {
+			closeWeekServingsPicker();
+		}
 		if (!shoppingRangeStart || !shoppingRangeEnd) {
 			const todayKey = dateKey(now);
 			const activeBar = deriveMealPlanScopeBarState(kitchen.shopping, kitchen.meals, todayKey);
@@ -8118,6 +8196,153 @@
 		}
 		shoppingRangeError = '';
 		shoppingRangeOpen = true;
+	}
+	function resetQuickPlannerServingsState() {
+		sessionPickerServings = null;
+		pickerServingsDraft = '';
+		pickerServingsError = '';
+		weekServingsOpen = false;
+		weekServingsDraft = DEFAULT_WEEK_SERVINGS;
+		weekServingsTouched = false;
+		weekServingsError = '';
+	}
+	function syncPickerServingsDraftFromSession() {
+		pickerServingsDraft = isValidQuickPlannerServings(sessionPickerServings)
+			? String(sessionPickerServings)
+			: '';
+		pickerServingsError = '';
+	}
+	function setSessionPickerServings(value: number | string | null) {
+		const parsed = parseQuickPlannerServingsInput(value);
+		if (parsed.mode === 'default') {
+			sessionPickerServings = null;
+			pickerServingsDraft = '';
+			pickerServingsError = '';
+			return;
+		}
+		if (parsed.mode === 'custom') {
+			sessionPickerServings = parsed.value;
+			pickerServingsDraft = String(parsed.value);
+			pickerServingsError = '';
+			return;
+		}
+		pickerServingsDraft = typeof value === 'string' ? value : String(value);
+		pickerServingsError = parsed.error;
+	}
+	function stepSessionPickerServings(delta: -1 | 1) {
+		const fallbackYield = rankedPickerRecipes[0]?.servings ?? 2;
+		const next = stepQuickPlannerServings(sessionPickerServings, delta, fallbackYield);
+		sessionPickerServings = next;
+		pickerServingsDraft = String(next);
+		pickerServingsError = '';
+	}
+	function resetSessionPickerServings() {
+		sessionPickerServings = null;
+		pickerServingsDraft = '';
+		pickerServingsError = '';
+	}
+	function closeWeekServingsPicker(restoreFocus = false) {
+		weekServingsOpen = false;
+		weekServingsError = '';
+		if (restoreFocus) weekServingsToggleEl?.focus({ preventScroll: true });
+	}
+	function toggleWeekServingsPicker() {
+		if (weekServingsOpen) {
+			closeWeekServingsPicker();
+			return;
+		}
+		if (shoppingRangeOpen) {
+			closeShoppingRangePicker();
+		}
+		weekServingsDraft = resolveInitialWeekServingsDraft(
+			kitchen.meals,
+			visibleWeekStart,
+			visibleWeekEnd,
+			sessionPickerServings,
+			weekServingsTouched && isValidQuickPlannerServings(weekServingsDraft)
+				? weekServingsDraft
+				: null
+		);
+		weekServingsError = '';
+		weekServingsOpen = true;
+	}
+	function applyWeekServingsPreset(servings: number) {
+		weekServingsDraft = clampQuickPlannerServings(servings, DEFAULT_WEEK_SERVINGS);
+		weekServingsTouched = true;
+		weekServingsError = '';
+	}
+	function stepWeekServingsDraft(delta: -1 | 1) {
+		weekServingsDraft = stepQuickPlannerServings(weekServingsDraft, delta, DEFAULT_WEEK_SERVINGS);
+		weekServingsTouched = true;
+		weekServingsError = '';
+	}
+	async function submitWeekServings(event?: SubmitEvent, now: Date = new Date()) {
+		event?.preventDefault();
+		if (!requireActiveHouseholdSession()) return;
+		const validationError = validateQuickPlannerServings(weekServingsDraft);
+		if (validationError || !isValidQuickPlannerServings(weekServingsDraft)) {
+			weekServingsError = validationError;
+			await tick();
+			focusFirstInvalid(weekServingsFormEl);
+			return;
+		}
+		weekServingsError = '';
+		weekServingsTouched = true;
+		const targetServings = weekServingsDraft;
+		commitInlineEdits();
+		const previousKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+		const customizedBefore = customizedMealPlanIds(kitchen.shopping);
+		const scaled = scaleWeekPlannedMeals(
+			kitchen,
+			{
+				weekStart: visibleWeekStart,
+				weekEnd: visibleWeekEnd,
+				servings: targetServings
+			},
+			now,
+			{ activeScopes: trackedScopes }
+		);
+		if (scaled.status === 'no-meals') {
+			notify('Plan a meal in this week first to set week servings.');
+			return;
+		}
+		if (scaled.status === 'unchanged') {
+			weekServingsOpen = false;
+			notify(
+				`Planned meals this week are already set to ${targetServings} ${targetServings === 1 ? 'serving' : 'servings'}.`
+			);
+			return;
+		}
+		if (scaled.status !== 'updated') {
+			return;
+		}
+		kitchen = scaled.state;
+		refreshActiveScopes(
+			affectedMealPlanScopes(previousKitchen.shopping, scaled.mutatedDates, {
+				meals: [...previousKitchen.meals, ...kitchen.meals],
+				now
+			})
+		);
+		syncTrackedScopesWithActiveShopping();
+		pruneEditingShoppingState();
+		const retired = countRetiredIds(customizedBefore, kitchen.shopping);
+		const appliedKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+		weekServingsOpen = false;
+		const mealWord = scaled.updatedCount === 1 ? 'meal' : 'meals';
+		const servingWord = targetServings === 1 ? 'serving' : 'servings';
+		notify(
+			`Updated ${scaled.updatedCount} planned ${mealWord} to ${targetServings} ${servingWord}${retiredCustomizedClause(retired)}.`,
+			() => {
+				commitInlineEdits();
+				const currentKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+				const reverted = mergeKitchenUndo(appliedKitchen, previousKitchen, currentKitchen);
+				if (!reverted) {
+					notify(KITCHEN_CHANGED_MESSAGE);
+					return;
+				}
+				replaceKitchen(reverted);
+			}
+		);
 	}
 	function expandActiveShoppingRange(now: Date = new Date()) {
 		const currentBar = deriveMealPlanScopeBarState(kitchen.shopping, kitchen.meals, dateKey(now));
@@ -8237,7 +8462,9 @@
 			pickingForSlot = true;
 			mealDate = slotTarget.date;
 			mealSlot = slotTarget.slot;
+			syncPickerServingsDraftFromSession();
 		} else {
+			pickerServingsError = '';
 			mealDate = resolveDefaultPlannerDate();
 			mealSlot = 'Dinner';
 		}
@@ -8303,6 +8530,15 @@
 	function choosePickedRecipe(recipe: Recipe) {
 		if (!requireActiveHouseholdSession()) return;
 		if (pickingForSlot && mealDate && isMealSlot(mealSlot)) {
+			if (pickerServingsError) {
+				pickerServingsInputEl?.focus({ preventScroll: true });
+				return;
+			}
+			if (sessionPickerServings !== null && !isValidQuickPlannerServings(sessionPickerServings)) {
+				pickerServingsError = validateQuickPlannerServings(sessionPickerServings);
+				pickerServingsInputEl?.focus({ preventScroll: true });
+				return;
+			}
 			const slotPickError = validatePlannerSlotPick({
 				date: mealDate,
 				todayKey: dateKey(new Date()),
@@ -8315,7 +8551,7 @@
 			}
 			const scheduledDate = mealDate;
 			const scheduledSlot = mealSlot;
-			const servings = isValidServings(recipe.servings) ? recipe.servings : 2;
+			const servings = resolveSlotPickerServings(recipe.servings, sessionPickerServings);
 			const result = schedulePlannedMeal(kitchen, {
 				recipeId: recipe.id,
 				date: scheduledDate,
@@ -9524,6 +9760,7 @@
 			}
 			hostFallbackForcedPersonal = false;
 			pendingSettingsDiscard = null;
+			resetBackupImportDialogState();
 			resetAccountForms(user);
 			settingsFocusTarget = false;
 			aiSettingsTouched = false;
@@ -9643,6 +9880,27 @@
 		const active = typeof document !== 'undefined' ? document.activeElement : null;
 		return isInsideShoppingRange(active);
 	}
+	function isInsideWeekServings(node: unknown): boolean {
+		if (!node || typeof node !== 'object') return false;
+		if (
+			weekServingsFormEl &&
+			(node === weekServingsFormEl ||
+				(typeof weekServingsFormEl.contains === 'function' &&
+					weekServingsFormEl.contains(node as Node)))
+		) {
+			return true;
+		}
+		const candidate = node as { closest?: (selector: string) => unknown };
+		return (
+			typeof candidate.closest === 'function' &&
+			Boolean(candidate.closest('#planner-week-servings'))
+		);
+	}
+	function isFocusInWeekServings(eventTarget?: unknown): boolean {
+		if (isInsideWeekServings(eventTarget)) return true;
+		const active = typeof document !== 'undefined' ? document.activeElement : null;
+		return isInsideWeekServings(active);
+	}
 	function requestModalClose() {
 		if (modal === 'import' && typeof recipeImport?.requestClose === 'function') {
 			void recipeImport.requestClose();
@@ -9754,9 +10012,10 @@
 		} else if (
 			activeToast?.undo &&
 			!(
-				(page === 'planner' || page === 'shopping') &&
-				shoppingRangeOpen &&
-				isFocusInShoppingRange(e.target)
+				((page === 'planner' || page === 'shopping') &&
+					shoppingRangeOpen &&
+					isFocusInShoppingRange(e.target)) ||
+				(page === 'planner' && weekServingsOpen && isFocusInWeekServings(e.target))
 			)
 		) {
 			e.preventDefault?.();
@@ -9764,6 +10023,9 @@
 		} else if ((page === 'planner' || page === 'shopping') && shoppingRangeOpen) {
 			e.preventDefault?.();
 			closeShoppingRangePicker(true);
+		} else if (page === 'planner' && weekServingsOpen) {
+			e.preventDefault?.();
+			closeWeekServingsPicker(true);
 		} else if (activeToast) {
 			e.preventDefault?.();
 			dismissToast(false, true);
@@ -10150,6 +10412,7 @@
 				online: online && navigator.onLine,
 				pendingSnapshot: currentUser ? (kitchenSync?.snapshot() ?? null) : null,
 				quarantined: currentUser ? kitchenSync?.quarantined?.() : undefined,
+				detachedHouseholds: currentUser ? kitchenSync?.detachedRecovery?.(currentUser) : undefined,
 				hasPendingSync: currentUser ? pendingSync : false,
 				storage: currentUser ? safeBrowserStorage('localStorage') : null,
 				fetcher: currentUser
@@ -10207,6 +10470,294 @@
 			);
 		} finally {
 			exporting = false;
+		}
+	}
+	function triggerMergeBackup() {
+		if (!requireActiveHouseholdSession() || backupBusy) return;
+		if (unhydratedReadOnly) {
+			backupImportError = 'Wait for your kitchen to finish loading before importing a backup.';
+			pendingBackupReplace = null;
+			return;
+		}
+		backupImportError = '';
+		pendingBackupReplace = null;
+		if (mergeBackupInput) {
+			mergeBackupInput.value = '';
+			mergeBackupInput.click();
+		}
+	}
+	function triggerReplaceBackup() {
+		if (!requireActiveHouseholdSession() || backupBusy) return;
+		if (unhydratedReadOnly) {
+			backupImportError = 'Wait for your kitchen to finish loading before importing a backup.';
+			pendingBackupReplace = null;
+			return;
+		}
+		backupImportError = '';
+		pendingBackupReplace = null;
+		if (replaceBackupInput) {
+			replaceBackupInput.value = '';
+			replaceBackupInput.click();
+		}
+	}
+	function cancelBackupReplace() {
+		if (backupBusy) return;
+		pendingBackupReplace = null;
+	}
+	async function readSelectedBackupFile(
+		file: File
+	): Promise<
+		{ ok: true; backup: Extract<ParsedKitchenBackup, { ok: true }> } | { ok: false; error: string }
+	> {
+		const lowerName = file.name.trim().toLowerCase();
+		if (lowerName.endsWith('.paprikarecipes')) {
+			return {
+				ok: false,
+				error:
+					'Paprika (.paprikarecipes) files are not supported. Import a Flavorithm flavorithm-kitchen.json or flavorithm-data.json archive.'
+			};
+		}
+		if (lowerName && !lowerName.endsWith('.json')) {
+			return {
+				ok: false,
+				error:
+					'Unsupported backup format. Import a Flavorithm flavorithm-kitchen.json or flavorithm-data.json archive.'
+			};
+		}
+		if (typeof file.size === 'number' && file.size > MAX_BACKUP_FILE_BYTES) {
+			return {
+				ok: false,
+				error: 'This backup file is too large to import (maximum 5 MB archive, 1 MB kitchen state).'
+			};
+		}
+		let rawText = '';
+		try {
+			rawText =
+				typeof file.text === 'function' ? await file.text() : await new Response(file).text();
+		} catch {
+			return {
+				ok: false,
+				error: 'Could not read the selected backup file. Try selecting the JSON file again.'
+			};
+		}
+		const parsed = parseKitchenBackupJson(rawText);
+		if (!parsed.ok) {
+			return { ok: false, error: parsed.error };
+		}
+		return { ok: true, backup: parsed };
+	}
+	async function verifyReplaceHouseholdPermission(): Promise<string> {
+		if (!user) return '';
+		const currentUserId = user.id;
+		if (!members.some((member) => member.id === currentUserId)) {
+			if (!online || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+				return 'Connect to verify household ownership before replacing a shared kitchen, or use Merge backup.';
+			}
+			try {
+				await refreshHousehold();
+			} catch (e) {
+				if (sessionExpired) return HOUSEHOLD_LOCKED_EDIT_MESSAGE;
+				return (
+					(e as Error).message ||
+					'Could not verify household permissions. Use Merge backup or try again.'
+				);
+			}
+		}
+		if (!user || user.id !== currentUserId) {
+			return 'Your account changed while checking household permissions. Try again.';
+		}
+		const currentMember = members.find((member) => member.id === currentUserId);
+		const isOwner = canManageHousehold || currentMember?.role === 'owner';
+		if (members.length > 1 && !isOwner) {
+			return 'Only a household owner can replace a shared household kitchen from backup. Use Merge backup instead.';
+		}
+		return '';
+	}
+	function persistImportedKitchenNow() {
+		kitchenPersistence?.persist();
+		if (
+			user &&
+			online &&
+			(typeof navigator === 'undefined' || navigator.onLine) &&
+			!sessionExpired &&
+			!unhydratedReadOnly
+		) {
+			clearTimeout(saveTimer);
+			void retrySync();
+		}
+	}
+	function applyValidatedBackupImport(
+		mode: KitchenBackupImportMode,
+		parsedBackup: Extract<ParsedKitchenBackup, { ok: true }>,
+		filename: string
+	) {
+		if (!requireActiveHouseholdSession()) return;
+		if (unhydratedReadOnly) {
+			backupImportError = 'Wait for your kitchen to finish loading before importing a backup.';
+			pendingBackupReplace = null;
+			return;
+		}
+		commitInlineEdits();
+		clearEditingShoppingState();
+		pantryDraft = null;
+		const previousKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+		const previousShowStarter = showStarter;
+		const storage = safeBrowserStorage('localStorage');
+		const previousStartedFlag = storage?.getItem('flavorithm-started') ?? null;
+		const prepared = prepareKitchenBackupImport({
+			mode,
+			currentState: previousKitchen,
+			backupState: parsedBackup.state,
+			filename
+		});
+		if (!prepared.ok) {
+			backupImportError = prepared.error;
+			pendingBackupReplace = null;
+			return;
+		}
+		pendingBackupReplace = null;
+		backupImportError = '';
+		replaceKitchen(prepared.state);
+		resetPantryFilters();
+		shoppingFilter = resolveShoppingFilter(prepared.state.shopping, shoppingFilter);
+		shoppingSourceFilter = resolveShoppingSourceFilter(
+			prepared.state.shopping,
+			shoppingSourceFilter
+		);
+		if (mode === 'replace') {
+			snapshotSettingsInitialState();
+		}
+		if (!user && !managedAuth) {
+			showStarter = false;
+			storage?.setItem('flavorithm-started', 'yes');
+		}
+		persistImportedKitchenNow();
+		const appliedKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+		notify(prepared.summary, () => {
+			if (!requireActiveHouseholdSession()) return;
+			commitInlineEdits();
+			clearEditingShoppingState();
+			pantryDraft = null;
+			const currentKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+			const reverted = mergeKitchenUndo(appliedKitchen, previousKitchen, currentKitchen);
+			if (!reverted) {
+				backupImportNotice = '';
+				backupImportToastId = null;
+				notify('Your kitchen changed again. Review the current values before editing.');
+				return;
+			}
+			replaceKitchen(reverted);
+			resetPantryFilters();
+			shoppingFilter = resolveShoppingFilter(reverted.shopping, shoppingFilter);
+			shoppingSourceFilter = resolveShoppingSourceFilter(reverted.shopping, shoppingSourceFilter);
+			if (mode === 'replace') {
+				snapshotSettingsInitialState();
+			}
+			if (!user && !managedAuth && showStarter === false && previousShowStarter) {
+				showStarter = true;
+				if (previousStartedFlag === null) storage?.removeItem('flavorithm-started');
+				else storage?.setItem('flavorithm-started', previousStartedFlag);
+			}
+			persistImportedKitchenNow();
+			backupImportNotice = '';
+			backupImportToastId = null;
+			notify('Backup import undone.');
+		});
+		backupImportNotice = prepared.summary;
+		backupImportToastId = statusStore.state.toast?.id ?? null;
+	}
+	async function handleMergeBackupInput(event: Event) {
+		const input = event.currentTarget as HTMLInputElement | null;
+		const file = input?.files?.[0] ?? null;
+		if (input) input.value = '';
+		if (!file || backupBusy) return;
+		if (!requireActiveHouseholdSession()) return;
+		if (unhydratedReadOnly) {
+			backupImportError = 'Wait for your kitchen to finish loading before importing a backup.';
+			pendingBackupReplace = null;
+			return;
+		}
+		backupBusy = true;
+		backupImportError = '';
+		pendingBackupReplace = null;
+		try {
+			const loaded = await readSelectedBackupFile(file);
+			if (!loaded.ok) {
+				backupImportError = loaded.error;
+				return;
+			}
+			applyValidatedBackupImport('merge', loaded.backup, file.name || 'flavorithm-kitchen.json');
+		} finally {
+			backupBusy = false;
+		}
+	}
+	async function handleReplaceBackupInput(event: Event) {
+		const input = event.currentTarget as HTMLInputElement | null;
+		const file = input?.files?.[0] ?? null;
+		if (input) input.value = '';
+		if (!file || backupBusy) return;
+		if (!requireActiveHouseholdSession()) return;
+		if (unhydratedReadOnly) {
+			backupImportError = 'Wait for your kitchen to finish loading before importing a backup.';
+			pendingBackupReplace = null;
+			return;
+		}
+		backupBusy = true;
+		backupImportError = '';
+		pendingBackupReplace = null;
+		try {
+			const loaded = await readSelectedBackupFile(file);
+			if (!loaded.ok) {
+				backupImportError = loaded.error;
+				return;
+			}
+			const filename = file.name || 'flavorithm-kitchen.json';
+			const precheck = prepareKitchenBackupImport({
+				mode: 'replace',
+				currentState: sanitizeKitchenState($state.snapshot(kitchen) as AppState),
+				backupState: loaded.backup.state,
+				filename
+			});
+			if (!precheck.ok) {
+				backupImportError = precheck.error;
+				return;
+			}
+			const permissionError = await verifyReplaceHouseholdPermission();
+			if (permissionError) {
+				backupImportError = permissionError;
+				return;
+			}
+			commitInlineEdits();
+			if (isPopulatedKitchenState(kitchen)) {
+				backupImportNotice = '';
+				backupImportToastId = null;
+				pendingBackupReplace = {
+					filename,
+					backup: loaded.backup
+				};
+				return;
+			}
+			applyValidatedBackupImport('replace', loaded.backup, filename);
+		} finally {
+			backupBusy = false;
+		}
+	}
+	async function confirmBackupReplace() {
+		const pending = pendingBackupReplace;
+		if (!pending || backupBusy) return;
+		if (!requireActiveHouseholdSession()) return;
+		backupBusy = true;
+		backupImportError = '';
+		try {
+			const permissionError = await verifyReplaceHouseholdPermission();
+			if (permissionError) {
+				backupImportError = permissionError;
+				pendingBackupReplace = null;
+				return;
+			}
+			applyValidatedBackupImport('replace', pending.backup, pending.filename);
+		} finally {
+			backupBusy = false;
 		}
 	}
 	function download(content: string, filename: string, type: string) {
@@ -11027,7 +11578,13 @@
 						lastCheckedAt={lastSyncCheckedAt}
 						now={syncClockNow}
 						{conflicts}
-						error={syncErrors}
+						error={syncErrors ||
+							(!householdLocked && quarantinedSync
+								? 'A saved offline journal entry could not be read safely and was quarantined.'
+								: '')}
+						quarantined={quarantinedSync}
+						{detachedRecovery}
+						{discardRecovery}
 						syncNow={() => {
 							void syncKitchenNow();
 						}}
@@ -11651,6 +12208,16 @@
 							<button
 								type="button"
 								class="secondary"
+								class:active={weekServingsOpen}
+								aria-expanded={weekServingsOpen}
+								aria-controls={weekServingsOpen ? 'planner-week-servings' : undefined}
+								bind:this={weekServingsToggleEl}
+								onclick={() => toggleWeekServingsPicker()}
+								><Users size={17} aria-hidden="true" /> Set week servings</button
+							>
+							<button
+								type="button"
+								class="secondary"
 								disabled={isPastPlannerWeek(visibleWeekEnd, todayKey)}
 								onclick={() => shopPlannerDefault()}
 								><ShoppingBasket size={17} />
@@ -11693,6 +12260,101 @@
 							>
 						</span>
 					</div>
+					{#if weekServingsOpen}
+						{@const weekServingsInvalid = Boolean(
+							weekServingsError ||
+							(weekServingsDraft !== null && validateQuickPlannerServings(weekServingsDraft))
+						)}
+						<form
+							id="planner-week-servings"
+							class="week-servings-panel"
+							aria-label="Set week servings"
+							bind:this={weekServingsFormEl}
+							novalidate
+							onsubmit={(e) => void submitWeekServings(e)}
+							in:revealMotion={{ y: -6, duration: 180 }}
+						>
+							<div class="week-servings-presets" role="group" aria-label="Quick serving presets">
+								{#each QUICK_WEEK_SERVING_PRESETS as preset}
+									<button
+										type="button"
+										class:active={!weekServingsError && weekServingsDraft === preset}
+										aria-pressed={!weekServingsError && weekServingsDraft === preset}
+										onclick={() => applyWeekServingsPreset(preset)}>{preset} servings</button
+									>
+								{/each}
+							</div>
+							<div class="week-servings-fields">
+								<div class="week-servings-field">
+									<label class="week-servings-label" for="week-servings-input"
+										>Servings per planned meal</label
+									>
+									<div class="servings-stepper">
+										<button
+											type="button"
+											class="stepper-btn"
+											aria-label="Decrease week servings"
+											disabled={isValidQuickPlannerServings(weekServingsDraft) &&
+												weekServingsDraft <= MIN_QUICK_PLANNER_SERVINGS}
+											onclick={() => stepWeekServingsDraft(-1)}>−</button
+										>
+										<input
+											id="week-servings-input"
+											class="stepper-input"
+											type="number"
+											inputmode="numeric"
+											min={MIN_QUICK_PLANNER_SERVINGS}
+											max={MAX_QUICK_PLANNER_SERVINGS}
+											step="1"
+											bind:value={weekServingsDraft}
+											aria-invalid={weekServingsInvalid ? 'true' : undefined}
+											aria-describedby="week-servings-feedback"
+											oninput={() => {
+												weekServingsTouched = true;
+												weekServingsError = '';
+											}}
+										/>
+										<button
+											type="button"
+											class="stepper-btn"
+											aria-label="Increase week servings"
+											disabled={isValidQuickPlannerServings(weekServingsDraft) &&
+												weekServingsDraft >= MAX_QUICK_PLANNER_SERVINGS}
+											onclick={() => stepWeekServingsDraft(1)}>+</button
+										>
+									</div>
+								</div>
+								<div class="week-servings-actions">
+									<button type="submit" class="primary"
+										><Users size={16} aria-hidden="true" /> Apply to week</button
+									>
+									<button
+										type="button"
+										class="text-button"
+										onclick={() => closeWeekServingsPicker(true)}>Close</button
+									>
+								</div>
+							</div>
+							<p
+								id="week-servings-feedback"
+								class={weekServingsInvalid ? 'error' : 'week-servings-summary'}
+								role={weekServingsError ? 'alert' : undefined}
+							>
+								{#if weekServingsError}
+									{weekServingsError}
+								{:else if weekServingsDraft !== null && validateQuickPlannerServings(weekServingsDraft)}
+									{validateQuickPlannerServings(weekServingsDraft)}
+								{:else if uncompletedVisibleWeekMealCount > 0}
+									Updates {uncompletedVisibleWeekMealCount} uncompleted planned meal{uncompletedVisibleWeekMealCount ===
+									1
+										? ''
+										: 's'} in {visibleWeekLabel}. Cooked meals and notes stay unchanged.
+								{:else}
+									No uncompleted planned recipe meals in {visibleWeekLabel} yet.
+								{/if}
+							</p>
+						</form>
+					{/if}
 					{#if shoppingRangeOpen}
 						{@const rangeFieldErrors = plannerShoppingRangeInvalidFields(
 							shoppingRangeStart,
@@ -13099,22 +13761,34 @@
 			<div class="settings-section">
 				<h3>Your data</h3>
 				<p class="muted">
-					{#if !user}
-						Export the kitchen saved in this browser as JSON.
-					{:else if managedAuth}
-						Export your account and shared kitchen.
+					{#if user && !managedAuth}
+						Export your kitchen as JSON, import a saved Flavorithm backup file directly, or
+						permanently remove your account.
 					{:else}
-						Export your account and shared kitchen, or permanently remove your account.
+						Export your kitchen as JSON, or import a saved Flavorithm backup file directly.
 					{/if}
 				</p>
 				<div class="dialog-actions">
-					<button class="secondary" onclick={exportKitchen}
-						><Download size={16} /> Export my data</button
+					<button type="button" class="secondary" onclick={exportKitchen}
+						><Download size={16} aria-hidden="true" /> Export my data</button
+					><button
+						type="button"
+						class="secondary"
+						disabled={backupBusy}
+						onclick={triggerMergeBackup}
+						><Upload size={16} aria-hidden="true" /> Merge backup</button
+					><button
+						type="button"
+						class="secondary"
+						disabled={backupBusy}
+						onclick={triggerReplaceBackup}>Replace from backup...</button
 					>{#if user && !managedAuth}<button
+							type="button"
 							class="text-button danger"
 							onclick={() => {
 								pendingUnsyncedExit = null;
 								pendingSettingsDiscard = null;
+								pendingBackupReplace = null;
 								parentModal = 'settings';
 								deletePassword = '';
 								error = '';
@@ -13122,6 +13796,60 @@
 							}}>Delete account</button
 						>{/if}
 				</div>
+				<input
+					bind:this={mergeBackupInput}
+					hidden
+					type="file"
+					accept=".json,application/json"
+					aria-label="Merge Flavorithm backup JSON file"
+					onchange={(event) => void handleMergeBackupInput(event)}
+				/>
+				<input
+					bind:this={replaceBackupInput}
+					hidden
+					type="file"
+					accept=".json,application/json"
+					aria-label="Replace kitchen from Flavorithm backup JSON file"
+					onchange={(event) => void handleReplaceBackupInput(event)}
+				/>
+				<p class="field-help backup-import-help">
+					Supports flavorithm-kitchen.json and flavorithm-data.json archives. Personal preferences
+					stay unchanged when merging.
+				</p>
+				{#if backupImportError}<p class="error backup-import-error" role="alert">
+						{backupImportError}
+					</p>{/if}
+				{#if pendingBackupReplace}
+					<div class="unsynced-exit-confirm backup-replace-confirm" role="alert">
+						<p>
+							Replace your current kitchen with <b>{pendingBackupReplace.filename}</b>? Existing
+							recipes, pantry items, planned meals, shopping items, and preferences will be
+							overwritten. You can undo right after importing.
+						</p>
+						<div class="unsynced-exit-actions">
+							<button
+								type="button"
+								class="primary danger-action"
+								disabled={backupBusy}
+								onclick={() => void confirmBackupReplace()}>Replace kitchen</button
+							><button
+								type="button"
+								class="secondary"
+								disabled={backupBusy}
+								onclick={cancelBackupReplace}>Cancel</button
+							>
+						</div>
+					</div>
+				{/if}
+				{#if backupImportNotice && $statusStore.toast?.id === backupImportToastId}
+					<div class="backup-status-banner" role="status">
+						<span class="backup-status-copy"
+							><Check size={16} aria-hidden="true" /> <span>{backupImportNotice}</span></span
+						><button type="button" class="secondary small" onclick={() => runToastUndo()}
+							>Undo</button
+						>
+					</div>
+				{/if}
 			</div>
 			{#if error}<p class="error" role="alert">{error}</p>{/if}
 			{#if pendingSettingsDiscard && accountFormsDirty}
@@ -13533,6 +14261,76 @@
 		{:else if modal === 'pickRecipe'}
 			{@const trimmedPickerNote = pickerQuery.trim()}
 			<h2>Choose a recipe</h2>
+			{#if pickingForSlot && mealDate && isMealSlot(mealSlot)}
+				<p class="muted picker-slot-subtitle">{formatPickerSlotSubtitle(mealSlot, mealDate)}</p>
+				<div class="picker-servings-bar" role="group" aria-label="Servings for planned meals">
+					<div class="picker-servings-main">
+						<label class="picker-servings-label" for="picker-session-servings"
+							>Servings for planned meals</label
+						>
+						<div class="picker-servings-controls">
+							<div class="servings-stepper">
+								<button
+									type="button"
+									class="stepper-btn"
+									aria-label="Decrease planned servings"
+									disabled={!pickerServingsError &&
+										sessionPickerServings !== null &&
+										sessionPickerServings <= MIN_QUICK_PLANNER_SERVINGS}
+									onclick={() => stepSessionPickerServings(-1)}>−</button
+								>
+								<input
+									id="picker-session-servings"
+									class="stepper-input"
+									type="number"
+									inputmode="numeric"
+									min={MIN_QUICK_PLANNER_SERVINGS}
+									max={MAX_QUICK_PLANNER_SERVINGS}
+									step="1"
+									placeholder="Auto"
+									value={pickerServingsDraft}
+									aria-invalid={pickerServingsError ? 'true' : undefined}
+									aria-describedby={pickerServingsError
+										? 'picker-session-servings-error'
+										: 'picker-session-servings-hint'}
+									bind:this={pickerServingsInputEl}
+									oninput={(e) => setSessionPickerServings(e.currentTarget.value)}
+								/>
+								<button
+									type="button"
+									class="stepper-btn"
+									aria-label="Increase planned servings"
+									disabled={!pickerServingsError &&
+										sessionPickerServings !== null &&
+										sessionPickerServings >= MAX_QUICK_PLANNER_SERVINGS}
+									onclick={() => stepSessionPickerServings(1)}>+</button
+								>
+							</div>
+							<button
+								type="button"
+								class="text-button picker-servings-reset"
+								disabled={sessionPickerServings === null && !pickerServingsDraft}
+								onclick={resetSessionPickerServings}>Use recipe default</button
+							>
+						</div>
+					</div>
+					{#if pickerServingsError}
+						<p
+							id="picker-session-servings-error"
+							class="error picker-servings-feedback"
+							role="alert"
+						>
+							{pickerServingsError}
+						</p>
+					{:else}
+						<span id="picker-session-servings-hint" class="visually-hidden"
+							>{sessionPickerServings === null
+								? 'Using each recipe default yield.'
+								: `Remembering ${sessionPickerServings} ${sessionPickerServings === 1 ? 'serving' : 'servings'} across slot picks in this session.`}</span
+						>
+					{/if}
+				</div>
+			{/if}
 			<form class="picker-note-form" novalidate bind:this={dialogFormEl} onsubmit={addPickerNote}>
 				<FormField
 					id="picker-query"
@@ -13582,7 +14380,9 @@
 								decoding="async"
 							/><span
 								><b>{recipe.title}</b><small
-									>{formatCompactRecipeTime(recipe)} · {recipe.cuisine}</small
+									>{formatCompactRecipeTime(recipe)} · {recipe.cuisine}{pickingForSlot
+										? ` · Recipe yields ${recipe.servings}`
+										: ''}</small
 								>{#if conflict.hasConflict}<small class="picker-conflict-warning"
 										><span class="conflict-pill">{conflict.badge}</span>
 										{conflict.summary} · Check labels</small
@@ -13708,7 +14508,13 @@
 				{/if}
 			</div>
 		{/if}
-		<StatusRegion modal open={Boolean(modal)} owner={statusOwner} />
+		<StatusRegion
+			modal
+			open={Boolean(modal)}
+			muted={modal === 'settings' &&
+				Boolean(backupImportNotice && $statusStore.toast?.id === backupImportToastId)}
+			owner={statusOwner}
+		/>
 	</ModalDialog>{/if}
 
 <style>
@@ -14684,10 +15490,251 @@
 		color: var(--muted);
 		font-variant-numeric: tabular-nums;
 	}
+	.backup-import-help {
+		margin: 10px 0 0;
+	}
+	.backup-import-error {
+		margin: 10px 0 0;
+	}
+	.backup-replace-confirm {
+		margin: 12px 0 0;
+	}
+	.backup-status-banner {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		flex-wrap: wrap;
+		margin-top: 12px;
+		padding: 10px 14px;
+		background: var(--wash);
+		color: var(--ink);
+		border: 1px solid var(--line);
+		border-left: 3px solid var(--green);
+		font-size: 14px;
+	}
+	.backup-status-copy {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		min-width: 0;
+		flex: 1 1 220px;
+	}
+	.backup-status-copy span {
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
 	@media (forced-colors: active) {
 		.card-conflict-warning,
 		.conflict-pill {
 			border: 1px solid CanvasText;
+		}
+	}
+	.picker-slot-subtitle {
+		margin: -4px 0 12px;
+		font-size: 13px;
+		line-height: 1.45;
+	}
+	.picker-servings-bar {
+		display: grid;
+		gap: 6px;
+		margin: 0 0 14px;
+		padding: 10px 14px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+		border-radius: 6px;
+	}
+	.picker-servings-main {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 10px 14px;
+	}
+	.picker-servings-label {
+		font-size: 13px;
+		font-weight: 600;
+		color: var(--ink);
+	}
+	.picker-servings-controls {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 10px;
+	}
+	.picker-servings-reset {
+		min-width: 44px;
+		min-height: 44px;
+		padding-inline: 8px;
+		font-size: 13px;
+		white-space: nowrap;
+	}
+	.picker-servings-reset:disabled {
+		opacity: 0.55;
+		cursor: default;
+	}
+	.picker-servings-feedback {
+		margin: 0;
+	}
+	.servings-stepper {
+		display: inline-flex;
+		align-items: stretch;
+		width: fit-content;
+		background: var(--surface);
+		border: 1px solid var(--control-border);
+		border-radius: 6px;
+		overflow: hidden;
+	}
+	.stepper-btn {
+		min-width: 44px;
+		min-height: 44px;
+		padding: 0 10px;
+		border: 0;
+		background: transparent;
+		color: var(--ink);
+		font-size: 18px;
+		font-weight: 600;
+		line-height: 1;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		cursor: pointer;
+	}
+	.stepper-btn:hover:not(:disabled) {
+		background: var(--wash);
+	}
+	.stepper-btn:disabled {
+		color: var(--muted);
+		opacity: 0.55;
+		cursor: default;
+	}
+	.stepper-input {
+		width: 58px;
+		min-width: 44px;
+		min-height: 44px;
+		padding: 6px 4px;
+		border: 0;
+		border-inline: 1px solid var(--line);
+		border-radius: 0;
+		background: var(--surface);
+		color: var(--ink);
+		font-size: 16px;
+		font-weight: 600;
+		font-variant-numeric: tabular-nums;
+		text-align: center;
+		appearance: textfield;
+		-moz-appearance: textfield;
+	}
+	.stepper-input::-webkit-outer-spin-button,
+	.stepper-input::-webkit-inner-spin-button {
+		-webkit-appearance: none;
+		margin: 0;
+	}
+	.week-servings-panel {
+		display: grid;
+		gap: 14px;
+		padding: 18px 20px;
+		margin: -8px 0 22px;
+		border: 1px solid var(--line);
+		background: var(--wash);
+	}
+	.week-servings-presets {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+	}
+	.week-servings-presets button {
+		min-width: 44px;
+		min-height: 44px;
+		padding: 8px 14px;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		background: var(--surface);
+		border: 1px solid var(--control-border);
+		border-radius: 999px;
+		color: var(--ink);
+		font-size: 13px;
+		font-weight: 600;
+		cursor: pointer;
+	}
+	.week-servings-presets button.active {
+		background: var(--chip-active-bg);
+		border-color: var(--chip-active-border);
+		color: var(--ink);
+	}
+	.week-servings-fields {
+		display: flex;
+		align-items: flex-end;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 14px 18px;
+	}
+	.week-servings-field {
+		display: grid;
+		gap: 6px;
+	}
+	.week-servings-label {
+		font-size: 13px;
+		font-weight: 600;
+		color: var(--ink);
+	}
+	.week-servings-actions {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 12px;
+	}
+	.week-servings-actions .primary,
+	.week-servings-actions .text-button {
+		min-width: 44px;
+		min-height: 44px;
+	}
+	.week-servings-summary {
+		margin: 0;
+		font-size: 13px;
+		line-height: 1.45;
+		color: var(--muted);
+	}
+	.week-servings-panel .error {
+		margin: 0;
+	}
+	@media (max-width: 650px) {
+		:global(.main-content:has(.week-servings-panel)) {
+			padding-bottom: max(
+				calc(15.5rem + env(safe-area-inset-bottom)),
+				calc(14rem + var(--toast-clearance, 0px))
+			);
+		}
+		.week-servings-panel {
+			position: fixed;
+			left: 0;
+			right: 0;
+			bottom: 0;
+			z-index: 60;
+			margin: 0;
+			gap: 10px;
+			max-height: min(62dvh, calc(100dvh - 68px));
+			overflow-y: auto;
+			overscroll-behavior: contain;
+			padding: 12px max(12px, env(safe-area-inset-right))
+				calc(max(12px, env(safe-area-inset-bottom)) + var(--toast-clearance, 0px))
+				max(12px, env(safe-area-inset-left));
+			border-width: 1px 0 0;
+			background: var(--paper);
+		}
+		.picker-servings-main {
+			align-items: flex-start;
+		}
+		.picker-servings-controls {
+			width: 100%;
+			justify-content: space-between;
+		}
+	}
+	@media (pointer: coarse) {
+		.stepper-input {
+			min-height: 44px;
+			font-size: 16px;
 		}
 	}
 </style>

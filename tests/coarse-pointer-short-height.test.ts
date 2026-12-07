@@ -1,77 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-
-interface CssRule {
-	media: string | null;
-	selector: string;
-	declarations: Map<string, string>;
-}
-
-function parseCssRules(source: string): CssRule[] {
-	const cleaned = source.replace(/\/\*[\s\S]*?\*\//g, '');
-	const rules: CssRule[] = [];
-	const parseBlock = (block: string, media: string | null) => {
-		let index = 0;
-		while (index < block.length) {
-			while (index < block.length && /\s/.test(block[index])) index += 1;
-			if (index >= block.length) break;
-
-			const openBrace = block.indexOf('{', index);
-			const semicolon = block.indexOf(';', index);
-			if (semicolon !== -1 && (openBrace === -1 || semicolon < openBrace)) {
-				index = semicolon + 1;
-				continue;
-			}
-			if (openBrace === -1) break;
-
-			const header = block.slice(index, openBrace).trim();
-			let depth = 1;
-			let cursor = openBrace + 1;
-			while (cursor < block.length && depth > 0) {
-				if (block[cursor] === '{') depth += 1;
-				else if (block[cursor] === '}') depth -= 1;
-				cursor += 1;
-			}
-			const body = block.slice(openBrace + 1, cursor - 1);
-
-			if (header.startsWith('@media')) {
-				parseBlock(body, header.replace(/\s+/g, ' '));
-			} else if (!header.startsWith('@')) {
-				const declarations = new Map<string, string>();
-				for (const entry of body.split(';')) {
-					const colon = entry.indexOf(':');
-					if (colon === -1) continue;
-					const prop = entry.slice(0, colon).trim();
-					const value = entry
-						.slice(colon + 1)
-						.trim()
-						.replace(/\s+/g, ' ');
-					if (prop) declarations.set(prop, value);
-				}
-				rules.push({
-					media,
-					selector: header.replace(/\s+/g, ' '),
-					declarations
-				});
-			}
-			index = cursor;
-		}
-	};
-	parseBlock(cleaned, null);
-	return rules;
-}
-
-function extractSvelteStyle(source: string): string {
-	const start = source.indexOf('<style>');
-	const end = source.lastIndexOf('</style>');
-	assert.ok(start !== -1 && end !== -1 && end > start, 'Expected <style> block');
-	return source.slice(start + '<style>'.length, end);
-}
-
-function splitSelectors(selector: string): string[] {
-	return selector.split(',').map((part) => part.trim());
-}
+import {
+	type CssRule,
+	extractSvelteStyle,
+	parseCssRules,
+	splitTopLevelSelectors
+} from './helpers/css-rules.ts';
 
 function mergedMediaDeclarations(
 	rules: CssRule[],
@@ -81,7 +16,7 @@ function mergedMediaDeclarations(
 	const merged = new Map<string, string>();
 	for (const rule of rules) {
 		if (rule.media !== media) continue;
-		if (!splitSelectors(rule.selector).includes(targetSelector)) continue;
+		if (!splitTopLevelSelectors(rule.selector).includes(targetSelector)) continue;
 		for (const [prop, value] of rule.declarations) {
 			merged.set(prop, value);
 		}

@@ -490,7 +490,6 @@ export const ButlerResponseSchema = z.object({
 	commands: z.array(ButlerCommandSchema).max(50)
 });
 export type ButlerCommand = z.infer<typeof ButlerCommandSchema>;
-export type ButlerResponse = z.infer<typeof ButlerResponseSchema>;
 export type ButlerEffect = Extract<
 	ButlerCommand,
 	{ type: 'navigate' | 'recipe.open' | 'recipe.duplicate' | 'recipe.share' | 'ui' }

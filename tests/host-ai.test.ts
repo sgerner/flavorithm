@@ -1682,3 +1682,390 @@ test('GET /api/connections/chatgpt exposes hostShared only to hostAdmin and AICo
 		delete process.env.FLAVORITHM_HOST_AI_SHARED;
 	}
 });
+
+test('shared host-ai route helpers preserve 200, 400, 404, 422, and 503 contracts, 404 preflights, and quota ordering across /api/ai, /api/recipe-import, and /api/models', async (t) => {
+	const { mapSignedInAIRouteError } = await import('../src/lib/server/ai-route-errors.ts');
+	const aiRoute = await import('../src/routes/api/ai/+server.ts');
+	const modelsRoute = await import('../src/routes/api/models/+server.ts');
+	const recipeImportRoute = await import('../src/routes/api/recipe-import/+server.ts');
+
+	const admin = await db.registerUser(
+		'Consolidated Host Admin',
+		'consolidated-host-admin@example.com',
+		'correct horse battery'
+	);
+	const member = await db.registerUser(
+		'Consolidated Host Member',
+		'consolidated-host-member@example.com',
+		'correct horse battery'
+	);
+	const quotaProbe = await db.registerUser(
+		'Consolidated Quota Probe',
+		'consolidated-quota-probe@example.com',
+		'correct horse battery'
+	);
+
+	// 1. Direct helper checks: idempotent ai-user quota consumer and 503 vs 404 routeState error mapping on missing grants.
+	for (let i = 0; i < 30; i += 1) {
+		const consumeOnce = host.createAIUserQuotaConsumer(quotaProbe.user.id);
+		consumeOnce();
+		consumeOnce();
+	}
+	const thirtyFirstConsumer = host.createAIUserQuotaConsumer(quotaProbe.user.id);
+	assert.throws(
+		() => thirtyFirstConsumer(),
+		(err: unknown) => (err as { status?: number })?.status === 429
+	);
+
+	const missingHostState = host.createAIRouteState();
+	let missingHostErr: unknown;
+	try {
+		host.resolveChatGPTRouteTarget({
+			userId: member.user.id,
+			accountId: host.HOST_CONNECTION_ID,
+			routeState: missingHostState,
+			host: { userId: admin.user.id, accountId: 'id-missing-host', model: 'gpt-5-codex' },
+			usingHostAI: true
+		});
+	} catch (error) {
+		missingHostErr = error;
+	}
+	assert.equal(missingHostState.usingHostAI, true);
+	assert.deepEqual(missingHostState.hostTarget, {
+		userId: admin.user.id,
+		accountId: 'id-missing-host'
+	});
+	const mappedMissingHost = mapSignedInAIRouteError(missingHostErr, {
+		userId: member.user.id,
+		...missingHostState,
+		fallbackMessage: 'Fallback'
+	});
+	assert.equal(mappedMissingHost.status, 503);
+	assert.equal((await mappedMissingHost.json()).code, 'host_ai_unavailable');
+
+	const missingPersonalState = host.createAIRouteState();
+	let missingPersonalErr: unknown;
+	try {
+		host.resolveChatGPTRouteTarget({
+			userId: member.user.id,
+			accountId: '  id-missing-personal  ',
+			routeState: missingPersonalState
+		});
+	} catch (error) {
+		missingPersonalErr = error;
+	}
+	assert.equal(missingPersonalState.usingHostAI, false);
+	assert.equal(missingPersonalState.personalAccountId, 'id-missing-personal');
+	const mappedMissingPersonal = mapSignedInAIRouteError(missingPersonalErr, {
+		userId: member.user.id,
+		...missingPersonalState,
+		fallbackMessage: 'Fallback'
+	});
+	assert.equal(mappedMissingPersonal.status, 404);
+	assert.equal((await mappedMissingPersonal.json()).code, 'chatgpt_account_not_found');
+
+	// 2. Cross-route parity across /api/ai, /api/recipe-import, and /api/models.
+	const hostGrant = storage.saveChatGPTAccount({
+		userId: admin.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'consolidated-host-sub:acct-host',
+		email: 'consolidated-host-admin@example.com',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'tok-host-access',
+			refreshToken: 'ref-host-refresh',
+			idToken: 'id-host',
+			codexAccountId: 'acct-host'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+	const memberGrant = storage.saveChatGPTAccount({
+		userId: member.user.id,
+		mode: 'local',
+		clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+		subject: 'consolidated-member-sub:acct-member',
+		email: 'consolidated-host-member@example.com',
+		scopes: ['codex.subscription'],
+		credentials: {
+			accessToken: 'tok-member-access',
+			refreshToken: 'ref-member-refresh',
+			idToken: 'id-member',
+			codexAccountId: 'acct-member'
+		},
+		expiresAt: Date.now() + 3_600_000,
+		earliestRefreshAt: 0
+	});
+
+	const origin = 'https://flavorithm.example';
+	const chatContext = JSON.stringify({
+		recipes: [],
+		meals: [],
+		pantry: [],
+		shopping: [],
+		today: '2026-10-23'
+	});
+	const sampleDraft = {
+		title: 'Herbed Barley Soup',
+		description: 'Simple barley soup.',
+		image: '',
+		time: 30,
+		servings: 2,
+		difficulty: 'Easy',
+		cuisine: 'Mediterranean',
+		tags: ['soup'],
+		ingredients: [{ name: 'pearl barley', quantity: 1, unit: 'cup' }],
+		steps: ['Simmer barley in broth for 30 minutes.'],
+		nutrition: {
+			calories: 310,
+			fat: 4,
+			saturatedFat: 1,
+			sodium: 380,
+			carbs: 58,
+			fiber: 9,
+			sugar: 2,
+			protein: 10
+		},
+		assumptions: []
+	};
+
+	let oauthRefreshes = 0;
+	t.mock.method(globalThis, 'fetch', async () => {
+		oauthRefreshes += 1;
+		return new Response('unexpected global fetch', { status: 500 });
+	});
+
+	let upstreamCalls = 0;
+	const routeFetcher: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		upstreamCalls += 1;
+		const parsedUrl = new URL(String(input));
+		const headers = new Headers(init?.headers);
+		if (parsedUrl.origin === 'https://chatgpt.com') {
+			if (parsedUrl.pathname.endsWith('/models')) {
+				return Response.json({
+					models: [
+						{
+							slug: 'gpt-5-codex',
+							display_name: 'GPT-5 Codex',
+							visibility: 'list',
+							input_modalities: ['text', 'image'],
+							supported_reasoning_levels: [{ effort: 'medium' }]
+						}
+					]
+				});
+			}
+			const reqBody = init?.body ? JSON.parse(String(init.body)) : {};
+			const isCapture = String(reqBody.instructions ?? '').includes('assumptions');
+			const ssePayload = isCapture
+				? { ...sampleDraft, title: headers.get('chatgpt-account-id') ?? 'Draft' }
+				: { reply: headers.get('chatgpt-account-id') ?? 'Reply', commands: [] };
+			return new Response(
+				`data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed', output: [{ content: [{ type: 'output_text', text: JSON.stringify(ssePayload) }] }] } })}\n\n`,
+				{ headers: { 'content-type': 'text/event-stream' } }
+			);
+		}
+		if (parsedUrl.href === 'https://api.openai.com/v1/chat/completions') {
+			return Response.json({
+				choices: [{ message: { content: JSON.stringify({ reply: 'openai-key', commands: [] }) } }]
+			});
+		}
+		if (parsedUrl.href === 'https://models.dev/api.json') {
+			return Response.json({});
+		}
+		throw new Error(`Unexpected upstream URL: ${parsedUrl.href}`);
+	}) as typeof fetch;
+
+	const unstructuredPageFetcher = async () =>
+		new Response(
+			'<!doctype html><html><body><article><h1>Barley Soup</h1><p>Simmer 1 cup barley in broth.</p></article></body></html>',
+			{ status: 200, headers: { 'content-type': 'text/html' } }
+		);
+
+	let ipOctet = 1;
+	const postImport = (body: Record<string, unknown>, fetcher: typeof fetch = routeFetcher) => {
+		const ip = `203.0.113.${ipOctet}`;
+		ipOctet += 1;
+		return recipeImportRoute.POST(
+			{
+				locals: { user: member.user },
+				fetch: fetcher,
+				url: new URL(`${origin}/api/recipe-import`),
+				getClientAddress: () => ip,
+				request: new Request(`${origin}/api/recipe-import`, {
+					method: 'POST',
+					headers: { origin, 'content-type': 'application/json' },
+					body: JSON.stringify({
+						url: 'https://recipes.example.com/barley-soup',
+						...body
+					})
+				})
+			} as any,
+			{ pageFetcher: unstructuredPageFetcher }
+		);
+	};
+
+	const postAI = (body: Record<string, unknown>, fetcher: typeof fetch = routeFetcher) =>
+		aiRoute.POST(
+			{
+				locals: { user: member.user },
+				fetch: fetcher,
+				url: new URL(`${origin}/api/ai`),
+				request: new Request(`${origin}/api/ai`, {
+					method: 'POST',
+					headers: { origin, 'content-type': 'application/json' },
+					body: JSON.stringify(body)
+				})
+			} as any,
+			{ pageFetcher: unstructuredPageFetcher }
+		);
+
+	process.env.FLAVORITHM_HOST_ADMIN_USER_ID = admin.user.id;
+	try {
+		// Host AI inactive for member: /api/models returns empty 200 on exact 'host-chatgpt' and 404 on untrimmed whitespace.
+		delete process.env.FLAVORITHM_HOST_AI_SHARED;
+		host.configureHostAI(admin.user.id, hostGrant.id, 'gpt-5-codex');
+
+		const inactiveModelsRes = await modelsRoute.GET({
+			locals: { user: member.user },
+			fetch: routeFetcher,
+			url: new URL(`${origin}/api/models?connection=chatgpt&accountId=host-chatgpt`)
+		} as any);
+		assert.equal(inactiveModelsRes.status, 200);
+		assert.deepEqual(await inactiveModelsRes.json(), {
+			providers: [{ id: 'chatgpt', name: 'ChatGPT plan', models: [] }]
+		});
+
+		const paddedHostModelsRes = await modelsRoute.GET({
+			locals: { user: member.user },
+			fetch: routeFetcher,
+			url: new URL(`${origin}/api/models?connection=chatgpt&accountId=%20host-chatgpt%20`)
+		} as any);
+		assert.equal(paddedHostModelsRes.status, 404);
+
+		// Whitespace-padded '  host-chatgpt  ' with omitted usePersonalAI when Host AI is off: 400 on /api/ai, 404 on /api/recipe-import.
+		const paddedOffAiRes = await postAI({
+			action: 'chat',
+			provider: 'chatgpt',
+			model: 'gpt-5-codex',
+			connectionId: '  host-chatgpt  ',
+			messages: [{ role: 'user', content: 'Hello' }],
+			context: chatContext
+		});
+		assert.equal(paddedOffAiRes.status, 400);
+
+		const paddedOffImportRes = await postImport({
+			provider: 'chatgpt',
+			model: 'gpt-5-codex',
+			connectionId: '  host-chatgpt  '
+		});
+		assert.equal(paddedOffImportRes.status, 404);
+		assert.equal(upstreamCalls, 0);
+		assert.equal(oauthRefreshes, 0);
+
+		// Enable shared Host AI: verify route-specific precedence & trimming nuances.
+		process.env.FLAVORITHM_HOST_AI_SHARED = 'true';
+
+		// Non-ChatGPT personal API key carrying connectionId: 'host-chatgpt' + usePersonalAI: true -> 200 on /api/ai, 400 on /api/recipe-import.
+		const nonChatGptAiRes = await postAI({
+			action: 'chat',
+			usePersonalAI: true,
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'sk-personal',
+			connectionId: 'host-chatgpt',
+			messages: [{ role: 'user', content: 'Hello' }],
+			context: chatContext
+		});
+		assert.equal(nonChatGptAiRes.status, 200);
+		assert.equal((await nonChatGptAiRes.json()).reply, 'openai-key');
+
+		const nonChatGptImportRes = await postImport({
+			usePersonalAI: true,
+			provider: 'openai',
+			model: 'gpt-4.1-mini',
+			apiKey: 'sk-personal',
+			connectionId: 'host-chatgpt'
+		});
+		assert.equal(nonChatGptImportRes.status, 400);
+
+		// Whitespace-padded '  host-chatgpt  ' with omitted usePersonalAI when Host AI is active -> 400 on /api/ai, 200 (Host AI) on /api/recipe-import.
+		const paddedActiveAiRes = await postAI({
+			action: 'chat',
+			provider: 'chatgpt',
+			model: 'gpt-5-codex',
+			connectionId: '  host-chatgpt  ',
+			messages: [{ role: 'user', content: 'Hello' }],
+			context: chatContext
+		});
+		assert.equal(paddedActiveAiRes.status, 400);
+
+		const paddedActiveImportRes = await postImport({
+			provider: 'chatgpt',
+			model: 'gpt-5-codex',
+			connectionId: '  host-chatgpt  '
+		});
+		assert.equal(paddedActiveImportRes.status, 200);
+		assert.equal((await paddedActiveImportRes.json()).recipe.title, 'acct-host');
+
+		// Padded personal accountId is trimmed on /api/ai and /api/recipe-import (200), but untrimmed on /api/models (404).
+		const paddedMemberAiRes = await postAI({
+			action: 'chat',
+			usePersonalAI: true,
+			provider: 'chatgpt',
+			model: 'gpt-5-codex',
+			connectionId: `  ${memberGrant.id}  `,
+			messages: [{ role: 'user', content: 'Hello' }],
+			context: chatContext
+		});
+		assert.equal(paddedMemberAiRes.status, 200);
+		assert.equal((await paddedMemberAiRes.json()).reply, 'acct-member');
+
+		const paddedMemberImportRes = await postImport({
+			usePersonalAI: true,
+			provider: 'chatgpt',
+			model: 'gpt-5-codex',
+			connectionId: `  ${memberGrant.id}  `
+		});
+		assert.equal(paddedMemberImportRes.status, 200);
+		assert.equal((await paddedMemberImportRes.json()).recipe.title, 'acct-member');
+
+		const paddedMemberModelsRes = await modelsRoute.GET({
+			locals: { user: member.user },
+			fetch: routeFetcher,
+			url: new URL(
+				`${origin}/api/models?connection=chatgpt&accountId=${encodeURIComponent(` ${memberGrant.id} `)}`
+			)
+		} as any);
+		assert.equal(paddedMemberModelsRes.status, 404);
+
+		// 404 preflight runs before validateAIRequest (400) across /api/ai and /api/recipe-import.
+		const callsBeforePreflight = upstreamCalls;
+		const unownedInvalidAiRes = await postAI({
+			action: 'chat',
+			usePersonalAI: true,
+			provider: 'chatgpt',
+			model: 'gpt-5-codex',
+			connectionId: 'id-unowned-grant',
+			reasoning: { enabled: false, effort: 'low' },
+			messages: [{ role: 'user', content: 'Hello' }],
+			context: chatContext
+		});
+		assert.equal(unownedInvalidAiRes.status, 404);
+
+		const unownedInvalidImportRes = await postImport({
+			usePersonalAI: true,
+			provider: 'chatgpt',
+			model: 'gpt-5-codex',
+			connectionId: 'id-unowned-grant',
+			reasoning: { enabled: false, effort: 'low' }
+		});
+		assert.equal(unownedInvalidImportRes.status, 404);
+		assert.equal(upstreamCalls, callsBeforePreflight);
+		assert.equal(oauthRefreshes, 0);
+	} finally {
+		host.configureHostAI(admin.user.id);
+		delete process.env.FLAVORITHM_HOST_ADMIN_USER_ID;
+		delete process.env.FLAVORITHM_HOST_AI_SHARED;
+	}
+});

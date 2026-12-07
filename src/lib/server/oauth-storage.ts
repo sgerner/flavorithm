@@ -115,55 +115,99 @@ export function decodeHostedEncryptionKey(): Buffer | null {
 	return key;
 }
 
-function keyFor(mode: OAuthMode): Buffer {
-	if (mode === 'hosted') {
-		const key = decodeHostedEncryptionKey();
-		if (!key) throw new Error('Hosted OAuth encryption is unavailable.');
-		return key;
-	}
+type OAuthEnvelope = {
+	iv: string;
+	tag: string;
+	data: string;
+};
 
-	if (process.env.FLAVORITHM_DB_PATH === ':memory:') {
-		memoryLocalKey ??= crypto.randomBytes(32);
-		return memoryLocalKey;
-	}
-
-	const dbPath =
-		process.env.FLAVORITHM_DB_PATH ?? resolve(process.cwd(), 'data', 'flavorithm.sqlite');
-	const keyPath = resolve(dirname(dbPath), 'oauth.key');
-	const configuredEnv = process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY?.trim() ?? '';
-	const cached = localKeysByPath.get(keyPath);
-	if (cached) {
-		if (cached.source === 'file') return cached.key;
-		if (configuredEnv && cached.envKey === configuredEnv) return cached.key;
-		localKeysByPath.delete(keyPath);
-	}
-
-	if (fs.existsSync(keyPath)) {
-		const key = fs.readFileSync(keyPath);
-		if (key.length !== 32) throw new Error('Local OAuth encryption is unavailable.');
-		fs.chmodSync(keyPath, 0o600);
-		localKeysByPath.set(keyPath, { source: 'file', key });
-		return key;
-	}
-
-	const fallbackKey = decodeHostedEncryptionKey();
-	if (fallbackKey) {
-		localKeysByPath.set(keyPath, { source: 'env', envKey: configuredEnv, key: fallbackKey });
-		return fallbackKey;
-	}
-
-	fs.mkdirSync(dirname(keyPath), { recursive: true });
-	const freshKey = crypto.randomBytes(32);
-	try {
-		fs.writeFileSync(keyPath, freshKey, { flag: 'wx', mode: 0o600 });
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-	}
+function loadLocalKeyFile(keyPath: string, strictLength: boolean): Buffer | null {
 	const key = fs.readFileSync(keyPath);
-	if (key.length !== 32) throw new Error('Local OAuth encryption is unavailable.');
+	if (key.length !== 32) {
+		if (strictLength) throw new Error('Local OAuth encryption is unavailable.');
+		return null;
+	}
 	fs.chmodSync(keyPath, 0o600);
 	localKeysByPath.set(keyPath, { source: 'file', key });
 	return key;
+}
+
+function resolveOAuthKeys(
+	mode: OAuthMode,
+	options: { createIfMissing: boolean; strictFileLength: boolean; includeFallback: boolean }
+): [Buffer, ...Buffer[]] {
+	if (mode === 'hosted') {
+		const key = decodeHostedEncryptionKey();
+		if (!key) throw new Error('Hosted OAuth encryption is unavailable.');
+		return [key];
+	}
+
+	const fallbackKey = options.includeFallback ? decodeHostedEncryptionKey() : undefined;
+	let primaryKey: Buffer | null = null;
+
+	if (process.env.FLAVORITHM_DB_PATH === ':memory:') {
+		if (options.createIfMissing) memoryLocalKey ??= crypto.randomBytes(32);
+		primaryKey = memoryLocalKey ?? null;
+	} else {
+		const dbPath =
+			process.env.FLAVORITHM_DB_PATH ?? resolve(process.cwd(), 'data', 'flavorithm.sqlite');
+		const keyPath = resolve(dirname(dbPath), 'oauth.key');
+		const configuredEnv = process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY?.trim() ?? '';
+		const cached = localKeysByPath.get(keyPath);
+		if (cached) {
+			if (cached.source === 'file') {
+				primaryKey = cached.key;
+			} else if (configuredEnv && cached.envKey === configuredEnv) {
+				primaryKey = cached.key;
+			} else {
+				localKeysByPath.delete(keyPath);
+			}
+		}
+
+		if (!primaryKey) {
+			if (fs.existsSync(keyPath)) {
+				primaryKey = loadLocalKeyFile(keyPath, options.strictFileLength);
+			} else {
+				const envKey = fallbackKey !== undefined ? fallbackKey : decodeHostedEncryptionKey();
+				if (envKey) {
+					localKeysByPath.set(keyPath, { source: 'env', envKey: configuredEnv, key: envKey });
+					primaryKey = envKey;
+				} else if (options.createIfMissing) {
+					fs.mkdirSync(dirname(keyPath), { recursive: true });
+					const freshKey = crypto.randomBytes(32);
+					try {
+						fs.writeFileSync(keyPath, freshKey, { flag: 'wx', mode: 0o600 });
+					} catch (error) {
+						if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+					}
+					primaryKey = loadLocalKeyFile(keyPath, true);
+				}
+			}
+		}
+	}
+
+	const [firstKey, ...restKeys] = [
+		...(primaryKey ? [primaryKey] : []),
+		...(fallbackKey && (!primaryKey || !primaryKey.equals(fallbackKey)) ? [fallbackKey] : [])
+	];
+	if (!firstKey) throw new Error('Local OAuth encryption is unavailable.');
+	return [firstKey, ...restKeys];
+}
+
+function keyFor(mode: OAuthMode): Buffer {
+	return resolveOAuthKeys(mode, {
+		createIfMissing: true,
+		strictFileLength: true,
+		includeFallback: false
+	})[0];
+}
+
+function decryptionKeysFor(mode: OAuthMode): Buffer[] {
+	return resolveOAuthKeys(mode, {
+		createIfMissing: false,
+		strictFileLength: false,
+		includeFallback: true
+	});
 }
 
 function aad(userId: string, accountId: string, mode: OAuthMode): Buffer {
@@ -186,21 +230,28 @@ function encryptEnvelope(mode: OAuthMode, associatedData: Buffer, value: string)
 	});
 }
 
-export function decipherOAuthEnvelope(
-	envelope: { iv: string; tag: string; data: string },
+function validateOAuthEnvelope(value: unknown, errorMessage: string): OAuthEnvelope {
+	const candidate = value as Partial<Record<keyof OAuthEnvelope, unknown>> | null | undefined;
+	if (
+		!candidate ||
+		typeof candidate !== 'object' ||
+		typeof candidate.iv !== 'string' ||
+		!candidate.iv ||
+		typeof candidate.tag !== 'string' ||
+		!candidate.tag ||
+		typeof candidate.data !== 'string' ||
+		!candidate.data
+	) {
+		throw new Error(errorMessage);
+	}
+	return { iv: candidate.iv, tag: candidate.tag, data: candidate.data };
+}
+
+function decipherValidatedEnvelope(
+	envelope: OAuthEnvelope,
 	key: Buffer,
 	associatedData: Buffer
 ): string {
-	if (
-		typeof envelope.iv !== 'string' ||
-		!envelope.iv ||
-		typeof envelope.tag !== 'string' ||
-		!envelope.tag ||
-		typeof envelope.data !== 'string' ||
-		!envelope.data
-	) {
-		throw new Error('OAuth envelope is invalid.');
-	}
 	const decipher = crypto.createDecipheriv(
 		'aes-256-gcm',
 		key,
@@ -214,53 +265,16 @@ export function decipherOAuthEnvelope(
 	]).toString('utf8');
 }
 
-function decryptionKeysFor(mode: OAuthMode): Buffer[] {
-	if (mode === 'hosted') {
-		const key = decodeHostedEncryptionKey();
-		if (!key) throw new Error('Hosted OAuth encryption is unavailable.');
-		return [key];
-	}
-
-	const keys: Buffer[] = [];
-	const fallbackKey = decodeHostedEncryptionKey();
-	if (process.env.FLAVORITHM_DB_PATH === ':memory:') {
-		if (memoryLocalKey) keys.push(memoryLocalKey);
-	} else {
-		const dbPath =
-			process.env.FLAVORITHM_DB_PATH ?? resolve(process.cwd(), 'data', 'flavorithm.sqlite');
-		const keyPath = resolve(dirname(dbPath), 'oauth.key');
-		const configuredEnv = process.env.FLAVORITHM_OAUTH_ENCRYPTION_KEY?.trim() ?? '';
-		const cached = localKeysByPath.get(keyPath);
-		if (cached) {
-			if (cached.source === 'file') {
-				keys.push(cached.key);
-			} else if (configuredEnv && cached.envKey === configuredEnv) {
-				keys.push(cached.key);
-			} else {
-				localKeysByPath.delete(keyPath);
-			}
-		}
-		if (keys.length === 0) {
-			if (fs.existsSync(keyPath)) {
-				const fileKey = fs.readFileSync(keyPath);
-				if (fileKey.length === 32) {
-					fs.chmodSync(keyPath, 0o600);
-					localKeysByPath.set(keyPath, { source: 'file', key: fileKey });
-					keys.push(fileKey);
-				}
-			} else if (fallbackKey) {
-				localKeysByPath.set(keyPath, { source: 'env', envKey: configuredEnv, key: fallbackKey });
-				keys.push(fallbackKey);
-			}
-		}
-	}
-
-	if (fallbackKey && !keys.some((existing) => existing.equals(fallbackKey))) {
-		keys.push(fallbackKey);
-	}
-
-	if (keys.length === 0) throw new Error('Local OAuth encryption is unavailable.');
-	return keys;
+export function decipherOAuthEnvelope(
+	envelope: { iv: string; tag: string; data: string },
+	key: Buffer,
+	associatedData: Buffer
+): string {
+	return decipherValidatedEnvelope(
+		validateOAuthEnvelope(envelope, 'OAuth envelope is invalid.'),
+		key,
+		associatedData
+	);
 }
 
 function decryptEnvelope(
@@ -269,24 +283,11 @@ function decryptEnvelope(
 	envelope: string,
 	unavailableMessage: string
 ): string {
-	const parsed = JSON.parse(envelope) as { iv?: unknown; tag?: unknown; data?: unknown } | null;
-	if (
-		!parsed ||
-		typeof parsed !== 'object' ||
-		typeof parsed.iv !== 'string' ||
-		!parsed.iv ||
-		typeof parsed.tag !== 'string' ||
-		!parsed.tag ||
-		typeof parsed.data !== 'string' ||
-		!parsed.data
-	) {
-		throw new Error(unavailableMessage);
-	}
-	const candidate = { iv: parsed.iv, tag: parsed.tag, data: parsed.data };
+	const candidate = validateOAuthEnvelope(JSON.parse(envelope), unavailableMessage);
 	let lastError: unknown;
 	for (const key of decryptionKeysFor(mode)) {
 		try {
-			return decipherOAuthEnvelope(candidate, key, associatedData);
+			return decipherValidatedEnvelope(candidate, key, associatedData);
 		} catch (error) {
 			lastError = error;
 		}
@@ -403,24 +404,18 @@ export function canDecryptChatGPTCredentials(
 	mode?: OAuthMode,
 	envelope?: string | null
 ): boolean {
-	if (!accountOrUserId) return false;
-	if (typeof accountOrUserId === 'object') {
-		if (!accountOrUserId.credentialEnvelope) return false;
-		try {
-			decryptChatGPTCredentials(
-				accountOrUserId.userId,
-				accountOrUserId.id,
-				accountOrUserId.mode,
-				accountOrUserId.credentialEnvelope
-			);
-			return true;
-		} catch {
-			return false;
-		}
-	}
-	if (!accountId || !mode || !envelope) return false;
+	const target =
+		accountOrUserId && typeof accountOrUserId === 'object'
+			? {
+					userId: accountOrUserId.userId,
+					accountId: accountOrUserId.id,
+					mode: accountOrUserId.mode,
+					envelope: accountOrUserId.credentialEnvelope
+				}
+			: { userId: accountOrUserId, accountId, mode, envelope };
+	if (!target.userId || !target.accountId || !target.mode || !target.envelope) return false;
 	try {
-		decryptChatGPTCredentials(accountOrUserId, accountId, mode, envelope);
+		decryptChatGPTCredentials(target.userId, target.accountId, target.mode, target.envelope);
 		return true;
 	} catch {
 		return false;
@@ -739,53 +734,46 @@ export function storeCodexDeviceAttempt(input: {
 		throw error;
 	}
 }
-export function getCodexDeviceAttempt(id: string) {
-	const row = db.prepare('SELECT * FROM codex_device_attempts WHERE id = ?').get(id) as
-		| {
-				user_id: string;
-				expires_at: number;
-				next_poll: number;
-				envelope: string;
-				lease_token: string | null;
-				lease_until: number;
-				exchanging: number;
-		  }
-		| undefined;
-	if (!row) return null;
+type CodexDeviceAttemptMetaRow = {
+	user_id: string;
+	expires_at: number;
+	next_poll: number;
+	lease_token: string | null;
+	lease_until: number;
+	exchanging: number;
+};
+type CodexDeviceAttemptRow = CodexDeviceAttemptMetaRow & {
+	envelope: string;
+};
+const codexDeviceAttemptMetaColumns =
+	'user_id, expires_at, next_poll, lease_token, lease_until, exchanging';
+function toCodexDeviceAttemptMeta(row: CodexDeviceAttemptMetaRow) {
 	return {
 		userId: row.user_id,
 		expiresAt: row.expires_at,
 		nextPoll: row.next_poll,
-		payload: decryptHostedPending(row.user_id, `device:${id}`, row.envelope, 'local'),
 		leaseToken: row.lease_token,
 		leaseUntil: row.lease_until,
 		exchanging: Boolean(row.exchanging)
 	};
 }
-export function getCodexDeviceAttemptMeta(id: string) {
+export function getCodexDeviceAttempt(id: string) {
 	const row = db
 		.prepare(
-			'SELECT user_id, expires_at, next_poll, lease_token, lease_until, exchanging FROM codex_device_attempts WHERE id = ?'
+			`SELECT ${codexDeviceAttemptMetaColumns}, envelope FROM codex_device_attempts WHERE id = ?`
 		)
-		.get(id) as
-		| {
-				user_id: string;
-				expires_at: number;
-				next_poll: number;
-				lease_token: string | null;
-				lease_until: number;
-				exchanging: number;
-		  }
-		| undefined;
+		.get(id) as CodexDeviceAttemptRow | undefined;
 	if (!row) return null;
 	return {
-		userId: row.user_id,
-		expiresAt: row.expires_at,
-		nextPoll: row.next_poll,
-		leaseToken: row.lease_token,
-		leaseUntil: row.lease_until,
-		exchanging: Boolean(row.exchanging)
+		...toCodexDeviceAttemptMeta(row),
+		payload: decryptHostedPending(row.user_id, `device:${id}`, row.envelope, 'local')
 	};
+}
+export function getCodexDeviceAttemptMeta(id: string) {
+	const row = db
+		.prepare(`SELECT ${codexDeviceAttemptMetaColumns} FROM codex_device_attempts WHERE id = ?`)
+		.get(id) as CodexDeviceAttemptMetaRow | undefined;
+	return row ? toCodexDeviceAttemptMeta(row) : null;
 }
 export function deleteCodexDeviceAttempt(id: string, leaseToken?: string) {
 	db.prepare(

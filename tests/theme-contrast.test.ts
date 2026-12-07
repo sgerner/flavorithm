@@ -2,6 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+	type CssRuleBlock,
+	extractCssRuleBlocks,
+	extractSvelteStyleBlocks,
+	parseCssDeclarations,
+	splitTopLevelSelectors,
+	walkSourceFiles
+} from './helpers/css-rules.ts';
 
 type Rgb = [number, number, number];
 
@@ -171,74 +179,22 @@ function applyBrightness([r, g, b]: Rgb, factor: number): Rgb {
 	return [Math.min(1, r * factor), Math.min(1, g * factor), Math.min(1, b * factor)];
 }
 
-function parseDeclarations(block: string): Record<string, string> {
+function parseRuleCustomProperties(rule: CssRuleBlock): Record<string, string> {
 	const out: Record<string, string> = {};
-	for (const rawDecl of block.split(';')) {
-		const colonIdx = rawDecl.indexOf(':');
-		if (colonIdx === -1) continue;
-		const prop = rawDecl.slice(0, colonIdx).trim();
-		if (!prop.startsWith('--')) continue;
-		const val = rawDecl.slice(colonIdx + 1).trim();
-		if (val) out[prop] = val;
+	for (const decl of parseCssDeclarations(rule)) {
+		if (decl.prop.startsWith('--') && decl.value) {
+			out[decl.prop] = decl.value;
+		}
 	}
 	return out;
 }
 
-function stripCssComments(css: string): string {
-	let out = '';
-	let pos = 0;
-	while (pos < css.length) {
-		const start = css.indexOf('/*', pos);
-		if (start === -1) {
-			out += css.slice(pos);
-			break;
-		}
-		out += css.slice(pos, start);
-		const end = css.indexOf('*/', start + 2);
-		if (end === -1) break;
-		pos = end + 2;
+function parseSkeletonThemeCustomProperties(skeletonCss: string): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const rule of extractCssRuleBlocks(skeletonCss)) {
+		Object.assign(out, parseRuleCustomProperties(rule));
 	}
 	return out;
-}
-
-function extractTopLevelRuleBlocks(
-	css: string
-): Array<{ selector: string; body: string; media?: string }> {
-	const stripped = stripCssComments(css);
-	const rules: Array<{ selector: string; body: string; media?: string }> = [];
-
-	function walk(source: string, media?: string) {
-		let i = 0;
-		while (i < source.length) {
-			while (i < source.length && source.charCodeAt(i) <= 32) i++;
-			if (i >= source.length) break;
-			const openIdx = source.indexOf('{', i);
-			const semiIdx = source.indexOf(';', i);
-			if (semiIdx !== -1 && (openIdx === -1 || semiIdx < openIdx)) {
-				i = semiIdx + 1;
-				continue;
-			}
-			if (openIdx === -1) break;
-			const prelude = source.slice(i, openIdx).trim();
-			let depth = 1;
-			let j = openIdx + 1;
-			while (j < source.length && depth > 0) {
-				if (source[j] === '{') depth++;
-				else if (source[j] === '}') depth--;
-				j++;
-			}
-			const body = source.slice(openIdx + 1, j - 1);
-			if (prelude.startsWith('@media')) {
-				walk(body, prelude);
-			} else if (!prelude.startsWith('@keyframes')) {
-				rules.push({ selector: prelude, body, media });
-			}
-			i = j;
-		}
-	}
-
-	walk(stripped);
-	return rules;
 }
 
 function loadSelectableThemes(): string[] {
@@ -361,20 +317,20 @@ function selectorSpecificity(selector: string): number {
 }
 
 function buildThemeVariables(
-	appRules: Array<{ selector: string; body: string; media?: string }>,
+	appRules: ReadonlyArray<CssRuleBlock>,
 	theme: string,
 	prefersContrastMore = false
 ): Record<string, string> {
 	const skeletonCss = fs.readFileSync(path.join(SKELETON_THEMES_DIR, `${theme}.css`), 'utf8');
 	const matched: Array<{ spec: number; order: number; decls: Record<string, string> }> = [
-		{ spec: 100, order: 0, decls: parseDeclarations(skeletonCss) }
+		{ spec: 100, order: 0, decls: parseSkeletonThemeCustomProperties(skeletonCss) }
 	];
 	let order = 1;
 	for (const rule of appRules) {
 		if (rule.media) {
 			if (!prefersContrastMore || !rule.media.includes('prefers-contrast: more')) continue;
 		}
-		const selectors = rule.selector.split(',').map((s) => s.trim());
+		const selectors = splitTopLevelSelectors(rule.selector);
 		for (const sel of selectors) {
 			if (
 				sel === ':root' ||
@@ -387,7 +343,7 @@ function buildThemeVariables(
 				matched.push({
 					spec: selectorSpecificity(sel),
 					order: order++,
-					decls: parseDeclarations(rule.body)
+					decls: parseRuleCustomProperties(rule)
 				});
 			}
 		}
@@ -412,7 +368,7 @@ test('all 24 selectable themes are imported once and calibrated across all 48 li
 		);
 	}
 
-	const appRules = extractTopLevelRuleBlocks(appCss);
+	const appRules = extractCssRuleBlocks(appCss);
 	const nonNoshBlocks = appRules.filter(
 		(rule) => !rule.media && rule.selector === "html[data-theme]:where(:not([data-theme='nosh']))"
 	);
@@ -590,12 +546,7 @@ test('all 24 selectable themes are imported once and calibrated across all 48 li
 		'.expiry-filters button.active'
 	]) {
 		const chipRule = appRules.find(
-			(rule) =>
-				!rule.media &&
-				rule.selector
-					.split(',')
-					.map((s) => s.trim())
-					.includes(chipSelector)
+			(rule) => !rule.media && splitTopLevelSelectors(rule.selector).includes(chipSelector)
 		);
 		assert.ok(chipRule, `Expected ${chipSelector} rule in src/app.css`);
 		assert.ok(chipRule.body.includes('var(--chip-active-bg)'));
@@ -623,7 +574,7 @@ test('all 24 selectable themes are imported once and calibrated across all 48 li
 
 test('calibrated theme tokens preserve Skeleton v5 palette hue identity across all 24 themes', () => {
 	const appCss = fs.readFileSync(APP_CSS_PATH, 'utf8');
-	const appRules = extractTopLevelRuleBlocks(appCss);
+	const appRules = extractCssRuleBlocks(appCss);
 	const themes = loadSelectableThemes();
 
 	const tokenReferenceMap: Record<string, [string] | [string, string]> = {
@@ -639,13 +590,13 @@ test('calibrated theme tokens preserve Skeleton v5 palette hue identity across a
 	const hueFailures: string[] = [];
 	for (const theme of themes) {
 		const skeletonCss = fs.readFileSync(path.join(SKELETON_THEMES_DIR, `${theme}.css`), 'utf8');
-		const skeletonDecls = parseDeclarations(skeletonCss);
+		const skeletonDecls = parseSkeletonThemeCustomProperties(skeletonCss);
 		const themeRule = appRules.find(
 			(rule) => !rule.media && rule.selector === `html[data-theme='${theme}']`
 		);
 		if (!themeRule) continue;
 
-		const overrides = parseDeclarations(themeRule.body);
+		const overrides = parseRuleCustomProperties(themeRule);
 		for (const [prop, rawVal] of Object.entries(overrides)) {
 			const refs = tokenReferenceMap[prop];
 			assert.ok(refs, `Unexpected calibrated theme property ${prop} in ${theme}`);
@@ -722,60 +673,22 @@ test('@media (forced-colors: active) uses system colors, resets dual-ring shadow
 		'none'
 	]);
 
-	function collectFiles(dir: string): string[] {
-		const out: string[] = [];
-		for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-			const full = path.join(dir, entry.name);
-			if (entry.isDirectory()) out.push(...collectFiles(full));
-			else if (entry.name.endsWith('.css') || entry.name.endsWith('.svelte')) out.push(full);
-		}
-		return out;
-	}
-
-	function extractStyles(file: string, content: string): string[] {
-		if (file.endsWith('.css')) return [content];
-		const blocks: string[] = [];
-		let pos = 0;
-		while (pos < content.length) {
-			const openStart = content.indexOf('<style', pos);
-			if (openStart === -1) break;
-			const openEnd = content.indexOf('>', openStart + 6);
-			if (openEnd === -1) break;
-			const closeStart = content.indexOf('</style>', openEnd + 1);
-			if (closeStart === -1) break;
-			blocks.push(content.slice(openEnd + 1, closeStart));
-			pos = closeStart + 8;
-		}
-		return blocks;
-	}
-
-	function parseProps(body: string): Array<{ prop: string; value: string }> {
-		const props: Array<{ prop: string; value: string }> = [];
-		for (const rawDecl of stripCssComments(body).split(';')) {
-			const colonIdx = rawDecl.indexOf(':');
-			if (colonIdx === -1) continue;
-			const prop = rawDecl.slice(0, colonIdx).trim();
-			const value = rawDecl.slice(colonIdx + 1).trim();
-			if (prop && value) props.push({ prop, value });
-		}
-		return props;
-	}
-
 	const issues: string[] = [];
 	const allForcedSelectors = new Set<string>();
 
-	for (const file of collectFiles(path.join(ROOT, 'src'))) {
+	for (const file of walkSourceFiles(path.join(ROOT, 'src'), ['.css', '.svelte'])) {
 		const rel = path.relative(ROOT, file);
 		const content = fs.readFileSync(file, 'utf8');
-		for (const css of extractStyles(file, content)) {
-			const rules = extractTopLevelRuleBlocks(css);
+		const cssBlocks = file.endsWith('.css') ? [content] : extractSvelteStyleBlocks(content);
+		for (const css of cssBlocks) {
+			const rules = extractCssRuleBlocks(css);
 			const fileForcedFocusResetSelectors = new Set<string>();
 
 			for (const rule of rules) {
 				if (!rule.media || !rule.media.includes('forced-colors: active')) continue;
-				const props = parseProps(rule.body);
+				const props = parseCssDeclarations(rule).filter((decl) => decl.value !== '');
 				const propMap = new Map(props.map((p) => [p.prop, p.value]));
-				const selectors = rule.selector.split(',').map((s) => s.trim());
+				const selectors = splitTopLevelSelectors(rule.selector);
 				for (const sel of selectors) {
 					allForcedSelectors.add(sel);
 					if (propMap.get('box-shadow') === 'none') {
@@ -825,7 +738,7 @@ test('@media (forced-colors: active) uses system colors, resets dual-ring shadow
 			for (const rule of rules) {
 				if (rule.media) continue;
 				if (!rule.body.includes('var(--focus-inner)')) continue;
-				for (const sel of rule.selector.split(',').map((s) => s.trim())) {
+				for (const sel of splitTopLevelSelectors(rule.selector)) {
 					if (!fileForcedFocusResetSelectors.has(sel)) {
 						issues.push(
 							`${rel} (${sel}): dual-ring var(--focus-inner) focus rule missing forced-colors box-shadow: none reset`
@@ -883,53 +796,16 @@ test('zero custom foreground declarations lack a paired or theme-verified backgr
 		'HighlightText'
 	]);
 
-	function collectStyleFiles(dir: string): string[] {
-		const out: string[] = [];
-		for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-			const full = path.join(dir, entry.name);
-			if (entry.isDirectory()) out.push(...collectStyleFiles(full));
-			else if (entry.name.endsWith('.css') || entry.name.endsWith('.svelte')) out.push(full);
-		}
-		return out;
-	}
-
-	function extractSvelteStyleBlocks(svelte: string): string[] {
-		const blocks: string[] = [];
-		let pos = 0;
-		while (pos < svelte.length) {
-			const openStart = svelte.indexOf('<style', pos);
-			if (openStart === -1) break;
-			const openEnd = svelte.indexOf('>', openStart + 6);
-			if (openEnd === -1) break;
-			const closeStart = svelte.indexOf('</style>', openEnd + 1);
-			if (closeStart === -1) break;
-			blocks.push(svelte.slice(openEnd + 1, closeStart));
-			pos = closeStart + 8;
-		}
-		return blocks;
-	}
-
-	function extractStyleProperties(body: string): Array<{ prop: string; value: string }> {
-		const props: Array<{ prop: string; value: string }> = [];
-		for (const rawDecl of stripCssComments(body).split(';')) {
-			const colonIdx = rawDecl.indexOf(':');
-			if (colonIdx === -1) continue;
-			const prop = rawDecl.slice(0, colonIdx).trim();
-			const value = rawDecl.slice(colonIdx + 1).trim();
-			if (prop && value) props.push({ prop, value });
-		}
-		return props;
-	}
-
+	const styleFiles = walkSourceFiles(path.join(ROOT, 'src'), ['.css', '.svelte']);
 	const unpaired: string[] = [];
-	for (const file of collectStyleFiles(path.join(ROOT, 'src'))) {
+	for (const file of styleFiles) {
 		const rel = path.relative(ROOT, file);
 		const content = fs.readFileSync(file, 'utf8');
 		const cssBlocks = file.endsWith('.css') ? [content] : extractSvelteStyleBlocks(content);
 
 		for (const css of cssBlocks) {
-			for (const rule of extractTopLevelRuleBlocks(css)) {
-				const props = extractStyleProperties(rule.body);
+			for (const rule of extractCssRuleBlocks(css)) {
+				const props = parseCssDeclarations(rule).filter((decl) => decl.value !== '');
 				const colorValues = props.filter((p) => p.prop === 'color').map((p) => p.value);
 				if (!colorValues.length) continue;
 				const bgProp = props.find((p) => p.prop === 'background' || p.prop === 'background-color');
@@ -980,7 +856,7 @@ test('zero custom foreground declarations lack a paired or theme-verified backgr
 	assert.ok(appCss.includes('@media (prefers-contrast: more)'));
 
 	// Confirm .danger-action moved to global app.css is only used in household and recipe danger dialogs
-	const dangerActionFiles = collectStyleFiles(path.join(ROOT, 'src'))
+	const dangerActionFiles = styleFiles
 		.filter((file) => fs.readFileSync(file, 'utf8').includes('danger-action'))
 		.map((file) => path.relative(ROOT, file))
 		.sort();

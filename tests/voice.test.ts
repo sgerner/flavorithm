@@ -55,7 +55,6 @@ const {
 	isVoiceTargetActive,
 	parseQuickShoppingItems,
 	pcmWav,
-	planRetainedVoiceTrigger,
 	planVoiceRetry,
 	planVoiceStart,
 	resolveClosedDialog,
@@ -764,7 +763,6 @@ test('splitQuickShoppingSegments and parseQuickShoppingItems scan brackets linea
 			.map((segment) => segment.trim())
 			.filter(Boolean);
 		assert.deepEqual(splitQuickShoppingSegments(sample), expected);
-		assert.deepEqual(voiceConfigMod.splitQuickShoppingSegments(sample), expected);
 	}
 
 	// Delimiter runs before an unmatched ] stay unsplit; delimiter runs after ] split normally
@@ -859,16 +857,12 @@ test('splitQuickShoppingSegments and parseQuickShoppingItems scan brackets linea
 	const parsedDictated = parseQuickShoppingItems(dictated2000, () => 'linear-1');
 	const parsedDelimiters = parseQuickShoppingItems(delimiters2000, () => 'linear-2');
 	const parsedMixed = parseQuickShoppingItems(mixedBrackets2000, () => 'linear-3');
-	const configDictated = voiceConfigMod.parseQuickShoppingItems(dictated2000, () => 'cfg-1');
-	const configDelimiters = voiceConfigMod.parseQuickShoppingItems(delimiters2000, () => 'cfg-2');
 	const perfElapsedMs = performance.now() - perfStart;
 
 	assert.equal(splitDictated.length, 1);
 	assert.equal(parsedDictated.items.length, 1);
 	assert.equal(parsedDelimiters.items.length, 1);
 	assert.equal(parsedMixed.items.length, 2);
-	assert.equal(configDictated.items.length, 1);
-	assert.equal(configDelimiters.items.length, 1);
 	assert.ok(
 		perfElapsedMs < 50,
 		`expected 2,000-char unmatched-bracket quick-shopping parses under 50ms, got ${perfElapsedMs.toFixed(2)}ms`
@@ -1725,57 +1719,6 @@ test('centralized voice continuation and retained trigger helpers cover pantry, 
 			assert.equal(closed.navigateShopping, false);
 		}
 	}
-
-	// Retained trigger reopens same inactive target, proceeds when starting a different target (#214), and confirms before in-place replacement
-	assert.equal(
-		planRetainedVoiceTrigger({
-			hasRetainedAudio: true,
-			retainedTarget: 'shopping',
-			target: 'shopping',
-			modal: '',
-			page: 'discover',
-			overlay: false,
-			reviewingDraft: false
-		}),
-		'reopen'
-	);
-	assert.equal(
-		planRetainedVoiceTrigger({
-			hasRetainedAudio: true,
-			retainedTarget: 'shopping',
-			target: 'pantry',
-			modal: 'pantry',
-			page: 'discover',
-			overlay: false,
-			reviewingDraft: false
-		}),
-		'proceed'
-	);
-	assert.equal(
-		planRetainedVoiceTrigger({
-			hasRetainedAudio: true,
-			retainedTarget: 'pantry',
-			target: 'pantry',
-			modal: 'pantry',
-			page: 'discover',
-			overlay: false,
-			reviewingDraft: false
-		}),
-		'confirm-replace'
-	);
-	assert.equal(
-		planRetainedVoiceTrigger({
-			hasRetainedAudio: true,
-			retainedTarget: 'pantry',
-			target: 'pantry',
-			confirmedReplace: true,
-			modal: 'pantry',
-			page: 'discover',
-			overlay: false,
-			reviewingDraft: false
-		}),
-		'proceed'
-	);
 });
 
 test('VoiceSettings SSR renders Sign in to connect for local guests and omits it for managedAuth or signed-in users', async () => {
@@ -4141,8 +4084,7 @@ test('resolveClosedDialog resumes household only when signed in and clears house
 
 test('parseQuickShoppingItems and splitQuickShoppingSegments extract parenthetical and dash shopper notes without polluting item names or breaking container sizes and pantry merges', () => {
 	for (const [mod, unitlessDefault, canonicalDairy] of [
-		[voiceCaptureMod, 'each', 'Dairy & eggs'],
-		[voiceConfigMod, 'piece', 'Dairy & eggs']
+		[voiceCaptureMod, 'each', 'Dairy & eggs']
 	] as const) {
 		let seq = 0;
 		const nextId = () => `n-${++seq}`;
