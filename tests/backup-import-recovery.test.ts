@@ -993,3 +993,152 @@ test('mounting +page.svelte with active detachedRecovery or quarantinedSync rend
 		quarantinedHarness.cleanup();
 	}
 });
+
+test('importing an archive exported via Back up my changes recovers detachedHouseholds items in Settings Merge backup and supports Undo', async () => {
+	const signedInUser: User = {
+		id: 'cook-detached-roundtrip',
+		name: 'Morgan',
+		email: 'morgan@example.test',
+		householdId: 'new-home'
+	};
+	let serverState = createNewUserState();
+	const putBodies: AppState[] = [];
+
+	// Seed unsynced edits from a former household into detached recovery storage.
+	const formerBase = createNewUserState();
+	const formerLocal = createNewUserState();
+	formerLocal.recipes = [makeRecipe('former-lasagna', 'Former Household Lasagna')];
+	formerLocal.pantry = [
+		{ id: 'former-ricotta', name: 'Ricotta', quantity: 2, unit: 'cup', category: 'Dairy & eggs' }
+	];
+	formerLocal.meals = [
+		{
+			id: 'former-meal-1',
+			date: '2026-12-11',
+			slot: 'Dinner',
+			recipeId: 'former-lasagna',
+			servings: 4
+		}
+	];
+	formerLocal.shopping = [
+		{ id: 'former-shop-1', name: 'Basil', quantity: 1, unit: 'bunch', checked: false }
+	];
+
+	const seedStorage = makeEnumerableStorage();
+	writePendingJournal(seedStorage.storage, {
+		userId: signedInUser.id,
+		householdId: 'former-home',
+		base: formerBase,
+		local: formerLocal,
+		etag: '"former-etag"',
+		createdAt: 1_700_000_000_000,
+		updatedAt: 1_700_000_000_000,
+		writerId: 'former-tab',
+		writeId: 'former-write-1'
+	});
+	detachHouseholdStorage(
+		seedStorage.storage,
+		{ id: signedInUser.id, householdId: 'former-home' },
+		{ now: 1_700_000_000_000 }
+	);
+
+	const harness = await mountBackupPageHarness({
+		seedLocalStorage: Object.fromEntries(seedStorage.store.entries()),
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			const method = (init?.method || 'GET').toUpperCase();
+			if (url.startsWith('/api/auth')) {
+				return Response.json({
+					user: signedInUser,
+					state: serverState,
+					etag: '"etag-1"',
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url === '/api/export') {
+				return Response.json({
+					exportedAt: '2026-12-07T12:00:00.000Z',
+					user: signedInUser,
+					state: serverState
+				});
+			}
+			if (url === '/api/state' && method === 'PUT') {
+				const parsed = JSON.parse(String(init?.body || '{}')) as { state: AppState };
+				putBodies.push(parsed.state);
+				serverState = parsed.state;
+				return new Response(JSON.stringify({ state: serverState }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: `"etag-${putBodies.length + 1}"` }
+				});
+			}
+			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+				return Response.json({ connected: false, accounts: [], providers: [] });
+			}
+			throw new Error(`Unexpected fetch: ${method} ${url}`);
+		}
+	});
+
+	try {
+		const { api, downloads } = harness;
+		await flushAsync(40);
+		assert.equal(api.detachedRecovery, true);
+
+		// 1. Export via Back up my changes, then discard local recovery data.
+		await api.exportKitchen();
+		await flushAsync(20);
+		assert.equal(downloads.length, 1);
+		const exportedJson = (await downloads[0].blob?.text()) ?? '';
+		api.discardRecovery();
+		assert.equal(api.detachedRecovery, false);
+
+		// 2. Import flavorithm-kitchen.json via Settings Merge backup.
+		await api.handleMergeBackupInput(makeFileInputEvent('flavorithm-kitchen.json', exportedJson));
+		await flushAsync(40);
+
+		assert.equal(api.backupImportError, '');
+		assert.match(
+			api.backupImportNotice,
+			/Recovered 1 recipe, 1 pantry item, 1 planned meal, and 1 shopping item from detached household data\./
+		);
+		assert.equal(
+			api.kitchen.recipes.some((r) => r.id === 'former-lasagna'),
+			true
+		);
+		assert.equal(
+			api.kitchen.pantry.some((p) => p.id === 'former-ricotta' && p.quantity === 2),
+			true
+		);
+		assert.equal(
+			api.kitchen.meals.some((m) => m.id === 'former-meal-1'),
+			true
+		);
+		assert.equal(
+			api.kitchen.shopping.some((s) => s.id === 'former-shop-1'),
+			true
+		);
+
+		// 3. Undo cleanly reverts the recovered detached items via mergeKitchenUndo.
+		assert.equal(runToastUndo(), true);
+		await flushAsync(40);
+		assert.equal(
+			api.kitchen.recipes.some((r) => r.id === 'former-lasagna'),
+			false
+		);
+		assert.equal(
+			api.kitchen.pantry.some((p) => p.id === 'former-ricotta'),
+			false
+		);
+		assert.equal(
+			api.kitchen.meals.some((m) => m.id === 'former-meal-1'),
+			false
+		);
+		assert.equal(
+			api.kitchen.shopping.some((s) => s.id === 'former-shop-1'),
+			false
+		);
+	} finally {
+		harness.cleanup();
+	}
+});

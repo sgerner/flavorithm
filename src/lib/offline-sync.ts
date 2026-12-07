@@ -2865,7 +2865,12 @@ function restoreMealPantryDeductions(base: AppState, snapshot: AppState): AppSta
 		for (const entry of deltas) {
 			const target = pantryById.get(entry.pantryId);
 			if (!target) continue;
-			if (normalizeDeductionName(target.name) !== normalizeDeductionName(entry.name)) continue;
+			if (
+				entry.delta < 0 &&
+				normalizeDeductionName(target.name) !== normalizeDeductionName(entry.name)
+			) {
+				continue;
+			}
 
 			if (mealReopenedOrRecooked && entry.baseQuantity > 0) {
 				const baseInTarget = convertCompatibleQuantity(entry.baseQuantity, entry.unit, target.unit);

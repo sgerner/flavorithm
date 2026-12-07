@@ -18,6 +18,7 @@ process.env.FLAVORITHM_DB_PATH = ':memory:';
 
 const { createInitialState, createNewUserState } = await import('../src/lib/data.ts');
 const { formatRecipeQuantity } = await import('../src/lib/domain.ts');
+const { refreshRecipeShopping } = await import('../src/lib/kitchen-workflows.ts');
 const { createKitchenSync } = await import('../src/lib/client-sync.ts');
 const { writePendingJournal } = await import('../src/lib/offline-sync.ts');
 const {
@@ -1443,4 +1444,490 @@ test('prepareKitchenBackupImport merges distinct items, keeps active personal pr
 		assert.equal(overflowMerge.reason, 'oversized');
 		assert.match(overflowMerge.error, /270 recipes.*250-recipe limit/i);
 	}
+});
+
+test('mergeBackupIntoLiveKitchen retains live edits on shared IDs, avoids re-deducting deleted cooked meals, skips dismissed shopping rows, and never fabricates week:* rows', () => {
+	const baseRecipe = createInitialState().recipes[0];
+	const sharedRecipe = {
+		...structuredClone(baseRecipe),
+		id: 'shared-pasta',
+		title: 'Custom Live Pasta',
+		ingredients: [{ name: 'spaghetti', quantity: 500, unit: 'g' }],
+		saved: true
+	};
+	const backupSharedRecipe = {
+		...structuredClone(baseRecipe),
+		id: 'shared-pasta',
+		title: 'Older Backup Pasta',
+		ingredients: [{ name: 'spaghetti', quantity: 200, unit: 'g' }],
+		saved: false
+	};
+
+	const currentState = createNewUserState();
+	currentState.recipes = [sharedRecipe];
+	currentState.pantry = [
+		{ id: 'lot-milk', name: 'Whole milk', quantity: 6, unit: 'cup', category: 'Dairy & eggs' },
+		{ id: 'lot-restocked', name: 'Pasta', quantity: 1000, unit: 'g', category: 'Grains' }
+	];
+	currentState.meals = [
+		{
+			id: 'shared-meal',
+			date: '2026-12-07',
+			slot: 'Dinner',
+			recipeId: 'shared-pasta',
+			servings: 4,
+			completedAt: '2026-12-07T19:00:00.000Z',
+			leftoverServings: 1
+		}
+	];
+	currentState.shopping = [
+		{
+			id: 'shared-shop',
+			name: 'Butter',
+			quantity: 2,
+			unit: 'stick',
+			checked: true
+		}
+	];
+	currentState.dismissedShopping = {
+		'recipe:shared-pasta': {
+			'olive oil::volume': true
+		}
+	};
+
+	const backupState = createNewUserState();
+	backupState.recipes = [
+		backupSharedRecipe,
+		{
+			...structuredClone(baseRecipe),
+			id: 'backup-only-soup',
+			title: 'Backup Soup',
+			saved: true
+		}
+	];
+	backupState.pantry = [
+		{ id: 'lot-milk', name: 'Milk', quantity: 1, unit: 'cup', category: 'Dairy & eggs' },
+		{
+			id: 'lot-dated-milk',
+			name: 'Whole milk',
+			quantity: 2,
+			unit: 'cup',
+			category: 'Dairy & eggs',
+			expires: '2026-12-15'
+		}
+	];
+	backupState.meals = [
+		{
+			id: 'shared-meal',
+			date: '2026-12-07',
+			slot: 'Dinner',
+			recipeId: 'shared-pasta',
+			servings: 2
+		},
+		{
+			id: 'deleted-cooked-meal',
+			date: '2026-12-05',
+			slot: 'Dinner',
+			recipeId: 'shared-pasta',
+			servings: 2,
+			completedAt: '2026-12-05T18:30:00.000Z',
+			pantryDeductions: [{ pantryId: 'lot-restocked', name: 'Pasta', quantity: 400, unit: 'g' }]
+		},
+		{
+			id: 'orphan-backup-meal',
+			date: '2026-12-08',
+			slot: 'Lunch',
+			recipeId: 'missing-recipe-id',
+			servings: 2
+		}
+	];
+	backupState.shopping = [
+		{
+			id: 'shared-shop',
+			name: 'Butter',
+			quantity: 1,
+			unit: 'stick',
+			checked: false
+		},
+		{
+			id: 'dismissed-olive-oil',
+			name: 'Olive oil',
+			quantity: 2,
+			unit: 'tbsp',
+			checked: false,
+			sourceKey: 'recipe:shared-pasta',
+			requirementKey: 'olive oil::volume'
+		},
+		{
+			id: 'backup-garlic',
+			name: 'Garlic',
+			quantity: 1,
+			unit: 'bulb',
+			checked: false
+		}
+	];
+
+	const prepared = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState,
+		backupState,
+		filename: 'older-backup.json',
+		now: fixedNow
+	});
+	assert.equal(prepared.ok, true);
+	if (!prepared.ok) return;
+
+	// Live shared records remain authoritative.
+	assert.equal(prepared.state.pantry.find((p) => p.id === 'lot-milk')?.quantity, 6);
+	assert.equal(prepared.state.pantry.find((p) => p.id === 'lot-milk')?.name, 'Whole milk');
+	// Dated backup lot stays separate from non-expiring live lot.
+	assert.equal(prepared.state.pantry.find((p) => p.id === 'lot-dated-milk')?.expires, '2026-12-15');
+	// Deleted cooked meal from backup does NOT re-deduct from restocked live lot.
+	assert.equal(prepared.state.pantry.find((p) => p.id === 'lot-restocked')?.quantity, 1000);
+	assert.equal(
+		prepared.state.meals.some((m) => m.id === 'deleted-cooked-meal'),
+		true
+	);
+	// Orphan meal referencing missing recipe is skipped.
+	assert.equal(
+		prepared.state.meals.some((m) => m.id === 'orphan-backup-meal'),
+		false
+	);
+	// Live meal completion & leftovers preserved.
+	const sharedMeal = prepared.state.meals.find((m) => m.id === 'shared-meal');
+	assert.equal(sharedMeal?.completedAt, '2026-12-07T19:00:00.000Z');
+	assert.equal(sharedMeal?.leftoverServings, 1);
+	// Live checked shopping item preserved; dismissed backup row skipped; missing backup row added.
+	assert.equal(prepared.state.shopping.find((s) => s.id === 'shared-shop')?.checked, true);
+	assert.equal(
+		prepared.state.shopping.some((s) => s.id === 'dismissed-olive-oil'),
+		false
+	);
+	assert.equal(
+		prepared.state.shopping.some((s) => s.id === 'backup-garlic'),
+		true
+	);
+	// Live custom recipe quantity preserved; missing backup recipe added.
+	assert.equal(
+		prepared.state.recipes.find((r) => r.id === 'shared-pasta')?.ingredients[0]?.quantity,
+		500
+	);
+	assert.equal(
+		prepared.state.recipes.some((r) => r.id === 'backup-only-soup'),
+		true
+	);
+
+	// Empty shopping arrays on both kitchens with uncompleted meals produce zero fabricated week:* rows.
+	const emptyShopLive = createNewUserState();
+	emptyShopLive.recipes = [structuredClone(sharedRecipe)];
+	emptyShopLive.meals = [
+		{
+			id: 'live-unplanned',
+			date: '2026-12-08',
+			slot: 'Dinner',
+			recipeId: 'shared-pasta',
+			servings: 2
+		}
+	];
+	emptyShopLive.shopping = [];
+
+	const emptyShopBackup = createNewUserState();
+	emptyShopBackup.recipes = [structuredClone(sharedRecipe)];
+	emptyShopBackup.meals = [
+		{
+			id: 'backup-unplanned',
+			date: '2026-12-09',
+			slot: 'Dinner',
+			recipeId: 'shared-pasta',
+			servings: 2
+		}
+	];
+	emptyShopBackup.shopping = [];
+
+	const noWeekFabrication = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState: emptyShopLive,
+		backupState: emptyShopBackup,
+		now: fixedNow
+	});
+	assert.equal(noWeekFabrication.ok, true);
+	if (!noWeekFabrication.ok) return;
+	assert.equal(noWeekFabrication.state.shopping.length, 0);
+});
+
+test('prepareKitchenBackupImport consolidates compatible non-expiring pantry stock and refreshes active recipe:* shopping deficits in one step', () => {
+	const baseRecipe = createInitialState().recipes[0];
+	const pancakeRecipe = {
+		...structuredClone(baseRecipe),
+		id: 'recipe-pancakes',
+		title: 'Buttermilk Pancakes',
+		servings: 4,
+		ingredients: [{ name: 'milk', quantity: 4, unit: 'cup' }],
+		saved: true
+	};
+
+	let currentState = createNewUserState();
+	currentState.recipes = [pancakeRecipe];
+	currentState.pantry = [
+		{ id: 'live-milk', name: 'Milk', quantity: 1, unit: 'cup', category: 'Dairy & eggs' }
+	];
+	currentState = refreshRecipeShopping(currentState, 'recipe-pancakes', fixedNow, { force: true });
+	assert.equal(currentState.shopping[0]?.quantity, 3);
+
+	const backupState = createNewUserState();
+	backupState.recipes = [];
+	backupState.pantry = [
+		// 1 pint = 2 cups -> consolidates into live-milk (1 + 2 = 3 cups), reducing deficit from 3 cups to 1 cup!
+		{ id: 'backup-milk-pt', name: 'Milk', quantity: 1, unit: 'pint', category: 'Dairy & eggs' }
+	];
+
+	const prepared = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState,
+		backupState,
+		now: fixedNow
+	});
+	assert.equal(prepared.ok, true);
+	if (!prepared.ok) return;
+
+	// Consolidated into single live lot with 3 cups.
+	assert.equal(prepared.state.pantry.length, 1);
+	assert.equal(prepared.state.pantry[0]?.id, 'live-milk');
+	assert.equal(prepared.state.pantry[0]?.quantity, 3);
+	assert.equal(prepared.state.pantry[0]?.unit, 'cup');
+
+	// Active recipe:recipe-pancakes shopping deficit updated from 3 cups to 1 cup.
+	const recipeRows = prepared.state.shopping.filter(
+		(item) => item.sourceKey === 'recipe:recipe-pancakes'
+	);
+	assert.equal(recipeRows.length, 1);
+	assert.equal(recipeRows[0]?.quantity, 1);
+});
+
+test('exportKitchenArchive with hasPendingSync, null baseline, and inline-renamed deducted lot preserves post-cook quantity without double-deducting', async () => {
+	const user: User = {
+		id: 'cook-renamed-export',
+		name: 'Renamed Lot Cook',
+		email: 'renamed-export@example.test',
+		householdId: 'home-renamed-export'
+	};
+	const baseRecipe = createInitialState().recipes[0];
+	const recipe = {
+		...structuredClone(baseRecipe),
+		id: 'r-oatmeal',
+		title: 'Oatmeal',
+		ingredients: [{ name: 'milk', quantity: 2, unit: 'cup' }],
+		saved: true
+	};
+
+	// Server still has pre-cook state (milk = 5 cups, meal uncompleted) AND an earlier shared completed meal.
+	const serverState = createNewUserState();
+	serverState.recipes = [structuredClone(recipe)];
+	serverState.pantry = [
+		{ id: 'p-milk', name: 'Milk', quantity: 5, unit: 'cup', category: 'Dairy & eggs' },
+		{ id: 'p-oats', name: 'Oats', quantity: 4, unit: 'cup', category: 'Grains' }
+	];
+	serverState.meals = [
+		{ id: 'm-today', date: '2026-11-22', slot: 'Breakfast', recipeId: 'r-oatmeal', servings: 2 },
+		{
+			id: 'm-yesterday',
+			date: '2026-11-21',
+			slot: 'Breakfast',
+			recipeId: 'r-oatmeal',
+			servings: 2,
+			completedAt: '2026-11-21T08:00:00.000Z',
+			pantryDeductions: [{ pantryId: 'p-oats', name: 'Oats', quantity: 1, unit: 'cup' }]
+		}
+	];
+
+	// Local cooked m-today (-2 cups milk -> 3 cups), renamed p-milk inline to "Whole milk", and restocked oats to 6 cups.
+	const localState = structuredClone(serverState);
+	localState.pantry[0] = {
+		...localState.pantry[0],
+		name: 'Whole milk',
+		quantity: 3
+	};
+	localState.pantry[1] = {
+		...localState.pantry[1],
+		quantity: 6
+	};
+	localState.meals[0] = {
+		...localState.meals[0],
+		completedAt: '2026-11-22T08:00:00.000Z',
+		pantryDeductions: [{ pantryId: 'p-milk', name: 'Milk', quantity: 2, unit: 'cup' }]
+	};
+
+	const result = await exportKitchenArchive({
+		user,
+		state: localState,
+		online: true,
+		hasPendingSync: true,
+		pendingSnapshot: null,
+		storage: memoryStorage(),
+		now: fixedNow,
+		fetchAccountExport: async () => ({
+			exportedAt: fixedNow.toISOString(),
+			user,
+			state: serverState
+		})
+	});
+
+	assert.equal(result.envelope.source, 'account');
+	// Post-cook quantity for renamed lot is preserved (3, NOT 1 from double-deduction).
+	const exportedMilk = result.envelope.state.pantry.find((item) => item.id === 'p-milk');
+	assert.equal(exportedMilk?.name, 'Whole milk');
+	assert.equal(exportedMilk?.quantity, 3);
+	// Restocked oats from shared completed meal is preserved (6, NOT 5 from re-deduction).
+	const exportedOats = result.envelope.state.pantry.find((item) => item.id === 'p-oats');
+	assert.equal(exportedOats?.quantity, 6);
+});
+
+test('parseKitchenBackupJson and prepareKitchenBackupImport recover valid detachedHouseholds from pending.local and records-only entries', () => {
+	const baseRecipe = createInitialState().recipes[0];
+	const detachedRecipePending = {
+		...structuredClone(baseRecipe),
+		id: 'detached-pending-recipe',
+		title: 'Detached Pending Curry',
+		saved: true
+	};
+	const detachedRecipeRecords = {
+		...structuredClone(baseRecipe),
+		id: 'detached-records-recipe',
+		title: 'Detached Records Stew',
+		saved: true
+	};
+
+	const pendingBase = createNewUserState();
+	const pendingLocal = createNewUserState();
+	pendingLocal.recipes = [detachedRecipePending];
+	pendingLocal.pantry = [
+		{ id: 'detached-pantry-1', name: 'Cardamom', quantity: 1, unit: 'jar', category: 'Spices' }
+	];
+	pendingLocal.meals = [
+		{
+			id: 'detached-meal-1',
+			date: '2026-12-10',
+			slot: 'Dinner',
+			recipeId: 'detached-pending-recipe',
+			servings: 4
+		}
+	];
+	pendingLocal.shopping = [
+		{ id: 'detached-shop-1', name: 'Coconut milk', quantity: 2, unit: 'can', checked: false }
+	];
+
+	const recordsBase = createNewUserState();
+	const recordsLocal = createNewUserState();
+	recordsLocal.recipes = [detachedRecipeRecords];
+	recordsLocal.pantry = [
+		{ id: 'detached-pantry-2', name: 'Bay leaves', quantity: 1, unit: 'pack', category: 'Spices' }
+	];
+
+	const archiveJson = JSON.stringify({
+		exportedAt: fixedNow.toISOString(),
+		source: 'offline',
+		hasPendingChanges: true,
+		user: {
+			id: 'u-detached',
+			name: 'Detached User',
+			email: 'detached@example.test',
+			householdId: 'current-home'
+		},
+		state: createNewUserState(),
+		quarantined: [
+			{
+				key: 'flavorithm-pending-journal:v1:u-detached:current-home:bad',
+				slot: 'flavorithm-quarantined-journal:v1:u-detached:current-home:bad',
+				raw: '{broken'
+			}
+		],
+		detachedHouseholds: [
+			{
+				userId: 'u-detached',
+				householdId: 'former-home-pending',
+				detachedAt: 2_000,
+				pending: {
+					userId: 'u-detached',
+					householdId: 'former-home-pending',
+					base: pendingBase,
+					local: pendingLocal,
+					etag: '"etag-old"',
+					updatedAt: 2_000
+				},
+				quarantined: []
+			},
+			{
+				userId: 'u-detached',
+				householdId: 'former-home-records',
+				detachedAt: 1_000,
+				records: [
+					{
+						userId: 'u-detached',
+						householdId: 'former-home-records',
+						base: recordsBase,
+						local: recordsLocal,
+						etag: '"etag-older"',
+						updatedAt: 1_000,
+						writerId: 'tab-1'
+					},
+					{
+						// Malformed record should be filtered out cleanly without failing the archive.
+						userId: 'u-detached',
+						householdId: 'former-home-records',
+						base: { invalid: true },
+						local: { invalid: true },
+						etag: null,
+						updatedAt: 1_100
+					}
+				],
+				quarantined: []
+			}
+		]
+	});
+
+	const parsed = parseKitchenBackupJson(archiveJson);
+	assert.equal(parsed.ok, true);
+	if (!parsed.ok) return;
+	assert.equal(parsed.quarantined?.length, 1);
+	assert.equal(parsed.detachedHouseholds?.length, 2);
+
+	const prepared = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState: createNewUserState(),
+		backupState: parsed.state,
+		detachedHouseholds: parsed.detachedHouseholds,
+		filename: 'flavorithm-kitchen.json',
+		now: fixedNow
+	});
+	assert.equal(prepared.ok, true);
+	if (!prepared.ok) return;
+
+	assert.equal(
+		prepared.state.recipes.some((r) => r.id === 'detached-pending-recipe'),
+		true
+	);
+	assert.equal(
+		prepared.state.recipes.some((r) => r.id === 'detached-records-recipe'),
+		true
+	);
+	assert.equal(
+		prepared.state.pantry.some((p) => p.id === 'detached-pantry-1'),
+		true
+	);
+	assert.equal(
+		prepared.state.pantry.some((p) => p.id === 'detached-pantry-2'),
+		true
+	);
+	assert.equal(
+		prepared.state.meals.some((m) => m.id === 'detached-meal-1'),
+		true
+	);
+	assert.equal(
+		prepared.state.shopping.some((s) => s.id === 'detached-shop-1'),
+		true
+	);
+	assert.match(
+		prepared.summary,
+		/Recovered 2 recipes, 2 pantry items, 1 planned meal, and 1 shopping item from detached household data\./
+	);
 });
