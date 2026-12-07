@@ -10,8 +10,8 @@ import {
 	completeRecipe,
 	deleteShoppingRow,
 	reconcileShoppingList,
-	refreshRangeShopping,
 	reopenMeal,
+	shopMealPlanScope,
 	transferPurchasedItemsToPantry,
 	upsertMeal
 } from '../src/lib/kitchen-workflows.ts';
@@ -4194,7 +4194,7 @@ test('mergeKitchenStates retains checked range:* purchases, suppresses overlappi
 		ingredients: [{ name: 'red lentils', quantity: 1, unit: 'cup' }],
 		saved: true
 	};
-	const base = refreshRangeShopping(
+	const base = shopMealPlanScope(
 		{
 			...createNewUserState(),
 			recipes: [soup],
@@ -4204,10 +4204,9 @@ test('mergeKitchenStates retains checked range:* purchases, suppresses overlappi
 			],
 			shopping: []
 		},
-		'2026-10-20',
-		'2026-10-25',
+		'range:2026-10-20..2026-10-25',
 		now
-	);
+	).state;
 	assert.equal(base.shopping.length, 1);
 	assert.equal(base.shopping[0].sourceKey, 'range:2026-10-20..2026-10-25');
 	assert.equal(base.shopping[0].quantity, 1);
@@ -4345,7 +4344,7 @@ test('mergeKitchenStatesForSync ignores prior-month checked-only range:* rows wh
 			{ id: 'p-salt', name: 'salt', quantity: 1, unit: 'tsp', category: 'Spices' }
 		]
 	};
-	localEarly = refreshRangeShopping(localEarly, '2026-12-07', '2026-12-09', now);
+	localEarly = shopMealPlanScope(localEarly, 'range:2026-12-07..2026-12-09', now).state;
 	let remoteLate: AppState = {
 		...structuredClone(baseSplit),
 		meals: [
@@ -4353,7 +4352,7 @@ test('mergeKitchenStatesForSync ignores prior-month checked-only range:* rows wh
 			{ id: 'm-fri', date: '2026-12-11', slot: 'Dinner', recipeId: brothOnlySoup.id, servings: 2 }
 		]
 	};
-	remoteLate = refreshRangeShopping(remoteLate, '2026-12-10', '2026-12-13', now);
+	remoteLate = shopMealPlanScope(remoteLate, 'range:2026-12-10..2026-12-13', now).state;
 	assert.equal(
 		localEarly.shopping.some((item) => item.name === 'broth'),
 		false

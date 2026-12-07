@@ -33,12 +33,12 @@ export const voiceProviders = [
 ] as const;
 export type VoiceProvider = (typeof voiceProviders)[number]['id'];
 export type VoiceOptions = { provider: VoiceProvider; model: string; apiKey: string };
-type VoiceDialog = 'pantry' | 'import';
+export type VoiceDialog = 'pantry' | 'import';
 export type ResumeDialog = '' | VoiceDialog | 'household';
 export const MAX_VOICE_SECONDS = 120;
 export const MAX_WAV_BYTES = 44 + 16000 * 2 * MAX_VOICE_SECONDS;
 
-function isVoiceDialog(value: string): value is VoiceDialog {
+export function isVoiceDialog(value: string): value is VoiceDialog {
 	return value === 'pantry' || value === 'import';
 }
 

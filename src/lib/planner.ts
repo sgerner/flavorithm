@@ -78,7 +78,7 @@ export type MealPlanRecipeInfo = Pick<Recipe, 'id' | 'title'> &
 	Partial<Pick<Recipe, 'time' | 'description' | 'source' | 'sourceName'>>;
 
 export type MealPlanEntry = Pick<Meal, 'id' | 'date' | 'slot' | 'recipeId' | 'servings'> &
-	Partial<Pick<Meal, 'completedAt'>>;
+	Partial<Pick<Meal, 'note' | 'completedAt'>>;
 
 export type MealPlanFormatInput = {
 	weekStart: string;
@@ -92,11 +92,12 @@ export type MealPlanIcsInput = MealPlanFormatInput & {
 
 export type ScheduledWeekMeal = {
 	meal: MealPlanEntry;
-	recipe: MealPlanRecipeInfo;
+	recipe?: MealPlanRecipeInfo;
 	date: string;
 	slot: string;
 	title: string;
-	servings: number;
+	servings?: number;
+	note?: string;
 };
 
 const ICS_MAX_LINE_OCTETS = 75;
@@ -202,7 +203,7 @@ function sanitizeIcsUidToken(raw: string): string {
 	return out || 'meal';
 }
 
-/** Collect scheduled meals for a 7-day week starting on `weekStart`, skipping `'Unscheduled'` logs and missing recipes. */
+/** Collect scheduled meals and notes for a 7-day week starting on `weekStart`, skipping `'Unscheduled'` logs, blank notes, and missing recipes. */
 export function scheduledMealsForWeek(input: MealPlanFormatInput): ScheduledWeekMeal[] {
 	const startKey = input.weekStart.trim();
 	if (!parseExactCalendarKeyUtcNoon(startKey)) return [];
@@ -231,7 +232,16 @@ export function scheduledMealsForWeek(input: MealPlanFormatInput): ScheduledWeek
 		if (dayIndex === undefined) continue;
 		const slot = meal.slot.trim();
 		if (!slot || slot.toLowerCase() === 'unscheduled') continue;
-		if (meal.recipeId === undefined) continue;
+		const note = typeof meal.note === 'string' ? meal.note.trim() || undefined : undefined;
+		if (meal.recipeId === undefined) {
+			if (meal.completedAt || !note) continue;
+			indexed.push({
+				entry: { meal, date, slot, title: note, note },
+				dayIndex,
+				order: index
+			});
+			continue;
+		}
 		const recipe = recipeLookup(meal.recipeId);
 		if (!recipe) continue;
 		const title = recipe.title.trim() || 'Recipe';
@@ -240,7 +250,15 @@ export function scheduledMealsForWeek(input: MealPlanFormatInput): ScheduledWeek
 				? Math.round(meal.servings * 100) / 100
 				: 1;
 		indexed.push({
-			entry: { meal, recipe, date, slot, title, servings },
+			entry: {
+				meal,
+				recipe,
+				date,
+				slot,
+				title,
+				servings,
+				...(note ? { note } : {})
+			},
 			dayIndex,
 			order: index
 		});
@@ -281,9 +299,14 @@ export function formatMealPlanShareText(input: MealPlanFormatInput): string {
 		const dayDate = parseExactCalendarKeyUtcNoon(date);
 		const dayHeading = dayDate ? shareDayHeadingFormatter.format(dayDate) : date;
 		const lines = entries.map((entry) => {
-			const qty = formatRecipeQuantity(entry.servings);
-			const unitLabel = entry.servings === 1 ? 'serving' : 'servings';
-			return `- ${entry.slot}: ${entry.title} (${qty} ${unitLabel})`;
+			if (!entry.recipe) {
+				return `- ${entry.slot}: ${entry.title}`;
+			}
+			const servings = entry.servings ?? 1;
+			const qty = formatRecipeQuantity(servings);
+			const unitLabel = servings === 1 ? 'serving' : 'servings';
+			const noteSuffix = entry.note ? ` — ${entry.note}` : '';
+			return `- ${entry.slot}: ${entry.title} (${qty} ${unitLabel})${noteSuffix}`;
 		});
 		sections.push(`${dayHeading}\n${lines.join('\n')}`);
 	}
@@ -358,20 +381,27 @@ export function formatMealPlanIcs(input: MealPlanIcsInput): string {
 		const nextDateKey = addDaysToCalendarKey(entry.date, 1) || entry.date;
 		const endDate = nextDateKey.replace(/-/g, '');
 
-		const qty = formatRecipeQuantity(entry.servings);
-		const descriptionParts: string[] = [`${qty} ${entry.servings === 1 ? 'serving' : 'servings'}`];
-		if (
-			typeof entry.recipe.time === 'number' &&
-			Number.isFinite(entry.recipe.time) &&
-			entry.recipe.time > 0
-		) {
-			descriptionParts.push(`Time: ${Math.round(entry.recipe.time)} min`);
+		const descriptionParts: string[] = [];
+		if (entry.recipe) {
+			const servings = entry.servings ?? 1;
+			const qty = formatRecipeQuantity(servings);
+			descriptionParts.push(`${qty} ${servings === 1 ? 'serving' : 'servings'}`);
+			if (
+				typeof entry.recipe.time === 'number' &&
+				Number.isFinite(entry.recipe.time) &&
+				entry.recipe.time > 0
+			) {
+				descriptionParts.push(`Time: ${Math.round(entry.recipe.time)} min`);
+			}
+			const recipeDescription = entry.recipe.description?.trim();
+			if (recipeDescription) descriptionParts.push(recipeDescription);
+			const trimmedSource = entry.recipe.source?.trim();
+			if (isSafeHttpsUrl(trimmedSource)) {
+				descriptionParts.push(`Source: ${trimmedSource}`);
+			}
 		}
-		const recipeDescription = entry.recipe.description?.trim();
-		if (recipeDescription) descriptionParts.push(recipeDescription);
-		const trimmedSource = entry.recipe.source?.trim();
-		if (isSafeHttpsUrl(trimmedSource)) {
-			descriptionParts.push(`Source: ${trimmedSource}`);
+		if (entry.note) {
+			descriptionParts.push(`Note: ${entry.note}`);
 		}
 
 		lines.push(

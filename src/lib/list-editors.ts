@@ -14,6 +14,7 @@ import {
 	resolveShoppingFilter,
 	resolveShoppingRecipeScope,
 	snapshotShoppingItem,
+	sortShoppingItems,
 	type ExpiryStatus,
 	type PantryCategoryOption,
 	type PantryDraft,
@@ -22,7 +23,8 @@ import {
 	type PantryStockSummary,
 	type ShoppingFilter,
 	type ShoppingItemDraft,
-	type ShoppingItemSnapshot
+	type ShoppingItemSnapshot,
+	type ShoppingSort
 } from './kitchen-workflows.ts';
 import { MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
 import type { Ingredient, Recipe, ShoppingItem } from './types.ts';
@@ -34,7 +36,9 @@ export {
 	MIN_SHOPPING_QUANTITY,
 	MAX_SHOPPING_QUANTITY,
 	resolveShoppingFilter,
-	type ShoppingFilter
+	sortShoppingItems,
+	type ShoppingFilter,
+	type ShoppingSort
 };
 
 export const DEFAULT_PANTRY_CATEGORY_SUGGESTIONS = CANONICAL_PANTRY_CATEGORIES;
@@ -44,6 +48,12 @@ export const PANTRY_SORT_OPTIONS: ReadonlyArray<{ id: PantrySort; label: string 
 	{ id: 'expires', label: 'Best before' },
 	{ id: 'name', label: 'Name A to Z' },
 	{ id: 'added', label: 'Date added' }
+];
+
+export const SHOPPING_SORT_OPTIONS: ReadonlyArray<{ id: ShoppingSort; label: string }> = [
+	{ id: 'unpurchased-first', label: 'Unpurchased first' },
+	{ id: 'name', label: 'Name A to Z' },
+	{ id: 'order', label: 'List order' }
 ];
 
 export type PantryStockOption = {
@@ -409,6 +419,7 @@ export function shoppingFocusSelectors(
 	kind: 'check' | 'edit' | 'note' | 'remove' = 'edit'
 ): string[] {
 	const fallbacks = [
+		'[data-shopping-reset-search]',
 		'[data-shopping-complete-transfer]',
 		'[data-shopping-browse]',
 		'[data-shopping-quick-add]'

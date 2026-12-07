@@ -158,6 +158,7 @@ test('resolveNextSurvivingRowId and focus helpers select next or previous surviv
 		'[data-pantry-add]'
 	]);
 	assert.deepEqual(shoppingFocusSelectors(null, 'remove'), [
+		'[data-shopping-reset-search]',
 		'[data-shopping-complete-transfer]',
 		'[data-shopping-browse]',
 		'[data-shopping-quick-add]'
@@ -684,6 +685,7 @@ test('switchShoppingNoteDraft, commitShoppingNoteDraft, and clearShoppingItemNot
 		'[data-shopping-note-toggle="wk-butter"]',
 		'[data-shopping-edit="wk-butter"]',
 		'[data-shopping-check="wk-butter"]',
+		'[data-shopping-reset-search]',
 		'[data-shopping-complete-transfer]',
 		'[data-shopping-browse]',
 		'[data-shopping-quick-add]'
@@ -727,4 +729,133 @@ test('switchShoppingNoteDraft, commitShoppingNoteDraft, and clearShoppingItemNot
 	assert.notEqual(noteFormStart, -1);
 	assert.notEqual(noteFormEnd, -1);
 	assert.equal(shoppingViewSource.slice(noteFormStart, noteFormEnd).includes('onblur'), false);
+});
+
+test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selector, sorted rows, and Reset search zero-match empty state', () => {
+	assert.deepEqual(listEditorsMod.SHOPPING_SORT_OPTIONS, [
+		{ id: 'unpurchased-first', label: 'Unpurchased first' },
+		{ id: 'name', label: 'Name A to Z' },
+		{ id: 'order', label: 'List order' }
+	]);
+
+	const ShoppingViewServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/ShoppingView.svelte'),
+			'src/lib/components/ShoppingView.svelte'
+		),
+		{
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'@lucide/svelte': iconProxy,
+			'#lib/aria-labels.ts': ariaLabelsMod,
+			'#lib/domain.ts': domainMod,
+			'#lib/focus.ts': focusMod,
+			'#lib/kitchen-workflows.ts': workflowsMod,
+			'#lib/list-editors.ts': listEditorsMod,
+			'#lib/motion.ts': defaultMotionStub
+		},
+		{},
+		'ShoppingView.svelte'
+	);
+
+	const kitchen = dataMod.createInitialState();
+	kitchen.shopping = [
+		{
+			id: 'garlic-powder',
+			name: 'garlic powder',
+			quantity: 1,
+			unit: 'jar',
+			checked: true
+		},
+		{
+			id: 'garlic-cloves',
+			name: 'garlic',
+			quantity: 5,
+			unit: 'cloves',
+			checked: false,
+			note: 'Check firm organic bulbs'
+		},
+		{
+			id: 'milk-1',
+			name: 'whole milk',
+			quantity: 1,
+			unit: 'L',
+			checked: false
+		}
+	];
+
+	// 1. Active search + unpurchased-first sort places active match before checked match and renders clear button + sort select
+	const matchedHtml = render(ShoppingViewServer, {
+		props: {
+			kitchen,
+			shoppingQuery: 'garlic',
+			shoppingSort: 'unpurchased-first',
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			notify: () => {},
+			onExportList: () => {},
+			onDictateShopping: () => {},
+			onMovePurchasedToPantry: () => {},
+			onBrowseRecipes: () => {}
+		}
+	}).body;
+
+	assert.match(
+		matchedHtml,
+		/<input[^>]*type="search"[^>]*aria-label="Search shopping list"[^>]*value="garlic"/
+	);
+	assert.match(matchedHtml, /class="search-clear[^"]*"[^>]*aria-label="Clear search"/);
+	assert.match(matchedHtml, /<select[^>]*id="shopping-sort-select"/);
+	assert.match(matchedHtml, /Unpurchased first/);
+	assert.match(matchedHtml, /Name A to Z/);
+	assert.match(matchedHtml, /List order/);
+	assert.equal(matchedHtml.includes('whole milk'), false);
+	assert.ok(
+		matchedHtml.indexOf('data-shopping-check="garlic-cloves"') <
+			matchedHtml.indexOf('data-shopping-check="garlic-powder"'),
+		'expected unpurchased garlic to render before checked garlic powder'
+	);
+
+	// 2. Zero-match query renders .filtered-shopping-empty with Reset search instead of .shopping-complete
+	const zeroMatchHtml = render(ShoppingViewServer, {
+		props: {
+			kitchen,
+			shoppingQuery: 'saffron',
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			notify: () => {},
+			onExportList: () => {},
+			onDictateShopping: () => {},
+			onMovePurchasedToPantry: () => {},
+			onBrowseRecipes: () => {}
+		}
+	}).body;
+
+	assert.match(zeroMatchHtml, /class="empty-state filtered-shopping-empty"/);
+	assert.match(zeroMatchHtml, /data-shopping-reset-search[^>]*>Reset search<\/button>/);
+	assert.equal(zeroMatchHtml.includes('shopping-complete'), false);
+	assert.equal(zeroMatchHtml.includes('All '), false);
+
+	// 3. Blank query with all items purchased under Hide purchased renders .shopping-complete
+	const allPurchasedKitchen = dataMod.createInitialState();
+	allPurchasedKitchen.shopping = [
+		{ id: 'done-1', name: 'garlic', quantity: 2, unit: 'cloves', checked: true }
+	];
+	const completeHtml = render(ShoppingViewServer, {
+		props: {
+			kitchen: allPurchasedKitchen,
+			shoppingFilter: 'unpurchased',
+			shoppingQuery: '',
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			notify: () => {},
+			onExportList: () => {},
+			onDictateShopping: () => {},
+			onMovePurchasedToPantry: () => {},
+			onBrowseRecipes: () => {}
+		}
+	}).body;
+
+	assert.match(completeHtml, /class="shopping-complete"/);
+	assert.equal(completeHtml.includes('filtered-shopping-empty'), false);
 });
