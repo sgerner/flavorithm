@@ -4109,6 +4109,7 @@ function stripUndefinedRecipeOptionals(recipe: Recipe): Recipe {
 	for (const key of [
 		'prepTime',
 		'cookTime',
+		'stepSections',
 		'source',
 		'sourceName',
 		'provenance',

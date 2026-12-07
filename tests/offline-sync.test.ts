@@ -4466,3 +4466,86 @@ test('note-only meals merge without orphanedMeal conflicts and retire synced pen
 	]);
 	sync.releaseLease();
 });
+
+test('mergeKitchenStates aligns stepSections across step edits, preserves independent section merges when steps match, and keeps 250-recipe sync valid', () => {
+	const base = createNewUserState();
+	const recipeBase: Recipe = {
+		...structuredClone(createInitialState().recipes[0]),
+		id: 'sync-sectioned-recipe',
+		saved: true,
+		prepTime: 20,
+		cookTime: 40,
+		time: 60,
+		steps: ['Mix ricotta and herbs.', 'Bake until golden.'],
+		stepSections: ['Filling', 'Bake']
+	};
+	base.recipes = [recipeBase];
+
+	// 1. Local inserts Step 1 above Filling and shortens sub-times while remote updates second section
+	const localInsert = structuredClone(base);
+	localInsert.recipes[0].prepTime = 10;
+	localInsert.recipes[0].cookTime = 15;
+	localInsert.recipes[0].time = 25;
+	localInsert.recipes[0].steps = [
+		'Preheat oven to 375°F.',
+		'Mix ricotta and herbs.',
+		'Bake until golden.'
+	];
+	localInsert.recipes[0].stepSections = ['', 'Filling', 'Bake'];
+
+	const remoteRenameSection = structuredClone(base);
+	remoteRenameSection.recipes[0].stepSections = ['Filling', 'Finish'];
+
+	const mergedAligned = mergeKitchenStates(base, localInsert, remoteRenameSection);
+	assert.equal(mergedAligned.conflicts.length, 0);
+	assert.equal(mergedAligned.state.recipes[0].prepTime, 10);
+	assert.equal(mergedAligned.state.recipes[0].cookTime, 15);
+	assert.equal(mergedAligned.state.recipes[0].time, 25);
+	assert.deepEqual(mergedAligned.state.recipes[0].stepSections, ['', 'Filling', 'Finish']);
+	assert.ok(validateKitchenState(mergedAligned.state));
+
+	// 2. Independent section edits on different step indices merge cleanly when steps match
+	const localSec0 = structuredClone(base);
+	localSec0.recipes[0].stepSections = ['Cheese Filling', 'Bake'];
+	const remoteSec1 = structuredClone(base);
+	remoteSec1.recipes[0].stepSections = ['Filling', 'Broil'];
+
+	const mergedIndependent = mergeKitchenStates(base, localSec0, remoteSec1);
+	assert.equal(mergedIndependent.conflicts.length, 0);
+	assert.deepEqual(mergedIndependent.state.recipes[0].stepSections, ['Cheese Filling', 'Broil']);
+	assert.ok(validateKitchenState(mergedIndependent.state));
+
+	// 3. Competing edits to the same step section surface a stepSections conflict
+	const remoteSameSlot = structuredClone(base);
+	remoteSameSlot.recipes[0].stepSections = ['Herb Ricotta', 'Bake'];
+	const mergedConflict = mergeKitchenStates(base, localSec0, remoteSameSlot, 'local');
+	assert.deepEqual(
+		mergedConflict.conflicts.map((entry) => entry.path),
+		['kitchen.recipes[sync-sectioned-recipe].stepSections']
+	);
+	assert.deepEqual(mergedConflict.state.recipes[0].stepSections, ['Cheese Filling', 'Bake']);
+	assert.ok(validateKitchenState(mergedConflict.state));
+
+	// 4. 250-recipe sync with unchanged recipes preserves fast merge budget and schema validity
+	const largeBase = createNewUserState();
+	largeBase.recipes = Array.from({ length: 250 }, (_, idx) => ({
+		...structuredClone(recipeBase),
+		id: `bulk-recipe-${idx}`,
+		title: `Bulk Recipe ${idx + 1}`
+	}));
+	const largeLocal = structuredClone(largeBase);
+	largeLocal.recipes[0].prepTime = 15;
+	largeLocal.recipes[0].cookTime = 25;
+	largeLocal.recipes[0].time = 40;
+	const largeRemote = structuredClone(largeBase);
+	largeRemote.recipes[249].stepSections = ['Prep', 'Roast'];
+
+	const startedAt = performance.now();
+	const largeMerged = mergeKitchenStatesForSync(largeBase, largeLocal, largeRemote);
+	const elapsedMs = performance.now() - startedAt;
+	assert.equal(largeMerged.conflicts.length, 0);
+	assert.equal(largeMerged.state.recipes[0].time, 40);
+	assert.deepEqual(largeMerged.state.recipes[249].stepSections, ['Prep', 'Roast']);
+	assert.ok(elapsedMs < 1_000, `expected 250-recipe merge < 1000ms, took ${elapsedMs}ms`);
+	assert.ok(validateKitchenState(largeMerged.state));
+});

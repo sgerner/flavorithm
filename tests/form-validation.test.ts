@@ -6940,3 +6940,276 @@ test('RecipeEditor and RecipeImport surface plain-language HTML 413/502 cover er
 		pageClientCompiled.clearTimers();
 	}
 });
+
+test('RecipeEditor, RecipeImport, and RecipeDetail support Total time (minutes) auto-sync, distinct conflict summaries, and split-time/section rendering', async () => {
+	const collectionMod = await import('../src/lib/recipe-collection.ts');
+	const recipeDetailHelperMod = await import('../src/lib/recipe-detail.ts');
+
+	// 1. RecipeDetail renders all split-time badges and ingredient/step section headings for an edited starter recipe
+	const rawDetail = readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8');
+	const detailCompiled = compileServerModule('src/lib/components/RecipeDetail.svelte', rawDetail, {
+		...dialogPrimitivesMap,
+		'./FormField.svelte': formFieldMod,
+		'#lib/recipe-detail.ts': recipeDetailHelperMod
+	});
+	const starterEdited: Recipe = {
+		...structuredClone(createInitialState().recipes[0]),
+		prepTime: 10,
+		cookTime: 20,
+		time: 30,
+		ingredients: [
+			{ name: 'ricotta cheese', quantity: 15, unit: 'oz', note: 'drained', section: 'Filling' },
+			{ name: 'marinara sauce', quantity: 2, unit: 'cup', section: 'Sauce' }
+		],
+		steps: ['Whisk ricotta until smooth.', 'Spoon marinara over shells and bake.'],
+		stepSections: ['Filling', 'Sauce']
+	};
+	const detailHtml = render(detailCompiled.exports.default, {
+		props: {
+			recipe: starterEdited,
+			servings: starterEdited.servings,
+			pantry: [],
+			shopping: [],
+			preferences: createInitialState().preferences,
+			close: () => {},
+			toggleSave: () => {},
+			toggleHidden: () => {},
+			edit: () => {},
+			duplicate: () => {},
+			remove: () => {},
+			rate: () => {},
+			plan: () => {},
+			cook: () => {},
+			generateShopping: () => {},
+			refreshNutrition: () => {},
+			share: () => {},
+			filterByCuisine: () => {},
+			filterByTag: () => {}
+		}
+	}).body;
+	assertValidRenderedAccessibility(detailHtml, 'RecipeDetail split times and sections');
+	assert.match(detailHtml, /Prep 10 min/);
+	assert.match(detailHtml, /Cook 20 min/);
+	assert.match(detailHtml, /Total 30 min/);
+	assert.match(detailHtml, /Filling/);
+	assert.match(detailHtml, /Sauce/);
+
+	// 2. RecipeEditor SSR renders Total time (minutes), auto-synced helper text, and distinct conflict summaries
+	const rawEditor = readFileSync('src/lib/components/RecipeEditor.svelte', 'utf8');
+	const hookedEditorSsr = injectScriptHook(
+		rawEditor,
+		`(globalThis as any).__onEditorConflictSsr?.({
+			setConflicts(next: any) { conflicts = next; },
+			setPrepTime,
+			setCookTime
+		});`
+	);
+	const editorSsr = compileServerModule('src/lib/components/RecipeEditor.svelte', hookedEditorSsr, {
+		...dialogPrimitivesMap,
+		'./FormField.svelte': formFieldMod
+	});
+	const conflictBase: Recipe = {
+		...structuredClone(starterEdited),
+		saved: true
+	};
+	const conflictLive: Recipe = {
+		...structuredClone(starterEdited),
+		saved: true,
+		prepTime: 20,
+		cookTime: 35,
+		ingredients: [
+			{ name: 'ricotta cheese', quantity: 15, unit: 'oz', note: 'whole milk', section: 'Cheese' },
+			{ name: 'marinara sauce', quantity: 2, unit: 'cup', section: 'Sauce' }
+		],
+		stepSections: ['Cheese Mixture', 'Sauce']
+	};
+	editorSsr.sandbox.__onEditorConflictSsr = (api: any) => {
+		api.setPrepTime(15);
+		api.setCookTime(25);
+		api.setConflicts([
+			{ field: 'prepTime', label: 'Prep time', draft: 15, household: 20 },
+			{ field: 'cookTime', label: 'Cook time', draft: 25, household: 35 },
+			{
+				field: 'ingredients',
+				label: 'Ingredients',
+				draft: conflictBase.ingredients,
+				household: conflictLive.ingredients
+			},
+			{
+				field: 'stepSections',
+				label: 'Step sections',
+				draft: conflictBase.stepSections,
+				household: conflictLive.stepSections
+			}
+		]);
+	};
+	const editorConflictHtml = render(editorSsr.exports.default, {
+		props: {
+			recipe: conflictBase,
+			liveRecipe: conflictLive,
+			mode: 'edit',
+			canUploadCover: false,
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	const editorConflictTags = assertValidRenderedAccessibility(
+		editorConflictHtml,
+		'RecipeEditor conflicts and Total time helper'
+	);
+	assert.match(editorConflictHtml, /Total time \(minutes\)/);
+	assert.doesNotMatch(editorConflictHtml, />Time \(minutes\)</);
+	assert.match(editorConflictHtml, /Auto-synced to 15 min prep \+ 25 min cook/);
+	assert.equal(
+		getTagById(editorConflictTags, 'editor-time')?.attrs['aria-describedby'],
+		'editor-time-help'
+	);
+	assert.match(editorConflictHtml, /Your draft: 15 min/);
+	assert.match(editorConflictHtml, /Household: 20 min/);
+	assert.match(editorConflictHtml, /Your draft: 25 min/);
+	assert.match(editorConflictHtml, /Household: 35 min/);
+	assert.match(
+		editorConflictHtml,
+		/Your draft: \[Filling\] 15 oz ricotta cheese \(drained\); \[Sauce\] 2 cup marinara sauce/
+	);
+	assert.match(
+		editorConflictHtml,
+		/Household: \[Cheese\] 15 oz ricotta cheese \(whole milk\); \[Sauce\] 2 cup marinara sauce/
+	);
+	assert.match(editorConflictHtml, /Your draft: \[Filling\] Whisk ricotta until smooth\./);
+	assert.match(editorConflictHtml, /Household: \[Cheese Mixture\] Whisk ricotta until smooth\./);
+
+	// 3. Reactive client check for RecipeEditor and RecipeImport auto-sync (15+25 -> 40 and 5+10 -> 15 instead of 30)
+	const hookedEditorClient = injectScriptHook(
+		rawEditor,
+		`(globalThis as any).__onEditorTimeSyncInit?.({
+			get draft() { return draft; },
+			get totalTimeHelp() { return formatAutoSyncedTotalTimeHelp(draft, hasCustomHigherTotal); },
+			setPrepTime,
+			setCookTime,
+			setTotalTime
+		});`
+	);
+	const editorClientJs = compileSvelteClientScript(
+		hookedEditorClient,
+		'src/lib/components/RecipeEditor.svelte'
+	);
+	const clientAllowlist = createPageModulePreset({
+		'#lib/identity-headers.ts': identityHeadersMod,
+		'./FormField.svelte': noopComponentModule,
+		'./StatusRegion.svelte': noopComponentModule,
+		'#lib/motion.ts': { ...defaultMotionStub, prefersReducedMotion: () => true }
+	});
+	const clientGlobals: Record<string, unknown> = {
+		Date,
+		Intl,
+		Map,
+		Set,
+		Number,
+		String,
+		Boolean,
+		Array,
+		Object,
+		Math,
+		JSON,
+		RegExp,
+		Error,
+		RangeError,
+		Promise,
+		URL,
+		crypto,
+		console,
+		setTimeout,
+		clearTimeout
+	};
+	let editorSyncApi: any;
+	const EditorSyncClient = loadSvelteClientComponent(editorClientJs, {
+		label: 'src/lib/components/RecipeEditor.svelte',
+		allowlist: clientAllowlist,
+		globals: {
+			...clientGlobals,
+			__onEditorTimeSyncInit: (api: any) => {
+				editorSyncApi = api;
+			}
+		}
+	});
+	const disposeEditorSync = svelteClient.effect_root(() => {
+		EditorSyncClient(
+			{},
+			{
+				recipe: collectionMod.createBlankRecipe('new-blank-1'),
+				mode: 'create',
+				canUploadCover: false,
+				cancel: () => {},
+				save: () => {}
+			}
+		);
+	});
+	try {
+		assert.equal(editorSyncApi.draft.time, 30);
+		editorSyncApi.setPrepTime(15);
+		editorSyncApi.setCookTime(25);
+		await svelteClient.tick();
+		assert.equal(editorSyncApi.draft.time, 40);
+		assert.equal(editorSyncApi.totalTimeHelp, 'Auto-synced to 15 min prep + 25 min cook');
+
+		// Fresh new recipe: typing 5 and 10 updates Total time (minutes) to 15 instead of staying at 30
+		editorSyncApi.setPrepTime(undefined);
+		editorSyncApi.setCookTime(undefined);
+		assert.equal(editorSyncApi.draft.time, 30);
+		editorSyncApi.setPrepTime(5);
+		editorSyncApi.setCookTime(10);
+		await svelteClient.tick();
+		assert.equal(editorSyncApi.draft.time, 15);
+		assert.equal(editorSyncApi.totalTimeHelp, 'Auto-synced to 5 min prep + 10 min cook');
+
+		// Manual higher total for resting time is preserved
+		editorSyncApi.setTotalTime(65);
+		await svelteClient.tick();
+		assert.equal(editorSyncApi.totalTimeHelp, '');
+		editorSyncApi.setPrepTime(10);
+		await svelteClient.tick();
+		assert.equal(editorSyncApi.draft.time, 65);
+	} finally {
+		disposeEditorSync();
+	}
+
+	// RecipeImport reactive auto-sync + SSR label check
+	const rawImport = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
+	const hookedImportSsr = injectScriptHook(
+		rawImport,
+		`(globalThis as any).__onImportTimeSsr?.({ setPrepTime, setCookTime });`
+	);
+	const importSsr = compileServerModule('src/lib/components/RecipeImport.svelte', hookedImportSsr, {
+		'./FormField.svelte': formFieldMod
+	});
+	importSsr.sandbox.__onImportTimeSsr = (api: any) => {
+		api.setPrepTime(5);
+		api.setCookTime(10);
+	};
+	const importTimeSession = {
+		...importSsr.exports.emptyImportSession(),
+		draft: collectionMod.createBlankRecipe('import-blank-1'),
+		reviewingDraft: true
+	};
+	const importHtml = render(importSsr.exports.default, {
+		props: {
+			session: importTimeSession,
+			capture: async () => null,
+			save: () => {},
+			dictate: () => {}
+		}
+	}).body;
+	const importTags = assertValidRenderedAccessibility(
+		importHtml,
+		'RecipeImport Total time auto-sync'
+	);
+	assert.equal(importTimeSession.draft.time, 15);
+	assert.match(importHtml, /Total time \(minutes\)/);
+	assert.doesNotMatch(importHtml, />Time \(minutes\)</);
+	assert.match(importHtml, /Auto-synced to 5 min prep \+ 10 min cook/);
+	assert.equal(
+		getTagById(importTags, 'import-time')?.attrs['aria-describedby'],
+		'import-time-help'
+	);
+});

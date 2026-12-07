@@ -534,10 +534,10 @@ export function validateRecipeDraftFields(
 		draft.time > MAX_COOKING_TIME
 	) {
 		result.time = 'Enter a whole cooking time between 1 and 100,000 minutes.';
-		record('Time (minutes)');
+		record('Total time (minutes)');
 	} else if (!result.prepTime && !result.cookTime && draft.time < combinedSubTimes) {
 		result.time = `Enter a total cooking time of at least ${combinedSubTimes} minutes to cover prep and cook time.`;
-		record('Time (minutes)');
+		record('Total time (minutes)');
 	}
 
 	if (!isValidServings(draft.servings)) {

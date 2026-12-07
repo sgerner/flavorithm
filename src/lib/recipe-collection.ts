@@ -25,6 +25,8 @@ import {
 	normalizeOptionalMinutes,
 	recipeDetailTimeBadges,
 	recipeHandsOnTime,
+	reconcileMergedRecipeDurations,
+	reconcileMergedStepSections,
 	normalizeDraftIngredients,
 	normalizeDraftStepsAndSections,
 	type RecipeDraftBaseline
@@ -556,6 +558,7 @@ export function sortRecipes(
 	const indexed = recipes.map((recipe, index) => ({
 		recipe,
 		index,
+		handsOn: sort === 'time' ? recipeHandsOnTime(recipe) : 0,
 		conflict:
 			checkConflicts && preferences && evaluateRecipeConflicts(recipe, preferences).hasConflict
 				? 1
@@ -579,6 +582,7 @@ export function sortRecipes(
 			.sort(
 				(a, b) =>
 					a.conflict - b.conflict ||
+					a.handsOn - b.handsOn ||
 					a.recipe.time - b.recipe.time ||
 					compareRecipeTitles(a.recipe, b.recipe) ||
 					a.index - b.index
@@ -755,14 +759,17 @@ export type MergedRecipeResult =
 const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 export function cloneRecipe(recipe: Recipe): Recipe {
-	return {
+	const cloned: Recipe = {
 		...recipe,
 		tags: [...recipe.tags],
 		ingredients: recipe.ingredients.map((item) => ({ ...item })),
 		steps: [...recipe.steps],
+		...(recipe.stepSections ? { stepSections: [...recipe.stepSections] } : {}),
 		nutrition: { ...recipe.nutrition },
 		...(recipe.importNotes ? { importNotes: [...recipe.importNotes] } : {})
 	};
+	if (cloned.stepSections === undefined) delete cloned.stepSections;
+	return cloned;
 }
 
 function normalizeRecipeSource(value: string | undefined): string | undefined {
@@ -776,12 +783,15 @@ function normalizeRecipeSourceName(value: string | undefined): string | undefine
 }
 
 function normalizeEditorComparable(recipe: Recipe) {
+	const { steps, stepSections } = normalizeDraftStepsAndSections(recipe.steps, recipe.stepSections);
 	return {
 		title: recipe.title.trim(),
 		description: recipe.description.trim().slice(0, 10000),
 		image: recipe.image.trim(),
 		source: normalizeRecipeSource(recipe.source),
 		sourceName: normalizeRecipeSourceName(recipe.sourceName),
+		prepTime: normalizeOptionalMinutes(recipe.prepTime),
+		cookTime: normalizeOptionalMinutes(recipe.cookTime),
 		time: recipe.time,
 		servings: recipe.servings,
 		difficulty: recipe.difficulty.trim().slice(0, 80),
@@ -795,12 +805,9 @@ function normalizeEditorComparable(recipe: Recipe) {
 					.filter(Boolean)
 			)
 		],
-		ingredients: recipe.ingredients.map((item) => ({
-			...item,
-			name: item.name.trim(),
-			unit: item.unit.trim()
-		})),
-		steps: recipe.steps.map((step) => step.trim()).filter(Boolean),
+		ingredients: normalizeDraftIngredients(recipe.ingredients),
+		steps,
+		stepSections,
 		nutrition: { ...recipe.nutrition }
 	};
 }
@@ -1294,6 +1301,8 @@ export function mergeEditedRecipe(
 		typeof options === 'string' ? { prefer: options } : (options ?? {});
 	const draftSource = normalizeRecipeSource(draft.source);
 	const draftSourceName = normalizeRecipeSourceName(draft.sourceName);
+	const draftPrepTime = normalizeOptionalMinutes(draft.prepTime);
+	const draftCookTime = normalizeOptionalMinutes(draft.cookTime);
 
 	if (!live) {
 		const nutritionNeedsRefresh =
@@ -1311,11 +1320,45 @@ export function mergeEditedRecipe(
 				: nutritionChanged && !zeroNutrition
 					? false
 					: base.nutritionStale;
-		const { source: _baseSource, sourceName: _baseSourceName, ...restBase } = base;
-		const { source: _draftSource, sourceName: _draftSourceName, ...restDraft } = draft;
+		const {
+			prepTime: _basePrepTime,
+			cookTime: _baseCookTime,
+			stepSections: _baseStepSections,
+			source: _baseSource,
+			sourceName: _baseSourceName,
+			...restBase
+		} = base;
+		const {
+			prepTime: _draftPrepTime,
+			cookTime: _draftCookTime,
+			stepSections: rawDraftStepSections,
+			source: _draftSource,
+			sourceName: _draftSourceName,
+			...restDraft
+		} = draft;
+		const deletedDurations = reconcileMergedRecipeDurations(
+			{
+				time: draft.time,
+				...(draftPrepTime !== undefined ? { prepTime: draftPrepTime } : {}),
+				...(draftCookTime !== undefined ? { cookTime: draftCookTime } : {})
+			},
+			{
+				base,
+				primary: { prepTime: draftPrepTime, cookTime: draftCookTime },
+				prefer: 'primary'
+			}
+		);
+		const cleanedDeletedSections = rawDraftStepSections
+			?.slice(0, draft.steps.length)
+			.map((entry) => (typeof entry === 'string' ? entry.trim() : ''));
+		const hasDeletedSections = Boolean(cleanedDeletedSections?.some((entry) => entry.length > 0));
 		const candidate = cloneRecipe({
 			...restBase,
 			...restDraft,
+			time: deletedDurations.time,
+			...(deletedDurations.prepTime !== undefined ? { prepTime: deletedDurations.prepTime } : {}),
+			...(deletedDurations.cookTime !== undefined ? { cookTime: deletedDurations.cookTime } : {}),
+			...(hasDeletedSections ? { stepSections: cleanedDeletedSections } : {}),
 			...(draftSource !== undefined ? { source: draftSource } : {}),
 			...(draftSourceName !== undefined ? { sourceName: draftSourceName } : {}),
 			saved: true,
@@ -1323,6 +1366,11 @@ export function mergeEditedRecipe(
 			...(nutritionStale !== undefined ? { nutritionStale } : {})
 		});
 		delete candidate.sampleSaved;
+		if (deletedDurations.prepTime === undefined) delete candidate.prepTime;
+		if (deletedDurations.cookTime === undefined) delete candidate.cookTime;
+		if (!hasDeletedSections) delete candidate.stepSections;
+		if (draftSource === undefined) delete candidate.source;
+		if (draftSourceName === undefined) delete candidate.sourceName;
 		if (provenance === undefined) delete candidate.provenance;
 		if (nutritionStale === undefined) delete candidate.nutritionStale;
 		if (!resolved.resave) {
@@ -1410,15 +1458,47 @@ export function mergeEditedRecipe(
 		live.sourceName,
 		(v) => v
 	);
-	const time = mergeField(
+	const prepTime = mergeField(
+		'prepTime',
+		'Prep time',
+		base.prepTime,
+		normalizedBase.prepTime,
+		draftPrepTime,
+		live.prepTime,
+		(v) => v
+	);
+	const cookTime = mergeField(
+		'cookTime',
+		'Cook time',
+		base.cookTime,
+		normalizedBase.cookTime,
+		draftCookTime,
+		live.cookTime,
+		(v) => v
+	);
+	const rawTime = mergeField(
 		'time',
-		'Cooking time',
+		'Total time',
 		base.time,
 		normalizedBase.time,
 		draft.time,
 		live.time,
 		(v) => v
 	);
+	const reconciledDurations = reconcileMergedRecipeDurations(
+		{
+			time: rawTime,
+			...(prepTime !== undefined ? { prepTime } : {}),
+			...(cookTime !== undefined ? { cookTime } : {})
+		},
+		{
+			base,
+			primary: { prepTime: draftPrepTime, cookTime: draftCookTime },
+			secondary: live,
+			prefer: resolved.prefer === 'household' ? 'secondary' : 'primary'
+		}
+	);
+	const time = reconciledDurations.time;
 	const servings = mergeField(
 		'servings',
 		'Servings',
@@ -1473,6 +1553,30 @@ export function mergeEditedRecipe(
 		live.steps,
 		(v) => [...v]
 	);
+	const stepSectionsResult = reconcileMergedStepSections({
+		baseSteps: base.steps,
+		normalizedBaseSteps: normalizedBase.steps,
+		baseSections: base.stepSections,
+		normalizedBaseSections: normalizedBase.stepSections,
+		primarySteps: draft.steps,
+		primarySections: draft.stepSections,
+		secondarySteps: live.steps,
+		secondarySections: live.stepSections,
+		mergedSteps: steps,
+		prefer: resolved.prefer === 'household' ? 'secondary' : 'primary'
+	});
+	if (stepSectionsResult.conflict) {
+		conflicts.push({
+			field: 'stepSections',
+			label: 'Step sections',
+			draft: stepSectionsResult.conflict.primary
+				? [...stepSectionsResult.conflict.primary]
+				: undefined,
+			household: stepSectionsResult.conflict.secondary
+				? [...stepSectionsResult.conflict.secondary]
+				: undefined
+		});
+	}
 
 	const nutrition = { ...live.nutrition };
 	for (const [key, label] of nutritionConflictLabels) {
@@ -1524,6 +1628,13 @@ export function mergeEditedRecipe(
 		saved: true
 	});
 	delete merged.sampleSaved;
+	if (reconciledDurations.prepTime !== undefined) merged.prepTime = reconciledDurations.prepTime;
+	else delete merged.prepTime;
+	if (reconciledDurations.cookTime !== undefined) merged.cookTime = reconciledDurations.cookTime;
+	else delete merged.cookTime;
+	if (stepSectionsResult.stepSections !== undefined)
+		merged.stepSections = [...stepSectionsResult.stepSections];
+	else delete merged.stepSections;
 	if (source !== undefined) merged.source = source;
 	else delete merged.source;
 	if (sourceName !== undefined) merged.sourceName = sourceName;

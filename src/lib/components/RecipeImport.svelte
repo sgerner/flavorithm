@@ -49,10 +49,12 @@
 		applyPastedIngredientLines,
 		applyPastedSteps,
 		createDraftBaseline,
+		createDraftTimeSyncState,
 		DRAFT_ADD_INGREDIENT_LABEL,
 		DRAFT_ADD_INGREDIENT_ROW_LABEL,
 		DRAFT_ADD_STEP_LABEL,
 		DRAFT_ADD_STEP_ROW_LABEL,
+		formatAutoSyncedTotalTimeHelp,
 		formatDraftQuantityInput,
 		insertDraftItem,
 		insertDraftStep,
@@ -66,9 +68,11 @@
 		NUTRITION_FIELDS,
 		parseDraftIngredientQuantity,
 		parseDraftTags,
+		recordManualDraftTotalTime,
 		removeDraftStep,
 		setDraftStepSection,
 		shouldOpenDraftNutrition,
+		syncDraftTimeFromSubTimes,
 		validateRecipeDraft
 	} from '#lib/recipe-draft.ts';
 	import {
@@ -156,6 +160,9 @@
 	let pasteStepsText = $state('');
 	let pasteStepsError = $state('');
 	let tagsText = $state(untrack(() => (session.draft ? session.draft.tags.join(', ') : '')));
+	const initialTimeSync = untrack(() => createDraftTimeSyncState(session.draft));
+	let fallbackTotalTime = $state(initialTimeSync.fallbackTime);
+	let hasCustomHigherTotal = $state(initialTimeSync.hasCustomHigherTotal);
 	let quantityInputs = $state(
 		untrack(() =>
 			session.draft
@@ -256,6 +263,9 @@
 	);
 	function syncDraftInputs(nextDraft: Recipe | null) {
 		tagsText = nextDraft ? nextDraft.tags.join(', ') : '';
+		const nextTimeSync = createDraftTimeSyncState(nextDraft);
+		fallbackTotalTime = nextTimeSync.fallbackTime;
+		hasCustomHigherTotal = nextTimeSync.hasCustomHigherTotal;
 		quantityInputs = nextDraft
 			? nextDraft.ingredients.map((item) => formatDraftQuantityInput(item.quantity))
 			: [];
@@ -265,6 +275,35 @@
 		pasteStepsOpen = false;
 		pasteStepsText = '';
 		pasteStepsError = '';
+	}
+	function setPrepTime(value: number | undefined) {
+		const draft = session.draft;
+		if (!draft) return;
+		draft.prepTime = value ?? undefined;
+		hasCustomHigherTotal = syncDraftTimeFromSubTimes(draft, {
+			fallbackTime: fallbackTotalTime,
+			hasCustomHigherTotal
+		});
+	}
+	function setCookTime(value: number | undefined) {
+		const draft = session.draft;
+		if (!draft) return;
+		draft.cookTime = value ?? undefined;
+		hasCustomHigherTotal = syncDraftTimeFromSubTimes(draft, {
+			fallbackTime: fallbackTotalTime,
+			hasCustomHigherTotal
+		});
+	}
+	function setTotalTime(value: number) {
+		const draft = session.draft;
+		if (!draft) return;
+		draft.time = value;
+		const next = recordManualDraftTotalTime(draft, {
+			fallbackTime: fallbackTotalTime,
+			hasCustomHigherTotal
+		});
+		fallbackTotalTime = next.fallbackTime;
+		hasCustomHigherTotal = next.hasCustomHigherTotal;
 	}
 	export function hasUnappliedInput(): boolean {
 		if (busy || reading || uploadingCover) return true;
@@ -1592,7 +1631,7 @@
 				{#snippet children(field)}
 					<input
 						type="number"
-						bind:value={draft.prepTime}
+						bind:value={() => draft.prepTime, setPrepTime}
 						min="0"
 						max="100000"
 						step="1"
@@ -1605,7 +1644,7 @@
 				{#snippet children(field)}
 					<input
 						type="number"
-						bind:value={draft.cookTime}
+						bind:value={() => draft.cookTime, setCookTime}
 						min="0"
 						max="100000"
 						step="1"
@@ -1614,9 +1653,21 @@
 					/>
 				{/snippet}
 			</FormField>
-			<FormField id="import-time" label="Time (minutes)" error={draftValidation.time}>
+			<FormField
+				id="import-time"
+				label="Total time (minutes)"
+				help={formatAutoSyncedTotalTimeHelp(draft, hasCustomHigherTotal)}
+				error={draftValidation.time}
+			>
 				{#snippet children(field)}
-					<input type="number" bind:value={draft.time} min="1" max="100000" step="1" {...field} />
+					<input
+						type="number"
+						bind:value={() => draft.time, setTotalTime}
+						min="1"
+						max="100000"
+						step="1"
+						{...field}
+					/>
 				{/snippet}
 			</FormField>
 			<FormField id="import-servings" label="Servings" error={draftValidation.servings}>

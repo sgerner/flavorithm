@@ -65,13 +65,17 @@ export function clearRecipeSubflowState(): RecipeSubflowReset {
 }
 
 export function cloneRecipeDraft(recipe: Recipe): Recipe {
-	return {
+	const cloned: Recipe = {
 		...recipe,
 		tags: [...recipe.tags],
 		ingredients: recipe.ingredients.map((item) => ({ ...item })),
 		steps: [...recipe.steps],
-		nutrition: { ...recipe.nutrition }
+		...(recipe.stepSections ? { stepSections: [...recipe.stepSections] } : {}),
+		nutrition: { ...recipe.nutrition },
+		...(recipe.importNotes ? { importNotes: [...recipe.importNotes] } : {})
 	};
+	if (cloned.stepSections === undefined) delete cloned.stepSections;
+	return cloned;
 }
 
 export function beginEditSavedRecipe(
