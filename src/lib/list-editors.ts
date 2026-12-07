@@ -62,6 +62,11 @@ export function buildPantryStockOptions(summary: PantryStockSummary): PantryStoc
 
 export type ShoppingDraftWithId = ShoppingItemDraft & { id: string };
 
+export type ShoppingNoteDraft = {
+	id: string;
+	note: string;
+};
+
 export type PantryExpiryOption = {
 	id: 'all' | 'soon' | 'expired';
 	label: string;
@@ -288,6 +293,61 @@ export function switchShoppingDraft(
 	};
 }
 
+export function commitShoppingNoteDraft(
+	shopping: ShoppingItem[],
+	activeNoteId: string,
+	activeNoteDraft: ShoppingNoteDraft | null
+): boolean {
+	if (!activeNoteId) return false;
+	const item = shopping.find((entry) => entry.id === activeNoteId);
+	if (!item) return false;
+	if (activeNoteDraft?.id === item.id) {
+		normalizeShoppingItem(item, {
+			name: item.name,
+			quantity: item.quantity,
+			unit: item.unit,
+			note: activeNoteDraft.note
+		});
+	}
+	return true;
+}
+
+export function clearShoppingItemNote(shopping: ShoppingItem[], itemId: string): boolean {
+	if (!itemId) return false;
+	const item = shopping.find((entry) => entry.id === itemId);
+	if (!item) return false;
+	normalizeShoppingItem(item, {
+		name: item.name,
+		quantity: item.quantity,
+		unit: item.unit,
+		note: ''
+	});
+	return true;
+}
+
+export function switchShoppingNoteDraft(
+	shopping: ShoppingItem[],
+	activeNoteId: string,
+	activeNoteDraft: ShoppingNoteDraft | null,
+	nextItem: ShoppingItem
+): {
+	id: string;
+	draft: ShoppingNoteDraft;
+	snapshot: ShoppingItemSnapshot;
+} {
+	if (activeNoteId && activeNoteId !== nextItem.id) {
+		commitShoppingNoteDraft(shopping, activeNoteId, activeNoteDraft);
+	}
+	return {
+		id: nextItem.id,
+		snapshot: snapshotShoppingItem(nextItem),
+		draft: {
+			id: nextItem.id,
+			note: nextItem.note ?? ''
+		}
+	};
+}
+
 /**
  * Resolve the next surviving row ID before/after an action that may unmount `targetId`.
  * Prefers `targetId` itself if still visible, then the next surviving row after `targetId`,
@@ -346,7 +406,7 @@ export function pantryFocusSelectors(
 
 export function shoppingFocusSelectors(
 	nextRowId: string | null,
-	kind: 'check' | 'edit' | 'remove' = 'edit'
+	kind: 'check' | 'edit' | 'note' | 'remove' = 'edit'
 ): string[] {
 	const fallbacks = [
 		'[data-shopping-complete-transfer]',
@@ -360,6 +420,14 @@ export function shoppingFocusSelectors(
 			`[data-shopping-check="${escaped}"]`,
 			`[data-shopping-edit="${escaped}"]`,
 			`[data-shopping-remove="${escaped}"]`,
+			...fallbacks
+		];
+	}
+	if (kind === 'note') {
+		return [
+			`[data-shopping-note-toggle="${escaped}"]`,
+			`[data-shopping-edit="${escaped}"]`,
+			`[data-shopping-check="${escaped}"]`,
 			...fallbacks
 		];
 	}

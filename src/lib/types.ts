@@ -68,6 +68,7 @@ export type Meal = {
 	completedAt?: string;
 	leftoverServings?: number;
 	pantryDeductions?: PantryDeduction[];
+	retiredShopping?: ShoppingItem[];
 	sample?: boolean;
 };
 export type ShoppingItem = {
@@ -76,6 +77,7 @@ export type ShoppingItem = {
 	quantity: number;
 	unit: string;
 	checked: boolean;
+	note?: string;
 	category?: string;
 	sourceKey?: string;
 	requirementKey?: string;

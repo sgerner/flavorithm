@@ -254,26 +254,35 @@ const meal = z
 			});
 		}
 	});
-const shopping = z.object({
-	id,
-	name: z.string().trim().min(1).max(200),
-	quantity,
-	unit: z.string().max(40),
-	checked: z.boolean(),
-	category: z.string().max(100).optional(),
-	sourceKey: z.string().max(200).optional(),
-	requirementKey: z
-		.string()
-		.max(260)
-		.refine((key) => !/[\u0000-\u001f\u007f-\u009f]/.test(key))
-		.optional(),
-	requirementQuantity: z.number().nonnegative().max(10_000_000_000).optional(),
-	customized: z.boolean().optional(),
-	sample: z.boolean().optional(),
-	restockQuantity: z.number().positive().max(1000000).optional(),
-	restockUnit: z.string().max(40).optional(),
-	restockSample: z.boolean().optional()
-});
+const shopping = z
+	.object({
+		id,
+		name: z.string().trim().min(1).max(200),
+		quantity,
+		unit: z.string().max(40),
+		checked: z.boolean(),
+		note: z
+			.string()
+			.max(200)
+			.optional()
+			.describe(
+				'Optional personal shopper note up to 200 characters (brand, store, aisle, or reminder); pass an empty string to clear an existing shopper note, and keep item.name clean for pantry matching.'
+			),
+		category: z.string().max(100).optional(),
+		sourceKey: z.string().max(200).optional(),
+		requirementKey: z
+			.string()
+			.max(260)
+			.refine((key) => !/[\u0000-\u001f\u007f-\u009f]/.test(key))
+			.optional(),
+		requirementQuantity: z.number().nonnegative().max(10_000_000_000).optional(),
+		customized: z.boolean().optional(),
+		sample: z.boolean().optional(),
+		restockQuantity: z.number().positive().max(1000000).optional(),
+		restockUnit: z.string().max(40).optional(),
+		restockSample: z.boolean().optional()
+	})
+	.strict();
 const preferences = z
 	.object({
 		diet: z.string().max(200),
@@ -371,7 +380,7 @@ export const ButlerCommandSchema = z.discriminatedUnion('type', [
 			id: id.describe('ID of the completed scheduled meal in kitchen.meals to reopen as planned.')
 		})
 		.describe(
-			'Reopen a completed scheduled meal back onto the meal plan without changing pantry stock.'
+			'Reopen a completed scheduled meal back onto the meal plan and restore any recorded pantry deductions and retired checked purchases.'
 		),
 	z.object({ type: z.literal('shopping.upsert'), item: shopping }),
 	z.object({ type: z.literal('shopping.delete'), id }),
@@ -521,7 +530,6 @@ export const ButlerResponseSchema = z.object({
 	commands: z.array(ButlerCommandSchema).max(50)
 });
 export type ButlerCommand = z.infer<typeof ButlerCommandSchema>;
-export type ButlerResponse = z.infer<typeof ButlerResponseSchema>;
 export type ButlerEffect = Extract<
 	ButlerCommand,
 	{ type: 'navigate' | 'recipe.open' | 'recipe.duplicate' | 'recipe.share' | 'ui' }
@@ -1055,10 +1063,13 @@ export function applyButlerCommands(
 					);
 				}
 				const dates = previous ? [previous.date, command.meal.date] : [command.meal.date];
-				if (!previous?.completedAt) {
+				if (!previous?.completedAt || command.meal.recipeId === undefined) {
+					recordShoppingScopes(state);
 					recordAffectedDates(dates);
 				}
+				const beforePantry = state.pantry;
 				state = upsertMeal(state, command.meal, safeNow);
+				if (state.pantry !== beforePantry) pantryChanged = true;
 				pruneExplicitDeletedShopping();
 				recordShoppingScopes(state);
 				break;
@@ -1087,7 +1098,10 @@ export function applyButlerCommands(
 					recordShoppingScopes(state);
 					recordAffectedDates([targetMeal.date]);
 				}
+				const beforePantry = state.pantry;
 				state = reopenMeal(state, command.id, safeNow);
+				if (state.pantry !== beforePantry) pantryChanged = true;
+				pruneExplicitDeletedShopping();
 				recordShoppingScopes(state);
 				break;
 			}
@@ -1158,6 +1172,7 @@ export function applyButlerCommands(
 						: undefined;
 				const nextItem = toCanonicalShoppingItem({
 					...cleanItem,
+					note: cleanItem.note !== undefined ? cleanItem.note : existingItem?.note,
 					category: cleanItem.category ?? existingItem?.category,
 					sourceKey,
 					restockQuantity,

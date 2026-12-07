@@ -1054,11 +1054,6 @@ main {
 	.batch-tag-menu-anchor {
 		position: static;
 	}
-	.batch-tag-popover {
-		left: 0;
-		right: 0;
-		width: 100%;
-	}
 }
 .filter-tabs-scroll {
 	position: relative;

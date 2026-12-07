@@ -24,10 +24,15 @@ const {
 	ACCOUNT_EXPORT_MAX_ATTEMPTS,
 	ACCOUNT_EXPORT_TIMEOUT_MS,
 	KITCHEN_EXPORT_FILENAME,
+	MAX_STATE_PAYLOAD_BYTES,
 	exportFallbackNotice,
 	exportKitchenArchive,
 	exportNoticeForSource,
 	fetchAccountExportPayload,
+	isPopulatedKitchenState,
+	measureStateSyncPayloadBytes,
+	parseKitchenBackupJson,
+	prepareKitchenBackupImport,
 	sanitizeKitchenState
 } = await import('../src/lib/kitchen-export.ts');
 const backend = await import('../src/lib/server/db.ts');
@@ -1145,4 +1150,297 @@ test('SyncStatus renders last-checked copy and a Sync now button that disables w
 		conflicts: []
 	});
 	assert.match(revalidatingHtml, /<button[^>]*disabled[^>]*>Sync now<\/button>/);
+});
+
+test('parseKitchenBackupJson accepts first-party flavorithm-kitchen.json and flavorithm-data.json archives while ignoring nested recovery slots', async () => {
+	const guestState = createInitialState();
+	guestState.pantry.push({
+		id: 'pantry-saffron',
+		name: 'Saffron threads',
+		quantity: 1,
+		unit: 'pinch',
+		category: 'Spices'
+	});
+	const archive = await exportKitchenArchive({
+		user: null,
+		state: guestState,
+		online: false,
+		now: fixedNow,
+		quarantined: [
+			{
+				key: 'flavorithm-pending-journal:v1:u1:h1:corrupt-1',
+				slot: 'flavorithm-quarantined-journal:v1:u1:h1:corrupt-1',
+				raw: '{not-valid'
+			}
+		],
+		detachedHouseholds: [
+			{
+				userId: 'u1',
+				householdId: 'old-home',
+				detachedAt: fixedNow.getTime(),
+				records: [],
+				quarantined: []
+			}
+		]
+	});
+
+	const parsedArchive = parseKitchenBackupJson(archive.json);
+	assert.equal(parsedArchive.ok, true);
+	if (!parsedArchive.ok) return;
+	assert.equal(parsedArchive.format, 'kitchen-archive');
+	assert.equal(parsedArchive.source, 'guest');
+	assert.equal(parsedArchive.hasPendingChanges, false);
+	assert.equal(
+		parsedArchive.state.pantry.some((item) => item.id === 'pantry-saffron'),
+		true
+	);
+
+	const serverPayload = JSON.stringify({
+		exportedAt: fixedNow.toISOString(),
+		user: {
+			id: 'cook-1',
+			name: 'Ada',
+			email: 'ada@example.test',
+			householdId: 'home-1'
+		},
+		state: guestState
+	});
+	const parsedServer = parseKitchenBackupJson(serverPayload);
+	assert.equal(parsedServer.ok, true);
+	if (!parsedServer.ok) return;
+	assert.equal(parsedServer.format, 'server-export');
+	assert.equal(parsedServer.user?.id, 'cook-1');
+	assert.equal(
+		parsedServer.state.pantry.some((item) => item.id === 'pantry-saffron'),
+		true
+	);
+});
+
+test('parseKitchenBackupJson rejects third-party formats, duplicate IDs, collection overflows, oversized allergies, and >1 MB sync payloads without slicing or truncating', () => {
+	assert.equal(parseKitchenBackupJson('').ok, false);
+	assert.equal(parseKitchenBackupJson('PK\u0003\u0004paprikarecipes-binary').ok, false);
+
+	const paprikaJson = JSON.stringify({
+		uid: 'paprika-123',
+		name: 'Braised Short Ribs',
+		ingredients: '2 lbs short ribs',
+		directions: 'Braise slowly.'
+	});
+	const rejectedPaprika = parseKitchenBackupJson(paprikaJson);
+	assert.equal(rejectedPaprika.ok, false);
+	if (!rejectedPaprika.ok) {
+		assert.equal(rejectedPaprika.reason, 'unsupported-format');
+	}
+
+	// Raw unwrapped AppState must be rejected rather than accepted without an export envelope.
+	const rawUnwrapped = parseKitchenBackupJson(JSON.stringify(createNewUserState()));
+	assert.equal(rawUnwrapped.ok, false);
+	if (!rawUnwrapped.ok) {
+		assert.equal(rawUnwrapped.reason, 'unsupported-format');
+	}
+
+	// Duplicate entity IDs must be rejected rather than rewritten to suffix IDs.
+	const duplicateIdsState = createNewUserState();
+	duplicateIdsState.pantry = [
+		{ id: 'dup-1', name: 'Garlic', quantity: 2, unit: 'bulb', category: 'Produce' },
+		{ id: 'dup-1', name: 'Shallots', quantity: 3, unit: 'piece', category: 'Produce' }
+	];
+	const duplicateResult = parseKitchenBackupJson(
+		JSON.stringify({ exportedAt: fixedNow.toISOString(), state: duplicateIdsState })
+	);
+	assert.equal(duplicateResult.ok, false);
+	if (!duplicateResult.ok) {
+		assert.equal(duplicateResult.reason, 'invalid-state');
+		assert.match(duplicateResult.error, /duplicate/i);
+	}
+
+	// >250 recipes must be rejected rather than sliced to 250.
+	const baseRecipe = createInitialState().recipes[0];
+	const tooManyRecipesState = createNewUserState();
+	tooManyRecipesState.recipes = Array.from({ length: 251 }, (_, index) => ({
+		...structuredClone(baseRecipe),
+		id: `recipe-${index + 1}`,
+		title: `Recipe ${index + 1}`
+	}));
+	const recipesOverflow = parseKitchenBackupJson(
+		JSON.stringify({ exportedAt: fixedNow.toISOString(), state: tooManyRecipesState })
+	);
+	assert.equal(recipesOverflow.ok, false);
+	if (!recipesOverflow.ok) {
+		assert.equal(recipesOverflow.reason, 'oversized');
+		assert.match(recipesOverflow.error, /250-recipe limit/i);
+	}
+
+	// >1,000 pantry items must be rejected rather than sliced to 1,000.
+	const tooManyPantryState = createNewUserState();
+	tooManyPantryState.pantry = Array.from({ length: 1_001 }, (_, index) => ({
+		id: `pantry-${index + 1}`,
+		name: `Ingredient ${index + 1}`,
+		quantity: 1,
+		unit: 'piece',
+		category: 'Pantry'
+	}));
+	const pantryOverflow = parseKitchenBackupJson(
+		JSON.stringify({ exportedAt: fixedNow.toISOString(), state: tooManyPantryState })
+	);
+	assert.equal(pantryOverflow.ok, false);
+	if (!pantryOverflow.ok) {
+		assert.equal(pantryOverflow.reason, 'oversized');
+		assert.match(pantryOverflow.error, /1,000-item pantry limit/i);
+	}
+
+	// >2,000-char allergies must be rejected rather than truncated.
+	const hugeAllergiesState = createNewUserState();
+	hugeAllergiesState.preferences.allergies = 'a'.repeat(2_001);
+	const allergiesOverflow = parseKitchenBackupJson(
+		JSON.stringify({ exportedAt: fixedNow.toISOString(), state: hugeAllergiesState })
+	);
+	assert.equal(allergiesOverflow.ok, false);
+	if (!allergiesOverflow.ok) {
+		assert.equal(allergiesOverflow.reason, 'oversized');
+		assert.match(allergiesOverflow.error, /2,000-character allergies/i);
+	}
+
+	// >1,000,000-byte /api/state payload must be rejected even when item counts are <= 250.
+	const overOneMbState = createNewUserState();
+	const longStep = 'Simmer gently while stirring. '.repeat(300); // ~9,000 chars (< 10,000 max)
+	overOneMbState.recipes = Array.from({ length: 120 }, (_, index) => ({
+		...structuredClone(baseRecipe),
+		id: `heavy-recipe-${index + 1}`,
+		title: `Heavy Recipe ${index + 1}`,
+		description: 'Rich slow-cooked dish. '.repeat(200),
+		steps: [longStep]
+	}));
+	assert.equal(measureStateSyncPayloadBytes(overOneMbState) > MAX_STATE_PAYLOAD_BYTES, true);
+	const payloadOverflow = parseKitchenBackupJson(
+		JSON.stringify({ exportedAt: fixedNow.toISOString(), state: overOneMbState })
+	);
+	assert.equal(payloadOverflow.ok, false);
+	if (!payloadOverflow.ok) {
+		assert.equal(payloadOverflow.reason, 'oversized');
+		assert.match(payloadOverflow.error, /1 MB/i);
+	}
+});
+
+test('prepareKitchenBackupImport merges distinct items, keeps active personal preferences unchanged, rejects merged overflows, and detects populated kitchens', () => {
+	const emptyKitchen = createNewUserState();
+	assert.equal(isPopulatedKitchenState(emptyKitchen), false);
+	assert.equal(isPopulatedKitchenState(createInitialState()), true);
+
+	const currentState = createNewUserState();
+	currentState.preferences = {
+		...currentState.preferences,
+		theme: 'catppuccin',
+		dark: true,
+		provider: 'anthropic',
+		model: 'claude-sonnet-4-6',
+		diet: 'Vegetarian',
+		allergies: 'peanuts, tree nuts',
+		cuisines: ['Japanese'],
+		usePersonalAI: true
+	};
+	currentState.pantry = [
+		{ id: 'local-miso', name: 'White miso', quantity: 1, unit: 'tub', category: 'Pantry' }
+	];
+	const baseRecipe = createInitialState().recipes[0];
+	currentState.recipes = [
+		...currentState.recipes,
+		{
+			...structuredClone(baseRecipe),
+			id: 'local-ramen',
+			title: 'Miso Ramen',
+			saved: true
+		}
+	];
+
+	const backupState = createNewUserState();
+	backupState.preferences = {
+		...backupState.preferences,
+		theme: 'dracula',
+		dark: false,
+		provider: 'openai',
+		model: 'gpt-5',
+		diet: 'Keto',
+		allergies: 'shellfish',
+		cuisines: ['French'],
+		usePersonalAI: false
+	};
+	backupState.pantry = [
+		{ id: 'imported-nori', name: 'Nori sheets', quantity: 2, unit: 'pack', category: 'Pantry' }
+	];
+	backupState.recipes = [
+		{
+			...structuredClone(baseRecipe),
+			id: 'imported-udon',
+			title: 'Kitsune Udon',
+			saved: true
+		}
+	];
+	backupState.meals = [
+		{
+			id: 'imported-meal-1',
+			date: '2026-12-08',
+			slot: 'Dinner',
+			recipeId: 'imported-udon',
+			servings: 2
+		}
+	];
+
+	const merged = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState,
+		backupState,
+		filename: 'flavorithm-kitchen.json'
+	});
+	assert.equal(merged.ok, true);
+	if (!merged.ok) return;
+
+	// Distinct existing items AND imported items are both present; starter recipes deleted in backup are not deleted locally.
+	assert.equal(
+		merged.state.pantry.some((item) => item.id === 'local-miso'),
+		true
+	);
+	assert.equal(
+		merged.state.pantry.some((item) => item.id === 'imported-nori'),
+		true
+	);
+	assert.equal(
+		merged.state.recipes.some((recipe) => recipe.id === 'local-ramen'),
+		true
+	);
+	assert.equal(
+		merged.state.recipes.some((recipe) => recipe.id === 'imported-udon'),
+		true
+	);
+	assert.equal(merged.state.meals.length, 1);
+	// Active personal preferences remain 100% unchanged on Merge backup.
+	assert.deepEqual(merged.state.preferences, currentState.preferences);
+	assert.match(
+		merged.summary,
+		/Merged 1 recipe, 1 pantry item, and 1 planned meal from flavorithm-kitchen\.json\./
+	);
+
+	// Merging two valid kitchens whose combined distinct recipes exceed MAX_RECIPES = 250 must fail cleanly rather than slicing.
+	const nearFullCurrent = createNewUserState();
+	nearFullCurrent.recipes = Array.from({ length: 180 }, (_, index) => ({
+		...structuredClone(baseRecipe),
+		id: `curr-r-${index + 1}`,
+		title: `Current Recipe ${index + 1}`
+	}));
+	const largeBackup = createNewUserState();
+	largeBackup.recipes = Array.from({ length: 90 }, (_, index) => ({
+		...structuredClone(baseRecipe),
+		id: `bak-r-${index + 1}`,
+		title: `Backup Recipe ${index + 1}`
+	}));
+	const overflowMerge = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState: nearFullCurrent,
+		backupState: largeBackup
+	});
+	assert.equal(overflowMerge.ok, false);
+	if (!overflowMerge.ok) {
+		assert.equal(overflowMerge.reason, 'oversized');
+		assert.match(overflowMerge.error, /270 recipes.*250-recipe limit/i);
+	}
 });
