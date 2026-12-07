@@ -3,7 +3,12 @@ import { createInitialState, defaultPreferences, themes } from './data.ts';
 import { backfillSampleData, clearSampleData } from './kitchen-workflows.ts';
 import { readPendingJournal } from './offline-sync.ts';
 import { COVER_PATH, MAX_RECIPES } from './domain.ts';
-import { normalizeRecipeTagLabel, normalizeRecipeTagMatchKey } from './recipe-draft.ts';
+import {
+	isHttpsUrl,
+	MAX_RECIPE_SOURCE_URL_LENGTH,
+	normalizeRecipeTagLabel,
+	normalizeRecipeTagMatchKey
+} from './recipe-draft.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -358,21 +363,16 @@ function sanitizeId(value: unknown, prefix: string, index: number, usedIds: Set<
 	return candidate;
 }
 
-function isPublicHttpsUrl(value: string): boolean {
-	if (!value || value.length > 4_000) return false;
-	try {
-		const url = new URL(value);
-		return url.protocol === 'https:' && !url.username && !url.password;
-	} catch {
-		return false;
-	}
-}
-
 function sanitizeImage(value: unknown): string {
 	if (typeof value !== 'string') return '';
 	const trimmed = value.trim();
 	if (!trimmed) return '';
-	if (COVER_PATH.test(trimmed) || isPublicHttpsUrl(trimmed)) return trimmed;
+	if (
+		COVER_PATH.test(trimmed) ||
+		isHttpsUrl(trimmed, { maxLength: MAX_RECIPE_SOURCE_URL_LENGTH, requirePublicHost: false })
+	) {
+		return trimmed;
+	}
 	return '';
 }
 
@@ -494,10 +494,12 @@ function sanitizeRecipes(value: unknown, fallback: Recipe[]): Recipe[] {
 			protein: clampNumber(rawNutrition.protein, 0, 1_000_000, 0)
 		};
 		const sourceTrimmed = typeof raw.source === 'string' ? raw.source.trim() : '';
-		const source =
-			sourceTrimmed && sourceTrimmed.length <= 4_000 && isPublicHttpsUrl(sourceTrimmed)
-				? sourceTrimmed
-				: undefined;
+		const source = isHttpsUrl(sourceTrimmed, {
+			maxLength: MAX_RECIPE_SOURCE_URL_LENGTH,
+			requirePublicHost: false
+		})
+			? sourceTrimmed
+			: undefined;
 		const sourceNameTrimmed =
 			typeof raw.sourceName === 'string' ? raw.sourceName.trim().slice(0, 200) : '';
 		const sourceName = sourceNameTrimmed || undefined;

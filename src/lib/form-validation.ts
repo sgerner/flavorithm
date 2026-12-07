@@ -16,11 +16,11 @@ import {
 	MAX_SERVINGS,
 	MIN_INGREDIENT_QUANTITY,
 	NUTRITION_FIELDS,
-	isPublicHttpsHost,
 	isPublicHttpsSourceUrl,
 	isPublicHttpsUrl,
 	isValidServings,
-	parseDraftTags
+	parseDraftTags,
+	validateHttpsUrl
 } from './recipe-draft.ts';
 import type { Recipe } from './types.ts';
 
@@ -180,23 +180,20 @@ export function validateRecipeLink(value: string): string {
 		}
 		return 'Enter a valid public https:// recipe link, or leave it blank.';
 	}
-	let parsed: URL;
-	try {
-		parsed = new URL(extracted.url);
-	} catch {
-		return 'Enter a valid public https:// recipe link, or leave it blank.';
-	}
-	if (parsed.protocol !== 'https:') {
-		return 'Enter a public https:// recipe link. HTTP and other schemes are not supported.';
-	}
-	if (parsed.username || parsed.password) {
-		return 'Enter a public https:// recipe link without embedded credentials.';
-	}
-	if (parsed.port) {
-		return 'Enter a public https:// recipe link on the standard HTTPS port.';
-	}
-	if (!isPublicHttpsHost(parsed.hostname)) {
-		return 'Enter a public https:// recipe link. Local and private network addresses cannot be fetched.';
+	const check = validateHttpsUrl(extracted.url, { requireStandardPort: true });
+	if (!check.ok) {
+		switch (check.reason) {
+			case 'protocol':
+				return 'Enter a public https:// recipe link. HTTP and other schemes are not supported.';
+			case 'credentials':
+				return 'Enter a public https:// recipe link without embedded credentials.';
+			case 'port':
+				return 'Enter a public https:// recipe link on the standard HTTPS port.';
+			case 'host':
+				return 'Enter a public https:// recipe link. Local and private network addresses cannot be fetched.';
+			default:
+				return 'Enter a valid public https:// recipe link, or leave it blank.';
+		}
 	}
 	return '';
 }

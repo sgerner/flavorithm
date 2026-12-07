@@ -1,7 +1,11 @@
 import { z } from 'zod';
 import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { COVER_PATH, MAX_RECIPES } from '#lib/domain.ts';
-import { normalizeRecipeTagLabel, normalizeRecipeTagMatchKey } from '#lib/recipe-draft.ts';
+import {
+	isHttpsUrl,
+	normalizeRecipeTagLabel,
+	normalizeRecipeTagMatchKey
+} from '#lib/recipe-draft.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -25,13 +29,7 @@ function isPublicHttpsUrl(value: string): boolean {
 	if (!trimmed) return true;
 	const cached = publicHttpsUrlCache.get(trimmed);
 	if (cached !== undefined) return cached;
-	let valid = false;
-	try {
-		const url = new URL(trimmed);
-		valid = url.protocol === 'https:' && !url.username && !url.password;
-	} catch {
-		valid = false;
-	}
+	const valid = isHttpsUrl(trimmed, { requirePublicHost: false });
 	if (publicHttpsUrlCache.size >= URL_VALIDATION_CACHE_LIMIT) {
 		const oldestKey = publicHttpsUrlCache.keys().next().value;
 		if (oldestKey !== undefined) publicHttpsUrlCache.delete(oldestKey);
