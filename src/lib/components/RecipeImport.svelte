@@ -54,6 +54,7 @@
 		DRAFT_ADD_INGREDIENT_ROW_LABEL,
 		DRAFT_ADD_STEP_LABEL,
 		DRAFT_ADD_STEP_ROW_LABEL,
+		findMatchingSavedRecipe,
 		formatAddDraftTagLabel,
 		formatDraftQuantityInput,
 		formatRemoveDraftTagLabel,
@@ -75,7 +76,8 @@
 		setDraftStepSection,
 		shouldOpenDraftNutrition,
 		toggleDraftTagList,
-		validateRecipeDraft
+		validateRecipeDraft,
+		type SavedRecipeLookupItem
 	} from '#lib/recipe-draft.ts';
 	import SearchPicker from '#lib/components/SearchPicker.svelte';
 	import {
@@ -103,6 +105,8 @@
 		scanBusy = false,
 		canUploadCover = false,
 		householdTags = [],
+		savedRecipes = [],
+		openSavedRecipe,
 		identity = null,
 		signedIn = canUploadCover || Boolean(owner && owner !== 'guest'),
 		close,
@@ -130,6 +134,8 @@
 		scanBusy?: boolean;
 		canUploadCover?: boolean;
 		householdTags?: string[];
+		savedRecipes?: readonly SavedRecipeLookupItem[];
+		openSavedRecipe?: (recipeId: string) => void;
 		identity?: TabIdentity | null;
 		signedIn?: boolean;
 		close?: () => void;
@@ -208,6 +214,18 @@
 			? extracted.url
 			: '';
 	});
+	let captureDuplicateMatch = $derived.by(() => {
+		const candidateUrl = session.url.trim() || standaloneTextLink;
+		return candidateUrl ? findMatchingSavedRecipe(savedRecipes, { url: candidateUrl }) : null;
+	});
+	let draftDuplicateMatch = $derived.by(() =>
+		session.draft
+			? findMatchingSavedRecipe(savedRecipes, {
+					url: session.draft.source,
+					title: session.draft.title
+				})
+			: null
+	);
 	let urlError = $derived(
 		(captureSubmitted ? validateRecipeLink(session.url) : '') || dropUrlError
 	);
@@ -1399,6 +1417,27 @@
 					/>
 				{/snippet}
 			</FormField>
+			{#if captureDuplicateMatch}
+				<section aria-label="Duplicate recipe notice" class="duplicate-recipe-notice">
+					<div class="duplicate-recipe-copy">
+						<p class="duplicate-recipe-title">
+							Already in your collection: {captureDuplicateMatch.recipe.title}
+						</p>
+						<p class="duplicate-recipe-detail">
+							Saved in your household collection. Open it directly to skip creating a duplicate
+							copy.
+						</p>
+					</div>
+					{#if openSavedRecipe}
+						<button
+							class="secondary"
+							type="button"
+							onclick={() => openSavedRecipe(captureDuplicateMatch.recipe.id)}
+							>Open saved recipe</button
+						>
+					{/if}
+				</section>
+			{/if}
 			<FormField
 				id="import-recipe-text"
 				label="Recipe text"
@@ -1540,9 +1579,13 @@
 				bind:this={captureSubmitButton}
 				use:busyAction={busy || reading || voiceBlocking}
 				aria-busy={busy}
-				>{busy ? 'Making your draft…' : retryAvailable ? 'Try again' : 'Create recipe draft'}<Check
-					size={18}
-				/></button
+				>{busy
+					? 'Making your draft…'
+					: retryAvailable
+						? 'Try again'
+						: captureDuplicateMatch
+							? 'Create duplicate draft'
+							: 'Create recipe draft'}<Check size={18} /></button
 			>
 		</div>
 		{#if session.draft}<button
@@ -1606,6 +1649,27 @@
 		}}
 		in:revealMotion
 	>
+		{#if draftDuplicateMatch}
+			<section aria-label="Duplicate recipe notice" class="duplicate-recipe-notice">
+				<div class="duplicate-recipe-copy">
+					<p class="duplicate-recipe-title">
+						Already in your collection: {draftDuplicateMatch.recipe.title}
+					</p>
+					<p class="duplicate-recipe-detail">
+						{draftDuplicateMatch.matchedBy === 'url'
+							? 'This link is already saved in your household collection. Open the saved recipe or save a duplicate copy.'
+							: 'A recipe with this title is already saved in your household collection. Open the saved recipe or save a duplicate copy.'}
+					</p>
+				</div>
+				{#if openSavedRecipe}
+					<button
+						class="secondary"
+						type="button"
+						onclick={() => openSavedRecipe(draftDuplicateMatch.recipe.id)}>Open saved recipe</button
+					>
+				{/if}
+			</section>
+		{/if}
 		<div class="draft-summary">
 			<FormField id="import-title" class="draft-title" label="Title" error={draftValidation.title}>
 				{#snippet children(field)}
@@ -2246,7 +2310,11 @@
 					bind:this={saveSubmitButton}
 					aria-busy={uploadingCover}
 					use:busyAction={voiceBlocking || uploadingCover}
-					><Check size={18} />{uploadingCover ? 'Uploading cover…' : 'Save recipe'}</button
+					><Check size={18} />{uploadingCover
+						? 'Uploading cover…'
+						: draftDuplicateMatch
+							? 'Save duplicate copy'
+							: 'Save recipe'}</button
 				>
 			{/if}
 		</div>
@@ -2274,5 +2342,43 @@
 	}
 	.import-notes :global(p.error) {
 		color: var(--danger-ink);
+	}
+	.duplicate-recipe-notice {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px 16px;
+		flex-wrap: wrap;
+		padding: 12px 14px;
+		margin: 4px 0 16px;
+		background: var(--warning-surface);
+		border: 1px solid var(--line);
+		border-left: 4px solid var(--warning-ink);
+		color: var(--ink);
+	}
+	.duplicate-recipe-copy {
+		flex: 1 1 240px;
+		min-width: 0;
+	}
+	.duplicate-recipe-title {
+		margin: 0;
+		font-size: 14px;
+		font-weight: 600;
+		line-height: 1.4;
+		color: var(--ink);
+		overflow-wrap: anywhere;
+	}
+	.duplicate-recipe-detail {
+		margin: 2px 0 0;
+		font-size: 13px;
+		line-height: 1.45;
+		color: var(--muted);
+	}
+	.duplicate-recipe-notice .secondary {
+		flex-shrink: 0;
+		min-height: 44px;
+		padding: 8px 12px;
+		font-size: 14px;
+		background: var(--surface);
 	}
 </style>

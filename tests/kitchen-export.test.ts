@@ -1444,6 +1444,99 @@ test('prepareKitchenBackupImport merges distinct items, keeps active personal pr
 		assert.equal(overflowMerge.reason, 'oversized');
 		assert.match(overflowMerge.error, /270 recipes.*250-recipe limit/i);
 	}
+
+	// Duplicate IDs or collection overflows inside backupState must be rejected before merge rather than suffixed/sliced.
+	const duplicateBackup = createNewUserState();
+	duplicateBackup.pantry = [
+		{ id: 'dup-item', name: 'Flour', quantity: 1, unit: 'kg', category: 'Pantry' },
+		{ id: 'dup-item', name: 'Sugar', quantity: 1, unit: 'kg', category: 'Pantry' }
+	];
+	const duplicateMerge = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState: createNewUserState(),
+		backupState: duplicateBackup
+	});
+	assert.equal(duplicateMerge.ok, false);
+	if (!duplicateMerge.ok) {
+		assert.equal(duplicateMerge.reason, 'invalid-state');
+		assert.match(duplicateMerge.error, /duplicate/i);
+	}
+
+	const oversizedBackup = createNewUserState();
+	oversizedBackup.recipes = Array.from({ length: 251 }, (_, index) => ({
+		...structuredClone(baseRecipe),
+		id: `bak-overflow-${index + 1}`,
+		title: `Backup Overflow ${index + 1}`
+	}));
+	const oversizedBackupMerge = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState: createNewUserState(),
+		backupState: oversizedBackup
+	});
+	assert.equal(oversizedBackupMerge.ok, false);
+	if (!oversizedBackupMerge.ok) {
+		assert.equal(oversizedBackupMerge.reason, 'oversized');
+		assert.match(oversizedBackupMerge.error, /251 recipes.*250-recipe limit/i);
+	}
+});
+
+test('exportKitchenArchive clamps out-of-range preferences and drops overlong pinnedTags so exports re-import cleanly', async () => {
+	const rawState = createInitialState();
+	const recipeId = rawState.recipes[0].id;
+	rawState.preferences = {
+		...rawState.preferences,
+		diet: 'd'.repeat(250),
+		allergies: 'a'.repeat(2_500),
+		maxTime: 500_000,
+		complexity: 'c'.repeat(150),
+		cuisines: Array.from({ length: 12 }, (_, index) => `  Cuisine ${index} ${'x'.repeat(90)}  `),
+		pinnedTags: ['  weeknight  ', 'Weeknights', 'z'.repeat(61), 'quick'],
+		reasoning: {
+			effort: 'INVALID EFFORT!',
+			enabled: true,
+			budgetTokens: 99_999
+		},
+		ratings: {
+			[recipeId]: 9,
+			'neg-rating': -3
+		}
+	};
+
+	const exported = await exportKitchenArchive({
+		user: null,
+		state: rawState,
+		online: false,
+		storage: memoryStorage(),
+		now: fixedNow
+	});
+
+	const { preferences } = exported.envelope.state;
+	assert.equal(preferences.diet.length, 200);
+	assert.equal(preferences.allergies.length, 2_000);
+	assert.equal(preferences.maxTime, 100_000);
+	assert.equal(preferences.complexity.length, 100);
+	assert.equal(preferences.cuisines?.length, 8);
+	assert.equal(
+		preferences.cuisines?.every((cuisine) => cuisine.length <= 80),
+		true
+	);
+	assert.deepEqual(preferences.pinnedTags, ['weeknight', 'quick']);
+	assert.deepEqual(preferences.reasoning, {
+		enabled: true,
+		budgetTokens: 32_768
+	});
+	assert.deepEqual(preferences.ratings, {
+		[recipeId]: 5,
+		'neg-rating': 0
+	});
+
+	const reparsed = parseKitchenBackupJson(exported.json);
+	assert.equal(reparsed.ok, true);
+	if (reparsed.ok) {
+		assert.deepEqual(reparsed.state.preferences.pinnedTags, ['weeknight', 'quick']);
+		assert.equal(reparsed.state.preferences.allergies.length, 2_000);
+		assert.equal(reparsed.state.preferences.maxTime, 100_000);
+	}
 });
 
 test('mergeBackupIntoLiveKitchen retains live edits on shared IDs, avoids re-deducting deleted cooked meals, skips dismissed shopping rows, and never fabricates week:* rows', () => {

@@ -1229,10 +1229,10 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	assert.deepEqual(
 		shoppingRowGroups.map((group) => accessibleName(group, shoppingIds)),
 		[
-			`Spinach, ${weekMealPlanLabel}, 2 cup`,
 			`Spinach, ${rangeMealPlanLabel}, 2 cup`,
 			`Spinach, ${recipeShoppingLabel}, 150 g`,
-			'Spinach, Added by you, 3'
+			'Spinach, Added by you, 3',
+			`Spinach, ${weekMealPlanLabel}, 2 cup`
 		]
 	);
 	assert.equal(shoppingNames.includes(`Mark Spinach needed, ${weekMealPlanLabel}, 2 cup`), true);

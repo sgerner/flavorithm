@@ -51,8 +51,8 @@ import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
-import type { ResumeDialog } from '../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../src/lib/voice-config.ts';
+import type { ResumeDialog } from '../src/lib/voice-config.ts';
 import type { StagedPantryItem } from '../src/lib/kitchen-workflows.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import {
@@ -636,8 +636,12 @@ function injectContinuationHook(svelteSource: string): string {
 		get stagedScanPreview() { return stagedScanPreview; },
 		set stagedScanPreview(value: string) { stagedScanPreview = value; },
 		get stagedScanItems() { return stagedScanItems; },
+		set stagedScanItems(value: StagedPantryItem[]) { stagedScanItems = value; },
 		get pantryInput() { return pantryInput; },
 		set pantryInput(value: string) { pantryInput = value; },
+		get pantryExpires() { return pantryExpires; },
+		set pantryExpires(value: string) { pantryExpires = value; },
+		get pantryExpiresError() { return pantryExpiresError; },
 		get pantryDraft() { return pantryDraft; },
 		set pantryDraft(value: PantryDraft | null) { pantryDraft = value; },
 		get importSession() { return importSession; },
@@ -876,6 +880,8 @@ type PageContinuationApi = {
 	stagedScanPreview: string;
 	stagedScanItems: StagedPantryItem[];
 	pantryInput: string;
+	pantryExpires: string;
+	readonly pantryExpiresError: string;
 	pantryDraft: PantryDraft | null;
 	importSession: importSessionMod.ImportSession;
 	resumeDialog: ResumeDialog;
@@ -7069,6 +7075,115 @@ test('captureImport gates Changes for AI (optional) on needAI(), preserves url/t
 		assert.equal(signedInShareImport.recipe.ingredients[1]?.name, 'baby spinach');
 		assert.equal(recipeImportCalls.length, callsBeforeShare);
 		assert.equal(aiCaptureCalls.length, aiCallsBeforeShare);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('pantry dialogs forward manual batch and per-row scanned Best before dates, preserve undated merging, and restore dates on Undo', async () => {
+	const harness = createReactivePage();
+	try {
+		const { api } = harness;
+		api.user = { ...userA };
+		api.kitchen.pantry = [
+			{
+				id: 'rice-undated',
+				name: 'rice',
+				quantity: 250,
+				unit: 'g',
+				category: 'Grains'
+			}
+		];
+		api.kitchen.shopping = [];
+
+		// 1. Batch Best before date saves two separate dated lots
+		api.modal = 'pantry';
+		api.pantryInput = '200 g baby spinach, 250 g mushrooms';
+		api.pantryExpires = '2026-12-11';
+		await api.addIngredients();
+		assert.equal(api.pantryInput, '');
+		assert.equal(api.pantryExpires, '');
+		assert.equal(api.modal, '');
+		const spinach = api.kitchen.pantry.find((item) => item.name === 'baby spinach');
+		const mushrooms = api.kitchen.pantry.find((item) => item.name === 'mushrooms');
+		assert.ok(spinach);
+		assert.ok(mushrooms);
+		assert.equal(spinach.quantity, 200);
+		assert.equal(spinach.unit, 'g');
+		assert.equal(spinach.expires, '2026-12-11');
+		assert.equal(mushrooms.quantity, 250);
+		assert.equal(mushrooms.unit, 'g');
+		assert.equal(mushrooms.expires, '2026-12-11');
+
+		// 2. Undo restores batch Best before date and typed input
+		assert.ok(api.toastUndo);
+		api.toastUndo!();
+		assert.equal(api.kitchen.pantry.length, 1);
+		assert.equal(api.pantryInput, '200 g baby spinach, 250 g mushrooms');
+		assert.equal(api.pantryExpires, '2026-12-11');
+
+		// 3. Blank Best before merges into undated stock with no expires
+		api.modal = 'pantry';
+		api.pantryInput = '500 g rice';
+		api.pantryExpires = '';
+		await api.addIngredients();
+		assert.equal(api.kitchen.pantry.length, 1);
+		assert.equal(api.kitchen.pantry[0]?.name, 'rice');
+		assert.equal(api.kitchen.pantry[0]?.quantity, 750);
+		assert.equal(api.kitchen.pantry[0]?.expires, undefined);
+
+		// 4. Per-row Best before on Spotted in your photo saves dated lot while blank row merges normally, and Undo restores all dates
+		api.modal = 'pantry';
+		api.pantryInput = '100 g herbs';
+		api.pantryExpires = '2026-12-14';
+		api.stagedScanItems = [
+			{
+				id: 'scan-1',
+				name: 'baby spinach',
+				quantity: 200,
+				unit: 'g',
+				category: 'Produce',
+				expires: '2026-12-12'
+			},
+			{
+				id: 'scan-2',
+				name: 'rice',
+				quantity: 250,
+				unit: 'g',
+				category: 'Grains',
+				expires: ''
+			}
+		];
+		await api.addIngredients();
+		assert.equal(api.stagedScanItems.length, 0);
+		assert.equal(api.pantryExpires, '');
+		const riceAfterScan = api.kitchen.pantry.filter((item) => item.name === 'rice');
+		assert.equal(riceAfterScan.length, 1);
+		assert.equal(riceAfterScan[0]?.quantity, 1000);
+		assert.equal(riceAfterScan[0]?.expires, undefined);
+		const scannedSpinach = api.kitchen.pantry.find((item) => item.name === 'baby spinach');
+		assert.equal(scannedSpinach?.expires, '2026-12-12');
+		const manualHerbs = api.kitchen.pantry.find((item) => item.name === 'herbs');
+		assert.equal(manualHerbs?.expires, '2026-12-14');
+
+		// Undo restores both batch Best before and every staged row's Best before date
+		assert.ok(api.toastUndo);
+		api.toastUndo!();
+		assert.equal(api.pantryExpires, '2026-12-14');
+		assert.equal(api.pantryInput, '100 g herbs');
+		assert.equal(api.stagedScanItems.length, 2);
+		assert.equal(api.stagedScanItems[0]?.expires, '2026-12-12');
+		assert.equal(api.stagedScanItems[1]?.expires, '');
+
+		// 5. Invalid batch Best before date blocks submission with field error
+		api.modal = 'pantry';
+		await svelte.tick();
+		api.stagedScanItems = [];
+		api.pantryInput = '2 lemons';
+		api.pantryExpires = '2026-02-30';
+		await api.addIngredients();
+		assert.equal(api.pantryExpiresError, 'Enter a valid best-before date.');
+		assert.equal(api.kitchen.pantry.length, 1);
 	} finally {
 		harness.dispose();
 	}

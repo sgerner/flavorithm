@@ -1054,6 +1054,18 @@ test('finalizeManualRecipe normalizes cleared source fields to undefined and mat
 	);
 	assert.equal(recipeSourceSearchText('http://insecure.example/recipe'), '');
 	assert.equal(recipeSourceSearchText('https://user:pass@recipes.example/secret'), '');
+
+	const accented = finalizeManualRecipe({
+		...recipe('manual-accented-source'),
+		title: 'Crème Brûlée',
+		cuisine: 'French',
+		tags: ['dessert'],
+		sourceName: 'J. Kenji López-Alt · Bon Appétit'
+	});
+	assert.equal(matchesRecipeSearch(accented, 'lopez'), true);
+	assert.equal(matchesRecipeSearch(accented, 'bon appetit'), true);
+	assert.equal(matchesRecipeSearch(accented, 'López-Alt'), true);
+	assert.equal(matchesRecipeSearch(accented, 'creme brulee'), true);
 });
 
 test('createDuplicateRecipeDraft assigns fresh ID, appends (Copy), scales ingredients, clears personal flags, and clamps editor limits', () => {

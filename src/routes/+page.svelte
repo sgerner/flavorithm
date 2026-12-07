@@ -63,6 +63,7 @@
 		validateLeftoverServings,
 		validateMealDate,
 		validateMealNote,
+		validateOptionalMealNote,
 		validatePantryInput,
 		validatePassword,
 		validatePlannedServings,
@@ -236,6 +237,7 @@
 		movePurchasesToPantry,
 		msUntilNextLocalMidnight,
 		normalizePantryDraft,
+		normalizePantryExpiryDate,
 		parseMealPlanScope,
 		normalizeShoppingItem,
 		normalizeStagedScanDraft,
@@ -266,6 +268,7 @@
 		shoppingDismissalLimitMessage,
 		snapshotShoppingItem,
 		sortPantryItems,
+		sortShoppingItems,
 		stageScannedIngredients,
 		summarizePantryStock,
 		upsertMeal,
@@ -278,6 +281,7 @@
 		type ShoppingFilter,
 		type ShoppingItemDraft,
 		type ShoppingItemSnapshot,
+		type ShoppingSort,
 		type StagedPantryItem
 	} from '#lib/kitchen-workflows.ts';
 	import {
@@ -449,19 +453,21 @@
 	} from '#lib/status.ts';
 	import {
 		captureVoiceContinuation,
-		isVoiceDialog,
 		isVoiceTargetActive,
 		planVoiceRetry,
 		planVoiceStart,
-		resolveClosedDialog,
 		resolveClosedVoiceContinuation,
 		resolveVoicePostAuth,
-		type ResumeDialog,
 		type VoiceContinuation,
 		type VoiceTarget
 	} from '#lib/voice-capture.ts';
 	import { createInitialVoiceSnapshot, createVoiceController } from '#lib/voice-controller.ts';
-	import { voiceProviders } from '#lib/voice-config.ts';
+	import {
+		isVoiceDialog,
+		resolveClosedDialog,
+		voiceProviders,
+		type ResumeDialog
+	} from '#lib/voice-config.ts';
 	import {
 		CHATGPT_OAUTH_POLL_INTERVAL_MS,
 		CHATGPT_OAUTH_TTL_MS,
@@ -549,6 +555,7 @@
 		hasOnlyAttributedSourceUrl,
 		parseStructuredRecipeText
 	} from '#lib/recipe-scraper.ts';
+	import { findMatchingSavedRecipe } from '#lib/recipe-draft.ts';
 	import {
 		applyApprovedNutrition,
 		applyGeneratedBatchSave,
@@ -1466,6 +1473,7 @@
 		cancelAllAIWorkflows();
 		voiceController.signOut();
 		pantryInput = '';
+		pantryExpires = '';
 		importSession = emptyImportSession();
 		shoppingText = '';
 		resumeDialog = '';
@@ -1559,6 +1567,7 @@
 		stagedScanFile = null;
 		if (imageInput) imageInput.value = '';
 		pantryInput = '';
+		pantryExpires = '';
 		prompt = '';
 		invalidateImportSessionUndo(importSession);
 		importSession = emptyImportSession();
@@ -1613,6 +1622,7 @@
 		shoppingText = '';
 		voiceController.resetShoppingDraft();
 		pantryInput = '';
+		pantryExpires = '';
 		prompt = '';
 		invalidateImportSessionUndo(importSession);
 		importSession = emptyImportSession();
@@ -1706,6 +1716,7 @@
 	let recipeToDeleteId = $state<string | null>(null);
 	let plannedRecipeId = $state<string | null>(null);
 	let pantryInput = $state('');
+	let pantryExpires = $state('');
 	let stagedScanItems = $state<StagedPantryItem[]>([]);
 	let hasStagedScanItems = $derived(
 		stagedScanItems.some(
@@ -2014,11 +2025,20 @@
 		importFromSearch = false;
 		autoStartImport = false;
 	}
+	let savedRecipes = $derived(kitchen.recipes.filter((recipe) => recipe.saved));
+	let searchResultMatches = $derived(
+		searchResults.map((result) => findMatchingSavedRecipe(savedRecipes, { url: result.url }))
+	);
 	let searchResultLabels = $derived.by(() => {
 		const disambiguate = createLabelDisambiguator();
-		return searchResults.map((result) =>
-			disambiguate(prefixSafeLabel('Import recipe', result.title || result.url))
-		);
+		return searchResults.map((result, index) => {
+			const match = searchResultMatches[index];
+			return match
+				? disambiguate(
+						prefixSafeLabel('Open saved', match.recipe.title || result.title || result.url)
+					)
+				: disambiguate(prefixSafeLabel('Import recipe', result.title || result.url));
+		});
 	});
 	type HouseholdMember = { id: string; name: string; email: string; role: string };
 	type HouseholdInvite = { inviteId: string; expiresAt: number };
@@ -2101,11 +2121,15 @@
 	let pantryEditForm = $state<HTMLFormElement>();
 	let shoppingFilter = $state<ShoppingFilter>('all');
 	let shoppingSourceFilter = $state('all');
+	let shoppingQuery = $state('');
+	let shoppingSort = $state<ShoppingSort>('unpurchased-first');
+	let pinnedShoppingRow = $state<{ id: string; index: number } | null>(null);
 	$effect(() => {
 		const next = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 		if (shoppingFilter !== next) shoppingFilter = next;
 		const nextSource = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
 		if (shoppingSourceFilter !== nextSource) shoppingSourceFilter = nextSource;
+		if (kitchen.shopping.length === 0 && shoppingQuery) shoppingQuery = '';
 	});
 	let shoppingText = $state('');
 	let editingShoppingId = $state('');
@@ -2149,9 +2173,10 @@
 		formSubmitted && modal === 'pickRecipe' ? validateMealNote(pickerQuery) : ''
 	);
 	let mealNoteError = $derived(
-		formSubmitted &&
-			((modal === 'plan' && planningNote) || (modal === 'editMeal' && editingNoteMeal))
-			? validateMealNote(mealNote)
+		formSubmitted && (modal === 'plan' || modal === 'editMeal')
+			? (modal === 'plan' && planningNote) || (modal === 'editMeal' && editingNoteMeal)
+				? validateMealNote(mealNote)
+				: validateOptionalMealNote(mealNote)
 			: ''
 	);
 	let mealServingsError = $derived(
@@ -2188,6 +2213,14 @@
 	let pantryFieldError = $derived(
 		formSubmitted && modal === 'pantry' && !hasStagedScanItems
 			? validatePantryInput(pantryInput)
+			: ''
+	);
+	let pantryExpiresError = $derived(
+		formSubmitted &&
+			modal === 'pantry' &&
+			Boolean(pantryExpires.trim()) &&
+			!normalizePantryExpiryDate(pantryExpires)
+			? 'Enter a valid best-before date.'
 			: ''
 	);
 	let authNameError = $derived(
@@ -2457,6 +2490,7 @@
 					voiceController.signOut();
 				}
 				pantryInput = '';
+				pantryExpires = '';
 				importSession = emptyImportSession();
 				shoppingText = '';
 				resumeDialog = '';
@@ -3272,21 +3306,21 @@
 	);
 	let scopedRemainingCount = $derived(countRemainingShoppingItems(scopedShoppingItems));
 	let scopedCheckedCount = $derived(scopedShoppingItems.length - scopedRemainingCount);
-	let visibleShopping = $derived(
-		filterShoppingItems(kitchen.shopping, shoppingFilter, shoppingSourceFilter)
-	);
-	function announceShoppingFilter() {
+	function currentShoppingStatus(): string {
 		const sourceLabel =
 			shoppingSourceFilter !== 'all' ? activeShoppingScopeOption?.shortLabel : undefined;
-		announce(
-			formatShoppingStatus(
-				visibleShopping.length,
-				kitchen.shopping.length,
-				shoppingSourceFilter !== 'all' ? scopedCheckedCount : checkedCount,
-				shoppingFilter,
-				sourceLabel
-			)
+		return formatShoppingStatus(
+			visibleShopping.length,
+			kitchen.shopping.length,
+			shoppingSourceFilter !== 'all' ? scopedCheckedCount : checkedCount,
+			shoppingFilter,
+			sourceLabel,
+			Boolean(shoppingQuery.trim())
 		);
+	}
+	function announceShoppingFilter(debounced = false) {
+		if (debounced) announceDeferred(() => currentShoppingStatus(), 300);
+		else announce(currentShoppingStatus());
 	}
 	let week = $derived.by(() => {
 		const d = new Date();
@@ -3357,6 +3391,22 @@
 	);
 	let shoppingAttributionIndex = $derived(
 		createShoppingAttributionIndex(kitchen.shopping, recipesById, kitchen.meals)
+	);
+	let activeShoppingPinnedIds = $derived(
+		[editingShoppingId, editingShoppingNoteId].filter(Boolean)
+	);
+	let visibleShopping = $derived(
+		sortShoppingItems(
+			filterShoppingItems(kitchen.shopping, shoppingFilter, shoppingSourceFilter, {
+				query: shoppingQuery,
+				recipesById,
+				meals: kitchen.meals,
+				attributionIndex: shoppingAttributionIndex,
+				pinnedIds: activeShoppingPinnedIds
+			}),
+			shoppingSort,
+			{ pinnedRow: pinnedShoppingRow }
+		)
 	);
 	let shoppingRowLabelMap = $derived(
 		shoppingRowLabels(
@@ -3571,6 +3621,7 @@
 					voiceController.hasRetainedSessionIdentity(lastPantryOwner);
 				if (!preservingVoicePantry) {
 					pantryInput = '';
+					pantryExpires = '';
 					stagedScanItems = [];
 					if (modal === 'pantry') openModal('');
 				}
@@ -3615,6 +3666,7 @@
 		if (scanReviewOwner !== statusOwner) {
 			scanReviewOwner = '';
 			pantryInput = '';
+			pantryExpires = '';
 			stagedScanItems = [];
 			return;
 		}
@@ -3734,11 +3786,18 @@
 		editingShoppingId = '';
 		editingShoppingDraft = null;
 		editingShoppingSnapshot = null;
+		if (!editingShoppingNoteId) pinnedShoppingRow = null;
 	}
 	function clearEditingShoppingNoteState() {
 		editingShoppingNoteId = '';
 		editingShoppingNoteDraft = null;
 		editingShoppingNoteSnapshot = null;
+		if (!editingShoppingId) pinnedShoppingRow = null;
+	}
+	function capturePinnedShoppingRow(itemId: string) {
+		if (pinnedShoppingRow?.id === itemId) return;
+		const index = visibleShopping.findIndex((entry) => entry.id === itemId);
+		pinnedShoppingRow = index >= 0 ? { id: itemId, index } : null;
 	}
 	function pruneEditingShoppingState() {
 		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
@@ -3748,8 +3807,10 @@
 			!kitchen.shopping.some((entry) => entry.id === editingShoppingNoteId)
 		)
 			clearEditingShoppingNoteState();
+		if (!editingShoppingId && !editingShoppingNoteId) pinnedShoppingRow = null;
 		shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 		shoppingSourceFilter = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
+		if (kitchen.shopping.length === 0 && shoppingQuery) shoppingQuery = '';
 	}
 	function applyPantryShoppingMutation(options: {
 		mutate: (previous: AppState) => {
@@ -3806,9 +3867,12 @@
 		field: 'name' | 'quantity' | 'unit' = 'quantity'
 	) {
 		if (!requireActiveHouseholdSession()) return;
+		capturePinnedShoppingRow(item.id);
 		if (editingShoppingNoteId) {
 			commitShoppingNoteDraft(kitchen.shopping, editingShoppingNoteId, editingShoppingNoteDraft);
-			clearEditingShoppingNoteState();
+			editingShoppingNoteId = '';
+			editingShoppingNoteDraft = null;
+			editingShoppingNoteSnapshot = null;
 		}
 		const switched = switchShoppingDraft(
 			kitchen.shopping,
@@ -3850,9 +3914,12 @@
 	}
 	async function startEditingShoppingNote(item: AppState['shopping'][number]) {
 		if (!requireActiveHouseholdSession()) return;
+		capturePinnedShoppingRow(item.id);
 		if (editingShoppingId) {
 			commitShoppingDraft(kitchen.shopping, editingShoppingId, editingShoppingDraft);
-			clearEditingShoppingState();
+			editingShoppingId = '';
+			editingShoppingDraft = null;
+			editingShoppingSnapshot = null;
 		}
 		const switched = switchShoppingNoteDraft(
 			kitchen.shopping,
@@ -3920,10 +3987,16 @@
 			kitchen.shopping = restored.shopping;
 			pruneEditingShoppingState();
 		});
-		const survivingIds = filterShoppingItems(
-			kitchen.shopping,
-			shoppingFilter,
-			shoppingSourceFilter
+		const survivingIds = sortShoppingItems(
+			filterShoppingItems(kitchen.shopping, shoppingFilter, shoppingSourceFilter, {
+				query: shoppingQuery,
+				recipesById,
+				meals: kitchen.meals,
+				attributionIndex: shoppingAttributionIndex,
+				pinnedIds: [editingShoppingId, editingShoppingNoteId].filter(Boolean)
+			}),
+			shoppingSort,
+			{ pinnedRow: pinnedShoppingRow }
 		).map((entry) => entry.id);
 		const nextRowId = resolveNextSurvivingRowId(previousIds, removed.id, survivingIds);
 		await tick();
@@ -5150,26 +5223,39 @@
 			return;
 		}
 		const boundedInput = pantryInput.slice(0, 20_000);
+		const trimmedBatchExpires = pantryExpires.trim();
+		const batchExpires = normalizePantryExpiryDate(trimmedBatchExpires);
 		const { items: parsedManual, rejectedCount: rejectedManual } =
 			parseIngredientBatch(boundedInput);
-		if (!hasStagedScanItems && (!parsedManual.length || validatePantryInput(boundedInput))) {
+		if (
+			(trimmedBatchExpires && !batchExpires) ||
+			(!hasStagedScanItems && (!parsedManual.length || validatePantryInput(boundedInput)))
+		) {
 			formSubmitted = true;
 			await tick();
 			focusFirstInvalid(dialogFormEl);
 			return;
 		}
 		formSubmitted = false;
-		const scannedRaw = stagedScanItems.map((item) => ({
-			name: item.name.trim().slice(0, 200),
-			quantity:
-				item.quantity === null ||
-				item.quantity === undefined ||
-				(typeof item.quantity === 'string' && item.quantity.trim() === '')
-					? Number.NaN
-					: Number(item.quantity),
-			unit: item.unit.trim().slice(0, 40) || 'each',
-			category: item.category.trim().slice(0, 100) || 'Pantry'
+		const manualAdditions = parsedManual.map((item) => ({
+			...item,
+			...(batchExpires ? { expires: batchExpires } : {})
 		}));
+		const scannedRaw = stagedScanItems.map((item) => {
+			const expires = normalizePantryExpiryDate(item.expires);
+			return {
+				name: item.name.trim().slice(0, 200),
+				quantity:
+					item.quantity === null ||
+					item.quantity === undefined ||
+					(typeof item.quantity === 'string' && item.quantity.trim() === '')
+						? Number.NaN
+						: Number(item.quantity),
+				unit: item.unit.trim().slice(0, 40) || 'each',
+				category: item.category.trim().slice(0, 100) || 'Pantry',
+				...(expires ? { expires } : {})
+			};
+		});
 		const validScanned = scannedRaw.filter(
 			(item) => item.name && Number.isFinite(item.quantity) && item.quantity >= 0.000001
 		);
@@ -5177,7 +5263,7 @@
 		commitInlineEdits();
 		const { accepted, skippedCapacity } = gatePantryIntake(
 			kitchen.pantry,
-			[...validScanned, ...parsedManual],
+			[...validScanned, ...manualAdditions],
 			{ fallbackUnit: 'each' }
 		);
 		if (!accepted.length) {
@@ -5188,6 +5274,7 @@
 			);
 			return;
 		}
+		const previousPantryExpires = batchExpires;
 		const previousStagedScanItems = JSON.parse(
 			JSON.stringify(stagedScanItems)
 		) as StagedPantryItem[];
@@ -5197,7 +5284,8 @@
 			name: item.name,
 			quantity: item.quantity,
 			unit: item.unit,
-			category: item.category.trim().slice(0, 100) || 'Pantry'
+			category: item.category.trim().slice(0, 100) || 'Pantry',
+			...(item.expires ? { expires: item.expires } : {})
 		}));
 		const acceptedCount = additions.length;
 		const suffix =
@@ -5218,6 +5306,7 @@
 			refreshScopes: true,
 			afterApply: () => {
 				pantryInput = '';
+				pantryExpires = '';
 				stagedScanItems = [];
 				stagedScanFile = null;
 				stagedScanUntried = false;
@@ -5226,6 +5315,7 @@
 			},
 			afterUndo: () => {
 				if (!pantryInput.trim()) pantryInput = boundedInput;
+				if (!pantryExpires.trim()) pantryExpires = previousPantryExpires;
 				if (!stagedScanItems.length) stagedScanItems = previousStagedScanItems;
 				if (previousStagedScanFile && !stagedScanFile && statusOwner === savedOwner) {
 					stagedScanFile = previousStagedScanFile;
@@ -5345,6 +5435,7 @@
 						}
 						scanReviewOwner = '';
 						pantryInput = '';
+						pantryExpires = '';
 						stagedScanItems = [];
 					}
 					hostFallbackForcedPersonal = false;
@@ -5371,6 +5462,7 @@
 					const voiceTransition = voiceController.syncUser(nextUser);
 					if (voiceTransition.switchedAccount || voiceTransition.switchedHousehold) {
 						pantryInput = '';
+						pantryExpires = '';
 						importSession = emptyImportSession();
 						shoppingText = '';
 						if (previousUser || resumeDialog !== 'household') {
@@ -8201,6 +8293,7 @@
 		return (
 			!validateMealDate(mealDate, minDate) &&
 			!validatePlannedServings(servings) &&
+			!validateOptionalMealNote(mealNote) &&
 			typeof servings === 'number'
 		);
 	}
@@ -8251,13 +8344,31 @@
 	function selectShoppingSourceFilter(nextSource: string) {
 		const resolved = resolveShoppingSourceFilter(kitchen.shopping, nextSource);
 		if (editingShoppingId) {
-			const stillVisible = filterShoppingItems(kitchen.shopping, shoppingFilter, resolved).some(
-				(entry) => entry.id === editingShoppingId
-			);
+			const stillVisible = filterShoppingItems(kitchen.shopping, shoppingFilter, resolved, {
+				query: shoppingQuery,
+				recipesById,
+				meals: kitchen.meals,
+				attributionIndex: shoppingAttributionIndex,
+				pinnedIds: [editingShoppingId]
+			}).some((entry) => entry.id === editingShoppingId);
 			if (!stillVisible) {
 				const active = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
 				if (active) applyShoppingEdit(active);
 				clearEditingShoppingState();
+			}
+		}
+		if (editingShoppingNoteId) {
+			const stillVisible = filterShoppingItems(kitchen.shopping, shoppingFilter, resolved, {
+				query: shoppingQuery,
+				recipesById,
+				meals: kitchen.meals,
+				attributionIndex: shoppingAttributionIndex,
+				pinnedIds: [editingShoppingNoteId]
+			}).some((entry) => entry.id === editingShoppingNoteId);
+			if (!stillVisible) {
+				const activeNote = kitchen.shopping.find((entry) => entry.id === editingShoppingNoteId);
+				if (activeNote) applyShoppingNoteEdit(activeNote);
+				clearEditingShoppingNoteState();
 			}
 		}
 		shoppingSourceFilter = resolved;
@@ -9048,7 +9159,7 @@
 			date: updatedDate,
 			slot: mealSlot,
 			servings: plannedServings,
-			...(meal.note !== undefined ? { note: meal.note } : {})
+			note: mealNote.trim() || null
 		});
 		if (result.status !== 'updated') {
 			await focusInvalidMealField();
@@ -9443,11 +9554,13 @@
 			return;
 		}
 		const scheduledDate = mealDate;
+		const trimmedNote = mealNote.trim();
 		const result = schedulePlannedMeal(kitchen, {
 			recipeId: targetRecipe.id,
 			date: scheduledDate,
 			slot: mealSlot,
-			servings: Math.round(plannedServings)
+			servings: Math.round(plannedServings),
+			...(trimmedNote ? { note: trimmedNote } : {})
 		});
 		if (result.status !== 'scheduled') {
 			await focusInvalidMealField();
@@ -9731,6 +9844,7 @@
 					kitchenPersistence?.cancel();
 					cancelAllAIWorkflows();
 					pantryInput = '';
+					pantryExpires = '';
 					stagedScanItems = [];
 					statusStore.reset();
 					options?.beforeClearContext?.();
@@ -9738,6 +9852,7 @@
 					voiceController.clearSession(false);
 					voiceController.resetShoppingDraft();
 					pantryInput = '';
+					pantryExpires = '';
 					importSession = emptyImportSession();
 					shoppingText = '';
 					resumeDialog = '';
@@ -10420,6 +10535,22 @@
 		error = '';
 		mobileNav = false;
 		openModal('import');
+	}
+	function openSavedRecipe(recipeId: string) {
+		const target = recipesById.get(recipeId);
+		if (!target) return;
+		if (voice.target === 'import') voiceController.stopForInteraction();
+		const returnTarget = modalReturnFocus;
+		resumeDialog = '';
+		error = '';
+		openModal('');
+		void loadModal('recipeDetail');
+		detailBadgeClosing = false;
+		pendingBadgeChipKey = null;
+		detailReturnFocus = returnTarget;
+		selectedMealServings = undefined;
+		selectedDetailTab = 'recipe';
+		selectedId = target.id;
 	}
 	function importRecipe(url: string) {
 		if (!requireActiveHouseholdSession()) return;
@@ -11633,6 +11764,17 @@
 					bind:value={plannedServings}
 					{...field}
 				/>
+			{/snippet}
+		</FormField>
+		<FormField
+			id={`${idPrefix}-note`}
+			label="Note"
+			help={`Optional note up to ${MAX_MEAL_NOTE_LENGTH} characters, such as prep reminders or side dishes.`}
+			error={mealNoteError}
+			alert={!mealDateError && !mealServingsError}
+		>
+			{#snippet children(field)}
+				<input type="text" maxlength={MAX_MEAL_NOTE_LENGTH} bind:value={mealNote} {...field} />
 			{/snippet}
 		</FormField>{/if}
 {/snippet}
@@ -13174,6 +13316,9 @@
 					<ShoppingView
 						bind:kitchen
 						bind:shoppingFilter
+						bind:shoppingQuery
+						bind:shoppingSort
+						bind:pinnedShoppingRow
 						bind:shoppingText
 						bind:shoppingMicButton
 						bind:editingShoppingId
@@ -13412,6 +13557,8 @@
 					}}
 					{scanBusy}
 					{householdTags}
+					{savedRecipes}
+					{openSavedRecipe}
 					signedIn={Boolean(user)}
 					canUploadCover={Boolean(user) && online}
 					close={closeDialog}
@@ -13563,6 +13710,17 @@
 										bind:value={item.category}
 										maxlength="60"
 										onblur={() => normalizeStagedScanItem(item)}
+									/><input
+										class="staged-scan-expires"
+										type="date"
+										aria-label={`Best before for ${item.name || 'ingredient'}`}
+										bind:value={
+											() => item.expires ?? '',
+											(value) => {
+												item.expires = value;
+											}
+										}
+										onblur={() => normalizeStagedScanItem(item)}
 									/><button
 										type="button"
 										class="icon-button"
@@ -13588,6 +13746,19 @@
 							rows={stagedScanItems.length > 0 ? 3 : 5}
 							oninput={voiceController.stopFinalizingDictation}
 							{...field}></textarea>
+					{/snippet}
+				</FormField>
+				<FormField
+					id="pantry-expires"
+					label="Best before (optional)"
+					help={stagedScanItems.length > 0
+						? 'Applies to additional ingredients entered above.'
+						: 'Applies this best-before date to all ingredients added in this batch.'}
+					error={pantryExpiresError}
+					alert
+				>
+					{#snippet children(field)}
+						<input type="date" bind:value={pantryExpires} {...field} />
 					{/snippet}
 				</FormField>
 				{#if stagedScanFile}<div class="staged-scan" role="status">
@@ -14987,21 +15158,32 @@
 				><Plus size={17} aria-hidden="true" />Import text, a link, or a photo</button
 			>
 			<div class="web-results">
-				{#each searchResults as result, i}<div class="web-result">
+				{#each searchResults as result, i}{@const savedMatch = searchResultMatches[i]}
+					<div class="web-result">
 						<a href={result.url} target="_blank" rel="noreferrer"
 							><b>{result.title}<ArrowUpRight size={17} aria-hidden="true" /></b>
 							<p>{result.description}</p></a
-						><button
-							type="button"
-							class="secondary"
-							aria-label={searchResultLabels[i]}
-							use:busyAction={searchBusy}
-							onpointerenter={() => warmModal('recipeImport')}
-							onfocusin={() => warmModal('recipeImport')}
-							onclick={() => {
-								if (!searchBusy) importRecipe(result.url);
-							}}><Plus size={16} aria-hidden="true" /> Import recipe</button
-						>
+						>{#if savedMatch}<button
+								type="button"
+								class="secondary"
+								aria-label={searchResultLabels[i]}
+								use:busyAction={searchBusy}
+								onpointerenter={() => warmModal('recipeDetail')}
+								onfocusin={() => warmModal('recipeDetail')}
+								onclick={() => {
+									if (!searchBusy) openSavedRecipe(savedMatch.recipe.id);
+								}}><Bookmark size={16} aria-hidden="true" /> Open saved</button
+							>{:else}<button
+								type="button"
+								class="secondary"
+								aria-label={searchResultLabels[i]}
+								use:busyAction={searchBusy}
+								onpointerenter={() => warmModal('recipeImport')}
+								onfocusin={() => warmModal('recipeImport')}
+								onclick={() => {
+									if (!searchBusy) importRecipe(result.url);
+								}}><Plus size={16} aria-hidden="true" /> Import recipe</button
+							>{/if}
 					</div>{/each}
 				{#if hasSearchedOnline && !searchBusy && !error && !searchResults.length}
 					<p class="field-help">
@@ -15761,7 +15943,7 @@
 	}
 	.staged-scan-row {
 		display: grid;
-		grid-template-columns: minmax(0, 1.8fr) 76px 86px minmax(0, 1.2fr) 44px;
+		grid-template-columns: minmax(0, 1.5fr) 66px 76px minmax(0, 1fr) minmax(134px, 1.1fr) 44px;
 		align-items: center;
 		gap: 8px;
 	}
@@ -15777,13 +15959,17 @@
 	}
 	@media (max-width: 650px) {
 		.staged-scan-row {
-			grid-template-columns: minmax(0, 1fr) 72px 76px 44px;
+			grid-template-columns: 72px 76px minmax(0, 1fr) 44px;
 		}
 		.staged-scan-name {
 			grid-column: 1 / -1;
 		}
 		.staged-scan-category {
+			grid-column: 3 / -1;
 			min-width: 0;
+		}
+		.staged-scan-expires {
+			grid-column: 1 / -2;
 		}
 	}
 	@media (pointer: coarse) {

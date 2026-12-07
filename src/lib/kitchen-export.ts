@@ -1,8 +1,6 @@
-import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { createNewUserState } from '#lib/data.ts';
 import { MAX_RECIPES } from '#lib/domain.ts';
-import { sanitizeKitchenState as normalizeClientKitchenState } from '#lib/guest-storage.ts';
-import { normalizePinnedTags } from '#lib/recipe-draft.ts';
+import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import {
 	IDENTITY_MISMATCH_CODE,
 	identityHeaders,
@@ -22,6 +20,7 @@ import {
 } from '#lib/kitchen-workflows.ts';
 import {
 	clearDetachedHouseholdRecovery,
+	equalKitchenStates,
 	mergeKitchenStates,
 	mergePendingKitchenJournal,
 	readDetachedHouseholdRecovery,
@@ -35,7 +34,7 @@ import {
 import { appStateSchema } from '#lib/state-schema.ts';
 import type { AppState, Preferences, Recipe, User } from '#lib/types.ts';
 
-export { clearDetachedHouseholdRecovery, type DetachedHouseholdRecovery };
+export { clearDetachedHouseholdRecovery, sanitizeKitchenState, type DetachedHouseholdRecovery };
 
 type StorageReader = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> &
 	Partial<Pick<Storage, 'key' | 'length'>>;
@@ -180,31 +179,6 @@ function isValidAppState(value: unknown): value is AppState {
 	);
 }
 
-function deepEqual(left: unknown, right: unknown): boolean {
-	if (Object.is(left, right)) return true;
-	if (typeof left !== typeof right || left === null || right === null) return false;
-	if (Array.isArray(left) || Array.isArray(right)) {
-		if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
-		for (let index = 0; index < left.length; index += 1) {
-			if (!deepEqual(left[index], right[index])) return false;
-		}
-		return true;
-	}
-	if (typeof left === 'object' && typeof right === 'object') {
-		const leftRecord = left as Record<string, unknown>;
-		const rightRecord = right as Record<string, unknown>;
-		const leftKeys = Object.keys(leftRecord).filter((key) => leftRecord[key] !== undefined);
-		const rightKeys = Object.keys(rightRecord).filter((key) => rightRecord[key] !== undefined);
-		if (leftKeys.length !== rightKeys.length) return false;
-		for (const key of leftKeys) {
-			if (!Object.prototype.hasOwnProperty.call(rightRecord, key)) return false;
-			if (!deepEqual(leftRecord[key], rightRecord[key])) return false;
-		}
-		return true;
-	}
-	return false;
-}
-
 /** Allowlist public user fields so session or credential internals never enter exports. */
 export function sanitizeExportUser(user: User | null | undefined): User | undefined {
 	if (!user || typeof user !== 'object') return undefined;
@@ -222,75 +196,6 @@ export function sanitizeExportUser(user: User | null | undefined): User | undefi
 		email: user.email,
 		householdId: user.householdId,
 		...(typeof user.emailVerified === 'boolean' ? { emailVerified: user.emailVerified } : {})
-	};
-}
-
-function sanitizePreferences(preferences: Preferences): Preferences {
-	const trimmedAccountId =
-		typeof preferences.chatgptAccountId === 'string' && preferences.chatgptAccountId.trim()
-			? preferences.chatgptAccountId.trim().slice(0, 100)
-			: undefined;
-	const isHostAccount = trimmedAccountId === HOST_CONNECTION_ID;
-	const pinnedTags = normalizePinnedTags(preferences.pinnedTags);
-	const sanitized: Preferences = {
-		diet: preferences.diet,
-		allergies: preferences.allergies,
-		maxTime: preferences.maxTime,
-		complexity: preferences.complexity,
-		...(Array.isArray(preferences.cuisines) ? { cuisines: [...preferences.cuisines] } : {}),
-		...(pinnedTags !== undefined ? { pinnedTags } : {}),
-		...(preferences.onboardingStatus === 'completed' || preferences.onboardingStatus === 'skipped'
-			? { onboardingStatus: preferences.onboardingStatus }
-			: {}),
-		theme: (typeof preferences.theme === 'string' ? preferences.theme.trim() : '') || 'nosh',
-		dark: Boolean(preferences.dark),
-		provider: preferences.provider,
-		model: isHostAccount && preferences.provider === 'chatgpt' ? '' : preferences.model
-	};
-	if (preferences.reasoning && typeof preferences.reasoning === 'object') {
-		const reasoning: NonNullable<Preferences['reasoning']> = {
-			...(typeof preferences.reasoning.effort === 'string'
-				? { effort: preferences.reasoning.effort }
-				: {}),
-			...(typeof preferences.reasoning.enabled === 'boolean'
-				? { enabled: preferences.reasoning.enabled }
-				: {}),
-			...(typeof preferences.reasoning.budgetTokens === 'number'
-				? { budgetTokens: preferences.reasoning.budgetTokens }
-				: {})
-		};
-		if (Object.keys(reasoning).length > 0) sanitized.reasoning = reasoning;
-	}
-	if (trimmedAccountId && !isHostAccount) {
-		sanitized.chatgptAccountId = trimmedAccountId;
-	}
-	if (typeof preferences.usePersonalAI === 'boolean') {
-		sanitized.usePersonalAI = preferences.usePersonalAI;
-	}
-	if (preferences.ratings && typeof preferences.ratings === 'object') {
-		const ratings: Record<string, number> = {};
-		for (const [recipeId, score] of Object.entries(preferences.ratings)) {
-			const key = recipeId.slice(0, 100);
-			if (key && typeof score === 'number' && Number.isFinite(score)) {
-				ratings[key] = score;
-			}
-		}
-		sanitized.ratings = ratings;
-	}
-	return sanitized;
-}
-
-/** Deep-clone kitchen collections and strip any transient provider API keys or secrets. */
-export function sanitizeKitchenState(state: AppState): AppState {
-	return {
-		pantry: structuredClone(state.pantry),
-		recipes: structuredClone(state.recipes),
-		meals: structuredClone(state.meals),
-		shopping: structuredClone(state.shopping),
-		...(state.dismissedShopping
-			? { dismissedShopping: structuredClone(state.dismissedShopping) }
-			: {}),
-		preferences: sanitizePreferences(state.preferences)
 	};
 }
 
@@ -519,7 +424,7 @@ export function resolveClientKitchenState(options: {
 	if (validSnapshot && baseState) {
 		const snapshotLocal = sanitizeKitchenState(validSnapshot.local);
 		queuedState = queuedState
-			? deepEqual(snapshotLocal, queuedState)
+			? equalKitchenStates(snapshotLocal, queuedState)
 				? snapshotLocal
 				: sanitizeKitchenState(
 						mergeKitchenStates(baseState, snapshotLocal, queuedState, 'local').state
@@ -529,7 +434,7 @@ export function resolveClientKitchenState(options: {
 
 	const mergedLocal =
 		baseState && queuedState
-			? deepEqual(activeState, queuedState)
+			? equalKitchenStates(activeState, queuedState)
 				? activeState
 				: sanitizeKitchenState(
 						mergeKitchenStates(baseState, activeState, queuedState, 'local').state
@@ -537,8 +442,12 @@ export function resolveClientKitchenState(options: {
 			: activeState;
 
 	const hasQueuedChanges =
-		Boolean(validSnapshot && !deepEqual(sanitizeKitchenState(validSnapshot.base), mergedLocal)) ||
-		Boolean(journal.records.length > 0 && baseState && !deepEqual(baseState, mergedLocal)) ||
+		Boolean(
+			validSnapshot && !equalKitchenStates(sanitizeKitchenState(validSnapshot.base), mergedLocal)
+		) ||
+		Boolean(
+			journal.records.length > 0 && baseState && !equalKitchenStates(baseState, mergedLocal)
+		) ||
 		Boolean(options.hasPendingSync);
 
 	return {
@@ -1264,7 +1173,7 @@ function validateStateBoundsAndSchema(
 
 	return {
 		ok: true,
-		state: sanitizeKitchenState(normalizeClientKitchenState(parsed.data))
+		state: sanitizeKitchenState(parsed.data)
 	};
 }
 
@@ -1631,19 +1540,23 @@ export function prepareKitchenBackupImport(options: {
 }): PreparedKitchenBackupImport {
 	const { mode, currentState, backupState, detachedHouseholds, filename } = options;
 	const safeNow = options.now && Number.isFinite(options.now.getTime()) ? options.now : new Date();
+	const validatedBackup = validateStateBoundsAndSchema(backupState, 'backup');
+	if (!validatedBackup.ok) return validatedBackup;
 
 	if (mode === 'replace') {
-		const validated = validateStateBoundsAndSchema(backupState, 'backup');
-		if (!validated.ok) return validated;
 		if (!detachedHouseholds?.length) {
 			return {
 				ok: true,
 				mode: 'replace',
-				state: validated.state,
-				summary: formatBackupImportSummary('replace', validated.state, filename)
+				state: validatedBackup.state,
+				summary: formatBackupImportSummary('replace', validatedBackup.state, filename)
 			};
 		}
-		const folded = foldDetachedHouseholdsIntoState(validated.state, detachedHouseholds, safeNow);
+		const folded = foldDetachedHouseholdsIntoState(
+			validatedBackup.state,
+			detachedHouseholds,
+			safeNow
+		);
 		const refreshed = refreshExistingShoppingScopes(folded.state, safeNow);
 		const combinedValidation = validateStateBoundsAndSchema(refreshed, 'merge');
 		if (!combinedValidation.ok) return combinedValidation;
@@ -1653,7 +1566,7 @@ export function prepareKitchenBackupImport(options: {
 			state: combinedValidation.state,
 			summary: formatBackupImportSummary(
 				'replace',
-				validated.state,
+				validatedBackup.state,
 				filename,
 				folded.recoveredCounts
 			)
@@ -1661,7 +1574,7 @@ export function prepareKitchenBackupImport(options: {
 	}
 
 	const preservedPreferences = structuredClone(currentState.preferences);
-	const mergedPrimary = mergeBackupIntoLiveKitchenDetailed(currentState, backupState, {
+	const mergedPrimary = mergeBackupIntoLiveKitchenDetailed(currentState, validatedBackup.state, {
 		now: safeNow,
 		refreshScopes: false
 	}).state;
@@ -1678,13 +1591,18 @@ export function prepareKitchenBackupImport(options: {
 	}
 
 	const mergedState: AppState = {
-		...normalizeClientKitchenState(validated.state),
+		...validated.state,
 		preferences: structuredClone(preservedPreferences)
 	};
 	return {
 		ok: true,
 		mode: 'merge',
 		state: mergedState,
-		summary: formatBackupImportSummary('merge', backupState, filename, folded.recoveredCounts)
+		summary: formatBackupImportSummary(
+			'merge',
+			validatedBackup.state,
+			filename,
+			folded.recoveredCounts
+		)
 	};
 }

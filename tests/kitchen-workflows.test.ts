@@ -27,13 +27,13 @@ import {
 	buildScopedShoppingLists,
 	buildShoppingList,
 	normalizeName as normalizeDomainName,
+	parseIngredientLines,
 	unitInfo as domainUnitInfo
 } from '../src/lib/domain.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import {
 	activeMealPlanScopes,
-	activeWeeklyScopes,
 	addDaysToCalendarKey,
 	addPantryItems,
 	affectedMealPlanScopes,
@@ -77,7 +77,6 @@ import {
 	normalizeIngredientName,
 	normalizePantryDraft,
 	parseMealPlanScope,
-	parseIngredientLines,
 	promoteSampleBookmark,
 	promoteSampleIngredient,
 	promoteSampleMeal,
@@ -87,9 +86,6 @@ import {
 	reconcileShoppingList,
 	refreshMealPlanScope,
 	refreshMealPlanScopes,
-	refreshRangeShopping,
-	refreshWeekShopping,
-	refreshWeeks,
 	resolvePantryRestockBaseline,
 	resolveShoppingFilter,
 	resolveShoppingRecipeScope,
@@ -108,6 +104,7 @@ import {
 	shopMealPlanScope,
 	snapshotShoppingItem,
 	sortPantryItems,
+	sortShoppingItems,
 	summarizePantryStock,
 	transferPurchasedItemsToPantry,
 	upsertMeal,
@@ -134,7 +131,6 @@ import type {
 	User
 } from '../src/lib/types.ts';
 import {
-	activeShoppingWeeks,
 	clearScopeDismissals,
 	deleteShoppingRow,
 	dismissedKeysForScope,
@@ -143,8 +139,8 @@ import {
 	MAX_DISMISSED_SHOPPING_SCOPES,
 	MAX_MEALS,
 	mergePantryAdditions,
+	normalizePantryExpiryDate,
 	normalizeStagedScanDraft,
-	parseManualPantryInput,
 	recordShoppingDismissal,
 	refreshRecipeShopping,
 	restoreShoppingRow,
@@ -1027,196 +1023,6 @@ test('adding non-expired pantry stock retires checked rows once per scope and re
 	);
 });
 
-test('refreshWeeks skips checked-only history, clears stale unchecked week rows, and matches full per-week reconciliation', () => {
-	const now = new Date('2026-11-18T12:00:00.000Z');
-	const roast = recipe({
-		id: 'roast',
-		servings: 2,
-		ingredients: [
-			{ name: 'extra virgin olive oil', quantity: 0.5, unit: 'cup' },
-			{ name: 'garlic', quantity: 4, unit: 'clove' }
-		]
-	});
-	const pasta = recipe({
-		id: 'pasta',
-		servings: 2,
-		ingredients: [
-			{ name: 'olive oil', quantity: 0.5, unit: 'cup' },
-			{ name: 'tomato', quantity: 200, unit: 'g' }
-		]
-	});
-
-	const historicalShopping: ShoppingItem[] = [];
-	const historicalMeals: AppState['meals'] = [];
-	const firstMonday = new Date('2026-01-05T12:00:00.000Z');
-	for (let w = 0; w < 43; w++) {
-		const monday = new Date(firstMonday.getTime() + w * 7 * 86_400_000).toISOString().slice(0, 10);
-		const scope = `week:${monday}`;
-		historicalShopping.push(
-			shopping(`hist-${w}-a`, `herb-${w}`, 1, 'bunch', true, scope),
-			shopping(`hist-${w}-b`, 'garlic', 2, 'clove', true, scope)
-		);
-		historicalMeals.push({
-			id: `cooked-${w}`,
-			date: monday,
-			slot: 'Dinner',
-			recipeId: 'roast',
-			servings: 2,
-			completedAt: `${monday}T19:00:00.000Z`
-		});
-	}
-
-	const staleEmptyWeek = '2026-11-09';
-	const activeWeekA = '2026-11-16';
-	const activeWeekB = '2026-11-23';
-	const initial = state({
-		recipes: [roast, pasta],
-		pantry: [
-			pantry('olive oil', 0.25, 'cup', '2026-12-01'),
-			pantry('lemon', 3, 'each', '2026-12-05')
-		],
-		// Reverse chronological within activeWeekA to verify state.meals order is preserved for bucket display name
-		meals: [
-			...historicalMeals,
-			{ id: 'fri-roast', date: '2026-11-20', slot: 'Dinner', recipeId: 'roast', servings: 2 },
-			{ id: 'tue-pasta', date: '2026-11-17', slot: 'Dinner', recipeId: 'pasta', servings: 2 },
-			{ id: 'next-roast', date: '2026-11-24', slot: 'Dinner', recipeId: 'roast', servings: 2 }
-		],
-		shopping: [
-			...historicalShopping,
-			shopping('stale-deficit', 'carrot', 3, 'each', false, `week:${staleEmptyWeek}`),
-			shopping('stale-checked', 'carrot', 2, 'each', true, `week:${staleEmptyWeek}`),
-			shopping('manual-trailing', 'paper towels', 1, 'each', false)
-		]
-	});
-
-	const naiveRefreshWeeks = (input: AppState, weeks: Iterable<string>): AppState => {
-		const uniqueWeeks = [...new Set(weeks)];
-		const scopedInputs = uniqueWeeks.map((startDate) => {
-			const parsedStart = new Date(`${startDate}T12:00:00.000Z`);
-			const validDates = new Set<string>();
-			for (let offset = 0; offset < 7; offset++) {
-				const day = new Date(parsedStart.getTime() + offset * 86_400_000);
-				validDates.add(day.toISOString().slice(0, 10));
-			}
-			return {
-				scopeKey: `week:${startDate}`,
-				meals: input.meals.filter((m) => !m.completedAt && validDates.has(m.date))
-			};
-		});
-		const additionsByScope = buildScopedShoppingLists(
-			input.recipes,
-			input.pantry,
-			scopedInputs,
-			now
-		);
-		let currentShopping = input.shopping;
-		for (const { scopeKey } of scopedInputs) {
-			currentShopping = reconcileShoppingList(
-				currentShopping,
-				additionsByScope.get(scopeKey) ?? [],
-				scopeKey
-			);
-		}
-		return { ...input, shopping: currentShopping };
-	};
-
-	const allWeeks = [...activeWeeklyScopes(initial.shopping), activeWeekA, activeWeekB];
-	assert.equal(new Set(allWeeks).size, 46);
-	const refreshed = refreshWeeks(initial, allWeeks, now);
-	const expected = naiveRefreshWeeks(initial, allWeeks);
-	assert.deepEqual(refreshed.shopping, expected.shopping);
-
-	// Stale unchecked row in empty week was cleared while its checked row stayed retained
-	assert.equal(
-		refreshed.shopping.some((item) => item.id === 'stale-deficit'),
-		false
-	);
-	assert.equal(
-		refreshed.shopping.some((item) => item.id === 'stale-checked' && item.checked),
-		true
-	);
-	// All unchecked rows precede all checked rows
-	const firstCheckedIndex = refreshed.shopping.findIndex((item) => item.checked);
-	const lastUncheckedIndex = refreshed.shopping.findLastIndex((item) => !item.checked);
-	assert.ok(firstCheckedIndex > lastUncheckedIndex);
-
-	// Inert-only refresh still partitions unchecked rows before checked rows and caps at 1,000 items
-	const inertOnly = state({
-		shopping: [
-			shopping('checked-first', 'milk', 1, 'l', true, 'week:2026-01-05'),
-			shopping('unchecked-after', 'bread', 1, 'each', false)
-		]
-	});
-	const inertRefreshed = refreshWeeks(inertOnly, ['2026-01-05'], now);
-	assert.deepEqual(
-		inertRefreshed.shopping.map((item) => item.id),
-		['unchecked-after', 'checked-first']
-	);
-
-	// Pantry additions and deducting meal completion across 45+ retained weeks match naive reconciliation
-	const afterAddPantry = addPantryItems(
-		refreshed,
-		[shopping('bought-garlic', 'garlic', 2, 'clove', true)],
-		now,
-		() => 'pantry-garlic'
-	);
-	const expectedAfterAdd = naiveRefreshWeeks(
-		{
-			...refreshed,
-			pantry: afterAddPantry.pantry,
-			shopping: retireCheckedShoppingItems(
-				refreshed.shopping,
-				[shopping('bought-garlic', 'garlic', 2, 'clove', true)],
-				now
-			)
-		},
-		activeWeeklyScopes(refreshed.shopping)
-	);
-	assert.deepEqual(afterAddPantry.shopping, expectedAfterAdd.shopping);
-	assert.equal(
-		afterAddPantry.shopping.find(
-			(item) => item.sourceKey === `week:${activeWeekA}` && item.name === 'garlic'
-		)?.quantity,
-		2
-	);
-	assert.equal(
-		afterAddPantry.shopping.find(
-			(item) => item.sourceKey === `week:${activeWeekB}` && item.name === 'garlic'
-		)?.quantity,
-		4
-	);
-
-	const afterComplete = completeMeal(
-		afterAddPantry,
-		'fri-roast',
-		{ deductPantry: true, leftoverServings: 0 },
-		now
-	);
-	const expectedAfterComplete = naiveRefreshWeeks(
-		{
-			...afterAddPantry,
-			meals: afterComplete.meals,
-			pantry: afterComplete.pantry,
-			shopping: afterAddPantry.shopping
-		},
-		activeWeeklyScopes(afterAddPantry.shopping)
-	);
-	assert.deepEqual(afterComplete.shopping, expectedAfterComplete.shopping);
-	assert.equal(
-		afterComplete.shopping.find(
-			(item) => item.sourceKey === `week:${activeWeekA}` && item.name === 'garlic'
-		),
-		undefined
-	);
-	assert.equal(
-		afterComplete.shopping.find(
-			(item) => item.sourceKey === `week:${activeWeekB}` && item.name === 'garlic'
-		)?.quantity,
-		4
-	);
-});
-
 test('shopForScope clears completed recipe scopes, preserves partial mid-trip rows, and counts unchecked items', () => {
 	const pastaRecipe = recipe({
 		id: 'pasta',
@@ -1693,6 +1499,73 @@ test('parses conversational free-text allergies, medical synonyms, parenthetical
 			allergies: 'tree nuts, dairy, eggs, and shellfish'
 		}).hasConflict,
 		false
+	);
+
+	// Unified singularization aligns -es/-ies plurals, invariant greens, and 3-letter stopwords.
+	const stopwordAllergyText =
+		'I was diagnosed its reaction has radishes, peaches, chilies, and greens';
+	assert.deepEqual(parseAllergies(stopwordAllergyText), ['radish', 'peach', 'chili', 'greens']);
+
+	const radishSalad = recipe({
+		id: 'radish-salad',
+		ingredients: [{ name: 'sliced radish', quantity: 4, unit: 'each' }]
+	});
+	const peachCrisp = recipe({
+		id: 'peach-crisp',
+		ingredients: [{ name: 'ripe peach', quantity: 2, unit: 'each' }]
+	});
+	const chiliStew = recipe({
+		id: 'chili-stew',
+		ingredients: [{ name: 'red chili', quantity: 1, unit: 'each' }]
+	});
+	const collardDish = recipe({
+		id: 'collard-dish',
+		ingredients: [{ name: 'collard greens', quantity: 1, unit: 'bunch' }]
+	});
+	const greenBeansDish = recipe({
+		id: 'green-beans-dish',
+		ingredients: [{ name: 'green beans', quantity: 8, unit: 'oz' }]
+	});
+
+	for (const [candidate, allergyInput, expectedStem] of [
+		[radishSalad, 'radishes', 'radish'],
+		[peachCrisp, 'peaches', 'peach'],
+		[chiliStew, 'chilies', 'chili'],
+		[collardDish, 'greens', 'greens']
+	] as const) {
+		const report = evaluateRecipeConflicts(candidate, {
+			diet: 'none',
+			allergies: allergyInput
+		});
+		assert.equal(report.hasConflict, true, `expected "${allergyInput}" to flag "${candidate.id}"`);
+		assert.deepEqual(report.allergenMatches, [expectedStem]);
+		assert.deepEqual(report.unrecognizedAllergens, []);
+	}
+
+	const greenBeansReport = evaluateRecipeConflicts(greenBeansDish, {
+		diet: 'none',
+		allergies: 'greens'
+	});
+	assert.equal(greenBeansReport.hasConflict, false);
+	assert.deepEqual(greenBeansReport.unrecognizedAllergens, []);
+
+	const plainWaterGreensReport = evaluateRecipeConflicts(plainWater, {
+		diet: 'none',
+		allergies: 'greens'
+	});
+	assert.equal(plainWaterGreensReport.hasConflict, false);
+	assert.deepEqual(plainWaterGreensReport.unrecognizedAllergens, []);
+
+	const rankedSafe = rankRecipes(
+		[radishSalad, peachCrisp, chiliStew, collardDish, greenBeansDish],
+		[],
+		preferences({
+			allergies: stopwordAllergyText
+		})
+	);
+	assert.deepEqual(
+		rankedSafe.map((item) => item.id),
+		['green-beans-dish']
 	);
 });
 
@@ -4320,41 +4193,12 @@ test('schedulePlannedMeal and savePlannedMealChanges reject malformed calendar d
 		assert.equal(editAttempt.state.meals[0].date, '2026-10-22');
 		assert.equal(editAttempt.state.meals[0].servings, 2);
 	}
-
-	assert.equal(refreshWeekShopping(scheduled.state, '2026-02-30'), scheduled.state);
-	assert.equal(refreshWeekShopping(scheduled.state, undefined), scheduled.state);
 });
 
-test('weekStartForDate and refreshWeekShopping handle undefined and Date/string inputs safely', () => {
+test('weekStartForDate handles undefined and Date/string inputs safely', () => {
 	assert.equal(weekStartForDate(undefined), '');
 	assert.equal(weekStartForDate('2026-10-23'), '2026-10-19');
 	assert.equal(weekStartForDate(new Date(2026, 9, 25, 12, 0, 0)), '2026-10-19');
-
-	const initial = state({
-		recipes: [recipe({ id: 'soup', ingredients: [{ name: 'carrot', quantity: 2, unit: 'each' }] })],
-		meals: [{ id: 'm1', date: '2026-10-23', slot: 'Dinner', recipeId: 'soup', servings: 2 }]
-	});
-	assert.equal(refreshWeekShopping(initial, undefined), initial);
-	assert.equal(refreshWeeks(initial, []), initial);
-	assert.equal(refreshWeeks(initial, ['', 'not-a-date', '2026-02-30']), initial);
-	const refreshed = refreshWeekShopping(initial, '2026-10-19', new Date('2026-10-20T12:00:00Z'));
-	assert.equal(refreshed.shopping.length, 1);
-	assert.equal(refreshed.shopping[0].sourceKey, 'week:2026-10-19');
-
-	const inertUnordered = state({
-		shopping: [
-			shopping('checked-1', 'eggs', 12, 'each', true, 'week:2026-10-12'),
-			shopping('unchecked-1', 'butter', 1, 'lb', false)
-		]
-	});
-	assert.deepEqual(
-		refreshWeekShopping(
-			inertUnordered,
-			'2026-10-12',
-			new Date('2026-10-20T12:00:00Z')
-		).shopping.map((item) => item.id),
-		['unchecked-1', 'checked-1']
-	);
 });
 
 test('rankRecipes and rankPantryRecipes compare hands-on effort against maxTime and learnedTimeSignal without penalizing make-ahead recipes', () => {
@@ -5423,10 +5267,10 @@ test('+page.svelte exportList serializes visibleShopping, gates empty views, and
 			]
 		});
 
-		// Show all exports both unchecked and checked rows
+		// Show all exports both unchecked and checked rows in visible sort order (unpurchased-first by default)
 		api.shoppingFilter = 'all';
 		await api.exportList();
-		assert.deepEqual(copiedTexts, ['☐ 2 cups Milk\n✓ 12 each Eggs\n☐ 3 each Lemons']);
+		assert.deepEqual(copiedTexts, ['☐ 2 cups Milk\n☐ 3 each Lemons\n✓ 12 each Eggs']);
 		copiedTexts.length = 0;
 
 		// Hide purchased commits inline edits and exports only visible unpurchased rows across clipboard, share, and download
@@ -5552,7 +5396,7 @@ test('+page.svelte preserves #79 shopping order and #85/#97 explicit deduction a
 			servings: 2
 		};
 
-		api.kitchen = refreshWeekShopping(
+		api.kitchen = shopMealPlanScope(
 			state({
 				recipes: [pasta],
 				pantry: [
@@ -5564,9 +5408,9 @@ test('+page.svelte preserves #79 shopping order and #85/#97 explicit deduction a
 					shopping('manual-open', 'Lemon', 2, 'each', false)
 				]
 			}),
-			'2026-11-30',
+			'week:2026-11-30',
 			new Date('2026-11-30T12:00:00Z')
-		);
+		).state;
 
 		// #79: unchecked retained + generated rows precede checked rows; quick-add inserts ahead of checked rows
 		api.shoppingText = 'Parsley';
@@ -5652,7 +5496,7 @@ test('+page.svelte preserves #79 shopping order and #85/#97 explicit deduction a
 			servings: 2,
 			ingredients: [{ name: 'milk', quantity: 1, unit: 'cup' }]
 		});
-		api.kitchen = refreshWeekShopping(
+		api.kitchen = shopMealPlanScope(
 			state({
 				recipes: [pancakes],
 				pantry: [
@@ -5669,9 +5513,9 @@ test('+page.svelte preserves #79 shopping order and #85/#97 explicit deduction a
 				],
 				shopping: [shopping('bought-eggs', 'Eggs', 12, 'each', true)]
 			}),
-			'2026-11-30',
+			'week:2026-11-30',
 			new Date('2026-11-30T12:00:00Z')
-		);
+		).state;
 		assert.equal(api.kitchen.shopping[0]?.unit, 'cup');
 		assert.equal(api.kitchen.shopping[0]?.checked, false);
 		assert.equal(api.kitchen.shopping[1]?.id, 'bought-eggs');
@@ -6091,7 +5935,7 @@ test('scoped restock floors survive meal deletion, rescheduling, recipe replacem
 			{ id: 'm-tue', date: '2026-10-20', slot: 'Dinner', recipeId: 'pasta-night', servings: 2 }
 		]
 	});
-	const withWeeklyList = refreshWeekShopping(baseMealState, '2026-10-19', now);
+	const withWeeklyList = shopMealPlanScope(baseMealState, 'week:2026-10-19', now).state;
 	assert.equal(withWeeklyList.shopping.length, 1);
 	assert.equal(withWeeklyList.shopping[0]?.quantity, 250);
 	assert.equal(withWeeklyList.shopping[0]?.sourceKey, 'week:2026-10-19');
@@ -6547,7 +6391,7 @@ test('Saturday-through-Thursday custom date range evaluates pantry once across w
 
 	// Separate weekly scopes would subtract the 2-cup pantry lot twice (0 + 0.5 = 0.5 cup).
 	// A single contiguous range:2026-10-24..2026-10-29 evaluates buildShoppingList once (4 - 2 = 2 cups).
-	const ranged = refreshRangeShopping(base, '2026-10-24', '2026-10-29', now);
+	const ranged = shopMealPlanScope(base, 'range:2026-10-24..2026-10-29', now).state;
 	assert.equal(ranged.shopping.length, 1);
 	assert.equal(ranged.shopping[0].name, 'spinach');
 	assert.equal(ranged.shopping[0].quantity, 2);
@@ -6556,8 +6400,8 @@ test('Saturday-through-Thursday custom date range evaluates pantry once across w
 	assert.ok(validateAppState(ranged));
 
 	// Deterministic generatedShoppingId keeps 3-way offline sync conflict-free when two devices generate the same range
-	const local = refreshRangeShopping(base, '2026-10-24', '2026-10-29', now);
-	const remote = refreshRangeShopping(base, '2026-10-24', '2026-10-29', now);
+	const local = shopMealPlanScope(base, 'range:2026-10-24..2026-10-29', now).state;
+	const remote = shopMealPlanScope(base, 'range:2026-10-24..2026-10-29', now).state;
 	const merged = mergeKitchenStates(base, local, remote);
 	assert.deepEqual(merged.conflicts, []);
 	assert.equal(merged.state.shopping.length, 1);
@@ -6590,9 +6434,9 @@ test('meal, recipe, sample-data, shopping, and pantry workflows reconcile indepe
 		],
 		shopping: []
 	});
-	current = refreshRangeShopping(current, '2026-10-19', '2026-10-21', now);
-	current = refreshRangeShopping(current, '2026-10-22', '2026-10-25', now);
-	current = refreshWeekShopping(current, '2026-10-26', now);
+	current = refreshMealPlanScope(current, 'range:2026-10-19..2026-10-21', now);
+	current = refreshMealPlanScope(current, 'range:2026-10-22..2026-10-25', now);
+	current = refreshMealPlanScope(current, 'week:2026-10-26', now);
 	assert.deepEqual(activeMealPlanScopes(current.shopping), [
 		'range:2026-10-19..2026-10-21',
 		'range:2026-10-22..2026-10-25',
@@ -6797,7 +6641,7 @@ test('meal, recipe, sample-data, shopping, and pantry workflows reconcile indepe
 		false
 	);
 
-	const withSample = refreshRangeShopping(
+	const withSample = shopMealPlanScope(
 		state({
 			recipes: [curry],
 			pantry: [
@@ -6823,10 +6667,9 @@ test('meal, recipe, sample-data, shopping, and pantry workflows reconcile indepe
 			],
 			shopping: []
 		}),
-		'2026-10-24',
-		'2026-10-26',
+		'range:2026-10-24..2026-10-26',
 		now
-	);
+	).state;
 	assert.equal(withSample.shopping[0].quantity, 1); // 2 cans needed - 1 sample can = 1
 	const clearedSample = clearSampleData(withSample, now);
 	assert.equal(clearedSample.meals.length, 1);
@@ -6836,7 +6679,7 @@ test('meal, recipe, sample-data, shopping, and pantry workflows reconcile indepe
 	assert.equal(clearedSample.shopping[0].quantity, 1); // 1 user meal remaining, 0 pantry = 1 can
 
 	// 7. completeRecipe deducts pantry stock, retires recipe:* checked rows only, and refreshes active range:* scopes
-	const beforeDirectCook = refreshRangeShopping(
+	const beforeDirectCook = shopMealPlanScope(
 		state({
 			recipes: [curry],
 			pantry: [pantry('coconut milk', 1, 'can')],
@@ -6848,10 +6691,9 @@ test('meal, recipe, sample-data, shopping, and pantry workflows reconcile indepe
 				shopping('range-checked', 'coconut milk', 1, 'can', true, 'range:2026-10-24..2026-10-29')
 			]
 		}),
-		'2026-10-24',
-		'2026-10-29',
+		'range:2026-10-24..2026-10-29',
 		now
-	);
+	).state;
 	// sat-curry (4 servings) needs 2 cans; 1 in pantry + 1 range-checked = 0 unchecked deficit initially
 	assert.equal(
 		beforeDirectCook.shopping.some(
@@ -6921,11 +6763,11 @@ test('overlapping range:* scopes keep separate identities from week:* and recipe
 	});
 
 	// Legacy week scope covering 2026-10-19..2026-10-25 (m-mon consumes the 1-cup pantry lot; m-fri has 2 uncovered cups)
-	current = refreshWeekShopping(current, '2026-10-19', now);
+	current = refreshMealPlanScope(current, 'week:2026-10-19', now);
 	// Overlapping custom range A: 2026-10-20..2026-10-25 (m-fri has 2 uncovered cups since m-mon consumed p-rice)
-	current = refreshRangeShopping(current, '2026-10-20', '2026-10-25', now);
+	current = refreshMealPlanScope(current, 'range:2026-10-20..2026-10-25', now);
 	// Overlapping custom range B: 2026-10-23..2026-10-28 (m-fri [2] + m-tue-next [1] = 3 uncovered cups; standalone recipe:soup stays independent at 2 - 1 = 1)
-	current = refreshRangeShopping(current, '2026-10-23', '2026-10-28', now);
+	current = refreshMealPlanScope(current, 'range:2026-10-23..2026-10-28', now);
 
 	const weekRow = current.shopping.find((i) => i.sourceKey === 'week:2026-10-19' && !i.checked);
 	const rangeARow = current.shopping.find(
@@ -7132,7 +6974,7 @@ test('custom range refreshes retain full restock floors while checked purchases 
 		ingredients: [{ name: 'pasta', quantity: 250, unit: 'g' }]
 	});
 	const scope = 'range:2026-12-05..2026-12-06';
-	let current = refreshRangeShopping(
+	let current = refreshMealPlanScope(
 		state({
 			recipes: [pasta],
 			pantry: [
@@ -7155,8 +6997,7 @@ test('custom range refreshes retain full restock floors while checked purchases 
 				}
 			]
 		}),
-		'2026-12-05',
-		'2026-12-06',
+		scope,
 		now
 	);
 	current.shopping.push(shopping('checked-pasta', 'pasta', 100, 'g', true, scope));
@@ -7179,7 +7020,7 @@ test('custom range refreshes retain full restock floors while checked purchases 
 	assert.equal(scopedRow?.restockQuantity, 500);
 	assert.ok(current.shopping.some((item) => item.id === 'checked-pasta' && item.checked));
 
-	current = refreshRangeShopping(current, '2026-12-05', '2026-12-06', now);
+	current = refreshMealPlanScope(current, scope, now);
 	scopedRow = current.shopping.find((item) => item.sourceKey === scope && !item.checked);
 	assert.equal(scopedRow?.quantity, 400);
 	assert.equal(scopedRow?.restockQuantity, 500);
@@ -7187,7 +7028,7 @@ test('custom range refreshes retain full restock floors while checked purchases 
 	current.shopping = current.shopping.map((item) =>
 		item.id === 'checked-pasta' ? { ...item, quantity: 400 } : item
 	);
-	current = refreshRangeShopping(current, '2026-12-05', '2026-12-06', now);
+	current = refreshMealPlanScope(current, scope, now);
 	scopedRow = current.shopping.find((item) => item.sourceKey === scope && !item.checked);
 	assert.equal(scopedRow?.quantity, 100);
 	assert.equal(scopedRow?.restockQuantity, 500);
@@ -7247,8 +7088,8 @@ test('reopenMeal and restoreReopenedMeal reverse and re-apply pantry deductions 
 		],
 		shopping: [shopping('checked-tomato', 'tomatoes', 2, 'can', true, rangeKey)]
 	});
-	current = refreshWeekShopping(current, mondayKey, now);
-	current = refreshRangeShopping(current, '2026-12-05', '2026-12-06', now);
+	current = refreshMealPlanScope(current, `week:${mondayKey}`, now);
+	current = refreshMealPlanScope(current, rangeKey, now);
 
 	// Complete meal with pantry deduction: beans drop 1 -> 0, checked tomato drops 2 -> 1 (1 retired), sample flag cleared
 	const completed = completeMeal(
@@ -7943,24 +7784,27 @@ test('structured photo scan staging preserves clean names, valid units, and cate
 		name: 'avocado',
 		quantity: 2,
 		unit: 'each',
-		category: 'Produce'
+		category: 'Produce',
+		expires: ''
 	});
 	assert.deepEqual(secondBatch[1], {
 		id: 'scan-2',
 		name: 'chickpeas',
 		quantity: 1,
 		unit: 'can (15 oz)',
-		category: 'Canned goods'
+		category: 'Canned goods',
+		expires: ''
 	});
 	assert.deepEqual(secondBatch[2], {
 		id: 'scan-3',
 		name: 'fresh cilantro',
 		quantity: 1,
 		unit: 'bunch',
-		category: 'Produce'
+		category: 'Produce',
+		expires: ''
 	});
 
-	const manual = parseManualPantryInput('1 whole avocados, 200 g pasta');
+	const manual = parseIngredientLines('1 whole avocados, 200 g pasta');
 	const initialPantry: Ingredient[] = [
 		{
 			id: 'existing-chickpeas',
@@ -8199,14 +8043,14 @@ test('deleteShoppingRow and recordShoppingDismissal refuse to remove unchecked s
 	);
 
 	// Refreshing the affected weekly list keeps the un-removed onion row intact without duplicating it
-	const refreshedAfterScopeLimit = refreshWeekShopping(
+	const refreshedAfterScopeLimit = refreshMealPlanScope(
 		state({
 			recipes: [stew],
 			meals,
 			shopping: blockedAtScopeLimit.shopping,
 			dismissedShopping: blockedAtScopeLimit.dismissedShopping
 		}),
-		'2026-10-19',
+		scope,
 		now
 	);
 	assert.deepEqual(
@@ -8302,14 +8146,14 @@ test('deleteShoppingRow and recordShoppingDismissal refuse to remove unchecked s
 	assert.equal(Object.keys(blockedAtEntryLimit.dismissedShopping?.[scope] ?? {}).length, 1_000);
 
 	// Refreshing the affected weekly list keeps un-removed onion in place and keeps tombstoned garlic suppressed
-	const refreshedAfterEntryLimit = refreshWeekShopping(
+	const refreshedAfterEntryLimit = refreshMealPlanScope(
 		state({
 			recipes: [stew],
 			meals,
 			shopping: blockedAtEntryLimit.shopping,
 			dismissedShopping: blockedAtEntryLimit.dismissedShopping
 		}),
-		'2026-10-19',
+		scope,
 		now
 	);
 	assert.deepEqual(refreshedAfterEntryLimit.shopping.map((item) => item.name).sort(), [
@@ -8360,14 +8204,14 @@ test('deleteShoppingRow and recordShoppingDismissal refuse to remove unchecked s
 	);
 	assert.equal(dismissedAfterRebuild.removed, true);
 	assert.equal(dismissedAfterRebuild.dismissalLimit, undefined);
-	const refreshedAfterRebuildDismissal = refreshWeekShopping(
+	const refreshedAfterRebuildDismissal = refreshMealPlanScope(
 		state({
 			recipes: [stew],
 			meals,
 			shopping: dismissedAfterRebuild.shopping,
 			dismissedShopping: dismissedAfterRebuild.dismissedShopping
 		}),
-		'2026-10-19',
+		scope,
 		now
 	);
 	assert.deepEqual(refreshedAfterRebuildDismissal.shopping.map((item) => item.name).sort(), [
@@ -8434,7 +8278,6 @@ test('weekly refresh preserves customized unchecked rows while active and credit
 		],
 		scope
 	);
-	assert.deepEqual(activeShoppingWeeks(initial), ['2026-10-26', '2026-10-19']);
 
 	const edited = initial.map((row) => {
 		if (row.sourceKey !== scope) return row;
@@ -8694,7 +8537,8 @@ test('normalizeStagedScanDraft leaves empty quantities null on blur instead of c
 		name: 'avocados',
 		quantity: null,
 		unit: 'each',
-		category: 'Pantry'
+		category: 'Pantry',
+		expires: ''
 	});
 
 	const clearedString = normalizeStagedScanDraft({
@@ -8702,19 +8546,51 @@ test('normalizeStagedScanDraft leaves empty quantities null on blur instead of c
 		name: '   ',
 		quantity: '   ',
 		unit: 'can',
-		category: 'Canned goods'
+		category: 'Canned goods',
+		expires: '2026-02-30'
 	});
 	assert.equal(clearedString.name, '');
 	assert.equal(clearedString.quantity, null);
+	assert.equal(clearedString.expires, '');
 
 	const boundedPositive = normalizeStagedScanDraft({
 		id: 'scan-valid',
 		name: 'pasta',
 		quantity: 2_500_000,
 		unit: 'g',
-		category: 'Grains'
+		category: 'Grains',
+		expires: ' 2026-12-11 '
 	});
 	assert.equal(boundedPositive.quantity, 1_000_000);
+	assert.equal(boundedPositive.expires, '2026-12-11');
+});
+
+test('normalizePantryExpiryDate and stageScannedIngredients validate YYYY-MM-DD and preserve existing staged expiry dates', () => {
+	assert.equal(normalizePantryExpiryDate('2026-12-11'), '2026-12-11');
+	assert.equal(normalizePantryExpiryDate('  2026-12-11  '), '2026-12-11');
+	assert.equal(normalizePantryExpiryDate(''), '');
+	assert.equal(normalizePantryExpiryDate(undefined), '');
+	assert.equal(normalizePantryExpiryDate('2026-02-30'), '');
+	assert.equal(normalizePantryExpiryDate('2026-12-11T00:00:00Z'), '');
+	assert.equal(normalizePantryExpiryDate('not-a-date'), '');
+
+	let idCounter = 0;
+	const nextId = () => `exp-scan-${++idCounter}`;
+	const first = stageScannedIngredients(
+		[],
+		[{ name: 'baby spinach', quantity: 200, unit: 'g', category: 'Produce' }],
+		nextId
+	);
+	assert.equal(first[0]?.expires, '');
+	first[0]!.expires = '2026-12-11';
+
+	const second = stageScannedIngredients(
+		first,
+		[{ name: 'rice', quantity: 500, unit: 'g', category: 'Grains' }],
+		nextId
+	);
+	assert.equal(second[0]?.expires, '2026-12-11');
+	assert.equal(second[1]?.expires, '');
 });
 
 test('legacy aliases coalesce into stored pantry lots while preserving #81 scoped checked-row retirement and meal completion rules', () => {
@@ -8887,7 +8763,7 @@ test('can (14 oz) and can (28 oz) remain distinct across rankPantryRecipes, pant
 	);
 
 	// Weekly shopping demand: planning sauce-28 with only 14 oz stock demands 1 × can (28 oz)
-	const plannedState = refreshWeekShopping(
+	const plannedState = shopMealPlanScope(
 		state({
 			pantry: lone14Oz,
 			recipes: [sauce28, soup14],
@@ -8895,9 +8771,9 @@ test('can (14 oz) and can (28 oz) remain distinct across rankPantryRecipes, pant
 				{ id: 'wed-sauce', date: '2026-10-21', slot: 'Dinner', recipeId: 'sauce-28', servings: 4 }
 			]
 		}),
-		weekStart,
+		weekKey,
 		now
-	);
+	).state;
 	assert.equal(plannedState.shopping.length, 1);
 	assert.equal(plannedState.shopping[0].quantity, 1);
 	assert.equal(plannedState.shopping[0].unit, 'can (28 oz)');
@@ -9571,15 +9447,15 @@ test('empty-week regression: automatic refresh keeps customized edits and checke
 	const plannedMeals = [
 		{ id: 'm-tacos', date: '2026-10-21', slot: 'Dinner', recipeId: 'tacos', servings: 2 }
 	];
-	let current = refreshWeekShopping(
+	let current = shopMealPlanScope(
 		state({
 			recipes: [tacos],
 			meals: plannedMeals,
 			shopping: []
 		}),
-		weekStart,
+		weekScope,
 		now
-	);
+	).state;
 
 	// Customize avocado (unchecked pin), check cilantro (purchased), and leave lime unedited unchecked
 	const avo = current.shopping.find((entry) => entry.name === 'avocado')!;
@@ -9622,10 +9498,10 @@ test('empty-week regression: automatic refresh keeps customized edits and checke
 		]
 	);
 
-	// Explicit regeneration via refreshWeekShopping(..., { resetEdits: true }), refreshWeeks(..., { resetEdits: true }),
+	// Explicit regeneration via refreshMealPlanScope(..., { resetEdits: true }), refreshMealPlanScopes(..., { resetEdits: true }),
 	// and shopForScope([], weekScope) resets unchecked pins even when the week has no remaining planned meals,
 	// while keeping checked cilantro
-	const resetViaRefreshWeek = refreshWeekShopping(afterDeleteMeal, weekStart, now, {
+	const resetViaRefreshWeek = refreshMealPlanScope(afterDeleteMeal, weekScope, now, {
 		resetEdits: true
 	});
 	assert.deepEqual(
@@ -9633,7 +9509,7 @@ test('empty-week regression: automatic refresh keeps customized edits and checke
 		[{ name: 'cilantro', checked: true }]
 	);
 
-	const resetViaRefreshWeeks = refreshWeeks(afterCompleteMeal, [weekStart], now, {
+	const resetViaRefreshWeeks = refreshMealPlanScopes(afterCompleteMeal, [weekScope], now, {
 		resetEdits: true
 	});
 	assert.deepEqual(
@@ -9649,12 +9525,11 @@ test('empty-week regression: automatic refresh keeps customized edits and checke
 	);
 
 	// Custom range:* scopes also preserve customized edits and checked purchases on automatic empty-range refresh,
-	// while refreshRangeShopping(..., { resetEdits: true }) and refreshMealPlanScopes(..., { resetEdits: true }) reset unchecked pins
+	// while refreshMealPlanScope(..., { resetEdits: true }) and refreshMealPlanScopes(..., { resetEdits: true }) reset unchecked pins
 	const rangeScope = 'range:2026-10-20..2026-10-24';
-	const initialRange = refreshRangeShopping(
+	const initialRange = refreshMealPlanScope(
 		state({ recipes: [tacos], meals: plannedMeals, shopping: [] }),
-		'2026-10-20',
-		'2026-10-24',
+		rangeScope,
 		now
 	);
 	const rangeAvo = initialRange.shopping.find((entry) => entry.name === 'avocado')!;
@@ -9675,7 +9550,7 @@ test('empty-week regression: automatic refresh keeps customized edits and checke
 			{ name: 'cilantro', checked: true, customized: undefined }
 		]
 	);
-	const resetRange = refreshRangeShopping(afterEmptyRangeDelete, '2026-10-20', '2026-10-24', now, {
+	const resetRange = refreshMealPlanScope(afterEmptyRangeDelete, rangeScope, now, {
 		resetEdits: true
 	});
 	assert.deepEqual(
@@ -10074,7 +9949,7 @@ test('meal note workflows schedule, edit, restore deleted notes, skip shopping s
 	assert.equal(scheduled.state.shopping.length, 0);
 
 	// Refreshing range/week shopping with only notes adds zero items
-	const refreshed = refreshRangeShopping(scheduled.state, '2026-12-06', '2026-12-12', now);
+	const refreshed = refreshMealPlanScope(scheduled.state, 'range:2026-12-06..2026-12-12', now);
 	assert.equal(refreshed.shopping.length, 0);
 
 	// Editing note reschedules slot/date and updates text cleanly
@@ -10245,7 +10120,7 @@ test('affectedMealPlanScopes and upsertMeal auto-create week:<monday> for uncove
 		ingredients: [{ name: 'chickpeas', quantity: 2, unit: 'can' }]
 	});
 	// Active weekend range for current week: Sat 2026-12-05..Sun 2026-12-06 (inside week:2026-11-30)
-	let current = refreshRangeShopping(
+	let current = shopMealPlanScope(
 		state({
 			recipes: [curry],
 			pantry: [],
@@ -10254,10 +10129,9 @@ test('affectedMealPlanScopes and upsertMeal auto-create week:<monday> for uncove
 			],
 			shopping: []
 		}),
-		'2026-12-05',
-		'2026-12-06',
+		'range:2026-12-05..2026-12-06',
 		now
-	);
+	).state;
 
 	// Uncovered Tuesday 2026-12-01 in the same week overlaps range:2026-12-05..2026-12-06 -> not synthesized
 	assert.deepEqual(affectedMealPlanScopes(current.shopping, ['2026-12-01']), []);
@@ -11287,7 +11161,7 @@ test('shopper notes survive meal-plan refreshes, explicit scope rebuilds, supers
 		]
 	});
 
-	let current = refreshWeekShopping(
+	let current = shopMealPlanScope(
 		state({
 			recipes: [pasta],
 			pantry: [],
@@ -11296,9 +11170,9 @@ test('shopper notes survive meal-plan refreshes, explicit scope rebuilds, supers
 			],
 			shopping: []
 		}),
-		'2026-12-07',
+		'week:2026-12-07',
 		now
-	);
+	).state;
 
 	const butterRow = current.shopping.find((item) => item.name === 'butter')!;
 	const snapBeforeNote = snapshotShoppingItem(butterRow);
@@ -11402,7 +11276,7 @@ test('formatShoppingExportText and +page.svelte Share list export both live deri
 			]
 		});
 		const now = new Date('2026-12-08T12:00:00Z');
-		api.kitchen = refreshWeekShopping(
+		api.kitchen = shopMealPlanScope(
 			state({
 				recipes: [toast],
 				meals: [
@@ -11410,9 +11284,9 @@ test('formatShoppingExportText and +page.svelte Share list export both live deri
 				],
 				shopping: []
 			}),
-			'2026-12-07',
+			'week:2026-12-07',
 			now
-		);
+		).state;
 
 		// Quick-add a parenthetical note item
 		api.shoppingText = '1 qt milk (lactose-free)';
@@ -11519,7 +11393,7 @@ test('scaleWeekPlannedMeals batch-updates uncompleted recipe meals in a Monday-S
 		shopping: []
 	});
 
-	current = workflowsMod.refreshWeekShopping(current, '2026-11-30', now);
+	current = workflowsMod.shopMealPlanScope(current, 'week:2026-11-30', now).state;
 	// Before scaling: pasta (2 servings = 200g - 100g pantry = 100g), tacos (4 + 2 = 6 servings = 3 cans)
 	assert.equal(
 		current.shopping.find((i) => i.sourceKey === 'week:2026-11-30' && i.name === 'spaghetti')
@@ -11611,12 +11485,11 @@ test('scaleWeekPlannedMeals batch-updates uncompleted recipe meals in a Monday-S
 	assert.equal(unchanged.updatedCount, 0);
 
 	// Also reconciles active custom range:* scopes covering the week
-	let rangedState = workflowsMod.refreshRangeShopping(
+	let rangedState = workflowsMod.shopMealPlanScope(
 		{ ...scaled.state, shopping: [] },
-		'2026-11-30',
-		'2026-12-07',
+		'range:2026-11-30..2026-12-07',
 		now
-	);
+	).state;
 	const scaledRange = workflowsMod.scaleWeekPlannedMeals(
 		rangedState,
 		{ weekStart: '2026-11-30', weekEnd: '2026-12-06', servings: 6 },
@@ -11675,8 +11548,8 @@ test('reopenMeal restores 500 g pantry deductions, prevents double deduction on 
 			shopping('chk-range-tom', 'crushed tomatoes', 500, 'g', true, rangeScope)
 		]
 	});
-	current = refreshWeekShopping(current, mondayKey, now);
-	current = refreshRangeShopping(current, '2026-12-05', '2026-12-06', now);
+	current = refreshMealPlanScope(current, weekScope, now);
+	current = refreshMealPlanScope(current, rangeScope, now);
 	assert.equal(
 		current.shopping.some((item) => !item.checked),
 		false
@@ -11883,4 +11756,207 @@ test('reopenMeal and restoreReopenedMeal handle unit conversions, cleared-lot re
 	const reopenedLegacy = reopenMeal(legacyNoDeductions, 'm-legacy', now);
 	assert.equal(reopenedLegacy.meals[0]?.completedAt, undefined);
 	assert.equal(reopenedLegacy.pantry[0]?.quantity, 500);
+});
+
+test('filterShoppingItems matches normalized queries across names, notes, qualifiers, and dish titles including checked rows, while pinning active edits', () => {
+	const chicken = recipe({
+		id: 'r-chicken',
+		title: 'Lemon-herb chicken & crispy potatoes',
+		servings: 2,
+		ingredients: [
+			{ name: 'garlic', quantity: 5, unit: 'cloves', note: 'minced' },
+			{ name: 'thyme', quantity: 2, unit: 'sprigs', note: 'fresh sprigs' }
+		]
+	});
+	const toast = recipe({
+		id: 'r-toast',
+		title: 'Tomato butter beans with garlicky toast',
+		servings: 2,
+		ingredients: [{ name: 'sourdough bread', quantity: 2, unit: 'slices', note: 'thick-cut' }]
+	});
+	const recipesById = new Map([
+		[chicken.id, chicken],
+		[toast.id, toast]
+	]);
+	const meals: Meal[] = [
+		{ id: 'm-1', date: '2026-12-08', slot: 'Dinner', recipeId: chicken.id, servings: 2 }
+	];
+	const items: ShoppingItem[] = [
+		{
+			id: 's-garlic',
+			name: 'garlic',
+			quantity: 5,
+			unit: 'cloves',
+			checked: false,
+			note: 'Check firm organic bulbs',
+			sourceKey: 'week:2026-12-07'
+		},
+		{
+			id: 's-thyme-checked',
+			name: 'thyme',
+			quantity: 2,
+			unit: 'sprigs',
+			checked: true,
+			sourceKey: 'week:2026-12-07'
+		},
+		{
+			id: 's-bread',
+			name: 'sourdough bread',
+			quantity: 2,
+			unit: 'slices',
+			checked: false,
+			sourceKey: 'recipe:r-toast'
+		},
+		{
+			id: 's-powder',
+			name: 'garlic powder',
+			quantity: 1,
+			unit: 'jar',
+			checked: true
+		}
+	];
+	const attributionIndex = createShoppingAttributionIndex(items, recipesById, meals);
+
+	// Blank query returns exact same reference for Show all / all sources
+	assert.equal(filterShoppingItems(items, 'all', 'all', { query: '   ' }), items);
+
+	// Matches name, note, qualifier, and dish title (with case/whitespace normalization)
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'all', {
+			query: '  GARLIC  ',
+			recipesById,
+			meals,
+			attributionIndex
+		}).map((item) => item.id),
+		['s-garlic', 's-bread', 's-powder']
+	);
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'all', {
+			query: 'organic   bulbs',
+			recipesById,
+			meals,
+			attributionIndex
+		}).map((item) => item.id),
+		['s-garlic']
+	);
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'all', {
+			query: 'thick-cut',
+			recipesById,
+			meals,
+			attributionIndex
+		}).map((item) => item.id),
+		['s-bread']
+	);
+
+	// Checked meal-plan row still matches its dish title and qualifier during Show all search
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'all', {
+			query: 'fresh sprigs',
+			recipesById,
+			meals,
+			attributionIndex
+		}).map((item) => item.id),
+		['s-thyme-checked']
+	);
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'all', {
+			query: 'crispy potatoes',
+			recipesById,
+			meals,
+			attributionIndex
+		}).map((item) => item.id),
+		['s-garlic', 's-thyme-checked']
+	);
+
+	// Hide purchased excludes checked matches
+	assert.deepEqual(
+		filterShoppingItems(items, 'unpurchased', 'all', {
+			query: 'crispy potatoes',
+			recipesById,
+			meals,
+			attributionIndex
+		}).map((item) => item.id),
+		['s-garlic']
+	);
+
+	// Pinned editing row stays visible during search when it matches purchase and source filters,
+	// but is still excluded when hidden by purchase or source filters
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'all', {
+			query: 'no-such-ingredient',
+			recipesById,
+			meals,
+			attributionIndex,
+			pinnedIds: ['s-bread']
+		}).map((item) => item.id),
+		['s-bread']
+	);
+	assert.deepEqual(
+		filterShoppingItems(items, 'unpurchased', 'all', {
+			query: 'no-such-ingredient',
+			recipesById,
+			meals,
+			attributionIndex,
+			pinnedIds: ['s-thyme-checked']
+		}),
+		[]
+	);
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'week:2026-12-07', {
+			query: 'no-such-ingredient',
+			recipesById,
+			meals,
+			attributionIndex,
+			pinnedIds: ['s-bread']
+		}),
+		[]
+	);
+});
+
+test('sortShoppingItems supports unpurchased-first, case-insensitive name, raw order, and edit-row pinning', () => {
+	const items: ShoppingItem[] = [
+		shopping('a-checked', 'apples', 2, 'each', true),
+		shopping('z-open', 'Zucchini', 1, 'each', false),
+		shopping('b-open', 'basil', 1, 'bunch', false),
+		shopping('m-checked', 'Milk', 1, 'L', true)
+	];
+
+	assert.deepEqual(
+		sortShoppingItems(items, 'unpurchased-first').map((item) => item.id),
+		['z-open', 'b-open', 'a-checked', 'm-checked']
+	);
+	assert.deepEqual(
+		sortShoppingItems(items, 'name').map((item) => item.id),
+		['b-open', 'z-open', 'a-checked', 'm-checked']
+	);
+	assert.deepEqual(
+		sortShoppingItems(items, 'order').map((item) => item.id),
+		['a-checked', 'z-open', 'b-open', 'm-checked']
+	);
+
+	// Pinning an actively edited row holds it at its pre-edit display index even after being checked or renamed
+	const editedChecked = items.map((item) =>
+		item.id === 'b-open' ? { ...item, name: 'zaatar', checked: true } : item
+	);
+	assert.deepEqual(
+		sortShoppingItems(editedChecked, 'unpurchased-first', {
+			pinnedRow: { id: 'b-open', index: 1 }
+		}).map((item) => item.id),
+		['z-open', 'b-open', 'a-checked', 'm-checked']
+	);
+	assert.deepEqual(
+		sortShoppingItems(editedChecked, 'name', {
+			pinnedRow: { id: 'b-open', index: 0 }
+		}).map((item) => item.id),
+		['b-open', 'z-open', 'a-checked', 'm-checked']
+	);
+
+	// Out-of-bounds pinned index clamps safely to list end
+	assert.deepEqual(
+		sortShoppingItems(items, 'name', {
+			pinnedRow: { id: 'b-open', index: 99 }
+		}).map((item) => item.id),
+		['z-open', 'a-checked', 'm-checked', 'b-open']
+	);
 });
