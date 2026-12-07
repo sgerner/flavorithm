@@ -161,7 +161,10 @@
 		Star,
 		Menu,
 		LoaderCircle,
-		RefreshCw
+		RefreshCw,
+		Pin,
+		Tag,
+		Minus
 	} from '@lucide/svelte';
 	import type { AppState, Meal, Preferences, Recipe, User } from '#lib/types.ts';
 	import { createInitialState, createNewUserState } from '#lib/data.ts';
@@ -316,11 +319,15 @@
 		type DietValue
 	} from '#lib/discovery.ts';
 	import {
+		applyBatchRecipeTagChanges,
 		applyRecipeBadgeFilter,
 		applyRecipeFacetOption,
 		applyEditedRecipe,
 		applyNutritionRefresh,
+		applySingleRecipeTags,
+		buildPinnedTagPills,
 		buildRecipeFacetPickerOptions,
+		collectHouseholdRecipeTags,
 		cloneRecipe,
 		createBlankRecipe,
 		createDuplicateRecipeDraft,
@@ -333,25 +340,34 @@
 		hasActiveRecipeFilters,
 		hasZeroNutrition,
 		insertRecipes,
+		isPinnedRecipeTag,
 		isRecipeBrowseView,
 		isRecipeCuisineActive,
 		isRecipeTagActive,
+		MAX_PINNED_TAGS,
+		MAX_RECIPE_TAG_LENGTH,
 		MAX_RECIPES,
 		measureFilterTabsOverflow,
 		normalizeRecipeFacetKey,
+		normalizeRecipeTagLabel,
+		normalizeRecipeTagMatchKey,
 		observeFilterTabsOverflow,
 		rateRecipeById,
 		RECIPE_SORT_OPTIONS,
 		recipeShareFilename,
 		removeRecipeTagFilter,
 		resetRecipeFilterState,
+		resolveCanonicalRecipeTag,
 		resolveRecipeBrowseView,
 		resolveRecipeCardTags,
 		resolveRecipeFacetPickerDisplay,
 		scrollActiveFilterTab,
 		sharePlainText,
 		sortRecipes,
+		summarizeBatchRecipeTagSelection,
+		togglePinnedRecipeTag,
 		toggleSavedRecipe,
+		type BatchTagSelectionState,
 		type RecipeFilterState,
 		toggleRecipeCuisineFilter,
 		toggleRecipeTagFilter,
@@ -388,8 +404,10 @@
 		parseNutritionEstimate
 	} from '#lib/recipe-detail.ts';
 	import SearchPicker from '#lib/components/SearchPicker.svelte';
+	import { filterPickerOptions } from '#lib/search-picker.ts';
 	import BasilAvatar from '#lib/components/BasilAvatar.svelte';
 	import type ButlerChatType from '#lib/components/ButlerChat.svelte';
+	import type RecipeDetailType from '#lib/components/RecipeDetail.svelte';
 	import type RecipeEditorType from '#lib/components/RecipeEditor.svelte';
 	import type RecipeImportType from '#lib/components/RecipeImport.svelte';
 	import type { ButlerCommand } from '#lib/butler.ts';
@@ -1679,6 +1697,7 @@
 	let modalReturnFocus = $state.raw<HTMLElement | null>(null);
 	let selectedId = $state<string | null>(null);
 	let selectedDetailTab = $state<'recipe' | 'nutrition'>('recipe');
+	let recipeDetail = $state<RecipeDetailType>();
 	let editingRecipe = $state<Recipe | null>(null);
 	let editingRecipeBase = $state<Recipe | null>(null);
 	let editingRecipeBaseline = $state<RecipeDraftBaseline | null>(null);
@@ -2652,11 +2671,304 @@
 		})
 	);
 	let facetPickerDisplay = $derived(
-		resolveRecipeFacetPickerDisplay({
-			tags: selectedTags,
-			cuisine: selectedCuisine
-		})
+		resolveRecipeFacetPickerDisplay(
+			{
+				tags: selectedTags,
+				cuisine: selectedCuisine
+			},
+			facetPickerOptions
+		)
 	);
+	let householdTags = $derived(
+		collectHouseholdRecipeTags(kitchen.recipes, kitchen.preferences.pinnedTags)
+	);
+	let savedCollectionRecipes = $derived(
+		visibleRecipesForView(kitchen.recipes, 'saved', showHiddenRecipes)
+	);
+	let hasSavedCollectionRecipes = $derived(kitchen.recipes.some((item) => item.saved));
+	let savedPinnedTagPills = $derived(
+		buildPinnedTagPills(savedCollectionRecipes, kitchen.preferences.pinnedTags, selectedTags)
+	);
+	let selectingRecipes = $state(false);
+	let selectedBatchRecipeIds = $state<Record<string, boolean>>({});
+	let batchTagMenuOpen = $state(false);
+	let batchTagQuery = $state('');
+	let batchTagDraftStates = $state<Record<string, BatchTagSelectionState>>({});
+	let batchCustomAddedTags = $state<string[]>([]);
+	let selectRecipesButton = $state<HTMLButtonElement | null>(null);
+	let batchEditTagsButton = $state<HTMLButtonElement | null>(null);
+	let batchTagSearchInput = $state<HTMLInputElement | null>(null);
+	$effect(() => {
+		if (page !== 'saved') {
+			if (selectingRecipes || batchTagMenuOpen) {
+				selectingRecipes = false;
+				batchTagMenuOpen = false;
+				batchTagQuery = '';
+				selectedBatchRecipeIds = {};
+				batchTagDraftStates = {};
+				batchCustomAddedTags = [];
+			}
+			return;
+		}
+		const validSavedIds = new Set(
+			kitchen.recipes.filter((item) => item.saved).map((item) => item.id)
+		);
+		const currentKeys = Object.keys(selectedBatchRecipeIds);
+		if (currentKeys.some((id) => !validSavedIds.has(id))) {
+			const next: Record<string, boolean> = {};
+			for (const id of currentKeys) {
+				if (validSavedIds.has(id) && selectedBatchRecipeIds[id]) {
+					next[id] = true;
+				}
+			}
+			selectedBatchRecipeIds = next;
+			if (!Object.keys(next).length) {
+				batchTagMenuOpen = false;
+				batchTagDraftStates = {};
+				batchCustomAddedTags = [];
+			}
+		}
+	});
+	let selectedBatchRecipes = $derived(
+		kitchen.recipes.filter((item) => item.saved && selectedBatchRecipeIds[item.id])
+	);
+	let selectedBatchIdSet = $derived(new Set(selectedBatchRecipes.map((item) => item.id)));
+	let selectedBatchCount = $derived(selectedBatchRecipes.length);
+	let batchTagBaselineSummary = $derived(
+		summarizeBatchRecipeTagSelection(kitchen.recipes, selectedBatchIdSet, [
+			...householdTags,
+			...batchCustomAddedTags
+		])
+	);
+	let batchTagDisplayRows = $derived.by(() => {
+		const rows = batchTagBaselineSummary.map((entry) => ({
+			...entry,
+			effectiveState: batchTagDraftStates[entry.key] ?? entry.initialState
+		}));
+		const trimmed = batchTagQuery.trim();
+		if (!trimmed) return rows;
+		const matchedOptions = filterPickerOptions(
+			rows.map((row) => ({
+				id: row.key,
+				label: row.label,
+				searchText: `${row.label} ${row.key}`
+			})),
+			trimmed,
+			true
+		);
+		const matchedKeys = new Set(matchedOptions.map((opt) => opt.id));
+		return rows.filter((row) => matchedKeys.has(row.key));
+	});
+	let batchNewTagCandidate = $derived.by(() => {
+		const cleaned = normalizeRecipeTagLabel(batchTagQuery).slice(0, MAX_RECIPE_TAG_LENGTH);
+		if (!cleaned) return '';
+		const resolved = resolveCanonicalRecipeTag(cleaned, [
+			...householdTags,
+			...batchCustomAddedTags
+		]);
+		const key = normalizeRecipeTagMatchKey(resolved) || resolved.toLowerCase();
+		if (batchTagBaselineSummary.some((row) => row.key === key)) return '';
+		return resolved;
+	});
+	let batchPendingChanges = $derived.by(() => {
+		const addTags: string[] = [];
+		const removeTags: string[] = [];
+		for (const row of batchTagBaselineSummary) {
+			const desired = batchTagDraftStates[row.key];
+			if (!desired || desired === row.initialState) continue;
+			if (desired === 'all') addTags.push(row.label);
+			else if (desired === 'none') removeTags.push(row.label);
+		}
+		return {
+			addTags,
+			removeTags,
+			hasChanges: addTags.length > 0 || removeTags.length > 0
+		};
+	});
+	function toggleTagFilterFromPill(tag: string) {
+		selectedTags = toggleRecipeTagFilter(selectedTags, tag);
+		announceRecipeFilter(false);
+	}
+	function handleTogglePinnedTag(tag: string) {
+		if (!requireActiveHouseholdSession()) return;
+		const canonicalLabel = resolveCanonicalRecipeTag(normalizeRecipeTagLabel(tag), householdTags);
+		if (!canonicalLabel) return;
+		const result = togglePinnedRecipeTag(kitchen.preferences.pinnedTags, tag, householdTags);
+		if (result.limitReached) {
+			notify(`Pin up to ${MAX_PINNED_TAGS} tag shortcuts. Unpin one first.`);
+			return;
+		}
+		if (result.pinnedTags?.length) {
+			kitchen.preferences.pinnedTags = result.pinnedTags;
+		} else {
+			delete kitchen.preferences.pinnedTags;
+		}
+		notify(
+			result.pinned
+				? `Pinned "${canonicalLabel}" to Saved recipes.`
+				: `Unpinned "${canonicalLabel}".`
+		);
+	}
+	function updateRecipeTagsInline(targetRecipe: Recipe, nextTags: string[]) {
+		if (!requireActiveHouseholdSession()) return;
+		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const applied = applySingleRecipeTags(
+			kitchen.recipes,
+			targetRecipe.id,
+			nextTags,
+			householdTags
+		);
+		if (!applied.changed) return;
+		kitchen.recipes = applied.recipes;
+		const appliedKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		notify(`Updated tags on ${targetRecipe.title}.`, () => {
+			const currentKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+			const reverted = mergeKitchenUndo(appliedKitchen, previousKitchen, currentKitchen);
+			if (!reverted) {
+				notify('Your kitchen changed again. Review the current values before editing.');
+				return;
+			}
+			replaceKitchen(reverted);
+		});
+	}
+	function cancelBatchRecipeSelection(restoreFocus = false) {
+		selectingRecipes = false;
+		batchTagMenuOpen = false;
+		batchTagQuery = '';
+		selectedBatchRecipeIds = {};
+		batchTagDraftStates = {};
+		batchCustomAddedTags = [];
+		if (restoreFocus) {
+			void tick().then(() => selectRecipesButton?.focus({ preventScroll: true }));
+		}
+	}
+	function toggleSelectingRecipes() {
+		if (selectingRecipes) {
+			cancelBatchRecipeSelection(false);
+			return;
+		}
+		selectingRecipes = true;
+		batchTagMenuOpen = false;
+		batchTagQuery = '';
+		selectedBatchRecipeIds = {};
+		batchTagDraftStates = {};
+		batchCustomAddedTags = [];
+	}
+	function toggleBatchRecipeSelection(recipeId: string) {
+		const next = { ...selectedBatchRecipeIds };
+		if (next[recipeId]) {
+			delete next[recipeId];
+		} else {
+			next[recipeId] = true;
+		}
+		selectedBatchRecipeIds = next;
+		batchTagDraftStates = {};
+		if (!Object.keys(next).length) {
+			batchTagMenuOpen = false;
+		}
+	}
+	function selectAllVisibleSavedRecipes() {
+		const next: Record<string, boolean> = { ...selectedBatchRecipeIds };
+		for (const item of recipes) {
+			if (item.saved) next[item.id] = true;
+		}
+		selectedBatchRecipeIds = next;
+		batchTagDraftStates = {};
+	}
+	async function openOrToggleBatchTagMenu() {
+		if (!selectedBatchCount) return;
+		batchTagMenuOpen = !batchTagMenuOpen;
+		if (!batchTagMenuOpen) {
+			batchTagQuery = '';
+			return;
+		}
+		await tick();
+		batchTagSearchInput?.focus({ preventScroll: true });
+	}
+	function cycleBatchTagState(key: string, initialState: BatchTagSelectionState) {
+		const current = batchTagDraftStates[key] ?? initialState;
+		let nextState: BatchTagSelectionState;
+		if (initialState === 'some') {
+			nextState = current === 'some' ? 'all' : current === 'all' ? 'none' : 'some';
+		} else {
+			nextState = current === 'all' ? 'none' : 'all';
+		}
+		const nextDraft = { ...batchTagDraftStates };
+		if (nextState === initialState) {
+			delete nextDraft[key];
+		} else {
+			nextDraft[key] = nextState;
+		}
+		batchTagDraftStates = nextDraft;
+	}
+	function addCustomBatchTag(rawTag: string) {
+		const cleaned = normalizeRecipeTagLabel(rawTag).slice(0, MAX_RECIPE_TAG_LENGTH);
+		if (!cleaned) return;
+		const resolved = resolveCanonicalRecipeTag(cleaned, [
+			...householdTags,
+			...batchCustomAddedTags
+		]);
+		const key = normalizeRecipeTagMatchKey(resolved) || resolved.toLowerCase();
+		if (!batchTagBaselineSummary.some((row) => row.key === key)) {
+			batchCustomAddedTags = [...batchCustomAddedTags, resolved];
+		}
+		batchTagDraftStates = { ...batchTagDraftStates, [key]: 'all' };
+		batchTagQuery = '';
+		batchTagSearchInput?.focus({ preventScroll: true });
+	}
+	function handleBatchTagQueryKeydown(event: KeyboardEvent) {
+		if (event.key !== 'Enter') return;
+		const cleaned = normalizeRecipeTagLabel(batchTagQuery).slice(0, MAX_RECIPE_TAG_LENGTH);
+		if (!cleaned) return;
+		event.preventDefault();
+		const targetKey = normalizeRecipeTagMatchKey(cleaned) || cleaned.toLowerCase();
+		const existing = batchTagBaselineSummary.find((row) => row.key === targetKey);
+		if (existing) {
+			cycleBatchTagState(existing.key, existing.initialState);
+			batchTagQuery = '';
+			return;
+		}
+		if (batchNewTagCandidate) {
+			addCustomBatchTag(batchNewTagCandidate);
+		}
+	}
+	function applyBatchTagDraft() {
+		if (
+			!requireActiveHouseholdSession() ||
+			!selectedBatchCount ||
+			!batchPendingChanges.hasChanges
+		) {
+			return;
+		}
+		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const targetIds = selectedBatchRecipes.map((item) => item.id);
+		const applied = applyBatchRecipeTagChanges(
+			kitchen.recipes,
+			targetIds,
+			{
+				addTags: batchPendingChanges.addTags,
+				removeTags: batchPendingChanges.removeTags
+			},
+			[...householdTags, ...batchCustomAddedTags]
+		);
+		if (!applied.updatedCount) {
+			batchTagMenuOpen = false;
+			return;
+		}
+		kitchen.recipes = applied.recipes;
+		const appliedKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const count = applied.updatedCount;
+		cancelBatchRecipeSelection(true);
+		notify(`Updated tags on ${count} ${count === 1 ? 'recipe' : 'recipes'}.`, () => {
+			const currentKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+			const reverted = mergeKitchenUndo(appliedKitchen, previousKitchen, currentKitchen);
+			if (!reverted) {
+				notify('Your kitchen changed again. Review the current values before editing.');
+				return;
+			}
+			replaceKitchen(reverted);
+		});
+	}
 	let facetPickerValue = $derived(facetPickerDisplay.value);
 	let facetPickerFallback = $derived(facetPickerDisplay.fallback);
 	let pickerMatchingRecipes = $derived.by(() => {
@@ -10002,8 +10314,12 @@
 				closeRecipeEditor();
 			}
 		} else if (result.dismissed === 'selected') {
-			e.preventDefault?.();
-			closeRecipeDetail();
+			if (recipeDetail?.handleEscape) {
+				recipeDetail.handleEscape(e);
+			} else {
+				e.preventDefault?.();
+				closeRecipeDetail();
+			}
 		} else if (result.dismissed === 'butler') {
 			e.preventDefault?.();
 			if (butlerChat?.close) void butlerChat.close();
@@ -10020,6 +10336,14 @@
 		} else if (result.dismissed === 'pantryDraft') {
 			e.preventDefault?.();
 			void cancelPantryEdit();
+		} else if (page === 'saved' && batchTagMenuOpen) {
+			e.preventDefault?.();
+			batchTagMenuOpen = false;
+			batchTagQuery = '';
+			batchEditTagsButton?.focus({ preventScroll: true });
+		} else if (page === 'saved' && selectingRecipes && !activeToast?.undo) {
+			e.preventDefault?.();
+			cancelBatchRecipeSelection(true);
 		} else if (
 			activeToast?.undo &&
 			!(
@@ -11775,6 +12099,15 @@
 								</h2>
 							</div>
 							<div class="recipe-actions">
+								{#if page === 'saved' && hasSavedCollectionRecipes}<button
+										bind:this={selectRecipesButton}
+										class="secondary select-recipes-button"
+										class:active={selectingRecipes}
+										type="button"
+										aria-pressed={selectingRecipes}
+										onclick={toggleSelectingRecipes}
+										><Check size={16} aria-hidden="true" />Select recipes</button
+									>{/if}
 								<button
 									class="secondary"
 									type="button"
@@ -11813,7 +12146,7 @@
 									bind:this={filterTabs}
 									onscroll={syncFilterOverflow}
 								>
-									{#each ['For you', PANTRY_FILTER, 'Quick & easy', 'Plant-powered', 'Comfort food', 'High protein'] as item}<ToggleButton
+									{#each ['For you', PANTRY_FILTER] as item}<ToggleButton
 											data-filter={item}
 											class={{ active: filter === item }}
 											pressed={filter === item}
@@ -11830,6 +12163,26 @@
 													size={14}
 													aria-hidden="true"
 												/>{/if}{item}</ToggleButton
+										>{/each}
+									{#if page === 'saved'}{#each savedPinnedTagPills as pill (pill.key)}<ToggleButton
+												data-pinned-tag={pill.label}
+												class={{ active: pill.active, 'pinned-tag-pill': true }}
+												pressed={pill.active}
+												onclick={() => toggleTagFilterFromPill(pill.label)}
+												><Pin size={13} aria-hidden="true" /><span>{pill.label}</span><span
+													class="pinned-pill-count">({pill.count})</span
+												></ToggleButton
+											>{/each}{/if}
+									{#each ['Quick & easy', 'Plant-powered', 'Comfort food', 'High protein'] as item}<ToggleButton
+											data-filter={item}
+											class={{ active: filter === item }}
+											pressed={filter === item}
+											onclick={() => {
+												lastActivePill = 'filter';
+												priorityPantryIds = [];
+												filter = item;
+												announceRecipeFilter(false);
+											}}>{item}</ToggleButton
 										>{/each}
 									{#if (page === 'discover' || page === 'saved') && hasDietaryRestrictions}<ToggleButton
 											data-filter="hide-conflicts"
@@ -11924,19 +12277,32 @@
 											aria-hidden="true"
 										/></button
 									>{/if}
-								{#each selectedTags as activeTag (normalizeRecipeFacetKey(activeTag))}<button
-										type="button"
-										class="active-filter-chip"
-										data-facet-chip={`tag:${normalizeRecipeFacetKey(activeTag)}`}
-										aria-label={`Tag: ${activeTag}, remove filter`}
-										use:focusHandoff={{
-											row: '.active-filter-chip',
-											target: '.active-filter-chip',
-											fallback:
-												'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
-										}}
-										onclick={() => removeTagFilter(activeTag)}
-										><span>Tag: {activeTag}</span><X size={14} aria-hidden="true" /></button
+								{#each selectedTags as activeTag (normalizeRecipeFacetKey(activeTag))}{@const pinned =
+										isPinnedRecipeTag(kitchen.preferences.pinnedTags, activeTag)}<span
+										class="active-tag-chip-group"
+										><button
+											type="button"
+											class="active-filter-chip"
+											data-facet-chip={`tag:${normalizeRecipeFacetKey(activeTag)}`}
+											aria-label={`Tag: ${activeTag}, remove filter`}
+											use:focusHandoff={{
+												row: '.active-filter-chip',
+												target: '.active-filter-chip',
+												fallback:
+													'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
+											}}
+											onclick={() => removeTagFilter(activeTag)}
+											><span>Tag: {activeTag}</span><X size={14} aria-hidden="true" /></button
+										>{#if page === 'saved'}<button
+												type="button"
+												class="pin-filter-tag"
+												class:pinned
+												aria-pressed={pinned}
+												aria-label={prefixSafeLabel(pinned ? 'Pinned' : 'Pin', `tag ${activeTag}`)}
+												onclick={() => handleTogglePinnedTag(activeTag)}
+												><Pin size={13} aria-hidden="true" /><span>{pinned ? 'Pinned' : 'Pin'}</span
+												></button
+											>{/if}</span
 									>{/each}
 								<button
 									type="button"
@@ -11983,6 +12349,111 @@
 								notes are not scanned. Always check package labels before cooking.
 							</p>
 						{/if}
+						{#if page === 'saved' && selectingRecipes}<div
+								class="batch-recipe-bar"
+								role="region"
+								aria-label="Batch recipe selection"
+							>
+								<div class="batch-recipe-summary">
+									<span class="batch-count-badge" aria-hidden="true">{selectedBatchCount}</span>
+									<strong
+										>{selectedBatchCount > 0
+											? `${selectedBatchCount} saved ${selectedBatchCount === 1 ? 'recipe' : 'recipes'} selected`
+											: 'Select saved recipes below to edit tags in batch'}</strong
+									>
+								</div>
+								<div class="batch-recipe-actions">
+									{#if recipes.length > 0 && recipes.some((item) => item.saved && !selectedBatchRecipeIds[item.id])}<button
+											type="button"
+											class="text-button batch-select-visible"
+											onclick={selectAllVisibleSavedRecipes}
+											>Select visible ({recipes.filter((item) => item.saved).length})</button
+										>{/if}
+									<div class="batch-tag-menu-anchor">
+										<button
+											bind:this={batchEditTagsButton}
+											type="button"
+											class="secondary batch-edit-tags-button"
+											class:active={batchTagMenuOpen}
+											disabled={selectedBatchCount === 0}
+											aria-expanded={batchTagMenuOpen}
+											aria-controls={batchTagMenuOpen ? 'batch-tag-popover' : undefined}
+											onclick={() => void openOrToggleBatchTagMenu()}
+											><Tag size={15} aria-hidden="true" />Edit tags</button
+										>
+										{#if batchTagMenuOpen && selectedBatchCount > 0}<div
+												id="batch-tag-popover"
+												class="batch-tag-popover"
+												role="region"
+												aria-label="Batch edit tags"
+											>
+												<label class="visually-hidden" for="batch-tag-search"
+													>Search or add canonical tag</label
+												>
+												<div class="batch-tag-search-box">
+													<Search size={15} aria-hidden="true" /><input
+														bind:this={batchTagSearchInput}
+														id="batch-tag-search"
+														type="text"
+														maxlength={MAX_RECIPE_TAG_LENGTH}
+														bind:value={batchTagQuery}
+														placeholder="Search or add canonical tag…"
+														onkeydown={handleBatchTagQueryKeydown}
+													/>
+												</div>
+												{#if batchNewTagCandidate}<button
+														type="button"
+														class="secondary batch-add-new-tag"
+														onclick={() => addCustomBatchTag(batchNewTagCandidate)}
+														><Plus size={14} aria-hidden="true" />Add "{batchNewTagCandidate}"</button
+													>{/if}
+												<div class="batch-tag-section-label">Suggested household tags</div>
+												{#if batchTagDisplayRows.length > 0}<div
+														class="batch-tag-chips"
+														role="group"
+														aria-label="Household tags for selected recipes"
+													>
+														{#each batchTagDisplayRows as row (row.key)}<button
+																type="button"
+																class="batch-tag-chip"
+																class:all={row.effectiveState === 'all'}
+																class:some={row.effectiveState === 'some'}
+																aria-pressed={row.effectiveState === 'all'
+																	? 'true'
+																	: row.effectiveState === 'some'
+																		? 'mixed'
+																		: 'false'}
+																onclick={() => cycleBatchTagState(row.key, row.initialState)}
+																>{#if row.effectiveState === 'all'}<Check
+																		size={13}
+																		aria-hidden="true"
+																	/>{:else if row.effectiveState === 'some'}<Minus
+																		size={13}
+																		aria-hidden="true"
+																	/>{:else}<Plus size={13} aria-hidden="true" />{/if}<span
+																	>{row.label}</span
+																></button
+															>{/each}
+													</div>{:else if !batchNewTagCandidate}<p class="muted batch-tag-empty">
+														Type a tag name above to add a tag.
+													</p>{/if}
+												<button
+													type="button"
+													class="primary batch-apply-tags"
+													disabled={!batchPendingChanges.hasChanges}
+													onclick={applyBatchTagDraft}
+													>Apply to {selectedBatchCount}
+													{selectedBatchCount === 1 ? 'recipe' : 'recipes'}</button
+												>
+											</div>{/if}
+									</div>
+									<button
+										type="button"
+										class="text-button batch-cancel-selection"
+										onclick={() => cancelBatchRecipeSelection(true)}>Cancel selection</button
+									>
+								</div>
+							</div>{/if}
 						<div class="recipe-grid">
 							{#each recipes as recipe, i (recipe.id)}{@const conflict = evaluateRecipeConflicts(
 									recipe,
@@ -11993,6 +12464,9 @@
 									})}{@const tagListId = `recipe-tags-${i}`}
 								<article
 									class="recipe-card"
+									class:batch-selected={page === 'saved' &&
+										selectingRecipes &&
+										Boolean(selectedBatchRecipeIds[recipe.id])}
 									onpointerenter={() => warmModal('recipeDetail')}
 									onfocusin={() => warmModal('recipeDetail')}
 									animate:flip={{ duration: motionDuration(250) }}
@@ -12009,7 +12483,17 @@
 												alt={recipe.title}
 												loading={i > 2 ? 'lazy' : 'eager'}
 											/></button
-										><button
+										>{#if page === 'saved' && selectingRecipes && recipe.saved}<label
+												class="select-recipe-card"
+												><input
+													type="checkbox"
+													checked={Boolean(selectedBatchRecipeIds[recipe.id])}
+													aria-label={prefixSafeLabel('Select', recipe.title)}
+													onchange={() => toggleBatchRecipeSelection(recipe.id)}
+												/><span class="select-recipe-box" aria-hidden="true"
+													>{#if selectedBatchRecipeIds[recipe.id]}<Check size={14} />{/if}</span
+												></label
+											>{/if}<button
 											class:saved={recipe.saved}
 											class="save-recipe"
 											onclick={() => saveRecipe(recipe)}
@@ -12760,8 +13244,11 @@
 />
 {#if selected && !householdLocked}<div inert={isRecipeDetailInert(modal, editingRecipe)}>
 		{#if RecipeDetailComponent}<RecipeDetailComponent
+				bind:this={recipeDetail}
 				recipe={selected}
 				preferences={kitchen.preferences}
+				{householdTags}
+				onUpdateTags={(nextTags) => updateRecipeTagsInline(selected!, nextTags)}
 				initialServings={selectedMealServings ?? selected.servings}
 				returnFocus={() => (detailBadgeClosing ? null : (detailReturnFocus ?? undefined))}
 				fallbackFocus={resolveRecipeDetailFallbackFocus}
@@ -12821,6 +13308,7 @@
 					recipe={editingRecipe}
 					liveRecipe={editingLiveRecipe}
 					mode={editingRecipeMode}
+					{householdTags}
 					canUploadCover={Boolean(user) && online}
 					returnFocus={editorReturnFocus}
 					cancel={closeRecipeEditor}
@@ -12921,6 +13409,7 @@
 						);
 					}}
 					{scanBusy}
+					{householdTags}
 					signedIn={Boolean(user)}
 					canUploadCover={Boolean(user) && online}
 					close={closeDialog}

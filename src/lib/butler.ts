@@ -2,7 +2,16 @@ import { z } from 'zod';
 import type { AppState, Ingredient, ShoppingItem } from './types.ts';
 import { buildShoppingList, COVER_PATH, MAX_RECIPES } from './domain.ts';
 import { applyRecipeRating } from './recipe-detail.ts';
-import { MAX_SERVINGS } from './recipe-draft.ts';
+import {
+	applyBatchRecipeTagChanges,
+	collectHouseholdRecipeTags,
+	MAX_PINNED_TAG_LENGTH,
+	MAX_PINNED_TAGS,
+	MAX_RECIPE_TAG_LENGTH,
+	MAX_RECIPE_UI_TAGS,
+	MAX_SERVINGS,
+	normalizePinnedTags
+} from './recipe-draft.ts';
 import {
 	activeMealPlanScopes,
 	addDaysToCalendarKey,
@@ -281,6 +290,7 @@ const preferences = z
 		maxTime: cookingTime,
 		complexity: z.string().max(100),
 		cuisines: z.array(z.string().trim().min(1).max(80)).max(8),
+		pinnedTags: z.array(z.string().trim().min(1).max(MAX_PINNED_TAG_LENGTH)).max(MAX_PINNED_TAGS),
 		onboardingStatus: z.enum(['completed', 'skipped']),
 		theme: z.string().max(100),
 		dark: z.boolean(),
@@ -291,6 +301,36 @@ const preferences = z
 export const ButlerCommandSchema = z.discriminatedUnion('type', [
 	z.object({ type: z.literal('recipe.upsert'), recipe }),
 	z.object({ type: z.literal('recipe.delete'), id }),
+	z
+		.object({
+			type: z.literal('recipe.tag'),
+			ids: z
+				.array(id)
+				.min(1)
+				.max(MAX_RECIPES)
+				.describe('IDs of one or more recipes in kitchen.recipes to tag or untag.'),
+			addTags: z
+				.array(z.string().trim().min(1).max(MAX_RECIPE_TAG_LENGTH))
+				.max(MAX_RECIPE_UI_TAGS)
+				.optional()
+				.describe('Canonical tags to add to the target recipes.'),
+			removeTags: z
+				.array(z.string().trim().min(1).max(MAX_RECIPE_TAG_LENGTH))
+				.max(MAX_RECIPE_UI_TAGS)
+				.optional()
+				.describe('Tags to remove from the target recipes.')
+		})
+		.superRefine((value, ctx) => {
+			if (!value.addTags?.length && !value.removeTags?.length) {
+				ctx.addIssue({
+					code: 'custom',
+					message: 'Provide at least one tag in addTags or removeTags for recipe.tag.'
+				});
+			}
+		})
+		.describe(
+			'Add and/or remove tags across one or more existing recipes without rewriting full recipe cards.'
+		),
 	z
 		.object({
 			type: z.literal('recipe.complete'),
@@ -610,6 +650,12 @@ function orderBatchCommands(
 			if (!seenRecipeUpserts.has(command.id)) {
 				referencedBeforeUpsert.add(command.id);
 			}
+		} else if (command.type === 'recipe.tag') {
+			for (const targetId of command.ids) {
+				if (!seenRecipeUpserts.has(targetId)) {
+					referencedBeforeUpsert.add(targetId);
+				}
+			}
 		} else if (command.type === 'shopping.generate' && command.recipeId) {
 			if (!seenRecipeUpserts.has(command.recipeId)) {
 				referencedBeforeUpsert.add(command.recipeId);
@@ -909,6 +955,26 @@ export function applyButlerCommands(
 				state = deleteRecipe(state, command.id, safeNow);
 				pruneExplicitDeletedShopping();
 				recordShoppingScopes(state);
+				break;
+			}
+			case 'recipe.tag': {
+				const uniqueIds = [...new Set(command.ids)];
+				for (const targetId of uniqueIds) {
+					requireId(state.recipes, targetId);
+				}
+				const householdTags = collectHouseholdRecipeTags(
+					state.recipes,
+					state.preferences.pinnedTags
+				);
+				const updated = applyBatchRecipeTagChanges(
+					state.recipes,
+					uniqueIds,
+					{ addTags: command.addTags, removeTags: command.removeTags },
+					householdTags
+				);
+				if (updated.updatedCount > 0) {
+					state = { ...state, recipes: updated.recipes };
+				}
 				break;
 			}
 			case 'recipe.complete':
@@ -1286,11 +1352,25 @@ export function applyButlerCommands(
 				break;
 			}
 			case 'preferences.update': {
-				const { ratings: incomingRatings, ...otherPreferences } = command.preferences;
+				const {
+					ratings: incomingRatings,
+					pinnedTags: incomingPinnedTags,
+					...otherPreferences
+				} = command.preferences;
 				let nextPreferences: AppState['preferences'] = {
 					...state.preferences,
 					...otherPreferences
 				};
+				if (incomingPinnedTags !== undefined) {
+					const normalizedPinned = normalizePinnedTags(
+						incomingPinnedTags,
+						collectHouseholdRecipeTags(state.recipes, state.preferences.pinnedTags)
+					);
+					const { pinnedTags: _prevPinned, ...withoutPinned } = nextPreferences;
+					nextPreferences = normalizedPinned
+						? { ...withoutPinned, pinnedTags: normalizedPinned }
+						: withoutPinned;
+				}
 				if (incomingRatings !== undefined) {
 					let nextRatings = nextPreferences.ratings ? { ...nextPreferences.ratings } : undefined;
 					let recipesCloned = false;

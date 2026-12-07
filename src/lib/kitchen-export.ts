@@ -2,6 +2,7 @@ import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { createNewUserState } from '#lib/data.ts';
 import { MAX_RECIPES } from '#lib/domain.ts';
 import { sanitizeKitchenState as normalizeClientKitchenState } from '#lib/guest-storage.ts';
+import { normalizePinnedTags } from '#lib/recipe-draft.ts';
 import {
 	IDENTITY_MISMATCH_CODE,
 	identityHeaders,
@@ -216,12 +217,14 @@ function sanitizePreferences(preferences: Preferences): Preferences {
 			? preferences.chatgptAccountId.trim().slice(0, 100)
 			: undefined;
 	const isHostAccount = trimmedAccountId === HOST_CONNECTION_ID;
+	const pinnedTags = normalizePinnedTags(preferences.pinnedTags);
 	const sanitized: Preferences = {
 		diet: preferences.diet,
 		allergies: preferences.allergies,
 		maxTime: preferences.maxTime,
 		complexity: preferences.complexity,
 		...(Array.isArray(preferences.cuisines) ? { cuisines: [...preferences.cuisines] } : {}),
+		...(pinnedTags !== undefined ? { pinnedTags } : {}),
 		...(preferences.onboardingStatus === 'completed' || preferences.onboardingStatus === 'skipped'
 			? { onboardingStatus: preferences.onboardingStatus }
 			: {}),

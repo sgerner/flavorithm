@@ -48,17 +48,22 @@
 	import {
 		applyPastedIngredientLines,
 		applyPastedSteps,
+		buildDraftTagPickerOptions,
 		createDraftBaseline,
 		DRAFT_ADD_INGREDIENT_LABEL,
 		DRAFT_ADD_INGREDIENT_ROW_LABEL,
 		DRAFT_ADD_STEP_LABEL,
 		DRAFT_ADD_STEP_ROW_LABEL,
+		formatAddDraftTagLabel,
 		formatDraftQuantityInput,
+		formatRemoveDraftTagLabel,
 		insertDraftItem,
 		insertDraftStep,
 		isPublicHttpsUrl,
+		listSuggestedDraftTags,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
+		MAX_DRAFT_UI_TAGS,
 		MAX_RECIPE_SOURCE_NAME_LENGTH,
 		MAX_SERVINGS,
 		moveDraftItem,
@@ -69,8 +74,10 @@
 		removeDraftStep,
 		setDraftStepSection,
 		shouldOpenDraftNutrition,
+		toggleDraftTagList,
 		validateRecipeDraft
 	} from '#lib/recipe-draft.ts';
+	import SearchPicker from '#lib/components/SearchPicker.svelte';
 	import {
 		extractRecipeUrlFromText,
 		hasOnlyAttributedSourceUrl,
@@ -95,6 +102,7 @@
 		onedit,
 		scanBusy = false,
 		canUploadCover = false,
+		householdTags = [],
 		identity = null,
 		signedIn = canUploadCover || Boolean(owner && owner !== 'guest'),
 		close,
@@ -121,6 +129,7 @@
 		onedit?: () => void;
 		scanBusy?: boolean;
 		canUploadCover?: boolean;
+		householdTags?: string[];
 		identity?: TabIdentity | null;
 		signedIn?: boolean;
 		close?: () => void;
@@ -214,6 +223,20 @@
 				})
 			: emptyRecipeDraftValidation()
 	);
+	let parsedImportTags = $derived(parseDraftTags(tagsText, householdTags));
+	let importTagPickerOptions = $derived(
+		buildDraftTagPickerOptions(householdTags, parsedImportTags)
+	);
+	let suggestedImportTags = $derived(listSuggestedDraftTags(householdTags, parsedImportTags, 10));
+	function toggleImportTag(tag: string) {
+		confirmingAction = null;
+		const next = toggleDraftTagList(parsedImportTags, tag, householdTags);
+		updateTagsText(next.join(', '));
+	}
+	function handleImportTagPick(optionId: string) {
+		if (!optionId.startsWith('tag:')) return;
+		toggleImportTag(optionId.slice(4));
+	}
 	let promotingPhotoCover = $derived(
 		Boolean(
 			canUploadCover &&
@@ -381,7 +404,7 @@
 	function updateTagsText(raw: string) {
 		tagsText = raw;
 		if (session.draft) {
-			session.draft.tags = parseDraftTags(raw);
+			session.draft.tags = parseDraftTags(raw, householdTags);
 		}
 	}
 	function updateIngredientQuantity(index: number, raw: string) {
@@ -1215,7 +1238,8 @@
 		const validation = validateRecipeDraft(draft, {
 			baseline: targetSession.baseline,
 			assumptions: targetSession.assumptions.map((note) => note.trim()).filter(Boolean),
-			tagsText
+			tagsText,
+			existingTags: householdTags
 		});
 		if (!validation.ok) {
 			if (validation.nutritionInvalid) nutritionOpen = true;
@@ -1913,6 +1937,65 @@
 			disabled={draft.steps.length >= MAX_DRAFT_STEPS}
 			onclick={() => void addStep()}><Plus size={17} />Add step</button
 		>
+		<FormField
+			id="import-tags"
+			label="Tags"
+			help="Separate tags with commas (up to 30 tags), or pick from household tags below."
+			error={draftValidation.tags}
+		>
+			{#snippet children(field)}
+				<input
+					value={tagsText}
+					oninput={(event) => updateTagsText(event.currentTarget.value)}
+					maxlength="3029"
+					placeholder="weeknight, vegetarian"
+					{...field}
+				/>
+			{/snippet}
+		</FormField>
+		{#if importTagPickerOptions.length > 0 || parsedImportTags.length > 0}<div
+				class="draft-tag-assist"
+			>
+				{#if importTagPickerOptions.length > 0}<div class="draft-tag-picker">
+						<SearchPicker
+							id="import-tag-picker"
+							compact
+							queryMode
+							label="Search household tags"
+							placeholder="Search household tags…"
+							emptyMessage="No matching household tags. Type in Tags above to add a new one."
+							options={importTagPickerOptions}
+							onselect={handleImportTagPick}
+						/>
+					</div>{/if}
+				{#if parsedImportTags.length > 0}<div
+						class="draft-tag-chips"
+						role="group"
+						aria-label="Applied tags"
+					>
+						{#each parsedImportTags as tag (tag)}<button
+								type="button"
+								class="draft-tag-chip applied"
+								aria-label={formatRemoveDraftTagLabel(tag)}
+								onclick={() => toggleImportTag(tag)}
+								><span>{tag}</span><X size={13} aria-hidden="true" /></button
+							>{/each}
+					</div>{/if}
+				{#if suggestedImportTags.length > 0}<div
+						class="draft-tag-chips"
+						role="group"
+						aria-label="Suggested household tags"
+					>
+						{#each suggestedImportTags as tag (tag)}<button
+								type="button"
+								class="draft-tag-chip suggestion"
+								disabled={parsedImportTags.length >= MAX_DRAFT_UI_TAGS}
+								aria-label={formatAddDraftTagLabel(tag)}
+								onclick={() => toggleImportTag(tag)}
+								><Plus size={13} aria-hidden="true" /><span>{tag}</span></button
+							>{/each}
+					</div>{/if}
+			</div>{/if}
 		<details class="import-notes" bind:open={moreDetailsOpen}>
 			<summary>More recipe details</summary>
 			<FormField id="import-description" label="Description" error={draftValidation.description}>
@@ -1928,22 +2011,6 @@
 			<FormField id="import-difficulty" label="Difficulty" error={draftValidation.difficulty}>
 				{#snippet children(field)}
 					<input bind:value={draft.difficulty} maxlength="80" {...field} />
-				{/snippet}
-			</FormField>
-			<FormField
-				id="import-tags"
-				label="Tags"
-				help="Separate tags with commas (up to 30 tags)."
-				error={draftValidation.tags}
-			>
-				{#snippet children(field)}
-					<input
-						value={tagsText}
-						oninput={(event) => updateTagsText(event.currentTarget.value)}
-						maxlength="3029"
-						placeholder="weeknight, vegetarian"
-						{...field}
-					/>
 				{/snippet}
 			</FormField>
 			<div

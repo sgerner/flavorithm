@@ -4503,6 +4503,86 @@ test('note-only meals merge without orphanedMeal conflicts and retire synced pen
 	sync.releaseLease();
 });
 
+test('offline sync merges concurrent Recipe.tags and Preferences.pinnedTags via three-way set deltas and supports batch tag mergeKitchenUndo', async () => {
+	const { mergeKitchenUndo } = await import('../src/lib/client-workflows.ts');
+	const starter = createInitialState();
+	const base = createNewUserState();
+	base.recipes = [
+		{
+			...structuredClone(starter.recipes[0]!),
+			id: 'shared-dish',
+			saved: true,
+			sampleSaved: false,
+			tags: ['dinner', 'quick', 'summer']
+		},
+		{
+			...structuredClone(starter.recipes[1]!),
+			id: 'second-dish',
+			saved: true,
+			sampleSaved: false,
+			tags: ['comfort']
+		}
+	];
+	base.preferences.pinnedTags = ['dinner', 'quick'];
+
+	// Local removes 'quick' and adds 'weeknight' on shared-dish; pins 'weeknight' and unpins 'quick'
+	const local = structuredClone(base);
+	local.recipes[0]!.tags = ['dinner', 'summer', 'weeknight'];
+	local.preferences.pinnedTags = ['dinner', 'weeknight'];
+
+	// Remote concurrently removes 'summer' and adds 'vegetarian' on shared-dish; pins 'vegetarian'
+	const remote = structuredClone(base);
+	remote.recipes[0]!.tags = ['dinner', 'quick', 'vegetarian'];
+	remote.preferences.pinnedTags = ['dinner', 'quick', 'vegetarian'];
+
+	const merged = mergeKitchenStates(base, local, remote);
+	assert.equal(merged.conflicts.length, 0);
+	assert.deepEqual(merged.state.recipes[0]!.tags, ['dinner', 'vegetarian', 'weeknight']);
+	assert.deepEqual(merged.state.preferences.pinnedTags, ['dinner', 'vegetarian', 'weeknight']);
+	assert.equal(isStrictlyNormalizedKitchenState(merged.state), true);
+
+	// When both local and remote unpin all tags, pinnedTags is omitted (undefined) so jsonEqual holds
+	const unpinLocal = structuredClone(base);
+	delete unpinLocal.preferences.pinnedTags;
+	const unpinRemote = structuredClone(base);
+	delete unpinRemote.preferences.pinnedTags;
+	const unpinMerged = mergeKitchenStates(base, unpinLocal, unpinRemote);
+	assert.equal(unpinMerged.state.preferences.pinnedTags, undefined);
+	assert.equal('pinnedTags' in unpinMerged.state.preferences, false);
+	assert.equal(jsonEqual(unpinMerged.state, unpinRemote), true);
+
+	// Batch tag undo via mergeKitchenUndo reverts batch tag changes while preserving disjoint edits on untouched entities
+	const beforeBatch = structuredClone(base);
+	beforeBatch.recipes.push({
+		...structuredClone(starter.recipes[2]!),
+		id: 'untouched-dish',
+		saved: true,
+		sampleSaved: false,
+		tags: ['brunch']
+	});
+	const afterBatch = structuredClone(beforeBatch);
+	afterBatch.recipes[0]!.tags = ['dinner', 'quick', 'summer', 'batch-prep'];
+	afterBatch.recipes[1]!.tags = ['comfort', 'batch-prep'];
+
+	const withDisjointEdit = structuredClone(afterBatch);
+	withDisjointEdit.recipes[2]!.rating = 5;
+	withDisjointEdit.recipes[2]!.tags = ['brunch', 'weekend'];
+	withDisjointEdit.preferences.pinnedTags = ['dinner', 'quick', 'batch-prep'];
+
+	const undone = mergeKitchenUndo(afterBatch, beforeBatch, withDisjointEdit);
+	assert.ok(undone);
+	assert.deepEqual(undone.recipes[0]!.tags, ['dinner', 'quick', 'summer']);
+	assert.deepEqual(undone.recipes[1]!.tags, ['comfort']);
+	assert.deepEqual(undone.recipes[2]!.tags, ['brunch', 'weekend']);
+	assert.equal(undone.recipes[2]!.rating, 5);
+	assert.deepEqual(undone.preferences.pinnedTags, ['dinner', 'quick', 'batch-prep']);
+
+	// Subsequent edits to a touched recipe block mergeKitchenUndo rather than clobbering
+	const withTouchedConflict = structuredClone(afterBatch);
+	withTouchedConflict.recipes[0]!.tags = ['dinner', 'quick', 'summer', 'batch-prep', 'spicy'];
+	assert.equal(mergeKitchenUndo(afterBatch, beforeBatch, withTouchedConflict), null);
+});
+
 test('ShoppingItem.note normalizes trimmed notes up to 200 chars, omits empty keys on legacy rows, and merges cleanly across 3-way sync', () => {
 	const base = createNewUserState();
 	base.shopping = [

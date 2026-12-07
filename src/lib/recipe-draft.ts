@@ -273,15 +273,431 @@ export function isPublicHttpsUrl(value: string): boolean {
 	}
 }
 
-export function parseDraftTags(tagsText: string): string[] {
-	return [
-		...new Set(
-			tagsText
-				.split(',')
-				.map((tag) => tag.trim())
-				.filter(Boolean)
-		)
-	];
+const INVARIANT_SINGULAR_TAG_WORDS = new Set([
+	'asparagus',
+	'christmas',
+	'citrus',
+	'couscous',
+	'fries',
+	'grits',
+	'hummus',
+	'molasses',
+	'oats',
+	'series',
+	'species',
+	'swiss',
+	'tapas',
+	'texas'
+]);
+
+const IE_SINGULAR_TAG_STEMS = new Set([
+	'blondie',
+	'brownie',
+	'cookie',
+	'foodie',
+	'hoagie',
+	'pie',
+	'pierogie',
+	'smoothie',
+	'toastie',
+	'veggie'
+]);
+
+const VE_SINGULAR_TAG_STEMS = new Set(['chive', 'clove', 'olive', 'preserve']);
+
+function isTagSeparatorChar(code: number): boolean {
+	return (
+		code === 32 || // space
+		code === 9 || // \t
+		code === 10 || // \n
+		code === 13 || // \r
+		code === 45 || // -
+		code === 95 || // _
+		code === 0x2010 || // ‐
+		code === 0x2011 || // ‑
+		code === 0x2013 || // –
+		code === 0x2014 // —
+	);
+}
+
+function isAsciiLowerAlpha(word: string): boolean {
+	for (let i = 0; i < word.length; i += 1) {
+		const code = word.charCodeAt(i);
+		if (code < 97 || code > 122) return false;
+	}
+	return word.length > 0;
+}
+
+function singularizeTagToken(word: string): string {
+	if (word.length < 4 || !isAsciiLowerAlpha(word) || INVARIANT_SINGULAR_TAG_WORDS.has(word)) {
+		return word;
+	}
+	if (word.endsWith('s')) {
+		const withoutS = word.slice(0, -1);
+		if (IE_SINGULAR_TAG_STEMS.has(withoutS) || VE_SINGULAR_TAG_STEMS.has(withoutS)) {
+			return withoutS;
+		}
+	}
+	if (word.length >= 5 && word.endsWith('ies')) {
+		const pre = word.charCodeAt(word.length - 4);
+		const isVowel = pre === 97 || pre === 101 || pre === 105 || pre === 111 || pre === 117;
+		if (!isVowel) {
+			return `${word.slice(0, -3)}y`;
+		}
+	}
+	if (
+		word.length >= 5 &&
+		(word.endsWith('ches') ||
+			word.endsWith('shes') ||
+			word.endsWith('xes') ||
+			word.endsWith('zes') ||
+			word.endsWith('sses') ||
+			word.endsWith('oes'))
+	) {
+		return word.slice(0, -2);
+	}
+	if (word.length >= 5 && word.endsWith('ves')) {
+		return `${word.slice(0, -3)}f`;
+	}
+	if (word.endsWith('s') && !word.endsWith('ss') && !word.endsWith('us') && !word.endsWith('is')) {
+		return word.slice(0, -1);
+	}
+	return word;
+}
+
+export function normalizeRecipeTagLabel(rawValue: string): string {
+	const trimmed = rawValue.trim();
+	if (!trimmed) return '';
+	let out = '';
+	let prevSpace = false;
+	for (let i = 0; i < trimmed.length; i += 1) {
+		const ch = trimmed[i]!;
+		const code = ch.charCodeAt(0);
+		if (code === 32 || code === 9 || code === 10 || code === 13) {
+			if (!prevSpace) {
+				out += ' ';
+				prevSpace = true;
+			}
+		} else {
+			out += ch;
+			prevSpace = false;
+		}
+	}
+	return out;
+}
+
+export function normalizeRecipeTagMatchKey(rawValue: string): string {
+	const lowered = rawValue.trim().toLowerCase();
+	if (!lowered) return '';
+	const tokens: string[] = [];
+	let current = '';
+	for (let i = 0; i < lowered.length; i += 1) {
+		const code = lowered.charCodeAt(i);
+		if (isTagSeparatorChar(code)) {
+			if (current) {
+				tokens.push(singularizeTagToken(current));
+				current = '';
+			}
+		} else {
+			current += lowered[i];
+		}
+	}
+	if (current) {
+		tokens.push(singularizeTagToken(current));
+	}
+	return tokens.join(' ');
+}
+
+export function resolveCanonicalRecipeTag(rawTag: string, existingTags?: Iterable<string>): string {
+	const label = normalizeRecipeTagLabel(rawTag);
+	if (!label) return '';
+	if (!existingTags) return label;
+	const exactLower = label.toLowerCase();
+	const matchKey = normalizeRecipeTagMatchKey(label);
+	if (!matchKey) return label;
+	let variantMatch = '';
+	for (const candidateRaw of existingTags) {
+		if (typeof candidateRaw !== 'string') continue;
+		const candidate = normalizeRecipeTagLabel(candidateRaw);
+		if (!candidate) continue;
+		if (candidate.toLowerCase() === exactLower) {
+			return candidate;
+		}
+		if (!variantMatch && normalizeRecipeTagMatchKey(candidate) === matchKey) {
+			variantMatch = candidate;
+		}
+	}
+	return variantMatch || label;
+}
+
+export function canonicalizeRecipeTagList(
+	rawTags: Iterable<string>,
+	existingTags?: Iterable<string>,
+	maxCount?: number
+): string[] {
+	const existingList = existingTags ? Array.from(existingTags) : undefined;
+	const seen = new Set<string>();
+	const result: string[] = [];
+	for (const raw of rawTags) {
+		if (typeof raw !== 'string') continue;
+		const resolved = resolveCanonicalRecipeTag(raw, existingList);
+		if (!resolved) continue;
+		const key = normalizeRecipeTagMatchKey(resolved) || resolved.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		result.push(resolved);
+		if (maxCount !== undefined && result.length >= maxCount) break;
+	}
+	return result;
+}
+
+export const MAX_DRAFT_UI_TAGS = 30;
+export const MAX_DRAFT_TAG_LENGTH = 100;
+
+export function parseDraftTags(tagsText: string, existingTags?: Iterable<string>): string[] {
+	return canonicalizeRecipeTagList(tagsText.split(','), existingTags);
+}
+
+export type DraftTagPickerOption = {
+	id: string;
+	label: string;
+	detail: string;
+	searchText: string;
+	selected: boolean;
+	disabled?: boolean;
+};
+
+export function buildDraftTagPickerOptions(
+	availableTags: readonly string[],
+	selectedTags: readonly string[],
+	maxTags = MAX_DRAFT_UI_TAGS
+): DraftTagPickerOption[] {
+	const existingList = [...availableTags, ...selectedTags];
+	const merged = canonicalizeRecipeTagList([...selectedTags, ...availableTags], existingList);
+	const selectedKeys = new Set(
+		selectedTags
+			.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeTagLabel(tag).toLowerCase())
+			.filter(Boolean)
+	);
+	const atCap = selectedKeys.size >= maxTags;
+	return merged
+		.sort((a, b) => {
+			const aSel = selectedKeys.has(normalizeRecipeTagMatchKey(a) || a.toLowerCase()) ? 0 : 1;
+			const bSel = selectedKeys.has(normalizeRecipeTagMatchKey(b) || b.toLowerCase()) ? 0 : 1;
+			return aSel - bSel || a.localeCompare(b, undefined, { sensitivity: 'base' });
+		})
+		.map((label) => {
+			const matchKey = normalizeRecipeTagMatchKey(label) || label.toLowerCase();
+			const selected = selectedKeys.has(matchKey);
+			const disabled = !selected && atCap;
+			return {
+				id: `tag:${label}`,
+				label,
+				detail: selected
+					? 'Applied · select to remove'
+					: disabled
+						? `Limit ${maxTags} tags`
+						: 'Household tag',
+				searchText: `${label} ${matchKey}`,
+				selected,
+				...(disabled ? { disabled: true } : {})
+			};
+		});
+}
+
+export function toggleDraftTagList(
+	currentTags: readonly string[],
+	rawTag: string,
+	existingTags?: Iterable<string>,
+	maxTags = MAX_DRAFT_UI_TAGS
+): string[] {
+	const existingList = [...(existingTags ?? []), ...currentTags];
+	const normalizedCurrent = canonicalizeRecipeTagList(currentTags, existingList, maxTags);
+	const candidate = resolveCanonicalRecipeTag(
+		normalizeRecipeTagLabel(rawTag).slice(0, MAX_DRAFT_TAG_LENGTH),
+		existingList
+	);
+	if (!candidate) return normalizedCurrent;
+	const targetKey = normalizeRecipeTagMatchKey(candidate) || candidate.toLowerCase();
+	const exists = normalizedCurrent.some(
+		(entry) => (normalizeRecipeTagMatchKey(entry) || entry.toLowerCase()) === targetKey
+	);
+	if (exists) {
+		return normalizedCurrent.filter(
+			(entry) => (normalizeRecipeTagMatchKey(entry) || entry.toLowerCase()) !== targetKey
+		);
+	}
+	if (normalizedCurrent.length >= maxTags) return normalizedCurrent;
+	return [...normalizedCurrent, candidate];
+}
+
+export function listSuggestedDraftTags(
+	availableTags: readonly string[],
+	selectedTags: readonly string[],
+	limit = 12
+): string[] {
+	const selectedKeys = new Set(
+		selectedTags
+			.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeTagLabel(tag).toLowerCase())
+			.filter(Boolean)
+	);
+	const canonicalAvailable = canonicalizeRecipeTagList(availableTags, availableTags).sort((a, b) =>
+		a.localeCompare(b, undefined, { sensitivity: 'base' })
+	);
+	const suggestions: string[] = [];
+	for (const tag of canonicalAvailable) {
+		const key = normalizeRecipeTagMatchKey(tag) || tag.toLowerCase();
+		if (selectedKeys.has(key)) continue;
+		suggestions.push(tag);
+		if (suggestions.length >= limit) break;
+	}
+	return suggestions;
+}
+
+export function formatRemoveDraftTagLabel(tag: string): string {
+	return prefixSafeLabel(tag, 'remove tag');
+}
+
+export function formatAddDraftTagLabel(tag: string): string {
+	return prefixSafeLabel(tag, 'add tag');
+}
+
+export const MAX_PINNED_TAGS = 24;
+export const MAX_PINNED_TAG_LENGTH = 60;
+export const MAX_RECIPE_UI_TAGS = MAX_DRAFT_UI_TAGS;
+export const MAX_RECIPE_TAG_LENGTH = MAX_DRAFT_TAG_LENGTH;
+
+export function prefersCanonicalTagLabel(currentLabel: string, candidateLabel: string): boolean {
+	const currentLower = currentLabel.toLowerCase();
+	const candidateLower = candidateLabel.toLowerCase();
+	if (currentLower === candidateLower) return false;
+	const matchKey = normalizeRecipeTagMatchKey(currentLabel);
+	const currentNormalized = currentLower.replace(/[-_–—]+/g, ' ').trim();
+	const candidateNormalized = candidateLower.replace(/[-_–—]+/g, ' ').trim();
+	return candidateNormalized === matchKey && currentNormalized !== matchKey;
+}
+
+export function collectHouseholdRecipeTags(
+	recipes: readonly Recipe[],
+	pinnedTags?: readonly string[]
+): string[] {
+	const byMatchKey = new Map<string, string>();
+	const recordTag = (rawTag: string, allowSingularUpgrade: boolean) => {
+		const label = normalizeRecipeTagLabel(rawTag);
+		if (!label || label.length > MAX_RECIPE_TAG_LENGTH) return;
+		const matchKey = normalizeRecipeTagMatchKey(label) || label.toLowerCase();
+		const existing = byMatchKey.get(matchKey);
+		if (!existing) {
+			byMatchKey.set(matchKey, label);
+		} else if (allowSingularUpgrade && prefersCanonicalTagLabel(existing, label)) {
+			byMatchKey.set(matchKey, label);
+		}
+	};
+	for (const recipe of recipes) {
+		if (!recipe.saved) continue;
+		for (const tag of recipe.tags ?? []) recordTag(tag, true);
+	}
+	for (const tag of pinnedTags ?? []) {
+		recordTag(tag, false);
+	}
+	for (const recipe of recipes) {
+		if (recipe.saved) continue;
+		for (const tag of recipe.tags ?? []) recordTag(tag, true);
+	}
+	return Array.from(byMatchKey.values()).sort((a, b) =>
+		a.localeCompare(b, undefined, { sensitivity: 'base' })
+	);
+}
+
+export function normalizePinnedTags(
+	rawTags: unknown,
+	existingTags?: Iterable<string>
+): string[] | undefined {
+	if (!Array.isArray(rawTags)) return undefined;
+	const existingList = existingTags ? Array.from(existingTags) : undefined;
+	const seen = new Set<string>();
+	const normalized: string[] = [];
+	for (const entry of rawTags) {
+		if (typeof entry !== 'string') continue;
+		const trimmed = normalizeRecipeTagLabel(entry);
+		if (!trimmed || trimmed.length > MAX_PINNED_TAG_LENGTH) continue;
+		const resolvedCandidate = existingList
+			? resolveCanonicalRecipeTag(trimmed, existingList)
+			: trimmed;
+		const resolved =
+			resolvedCandidate.length >= 1 && resolvedCandidate.length <= MAX_PINNED_TAG_LENGTH
+				? resolvedCandidate
+				: trimmed;
+		const matchKey = normalizeRecipeTagMatchKey(resolved) || resolved.toLowerCase();
+		if (seen.has(matchKey)) continue;
+		seen.add(matchKey);
+		normalized.push(resolved);
+		if (normalized.length >= MAX_PINNED_TAGS) break;
+	}
+	return normalized.length > 0 ? normalized : undefined;
+}
+
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i += 1) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
+
+export function applyBatchRecipeTagChanges(
+	recipes: readonly Recipe[],
+	targetIds: Iterable<string>,
+	delta: { addTags?: readonly string[]; removeTags?: readonly string[] },
+	existingTags?: Iterable<string>,
+	maxTags = MAX_RECIPE_UI_TAGS
+): { recipes: Recipe[]; updatedCount: number } {
+	const idSet = new Set(targetIds);
+	if (idSet.size === 0) return { recipes: [...recipes], updatedCount: 0 };
+	const existingList = existingTags
+		? Array.from(existingTags)
+		: collectHouseholdRecipeTags(recipes);
+	const canonicalAdditions = canonicalizeRecipeTagList(
+		(delta.addTags ?? [])
+			.map((tag) => normalizeRecipeTagLabel(tag))
+			.filter((tag) => tag.length >= 1 && tag.length <= MAX_RECIPE_TAG_LENGTH),
+		existingList,
+		maxTags
+	);
+	const removeKeys = new Set(
+		(delta.removeTags ?? [])
+			.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeTagLabel(tag).toLowerCase())
+			.filter(Boolean)
+	);
+	for (const added of canonicalAdditions) {
+		removeKeys.delete(normalizeRecipeTagMatchKey(added) || added.toLowerCase());
+	}
+	if (canonicalAdditions.length === 0 && removeKeys.size === 0) {
+		return { recipes: [...recipes], updatedCount: 0 };
+	}
+	let updatedCount = 0;
+	const nextRecipes = recipes.map((recipe) => {
+		if (!idSet.has(recipe.id)) return recipe;
+		const retained = (recipe.tags ?? []).filter((tag) => {
+			const key = normalizeRecipeTagMatchKey(tag) || normalizeRecipeTagLabel(tag).toLowerCase();
+			return Boolean(key) && !removeKeys.has(key);
+		});
+		const mergedTags = canonicalizeRecipeTagList(
+			[...retained, ...canonicalAdditions],
+			[...retained, ...existingList],
+			Math.min(100, Math.max(maxTags, retained.length))
+		);
+		if (sameStringList(recipe.tags ?? [], mergedTags)) return recipe;
+		updatedCount += 1;
+		return {
+			...recipe,
+			tags: mergedTags
+		};
+	});
+	return {
+		recipes: updatedCount > 0 ? nextRecipes : [...recipes],
+		updatedCount
+	};
 }
 
 const QUANTITY_INPUT_CHARS = /^[\d\s./⁄\-¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]+$/;
@@ -890,6 +1306,7 @@ export function validateRecipeDraft(
 		baseline?: RecipeDraftBaseline | null;
 		assumptions?: string[];
 		tagsText?: string;
+		existingTags?: Iterable<string>;
 	}
 ): DraftValidationResult {
 	const title = typeof draft.title === 'string' ? draft.title.trim() : '';
@@ -897,13 +1314,9 @@ export function validateRecipeDraft(
 	const source = typeof draft.source === 'string' ? draft.source.trim() : '';
 	const tags =
 		options?.tagsText !== undefined
-			? parseDraftTags(options.tagsText)
+			? parseDraftTags(options.tagsText, options.existingTags)
 			: Array.isArray(draft.tags)
-				? [
-						...new Set(
-							draft.tags.map((tag) => (typeof tag === 'string' ? tag.trim() : '')).filter(Boolean)
-						)
-					]
+				? canonicalizeRecipeTagList(draft.tags, options?.existingTags)
 				: [];
 	const ingredients = Array.isArray(draft.ingredients)
 		? normalizeDraftIngredients(draft.ingredients)

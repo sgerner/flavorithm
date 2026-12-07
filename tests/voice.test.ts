@@ -1795,6 +1795,7 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 	baseMods['#lib/recipe-cover.ts'] = coverMod;
 	baseMods['#lib/recipe-draft.ts'] = recipeDraftMod;
 	baseMods['#lib/recipe-scraper.ts'] = scraperMod;
+	baseMods['#lib/components/SearchPicker.svelte'] = noopComponentModule;
 	const RecipeImportSsr = compileSsr('src/lib/components/RecipeImport.svelte', baseMods);
 
 	const liveDictationHtml = render(RecipeImportSsr, {
