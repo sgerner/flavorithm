@@ -76,6 +76,7 @@ export type ShoppingItem = {
 	quantity: number;
 	unit: string;
 	checked: boolean;
+	note?: string;
 	category?: string;
 	sourceKey?: string;
 	requirementKey?: string;

@@ -1687,9 +1687,11 @@ function formatCommandDetail(
 					lookup.deletedShopping
 				);
 				const verb = exists ? 'Update shopping item' : 'Add shopping item';
+				const noteText = item.note ? cleanInline(item.note) : '';
 				return [
 					`${verb}: ${cleanInline(item.name)}`,
 					cleanInline(`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`),
+					noteText,
 					item.checked ? 'purchased' : ''
 				]
 					.filter(Boolean)
@@ -1903,10 +1905,17 @@ function describe(
 				lookup.proposedShopping,
 				lookup.deletedShopping
 			);
+			const noteText = item.note ? cleanInline(item.note) : '';
 			return {
 				label: exists ? 'Update item' : 'Add item',
 				title: item.name,
-				summary: `Shopping list · ${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`
+				summary: [
+					'Shopping list',
+					`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`,
+					noteText
+				]
+					.filter(Boolean)
+					.join(' · ')
 			};
 		}
 		case 'shopping.delete': {

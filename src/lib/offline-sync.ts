@@ -3773,6 +3773,27 @@ function mergeKitchenStatesDetailed(
 			const localItem = mine as ShoppingItem | undefined;
 			const remoteItem = theirs as ShoppingItem | undefined;
 			if (equal(localItem, remoteItem)) return localItem;
+			const withShoppingNote = (target: ShoppingItem, note: string | undefined): ShoppingItem => {
+				if (target.note === note) return target;
+				const copy: ShoppingItem = { ...target };
+				if (note !== undefined && note.length > 0) copy.note = note;
+				else delete copy.note;
+				return copy;
+			};
+			const onlyShoppingNoteChanged = (prev: ShoppingItem, next: ShoppingItem): boolean =>
+				!equal(prev.note, next.note) && equal(withShoppingNote(next, prev.note), prev);
+			const mergeDisjointNoteOnto = (
+				winner: ShoppingItem | undefined
+			): ShoppingItem | undefined => {
+				if (!winner || !oldItem || !localItem || !remoteItem) return winner;
+				if (!equal(localItem.note, oldItem.note) && equal(remoteItem.note, oldItem.note)) {
+					return withShoppingNote(winner, localItem.note);
+				}
+				if (!equal(remoteItem.note, oldItem.note) && equal(localItem.note, oldItem.note)) {
+					return withShoppingNote(winner, remoteItem.note);
+				}
+				return winner;
+			};
 			if (!oldItem?.checked) {
 				if (localItem?.checked && isMealPlanScopeKey(localItem.sourceKey)) {
 					if (equal(remoteItem, oldItem)) return localItem;
@@ -3781,19 +3802,27 @@ function mergeKitchenStatesDetailed(
 						(!remoteItem.checked && remoteItem.sourceKey === localItem.sourceKey)
 					) {
 						refreshedMealPlanScopes.set(localItem.sourceKey, 'remote');
-						return localItem;
+						return mergeDisjointNoteOnto(localItem);
 					}
 				}
 				if (remoteItem?.checked && isMealPlanScopeKey(remoteItem.sourceKey)) {
 					if (equal(localItem, oldItem)) return remoteItem;
 					if (!localItem || (!localItem.checked && localItem.sourceKey === remoteItem.sourceKey)) {
 						refreshedMealPlanScopes.set(remoteItem.sourceKey, 'local');
-						return remoteItem;
+						return mergeDisjointNoteOnto(remoteItem);
 					}
 				}
 			}
 			if (equal(localItem, oldItem)) return remoteItem;
 			if (equal(remoteItem, oldItem)) return localItem;
+			if (oldItem && localItem && remoteItem) {
+				if (onlyShoppingNoteChanged(oldItem, localItem) && equal(remoteItem.note, oldItem.note)) {
+					return withShoppingNote(remoteItem, localItem.note);
+				}
+				if (onlyShoppingNoteChanged(oldItem, remoteItem) && equal(localItem.note, oldItem.note)) {
+					return withShoppingNote(localItem, remoteItem.note);
+				}
+			}
 			if (
 				getPlanningInputsChanged() &&
 				!oldItem?.checked &&
@@ -3814,10 +3843,12 @@ function mergeKitchenStatesDetailed(
 					getLocalMealsChanged() || getLocalPantryChanged() || getLocalRecipesChanged();
 				const remotePlanningChanged =
 					getRemoteMealsChanged() || getRemotePantryChanged() || getRemoteRecipesChanged();
-				if (localCustomized && !remoteCustomized && remotePlanningChanged) return localItem;
-				if (remoteCustomized && !localCustomized && localPlanningChanged) return remoteItem;
+				if (localCustomized && !remoteCustomized && remotePlanningChanged)
+					return mergeDisjointNoteOnto(localItem);
+				if (remoteCustomized && !localCustomized && localPlanningChanged)
+					return mergeDisjointNoteOnto(remoteItem);
 				if (!localCustomized && !remoteCustomized) {
-					return prefer === 'local' ? localItem : (remoteItem ?? localItem);
+					return mergeDisjointNoteOnto(prefer === 'local' ? localItem : (remoteItem ?? localItem));
 				}
 			}
 			return conflict(path, segments, localItem, remoteItem);

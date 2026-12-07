@@ -154,3 +154,63 @@ export function shoppingRowLabels(
 
 	return map;
 }
+
+export interface ShoppingNoteLabelInput extends ShoppingRowLabelInput {
+	hasNote?: boolean;
+	editingNote?: boolean;
+}
+
+export interface ShoppingNoteLabels {
+	noteToggle?: string;
+	noteInput: string;
+	noteSave?: string;
+	noteClear?: string;
+}
+
+/**
+ * Builds disambiguated, prefix-safe ARIA labels for inline shopper note controls (`Add note`,
+ * `Edit note`, `Shopper note for …`, `Save`, and `Clear`), skipping hidden controls on rows
+ * currently in full edit or note-edit mode so sibling ordinals stay contiguous and unique.
+ */
+export function shoppingNoteLabels(
+	rows: ReadonlyArray<ShoppingNoteLabelInput>
+): Map<string, ShoppingNoteLabels> {
+	const disambiguateAddNote = createLabelDisambiguator();
+	const disambiguateEditNote = createLabelDisambiguator();
+	const disambiguateNoteInput = createLabelDisambiguator();
+	const disambiguateNoteSave = createLabelDisambiguator();
+	const disambiguateNoteClear = createLabelDisambiguator();
+	const map = new Map<string, ShoppingNoteLabels>();
+
+	for (const row of rows) {
+		const name = normalizeLabelPart(row.name) || 'shopping item';
+		const source = normalizeLabelPart(row.source);
+		const cleanQuantity = normalizeLabelPart(row.quantity);
+		const cleanUnit = normalizeLabelPart(row.unit);
+		const amount =
+			cleanQuantity && cleanUnit ? `${cleanQuantity} ${cleanUnit}` : cleanQuantity || cleanUnit;
+		const editing = Boolean(row.editing);
+		const editingNote = !editing && Boolean(row.editingNote);
+		const hasNote = Boolean(row.hasNote);
+
+		const noteToggle =
+			editing || editingNote
+				? undefined
+				: hasNote
+					? disambiguateEditNote(prefixSafeLabel('Edit note', name, source, amount))
+					: disambiguateAddNote(prefixSafeLabel('Add note', name, source, amount));
+
+		map.set(row.id, {
+			noteToggle,
+			noteInput: disambiguateNoteInput(prefixSafeLabel('Shopper note for', name, source, amount)),
+			noteSave: editingNote
+				? disambiguateNoteSave(prefixSafeLabel('Save', `note for ${name}`, source, amount))
+				: undefined,
+			noteClear: editingNote
+				? disambiguateNoteClear(prefixSafeLabel('Clear', `note for ${name}`, source, amount))
+				: undefined
+		});
+	}
+
+	return map;
+}
