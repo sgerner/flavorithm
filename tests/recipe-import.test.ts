@@ -7026,6 +7026,53 @@ test('importRecipeFromUrl preserves structured sourceName across JSON-LD, @graph
 	assert.ok((longCreditDraft.recipe.sourceName?.length ?? 0) <= 200);
 	assert.ok(!longCreditDraft.recipe.sourceName?.endsWith('·'));
 
+	// 4b. Repeated middle-dot separators trim cleanly in linear time without regex backtracking.
+	const repeatedSeparatorAuthor = `Chef Name ${'· '.repeat(60)}`;
+	const repeatedSeparatorHtml = `<!doctype html><html><head>
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Repeated Separator Soup',
+			author: repeatedSeparatorAuthor,
+			recipeYield: '4 servings',
+			totalTime: 'PT20M',
+			recipeIngredient: ['2 cups broth', '1 carrot'],
+			recipeInstructions: ['Simmer until tender.']
+		})}</script>
+	</head><body></body></html>`;
+	const repeatedSeparatorDraft = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/repeated-separator-soup' },
+		async () =>
+			new Response(repeatedSeparatorHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.equal(repeatedSeparatorDraft.recipe.sourceName, 'Chef Name');
+
+	const backtrackingAuthor = `${'·'}${' ·'.repeat(35)} Kitchen`;
+	const backtrackingHtml = `<!doctype html><html><head>
+		<script type="application/ld+json">${JSON.stringify({
+			'@context': 'https://schema.org',
+			'@type': 'Recipe',
+			name: 'Backtracking Check Soup',
+			author: backtrackingAuthor,
+			recipeYield: '4 servings',
+			totalTime: 'PT20M',
+			recipeIngredient: ['2 cups broth', '1 carrot'],
+			recipeInstructions: ['Simmer until tender.']
+		})}</script>
+	</head><body></body></html>`;
+	const backtrackingDraft = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/backtracking-check-soup' },
+		async () =>
+			new Response(backtrackingHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html' }
+			})
+	);
+	assert.equal(backtrackingDraft.recipe.sourceName, backtrackingAuthor);
+
 	// 5. Microdata visible text for <a itemprop="author"> and nested Organization publisher without itemprop="name".
 	const microdataHtml = `<!doctype html><html><head></head><body>
 		<article itemscope itemtype="https://schema.org/Recipe">

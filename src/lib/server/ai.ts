@@ -4613,6 +4613,19 @@ function extractStructuredAttribution(
 	};
 }
 
+function trimTrailingSourceSeparators(value: string): string {
+	let end = value.length;
+	while (end > 0) {
+		const ch = value[end - 1];
+		if (ch === '·' || /\s/.test(ch)) {
+			end -= 1;
+		} else {
+			break;
+		}
+	}
+	return value.slice(0, end);
+}
+
 function resolveStructuredSourceName(
 	attribution: StructuredRecipeAttribution | undefined,
 	siteName = ''
@@ -4638,11 +4651,7 @@ function resolveStructuredSourceName(
 	let result = '';
 	for (const part of uniqueParts) {
 		if (!result) {
-			result = part
-				.slice(0, MAX_SOURCE_NAME_LENGTH)
-				.trim()
-				.replace(/(?:\s*·\s*)+$/, '')
-				.trim();
+			result = trimTrailingSourceSeparators(part.slice(0, MAX_SOURCE_NAME_LENGTH).trim());
 			continue;
 		}
 		if (result.length + SOURCE_NAME_SEPARATOR.length + part.length <= MAX_SOURCE_NAME_LENGTH) {
