@@ -30,18 +30,23 @@
 		DRAFT_ADD_INGREDIENT_ROW_LABEL,
 		DRAFT_ADD_STEP_LABEL,
 		DRAFT_ADD_STEP_ROW_LABEL,
+		MAX_DRAFT_INGREDIENTS,
+		MAX_DRAFT_STEPS,
+		MAX_DRAFT_UI_TAGS,
 		applyPastedIngredientLines,
 		applyPastedSteps,
+		buildDraftTagPickerOptions,
 		createDraftTimeSyncState,
+		formatAddDraftTagLabel,
 		formatAutoSyncedTotalTimeHelp,
 		formatDraftQuantityInput,
 		formatDurationMinutes,
+		formatRemoveDraftTagLabel,
 		hasRecipeEditorChanges,
 		insertDraftItem,
 		insertDraftStep,
 		isValidNutrition,
-		MAX_DRAFT_INGREDIENTS,
-		MAX_DRAFT_STEPS,
+		listSuggestedDraftTags,
 		moveDraftItem,
 		moveDraftStep,
 		normalizeDraftIngredients,
@@ -52,8 +57,10 @@
 		recordManualDraftTotalTime,
 		removeDraftStep,
 		setDraftStepSection,
-		syncDraftTimeFromSubTimes
+		syncDraftTimeFromSubTimes,
+		toggleDraftTagList
 	} from '#lib/recipe-draft.ts';
+	import SearchPicker from '#lib/components/SearchPicker.svelte';
 	import { ArrowDown, ArrowUp, Check, Plus, X } from '@lucide/svelte';
 	import type { Recipe } from '#lib/types.ts';
 	import FormField from './FormField.svelte';
@@ -62,6 +69,7 @@
 		liveRecipe = recipe,
 		mode = 'edit',
 		canUploadCover = false,
+		householdTags = [],
 		identity = null,
 		returnFocus,
 		fallbackFocus,
@@ -72,6 +80,7 @@
 		liveRecipe?: Recipe | null;
 		mode?: 'create' | 'edit';
 		canUploadCover?: boolean;
+		householdTags?: string[];
 		identity?: TabIdentity | null;
 		returnFocus?: FocusTrapOptions['returnFocus'];
 		fallbackFocus?: FocusTrapOptions['fallbackFocus'];
@@ -303,6 +312,20 @@
 				})
 			: emptyRecipeDraftValidation()
 	);
+	let parsedEditorTags = $derived(parseDraftTags(tagsText, householdTags));
+	let editorTagPickerOptions = $derived(
+		buildDraftTagPickerOptions(householdTags, parsedEditorTags)
+	);
+	let suggestedEditorTags = $derived(listSuggestedDraftTags(householdTags, parsedEditorTags, 10));
+	function toggleEditorTag(tag: string) {
+		confirmingDiscard = false;
+		const next = toggleDraftTagList(parsedEditorTags, tag, householdTags);
+		tagsText = next.join(', ');
+	}
+	function handleEditorTagPick(optionId: string) {
+		if (!optionId.startsWith('tag:')) return;
+		toggleEditorTag(optionId.slice(4));
+	}
 	function scrollAndFocus(row: HTMLElement | undefined, control: HTMLElement | null | undefined) {
 		row?.scrollIntoView({ block: 'nearest' });
 		control?.scrollIntoView({ block: 'nearest' });
@@ -673,7 +696,7 @@
 		}
 		submitted = false;
 		const title = draft.title.trim();
-		const tags = parseDraftTags(tagsText);
+		const tags = parseDraftTags(tagsText, householdTags);
 		const ingredients = normalizeDraftIngredients(draft.ingredients);
 		const { steps, stepSections } = normalizeDraftStepsAndSections(draft.steps, draft.stepSections);
 		const image = draft.image.trim();
@@ -1012,7 +1035,7 @@
 				id="editor-tags"
 				class="full-field"
 				label="Tags"
-				help="Separate tags with commas (up to 30 tags)."
+				help="Separate tags with commas (up to 30 tags), or pick from household tags below."
 				error={validation.tags}
 			>
 				{#snippet children(field)}
@@ -1024,6 +1047,49 @@
 					/>
 				{/snippet}
 			</FormField>
+			{#if editorTagPickerOptions.length > 0 || parsedEditorTags.length > 0}<div
+					class="full-field draft-tag-assist"
+				>
+					{#if editorTagPickerOptions.length > 0}<div class="draft-tag-picker">
+							<SearchPicker
+								id="editor-tag-picker"
+								compact
+								queryMode
+								label="Search household tags"
+								placeholder="Search household tags…"
+								emptyMessage="No matching household tags. Type in Tags above to add a new one."
+								options={editorTagPickerOptions}
+								onselect={handleEditorTagPick}
+							/>
+						</div>{/if}
+					{#if parsedEditorTags.length > 0}<div
+							class="draft-tag-chips"
+							role="group"
+							aria-label="Applied tags"
+						>
+							{#each parsedEditorTags as tag (tag)}<button
+									type="button"
+									class="draft-tag-chip applied"
+									aria-label={formatRemoveDraftTagLabel(tag)}
+									onclick={() => toggleEditorTag(tag)}
+									><span>{tag}</span><X size={13} aria-hidden="true" /></button
+								>{/each}
+						</div>{/if}
+					{#if suggestedEditorTags.length > 0}<div
+							class="draft-tag-chips"
+							role="group"
+							aria-label="Suggested household tags"
+						>
+							{#each suggestedEditorTags as tag (tag)}<button
+									type="button"
+									class="draft-tag-chip suggestion"
+									disabled={parsedEditorTags.length >= MAX_DRAFT_UI_TAGS}
+									aria-label={formatAddDraftTagLabel(tag)}
+									onclick={() => toggleEditorTag(tag)}
+									><Plus size={13} aria-hidden="true" /><span>{tag}</span></button
+								>{/each}
+						</div>{/if}
+				</div>{/if}
 		</div>
 		<div class="draft-section-heading">
 			<h3>Ingredients</h3>

@@ -1,5 +1,6 @@
-import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { createNewUserState } from '#lib/data.ts';
+import { MAX_RECIPES } from '#lib/domain.ts';
+import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import {
 	IDENTITY_MISMATCH_CODE,
 	identityHeaders,
@@ -8,6 +9,7 @@ import {
 } from '#lib/identity-headers.ts';
 import {
 	clearDetachedHouseholdRecovery,
+	equalKitchenStates,
 	mergeKitchenStates,
 	mergePendingKitchenJournal,
 	readDetachedHouseholdRecovery,
@@ -17,9 +19,10 @@ import {
 	type PendingKitchen,
 	type QuarantinedJournalEntry
 } from '#lib/offline-sync.ts';
-import type { AppState, Preferences, User } from '#lib/types.ts';
+import { appStateSchema } from '#lib/state-schema.ts';
+import type { AppState, Preferences, Recipe, User } from '#lib/types.ts';
 
-export { clearDetachedHouseholdRecovery, type DetachedHouseholdRecovery };
+export { clearDetachedHouseholdRecovery, sanitizeKitchenState, type DetachedHouseholdRecovery };
 
 type StorageReader = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> &
 	Partial<Pick<Storage, 'key' | 'length'>>;
@@ -84,8 +87,49 @@ export type KitchenExportResult = {
 };
 
 export const KITCHEN_EXPORT_FILENAME = 'flavorithm-kitchen.json';
+export const SERVER_EXPORT_FILENAME = 'flavorithm-data.json';
 export const ACCOUNT_EXPORT_TIMEOUT_MS = 30_000;
 export const ACCOUNT_EXPORT_MAX_ATTEMPTS = 2;
+export const MAX_BACKUP_FILE_BYTES = 5_000_000;
+export const MAX_STATE_PAYLOAD_BYTES = 1_000_000;
+const MAX_COLLECTION_ITEMS = 1_000;
+const MAX_ALLERGIES_LENGTH = 2_000;
+
+export type KitchenBackupFormat = 'kitchen-archive' | 'server-export';
+
+export type KitchenBackupErrorReason =
+	'invalid-json' | 'unsupported-format' | 'oversized' | 'invalid-state';
+
+export type ParsedKitchenBackup =
+	| {
+			ok: true;
+			format: KitchenBackupFormat;
+			exportedAt: string;
+			source?: KitchenExportSource;
+			hasPendingChanges?: boolean;
+			user?: User;
+			state: AppState;
+	  }
+	| {
+			ok: false;
+			reason: KitchenBackupErrorReason;
+			error: string;
+	  };
+
+export type KitchenBackupImportMode = 'merge' | 'replace';
+
+export type PreparedKitchenBackupImport =
+	| {
+			ok: true;
+			mode: KitchenBackupImportMode;
+			state: AppState;
+			summary: string;
+	  }
+	| {
+			ok: false;
+			reason: 'oversized' | 'invalid-state';
+			error: string;
+	  };
 
 function isRecordObject(value: unknown): value is Record<string, unknown> {
 	return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -121,31 +165,6 @@ function isValidAppState(value: unknown): value is AppState {
 	);
 }
 
-function deepEqual(left: unknown, right: unknown): boolean {
-	if (Object.is(left, right)) return true;
-	if (typeof left !== typeof right || left === null || right === null) return false;
-	if (Array.isArray(left) || Array.isArray(right)) {
-		if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
-		for (let index = 0; index < left.length; index += 1) {
-			if (!deepEqual(left[index], right[index])) return false;
-		}
-		return true;
-	}
-	if (typeof left === 'object' && typeof right === 'object') {
-		const leftRecord = left as Record<string, unknown>;
-		const rightRecord = right as Record<string, unknown>;
-		const leftKeys = Object.keys(leftRecord).filter((key) => leftRecord[key] !== undefined);
-		const rightKeys = Object.keys(rightRecord).filter((key) => rightRecord[key] !== undefined);
-		if (leftKeys.length !== rightKeys.length) return false;
-		for (const key of leftKeys) {
-			if (!Object.prototype.hasOwnProperty.call(rightRecord, key)) return false;
-			if (!deepEqual(leftRecord[key], rightRecord[key])) return false;
-		}
-		return true;
-	}
-	return false;
-}
-
 /** Allowlist public user fields so session or credential internals never enter exports. */
 export function sanitizeExportUser(user: User | null | undefined): User | undefined {
 	if (!user || typeof user !== 'object') return undefined;
@@ -163,73 +182,6 @@ export function sanitizeExportUser(user: User | null | undefined): User | undefi
 		email: user.email,
 		householdId: user.householdId,
 		...(typeof user.emailVerified === 'boolean' ? { emailVerified: user.emailVerified } : {})
-	};
-}
-
-function sanitizePreferences(preferences: Preferences): Preferences {
-	const trimmedAccountId =
-		typeof preferences.chatgptAccountId === 'string' && preferences.chatgptAccountId.trim()
-			? preferences.chatgptAccountId.trim().slice(0, 100)
-			: undefined;
-	const isHostAccount = trimmedAccountId === HOST_CONNECTION_ID;
-	const sanitized: Preferences = {
-		diet: preferences.diet,
-		allergies: preferences.allergies,
-		maxTime: preferences.maxTime,
-		complexity: preferences.complexity,
-		...(Array.isArray(preferences.cuisines) ? { cuisines: [...preferences.cuisines] } : {}),
-		...(preferences.onboardingStatus === 'completed' || preferences.onboardingStatus === 'skipped'
-			? { onboardingStatus: preferences.onboardingStatus }
-			: {}),
-		theme: (typeof preferences.theme === 'string' ? preferences.theme.trim() : '') || 'nosh',
-		dark: Boolean(preferences.dark),
-		provider: preferences.provider,
-		model: isHostAccount && preferences.provider === 'chatgpt' ? '' : preferences.model
-	};
-	if (preferences.reasoning && typeof preferences.reasoning === 'object') {
-		const reasoning: NonNullable<Preferences['reasoning']> = {
-			...(typeof preferences.reasoning.effort === 'string'
-				? { effort: preferences.reasoning.effort }
-				: {}),
-			...(typeof preferences.reasoning.enabled === 'boolean'
-				? { enabled: preferences.reasoning.enabled }
-				: {}),
-			...(typeof preferences.reasoning.budgetTokens === 'number'
-				? { budgetTokens: preferences.reasoning.budgetTokens }
-				: {})
-		};
-		if (Object.keys(reasoning).length > 0) sanitized.reasoning = reasoning;
-	}
-	if (trimmedAccountId && !isHostAccount) {
-		sanitized.chatgptAccountId = trimmedAccountId;
-	}
-	if (typeof preferences.usePersonalAI === 'boolean') {
-		sanitized.usePersonalAI = preferences.usePersonalAI;
-	}
-	if (preferences.ratings && typeof preferences.ratings === 'object') {
-		const ratings: Record<string, number> = {};
-		for (const [recipeId, score] of Object.entries(preferences.ratings)) {
-			const key = recipeId.slice(0, 100);
-			if (key && typeof score === 'number' && Number.isFinite(score)) {
-				ratings[key] = score;
-			}
-		}
-		sanitized.ratings = ratings;
-	}
-	return sanitized;
-}
-
-/** Deep-clone kitchen collections and strip any transient provider API keys or secrets. */
-export function sanitizeKitchenState(state: AppState): AppState {
-	return {
-		pantry: structuredClone(state.pantry),
-		recipes: structuredClone(state.recipes),
-		meals: structuredClone(state.meals),
-		shopping: structuredClone(state.shopping),
-		...(state.dismissedShopping
-			? { dismissedShopping: structuredClone(state.dismissedShopping) }
-			: {}),
-		preferences: sanitizePreferences(state.preferences)
 	};
 }
 
@@ -458,7 +410,7 @@ export function resolveClientKitchenState(options: {
 	if (validSnapshot && baseState) {
 		const snapshotLocal = sanitizeKitchenState(validSnapshot.local);
 		queuedState = queuedState
-			? deepEqual(snapshotLocal, queuedState)
+			? equalKitchenStates(snapshotLocal, queuedState)
 				? snapshotLocal
 				: sanitizeKitchenState(
 						mergeKitchenStates(baseState, snapshotLocal, queuedState, 'local').state
@@ -468,7 +420,7 @@ export function resolveClientKitchenState(options: {
 
 	const mergedLocal =
 		baseState && queuedState
-			? deepEqual(activeState, queuedState)
+			? equalKitchenStates(activeState, queuedState)
 				? activeState
 				: sanitizeKitchenState(
 						mergeKitchenStates(baseState, activeState, queuedState, 'local').state
@@ -476,8 +428,12 @@ export function resolveClientKitchenState(options: {
 			: activeState;
 
 	const hasQueuedChanges =
-		Boolean(validSnapshot && !deepEqual(sanitizeKitchenState(validSnapshot.base), mergedLocal)) ||
-		Boolean(journal.records.length > 0 && baseState && !deepEqual(baseState, mergedLocal)) ||
+		Boolean(
+			validSnapshot && !equalKitchenStates(sanitizeKitchenState(validSnapshot.base), mergedLocal)
+		) ||
+		Boolean(
+			journal.records.length > 0 && baseState && !equalKitchenStates(baseState, mergedLocal)
+		) ||
 		Boolean(options.hasPendingSync);
 
 	return {
@@ -904,4 +860,373 @@ export async function exportKitchenArchive(
 			fallbackReason
 		);
 	}
+}
+
+const KITCHEN_ARCHIVE_KEYS = new Set([
+	'exportedAt',
+	'source',
+	'hasPendingChanges',
+	'user',
+	'state',
+	'quarantined',
+	'detachedHouseholds'
+]);
+
+const SERVER_EXPORT_KEYS = new Set(['exportedAt', 'user', 'state']);
+
+const WORST_CASE_IDENTITY_TOKEN = 'x'.repeat(100);
+const utf8Encoder = new TextEncoder();
+
+const STARTER_RECIPES_BY_ID: ReadonlyMap<string, Recipe> = new Map(
+	createNewUserState().recipes.map((recipe) => [recipe.id, structuredClone(recipe)])
+);
+const STARTER_COMPARISON_STRINGS: ReadonlyMap<string, string> = new Map(
+	Array.from(STARTER_RECIPES_BY_ID.entries(), ([id, recipe]) => [
+		id,
+		JSON.stringify({ ...recipe, rating: undefined })
+	])
+);
+
+function measureUtf8Bytes(value: string): number {
+	return utf8Encoder.encode(value).byteLength;
+}
+
+export function measureStateSyncPayloadBytes(state: AppState): number {
+	return measureUtf8Bytes(
+		JSON.stringify({
+			state,
+			expectedUserId: WORST_CASE_IDENTITY_TOKEN,
+			expectedHouseholdId: WORST_CASE_IDENTITY_TOKEN
+		})
+	);
+}
+
+function isExportSource(value: unknown): value is KitchenExportSource {
+	return value === 'guest' || value === 'offline' || value === 'account';
+}
+
+function validateStateBoundsAndSchema(
+	rawState: unknown,
+	context: 'backup' | 'merge'
+):
+	| { ok: true; state: AppState }
+	| { ok: false; reason: 'oversized' | 'invalid-state'; error: string } {
+	if (!isRecordObject(rawState)) {
+		return {
+			ok: false,
+			reason: 'invalid-state',
+			error: 'This backup is missing a valid kitchen state payload.'
+		};
+	}
+
+	const prefix =
+		context === 'merge' ? 'Merging this backup would result in' : 'This backup contains';
+	if (Array.isArray(rawState.recipes) && rawState.recipes.length > MAX_RECIPES) {
+		return {
+			ok: false,
+			reason: 'oversized',
+			error: `${prefix} ${rawState.recipes.length.toLocaleString('en-US')} recipes, exceeding the ${MAX_RECIPES}-recipe limit.`
+		};
+	}
+	if (Array.isArray(rawState.pantry) && rawState.pantry.length > MAX_COLLECTION_ITEMS) {
+		return {
+			ok: false,
+			reason: 'oversized',
+			error: `${prefix} ${rawState.pantry.length.toLocaleString('en-US')} pantry items, exceeding the 1,000-item pantry limit.`
+		};
+	}
+	if (Array.isArray(rawState.meals) && rawState.meals.length > MAX_COLLECTION_ITEMS) {
+		return {
+			ok: false,
+			reason: 'oversized',
+			error: `${prefix} ${rawState.meals.length.toLocaleString('en-US')} planned meals, exceeding the 1,000-meal limit.`
+		};
+	}
+	if (Array.isArray(rawState.shopping) && rawState.shopping.length > MAX_COLLECTION_ITEMS) {
+		return {
+			ok: false,
+			reason: 'oversized',
+			error: `${prefix} ${rawState.shopping.length.toLocaleString('en-US')} shopping items, exceeding the 1,000-item shopping limit.`
+		};
+	}
+	if (
+		isRecordObject(rawState.preferences) &&
+		typeof rawState.preferences.allergies === 'string' &&
+		rawState.preferences.allergies.length > MAX_ALLERGIES_LENGTH
+	) {
+		return {
+			ok: false,
+			reason: 'oversized',
+			error:
+				'This backup exceeds the 2,000-character allergies limit and cannot be imported without truncation.'
+		};
+	}
+
+	const parsed = appStateSchema.safeParse(rawState);
+	if (!parsed.success) {
+		const duplicateIssue = parsed.error.issues.find((issue) =>
+			issue.message.startsWith('Duplicate ')
+		);
+		if (duplicateIssue) {
+			return {
+				ok: false,
+				reason: 'invalid-state',
+				error: `This backup contains duplicate item IDs (${duplicateIssue.message}) and cannot be imported safely.`
+			};
+		}
+		return {
+			ok: false,
+			reason: 'invalid-state',
+			error:
+				context === 'merge'
+					? 'Merging this backup produced invalid kitchen records and was cancelled.'
+					: 'This backup contains invalid or out-of-range kitchen records and cannot be imported.'
+		};
+	}
+
+	if (measureStateSyncPayloadBytes(parsed.data) > MAX_STATE_PAYLOAD_BYTES) {
+		return {
+			ok: false,
+			reason: 'oversized',
+			error:
+				context === 'merge'
+					? 'Merging this backup would exceed the 1 MB kitchen sync limit.'
+					: 'This backup exceeds the 1 MB kitchen sync limit.'
+		};
+	}
+
+	return {
+		ok: true,
+		state: sanitizeKitchenState(parsed.data)
+	};
+}
+
+/**
+ * Parse and validate a first-party Flavorithm backup JSON file (`flavorithm-kitchen.json`
+ * or `flavorithm-data.json`), validating only the primary `state` payload against
+ * collection bounds, schema invariants, and `/api/state` byte limits without slicing or truncating.
+ */
+export function parseKitchenBackupJson(rawJson: string): ParsedKitchenBackup {
+	if (typeof rawJson !== 'string' || !rawJson.trim()) {
+		return {
+			ok: false,
+			reason: 'invalid-json',
+			error:
+				'Select a non-empty Flavorithm JSON backup file (flavorithm-kitchen.json or flavorithm-data.json).'
+		};
+	}
+	if (measureUtf8Bytes(rawJson) > MAX_BACKUP_FILE_BYTES) {
+		return {
+			ok: false,
+			reason: 'oversized',
+			error: 'This backup file is too large to import (maximum 5 MB archive, 1 MB kitchen state).'
+		};
+	}
+
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(rawJson);
+	} catch {
+		return {
+			ok: false,
+			reason: 'invalid-json',
+			error:
+				'Could not read JSON backup. Only Flavorithm .json backup archives (flavorithm-kitchen.json or flavorithm-data.json) are supported.'
+		};
+	}
+
+	if (!isRecordObject(parsed)) {
+		return {
+			ok: false,
+			reason: 'unsupported-format',
+			error:
+				'Unsupported backup format. Import a Flavorithm flavorithm-kitchen.json or flavorithm-data.json archive.'
+		};
+	}
+
+	const keys = Object.keys(parsed);
+	const hasSource = parsed.source !== undefined;
+	const hasPendingFlag = parsed.hasPendingChanges !== undefined;
+	const hasRecoveryArrays =
+		parsed.quarantined !== undefined || parsed.detachedHouseholds !== undefined;
+
+	let format: KitchenBackupFormat;
+	if (hasSource || hasPendingFlag || hasRecoveryArrays) {
+		const validArchiveEnvelope =
+			keys.every((key) => KITCHEN_ARCHIVE_KEYS.has(key)) &&
+			typeof parsed.exportedAt === 'string' &&
+			parsed.exportedAt.trim().length > 0 &&
+			isExportSource(parsed.source) &&
+			typeof parsed.hasPendingChanges === 'boolean' &&
+			'state' in parsed &&
+			(parsed.user === undefined || parsed.user === null || isRecordObject(parsed.user)) &&
+			(parsed.quarantined === undefined || Array.isArray(parsed.quarantined)) &&
+			(parsed.detachedHouseholds === undefined || Array.isArray(parsed.detachedHouseholds));
+		if (!validArchiveEnvelope) {
+			return {
+				ok: false,
+				reason: 'unsupported-format',
+				error:
+					'Unsupported backup format. Import a Flavorithm flavorithm-kitchen.json or flavorithm-data.json archive.'
+			};
+		}
+		format = 'kitchen-archive';
+	} else {
+		const validServerEnvelope =
+			keys.length > 0 &&
+			keys.every((key) => SERVER_EXPORT_KEYS.has(key)) &&
+			typeof parsed.exportedAt === 'string' &&
+			parsed.exportedAt.trim().length > 0 &&
+			'state' in parsed &&
+			(parsed.user === undefined || parsed.user === null || isRecordObject(parsed.user));
+		if (!validServerEnvelope) {
+			return {
+				ok: false,
+				reason: 'unsupported-format',
+				error:
+					'Unsupported backup format. Import a Flavorithm flavorithm-kitchen.json or flavorithm-data.json archive.'
+			};
+		}
+		format = 'server-export';
+	}
+
+	const stateValidation = validateStateBoundsAndSchema(parsed.state, 'backup');
+	if (!stateValidation.ok) {
+		return stateValidation;
+	}
+
+	const exportedAt = (parsed.exportedAt as string).trim();
+	const user = sanitizeExportUser(parsed.user as User | null | undefined);
+	return {
+		ok: true,
+		format,
+		exportedAt,
+		...(format === 'kitchen-archive'
+			? {
+					source: parsed.source as KitchenExportSource,
+					hasPendingChanges: parsed.hasPendingChanges as boolean
+				}
+			: {}),
+		...(user ? { user } : {}),
+		state: stateValidation.state
+	};
+}
+
+function pluralizeCount(count: number, singular: string, plural = `${singular}s`): string {
+	return `${count.toLocaleString('en-US')} ${count === 1 ? singular : plural}`;
+}
+
+export function formatBackupImportSummary(
+	mode: KitchenBackupImportMode,
+	backupState: Pick<AppState, 'recipes' | 'pantry' | 'meals' | 'shopping'>,
+	filename = KITCHEN_EXPORT_FILENAME
+): string {
+	const safeFilename = filename.trim() || KITCHEN_EXPORT_FILENAME;
+	const parts = [
+		pluralizeCount(backupState.recipes.length, 'recipe'),
+		pluralizeCount(backupState.pantry.length, 'pantry item'),
+		pluralizeCount(backupState.meals.length, 'planned meal')
+	];
+	if (backupState.shopping.length > 0) {
+		parts.push(pluralizeCount(backupState.shopping.length, 'shopping item'));
+	}
+	const list =
+		parts.length === 3
+			? `${parts[0]}, ${parts[1]}, and ${parts[2]}`
+			: `${parts.slice(0, -1).join(', ')}, and ${parts[parts.length - 1]}`;
+	return mode === 'merge'
+		? `Merged ${list} from ${safeFilename}.`
+		: `Replaced kitchen with ${list} from ${safeFilename}.`;
+}
+
+/**
+ * Determine whether a kitchen currently holds user or starter data that requires confirmation
+ * before a full `Replace from backup` overwrite.
+ */
+export function isPopulatedKitchenState(state: AppState): boolean {
+	if (state.pantry.length > 0 || state.meals.length > 0 || state.shopping.length > 0) {
+		return true;
+	}
+	if (state.dismissedShopping && Object.keys(state.dismissedShopping).length > 0) {
+		return true;
+	}
+	for (const recipe of state.recipes) {
+		if (recipe.saved) return true;
+		const expectedJson = STARTER_COMPARISON_STRINGS.get(recipe.id);
+		if (!expectedJson) return true;
+		if (JSON.stringify({ ...recipe, rating: undefined }) !== expectedJson) return true;
+	}
+	return false;
+}
+
+/**
+ * Prepare a validated merged or replacement kitchen state from a parsed backup state.
+ * In `merge` mode, distinct existing items stay intact and active personal `preferences`
+ * remain unchanged.
+ */
+export function prepareKitchenBackupImport(options: {
+	mode: KitchenBackupImportMode;
+	currentState: AppState;
+	backupState: AppState;
+	filename?: string;
+}): PreparedKitchenBackupImport {
+	const { mode, currentState, backupState, filename } = options;
+	const validatedBackup = validateStateBoundsAndSchema(backupState, 'backup');
+	if (!validatedBackup.ok) return validatedBackup;
+	if (mode === 'replace') {
+		return {
+			ok: true,
+			mode: 'replace',
+			state: validatedBackup.state,
+			summary: formatBackupImportSummary('replace', validatedBackup.state, filename)
+		};
+	}
+
+	const preservedPreferences = structuredClone(currentState.preferences);
+	const currentRecipeIds = new Set(currentState.recipes.map((recipe) => recipe.id));
+	const backupRecipeIds = new Set(validatedBackup.state.recipes.map((recipe) => recipe.id));
+	const commonStarterRecipes: Recipe[] = [];
+	for (const [id, starterRecipe] of STARTER_RECIPES_BY_ID.entries()) {
+		if (currentRecipeIds.has(id) && backupRecipeIds.has(id)) {
+			commonStarterRecipes.push(structuredClone(starterRecipe));
+		}
+	}
+
+	const mergeBase: AppState = {
+		pantry: [],
+		recipes: commonStarterRecipes,
+		meals: [],
+		shopping: [],
+		preferences: structuredClone(preservedPreferences)
+	};
+	const backupWithPreservedPreferences: AppState = {
+		...validatedBackup.state,
+		preferences: structuredClone(preservedPreferences)
+	};
+	const mergedRaw = mergeKitchenStates(
+		mergeBase,
+		backupWithPreservedPreferences,
+		sanitizeKitchenState(currentState),
+		'local'
+	).state;
+	const mergedCandidate: AppState = {
+		...mergedRaw,
+		preferences: structuredClone(preservedPreferences)
+	};
+
+	const validated = validateStateBoundsAndSchema(mergedCandidate, 'merge');
+	if (!validated.ok) {
+		return validated;
+	}
+
+	const mergedState: AppState = {
+		...validated.state,
+		preferences: structuredClone(preservedPreferences)
+	};
+	return {
+		ok: true,
+		mode: 'merge',
+		state: mergedState,
+		summary: formatBackupImportSummary('merge', validatedBackup.state, filename)
+	};
 }

@@ -48,19 +48,25 @@
 	import {
 		applyPastedIngredientLines,
 		applyPastedSteps,
+		buildDraftTagPickerOptions,
 		createDraftBaseline,
 		createDraftTimeSyncState,
 		DRAFT_ADD_INGREDIENT_LABEL,
 		DRAFT_ADD_INGREDIENT_ROW_LABEL,
 		DRAFT_ADD_STEP_LABEL,
 		DRAFT_ADD_STEP_ROW_LABEL,
+		findMatchingSavedRecipe,
+		formatAddDraftTagLabel,
 		formatAutoSyncedTotalTimeHelp,
 		formatDraftQuantityInput,
+		formatRemoveDraftTagLabel,
 		insertDraftItem,
 		insertDraftStep,
 		isPublicHttpsUrl,
+		listSuggestedDraftTags,
 		MAX_DRAFT_INGREDIENTS,
 		MAX_DRAFT_STEPS,
+		MAX_DRAFT_UI_TAGS,
 		MAX_RECIPE_SOURCE_NAME_LENGTH,
 		MAX_SERVINGS,
 		moveDraftItem,
@@ -73,8 +79,11 @@
 		setDraftStepSection,
 		shouldOpenDraftNutrition,
 		syncDraftTimeFromSubTimes,
-		validateRecipeDraft
+		toggleDraftTagList,
+		validateRecipeDraft,
+		type SavedRecipeLookupItem
 	} from '#lib/recipe-draft.ts';
+	import SearchPicker from '#lib/components/SearchPicker.svelte';
 	import {
 		extractRecipeUrlFromText,
 		hasOnlyAttributedSourceUrl,
@@ -99,6 +108,9 @@
 		onedit,
 		scanBusy = false,
 		canUploadCover = false,
+		householdTags = [],
+		savedRecipes = [],
+		openSavedRecipe,
 		identity = null,
 		signedIn = canUploadCover || Boolean(owner && owner !== 'guest'),
 		close,
@@ -125,6 +137,9 @@
 		onedit?: () => void;
 		scanBusy?: boolean;
 		canUploadCover?: boolean;
+		householdTags?: string[];
+		savedRecipes?: readonly SavedRecipeLookupItem[];
+		openSavedRecipe?: (recipeId: string) => void;
 		identity?: TabIdentity | null;
 		signedIn?: boolean;
 		close?: () => void;
@@ -206,6 +221,18 @@
 			? extracted.url
 			: '';
 	});
+	let captureDuplicateMatch = $derived.by(() => {
+		const candidateUrl = session.url.trim() || standaloneTextLink;
+		return candidateUrl ? findMatchingSavedRecipe(savedRecipes, { url: candidateUrl }) : null;
+	});
+	let draftDuplicateMatch = $derived.by(() =>
+		session.draft
+			? findMatchingSavedRecipe(savedRecipes, {
+					url: session.draft.source,
+					title: session.draft.title
+				})
+			: null
+	);
 	let urlError = $derived(
 		(captureSubmitted ? validateRecipeLink(session.url) : '') || dropUrlError
 	);
@@ -221,6 +248,20 @@
 				})
 			: emptyRecipeDraftValidation()
 	);
+	let parsedImportTags = $derived(parseDraftTags(tagsText, householdTags));
+	let importTagPickerOptions = $derived(
+		buildDraftTagPickerOptions(householdTags, parsedImportTags)
+	);
+	let suggestedImportTags = $derived(listSuggestedDraftTags(householdTags, parsedImportTags, 10));
+	function toggleImportTag(tag: string) {
+		confirmingAction = null;
+		const next = toggleDraftTagList(parsedImportTags, tag, householdTags);
+		updateTagsText(next.join(', '));
+	}
+	function handleImportTagPick(optionId: string) {
+		if (!optionId.startsWith('tag:')) return;
+		toggleImportTag(optionId.slice(4));
+	}
 	let promotingPhotoCover = $derived(
 		Boolean(
 			canUploadCover &&
@@ -420,7 +461,7 @@
 	function updateTagsText(raw: string) {
 		tagsText = raw;
 		if (session.draft) {
-			session.draft.tags = parseDraftTags(raw);
+			session.draft.tags = parseDraftTags(raw, householdTags);
 		}
 	}
 	function updateIngredientQuantity(index: number, raw: string) {
@@ -1254,7 +1295,8 @@
 		const validation = validateRecipeDraft(draft, {
 			baseline: targetSession.baseline,
 			assumptions: targetSession.assumptions.map((note) => note.trim()).filter(Boolean),
-			tagsText
+			tagsText,
+			existingTags: householdTags
 		});
 		if (!validation.ok) {
 			if (validation.nutritionInvalid) nutritionOpen = true;
@@ -1414,6 +1456,27 @@
 					/>
 				{/snippet}
 			</FormField>
+			{#if captureDuplicateMatch}
+				<section aria-label="Duplicate recipe notice" class="duplicate-recipe-notice">
+					<div class="duplicate-recipe-copy">
+						<p class="duplicate-recipe-title">
+							Already in your collection: {captureDuplicateMatch.recipe.title}
+						</p>
+						<p class="duplicate-recipe-detail">
+							Saved in your household collection. Open it directly to skip creating a duplicate
+							copy.
+						</p>
+					</div>
+					{#if openSavedRecipe}
+						<button
+							class="secondary"
+							type="button"
+							onclick={() => openSavedRecipe(captureDuplicateMatch.recipe.id)}
+							>Open saved recipe</button
+						>
+					{/if}
+				</section>
+			{/if}
 			<FormField
 				id="import-recipe-text"
 				label="Recipe text"
@@ -1555,9 +1618,13 @@
 				bind:this={captureSubmitButton}
 				use:busyAction={busy || reading || voiceBlocking}
 				aria-busy={busy}
-				>{busy ? 'Making your draft…' : retryAvailable ? 'Try again' : 'Create recipe draft'}<Check
-					size={18}
-				/></button
+				>{busy
+					? 'Making your draft…'
+					: retryAvailable
+						? 'Try again'
+						: captureDuplicateMatch
+							? 'Create duplicate draft'
+							: 'Create recipe draft'}<Check size={18} /></button
 			>
 		</div>
 		{#if session.draft}<button
@@ -1621,6 +1688,27 @@
 		}}
 		in:revealMotion
 	>
+		{#if draftDuplicateMatch}
+			<section aria-label="Duplicate recipe notice" class="duplicate-recipe-notice">
+				<div class="duplicate-recipe-copy">
+					<p class="duplicate-recipe-title">
+						Already in your collection: {draftDuplicateMatch.recipe.title}
+					</p>
+					<p class="duplicate-recipe-detail">
+						{draftDuplicateMatch.matchedBy === 'url'
+							? 'This link is already saved in your household collection. Open the saved recipe or save a duplicate copy.'
+							: 'A recipe with this title is already saved in your household collection. Open the saved recipe or save a duplicate copy.'}
+					</p>
+				</div>
+				{#if openSavedRecipe}
+					<button
+						class="secondary"
+						type="button"
+						onclick={() => openSavedRecipe(draftDuplicateMatch.recipe.id)}>Open saved recipe</button
+					>
+				{/if}
+			</section>
+		{/if}
 		<div class="draft-summary">
 			<FormField id="import-title" class="draft-title" label="Title" error={draftValidation.title}>
 				{#snippet children(field)}
@@ -1964,6 +2052,65 @@
 			disabled={draft.steps.length >= MAX_DRAFT_STEPS}
 			onclick={() => void addStep()}><Plus size={17} />Add step</button
 		>
+		<FormField
+			id="import-tags"
+			label="Tags"
+			help="Separate tags with commas (up to 30 tags), or pick from household tags below."
+			error={draftValidation.tags}
+		>
+			{#snippet children(field)}
+				<input
+					value={tagsText}
+					oninput={(event) => updateTagsText(event.currentTarget.value)}
+					maxlength="3029"
+					placeholder="weeknight, vegetarian"
+					{...field}
+				/>
+			{/snippet}
+		</FormField>
+		{#if importTagPickerOptions.length > 0 || parsedImportTags.length > 0}<div
+				class="draft-tag-assist"
+			>
+				{#if importTagPickerOptions.length > 0}<div class="draft-tag-picker">
+						<SearchPicker
+							id="import-tag-picker"
+							compact
+							queryMode
+							label="Search household tags"
+							placeholder="Search household tags…"
+							emptyMessage="No matching household tags. Type in Tags above to add a new one."
+							options={importTagPickerOptions}
+							onselect={handleImportTagPick}
+						/>
+					</div>{/if}
+				{#if parsedImportTags.length > 0}<div
+						class="draft-tag-chips"
+						role="group"
+						aria-label="Applied tags"
+					>
+						{#each parsedImportTags as tag (tag)}<button
+								type="button"
+								class="draft-tag-chip applied"
+								aria-label={formatRemoveDraftTagLabel(tag)}
+								onclick={() => toggleImportTag(tag)}
+								><span>{tag}</span><X size={13} aria-hidden="true" /></button
+							>{/each}
+					</div>{/if}
+				{#if suggestedImportTags.length > 0}<div
+						class="draft-tag-chips"
+						role="group"
+						aria-label="Suggested household tags"
+					>
+						{#each suggestedImportTags as tag (tag)}<button
+								type="button"
+								class="draft-tag-chip suggestion"
+								disabled={parsedImportTags.length >= MAX_DRAFT_UI_TAGS}
+								aria-label={formatAddDraftTagLabel(tag)}
+								onclick={() => toggleImportTag(tag)}
+								><Plus size={13} aria-hidden="true" /><span>{tag}</span></button
+							>{/each}
+					</div>{/if}
+			</div>{/if}
 		<details class="import-notes" bind:open={moreDetailsOpen}>
 			<summary>More recipe details</summary>
 			<FormField id="import-description" label="Description" error={draftValidation.description}>
@@ -1979,22 +2126,6 @@
 			<FormField id="import-difficulty" label="Difficulty" error={draftValidation.difficulty}>
 				{#snippet children(field)}
 					<input bind:value={draft.difficulty} maxlength="80" {...field} />
-				{/snippet}
-			</FormField>
-			<FormField
-				id="import-tags"
-				label="Tags"
-				help="Separate tags with commas (up to 30 tags)."
-				error={draftValidation.tags}
-			>
-				{#snippet children(field)}
-					<input
-						value={tagsText}
-						oninput={(event) => updateTagsText(event.currentTarget.value)}
-						maxlength="3029"
-						placeholder="weeknight, vegetarian"
-						{...field}
-					/>
 				{/snippet}
 			</FormField>
 			<div
@@ -2230,7 +2361,11 @@
 					bind:this={saveSubmitButton}
 					aria-busy={uploadingCover}
 					use:busyAction={voiceBlocking || uploadingCover}
-					><Check size={18} />{uploadingCover ? 'Uploading cover…' : 'Save recipe'}</button
+					><Check size={18} />{uploadingCover
+						? 'Uploading cover…'
+						: draftDuplicateMatch
+							? 'Save duplicate copy'
+							: 'Save recipe'}</button
 				>
 			{/if}
 		</div>
@@ -2258,5 +2393,43 @@
 	}
 	.import-notes :global(p.error) {
 		color: var(--danger-ink);
+	}
+	.duplicate-recipe-notice {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px 16px;
+		flex-wrap: wrap;
+		padding: 12px 14px;
+		margin: 4px 0 16px;
+		background: var(--warning-surface);
+		border: 1px solid var(--line);
+		border-left: 4px solid var(--warning-ink);
+		color: var(--ink);
+	}
+	.duplicate-recipe-copy {
+		flex: 1 1 240px;
+		min-width: 0;
+	}
+	.duplicate-recipe-title {
+		margin: 0;
+		font-size: 14px;
+		font-weight: 600;
+		line-height: 1.4;
+		color: var(--ink);
+		overflow-wrap: anywhere;
+	}
+	.duplicate-recipe-detail {
+		margin: 2px 0 0;
+		font-size: 13px;
+		line-height: 1.45;
+		color: var(--muted);
+	}
+	.duplicate-recipe-notice .secondary {
+		flex-shrink: 0;
+		min-height: 44px;
+		padding: 8px 12px;
+		font-size: 14px;
+		background: var(--surface);
 	}
 </style>

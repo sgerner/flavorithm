@@ -51,20 +51,18 @@ const {
 	appendDictatedText,
 	appendVoiceTranscript,
 	captureVoiceContinuation,
-	isVoiceDialog,
 	isVoiceTargetActive,
 	parseQuickShoppingItems,
 	pcmWav,
-	planRetainedVoiceTrigger,
 	planVoiceRetry,
 	planVoiceStart,
-	resolveClosedDialog,
 	resolveClosedVoiceContinuation,
 	resolveVoicePostAuth,
 	splitQuickShoppingSegments,
 	VoiceCapture
 } = await import('../src/lib/voice-capture.ts');
-const { MAX_WAV_BYTES, voiceProviders } = await import('../src/lib/voice-config.ts');
+const { isVoiceDialog, MAX_WAV_BYTES, resolveClosedDialog, voiceProviders } =
+	await import('../src/lib/voice-config.ts');
 const route = await import('../src/routes/api/voice/+server.ts');
 function form(provider = 'groq', model = 'whisper-large-v3-turbo') {
 	const value = new FormData();
@@ -764,7 +762,6 @@ test('splitQuickShoppingSegments and parseQuickShoppingItems scan brackets linea
 			.map((segment) => segment.trim())
 			.filter(Boolean);
 		assert.deepEqual(splitQuickShoppingSegments(sample), expected);
-		assert.deepEqual(voiceConfigMod.splitQuickShoppingSegments(sample), expected);
 	}
 
 	// Delimiter runs before an unmatched ] stay unsplit; delimiter runs after ] split normally
@@ -859,16 +856,12 @@ test('splitQuickShoppingSegments and parseQuickShoppingItems scan brackets linea
 	const parsedDictated = parseQuickShoppingItems(dictated2000, () => 'linear-1');
 	const parsedDelimiters = parseQuickShoppingItems(delimiters2000, () => 'linear-2');
 	const parsedMixed = parseQuickShoppingItems(mixedBrackets2000, () => 'linear-3');
-	const configDictated = voiceConfigMod.parseQuickShoppingItems(dictated2000, () => 'cfg-1');
-	const configDelimiters = voiceConfigMod.parseQuickShoppingItems(delimiters2000, () => 'cfg-2');
 	const perfElapsedMs = performance.now() - perfStart;
 
 	assert.equal(splitDictated.length, 1);
 	assert.equal(parsedDictated.items.length, 1);
 	assert.equal(parsedDelimiters.items.length, 1);
 	assert.equal(parsedMixed.items.length, 2);
-	assert.equal(configDictated.items.length, 1);
-	assert.equal(configDelimiters.items.length, 1);
 	assert.ok(
 		perfElapsedMs < 50,
 		`expected 2,000-char unmatched-bracket quick-shopping parses under 50ms, got ${perfElapsedMs.toFixed(2)}ms`
@@ -1725,57 +1718,6 @@ test('centralized voice continuation and retained trigger helpers cover pantry, 
 			assert.equal(closed.navigateShopping, false);
 		}
 	}
-
-	// Retained trigger reopens same inactive target, proceeds when starting a different target (#214), and confirms before in-place replacement
-	assert.equal(
-		planRetainedVoiceTrigger({
-			hasRetainedAudio: true,
-			retainedTarget: 'shopping',
-			target: 'shopping',
-			modal: '',
-			page: 'discover',
-			overlay: false,
-			reviewingDraft: false
-		}),
-		'reopen'
-	);
-	assert.equal(
-		planRetainedVoiceTrigger({
-			hasRetainedAudio: true,
-			retainedTarget: 'shopping',
-			target: 'pantry',
-			modal: 'pantry',
-			page: 'discover',
-			overlay: false,
-			reviewingDraft: false
-		}),
-		'proceed'
-	);
-	assert.equal(
-		planRetainedVoiceTrigger({
-			hasRetainedAudio: true,
-			retainedTarget: 'pantry',
-			target: 'pantry',
-			modal: 'pantry',
-			page: 'discover',
-			overlay: false,
-			reviewingDraft: false
-		}),
-		'confirm-replace'
-	);
-	assert.equal(
-		planRetainedVoiceTrigger({
-			hasRetainedAudio: true,
-			retainedTarget: 'pantry',
-			target: 'pantry',
-			confirmedReplace: true,
-			modal: 'pantry',
-			page: 'discover',
-			overlay: false,
-			reviewingDraft: false
-		}),
-		'proceed'
-	);
 });
 
 test('VoiceSettings SSR renders Sign in to connect for local guests and omits it for managedAuth or signed-in users', async () => {
@@ -1852,6 +1794,7 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 	baseMods['#lib/recipe-cover.ts'] = coverMod;
 	baseMods['#lib/recipe-draft.ts'] = recipeDraftMod;
 	baseMods['#lib/recipe-scraper.ts'] = scraperMod;
+	baseMods['#lib/components/SearchPicker.svelte'] = noopComponentModule;
 	const RecipeImportSsr = compileSsr('src/lib/components/RecipeImport.svelte', baseMods);
 
 	const liveDictationHtml = render(RecipeImportSsr, {
@@ -2603,7 +2546,7 @@ type VoicePageApi = {
 	user: User | null;
 	page: string;
 	modal: string;
-	resumeDialog: import('../src/lib/voice-capture.ts').ResumeDialog;
+	resumeDialog: import('../src/lib/voice-config.ts').ResumeDialog;
 	pendingAIContinuation: unknown;
 	pantryInput: string;
 	shoppingText: string;
@@ -4124,17 +4067,143 @@ test('parseQuickShoppingItems splits voice lists, preserves commas in typed mode
 });
 
 test('resolveClosedDialog resumes household only when signed in and clears household resume for unauthenticated guests', () => {
-	for (const fn of [voiceConfigMod.resolveClosedDialog, voiceCaptureMod.resolveClosedDialog]) {
-		assert.deepEqual(fn('auth', 'household', false), { modal: '', resumeDialog: '' });
-		assert.deepEqual(fn('auth', 'household'), { modal: '', resumeDialog: '' });
-		assert.deepEqual(fn('recover', 'household', false), { modal: '', resumeDialog: '' });
-		assert.deepEqual(fn('settings', 'household', false), { modal: '', resumeDialog: '' });
-		assert.deepEqual(fn('onboarding', 'household', false), { modal: '', resumeDialog: '' });
-		assert.deepEqual(fn('auth', 'household', true), { modal: 'household', resumeDialog: '' });
-		assert.deepEqual(fn('recover', 'household', true), {
-			modal: 'household',
-			resumeDialog: ''
-		});
-		assert.deepEqual(fn('household', 'household', true), { modal: '', resumeDialog: '' });
+	assert.deepEqual(resolveClosedDialog('auth', 'household', false), {
+		modal: '',
+		resumeDialog: ''
+	});
+	assert.deepEqual(resolveClosedDialog('auth', 'household'), { modal: '', resumeDialog: '' });
+	assert.deepEqual(resolveClosedDialog('recover', 'household', false), {
+		modal: '',
+		resumeDialog: ''
+	});
+	assert.deepEqual(resolveClosedDialog('settings', 'household', false), {
+		modal: '',
+		resumeDialog: ''
+	});
+	assert.deepEqual(resolveClosedDialog('onboarding', 'household', false), {
+		modal: '',
+		resumeDialog: ''
+	});
+	assert.deepEqual(resolveClosedDialog('auth', 'household', true), {
+		modal: 'household',
+		resumeDialog: ''
+	});
+	assert.deepEqual(resolveClosedDialog('recover', 'household', true), {
+		modal: 'household',
+		resumeDialog: ''
+	});
+	assert.deepEqual(resolveClosedDialog('household', 'household', true), {
+		modal: '',
+		resumeDialog: ''
+	});
+});
+
+test('parseQuickShoppingItems and splitQuickShoppingSegments extract parenthetical and dash shopper notes without polluting item names or breaking container sizes and pantry merges', () => {
+	for (const [mod, unitlessDefault, canonicalDairy] of [
+		[voiceCaptureMod, 'each', 'Dairy & eggs']
+	] as const) {
+		let seq = 0;
+		const nextId = () => `n-${++seq}`;
+
+		// 1. Trailing parenthetical notes (including commas inside balanced parentheses in split mode)
+		assert.deepEqual(
+			mod.parseQuickShoppingItems('milk (lactose-free, organic), 2 eggs', {
+				split: true,
+				createId: nextId
+			}),
+			{
+				items: [
+					{
+						id: 'n-1',
+						name: 'milk',
+						quantity: 1,
+						unit: unitlessDefault,
+						checked: false,
+						note: 'lactose-free, organic'
+					},
+					{
+						id: 'n-2',
+						name: 'eggs',
+						quantity: 2,
+						unit: unitlessDefault,
+						checked: false
+					}
+				]
+			}
+		);
+
+		// 2. Dash / en-dash / em-dash notes with optional [Category] tags in either order
+		seq = 0;
+		assert.deepEqual(
+			mod.parseQuickShoppingItems(
+				'2 tbsp butter - Costco unsalted; 1 qt milk (lactose-free) [Dairy]; greek yogurt [Dairy] — aisle 4 coupon',
+				{ split: true, createId: nextId }
+			),
+			{
+				items: [
+					{
+						id: 'n-1',
+						name: 'butter',
+						quantity: 2,
+						unit: 'tbsp',
+						checked: false,
+						note: 'Costco unsalted'
+					},
+					{
+						id: 'n-2',
+						name: 'milk',
+						quantity: 1,
+						unit: 'qt',
+						checked: false,
+						category: canonicalDairy,
+						note: 'lactose-free'
+					},
+					{
+						id: 'n-3',
+						name: 'greek yogurt',
+						quantity: 1,
+						unit: unitlessDefault,
+						checked: false,
+						category: canonicalDairy,
+						note: 'aisle 4 coupon'
+					}
+				]
+			}
+		);
+
+		// 4. Notes longer than 200 characters truncate cleanly and empty parentheses/dashes omit note
+		const longNote = mod.parseQuickShoppingItems(`milk (${'x'.repeat(240)})`, { split: false });
+		assert.equal(longNote.items[0]?.name, 'milk');
+		assert.equal(longNote.items[0]?.note?.length, 200);
 	}
+
+	// 3. Domain-backed parseQuickShoppingItems preserves hyphenated ingredient names and sized container units
+	let seq = 0;
+	const tricky = voiceCaptureMod.parseQuickShoppingItems(
+		'2 cups all-purpose flour, 1 bottle extra-virgin olive oil, 2 (14 oz) cans diced tomatoes, 1 can (15 oz) black beans (low-sodium)',
+		{ split: true, createId: () => `t-${++seq}` }
+	);
+	assert.equal(tricky.error, undefined);
+	assert.equal(tricky.items.length, 4);
+	assert.equal(tricky.items[0]?.name, 'all-purpose flour');
+	assert.equal('note' in tricky.items[0]!, false);
+	assert.equal(tricky.items[1]?.name, 'extra-virgin olive oil');
+	assert.equal('note' in tricky.items[1]!, false);
+	assert.equal(tricky.items[2]?.name, 'diced tomatoes');
+	assert.equal(tricky.items[2]?.quantity, 2);
+	assert.equal('note' in tricky.items[2]!, false);
+	assert.equal(tricky.items[3]?.name, 'black beans');
+	assert.equal(tricky.items[3]?.note, 'low-sodium');
+
+	// 5. Pantry transfer parity: quick-added items with notes merge cleanly into existing pantry stock
+	const parsedForPantry = parseQuickShoppingItems('2 L milk (lactose-free)', { split: false });
+	const base = dataMod.createNewUserState();
+	base.pantry = [{ id: 'p-milk', name: 'milk', quantity: 1, unit: 'L', category: 'Dairy & eggs' }];
+	base.shopping = parsedForPantry.items.map((item) => ({ ...item, checked: true }));
+	const transferred = workflowsMod.movePurchasesToPantry(base, new Date('2026-12-07T12:00:00Z'));
+	assert.equal(transferred.shopping.length, 0);
+	assert.equal(transferred.pantry.length, 1);
+	assert.equal(transferred.pantry[0]?.name, 'milk');
+	assert.equal(transferred.pantry[0]?.quantity, 3);
+	assert.equal(transferred.pantry[0]?.unit, 'L');
 });

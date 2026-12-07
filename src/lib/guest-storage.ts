@@ -1,8 +1,9 @@
 import { HOST_CONNECTION_ID } from './ai-connections.ts';
 import { createInitialState, defaultPreferences, themes } from './data.ts';
-import { backfillSampleData, clearSampleData } from './kitchen-workflows.ts';
+import { backfillSampleData } from './kitchen-workflows.ts';
 import { readPendingJournal } from './offline-sync.ts';
 import { COVER_PATH, MAX_RECIPES } from './domain.ts';
+import { normalizePinnedTags } from './recipe-draft.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -188,49 +189,12 @@ export function restoreExpiredSessionAccount(storage: StorageLike): User | null 
 	return journal.records.length > 0 ? cached : null;
 }
 
-export function clearAccountStorage(storage: StorageLike, userId: string): void {
-	if (!userId) return;
-	const encodedId = encodeURIComponent(userId);
-	const matchesUserKey = (key: string) =>
-		key.startsWith('flavorithm-') &&
-		key !== 'flavorithm-guest-kitchen' &&
-		key !== 'flavorithm-started' &&
-		key !== 'flavorithm-legacy-kitchen-backup' &&
-		(key.includes(`:${userId}:`) ||
-			key.includes(`:${encodedId}:`) ||
-			key === `flavorithm-voice:${userId}` ||
-			key === `flavorithm-voice:${encodedId}`);
-	try {
-		if (typeof storage.length === 'number' && typeof storage.key === 'function') {
-			const toRemove: string[] = [];
-			for (let index = 0; index < storage.length; index += 1) {
-				const key = storage.key(index);
-				if (key && matchesUserKey(key)) toRemove.push(key);
-			}
-			for (const key of toRemove) storage.removeItem(key);
-			return;
-		}
-		for (const key of Object.keys(storage)) {
-			if (matchesUserKey(key)) storage.removeItem(key);
-		}
-	} catch {
-		// Best-effort local cleanup after server account deletion.
-	}
-}
-
 export const SESSION_EXPIRED_CODE = 'session_expired';
 export const SESSION_EXPIRED_MESSAGE =
 	'Your session expired. Sign in again to sync edits saved on this device.';
 export const HOUSEHOLD_LOCKED_EDIT_MESSAGE =
 	'Your session expired. Sign in again to view or edit your household kitchen.';
 export const HOUSEHOLD_LOCKED_EXPORT_MESSAGE = 'Sign in again to export your kitchen.';
-
-export function isHouseholdViewLocked(options: {
-	user: User | null;
-	sessionExpired: boolean;
-}): boolean {
-	return Boolean(options.user) && options.sessionExpired;
-}
 
 export function shouldStageHouseholdKitchen(options: {
 	user: User | null;
@@ -254,20 +218,6 @@ export function isLocalSessionExpiredResponse(options: {
 	);
 }
 
-export function shouldPersistGuestKitchen(options: {
-	managedAuth: boolean;
-	user: User | null;
-	sessionExpired: boolean;
-	guestPersistenceReady: boolean;
-}): boolean {
-	return (
-		!options.managedAuth &&
-		!options.user &&
-		!options.sessionExpired &&
-		options.guestPersistenceReady
-	);
-}
-
 export function shouldScheduleAutoSync(options: {
 	user: User | null;
 	sessionExpired: boolean;
@@ -284,43 +234,6 @@ export function shouldScheduleAutoSync(options: {
 		!options.syncErrors &&
 		options.online
 	);
-}
-
-export function resolveLocalAuthTransition(options: {
-	previousMode: string;
-	nextMode: string;
-	previousUser: User | null;
-	nextUser: User | null;
-}): {
-	managedAuth: boolean;
-	modeChanged: boolean;
-	localSessionExpired: boolean;
-	changedIdentity: boolean;
-} {
-	const managedAuth = options.nextMode !== 'local';
-	const modeChanged = options.previousMode !== options.nextMode;
-	const localSessionExpired = !managedAuth && Boolean(options.previousUser) && !options.nextUser;
-	const changedIdentity =
-		!localSessionExpired &&
-		Boolean(
-			(options.previousUser &&
-				(options.previousUser.id !== options.nextUser?.id ||
-					options.previousUser.householdId !== options.nextUser?.householdId)) ||
-			(modeChanged && managedAuth && options.nextUser)
-		);
-	return { managedAuth, modeChanged, localSessionExpired, changedIdentity };
-}
-
-export function resolveRegistrationGuestSeed(
-	storage: StorageLike,
-	currentKitchen: AppState,
-	options: { sessionExpired: boolean; user: User | null }
-): AppState {
-	const seed =
-		options.sessionExpired || options.user
-			? restoreGuestKitchen(storage).kitchen
-			: sanitizeKitchenState(currentKitchen);
-	return clearSampleData(seed);
 }
 
 function parseFiniteNumber(value: unknown): number | undefined {
@@ -603,6 +516,18 @@ function sanitizeMeals(value: unknown, fallback: Meal[]): Meal[] {
 			}
 			if (!pantryDeductions.length) pantryDeductions = undefined;
 		}
+		let retiredShopping: ShoppingItem[] | undefined;
+		if (completedAt !== undefined && Array.isArray(raw.retiredShopping)) {
+			retiredShopping = [];
+			const usedRetiredIds = new Set<string>();
+			for (let j = 0; j < raw.retiredShopping.length && retiredShopping.length < 1_000; j++) {
+				const entry = raw.retiredShopping[j];
+				if (!isRecord(entry) || entry.checked !== true) continue;
+				const item = sanitizeShoppingItemRecord(entry, j, usedRetiredIds, 'retired-shopping');
+				if (item && item.checked) retiredShopping.push(item);
+			}
+			if (!retiredShopping.length) retiredShopping = undefined;
+		}
 		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
 		result.push({
 			id,
@@ -614,10 +539,85 @@ function sanitizeMeals(value: unknown, fallback: Meal[]): Meal[] {
 			...(completedAt !== undefined ? { completedAt } : {}),
 			...(leftoverServings !== undefined ? { leftoverServings } : {}),
 			...(pantryDeductions !== undefined ? { pantryDeductions } : {}),
+			...(retiredShopping !== undefined ? { retiredShopping } : {}),
 			...(sample !== undefined ? { sample } : {})
 		});
 	}
 	return result;
+}
+
+function sanitizeShoppingItemRecord(
+	raw: unknown,
+	index: number,
+	usedIds: Set<string>,
+	idPrefix = 'shopping'
+): ShoppingItem | null {
+	if (!isRecord(raw)) return null;
+	const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 200) : '';
+	if (!name) return null;
+	const id = sanitizeId(raw.id, idPrefix, index, usedIds);
+	const quantity = clampNumber(raw.quantity, 0, 1_000_000, 0);
+	const unit = (typeof raw.unit === 'string' ? raw.unit.trim().slice(0, 40) : '') || 'piece';
+	const checked = Boolean(raw.checked);
+	const note =
+		typeof raw.note === 'string' && raw.note.trim()
+			? raw.note.trim().slice(0, 200).trim()
+			: undefined;
+	const category =
+		typeof raw.category === 'string' && raw.category.trim()
+			? raw.category.trim().slice(0, 100)
+			: undefined;
+	const sourceKey =
+		typeof raw.sourceKey === 'string' && raw.sourceKey.trim()
+			? raw.sourceKey.slice(0, 200)
+			: undefined;
+	const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
+	const parsedRestock = parseFiniteNumber(raw.restockQuantity);
+	const restockQuantity =
+		parsedRestock !== undefined && parsedRestock > 0
+			? Math.min(1_000_000, parsedRestock)
+			: undefined;
+	const restockUnit =
+		restockQuantity !== undefined && typeof raw.restockUnit === 'string' && raw.restockUnit.trim()
+			? raw.restockUnit.trim().slice(0, 40)
+			: undefined;
+	const restockSample =
+		restockQuantity !== undefined && typeof raw.restockSample === 'boolean'
+			? raw.restockSample
+			: undefined;
+	const cleanedRequirementKey =
+		typeof raw.requirementKey === 'string'
+			? raw.requirementKey
+					.replace(/\u0000/g, '::')
+					.replace(/[\u0001-\u001f\u007f-\u009f]+/g, ' ')
+					.trim()
+					.slice(0, 260)
+					.trim()
+			: '';
+	const requirementKey = cleanedRequirementKey || undefined;
+	const parsedRequirementQuantity = parseFiniteNumber(raw.requirementQuantity);
+	const requirementQuantity =
+		parsedRequirementQuantity !== undefined
+			? Math.min(10_000_000_000, Math.max(0, parsedRequirementQuantity))
+			: undefined;
+	const customized = typeof raw.customized === 'boolean' ? raw.customized : undefined;
+	return {
+		id,
+		name,
+		quantity,
+		unit,
+		checked,
+		...(note !== undefined ? { note } : {}),
+		...(category !== undefined ? { category } : {}),
+		...(sourceKey !== undefined ? { sourceKey } : {}),
+		...(sample !== undefined ? { sample } : {}),
+		...(restockQuantity !== undefined ? { restockQuantity } : {}),
+		...(restockUnit !== undefined ? { restockUnit } : {}),
+		...(restockSample !== undefined ? { restockSample } : {}),
+		...(requirementKey !== undefined ? { requirementKey } : {}),
+		...(requirementQuantity !== undefined ? { requirementQuantity } : {}),
+		...(customized !== undefined ? { customized } : {})
+	};
 }
 
 function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingItem[] {
@@ -625,68 +625,8 @@ function sanitizeShopping(value: unknown, fallback: ShoppingItem[]): ShoppingIte
 	const result: ShoppingItem[] = [];
 	const usedIds = new Set<string>();
 	for (let i = 0; i < value.length && result.length < 1_000; i++) {
-		const raw = value[i];
-		if (!isRecord(raw)) continue;
-		const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 200) : '';
-		if (!name) continue;
-		const id = sanitizeId(raw.id, 'shopping', i, usedIds);
-		const quantity = clampNumber(raw.quantity, 0, 1_000_000, 0);
-		const unit = (typeof raw.unit === 'string' ? raw.unit.trim().slice(0, 40) : '') || 'piece';
-		const checked = Boolean(raw.checked);
-		const category =
-			typeof raw.category === 'string' && raw.category.trim()
-				? raw.category.trim().slice(0, 100)
-				: undefined;
-		const sourceKey =
-			typeof raw.sourceKey === 'string' && raw.sourceKey.trim()
-				? raw.sourceKey.slice(0, 200)
-				: undefined;
-		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
-		const parsedRestock = parseFiniteNumber(raw.restockQuantity);
-		const restockQuantity =
-			parsedRestock !== undefined && parsedRestock > 0
-				? Math.min(1_000_000, parsedRestock)
-				: undefined;
-		const restockUnit =
-			restockQuantity !== undefined && typeof raw.restockUnit === 'string' && raw.restockUnit.trim()
-				? raw.restockUnit.trim().slice(0, 40)
-				: undefined;
-		const restockSample =
-			restockQuantity !== undefined && typeof raw.restockSample === 'boolean'
-				? raw.restockSample
-				: undefined;
-		const cleanedRequirementKey =
-			typeof raw.requirementKey === 'string'
-				? raw.requirementKey
-						.replace(/\u0000/g, '::')
-						.replace(/[\u0001-\u001f\u007f-\u009f]+/g, ' ')
-						.trim()
-						.slice(0, 260)
-						.trim()
-				: '';
-		const requirementKey = cleanedRequirementKey || undefined;
-		const parsedRequirementQuantity = parseFiniteNumber(raw.requirementQuantity);
-		const requirementQuantity =
-			parsedRequirementQuantity !== undefined
-				? Math.min(10_000_000_000, Math.max(0, parsedRequirementQuantity))
-				: undefined;
-		const customized = typeof raw.customized === 'boolean' ? raw.customized : undefined;
-		result.push({
-			id,
-			name,
-			quantity,
-			unit,
-			checked,
-			...(category !== undefined ? { category } : {}),
-			...(sourceKey !== undefined ? { sourceKey } : {}),
-			...(sample !== undefined ? { sample } : {}),
-			...(restockQuantity !== undefined ? { restockQuantity } : {}),
-			...(restockUnit !== undefined ? { restockUnit } : {}),
-			...(restockSample !== undefined ? { restockSample } : {}),
-			...(requirementKey !== undefined ? { requirementKey } : {}),
-			...(requirementQuantity !== undefined ? { requirementQuantity } : {}),
-			...(customized !== undefined ? { customized } : {})
-		});
+		const item = sanitizeShoppingItemRecord(value[i], i, usedIds);
+		if (item) result.push(item);
 	}
 	return result;
 }
@@ -704,6 +644,7 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 				.filter(Boolean)
 				.slice(0, 8)
 		: undefined;
+	const pinnedTags = normalizePinnedTags(value.pinnedTags);
 	const onboardingStatus =
 		value.onboardingStatus === 'completed' || value.onboardingStatus === 'skipped'
 			? value.onboardingStatus
@@ -765,6 +706,7 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 		maxTime,
 		complexity,
 		...(cuisines !== undefined ? { cuisines } : {}),
+		...(pinnedTags !== undefined ? { pinnedTags } : {}),
 		...(onboardingStatus !== undefined ? { onboardingStatus } : {}),
 		theme,
 		dark,

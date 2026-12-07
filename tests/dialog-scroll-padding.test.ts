@@ -1,68 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-
-interface CssRule {
-	media: string | null;
-	selector: string;
-	declarations: Map<string, string>;
-}
-
-function parseCssRules(source: string): CssRule[] {
-	const cleaned = source.replace(/\/\*[\s\S]*?\*\//g, '');
-	const rules: CssRule[] = [];
-	const parseBlock = (block: string, media: string | null) => {
-		let index = 0;
-		while (index < block.length) {
-			while (index < block.length && /\s/.test(block[index])) index += 1;
-			if (index >= block.length) break;
-
-			const openBrace = block.indexOf('{', index);
-			const semicolon = block.indexOf(';', index);
-			if (semicolon !== -1 && (openBrace === -1 || semicolon < openBrace)) {
-				index = semicolon + 1;
-				continue;
-			}
-			if (openBrace === -1) break;
-
-			const header = block.slice(index, openBrace).trim();
-			let depth = 1;
-			let cursor = openBrace + 1;
-			while (cursor < block.length && depth > 0) {
-				if (block[cursor] === '{') depth += 1;
-				else if (block[cursor] === '}') depth -= 1;
-				cursor += 1;
-			}
-			const body = block.slice(openBrace + 1, cursor - 1);
-
-			if (header.startsWith('@media')) {
-				parseBlock(body, header.replace(/\s+/g, ' '));
-			} else if (!header.startsWith('@')) {
-				const declarations = new Map<string, string>();
-				for (const entry of body.split(';')) {
-					const colon = entry.indexOf(':');
-					if (colon === -1) continue;
-					const prop = entry.slice(0, colon).trim();
-					const value = entry
-						.slice(colon + 1)
-						.trim()
-						.replace(/\s+/g, ' ')
-						.replace(/\(\s+/g, '(')
-						.replace(/\s+\)/g, ')');
-					if (prop) declarations.set(prop, value);
-				}
-				rules.push({
-					media,
-					selector: header.replace(/\s+/g, ' '),
-					declarations
-				});
-			}
-			index = cursor;
-		}
-	};
-	parseBlock(cleaned, null);
-	return rules;
-}
+import { parseCssRules, splitTopLevelSelectors } from './helpers/css-rules.ts';
 
 function pxFromDeclaration(value: string | undefined, pattern: RegExp): number {
 	assert.ok(value, `Expected declaration matching ${pattern}`);
@@ -73,7 +12,7 @@ function pxFromDeclaration(value: string | undefined, pattern: RegExp): number {
 
 test('shared and mobile .flavor-dialog rules reserve scroll-padding-bottom above sticky .draft-footer and .modal-toast', () => {
 	const css = readFileSync('src/app.css', 'utf8');
-	const rules = parseCssRules(css);
+	const rules = parseCssRules(css, { normalizeParenWhitespace: true });
 	const expectedScrollPadding =
 		'calc(5.5rem + env(safe-area-inset-bottom) + var(--toast-clearance, 0px))';
 
@@ -94,7 +33,7 @@ test('shared and mobile .flavor-dialog rules reserve scroll-padding-bottom above
 	const mobileDialog = rules.find(
 		(rule) =>
 			rule.media === '@media (max-width: 650px)' &&
-			rule.selector.split(',').some((part) => part.trim() === '.flavor-dialog') &&
+			splitTopLevelSelectors(rule.selector).includes('.flavor-dialog') &&
 			rule.declarations.has('overscroll-behavior')
 	);
 	assert.ok(mobileDialog, 'Expected mobile @media (max-width: 650px) .flavor-dialog rule');
@@ -103,7 +42,7 @@ test('shared and mobile .flavor-dialog rules reserve scroll-padding-bottom above
 	const shortDialog = rules.find(
 		(rule) =>
 			rule.media === '@media (max-height: 500px)' &&
-			rule.selector.split(',').some((part) => part.trim() === '.flavor-dialog') &&
+			splitTopLevelSelectors(rule.selector).includes('.flavor-dialog') &&
 			rule.declarations.has('overscroll-behavior')
 	);
 	assert.ok(shortDialog, 'Expected short-height @media (max-height: 500px) .flavor-dialog rule');
@@ -342,7 +281,7 @@ test('shared and mobile .flavor-dialog rules reserve scroll-padding-bottom above
 test('html scroll-padding-bottom and .main-content padding-bottom clear fixed .toast across breakpoints', () => {
 	const css = readFileSync('src/app.css', 'utf8');
 	const pageSvelte = readFileSync('src/routes/+page.svelte', 'utf8');
-	const rules = parseCssRules(css);
+	const rules = parseCssRules(css, { normalizeParenWhitespace: true });
 	const expectedToastClearance =
 		'max(calc(6.5rem + env(safe-area-inset-bottom)), var(--toast-clearance, 0px))';
 
@@ -384,7 +323,7 @@ test('html scroll-padding-bottom and .main-content padding-bottom clear fixed .t
 	assert.equal(shortLandscapeHtml.declarations.has('scroll-padding-bottom'), false);
 
 	for (const rule of rules) {
-		const targetsHtml = rule.selector.split(',').some((part) => part.trim() === 'html');
+		const targetsHtml = splitTopLevelSelectors(rule.selector).includes('html');
 		if (!targetsHtml) continue;
 		for (const shorthand of [
 			'scroll-padding',
@@ -438,9 +377,7 @@ test('html scroll-padding-bottom and .main-content padding-bottom clear fixed .t
 	}
 
 	for (const rule of rules) {
-		const targetsMainContent = rule.selector
-			.split(',')
-			.some((part) => part.trim() === '.main-content');
+		const targetsMainContent = splitTopLevelSelectors(rule.selector).includes('.main-content');
 		if (!targetsMainContent) continue;
 		for (const shorthand of ['padding', 'padding-block', 'padding-block-end']) {
 			assert.equal(
@@ -481,7 +418,7 @@ test('html scroll-padding-bottom and .main-content padding-bottom clear fixed .t
 	const forcedToastBorder = rules.find(
 		(rule) =>
 			rule.media === '@media (forced-colors: active)' &&
-			rule.selector.split(',').some((part) => part.trim() === '.toast')
+			splitTopLevelSelectors(rule.selector).includes('.toast')
 	);
 	const focusVisibleButton = rules.find(
 		(rule) => rule.media === null && rule.selector.includes('button:focus-visible')

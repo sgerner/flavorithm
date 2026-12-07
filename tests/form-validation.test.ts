@@ -13,6 +13,7 @@ import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import {
+	MAX_MEAL_NOTE_LENGTH,
 	MAX_THINKING_BUDGET_TOKENS,
 	classifyAuthServerError,
 	describeBy,
@@ -23,6 +24,8 @@ import {
 	validateInviteCode,
 	validateLeftoverServings,
 	validateMealDate,
+	validateMealNote,
+	validateOptionalMealNote,
 	validatePantryInput,
 	validatePassword,
 	validatePlannedServings,
@@ -127,6 +130,21 @@ test('meal, leftover, pantry, invite, thinking budget, and auth validators enfor
 	assert.match(validateMealDate('2026-02-29'), /valid calendar date/);
 	assert.match(validateMealDate('2026-04-31'), /valid calendar date/);
 	assert.match(validateMealDate('2026-11-31'), /valid calendar date/);
+
+	assert.equal(validateMealNote('Thai takeout'), '');
+	assert.equal(validateMealNote(`  ${'a'.repeat(MAX_MEAL_NOTE_LENGTH)}  `), '');
+	assert.match(validateMealNote(''), /1 to 200 characters/);
+	assert.match(validateMealNote('   '), /1 to 200 characters/);
+	assert.match(validateMealNote('a'.repeat(MAX_MEAL_NOTE_LENGTH + 1)), /200 characters or fewer/);
+
+	assert.equal(validateOptionalMealNote(''), '');
+	assert.equal(validateOptionalMealNote('   '), '');
+	assert.equal(validateOptionalMealNote('Defrost chicken thighs'), '');
+	assert.equal(validateOptionalMealNote(`  ${'b'.repeat(MAX_MEAL_NOTE_LENGTH)}  `), '');
+	assert.match(
+		validateOptionalMealNote('b'.repeat(MAX_MEAL_NOTE_LENGTH + 1)),
+		/200 characters or fewer/
+	);
 
 	assert.equal(validatePlannedServings(1), '');
 	assert.equal(validatePlannedServings(24), '');

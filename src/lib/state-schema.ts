@@ -1,6 +1,11 @@
 import { z } from 'zod';
 import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { COVER_PATH, MAX_RECIPES } from '#lib/domain.ts';
+import {
+	normalizePinnedTags,
+	normalizeRecipeTagLabel,
+	normalizeRecipeTagMatchKey
+} from '#lib/recipe-draft.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -186,6 +191,7 @@ export const preferencesSchema = z
 		maxTime: z.number().min(0).max(100_000),
 		complexity: z.string().max(100),
 		cuisines: z.array(z.string().trim().min(1).max(80)).max(8).optional(),
+		pinnedTags: z.array(z.string().trim().min(1).max(60)).max(24).optional(),
 		onboardingStatus: z.enum(['completed', 'skipped']).optional(),
 		theme: z.string().max(100),
 		dark: z.boolean(),
@@ -233,12 +239,15 @@ export const preferencesSchema = z
 			);
 		}
 
+		const pinnedTags = normalizePinnedTags(raw.pinnedTags);
+
 		return {
 			diet: raw.diet,
 			allergies: raw.allergies,
 			maxTime: normalizeZero(raw.maxTime),
 			complexity: raw.complexity,
 			...(raw.cuisines !== undefined ? { cuisines: raw.cuisines } : {}),
+			...(pinnedTags !== undefined ? { pinnedTags } : {}),
 			...(raw.onboardingStatus !== undefined ? { onboardingStatus: raw.onboardingStatus } : {}),
 			theme,
 			dark: raw.dark,
@@ -269,6 +278,32 @@ const rawPantryDeductionSchema = z.object({
 	unit: z.string().max(40)
 });
 
+const rawShoppingItemSchema = z.object({
+	id: z.string().min(1).max(100),
+	name: z.string().trim().min(1).max(200),
+	quantity: z.number().min(0).max(1_000_000),
+	unit: z.string().max(40),
+	checked: z.boolean(),
+	note: z.string().max(200).optional(),
+	category: z.string().max(100).optional(),
+	sourceKey: z.string().max(200).optional(),
+	requirementKey: z
+		.string()
+		.max(260)
+		.refine((key) => !/[\u0000-\u001f\u007f-\u009f]/.test(key))
+		.optional(),
+	requirementQuantity: z.number().min(0).max(10_000_000_000).optional(),
+	customized: z.boolean().optional(),
+	sample: z.boolean().optional(),
+	restockQuantity: z.number().positive().max(1_000_000).optional(),
+	restockUnit: z.string().max(40).optional(),
+	restockSample: z.boolean().optional()
+});
+
+const rawRetiredShoppingItemSchema = rawShoppingItemSchema.extend({
+	checked: z.literal(true)
+});
+
 export const MAX_MEAL_NOTE_LENGTH = 200;
 
 const rawMealSchema = z
@@ -282,6 +317,7 @@ const rawMealSchema = z
 		completedAt: z.string().max(50).optional(),
 		leftoverServings: z.number().min(0).max(10_000).optional(),
 		pantryDeductions: z.array(rawPantryDeductionSchema).max(250).optional(),
+		retiredShopping: z.array(rawRetiredShoppingItemSchema).max(1_000).optional(),
 		sample: z.boolean().optional()
 	})
 	.superRefine((meal, ctx) => {
@@ -299,28 +335,22 @@ const rawMealSchema = z
 				message: 'Recipe meals require whole-number servings.'
 			});
 		}
+		if (meal.retiredShopping) {
+			const seen = new Set<string>();
+			for (let index = 0; index < meal.retiredShopping.length; index += 1) {
+				const { id } = meal.retiredShopping[index];
+				if (seen.has(id)) {
+					ctx.addIssue({
+						code: 'custom',
+						path: ['retiredShopping', index, 'id'],
+						message: `Duplicate retiredShopping id "${id}".`
+					});
+				} else {
+					seen.add(id);
+				}
+			}
+		}
 	});
-
-const rawShoppingItemSchema = z.object({
-	id: z.string().min(1).max(100),
-	name: z.string().trim().min(1).max(200),
-	quantity: z.number().min(0).max(1_000_000),
-	unit: z.string().max(40),
-	checked: z.boolean(),
-	category: z.string().max(100).optional(),
-	sourceKey: z.string().max(200).optional(),
-	requirementKey: z
-		.string()
-		.max(260)
-		.refine((key) => !/[\u0000-\u001f\u007f-\u009f]/.test(key))
-		.optional(),
-	requirementQuantity: z.number().min(0).max(10_000_000_000).optional(),
-	customized: z.boolean().optional(),
-	sample: z.boolean().optional(),
-	restockQuantity: z.number().positive().max(1_000_000).optional(),
-	restockUnit: z.string().max(40).optional(),
-	restockSample: z.boolean().optional()
-});
 
 function reportDuplicateEntityIds(
 	items: ReadonlyArray<{ id: string }>,
@@ -382,34 +412,10 @@ export const appStateSchema = z
 
 		const recipes: Recipe[] = raw.recipes.map((recipe) => normalizeRecipe(recipe));
 
-		const meals: Meal[] = raw.meals.map((meal) => {
-			const completedAt = meal.completedAt?.trim() || undefined;
-			const pantryDeductions: PantryDeduction[] | undefined =
-				completedAt !== undefined && meal.pantryDeductions?.length
-					? meal.pantryDeductions.map((ded) => ({
-							pantryId: ded.pantryId,
-							name: ded.name.trim(),
-							quantity: normalizeZero(ded.quantity),
-							unit: ded.unit
-						}))
-					: undefined;
-			return {
-				id: meal.id,
-				date: meal.date,
-				slot: meal.slot,
-				...(meal.recipeId !== undefined ? { recipeId: meal.recipeId } : {}),
-				...(meal.servings !== undefined ? { servings: normalizeZero(meal.servings) } : {}),
-				...(meal.note !== undefined ? { note: meal.note } : {}),
-				...(completedAt !== undefined ? { completedAt } : {}),
-				...(meal.leftoverServings !== undefined
-					? { leftoverServings: normalizeZero(meal.leftoverServings) }
-					: {}),
-				...(pantryDeductions !== undefined ? { pantryDeductions } : {}),
-				...(meal.sample !== undefined ? { sample: meal.sample } : {})
-			};
-		});
-
-		const shopping: ShoppingItem[] = raw.shopping.map((item) => {
+		const normalizeRawShoppingItem = (
+			item: z.infer<typeof rawShoppingItemSchema>
+		): ShoppingItem => {
+			const note = item.note?.trim() || undefined;
 			const category = item.category?.trim() || undefined;
 			const sourceKey = item.sourceKey?.trim() ? item.sourceKey : undefined;
 			const restockQuantity =
@@ -423,6 +429,7 @@ export const appStateSchema = z
 				quantity: normalizeZero(item.quantity),
 				unit: item.unit.trim() || 'piece',
 				checked: item.checked,
+				...(note !== undefined ? { note } : {}),
 				...(category !== undefined ? { category } : {}),
 				...(sourceKey !== undefined ? { sourceKey } : {}),
 				...(item.sample !== undefined ? { sample: item.sample } : {}),
@@ -435,7 +442,41 @@ export const appStateSchema = z
 					: {}),
 				...(item.customized !== undefined ? { customized: item.customized } : {})
 			};
+		};
+
+		const meals: Meal[] = raw.meals.map((meal) => {
+			const completedAt = meal.completedAt?.trim() || undefined;
+			const pantryDeductions: PantryDeduction[] | undefined =
+				completedAt !== undefined && meal.pantryDeductions?.length
+					? meal.pantryDeductions.map((ded) => ({
+							pantryId: ded.pantryId,
+							name: ded.name.trim(),
+							quantity: normalizeZero(ded.quantity),
+							unit: ded.unit
+						}))
+					: undefined;
+			const retiredShopping: ShoppingItem[] | undefined =
+				completedAt !== undefined && meal.retiredShopping?.length
+					? meal.retiredShopping.map((item) => normalizeRawShoppingItem(item))
+					: undefined;
+			return {
+				id: meal.id,
+				date: meal.date,
+				slot: meal.slot,
+				...(meal.recipeId !== undefined ? { recipeId: meal.recipeId } : {}),
+				...(meal.servings !== undefined ? { servings: normalizeZero(meal.servings) } : {}),
+				...(meal.note !== undefined ? { note: meal.note } : {}),
+				...(completedAt !== undefined ? { completedAt } : {}),
+				...(meal.leftoverServings !== undefined
+					? { leftoverServings: normalizeZero(meal.leftoverServings) }
+					: {}),
+				...(pantryDeductions !== undefined ? { pantryDeductions } : {}),
+				...(retiredShopping !== undefined ? { retiredShopping } : {}),
+				...(meal.sample !== undefined ? { sample: meal.sample } : {})
+			};
 		});
+
+		const shopping: ShoppingItem[] = raw.shopping.map((item) => normalizeRawShoppingItem(item));
 
 		return {
 			pantry,
@@ -654,11 +695,13 @@ const MEAL_OPT = [
 	'completedAt',
 	'leftoverServings',
 	'pantryDeductions',
+	'retiredShopping',
 	'sample'
 ] as const;
 const DED_REQ = ['pantryId', 'name', 'quantity', 'unit'] as const;
 const SHOPPING_REQ = ['id', 'name', 'quantity', 'unit', 'checked'] as const;
 const SHOPPING_OPT = [
+	'note',
 	'category',
 	'sourceKey',
 	'requirementKey',
@@ -681,6 +724,7 @@ const PREFS_REQ = [
 ] as const;
 const PREFS_OPT = [
 	'cuisines',
+	'pinnedTags',
 	'onboardingStatus',
 	'reasoning',
 	'chatgptAccountId',
@@ -689,6 +733,35 @@ const PREFS_OPT = [
 ] as const;
 const REASONING_OPT = ['effort', 'enabled', 'budgetTokens'] as const;
 const EMPTY_KEYS: readonly string[] = [];
+
+function isFastNormalizedShoppingItem(item: unknown, cleanProto: boolean): item is ShoppingItem {
+	return !(
+		!isPlainObject(item) ||
+		!hasExactOptionalKeys(item, SHOPPING_REQ, SHOPPING_OPT, cleanProto) ||
+		!isBoundedString(item.id, 1, 100) ||
+		!isAlreadyTrimmedString(item.name, 1, 200) ||
+		!isCanonicalNumber(item.quantity, 0, 1_000_000) ||
+		!isAlreadyTrimmedString(item.unit, 1, 40) ||
+		typeof item.checked !== 'boolean' ||
+		(item.note !== undefined && !isAlreadyTrimmedString(item.note, 1, 200)) ||
+		(item.category !== undefined && !isAlreadyTrimmedString(item.category, 1, 100)) ||
+		(item.sourceKey !== undefined &&
+			!(isBoundedString(item.sourceKey, 1, 200) && item.sourceKey.trim().length > 0)) ||
+		(item.requirementKey !== undefined &&
+			(!isBoundedString(item.requirementKey, 1, 260) ||
+				/[\u0000-\u001f\u007f-\u009f]/.test(item.requirementKey))) ||
+		(item.requirementQuantity !== undefined &&
+			!isCanonicalNumber(item.requirementQuantity, 0, 10_000_000_000)) ||
+		(item.customized !== undefined && typeof item.customized !== 'boolean') ||
+		(item.sample !== undefined && typeof item.sample !== 'boolean') ||
+		(item.restockQuantity !== undefined &&
+			!(isCanonicalNumber(item.restockQuantity, 0, 1_000_000) && item.restockQuantity > 0)) ||
+		(item.restockUnit !== undefined &&
+			(item.restockQuantity === undefined || !isAlreadyTrimmedString(item.restockUnit, 1, 40))) ||
+		(item.restockSample !== undefined &&
+			(item.restockQuantity === undefined || typeof item.restockSample !== 'boolean'))
+	);
+}
 
 function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState {
 	const cleanProto = isObjectPrototypeClean();
@@ -872,37 +945,34 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 				}
 			}
 		}
+		if (meal.retiredShopping !== undefined) {
+			if (
+				meal.completedAt === undefined ||
+				!Array.isArray(meal.retiredShopping) ||
+				meal.retiredShopping.length < 1 ||
+				meal.retiredShopping.length > 1_000
+			) {
+				return false;
+			}
+			for (let j = 0; j < meal.retiredShopping.length; j += 1) {
+				const retiredItem = meal.retiredShopping[j];
+				if (
+					!isFastNormalizedShoppingItem(retiredItem, cleanProto) ||
+					retiredItem.checked !== true
+				) {
+					return false;
+				}
+			}
+			if (!hasUniqueEntityIds(meal.retiredShopping as ReadonlyArray<{ id: string }>)) {
+				return false;
+			}
+		}
 	}
 	if (!hasUniqueEntityIds(value.meals as ReadonlyArray<{ id: string }>)) return false;
 
 	if (!Array.isArray(value.shopping) || value.shopping.length > 1_000) return false;
 	for (let i = 0; i < value.shopping.length; i += 1) {
-		const item = value.shopping[i];
-		if (
-			!isPlainObject(item) ||
-			!hasExactOptionalKeys(item, SHOPPING_REQ, SHOPPING_OPT, cleanProto) ||
-			!isBoundedString(item.id, 1, 100) ||
-			!isAlreadyTrimmedString(item.name, 1, 200) ||
-			!isCanonicalNumber(item.quantity, 0, 1_000_000) ||
-			!isAlreadyTrimmedString(item.unit, 1, 40) ||
-			typeof item.checked !== 'boolean' ||
-			(item.category !== undefined && !isAlreadyTrimmedString(item.category, 1, 100)) ||
-			(item.sourceKey !== undefined &&
-				!(isBoundedString(item.sourceKey, 1, 200) && item.sourceKey.trim().length > 0)) ||
-			(item.requirementKey !== undefined &&
-				(!isBoundedString(item.requirementKey, 1, 260) ||
-					/[\u0000-\u001f\u007f-\u009f]/.test(item.requirementKey))) ||
-			(item.requirementQuantity !== undefined &&
-				!isCanonicalNumber(item.requirementQuantity, 0, 10_000_000_000)) ||
-			(item.customized !== undefined && typeof item.customized !== 'boolean') ||
-			(item.sample !== undefined && typeof item.sample !== 'boolean') ||
-			(item.restockQuantity !== undefined &&
-				!(isCanonicalNumber(item.restockQuantity, 0, 1_000_000) && item.restockQuantity > 0)) ||
-			(item.restockUnit !== undefined &&
-				(item.restockQuantity === undefined || !isAlreadyTrimmedString(item.restockUnit, 1, 40))) ||
-			(item.restockSample !== undefined &&
-				(item.restockQuantity === undefined || typeof item.restockSample !== 'boolean'))
-		) {
+		if (!isFastNormalizedShoppingItem(value.shopping[i], cleanProto)) {
 			return false;
 		}
 	}
@@ -934,6 +1004,25 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 		if (!Array.isArray(prefs.cuisines) || prefs.cuisines.length > 8) return false;
 		for (let i = 0; i < prefs.cuisines.length; i += 1) {
 			if (!isAlreadyTrimmedString(prefs.cuisines[i], 1, 80)) return false;
+		}
+	}
+	if (prefs.pinnedTags !== undefined) {
+		if (
+			!Array.isArray(prefs.pinnedTags) ||
+			prefs.pinnedTags.length === 0 ||
+			prefs.pinnedTags.length > 24
+		) {
+			return false;
+		}
+		const seenKeys = new Set<string>();
+		for (let i = 0; i < prefs.pinnedTags.length; i += 1) {
+			const tag = prefs.pinnedTags[i];
+			if (!isAlreadyTrimmedString(tag, 1, 60) || normalizeRecipeTagLabel(tag) !== tag) {
+				return false;
+			}
+			const key = normalizeRecipeTagMatchKey(tag) || tag.toLowerCase();
+			if (seenKeys.has(key)) return false;
+			seenKeys.add(key);
 		}
 	}
 	if (prefs.reasoning !== undefined) {
@@ -979,6 +1068,27 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 		}
 	}
 	return true;
+}
+
+function cloneNormalizedShoppingItem(item: ShoppingItem): ShoppingItem {
+	return {
+		id: item.id,
+		name: item.name,
+		quantity: item.quantity,
+		unit: item.unit,
+		checked: item.checked,
+		...(item.category !== undefined ? { category: item.category } : {}),
+		...(item.sourceKey !== undefined ? { sourceKey: item.sourceKey } : {}),
+		...(item.sample !== undefined ? { sample: item.sample } : {}),
+		...(item.restockQuantity !== undefined ? { restockQuantity: item.restockQuantity } : {}),
+		...(item.restockUnit !== undefined ? { restockUnit: item.restockUnit } : {}),
+		...(item.restockSample !== undefined ? { restockSample: item.restockSample } : {}),
+		...(item.requirementKey !== undefined ? { requirementKey: item.requirementKey } : {}),
+		...(item.requirementQuantity !== undefined
+			? { requirementQuantity: item.requirementQuantity }
+			: {}),
+		...(item.customized !== undefined ? { customized: item.customized } : {})
+	};
 }
 
 function cloneNormalizedState(state: AppState): AppState {
@@ -1053,26 +1163,14 @@ function cloneNormalizedState(state: AppState): AppState {
 						}))
 					}
 				: {}),
+			...(meal.retiredShopping !== undefined
+				? {
+						retiredShopping: meal.retiredShopping.map((item) => cloneNormalizedShoppingItem(item))
+					}
+				: {}),
 			...(meal.sample !== undefined ? { sample: meal.sample } : {})
 		})),
-		shopping: state.shopping.map((item) => ({
-			id: item.id,
-			name: item.name,
-			quantity: item.quantity,
-			unit: item.unit,
-			checked: item.checked,
-			...(item.category !== undefined ? { category: item.category } : {}),
-			...(item.sourceKey !== undefined ? { sourceKey: item.sourceKey } : {}),
-			...(item.sample !== undefined ? { sample: item.sample } : {}),
-			...(item.restockQuantity !== undefined ? { restockQuantity: item.restockQuantity } : {}),
-			...(item.restockUnit !== undefined ? { restockUnit: item.restockUnit } : {}),
-			...(item.restockSample !== undefined ? { restockSample: item.restockSample } : {}),
-			...(item.requirementKey !== undefined ? { requirementKey: item.requirementKey } : {}),
-			...(item.requirementQuantity !== undefined
-				? { requirementQuantity: item.requirementQuantity }
-				: {}),
-			...(item.customized !== undefined ? { customized: item.customized } : {})
-		})),
+		shopping: state.shopping.map((item) => cloneNormalizedShoppingItem(item)),
 		...(state.dismissedShopping !== undefined
 			? {
 					dismissedShopping: Object.fromEntries(
@@ -1090,6 +1188,9 @@ function cloneNormalizedState(state: AppState): AppState {
 			complexity: state.preferences.complexity,
 			...(state.preferences.cuisines !== undefined
 				? { cuisines: state.preferences.cuisines.slice() }
+				: {}),
+			...(state.preferences.pinnedTags !== undefined
+				? { pinnedTags: state.preferences.pinnedTags.slice() }
 				: {}),
 			...(state.preferences.onboardingStatus !== undefined
 				? { onboardingStatus: state.preferences.onboardingStatus }

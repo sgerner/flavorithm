@@ -974,7 +974,7 @@ test('Anthropic butler chat replaces open preferences.ratings maps on the wire a
 
 	const commandVariants = observedSchema.properties.commands.items.anyOf as any[];
 	assert.equal(observedSchema.properties.commands.items.oneOf, undefined);
-	assert.equal(commandVariants.length, 18);
+	assert.equal(commandVariants.length, 19);
 	assert.equal(commandVariants.length, ButlerCommandSchema.options.length);
 	const mealReopenVariant = commandVariants.find(
 		(variant) => variant.properties?.type?.const === 'meal.reopen'
@@ -1206,6 +1206,11 @@ test('butler chat prompt documents meal.reopen and cascade-drops meal.reopen on 
 			(body) => {
 				const system = String(body.messages[0].content);
 				assert.match(system, /meal\.reopen/);
+				assert.match(
+					system,
+					/restore its recorded pantry deductions and retired checked purchases/
+				);
+				assert.match(system, /chain meal\.reopen, meal\.upsert, and meal\.complete/);
 				assert.match(system, /share-plan/);
 				assert.match(system, /export-calendar/);
 			}
@@ -1228,7 +1233,7 @@ test('butler chat prompt and schema support selectedRecipeServings, selectedReci
 	pinned.servings = 2;
 	kitchen.recipes = [pinned, ...kitchen.recipes.slice(1)];
 
-	assert.equal(ButlerCommandSchema.options.length, 18);
+	assert.equal(ButlerCommandSchema.options.length, 19);
 	let observedSchema: any;
 	await runAIRequest(
 		{
@@ -1258,7 +1263,7 @@ test('butler chat prompt and schema support selectedRecipeServings, selectedReci
 		}
 	);
 	const commandAnyOf = observedSchema.properties.commands.items.anyOf as Array<Record<string, any>>;
-	assert.equal(commandAnyOf.length, 18);
+	assert.equal(commandAnyOf.length, 19);
 	const shoppingGenerateVariant = commandAnyOf.find(
 		(variant) => variant.properties?.type?.const === 'shopping.generate'
 	);
@@ -1402,4 +1407,170 @@ test('butler chat preserves note-only meal.upsert proposals and drops entries la
 			}
 		}
 	]);
+});
+
+test('butler chat supports recipe.tag batch tagging, canonical variant matching, cascade isolation, and preferences.update pinnedTags', async () => {
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const { applyButlerCommands } = await import('../src/lib/butler.ts');
+	const kitchen = createInitialState();
+	const firstId = kitchen.recipes[0]!.id;
+	const secondId = kitchen.recipes[1]!.id;
+	kitchen.recipes[0]!.tags = ['dessert', 'quick'];
+	kitchen.recipes[1]!.tags = ['dinner', 'weeknight'];
+
+	const chatResult = (await runAIRequest(
+		{
+			...request,
+			messages: [
+				{
+					role: 'user',
+					content:
+						'Tag the first two recipes as desserts and high-protein, remove quick, and pin weeknight and dessert.'
+				}
+			],
+			context: JSON.stringify({ ...kitchen, today: '2026-12-06' })
+		},
+		provider(
+			{
+				reply: 'Tagged your recipes and pinned weeknight and dessert.',
+				commands: [
+					{
+						type: 'recipe.upsert',
+						recipe: {
+							...kitchen.recipes[0],
+							id: 'broken-new-recipe',
+							servings: 0
+						}
+					},
+					{
+						type: 'recipe.tag',
+						ids: [firstId, secondId, 'broken-new-recipe', 'hallucinated-missing-id'],
+						addTags: ['desserts', 'high-protein'],
+						removeTags: ['quick']
+					},
+					{
+						type: 'recipe.tag',
+						ids: ['broken-new-recipe'],
+						addTags: ['orphan']
+					},
+					{
+						type: 'preferences.update',
+						preferences: {
+							pinnedTags: ['weeknights', 'desserts']
+						}
+					}
+				]
+			},
+			(body) => {
+				const system = String(body.messages[0].content);
+				assert.match(system, /recipe\.tag/);
+				assert.match(system, /pinnedTags/);
+			}
+		)
+	)) as { reply: string; commands: any[]; droppedCommands?: number };
+
+	// Invalid recipe.upsert + orphan recipe.tag are dropped, while valid IDs in mixed recipe.tag survive!
+	assert.equal(chatResult.droppedCommands, 2);
+	assert.equal(chatResult.commands.length, 2);
+	assert.deepEqual(chatResult.commands[0], {
+		type: 'recipe.tag',
+		ids: [firstId, secondId],
+		addTags: ['desserts', 'high-protein'],
+		removeTags: ['quick']
+	});
+
+	const applied = applyButlerCommands(kitchen, chatResult.commands);
+	const updatedFirst = applied.state.recipes.find((item) => item.id === firstId)!;
+	const updatedSecond = applied.state.recipes.find((item) => item.id === secondId)!;
+	assert.deepEqual(updatedFirst.tags, ['dessert', 'high-protein']);
+	assert.deepEqual(updatedSecond.tags, ['dinner', 'weeknight', 'dessert', 'high-protein']);
+	assert.deepEqual(applied.state.preferences.pinnedTags, ['weeknight', 'dessert']);
+
+	// Clearing pinnedTags with [] omits preferences.pinnedTags so strict normalized equality holds.
+	const cleared = applyButlerCommands(applied.state, [
+		{ type: 'preferences.update', preferences: { pinnedTags: [] } }
+	]);
+	assert.equal(cleared.state.preferences.pinnedTags, undefined);
+	assert.equal('pinnedTags' in cleared.state.preferences, false);
+});
+
+test('butler chat wire schema preserves additionalProperties: false across all 19 variants and round-trips shopping.upsert item.note', async () => {
+	const { createNewUserState } = await import('../src/lib/data.ts');
+	const { buildButlerActions } = await import('../src/lib/butler-actions.ts');
+	const kitchen = createNewUserState();
+
+	const anthropicPayload = {
+		reply: 'I have prepared a lactose-free milk entry for your shopping list.',
+		commands: [
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: 'milk-note',
+					name: 'milk',
+					quantity: 1,
+					unit: 'qt',
+					checked: false,
+					category: 'Dairy & eggs',
+					note: 'lactose-free'
+				}
+			}
+		]
+	};
+
+	let observedBody: any;
+	const chatResult = (await runAIRequest(
+		{
+			...request,
+			provider: 'anthropic',
+			model: 'claude-sonnet-4-5',
+			messages: [{ role: 'user', content: 'Add lactose-free milk to my shopping list.' }],
+			context: JSON.stringify({ ...kitchen, today: '2026-12-06' })
+		},
+		async (_url, init) => {
+			observedBody = JSON.parse(String(init?.body));
+			return new Response(
+				JSON.stringify({
+					stop_reason: 'end_turn',
+					content: [{ type: 'text', text: JSON.stringify(anthropicPayload) }]
+				}),
+				{ headers: { 'Content-Type': 'application/json' } }
+			);
+		}
+	)) as { reply: string; commands: any[]; droppedCommands?: number };
+
+	assert.match(
+		String(observedBody.system),
+		/For shopping\.upsert, keep item\.name as the clean canonical ingredient name.*optional item\.note/
+	);
+	const schema = observedBody.output_config?.format?.schema;
+	assert.ok(schema);
+	assert.equal(schema.additionalProperties, false);
+	const variants =
+		schema.properties?.commands?.items?.anyOf ?? schema.properties?.commands?.items?.oneOf ?? [];
+	assert.equal(variants.length, 19);
+	for (const variant of variants) {
+		assert.equal(variant.additionalProperties, false);
+	}
+	const shoppingUpsert = variants.find(
+		(variant: any) =>
+			variant.properties?.type?.const === 'shopping.upsert' ||
+			variant.properties?.type?.enum?.[0] === 'shopping.upsert'
+	);
+	assert.ok(shoppingUpsert);
+	assert.equal(shoppingUpsert.properties.item.additionalProperties, false);
+	assert.ok('note' in shoppingUpsert.properties.item.properties);
+
+	assert.equal(chatResult.droppedCommands, undefined);
+	assert.equal(chatResult.commands.length, 1);
+	assert.equal(chatResult.commands[0].item.name, 'milk');
+	assert.equal(chatResult.commands[0].item.note, 'lactose-free');
+
+	const actions = buildButlerActions(
+		chatResult.commands,
+		kitchen,
+		new Date('2026-12-06T12:00:00Z')
+	);
+	assert.equal(actions.length, 1);
+	assert.match(actions[0].summary, /lactose-free/);
+	assert.match(actions[0].details[0] ?? '', /lactose-free/);
 });

@@ -1500,17 +1500,32 @@ export function consumeRateLimit(key: string, limit: number, windowMs: number): 
 
 function sanitizePersonalPreferences(preferences: Preferences): Preferences {
 	const parsed = preferencesSchema.safeParse(preferences);
-	if (parsed.success) return parsed.data;
+	if (parsed.success) {
+		if (parsed.data.pinnedTags !== undefined && parsed.data.pinnedTags.length === 0) {
+			const { pinnedTags: _emptyPinned, ...withoutEmptyPinned } = parsed.data;
+			return withoutEmptyPinned;
+		}
+		return parsed.data;
+	}
+	const rawPinnedTags = Array.isArray(preferences.pinnedTags)
+		? preferences.pinnedTags
+				.filter((tag): tag is string => typeof tag === 'string')
+				.map((tag) => tag.trim().replace(/\s+/g, ' '))
+				.filter((tag) => tag.length >= 1 && tag.length <= 60)
+				.slice(0, 24)
+		: undefined;
+	const { chatgptAccountId: _hostAccountId, pinnedTags: _rawPinnedTags, ...baseRest } = preferences;
+	const rest: Preferences =
+		rawPinnedTags && rawPinnedTags.length > 0
+			? { ...baseRest, pinnedTags: rawPinnedTags }
+			: baseRest;
 	const trimmedAccountId =
 		typeof preferences.chatgptAccountId === 'string' && preferences.chatgptAccountId.trim()
 			? preferences.chatgptAccountId.trim().slice(0, 100)
 			: undefined;
 	if (trimmedAccountId && trimmedAccountId !== HOST_CONNECTION_ID) {
-		return trimmedAccountId === preferences.chatgptAccountId
-			? preferences
-			: { ...preferences, chatgptAccountId: trimmedAccountId };
+		return { ...rest, chatgptAccountId: trimmedAccountId };
 	}
-	const { chatgptAccountId: _hostAccountId, ...rest } = preferences;
 	return trimmedAccountId === HOST_CONNECTION_ID && rest.provider === 'chatgpt'
 		? { ...rest, model: '' }
 		: rest;
@@ -1635,11 +1650,19 @@ export function saveStateWithEtag(
 		...(hasDismissedShopping ? { dismissedShopping: canonical.dismissedShopping } : {})
 	};
 	const sanitizedPreferences = sanitizePersonalPreferences(preferences);
-	const { ratings: existingRatings, ...preferencesWithoutRatings } = sanitizedPreferences;
+	const {
+		ratings: existingRatings,
+		pinnedTags: existingPinnedTags,
+		...preferencesWithoutRatings
+	} = sanitizedPreferences;
+	const preferencesWithPinned: Preferences =
+		existingPinnedTags && existingPinnedTags.length > 0
+			? { ...preferencesWithoutRatings, pinnedTags: existingPinnedTags }
+			: preferencesWithoutRatings;
 	const personalPreferences: Preferences =
 		rawRatings.length > 0 || existingRatings !== undefined
-			? { ...preferencesWithoutRatings, ratings }
-			: preferencesWithoutRatings;
+			? { ...preferencesWithPinned, ratings }
+			: preferencesWithPinned;
 	const sharedJson = JSON.stringify(shared);
 	const personalPreferencesJson = JSON.stringify(personalPreferences);
 	const now = Date.now();

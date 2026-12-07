@@ -4,12 +4,17 @@ import { render } from 'svelte/server';
 import * as svelteRuntime from 'svelte';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import {
+	compileSvelteClientScript,
 	compileSvelteServer,
 	componentModule,
+	createPageModulePreset,
 	iconProxy,
+	injectScriptHook,
+	loadSvelteClientComponent,
 	loadSvelteServerComponent,
 	noopComponentModule,
-	readRepoFile
+	readRepoFile,
+	svelteClient
 } from './helpers/svelte-vm-registry.ts';
 import * as discoveryMod from '../src/lib/discovery.ts';
 import { rankRecipes } from '../src/lib/discovery.ts';
@@ -499,4 +504,226 @@ test('RecipeDetail Nutrition facts tab renders Cancel while busy and stages curr
 	assert.match(stagedHtml, /-30mg/);
 	assert.match(stagedHtml, /No change/);
 	assert.doesNotMatch(stagedHtml, />Cancel<\/button>/);
+
+	// Inline Edit tags button renders alongside clickable browse tag badges and matches canonical variants
+	const browseHtml = render(RecipeDetailServer, {
+		props: {
+			...baseProps,
+			recipe: sampleRecipe({ tags: ['weeknight', 'pasta'] }),
+			tab: 'recipe' as const,
+			busy: false,
+			activeTags: ['weeknights'],
+			householdTags: ['weeknight', 'vegetarian', 'meal-prep'],
+			filterByTag: () => {},
+			onUpdateTags: () => {}
+		}
+	}).body;
+	assert.match(browseHtml, /class="secondary edit-recipe-tags-button\b[^"]*"/);
+	assert.match(browseHtml, /Edit tags<\/button>/);
+	assert.match(browseHtml, /aria-pressed="true"[^>]*>weeknight<\/button>/);
+	assert.match(browseHtml, /aria-pressed="false"[^>]*>pasta<\/button>/);
+});
+
+test('RecipeDetail inline Edit tags resolves canonical variants and dismisses on Escape before closing dialog, and RecipeImport/RecipeEditor render searchable tag suggestions', () => {
+	// 1. RecipeDetail client VM: inline Edit tags toggles/adds canonical tags and Escape closes editor first
+	let detailApi!: {
+		readonly editingTags: boolean;
+		readonly newTagCandidate: string;
+		setTagQuery: (q: string) => void;
+		toggleInlineTags: () => void;
+		commitTagToggle: (rawTag: string, clearQuery?: boolean) => void;
+		handleTagQueryKeydown: (e: KeyboardEvent) => void;
+		handleEscape: (e: KeyboardEvent) => void;
+	};
+	const hookedDetailJs = compileSvelteClientScript(
+		injectScriptHook(
+			readRepoFile('src/lib/components/RecipeDetail.svelte'),
+			`
+	(globalThis as any).__onDetailInit?.({
+		get editingTags() { return editingTags; },
+		get newTagCandidate() { return newTagCandidate; },
+		setTagQuery: (q: string) => { tagQuery = q; },
+		toggleInlineTags: () => { void toggleTagEditor(); },
+		commitTagToggle,
+		handleTagQueryKeydown,
+		handleEscape
+	});`,
+			'src/lib/components/RecipeDetail.svelte'
+		),
+		'src/lib/components/RecipeDetail.svelte'
+	);
+	const DetailClient = loadSvelteClientComponent(hookedDetailJs, {
+		label: 'src/lib/components/RecipeDetail.svelte',
+		allowlist: createPageModulePreset({}, { mode: 'client-script' }),
+		globals: {
+			__onDetailInit: (api: typeof detailApi) => {
+				detailApi = api;
+			}
+		}
+	});
+
+	let closeCalls = 0;
+	let liveRecipe = svelteClient.proxy(sampleRecipe({ tags: ['pasta', 'quick'] }));
+	const disposeDetail = svelteClient.effect_root(() => {
+		DetailClient(null, {
+			get recipe() {
+				return liveRecipe;
+			},
+			householdTags: ['dessert', 'weeknight', 'quick'],
+			close: () => {
+				closeCalls += 1;
+			},
+			onUpdateTags: (next: string[]) => {
+				liveRecipe.tags = next;
+			},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {},
+			busy: false
+		});
+	});
+	try {
+		assert.equal(detailApi.editingTags, false);
+		detailApi.toggleInlineTags();
+		assert.equal(detailApi.editingTags, true);
+		detailApi.commitTagToggle('quick');
+		assert.deepEqual(liveRecipe.tags, ['pasta']);
+
+		// Enter on plural variant 'desserts' resolves against existing household tag 'dessert'
+		detailApi.setTagQuery('desserts');
+		detailApi.handleTagQueryKeydown({
+			key: 'Enter',
+			preventDefault: () => {}
+		} as unknown as KeyboardEvent);
+		assert.deepEqual(liveRecipe.tags, ['pasta', 'dessert']);
+
+		// First Escape closes inline tag editor without closing RecipeDetail modal
+		let firstPrevented = false;
+		detailApi.handleEscape({
+			preventDefault: () => {
+				firstPrevented = true;
+			}
+		} as unknown as KeyboardEvent);
+		assert.equal(firstPrevented, true);
+		assert.equal(detailApi.editingTags, false);
+		assert.equal(closeCalls, 0);
+
+		// Re-open, add brand-new tag via Enter, then close on Escape
+		detailApi.toggleInlineTags();
+		detailApi.setTagQuery('holiday baking');
+		assert.equal(detailApi.newTagCandidate, 'holiday baking');
+		detailApi.handleTagQueryKeydown({
+			key: 'Enter',
+			preventDefault: () => {}
+		} as unknown as KeyboardEvent);
+		assert.deepEqual(liveRecipe.tags, ['pasta', 'dessert', 'holiday baking']);
+
+		// Close inline editor on Escape, then second Escape closes RecipeDetail modal
+		detailApi.handleEscape({ preventDefault: () => {} } as unknown as KeyboardEvent);
+		assert.equal(detailApi.editingTags, false);
+		assert.equal(closeCalls, 0);
+		detailApi.handleEscape({ preventDefault: () => {} } as unknown as KeyboardEvent);
+		assert.equal(closeCalls, 1);
+	} finally {
+		disposeDetail();
+	}
+
+	// 2. RecipeImport & RecipeEditor SSR: render SearchPicker + suggested household tags, with RecipeImport Tags above collapsed More recipe details
+	const serverPreset = createPageModulePreset({ svelte: svelteRuntime }, { mode: 'server' });
+	const FormFieldServer = loadSvelteServerComponent(
+		compileSvelteServer(readRepoFile('src/lib/components/FormField.svelte'), 'FormField.svelte'),
+		serverPreset,
+		{},
+		'FormField.svelte'
+	);
+	const SearchPickerServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/SearchPicker.svelte'),
+			'SearchPicker.svelte'
+		),
+		serverPreset,
+		{},
+		'SearchPicker.svelte'
+	);
+	const ModalDialogServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/ModalDialog.svelte'),
+			'ModalDialog.svelte'
+		),
+		serverPreset,
+		{},
+		'ModalDialog.svelte'
+	);
+	const componentAllowlist = {
+		...serverPreset,
+		'./FormField.svelte': componentModule(FormFieldServer),
+		'./StatusRegion.svelte': noopComponentModule,
+		'#lib/components/FormField.svelte': componentModule(FormFieldServer),
+		'#lib/components/SearchPicker.svelte': componentModule(SearchPickerServer),
+		'#lib/components/ModalDialog.svelte': componentModule(ModalDialogServer)
+	};
+
+	const RecipeImportServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/RecipeImport.svelte'),
+			'RecipeImport.svelte'
+		),
+		componentAllowlist,
+		{},
+		'RecipeImport.svelte'
+	);
+	const importReviewHtml = render(RecipeImportServer, {
+		props: {
+			householdTags: ['dessert', 'weeknight', 'high-protein'],
+			session: {
+				url: '',
+				text: '',
+				photo: '',
+				photoName: '',
+				draft: sampleRecipe({ title: 'Berry Tart', tags: ['dessert'] }),
+				baseline: null,
+				assumptions: [],
+				reviewingDraft: true
+			},
+			capture: async () => null,
+			save: () => {}
+		}
+	}).body;
+	const importTagsIdx = importReviewHtml.indexOf('id="import-tags"');
+	const importPickerIdx = importReviewHtml.indexOf('id="import-tag-picker"');
+	const moreDetailsIdx = importReviewHtml.indexOf('More recipe details');
+	assert.notEqual(importTagsIdx, -1, 'expected #import-tags in RecipeImport review form');
+	assert.notEqual(importPickerIdx, -1, 'expected #import-tag-picker SearchPicker in RecipeImport');
+	assert.notEqual(moreDetailsIdx, -1, 'expected More recipe details disclosure in RecipeImport');
+	assert.ok(
+		importTagsIdx < moreDetailsIdx && importPickerIdx < moreDetailsIdx,
+		'expected Tags input and SearchPicker above collapsed More recipe details disclosure'
+	);
+	assert.match(importReviewHtml, /aria-label="weeknight add tag"/);
+
+	const RecipeEditorServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/RecipeEditor.svelte'),
+			'RecipeEditor.svelte'
+		),
+		componentAllowlist,
+		{},
+		'RecipeEditor.svelte'
+	);
+	const editorHtml = render(RecipeEditorServer, {
+		props: {
+			recipe: sampleRecipe({ tags: ['dessert'] }),
+			householdTags: ['dessert', 'weeknight', 'meal-prep'],
+			cancel: () => {},
+			save: () => {}
+		}
+	}).body;
+	assert.match(editorHtml, /id="editor-tags"/);
+	assert.match(editorHtml, /id="editor-tag-picker"/);
+	assert.match(editorHtml, /aria-label="weeknight add tag"/);
 });

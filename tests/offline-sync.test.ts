@@ -10,7 +10,8 @@ import {
 	completeRecipe,
 	deleteShoppingRow,
 	reconcileShoppingList,
-	refreshRangeShopping,
+	reopenMeal,
+	shopMealPlanScope,
 	transferPurchasedItemsToPantry,
 	upsertMeal
 } from '../src/lib/kitchen-workflows.ts';
@@ -1292,13 +1293,48 @@ test('isKitchenState shares the server appState schema without drift', async () 
 			recipeId: 'cover-recipe',
 			servings: 2,
 			completedAt: '2026-04-02T18:00:00.000Z',
-			pantryDeductions: [{ pantryId: 'sample-pantry', name: 'garlic', quantity: 2, unit: 'clove' }]
+			pantryDeductions: [{ pantryId: 'sample-pantry', name: 'garlic', quantity: 2, unit: 'clove' }],
+			retiredShopping: [
+				{
+					id: 'retired-tom-1',
+					name: 'tomatoes',
+					quantity: 500,
+					unit: 'g',
+					checked: true,
+					sourceKey: 'week:2026-03-30',
+					requirementKey: 'tomatoes::mass'
+				}
+			]
 		}
 	);
 	valid.preferences.reasoning = { effort: 'xhigh', enabled: true, budgetTokens: 1024 };
 	assert.equal(isKitchenState(valid), true);
+	assert.equal(isStrictlyNormalizedKitchenState(valid), true);
 	assert.deepEqual(validateAppState(valid), valid);
 	assert.deepEqual(validateKitchenState(valid), valid);
+
+	const uncheckedRetired = structuredClone(valid);
+	(uncheckedRetired.meals[1].retiredShopping![0] as { checked: boolean }).checked = false;
+	assert.equal(isKitchenState(uncheckedRetired), false);
+	assert.equal(isStrictlyNormalizedKitchenState(uncheckedRetired), false);
+	assert.equal(validateAppState(uncheckedRetired), null);
+
+	const duplicateRetiredId = structuredClone(valid);
+	duplicateRetiredId.meals[1].retiredShopping = [
+		duplicateRetiredId.meals[1].retiredShopping![0]!,
+		{ ...duplicateRetiredId.meals[1].retiredShopping![0]! }
+	];
+	assert.equal(isKitchenState(duplicateRetiredId), false);
+	assert.equal(isStrictlyNormalizedKitchenState(duplicateRetiredId), false);
+	assert.equal(validateAppState(duplicateRetiredId), null);
+
+	const uncompletedWithRetired = structuredClone(valid);
+	delete uncompletedWithRetired.meals[1].completedAt;
+	assert.equal(isStrictlyNormalizedKitchenState(uncompletedWithRetired), false);
+	const strippedUncompleted = validateKitchenState(uncompletedWithRetired);
+	assert.ok(strippedUncompleted);
+	assert.equal(strippedUncompleted.meals[1].pantryDeductions, undefined);
+	assert.equal(strippedUncompleted.meals[1].retiredShopping, undefined);
 
 	const badDeductionQuantity = structuredClone(valid);
 	badDeductionQuantity.meals[1].pantryDeductions = [
@@ -4158,7 +4194,7 @@ test('mergeKitchenStates retains checked range:* purchases, suppresses overlappi
 		ingredients: [{ name: 'red lentils', quantity: 1, unit: 'cup' }],
 		saved: true
 	};
-	const base = refreshRangeShopping(
+	const base = shopMealPlanScope(
 		{
 			...createNewUserState(),
 			recipes: [soup],
@@ -4168,10 +4204,9 @@ test('mergeKitchenStates retains checked range:* purchases, suppresses overlappi
 			],
 			shopping: []
 		},
-		'2026-10-20',
-		'2026-10-25',
+		'range:2026-10-20..2026-10-25',
 		now
-	);
+	).state;
 	assert.equal(base.shopping.length, 1);
 	assert.equal(base.shopping[0].sourceKey, 'range:2026-10-20..2026-10-25');
 	assert.equal(base.shopping[0].quantity, 1);
@@ -4309,7 +4344,7 @@ test('mergeKitchenStatesForSync ignores prior-month checked-only range:* rows wh
 			{ id: 'p-salt', name: 'salt', quantity: 1, unit: 'tsp', category: 'Spices' }
 		]
 	};
-	localEarly = refreshRangeShopping(localEarly, '2026-12-07', '2026-12-09', now);
+	localEarly = shopMealPlanScope(localEarly, 'range:2026-12-07..2026-12-09', now).state;
 	let remoteLate: AppState = {
 		...structuredClone(baseSplit),
 		meals: [
@@ -4317,7 +4352,7 @@ test('mergeKitchenStatesForSync ignores prior-month checked-only range:* rows wh
 			{ id: 'm-fri', date: '2026-12-11', slot: 'Dinner', recipeId: brothOnlySoup.id, servings: 2 }
 		]
 	};
-	remoteLate = refreshRangeShopping(remoteLate, '2026-12-10', '2026-12-13', now);
+	remoteLate = shopMealPlanScope(remoteLate, 'range:2026-12-10..2026-12-13', now).state;
 	assert.equal(
 		localEarly.shopping.some((item) => item.name === 'broth'),
 		false
@@ -4548,4 +4583,279 @@ test('mergeKitchenStates aligns stepSections across step edits, preserves indepe
 	assert.deepEqual(largeMerged.state.recipes[249].stepSections, ['Prep', 'Roast']);
 	assert.ok(elapsedMs < 1_000, `expected 250-recipe merge < 1000ms, took ${elapsedMs}ms`);
 	assert.ok(validateKitchenState(largeMerged.state));
+});
+
+test('offline sync merges concurrent Recipe.tags and Preferences.pinnedTags via three-way set deltas and supports batch tag mergeKitchenUndo', async () => {
+	const { mergeKitchenUndo } = await import('../src/lib/client-workflows.ts');
+	const starter = createInitialState();
+	const base = createNewUserState();
+	base.recipes = [
+		{
+			...structuredClone(starter.recipes[0]!),
+			id: 'shared-dish',
+			saved: true,
+			sampleSaved: false,
+			tags: ['dinner', 'quick', 'summer']
+		},
+		{
+			...structuredClone(starter.recipes[1]!),
+			id: 'second-dish',
+			saved: true,
+			sampleSaved: false,
+			tags: ['comfort']
+		}
+	];
+	base.preferences.pinnedTags = ['dinner', 'quick'];
+
+	// Local removes 'quick' and adds 'weeknight' on shared-dish; pins 'weeknight' and unpins 'quick'
+	const local = structuredClone(base);
+	local.recipes[0]!.tags = ['dinner', 'summer', 'weeknight'];
+	local.preferences.pinnedTags = ['dinner', 'weeknight'];
+
+	// Remote concurrently removes 'summer' and adds 'vegetarian' on shared-dish; pins 'vegetarian'
+	const remote = structuredClone(base);
+	remote.recipes[0]!.tags = ['dinner', 'quick', 'vegetarian'];
+	remote.preferences.pinnedTags = ['dinner', 'quick', 'vegetarian'];
+
+	const merged = mergeKitchenStates(base, local, remote);
+	assert.equal(merged.conflicts.length, 0);
+	assert.deepEqual(merged.state.recipes[0]!.tags, ['dinner', 'vegetarian', 'weeknight']);
+	assert.deepEqual(merged.state.preferences.pinnedTags, ['dinner', 'vegetarian', 'weeknight']);
+	assert.equal(isStrictlyNormalizedKitchenState(merged.state), true);
+
+	// When both local and remote unpin all tags, pinnedTags is omitted (undefined) so jsonEqual holds
+	const unpinLocal = structuredClone(base);
+	delete unpinLocal.preferences.pinnedTags;
+	const unpinRemote = structuredClone(base);
+	delete unpinRemote.preferences.pinnedTags;
+	const unpinMerged = mergeKitchenStates(base, unpinLocal, unpinRemote);
+	assert.equal(unpinMerged.state.preferences.pinnedTags, undefined);
+	assert.equal('pinnedTags' in unpinMerged.state.preferences, false);
+	assert.equal(jsonEqual(unpinMerged.state, unpinRemote), true);
+
+	// Batch tag undo via mergeKitchenUndo reverts batch tag changes while preserving disjoint edits on untouched entities
+	const beforeBatch = structuredClone(base);
+	beforeBatch.recipes.push({
+		...structuredClone(starter.recipes[2]!),
+		id: 'untouched-dish',
+		saved: true,
+		sampleSaved: false,
+		tags: ['brunch']
+	});
+	const afterBatch = structuredClone(beforeBatch);
+	afterBatch.recipes[0]!.tags = ['dinner', 'quick', 'summer', 'batch-prep'];
+	afterBatch.recipes[1]!.tags = ['comfort', 'batch-prep'];
+
+	const withDisjointEdit = structuredClone(afterBatch);
+	withDisjointEdit.recipes[2]!.rating = 5;
+	withDisjointEdit.recipes[2]!.tags = ['brunch', 'weekend'];
+	withDisjointEdit.preferences.pinnedTags = ['dinner', 'quick', 'batch-prep'];
+
+	const undone = mergeKitchenUndo(afterBatch, beforeBatch, withDisjointEdit);
+	assert.ok(undone);
+	assert.deepEqual(undone.recipes[0]!.tags, ['dinner', 'quick', 'summer']);
+	assert.deepEqual(undone.recipes[1]!.tags, ['comfort']);
+	assert.deepEqual(undone.recipes[2]!.tags, ['brunch', 'weekend']);
+	assert.equal(undone.recipes[2]!.rating, 5);
+	assert.deepEqual(undone.preferences.pinnedTags, ['dinner', 'quick', 'batch-prep']);
+
+	// Subsequent edits to a touched recipe block mergeKitchenUndo rather than clobbering
+	const withTouchedConflict = structuredClone(afterBatch);
+	withTouchedConflict.recipes[0]!.tags = ['dinner', 'quick', 'summer', 'batch-prep', 'spicy'];
+	assert.equal(mergeKitchenUndo(afterBatch, beforeBatch, withTouchedConflict), null);
+});
+
+test('ShoppingItem.note normalizes trimmed notes up to 200 chars, omits empty keys on legacy rows, and merges cleanly across 3-way sync', () => {
+	const base = createNewUserState();
+	base.shopping = [
+		{
+			id: 'legacy-milk',
+			name: 'milk',
+			quantity: 1,
+			unit: 'L',
+			checked: false,
+			sourceKey: 'week:2026-12-07'
+		},
+		{
+			id: 'legacy-butter',
+			name: 'butter',
+			quantity: 2,
+			unit: 'tbsp',
+			checked: false,
+			sourceKey: 'week:2026-12-07'
+		}
+	];
+
+	// 1. validateKitchenState trims valid notes, omits blank notes, and rejects notes > 200 chars
+	const rawCandidate = structuredClone(base);
+	rawCandidate.shopping[0] = { ...rawCandidate.shopping[0], note: '   ' };
+	rawCandidate.shopping[1] = { ...rawCandidate.shopping[1], note: '  Costco Kirkland unsalted  ' };
+	const validated = validateKitchenState(rawCandidate);
+	assert.ok(validated);
+	assert.equal('note' in validated.shopping[0], false);
+	assert.equal(validated.shopping[1].note, 'Costco Kirkland unsalted');
+	assert.equal(isStrictlyNormalizedKitchenState(validated), true);
+
+	// Fast strict check rejects untrimmed, empty-string, >200-char notes, and extra keys
+	const untrimmedState = structuredClone(validated);
+	untrimmedState.shopping[1].note = ' padded ';
+	assert.equal(isStrictlyNormalizedKitchenState(untrimmedState), false);
+
+	const emptyNoteKeyState = structuredClone(validated);
+	emptyNoteKeyState.shopping[0] = { ...emptyNoteKeyState.shopping[0], note: '' };
+	assert.equal(isStrictlyNormalizedKitchenState(emptyNoteKeyState), false);
+
+	const overlongNoteState = structuredClone(validated);
+	overlongNoteState.shopping[1].note = 'x'.repeat(201);
+	assert.equal(isStrictlyNormalizedKitchenState(overlongNoteState), false);
+	assert.equal(validateKitchenState(overlongNoteState), null);
+
+	// 2. Guest storage sanitizeKitchenState trims up to 200 chars and omits blank note keys
+	const guestSanitized = sanitizeKitchenState({
+		...structuredClone(base),
+		shopping: [
+			{ ...base.shopping[0], note: '   \n\t  ' },
+			{ ...base.shopping[1], note: `  ${'a'.repeat(220)}  ` }
+		]
+	});
+	assert.ok(guestSanitized);
+	assert.equal('note' in guestSanitized.shopping[0], false);
+	assert.equal(guestSanitized.shopping[1].note, 'a'.repeat(200));
+	assert.equal(isStrictlyNormalizedKitchenState(guestSanitized), true);
+
+	// 3. Omitting empty note keys preserves jsonEqual(merged.state, remoteState) on legacy rows
+	const localBlankNormalized = validateKitchenState({
+		...structuredClone(base),
+		shopping: base.shopping.map((item) => ({ ...item, note: '   ' }))
+	})!;
+	const remoteLegacy = structuredClone(base);
+	remoteLegacy.shopping[0].quantity = 2;
+	const legacyMerged = mergeKitchenStates(base, localBlankNormalized, remoteLegacy);
+	assert.equal(legacyMerged.conflicts.length, 0);
+	assert.equal(jsonEqual(legacyMerged.state, remoteLegacy), true);
+	assert.equal('note' in legacyMerged.state.shopping[0], false);
+
+	// 4. Disjoint 3-way merge: local adds shopper note while remote rescales uncustomized quantity
+	const localWithNote = structuredClone(base);
+	localWithNote.shopping[1].note = 'aisle 4 coupon';
+	const remoteRescaled = structuredClone(base);
+	remoteRescaled.shopping[1].quantity = 4;
+	const disjointMerged = mergeKitchenStates(base, localWithNote, remoteRescaled);
+	assert.equal(disjointMerged.conflicts.length, 0);
+	assert.equal(disjointMerged.state.shopping[1].note, 'aisle 4 coupon');
+	assert.equal(disjointMerged.state.shopping[1].quantity, 4);
+
+	// Clearing a shopper note propagates cleanly across 3-way sync and omits the empty key
+	const clearedBase = structuredClone(disjointMerged.state);
+	const clearedLocal = structuredClone(clearedBase);
+	delete clearedLocal.shopping[1].note;
+	const clearedRemote = structuredClone(clearedBase);
+	clearedRemote.shopping[0].checked = true;
+	const afterClearMerge = mergeKitchenStates(clearedBase, clearedLocal, clearedRemote);
+	assert.equal(afterClearMerge.conflicts.length, 0);
+	assert.equal('note' in afterClearMerge.state.shopping[1], false);
+	assert.equal(afterClearMerge.state.shopping[0].checked, true);
+});
+
+test('mergeKitchenStates and composePendingKitchenJournal reconcile signed per-lot pantryDeductions deltas on reopen, reopen-and-recook, and note conversion with concurrent pantry increases', () => {
+	const t0 = new Date('2026-12-05T18:00:00.000Z');
+	const t1 = new Date('2026-12-05T19:00:00.000Z');
+	const initial = createNewUserState();
+	const pasta = {
+		...createInitialState().recipes[0]!,
+		id: 'r-pasta',
+		title: 'Rigatoni Pomodoro',
+		servings: 2,
+		ingredients: [{ name: 'rigatoni', quantity: 500, unit: 'g' }],
+		saved: true
+	};
+	initial.recipes = [pasta];
+	initial.pantry = [
+		{ id: 'lot-rigatoni', name: 'rigatoni', quantity: 1_000, unit: 'g', category: 'Grains' }
+	];
+	initial.meals = [
+		{ id: 'm-pasta', date: '2026-12-05', slot: 'Dinner', recipeId: pasta.id, servings: 2 }
+	];
+
+	// Base state: meal was already cooked at 2 servings (500 g deducted -> 500 g remaining)
+	const base = completeMeal(initial, 'm-pasta', { deductPantry: true, leftoverServings: 0 }, t0);
+	assert.equal(base.pantry[0]?.quantity, 500);
+
+	// Remote branch: partner buys +400 g more rigatoni (500 -> 900 g)
+	const remoteIncreased = structuredClone(base);
+	remoteIncreased.pantry[0]!.quantity = 900;
+	remoteIncreased.pantry[0]!.restockQuantity = 1_000;
+
+	// 1. Local reopen + upscale recook (2 -> 4 servings = 1,000 g? Let's test 3 servings = 750 g so delta = +250 g -> 900 - 250 = 650 g)
+	const reopenedLocal = reopenMeal(base, 'm-pasta', t1);
+	assert.equal(reopenedLocal.pantry[0]?.quantity, 1_000);
+	const upscaledLocal = completeMeal(
+		upsertMeal(reopenedLocal, { ...reopenedLocal.meals[0]!, servings: 3 }, t1),
+		'm-pasta',
+		{ deductPantry: true, leftoverServings: 1 },
+		t1
+	);
+	assert.equal(upscaledLocal.pantry[0]?.quantity, 250);
+
+	const mergedUpscale = mergeKitchenStates(base, upscaledLocal, remoteIncreased);
+	assert.equal(mergedUpscale.conflicts.length, 0);
+	assert.equal(mergedUpscale.state.pantry.find((p) => p.id === 'lot-rigatoni')?.quantity, 650);
+	assert.deepEqual(mergedUpscale.state.meals.find((m) => m.id === 'm-pasta')?.pantryDeductions, [
+		{ pantryId: 'lot-rigatoni', name: 'rigatoni', quantity: 750, unit: 'g' }
+	]);
+
+	// 2. Local reopen + downscale recook (2 -> 1 serving = 250 g, delta = -250 g -> 900 + 250 = 1,150 g)
+	const downscaledLocal = completeMeal(
+		upsertMeal(reopenedLocal, { ...reopenedLocal.meals[0]!, servings: 1 }, t1),
+		'm-pasta',
+		{ deductPantry: true, leftoverServings: 0 },
+		t1
+	);
+	assert.equal(downscaledLocal.pantry[0]?.quantity, 750);
+
+	const mergedDownscale = mergeKitchenStates(base, downscaledLocal, remoteIncreased);
+	assert.equal(mergedDownscale.conflicts.length, 0);
+	assert.equal(mergedDownscale.state.pantry.find((p) => p.id === 'lot-rigatoni')?.quantity, 1_150);
+	assert.deepEqual(mergedDownscale.state.meals.find((m) => m.id === 'm-pasta')?.pantryDeductions, [
+		{ pantryId: 'lot-rigatoni', name: 'rigatoni', quantity: 250, unit: 'g' }
+	]);
+
+	// 3. Local reopen + same-servings recook (2 -> 2 servings = 500 g, delta = 0 -> 900 g)
+	const sameServingsLocal = completeMeal(
+		reopenedLocal,
+		'm-pasta',
+		{ deductPantry: true, leftoverServings: 1 },
+		t1
+	);
+	const mergedSame = mergeKitchenStates(base, sameServingsLocal, remoteIncreased);
+	assert.equal(mergedSame.conflicts.length, 0);
+	assert.equal(mergedSame.state.pantry.find((p) => p.id === 'lot-rigatoni')?.quantity, 900);
+
+	// 4. Local reopen-only (delta = -500 g -> 900 + 500 = 1,400 g) and local note conversion
+	const mergedReopenOnly = mergeKitchenStates(base, reopenedLocal, remoteIncreased);
+	assert.equal(mergedReopenOnly.conflicts.length, 0);
+	assert.equal(mergedReopenOnly.state.pantry.find((p) => p.id === 'lot-rigatoni')?.quantity, 1_400);
+	assert.equal(mergedReopenOnly.state.meals[0]?.completedAt, undefined);
+
+	const noteConvertedLocal = upsertMeal(
+		base,
+		{ id: 'm-pasta', date: '2026-12-05', slot: 'Dinner', note: 'Ordered pizza' },
+		t1
+	);
+	const mergedNoteConversion = mergeKitchenStates(base, noteConvertedLocal, remoteIncreased);
+	assert.equal(mergedNoteConversion.conflicts.length, 0);
+	assert.equal(
+		mergedNoteConversion.state.pantry.find((p) => p.id === 'lot-rigatoni')?.quantity,
+		1_400
+	);
+	assert.equal(mergedNoteConversion.state.meals[0]?.recipeId, undefined);
+
+	// 5. Multi-tab pending journal composition: Tab A reopens & upscales, Tab B tops up pantry
+	const composed = composePendingKitchenJournal([
+		journalRecord('tab-a', base, upscaledLocal, 100),
+		journalRecord('tab-b', base, remoteIncreased, 200)
+	]);
+	assert.ok(composed);
+	assert.equal(composed.conflicts.length, 0);
+	assert.equal(composed.local.pantry.find((p) => p.id === 'lot-rigatoni')?.quantity, 650);
 });

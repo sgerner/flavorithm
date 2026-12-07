@@ -204,7 +204,7 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 	assert.equal(schema.properties.commands.maxItems, 50);
 
 	const variants = schema.properties.commands.items.oneOf as Array<Record<string, any>>;
-	assert.equal(variants.length, 18);
+	assert.equal(variants.length, 19);
 
 	const recipeComplete = variants.find((item) => item.properties.type.const === 'recipe.complete')!;
 	assert.ok(recipeComplete);
@@ -4570,7 +4570,7 @@ test('meal.complete with deductPantry false records leftovers and clears weekly 
 	assert.equal(completedWithoutDeduction.shopping.length, 0);
 });
 
-test('meal.reopen returns completed scheduled meals to the meal plan without changing pantry stock and rejects Unscheduled logs', () => {
+test('meal.reopen returns completed scheduled meals to the meal plan while restoring pantry stock and rejects Unscheduled logs', () => {
 	const now = new Date('2026-10-23T18:00:00Z');
 	let current = createInitialState();
 	const meal = current.meals[0]!;
@@ -4611,7 +4611,7 @@ test('meal.reopen returns completed scheduled meals to the meal plan without cha
 		false
 	);
 
-	// Reopening clears completion metadata, keeps pantry stock at 0, and refreshes the covering range scope
+	// Reopening clears completion metadata, restores pantry stock from 0 -> 2, and refreshes the covering range scope to 2 cloves deficit
 	const reopened = applyButlerCommands(
 		completed,
 		[{ type: 'meal.reopen', id: meal.id }],
@@ -4621,7 +4621,7 @@ test('meal.reopen returns completed scheduled meals to the meal plan without cha
 	assert.equal(reopenedMeal.completedAt, undefined);
 	assert.equal(reopenedMeal.leftoverServings, undefined);
 	assert.equal(reopenedMeal.pantryDeductions, undefined);
-	assert.equal(reopened.pantry.find((item) => item.id === 'garlic')?.quantity, 0);
+	assert.equal(reopened.pantry.find((item) => item.id === 'garlic')?.quantity, 2);
 	assert.deepEqual(
 		reopened.shopping
 			.filter((item) => !item.checked)
@@ -4631,7 +4631,7 @@ test('meal.reopen returns completed scheduled meals to the meal plan without cha
 				unit,
 				sourceKey
 			})),
-		[{ name: 'garlic', quantity: 4, unit: 'clove', sourceKey: rangeKey }]
+		[{ name: 'garlic', quantity: 2, unit: 'clove', sourceKey: rangeKey }]
 	);
 
 	// Unscheduled cooked entries cannot be reopened onto the calendar
@@ -5284,7 +5284,7 @@ test('applyButlerCommands preserves pinned shopping edits and restock floor meta
 
 test('ButlerCommandSchema accepts share-plan and export-calendar ui actions without mutating kitchen state', () => {
 	const kitchen = createInitialState();
-	assert.equal(ButlerCommandSchema.options.length, 18);
+	assert.equal(ButlerCommandSchema.options.length, 19);
 
 	for (const action of ['share-plan', 'export-calendar'] as const) {
 		const parsed = ButlerCommandSchema.safeParse({ type: 'ui', action });
@@ -6058,8 +6058,8 @@ test('shopping.generate ignores checked-only historical range:* rows on dateless
 	assert.equal(brothDeficits[0].sourceKey, 'range:2026-12-10..2026-12-13');
 });
 
-test('Butler meal.upsert supports optional note-only entries, keeps 18 command variants, and rejects entries lacking recipeId and note', () => {
-	assert.equal(ButlerCommandSchema.options.length, 18);
+test('Butler meal.upsert supports optional note-only entries, keeps 19 command variants, and rejects entries lacking recipeId and note', () => {
+	assert.equal(ButlerCommandSchema.options.length, 19);
 
 	// Valid note-only meal.upsert
 	const validNoteCmd = ButlerCommandSchema.safeParse({
@@ -6284,4 +6284,254 @@ test('shopping.generate replaces prior unchecked week:* and range:* rows with si
 			?.quantity,
 		1
 	);
+});
+
+test('shopping.upsert sets, preserves, and clears ShoppingItem.note without pinning generated quantities while keeping all 19 strict command variants', () => {
+	const jsonSchema = z.toJSONSchema(ButlerResponseSchema) as Record<string, any>;
+	const variants: Record<string, any>[] =
+		jsonSchema.properties?.commands?.items?.oneOf ??
+		jsonSchema.properties?.commands?.items?.anyOf ??
+		[];
+	assert.equal(variants.length, 19);
+	for (const variant of variants) {
+		assert.equal(variant.additionalProperties, false);
+	}
+	const upsertVariant = variants.find(
+		(variant) => variant.properties?.type?.const === 'shopping.upsert'
+	);
+	assert.ok(upsertVariant);
+	assert.equal(upsertVariant.properties?.item?.additionalProperties, false);
+	assert.equal(upsertVariant.properties?.item?.properties?.note?.maxLength, 200);
+
+	// Rejects >200 char notes and unknown extra keys
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.upsert',
+			item: {
+				id: 'milk-1',
+				name: 'milk',
+				quantity: 1,
+				unit: 'L',
+				checked: false,
+				note: 'x'.repeat(201)
+			}
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'shopping.upsert',
+			item: {
+				id: 'milk-1',
+				name: 'milk',
+				quantity: 1,
+				unit: 'L',
+				checked: false,
+				extraField: 'nope'
+			}
+		}).success,
+		false
+	);
+
+	// Schedule a meal so week:2026-12-07 has an uncustomized generated row
+	const now = new Date(2026, 11, 7, 12, 0, 0);
+	const initial = createNewUserState();
+	const pasta: Recipe = {
+		...createInitialState().recipes[0],
+		id: 'garlic-pasta',
+		title: 'Garlic Butter Pasta',
+		servings: 2,
+		ingredients: [{ name: 'butter', quantity: 2, unit: 'tbsp', note: 'unsalted' }]
+	};
+	initial.recipes = [pasta];
+	const scheduled = applyButlerCommands(
+		initial,
+		[
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: 'mon-pasta',
+					date: '2026-12-07',
+					slot: 'Dinner',
+					recipeId: 'garlic-pasta',
+					servings: 2
+				}
+			}
+		],
+		now
+	).state;
+	const butterRow = scheduled.shopping.find((item) => item.name === 'butter')!;
+	assert.ok(butterRow);
+	assert.equal('customized' in butterRow, false);
+	assert.equal('note' in butterRow, false);
+
+	// 1. Adding a shopper note via shopping.upsert does NOT mark the generated row customized
+	const withNote = applyButlerCommands(
+		scheduled,
+		[
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: butterRow.id,
+					name: butterRow.name,
+					quantity: butterRow.quantity,
+					unit: butterRow.unit,
+					checked: false,
+					sourceKey: butterRow.sourceKey,
+					note: '  Kerrygold foil block  '
+				}
+			}
+		],
+		now
+	).state;
+	const notedButter = withNote.shopping.find((item) => item.id === butterRow.id)!;
+	assert.equal(notedButter.note, 'Kerrygold foil block');
+	assert.equal('customized' in notedButter, false);
+
+	// 2. Scaling planned meal servings automatically rescales quantity (2 -> 4 tbsp) while keeping note intact
+	const rescaled = applyButlerCommands(
+		withNote,
+		[
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: 'mon-pasta',
+					date: '2026-12-07',
+					slot: 'Dinner',
+					recipeId: 'garlic-pasta',
+					servings: 4
+				}
+			}
+		],
+		now
+	).state;
+	const rescaledButter = rescaled.shopping.find((item) => item.name === 'butter')!;
+	assert.equal(rescaledButter.quantity, 4);
+	assert.equal(rescaledButter.note, 'Kerrygold foil block');
+	assert.equal('customized' in rescaledButter, false);
+
+	// 3. Omitting note on shopping.upsert (e.g. checking off row) preserves existing note
+	const checkedKeepNote = applyButlerCommands(
+		rescaled,
+		[
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: rescaledButter.id,
+					name: rescaledButter.name,
+					quantity: rescaledButter.quantity,
+					unit: rescaledButter.unit,
+					checked: true,
+					sourceKey: rescaledButter.sourceKey
+				}
+			}
+		],
+		now
+	).state;
+	assert.equal(
+		checkedKeepNote.shopping.find((item) => item.id === rescaledButter.id)?.note,
+		'Kerrygold foil block'
+	);
+
+	// 4. Passing note: "" clears ShoppingItem.note and omits the empty key
+	const clearedNote = applyButlerCommands(
+		rescaled,
+		[
+			{
+				type: 'shopping.upsert',
+				item: {
+					id: rescaledButter.id,
+					name: rescaledButter.name,
+					quantity: rescaledButter.quantity,
+					unit: rescaledButter.unit,
+					checked: false,
+					sourceKey: rescaledButter.sourceKey,
+					note: ''
+				}
+			}
+		],
+		now
+	).state;
+	const clearedButter = clearedNote.shopping.find((item) => item.id === rescaledButter.id)!;
+	assert.equal('note' in clearedButter, false);
+});
+
+test('Ask Basil [meal.reopen, meal.upsert, meal.complete] batch scales a cooked meal from 2 to 4 servings cleanly, keeps duplicate-reduction guard active, and reverses on note conversion', () => {
+	const now = new Date('2026-10-23T18:00:00Z');
+	let current = createInitialState();
+	const meal = { ...current.meals[0]!, servings: 2 };
+	current.meals = [meal];
+	const recipe = current.recipes.find((item) => item.id === meal.recipeId)!;
+	recipe.servings = 2;
+	recipe.ingredients = [{ name: 'flour', quantity: 400, unit: 'g' }];
+	current.pantry = [
+		{ id: 'lot-flour', name: 'flour', quantity: 1_000, unit: 'g', category: 'Baking' }
+	];
+	current.shopping = [];
+
+	// First cook 2 servings (400 g) -> leaves 600 g
+	const cooked2 = applyButlerCommands(
+		current,
+		[{ type: 'meal.complete', id: meal.id, deductPantry: true, leftoverServings: 0 }],
+		now
+	).state;
+	assert.equal(cooked2.pantry.find((p) => p.id === 'lot-flour')?.quantity, 600);
+
+	// Duplicate-reduction guard still blocks manual duplicate reductions paired with meal.complete (deductPantry: true)
+	const rescaleCommands = [
+		{ type: 'meal.reopen' as const, id: meal.id },
+		{
+			type: 'meal.upsert' as const,
+			meal: {
+				id: meal.id,
+				date: meal.date,
+				slot: meal.slot as 'Breakfast' | 'Lunch' | 'Dinner',
+				recipeId: meal.recipeId,
+				servings: 4
+			}
+		},
+		{ type: 'meal.complete' as const, id: meal.id, deductPantry: true, leftoverServings: 1 }
+	];
+	assert.throws(
+		() =>
+			applyButlerCommands(
+				cooked2,
+				[
+					...rescaleCommands,
+					{
+						type: 'pantry.upsert',
+						item: { id: 'lot-flour', name: 'flour', quantity: 200, unit: 'g', category: 'Baking' }
+					}
+				],
+				new Date('2026-10-23T19:00:00Z')
+			),
+		/Meal completion already deducts recipe ingredients from the pantry/
+	);
+
+	// Ask Basil scales cooked meal from 2 to 4 servings (800 g) in one batch -> deducts 4 servings ONCE (leaving 200 g)
+	const rescaled = applyButlerCommands(cooked2, rescaleCommands, new Date('2026-10-23T19:00:00Z'));
+	assert.equal(rescaled.state.pantry.find((p) => p.id === 'lot-flour')?.quantity, 200);
+	assert.deepEqual(rescaled.state.meals[0]?.pantryDeductions, [
+		{ pantryId: 'lot-flour', name: 'flour', quantity: 800, unit: 'g' }
+	]);
+
+	// Converting the completed meal into a note via meal.upsert restores the 800 g back to 1,000 g
+	const asNote = applyButlerCommands(
+		rescaled.state,
+		[
+			{
+				type: 'meal.upsert',
+				meal: {
+					id: meal.id,
+					date: meal.date,
+					slot: meal.slot as 'Breakfast' | 'Lunch' | 'Dinner',
+					note: 'Dined out instead'
+				}
+			}
+		],
+		new Date('2026-10-23T20:00:00Z')
+	).state;
+	assert.equal(asNote.pantry.find((p) => p.id === 'lot-flour')?.quantity, 1_000);
+	assert.equal(asNote.meals[0]?.completedAt, undefined);
+	assert.equal(asNote.meals[0]?.pantryDeductions, undefined);
 });

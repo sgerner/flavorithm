@@ -7,7 +7,6 @@ import {
 	type SecureRecipePageFetcher
 } from '#lib/server/ai.ts';
 import { mapSignedInAIRouteError, sessionExpiredResponse } from '#lib/server/ai-route-errors.ts';
-import { ChatGPTOAuthError, withChatGPTConnection } from '#lib/server/chatgpt-oauth.ts';
 import {
 	ApiError,
 	assertIdentityPreconditions,
@@ -15,8 +14,13 @@ import {
 	clientAddress,
 	consumeRateLimit
 } from '#lib/server/db.ts';
-import { getHostAIFor, HOST_CONNECTION_ID } from '#lib/server/host-ai.ts';
-import { getChatGPTAccount } from '#lib/server/oauth-storage.ts';
+import {
+	createAIRouteState,
+	createAIUserQuotaConsumer,
+	resolveChatGPTRouteTarget,
+	resolveHostAIPrecedence,
+	runWithChatGPTTarget
+} from '#lib/server/host-ai.ts';
 
 const MAX_IMPORT_REQUEST_BYTES = 64_000;
 
@@ -50,10 +54,7 @@ export type RecipeImportRouteOptions = {
 
 export const POST = async (event: RequestEvent, options: RecipeImportRouteOptions = {}) => {
 	let user: NonNullable<typeof event.locals.user> | null = null;
-	let usingHostAI = false;
-	let hostTarget: { userId: string; accountId: string } | null = null;
-	let personalAccountId = '';
-	let isChatGPTProvider = false;
+	const routeState = createAIRouteState();
 	try {
 		assertSameOrigin(event.request);
 		if (event.request.headers.get('sec-fetch-site') === 'cross-site') {
@@ -110,13 +111,7 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 			);
 		}
 		const payload = parsed.data;
-
-		let quotaConsumed = false;
-		const consumeQuotaOnce = () => {
-			if (quotaConsumed) return;
-			quotaConsumed = true;
-			consumeRateLimit(`ai-user:${currentUser.id}`, 30, 60 * 60 * 1000);
-		};
+		const consumeQuotaOnce = createAIUserQuotaConsumer(currentUser.id);
 
 		const result = await importRecipeFromUrl(
 			{
@@ -125,169 +120,90 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 				...(payload.adjustments ? { adjustments: payload.adjustments } : {}),
 				authenticated: true,
 				runFallback: async (execute) => {
-					const host = getHostAIFor(currentUser.id);
 					const provider = payload.provider?.trim();
 					const model = payload.model?.trim();
-					const explicitPersonal = payload.usePersonalAI === true;
-					const explicitHost =
-						payload.usePersonalAI === false || payload.connectionId === HOST_CONNECTION_ID;
-					const hasPersonalApiKey = Boolean(
-						provider && provider !== 'chatgpt' && payload.apiKey?.trim()
-					);
-					const hasPersonalChatGPT = Boolean(
-						provider === 'chatgpt' &&
-						payload.connectionId?.trim() &&
-						payload.connectionId.trim() !== HOST_CONNECTION_ID
-					);
-					const usePersonal =
-						explicitPersonal || (!explicitHost && (hasPersonalApiKey || hasPersonalChatGPT));
-
-					if (host && !usePersonal) {
-						usingHostAI = true;
-						hostTarget = { userId: host.userId, accountId: host.accountId };
-						isChatGPTProvider = true;
-						if (!getChatGPTAccount(host.userId, host.accountId)) {
-							throw new ChatGPTOAuthError(
-								404,
-								'ChatGPT account was not found.',
-								'chatgpt_account_not_found'
-							);
+					const precedence = resolveHostAIPrecedence(
+						currentUser.id,
+						{ ...payload, provider },
+						routeState,
+						{
+							trimPersonalConnectionId: true,
+							rejectExplicitPersonalHostConnectionId: true
 						}
-						validateAIRequest(
-							{
-								action: 'capture',
-								prompt: 'recipe',
-								provider: 'chatgpt',
-								model: host.model,
-								connectionId: host.accountId
-							},
-							{
-								signal: event.request.signal,
-								requireRouteConnectionId: true
-							}
-						);
-						consumeQuotaOnce();
-						const value = await withChatGPTConnection(
-							host.userId,
-							host.accountId,
-							event.fetch,
-							(resolved) =>
-								execute(
-									{
-										provider: 'chatgpt',
-										model: host.model,
-										connection: {
-											userId: host.userId,
-											accountId: host.accountId,
-											accessToken: resolved.accessToken,
-											codex: resolved.codex,
-											catalogFetcher: event.fetch
-										},
-										fetcher: resolved.fetcher
-									},
-									consumeQuotaOnce
-								),
-							{ sharedHost: true }
-						);
-						return { handled: true as const, value };
-					}
+					);
 
-					if (!host && explicitHost) {
-						throw new ApiError(
-							400,
-							'Host AI is not enabled. Connect a personal model in Settings.'
-						);
-					}
-
-					if (explicitPersonal && payload.connectionId?.trim() === HOST_CONNECTION_ID) {
-						throw new ApiError(
-							400,
-							host
-								? 'Select a personal ChatGPT account or another provider.'
-								: 'Host AI is not enabled. Connect a personal model in Settings.'
-						);
-					}
-
-					if (!provider || !model) return { handled: false as const };
-
-					if (provider === 'chatgpt') {
-						const accountId = payload.connectionId?.trim() ?? '';
-						if (!accountId) return { handled: false as const };
-						isChatGPTProvider = true;
-						personalAccountId = accountId;
-						if (!getChatGPTAccount(currentUser.id, accountId)) {
-							throw new ChatGPTOAuthError(
-								404,
-								'ChatGPT account was not found.',
-								'chatgpt_account_not_found'
+					if (!precedence.usingHostAI) {
+						if (!provider || !model) return { handled: false as const };
+						if (provider !== 'chatgpt') {
+							const apiKey = payload.apiKey?.trim() ?? '';
+							if (!apiKey) return { handled: false as const };
+							validateAIRequest(
+								{
+									action: 'capture',
+									prompt: 'recipe',
+									provider,
+									model,
+									apiKey,
+									...(payload.reasoning !== undefined ? { reasoning: payload.reasoning } : {})
+								},
+								{
+									signal: event.request.signal,
+									requireRouteConnectionId: true
+								}
 							);
+							const value = await execute(
+								{
+									provider,
+									model,
+									apiKey,
+									reasoning: payload.reasoning,
+									fetcher: event.fetch
+								},
+								consumeQuotaOnce
+							);
+							return { handled: true as const, value };
 						}
-						validateAIRequest(
-							{
-								action: 'capture',
-								prompt: 'recipe',
-								provider: 'chatgpt',
-								model,
-								connectionId: accountId,
-								...(payload.reasoning !== undefined ? { reasoning: payload.reasoning } : {})
-							},
-							{
-								signal: event.request.signal,
-								requireRouteConnectionId: true
-							}
-						);
-						consumeQuotaOnce();
-						const value = await withChatGPTConnection(
-							currentUser.id,
-							accountId,
-							event.fetch,
-							(resolved) =>
-								execute(
-									{
-										provider: 'chatgpt',
-										model,
-										reasoning: payload.reasoning,
-										connection: {
-											userId: currentUser.id,
-											accountId,
-											accessToken: resolved.accessToken,
-											codex: resolved.codex,
-											catalogFetcher: event.fetch
-										},
-										fetcher: resolved.fetcher
-									},
-									consumeQuotaOnce
-								),
-							{ sharedHost: false }
-						);
-						return { handled: true as const, value };
 					}
 
-					const apiKey = payload.apiKey?.trim() ?? '';
-					if (!apiKey) return { handled: false as const };
+					const target = resolveChatGPTRouteTarget({
+						userId: currentUser.id,
+						accountId: payload.connectionId,
+						routeState,
+						host: precedence.host,
+						usingHostAI: precedence.usingHostAI,
+						onMissingAccountId: 'null',
+						onHostConnectionId: 'allow'
+					});
+					if (!target) return { handled: false as const };
+
+					const selectedModel = precedence.usingHostAI ? precedence.host.model : model!;
+					const reasoning = precedence.usingHostAI ? undefined : payload.reasoning;
 					validateAIRequest(
 						{
 							action: 'capture',
 							prompt: 'recipe',
-							provider,
-							model,
-							apiKey,
-							...(payload.reasoning !== undefined ? { reasoning: payload.reasoning } : {})
+							provider: 'chatgpt',
+							model: selectedModel,
+							connectionId: target.accountId,
+							...(reasoning !== undefined ? { reasoning } : {})
 						},
 						{
 							signal: event.request.signal,
 							requireRouteConnectionId: true
 						}
 					);
-					const value = await execute(
-						{
-							provider,
-							model,
-							apiKey,
-							reasoning: payload.reasoning,
-							fetcher: event.fetch
-						},
-						consumeQuotaOnce
+					consumeQuotaOnce();
+					const value = await runWithChatGPTTarget(target, event.fetch, (connection, fetcher) =>
+						execute(
+							{
+								provider: 'chatgpt',
+								model: selectedModel,
+								...(reasoning !== undefined ? { reasoning } : {}),
+								connection,
+								fetcher
+							},
+							consumeQuotaOnce
+						)
 					);
 					return { handled: true as const, value };
 				}
@@ -302,10 +218,7 @@ export const POST = async (event: RequestEvent, options: RecipeImportRouteOption
 	} catch (error) {
 		const mapped = mapSignedInAIRouteError(error, {
 			userId: user?.id ?? '',
-			usingHostAI,
-			hostTarget,
-			personalAccountId,
-			isChatGPTProvider,
+			...routeState,
 			fallbackMessage: 'The recipe URL could not be imported.'
 		});
 		if (error instanceof ApiError && error.status === 409 && error.code === 'identity_mismatch') {

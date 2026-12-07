@@ -37,6 +37,7 @@ import * as recipeDetailMod from '../../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../../src/lib/recipe-draft.ts';
 import * as recipeScraperMod from '../../src/lib/recipe-scraper.ts';
 import * as recipeSubflowsMod from '../../src/lib/recipe-subflows.ts';
+import * as searchPickerMod from '../../src/lib/search-picker.ts';
 import * as statusMod from '../../src/lib/status.ts';
 import * as voiceCaptureMod from '../../src/lib/voice-capture.ts';
 import * as voiceConfigMod from '../../src/lib/voice-config.ts';
@@ -458,6 +459,7 @@ export const PAGE_MODULE_SPECIFIERS = [
 	'#lib/recipe-draft.ts',
 	'#lib/recipe-scraper.ts',
 	'#lib/recipe-subflows.ts',
+	'#lib/search-picker.ts',
 	'#lib/status.ts',
 	'#lib/voice-capture.ts',
 	'#lib/voice-config.ts',
@@ -524,6 +526,7 @@ export function createPageModulePreset(
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/recipe-scraper.ts': recipeScraperMod,
 		'#lib/recipe-subflows.ts': recipeSubflowsMod,
+		'#lib/search-picker.ts': searchPickerMod,
 		'#lib/status.ts': statusMod,
 		'#lib/voice-capture.ts': { ...voiceCaptureMod, VoiceCapture: class {} },
 		'#lib/voice-config.ts': voiceConfigMod,

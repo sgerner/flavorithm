@@ -22,6 +22,11 @@ export const MEAL_PLAN_CHANGED_MESSAGE =
 	'Meal plan changed again. Review the current schedule before editing.';
 export const KITCHEN_CHANGED_MESSAGE =
 	'Your kitchen changed again. Review the current values before editing.';
+export const MIN_QUICK_PLANNER_SERVINGS = 1;
+export const MAX_QUICK_PLANNER_SERVINGS = 24;
+export const DEFAULT_WEEK_SERVINGS = 4;
+export const QUICK_WEEK_SERVING_PRESETS = [2, 4, 6, 8] as const;
+export const QUICK_PLANNER_SERVINGS_ERROR = 'Enter a whole number of servings from 1 to 24.';
 
 export type CookUndoSnapshot = {
 	completedMeal: Meal;
@@ -73,7 +78,7 @@ export type MealPlanRecipeInfo = Pick<Recipe, 'id' | 'title'> &
 	Partial<Pick<Recipe, 'time' | 'description' | 'source' | 'sourceName'>>;
 
 export type MealPlanEntry = Pick<Meal, 'id' | 'date' | 'slot' | 'recipeId' | 'servings'> &
-	Partial<Pick<Meal, 'completedAt'>>;
+	Partial<Pick<Meal, 'note' | 'completedAt'>>;
 
 export type MealPlanFormatInput = {
 	weekStart: string;
@@ -87,11 +92,12 @@ export type MealPlanIcsInput = MealPlanFormatInput & {
 
 export type ScheduledWeekMeal = {
 	meal: MealPlanEntry;
-	recipe: MealPlanRecipeInfo;
+	recipe?: MealPlanRecipeInfo;
 	date: string;
 	slot: string;
 	title: string;
-	servings: number;
+	servings?: number;
+	note?: string;
 };
 
 const ICS_MAX_LINE_OCTETS = 75;
@@ -197,7 +203,7 @@ function sanitizeIcsUidToken(raw: string): string {
 	return out || 'meal';
 }
 
-/** Collect scheduled meals for a 7-day week starting on `weekStart`, skipping `'Unscheduled'` logs and missing recipes. */
+/** Collect scheduled meals and notes for a 7-day week starting on `weekStart`, skipping `'Unscheduled'` logs, blank notes, and missing recipes. */
 export function scheduledMealsForWeek(input: MealPlanFormatInput): ScheduledWeekMeal[] {
 	const startKey = input.weekStart.trim();
 	if (!parseExactCalendarKeyUtcNoon(startKey)) return [];
@@ -226,7 +232,16 @@ export function scheduledMealsForWeek(input: MealPlanFormatInput): ScheduledWeek
 		if (dayIndex === undefined) continue;
 		const slot = meal.slot.trim();
 		if (!slot || slot.toLowerCase() === 'unscheduled') continue;
-		if (meal.recipeId === undefined) continue;
+		const note = typeof meal.note === 'string' ? meal.note.trim() || undefined : undefined;
+		if (meal.recipeId === undefined) {
+			if (meal.completedAt || !note) continue;
+			indexed.push({
+				entry: { meal, date, slot, title: note, note },
+				dayIndex,
+				order: index
+			});
+			continue;
+		}
 		const recipe = recipeLookup(meal.recipeId);
 		if (!recipe) continue;
 		const title = recipe.title.trim() || 'Recipe';
@@ -235,7 +250,15 @@ export function scheduledMealsForWeek(input: MealPlanFormatInput): ScheduledWeek
 				? Math.round(meal.servings * 100) / 100
 				: 1;
 		indexed.push({
-			entry: { meal, recipe, date, slot, title, servings },
+			entry: {
+				meal,
+				recipe,
+				date,
+				slot,
+				title,
+				servings,
+				...(note ? { note } : {})
+			},
 			dayIndex,
 			order: index
 		});
@@ -276,9 +299,14 @@ export function formatMealPlanShareText(input: MealPlanFormatInput): string {
 		const dayDate = parseExactCalendarKeyUtcNoon(date);
 		const dayHeading = dayDate ? shareDayHeadingFormatter.format(dayDate) : date;
 		const lines = entries.map((entry) => {
-			const qty = formatRecipeQuantity(entry.servings);
-			const unitLabel = entry.servings === 1 ? 'serving' : 'servings';
-			return `- ${entry.slot}: ${entry.title} (${qty} ${unitLabel})`;
+			if (!entry.recipe) {
+				return `- ${entry.slot}: ${entry.title}`;
+			}
+			const servings = entry.servings ?? 1;
+			const qty = formatRecipeQuantity(servings);
+			const unitLabel = servings === 1 ? 'serving' : 'servings';
+			const noteSuffix = entry.note ? ` — ${entry.note}` : '';
+			return `- ${entry.slot}: ${entry.title} (${qty} ${unitLabel})${noteSuffix}`;
 		});
 		sections.push(`${dayHeading}\n${lines.join('\n')}`);
 	}
@@ -353,20 +381,27 @@ export function formatMealPlanIcs(input: MealPlanIcsInput): string {
 		const nextDateKey = addDaysToCalendarKey(entry.date, 1) || entry.date;
 		const endDate = nextDateKey.replace(/-/g, '');
 
-		const qty = formatRecipeQuantity(entry.servings);
-		const descriptionParts: string[] = [`${qty} ${entry.servings === 1 ? 'serving' : 'servings'}`];
-		if (
-			typeof entry.recipe.time === 'number' &&
-			Number.isFinite(entry.recipe.time) &&
-			entry.recipe.time > 0
-		) {
-			descriptionParts.push(`Time: ${Math.round(entry.recipe.time)} min`);
+		const descriptionParts: string[] = [];
+		if (entry.recipe) {
+			const servings = entry.servings ?? 1;
+			const qty = formatRecipeQuantity(servings);
+			descriptionParts.push(`${qty} ${servings === 1 ? 'serving' : 'servings'}`);
+			if (
+				typeof entry.recipe.time === 'number' &&
+				Number.isFinite(entry.recipe.time) &&
+				entry.recipe.time > 0
+			) {
+				descriptionParts.push(`Time: ${Math.round(entry.recipe.time)} min`);
+			}
+			const recipeDescription = entry.recipe.description?.trim();
+			if (recipeDescription) descriptionParts.push(recipeDescription);
+			const trimmedSource = entry.recipe.source?.trim();
+			if (isSafeHttpsUrl(trimmedSource)) {
+				descriptionParts.push(`Source: ${trimmedSource}`);
+			}
 		}
-		const recipeDescription = entry.recipe.description?.trim();
-		if (recipeDescription) descriptionParts.push(recipeDescription);
-		const trimmedSource = entry.recipe.source?.trim();
-		if (isSafeHttpsUrl(trimmedSource)) {
-			descriptionParts.push(`Source: ${trimmedSource}`);
+		if (entry.note) {
+			descriptionParts.push(`Note: ${entry.note}`);
 		}
 
 		lines.push(
@@ -765,4 +800,169 @@ export function undoCookCompletion(state: AppState, snapshot: CookUndoSnapshot):
 		pantry: JSON.parse(JSON.stringify(snapshot.previousPantry)) as Ingredient[],
 		shopping: JSON.parse(JSON.stringify(snapshot.previousShopping)) as ShoppingItem[]
 	};
+}
+
+const pickerSlotDayFormatter = new Intl.DateTimeFormat('en-US', {
+	timeZone: 'UTC',
+	weekday: 'short',
+	month: 'short',
+	day: 'numeric'
+});
+
+/** Check whether a quick planner serving count is an integer from 1 to 24. */
+export function isValidQuickPlannerServings(value: unknown): value is number {
+	return (
+		typeof value === 'number' &&
+		Number.isInteger(value) &&
+		value >= MIN_QUICK_PLANNER_SERVINGS &&
+		value <= MAX_QUICK_PLANNER_SERVINGS
+	);
+}
+
+/** Clamp a finite numeric candidate into the 1 to 24 quick-planner integer range. */
+export function clampQuickPlannerServings(value: unknown, fallback = 2): number {
+	const safeFallback =
+		typeof fallback === 'number' && Number.isFinite(fallback)
+			? Math.min(
+					MAX_QUICK_PLANNER_SERVINGS,
+					Math.max(MIN_QUICK_PLANNER_SERVINGS, Math.round(fallback))
+				)
+			: 2;
+	if (typeof value !== 'number' || !Number.isFinite(value)) return safeFallback;
+	return Math.min(
+		MAX_QUICK_PLANNER_SERVINGS,
+		Math.max(MIN_QUICK_PLANNER_SERVINGS, Math.round(value))
+	);
+}
+
+/** Step a quick-planner serving value by -1 or +1 within the 1 to 24 range. */
+export function stepQuickPlannerServings(
+	current: number | null | undefined,
+	delta: -1 | 1,
+	fallbackBase = 2
+): number {
+	const base =
+		typeof current === 'number' && Number.isFinite(current)
+			? clampQuickPlannerServings(current, fallbackBase)
+			: clampQuickPlannerServings(fallbackBase);
+	return clampQuickPlannerServings(base + delta, fallbackBase);
+}
+
+/** Validate a required quick-planner serving count (integer 1 to 24). */
+export function validateQuickPlannerServings(value: unknown): string {
+	if (value === null || value === undefined || value === '') {
+		return QUICK_PLANNER_SERVINGS_ERROR;
+	}
+	if (typeof value === 'string') {
+		const trimmed = value.trim();
+		if (!trimmed) return QUICK_PLANNER_SERVINGS_ERROR;
+		if (!/^[+-]?\d+$/.test(trimmed)) return QUICK_PLANNER_SERVINGS_ERROR;
+		const parsed = Number(trimmed);
+		return isValidQuickPlannerServings(parsed) ? '' : QUICK_PLANNER_SERVINGS_ERROR;
+	}
+	return isValidQuickPlannerServings(value) ? '' : QUICK_PLANNER_SERVINGS_ERROR;
+}
+
+/**
+ * Parse the optional session picker servings input:
+ * - blank string -> recipe-default mode (`value: null, error: ''`)
+ * - integer 1..24 -> custom session serving mode (`value: n, error: ''`)
+ * - any other text -> error (`value: null, error: QUICK_PLANNER_SERVINGS_ERROR`)
+ */
+export function parseQuickPlannerServingsInput(raw: string | number | null | undefined): {
+	mode: 'default' | 'custom' | 'invalid';
+	value: number | null;
+	error: string;
+} {
+	if (raw === null || raw === undefined) {
+		return { mode: 'default', value: null, error: '' };
+	}
+	if (typeof raw === 'number') {
+		if (Number.isNaN(raw)) {
+			return { mode: 'default', value: null, error: '' };
+		}
+		return isValidQuickPlannerServings(raw)
+			? { mode: 'custom', value: raw, error: '' }
+			: { mode: 'invalid', value: null, error: QUICK_PLANNER_SERVINGS_ERROR };
+	}
+	const trimmed = raw.trim();
+	if (!trimmed) {
+		return { mode: 'default', value: null, error: '' };
+	}
+	if (!/^[+-]?\d+$/.test(trimmed)) {
+		return { mode: 'invalid', value: null, error: QUICK_PLANNER_SERVINGS_ERROR };
+	}
+	const parsed = Number(trimmed);
+	return isValidQuickPlannerServings(parsed)
+		? { mode: 'custom', value: parsed, error: '' }
+		: { mode: 'invalid', value: null, error: QUICK_PLANNER_SERVINGS_ERROR };
+}
+
+/**
+ * Resolve the serving count for a calendar `+` slot pick:
+ * uses the active 1..24 session override when set, or falls back to the recipe's own valid yield
+ * (including recipe yields above 24) or 2.
+ */
+export function resolveSlotPickerServings(
+	recipeServings: number | undefined,
+	sessionServings: number | null | undefined
+): number {
+	if (isValidQuickPlannerServings(sessionServings)) {
+		return sessionServings;
+	}
+	return isValidServings(recipeServings) ? recipeServings : 2;
+}
+
+/** Count uncompleted recipe-backed planned meals in an inclusive `[weekStart, weekEnd]` window. */
+export function countUncompletedWeekRecipeMeals(
+	meals: ReadonlyArray<Pick<Meal, 'date' | 'recipeId' | 'completedAt'>>,
+	weekStart: string,
+	weekEnd: string
+): number {
+	if (!weekStart || !weekEnd || weekEnd < weekStart) return 0;
+	let count = 0;
+	for (const meal of meals) {
+		if (meal.completedAt) continue;
+		if (!meal.recipeId || !meal.recipeId.trim()) continue;
+		if (meal.date >= weekStart && meal.date <= weekEnd) {
+			count += 1;
+		}
+	}
+	return count;
+}
+
+/** Suggest an initial 1..24 week-servings draft from session state or visible planned meals. */
+export function resolveInitialWeekServingsDraft(
+	meals: ReadonlyArray<Pick<Meal, 'date' | 'recipeId' | 'completedAt' | 'servings'>>,
+	weekStart: string,
+	weekEnd: string,
+	sessionServings?: number | null,
+	currentDraft?: number | null
+): number {
+	if (isValidQuickPlannerServings(currentDraft)) return currentDraft;
+	if (isValidQuickPlannerServings(sessionServings)) return sessionServings;
+	let sharedServings: number | undefined;
+	for (const meal of meals) {
+		if (meal.completedAt || !meal.recipeId?.trim()) continue;
+		if (meal.date < weekStart || meal.date > weekEnd) continue;
+		if (!isValidQuickPlannerServings(meal.servings)) {
+			sharedServings = undefined;
+			break;
+		}
+		if (sharedServings === undefined) {
+			sharedServings = meal.servings;
+		} else if (sharedServings !== meal.servings) {
+			sharedServings = undefined;
+			break;
+		}
+	}
+	return sharedServings ?? DEFAULT_WEEK_SERVINGS;
+}
+
+/** Format contextual subtitle `Planning <Slot> · <Weekday, Mon D>` for slot-mode `Choose a recipe`. */
+export function formatPickerSlotSubtitle(slot: string, date: string): string {
+	const cleanSlot = slot.trim() || 'Meal';
+	const parsed = parseExactCalendarKeyUtcNoon(date);
+	const formattedDate = parsed ? pickerSlotDayFormatter.format(parsed) : date.trim();
+	return formattedDate ? `Planning ${cleanSlot} · ${formattedDate}` : `Planning ${cleanSlot}`;
 }
