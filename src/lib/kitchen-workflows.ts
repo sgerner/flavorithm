@@ -1434,11 +1434,81 @@ export function countRemainingShoppingItems(
 	return remaining;
 }
 
-/** Filter shopping rows according to the active shopping status and source scope filters. */
+export type ShoppingSort = 'unpurchased-first' | 'name' | 'order';
+
+export type FilterShoppingOptions = {
+	query?: string;
+	recipesById?: ReadonlyMap<
+		string,
+		Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
+	>;
+	meals?: readonly Meal[];
+	attributionIndex?: ShoppingAttributionIndex;
+	pinnedIds?: Iterable<string>;
+};
+
+export type SortShoppingOptions = {
+	pinnedRow?: { id: string; index: number } | null;
+};
+
+function normalizeShoppingSearchText(raw: string | undefined): string {
+	return typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim().toLowerCase() : '';
+}
+
+function shoppingItemMatchesQuery(
+	item: ShoppingItem,
+	normalizedQuery: string,
+	recipesById?: ReadonlyMap<
+		string,
+		Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
+	>,
+	attributionIndex?: ShoppingAttributionIndex
+): boolean {
+	if (normalizeShoppingSearchText(item.name).includes(normalizedQuery)) return true;
+	if (item.note && normalizeShoppingSearchText(item.note).includes(normalizedQuery)) return true;
+	const sourceKey = item.sourceKey;
+	if (!sourceKey) return false;
+	if (sourceKey.startsWith('recipe:')) {
+		const recipe = recipesById ? resolveShoppingRecipeScope(sourceKey, recipesById) : undefined;
+		if (recipe && normalizeShoppingSearchText(recipe.title).includes(normalizedQuery)) return true;
+		const scopeMap = attributionIndex?.get(sourceKey);
+		if (scopeMap && item.name.trim()) {
+			const bucket = scopeMap.get(bucketKey(item.name, item.unit.trim() || 'piece'));
+			if (bucket) {
+				if (
+					bucket.qualifier &&
+					normalizeShoppingSearchText(bucket.qualifier).includes(normalizedQuery)
+				) {
+					return true;
+				}
+				for (const dish of bucket.dishes) {
+					if (normalizeShoppingSearchText(dish.title).includes(normalizedQuery)) return true;
+				}
+			}
+		}
+		return false;
+	}
+	const scope = parseMealPlanScope(sourceKey);
+	if (!scope) return false;
+	const scopeMap = attributionIndex?.get(scope.sourceKey);
+	if (!scopeMap || !item.name.trim()) return false;
+	const bucket = scopeMap.get(bucketKey(item.name, item.unit.trim() || 'piece'));
+	if (!bucket) return false;
+	if (bucket.qualifier && normalizeShoppingSearchText(bucket.qualifier).includes(normalizedQuery)) {
+		return true;
+	}
+	for (const dish of bucket.dishes) {
+		if (normalizeShoppingSearchText(dish.title).includes(normalizedQuery)) return true;
+	}
+	return false;
+}
+
+/** Filter shopping rows according to purchase status, source scope, and optional search query. */
 export function filterShoppingItems(
 	shopping: ShoppingItem[],
 	filter: ShoppingFilter,
-	sourceFilter = 'all'
+	sourceFilter = 'all',
+	options?: FilterShoppingOptions
 ): ShoppingItem[] {
 	const normalizedSource = sourceFilter.trim() || 'all';
 	const bySource =
@@ -1447,7 +1517,71 @@ export function filterShoppingItems(
 			: normalizedSource === MANUAL_SHOPPING_SCOPE
 				? shopping.filter((item) => !item.sourceKey)
 				: shopping.filter((item) => item.sourceKey === normalizedSource);
-	return filter === 'unpurchased' ? bySource.filter((item) => !item.checked) : bySource;
+	const byStatus = filter === 'unpurchased' ? bySource.filter((item) => !item.checked) : bySource;
+	const normalizedQuery = normalizeShoppingSearchText(options?.query);
+	if (!normalizedQuery) return byStatus;
+
+	const pinnedSet = new Set<string>();
+	if (options?.pinnedIds) {
+		for (const id of options.pinnedIds) {
+			if (id) pinnedSet.add(id);
+		}
+	}
+	const attributionIndex =
+		options?.attributionIndex ??
+		(options?.recipesById
+			? createShoppingAttributionIndex(byStatus, options.recipesById, options.meals ?? [])
+			: undefined);
+
+	return byStatus.filter(
+		(item) =>
+			pinnedSet.has(item.id) ||
+			shoppingItemMatchesQuery(item, normalizedQuery, options?.recipesById, attributionIndex)
+	);
+}
+
+/** Sort shopping rows for display while optionally pinning an actively edited row at its pre-edit index. */
+export function sortShoppingItems(
+	items: readonly ShoppingItem[],
+	sort: ShoppingSort = 'unpurchased-first',
+	options?: SortShoppingOptions
+): ShoppingItem[] {
+	const pinnedRow = options?.pinnedRow;
+	let pinnedItem: ShoppingItem | undefined;
+	let sortable: readonly ShoppingItem[] = items;
+	if (pinnedRow && pinnedRow.id) {
+		const foundIndex = items.findIndex((item) => item.id === pinnedRow.id);
+		if (foundIndex !== -1) {
+			pinnedItem = items[foundIndex];
+			sortable = items.filter((item) => item.id !== pinnedRow.id);
+		}
+	}
+
+	let sorted: ShoppingItem[];
+	if (sort === 'order') {
+		sorted = [...sortable];
+	} else {
+		const indexed = sortable.map((item, index) => ({ item, index }));
+		if (sort === 'name') {
+			indexed.sort(
+				(a, b) =>
+					(a.item.checked ? 1 : 0) - (b.item.checked ? 1 : 0) ||
+					comparePantryText(a.item.name.trim(), b.item.name.trim()) ||
+					a.index - b.index
+			);
+		} else {
+			indexed.sort(
+				(a, b) => (a.item.checked ? 1 : 0) - (b.item.checked ? 1 : 0) || a.index - b.index
+			);
+		}
+		sorted = indexed.map((entry) => entry.item);
+	}
+
+	if (pinnedItem && pinnedRow) {
+		const targetIndex = Math.max(0, Math.min(pinnedRow.index, sorted.length));
+		sorted.splice(targetIndex, 0, pinnedItem);
+	}
+	return sorted;
 }
 
 /** Reset the shopping filter to 'all' whenever the shopping list is empty. */
@@ -1693,7 +1827,7 @@ function buildMealPlanScopeBucketMap(
 	return byBucket;
 }
 
-/** Pre-index active recipe and meal-plan buckets so row attribution and qualifiers run in O(1) per row. */
+/** Pre-index recipe and meal-plan buckets across checked and unchecked rows so attribution and search run in O(1) per row. */
 export function createShoppingAttributionIndex(
 	shopping: readonly Pick<ShoppingItem, 'checked' | 'sourceKey'>[],
 	recipesById: ReadonlyMap<
@@ -1704,7 +1838,7 @@ export function createShoppingAttributionIndex(
 ): ShoppingAttributionIndex {
 	const index = new Map<string, ReadonlyMap<string, ShoppingAttributionBucket>>();
 	for (const item of shopping) {
-		if (item.checked || !item.sourceKey) continue;
+		if (!item.sourceKey) continue;
 		if (item.sourceKey.startsWith('recipe:')) {
 			if (index.has(item.sourceKey)) continue;
 			const recipe = resolveShoppingRecipeScope(item.sourceKey, recipesById);

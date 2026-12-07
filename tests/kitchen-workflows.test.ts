@@ -108,6 +108,7 @@ import {
 	shopMealPlanScope,
 	snapshotShoppingItem,
 	sortPantryItems,
+	sortShoppingItems,
 	summarizePantryStock,
 	transferPurchasedItemsToPantry,
 	upsertMeal,
@@ -5423,10 +5424,10 @@ test('+page.svelte exportList serializes visibleShopping, gates empty views, and
 			]
 		});
 
-		// Show all exports both unchecked and checked rows
+		// Show all exports both unchecked and checked rows in visible sort order (unpurchased-first by default)
 		api.shoppingFilter = 'all';
 		await api.exportList();
-		assert.deepEqual(copiedTexts, ['☐ 2 cups Milk\n✓ 12 each Eggs\n☐ 3 each Lemons']);
+		assert.deepEqual(copiedTexts, ['☐ 2 cups Milk\n☐ 3 each Lemons\n✓ 12 each Eggs']);
 		copiedTexts.length = 0;
 
 		// Hide purchased commits inline edits and exports only visible unpurchased rows across clipboard, share, and download
@@ -11883,4 +11884,207 @@ test('reopenMeal and restoreReopenedMeal handle unit conversions, cleared-lot re
 	const reopenedLegacy = reopenMeal(legacyNoDeductions, 'm-legacy', now);
 	assert.equal(reopenedLegacy.meals[0]?.completedAt, undefined);
 	assert.equal(reopenedLegacy.pantry[0]?.quantity, 500);
+});
+
+test('filterShoppingItems matches normalized queries across names, notes, qualifiers, and dish titles including checked rows, while pinning active edits', () => {
+	const chicken = recipe({
+		id: 'r-chicken',
+		title: 'Lemon-herb chicken & crispy potatoes',
+		servings: 2,
+		ingredients: [
+			{ name: 'garlic', quantity: 5, unit: 'cloves', note: 'minced' },
+			{ name: 'thyme', quantity: 2, unit: 'sprigs', note: 'fresh sprigs' }
+		]
+	});
+	const toast = recipe({
+		id: 'r-toast',
+		title: 'Tomato butter beans with garlicky toast',
+		servings: 2,
+		ingredients: [{ name: 'sourdough bread', quantity: 2, unit: 'slices', note: 'thick-cut' }]
+	});
+	const recipesById = new Map([
+		[chicken.id, chicken],
+		[toast.id, toast]
+	]);
+	const meals: Meal[] = [
+		{ id: 'm-1', date: '2026-12-08', slot: 'Dinner', recipeId: chicken.id, servings: 2 }
+	];
+	const items: ShoppingItem[] = [
+		{
+			id: 's-garlic',
+			name: 'garlic',
+			quantity: 5,
+			unit: 'cloves',
+			checked: false,
+			note: 'Check firm organic bulbs',
+			sourceKey: 'week:2026-12-07'
+		},
+		{
+			id: 's-thyme-checked',
+			name: 'thyme',
+			quantity: 2,
+			unit: 'sprigs',
+			checked: true,
+			sourceKey: 'week:2026-12-07'
+		},
+		{
+			id: 's-bread',
+			name: 'sourdough bread',
+			quantity: 2,
+			unit: 'slices',
+			checked: false,
+			sourceKey: 'recipe:r-toast'
+		},
+		{
+			id: 's-powder',
+			name: 'garlic powder',
+			quantity: 1,
+			unit: 'jar',
+			checked: true
+		}
+	];
+	const attributionIndex = createShoppingAttributionIndex(items, recipesById, meals);
+
+	// Blank query returns exact same reference for Show all / all sources
+	assert.equal(filterShoppingItems(items, 'all', 'all', { query: '   ' }), items);
+
+	// Matches name, note, qualifier, and dish title (with case/whitespace normalization)
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'all', {
+			query: '  GARLIC  ',
+			recipesById,
+			meals,
+			attributionIndex
+		}).map((item) => item.id),
+		['s-garlic', 's-bread', 's-powder']
+	);
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'all', {
+			query: 'organic   bulbs',
+			recipesById,
+			meals,
+			attributionIndex
+		}).map((item) => item.id),
+		['s-garlic']
+	);
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'all', {
+			query: 'thick-cut',
+			recipesById,
+			meals,
+			attributionIndex
+		}).map((item) => item.id),
+		['s-bread']
+	);
+
+	// Checked meal-plan row still matches its dish title and qualifier during Show all search
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'all', {
+			query: 'fresh sprigs',
+			recipesById,
+			meals,
+			attributionIndex
+		}).map((item) => item.id),
+		['s-thyme-checked']
+	);
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'all', {
+			query: 'crispy potatoes',
+			recipesById,
+			meals,
+			attributionIndex
+		}).map((item) => item.id),
+		['s-garlic', 's-thyme-checked']
+	);
+
+	// Hide purchased excludes checked matches
+	assert.deepEqual(
+		filterShoppingItems(items, 'unpurchased', 'all', {
+			query: 'crispy potatoes',
+			recipesById,
+			meals,
+			attributionIndex
+		}).map((item) => item.id),
+		['s-garlic']
+	);
+
+	// Pinned editing row stays visible during search when it matches purchase and source filters,
+	// but is still excluded when hidden by purchase or source filters
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'all', {
+			query: 'no-such-ingredient',
+			recipesById,
+			meals,
+			attributionIndex,
+			pinnedIds: ['s-bread']
+		}).map((item) => item.id),
+		['s-bread']
+	);
+	assert.deepEqual(
+		filterShoppingItems(items, 'unpurchased', 'all', {
+			query: 'no-such-ingredient',
+			recipesById,
+			meals,
+			attributionIndex,
+			pinnedIds: ['s-thyme-checked']
+		}),
+		[]
+	);
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'week:2026-12-07', {
+			query: 'no-such-ingredient',
+			recipesById,
+			meals,
+			attributionIndex,
+			pinnedIds: ['s-bread']
+		}),
+		[]
+	);
+});
+
+test('sortShoppingItems supports unpurchased-first, case-insensitive name, raw order, and edit-row pinning', () => {
+	const items: ShoppingItem[] = [
+		shopping('a-checked', 'apples', 2, 'each', true),
+		shopping('z-open', 'Zucchini', 1, 'each', false),
+		shopping('b-open', 'basil', 1, 'bunch', false),
+		shopping('m-checked', 'Milk', 1, 'L', true)
+	];
+
+	assert.deepEqual(
+		sortShoppingItems(items, 'unpurchased-first').map((item) => item.id),
+		['z-open', 'b-open', 'a-checked', 'm-checked']
+	);
+	assert.deepEqual(
+		sortShoppingItems(items, 'name').map((item) => item.id),
+		['b-open', 'z-open', 'a-checked', 'm-checked']
+	);
+	assert.deepEqual(
+		sortShoppingItems(items, 'order').map((item) => item.id),
+		['a-checked', 'z-open', 'b-open', 'm-checked']
+	);
+
+	// Pinning an actively edited row holds it at its pre-edit display index even after being checked or renamed
+	const editedChecked = items.map((item) =>
+		item.id === 'b-open' ? { ...item, name: 'zaatar', checked: true } : item
+	);
+	assert.deepEqual(
+		sortShoppingItems(editedChecked, 'unpurchased-first', {
+			pinnedRow: { id: 'b-open', index: 1 }
+		}).map((item) => item.id),
+		['z-open', 'b-open', 'a-checked', 'm-checked']
+	);
+	assert.deepEqual(
+		sortShoppingItems(editedChecked, 'name', {
+			pinnedRow: { id: 'b-open', index: 0 }
+		}).map((item) => item.id),
+		['b-open', 'z-open', 'a-checked', 'm-checked']
+	);
+
+	// Out-of-bounds pinned index clamps safely to list end
+	assert.deepEqual(
+		sortShoppingItems(items, 'name', {
+			pinnedRow: { id: 'b-open', index: 99 }
+		}).map((item) => item.id),
+		['z-open', 'a-checked', 'm-checked', 'b-open']
+	);
 });

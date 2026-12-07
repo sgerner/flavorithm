@@ -266,6 +266,7 @@
 		shoppingDismissalLimitMessage,
 		snapshotShoppingItem,
 		sortPantryItems,
+		sortShoppingItems,
 		stageScannedIngredients,
 		summarizePantryStock,
 		upsertMeal,
@@ -278,6 +279,7 @@
 		type ShoppingFilter,
 		type ShoppingItemDraft,
 		type ShoppingItemSnapshot,
+		type ShoppingSort,
 		type StagedPantryItem
 	} from '#lib/kitchen-workflows.ts';
 	import {
@@ -2101,11 +2103,15 @@
 	let pantryEditForm = $state<HTMLFormElement>();
 	let shoppingFilter = $state<ShoppingFilter>('all');
 	let shoppingSourceFilter = $state('all');
+	let shoppingQuery = $state('');
+	let shoppingSort = $state<ShoppingSort>('unpurchased-first');
+	let pinnedShoppingRow = $state<{ id: string; index: number } | null>(null);
 	$effect(() => {
 		const next = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 		if (shoppingFilter !== next) shoppingFilter = next;
 		const nextSource = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
 		if (shoppingSourceFilter !== nextSource) shoppingSourceFilter = nextSource;
+		if (kitchen.shopping.length === 0 && shoppingQuery) shoppingQuery = '';
 	});
 	let shoppingText = $state('');
 	let editingShoppingId = $state('');
@@ -3272,21 +3278,21 @@
 	);
 	let scopedRemainingCount = $derived(countRemainingShoppingItems(scopedShoppingItems));
 	let scopedCheckedCount = $derived(scopedShoppingItems.length - scopedRemainingCount);
-	let visibleShopping = $derived(
-		filterShoppingItems(kitchen.shopping, shoppingFilter, shoppingSourceFilter)
-	);
-	function announceShoppingFilter() {
+	function currentShoppingStatus(): string {
 		const sourceLabel =
 			shoppingSourceFilter !== 'all' ? activeShoppingScopeOption?.shortLabel : undefined;
-		announce(
-			formatShoppingStatus(
-				visibleShopping.length,
-				kitchen.shopping.length,
-				shoppingSourceFilter !== 'all' ? scopedCheckedCount : checkedCount,
-				shoppingFilter,
-				sourceLabel
-			)
+		return formatShoppingStatus(
+			visibleShopping.length,
+			kitchen.shopping.length,
+			shoppingSourceFilter !== 'all' ? scopedCheckedCount : checkedCount,
+			shoppingFilter,
+			sourceLabel,
+			Boolean(shoppingQuery.trim())
 		);
+	}
+	function announceShoppingFilter(debounced = false) {
+		if (debounced) announceDeferred(() => currentShoppingStatus(), 300);
+		else announce(currentShoppingStatus());
 	}
 	let week = $derived.by(() => {
 		const d = new Date();
@@ -3357,6 +3363,22 @@
 	);
 	let shoppingAttributionIndex = $derived(
 		createShoppingAttributionIndex(kitchen.shopping, recipesById, kitchen.meals)
+	);
+	let activeShoppingPinnedIds = $derived(
+		[editingShoppingId, editingShoppingNoteId].filter(Boolean)
+	);
+	let visibleShopping = $derived(
+		sortShoppingItems(
+			filterShoppingItems(kitchen.shopping, shoppingFilter, shoppingSourceFilter, {
+				query: shoppingQuery,
+				recipesById,
+				meals: kitchen.meals,
+				attributionIndex: shoppingAttributionIndex,
+				pinnedIds: activeShoppingPinnedIds
+			}),
+			shoppingSort,
+			{ pinnedRow: pinnedShoppingRow }
+		)
 	);
 	let shoppingRowLabelMap = $derived(
 		shoppingRowLabels(
@@ -3734,11 +3756,18 @@
 		editingShoppingId = '';
 		editingShoppingDraft = null;
 		editingShoppingSnapshot = null;
+		if (!editingShoppingNoteId) pinnedShoppingRow = null;
 	}
 	function clearEditingShoppingNoteState() {
 		editingShoppingNoteId = '';
 		editingShoppingNoteDraft = null;
 		editingShoppingNoteSnapshot = null;
+		if (!editingShoppingId) pinnedShoppingRow = null;
+	}
+	function capturePinnedShoppingRow(itemId: string) {
+		if (pinnedShoppingRow?.id === itemId) return;
+		const index = visibleShopping.findIndex((entry) => entry.id === itemId);
+		pinnedShoppingRow = index >= 0 ? { id: itemId, index } : null;
 	}
 	function pruneEditingShoppingState() {
 		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
@@ -3748,8 +3777,10 @@
 			!kitchen.shopping.some((entry) => entry.id === editingShoppingNoteId)
 		)
 			clearEditingShoppingNoteState();
+		if (!editingShoppingId && !editingShoppingNoteId) pinnedShoppingRow = null;
 		shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 		shoppingSourceFilter = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
+		if (kitchen.shopping.length === 0 && shoppingQuery) shoppingQuery = '';
 	}
 	function applyPantryShoppingMutation(options: {
 		mutate: (previous: AppState) => {
@@ -3806,9 +3837,12 @@
 		field: 'name' | 'quantity' | 'unit' = 'quantity'
 	) {
 		if (!requireActiveHouseholdSession()) return;
+		capturePinnedShoppingRow(item.id);
 		if (editingShoppingNoteId) {
 			commitShoppingNoteDraft(kitchen.shopping, editingShoppingNoteId, editingShoppingNoteDraft);
-			clearEditingShoppingNoteState();
+			editingShoppingNoteId = '';
+			editingShoppingNoteDraft = null;
+			editingShoppingNoteSnapshot = null;
 		}
 		const switched = switchShoppingDraft(
 			kitchen.shopping,
@@ -3850,9 +3884,12 @@
 	}
 	async function startEditingShoppingNote(item: AppState['shopping'][number]) {
 		if (!requireActiveHouseholdSession()) return;
+		capturePinnedShoppingRow(item.id);
 		if (editingShoppingId) {
 			commitShoppingDraft(kitchen.shopping, editingShoppingId, editingShoppingDraft);
-			clearEditingShoppingState();
+			editingShoppingId = '';
+			editingShoppingDraft = null;
+			editingShoppingSnapshot = null;
 		}
 		const switched = switchShoppingNoteDraft(
 			kitchen.shopping,
@@ -3920,10 +3957,16 @@
 			kitchen.shopping = restored.shopping;
 			pruneEditingShoppingState();
 		});
-		const survivingIds = filterShoppingItems(
-			kitchen.shopping,
-			shoppingFilter,
-			shoppingSourceFilter
+		const survivingIds = sortShoppingItems(
+			filterShoppingItems(kitchen.shopping, shoppingFilter, shoppingSourceFilter, {
+				query: shoppingQuery,
+				recipesById,
+				meals: kitchen.meals,
+				attributionIndex: shoppingAttributionIndex,
+				pinnedIds: [editingShoppingId, editingShoppingNoteId].filter(Boolean)
+			}),
+			shoppingSort,
+			{ pinnedRow: pinnedShoppingRow }
 		).map((entry) => entry.id);
 		const nextRowId = resolveNextSurvivingRowId(previousIds, removed.id, survivingIds);
 		await tick();
@@ -8251,13 +8294,31 @@
 	function selectShoppingSourceFilter(nextSource: string) {
 		const resolved = resolveShoppingSourceFilter(kitchen.shopping, nextSource);
 		if (editingShoppingId) {
-			const stillVisible = filterShoppingItems(kitchen.shopping, shoppingFilter, resolved).some(
-				(entry) => entry.id === editingShoppingId
-			);
+			const stillVisible = filterShoppingItems(kitchen.shopping, shoppingFilter, resolved, {
+				query: shoppingQuery,
+				recipesById,
+				meals: kitchen.meals,
+				attributionIndex: shoppingAttributionIndex,
+				pinnedIds: [editingShoppingId]
+			}).some((entry) => entry.id === editingShoppingId);
 			if (!stillVisible) {
 				const active = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
 				if (active) applyShoppingEdit(active);
 				clearEditingShoppingState();
+			}
+		}
+		if (editingShoppingNoteId) {
+			const stillVisible = filterShoppingItems(kitchen.shopping, shoppingFilter, resolved, {
+				query: shoppingQuery,
+				recipesById,
+				meals: kitchen.meals,
+				attributionIndex: shoppingAttributionIndex,
+				pinnedIds: [editingShoppingNoteId]
+			}).some((entry) => entry.id === editingShoppingNoteId);
+			if (!stillVisible) {
+				const activeNote = kitchen.shopping.find((entry) => entry.id === editingShoppingNoteId);
+				if (activeNote) applyShoppingNoteEdit(activeNote);
+				clearEditingShoppingNoteState();
 			}
 		}
 		shoppingSourceFilter = resolved;
@@ -13172,6 +13233,9 @@
 					<ShoppingView
 						bind:kitchen
 						bind:shoppingFilter
+						bind:shoppingQuery
+						bind:shoppingSort
+						bind:pinnedShoppingRow
 						bind:shoppingText
 						bind:shoppingMicButton
 						bind:editingShoppingId
