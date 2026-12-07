@@ -2,21 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+	extractCssRuleBlocks,
+	parseCssDeclarations,
+	splitTopLevelSelectors,
+	stripCssComments,
+	walkSourceFiles
+} from './helpers/css-rules.ts';
 
 const APP_CSS_PATH = path.join(process.cwd(), 'src/app.css');
-
-interface CssRuleBlock {
-	selector: string;
-	body: string;
-	media?: string;
-	line: number;
-}
-
-interface CssDeclaration {
-	prop: string;
-	value: string;
-	line: number;
-}
 
 interface ShadowedDeclaration {
 	media: string | null;
@@ -24,110 +18,6 @@ interface ShadowedDeclaration {
 	prop: string;
 	value: string;
 	line: number;
-}
-
-function lineNumberAt(source: string, offset: number): number {
-	let line = 1;
-	for (let i = 0; i < offset; i++) {
-		if (source.charCodeAt(i) === 10) line++;
-	}
-	return line;
-}
-
-function stripCssComments(css: string): string {
-	let out = '';
-	let pos = 0;
-	while (pos < css.length) {
-		const start = css.indexOf('/*', pos);
-		if (start === -1) {
-			out += css.slice(pos);
-			break;
-		}
-		out += css.slice(pos, start);
-		const end = css.indexOf('*/', start + 2);
-		const commentSlice = end === -1 ? css.slice(start) : css.slice(start, end + 2);
-		for (let i = 0; i < commentSlice.length; i++) {
-			out += commentSlice.charCodeAt(i) === 10 ? '\n' : ' ';
-		}
-		if (end === -1) break;
-		pos = end + 2;
-	}
-	return out;
-}
-
-function extractTopLevelRuleBlocks(css: string): CssRuleBlock[] {
-	const stripped = stripCssComments(css);
-	const rules: CssRuleBlock[] = [];
-
-	function walk(startOffset: number, endOffset: number, media?: string) {
-		let i = startOffset;
-		while (i < endOffset) {
-			while (i < endOffset && stripped.charCodeAt(i) <= 32) i++;
-			if (i >= endOffset) break;
-			const openIdx = stripped.indexOf('{', i);
-			const semiIdx = stripped.indexOf(';', i);
-			if (semiIdx !== -1 && semiIdx < endOffset && (openIdx === -1 || semiIdx < openIdx)) {
-				i = semiIdx + 1;
-				continue;
-			}
-			if (openIdx === -1 || openIdx >= endOffset) break;
-			const prelude = stripped.slice(i, openIdx).trim().replace(/\s+/g, ' ');
-			let depth = 1;
-			let j = openIdx + 1;
-			while (j < endOffset && depth > 0) {
-				if (stripped[j] === '{') depth++;
-				else if (stripped[j] === '}') depth--;
-				j++;
-			}
-			const closeIdx = j - 1;
-			if (prelude.startsWith('@media')) {
-				walk(openIdx + 1, closeIdx, prelude);
-			} else if (!prelude.startsWith('@keyframes') && !prelude.startsWith('@')) {
-				rules.push({
-					selector: prelude,
-					body: stripped.slice(openIdx + 1, closeIdx),
-					media,
-					line: lineNumberAt(stripped, i)
-				});
-			}
-			i = j;
-		}
-	}
-
-	walk(0, stripped.length);
-	return rules;
-}
-
-function parseRuleDeclarations(
-	rule: CssRuleBlock,
-	source?: string,
-	bodyOffset = 0
-): CssDeclaration[] {
-	const decls: CssDeclaration[] = [];
-	let start = 0;
-	while (start < rule.body.length) {
-		const semiIdx = rule.body.indexOf(';', start);
-		const end = semiIdx === -1 ? rule.body.length : semiIdx;
-		const segment = rule.body.slice(start, end);
-		const colonIdx = segment.indexOf(':');
-		if (colonIdx !== -1) {
-			const rawProp = segment.slice(0, colonIdx);
-			const prop = rawProp.trim();
-			const value = segment
-				.slice(colonIdx + 1)
-				.trim()
-				.replace(/\s+/g, ' ');
-			if (prop) {
-				const leadingWs = rawProp.search(/\S/);
-				const line = source
-					? lineNumberAt(source, bodyOffset + start + (leadingWs === -1 ? 0 : leadingWs))
-					: rule.line + lineNumberAt(rule.body, start + (leadingWs === -1 ? 0 : leadingWs)) - 1;
-				decls.push({ prop, value, line });
-			}
-		}
-		start = end + 1;
-	}
-	return decls;
 }
 
 function expandCssProperty(prop: string): string[] {
@@ -261,9 +151,9 @@ function findShadowedDeclarations(css: string): {
 	shadowed: ShadowedDeclaration[];
 	emptyRules: Array<{ media: string | null; selector: string; line: number }>;
 } {
-	const rules = extractTopLevelRuleBlocks(css).map((rule) => ({
+	const rules = extractCssRuleBlocks(css).map((rule) => ({
 		...rule,
-		declarations: parseRuleDeclarations(rule)
+		declarations: parseCssDeclarations(rule)
 	}));
 
 	const emptyRules = rules
@@ -376,10 +266,10 @@ test('shorthand-aware shadow analysis catches full overwrites while preserving p
 
 test('src/app.css preserves responsive cascade order and partial shorthand edge cases across all 384 media states', () => {
 	const appCss = fs.readFileSync(APP_CSS_PATH, 'utf8');
-	const rules = extractTopLevelRuleBlocks(appCss).map((rule, index) => ({
+	const rules = extractCssRuleBlocks(appCss).map((rule, index) => ({
 		...rule,
 		index,
-		declarations: parseRuleDeclarations(rule)
+		declarations: parseCssDeclarations(rule)
 	}));
 
 	const mediaQueries = new Set(rules.map((rule) => rule.media).filter(Boolean));
@@ -601,55 +491,6 @@ const PRUNED_ORPHANED_SELECTORS = [
 	'.capture-tools > label'
 ] as const;
 
-function walkSourceFiles(dir: string, extensions: readonly string[]): string[] {
-	const files: string[] = [];
-	for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-		const fullPath = path.join(dir, entry.name);
-		if (entry.isDirectory()) {
-			files.push(...walkSourceFiles(fullPath, extensions));
-		} else if (extensions.some((ext) => entry.name.endsWith(ext))) {
-			files.push(fullPath);
-		}
-	}
-	return files.sort();
-}
-
-function splitTopLevelSelectors(selectorList: string): string[] {
-	const selectors: string[] = [];
-	let start = 0;
-	let parenDepth = 0;
-	let bracketDepth = 0;
-	let quote: string | null = null;
-
-	for (let i = 0; i < selectorList.length; i++) {
-		const ch = selectorList[i];
-		if (quote) {
-			if (ch === '\\') i++;
-			else if (ch === quote) quote = null;
-			continue;
-		}
-		if (ch === "'" || ch === '"') {
-			quote = ch;
-		} else if (ch === '(') {
-			parenDepth++;
-		} else if (ch === ')' && parenDepth > 0) {
-			parenDepth--;
-		} else if (ch === '[') {
-			bracketDepth++;
-		} else if (ch === ']' && bracketDepth > 0) {
-			bracketDepth--;
-		} else if (ch === ',' && parenDepth === 0 && bracketDepth === 0) {
-			const part = selectorList.slice(start, i).trim().replace(/\s+/g, ' ');
-			if (part) selectors.push(part);
-			start = i + 1;
-		}
-	}
-
-	const tail = selectorList.slice(start).trim().replace(/\s+/g, ' ');
-	if (tail) selectors.push(tail);
-	return selectors;
-}
-
 function extractBalancedBraces(
 	source: string,
 	openBraceIdx: number
@@ -713,14 +554,14 @@ function findUnreachableCssTokensAndClasses(
 	unusedClasses: string[];
 	selectors: Set<string>;
 } {
-	const rules = extractTopLevelRuleBlocks(css);
+	const rules = extractCssRuleBlocks(css);
 	const rootTokens = new Set<string>();
 	const definedClasses = new Set<string>();
 	const selectors = new Set<string>();
 
 	for (const rule of rules) {
 		if (!rule.media && rule.selector === ':root') {
-			for (const decl of parseRuleDeclarations(rule)) {
+			for (const decl of parseCssDeclarations(rule)) {
 				if (decl.prop.startsWith('--')) {
 					rootTokens.add(decl.prop);
 				}
