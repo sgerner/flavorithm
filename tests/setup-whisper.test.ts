@@ -19,6 +19,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { DEFAULT_TEST_GLOB } from '../scripts/run-tests.mjs';
+import { validateShellScript, verifyShellScripts } from '../scripts/verify-shell-scripts.mjs';
+
+const preCommitHookPath = resolve('.husky/pre-commit');
+const verifyShellScriptsPath = resolve('scripts/verify-shell-scripts.mjs');
 
 const setupWhisperScriptPath = resolve('deploy/skynet/setup-whisper.sh');
 const updaterScriptPath = resolve('deploy/skynet/update.sh');
@@ -401,7 +405,7 @@ process.exit(1);
 	};
 }
 
-test('package.json scripts.check validates deploy/skynet/*.sh syntax and fails when any script has broken syntax', () => {
+test('package.json scripts.check validates .husky/pre-commit and deploy/skynet/*.sh syntax and POSIX portability', () => {
 	const pkg = JSON.parse(readFileSync(packageJsonPath, 'utf8')) as {
 		scripts?: Record<string, string>;
 	};
@@ -414,8 +418,9 @@ test('package.json scripts.check validates deploy/skynet/*.sh syntax and fails w
 	);
 	assert.match(
 		checkScript,
-		/\bfor\s+f\s+in\s+deploy\/skynet\/\*\.sh;\s*do\s+sh\s+-n\s+"\$f"\s*\|\|\s*exit\s+1;\s*done\b/
+		/\bfor\s+f\s+in\s+\.husky\/pre-commit\s+deploy\/skynet\/\*\.sh;\s*do\s+sh\s+-n\s+"\$f"\s*\|\|\s*exit\s+1;\s*done\b/
 	);
+	assert.match(checkScript, /\bnode\s+scripts\/verify-shell-scripts\.mjs\b/);
 	assert.equal(testScript, 'node scripts/run-tests.mjs');
 
 	const matchedTests = globSync(DEFAULT_TEST_GLOB).map((entry) => entry.replaceAll('\\', '/'));
@@ -428,6 +433,7 @@ test('package.json scripts.check validates deploy/skynet/*.sh syntax and fails w
 	try {
 		const stubBin = join(workspace, 'stub-bin');
 		mkdirSync(stubBin, { recursive: true });
+		mkdirSync(join(workspace, '.husky'), { recursive: true });
 		mkdirSync(join(workspace, 'deploy', 'skynet'), { recursive: true });
 
 		for (const stub of ['svelte-kit', 'svelte-check', 'tsc', 'node']) {
@@ -447,11 +453,25 @@ test('package.json scripts.check validates deploy/skynet/*.sh syntax and fails w
 				}
 			});
 
-		// Valid setup-whisper.sh and update.sh pass scripts.check
+		// Valid .husky/pre-commit, setup-whisper.sh, and update.sh pass scripts.check
+		copyFileSync(preCommitHookPath, join(workspace, '.husky', 'pre-commit'));
 		copyFileSync(setupWhisperScriptPath, join(workspace, 'deploy', 'skynet', 'setup-whisper.sh'));
 		copyFileSync(updaterScriptPath, join(workspace, 'deploy', 'skynet', 'update.sh'));
 		const validRun = runCheckScript();
 		assert.equal(validRun.status, 0, validRun.stderr);
+
+		// Broken .husky/pre-commit must fail scripts.check even when deploy/skynet/*.sh are valid
+		writeFileSync(
+			join(workspace, '.husky', 'pre-commit'),
+			'if [ -n "$foo" ; then\n  npx lint-staged\n'
+		);
+		const brokenHookRun = runCheckScript();
+		assert.notEqual(
+			brokenHookRun.status,
+			0,
+			'scripts.check must exit non-zero when .husky/pre-commit has broken syntax'
+		);
+		copyFileSync(preCommitHookPath, join(workspace, '.husky', 'pre-commit'));
 
 		// Broken setup-whisper.sh (alphabetically first) must still fail even when update.sh is valid
 		writeFileSync(
@@ -479,6 +499,193 @@ test('package.json scripts.check validates deploy/skynet/*.sh syntax and fails w
 		);
 	} finally {
 		rmSync(workspace, { recursive: true, force: true });
+	}
+});
+
+test('verify-shell-scripts validates live hooks and POSIX scripts, rejects Bashisms, and ignores literals/non-shell heredocs', () => {
+	const liveResult = verifyShellScripts();
+	assert.deepEqual(liveResult.checkedFiles, [
+		'.husky/pre-commit',
+		'deploy/skynet/setup-whisper.sh',
+		'deploy/skynet/update.sh'
+	]);
+
+	const cliRun = spawnSync(process.execPath, [verifyShellScriptsPath], {
+		encoding: 'utf8'
+	});
+	assert.equal(cliRun.status, 0, cliRun.stderr);
+	assert.equal(cliRun.stderr, '');
+
+	// Valid POSIX constructs, comments, single-quoted jq/Go templates, non-shell heredocs, and argument values
+	assert.doesNotThrow(() =>
+		validateShellScript(
+			[
+				'#!/bin/sh',
+				'set -eu',
+				'# Comments mentioning [[ (( local source function pipefail <<< &> |& ${var,,} are ignored',
+				"jq_filter='if [[ .a ]] then (( .b )) else local source function ${var,,} <<< &> |& end'",
+				'raw_state="$(docker inspect --format \'{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}\' "$1" 2>/dev/null || true)"',
+				'docker tag flavorithm:rollback flavorithm:local',
+				'printf "%s\\n" local source function pipefail',
+				'n=$((1 + 2))',
+				'trimmed="${raw_state%%|*}"',
+				'fallback="${trimmed:-default}"',
+				"cat <<'EOF'",
+				'Non-shell heredoc with [[ ]] (( x++ )) local source function ${var,,} <<< &> |&',
+				'EOF',
+				''
+			].join('\n'),
+			{ shell: 'sh', label: 'valid-posix.sh' }
+		)
+	);
+
+	// Rejected Bashisms in POSIX sh scripts
+	const rejectedPosixCases: Array<{ label: string; script: string; expectedError: RegExp }> = [
+		{
+			label: 'case modification expansion ${var,,}',
+			script: '#!/bin/sh\nimg="ghcr.io/${REPOSITORY,,}"\n',
+			expectedError: /case modification/i
+		},
+		{
+			label: 'pattern substitution ${var//a/b}',
+			script: '#!/bin/sh\nout="${text//foo/bar}"\n',
+			expectedError: /pattern substitution/i
+		},
+		{
+			label: 'substring expansion ${var:0:4}',
+			script: '#!/bin/sh\nprefix="${sha:0:8}"\n',
+			expectedError: /substring expansion/i
+		},
+		{
+			label: 'indirect expansion ${!var}',
+			script: '#!/bin/sh\necho "${!ref}"\n',
+			expectedError: /indirect/i
+		},
+		{
+			label: 'array indexing ${arr[0]}',
+			script: '#!/bin/sh\necho "${arr[0]}"\n',
+			expectedError: /array parameter expansion/i
+		},
+		{
+			label: "ANSI-C quoting $'...'",
+			script: "#!/bin/sh\nprintf '%s' $'line1\\nline2'\n",
+			expectedError: /ANSI-C quoting/i
+		},
+		{
+			label: 'extended test [[',
+			script: '#!/bin/sh\nif [[ "$a" = "b" ]]; then echo ok; fi\n',
+			expectedError: /extended test '\[\['/
+		},
+		{
+			label: 'arithmetic command ((',
+			script: '#!/bin/sh\n(( count += 1 ))\n',
+			expectedError: /arithmetic command/i
+		},
+		{
+			label: 'set -euo pipefail',
+			script: '#!/bin/sh\nset -euo pipefail\n',
+			expectedError: /pipefail/i
+		},
+		{
+			label: 'here-string <<<',
+			script: '#!/bin/sh\ngrep foo <<< "$bar"\n',
+			expectedError: /here-string '<<<'/
+		},
+		{
+			label: 'combined redirect &>',
+			script: '#!/bin/sh\necho hi &>/dev/null\n',
+			expectedError: /combined redirection '&>'/
+		},
+		{
+			label: 'pipe stderr |&',
+			script: '#!/bin/sh\necho hi |& cat\n',
+			expectedError: /pipe stderr operator '\|&'/
+		},
+		{
+			label: 'function keyword in command position',
+			script: '#!/bin/sh\nfunction greet() {\n  echo hi\n}\n',
+			expectedError: /'function' is not POSIX/
+		},
+		{
+			label: 'source keyword in command position',
+			script: '#!/bin/sh\nsource ./env.sh\n',
+			expectedError: /'source' is not POSIX/
+		},
+		{
+			label: 'local keyword in command position',
+			script: '#!/bin/sh\ngreet() {\n  local name="world"\n  echo "$name"\n}\n',
+			expectedError: /'local' is not POSIX/
+		}
+	];
+
+	for (const testCase of rejectedPosixCases) {
+		assert.throws(
+			() => validateShellScript(testCase.script, { shell: 'sh', label: testCase.label }),
+			testCase.expectedError,
+			`Expected POSIX validator to reject ${testCase.label}`
+		);
+	}
+
+	// Embedded #!/bin/sh heredocs inside bash scripts are validated as POSIX sh
+	assert.doesNotThrow(() =>
+		validateShellScript(
+			[
+				'image="ghcr.io/${REPOSITORY,,}"',
+				"cat > /tmp/mock <<'EOF'",
+				'#!/bin/sh',
+				'set -eu',
+				'printf "%s\\n" "$1"',
+				'EOF',
+				''
+			].join('\n'),
+			{ shell: 'bash', label: 'bash-with-posix-heredoc' }
+		)
+	);
+	assert.throws(
+		() =>
+			validateShellScript(
+				["cat > /tmp/mock <<'EOF'", '#!/bin/sh', 'set -euo pipefail', 'EOF', ''].join('\n'),
+				{ shell: 'bash', label: 'bash-with-bashism-heredoc' }
+			),
+		/heredoc <<EOF.*pipefail/i
+	);
+
+	// verifyShellScripts --root rejects broken .husky/pre-commit and Bashisms in deploy/skynet/*.sh
+	const tempRoot = mkdtempSync(join(tmpdir(), 'flavorithm-verify-shell-'));
+	try {
+		mkdirSync(join(tempRoot, '.husky'), { recursive: true });
+		mkdirSync(join(tempRoot, 'deploy', 'skynet'), { recursive: true });
+		copyFileSync(preCommitHookPath, join(tempRoot, '.husky', 'pre-commit'));
+		copyFileSync(setupWhisperScriptPath, join(tempRoot, 'deploy', 'skynet', 'setup-whisper.sh'));
+		copyFileSync(updaterScriptPath, join(tempRoot, 'deploy', 'skynet', 'update.sh'));
+
+		assert.deepEqual(verifyShellScripts({ rootDir: tempRoot }).checkedFiles, [
+			'.husky/pre-commit',
+			'deploy/skynet/setup-whisper.sh',
+			'deploy/skynet/update.sh'
+		]);
+
+		writeFileSync(
+			join(tempRoot, '.husky', 'pre-commit'),
+			'if [ -n "$foo" ; then\n  npx lint-staged\n'
+		);
+		assert.throws(
+			() => verifyShellScripts({ rootDir: tempRoot }),
+			/\.husky\/pre-commit.*'sh -n' syntax check failed/
+		);
+		copyFileSync(preCommitHookPath, join(tempRoot, '.husky', 'pre-commit'));
+
+		writeFileSync(
+			join(tempRoot, 'deploy', 'skynet', 'setup-whisper.sh'),
+			'#!/bin/sh\nset -eu\nfn() {\n  local x=1\n}\n'
+		);
+		const failedCli = spawnSync(process.execPath, [verifyShellScriptsPath, '--root', tempRoot], {
+			encoding: 'utf8'
+		});
+		assert.notEqual(failedCli.status, 0);
+		assert.match(failedCli.stderr, /setup-whisper\.sh.*'local' is not POSIX/);
+	} finally {
+		rmSync(tempRoot, { recursive: true, force: true });
 	}
 });
 
