@@ -40,6 +40,7 @@
 		activeRecipe = null,
 		activeRecipeServings,
 		activeRecipeCompletedSteps = [],
+		activeMealSummary,
 		onreturn,
 		onclearcontext,
 		onopenrecipe,
@@ -58,6 +59,7 @@
 		activeRecipe?: Recipe | null;
 		activeRecipeServings?: number;
 		activeRecipeCompletedSteps?: number[];
+		activeMealSummary?: string;
 		onreturn?: () => void;
 		onclearcontext?: () => void;
 		onopenrecipe?: (recipeId: string) => void;
@@ -138,17 +140,21 @@
 	});
 	const activeContextSummary = $derived.by(() => {
 		if (!activeRecipe) return '';
+		const mealPart = activeMealSummary?.trim() ?? '';
 		const rawServings = activeRecipeServings ?? activeRecipe.servings;
 		const servings = Number.isFinite(rawServings) && rawServings >= 1 ? Math.round(rawServings) : 1;
 		const servingsText = `${servings} ${servings === 1 ? 'serving' : 'servings'}`;
+		const parts = [mealPart, servingsText].filter(Boolean);
 		const totalSteps = activeRecipe.steps.length;
-		if (totalSteps === 0) return servingsText;
-		const completedCount = new Set(
-			activeRecipeCompletedSteps.filter(
-				(step) => Number.isInteger(step) && step >= 0 && step < totalSteps
-			)
-		).size;
-		return `${servingsText} · ${completedCount} of ${totalSteps} ${totalSteps === 1 ? 'step' : 'steps'} done`;
+		if (totalSteps > 0) {
+			const completedCount = new Set(
+				activeRecipeCompletedSteps.filter(
+					(step) => Number.isInteger(step) && step >= 0 && step < totalSteps
+				)
+			).size;
+			parts.push(`${completedCount} of ${totalSteps} ${totalSteps === 1 ? 'step' : 'steps'} done`);
+		}
+		return parts.join(' · ');
 	});
 	function appliedUpsertRecipeId(action: Action): string | undefined {
 		const deletedIds = new Set<string>();
@@ -527,9 +533,9 @@
 													class="open-applied-recipe"
 													aria-label={labels?.openRecipe ?? 'Open recipe'}
 													onclick={() => {
-														onclearcontext?.();
 														void close({ restoreRecipe: false });
-														onopenrecipe?.(upsertedRecipeId);
+														if (onopenrecipe) onopenrecipe(upsertedRecipeId);
+														else onclearcontext?.();
 													}}>Open recipe</button
 												>{/if}
 										</div>{/if}

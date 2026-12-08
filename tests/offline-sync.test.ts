@@ -4945,3 +4945,33 @@ test('mergeKitchenStates aligns stepSections across step edits, preserves indepe
 	assert.ok(elapsedMs < 1_000, `expected 250-recipe merge < 1000ms, took ${elapsedMs}ms`);
 	assert.ok(validateKitchenState(largeMerged.state));
 });
+
+test('mergeKitchenStates cleanly merges concurrent household menu additions from an undefined base', () => {
+	const base = createNewUserState();
+	assert.equal(base.menus, undefined);
+
+	const local = structuredClone(base);
+	local.menus = [
+		{
+			id: 'menu-local',
+			name: 'Weeknight Favorites',
+			days: 2,
+			items: [{ dayOffset: 0, slot: 'Dinner', note: 'Pasta night' }]
+		}
+	];
+
+	const remote = structuredClone(base);
+	remote.menus = [
+		{
+			id: 'menu-remote',
+			name: 'Quick Mediterranean',
+			days: 3,
+			items: [{ dayOffset: 1, slot: 'Lunch', note: 'Greek salad' }]
+		}
+	];
+
+	const merged = mergeKitchenStates(base, local, remote);
+	assert.equal(merged.conflicts.length, 0);
+	assert.deepEqual(merged.state.menus?.map((m) => m.id).sort(), ['menu-local', 'menu-remote']);
+	assert.ok(validateKitchenState(merged.state));
+});

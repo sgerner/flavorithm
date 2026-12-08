@@ -6,9 +6,11 @@ import {
 } from './form-validation.ts';
 import {
 	addDaysToCalendarKey,
+	affectedMealPlanScopes,
 	deleteMeal,
 	MAX_MEALS,
 	MAX_SHOPPING_RANGE_DAYS,
+	refreshMealPlanScopes,
 	upsertMeal,
 	validateShoppingDateRange,
 	weekStartForDate
@@ -19,7 +21,18 @@ import {
 	MAX_RECIPE_SOURCE_URL_LENGTH,
 	MAX_SERVINGS
 } from './recipe-draft.ts';
-import type { AppState, Ingredient, Meal, Recipe, ShoppingItem } from './types.ts';
+import { MAX_MENUS, MAX_MENU_ITEMS, MAX_MENU_NAME_LENGTH } from './state-schema.ts';
+import type {
+	AppState,
+	Ingredient,
+	Meal,
+	MealMenu,
+	MenuEntry,
+	Recipe,
+	ShoppingItem
+} from './types.ts';
+
+export { MAX_MENUS, MAX_MENU_ITEMS, MAX_MENU_NAME_LENGTH };
 
 export const MEAL_STORAGE_LIMIT_MESSAGE =
 	'This proposal exceeds the kitchen storage limit. Please make room first.';
@@ -1016,4 +1029,371 @@ export function formatScheduledMealContext(
 			? `${servings} ${servings === 1 ? 'serving' : 'servings'}`
 			: '';
 	return ['Scheduled', datePart, cleanSlot, servingsPart].filter(Boolean).join(' · ');
+}
+
+export type MenuApplyConflictMode = 'keep' | 'replace';
+
+export type MenuApplyUndoSnapshot = {
+	previousMeals: Meal[];
+	appliedMeals: Meal[];
+	mutatedDates: string[];
+};
+
+export type CaptureWeekMenuResult =
+	{ ok: true; menu: MealMenu; truncatedCount: number } | { ok: false; error: string };
+
+export type ApplyMenuResult =
+	| {
+			ok: true;
+			state: AppState;
+			addedCount: number;
+			replacedCount: number;
+			skippedMissingRecipes: number;
+			skippedPastDates: number;
+			mutatedDates: string[];
+			undoSnapshot: MenuApplyUndoSnapshot;
+	  }
+	| {
+			ok: false;
+			reason: 'invalid-date' | 'capacity' | 'empty';
+			error: string;
+			skippedMissingRecipes: number;
+			skippedPastDates: number;
+	  };
+
+function cloneMealEntry(meal: Meal): Meal {
+	return JSON.parse(JSON.stringify(meal)) as Meal;
+}
+
+/** Validate a reusable menu name (trimmed non-empty, up to MAX_MENU_NAME_LENGTH characters). */
+export function validateMenuName(value: string): string {
+	const trimmed = value.trim();
+	if (!trimmed) return 'Enter a menu name.';
+	if (trimmed.length > MAX_MENU_NAME_LENGTH) {
+		return `Menu name must be ${MAX_MENU_NAME_LENGTH} characters or fewer.`;
+	}
+	return '';
+}
+
+/** Capture scheduled meals from the visible 7-day week as a reusable relative-day menu. */
+export function captureWeekAsMenu(input: {
+	id: string;
+	name: string;
+	weekStart: string;
+	meals: ReadonlyArray<MealPlanEntry>;
+	recipes: ReadonlyArray<MealPlanRecipeInfo> | ReadonlyMap<string, MealPlanRecipeInfo>;
+}): CaptureWeekMenuResult {
+	const nameError = validateMenuName(input.name);
+	if (nameError) return { ok: false, error: nameError };
+	const startKey = input.weekStart.trim();
+	if (!parseExactCalendarKeyUtcNoon(startKey)) {
+		return { ok: false, error: 'Choose a valid week before saving a menu.' };
+	}
+	const dayOffsets = new Map<string, number>();
+	for (let offset = 0; offset < 7; offset += 1) {
+		const dayKey = addDaysToCalendarKey(startKey, offset);
+		if (!dayKey) return { ok: false, error: 'Choose a valid week before saving a menu.' };
+		dayOffsets.set(dayKey, offset);
+	}
+	const scheduled = scheduledMealsForWeek({
+		weekStart: startKey,
+		meals: input.meals,
+		recipes: input.recipes
+	});
+	if (scheduled.length === 0) {
+		return { ok: false, error: 'Plan at least one meal in this week before saving a menu.' };
+	}
+	const allItems: MenuEntry[] = [];
+	for (const entry of scheduled) {
+		const dayOffset = dayOffsets.get(entry.date);
+		if (dayOffset === undefined) continue;
+		const slot = entry.slot.trim();
+		if (!slot) continue;
+		if (entry.meal.recipeId !== undefined) {
+			const rawServings =
+				typeof entry.meal.servings === 'number' && Number.isFinite(entry.meal.servings)
+					? Math.round(entry.meal.servings)
+					: 1;
+			const servings = Math.max(1, Math.min(10_000, rawServings));
+			allItems.push({
+				dayOffset,
+				slot,
+				recipeId: entry.meal.recipeId,
+				servings,
+				...(entry.note ? { note: entry.note } : {})
+			});
+		} else if (entry.note) {
+			allItems.push({
+				dayOffset,
+				slot,
+				note: entry.note
+			});
+		}
+	}
+	if (allItems.length === 0) {
+		return { ok: false, error: 'Plan at least one meal in this week before saving a menu.' };
+	}
+	const truncatedCount = Math.max(0, allItems.length - MAX_MENU_ITEMS);
+	const items = allItems.slice(0, MAX_MENU_ITEMS);
+	const days = Math.max(1, Math.min(7, new Set(items.map((item) => item.dayOffset)).size));
+	return {
+		ok: true,
+		menu: {
+			id: input.id,
+			name: input.name.trim(),
+			days,
+			items
+		},
+		truncatedCount
+	};
+}
+
+/** Save a new reusable menu into AppState while enforcing the MAX_MENUS cap. */
+export function saveMenuToState(
+	state: AppState,
+	menu: MealMenu
+): { ok: true; state: AppState } | { ok: false; error: string } {
+	const existing = state.menus ?? [];
+	if (existing.length >= MAX_MENUS) {
+		return {
+			ok: false,
+			error: `You can save up to ${MAX_MENUS} menus. Delete an older menu first.`
+		};
+	}
+	return {
+		ok: true,
+		state: {
+			...state,
+			menus: [...existing, menu]
+		}
+	};
+}
+
+/** Rename an existing saved menu in AppState. */
+export function renameMenuInState(
+	state: AppState,
+	menuId: string,
+	nextName: string
+): { ok: true; state: AppState; menu: MealMenu } | { ok: false; error: string } {
+	const nameError = validateMenuName(nextName);
+	if (nameError) return { ok: false, error: nameError };
+	const existing = state.menus ?? [];
+	const index = existing.findIndex((menu) => menu.id === menuId);
+	if (index < 0) return { ok: false, error: 'Saved menu not found.' };
+	const updatedMenu: MealMenu = {
+		...existing[index]!,
+		name: nextName.trim()
+	};
+	const menus = existing.slice();
+	menus[index] = updatedMenu;
+	return {
+		ok: true,
+		state: { ...state, menus },
+		menu: updatedMenu
+	};
+}
+
+/** Delete a saved menu from AppState, omitting `menus` when the collection becomes empty. */
+export function deleteMenuFromState(state: AppState, menuId: string): AppState {
+	if (!state.menus?.length) return state;
+	const nextMenus = state.menus.filter((menu) => menu.id !== menuId);
+	if (nextMenus.length === state.menus.length) return state;
+	if (nextMenus.length === 0) {
+		const { menus: _removed, ...rest } = state;
+		return rest;
+	}
+	return { ...state, menus: nextMenus };
+}
+
+/** Check whether applying a menu fits within MAX_MEALS after accounting for any replaced meals. */
+export function hasMenuApplyCapacity(
+	currentMealCount: number,
+	incomingCount: number,
+	replacedCount = 0,
+	maxMeals = MAX_MEALS
+): boolean {
+	return currentMealCount - replacedCount + incomingCount <= maxMeals;
+}
+
+/**
+ * Apply a saved menu starting at `startDate` using `keep` or `replace` conflict handling.
+ * Skips deleted recipes, guards against past dates before `todayKey` unless `allowPastDates` is true,
+ * rejects applications exceeding `MAX_MEALS` before mutating state, and refreshes active shopping scopes.
+ */
+export function applyMenuToState(
+	state: AppState,
+	options: {
+		menu: MealMenu;
+		startDate: string;
+		mode: MenuApplyConflictMode;
+		todayKey: string;
+		allowPastDates?: boolean;
+		now?: Date;
+		activeScopes?: Iterable<string>;
+		createId: () => string;
+		maxMeals?: number;
+	}
+): ApplyMenuResult {
+	const startKey = options.startDate.trim();
+	if (!parseExactCalendarKeyUtcNoon(startKey)) {
+		return {
+			ok: false,
+			reason: 'invalid-date',
+			error: 'Choose a valid start date.',
+			skippedMissingRecipes: 0,
+			skippedPastDates: 0
+		};
+	}
+	const recipeIds = new Set(state.recipes.map((recipe) => recipe.id));
+	const candidates: Array<{ date: string; entry: MenuEntry }> = [];
+	let skippedMissingRecipes = 0;
+	let skippedPastDates = 0;
+
+	for (const entry of options.menu.items) {
+		if (entry.recipeId !== undefined && !recipeIds.has(entry.recipeId)) {
+			skippedMissingRecipes += 1;
+			continue;
+		}
+		const targetDate = addDaysToCalendarKey(startKey, entry.dayOffset);
+		if (!targetDate) continue;
+		if (!options.allowPastDates && isPastPlannerDate(targetDate, options.todayKey)) {
+			skippedPastDates += 1;
+			continue;
+		}
+		candidates.push({ date: targetDate, entry });
+	}
+
+	if (candidates.length === 0) {
+		const error =
+			skippedMissingRecipes > 0 && skippedPastDates === 0
+				? 'All recipes in this menu were deleted from your collection.'
+				: skippedPastDates > 0
+					? 'Choose today or a future start date to apply this menu.'
+					: 'This menu has no meals to apply.';
+		return {
+			ok: false,
+			reason: 'empty',
+			error,
+			skippedMissingRecipes,
+			skippedPastDates
+		};
+	}
+
+	let keptMeals: Meal[];
+	const replacedMeals: Meal[] = [];
+	if (options.mode === 'replace') {
+		const targetSlots = new Set(
+			candidates.map((item) => `${item.date}\0${item.entry.slot.trim().toLowerCase()}`)
+		);
+		keptMeals = [];
+		for (const meal of state.meals) {
+			const slotKey = `${meal.date.trim()}\0${meal.slot.trim().toLowerCase()}`;
+			if (!meal.completedAt && targetSlots.has(slotKey)) {
+				replacedMeals.push(meal);
+			} else {
+				keptMeals.push(meal);
+			}
+		}
+	} else {
+		keptMeals = state.meals.slice();
+	}
+
+	const maxMeals = options.maxMeals ?? MAX_MEALS;
+	if (
+		!hasMenuApplyCapacity(state.meals.length, candidates.length, replacedMeals.length, maxMeals)
+	) {
+		return {
+			ok: false,
+			reason: 'capacity',
+			error: MEAL_STORAGE_LIMIT_MESSAGE,
+			skippedMissingRecipes,
+			skippedPastDates
+		};
+	}
+
+	const usedIds = new Set(keptMeals.map((meal) => meal.id));
+	const createdMeals: Meal[] = [];
+	for (const { date, entry } of candidates) {
+		let nextId = options.createId();
+		let suffix = 2;
+		while (!nextId || usedIds.has(nextId)) {
+			nextId = `${nextId || 'meal'}-${suffix++}`;
+		}
+		usedIds.add(nextId);
+		createdMeals.push({
+			id: nextId,
+			date,
+			slot: entry.slot,
+			...(entry.recipeId !== undefined ? { recipeId: entry.recipeId } : {}),
+			...(entry.servings !== undefined ? { servings: entry.servings } : {}),
+			...(entry.note !== undefined ? { note: entry.note } : {})
+		});
+	}
+
+	const nextMeals = [...keptMeals, ...createdMeals];
+	const mutatedDateSet = new Set<string>();
+	for (const meal of createdMeals) mutatedDateSet.add(meal.date);
+	for (const meal of replacedMeals) mutatedDateSet.add(meal.date);
+	const mutatedDates = [...mutatedDateSet].sort();
+
+	const safeNow = options.now && Number.isFinite(options.now.getTime()) ? options.now : new Date();
+	const nextBaseState: AppState = { ...state, meals: nextMeals };
+	const scopes = affectedMealPlanScopes(state.shopping, mutatedDates, {
+		meals: [...state.meals, ...nextMeals],
+		now: safeNow
+	});
+	const nextState = scopes.length
+		? refreshMealPlanScopes(
+				nextBaseState,
+				scopes,
+				safeNow,
+				options.activeScopes ? { activeScopes: options.activeScopes } : undefined
+			)
+		: nextBaseState;
+
+	return {
+		ok: true,
+		state: nextState,
+		addedCount: createdMeals.length,
+		replacedCount: replacedMeals.length,
+		skippedMissingRecipes,
+		skippedPastDates,
+		mutatedDates,
+		undoSnapshot: {
+			previousMeals: state.meals.map(cloneMealEntry),
+			appliedMeals: nextMeals.map(cloneMealEntry),
+			mutatedDates
+		}
+	};
+}
+
+/** Restore the exact prior `meals` array and refresh affected shopping scopes after applying a menu. */
+export function undoAppliedMenu(
+	state: AppState,
+	snapshot: MenuApplyUndoSnapshot | null | undefined,
+	now: Date = new Date(),
+	activeScopes?: Iterable<string>
+): AppState | null {
+	if (!snapshot) return null;
+	if (state.meals.length !== snapshot.appliedMeals.length) return null;
+	for (let index = 0; index < state.meals.length; index += 1) {
+		if (!mealMatchesSnapshot(state.meals[index], snapshot.appliedMeals[index])) {
+			return null;
+		}
+	}
+	const restoredMeals = snapshot.previousMeals.map(cloneMealEntry);
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const nextBaseState: AppState = { ...state, meals: restoredMeals };
+	const scopes = affectedMealPlanScopes(state.shopping, snapshot.mutatedDates, {
+		meals: [...state.meals, ...restoredMeals],
+		now: safeNow
+	});
+	return scopes.length
+		? refreshMealPlanScopes(
+				nextBaseState,
+				scopes,
+				safeNow,
+				activeScopes ? { activeScopes } : undefined
+			)
+		: nextBaseState;
 }
