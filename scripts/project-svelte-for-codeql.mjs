@@ -1135,7 +1135,8 @@ function projectDynamicElement(state, node, parentVar) {
 	bodyLines.push(
 		...projectFragment(state, node.fragment, elVar, { invokeUnreferencedSnippets: true })
 	);
-	const needsElBinding = bodyLines.some((line) => line.includes(elVar));
+	const elVarPattern = new RegExp(`\\b${elVar}\\b`);
+	const needsElBinding = bodyLines.some((line) => elVarPattern.test(line));
 	const createLine = needsElBinding
 		? `const ${elVar} = document.createElement(${tagExpr});`
 		: `document.createElement(${tagExpr});`;
@@ -1166,7 +1167,8 @@ function projectRegularDomElement(state, node, parentVar) {
 	bodyLines.push(
 		...projectFragment(state, node.fragment, elVar, { invokeUnreferencedSnippets: true })
 	);
-	const needsElBinding = bodyLines.some((line) => line.includes(elVar));
+	const elVarPattern = new RegExp(`\\b${elVar}\\b`);
+	const needsElBinding = bodyLines.some((line) => elVarPattern.test(line));
 	const createLine = needsElBinding
 		? `const ${elVar} = document.createElement(${JSON.stringify(node.name)});`
 		: `document.createElement(${JSON.stringify(node.name)});`;

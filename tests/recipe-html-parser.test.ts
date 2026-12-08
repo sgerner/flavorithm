@@ -228,7 +228,7 @@ test('importRecipeFromUrl parses JSON-LD at most once on structured hits with ad
 				notes: 'Single Pass Soup\nExtra herbs',
 				adjustments: 'Make it spicy'
 			},
-			async (url, signal) => {
+			async (_url, _signal) => {
 				streamReads += 1;
 				return structuredFetcher();
 			}

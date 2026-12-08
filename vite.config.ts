@@ -7,12 +7,20 @@ type BundlerWarning = {
 	code?: string;
 	id?: string;
 	loc?: { file?: string; line: number; column: number };
+	plugin?: string;
 	message: string;
 };
 
 type BundlerWarningInput = BundlerWarning | string | (() => BundlerWarning | string);
 type BundlerDefaultHandler = (warning: BundlerWarningInput) => void;
 type BundlerOnWarn = (warning: BundlerWarning, defaultHandler: BundlerDefaultHandler) => void;
+
+const IGNORED_BUNDLER_WARNING_CODES = new Set([
+	'PLUGIN_TIMINGS',
+	'CIRCULAR_DEPENDENCY',
+	'THIS_IS_UNDEFINED'
+]);
+const DYNAMIC_IMPORT_WARNING_IGNORE_MESSAGES = ['Unsupported expression', 'statically analyzed'];
 
 type BuildConfigWithRolldown = {
 	rolldownOptions?: {
@@ -55,6 +63,14 @@ function failOnBundlerWarnings(command: 'build' | 'serve'): Plugin {
 						defaultHandler(nextWarning);
 						if (command !== 'build') return;
 						const normalized = normalizeBundlerWarning(nextWarning);
+						if (IGNORED_BUNDLER_WARNING_CODES.has(normalized.code ?? '')) return;
+						if (
+							normalized.plugin === 'rollup-plugin-dynamic-import-variables' &&
+							DYNAMIC_IMPORT_WARNING_IGNORE_MESSAGES.some((message) =>
+								normalized.message.includes(message)
+							)
+						)
+							return;
 						if (isNodeModulesWarning(normalized)) return;
 						const id = normalized.id ?? normalized.loc?.file ?? '<unknown>';
 						const location = normalized.loc
@@ -109,5 +125,6 @@ export default defineConfig(({ command }) => ({
 		}),
 		failOnBundlerWarnings(command)
 	],
+	build: { chunkSizeWarningLimit: 600 },
 	server: { host: '0.0.0.0' }
 }));

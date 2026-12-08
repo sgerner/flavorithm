@@ -1854,7 +1854,7 @@ test('409 identity mismatch during uploadStagedCovers clears the departing house
 					);
 				}
 				// Keep concurrent workers in-flight until aborted by the 409 handler.
-				await new Promise<void>((resolve, reject) => {
+				await new Promise<void>((_, reject) => {
 					const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
 					if (init?.signal?.aborted) {
 						onAbort();

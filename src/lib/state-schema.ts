@@ -805,7 +805,7 @@ type AssertExactKeys<Expected, Actual> = [Expected] extends [Actual]
 
 type AssertTrue<T extends true> = T;
 
-type _StateSchemaKeyParity = [
+export type _StateSchemaKeyParity = [
 	AssertTrue<AssertExactKeys<RequiredKeysOf<AppState>, (typeof ROOT_KEYS)[number]>>,
 	AssertTrue<AssertExactKeys<OptionalKeysOf<AppState>, (typeof ROOT_OPT)[number]>>,
 	AssertTrue<AssertExactKeys<RequiredKeysOf<Ingredient>, (typeof PANTRY_REQ)[number]>>,

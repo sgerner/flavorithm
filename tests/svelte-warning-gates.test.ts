@@ -284,8 +284,8 @@ test('vite rolldownOptions.onwarn preserves SvelteKit IMPORT_IS_UNDEFINED filter
 		const thirdPartyDelegated: unknown[] = [];
 		const thirdPartyWarning = makeBundlerWarning({
 			id: resolve(repoRoot, 'node_modules/some-dep/index.js'),
-			code: 'CIRCULAR_DEPENDENCY',
-			message: 'Circular dependency in third-party package'
+			code: 'EVAL',
+			message: 'Use of eval in third-party package'
 		});
 		onwarn(thirdPartyWarning, (warning) => {
 			thirdPartyDelegated.push(warning);
@@ -309,5 +309,24 @@ test('vite rolldownOptions.onwarn preserves SvelteKit IMPORT_IS_UNDEFINED filter
 			[appWarning],
 			`Expected ${label} in serve mode to delegate without throwing`
 		);
+	}
+});
+
+test('vite build rolldownOptions.onwarn delegates locationless PLUGIN_TIMINGS warnings without throwing', async () => {
+	const handlers = await resolveBundlerOnWarns('build');
+	for (const { label, onwarn } of handlers) {
+		const delegated: unknown[] = [];
+		const warning = makeBundlerWarning({
+			code: 'PLUGIN_TIMINGS',
+			id: undefined,
+			loc: undefined,
+			message: 'Plugin timing information'
+		});
+		assert.doesNotThrow(() => {
+			onwarn(warning, (nextWarning) => {
+				delegated.push(nextWarning);
+			});
+		}, `${label} should ignore PLUGIN_TIMINGS warnings`);
+		assert.deepEqual(delegated, [warning], `Expected ${label} to delegate PLUGIN_TIMINGS warning`);
 	}
 });

@@ -32,6 +32,7 @@ import {
 	createDuplicateRecipeDraft,
 	createRecipeSortState,
 	DEFAULT_RECIPE_FILTER,
+	PANTRY_RECIPE_FILTER,
 	DEFAULT_VIEW_SORT,
 	effectiveRecipeRating,
 	filterRecipes,

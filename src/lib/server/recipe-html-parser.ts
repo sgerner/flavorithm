@@ -1,7 +1,6 @@
 export const MAX_META_TEXT_ATTRIBUTE_LENGTH = 40_000;
 export const MAX_WEBPAGE_RECIPE_TEXT_LENGTH = 20_000;
 
-const RAW_TEXT_ELEMENTS = new Set(['script', 'style', 'title', 'textarea']);
 const HIDDEN_TEXT_ELEMENTS = new Set([
 	'head',
 	'script',
@@ -46,7 +45,6 @@ const HTML_VOID_ELEMENTS = new Set([
 	'track',
 	'wbr'
 ]);
-const MICRODATA_IGNORED_ELEMENTS = new Set(['script', 'style', 'template', 'noscript', 'svg']);
 const LIST_CONTAINER_ELEMENTS = new Set(['ul', 'ol', 'menu']);
 const OPEN_GRAPH_IMAGE_META_KEYS = new Set(['og:image', 'og:image:secure_url', 'og:image:url']);
 const TWITTER_IMAGE_META_KEYS = new Set([
@@ -265,10 +263,6 @@ function countReadableCharacters(text: string): number {
 
 function isAsciiLetter(code: number): boolean {
 	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
-}
-
-function isHtmlNameCharacter(code: number): boolean {
-	return isAsciiLetter(code) || (code >= 48 && code <= 57) || code === 45 || code === 58;
 }
 
 function isHtmlWhitespace(code: number): boolean {
