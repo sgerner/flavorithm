@@ -440,10 +440,8 @@
 	import SyncStatus from '#lib/components/SyncStatus.svelte';
 	import StatusRegion from '#lib/components/StatusRegion.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
-	import AIConnection from '#lib/components/AIConnection.svelte';
 	import PantryView from '#lib/components/PantryView.svelte';
 	import ShoppingView from '#lib/components/ShoppingView.svelte';
-	import VoiceSettings from '#lib/components/VoiceSettings.svelte';
 	import VoiceSessionBanner from '#lib/components/VoiceSessionBanner.svelte';
 	import {
 		announce,
@@ -462,22 +460,20 @@
 		statusStore,
 		trackToastClearance
 	} from '#lib/status.ts';
+	import { createInitialVoiceSnapshot, createVoiceController } from '#lib/voice-controller.ts';
 	import {
 		captureVoiceContinuation,
+		isVoiceDialog,
 		isVoiceTargetActive,
 		planVoiceRetry,
 		planVoiceStart,
+		resolveClosedDialog,
 		resolveClosedVoiceContinuation,
 		resolveVoicePostAuth,
+		voiceProviders,
+		type ResumeDialog,
 		type VoiceContinuation,
 		type VoiceTarget
-	} from '#lib/voice-capture.ts';
-	import { createInitialVoiceSnapshot, createVoiceController } from '#lib/voice-controller.ts';
-	import {
-		isVoiceDialog,
-		resolveClosedDialog,
-		voiceProviders,
-		type ResumeDialog
 	} from '#lib/voice-config.ts';
 	import {
 		CHATGPT_OAUTH_POLL_INTERVAL_MS,
@@ -2439,6 +2435,8 @@
 		createAbortController: () =>
 			typeof AbortController !== 'undefined' ? new AbortController() : undefined,
 		getStorage: () => safeBrowserStorage('localStorage'),
+		loadCapture: () =>
+			VoiceCaptureClass ? Promise.resolve(VoiceCaptureClass) : modalPreloader.load('voiceCapture'),
 		onChange: (next) => {
 			voice = next;
 		}

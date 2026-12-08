@@ -6,23 +6,20 @@ import {
 import type { User } from '#lib/types.ts';
 import {
 	appendDictatedText,
+	isVoiceDialog,
 	isVoiceTargetActive,
 	parseQuickShoppingItems,
 	planVoiceRetry,
 	planVoiceStart,
-	VoiceCapture,
+	voiceProviders,
 	type QuickShoppingParseResult,
+	type ResumeDialog,
+	type VoiceOptions,
+	type VoiceProvider,
 	type VoiceRetryPlan,
 	type VoiceStartPlan,
 	type VoiceState,
 	type VoiceTarget
-} from '#lib/voice-capture.ts';
-import {
-	isVoiceDialog,
-	voiceProviders,
-	type ResumeDialog,
-	type VoiceOptions,
-	type VoiceProvider
 } from '#lib/voice-config.ts';
 
 export type VoiceBannerElements = {
@@ -49,6 +46,8 @@ export type VoiceCaptureLike = {
 	cancel: () => void;
 	discard: () => void;
 };
+
+export type VoiceCaptureConstructor = new (callbacks: VoiceCaptureCallbacks) => VoiceCaptureLike;
 
 export type VoiceRecordingBinding = {
 	ownerId: string;
@@ -114,6 +113,7 @@ export type VoiceControllerHost = {
 	createAbortController?: () => AbortController | undefined;
 	getStorage?: () => Pick<Storage, 'getItem'> | null;
 	createCapture?: (callbacks: VoiceCaptureCallbacks) => VoiceCaptureLike;
+	loadCapture?: () => Promise<VoiceCaptureConstructor>;
 	onChange?: (snapshot: VoiceControllerSnapshot) => void;
 };
 
@@ -155,6 +155,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 	let activeAccountId = '';
 	let activeHouseholdId = '';
 	let availabilityRequestId = 0;
+	let startRequestId = 0;
 	let probedOwnerId = '';
 	let activeProbeOwnerId = '';
 	let activeProbeAbort: (() => void) | null = null;
@@ -264,6 +265,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 	}
 
 	function clearSession(restoreFocus = true) {
+		startRequestId += 1;
 		const target = getTarget();
 		const restoreEl = target === 'shopping' ? (shoppingMicButton ?? returnFocus) : returnFocus;
 		const shouldRestore = restoreFocus && Boolean(target) && isFocusManagedByVoice();
@@ -760,6 +762,7 @@ export function createVoiceController(host: VoiceControllerHost) {
 		const startedHouseholdId = startedUser?.householdId ?? '';
 		const startedSessionIdentity = formatVoiceSessionIdentity(startedUser);
 		const startedImportSession = target === 'import' ? host.getImportSession() : null;
+		const requestId = ++startRequestId;
 		starting = true;
 		activeProvider = plan.provider;
 		binding = {
@@ -771,9 +774,8 @@ export function createVoiceController(host: VoiceControllerHost) {
 		};
 		emit();
 
-		const createCaptureInstance =
-			host.createCapture ?? ((callbacks: VoiceCaptureCallbacks) => new VoiceCapture(callbacks));
-		const instance = createCaptureInstance({
+		let instance!: VoiceCaptureLike;
+		const callbacks: VoiceCaptureCallbacks = {
 			state: (value) => {
 				if (capture !== instance) return;
 				const focusInVoiceUi = isFocusManagedByVoice();
@@ -887,7 +889,58 @@ export function createVoiceController(host: VoiceControllerHost) {
 					}
 				}
 			}
-		});
+		};
+
+		if (host.createCapture) {
+			instance = host.createCapture(callbacks);
+		} else {
+			void nextTick().then(() => {
+				if (requestId === startRequestId && starting && !capture && isFocusManagedByVoice()) {
+					bannerElements.cancelButton?.focus();
+				}
+			});
+			try {
+				const CaptureClass = host.loadCapture
+					? await host.loadCapture()
+					: (await import('#lib/voice-capture.ts')).VoiceCapture;
+				const stillValid =
+					requestId === startRequestId &&
+					starting &&
+					binding?.target === target &&
+					formatVoiceSessionIdentity(host.getUser()) === startedSessionIdentity &&
+					(target !== 'import' || host.getImportSession() === startedImportSession) &&
+					isVoiceTargetActive(target, {
+						modal: host.getModal(),
+						page: host.getPage(),
+						overlay: host.getOverlay(),
+						reviewingDraft: isReviewingImportDraft(host.getImportSession())
+					});
+				if (!stillValid) {
+					if (requestId === startRequestId) {
+						clearSession(false);
+					}
+					return;
+				}
+				instance = new CaptureClass(callbacks);
+			} catch {
+				if (requestId !== startRequestId) return;
+				const focusInVoiceUi = isFocusManagedByVoice();
+				starting = false;
+				state = 'idle';
+				activeProvider = '';
+				error = 'Could not load voice input. Check your connection and try again.';
+				emit();
+				host.notify(error);
+				if (focusInVoiceUi) {
+					void nextTick().then(() => {
+						if (requestId === startRequestId && error) {
+							bannerElements.retryButton?.focus();
+						}
+					});
+				}
+				return;
+			}
+		}
 
 		capture = instance;
 		void nextTick().then(() => {
