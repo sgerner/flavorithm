@@ -300,6 +300,7 @@
 		type StagedPantryItem
 	} from '#lib/kitchen-workflows.ts';
 	import {
+		adjustPantryItemQuantity,
 		applyPantryDraft,
 		clearShoppingItemNote,
 		commitShoppingDraft,
@@ -312,6 +313,8 @@
 		shoppingSourceLabel as formatShoppingSourceLabel,
 		switchShoppingDraft,
 		switchShoppingNoteDraft,
+		togglePantryItemStock,
+		type PantryFocusKind,
 		type ShoppingDraftWithId,
 		type ShoppingNoteDraft
 	} from '#lib/list-editors.ts';
@@ -3343,7 +3346,7 @@
 			activeFocusDoc()
 		);
 	}
-	async function focusPantryEditButton(id: string | null, kind: 'edit' | 'restock' = 'edit') {
+	async function focusPantryEditButton(id: string | null, kind: PantryFocusKind = 'edit') {
 		await tick();
 		focusFirstMatching(pantryFocusSelectors(id, kind), activeFocusDoc());
 	}
@@ -3398,6 +3401,67 @@
 		const nextRowId = resolveNextSurvivingRowId(previousIds, editedId, survivingIds);
 		await focusPantryEditButton(nextRowId);
 		return true;
+	}
+	async function applyPantryQuickUpdate(
+		item: AppState['pantry'][number],
+		updater: (pantry: AppState['pantry']) => AppState['pantry'],
+		focusKind: PantryFocusKind
+	) {
+		if (!requireActiveHouseholdSession()) return;
+		if (pantryDraft && pantryDraft.id !== item.id) {
+			if (!(await savePantryEdit(false))) return;
+		} else if (pantryDraft?.id === item.id) {
+			pantryDraft = null;
+			pantryEditSubmitted = false;
+		}
+		const previousItem = kitchen.pantry.find((entry) => entry.id === item.id);
+		if (!previousItem) return;
+		const preEditMealScopes = activeMealPlanScopes(kitchen.shopping);
+		const preEditRecipeIds = activeRecipeScopeIds(kitchen.shopping, kitchen.recipes);
+		const previousIds = visiblePantry.map((entry) => entry.id);
+		const nextPantry = updater(kitchen.pantry);
+		const savedItem = nextPantry.find((entry) => entry.id === item.id);
+		if (savedItem === previousItem) return;
+		const now = currentCalendarNow();
+		kitchen.pantry = nextPantry;
+		if (savedItem) {
+			const added = addedNonExpiredPantryItem(previousItem, savedItem, now);
+			if (added) {
+				kitchen.shopping = retireCheckedShoppingItems(kitchen.shopping, [added], now);
+			}
+		}
+		const retired = refreshActiveScopes(preEditMealScopes, preEditRecipeIds);
+		notifyRetiredCustomized(retired);
+		const survivingIds = sortPantryItems(
+			filterPantryItems(
+				nextPantry,
+				{
+					query: pantryQuery,
+					category: pantryCategory,
+					expiry: pantryFilter,
+					stock: pantryStock
+				},
+				now
+			),
+			pantrySort
+		).map((entry) => entry.id);
+		if (!survivingIds.length) announcePantryFilter();
+		const nextRowId = resolveNextSurvivingRowId(previousIds, item.id, survivingIds);
+		await focusPantryEditButton(nextRowId, focusKind);
+	}
+	async function adjustPantryQuantity(item: AppState['pantry'][number], delta: number) {
+		await applyPantryQuickUpdate(
+			item,
+			(pantry) => adjustPantryItemQuantity(pantry, item.id, delta),
+			delta < 0 ? 'dec' : 'inc'
+		);
+	}
+	async function togglePantryStock(item: AppState['pantry'][number]) {
+		await applyPantryQuickUpdate(
+			item,
+			(pantry) => togglePantryItemStock(pantry, item.id),
+			'stock-toggle'
+		);
 	}
 	function handlePantryInputKeydown(event: KeyboardEvent) {
 		if (event.key === 'Escape') {
@@ -13510,6 +13574,8 @@
 						onStartEdit={startPantryEdit}
 						onSaveEdit={savePantryEdit}
 						onCancelEdit={cancelPantryEdit}
+						onAdjustQuantity={adjustPantryQuantity}
+						onToggleStock={togglePantryStock}
 					/>
 				{:else if page === 'planner'}
 					{@const todayKey = dateKey(new Date())}

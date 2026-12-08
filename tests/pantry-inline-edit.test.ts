@@ -10,7 +10,7 @@ import * as domainMod from '../src/lib/domain.ts';
 import * as focusMod from '../src/lib/focus.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
-import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
+import type { PantryDraft, PantryStockFilter } from '../src/lib/kitchen-workflows.ts';
 import * as listEditorsMod from '../src/lib/list-editors.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
@@ -45,6 +45,8 @@ const hookedPageSource = injectScriptHook(
 		set pantryQuery(value: string) { pantryQuery = value; },
 		get pantryCategory() { return pantryCategory; },
 		set pantryCategory(value: string) { pantryCategory = value; },
+		get pantryStock() { return pantryStock; },
+		set pantryStock(value: PantryStockFilter) { pantryStock = value; },
 		get pantryCategories() { return pantryCategories; },
 		get pantryDraft() { return pantryDraft; },
 		set pantryDraft(value: PantryDraft | null) { pantryDraft = value; },
@@ -54,6 +56,8 @@ const hookedPageSource = injectScriptHook(
 		startPantryEdit,
 		savePantryEdit,
 		cancelPantryEdit,
+		adjustPantryQuantity,
+		togglePantryStock,
 		removePantryItem,
 		clearDepletedPantryItems,
 		restockExpiredPantryItemsHandler,
@@ -75,6 +79,7 @@ type PantryTestApi = {
 	readonly availablePantryNames: Set<string>;
 	pantryQuery: string;
 	pantryCategory: string;
+	pantryStock: PantryStockFilter;
 	readonly pantryCategories: Array<{ key: string; label: string; count: number }>;
 	pantryDraft: PantryDraft | null;
 	readonly pantryCategoryOverflow: { left: boolean; right: boolean };
@@ -83,6 +88,8 @@ type PantryTestApi = {
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
 	savePantryEdit: (restoreFocus?: boolean) => Promise<boolean>;
 	cancelPantryEdit: () => Promise<void>;
+	adjustPantryQuantity: (item: AppState['pantry'][number], delta: number) => Promise<void>;
+	togglePantryStock: (item: AppState['pantry'][number]) => Promise<void>;
 	removePantryItem: (item: AppState['pantry'][number]) => void;
 	clearDepletedPantryItems: () => void;
 	restockExpiredPantryItemsHandler: (selectedIds?: string[]) => Promise<void>;
@@ -681,13 +688,13 @@ test('expired pantry restock and discard handlers support undo, stale-edit guard
 	}
 });
 
-test('PantryView SSR renders expired summary count, bulk expired actions, and per-row Discard & restock buttons', () => {
+test('PantryView SSR renders expired summary count, bulk expired actions, and per-row Discard & restock buttons alongside steppers and stock toggles', () => {
 	const ToggleButtonServer = loadSvelteServerComponent(
 		compileSvelteServer(
 			readRepoFile('src/lib/components/ToggleButton.svelte'),
 			'src/lib/components/ToggleButton.svelte'
 		),
-		{},
+		{ '#lib/focus.ts': focusMod },
 		{},
 		'ToggleButton.svelte'
 	);
@@ -725,7 +732,7 @@ test('PantryView SSR renders expired summary count, bulk expired actions, and pe
 		'PantryView.svelte'
 	);
 
-	const now = new Date('2026-12-08T12:00:00Z');
+	const now = new Date(2026, 11, 8, 12);
 	const withExpiredHtml = render(PantryViewServer, {
 		props: {
 			pantry: [
@@ -781,6 +788,18 @@ test('PantryView SSR renders expired summary count, bulk expired actions, and pe
 	);
 	assert.match(
 		withExpiredHtml,
+		/data-pantry-dec="exp-1"[^>]*aria-label="Decrease quantity Greek yogurt, expires 2026-12-03"/
+	);
+	assert.match(
+		withExpiredHtml,
+		/data-pantry-inc="exp-1"[^>]*aria-label="Increase quantity Greek yogurt, expires 2026-12-03"/
+	);
+	assert.match(
+		withExpiredHtml,
+		/data-pantry-stock-toggle="exp-1"[^>]*aria-pressed="true"[^>]*aria-label="In stock Greek yogurt, expires 2026-12-03"[^>]*>In stock<\/button>/
+	);
+	assert.match(
+		withExpiredHtml,
 		/data-pantry-restock="exp-2"[^>]*aria-label="Discard &amp; restock Baby spinach, expires 2026-12-04"[^>]*>.*Discard &amp; restock<\/button>/
 	);
 	assert.doesNotMatch(withExpiredHtml, /data-pantry-restock="fresh-1"/);
@@ -817,4 +836,162 @@ test('PantryView SSR renders expired summary count, bulk expired actions, and pe
 	assert.doesNotMatch(noExpiredHtml, /expired-actions/);
 	assert.doesNotMatch(noExpiredHtml, /Restock expired items/);
 	assert.doesNotMatch(noExpiredHtml, /Discard expired items/);
+});
+
+test('inline pantry steppers and stock toggle commit active drafts, sync shopping scopes, and hand off focus when filters hide a row', async () => {
+	const harness = createPantryHarness();
+	try {
+		const { api, focusedSelectors } = harness;
+		const risotto: Recipe = {
+			...structuredClone(dataMod.seedRecipes[0]!),
+			id: 'risotto',
+			title: 'Mushroom Risotto',
+			servings: 2,
+			ingredients: [{ name: 'arborio rice', quantity: 2, unit: 'cup' }],
+			saved: true
+		};
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [risotto],
+			pantry: [
+				{
+					id: 'p-rice',
+					name: 'arborio rice',
+					quantity: 0.5,
+					unit: 'cup',
+					category: 'Grains',
+					sample: true
+				},
+				{
+					id: 'p-broth',
+					name: 'broth',
+					quantity: 2,
+					unit: 'cup',
+					category: 'Grains',
+					sample: true
+				}
+			],
+			shopping: [
+				{
+					id: 'checked-rec-rice',
+					name: 'arborio rice',
+					quantity: 1,
+					unit: 'cup',
+					checked: true,
+					sourceKey: 'recipe:risotto'
+				},
+				{
+					id: 'unchecked-rec-rice',
+					name: 'arborio rice',
+					quantity: 0.5,
+					unit: 'cup',
+					checked: false,
+					sourceKey: 'recipe:risotto'
+				}
+			]
+		};
+		api.page = 'pantry';
+		api.pantryStock = 'in-stock';
+
+		// Open draft on broth, then step rice up by +1: broth draft auto-commits and rice promotes + retires checked shopping row
+		await api.startPantryEdit(api.kitchen.pantry[1]!);
+		api.pantryDraft!.quantity = 3;
+		await api.adjustPantryQuantity(api.kitchen.pantry[0]!, 1);
+
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-broth')?.quantity, 3);
+		const riceAfterInc = api.kitchen.pantry.find((item) => item.id === 'p-rice')!;
+		assert.equal(riceAfterInc.quantity, 1.5);
+		assert.equal(riceAfterInc.restockQuantity, 1.5);
+		assert.equal(riceAfterInc.sample, undefined);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.id === 'checked-rec-rice'),
+			false
+		);
+
+		// Toggle rice out of stock while `In stock` filter is active: preserves 1.5 baseline, restores shopping deficit, and focuses surviving broth row
+		focusedSelectors.length = 0;
+		await api.togglePantryStock(riceAfterInc);
+		const riceOut = api.kitchen.pantry.find((item) => item.id === 'p-rice')!;
+		assert.equal(riceOut.quantity, 0);
+		assert.equal(riceOut.restockQuantity, 1.5);
+		assert.equal(
+			api.kitchen.shopping.find(
+				(item) =>
+					item.sourceKey === 'recipe:risotto' && item.name === 'arborio rice' && !item.checked
+			)?.quantity,
+			2
+		);
+		assert.ok(
+			focusedSelectors.includes('.pantry-row:not([inert]) [data-pantry-stock-toggle="p-broth"]'),
+			`expected focus handoff to surviving broth row, got: ${JSON.stringify(focusedSelectors)}`
+		);
+
+		// Toggle rice back in stock: restores saved 1.5 baseline
+		api.pantryStock = 'out-of-stock';
+		focusedSelectors.length = 0;
+		await api.togglePantryStock(riceOut);
+		const riceRestored = api.kitchen.pantry.find((item) => item.id === 'p-rice')!;
+		assert.equal(riceRestored.quantity, 1.5);
+		assert.equal(riceRestored.restockQuantity, 1.5);
+		assert.ok(
+			focusedSelectors.includes('[data-pantry-reset-filters]'),
+			`expected empty-filter fallback focus when last out-of-stock row is refilled, got: ${JSON.stringify(focusedSelectors)}`
+		);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('stepping or toggling an expired pantry item to zero removes it from expired-in-stock actions until refilled', async () => {
+	const harness = createPantryHarness();
+	try {
+		const { api } = harness;
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: [
+				{
+					id: 'exp-yogurt',
+					name: 'Greek yogurt',
+					quantity: 1,
+					unit: 'tub',
+					category: 'Dairy & eggs',
+					expires: '2020-01-01'
+				},
+				{
+					id: 'exp-spinach',
+					name: 'Baby spinach',
+					quantity: 1,
+					unit: 'bag',
+					category: 'Produce',
+					expires: '2020-01-02'
+				}
+			]
+		};
+		api.page = 'pantry';
+
+		// Step Greek yogurt down to 0: preserves restockQuantity and excludes it from bulk expired discard
+		await api.adjustPantryQuantity(api.kitchen.pantry[0]!, -1);
+		const depletedYogurt = api.kitchen.pantry.find((item) => item.id === 'exp-yogurt');
+		assert.equal(depletedYogurt?.quantity, 0);
+		assert.equal(depletedYogurt?.restockQuantity, 1);
+
+		await api.discardExpiredPantryItemsHandler();
+		assert.deepEqual(
+			api.kitchen.pantry.map((item) => item.id),
+			['exp-yogurt']
+		);
+
+		// Toggle Greek yogurt back in stock: restores quantity 1 and allows expired restock again without retiring shopping rows prematurely
+		await api.togglePantryStock(api.kitchen.pantry[0]!);
+		assert.equal(api.kitchen.pantry[0]?.quantity, 1);
+		await api.restockExpiredPantryItemsHandler(['exp-yogurt']);
+		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.name === 'Greek yogurt' && item.quantity === 1),
+			true
+		);
+	} finally {
+		harness.dispose();
+	}
 });

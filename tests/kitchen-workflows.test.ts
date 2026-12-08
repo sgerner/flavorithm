@@ -12304,7 +12304,7 @@ test('movePurchasesToPantry with selectedIds moves only matching checked items a
 });
 
 test('restockExpiredPantryItems handles single and bulk restock, deduplication, fresh sibling coverage, and MAX_SHOPPING_ITEMS overflow', () => {
-	const now = new Date('2026-12-08T12:00:00Z');
+	const now = new Date(2026, 11, 8, 12);
 	let seq = 0;
 	const createId = () => `exp-shop-${++seq}`;
 
@@ -12480,7 +12480,7 @@ test('restockExpiredPantryItems handles single and bulk restock, deduplication, 
 });
 
 test('discardExpiredPantryItems removes selected or all expired in-stock lots while preserving fresh, soon, and depleted rows', () => {
-	const now = new Date('2026-12-08T12:00:00Z');
+	const now = new Date(2026, 11, 8, 12);
 	const pantryList: Ingredient[] = [
 		{
 			id: 'exp-1',
