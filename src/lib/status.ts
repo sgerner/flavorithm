@@ -33,6 +33,22 @@ export type ToastDomEnv = {
 	readonly ResizeObserver?: typeof ResizeObserver;
 };
 
+export type StickyTopClearanceConfig = {
+	target: HTMLElement | null | undefined;
+	property: string;
+	heightProperty?: string;
+	bufferPx?: number;
+};
+
+export type StickyTopClearanceOptions =
+	| {
+			property: string;
+			heightProperty?: string;
+			bufferPx?: number;
+			target?: HTMLElement | null;
+	  }
+	| ((node: HTMLElement, doc: Document | undefined) => StickyTopClearanceConfig | null | undefined);
+
 const DEFAULT_TOAST_DURATION_MS = 4200;
 const DEFAULT_SEARCH_DEBOUNCE_MS = 300;
 
@@ -199,6 +215,7 @@ export function createStatusStore(options?: {
 	let toast: ToastItem | null = null;
 	let toastReturnFocus: HTMLElement | null = null;
 	let activeToastNode: HTMLElement | null = null;
+	const stickyClearanceOwners = new WeakMap<HTMLElement, Map<string, HTMLElement>>();
 	let modalScopes: string[] = [];
 	let toastHovered = false;
 	let toastFocused = false;
@@ -312,6 +329,114 @@ export function createStatusStore(options?: {
 					activeToastNode = null;
 					getDoc()?.documentElement?.style?.removeProperty?.('--toast-clearance');
 				}
+			}
+		};
+	}
+
+	function trackStickyTopClearance(node: HTMLElement, initialOptions: StickyTopClearanceOptions) {
+		let currentOptions = initialOptions;
+		let trackedTarget: HTMLElement | null = null;
+		let trackedProperties: string[] = [];
+
+		const claimOwner = (target: HTMLElement, prop: string) => {
+			let owners = stickyClearanceOwners.get(target);
+			if (!owners) {
+				owners = new Map();
+				stickyClearanceOwners.set(target, owners);
+			}
+			owners.set(prop, node);
+		};
+
+		const releaseOwned = (target: HTMLElement | null, props: string[]) => {
+			if (!target || props.length === 0) return;
+			const owners = stickyClearanceOwners.get(target);
+			for (const prop of props) {
+				if (owners?.get(prop) === node) {
+					owners.delete(prop);
+					target.style?.removeProperty?.(prop);
+				}
+			}
+			if (owners && owners.size === 0) {
+				stickyClearanceOwners.delete(target);
+			}
+		};
+
+		const resolveConfig = (): StickyTopClearanceConfig | null => {
+			const doc = getDoc();
+			if (typeof currentOptions === 'function') {
+				return currentOptions(node, doc) ?? null;
+			}
+			return {
+				target: currentOptions.target !== undefined ? currentOptions.target : doc?.documentElement,
+				property: currentOptions.property,
+				heightProperty: currentOptions.heightProperty,
+				bufferPx: currentOptions.bufferPx
+			};
+		};
+
+		const syncClearance = () => {
+			const config = resolveConfig();
+			const target = config?.target ?? null;
+			const nextProps = config
+				? config.heightProperty
+					? [config.property, config.heightProperty]
+					: [config.property]
+				: [];
+
+			if (trackedTarget && trackedTarget !== target) {
+				releaseOwned(trackedTarget, trackedProperties);
+				trackedTarget = null;
+				trackedProperties = [];
+			} else if (trackedTarget) {
+				const removed = trackedProperties.filter((prop) => !nextProps.includes(prop));
+				if (removed.length > 0) {
+					releaseOwned(trackedTarget, removed);
+				}
+			}
+
+			if (!config || !target) return;
+
+			const rectHeight =
+				typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect().height : 0;
+			const height = Math.max(rectHeight, node.offsetHeight ?? 0);
+			if (!(height > 0)) {
+				releaseOwned(target, nextProps);
+				trackedTarget = null;
+				trackedProperties = [];
+				return;
+			}
+
+			const bufferPx = config.bufferPx ?? 12;
+			trackedTarget = target;
+			trackedProperties = nextProps;
+
+			claimOwner(target, config.property);
+			target.style?.setProperty?.(config.property, `${Math.ceil(height + bufferPx)}px`);
+
+			if (config.heightProperty) {
+				claimOwner(target, config.heightProperty);
+				target.style?.setProperty?.(config.heightProperty, `${Math.ceil(height)}px`);
+			}
+		};
+
+		syncClearance();
+		const ResizeObserverCtor = getResizeObserver();
+		const observer = ResizeObserverCtor ? new ResizeObserverCtor(() => syncClearance()) : null;
+		observer?.observe(node);
+		const initialWin = getWin();
+		initialWin?.addEventListener?.('resize', syncClearance);
+
+		return {
+			update(nextOptions: StickyTopClearanceOptions) {
+				currentOptions = nextOptions;
+				syncClearance();
+			},
+			destroy() {
+				observer?.disconnect();
+				(getWin() ?? initialWin)?.removeEventListener?.('resize', syncClearance);
+				releaseOwned(trackedTarget, trackedProperties);
+				trackedTarget = null;
+				trackedProperties = [];
 			}
 		};
 	}
@@ -584,6 +709,7 @@ export function createStatusStore(options?: {
 		rememberToastReturnFocus,
 		handleWindowFocusIn,
 		trackToastClearance,
+		trackStickyTopClearance,
 		setToastHovered,
 		setToastFocused,
 		registerModal,
@@ -604,6 +730,7 @@ export const isFocusInToast = statusStore.isFocusInToast;
 export const rememberToastReturnFocus = statusStore.rememberToastReturnFocus;
 export const handleToastWindowFocusIn = statusStore.handleWindowFocusIn;
 export const trackToastClearance = statusStore.trackToastClearance;
+export const trackStickyTopClearance = statusStore.trackStickyTopClearance;
 export const setToastHovered = statusStore.setToastHovered;
 export const setToastFocused = statusStore.setToastFocused;
 export const resetStatus = statusStore.reset;

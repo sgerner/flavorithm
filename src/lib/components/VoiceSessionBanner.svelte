@@ -2,6 +2,7 @@
 	import { RefreshCw, Settings } from '@lucide/svelte';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import { revealMotion } from '#lib/motion.ts';
+	import { trackStickyTopClearance, type StickyTopClearanceOptions } from '#lib/status.ts';
 	import type { VoiceState } from '#lib/voice-capture.ts';
 	import type { VoiceBannerElements } from '#lib/voice-controller.ts';
 
@@ -42,6 +43,17 @@
 	let cancelButton = $state<HTMLButtonElement>();
 	let retryButton = $state<HTMLButtonElement>();
 
+	const voiceClearanceOptions: StickyTopClearanceOptions = (node, doc) => {
+		const modalDialog =
+			typeof node.closest === 'function'
+				? (node.closest('[data-modal-dialog]') as HTMLElement | null)
+				: null;
+		if (modalDialog) {
+			return { target: modalDialog, property: '--modal-top-clearance' };
+		}
+		return { target: doc?.documentElement, property: '--page-voice-clearance' };
+	};
+
 	$effect(() => {
 		registerElements?.({
 			sessionEl: sessionEl ?? null,
@@ -61,7 +73,12 @@
 </script>
 
 {#if busy}
-	<div class="voice-session" bind:this={sessionEl} in:revealMotion>
+	<div
+		class="voice-session"
+		bind:this={sessionEl}
+		use:trackStickyTopClearance={voiceClearanceOptions}
+		in:revealMotion
+	>
 		<p role="status" aria-live="polite">
 			{starting
 				? 'Opening microphone…'
@@ -93,7 +110,12 @@
 		</div>
 	</div>
 {:else if retained || error}
-	<div class="voice-session voice-recovery" bind:this={sessionEl} in:revealMotion>
+	<div
+		class="voice-session voice-recovery"
+		bind:this={sessionEl}
+		use:trackStickyTopClearance={voiceClearanceOptions}
+		in:revealMotion
+	>
 		{#if error}<p class="voice-error-copy" role="alert">{error}</p>{:else}<p
 				class="voice-error-copy"
 				role="alert"
@@ -138,12 +160,15 @@
 <style>
 	.voice-session {
 		position: sticky;
-		top: 0;
+		top: var(--topbar-height, 0px);
 		z-index: 5;
 		background: var(--surface);
 		padding: 16px;
 		margin-bottom: 16px;
 		border-bottom: 2px solid var(--accent);
+	}
+	:global([data-modal-dialog]) .voice-session {
+		top: 0;
 	}
 	.voice-session.voice-recovery {
 		border-bottom-color: var(--danger-ink);

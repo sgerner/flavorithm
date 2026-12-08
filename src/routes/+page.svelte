@@ -480,6 +480,7 @@
 		runToastUndo,
 		setStatusDomEnv,
 		statusStore,
+		trackStickyTopClearance,
 		trackToastClearance
 	} from '#lib/status.ts';
 	import {
@@ -13071,7 +13072,13 @@
 			>
 		</MobileDrawer>
 		<main id="kitchen-content" tabindex="-1" inert={mobileDrawerOpen}>
-			<header class="topbar">
+			<header
+				class="topbar"
+				use:trackStickyTopClearance={{
+					property: '--topbar-clearance',
+					heightProperty: '--topbar-height'
+				}}
+			>
 				<button
 					class="icon-button mobile-menu"
 					bind:this={mobileMenuButton}
