@@ -1809,33 +1809,47 @@ test('CI workflow builds flavorithm-updater:ci, smoke-tests update.sh in a harde
 
 	const composeOverride = readFileSync(composeOverridePath, 'utf8');
 	assert.ok(composeOverride.includes('read_only: true'));
-	assert.ok(composeOverride.includes('/tmp:rw,noexec,nosuid,size=32m'));
-	assert.ok(composeOverride.includes('/root/.docker:rw,noexec,nosuid,size=32m,mode=0700'));
-	assert.ok(composeOverride.includes('DAC_OVERRIDE'));
-	assert.ok(composeOverride.includes('FOWNER'));
+	assert.ok(composeOverride.includes('/tmp:rw,noexec,nosuid,size=32m,mode=1777'));
+	assert.equal(composeOverride.includes('/root/.docker'), false);
+	assert.ok(composeOverride.includes('CHOWN'));
+	assert.ok(composeOverride.includes('SETGID'));
+	assert.ok(composeOverride.includes('SETUID'));
+	assert.equal(composeOverride.includes('DAC_OVERRIDE'), false);
+	assert.equal(composeOverride.includes('FOWNER'), false);
 	assert.ok(composeOverride.includes('no-new-privileges:true'));
+
+	for (const forbiddenFragment of ['/root/.docker', 'DAC_OVERRIDE', 'FOWNER']) {
+		assert.equal(
+			smokeRun.includes(forbiddenFragment),
+			false,
+			`Expected CI updater smoke step to omit '${forbiddenFragment}'`
+		);
+	}
 
 	for (const requiredFragment of [
 		'--init',
 		'--network host',
 		'--read-only',
-		'--tmpfs /tmp:rw,noexec,nosuid,size=32m',
-		'--tmpfs /root/.docker:rw,noexec,nosuid,size=32m,mode=0700',
+		'--tmpfs /tmp:rw,noexec,nosuid,size=32m,mode=1777',
 		'--cap-drop ALL',
-		'--cap-add DAC_OVERRIDE',
-		'--cap-add FOWNER',
+		'--cap-add CHOWN',
+		'--cap-add SETGID',
+		'--cap-add SETUID',
 		'--security-opt no-new-privileges:true',
 		'flavorithm-updater:ci',
 		'/bin/sh /app/deploy/skynet/update.sh',
+		'updater-entrypoint.sh',
 		'docker --version',
 		'docker compose version',
 		'git --version',
 		'curl --version',
 		'jq --version',
+		'setpriv --version',
 		'exec /usr/local/bin/docker "$@"',
 		'GIT_CONFIG_KEY_0=url./origin.git.insteadOf',
 		'Flavorithm updated successfully',
-		'/state/deployed-state',
+		'$work_dir/state/deployed-state',
+		'find "$work_dir/app" "$work_dir/state" -user 0 -print',
 		'trap cleanup EXIT'
 	]) {
 		assert.ok(

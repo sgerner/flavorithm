@@ -20,6 +20,7 @@ import { test } from 'node:test';
 import { isSeq, parseDocument } from 'yaml';
 
 const updaterScriptPath = resolve('deploy/skynet/update.sh');
+const updaterEntrypointPath = resolve('deploy/skynet/updater-entrypoint.sh');
 const updaterDockerfilePath = resolve('deploy/skynet/Dockerfile.updater');
 const realComposePath = resolve('compose.yml');
 const realOverridePath = resolve('deploy/skynet/compose.override.yml');
@@ -189,6 +190,11 @@ async function createHarness(): Promise<Harness> {
 	copyFileSync(realComposePath, join(workRepoDir, 'compose.yml'));
 	copyFileSync(realOverridePath, join(workRepoDir, 'deploy', 'skynet', 'compose.override.yml'));
 	copyFileSync(updaterDockerfilePath, join(workRepoDir, 'deploy', 'skynet', 'Dockerfile.updater'));
+	copyFileSync(
+		updaterEntrypointPath,
+		join(workRepoDir, 'deploy', 'skynet', 'updater-entrypoint.sh')
+	);
+	chmodSync(join(workRepoDir, 'deploy', 'skynet', 'updater-entrypoint.sh'), 0o755);
 	copyFileSync(updaterScriptPath, join(workRepoDir, 'deploy', 'skynet', 'update.sh'));
 	chmodSync(join(workRepoDir, 'deploy', 'skynet', 'update.sh'), 0o755);
 	writeFileSync(join(workRepoDir, 'version.txt'), 'v1\n');
@@ -1188,6 +1194,11 @@ test('resets /app to deployed_sha before rollback when compose.override.yml is i
 		assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), initialSha);
 		assert.deepEqual(h.readDeployedState(), { sha: initialSha, image: initialImage });
 		assert.equal(readFileSync(join(h.stateDir, 'failed-sha'), 'utf8').trim(), brokenComposeSha);
+		assert.equal(
+			statSync(join(h.stateDir, 'failed-sha')).mode & 0o777,
+			0o644,
+			'failed-sha must be written with mode 0644'
+		);
 
 		const entries = h
 			.readDockerLog()
@@ -1283,6 +1294,11 @@ test('preserves deployed-state image when Poll 1 rollback fails and retries reco
 			'failed-sha must not be recorded before verified rollback'
 		);
 		assert.equal(readFileSync(join(h.stateDir, 'rollback-pending'), 'utf8').trim(), brokenSha);
+		assert.equal(
+			statSync(join(h.stateDir, 'rollback-pending')).mode & 0o777,
+			0o644,
+			'rollback-pending must be written with mode 0644'
+		);
 
 		// Poll 2: retries restoring deployed_sha without rebuilding or calling GitHub API
 		const requestsBeforePoll2 = h.requests.length;
@@ -1338,6 +1354,11 @@ test('writes deployed SHA and image atomically, treats rollback docker tag as no
 		assert.equal(deployNonFatalTag.code, 0, deployNonFatalTag.stderr);
 		assert.match(deployNonFatalTag.stdout, /Flavorithm updated successfully/);
 		assert.deepEqual(h.readDeployedState(), { sha: sha2, image: image2 });
+		assert.equal(
+			statSync(join(h.stateDir, 'deployed-state')).mode & 0o777,
+			0o644,
+			'deployed-state must be written with mode 0644'
+		);
 		assert.equal(existsSync(join(h.stateDir, 'rollback-pending')), false);
 		assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
 
@@ -1782,11 +1803,21 @@ test('bakes updater tools in Dockerfile.updater, configures Dependabot, and hard
 	);
 	assert.match(
 		dockerfileUpdater,
-		/\bapk add --no-cache\b[^\n]*\bgit\b[^\n]*\bcurl\b[^\n]*\bjq\b/,
-		'Dockerfile.updater must install git, curl, and jq at build time'
+		/\bapk add --no-cache\b[^\n]*\bgit\b[^\n]*\bcurl\b[^\n]*\bjq\b[^\n]*\bsetpriv\b/,
+		'Dockerfile.updater must install git, curl, jq, and setpriv at build time'
 	);
-	assert.match(dockerfileUpdater, /mkdir -p \/root\/\.docker/);
-	assert.match(dockerfileUpdater, /chmod 0?700 \/root\/\.docker/);
+	assert.match(dockerfileUpdater, /\bHOME=\/tmp\b/);
+	assert.match(dockerfileUpdater, /\bDOCKER_CONFIG=\/tmp\/\.docker\b/);
+	assert.match(
+		dockerfileUpdater,
+		/^COPY --chmod=0755 updater-entrypoint\.sh \/usr\/local\/bin\/updater-entrypoint\.sh$/m
+	);
+	assert.match(dockerfileUpdater, /^ENTRYPOINT \["\/usr\/local\/bin\/updater-entrypoint\.sh"\]$/m);
+	assert.doesNotMatch(dockerfileUpdater, /\/root\/\.docker/);
+
+	const entrypointScript = readFileSync(updaterEntrypointPath, 'utf8');
+	assert.match(entrypointScript, /find "\$dir" -xdev -depth -user 0 -exec chown -h/);
+	assert.match(entrypointScript, /setpriv[\s\S]*--inh-caps=-all/);
 
 	const updaterScript = readFileSync(updaterScriptPath, 'utf8');
 	assert.doesNotMatch(updaterScript, /\bapk\s+add\b/, 'update.sh must not run live apk add');
@@ -1904,10 +1935,14 @@ test('bakes updater tools in Dockerfile.updater, configures Dependabot, and hard
 		'flavorithm-updater must not interpolate FLAVORITHM_GITHUB_TOKEN or FLAVORITHM_UPDATE_* from .env'
 	);
 	assert.match(updaterBlock, /^\s*read_only:\s*true\s*$/m);
-	assert.match(updaterBlock, /^\s*-\s*\/tmp:rw,noexec,nosuid,size=32m\s*$/m);
-	assert.match(updaterBlock, /^\s*-\s*\/root\/\.docker:rw,noexec,nosuid,size=32m,mode=0700\s*$/m);
+	assert.match(updaterBlock, /^\s*-\s*\/tmp:rw,noexec,nosuid,size=32m,mode=1777\s*$/m);
+	assert.doesNotMatch(updaterBlock, /\/root\/\.docker/);
 	assert.match(updaterBlock, /^\s*cap_drop:\s*\n\s*-\s*ALL\s*$/m);
-	assert.match(updaterBlock, /^\s*cap_add:\s*\n\s*-\s*DAC_OVERRIDE\s*\n\s*-\s*FOWNER\s*$/m);
+	assert.match(
+		updaterBlock,
+		/^\s*cap_add:\s*\n\s*-\s*CHOWN\s*\n\s*-\s*SETGID\s*\n\s*-\s*SETUID\s*$/m
+	);
+	assert.doesNotMatch(updaterBlock, /\bDAC_OVERRIDE\b|\bFOWNER\b/);
 	assert.match(updaterBlock, /^\s*security_opt:\s*\n\s*-\s*no-new-privileges:true\s*$/m);
 	assert.match(updaterBlock, /^\s*pids_limit:\s*128\s*$/m);
 	assert.match(updaterBlock, /^\s*cpus:\s*2\s*$/m);
@@ -1916,6 +1951,8 @@ test('bakes updater tools in Dockerfile.updater, configures Dependabot, and hard
 	const deploymentDoc = readFileSync(dockerDeploymentDocPath, 'utf8');
 	assert.match(deploymentDoc, /`\.env\.updater`[^\n]*mode `0600`/);
 	assert.doesNotMatch(deploymentDoc, /`FLAVORITHM_GITHUB_TOKEN`\s+in\s+`\.env`/);
+	assert.match(deploymentDoc, /`deploy\/skynet\/updater-entrypoint\.sh`/);
+	assert.match(deploymentDoc, /`0644`/);
 
 	const composeCliProbe = spawnSync('docker', ['compose', 'version'], { encoding: 'utf8' });
 	if (composeCliProbe.status === 0) {
@@ -2424,5 +2461,363 @@ test('captures last 60 redacted crash log lines to stderr right before rollback 
 		);
 	} finally {
 		await h.cleanup();
+	}
+});
+
+test('updater container repairs legacy root files, drops privileges for updates and rollbacks, and preserves host git access', async (t) => {
+	const dockerProbe = spawnSync('docker', ['info'], { encoding: 'utf8' });
+	if (dockerProbe.status !== 0) {
+		t.skip('Docker daemon unavailable');
+		return;
+	}
+	const hostUid = process.getuid?.();
+	const hostGid = process.getgid?.();
+	if (hostUid === undefined || hostGid === undefined || hostUid === 0) {
+		t.skip('Requires non-root POSIX host user');
+		return;
+	}
+
+	const imageTag = 'flavorithm-updater:ci';
+	const buildRes = spawnSync(
+		'docker',
+		['build', '--file', updaterDockerfilePath, '--tag', imageTag, resolve('deploy/skynet')],
+		{ encoding: 'utf8' }
+	);
+	assert.equal(buildRes.status, 0, buildRes.stderr);
+
+	const workDir = mkdtempSync(join(tmpdir(), 'flavorithm-updater-docker-'));
+	const originDir = join(workDir, 'origin.git');
+	const seedDir = join(workDir, 'seed');
+	const appDir = join(workDir, 'app');
+	const stateDir = join(workDir, 'state');
+	const mockBinDir = join(workDir, 'mock-bin');
+	const mockStateDir = join(workDir, 'mock-state');
+
+	let activeTargetSha = '';
+	const server = createServer((req, res) => {
+		const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+		if (
+			url.pathname === '/repos/sgerner/flavorithm/actions/runs' &&
+			url.searchParams.get('head_sha') === activeTargetSha &&
+			url.searchParams.get('event') === 'push' &&
+			url.searchParams.get('branch') === 'main'
+		) {
+			res.writeHead(200, { 'content-type': 'application/json' });
+			res.end(
+				JSON.stringify({
+					total_count: 2,
+					workflow_runs: [
+						makeWorkflowRun(activeTargetSha, 'CI'),
+						makeWorkflowRun(activeTargetSha, 'Security')
+					]
+				})
+			);
+			return;
+		}
+		res.writeHead(404);
+		res.end('not found');
+	});
+
+	await new Promise<void>((resolveListen) => {
+		server.listen(0, '127.0.0.1', () => resolveListen());
+	});
+	const address = server.address();
+	assert.ok(address && typeof address === 'object');
+	const apiPort = address.port;
+
+	const runContainer = (args: string[]) =>
+		new Promise<{ code: number | null; stdout: string; stderr: string }>((resolveRun, reject) => {
+			const child = spawn('docker', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+			let stdout = '';
+			let stderr = '';
+			child.stdout.on('data', (chunk) => {
+				stdout += chunk.toString();
+			});
+			child.stderr.on('data', (chunk) => {
+				stderr += chunk.toString();
+			});
+			child.on('error', reject);
+			child.on('close', (code) => resolveRun({ code, stdout, stderr }));
+		});
+
+	const collectRootOwnedPaths = (dir: string): string[] => {
+		const found: string[] = [];
+		const stack = [dir];
+		while (stack.length > 0) {
+			const current = stack.pop()!;
+			const st = statSync(current);
+			if (st.uid === 0) {
+				found.push(current);
+			}
+			if (st.isDirectory()) {
+				for (const entry of readdirSync(current)) {
+					stack.push(join(current, entry));
+				}
+			}
+		}
+		return found;
+	};
+
+	try {
+		mkdirSync(originDir, { recursive: true });
+		mkdirSync(join(seedDir, 'deploy', 'skynet'), { recursive: true });
+		mkdirSync(stateDir, { recursive: true });
+		mkdirSync(mockBinDir, { recursive: true });
+		mkdirSync(mockStateDir, { recursive: true });
+
+		git(originDir, ['init', '--bare', '--initial-branch=main']);
+		git(seedDir, ['init', '--initial-branch=main']);
+		copyFileSync(realComposePath, join(seedDir, 'compose.yml'));
+		copyFileSync(realOverridePath, join(seedDir, 'deploy', 'skynet', 'compose.override.yml'));
+		copyFileSync(updaterDockerfilePath, join(seedDir, 'deploy', 'skynet', 'Dockerfile.updater'));
+		copyFileSync(updaterEntrypointPath, join(seedDir, 'deploy', 'skynet', 'updater-entrypoint.sh'));
+		chmodSync(join(seedDir, 'deploy', 'skynet', 'updater-entrypoint.sh'), 0o755);
+		copyFileSync(updaterScriptPath, join(seedDir, 'deploy', 'skynet', 'update.sh'));
+		chmodSync(join(seedDir, 'deploy', 'skynet', 'update.sh'), 0o755);
+		writeFileSync(join(seedDir, 'release.txt'), 'v1\n');
+		git(seedDir, ['add', '.']);
+		git(seedDir, ['commit', '-m', 'Initial release']);
+		const initialSha = git(seedDir, ['rev-parse', 'HEAD']);
+		git(seedDir, ['push', originDir, 'HEAD:refs/heads/main']);
+
+		git(workDir, ['clone', originDir, appDir]);
+		writeFileSync(join(appDir, '.env'), 'ORIGIN=https://eat.flavorithm.test\n');
+
+		const initialImage = 'sha256:1111111111111111111111111111111111111111111111111111111111111111';
+		const healthyImage = 'sha256:2222222222222222222222222222222222222222222222222222222222222222';
+		const brokenImage = 'sha256:3333333333333333333333333333333333333333333333333333333333333333';
+
+		writeFileSync(join(mockStateDir, 'current-image'), `${initialImage}\n`);
+		writeFileSync(join(mockStateDir, 'health'), 'healthy\n');
+
+		const mockDockerScript = `#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> /mock-state/docker.log
+find_compose_subcmd() {
+	shift
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+			-p|-f|--project-name|--file|--env-file|--profile|--project-directory)
+				shift 2
+				;;
+			-*)
+				shift
+				;;
+			*)
+				printf '%s' "$1"
+				return 0
+				;;
+		esac
+	done
+	return 1
+}
+if [ "\${1:-}" = "compose" ]; then
+	subcmd="$(find_compose_subcmd "$@" || true)"
+	case "$subcmd" in
+		config)
+			exec /usr/local/bin/docker "$@"
+			;;
+		build)
+			exit 0
+			;;
+		up)
+			if [ -f /mock-state/rollback-next ]; then
+				cp /mock-state/rollback-image /mock-state/current-image
+				printf 'healthy\\n' > /mock-state/health
+				rm -f /mock-state/rollback-next
+			else
+				printf '%s\\n' "$MOCK_NEXT_IMAGE" > /mock-state/current-image
+				printf '%s\\n' "$MOCK_NEXT_HEALTH" > /mock-state/health
+			fi
+			exit 0
+			;;
+		*)
+			printf 'unexpected docker compose invocation: %s\\n' "$*" >&2
+			exit 1
+			;;
+	esac
+fi
+case "\${1:-}" in
+	inspect)
+		case "\${3:-}" in
+			*Health*)
+				health="$(cat /mock-state/health)"
+				printf 'running|%s\\n' "$health"
+				;;
+			*Image*)
+				cat /mock-state/current-image
+				;;
+			*)
+				exit 1
+				;;
+		esac
+		;;
+	tag)
+		if [ "\${2:-}" = "flavorithm:rollback" ] && [ "\${3:-}" = "flavorithm:local" ]; then
+			touch /mock-state/rollback-next
+		elif [ "\${3:-}" = "flavorithm:rollback" ]; then
+			printf '%s\\n' "\${2:-}" > /mock-state/rollback-image
+		fi
+		exit 0
+		;;
+	logs)
+		printf 'mock container logs\\n'
+		exit 0
+		;;
+	*)
+		printf 'unexpected docker invocation: %s\\n' "$*" >&2
+		exit 1
+		;;
+esac
+`;
+		writeFileSync(join(mockBinDir, 'docker'), mockDockerScript);
+		chmodSync(join(mockBinDir, 'docker'), 0o755);
+
+		// Seed legacy root-owned (0:0) files and nested 0700 directories under /state and /app
+		const seedLegacy = await runContainer([
+			'run',
+			'--rm',
+			'--entrypoint',
+			'/bin/sh',
+			'-v',
+			`${appDir}:/app`,
+			'-v',
+			`${stateDir}:/state`,
+			imageTag,
+			'-eu',
+			'-c',
+			[
+				`printf '%s\\n%s\\n' '${initialSha}' '${initialImage}' > /state/deployed-state`,
+				'chmod 0600 /state/deployed-state',
+				'mkdir -p /state/legacy-root-dir /app/legacy-root-dir',
+				'printf "legacy\\n" > /state/legacy-root-dir/nested',
+				'printf "legacy\\n" > /app/legacy-root-dir/nested',
+				'printf "legacy\\n" > /app/.git/legacy-root-marker',
+				'chmod 0600 /state/legacy-root-dir/nested /app/legacy-root-dir/nested /app/.git/legacy-root-marker',
+				'chmod 0700 /state/legacy-root-dir /app/legacy-root-dir'
+			].join(' && ')
+		]);
+		assert.equal(seedLegacy.code, 0, seedLegacy.stderr);
+		assert.equal(statSync(join(stateDir, 'deployed-state')).uid, 0);
+
+		const runUpdaterInContainer = (nextImage: string, nextHealth: string) =>
+			runContainer([
+				'run',
+				'--rm',
+				'--init',
+				'--network',
+				'host',
+				'--read-only',
+				'--tmpfs',
+				'/tmp:rw,noexec,nosuid,size=32m,mode=1777',
+				'--cap-drop',
+				'ALL',
+				'--cap-add',
+				'CHOWN',
+				'--cap-add',
+				'SETGID',
+				'--cap-add',
+				'SETUID',
+				'--security-opt',
+				'no-new-privileges:true',
+				'-w',
+				'/app',
+				'-v',
+				`${appDir}:/app`,
+				'-v',
+				`${stateDir}:/state`,
+				'-v',
+				`${originDir}:/origin.git:ro`,
+				'-v',
+				`${mockBinDir}:/mock-bin:ro`,
+				'-v',
+				`${mockStateDir}:/mock-state`,
+				'-e',
+				'PATH=/mock-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+				'-e',
+				`MOCK_NEXT_IMAGE=${nextImage}`,
+				'-e',
+				`MOCK_NEXT_HEALTH=${nextHealth}`,
+				'-e',
+				'FLAVORITHM_UPDATE_INTERVAL_SECONDS=0',
+				'-e',
+				'FLAVORITHM_UPDATE_COMMAND_TIMEOUT_SECONDS=30',
+				'-e',
+				'FLAVORITHM_UPDATE_BRANCH=main',
+				'-e',
+				'FLAVORITHM_UPDATE_REPO_URL=https://github.com/sgerner/flavorithm.git',
+				'-e',
+				`FLAVORITHM_GITHUB_API_URL=http://127.0.0.1:${apiPort}`,
+				'-e',
+				'FLAVORITHM_HEALTH_MAX_ATTEMPTS=2',
+				'-e',
+				'FLAVORITHM_HEALTH_INTERVAL_SECONDS=0',
+				'-e',
+				'FLAVORITHM_UPDATE_MAX_POLLS=1',
+				'-e',
+				'GIT_CONFIG_COUNT=2',
+				'-e',
+				'GIT_CONFIG_KEY_0=url./origin.git.insteadOf',
+				'-e',
+				'GIT_CONFIG_VALUE_0=https://github.com/sgerner/flavorithm.git',
+				'-e',
+				'GIT_CONFIG_KEY_1=safe.directory',
+				'-e',
+				'GIT_CONFIG_VALUE_1=/origin.git',
+				imageTag,
+				'/bin/sh',
+				'/app/deploy/skynet/update.sh'
+			]);
+
+		// Part 1: Repair legacy 0:0 files/dirs and deploy a healthy commit as the host owner
+		writeFileSync(join(seedDir, 'release.txt'), 'v2\n');
+		git(seedDir, ['add', 'release.txt']);
+		git(seedDir, ['commit', '-m', 'Healthy v2']);
+		const targetSha = git(seedDir, ['rev-parse', 'HEAD']);
+		git(seedDir, ['push', originDir, 'HEAD:refs/heads/main']);
+		activeTargetSha = targetSha;
+
+		const updateRes = await runUpdaterInContainer(healthyImage, 'healthy');
+		assert.equal(updateRes.code, 0, `${updateRes.stdout}\n${updateRes.stderr}`);
+		assert.match(
+			updateRes.stdout,
+			new RegExp(`Flavorithm updated successfully \\(${targetSha}\\)`)
+		);
+		assert.deepEqual(collectRootOwnedPaths(appDir), []);
+		assert.deepEqual(collectRootOwnedPaths(stateDir), []);
+		assert.equal(statSync(join(stateDir, 'deployed-state')).uid, hostUid);
+		assert.equal(statSync(join(stateDir, 'deployed-state')).gid, hostGid);
+		assert.equal(statSync(join(stateDir, 'deployed-state')).mode & 0o777, 0o644);
+		assert.equal(
+			readFileSync(join(stateDir, 'deployed-state'), 'utf8'),
+			`${targetSha}\n${healthyImage}\n`
+		);
+		assert.equal(statSync(join(stateDir, 'legacy-root-dir', 'nested')).uid, hostUid);
+		assert.equal(statSync(join(appDir, 'legacy-root-dir', 'nested')).uid, hostUid);
+		assert.equal(git(appDir, ['rev-parse', 'HEAD']), targetSha);
+		git(appDir, ['fetch', '--no-tags', originDir, 'main']);
+
+		// Part 2: Roll back an unhealthy commit as the host owner and verify 0644 failed-sha + host git access
+		writeFileSync(join(seedDir, 'release.txt'), 'v3-broken\n');
+		git(seedDir, ['add', 'release.txt']);
+		git(seedDir, ['commit', '-m', 'Unhealthy v3']);
+		const brokenSha = git(seedDir, ['rev-parse', 'HEAD']);
+		git(seedDir, ['push', originDir, 'HEAD:refs/heads/main']);
+		activeTargetSha = brokenSha;
+
+		const rollbackRes = await runUpdaterInContainer(brokenImage, 'unhealthy');
+		assert.equal(rollbackRes.code, 0, `${rollbackRes.stdout}\n${rollbackRes.stderr}`);
+		assert.match(rollbackRes.stdout, new RegExp(`Rollback to ${targetSha} succeeded`));
+		assert.deepEqual(collectRootOwnedPaths(appDir), []);
+		assert.deepEqual(collectRootOwnedPaths(stateDir), []);
+		assert.equal(statSync(join(stateDir, 'failed-sha')).uid, hostUid);
+		assert.equal(statSync(join(stateDir, 'failed-sha')).mode & 0o777, 0o644);
+		assert.equal(readFileSync(join(stateDir, 'failed-sha'), 'utf8').trim(), brokenSha);
+		assert.equal(git(appDir, ['rev-parse', 'HEAD']), targetSha);
+		git(appDir, ['fetch', '--no-tags', originDir, 'main']);
+	} finally {
+		await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+		// Non-root host cleanup must succeed without a root helper container
+		rmSync(workDir, { recursive: true, force: true });
 	}
 });

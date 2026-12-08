@@ -154,6 +154,7 @@ write_state_file() {
 	tmp_state="$(mktemp "$state_dir/.state.XXXXXX")"
 	umask "$umask_prev"
 	printf '%s\n' "$2" > "$tmp_state"
+	chmod 0644 "$tmp_state"
 	mv -f "$tmp_state" "$1"
 }
 
@@ -169,6 +170,7 @@ write_deployed_state() {
 	tmp_state="$(mktemp "$state_dir/.state.XXXXXX")"
 	umask "$umask_prev"
 	printf '%s\n%s\n' "$1" "${2:-}" > "$tmp_state"
+	chmod 0644 "$tmp_state"
 	mv -f "$tmp_state" "$deployed_state_file"
 	rm -f "$legacy_sha_file" "$legacy_image_file"
 }
