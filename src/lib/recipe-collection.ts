@@ -739,6 +739,34 @@ export function summarizeBatchRecipeTagSelection(
 		});
 }
 
+export function reconcileBatchTagDraft(
+	summary: readonly BatchTagSummaryOption[],
+	draftStates: Readonly<Record<string, BatchTagSelectionState>>,
+	customAddedTags: readonly string[]
+): { draftStates: Record<string, BatchTagSelectionState>; customAddedTags: string[] } {
+	const summaryByKey = new Map(summary.map((row) => [row.key, row]));
+	const nextDraftStates: Record<string, BatchTagSelectionState> = {};
+	for (const [key, desired] of Object.entries(draftStates)) {
+		const row = summaryByKey.get(key);
+		if (!row || desired === row.initialState) continue;
+		nextDraftStates[key] = desired;
+	}
+	const seenCustomKeys = new Set<string>();
+	const nextCustomAddedTags: string[] = [];
+	for (const rawTag of customAddedTags) {
+		const label = normalizeRecipeTagLabel(rawTag);
+		if (!label || label.length > MAX_RECIPE_TAG_LENGTH) continue;
+		const key = normalizeRecipeTagMatchKey(label) || label.toLowerCase();
+		if (seenCustomKeys.has(key) || !(key in nextDraftStates)) continue;
+		seenCustomKeys.add(key);
+		nextCustomAddedTags.push(label);
+	}
+	return {
+		draftStates: nextDraftStates,
+		customAddedTags: nextCustomAddedTags
+	};
+}
+
 export function applySingleRecipeTags(
 	recipes: readonly Recipe[],
 	recipeId: string,

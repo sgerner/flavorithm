@@ -976,9 +976,11 @@ export function applyBatchRecipeTagChanges(
 	delta: { addTags?: readonly string[]; removeTags?: readonly string[] },
 	existingTags?: Iterable<string>,
 	maxTags = MAX_RECIPE_UI_TAGS
-): { recipes: Recipe[]; updatedCount: number } {
+): { recipes: Recipe[]; updatedCount: number; cappedRecipeCount: number; skippedTagCount: number } {
 	const idSet = new Set(targetIds);
-	if (idSet.size === 0) return { recipes: [...recipes], updatedCount: 0 };
+	if (idSet.size === 0) {
+		return { recipes: [...recipes], updatedCount: 0, cappedRecipeCount: 0, skippedTagCount: 0 };
+	}
 	const existingList = existingTags
 		? Array.from(existingTags)
 		: collectHouseholdRecipeTags(recipes);
@@ -986,8 +988,7 @@ export function applyBatchRecipeTagChanges(
 		(delta.addTags ?? [])
 			.map((tag) => normalizeRecipeTagLabel(tag))
 			.filter((tag) => tag.length >= 1 && tag.length <= MAX_RECIPE_TAG_LENGTH),
-		existingList,
-		maxTags
+		existingList
 	);
 	const removeKeys = new Set(
 		(delta.removeTags ?? [])
@@ -998,20 +999,28 @@ export function applyBatchRecipeTagChanges(
 		removeKeys.delete(normalizeRecipeTagMatchKey(added) || added.toLowerCase());
 	}
 	if (canonicalAdditions.length === 0 && removeKeys.size === 0) {
-		return { recipes: [...recipes], updatedCount: 0 };
+		return { recipes: [...recipes], updatedCount: 0, cappedRecipeCount: 0, skippedTagCount: 0 };
 	}
 	let updatedCount = 0;
+	let cappedRecipeCount = 0;
+	let skippedTagCount = 0;
 	const nextRecipes = recipes.map((recipe) => {
 		if (!idSet.has(recipe.id)) return recipe;
 		const retained = (recipe.tags ?? []).filter((tag) => {
 			const key = normalizeRecipeTagMatchKey(tag) || normalizeRecipeTagLabel(tag).toLowerCase();
 			return Boolean(key) && !removeKeys.has(key);
 		});
-		const mergedTags = canonicalizeRecipeTagList(
+		const uncappedTags = canonicalizeRecipeTagList(
 			[...retained, ...canonicalAdditions],
-			[...retained, ...existingList],
-			Math.min(100, Math.max(maxTags, retained.length))
+			[...retained, ...existingList]
 		);
+		const effectiveCap = Math.min(100, Math.max(maxTags, retained.length));
+		const mergedTags = uncappedTags.slice(0, effectiveCap);
+		const skippedForRecipe = Math.max(0, uncappedTags.length - mergedTags.length);
+		if (skippedForRecipe > 0) {
+			cappedRecipeCount += 1;
+			skippedTagCount += skippedForRecipe;
+		}
 		if (sameStringList(recipe.tags ?? [], mergedTags)) return recipe;
 		updatedCount += 1;
 		return {
@@ -1021,7 +1030,9 @@ export function applyBatchRecipeTagChanges(
 	});
 	return {
 		recipes: updatedCount > 0 ? nextRecipes : [...recipes],
-		updatedCount
+		updatedCount,
+		cappedRecipeCount,
+		skippedTagCount
 	};
 }
 
