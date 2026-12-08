@@ -1,12 +1,13 @@
+import { evaluateRecipeConflicts } from '#lib/discovery.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
-import { hasZeroNutrition, insertRecipes } from '#lib/recipe-collection.ts';
+import { applyNutritionRefresh, hasZeroNutrition, insertRecipes } from '#lib/recipe-collection.ts';
 import { parseNutritionEstimate } from '#lib/recipe-detail.ts';
 import {
 	createDraftBaseline,
 	isDraftNutritionStale,
 	type RecipeDraftBaseline
 } from '#lib/recipe-draft.ts';
-import type { AppState, Recipe } from '#lib/types.ts';
+import type { AppState, Preferences, Recipe } from '#lib/types.ts';
 
 export const MAX_IMPORT_TEXT_LENGTH = 20_000;
 export const MAX_IMPORT_ADJUSTMENTS_LENGTH = 2_000;
@@ -461,11 +462,19 @@ export function applyImportedRecipeSave(
 	};
 }
 
+export type GeneratedRecipeBatchPreferences = Pick<Preferences, 'diet' | 'allergies'>;
+
 export type GeneratedRecipeBatch = {
 	candidates: Recipe[];
 	selectedIds: string[];
 	reviewing: boolean;
+	preferences?: GeneratedRecipeBatchPreferences;
 };
+
+export type NutritionRefreshSnapshot = Pick<
+	Recipe,
+	'servings' | 'ingredients' | 'nutrition' | 'nutritionStale'
+>;
 
 export const emptyGeneratedBatch = (): GeneratedRecipeBatch => ({
 	candidates: [],
@@ -483,19 +492,42 @@ export function cloneGeneratedBatch(batch: GeneratedRecipeBatch): GeneratedRecip
 	return {
 		candidates,
 		selectedIds: batch.selectedIds.filter((id) => validIds.has(id)),
-		reviewing: Boolean(batch.reviewing && candidates.length > 0)
+		reviewing: Boolean(batch.reviewing && candidates.length > 0),
+		...(batch.preferences
+			? {
+					preferences: {
+						diet: batch.preferences.diet,
+						allergies: batch.preferences.allergies
+					}
+				}
+			: {})
 	};
 }
 
-export function stageGeneratedRecipes(recipes: Recipe[]): GeneratedRecipeBatch {
+export function stageGeneratedRecipes(
+	recipes: Recipe[],
+	preferences?: GeneratedRecipeBatchPreferences
+): GeneratedRecipeBatch {
+	const batchPreferences: GeneratedRecipeBatchPreferences | undefined = preferences
+		? {
+				diet: preferences.diet,
+				allergies: preferences.allergies
+			}
+		: undefined;
 	const candidates = deepClone(recipes).map((recipe) => ({
 		...recipe,
 		provenance: recipe.provenance ?? ('ai-generated' as const)
 	}));
+	const selectedIds = candidates
+		.filter((recipe) =>
+			batchPreferences ? !evaluateRecipeConflicts(recipe, batchPreferences).hasConflict : true
+		)
+		.map((recipe) => recipe.id);
 	return {
 		candidates,
-		selectedIds: candidates.map((recipe) => recipe.id),
-		reviewing: candidates.length > 0
+		selectedIds,
+		reviewing: candidates.length > 0,
+		...(batchPreferences ? { preferences: batchPreferences } : {})
 	};
 }
 
@@ -563,7 +595,8 @@ export function applyGeneratedBatchSave(
 export function applyApprovedNutrition(
 	kitchen: AppState,
 	recipeId: string,
-	nutrition: unknown
+	nutrition: unknown,
+	requested?: NutritionRefreshSnapshot
 ): {
 	updated: Recipe;
 	nextRecipes: Recipe[];
@@ -580,14 +613,42 @@ export function applyApprovedNutrition(
 	if (targetIndex < 0) {
 		throw new Error('Could not find that recipe in your kitchen.');
 	}
-	const previousKitchen = deepClone(kitchen);
-	const updated: Recipe = {
-		...deepClone(kitchen.recipes[targetIndex]),
-		nutrition: { ...validated },
-		nutritionStale: false
-	};
 	const nextRecipes = kitchen.recipes.slice();
-	nextRecipes[targetIndex] = updated;
+	let updated: Recipe;
+	if (requested) {
+		const refreshed = applyNutritionRefresh(
+			[deepClone(kitchen.recipes[targetIndex])],
+			recipeId,
+			requested,
+			validated
+		);
+		if (!refreshed) {
+			throw new Error('Could not find that recipe in your kitchen.');
+		}
+		if (!refreshed.applied) {
+			const message =
+				refreshed.reason === 'nutrition-changed'
+					? 'Nutrition changed while reviewing. Kept newer nutrition values.'
+					: 'Ingredients or servings changed while reviewing. Refresh nutrition again.';
+			if (refreshed.reason === 'quantities-changed') {
+				nextRecipes[targetIndex] = refreshed.recipes[0];
+			}
+			throw Object.assign(new Error(message), {
+				reason: refreshed.reason,
+				nextRecipes
+			});
+		}
+		updated = refreshed.recipes[0];
+		nextRecipes[targetIndex] = updated;
+	} else {
+		updated = {
+			...deepClone(kitchen.recipes[targetIndex]),
+			nutrition: { ...validated },
+			nutritionStale: false
+		};
+		nextRecipes[targetIndex] = updated;
+	}
+	const previousKitchen = deepClone(kitchen);
 	const nextState: AppState = { ...previousKitchen, recipes: nextRecipes };
 	const guard = createKitchenRollbackGuard(nextState);
 	return {

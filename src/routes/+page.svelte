@@ -422,7 +422,10 @@
 	import {
 		bookmarkLabel,
 		formatCompactRecipeTime,
-		parseNutritionEstimate
+		groupRecipeIngredients,
+		groupRecipeSteps,
+		parseNutritionEstimate,
+		recipeDetailTimeBadges
 	} from '#lib/recipe-detail.ts';
 	import SearchPicker from '#lib/components/SearchPicker.svelte';
 	import { filterPickerOptions } from '#lib/search-picker.ts';
@@ -590,7 +593,8 @@
 		type ImportSession,
 		stageGeneratedRecipes,
 		toggleGeneratedCandidate,
-		type GeneratedRecipeBatch
+		type GeneratedRecipeBatch,
+		type NutritionRefreshSnapshot
 	} from '#lib/import-session.ts';
 	import { createModalPreloader, scheduleIdleWarmup } from '#lib/modal-preloader.ts';
 	import {
@@ -1041,7 +1045,11 @@
 	}
 	let generatedBatch = $state<GeneratedRecipeBatch>(emptyGeneratedBatch());
 	let generateReviewHeading = $state<HTMLHeadingElement>();
-	let pendingNutrition = $state<{ recipeId: string; nutrition: Recipe['nutrition'] } | null>(null);
+	let pendingNutrition = $state<{
+		recipeId: string;
+		nutrition: Recipe['nutrition'];
+		requested: NutritionRefreshSnapshot;
+	} | null>(null);
 	function cancelGenerate(clearBatch: boolean | Event = false) {
 		if (generateWorkflow.cancel() && modal === 'generate') error = '';
 		if (clearBatch === true) generatedBatch = emptyGeneratedBatch();
@@ -1291,14 +1299,19 @@
 		) {
 			nutritionWorkflow.cancel();
 		}
-		const stagedRecipeId = pendingNutrition?.recipeId;
-		if (
-			stagedRecipeId &&
-			(!selected ||
-				selected.id !== stagedRecipeId ||
-				!kitchen.recipes.some((recipe) => recipe.id === stagedRecipeId))
-		) {
-			pendingNutrition = null;
+		const staged = pendingNutrition;
+		if (staged) {
+			const liveRecipe = kitchen.recipes.find((recipe) => recipe.id === staged.recipeId);
+			if (
+				!selected ||
+				selected.id !== staged.recipeId ||
+				!liveRecipe ||
+				(staged.requested &&
+					!applyNutritionRefresh([liveRecipe], staged.recipeId, staged.requested, staged.nutrition)
+						?.applied)
+			) {
+				pendingNutrition = null;
+			}
 		}
 	});
 	const cuisineChoices = [
@@ -1374,6 +1387,9 @@
 	) {
 		const trigger =
 			eventOrTrigger && 'focus' in eventOrTrigger ? eventOrTrigger : activeFocusedElement();
+		if (generatedBatch.reviewing) {
+			generatedBatch.reviewing = false;
+		}
 		syncGenerateDraft(overrides);
 		formSubmitted = false;
 		error = '';
@@ -3846,6 +3862,9 @@
 		if (modal && modal !== 'pantry') {
 			if (modal === 'generate') {
 				const wasGenerating = generateWorkflow.cancel();
+				if (generatedBatch.reviewing) {
+					generatedBatch.reviewing = false;
+				}
 				if (!wasGenerating && generatedBatch.candidates.length === 0) {
 					prompt = '';
 				}
@@ -7696,6 +7715,14 @@
 					allergies: generateAllergies
 				}
 			: baselineDraft;
+		const effectivePreferences = mergeGeneratePreferences(
+			$state.snapshot(kitchen.preferences),
+			activeDraft
+		);
+		const batchPreferences = {
+			diet: effectivePreferences.diet,
+			allergies: effectivePreferences.allergies
+		};
 		const guestFilters = captureGenerateGuestFilters(activeDraft, baselineDraft);
 		const continuation: PendingAIContinuation = {
 			kind: 'generate',
@@ -7742,8 +7769,7 @@
 			if (!incoming.length) {
 				throw new Error('The AI provider did not return any recipes to review.');
 			}
-			generatedBatch = stageGeneratedRecipes(incoming);
-			applyRecipeFilterState(resetRecipeFilterState());
+			generatedBatch = stageGeneratedRecipes(incoming, batchPreferences);
 			notify('Recipes generated.');
 			if (pendingAIContinuation?.kind === 'generate') pendingAIContinuation = null;
 			await tick();
@@ -7772,6 +7798,7 @@
 		error = '';
 	}
 	function saveGeneratedBatch() {
+		if (!requireActiveHouseholdSession()) return;
 		error = '';
 		let applied: ReturnType<typeof applyGeneratedBatchSave>;
 		try {
@@ -7784,6 +7811,16 @@
 			error = (e as Error).message;
 			return;
 		}
+		const previousFilterState: RecipeFilterState = {
+			filter,
+			query,
+			showHiddenRecipes,
+			tags: [...selectedTags],
+			cuisine: selectedCuisine,
+			hideConflictingRecipes
+		};
+		const previousPriorityPantryIds = [...priorityPantryIds];
+		const previousLastActivePill = lastActivePill;
 		const savedDraft = generateDraftReady
 			? {
 					maxTime: generateMaxTime,
@@ -7792,6 +7829,7 @@
 				}
 			: null;
 		kitchen.recipes = applied.nextRecipes;
+		applyRecipeFilterState(resetRecipeFilterState());
 		generatedBatch = applied.nextBatch;
 		prompt = '';
 		if (pendingAIContinuation?.kind === 'generate') pendingAIContinuation = null;
@@ -7817,6 +7855,9 @@
 				if (editingRecipeMode === 'edit' && editingRecipe && savedIds.has(editingRecipe.id)) {
 					closeRecipeEditor();
 				}
+				applyRecipeFilterState(previousFilterState);
+				priorityPantryIds = previousPriorityPantryIds;
+				lastActivePill = previousLastActivePill;
 				generatedBatch = rolledBack.batch;
 				prompt = rolledBack.prompt;
 				if (savedDraft) {
@@ -9841,6 +9882,7 @@
 		if (!targets.length) return;
 		const names = targets.map((item) => item.name.trim());
 		prompt = buildUseFirstPrompt(names);
+		if (generatedBatch.reviewing) generatedBatch.reviewing = false;
 		priorityPantryIds = targets.map((item) => item.id);
 		query = '';
 		selectedTags = [];
@@ -9856,6 +9898,7 @@
 			.filter((item) => isStockedPantryLot(item) && item.name.trim())
 			.map((item) => item.name.trim());
 		prompt = buildCookFromPantryPrompt(stockedNames);
+		if (generatedBatch.reviewing) generatedBatch.reviewing = false;
 		priorityPantryIds = [];
 		query = '';
 		selectedTags = [];
@@ -10420,7 +10463,19 @@
 			const updated = applyNutritionRefresh(kitchen.recipes, targetId, requested, parsed);
 			if (!updated) return;
 			if (updated.applied) {
-				pendingNutrition = { recipeId: targetId, nutrition: parsed };
+				const requestedSnapshot: NutritionRefreshSnapshot = {
+					servings: requested.servings,
+					ingredients: requested.ingredients.map((item) => ({ ...item })),
+					nutrition: { ...requested.nutrition },
+					...(requested.nutritionStale !== undefined
+						? { nutritionStale: requested.nutritionStale }
+						: {})
+				};
+				pendingNutrition = {
+					recipeId: targetId,
+					nutrition: parsed,
+					requested: requestedSnapshot
+				};
 				if (pendingAIContinuation?.kind === 'nutrition') pendingAIContinuation = null;
 			} else {
 				if (updated.recipes !== kitchen.recipes) kitchen.recipes = updated.recipes;
@@ -10449,13 +10504,27 @@
 		pendingNutrition = null;
 	}
 	function applyStagedNutrition() {
+		if (!requireActiveHouseholdSession()) return;
 		if (!pendingNutrition) return;
-		const { recipeId, nutrition } = $state.snapshot(pendingNutrition);
+		const { recipeId, nutrition, requested } = $state.snapshot(pendingNutrition);
 		let applied: ReturnType<typeof applyApprovedNutrition>;
 		try {
-			applied = applyApprovedNutrition($state.snapshot(kitchen), recipeId, nutrition);
+			applied = applyApprovedNutrition($state.snapshot(kitchen), recipeId, nutrition, requested);
 		} catch (e) {
-			notify((e as Error).message);
+			const staleError = e as Error & {
+				reason?: 'quantities-changed' | 'nutrition-changed';
+				nextRecipes?: Recipe[];
+			};
+			if (staleError.reason) {
+				pendingNutrition = null;
+				if (staleError.reason === 'quantities-changed' && staleError.nextRecipes) {
+					const liveRecipe = kitchen.recipes.find((item) => item.id === recipeId);
+					if (liveRecipe && liveRecipe.nutritionStale !== true) {
+						kitchen.recipes = staleError.nextRecipes;
+					}
+				}
+			}
+			notify(staleError.message);
 			return;
 		}
 		kitchen.recipes = applied.nextRecipes;
@@ -10470,7 +10539,8 @@
 			if (selectedId === recipeId && kitchen.recipes.some((item) => item.id === recipeId)) {
 				pendingNutrition = {
 					recipeId,
-					nutrition: { ...rolledBack.nutrition }
+					nutrition: { ...rolledBack.nutrition },
+					requested
 				};
 			}
 		});
@@ -10529,6 +10599,9 @@
 		}
 		if (closingModal === 'generate') {
 			const wasGenerating = generateWorkflow.cancel();
+			if (generatedBatch.reviewing) {
+				generatedBatch.reviewing = false;
+			}
 			if (!wasGenerating && generatedBatch.candidates.length === 0) {
 				prompt = '';
 			}
@@ -14640,7 +14713,11 @@
 					</div>
 					<div class="generated-candidates">
 						{#each generatedBatch.candidates as candidate, index (candidate.id)}{@const checkboxId = `generated-recipe-${index}`}{@const checked =
-								generatedBatch.selectedIds.includes(candidate.id)}
+								generatedBatch.selectedIds.includes(candidate.id)}{@const conflict =
+								evaluateRecipeConflicts(
+									candidate,
+									generatedBatch.preferences ?? kitchen.preferences
+								)}{@const zeroNutrition = hasZeroNutrition(candidate.nutrition)}
 							<article class="generated-candidate" class:unselected={!checked}>
 								<div class="generated-candidate-top">
 									<div>
@@ -14668,10 +14745,46 @@
 										/><span>{checked ? 'Selected' : 'Select'}</span></label
 									>
 								</div>
+								{#if conflict.hasConflict}<div
+										class="conflict-banner"
+										role="region"
+										aria-label="Dietary and allergen guidance"
+									>
+										<div class="conflict-banner-header">
+											<span class="conflict-banner-badge">{conflict.badge}</span>
+											<strong>{conflict.summary}</strong>
+										</div>
+										<p>
+											Checks ingredients and tags only — recipe steps and notes are not scanned.
+											Culinary guidance only, not medical certification (especially for imported or
+											AI-generated recipes); always verify every ingredient, substitution, and
+											package label before cooking.
+										</p>
+									</div>{/if}
 								<div class="detail-meta">
-									<span><Clock size={15} aria-hidden="true" />{candidate.time} min</span><span
+									{#each recipeDetailTimeBadges(candidate) as badge}<span
+											><Clock size={15} aria-hidden="true" />{badge}</span
+										>{/each}<span
 										><Users size={15} aria-hidden="true" />{candidate.servings} servings</span
 									>
+								</div>
+								<div
+									class="generated-nutrition-bar"
+									class:is-zero={zeroNutrition}
+									aria-label="Per-serving nutrition estimate"
+								>
+									{#if zeroNutrition}
+										<span class="generated-nutrition-label">Nutrition not estimated</span>
+										<span class="generated-nutrition-values"
+											>All per-serving values are 0 — refresh after saving</span
+										>
+									{:else}
+										<span class="generated-nutrition-label">Est. per serving</span>
+										<span class="generated-nutrition-values"
+											>{candidate.nutrition.calories} kcal · {candidate.nutrition.protein}g protein
+											· {candidate.nutrition.carbs}g carbs · {candidate.nutrition.fat}g fat</span
+										>
+									{/if}
 								</div>
 								{#if candidate.tags.length}<ul class="recipe-tags">
 										{#each candidate.tags as tag}<li class="recipe-badge">{tag}</li>{/each}
@@ -14679,18 +14792,41 @@
 								<div class="generated-candidate-columns">
 									<div>
 										<h4>Ingredients</h4>
-										<ul class="generated-ingredients">
-											{#each candidate.ingredients as item}<li>
-													<span>{formatRecipeQuantity(item.quantity)} {item.unit}</span>
-													{item.name}
-												</li>{/each}
-										</ul>
+										{#each groupRecipeIngredients(candidate.ingredients) as group}
+											{#if group.heading}<h5 class="generated-section-subheading">
+													{group.heading}
+												</h5>{/if}
+											<ul class="generated-ingredients">
+												{#each group.items as item, itemIdx}{@const idx =
+														group.startIndex + itemIdx}{@const reasons =
+														conflict.ingredientReasons[idx]}
+													<li class:conflict-ingredient={Boolean(reasons)}>
+														<span class="generated-ingredient-qty"
+															>{formatRecipeQuantity(item.quantity)} {item.unit}</span
+														>
+														<div class="generated-ingredient-body">
+															<span class="generated-ingredient-name"
+																>{item.name}{#if reasons?.length}<small
+																		class="ingredient-conflict-tag">{reasons.join(', ')}</small
+																	>{/if}</span
+															>{#if item.note}{' '}<small class="generated-ingredient-note"
+																	>{item.note}</small
+																>{/if}
+														</div>
+													</li>{/each}
+											</ul>
+										{/each}
 									</div>
 									<div>
 										<h4>Steps</h4>
-										<ol class="generated-steps">
-											{#each candidate.steps as step}<li>{step}</li>{/each}
-										</ol>
+										{#each groupRecipeSteps(candidate.steps, candidate.stepSections) as group}
+											{#if group.heading}<h5 class="generated-section-subheading">
+													{group.heading}
+												</h5>{/if}
+											<ol class="generated-steps" start={group.startIndex + 1}>
+												{#each group.steps as entry}<li>{entry.text}</li>{/each}
+											</ol>
+										{/each}
 									</div>
 								</div>
 							</article>{/each}
@@ -16846,9 +16982,118 @@
 		list-style: none;
 		padding-left: 0;
 	}
-	.generated-ingredients span {
+	.generated-ingredients li {
+		display: flex;
+		align-items: baseline;
+		gap: 8px;
+		padding: 2px 0;
+	}
+	.generated-ingredients li.conflict-ingredient {
+		padding: 4px 8px;
+		background: var(--danger-surface);
+		border-left: 2px solid var(--danger-ink);
+	}
+	.generated-ingredients li.conflict-ingredient .generated-ingredient-qty,
+	.generated-ingredients li.conflict-ingredient .generated-ingredient-note {
+		color: var(--ink);
+	}
+	.generated-ingredient-qty {
 		color: var(--muted);
 		font-variant-numeric: tabular-nums;
+		white-space: nowrap;
+	}
+	.generated-ingredient-body {
+		min-width: 0;
+		flex: 1 1 auto;
+	}
+	.generated-ingredient-name {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 6px;
+		color: var(--ink);
+	}
+	.generated-ingredient-note {
+		color: var(--muted);
+		font-size: 13px;
+	}
+	.generated-section-subheading {
+		margin: 10px 0 4px;
+		font-size: 12px;
+		font-weight: 700;
+		letter-spacing: 0.4px;
+		text-transform: uppercase;
+		color: var(--muted);
+	}
+	.generated-candidate-columns h4 + .generated-section-subheading {
+		margin-top: 2px;
+	}
+	.generated-nutrition-bar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 6px 10px;
+		padding: 8px 10px;
+		background: var(--surface);
+		border: 1px solid var(--line);
+		font-size: 13px;
+		font-variant-numeric: tabular-nums;
+	}
+	.generated-nutrition-bar.is-zero {
+		border-style: dashed;
+	}
+	.generated-nutrition-label {
+		font-size: 11px;
+		font-weight: 700;
+		letter-spacing: 0.5px;
+		text-transform: uppercase;
+		color: var(--muted);
+	}
+	.generated-nutrition-values {
+		color: var(--ink);
+	}
+	.generated-candidate .conflict-banner {
+		padding: 12px 14px;
+		margin: 0;
+		background: var(--danger-surface);
+		border-left: 3px solid var(--danger-ink);
+		color: var(--danger-ink);
+		font-size: 14px;
+	}
+	.generated-candidate .conflict-banner-header {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px;
+		margin-bottom: 6px;
+	}
+	.generated-candidate .conflict-banner-badge {
+		padding: 2px 7px;
+		background: var(--danger-fill);
+		color: var(--on-danger-fill);
+		font-size: 11px;
+		font-weight: 700;
+		letter-spacing: 0.6px;
+		text-transform: uppercase;
+	}
+	.generated-candidate .conflict-banner p {
+		margin: 0;
+		font-size: 13px;
+		line-height: 1.5;
+	}
+	.generated-candidate .ingredient-conflict-tag {
+		padding: 1px 6px;
+		background: var(--danger-fill);
+		color: var(--on-danger-fill);
+		font-size: 12px;
+		font-weight: 600;
+	}
+	@media (forced-colors: active) {
+		.generated-candidate .conflict-banner,
+		.generated-candidate .conflict-banner-badge,
+		.generated-candidate .ingredient-conflict-tag {
+			border: 1px solid CanvasText;
+		}
 	}
 	.backup-import-help {
 		margin: 10px 0 0;
