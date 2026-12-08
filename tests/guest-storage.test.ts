@@ -172,6 +172,32 @@ test('teardownToGuestKitchen clears AI and sync state while preserving custom gu
 	assert.equal(values.has('flavorithm-last-account'), false);
 	assert.equal(guest.showStarter, false);
 	assert.deepEqual(guest.kitchen.pantry, custom.pantry);
+
+	let coversCleared = 0;
+	teardownToGuestKitchen({
+		storage: memoryStorage(new Map()),
+		clearCachedCovers: () => {
+			coversCleared += 1;
+		}
+	});
+	assert.equal(coversCleared, 1);
+
+	let preservedClears = 0;
+	teardownToGuestKitchen({
+		storage: memoryStorage(new Map()),
+		preserveCachedCovers: true,
+		clearCachedCovers: () => {
+			preservedClears += 1;
+		}
+	});
+	assert.equal(preservedClears, 0);
+
+	assert.doesNotThrow(() =>
+		teardownToGuestKitchen({
+			storage: memoryStorage(new Map()),
+			clearCachedCovers: () => Promise.reject(new Error('IndexedDB blocked'))
+		})
+	);
 });
 
 test('restoreExpiredSessionAccount only restores cached accounts that have unsynced journal deltas', () => {

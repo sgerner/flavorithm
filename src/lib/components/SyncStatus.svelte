@@ -3,8 +3,9 @@
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import { revealMotion } from '#lib/motion.ts';
 	import DisclosureButton from '#lib/components/DisclosureButton.svelte';
+	import type { CoverSyncIssue } from '#lib/cover-sync.ts';
 	import type { AppState } from '#lib/types.ts';
-	import type { SyncConflict } from '#lib/offline-sync.ts';
+	import type { DetachedHouseholdRecovery, SyncConflict } from '#lib/offline-sync.ts';
 	let {
 		kitchen,
 		online,
@@ -23,8 +24,16 @@
 		signIn,
 		discardRecovery,
 		detachedRecovery = false,
+		detachedRecoveryEntries = [],
 		quarantined = false,
-		error = ''
+		error = '',
+		coverSyncActive = false,
+		coverSyncUploaded = 0,
+		coverSyncTotal = 0,
+		coverPendingCount = 0,
+		coverIssues = [],
+		retryCovers,
+		dismissMissingCovers
 	}: {
 		kitchen: AppState;
 		online: boolean;
@@ -43,11 +52,26 @@
 		signIn?: () => void;
 		discardRecovery?: () => void;
 		detachedRecovery?: boolean;
+		detachedRecoveryEntries?: DetachedHouseholdRecovery[];
 		quarantined?: boolean;
 		error?: string;
+		coverSyncActive?: boolean;
+		coverSyncUploaded?: number;
+		coverSyncTotal?: number;
+		coverPendingCount?: number;
+		coverIssues?: CoverSyncIssue[];
+		retryCovers?: () => void;
+		dismissMissingCovers?: () => void;
 	} = $props();
-	const reviewPanelId = $props.id();
+	const uid = $props.id();
+	const reviewPanelId = `${uid}-conflicts`;
+	const recoveryPanelId = `${uid}-recovery`;
+	const coverReviewPanelId = `${uid}-cover-review`;
 	let review = $state(false);
+	let recoveryReview = $state(false);
+	let coverReview = $state(false);
+	let hasDiscardRecovery = $derived(Boolean(discardRecovery));
+	let hasCoverWork = $derived(coverSyncActive || coverPendingCount > 0 || coverIssues.length > 0);
 	let saved = $derived(
 		online &&
 			ready &&
@@ -57,12 +81,14 @@
 			!revalidating &&
 			!conflicts.length &&
 			!error &&
-			!detachedRecovery
+			!detachedRecovery &&
+			!hasCoverWork
 	);
-	let busySyncing = $derived(syncing || revalidating);
+	let busySyncing = $derived(syncing || revalidating || coverSyncActive);
 	let showSyncNow = $derived(
 		ready && !sessionExpired && !detachedRecovery && !conflicts.length && !error
 	);
+	let hasRetryableCoverIssues = $derived(coverIssues.some((issue) => issue.retryable));
 	let lastCheckedCopy = $derived.by(() => {
 		if (lastCheckedAt === null || lastCheckedAt === undefined) return '';
 		const referenceNow =
@@ -78,6 +104,43 @@
 		return `Checked ${elapsedDays}d ago`;
 	});
 	let reviewOpen = $derived(!sessionExpired && review && conflicts.length > 0);
+	let recoveryReviewOpen = $derived(
+		!sessionExpired && recoveryReview && detachedRecovery && !reviewOpen
+	);
+	let coverReviewOpen = $derived(
+		!sessionExpired && coverReview && hasCoverWork && !reviewOpen && !recoveryReviewOpen
+	);
+	let detachedSummary = $derived.by(() => {
+		let recipes = 0;
+		let pantry = 0;
+		let meals = 0;
+		let shopping = 0;
+		let quarantinedCount = 0;
+		for (const entry of detachedRecoveryEntries) {
+			const state = entry.pending?.local ?? entry.records?.[entry.records.length - 1]?.local;
+			if (state) {
+				recipes += state.recipes?.length ?? 0;
+				pantry += state.pantry?.length ?? 0;
+				meals += state.meals?.length ?? 0;
+				shopping += state.shopping?.length ?? 0;
+			}
+			quarantinedCount += entry.quarantined?.length ?? 0;
+		}
+		const parts: string[] = [];
+		if (recipes) parts.push(`${recipes} ${recipes === 1 ? 'recipe' : 'recipes'}`);
+		if (pantry) parts.push(`${pantry} ${pantry === 1 ? 'pantry item' : 'pantry items'}`);
+		if (meals) parts.push(`${meals} ${meals === 1 ? 'planned meal' : 'planned meals'}`);
+		if (shopping) parts.push(`${shopping} ${shopping === 1 ? 'shopping item' : 'shopping items'}`);
+		if (quarantinedCount) {
+			parts.push(
+				`${quarantinedCount} ${quarantinedCount === 1 ? 'quarantined entry' : 'quarantined entries'}`
+			);
+		}
+		return {
+			householdCount: detachedRecoveryEntries.length,
+			itemSummary: parts.join(', ')
+		};
+	});
 	let conflictLabels = $derived.by(() => {
 		const counts = new Map<string, number>();
 		return conflicts.map((conflict) => {
@@ -195,7 +258,9 @@
 						? ' · Changes pending on this device'
 						: detachedRecovery
 							? ' · Previous household recovery data saved on this device'
-							: ''}</span
+							: ''}{coverPendingCount > 0
+						? ` · ${coverPendingCount} cover photo${coverPendingCount === 1 ? '' : 's'} pending on this device`
+						: ''}</span
 				>
 			{:else if sessionExpired}<span
 					>{pending
@@ -203,6 +268,10 @@
 						: 'Session expired · Sign in again to sync'}</span
 				>
 			{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
+			{:else if coverSyncActive && coverSyncTotal > 0}<RefreshCw
+					size={18}
+					aria-hidden="true"
+				/><span>Uploading cover photos ({coverSyncUploaded} of {coverSyncTotal})…</span>
 			{:else if busySyncing}<RefreshCw size={18} aria-hidden="true" /><span
 					>Syncing your kitchen…</span
 				>
@@ -219,10 +288,21 @@
 							: 'Kitchen storage or sync needs attention. No pending changes are queued.'}</span
 				>
 			{:else if !ready}<span>Kitchen sync has not finished. Retry sync to load your kitchen.</span>
-			{:else}<span
+			{:else if detachedRecovery}<span
 					>Unsynced data from a previous household is saved on this device. Back it up or discard it
 					when ready.</span
-				>{/if}
+				>
+			{:else if coverIssues.length > 0}<span
+					>{coverIssues.length === 1
+						? '1 recipe cover photo could not be synced.'
+						: `${coverIssues.length} recipe cover photos could not be synced.`}</span
+				>
+			{:else if coverPendingCount > 0}<span
+					>{coverPendingCount === 1
+						? '1 cover photo pending on this device.'
+						: `${coverPendingCount} cover photos pending on this device.`}</span
+				>
+			{:else}<span>Kitchen saved</span>{/if}
 		</div>
 		{#if lastCheckedCopy}
 			<span class="sync-last-checked muted">· {lastCheckedCopy}</span>
@@ -247,7 +327,13 @@
 				class="secondary"
 				expanded={reviewOpen}
 				controls={reviewOpen ? reviewPanelId : undefined}
-				onclick={() => (review = !review)}>Review changes</DisclosureButton
+				onclick={() => {
+					review = !review;
+					if (review) {
+						coverReview = false;
+						recoveryReview = false;
+					}
+				}}>Review changes</DisclosureButton
 			>
 		{:else if !showSyncNow && online && !busySyncing && (!ready || pending || Boolean(error))}<button
 				class="secondary"
@@ -256,21 +342,131 @@
 				onclick={retry}>Retry sync</button
 			>
 		{/if}
+		{#if !sessionExpired && hasCoverWork}
+			<DisclosureButton
+				class="secondary"
+				expanded={coverReviewOpen}
+				controls={coverReviewOpen ? coverReviewPanelId : undefined}
+				onclick={() => {
+					coverReview = !coverReview;
+					if (coverReview) {
+						review = false;
+						recoveryReview = false;
+					}
+				}}>Review cover uploads</DisclosureButton
+			>
+		{/if}
 		{#if error && (!sessionExpired || error !== 'Authentication required')}<p
 				class="error"
 				role="alert"
 			>
 				{error}
 			</p>{/if}
-		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (Boolean(error) && (ready || error !== 'Could not load your kitchen.')) || error.includes('quarantined')) && !reviewOpen}
+		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (Boolean(error) && (ready || error !== 'Could not load your kitchen.')) || error.includes('quarantined')) && !reviewOpen && !coverReviewOpen && !recoveryReviewOpen}
 			<button class="secondary" type="button" onclick={exportPending}
 				><Download size={16} /> Back up my changes</button
 			>
 		{/if}
-		{#if !sessionExpired && detachedRecovery && discardRecovery && !reviewOpen}
-			<button class="secondary" type="button" onclick={discardRecovery}
-				>Discard recovery data</button
+		{#if !sessionExpired && detachedRecovery}
+			<DisclosureButton
+				class="secondary"
+				expanded={recoveryReviewOpen}
+				controls={recoveryReviewOpen ? recoveryPanelId : undefined}
+				onclick={() => {
+					recoveryReview = !recoveryReview;
+					if (recoveryReview) {
+						review = false;
+						coverReview = false;
+					}
+				}}>Review recovery data</DisclosureButton
 			>
+		{/if}
+		{#if coverReviewOpen}
+			<div id={coverReviewPanelId} class="sync-review">
+				{#if coverSyncActive && coverSyncTotal > 0}
+					<p>Uploading cover photos ({coverSyncUploaded} of {coverSyncTotal})…</p>
+					<progress
+						value={coverSyncUploaded}
+						max={coverSyncTotal}
+						aria-label="Cover upload progress"
+					></progress>
+				{:else if coverPendingCount > 0}
+					<p>
+						{coverPendingCount} cover photos are queued on this device and will retry when connected.
+					</p>
+				{/if}
+				<p>
+					Your recipes are saved, but these cover photos still need attention before they appear on
+					other devices.
+				</p>
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable cover issue list needs keyboard focus.) -->
+				<div
+					class="sync-review-list"
+					tabindex="0"
+					role="region"
+					aria-label="Cover photo upload issues"
+				>
+					<ul>
+						{#each coverIssues as issue (issue.coverId)}
+							<li>
+								<strong>{issue.recipeTitles.join(', ')}</strong>
+								<div>{issue.reason}</div>
+							</li>
+						{/each}
+					</ul>
+				</div>
+				<div class="sync-actions">
+					<button class="secondary" type="button" onclick={exportPending}
+						><Download size={16} /> Back up my changes</button
+					>
+					{#if retryCovers && hasRetryableCoverIssues}
+						<button
+							class="primary"
+							type="button"
+							disabled={!online || coverSyncActive || !hasRetryableCoverIssues}
+							use:busyAction={coverSyncActive}
+							onclick={() => {
+								if (online && !coverSyncActive && hasRetryableCoverIssues) retryCovers();
+							}}>Retry covers</button
+						>
+					{/if}
+					{#if dismissMissingCovers && coverIssues.some((issue) => issue.kind === 'missing-local')}
+						<button class="secondary" type="button" onclick={dismissMissingCovers}
+							>Dismiss missing covers</button
+						>
+					{/if}
+				</div>
+			</div>
+		{/if}
+		{#if recoveryReviewOpen}
+			<div id={recoveryPanelId} class="sync-review sync-recovery-review">
+				<p>
+					Unsynced changes from a previous household are saved on this device. Back them up before
+					discarding, or discard them if you no longer need them.
+				</p>
+				{#if detachedSummary.itemSummary}
+					<p class="sync-recovery-summary">
+						{detachedSummary.householdCount} previous household{detachedSummary.householdCount === 1
+							? ''
+							: 's'} saved on this device: {detachedSummary.itemSummary}.
+					</p>
+				{/if}
+				<div class="sync-actions">
+					<button class="secondary" type="button" onclick={exportPending}
+						><Download size={16} /> Back up my changes</button
+					>
+					{#if hasDiscardRecovery}
+						<button
+							class="primary danger-button"
+							type="button"
+							onclick={() => {
+								recoveryReview = false;
+								discardRecovery?.();
+							}}>Discard recovery data</button
+						>
+					{/if}
+				</div>
+			</div>
 		{/if}
 		{#if reviewOpen}
 			<div id={reviewPanelId} class="sync-review">
