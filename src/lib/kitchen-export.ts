@@ -6,7 +6,7 @@ import {
 } from '#lib/cover-cache.ts';
 import { createNewUserState } from '#lib/data.ts';
 import { MAX_RECIPES } from '#lib/domain.ts';
-import { sanitizeKitchenState } from '#lib/guest-storage.ts';
+import { isSanitizedKitchenState, sanitizeKitchenState } from '#lib/guest-storage.ts';
 import {
 	IDENTITY_MISMATCH_CODE,
 	identityHeaders,
@@ -37,7 +37,7 @@ import {
 	type PendingKitchen,
 	type QuarantinedJournalEntry
 } from '#lib/offline-sync.ts';
-import { appStateSchema } from '#lib/state-schema.ts';
+import { appStateSchema, MAX_MENUS } from '#lib/state-schema.ts';
 import type { AppState, Preferences, Recipe, User } from '#lib/types.ts';
 
 export { clearDetachedHouseholdRecovery, sanitizeKitchenState, type DetachedHouseholdRecovery };
@@ -185,7 +185,9 @@ function isValidAppState(value: unknown): value is AppState {
 		candidate.pantry.every(isRecordObject) &&
 		candidate.recipes.every(isRecordObject) &&
 		candidate.meals.every(isRecordObject) &&
-		candidate.shopping.every(isRecordObject)
+		candidate.shopping.every(isRecordObject) &&
+		(candidate.menus === undefined ||
+			(Array.isArray(candidate.menus) && candidate.menus.every(isRecordObject)))
 	);
 }
 
@@ -497,12 +499,30 @@ export function exportNoticeForSource(
 	}
 }
 
+function collectExportReferencedCoverIds(
+	state: Pick<AppState, 'recipes'>,
+	detachedHouseholds?: readonly DetachedHouseholdRecovery[]
+): string[] {
+	const seen = new Set<string>(collectReferencedCoverIds(state));
+	if (Array.isArray(detachedHouseholds)) {
+		for (const entry of detachedHouseholds) {
+			const detachedState = reconstructDetachedHouseholdState(entry);
+			if (!detachedState) continue;
+			for (const id of collectReferencedCoverIds(detachedState)) {
+				seen.add(id);
+			}
+		}
+	}
+	return Array.from(seen);
+}
+
 function sanitizeExportCovers(
 	rawCovers: unknown,
-	state: Pick<AppState, 'recipes'>
+	state: Pick<AppState, 'recipes'>,
+	detachedHouseholds?: readonly DetachedHouseholdRecovery[]
 ): Record<string, string> {
 	if (!isRecordObject(rawCovers)) return {};
-	const referencedIds = new Set(collectReferencedCoverIds(state));
+	const referencedIds = new Set(collectExportReferencedCoverIds(state, detachedHouseholds));
 	if (referencedIds.size === 0) return {};
 	const sanitized: Record<string, string> = {};
 	for (const id of referencedIds) {
@@ -517,11 +537,12 @@ function sanitizeExportCovers(
 async function resolveExportCovers(
 	state: Pick<AppState, 'recipes'>,
 	options: Pick<KitchenExportOptions, 'readCachedCovers'>,
-	serverCovers?: Record<string, string> | null
+	serverCovers?: Record<string, string> | null,
+	detachedHouseholds?: readonly DetachedHouseholdRecovery[]
 ): Promise<Record<string, string>> {
-	const referencedIds = collectReferencedCoverIds(state);
+	const referencedIds = collectExportReferencedCoverIds(state, detachedHouseholds);
 	if (referencedIds.length === 0) return {};
-	const merged = sanitizeExportCovers(serverCovers, state);
+	const merged = sanitizeExportCovers(serverCovers, state, detachedHouseholds);
 	const missingIds = referencedIds.filter((id) => !(id in merged));
 	if (missingIds.length === 0) return merged;
 	const reader = options.readCachedCovers ?? getCachedCovers;
@@ -547,13 +568,13 @@ export function serializeKitchenExport(
 ): KitchenExportResult {
 	const sanitizedUser = sanitizeExportUser(envelope.user);
 	const sanitizedState = sanitizeKitchenState(envelope.state);
-	const sanitizedCovers = sanitizeExportCovers(envelope.covers, sanitizedState);
 	const sanitizedDetached =
 		sanitizedUser && Array.isArray(envelope.detachedHouseholds)
 			? envelope.detachedHouseholds
 					.map((entry) => sanitizeDetachedHouseholdEntry(entry, sanitizedUser.id))
 					.filter((entry): entry is DetachedHouseholdRecovery => entry !== null)
 			: [];
+	const sanitizedCovers = sanitizeExportCovers(envelope.covers, sanitizedState, sanitizedDetached);
 	const normalized: KitchenExportEnvelope = {
 		exportedAt: envelope.exportedAt,
 		source: envelope.source,
@@ -813,7 +834,12 @@ export async function exportKitchenArchive(
 		if (!canExportLocalFallback) {
 			throw new KitchenExportError('offline', unhydratedExportMessage('offline'));
 		}
-		const offlineCovers = await resolveExportCovers(resolved.state, options);
+		const offlineCovers = await resolveExportCovers(
+			resolved.state,
+			options,
+			undefined,
+			detachedEntries
+		);
 		return serializeKitchenExport(
 			{
 				exportedAt,
@@ -911,7 +937,12 @@ export async function exportKitchenArchive(
 				)
 			: serverState;
 
-		const mergedCovers = await resolveExportCovers(mergedState, options, serverPayload.covers);
+		const mergedCovers = await resolveExportCovers(
+			mergedState,
+			options,
+			serverPayload.covers,
+			detachedEntries
+		);
 		return serializeKitchenExport({
 			exportedAt,
 			source: 'account',
@@ -927,7 +958,12 @@ export async function exportKitchenArchive(
 		if (!canExportLocalFallback) {
 			throw new KitchenExportError(fallbackReason, unhydratedExportMessage(fallbackReason));
 		}
-		const fallbackCovers = await resolveExportCovers(resolved.state, options);
+		const fallbackCovers = await resolveExportCovers(
+			resolved.state,
+			options,
+			undefined,
+			detachedEntries
+		);
 		return serializeKitchenExport(
 			{
 				exportedAt,
@@ -1118,6 +1154,15 @@ const SERVER_EXPORT_KEYS = new Set(['exportedAt', 'user', 'state', 'covers']);
 
 const WORST_CASE_IDENTITY_TOKEN = 'x'.repeat(100);
 const utf8Encoder = new TextEncoder();
+const VALIDATED_BACKUP_SNAPSHOTS = new WeakMap<AppState, string>();
+
+function backupStateFingerprint(state: AppState): string | null {
+	try {
+		return JSON.stringify(state);
+	} catch {
+		return null;
+	}
+}
 
 const STARTER_RECIPES_BY_ID: ReadonlyMap<string, Recipe> = new Map(
 	createNewUserState().recipes.map((recipe) => [recipe.id, structuredClone(recipe)])
@@ -1189,6 +1234,13 @@ function validateStateBoundsAndSchema(
 			ok: false,
 			reason: 'oversized',
 			error: `${prefix} ${rawState.shopping.length.toLocaleString('en-US')} shopping items, exceeding the 1,000-item shopping limit.`
+		};
+	}
+	if (Array.isArray(rawState.menus) && rawState.menus.length > MAX_MENUS) {
+		return {
+			ok: false,
+			reason: 'oversized',
+			error: `${prefix} ${rawState.menus.length.toLocaleString('en-US')} saved menus, exceeding the ${MAX_MENUS}-menu limit.`
 		};
 	}
 	if (
@@ -1360,6 +1412,8 @@ export function parseKitchenBackupJson(rawJson: string): ParsedKitchenBackup {
 		format === 'kitchen-archive' ? sanitizeParsedQuarantinedEntries(parsed.quarantined) : [];
 	const detachedHouseholds =
 		format === 'kitchen-archive' ? sanitizeParsedDetachedHouseholds(parsed.detachedHouseholds) : [];
+	const fingerprint = backupStateFingerprint(stateValidation.state);
+	if (fingerprint !== null) VALIDATED_BACKUP_SNAPSHOTS.set(stateValidation.state, fingerprint);
 	return {
 		ok: true,
 		format,
@@ -1409,32 +1463,103 @@ export function countReferencedBackupCovers(
 	return count;
 }
 
-export function formatBackupReplacePreview(
-	backup: Pick<Extract<ParsedKitchenBackup, { ok: true }>, 'state' | 'covers' | 'exportedAt'>
-): string {
+export type BackupReplacePreview = {
+	primaryCounts: BackupImportItemCounts & { covers: number };
+	detachedCounts: BackupImportItemCounts & { covers: number };
+	detachedHouseholdCount: number;
+	hasDetachedItems: boolean;
+	exportedDate: string | null;
+	primarySummary: string;
+	detachedSummary: string | null;
+};
+
+export function buildBackupReplacePreview(
+	backup: Pick<
+		Extract<ParsedKitchenBackup, { ok: true }>,
+		'state' | 'covers' | 'exportedAt' | 'detachedHouseholds'
+	>,
+	now = new Date()
+): BackupReplacePreview {
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const coverCount = countReferencedBackupCovers(backup.state, backup.covers);
-	const parts = [pluralizeCount(backup.state.recipes.length, 'recipe')];
+	const primaryCounts: BackupImportItemCounts & { covers: number } = {
+		recipes: backup.state.recipes.length,
+		covers: coverCount,
+		pantry: backup.state.pantry.length,
+		meals: backup.state.meals.length,
+		shopping: backup.state.shopping.length
+	};
+	const parts = [pluralizeCount(primaryCounts.recipes, 'recipe')];
 	if (coverCount > 0) {
 		parts.push(pluralizeCount(coverCount, 'cover photo'));
 	}
-	parts.push(pluralizeCount(backup.state.pantry.length, 'pantry item'));
-	parts.push(pluralizeCount(backup.state.meals.length, 'planned meal'));
-	if (backup.state.shopping.length > 0) {
-		parts.push(pluralizeCount(backup.state.shopping.length, 'shopping item'));
+	parts.push(pluralizeCount(primaryCounts.pantry, 'pantry item'));
+	parts.push(pluralizeCount(primaryCounts.meals, 'planned meal'));
+	if (primaryCounts.shopping > 0) {
+		parts.push(pluralizeCount(primaryCounts.shopping, 'shopping item'));
 	}
-	const list = `${parts.slice(0, -1).join(', ')}, and ${parts[parts.length - 1]}`;
+	const list = formatCountList(parts);
+	let exportedDate: string | null = null;
 	let exportedSuffix = '';
 	const parsedDate = Date.parse(backup.exportedAt);
 	if (Number.isFinite(parsedDate)) {
-		const formattedDate = new Intl.DateTimeFormat('en-US', {
+		exportedDate = new Intl.DateTimeFormat('en-US', {
 			month: 'short',
 			day: 'numeric',
 			year: 'numeric',
 			timeZone: 'UTC'
 		}).format(new Date(parsedDate));
-		exportedSuffix = ` (exported ${formattedDate})`;
+		exportedSuffix = ` (exported ${exportedDate})`;
 	}
-	return `Archive contents: ${list}${exportedSuffix}.`;
+	const primarySummary = `Archive contents: ${list}${exportedSuffix}.`;
+	const detachedHouseholds = backup.detachedHouseholds;
+	const folded = foldDetachedHouseholdsIntoState(backup.state, detachedHouseholds, safeNow);
+	const detachedCoverIds = new Set<string>();
+	for (const entry of detachedHouseholds ?? []) {
+		const state = reconstructDetachedHouseholdState(entry);
+		if (!state) continue;
+		for (const id of collectReferencedCoverIds(state)) {
+			if (typeof backup.covers?.[id] === 'string' && backup.covers[id].length > 0) {
+				detachedCoverIds.add(id);
+			}
+		}
+	}
+	const detachedCounts = { ...folded.recoveredCounts, covers: detachedCoverIds.size };
+	const detachedParts: string[] = [];
+	if (detachedCounts.recipes > 0) {
+		detachedParts.push(pluralizeCount(detachedCounts.recipes, 'recipe'));
+	}
+	if (detachedCounts.pantry > 0) {
+		detachedParts.push(pluralizeCount(detachedCounts.pantry, 'pantry item'));
+	}
+	if (detachedCounts.meals > 0) {
+		detachedParts.push(pluralizeCount(detachedCounts.meals, 'planned meal'));
+	}
+	if (detachedCounts.shopping > 0) {
+		detachedParts.push(pluralizeCount(detachedCounts.shopping, 'shopping item'));
+	}
+	if (detachedCounts.covers > 0) {
+		detachedParts.push(pluralizeCount(detachedCounts.covers, 'cover photo'));
+	}
+	const hasDetachedItems = detachedParts.length > 0;
+	const detachedSummary = hasDetachedItems
+		? `Also folds in ${formatCountList(detachedParts)} from previous household recovery data.`
+		: null;
+	return {
+		primaryCounts,
+		detachedCounts,
+		detachedHouseholdCount: detachedHouseholds?.length ?? 0,
+		hasDetachedItems,
+		exportedDate,
+		primarySummary,
+		detachedSummary
+	};
+}
+
+export function formatBackupReplacePreview(
+	backup: Pick<Extract<ParsedKitchenBackup, { ok: true }>, 'state' | 'covers' | 'exportedAt'>
+): string {
+	return buildBackupReplacePreview(backup).primarySummary;
 }
 
 export function formatBackupImportSummary(
@@ -1493,10 +1618,25 @@ function refreshExistingShoppingScopes(state: AppState, now: Date): AppState {
 function mergeBackupIntoLiveKitchenDetailed(
 	currentState: AppState,
 	backupState: AppState,
-	options?: { now?: Date; refreshScopes?: boolean }
+	options?: {
+		now?: Date;
+		refreshScopes?: boolean;
+		sanitizeCurrent?: boolean;
+		sanitizeBackup?: boolean;
+	}
 ): { state: AppState; addedCounts: BackupImportItemCounts } {
-	const live = sanitizeKitchenState(currentState);
-	const backup = sanitizeKitchenState(backupState);
+	const live: AppState =
+		options?.sanitizeCurrent === false
+			? {
+					...currentState,
+					recipes: [...currentState.recipes],
+					pantry: currentState.pantry.map((item) => ({ ...item })),
+					meals: [...currentState.meals],
+					shopping: [...currentState.shopping]
+				}
+			: sanitizeKitchenState(currentState);
+	const backup =
+		options?.sanitizeBackup === false ? backupState : sanitizeKitchenState(backupState);
 
 	const addedCounts: BackupImportItemCounts = {
 		recipes: 0,
@@ -1570,12 +1710,21 @@ function mergeBackupIntoLiveKitchenDetailed(
 		addedCounts.shopping += 1;
 	}
 
+	const menus = [...(live.menus ?? [])];
+	const menuIds = new Set(menus.map((menu) => menu.id));
+	for (const menu of backup.menus ?? []) {
+		if (menuIds.has(menu.id)) continue;
+		menus.push(menu);
+		menuIds.add(menu.id);
+	}
+
 	let merged: AppState = {
 		pantry,
 		recipes,
 		meals,
 		shopping,
 		...(live.dismissedShopping ? { dismissedShopping: live.dismissedShopping } : {}),
+		...(menus.length > 0 ? { menus } : {}),
 		preferences: live.preferences
 	};
 	if (options?.refreshScopes !== false) {
@@ -1606,6 +1755,9 @@ export function isPopulatedKitchenState(state: AppState): boolean {
 		return true;
 	}
 	if (state.dismissedShopping && Object.keys(state.dismissedShopping).length > 0) {
+		return true;
+	}
+	if ((state.menus?.length ?? 0) > 0) {
 		return true;
 	}
 	for (const recipe of state.recipes) {
@@ -1640,7 +1792,9 @@ function foldDetachedHouseholdsIntoState(
 		if (!detachedState) continue;
 		const folded = mergeBackupIntoLiveKitchenDetailed(current, detachedState, {
 			now,
-			refreshScopes: false
+			refreshScopes: false,
+			sanitizeCurrent: false,
+			sanitizeBackup: false
 		});
 		current = folded.state;
 		recoveredCounts.recipes += folded.addedCounts.recipes;
@@ -1666,7 +1820,11 @@ export function prepareKitchenBackupImport(options: {
 }): PreparedKitchenBackupImport {
 	const { mode, currentState, backupState, detachedHouseholds, filename } = options;
 	const safeNow = options.now && Number.isFinite(options.now.getTime()) ? options.now : new Date();
-	const validatedBackup = validateStateBoundsAndSchema(backupState, 'backup');
+	const backupFingerprint = backupStateFingerprint(backupState);
+	const validatedBackup =
+		backupFingerprint !== null && VALIDATED_BACKUP_SNAPSHOTS.get(backupState) === backupFingerprint
+			? { ok: true as const, state: backupState }
+			: validateStateBoundsAndSchema(backupState, 'backup');
 	if (!validatedBackup.ok) return validatedBackup;
 
 	if (mode === 'replace') {
@@ -1702,13 +1860,15 @@ export function prepareKitchenBackupImport(options: {
 	const preservedPreferences = structuredClone(currentState.preferences);
 	const mergedPrimary = mergeBackupIntoLiveKitchenDetailed(currentState, validatedBackup.state, {
 		now: safeNow,
-		refreshScopes: false
+		refreshScopes: false,
+		sanitizeCurrent: !isSanitizedKitchenState(currentState),
+		sanitizeBackup: false
 	}).state;
 	const folded = foldDetachedHouseholdsIntoState(mergedPrimary, detachedHouseholds, safeNow);
 	const refreshed = refreshExistingShoppingScopes(folded.state, safeNow);
 	const mergedCandidate: AppState = {
 		...refreshed,
-		preferences: structuredClone(preservedPreferences)
+		preferences: preservedPreferences
 	};
 
 	const validated = validateStateBoundsAndSchema(mergedCandidate, 'merge');
@@ -1718,7 +1878,7 @@ export function prepareKitchenBackupImport(options: {
 
 	const mergedState: AppState = {
 		...validated.state,
-		preferences: structuredClone(preservedPreferences)
+		preferences: preservedPreferences
 	};
 	return {
 		ok: true,

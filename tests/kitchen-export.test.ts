@@ -41,10 +41,11 @@ const exportRoute = await import('../src/routes/api/export/+server.ts');
 
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
 import type { AppState, User } from '../src/lib/types.ts';
+import { MAX_MENUS } from '../src/lib/state-schema.ts';
 
 const hookedSyncStatusSource = injectScriptHook(
 	readRepoFile('src/lib/components/SyncStatus.svelte'),
-	`\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; } });`,
+	`\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; }, setCoverReview: (v: boolean) => { coverReview = v; } });`,
 	'src/lib/components/SyncStatus.svelte'
 );
 const syncStatusServerJs = compileSvelteServer(
@@ -61,16 +62,50 @@ function renderSyncStatusHtml(props: {
 	conflicts: SyncConflict[];
 	error?: string;
 	review?: boolean;
+	coverReview?: boolean;
 	lastCheckedAt?: number | null;
 	revalidating?: boolean;
 	now?: number;
+	sessionExpired?: boolean;
+	coverSyncActive?: boolean;
+	coverSyncUploaded?: number;
+	coverSyncTotal?: number;
+	coverIssues?: Array<{
+		coverId: string;
+		recipeTitles: string[];
+		reason: string;
+		kind: 'upload-failed' | 'missing-local';
+		retryable: boolean;
+	}>;
+	retryCovers?: () => void;
 }): string {
 	const SyncStatusServer = loadSvelteServerComponent(
 		syncStatusServerJs,
 		{
 			'@lucide/svelte': iconProxy,
 			'#lib/focus.ts': defaultFocusStub,
-			'#lib/components/DisclosureButton.svelte': noopComponentModule
+			'#lib/components/DisclosureButton.svelte': loadSvelteServerComponent(
+				compileSvelteServer(
+					readRepoFile('src/lib/components/DisclosureButton.svelte'),
+					'src/lib/components/DisclosureButton.svelte'
+				),
+				{},
+				{},
+				'DisclosureButton.svelte'
+			)
+				? {
+						__esModule: true,
+						default: loadSvelteServerComponent(
+							compileSvelteServer(
+								readRepoFile('src/lib/components/DisclosureButton.svelte'),
+								'src/lib/components/DisclosureButton.svelte'
+							),
+							{},
+							{},
+							'DisclosureButton.svelte'
+						)
+					}
+				: noopComponentModule
 		},
 		{
 			Map,
@@ -79,13 +114,17 @@ function renderSyncStatusHtml(props: {
 			String,
 			Boolean,
 			RegExp,
-			__onSyncStatusInit: (api: { setReview: (v: boolean) => void }) => {
+			__onSyncStatusInit: (api: {
+				setReview: (v: boolean) => void;
+				setCoverReview: (v: boolean) => void;
+			}) => {
 				if (props.review) api.setReview(true);
+				if (props.coverReview) api.setCoverReview(true);
 			}
 		},
 		'SyncStatus.svelte'
 	);
-	const { review: _review, ...componentProps } = props;
+	const { review: _review, coverReview: _coverReview, ...componentProps } = props;
 	return render(SyncStatusServer, {
 		props: {
 			...componentProps,
@@ -2128,4 +2167,324 @@ test('GET /api/export and exportKitchenArchive embed referenced covers, merge ca
 	);
 	assert.equal(badCoverBytes.ok, false);
 	if (!badCoverBytes.ok) assert.equal(badCoverBytes.reason, 'invalid-state');
+});
+
+test('exportKitchenArchive preserves detachedHouseholds cover binaries in offline and account exports and restores them cleanly on import', async () => {
+	const { createHash } = await import('node:crypto');
+	const sharp = (await import('sharp')).default;
+	const detachedBytes = await sharp({
+		create: { width: 20, height: 20, channels: 3, background: '#9b2226' }
+	})
+		.jpeg()
+		.toBuffer();
+	const detachedCoverId = createHash('sha256').update(detachedBytes).digest('hex');
+	const detachedCoverBase64 = detachedBytes.toString('base64');
+	const signedInUser: User = {
+		id: 'u-detached-cover',
+		name: 'Alex',
+		email: 'alex@example.com',
+		householdId: 'hh-current'
+	};
+
+	const currentState = createNewUserState();
+	const detachedLocal = createNewUserState();
+	detachedLocal.recipes.push({
+		id: 'detached-cover-recipe',
+		title: 'Former Household Chili',
+		description: 'Hearty chili from a former household.',
+		cuisine: 'American',
+		time: 40,
+		servings: 4,
+		difficulty: 'Medium',
+		image: `/api/recipe-covers/${detachedCoverId}`,
+		ingredients: [{ name: 'black beans', quantity: 2, unit: 'cup' }],
+		steps: ['Simmer until thick.'],
+		tags: ['dinner'],
+		nutrition: {
+			calories: 380,
+			fat: 10,
+			saturatedFat: 2,
+			sodium: 420,
+			carbs: 52,
+			fiber: 14,
+			sugar: 6,
+			protein: 18
+		},
+		saved: true
+	});
+
+	const detachedEntry = {
+		userId: signedInUser.id,
+		householdId: 'hh-previous',
+		detachedAt: fixedNow.getTime(),
+		pending: {
+			userId: signedInUser.id,
+			householdId: 'hh-previous',
+			etag: '"prev-1"',
+			base: createNewUserState(),
+			local: detachedLocal,
+			updatedAt: fixedNow.getTime()
+		},
+		quarantined: []
+	};
+
+	const readCachedCovers = async (ids: string[]) =>
+		ids.includes(detachedCoverId) ? { [detachedCoverId]: detachedCoverBase64 } : {};
+
+	// 1. Offline export includes detached household cover binary.
+	const offlineArchive = await exportKitchenArchive({
+		state: currentState,
+		user: signedInUser,
+		online: false,
+		confirmed: true,
+		detachedHouseholds: [detachedEntry],
+		readCachedCovers,
+		now: fixedNow
+	});
+	assert.equal(offlineArchive.envelope.covers?.[detachedCoverId], detachedCoverBase64);
+
+	// 2. Online account export also includes detached household cover binary.
+	const onlineArchive = await exportKitchenArchive({
+		state: currentState,
+		user: signedInUser,
+		online: true,
+		confirmed: true,
+		detachedHouseholds: [detachedEntry],
+		fetchAccountExport: async () => ({
+			exportedAt: fixedNow.toISOString(),
+			user: signedInUser,
+			state: currentState,
+			covers: {}
+		}),
+		readCachedCovers,
+		now: fixedNow
+	});
+	assert.equal(onlineArchive.envelope.covers?.[detachedCoverId], detachedCoverBase64);
+
+	// 3. Parsing and preparing import folds detached recipe back and preserves its cover binary.
+	const parsed = parseKitchenBackupJson(onlineArchive.json);
+	assert.equal(parsed.ok, true);
+	if (!parsed.ok) return;
+	assert.equal(parsed.covers?.[detachedCoverId], detachedCoverBase64);
+	const prepared = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState: createNewUserState(),
+		backupState: parsed.state,
+		detachedHouseholds: parsed.detachedHouseholds,
+		now: fixedNow
+	});
+	assert.equal(prepared.ok, true);
+	if (!prepared.ok) return;
+	const restoredRecipe = prepared.state.recipes.find((r) => r.id === 'detached-cover-recipe');
+	assert.equal(restoredRecipe?.image, `/api/recipe-covers/${detachedCoverId}`);
+});
+
+test('SyncStatus renders Review cover uploads disclosure panel with affected recipes, failure reasons, and retry/backup controls', () => {
+	const kitchen = createNewUserState();
+	const issues = [
+		{
+			coverId: 'a'.repeat(64),
+			recipeTitles: ['Smoky Chili'],
+			reason: 'This household has reached its cover photo storage limit.',
+			kind: 'upload-failed' as const,
+			retryable: true
+		},
+		{
+			coverId: 'b'.repeat(64),
+			recipeTitles: ['Herb Focaccia'],
+			reason: 'Cover photo is missing on the server and is not available on this device.',
+			kind: 'missing-local' as const,
+			retryable: false
+		}
+	];
+
+	const collapsedHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		coverIssues: issues,
+		retryCovers: () => {}
+	});
+	assert.match(collapsedHtml, /2 recipe cover photos could not be synced\./);
+	assert.match(
+		collapsedHtml,
+		/aria-expanded="false"[^>]*>(?:<!---->)?Review cover uploads(?:<!---->)?<\/button>/
+	);
+	assert.doesNotMatch(collapsedHtml, /Smoky Chili/);
+
+	const expandedHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		coverReview: true,
+		coverIssues: issues,
+		retryCovers: () => {}
+	});
+	assert.match(expandedHtml, /aria-expanded="true"/);
+	assert.match(expandedHtml, /Review cover uploads/);
+	assert.match(expandedHtml, /Smoky Chili/);
+	assert.match(expandedHtml, /This household has reached its cover photo storage limit\./);
+	assert.match(expandedHtml, /Herb Focaccia/);
+	assert.match(expandedHtml, /Retry covers/);
+	assert.match(expandedHtml, /Back up my changes/);
+
+	// Session expiry hides cover review controls and panel.
+	const expiredHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		sessionExpired: true,
+		coverReview: true,
+		coverIssues: issues,
+		retryCovers: () => {}
+	});
+	assert.doesNotMatch(expiredHtml, /Review cover uploads/);
+	assert.doesNotMatch(expiredHtml, /Smoky Chili/);
+});
+
+test('mutating a parsed backup state forces replace-mode bounds validation again', () => {
+	const parsed = parseKitchenBackupJson(
+		JSON.stringify({
+			exportedAt: '2026-12-08T00:00:00.000Z',
+			source: 'guest',
+			hasPendingChanges: false,
+			state: createNewUserState()
+		})
+	);
+	assert.equal(parsed.ok, true);
+	if (!parsed.ok) return;
+
+	parsed.state.pantry.length = 1_001;
+	const prepared = prepareKitchenBackupImport({
+		mode: 'replace',
+		currentState: sanitizeKitchenState(createNewUserState()),
+		backupState: parsed.state
+	});
+	assert.equal(prepared.ok, false);
+	if (!prepared.ok) assert.equal(prepared.reason, 'oversized');
+});
+
+test('detached recovery preview reports locally included cover binaries', async () => {
+	const { buildBackupReplacePreview } = await import('../src/lib/kitchen-export.ts');
+	const coverId = 'a4'.repeat(32);
+	const coverBase64 = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+	const detachedState = createNewUserState();
+	detachedState.recipes[0].image = `/api/recipe-covers/${coverId}`;
+	const preview = buildBackupReplacePreview({
+		exportedAt: '2026-12-08T00:00:00.000Z',
+		state: createNewUserState(),
+		covers: { [coverId]: coverBase64 },
+		detachedHouseholds: [
+			{
+				userId: 'detached-cover-user',
+				householdId: 'detached-cover-home',
+				detachedAt: 1,
+				pending: {
+					userId: 'detached-cover-user',
+					householdId: 'detached-cover-home',
+					base: createNewUserState(),
+					local: detachedState,
+					etag: null,
+					updatedAt: 1
+				},
+				quarantined: []
+			}
+		]
+	});
+	assert.equal(preview.detachedCounts.covers, 1);
+	assert.match(preview.detachedSummary ?? '', /1 cover photo/);
+});
+
+test('menus round-trip through JSON backup export and merge/replace import', async () => {
+	const base = createNewUserState();
+	const stateWithMenu = {
+		...base,
+		menus: [
+			{
+				id: 'menu-backup-1',
+				name: 'Holiday Prep',
+				days: 2,
+				items: [
+					{ dayOffset: 0, slot: 'Dinner', recipeId: base.recipes[0]!.id, servings: 4 },
+					{ dayOffset: 1, slot: 'Lunch', note: 'Leftovers' }
+				]
+			}
+		]
+	};
+	const exported = await exportKitchenArchive({ state: stateWithMenu, user: null });
+	const parsed = parseKitchenBackupJson(exported.json);
+	assert.equal(parsed.ok, true);
+	if (!parsed.ok) return;
+	assert.deepEqual(parsed.state.menus, stateWithMenu.menus);
+
+	const replaced = prepareKitchenBackupImport({
+		mode: 'replace',
+		currentState: base,
+		backupState: parsed.state
+	});
+	assert.equal(replaced.ok, true);
+	if (!replaced.ok) return;
+	assert.deepEqual(replaced.state.menus, stateWithMenu.menus);
+
+	const liveWithExisting = {
+		...base,
+		menus: [
+			{
+				id: 'menu-live-1',
+				name: 'Live Menu',
+				days: 1,
+				items: [{ dayOffset: 0, slot: 'Breakfast', note: 'Oatmeal' }]
+			}
+		]
+	};
+	const merged = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState: liveWithExisting,
+		backupState: parsed.state
+	});
+	assert.equal(merged.ok, true);
+	if (!merged.ok) return;
+	assert.deepEqual(
+		merged.state.menus?.map((m) => m.id),
+		['menu-live-1', 'menu-backup-1']
+	);
+});
+
+test('backup merge rejects unique menus beyond the saved-menu limit', () => {
+	const currentState = createNewUserState();
+	currentState.menus = Array.from({ length: MAX_MENUS }, (_, index) => ({
+		id: `live-menu-${index}`,
+		name: `Live Menu ${index}`,
+		days: 1,
+		items: [{ dayOffset: 0, slot: 'Dinner', note: 'Soup' }]
+	}));
+	const backupState = createNewUserState();
+	backupState.menus = [
+		{
+			id: 'backup-menu-overflow',
+			name: 'Backup Menu',
+			days: 1,
+			items: [{ dayOffset: 0, slot: 'Dinner', note: 'Pasta' }]
+		}
+	];
+
+	const prepared = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState,
+		backupState
+	});
+	assert.equal(prepared.ok, false);
+	if (!prepared.ok) {
+		assert.equal(prepared.reason, 'oversized');
+		assert.match(prepared.error, /51 saved menus.*50-menu limit/i);
+	}
 });
