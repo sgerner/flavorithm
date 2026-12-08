@@ -1004,3 +1004,133 @@ test('save helpers defer sanitization until rollback fallback, cache it, and iso
 		ok: false
 	});
 });
+
+test('stageGeneratedRecipes captures effective preferences, omits conflicting candidates by default, and allows manual opt-in', () => {
+	const kitchen = createNewUserState();
+	const safeCandidate = makeRecipe('safe-1', {
+		title: 'Roasted Chickpea Bowl',
+		saved: false,
+		ingredients: [
+			{ name: 'chickpeas', quantity: 1, unit: 'can', note: 'drained and rinsed' },
+			{ name: 'olive oil', quantity: 2, unit: 'tbsp' }
+		]
+	});
+	const allergenCandidate = makeRecipe('conflict-1', {
+		title: 'Peanut Noodle Stir-Fry',
+		saved: false,
+		ingredients: [
+			{ name: 'rice noodles', quantity: 200, unit: 'g' },
+			{ name: 'peanut butter', quantity: 3, unit: 'tbsp' }
+		]
+	});
+	const dietCandidate = makeRecipe('conflict-2', {
+		title: 'Creamy Chicken Pasta',
+		saved: false,
+		ingredients: [
+			{ name: 'chicken breast', quantity: 1, unit: 'lb' },
+			{ name: 'pasta', quantity: 8, unit: 'oz' }
+		]
+	});
+
+	const staged = stageGeneratedRecipes([safeCandidate, allergenCandidate, dietCandidate], {
+		diet: 'vegetarian',
+		allergies: 'peanuts'
+	});
+	assert.equal(staged.reviewing, true);
+	assert.deepEqual(staged.preferences, { diet: 'vegetarian', allergies: 'peanuts' });
+	assert.deepEqual(staged.selectedIds, ['safe-1']);
+	assert.equal(staged.candidates.length, 3);
+
+	// Manual opt-in via checkbox toggle still works.
+	staged.selectedIds = toggleGeneratedCandidate(staged.selectedIds, 'conflict-1');
+	assert.deepEqual(staged.selectedIds, ['safe-1', 'conflict-1']);
+
+	const applied = applyGeneratedBatchSave(kitchen, staged, 'quick noodles');
+	const rolledBack = applied.rollback({ ...kitchen, recipes: applied.nextRecipes });
+	assert.equal(rolledBack.ok, true);
+	if (rolledBack.ok) {
+		assert.deepEqual(rolledBack.batch.preferences, { diet: 'vegetarian', allergies: 'peanuts' });
+		assert.deepEqual(rolledBack.batch.selectedIds, ['safe-1', 'conflict-1']);
+	}
+});
+
+test('applyApprovedNutrition validates requested snapshot via applyNutritionRefresh and rejects stale writes', () => {
+	const kitchen = createNewUserState();
+	const target = makeRecipe('r-sync', {
+		title: 'Sync Target',
+		servings: 2,
+		nutritionStale: true
+	});
+	kitchen.recipes = [target];
+	const requested = {
+		servings: target.servings,
+		ingredients: target.ingredients.map((item) => ({ ...item })),
+		nutrition: { ...target.nutrition },
+		nutritionStale: target.nutritionStale
+	};
+	const estimate: Recipe['nutrition'] = {
+		calories: 520,
+		fat: 16,
+		saturatedFat: 3,
+		sodium: 450,
+		carbs: 62,
+		fiber: 8,
+		sugar: 5,
+		protein: 26
+	};
+
+	// Matching live recipe succeeds
+	const okResult = applyApprovedNutrition(kitchen, 'r-sync', estimate, requested);
+	assert.deepEqual(okResult.updated.nutrition, estimate);
+	assert.equal(okResult.updated.nutritionStale, false);
+
+	// Diverged ingredients rejected with quantities-changed reason
+	const changedIngredientsKitchen = {
+		...kitchen,
+		recipes: [
+			{
+				...target,
+				nutritionStale: false,
+				ingredients: [...target.ingredients, { name: 'butter', quantity: 2, unit: 'tbsp' }]
+			}
+		]
+	};
+	assert.throws(
+		() =>
+			applyApprovedNutrition(changedIngredientsKitchen, 'r-sync', estimate, {
+				...requested,
+				nutritionStale: false
+			}),
+		(err: unknown) => {
+			const e = err as Error & { reason?: string; nextRecipes?: Recipe[] };
+			return (
+				e.reason === 'quantities-changed' &&
+				/Ingredients or servings changed/.test(e.message) &&
+				e.nextRecipes?.[0]?.nutritionStale === true
+			);
+		}
+	);
+
+	// Diverged servings rejected with quantities-changed reason
+	const changedServingsKitchen = {
+		...kitchen,
+		recipes: [{ ...target, servings: 6 }]
+	};
+	assert.throws(
+		() => applyApprovedNutrition(changedServingsKitchen, 'r-sync', estimate, requested),
+		/Ingredients or servings changed/
+	);
+
+	// Diverged nutrition rejected with nutrition-changed reason
+	const changedNutritionKitchen = {
+		...kitchen,
+		recipes: [{ ...target, nutrition: { ...target.nutrition, calories: 700 } }]
+	};
+	assert.throws(
+		() => applyApprovedNutrition(changedNutritionKitchen, 'r-sync', estimate, requested),
+		(err: unknown) => {
+			const e = err as Error & { reason?: string };
+			return e.reason === 'nutrition-changed' && /Nutrition changed/.test(e.message);
+		}
+	);
+});

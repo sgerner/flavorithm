@@ -1,15 +1,43 @@
+import { evaluateRecipeConflicts } from '#lib/discovery.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
-import { hasZeroNutrition, insertRecipes } from '#lib/recipe-collection.ts';
+import { applyNutritionRefresh, hasZeroNutrition, insertRecipes } from '#lib/recipe-collection.ts';
 import { parseNutritionEstimate } from '#lib/recipe-detail.ts';
 import {
 	createDraftBaseline,
 	isDraftNutritionStale,
 	type RecipeDraftBaseline
 } from '#lib/recipe-draft.ts';
-import type { AppState, Recipe } from '#lib/types.ts';
+import { extractRecipeUrlFromText } from '#lib/recipe-scraper.ts';
+import type { AppState, Preferences, Recipe } from '#lib/types.ts';
 
+export const MAX_IMPORT_URL_LENGTH = 2048;
 export const MAX_IMPORT_TEXT_LENGTH = 20_000;
 export const MAX_IMPORT_ADJUSTMENTS_LENGTH = 2_000;
+export const PENDING_IMPORT_CLIP_SESSION_KEY = 'flavorithm-pending-import-clip';
+export const INCOMING_IMPORT_QUERY_PARAMS = [
+	'url',
+	'text',
+	'title',
+	'recipe_import_url',
+	'import'
+] as const;
+
+/** Remove any pending external recipe clip from tab-scoped sessionStorage. */
+export function clearSessionImportClip(
+	sessionStorage: Pick<Storage, 'removeItem'> | null | undefined
+): void {
+	if (!sessionStorage) return;
+	try {
+		sessionStorage.removeItem(PENDING_IMPORT_CLIP_SESSION_KEY);
+	} catch {
+		// Ignore blocked or unavailable sessionStorage.
+	}
+}
+
+export type IncomingImportClip = {
+	url: string;
+	text: string;
+};
 
 export type ImportSession = {
 	url: string;
@@ -102,17 +130,128 @@ export type ReplacedImportSession = ImportSessionUndoHandle & {
 	) => { ok: true; session: ImportSession } | { ok: false };
 };
 
+export function parseIncomingImportParams(
+	searchParams: URLSearchParams
+): IncomingImportClip | null {
+	const rawUrl = searchParams.get('url')?.trim() ?? '';
+	const rawRecipeImportUrl = searchParams.get('recipe_import_url')?.trim() ?? '';
+	const rawImport = searchParams.get('import')?.trim() ?? '';
+	const rawText = searchParams.get('text')?.trim() ?? '';
+	const rawTitle = searchParams.get('title')?.trim() ?? '';
+
+	let url = '';
+	const noteParts: string[] = [];
+
+	const tryExtractSingleUrl = (
+		value: string
+	): { url: string; notes: string; rejected: boolean } => {
+		if (!value) return { url: '', notes: '', rejected: false };
+		const extracted = extractRecipeUrlFromText(value);
+		if (
+			extracted.urlCount === 1 &&
+			!extracted.hasUnsupportedScheme &&
+			extracted.url &&
+			extracted.url.length <= MAX_IMPORT_URL_LENGTH
+		) {
+			return { url: extracted.url, notes: extracted.notes, rejected: false };
+		}
+		return {
+			url: '',
+			notes: '',
+			rejected: extracted.hasUnsupportedScheme || extracted.urlCount > 0
+		};
+	};
+
+	const urlCandidates = [rawUrl, rawRecipeImportUrl, rawImport];
+	let importUsedAsUrl = false;
+	let importRejected = false;
+	for (let i = 0; i < urlCandidates.length; i += 1) {
+		const candidate = urlCandidates[i];
+		if (!candidate) continue;
+		const parsed = tryExtractSingleUrl(candidate);
+		if (parsed.url) {
+			if (!url) {
+				url = parsed.url;
+				if (parsed.notes) noteParts.push(parsed.notes);
+			}
+			if (i === 2) importUsedAsUrl = true;
+		} else if (i === 2) {
+			importRejected = parsed.rejected;
+		}
+	}
+
+	let textNotes = '';
+	if (rawText) {
+		const extractedText = extractRecipeUrlFromText(rawText);
+		if (
+			!url &&
+			extractedText.urlCount === 1 &&
+			!extractedText.hasUnsupportedScheme &&
+			extractedText.url &&
+			extractedText.url.length <= MAX_IMPORT_URL_LENGTH
+		) {
+			url = extractedText.url;
+			textNotes = extractedText.notes;
+		} else if (url && extractedText.url === url && !extractedText.hasUnsupportedScheme) {
+			textNotes = extractedText.notes;
+		} else if (!extractedText.hasUnsupportedScheme) {
+			textNotes = rawText;
+		}
+	} else if (rawImport && !importUsedAsUrl && !importRejected) {
+		textNotes = rawImport;
+	}
+
+	if (textNotes) {
+		noteParts.push(textNotes);
+	}
+
+	let combinedNotes = noteParts.filter(Boolean).join('\n').trim();
+	if (rawTitle) {
+		const normalizedTitle = rawTitle.toLowerCase();
+		const normalizedNotes = combinedNotes.toLowerCase();
+		if (!combinedNotes) {
+			combinedNotes = rawTitle;
+		} else if (!normalizedNotes.includes(normalizedTitle)) {
+			combinedNotes = `${rawTitle}\n${combinedNotes}`;
+		}
+	}
+
+	const text = combinedNotes.slice(0, MAX_IMPORT_TEXT_LENGTH);
+	if (!url && !text) return null;
+	return { url, text };
+}
+
+export function buildImportBookmarkletHref(origin: string | null | undefined): string {
+	const trimmed = typeof origin === 'string' ? origin.trim() : '';
+	if (!trimmed) return '';
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		return '';
+	}
+	if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || !parsed.host) {
+		return '';
+	}
+	const targetBase = JSON.stringify(`${parsed.protocol}//${parsed.host}/`).replace(
+		/[<>&\u2028\u2029]/g,
+		(char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`
+	);
+	return `javascript:(()=>{const u=new URL(${targetBase});u.searchParams.set("url",location.href);if(document.title)u.searchParams.set("title",document.title);const w=window.open(u.toString(),"_blank");if(w){try{w.opener=null}catch{}}else location.assign(u.toString())})();`;
+}
+
 export function replaceImportSessionWithUrl(
 	current: ImportSession,
 	url: string,
-	options?: { owner?: string }
+	options?: { owner?: string; text?: string }
 ): ReplacedImportSession {
 	invalidateImportSessionUndo(current);
-	const session: ImportSession = { ...emptyImportSession(), url };
+	const text = (options?.text ?? '').slice(0, MAX_IMPORT_TEXT_LENGTH);
+	const session: ImportSession = { ...emptyImportSession(), url, text };
 	const replacedContent =
 		hasUnsavedImportContent(current) &&
 		(current.url !== url ||
-			Boolean(current.text.trim()) ||
+			current.text.trim() !== text.trim() ||
 			Boolean(current.adjustments?.trim()) ||
 			Boolean(current.photo) ||
 			current.draft !== null ||
@@ -461,11 +600,19 @@ export function applyImportedRecipeSave(
 	};
 }
 
+export type GeneratedRecipeBatchPreferences = Pick<Preferences, 'diet' | 'allergies'>;
+
 export type GeneratedRecipeBatch = {
 	candidates: Recipe[];
 	selectedIds: string[];
 	reviewing: boolean;
+	preferences?: GeneratedRecipeBatchPreferences;
 };
+
+export type NutritionRefreshSnapshot = Pick<
+	Recipe,
+	'servings' | 'ingredients' | 'nutrition' | 'nutritionStale'
+>;
 
 export const emptyGeneratedBatch = (): GeneratedRecipeBatch => ({
 	candidates: [],
@@ -483,19 +630,42 @@ export function cloneGeneratedBatch(batch: GeneratedRecipeBatch): GeneratedRecip
 	return {
 		candidates,
 		selectedIds: batch.selectedIds.filter((id) => validIds.has(id)),
-		reviewing: Boolean(batch.reviewing && candidates.length > 0)
+		reviewing: Boolean(batch.reviewing && candidates.length > 0),
+		...(batch.preferences
+			? {
+					preferences: {
+						diet: batch.preferences.diet,
+						allergies: batch.preferences.allergies
+					}
+				}
+			: {})
 	};
 }
 
-export function stageGeneratedRecipes(recipes: Recipe[]): GeneratedRecipeBatch {
+export function stageGeneratedRecipes(
+	recipes: Recipe[],
+	preferences?: GeneratedRecipeBatchPreferences
+): GeneratedRecipeBatch {
+	const batchPreferences: GeneratedRecipeBatchPreferences | undefined = preferences
+		? {
+				diet: preferences.diet,
+				allergies: preferences.allergies
+			}
+		: undefined;
 	const candidates = deepClone(recipes).map((recipe) => ({
 		...recipe,
 		provenance: recipe.provenance ?? ('ai-generated' as const)
 	}));
+	const selectedIds = candidates
+		.filter((recipe) =>
+			batchPreferences ? !evaluateRecipeConflicts(recipe, batchPreferences).hasConflict : true
+		)
+		.map((recipe) => recipe.id);
 	return {
 		candidates,
-		selectedIds: candidates.map((recipe) => recipe.id),
-		reviewing: candidates.length > 0
+		selectedIds,
+		reviewing: candidates.length > 0,
+		...(batchPreferences ? { preferences: batchPreferences } : {})
 	};
 }
 
@@ -563,7 +733,8 @@ export function applyGeneratedBatchSave(
 export function applyApprovedNutrition(
 	kitchen: AppState,
 	recipeId: string,
-	nutrition: unknown
+	nutrition: unknown,
+	requested?: NutritionRefreshSnapshot
 ): {
 	updated: Recipe;
 	nextRecipes: Recipe[];
@@ -580,14 +751,42 @@ export function applyApprovedNutrition(
 	if (targetIndex < 0) {
 		throw new Error('Could not find that recipe in your kitchen.');
 	}
-	const previousKitchen = deepClone(kitchen);
-	const updated: Recipe = {
-		...deepClone(kitchen.recipes[targetIndex]),
-		nutrition: { ...validated },
-		nutritionStale: false
-	};
 	const nextRecipes = kitchen.recipes.slice();
-	nextRecipes[targetIndex] = updated;
+	let updated: Recipe;
+	if (requested) {
+		const refreshed = applyNutritionRefresh(
+			[deepClone(kitchen.recipes[targetIndex])],
+			recipeId,
+			requested,
+			validated
+		);
+		if (!refreshed) {
+			throw new Error('Could not find that recipe in your kitchen.');
+		}
+		if (!refreshed.applied) {
+			const message =
+				refreshed.reason === 'nutrition-changed'
+					? 'Nutrition changed while reviewing. Kept newer nutrition values.'
+					: 'Ingredients or servings changed while reviewing. Refresh nutrition again.';
+			if (refreshed.reason === 'quantities-changed') {
+				nextRecipes[targetIndex] = refreshed.recipes[0];
+			}
+			throw Object.assign(new Error(message), {
+				reason: refreshed.reason,
+				nextRecipes
+			});
+		}
+		updated = refreshed.recipes[0];
+		nextRecipes[targetIndex] = updated;
+	} else {
+		updated = {
+			...deepClone(kitchen.recipes[targetIndex]),
+			nutrition: { ...validated },
+			nutritionStale: false
+		};
+		nextRecipes[targetIndex] = updated;
+	}
+	const previousKitchen = deepClone(kitchen);
 	const nextState: AppState = { ...previousKitchen, recipes: nextRecipes };
 	const guard = createKitchenRollbackGuard(nextState);
 	return {

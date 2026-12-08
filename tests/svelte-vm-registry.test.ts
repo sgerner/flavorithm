@@ -43,7 +43,7 @@ function extractRuntimeImportsFromSvelte(
 				const clause = node.importClause;
 				if (!clause) {
 					specifiers.add(node.moduleSpecifier.text);
-				} else if (!clause.isTypeOnly) {
+				} else if (clause.phaseModifier !== ts.SyntaxKind.TypeKeyword) {
 					const hasDefault = Boolean(clause.name);
 					let hasValueNamedBinding = false;
 					if (clause.namedBindings) {

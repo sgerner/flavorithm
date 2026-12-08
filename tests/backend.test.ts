@@ -989,14 +989,6 @@ test('local profile updates validate passwords on email changes, revoke other se
 		() => backend.updateAccountProfile(ssoUser.id, { name: 'Attempted Local Edit' }),
 		{ status: 403 }
 	);
-	await assert.rejects(
-		() => backend.resetLocalUserPassword('sso-profile@example.com', 'operator secure password'),
-		{ status: 403 }
-	);
-	await assert.rejects(
-		() => backend.resetLocalUserPassword('unknown@example.com', 'operator secure password'),
-		{ status: 404 }
-	);
 });
 
 test('concurrent password changes and concurrent email changes each allow exactly one winner', async () => {
@@ -1365,4 +1357,47 @@ test('deriveScrypt caps concurrent scrypt jobs at two in FIFO order and releases
 	assert.ok(completionOrder.indexOf(1) < completionOrder.indexOf(7));
 	const followUp = await backend.loginUser(target.user.email, 'queue target password');
 	assert.equal(followUp.user.id, target.user.id);
+});
+
+test('saved menus persist in shared household state across two household members', async () => {
+	const owner = await backend.registerUser(
+		'Menu Owner',
+		'menu-owner@example.com',
+		'correct horse battery'
+	);
+	const member = await backend.registerUser(
+		'Menu Member',
+		'menu-member@example.com',
+		'another secure password'
+	);
+	const invite = backend.createHouseholdInvite(owner.user);
+	const joinedMember = backend.joinHousehold(member.user, invite.inviteCode);
+
+	const initial = backend.getState(owner.user);
+	assert.ok(initial);
+	const etag = backend.getStateEtag(owner.user);
+
+	const nextState = {
+		...initial,
+		menus: [
+			{
+				id: 'household-menu-1',
+				name: 'Weeknight Favorites',
+				days: 3,
+				items: [
+					{ dayOffset: 0, slot: 'Dinner', recipeId: initial.recipes[0]!.id, servings: 4 },
+					{ dayOffset: 2, slot: 'Lunch', note: 'Leftovers' }
+				]
+			}
+		]
+	};
+	const saved = backend.saveStateWithEtag(owner.user, nextState, {
+		ifMatch: etag,
+		ifNoneMatch: null
+	});
+	assert.deepEqual(saved.state.menus, nextState.menus);
+
+	const memberLoaded = backend.getState(joinedMember);
+	assert.ok(memberLoaded);
+	assert.deepEqual(memberLoaded.menus, nextState.menus);
 });

@@ -17,6 +17,9 @@
 		viewKey,
 		returnFocus,
 		fallbackFocus,
+		initialScrollTop,
+		onscroll,
+		dialogElement = $bindable<HTMLElement | null>(null),
 		header,
 		children
 	}: {
@@ -31,9 +34,51 @@
 		viewKey?: string;
 		returnFocus?: FocusTrapOptions['returnFocus'];
 		fallbackFocus?: FocusTrapOptions['fallbackFocus'];
+		initialScrollTop?: number;
+		onscroll?: (scrollTop: number) => void;
+		dialogElement?: HTMLElement | null;
 		header?: Snippet;
 		children: Snippet;
 	} = $props();
+
+	function dialogScrollLifecycle(node: HTMLElement, targetScrollTop: number | undefined) {
+		dialogElement = node;
+		let rafId: number | null = null;
+		const restoreScroll = (value: number | undefined) => {
+			if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return;
+			const target = Math.max(0, Math.round(value));
+			node.scrollTop = target;
+			if (typeof requestAnimationFrame === 'function') {
+				if (rafId !== null) cancelAnimationFrame(rafId);
+				rafId = requestAnimationFrame(() => {
+					rafId = null;
+					if (node.isConnected && Math.abs(node.scrollTop - target) > 1) {
+						node.scrollTop = target;
+					}
+				});
+			}
+		};
+		restoreScroll(targetScrollTop);
+		const handleScroll = () => {
+			onscroll?.(node.scrollTop);
+		};
+		node.addEventListener('scroll', handleScroll, { passive: true });
+		return {
+			update(nextScrollTop: number | undefined) {
+				if (nextScrollTop !== targetScrollTop) {
+					targetScrollTop = nextScrollTop;
+					restoreScroll(nextScrollTop);
+				}
+			},
+			destroy() {
+				if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+					cancelAnimationFrame(rafId);
+				}
+				node.removeEventListener('scroll', handleScroll);
+				if (dialogElement === node) dialogElement = null;
+			}
+		};
+	}
 
 	type ModalLifecycleHost = HTMLElement & {
 		__modalClosing?: boolean;
@@ -95,6 +140,7 @@
 		class={dialogClass}
 		data-modal-dialog
 		use:dialogOutroLifecycle
+		use:dialogScrollLifecycle={initialScrollTop}
 		use:focusTrap={{ key: viewKey, returnFocus, fallbackFocus }}
 		role="dialog"
 		aria-modal="true"

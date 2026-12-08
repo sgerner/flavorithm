@@ -1290,43 +1290,6 @@ export async function updateAccountProfile(
 	}
 }
 
-export async function resetLocalUserPassword(
-	emailInput: string,
-	password: string
-): Promise<{ email: string }> {
-	assertPasswordLength(password, 'Password must be between 10 and 128 characters long');
-	const email = emailInput.trim().toLowerCase();
-	if (!email || email.length > 254 || !z.email().safeParse(email).success) {
-		throw new ApiError(400, 'Please provide a valid email address');
-	}
-	const existing = db
-		.prepare('SELECT id, email, sso_only FROM users WHERE email = ? COLLATE NOCASE')
-		.get(email) as { id: string; email: string; sso_only: number } | undefined;
-	if (!existing) throw new ApiError(404, `No account found for ${email}`);
-	if (existing.sso_only) {
-		throw new ApiError(403, 'Local password reset is unavailable for organization accounts.');
-	}
-	const passwordHash = await passwordDigest(password);
-
-	db.exec('BEGIN IMMEDIATE');
-	try {
-		const current = db
-			.prepare('SELECT id, email, sso_only FROM users WHERE id = ?')
-			.get(existing.id) as { id: string; email: string; sso_only: number } | undefined;
-		if (!current) throw new ApiError(404, `No account found for ${email}`);
-		if (current.sso_only) {
-			throw new ApiError(403, 'Local password reset is unavailable for organization accounts.');
-		}
-		db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, current.id);
-		revokeUserSessionsAndPasswordResets(current.id);
-		db.exec('COMMIT');
-		return { email: current.email };
-	} catch (error) {
-		db.exec('ROLLBACK');
-		throw error;
-	}
-}
-
 function escapeHtml(value: string): string {
 	return value
 		.replaceAll('&', '&amp;')
@@ -1690,6 +1653,7 @@ export function saveStateWithEtag(
 		const hasDismissedShopping =
 			canonical.dismissedShopping !== undefined &&
 			Object.keys(canonical.dismissedShopping).length > 0;
+		const hasMenus = canonical.menus !== undefined && canonical.menus.length > 0;
 		rawRatings.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 		const ratings: Record<string, number> = Object.fromEntries(rawRatings);
 		const shared = {
@@ -1697,7 +1661,8 @@ export function saveStateWithEtag(
 			recipes: sharedRecipes,
 			meals: stateWithoutPreferences.meals,
 			shopping: stateWithoutPreferences.shopping,
-			...(hasDismissedShopping ? { dismissedShopping: canonical.dismissedShopping } : {})
+			...(hasDismissedShopping ? { dismissedShopping: canonical.dismissedShopping } : {}),
+			...(hasMenus ? { menus: canonical.menus } : {})
 		};
 		const sanitizedPreferences = preferencesValidated
 			? preferences
@@ -1746,8 +1711,10 @@ export function saveStateWithEtag(
 				? 1
 				: snapshot.preferences_version + (Number(preferencesResult.changes) > 0 ? 1 : 0);
 		db.exec('COMMIT');
+		const savedCanonical = { ...canonical };
+		if (!hasMenus) delete savedCanonical.menus;
 		return {
-			state: { ...canonical, preferences: personalPreferences },
+			state: { ...savedCanonical, preferences: personalPreferences },
 			etag: formatStateEtag(user.householdId, user.id, nextHouseholdVersion, nextPreferencesVersion)
 		};
 	} catch (error) {
@@ -1875,6 +1842,7 @@ function isPopulatedHousehold(householdId: string): boolean {
 		if ((shared.meals?.length ?? 0) > 0) return true;
 		if ((shared.shopping?.length ?? 0) > 0) return true;
 		if (shared.dismissedShopping && Object.keys(shared.dismissedShopping).length > 0) return true;
+		if ((shared.menus?.length ?? 0) > 0) return true;
 		for (const recipe of shared.recipes ?? []) {
 			if (recipe.saved) return true;
 			const starter = starterRecipesById.get(recipe.id);

@@ -172,6 +172,32 @@ test('teardownToGuestKitchen clears AI and sync state while preserving custom gu
 	assert.equal(values.has('flavorithm-last-account'), false);
 	assert.equal(guest.showStarter, false);
 	assert.deepEqual(guest.kitchen.pantry, custom.pantry);
+
+	let coversCleared = 0;
+	teardownToGuestKitchen({
+		storage: memoryStorage(new Map()),
+		clearCachedCovers: () => {
+			coversCleared += 1;
+		}
+	});
+	assert.equal(coversCleared, 1);
+
+	let preservedClears = 0;
+	teardownToGuestKitchen({
+		storage: memoryStorage(new Map()),
+		preserveCachedCovers: true,
+		clearCachedCovers: () => {
+			preservedClears += 1;
+		}
+	});
+	assert.equal(preservedClears, 0);
+
+	assert.doesNotThrow(() =>
+		teardownToGuestKitchen({
+			storage: memoryStorage(new Map()),
+			clearCachedCovers: () => Promise.reject(new Error('IndexedDB blocked'))
+		})
+	);
 });
 
 test('restoreExpiredSessionAccount only restores cached accounts that have unsynced journal deltas', () => {
@@ -1829,4 +1855,26 @@ test('sanitizeKitchenState avoids quadratic Object.keys allocations on multi-sco
 	assert.ok(sanitized.dismissedShopping);
 	assert.equal(Object.keys(sanitized.dismissedShopping).length, 10);
 	assert.equal(Object.keys(sanitized.dismissedShopping['scope-9']).length, 500);
+});
+
+test('sanitizeKitchenState preserves valid menus, deduplicates ids, and enforces 50-menu and 42-item caps', () => {
+	const base = createInitialState();
+	const manyItems = Array.from({ length: 50 }, (_, index) => ({
+		dayOffset: index % 7,
+		slot: 'Dinner',
+		note: `Dish ${index + 1}`
+	}));
+	const rawMenus = Array.from({ length: 55 }, (_, index) => ({
+		id: index === 1 ? 'menu-0' : `menu-${index}`,
+		name: `  Menu ${index}  `,
+		days: 5,
+		items: index === 0 ? manyItems : [{ dayOffset: 0, slot: 'Lunch', note: 'Soup' }]
+	}));
+	const sanitized = sanitizeKitchenState({ ...base, menus: rawMenus });
+	assert.ok(sanitized.menus);
+	assert.equal(sanitized.menus.length, 50);
+	assert.equal(sanitized.menus[0]?.name, 'Menu 0');
+	assert.equal(sanitized.menus[0]?.items.length, 42);
+	assert.equal(new Set(sanitized.menus.map((m) => m.id)).size, 50);
+	assert.ok(validateAppState(sanitized));
 });
