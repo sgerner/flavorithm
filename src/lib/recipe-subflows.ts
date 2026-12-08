@@ -1,3 +1,4 @@
+import { reconcileCompletedSteps } from '#lib/cooking-session.ts';
 import { hasZeroNutrition } from '#lib/recipe-collection.ts';
 import { isValidServings } from '#lib/recipe-draft.ts';
 import type { AppState, Meal, Recipe } from '#lib/types.ts';
@@ -128,7 +129,8 @@ export function cancelEditSavedRecipe(selectedId: string | null): {
 export function applyEditedRecipe(
 	recipes: Recipe[],
 	selectedId: string | null,
-	updated: Recipe
+	updated: Recipe,
+	completedSteps?: readonly number[]
 ): {
 	recipes: Recipe[];
 	selectedId: string | null;
@@ -136,6 +138,7 @@ export function applyEditedRecipe(
 	editingRecipeMode: 'edit';
 	saved: Recipe | null;
 	nutritionNeedsRefresh: boolean;
+	completedSteps: number[];
 } {
 	const previous = recipes.find((item) => item.id === updated.id);
 	if (!previous) {
@@ -145,7 +148,8 @@ export function applyEditedRecipe(
 			editingRecipe: null,
 			editingRecipeMode: 'edit',
 			saved: null,
-			nutritionNeedsRefresh: false
+			nutritionNeedsRefresh: false,
+			completedSteps: completedSteps ? [...completedSteps] : []
 		};
 	}
 	const nutritionNeedsRefresh =
@@ -171,7 +175,8 @@ export function applyEditedRecipe(
 		editingRecipe: null,
 		editingRecipeMode: 'edit',
 		saved,
-		nutritionNeedsRefresh
+		nutritionNeedsRefresh,
+		completedSteps: reconcileCompletedSteps(previous.steps, saved.steps, completedSteps ?? [])
 	};
 }
 
