@@ -230,14 +230,6 @@ jobs:
               kill "$server_pid" >/dev/null 2>&1 || true
               wait "$server_pid" 2>/dev/null || true
             fi
-            docker run --rm \
-              --cap-drop ALL \
-              --cap-add DAC_OVERRIDE \
-              --cap-add FOWNER \
-              --security-opt no-new-privileges:true \
-              -v "$work_dir:/cleanup" \
-              flavorithm-updater:ci \
-              /bin/sh -eu -c 'find /cleanup -mindepth 1 -maxdepth 1 -exec rm -rf {} +' >/dev/null 2>&1 || true
             rm -rf "$work_dir"
           }
           trap cleanup EXIT
@@ -245,12 +237,11 @@ jobs:
           docker run --rm \
             --init \
             --read-only \
-            --tmpfs /tmp:rw,noexec,nosuid,size=32m \
-            --tmpfs /root/.docker:rw,noexec,nosuid,size=32m,mode=0700 \
+            --tmpfs /tmp:rw,noexec,nosuid,size=32m,mode=1777 \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             flavorithm-updater:ci \
-            /bin/sh -eu -c 'docker --version && docker compose version && git --version && curl --version | head -n 1 && jq --version'
+            /bin/sh -eu -c 'docker --version && docker compose version && git --version && curl --version | head -n 1 && jq --version && setpriv --version'
 
           mkdir -p "$work_dir/origin.git" "$work_dir/seed/deploy/skynet" "$work_dir/state" "$work_dir/mock-bin" "$work_dir/mock-state"
           git init --bare --initial-branch=main "$work_dir/origin.git" >/dev/null
@@ -260,6 +251,8 @@ jobs:
           cp compose.yml "$work_dir/seed/compose.yml"
           cp deploy/skynet/compose.override.yml "$work_dir/seed/deploy/skynet/compose.override.yml"
           cp deploy/skynet/Dockerfile.updater "$work_dir/seed/deploy/skynet/Dockerfile.updater"
+          cp deploy/skynet/updater-entrypoint.sh "$work_dir/seed/deploy/skynet/updater-entrypoint.sh"
+          chmod 0755 "$work_dir/seed/deploy/skynet/updater-entrypoint.sh"
           cp deploy/skynet/update.sh "$work_dir/seed/deploy/skynet/update.sh"
           chmod 0755 "$work_dir/seed/deploy/skynet/update.sh"
           printf 'v1\n' > "$work_dir/seed/release.txt"
@@ -399,11 +392,11 @@ jobs:
               --init \
               --network host \
               --read-only \
-              --tmpfs /tmp:rw,noexec,nosuid,size=32m \
-              --tmpfs /root/.docker:rw,noexec,nosuid,size=32m,mode=0700 \
+              --tmpfs /tmp:rw,noexec,nosuid,size=32m,mode=1777 \
               --cap-drop ALL \
-              --cap-add DAC_OVERRIDE \
-              --cap-add FOWNER \
+              --cap-add CHOWN \
+              --cap-add SETGID \
+              --cap-add SETUID \
               --security-opt no-new-privileges:true \
               -w /app \
               -v "$work_dir/app:/app" \
@@ -435,17 +428,14 @@ jobs:
           printf '%s\n' "$updater_output"
           printf '%s\n' "$updater_output" | grep -Fq "[flavorithm-updater] Deploying verified commit $target_sha (last successful deploy: $initial_sha)."
           printf '%s\n' "$updater_output" | grep -Fq "[flavorithm-updater] Flavorithm updated successfully ($target_sha)."
-          [ "$(git -C "$work_dir/app" -c safe.directory="$work_dir/app" rev-parse HEAD)" = "$target_sha" ]
-          deployed_state="$(
-            docker run --rm \
-              --cap-drop ALL \
-              --cap-add DAC_OVERRIDE \
-              --security-opt no-new-privileges:true \
-              -v "$work_dir/state:/state:ro" \
-              flavorithm-updater:ci \
-              /bin/sh -eu -c 'test ! -e /state/rollback-pending && test ! -e /state/failed-sha && cat /state/deployed-state'
-          )"
+          [ "$(git -C "$work_dir/app" rev-parse HEAD)" = "$target_sha" ]
+          git -C "$work_dir/app" fetch --no-tags "$work_dir/origin.git" main >/dev/null 2>&1
+          test ! -e "$work_dir/state/rollback-pending"
+          test ! -e "$work_dir/state/failed-sha"
+          [ "$(stat -c '%a' "$work_dir/state/deployed-state")" = "644" ]
+          deployed_state="$(cat "$work_dir/state/deployed-state")"
           [ "$deployed_state" = "$(printf '%s\n%s' "$target_sha" "$next_image")" ]
+          [ -z "$(find "$work_dir/app" "$work_dir/state" -user 0 -print)" ]
           grep -Fq 'compose -p flavorithm -f /app/compose.yml -f /app/deploy/skynet/compose.override.yml config --quiet' "$work_dir/mock-state/docker.log"
           grep -Fq 'compose -p flavorithm -f /app/compose.yml -f /app/deploy/skynet/compose.override.yml build --pull flavorithm' "$work_dir/mock-state/docker.log"
           grep -Fq 'compose -p flavorithm -f /app/compose.yml -f /app/deploy/skynet/compose.override.yml up -d --no-deps flavorithm' "$work_dir/mock-state/docker.log"
