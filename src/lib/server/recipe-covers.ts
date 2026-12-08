@@ -2,7 +2,7 @@ import sharp from 'sharp';
 import { createHash } from 'node:crypto';
 import { IDENTITY_MISMATCH_CODE, IDENTITY_MISMATCH_MESSAGE } from '../identity-headers.ts';
 import { ApiError, getDatabase } from './db.ts';
-import { COVER_PATH, MAX_COVER_BYTES } from '../domain.ts';
+import { COVER_PATH, MAX_COVER_BYTES, MAX_RECIPES } from '../domain.ts';
 import type { AppState } from '../types.ts';
 
 const COVER_ID_PATTERN = /^[a-f0-9]{64}$/;
@@ -138,6 +138,52 @@ export function readCover(householdId: string, id: string): Uint8Array | undefin
 		.prepare('SELECT bytes FROM recipe_covers WHERE household_id = ? AND id = ?')
 		.get(householdId, id) as { bytes: Uint8Array } | undefined;
 	return row?.bytes;
+}
+
+/**
+ * Return the subset of validated 64-character hex cover IDs that are not stored in
+ * `recipe_covers` for `householdId`, preserving input order and deduplicating entries.
+ */
+export function findMissingCoverIds(
+	householdId: string,
+	rawIds: readonly unknown[],
+	userId?: string
+): string[] {
+	if (!Array.isArray(rawIds)) {
+		throw new ApiError(400, 'Cover photo identifiers must be an array.');
+	}
+	if (rawIds.length > MAX_RECIPES) {
+		throw new ApiError(400, `Cannot check more than ${MAX_RECIPES} cover photos at once.`);
+	}
+	const uniqueIds: string[] = [];
+	const seen = new Set<string>();
+	for (const raw of rawIds) {
+		if (typeof raw !== 'string' || !COVER_ID_PATTERN.test(raw)) {
+			throw new ApiError(400, 'Invalid cover photo identifier.');
+		}
+		if (!seen.has(raw)) {
+			seen.add(raw);
+			uniqueIds.push(raw);
+		}
+	}
+	if (userId !== undefined) {
+		const member = db.prepare('SELECT household_id FROM users WHERE id = ?').get(userId) as
+			{ household_id: string } | undefined;
+		if (!member || member.household_id !== householdId) {
+			throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
+		}
+	}
+	const household = db.prepare('SELECT 1 FROM households WHERE id = ?').get(householdId);
+	if (!household) {
+		throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
+	}
+	if (uniqueIds.length === 0) return [];
+	const placeholders = uniqueIds.map(() => '?').join(', ');
+	const rows = db
+		.prepare(`SELECT id FROM recipe_covers WHERE household_id = ? AND id IN (${placeholders})`)
+		.all(householdId, ...uniqueIds) as Array<{ id: string }>;
+	const present = new Set(rows.map((row) => row.id));
+	return uniqueIds.filter((id) => !present.has(id));
 }
 
 /**

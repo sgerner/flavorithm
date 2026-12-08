@@ -18,6 +18,7 @@ import * as butlerMod from '../../src/lib/butler.ts';
 import * as clientSyncMod from '../../src/lib/client-sync.ts';
 import * as clientWorkflowsMod from '../../src/lib/client-workflows.ts';
 import * as coverCacheMod from '../../src/lib/cover-cache.ts';
+import * as coverSyncMod from '../../src/lib/cover-sync.ts';
 import * as coverUploadMod from '../../src/lib/cover-upload.ts';
 import * as dataMod from '../../src/lib/data.ts';
 import * as discoveryMod from '../../src/lib/discovery.ts';
@@ -440,6 +441,7 @@ export const PAGE_MODULE_SPECIFIERS = [
 	'#lib/client-sync.ts',
 	'#lib/client-workflows.ts',
 	'#lib/cover-cache.ts',
+	'#lib/cover-sync.ts',
 	'#lib/cover-upload.ts',
 	'#lib/data.ts',
 	'#lib/discovery.ts',
@@ -508,6 +510,7 @@ export function createPageModulePreset(
 		'#lib/client-sync.ts': clientSyncMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
 		'#lib/cover-cache.ts': coverCacheMod,
+		'#lib/cover-sync.ts': coverSyncMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/data.ts': dataMod,
 		'#lib/discovery.ts': discoveryMod,

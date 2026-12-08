@@ -1,4 +1,5 @@
 import { HOST_CONNECTION_ID } from './ai-connections.ts';
+import { clearCachedCovers } from './cover-cache.ts';
 import { createInitialState, defaultPreferences, themes } from './data.ts';
 import { backfillSampleData } from './kitchen-workflows.ts';
 import { readPendingJournal } from './offline-sync.ts';
@@ -149,8 +150,10 @@ export function restoreGuestKitchen(storage: StorageLike): {
 export function teardownToGuestKitchen(options: {
 	storage: StorageLike;
 	preserveLastAccount?: boolean;
+	preserveCachedCovers?: boolean;
 	clearSyncContext?: () => void;
 	clearAIConnectionState?: () => void;
+	clearCachedCovers?: () => void | Promise<void>;
 }): {
 	kitchen: AppState;
 	showStarter: boolean;
@@ -158,6 +161,14 @@ export function teardownToGuestKitchen(options: {
 	const guest = restoreGuestKitchen(options.storage);
 	options.clearAIConnectionState?.();
 	options.clearSyncContext?.();
+	if (!options.preserveCachedCovers) {
+		const clearCovers = options.clearCachedCovers ?? clearCachedCovers;
+		try {
+			void Promise.resolve(clearCovers()).catch(() => {});
+		} catch {
+			// Restricted storage or IndexedDB failures must not block guest teardown.
+		}
+	}
 	if (!options.preserveLastAccount) {
 		try {
 			options.storage.removeItem('flavorithm-last-account');
@@ -831,13 +842,33 @@ function sanitizeMenus(value: unknown): MealMenu[] | undefined {
 	return menus.length > 0 ? menus : undefined;
 }
 
+const SANITIZED_KITCHEN_SNAPSHOTS = new WeakMap<AppState, string>();
+
+function kitchenStateFingerprint(value: AppState): string | null {
+	try {
+		return JSON.stringify(value);
+	} catch {
+		return null;
+	}
+}
+
+export function isSanitizedKitchenState(value: AppState): boolean {
+	const fingerprint = kitchenStateFingerprint(value);
+	return fingerprint !== null && SANITIZED_KITCHEN_SNAPSHOTS.get(value) === fingerprint;
+}
+
 /** Clamp a guest or client kitchen snapshot to match server persistence bounds. */
 export function sanitizeKitchenState(value: unknown): AppState {
-	if (!isRecord(value)) return createInitialState();
+	if (!isRecord(value)) {
+		const initial = createInitialState();
+		const fingerprint = kitchenStateFingerprint(initial);
+		if (fingerprint !== null) SANITIZED_KITCHEN_SNAPSHOTS.set(initial, fingerprint);
+		return initial;
+	}
 	const defaults = createInitialState();
 	const dismissedShopping = sanitizeDismissedShopping(value.dismissedShopping);
 	const menus = sanitizeMenus(value.menus);
-	return {
+	const sanitized: AppState = {
 		pantry: sanitizePantry(value.pantry, defaults.pantry),
 		recipes: sanitizeRecipes(value.recipes, defaults.recipes),
 		meals: sanitizeMeals(value.meals, defaults.meals),
@@ -846,4 +877,7 @@ export function sanitizeKitchenState(value: unknown): AppState {
 		...(menus !== undefined ? { menus } : {}),
 		preferences: sanitizePreferences(value.preferences, defaultPreferences)
 	};
+	const fingerprint = kitchenStateFingerprint(sanitized);
+	if (fingerprint !== null) SANITIZED_KITCHEN_SNAPSHOTS.set(sanitized, fingerprint);
+	return sanitized;
 }

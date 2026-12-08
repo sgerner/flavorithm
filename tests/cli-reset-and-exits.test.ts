@@ -19,6 +19,7 @@ import * as syncMod from '../src/lib/client-sync.ts';
 import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
 import { RESET_TOKEN_SESSION_KEY } from '../src/lib/client-workflows.ts';
 import * as coverCacheMod from '../src/lib/cover-cache.ts';
+import * as coverSyncMod from '../src/lib/cover-sync.ts';
 import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
@@ -232,6 +233,7 @@ function compileServerModule(
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/cover-cache.ts': coverCacheMod,
+		'#lib/cover-sync.ts': coverSyncMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {
@@ -523,6 +525,7 @@ function mountClientPage(options: {
 		'@lucide/svelte': iconProxy,
 		'#lib/aria-labels.ts': ariaLabelsMod,
 		'#lib/cover-cache.ts': coverCacheMod,
+		'#lib/cover-sync.ts': coverSyncMod,
 		'#lib/cover-upload.ts': coverUploadMod,
 		'#lib/recipe-cover.ts': coverMod,
 		'#lib/focus.ts': {

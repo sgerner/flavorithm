@@ -19,8 +19,8 @@ import {
 	canonicalEqual,
 	captureJournalWriterRefs,
 	clearPendingJournalRecords,
-	cloneSnapshot,
-	composePendingKitchenJournal,
+	cloneKitchenValue,
+	composePendingKitchenJournalForSync,
 	filterUnfoldedJournalRecords,
 	isKitchenState,
 	jsonEqual,
@@ -2340,7 +2340,7 @@ test('leftover folded ancestors compose without concurrentPantryQuantity conflic
 		filterUnfoldedJournalRecords([ancestor, compacted]).map((item) => item.writerId),
 		['a-compacted']
 	);
-	const composed = composePendingKitchenJournal([ancestor, compacted]);
+	const composed = composePendingKitchenJournalForSync([ancestor, compacted]);
 	assert.ok(composed);
 	assert.equal(composed.conflicts.length, 0);
 	assert.equal(composed.local.pantry.find((item) => item.id === 'flour')?.quantity, 3);
@@ -2364,7 +2364,7 @@ test('leftover folded ancestors compose without concurrentPantryQuantity conflic
 	);
 });
 
-test('composePendingKitchenJournal and mergePendingKitchenJournal share orphaned-meal protection across cross-tab recipe deletion', () => {
+test('composePendingKitchenJournalForSync and mergePendingKitchenJournal share orphaned-meal protection across cross-tab recipe deletion', () => {
 	const base = createNewUserState();
 	const deletedRecipe = structuredClone(base);
 	deletedRecipe.recipes.shift();
@@ -2382,7 +2382,7 @@ test('composePendingKitchenJournal and mergePendingKitchenJournal share orphaned
 		journalRecord('tab-delete', base, deletedRecipe, 10),
 		journalRecord('tab-plan', base, plannedMeal, 20)
 	];
-	const composed = composePendingKitchenJournal(records);
+	const composed = composePendingKitchenJournalForSync(records);
 	assert.ok(composed);
 	assert.equal(composed.conflicts.length, 1);
 	assert.equal(composed.conflicts[0].path, 'kitchen.meals[dinner].recipeId');
@@ -2431,7 +2431,7 @@ test('same-timestamp meal deletion after peer creation and concurrent shopping e
 		journalRecord('writer-m', s0, mealAdded, 5_000),
 		journalRecord('writer-p', s0, peerLocal, 5_000)
 	];
-	const composed = composePendingKitchenJournal(records);
+	const composed = composePendingKitchenJournalForSync(records);
 	assert.ok(composed);
 	assert.equal(composed.conflicts.length, 0);
 	assert.deepEqual(composed.local.meals, []);
@@ -2520,7 +2520,7 @@ test('property: sequential multi-writer meal and shopping journals match single-
 		// Present records in shuffled order when timestamps are distinct or tied to exercise causal ordering.
 		const shuffled = [...records].sort(() => rng() - 0.5);
 
-		const composed = composePendingKitchenJournal(shuffled);
+		const composed = composePendingKitchenJournalForSync(shuffled);
 		assert.ok(composed, `seed ${seed}: expected non-null composed journal`);
 		assert.equal(
 			composed.conflicts.length,
@@ -2774,7 +2774,7 @@ test('mergeKitchenStates merges disjoint prepTime and cookTime edits and reports
 	assert.equal(mergedHighRemote.state.recipes[0].time, 100_000);
 
 	// 4. Pending journal composition, standard-recipe jsonEqual, and fast schema checks honor sub-times.
-	const composedJournal = composePendingKitchenJournal([
+	const composedJournal = composePendingKitchenJournalForSync([
 		{
 			writerId: 'tab-a',
 			pending: {
@@ -3204,7 +3204,7 @@ test('both branches consuming the last unit surface a meaningful conflict, keep 
 		journalRecord('tab-a', base, local, 100),
 		journalRecord('tab-b', base, remote, 200)
 	];
-	const composedTabs = composePendingKitchenJournal(tabRecords);
+	const composedTabs = composePendingKitchenJournalForSync(tabRecords);
 	assert.ok(composedTabs);
 	assert.equal(composedTabs.conflicts.length, 1);
 	assert.notEqual(composedTabs.conflicts[0].local, composedTabs.conflicts[0].remote);
@@ -3650,11 +3650,11 @@ test('offline journal validates shopping provenance fields and merges disjoint d
 	assert.equal(mergedBeans?.customized, true);
 });
 
-test('cloneSnapshot deep-clones plain objects, proxies, Dates, circular graphs, and __proto__ keys safely', () => {
+test('cloneKitchenValue deep-clones plain objects, proxies, Dates, circular graphs, and __proto__ keys safely', () => {
 	const parsedWithProto = JSON.parse(
 		'{"__proto__":{"polluted":true},"nested":["a",1,null]}'
 	) as Record<string, unknown>;
-	const clonedProto = cloneSnapshot(parsedWithProto);
+	const clonedProto = cloneKitchenValue(parsedWithProto);
 	assert.equal(({} as { polluted?: boolean }).polluted, undefined);
 	assert.equal(Object.getPrototypeOf(clonedProto), Object.prototype);
 	assert.deepEqual(Object.getOwnPropertyDescriptor(clonedProto, '__proto__')?.value, {
@@ -3663,19 +3663,19 @@ test('cloneSnapshot deep-clones plain objects, proxies, Dates, circular graphs, 
 	assert.notEqual(clonedProto.nested, parsedWithProto.nested);
 
 	const proxied = new Proxy({ id: 'p1', tags: ['quick'] }, {});
-	const unproxied = cloneSnapshot(proxied);
+	const unproxied = cloneKitchenValue(proxied);
 	unproxied.tags.push('saved');
 	assert.deepEqual(proxied.tags, ['quick']);
 
 	const stamp = new Date('2026-10-22T18:00:00.000Z');
-	const clonedDate = cloneSnapshot({ stamp });
+	const clonedDate = cloneKitchenValue({ stamp });
 	assert.ok(clonedDate.stamp instanceof Date);
 	assert.notEqual(clonedDate.stamp, stamp);
 	assert.equal(clonedDate.stamp.toISOString(), stamp.toISOString());
 
 	const cyclic: Record<string, unknown> = { label: 'loop' };
 	cyclic.self = cyclic;
-	const clonedCyclic = cloneSnapshot(cyclic);
+	const clonedCyclic = cloneKitchenValue(cyclic);
 	assert.notEqual(clonedCyclic, cyclic);
 	assert.equal(clonedCyclic.self, clonedCyclic);
 });
@@ -3731,7 +3731,7 @@ test('partial-handoff disjoint edits on offline recipes, pantry items, ratings, 
 		journalRecord('tab-1', s0, tab1Latest, 100),
 		journalRecord('tab-2', handoff, tab2Latest, 110)
 	];
-	const composed = composePendingKitchenJournal(records);
+	const composed = composePendingKitchenJournalForSync(records);
 	assert.ok(composed);
 	assert.equal(composed.conflicts.length, 0);
 	assert.equal(
@@ -3948,7 +3948,7 @@ test('orderPendingJournalRecords replays cross-timestamp dependent deletions and
 		['z-newer-tab', 'a-older-tab']
 	);
 
-	const composed = composePendingKitchenJournal([dependentRec, ancestorRec]);
+	const composed = composePendingKitchenJournalForSync([dependentRec, ancestorRec]);
 	assert.ok(composed);
 	assert.equal(composed.conflicts.length, 0);
 	assert.deepEqual(composed.local.meals, [], 'deleted peer meal must not revive');
@@ -4674,7 +4674,7 @@ test('ShoppingItem.note normalizes trimmed notes up to 200 chars, omits empty ke
 	assert.equal(afterClearMerge.state.shopping[0].checked, true);
 });
 
-test('mergeKitchenStates and composePendingKitchenJournal reconcile signed per-lot pantryDeductions deltas on reopen, reopen-and-recook, and note conversion with concurrent pantry increases', () => {
+test('mergeKitchenStates and composePendingKitchenJournalForSync reconcile signed per-lot pantryDeductions deltas on reopen, reopen-and-recook, and note conversion with concurrent pantry increases', () => {
 	const t0 = new Date('2026-12-05T18:00:00.000Z');
 	const t1 = new Date('2026-12-05T19:00:00.000Z');
 	const initial = createNewUserState();
@@ -4768,7 +4768,7 @@ test('mergeKitchenStates and composePendingKitchenJournal reconcile signed per-l
 	assert.equal(mergedNoteConversion.state.meals[0]?.recipeId, undefined);
 
 	// 5. Multi-tab pending journal composition: Tab A reopens & upscales, Tab B tops up pantry
-	const composed = composePendingKitchenJournal([
+	const composed = composePendingKitchenJournalForSync([
 		journalRecord('tab-a', base, upscaledLocal, 100),
 		journalRecord('tab-b', base, remoteIncreased, 200)
 	]);

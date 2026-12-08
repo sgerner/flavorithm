@@ -1290,43 +1290,6 @@ export async function updateAccountProfile(
 	}
 }
 
-export async function resetLocalUserPassword(
-	emailInput: string,
-	password: string
-): Promise<{ email: string }> {
-	assertPasswordLength(password, 'Password must be between 10 and 128 characters long');
-	const email = emailInput.trim().toLowerCase();
-	if (!email || email.length > 254 || !z.email().safeParse(email).success) {
-		throw new ApiError(400, 'Please provide a valid email address');
-	}
-	const existing = db
-		.prepare('SELECT id, email, sso_only FROM users WHERE email = ? COLLATE NOCASE')
-		.get(email) as { id: string; email: string; sso_only: number } | undefined;
-	if (!existing) throw new ApiError(404, `No account found for ${email}`);
-	if (existing.sso_only) {
-		throw new ApiError(403, 'Local password reset is unavailable for organization accounts.');
-	}
-	const passwordHash = await passwordDigest(password);
-
-	db.exec('BEGIN IMMEDIATE');
-	try {
-		const current = db
-			.prepare('SELECT id, email, sso_only FROM users WHERE id = ?')
-			.get(existing.id) as { id: string; email: string; sso_only: number } | undefined;
-		if (!current) throw new ApiError(404, `No account found for ${email}`);
-		if (current.sso_only) {
-			throw new ApiError(403, 'Local password reset is unavailable for organization accounts.');
-		}
-		db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, current.id);
-		revokeUserSessionsAndPasswordResets(current.id);
-		db.exec('COMMIT');
-		return { email: current.email };
-	} catch (error) {
-		db.exec('ROLLBACK');
-		throw error;
-	}
-}
-
 function escapeHtml(value: string): string {
 	return value
 		.replaceAll('&', '&amp;')

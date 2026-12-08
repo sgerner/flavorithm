@@ -989,14 +989,6 @@ test('local profile updates validate passwords on email changes, revoke other se
 		() => backend.updateAccountProfile(ssoUser.id, { name: 'Attempted Local Edit' }),
 		{ status: 403 }
 	);
-	await assert.rejects(
-		() => backend.resetLocalUserPassword('sso-profile@example.com', 'operator secure password'),
-		{ status: 403 }
-	);
-	await assert.rejects(
-		() => backend.resetLocalUserPassword('unknown@example.com', 'operator secure password'),
-		{ status: 404 }
-	);
 });
 
 test('concurrent password changes and concurrent email changes each allow exactly one winner', async () => {

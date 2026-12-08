@@ -645,42 +645,6 @@ export function buildPinnedTagPills(
 	});
 }
 
-export function buildRecipeTagPickerOptions(
-	availableTags: readonly string[],
-	selectedTags: readonly string[],
-	options?: { maxTags?: number }
-): PickerOption[] {
-	const maxTags = options?.maxTags ?? MAX_RECIPE_UI_TAGS;
-	const merged = canonicalizeRecipeTagList([...selectedTags, ...availableTags]);
-	const selectedKeys = new Set(
-		selectedTags
-			.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeFacetKey(tag))
-			.filter(Boolean)
-	);
-	const atCap = selectedKeys.size >= maxTags;
-	return merged
-		.sort((a, b) => {
-			const aSel = selectedKeys.has(normalizeRecipeTagMatchKey(a) || a.toLowerCase()) ? 0 : 1;
-			const bSel = selectedKeys.has(normalizeRecipeTagMatchKey(b) || b.toLowerCase()) ? 0 : 1;
-			return aSel - bSel || a.localeCompare(b, undefined, { sensitivity: 'base' });
-		})
-		.map((label) => {
-			const matchKey = normalizeRecipeTagMatchKey(label) || label.toLowerCase();
-			const selected = selectedKeys.has(matchKey);
-			return {
-				id: `tag:${label}`,
-				label,
-				detail: selected
-					? 'Applied · click to remove'
-					: atCap
-						? `Limit ${maxTags} tags`
-						: 'Household tag',
-				searchText: `${label} ${matchKey}`,
-				selected
-			};
-		});
-}
-
 export type BatchTagSelectionState = 'all' | 'some' | 'none';
 
 export type BatchTagSummaryOption = {
@@ -739,6 +703,34 @@ export function summarizeBatchRecipeTagSelection(
 		});
 }
 
+export function reconcileBatchTagDraft(
+	summary: readonly BatchTagSummaryOption[],
+	draftStates: Readonly<Record<string, BatchTagSelectionState>>,
+	customAddedTags: readonly string[]
+): { draftStates: Record<string, BatchTagSelectionState>; customAddedTags: string[] } {
+	const summaryByKey = new Map(summary.map((row) => [row.key, row]));
+	const nextDraftStates: Record<string, BatchTagSelectionState> = {};
+	for (const [key, desired] of Object.entries(draftStates)) {
+		const row = summaryByKey.get(key);
+		if (!row || desired === row.initialState) continue;
+		nextDraftStates[key] = desired;
+	}
+	const seenCustomKeys = new Set<string>();
+	const nextCustomAddedTags: string[] = [];
+	for (const rawTag of customAddedTags) {
+		const label = normalizeRecipeTagLabel(rawTag);
+		if (!label || label.length > MAX_RECIPE_TAG_LENGTH) continue;
+		const key = normalizeRecipeTagMatchKey(label) || label.toLowerCase();
+		if (seenCustomKeys.has(key) || !(key in nextDraftStates)) continue;
+		seenCustomKeys.add(key);
+		nextCustomAddedTags.push(label);
+	}
+	return {
+		draftStates: nextDraftStates,
+		customAddedTags: nextCustomAddedTags
+	};
+}
+
 export function applySingleRecipeTags(
 	recipes: readonly Recipe[],
 	recipeId: string,
@@ -768,6 +760,42 @@ export function applySingleRecipeTags(
 	};
 }
 
+function normalizeActiveFacetFilters(
+	facets: Partial<Pick<RecipeFilterState, 'tags' | 'cuisine'>>
+): { activeCuisineKey: string; activeTagKeys: string[] } {
+	const activeCuisineKey = normalizeRecipeFacetKey(facets.cuisine ?? '');
+	const activeTagKeys = (facets.tags ?? [])
+		.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeFacetKey(tag))
+		.filter(Boolean);
+	return { activeCuisineKey, activeTagKeys };
+}
+
+function matchesRecipeFacets(
+	recipe: Recipe,
+	activeCuisineKey: string,
+	activeTagKeys: string[]
+): boolean {
+	if (activeCuisineKey && normalizeRecipeFacetKey(recipe.cuisine) !== activeCuisineKey) {
+		return false;
+	}
+	if (activeTagKeys.length > 0) {
+		const recipeTagKeys = new Set(
+			recipe.tags.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeFacetKey(tag))
+		);
+		if (!activeTagKeys.every((key) => recipeTagKeys.has(key))) return false;
+	}
+	return true;
+}
+
+export function filterRecipesByFacets(
+	recipes: Recipe[],
+	facets: Partial<Pick<RecipeFilterState, 'tags' | 'cuisine'>>
+): Recipe[] {
+	const { activeCuisineKey, activeTagKeys } = normalizeActiveFacetFilters(facets);
+	if (!activeCuisineKey && activeTagKeys.length === 0) return recipes;
+	return recipes.filter((recipe) => matchesRecipeFacets(recipe, activeCuisineKey, activeTagKeys));
+}
+
 export function filterRecipes(
 	recipes: Recipe[],
 	view: RecipeView,
@@ -779,23 +807,14 @@ export function filterRecipes(
 	}
 ): Recipe[] {
 	const search = state.query.trim().toLowerCase();
-	const activeCuisineKey = normalizeRecipeFacetKey(state.cuisine ?? '');
-	const activeTagKeys = (state.tags ?? [])
-		.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeFacetKey(tag))
-		.filter(Boolean);
+	const { activeCuisineKey, activeTagKeys } = normalizeActiveFacetFilters(state);
 
 	const matched = visibleRecipesForView(recipes, view, state.showHiddenRecipes).filter((recipe) => {
 		if (search && !matchesRecipeSearch(recipe, search)) {
 			return false;
 		}
-		if (activeCuisineKey && normalizeRecipeFacetKey(recipe.cuisine) !== activeCuisineKey) {
+		if (!matchesRecipeFacets(recipe, activeCuisineKey, activeTagKeys)) {
 			return false;
-		}
-		if (activeTagKeys.length > 0) {
-			const recipeTagKeys = new Set(
-				recipe.tags.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeFacetKey(tag))
-			);
-			if (!activeTagKeys.every((key) => recipeTagKeys.has(key))) return false;
 		}
 		if (state.filter === 'Quick & easy' && recipeHandsOnTime(recipe) > 30) return false;
 		if (
