@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createInitialState, createNewUserState, seedRecipes } from '#lib/data.ts';
-import { evaluateRecipeConflicts, rankPantryRecipes, rankRecipes } from '#lib/discovery.ts';
+import {
+	COOKING_TIME_VALUES,
+	evaluateRecipeConflicts,
+	rankPantryRecipes,
+	rankRecipes
+} from '#lib/discovery.ts';
 import { indexUsablePantry, matchRecipePantry } from '#lib/domain.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { upsertRecipe } from '#lib/kitchen-workflows.ts';
@@ -21,12 +26,15 @@ import {
 	createRecipeSortState,
 	DEFAULT_RECIPE_FILTER,
 	DEFAULT_VIEW_SORT,
+	effectiveRecipeRating,
 	filterRecipes,
 	filterRecipesByFacets,
 	filterTabScrollTarget,
 	filterTabsOverflow,
 	finalizeManualRecipe,
 	formatDuplicateRecipeTitle,
+	formatRecipeMaxTimeLabel,
+	formatRecipeRatingFilterLabel,
 	formatRecipeShareText,
 	hasActiveRecipeFilters,
 	hasZeroNutrition,
@@ -39,6 +47,9 @@ import {
 	mergeEditedRecipe,
 	observeFilterTabsOverflow,
 	rateRecipeById,
+	RECIPE_MAX_TIME_OPTIONS,
+	RECIPE_PRESET_FILTERS,
+	RECIPE_RATING_FILTER_OPTIONS,
 	RECIPE_SORT_OPTIONS,
 	recipeShareFilename,
 	recipeSourceSearchText,
@@ -47,6 +58,7 @@ import {
 	sharePlainText,
 	sortRecipes,
 	toggleRecipeCuisineFilter,
+	toggleRecipePresetFilter,
 	toggleRecipeTagFilter,
 	toggleSavedRecipe,
 	validateDuplicateRecipeScaling,
@@ -87,7 +99,11 @@ test('recipe filter helpers detect active filters and reset to defaults', () => 
 		query: '',
 		showHiddenRecipes: false,
 		tags: [],
-		cuisine: ''
+		cuisine: '',
+		ratingFilter: 'any',
+		maxTime: null,
+		pantryOnly: false,
+		presets: []
 	});
 	assert.equal(hasActiveRecipeFilters(defaults), false);
 	assert.equal(hasActiveRecipeFilters({ ...defaults, filter: 'High protein' }), true);
@@ -96,6 +112,11 @@ test('recipe filter helpers detect active filters and reset to defaults', () => 
 	assert.equal(hasActiveRecipeFilters({ ...defaults, tags: ['soup'] }), true);
 	assert.equal(hasActiveRecipeFilters({ ...defaults, cuisine: 'Thai' }), true);
 	assert.equal(hasActiveRecipeFilters({ ...defaults, hideConflictingRecipes: true }), true);
+	assert.equal(hasActiveRecipeFilters({ ...defaults, ratingFilter: '4+' }), true);
+	assert.equal(hasActiveRecipeFilters({ ...defaults, ratingFilter: 'unrated' }), true);
+	assert.equal(hasActiveRecipeFilters({ ...defaults, maxTime: 30 }), true);
+	assert.equal(hasActiveRecipeFilters({ ...defaults, pantryOnly: true }), true);
+	assert.equal(hasActiveRecipeFilters({ ...defaults, presets: ['Plant-powered'] }), true);
 });
 
 test('filter tab scroll target centers off-screen pills and clamps to scroll bounds', () => {
@@ -1637,7 +1658,11 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 		showHiddenRecipes: true,
 		tags: ['vegetarian', 'quick'],
 		cuisine: '',
-		hideConflictingRecipes: true
+		hideConflictingRecipes: true,
+		ratingFilter: 'any',
+		maxTime: null,
+		pantryOnly: false,
+		presets: []
 	});
 
 	// Leaving a non-browse view (e.g. planner) clears stale query, filter, and hideConflictingRecipes
@@ -1649,7 +1674,11 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 			showHiddenRecipes: false,
 			tags: [],
 			cuisine: '',
-			hideConflictingRecipes: true
+			hideConflictingRecipes: true,
+			ratingFilter: '4+',
+			maxTime: 30,
+			pantryOnly: true,
+			presets: ['Plant-powered']
 		},
 		kind: 'tag',
 		value: 'pasta',
@@ -1664,7 +1693,11 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 		showHiddenRecipes: false,
 		tags: ['pasta'],
 		cuisine: '',
-		hideConflictingRecipes: false
+		hideConflictingRecipes: false,
+		ratingFilter: 'any',
+		maxTime: null,
+		pantryOnly: false,
+		presets: []
 	});
 
 	// Bookmarking promotes newly saved recipes to index 0 (removing sampleSaved) while unbookmarking updates in place
@@ -2444,6 +2477,199 @@ test('sortRecipes(recipes, "time") orders recipes by hands-on active time before
 	assert.deepEqual(
 		sorted.map((item) => item.id),
 		['skillet-15', 'slow-cooker-15', 'stovetop-90']
+	);
+});
+
+test('composable rating, maxTime, pantryOnly, and preset filters intersect accurately across Discover and Saved views', () => {
+	assert.deepEqual(
+		RECIPE_MAX_TIME_OPTIONS.map((opt) => opt.value),
+		[...COOKING_TIME_VALUES]
+	);
+	assert.deepEqual(
+		RECIPE_RATING_FILTER_OPTIONS.map((opt) => opt.id),
+		['any', 'unrated', '3+', '4+', '5']
+	);
+	assert.deepEqual([...RECIPE_PRESET_FILTERS], ['Plant-powered', 'Comfort food', 'High protein']);
+	assert.equal(formatRecipeMaxTimeLabel(30), '<= 30 min');
+	assert.equal(formatRecipeRatingFilterLabel('4+'), '4+ stars');
+	assert.equal(formatRecipeRatingFilterLabel('unrated'), 'Unrated');
+
+	assert.deepEqual(toggleRecipePresetFilter([], 'High protein'), ['High protein']);
+	assert.deepEqual(toggleRecipePresetFilter(['High protein'], 'Plant-powered'), [
+		'Plant-powered',
+		'High protein'
+	]);
+	assert.deepEqual(toggleRecipePresetFilter(['Plant-powered', 'High protein'], 'High protein'), [
+		'Plant-powered'
+	]);
+
+	const quickPlantHighProtein: Recipe = {
+		...recipe('tofu-stir-fry'),
+		title: 'Crispy Tofu Stir-Fry',
+		cuisine: 'Asian-inspired',
+		tags: ['vegan', 'weeknight'],
+		time: 25,
+		rating: 4,
+		saved: true,
+		nutrition: { ...recipe('tofu-stir-fry').nutrition, protein: 28 },
+		nutritionStale: false
+	};
+	const unratedPlantComfort: Recipe = {
+		...recipe('lentil-shepherds-pie'),
+		title: 'Lentil Shepherd Pie',
+		cuisine: 'British',
+		tags: ['plant-based', 'comfort'],
+		prepTime: 15,
+		cookTime: 25,
+		time: 40,
+		rating: undefined,
+		saved: true,
+		nutrition: { ...recipe('lentil-shepherds-pie').nutrition, protein: 19 },
+		nutritionStale: false
+	};
+	const slowCookerHighProtein: Recipe = {
+		...recipe('slow-chicken-chili'),
+		title: 'Slow-Cooker Chicken Chili',
+		cuisine: 'Mexican',
+		tags: ['comfort', 'high-protein'],
+		prepTime: 15,
+		cookTime: 360,
+		time: 375,
+		rating: 2,
+		saved: false,
+		nutrition: { ...recipe('slow-chicken-chili').nutrition, protein: 36 },
+		nutritionStale: false
+	};
+	const longFiveStar: Recipe = {
+		...recipe('braised-short-ribs'),
+		title: 'Red Wine Short Ribs',
+		cuisine: 'French',
+		tags: ['comfort'],
+		time: 120,
+		rating: 5,
+		saved: true,
+		nutrition: { ...recipe('braised-short-ribs').nutrition, protein: 42 },
+		nutritionStale: false
+	};
+	const allRecipes = [
+		quickPlantHighProtein,
+		unratedPlantComfort,
+		slowCookerHighProtein,
+		longFiveStar
+	];
+	// preferences.ratings overrides recipe.rating (promotes slow-chicken-chili from 2 -> 5)
+	const preferences = {
+		...createNewUserState().preferences,
+		ratings: { 'slow-chicken-chili': 5 }
+	};
+	assert.equal(effectiveRecipeRating(slowCookerHighProtein, preferences), 5);
+	assert.equal(effectiveRecipeRating(unratedPlantComfort, preferences), 0);
+
+	// Rating filters honor preferences.ratings before recipe.rating
+	assert.deepEqual(
+		filterRecipes(
+			allRecipes,
+			'discover',
+			{ ...resetRecipeFilterState(), ratingFilter: 'unrated' },
+			{ preferences }
+		).map((r) => r.id),
+		['lentil-shepherds-pie']
+	);
+	assert.deepEqual(
+		filterRecipes(
+			allRecipes,
+			'discover',
+			{ ...resetRecipeFilterState(), ratingFilter: '4+' },
+			{ preferences }
+		).map((r) => r.id),
+		['tofu-stir-fry', 'slow-chicken-chili', 'braised-short-ribs']
+	);
+	assert.deepEqual(
+		filterRecipes(
+			allRecipes,
+			'discover',
+			{ ...resetRecipeFilterState(), ratingFilter: '5' },
+			{ preferences }
+		).map((r) => r.id),
+		['slow-chicken-chili', 'braised-short-ribs']
+	);
+
+	// maxTime filters by recipeHandsOnTime(recipe) <= maxTime across COOKING_TIME_VALUES
+	assert.deepEqual(
+		filterRecipes(allRecipes, 'discover', { ...resetRecipeFilterState(), maxTime: 15 }).map(
+			(r) => r.id
+		),
+		['slow-chicken-chili']
+	);
+	assert.deepEqual(
+		filterRecipes(allRecipes, 'discover', { ...resetRecipeFilterState(), maxTime: 30 }).map(
+			(r) => r.id
+		),
+		['tofu-stir-fry', 'slow-chicken-chili']
+	);
+	assert.deepEqual(
+		filterRecipes(allRecipes, 'discover', { ...resetRecipeFilterState(), maxTime: 45 }).map(
+			(r) => r.id
+		),
+		['tofu-stir-fry', 'lentil-shepherds-pie', 'slow-chicken-chili']
+	);
+	assert.deepEqual(
+		filterRecipes(allRecipes, 'discover', { ...resetRecipeFilterState(), maxTime: 120 }).map(
+			(r) => r.id
+		),
+		['tofu-stir-fry', 'lentil-shepherds-pie', 'slow-chicken-chili', 'braised-short-ribs']
+	);
+
+	// Combining pantryOnly + preset + maxTime + ratingFilter intersects all criteria
+	const pantryIds = new Set(['tofu-stir-fry', 'lentil-shepherds-pie']);
+	const combinedSaved = filterRecipes(
+		allRecipes,
+		'saved',
+		{
+			...resetRecipeFilterState(),
+			pantryOnly: true,
+			presets: ['Plant-powered', 'High protein'],
+			maxTime: 30,
+			ratingFilter: '4+'
+		},
+		{
+			preferences,
+			matchPantry: (items) => items.filter((item) => pantryIds.has(item.id))
+		}
+	);
+	assert.deepEqual(
+		combinedSaved.map((r) => r.id),
+		['tofu-stir-fry']
+	);
+
+	// Unrated + Plant-powered + <= 45 min scenario on Saved view
+	const untriedWeeknight = filterRecipes(
+		allRecipes,
+		'saved',
+		{
+			...resetRecipeFilterState(),
+			presets: ['Plant-powered'],
+			maxTime: 45,
+			ratingFilter: 'unrated'
+		},
+		{ preferences }
+	);
+	assert.deepEqual(
+		untriedWeeknight.map((r) => r.id),
+		['lentil-shepherds-pie']
+	);
+
+	// Facet picker options reflect active rating, maxTime, pantry, and preset filters
+	const facetOptions = buildRecipeFacetPickerOptions(untriedWeeknight);
+	assert.equal(facetOptions.find((o) => o.id === 'cuisine:british')?.detail, 'Cuisine · 1 recipe');
+	assert.equal(
+		facetOptions.find((o) => o.id === 'cuisine:french'),
+		undefined
+	);
+	assert.equal(facetOptions.find((o) => o.id === 'tag:comfort')?.detail, 'Tag · 1 recipe');
+	assert.equal(
+		facetOptions.find((o) => o.id === 'tag:weeknight'),
+		undefined
 	);
 });
 

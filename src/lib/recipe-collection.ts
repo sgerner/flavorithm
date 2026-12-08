@@ -1,5 +1,11 @@
 import { COVER_PATH, formatRecipeQuantity, hasZeroNutrition, MAX_RECIPES } from '#lib/domain.ts';
-import { evaluateRecipeConflicts, hasActiveDietaryRestrictions } from '#lib/discovery.ts';
+import {
+	COOKING_TIME_OPTIONS,
+	COOKING_TIME_VALUES,
+	evaluateRecipeConflicts,
+	hasActiveDietaryRestrictions,
+	type CookingTimeOption
+} from '#lib/discovery.ts';
 import { validateRecipeDraftFields } from '#lib/form-validation.ts';
 import { prefersReducedMotion } from '#lib/motion.ts';
 import {
@@ -66,6 +72,68 @@ export {
 };
 export const DEFAULT_RECIPE_FILTER = 'For you';
 export const PANTRY_RECIPE_FILTER = 'From my pantry';
+export const QUICK_AND_EASY_FILTER = 'Quick & easy';
+export const QUICK_AND_EASY_MAX_TIME: CookingTimeOption = 30;
+export const RECIPE_PRESET_FILTERS = ['Plant-powered', 'Comfort food', 'High protein'] as const;
+export type RecipePresetFilter = (typeof RECIPE_PRESET_FILTERS)[number];
+export type RecipeRatingFilter = 'any' | 'unrated' | '3+' | '4+' | '5';
+
+export const RECIPE_RATING_FILTER_OPTIONS: ReadonlyArray<{
+	id: RecipeRatingFilter;
+	label: string;
+	shortLabel: string;
+}> = [
+	{ id: 'any', label: 'Rating: Any', shortLabel: 'Any' },
+	{ id: 'unrated', label: 'Rating: Unrated', shortLabel: 'Unrated' },
+	{ id: '3+', label: 'Rating: 3+ stars', shortLabel: '3+ stars' },
+	{ id: '4+', label: 'Rating: 4+ stars', shortLabel: '4+ stars' },
+	{ id: '5', label: 'Rating: 5 stars', shortLabel: '5 stars' }
+];
+
+export const RECIPE_MAX_TIME_OPTIONS: ReadonlyArray<{
+	value: CookingTimeOption;
+	label: string;
+	shortLabel: string;
+}> = COOKING_TIME_OPTIONS.map((option) => ({
+	value: option.value,
+	label: `Max time: <= ${option.shortLabel}`,
+	shortLabel: `<= ${option.shortLabel}`
+}));
+
+export function isRecipePresetFilter(value: string): value is RecipePresetFilter {
+	return (RECIPE_PRESET_FILTERS as readonly string[]).includes(value);
+}
+
+export function isRecipeRatingFilter(value: string): value is RecipeRatingFilter {
+	return (
+		value === 'any' || value === 'unrated' || value === '3+' || value === '4+' || value === '5'
+	);
+}
+
+export function isRecipeMaxTimeOption(value: number): value is CookingTimeOption {
+	return (COOKING_TIME_VALUES as readonly number[]).includes(value);
+}
+
+export function toggleRecipePresetFilter(
+	presets: readonly RecipePresetFilter[],
+	preset: RecipePresetFilter
+): RecipePresetFilter[] {
+	const active = new Set(presets);
+	if (active.has(preset)) active.delete(preset);
+	else active.add(preset);
+	return RECIPE_PRESET_FILTERS.filter((entry) => active.has(entry));
+}
+
+export function formatRecipeRatingFilterLabel(ratingFilter: RecipeRatingFilter): string {
+	return (
+		RECIPE_RATING_FILTER_OPTIONS.find((option) => option.id === ratingFilter)?.shortLabel ?? ''
+	);
+}
+
+export function formatRecipeMaxTimeLabel(maxTime: CookingTimeOption): string {
+	return `<= ${maxTime} min`;
+}
+
 export const COPY_RECIPE_SUFFIX = ' (Copy)';
 const MAX_RECIPE_TITLE_LENGTH = 200;
 
@@ -99,6 +167,10 @@ export type RecipeFilterState = {
 	tags: string[];
 	cuisine: string;
 	hideConflictingRecipes?: boolean;
+	ratingFilter?: RecipeRatingFilter;
+	maxTime?: CookingTimeOption | null;
+	pantryOnly?: boolean;
+	presets?: RecipePresetFilter[];
 };
 
 export type RecipeFacetOption = {
@@ -146,13 +218,28 @@ export function normalizeRecipeFacetKey(value: string): string {
 
 export function hasActiveRecipeFilters(
 	state: Pick<RecipeFilterState, 'filter' | 'query' | 'showHiddenRecipes'> &
-		Partial<Pick<RecipeFilterState, 'tags' | 'cuisine' | 'hideConflictingRecipes'>>
+		Partial<
+			Pick<
+				RecipeFilterState,
+				| 'tags'
+				| 'cuisine'
+				| 'hideConflictingRecipes'
+				| 'ratingFilter'
+				| 'maxTime'
+				| 'pantryOnly'
+				| 'presets'
+			>
+		>
 ): boolean {
 	return (
 		state.filter !== DEFAULT_RECIPE_FILTER ||
 		state.query.length > 0 ||
 		state.showHiddenRecipes ||
 		Boolean(state.hideConflictingRecipes) ||
+		(state.ratingFilter !== undefined && state.ratingFilter !== 'any') ||
+		state.maxTime != null ||
+		Boolean(state.pantryOnly) ||
+		(state.presets?.length ?? 0) > 0 ||
 		(state.tags?.some((tag) => normalizeRecipeFacetKey(tag).length > 0) ?? false) ||
 		normalizeRecipeFacetKey(state.cuisine ?? '').length > 0
 	);
@@ -164,7 +251,11 @@ export function resetRecipeFilterState(): RecipeFilterState {
 		query: '',
 		showHiddenRecipes: false,
 		tags: [],
-		cuisine: ''
+		cuisine: '',
+		ratingFilter: 'any',
+		maxTime: null,
+		pantryOnly: false,
+		presets: []
 	};
 }
 
@@ -492,7 +583,11 @@ export function applyRecipeBadgeFilter(
 			showHiddenRecipes,
 			tags,
 			cuisine,
-			hideConflictingRecipes: crossedViews ? false : Boolean(input.state.hideConflictingRecipes)
+			hideConflictingRecipes: crossedViews ? false : Boolean(input.state.hideConflictingRecipes),
+			ratingFilter: crossedViews ? 'any' : (input.state.ratingFilter ?? 'any'),
+			maxTime: crossedViews ? null : (input.state.maxTime ?? null),
+			pantryOnly: crossedViews ? false : Boolean(input.state.pantryOnly),
+			presets: crossedViews ? [] : [...(input.state.presets ?? [])]
 		}
 	};
 }
@@ -760,6 +855,14 @@ export function applySingleRecipeTags(
 	};
 }
 
+function matchesRecipeRatingFilter(rating: number, ratingFilter: RecipeRatingFilter): boolean {
+	if (ratingFilter === 'any') return true;
+	if (ratingFilter === 'unrated') return rating === 0;
+	if (ratingFilter === '3+') return rating >= 3;
+	if (ratingFilter === '4+') return rating >= 4;
+	return rating === 5;
+}
+
 function normalizeActiveFacetFilters(
 	facets: Partial<Pick<RecipeFilterState, 'tags' | 'cuisine'>>
 ): { activeCuisineKey: string; activeTagKeys: string[] } {
@@ -800,14 +903,37 @@ export function filterRecipes(
 	recipes: Recipe[],
 	view: RecipeView,
 	state: Pick<RecipeFilterState, 'filter' | 'query' | 'showHiddenRecipes'> &
-		Partial<Pick<RecipeFilterState, 'tags' | 'cuisine' | 'hideConflictingRecipes'>>,
+		Partial<
+			Pick<
+				RecipeFilterState,
+				| 'tags'
+				| 'cuisine'
+				| 'hideConflictingRecipes'
+				| 'ratingFilter'
+				| 'maxTime'
+				| 'pantryOnly'
+				| 'presets'
+			>
+		>,
 	options?: {
 		hasConflict?: (recipe: Recipe) => boolean;
 		matchPantry?: (recipes: Recipe[]) => Recipe[];
+		preferences?: Preferences;
 	}
 ): Recipe[] {
 	const search = state.query.trim().toLowerCase();
 	const { activeCuisineKey, activeTagKeys } = normalizeActiveFacetFilters(state);
+	const ratingFilter = state.ratingFilter ?? 'any';
+	const legacyQuickCap = state.filter === QUICK_AND_EASY_FILTER ? QUICK_AND_EASY_MAX_TIME : null;
+	const effectiveMaxTime =
+		state.maxTime != null && legacyQuickCap != null
+			? Math.min(state.maxTime, legacyQuickCap)
+			: (state.maxTime ?? legacyQuickCap);
+	const activePresets = new Set<RecipePresetFilter>(state.presets ?? []);
+	if (isRecipePresetFilter(state.filter)) {
+		activePresets.add(state.filter);
+	}
+	const pantryActive = Boolean(state.pantryOnly) || state.filter === PANTRY_RECIPE_FILTER;
 
 	const matched = visibleRecipesForView(recipes, view, state.showHiddenRecipes).filter((recipe) => {
 		if (search && !matchesRecipeSearch(recipe, search)) {
@@ -816,18 +942,26 @@ export function filterRecipes(
 		if (!matchesRecipeFacets(recipe, activeCuisineKey, activeTagKeys)) {
 			return false;
 		}
-		if (state.filter === 'Quick & easy' && recipeHandsOnTime(recipe) > 30) return false;
+		if (effectiveMaxTime != null && recipeHandsOnTime(recipe) > effectiveMaxTime) {
+			return false;
+		}
 		if (
-			state.filter === 'Plant-powered' &&
+			ratingFilter !== 'any' &&
+			!matchesRecipeRatingFilter(effectiveRecipeRating(recipe, options?.preferences), ratingFilter)
+		) {
+			return false;
+		}
+		if (
+			activePresets.has('Plant-powered') &&
 			!recipe.tags.some((tag) => /vegetarian|vegan|plant/i.test(tag))
 		) {
 			return false;
 		}
-		if (state.filter === 'Comfort food' && !recipe.tags.some((tag) => /comfort/i.test(tag))) {
+		if (activePresets.has('Comfort food') && !recipe.tags.some((tag) => /comfort/i.test(tag))) {
 			return false;
 		}
 		if (
-			state.filter === 'High protein' &&
+			activePresets.has('High protein') &&
 			(recipe.nutritionStale || recipe.nutrition.protein < 25)
 		) {
 			return false;
@@ -838,14 +972,14 @@ export function filterRecipes(
 		return true;
 	});
 
-	if (state.filter === PANTRY_RECIPE_FILTER && options?.matchPantry) {
+	if (pantryActive && options?.matchPantry) {
 		const pantryIds = new Set(options.matchPantry(matched).map((item) => item.id));
 		return matched.filter((item) => pantryIds.has(item.id));
 	}
 	return matched;
 }
 
-function effectiveRecipeRating(recipe: Recipe, preferences?: Preferences): number {
+export function effectiveRecipeRating(recipe: Recipe, preferences?: Preferences): number {
 	const value = preferences?.ratings?.[recipe.id] ?? recipe.rating;
 	return typeof value === 'number' && Number.isFinite(value) && value >= 1 && value <= 5
 		? value
