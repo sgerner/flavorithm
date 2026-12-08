@@ -3982,8 +3982,26 @@
 	async function clearEditingShoppingNote(item: AppState['shopping'][number]) {
 		if (!requireActiveHouseholdSession()) return;
 		const id = item.id;
-		clearShoppingItemNote(kitchen.shopping, id);
+		const previousNote = (
+			(editingShoppingNoteId === id ? editingShoppingNoteSnapshot?.note : undefined) ??
+			item.note ??
+			''
+		).trim();
+		const cleared = clearShoppingItemNote(kitchen.shopping, id);
 		clearEditingShoppingNoteState();
+		if (cleared && previousNote) {
+			notify(`Note cleared for ${item.name}.`, () => {
+				const current = kitchen.shopping.find((entry) => entry.id === id);
+				if (!current) return;
+				if (editingShoppingNoteId === id) clearEditingShoppingNoteState();
+				normalizeShoppingItem(current, {
+					name: current.name,
+					quantity: current.quantity,
+					unit: current.unit,
+					note: previousNote
+				});
+			});
+		}
 		await focusShoppingNoteButton(id);
 	}
 	async function cancelEditingShoppingNote() {
@@ -10565,6 +10583,7 @@
 			mobileNav,
 			shoppingVoiceActive: page === 'shopping' && voice.target === 'shopping' && voiceBusy,
 			shoppingEditActive: page === 'shopping' && Boolean(editingShoppingId),
+			shoppingNoteEditActive: page === 'shopping' && Boolean(editingShoppingNoteId),
 			pantryDraft,
 			plannedRecipeId,
 			recipeToDeleteId,
@@ -10625,6 +10644,9 @@
 		} else if (result.dismissed === 'shoppingEdit') {
 			e.preventDefault?.();
 			void cancelEditingShoppingItem();
+		} else if (result.dismissed === 'shoppingNoteEdit') {
+			e.preventDefault?.();
+			void cancelEditingShoppingNote();
 		} else if (result.dismissed === 'pantryDraft') {
 			e.preventDefault?.();
 			void cancelPantryEdit();

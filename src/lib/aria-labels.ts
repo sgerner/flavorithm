@@ -164,13 +164,14 @@ export interface ShoppingNoteLabels {
 	noteToggle?: string;
 	noteInput: string;
 	noteSave?: string;
+	noteCancel?: string;
 	noteClear?: string;
 }
 
 /**
  * Builds disambiguated, prefix-safe ARIA labels for inline shopper note controls (`Add note`,
- * `Edit note`, `Shopper note for …`, `Save`, and `Clear`), skipping hidden controls on rows
- * currently in full edit or note-edit mode so sibling ordinals stay contiguous and unique.
+ * `Edit note`, `Shopper note for …`, `Save`, `Cancel`, and `Clear`), skipping hidden controls on
+ * rows currently in full edit or note-edit mode so sibling ordinals stay contiguous and unique.
  */
 export function shoppingNoteLabels(
 	rows: ReadonlyArray<ShoppingNoteLabelInput>
@@ -179,6 +180,7 @@ export function shoppingNoteLabels(
 	const disambiguateEditNote = createLabelDisambiguator();
 	const disambiguateNoteInput = createLabelDisambiguator();
 	const disambiguateNoteSave = createLabelDisambiguator();
+	const disambiguateNoteCancel = createLabelDisambiguator();
 	const disambiguateNoteClear = createLabelDisambiguator();
 	const map = new Map<string, ShoppingNoteLabels>();
 
@@ -205,6 +207,9 @@ export function shoppingNoteLabels(
 			noteInput: disambiguateNoteInput(prefixSafeLabel('Shopper note for', name, source, amount)),
 			noteSave: editingNote
 				? disambiguateNoteSave(prefixSafeLabel('Save', `note for ${name}`, source, amount))
+				: undefined,
+			noteCancel: editingNote
+				? disambiguateNoteCancel(prefixSafeLabel('Cancel', `note for ${name}`, source, amount))
 				: undefined,
 			noteClear: editingNote
 				? disambiguateNoteClear(prefixSafeLabel('Clear', `note for ${name}`, source, amount))
