@@ -350,6 +350,7 @@
 		DEFAULT_CARD_TAG_LIMIT,
 		DEFAULT_RECIPE_FILTER,
 		filterRecipes,
+		filterRecipesByFacets,
 		finalizeManualRecipe,
 		formatRecipeShareText,
 		hasActiveRecipeFilters,
@@ -2675,11 +2676,20 @@
 			(item) => priorityPantryIds.includes(item.id) && isStockedPantryLot(item)
 		);
 	});
+	let usablePantryIndex = $derived(indexUsablePantry(kitchen.pantry, currentCalendarNow()));
+	let pantryMatchIndex = $derived(
+		activePriorityPantry.length
+			? indexUsablePantry(activePriorityPantry, currentCalendarNow())
+			: usablePantryIndex
+	);
 	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
 	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
 
-	let facetScopedRecipes = $derived.by(() => {
-		const nonFacetMatched = filterRecipes(
+	let nonFacetMatched = $derived.by(() => {
+		const conflictPrefs = shouldHideConflicts
+			? { diet: kitchen.preferences.diet, allergies: kitchen.preferences.allergies }
+			: undefined;
+		return filterRecipes(
 			kitchen.recipes,
 			activeView,
 			{
@@ -2688,52 +2698,50 @@
 				showHiddenRecipes,
 				hideConflictingRecipes: shouldHideConflicts
 			},
-			{
-				hasConflict: (recipe) => evaluateRecipeConflicts(recipe, kitchen.preferences).hasConflict
-			}
+			conflictPrefs
+				? {
+						hasConflict: (recipe) => evaluateRecipeConflicts(recipe, conflictPrefs).hasConflict
+					}
+				: undefined
 		);
-		if (filter !== PANTRY_FILTER) return nonFacetMatched;
-		const pantryMatched = rankPantryRecipes(
-			nonFacetMatched,
-			kitchen.pantry,
-			kitchen.preferences,
-			activePriorityPantry.length ? activePriorityPantry : undefined
-		);
-		const pantryIds = new Set(pantryMatched.map((item) => item.id));
-		return nonFacetMatched.filter((item) => pantryIds.has(item.id));
 	});
-	let baseFilteredRecipes = $derived.by(() =>
-		filterRecipes(
-			kitchen.recipes,
-			activeView,
-			{
-				filter,
-				query,
-				showHiddenRecipes,
-				tags: selectedTags,
-				cuisine: selectedCuisine,
-				hideConflictingRecipes: shouldHideConflicts
-			},
-			{
-				hasConflict: (recipe) => evaluateRecipeConflicts(recipe, kitchen.preferences).hasConflict
-			}
-		)
+	let baseFilteredRecipes = $derived(
+		filterRecipesByFacets(nonFacetMatched, {
+			tags: selectedTags,
+			cuisine: selectedCuisine
+		})
+	);
+	let facetScopedRecipes = $derived.by(() => {
+		if (filter !== PANTRY_FILTER) return nonFacetMatched;
+		if (!pantryMatchIndex.size) return [];
+		const now = currentCalendarNow();
+		return nonFacetMatched.filter(
+			(recipe) => matchRecipePantry(recipe, pantryMatchIndex, now).available > 0
+		);
+	});
+	let matchingRecipes = $derived(
+		filter === PANTRY_FILTER
+			? filterRecipesByFacets(facetScopedRecipes, {
+					tags: selectedTags,
+					cuisine: selectedCuisine
+				})
+			: baseFilteredRecipes
 	);
 	let rankedPantryMatches = $derived(
-		filter === PANTRY_FILTER
+		filter === PANTRY_FILTER && activeSort === 'recommended'
 			? rankPantryRecipes(
 					baseFilteredRecipes,
 					kitchen.pantry,
 					kitchen.preferences,
-					activePriorityPantry.length ? activePriorityPantry : undefined
+					activePriorityPantry.length ? activePriorityPantry : undefined,
+					currentCalendarNow(),
+					{
+						pantryIndex: usablePantryIndex,
+						matchIndex: pantryMatchIndex
+					}
 				)
 			: []
 	);
-	let matchingRecipes = $derived.by(() => {
-		if (filter !== PANTRY_FILTER) return baseFilteredRecipes;
-		const pantryIds = new Set(rankedPantryMatches.map((item) => item.id));
-		return baseFilteredRecipes.filter((item) => pantryIds.has(item.id));
-	});
 	let facetPickerOptions = $derived(
 		buildRecipeFacetPickerOptions(facetScopedRecipes, {
 			tags: selectedTags,
@@ -3055,7 +3063,8 @@
 	});
 	let rankedPickerRecipes = $derived(
 		rankRecipes(pickerMatchingRecipes, kitchen.pantry, kitchen.preferences, currentCalendarNow(), {
-			includeConflicts: true
+			includeConflicts: true,
+			pantryIndex: usablePantryIndex
 		})
 	);
 	let recipes = $derived.by(() => {
@@ -3069,7 +3078,8 @@
 				kitchen.preferences,
 				currentCalendarNow(),
 				{
-					includeConflicts: true
+					includeConflicts: true,
+					pantryIndex: usablePantryIndex
 				}
 			);
 		}
@@ -3137,7 +3147,6 @@
 		}
 		return map;
 	});
-	let usablePantryIndex = $derived(indexUsablePantry(kitchen.pantry, currentCalendarNow()));
 	let pantryStockSummary = $derived(summarizePantryStock(kitchen.pantry));
 	let filteredPantry = $derived(
 		filterPantryItems(

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createNewUserState, seedRecipes } from '#lib/data.ts';
+import { createInitialState, createNewUserState, seedRecipes } from '#lib/data.ts';
+import { evaluateRecipeConflicts, rankPantryRecipes, rankRecipes } from '#lib/discovery.ts';
+import { indexUsablePantry, matchRecipePantry } from '#lib/domain.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { upsertRecipe } from '#lib/kitchen-workflows.ts';
 import { mergeKitchenStates } from '#lib/offline-sync.ts';
@@ -20,6 +22,7 @@ import {
 	DEFAULT_RECIPE_FILTER,
 	DEFAULT_VIEW_SORT,
 	filterRecipes,
+	filterRecipesByFacets,
 	filterTabScrollTarget,
 	filterTabsOverflow,
 	finalizeManualRecipe,
@@ -2332,4 +2335,290 @@ test('sortRecipes(recipes, "time") orders recipes by hands-on active time before
 		sorted.map((item) => item.id),
 		['skillet-15', 'slow-cooker-15', 'stovetop-90']
 	);
+});
+
+test('filterRecipesByFacets filters by normalized cuisine and tags without altering order', () => {
+	const items: Recipe[] = [
+		{ ...recipe('r-1'), cuisine: 'Italian', tags: ['Quick', 'Soups'] },
+		{ ...recipe('r-2'), cuisine: 'Indian', tags: ['Vegetarian', 'Soup'] },
+		{ ...recipe('r-3'), cuisine: 'italian', tags: ['Vegetarian', 'Quick'] }
+	];
+
+	// No active facets returns the same list untouched
+	assert.equal(filterRecipesByFacets(items, {}), items);
+	assert.equal(filterRecipesByFacets(items, { tags: [], cuisine: '' }), items);
+
+	assert.deepEqual(
+		filterRecipesByFacets(items, { cuisine: 'ITALIAN' }).map((item) => item.id),
+		['r-1', 'r-3']
+	);
+	assert.deepEqual(
+		filterRecipesByFacets(items, { tags: ['soup'] }).map((item) => item.id),
+		['r-1', 'r-2']
+	);
+	assert.deepEqual(
+		filterRecipesByFacets(items, { cuisine: 'Italian', tags: ['quick', 'vegetarian'] }).map(
+			(item) => item.id
+		),
+		['r-3']
+	);
+});
+
+test('staged browse pipeline matches baseline across filters, facets, conflicts, priority pantry, and sort modes', () => {
+	const initial = createInitialState();
+	const now = new Date('2026-12-06T12:00:00Z');
+	const recipes: Recipe[] = [
+		...initial.recipes,
+		{
+			...recipe('extra-italian-pantry'),
+			title: 'Garlic Chickpea Skillet',
+			cuisine: 'Italian',
+			tags: ['quick', 'vegetarian', 'comfort'],
+			saved: true,
+			rating: 5,
+			time: 20,
+			ingredients: [
+				{ name: 'chickpeas', quantity: 1, unit: 'can' },
+				{ name: 'garlic', quantity: 2, unit: 'cloves' }
+			]
+		},
+		{
+			...recipe('extra-indian-conflict'),
+			title: 'Creamy Butter Chickpeas',
+			cuisine: 'Indian',
+			tags: ['comfort'],
+			saved: true,
+			rating: 4,
+			time: 35,
+			ingredients: [
+				{ name: 'chickpeas', quantity: 1, unit: 'can' },
+				{ name: 'heavy cream', quantity: 0.5, unit: 'cup' }
+			]
+		},
+		{
+			...recipe('extra-no-pantry'),
+			title: 'Saffron Risotto',
+			cuisine: 'Italian',
+			tags: ['comfort', 'vegetarian'],
+			saved: false,
+			rating: 5,
+			time: 40,
+			ingredients: [{ name: 'saffron threads', quantity: 1, unit: 'tsp' }]
+		}
+	];
+	const pantry = [
+		...initial.pantry,
+		{
+			id: 'p-chickpeas',
+			name: 'chickpeas',
+			quantity: 2,
+			unit: 'can',
+			category: 'Pantry',
+			expires: '2026-12-08'
+		},
+		{
+			id: 'p-garlic',
+			name: 'garlic',
+			quantity: 6,
+			unit: 'cloves',
+			category: 'Produce'
+		}
+	];
+	const priorityPantry = [pantry[pantry.length - 2]];
+	const preferences = {
+		...initial.preferences,
+		diet: 'dairy-free',
+		allergies: 'peanuts',
+		ratings: {
+			'extra-italian-pantry': 5,
+			'extra-no-pantry': 5
+		}
+	};
+
+	const views = ['discover', 'saved'] as const;
+	const filters = [DEFAULT_RECIPE_FILTER, PANTRY_RECIPE_FILTER, 'Quick & easy'] as const;
+	const queries = ['', 'chickpea'];
+	const tagCombos: string[][] = [[], ['comfort'], ['quick', 'vegetarian']];
+	const cuisines = ['', 'Italian', 'Indian'];
+	const conflictFlags = [false, true];
+	const prioritySets = [[], priorityPantry];
+	const sortModes = RECIPE_SORT_OPTIONS.map((opt) => opt.id);
+
+	const usablePantryIndex = indexUsablePantry(pantry, now);
+
+	for (const view of views) {
+		for (const filter of filters) {
+			for (const query of queries) {
+				for (const selectedTags of tagCombos) {
+					for (const selectedCuisine of cuisines) {
+						for (const hideConflictingRecipes of conflictFlags) {
+							for (const activePriorityPantry of prioritySets) {
+								const priorityArg = activePriorityPantry.length ? activePriorityPantry : undefined;
+
+								// Baseline pipeline
+								const baselineNonFacet = filterRecipes(
+									recipes,
+									view,
+									{
+										filter,
+										query,
+										showHiddenRecipes: false,
+										hideConflictingRecipes
+									},
+									{
+										hasConflict: (item) => evaluateRecipeConflicts(item, preferences).hasConflict
+									}
+								);
+								const baselineFacetScoped =
+									filter !== PANTRY_RECIPE_FILTER
+										? baselineNonFacet
+										: (() => {
+												const matched = rankPantryRecipes(
+													baselineNonFacet,
+													pantry,
+													preferences,
+													priorityArg,
+													now
+												);
+												const ids = new Set(matched.map((item) => item.id));
+												return baselineNonFacet.filter((item) => ids.has(item.id));
+											})();
+								const baselineBaseFiltered = filterRecipes(
+									recipes,
+									view,
+									{
+										filter,
+										query,
+										showHiddenRecipes: false,
+										tags: selectedTags,
+										cuisine: selectedCuisine,
+										hideConflictingRecipes
+									},
+									{
+										hasConflict: (item) => evaluateRecipeConflicts(item, preferences).hasConflict
+									}
+								);
+								const baselineRankedPantry =
+									filter === PANTRY_RECIPE_FILTER
+										? rankPantryRecipes(baselineBaseFiltered, pantry, preferences, priorityArg, now)
+										: [];
+								const baselineMatching =
+									filter !== PANTRY_RECIPE_FILTER
+										? baselineBaseFiltered
+										: (() => {
+												const ids = new Set(baselineRankedPantry.map((item) => item.id));
+												return baselineBaseFiltered.filter((item) => ids.has(item.id));
+											})();
+								const baselineFacetOptions = buildRecipeFacetPickerOptions(baselineFacetScoped, {
+									tags: selectedTags,
+									cuisine: selectedCuisine
+								});
+
+								// Staged pipeline
+								const pantryMatchIndex = activePriorityPantry.length
+									? indexUsablePantry(activePriorityPantry, now)
+									: usablePantryIndex;
+								const conflictPrefs = hideConflictingRecipes
+									? { diet: preferences.diet, allergies: preferences.allergies }
+									: undefined;
+								const stagedNonFacet = filterRecipes(
+									recipes,
+									view,
+									{
+										filter,
+										query,
+										showHiddenRecipes: false,
+										hideConflictingRecipes
+									},
+									conflictPrefs
+										? {
+												hasConflict: (item) =>
+													evaluateRecipeConflicts(item, conflictPrefs).hasConflict
+											}
+										: undefined
+								);
+								const stagedBaseFiltered = filterRecipesByFacets(stagedNonFacet, {
+									tags: selectedTags,
+									cuisine: selectedCuisine
+								});
+								const stagedFacetScoped =
+									filter !== PANTRY_RECIPE_FILTER
+										? stagedNonFacet
+										: !pantryMatchIndex.size
+											? []
+											: stagedNonFacet.filter(
+													(item) => matchRecipePantry(item, pantryMatchIndex, now).available > 0
+												);
+								const stagedMatching =
+									filter === PANTRY_RECIPE_FILTER
+										? filterRecipesByFacets(stagedFacetScoped, {
+												tags: selectedTags,
+												cuisine: selectedCuisine
+											})
+										: stagedBaseFiltered;
+								const stagedFacetOptions = buildRecipeFacetPickerOptions(stagedFacetScoped, {
+									tags: selectedTags,
+									cuisine: selectedCuisine
+								});
+
+								assert.deepEqual(
+									stagedFacetScoped.map((item) => item.id),
+									baselineFacetScoped.map((item) => item.id)
+								);
+								assert.deepEqual(
+									stagedBaseFiltered.map((item) => item.id),
+									baselineBaseFiltered.map((item) => item.id)
+								);
+								assert.deepEqual(
+									stagedMatching.map((item) => item.id),
+									baselineMatching.map((item) => item.id)
+								);
+								assert.deepEqual(stagedFacetOptions, baselineFacetOptions);
+
+								for (const activeSort of sortModes) {
+									const baselineFinal =
+										filter === PANTRY_RECIPE_FILTER && activeSort === 'recommended'
+											? baselineRankedPantry
+											: activeSort === 'recommended'
+												? rankRecipes(baselineMatching, pantry, preferences, now, {
+														includeConflicts: true
+													})
+												: sortRecipes(baselineMatching, activeSort, { preferences });
+
+									const stagedRankedPantry =
+										filter === PANTRY_RECIPE_FILTER && activeSort === 'recommended'
+											? rankPantryRecipes(
+													stagedBaseFiltered,
+													pantry,
+													preferences,
+													priorityArg,
+													now,
+													{
+														pantryIndex: usablePantryIndex,
+														matchIndex: pantryMatchIndex
+													}
+												)
+											: [];
+									const stagedFinal =
+										filter === PANTRY_RECIPE_FILTER && activeSort === 'recommended'
+											? stagedRankedPantry
+											: activeSort === 'recommended'
+												? rankRecipes(stagedMatching, pantry, preferences, now, {
+														includeConflicts: true,
+														pantryIndex: usablePantryIndex
+													})
+												: sortRecipes(stagedMatching, activeSort, { preferences });
+
+									assert.deepEqual(
+										stagedFinal.map((item) => item.id),
+										baselineFinal.map((item) => item.id)
+									);
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 });
