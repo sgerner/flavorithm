@@ -6,10 +6,24 @@ import {
 	isDraftNutritionStale,
 	type RecipeDraftBaseline
 } from '#lib/recipe-draft.ts';
+import { extractRecipeUrlFromText } from '#lib/recipe-scraper.ts';
 import type { AppState, Recipe } from '#lib/types.ts';
 
+export const MAX_IMPORT_URL_LENGTH = 2048;
 export const MAX_IMPORT_TEXT_LENGTH = 20_000;
 export const MAX_IMPORT_ADJUSTMENTS_LENGTH = 2_000;
+export const INCOMING_IMPORT_QUERY_PARAMS = [
+	'url',
+	'text',
+	'title',
+	'recipe_import_url',
+	'import'
+] as const;
+
+export type IncomingImportClip = {
+	url: string;
+	text: string;
+};
 
 export type ImportSession = {
 	url: string;
@@ -102,17 +116,125 @@ export type ReplacedImportSession = ImportSessionUndoHandle & {
 	) => { ok: true; session: ImportSession } | { ok: false };
 };
 
+export function parseIncomingImportParams(
+	searchParams: URLSearchParams
+): IncomingImportClip | null {
+	const rawUrl = searchParams.get('url')?.trim() ?? '';
+	const rawRecipeImportUrl = searchParams.get('recipe_import_url')?.trim() ?? '';
+	const rawImport = searchParams.get('import')?.trim() ?? '';
+	const rawText = searchParams.get('text')?.trim() ?? '';
+	const rawTitle = searchParams.get('title')?.trim() ?? '';
+
+	let url = '';
+	const noteParts: string[] = [];
+
+	const tryExtractSingleUrl = (
+		value: string
+	): { url: string; notes: string; rejected: boolean } => {
+		if (!value) return { url: '', notes: '', rejected: false };
+		const extracted = extractRecipeUrlFromText(value);
+		if (
+			extracted.urlCount === 1 &&
+			!extracted.hasUnsupportedScheme &&
+			extracted.url &&
+			extracted.url.length <= MAX_IMPORT_URL_LENGTH
+		) {
+			return { url: extracted.url, notes: extracted.notes, rejected: false };
+		}
+		return {
+			url: '',
+			notes: '',
+			rejected: extracted.hasUnsupportedScheme || extracted.urlCount > 0
+		};
+	};
+
+	const urlCandidates = [rawUrl, rawRecipeImportUrl, rawImport];
+	let importUsedAsUrl = false;
+	let importRejected = false;
+	for (let i = 0; i < urlCandidates.length; i += 1) {
+		const candidate = urlCandidates[i];
+		if (!candidate) continue;
+		const parsed = tryExtractSingleUrl(candidate);
+		if (parsed.url) {
+			if (!url) {
+				url = parsed.url;
+				if (parsed.notes) noteParts.push(parsed.notes);
+			}
+			if (i === 2) importUsedAsUrl = true;
+		} else if (i === 2) {
+			importRejected = parsed.rejected;
+		}
+	}
+
+	let textNotes = '';
+	if (rawText) {
+		const extractedText = extractRecipeUrlFromText(rawText);
+		if (
+			!url &&
+			extractedText.urlCount === 1 &&
+			!extractedText.hasUnsupportedScheme &&
+			extractedText.url &&
+			extractedText.url.length <= MAX_IMPORT_URL_LENGTH
+		) {
+			url = extractedText.url;
+			textNotes = extractedText.notes;
+		} else if (url && extractedText.url === url && !extractedText.hasUnsupportedScheme) {
+			textNotes = extractedText.notes;
+		} else if (!extractedText.hasUnsupportedScheme || extractedText.urlCount === 0) {
+			textNotes = rawText;
+		}
+	} else if (rawImport && !importUsedAsUrl && !importRejected) {
+		textNotes = rawImport;
+	}
+
+	if (textNotes) {
+		noteParts.push(textNotes);
+	}
+
+	let combinedNotes = noteParts.filter(Boolean).join('\n').trim();
+	if (rawTitle) {
+		const normalizedTitle = rawTitle.toLowerCase();
+		const normalizedNotes = combinedNotes.toLowerCase();
+		if (!combinedNotes) {
+			combinedNotes = rawTitle;
+		} else if (!normalizedNotes.includes(normalizedTitle)) {
+			combinedNotes = `${rawTitle}\n${combinedNotes}`;
+		}
+	}
+
+	const text = combinedNotes.slice(0, MAX_IMPORT_TEXT_LENGTH);
+	if (!url && !text) return null;
+	return { url, text };
+}
+
+export function buildImportBookmarkletHref(origin: string | null | undefined): string {
+	const trimmed = typeof origin === 'string' ? origin.trim() : '';
+	if (!trimmed) return '';
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		return '';
+	}
+	if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || !parsed.host) {
+		return '';
+	}
+	const targetBase = JSON.stringify(`${parsed.protocol}//${parsed.host}/`);
+	return `javascript:(()=>{const u=new URL(${targetBase});u.searchParams.set("url",location.href);if(document.title)u.searchParams.set("title",document.title);window.open(u.toString(),"_blank","noopener")||location.assign(u.toString())})();`;
+}
+
 export function replaceImportSessionWithUrl(
 	current: ImportSession,
 	url: string,
-	options?: { owner?: string }
+	options?: { owner?: string; text?: string }
 ): ReplacedImportSession {
 	invalidateImportSessionUndo(current);
-	const session: ImportSession = { ...emptyImportSession(), url };
+	const text = (options?.text ?? '').slice(0, MAX_IMPORT_TEXT_LENGTH);
+	const session: ImportSession = { ...emptyImportSession(), url, text };
 	const replacedContent =
 		hasUnsavedImportContent(current) &&
 		(current.url !== url ||
-			Boolean(current.text.trim()) ||
+			current.text.trim() !== text.trim() ||
 			Boolean(current.adjustments?.trim()) ||
 			Boolean(current.photo) ||
 			current.draft !== null ||

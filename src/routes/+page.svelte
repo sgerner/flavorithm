@@ -499,7 +499,9 @@
 		type ConnectionPollHandle
 	} from '#lib/ai-connections.ts';
 	import {
+		buildManagedLoginUrl,
 		canonicalEqual,
+		clearSessionImportClip,
 		clearSessionResetToken,
 		consumeHostAIDefaultNotice,
 		createAccountCatalogCache,
@@ -510,7 +512,10 @@
 		hasKitchenUndoDelta,
 		isConnectivityLogoutError,
 		mergeKitchenUndo,
+		persistSessionImportClip,
+		readSessionImportClip,
 		reconcileChatGPTPreferences,
+		resolveInitialImportClip,
 		resolveInitialResetToken,
 		runConcurrentModelCatalog,
 		runHouseholdTransition,
@@ -576,12 +581,14 @@
 		emptyGeneratedBatch,
 		emptyImportSession,
 		hasUnsavedImportContent,
+		INCOMING_IMPORT_QUERY_PARAMS,
 		invalidateImportSessionUndo,
 		isReviewingGeneratedBatch,
 		isReviewingImportDraft,
 		registerImportSessionUndo,
 		replaceImportSessionWithUrl,
 		type ImportSession,
+		type IncomingImportClip,
 		stageGeneratedRecipes,
 		toggleGeneratedCandidate,
 		type GeneratedRecipeBatch
@@ -1378,7 +1385,9 @@
 		const trigger =
 			eventOrTrigger && 'focus' in eventOrTrigger ? eventOrTrigger : activeFocusedElement();
 		if (installationAuthMode === 'oidc') {
-			window.location.assign(providerLoginUrl ?? '/auth/login');
+			window.location.assign(
+				buildManagedLoginUrl(providerLoginUrl ?? '/auth/login', window.location.href)
+			);
 			return;
 		}
 		if (installationAuthMode === 'proxy') {
@@ -1558,8 +1567,11 @@
 	}
 	function renewManagedSession(error: unknown) {
 		if (!navigator.onLine || (error as { status?: number })?.status !== 401) return;
-		if (installationAuthMode === 'oidc') window.location.assign('/auth/login');
-		else if (installationAuthMode === 'proxy') window.location.reload();
+		if (installationAuthMode === 'oidc') {
+			window.location.assign(
+				buildManagedLoginUrl(providerLoginUrl ?? '/auth/login', window.location.href)
+			);
+		} else if (installationAuthMode === 'proxy') window.location.reload();
 	}
 	function startSessionRenewal() {
 		if (user && !sessionExpired) {
@@ -1568,7 +1580,9 @@
 		}
 		if (installationAuthMode === 'oidc') {
 			clearManagedIdentity();
-			window.location.assign(providerLoginUrl ?? '/auth/login');
+			window.location.assign(
+				buildManagedLoginUrl(providerLoginUrl ?? '/auth/login', window.location.href)
+			);
 			return;
 		}
 		if (installationAuthMode === 'proxy') {
@@ -4598,12 +4612,30 @@
 			authMode = 'login';
 			if (resolvedReset.openResetModal) modal = 'reset';
 		}
-		if (returnFromChatGPT || reset || verificationToken) {
+		const resolvedImportClip = resolveInitialImportClip({
+			searchParams: pageUrl.searchParams,
+			sessionStorage: safeBrowserStorage('sessionStorage')
+		});
+		if (returnFromChatGPT || reset || verificationToken || resolvedImportClip.hadQueryParams) {
 			pageUrl.searchParams.delete('chatgpt');
 			pageUrl.searchParams.delete('reset');
 			pageUrl.searchParams.delete('verify');
+			for (const param of INCOMING_IMPORT_QUERY_PARAMS) {
+				pageUrl.searchParams.delete(param);
+			}
 			window.history.replaceState({}, '', `${pageUrl.pathname}${pageUrl.search}${pageUrl.hash}`);
 		}
+		const resumePendingImportClipAfterHydration = (allowUrlClips: boolean) => {
+			if (returnFromChatGPT || resolvedReset.openResetModal || householdLocked) return;
+			const storage = safeBrowserStorage('sessionStorage');
+			const pendingClip = readSessionImportClip(storage) ?? resolvedImportClip.clip;
+			if (!pendingClip) return;
+			if (!allowUrlClips && pendingClip.url) return;
+			if (user || !pendingClip.url) {
+				clearSessionImportClip(storage);
+			}
+			applyIncomingImportClip(pendingClip, { autoCapture: true });
+		};
 		request('/api/auth?hydrate=1')
 			.then(async (data) => {
 				updateAuthMetadata(data);
@@ -4726,6 +4758,9 @@
 						notify('That verification link is invalid or expired. Sign in and request a new one.');
 					}
 				}
+				if (nextUser || (!managedAuth && !sessionExpired)) {
+					resumePendingImportClipAfterHydration(true);
+				}
 			})
 			.catch((error) => {
 				if (managedAuth) {
@@ -4768,6 +4803,9 @@
 						? 'Your organization session could not be confirmed. Reconnect to continue.'
 						: 'Working locally. Pending edits will retry when you reconnect.'
 				);
+				if (!managedAuth && !sessionExpired) {
+					resumePendingImportClipAfterHydration(false);
+				}
 			})
 			.finally(() => {
 				guestPersistenceReady = true;
@@ -5567,6 +5605,8 @@
 			}
 			const nextStep = resolvePostSetupAction(pendingAIContinuation, isAIReady());
 			const voiceNextStep = resolveVoicePostAuth(pendingVoiceContinuation);
+			const pendingImportStorage = safeBrowserStorage('sessionStorage');
+			const pendingImportClip = readSessionImportClip(pendingImportStorage);
 			if (nextStep === 'settings') {
 				await openSettings(true);
 			} else if (nextStep === 'resume') {
@@ -5579,10 +5619,18 @@
 				pendingVoiceContinuation = voiceNextStep.continuation;
 				resumeDialog = '';
 				restoreVoiceSurface(voiceNextStep.surface);
+			} else if (pendingImportClip) {
+				clearSessionImportClip(pendingImportStorage);
+				resumeDialog = '';
+				applyIncomingImportClip(pendingImportClip, { autoCapture: true });
 			} else if (resumeDialog) {
 				const target = resumeDialog;
 				resumeDialog = '';
-				openModal(target);
+				if (target === 'import' && importSession.url.trim()) {
+					openImport(undefined, { autoCapture: true });
+				} else {
+					openModal(target);
+				}
 				if (target === 'household') {
 					await runHouseholdMutation(refreshHousehold);
 				}
@@ -5640,6 +5688,7 @@
 				}
 				notify('Signing out. The latest edits may still be syncing.');
 			}
+			clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 			clearManagedIdentity();
 			window.location.assign(providerLogoutUrl);
 			return;
@@ -5660,6 +5709,7 @@
 					kitchenSync?.discardPending?.(departingUser);
 				}
 				if (online) await request('/api/auth', { action: 'logout' }).catch(() => {});
+				clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 				restoreGuestSession();
 				openModal('');
 				notify(
@@ -5698,6 +5748,7 @@
 			if (discardUnsynced && departingUser) {
 				kitchenSync?.discardPending?.(departingUser);
 			}
+			clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 			restoreGuestSession();
 			openModal('');
 			notify(
@@ -10703,48 +10754,68 @@
 		selectedDetailTab = 'recipe';
 		selectedId = target.id;
 	}
-	function importRecipe(url: string) {
+	function applyIncomingImportClip(
+		clip: IncomingImportClip,
+		options?: { fromSearch?: boolean; autoCapture?: boolean }
+	) {
 		if (!requireActiveHouseholdSession()) return;
 		if (voice.target === 'import') voiceController.clearImportAudio();
 		voiceController.clearImportAudio();
-		const launchedFromSearch = modal === 'search' || searchResults.length > 0;
+		const launchedFromSearch = Boolean(
+			options?.fromSearch && (modal === 'search' || searchResults.length > 0)
+		);
 		const replacedOwner = statusOwner;
 		invalidateImportSessionUndo(importSession);
-		const replaced = replaceImportSessionWithUrl($state.snapshot(importSession), url, {
-			owner: replacedOwner
+		const replaced = replaceImportSessionWithUrl($state.snapshot(importSession), clip.url, {
+			owner: replacedOwner,
+			text: clip.text
 		});
 		importSession = replaced.session;
 		const replacedSession = importSession;
 		if (replaced.previous) {
 			registerImportSessionUndo(replacedSession, replaced);
 		}
-		openImport(undefined, { fromSearch: launchedFromSearch, autoCapture: true });
+		openImport(undefined, {
+			fromSearch: launchedFromSearch,
+			autoCapture: options?.autoCapture ?? true
+		});
 		if (replaced.previous) {
-			notify('Recipe link loaded. Undo to restore your previous import.', () => {
-				if (
-					statusOwner !== replacedOwner ||
-					importSession !== replacedSession ||
-					recipeImport?.hasUnappliedInput?.()
-				) {
-					notify('Your import changed again. Review the current input before continuing.');
-					return;
+			notify(
+				clip.url
+					? 'Recipe link loaded. Undo to restore your previous import.'
+					: 'Recipe loaded. Undo to restore your previous import.',
+				() => {
+					if (
+						statusOwner !== replacedOwner ||
+						importSession !== replacedSession ||
+						recipeImport?.hasUnappliedInput?.()
+					) {
+						notify('Your import changed again. Review the current input before continuing.');
+						return;
+					}
+					const rolledBack = replaced.rollback($state.snapshot(importSession), {
+						currentOwner: statusOwner
+					});
+					if (!rolledBack.ok) {
+						notify('Your import changed again. Review the current input before continuing.');
+						return;
+					}
+					voiceController.clearImportAudio();
+					importFromSearch = false;
+					autoStartImport = false;
+					importSession = rolledBack.session;
+					resumeDialog = '';
+					error = '';
+					openModal('import');
 				}
-				const rolledBack = replaced.rollback($state.snapshot(importSession), {
-					currentOwner: statusOwner
-				});
-				if (!rolledBack.ok) {
-					notify('Your import changed again. Review the current input before continuing.');
-					return;
-				}
-				voiceController.clearImportAudio();
-				importFromSearch = false;
-				autoStartImport = false;
-				importSession = rolledBack.session;
-				resumeDialog = '';
-				error = '';
-				openModal('import');
-			});
+			);
 		}
+	}
+	function importRecipe(url: string) {
+		applyIncomingImportClip(
+			{ url, text: '' },
+			{ fromSearch: modal === 'search' || searchResults.length > 0, autoCapture: true }
+		);
 	}
 	function openImportAISettings() {
 		autoStartImport = false;
@@ -10804,13 +10875,17 @@
 			: '';
 		if (targetUrl) {
 			if (!user) {
+				persistSessionImportClip(safeBrowserStorage('sessionStorage'), {
+					url: targetUrl,
+					text: importNotes
+				});
+				resumeDialog = 'import';
 				openAuthentication();
 				notify(
 					managedAuth
 						? 'Sign in through your organization to import recipes.'
 						: 'Create an account or sign in to import recipes.'
 				);
-				resumeDialog = 'import';
 				return null;
 			}
 			const useHost = Boolean(chatGPT.host && !kitchen.preferences.usePersonalAI);
@@ -10851,6 +10926,7 @@
 					signal
 				);
 				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+				clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 				return imported;
 			} catch (err) {
 				if (useHost && isHostAIFallbackError(err)) {
@@ -10890,6 +10966,7 @@
 			const localDraft = parseStructuredRecipeText(trimmedPrompt);
 			if (localDraft) {
 				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+				clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 				return localDraft;
 			}
 		}
@@ -11553,6 +11630,7 @@
 					// Ignore blocked browser storage when clearing account keys.
 				}
 			}
+			clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 			restoreGuestSession();
 			confirmingInviteId = '';
 			stagedScanFile = null;
