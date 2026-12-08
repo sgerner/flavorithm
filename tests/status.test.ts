@@ -466,6 +466,149 @@ test('status store tracks --toast-clearance, restores focus when dismissing or u
 	assert.equal(activeElement, otherControl);
 });
 
+test('trackStickyTopClearance syncs topbar and voice banner custom properties across ResizeObserver, resize, and modal/root handoff', () => {
+	const rootStyleProps = new Map<string, string>();
+	const modalStyleProps = new Map<string, string>();
+	const resizeListeners = new Set<() => void>();
+	const observerCallbacks = new Map<HTMLElement, () => void>();
+	let disconnected = 0;
+
+	class FakeResizeObserver {
+		private cb: () => void;
+		private target: HTMLElement | null = null;
+		constructor(cb: () => void) {
+			this.cb = cb;
+		}
+		observe(target: HTMLElement) {
+			this.target = target;
+			observerCallbacks.set(target, this.cb);
+		}
+		disconnect() {
+			disconnected += 1;
+			if (this.target) observerCallbacks.delete(this.target);
+			this.target = null;
+		}
+	}
+
+	const rootEl = {
+		style: {
+			setProperty: (name: string, value: string) => rootStyleProps.set(name, value),
+			removeProperty: (name: string) => rootStyleProps.delete(name)
+		}
+	} as unknown as HTMLElement;
+
+	const modalDialogEl = {
+		style: {
+			setProperty: (name: string, value: string) => modalStyleProps.set(name, value),
+			removeProperty: (name: string) => modalStyleProps.delete(name)
+		}
+	} as unknown as HTMLElement;
+
+	const store = createStatusStore({
+		domEnv: {
+			document: { documentElement: rootEl } as unknown as Document,
+			window: {
+				addEventListener: (type: string, fn: () => void) => {
+					if (type === 'resize') resizeListeners.add(fn);
+				},
+				removeEventListener: (type: string, fn: () => void) => {
+					if (type === 'resize') resizeListeners.delete(fn);
+				}
+			} as unknown as Window & typeof globalThis,
+			ResizeObserver: FakeResizeObserver as unknown as typeof ResizeObserver
+		}
+	});
+
+	// 1. Topbar tracks --topbar-height and --topbar-clearance (+12px), updates on ResizeObserver & window resize, and cleans up on destroy
+	let topbarHeight = 78;
+	const topbarNode = {
+		get offsetHeight() {
+			return topbarHeight;
+		},
+		getBoundingClientRect: () => ({ height: topbarHeight })
+	} as unknown as HTMLElement;
+
+	const topbarAction = store.trackStickyTopClearance(topbarNode, {
+		property: '--topbar-clearance',
+		heightProperty: '--topbar-height'
+	});
+	assert.equal(rootStyleProps.get('--topbar-height'), '78px');
+	assert.equal(rootStyleProps.get('--topbar-clearance'), '90px');
+
+	// Simulate 320px reflow wrapping topbar to two rows (111px)
+	topbarHeight = 111;
+	observerCallbacks.get(topbarNode)?.();
+	assert.equal(rootStyleProps.get('--topbar-height'), '111px');
+	assert.equal(rootStyleProps.get('--topbar-clearance'), '123px');
+
+	// Window resize also resyncs
+	topbarHeight = 115.2;
+	for (const listener of resizeListeners) listener();
+	assert.equal(rootStyleProps.get('--topbar-height'), '116px');
+	assert.equal(rootStyleProps.get('--topbar-clearance'), '128px');
+
+	// 2. VoiceSessionBanner inside [data-modal-dialog] writes --modal-top-clearance on dialog and preserves ownership during busy -> recovery swap
+	let busyVoiceHeight = 96;
+	const modalVoiceBusy = {
+		get offsetHeight() {
+			return busyVoiceHeight;
+		},
+		getBoundingClientRect: () => ({ height: busyVoiceHeight }),
+		closest: (selector: string) => (selector === '[data-modal-dialog]' ? modalDialogEl : null)
+	} as unknown as HTMLElement;
+
+	let recoveryVoiceHeight = 148;
+	const modalVoiceRecovery = {
+		get offsetHeight() {
+			return recoveryVoiceHeight;
+		},
+		getBoundingClientRect: () => ({ height: recoveryVoiceHeight }),
+		closest: (selector: string) => (selector === '[data-modal-dialog]' ? modalDialogEl : null)
+	} as unknown as HTMLElement;
+
+	const voiceResolver = (node: HTMLElement, doc: Document | undefined) => {
+		const modalDialog = node.closest?.('[data-modal-dialog]') as HTMLElement | null;
+		return modalDialog
+			? { target: modalDialog, property: '--modal-top-clearance' }
+			: { target: doc?.documentElement, property: '--page-voice-clearance' };
+	};
+
+	const busyAction = store.trackStickyTopClearance(modalVoiceBusy, voiceResolver);
+	assert.equal(modalStyleProps.get('--modal-top-clearance'), '108px');
+	assert.equal(rootStyleProps.has('--page-voice-clearance'), false);
+
+	// Mount recovery banner before busy banner destroys (simulating branch swap)
+	const recoveryAction = store.trackStickyTopClearance(modalVoiceRecovery, voiceResolver);
+	assert.equal(modalStyleProps.get('--modal-top-clearance'), '160px');
+
+	// Destroying the older busy node must NOT wipe the newer recovery node's clearance
+	busyAction.destroy();
+	assert.equal(modalStyleProps.get('--modal-top-clearance'), '160px');
+
+	// Dismissing the active recovery banner removes --modal-top-clearance immediately
+	recoveryAction.destroy();
+	assert.equal(modalStyleProps.has('--modal-top-clearance'), false);
+
+	// 3. VoiceSessionBanner in ShoppingView (outside modal) writes --page-voice-clearance on documentElement
+	const shoppingVoiceNode = {
+		offsetHeight: 102,
+		getBoundingClientRect: () => ({ height: 102 }),
+		closest: () => null
+	} as unknown as HTMLElement;
+	const shoppingVoiceAction = store.trackStickyTopClearance(shoppingVoiceNode, voiceResolver);
+	assert.equal(rootStyleProps.get('--page-voice-clearance'), '114px');
+	assert.equal(modalStyleProps.has('--modal-top-clearance'), false);
+
+	shoppingVoiceAction.destroy();
+	assert.equal(rootStyleProps.has('--page-voice-clearance'), false);
+
+	topbarAction.destroy();
+	assert.equal(rootStyleProps.has('--topbar-height'), false);
+	assert.equal(rootStyleProps.has('--topbar-clearance'), false);
+	assert.equal(resizeListeners.size, 0);
+	assert.equal(disconnected, 4);
+});
+
 // --- Real Svelte 5 client ModalDialog + StatusRegion 300ms outro handoff harness ---
 
 type ListenerRecord = { fn: (event: any) => void; capture: boolean };

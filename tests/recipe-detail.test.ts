@@ -754,3 +754,84 @@ test('RecipeDetail inline Edit tags resolves canonical variants and dismisses on
 	assert.match(editorHtml, /id="editor-tag-picker"/);
 	assert.match(editorHtml, /aria-label="weeknight add tag"/);
 });
+
+test('RecipeDetail renders per-recipe cook count, last-cooked date, and recent cook dates inside .detail-meta', () => {
+	const componentAllowlist = {
+		...createPageModulePreset({}, { mode: 'server' }),
+		'#lib/components/ModalDialog.svelte': componentModule(
+			loadSvelteServerComponent(
+				compileSvelteServer(
+					readRepoFile('src/lib/components/ModalDialog.svelte'),
+					'ModalDialog.svelte'
+				),
+				{
+					...createPageModulePreset({}, { mode: 'server' }),
+					'#lib/components/DialogCloseButton.svelte': noopComponentModule
+				},
+				{},
+				'ModalDialog.svelte'
+			)
+		),
+		'#lib/components/StatusRegion.svelte': noopComponentModule,
+		'#lib/components/ToggleButton.svelte': noopComponentModule
+	};
+	const RecipeDetailServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/RecipeDetail.svelte'),
+			'RecipeDetail.svelte'
+		),
+		componentAllowlist,
+		{},
+		'RecipeDetail.svelte'
+	);
+
+	const baseProps = {
+		recipe: sampleRecipe(),
+		close: () => {},
+		save: () => {},
+		shop: () => {},
+		plan: () => {},
+		rate: () => {},
+		nutrition: () => {},
+		edit: () => {},
+		remove: () => {},
+		toggleHidden: () => {},
+		busy: false
+	};
+
+	const neverCookedHtml = render(RecipeDetailServer, { props: baseProps }).body;
+	assert.match(neverCookedHtml, /class="detail-cook-history"[\s\S]*?Never cooked/);
+	assert.doesNotMatch(neverCookedHtml, /class="detail-recent-cooks"/);
+
+	const dec4 = new Date(2026, 11, 4, 12, 0, 0).toISOString();
+	const nov20 = new Date(2026, 10, 20, 12, 0, 0).toISOString();
+	const cookedHtml = render(RecipeDetailServer, {
+		props: {
+			...baseProps,
+			cookSummary: {
+				recipeId: 'lemon-pasta',
+				cookCount: 3,
+				lastCookedAt: dec4,
+				lastCookedTime: Date.parse(dec4),
+				recentMeals: [
+					{
+						mealId: 'm-3',
+						completedAt: dec4,
+						completedTime: Date.parse(dec4),
+						date: '2026-12-04',
+						slot: 'Dinner'
+					},
+					{
+						mealId: 'm-2',
+						completedAt: nov20,
+						completedTime: Date.parse(nov20),
+						date: '2026-11-20',
+						slot: 'Dinner'
+					}
+				]
+			}
+		}
+	}).body;
+	assert.match(cookedHtml, /class="detail-cook-history"[\s\S]*?Cooked 3 times · Last cooked/);
+	assert.match(cookedHtml, /class="detail-recent-cooks"[\s\S]*?Recent: Dec 4, Nov 20/);
+});

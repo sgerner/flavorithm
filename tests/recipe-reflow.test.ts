@@ -304,3 +304,61 @@ test('RecipeDetail renders static Hidden visibility badge and interactive cuisin
 	assert.ok(detailMetaMatch);
 	assert.match(detailMetaMatch[1], /recipeDetailTimeBadges\(recipe\)/);
 });
+
+test('RecipeDetail nutrition diff rows allow wrapping and stack cleanly below 650px', () => {
+	const detailRules = extractCssRuleBlocks(extractSvelteStyle(detailSource), {
+		expandSelectors: true
+	});
+
+	const nowrapNutritionDiff = detailRules.filter(
+		(rule) =>
+			(rule.selector.includes('.nutrition-diff-values') ||
+				rule.selector.includes('.nutrition-diff-delta')) &&
+			/white-space\s*:\s*nowrap\b/.test(rule.body)
+	);
+	assert.deepEqual(nowrapNutritionDiff, []);
+
+	const baseDiffRow = detailRules.find(
+		(rule) => rule.media === null && rule.selector === '.nutrition-diff-row'
+	);
+	assert.ok(baseDiffRow);
+	assert.match(baseDiffRow.body, /display\s*:\s*grid\b/);
+
+	for (const selector of [
+		'.nutrition-diff-row > b',
+		'.nutrition-diff-values',
+		'.nutrition-diff-delta'
+	]) {
+		const baseCell = detailRules.find((rule) => rule.media === null && rule.selector === selector);
+		assert.ok(baseCell, `Expected base rule for ${selector}`);
+		assert.match(baseCell.body, /min-width\s*:\s*0\b/);
+		assert.match(baseCell.body, /overflow-wrap\s*:\s*anywhere\b/);
+		if (selector !== '.nutrition-diff-row > b') {
+			assert.match(baseCell.body, /white-space\s*:\s*normal\b/);
+		}
+	}
+
+	const mobileDetailRules = detailRules.filter(
+		(rule) => rule.media !== null && rule.media.includes('max-width: 650px')
+	);
+
+	const mobileDiffRow = mobileDetailRules.find((rule) => rule.selector === '.nutrition-diff-row');
+	assert.ok(mobileDiffRow);
+	assert.match(mobileDiffRow.body, /display\s*:\s*flex\b/);
+	assert.match(mobileDiffRow.body, /flex-wrap\s*:\s*wrap\b/);
+	assert.match(mobileDiffRow.body, /align-items\s*:\s*baseline\b/);
+	assert.match(mobileDiffRow.body, /justify-content\s*:\s*space-between\b/);
+	assert.match(mobileDiffRow.body, /gap\s*:\s*4px 10px\b/);
+
+	const mobileDiffLabel = mobileDetailRules.find(
+		(rule) => rule.selector === '.nutrition-diff-row > b'
+	);
+	assert.ok(mobileDiffLabel);
+	assert.match(mobileDiffLabel.body, /flex\s*:\s*1\s+0\s+100%(?:\s*;|\s*$)/);
+
+	const mobileDiffDelta = mobileDetailRules.find(
+		(rule) => rule.selector === '.nutrition-diff-delta'
+	);
+	assert.ok(mobileDiffDelta);
+	assert.match(mobileDiffDelta.body, /text-align\s*:\s*left\b/);
+});

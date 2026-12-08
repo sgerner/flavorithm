@@ -296,3 +296,118 @@ export function cleanRecipeSourceName(sourceName: string | undefined): string | 
 		typeof sourceName === 'string' ? sourceName.trim().slice(0, MAX_RECIPE_SOURCE_NAME_LENGTH) : '';
 	return trimmed || undefined;
 }
+
+export type RecipeCookHistoryEntry = {
+	mealId: string;
+	completedAt: string;
+	completedTime: number;
+	date: string;
+	slot: string;
+	servings?: number;
+};
+
+export type RecipeCookSummary = {
+	recipeId: string;
+	cookCount: number;
+	lastCookedAt: string;
+	lastCookedTime: number;
+	recentMeals: RecipeCookHistoryEntry[];
+};
+
+export type RecipeCookHistoryIndex = ReadonlyMap<string, RecipeCookSummary>;
+
+const MS_PER_DAY = 86_400_000;
+const shortCookDateFormatter = new Intl.DateTimeFormat('en', {
+	month: 'short',
+	day: 'numeric'
+});
+const shortCookDateWithYearFormatter = new Intl.DateTimeFormat('en', {
+	month: 'short',
+	day: 'numeric',
+	year: 'numeric'
+});
+
+function resolveReferenceDate(now?: Date | number): Date {
+	if (now instanceof Date && Number.isFinite(now.getTime())) return now;
+	if (typeof now === 'number' && Number.isFinite(now)) return new Date(now);
+	return new Date();
+}
+
+function startOfLocalDayMs(date: Date): number {
+	return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+}
+
+export function formatRelativeCookDate(completedAt: string, now?: Date | number): string {
+	if (!completedAt || typeof completedAt !== 'string') return '';
+	const parsed = Date.parse(completedAt);
+	if (!Number.isFinite(parsed)) return '';
+	const refDate = resolveReferenceDate(now);
+	const cookedDate = new Date(parsed);
+	const diffDays = Math.round(
+		(startOfLocalDayMs(refDate) - startOfLocalDayMs(cookedDate)) / MS_PER_DAY
+	);
+	if (diffDays <= 0) return 'today';
+	if (diffDays === 1) return 'yesterday';
+	if (diffDays < 7) return `${diffDays} days ago`;
+	if (diffDays < 30) {
+		const weeks = Math.floor(diffDays / 7);
+		return weeks === 1 ? '1 week ago' : `${weeks} weeks ago`;
+	}
+	if (diffDays < 365) {
+		const months = Math.floor(diffDays / 30);
+		return months === 1 ? '1 month ago' : `${months} months ago`;
+	}
+	const years = Math.floor(diffDays / 365);
+	return years === 1 ? '1 year ago' : `${years} years ago`;
+}
+
+export function formatShortCookDate(completedAt: string, now?: Date | number): string {
+	if (!completedAt || typeof completedAt !== 'string') return '';
+	const parsed = Date.parse(completedAt);
+	if (!Number.isFinite(parsed)) return '';
+	const refDate = resolveReferenceDate(now);
+	const cookedDate = new Date(parsed);
+	return cookedDate.getFullYear() === refDate.getFullYear()
+		? shortCookDateFormatter.format(cookedDate)
+		: shortCookDateWithYearFormatter.format(cookedDate);
+}
+
+export function formatRecipeCookMeta(
+	summary: RecipeCookSummary | null | undefined,
+	now?: Date | number
+): string {
+	if (!summary || summary.cookCount <= 0) return 'Never cooked';
+	const recency = formatRelativeCookDate(summary.lastCookedAt, now);
+	return recency ? `Cooked ${recency} · ${summary.cookCount}x` : `Cooked ${summary.cookCount}x`;
+}
+
+export function formatRecipeCookDetailSummary(
+	summary: RecipeCookSummary | null | undefined,
+	now?: Date | number
+): string {
+	if (!summary || summary.cookCount <= 0) return 'Never cooked';
+	const countLabel = `Cooked ${summary.cookCount} ${summary.cookCount === 1 ? 'time' : 'times'}`;
+	const recency = formatRelativeCookDate(summary.lastCookedAt, now);
+	const shortDate = formatShortCookDate(summary.lastCookedAt, now);
+	if (recency && shortDate) {
+		return `${countLabel} · Last cooked ${recency} (${shortDate})`;
+	}
+	if (recency) return `${countLabel} · Last cooked ${recency}`;
+	if (shortDate) return `${countLabel} · Last cooked ${shortDate}`;
+	return countLabel;
+}
+
+export function formatRecentCookDates(
+	entries: readonly RecipeCookHistoryEntry[],
+	now?: Date | number,
+	limit = 3
+): string {
+	const labels: string[] = [];
+	const max = Math.max(0, Math.floor(limit));
+	for (const entry of entries) {
+		if (labels.length >= max) break;
+		const formatted = formatShortCookDate(entry.completedAt, now);
+		if (formatted) labels.push(formatted);
+	}
+	return labels.join(', ');
+}

@@ -1,18 +1,30 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createInitialState, createNewUserState, seedRecipes } from '#lib/data.ts';
-import { evaluateRecipeConflicts, rankPantryRecipes, rankRecipes } from '#lib/discovery.ts';
+import {
+	COOKING_TIME_VALUES,
+	evaluateRecipeConflicts,
+	rankPantryRecipes,
+	rankRecipes
+} from '#lib/discovery.ts';
 import { indexUsablePantry, matchRecipePantry } from '#lib/domain.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
-import { upsertRecipe } from '#lib/kitchen-workflows.ts';
+import {
+	completeRecipe,
+	cookPlannedMeal,
+	deleteMeal,
+	reopenMeal,
+	upsertRecipe
+} from '#lib/kitchen-workflows.ts';
 import { mergeKitchenStates } from '#lib/offline-sync.ts';
 import { groupRecipeIngredients, groupRecipeSteps } from '#lib/recipe-detail.ts';
 import { AIRequestSchema } from '#lib/server/ai.ts';
 import { validateKitchenState } from '#lib/state-schema.ts';
-import type { Recipe } from '#lib/types.ts';
+import type { Meal, Recipe } from '#lib/types.ts';
 import {
 	applyEditedRecipe,
 	applyNutritionRefresh,
+	buildRecipeCookHistoryIndex,
 	buildRecipeFacetPickerOptions,
 	cloneRecipe,
 	COPY_RECIPE_SUFFIX,
@@ -21,13 +33,20 @@ import {
 	createRecipeSortState,
 	DEFAULT_RECIPE_FILTER,
 	DEFAULT_VIEW_SORT,
+	effectiveRecipeRating,
 	filterRecipes,
 	filterRecipesByFacets,
 	filterTabScrollTarget,
 	filterTabsOverflow,
 	finalizeManualRecipe,
 	formatDuplicateRecipeTitle,
+	formatRecentCookDates,
+	formatRecipeCookDetailSummary,
+	formatRecipeCookMeta,
+	formatRecipeMaxTimeLabel,
+	formatRecipeRatingFilterLabel,
 	formatRecipeShareText,
+	formatRelativeCookDate,
 	hasActiveRecipeFilters,
 	hasZeroNutrition,
 	insertRecipes,
@@ -40,16 +59,22 @@ import {
 	observeFilterTabsOverflow,
 	PANTRY_RECIPE_FILTER,
 	rateRecipeById,
+	RECIPE_MAX_TIME_OPTIONS,
+	RECIPE_PRESET_FILTERS,
+	RECIPE_RATING_FILTER_OPTIONS,
 	RECIPE_SORT_OPTIONS,
 	recipeShareFilename,
 	recipeSourceSearchText,
 	resetRecipeFilterState,
 	scrollActiveFilterTab,
+	setRecipesHidden,
 	sharePlainText,
 	sortRecipes,
 	toggleRecipeCuisineFilter,
+	toggleRecipePresetFilter,
 	toggleRecipeTagFilter,
 	toggleSavedRecipe,
+	unsaveRecipes,
 	validateDuplicateRecipeScaling,
 	visibleRecipesForView
 } from '#lib/recipe-collection.ts';
@@ -87,7 +112,11 @@ test('recipe filter helpers detect active filters and reset to defaults', () => 
 		query: '',
 		showHiddenRecipes: false,
 		tags: [],
-		cuisine: ''
+		cuisine: '',
+		ratingFilter: 'any',
+		maxTime: null,
+		pantryOnly: false,
+		presets: []
 	});
 	assert.equal(hasActiveRecipeFilters(defaults), false);
 	assert.equal(hasActiveRecipeFilters({ ...defaults, filter: 'High protein' }), true);
@@ -96,6 +125,11 @@ test('recipe filter helpers detect active filters and reset to defaults', () => 
 	assert.equal(hasActiveRecipeFilters({ ...defaults, tags: ['soup'] }), true);
 	assert.equal(hasActiveRecipeFilters({ ...defaults, cuisine: 'Thai' }), true);
 	assert.equal(hasActiveRecipeFilters({ ...defaults, hideConflictingRecipes: true }), true);
+	assert.equal(hasActiveRecipeFilters({ ...defaults, ratingFilter: '4+' }), true);
+	assert.equal(hasActiveRecipeFilters({ ...defaults, ratingFilter: 'unrated' }), true);
+	assert.equal(hasActiveRecipeFilters({ ...defaults, maxTime: 30 }), true);
+	assert.equal(hasActiveRecipeFilters({ ...defaults, pantryOnly: true }), true);
+	assert.equal(hasActiveRecipeFilters({ ...defaults, presets: ['Plant-powered'] }), true);
 });
 
 test('filter tab scroll target centers off-screen pills and clamps to scroll bounds', () => {
@@ -930,7 +964,16 @@ test('filterRecipes and sortRecipes support custom tags, cuisines, and all five 
 	assert.deepEqual(createRecipeSortState(), { discover: 'recommended', saved: 'title' });
 	assert.deepEqual(
 		RECIPE_SORT_OPTIONS.map((o) => o.label),
-		['Recommended', 'Title (A-Z)', 'Cooking time', 'Highest rated', 'Recently added']
+		[
+			'Recommended',
+			'Title (A-Z)',
+			'Cooking time',
+			'Highest rated',
+			'Recently added',
+			'Recently cooked',
+			'Longest since cooked',
+			'Most cooked'
+		]
 	);
 
 	assert.deepEqual(toggleRecipeTagFilter([], 'Soup'), ['Soup']);
@@ -1637,7 +1680,11 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 		showHiddenRecipes: true,
 		tags: ['vegetarian', 'quick'],
 		cuisine: '',
-		hideConflictingRecipes: true
+		hideConflictingRecipes: true,
+		ratingFilter: 'any',
+		maxTime: null,
+		pantryOnly: false,
+		presets: []
 	});
 
 	// Leaving a non-browse view (e.g. planner) clears stale query, filter, and hideConflictingRecipes
@@ -1649,7 +1696,11 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 			showHiddenRecipes: false,
 			tags: [],
 			cuisine: '',
-			hideConflictingRecipes: true
+			hideConflictingRecipes: true,
+			ratingFilter: '4+',
+			maxTime: 30,
+			pantryOnly: true,
+			presets: ['Plant-powered']
 		},
 		kind: 'tag',
 		value: 'pasta',
@@ -1664,7 +1715,11 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 		showHiddenRecipes: false,
 		tags: ['pasta'],
 		cuisine: '',
-		hideConflictingRecipes: false
+		hideConflictingRecipes: false,
+		ratingFilter: 'any',
+		maxTime: null,
+		pantryOnly: false,
+		presets: []
 	});
 
 	// Bookmarking promotes newly saved recipes to index 0 (removing sampleSaved) while unbookmarking updates in place
@@ -2445,6 +2500,693 @@ test('sortRecipes(recipes, "time") orders recipes by hands-on active time before
 		sorted.map((item) => item.id),
 		['skillet-15', 'slow-cooker-15', 'stovetop-90']
 	);
+});
+
+test('composable rating, maxTime, pantryOnly, and preset filters intersect accurately across Discover and Saved views', () => {
+	assert.deepEqual(
+		RECIPE_MAX_TIME_OPTIONS.map((opt) => opt.value),
+		[...COOKING_TIME_VALUES]
+	);
+	assert.deepEqual(
+		RECIPE_RATING_FILTER_OPTIONS.map((opt) => opt.id),
+		['any', 'unrated', '3+', '4+', '5']
+	);
+	assert.deepEqual([...RECIPE_PRESET_FILTERS], ['Plant-powered', 'Comfort food', 'High protein']);
+	assert.equal(formatRecipeMaxTimeLabel(30), '<= 30 min');
+	assert.equal(formatRecipeRatingFilterLabel('4+'), '4+ stars');
+	assert.equal(formatRecipeRatingFilterLabel('unrated'), 'Unrated');
+
+	assert.deepEqual(toggleRecipePresetFilter([], 'High protein'), ['High protein']);
+	assert.deepEqual(toggleRecipePresetFilter(['High protein'], 'Plant-powered'), [
+		'Plant-powered',
+		'High protein'
+	]);
+	assert.deepEqual(toggleRecipePresetFilter(['Plant-powered', 'High protein'], 'High protein'), [
+		'Plant-powered'
+	]);
+
+	const quickPlantHighProtein: Recipe = {
+		...recipe('tofu-stir-fry'),
+		title: 'Crispy Tofu Stir-Fry',
+		cuisine: 'Asian-inspired',
+		tags: ['vegan', 'weeknight'],
+		time: 25,
+		rating: 4,
+		saved: true,
+		nutrition: { ...recipe('tofu-stir-fry').nutrition, protein: 28 },
+		nutritionStale: false
+	};
+	const unratedPlantComfort: Recipe = {
+		...recipe('lentil-shepherds-pie'),
+		title: 'Lentil Shepherd Pie',
+		cuisine: 'British',
+		tags: ['plant-based', 'comfort'],
+		prepTime: 15,
+		cookTime: 25,
+		time: 40,
+		rating: undefined,
+		saved: true,
+		nutrition: { ...recipe('lentil-shepherds-pie').nutrition, protein: 19 },
+		nutritionStale: false
+	};
+	const slowCookerHighProtein: Recipe = {
+		...recipe('slow-chicken-chili'),
+		title: 'Slow-Cooker Chicken Chili',
+		cuisine: 'Mexican',
+		tags: ['comfort', 'high-protein'],
+		prepTime: 15,
+		cookTime: 360,
+		time: 375,
+		rating: 2,
+		saved: false,
+		nutrition: { ...recipe('slow-chicken-chili').nutrition, protein: 36 },
+		nutritionStale: false
+	};
+	const longFiveStar: Recipe = {
+		...recipe('braised-short-ribs'),
+		title: 'Red Wine Short Ribs',
+		cuisine: 'French',
+		tags: ['comfort'],
+		time: 120,
+		rating: 5,
+		saved: true,
+		nutrition: { ...recipe('braised-short-ribs').nutrition, protein: 42 },
+		nutritionStale: false
+	};
+	const allRecipes = [
+		quickPlantHighProtein,
+		unratedPlantComfort,
+		slowCookerHighProtein,
+		longFiveStar
+	];
+	// preferences.ratings overrides recipe.rating (promotes slow-chicken-chili from 2 -> 5)
+	const preferences = {
+		...createNewUserState().preferences,
+		ratings: { 'slow-chicken-chili': 5 }
+	};
+	assert.equal(effectiveRecipeRating(slowCookerHighProtein, preferences), 5);
+	assert.equal(effectiveRecipeRating(unratedPlantComfort, preferences), 0);
+
+	// Rating filters honor preferences.ratings before recipe.rating
+	assert.deepEqual(
+		filterRecipes(
+			allRecipes,
+			'discover',
+			{ ...resetRecipeFilterState(), ratingFilter: 'unrated' },
+			{ preferences }
+		).map((r) => r.id),
+		['lentil-shepherds-pie']
+	);
+	assert.deepEqual(
+		filterRecipes(
+			allRecipes,
+			'discover',
+			{ ...resetRecipeFilterState(), ratingFilter: '4+' },
+			{ preferences }
+		).map((r) => r.id),
+		['tofu-stir-fry', 'slow-chicken-chili', 'braised-short-ribs']
+	);
+	assert.deepEqual(
+		filterRecipes(
+			allRecipes,
+			'discover',
+			{ ...resetRecipeFilterState(), ratingFilter: '5' },
+			{ preferences }
+		).map((r) => r.id),
+		['slow-chicken-chili', 'braised-short-ribs']
+	);
+
+	// maxTime filters by recipeHandsOnTime(recipe) <= maxTime across COOKING_TIME_VALUES
+	assert.deepEqual(
+		filterRecipes(allRecipes, 'discover', { ...resetRecipeFilterState(), maxTime: 15 }).map(
+			(r) => r.id
+		),
+		['slow-chicken-chili']
+	);
+	assert.deepEqual(
+		filterRecipes(allRecipes, 'discover', { ...resetRecipeFilterState(), maxTime: 30 }).map(
+			(r) => r.id
+		),
+		['tofu-stir-fry', 'slow-chicken-chili']
+	);
+	assert.deepEqual(
+		filterRecipes(allRecipes, 'discover', { ...resetRecipeFilterState(), maxTime: 45 }).map(
+			(r) => r.id
+		),
+		['tofu-stir-fry', 'lentil-shepherds-pie', 'slow-chicken-chili']
+	);
+	assert.deepEqual(
+		filterRecipes(allRecipes, 'discover', { ...resetRecipeFilterState(), maxTime: 120 }).map(
+			(r) => r.id
+		),
+		['tofu-stir-fry', 'lentil-shepherds-pie', 'slow-chicken-chili', 'braised-short-ribs']
+	);
+
+	// Combining pantryOnly + preset + maxTime + ratingFilter intersects all criteria
+	const pantryIds = new Set(['tofu-stir-fry', 'lentil-shepherds-pie']);
+	const combinedSaved = filterRecipes(
+		allRecipes,
+		'saved',
+		{
+			...resetRecipeFilterState(),
+			pantryOnly: true,
+			presets: ['Plant-powered', 'High protein'],
+			maxTime: 30,
+			ratingFilter: '4+'
+		},
+		{
+			preferences,
+			matchPantry: (items) => items.filter((item) => pantryIds.has(item.id))
+		}
+	);
+	assert.deepEqual(
+		combinedSaved.map((r) => r.id),
+		['tofu-stir-fry']
+	);
+
+	// Unrated + Plant-powered + <= 45 min scenario on Saved view
+	const untriedWeeknight = filterRecipes(
+		allRecipes,
+		'saved',
+		{
+			...resetRecipeFilterState(),
+			presets: ['Plant-powered'],
+			maxTime: 45,
+			ratingFilter: 'unrated'
+		},
+		{ preferences }
+	);
+	assert.deepEqual(
+		untriedWeeknight.map((r) => r.id),
+		['lentil-shepherds-pie']
+	);
+
+	// Facet picker options reflect active rating, maxTime, pantry, and preset filters
+	const facetOptions = buildRecipeFacetPickerOptions(untriedWeeknight);
+	assert.equal(facetOptions.find((o) => o.id === 'cuisine:british')?.detail, 'Cuisine · 1 recipe');
+	assert.equal(
+		facetOptions.find((o) => o.id === 'cuisine:french'),
+		undefined
+	);
+	assert.equal(facetOptions.find((o) => o.id === 'tag:comfort')?.detail, 'Tag · 1 recipe');
+	assert.equal(
+		facetOptions.find((o) => o.id === 'tag:weeknight'),
+		undefined
+	);
+});
+
+test('buildRecipeCookHistoryIndex aggregates valid completed meals, ignores malformed records, memoizes by array, and updates live across cook/reopen/remove workflows', () => {
+	const meals: Meal[] = [
+		{
+			id: 'm-old',
+			date: '2026-10-01',
+			slot: 'Dinner',
+			recipeId: 'r-salmon',
+			servings: 2,
+			completedAt: '2026-10-01T18:30:00.000Z'
+		},
+		{
+			id: 'm-new',
+			date: '2026-11-15',
+			slot: 'Dinner',
+			recipeId: 'r-salmon',
+			servings: 4,
+			completedAt: '2026-11-15T19:00:00.000Z'
+		},
+		{
+			id: 'm-planned-only',
+			date: '2026-12-09',
+			slot: 'Dinner',
+			recipeId: 'r-salmon'
+		},
+		{
+			id: 'm-malformed-date',
+			date: '2026-11-01',
+			slot: 'Lunch',
+			recipeId: 'r-salmon',
+			completedAt: 'not-a-valid-date'
+		},
+		{
+			id: 'm-blank-recipe',
+			date: '2026-11-02',
+			slot: 'Lunch',
+			recipeId: '   ',
+			completedAt: '2026-11-02T12:00:00.000Z'
+		},
+		{
+			id: 'm-note-only',
+			date: '2026-11-03',
+			slot: 'Lunch',
+			note: 'Takeout',
+			completedAt: '2026-11-03T12:00:00.000Z'
+		}
+	];
+
+	const index1 = buildRecipeCookHistoryIndex(meals);
+	const index2 = buildRecipeCookHistoryIndex(meals);
+	assert.equal(index1, index2, 'expected WeakMap memoization for identical meals array');
+	assert.equal(index1.size, 1);
+
+	const salmon = index1.get('r-salmon');
+	assert.ok(salmon);
+	assert.equal(salmon.cookCount, 2);
+	assert.equal(salmon.lastCookedAt, '2026-11-15T19:00:00.000Z');
+	assert.deepEqual(
+		salmon.recentMeals.map((entry) => entry.mealId),
+		['m-new', 'm-old']
+	);
+
+	// Cap recentMeals at 5 newest entries even when a recipe is cooked many times
+	const manyMeals: Meal[] = Array.from({ length: 8 }, (_, idx) => ({
+		id: `m-${idx + 1}`,
+		date: `2026-11-0${idx + 1}`,
+		slot: 'Dinner',
+		recipeId: 'r-beans',
+		completedAt: `2026-11-0${idx + 1}T18:00:00.000Z`
+	}));
+	const manySummary = buildRecipeCookHistoryIndex(manyMeals).get('r-beans');
+	assert.ok(manySummary);
+	assert.equal(manySummary.cookCount, 8);
+	assert.equal(manySummary.lastCookedAt, '2026-11-08T18:00:00.000Z');
+	assert.deepEqual(
+		manySummary.recentMeals.map((entry) => entry.mealId),
+		['m-8', 'm-7', 'm-6', 'm-5', 'm-4']
+	);
+
+	// Live derivation across completeRecipe, cookPlannedMeal, reopenMeal, and removeMeal
+	const state0 = createNewUserState();
+	const targetRecipe = { ...recipe('r-workflow'), saved: true };
+	const state1 = {
+		...state0,
+		recipes: [targetRecipe],
+		meals: [
+			{
+				id: 'planned-1',
+				date: '2026-12-08',
+				slot: 'Dinner',
+				recipeId: targetRecipe.id,
+				servings: 2
+			}
+		]
+	};
+	assert.equal(buildRecipeCookHistoryIndex(state1.meals).get(targetRecipe.id), undefined);
+
+	const cookedPlanned = cookPlannedMeal(
+		state1,
+		{ mealId: 'planned-1', deductPantry: false, leftoverServings: 0 },
+		new Date('2026-12-08T18:00:00.000Z')
+	);
+	assert.equal(cookedPlanned.status, 'cooked');
+	const afterPlanned = buildRecipeCookHistoryIndex(cookedPlanned.state.meals).get(targetRecipe.id);
+	assert.equal(afterPlanned?.cookCount, 1);
+	assert.equal(afterPlanned?.lastCookedAt, '2026-12-08T18:00:00.000Z');
+
+	const completedAdHoc = completeRecipe(
+		cookedPlanned.state,
+		targetRecipe.id,
+		{ servings: 2, deductPantry: false, createId: () => 'adhoc-1' },
+		new Date('2026-12-08T20:00:00.000Z')
+	);
+	const afterAdHoc = buildRecipeCookHistoryIndex(completedAdHoc.meals).get(targetRecipe.id);
+	assert.equal(afterAdHoc?.cookCount, 2);
+	assert.equal(afterAdHoc?.lastCookedAt, '2026-12-08T20:00:00.000Z');
+
+	const reopened = reopenMeal(completedAdHoc, 'planned-1');
+	const afterReopen = buildRecipeCookHistoryIndex(reopened.meals).get(targetRecipe.id);
+	assert.equal(afterReopen?.cookCount, 1);
+	assert.equal(afterReopen?.lastCookedAt, '2026-12-08T20:00:00.000Z');
+
+	const afterRemove = deleteMeal(reopened, 'adhoc-1');
+	assert.equal(buildRecipeCookHistoryIndex(afterRemove.meals).get(targetRecipe.id), undefined);
+});
+
+test('sortRecipes supports recently-cooked, longest-since-cooked, and most-cooked with deterministic title tie-breaking and dietary conflict grouping', () => {
+	const neverA: Recipe = {
+		...recipe('never-a'),
+		title: 'Apple Crisp',
+		ingredients: [{ name: 'Apple', quantity: 2, unit: 'whole' }],
+		tags: ['vegan']
+	};
+	const neverB: Recipe = {
+		...recipe('never-b'),
+		title: 'Zesty Salad',
+		ingredients: [{ name: 'Lettuce', quantity: 1, unit: 'head' }],
+		tags: ['vegan']
+	};
+	const cookedOld: Recipe = {
+		...recipe('cooked-old'),
+		title: 'Sesame Salmon Bowl',
+		ingredients: [{ name: 'Tofu', quantity: 200, unit: 'g' }],
+		tags: ['vegan']
+	};
+	const cookedRecent: Recipe = {
+		...recipe('cooked-recent'),
+		title: 'Tomato Butter Beans',
+		ingredients: [{ name: 'Beans', quantity: 1, unit: 'can' }],
+		tags: ['vegan']
+	};
+	const cookedTie: Recipe = {
+		...recipe('cooked-tie'),
+		title: 'Avocado Toast',
+		ingredients: [{ name: 'Avocado', quantity: 1, unit: 'whole' }],
+		tags: ['vegan']
+	};
+	const conflictRecent: Recipe = {
+		...recipe('conflict-recent'),
+		title: 'Bacon Carbonara',
+		ingredients: [{ name: 'Bacon', quantity: 150, unit: 'g' }],
+		tags: ['pasta']
+	};
+
+	const meals: Meal[] = [
+		// cooked-old: 3 cooks, oldest last-cooked (Nov 10)
+		{
+			id: 'c1',
+			date: '2026-11-01',
+			slot: 'Dinner',
+			recipeId: 'cooked-old',
+			completedAt: '2026-11-01T18:00:00.000Z'
+		},
+		{
+			id: 'c2',
+			date: '2026-11-05',
+			slot: 'Dinner',
+			recipeId: 'cooked-old',
+			completedAt: '2026-11-05T18:00:00.000Z'
+		},
+		{
+			id: 'c3',
+			date: '2026-11-10',
+			slot: 'Dinner',
+			recipeId: 'cooked-old',
+			completedAt: '2026-11-10T18:00:00.000Z'
+		},
+		// cooked-recent: 2 cooks, newest non-conflict (Dec 4)
+		{
+			id: 'c4',
+			date: '2026-12-01',
+			slot: 'Dinner',
+			recipeId: 'cooked-recent',
+			completedAt: '2026-12-01T18:00:00.000Z'
+		},
+		{
+			id: 'c5',
+			date: '2026-12-04',
+			slot: 'Dinner',
+			recipeId: 'cooked-recent',
+			completedAt: '2026-12-04T18:00:00.000Z'
+		},
+		// cooked-tie: 2 cooks, same lastCookedAt as cooked-recent (Dec 4) -> title tie-break puts Avocado Toast before Tomato Butter Beans
+		{
+			id: 'c6',
+			date: '2026-11-20',
+			slot: 'Lunch',
+			recipeId: 'cooked-tie',
+			completedAt: '2026-11-20T12:00:00.000Z'
+		},
+		{
+			id: 'c7',
+			date: '2026-12-04',
+			slot: 'Dinner',
+			recipeId: 'cooked-tie',
+			completedAt: '2026-12-04T18:00:00.000Z'
+		},
+		// conflict-recent: 5 cooks, most recent overall (Dec 7), but conflicts with vegan diet
+		{
+			id: 'c8',
+			date: '2026-12-07',
+			slot: 'Dinner',
+			recipeId: 'conflict-recent',
+			completedAt: '2026-12-07T18:00:00.000Z'
+		},
+		{
+			id: 'c9',
+			date: '2026-12-06',
+			slot: 'Dinner',
+			recipeId: 'conflict-recent',
+			completedAt: '2026-12-06T18:00:00.000Z'
+		},
+		{
+			id: 'c10',
+			date: '2026-12-05',
+			slot: 'Dinner',
+			recipeId: 'conflict-recent',
+			completedAt: '2026-12-05T18:00:00.000Z'
+		},
+		{
+			id: 'c11',
+			date: '2026-12-03',
+			slot: 'Dinner',
+			recipeId: 'conflict-recent',
+			completedAt: '2026-12-03T18:00:00.000Z'
+		},
+		{
+			id: 'c12',
+			date: '2026-12-02',
+			slot: 'Dinner',
+			recipeId: 'conflict-recent',
+			completedAt: '2026-12-02T18:00:00.000Z'
+		}
+	];
+	const cookHistory = buildRecipeCookHistoryIndex(meals);
+	const list = [neverB, cookedOld, cookedRecent, neverA, cookedTie, conflictRecent];
+
+	// Without dietary restrictions
+	assert.deepEqual(
+		sortRecipes(list, 'recently-cooked', { cookHistory }).map((r) => r.id),
+		['conflict-recent', 'cooked-tie', 'cooked-recent', 'cooked-old', 'never-a', 'never-b']
+	);
+	assert.deepEqual(
+		sortRecipes(list, 'longest-since-cooked', { cookHistory }).map((r) => r.id),
+		['never-a', 'never-b', 'cooked-old', 'cooked-tie', 'cooked-recent', 'conflict-recent']
+	);
+	assert.deepEqual(
+		sortRecipes(list, 'most-cooked', { cookHistory }).map((r) => r.id),
+		['conflict-recent', 'cooked-old', 'cooked-tie', 'cooked-recent', 'never-a', 'never-b']
+	);
+
+	// With vegan dietary restriction active, conflict-recent is demoted after all non-conflicting recipes
+	const veganPrefs = { ...createNewUserState().preferences, diet: 'Vegan' };
+	assert.deepEqual(
+		sortRecipes(list, 'recently-cooked', { preferences: veganPrefs, cookHistory }).map((r) => r.id),
+		['cooked-tie', 'cooked-recent', 'cooked-old', 'never-a', 'never-b', 'conflict-recent']
+	);
+	assert.deepEqual(
+		sortRecipes(list, 'longest-since-cooked', { preferences: veganPrefs, cookHistory }).map(
+			(r) => r.id
+		),
+		['never-a', 'never-b', 'cooked-old', 'cooked-tie', 'cooked-recent', 'conflict-recent']
+	);
+	assert.deepEqual(
+		sortRecipes(list, 'most-cooked', { preferences: veganPrefs, cookHistory }).map((r) => r.id),
+		['cooked-old', 'cooked-tie', 'cooked-recent', 'never-a', 'never-b', 'conflict-recent']
+	);
+});
+
+test('filterRecipes supports cooked and never-cooked filters composed with search, cuisine, tags, and conflict hiding', () => {
+	const defaults = resetRecipeFilterState();
+	assert.equal(hasActiveRecipeFilters({ ...defaults, cookStatus: 'all' }), false);
+	assert.equal(hasActiveRecipeFilters({ ...defaults, cookStatus: 'cooked' }), true);
+	assert.equal(hasActiveRecipeFilters({ ...defaults, cookStatus: 'never-cooked' }), true);
+
+	const rCookedItalian: Recipe = {
+		...recipe('r-cooked-it'),
+		title: 'Tomato Butter Beans',
+		cuisine: 'Italian',
+		tags: ['quick', 'vegetarian'],
+		saved: true
+	};
+	const rUncookedItalian: Recipe = {
+		...recipe('r-uncooked-it'),
+		title: 'Lemon Herb Pasta',
+		cuisine: 'Italian',
+		tags: ['quick', 'vegetarian'],
+		saved: true
+	};
+	const rCookedConflict: Recipe = {
+		...recipe('r-cooked-conflict'),
+		title: 'Bacon Pasta',
+		cuisine: 'Italian',
+		tags: ['quick'],
+		saved: true
+	};
+	const cookHistory = buildRecipeCookHistoryIndex([
+		{
+			id: 'm1',
+			date: '2026-12-04',
+			slot: 'Dinner',
+			recipeId: rCookedItalian.id,
+			completedAt: '2026-12-04T18:00:00.000Z'
+		},
+		{
+			id: 'm2',
+			date: '2026-12-05',
+			slot: 'Dinner',
+			recipeId: rCookedConflict.id,
+			completedAt: '2026-12-05T18:00:00.000Z'
+		}
+	]);
+	const all = [rCookedItalian, rUncookedItalian, rCookedConflict];
+
+	assert.deepEqual(
+		filterRecipes(all, 'saved', { ...defaults, cookStatus: 'cooked' }, { cookHistory }).map(
+			(r) => r.id
+		),
+		['r-cooked-it', 'r-cooked-conflict']
+	);
+	assert.deepEqual(
+		filterRecipes(all, 'saved', { ...defaults, cookStatus: 'never-cooked' }, { cookHistory }).map(
+			(r) => r.id
+		),
+		['r-uncooked-it']
+	);
+	// Composes with search, cuisine, tags, and hideConflictingRecipes
+	assert.deepEqual(
+		filterRecipes(
+			all,
+			'saved',
+			{
+				...defaults,
+				cookStatus: 'cooked',
+				query: 'beans',
+				cuisine: 'italian',
+				tags: ['quick'],
+				hideConflictingRecipes: true
+			},
+			{
+				cookHistory,
+				hasConflict: (r) => r.id === 'r-cooked-conflict'
+			}
+		).map((r) => r.id),
+		['r-cooked-it']
+	);
+
+	// applyRecipeBadgeFilter preserves cookStatus within browse view and resets across views
+	const sameView = applyRecipeBadgeFilter({
+		page: 'saved',
+		state: { ...defaults, cookStatus: 'never-cooked' },
+		kind: 'tag',
+		value: 'quick'
+	});
+	assert.equal(sameView.state.cookStatus, 'never-cooked');
+
+	const crossedView = applyRecipeBadgeFilter({
+		page: 'planner',
+		state: { ...defaults, cookStatus: 'cooked' },
+		kind: 'cuisine',
+		value: 'Italian'
+	});
+	assert.equal(crossedView.state.cookStatus, 'all');
+});
+
+test('cook history formatters produce compact card metadata and detail summaries', () => {
+	const now = new Date(2026, 11, 8, 12, 0, 0); // Dec 8, 2026 local
+	assert.equal(formatRecipeCookMeta(undefined, now), 'Never cooked');
+	assert.equal(formatRecipeCookDetailSummary(null, now), 'Never cooked');
+
+	const todayIso = new Date(2026, 11, 8, 9, 0, 0).toISOString();
+	const yesterdayIso = new Date(2026, 11, 7, 18, 0, 0).toISOString();
+	const fourDaysAgoIso = new Date(2026, 11, 4, 18, 0, 0).toISOString();
+	const threeWeeksAgoIso = new Date(2026, 10, 17, 18, 0, 0).toISOString();
+
+	assert.equal(formatRelativeCookDate(todayIso, now), 'today');
+	assert.equal(formatRelativeCookDate(yesterdayIso, now), 'yesterday');
+	assert.equal(formatRelativeCookDate(fourDaysAgoIso, now), '4 days ago');
+	assert.equal(formatRelativeCookDate(threeWeeksAgoIso, now), '3 weeks ago');
+	assert.equal(formatRelativeCookDate('invalid-date', now), '');
+
+	const summary = buildRecipeCookHistoryIndex([
+		{ id: '1', date: '2026-12-04', slot: 'Dinner', recipeId: 'r1', completedAt: fourDaysAgoIso },
+		{ id: '2', date: '2026-11-17', slot: 'Dinner', recipeId: 'r1', completedAt: threeWeeksAgoIso }
+	]).get('r1');
+	assert.ok(summary);
+	assert.equal(formatRecipeCookMeta(summary, now), 'Cooked 4 days ago · 2x');
+	assert.match(
+		formatRecipeCookDetailSummary(summary, now),
+		/^Cooked 2 times · Last cooked 4 days ago \(Dec 4\)$/
+	);
+	assert.equal(formatRecentCookDates(summary.recentMeals, now), 'Dec 4, Nov 17');
+});
+
+test('unsaveRecipes unsaves multiple selected saved recipes and strips sampleSaved in place', () => {
+	const initial: Recipe[] = [
+		{ ...recipe('sample-saved'), saved: true, sampleSaved: true },
+		{ ...recipe('user-saved'), saved: true },
+		{ ...recipe('already-unsaved'), saved: false },
+		{ ...recipe('keep-saved'), saved: true, sampleSaved: true }
+	];
+
+	const empty = unsaveRecipes(initial, []);
+	assert.equal(empty.updatedCount, 0);
+	assert.equal(empty.recipes, initial);
+
+	const noMatch = unsaveRecipes(initial, ['already-unsaved', 'missing']);
+	assert.equal(noMatch.updatedCount, 0);
+	assert.equal(noMatch.recipes, initial);
+
+	const unsaved = unsaveRecipes(initial, [
+		'sample-saved',
+		'user-saved',
+		'already-unsaved',
+		'missing'
+	]);
+	assert.equal(unsaved.updatedCount, 2);
+	assert.deepEqual(
+		unsaved.recipes.map((item) => item.id),
+		['sample-saved', 'user-saved', 'already-unsaved', 'keep-saved']
+	);
+	assert.equal(unsaved.recipes[0]?.saved, false);
+	assert.equal('sampleSaved' in unsaved.recipes[0]!, false);
+	assert.equal(unsaved.recipes[1]?.saved, false);
+	assert.equal(unsaved.recipes[3]?.saved, true);
+	assert.equal(unsaved.recipes[3]?.sampleSaved, true);
+	assert.ok(validateKitchenState({ ...createNewUserState(), recipes: unsaved.recipes }));
+});
+
+test('setRecipesHidden hides mixed selections and restores all-hidden selections with accurate counts', () => {
+	const initial: Recipe[] = [
+		{ ...recipe('visible-a'), saved: true, hidden: false },
+		{ ...recipe('already-hidden'), saved: true, hidden: true },
+		{ ...recipe('visible-b'), saved: true },
+		{ ...recipe('untouched'), saved: true, hidden: false }
+	];
+
+	const hiddenResult = setRecipesHidden(
+		initial,
+		['visible-a', 'already-hidden', 'visible-b', 'missing'],
+		true
+	);
+	assert.equal(hiddenResult.updatedCount, 2);
+	assert.deepEqual(
+		hiddenResult.recipes.map((item) => ({ id: item.id, hidden: Boolean(item.hidden) })),
+		[
+			{ id: 'visible-a', hidden: true },
+			{ id: 'already-hidden', hidden: true },
+			{ id: 'visible-b', hidden: true },
+			{ id: 'untouched', hidden: false }
+		]
+	);
+
+	const noopHide = setRecipesHidden(hiddenResult.recipes, ['visible-a', 'already-hidden'], true);
+	assert.equal(noopHide.updatedCount, 0);
+	assert.equal(noopHide.recipes, hiddenResult.recipes);
+
+	const restoredResult = setRecipesHidden(
+		hiddenResult.recipes,
+		['visible-a', 'already-hidden', 'visible-b'],
+		false
+	);
+	assert.equal(restoredResult.updatedCount, 3);
+	assert.deepEqual(
+		restoredResult.recipes.map((item) => ({ id: item.id, hidden: Boolean(item.hidden) })),
+		[
+			{ id: 'visible-a', hidden: false },
+			{ id: 'already-hidden', hidden: false },
+			{ id: 'visible-b', hidden: false },
+			{ id: 'untouched', hidden: false }
+		]
+	);
+	assert.ok(validateKitchenState({ ...createNewUserState(), recipes: restoredResult.recipes }));
 });
 
 test('filterRecipesByFacets filters by normalized cuisine and tags without altering order', () => {

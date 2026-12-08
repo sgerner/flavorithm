@@ -25,6 +25,8 @@
 		bookmarkLabel,
 		cleanRecipeSourceName,
 		formatNutritionDelta,
+		formatRecentCookDates,
+		formatRecipeCookDetailSummary,
 		formatScaledIngredientQuantity,
 		groupRecipeIngredients,
 		groupRecipeSteps,
@@ -44,6 +46,7 @@
 		stepServings,
 		toggleRecipeRating,
 		type NutritionMode,
+		type RecipeCookSummary,
 		type RecipeTab
 	} from '#lib/recipe-detail.ts';
 	import type { Preferences, Recipe } from '#lib/types.ts';
@@ -59,6 +62,7 @@
 		ArrowUpRight,
 		ChefHat,
 		Check,
+		History,
 		MessageSquare,
 		Plus,
 		Tag
@@ -96,6 +100,7 @@
 		initialScrollTop = 0,
 		resumeFocusTarget = null,
 		scheduledMeal = null,
+		cookSummary = null,
 		onreopen,
 		focusRating = false,
 		preferences,
@@ -141,6 +146,7 @@
 			canReopen?: boolean;
 			reopenLabel?: string;
 		} | null;
+		cookSummary?: RecipeCookSummary | null;
 		onreopen?: () => void;
 		focusRating?: boolean;
 		preferences?: Pick<Preferences, 'diet' | 'allergies'>;
@@ -421,7 +427,13 @@
 		<div class="detail-meta">
 			{#each recipeDetailTimeBadges(recipe) as badge}<span><Clock size={16} />{badge}</span
 				>{/each}<span><Users size={16} />{recipe.servings} servings</span
-			>{#if recipe.difficulty}<span><ChefHat size={16} />{recipe.difficulty}</span>{/if}
+			>{#if recipe.difficulty}<span><ChefHat size={16} />{recipe.difficulty}</span>{/if}<span
+				class="detail-cook-history"
+				><History size={16} aria-hidden="true" />{formatRecipeCookDetailSummary(cookSummary)}</span
+			>{#if cookSummary && cookSummary.recentMeals.length > 1}{@const recentDates =
+					formatRecentCookDates(cookSummary.recentMeals)}{#if recentDates}<span
+						class="detail-recent-cooks">Recent: {recentDates}</span
+					>{/if}{/if}
 		</div>
 		{#if recipe.hidden || recipe.tags.length || canEditTags}<div class="detail-tags-bar">
 				{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
@@ -1083,16 +1095,24 @@
 		border: 1px solid var(--line);
 		font-size: 14px;
 	}
+	.nutrition-diff-row > b {
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
 	.nutrition-diff-values {
+		min-width: 0;
 		color: var(--ink);
 		font-variant-numeric: tabular-nums;
-		white-space: nowrap;
+		white-space: normal;
+		overflow-wrap: anywhere;
 	}
 	.nutrition-diff-delta {
+		min-width: 0;
 		color: var(--muted);
 		font-size: 13px;
 		font-variant-numeric: tabular-nums;
-		white-space: nowrap;
+		white-space: normal;
+		overflow-wrap: anywhere;
 		text-align: right;
 	}
 	.nutrition-diff-actions {
@@ -1134,6 +1154,19 @@
 		flex: 0 0 auto;
 	}
 	@media (max-width: 650px) {
+		.nutrition-diff-row {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: baseline;
+			justify-content: space-between;
+			gap: 4px 10px;
+		}
+		.nutrition-diff-row > b {
+			flex: 1 0 100%;
+		}
+		.nutrition-diff-delta {
+			text-align: left;
+		}
 		.nutrition-cancel-button {
 			flex: 1 1 100%;
 		}

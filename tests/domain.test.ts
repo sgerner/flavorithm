@@ -2984,3 +2984,47 @@ test('rankRecipes and rankPantryRecipes reuse a supplied PantryLotIndex without 
 		baselinePriority.map((item) => item.id)
 	);
 });
+
+test('parseIngredientLine handles shared prep lexicons, adverbs, cut attributes, and sized containers', () => {
+	const cases: Array<{
+		line: string;
+		expected: { name: string; quantity: number; unit: string };
+	}> = [
+		{
+			line: '2 cloves garlic, smashed',
+			expected: { name: 'garlic', quantity: 2, unit: 'clove' }
+		},
+		{
+			line: '1 lb chicken breast, boneless, skinless',
+			expected: { name: 'chicken breast', quantity: 1, unit: 'lb' }
+		},
+		{
+			line: '1 lb boneless, skinless chicken breasts, cut into bite-sized pieces',
+			expected: { name: 'boneless, skinless chicken breasts', quantity: 1, unit: 'lb' }
+		},
+		{
+			line: '1 cup walnuts, pressed',
+			expected: { name: 'walnuts', quantity: 1, unit: 'cup' }
+		},
+		{
+			line: '2 tbsp butter, browned',
+			expected: { name: 'butter', quantity: 2, unit: 'tbsp' }
+		},
+		{
+			line: '1 cup spinach, tightly packed',
+			expected: { name: 'spinach', quantity: 1, unit: 'cup' }
+		},
+		{
+			line: '1 tin (14 oz) tomatoes',
+			expected: { name: 'tomatoes', quantity: 1, unit: 'can (14 oz)' }
+		}
+	];
+
+	for (const { line, expected } of cases) {
+		const parsed = parseIngredientLine(line);
+		assert.ok(parsed, `expected "${line}" to parse`);
+		assert.equal(parsed.name, expected.name, `name mismatch for "${line}"`);
+		assert.equal(parsed.quantity, expected.quantity, `quantity mismatch for "${line}"`);
+		assert.equal(parsed.unit, expected.unit, `unit mismatch for "${line}"`);
+	}
+});
