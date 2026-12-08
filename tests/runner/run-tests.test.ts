@@ -224,6 +224,63 @@ throw new Error('smoke-test.mjs must not be discovered by unit test runner');
 	});
 });
 
+test('run-tests.mjs forwards TZ overrides to child node --test processes', () => {
+	withTempFixtureDir((dir) => {
+		mkdirSync(join(dir, 'tests'), { recursive: true });
+		const tzSuite = join(dir, 'tests', 'tz-check.test.ts');
+		writeFileSync(
+			tzSuite,
+			`import { writeFileSync } from 'node:fs';
+import { test } from 'node:test';
+
+test('observes forwarded TZ', () => {
+	const resolvedTimeZone = new Intl.DateTimeFormat('en-US').resolvedOptions().timeZone;
+	const formattedDate = new Intl.DateTimeFormat('en-US', {
+		month: 'short',
+		day: 'numeric'
+	}).format(Date.parse('2026-11-16T00:30:00.000Z'));
+	writeFileSync(
+		'tz-result.json',
+		JSON.stringify({
+			envTz: process.env.TZ ?? null,
+			resolvedTimeZone,
+			formattedDate
+		})
+	);
+});
+`
+		);
+
+		const cases = [
+			{ tz: 'UTC', expectedDate: 'Nov 16' },
+			{ tz: 'Pacific/Honolulu', expectedDate: 'Nov 15' },
+			{ tz: 'Asia/Tokyo', expectedDate: 'Nov 16' },
+			{ tz: 'Pacific/Kiritimati', expectedDate: 'Nov 16' }
+		];
+
+		for (const testCase of cases) {
+			const result = spawnSync(
+				process.execPath,
+				[runnerScriptPath, '--test-reporter=tap', 'tests/tz-check.test.ts'],
+				{
+					cwd: dir,
+					encoding: 'utf8',
+					env: { ...process.env, TZ: testCase.tz }
+				}
+			);
+			assert.equal(result.status, 0, result.stderr);
+			const observed = JSON.parse(readFileSync(join(dir, 'tz-result.json'), 'utf8')) as {
+				envTz: string | null;
+				resolvedTimeZone: string;
+				formattedDate: string;
+			};
+			assert.equal(observed.envTz, testCase.tz);
+			assert.equal(observed.resolvedTimeZone, testCase.tz);
+			assert.equal(observed.formattedDate, testCase.expectedDate);
+		}
+	});
+});
+
 test('run-tests.mjs enforces fast --test-timeout failures and forwards signals cleanly', () => {
 	withTempFixtureDir((dir) => {
 		const stallingSuite = join(dir, 'stalling.test.ts');
