@@ -105,12 +105,26 @@ export type Preferences = {
 	chatgptAccountId?: string;
 	usePersonalAI?: boolean;
 };
+export type MenuEntry = {
+	dayOffset: number;
+	slot: string;
+	recipeId?: string;
+	servings?: number;
+	note?: string;
+};
+export type MealMenu = {
+	id: string;
+	name: string;
+	days: number;
+	items: MenuEntry[];
+};
 export type AppState = {
 	pantry: Ingredient[];
 	recipes: Recipe[];
 	meals: Meal[];
 	shopping: ShoppingItem[];
 	dismissedShopping?: Record<string, Record<string, boolean>>;
+	menus?: MealMenu[];
 	preferences: Preferences;
 };
 export type User = {

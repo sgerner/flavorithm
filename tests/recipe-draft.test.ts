@@ -1238,13 +1238,40 @@ test('hasRecipeEditorChanges and validateRecipeDraft handle sourceName and sourc
 	}
 });
 
-test('normalizeRecipeSourceUrl strips hashes, trailing slashes, and tracking params on public HTTPS URLs', () => {
+test('normalizeRecipeSourceUrl strips hashes, trailing slashes, tracking params, and a single leading www. on public HTTPS URLs', () => {
 	assert.equal(
 		normalizeRecipeSourceUrl(
 			'HTTPS://Recipes.Example.COM/tomato-butter-beans/?utm_source=newsletter&UTM_MEDIUM=email&fbclid=abc123&gclid=xyz&servings=4&page=2#recipe-card'
 		),
 		'https://recipes.example.com/tomato-butter-beans?page=2&servings=4'
 	);
+	assert.equal(
+		normalizeRecipeSourceUrl('https://www.example.com/tomato-butter-beans/'),
+		'https://example.com/tomato-butter-beans'
+	);
+	assert.equal(
+		normalizeRecipeSourceUrl('HTTPS://WWW.Example.COM:443/tomato-butter-beans/?utm_source=test'),
+		'https://example.com/tomato-butter-beans'
+	);
+	assert.equal(
+		normalizeRecipeSourceUrl(
+			'https://www.example.com:8443/tomato-butter-beans/?b=2&utm_campaign=fall&a=1#steps'
+		),
+		'https://example.com:8443/tomato-butter-beans?a=1&b=2'
+	);
+	assert.equal(
+		normalizeRecipeSourceUrl('https://www.www.example.com/recipe'),
+		'https://www.example.com/recipe'
+	);
+	assert.equal(
+		normalizeRecipeSourceUrl('https://m.example.com/recipe'),
+		'https://m.example.com/recipe'
+	);
+	assert.equal(
+		normalizeRecipeSourceUrl('https://cooking.nytimes.com/recipes/123'),
+		'https://cooking.nytimes.com/recipes/123'
+	);
+	assert.equal(normalizeRecipeSourceUrl('https://www.com/recipe'), 'https://www.com/recipe');
 	assert.equal(
 		normalizeRecipeSourceUrl('https://recipes.example.com/tomato-butter-beans///'),
 		'https://recipes.example.com/tomato-butter-beans'
@@ -1254,6 +1281,7 @@ test('normalizeRecipeSourceUrl strips hashes, trailing slashes, and tracking par
 		'https://recipes.example.com'
 	);
 	assert.equal(normalizeRecipeSourceUrl('http://recipes.example.com/tomato-butter-beans'), null);
+	assert.equal(normalizeRecipeSourceUrl('http://www.example.com/tomato-butter-beans'), null);
 	assert.equal(normalizeRecipeSourceUrl('https://localhost/recipe'), null);
 	assert.equal(normalizeRecipeSourceUrl('https://127.0.0.1/recipe'), null);
 	assert.equal(normalizeRecipeSourceUrl('https://user:pass@recipes.example.com/recipe'), null);
@@ -1269,6 +1297,12 @@ test('findMatchingSavedRecipe matches saved recipes by normalized URL or title a
 		source: 'https://recipes.example.com/tomato-butter-beans/',
 		saved: true
 	});
+	const savedWwwUrlRecipe = sampleDraft({
+		id: 'saved-www-soup',
+		title: 'Golden Lentil Soup',
+		source: 'https://www.example.com/golden-lentil-soup',
+		saved: true
+	});
 	const savedTitleRecipe = sampleDraft({
 		id: 'saved-chili',
 		title: 'Weeknight Smoky Black Bean Chili',
@@ -1281,13 +1315,33 @@ test('findMatchingSavedRecipe matches saved recipes by normalized URL or title a
 		source: 'https://recipes.example.com/lemon-garlic-pasta',
 		saved: false
 	});
-	const recipes = [unsavedSeedRecipe, savedUrlRecipe, savedTitleRecipe];
+	const recipes = [unsavedSeedRecipe, savedUrlRecipe, savedWwwUrlRecipe, savedTitleRecipe];
 
 	// Matches saved URL ignoring hash, trailing slash, and tracking parameters
 	const byUrl = findMatchingSavedRecipe(recipes, {
 		url: 'https://recipes.example.com/tomato-butter-beans?utm_source=ig&fbclid=999#steps'
 	});
 	assert.deepEqual(byUrl, { recipe: savedUrlRecipe, matchedBy: 'url' });
+
+	// Matches www. and apex URLs symmetrically while keeping non-www subdomains distinct
+	assert.deepEqual(
+		findMatchingSavedRecipe(recipes, {
+			url: 'https://www.recipes.example.com/tomato-butter-beans'
+		}),
+		{ recipe: savedUrlRecipe, matchedBy: 'url' }
+	);
+	assert.deepEqual(
+		findMatchingSavedRecipe(recipes, {
+			url: 'https://example.com/golden-lentil-soup/'
+		}),
+		{ recipe: savedWwwUrlRecipe, matchedBy: 'url' }
+	);
+	assert.equal(
+		findMatchingSavedRecipe(recipes, {
+			url: 'https://m.example.com/golden-lentil-soup'
+		}),
+		null
+	);
 
 	// Prefers URL match when URL and title point to different saved recipes
 	const urlPriority = findMatchingSavedRecipe(recipes, {
