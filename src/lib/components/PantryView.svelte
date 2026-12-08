@@ -73,6 +73,8 @@
 		onAnnounceFilter,
 		onAddIngredients,
 		onRestock,
+		onRestockExpired,
+		onDiscardExpired,
 		onRemoveItem,
 		onClearDepleted,
 		onFreshKitchen,
@@ -106,6 +108,8 @@
 		onAnnounceFilter?: (debounced?: boolean) => void;
 		onAddIngredients: () => void;
 		onRestock: (selectedIds?: string[]) => void | Promise<void>;
+		onRestockExpired?: (selectedIds?: string[]) => void | Promise<void>;
+		onDiscardExpired?: (selectedIds?: string[]) => void | Promise<void>;
 		onRemoveItem?: (item: AppState['pantry'][number]) => void | Promise<void>;
 		onClearDepleted?: () => void | Promise<void>;
 		onFreshKitchen: () => void;
@@ -145,11 +149,18 @@
 	let pantryRowLabels = $derived.by(() => {
 		const disambiguateUseFirst = createLabelDisambiguator();
 		const disambiguateRestock = createLabelDisambiguator();
+		const disambiguateDiscardRestock = createLabelDisambiguator();
 		const disambiguateEdit = createLabelDisambiguator();
 		const disambiguateRemove = createLabelDisambiguator();
 		const map = new Map<
 			string,
-			{ useFirst?: string; restock?: string; edit?: string; remove: string }
+			{
+				useFirst?: string;
+				restock?: string;
+				discardRestock?: string;
+				edit?: string;
+				remove: string;
+			}
 		>();
 		const orderedItems = shouldGroupPantry
 			? groupedPantry.flatMap((group) => group.items)
@@ -170,6 +181,10 @@
 						: undefined,
 				restock:
 					!editing && depleted ? disambiguateRestock(prefixSafeLabel('Restock', name)) : undefined,
+				discardRestock:
+					!editing && !depleted && expiry === 'expired' && item.quantity > 0
+						? disambiguateDiscardRestock(prefixSafeLabel('Discard & restock', name, lotQualifier))
+						: undefined,
 				edit: !editing ? disambiguateEdit(prefixSafeLabel('Edit', name)) : undefined,
 				remove: disambiguateRemove(prefixSafeLabel('Remove', name))
 			});
@@ -179,6 +194,9 @@
 	let pantryCategories = $derived(listPantryCategories(pantry, pantryCategory));
 	let pantryCategorySuggestions = $derived(buildPantryCategorySuggestions(pantryCategories));
 	let expiryOptions = $derived(buildPantryExpiryOptions(pantry, now));
+	let expiredInStockCount = $derived(
+		expiryOptions.find((option) => option.id === 'expired')?.count ?? 0
+	);
 
 	function togglePantryCategorySection(key: string) {
 		if (collapsedPantryCategories[key]) {
@@ -612,6 +630,19 @@
 								fallback: pantryRestockFallback
 							}}
 							onclick={() => void onRestock([item.id])}><ShoppingBasket size={14} />Restock</button
+						>{:else if expiry === 'expired' && item.quantity > 0}<button
+							type="button"
+							class="text-button restock-item"
+							data-pantry-restock={item.id}
+							aria-label={rowLabels?.discardRestock ??
+								prefixSafeLabel('Discard & restock', item.name)}
+							use:focusHandoff={{
+								row: '.pantry-row',
+								target: '.restock-item, .pantry-edit-button',
+								fallback: pantryRestockFallback
+							}}
+							onclick={() => void onRestockExpired?.([item.id])}
+							><ShoppingBasket size={14} aria-hidden="true" />Discard &amp; restock</button
 						>{:else if expiry === 'soon' && item.quantity > 0}<button
 							type="button"
 							class="text-button use-first"
@@ -677,7 +708,10 @@
 			><span><b>{pantryStockSummary.inStock}</b> in stock</span><span
 				class="pantry-summary-divider"
 				aria-hidden="true">·</span
-			><span><b>{pantryStockSummary.depleted}</b> depleted</span></span
+			><span><b>{pantryStockSummary.depleted}</b> depleted</span>{#if expiredInStockCount > 0}<span
+					class="pantry-summary-divider"
+					aria-hidden="true">·</span
+				><span><b>{expiredInStockCount}</b> expired</span>{/if}</span
 		>{#if pantryStockSummary.depleted > 0}<span class="depleted-actions"
 				><button
 					class="text-button restock-depleted"
@@ -688,6 +722,19 @@
 					class="text-button"
 					use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
 					onclick={() => void clearDepletedItems()}>Clear depleted items</button
+				></span
+			>{/if}{#if expiredInStockCount > 0}<span class="expired-actions"
+				><button
+					type="button"
+					class="text-button restock-expired"
+					use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
+					onclick={() => void onRestockExpired?.()}
+					><ShoppingBasket size={16} aria-hidden="true" />Restock expired items</button
+				><button
+					type="button"
+					class="text-button discard-expired"
+					use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
+					onclick={() => void onDiscardExpired?.()}>Discard expired items</button
 				></span
 			>{/if}{#if hasSampleRecords}<button
 				class="text-button"
@@ -1127,13 +1174,15 @@
 		padding: 6px 0;
 		font-size: 13px;
 	}
-	.depleted-actions {
+	.depleted-actions,
+	.expired-actions {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 14px;
 	}
-	.depleted-actions button {
+	.depleted-actions button,
+	.expired-actions button {
 		min-height: 44px;
 		min-width: 44px;
 	}
