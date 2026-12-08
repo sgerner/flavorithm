@@ -4207,3 +4207,158 @@ test('parseQuickShoppingItems and splitQuickShoppingSegments extract parenthetic
 	assert.equal(transferred.pantry[0]?.quantity, 3);
 	assert.equal(transferred.pantry[0]?.unit, 'L');
 });
+
+test('createVoiceController lazy-loads VoiceCapture via loadCapture, aborts on cancel or session switch, and reports load errors', async () => {
+	let currentUser: { id: string; householdId: string } | null = {
+		id: 'u-voice-1',
+		householdId: 'hh-1'
+	};
+	let modal = 'pantry';
+	let page = 'recipes';
+	const notices: string[] = [];
+	const constructed: Array<{ startCalls: number; cancelCalls: number }> = [];
+
+	class FakeLazyCapture {
+		hasRetainedAudio = false;
+		isStopping = false;
+		private callbacks: voiceControllerMod.VoiceCaptureCallbacks;
+		private tracker = { startCalls: 0, cancelCalls: 0 };
+		constructor(callbacks: voiceControllerMod.VoiceCaptureCallbacks) {
+			this.callbacks = callbacks;
+			constructed.push(this.tracker);
+		}
+		async start() {
+			this.tracker.startCalls += 1;
+			this.callbacks.state('recording');
+		}
+		async retry() {}
+		stop() {
+			this.callbacks.state('idle');
+		}
+		cancel() {
+			this.tracker.cancelCalls += 1;
+		}
+		discard() {}
+	}
+
+	let resolveLoader!: (ctor: voiceControllerMod.VoiceCaptureConstructor) => void;
+	let rejectLoader!: (err: Error) => void;
+	let loadCalls = 0;
+
+	const makeHost = (
+		loadCapture: () => Promise<voiceControllerMod.VoiceCaptureConstructor>
+	): voiceControllerMod.VoiceControllerHost => ({
+		getUser: () => currentUser as any,
+		getModal: () => modal,
+		setModal: (next) => {
+			modal = next;
+		},
+		getPage: () => page,
+		navigate: (next) => {
+			page = next;
+		},
+		getOverlay: () => false,
+		getResumeDialog: () => '',
+		setResumeDialog: () => {},
+		clearPendingAIContinuation: () => {},
+		clearModalError: () => {},
+		closeMobileNav: () => {},
+		openAuthentication: () => {},
+		openVoiceSettingsModal: () => {},
+		openImportModal: () => {},
+		getImportSession: () => importSessionMod.emptyImportSession(),
+		getPantryInput: () => '',
+		setPantryInput: () => {},
+		getShoppingText: () => '',
+		setShoppingText: () => {},
+		notify: (message) => notices.push(message),
+		loadCapture
+	});
+
+	// 1. Happy path: resolves async loadCapture and enters recording state
+	const happyController = voiceControllerMod.createVoiceController(
+		makeHost(async () => {
+			loadCalls += 1;
+			return FakeLazyCapture;
+		})
+	);
+	happyController.setProvider('browser');
+	await happyController.start('pantry');
+	assert.equal(loadCalls, 1);
+	assert.equal(constructed.length, 1);
+	assert.equal(constructed[0]?.startCalls, 1);
+	assert.equal(happyController.snapshot.state, 'recording');
+	happyController.destroy();
+
+	// 2. Cancel while loadCapture is in flight: does not instantiate or start capture
+	const cancelController = voiceControllerMod.createVoiceController(
+		makeHost(
+			() =>
+				new Promise((resolve) => {
+					resolveLoader = resolve;
+				})
+		)
+	);
+	cancelController.setProvider('browser');
+	const pendingCancel = cancelController.start('pantry');
+	assert.equal(cancelController.snapshot.starting, true);
+	cancelController.clearSession(false);
+	assert.equal(cancelController.snapshot.starting, false);
+	resolveLoader(FakeLazyCapture);
+	await pendingCancel;
+	assert.equal(constructed.length, 1);
+	assert.equal(cancelController.snapshot.state, 'idle');
+	assert.equal(cancelController.snapshot.target, '');
+	cancelController.destroy();
+
+	// 3. Session switch while loadCapture is in flight: aborts startup cleanly
+	const switchController = voiceControllerMod.createVoiceController(
+		makeHost(
+			() =>
+				new Promise((resolve) => {
+					resolveLoader = resolve;
+				})
+		)
+	);
+	switchController.setProvider('browser');
+	const pendingSwitch = switchController.start('pantry');
+	assert.equal(switchController.snapshot.starting, true);
+	currentUser = { id: 'u-voice-2', householdId: 'hh-2' };
+	switchController.syncUser(currentUser as any);
+	resolveLoader(FakeLazyCapture);
+	await pendingSwitch;
+	assert.equal(constructed.length, 1);
+	assert.equal(switchController.snapshot.state, 'idle');
+	assert.equal(switchController.snapshot.starting, false);
+	switchController.destroy();
+
+	// 4. Load error reports message, resets starting, and retry() re-attempts loadCapture
+	let shouldFail = true;
+	const errorController = voiceControllerMod.createVoiceController(
+		makeHost(
+			() =>
+				new Promise((resolve, reject) => {
+					resolveLoader = resolve;
+					rejectLoader = reject;
+					if (shouldFail) {
+						rejectLoader(new Error('ChunkLoadError'));
+					} else {
+						resolveLoader(FakeLazyCapture);
+					}
+				})
+		)
+	);
+	errorController.setProvider('browser');
+	await errorController.start('pantry');
+	assert.equal(errorController.snapshot.starting, false);
+	assert.equal(errorController.snapshot.state, 'idle');
+	assert.match(errorController.snapshot.error, /Could not load voice input/i);
+	assert.ok(notices.some((msg) => /Could not load voice input/i.test(msg)));
+
+	shouldFail = false;
+	await errorController.retry();
+	assert.equal(constructed.length, 2);
+	assert.equal(constructed[1]?.startCalls, 1);
+	assert.equal(errorController.snapshot.state, 'recording');
+	errorController.destroy();
+});

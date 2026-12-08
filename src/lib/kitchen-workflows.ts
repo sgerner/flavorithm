@@ -8,10 +8,8 @@ import type {
 	ShoppingItem
 } from './types.ts';
 import {
-	CANONICAL_PANTRY_CATEGORIES,
 	buildScopedShoppingLists,
 	buildShoppingList,
-	canonicalizePantryCategory,
 	consumeRecipeFromPantry,
 	dateOrdinal,
 	expiryStatus,

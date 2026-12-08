@@ -40,7 +40,9 @@ const hookedPageSource = injectScriptHook(
 		get filter() { return filter; },
 		set filter(value: string) { filter = value; },
 		get recipes() { return recipes; },
-		get availablePantryNames() { return availablePantryNames; },
+		get availablePantryNames() {
+			return new Set(Array.from(usablePantryIndex.keys(), (key) => key.split('\u0000')[0]));
+		},
 		get pantryQuery() { return pantryQuery; },
 		set pantryQuery(value: string) { pantryQuery = value; },
 		get pantryCategory() { return pantryCategory; },
@@ -64,7 +66,16 @@ const hookedPageSource = injectScriptHook(
 		discardExpiredPantryItemsHandler,
 		get toast() { return statusStore.state.toast; },
 		shoppingFor,
-		handlePantryInputKeydown
+		handlePantryInputKeydown: (event: KeyboardEvent) => {
+			if (event.key === 'Escape') {
+				event.preventDefault();
+				event.stopPropagation();
+				void cancelPantryEdit();
+			} else if (event.key === 'Enter') {
+				event.preventDefault();
+				void savePantryEdit();
+			}
+		}
 	});
 `,
 	'src/routes/+page.svelte'
