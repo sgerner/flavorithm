@@ -252,8 +252,7 @@ export function formatPinnedQuickAddNotice(
 	}
 ): string {
 	const count = addedItems.length;
-	const subject =
-		count === 1 ? addedItems[0]?.name.trim() || 'item' : `${count} item${count === 1 ? '' : 's'}`;
+	const subject = count === 1 ? addedItems[0]?.name.trim() || 'item' : `${count} items`;
 	const trimmedQuery = options?.query?.trim() ?? '';
 	const sourceLabel = options?.sourceLabel?.trim() ?? '';
 	const capNote = options?.capped ? ' (1,000-item limit reached)' : '';
