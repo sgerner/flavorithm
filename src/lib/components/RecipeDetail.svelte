@@ -460,6 +460,12 @@
 								class={{ 'detail-tag-option': true, active: selected }}
 								pressed={selected}
 								disabled={!selected && !canAddMoreTags}
+								handoff={{
+									row: '.detail-tag-option',
+									target: '.detail-tag-option',
+									within: '#recipe-detail-tags-editor',
+									fallback: '#recipe-detail-tag-query'
+								}}
 								onclick={() => commitTagToggle(tag, false)}
 								>{#if selected}<Check size={14} aria-hidden="true" />{:else}<Plus
 										size={14}
@@ -1160,6 +1166,12 @@
 		font-size: 13px;
 		line-height: 1.6;
 		color: var(--muted);
+	}
+	@media (pointer: coarse) {
+		.detail-tag-search-row input {
+			min-height: 44px;
+			font-size: 16px;
+		}
 	}
 	@media (forced-colors: active) {
 		.conflict-banner,

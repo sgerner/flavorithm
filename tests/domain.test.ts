@@ -21,6 +21,7 @@ import {
 	consumeRecipeFromPantry,
 	deductRecipeFromPantry,
 	formatRecipeQuantity,
+	indexUsablePantry,
 	matchRecipePantry,
 	msUntilNextLocalMidnight,
 	normalizeName,
@@ -2879,4 +2880,107 @@ test('buildShoppingList skips note-only meals and adds zero grocery items for no
 	assert.equal(mixedList.length, 1);
 	assert.equal(mixedList[0]?.name, 'black beans');
 	assert.equal(mixedList[0]?.quantity, 2);
+});
+
+test('rankRecipes and rankPantryRecipes reuse a supplied PantryLotIndex without changing ranked output', () => {
+	const initial = createInitialState();
+	const now = new Date('2026-12-05T12:00:00.000Z');
+	const corpus: Recipe[] = [
+		...initial.recipes,
+		recipe({
+			id: 'chickpea-bowl',
+			title: 'Chickpea Bowl',
+			cuisine: 'Mediterranean',
+			tags: ['quick', 'vegetarian'],
+			rating: 4,
+			ingredients: [
+				{ name: 'chickpeas', quantity: 1, unit: 'cup' },
+				{ name: 'olive oil', quantity: 1, unit: 'tbsp' }
+			]
+		}),
+		recipe({
+			id: 'garlic-greens',
+			title: 'Garlic Greens',
+			cuisine: 'Italian',
+			tags: ['quick'],
+			rating: 5,
+			ingredients: [
+				{ name: 'spinach', quantity: 2, unit: 'cups' },
+				{ name: 'garlic', quantity: 2, unit: 'cloves' }
+			]
+		})
+	];
+	const stock: Ingredient[] = [
+		pantry('chickpeas', 2, 'cups', '2026-12-06'),
+		pantry('olive oil', 0.5, 'cup'),
+		pantry('spinach', 3, 'cups', '2026-12-06'),
+		pantry('garlic', 6, 'cloves')
+	];
+	const priorityStock: Ingredient[] = [pantry('spinach', 3, 'cups', '2026-12-06')];
+	const prefs = {
+		...initial.preferences,
+		diet: 'vegetarian',
+		allergies: 'peanuts',
+		cuisines: ['Mediterranean', 'Italian']
+	};
+
+	const pantryIndex = indexUsablePantry(stock, now);
+	const priorityMatchIndex = indexUsablePantry(priorityStock, now);
+
+	// rankRecipes matches baseline with precomputed pantryIndex (both includeConflicts modes)
+	for (const includeConflicts of [true, false]) {
+		const baseline = rankRecipes(corpus, stock, prefs, now, { includeConflicts });
+		const withIndex = rankRecipes(corpus, stock, prefs, now, { includeConflicts, pantryIndex });
+		assert.deepEqual(
+			withIndex.map((item) => item.id),
+			baseline.map((item) => item.id)
+		);
+		// Passing empty pantry array alongside pantryIndex proves the supplied index is reused
+		const reusedWithEmptyPantry = rankRecipes(corpus, [], prefs, now, {
+			includeConflicts,
+			pantryIndex
+		});
+		assert.deepEqual(
+			reusedWithEmptyPantry.map((item) => item.id),
+			baseline.map((item) => item.id)
+		);
+	}
+
+	// rankPantryRecipes matches baseline with precomputed pantryIndex + matchIndex (no priority items)
+	const baselinePantry = rankPantryRecipes(corpus, stock, prefs, undefined, now);
+	const withPantryIndex = rankPantryRecipes(corpus, stock, prefs, undefined, now, {
+		pantryIndex,
+		matchIndex: pantryIndex
+	});
+	assert.deepEqual(
+		withPantryIndex.map((item) => item.id),
+		baselinePantry.map((item) => item.id)
+	);
+	const reusedPantryWithEmptyArray = rankPantryRecipes(corpus, [], prefs, undefined, now, {
+		pantryIndex,
+		matchIndex: pantryIndex
+	});
+	assert.deepEqual(
+		reusedPantryWithEmptyArray.map((item) => item.id),
+		baselinePantry.map((item) => item.id)
+	);
+
+	// rankPantryRecipes matches baseline with priority targetIngredients and precomputed matchIndex
+	const baselinePriority = rankPantryRecipes(corpus, stock, prefs, priorityStock, now);
+	const withPriorityIndex = rankPantryRecipes(corpus, stock, prefs, priorityStock, now, {
+		pantryIndex,
+		matchIndex: priorityMatchIndex
+	});
+	assert.deepEqual(
+		withPriorityIndex.map((item) => item.id),
+		baselinePriority.map((item) => item.id)
+	);
+	const reusedPriorityWithEmptyArrays = rankPantryRecipes(corpus, [], prefs, [], now, {
+		pantryIndex,
+		matchIndex: priorityMatchIndex
+	});
+	assert.deepEqual(
+		reusedPriorityWithEmptyArrays.map((item) => item.id),
+		baselinePriority.map((item) => item.id)
+	);
 });

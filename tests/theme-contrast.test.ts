@@ -767,7 +767,10 @@ test('@media (forced-colors: active) uses system colors, resets dual-ring shadow
 		'.member-role',
 		'.toast',
 		'.flavor-dialog',
-		'.recipe-dialog'
+		'.recipe-dialog',
+		'.generated-candidate',
+		'.generated-candidate.unselected',
+		'.generated-candidate:not(.unselected) .generated-select-toggle'
 	];
 	for (const req of requiredForcedSelectors) {
 		if (!allForcedSelectors.has(req)) {
@@ -895,4 +898,135 @@ test('selectorSpecificity evaluates :where() and :not() in linear time without b
 		p50Ms < 200,
 		`expected linear-time selectorSpecificity p50 under 200ms, got ${p50Ms.toFixed(2)}ms`
 	);
+});
+
+test('generated recipe candidate cards avoid opacity dimming and preserve contrast across all 48 theme modes', () => {
+	const pageSvelte = fs.readFileSync(PAGE_SVELTE_PATH, 'utf8');
+	const pageRules = extractSvelteStyleBlocks(pageSvelte).flatMap((css) =>
+		extractCssRuleBlocks(css)
+	);
+
+	const findRule = (selector: string, forcedColors = false) =>
+		pageRules.find(
+			(rule) =>
+				(forcedColors ? Boolean(rule.media?.includes('forced-colors: active')) : !rule.media) &&
+				splitTopLevelSelectors(rule.selector).includes(selector)
+		);
+
+	const toPropMap = (rule: CssRuleBlock) =>
+		new Map(
+			parseCssDeclarations(rule)
+				.filter((decl) => decl.value !== '')
+				.map((decl) => [decl.prop, decl.value])
+		);
+
+	const candidateRule = findRule('.generated-candidate');
+	assert.ok(candidateRule, 'Expected .generated-candidate rule in src/routes/+page.svelte');
+	const candidateProps = toPropMap(candidateRule);
+	assert.equal(candidateProps.get('background'), 'var(--wash)');
+	assert.equal(candidateProps.get('border'), '1px solid var(--control-border)');
+
+	const unselectedRules = pageRules.filter(
+		(rule) =>
+			!rule.media &&
+			splitTopLevelSelectors(rule.selector).includes('.generated-candidate.unselected')
+	);
+	assert.ok(
+		unselectedRules.length > 0,
+		'Expected .generated-candidate.unselected rule in src/routes/+page.svelte'
+	);
+	for (const rule of unselectedRules) {
+		const props = toPropMap(rule);
+		const opacityValue = props.get('opacity');
+		if (opacityValue !== undefined) {
+			const parsedOpacity = Number.parseFloat(opacityValue);
+			assert.ok(
+				!Number.isNaN(parsedOpacity) && parsedOpacity >= 1,
+				`Expected .generated-candidate.unselected opacity >= 1, got ${opacityValue}`
+			);
+		}
+	}
+	const unselectedProps = toPropMap(unselectedRules[0]);
+	assert.equal(unselectedProps.get('background'), 'var(--paper)');
+	assert.equal(unselectedProps.get('border'), '1px dashed var(--control-border)');
+
+	const selectedToggleRule = findRule(
+		'.generated-candidate:not(.unselected) .generated-select-toggle'
+	);
+	assert.ok(
+		selectedToggleRule,
+		'Expected .generated-candidate:not(.unselected) .generated-select-toggle rule in src/routes/+page.svelte'
+	);
+	const selectedToggleProps = toPropMap(selectedToggleRule);
+	assert.equal(selectedToggleProps.get('background'), 'var(--chip-active-bg)');
+	assert.equal(selectedToggleProps.get('border-color'), 'var(--chip-active-border)');
+	assert.equal(selectedToggleProps.get('color'), 'var(--ink)');
+
+	const forcedCandidateRule = findRule('.generated-candidate', true);
+	assert.ok(forcedCandidateRule, 'Expected forced-colors .generated-candidate rule');
+	assert.equal(toPropMap(forcedCandidateRule).get('border'), '1px solid CanvasText');
+
+	const forcedUnselectedRule = findRule('.generated-candidate.unselected', true);
+	assert.ok(forcedUnselectedRule, 'Expected forced-colors .generated-candidate.unselected rule');
+	assert.equal(toPropMap(forcedUnselectedRule).get('border-style'), 'dashed');
+
+	const forcedToggleRule = findRule(
+		'.generated-candidate:not(.unselected) .generated-select-toggle',
+		true
+	);
+	assert.ok(
+		forcedToggleRule,
+		'Expected forced-colors .generated-candidate:not(.unselected) .generated-select-toggle rule'
+	);
+	const forcedToggleProps = toPropMap(forcedToggleRule);
+	assert.equal(forcedToggleProps.get('background'), 'Highlight');
+	assert.equal(forcedToggleProps.get('color'), 'HighlightText');
+	assert.equal(forcedToggleProps.get('border'), '1px solid Highlight');
+	assert.equal(forcedToggleProps.get('forced-color-adjust'), 'none');
+
+	const appCss = fs.readFileSync(APP_CSS_PATH, 'utf8');
+	const appRules = extractCssRuleBlocks(appCss);
+	const themes = loadSelectableThemes();
+	const contrastFailures: string[] = [];
+
+	for (const theme of themes) {
+		for (const dark of [false, true]) {
+			const mode = `${theme}:${dark ? 'dark' : 'light'}`;
+			const vars = buildThemeVariables(appRules, theme, false);
+			const paper = resolveColor('var(--paper)', vars, dark);
+			const wash = resolveColor('var(--wash)', vars, dark);
+			const muted = resolveColor('var(--muted)', vars, dark);
+			const ink = resolveColor('var(--ink)', vars, dark);
+			const controlBorder = resolveColor('var(--control-border)', vars, dark);
+			const chipActiveBg = resolveColor('var(--chip-active-bg)', vars, dark);
+
+			const mutedOnPaper = contrastRatio(muted, paper);
+			if (mutedOnPaper < 4.5) {
+				contrastFailures.push(`${mode} --muted on --paper = ${mutedOnPaper.toFixed(2)}`);
+			}
+			const borderOnPaper = contrastRatio(controlBorder, paper);
+			if (borderOnPaper < 3) {
+				contrastFailures.push(`${mode} --control-border on --paper = ${borderOnPaper.toFixed(2)}`);
+			}
+			const borderOnWash = contrastRatio(controlBorder, wash);
+			if (borderOnWash < 3) {
+				contrastFailures.push(`${mode} --control-border on --wash = ${borderOnWash.toFixed(2)}`);
+			}
+			const inkOnActiveChip = contrastRatio(ink, chipActiveBg);
+			if (inkOnActiveChip < 4.5) {
+				contrastFailures.push(`${mode} --ink on --chip-active-bg = ${inkOnActiveChip.toFixed(2)}`);
+			}
+
+			const moreVars = buildThemeVariables(appRules, theme, true);
+			const enhancedMuted = resolveColor('var(--muted)', moreVars, dark);
+			const enhancedMutedOnPaper = contrastRatio(enhancedMuted, paper);
+			if (enhancedMutedOnPaper < 7) {
+				contrastFailures.push(
+					`${mode} prefers-contrast:more --muted on --paper = ${enhancedMutedOnPaper.toFixed(2)}`
+				);
+			}
+		}
+	}
+
+	assert.deepEqual(contrastFailures, []);
 });

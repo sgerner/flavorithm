@@ -866,10 +866,15 @@ main {
 }
 .batch-recipe-summary {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
-	gap: 10px;
+	gap: 6px 10px;
 	font-size: 14px;
 	color: var(--ink);
+}
+.batch-hidden-note {
+	font-size: 13px;
+	color: var(--muted);
 }
 .batch-count-badge {
 	display: inline-grid;
@@ -881,6 +886,19 @@ main {
 	background: var(--ink);
 	color: var(--paper);
 	font-size: 12px;
+	font-weight: 700;
+	font-variant-numeric: tabular-nums;
+}
+.batch-pending-badge {
+	display: inline-grid;
+	place-items: center;
+	min-width: 20px;
+	height: 20px;
+	padding: 0 6px;
+	border-radius: 999px;
+	background: var(--ink);
+	color: var(--paper);
+	font-size: 11px;
 	font-weight: 700;
 	font-variant-numeric: tabular-nums;
 }
@@ -911,11 +929,39 @@ main {
 	font-weight: 700;
 	padding: 7px 12px;
 }
+.batch-drop-hidden,
 .batch-select-visible,
 .batch-cancel-selection {
 	min-width: 44px;
 	min-height: 44px;
 	padding: 6px 10px;
+}
+.batch-pending-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	font-size: 12px;
+	color: var(--muted);
+}
+.batch-pending-summary {
+	font-weight: 600;
+	color: var(--ink);
+}
+.batch-clear-changes {
+	min-width: 44px;
+	min-height: 44px;
+	padding: 4px 6px;
+	font-size: 12px;
+}
+.batch-tag-cap-notice {
+	margin: 0;
+	padding: 8px 10px;
+	background: var(--wash);
+	border-left: 3px solid var(--ink);
+	font-size: 12px;
+	line-height: 1.4;
+	color: var(--ink);
 }
 .batch-tag-popover {
 	position: absolute;
@@ -930,6 +976,22 @@ main {
 	box-shadow: 0 18px 48px #0003;
 	display: grid;
 	gap: 12px;
+}
+.batch-tag-popover-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+.batch-tag-popover-title {
+	font-size: 14px;
+	font-weight: 700;
+	color: var(--ink);
+}
+.batch-tag-popover-close {
+	flex-shrink: 0;
+	min-width: 44px;
+	min-height: 44px;
 }
 .batch-tag-search-box {
 	display: flex;
