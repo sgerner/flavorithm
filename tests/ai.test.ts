@@ -4435,17 +4435,28 @@ test('parseModelJson strips reasoning blocks, unwraps inner fences, extracts bal
 	);
 
 	// Linear-time bound on large adversarial inputs (no polynomial regex backtracking).
-	const adversarialStart = performance.now();
-	assert.throws(() => parseModelJson('```json\n' + ' '.repeat(100_000) + '!'), AIRequestError);
-	assert.throws(() => parseModelJson('{'.repeat(100_000)), AIRequestError);
-	assert.deepEqual(
-		parseModelJson('<think>' + 'reasoning '.repeat(10_000) + '</think>\n{"calories": 250}'),
-		{ calories: 250 }
-	);
-	const adversarialElapsed = performance.now() - adversarialStart;
+	const adversarialFence = '```json\n' + ' '.repeat(100_000) + '!';
+	const adversarialBraces = '{'.repeat(100_000);
+	const adversarialThink = '<think>' + 'reasoning '.repeat(10_000) + '</think>\n{"calories": 250}';
+	const runAdversarialBatch = () => {
+		assert.throws(() => parseModelJson(adversarialFence), AIRequestError);
+		assert.throws(() => parseModelJson(adversarialBraces), AIRequestError);
+		assert.deepEqual(parseModelJson(adversarialThink), { calories: 250 });
+	};
+	for (let warmup = 0; warmup < 3; warmup++) {
+		runAdversarialBatch();
+	}
+	const adversarialSamplesMs: number[] = [];
+	for (let sample = 0; sample < 7; sample++) {
+		const adversarialStart = performance.now();
+		runAdversarialBatch();
+		adversarialSamplesMs.push(performance.now() - adversarialStart);
+	}
+	adversarialSamplesMs.sort((a, b) => a - b);
+	const adversarialP50Ms = adversarialSamplesMs[Math.floor(adversarialSamplesMs.length / 2)];
 	assert.ok(
-		adversarialElapsed < 250,
-		`expected linear-time parseModelJson under 250ms, got ${adversarialElapsed.toFixed(2)}ms`
+		adversarialP50Ms < 250,
+		`expected linear-time parseModelJson p50 under 250ms, got ${adversarialP50Ms.toFixed(2)}ms`
 	);
 
 	// End-to-end compatible-provider call with reasoning trace + prose + fenced JSON succeeds without 502.

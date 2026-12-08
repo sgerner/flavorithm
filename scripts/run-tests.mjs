@@ -1,12 +1,32 @@
 import { spawnSync } from 'node:child_process';
+import { statSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
+import { resolve } from 'node:path';
 
 export const DEFAULT_TEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_TEST_GLOB = 'tests/**/*.test.ts';
+export const MAX_DEFAULT_TEST_CONCURRENCY = 4;
+
+/**
+ * Resolve the default `--test-concurrency` worker cap from available CPU parallelism.
+ *
+ * @param {number} [parallelism]
+ * @returns {number}
+ */
+export function resolveDefaultTestConcurrency(parallelism = availableParallelism()) {
+	if (!Number.isFinite(parallelism) || parallelism <= 1) {
+		return 1;
+	}
+	return Math.max(1, Math.min(MAX_DEFAULT_TEST_CONCURRENCY, Math.floor(parallelism) - 1));
+}
+
+export const DEFAULT_TEST_CONCURRENCY = resolveDefaultTestConcurrency();
 
 /** @type {ReadonlySet<string>} */
 const VALUE_TAKING_FLAGS = new Set([
 	'--allow-fs-read',
 	'--allow-fs-write',
+	'--build-snapshot',
 	'--build-snapshot-config',
 	'-C',
 	'--conditions',
@@ -42,12 +62,12 @@ const VALUE_TAKING_FLAGS = new Set([
 	'--loader',
 	'--localstorage-file',
 	'--max-http-header-size',
-	'--max-old-space-size',
 	'--max-old-space-size-percentage',
 	'--network-family-autoselection-attempt-timeout',
 	'--openssl-config',
 	'-p',
 	'--print',
+	'--prof-process',
 	'--redirect-warnings',
 	'--report-dir',
 	'--report-directory',
@@ -65,7 +85,6 @@ const VALUE_TAKING_FLAGS = new Set([
 	'--test-coverage-functions',
 	'--test-coverage-include',
 	'--test-coverage-lines',
-	'--test-coverage-statements',
 	'--test-global-setup',
 	'--test-isolation',
 	'--test-name-pattern',
@@ -75,7 +94,6 @@ const VALUE_TAKING_FLAGS = new Set([
 	'--test-rerun-failures',
 	'--test-shard',
 	'--test-skip-pattern',
-	'--test-tag-filter',
 	'--test-timeout',
 	'--title',
 	'--tls-cipher-list',
@@ -91,30 +109,55 @@ const VALUE_TAKING_FLAGS = new Set([
 ]);
 
 /**
- * Build CLI arguments for `node --test` with recursive test discovery and a default timeout.
+ * Expand an existing directory target into a recursive `.test.ts` glob pattern.
+ *
+ * @param {string} target
+ * @param {string} cwd
+ * @returns {string}
+ */
+function expandTargetArg(target, cwd) {
+	if (target === '' || target === '-') {
+		return target;
+	}
+	try {
+		if (!statSync(resolve(cwd, target)).isDirectory()) {
+			return target;
+		}
+	} catch {
+		return target;
+	}
+	const trimmed = target.replace(/[\\/]+$/, '');
+	return `${trimmed}/**/*.test.ts`;
+}
+
+/**
+ * Build CLI arguments for `node --test` with recursive test discovery, a default timeout,
+ * and bounded default worker concurrency.
  *
  * @param {readonly string[]} [rawArgs]
+ * @param {{ cwd?: string }} [options]
  * @returns {string[]}
  */
-export function buildNodeTestArgs(rawArgs = []) {
+export function buildNodeTestArgs(rawArgs = [], options = {}) {
+	const cwd = options.cwd ?? process.cwd();
 	let hasTestTimeout = false;
-	let hasPositionalTarget = false;
+	let hasTestConcurrency = false;
 	let afterDoubleDash = false;
 	/** @type {string[]} */
-	const forwardedArgs = [];
+	const optionArgs = [];
+	/** @type {string[]} */
+	const targetArgs = [];
 
 	for (let index = 0; index < rawArgs.length; index += 1) {
 		const arg = rawArgs[index];
 
 		if (afterDoubleDash) {
-			hasPositionalTarget = true;
-			forwardedArgs.push(arg);
+			targetArgs.push(arg);
 			continue;
 		}
 
 		if (arg === '--') {
 			afterDoubleDash = true;
-			forwardedArgs.push(arg);
 			continue;
 		}
 
@@ -126,29 +169,44 @@ export function buildNodeTestArgs(rawArgs = []) {
 			hasTestTimeout = true;
 		}
 
+		if (arg === '--test-concurrency' || arg.startsWith('--test-concurrency=')) {
+			hasTestConcurrency = true;
+		}
+
 		if (VALUE_TAKING_FLAGS.has(arg)) {
-			forwardedArgs.push(arg);
+			optionArgs.push(arg);
 			if (index + 1 < rawArgs.length) {
 				index += 1;
-				forwardedArgs.push(rawArgs[index]);
+				optionArgs.push(rawArgs[index]);
 			}
 			continue;
 		}
 
-		forwardedArgs.push(arg);
-
-		if (!arg.startsWith('-') || arg === '-') {
-			hasPositionalTarget = true;
+		if (arg.startsWith('-') && arg !== '-') {
+			optionArgs.push(arg);
+			continue;
 		}
+
+		targetArgs.push(arg);
 	}
 
 	const args = ['--test'];
 	if (!hasTestTimeout) {
 		args.push(`--test-timeout=${DEFAULT_TEST_TIMEOUT_MS}`);
 	}
-	args.push(...forwardedArgs);
-	if (!hasPositionalTarget) {
+	if (!hasTestConcurrency) {
+		args.push(`--test-concurrency=${DEFAULT_TEST_CONCURRENCY}`);
+	}
+	args.push(...optionArgs);
+	if (afterDoubleDash) {
+		args.push('--');
+	}
+	if (targetArgs.length === 0) {
 		args.push(DEFAULT_TEST_GLOB);
+	} else {
+		for (const target of targetArgs) {
+			args.push(expandTargetArg(target, cwd));
+		}
 	}
 	return args;
 }

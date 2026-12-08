@@ -71,13 +71,13 @@ services:
       - /home/skynet/opt/appdata/flavorithm-updater:/state
     read_only: true
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=32m
-      - /root/.docker:rw,noexec,nosuid,size=32m,mode=0700
+      - /tmp:rw,noexec,nosuid,size=32m,mode=1777
     cap_drop:
       - ALL
     cap_add:
-      - DAC_OVERRIDE
-      - FOWNER
+      - CHOWN
+      - SETGID
+      - SETUID
     security_opt:
       - no-new-privileges:true
     pids_limit: 128

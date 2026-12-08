@@ -452,7 +452,7 @@ test('weekly shopping ignores cooked meals and expired pantry and shares the UI 
 	const result = applyButlerCommands(
 		current,
 		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
-		new Date('2026-10-23T12:00:00Z')
+		new Date(2026, 9, 23, 12)
 	);
 	assert.equal(result.state.shopping[0].quantity, 4);
 	assert.equal(result.state.shopping[0].sourceKey, 'week:2026-10-19');
@@ -460,7 +460,7 @@ test('weekly shopping ignores cooked meals and expired pantry and shares the UI 
 		applyButlerCommands(
 			result.state,
 			[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
-			new Date('2026-10-23T12:00:00Z')
+			new Date(2026, 9, 23, 12)
 		).state.shopping,
 		result.state.shopping
 	);
@@ -508,7 +508,7 @@ test('weekly shopping enforces a today floor for overdue uncompleted meals in th
 	const result = applyButlerCommands(
 		current,
 		[{ type: 'shopping.generate', weekStart: '2026-10-19' }],
-		new Date('2026-10-23T12:00:00Z')
+		new Date(2026, 9, 23, 12)
 	);
 	assert.equal(result.state.shopping[0].quantity, 6);
 });
@@ -5974,7 +5974,7 @@ test('+page.svelte Ask Basil handoff serializes servings and steps and handles n
 });
 
 test('shopping.generate ignores checked-only historical range:* rows on dateless requests, canonicalizes Monday-Sunday ranges to week:<monday>, and shares pantry stock across disjoint ranges', () => {
-	const now = new Date('2026-12-07T12:00:00Z');
+	const now = new Date(2026, 11, 7, 12);
 	const soup: Recipe = {
 		...createInitialState().recipes[0],
 		id: 'garlic-broth-soup',
@@ -6115,7 +6115,7 @@ test('Butler meal.upsert supports optional note-only entries, keeps 19 command v
 	);
 
 	// applyButlerCommands creates/updates note-only entries without generating shopping items and ignores meal.complete on notes
-	const now = new Date('2026-12-06T12:00:00Z');
+	const now = new Date(2026, 11, 6, 12);
 	const initial = createNewUserState();
 	initial.recipes = [structuredClone(createInitialState().recipes[0]!)];
 	const applied = applyButlerCommands(
@@ -6160,7 +6160,7 @@ test('Butler meal.upsert supports optional note-only entries, keeps 19 command v
 });
 
 test('shopping.generate replaces prior unchecked week:* and range:* rows with single pantry deduction and checked-off range:* unlocks meal.upsert sync', () => {
-	const saturdayNow = new Date('2026-12-05T12:00:00Z');
+	const saturdayNow = new Date(2026, 11, 5, 12);
 	const curry = {
 		id: 'curry',
 		title: 'Chickpea Curry',

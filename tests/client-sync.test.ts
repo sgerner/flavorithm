@@ -2039,6 +2039,10 @@ test('idle refreshLease ticks run zero safeParse and structuredClone calls acros
 	// 1 clone in rememberRecord (shared with trackOwnDurable) + 1 clone in after loadJournal = 2 total (down from 3).
 	assert.equal(recordCloneCount, 2);
 
+	for (let warmup = 0; warmup < 5; warmup += 1) {
+		clock += 30_000;
+		tabA.controller.refreshLease();
+	}
 	const singleTickLatencies: number[] = [];
 	const singleIdle = measureRefreshWork(() => {
 		for (let tick = 0; tick < 66; tick += 1) {

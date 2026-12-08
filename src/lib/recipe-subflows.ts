@@ -43,6 +43,7 @@ export type EscapeLayerState<
 	mobileNav: boolean;
 	shoppingVoiceActive?: boolean;
 	shoppingEditActive?: boolean;
+	shoppingNoteEditActive?: boolean;
 	pantryDraft?: TPantryDraft | null;
 };
 
@@ -364,6 +365,7 @@ export function dismissEscapeLayer<TMember = unknown, TPantryDraft = unknown>(
 		| 'mobileNav'
 		| 'shoppingVoice'
 		| 'shoppingEdit'
+		| 'shoppingNoteEdit'
 		| 'pantryDraft';
 	state: EscapeLayerState<TMember, TPantryDraft>;
 } {
@@ -433,6 +435,15 @@ export function dismissEscapeLayer<TMember = unknown, TPantryDraft = unknown>(
 			state: {
 				...state,
 				shoppingEditActive: false
+			}
+		};
+	}
+	if (state.shoppingNoteEditActive) {
+		return {
+			dismissed: 'shoppingNoteEdit',
+			state: {
+				...state,
+				shoppingNoteEditActive: false
 			}
 		};
 	}

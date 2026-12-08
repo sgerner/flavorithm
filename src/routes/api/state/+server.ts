@@ -8,7 +8,7 @@ import {
 	getStateEtag,
 	readJson,
 	saveStateWithEtag,
-	validateAppState
+	validateAppStateForSave
 } from '#lib/server/db.ts';
 
 export const GET: RequestHandler = async ({ locals, request, url }) => {
@@ -34,7 +34,7 @@ export const PUT: RequestHandler = async ({ request, locals, url }) => {
 		if (typeof body !== 'object' || body === null || !('state' in body))
 			throw new ApiError(400, 'A state object is required');
 		assertIdentityPreconditions(locals.user, { body });
-		const state = validateAppState(body.state);
+		const state = validateAppStateForSave(body.state);
 		if (!state) throw new ApiError(400, 'State data is invalid or too large');
 		const { state: saved, etag } = saveStateWithEtag(locals.user, state, {
 			ifMatch: request.headers.get('if-match'),

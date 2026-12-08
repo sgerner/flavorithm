@@ -977,6 +977,13 @@ test('CI workflow runs unprefixed host smoke checks after npm run build and pres
 			typeof step.run === 'string' &&
 			/FLAVORITHM_SMOKE_URL=http:\/\/127\.0\.0\.1:5188[\s\S]*?npm run test:sso/.test(step.run)
 	);
+	const containerOidcIndex = findStepIndex(
+		(step) =>
+			typeof step.run === 'string' &&
+			/FLAVORITHM_AUTH_MODE=oidc[\s\S]*?FLAVORITHM_SMOKE_URL=http:\/\/127\.0\.0\.1:5189[\s\S]*?npm run test:sso/.test(
+				step.run
+			)
+	);
 
 	assert.notEqual(buildIndex, -1, 'expected npm run build step in ci.yml');
 	assert.equal(
@@ -1003,6 +1010,10 @@ test('CI workflow runs unprefixed host smoke checks after npm run build and pres
 		containerSsoIndex > containerSmokeIndex,
 		'container SSO smoke must run after container HTTP smoke'
 	);
+	assert.ok(
+		containerOidcIndex > containerSsoIndex,
+		'container OIDC smoke must run after container proxy SSO smoke'
+	);
 
 	for (const [label, stepIndex] of [
 		['host HTTP smoke', hostSmokeIndex],
@@ -1024,16 +1035,16 @@ test('CI workflow runs unprefixed host smoke checks after npm run build and pres
 	}
 
 	assert.ok(
-		(workflow.match(/--read-only/g) ?? []).length >= 3,
-		'CI readiness, HTTP smoke, and SSO smoke must all run in --read-only containers'
+		(workflow.match(/--read-only/g) ?? []).length >= 4,
+		'CI readiness, HTTP smoke, proxy SSO smoke, and OIDC SSO smoke must all run in --read-only containers'
 	);
 	assert.ok(
-		(workflow.match(/--cap-drop ALL/g) ?? []).length >= 3,
-		'CI readiness, HTTP smoke, and SSO smoke must all drop Linux capabilities'
+		(workflow.match(/--cap-drop ALL/g) ?? []).length >= 4,
+		'CI readiness, HTTP smoke, proxy SSO smoke, and OIDC SSO smoke must all drop Linux capabilities'
 	);
 	assert.ok(
-		(workflow.match(/--security-opt no-new-privileges:true/g) ?? []).length >= 3,
-		'CI readiness, HTTP smoke, and SSO smoke must all enforce no-new-privileges'
+		(workflow.match(/--security-opt no-new-privileges:true/g) ?? []).length >= 4,
+		'CI readiness, HTTP smoke, proxy SSO smoke, and OIDC SSO smoke must all enforce no-new-privileges'
 	);
 
 	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
@@ -1125,7 +1136,7 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 				/COMMIT_SHA:\s*\$\{\{\s*needs\.gate\.outputs\.commit_sha\s*\}\}/g
 			) ?? []
 		).length,
-		5
+		6
 	);
 	assert.equal(
 		(publishStepsSection.match(/GHCR_TOKEN:\s*\$\{\{\s*secrets\.GITHUB_TOKEN\s*\}\}/g) ?? [])
@@ -1138,18 +1149,18 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 
 	assert.equal(
 		(publishStepsSection.match(/--read-only/g) ?? []).length,
-		3,
-		'readiness, HTTP smoke, and SSO smoke must all run in --read-only containers'
+		4,
+		'readiness, HTTP smoke, proxy SSO smoke, and OIDC SSO smoke must all run in --read-only containers'
 	);
 	assert.equal(
 		(publishStepsSection.match(/--cap-drop ALL/g) ?? []).length,
-		3,
-		'readiness, HTTP smoke, and SSO smoke must all drop Linux capabilities'
+		4,
+		'readiness, HTTP smoke, proxy SSO smoke, and OIDC SSO smoke must all drop Linux capabilities'
 	);
 	assert.equal(
 		(publishStepsSection.match(/--security-opt no-new-privileges:true/g) ?? []).length,
-		3,
-		'readiness, HTTP smoke, and SSO smoke must all enforce no-new-privileges'
+		4,
+		'readiness, HTTP smoke, proxy SSO smoke, and OIDC SSO smoke must all enforce no-new-privileges'
 	);
 	assert.match(
 		publishStepsSection,
@@ -1163,6 +1174,10 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 		publishStepsSection,
 		/FLAVORITHM_SMOKE_URL=http:\/\/127\.0\.0\.1:5188[\s\S]*?npm run test:sso/
 	);
+	assert.match(
+		publishStepsSection,
+		/FLAVORITHM_AUTH_MODE=oidc[\s\S]*?FLAVORITHM_SMOKE_URL=http:\/\/127\.0\.0\.1:5189[\s\S]*?npm run test:sso/
+	);
 	assert.match(publishStepsSection, /--password-stdin/);
 	assert.match(
 		publishStepsSection,
@@ -1174,13 +1189,15 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 	const buildIndex = publishStepsSection.indexOf('docker build ');
 	const readinessIndex = publishStepsSection.indexOf('npm run readiness');
 	const smokeIndex = publishStepsSection.indexOf('npm run test:smoke');
-	const ssoIndex = publishStepsSection.indexOf('npm run test:sso');
+	const ssoIndex = publishStepsSection.indexOf('FLAVORITHM_SMOKE_URL=http://127.0.0.1:5188');
+	const oidcIndex = publishStepsSection.indexOf('FLAVORITHM_SMOKE_URL=http://127.0.0.1:5189');
 	const loginIndex = publishStepsSection.indexOf('docker login ghcr.io');
 	const pushIndex = publishStepsSection.indexOf('docker push ');
 	assert.ok(buildIndex !== -1 && readinessIndex > buildIndex, 'readiness must run after build');
 	assert.ok(smokeIndex > readinessIndex, 'HTTP smoke test must run after readiness');
-	assert.ok(ssoIndex > smokeIndex, 'SSO smoke test must run after HTTP smoke test');
-	assert.ok(loginIndex > ssoIndex, 'GHCR login must run only after all container checks pass');
+	assert.ok(ssoIndex > smokeIndex, 'SSO proxy smoke test must run after HTTP smoke test');
+	assert.ok(oidcIndex > ssoIndex, 'SSO OIDC smoke test must run after SSO proxy smoke test');
+	assert.ok(loginIndex > oidcIndex, 'GHCR login must run only after all container checks pass');
 	assert.ok(pushIndex > loginIndex, 'GHCR push must run after GHCR login');
 
 	const extractIfExpression = (section: string): string => {
@@ -1809,33 +1826,47 @@ test('CI workflow builds flavorithm-updater:ci, smoke-tests update.sh in a harde
 
 	const composeOverride = readFileSync(composeOverridePath, 'utf8');
 	assert.ok(composeOverride.includes('read_only: true'));
-	assert.ok(composeOverride.includes('/tmp:rw,noexec,nosuid,size=32m'));
-	assert.ok(composeOverride.includes('/root/.docker:rw,noexec,nosuid,size=32m,mode=0700'));
-	assert.ok(composeOverride.includes('DAC_OVERRIDE'));
-	assert.ok(composeOverride.includes('FOWNER'));
+	assert.ok(composeOverride.includes('/tmp:rw,noexec,nosuid,size=32m,mode=1777'));
+	assert.equal(composeOverride.includes('/root/.docker'), false);
+	assert.ok(composeOverride.includes('CHOWN'));
+	assert.ok(composeOverride.includes('SETGID'));
+	assert.ok(composeOverride.includes('SETUID'));
+	assert.equal(composeOverride.includes('DAC_OVERRIDE'), false);
+	assert.equal(composeOverride.includes('FOWNER'), false);
 	assert.ok(composeOverride.includes('no-new-privileges:true'));
+
+	for (const forbiddenFragment of ['/root/.docker', 'DAC_OVERRIDE', 'FOWNER']) {
+		assert.equal(
+			smokeRun.includes(forbiddenFragment),
+			false,
+			`Expected CI updater smoke step to omit '${forbiddenFragment}'`
+		);
+	}
 
 	for (const requiredFragment of [
 		'--init',
 		'--network host',
 		'--read-only',
-		'--tmpfs /tmp:rw,noexec,nosuid,size=32m',
-		'--tmpfs /root/.docker:rw,noexec,nosuid,size=32m,mode=0700',
+		'--tmpfs /tmp:rw,noexec,nosuid,size=32m,mode=1777',
 		'--cap-drop ALL',
-		'--cap-add DAC_OVERRIDE',
-		'--cap-add FOWNER',
+		'--cap-add CHOWN',
+		'--cap-add SETGID',
+		'--cap-add SETUID',
 		'--security-opt no-new-privileges:true',
 		'flavorithm-updater:ci',
 		'/bin/sh /app/deploy/skynet/update.sh',
+		'updater-entrypoint.sh',
 		'docker --version',
 		'docker compose version',
 		'git --version',
 		'curl --version',
 		'jq --version',
+		'setpriv --version',
 		'exec /usr/local/bin/docker "$@"',
 		'GIT_CONFIG_KEY_0=url./origin.git.insteadOf',
 		'Flavorithm updated successfully',
-		'/state/deployed-state',
+		'$work_dir/state/deployed-state',
+		'find "$work_dir/app" "$work_dir/state" -user 0 -print',
 		'trap cleanup EXIT'
 	]) {
 		assert.ok(
@@ -1895,6 +1926,7 @@ test('verify-github-configs validates live Dependabot and workflow YAML offline 
 		dependencies?: Record<string, string>;
 		devDependencies?: Record<string, string>;
 	};
+	assert.match(pkg.scripts?.check ?? '', /\bnode scripts\/verify-shell-scripts\.mjs\b/);
 	assert.match(pkg.scripts?.check ?? '', /\bnode scripts\/verify-github-configs\.mjs\b/);
 	assert.equal(pkg.scripts?.test, 'node scripts/run-tests.mjs');
 	assert.match(pkg.devDependencies?.yaml ?? '', /^\^2\.9\./);
@@ -1903,8 +1935,97 @@ test('verify-github-configs validates live Dependabot and workflow YAML offline 
 	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
 	const checkStepLine =
 		agentsDoc.split(/\r?\n/).find((line) => line.startsWith('2. `npm run check`')) ?? '';
+	assert.match(checkStepLine, /\.husky\/pre-commit/);
+	assert.match(checkStepLine, /scripts\/verify-shell-scripts\.mjs/);
 	assert.match(checkStepLine, /\.github\/dependabot\.yml/);
 	assert.match(checkStepLine, /\.github\/workflows\/\*\.yml/);
+
+	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
+	assert.match(automationDoc, /\.husky\/pre-commit/);
+	assert.match(automationDoc, /deploy\/skynet\/\*\.sh/);
+});
+
+function collectTestFiles(dir: string, prefix = 'tests'): string[] {
+	const files: string[] = [];
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const relPath = `${prefix}/${entry.name}`;
+		const fullPath = join(dir, entry.name);
+		if (entry.isDirectory()) {
+			files.push(...collectTestFiles(fullPath, relPath));
+		} else if (entry.isFile() && entry.name.endsWith('.test.ts')) {
+			files.push(relPath);
+		}
+	}
+	return files.sort();
+}
+
+test('CI workflow runs baseline tests in UTC and date-sensitive suites across Pacific/Honolulu, Asia/Tokyo, and Pacific/Kiritimati', () => {
+	const ciDoc = validateWorkflowYaml(
+		readFileSync(ciWorkflowPath, 'utf8'),
+		'.github/workflows/ci.yml'
+	);
+	const jobs = ciDoc.jobs as Record<
+		string,
+		{ steps?: Array<{ name?: string; env?: Record<string, string>; run?: string }> }
+	>;
+	assert.deepEqual(Object.keys(jobs), ['verify'], 'Expected CI workflow to keep one verify job');
+
+	const steps = jobs.verify?.steps ?? [];
+	const baselineTestStep = steps.find(
+		(step) =>
+			(step.run ?? '').trim() === 'npm test' || /\bTZ=UTC\s+npm\s+test\b/.test(step.run ?? '')
+	);
+	assert.ok(baselineTestStep, 'Expected baseline npm test step in CI verify job');
+	const pinsUtc =
+		baselineTestStep.env?.TZ === 'UTC' ||
+		/\bTZ=UTC\s+npm\s+test\b/.test(baselineTestStep.run ?? '');
+	assert.equal(pinsUtc, true, 'Expected baseline npm test step in CI to pin TZ=UTC');
+
+	const nonUtcStep = steps.find(
+		(step) =>
+			(step.run ?? '').includes('npm test --') &&
+			(step.run ?? '').includes('Pacific/Honolulu') &&
+			(step.run ?? '').includes('Asia/Tokyo') &&
+			(step.run ?? '').includes('Pacific/Kiritimati')
+	);
+	assert.ok(
+		nonUtcStep,
+		'Expected CI verify job to run targeted npm test -- step across Pacific/Honolulu, Asia/Tokyo, and Pacific/Kiritimati'
+	);
+
+	const nonUtcRun = nonUtcStep.run ?? '';
+	const dateSensitivePattern =
+		/\b(?:Intl\.DateTimeFormat|toLocaleDateString|expiryStatus|parseCalendarDate)\b/;
+	const metaTestFiles = new Set(['tests/publish-gates.test.ts', 'tests/runner/run-tests.test.ts']);
+	const dateSensitiveSuites = collectTestFiles(resolve('tests')).filter((relPath) => {
+		if (metaTestFiles.has(relPath)) return false;
+		return dateSensitivePattern.test(readFileSync(resolve(relPath), 'utf8'));
+	});
+	assert.ok(
+		dateSensitiveSuites.length > 0,
+		'Expected to discover date-sensitive test suites under tests/'
+	);
+	for (const suite of dateSensitiveSuites) {
+		assert.ok(
+			nonUtcRun.includes(suite),
+			`Expected non-UTC CI timezone step to cover date-sensitive suite '${suite}'`
+		);
+	}
+
+	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
+	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
+	for (const requiredTz of [
+		'TZ=UTC',
+		'TZ=Pacific/Honolulu',
+		'TZ=Asia/Tokyo',
+		'TZ=Pacific/Kiritimati'
+	]) {
+		assert.ok(agentsDoc.includes(requiredTz), `Expected AGENTS.md to document ${requiredTz}`);
+		assert.ok(
+			automationDoc.includes(requiredTz),
+			`Expected docs/github-automation.md to document ${requiredTz}`
+		);
+	}
 });
 
 test('schedule validator enforces field-specific POSIX cron ranges, step bounds, and calendar dates', () => {
@@ -2486,6 +2607,61 @@ test('workflow validator enforces YAML validity, repo CI security policies, and 
 				'        uses: ./.github/actions/../../outside'
 			),
 			expectedError: /local action.*without '\.\.' traversal/
+		},
+		{
+			label: 'invalid shell syntax in step.run',
+			yaml: liveCi.replace(
+				'        run: npm test',
+				'        run: |\n          if [ -n "$HOME" ; then\n            npm test\n'
+			),
+			expectedError: /'bash -n' syntax check failed/
+		},
+		{
+			label: 'step.shell set on uses step',
+			yaml: liveCi.replace(
+				'      - name: Check out source\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+				'      - name: Check out source\n        shell: bash\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1'
+			),
+			expectedError: /'shell' is not allowed on a 'uses' step/
+		},
+		{
+			label: 'unsupported step.shell value',
+			yaml: liveCi.replace('        run: npm test', '        shell: pwsh\n        run: npm test'),
+			expectedError: /shell must be 'bash' or 'sh'/
+		},
+		{
+			label: 'unsupported workflow defaults.run.shell value',
+			yaml: `${liveCi}\ndefaults:\n  run:\n    shell: zsh\n`,
+			expectedError: /defaults\.run\.shell: shell must be 'bash' or 'sh'/
+		},
+		{
+			label: 'incompatible step.shell: sh on Bash-only container.yml step',
+			yaml: liveContainer.replace(
+				'      - name: Build verified commit\n',
+				'      - name: Build verified commit\n        shell: sh\n'
+			),
+			expectedError: /non-POSIX shell syntax.*case modification/i
+		},
+		{
+			label: 'incompatible job.defaults.run.shell: sh on Bash-only container.yml publish job',
+			yaml: liveContainer.replace(
+				'    runs-on: ubuntu-24.04\n    timeout-minutes: 20',
+				'    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n    defaults:\n      run:\n        shell: sh'
+			),
+			expectedError: /non-POSIX shell syntax.*case modification/i
+		},
+		{
+			label: 'incompatible workflow.defaults.run.shell: sh on Bash-only container.yml',
+			yaml: `${liveContainer}\ndefaults:\n  run:\n    shell: sh\n`,
+			expectedError: /non-POSIX shell syntax.*case modification/i
+		},
+		{
+			label: 'Bashism inside embedded #!/bin/sh heredoc in ci.yml',
+			yaml: liveCi.replace(
+				'          #!/bin/sh\n          set -eu\n',
+				'          #!/bin/sh\n          set -euo pipefail\n'
+			),
+			expectedError: /heredoc <<EOF.*pipefail/i
 		}
 	];
 
