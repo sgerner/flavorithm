@@ -163,6 +163,60 @@ test('@media (pointer: coarse) enforces 16px text on inputs and 44x44px hit boxe
 		);
 	}
 
+	const shoppingRules = parseCssRules(
+		extractSvelteStyle(readFileSync('src/lib/components/ShoppingView.svelte', 'utf8'))
+	);
+	for (const selector of ['.shopping-scope-expand', '.shopping-scope-picker-toggle']) {
+		const baseDecls = mergedMediaDeclarations(shoppingRules, null, selector);
+		assert.equal(
+			parsePx(baseDecls.get('min-height')),
+			40,
+			`Expected 40px fine-pointer min-height on "${selector}"`
+		);
+		const coarseDecls = mergedMediaDeclarations(
+			shoppingRules,
+			'@media (pointer: coarse)',
+			selector
+		);
+		assert.ok(
+			parsePx(coarseDecls.get('min-height')) >= 44,
+			`Expected >= 44px coarse-pointer min-height on "${selector}"`
+		);
+	}
+	for (const selector of ['.shopping-note-input', '.shopping-source-select']) {
+		const baseDecls = mergedMediaDeclarations(shoppingRules, null, selector);
+		assert.equal(
+			baseDecls.get('font-size'),
+			'13px',
+			`Expected 13px fine-pointer font-size on "${selector}"`
+		);
+		const coarseDecls = mergedMediaDeclarations(
+			shoppingRules,
+			'@media (pointer: coarse)',
+			selector
+		);
+		assert.equal(
+			coarseDecls.get('font-size'),
+			'16px',
+			`Expected 16px coarse-pointer font-size on "${selector}"`
+		);
+		assert.ok(
+			parsePx(coarseDecls.get('min-height')) >= 44,
+			`Expected >= 44px coarse-pointer min-height on "${selector}"`
+		);
+	}
+	for (const selector of ['.shopping-note-save', '.shopping-note-cancel', '.shopping-note-clear']) {
+		const coarseDecls = mergedMediaDeclarations(
+			shoppingRules,
+			'@media (pointer: coarse)',
+			selector
+		);
+		assert.ok(
+			parsePx(coarseDecls.get('min-height')) >= 44,
+			`Expected >= 44px coarse-pointer min-height on "${selector}"`
+		);
+	}
+
 	// Ensure @media (pointer: coarse) appears after the last @media (max-width: 650px) rule in src/app.css
 	let lastMaxWidth650Index = -1;
 	let firstCoarseIndex = -1;
@@ -348,4 +402,26 @@ test('portrait, household, and settings controls reach 44x44px minimums', () => 
 		assert.ok(parsePx(linkDecls.get('min-width')) >= 44, `Expected >= 44px min-width in ${name}`);
 		assert.ok(parsePx(linkDecls.get('min-height')) >= 44, `Expected >= 44px min-height in ${name}`);
 	}
+
+	const detailRules = parseCssRules(
+		extractSvelteStyle(readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8'))
+	);
+	const coarseDetailTagInput = mergedMediaDeclarations(
+		detailRules,
+		'@media (pointer: coarse)',
+		'.detail-tag-search-row input'
+	);
+	assert.equal(coarseDetailTagInput.get('font-size'), '16px');
+	assert.ok(parsePx(coarseDetailTagInput.get('min-height')) >= 44);
+
+	const batchPopover = mergedMediaDeclarations(appRules, null, '.batch-tag-popover');
+	assert.equal(batchPopover.get('z-index'), '30');
+
+	const batchPopoverClose = mergedMediaDeclarations(appRules, null, '.batch-tag-popover-close');
+	assert.ok(parsePx(batchPopoverClose.get('min-width')) >= 44);
+	assert.ok(parsePx(batchPopoverClose.get('min-height')) >= 44);
+
+	const batchClearChanges = mergedMediaDeclarations(appRules, null, '.batch-clear-changes');
+	assert.ok(parsePx(batchClearChanges.get('min-width')) >= 44);
+	assert.ok(parsePx(batchClearChanges.get('min-height')) >= 44);
 });

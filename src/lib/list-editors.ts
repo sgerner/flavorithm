@@ -211,15 +211,19 @@ export function addQuickShoppingItems(
 	shopping: ShoppingItem[],
 	rawText: string,
 	splitVoiceInput: boolean
-): { cleared: boolean; notice?: string } {
+): { cleared: boolean; addedIds: string[]; notice?: string } {
 	const raw = rawText.trim();
-	if (!raw) return { cleared: false };
+	if (!raw) return { cleared: false, addedIds: [] };
 	const parsed = parseQuickShoppingItems(raw, { split: splitVoiceInput });
-	if (parsed.error) return { cleared: false, notice: parsed.error };
+	if (parsed.error) return { cleared: false, addedIds: [], notice: parsed.error };
 	const additions = parsed.items;
-	if (!additions.length) return { cleared: false };
+	if (!additions.length) return { cleared: false, addedIds: [] };
 	if (shopping.length >= 1_000) {
-		return { cleared: false, notice: 'Your shopping list can hold up to 1,000 items.' };
+		return {
+			cleared: false,
+			addedIds: [],
+			notice: 'Your shopping list can hold up to 1,000 items.'
+		};
 	}
 	const available = 1_000 - shopping.length;
 	const accepted = additions.slice(0, available);
@@ -231,11 +235,37 @@ export function addQuickShoppingItems(
 	}
 	return {
 		cleared: true,
+		addedIds: accepted.map((item) => item.id),
 		notice:
 			accepted.length < additions.length
 				? 'Your shopping list can hold up to 1,000 items.'
 				: undefined
 	};
+}
+
+export function formatPinnedQuickAddNotice(
+	addedItems: readonly Pick<ShoppingItem, 'name'>[],
+	options?: {
+		query?: string;
+		sourceLabel?: string;
+		capped?: boolean;
+	}
+): string {
+	const count = addedItems.length;
+	const subject = count === 1 ? addedItems[0]?.name.trim() || 'item' : `${count} items`;
+	const trimmedQuery = options?.query?.trim() ?? '';
+	const sourceLabel = options?.sourceLabel?.trim() ?? '';
+	const capNote = options?.capped ? ' (1,000-item limit reached)' : '';
+	if (trimmedQuery && sourceLabel) {
+		return `Added ${subject}${capNote} — pinned while filtering by "${trimmedQuery}" in ${sourceLabel}.`;
+	}
+	if (trimmedQuery) {
+		return `Added ${subject}${capNote} — pinned while filtering by "${trimmedQuery}".`;
+	}
+	if (sourceLabel) {
+		return `Added ${subject}${capNote} — pinned while viewing ${sourceLabel}.`;
+	}
+	return `Added ${subject}${capNote} — pinned while filters are active.`;
 }
 
 export function shoppingProgressPercent(checkedCount: number, totalCount: number): number {

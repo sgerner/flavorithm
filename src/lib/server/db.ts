@@ -18,7 +18,12 @@ import {
 	IDENTITY_MISMATCH_MESSAGE,
 	hasIdentityPreconditionMismatch
 } from '#lib/identity-headers.ts';
-import { appStateSchema, preferencesSchema, validateKitchenState } from '#lib/state-schema.ts';
+import {
+	appStateSchema,
+	preferencesSchema,
+	validateKitchenState,
+	validateKitchenStateInPlace
+} from '#lib/state-schema.ts';
 import type { AppState, Preferences, User } from '#lib/types.ts';
 
 export { formatRetryWait };
@@ -250,8 +255,16 @@ function deriveScrypt(password: string, salt: Buffer, length: number): Promise<B
 	});
 }
 
+const prevalidatedStates = new WeakSet<AppState>();
+
 export function validateAppState(value: unknown): AppState | null {
 	return validateKitchenState(value);
+}
+
+export function validateAppStateForSave(value: unknown): AppState | null {
+	const validated = validateKitchenStateInPlace(value);
+	if (validated) prevalidatedStates.add(validated);
+	return validated;
 }
 
 export async function readJson(request: Request): Promise<unknown> {
@@ -1629,42 +1642,10 @@ export function saveStateWithEtag(
 	value: AppState,
 	conditions: { ifMatch: string | null; ifNoneMatch: string | null }
 ): { state: AppState; etag: string } {
-	const canonical = validateKitchenState(value) ?? value;
-	const { preferences, ...stateWithoutPreferences } = canonical;
-	const rawRatings: Array<[string, number]> = [];
-	const sharedRecipes = stateWithoutPreferences.recipes.map((recipe) => {
-		const { rating, ...sharedRecipe } = recipe;
-		if (rating !== undefined) rawRatings.push([recipe.id, rating]);
-		return sharedRecipe;
-	});
-	const hasDismissedShopping =
-		canonical.dismissedShopping !== undefined &&
-		Object.keys(canonical.dismissedShopping).length > 0;
-	rawRatings.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-	const ratings: Record<string, number> = Object.fromEntries(rawRatings);
-	const shared = {
-		pantry: stateWithoutPreferences.pantry,
-		recipes: sharedRecipes,
-		meals: stateWithoutPreferences.meals,
-		shopping: stateWithoutPreferences.shopping,
-		...(hasDismissedShopping ? { dismissedShopping: canonical.dismissedShopping } : {})
-	};
-	const sanitizedPreferences = sanitizePersonalPreferences(preferences);
-	const {
-		ratings: existingRatings,
-		pinnedTags: existingPinnedTags,
-		...preferencesWithoutRatings
-	} = sanitizedPreferences;
-	const preferencesWithPinned: Preferences =
-		existingPinnedTags && existingPinnedTags.length > 0
-			? { ...preferencesWithoutRatings, pinnedTags: existingPinnedTags }
-			: preferencesWithoutRatings;
-	const personalPreferences: Preferences =
-		rawRatings.length > 0 || existingRatings !== undefined
-			? { ...preferencesWithPinned, ratings }
-			: preferencesWithPinned;
-	const sharedJson = JSON.stringify(shared);
-	const personalPreferencesJson = JSON.stringify(personalPreferences);
+	const wasPrevalidated = prevalidatedStates.delete(value);
+	const validated = wasPrevalidated ? value : validateKitchenState(value);
+	const canonical = validated ?? value;
+	const preferencesValidated = validated !== null;
 	const now = Date.now();
 	db.exec('BEGIN IMMEDIATE');
 	try {
@@ -1699,6 +1680,43 @@ export function saveStateWithEtag(
 			if (conditions.ifNoneMatch?.trim() !== '*')
 				throw new ApiError(428, 'If-None-Match: * is required to initialize this kitchen.');
 		}
+		const { preferences, ...stateWithoutPreferences } = canonical;
+		const rawRatings: Array<[string, number]> = [];
+		const sharedRecipes = stateWithoutPreferences.recipes.map((recipe) => {
+			const { rating, ...sharedRecipe } = recipe;
+			if (rating !== undefined) rawRatings.push([recipe.id, rating]);
+			return sharedRecipe;
+		});
+		const hasDismissedShopping =
+			canonical.dismissedShopping !== undefined &&
+			Object.keys(canonical.dismissedShopping).length > 0;
+		rawRatings.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+		const ratings: Record<string, number> = Object.fromEntries(rawRatings);
+		const shared = {
+			pantry: stateWithoutPreferences.pantry,
+			recipes: sharedRecipes,
+			meals: stateWithoutPreferences.meals,
+			shopping: stateWithoutPreferences.shopping,
+			...(hasDismissedShopping ? { dismissedShopping: canonical.dismissedShopping } : {})
+		};
+		const sanitizedPreferences = preferencesValidated
+			? preferences
+			: sanitizePersonalPreferences(preferences);
+		const {
+			ratings: existingRatings,
+			pinnedTags: existingPinnedTags,
+			...preferencesWithoutRatings
+		} = sanitizedPreferences;
+		const preferencesWithPinned: Preferences =
+			existingPinnedTags && existingPinnedTags.length > 0
+				? { ...preferencesWithoutRatings, pinnedTags: existingPinnedTags }
+				: preferencesWithoutRatings;
+		const personalPreferences: Preferences =
+			rawRatings.length > 0 || existingRatings !== undefined
+				? { ...preferencesWithPinned, ratings }
+				: preferencesWithPinned;
+		const sharedJson = JSON.stringify(shared);
+		const personalPreferencesJson = JSON.stringify(personalPreferences);
 		const householdResult = db
 			.prepare(
 				`INSERT INTO household_state(household_id, state_json, version, updated_at) VALUES (?, ?, 1, ?)

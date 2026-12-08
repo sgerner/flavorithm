@@ -4143,12 +4143,17 @@ export function rankPantryRecipes(
 	pantry: Ingredient[],
 	preferences: Preferences,
 	targetIngredients?: Ingredient[],
-	now: Date = new Date()
+	now: Date = new Date(),
+	options?: {
+		pantryIndex?: PantryLotIndex;
+		matchIndex?: PantryLotIndex;
+	}
 ): Recipe[] {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
-	const pantryIndex = indexUsablePantry(pantry, safeNow);
+	const pantryIndex = options?.pantryIndex ?? indexUsablePantry(pantry, safeNow);
 	const matchIndex =
-		targetIngredients !== undefined ? indexUsablePantry(targetIngredients, safeNow) : pantryIndex;
+		options?.matchIndex ??
+		(targetIngredients !== undefined ? indexUsablePantry(targetIngredients, safeNow) : pantryIndex);
 	if (!matchIndex.size) return [];
 	let rated: RatedSignalIndex | undefined;
 	const compiledPrefs = compileConflictPreferences(preferences);
@@ -4178,12 +4183,12 @@ export function rankRecipes(
 	pantry: Ingredient[],
 	preferences: Preferences,
 	now: Date = new Date(),
-	options?: { includeConflicts?: boolean }
+	options?: { includeConflicts?: boolean; pantryIndex?: PantryLotIndex }
 ): Recipe[] {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const includeConflicts = Boolean(options?.includeConflicts);
 	let rated: RatedSignalIndex | undefined;
-	const pantryIndex = indexUsablePantry(pantry, safeNow);
+	const pantryIndex = options?.pantryIndex ?? indexUsablePantry(pantry, safeNow);
 	const compiledPrefs = compileConflictPreferences(preferences);
 	return recipes
 		.flatMap((recipe, index) => {

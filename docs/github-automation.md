@@ -1,6 +1,6 @@
 # GitHub automation
 
-CI (`.github/workflows/ci.yml`) checks Svelte and TypeScript (service worker, Node modules, `server.mjs`, and scripts), tests, and the production build. It runs host `npm run test:smoke` and `npm run test:sso` against `./build/handler.js` before `docker build`, builds the production and updater containers (`flavorithm:ci` and `flavorithm-updater:ci`), smoke-tests the hardened `flavorithm:ci` production container for HTTP and SSO via `FLAVORITHM_SMOKE_URL`, and runs a hardened `deploy/skynet/update.sh` smoke test inside `flavorithm-updater:ci` on pushes and pull requests. Separate TypeScript configs exclude DOM types from Node and server modules. Runs use Ubuntu 24.04 and Node 24, have a 20-minute timeout, and cancel superseded pull-request runs while letting `main`, manual, and scheduled runs finish. Workflows pin GitHub Actions to full 40-character commit SHAs with `# vX.Y.Z` version comments.
+CI (`.github/workflows/ci.yml`) checks Svelte and TypeScript (service worker, Node modules, `server.mjs`, and scripts), offline `.husky/pre-commit`, POSIX `deploy/skynet/*.sh`, and workflow `run:` shell syntax and portability checks (`npm run check`), tests (pinning the full `npm test` suite to `TZ=UTC` and running date-sensitive suites in fresh processes under `TZ=Pacific/Honolulu`, `TZ=Asia/Tokyo`, and `TZ=Pacific/Kiritimati`), and the production build. It runs host `npm run test:smoke` and `npm run test:sso` (covering both `proxy` and `oidc` modes) against `./build/handler.js` before `docker build`, builds the production and updater containers (`flavorithm:ci` and `flavorithm-updater:ci`), smoke-tests the hardened `flavorithm:ci` production container in `local`, `proxy`, and `oidc` modes via `FLAVORITHM_SMOKE_URL`, and runs a hardened `deploy/skynet/update.sh` smoke test inside `flavorithm-updater:ci` on pushes and pull requests. Separate TypeScript configs exclude DOM types from Node and server modules. Runs use Ubuntu 24.04 and Node 24, have a 20-minute timeout, and cancel superseded pull-request runs while letting `main`, manual, and scheduled runs finish. Workflows pin GitHub Actions to full 40-character commit SHAs with `# vX.Y.Z` version comments.
 
 Dependabot checks npm packages, GitHub Actions, `Dockerfile`,
 `deploy/skynet/Dockerfile.updater`, and `deploy/skynet/compose.override.yml`
@@ -38,7 +38,8 @@ first, retrying transient GitHub API and registry failures with bounded backoff;
 only the publish job receives package write permission. Before logging in or
 pushing, `publish` runs `npm run readiness` inside the rebuilt `sha-<commit>`
 image and executes `npm run test:smoke` and `npm run test:sso` against hardened
-containers via `FLAVORITHM_SMOKE_URL` (skipping a redundant host build). If a
+`local`, `proxy`, and `oidc` containers via `FLAVORITHM_SMOKE_URL` (skipping a
+redundant host build). If a
 pre-push check fails, `EXIT` traps print container logs, clean up disposable
 containers and volumes, and abort before `docker push` so GHCR never records a
 broken `sha-<commit>` tag. Once verified, `publish` authenticates with

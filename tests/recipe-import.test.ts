@@ -186,11 +186,26 @@ test('isStandaloneRecipeUrl and extractRecipeUrlFromText scan tokens linearly fo
 	);
 
 	const pathological = `${'word '.repeat(5_000)} ${'a'.repeat(50_000)} https://recipes.example.com/fast`;
-	const start = performance.now();
-	const extracted = extractRecipeUrlFromText(pathological);
 	const malformedSpam = `${'http://'.repeat(4_000)} https://recipes.example.com/fast`;
-	const malformedResult = extractRecipeUrlFromText(malformedSpam);
-	assert.ok(performance.now() - start < 200, 'expected linear-time URL token scan');
+	let extracted = extractRecipeUrlFromText(pathological);
+	let malformedResult = extractRecipeUrlFromText(malformedSpam);
+	for (let warmup = 0; warmup < 3; warmup++) {
+		extractRecipeUrlFromText(pathological);
+		extractRecipeUrlFromText(malformedSpam);
+	}
+	const urlScanDurationsMs: number[] = [];
+	for (let sample = 0; sample < 7; sample++) {
+		const start = performance.now();
+		extracted = extractRecipeUrlFromText(pathological);
+		malformedResult = extractRecipeUrlFromText(malformedSpam);
+		urlScanDurationsMs.push(performance.now() - start);
+	}
+	urlScanDurationsMs.sort((a, b) => a - b);
+	const urlScanP50Ms = urlScanDurationsMs[Math.floor(urlScanDurationsMs.length / 2)];
+	assert.ok(
+		urlScanP50Ms < 200,
+		`expected linear-time URL token scan p50 under 200ms, got ${urlScanP50Ms.toFixed(2)}ms`
+	);
 	assert.equal(extracted.url, 'https://recipes.example.com/fast');
 	assert.equal(extracted.urlCount, 1);
 	assert.equal(malformedResult.urlCount, 2);
@@ -233,9 +248,22 @@ test('decodeRecipeText strips HTML tags linearly across namespaces, whitespace, 
 	assert.equal(decodeRecipeText('Heat <div attr= <p>gently</p>'), 'Heat <div attr=  gently ');
 
 	const unclosed20k = `<div ${' '.repeat(19_995)}`;
-	const decodeStart = performance.now();
-	const decodedUnclosed = decodeRecipeText(unclosed20k);
-	assert.ok(performance.now() - decodeStart < 200, 'expected linear-time unclosed HTML tag scan');
+	for (let warmup = 0; warmup < 3; warmup++) {
+		decodeRecipeText(unclosed20k);
+	}
+	const decodeDurationsMs: number[] = [];
+	let decodedUnclosed = '';
+	for (let sample = 0; sample < 7; sample++) {
+		const decodeStart = performance.now();
+		decodedUnclosed = decodeRecipeText(unclosed20k);
+		decodeDurationsMs.push(performance.now() - decodeStart);
+	}
+	decodeDurationsMs.sort((a, b) => a - b);
+	const decodeP50Ms = decodeDurationsMs[Math.floor(decodeDurationsMs.length / 2)];
+	assert.ok(
+		decodeP50Ms < 200,
+		`expected linear-time unclosed HTML tag scan p50 under 200ms, got ${decodeP50Ms.toFixed(2)}ms`
+	);
 	assert.equal(decodedUnclosed, unclosed20k);
 
 	const oversizedStepHtml = `<div class="step-wrapper" data-pad="${' '.repeat(10_020)}">Simmer gently.</div>`;
@@ -2274,10 +2302,22 @@ test('importing colon headings and HowToSection instructions sets sections witho
 
 	// Linear-time scanning safety check on pathological inputs
 	const adversarial = `1 cup flour${', finely sifted'.repeat(400)} (${'or substitute '.repeat(200)})`;
-	const start = performance.now();
-	const parsedAdversarial = parseRecipeIngredientLine(adversarial);
-	const elapsedMs = performance.now() - start;
-	assert.ok(elapsedMs < 100, `expected linear-time parse (<100ms), took ${elapsedMs}ms`);
+	for (let warmup = 0; warmup < 3; warmup++) {
+		parseRecipeIngredientLine(adversarial);
+	}
+	const adversarialDurationsMs: number[] = [];
+	let parsedAdversarial = parseRecipeIngredientLine(adversarial);
+	for (let sample = 0; sample < 7; sample++) {
+		const start = performance.now();
+		parsedAdversarial = parseRecipeIngredientLine(adversarial);
+		adversarialDurationsMs.push(performance.now() - start);
+	}
+	adversarialDurationsMs.sort((a, b) => a - b);
+	const adversarialP50Ms = adversarialDurationsMs[Math.floor(adversarialDurationsMs.length / 2)];
+	assert.ok(
+		adversarialP50Ms < 100,
+		`expected linear-time parse p50 (<100ms), got ${adversarialP50Ms.toFixed(2)}ms`
+	);
 	assert.equal(parsedAdversarial.ingredient.name, 'flour');
 	assert.ok((parsedAdversarial.ingredient.note?.length ?? 0) <= 200);
 
@@ -4352,12 +4392,24 @@ test('parseStructuredRecipeText honors #177 colon headers, yield container rules
 	);
 
 	const pathologicalLine = `1 cup flour ${'['.repeat(20_000)}`;
-	const startedAt = performance.now();
-	const parsedPathological = parseRecipeIngredientLine(pathologicalLine);
-	const elapsedMs = performance.now() - startedAt;
+	for (let warmup = 0; warmup < 5; warmup++) {
+		parseRecipeIngredientLine(pathologicalLine);
+	}
+	const bracketDurationsMs: number[] = [];
+	let parsedPathological = parseRecipeIngredientLine(pathologicalLine);
+	for (let sample = 0; sample < 15; sample++) {
+		const startedAt = performance.now();
+		parsedPathological = parseRecipeIngredientLine(pathologicalLine);
+		bracketDurationsMs.push(performance.now() - startedAt);
+	}
+	bracketDurationsMs.sort((a, b) => a - b);
+	const bracketP50Ms = bracketDurationsMs[Math.floor(bracketDurationsMs.length / 2)];
 	assert.equal(parsedPathological.ingredient.quantity, 1);
 	assert.equal(parsedPathological.ingredient.unit, 'cup');
-	assert.ok(elapsedMs < 50, `expected linear bracket scan under 50ms, took ${elapsedMs}ms`);
+	assert.ok(
+		bracketP50Ms < 50,
+		`expected linear bracket scan p50 under 50ms, got ${bracketP50Ms.toFixed(2)}ms`
+	);
 });
 
 test('#160 culinary shopping units and #97 meal planning with opt-in fractional pantry deductions compose with #211 quantity parser, step paste, and local text import', () => {
@@ -5855,21 +5907,34 @@ test('POST /api/recipe-import extracts YouTube VideoObject and Instagram SocialM
 		<meta ${'data-x="1" '.repeat(4_000)} property="og:description" content="${'   \t'.repeat(8_000)}Roast carrots with cumin and honey.">
 		${'<meta name="keywords" content="a,b,c">'.repeat(1_000)}
 	</head><body></body></html>`;
-	const startedAt = performance.now();
-	await assert.rejects(
-		() =>
-			importRecipeFromUrl(
-				{ url: 'https://social.example.com/post/pathological' },
-				async () =>
-					new Response(pathologicalMetaHtml, {
-						status: 200,
-						headers: { 'content-type': 'text/html' }
-					})
-			),
-		(err: unknown) => err instanceof AIRequestError && err.code === 'ai_connection_required'
+	const runPathologicalMetaScan = () =>
+		assert.rejects(
+			() =>
+				importRecipeFromUrl(
+					{ url: 'https://social.example.com/post/pathological' },
+					async () =>
+						new Response(pathologicalMetaHtml, {
+							status: 200,
+							headers: { 'content-type': 'text/html' }
+						})
+				),
+			(err: unknown) => err instanceof AIRequestError && err.code === 'ai_connection_required'
+		);
+	for (let warmup = 0; warmup < 2; warmup++) {
+		await runPathologicalMetaScan();
+	}
+	const metaScanDurationsMs: number[] = [];
+	for (let sample = 0; sample < 5; sample++) {
+		const startedAt = performance.now();
+		await runPathologicalMetaScan();
+		metaScanDurationsMs.push(performance.now() - startedAt);
+	}
+	metaScanDurationsMs.sort((a, b) => a - b);
+	const metaScanP50Ms = metaScanDurationsMs[Math.floor(metaScanDurationsMs.length / 2)];
+	assert.ok(
+		metaScanP50Ms < 100,
+		`expected linear-time meta scan p50 under 100ms, got ${metaScanP50Ms.toFixed(2)}ms`
 	);
-	const elapsedMs = performance.now() - startedAt;
-	assert.ok(elapsedMs < 100, `expected linear-time meta scan under 100ms, took ${elapsedMs}ms`);
 });
 
 test('structured URL imports with adjustments adapt via connected AI, skip stale source protein, enforce 2,000-char and SSRF bounds, and label unapplied notes without AI', async () => {

@@ -727,7 +727,56 @@ const PREFS_OPT = [
 	'ratings'
 ] as const;
 const REASONING_OPT = ['effort', 'enabled', 'budgetTokens'] as const;
-const EMPTY_KEYS: readonly string[] = [];
+const EMPTY_KEYS = [] as const;
+
+type RequiredKeysOf<T> = {
+	[K in keyof T]-?: Record<never, never> extends Pick<T, K> ? never : K;
+}[keyof T];
+
+type OptionalKeysOf<T> = {
+	[K in keyof T]-?: Record<never, never> extends Pick<T, K> ? K : never;
+}[keyof T];
+
+type AssertExactKeys<Expected, Actual> = [Expected] extends [Actual]
+	? [Actual] extends [Expected]
+		? true
+		: { expected: Expected; actual: Actual }
+	: { expected: Expected; actual: Actual };
+
+type AssertTrue<T extends true> = T;
+
+export type _StateSchemaKeyParity = [
+	AssertTrue<AssertExactKeys<RequiredKeysOf<AppState>, (typeof ROOT_KEYS)[number]>>,
+	AssertTrue<AssertExactKeys<OptionalKeysOf<AppState>, (typeof ROOT_OPT)[number]>>,
+	AssertTrue<AssertExactKeys<RequiredKeysOf<Ingredient>, (typeof PANTRY_REQ)[number]>>,
+	AssertTrue<AssertExactKeys<OptionalKeysOf<Ingredient>, (typeof PANTRY_OPT)[number]>>,
+	AssertTrue<AssertExactKeys<RequiredKeysOf<Recipe>, (typeof RECIPE_REQ)[number]>>,
+	AssertTrue<AssertExactKeys<OptionalKeysOf<Recipe>, (typeof RECIPE_OPT)[number]>>,
+	AssertTrue<AssertExactKeys<RequiredKeysOf<RecipeIngredient>, (typeof ING_REQ)[number]>>,
+	AssertTrue<AssertExactKeys<OptionalKeysOf<RecipeIngredient>, (typeof ING_OPT)[number]>>,
+	AssertTrue<AssertExactKeys<RequiredKeysOf<Recipe['nutrition']>, (typeof NUTRITION_REQ)[number]>>,
+	AssertTrue<AssertExactKeys<OptionalKeysOf<Recipe['nutrition']>, (typeof EMPTY_KEYS)[number]>>,
+	AssertTrue<AssertExactKeys<RequiredKeysOf<Meal>, (typeof MEAL_REQ)[number]>>,
+	AssertTrue<AssertExactKeys<OptionalKeysOf<Meal>, (typeof MEAL_OPT)[number]>>,
+	AssertTrue<AssertExactKeys<RequiredKeysOf<PantryDeduction>, (typeof DED_REQ)[number]>>,
+	AssertTrue<AssertExactKeys<OptionalKeysOf<PantryDeduction>, (typeof EMPTY_KEYS)[number]>>,
+	AssertTrue<AssertExactKeys<RequiredKeysOf<ShoppingItem>, (typeof SHOPPING_REQ)[number]>>,
+	AssertTrue<AssertExactKeys<OptionalKeysOf<ShoppingItem>, (typeof SHOPPING_OPT)[number]>>,
+	AssertTrue<AssertExactKeys<RequiredKeysOf<Preferences>, (typeof PREFS_REQ)[number]>>,
+	AssertTrue<AssertExactKeys<OptionalKeysOf<Preferences>, (typeof PREFS_OPT)[number]>>,
+	AssertTrue<
+		AssertExactKeys<
+			RequiredKeysOf<NonNullable<Preferences['reasoning']>>,
+			(typeof EMPTY_KEYS)[number]
+		>
+	>,
+	AssertTrue<
+		AssertExactKeys<
+			OptionalKeysOf<NonNullable<Preferences['reasoning']>>,
+			(typeof REASONING_OPT)[number]
+		>
+	>
+];
 
 function isFastNormalizedShoppingItem(item: unknown, cleanProto: boolean): item is ShoppingItem {
 	return !(
@@ -1072,6 +1121,7 @@ function cloneNormalizedShoppingItem(item: ShoppingItem): ShoppingItem {
 		quantity: item.quantity,
 		unit: item.unit,
 		checked: item.checked,
+		...(item.note !== undefined ? { note: item.note } : {}),
 		...(item.category !== undefined ? { category: item.category } : {}),
 		...(item.sourceKey !== undefined ? { sourceKey: item.sourceKey } : {}),
 		...(item.sample !== undefined ? { sample: item.sample } : {}),
@@ -1252,6 +1302,17 @@ export function isKitchenValidationSpied(): boolean {
 
 export function validateKitchenState(value: unknown): AppState | null {
 	const parsed = appStateSchema.safeParse(value);
+	return parsed.success ? parsed.data : null;
+}
+
+export function validateKitchenStateInPlace(value: unknown): AppState | null {
+	if (isKitchenValidationSpied()) {
+		return validateKitchenState(value);
+	}
+	if (isFastStrictlyNormalizedKitchenState(value)) {
+		return value;
+	}
+	const parsed = rawZodSafeParse(value);
 	return parsed.success ? parsed.data : null;
 }
 

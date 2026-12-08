@@ -1,36 +1,110 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { exportJWK, generateKeyPair, type JWK } from 'jose';
 
-function runStep(
+const STEP_TIMEOUT_MS = 20_000;
+
+let fixtureKeyPairPromise: Promise<{ publicJwk: JWK; privateJwk: JWK }> | null = null;
+
+function getFixtureKeyPair() {
+	fixtureKeyPairPromise ??= (async () => {
+		const { privateKey, publicKey } = await generateKeyPair('RS256', { extractable: true });
+		const publicJwk = { ...(await exportJWK(publicKey)), kid: 'fixture', alg: 'RS256' };
+		const privateJwk = { ...(await exportJWK(privateKey)), kid: 'fixture', alg: 'RS256' };
+		return { publicJwk, privateJwk };
+	})();
+	return fixtureKeyPairPromise;
+}
+
+async function runNodeModule(
+	script: string,
+	env: NodeJS.ProcessEnv,
+	signal?: AbortSignal
+): Promise<string> {
+	const combinedSignal = signal
+		? AbortSignal.any([signal, AbortSignal.timeout(STEP_TIMEOUT_MS)])
+		: AbortSignal.timeout(STEP_TIMEOUT_MS);
+
+	return await new Promise<string>((resolveOutput, rejectOutput) => {
+		const child = spawn(process.execPath, ['--input-type=module'], {
+			cwd: new URL('..', import.meta.url),
+			env,
+			stdio: ['pipe', 'pipe', 'pipe'],
+			signal: combinedSignal
+		});
+		let stdout = '';
+		let stderr = '';
+		let settled = false;
+
+		const finish = (fn: () => void) => {
+			if (settled) return;
+			settled = true;
+			fn();
+		};
+
+		child.stdout.setEncoding('utf8');
+		child.stderr.setEncoding('utf8');
+		child.stdout.on('data', (chunk: string) => {
+			stdout += chunk;
+		});
+		child.stderr.on('data', (chunk: string) => {
+			stderr += chunk;
+		});
+		child.stdin.on('error', () => {
+			// Ignore EPIPE when an aborted or failing subprocess closes stdin before write finishes.
+		});
+		child.on('error', (error) => {
+			finish(() => rejectOutput(error));
+		});
+		child.on('close', (code, termSignal) => {
+			finish(() => {
+				try {
+					assert.equal(termSignal, null, stderr || `Subprocess terminated by ${termSignal}`);
+					assert.equal(code, 0, stderr);
+					resolveOutput(stdout);
+				} catch (error) {
+					rejectOutput(error);
+				}
+			});
+		});
+		child.stdin.end(script);
+	});
+}
+
+async function runStep(
 	dir: string,
 	now: number,
 	operation: string,
 	input: object = {},
-	extraEnv: Record<string, string | undefined> = {}
+	extraEnv: Record<string, string | undefined> = {},
+	signal?: AbortSignal
 ) {
+	const { publicJwk, privateJwk } = await getFixtureKeyPair();
 	const script = `
  import assert from 'node:assert/strict';
  import { createHash } from 'node:crypto';
- import { generateKeyPair, exportJWK, SignJWT } from 'jose';
+ import { importJWK, SignJWT } from 'jose';
  Date.now = () => ${now};
  const db = await import('./src/lib/server/db.ts');
  const storage = await import('./src/lib/server/oauth-storage.ts');
  const device = await import('./src/lib/server/codex-device.ts');
  const input = ${JSON.stringify(input)};
  if (input.appUrl) input.appUrl = new URL(input.appUrl);
- const { privateKey, publicKey } = await generateKeyPair('RS256');
- const jwk = { ...await exportJWK(publicKey), kid:'fixture', alg:'RS256' };
+ const jwk = ${JSON.stringify(publicJwk)};
+ const privateJwk = ${JSON.stringify(privateJwk)};
+ let signingKeyPromise;
+ const getSigningKey = () => (signingKeyPromise ??= importJWK(privateJwk, 'RS256'));
  const calls = [];
  const fetcher = async (url, init) => {
  calls.push(String(url));
  if (String(url).endsWith('/usercode')) return Response.json({ device_auth_id:'private-device-id',user_code:'PRIVATE-CODE',interval:5 });
  if (String(url).endsWith('/deviceauth/token')) return Response.json({authorization_code:'once',code_verifier:'verifier',code_challenge:createHash('sha256').update('verifier').digest('base64url')});
- if (String(url) === device.CODEX_TOKEN_URL) return Response.json({ access_token:'private-access',refresh_token:'private-refresh',expires_in:3600,id_token:await new SignJWT({'https://api.openai.com/auth':{chatgpt_account_id:'account'}}).setProtectedHeader({alg:'RS256',kid:'fixture'}).setIssuer('https://auth.openai.com').setAudience(device.CODEX_CLIENT_ID).setSubject('subject').setIssuedAt().setExpirationTime('1h').sign(privateKey) });
+ if (String(url) === device.CODEX_TOKEN_URL) return Response.json({ access_token:'private-access',refresh_token:'private-refresh',expires_in:3600,id_token:await new SignJWT({'https://api.openai.com/auth':{chatgpt_account_id:'account'}}).setProtectedHeader({alg:'RS256',kid:'fixture'}).setIssuer('https://auth.openai.com').setAudience(device.CODEX_CLIENT_ID).setSubject('subject').setIssuedAt().setExpirationTime('1h').sign(await getSigningKey()) });
  if (String(url).endsWith('/jwks.json')) return Response.json({keys:[jwk]});
  throw new Error('Unexpected destination');
  };
@@ -47,23 +121,18 @@ function runStep(
 		if (value === undefined) delete env[key];
 		else env[key] = value;
 	}
-	const result = spawnSync(process.execPath, ['--input-type=module'], {
-		cwd: new URL('..', import.meta.url),
-		input: script,
-		encoding: 'utf8',
-		env
-	});
-	assert.equal(result.status, 0, result.stderr);
-	return JSON.parse(result.stdout);
+	const stdout = await runNodeModule(script, env, signal);
+	return JSON.parse(stdout);
 }
 
 // Every operation runs in a new Node process, sharing only the on-disk database and key.
-test('device login survives process restarts with encrypted grants, durable completion, and lease recovery', () => {
+test('device login survives process restarts with encrypted grants, durable completion, and lease recovery', async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), 'flavorithm-device-restart-'));
 	let now = Date.now();
-	const run = (operation: string, input: object = {}) => runStep(dir, now, operation, input);
+	const run = (operation: string, input: object = {}) =>
+		runStep(dir, now, operation, input, {}, t.signal);
 	try {
-		const input = run(`
+		const input = await run(`
  const user = await db.registerUser('Restart tester','restart@example.com','correct horse battery');
  const owner = {userId:user.user.id,sessionBinding:db.getSessionBinding(user.token),appUrl:new URL('https://flavorithm.example')};
  const started = await device.startCodexDevice(owner,fetcher);
@@ -74,25 +143,25 @@ test('device login survives process restarts with encrypted grants, durable comp
  `);
 		now += 6000;
 		// Simulate a worker dying during a provider poll. Another worker must wait for its lease.
-		run(
+		await run(
 			`assert.equal(storage.claimCodexDeviceAttempt(input.loginId,'dead-worker',Date.now()+5000),true); console.log('{}');`,
 			input
 		);
 		assert.deepEqual(
-			run(
+			await run(
 				`console.log(JSON.stringify(await device.pollCodexDevice(input,fetcher))); assert.equal(calls.length,0);`,
 				input
 			),
 			{ pending: true }
 		);
 		now += 91_000;
-		const connected = run(
+		const connected = await run(
 			`console.log(JSON.stringify(await device.pollCodexDevice(input,fetcher)));`,
 			input
 		);
 		assert.equal(connected.connected, true);
 		assert.deepEqual(
-			run(
+			await run(
 				`
  const result = await device.pollCodexDevice(input,fetcher);
  assert.equal(calls.length,0);
@@ -106,7 +175,7 @@ test('device login survives process restarts with encrypted grants, durable comp
 		);
 		// Existing oauth.key takes precedence even if FLAVORITHM_OAUTH_ENCRYPTION_KEY is later configured.
 		assert.equal(existsSync(join(dir, 'oauth.key')), true);
-		runStep(
+		await runStep(
 			dir,
 			now,
 			`
@@ -115,31 +184,32 @@ test('device login survives process restarts with encrypted grants, durable comp
  assert.equal(credentials.refreshToken,'private-refresh');
  console.log('{}');`,
 			{ ...input, accountId: connected.accountId },
-			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: randomBytes(32).toString('base64') }
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: randomBytes(32).toString('base64') },
+			t.signal
 		);
-		const another = run(
+		const another = await run(
 			`
  const started = await device.startCodexDevice(input,fetcher);
  console.log(JSON.stringify({...input,loginId:started.loginId}));`,
 			input
 		);
 		now += 6000;
-		run(
+		await run(
 			`assert.equal(storage.claimCodexDeviceAttempt(input.loginId,'exchange-worker',Date.now()+5000),true); assert.equal(storage.markCodexDeviceExchange(input.loginId,'exchange-worker'),true); console.log('{}');`,
 			another
 		);
 		now += 91_000;
-		run(
+		await run(
 			`await assert.rejects(device.pollCodexDevice(input,fetcher),{status:409}); assert.equal(calls.length,0); console.log('{}');`,
 			another
 		);
 		// A cancellation made by a later process must persist too.
-		const cancelled = run(
+		const cancelled = await run(
 			`const started = await device.startCodexDevice(input,fetcher); console.log(JSON.stringify({...input,loginId:started.loginId}));`,
 			input
 		);
-		run(`device.cancelCodexDevice(input);console.log('{}');`, cancelled);
-		run(
+		await run(`device.cancelCodexDevice(input);console.log('{}');`, cancelled);
+		await run(
 			`await assert.rejects(device.pollCodexDevice(input,fetcher),{status:404});console.log('{}');`,
 			cancelled
 		);
@@ -148,13 +218,13 @@ test('device login survives process restarts with encrypted grants, durable comp
 	}
 });
 
-test('FLAVORITHM_OAUTH_ENCRYPTION_KEY encrypts Codex device attempts and tokens when oauth.key is absent', () => {
+test('FLAVORITHM_OAUTH_ENCRYPTION_KEY encrypts Codex device attempts and tokens when oauth.key is absent', async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), 'flavorithm-device-env-key-'));
 	const configuredKey = randomBytes(32).toString('base64');
 	const wrongKey = randomBytes(32).toString('base64');
 	let now = Date.now();
 	try {
-		const started = runStep(
+		const started = await runStep(
 			dir,
 			now,
 			`
@@ -163,22 +233,24 @@ test('FLAVORITHM_OAUTH_ENCRYPTION_KEY encrypts Codex device attempts and tokens 
  const login = await device.startCodexDevice(owner,fetcher);
  console.log(JSON.stringify({...owner,loginId:login.loginId}));`,
 			{},
-			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey },
+			t.signal
 		);
 		assert.equal(existsSync(join(dir, 'oauth.key')), false);
 
 		now += 6000;
-		const connected = runStep(
+		const connected = await runStep(
 			dir,
 			now,
 			`console.log(JSON.stringify(await device.pollCodexDevice(input,fetcher)));`,
 			started,
-			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey },
+			t.signal
 		);
 		assert.equal(connected.connected, true);
 		assert.equal(existsSync(join(dir, 'oauth.key')), false);
 
-		runStep(
+		await runStep(
 			dir,
 			now,
 			`
@@ -187,10 +259,11 @@ test('FLAVORITHM_OAUTH_ENCRYPTION_KEY encrypts Codex device attempts and tokens 
  assert.equal(credentials.refreshToken,'private-refresh');
  console.log('{}');`,
 			{ ...started, accountId: connected.accountId },
-			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey },
+			t.signal
 		);
 
-		runStep(
+		await runStep(
 			dir,
 			now,
 			`
@@ -199,24 +272,26 @@ test('FLAVORITHM_OAUTH_ENCRYPTION_KEY encrypts Codex device attempts and tokens 
  assert.equal(storage.canDecryptChatGPTCredentials(account),false);
  console.log('{}');`,
 			{ ...started, accountId: connected.accountId },
-			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: wrongKey }
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: wrongKey },
+			t.signal
 		);
 
 		// A pending device attempt and saved credentials encrypted with FLAVORITHM_OAUTH_ENCRYPTION_KEY
 		// survive a stale 32-byte oauth.key, local decryption falls back over an invalid-length oauth.key,
 		// and an unreadable attempt is deleted and returns HTTP 404 instead of 500.
-		const fallbackAttempt = runStep(
+		const fallbackAttempt = await runStep(
 			dir,
 			now,
 			`
  const login = await device.startCodexDevice(input,fetcher);
  console.log(JSON.stringify({...input,loginId:login.loginId}));`,
 			started,
-			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey },
+			t.signal
 		);
 
 		writeFileSync(join(dir, 'oauth.key'), Buffer.from('short'), { mode: 0o600 });
-		runStep(
+		await runStep(
 			dir,
 			now,
 			`
@@ -227,13 +302,14 @@ test('FLAVORITHM_OAUTH_ENCRYPTION_KEY encrypts Codex device attempts and tokens 
  assert.ok(storage.getCodexDeviceAttempt(input.loginId));
  console.log('{}');`,
 			{ ...fallbackAttempt, accountId: connected.accountId },
-			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey },
+			t.signal
 		);
 
 		const staleFileKey = randomBytes(32);
 		writeFileSync(join(dir, 'oauth.key'), staleFileKey, { mode: 0o600 });
 		now += 6000;
-		const completedOverStaleFileKey = runStep(
+		const completedOverStaleFileKey = await runStep(
 			dir,
 			now,
 			`
@@ -241,24 +317,26 @@ test('FLAVORITHM_OAUTH_ENCRYPTION_KEY encrypts Codex device attempts and tokens 
  assert.equal(storage.canDecryptChatGPTCredentials(account),true);
  console.log(JSON.stringify(await device.pollCodexDevice(input,fetcher)));`,
 			{ ...fallbackAttempt, accountId: connected.accountId },
-			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey },
+			t.signal
 		);
 		assert.equal(completedOverStaleFileKey.connected, true);
 
 		// Fallback-decrypted expired attempts check session and origin binding before returning 410 or deleting.
 		rmSync(join(dir, 'oauth.key'), { force: true });
-		const expiringFallback = runStep(
+		const expiringFallback = await runStep(
 			dir,
 			now,
 			`
  const login = await device.startCodexDevice(input,fetcher);
  console.log(JSON.stringify({...input,loginId:login.loginId,expiresAt:login.expiresAt}));`,
 			started,
-			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey },
+			t.signal
 		);
 		writeFileSync(join(dir, 'oauth.key'), staleFileKey, { mode: 0o600 });
 		now = expiringFallback.expiresAt + 1;
-		runStep(
+		await runStep(
 			dir,
 			now,
 			`
@@ -275,23 +353,25 @@ test('FLAVORITHM_OAUTH_ENCRYPTION_KEY encrypts Codex device attempts and tokens 
  assert.equal(storage.getCodexDeviceAttemptMeta(input.loginId),null);
  console.log('{}');`,
 			expiringFallback,
-			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey },
+			t.signal
 		);
 
 		// Start an attempt under staleFileKey, then remove oauth.key so neither oauth.key nor configuredKey can decrypt it.
-		const unreadableAttempt = runStep(
+		const unreadableAttempt = await runStep(
 			dir,
 			now,
 			`
  const login = await device.startCodexDevice(input,fetcher);
  console.log(JSON.stringify({...input,loginId:login.loginId}));`,
 			started,
-			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey },
+			t.signal
 		);
 		rmSync(join(dir, 'oauth.key'), { force: true });
 		now += 6000;
 		// Another user or an active worker lease cannot delete the unreadable attempt across poll or cancel; once unleased/expired, the owner's poll cleans it up with 404.
-		runStep(
+		await runStep(
 			dir,
 			now,
 			`
@@ -306,10 +386,11 @@ test('FLAVORITHM_OAUTH_ENCRYPTION_KEY encrypts Codex device attempts and tokens 
  assert.equal(storage.getCodexDeviceAttemptMeta(input.loginId)?.leaseToken,'active-worker');
  console.log('{}');`,
 			unreadableAttempt,
-			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey },
+			t.signal
 		);
 		now += 91_000;
-		runStep(
+		await runStep(
 			dir,
 			now,
 			`
@@ -320,12 +401,13 @@ test('FLAVORITHM_OAUTH_ENCRYPTION_KEY encrypts Codex device attempts and tokens 
  );
  console.log('{}');`,
 			unreadableAttempt,
-			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey },
+			t.signal
 		);
 		assert.equal(existsSync(join(dir, 'oauth.key')), false);
 
 		// Read-only checks when neither oauth.key nor FLAVORITHM_OAUTH_ENCRYPTION_KEY is present never create oauth.key on disk.
-		runStep(
+		await runStep(
 			dir,
 			now,
 			`
@@ -336,7 +418,8 @@ test('FLAVORITHM_OAUTH_ENCRYPTION_KEY encrypts Codex device attempts and tokens 
  assert.throws(() => storage.decryptChatGPTCredentials(input.userId,account.id,account.mode,account.credentialEnvelope),/Local OAuth encryption is unavailable/);
  console.log('{}');`,
 			{ ...started, accountId: connected.accountId },
-			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: undefined }
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: undefined },
+			t.signal
 		);
 		assert.equal(existsSync(join(dir, 'oauth.key')), false);
 	} finally {
@@ -344,11 +427,11 @@ test('FLAVORITHM_OAUTH_ENCRYPTION_KEY encrypts Codex device attempts and tokens 
 	}
 });
 
-test('in-memory local decryption tries memoryLocalKey and FLAVORITHM_OAUTH_ENCRYPTION_KEY without generating a random key on read', () => {
+test('in-memory local decryption tries memoryLocalKey and FLAVORITHM_OAUTH_ENCRYPTION_KEY without generating a random key on read', async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), 'flavorithm-memory-key-'));
 	const configuredKey = randomBytes(32).toString('base64');
 	try {
-		const fixture = runStep(
+		const fixture = await runStep(
 			dir,
 			Date.now(),
 			`
@@ -366,7 +449,8 @@ test('in-memory local decryption tries memoryLocalKey and FLAVORITHM_OAUTH_ENCRY
  });
  console.log(JSON.stringify({userId:user.user.id,accountId:saved.id,envelope:saved.credentialEnvelope}));`,
 			{},
-			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey }
+			{ FLAVORITHM_OAUTH_ENCRYPTION_KEY: configuredKey },
+			t.signal
 		);
 
 		const memoryScript = `
@@ -387,13 +471,7 @@ test('in-memory local decryption tries memoryLocalKey and FLAVORITHM_OAUTH_ENCRY
  );
  console.log('{}');
 `;
-		const memoryRun = spawnSync(process.execPath, ['--input-type=module'], {
-			cwd: new URL('..', import.meta.url),
-			input: memoryScript,
-			encoding: 'utf8',
-			env: { ...process.env, FLAVORITHM_DB_PATH: ':memory:' }
-		});
-		assert.equal(memoryRun.status, 0, memoryRun.stderr);
+		await runNodeModule(memoryScript, { ...process.env, FLAVORITHM_DB_PATH: ':memory:' }, t.signal);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
