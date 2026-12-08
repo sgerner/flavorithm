@@ -91,24 +91,30 @@
 	import DialogCloseButton from '#lib/components/DialogCloseButton.svelte';
 	import { revealMotion, fadeMotion, motionDuration, prefersReducedMotion } from '#lib/motion.ts';
 	import {
+		applyMenuToState,
 		calendarDayScrollLeft,
 		captureCookUndoSnapshot,
+		captureWeekAsMenu,
 		clampQuickPlannerServings,
 		countUncompletedWeekRecipeMeals,
 		DEFAULT_WEEK_SERVINGS,
 		defaultPlannerMealDate,
 		defaultPlannerShoppingRange,
+		deleteMenuFromState,
 		formatMealPlanIcs,
 		formatMealPlanShareText,
 		formatPickerSlotSubtitle,
 		formatPlannedCookOptionLabel,
 		formatPlannedCookSubject,
+		formatPlannedMealDate,
 		formatScheduledMealContext,
 		hasPlannerMealCapacity,
 		isPastPlannerDate,
 		isPastPlannerWeek,
 		isValidQuickPlannerServings,
 		KITCHEN_CHANGED_MESSAGE,
+		MAX_MENUS,
+		MAX_MENU_NAME_LENGTH,
 		MAX_QUICK_PLANNER_SERVINGS,
 		maxPlannerShoppingEndDate,
 		MEAL_PLAN_CHANGED_MESSAGE,
@@ -122,22 +128,27 @@
 		plannerShoppingRangeInvalidFields,
 		plannerWeekShopLabel,
 		QUICK_WEEK_SERVING_PRESETS,
+		renameMenuInState,
 		resolveCookMaxServings,
 		resolveInitialWeekServingsDraft,
 		resolvePlannerShoppingPreset,
 		resolveSlotPickerServings,
+		saveMenuToState,
 		scheduledMealsForWeek,
 		stepQuickPlannerServings,
 		syncPlannerShoppingRange,
+		undoAppliedMenu,
 		undoCookCompletion,
 		undoEditedMeal,
 		undoScheduledMeal,
 		validateCookCompletionForm,
+		validateMenuName,
 		validatePlannerSlotPick,
 		validateQuickPlannerServings,
 		visibleCalendarDayDate,
 		visiblePlannerRecipes,
 		weekOffsetFromStarts,
+		type MenuApplyConflictMode,
 		type PlannerRangePreset
 	} from '#lib/planner.ts';
 	import { flip } from 'svelte/animate';
@@ -161,6 +172,9 @@
 		Clock,
 		Users,
 		Bookmark,
+		BookOpen,
+		Pencil,
+		Trash2,
 		Check,
 		ChevronLeft,
 		ChevronRight,
@@ -180,7 +194,7 @@
 		Tag,
 		Minus
 	} from '@lucide/svelte';
-	import type { AppState, Meal, Preferences, Recipe, User } from '#lib/types.ts';
+	import type { AppState, Meal, MealMenu, Preferences, Recipe, User } from '#lib/types.ts';
 	import { createInitialState, createNewUserState } from '#lib/data.ts';
 	import {
 		AISetupRedirectError,
@@ -706,6 +720,7 @@
 				meals: JSON.stringify(kitchen.meals),
 				shopping: JSON.stringify(kitchen.shopping),
 				dismissedShopping: JSON.stringify(kitchen.dismissedShopping ?? {}),
+				menus: JSON.stringify(kitchen.menus ?? []),
 				preferences: JSON.stringify(kitchen.preferences)
 			}
 		};
@@ -717,19 +732,26 @@
 			const refreshRecipes = dirtySections.has('recipes');
 			const refreshMeals = dirtySections.has('meals');
 			const refreshShopping = dirtySections.has('shopping');
+			const refreshMenus = dirtySections.has('menus');
 			const refreshPreferences = dirtySections.has('preferences');
 			const partial = sanitizeKitchenState({
 				pantry: refreshPantry ? kitchen.pantry : [],
 				recipes: refreshRecipes ? kitchen.recipes : [],
 				meals: refreshMeals ? kitchen.meals : [],
 				shopping: refreshShopping ? kitchen.shopping : [],
+				...(refreshMenus ? { menus: kitchen.menus } : {}),
 				preferences: refreshPreferences ? kitchen.preferences : cachedSanitizedKitchen.preferences
 			});
+			const nextMenus = refreshMenus ? partial.menus : cachedSanitizedKitchen.menus;
 			cachedSanitizedKitchen = {
 				pantry: refreshPantry ? partial.pantry : cachedSanitizedKitchen.pantry,
 				recipes: refreshRecipes ? partial.recipes : cachedSanitizedKitchen.recipes,
 				meals: refreshMeals ? partial.meals : cachedSanitizedKitchen.meals,
 				shopping: refreshShopping ? partial.shopping : cachedSanitizedKitchen.shopping,
+				...(cachedSanitizedKitchen.dismissedShopping !== undefined
+					? { dismissedShopping: cachedSanitizedKitchen.dismissedShopping }
+					: {}),
+				...(nextMenus !== undefined ? { menus: nextMenus } : {}),
 				preferences: refreshPreferences ? partial.preferences : cachedSanitizedKitchen.preferences
 			};
 			dirtySections.clear();
@@ -2110,6 +2132,19 @@
 	let weekServingsError = $state('');
 	let weekServingsToggleEl = $state<HTMLButtonElement | undefined>();
 	let weekServingsFormEl = $state<HTMLFormElement | undefined>();
+	let menusPanelOpen = $state(false);
+	let menusToggleEl = $state<HTMLButtonElement | undefined>();
+	let menuNameDraft = $state('');
+	let menuSaveError = $state('');
+	let menuSaveFormEl = $state<HTMLFormElement | undefined>();
+	let menuApplyMode = $state<MenuApplyConflictMode>('keep');
+	let menuStartDateDraft = $state('');
+	let menuStartDateTouched = $state(false);
+	let menuApplyError = $state('');
+	let renamingMenuId = $state('');
+	let renameMenuDraft = $state('');
+	let renameMenuError = $state('');
+	let pickerTab = $state<'recipes' | 'menus'>('recipes');
 	let sessionPickerServings = $state<number | null>(null);
 	let pickerServingsDraft = $state('');
 	let pickerServingsError = $state('');
@@ -4435,6 +4470,7 @@
 	watchKitchenSection('recipes', () => kitchen.recipes);
 	watchKitchenSection('meals', () => kitchen.meals);
 	watchKitchenSection('shopping', () => kitchen.shopping);
+	watchKitchenSection('menus', () => kitchen.menus ?? []);
 	watchKitchenSection('preferences', () => kitchen.preferences);
 	function safeBrowserStorage(kind: 'localStorage' | 'sessionStorage'): Storage | null {
 		try {
@@ -8851,6 +8887,9 @@
 		if (weekServingsOpen) {
 			closeWeekServingsPicker();
 		}
+		if (menusPanelOpen) {
+			closeMenusPanel();
+		}
 		if (!shoppingRangeStart || !shoppingRangeEnd) {
 			const todayKey = dateKey(now);
 			const activeBar = deriveMealPlanScopeBarState(kitchen.shopping, kitchen.meals, todayKey);
@@ -8925,6 +8964,9 @@
 		}
 		if (shoppingRangeOpen) {
 			closeShoppingRangePicker();
+		}
+		if (menusPanelOpen) {
+			closeMenusPanel();
 		}
 		weekServingsDraft = resolveInitialWeekServingsDraft(
 			kitchen.meals,
@@ -9013,6 +9055,167 @@
 					return;
 				}
 				replaceKitchen(reverted);
+			}
+		);
+	}
+	function closeMenusPanel(restoreFocus = false) {
+		menusPanelOpen = false;
+		menuSaveError = '';
+		menuApplyError = '';
+		renamingMenuId = '';
+		renameMenuDraft = '';
+		renameMenuError = '';
+		if (restoreFocus) menusToggleEl?.focus({ preventScroll: true });
+	}
+	function toggleMenusPanel() {
+		if (menusPanelOpen) {
+			closeMenusPanel();
+			return;
+		}
+		if (weekServingsOpen) {
+			closeWeekServingsPicker();
+		}
+		if (shoppingRangeOpen) {
+			closeShoppingRangePicker();
+		}
+		menuSaveError = '';
+		menuApplyError = '';
+		renamingMenuId = '';
+		renameMenuDraft = '';
+		renameMenuError = '';
+		if (!menuStartDateTouched) {
+			menuStartDateDraft = visibleWeekStart;
+		}
+		menusPanelOpen = true;
+	}
+	async function saveVisibleWeekAsMenu(event?: SubmitEvent) {
+		event?.preventDefault();
+		if (!requireActiveHouseholdSession()) return;
+		const nameError = validateMenuName(menuNameDraft);
+		if (nameError) {
+			menuSaveError = nameError;
+			await tick();
+			focusFirstInvalid(menuSaveFormEl);
+			return;
+		}
+		const captured = captureWeekAsMenu({
+			id: crypto.randomUUID(),
+			name: menuNameDraft,
+			weekStart: visibleWeekStart,
+			meals: kitchen.meals,
+			recipes: kitchen.recipes
+		});
+		if (!captured.ok) {
+			menuSaveError = captured.error;
+			await tick();
+			focusFirstInvalid(menuSaveFormEl);
+			return;
+		}
+		const saved = saveMenuToState(kitchen, captured.menu);
+		if (!saved.ok) {
+			menuSaveError = saved.error;
+			return;
+		}
+		kitchen = saved.state;
+		menuNameDraft = '';
+		menuSaveError = '';
+		const mealCount = captured.menu.items.length;
+		const truncatedClause = captured.truncatedCount > 0 ? ` (first ${mealCount} items saved)` : '';
+		notify(
+			`Saved menu “${captured.menu.name}” with ${mealCount} ${mealCount === 1 ? 'meal' : 'meals'}${truncatedClause}.`
+		);
+	}
+	function startRenameMenu(menu: MealMenu) {
+		renamingMenuId = menu.id;
+		renameMenuDraft = menu.name;
+		renameMenuError = '';
+	}
+	function cancelRenameMenu() {
+		renamingMenuId = '';
+		renameMenuDraft = '';
+		renameMenuError = '';
+	}
+	function submitRenameMenu(menuId: string, event?: SubmitEvent) {
+		event?.preventDefault();
+		if (!requireActiveHouseholdSession()) return;
+		const renamed = renameMenuInState(kitchen, menuId, renameMenuDraft);
+		if (!renamed.ok) {
+			renameMenuError = renamed.error;
+			return;
+		}
+		kitchen = renamed.state;
+		cancelRenameMenu();
+		notify(`Renamed menu to “${renamed.menu.name}”.`);
+	}
+	function deleteSavedMenu(menu: MealMenu) {
+		if (!requireActiveHouseholdSession()) return;
+		kitchen = deleteMenuFromState(kitchen, menu.id);
+		if (renamingMenuId === menu.id) cancelRenameMenu();
+		notify(`Deleted menu “${menu.name}”.`);
+	}
+	function applySavedMenu(
+		menu: MealMenu,
+		options?: {
+			startDate?: string;
+			mode?: MenuApplyConflictMode;
+			closePicker?: boolean;
+			now?: Date;
+		}
+	) {
+		if (!requireActiveHouseholdSession()) return;
+		const safeNow = options?.now ?? new Date();
+		const todayKey = dateKey(safeNow);
+		const targetStart = (
+			options?.startDate ??
+			(menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : visibleWeekStart)
+		).trim();
+		const mode = options?.mode ?? menuApplyMode;
+		commitInlineEdits();
+		const applied = applyMenuToState(kitchen, {
+			menu,
+			startDate: targetStart,
+			mode,
+			todayKey,
+			now: safeNow,
+			activeScopes: trackedScopes,
+			createId: () => crypto.randomUUID(),
+			maxMeals: MAX_MEALS
+		});
+		if (!applied.ok) {
+			menuApplyError = applied.error;
+			notify(applied.error);
+			return;
+		}
+		menuApplyError = '';
+		kitchen = applied.state;
+		syncTrackedScopesWithActiveShopping();
+		pruneEditingShoppingState();
+		if (options?.closePicker) {
+			closeDialog();
+		}
+		const mealWord = applied.addedCount === 1 ? 'meal' : 'meals';
+		const replacedClause = applied.replacedCount > 0 ? `, replaced ${applied.replacedCount}` : '';
+		const missingClause =
+			applied.skippedMissingRecipes > 0
+				? ` Skipped ${applied.skippedMissingRecipes} missing ${applied.skippedMissingRecipes === 1 ? 'recipe' : 'recipes'}.`
+				: '';
+		const pastClause =
+			applied.skippedPastDates > 0
+				? ` Skipped ${applied.skippedPastDates} past ${applied.skippedPastDates === 1 ? 'date' : 'dates'}.`
+				: '';
+		const undoSnapshot = applied.undoSnapshot;
+		notify(
+			`Applied “${menu.name}” (${applied.addedCount} ${mealWord}${replacedClause}).${missingClause}${pastClause}`,
+			() => {
+				commitInlineEdits();
+				const restored = undoAppliedMenu(kitchen, undoSnapshot, new Date(), trackedScopes);
+				if (!restored) {
+					notify(MEAL_PLAN_CHANGED_MESSAGE);
+					return;
+				}
+				kitchen = restored;
+				syncTrackedScopesWithActiveShopping();
+				pruneEditingShoppingState();
 			}
 		);
 	}
@@ -9129,6 +9332,7 @@
 		if (!requireActiveHouseholdSession()) return;
 		const trigger = activeFocusedElement();
 		resetMealDialogState();
+		pickerTab = 'recipes';
 		cancelNutrition();
 		openRecipeDetail(null);
 		if (slotTarget) {
@@ -13276,8 +13480,201 @@
 								onclick={() => exportMealPlanCalendar()}
 								><Download size={17} aria-hidden="true" /> {ACTION_LABELS.exportCalendar}</button
 							>
+							<button
+								type="button"
+								class="secondary"
+								class:active={menusPanelOpen}
+								aria-expanded={menusPanelOpen}
+								aria-controls={menusPanelOpen ? 'planner-menus-panel' : undefined}
+								bind:this={menusToggleEl}
+								onclick={() => toggleMenusPanel()}
+								><BookOpen size={17} aria-hidden="true" /> Menus</button
+							>
 						</span>
 					</div>
+					{#if menusPanelOpen}
+						{@const savedMenus = kitchen.menus ?? []}
+						{@const effectiveMenuStart =
+							menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : visibleWeekStart}
+						{@const applyButtonLabel =
+							effectiveMenuStart === visibleWeekStart ? 'Apply to week' : 'Apply menu'}
+						<section
+							id="planner-menus-panel"
+							class="menus-panel"
+							aria-label="Menus management"
+							in:revealMotion={{ y: -6, duration: 180 }}
+						>
+							<div class="menus-panel-grid">
+								<form
+									class="menus-save-zone"
+									bind:this={menuSaveFormEl}
+									novalidate
+									onsubmit={(e) => void saveVisibleWeekAsMenu(e)}
+								>
+									<h3 class="menus-zone-heading">Save visible week</h3>
+									<div class="menus-save-controls">
+										<input
+											id="menu-name-input"
+											type="text"
+											aria-label="Menu name"
+											maxlength={MAX_MENU_NAME_LENGTH}
+											placeholder="Menu name (e.g., Weeknight Favorites)"
+											bind:value={menuNameDraft}
+											aria-invalid={menuSaveError ? 'true' : undefined}
+											aria-describedby="menu-save-feedback"
+											oninput={() => {
+												menuSaveError = '';
+											}}
+										/>
+										<button type="submit" class="primary">Save week</button>
+									</div>
+									<p
+										id="menu-save-feedback"
+										class={menuSaveError ? 'error' : 'menus-zone-caption'}
+										role={menuSaveError ? 'alert' : undefined}
+									>
+										{#if menuSaveError}
+											{menuSaveError}
+										{:else if visibleWeekMeals.length > 0}
+											Captures scheduled meals from {visibleWeekLabel} ({visibleWeekMeals.length}
+											{visibleWeekMeals.length === 1 ? 'meal' : 'meals'}).
+										{:else}
+											Plan meals in {visibleWeekLabel} to save this week as a reusable menu.
+										{/if}
+									</p>
+								</form>
+								<div class="menus-list-zone">
+									<div class="menus-list-header">
+										<h3 class="menus-zone-heading">Saved menus</h3>
+										<div class="menus-list-header-actions">
+											<div class="menus-segmented" role="radiogroup" aria-label="Apply menu mode">
+												<button
+													type="button"
+													role="radio"
+													aria-checked={menuApplyMode === 'keep'}
+													class:active={menuApplyMode === 'keep'}
+													onclick={() => {
+														menuApplyMode = 'keep';
+														menuApplyError = '';
+													}}>Keep existing</button
+												>
+												<button
+													type="button"
+													role="radio"
+													aria-checked={menuApplyMode === 'replace'}
+													class:active={menuApplyMode === 'replace'}
+													onclick={() => {
+														menuApplyMode = 'replace';
+														menuApplyError = '';
+													}}>Replace slots</button
+												>
+											</div>
+											<button
+												type="button"
+												class="text-button"
+												onclick={() => closeMenusPanel(true)}>Close</button
+											>
+										</div>
+									</div>
+									<div class="menus-start-date-row">
+										<label for="menu-apply-start-date">Start date</label>
+										<input
+											id="menu-apply-start-date"
+											type="date"
+											min={minPlannerMealDate(todayKey)}
+											value={effectiveMenuStart}
+											oninput={(e) => {
+												menuStartDateDraft = e.currentTarget.value;
+												menuStartDateTouched = true;
+												menuApplyError = '';
+											}}
+										/>
+										{#if menuStartDateTouched && effectiveMenuStart !== visibleWeekStart}
+											<button
+												type="button"
+												class="text-button"
+												onclick={() => {
+													menuStartDateDraft = visibleWeekStart;
+													menuStartDateTouched = false;
+													menuApplyError = '';
+												}}>Use visible week</button
+											>
+										{/if}
+									</div>
+									{#if menuApplyError}
+										<p class="error" role="alert">{menuApplyError}</p>
+									{/if}
+									{#if savedMenus.length > 0}
+										<div class="menus-saved-list">
+											{#each savedMenus as menu (menu.id)}
+												<div class="menus-saved-row">
+													{#if renamingMenuId === menu.id}
+														<form
+															class="menus-rename-form"
+															novalidate
+															onsubmit={(e) => submitRenameMenu(menu.id, e)}
+														>
+															<input
+																type="text"
+																aria-label={`New name for ${menu.name}`}
+																maxlength={MAX_MENU_NAME_LENGTH}
+																bind:value={renameMenuDraft}
+																aria-invalid={renameMenuError ? 'true' : undefined}
+																oninput={() => {
+																	renameMenuError = '';
+																}}
+															/>
+															<button type="submit" class="primary">Save</button>
+															<button type="button" class="text-button" onclick={cancelRenameMenu}
+																>Cancel</button
+															>
+															{#if renameMenuError}
+																<p class="error" role="alert">{renameMenuError}</p>
+															{/if}
+														</form>
+													{:else}
+														<div class="menus-saved-info">
+															<span class="menus-saved-name">{menu.name}</span>
+															<span class="menus-saved-meta"
+																>· {menu.items.length}
+																{menu.items.length === 1 ? 'meal' : 'meals'} · {menu.days}
+																{menu.days === 1 ? 'day' : 'days'}</span
+															>
+														</div>
+														<div class="menus-saved-actions">
+															<button
+																type="button"
+																class="secondary menus-apply-btn"
+																onclick={() => applySavedMenu(menu)}>{applyButtonLabel}</button
+															>
+															<button
+																type="button"
+																class="icon-button menus-icon-btn"
+																aria-label={`Rename ${menu.name}`}
+																onclick={() => startRenameMenu(menu)}
+																><Pencil size={15} aria-hidden="true" /></button
+															>
+															<button
+																type="button"
+																class="icon-button menus-icon-btn menus-delete-btn"
+																aria-label={`Delete ${menu.name}`}
+																onclick={() => deleteSavedMenu(menu)}
+																><Trash2 size={15} aria-hidden="true" /></button
+															>
+														</div>
+													{/if}
+												</div>
+											{/each}
+										</div>
+									{:else}
+										<p class="menus-zone-caption">
+											No saved menus yet. Save up to {MAX_MENUS} reusable weeks for your household.
+										</p>
+									{/if}
+								</div>
+							</div>
+						</section>
+					{/if}
 					{#if weekServingsOpen}
 						{@const weekServingsInvalid = Boolean(
 							weekServingsError ||
@@ -15400,138 +15797,215 @@
 			</form>
 		{:else if modal === 'pickRecipe'}
 			{@const trimmedPickerNote = pickerQuery.trim()}
+			{@const pickerSavedMenus = kitchen.menus ?? []}
+			{@const pickerMenuStartDate = mealDate || resolveDefaultPlannerDate()}
 			<h2>Choose a recipe</h2>
-			{#if pickingForSlot && mealDate && isMealSlot(mealSlot)}
-				<p class="muted picker-slot-subtitle">{formatPickerSlotSubtitle(mealSlot, mealDate)}</p>
-				<div class="picker-servings-bar" role="group" aria-label="Servings for planned meals">
-					<div class="picker-servings-main">
-						<label class="picker-servings-label" for="picker-session-servings"
-							>Servings for planned meals</label
-						>
-						<div class="picker-servings-controls">
-							<div class="servings-stepper">
-								<button
-									type="button"
-									class="stepper-btn"
-									aria-label="Decrease planned servings"
-									disabled={!pickerServingsError &&
-										sessionPickerServings !== null &&
-										sessionPickerServings <= MIN_QUICK_PLANNER_SERVINGS}
-									onclick={() => stepSessionPickerServings(-1)}>−</button
-								>
-								<input
-									id="picker-session-servings"
-									class="stepper-input"
-									type="number"
-									inputmode="numeric"
-									min={MIN_QUICK_PLANNER_SERVINGS}
-									max={MAX_QUICK_PLANNER_SERVINGS}
-									step="1"
-									placeholder="Auto"
-									value={pickerServingsDraft}
-									aria-invalid={pickerServingsError ? 'true' : undefined}
-									aria-describedby={pickerServingsError
-										? 'picker-session-servings-error'
-										: 'picker-session-servings-hint'}
-									bind:this={pickerServingsInputEl}
-									oninput={(e) => setSessionPickerServings(e.currentTarget.value)}
-								/>
-								<button
-									type="button"
-									class="stepper-btn"
-									aria-label="Increase planned servings"
-									disabled={!pickerServingsError &&
-										sessionPickerServings !== null &&
-										sessionPickerServings >= MAX_QUICK_PLANNER_SERVINGS}
-									onclick={() => stepSessionPickerServings(1)}>+</button
-								>
-							</div>
+			{#if pickerSavedMenus.length > 0}
+				<div class="picker-mode-tabs" role="tablist" aria-label="Planner picker mode">
+					<button
+						type="button"
+						role="tab"
+						aria-selected={pickerTab === 'recipes'}
+						class:active={pickerTab === 'recipes'}
+						onclick={() => {
+							pickerTab = 'recipes';
+						}}>Recipes</button
+					>
+					<button
+						type="button"
+						role="tab"
+						aria-selected={pickerTab === 'menus'}
+						class:active={pickerTab === 'menus'}
+						onclick={() => {
+							pickerTab = 'menus';
+						}}>Saved menus ({pickerSavedMenus.length})</button
+					>
+				</div>
+			{/if}
+			{#if pickerTab === 'menus' && pickerSavedMenus.length > 0}
+				<div class="picker-menus-panel" role="tabpanel">
+					<div class="picker-menus-header">
+						<p class="muted">
+							Insert a saved menu starting on <b>{formatPlannedMealDate(pickerMenuStartDate)}</b>.
+						</p>
+						<div class="menus-segmented" role="radiogroup" aria-label="Apply menu mode">
 							<button
 								type="button"
-								class="text-button picker-servings-reset"
-								disabled={sessionPickerServings === null && !pickerServingsDraft}
-								onclick={resetSessionPickerServings}>Use recipe default</button
+								role="radio"
+								aria-checked={menuApplyMode === 'keep'}
+								class:active={menuApplyMode === 'keep'}
+								onclick={() => {
+									menuApplyMode = 'keep';
+								}}>Keep existing</button
+							>
+							<button
+								type="button"
+								role="radio"
+								aria-checked={menuApplyMode === 'replace'}
+								class:active={menuApplyMode === 'replace'}
+								onclick={() => {
+									menuApplyMode = 'replace';
+								}}>Replace slots</button
 							>
 						</div>
 					</div>
-					{#if pickerServingsError}
-						<p
-							id="picker-session-servings-error"
-							class="error picker-servings-feedback"
-							role="alert"
-						>
-							{pickerServingsError}
-						</p>
-					{:else}
-						<span id="picker-session-servings-hint" class="visually-hidden"
-							>{sessionPickerServings === null
-								? 'Using each recipe default yield.'
-								: `Remembering ${sessionPickerServings} ${sessionPickerServings === 1 ? 'serving' : 'servings'} across slot picks in this session.`}</span
-						>
-					{/if}
+					<div class="picker-menus-list">
+						{#each pickerSavedMenus as menu (menu.id)}
+							<button
+								type="button"
+								class="picker-menu-item"
+								onclick={() =>
+									applySavedMenu(menu, {
+										startDate: pickerMenuStartDate,
+										closePicker: true
+									})}
+								><span
+									><b>{menu.name}</b><small
+										>{menu.items.length}
+										{menu.items.length === 1 ? 'meal' : 'meals'} ·
+										{menu.days}
+										{menu.days === 1 ? 'day' : 'days'} · Starts {formatPlannedMealDate(
+											pickerMenuStartDate
+										)}</small
+									></span
+								><Plus size={17} aria-hidden="true" /></button
+							>
+						{/each}
+					</div>
 				</div>
-			{/if}
-			<form class="picker-note-form" novalidate bind:this={dialogFormEl} onsubmit={addPickerNote}>
-				<FormField
-					id="picker-query"
-					label="Search recipes or add a note"
-					help="Filter saved recipes or schedule a quick note such as Thai takeout."
-					error={pickerNoteError}
-					alert
-				>
-					{#snippet children(field)}
-						<input
-							type="text"
-							maxlength={MAX_MEAL_NOTE_LENGTH}
-							placeholder="Search recipes or type a note…"
-							bind:value={pickerQuery}
-							{...field}
-						/>
-					{/snippet}
-				</FormField>
-				{#if trimmedPickerNote}<button type="submit" class="picker-note-action"
-						><span
-							><b
-								>{pickingForSlot
-									? `Add note “${trimmedPickerNote}”`
-									: `Schedule note “${trimmedPickerNote}”`}</b
-							><small
-								>{pickingForSlot
-									? `${mealSlot} · ${mealDate} · No shopping items`
-									: 'Choose date and meal slot · No shopping items'}</small
-							></span
-						><Plus size={17} /></button
-					>{/if}
-			</form>
-			{#if rankedPickerRecipes.length}<div class="pick-list">
-					{#each rankedPickerRecipes as recipe}{@const conflict = evaluateRecipeConflicts(
-							recipe,
-							kitchen.preferences
-						)}<button
-							type="button"
-							use:recipeCover={recipe}
-							onclick={() => choosePickedRecipe(recipe)}
-							><img
-								src={recipe.image || recipePlaceholder(recipe)}
-								alt=""
-								width="75"
-								height="60"
-								loading="lazy"
-								decoding="async"
-							/><span
-								><b>{recipe.title}</b><small
-									>{formatCompactRecipeTime(recipe)} · {recipe.cuisine}{pickingForSlot
-										? ` · Recipe yields ${recipe.servings}`
-										: ''}</small
-								>{#if conflict.hasConflict}<small class="picker-conflict-warning"
-										><span class="conflict-pill">{conflict.badge}</span>
-										{conflict.summary} · Check labels</small
-									>{/if}</span
+			{:else}
+				{#if pickingForSlot && mealDate && isMealSlot(mealSlot)}
+					<p class="muted picker-slot-subtitle">{formatPickerSlotSubtitle(mealSlot, mealDate)}</p>
+					<div class="picker-servings-bar" role="group" aria-label="Servings for planned meals">
+						<div class="picker-servings-main">
+							<label class="picker-servings-label" for="picker-session-servings"
+								>Servings for planned meals</label
+							>
+							<div class="picker-servings-controls">
+								<div class="servings-stepper">
+									<button
+										type="button"
+										class="stepper-btn"
+										aria-label="Decrease planned servings"
+										disabled={!pickerServingsError &&
+											sessionPickerServings !== null &&
+											sessionPickerServings <= MIN_QUICK_PLANNER_SERVINGS}
+										onclick={() => stepSessionPickerServings(-1)}>−</button
+									>
+									<input
+										id="picker-session-servings"
+										class="stepper-input"
+										type="number"
+										inputmode="numeric"
+										min={MIN_QUICK_PLANNER_SERVINGS}
+										max={MAX_QUICK_PLANNER_SERVINGS}
+										step="1"
+										placeholder="Auto"
+										value={pickerServingsDraft}
+										aria-invalid={pickerServingsError ? 'true' : undefined}
+										aria-describedby={pickerServingsError
+											? 'picker-session-servings-error'
+											: 'picker-session-servings-hint'}
+										bind:this={pickerServingsInputEl}
+										oninput={(e) => setSessionPickerServings(e.currentTarget.value)}
+									/>
+									<button
+										type="button"
+										class="stepper-btn"
+										aria-label="Increase planned servings"
+										disabled={!pickerServingsError &&
+											sessionPickerServings !== null &&
+											sessionPickerServings >= MAX_QUICK_PLANNER_SERVINGS}
+										onclick={() => stepSessionPickerServings(1)}>+</button
+									>
+								</div>
+								<button
+									type="button"
+									class="text-button picker-servings-reset"
+									disabled={sessionPickerServings === null && !pickerServingsDraft}
+									onclick={resetSessionPickerServings}>Use recipe default</button
+								>
+							</div>
+						</div>
+						{#if pickerServingsError}
+							<p
+								id="picker-session-servings-error"
+								class="error picker-servings-feedback"
+								role="alert"
+							>
+								{pickerServingsError}
+							</p>
+						{:else}
+							<span id="picker-session-servings-hint" class="visually-hidden"
+								>{sessionPickerServings === null
+									? 'Using each recipe default yield.'
+									: `Remembering ${sessionPickerServings} ${sessionPickerServings === 1 ? 'serving' : 'servings'} across slot picks in this session.`}</span
+							>
+						{/if}
+					</div>
+				{/if}
+				<form class="picker-note-form" novalidate bind:this={dialogFormEl} onsubmit={addPickerNote}>
+					<FormField
+						id="picker-query"
+						label="Search recipes or add a note"
+						help="Filter saved recipes or schedule a quick note such as Thai takeout."
+						error={pickerNoteError}
+						alert
+					>
+						{#snippet children(field)}
+							<input
+								type="text"
+								maxlength={MAX_MEAL_NOTE_LENGTH}
+								placeholder="Search recipes or type a note…"
+								bind:value={pickerQuery}
+								{...field}
+							/>
+						{/snippet}
+					</FormField>
+					{#if trimmedPickerNote}<button type="submit" class="picker-note-action"
+							><span
+								><b
+									>{pickingForSlot
+										? `Add note “${trimmedPickerNote}”`
+										: `Schedule note “${trimmedPickerNote}”`}</b
+								><small
+									>{pickingForSlot
+										? `${mealSlot} · ${mealDate} · No shopping items`
+										: 'Choose date and meal slot · No shopping items'}</small
+								></span
 							><Plus size={17} /></button
-						>{/each}
-				</div>{:else if trimmedPickerNote}<p class="picker-empty-hint">
-					No matching recipes. Press Enter or select the note button above to schedule “{trimmedPickerNote}”.
-				</p>{/if}
+						>{/if}
+				</form>
+				{#if rankedPickerRecipes.length}<div class="pick-list">
+						{#each rankedPickerRecipes as recipe}{@const conflict = evaluateRecipeConflicts(
+								recipe,
+								kitchen.preferences
+							)}<button
+								type="button"
+								use:recipeCover={recipe}
+								onclick={() => choosePickedRecipe(recipe)}
+								><img
+									src={recipe.image || recipePlaceholder(recipe)}
+									alt=""
+									width="75"
+									height="60"
+									loading="lazy"
+									decoding="async"
+								/><span
+									><b>{recipe.title}</b><small
+										>{formatCompactRecipeTime(recipe)} · {recipe.cuisine}{pickingForSlot
+											? ` · Recipe yields ${recipe.servings}`
+											: ''}</small
+									>{#if conflict.hasConflict}<small class="picker-conflict-warning"
+											><span class="conflict-pill">{conflict.badge}</span>
+											{conflict.summary} · Check labels</small
+										>{/if}</span
+								><Plus size={17} /></button
+							>{/each}
+					</div>{:else if trimmedPickerNote}<p class="picker-empty-hint">
+						No matching recipes. Press Enter or select the note button above to schedule “{trimmedPickerNote}”.
+					</p>{/if}
+			{/if}
 		{:else if modal === 'taste'}<span class="dialog-spark">✷</span>
 			<h2>Recipe preferences</h2>
 			<p class="muted">
@@ -16905,6 +17379,250 @@
 	}
 	.week-servings-panel .error {
 		margin: 0;
+	}
+	.menus-panel {
+		padding: 18px 20px;
+		margin: -8px 0 22px;
+		border: 1px solid var(--line);
+		background: var(--surface);
+	}
+	.menus-panel-grid {
+		display: grid;
+		grid-template-columns: minmax(260px, 5fr) minmax(300px, 7fr);
+		gap: 20px 24px;
+		align-items: start;
+	}
+	.menus-save-zone {
+		display: grid;
+		gap: 10px;
+		padding-right: 24px;
+		border-right: 1px solid var(--line);
+	}
+	.menus-list-zone {
+		display: grid;
+		gap: 10px;
+		min-width: 0;
+	}
+	.menus-zone-heading {
+		margin: 0;
+		font-size: 12px;
+		font-weight: 700;
+		letter-spacing: 0.06em;
+		text-transform: uppercase;
+		color: var(--muted);
+	}
+	.menus-save-controls {
+		display: flex;
+		align-items: stretch;
+		gap: 8px;
+	}
+	.menus-save-controls input {
+		flex: 1 1 auto;
+		min-width: 0;
+	}
+	.menus-save-controls .primary {
+		flex: 0 0 auto;
+		white-space: nowrap;
+	}
+	.menus-zone-caption {
+		margin: 0;
+		font-size: 12px;
+		line-height: 1.45;
+		color: var(--muted);
+	}
+	.menus-panel .error {
+		margin: 0;
+	}
+	.menus-list-header {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 8px 12px;
+	}
+	.menus-list-header-actions {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 10px;
+	}
+	.menus-segmented {
+		display: inline-flex;
+		padding: 2px;
+		border: 1px solid var(--control-border);
+		background: var(--wash);
+		gap: 2px;
+	}
+	.menus-segmented button {
+		padding: 5px 10px;
+		border: 1px solid transparent;
+		background: transparent;
+		color: var(--muted);
+		font-size: 12px;
+		font-weight: 600;
+		cursor: pointer;
+	}
+	.menus-segmented button.active {
+		background: var(--surface);
+		border-color: var(--chip-active-border);
+		color: var(--ink);
+	}
+	.menus-start-date-row {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 8px 10px;
+		font-size: 12px;
+		color: var(--muted);
+	}
+	.menus-start-date-row label {
+		font-weight: 600;
+		color: var(--ink);
+	}
+	.menus-start-date-row input[type='date'] {
+		width: auto;
+		min-height: 34px;
+		padding: 4px 8px;
+		font-size: 13px;
+	}
+	.menus-saved-list {
+		display: grid;
+		gap: 8px;
+	}
+	.menus-saved-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 8px 12px;
+		border: 1px solid var(--line);
+		background: var(--wash);
+		min-width: 0;
+	}
+	.menus-saved-info {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font-size: 13px;
+		color: var(--ink);
+	}
+	.menus-saved-name {
+		font-weight: 600;
+	}
+	.menus-saved-meta {
+		color: var(--muted);
+	}
+	.menus-saved-actions {
+		display: flex;
+		align-items: center;
+		gap: 4px;
+		flex: 0 0 auto;
+	}
+	.menus-apply-btn {
+		padding: 6px 10px;
+		font-size: 12px;
+		min-height: 32px;
+	}
+	.menus-icon-btn {
+		width: 32px;
+		height: 32px;
+		min-width: 32px;
+		min-height: 32px;
+		padding: 0;
+		color: var(--muted);
+	}
+	.menus-delete-btn:hover {
+		color: var(--ink);
+		background: var(--surface);
+	}
+	.menus-rename-form {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 8px;
+		width: 100%;
+	}
+	.menus-rename-form input {
+		flex: 1 1 160px;
+		min-width: 0;
+	}
+	.picker-mode-tabs {
+		display: flex;
+		gap: 8px;
+		margin: 0 0 14px;
+		border-bottom: 1px solid var(--line);
+		padding-bottom: 10px;
+	}
+	.picker-mode-tabs button {
+		padding: 7px 14px;
+		border: 1px solid var(--control-border);
+		background: var(--surface);
+		color: var(--muted);
+		font-size: 13px;
+		font-weight: 600;
+		cursor: pointer;
+	}
+	.picker-mode-tabs button.active {
+		background: var(--chip-active-bg);
+		border-color: var(--chip-active-border);
+		color: var(--ink);
+	}
+	.picker-menus-panel {
+		display: grid;
+		gap: 12px;
+	}
+	.picker-menus-header {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 10px;
+	}
+	.picker-menus-header p {
+		margin: 0;
+		font-size: 13px;
+	}
+	.picker-menus-list {
+		display: grid;
+		gap: 8px;
+	}
+	.picker-menus-list .picker-menu-item {
+		display: grid;
+		grid-template-columns: 1fr auto;
+		align-items: center;
+		gap: 12px;
+		width: 100%;
+		padding: 10px 12px;
+		text-align: left;
+		border: 1px solid var(--line);
+		background: var(--surface);
+		color: var(--ink);
+		cursor: pointer;
+	}
+	.picker-menus-list .picker-menu-item span {
+		display: grid;
+		gap: 2px;
+		min-width: 0;
+	}
+	.picker-menus-list .picker-menu-item small {
+		color: var(--muted);
+		font-size: 12px;
+	}
+	.picker-menus-list .picker-menu-item:hover {
+		background: var(--wash);
+		border-color: var(--control-border);
+	}
+	@media (max-width: 820px) {
+		.menus-panel-grid {
+			grid-template-columns: 1fr;
+		}
+		.menus-save-zone {
+			padding-right: 0;
+			padding-bottom: 16px;
+			border-right: 0;
+			border-bottom: 1px solid var(--line);
+		}
 	}
 	@media (max-width: 650px) {
 		:global(.main-content:has(.week-servings-panel)) {

@@ -972,6 +972,14 @@ function cloneShallowNormalizedState(
 					)
 				}
 			: {}),
+		...(state.menus !== undefined
+			? {
+					menus: state.menus.map((menu) => ({
+						...menu,
+						items: menu.items.map((entry) => ({ ...entry }))
+					}))
+				}
+			: {}),
 		preferences: {
 			...state.preferences,
 			...(state.preferences.cuisines !== undefined
@@ -2379,6 +2387,20 @@ export function shareStateRefsAgainst(
 			dismissedShopping = validFallback.dismissedShopping;
 		}
 	}
+	let menus = targetState.menus;
+	if (menus !== primaryRef.menus) {
+		if (menus && primaryRef.menus) {
+			menus = shareCollectionRefsAgainst(
+				primaryRef.menus as unknown as Array<Record<string, unknown>>,
+				menus as unknown as Array<Record<string, unknown>>,
+				validFallback?.menus as unknown as Array<Record<string, unknown>> | undefined
+			) as unknown as AppState['menus'];
+		} else if (equal(menus, primaryRef.menus)) {
+			menus = primaryRef.menus;
+		} else if (validFallback && equal(menus, validFallback.menus)) {
+			menus = validFallback.menus;
+		}
+	}
 
 	if (
 		pantry === primaryRef.pantry &&
@@ -2386,7 +2408,8 @@ export function shareStateRefsAgainst(
 		meals === primaryRef.meals &&
 		shopping === primaryRef.shopping &&
 		preferences === primaryRef.preferences &&
-		dismissedShopping === primaryRef.dismissedShopping
+		dismissedShopping === primaryRef.dismissedShopping &&
+		menus === primaryRef.menus
 	) {
 		return primaryRef;
 	}
@@ -2397,7 +2420,8 @@ export function shareStateRefsAgainst(
 		meals === validFallback.meals &&
 		shopping === validFallback.shopping &&
 		preferences === validFallback.preferences &&
-		dismissedShopping === validFallback.dismissedShopping
+		dismissedShopping === validFallback.dismissedShopping &&
+		menus === validFallback.menus
 	) {
 		return validFallback;
 	}
@@ -2408,7 +2432,8 @@ export function shareStateRefsAgainst(
 		meals,
 		shopping,
 		preferences,
-		...(dismissedShopping !== undefined ? { dismissedShopping } : {})
+		...(dismissedShopping !== undefined ? { dismissedShopping } : {}),
+		...(menus !== undefined ? { menus } : {})
 	};
 }
 
@@ -4586,8 +4611,12 @@ function mergeKitchenStatesDetailed(
 			}
 			return result;
 		}
-		if (Array.isArray(mine) && Array.isArray(theirs) && Array.isArray(old)) {
-			const before = indexedById(old);
+		if (
+			Array.isArray(mine) &&
+			Array.isArray(theirs) &&
+			(Array.isArray(old) || (old === undefined && path === 'kitchen.menus'))
+		) {
+			const before = indexedById(Array.isArray(old) ? old : []);
 			const left = indexedById(mine);
 			const right = indexedById(theirs);
 			if (before && left && right) {

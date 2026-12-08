@@ -2129,3 +2129,58 @@ test('GET /api/export and exportKitchenArchive embed referenced covers, merge ca
 	assert.equal(badCoverBytes.ok, false);
 	if (!badCoverBytes.ok) assert.equal(badCoverBytes.reason, 'invalid-state');
 });
+
+test('menus round-trip through JSON backup export and merge/replace import', async () => {
+	const base = createNewUserState();
+	const stateWithMenu = {
+		...base,
+		menus: [
+			{
+				id: 'menu-backup-1',
+				name: 'Holiday Prep',
+				days: 2,
+				items: [
+					{ dayOffset: 0, slot: 'Dinner', recipeId: base.recipes[0]!.id, servings: 4 },
+					{ dayOffset: 1, slot: 'Lunch', note: 'Leftovers' }
+				]
+			}
+		]
+	};
+	const exported = await exportKitchenArchive({ state: stateWithMenu, user: null });
+	const parsed = parseKitchenBackupJson(exported.json);
+	assert.equal(parsed.ok, true);
+	if (!parsed.ok) return;
+	assert.deepEqual(parsed.state.menus, stateWithMenu.menus);
+
+	const replaced = prepareKitchenBackupImport({
+		mode: 'replace',
+		currentState: base,
+		backupState: parsed.state
+	});
+	assert.equal(replaced.ok, true);
+	if (!replaced.ok) return;
+	assert.deepEqual(replaced.state.menus, stateWithMenu.menus);
+
+	const liveWithExisting = {
+		...base,
+		menus: [
+			{
+				id: 'menu-live-1',
+				name: 'Live Menu',
+				days: 1,
+				items: [{ dayOffset: 0, slot: 'Breakfast', note: 'Oatmeal' }]
+			}
+		]
+	};
+	const merged = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState: liveWithExisting,
+		backupState: parsed.state
+	});
+	assert.equal(merged.ok, true);
+	if (!merged.ok) return;
+	assert.deepEqual(
+		merged.state.menus?.map((m) => m.id),
+		['menu-live-1', 'menu-backup-1']
+	);
+});

@@ -185,7 +185,9 @@ function isValidAppState(value: unknown): value is AppState {
 		candidate.pantry.every(isRecordObject) &&
 		candidate.recipes.every(isRecordObject) &&
 		candidate.meals.every(isRecordObject) &&
-		candidate.shopping.every(isRecordObject)
+		candidate.shopping.every(isRecordObject) &&
+		(candidate.menus === undefined ||
+			(Array.isArray(candidate.menus) && candidate.menus.every(isRecordObject)))
 	);
 }
 
@@ -1570,12 +1572,22 @@ function mergeBackupIntoLiveKitchenDetailed(
 		addedCounts.shopping += 1;
 	}
 
+	const menus = [...(live.menus ?? [])];
+	const menuIds = new Set(menus.map((menu) => menu.id));
+	for (const menu of backup.menus ?? []) {
+		if (menus.length >= 50) break;
+		if (menuIds.has(menu.id)) continue;
+		menus.push(menu);
+		menuIds.add(menu.id);
+	}
+
 	let merged: AppState = {
 		pantry,
 		recipes,
 		meals,
 		shopping,
 		...(live.dismissedShopping ? { dismissedShopping: live.dismissedShopping } : {}),
+		...(menus.length > 0 ? { menus } : {}),
 		preferences: live.preferences
 	};
 	if (options?.refreshScopes !== false) {
@@ -1606,6 +1618,9 @@ export function isPopulatedKitchenState(state: AppState): boolean {
 		return true;
 	}
 	if (state.dismissedShopping && Object.keys(state.dismissedShopping).length > 0) {
+		return true;
+	}
+	if ((state.menus?.length ?? 0) > 0) {
 		return true;
 	}
 	for (const recipe of state.recipes) {
