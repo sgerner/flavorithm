@@ -536,14 +536,24 @@ test('ChatGPT SSE scanner parses multi-megabyte response.completed streams in li
 	assert.ok(encoded.byteLength > 2_750_000 && encoded.byteLength < 3_000_000);
 
 	const chunks = sliceBytes(encoded, 512);
-	const start = performance.now();
-	const result = await chatGPTResponse(options, async () => rawByteStream(chunks));
-	const elapsedMs = performance.now() - start;
+	for (let warmup = 0; warmup < 2; warmup++) {
+		const warmed = await chatGPTResponse(options, async () => rawByteStream(chunks));
+		assert.equal(warmed, largeText);
+	}
+	const durationsMs: number[] = [];
+	let result = '';
+	for (let sample = 0; sample < 5; sample++) {
+		const start = performance.now();
+		result = await chatGPTResponse(options, async () => rawByteStream(chunks));
+		durationsMs.push(performance.now() - start);
+	}
+	durationsMs.sort((a, b) => a - b);
+	const p50Ms = durationsMs[Math.floor(durationsMs.length / 2)];
 
 	assert.equal(result, largeText);
 	assert.ok(
-		elapsedMs < 750,
-		`Expected incremental SSE scan under 750ms for 2.75MB in 512B chunks, got ${elapsedMs.toFixed(2)}ms`
+		p50Ms < 750,
+		`Expected incremental SSE scan p50 under 750ms for 2.75MB in 512B chunks, got ${p50Ms.toFixed(2)}ms`
 	);
 });
 

@@ -4834,6 +4834,20 @@ type ShoppingHarnessApi = {
 	modal: string;
 	scanBusy: boolean;
 	pantryInput: string;
+	stagedScanItems: Array<{
+		id: string;
+		name: string;
+		quantity: number | string | null;
+		unit: string;
+		category: string;
+		expires?: string;
+	}>;
+	formSubmitted: boolean;
+	readonly stagedScanErrors: Map<string, { name: string; quantity: string }>;
+	readonly pantryFieldError: string;
+	scanReviewOwner: string;
+	readonly scanReviewReady: boolean;
+	butlerOpen: boolean;
 	user: User | null;
 	shoppingFilter: ShoppingFilter;
 	shoppingSourceFilter: string;
@@ -4868,6 +4882,7 @@ type ShoppingHarnessApi = {
 	openCookDialog: (meal: Meal) => void;
 	markMealCooked: (event?: SubmitEvent) => Promise<void>;
 	addIngredients: (event?: SubmitEvent) => Promise<void>;
+	removeStagedScanItem: (id: string) => void;
 	restockPantryItems: (selectedIds?: string[]) => Promise<void>;
 	applyButler: (commands: butlerMod.ButlerCommand[], expectedSnapshot: string) => Promise<string>;
 	startEditingShoppingItem: (item: ShoppingItem) => Promise<void>;
@@ -4877,6 +4892,13 @@ type ShoppingHarnessApi = {
 	clearEditingShoppingNote: (item: ShoppingItem) => Promise<void>;
 	cancelEditingShoppingNote: () => Promise<void>;
 	setEditingNoteText: (note: string) => void;
+	readonly editingShoppingNoteId: string;
+	handleWindowKeydown: (e: {
+		key: string;
+		defaultPrevented?: boolean;
+		target?: unknown;
+		preventDefault?: () => void;
+	}) => void;
 };
 
 function createShoppingPageHarness() {
@@ -4894,6 +4916,17 @@ function createShoppingPageHarness() {
 		set scanBusy(value: boolean) { scanBusy = value; },
 		get pantryInput() { return pantryInput; },
 		set pantryInput(value: string) { pantryInput = value; },
+		get stagedScanItems() { return stagedScanItems; },
+		set stagedScanItems(value: StagedPantryItem[]) { stagedScanItems = value; },
+		get formSubmitted() { return formSubmitted; },
+		set formSubmitted(value: boolean) { formSubmitted = value; },
+		get stagedScanErrors() { return stagedScanErrors; },
+		get pantryFieldError() { return pantryFieldError; },
+		get scanReviewOwner() { return scanReviewOwner; },
+		set scanReviewOwner(value: string) { scanReviewOwner = value; },
+		get scanReviewReady() { return scanReviewReady; },
+		get butlerOpen() { return butlerOpen; },
+		set butlerOpen(value: boolean) { butlerOpen = value; },
 		get user() { return user; },
 		set user(value: User | null) { user = value; },
 		get shoppingFilter() { return shoppingFilter; },
@@ -4935,6 +4968,7 @@ function createShoppingPageHarness() {
 		openCookDialog,
 		markMealCooked,
 		addIngredients,
+		removeStagedScanItem,
 		restockPantryItems,
 		applyButler,
 		startEditingShoppingItem,
@@ -4947,7 +4981,11 @@ function createShoppingPageHarness() {
 		cancelEditingShoppingNote,
 		setEditingNoteText: (nextNote: string) => {
 			if (editingShoppingNoteDraft) editingShoppingNoteDraft.note = nextNote;
-		}
+		},
+		get editingShoppingNoteId() {
+			return editingShoppingNoteId;
+		},
+		handleWindowKeydown
 	});
 `,
 		'src/routes/+page.svelte'
@@ -9654,6 +9692,135 @@ test('+page.svelte pantry and shopping mutations share undo snapshots and reject
 	}
 });
 
+test('+page.svelte addIngredients blocks invalid staged scan rows, falls back when removed, and reopens or surfaces banner on undo', async () => {
+	const { createReactiveShopping, renderShoppingHtml } = createShoppingPageHarness();
+	const harness = createReactiveShopping();
+	try {
+		const { api } = harness;
+		api.kitchen = state({ pantry: [], shopping: [] });
+		api.modal = 'pantry';
+		await svelte.tick();
+		api.pantryInput = '';
+		api.stagedScanItems = [
+			{ id: 'scan-ok', name: 'Eggs', quantity: 6, unit: 'each', category: 'Dairy', expires: '' },
+			{ id: 'scan-bad', name: 'Milk', quantity: 0, unit: 'L', category: 'Dairy', expires: '' }
+		];
+
+		// Mixed valid and invalid staged rows: block submission without dropping rows
+		await api.addIngredients();
+		assert.equal(api.formSubmitted, true);
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(api.stagedScanItems.length, 2);
+		assert.equal(api.pantryFieldError, '');
+		assert.deepEqual(api.stagedScanErrors.get('scan-ok'), { name: '', quantity: '' });
+		assert.match(api.stagedScanErrors.get('scan-bad')?.quantity ?? '', /0\.000001 to 1,000,000/);
+
+		// All-invalid staged rows with empty manual input: keep pantryFieldError empty
+		api.stagedScanItems = [
+			{
+				id: 'scan-only-bad',
+				name: '   ',
+				quantity: -3,
+				unit: 'each',
+				category: 'Pantry',
+				expires: ''
+			}
+		];
+		await api.addIngredients();
+		assert.equal(api.formSubmitted, true);
+		assert.equal(api.pantryFieldError, '');
+		assert.match(api.stagedScanErrors.get('scan-only-bad')?.name ?? '', /ingredient name/i);
+		assert.match(
+			api.stagedScanErrors.get('scan-only-bad')?.quantity ?? '',
+			/0\.000001 to 1,000,000/
+		);
+
+		// Removing the last invalid staged row clears staged errors and falls back to manual validation
+		api.removeStagedScanItem('scan-only-bad');
+		assert.equal(api.stagedScanItems.length, 0);
+		assert.equal(api.stagedScanErrors.size, 0);
+		assert.match(api.pantryFieldError, /at least one ingredient/i);
+
+		// Valid staged rows submit cleanly and undo reopens the pantry modal when no overlay is open
+		api.stagedScanItems = [
+			{
+				id: 'scan-valid-1',
+				name: 'Spinach',
+				quantity: 200,
+				unit: 'g',
+				category: 'Produce',
+				expires: ''
+			}
+		];
+		await api.addIngredients();
+		assert.equal(api.modal, '');
+		assert.equal(api.stagedScanItems.length, 0);
+		assert.equal(api.kitchen.pantry.length, 1);
+		const undoReopen = api.toastUndo;
+		assert.ok(undoReopen);
+		undoReopen();
+		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(api.stagedScanItems.length, 1);
+		assert.equal(api.stagedScanItems[0]?.name, 'Spinach');
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.scanReviewReady, false);
+
+		// When another overlay prevents opening the modal, undo sets scanReviewOwner so the banner surfaces
+		await api.addIngredients();
+		assert.equal(api.modal, '');
+		assert.equal(api.kitchen.pantry.length, 1);
+		api.butlerOpen = true;
+		const undoWithOverlay = api.toastUndo;
+		assert.ok(undoWithOverlay);
+		undoWithOverlay();
+		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(api.stagedScanItems.length, 1);
+		assert.equal(api.modal, '');
+		assert.equal(api.scanReviewReady, true);
+
+		const bannerRendered = renderShoppingHtml((renderApi) => {
+			renderApi.page = 'pantry';
+			renderApi.modal = '';
+			renderApi.stagedScanItems = [
+				{
+					id: 'scan-valid-1',
+					name: 'Spinach',
+					quantity: 200,
+					unit: 'g',
+					category: 'Produce',
+					expires: ''
+				}
+			];
+			renderApi.scanReviewOwner = 'guest:';
+		});
+		assert.match(bannerRendered.html, /Scanned ingredients are ready to review\./);
+
+		// Switching household/user before clicking undo ignores the stale callback
+		api.butlerOpen = false;
+		api.scanReviewOwner = '';
+		api.modal = 'pantry';
+		await api.addIngredients();
+		assert.equal(api.kitchen.pantry.length, 1);
+		const staleOwnerUndo = api.toastUndo;
+		assert.ok(staleOwnerUndo);
+		api.user = {
+			id: 'u-other',
+			name: 'Other Chef',
+			email: 'other@example.com',
+			householdId: 'h-other',
+			householdName: 'Other Kitchen'
+		};
+		staleOwnerUndo();
+		assert.equal(api.kitchen.pantry.length, 1);
+		assert.equal(api.stagedScanItems.length, 0);
+		assert.equal(api.modal, '');
+	} finally {
+		harness.dispose();
+		statusMod.resetStatus();
+	}
+});
+
 test('shopForScope and shopMealPlanScope supersede intersecting meal-plan scopes, carry checked purchases and restockQuantity floors forward, canonicalize Monday-Sunday spans, and preserve recipe:* and manual rows', () => {
 	const now = new Date('2026-12-08T12:00:00Z');
 	const pasta = recipe({
@@ -11330,6 +11497,57 @@ test('formatShoppingExportText and +page.svelte Share list export both live deri
 				'☐ 1 qt milk — lactose-free'
 			].join('\n')
 		]);
+
+		// Window-level Escape cancels an active shopper note edit and restores the saved note
+		api.page = 'shopping';
+		api.modal = '';
+		await api.startEditingShoppingNote(butterRow);
+		api.setEditingNoteText('discard me');
+		let escapedDefaultPrevented = false;
+		api.handleWindowKeydown({
+			key: 'Escape',
+			preventDefault: () => {
+				escapedDefaultPrevented = true;
+			}
+		});
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(escapedDefaultPrevented, true);
+		assert.equal(api.editingShoppingNoteId, '');
+		assert.equal(butterRow.note, 'aisle 4 coupon');
+
+		// Clearing a saved shopper note shows an undo toast that restores the note
+		await api.startEditingShoppingNote(butterRow);
+		api.setEditingNoteText('uncommitted change');
+		await api.clearEditingShoppingNote(butterRow);
+		assert.equal(api.editingShoppingNoteId, '');
+		assert.equal('note' in butterRow, false);
+		assert.equal(api.toast, 'Note cleared for butter.');
+		assert.ok(api.toastUndo);
+		api.toastUndo!();
+		assert.equal(butterRow.note, 'aisle 4 coupon');
+
+		// Clearing a row that had no previously saved note closes the editor without showing an undo toast
+		statusMod.resetStatus();
+		const avocadoRow = api.kitchen.shopping.find((item) => item.name === 'avocado')!;
+		await api.startEditingShoppingNote(avocadoRow);
+		api.setEditingNoteText('temporary unsaved note');
+		await api.clearEditingShoppingNote(avocadoRow);
+		assert.equal(api.editingShoppingNoteId, '');
+		assert.equal('note' in avocadoRow, false);
+		assert.equal(api.toast, '');
+		assert.equal(api.toastUndo, null);
+
+		// Invoking the cleared-note undo callback after the item has been removed exits safely
+		await api.startEditingShoppingNote(butterRow);
+		await api.clearEditingShoppingNote(butterRow);
+		const staleUndo = (api as ShoppingHarnessApi).toastUndo;
+		assert.ok(staleUndo);
+		api.kitchen.shopping = api.kitchen.shopping.filter((item) => item.id !== butterRow.id);
+		staleUndo();
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.id === butterRow.id),
+			false
+		);
 	} finally {
 		harness.dispose();
 		statusMod.resetStatus();
@@ -11968,5 +12186,117 @@ test('sortShoppingItems supports unpurchased-first, case-insensitive name, raw o
 			pinnedRow: { id: 'b-open', index: 99 }
 		}).map((item) => item.id),
 		['z-open', 'a-checked', 'm-checked', 'b-open']
+	);
+});
+
+test('filterShoppingItems alwaysVisibleIds bypasses source, status, and search filters for pinned quick-added items', () => {
+	const items: ShoppingItem[] = [
+		{
+			id: 's-spinach',
+			name: 'spinach',
+			quantity: 1,
+			unit: 'bunch',
+			checked: false,
+			sourceKey: 'recipe:r-pasta'
+		},
+		{
+			id: 's-basil',
+			name: 'basil',
+			quantity: 1,
+			unit: 'bunch',
+			checked: false
+		},
+		{
+			id: 's-checked-basil',
+			name: 'dried basil',
+			quantity: 1,
+			unit: 'jar',
+			checked: true
+		}
+	];
+
+	// Manual item bypasses non-manual source filter when in alwaysVisibleIds
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'recipe:r-pasta', {
+			alwaysVisibleIds: ['s-basil']
+		}).map((item) => item.id),
+		['s-spinach', 's-basil']
+	);
+
+	// Manual item bypasses search query, status filter, and source filter together
+	assert.deepEqual(
+		filterShoppingItems(items, 'unpurchased', 'recipe:r-pasta', {
+			query: 'spinach',
+			alwaysVisibleIds: ['s-basil', 's-checked-basil']
+		}).map((item) => item.id),
+		['s-spinach', 's-basil', 's-checked-basil']
+	);
+
+	// Empty query with source filter still returns only matching source items when alwaysVisibleIds is empty
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'recipe:r-pasta', {
+			alwaysVisibleIds: []
+		}).map((item) => item.id),
+		['s-spinach']
+	);
+});
+
+test('movePurchasesToPantry with selectedIds moves only matching checked items and refreshes active scopes once', () => {
+	const now = new Date('2026-12-07T12:00:00Z');
+	const soup = recipe({
+		id: 'soup',
+		title: 'Tomato soup',
+		servings: 2,
+		ingredients: [
+			{ name: 'tomatoes', quantity: 4, unit: 'piece' },
+			{ name: 'onion', quantity: 1, unit: 'piece' }
+		]
+	});
+	const state: AppState = {
+		...createInitialState(),
+		recipes: [soup],
+		meals: [],
+		pantry: [],
+		shopping: [
+			{
+				id: 's-tomato',
+				name: 'tomatoes',
+				quantity: 4,
+				unit: 'piece',
+				checked: true,
+				sourceKey: 'recipe:soup'
+			},
+			{
+				id: 's-onion',
+				name: 'onion',
+				quantity: 1,
+				unit: 'piece',
+				checked: false,
+				sourceKey: 'recipe:soup'
+			},
+			{
+				id: 's-manual-checked',
+				name: 'basil',
+				quantity: 1,
+				unit: 'bunch',
+				checked: true
+			}
+		]
+	};
+
+	let seq = 0;
+	const updated = movePurchasesToPantry(state, now, () => `lot-${++seq}`, ['s-tomato']);
+
+	// Only selected checked tomato moved to pantry; unchecked onion stays; unselected checked basil stays
+	assert.deepEqual(
+		updated.pantry.map((item) => ({ name: item.name, quantity: item.quantity })),
+		[{ name: 'tomatoes', quantity: 4 }]
+	);
+	assert.deepEqual(
+		updated.shopping.map((item) => ({ id: item.id, checked: item.checked })),
+		[
+			{ id: 's-onion', checked: false },
+			{ id: 's-manual-checked', checked: true }
+		]
 	);
 });

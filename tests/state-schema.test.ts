@@ -1,0 +1,293 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+	appStateSchema,
+	isCanonicallyEqual,
+	isKitchenState,
+	isKitchenValidationSpied,
+	isStrictlyNormalizedKitchenState,
+	validateKitchenState
+} from '../src/lib/state-schema.ts';
+import type { AppState, ShoppingItem } from '../src/lib/types.ts';
+
+process.env.FLAVORITHM_DB_PATH = ':memory:';
+
+const { parseKitchenBackupJson } = await import('../src/lib/kitchen-export.ts');
+const backend = await import('../src/lib/server/db.ts');
+
+function buildFullNormalizedState(): AppState {
+	const activeShoppingWithNote: ShoppingItem = {
+		id: 'shop-1',
+		name: 'Olive oil',
+		quantity: 1,
+		unit: 'bottle',
+		checked: false,
+		note: 'Cold-pressed California brand from Trader Joes',
+		category: 'Pantry',
+		sourceKey: 'recipe:r-1',
+		requirementKey: 'olive oil::bottle',
+		requirementQuantity: 1,
+		customized: true,
+		sample: false,
+		restockQuantity: 2,
+		restockUnit: 'bottle',
+		restockSample: false
+	};
+
+	const activeShoppingWithoutNote: ShoppingItem = {
+		id: 'shop-2',
+		name: 'Sea salt',
+		quantity: 1,
+		unit: 'box',
+		checked: true
+	};
+
+	const retiredShoppingWithNote: ShoppingItem = {
+		id: 'retired-shop-1',
+		name: 'San Marzano tomatoes',
+		quantity: 2,
+		unit: 'can',
+		checked: true,
+		note: 'Whole peeled, DOP certified',
+		category: 'Canned Goods',
+		sourceKey: 'meal:m-1',
+		requirementKey: 'san marzano tomatoes::can',
+		requirementQuantity: 2,
+		customized: false,
+		sample: true,
+		restockQuantity: 4,
+		restockUnit: 'can',
+		restockSample: true
+	};
+
+	return {
+		pantry: [
+			{
+				id: 'p-1',
+				name: 'Arborio rice',
+				quantity: 500,
+				unit: 'g',
+				category: 'Grains',
+				expires: '2027-06-01',
+				sample: false,
+				restockQuantity: 1000
+			}
+		],
+		recipes: [
+			{
+				id: 'r-1',
+				title: 'Mushroom Risotto',
+				description: 'Creamy stovetop risotto with roasted cremini mushrooms.',
+				image: 'https://images.example.com/risotto.jpg',
+				time: 45,
+				prepTime: 15,
+				cookTime: 30,
+				servings: 4,
+				difficulty: 'Medium',
+				cuisine: 'Italian',
+				tags: ['Comfort', 'Vegetarian'],
+				ingredients: [
+					{
+						name: 'Arborio rice',
+						quantity: 300,
+						unit: 'g',
+						note: 'Unrinsed',
+						section: 'Base'
+					}
+				],
+				steps: ['Toast the rice in olive oil.', 'Ladle warm stock gradually.'],
+				stepSections: ['Prep', 'Simmer'],
+				nutrition: {
+					calories: 480,
+					fat: 14,
+					saturatedFat: 4,
+					sodium: 620,
+					carbs: 72,
+					fiber: 4,
+					sugar: 3,
+					protein: 13
+				},
+				source: 'https://recipes.example.com/mushroom-risotto',
+				sourceName: 'Example Kitchen',
+				provenance: 'web-import',
+				importNotes: ['Converted cups to grams'],
+				nutritionStale: false,
+				rating: 5,
+				saved: true,
+				sampleSaved: false,
+				hidden: false
+			}
+		],
+		meals: [
+			{
+				id: 'm-1',
+				date: '2026-12-07',
+				slot: 'Dinner',
+				recipeId: 'r-1',
+				servings: 4,
+				note: 'Serve with green salad',
+				completedAt: '2026-12-07T19:30:00.000Z',
+				leftoverServings: 1,
+				pantryDeductions: [
+					{
+						pantryId: 'p-1',
+						name: 'Arborio rice',
+						quantity: 300,
+						unit: 'g'
+					}
+				],
+				retiredShopping: [retiredShoppingWithNote],
+				sample: false
+			}
+		],
+		shopping: [activeShoppingWithNote, activeShoppingWithoutNote],
+		dismissedShopping: {
+			'week:2026-12-07': {
+				'water::cup': true
+			}
+		},
+		preferences: {
+			diet: 'Vegetarian',
+			allergies: 'Tree nuts',
+			maxTime: 60,
+			complexity: 'Medium',
+			cuisines: ['Italian', 'Japanese'],
+			pinnedTags: ['Comfort'],
+			onboardingStatus: 'completed',
+			theme: 'nosh',
+			dark: true,
+			provider: 'openai',
+			model: 'gpt-5',
+			reasoning: {
+				effort: 'medium',
+				enabled: true,
+				budgetTokens: 2048
+			},
+			ratings: {
+				'r-1': 5
+			},
+			chatgptAccountId: 'acct-123',
+			usePersonalAI: true
+		}
+	};
+}
+
+test('fast-path appStateSchema.safeParse matches full Zod parsing across all required and optional AppState fields', () => {
+	const fullState = buildFullNormalizedState();
+
+	assert.equal(
+		isStrictlyNormalizedKitchenState(fullState),
+		true,
+		'fixture must qualify for the fast normalized validation path'
+	);
+
+	const fastParsed = appStateSchema.safeParse(fullState);
+	const zodParsed = appStateSchema.safeParse(fullState, {});
+
+	assert.equal(fastParsed.success, true);
+	assert.equal(zodParsed.success, true);
+	if (!fastParsed.success || !zodParsed.success) return;
+
+	assert.deepEqual(fastParsed.data, zodParsed.data);
+	assert.equal(isCanonicallyEqual(fastParsed.data, zodParsed.data), true);
+	assert.equal(isCanonicallyEqual(fastParsed.data, fullState), true);
+
+	assert.equal(fastParsed.data.shopping[0]?.note, 'Cold-pressed California brand from Trader Joes');
+	assert.equal('note' in (fastParsed.data.shopping[1] ?? {}), false);
+	assert.equal(fastParsed.data.meals[0]?.retiredShopping?.[0]?.note, 'Whole peeled, DOP certified');
+
+	// Fast-path cloning must return fresh references isolated from input.
+	assert.notEqual(fastParsed.data, fullState);
+	assert.notEqual(fastParsed.data.shopping[0], fullState.shopping[0]);
+	assert.notEqual(
+		fastParsed.data.meals[0]?.retiredShopping?.[0],
+		fullState.meals[0]?.retiredShopping?.[0]
+	);
+
+	const validated = validateKitchenState(fullState);
+	assert.deepEqual(validated, zodParsed.data);
+});
+
+test('isKitchenState returns true for normalized states with shopping notes whether safeParse is unspied or spied', () => {
+	const fullState = buildFullNormalizedState();
+
+	assert.equal(isKitchenValidationSpied(), false);
+	assert.equal(isKitchenState(fullState), true);
+
+	const originalSafeParse = appStateSchema.safeParse;
+	let spyCalls = 0;
+	appStateSchema.safeParse = ((...args: Parameters<typeof originalSafeParse>) => {
+		spyCalls += 1;
+		return originalSafeParse.apply(appStateSchema, args);
+	}) as typeof originalSafeParse;
+	try {
+		assert.equal(isKitchenValidationSpied(), true);
+		assert.equal(isKitchenState(fullState), true);
+		assert.equal(spyCalls, 1);
+	} finally {
+		appStateSchema.safeParse = originalSafeParse;
+	}
+});
+
+test('saveStateWithEtag and getState round-trip shopping and retired meal shopping notes without loss', async () => {
+	const { user } = await backend.registerUser(
+		'Notes Tester',
+		'shopping-notes@example.test',
+		'a sufficiently long password'
+	);
+	const state = buildFullNormalizedState();
+	const etag = backend.getStateEtag(user);
+
+	const saved = backend.saveStateWithEtag(user, state, {
+		ifMatch: etag,
+		ifNoneMatch: null
+	});
+	assert.equal(saved.state.shopping[0]?.note, 'Cold-pressed California brand from Trader Joes');
+	assert.equal('note' in (saved.state.shopping[1] ?? {}), false);
+	assert.equal(saved.state.meals[0]?.retiredShopping?.[0]?.note, 'Whole peeled, DOP certified');
+
+	const reloaded = backend.getState(user);
+	assert.ok(reloaded);
+	assert.equal(reloaded.shopping[0]?.note, 'Cold-pressed California brand from Trader Joes');
+	assert.equal('note' in (reloaded.shopping[1] ?? {}), false);
+	assert.equal(reloaded.meals[0]?.retiredShopping?.[0]?.note, 'Whole peeled, DOP certified');
+});
+
+test('parseKitchenBackupJson preserves shopping and retired meal shopping notes on normalized backup payloads', () => {
+	const state = buildFullNormalizedState();
+	assert.equal(isStrictlyNormalizedKitchenState(state), true);
+
+	const archiveJson = JSON.stringify({
+		exportedAt: '2026-12-07T18:30:00.000Z',
+		source: 'guest',
+		hasPendingChanges: false,
+		state
+	});
+
+	const parsed = parseKitchenBackupJson(archiveJson);
+	assert.equal(parsed.ok, true);
+	if (!parsed.ok) return;
+
+	assert.equal(parsed.state.shopping[0]?.note, 'Cold-pressed California brand from Trader Joes');
+	assert.equal('note' in (parsed.state.shopping[1] ?? {}), false);
+	assert.equal(parsed.state.meals[0]?.retiredShopping?.[0]?.note, 'Whole peeled, DOP certified');
+
+	const serverExportJson = JSON.stringify({
+		exportedAt: '2026-12-07T18:30:00.000Z',
+		state
+	});
+
+	const parsedServer = parseKitchenBackupJson(serverExportJson);
+	assert.equal(parsedServer.ok, true);
+	if (!parsedServer.ok) return;
+
+	assert.equal(
+		parsedServer.state.shopping[0]?.note,
+		'Cold-pressed California brand from Trader Joes'
+	);
+	assert.equal('note' in (parsedServer.state.shopping[1] ?? {}), false);
+	assert.equal(
+		parsedServer.state.meals[0]?.retiredShopping?.[0]?.note,
+		'Whole peeled, DOP certified'
+	);
+});

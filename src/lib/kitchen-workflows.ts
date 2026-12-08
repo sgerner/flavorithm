@@ -1456,6 +1456,7 @@ export type FilterShoppingOptions = {
 	meals?: readonly Meal[];
 	attributionIndex?: ShoppingAttributionIndex;
 	pinnedIds?: Iterable<string>;
+	alwaysVisibleIds?: Iterable<string>;
 };
 
 export type SortShoppingOptions = {
@@ -1522,15 +1523,16 @@ export function filterShoppingItems(
 	options?: FilterShoppingOptions
 ): ShoppingItem[] {
 	const normalizedSource = sourceFilter.trim() || 'all';
-	const bySource =
-		normalizedSource === 'all'
-			? shopping
-			: normalizedSource === MANUAL_SHOPPING_SCOPE
-				? shopping.filter((item) => !item.sourceKey)
-				: shopping.filter((item) => item.sourceKey === normalizedSource);
-	const byStatus = filter === 'unpurchased' ? bySource.filter((item) => !item.checked) : bySource;
 	const normalizedQuery = normalizeShoppingSearchText(options?.query);
-	if (!normalizedQuery) return byStatus;
+	const alwaysVisibleSet = new Set<string>();
+	if (options?.alwaysVisibleIds) {
+		for (const id of options.alwaysVisibleIds) {
+			if (id) alwaysVisibleSet.add(id);
+		}
+	}
+	if (normalizedSource === 'all' && filter === 'all' && !normalizedQuery) {
+		return shopping;
+	}
 
 	const pinnedSet = new Set<string>();
 	if (options?.pinnedIds) {
@@ -1538,17 +1540,41 @@ export function filterShoppingItems(
 			if (id) pinnedSet.add(id);
 		}
 	}
+
+	const matchesSource = (item: ShoppingItem): boolean =>
+		normalizedSource === 'all'
+			? true
+			: normalizedSource === MANUAL_SHOPPING_SCOPE
+				? !item.sourceKey
+				: item.sourceKey === normalizedSource;
+
+	const matchesStatus = (item: ShoppingItem): boolean =>
+		filter === 'unpurchased' ? !item.checked : true;
+
+	if (!normalizedQuery) {
+		if (alwaysVisibleSet.size === 0) {
+			const bySource = normalizedSource === 'all' ? shopping : shopping.filter(matchesSource);
+			return filter === 'unpurchased' ? bySource.filter((item) => !item.checked) : bySource;
+		}
+		return shopping.filter(
+			(item) => alwaysVisibleSet.has(item.id) || (matchesSource(item) && matchesStatus(item))
+		);
+	}
+
 	const attributionIndex =
 		options?.attributionIndex ??
 		(options?.recipesById
-			? createShoppingAttributionIndex(byStatus, options.recipesById, options.meals ?? [])
+			? createShoppingAttributionIndex(shopping, options.recipesById, options.meals ?? [])
 			: undefined);
 
-	return byStatus.filter(
-		(item) =>
+	return shopping.filter((item) => {
+		if (alwaysVisibleSet.has(item.id)) return true;
+		if (!matchesSource(item) || !matchesStatus(item)) return false;
+		return (
 			pinnedSet.has(item.id) ||
 			shoppingItemMatchesQuery(item, normalizedQuery, options?.recipesById, attributionIndex)
-	);
+		);
+	});
 }
 
 /** Sort shopping rows for display while optionally pinning an actively edited row at its pre-edit index. */
@@ -3908,16 +3934,20 @@ export function addPantryItems(
 }
 
 /**
- * Move all checked shopping purchases into pantry, remove those checked rows,
+ * Move selected or all checked shopping purchases into pantry, remove those checked rows,
  * and refresh active meal-plan and recipe:* scopes once.
  */
 export function movePurchasesToPantry(
 	state: AppState,
 	now: Date = new Date(),
-	createId: () => string = () => globalThis.crypto.randomUUID()
+	createId: () => string = () => globalThis.crypto.randomUUID(),
+	selectedIds?: Iterable<string>
 ): AppState {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
-	const checked = state.shopping.filter((item) => item.checked);
+	const selection = selectedIds ? new Set(selectedIds) : undefined;
+	const checked = state.shopping.filter(
+		(item) => item.checked && (!selection || selection.has(item.id))
+	);
 	const { accepted } = gatePantryIntake(state.pantry, checked);
 	const acceptedIds = new Set(accepted.map((item) => item.id));
 	const scopes = activeMealPlanScopes(state.shopping, { meals: state.meals, now: safeNow });

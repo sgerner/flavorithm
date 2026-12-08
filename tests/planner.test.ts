@@ -1493,6 +1493,8 @@ test('planner partitions 1,000 meals and 250 recipes in one meal pass with slot 
 		}
 	});
 
+	const nov16LocalNoonIso = new Date(2026, 10, 16, 12, 0, 0).toISOString();
+
 	const { html, api } = renderPlannerHtml((planner) => {
 		const weekDays = planner.week.map((day) => planner.dateKey(day));
 		const baseMeals: Meal[] = [
@@ -1509,7 +1511,7 @@ test('planner partitions 1,000 meals and 250 recipes in one meal pass with slot 
 				slot: 'Breakfast',
 				recipeId: 'r-2',
 				servings: 3,
-				completedAt: '2026-11-16T08:30:00.000Z'
+				completedAt: nov16LocalNoonIso
 			},
 			{
 				id: 'slot-d1',
@@ -1575,6 +1577,50 @@ test('planner partitions 1,000 meals and 250 recipes in one meal pass with slot 
 	assert.match(html, />998 meals</);
 	assert.equal((html.match(/class="cooked-history-row[\s"]/g) ?? []).length, 20);
 	assert.match(html, />Show more<\/button>/);
+});
+
+test('planner formats completed meal badges in the active local timezone across UTC midnight', () => {
+	const earlyUtcIso = '2026-11-16T00:30:00.000Z';
+	const lateUtcIso = '2026-11-16T23:30:00.000Z';
+	const badgeFormatter = new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric' });
+	const expectedEarlyBadge = `Cooked ${badgeFormatter.format(Date.parse(earlyUtcIso))}`;
+	const expectedLateBadge = `Cooked ${badgeFormatter.format(Date.parse(lateUtcIso))}`;
+
+	const recipes = [makeRecipe('r-early', 'Early Toast'), makeRecipe('r-late', 'Late Ramen')];
+	const { html } = renderPlannerHtml((planner) => {
+		const weekDays = planner.week.map((day) => planner.dateKey(day));
+		planner.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes,
+			meals: [
+				{
+					id: 'utc-midnight-early',
+					date: weekDays[0],
+					slot: 'Breakfast',
+					recipeId: 'r-early',
+					servings: 1,
+					completedAt: earlyUtcIso
+				},
+				{
+					id: 'utc-midnight-late',
+					date: weekDays[1],
+					slot: 'Dinner',
+					recipeId: 'r-late',
+					servings: 2,
+					completedAt: lateUtcIso
+				}
+			]
+		};
+	});
+
+	assert.ok(
+		html.includes(expectedEarlyBadge),
+		`expected early UTC timestamp badge '${expectedEarlyBadge}' in planner HTML`
+	);
+	assert.ok(
+		html.includes(expectedLateBadge),
+		`expected late UTC timestamp badge '${expectedLateBadge}' in planner HTML`
+	);
 });
 
 test('completedMeals sorts descending, skips missing recipes before slicing, and guards malformed completedAt values', () => {
@@ -11419,6 +11465,7 @@ test('Choose a recipe remembers session-scoped 1..24 servings across calendar + 
 		assert.equal(api.kitchen.meals[2]?.servings, 4);
 
 		// 3. Out-of-range manual entry blocks scheduling and focuses #picker-session-servings
+		// First verify optional chaining works when closest/scrollIntoView are absent on minimal DOM mocks
 		let pickerInputFocusCount = 0;
 		api.setPickerServingsInputEl({
 			focus: () => {
@@ -11431,6 +11478,34 @@ test('Choose a recipe remembers session-scoped 1..24 servings across calendar + 
 		api.choosePickedRecipe(r1);
 		assert.equal(api.kitchen.meals.length, 3);
 		assert.equal(pickerInputFocusCount, 1);
+
+		// Verify .picker-servings-bar is scrolled into view with { block: 'nearest' } before focus({ preventScroll: true })
+		const pickerEvents: string[] = [];
+		const mockPickerBar = {
+			scrollIntoView: (opts?: ScrollIntoViewOptions) => {
+				pickerEvents.push(`bar-scroll:${opts?.block}`);
+			}
+		};
+		api.setPickerServingsInputEl({
+			closest: (sel: string) => (sel === '.picker-servings-bar' ? mockPickerBar : null),
+			scrollIntoView: (opts?: ScrollIntoViewOptions) => {
+				pickerEvents.push(`input-scroll:${opts?.block}`);
+			},
+			focus: (opts?: FocusOptions) => {
+				pickerEvents.push(`focus:${opts?.preventScroll}`);
+			}
+		} as unknown as HTMLInputElement);
+		api.choosePickedRecipe(r1);
+		assert.deepEqual(pickerEvents, ['bar-scroll:nearest', 'focus:true']);
+
+		// Also verify the sessionPickerServings invalid guard (when pickerServingsError was cleared)
+		pickerEvents.length = 0;
+		api.resetSessionPickerServings();
+		api.sessionPickerServings = 99;
+		api.choosePickedRecipe(r1);
+		assert.match(api.pickerServingsError, /1 to 24/);
+		assert.deepEqual(pickerEvents, ['bar-scroll:nearest', 'focus:true']);
+		assert.equal(api.kitchen.meals.length, 3);
 
 		// Stepper clamps cleanly to [1, 24] and clears error
 		api.setSessionPickerServings('24');
@@ -11683,6 +11758,57 @@ test('Set week servings popover batch-updates visible week meals, reconciles sho
 		assert.equal(api.toast, 'Meal updated.');
 		assert.equal(toggleFocused, 1);
 		assert.equal(togglePreventScroll, true);
+
+		// 7. Submitting updated and unchanged week servings restores focus to Set week servings toggle button
+		toggleFocused = 0;
+		togglePreventScroll = undefined;
+		api.toggleWeekServingsPicker();
+		api.applyWeekServingsPreset(4);
+		await api.submitWeekServings();
+		assert.equal(api.weekServingsOpen, false);
+		assert.equal(toggleFocused, 1);
+		assert.equal(togglePreventScroll, true);
+
+		// Re-submitting the same servings (unchanged) closes the popover and restores focus
+		toggleFocused = 0;
+		togglePreventScroll = undefined;
+		api.toggleWeekServingsPicker();
+		api.applyWeekServingsPreset(4);
+		await api.submitWeekServings();
+		assert.equal(api.weekServingsOpen, false);
+		assert.match(api.toast, /already set to 4 servings/);
+		assert.equal(toggleFocused, 1);
+		assert.equal(togglePreventScroll, true);
+
+		// 8. Week navigation closes an open week servings popover and clears stale errors without stealing focus
+		toggleFocused = 0;
+		api.toggleWeekServingsPicker();
+		api.weekServingsDraft = 30;
+		await api.submitWeekServings();
+		assert.equal(api.weekServingsOpen, true);
+		assert.match(api.weekServingsError, /1 to 24/);
+		api.stepWeek(1);
+		assert.equal(api.weekServingsOpen, false);
+		assert.equal(api.weekServingsError, '');
+		assert.equal(toggleFocused, 0);
+
+		// On a week with no uncompleted meals, submitting no-meals keeps the popover open
+		api.stepWeek(1);
+		api.toggleWeekServingsPicker();
+		api.applyWeekServingsPreset(4);
+		await api.submitWeekServings();
+		assert.equal(api.weekServingsOpen, true);
+		assert.match(api.toast, /Plan a meal in this week first/);
+		assert.equal(toggleFocused, 0);
+
+		// showCurrentWeek closes the open popover and clears any stale error without stealing focus
+		api.weekServingsDraft = 30;
+		await api.submitWeekServings();
+		assert.match(api.weekServingsError, /1 to 24/);
+		api.showCurrentWeek();
+		assert.equal(api.weekServingsOpen, false);
+		assert.equal(api.weekServingsError, '');
+		assert.equal(toggleFocused, 0);
 	} finally {
 		harness.dispose();
 	}
@@ -12339,4 +12465,129 @@ test('planner recipe detail binds non-today scheduled meals, disambiguates same-
 		harness.dispose();
 		statusMod.resetStatus();
 	}
+});
+
+test('shopping scope bar aligns #shopping-scope-range validation, Escape priority, focus restoration, and expand focusHandoff', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const saturdayNow = new Date('2026-10-24T12:00:00Z');
+		const stew = {
+			...makeRecipe('r-scope-stew', 'Autumn Stew'),
+			servings: 2,
+			ingredients: [{ name: 'carrot', quantity: 2, unit: 'each' }]
+		};
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [stew],
+			meals: [
+				{ id: 'm-scope-1', date: '2026-10-24', slot: 'Dinner', recipeId: stew.id, servings: 2 },
+				{ id: 'm-scope-2', date: '2026-10-28', slot: 'Dinner', recipeId: stew.id, servings: 2 }
+			]
+		};
+
+		let toggleFocusCalls = 0;
+		let togglePreventScroll: boolean | undefined;
+		api.setShoppingRangeToggleEl({
+			focus: (opts?: FocusOptions) => {
+				toggleFocusCalls++;
+				togglePreventScroll = opts?.preventScroll;
+			}
+		} as unknown as HTMLButtonElement);
+
+		// 1. Escape inside #shopping-scope-range closes the picker and preserves an active Undo toast
+		api.page = 'shopping';
+		api.shoppingRangeStart = '2026-10-24';
+		api.shoppingRangeEnd = '2026-10-28';
+		api.shoppingRangeOpen = true;
+		api.setShoppingRangeFormEl(undefined);
+		api.notify('Item removed from list.', () => {}, 'Undo');
+		assert.equal(api.toast, 'Item removed from list.');
+
+		const mockScopeEndInput = {
+			id: 'shopping-scope-end',
+			closest: (selector: string) =>
+				selector.includes('#shopping-scope-range') ? { id: 'shopping-scope-range' } : null
+		};
+		api.handleWindowKeydown({
+			key: 'Escape',
+			defaultPrevented: false,
+			target: mockScopeEndInput,
+			preventDefault: () => {}
+		} as unknown as KeyboardEvent);
+		assert.equal(api.shoppingRangeOpen, false);
+		assert.equal(api.toast, 'Item removed from list.');
+		assert.equal(toggleFocusCalls, 1);
+		assert.equal(togglePreventScroll, true);
+
+		// Escape outside #shopping-scope-range still dismisses the Undo toast first
+		api.shoppingRangeOpen = true;
+		api.handleWindowKeydown({
+			key: 'Escape',
+			defaultPrevented: false,
+			target: { closest: () => null },
+			preventDefault: () => {}
+		} as unknown as KeyboardEvent);
+		assert.equal(api.toast, '');
+		assert.equal(api.shoppingRangeOpen, true);
+		assert.equal(toggleFocusCalls, 1);
+
+		// 2. Valid submitShoppingRange on Shopping closes picker and restores focus to shoppingRangeToggleEl
+		toggleFocusCalls = 0;
+		togglePreventScroll = undefined;
+		api.page = 'shopping';
+		api.shoppingRangeOpen = true;
+		api.shoppingRangeStart = '2026-10-24';
+		api.shoppingRangeEnd = '2026-10-28';
+		await api.submitShoppingRange(undefined, saturdayNow);
+		assert.equal(api.page, 'shopping');
+		assert.equal(api.shoppingRangeOpen, false);
+		assert.equal(toggleFocusCalls, 1);
+		assert.equal(togglePreventScroll, true);
+
+		// 3. Valid submitShoppingRange on Planner navigates to Shopping without focusing the Planner toggle
+		toggleFocusCalls = 0;
+		api.page = 'planner';
+		api.shoppingRangeOpen = true;
+		api.shoppingRangeStart = '2026-10-24';
+		api.shoppingRangeEnd = '2026-10-28';
+		await api.submitShoppingRange(undefined, saturdayNow);
+		assert.equal(api.page, 'shopping');
+		assert.equal(api.shoppingRangeOpen, false);
+		assert.equal(toggleFocusCalls, 0);
+	} finally {
+		harness.dispose();
+		statusMod.resetStatus();
+	}
+
+	// 4. SSR per-field aria-invalid and max date bound on #shopping-scope-range
+	const { html: endOnlyInvalidHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.page = 'shopping';
+		ssrApi.shoppingRangeOpen = true;
+		ssrApi.shoppingRangeStart = '2026-10-01';
+		ssrApi.shoppingRangeEnd = '2026-11-01';
+	});
+	assert.doesNotMatch(endOnlyInvalidHtml, /id="shopping-scope-start"[^>]*aria-invalid="true"/);
+	assert.match(endOnlyInvalidHtml, /id="shopping-scope-end"[^>]*aria-invalid="true"/);
+	assert.match(endOnlyInvalidHtml, /id="shopping-scope-end"[^>]*max="2026-10-31"/);
+
+	const { html: emptyStartHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.page = 'shopping';
+		ssrApi.shoppingRangeOpen = true;
+		ssrApi.shoppingRangeStart = '';
+		ssrApi.shoppingRangeEnd = '2026-10-25';
+	});
+	assert.match(emptyStartHtml, /id="shopping-scope-start"[^>]*aria-invalid="true"/);
+	assert.doesNotMatch(emptyStartHtml, /id="shopping-scope-end"[^>]*aria-invalid="true"/);
+	assert.doesNotMatch(emptyStartHtml, /id="shopping-scope-end"[^>]*\bmax=/);
+
+	// 5. ShoppingView wires scopeRangeFormEl binding and focusHandoff on .shopping-scope-expand
+	const shoppingViewSrc = readFileSync('src/lib/components/ShoppingView.svelte', 'utf8');
+	const pageSrc = readFileSync('src/routes/+page.svelte', 'utf8');
+	assert.match(shoppingViewSrc, /id="shopping-scope-range"[\s\S]*?bind:this=\{scopeRangeFormEl\}/);
+	assert.match(pageSrc, /bind:scopeRangeFormEl=\{shoppingRangeFormEl\}/);
+	assert.match(
+		shoppingViewSrc,
+		/data-shopping-scope-expand[\s\S]*?use:focusHandoff=\{\{[\s\S]*?target:\s*'\.shopping-scope-picker-toggle'[\s\S]*?fallback:\s*'#kitchen-content'/
+	);
 });

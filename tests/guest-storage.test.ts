@@ -1640,3 +1640,193 @@ test('preferences.pinnedTags enforces 1..60 chars up to 24 shortcuts, omits empt
 	assert.equal(clearedRead.preferences.pinnedTags, undefined);
 	assert.equal('pinnedTags' in clearedRead.preferences, false);
 });
+
+test('sanitizeKitchenState enforces dismissedShopping caps, trimming, slicing, and empty cleanup', () => {
+	const base = createInitialState();
+
+	// Empty, non-record, or all-invalid dismissedShopping is omitted.
+	for (const emptyInput of [
+		undefined,
+		null,
+		[],
+		{},
+		{ '   ': { milk: true } },
+		{ 'week-1': null, 'week-2': [], 'week-3': { '  ': true, eggs: false, butter: 1 } }
+	]) {
+		const sanitizedEmpty = sanitizeKitchenState({
+			...base,
+			dismissedShopping: emptyInput
+		});
+		assert.equal(sanitizedEmpty.dismissedShopping, undefined);
+		assert.equal('dismissedShopping' in sanitizedEmpty, false);
+		assert.ok(validateAppState(sanitizedEmpty));
+	}
+
+	// Trimming, slicing (200-char scopes, 260-char keys), and 200-scope / 1,000-entry caps.
+	const rawDismissed: Record<string, unknown> = {};
+	const longScopeRaw = `  ${'s'.repeat(230)}  `;
+	const longKeyRaw = `  ${'k'.repeat(290)}  `;
+	const firstScopeEntries: Record<string, unknown> = {
+		'   ': true,
+		ignoredFalse: false,
+		ignoredNumber: 1,
+		[longKeyRaw]: true
+	};
+	for (let i = 0; i < 1_005; i += 1) {
+		firstScopeEntries[`  item-${i}  `] = true;
+	}
+	rawDismissed[longScopeRaw] = firstScopeEntries;
+	rawDismissed['empty-scope'] = { skipped: false };
+	for (let s = 1; s < 205; s += 1) {
+		rawDismissed[`  scope-${s}  `] = { [`key-${s}`]: true };
+	}
+
+	const sanitized = sanitizeKitchenState({ ...base, dismissedShopping: rawDismissed });
+	assert.ok(sanitized.dismissedShopping);
+	const expectedLongScope = 's'.repeat(200);
+	const expectedLongKey = 'k'.repeat(260);
+	assert.equal(Object.keys(sanitized.dismissedShopping).length, 200);
+	assert.equal(Object.hasOwn(sanitized.dismissedShopping, expectedLongScope), true);
+	assert.equal(Object.hasOwn(sanitized.dismissedShopping, 'empty-scope'), false);
+	assert.equal(Object.hasOwn(sanitized.dismissedShopping, 'scope-199'), true);
+	assert.equal(Object.hasOwn(sanitized.dismissedShopping, 'scope-200'), false);
+
+	const longScopeEntries = sanitized.dismissedShopping[expectedLongScope];
+	assert.equal(Object.keys(longScopeEntries).length, 1_000);
+	assert.equal(longScopeEntries[expectedLongKey], true);
+	assert.equal(longScopeEntries['item-998'], true);
+	assert.equal(Object.hasOwn(longScopeEntries, 'item-999'), false);
+	assert.ok(validateAppState(sanitized));
+});
+
+test('sanitizeKitchenState handles colliding dismissedShopping keys, colliding scopes, and prototype property names', () => {
+	const base = createInitialState();
+
+	// Colliding trimmed and sliced keys do not double-count against the 1,000-entry cap.
+	const sharedKeyPrefix = 'p'.repeat(260);
+	const collidingEntries: Record<string, boolean> = {
+		' apple ': true,
+		apple: true,
+		[`${sharedKeyPrefix}-first`]: true,
+		[`${sharedKeyPrefix}-second`]: true,
+		toString: true,
+		constructor: true,
+		hasOwnProperty: true
+	};
+	Object.defineProperty(collidingEntries, '__proto__', {
+		value: true,
+		enumerable: true,
+		configurable: true,
+		writable: true
+	});
+	// Add 996 more unique keys so total unique own enumerable keys reaches 1,001 before the cap:
+	// 5 valid unique keys above (apple, sharedKeyPrefix, toString, constructor, hasOwnProperty) + 996 = 1,001.
+	for (let i = 0; i < 996; i += 1) {
+		collidingEntries[`k-${i}`] = true;
+	}
+
+	// Colliding trimmed and sliced scopes preserve last-write-wins without double-counting against the 200-scope cap.
+	const sharedScopePrefix = 'w'.repeat(200);
+	const rawDismissed: Record<string, Record<string, boolean>> = {
+		' week-1 ': { oldItem: true },
+		'week-1': { newItem: true },
+		// A colliding scope whose entries are all invalid must not overwrite the existing scope.
+		'  week-1  ': { ignored: false },
+		[`${sharedScopePrefix}-a`]: { first: true },
+		[`${sharedScopePrefix}-b`]: { second: true },
+		toString: collidingEntries,
+		constructor: { cItem: true }
+	};
+	Object.defineProperty(rawDismissed, '__proto__', {
+		value: { protoItem: true },
+		enumerable: true,
+		configurable: true,
+		writable: true
+	});
+	// 4 unique valid scopes above (week-1, sharedScopePrefix, toString, constructor) + 197 = 201 before cap.
+	for (let s = 0; s < 197; s += 1) {
+		rawDismissed[`s-${s}`] = { ok: true };
+	}
+
+	const sanitized = sanitizeKitchenState({ ...base, dismissedShopping: rawDismissed });
+	assert.ok(sanitized.dismissedShopping);
+	assert.equal(Object.keys(sanitized.dismissedShopping).length, 200);
+	assert.deepEqual(sanitized.dismissedShopping['week-1'], { newItem: true });
+	assert.deepEqual(sanitized.dismissedShopping[sharedScopePrefix], { second: true });
+	assert.equal(Object.getPrototypeOf(sanitized.dismissedShopping), Object.prototype);
+	assert.equal(Object.hasOwn(sanitized.dismissedShopping, '__proto__'), false);
+	assert.equal(Object.hasOwn(sanitized.dismissedShopping, 'toString'), true);
+	assert.equal(Object.hasOwn(sanitized.dismissedShopping, 'constructor'), true);
+	assert.equal(Object.hasOwn(sanitized.dismissedShopping, 's-195'), true);
+	assert.equal(Object.hasOwn(sanitized.dismissedShopping, 's-196'), false);
+
+	const toStringEntries = sanitized.dismissedShopping['toString'];
+	assert.equal(Object.keys(toStringEntries).length, 1_000);
+	assert.equal(toStringEntries.apple, true);
+	assert.equal(toStringEntries[sharedKeyPrefix], true);
+	assert.equal(toStringEntries['toString'], true);
+	assert.equal(toStringEntries['constructor'], true);
+	assert.equal(toStringEntries['hasOwnProperty'], true);
+	assert.equal(Object.hasOwn(toStringEntries, '__proto__'), false);
+	assert.equal(Object.hasOwn(toStringEntries, 'k-994'), true);
+	assert.equal(Object.hasOwn(toStringEntries, 'k-995'), false);
+
+	// Prototype-only __proto__ scope with no other valid scopes produces undefined.
+	const protoOnlyScopes: Record<string, Record<string, boolean>> = {};
+	Object.defineProperty(protoOnlyScopes, '__proto__', {
+		value: { onlyProto: true },
+		enumerable: true,
+		configurable: true,
+		writable: true
+	});
+	const sanitizedProtoOnly = sanitizeKitchenState({
+		...base,
+		dismissedShopping: protoOnlyScopes
+	});
+	assert.equal(sanitizedProtoOnly.dismissedShopping, undefined);
+	assert.equal('dismissedShopping' in sanitizedProtoOnly, false);
+
+	// Clean prototype-safe fixture validates against server schema.
+	const schemaValidFixture = sanitizeKitchenState({
+		...base,
+		dismissedShopping: {
+			' week-1 ': { ' apple ': true, apple: true, toString: true },
+			'week-1': { ' banana ': true, toString: true }
+		}
+	});
+	assert.deepEqual(schemaValidFixture.dismissedShopping, {
+		'week-1': { banana: true, toString: true }
+	});
+	assert.ok(validateAppState(schemaValidFixture));
+});
+
+test('sanitizeKitchenState avoids quadratic Object.keys allocations on multi-scope dismissedShopping fixtures', () => {
+	const base = createInitialState();
+	const dismissedShopping: Record<string, Record<string, boolean>> = {};
+	for (let s = 0; s < 10; s += 1) {
+		const entries: Record<string, boolean> = {};
+		for (let k = 0; k < 500; k += 1) {
+			entries[`item-${s}-${k}`] = true;
+		}
+		dismissedShopping[`scope-${s}`] = entries;
+	}
+	const fixture = { ...base, dismissedShopping };
+
+	const originalObjectKeys = Object.keys;
+	let objectKeysCalls = 0;
+	Object.keys = function countObjectKeys(target: object) {
+		objectKeysCalls += 1;
+		return originalObjectKeys(target);
+	};
+	let sanitized: AppState;
+	try {
+		sanitized = sanitizeKitchenState(fixture);
+	} finally {
+		Object.keys = originalObjectKeys;
+	}
+
+	assert.equal(objectKeysCalls, 0);
+	assert.ok(sanitized.dismissedShopping);
+	assert.equal(Object.keys(sanitized.dismissedShopping).length, 10);
+	assert.equal(Object.keys(sanitized.dismissedShopping['scope-9']).length, 500);
+});

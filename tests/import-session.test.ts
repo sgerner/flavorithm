@@ -21,6 +21,7 @@ import {
 	replaceImportSessionWithUrl,
 	snapshotImportDraftForUndo,
 	snapshotImportForCaptureUndo,
+	stableKitchenSnapshot,
 	stageGeneratedRecipes,
 	toggleGeneratedCandidate,
 	type ImportSession
@@ -926,4 +927,210 @@ test('applyApprovedNutrition validates requested snapshot via applyNutritionRefr
 			return e.reason === 'nutrition-changed' && /Nutrition changed/.test(e.message);
 		}
 	);
+});
+
+test('stableKitchenSnapshot serializes keys in UTF-16 code-point order and preserves JSON, undefined, toJSON, and empty ratings rules', () => {
+	// UTF-16 code-point ordering for small (<= 16 keys) objects: '0' < 'A' < 'B' < '_' < 'a' < 'b'
+	assert.equal(
+		stableKitchenSnapshot({ b: 1, a: 2, _: 3, B: 4, A: 5, '0': 6 }),
+		'{"0":6,"A":5,"B":4,"_":3,"a":2,"b":1}'
+	);
+
+	// UTF-16 code-point ordering for large (> 16 keys) objects exercising Array.prototype.sort path
+	const largeKeys = [
+		'k18',
+		'k02',
+		'K01',
+		'k10',
+		'_k',
+		'k05',
+		'k17',
+		'k09',
+		'k04',
+		'k12',
+		'k08',
+		'k16',
+		'k03',
+		'k15',
+		'k07',
+		'k14',
+		'k06',
+		'k13',
+		'k11'
+	];
+	const largeObj: Record<string, number> = {};
+	for (let i = 0; i < largeKeys.length; i++) {
+		largeObj[largeKeys[i]] = i;
+	}
+	const parsedLargeKeys = Object.keys(JSON.parse(stableKitchenSnapshot(largeObj)));
+	assert.deepEqual(
+		parsedLargeKeys,
+		[...largeKeys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+	);
+
+	// Empty ratings object is omitted; non-empty ratings, ratings with undefined keys, and array ratings are preserved
+	assert.equal(stableKitchenSnapshot({ a: 1, ratings: {} }), '{"a":1}');
+	assert.equal(
+		stableKitchenSnapshot({ a: 1, ratings: { r2: 4, r1: 5 } }),
+		'{"a":1,"ratings":{"r1":5,"r2":4}}'
+	);
+	assert.equal(stableKitchenSnapshot({ a: 1, ratings: { r1: undefined } }), '{"a":1,"ratings":{}}');
+	assert.equal(stableKitchenSnapshot({ a: 1, ratings: [] }), '{"a":1,"ratings":[]}');
+
+	// undefined, function, and symbol handling in objects and arrays
+	const sym = Symbol('ignored');
+	const fn = () => 'ignored';
+	assert.equal(
+		stableKitchenSnapshot({
+			keep: 'ok',
+			dropUndef: undefined,
+			dropFn: fn,
+			dropSym: sym,
+			list: [1, undefined, fn, sym, null]
+		}),
+		'{"keep":"ok","list":[1,null,null,null,null]}'
+	);
+
+	// Exact JSON escaping for strings, keys, special numbers, boxed primitives, and nested arrays
+	const tricky = {
+		'quote"key\\line\n': 'line1\n"quoted"\\slash\t\u0000😀\uD800',
+		nums: [NaN, Infinity, -Infinity, -0, 0, 3.5],
+		boxed: [new String('hi'), new Number(42), new Boolean(false)],
+		nested: [[], [1, [2, undefined]]]
+	};
+	assert.equal(
+		stableKitchenSnapshot(tricky),
+		'{"boxed":["hi",42,false],"nested":[[],[1,[2,null]]],"nums":[null,null,null,0,0,3.5],"quote\\"key\\\\line\\n":"line1\\n\\"quoted\\"\\\\slash\\t\\u0000😀\\ud800"}'
+	);
+
+	// toJSON methods (Date, custom object receiving property key / array index, and toJSON returning undefined)
+	const toJsonKeys: string[] = [];
+	const withToJson = {
+		when: new Date('2026-01-02T03:04:05.000Z'),
+		custom: {
+			toJSON(key: string) {
+				toJsonKeys.push(key);
+				return { z: 1, a: 2 };
+			}
+		},
+		omitted: {
+			toJSON() {
+				return undefined;
+			}
+		},
+		arr: [
+			{
+				toJSON(key: string) {
+					toJsonKeys.push(key);
+					return 'from-array';
+				}
+			},
+			{
+				toJSON() {
+					return undefined;
+				}
+			}
+		]
+	};
+	assert.equal(
+		stableKitchenSnapshot(withToJson),
+		'{"arr":["from-array",null],"custom":{"a":2,"z":1},"when":"2026-01-02T03:04:05.000Z"}'
+	);
+	assert.deepEqual(toJsonKeys, ['0', 'custom']);
+});
+
+test('save helpers defer sanitization until rollback fallback, cache it, and isolate rollback from post-save mutations', () => {
+	// 1. applyImportedRecipeSave: unsanitized match skips sanitization; sanitized fallback succeeds and rejects post-save mutations.
+	const kitchen = createNewUserState();
+	kitchen.preferences.diet = 'x'.repeat(250); // exceeds 200-char sanitization bound
+	const draft = makeRecipe('lazy-import-1', { title: 'Lazy Import Soup', saved: false });
+	const session: ImportSession = {
+		...emptyImportSession(),
+		draft,
+		baseline: createDraftBaseline(draft),
+		reviewingDraft: true
+	};
+
+	const appliedImport = applyImportedRecipeSave(kitchen, session, draft);
+	// appliedSnapshot reflects the unsanitized state directly (sanitization was not run eagerly on the save path).
+	assert.equal(appliedImport.appliedSnapshot.includes('x'.repeat(250)), true);
+
+	// Direct unsanitized match succeeds.
+	const directKitchen = { ...kitchen, recipes: appliedImport.nextRecipes };
+	assert.equal(appliedImport.rollback(directKitchen).ok, true);
+
+	// Sanitized kitchen (diet clamped to 200 chars + empty ratings) triggers lazy sanitization fallback and succeeds.
+	const sanitizedImportKitchen = {
+		...sanitizeKitchenState(directKitchen),
+		preferences: { ...sanitizeKitchenState(directKitchen).preferences, ratings: {} }
+	};
+	assert.equal(appliedImport.rollback(sanitizedImportKitchen).ok, true);
+
+	// Repeated mismatched rollback calls reuse cached sanitizedAppliedSnapshot and reject mutated state.
+	const mutatedImportKitchen = {
+		...sanitizedImportKitchen,
+		pantry: [{ id: 'p-1', name: 'salt', quantity: 1, unit: 'tsp', category: 'Pantry' }]
+	};
+	assert.deepEqual(appliedImport.rollback(mutatedImportKitchen), { ok: false });
+	assert.deepEqual(appliedImport.rollback(mutatedImportKitchen), { ok: false });
+
+	// Mutating applied.nextRecipes in place after save cannot poison the lazy sanitized snapshot.
+	appliedImport.nextRecipes[0].title = 'Mutated In Place';
+	assert.deepEqual(appliedImport.rollback({ ...kitchen, recipes: appliedImport.nextRecipes }), {
+		ok: false
+	});
+
+	// 2. applyGeneratedBatchSave: lazy fallback matches sanitized state and rejects mutations.
+	const batchKitchen = createNewUserState();
+	batchKitchen.preferences.diet = 'y'.repeat(250);
+	const staged = stageGeneratedRecipes([
+		makeRecipe('lazy-gen-1', { title: 'Lazy Gen Bowl', saved: false })
+	]);
+	const appliedBatch = applyGeneratedBatchSave(batchKitchen, staged, 'quick bowl');
+	assert.equal(appliedBatch.appliedSnapshot.includes('y'.repeat(250)), true);
+	const sanitizedBatchKitchen = sanitizeKitchenState({
+		...batchKitchen,
+		recipes: appliedBatch.nextRecipes
+	});
+	assert.equal(appliedBatch.rollback(sanitizedBatchKitchen).ok, true);
+	appliedBatch.nextRecipes[0].title = 'Mutated Batch In Place';
+	assert.deepEqual(appliedBatch.rollback({ ...batchKitchen, recipes: appliedBatch.nextRecipes }), {
+		ok: false
+	});
+
+	// 3. applyApprovedNutrition: removing duplicate deepClone keeps previousKitchen isolated and lazy rollback intact.
+	const nutKitchen = createNewUserState();
+	nutKitchen.preferences.diet = 'z'.repeat(250);
+	const targetId = nutKitchen.recipes[0].id;
+	const originalTitle = nutKitchen.recipes[0].title;
+	const originalCalories = nutKitchen.recipes[0].nutrition.calories;
+	const estimate: Recipe['nutrition'] = {
+		calories: 600,
+		fat: 20,
+		saturatedFat: 5,
+		sodium: 500,
+		carbs: 70,
+		fiber: 10,
+		sugar: 8,
+		protein: 30
+	};
+	const appliedNut = applyApprovedNutrition(nutKitchen, targetId, estimate);
+	assert.equal(appliedNut.appliedSnapshot.includes('z'.repeat(250)), true);
+	const sanitizedNutKitchen = sanitizeKitchenState({
+		...nutKitchen,
+		recipes: appliedNut.nextRecipes
+	});
+
+	// Mutating applied.nextRecipes and applied.updated does not corrupt previousKitchen restored on rollback.
+	appliedNut.updated.title = 'Mutated Updated';
+	appliedNut.nextRecipes[0].title = 'Mutated NextRecipes';
+	const restoredNut = appliedNut.rollback(sanitizedNutKitchen);
+	assert.equal(restoredNut.ok, true);
+	if (restoredNut.ok) {
+		assert.equal(restoredNut.kitchen.recipes[0].title, originalTitle);
+		assert.equal(restoredNut.kitchen.recipes[0].nutrition.calories, originalCalories);
+	}
+	assert.deepEqual(appliedNut.rollback({ ...nutKitchen, recipes: appliedNut.nextRecipes }), {
+		ok: false
+	});
 });

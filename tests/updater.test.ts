@@ -20,6 +20,7 @@ import { test } from 'node:test';
 import { isSeq, parseDocument } from 'yaml';
 
 const updaterScriptPath = resolve('deploy/skynet/update.sh');
+const updaterEntrypointPath = resolve('deploy/skynet/updater-entrypoint.sh');
 const updaterDockerfilePath = resolve('deploy/skynet/Dockerfile.updater');
 const realComposePath = resolve('compose.yml');
 const realOverridePath = resolve('deploy/skynet/compose.override.yml');
@@ -135,6 +136,9 @@ interface DockerSimState {
 	imageInspectSequenceMap?: Record<string, ContainerInspectSnapshot[]>;
 	nextBuildImage: string;
 	failBuild: boolean;
+	failBuildCount?: number;
+	failBuildStderr?: string;
+	failBuildExitCode?: number;
 	failUpCount: number;
 	failRollbackHealthCount: number;
 	failRollbackTag: boolean;
@@ -189,6 +193,11 @@ async function createHarness(): Promise<Harness> {
 	copyFileSync(realComposePath, join(workRepoDir, 'compose.yml'));
 	copyFileSync(realOverridePath, join(workRepoDir, 'deploy', 'skynet', 'compose.override.yml'));
 	copyFileSync(updaterDockerfilePath, join(workRepoDir, 'deploy', 'skynet', 'Dockerfile.updater'));
+	copyFileSync(
+		updaterEntrypointPath,
+		join(workRepoDir, 'deploy', 'skynet', 'updater-entrypoint.sh')
+	);
+	chmodSync(join(workRepoDir, 'deploy', 'skynet', 'updater-entrypoint.sh'), 0o755);
 	copyFileSync(updaterScriptPath, join(workRepoDir, 'deploy', 'skynet', 'update.sh'));
 	chmodSync(join(workRepoDir, 'deploy', 'skynet', 'update.sh'), 0o755);
 	writeFileSync(join(workRepoDir, 'version.txt'), 'v1\n');
@@ -375,9 +384,19 @@ if (args[0] === 'compose') {
 		process.exit(0);
 	}
 	if (args.includes('build')) {
+		const buildStderr =
+			typeof state.failBuildStderr === 'string' ? state.failBuildStderr : 'docker build failed\\n';
+		const buildExitCode =
+			typeof state.failBuildExitCode === 'number' ? state.failBuildExitCode : 1;
 		if (state.failBuild) {
-			process.stderr.write('docker build failed\\n');
-			process.exit(1);
+			process.stderr.write(buildStderr);
+			process.exit(buildExitCode);
+		}
+		if (state.failBuildCount > 0) {
+			state.failBuildCount -= 1;
+			saveState();
+			process.stderr.write(buildStderr);
+			process.exit(buildExitCode);
 		}
 		state.tags['flavorithm:local'] = state.nextBuildImage;
 		saveState();
@@ -1188,6 +1207,11 @@ test('resets /app to deployed_sha before rollback when compose.override.yml is i
 		assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), initialSha);
 		assert.deepEqual(h.readDeployedState(), { sha: initialSha, image: initialImage });
 		assert.equal(readFileSync(join(h.stateDir, 'failed-sha'), 'utf8').trim(), brokenComposeSha);
+		assert.equal(
+			statSync(join(h.stateDir, 'failed-sha')).mode & 0o777,
+			0o644,
+			'failed-sha must be written with mode 0644'
+		);
 
 		const entries = h
 			.readDockerLog()
@@ -1283,6 +1307,11 @@ test('preserves deployed-state image when Poll 1 rollback fails and retries reco
 			'failed-sha must not be recorded before verified rollback'
 		);
 		assert.equal(readFileSync(join(h.stateDir, 'rollback-pending'), 'utf8').trim(), brokenSha);
+		assert.equal(
+			statSync(join(h.stateDir, 'rollback-pending')).mode & 0o777,
+			0o644,
+			'rollback-pending must be written with mode 0644'
+		);
 
 		// Poll 2: retries restoring deployed_sha without rebuilding or calling GitHub API
 		const requestsBeforePoll2 = h.requests.length;
@@ -1338,6 +1367,11 @@ test('writes deployed SHA and image atomically, treats rollback docker tag as no
 		assert.equal(deployNonFatalTag.code, 0, deployNonFatalTag.stderr);
 		assert.match(deployNonFatalTag.stdout, /Flavorithm updated successfully/);
 		assert.deepEqual(h.readDeployedState(), { sha: sha2, image: image2 });
+		assert.equal(
+			statSync(join(h.stateDir, 'deployed-state')).mode & 0o777,
+			0o644,
+			'deployed-state must be written with mode 0644'
+		);
 		assert.equal(existsSync(join(h.stateDir, 'rollback-pending')), false);
 		assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
 
@@ -1782,11 +1816,21 @@ test('bakes updater tools in Dockerfile.updater, configures Dependabot, and hard
 	);
 	assert.match(
 		dockerfileUpdater,
-		/\bapk add --no-cache\b[^\n]*\bgit\b[^\n]*\bcurl\b[^\n]*\bjq\b/,
-		'Dockerfile.updater must install git, curl, and jq at build time'
+		/\bapk add --no-cache\b[^\n]*\bgit\b[^\n]*\bcurl\b[^\n]*\bjq\b[^\n]*\bsetpriv\b/,
+		'Dockerfile.updater must install git, curl, jq, and setpriv at build time'
 	);
-	assert.match(dockerfileUpdater, /mkdir -p \/root\/\.docker/);
-	assert.match(dockerfileUpdater, /chmod 0?700 \/root\/\.docker/);
+	assert.match(dockerfileUpdater, /\bHOME=\/tmp\b/);
+	assert.match(dockerfileUpdater, /\bDOCKER_CONFIG=\/tmp\/\.docker\b/);
+	assert.match(
+		dockerfileUpdater,
+		/^COPY --chmod=0755 updater-entrypoint\.sh \/usr\/local\/bin\/updater-entrypoint\.sh$/m
+	);
+	assert.match(dockerfileUpdater, /^ENTRYPOINT \["\/usr\/local\/bin\/updater-entrypoint\.sh"\]$/m);
+	assert.doesNotMatch(dockerfileUpdater, /\/root\/\.docker/);
+
+	const entrypointScript = readFileSync(updaterEntrypointPath, 'utf8');
+	assert.match(entrypointScript, /find "\$dir" -xdev -depth -user 0 -exec chown -h/);
+	assert.match(entrypointScript, /setpriv[\s\S]*--inh-caps=-all/);
 
 	const updaterScript = readFileSync(updaterScriptPath, 'utf8');
 	assert.doesNotMatch(updaterScript, /\bapk\s+add\b/, 'update.sh must not run live apk add');
@@ -1904,10 +1948,14 @@ test('bakes updater tools in Dockerfile.updater, configures Dependabot, and hard
 		'flavorithm-updater must not interpolate FLAVORITHM_GITHUB_TOKEN or FLAVORITHM_UPDATE_* from .env'
 	);
 	assert.match(updaterBlock, /^\s*read_only:\s*true\s*$/m);
-	assert.match(updaterBlock, /^\s*-\s*\/tmp:rw,noexec,nosuid,size=32m\s*$/m);
-	assert.match(updaterBlock, /^\s*-\s*\/root\/\.docker:rw,noexec,nosuid,size=32m,mode=0700\s*$/m);
+	assert.match(updaterBlock, /^\s*-\s*\/tmp:rw,noexec,nosuid,size=32m,mode=1777\s*$/m);
+	assert.doesNotMatch(updaterBlock, /\/root\/\.docker/);
 	assert.match(updaterBlock, /^\s*cap_drop:\s*\n\s*-\s*ALL\s*$/m);
-	assert.match(updaterBlock, /^\s*cap_add:\s*\n\s*-\s*DAC_OVERRIDE\s*\n\s*-\s*FOWNER\s*$/m);
+	assert.match(
+		updaterBlock,
+		/^\s*cap_add:\s*\n\s*-\s*CHOWN\s*\n\s*-\s*SETGID\s*\n\s*-\s*SETUID\s*$/m
+	);
+	assert.doesNotMatch(updaterBlock, /\bDAC_OVERRIDE\b|\bFOWNER\b/);
 	assert.match(updaterBlock, /^\s*security_opt:\s*\n\s*-\s*no-new-privileges:true\s*$/m);
 	assert.match(updaterBlock, /^\s*pids_limit:\s*128\s*$/m);
 	assert.match(updaterBlock, /^\s*cpus:\s*2\s*$/m);
@@ -1916,6 +1964,8 @@ test('bakes updater tools in Dockerfile.updater, configures Dependabot, and hard
 	const deploymentDoc = readFileSync(dockerDeploymentDocPath, 'utf8');
 	assert.match(deploymentDoc, /`\.env\.updater`[^\n]*mode `0600`/);
 	assert.doesNotMatch(deploymentDoc, /`FLAVORITHM_GITHUB_TOKEN`\s+in\s+`\.env`/);
+	assert.match(deploymentDoc, /`deploy\/skynet\/updater-entrypoint\.sh`/);
+	assert.match(deploymentDoc, /`0644`/);
 
 	const composeCliProbe = spawnSync('docker', ['compose', 'version'], { encoding: 'utf8' });
 	if (composeCliProbe.status === 0) {
@@ -2424,5 +2474,802 @@ test('captures last 60 redacted crash log lines to stderr right before rollback 
 		);
 	} finally {
 		await h.cleanup();
+	}
+});
+
+test('updater container repairs legacy root files, drops privileges for updates and rollbacks, and preserves host git access', async (t) => {
+	const dockerProbe = spawnSync('docker', ['info'], { encoding: 'utf8' });
+	if (dockerProbe.status !== 0) {
+		t.skip('Docker daemon unavailable');
+		return;
+	}
+	const hostUid = process.getuid?.();
+	const hostGid = process.getgid?.();
+	if (hostUid === undefined || hostGid === undefined || hostUid === 0) {
+		t.skip('Requires non-root POSIX host user');
+		return;
+	}
+
+	const imageTag = 'flavorithm-updater:ci';
+	const buildRes = spawnSync(
+		'docker',
+		['build', '--file', updaterDockerfilePath, '--tag', imageTag, resolve('deploy/skynet')],
+		{ encoding: 'utf8' }
+	);
+	assert.equal(buildRes.status, 0, buildRes.stderr);
+
+	const workDir = mkdtempSync(join(tmpdir(), 'flavorithm-updater-docker-'));
+	const originDir = join(workDir, 'origin.git');
+	const seedDir = join(workDir, 'seed');
+	const appDir = join(workDir, 'app');
+	const stateDir = join(workDir, 'state');
+	const mockBinDir = join(workDir, 'mock-bin');
+	const mockStateDir = join(workDir, 'mock-state');
+
+	let activeTargetSha = '';
+	const server = createServer((req, res) => {
+		const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+		if (
+			url.pathname === '/repos/sgerner/flavorithm/actions/runs' &&
+			url.searchParams.get('head_sha') === activeTargetSha &&
+			url.searchParams.get('event') === 'push' &&
+			url.searchParams.get('branch') === 'main'
+		) {
+			res.writeHead(200, { 'content-type': 'application/json' });
+			res.end(
+				JSON.stringify({
+					total_count: 2,
+					workflow_runs: [
+						makeWorkflowRun(activeTargetSha, 'CI'),
+						makeWorkflowRun(activeTargetSha, 'Security')
+					]
+				})
+			);
+			return;
+		}
+		res.writeHead(404);
+		res.end('not found');
+	});
+
+	await new Promise<void>((resolveListen) => {
+		server.listen(0, '127.0.0.1', () => resolveListen());
+	});
+	const address = server.address();
+	assert.ok(address && typeof address === 'object');
+	const apiPort = address.port;
+
+	const runContainer = (args: string[]) =>
+		new Promise<{ code: number | null; stdout: string; stderr: string }>((resolveRun, reject) => {
+			const child = spawn('docker', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+			let stdout = '';
+			let stderr = '';
+			child.stdout.on('data', (chunk) => {
+				stdout += chunk.toString();
+			});
+			child.stderr.on('data', (chunk) => {
+				stderr += chunk.toString();
+			});
+			child.on('error', reject);
+			child.on('close', (code) => resolveRun({ code, stdout, stderr }));
+		});
+
+	const collectRootOwnedPaths = (dir: string): string[] => {
+		const found: string[] = [];
+		const stack = [dir];
+		while (stack.length > 0) {
+			const current = stack.pop()!;
+			const st = statSync(current);
+			if (st.uid === 0) {
+				found.push(current);
+			}
+			if (st.isDirectory()) {
+				for (const entry of readdirSync(current)) {
+					stack.push(join(current, entry));
+				}
+			}
+		}
+		return found;
+	};
+
+	try {
+		mkdirSync(originDir, { recursive: true });
+		mkdirSync(join(seedDir, 'deploy', 'skynet'), { recursive: true });
+		mkdirSync(stateDir, { recursive: true });
+		mkdirSync(mockBinDir, { recursive: true });
+		mkdirSync(mockStateDir, { recursive: true });
+
+		git(originDir, ['init', '--bare', '--initial-branch=main']);
+		git(seedDir, ['init', '--initial-branch=main']);
+		copyFileSync(realComposePath, join(seedDir, 'compose.yml'));
+		copyFileSync(realOverridePath, join(seedDir, 'deploy', 'skynet', 'compose.override.yml'));
+		copyFileSync(updaterDockerfilePath, join(seedDir, 'deploy', 'skynet', 'Dockerfile.updater'));
+		copyFileSync(updaterEntrypointPath, join(seedDir, 'deploy', 'skynet', 'updater-entrypoint.sh'));
+		chmodSync(join(seedDir, 'deploy', 'skynet', 'updater-entrypoint.sh'), 0o755);
+		copyFileSync(updaterScriptPath, join(seedDir, 'deploy', 'skynet', 'update.sh'));
+		chmodSync(join(seedDir, 'deploy', 'skynet', 'update.sh'), 0o755);
+		writeFileSync(join(seedDir, 'release.txt'), 'v1\n');
+		git(seedDir, ['add', '.']);
+		git(seedDir, ['commit', '-m', 'Initial release']);
+		const initialSha = git(seedDir, ['rev-parse', 'HEAD']);
+		git(seedDir, ['push', originDir, 'HEAD:refs/heads/main']);
+
+		git(workDir, ['clone', originDir, appDir]);
+		writeFileSync(join(appDir, '.env'), 'ORIGIN=https://eat.flavorithm.test\n');
+
+		const initialImage = 'sha256:1111111111111111111111111111111111111111111111111111111111111111';
+		const healthyImage = 'sha256:2222222222222222222222222222222222222222222222222222222222222222';
+		const brokenImage = 'sha256:3333333333333333333333333333333333333333333333333333333333333333';
+
+		writeFileSync(join(mockStateDir, 'current-image'), `${initialImage}\n`);
+		writeFileSync(join(mockStateDir, 'health'), 'healthy\n');
+
+		const mockDockerScript = `#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> /mock-state/docker.log
+find_compose_subcmd() {
+	shift
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+			-p|-f|--project-name|--file|--env-file|--profile|--project-directory)
+				shift 2
+				;;
+			-*)
+				shift
+				;;
+			*)
+				printf '%s' "$1"
+				return 0
+				;;
+		esac
+	done
+	return 1
+}
+if [ "\${1:-}" = "compose" ]; then
+	subcmd="$(find_compose_subcmd "$@" || true)"
+	case "$subcmd" in
+		config)
+			exec /usr/local/bin/docker "$@"
+			;;
+		build)
+			exit 0
+			;;
+		up)
+			if [ -f /mock-state/rollback-next ]; then
+				cp /mock-state/rollback-image /mock-state/current-image
+				printf 'healthy\\n' > /mock-state/health
+				rm -f /mock-state/rollback-next
+			else
+				printf '%s\\n' "$MOCK_NEXT_IMAGE" > /mock-state/current-image
+				printf '%s\\n' "$MOCK_NEXT_HEALTH" > /mock-state/health
+			fi
+			exit 0
+			;;
+		*)
+			printf 'unexpected docker compose invocation: %s\\n' "$*" >&2
+			exit 1
+			;;
+	esac
+fi
+case "\${1:-}" in
+	inspect)
+		case "\${3:-}" in
+			*Health*)
+				health="$(cat /mock-state/health)"
+				printf 'running|%s\\n' "$health"
+				;;
+			*Image*)
+				cat /mock-state/current-image
+				;;
+			*)
+				exit 1
+				;;
+		esac
+		;;
+	tag)
+		if [ "\${2:-}" = "flavorithm:rollback" ] && [ "\${3:-}" = "flavorithm:local" ]; then
+			touch /mock-state/rollback-next
+		elif [ "\${3:-}" = "flavorithm:rollback" ]; then
+			printf '%s\\n' "\${2:-}" > /mock-state/rollback-image
+		fi
+		exit 0
+		;;
+	logs)
+		printf 'mock container logs\\n'
+		exit 0
+		;;
+	*)
+		printf 'unexpected docker invocation: %s\\n' "$*" >&2
+		exit 1
+		;;
+esac
+`;
+		writeFileSync(join(mockBinDir, 'docker'), mockDockerScript);
+		chmodSync(join(mockBinDir, 'docker'), 0o755);
+
+		// Seed legacy root-owned (0:0) files and nested 0700 directories under /state and /app
+		const seedLegacy = await runContainer([
+			'run',
+			'--rm',
+			'--entrypoint',
+			'/bin/sh',
+			'-v',
+			`${appDir}:/app`,
+			'-v',
+			`${stateDir}:/state`,
+			imageTag,
+			'-eu',
+			'-c',
+			[
+				`printf '%s\\n%s\\n' '${initialSha}' '${initialImage}' > /state/deployed-state`,
+				'chmod 0600 /state/deployed-state',
+				'mkdir -p /state/legacy-root-dir /app/legacy-root-dir',
+				'printf "legacy\\n" > /state/legacy-root-dir/nested',
+				'printf "legacy\\n" > /app/legacy-root-dir/nested',
+				'printf "legacy\\n" > /app/.git/legacy-root-marker',
+				'chmod 0600 /state/legacy-root-dir/nested /app/legacy-root-dir/nested /app/.git/legacy-root-marker',
+				'chmod 0700 /state/legacy-root-dir /app/legacy-root-dir'
+			].join(' && ')
+		]);
+		assert.equal(seedLegacy.code, 0, seedLegacy.stderr);
+		assert.equal(statSync(join(stateDir, 'deployed-state')).uid, 0);
+
+		const runUpdaterInContainer = (nextImage: string, nextHealth: string) =>
+			runContainer([
+				'run',
+				'--rm',
+				'--init',
+				'--network',
+				'host',
+				'--read-only',
+				'--tmpfs',
+				'/tmp:rw,noexec,nosuid,size=32m,mode=1777',
+				'--cap-drop',
+				'ALL',
+				'--cap-add',
+				'CHOWN',
+				'--cap-add',
+				'SETGID',
+				'--cap-add',
+				'SETUID',
+				'--security-opt',
+				'no-new-privileges:true',
+				'-w',
+				'/app',
+				'-v',
+				`${appDir}:/app`,
+				'-v',
+				`${stateDir}:/state`,
+				'-v',
+				`${originDir}:/origin.git:ro`,
+				'-v',
+				`${mockBinDir}:/mock-bin:ro`,
+				'-v',
+				`${mockStateDir}:/mock-state`,
+				'-e',
+				'PATH=/mock-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+				'-e',
+				`MOCK_NEXT_IMAGE=${nextImage}`,
+				'-e',
+				`MOCK_NEXT_HEALTH=${nextHealth}`,
+				'-e',
+				'FLAVORITHM_UPDATE_INTERVAL_SECONDS=0',
+				'-e',
+				'FLAVORITHM_UPDATE_COMMAND_TIMEOUT_SECONDS=30',
+				'-e',
+				'FLAVORITHM_UPDATE_BRANCH=main',
+				'-e',
+				'FLAVORITHM_UPDATE_REPO_URL=https://github.com/sgerner/flavorithm.git',
+				'-e',
+				`FLAVORITHM_GITHUB_API_URL=http://127.0.0.1:${apiPort}`,
+				'-e',
+				'FLAVORITHM_HEALTH_MAX_ATTEMPTS=2',
+				'-e',
+				'FLAVORITHM_HEALTH_INTERVAL_SECONDS=0',
+				'-e',
+				'FLAVORITHM_UPDATE_MAX_POLLS=1',
+				'-e',
+				'GIT_CONFIG_COUNT=2',
+				'-e',
+				'GIT_CONFIG_KEY_0=url./origin.git.insteadOf',
+				'-e',
+				'GIT_CONFIG_VALUE_0=https://github.com/sgerner/flavorithm.git',
+				'-e',
+				'GIT_CONFIG_KEY_1=safe.directory',
+				'-e',
+				'GIT_CONFIG_VALUE_1=/origin.git',
+				imageTag,
+				'/bin/sh',
+				'/app/deploy/skynet/update.sh'
+			]);
+
+		// Part 1: Repair legacy 0:0 files/dirs and deploy a healthy commit as the host owner
+		writeFileSync(join(seedDir, 'release.txt'), 'v2\n');
+		git(seedDir, ['add', 'release.txt']);
+		git(seedDir, ['commit', '-m', 'Healthy v2']);
+		const targetSha = git(seedDir, ['rev-parse', 'HEAD']);
+		git(seedDir, ['push', originDir, 'HEAD:refs/heads/main']);
+		activeTargetSha = targetSha;
+
+		const updateRes = await runUpdaterInContainer(healthyImage, 'healthy');
+		assert.equal(updateRes.code, 0, `${updateRes.stdout}\n${updateRes.stderr}`);
+		assert.match(
+			updateRes.stdout,
+			new RegExp(`Flavorithm updated successfully \\(${targetSha}\\)`)
+		);
+		assert.deepEqual(collectRootOwnedPaths(appDir), []);
+		assert.deepEqual(collectRootOwnedPaths(stateDir), []);
+		assert.equal(statSync(join(stateDir, 'deployed-state')).uid, hostUid);
+		assert.equal(statSync(join(stateDir, 'deployed-state')).gid, hostGid);
+		assert.equal(statSync(join(stateDir, 'deployed-state')).mode & 0o777, 0o644);
+		assert.equal(
+			readFileSync(join(stateDir, 'deployed-state'), 'utf8'),
+			`${targetSha}\n${healthyImage}\n`
+		);
+		assert.equal(statSync(join(stateDir, 'legacy-root-dir', 'nested')).uid, hostUid);
+		assert.equal(statSync(join(appDir, 'legacy-root-dir', 'nested')).uid, hostUid);
+		assert.equal(git(appDir, ['rev-parse', 'HEAD']), targetSha);
+		git(appDir, ['fetch', '--no-tags', originDir, 'main']);
+
+		// Part 2: Roll back an unhealthy commit as the host owner and verify 0644 failed-sha + host git access
+		writeFileSync(join(seedDir, 'release.txt'), 'v3-broken\n');
+		git(seedDir, ['add', 'release.txt']);
+		git(seedDir, ['commit', '-m', 'Unhealthy v3']);
+		const brokenSha = git(seedDir, ['rev-parse', 'HEAD']);
+		git(seedDir, ['push', originDir, 'HEAD:refs/heads/main']);
+		activeTargetSha = brokenSha;
+
+		const rollbackRes = await runUpdaterInContainer(brokenImage, 'unhealthy');
+		assert.equal(rollbackRes.code, 0, `${rollbackRes.stdout}\n${rollbackRes.stderr}`);
+		assert.match(rollbackRes.stdout, new RegExp(`Rollback to ${targetSha} succeeded`));
+		assert.deepEqual(collectRootOwnedPaths(appDir), []);
+		assert.deepEqual(collectRootOwnedPaths(stateDir), []);
+		assert.equal(statSync(join(stateDir, 'failed-sha')).uid, hostUid);
+		assert.equal(statSync(join(stateDir, 'failed-sha')).mode & 0o777, 0o644);
+		assert.equal(readFileSync(join(stateDir, 'failed-sha'), 'utf8').trim(), brokenSha);
+		assert.equal(git(appDir, ['rev-parse', 'HEAD']), targetSha);
+		git(appDir, ['fetch', '--no-tags', originDir, 'main']);
+	} finally {
+		await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+		// Non-root host cleanup must succeed without a root helper container
+		rmSync(workDir, { recursive: true, force: true });
+	}
+});
+
+test('retries transient image build errors within the same poll and redacts configured secrets from failed build stderr under isolated tools', async () => {
+	const h = await createHarness();
+	try {
+		const nextImage = 'sha256:3030303030303030303030303030303030303030303030303030303030303030';
+		const ghToken = 'tok-build-gh-secret';
+		const proxySecret = 'ref-build-proxy-secret';
+		writeFileSync(
+			join(h.appDir, '.env'),
+			`ORIGIN=https://eat.flavorithm.test\nFLAVORITHM_PROXY_SHARED_SECRET=${proxySecret}\n`
+		);
+
+		h.writeDockerState({
+			nextBuildImage: nextImage,
+			failBuildCount: 2,
+			failBuildStderr: `ERROR: failed to solve: 503 Service Unavailable while pulling registry token=${ghToken} proxy=${proxySecret}\n`
+		});
+
+		const candidateSha = h.commitAndPush(
+			{ 'version.txt': 'v2-transient-retry\n' },
+			'Transient retry'
+		);
+		h.passWorkflowGates(candidateSha);
+		h.clearDockerLog();
+
+		const res = await h.runUpdater({
+			useIsolatedTools: true,
+			env: {
+				FLAVORITHM_GITHUB_TOKEN: ghToken,
+				FLAVORITHM_UPDATE_BUILD_MAX_RETRIES: '3',
+				FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '0',
+				FLAVORITHM_UPDATE_BUILD_MAX_RETRY_DELAY_SECONDS: '0',
+				FLAVORITHM_UPDATE_BUILD_MAX_TOTAL_RETRY_DELAY_SECONDS: '0'
+			}
+		});
+		assert.equal(res.code, 0, res.stderr);
+		assert.match(
+			res.stdout,
+			/Image build failed transiently \(exit 1\); retrying in 0s \(retry 1\/3\)/
+		);
+		assert.match(
+			res.stdout,
+			/Image build failed transiently \(exit 1\); retrying in 0s \(retry 2\/3\)/
+		);
+		assert.match(res.stdout, /Flavorithm updated successfully/);
+
+		assert.equal(res.stderr.includes(ghToken), false, 'Expected FLAVORITHM_GITHUB_TOKEN redacted');
+		assert.equal(
+			res.stderr.includes(proxySecret),
+			false,
+			'Expected FLAVORITHM_PROXY_SHARED_SECRET redacted'
+		);
+		assert.match(res.stderr, /token=\[redacted\] proxy=\[redacted\]/);
+
+		assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), candidateSha);
+		assert.deepEqual(h.readDeployedState(), { sha: candidateSha, image: nextImage });
+		assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
+		assert.equal(existsSync(join(h.stateDir, 'rollback-pending')), false);
+
+		const entries = h
+			.readDockerLog()
+			.map((line) => JSON.parse(line) as { args: string[]; appHead: string });
+		const buildCalls = entries.filter((e) => e.args[0] === 'compose' && e.args.includes('build'));
+		assert.equal(buildCalls.length, 3, 'Expected 2 failed build attempts plus 1 successful retry');
+		for (const call of buildCalls) {
+			assert.equal(call.args.includes('--pull'), true);
+			assert.equal(call.args.includes('flavorithm'), true);
+		}
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test('resets /app without recreating healthy container or recording failed-sha when transient build retries are exhausted, then recovers on next poll', async () => {
+	const h = await createHarness();
+	try {
+		const { sha: initialSha, image: initialImage } = h.readDeployedState();
+		const nextImage = 'sha256:4040404040404040404040404040404040404040404040404040404040404040';
+
+		h.writeDockerState({
+			nextBuildImage: nextImage,
+			failBuild: true,
+			failBuildStderr:
+				'ERROR: toomanyrequests: HTTP 429 Too Many Requests from registry-1.docker.io\n'
+		});
+
+		const candidateSha = h.commitAndPush(
+			{ 'version.txt': 'v2-multi-poll\n' },
+			'Multi-poll recovery'
+		);
+		h.passWorkflowGates(candidateSha);
+		h.clearDockerLog();
+
+		const poll1 = await h.runUpdater({
+			useIsolatedTools: true,
+			env: {
+				FLAVORITHM_UPDATE_BUILD_MAX_RETRIES: '1',
+				FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '0',
+				FLAVORITHM_UPDATE_BUILD_MAX_RETRY_DELAY_SECONDS: '0',
+				FLAVORITHM_UPDATE_BUILD_MAX_TOTAL_RETRY_DELAY_SECONDS: '0'
+			}
+		});
+		assert.equal(poll1.code, 0, poll1.stderr);
+		assert.match(poll1.stdout, /Image build failed transiently after 2 attempts/);
+		assert.match(poll1.stdout, /keeping healthy container running and retrying/);
+
+		assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), initialSha);
+		assert.deepEqual(h.readDeployedState(), { sha: initialSha, image: initialImage });
+		assert.equal(
+			existsSync(join(h.stateDir, 'failed-sha')),
+			false,
+			'Must not record failed-sha on exhausted transient build errors'
+		);
+		assert.equal(
+			existsSync(join(h.stateDir, 'rollback-pending')),
+			false,
+			'Must clear rollback-pending after clean /app reset'
+		);
+
+		const poll1Entries = h
+			.readDockerLog()
+			.map((line) => JSON.parse(line) as { args: string[]; appHead: string });
+		const poll1Builds = poll1Entries.filter(
+			(e) => e.args[0] === 'compose' && e.args.includes('build')
+		);
+		const poll1Ups = poll1Entries.filter((e) => e.args[0] === 'compose' && e.args.includes('up'));
+		assert.equal(poll1Builds.length, 2, 'Expected initial attempt + 1 retry');
+		assert.equal(
+			poll1Ups.length,
+			0,
+			'Must not recreate already-healthy container on transient build failure'
+		);
+
+		// Poll 2: upstream registry recovers
+		h.writeDockerState({ failBuild: false });
+		h.clearDockerLog();
+		const poll2 = await h.runUpdater({
+			useIsolatedTools: true,
+			env: {
+				FLAVORITHM_UPDATE_BUILD_MAX_RETRIES: '1',
+				FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '0'
+			}
+		});
+		assert.equal(poll2.code, 0, poll2.stderr);
+		assert.match(poll2.stdout, /Flavorithm updated successfully/);
+		assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), candidateSha);
+		assert.deepEqual(h.readDeployedState(), { sha: candidateSha, image: nextImage });
+		assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test('treats timeout exit codes 124 and 143 as transient, falls back to rollback when container is unhealthy, and clears rollback-pending when deployed_sha is empty', async () => {
+	const h = await createHarness();
+	try {
+		const { sha: initialSha, image: initialImage } = h.readDeployedState();
+		const candidateSha = h.commitAndPush({ 'version.txt': 'v2-timeout-cases\n' }, 'Timeout cases');
+		h.passWorkflowGates(candidateSha);
+
+		// Part A: GNU (124) and BusyBox (143) timeout exit codes with empty stderr are transient
+		for (const timeoutExitCode of [124, 143] as const) {
+			h.writeDockerState({
+				failBuild: true,
+				failBuildStderr: '',
+				failBuildExitCode: timeoutExitCode,
+				containerStatus: 'running',
+				containerHealth: 'healthy'
+			});
+			h.clearDockerLog();
+			const res = await h.runUpdater({
+				useIsolatedTools: true,
+				env: {
+					FLAVORITHM_UPDATE_BUILD_MAX_RETRIES: '1',
+					FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '0'
+				}
+			});
+			assert.equal(res.code, 0, res.stderr);
+			assert.match(res.stdout, new RegExp(`exit ${timeoutExitCode}`));
+			assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), initialSha);
+			assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
+			assert.equal(existsSync(join(h.stateDir, 'rollback-pending')), false);
+			const entries = h
+				.readDockerLog()
+				.map((line) => JSON.parse(line) as { args: string[]; appHead: string });
+			assert.equal(
+				entries.filter((e) => e.args[0] === 'compose' && e.args.includes('build')).length,
+				2,
+				`Expected retry on timeout exit ${timeoutExitCode}`
+			);
+			assert.equal(
+				entries.filter((e) => e.args[0] === 'compose' && e.args.includes('up')).length,
+				0,
+				`Expected no container recreation when healthy on timeout exit ${timeoutExitCode}`
+			);
+		}
+
+		// Part B: If container is not healthy after exhausted transient retries, fall back to rollback_to_deployed "" without writing failed-sha
+		h.writeDockerState({
+			failBuild: true,
+			failBuildStderr: 'npm error code ECONNRESET\n',
+			failBuildExitCode: 1,
+			containerStatus: 'running',
+			containerHealth: 'unhealthy'
+		});
+		h.clearDockerLog();
+		const unhealthyRes = await h.runUpdater({
+			useIsolatedTools: true,
+			env: {
+				FLAVORITHM_UPDATE_BUILD_MAX_RETRIES: '0',
+				FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '0'
+			}
+		});
+		assert.equal(unhealthyRes.code, 0, unhealthyRes.stderr);
+		assert.match(unhealthyRes.stdout, /not healthy.*falling back to rollback/);
+		assert.match(unhealthyRes.stdout, /Rollback to .* succeeded/);
+		assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), initialSha);
+		assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
+		assert.equal(existsSync(join(h.stateDir, 'rollback-pending')), false);
+		assert.equal(h.readDockerState().containerHealth, 'healthy');
+		assert.equal(h.readDockerState().containerImage, initialImage);
+
+		// Part C: When deployed_sha is empty, remove rollback-pending without resetting /app or writing failed-sha
+		rmSync(join(h.stateDir, 'deployed-state'), { force: true });
+		h.writeDockerState({
+			failBuild: true,
+			failBuildStderr: 'ERROR: 502 Bad Gateway\n',
+			failBuildExitCode: 1
+		});
+		const noDeployedRes = await h.runUpdater({
+			useIsolatedTools: true,
+			env: {
+				FLAVORITHM_UPDATE_BUILD_MAX_RETRIES: '0',
+				FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '0'
+			}
+		});
+		assert.equal(noDeployedRes.code, 0, noDeployedRes.stderr);
+		assert.match(noDeployedRes.stdout, /no valid deployed SHA; clearing pending rollback marker/);
+		assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), candidateSha);
+		assert.equal(existsSync(join(h.stateDir, 'rollback-pending')), false);
+		assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test('records failed-sha immediately without retrying on deterministic build errors, permanent 401/403/404 errors, and hex digests containing 429 or 5xx', async () => {
+	const cases = [
+		{
+			label: 'default deterministic failBuild',
+			stderr: undefined
+		},
+		{
+			label: 'permanent 401 unauthorized',
+			stderr: 'ERROR: failed to authorize: 401 Unauthorized\n'
+		},
+		{
+			label: 'permanent 403 forbidden',
+			stderr: 'ERROR: 403 Forbidden: pull access denied for flavorithm\n'
+		},
+		{
+			label: 'permanent 404 not found',
+			stderr: 'npm error 404 Not Found - GET https://registry.npmjs.org/missing-pkg\n'
+		},
+		{
+			label: 'hex digest containing 429 and 503',
+			stderr:
+				'ERROR: failed to solve: digest sha256:503429abcdef0123456789502429abcdef0123456789abcdef0123456789abcd compilation failed\n'
+		},
+		{
+			label: 'compiler line:col containing 512',
+			stderr: 'ERROR: src/routes/+page.svelte:512:4 Unexpected token during vite build\n'
+		},
+		{
+			label: 'compiler tuple containing (502, 4)',
+			stderr: 'ERROR: TypeScript syntax error at (502, 4) while compiling module\n'
+		},
+		{
+			label: 'duration containing 500 ms',
+			stderr: 'ERROR: vite build failed after 500 ms with non-zero exit code\n'
+		},
+		{
+			label: 'compiler line:col containing 404 and tuple (403, 4)',
+			stderr: 'ERROR: src/routes/+page.svelte:404:4 and (403, 4) failed in 401 ms\n'
+		}
+	] as const;
+
+	for (const testCase of cases) {
+		const h = await createHarness();
+		try {
+			const { sha: initialSha, image: initialImage } = h.readDeployedState();
+			const brokenSha = h.commitAndPush(
+				{ 'version.txt': `broken-${testCase.label}\n` },
+				`Broken build: ${testCase.label}`
+			);
+			h.passWorkflowGates(brokenSha);
+			h.writeDockerState({
+				failBuild: true,
+				failBuildStderr: testCase.stderr
+			});
+			h.clearDockerLog();
+
+			const res = await h.runUpdater({
+				useIsolatedTools: true,
+				env: {
+					FLAVORITHM_UPDATE_BUILD_MAX_RETRIES: '3',
+					FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '0'
+				}
+			});
+			assert.equal(res.code, 0, `${testCase.label}: ${res.stderr}`);
+			assert.match(res.stdout, /aborting without retry/);
+			assert.match(res.stdout, /Rollback to .* succeeded/);
+			assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), initialSha);
+			assert.deepEqual(h.readDeployedState(), { sha: initialSha, image: initialImage });
+			assert.equal(
+				readFileSync(join(h.stateDir, 'failed-sha'), 'utf8').trim(),
+				brokenSha,
+				`${testCase.label}: expected failed-sha to be recorded`
+			);
+			assert.equal(existsSync(join(h.stateDir, 'rollback-pending')), false);
+
+			const entries = h
+				.readDockerLog()
+				.map((line) => JSON.parse(line) as { args: string[]; appHead: string });
+			const buildCalls = entries.filter((e) => e.args[0] === 'compose' && e.args.includes('build'));
+			assert.equal(
+				buildCalls.length,
+				1,
+				`${testCase.label}: must not retry non-transient build error`
+			);
+		} finally {
+			await h.cleanup();
+		}
+	}
+});
+
+test('retries real HTTP 500/502/503/504/429 registry and gateway errors and normalizes leading-zero retry integers', async () => {
+	const transientCases = [
+		{
+			label: 'HTTP 500 status',
+			stderr: 'ERROR: failed to solve: received unexpected HTTP status: 500\n'
+		},
+		{
+			label: 'HTTP 502 status',
+			stderr: 'ERROR: failed to solve: received unexpected HTTP status: 502\n'
+		},
+		{
+			label: 'HTTP 503 registry status',
+			stderr:
+				'ERROR: unexpected status from GET request to https://registry-1.docker.io/v2/library/node/manifests/24: 503\n'
+		},
+		{
+			label: 'HTTP 504 gateway time-out',
+			stderr: 'ERROR: HTTP/1.1 504 Gateway Time-out\n'
+		},
+		{
+			label: 'HTTP/2 429 rate limit',
+			stderr: 'ERROR: HTTP/2 429 from registry-1.docker.io\n'
+		},
+		{
+			label: 'transient 503 alongside unrelated line:col 404 tuple',
+			stderr:
+				'WARN: check src/routes/+page.svelte:404:4 (403, 4) 401 ms\nERROR: failed to solve: received unexpected HTTP status: 503\n'
+		}
+	] as const;
+
+	for (const testCase of transientCases) {
+		const h = await createHarness();
+		try {
+			const nextImage = 'sha256:5050505050505050505050505050505050505050505050505050505050505050';
+			h.writeDockerState({
+				nextBuildImage: nextImage,
+				failBuildCount: 1,
+				failBuildStderr: testCase.stderr
+			});
+
+			const candidateSha = h.commitAndPush(
+				{ 'version.txt': `retry-${testCase.label}\n` },
+				`Retry: ${testCase.label}`
+			);
+			h.passWorkflowGates(candidateSha);
+			h.clearDockerLog();
+
+			const res = await h.runUpdater({
+				useIsolatedTools: true,
+				env: {
+					FLAVORITHM_UPDATE_BUILD_MAX_RETRIES: '08',
+					FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '00',
+					FLAVORITHM_UPDATE_BUILD_MAX_RETRY_DELAY_SECONDS: '09',
+					FLAVORITHM_UPDATE_BUILD_MAX_TOTAL_RETRY_DELAY_SECONDS: '09'
+				}
+			});
+			assert.equal(res.code, 0, `${testCase.label}: ${res.stderr}`);
+			assert.match(
+				res.stdout,
+				/Image build failed transiently \(exit 1\); retrying in 0s \(retry 1\/8\)/,
+				`${testCase.label}: expected leading-zero retry budget 08 to normalize to 8`
+			);
+			assert.match(res.stdout, /Flavorithm updated successfully/);
+			assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), candidateSha);
+			assert.deepEqual(h.readDeployedState(), { sha: candidateSha, image: nextImage });
+			assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
+			assert.equal(existsSync(join(h.stateDir, 'rollback-pending')), false);
+		} finally {
+			await h.cleanup();
+		}
+	}
+
+	// Verify 08/09 non-zero retry delays also evaluate safely in POSIX arithmetic without octal failure
+	const budgetHarness = await createHarness();
+	try {
+		const { sha: initialSha } = budgetHarness.readDeployedState();
+		const candidateSha = budgetHarness.commitAndPush(
+			{ 'version.txt': 'octal-budget-check\n' },
+			'Octal budget check'
+		);
+		budgetHarness.passWorkflowGates(candidateSha);
+		budgetHarness.writeDockerState({
+			failBuild: true,
+			failBuildStderr: 'ERROR: HTTP/2 503\n'
+		});
+
+		const res = await budgetHarness.runUpdater({
+			useIsolatedTools: true,
+			env: {
+				FLAVORITHM_UPDATE_BUILD_MAX_RETRIES: '09',
+				FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '08',
+				FLAVORITHM_UPDATE_BUILD_MAX_RETRY_DELAY_SECONDS: '09',
+				FLAVORITHM_UPDATE_BUILD_MAX_TOTAL_RETRY_DELAY_SECONDS: '00'
+			}
+		});
+		assert.equal(res.code, 0, res.stderr);
+		assert.match(res.stdout, /transient retry delay budget exhausted/);
+		assert.equal(git(budgetHarness.appDir, ['rev-parse', 'HEAD']), initialSha);
+		assert.equal(existsSync(join(budgetHarness.stateDir, 'failed-sha')), false);
+	} finally {
+		await budgetHarness.cleanup();
 	}
 });

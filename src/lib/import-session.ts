@@ -180,16 +180,125 @@ export function appendImportTranscript(existing: string, transcript: string): st
 	return [existing, transcript].filter(Boolean).join('\n').slice(0, MAX_IMPORT_TEXT_LENGTH);
 }
 
+// eslint-disable-next-line no-control-regex
+const JSON_ESCAPE_RE = /[\u0000-\u001f"\\\uD800-\uDFFF]/;
+const compareCodePoint = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+function serializeSnapshotValue(value: unknown, key: string | number): string | undefined {
+	if (value === null) return 'null';
+	let type = typeof value;
+	if (type === 'string') {
+		return JSON_ESCAPE_RE.test(value as string) ? JSON.stringify(value) : `"${value as string}"`;
+	}
+	if (type === 'number') {
+		return Number.isFinite(value as number) ? String(value) : 'null';
+	}
+	if (type === 'boolean') {
+		return value ? 'true' : 'false';
+	}
+	if (type !== 'object') {
+		return type === 'undefined' || type === 'function' || type === 'symbol'
+			? undefined
+			: JSON.stringify(value);
+	}
+	let current: unknown = value;
+	const toJson = (current as { toJSON?: unknown }).toJSON;
+	if (typeof toJson === 'function') {
+		current = toJson.call(current, typeof key === 'string' ? key : String(key));
+		if (current === null) return 'null';
+		type = typeof current;
+		if (type === 'string') {
+			return JSON_ESCAPE_RE.test(current as string)
+				? JSON.stringify(current)
+				: `"${current as string}"`;
+		}
+		if (type === 'number') {
+			return Number.isFinite(current as number) ? String(current) : 'null';
+		}
+		if (type === 'boolean') {
+			return current ? 'true' : 'false';
+		}
+		if (type !== 'object') {
+			return type === 'undefined' || type === 'function' || type === 'symbol'
+				? undefined
+				: JSON.stringify(current);
+		}
+	}
+	if (Array.isArray(current)) {
+		const len = current.length;
+		if (len === 0) return '[]';
+		let result = '[';
+		for (let i = 0; i < len; i++) {
+			if (i > 0) result += ',';
+			const serialized = serializeSnapshotValue(current[i], i);
+			result += serialized === undefined ? 'null' : serialized;
+		}
+		return result + ']';
+	}
+	if (
+		(current as object).constructor !== Object &&
+		(current instanceof String || current instanceof Number || current instanceof Boolean)
+	) {
+		return JSON.stringify(current);
+	}
+	const record = current as Record<string, unknown>;
+	const keys = Object.keys(record);
+	const len = keys.length;
+	if (len === 0) {
+		return key === 'ratings' ? undefined : '{}';
+	}
+	if (len <= 16) {
+		for (let i = 1; i < len; i++) {
+			const currentKey = keys[i];
+			let j = i - 1;
+			while (j >= 0 && keys[j] > currentKey) {
+				keys[j + 1] = keys[j];
+				j--;
+			}
+			keys[j + 1] = currentKey;
+		}
+	} else {
+		keys.sort(compareCodePoint);
+	}
+	let result = '{';
+	let hasEntry = false;
+	for (let i = 0; i < len; i++) {
+		const propKey = keys[i];
+		const propValue = record[propKey];
+		if (propValue === undefined) continue;
+		const serialized = serializeSnapshotValue(propValue, propKey);
+		if (serialized === undefined) continue;
+		if (hasEntry) result += ',';
+		result +=
+			(JSON_ESCAPE_RE.test(propKey) ? JSON.stringify(propKey) : `"${propKey}"`) + ':' + serialized;
+		hasEntry = true;
+	}
+	return result + '}';
+}
+
 export function stableKitchenSnapshot(value: unknown): string {
-	return JSON.stringify(value, (key, entry) => {
-		if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
-		if (key === 'ratings' && Object.keys(entry).length === 0) return undefined;
-		return Object.fromEntries(
-			Object.entries(entry)
-				.filter(([, item]) => item !== undefined)
-				.sort(([a], [b]) => a.localeCompare(b))
-		);
-	});
+	return serializeSnapshotValue(value, '') as string;
+}
+
+function createKitchenRollbackGuard(nextState: AppState): {
+	appliedSnapshot: string;
+	matches: (currentKitchen: AppState) => boolean;
+} {
+	const appliedSnapshot = stableKitchenSnapshot(nextState);
+	let sanitizedAppliedSnapshot: string | null = null;
+	return {
+		appliedSnapshot,
+		matches(currentKitchen: AppState) {
+			const currentSnapshot = stableKitchenSnapshot(currentKitchen);
+			if (currentSnapshot === appliedSnapshot) {
+				return true;
+			}
+			sanitizedAppliedSnapshot ??= stableKitchenSnapshot(
+				sanitizeKitchenState(JSON.parse(appliedSnapshot))
+			);
+			return currentSnapshot === sanitizedAppliedSnapshot;
+		}
+	};
 }
 
 function stableImportReplacementSnapshot(session: ImportSession): string {
@@ -334,16 +443,14 @@ export function applyImportedRecipeSave(
 	};
 	const nextRecipes = insertRecipes(kitchen.recipes, [saved]);
 	const nextState: AppState = { ...previousKitchen, recipes: nextRecipes };
-	const appliedSnapshot = stableKitchenSnapshot(nextState);
-	const sanitizedAppliedSnapshot = stableKitchenSnapshot(sanitizeKitchenState(nextState));
+	const guard = createKitchenRollbackGuard(nextState);
 	return {
 		saved,
 		nextRecipes,
 		nextSession: emptyImportSession(),
-		appliedSnapshot,
+		appliedSnapshot: guard.appliedSnapshot,
 		rollback(currentKitchen: AppState) {
-			const currentSnapshot = stableKitchenSnapshot(currentKitchen);
-			if (currentSnapshot !== appliedSnapshot && currentSnapshot !== sanitizedAppliedSnapshot) {
+			if (!guard.matches(currentKitchen)) {
 				return { ok: false };
 			}
 			return {
@@ -465,16 +572,14 @@ export function applyGeneratedBatchSave(
 	}));
 	const nextRecipes = insertRecipes(kitchen.recipes, savedRecipes);
 	const nextState: AppState = { ...previousKitchen, recipes: nextRecipes };
-	const appliedSnapshot = stableKitchenSnapshot(nextState);
-	const sanitizedAppliedSnapshot = stableKitchenSnapshot(sanitizeKitchenState(nextState));
+	const guard = createKitchenRollbackGuard(nextState);
 	return {
 		savedRecipes,
 		nextRecipes,
 		nextBatch: emptyGeneratedBatch(),
-		appliedSnapshot,
+		appliedSnapshot: guard.appliedSnapshot,
 		rollback(currentKitchen: AppState) {
-			const currentSnapshot = stableKitchenSnapshot(currentKitchen);
-			if (currentSnapshot !== appliedSnapshot && currentSnapshot !== sanitizedAppliedSnapshot) {
+			if (!guard.matches(currentKitchen)) {
 				return { ok: false };
 			}
 			return {
@@ -510,6 +615,7 @@ export function applyApprovedNutrition(
 	}
 	const previousKitchen = deepClone(kitchen);
 	let nextRecipes: Recipe[];
+	let updated: Recipe;
 	if (requested) {
 		const refreshed = applyNutritionRefresh(
 			deepClone(kitchen.recipes),
@@ -531,25 +637,24 @@ export function applyApprovedNutrition(
 			});
 		}
 		nextRecipes = refreshed.recipes;
+		updated = nextRecipes[targetIndex];
 	} else {
-		nextRecipes = deepClone(kitchen.recipes);
-		nextRecipes[targetIndex] = {
-			...nextRecipes[targetIndex],
+		updated = {
+			...deepClone(kitchen.recipes[targetIndex]),
 			nutrition: { ...validated },
 			nutritionStale: false
 		};
+		nextRecipes = kitchen.recipes.slice();
+		nextRecipes[targetIndex] = updated;
 	}
-	const updated = nextRecipes[targetIndex];
 	const nextState: AppState = { ...previousKitchen, recipes: nextRecipes };
-	const appliedSnapshot = stableKitchenSnapshot(nextState);
-	const sanitizedAppliedSnapshot = stableKitchenSnapshot(sanitizeKitchenState(nextState));
+	const guard = createKitchenRollbackGuard(nextState);
 	return {
 		updated: deepClone(updated),
 		nextRecipes,
-		appliedSnapshot,
+		appliedSnapshot: guard.appliedSnapshot,
 		rollback(currentKitchen: AppState) {
-			const currentSnapshot = stableKitchenSnapshot(currentKitchen);
-			if (currentSnapshot !== appliedSnapshot && currentSnapshot !== sanitizedAppliedSnapshot) {
+			if (!guard.matches(currentKitchen)) {
 				return { ok: false };
 			}
 			return {

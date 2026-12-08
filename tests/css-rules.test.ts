@@ -248,3 +248,30 @@ test('Skeleton theme parsing preserves properties after URL/semicolon comments a
 	assert.equal(fixtureMap.get('--color-surface-50'), 'oklch(97% 0.01 90deg)');
 	assert.equal(fixtureMap.has('--commented-only'), false);
 });
+
+test('src/routes/+page.svelte docks .week-servings-panel as a fixed bottom sheet on landscape phones', () => {
+	const pageSvelte = fs.readFileSync(path.join(process.cwd(), 'src/routes/+page.svelte'), 'utf8');
+	const rules = parseCssRules(extractSvelteStyle(pageSvelte));
+	const landscapeMedia = '@media (max-height: 500px) and (orientation: landscape)';
+
+	const panelRule = rules.find(
+		(rule) => rule.media === landscapeMedia && rule.selector === '.week-servings-panel'
+	);
+	assert.ok(panelRule, 'Expected .week-servings-panel rule inside landscape phone media query');
+	assert.equal(panelRule.declarations.get('position'), 'fixed');
+	assert.equal(panelRule.declarations.get('bottom'), '0');
+
+	const mainContentRule = rules.find(
+		(rule) =>
+			rule.media === landscapeMedia &&
+			rule.selector === ':global(.main-content:has(.week-servings-panel))'
+	);
+	assert.ok(
+		mainContentRule,
+		'Expected :global(.main-content:has(.week-servings-panel)) padding rule inside landscape phone media query'
+	);
+	assert.ok(
+		mainContentRule.declarations.get('padding-bottom'),
+		'Expected bottom clearance padding when .week-servings-panel is open on landscape phones'
+	);
+});
