@@ -743,12 +743,22 @@ function sanitizeDismissedShopping(value: unknown): AppState['dismissedShopping'
 	return Object.keys(scopes).length > 0 ? scopes : undefined;
 }
 
+const SANITIZED_KITCHEN_STATES = new WeakSet<AppState>();
+
+export function isSanitizedKitchenState(value: AppState): boolean {
+	return SANITIZED_KITCHEN_STATES.has(value);
+}
+
 /** Clamp a guest or client kitchen snapshot to match server persistence bounds. */
 export function sanitizeKitchenState(value: unknown): AppState {
-	if (!isRecord(value)) return createInitialState();
+	if (!isRecord(value)) {
+		const initial = createInitialState();
+		SANITIZED_KITCHEN_STATES.add(initial);
+		return initial;
+	}
 	const defaults = createInitialState();
 	const dismissedShopping = sanitizeDismissedShopping(value.dismissedShopping);
-	return {
+	const sanitized: AppState = {
 		pantry: sanitizePantry(value.pantry, defaults.pantry),
 		recipes: sanitizeRecipes(value.recipes, defaults.recipes),
 		meals: sanitizeMeals(value.meals, defaults.meals),
@@ -756,4 +766,6 @@ export function sanitizeKitchenState(value: unknown): AppState {
 		...(dismissedShopping !== undefined ? { dismissedShopping } : {}),
 		preferences: sanitizePreferences(value.preferences, defaultPreferences)
 	};
+	SANITIZED_KITCHEN_STATES.add(sanitized);
+	return sanitized;
 }

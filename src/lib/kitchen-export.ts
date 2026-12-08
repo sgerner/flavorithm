@@ -6,7 +6,7 @@ import {
 } from '#lib/cover-cache.ts';
 import { createNewUserState } from '#lib/data.ts';
 import { MAX_RECIPES } from '#lib/domain.ts';
-import { sanitizeKitchenState } from '#lib/guest-storage.ts';
+import { isSanitizedKitchenState, sanitizeKitchenState } from '#lib/guest-storage.ts';
 import {
 	IDENTITY_MISMATCH_CODE,
 	identityHeaders,
@@ -1118,6 +1118,7 @@ const SERVER_EXPORT_KEYS = new Set(['exportedAt', 'user', 'state', 'covers']);
 
 const WORST_CASE_IDENTITY_TOKEN = 'x'.repeat(100);
 const utf8Encoder = new TextEncoder();
+const VALIDATED_BACKUP_STATES = new WeakSet<AppState>();
 
 const STARTER_RECIPES_BY_ID: ReadonlyMap<string, Recipe> = new Map(
 	createNewUserState().recipes.map((recipe) => [recipe.id, structuredClone(recipe)])
@@ -1360,6 +1361,7 @@ export function parseKitchenBackupJson(rawJson: string): ParsedKitchenBackup {
 		format === 'kitchen-archive' ? sanitizeParsedQuarantinedEntries(parsed.quarantined) : [];
 	const detachedHouseholds =
 		format === 'kitchen-archive' ? sanitizeParsedDetachedHouseholds(parsed.detachedHouseholds) : [];
+	VALIDATED_BACKUP_STATES.add(stateValidation.state);
 	return {
 		ok: true,
 		format,
@@ -1493,10 +1495,25 @@ function refreshExistingShoppingScopes(state: AppState, now: Date): AppState {
 function mergeBackupIntoLiveKitchenDetailed(
 	currentState: AppState,
 	backupState: AppState,
-	options?: { now?: Date; refreshScopes?: boolean }
+	options?: {
+		now?: Date;
+		refreshScopes?: boolean;
+		sanitizeCurrent?: boolean;
+		sanitizeBackup?: boolean;
+	}
 ): { state: AppState; addedCounts: BackupImportItemCounts } {
-	const live = sanitizeKitchenState(currentState);
-	const backup = sanitizeKitchenState(backupState);
+	const live: AppState =
+		options?.sanitizeCurrent === false
+			? {
+					...currentState,
+					recipes: [...currentState.recipes],
+					pantry: currentState.pantry.map((item) => ({ ...item })),
+					meals: [...currentState.meals],
+					shopping: [...currentState.shopping]
+				}
+			: sanitizeKitchenState(currentState);
+	const backup =
+		options?.sanitizeBackup === false ? backupState : sanitizeKitchenState(backupState);
 
 	const addedCounts: BackupImportItemCounts = {
 		recipes: 0,
@@ -1640,7 +1657,9 @@ function foldDetachedHouseholdsIntoState(
 		if (!detachedState) continue;
 		const folded = mergeBackupIntoLiveKitchenDetailed(current, detachedState, {
 			now,
-			refreshScopes: false
+			refreshScopes: false,
+			sanitizeCurrent: false,
+			sanitizeBackup: false
 		});
 		current = folded.state;
 		recoveredCounts.recipes += folded.addedCounts.recipes;
@@ -1666,7 +1685,9 @@ export function prepareKitchenBackupImport(options: {
 }): PreparedKitchenBackupImport {
 	const { mode, currentState, backupState, detachedHouseholds, filename } = options;
 	const safeNow = options.now && Number.isFinite(options.now.getTime()) ? options.now : new Date();
-	const validatedBackup = validateStateBoundsAndSchema(backupState, 'backup');
+	const validatedBackup = VALIDATED_BACKUP_STATES.has(backupState)
+		? { ok: true as const, state: backupState }
+		: validateStateBoundsAndSchema(backupState, 'backup');
 	if (!validatedBackup.ok) return validatedBackup;
 
 	if (mode === 'replace') {
@@ -1702,13 +1723,15 @@ export function prepareKitchenBackupImport(options: {
 	const preservedPreferences = structuredClone(currentState.preferences);
 	const mergedPrimary = mergeBackupIntoLiveKitchenDetailed(currentState, validatedBackup.state, {
 		now: safeNow,
-		refreshScopes: false
+		refreshScopes: false,
+		sanitizeCurrent: !isSanitizedKitchenState(currentState),
+		sanitizeBackup: false
 	}).state;
 	const folded = foldDetachedHouseholdsIntoState(mergedPrimary, detachedHouseholds, safeNow);
 	const refreshed = refreshExistingShoppingScopes(folded.state, safeNow);
 	const mergedCandidate: AppState = {
 		...refreshed,
-		preferences: structuredClone(preservedPreferences)
+		preferences: preservedPreferences
 	};
 
 	const validated = validateStateBoundsAndSchema(mergedCandidate, 'merge');
@@ -1718,7 +1741,7 @@ export function prepareKitchenBackupImport(options: {
 
 	const mergedState: AppState = {
 		...validated.state,
-		preferences: structuredClone(preservedPreferences)
+		preferences: preservedPreferences
 	};
 	return {
 		ok: true,

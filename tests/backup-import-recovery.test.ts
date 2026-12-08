@@ -1361,3 +1361,83 @@ test('importing an archive exported via Back up my changes recovers detachedHous
 		harness.cleanup();
 	}
 });
+
+test('handleReplaceBackupInput followed by confirmBackupReplace validates once and isolates appliedKitchen from live mutations during Undo', async () => {
+	const { appStateSchema } = await import('../src/lib/state-schema.ts');
+	const originalSafeParse = appStateSchema.safeParse;
+	let safeParseCalls = 0;
+
+	const harness = await mountBackupPageHarness({
+		fetchImpl: async (input) => {
+			const url = String(input);
+			if (url.startsWith('/api/auth')) {
+				return Response.json({
+					user: null,
+					state: null,
+					etag: null,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+				return Response.json({ connected: false, accounts: [], providers: [] });
+			}
+			throw new Error(`Unexpected fetch: ${url}`);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		await flushAsync(40);
+		assert.equal(api.user, null);
+		// Ensure the live kitchen is populated so handleReplaceBackupInput stages confirmation.
+		api.kitchen.pantry = [
+			{ id: 'live-flour', name: 'All-purpose flour', quantity: 1, unit: 'bag', category: 'Baking' }
+		];
+
+		const replacementState = createNewUserState();
+		replacementState.pantry = [
+			{ id: 'imported-oats', name: 'Rolled oats', quantity: 2, unit: 'jar', category: 'Pantry' }
+		];
+		const archiveJson = JSON.stringify({
+			exportedAt: '2026-12-07T12:00:00.000Z',
+			source: 'guest',
+			hasPendingChanges: false,
+			state: replacementState
+		});
+
+		// Spy on appStateSchema.safeParse across both selection and confirmation.
+		appStateSchema.safeParse = ((...args: Parameters<typeof originalSafeParse>) => {
+			safeParseCalls += 1;
+			return originalSafeParse(...args);
+		}) as typeof appStateSchema.safeParse;
+
+		await api.handleReplaceBackupInput(makeFileInputEvent('flavorithm-kitchen.json', archiveJson));
+		assert.equal(api.backupImportError, '');
+		assert.notEqual(api.pendingBackupReplace, null);
+		assert.equal(safeParseCalls, 1);
+
+		await api.confirmBackupReplace();
+		assert.equal(api.backupImportError, '');
+		assert.equal(api.pendingBackupReplace, null);
+		assert.equal(safeParseCalls, 1);
+		assert.equal(api.kitchen.pantry[0]?.id, 'imported-oats');
+		assert.equal(api.kitchen.pantry[0]?.quantity, 2);
+
+		// Restore spy before checking Undo isolation.
+		appStateSchema.safeParse = originalSafeParse;
+
+		// Mutate the live imported pantry item: if appliedKitchen shared mutable references
+		// with live kitchen state, Undo would fail to detect the post-import edit and clobber it.
+		api.kitchen.pantry[0].quantity = 9;
+		assert.equal(runToastUndo(), true);
+		await flushAsync(20);
+		assert.match(statusStore.state.toast?.message ?? '', /kitchen changed again/i);
+		assert.equal(api.kitchen.pantry[0]?.id, 'imported-oats');
+		assert.equal(api.kitchen.pantry[0]?.quantity, 9);
+	} finally {
+		appStateSchema.safeParse = originalSafeParse;
+		harness.cleanup();
+	}
+});
