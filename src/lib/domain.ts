@@ -116,25 +116,25 @@ for (const alias of sortedUnitAliases) {
 	else unitAliasesByFirstChar.set(first, [alias]);
 }
 
-const unicodeFractions: Record<string, number> = {
-	'¼': 1 / 4,
-	'½': 1 / 2,
-	'¾': 3 / 4,
-	'⅐': 1 / 7,
-	'⅑': 1 / 9,
-	'⅒': 1 / 10,
-	'⅓': 1 / 3,
-	'⅔': 2 / 3,
-	'⅕': 1 / 5,
-	'⅖': 2 / 5,
-	'⅗': 3 / 5,
-	'⅘': 4 / 5,
-	'⅙': 1 / 6,
-	'⅚': 5 / 6,
-	'⅛': 1 / 8,
-	'⅜': 3 / 8,
-	'⅝': 5 / 8,
-	'⅞': 7 / 8
+export const UNICODE_VULGAR_FRACTIONS: Record<string, { value: number; ascii: string }> = {
+	'¼': { value: 1 / 4, ascii: '1/4' },
+	'½': { value: 1 / 2, ascii: '1/2' },
+	'¾': { value: 3 / 4, ascii: '3/4' },
+	'⅐': { value: 1 / 7, ascii: '1/7' },
+	'⅑': { value: 1 / 9, ascii: '1/9' },
+	'⅒': { value: 1 / 10, ascii: '1/10' },
+	'⅓': { value: 1 / 3, ascii: '1/3' },
+	'⅔': { value: 2 / 3, ascii: '2/3' },
+	'⅕': { value: 1 / 5, ascii: '1/5' },
+	'⅖': { value: 2 / 5, ascii: '2/5' },
+	'⅗': { value: 3 / 5, ascii: '3/5' },
+	'⅘': { value: 4 / 5, ascii: '4/5' },
+	'⅙': { value: 1 / 6, ascii: '1/6' },
+	'⅚': { value: 5 / 6, ascii: '5/6' },
+	'⅛': { value: 1 / 8, ascii: '1/8' },
+	'⅜': { value: 3 / 8, ascii: '3/8' },
+	'⅝': { value: 5 / 8, ascii: '5/8' },
+	'⅞': { value: 7 / 8, ascii: '7/8' }
 };
 
 export type ParsedIngredient = {
@@ -402,20 +402,23 @@ export function normalizeName(name: string): string {
 	return ingredientAliases[singular] ?? singular;
 }
 
-const UNIT_ANNOTATION_MODIFIER_WORDS = new Set([
-	...nonIdentityModifiers,
-	'washed',
-	'packed',
-	'firmly',
-	'lightly',
-	'loosely',
-	'tightly',
+export const SIZE_ADJECTIVE_UNITS = new Set(['small', 'medium', 'large']);
+export const UNIT_MODIFIER_ADVERBS = new Set(['firmly', 'lightly', 'loosely', 'tightly']);
+export const SHARED_UNIT_MODIFIER_PREFIXES = new Set([
 	'heaping',
 	'heaped',
-	'level',
-	'scant',
 	'rounded',
+	'scant',
+	'level',
 	'generous',
+	'packed'
+]);
+
+const UNIT_ANNOTATION_MODIFIER_WORDS = new Set([
+	...nonIdentityModifiers,
+	...UNIT_MODIFIER_ADVERBS,
+	...SHARED_UNIT_MODIFIER_PREFIXES,
+	'washed',
 	'melted',
 	'softened',
 	'sifted',
@@ -440,7 +443,7 @@ const UNIT_ANNOTATION_MODIFIER_WORDS = new Set([
 ]);
 UNIT_ANNOTATION_MODIFIER_WORDS.delete('baby');
 
-const SIZED_CONTAINER_BASES = new Set([
+export const SIZED_CONTAINER_BASES = new Set([
 	'can',
 	'cans',
 	'tin',
@@ -473,7 +476,7 @@ const SIZED_CONTAINER_BASES = new Set([
 
 const sortedSizedContainerBases = [...SIZED_CONTAINER_BASES].sort((a, b) => b.length - a.length);
 
-const MODIFIER_UNIT_ALIASES = new Set(['egg', 'eggs', 'whole', 'small', 'medium', 'large']);
+const MODIFIER_UNIT_ALIASES = new Set(['egg', 'eggs', 'whole', ...SIZE_ADJECTIVE_UNITS]);
 
 function singularizeCustomUnitBase(base: string): string {
 	const known = unitAliases[base];
@@ -1188,7 +1191,25 @@ const PREP_CUT_VERBS = new Set([
 	'quartered'
 ]);
 
-const PREP_VERBS = new Set([
+export const PREP_ADVERBS = new Set([
+	'finely',
+	'roughly',
+	'coarsely',
+	'thinly',
+	'thickly',
+	'freshly',
+	'lightly',
+	'well',
+	'very',
+	'gently',
+	'firmly',
+	'tightly',
+	'loosely',
+	'generously',
+	'slightly'
+]);
+
+export const SHARED_PREP_VERBS = new Set([
 	'chopped',
 	'diced',
 	'minced',
@@ -1209,6 +1230,7 @@ const PREP_VERBS = new Set([
 	'trimmed',
 	'rinsed',
 	'drained',
+	'pressed',
 	'melted',
 	'softened',
 	'beaten',
@@ -1228,19 +1250,27 @@ const PREP_VERBS = new Set([
 	'mashed',
 	'crumbled',
 	'pitted',
+	'stemmed',
 	'deveined',
 	'shelled',
 	'shucked',
 	'scrubbed',
 	'washed',
 	'soaked',
+	'dried',
+	'patted',
 	'blanched',
 	'steamed',
 	'cooked',
+	'uncooked',
 	'boiled',
 	'hard-boiled',
 	'soft-boiled',
 	'poached',
+	'simmered',
+	'browned',
+	'crisped',
+	'scalded',
 	'charred',
 	'bruised',
 	'smashed',
@@ -1248,40 +1278,36 @@ const PREP_VERBS = new Set([
 	'pounded',
 	'scored',
 	'packed',
-	'boneless',
-	'skinless',
-	'unsalted',
+	'unpacked',
+	'leveled',
+	'heaping',
+	'scant',
+	'squeezed',
 	'warm',
 	'lukewarm',
 	'cold',
-	'hot'
+	'hot',
+	'frozen',
+	'separated',
+	'reserved'
 ]);
+
+export const CUT_ATTRIBUTE_PREP_WORDS = new Set(['boneless', 'skinless', 'unsalted']);
+
+const PREP_VERBS = new Set([...SHARED_PREP_VERBS, ...CUT_ATTRIBUTE_PREP_WORDS]);
 
 const PREP_MODIFIERS = new Set([
 	'and',
 	'or',
 	'&',
-	'finely',
-	'roughly',
-	'coarsely',
-	'thinly',
-	'thickly',
-	'freshly',
-	'lightly',
-	'well',
-	'very',
+	...PREP_ADVERBS,
 	'extra',
-	'firmly',
-	'loosely',
-	'gently',
 	'lengthwise',
 	'crosswise',
 	'diagonally',
 	'horizontally',
 	'vertically',
-	'small',
-	'medium',
-	'large',
+	...SIZE_ADJECTIVE_UNITS,
 	'fine',
 	'coarse',
 	'thin',
@@ -1428,7 +1454,7 @@ function isPreparationClause(rawClause: string): boolean {
 	cleaned = cleaned.replace(/\s+/g, ' ');
 	if (!cleaned) return false;
 	const first = cleaned[0];
-	if (first === '[' || isAsciiDigit(first) || first in unicodeFractions) return false;
+	if (first === '[' || isAsciiDigit(first) || first in UNICODE_VULGAR_FRACTIONS) return false;
 
 	if (cleaned.startsWith('and ')) cleaned = cleaned.slice(4).trim();
 	else if (cleaned.startsWith('or ')) cleaned = cleaned.slice(3).trim();
@@ -1515,7 +1541,7 @@ function consumeSingleNumber(text: string): { value: number; length: number } | 
 	const mixedUnicode = /^(\d+)(?:\s+|-)?([¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])/.exec(text);
 	if (mixedUnicode) {
 		const whole = Number(mixedUnicode[1]);
-		const frac = unicodeFractions[mixedUnicode[2]] ?? 0;
+		const frac = UNICODE_VULGAR_FRACTIONS[mixedUnicode[2]]?.value ?? 0;
 		return { value: whole + frac, length: mixedUnicode[0].length };
 	}
 
@@ -1528,7 +1554,7 @@ function consumeSingleNumber(text: string): { value: number; length: number } | 
 
 	const singleUnicode = /^([¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])/.exec(text);
 	if (singleUnicode) {
-		const frac = unicodeFractions[singleUnicode[1]] ?? 0;
+		const frac = UNICODE_VULGAR_FRACTIONS[singleUnicode[1]]?.value ?? 0;
 		return { value: frac, length: singleUnicode[0].length };
 	}
 
@@ -1546,7 +1572,7 @@ function consumeSingleNumber(text: string): { value: number; length: number } | 
 function canStartQuantity(text: string): boolean {
 	if (!text) return false;
 	const first = text[0];
-	return isAsciiDigit(first) || first === '.' || first in unicodeFractions;
+	return isAsciiDigit(first) || first === '.' || first in UNICODE_VULGAR_FRACTIONS;
 }
 
 function parseLeadingQuantity(text: string): { quantity: number; rest: string } | undefined {
