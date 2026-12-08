@@ -18,6 +18,7 @@ import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
 import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
 import { RESET_TOKEN_SESSION_KEY } from '../src/lib/client-workflows.ts';
+import * as cookingSessionMod from '../src/lib/cooking-session.ts';
 import * as coverCacheMod from '../src/lib/cover-cache.ts';
 import * as coverSyncMod from '../src/lib/cover-sync.ts';
 import * as coverUploadMod from '../src/lib/cover-upload.ts';
@@ -263,6 +264,7 @@ function compileServerModule(
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
+		'#lib/cooking-session.ts': cookingSessionMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,
@@ -555,6 +557,7 @@ function mountClientPage(options: {
 		'#lib/discovery.ts': discoveryMod,
 		'#lib/recipe-collection.ts': recipeCollectionMod,
 		'#lib/recipe-detail.ts': recipeDetailMod,
+		'#lib/cooking-session.ts': cookingSessionMod,
 		'#lib/recipe-draft.ts': recipeDraftMod,
 		'#lib/recipe-subflows.ts': recipeSubflowsMod,
 		'#lib/recipe-scraper.ts': scraperMod,

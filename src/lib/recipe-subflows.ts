@@ -1,12 +1,16 @@
+import { reconcileCompletedSteps } from '#lib/cooking-session.ts';
 import { hasZeroNutrition } from '#lib/recipe-collection.ts';
 import { isValidServings } from '#lib/recipe-draft.ts';
 import type { AppState, Meal, Recipe } from '#lib/types.ts';
 import { resolveClosedDialog, type ResumeDialog } from '#lib/voice-config.ts';
 
+export type DetailReturnDialog = '' | 'search';
+
 export type RecipeSubflowReset = {
 	selectedId: null;
 	selectedMealId: null;
 	selectedMealServings: undefined;
+	detailReturnDialog: DetailReturnDialog;
 	editingRecipe: null;
 	editingRecipeMode: 'edit';
 	recipeToDeleteId: null;
@@ -61,11 +65,25 @@ export function clearRecipeSubflowState(): RecipeSubflowReset {
 		selectedId: null,
 		selectedMealId: null,
 		selectedMealServings: undefined,
+		detailReturnDialog: '',
 		editingRecipe: null,
 		editingRecipeMode: 'edit',
 		recipeToDeleteId: null,
 		plannedRecipeId: null
 	};
+}
+
+export function resolveClosedRecipeDetail(
+	detailReturnDialog: DetailReturnDialog,
+	hasSearchResults: boolean
+): {
+	detailReturnDialog: DetailReturnDialog;
+	modal: '' | 'search';
+} {
+	if (detailReturnDialog === 'search' && hasSearchResults) {
+		return { detailReturnDialog: '', modal: 'search' };
+	}
+	return { detailReturnDialog: '', modal: '' };
 }
 
 export function cloneRecipeDraft(recipe: Recipe): Recipe {
@@ -111,7 +129,8 @@ export function cancelEditSavedRecipe(selectedId: string | null): {
 export function applyEditedRecipe(
 	recipes: Recipe[],
 	selectedId: string | null,
-	updated: Recipe
+	updated: Recipe,
+	completedSteps?: readonly number[]
 ): {
 	recipes: Recipe[];
 	selectedId: string | null;
@@ -119,6 +138,7 @@ export function applyEditedRecipe(
 	editingRecipeMode: 'edit';
 	saved: Recipe | null;
 	nutritionNeedsRefresh: boolean;
+	completedSteps: number[];
 } {
 	const previous = recipes.find((item) => item.id === updated.id);
 	if (!previous) {
@@ -128,7 +148,8 @@ export function applyEditedRecipe(
 			editingRecipe: null,
 			editingRecipeMode: 'edit',
 			saved: null,
-			nutritionNeedsRefresh: false
+			nutritionNeedsRefresh: false,
+			completedSteps: completedSteps ? [...completedSteps] : []
 		};
 	}
 	const nutritionNeedsRefresh =
@@ -154,7 +175,8 @@ export function applyEditedRecipe(
 		editingRecipe: null,
 		editingRecipeMode: 'edit',
 		saved,
-		nutritionNeedsRefresh
+		nutritionNeedsRefresh,
+		completedSteps: reconcileCompletedSteps(previous.steps, saved.steps, completedSteps ?? [])
 	};
 }
 

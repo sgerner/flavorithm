@@ -5,6 +5,15 @@ import {
 } from '#lib/ai-connections.ts';
 import { createNewUserState, createUnhydratedState, defaultPreferences } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
+import {
+	clearSessionImportClip,
+	INCOMING_IMPORT_QUERY_PARAMS,
+	MAX_IMPORT_TEXT_LENGTH,
+	MAX_IMPORT_URL_LENGTH,
+	parseIncomingImportParams,
+	PENDING_IMPORT_CLIP_SESSION_KEY,
+	type IncomingImportClip
+} from '#lib/import-session.ts';
 import { clearSampleData, hasSampleData } from '#lib/kitchen-workflows.ts';
 import { canonicalEqual, mergeKitchenStates } from '#lib/offline-sync.ts';
 import type { AppState, Preferences, User } from '#lib/types.ts';
@@ -1063,6 +1072,86 @@ export function resolveInitialResetToken(options: {
 	}
 	const stored = readSessionResetToken(options.sessionStorage);
 	return { resetToken: stored, openResetModal: false };
+}
+
+export { clearSessionImportClip, PENDING_IMPORT_CLIP_SESSION_KEY };
+
+/** Store a pending external recipe clip in tab-scoped sessionStorage only (never localStorage). */
+export function persistSessionImportClip(
+	sessionStorage: Pick<Storage, 'setItem'> | null | undefined,
+	clip: IncomingImportClip
+): boolean {
+	if (!sessionStorage) return false;
+	const url = clip.url.trim();
+	const text = clip.text.trim().slice(0, MAX_IMPORT_TEXT_LENGTH);
+	if ((!url && !text) || url.length > MAX_IMPORT_URL_LENGTH) return false;
+	try {
+		sessionStorage.setItem(PENDING_IMPORT_CLIP_SESSION_KEY, JSON.stringify({ url, text }));
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** Read a pending external recipe clip from tab-scoped sessionStorage if valid. */
+export function readSessionImportClip(
+	sessionStorage: Pick<Storage, 'getItem'> | null | undefined
+): IncomingImportClip | null {
+	if (!sessionStorage) return null;
+	try {
+		const raw = sessionStorage.getItem(PENDING_IMPORT_CLIP_SESSION_KEY);
+		if (!raw) return null;
+		const parsed = JSON.parse(raw) as { url?: unknown; text?: unknown };
+		const url = typeof parsed?.url === 'string' ? parsed.url.trim() : '';
+		const text =
+			typeof parsed?.text === 'string' ? parsed.text.trim().slice(0, MAX_IMPORT_TEXT_LENGTH) : '';
+		if ((!url && !text) || url.length > MAX_IMPORT_URL_LENGTH) return null;
+		return { url, text };
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Resolve any incoming recipe clip from mount query parameters or tab-scoped sessionStorage.
+ * Query parameters take precedence and are persisted to sessionStorage so they survive auth redirects.
+ */
+export function resolveInitialImportClip(options: {
+	searchParams: URLSearchParams;
+	sessionStorage?: ResetTokenSessionStorage | null;
+}): { clip: IncomingImportClip | null; fromQuery: boolean; hadQueryParams: boolean } {
+	const hadQueryParams = INCOMING_IMPORT_QUERY_PARAMS.some((param) =>
+		options.searchParams.has(param)
+	);
+	const incoming = hadQueryParams ? parseIncomingImportParams(options.searchParams) : null;
+	if (incoming) {
+		persistSessionImportClip(options.sessionStorage, incoming);
+		return { clip: incoming, fromQuery: true, hadQueryParams };
+	}
+	const stored = readSessionImportClip(options.sessionStorage);
+	return { clip: stored, fromQuery: false, hadQueryParams };
+}
+
+/**
+ * Append a safe same-origin `returnTo` query parameter to a managed login URL when the current
+ * location has a non-root path, query string, or hash, preserving `/auth/login` verbatim at `/`.
+ */
+export function buildManagedLoginUrl(loginUrl: string, currentHref?: string): string {
+	const fallback = loginUrl || '/auth/login';
+	if (!currentHref) return fallback;
+	try {
+		const current = new URL(currentHref);
+		const returnTo = `${current.pathname}${current.search}${current.hash}`;
+		if (!returnTo || returnTo === '/') return fallback;
+		const target = new URL(fallback, current.origin);
+		if (target.origin !== current.origin || target.searchParams.has('returnTo')) {
+			return fallback;
+		}
+		target.searchParams.set('returnTo', returnTo);
+		return `${target.pathname}${target.search}${target.hash}`;
+	} catch {
+		return fallback;
+	}
 }
 
 /** True when a logout request failed because the network/server was unreachable rather than an HTTP response error. */

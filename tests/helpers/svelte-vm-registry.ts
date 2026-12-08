@@ -17,6 +17,7 @@ import * as butlerChatMod from '../../src/lib/butler-chat.ts';
 import * as butlerMod from '../../src/lib/butler.ts';
 import * as clientSyncMod from '../../src/lib/client-sync.ts';
 import * as clientWorkflowsMod from '../../src/lib/client-workflows.ts';
+import * as cookingSessionMod from '../../src/lib/cooking-session.ts';
 import * as coverCacheMod from '../../src/lib/cover-cache.ts';
 import * as coverSyncMod from '../../src/lib/cover-sync.ts';
 import * as coverUploadMod from '../../src/lib/cover-upload.ts';
@@ -440,6 +441,7 @@ export const PAGE_MODULE_SPECIFIERS = [
 	'#lib/butler.ts',
 	'#lib/client-sync.ts',
 	'#lib/client-workflows.ts',
+	'#lib/cooking-session.ts',
 	'#lib/cover-cache.ts',
 	'#lib/cover-sync.ts',
 	'#lib/cover-upload.ts',
@@ -509,6 +511,7 @@ export function createPageModulePreset(
 		'#lib/butler.ts': butlerMod,
 		'#lib/client-sync.ts': clientSyncMod,
 		'#lib/client-workflows.ts': clientWorkflowsMod,
+		'#lib/cooking-session.ts': cookingSessionMod,
 		'#lib/cover-cache.ts': coverCacheMod,
 		'#lib/cover-sync.ts': coverSyncMod,
 		'#lib/cover-upload.ts': coverUploadMod,
