@@ -37,7 +37,7 @@ import {
 	type PendingKitchen,
 	type QuarantinedJournalEntry
 } from '#lib/offline-sync.ts';
-import { appStateSchema } from '#lib/state-schema.ts';
+import { appStateSchema, MAX_MENUS } from '#lib/state-schema.ts';
 import type { AppState, Preferences, Recipe, User } from '#lib/types.ts';
 
 export { clearDetachedHouseholdRecovery, sanitizeKitchenState, type DetachedHouseholdRecovery };
@@ -185,7 +185,9 @@ function isValidAppState(value: unknown): value is AppState {
 		candidate.pantry.every(isRecordObject) &&
 		candidate.recipes.every(isRecordObject) &&
 		candidate.meals.every(isRecordObject) &&
-		candidate.shopping.every(isRecordObject)
+		candidate.shopping.every(isRecordObject) &&
+		(candidate.menus === undefined ||
+			(Array.isArray(candidate.menus) && candidate.menus.every(isRecordObject)))
 	);
 }
 
@@ -1234,6 +1236,13 @@ function validateStateBoundsAndSchema(
 			error: `${prefix} ${rawState.shopping.length.toLocaleString('en-US')} shopping items, exceeding the 1,000-item shopping limit.`
 		};
 	}
+	if (Array.isArray(rawState.menus) && rawState.menus.length > MAX_MENUS) {
+		return {
+			ok: false,
+			reason: 'oversized',
+			error: `${prefix} ${rawState.menus.length.toLocaleString('en-US')} saved menus, exceeding the ${MAX_MENUS}-menu limit.`
+		};
+	}
 	if (
 		isRecordObject(rawState.preferences) &&
 		typeof rawState.preferences.allergies === 'string' &&
@@ -1701,12 +1710,21 @@ function mergeBackupIntoLiveKitchenDetailed(
 		addedCounts.shopping += 1;
 	}
 
+	const menus = [...(live.menus ?? [])];
+	const menuIds = new Set(menus.map((menu) => menu.id));
+	for (const menu of backup.menus ?? []) {
+		if (menuIds.has(menu.id)) continue;
+		menus.push(menu);
+		menuIds.add(menu.id);
+	}
+
 	let merged: AppState = {
 		pantry,
 		recipes,
 		meals,
 		shopping,
 		...(live.dismissedShopping ? { dismissedShopping: live.dismissedShopping } : {}),
+		...(menus.length > 0 ? { menus } : {}),
 		preferences: live.preferences
 	};
 	if (options?.refreshScopes !== false) {
@@ -1737,6 +1755,9 @@ export function isPopulatedKitchenState(state: AppState): boolean {
 		return true;
 	}
 	if (state.dismissedShopping && Object.keys(state.dismissedShopping).length > 0) {
+		return true;
+	}
+	if ((state.menus?.length ?? 0) > 0) {
 		return true;
 	}
 	for (const recipe of state.recipes) {

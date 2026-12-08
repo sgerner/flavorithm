@@ -291,3 +291,79 @@ test('parseKitchenBackupJson preserves shopping and retired meal shopping notes 
 		'Whole peeled, DOP certified'
 	);
 });
+
+test('menus schema validates optional menus, fast-path parity, duplicate ids, and 50-menu / 42-item caps', () => {
+	const base = buildFullNormalizedState();
+	assert.equal(isStrictlyNormalizedKitchenState(base), true);
+
+	const withMenus: AppState = {
+		...base,
+		menus: [
+			{
+				id: 'menu-1',
+				name: 'Weeknight Favorites',
+				days: 2,
+				items: [
+					{ dayOffset: 0, slot: 'Dinner', recipeId: 'r-1', servings: 4 },
+					{ dayOffset: 3, slot: 'Lunch', note: 'Leftovers' }
+				]
+			}
+		]
+	};
+	assert.equal(isStrictlyNormalizedKitchenState(withMenus), true);
+	const validated = validateKitchenState(withMenus);
+	assert.ok(validated);
+	assert.equal(isCanonicallyEqual(validated, withMenus), true);
+
+	// Duplicate menu IDs rejected
+	const dupIds = {
+		...withMenus,
+		menus: [withMenus.menus![0]!, { ...withMenus.menus![0]! }]
+	};
+	assert.equal(appStateSchema.safeParse(dupIds).success, false);
+	assert.equal(isStrictlyNormalizedKitchenState(dupIds), false);
+
+	// > 50 menus rejected
+	const tooManyMenus = {
+		...base,
+		menus: Array.from({ length: 51 }, (_, i) => ({
+			id: `m-${i}`,
+			name: `Menu ${i}`,
+			days: 1,
+			items: [{ dayOffset: 0, slot: 'Dinner', note: 'Soup' }]
+		}))
+	};
+	assert.equal(appStateSchema.safeParse(tooManyMenus).success, false);
+
+	// > 42 items in a menu rejected
+	const tooManyItems = {
+		...base,
+		menus: [
+			{
+				id: 'm-big',
+				name: 'Too big',
+				days: 7,
+				items: Array.from({ length: 43 }, (_, i) => ({
+					dayOffset: i % 7,
+					slot: 'Dinner',
+					note: `Meal ${i}`
+				}))
+			}
+		]
+	};
+	assert.equal(appStateSchema.safeParse(tooManyItems).success, false);
+
+	// Recipe entry missing servings rejected
+	const missingServings = {
+		...base,
+		menus: [
+			{
+				id: 'm-bad',
+				name: 'Missing servings',
+				days: 1,
+				items: [{ dayOffset: 0, slot: 'Dinner', recipeId: 'r-1' }]
+			}
+		]
+	};
+	assert.equal(appStateSchema.safeParse(missingServings).success, false);
+});

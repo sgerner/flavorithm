@@ -1856,3 +1856,25 @@ test('sanitizeKitchenState avoids quadratic Object.keys allocations on multi-sco
 	assert.equal(Object.keys(sanitized.dismissedShopping).length, 10);
 	assert.equal(Object.keys(sanitized.dismissedShopping['scope-9']).length, 500);
 });
+
+test('sanitizeKitchenState preserves valid menus, deduplicates ids, and enforces 50-menu and 42-item caps', () => {
+	const base = createInitialState();
+	const manyItems = Array.from({ length: 50 }, (_, index) => ({
+		dayOffset: index % 7,
+		slot: 'Dinner',
+		note: `Dish ${index + 1}`
+	}));
+	const rawMenus = Array.from({ length: 55 }, (_, index) => ({
+		id: index === 1 ? 'menu-0' : `menu-${index}`,
+		name: `  Menu ${index}  `,
+		days: 5,
+		items: index === 0 ? manyItems : [{ dayOffset: 0, slot: 'Lunch', note: 'Soup' }]
+	}));
+	const sanitized = sanitizeKitchenState({ ...base, menus: rawMenus });
+	assert.ok(sanitized.menus);
+	assert.equal(sanitized.menus.length, 50);
+	assert.equal(sanitized.menus[0]?.name, 'Menu 0');
+	assert.equal(sanitized.menus[0]?.items.length, 42);
+	assert.equal(new Set(sanitized.menus.map((m) => m.id)).size, 50);
+	assert.ok(validateAppState(sanitized));
+});

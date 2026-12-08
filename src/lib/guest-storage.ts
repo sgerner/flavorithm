@@ -15,6 +15,8 @@ import type {
 	AppState,
 	Ingredient,
 	Meal,
+	MealMenu,
+	MenuEntry,
 	PantryDeduction,
 	Preferences,
 	Recipe,
@@ -22,6 +24,12 @@ import type {
 	ShoppingItem,
 	User
 } from './types.ts';
+import {
+	MAX_MEAL_NOTE_LENGTH,
+	MAX_MENUS,
+	MAX_MENU_ITEMS,
+	MAX_MENU_NAME_LENGTH
+} from './state-schema.ts';
 
 type StorageLike = {
 	getItem(key: string): string | null;
@@ -779,6 +787,76 @@ export function isSanitizedKitchenState(value: AppState): boolean {
 	return fingerprint !== null && SANITIZED_KITCHEN_SNAPSHOTS.get(value) === fingerprint;
 }
 
+function sanitizeMenus(value: unknown): MealMenu[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const seenIds = new Set<string>();
+	const menus: MealMenu[] = [];
+	for (const rawMenu of value) {
+		if (menus.length >= MAX_MENUS) break;
+		if (!isRecord(rawMenu)) continue;
+		const id = typeof rawMenu.id === 'string' ? rawMenu.id.slice(0, 100) : '';
+		if (!id || seenIds.has(id)) continue;
+		const name =
+			typeof rawMenu.name === 'string' ? rawMenu.name.trim().slice(0, MAX_MENU_NAME_LENGTH) : '';
+		if (!name) continue;
+		if (!Array.isArray(rawMenu.items)) continue;
+		const items: MenuEntry[] = [];
+		for (const rawItem of rawMenu.items) {
+			if (items.length >= MAX_MENU_ITEMS) break;
+			if (!isRecord(rawItem)) continue;
+			const rawOffset = parseFiniteNumber(rawItem.dayOffset);
+			if (rawOffset === undefined) continue;
+			const dayOffset = Math.trunc(rawOffset);
+			if (dayOffset !== rawOffset || dayOffset < 0 || dayOffset > 6) continue;
+			const slot = typeof rawItem.slot === 'string' ? rawItem.slot.trim().slice(0, 100) : '';
+			if (!slot) continue;
+			const recipeId =
+				typeof rawItem.recipeId === 'string' && rawItem.recipeId.length > 0
+					? rawItem.recipeId.slice(0, 100)
+					: undefined;
+			const note =
+				typeof rawItem.note === 'string'
+					? rawItem.note.trim().slice(0, MAX_MEAL_NOTE_LENGTH) || undefined
+					: undefined;
+			const rawServings = parseFiniteNumber(rawItem.servings);
+			const servings =
+				rawServings !== undefined &&
+				Number.isInteger(rawServings) &&
+				rawServings >= 1 &&
+				rawServings <= 10_000
+					? rawServings
+					: undefined;
+			if (recipeId !== undefined) {
+				if (servings === undefined) continue;
+				items.push({
+					dayOffset,
+					slot,
+					recipeId,
+					servings,
+					...(note !== undefined ? { note } : {})
+				});
+			} else if (note !== undefined) {
+				items.push({
+					dayOffset,
+					slot,
+					...(servings !== undefined ? { servings } : {}),
+					note
+				});
+			}
+		}
+		if (items.length === 0) continue;
+		const rawDays = parseFiniteNumber(rawMenu.days);
+		const derivedDays = new Set(items.map((item) => item.dayOffset)).size;
+		const days =
+			rawDays !== undefined && Number.isInteger(rawDays) && rawDays >= 1 && rawDays <= 7
+				? rawDays
+				: Math.max(1, Math.min(7, derivedDays));
+		seenIds.add(id);
+		menus.push({ id, name, days, items });
+	}
+	return menus.length > 0 ? menus : undefined;
+}
+
 /** Clamp a guest or client kitchen snapshot to match server persistence bounds. */
 export function sanitizeKitchenState(value: unknown): AppState {
 	if (!isRecord(value)) {
@@ -789,12 +867,14 @@ export function sanitizeKitchenState(value: unknown): AppState {
 	}
 	const defaults = createInitialState();
 	const dismissedShopping = sanitizeDismissedShopping(value.dismissedShopping);
+	const menus = sanitizeMenus(value.menus);
 	const sanitized: AppState = {
 		pantry: sanitizePantry(value.pantry, defaults.pantry),
 		recipes: sanitizeRecipes(value.recipes, defaults.recipes),
 		meals: sanitizeMeals(value.meals, defaults.meals),
 		shopping: sanitizeShopping(value.shopping, defaults.shopping),
 		...(dismissedShopping !== undefined ? { dismissedShopping } : {}),
+		...(menus !== undefined ? { menus } : {}),
 		preferences: sanitizePreferences(value.preferences, defaultPreferences)
 	};
 	const fingerprint = kitchenStateFingerprint(sanitized);
