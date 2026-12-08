@@ -13,6 +13,7 @@ import type { AppState, Preferences, Recipe } from '#lib/types.ts';
 export const MAX_IMPORT_URL_LENGTH = 2048;
 export const MAX_IMPORT_TEXT_LENGTH = 20_000;
 export const MAX_IMPORT_ADJUSTMENTS_LENGTH = 2_000;
+export const PENDING_IMPORT_CLIP_SESSION_KEY = 'flavorithm-pending-import-clip';
 export const INCOMING_IMPORT_QUERY_PARAMS = [
 	'url',
 	'text',
@@ -20,6 +21,18 @@ export const INCOMING_IMPORT_QUERY_PARAMS = [
 	'recipe_import_url',
 	'import'
 ] as const;
+
+/** Remove any pending external recipe clip from tab-scoped sessionStorage. */
+export function clearSessionImportClip(
+	sessionStorage: Pick<Storage, 'removeItem'> | null | undefined
+): void {
+	if (!sessionStorage) return;
+	try {
+		sessionStorage.removeItem(PENDING_IMPORT_CLIP_SESSION_KEY);
+	} catch {
+		// Ignore blocked or unavailable sessionStorage.
+	}
+}
 
 export type IncomingImportClip = {
 	url: string;
@@ -181,7 +194,7 @@ export function parseIncomingImportParams(
 			textNotes = extractedText.notes;
 		} else if (url && extractedText.url === url && !extractedText.hasUnsupportedScheme) {
 			textNotes = extractedText.notes;
-		} else if (!extractedText.hasUnsupportedScheme || extractedText.urlCount === 0) {
+		} else if (!extractedText.hasUnsupportedScheme) {
 			textNotes = rawText;
 		}
 	} else if (rawImport && !importUsedAsUrl && !importRejected) {
@@ -224,7 +237,7 @@ export function buildImportBookmarkletHref(origin: string | null | undefined): s
 		/[<>&\u2028\u2029]/g,
 		(char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`
 	);
-	return `javascript:(()=>{const u=new URL(${targetBase});u.searchParams.set("url",location.href);if(document.title)u.searchParams.set("title",document.title);window.open(u.toString(),"_blank","noopener")||location.assign(u.toString())})();`;
+	return `javascript:(()=>{const u=new URL(${targetBase});u.searchParams.set("url",location.href);if(document.title)u.searchParams.set("title",document.title);const w=window.open(u.toString(),"_blank");if(w){try{w.opener=null}catch{}}else location.assign(u.toString())})();`;
 }
 
 export function replaceImportSessionWithUrl(

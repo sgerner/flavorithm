@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { render } from 'svelte/server';
 import {
 	buildManagedLoginUrl,
@@ -129,11 +130,33 @@ test('parseIncomingImportParams normalizes all 5 share-target and bookmarklet pa
 		}
 	);
 
-	// Rejects unsafe schemes and caps notes to 20,000 characters
+	// Rejects unsafe schemes (including inside text=) and caps notes to 20,000 characters
 	assert.equal(parseIncomingImportParams(new URLSearchParams('url=javascript%3Aalert(1)')), null);
 	assert.equal(
 		parseIncomingImportParams(new URLSearchParams('import=file%3A%2F%2F%2Fetc%2Fpasswd')),
 		null
+	);
+	assert.equal(parseIncomingImportParams(new URLSearchParams('text=javascript%3Aalert(1)')), null);
+	assert.equal(
+		parseIncomingImportParams(new URLSearchParams('text=Try+javascript%3Aalert(1)')),
+		null
+	);
+	assert.equal(
+		parseIncomingImportParams(new URLSearchParams('text=data%3Atext%2Fhtml%2Chi')),
+		null
+	);
+	assert.equal(
+		parseIncomingImportParams(new URLSearchParams('text=file%3A%2F%2F%2Fetc%2Fpasswd')),
+		null
+	);
+	assert.deepEqual(
+		parseIncomingImportParams(
+			new URLSearchParams({ text: 'Bake at 350F 10:30 to 11:00\nPrep: 15 min' })
+		),
+		{
+			url: '',
+			text: 'Bake at 350F 10:30 to 11:00\nPrep: 15 min'
+		}
 	);
 	const longNotes = 'a'.repeat(MAX_IMPORT_TEXT_LENGTH + 500);
 	const capped = parseIncomingImportParams(new URLSearchParams({ text: longNotes }));
@@ -184,6 +207,69 @@ test('buildImportBookmarkletHref builds a safe origin-scoped clipper and rejects
 	assert.equal(buildImportBookmarkletHref('not-a-url'), '');
 	assert.equal(buildImportBookmarkletHref('javascript:alert(1)'), '');
 	assert.equal(buildImportBookmarkletHref('data:text/html,hi'), '');
+
+	// Executing the bookmarklet opens a new tab without double-navigating the source tab
+	const expectedClipperTarget =
+		'https://kitchen.example.test/?url=https%3A%2F%2Frecipes.example.com%2Fpasta&title=Garlic+Pasta';
+	const scriptBody = href.slice('javascript:'.length);
+	const openedCalls: Array<{ url: string; target: string; args: unknown[] }> = [];
+	const assignedCalls: string[] = [];
+	const openedHandle = { opener: 'https://recipes.example.com' as unknown };
+	runInNewContext(scriptBody, {
+		URL,
+		location: {
+			href: 'https://recipes.example.com/pasta',
+			assign: (nextUrl: string) => assignedCalls.push(nextUrl)
+		},
+		document: { title: 'Garlic Pasta' },
+		window: {
+			open: (nextUrl: string, target: string, ...rest: unknown[]) => {
+				openedCalls.push({ url: nextUrl, target, args: rest });
+				return openedHandle;
+			}
+		}
+	});
+	assert.equal(openedCalls.length, 1);
+	assert.equal(openedCalls[0].url, expectedClipperTarget);
+	assert.equal(openedCalls[0].target, '_blank');
+	assert.deepEqual(openedCalls[0].args, []);
+	assert.equal(openedHandle.opener, null);
+	assert.deepEqual(assignedCalls, []);
+
+	// Even if clearing w.opener throws, source tab still stays on the recipe page
+	const throwingHandle = Object.defineProperty({}, 'opener', {
+		set() {
+			throw new Error('cross-origin');
+		}
+	});
+	const assignedOnThrow: string[] = [];
+	runInNewContext(scriptBody, {
+		URL,
+		location: {
+			href: 'https://recipes.example.com/pasta',
+			assign: (nextUrl: string) => assignedOnThrow.push(nextUrl)
+		},
+		document: { title: 'Garlic Pasta' },
+		window: {
+			open: () => throwingHandle
+		}
+	});
+	assert.deepEqual(assignedOnThrow, []);
+
+	// When popup is blocked (window.open returns null), falls back to location.assign
+	const fallbackAssigned: string[] = [];
+	runInNewContext(scriptBody, {
+		URL,
+		location: {
+			href: 'https://recipes.example.com/pasta',
+			assign: (nextUrl: string) => fallbackAssigned.push(nextUrl)
+		},
+		document: { title: 'Garlic Pasta' },
+		window: {
+			open: () => null
+		}
+	});
+	assert.deepEqual(fallbackAssigned, [expectedClipperTarget]);
 });
 
 test('sessionStorage import clip continuation and buildManagedLoginUrl preserve clips safely', () => {
@@ -267,12 +353,16 @@ test('RecipeImport.svelte cancels in-page bookmarklet navigation and copies book
 			copyBookmarklet,
 			getBookmarkletHref: () => bookmarkletHref,
 			getBookmarkletStatus: () => bookmarkletStatus,
-			getBookmarkletCopied: () => bookmarkletCopied
+			getBookmarkletCopied: () => bookmarkletCopied,
+			clearSource,
+			discardDraft,
+			confirmClose
 		};`,
 		'src/lib/components/RecipeImport.svelte'
 	);
 
 	let capturedSandbox: Record<string, unknown> = {};
+	const sessionStorage = makeMemoryStorage();
 	const componentJs = compileSvelteClientScript(
 		hookedSource,
 		'src/lib/components/RecipeImport.svelte'
@@ -284,7 +374,10 @@ test('RecipeImport.svelte cancels in-page bookmarklet navigation and copies book
 			'./FormField.svelte': { __esModule: true, default: () => {} }
 		},
 		globals: {
-			window: { location: { origin: 'https://kitchen.example.test' } },
+			window: {
+				location: { origin: 'https://kitchen.example.test' },
+				sessionStorage
+			},
 			navigator: {
 				clipboard: {
 					writeText: async (value: string) => {
@@ -314,6 +407,9 @@ test('RecipeImport.svelte cancels in-page bookmarklet navigation and copies book
 				getBookmarkletHref: () => string;
 				getBookmarkletStatus: () => string;
 				getBookmarkletCopied: () => boolean;
+				clearSource: () => void;
+				discardDraft: () => void;
+				confirmClose: () => void;
 		  }
 		| undefined;
 
@@ -337,6 +433,44 @@ test('RecipeImport.svelte cancels in-page bookmarklet navigation and copies book
 		assert.equal(copied[0], activeHook.getBookmarkletHref());
 		assert.equal(activeHook.getBookmarkletCopied(), true);
 		assert.match(activeHook.getBookmarkletStatus(), /Bookmarklet copied/);
+
+		// clearSource, discardDraft, and confirmClose clear any stored sessionStorage clip
+		for (const action of ['clearSource', 'discardDraft', 'confirmClose'] as const) {
+			persistSessionImportClip(sessionStorage, {
+				url: 'https://example.com/shared-clip',
+				text: 'Shared clip'
+			});
+			assert.ok(readSessionImportClip(sessionStorage));
+			activeHook[action]();
+			assert.equal(
+				readSessionImportClip(sessionStorage),
+				null,
+				`${action} should clear pending sessionStorage import clip`
+			);
+		}
+
+		// When onclearclip is supplied (as in +page.svelte), clearSource/discardDraft/confirmClose delegate to it
+		let onclearclipCalls = 0;
+		const disposeWithCallback = svelteClient.effect_root(() => {
+			Component(null, {
+				session: emptyImportSession(),
+				capture: async () => null,
+				save: () => {},
+				dictate: () => {},
+				onclearclip: () => {
+					onclearclipCalls += 1;
+				}
+			});
+		});
+		try {
+			const hookWithCallback = capturedSandbox.__recipeImportHook as NonNullable<typeof activeHook>;
+			hookWithCallback.clearSource();
+			hookWithCallback.discardDraft();
+			hookWithCallback.confirmClose();
+			assert.equal(onclearclipCalls, 3);
+		} finally {
+			disposeWithCallback();
+		}
 	} finally {
 		dispose();
 	}

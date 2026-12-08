@@ -6,10 +6,12 @@ import {
 import { createNewUserState, createUnhydratedState, defaultPreferences } from '#lib/data.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import {
+	clearSessionImportClip,
 	INCOMING_IMPORT_QUERY_PARAMS,
 	MAX_IMPORT_TEXT_LENGTH,
 	MAX_IMPORT_URL_LENGTH,
 	parseIncomingImportParams,
+	PENDING_IMPORT_CLIP_SESSION_KEY,
 	type IncomingImportClip
 } from '#lib/import-session.ts';
 import { clearSampleData, hasSampleData } from '#lib/kitchen-workflows.ts';
@@ -1072,7 +1074,7 @@ export function resolveInitialResetToken(options: {
 	return { resetToken: stored, openResetModal: false };
 }
 
-export const PENDING_IMPORT_CLIP_SESSION_KEY = 'flavorithm-pending-import-clip';
+export { clearSessionImportClip, PENDING_IMPORT_CLIP_SESSION_KEY };
 
 /** Store a pending external recipe clip in tab-scoped sessionStorage only (never localStorage). */
 export function persistSessionImportClip(
@@ -1107,18 +1109,6 @@ export function readSessionImportClip(
 		return { url, text };
 	} catch {
 		return null;
-	}
-}
-
-/** Remove any pending external recipe clip from tab-scoped sessionStorage. */
-export function clearSessionImportClip(
-	sessionStorage: Pick<Storage, 'removeItem'> | null | undefined
-): void {
-	if (!sessionStorage) return;
-	try {
-		sessionStorage.removeItem(PENDING_IMPORT_CLIP_SESSION_KEY);
-	} catch {
-		// Ignore blocked or unavailable sessionStorage.
 	}
 }
 

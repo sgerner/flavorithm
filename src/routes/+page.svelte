@@ -14746,6 +14746,7 @@
 					onbacktosearch={importFromSearch && searchResults.length > 0
 						? returnFromImportToSearch
 						: undefined}
+					onclearclip={() => clearSessionImportClip(safeBrowserStorage('sessionStorage'))}
 				/>{:else}<span class="dialog-spark">✳</span>
 				<h2 id="recipe-import-title">Import recipe</h2>
 				{@render lazyStatus(

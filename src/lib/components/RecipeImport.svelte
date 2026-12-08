@@ -39,6 +39,7 @@
 		applyPreparedImportDraft,
 		buildImportBookmarkletHref,
 		clearImportSourceInPlace,
+		clearSessionImportClip,
 		emptyImportSession,
 		isReviewingImportDraft,
 		MAX_IMPORT_ADJUSTMENTS_LENGTH,
@@ -122,6 +123,7 @@
 		autoCapture = false,
 		onconsumeautocapture,
 		onbacktosearch,
+		onclearclip,
 		bookmarkletOrigin = typeof window !== 'undefined' ? (window.location?.origin ?? '') : ''
 	}: {
 		session: ImportSession;
@@ -152,6 +154,7 @@
 		autoCapture?: boolean;
 		onconsumeautocapture?: () => void;
 		onbacktosearch?: () => void;
+		onclearclip?: () => void;
 		bookmarkletOrigin?: string;
 	} = $props();
 	type ImportFooterConfirmation = 'discard' | 'close' | 'offline-cover' | 'open-saved' | null;
@@ -490,6 +493,17 @@
 		keepEditingButton?.scrollIntoView({ block: 'nearest' });
 		keepEditingButton?.focus({ preventScroll: true });
 	}
+	function clearPendingClip() {
+		if (onclearclip) {
+			onclearclip();
+			return;
+		}
+		try {
+			clearSessionImportClip(typeof window !== 'undefined' ? window.sessionStorage : null);
+		} catch {
+			// Ignore blocked or unavailable sessionStorage.
+		}
+	}
 	function confirmClose() {
 		if (uploadingCover) {
 			cancelCoverUpload();
@@ -505,6 +519,7 @@
 		}
 		confirmingAction = null;
 		pendingOpenSavedRecipeId = null;
+		clearPendingClip();
 		close?.();
 	}
 	async function keepEditing() {
@@ -985,6 +1000,7 @@
 		activeDraftUndo?.invalidate();
 		activeDraftUndo = null;
 		clearImportSourceInPlace(session);
+		clearPendingClip();
 		visionBlocked = false;
 		error = '';
 		needsAISettings = false;
@@ -1004,6 +1020,7 @@
 		activeDraftUndo?.invalidate();
 		activeDraftUndo = null;
 		session = emptyImportSession();
+		clearPendingClip();
 		visionBlocked = false;
 		error = '';
 		needsAISettings = false;
