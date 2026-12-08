@@ -231,6 +231,7 @@
 		deleteShoppingRow,
 		deriveMealPlanScopeBarState,
 		deriveShoppingItemAttribution,
+		discardExpiredPantryItems,
 		expiryStatus,
 		filterPantryItems,
 		filterShoppingItems,
@@ -266,6 +267,7 @@
 		resolveShoppingFilter,
 		resolveShoppingSourceFilter,
 		restockDepletedPantryItems,
+		restockExpiredPantryItems,
 		restoreShoppingRow,
 		retireCheckedShoppingItems,
 		retireOtherMealPlanScopes,
@@ -9705,6 +9707,126 @@
 			}
 		}
 	}
+	async function restockExpiredPantryItemsHandler(selectedIds?: string[]) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		const now = currentCalendarNow();
+		const previousVisibleIds = page === 'pantry' ? visiblePantry.map((entry) => entry.id) : [];
+		const targetId =
+			selectedIds?.[0] ??
+			kitchen.pantry.find(
+				(item) =>
+					previousVisibleIds.includes(item.id) &&
+					Number.isFinite(item.quantity) &&
+					item.quantity > 0 &&
+					expiryStatus(item.expires, now) === 'expired'
+			)?.id ??
+			'';
+		const applied = applyPantryShoppingMutation({
+			refreshScopes: true,
+			mutate: (previous) => {
+				const result = restockExpiredPantryItems(
+					previous.pantry,
+					previous.shopping,
+					selectedIds,
+					undefined,
+					now
+				);
+				if (!result.restockedCount) return null;
+				const singleName =
+					selectedIds?.length === 1
+						? previous.pantry.find((item) => item.id === selectedIds[0])?.name
+						: undefined;
+				const message = singleName
+					? result.addedCount
+						? `Discarded ${singleName} and added to your shopping list.`
+						: `Discarded ${singleName}; already on your shopping list.`
+					: result.addedCount
+						? `Discarded ${result.restockedCount} expired item${result.restockedCount === 1 ? '' : 's'} and added ${result.addedCount} to your shopping list.`
+						: `Discarded ${result.restockedCount} expired item${result.restockedCount === 1 ? '' : 's'}; already covered.`;
+				return { pantry: result.pantry, shopping: result.shopping, message };
+			},
+			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+		});
+		if (!applied) return;
+		if (page === 'pantry') {
+			const survivingIds = sortPantryItems(
+				filterPantryItems(
+					kitchen.pantry,
+					{
+						query: pantryQuery,
+						category: pantryCategory,
+						expiry: pantryFilter,
+						stock: pantryStock
+					},
+					now
+				),
+				pantrySort
+			).map((entry) => entry.id);
+			if (!survivingIds.length) announcePantryFilter();
+			const nextRowId = resolveNextSurvivingRowId(previousVisibleIds, targetId, survivingIds);
+			await tick();
+			const doc = activeFocusDoc();
+			if (selectedIds?.length || hasLostFocus(doc)) {
+				focusFirstMatching(pantryFocusSelectors(nextRowId, 'restock'), doc);
+			}
+		}
+	}
+	async function discardExpiredPantryItemsHandler(selectedIds?: string[]) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		const now = currentCalendarNow();
+		const previousVisibleIds = page === 'pantry' ? visiblePantry.map((entry) => entry.id) : [];
+		const targetId =
+			selectedIds?.[0] ??
+			kitchen.pantry.find(
+				(item) =>
+					previousVisibleIds.includes(item.id) &&
+					Number.isFinite(item.quantity) &&
+					item.quantity > 0 &&
+					expiryStatus(item.expires, now) === 'expired'
+			)?.id ??
+			'';
+		const applied = applyPantryShoppingMutation({
+			refreshScopes: true,
+			mutate: (previous) => {
+				const result = discardExpiredPantryItems(previous.pantry, selectedIds, now);
+				if (!result.discardedCount) return null;
+				const singleName =
+					selectedIds?.length === 1
+						? previous.pantry.find((item) => item.id === selectedIds[0])?.name
+						: undefined;
+				const message = singleName
+					? `Discarded expired ${singleName}.`
+					: `Discarded ${result.discardedCount} expired item${result.discardedCount === 1 ? '' : 's'}.`;
+				return { pantry: result.pantry, shopping: previous.shopping, message };
+			},
+			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+		});
+		if (!applied) return;
+		if (page === 'pantry') {
+			const survivingIds = sortPantryItems(
+				filterPantryItems(
+					kitchen.pantry,
+					{
+						query: pantryQuery,
+						category: pantryCategory,
+						expiry: pantryFilter,
+						stock: pantryStock
+					},
+					now
+				),
+				pantrySort
+			).map((entry) => entry.id);
+			if (!survivingIds.length) announcePantryFilter();
+			const nextRowId = resolveNextSurvivingRowId(previousVisibleIds, targetId, survivingIds);
+			await tick();
+			const doc = activeFocusDoc();
+			if (selectedIds?.length || hasLostFocus(doc)) {
+				focusFirstMatching(pantryFocusSelectors(nextRowId, 'edit'), doc);
+			}
+		}
+	}
 	function useFirstIngredients(items: AppState['pantry']) {
 		commitInlineEdits();
 		const targetIds = new Set(items.map((item) => item.id));
@@ -13184,6 +13306,8 @@
 						onAnnounceFilter={announcePantryFilter}
 						onAddIngredients={() => openModal('pantry')}
 						onRestock={restockPantryItems}
+						onRestockExpired={restockExpiredPantryItemsHandler}
+						onDiscardExpired={discardExpiredPantryItemsHandler}
 						onRemoveItem={removePantryItem}
 						onClearDepleted={clearDepletedPantryItems}
 						onFreshKitchen={freshKitchen}

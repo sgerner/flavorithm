@@ -2,16 +2,28 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
+import { render } from 'svelte/server';
+import * as actionLabelsMod from '../src/lib/action-labels.ts';
+import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import * as dataMod from '../src/lib/data.ts';
 import * as domainMod from '../src/lib/domain.ts';
+import * as focusMod from '../src/lib/focus.ts';
+import * as formValidationMod from '../src/lib/form-validation.ts';
+import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
+import * as listEditorsMod from '../src/lib/list-editors.ts';
+import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import {
 	compileSvelteClientScript,
+	compileSvelteServer,
+	componentModule,
 	createPageModulePreset,
 	defaultMotionStub,
+	iconProxy,
 	injectScriptHook,
 	loadSvelteClientComponent,
+	loadSvelteServerComponent,
 	makeMemoryStorage,
 	readRepoFile,
 	svelteClient
@@ -44,6 +56,9 @@ const hookedPageSource = injectScriptHook(
 		cancelPantryEdit,
 		removePantryItem,
 		clearDepletedPantryItems,
+		restockExpiredPantryItemsHandler,
+		discardExpiredPantryItemsHandler,
+		get toast() { return statusStore.state.toast; },
 		shoppingFor,
 		handlePantryInputKeydown
 	});
@@ -70,6 +85,9 @@ type PantryTestApi = {
 	cancelPantryEdit: () => Promise<void>;
 	removePantryItem: (item: AppState['pantry'][number]) => void;
 	clearDepletedPantryItems: () => void;
+	restockExpiredPantryItemsHandler: (selectedIds?: string[]) => Promise<void>;
+	discardExpiredPantryItemsHandler: (selectedIds?: string[]) => Promise<void>;
+	readonly toast: { message: string; undo?: () => void } | null;
 	shoppingFor: (
 		items: Recipe[],
 		meals: AppState['meals'] | undefined,
@@ -573,4 +591,230 @@ test('inline pantry edits, lot deletions, and depleted clears retire checked row
 	} finally {
 		harness.dispose();
 	}
+});
+
+test('expired pantry restock and discard handlers support undo, stale-edit guard, scope refresh, and focus handoff', async () => {
+	const harness = createPantryHarness();
+	try {
+		const { api, focusedSelectors } = harness;
+		const base = dataMod.createNewUserState();
+		base.pantry = [
+			{
+				id: 'exp-yogurt',
+				name: 'Greek yogurt',
+				quantity: 1,
+				unit: 'tub',
+				category: 'Dairy & eggs',
+				expires: '2020-01-01'
+			},
+			{
+				id: 'exp-spinach',
+				name: 'Baby spinach',
+				quantity: 1,
+				unit: 'bag',
+				category: 'Produce',
+				expires: '2020-01-02'
+			},
+			{
+				id: 'fresh-rice',
+				name: 'Jasmine rice',
+				quantity: 2,
+				unit: 'cup',
+				category: 'Grains'
+			}
+		];
+		api.kitchen = base;
+		api.page = 'pantry';
+
+		// 1. Single-row Discard & restock moves Greek yogurt to shopping and hands focus to next surviving row (fresh-rice in category sort: Dairy & eggs -> Grains -> Produce)
+		focusedSelectors.length = 0;
+		await api.restockExpiredPantryItemsHandler(['exp-yogurt']);
+		assert.deepEqual(
+			api.kitchen.pantry.map((item) => item.id),
+			['exp-spinach', 'fresh-rice']
+		);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.name === 'Greek yogurt' && item.quantity === 1),
+			true
+		);
+		assert.ok(
+			focusedSelectors.some((selector) => selector.includes('fresh-rice')),
+			`expected focus handoff to next surviving row fresh-rice, got ${JSON.stringify(focusedSelectors)}`
+		);
+		assert.match(
+			api.toast?.message ?? '',
+			/Discarded Greek yogurt and added to your shopping list/
+		);
+
+		// 2. Undo restores both pantry and shopping list
+		api.toast?.undo?.();
+		assert.deepEqual(
+			api.kitchen.pantry.map((item) => item.id),
+			['exp-yogurt', 'exp-spinach', 'fresh-rice']
+		);
+		assert.equal(api.kitchen.shopping.length, 0);
+
+		// 3. Bulk Discard expired items removes both expired lots and keeps fresh lot; undo restores; stale edit blocks undo
+		focusedSelectors.length = 0;
+		await api.discardExpiredPantryItemsHandler();
+		assert.deepEqual(
+			api.kitchen.pantry.map((item) => item.id),
+			['fresh-rice']
+		);
+		assert.match(api.toast?.message ?? '', /Discarded 2 expired items/);
+		const staleUndo = api.toast?.undo;
+		assert.ok(staleUndo);
+
+		// Mutate pantry before clicking Undo -> stale warning shown instead of overwriting newer edit
+		api.kitchen.pantry = [
+			...api.kitchen.pantry,
+			{ id: 'new-oats', name: 'Oats', quantity: 1, unit: 'box', category: 'Grains' }
+		];
+		staleUndo();
+		assert.deepEqual(
+			api.kitchen.pantry.map((item) => item.id),
+			['fresh-rice', 'new-oats']
+		);
+		assert.match(api.toast?.message ?? '', /Your kitchen changed again/);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('PantryView SSR renders expired summary count, bulk expired actions, and per-row Discard & restock buttons', () => {
+	const ToggleButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/ToggleButton.svelte'),
+			'src/lib/components/ToggleButton.svelte'
+		),
+		{},
+		{},
+		'ToggleButton.svelte'
+	);
+	const DisclosureButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/DisclosureButton.svelte'),
+			'src/lib/components/DisclosureButton.svelte'
+		),
+		{},
+		{},
+		'DisclosureButton.svelte'
+	);
+	const PantryViewServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/PantryView.svelte'),
+			'src/lib/components/PantryView.svelte'
+		),
+		{
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/aria-labels.ts': ariaLabelsMod,
+			'#lib/domain.ts': domainMod,
+			'#lib/focus.ts': focusMod,
+			'#lib/form-validation.ts': formValidationMod,
+			'#lib/kitchen-workflows.ts': workflowsMod,
+			'#lib/list-editors.ts': listEditorsMod,
+			'#lib/recipe-collection.ts': recipeCollectionMod,
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/components/DisclosureButton.svelte': componentModule(DisclosureButtonServer),
+			'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer)
+		},
+		{},
+		'PantryView.svelte'
+	);
+
+	const now = new Date('2026-12-08T12:00:00Z');
+	const withExpiredHtml = render(PantryViewServer, {
+		props: {
+			pantry: [
+				{
+					id: 'exp-1',
+					name: 'Greek yogurt',
+					quantity: 1,
+					unit: 'tub',
+					category: 'Dairy & eggs',
+					expires: '2026-12-03'
+				},
+				{
+					id: 'exp-2',
+					name: 'Baby spinach',
+					quantity: 1,
+					unit: 'bag',
+					category: 'Produce',
+					expires: '2026-12-04'
+				},
+				{
+					id: 'fresh-1',
+					name: 'Chickpeas',
+					quantity: 1,
+					unit: 'can',
+					category: 'Canned goods'
+				}
+			],
+			now,
+			hasSampleRecords: false,
+			scanBusy: false,
+			busy: false,
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			onAddIngredients: () => {},
+			onRestock: () => {},
+			onRestockExpired: () => {},
+			onDiscardExpired: () => {},
+			onFreshKitchen: () => {},
+			onScanClick: () => {},
+			onDictate: () => {},
+			onUseFirst: () => {},
+			onCookFromPantry: () => {}
+		}
+	}).body;
+
+	assert.match(withExpiredHtml, /<b>2<\/b> expired/);
+	assert.match(withExpiredHtml, /class="[^"]*expired-actions[^"]*"/);
+	assert.match(withExpiredHtml, /Restock expired items<\/button>/);
+	assert.match(withExpiredHtml, /Discard expired items<\/button>/);
+	assert.match(
+		withExpiredHtml,
+		/data-pantry-restock="exp-1"[^>]*aria-label="Discard &amp; restock Greek yogurt, expires 2026-12-03"[^>]*>.*Discard &amp; restock<\/button>/
+	);
+	assert.match(
+		withExpiredHtml,
+		/data-pantry-restock="exp-2"[^>]*aria-label="Discard &amp; restock Baby spinach, expires 2026-12-04"[^>]*>.*Discard &amp; restock<\/button>/
+	);
+	assert.doesNotMatch(withExpiredHtml, /data-pantry-restock="fresh-1"/);
+
+	const noExpiredHtml = render(PantryViewServer, {
+		props: {
+			pantry: [
+				{
+					id: 'fresh-1',
+					name: 'Chickpeas',
+					quantity: 1,
+					unit: 'can',
+					category: 'Canned goods'
+				}
+			],
+			now,
+			hasSampleRecords: false,
+			scanBusy: false,
+			busy: false,
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			onAddIngredients: () => {},
+			onRestock: () => {},
+			onRestockExpired: () => {},
+			onDiscardExpired: () => {},
+			onFreshKitchen: () => {},
+			onScanClick: () => {},
+			onDictate: () => {},
+			onUseFirst: () => {},
+			onCookFromPantry: () => {}
+		}
+	}).body;
+
+	assert.doesNotMatch(noExpiredHtml, /expired-actions/);
+	assert.doesNotMatch(noExpiredHtml, /Restock expired items/);
+	assert.doesNotMatch(noExpiredHtml, /Discard expired items/);
 });

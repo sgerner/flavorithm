@@ -3960,10 +3960,10 @@ export function movePurchasesToPantry(
 	return refreshActiveRecipeScopes(refreshedMeals, recipeIds, safeNow);
 }
 
-/** Move selected or all depleted pantry items into the shopping list without duplicating compatible unchecked entries. */
-export function restockDepletedPantryItems(
+function restockPantryLots(
 	pantry: Ingredient[],
 	shopping: ShoppingItem[],
+	matchesLot: (item: Ingredient, safeNow: Date) => boolean,
 	selectedIds?: Iterable<string>,
 	createId: () => string = () => globalThis.crypto.randomUUID(),
 	now: Date = new Date()
@@ -3999,9 +3999,8 @@ export function restockDepletedPantryItems(
 	let addedCount = 0;
 	for (const item of pantry) {
 		const isSelected = !selection || selection.has(item.id);
-		const isDepleted = Number.isFinite(item.quantity) && item.quantity <= 0;
 		const name = item.name.trim().slice(0, 200);
-		if (!isSelected || !isDepleted || !name) {
+		if (!isSelected || !matchesLot(item, safeNow) || !name) {
 			nextPantry.push({ ...item });
 			continue;
 		}
@@ -4029,11 +4028,17 @@ export function restockDepletedPantryItems(
 			}
 		}
 
-		const quantity =
+		const rawQuantity =
 			item.restockQuantity !== undefined &&
 			Number.isFinite(item.restockQuantity) &&
 			item.restockQuantity > 0
-				? roundShoppingQuantity(Math.min(MAX_SHOPPING_QUANTITY, item.restockQuantity))
+				? item.restockQuantity
+				: Number.isFinite(item.quantity) && item.quantity > 0
+					? item.quantity
+					: undefined;
+		const quantity =
+			rawQuantity !== undefined
+				? roundShoppingQuantity(Math.min(MAX_SHOPPING_QUANTITY, rawQuantity))
 				: defaultRestockQuantity(lotUnit);
 		const category = specificCategory(item.category);
 		const isSample = Boolean(item.sample);
@@ -4147,6 +4152,70 @@ export function restockDepletedPantryItems(
 		restockedCount,
 		addedCount
 	};
+}
+
+/** Move selected or all depleted pantry items into the shopping list without duplicating compatible unchecked entries. */
+export function restockDepletedPantryItems(
+	pantry: Ingredient[],
+	shopping: ShoppingItem[],
+	selectedIds?: Iterable<string>,
+	createId: () => string = () => globalThis.crypto.randomUUID(),
+	now: Date = new Date()
+): { pantry: Ingredient[]; shopping: ShoppingItem[]; restockedCount: number; addedCount: number } {
+	return restockPantryLots(
+		pantry,
+		shopping,
+		(item) => Number.isFinite(item.quantity) && item.quantity <= 0,
+		selectedIds,
+		createId,
+		now
+	);
+}
+
+/** Move selected or all expired in-stock pantry items into the shopping list without duplicating compatible unchecked entries. */
+export function restockExpiredPantryItems(
+	pantry: Ingredient[],
+	shopping: ShoppingItem[],
+	selectedIds?: Iterable<string>,
+	createId: () => string = () => globalThis.crypto.randomUUID(),
+	now: Date = new Date()
+): { pantry: Ingredient[]; shopping: ShoppingItem[]; restockedCount: number; addedCount: number } {
+	return restockPantryLots(
+		pantry,
+		shopping,
+		(item, safeNow) =>
+			Number.isFinite(item.quantity) &&
+			item.quantity > 0 &&
+			expiryStatus(item.expires, safeNow) === 'expired',
+		selectedIds,
+		createId,
+		now
+	);
+}
+
+/** Remove selected or all expired in-stock pantry items. */
+export function discardExpiredPantryItems(
+	pantry: Ingredient[],
+	selectedIds?: Iterable<string>,
+	now: Date = new Date()
+): { pantry: Ingredient[]; discardedCount: number } {
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const selection = selectedIds ? new Set(selectedIds) : undefined;
+	const nextPantry: Ingredient[] = [];
+	let discardedCount = 0;
+	for (const item of pantry) {
+		const isSelected = !selection || selection.has(item.id);
+		const isExpiredInStock =
+			Number.isFinite(item.quantity) &&
+			item.quantity > 0 &&
+			expiryStatus(item.expires, safeNow) === 'expired';
+		if (isSelected && isExpiredInStock) {
+			discardedCount++;
+			continue;
+		}
+		nextPantry.push({ ...item });
+	}
+	return { pantry: nextPantry, discardedCount };
 }
 
 function recipeForMeal(state: AppState, meal: Meal): Recipe | undefined {
