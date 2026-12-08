@@ -303,6 +303,7 @@
 		commitShoppingDraft,
 		commitShoppingNoteDraft,
 		createPantryDraft,
+		formatPinnedQuickAddNotice,
 		pantryFocusSelectors,
 		resolveNextSurvivingRowId,
 		shoppingFocusSelectors,
@@ -1442,6 +1443,7 @@
 		clearEditingShoppingState();
 		shoppingFilter = 'all';
 		shoppingSourceFilter = 'all';
+		recentlyAddedShoppingIds = [];
 		trackedScopes = [];
 		trackedRecipeScopes = [];
 		householdName = '';
@@ -2152,12 +2154,25 @@
 	let shoppingQuery = $state('');
 	let shoppingSort = $state<ShoppingSort>('unpurchased-first');
 	let pinnedShoppingRow = $state<{ id: string; index: number } | null>(null);
+	let recentlyAddedShoppingIds = $state<string[]>([]);
 	$effect(() => {
 		const next = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 		if (shoppingFilter !== next) shoppingFilter = next;
 		const nextSource = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
 		if (shoppingSourceFilter !== nextSource) shoppingSourceFilter = nextSource;
 		if (kitchen.shopping.length === 0 && shoppingQuery) shoppingQuery = '';
+		if (recentlyAddedShoppingIds.length > 0) {
+			const existingIds = new Set(kitchen.shopping.map((entry) => entry.id));
+			const nextPinned = recentlyAddedShoppingIds.filter((id) => existingIds.has(id));
+			if (nextPinned.length !== recentlyAddedShoppingIds.length) {
+				recentlyAddedShoppingIds = nextPinned;
+			}
+		}
+	});
+	$effect(() => {
+		if (page !== 'shopping' && recentlyAddedShoppingIds.length > 0) {
+			recentlyAddedShoppingIds = [];
+		}
 	});
 	let shoppingText = $state('');
 	let editingShoppingId = $state('');
@@ -3437,7 +3452,8 @@
 				recipesById,
 				meals: kitchen.meals,
 				attributionIndex: shoppingAttributionIndex,
-				pinnedIds: activeShoppingPinnedIds
+				pinnedIds: activeShoppingPinnedIds,
+				alwaysVisibleIds: recentlyAddedShoppingIds
 			}),
 			shoppingSort,
 			{ pinnedRow: pinnedShoppingRow }
@@ -3844,6 +3860,13 @@
 		)
 			clearEditingShoppingNoteState();
 		if (!editingShoppingId && !editingShoppingNoteId) pinnedShoppingRow = null;
+		if (recentlyAddedShoppingIds.length > 0) {
+			const existingIds = new Set(kitchen.shopping.map((entry) => entry.id));
+			const nextPinned = recentlyAddedShoppingIds.filter((id) => existingIds.has(id));
+			if (nextPinned.length !== recentlyAddedShoppingIds.length) {
+				recentlyAddedShoppingIds = nextPinned;
+			}
+		}
 		shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 		shoppingSourceFilter = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
 		if (kitchen.shopping.length === 0 && shoppingQuery) shoppingQuery = '';
@@ -4047,7 +4070,8 @@
 				recipesById,
 				meals: kitchen.meals,
 				attributionIndex: shoppingAttributionIndex,
-				pinnedIds: [editingShoppingId, editingShoppingNoteId].filter(Boolean)
+				pinnedIds: [editingShoppingId, editingShoppingNoteId].filter(Boolean),
+				alwaysVisibleIds: recentlyAddedShoppingIds
 			}),
 			shoppingSort,
 			{ pinnedRow: pinnedShoppingRow }
@@ -5239,6 +5263,9 @@
 	function navigate(id: string) {
 		if (page === 'planner' && id !== 'planner') {
 			recordCalendarScroll();
+		}
+		if (page === 'shopping' && id !== 'shopping' && recentlyAddedShoppingIds.length > 0) {
+			recentlyAddedShoppingIds = [];
 		}
 		const hadInlineDraft = Boolean(pantryDraft || editingShoppingId);
 		commitInlineEdits();
@@ -8549,6 +8576,9 @@
 				clearEditingShoppingNoteState();
 			}
 		}
+		if (resolved !== shoppingSourceFilter && recentlyAddedShoppingIds.length > 0) {
+			recentlyAddedShoppingIds = [];
+		}
 		shoppingSourceFilter = resolved;
 		announceShoppingFilter();
 	}
@@ -8634,16 +8664,46 @@
 		} else {
 			kitchen.shopping.splice(firstCheckedIndex, 0, ...accepted);
 		}
+		const visibleAcceptedIds = new Set(
+			filterShoppingItems(accepted, shoppingFilter, shoppingSourceFilter, {
+				query: shoppingQuery,
+				recipesById,
+				meals: kitchen.meals,
+				attributionIndex: shoppingAttributionIndex
+			}).map((item) => item.id)
+		);
+		const hiddenAccepted = accepted.filter((item) => !visibleAcceptedIds.has(item.id));
+		if (hiddenAccepted.length > 0) {
+			const mergedPinned = new Set(recentlyAddedShoppingIds);
+			for (const item of hiddenAccepted) mergedPinned.add(item.id);
+			recentlyAddedShoppingIds = [...mergedPinned];
+		}
 		shoppingText = '';
 		voiceController.resetShoppingDraft();
-		if (accepted.length < additions.length) {
+		const capped = accepted.length < additions.length;
+		if (hiddenAccepted.length > 0) {
+			const sourceLabel =
+				shoppingSourceFilter !== 'all'
+					? activeShoppingScopeOption?.shortLabel || shoppingSourceLabel(shoppingSourceFilter)
+					: undefined;
+			notify(
+				formatPinnedQuickAddNotice(hiddenAccepted, {
+					query: shoppingQuery,
+					sourceLabel,
+					capped
+				})
+			);
+		} else if (capped) {
 			notify('Your shopping list can hold up to 1,000 items.');
 		}
 	}
-	function movePurchasedToPantry() {
+	function movePurchasedToPantry(selectedIds?: Iterable<string>) {
 		if (!requireActiveHouseholdSession()) return;
 		commitInlineEdits();
-		const checked = kitchen.shopping.filter((i) => i.checked);
+		const selection = selectedIds ? new Set(selectedIds) : undefined;
+		const checked = kitchen.shopping.filter(
+			(i) => i.checked && (!selection || selection.has(i.id))
+		);
 		if (!checked.length) {
 			notify('Mark items purchased first to move them to your pantry.');
 			return;
@@ -8659,7 +8719,7 @@
 		}
 		applyPantryShoppingMutation({
 			mutate: (previous) => {
-				const updated = movePurchasesToPantry(previous, currentCalendarNow());
+				const updated = movePurchasesToPantry(previous, currentCalendarNow(), undefined, selection);
 				return {
 					pantry: updated.pantry,
 					shopping: updated.shopping,
@@ -13639,6 +13699,7 @@
 						bind:shoppingQuery
 						bind:shoppingSort
 						bind:pinnedShoppingRow
+						bind:recentlyAddedShoppingIds
 						bind:shoppingText
 						bind:shoppingMicButton
 						bind:editingShoppingId
