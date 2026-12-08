@@ -1,7 +1,24 @@
 import { spawnSync } from 'node:child_process';
+import { availableParallelism } from 'node:os';
 
 export const DEFAULT_TEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_TEST_GLOB = 'tests/**/*.test.ts';
+export const MAX_DEFAULT_TEST_CONCURRENCY = 4;
+
+/**
+ * Resolve the default `--test-concurrency` worker cap from available CPU parallelism.
+ *
+ * @param {number} [parallelism]
+ * @returns {number}
+ */
+export function resolveDefaultTestConcurrency(parallelism = availableParallelism()) {
+	if (!Number.isFinite(parallelism) || parallelism <= 1) {
+		return 1;
+	}
+	return Math.max(1, Math.min(MAX_DEFAULT_TEST_CONCURRENCY, Math.floor(parallelism) - 1));
+}
+
+export const DEFAULT_TEST_CONCURRENCY = resolveDefaultTestConcurrency();
 
 /** @type {ReadonlySet<string>} */
 const VALUE_TAKING_FLAGS = new Set([
@@ -91,13 +108,15 @@ const VALUE_TAKING_FLAGS = new Set([
 ]);
 
 /**
- * Build CLI arguments for `node --test` with recursive test discovery and a default timeout.
+ * Build CLI arguments for `node --test` with recursive test discovery, a default timeout,
+ * and bounded default worker concurrency.
  *
  * @param {readonly string[]} [rawArgs]
  * @returns {string[]}
  */
 export function buildNodeTestArgs(rawArgs = []) {
 	let hasTestTimeout = false;
+	let hasTestConcurrency = false;
 	let hasPositionalTarget = false;
 	let afterDoubleDash = false;
 	/** @type {string[]} */
@@ -126,6 +145,10 @@ export function buildNodeTestArgs(rawArgs = []) {
 			hasTestTimeout = true;
 		}
 
+		if (arg === '--test-concurrency' || arg.startsWith('--test-concurrency=')) {
+			hasTestConcurrency = true;
+		}
+
 		if (VALUE_TAKING_FLAGS.has(arg)) {
 			forwardedArgs.push(arg);
 			if (index + 1 < rawArgs.length) {
@@ -145,6 +168,9 @@ export function buildNodeTestArgs(rawArgs = []) {
 	const args = ['--test'];
 	if (!hasTestTimeout) {
 		args.push(`--test-timeout=${DEFAULT_TEST_TIMEOUT_MS}`);
+	}
+	if (!hasTestConcurrency) {
+		args.push(`--test-concurrency=${DEFAULT_TEST_CONCURRENCY}`);
 	}
 	args.push(...forwardedArgs);
 	if (!hasPositionalTarget) {

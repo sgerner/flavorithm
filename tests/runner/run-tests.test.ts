@@ -7,11 +7,15 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import {
 	buildNodeTestArgs,
+	DEFAULT_TEST_CONCURRENCY,
 	DEFAULT_TEST_GLOB,
-	DEFAULT_TEST_TIMEOUT_MS
+	DEFAULT_TEST_TIMEOUT_MS,
+	MAX_DEFAULT_TEST_CONCURRENCY,
+	resolveDefaultTestConcurrency
 } from '../../scripts/run-tests.mjs';
 
 const runnerScriptPath = resolve('scripts/run-tests.mjs');
+const defaultConcurrencyFlag = `--test-concurrency=${DEFAULT_TEST_CONCURRENCY}`;
 
 /**
  * @param {(dir: string) => void} fn
@@ -26,12 +30,37 @@ function withTempFixtureDir(fn: (dir: string) => void): void {
 	}
 }
 
-test('buildNodeTestArgs defaults to recursive test discovery and 30s timeout without force-exit', () => {
+test('buildNodeTestArgs defaults to recursive test discovery, bounded concurrency, and 30s timeout without force-exit', () => {
 	assert.equal(DEFAULT_TEST_TIMEOUT_MS, 30_000);
 	assert.equal(DEFAULT_TEST_GLOB, 'tests/**/*.test.ts');
-	assert.deepEqual(buildNodeTestArgs(), ['--test', '--test-timeout=30000', 'tests/**/*.test.ts']);
-	assert.deepEqual(buildNodeTestArgs([]), ['--test', '--test-timeout=30000', 'tests/**/*.test.ts']);
+	assert.equal(MAX_DEFAULT_TEST_CONCURRENCY, 4);
+	assert.equal(DEFAULT_TEST_CONCURRENCY, resolveDefaultTestConcurrency());
+	assert.deepEqual(buildNodeTestArgs(), [
+		'--test',
+		'--test-timeout=30000',
+		defaultConcurrencyFlag,
+		'tests/**/*.test.ts'
+	]);
+	assert.deepEqual(buildNodeTestArgs([]), [
+		'--test',
+		'--test-timeout=30000',
+		defaultConcurrencyFlag,
+		'tests/**/*.test.ts'
+	]);
 	assert.equal(buildNodeTestArgs(['--watch']).includes('--test-force-exit'), false);
+});
+
+test('resolveDefaultTestConcurrency clamps worker counts across CPU configurations', () => {
+	assert.equal(resolveDefaultTestConcurrency(Number.NaN), 1);
+	assert.equal(resolveDefaultTestConcurrency(0), 1);
+	assert.equal(resolveDefaultTestConcurrency(-4), 1);
+	assert.equal(resolveDefaultTestConcurrency(1), 1);
+	assert.equal(resolveDefaultTestConcurrency(2), 1);
+	assert.equal(resolveDefaultTestConcurrency(3), 2);
+	assert.equal(resolveDefaultTestConcurrency(4), 3);
+	assert.equal(resolveDefaultTestConcurrency(5), 4);
+	assert.equal(resolveDefaultTestConcurrency(8), 4);
+	assert.equal(resolveDefaultTestConcurrency(16), 4);
 });
 
 test('buildNodeTestArgs honors relative and absolute target file paths without appending default glob', () => {
@@ -41,16 +70,19 @@ test('buildNodeTestArgs honors relative and absolute target file paths without a
 	assert.deepEqual(buildNodeTestArgs([relativeTarget]), [
 		'--test',
 		'--test-timeout=30000',
+		defaultConcurrencyFlag,
 		relativeTarget
 	]);
 	assert.deepEqual(buildNodeTestArgs([absoluteTarget]), [
 		'--test',
 		'--test-timeout=30000',
+		defaultConcurrencyFlag,
 		absoluteTarget
 	]);
 	assert.deepEqual(buildNodeTestArgs(['--', relativeTarget]), [
 		'--test',
 		'--test-timeout=30000',
+		defaultConcurrencyFlag,
 		'--',
 		relativeTarget
 	]);
@@ -60,6 +92,7 @@ test('buildNodeTestArgs preserves recursive discovery across equals and space-se
 	assert.deepEqual(buildNodeTestArgs(['--test-name-pattern=readiness']), [
 		'--test',
 		'--test-timeout=30000',
+		defaultConcurrencyFlag,
 		'--test-name-pattern=readiness',
 		'tests/**/*.test.ts'
 	]);
@@ -67,6 +100,7 @@ test('buildNodeTestArgs preserves recursive discovery across equals and space-se
 	assert.deepEqual(buildNodeTestArgs(['--test-name-pattern', 'readiness']), [
 		'--test',
 		'--test-timeout=30000',
+		defaultConcurrencyFlag,
 		'--test-name-pattern',
 		'readiness',
 		'tests/**/*.test.ts'
@@ -86,6 +120,7 @@ test('buildNodeTestArgs preserves recursive discovery across equals and space-se
 		[
 			'--test',
 			'--test-timeout=30000',
+			defaultConcurrencyFlag,
 			'--test-reporter',
 			'tap',
 			'--import',
@@ -103,6 +138,7 @@ test('buildNodeTestArgs preserves recursive discovery across equals and space-se
 		[
 			'--test',
 			'--test-timeout=30000',
+			defaultConcurrencyFlag,
 			'--test-name-pattern',
 			'specific check',
 			'tests/readiness.test.ts'
@@ -110,15 +146,17 @@ test('buildNodeTestArgs preserves recursive discovery across equals and space-se
 	);
 });
 
-test('buildNodeTestArgs respects explicit --test-timeout overrides', () => {
+test('buildNodeTestArgs respects explicit --test-timeout and --test-concurrency overrides', () => {
 	assert.deepEqual(buildNodeTestArgs(['--test-timeout=5000']), [
 		'--test',
+		defaultConcurrencyFlag,
 		'--test-timeout=5000',
 		'tests/**/*.test.ts'
 	]);
 
 	assert.deepEqual(buildNodeTestArgs(['--test-timeout', '5000']), [
 		'--test',
+		defaultConcurrencyFlag,
 		'--test-timeout',
 		'5000',
 		'tests/**/*.test.ts'
@@ -126,9 +164,33 @@ test('buildNodeTestArgs respects explicit --test-timeout overrides', () => {
 
 	assert.deepEqual(buildNodeTestArgs(['--test-timeout', '250', 'tests/domain.test.ts']), [
 		'--test',
+		defaultConcurrencyFlag,
 		'--test-timeout',
 		'250',
 		'tests/domain.test.ts'
+	]);
+
+	assert.deepEqual(buildNodeTestArgs(['--test-concurrency=2']), [
+		'--test',
+		'--test-timeout=30000',
+		'--test-concurrency=2',
+		'tests/**/*.test.ts'
+	]);
+
+	assert.deepEqual(buildNodeTestArgs(['--test-concurrency', '6', 'tests/domain.test.ts']), [
+		'--test',
+		'--test-timeout=30000',
+		'--test-concurrency',
+		'6',
+		'tests/domain.test.ts'
+	]);
+
+	assert.deepEqual(buildNodeTestArgs(['--', '--test-concurrency=2']), [
+		'--test',
+		'--test-timeout=30000',
+		defaultConcurrencyFlag,
+		'--',
+		'--test-concurrency=2'
 	]);
 });
 

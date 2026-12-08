@@ -320,15 +320,26 @@ test('meal, leftover, pantry, invite, thinking budget, and auth validators enfor
 	const delimiterBeforeClose = `${','.repeat(19_999)}]`;
 	const bracketOnlyDelimiters = `[Produce${','.repeat(19_990)}]`;
 	const invalidThenBracketOnly = `0 g flour, [Dairy${';'.repeat(19_975)}]`;
-	const perfStart = performance.now();
-	assert.equal(validatePantryInput(bracketedBulk), '');
-	assert.equal(validatePantryInput(delimiterBeforeClose), '');
-	assert.match(validatePantryInput(bracketOnlyDelimiters), /quantity above zero/);
-	assert.match(validatePantryInput(invalidThenBracketOnly), /quantity above zero/);
-	const perfElapsedMs = performance.now() - perfStart;
+	const runPantryValidationBatch = () => {
+		assert.equal(validatePantryInput(bracketedBulk), '');
+		assert.equal(validatePantryInput(delimiterBeforeClose), '');
+		assert.match(validatePantryInput(bracketOnlyDelimiters), /quantity above zero/);
+		assert.match(validatePantryInput(invalidThenBracketOnly), /quantity above zero/);
+	};
+	for (let warmup = 0; warmup < 5; warmup++) {
+		runPantryValidationBatch();
+	}
+	const perfSamplesMs: number[] = [];
+	for (let sample = 0; sample < 11; sample++) {
+		const perfStart = performance.now();
+		runPantryValidationBatch();
+		perfSamplesMs.push(performance.now() - perfStart);
+	}
+	perfSamplesMs.sort((a, b) => a - b);
+	const perfP50Ms = perfSamplesMs[Math.floor(perfSamplesMs.length / 2)];
 	assert.ok(
-		perfElapsedMs < 50,
-		`expected 20k-char bracketed pantry validations under 50ms, got ${perfElapsedMs.toFixed(2)}ms`
+		perfP50Ms < 50,
+		`expected 20k-char bracketed pantry validations p50 under 50ms, got ${perfP50Ms.toFixed(2)}ms`
 	);
 
 	assert.equal(validateInviteCode('INV-123'), '');
@@ -474,15 +485,26 @@ test('meal, leftover, pantry, invite, and auth validators enforce exact bounds',
 	const delimiterBeforeClose = `${','.repeat(19_999)}]`;
 	const bracketOnlyDelimiters = `[Produce${','.repeat(19_990)}]`;
 	const invalidThenBracketOnly = `0 g flour, [Dairy${';'.repeat(19_975)}]`;
-	const perfStart = performance.now();
-	assert.equal(validatePantryInput(bracketedBulk), '');
-	assert.equal(validatePantryInput(delimiterBeforeClose), '');
-	assert.match(validatePantryInput(bracketOnlyDelimiters), /quantity above zero/);
-	assert.match(validatePantryInput(invalidThenBracketOnly), /quantity above zero/);
-	const perfElapsedMs = performance.now() - perfStart;
+	const runPantryValidationBatch = () => {
+		assert.equal(validatePantryInput(bracketedBulk), '');
+		assert.equal(validatePantryInput(delimiterBeforeClose), '');
+		assert.match(validatePantryInput(bracketOnlyDelimiters), /quantity above zero/);
+		assert.match(validatePantryInput(invalidThenBracketOnly), /quantity above zero/);
+	};
+	for (let warmup = 0; warmup < 5; warmup++) {
+		runPantryValidationBatch();
+	}
+	const perfSamplesMs: number[] = [];
+	for (let sample = 0; sample < 11; sample++) {
+		const perfStart = performance.now();
+		runPantryValidationBatch();
+		perfSamplesMs.push(performance.now() - perfStart);
+	}
+	perfSamplesMs.sort((a, b) => a - b);
+	const perfP50Ms = perfSamplesMs[Math.floor(perfSamplesMs.length / 2)];
 	assert.ok(
-		perfElapsedMs < 50,
-		`expected 20k-char bracketed pantry validations under 50ms, got ${perfElapsedMs.toFixed(2)}ms`
+		perfP50Ms < 50,
+		`expected 20k-char bracketed pantry validations p50 under 50ms, got ${perfP50Ms.toFixed(2)}ms`
 	);
 
 	assert.equal(validateInviteCode('INV-123'), '');
