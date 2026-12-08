@@ -8254,6 +8254,7 @@
 		shoppingRangeError = '';
 	}
 	function stepWeek(delta: number, now: Date = new Date()) {
+		if (weekServingsOpen) closeWeekServingsPicker();
 		weekOffset += delta;
 		syncShoppingRangeToVisibleWeek(now);
 		if (weekOffset === 0) {
@@ -8267,6 +8268,7 @@
 	}
 	function showCurrentWeek(nowOrEvent?: Date | Event) {
 		const now = nowOrEvent instanceof Date ? nowOrEvent : new Date();
+		if (weekServingsOpen) closeWeekServingsPicker();
 		weekOffset = 0;
 		syncShoppingRangeToVisibleWeek(now);
 		void scrollCalendarToDate(dateKey(now), true);
@@ -8979,7 +8981,7 @@
 			return;
 		}
 		if (scaled.status === 'unchanged') {
-			weekServingsOpen = false;
+			closeWeekServingsPicker(true);
 			notify(
 				`Planned meals this week are already set to ${targetServings} ${targetServings === 1 ? 'serving' : 'servings'}.`
 			);
@@ -8999,7 +9001,7 @@
 		pruneEditingShoppingState();
 		const retired = countRetiredIds(customizedBefore, kitchen.shopping);
 		const appliedKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
-		weekServingsOpen = false;
+		closeWeekServingsPicker(true);
 		const mealWord = scaled.updatedCount === 1 ? 'meal' : 'meals';
 		const servingWord = targetServings === 1 ? 'serving' : 'servings';
 		notify(
@@ -9204,11 +9206,17 @@
 		if (!requireActiveHouseholdSession()) return;
 		if (pickingForSlot && mealDate && isMealSlot(mealSlot)) {
 			if (pickerServingsError) {
+				(
+					pickerServingsInputEl?.closest?.('.picker-servings-bar') ?? pickerServingsInputEl
+				)?.scrollIntoView?.({ block: 'nearest' });
 				pickerServingsInputEl?.focus({ preventScroll: true });
 				return;
 			}
 			if (sessionPickerServings !== null && !isValidQuickPlannerServings(sessionPickerServings)) {
 				pickerServingsError = validateQuickPlannerServings(sessionPickerServings);
+				(
+					pickerServingsInputEl?.closest?.('.picker-servings-bar') ?? pickerServingsInputEl
+				)?.scrollIntoView?.({ block: 'nearest' });
 				pickerServingsInputEl?.focus({ preventScroll: true });
 				return;
 			}
@@ -16936,6 +16944,83 @@
 		.picker-servings-controls {
 			width: 100%;
 			justify-content: space-between;
+		}
+	}
+	@media (max-height: 500px) and (orientation: landscape) {
+		:global(.main-content:has(.week-servings-panel)) {
+			padding-top: 8px;
+			padding-bottom: max(
+				calc(11.5rem + env(safe-area-inset-bottom)),
+				calc(10.5rem + var(--toast-clearance, 0px))
+			);
+		}
+		:global(.main-content:has(.week-servings-panel) .starter-note) {
+			display: none;
+		}
+		:global(.main-content:has(.week-servings-panel) .page-heading) {
+			margin-bottom: 6px;
+		}
+		:global(.main-content:has(.week-servings-panel) .page-heading > div) {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: baseline;
+			gap: 2px 12px;
+		}
+		:global(.main-content:has(.week-servings-panel) .page-heading p) {
+			margin-top: 0;
+			font-size: 13px;
+		}
+		:global(.main-content:has(.week-servings-panel) .calendar-toolbar) {
+			margin: 6px 0;
+		}
+		.week-servings-panel {
+			position: fixed;
+			left: 0;
+			right: 0;
+			bottom: 0;
+			z-index: 60;
+			margin: 0;
+			gap: 5px;
+			max-height: min(68dvh, calc(100dvh - 58px));
+			overflow-y: auto;
+			overscroll-behavior: contain;
+			padding: 6px max(16px, env(safe-area-inset-right))
+				calc(max(6px, env(safe-area-inset-bottom)) + var(--toast-clearance, 0px))
+				max(16px, env(safe-area-inset-left));
+			border-width: 1px 0 0;
+			background: var(--paper);
+			box-shadow: 0 -10px 32px #0002;
+		}
+		.week-servings-presets {
+			flex-wrap: nowrap;
+			overflow-x: auto;
+			overflow-y: hidden;
+			overscroll-behavior-x: contain;
+			scrollbar-width: none;
+			-webkit-overflow-scrolling: touch;
+			gap: 6px;
+		}
+		.week-servings-presets::-webkit-scrollbar {
+			display: none;
+		}
+		.week-servings-presets button {
+			flex: 0 0 auto;
+			white-space: nowrap;
+			padding: 6px 10px;
+		}
+		.week-servings-fields {
+			gap: 8px 12px;
+		}
+		.week-servings-field {
+			gap: 2px;
+		}
+		.week-servings-actions {
+			flex-wrap: nowrap;
+			gap: 8px;
+		}
+		.week-servings-summary {
+			font-size: 12px;
+			line-height: 1.3;
 		}
 	}
 	@media (pointer: coarse) {
