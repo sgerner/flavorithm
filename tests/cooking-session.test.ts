@@ -618,12 +618,13 @@ test('+page.svelte in-memory cooking session snapshot, resume bar, Ask Basil res
 			],
 			snapBeforeStepDelete
 		);
+		const pinnedSession = api.cookingSessions[key] as Record<string, unknown> | undefined;
 		assert.ok(
-			api.cookingSessions[key],
+			pinnedSession,
 			'pinned Basil session should survive when last checked step is removed'
 		);
-		assert.equal(api.cookingSessions[key].scrollTop, 840);
-		assert.equal(api.cookingSessions[key].resumeFocusTarget, 'ask-basil');
+		assert.equal(pinnedSession.scrollTop, 840);
+		assert.equal(pinnedSession.resumeFocusTarget, 'ask-basil');
 		api.restorePinnedButlerRecipe();
 		assert.equal(api.selected?.id, recipe.id);
 		assert.equal(api.selectedDetailScrollTop, 840);
@@ -651,8 +652,9 @@ test('+page.svelte in-memory cooking session snapshot, resume bar, Ask Basil res
 		assert.equal(api.selectedDetailNutritionMode, 'serving');
 		assert.equal(api.selectedDetailScrollTop, 0);
 		assert.equal(api.selectedDetailResumeFocusTarget, null);
-		assert.equal(api.cookingSessions[key]?.customServings, 6);
-		assert.equal(api.cookingSessions[key]?.scrollTop, 620);
+		const snapshottedSession = api.cookingSessions[key] as Record<string, unknown> | undefined;
+		assert.equal(snapshottedSession?.customServings, 6);
+		assert.equal(snapshottedSession?.scrollTop, 620);
 
 		// 12. Basil recipe.open resets detail scroll/focus/nutritionMode cleanly while preserving detailReturnFocus
 		api.setRecipeDetail(null);
