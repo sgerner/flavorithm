@@ -200,7 +200,7 @@ html[data-theme='vox'] {
 	box-sizing: border-box;
 }
 html {
-	scroll-padding-top: 90px;
+	scroll-padding-top: calc(var(--topbar-clearance, 90px) + var(--page-voice-clearance, 0px));
 	scroll-padding-bottom: max(
 		calc(6.5rem + env(safe-area-inset-bottom)),
 		var(--toast-clearance, 0px)
@@ -1893,6 +1893,7 @@ span.cuisine-badge {
 	width: min(100%, 520px);
 	background: var(--paper);
 	padding: 40px;
+	scroll-padding-top: var(--modal-top-clearance, 0px);
 	scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom) + var(--toast-clearance, 0px));
 	position: relative;
 	max-height: calc(100dvh - 56px);
@@ -2236,6 +2237,7 @@ textarea[aria-invalid='true'] {
 	width: 100%;
 	max-height: calc(100dvh - 56px);
 	padding-bottom: var(--toast-clearance, 0px);
+	scroll-padding-top: var(--modal-top-clearance, 0px);
 	scroll-padding-bottom: var(--toast-clearance, 0px);
 	overflow: auto;
 	background: var(--paper);
@@ -2688,7 +2690,7 @@ textarea[aria-invalid='true'] {
 }
 @media (max-width: 900px) {
 	html {
-		scroll-padding-top: 77px;
+		scroll-padding-top: calc(var(--topbar-clearance, 77px) + var(--page-voice-clearance, 0px));
 	}
 	.sidebar {
 		width: 190px;
@@ -3361,7 +3363,7 @@ textarea[aria-invalid='true'] {
 
 @media (max-width: 650px) {
 	html {
-		scroll-padding-top: 74px;
+		scroll-padding-top: calc(var(--topbar-clearance, 74px) + var(--page-voice-clearance, 0px));
 	}
 
 	.app-shell,
@@ -3888,6 +3890,7 @@ textarea[aria-invalid='true'] {
 		max-width: none;
 		max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
 		padding: 48px 16px max(20px, env(safe-area-inset-bottom));
+		scroll-padding-top: var(--modal-top-clearance, 0px);
 		scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom) + var(--toast-clearance, 0px));
 		overscroll-behavior: contain;
 	}
@@ -4755,6 +4758,7 @@ textarea[aria-invalid='true'] {
 .flavor-dialog.capture-dialog {
 	width: min(100%, 690px);
 	max-width: 690px;
+	scroll-padding-top: var(--modal-top-clearance, 0px);
 	scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom) + var(--toast-clearance, 0px));
 }
 
@@ -5438,7 +5442,7 @@ textarea[aria-invalid='true'] {
    hero banner on Discover, and stack the planner calendar grid. */
 @media (max-height: 500px) and (orientation: landscape) {
 	html {
-		scroll-padding-top: 66px;
+		scroll-padding-top: calc(var(--topbar-clearance, 66px) + var(--page-voice-clearance, 0px));
 	}
 	.sidebar {
 		width: min(246px, calc(100vw - 44px));
@@ -5768,6 +5772,7 @@ textarea[aria-invalid='true'] {
 	.flavor-dialog.wide {
 		max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
 		padding: 24px 16px max(20px, env(safe-area-inset-bottom));
+		scroll-padding-top: var(--modal-top-clearance, 0px);
 		scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom) + var(--toast-clearance, 0px));
 		overscroll-behavior: contain;
 	}
