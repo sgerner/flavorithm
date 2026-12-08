@@ -185,6 +185,21 @@ test('buildNodeTestArgs respects explicit --test-timeout and --test-concurrency 
 		'tests/domain.test.ts'
 	]);
 
+	assert.deepEqual(buildNodeTestArgs(['tests/domain.test.ts', '--test-concurrency=2']), [
+		'--test',
+		'--test-timeout=30000',
+		'--test-concurrency=2',
+		'tests/domain.test.ts'
+	]);
+
+	assert.deepEqual(buildNodeTestArgs(['tests/domain.test.ts', '--test-concurrency', '6']), [
+		'--test',
+		'--test-timeout=30000',
+		'--test-concurrency',
+		'6',
+		'tests/domain.test.ts'
+	]);
+
 	assert.deepEqual(buildNodeTestArgs(['--', '--test-concurrency=2']), [
 		'--test',
 		'--test-timeout=30000',
@@ -192,6 +207,183 @@ test('buildNodeTestArgs respects explicit --test-timeout and --test-concurrency 
 		'--',
 		'--test-concurrency=2'
 	]);
+
+	assert.deepEqual(buildNodeTestArgs(['tests/domain.test.ts', '--test-timeout=250']), [
+		'--test',
+		defaultConcurrencyFlag,
+		'--test-timeout=250',
+		'tests/domain.test.ts'
+	]);
+
+	assert.deepEqual(buildNodeTestArgs(['tests/domain.test.ts', '--test-timeout', '250']), [
+		'--test',
+		defaultConcurrencyFlag,
+		'--test-timeout',
+		'250',
+		'tests/domain.test.ts'
+	]);
+});
+
+test('buildNodeTestArgs hoists trailing CLI flags ahead of targets and preserves -- passthrough', () => {
+	assert.deepEqual(
+		buildNodeTestArgs([
+			'tests/readiness.test.ts',
+			'--test-name-pattern',
+			'specific check',
+			'--test-reporter=tap',
+			'--watch'
+		]),
+		[
+			'--test',
+			'--test-timeout=30000',
+			defaultConcurrencyFlag,
+			'--test-name-pattern',
+			'specific check',
+			'--test-reporter=tap',
+			'--watch',
+			'tests/readiness.test.ts'
+		]
+	);
+
+	assert.deepEqual(buildNodeTestArgs(['--', '--test-timeout=250']), [
+		'--test',
+		'--test-timeout=30000',
+		defaultConcurrencyFlag,
+		'--',
+		'--test-timeout=250'
+	]);
+
+	assert.deepEqual(
+		buildNodeTestArgs(['tests/domain.test.ts', '--test-reporter=tap', '--', '--test-timeout=250']),
+		[
+			'--test',
+			'--test-timeout=30000',
+			defaultConcurrencyFlag,
+			'--test-reporter=tap',
+			'--',
+			'tests/domain.test.ts',
+			'--test-timeout=250'
+		]
+	);
+
+	assert.deepEqual(buildNodeTestArgs(['--']), [
+		'--test',
+		'--test-timeout=30000',
+		defaultConcurrencyFlag,
+		'--',
+		'tests/**/*.test.ts'
+	]);
+});
+
+test('buildNodeTestArgs expands directory targets and preserves files, globs, stdin, and missing paths', () => {
+	withTempFixtureDir((dir) => {
+		const nestedDir = join(dir, 'tests', 'nested');
+		mkdirSync(nestedDir, { recursive: true });
+		writeFileSync(join(nestedDir, 'sample.test.ts'), '');
+
+		assert.deepEqual(buildNodeTestArgs(['tests/nested'], { cwd: dir }), [
+			'--test',
+			'--test-timeout=30000',
+			defaultConcurrencyFlag,
+			'tests/nested/**/*.test.ts'
+		]);
+
+		assert.deepEqual(buildNodeTestArgs(['tests/nested/'], { cwd: dir }), [
+			'--test',
+			'--test-timeout=30000',
+			defaultConcurrencyFlag,
+			'tests/nested/**/*.test.ts'
+		]);
+
+		assert.deepEqual(buildNodeTestArgs(['tests/nested///'], { cwd: dir }), [
+			'--test',
+			'--test-timeout=30000',
+			defaultConcurrencyFlag,
+			'tests/nested/**/*.test.ts'
+		]);
+
+		assert.deepEqual(buildNodeTestArgs([nestedDir], { cwd: dir }), [
+			'--test',
+			'--test-timeout=30000',
+			defaultConcurrencyFlag,
+			`${nestedDir}/**/*.test.ts`
+		]);
+
+		assert.deepEqual(
+			buildNodeTestArgs(['tests/nested/', '--test-name-pattern', 'nested beta'], { cwd: dir }),
+			[
+				'--test',
+				'--test-timeout=30000',
+				defaultConcurrencyFlag,
+				'--test-name-pattern',
+				'nested beta',
+				'tests/nested/**/*.test.ts'
+			]
+		);
+
+		assert.deepEqual(
+			buildNodeTestArgs(
+				['tests/nested/sample.test.ts', 'tests/**/*.test.ts', 'tests/missing-dir', '-'],
+				{ cwd: dir }
+			),
+			[
+				'--test',
+				'--test-timeout=30000',
+				defaultConcurrencyFlag,
+				'tests/nested/sample.test.ts',
+				'tests/**/*.test.ts',
+				'tests/missing-dir',
+				'-'
+			]
+		);
+	});
+});
+
+test('buildNodeTestArgs aligns value-taking flags with Node 24 CLI options', () => {
+	assert.deepEqual(
+		buildNodeTestArgs(['--build-snapshot', './entry.js', '--prof-process', 'isolate.log']),
+		[
+			'--test',
+			'--test-timeout=30000',
+			defaultConcurrencyFlag,
+			'--build-snapshot',
+			'./entry.js',
+			'--prof-process',
+			'isolate.log',
+			'tests/**/*.test.ts'
+		]
+	);
+
+	assert.deepEqual(buildNodeTestArgs(['tests/domain.test.ts', '--build-snapshot', './entry.js']), [
+		'--test',
+		'--test-timeout=30000',
+		defaultConcurrencyFlag,
+		'--build-snapshot',
+		'./entry.js',
+		'tests/domain.test.ts'
+	]);
+
+	assert.deepEqual(buildNodeTestArgs(['--max-old-space-size=4096']), [
+		'--test',
+		'--test-timeout=30000',
+		defaultConcurrencyFlag,
+		'--max-old-space-size=4096',
+		'tests/**/*.test.ts'
+	]);
+
+	for (const removedFlag of [
+		'--max-old-space-size',
+		'--test-coverage-statements',
+		'--test-tag-filter'
+	]) {
+		assert.deepEqual(buildNodeTestArgs([removedFlag, 'tests/domain.test.ts']), [
+			'--test',
+			'--test-timeout=30000',
+			defaultConcurrencyFlag,
+			removedFlag,
+			'tests/domain.test.ts'
+		]);
+	}
 });
 
 test('run-tests.mjs discovers nested suites recursively, skips scripts/, and supports file and pattern filters', () => {
@@ -283,6 +475,27 @@ throw new Error('smoke-test.mjs must not be discovered by unit test runner');
 		assert.ok(readFileSync(logPath, 'utf8').includes('preload'));
 		assert.ok(readFileSync(logPath, 'utf8').includes('nested'));
 		assert.equal(readFileSync(logPath, 'utf8').includes('top'), false);
+
+		writeFileSync(logPath, '');
+		const directoryRun = spawnSync(
+			process.execPath,
+			[runnerScriptPath, 'tests/nested/', '--test-reporter=tap'],
+			{ cwd: dir, encoding: 'utf8' }
+		);
+		assert.equal(directoryRun.status, 0, directoryRun.stderr);
+		assert.match(directoryRun.stdout, /# pass 1/);
+		assert.deepEqual(readFileSync(logPath, 'utf8').trim().split('\n'), ['nested']);
+
+		writeFileSync(logPath, '');
+		const trailingPatternRun = spawnSync(
+			process.execPath,
+			[runnerScriptPath, 'tests', '--test-reporter=tap', '--test-name-pattern', 'top-level alpha'],
+			{ cwd: dir, encoding: 'utf8' }
+		);
+		assert.equal(trailingPatternRun.status, 0, trailingPatternRun.stderr);
+		assert.match(trailingPatternRun.stdout, /ok \d+ - top-level alpha test/);
+		assert.doesNotMatch(trailingPatternRun.stdout, /nested beta test/);
+		assert.deepEqual(readFileSync(logPath, 'utf8').trim().split('\n'), ['top']);
 	});
 });
 
@@ -317,6 +530,24 @@ test('stalls past timeout with unreferenced loopback server', async () => {
 		assert.ok(elapsedMs < 5_000, `Expected fast timeout failure, took ${elapsedMs}ms`);
 		assert.match(timedOutRun.stdout, /failureType: 'testTimeoutFailure'/);
 		assert.match(timedOutRun.stdout, /test timed out after 80ms/);
+
+		const trailingTimeoutStartedAt = Date.now();
+		const trailingTimedOutRun = spawnSync(
+			process.execPath,
+			[runnerScriptPath, stallingSuite, '--test-reporter=tap', '--test-timeout=80'],
+			{ cwd: dir, encoding: 'utf8', timeout: 5_000 }
+		);
+		const trailingElapsedMs = Date.now() - trailingTimeoutStartedAt;
+
+		assert.equal(trailingTimedOutRun.error, undefined);
+		assert.equal(trailingTimedOutRun.status, 1);
+		assert.equal(trailingTimedOutRun.signal, null);
+		assert.ok(
+			trailingElapsedMs < 5_000,
+			`Expected fast trailing timeout failure, took ${trailingElapsedMs}ms`
+		);
+		assert.match(trailingTimedOutRun.stdout, /failureType: 'testTimeoutFailure'/);
+		assert.match(trailingTimedOutRun.stdout, /test timed out after 80ms/);
 
 		const signalSuite = join(dir, 'signal.test.ts');
 		writeFileSync(
