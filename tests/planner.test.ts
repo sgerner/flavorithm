@@ -849,7 +849,11 @@ type PlannerHarnessApi = {
 	applyStagedNutrition: () => void;
 	cancelNutrition: () => void;
 	readonly generatedBatch: importSessionMod.GeneratedRecipeBatch;
-	readonly pendingNutrition: { recipeId: string; nutrition: Recipe['nutrition'] } | null;
+	readonly pendingNutrition: {
+		recipeId: string;
+		nutrition: Recipe['nutrition'];
+		requested: importSessionMod.NutritionRefreshSnapshot;
+	} | null;
 	internetSearch: (event?: SubmitEvent) => Promise<void>;
 	cancelSearch: () => void;
 	openImport: (text?: string) => void;
@@ -9223,6 +9227,21 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 		assert.equal(api.error, '');
 		assert.equal(api.modal, 'generate');
 		assert.equal(api.page, 'saved');
+		assert.equal(api.query, 'leftover-query');
+		assert.equal(api.filter, 'Quick & easy');
+		assert.equal(api.hideConflictingRecipes, true);
+		assert.equal(api.showHiddenRecipes, true);
+		assert.equal(api.selectedCuisine, 'Mediterranean');
+		assert.deepEqual([...api.selectedTags], ['stew']);
+		assert.deepEqual([...api.priorityPantryIds], ['p-1']);
+		assert.deepEqual(
+			api.kitchen.recipes.map((recipe) => recipe.id),
+			['r-mid', 'r-old', 'r-conflict']
+		);
+
+		api.saveGeneratedBatch();
+		svelteClient.flush();
+		assert.equal(api.modal, '');
 		assert.equal(api.query, '');
 		assert.equal(api.filter, 'For you');
 		assert.equal(api.hideConflictingRecipes, false);
@@ -9230,10 +9249,6 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 		assert.equal(api.selectedCuisine, '');
 		assert.deepEqual([...api.selectedTags], []);
 		assert.deepEqual([...api.priorityPantryIds], []);
-		assert.deepEqual(
-			api.kitchen.recipes.map((recipe) => recipe.id),
-			['r-mid', 'r-old', 'r-conflict']
-		);
 	} finally {
 		harness.dispose();
 	}
