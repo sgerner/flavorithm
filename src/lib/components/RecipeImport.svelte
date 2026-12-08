@@ -7,7 +7,9 @@
 	import {
 		ArrowDown,
 		ArrowUp,
+		Bookmark,
 		Camera,
+		Copy,
 		Mic,
 		Plus,
 		Settings,
@@ -35,6 +37,7 @@
 	} from '#lib/form-validation.ts';
 	import {
 		applyPreparedImportDraft,
+		buildImportBookmarkletHref,
 		clearImportSourceInPlace,
 		emptyImportSession,
 		isReviewingImportDraft,
@@ -118,7 +121,8 @@
 		close,
 		autoCapture = false,
 		onconsumeautocapture,
-		onbacktosearch
+		onbacktosearch,
+		bookmarkletOrigin = typeof window !== 'undefined' ? (window.location?.origin ?? '') : ''
 	}: {
 		session: ImportSession;
 		visionSupported?: boolean;
@@ -148,6 +152,7 @@
 		autoCapture?: boolean;
 		onconsumeautocapture?: () => void;
 		onbacktosearch?: () => void;
+		bookmarkletOrigin?: string;
 	} = $props();
 	type ImportFooterConfirmation = 'discard' | 'close' | 'offline-cover' | 'open-saved' | null;
 	const STANDALONE_LINK_PATTERN = /^[a-z][a-z0-9+.-]*:\/\/\S+$/i;
@@ -162,6 +167,47 @@
 	let dropUrlError = $state('');
 	let captureSubmitted = $state(false);
 	let draftSubmitted = $state(false);
+	let bookmarkletHref = $derived(buildImportBookmarkletHref(bookmarkletOrigin));
+	let bookmarkletStatus = $state('');
+	let bookmarkletCopied = $state(false);
+	let bookmarkletStatusTimer: ReturnType<typeof setTimeout> | undefined;
+	function setBookmarkletFeedback(message: string, copied: boolean) {
+		clearTimeout(bookmarkletStatusTimer);
+		bookmarkletStatus = message;
+		bookmarkletCopied = copied;
+		bookmarkletStatusTimer = setTimeout(() => {
+			if (!alive) return;
+			bookmarkletCopied = false;
+		}, 3000);
+	}
+	async function copyBookmarklet(fromLinkClick = false) {
+		if (!bookmarkletHref) return;
+		const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
+		if (clipboard && typeof clipboard.writeText === 'function') {
+			try {
+				await clipboard.writeText(bookmarkletHref);
+				if (!alive) return;
+				setBookmarkletFeedback(
+					fromLinkClick
+						? 'Bookmarklet copied. Drag Save to Flavorithm to your bookmarks bar or paste it as a new bookmark URL.'
+						: 'Bookmarklet copied. Create a new bookmark and paste it as the URL.',
+					true
+				);
+				return;
+			} catch {
+				// Fall through to usage guidance when clipboard access is blocked.
+			}
+		}
+		if (!alive) return;
+		setBookmarkletFeedback(
+			'Drag Save to Flavorithm to your bookmarks bar, or right-click it and copy the link address to add a bookmark.',
+			false
+		);
+	}
+	function handleBookmarkletClick(event: MouseEvent) {
+		event.preventDefault();
+		void copyBookmarklet(true);
+	}
 	if (untrack(() => session.draft !== null && session.baseline === null)) {
 		session.baseline = untrack(() => createDraftBaseline(session.draft!));
 	}
@@ -912,6 +958,7 @@
 	});
 	onDestroy(() => {
 		alive = false;
+		clearTimeout(bookmarkletStatusTimer);
 		captureGeneration++;
 		controller?.abort();
 		controller = undefined;
@@ -1715,6 +1762,34 @@
 			Structured recipe text and recipe links work without AI; unstructured pages, rough notes, and
 			photos require a connected model. You’ll review quantities and steps before saving.
 		</p>
+		{#if bookmarkletHref}
+			<section class="bookmarklet-footer" aria-label="Clip from your browser">
+				<div class="bookmarklet-copy">
+					<p class="bookmarklet-title">Clip from your browser</p>
+					<p class="bookmarklet-detail">
+						Drag this button to your bookmarks bar, or copy it to create a mobile bookmark for
+						1-click recipe clipping.
+					</p>
+				</div>
+				<div class="bookmarklet-actions">
+					<a
+						class="secondary bookmarklet-link"
+						href={bookmarkletHref}
+						draggable="true"
+						onclick={handleBookmarkletClick}
+						><Bookmark size={16} aria-hidden="true" />Save to Flavorithm</a
+					>
+					<button class="secondary" type="button" onclick={() => void copyBookmarklet(false)}
+						><Copy size={16} aria-hidden="true" />{bookmarkletCopied
+							? 'Copied bookmarklet'
+							: 'Copy bookmarklet'}</button
+					>
+				</div>
+				{#if bookmarkletStatus}
+					<p class="bookmarklet-status" role="status">{bookmarkletStatus}</p>
+				{/if}
+			</section>
+		{/if}
 		{#if confirmingAction === 'close'}
 			<div class="draft-footer confirming-discard">
 				<p class="discard-prompt" role="status">Cancel import and close?</p>
@@ -2555,5 +2630,52 @@
 		padding: 8px 12px;
 		font-size: 14px;
 		background: var(--surface);
+	}
+	.bookmarklet-footer {
+		margin-top: 16px;
+		padding-top: 14px;
+		border-top: 1px solid var(--line);
+		display: grid;
+		gap: 10px;
+	}
+	.bookmarklet-copy {
+		display: grid;
+		gap: 2px;
+	}
+	.bookmarklet-title {
+		margin: 0;
+		font-size: 14px;
+		font-weight: 600;
+		color: var(--ink);
+	}
+	.bookmarklet-detail {
+		margin: 0;
+		font-size: 13px;
+		line-height: 1.45;
+		color: var(--muted);
+	}
+	.bookmarklet-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		align-items: center;
+	}
+	.bookmarklet-actions .secondary {
+		min-height: 44px;
+		padding: 8px 12px;
+		font-size: 14px;
+	}
+	.bookmarklet-link {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		text-decoration: none;
+		cursor: grab;
+	}
+	.bookmarklet-status {
+		margin: 0;
+		font-size: 13px;
+		line-height: 1.45;
+		color: var(--muted);
 	}
 </style>
