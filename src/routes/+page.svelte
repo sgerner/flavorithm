@@ -377,6 +377,7 @@
 		applyNutritionRefresh,
 		applySingleRecipeTags,
 		buildPinnedTagPills,
+		buildRecipeCookHistoryIndex,
 		buildRecipeFacetPickerOptions,
 		collectHouseholdRecipeTags,
 		cloneRecipe,
@@ -388,6 +389,7 @@
 		filterRecipes,
 		filterRecipesByFacets,
 		finalizeManualRecipe,
+		formatRecipeCookMeta,
 		formatRecipeMaxTimeLabel,
 		formatRecipeRatingFilterLabel,
 		formatRecipeShareText,
@@ -432,6 +434,7 @@
 		toggleRecipePresetFilter,
 		toggleSavedRecipe,
 		type BatchTagSelectionState,
+		type RecipeCookStatusFilter,
 		type RecipeFilterState,
 		toggleRecipeCuisineFilter,
 		toggleRecipeTagFilter,
@@ -928,6 +931,7 @@
 	let showHiddenRecipes = $state(false);
 	let hasSearchedOnline = $state(false);
 	let hideConflictingRecipes = $state(false);
+	let cookStatus = $state<RecipeCookStatusFilter>('all');
 	let selectedTags = $state<string[]>([]);
 	let selectedCuisine = $state('');
 	let sortByView = $state<RecipeViewSortState>(createRecipeSortState());
@@ -946,6 +950,7 @@
 		!isPantryFilterActive &&
 			maxTime === null &&
 			selectedPresets.length === 0 &&
+			cookStatus === 'all' &&
 			filter === DEFAULT_RECIPE_FILTER
 	);
 	let activeRecipeFilters = $derived(
@@ -959,7 +964,8 @@
 			ratingFilter,
 			maxTime,
 			pantryOnly,
-			presets: selectedPresets
+			presets: selectedPresets,
+			cookStatus
 		})
 	);
 	function syncFilterOverflow() {
@@ -1019,6 +1025,7 @@
 		maxTime = next.maxTime ?? null;
 		pantryOnly = Boolean(next.pantryOnly);
 		selectedPresets = [...(next.presets ?? [])];
+		cookStatus = next.cookStatus ?? 'all';
 	}
 	function resetRecipeFilters() {
 		applyRecipeFilterState(resetRecipeFilterState());
@@ -1030,6 +1037,7 @@
 		pantryOnly = false;
 		maxTime = null;
 		selectedPresets = [];
+		cookStatus = 'all';
 		filter = DEFAULT_RECIPE_FILTER;
 		announceRecipeFilter(false);
 	}
@@ -1107,7 +1115,8 @@
 				ratingFilter,
 				maxTime,
 				pantryOnly,
-				presets: selectedPresets
+				presets: selectedPresets,
+				cookStatus
 			},
 			kind,
 			value,
@@ -1133,6 +1142,7 @@
 		maxTime = next.state.maxTime;
 		pantryOnly = next.state.pantryOnly;
 		selectedPresets = next.state.presets;
+		cookStatus = next.state.cookStatus ?? 'all';
 		if (closingDetail) {
 			detailBadgeClosing = true;
 			pendingBadgeChipKey =
@@ -1207,6 +1217,7 @@
 			const currentQuick = isQuickAndEasyActive;
 			const currentPresets = selectedPresets;
 			const currentHidden = showHiddenRecipes;
+			const currentCookStatus = cookStatus;
 			const currentHideConflicts =
 				isRecipeBrowseView(currentPage) && hideConflictingRecipes && hasDietaryRestrictions;
 
@@ -1221,12 +1232,17 @@
 							? currentPantry
 							: key === QUICK_AND_EASY_FILTER
 								? currentQuick
-								: currentPresets.some((preset) => preset === key) || currentFilter === key;
+								: key === 'cooked'
+									? currentCookStatus === 'cooked'
+									: key === 'never-cooked'
+										? currentCookStatus === 'never-cooked'
+										: currentPresets.some((preset) => preset === key) || currentFilter === key;
 			if (preferred !== DEFAULT_RECIPE_FILTER && isKeyActive(preferred)) return preferred;
 			if (currentPantry) return PANTRY_FILTER;
 			if (currentQuick) return QUICK_AND_EASY_FILTER;
 			if (currentPresets.length > 0) return currentPresets[0]!;
 			if (currentFilter !== DEFAULT_RECIPE_FILTER) return currentFilter;
+			if (currentCookStatus !== 'all') return currentCookStatus;
 			if (currentHideConflicts) return 'hide-conflicts';
 			if (currentHidden) return 'hidden';
 			return DEFAULT_RECIPE_FILTER;
@@ -3096,11 +3112,26 @@
 	);
 	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
 	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
+	let recipeCookHistory = $derived(buildRecipeCookHistoryIndex(kitchen.meals));
 
 	let nonFacetMatched = $derived.by(() => {
 		const conflictPrefs = shouldHideConflicts
 			? { diet: kitchen.preferences.diet, allergies: kitchen.preferences.allergies }
 			: undefined;
+		const cookHistory = cookStatus !== 'all' ? recipeCookHistory : undefined;
+		const options =
+			conflictPrefs || cookHistory || ratingFilter !== 'any'
+				? {
+						...(conflictPrefs
+							? {
+									hasConflict: (recipe: Recipe) =>
+										evaluateRecipeConflicts(recipe, conflictPrefs).hasConflict
+								}
+							: {}),
+						...(ratingFilter !== 'any' ? { preferences: kitchen.preferences } : {}),
+						...(cookHistory ? { cookHistory } : {})
+					}
+				: undefined;
 		return filterRecipes(
 			kitchen.recipes,
 			activeView,
@@ -3112,19 +3143,10 @@
 				ratingFilter,
 				maxTime,
 				pantryOnly,
-				presets: selectedPresets
+				presets: selectedPresets,
+				cookStatus
 			},
-			conflictPrefs || ratingFilter !== 'any'
-				? {
-						...(conflictPrefs
-							? {
-									hasConflict: (recipe) =>
-										evaluateRecipeConflicts(recipe, conflictPrefs).hasConflict
-								}
-							: {}),
-						...(ratingFilter !== 'any' ? { preferences: kitchen.preferences } : {})
-					}
-				: undefined
+			options
 		);
 	});
 	let baseFilteredRecipes = $derived(
@@ -3602,7 +3624,8 @@
 			);
 		}
 		return sortRecipes(matchingRecipes, activeSort, {
-			preferences: kitchen.preferences
+			preferences: kitchen.preferences,
+			cookHistory: recipeCookHistory
 		});
 	});
 	let visibleBatchRecipeIdSet = $derived(
@@ -11054,6 +11077,7 @@
 		ratingFilter = 'any';
 		maxTime = null;
 		selectedPresets = [];
+		cookStatus = 'all';
 		pantryOnly = true;
 		lastActivePill = PANTRY_FILTER;
 		filter = DEFAULT_RECIPE_FILTER;
@@ -11074,6 +11098,7 @@
 		ratingFilter = 'any';
 		maxTime = null;
 		selectedPresets = [];
+		cookStatus = 'all';
 		pantryOnly = true;
 		lastActivePill = PANTRY_FILTER;
 		filter = DEFAULT_RECIPE_FILTER;
@@ -14508,6 +14533,26 @@
 											pressed={presetActive}
 											onclick={() => togglePresetFilter(item)}>{item}</ToggleButton
 										>{/each}
+									<ToggleButton
+										data-filter="cooked"
+										class={{ active: cookStatus === 'cooked' }}
+										pressed={cookStatus === 'cooked'}
+										onclick={() => {
+											lastActivePill = 'cooked';
+											cookStatus = cookStatus === 'cooked' ? 'all' : 'cooked';
+											announceRecipeFilter(false);
+										}}>Cooked</ToggleButton
+									>
+									<ToggleButton
+										data-filter="never-cooked"
+										class={{ active: cookStatus === 'never-cooked' }}
+										pressed={cookStatus === 'never-cooked'}
+										onclick={() => {
+											lastActivePill = 'never-cooked';
+											cookStatus = cookStatus === 'never-cooked' ? 'all' : 'never-cooked';
+											announceRecipeFilter(false);
+										}}>Never cooked</ToggleButton
+									>
 									{#if (page === 'discover' || page === 'saved') && hasDietaryRestrictions}<ToggleButton
 											data-filter="hide-conflicts"
 											class={{ active: hideConflictingRecipes }}
@@ -14677,6 +14722,26 @@
 										onclick={() => removePresetFilter(preset)}
 										><span>{preset}</span><X size={14} aria-hidden="true" /></button
 									>{/each}
+								{#if cookStatus !== 'all'}<button
+										type="button"
+										class="active-filter-chip"
+										data-facet-chip={`cook-status:${cookStatus}`}
+										aria-label={`${cookStatus === 'cooked' ? 'Cooked' : 'Never cooked'}, remove filter`}
+										use:focusHandoff={{
+											row: '.active-filter-chip',
+											target: '.active-filter-chip',
+											fallback:
+												'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
+										}}
+										onclick={() => {
+											cookStatus = 'all';
+											announceRecipeFilter(false);
+										}}
+										><span>{cookStatus === 'cooked' ? 'Cooked' : 'Never cooked'}</span><X
+											size={14}
+											aria-hidden="true"
+										/></button
+									>{/if}
 								{#if selectedCuisine.trim()}<button
 										type="button"
 										class="active-filter-chip"
@@ -15058,7 +15123,12 @@
 										<div class="recipe-meta">
 											<span><Clock size={14} />{formatCompactRecipeTime(recipe)}</span
 											>{#if recipe.difficulty}<span><ChefHat size={14} />{recipe.difficulty}</span
-												>{/if}<span class="pantry-match"
+												>{/if}<span class="cook-history-meta"
+												>{formatRecipeCookMeta(
+													recipeCookHistory.get(recipe.id),
+													currentCalendarNow()
+												)}</span
+											><span class="pantry-match"
 												><Leaf size={13} />{matchRecipePantry(recipe, usablePantryIndex)
 													.matchedCount} in your pantry</span
 											>
@@ -15947,6 +16017,7 @@
 				initialScrollTop={selectedDetailScrollTop}
 				resumeFocusTarget={selectedDetailResumeFocusTarget}
 				scheduledMeal={selectedMealDetail}
+				cookSummary={recipeCookHistory.get(selected.id) ?? null}
 				onreopen={selectedMeal && canReopenMeal(selectedMeal)
 					? () => reopenCookedMeal(selectedMeal!)
 					: undefined}
@@ -17816,7 +17887,10 @@
 									><b>{recipe.title}</b><small
 										>{formatCompactRecipeTime(recipe)} · {recipe.cuisine}{pickingForSlot
 											? ` · Recipe yields ${recipe.servings}`
-											: ''}</small
+											: ''} · {formatRecipeCookMeta(
+											recipeCookHistory.get(recipe.id),
+											currentCalendarNow()
+										)}</small
 									>{#if conflict.hasConflict}<small class="picker-conflict-warning"
 											><span class="conflict-pill">{conflict.badge}</span>
 											{conflict.summary} · Check labels</small
