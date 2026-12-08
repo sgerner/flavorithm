@@ -60,6 +60,8 @@
 		formatAutoSyncedTotalTimeHelp,
 		formatDraftQuantityInput,
 		formatRemoveDraftTagLabel,
+		hasIngredientsOrServingsChanged,
+		hasNutritionChanged,
 		insertDraftItem,
 		insertDraftStep,
 		isPublicHttpsUrl,
@@ -147,12 +149,13 @@
 		onconsumeautocapture?: () => void;
 		onbacktosearch?: () => void;
 	} = $props();
-	type ImportFooterConfirmation = 'discard' | 'close' | 'offline-cover' | null;
+	type ImportFooterConfirmation = 'discard' | 'close' | 'offline-cover' | 'open-saved' | null;
 	const STANDALONE_LINK_PATTERN = /^[a-z][a-z0-9+.-]*:\/\/\S+$/i;
 	let busy = $state(false);
 	let reading = $state(false);
 	let uploadingCover = $state(false);
 	let confirmingAction = $state<ImportFooterConfirmation>(null);
+	let pendingOpenSavedRecipeId = $state<string | null>(null);
 	let retryAvailable = $state(false);
 	let needsAISettings = $state(false);
 	let error = $state('');
@@ -363,6 +366,24 @@
 		}
 		return false;
 	}
+	function hasUnappliedOpenSavedWork(): boolean {
+		if (hasUnappliedInput()) return true;
+		if (!isReviewingImportDraft(session)) {
+			const trimmedText = session.text.trim();
+			if (trimmedText && trimmedText !== standaloneTextLink) return true;
+			if (session.adjustments?.trim()) return true;
+			if (session.photo) return true;
+			if (session.draft !== null) return true;
+		} else if (session.draft && session.baseline) {
+			if (
+				hasIngredientsOrServingsChanged(session.draft, session.baseline) ||
+				hasNutritionChanged(session.draft.nutrition, session.baseline.nutrition)
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
 	$effect(() => {
 		if (confirmingAction === 'close' && !hasUnappliedInput()) {
 			confirmingAction = null;
@@ -370,9 +391,40 @@
 		if (confirmingAction === 'offline-cover' && !offlinePhotoCoverBlocked) {
 			confirmingAction = null;
 		}
+		if (
+			confirmingAction === 'open-saved' &&
+			(!pendingOpenSavedRecipeId || !hasUnappliedOpenSavedWork())
+		) {
+			confirmingAction = null;
+			pendingOpenSavedRecipeId = null;
+		}
 	});
+	async function requestOpenSavedRecipe(recipeId: string) {
+		if (!openSavedRecipe || busy || reading || voiceBlocking || uploadingCover) return;
+		if (!hasUnappliedOpenSavedWork()) {
+			confirmingAction = null;
+			pendingOpenSavedRecipeId = null;
+			openSavedRecipe(recipeId);
+			return;
+		}
+		pendingOpenSavedRecipeId = recipeId;
+		confirmingAction = 'open-saved';
+		await tick();
+		if (!alive) return;
+		keepEditingButton?.scrollIntoView({ block: 'nearest' });
+		keepEditingButton?.focus({ preventScroll: true });
+	}
+	function confirmOpenSavedRecipe() {
+		if (busy || reading || voiceBlocking || uploadingCover) return;
+		const targetId = pendingOpenSavedRecipeId;
+		confirmingAction = null;
+		pendingOpenSavedRecipeId = null;
+		if (!targetId) return;
+		openSavedRecipe?.(targetId);
+	}
 	async function requestDiscard() {
 		if (voiceBlocking || uploadingCover) return;
+		pendingOpenSavedRecipeId = null;
 		confirmingAction = 'discard';
 		await tick();
 		if (!alive) return;
@@ -380,6 +432,7 @@
 		keepEditingButton?.focus({ preventScroll: true });
 	}
 	export async function requestClose() {
+		pendingOpenSavedRecipeId = null;
 		if (!hasUnappliedInput()) {
 			confirmingAction = null;
 			close?.();
@@ -405,11 +458,13 @@
 			busy = false;
 		}
 		confirmingAction = null;
+		pendingOpenSavedRecipeId = null;
 		close?.();
 	}
 	async function keepEditing() {
 		const previous = confirmingAction;
 		confirmingAction = null;
+		pendingOpenSavedRecipeId = null;
 		await tick();
 		if (!alive) return;
 		if (previous === 'discard') {
@@ -432,6 +487,7 @@
 	}
 	async function keepOfflineDraft() {
 		confirmingAction = null;
+		pendingOpenSavedRecipeId = null;
 		await tick();
 		if (!alive) return;
 		saveSubmitButton?.focus({ preventScroll: true });
@@ -446,6 +502,10 @@
 		if (event?.repeat) return;
 		if (confirmingAction === 'offline-cover') {
 			void keepOfflineDraft();
+			return;
+		}
+		if (confirmingAction === 'open-saved') {
+			void keepEditing();
 			return;
 		}
 		if (confirmingAction === 'discard') {
@@ -817,6 +877,7 @@
 		abortCoverUpload();
 		busy = false;
 		confirmingAction = null;
+		pendingOpenSavedRecipeId = null;
 		captureSubmitted = false;
 		draftSubmitted = false;
 		moreDetailsOpen = shouldOpenDraftMoreDetails(nextSession, canUploadCover || signedIn);
@@ -1410,6 +1471,10 @@
 		bind:this={captureFormEl}
 		onsubmit={prepare}
 		oninput={() => {
+			if (confirmingAction === 'open-saved') {
+				confirmingAction = null;
+				pendingOpenSavedRecipeId = null;
+			}
 			if (error) error = '';
 		}}
 	>
@@ -1471,7 +1536,8 @@
 						<button
 							class="secondary"
 							type="button"
-							onclick={() => openSavedRecipe(captureDuplicateMatch.recipe.id)}
+							use:busyAction={busy || reading || voiceBlocking || uploadingCover}
+							onclick={() => void requestOpenSavedRecipe(captureDuplicateMatch.recipe.id)}
 							>Open saved recipe</button
 						>
 					{/if}
@@ -1664,6 +1730,26 @@
 					>
 				</div>
 			</div>
+		{:else if confirmingAction === 'open-saved'}
+			<div class="draft-footer confirming-discard">
+				<p class="discard-prompt" role="status">
+					Discard unapplied import changes and open saved recipe?
+				</p>
+				<div class="draft-footer-actions">
+					<button
+						class="secondary"
+						type="button"
+						bind:this={keepEditingButton}
+						onclick={() => void keepEditing()}>Keep editing</button
+					>
+					<button
+						class="primary danger-button"
+						type="button"
+						use:busyAction={busy || reading || voiceBlocking || uploadingCover}
+						onclick={confirmOpenSavedRecipe}>Open saved recipe</button
+					>
+				</div>
+			</div>
 		{/if}
 	</form>
 {:else}
@@ -1679,11 +1765,17 @@
 		bind:this={draftFormEl}
 		onsubmit={saveDraft}
 		oninput={() => {
-			if (confirmingAction) confirmingAction = null;
+			if (confirmingAction) {
+				confirmingAction = null;
+				pendingOpenSavedRecipeId = null;
+			}
 			if (error) error = '';
 		}}
 		onchange={() => {
-			if (confirmingAction) confirmingAction = null;
+			if (confirmingAction) {
+				confirmingAction = null;
+				pendingOpenSavedRecipeId = null;
+			}
 			if (error) error = '';
 		}}
 		in:revealMotion
@@ -1704,7 +1796,9 @@
 					<button
 						class="secondary"
 						type="button"
-						onclick={() => openSavedRecipe(draftDuplicateMatch.recipe.id)}>Open saved recipe</button
+						use:busyAction={busy || reading || voiceBlocking || uploadingCover}
+						onclick={() => void requestOpenSavedRecipe(draftDuplicateMatch.recipe.id)}
+						>Open saved recipe</button
 					>
 				{/if}
 			</section>
@@ -2338,6 +2432,24 @@
 					>
 					<button class="primary danger-button" type="button" onclick={confirmClose}
 						>Discard changes</button
+					>
+				</div>
+			{:else if confirmingAction === 'open-saved'}
+				<p class="discard-prompt" role="status">
+					Discard unapplied draft changes and open saved recipe?
+				</p>
+				<div class="draft-footer-actions">
+					<button
+						class="secondary"
+						type="button"
+						bind:this={keepEditingButton}
+						onclick={() => void keepEditing()}>Keep editing</button
+					>
+					<button
+						class="primary danger-button"
+						type="button"
+						use:busyAction={busy || reading || voiceBlocking || uploadingCover}
+						onclick={confirmOpenSavedRecipe}>Open saved recipe</button
 					>
 				</div>
 			{:else}

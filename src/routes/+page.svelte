@@ -407,6 +407,8 @@
 		dismissEscapeLayer,
 		isRecipeDetailInert,
 		pickRecipeForPlan,
+		resolveClosedRecipeDetail,
+		type DetailReturnDialog,
 		type ParentModal
 	} from '#lib/recipe-subflows.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
@@ -901,6 +903,7 @@
 					: isRecipeTagActive(next.state.tags, value)
 						? `tag:${normalizeRecipeFacetKey(value)}`
 						: null;
+			detailReturnDialog = '';
 			closeRecipeDetail();
 		}
 		announceRecipeFilter(false);
@@ -1342,6 +1345,7 @@
 			detailBadgeClosing = false;
 			pendingBadgeChipKey = null;
 		}
+		detailReturnDialog = '';
 		if (id && !selected) detailReturnFocus = activeFocusedElement();
 		else if (!id) detailReturnFocus = null;
 		if (id) void loadModal('recipeDetail');
@@ -1351,8 +1355,16 @@
 		selectedId = id;
 	}
 	function closeRecipeDetail() {
+		const returnTarget = detailReturnFocus;
+		const next = resolveClosedRecipeDetail(detailReturnDialog, searchResults.length > 0);
+		detailReturnDialog = next.detailReturnDialog;
 		cancelNutrition(true);
 		openRecipeDetail(null);
+		if (next.modal === 'search') {
+			resumeDialog = '';
+			error = '';
+			openModal('search', returnTarget);
+		}
 	}
 	function startRecipeEditor(draft: Recipe, mode: 'create' | 'edit') {
 		void loadModal('recipeEditor');
@@ -1432,6 +1444,7 @@
 		if (!preserveSelected) {
 			cancelNutrition(true);
 			detailReturnFocus = null;
+			detailReturnDialog = cleared.detailReturnDialog;
 			selectedId = cleared.selectedId;
 			selectedMealId = cleared.selectedMealId;
 			selectedMealServings = cleared.selectedMealServings;
@@ -1762,6 +1775,7 @@
 	}
 
 	let detailReturnFocus = $state.raw<HTMLElement | null>(null);
+	let detailReturnDialog = $state<DetailReturnDialog>('');
 	let editorReturnFocus = $state.raw<HTMLElement | null>(null);
 	let modalReturnFocus = $state.raw<HTMLElement | null>(null);
 	let selectedId = $state<string | null>(null);
@@ -2073,6 +2087,7 @@
 		hasSearchedOnline = false;
 		importFromSearch = false;
 		autoStartImport = false;
+		detailReturnDialog = '';
 	}
 	let savedRecipes = $derived(kitchen.recipes.filter((recipe) => recipe.saved));
 	let searchResultMatches = $derived(
@@ -5405,6 +5420,7 @@
 			kitchenPersistence?.persist();
 		}
 		page = id;
+		detailReturnDialog = '';
 		mobileNav = false;
 		if ((id === 'discover' || id === 'saved') && recipes.length === 0) {
 			announceRecipeFilter(false);
@@ -7156,6 +7172,7 @@
 	}
 	function askBasilFromRecipe(recipe: Recipe, servings: number) {
 		cancelNutrition(true);
+		detailReturnDialog = '';
 		pinnedButlerRecipeId = recipe.id;
 		resumeSelectedMealId = selectedMealId;
 		resumeSelectedServings = servings;
@@ -8174,6 +8191,7 @@
 		cancelGenerate(false);
 		searchWorkflow.cancel();
 		cancelNutrition(true);
+		detailReturnDialog = '';
 		const source = kitchen.recipes.find((item) => item.id === recipe.id) ?? recipe;
 		const existingIds = new Set(kitchen.recipes.map((item) => item.id));
 		let nextId = crypto.randomUUID();
@@ -8198,6 +8216,7 @@
 		generateWorkflow.cancel();
 		searchWorkflow.cancel();
 		cancelNutrition(true);
+		detailReturnDialog = '';
 		openModal('');
 		if (selectedId && selectedId !== recipe.id) openRecipeDetail(null);
 		clearPinnedButlerRecipe();
@@ -8290,6 +8309,7 @@
 		const next = beginDeleteSavedRecipe(kitchen.recipes, selectedId, recipe.id);
 		if (!next) return;
 		cancelNutrition();
+		detailReturnDialog = '';
 		selectedId = next.selectedId;
 		recipeToDeleteId = next.recipeToDeleteId;
 		openModal(next.modal);
@@ -9507,6 +9527,7 @@
 		}
 		const trigger = activeFocusedElement();
 		cancelNutrition();
+		detailReturnDialog = '';
 		const nextDate = initialDate || resolveDefaultPlannerDate();
 		resetMealDialogState();
 		const next = beginPlanRecipe(selectedId, current, servings, nextDate);
@@ -9696,6 +9717,7 @@
 		if (!requireActiveHouseholdSession()) return;
 		const trigger = activeFocusedElement();
 		cancelNutrition();
+		detailReturnDialog = '';
 		const normalizedServings = isValidServings(servings)
 			? servings
 			: Math.min(MAX_SERVINGS, Math.max(1, Math.round(recipe.servings || 1)));
@@ -11020,6 +11042,7 @@
 		searchedQuery = '';
 		searchResults = [];
 		hasSearchedOnline = false;
+		detailReturnDialog = '';
 		error = '';
 	}
 	function returnFromImportToSearch() {
@@ -11050,10 +11073,33 @@
 		mobileNav = false;
 		openModal('import');
 	}
-	function openSavedRecipe(recipeId: string) {
+	function openSavedRecipe(
+		recipeId: string,
+		options?: { returnToSearch?: boolean; resetImportSession?: boolean }
+	) {
 		const target = recipesById.get(recipeId);
 		if (!target) return;
-		if (voice.target === 'import') voiceController.stopForInteraction();
+		const resetImport = Boolean(options?.resetImportSession);
+		let replacedImport: ReturnType<typeof replaceImportSessionWithUrl> | null = null;
+		let replacedSession: ImportSession | null = null;
+		let replacedOwner = '';
+		if (resetImport) {
+			voiceController.clearImportAudio();
+			importFromSearch = false;
+			autoStartImport = false;
+			replacedOwner = statusOwner;
+			invalidateImportSessionUndo(importSession);
+			replacedImport = replaceImportSessionWithUrl($state.snapshot(importSession), '', {
+				owner: replacedOwner
+			});
+			importSession = replacedImport.session;
+			replacedSession = importSession;
+			if (replacedImport.previous) {
+				registerImportSessionUndo(replacedSession, replacedImport);
+			}
+		} else if (voice.target === 'import') {
+			voiceController.stopForInteraction();
+		}
 		const returnTarget = modalReturnFocus;
 		resumeDialog = '';
 		error = '';
@@ -11062,9 +11108,42 @@
 		detailBadgeClosing = false;
 		pendingBadgeChipKey = null;
 		detailReturnFocus = returnTarget;
+		detailReturnDialog = options?.returnToSearch && searchResults.length > 0 ? 'search' : '';
 		selectedMealServings = undefined;
 		selectedDetailTab = 'recipe';
 		selectedId = target.id;
+		if (replacedImport?.previous && replacedSession) {
+			const undoReplacement = replacedImport;
+			const expectedSession = replacedSession;
+			const expectedOwner = replacedOwner;
+			notify('Opened saved recipe. Undo to restore your previous import.', () => {
+				if (
+					statusOwner !== expectedOwner ||
+					importSession !== expectedSession ||
+					recipeImport?.hasUnappliedInput?.()
+				) {
+					notify('Your import changed again. Review the current input before continuing.');
+					return;
+				}
+				const rolledBack = undoReplacement.rollback($state.snapshot(importSession), {
+					currentOwner: statusOwner
+				});
+				if (!rolledBack.ok) {
+					notify('Your import changed again. Review the current input before continuing.');
+					return;
+				}
+				voiceController.clearImportAudio();
+				importFromSearch = false;
+				autoStartImport = false;
+				detailReturnDialog = '';
+				cancelNutrition(true);
+				openRecipeDetail(null);
+				importSession = rolledBack.session;
+				resumeDialog = '';
+				error = '';
+				openModal('import');
+			});
+		}
 	}
 	function importRecipe(url: string) {
 		if (!requireActiveHouseholdSession()) return;
@@ -14263,7 +14342,7 @@
 					{scanBusy}
 					{householdTags}
 					{savedRecipes}
-					{openSavedRecipe}
+					openSavedRecipe={(recipeId) => openSavedRecipe(recipeId, { resetImportSession: true })}
 					signedIn={Boolean(user)}
 					canUploadCover={Boolean(user) && online}
 					close={closeDialog}
@@ -16020,7 +16099,7 @@
 								onpointerenter={() => warmModal('recipeDetail')}
 								onfocusin={() => warmModal('recipeDetail')}
 								onclick={() => {
-									if (!searchBusy) openSavedRecipe(savedMatch.recipe.id);
+									if (!searchBusy) openSavedRecipe(savedMatch.recipe.id, { returnToSearch: true });
 								}}><Bookmark size={16} aria-hidden="true" /> Open saved</button
 							>{:else}<button
 								type="button"

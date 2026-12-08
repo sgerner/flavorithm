@@ -3,10 +3,13 @@ import { isValidServings } from '#lib/recipe-draft.ts';
 import type { AppState, Meal, Recipe } from '#lib/types.ts';
 import { resolveClosedDialog, type ResumeDialog } from '#lib/voice-config.ts';
 
+export type DetailReturnDialog = '' | 'search';
+
 export type RecipeSubflowReset = {
 	selectedId: null;
 	selectedMealId: null;
 	selectedMealServings: undefined;
+	detailReturnDialog: DetailReturnDialog;
 	editingRecipe: null;
 	editingRecipeMode: 'edit';
 	recipeToDeleteId: null;
@@ -61,11 +64,25 @@ export function clearRecipeSubflowState(): RecipeSubflowReset {
 		selectedId: null,
 		selectedMealId: null,
 		selectedMealServings: undefined,
+		detailReturnDialog: '',
 		editingRecipe: null,
 		editingRecipeMode: 'edit',
 		recipeToDeleteId: null,
 		plannedRecipeId: null
 	};
+}
+
+export function resolveClosedRecipeDetail(
+	detailReturnDialog: DetailReturnDialog,
+	hasSearchResults: boolean
+): {
+	detailReturnDialog: DetailReturnDialog;
+	modal: '' | 'search';
+} {
+	if (detailReturnDialog === 'search' && hasSearchResults) {
+		return { detailReturnDialog: '', modal: 'search' };
+	}
+	return { detailReturnDialog: '', modal: '' };
 }
 
 export function cloneRecipeDraft(recipe: Recipe): Recipe {
