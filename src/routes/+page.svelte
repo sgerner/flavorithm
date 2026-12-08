@@ -45,6 +45,7 @@
 		base64ToBytes,
 		collectReferencedCoverIds,
 		getCachedCovers,
+		isValidCoverId,
 		putCachedCovers
 	} from '#lib/cover-cache.ts';
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
@@ -557,7 +558,13 @@
 	import {
 		createKitchenPersistence,
 		createKitchenSync,
-		DEFAULT_SYNC_COALESCE_MS
+		DEFAULT_SYNC_COALESCE_MS,
+		enqueueCoverUploadIds,
+		pruneUnreferencedCoverUploadQueue,
+		readCoverUploadQueue,
+		recordCoverUploadFailure,
+		removeCoverUploadIds,
+		type CoverUploadQueue
 	} from '#lib/client-sync.ts';
 	import type { SyncConflict } from '#lib/offline-sync.ts';
 	import {
@@ -632,7 +639,9 @@
 	let coverRestoreActive = $state(false);
 	let coverRestoreTotal = $state(0);
 	let coverRestoreUploaded = $state(0);
+	let coverPendingIds = $state<string[]>([]);
 	let coverRestoreFailedIds = $state<string[]>([]);
+	let coverRestoreMissingIds = $state<string[]>([]);
 	let coverRestoreError = $state('');
 	let coverRestoreAbortController: AbortController | null = null;
 	let coverRestoreRunId = 0;
@@ -640,15 +649,33 @@
 		filename: string;
 		backup: Extract<ParsedKitchenBackup, { ok: true }>;
 	} | null>(null);
+	function applyCoverQueueState(queue: CoverUploadQueue) {
+		coverPendingIds = queue.ids;
+		coverRestoreFailedIds = queue.failedIds;
+		coverRestoreMissingIds = queue.missingIds;
+		coverRestoreError = queue.error;
+	}
+	function hydrateCoverQueueForUser(targetUser: Pick<User, 'id' | 'householdId'> | null) {
+		if (!targetUser?.id || !targetUser?.householdId) {
+			coverPendingIds = [];
+			coverRestoreFailedIds = [];
+			coverRestoreMissingIds = [];
+			coverRestoreError = '';
+			return;
+		}
+		applyCoverQueueState(readCoverUploadQueue(safeBrowserStorage('localStorage'), targetUser));
+	}
 	function abortCoverRestore(resetState = true) {
 		coverRestoreRunId += 1;
 		coverRestoreAbortController?.abort();
 		coverRestoreAbortController = null;
+		coverRestoreActive = false;
 		if (resetState) {
-			coverRestoreActive = false;
 			coverRestoreTotal = 0;
 			coverRestoreUploaded = 0;
+			coverPendingIds = [];
 			coverRestoreFailedIds = [];
+			coverRestoreMissingIds = [];
 			coverRestoreError = '';
 		}
 	}
@@ -1519,6 +1546,7 @@
 		kitchenSync?.clearContext();
 		quarantinedSync = false;
 		detachedRecovery = false;
+		abortCoverRestore(true);
 		resetBackupImportDialogState();
 		user = null;
 		sessionExpired = false;
@@ -2535,6 +2563,7 @@
 			clearPendingAIState();
 			clearAIConnectionState();
 			clearHouseholdViewState();
+			abortCoverRestore(true);
 			resetPantryFilters();
 			if (!preserveRoster) {
 				members = [];
@@ -3642,15 +3671,20 @@
 	function syncStatusOwner(resetState = false) {
 		if (resetState) statusStore.reset();
 		statusStore.setOwner(statusOwner);
+		hydrateCoverQueueForUser(user);
 	}
 	$effect.pre(() => {
 		statusStore.setOwner(statusOwner);
+		if (!lastPantryOwner && user) {
+			hydrateCoverQueueForUser(user);
+		}
 		if (lastPantryOwner && lastPantryOwner !== statusOwner) {
 			resetQuickPlannerServingsState();
 			if (lastPantryOwner !== 'guest:') {
 				if (scanBusy || stagedScanFile) cancelScan(true);
 				cancelGenerate(true);
 				cancelNutrition(true);
+				abortCoverRestore(true);
 				const preservingVoicePantry =
 					!user &&
 					!managedAuth &&
@@ -3663,6 +3697,7 @@
 					if (modal === 'pantry') openModal('');
 				}
 			}
+			hydrateCoverQueueForUser(user);
 			scanReviewOwner = '';
 		}
 		lastPantryOwner = statusOwner;
@@ -4160,11 +4195,11 @@
 		});
 	}
 	let identityMismatchSeq = 0;
-	function handleIdentityMismatch(showNotice = true) {
+	function handleIdentityMismatch(showNotice = true, options?: { skipCoverDrain?: boolean }) {
 		identityMismatchSeq += 1;
 		syncing = false;
 		clearTimeout(saveTimer);
-		void reconnectKitchen();
+		void reconnectKitchen(options);
 		if (showNotice) {
 			notify('Your household changed in another tab. Checking for updates.');
 		}
@@ -4698,6 +4733,9 @@
 						if (!returnFromChatGPT && online && hasPendingKitchenSync()) {
 							await retrySync();
 						}
+						if (!returnFromChatGPT && online && !sessionExpired && user?.id === owner) {
+							void drainQueuedCovers();
+						}
 						if (!returnFromChatGPT && attempt === connectionAttempt && user?.id === owner) {
 							void loadModelCatalog();
 						}
@@ -4897,6 +4935,7 @@
 		window.addEventListener('pageshow', restoreSyncLease);
 		document.addEventListener('visibilitychange', refreshSyncLease);
 		return () => {
+			abortCoverRestore(false);
 			unbindLifecycle();
 			cancelIdleWarmup();
 			mobileMedia?.removeEventListener('change', syncMobileViewport);
@@ -4939,11 +4978,26 @@
 		shoppingFilter = resolveShoppingFilter(sanitized.shopping, shoppingFilter);
 		shoppingSourceFilter = resolveShoppingSourceFilter(sanitized.shopping, shoppingSourceFilter);
 	}
-	async function retrySync(prefer?: 'local' | 'remote', expectedEtag?: string | null) {
+	async function retrySync(
+		prefer?: 'local' | 'remote',
+		expectedEtag?: string | null,
+		options?: { skipCoverDrain?: boolean }
+	) {
 		kitchenPersistence?.flush();
 		if (!online || !user || sessionExpired || !kitchenSync) return;
+		const mismatchSeqBeforeSync = identityMismatchSeq;
 		try {
 			await kitchenSync.sync(prefer, prefer ? (expectedEtag ?? reviewedEtag) : undefined);
+			if (
+				!options?.skipCoverDrain &&
+				identityMismatchSeq === mismatchSeqBeforeSync &&
+				online &&
+				user &&
+				!sessionExpired &&
+				!unhydratedReadOnly
+			) {
+				void drainQueuedCovers();
+			}
 		} catch (e) {
 			syncErrors = (e as Error).message;
 			if (
@@ -4956,7 +5010,7 @@
 				return;
 		}
 	}
-	async function reconnectKitchen() {
+	async function reconnectKitchen(options?: { skipCoverDrain?: boolean }) {
 		const previousUserId = user?.id ?? null;
 		const previousHouseholdId = user?.householdId ?? null;
 		kitchenPersistence?.flush();
@@ -4982,7 +5036,8 @@
 					kitchenLoaded = true;
 					showStarter = false;
 				},
-				retrySync: () => retrySync()
+				retrySync: () =>
+					retrySync(undefined, undefined, { skipCoverDrain: options?.skipCoverDrain })
 			});
 			if (user && (user.id !== previousUserId || user.householdId !== previousHouseholdId)) {
 				if (modal === 'delete' && user.id !== previousUserId) {
@@ -4998,6 +5053,18 @@
 					error = '';
 					void refreshHousehold().catch(() => {});
 				}
+			}
+			const identityChanged = Boolean(
+				user && (user.id !== previousUserId || user.householdId !== previousHouseholdId)
+			);
+			if (
+				(!options?.skipCoverDrain || identityChanged) &&
+				user &&
+				online &&
+				!sessionExpired &&
+				!unhydratedReadOnly
+			) {
+				void drainQueuedCovers();
 			}
 		} catch (e) {
 			kitchenSync?.failLoad((e as Error).message);
@@ -5110,6 +5177,9 @@
 		}
 		kitchenSync.flushDeferredRevalidation();
 		await revalidateKitchen({ force: true });
+		if (user && online && !sessionExpired && !unhydratedReadOnly) {
+			void drainQueuedCovers();
+		}
 	}
 	function exportPendingChanges() {
 		kitchenPersistence?.flush();
@@ -5539,13 +5609,7 @@
 			});
 			syncing = false;
 			if (stateLoaded) {
-				if (
-					authMode === 'register' &&
-					guestKitchen &&
-					!trimmedInviteCode &&
-					online &&
-					(typeof navigator === 'undefined' || navigator.onLine)
-				) {
+				if (authMode === 'register' && guestKitchen && !trimmedInviteCode) {
 					const promotedCoverIds = collectReferencedCoverIds(kitchen);
 					if (promotedCoverIds.length > 0) {
 						void getCachedCovers(promotedCoverIds).then((cached) => {
@@ -5555,7 +5619,17 @@
 								user?.id === authenticatedUser.id &&
 								user?.householdId === authenticatedUser.householdId
 							) {
-								void uploadStagedCovers(ids, cached);
+								const storage = safeBrowserStorage('localStorage');
+								const updatedQueue = enqueueCoverUploadIds(storage, authenticatedUser, ids);
+								applyCoverQueueState(updatedQueue);
+								if (
+									online &&
+									(typeof navigator === 'undefined' || navigator.onLine) &&
+									!sessionExpired &&
+									!unhydratedReadOnly
+								) {
+									void uploadStagedCovers(updatedQueue.ids, cached);
+								}
 							}
 						});
 					}
@@ -10025,6 +10099,7 @@
 					rosterApplied = true;
 				},
 				adoptBundledTransition: ({ user: nextUser, state, etag }) => {
+					abortCoverRestore(true);
 					user = nextUser;
 					clearSessionExpired();
 					syncEditable = false;
@@ -11205,11 +11280,58 @@
 			void retrySync();
 		}
 	}
+	async function drainQueuedCovers(options?: { includeMissing?: boolean }) {
+		if (
+			!online ||
+			(typeof navigator !== 'undefined' && !navigator.onLine) ||
+			!user ||
+			sessionExpired ||
+			unhydratedReadOnly ||
+			coverRestoreActive
+		) {
+			return;
+		}
+		const activeUser = $state.snapshot(user) as User;
+		const storage = safeBrowserStorage('localStorage');
+		let queue = readCoverUploadQueue(storage, activeUser);
+		if (queue.ids.length === 0) {
+			applyCoverQueueState(queue);
+			return;
+		}
+		if (kitchenLoaded && (syncReady || hasPendingKitchenSync())) {
+			queue = pruneUnreferencedCoverUploadQueue(
+				storage,
+				activeUser,
+				collectReferencedCoverIds(kitchen)
+			);
+		}
+		applyCoverQueueState(queue);
+		const missingSet = new Set(queue.missingIds);
+		const toUpload = options?.includeMissing
+			? queue.ids
+			: queue.ids.filter((id) => !missingSet.has(id));
+		if (toUpload.length === 0) return;
+		await uploadStagedCovers(toUpload);
+	}
 	async function uploadStagedCovers(coverIds: string[], prefetchedCovers?: Record<string, string>) {
-		const uniqueIds = Array.from(new Set(coverIds));
-		if (uniqueIds.length === 0) return;
+		const validInputIds = Array.from(new Set(coverIds.filter((id) => isValidCoverId(id))));
+		if (validInputIds.length === 0) return;
 		const activeUser = user ? ($state.snapshot(user) as User) : null;
 		if (!activeUser || sessionExpired || unhydratedReadOnly) return;
+
+		const storage = safeBrowserStorage('localStorage');
+		const enqueued = enqueueCoverUploadIds(storage, activeUser, validInputIds);
+		const missingSet = new Set(enqueued.missingIds);
+		const uniqueIds = Array.from(
+			new Set([
+				...validInputIds,
+				...enqueued.ids.filter((id) => !missingSet.has(id) && !validInputIds.includes(id))
+			])
+		);
+		if (uniqueIds.length === 0) {
+			applyCoverQueueState(enqueued);
+			return;
+		}
 
 		abortCoverRestore(false);
 		const runId = ++coverRestoreRunId;
@@ -11218,7 +11340,9 @@
 		coverRestoreActive = true;
 		coverRestoreTotal = uniqueIds.length;
 		coverRestoreUploaded = 0;
+		coverPendingIds = enqueued.ids;
 		coverRestoreFailedIds = [];
+		coverRestoreMissingIds = enqueued.missingIds;
 		coverRestoreError = '';
 
 		const coverMap: Record<string, string> = { ...(prefetchedCovers ?? {}) };
@@ -11230,8 +11354,11 @@
 		if (controller.signal.aborted || runId !== coverRestoreRunId) return;
 
 		const queue = [...uniqueIds];
+		const succeeded = new Set<string>();
 		const failed: string[] = [];
+		const missing: string[] = [];
 		let lastError = '';
+		let hitIdentityMismatch = false;
 		const workerCount = Math.min(3, queue.length);
 
 		const runWorker = async () => {
@@ -11242,8 +11369,12 @@
 				const base64 = coverMap[id];
 				const bytes = base64 ? base64ToBytes(base64) : null;
 				if (!bytes) {
+					missing.push(id);
 					failed.push(id);
-					if (!lastError) lastError = 'Cached cover photo data was unavailable.';
+					if (!lastError) {
+						lastError =
+							'Cached cover photo data was unavailable. Re-import the backup or dismiss this notice.';
+					}
 					continue;
 				}
 				try {
@@ -11254,8 +11385,16 @@
 						signal: controller.signal,
 						fetchImpl: fetch
 					});
-					if (runId === coverRestoreRunId && !controller.signal.aborted) {
+					succeeded.add(id);
+					const nextQueue = removeCoverUploadIds(storage, activeUser, [id]);
+					if (
+						runId === coverRestoreRunId &&
+						!controller.signal.aborted &&
+						user?.id === activeUser.id &&
+						user?.householdId === activeUser.householdId
+					) {
 						coverRestoreUploaded += 1;
+						coverPendingIds = nextQueue.ids;
 					}
 				} catch (cause) {
 					if (
@@ -11274,10 +11413,16 @@
 					const code =
 						cause && typeof cause === 'object' ? (cause as { code?: unknown }).code : undefined;
 					if (isIdentityMismatch(status, code)) {
-						handleIdentityMismatch(false);
-						failed.push(id);
+						hitIdentityMismatch = true;
 						lastError = (cause as Error).message || IDENTITY_MISMATCH_MESSAGE;
+						const remainingIds = uniqueIds.filter((candidate) => !succeeded.has(candidate));
+						recordCoverUploadFailure(storage, activeUser, {
+							failedIds: remainingIds,
+							missingIds: missing,
+							error: lastError
+						});
 						controller.abort();
+						handleIdentityMismatch(false, { skipCoverDrain: true });
 						return;
 					}
 					failed.push(id);
@@ -11290,13 +11435,44 @@
 		if (runId !== coverRestoreRunId) return;
 		coverRestoreActive = false;
 		coverRestoreAbortController = null;
-		coverRestoreFailedIds = failed;
-		coverRestoreError = failed.length > 0 ? lastError : '';
+		const sameOwner = user?.id === activeUser.id && user?.householdId === activeUser.householdId;
+		if (hitIdentityMismatch) {
+			if (sameOwner) {
+				applyCoverQueueState(readCoverUploadQueue(storage, activeUser));
+			}
+			return;
+		}
+		if (failed.length > 0 || missing.length > 0) {
+			const nextQueue = recordCoverUploadFailure(storage, activeUser, {
+				failedIds: failed,
+				missingIds: missing,
+				error: lastError
+			});
+			if (sameOwner) {
+				applyCoverQueueState(nextQueue);
+			}
+			return;
+		}
+		if (sameOwner) {
+			applyCoverQueueState(readCoverUploadQueue(storage, activeUser));
+		}
 	}
 	function retryMissingCovers() {
-		if (coverRestoreActive || coverRestoreFailedIds.length === 0) return;
+		if (coverRestoreActive) return;
+		const idsToRetry =
+			coverRestoreFailedIds.length > 0 ? [...coverRestoreFailedIds] : [...coverPendingIds];
+		if (idsToRetry.length === 0) return;
 		if (!requireActiveHouseholdSession()) return;
-		void uploadStagedCovers([...coverRestoreFailedIds]);
+		void uploadStagedCovers(idsToRetry);
+	}
+	function dismissMissingCovers() {
+		if (coverRestoreActive || coverRestoreMissingIds.length === 0 || !user) return;
+		const nextQueue = removeCoverUploadIds(
+			safeBrowserStorage('localStorage'),
+			user,
+			coverRestoreMissingIds
+		);
+		applyCoverQueueState(nextQueue);
 	}
 	function applyValidatedBackupImport(
 		mode: KitchenBackupImportMode,
@@ -11330,12 +11506,12 @@
 		}
 		pendingBackupReplace = null;
 		backupImportError = '';
-		abortCoverRestore(true);
+		abortCoverRestore(false);
 		const stagedCovers: Record<string, string> = {};
 		if (parsedBackup.covers) {
 			for (const id of collectReferencedCoverIds(prepared.state)) {
 				const base64 = parsedBackup.covers[id];
-				if (typeof base64 === 'string' && base64.length > 0) {
+				if (isValidCoverId(id) && typeof base64 === 'string' && base64.length > 0) {
 					stagedCovers[id] = base64;
 				}
 			}
@@ -11343,6 +11519,20 @@
 		const stagedCoverIds = Object.keys(stagedCovers);
 		if (stagedCoverIds.length > 0) {
 			void putCachedCovers(stagedCovers);
+		}
+		const previouslyQueuedCoverIds = user
+			? new Set(readCoverUploadQueue(storage, user).ids)
+			: new Set<string>();
+		const newlyQueuedCoverIds = stagedCoverIds.filter((id) => !previouslyQueuedCoverIds.has(id));
+		if (user) {
+			if (mode === 'replace') {
+				pruneUnreferencedCoverUploadQueue(storage, user, collectReferencedCoverIds(prepared.state));
+			}
+			if (stagedCoverIds.length > 0) {
+				applyCoverQueueState(enqueueCoverUploadIds(storage, user, stagedCoverIds));
+			} else {
+				hydrateCoverQueueForUser(user);
+			}
 		}
 		replaceKitchen(prepared.state);
 		resetPantryFilters();
@@ -11372,7 +11562,7 @@
 		const appliedKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
 		notify(prepared.summary, () => {
 			if (!requireActiveHouseholdSession()) return;
-			abortCoverRestore(true);
+			abortCoverRestore(false);
 			commitInlineEdits();
 			clearEditingShoppingState();
 			pantryDraft = null;
@@ -11395,6 +11585,22 @@
 				showStarter = true;
 				if (previousStartedFlag === null) storage?.removeItem('flavorithm-started');
 				else storage?.setItem('flavorithm-started', previousStartedFlag);
+			}
+			if (user) {
+				const undoStorage = safeBrowserStorage('localStorage');
+				if (newlyQueuedCoverIds.length > 0) {
+					removeCoverUploadIds(undoStorage, user, newlyQueuedCoverIds);
+				}
+				coverRestoreTotal = 0;
+				coverRestoreUploaded = 0;
+				const revertedQueue = pruneUnreferencedCoverUploadQueue(
+					undoStorage,
+					user,
+					collectReferencedCoverIds(reverted)
+				);
+				applyCoverQueueState(revertedQueue);
+			} else {
+				abortCoverRestore(true);
 			}
 			persistImportedKitchenNow();
 			backupImportNotice = '';
@@ -12335,6 +12541,15 @@
 						quarantined={quarantinedSync}
 						{detachedRecovery}
 						{discardRecovery}
+						coverPendingCount={coverPendingIds.length}
+						coverUploading={coverRestoreActive}
+						coverUploadedCount={coverRestoreUploaded}
+						coverTotalCount={coverRestoreTotal}
+						coverFailedCount={coverRestoreFailedIds.length}
+						coverMissingCount={coverRestoreMissingIds.length}
+						coverError={coverRestoreError}
+						retryCovers={retryMissingCovers}
+						{dismissMissingCovers}
 						syncNow={() => {
 							void syncKitchenNow();
 						}}
@@ -14822,6 +15037,19 @@
 						<button type="button" class="secondary small" onclick={retryMissingCovers}
 							>Retry missing covers</button
 						>
+						{#if coverRestoreMissingIds.length > 0}
+							<button type="button" class="secondary small" onclick={dismissMissingCovers}
+								>Dismiss</button
+							>
+						{/if}
+					</div>
+				{:else if coverPendingIds.length > 0}
+					<div class="backup-cover-progress" role="status">
+						<div class="backup-cover-progress-copy">
+							{coverPendingIds.length === 1
+								? '1 cover photo waiting to upload.'
+								: `${coverPendingIds.length} cover photos waiting to upload.`}
+						</div>
 					</div>
 				{/if}
 				{#if backupImportNotice && $statusStore.toast?.id === backupImportToastId}

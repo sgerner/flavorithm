@@ -1,4 +1,5 @@
 import { COVER_PATH, MAX_COVER_BYTES } from '#lib/domain.ts';
+import { listAllQueuedCoverIds } from '#lib/offline-sync.ts';
 import type { AppState } from '#lib/types.ts';
 
 const COVER_CACHE_DB_NAME = 'flavorithm-cover-cache';
@@ -160,6 +161,23 @@ function waitForTransaction(tx: IDBTransaction): Promise<boolean> {
 	});
 }
 
+function getProtectedQueuedCoverIds(): Set<string> {
+	try {
+		const storage = (
+			globalThis as {
+				localStorage?: {
+					getItem(key: string): string | null;
+					key?(index: number): string | null;
+					readonly length?: number;
+				};
+			}
+		).localStorage;
+		return listAllQueuedCoverIds(storage);
+	} catch {
+		return new Set<string>();
+	}
+}
+
 async function pruneOverflow(db: IDBDatabase): Promise<void> {
 	try {
 		const tx = db.transaction(COVER_CACHE_STORE_NAME, 'readwrite');
@@ -171,9 +189,11 @@ async function pruneOverflow(db: IDBDatabase): Promise<void> {
 			totalBytes += typeof item.byteLength === 'number' ? item.byteLength : 0;
 		}
 		if (totalBytes <= MAX_CACHED_COVER_TOTAL_BYTES) return;
+		const protectedIds = getProtectedQueuedCoverIds();
 		all.sort((a, b) => (a.updatedAt ?? 0) - (b.updatedAt ?? 0));
 		for (const item of all) {
 			if (totalBytes <= MAX_CACHED_COVER_TOTAL_BYTES) break;
+			if (protectedIds.has(item.id)) continue;
 			store.delete(item.id);
 			memoryCache.delete(item.id);
 			totalBytes -= typeof item.byteLength === 'number' ? item.byteLength : 0;

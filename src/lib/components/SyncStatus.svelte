@@ -24,7 +24,16 @@
 		discardRecovery,
 		detachedRecovery = false,
 		quarantined = false,
-		error = ''
+		error = '',
+		coverPendingCount = 0,
+		coverUploading = false,
+		coverUploadedCount = 0,
+		coverTotalCount = 0,
+		coverFailedCount = 0,
+		coverMissingCount = 0,
+		coverError = '',
+		retryCovers,
+		dismissMissingCovers
 	}: {
 		kitchen: AppState;
 		online: boolean;
@@ -45,9 +54,26 @@
 		detachedRecovery?: boolean;
 		quarantined?: boolean;
 		error?: string;
+		coverPendingCount?: number;
+		coverUploading?: boolean;
+		coverUploadedCount?: number;
+		coverTotalCount?: number;
+		coverFailedCount?: number;
+		coverMissingCount?: number;
+		coverError?: string;
+		retryCovers?: () => void;
+		dismissMissingCovers?: () => void;
 	} = $props();
 	const reviewPanelId = $props.id();
 	let review = $state(false);
+	let hasCoverPending = $derived(coverPendingCount > 0);
+	let hasCoverFailure = $derived(coverFailedCount > 0 || coverMissingCount > 0);
+	let hasCoverWork = $derived(coverUploading || hasCoverPending || hasCoverFailure);
+	let canRetryCovers = $derived(Boolean(retryCovers));
+	let canDismissMissingCovers = $derived(Boolean(dismissMissingCovers));
+	let hasRetryableCovers = $derived(
+		coverFailedCount > 0 || (coverPendingCount > 0 && coverPendingCount > coverMissingCount)
+	);
 	let saved = $derived(
 		online &&
 			ready &&
@@ -57,12 +83,16 @@
 			!revalidating &&
 			!conflicts.length &&
 			!error &&
-			!detachedRecovery
+			!detachedRecovery &&
+			!hasCoverWork
 	);
-	let busySyncing = $derived(syncing || revalidating);
+	let busySyncing = $derived(syncing || revalidating || coverUploading);
 	let showSyncNow = $derived(
 		ready && !sessionExpired && !detachedRecovery && !conflicts.length && !error
 	);
+	function coverCountLabel(count: number): string {
+		return count === 1 ? '1 cover photo' : `${count} cover photos`;
+	}
 	let lastCheckedCopy = $derived.by(() => {
 		if (lastCheckedAt === null || lastCheckedAt === undefined) return '';
 		const referenceNow =
@@ -191,20 +221,29 @@
 			{#if saved}
 				<span>Kitchen saved</span>
 			{:else if !online}<CloudOff size={18} aria-hidden="true" /><span
-					>Offline{pending
-						? ' · Changes pending on this device'
-						: detachedRecovery
-							? ' · Previous household recovery data saved on this device'
-							: ''}</span
+					>Offline{pending && coverPendingCount > 0
+						? ` · Changes and ${coverCountLabel(coverPendingCount)} pending on this device`
+						: pending
+							? ' · Changes pending on this device'
+							: coverPendingCount > 0
+								? ` · ${coverCountLabel(coverPendingCount)} pending on this device`
+								: detachedRecovery
+									? ' · Previous household recovery data saved on this device'
+									: ''}</span
 				>
 			{:else if sessionExpired}<span
-					>{pending
+					>{pending || hasCoverPending
 						? 'Session expired · Changes saved on this device'
 						: 'Session expired · Sign in again to sync'}</span
 				>
 			{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
-			{:else if busySyncing}<RefreshCw size={18} aria-hidden="true" /><span
+			{:else if syncing || revalidating}<RefreshCw size={18} aria-hidden="true" /><span
 					>Syncing your kitchen…</span
+				>
+			{:else if coverUploading}<RefreshCw size={18} aria-hidden="true" /><span
+					>{coverTotalCount > 0
+						? `Uploading cover photos (${coverUploadedCount} of ${coverTotalCount})…`
+						: 'Uploading cover photos…'}</span
 				>
 			{:else if pending}<span
 					>{error
@@ -219,6 +258,10 @@
 							: 'Kitchen storage or sync needs attention. No pending changes are queued.'}</span
 				>
 			{:else if !ready}<span>Kitchen sync has not finished. Retry sync to load your kitchen.</span>
+			{:else if hasCoverFailure}<span
+					>{coverCountLabel(coverFailedCount || coverMissingCount)} could not be uploaded.</span
+				>
+			{:else if hasCoverPending}<span>{coverCountLabel(coverPendingCount)} pending upload.</span>
 			{:else}<span
 					>Unsynced data from a previous household is saved on this device. Back it up or discard it
 					when ready.</span
@@ -256,11 +299,30 @@
 				onclick={retry}>Retry sync</button
 			>
 		{/if}
+		{#if !sessionExpired && online && !coverUploading && hasRetryableCovers && canRetryCovers && !conflicts.length}
+			<button
+				class="secondary"
+				type="button"
+				use:focusHandoff={{ fallback: '#kitchen-content' }}
+				onclick={() => retryCovers?.()}>Retry covers</button
+			>
+		{/if}
+		{#if !sessionExpired && !coverUploading && coverMissingCount > 0 && canDismissMissingCovers && !conflicts.length}
+			<button class="secondary" type="button" onclick={() => dismissMissingCovers?.()}
+				>Dismiss missing covers</button
+			>
+		{/if}
 		{#if error && (!sessionExpired || error !== 'Authentication required')}<p
 				class="error"
 				role="alert"
 			>
 				{error}
+			</p>{/if}
+		{#if coverError && !sessionExpired && !coverUploading && (!error || coverError !== error)}<p
+				class="error"
+				role="alert"
+			>
+				{coverError}
 			</p>{/if}
 		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (Boolean(error) && (ready || error !== 'Could not load your kitchen.')) || error.includes('quarantined')) && !reviewOpen}
 			<button class="secondary" type="button" onclick={exportPending}
