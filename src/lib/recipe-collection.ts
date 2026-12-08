@@ -768,6 +768,42 @@ export function applySingleRecipeTags(
 	};
 }
 
+function normalizeActiveFacetFilters(
+	facets: Partial<Pick<RecipeFilterState, 'tags' | 'cuisine'>>
+): { activeCuisineKey: string; activeTagKeys: string[] } {
+	const activeCuisineKey = normalizeRecipeFacetKey(facets.cuisine ?? '');
+	const activeTagKeys = (facets.tags ?? [])
+		.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeFacetKey(tag))
+		.filter(Boolean);
+	return { activeCuisineKey, activeTagKeys };
+}
+
+function matchesRecipeFacets(
+	recipe: Recipe,
+	activeCuisineKey: string,
+	activeTagKeys: string[]
+): boolean {
+	if (activeCuisineKey && normalizeRecipeFacetKey(recipe.cuisine) !== activeCuisineKey) {
+		return false;
+	}
+	if (activeTagKeys.length > 0) {
+		const recipeTagKeys = new Set(
+			recipe.tags.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeFacetKey(tag))
+		);
+		if (!activeTagKeys.every((key) => recipeTagKeys.has(key))) return false;
+	}
+	return true;
+}
+
+export function filterRecipesByFacets(
+	recipes: Recipe[],
+	facets: Partial<Pick<RecipeFilterState, 'tags' | 'cuisine'>>
+): Recipe[] {
+	const { activeCuisineKey, activeTagKeys } = normalizeActiveFacetFilters(facets);
+	if (!activeCuisineKey && activeTagKeys.length === 0) return recipes;
+	return recipes.filter((recipe) => matchesRecipeFacets(recipe, activeCuisineKey, activeTagKeys));
+}
+
 export function filterRecipes(
 	recipes: Recipe[],
 	view: RecipeView,
@@ -779,23 +815,14 @@ export function filterRecipes(
 	}
 ): Recipe[] {
 	const search = state.query.trim().toLowerCase();
-	const activeCuisineKey = normalizeRecipeFacetKey(state.cuisine ?? '');
-	const activeTagKeys = (state.tags ?? [])
-		.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeFacetKey(tag))
-		.filter(Boolean);
+	const { activeCuisineKey, activeTagKeys } = normalizeActiveFacetFilters(state);
 
 	const matched = visibleRecipesForView(recipes, view, state.showHiddenRecipes).filter((recipe) => {
 		if (search && !matchesRecipeSearch(recipe, search)) {
 			return false;
 		}
-		if (activeCuisineKey && normalizeRecipeFacetKey(recipe.cuisine) !== activeCuisineKey) {
+		if (!matchesRecipeFacets(recipe, activeCuisineKey, activeTagKeys)) {
 			return false;
-		}
-		if (activeTagKeys.length > 0) {
-			const recipeTagKeys = new Set(
-				recipe.tags.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeFacetKey(tag))
-			);
-			if (!activeTagKeys.every((key) => recipeTagKeys.has(key))) return false;
 		}
 		if (state.filter === 'Quick & easy' && recipeHandsOnTime(recipe) > 30) return false;
 		if (
