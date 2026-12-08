@@ -11970,3 +11970,115 @@ test('sortShoppingItems supports unpurchased-first, case-insensitive name, raw o
 		['z-open', 'a-checked', 'm-checked', 'b-open']
 	);
 });
+
+test('filterShoppingItems alwaysVisibleIds bypasses source, status, and search filters for pinned quick-added items', () => {
+	const items: ShoppingItem[] = [
+		{
+			id: 's-spinach',
+			name: 'spinach',
+			quantity: 1,
+			unit: 'bunch',
+			checked: false,
+			sourceKey: 'recipe:r-pasta'
+		},
+		{
+			id: 's-basil',
+			name: 'basil',
+			quantity: 1,
+			unit: 'bunch',
+			checked: false
+		},
+		{
+			id: 's-checked-basil',
+			name: 'dried basil',
+			quantity: 1,
+			unit: 'jar',
+			checked: true
+		}
+	];
+
+	// Manual item bypasses non-manual source filter when in alwaysVisibleIds
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'recipe:r-pasta', {
+			alwaysVisibleIds: ['s-basil']
+		}).map((item) => item.id),
+		['s-spinach', 's-basil']
+	);
+
+	// Manual item bypasses search query, status filter, and source filter together
+	assert.deepEqual(
+		filterShoppingItems(items, 'unpurchased', 'recipe:r-pasta', {
+			query: 'spinach',
+			alwaysVisibleIds: ['s-basil', 's-checked-basil']
+		}).map((item) => item.id),
+		['s-spinach', 's-basil', 's-checked-basil']
+	);
+
+	// Empty query with source filter still returns only matching source items when alwaysVisibleIds is empty
+	assert.deepEqual(
+		filterShoppingItems(items, 'all', 'recipe:r-pasta', {
+			alwaysVisibleIds: []
+		}).map((item) => item.id),
+		['s-spinach']
+	);
+});
+
+test('movePurchasesToPantry with selectedIds moves only matching checked items and refreshes active scopes once', () => {
+	const now = new Date('2026-12-07T12:00:00Z');
+	const soup = recipe({
+		id: 'soup',
+		title: 'Tomato soup',
+		servings: 2,
+		ingredients: [
+			{ name: 'tomatoes', quantity: 4, unit: 'piece' },
+			{ name: 'onion', quantity: 1, unit: 'piece' }
+		]
+	});
+	const state: AppState = {
+		...createInitialState(),
+		recipes: [soup],
+		meals: [],
+		pantry: [],
+		shopping: [
+			{
+				id: 's-tomato',
+				name: 'tomatoes',
+				quantity: 4,
+				unit: 'piece',
+				checked: true,
+				sourceKey: 'recipe:soup'
+			},
+			{
+				id: 's-onion',
+				name: 'onion',
+				quantity: 1,
+				unit: 'piece',
+				checked: false,
+				sourceKey: 'recipe:soup'
+			},
+			{
+				id: 's-manual-checked',
+				name: 'basil',
+				quantity: 1,
+				unit: 'bunch',
+				checked: true
+			}
+		]
+	};
+
+	let seq = 0;
+	const updated = movePurchasesToPantry(state, now, () => `lot-${++seq}`, ['s-tomato']);
+
+	// Only selected checked tomato moved to pantry; unchecked onion stays; unselected checked basil stays
+	assert.deepEqual(
+		updated.pantry.map((item) => ({ name: item.name, quantity: item.quantity })),
+		[{ name: 'tomatoes', quantity: 4 }]
+	);
+	assert.deepEqual(
+		updated.shopping.map((item) => ({ id: item.id, checked: item.checked })),
+		[
+			{ id: 's-onion', checked: false },
+			{ id: 's-manual-checked', checked: true }
+		]
+	);
+});
