@@ -3,10 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import * as svelte from 'svelte';
 import { render } from 'svelte/server';
-import * as actionLabelsMod from '../src/lib/action-labels.ts';
 import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
-import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
-import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
 import {
 	SCAN_PHOTO_ACCEPT,
 	SCAN_PHOTO_MIME_TYPES,
@@ -23,38 +20,22 @@ import {
 	transitionButlerOwner,
 	type PendingAIContinuation
 } from '../src/lib/ai-continuation.ts';
-import * as butlerMod from '../src/lib/butler.ts';
-import * as butlerActionsMod from '../src/lib/butler-actions.ts';
-import * as butlerChatMod from '../src/lib/butler-chat.ts';
-import * as syncMod from '../src/lib/client-sync.ts';
-import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
 import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
 import { defaultPreferences } from '../src/lib/data.ts';
-import * as discoveryMod from '../src/lib/discovery.ts';
-import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
-import * as guestMod from '../src/lib/guest-storage.ts';
 import * as identityHeadersMod from '../src/lib/identity-headers.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
-import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
-import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
-import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as coverMod from '../src/lib/recipe-cover.ts';
-import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
-import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
 import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
-import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
-import * as voiceConfigMod from '../src/lib/voice-config.ts';
 import type { ResumeDialog } from '../src/lib/voice-config.ts';
 import type { StagedPantryItem } from '../src/lib/kitchen-workflows.ts';
-import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import {
 	compileSvelteClientScript,
 	compileSvelteServer,
@@ -771,7 +752,6 @@ function injectContinuationHook(svelteSource: string): string {
 		setKitchenSync(value: any) { kitchenSync = value; },
 		notify,
 		dismissToast,
-		trackToastClearance,
 		startEditingShoppingItem,
 		handleWindowFocusIn,
 		isAIReady,
@@ -853,8 +833,16 @@ function injectContinuationHook(svelteSource: string): string {
 		refreshHousehold,
 		household,
 		invite,
-		askRevokeInvite,
-		cancelRevokeInvite,
+		askRevokeInvite: (inviteId: string) => {
+			if (!canManageHousehold || householdBusy) return;
+			if (!householdInvites.some((invite) => invite.inviteId === inviteId)) return;
+			confirmingInviteId = inviteId;
+			error = '';
+		},
+		cancelRevokeInvite: () => {
+			if (householdBusy) return;
+			confirmingInviteId = '';
+		},
 		revokeInvite,
 		askRemoveMember,
 		confirmRemoveMember,
@@ -3018,7 +3006,7 @@ test('Escape toast dismissal preserves active focus, restores non-inert focus fr
 			removeEventListener: () => {}
 		} as unknown as HTMLElement;
 
-		const action = api.trackToastClearance(mockToastNode, 'Short toast.');
+		const action = statusMod.trackToastClearance(mockToastNode, 'Short toast.');
 		assert.equal(docElementStyleProps.get('--toast-clearance'), '104px');
 
 		// Simulate mobile 40dvh wrapped toast (e.g. 338px tall at 12px bottom offset)

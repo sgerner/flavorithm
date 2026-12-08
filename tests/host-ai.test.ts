@@ -1456,7 +1456,7 @@ test('unreadable host-chatgpt envelopes deactivate Host AI cleanly without HTTP 
 		});
 		const recoveredAiRes = await aiRoute.POST({
 			locals: { user: member.user },
-			fetch: (async (input: any, init: any) => {
+			fetch: (async (_input: any, init: any) => {
 				const headers = new Headers(init?.headers);
 				assert.equal(headers.get('authorization'), 'Bearer env-host-access');
 				assert.equal(headers.get('chatgpt-account-id'), 'restore-codex-acct');

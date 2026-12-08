@@ -57,7 +57,7 @@ const sampleGeneratedRecipe = {
 	}
 };
 
-function makeFullBoundsKitchen(now = new Date('2026-05-10T12:00:00.000Z')): AppState {
+function makeFullBoundsKitchen(_now = new Date('2026-05-10T12:00:00.000Z')): AppState {
 	const base = createInitialState();
 	const longCategory = 'C'.repeat(90); // Valid in /api/state (<=100), exceeds /api/ai (<=60)
 	const longNamePrefix = 'Organic Farmers Market Selection ';

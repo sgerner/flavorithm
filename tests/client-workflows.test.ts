@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { applyButlerCommands } from '../src/lib/butler.ts';
 import { createInitialState, createNewUserState, defaultPreferences } from '../src/lib/data.ts';
 import { buildShoppingList } from '../src/lib/domain.ts';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
@@ -13,11 +12,8 @@ import {
 	entitledChatGPTAccountKey,
 	formatAccountCatalogKey,
 	hasGuestKitchenEdits,
-	hasKitchenUndoDelta,
-	hasUnalteredTouchedEntities,
 	isConnectivityLogoutError,
 	matchesWorkflowOwner,
-	mergeKitchenUndo,
 	persistSessionResetToken,
 	prepareGuestKitchenForAuth,
 	readSessionResetToken,
@@ -39,14 +35,11 @@ import {
 	sanitizeKitchenState
 } from '../src/lib/guest-storage.ts';
 import {
-	addPantryItems,
 	hasSampleData,
 	normalizeIngredientName,
 	promoteSampleIngredient,
 	reconcileShoppingList
 } from '../src/lib/kitchen-workflows.ts';
-import { applyRecipeRating } from '../src/lib/recipe-detail.ts';
-import { validateKitchenState } from '../src/lib/state-schema.ts';
 import type { AppState, Preferences, User } from '../src/lib/types.ts';
 import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';

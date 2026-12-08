@@ -386,10 +386,6 @@ function matchesLineagePending(
 	);
 }
 
-function matchesLineageRecord(entry: CompactLineageEntry, record: PendingJournalRecord): boolean {
-	return matchesLineagePending(entry, record.writerId, record.pending);
-}
-
 function refToLineageEntry(ref: FoldedJournalRef, status: 0 | 1): CompactLineageEntry {
 	if (ref.writeId) return [ref.writerId, ref.writeId, status];
 	return [ref.writerId, null, ref.updatedAt, ref.createdAt ?? null, status];

@@ -1,6 +1,5 @@
 import {
 	canonicalizePantryCategory,
-	extractIngredientCategoryTag,
 	hasNonPositiveLeadingQuantity,
 	parseIngredientLine,
 	roundShoppingQuantity

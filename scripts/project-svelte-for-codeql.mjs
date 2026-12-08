@@ -202,7 +202,19 @@ const RUNE_PRELUDE = [
 	'\t\t| undefined',
 	'): EventListener {',
 	'\treturn (handler ?? (() => {})) as EventListener;',
-	'}'
+	'}',
+	'void [',
+	'\t$state,',
+	'\t$derived,',
+	'\t$bindable,',
+	'\t$effect,',
+	'\t$props,',
+	'\t$inspect,',
+	'\t$host,',
+	'\t__svelte_store_get,',
+	'\t__svelte_each,',
+	'\t__svelte_event_handler',
+	'];'
 ].join('\n');
 
 /**
@@ -1109,9 +1121,9 @@ function projectDynamicElement(state, node, parentVar) {
 	}
 
 	/** @type {string[]} */
-	const lines = [`const ${elVar} = document.createElement(${tagExpr});`];
+	const bodyLines = [];
 	if (parentVar) {
-		lines.push(`${parentVar}.appendChild(${elVar});`);
+		bodyLines.push(`${parentVar}.appendChild(${elVar});`);
 	}
 	const { lines: attrLines, letBindings } = projectDomAttributes(
 		state,
@@ -1119,8 +1131,15 @@ function projectDynamicElement(state, node, parentVar) {
 		null,
 		node.attributes
 	);
-	lines.push(...letBindings, ...attrLines);
-	lines.push(...projectFragment(state, node.fragment, elVar, { invokeUnreferencedSnippets: true }));
+	bodyLines.push(...letBindings, ...attrLines);
+	bodyLines.push(
+		...projectFragment(state, node.fragment, elVar, { invokeUnreferencedSnippets: true })
+	);
+	const needsElBinding = bodyLines.some((line) => line.includes(elVar));
+	const createLine = needsElBinding
+		? `const ${elVar} = document.createElement(${tagExpr});`
+		: `document.createElement(${tagExpr});`;
+	const lines = [createLine, ...bodyLines];
 	return `{\n${indentBlock(lines.join('\n'), 1)}\n}`;
 }
 
@@ -1133,9 +1152,9 @@ function projectDynamicElement(state, node, parentVar) {
 function projectRegularDomElement(state, node, parentVar) {
 	const elVar = nextIdentifier(state, 'el');
 	/** @type {string[]} */
-	const lines = [`const ${elVar} = document.createElement(${JSON.stringify(node.name)});`];
+	const bodyLines = [];
 	if (parentVar) {
-		lines.push(`${parentVar}.appendChild(${elVar});`);
+		bodyLines.push(`${parentVar}.appendChild(${elVar});`);
 	}
 	const { lines: attrLines, letBindings } = projectDomAttributes(
 		state,
@@ -1143,8 +1162,15 @@ function projectRegularDomElement(state, node, parentVar) {
 		node.name,
 		node.attributes
 	);
-	lines.push(...letBindings, ...attrLines);
-	lines.push(...projectFragment(state, node.fragment, elVar, { invokeUnreferencedSnippets: true }));
+	bodyLines.push(...letBindings, ...attrLines);
+	bodyLines.push(
+		...projectFragment(state, node.fragment, elVar, { invokeUnreferencedSnippets: true })
+	);
+	const needsElBinding = bodyLines.some((line) => line.includes(elVar));
+	const createLine = needsElBinding
+		? `const ${elVar} = document.createElement(${JSON.stringify(node.name)});`
+		: `document.createElement(${JSON.stringify(node.name)});`;
+	const lines = [createLine, ...bodyLines];
 	return `{\n${indentBlock(lines.join('\n'), 1)}\n}`;
 }
 
@@ -1219,7 +1245,8 @@ function projectEachBlock(state, node, parentVar) {
 
 	/** @type {string[]} */
 	const loopBodyLines = [];
-	if (contextPattern) {
+	const isIgnoredLoopContext = node.context?.type === 'Identifier' && node.context.name === '_';
+	if (contextPattern && !isIgnoredLoopContext) {
 		loopBodyLines.push(`const ${contextPattern} = ${itemVar};`);
 	} else {
 		loopBodyLines.push(`void ${itemVar};`);
@@ -2149,6 +2176,7 @@ function transformModuleScript(moduleSf, ctx, neededStores, emittedStores) {
  *   bodyStatements: string[];
  *   propsType: string;
  *   runtimeExports: RuntimeExportEntry[];
+ *   bindableProps: Array<{ propKey: string; localName: string }>;
  * }}
  */
 function transformInstanceScript(instanceSf, ctx, genericNames, neededStores, emittedModuleStores) {
@@ -2158,6 +2186,8 @@ function transformInstanceScript(instanceSf, ctx, genericNames, neededStores, em
 	const bodyStatements = [];
 	/** @type {RuntimeExportEntry[]} */
 	const runtimeExports = [];
+	/** @type {Array<{ propKey: string; localName: string }>} */
+	const bindableProps = [];
 	/** @type {Set<string>} */
 	const emittedLocalStores = new Set(emittedModuleStores);
 	/** @type {Map<string, string>} */
@@ -2292,6 +2322,32 @@ function transformInstanceScript(instanceSf, ctx, genericNames, neededStores, em
 					ts.isIdentifier(unwrappedPropsInit.expression) &&
 					unwrappedPropsInit.expression.text === '$props'
 				) {
+					if (ts.isObjectBindingPattern(decl.name)) {
+						for (const element of decl.name.elements) {
+							if (!ts.isIdentifier(element.name) || !element.initializer) continue;
+							const unwrappedBindable = ts.isAsExpression(element.initializer)
+								? element.initializer.expression
+								: element.initializer;
+							if (
+								ts.isCallExpression(unwrappedBindable) &&
+								ts.isIdentifier(unwrappedBindable.expression) &&
+								unwrappedBindable.expression.text === '$bindable'
+							) {
+								const localName = element.name.text;
+								let propKey = localName;
+								if (element.propertyName) {
+									if (
+										ts.isIdentifier(element.propertyName) ||
+										ts.isStringLiteral(element.propertyName) ||
+										ts.isNumericLiteral(element.propertyName)
+									) {
+										propKey = element.propertyName.text;
+									}
+								}
+								bindableProps.push({ propKey, localName });
+							}
+						}
+					}
 					const callNode = unwrappedPropsInit;
 					let resolvedPropsType = 'Record<string, any>';
 					if (decl.type) {
@@ -2377,7 +2433,8 @@ function transformInstanceScript(instanceSf, ctx, genericNames, neededStores, em
 		hoistedStatements,
 		bodyStatements,
 		propsType,
-		runtimeExports
+		runtimeExports,
+		bindableProps
 	};
 }
 
@@ -2505,6 +2562,8 @@ export function projectSvelteSource(source, options = {}) {
 	let propsType = 'Record<string, any>';
 	/** @type {RuntimeExportEntry[]} */
 	let runtimeExports = [];
+	/** @type {Array<{ propKey: string; localName: string }>} */
+	let bindableProps = [];
 
 	if (instanceSf) {
 		const transformed = transformInstanceScript(
@@ -2518,6 +2577,7 @@ export function projectSvelteSource(source, options = {}) {
 		instanceBodyStatements = transformed.bodyStatements;
 		propsType = transformed.propsType;
 		runtimeExports = transformed.runtimeExports;
+		bindableProps = transformed.bindableProps;
 	}
 
 	if (hoistedInstanceStatements.length > 0) {
@@ -2537,9 +2597,15 @@ export function projectSvelteSource(source, options = {}) {
 	const returnStmt =
 		returnObjectEntries.length > 0 ? `return { ${returnObjectEntries.join(', ')} };` : 'return {};';
 
+	const bindableWriteBacks = bindableProps.map(
+		({ propKey, localName }) =>
+			`(__svelte_input_props as Record<string, any>)[${JSON.stringify(propKey)}] = ${localName};`
+	);
+
 	const componentInnerParts = [
 		...(instanceBodyStatements.length > 0 ? [instanceBodyStatements.join('\n')] : []),
 		templateFnCode,
+		...(bindableWriteBacks.length > 0 ? [bindableWriteBacks.join('\n')] : []),
 		returnStmt
 	];
 	const indentedComponentBody = indentBlock(componentInnerParts.join('\n\n'), 1);

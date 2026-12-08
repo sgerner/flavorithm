@@ -92,7 +92,6 @@ import {
 	isRecipeBrowseView,
 	isRecipeCuisineActive,
 	isRecipeTagActive,
-	PANTRY_RECIPE_FILTER,
 	removeRecipeTagFilter,
 	resolveRecipeBrowseView,
 	resolveRecipeCardTags,
