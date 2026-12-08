@@ -353,6 +353,7 @@
 		DEFAULT_CARD_TAG_LIMIT,
 		DEFAULT_RECIPE_FILTER,
 		filterRecipes,
+		filterRecipesByFacets,
 		finalizeManualRecipe,
 		formatRecipeMaxTimeLabel,
 		formatRecipeRatingFilterLabel,
@@ -368,6 +369,7 @@
 		isRecipeTagActive,
 		MAX_PINNED_TAGS,
 		MAX_RECIPE_TAG_LENGTH,
+		MAX_RECIPE_UI_TAGS,
 		MAX_RECIPES,
 		measureFilterTabsOverflow,
 		normalizeRecipeFacetKey,
@@ -382,6 +384,7 @@
 		RECIPE_RATING_FILTER_OPTIONS,
 		RECIPE_SORT_OPTIONS,
 		recipeShareFilename,
+		reconcileBatchTagDraft,
 		removeRecipeTagFilter,
 		resetRecipeFilterState,
 		resolveCanonicalRecipeTag,
@@ -2793,11 +2796,20 @@
 			(item) => priorityPantryIds.includes(item.id) && isStockedPantryLot(item)
 		);
 	});
+	let usablePantryIndex = $derived(indexUsablePantry(kitchen.pantry, currentCalendarNow()));
+	let pantryMatchIndex = $derived(
+		activePriorityPantry.length
+			? indexUsablePantry(activePriorityPantry, currentCalendarNow())
+			: usablePantryIndex
+	);
 	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
 	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
 
-	let facetScopedRecipes = $derived.by(() => {
-		const nonFacetMatched = filterRecipes(
+	let nonFacetMatched = $derived.by(() => {
+		const conflictPrefs = shouldHideConflicts
+			? { diet: kitchen.preferences.diet, allergies: kitchen.preferences.allergies }
+			: undefined;
+		return filterRecipes(
 			kitchen.recipes,
 			activeView,
 			{
@@ -2810,58 +2822,56 @@
 				pantryOnly,
 				presets: selectedPresets
 			},
-			{
-				hasConflict: (recipe) => evaluateRecipeConflicts(recipe, kitchen.preferences).hasConflict,
-				preferences: kitchen.preferences
-			}
+			conflictPrefs || ratingFilter !== 'any'
+				? {
+						...(conflictPrefs
+							? {
+									hasConflict: (recipe) =>
+										evaluateRecipeConflicts(recipe, conflictPrefs).hasConflict
+								}
+							: {}),
+						...(ratingFilter !== 'any' ? { preferences: kitchen.preferences } : {})
+					}
+				: undefined
 		);
-		if (!isPantryFilterActive) return nonFacetMatched;
-		const pantryMatched = rankPantryRecipes(
-			nonFacetMatched,
-			kitchen.pantry,
-			kitchen.preferences,
-			activePriorityPantry.length ? activePriorityPantry : undefined
-		);
-		const pantryIds = new Set(pantryMatched.map((item) => item.id));
-		return nonFacetMatched.filter((item) => pantryIds.has(item.id));
 	});
-	let baseFilteredRecipes = $derived.by(() =>
-		filterRecipes(
-			kitchen.recipes,
-			activeView,
-			{
-				filter,
-				query,
-				showHiddenRecipes,
-				tags: selectedTags,
-				cuisine: selectedCuisine,
-				hideConflictingRecipes: shouldHideConflicts,
-				ratingFilter,
-				maxTime,
-				pantryOnly,
-				presets: selectedPresets
-			},
-			{
-				hasConflict: (recipe) => evaluateRecipeConflicts(recipe, kitchen.preferences).hasConflict,
-				preferences: kitchen.preferences
-			}
-		)
+	let baseFilteredRecipes = $derived(
+		filterRecipesByFacets(nonFacetMatched, {
+			tags: selectedTags,
+			cuisine: selectedCuisine
+		})
+	);
+	let facetScopedRecipes = $derived.by(() => {
+		if (!isPantryFilterActive) return nonFacetMatched;
+		if (!pantryMatchIndex.size) return [];
+		const now = currentCalendarNow();
+		return nonFacetMatched.filter(
+			(recipe) => matchRecipePantry(recipe, pantryMatchIndex, now).available > 0
+		);
+	});
+	let matchingRecipes = $derived(
+		isPantryFilterActive
+			? filterRecipesByFacets(facetScopedRecipes, {
+					tags: selectedTags,
+					cuisine: selectedCuisine
+				})
+			: baseFilteredRecipes
 	);
 	let rankedPantryMatches = $derived(
-		isPantryFilterActive
+		isPantryFilterActive && activeSort === 'recommended'
 			? rankPantryRecipes(
 					baseFilteredRecipes,
 					kitchen.pantry,
 					kitchen.preferences,
-					activePriorityPantry.length ? activePriorityPantry : undefined
+					activePriorityPantry.length ? activePriorityPantry : undefined,
+					currentCalendarNow(),
+					{
+						pantryIndex: usablePantryIndex,
+						matchIndex: pantryMatchIndex
+					}
 				)
 			: []
 	);
-	let matchingRecipes = $derived.by(() => {
-		if (!isPantryFilterActive) return baseFilteredRecipes;
-		const pantryIds = new Set(rankedPantryMatches.map((item) => item.id));
-		return baseFilteredRecipes.filter((item) => pantryIds.has(item.id));
-	});
 	let facetPickerOptions = $derived(
 		buildRecipeFacetPickerOptions(facetScopedRecipes, {
 			tags: selectedTags,
@@ -2896,6 +2906,32 @@
 	let selectRecipesButton = $state<HTMLButtonElement | null>(null);
 	let batchEditTagsButton = $state<HTMLButtonElement | null>(null);
 	let batchTagSearchInput = $state<HTMLInputElement | null>(null);
+	let batchTagMenuAnchor = $state<HTMLDivElement | null>(null);
+	function closeBatchTagMenu(restoreFocus = false) {
+		batchTagMenuOpen = false;
+		batchTagQuery = '';
+		if (restoreFocus) {
+			batchEditTagsButton?.focus({ preventScroll: true });
+		}
+	}
+	$effect(() => {
+		if (!batchTagMenuOpen || typeof document === 'undefined') return;
+		const onDocumentPointerDown = (event: PointerEvent) => {
+			const target = event.target as
+				(Node & { closest?: (selector: string) => Element | null }) | null;
+			if (
+				target &&
+				(batchTagMenuAnchor?.contains?.(target) || target.closest?.('.batch-tag-menu-anchor'))
+			) {
+				return;
+			}
+			closeBatchTagMenu(false);
+		};
+		document.addEventListener('pointerdown', onDocumentPointerDown);
+		return () => {
+			document.removeEventListener('pointerdown', onDocumentPointerDown);
+		};
+	});
 	$effect(() => {
 		if (page !== 'saved') {
 			if (selectingRecipes || batchTagMenuOpen) {
@@ -2920,11 +2956,7 @@
 				}
 			}
 			selectedBatchRecipeIds = next;
-			if (!Object.keys(next).length) {
-				batchTagMenuOpen = false;
-				batchTagDraftStates = {};
-				batchCustomAddedTags = [];
-			}
+			reconcileBatchTagDraftForSelection(next);
 		}
 	});
 	let selectedBatchRecipes = $derived(
@@ -2983,6 +3015,32 @@
 			hasChanges: addTags.length > 0 || removeTags.length > 0
 		};
 	});
+	let batchPendingEditCount = $derived(
+		batchPendingChanges.addTags.length + batchPendingChanges.removeTags.length
+	);
+	let batchTagCapPreview = $derived.by(() => {
+		if (!batchTagMenuOpen || !selectedBatchCount || !batchPendingChanges.addTags.length) {
+			return { cappedRecipeCount: 0, skippedTagCount: 0 };
+		}
+		const preview = applyBatchRecipeTagChanges(
+			selectedBatchRecipes,
+			selectedBatchIdSet,
+			{
+				addTags: batchPendingChanges.addTags,
+				removeTags: batchPendingChanges.removeTags
+			},
+			[...householdTags, ...batchCustomAddedTags]
+		);
+		return {
+			cappedRecipeCount: preview.cappedRecipeCount,
+			skippedTagCount: preview.skippedTagCount
+		};
+	});
+	let batchAlreadyAtCapCount = $derived(
+		batchTagMenuOpen && selectedBatchCount > 0
+			? selectedBatchRecipes.filter((item) => (item.tags?.length ?? 0) >= MAX_RECIPE_UI_TAGS).length
+			: 0
+	);
 	function toggleTagFilterFromPill(tag: string) {
 		selectedTags = toggleRecipeTagFilter(selectedTags, tag);
 		announceRecipeFilter(false);
@@ -3052,6 +3110,35 @@
 		batchTagDraftStates = {};
 		batchCustomAddedTags = [];
 	}
+	function reconcileBatchTagDraftForSelection(nextSelectedIds: Record<string, boolean>) {
+		const nextIdSet = new Set(
+			kitchen.recipes
+				.filter((item) => item.saved && nextSelectedIds[item.id])
+				.map((item) => item.id)
+		);
+		if (nextIdSet.size === 0) {
+			batchTagMenuOpen = false;
+			batchTagQuery = '';
+			batchTagDraftStates = {};
+			batchCustomAddedTags = [];
+			return;
+		}
+		const nextSummary = summarizeBatchRecipeTagSelection(kitchen.recipes, nextIdSet, [
+			...householdTags,
+			...batchCustomAddedTags
+		]);
+		const reconciled = reconcileBatchTagDraft(
+			nextSummary,
+			batchTagDraftStates,
+			batchCustomAddedTags
+		);
+		batchTagDraftStates = reconciled.draftStates;
+		batchCustomAddedTags = reconciled.customAddedTags;
+	}
+	function clearBatchTagDraftChanges() {
+		batchTagDraftStates = {};
+		batchCustomAddedTags = [];
+	}
 	function toggleBatchRecipeSelection(recipeId: string) {
 		const next = { ...selectedBatchRecipeIds };
 		if (next[recipeId]) {
@@ -3060,10 +3147,7 @@
 			next[recipeId] = true;
 		}
 		selectedBatchRecipeIds = next;
-		batchTagDraftStates = {};
-		if (!Object.keys(next).length) {
-			batchTagMenuOpen = false;
-		}
+		reconcileBatchTagDraftForSelection(next);
 	}
 	function selectAllVisibleSavedRecipes() {
 		const next: Record<string, boolean> = { ...selectedBatchRecipeIds };
@@ -3071,7 +3155,17 @@
 			if (item.saved) next[item.id] = true;
 		}
 		selectedBatchRecipeIds = next;
-		batchTagDraftStates = {};
+		reconcileBatchTagDraftForSelection(next);
+	}
+	function dropHiddenBatchRecipes() {
+		const next: Record<string, boolean> = {};
+		for (const item of selectedBatchRecipes) {
+			if (visibleBatchRecipeIdSet.has(item.id)) {
+				next[item.id] = true;
+			}
+		}
+		selectedBatchRecipeIds = next;
+		reconcileBatchTagDraftForSelection(next);
 	}
 	async function openOrToggleBatchTagMenu() {
 		if (!selectedBatchCount) return;
@@ -3150,14 +3244,26 @@
 			[...householdTags, ...batchCustomAddedTags]
 		);
 		if (!applied.updatedCount) {
-			batchTagMenuOpen = false;
+			closeBatchTagMenu(true);
+			if (applied.cappedRecipeCount > 0) {
+				const capped = applied.cappedRecipeCount;
+				notify(
+					`No tags added — ${capped} ${capped === 1 ? 'recipe is' : 'recipes are'} already at the ${MAX_RECIPE_UI_TAGS}-tag limit.`
+				);
+			}
 			return;
 		}
 		kitchen.recipes = applied.recipes;
 		const appliedKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
 		const count = applied.updatedCount;
+		const capped = applied.cappedRecipeCount;
+		const skipped = applied.skippedTagCount;
+		const summaryMessage =
+			capped > 0
+				? `Updated tags on ${count} ${count === 1 ? 'recipe' : 'recipes'}. ${capped} ${capped === 1 ? 'recipe' : 'recipes'} hit the ${MAX_RECIPE_UI_TAGS}-tag limit (${skipped} ${skipped === 1 ? 'tag' : 'tags'} skipped).`
+				: `Updated tags on ${count} ${count === 1 ? 'recipe' : 'recipes'}.`;
 		cancelBatchRecipeSelection(true);
-		notify(`Updated tags on ${count} ${count === 1 ? 'recipe' : 'recipes'}.`, () => {
+		notify(summaryMessage, () => {
 			const currentKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
 			const reverted = mergeKitchenUndo(appliedKitchen, previousKitchen, currentKitchen);
 			if (!reverted) {
@@ -3183,7 +3289,8 @@
 	});
 	let rankedPickerRecipes = $derived(
 		rankRecipes(pickerMatchingRecipes, kitchen.pantry, kitchen.preferences, currentCalendarNow(), {
-			includeConflicts: true
+			includeConflicts: true,
+			pantryIndex: usablePantryIndex
 		})
 	);
 	let recipes = $derived.by(() => {
@@ -3197,7 +3304,8 @@
 				kitchen.preferences,
 				currentCalendarNow(),
 				{
-					includeConflicts: true
+					includeConflicts: true,
+					pantryIndex: usablePantryIndex
 				}
 			);
 		}
@@ -3205,6 +3313,12 @@
 			preferences: kitchen.preferences
 		});
 	});
+	let visibleBatchRecipeIdSet = $derived(
+		new Set(recipes.filter((item) => item.saved).map((item) => item.id))
+	);
+	let hiddenSelectedBatchCount = $derived(
+		selectedBatchRecipes.filter((item) => !visibleBatchRecipeIdSet.has(item.id)).length
+	);
 	let expandedCardTagIds = $state<Record<string, boolean>>({});
 	function toggleCardTagExpansion(recipeId: string) {
 		if (expandedCardTagIds[recipeId]) {
@@ -3265,7 +3379,6 @@
 		}
 		return map;
 	});
-	let usablePantryIndex = $derived(indexUsablePantry(kitchen.pantry, currentCalendarNow()));
 	let pantryStockSummary = $derived(summarizePantryStock(kitchen.pantry));
 	let filteredPantry = $derived(
 		filterPantryItems(
@@ -8368,6 +8481,7 @@
 		shoppingRangeError = '';
 	}
 	function stepWeek(delta: number, now: Date = new Date()) {
+		if (weekServingsOpen) closeWeekServingsPicker();
 		weekOffset += delta;
 		syncShoppingRangeToVisibleWeek(now);
 		if (weekOffset === 0) {
@@ -8381,6 +8495,7 @@
 	}
 	function showCurrentWeek(nowOrEvent?: Date | Event) {
 		const now = nowOrEvent instanceof Date ? nowOrEvent : new Date();
+		if (weekServingsOpen) closeWeekServingsPicker();
 		weekOffset = 0;
 		syncShoppingRangeToVisibleWeek(now);
 		void scrollCalendarToDate(dateKey(now), true);
@@ -9093,7 +9208,7 @@
 			return;
 		}
 		if (scaled.status === 'unchanged') {
-			weekServingsOpen = false;
+			closeWeekServingsPicker(true);
 			notify(
 				`Planned meals this week are already set to ${targetServings} ${targetServings === 1 ? 'serving' : 'servings'}.`
 			);
@@ -9113,7 +9228,7 @@
 		pruneEditingShoppingState();
 		const retired = countRetiredIds(customizedBefore, kitchen.shopping);
 		const appliedKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
-		weekServingsOpen = false;
+		closeWeekServingsPicker(true);
 		const mealWord = scaled.updatedCount === 1 ? 'meal' : 'meals';
 		const servingWord = targetServings === 1 ? 'serving' : 'servings';
 		notify(
@@ -9318,11 +9433,17 @@
 		if (!requireActiveHouseholdSession()) return;
 		if (pickingForSlot && mealDate && isMealSlot(mealSlot)) {
 			if (pickerServingsError) {
+				(
+					pickerServingsInputEl?.closest?.('.picker-servings-bar') ?? pickerServingsInputEl
+				)?.scrollIntoView?.({ block: 'nearest' });
 				pickerServingsInputEl?.focus({ preventScroll: true });
 				return;
 			}
 			if (sessionPickerServings !== null && !isValidQuickPlannerServings(sessionPickerServings)) {
 				pickerServingsError = validateQuickPlannerServings(sessionPickerServings);
+				(
+					pickerServingsInputEl?.closest?.('.picker-servings-bar') ?? pickerServingsInputEl
+				)?.scrollIntoView?.({ block: 'nearest' });
 				pickerServingsInputEl?.focus({ preventScroll: true });
 				return;
 			}
@@ -10834,9 +10955,7 @@
 			void cancelPantryEdit();
 		} else if (page === 'saved' && batchTagMenuOpen) {
 			e.preventDefault?.();
-			batchTagMenuOpen = false;
-			batchTagQuery = '';
-			batchEditTagsButton?.focus({ preventScroll: true });
+			closeBatchTagMenu(true);
 		} else if (page === 'saved' && selectingRecipes && !activeToast?.undo) {
 			e.preventDefault?.();
 			cancelBatchRecipeSelection(true);
@@ -13095,15 +13214,33 @@
 											? `${selectedBatchCount} saved ${selectedBatchCount === 1 ? 'recipe' : 'recipes'} selected`
 											: 'Select saved recipes below to edit tags in batch'}</strong
 									>
+									{#if hiddenSelectedBatchCount > 0}<span class="batch-hidden-note"
+											>· {hiddenSelectedBatchCount} hidden by filters</span
+										>{/if}
 								</div>
 								<div class="batch-recipe-actions">
+									{#if hiddenSelectedBatchCount > 0}<button
+											type="button"
+											class="text-button batch-drop-hidden"
+											use:focusHandoff={{
+												within: '.batch-recipe-actions',
+												target: '.batch-edit-tags-button',
+												fallback: '.batch-cancel-selection'
+											}}
+											onclick={dropHiddenBatchRecipes}>Drop hidden</button
+										>{/if}
 									{#if recipes.length > 0 && recipes.some((item) => item.saved && !selectedBatchRecipeIds[item.id])}<button
 											type="button"
 											class="text-button batch-select-visible"
+											use:focusHandoff={{
+												within: '.batch-recipe-actions',
+												target: '.batch-edit-tags-button',
+												fallback: '.batch-cancel-selection'
+											}}
 											onclick={selectAllVisibleSavedRecipes}
 											>Select visible ({recipes.filter((item) => item.saved).length})</button
 										>{/if}
-									<div class="batch-tag-menu-anchor">
+									<div class="batch-tag-menu-anchor" bind:this={batchTagMenuAnchor}>
 										<button
 											bind:this={batchEditTagsButton}
 											type="button"
@@ -13113,7 +13250,11 @@
 											aria-expanded={batchTagMenuOpen}
 											aria-controls={batchTagMenuOpen ? 'batch-tag-popover' : undefined}
 											onclick={() => void openOrToggleBatchTagMenu()}
-											><Tag size={15} aria-hidden="true" />Edit tags</button
+											><Tag size={15} aria-hidden="true" />Edit tags{#if batchPendingEditCount > 0}<span
+													class="batch-pending-badge"
+													aria-label={`${batchPendingEditCount} pending ${batchPendingEditCount === 1 ? 'change' : 'changes'}`}
+													>{batchPendingEditCount}</span
+												>{/if}</button
 										>
 										{#if batchTagMenuOpen && selectedBatchCount > 0}<div
 												id="batch-tag-popover"
@@ -13121,8 +13262,18 @@
 												role="region"
 												aria-label="Batch edit tags"
 											>
+												<div class="batch-tag-popover-header">
+													<span class="batch-tag-popover-title">Edit tags</span>
+													<button
+														type="button"
+														class="icon-button batch-tag-popover-close"
+														aria-label="Close batch tag editor"
+														onclick={() => closeBatchTagMenu(true)}
+														><X size={18} aria-hidden="true" /></button
+													>
+												</div>
 												<label class="visually-hidden" for="batch-tag-search"
-													>Search or add canonical tag</label
+													>Search or add tags</label
 												>
 												<div class="batch-tag-search-box">
 													<Search size={15} aria-hidden="true" /><input
@@ -13131,7 +13282,7 @@
 														type="text"
 														maxlength={MAX_RECIPE_TAG_LENGTH}
 														bind:value={batchTagQuery}
-														placeholder="Search or add canonical tag…"
+														placeholder="Search household tags or type a new tag…"
 														onkeydown={handleBatchTagQueryKeydown}
 													/>
 												</div>
@@ -13171,13 +13322,53 @@
 													</div>{:else if !batchNewTagCandidate}<p class="muted batch-tag-empty">
 														Type a tag name above to add a tag.
 													</p>{/if}
+												{#if batchPendingChanges.hasChanges}<div class="batch-pending-row">
+														<span class="batch-pending-summary"
+															>{batchPendingEditCount} pending {batchPendingEditCount === 1
+																? 'change'
+																: 'changes'}</span
+														>
+														<button
+															type="button"
+															class="text-button batch-clear-changes"
+															use:focusHandoff={{
+																within: '#batch-tag-popover',
+																target: '#batch-tag-search',
+																fallback: '.batch-tag-chip'
+															}}
+															onclick={clearBatchTagDraftChanges}>Clear changes</button
+														>
+													</div>{/if}
+												{#if batchTagCapPreview.cappedRecipeCount > 0}<p
+														class="batch-tag-cap-notice"
+														role="status"
+													>
+														{batchTagCapPreview.cappedRecipeCount} selected
+														{batchTagCapPreview.cappedRecipeCount === 1
+															? 'recipe will hit'
+															: 'recipes will hit'} the {MAX_RECIPE_UI_TAGS}-tag limit —
+														{batchTagCapPreview.skippedTagCount}
+														{batchTagCapPreview.skippedTagCount === 1
+															? 'tag addition'
+															: 'tag additions'} will be skipped.
+													</p>{:else if batchAlreadyAtCapCount > 0}<p
+														class="batch-tag-cap-notice"
+														role="status"
+													>
+														{batchAlreadyAtCapCount} selected
+														{batchAlreadyAtCapCount === 1 ? 'recipe is' : 'recipes are'} at the {MAX_RECIPE_UI_TAGS}-tag
+														limit.
+													</p>{/if}
 												<button
 													type="button"
 													class="primary batch-apply-tags"
 													disabled={!batchPendingChanges.hasChanges}
 													onclick={applyBatchTagDraft}
 													>Apply to {selectedBatchCount}
-													{selectedBatchCount === 1 ? 'recipe' : 'recipes'}</button
+													{selectedBatchCount === 1
+														? 'recipe'
+														: 'recipes'}{#if hiddenSelectedBatchCount > 0}{' '}({hiddenSelectedBatchCount}
+														hidden){/if}</button
 												>
 											</div>{/if}
 									</div>
@@ -16788,12 +16979,13 @@
 	.generated-candidate {
 		padding: 16px;
 		background: var(--wash);
-		border: 1px solid var(--line);
+		border: 1px solid var(--control-border);
 		display: grid;
 		gap: 10px;
 	}
 	.generated-candidate.unselected {
-		opacity: 0.72;
+		background: var(--paper);
+		border: 1px dashed var(--control-border);
 	}
 	.generated-candidate-top {
 		display: flex;
@@ -16830,6 +17022,11 @@
 		font-weight: 600;
 		cursor: pointer;
 		white-space: nowrap;
+	}
+	.generated-candidate:not(.unselected) .generated-select-toggle {
+		background: var(--chip-active-bg);
+		border-color: var(--chip-active-border);
+		color: var(--ink);
 	}
 	.generated-select-toggle input {
 		width: 18px;
@@ -16944,8 +17141,18 @@
 	}
 	@media (forced-colors: active) {
 		.card-conflict-warning,
-		.conflict-pill {
+		.conflict-pill,
+		.generated-candidate {
 			border: 1px solid CanvasText;
+		}
+		.generated-candidate.unselected {
+			border-style: dashed;
+		}
+		.generated-candidate:not(.unselected) .generated-select-toggle {
+			background: Highlight;
+			color: HighlightText;
+			border: 1px solid Highlight;
+			forced-color-adjust: none;
 		}
 	}
 	.picker-slot-subtitle {
@@ -17147,6 +17354,83 @@
 		.picker-servings-controls {
 			width: 100%;
 			justify-content: space-between;
+		}
+	}
+	@media (max-height: 500px) and (orientation: landscape) {
+		:global(.main-content:has(.week-servings-panel)) {
+			padding-top: 8px;
+			padding-bottom: max(
+				calc(11.5rem + env(safe-area-inset-bottom)),
+				calc(10.5rem + var(--toast-clearance, 0px))
+			);
+		}
+		:global(.main-content:has(.week-servings-panel) .starter-note) {
+			display: none;
+		}
+		:global(.main-content:has(.week-servings-panel) .page-heading) {
+			margin-bottom: 6px;
+		}
+		:global(.main-content:has(.week-servings-panel) .page-heading > div) {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: baseline;
+			gap: 2px 12px;
+		}
+		:global(.main-content:has(.week-servings-panel) .page-heading p) {
+			margin-top: 0;
+			font-size: 13px;
+		}
+		:global(.main-content:has(.week-servings-panel) .calendar-toolbar) {
+			margin: 6px 0;
+		}
+		.week-servings-panel {
+			position: fixed;
+			left: 0;
+			right: 0;
+			bottom: 0;
+			z-index: 60;
+			margin: 0;
+			gap: 5px;
+			max-height: min(68dvh, calc(100dvh - 58px));
+			overflow-y: auto;
+			overscroll-behavior: contain;
+			padding: 6px max(16px, env(safe-area-inset-right))
+				calc(max(6px, env(safe-area-inset-bottom)) + var(--toast-clearance, 0px))
+				max(16px, env(safe-area-inset-left));
+			border-width: 1px 0 0;
+			background: var(--paper);
+			box-shadow: 0 -10px 32px #0002;
+		}
+		.week-servings-presets {
+			flex-wrap: nowrap;
+			overflow-x: auto;
+			overflow-y: hidden;
+			overscroll-behavior-x: contain;
+			scrollbar-width: none;
+			-webkit-overflow-scrolling: touch;
+			gap: 6px;
+		}
+		.week-servings-presets::-webkit-scrollbar {
+			display: none;
+		}
+		.week-servings-presets button {
+			flex: 0 0 auto;
+			white-space: nowrap;
+			padding: 6px 10px;
+		}
+		.week-servings-fields {
+			gap: 8px 12px;
+		}
+		.week-servings-field {
+			gap: 2px;
+		}
+		.week-servings-actions {
+			flex-wrap: nowrap;
+			gap: 8px;
+		}
+		.week-servings-summary {
+			font-size: 12px;
+			line-height: 1.3;
 		}
 	}
 	@media (pointer: coarse) {

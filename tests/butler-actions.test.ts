@@ -153,7 +153,7 @@ const ToggleButtonServer = loadSvelteServerComponent(
 		readRepoFile('src/lib/components/ToggleButton.svelte'),
 		'src/lib/components/ToggleButton.svelte'
 	),
-	{ svelte },
+	{ svelte, '#lib/focus.ts': defaultFocusStub },
 	ssrBaseGlobals,
 	'ToggleButton.svelte'
 );

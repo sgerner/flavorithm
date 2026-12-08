@@ -293,7 +293,7 @@ test('PantryView SSR renders inline name input, search-clear button, and scrolla
 			readRepoFile('src/lib/components/ToggleButton.svelte'),
 			'src/lib/components/ToggleButton.svelte'
 		),
-		{},
+		{ '#lib/focus.ts': focusMod },
 		{},
 		'ToggleButton.svelte'
 	);

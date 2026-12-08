@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { COOKING_TIME_VALUES } from '#lib/discovery.ts';
-import { createNewUserState, seedRecipes } from '#lib/data.ts';
+import { createInitialState, createNewUserState, seedRecipes } from '#lib/data.ts';
+import {
+	COOKING_TIME_VALUES,
+	evaluateRecipeConflicts,
+	rankPantryRecipes,
+	rankRecipes
+} from '#lib/discovery.ts';
+import { indexUsablePantry, matchRecipePantry } from '#lib/domain.ts';
 import { sanitizeKitchenState } from '#lib/guest-storage.ts';
 import { upsertRecipe } from '#lib/kitchen-workflows.ts';
 import { mergeKitchenStates } from '#lib/offline-sync.ts';
@@ -22,6 +28,7 @@ import {
 	DEFAULT_VIEW_SORT,
 	effectiveRecipeRating,
 	filterRecipes,
+	filterRecipesByFacets,
 	filterTabScrollTarget,
 	filterTabsOverflow,
 	finalizeManualRecipe,
@@ -2081,6 +2088,8 @@ test('canonical tag variant matching unifies singular, plural, and hyphen/space 
 		household
 	);
 	assert.equal(batchApplied.updatedCount, 2);
+	assert.equal(batchApplied.cappedRecipeCount, 0);
+	assert.equal(batchApplied.skippedTagCount, 0);
 	assert.deepEqual(batchApplied.recipes.find((r) => r.id === 'r-1')?.tags, [
 		'dessert',
 		'meal-prep'
@@ -2090,6 +2099,114 @@ test('canonical tag variant matching unifies singular, plural, and hyphen/space 
 		'dessert',
 		'meal-prep'
 	]);
+});
+
+test('applyBatchRecipeTagChanges reports cappedRecipeCount and skippedTagCount accurately at MAX_RECIPE_UI_TAGS', async () => {
+	const { applyBatchRecipeTagChanges, MAX_RECIPE_UI_TAGS } =
+		await import('#lib/recipe-collection.ts');
+
+	const fullTags = Array.from({ length: MAX_RECIPE_UI_TAGS }, (_, idx) => `tag-${idx + 1}`);
+	const nearFullTags = fullTags.slice(0, MAX_RECIPE_UI_TAGS - 1);
+	const fullRecipe: Recipe = { ...recipe('r-full'), saved: true, tags: [...fullTags] };
+	const nearFullRecipe: Recipe = { ...recipe('r-near'), saved: true, tags: [...nearFullTags] };
+	const roomyRecipe: Recipe = { ...recipe('r-roomy'), saved: true, tags: ['quick'] };
+
+	// Empty selection returns zero cap metadata
+	const emptyResult = applyBatchRecipeTagChanges([fullRecipe], [], { addTags: ['alpha'] });
+	assert.equal(emptyResult.updatedCount, 0);
+	assert.equal(emptyResult.cappedRecipeCount, 0);
+	assert.equal(emptyResult.skippedTagCount, 0);
+
+	// Recipe already at 30 tags: updatedCount is 0, cappedRecipeCount is 1, skippedTagCount is 2
+	const allCapped = applyBatchRecipeTagChanges([fullRecipe], ['r-full'], {
+		addTags: ['alpha', 'beta']
+	});
+	assert.equal(allCapped.updatedCount, 0);
+	assert.equal(allCapped.cappedRecipeCount, 1);
+	assert.equal(allCapped.skippedTagCount, 2);
+	assert.equal(allCapped.recipes[0]?.tags?.length, MAX_RECIPE_UI_TAGS);
+
+	// Mixed batch: full (2 skipped), near-full (1 added, 1 skipped), roomy (2 added, 0 skipped)
+	const mixed = applyBatchRecipeTagChanges(
+		[fullRecipe, nearFullRecipe, roomyRecipe],
+		['r-full', 'r-near', 'r-roomy'],
+		{ addTags: ['alpha', 'beta'] }
+	);
+	assert.equal(mixed.updatedCount, 2);
+	assert.equal(mixed.cappedRecipeCount, 2);
+	assert.equal(mixed.skippedTagCount, 3);
+	assert.equal(mixed.recipes.find((r) => r.id === 'r-near')?.tags?.length, MAX_RECIPE_UI_TAGS);
+	assert.ok(mixed.recipes.find((r) => r.id === 'r-near')?.tags?.includes('alpha'));
+	assert.equal(mixed.recipes.find((r) => r.id === 'r-near')?.tags?.includes('beta'), false);
+	assert.deepEqual(mixed.recipes.find((r) => r.id === 'r-roomy')?.tags, ['quick', 'alpha', 'beta']);
+
+	// Adding a tag already present on a 30-tag recipe is deduplicated, not counted as skipped
+	const duplicateAtCap = applyBatchRecipeTagChanges([fullRecipe], ['r-full'], {
+		addTags: ['tag-1']
+	});
+	assert.equal(duplicateAtCap.updatedCount, 0);
+	assert.equal(duplicateAtCap.cappedRecipeCount, 0);
+	assert.equal(duplicateAtCap.skippedTagCount, 0);
+
+	// Removing one tag while adding one new tag on a 30-tag recipe fits without capping
+	const swapAtCap = applyBatchRecipeTagChanges([fullRecipe], ['r-full'], {
+		addTags: ['alpha'],
+		removeTags: ['tag-1']
+	});
+	assert.equal(swapAtCap.updatedCount, 1);
+	assert.equal(swapAtCap.cappedRecipeCount, 0);
+	assert.equal(swapAtCap.skippedTagCount, 0);
+	assert.equal(swapAtCap.recipes[0]?.tags?.length, MAX_RECIPE_UI_TAGS);
+	assert.ok(swapAtCap.recipes[0]?.tags?.includes('alpha'));
+	assert.equal(swapAtCap.recipes[0]?.tags?.includes('tag-1'), false);
+});
+
+test('reconcileBatchTagDraft preserves overrides, prunes matching initialState, and syncs custom tags', async () => {
+	const { reconcileBatchTagDraft, summarizeBatchRecipeTagSelection } =
+		await import('#lib/recipe-collection.ts');
+
+	const r1: Recipe = { ...recipe('r-1'), saved: true, tags: ['dinner'] };
+	const r2: Recipe = { ...recipe('r-2'), saved: true, tags: ['dinner', 'quick'] };
+	const r3: Recipe = { ...recipe('r-3'), saved: true, tags: ['quick'] };
+	const household = ['dinner', 'quick', 'vegan'];
+
+	// User selected r1+r2, set quick->all, vegan->all, and added custom tag meal-prep->all
+	const draftStates = {
+		quick: 'all' as const,
+		vegan: 'all' as const,
+		'meal prep': 'all' as const
+	};
+	const customAdded = ['meal-prep', 'unused-custom'];
+
+	// Expanding selection to r1+r2+r3 preserves all three overrides and drops unused custom tag
+	const expandedSummary = summarizeBatchRecipeTagSelection(
+		[r1, r2, r3],
+		new Set(['r-1', 'r-2', 'r-3']),
+		[...household, ...customAdded]
+	);
+	const afterExpand = reconcileBatchTagDraft(expandedSummary, draftStates, customAdded);
+	assert.deepEqual(afterExpand.draftStates, {
+		quick: 'all',
+		vegan: 'all',
+		'meal prep': 'all'
+	});
+	assert.deepEqual(afterExpand.customAddedTags, ['meal-prep']);
+
+	// Narrowing selection to r2+r3 makes quick initialState='all', so quick is pruned while vegan & meal-prep stay
+	const narrowedSummary = summarizeBatchRecipeTagSelection([r1, r2, r3], new Set(['r-2', 'r-3']), [
+		...household,
+		...afterExpand.customAddedTags
+	]);
+	const afterNarrow = reconcileBatchTagDraft(
+		narrowedSummary,
+		afterExpand.draftStates,
+		afterExpand.customAddedTags
+	);
+	assert.deepEqual(afterNarrow.draftStates, {
+		vegan: 'all',
+		'meal prep': 'all'
+	});
+	assert.deepEqual(afterNarrow.customAddedTags, ['meal-prep']);
 });
 
 test('cloneRecipe deep-copies stepSections and upsertRecipe strips undefined stepSections', () => {
@@ -2554,4 +2671,290 @@ test('composable rating, maxTime, pantryOnly, and preset filters intersect accur
 		facetOptions.find((o) => o.id === 'tag:weeknight'),
 		undefined
 	);
+});
+
+test('filterRecipesByFacets filters by normalized cuisine and tags without altering order', () => {
+	const items: Recipe[] = [
+		{ ...recipe('r-1'), cuisine: 'Italian', tags: ['Quick', 'Soups'] },
+		{ ...recipe('r-2'), cuisine: 'Indian', tags: ['Vegetarian', 'Soup'] },
+		{ ...recipe('r-3'), cuisine: 'italian', tags: ['Vegetarian', 'Quick'] }
+	];
+
+	// No active facets returns the same list untouched
+	assert.equal(filterRecipesByFacets(items, {}), items);
+	assert.equal(filterRecipesByFacets(items, { tags: [], cuisine: '' }), items);
+
+	assert.deepEqual(
+		filterRecipesByFacets(items, { cuisine: 'ITALIAN' }).map((item) => item.id),
+		['r-1', 'r-3']
+	);
+	assert.deepEqual(
+		filterRecipesByFacets(items, { tags: ['soup'] }).map((item) => item.id),
+		['r-1', 'r-2']
+	);
+	assert.deepEqual(
+		filterRecipesByFacets(items, { cuisine: 'Italian', tags: ['quick', 'vegetarian'] }).map(
+			(item) => item.id
+		),
+		['r-3']
+	);
+});
+
+test('staged browse pipeline matches baseline across filters, facets, conflicts, priority pantry, and sort modes', () => {
+	const initial = createInitialState();
+	const now = new Date('2026-12-06T12:00:00Z');
+	const recipes: Recipe[] = [
+		...initial.recipes,
+		{
+			...recipe('extra-italian-pantry'),
+			title: 'Garlic Chickpea Skillet',
+			cuisine: 'Italian',
+			tags: ['quick', 'vegetarian', 'comfort'],
+			saved: true,
+			rating: 5,
+			time: 20,
+			ingredients: [
+				{ name: 'chickpeas', quantity: 1, unit: 'can' },
+				{ name: 'garlic', quantity: 2, unit: 'cloves' }
+			]
+		},
+		{
+			...recipe('extra-indian-conflict'),
+			title: 'Creamy Butter Chickpeas',
+			cuisine: 'Indian',
+			tags: ['comfort'],
+			saved: true,
+			rating: 4,
+			time: 35,
+			ingredients: [
+				{ name: 'chickpeas', quantity: 1, unit: 'can' },
+				{ name: 'heavy cream', quantity: 0.5, unit: 'cup' }
+			]
+		},
+		{
+			...recipe('extra-no-pantry'),
+			title: 'Saffron Risotto',
+			cuisine: 'Italian',
+			tags: ['comfort', 'vegetarian'],
+			saved: false,
+			rating: 5,
+			time: 40,
+			ingredients: [{ name: 'saffron threads', quantity: 1, unit: 'tsp' }]
+		}
+	];
+	const pantry = [
+		...initial.pantry,
+		{
+			id: 'p-chickpeas',
+			name: 'chickpeas',
+			quantity: 2,
+			unit: 'can',
+			category: 'Pantry',
+			expires: '2026-12-08'
+		},
+		{
+			id: 'p-garlic',
+			name: 'garlic',
+			quantity: 6,
+			unit: 'cloves',
+			category: 'Produce'
+		}
+	];
+	const priorityPantry = [pantry[pantry.length - 2]];
+	const preferences = {
+		...initial.preferences,
+		diet: 'dairy-free',
+		allergies: 'peanuts',
+		ratings: {
+			'extra-italian-pantry': 5,
+			'extra-no-pantry': 5
+		}
+	};
+
+	const views = ['discover', 'saved'] as const;
+	const filters = [DEFAULT_RECIPE_FILTER, PANTRY_RECIPE_FILTER, 'Quick & easy'] as const;
+	const queries = ['', 'chickpea'];
+	const tagCombos: string[][] = [[], ['comfort'], ['quick', 'vegetarian']];
+	const cuisines = ['', 'Italian', 'Indian'];
+	const conflictFlags = [false, true];
+	const prioritySets = [[], priorityPantry];
+	const sortModes = RECIPE_SORT_OPTIONS.map((opt) => opt.id);
+
+	const usablePantryIndex = indexUsablePantry(pantry, now);
+
+	for (const view of views) {
+		for (const filter of filters) {
+			for (const query of queries) {
+				for (const selectedTags of tagCombos) {
+					for (const selectedCuisine of cuisines) {
+						for (const hideConflictingRecipes of conflictFlags) {
+							for (const activePriorityPantry of prioritySets) {
+								const priorityArg = activePriorityPantry.length ? activePriorityPantry : undefined;
+
+								// Baseline pipeline
+								const baselineNonFacet = filterRecipes(
+									recipes,
+									view,
+									{
+										filter,
+										query,
+										showHiddenRecipes: false,
+										hideConflictingRecipes
+									},
+									{
+										hasConflict: (item) => evaluateRecipeConflicts(item, preferences).hasConflict
+									}
+								);
+								const baselineFacetScoped =
+									filter !== PANTRY_RECIPE_FILTER
+										? baselineNonFacet
+										: (() => {
+												const matched = rankPantryRecipes(
+													baselineNonFacet,
+													pantry,
+													preferences,
+													priorityArg,
+													now
+												);
+												const ids = new Set(matched.map((item) => item.id));
+												return baselineNonFacet.filter((item) => ids.has(item.id));
+											})();
+								const baselineBaseFiltered = filterRecipes(
+									recipes,
+									view,
+									{
+										filter,
+										query,
+										showHiddenRecipes: false,
+										tags: selectedTags,
+										cuisine: selectedCuisine,
+										hideConflictingRecipes
+									},
+									{
+										hasConflict: (item) => evaluateRecipeConflicts(item, preferences).hasConflict
+									}
+								);
+								const baselineRankedPantry =
+									filter === PANTRY_RECIPE_FILTER
+										? rankPantryRecipes(baselineBaseFiltered, pantry, preferences, priorityArg, now)
+										: [];
+								const baselineMatching =
+									filter !== PANTRY_RECIPE_FILTER
+										? baselineBaseFiltered
+										: (() => {
+												const ids = new Set(baselineRankedPantry.map((item) => item.id));
+												return baselineBaseFiltered.filter((item) => ids.has(item.id));
+											})();
+								const baselineFacetOptions = buildRecipeFacetPickerOptions(baselineFacetScoped, {
+									tags: selectedTags,
+									cuisine: selectedCuisine
+								});
+
+								// Staged pipeline
+								const pantryMatchIndex = activePriorityPantry.length
+									? indexUsablePantry(activePriorityPantry, now)
+									: usablePantryIndex;
+								const conflictPrefs = hideConflictingRecipes
+									? { diet: preferences.diet, allergies: preferences.allergies }
+									: undefined;
+								const stagedNonFacet = filterRecipes(
+									recipes,
+									view,
+									{
+										filter,
+										query,
+										showHiddenRecipes: false,
+										hideConflictingRecipes
+									},
+									conflictPrefs
+										? {
+												hasConflict: (item) =>
+													evaluateRecipeConflicts(item, conflictPrefs).hasConflict
+											}
+										: undefined
+								);
+								const stagedBaseFiltered = filterRecipesByFacets(stagedNonFacet, {
+									tags: selectedTags,
+									cuisine: selectedCuisine
+								});
+								const stagedFacetScoped =
+									filter !== PANTRY_RECIPE_FILTER
+										? stagedNonFacet
+										: !pantryMatchIndex.size
+											? []
+											: stagedNonFacet.filter(
+													(item) => matchRecipePantry(item, pantryMatchIndex, now).available > 0
+												);
+								const stagedMatching =
+									filter === PANTRY_RECIPE_FILTER
+										? filterRecipesByFacets(stagedFacetScoped, {
+												tags: selectedTags,
+												cuisine: selectedCuisine
+											})
+										: stagedBaseFiltered;
+								const stagedFacetOptions = buildRecipeFacetPickerOptions(stagedFacetScoped, {
+									tags: selectedTags,
+									cuisine: selectedCuisine
+								});
+
+								assert.deepEqual(
+									stagedFacetScoped.map((item) => item.id),
+									baselineFacetScoped.map((item) => item.id)
+								);
+								assert.deepEqual(
+									stagedBaseFiltered.map((item) => item.id),
+									baselineBaseFiltered.map((item) => item.id)
+								);
+								assert.deepEqual(
+									stagedMatching.map((item) => item.id),
+									baselineMatching.map((item) => item.id)
+								);
+								assert.deepEqual(stagedFacetOptions, baselineFacetOptions);
+
+								for (const activeSort of sortModes) {
+									const baselineFinal =
+										filter === PANTRY_RECIPE_FILTER && activeSort === 'recommended'
+											? baselineRankedPantry
+											: activeSort === 'recommended'
+												? rankRecipes(baselineMatching, pantry, preferences, now, {
+														includeConflicts: true
+													})
+												: sortRecipes(baselineMatching, activeSort, { preferences });
+
+									const stagedRankedPantry =
+										filter === PANTRY_RECIPE_FILTER && activeSort === 'recommended'
+											? rankPantryRecipes(
+													stagedBaseFiltered,
+													pantry,
+													preferences,
+													priorityArg,
+													now,
+													{
+														pantryIndex: usablePantryIndex,
+														matchIndex: pantryMatchIndex
+													}
+												)
+											: [];
+									const stagedFinal =
+										filter === PANTRY_RECIPE_FILTER && activeSort === 'recommended'
+											? stagedRankedPantry
+											: activeSort === 'recommended'
+												? rankRecipes(stagedMatching, pantry, preferences, now, {
+														includeConflicts: true,
+														pantryIndex: usablePantryIndex
+													})
+												: sortRecipes(stagedMatching, activeSort, { preferences });
+
+									assert.deepEqual(
+										stagedFinal.map((item) => item.id),
+										baselineFinal.map((item) => item.id)
+									);
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 });
