@@ -1,10 +1,4 @@
 import { COVER_PATH, MAX_COVER_BYTES } from '#lib/domain.ts';
-import {
-	cacheCoverFromUrl,
-	extractCoverId,
-	hasIndexedDbCoverCache,
-	putCachedCoverBytes
-} from '#lib/cover-cache.ts';
 
 export { COVER_PATH, MAX_COVER_BYTES };
 export const COVER_ID_HEADER = 'X-Flavorithm-Cover-Id';
@@ -292,22 +286,6 @@ export async function uploadCoverBlob(
 
 	if (typeof result?.image !== 'string' || !COVER_PATH.test(result.image)) {
 		throw new Error('Could not upload the cover photo.');
-	}
-
-	const uploadedId = extractCoverId(result.image);
-	if (uploadedId && hasIndexedDbCoverCache()) {
-		if (
-			options?.coverId &&
-			options.coverId === uploadedId &&
-			typeof body.arrayBuffer === 'function'
-		) {
-			void body
-				.arrayBuffer()
-				.then((buffer) => putCachedCoverBytes(uploadedId, new Uint8Array(buffer)))
-				.catch(() => {});
-		} else if (!options?.fetchImpl) {
-			void cacheCoverFromUrl(uploadedId);
-		}
 	}
 
 	return result.image;
