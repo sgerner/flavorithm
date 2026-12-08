@@ -263,8 +263,17 @@ export function normalizeRecipeSourceUrl(value: string | null | undefined): stri
 			url.searchParams.delete(key);
 		}
 		url.searchParams.sort();
+		const rawHostname = url.hostname;
+		const strippedHostname = rawHostname.startsWith('www.') ? rawHostname.slice(4) : rawHostname;
+		const hostname =
+			strippedHostname !== rawHostname &&
+			strippedHostname.includes('.') &&
+			isPublicHttpsHost(strippedHostname)
+				? strippedHostname
+				: rawHostname;
+		const host = url.port ? `${hostname}:${url.port}` : hostname;
 		const pathname = url.pathname.replace(/\/+$/, '');
-		return `${url.origin}${pathname}${url.search}`;
+		return `https://${host}${pathname}${url.search}`;
 	} catch {
 		return null;
 	}
