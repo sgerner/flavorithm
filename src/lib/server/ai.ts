@@ -38,6 +38,17 @@ import {
 import type { Ingredient, Preferences, Recipe } from '#lib/types.ts';
 import { getCompatibleCapabilities, PROVIDER_ENDPOINTS } from './provider-endpoints.ts';
 import {
+	collapseSingleLineText,
+	createRecipeHtmlStreamParser,
+	decodeHtmlEntities,
+	extractHtmlCharset,
+	isRecipeNode,
+	MAX_WEBPAGE_RECIPE_TEXT_LENGTH,
+	normalizeCaptionText,
+	type ParsedRecipeHtml,
+	type RecipeHtmlStreamParser
+} from './recipe-html-parser.ts';
+import {
 	formatProviderSearchText,
 	formatRetryWait,
 	hasReasoningControls,
@@ -3283,7 +3294,7 @@ async function captureRecipe(
 		assertRequestActive(requestSignal);
 		try {
 			const loadedPage = await fetchDecodedRecipePage(selectedUrl, pageFetcher, requestSignal);
-			const structuredRecord = findStructuredRecipeRecord(loadedPage.html);
+			const structuredRecord = findStructuredRecipeRecord(loadedPage);
 			sourceRecipe = structuredRecord?.base;
 			metaImage = loadedPage.metaImage;
 			sourceUrl = loadedPage.sourceUrl;
@@ -3306,11 +3317,11 @@ async function captureRecipe(
 					sourceRecipe?.title ?? '',
 					metaTitle,
 					loadedPage.metaTitle,
-					...extractHtmlPageTitles(loadedPage.html)
+					...loadedPage.pageTitles
 				]).join('\n');
 			}
 			if (!sourceRecipe && fallbackMeta) {
-				const bodyText = htmlToRecipeText(loadedPage.html);
+				const bodyText = loadedPage.bodyText;
 				if (!bodyText && !fallbackMeta.captionText) {
 					throw new AIRequestError(
 						'The selected page does not contain readable recipe content.',
@@ -3391,78 +3402,137 @@ export type RecipeUrlImportFallback = {
 	fetcher?: Fetcher;
 };
 
-function extractHtmlCharset(rawBytes: Uint8Array, contentType: string): string {
-	if (
-		rawBytes.byteLength >= 3 &&
-		rawBytes[0] === 0xef &&
-		rawBytes[1] === 0xbb &&
-		rawBytes[2] === 0xbf
-	) {
-		return 'utf-8';
-	}
-	if (rawBytes.byteLength >= 2 && rawBytes[0] === 0xff && rawBytes[1] === 0xfe) {
-		return 'utf-16le';
-	}
-	if (rawBytes.byteLength >= 2 && rawBytes[0] === 0xfe && rawBytes[1] === 0xff) {
-		return 'utf-16be';
-	}
+const DECODE_CHUNK_BYTES = 131_072;
+const CHARSET_SNIFF_BYTES = 1_024;
 
-	const headerMatch = /;\s*charset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;]+))/i.exec(contentType);
-	const headerCharset = (headerMatch?.[1] ?? headerMatch?.[2] ?? headerMatch?.[3] ?? '').trim();
-	if (headerCharset) return headerCharset;
-
-	const headPreview = new TextDecoder('latin1').decode(rawBytes.subarray(0, 1024));
-	for (const tagMatch of headPreview.matchAll(/<meta\b[^>]*>/gi)) {
-		const tag = tagMatch[0];
-		const directCharset = /\bcharset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"';/>]+))/i.exec(tag);
-		const hasHttpEquivContentType =
-			/\bhttp-equiv\s*=\s*(?:"content-type"|'content-type'|content-type\b)/i.test(tag);
-		if (!hasHttpEquivContentType && directCharset) {
-			const label = (directCharset[1] ?? directCharset[2] ?? directCharset[3] ?? '').trim();
-			if (label) return label;
-		}
-		if (hasHttpEquivContentType) {
-			const contentAttr = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
-			const contentVal = contentAttr?.[1] ?? contentAttr?.[2] ?? contentAttr?.[3] ?? '';
-			const metaCharset = /;\s*charset\s*=\s*([^\s;]+)/i.exec(contentVal)?.[1]?.trim();
-			if (metaCharset) return metaCharset.replace(/^["']|["']$/g, '');
-		}
+function createHtmlTextDecoder(charset: string): TextDecoder {
+	try {
+		return new TextDecoder(charset);
+	} catch {
+		return new TextDecoder('utf-8');
 	}
+}
 
-	return 'utf-8';
+function feedDecodedBytes(
+	bytes: Uint8Array,
+	decoder: TextDecoder,
+	parser: RecipeHtmlStreamParser,
+	stream: boolean
+): void {
+	if (bytes.byteLength <= DECODE_CHUNK_BYTES) {
+		const decoded = decoder.decode(bytes, { stream });
+		if (decoded) parser.write(decoded);
+		return;
+	}
+	for (let offset = 0; offset < bytes.byteLength; offset += DECODE_CHUNK_BYTES) {
+		const end = Math.min(offset + DECODE_CHUNK_BYTES, bytes.byteLength);
+		const isLastSlice = end === bytes.byteLength;
+		const decoded = decoder.decode(bytes.subarray(offset, end), {
+			stream: stream || !isLastSlice
+		});
+		if (decoded) parser.write(decoded);
+	}
 }
 
 async function decodeRecipePageHtml(
 	response: Response,
 	contentType: string,
+	selectedUrl: URL,
 	requestSignal?: AbortSignal
-): Promise<string> {
-	let rawBytes: Uint8Array;
+): Promise<ParsedRecipeHtml> {
+	const parser = createRecipeHtmlStreamParser({
+		selectedUrl,
+		validateCanonicalUrl: validateCaptureRecipeUrl,
+		requireSameOriginCanonical: true,
+		validateHttpsUrl: safeHttpsUrl
+	});
+
+	if (!response.body) {
+		let rawBytes: Uint8Array;
+		try {
+			rawBytes = new Uint8Array(await response.arrayBuffer());
+		} catch {
+			assertRequestActive(requestSignal);
+			throw new AIRequestError('Recipe page could not be read.', 502);
+		}
+		if (rawBytes.byteLength > MAX_RECIPE_PAGE_BYTES) {
+			throw new AIRequestError('Recipe page is larger than 1 MB.', 413);
+		}
+		const decoder = createHtmlTextDecoder(extractHtmlCharset(rawBytes, contentType));
+		feedDecodedBytes(rawBytes, decoder, parser, false);
+		return parser.end();
+	}
+
+	const reader = response.body.getReader();
+	let totalBytes = 0;
+	let decoder: TextDecoder | undefined;
+	const headChunks: Uint8Array[] = [];
+	let headBytes = 0;
+
+	const initDecoderAndFlushHead = (isFinal: boolean) => {
+		let sniffBytes: Uint8Array;
+		if (headChunks.length === 0) {
+			sniffBytes = new Uint8Array(0);
+		} else if (headChunks.length === 1) {
+			sniffBytes = headChunks[0];
+		} else {
+			sniffBytes = new Uint8Array(headBytes);
+			let offset = 0;
+			for (const part of headChunks) {
+				sniffBytes.set(part, offset);
+				offset += part.byteLength;
+			}
+		}
+		decoder = createHtmlTextDecoder(extractHtmlCharset(sniffBytes, contentType));
+		if (sniffBytes.byteLength > 0) {
+			feedDecodedBytes(sniffBytes, decoder, parser, !isFinal);
+		}
+		headChunks.length = 0;
+	};
+
 	try {
-		rawBytes = new Uint8Array(await response.arrayBuffer());
-	} catch {
+		while (true) {
+			assertRequestActive(requestSignal);
+			let readResult: Awaited<ReturnType<typeof reader.read>>;
+			try {
+				readResult = await reader.read();
+			} catch {
+				assertRequestActive(requestSignal);
+				throw new AIRequestError('Recipe page could not be read.', 502);
+			}
+			if (readResult.done) break;
+			const chunk = readResult.value;
+			if (!chunk || chunk.byteLength === 0) continue;
+			totalBytes += chunk.byteLength;
+			if (totalBytes > MAX_RECIPE_PAGE_BYTES) {
+				await reader.cancel().catch(() => undefined);
+				throw new AIRequestError('Recipe page is larger than 1 MB.', 413);
+			}
+			if (!decoder) {
+				headChunks.push(chunk);
+				headBytes += chunk.byteLength;
+				if (headBytes >= CHARSET_SNIFF_BYTES) {
+					initDecoderAndFlushHead(false);
+				}
+			} else {
+				feedDecodedBytes(chunk, decoder, parser, true);
+			}
+		}
 		assertRequestActive(requestSignal);
-		throw new AIRequestError('Recipe page could not be read.', 502);
-	}
-	if (rawBytes.byteLength > MAX_RECIPE_PAGE_BYTES) {
-		throw new AIRequestError('Recipe page is larger than 1 MB.', 413);
-	}
-	const charset = extractHtmlCharset(rawBytes, contentType);
-	try {
-		return new TextDecoder(charset).decode(rawBytes);
-	} catch {
-		return new TextDecoder('utf-8').decode(rawBytes);
+		if (!decoder) {
+			initDecoderAndFlushHead(true);
+		} else {
+			const tail = decoder.decode();
+			if (tail) parser.write(tail);
+		}
+		return parser.end();
+	} catch (error) {
+		await reader.cancel().catch(() => undefined);
+		throw error;
 	}
 }
 
-type DecodedRecipePage = {
-	html: string;
-	sourceUrl: string;
-	metaImage: string;
-	metaTitle: string;
-	metaCaption: string;
-	siteName: string;
-};
+type DecodedRecipePage = ParsedRecipeHtml;
 
 async function fetchDecodedRecipePage(
 	selectedUrl: URL,
@@ -3479,17 +3549,7 @@ async function fetchDecodedRecipePage(
 	if (!/^text\/html\b|^application\/xhtml\+xml\b/i.test(contentType)) {
 		throw new AIRequestError('The selected page did not return HTML.', 415);
 	}
-	const html = await decodeRecipePageHtml(response, contentType, requestSignal);
-	const sourceUrl = canonicalRecipeUrl(html, selectedUrl, validateCaptureRecipeUrl, true);
-	const meta = extractPageMeta(html, selectedUrl);
-	return {
-		html,
-		sourceUrl,
-		metaImage: meta.image,
-		metaTitle: meta.title,
-		metaCaption: meta.caption,
-		siteName: meta.siteName
-	};
+	return decodeRecipePageHtml(response, contentType, selectedUrl, requestSignal);
 }
 
 type CaptureAdaptationOptions = {
@@ -3637,9 +3697,12 @@ export async function importRecipeFromUrl(
 		loadedPageFallbackUrl = loadedPage.sourceUrl;
 		loadedPageMetaImage = loadedPage.metaImage;
 		loadedPageSiteName = loadedPage.siteName;
-		const htmlPageTitles = combinedNotes ? extractHtmlPageTitles(loadedPage.html) : [];
-		const structured = extractScrapedRecipe(loadedPage.html, siteName);
-		if (structured) {
+		const htmlPageTitles = combinedNotes ? loadedPage.pageTitles : [];
+		const structuredRecord = findStructuredRecipeRecord(loadedPage);
+		const structured = structuredRecord
+			? buildScrapedRecipeMetadata(structuredRecord, siteName)
+			: undefined;
+		if (structured && structuredRecord) {
 			const structuredImage = safeHttpsUrl(structured.image, 4_000) ?? metaImage;
 			const result = buildStructuredRecipeDraft(
 				{ ...structured, image: structuredImage },
@@ -3666,7 +3729,7 @@ export async function importRecipeFromUrl(
 					}
 				: result;
 			if (!trimmedAdjustments) return deterministicWithNotes;
-			sourceRecipe = extractJsonLdRecipe(loadedPage.html);
+			sourceRecipe = structuredRecord.base;
 			siteName = structured.sourceName ?? '';
 			effectiveNotes = userNotes.join('\n');
 			deterministicFallbackDraft = deterministicWithNotes;
@@ -3721,7 +3784,7 @@ export async function importRecipeFromUrl(
 				if (trimmedAdjustments) deterministicFallbackDraft = localFallbackDraft;
 			}
 
-			const bodyText = htmlToRecipeText(loadedPage.html);
+			const bodyText = loadedPage.bodyText;
 			if (!bodyText && !fallbackMeta.captionText) {
 				throw new AIRequestError(
 					'The selected page does not contain readable recipe content.',
@@ -4054,379 +4117,6 @@ function buildCapturePrompt(input: {
 		.join('\n');
 }
 
-type HtmlToken =
-	| { kind: 'text'; text: string }
-	| { kind: 'raw-text'; tag: string; text: string }
-	| { kind: 'tag'; name: string; closing: boolean; selfClosing: boolean; attributes: string };
-
-const RAW_TEXT_ELEMENTS = new Set(['script', 'style', 'title', 'textarea']);
-const HIDDEN_TEXT_ELEMENTS = new Set([
-	'head',
-	'script',
-	'style',
-	'title',
-	'textarea',
-	'template',
-	'noscript',
-	'svg',
-	'nav',
-	'header',
-	'footer'
-]);
-const HTML_BLOCK_ELEMENTS = new Set([
-	'p',
-	'div',
-	'li',
-	'h1',
-	'h2',
-	'h3',
-	'h4',
-	'h5',
-	'h6',
-	'section',
-	'article',
-	'br',
-	'tr'
-]);
-
-function htmlToRecipeText(html: string): string {
-	const documentText = createHtmlTextBuffer();
-	const mainText = createHtmlTextBuffer();
-	const articleText = createHtmlTextBuffer();
-	const hiddenDepth = new Map<string, number>();
-	let mainDepth = 0;
-	let articleDepth = 0;
-
-	const append = (text: string) => {
-		if (hasHiddenHtmlAncestor(hiddenDepth)) return;
-		appendHtmlText(documentText, text);
-		if (mainDepth > 0) appendHtmlText(mainText, text);
-		if (articleDepth > 0) appendHtmlText(articleText, text);
-	};
-	const boundary = () => append('\n');
-
-	for (const token of scanHtmlTokens(html)) {
-		if (token.kind === 'raw-text') continue;
-		if (token.kind === 'text') {
-			append(decodeHtmlEntities(token.text));
-			continue;
-		}
-
-		if (token.closing) {
-			if (HTML_BLOCK_ELEMENTS.has(token.name)) boundary();
-			if (token.name === 'main' && mainDepth > 0) mainDepth -= 1;
-			if (token.name === 'article' && articleDepth > 0) articleDepth -= 1;
-			if (HIDDEN_TEXT_ELEMENTS.has(token.name)) {
-				const depth = hiddenDepth.get(token.name) ?? 0;
-				if (depth <= 1) hiddenDepth.delete(token.name);
-				else hiddenDepth.set(token.name, depth - 1);
-			}
-			continue;
-		}
-
-		if (!token.selfClosing) {
-			if (token.name === 'main') mainDepth += 1;
-			if (token.name === 'article') articleDepth += 1;
-			if (HIDDEN_TEXT_ELEMENTS.has(token.name)) {
-				hiddenDepth.set(token.name, (hiddenDepth.get(token.name) ?? 0) + 1);
-			}
-		}
-		if (HTML_BLOCK_ELEMENTS.has(token.name)) boundary();
-	}
-
-	const normalizedMain = normalizeHtmlText(mainText);
-	const normalizedArticle = normalizeHtmlText(articleText);
-	const normalizedDocument = normalizeHtmlText(documentText);
-	return selectPrimaryHtmlText(normalizedMain, normalizedArticle, normalizedDocument).slice(
-		0,
-		20_000
-	);
-}
-
-function selectPrimaryHtmlText(main: string, article: string, documentText: string): string {
-	for (const candidate of [main, article]) {
-		if (!candidate) continue;
-		if (!isMinorHtmlContainerText(candidate, documentText)) return candidate;
-	}
-	return documentText;
-}
-
-function isMinorHtmlContainerText(candidate: string, documentText: string): boolean {
-	if (candidate.length >= 200) return false;
-	const candidateReadable = countReadableCharacters(candidate);
-	const documentReadable = countReadableCharacters(documentText);
-	return documentReadable >= candidateReadable * 2 && documentReadable - candidateReadable >= 40;
-}
-
-function countReadableCharacters(text: string): number {
-	let count = 0;
-	for (let index = 0; index < text.length; index += 1) {
-		const code = text.charCodeAt(index);
-		if (
-			(code >= 48 && code <= 57) ||
-			(code >= 65 && code <= 90) ||
-			(code >= 97 && code <= 122) ||
-			code >= 192
-		) {
-			count += 1;
-		}
-	}
-	return count;
-}
-
-function createHtmlTextBuffer() {
-	return {
-		parts: [] as string[],
-		length: 0,
-		pendingSpace: false,
-		newlineCount: 0
-	};
-}
-
-function appendHtmlText(buffer: ReturnType<typeof createHtmlTextBuffer>, text: string) {
-	if (buffer.length >= 20_000 || !text) return;
-	if (text === '\n') {
-		buffer.pendingSpace = false;
-		if (buffer.length > 0 && buffer.newlineCount < 2) {
-			buffer.parts.push('\n');
-			buffer.length += 1;
-			buffer.newlineCount += 1;
-		}
-		return;
-	}
-	let chunk = '';
-	for (let index = 0; index < text.length && buffer.length < 20_000; index += 1) {
-		const code = text.charCodeAt(index);
-		if (code === 13) continue;
-		if (code === 10) {
-			buffer.pendingSpace = false;
-			if (buffer.length > 0 && buffer.newlineCount < 2) {
-				chunk += '\n';
-				buffer.length += 1;
-				buffer.newlineCount += 1;
-			}
-			continue;
-		}
-		if (code === 32 || code === 9 || code === 12) {
-			if (buffer.length > 0 && buffer.newlineCount === 0) {
-				buffer.pendingSpace = true;
-			}
-			continue;
-		}
-		if (buffer.pendingSpace) {
-			chunk += ' ';
-			buffer.length += 1;
-			buffer.pendingSpace = false;
-			if (buffer.length >= 20_000) break;
-		}
-		chunk += text[index];
-		buffer.length += 1;
-		buffer.newlineCount = 0;
-	}
-	if (chunk) buffer.parts.push(chunk);
-}
-
-function normalizeHtmlText(buffer: ReturnType<typeof createHtmlTextBuffer>) {
-	return buffer.parts.join('').trim();
-}
-
-function hasHiddenHtmlAncestor(hiddenDepth: Map<string, number>) {
-	for (const depth of hiddenDepth.values()) if (depth > 0) return true;
-	return false;
-}
-
-function* scanHtmlTokens(html: string): Generator<HtmlToken> {
-	let cursor = 0;
-	let rawTextTag = '';
-
-	while (cursor < html.length) {
-		if (rawTextTag) {
-			const closingStart = findRawTextClose(html, rawTextTag, cursor);
-			if (closingStart < 0) {
-				yield { kind: 'raw-text', tag: rawTextTag, text: html.slice(cursor) };
-				return;
-			}
-			if (closingStart > cursor) {
-				yield { kind: 'raw-text', tag: rawTextTag, text: html.slice(cursor, closingStart) };
-			}
-			cursor = closingStart;
-			rawTextTag = '';
-			continue;
-		}
-
-		const tagStart = html.indexOf('<', cursor);
-		if (tagStart < 0) {
-			yield { kind: 'text', text: html.slice(cursor) };
-			return;
-		}
-		if (tagStart > cursor) yield { kind: 'text', text: html.slice(cursor, tagStart) };
-		if (html.startsWith('<!--', tagStart)) {
-			const commentEnd = html.indexOf('-->', tagStart + 4);
-			if (commentEnd < 0) return;
-			cursor = commentEnd + 3;
-			continue;
-		}
-		if (html[tagStart + 1] === '!' || html[tagStart + 1] === '?') {
-			const declarationEnd = findHtmlTagEnd(html, tagStart + 2);
-			if (declarationEnd < 0) return;
-			cursor = declarationEnd + 1;
-			continue;
-		}
-
-		let nameStart = tagStart + 1;
-		let closing = false;
-		if (html[nameStart] === '/') {
-			closing = true;
-			nameStart += 1;
-			while (isHtmlWhitespace(html.charCodeAt(nameStart))) nameStart += 1;
-		}
-		if (!isAsciiLetter(html.charCodeAt(nameStart))) {
-			yield { kind: 'text', text: '<' };
-			cursor = tagStart + 1;
-			continue;
-		}
-		let nameEnd = nameStart + 1;
-		while (isHtmlNameCharacter(html.charCodeAt(nameEnd))) nameEnd += 1;
-		const tagEnd = findHtmlTagEnd(html, nameEnd);
-		if (tagEnd < 0) return;
-		let tail = tagEnd - 1;
-		while (tail >= nameEnd && isHtmlWhitespace(html.charCodeAt(tail))) tail -= 1;
-		const selfClosing = !closing && html[tail] === '/';
-		const name = html.slice(nameStart, nameEnd).toLowerCase();
-		const attributes = closing ? '' : html.slice(nameEnd, tagEnd);
-		yield { kind: 'tag', name, closing, selfClosing, attributes };
-		cursor = tagEnd + 1;
-		if (!closing && !selfClosing && RAW_TEXT_ELEMENTS.has(name)) rawTextTag = name;
-	}
-}
-
-function findHtmlTagEnd(html: string, start: number) {
-	let quote = 0;
-	for (let index = start; index < html.length; index += 1) {
-		const code = html.charCodeAt(index);
-		if (quote) {
-			if (code === quote) quote = 0;
-		} else if (code === 34 || code === 39) quote = code;
-		else if (code === 62) return index;
-	}
-	return -1;
-}
-
-function findRawTextClose(html: string, tag: string, start: number) {
-	for (let index = start; index + tag.length + 2 < html.length; index += 1) {
-		if (html.charCodeAt(index) !== 60 || html.charCodeAt(index + 1) !== 47) continue;
-		if (!asciiEqualsIgnoreCaseAt(html, index + 2, tag)) continue;
-		const afterName = html.charCodeAt(index + tag.length + 2);
-		if (afterName === 62 || afterName === 47 || isHtmlWhitespace(afterName)) {
-			return index;
-		}
-	}
-	return -1;
-}
-
-function asciiEqualsIgnoreCaseAt(text: string, offset: number, expected: string) {
-	if (offset + expected.length > text.length) return false;
-	for (let index = 0; index < expected.length; index += 1) {
-		let code = text.charCodeAt(offset + index);
-		if (code >= 65 && code <= 90) code += 32;
-		if (code !== expected.charCodeAt(index)) return false;
-	}
-	return true;
-}
-
-function isAsciiLetter(code: number) {
-	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
-}
-
-function isHtmlNameCharacter(code: number) {
-	return isAsciiLetter(code) || (code >= 48 && code <= 57) || code === 45 || code === 58;
-}
-
-function isHtmlWhitespace(code: number) {
-	return code === 9 || code === 10 || code === 12 || code === 13 || code === 32;
-}
-
-function decodeHtmlEntities(text: string) {
-	const parts: string[] = [];
-	let buffer = '';
-	const append = (value: string) => {
-		let offset = 0;
-		while (offset < value.length) {
-			const capacity = 4096 - buffer.length;
-			buffer += value.slice(offset, offset + capacity);
-			offset += capacity;
-			if (buffer.length === 4096) {
-				parts.push(buffer);
-				buffer = '';
-			}
-		}
-	};
-
-	let plainStart = 0;
-	for (let index = 0; index < text.length; index += 1) {
-		if (text[index] !== '&') continue;
-		let semicolon = index + 1;
-		const limit = Math.min(text.length, index + 34);
-		while (semicolon < limit && text[semicolon] !== ';') semicolon += 1;
-		if (semicolon >= limit || text[semicolon] !== ';') continue;
-		const entity = text.slice(index + 1, semicolon).toLowerCase();
-		let decoded: string | undefined;
-		if (entity === 'amp') decoded = '&';
-		else if (entity === 'lt') decoded = '<';
-		else if (entity === 'gt') decoded = '>';
-		else if (entity === 'quot') decoded = '"';
-		else if (entity === 'apos') decoded = "'";
-		else if (entity === 'nbsp') decoded = ' ';
-		else if (/^#x[\da-f]+$/i.test(entity)) {
-			decoded = decodeHtmlCodePoint(Number.parseInt(entity.slice(2), 16));
-		} else if (/^#\d+$/.test(entity)) {
-			decoded = decodeHtmlCodePoint(Number.parseInt(entity.slice(1), 10));
-		}
-		append(text.slice(plainStart, index));
-		append(decoded ?? text.slice(index, semicolon + 1));
-		plainStart = semicolon + 1;
-		index = semicolon;
-	}
-	append(text.slice(plainStart));
-	if (buffer) parts.push(buffer);
-	return parts.join('');
-}
-
-function decodeHtmlCodePoint(codePoint: number): string | undefined {
-	try {
-		return Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff
-			? String.fromCodePoint(codePoint)
-			: undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-function extractJsonLdRecipe(html: string): ImportedRecipeData | undefined {
-	return findStructuredRecipeRecord(html)?.base;
-}
-
-function trimJsonLdSource(source: string) {
-	let start = 0;
-	let end = source.length;
-	while (start < end && isHtmlWhitespace(source.charCodeAt(start))) start += 1;
-	while (end > start && isHtmlWhitespace(source.charCodeAt(end - 1))) end -= 1;
-	if (source.startsWith('<!--', start)) {
-		start += 4;
-		while (start < end && isHtmlWhitespace(source.charCodeAt(start))) start += 1;
-	}
-	if (source.slice(Math.max(start, end - 3), end) === '-->') {
-		end -= 3;
-		while (end > start && isHtmlWhitespace(source.charCodeAt(end - 1))) end -= 1;
-	}
-	return source.slice(start, end);
-}
-
-function isRecipeNode(value: Record<string, unknown>) {
-	const types = Array.isArray(value['@type']) ? value['@type'] : [value['@type']];
-	return types.some((type) => typeof type === 'string' && /(?:^|\/)Recipe$/i.test(type));
-}
-
 function normalizeStructuredRecipe(value: Record<string, unknown>): ImportedRecipeData | undefined {
 	const title = scalarText(value.name);
 	const ingredients = extractStructuredIngredients(value.recipeIngredient ?? value.ingredients);
@@ -4630,9 +4320,16 @@ function isRicherJsonLdNode(
 	return Object.keys(candidate).length > Object.keys(existing).length;
 }
 
-function extractScrapedRecipe(html: string, siteName = ''): ScrapedRecipeMetadata | undefined {
-	const found = findStructuredRecipeRecord(html);
-	if (!found) return undefined;
+type StructuredRecipeRecord = {
+	record: Record<string, unknown>;
+	base: ImportedRecipeData;
+	attribution: StructuredRecipeAttribution;
+};
+
+function buildScrapedRecipeMetadata(
+	found: StructuredRecipeRecord,
+	siteName = ''
+): ScrapedRecipeMetadata {
 	const { record, base, attribution } = found;
 	const { servings } = parseRecipeServings(base.yield);
 	const mergeNutrition = canMergeSourceNutrition(base, servings);
@@ -4652,14 +4349,11 @@ function extractScrapedRecipe(html: string, siteName = ''): ScrapedRecipeMetadat
 	};
 }
 
-function findStructuredRecipeRecord(html: string):
-	| {
-			record: Record<string, unknown>;
-			base: ImportedRecipeData;
-			attribution: StructuredRecipeAttribution;
-	  }
-	| undefined {
-	return findJsonLdRecipeRecord(html) ?? findMicrodataRecipeRecord(html);
+function findStructuredRecipeRecord(page: DecodedRecipePage): StructuredRecipeRecord | undefined {
+	return (
+		findJsonLdRecipeRecord(page.jsonLdRecords) ??
+		findMicrodataRecipeRecord(page.microdataRecipeCandidates)
+	);
 }
 
 function skippedScrapedNutritionNote(
@@ -4670,43 +4364,10 @@ function skippedScrapedNutritionNote(
 	return buildSkippedNutritionNote(sourceRecipe, servings, mergeNutrition, 'scraped');
 }
 
-function parseJsonLdScripts(html: string): unknown[] {
-	const candidates: unknown[] = [];
-	let scripts = 0;
-	let jsonLdScript = false;
-	for (const token of scanHtmlTokens(html)) {
-		if (token.kind === 'tag' && token.name === 'script') {
-			if (token.closing) {
-				jsonLdScript = false;
-			} else if (!token.selfClosing) {
-				scripts += 1;
-				const type = readHtmlAttribute(token.attributes, 'type')
-					?.split(';')[0]
-					.trim()
-					.toLowerCase();
-				jsonLdScript = scripts <= 50 && type === 'application/ld+json';
-			}
-			continue;
-		}
-		if (token.kind !== 'raw-text' || token.tag !== 'script' || !jsonLdScript) continue;
-		const source = trimJsonLdSource(token.text);
-		try {
-			candidates.push(JSON.parse(source));
-		} catch {
-			// Ignore invalid JSON-LD blocks and continue looking for valid structured nodes.
-		}
-	}
-	return candidates;
-}
-
-function findJsonLdRecipeRecord(html: string):
-	| {
-			record: Record<string, unknown>;
-			base: ImportedRecipeData;
-			attribution: StructuredRecipeAttribution;
-	  }
-	| undefined {
-	const candidates = parseJsonLdScripts(html);
+function findJsonLdRecipeRecord(
+	candidates: readonly unknown[]
+): StructuredRecipeRecord | undefined {
+	if (!candidates.length) return undefined;
 	const stack = [...candidates];
 	const idMap = new Map<string, Record<string, unknown>>();
 	const websiteNames: string[] = [];
@@ -4778,9 +4439,8 @@ function getJsonLdCaptionNodeKind(
 }
 
 function extractJsonLdCaptionFallback(
-	html: string
+	candidates: readonly unknown[]
 ): { caption: string; title: string; image: string } | undefined {
-	const candidates = parseJsonLdScripts(html);
 	if (!candidates.length) return undefined;
 	const stack: unknown[] = [];
 	for (let index = candidates.length - 1; index >= 0; index -= 1) {
@@ -4861,551 +4521,10 @@ function extractJsonLdCaptionFallback(
 	};
 }
 
-const HTML_VOID_ELEMENTS = new Set([
-	'area',
-	'base',
-	'br',
-	'col',
-	'embed',
-	'hr',
-	'img',
-	'input',
-	'link',
-	'meta',
-	'param',
-	'source',
-	'track',
-	'wbr'
-]);
-
-const MICRODATA_IGNORED_ELEMENTS = new Set(['script', 'style', 'template', 'noscript', 'svg']);
-const LIST_CONTAINER_ELEMENTS = new Set(['ul', 'ol', 'menu']);
-
-type MicrodataScope = {
-	record: Record<string, unknown>;
-	textBuffer: ReturnType<typeof createHtmlTextBuffer>;
-	propNames: string[];
-	parentScope?: MicrodataScope;
-	parentListCapture?: MicrodataPropCapture;
-};
-
-type MicrodataPropCapture = {
-	targetScope: MicrodataScope;
-	propNames: string[];
-	textBuffer: ReturnType<typeof createHtmlTextBuffer>;
-	nestedItems: unknown[];
-};
-
-type OpenMicrodataElement = {
-	tag: string;
-	scope?: MicrodataScope;
-	propCapture?: MicrodataPropCapture;
-};
-
-function extractHtmlPageTitles(html: string): string[] {
-	let docTitle = '';
-	let h1Depth = 0;
-	let seenH1 = false;
-	const h1Buffer = createHtmlTextBuffer();
-	const ignoredDepth = new Map<string, number>();
-
-	for (const token of scanHtmlTokens(html)) {
-		if (token.kind === 'raw-text') {
-			if (token.tag === 'title' && !docTitle && !hasHiddenHtmlAncestor(ignoredDepth)) {
-				docTitle = decodeHtmlEntities(token.text).replace(/\s+/g, ' ').trim();
-			}
-			if (docTitle && seenH1 && h1Depth === 0) break;
-			continue;
-		}
-		if (token.kind === 'text') {
-			if (h1Depth > 0 && !hasHiddenHtmlAncestor(ignoredDepth)) {
-				appendHtmlText(h1Buffer, decodeHtmlEntities(token.text));
-			}
-			continue;
-		}
-		if (MICRODATA_IGNORED_ELEMENTS.has(token.name)) {
-			if (token.closing) {
-				const depth = ignoredDepth.get(token.name) ?? 0;
-				if (depth <= 1) ignoredDepth.delete(token.name);
-				else ignoredDepth.set(token.name, depth - 1);
-			} else if (!token.selfClosing && !HTML_VOID_ELEMENTS.has(token.name)) {
-				ignoredDepth.set(token.name, (ignoredDepth.get(token.name) ?? 0) + 1);
-			}
-			continue;
-		}
-		if (token.name === 'h1') {
-			if (token.closing) {
-				if (h1Depth > 0) h1Depth -= 1;
-				if (h1Depth === 0 && docTitle && seenH1) break;
-			} else if (!seenH1 && !token.selfClosing) {
-				seenH1 = true;
-				h1Depth = 1;
-			} else if (h1Depth > 0 && !token.selfClosing) {
-				h1Depth += 1;
-			}
-		}
-	}
-
-	const h1Title = normalizeHtmlText(h1Buffer).replace(/\s+/g, ' ').trim();
-	return [docTitle, h1Title].filter(Boolean);
-}
-
-function parseSchemaOrgType(rawType: string): string | undefined {
-	try {
-		const parsed = new URL(rawType);
-		if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
-		const host = parsed.hostname.toLowerCase();
-		if (host !== 'schema.org' && host !== 'www.schema.org') return undefined;
-		const segment = parsed.pathname.replace(/^\/+|\/+$/g, '');
-		return segment || undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-function parseMicrodataPropNames(rawItemProp: string): string[] {
-	const names: string[] = [];
-	for (const token of rawItemProp.split(/\s+/)) {
-		const trimmed = token.trim();
-		if (!trimmed) continue;
-		const normalized = parseSchemaOrgType(trimmed) ?? trimmed;
-		if (normalized && !names.includes(normalized)) {
-			names.push(normalized);
-		}
-	}
-	return names.slice(0, 16);
-}
-
-function addMicrodataProperty(
-	record: Record<string, unknown>,
-	propNames: readonly string[],
-	value: unknown
-): void {
-	if (value === undefined || value === '') return;
-	for (const rawProp of propNames) {
-		const prop = rawProp === 'ingredients' ? 'recipeIngredient' : rawProp;
-		if (Object.keys(record).length >= 200 && !(prop in record)) continue;
-		const alwaysArray =
-			prop === 'recipeIngredient' ||
-			prop === 'recipeInstructions' ||
-			prop === 'instructions' ||
-			prop === 'itemListElement' ||
-			prop === 'step';
-		const existing = record[prop];
-		if (existing === undefined) {
-			record[prop] = alwaysArray ? [value] : value;
-		} else if (Array.isArray(existing)) {
-			if (existing.length < 100) existing.push(value);
-		} else {
-			record[prop] = [existing, value];
-		}
-	}
-}
-
-function isAttributionTextAnchorPropList(propNames: readonly string[]): boolean {
-	return propNames.some(
-		(prop) => prop === 'author' || prop === 'creator' || prop === 'publisher' || prop === 'name'
-	);
-}
-
-function readMicrodataElementAttributeValue(
-	tagName: string,
-	attributes: string,
-	propNames: readonly string[] = []
-): string | undefined {
-	const content = readHtmlAttribute(attributes, 'content');
-	if (content !== undefined) return decodeHtmlEntities(content).trim();
-
-	if (
-		tagName === 'img' ||
-		tagName === 'audio' ||
-		tagName === 'embed' ||
-		tagName === 'iframe' ||
-		tagName === 'source' ||
-		tagName === 'track' ||
-		tagName === 'video'
-	) {
-		const src = readHtmlAttribute(attributes, 'src');
-		if (src !== undefined) return decodeHtmlEntities(src).trim();
-	}
-
-	if (tagName === 'a' || tagName === 'area' || tagName === 'link') {
-		if (tagName === 'a' && isAttributionTextAnchorPropList(propNames)) {
-			return undefined;
-		}
-		const href = readHtmlAttribute(attributes, 'href');
-		if (href !== undefined) return decodeHtmlEntities(href).trim();
-	}
-
-	if (tagName === 'time') {
-		const datetime = readHtmlAttribute(attributes, 'datetime');
-		if (datetime !== undefined && datetime.trim()) return decodeHtmlEntities(datetime).trim();
-	}
-
-	if (tagName === 'data' || tagName === 'meter' || tagName === 'input') {
-		const val = readHtmlAttribute(attributes, 'value');
-		if (val !== undefined) return decodeHtmlEntities(val).trim();
-	}
-
-	return undefined;
-}
-
-function isInstructionPropList(propNames: readonly string[]): boolean {
-	return propNames.includes('recipeInstructions') || propNames.includes('instructions');
-}
-
-function isIngredientPropList(propNames: readonly string[]): boolean {
-	return propNames.includes('recipeIngredient') || propNames.includes('ingredients');
-}
-
-function isStepLikeScope(scope: MicrodataScope): boolean {
-	const rawTypes = Array.isArray(scope.record['@type'])
-		? scope.record['@type']
-		: [scope.record['@type']];
-	if (
-		rawTypes.some(
-			(type) => typeof type === 'string' && /^(?:HowToStep|HowToDirection)$/i.test(type)
-		)
-	) {
-		return true;
-	}
-	return (
-		scope.propNames.includes('recipeInstructions') ||
-		scope.propNames.includes('instructions') ||
-		scope.propNames.includes('itemListElement') ||
-		scope.propNames.includes('step')
-	);
-}
-
-function shouldFallbackScopeText(scope: MicrodataScope): boolean {
-	if (
-		scope.record.text !== undefined ||
-		scope.record.name !== undefined ||
-		scope.record.value !== undefined ||
-		scope.record.minValue !== undefined ||
-		scope.record.maxValue !== undefined ||
-		scope.record.amount !== undefined ||
-		scope.record.quantity !== undefined ||
-		scope.record.itemListElement !== undefined ||
-		scope.record.item !== undefined
-	) {
-		return false;
-	}
-	if (isStepLikeScope(scope)) return true;
-	const rawTypes = Array.isArray(scope.record['@type'])
-		? scope.record['@type']
-		: [scope.record['@type']];
-	if (
-		rawTypes.some(
-			(type) =>
-				typeof type === 'string' &&
-				/^(?:PropertyValue|QuantitativeValue|ListItem|Person|Organization)$/i.test(type)
-		)
-	) {
-		return true;
-	}
-	return (
-		scope.propNames.includes('recipeIngredient') ||
-		scope.propNames.includes('ingredients') ||
-		scope.propNames.includes('recipeYield') ||
-		scope.propNames.includes('yield') ||
-		scope.propNames.includes('item') ||
-		scope.propNames.includes('servingSize') ||
-		scope.propNames.includes('author') ||
-		scope.propNames.includes('creator') ||
-		scope.propNames.includes('publisher') ||
-		Object.values(STRUCTURED_NUTRITION_FIELDS)
-			.flat()
-			.some((field) => scope.propNames.includes(field))
-	);
-}
-
-function finalizeMicrodataRecipeCandidate(
-	record: Record<string, unknown>
-): Record<string, unknown> {
-	const prepared: Record<string, unknown> = { ...record };
-	if (prepared.recipeIngredient === undefined && prepared.ingredients !== undefined) {
-		prepared.recipeIngredient = prepared.ingredients;
-	}
-	if (typeof prepared.recipeIngredient === 'string') {
-		prepared.recipeIngredient = [prepared.recipeIngredient];
-	}
-	if (prepared.recipeInstructions === undefined) {
-		prepared.recipeInstructions =
-			prepared.instructions ?? prepared.step ?? prepared.itemListElement;
-	}
-	if (prepared.recipeYield === undefined && prepared.yield !== undefined) {
-		prepared.recipeYield = prepared.yield;
-	}
-	if (Array.isArray(prepared.nutrition) && prepared.nutrition.length > 0) {
-		prepared.nutrition = prepared.nutrition[0];
-	}
-	return prepared;
-}
-
-function findMicrodataRecipeRecord(html: string):
-	| {
-			record: Record<string, unknown>;
-			base: ImportedRecipeData;
-			attribution: StructuredRecipeAttribution;
-	  }
-	| undefined {
-	if (!/itemscope/i.test(html)) return undefined;
-
-	const allScopes: MicrodataScope[] = [];
-	const scopeStack: MicrodataScope[] = [];
-	const activePropCaptures: MicrodataPropCapture[] = [];
-	const openElements: OpenMicrodataElement[] = [];
-	const ignoredDepth = new Map<string, number>();
-
-	const appendToActiveBuffers = (text: string) => {
-		for (const capture of activePropCaptures) {
-			appendHtmlText(capture.textBuffer, text);
-		}
-		const topScope = scopeStack.at(-1);
-		if (topScope) appendHtmlText(topScope.textBuffer, text);
-	};
-
-	const closeElementEntry = (entry: OpenMicrodataElement) => {
-		if (entry.propCapture) {
-			const captureIndex = activePropCaptures.lastIndexOf(entry.propCapture);
-			if (captureIndex >= 0) activePropCaptures.splice(captureIndex, 1);
-
-			if (entry.propCapture.nestedItems.length > 0) {
-				for (const item of entry.propCapture.nestedItems) {
-					addMicrodataProperty(
-						entry.propCapture.targetScope.record,
-						entry.propCapture.propNames,
-						item
-					);
-				}
-			} else {
-				const text = normalizeHtmlText(entry.propCapture.textBuffer);
-				if (text) {
-					const enclosingListCapture = activePropCaptures.findLast(
-						(candidate) =>
-							candidate.targetScope === entry.propCapture!.targetScope &&
-							(isInstructionPropList(candidate.propNames) ||
-								isIngredientPropList(candidate.propNames))
-					);
-					const isChildInstructionProp =
-						entry.propCapture.propNames.includes('recipeInstructions') ||
-						entry.propCapture.propNames.includes('instructions') ||
-						entry.propCapture.propNames.includes('itemListElement') ||
-						entry.propCapture.propNames.includes('step');
-					const isChildIngredientProp =
-						entry.propCapture.propNames.includes('recipeIngredient') ||
-						entry.propCapture.propNames.includes('ingredients') ||
-						entry.propCapture.propNames.includes('itemListElement') ||
-						entry.propCapture.propNames.includes('item');
-					if (
-						enclosingListCapture &&
-						((isInstructionPropList(enclosingListCapture.propNames) && isChildInstructionProp) ||
-							(isIngredientPropList(enclosingListCapture.propNames) && isChildIngredientProp))
-					) {
-						enclosingListCapture.nestedItems.push(text);
-					} else if (
-						(isInstructionPropList(entry.propCapture.propNames) ||
-							isIngredientPropList(entry.propCapture.propNames)) &&
-						text.includes('\n')
-					) {
-						for (const lineItem of text.split(/\n+/)) {
-							const cleaned = lineItem.trim();
-							if (cleaned) {
-								addMicrodataProperty(
-									entry.propCapture.targetScope.record,
-									entry.propCapture.propNames,
-									cleaned
-								);
-							}
-						}
-					} else {
-						addMicrodataProperty(
-							entry.propCapture.targetScope.record,
-							entry.propCapture.propNames,
-							text
-						);
-					}
-				}
-			}
-		}
-
-		if (entry.scope) {
-			const scopeIndex = scopeStack.lastIndexOf(entry.scope);
-			if (scopeIndex >= 0) scopeStack.splice(scopeIndex, 1);
-			finalizeScope(entry.scope);
-		}
-	};
-
-	const finalizeScope = (scope: MicrodataScope) => {
-		if (shouldFallbackScopeText(scope)) {
-			const ownText = normalizeHtmlText(scope.textBuffer);
-			if (ownText) scope.record.text = ownText;
-		}
-		const isInstructionChild =
-			scope.propNames.includes('itemListElement') ||
-			scope.propNames.includes('step') ||
-			scope.propNames.includes('recipeInstructions') ||
-			scope.propNames.includes('instructions');
-		const isIngredientChild =
-			scope.propNames.includes('itemListElement') ||
-			scope.propNames.includes('item') ||
-			scope.propNames.includes('recipeIngredient') ||
-			scope.propNames.includes('ingredients');
-		if (
-			scope.parentListCapture &&
-			((isInstructionPropList(scope.parentListCapture.propNames) && isInstructionChild) ||
-				(isIngredientPropList(scope.parentListCapture.propNames) && isIngredientChild))
-		) {
-			scope.parentListCapture.nestedItems.push(scope.record);
-		} else if (scope.parentScope && scope.propNames.length > 0) {
-			addMicrodataProperty(scope.parentScope.record, scope.propNames, scope.record);
-		}
-	};
-
-	for (const token of scanHtmlTokens(html)) {
-		if (token.kind === 'tag' && MICRODATA_IGNORED_ELEMENTS.has(token.name)) {
-			if (token.closing) {
-				const depth = ignoredDepth.get(token.name) ?? 0;
-				if (depth <= 1) ignoredDepth.delete(token.name);
-				else ignoredDepth.set(token.name, depth - 1);
-			} else if (!token.selfClosing && !HTML_VOID_ELEMENTS.has(token.name)) {
-				ignoredDepth.set(token.name, (ignoredDepth.get(token.name) ?? 0) + 1);
-			}
-			continue;
-		}
-		if (hasHiddenHtmlAncestor(ignoredDepth)) continue;
-
-		if (token.kind === 'raw-text') {
-			if (
-				(token.tag === 'title' || token.tag === 'textarea') &&
-				(activePropCaptures.length > 0 || scopeStack.length > 0)
-			) {
-				appendToActiveBuffers(decodeHtmlEntities(token.text));
-			}
-			continue;
-		}
-
-		if (token.kind === 'text') {
-			if (activePropCaptures.length > 0 || scopeStack.length > 0) {
-				appendToActiveBuffers(decodeHtmlEntities(token.text));
-			}
-			continue;
-		}
-
-		if (token.closing) {
-			if (HTML_BLOCK_ELEMENTS.has(token.name)) appendToActiveBuffers('\n');
-			let matchIndex = -1;
-			for (let i = openElements.length - 1; i >= 0; i -= 1) {
-				if (openElements[i].tag === token.name) {
-					matchIndex = i;
-					break;
-				}
-			}
-			if (matchIndex >= 0) {
-				while (openElements.length > matchIndex) {
-					closeElementEntry(openElements.pop()!);
-				}
-			}
-			continue;
-		}
-
-		if (token.name === 'li') {
-			for (let i = openElements.length - 1; i >= 0; i -= 1) {
-				if (LIST_CONTAINER_ELEMENTS.has(openElements[i].tag)) break;
-				if (openElements[i].tag === 'li') {
-					while (openElements.length > i) {
-						closeElementEntry(openElements.pop()!);
-					}
-					break;
-				}
-			}
-		} else if (token.name === 'p' && openElements.at(-1)?.tag === 'p') {
-			closeElementEntry(openElements.pop()!);
-		}
-
-		if (HTML_BLOCK_ELEMENTS.has(token.name)) appendToActiveBuffers('\n');
-
-		const isVoid = token.selfClosing || HTML_VOID_ELEMENTS.has(token.name);
-		const hasItemScope =
-			readHtmlAttribute(token.attributes, 'itemscope') !== undefined && allScopes.length < 500;
-		const rawItemProp = readHtmlAttribute(token.attributes, 'itemprop');
-		const propNames = rawItemProp ? parseMicrodataPropNames(rawItemProp) : [];
-		const parentScope = scopeStack.at(-1);
-
-		if (hasItemScope) {
-			const rawItemType = readHtmlAttribute(token.attributes, 'itemtype') ?? '';
-			const types = rawItemType
-				.split(/\s+/)
-				.map((entry) => parseSchemaOrgType(entry.trim()))
-				.filter((entry): entry is string => Boolean(entry));
-			const record: Record<string, unknown> = {};
-			if (types.length === 1) record['@type'] = types[0];
-			else if (types.length > 1) record['@type'] = types;
-
-			const parentListCapture = parentScope
-				? activePropCaptures.findLast(
-						(candidate) =>
-							candidate.targetScope === parentScope &&
-							(isInstructionPropList(candidate.propNames) ||
-								isIngredientPropList(candidate.propNames))
-					)
-				: undefined;
-
-			const newScope: MicrodataScope = {
-				record,
-				textBuffer: createHtmlTextBuffer(),
-				propNames,
-				parentScope,
-				parentListCapture
-			};
-			allScopes.push(newScope);
-
-			if (isVoid) {
-				finalizeScope(newScope);
-			} else {
-				scopeStack.push(newScope);
-				openElements.push({ tag: token.name, scope: newScope });
-			}
-			continue;
-		}
-
-		if (propNames.length > 0 && parentScope) {
-			const immediateValue = readMicrodataElementAttributeValue(
-				token.name,
-				token.attributes,
-				propNames
-			);
-			if (immediateValue !== undefined) {
-				addMicrodataProperty(parentScope.record, propNames, immediateValue);
-				if (!isVoid && openElements.length < 2_000) {
-					openElements.push({ tag: token.name });
-				}
-			} else if (!isVoid && activePropCaptures.length < 64) {
-				const propCapture: MicrodataPropCapture = {
-					targetScope: parentScope,
-					propNames,
-					textBuffer: createHtmlTextBuffer(),
-					nestedItems: []
-				};
-				activePropCaptures.push(propCapture);
-				openElements.push({ tag: token.name, propCapture });
-			}
-			continue;
-		}
-
-		if (!isVoid && openElements.length < 2_000) {
-			openElements.push({ tag: token.name });
-		}
-	}
-
-	while (openElements.length > 0) {
-		closeElementEntry(openElements.pop()!);
-	}
-
-	for (const scope of allScopes) {
-		if (!isRecipeNode(scope.record)) continue;
-		const prepared = finalizeMicrodataRecipeCandidate(scope.record);
+function findMicrodataRecipeRecord(
+	candidates: readonly Record<string, unknown>[]
+): StructuredRecipeRecord | undefined {
+	for (const prepared of candidates) {
 		const base = normalizeStructuredRecipe(prepared);
 		if (base) {
 			return {
@@ -5415,7 +4534,6 @@ function findMicrodataRecipeRecord(html: string):
 			};
 		}
 	}
-
 	return undefined;
 }
 
@@ -6200,262 +5318,13 @@ function parseNutritionMeasurement(
 	return amount;
 }
 
-function canonicalRecipeUrl(
-	html: string,
-	selectedUrl: URL,
-	validateUrl: (value: string) => URL,
-	requireSameOrigin: boolean
-) {
-	const ignoredDepth = new Map<string, number>();
-	for (const token of scanHtmlTokens(html)) {
-		if (token.kind !== 'tag') continue;
-		if (token.name === 'template' || token.name === 'svg' || token.name === 'noscript') {
-			if (token.closing) {
-				const depth = ignoredDepth.get(token.name) ?? 0;
-				if (depth <= 1) ignoredDepth.delete(token.name);
-				else ignoredDepth.set(token.name, depth - 1);
-			} else if (!token.selfClosing) {
-				ignoredDepth.set(token.name, (ignoredDepth.get(token.name) ?? 0) + 1);
-			}
-			continue;
-		}
-		if (ignoredDepth.size || token.closing || token.name !== 'link') continue;
-		const rel = readHtmlAttribute(token.attributes, 'rel')?.toLowerCase().split(/\s+/) ?? [];
-		const href = readHtmlAttribute(token.attributes, 'href');
-		if (!rel.includes('canonical') || !href) continue;
-		try {
-			const canonical = validateUrl(new URL(href.replace(/&amp;/g, '&'), selectedUrl).href);
-			return requireSameOrigin && canonical.origin !== selectedUrl.origin
-				? selectedUrl.href
-				: canonical.href;
-		} catch {
-			return selectedUrl.href;
-		}
-	}
-	return selectedUrl.href;
-}
-
-const OPEN_GRAPH_IMAGE_META_KEYS = new Set(['og:image', 'og:image:secure_url', 'og:image:url']);
-const TWITTER_IMAGE_META_KEYS = new Set([
-	'twitter:image',
-	'twitter:image:src',
-	'twitter:image:url'
-]);
-const MAX_META_TEXT_ATTRIBUTE_LENGTH = 40_000;
-const MAX_WEBPAGE_RECIPE_TEXT_LENGTH = 20_000;
-
-function isAnyWhitespaceCode(code: number): boolean {
-	return (
-		code === 9 ||
-		code === 10 ||
-		code === 11 ||
-		code === 12 ||
-		code === 13 ||
-		code === 32 ||
-		code === 160
-	);
-}
-
-function collapseSingleLineText(value: string): string {
-	if (!value) return '';
-	let out = '';
-	let pendingSpace = false;
-	for (let index = 0; index < value.length; index += 1) {
-		const code = value.charCodeAt(index);
-		if (isAnyWhitespaceCode(code)) {
-			if (out.length > 0) pendingSpace = true;
-			continue;
-		}
-		if (pendingSpace) {
-			out += ' ';
-			pendingSpace = false;
-		}
-		out += value[index];
-	}
-	return out;
-}
-
-function normalizeCaptionText(value: string): string {
-	if (!value) return '';
-	const parts: string[] = [];
-	let length = 0;
-	let pendingSpace = false;
-	let newlineCount = 0;
-	let chunk = '';
-
-	for (let index = 0; index < value.length && length < MAX_WEBPAGE_RECIPE_TEXT_LENGTH; index += 1) {
-		const code = value.charCodeAt(index);
-		if (code === 13) {
-			if (value.charCodeAt(index + 1) === 10) continue;
-			pendingSpace = false;
-			if (length > 0 && newlineCount < 2) {
-				chunk += '\n';
-				length += 1;
-				newlineCount += 1;
-			}
-			continue;
-		}
-		if (code === 10) {
-			pendingSpace = false;
-			if (length > 0 && newlineCount < 2) {
-				chunk += '\n';
-				length += 1;
-				newlineCount += 1;
-			}
-			continue;
-		}
-		if (code === 32 || code === 9 || code === 11 || code === 12 || code === 160) {
-			if (length > 0 && newlineCount === 0) {
-				pendingSpace = true;
-			}
-			continue;
-		}
-		if (pendingSpace) {
-			chunk += ' ';
-			length += 1;
-			pendingSpace = false;
-			if (length >= MAX_WEBPAGE_RECIPE_TEXT_LENGTH) break;
-		}
-		chunk += value[index];
-		length += 1;
-		newlineCount = 0;
-		if (chunk.length >= 4_096) {
-			parts.push(chunk);
-			chunk = '';
-		}
-	}
-	if (chunk) parts.push(chunk);
-	return parts.join('').trim();
-}
-
-function decodeBoundedMetaSingleLine(rawContent: string | undefined, maxLength: number): string {
-	if (!rawContent) return '';
-	const decoded = decodeHtmlEntities(rawContent.slice(0, MAX_META_TEXT_ATTRIBUTE_LENGTH));
-	return collapseSingleLineText(decoded).slice(0, maxLength).trim();
-}
-
-function decodeBoundedMetaCaption(rawContent: string | undefined): string {
-	if (!rawContent) return '';
-	const decoded = decodeHtmlEntities(rawContent.slice(0, MAX_META_TEXT_ATTRIBUTE_LENGTH));
-	return normalizeCaptionText(decoded);
-}
-
-function extractPageMeta(
-	html: string,
-	selectedUrl: URL
-): { image: string; title: string; caption: string; siteName: string } {
-	const ignoredDepth = new Map<string, number>();
-	let ogImage = '';
-	let twitterImage = '';
-	let ogTitle = '';
-	let twitterTitle = '';
-	let ogDescription = '';
-	let twitterDescription = '';
-	let metaDescription = '';
-	let siteName = '';
-
-	for (const token of scanHtmlTokens(html)) {
-		if (token.kind !== 'tag') continue;
-		if (token.name === 'template' || token.name === 'svg' || token.name === 'noscript') {
-			if (token.closing) {
-				const depth = ignoredDepth.get(token.name) ?? 0;
-				if (depth <= 1) ignoredDepth.delete(token.name);
-				else ignoredDepth.set(token.name, depth - 1);
-			} else if (!token.selfClosing) {
-				ignoredDepth.set(token.name, (ignoredDepth.get(token.name) ?? 0) + 1);
-			}
-			continue;
-		}
-		if (ignoredDepth.size || token.closing || token.name !== 'meta') continue;
-		const propKey = readHtmlAttribute(token.attributes, 'property')?.trim() ?? '';
-		const nameKey = readHtmlAttribute(token.attributes, 'name')?.trim() ?? '';
-		const key = (propKey || nameKey).toLowerCase();
-		if (!key) continue;
-
-		const isOpenGraphImage = OPEN_GRAPH_IMAGE_META_KEYS.has(key);
-		const isTwitterImage = !isOpenGraphImage && TWITTER_IMAGE_META_KEYS.has(key);
-		if (isOpenGraphImage || isTwitterImage) {
-			if (isOpenGraphImage && ogImage) continue;
-			if (isTwitterImage && (ogImage || twitterImage)) continue;
-			const rawContent = readHtmlAttribute(token.attributes, 'content', 8_001);
-			if (!rawContent || rawContent.length > 8_000) continue;
-			const decoded = decodeHtmlEntities(rawContent).trim();
-			if (
-				!decoded ||
-				decoded.length > 4_000 ||
-				decoded.startsWith('#') ||
-				decoded.startsWith('?')
-			) {
-				continue;
-			}
-			try {
-				const valid = safeHttpsUrl(new URL(decoded, selectedUrl).href, 4_000);
-				if (!valid) continue;
-				if (isOpenGraphImage) ogImage = valid;
-				else if (!twitterImage) twitterImage = valid;
-			} catch {
-				continue;
-			}
-			continue;
-		}
-
-		if (key === 'og:title') {
-			if (!ogTitle) {
-				ogTitle = decodeBoundedMetaSingleLine(
-					readHtmlAttribute(token.attributes, 'content', MAX_META_TEXT_ATTRIBUTE_LENGTH),
-					300
-				);
-			}
-		} else if (key === 'twitter:title') {
-			if (!twitterTitle) {
-				twitterTitle = decodeBoundedMetaSingleLine(
-					readHtmlAttribute(token.attributes, 'content', MAX_META_TEXT_ATTRIBUTE_LENGTH),
-					300
-				);
-			}
-		} else if (key === 'og:description') {
-			if (!ogDescription) {
-				ogDescription = decodeBoundedMetaCaption(
-					readHtmlAttribute(token.attributes, 'content', MAX_META_TEXT_ATTRIBUTE_LENGTH)
-				);
-			}
-		} else if (key === 'twitter:description') {
-			if (!twitterDescription) {
-				twitterDescription = decodeBoundedMetaCaption(
-					readHtmlAttribute(token.attributes, 'content', MAX_META_TEXT_ATTRIBUTE_LENGTH)
-				);
-			}
-		} else if (key === 'description') {
-			if (!metaDescription) {
-				metaDescription = decodeBoundedMetaCaption(
-					readHtmlAttribute(token.attributes, 'content', MAX_META_TEXT_ATTRIBUTE_LENGTH)
-				);
-			}
-		} else if (key === 'og:site_name') {
-			if (!siteName) {
-				siteName = decodeBoundedMetaSingleLine(
-					readHtmlAttribute(token.attributes, 'content', MAX_META_TEXT_ATTRIBUTE_LENGTH),
-					200
-				);
-			}
-		}
-	}
-
-	return {
-		image: ogImage || twitterImage,
-		title: ogTitle || twitterTitle,
-		caption: ogDescription || twitterDescription || metaDescription,
-		siteName
-	};
-}
-
 function resolveFallbackPageMetadata(loadedPage: DecodedRecipePage): {
 	metaImage: string;
 	metaTitle: string;
 	captionText: string;
 	captionCandidates: string[];
 } {
-	const jsonLdFallback = extractJsonLdCaptionFallback(loadedPage.html);
+	const jsonLdFallback = extractJsonLdCaptionFallback(loadedPage.jsonLdRecords);
 	const metaImage = loadedPage.metaImage || jsonLdFallback?.image || '';
 	const metaTitle = loadedPage.metaTitle || jsonLdFallback?.title || '';
 	const jsonLdCaption = jsonLdFallback?.caption ?? '';
@@ -6534,69 +5403,6 @@ function combineWebpageRecipeText(input: {
 		.join('\n\n')
 		.slice(0, MAX_WEBPAGE_RECIPE_TEXT_LENGTH)
 		.trim();
-}
-
-function readHtmlAttribute(
-	attributes: string,
-	name: string,
-	maxLength?: number
-): string | undefined {
-	const expectedName = name.toLowerCase();
-	let cursor = 0;
-	while (cursor < attributes.length) {
-		while (cursor < attributes.length && isHtmlWhitespace(attributes.charCodeAt(cursor)))
-			cursor += 1;
-		if (attributes[cursor] === '/') {
-			cursor += 1;
-			continue;
-		}
-		const nameStart = cursor;
-		while (
-			cursor < attributes.length &&
-			!isHtmlWhitespace(attributes.charCodeAt(cursor)) &&
-			attributes[cursor] !== '=' &&
-			attributes[cursor] !== '>'
-		) {
-			cursor += 1;
-		}
-		if (cursor === nameStart) {
-			cursor += 1;
-			continue;
-		}
-		const nameMatches =
-			asciiEqualsIgnoreCaseAt(attributes, nameStart, expectedName) &&
-			cursor - nameStart === expectedName.length;
-		while (cursor < attributes.length && isHtmlWhitespace(attributes.charCodeAt(cursor)))
-			cursor += 1;
-		let value = '';
-		if (attributes[cursor] === '=') {
-			cursor += 1;
-			while (cursor < attributes.length && isHtmlWhitespace(attributes.charCodeAt(cursor)))
-				cursor += 1;
-			const quote = attributes[cursor] === '"' || attributes[cursor] === "'";
-			const quoteCharacter = quote ? attributes[cursor++] : '';
-			const valueStart = cursor;
-			if (quote) {
-				while (cursor < attributes.length && attributes[cursor] !== quoteCharacter) cursor += 1;
-				value = attributes.slice(valueStart, cursor);
-				if (attributes[cursor] === quoteCharacter) cursor += 1;
-			} else {
-				while (
-					cursor < attributes.length &&
-					!isHtmlWhitespace(attributes.charCodeAt(cursor)) &&
-					attributes[cursor] !== '>'
-				) {
-					cursor += 1;
-				}
-				value = attributes.slice(valueStart, cursor);
-			}
-		}
-		if (nameMatches) {
-			const bounded = maxLength !== undefined ? value.slice(0, maxLength) : value;
-			return bounded.replace(/&amp;/gi, '&');
-		}
-	}
-	return undefined;
 }
 
 function safeHttpsUrl(value: string, maxLength = 2_000): string | undefined {
