@@ -1255,6 +1255,17 @@ export function validateKitchenState(value: unknown): AppState | null {
 	return parsed.success ? parsed.data : null;
 }
 
+export function validateKitchenStateInPlace(value: unknown): AppState | null {
+	if (isKitchenValidationSpied()) {
+		return validateKitchenState(value);
+	}
+	if (isFastStrictlyNormalizedKitchenState(value)) {
+		return value;
+	}
+	const parsed = rawZodSafeParse(value);
+	return parsed.success ? parsed.data : null;
+}
+
 export function isKitchenState(value: unknown): value is AppState {
 	if (isKitchenValidationSpied()) {
 		const validated = validateKitchenState(value);
