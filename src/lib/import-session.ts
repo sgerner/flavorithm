@@ -219,7 +219,10 @@ export function buildImportBookmarkletHref(origin: string | null | undefined): s
 	if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || !parsed.host) {
 		return '';
 	}
-	const targetBase = JSON.stringify(`${parsed.protocol}//${parsed.host}/`);
+	const targetBase = JSON.stringify(`${parsed.protocol}//${parsed.host}/`).replace(
+		/[<>&\u2028\u2029]/g,
+		(char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`
+	);
 	return `javascript:(()=>{const u=new URL(${targetBase});u.searchParams.set("url",location.href);if(document.title)u.searchParams.set("title",document.title);window.open(u.toString(),"_blank","noopener")||location.assign(u.toString())})();`;
 }
 

@@ -174,7 +174,7 @@ test('replaceImportSessionWithUrl supports incoming notes/text and preserves und
 
 test('buildImportBookmarkletHref builds a safe origin-scoped clipper and rejects non-http origins', () => {
 	const href = buildImportBookmarkletHref('https://kitchen.example.test/recipes?foo=bar#top');
-	assert.ok(href.startsWith('javascript:'));
+	assert.match(href, /^javascript:\(\(\)=>\{/);
 	assert.ok(href.includes('"https://kitchen.example.test/"'));
 	assert.ok(href.includes('u.searchParams.set("url",location.href)'));
 	assert.ok(href.includes('u.searchParams.set("title",document.title)'));
@@ -319,7 +319,10 @@ test('RecipeImport.svelte cancels in-page bookmarklet navigation and copies book
 
 	try {
 		assert.ok(activeHook);
-		assert.ok(activeHook.getBookmarkletHref().startsWith('javascript:'));
+		assert.equal(
+			activeHook.getBookmarkletHref(),
+			buildImportBookmarkletHref('https://kitchen.example.test')
+		);
 
 		let prevented = false;
 		activeHook.handleBookmarkletClick({
