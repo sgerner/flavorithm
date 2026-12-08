@@ -402,4 +402,26 @@ test('portrait, household, and settings controls reach 44x44px minimums', () => 
 		assert.ok(parsePx(linkDecls.get('min-width')) >= 44, `Expected >= 44px min-width in ${name}`);
 		assert.ok(parsePx(linkDecls.get('min-height')) >= 44, `Expected >= 44px min-height in ${name}`);
 	}
+
+	const detailRules = parseCssRules(
+		extractSvelteStyle(readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8'))
+	);
+	const coarseDetailTagInput = mergedMediaDeclarations(
+		detailRules,
+		'@media (pointer: coarse)',
+		'.detail-tag-search-row input'
+	);
+	assert.equal(coarseDetailTagInput.get('font-size'), '16px');
+	assert.ok(parsePx(coarseDetailTagInput.get('min-height')) >= 44);
+
+	const batchPopover = mergedMediaDeclarations(appRules, null, '.batch-tag-popover');
+	assert.equal(batchPopover.get('z-index'), '30');
+
+	const batchPopoverClose = mergedMediaDeclarations(appRules, null, '.batch-tag-popover-close');
+	assert.ok(parsePx(batchPopoverClose.get('min-width')) >= 44);
+	assert.ok(parsePx(batchPopoverClose.get('min-height')) >= 44);
+
+	const batchClearChanges = mergedMediaDeclarations(appRules, null, '.batch-clear-changes');
+	assert.ok(parsePx(batchClearChanges.get('min-width')) >= 44);
+	assert.ok(parsePx(batchClearChanges.get('min-height')) >= 44);
 });

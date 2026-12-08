@@ -1057,6 +1057,35 @@ test('validateStagedScanItem enforces trimmed names up to 100 chars and finite q
 	}
 });
 
+test('focusFirstInvalid scrolls enclosing .picker-servings-bar into view before focusing with preventScroll', () => {
+	const events: string[] = [];
+	const pickerBar = {
+		scrollIntoView: (opts?: ScrollIntoViewOptions) => {
+			events.push(`bar-scroll:${opts?.block}`);
+		}
+	};
+	const invalidInput = {
+		closest: (selector: string) => {
+			if (selector.includes('.picker-servings-bar')) return pickerBar;
+			return null;
+		},
+		scrollIntoView: () => {
+			events.push('input-scroll');
+		},
+		focus: (opts?: FocusOptions) => {
+			events.push(`focus:${opts?.preventScroll}`);
+		}
+	} as unknown as HTMLElement;
+
+	const container = {
+		querySelector: () => invalidInput
+	} as unknown as ParentNode;
+
+	const target = focusFirstInvalid(container);
+	assert.equal(target, invalidInput);
+	assert.deepEqual(events, ['bar-scroll:nearest', 'focus:true']);
+});
+
 // --- SSR compilation & DOM/ARIA resolution helpers ---
 
 function compileServerModule(
