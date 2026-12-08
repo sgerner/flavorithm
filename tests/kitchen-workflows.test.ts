@@ -4877,6 +4877,13 @@ type ShoppingHarnessApi = {
 	clearEditingShoppingNote: (item: ShoppingItem) => Promise<void>;
 	cancelEditingShoppingNote: () => Promise<void>;
 	setEditingNoteText: (note: string) => void;
+	readonly editingShoppingNoteId: string;
+	handleWindowKeydown: (e: {
+		key: string;
+		defaultPrevented?: boolean;
+		target?: unknown;
+		preventDefault?: () => void;
+	}) => void;
 };
 
 function createShoppingPageHarness() {
@@ -4947,7 +4954,11 @@ function createShoppingPageHarness() {
 		cancelEditingShoppingNote,
 		setEditingNoteText: (nextNote: string) => {
 			if (editingShoppingNoteDraft) editingShoppingNoteDraft.note = nextNote;
-		}
+		},
+		get editingShoppingNoteId() {
+			return editingShoppingNoteId;
+		},
+		handleWindowKeydown
 	});
 `,
 		'src/routes/+page.svelte'
@@ -11330,6 +11341,57 @@ test('formatShoppingExportText and +page.svelte Share list export both live deri
 				'☐ 1 qt milk — lactose-free'
 			].join('\n')
 		]);
+
+		// Window-level Escape cancels an active shopper note edit and restores the saved note
+		api.page = 'shopping';
+		api.modal = '';
+		await api.startEditingShoppingNote(butterRow);
+		api.setEditingNoteText('discard me');
+		let escapedDefaultPrevented = false;
+		api.handleWindowKeydown({
+			key: 'Escape',
+			preventDefault: () => {
+				escapedDefaultPrevented = true;
+			}
+		});
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(escapedDefaultPrevented, true);
+		assert.equal(api.editingShoppingNoteId, '');
+		assert.equal(butterRow.note, 'aisle 4 coupon');
+
+		// Clearing a saved shopper note shows an undo toast that restores the note
+		await api.startEditingShoppingNote(butterRow);
+		api.setEditingNoteText('uncommitted change');
+		await api.clearEditingShoppingNote(butterRow);
+		assert.equal(api.editingShoppingNoteId, '');
+		assert.equal('note' in butterRow, false);
+		assert.equal(api.toast, 'Note cleared for butter.');
+		assert.ok(api.toastUndo);
+		api.toastUndo!();
+		assert.equal(butterRow.note, 'aisle 4 coupon');
+
+		// Clearing a row that had no previously saved note closes the editor without showing an undo toast
+		statusMod.resetStatus();
+		const avocadoRow = api.kitchen.shopping.find((item) => item.name === 'avocado')!;
+		await api.startEditingShoppingNote(avocadoRow);
+		api.setEditingNoteText('temporary unsaved note');
+		await api.clearEditingShoppingNote(avocadoRow);
+		assert.equal(api.editingShoppingNoteId, '');
+		assert.equal('note' in avocadoRow, false);
+		assert.equal(api.toast, '');
+		assert.equal(api.toastUndo, null);
+
+		// Invoking the cleared-note undo callback after the item has been removed exits safely
+		await api.startEditingShoppingNote(butterRow);
+		await api.clearEditingShoppingNote(butterRow);
+		const staleUndo = (api as ShoppingHarnessApi).toastUndo;
+		assert.ok(staleUndo);
+		api.kitchen.shopping = api.kitchen.shopping.filter((item) => item.id !== butterRow.id);
+		staleUndo();
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.id === butterRow.id),
+			false
+		);
 	} finally {
 		harness.dispose();
 		statusMod.resetStatus();

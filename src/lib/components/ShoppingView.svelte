@@ -446,8 +446,26 @@
 			return;
 		}
 		const id = item.id;
-		clearShoppingItemNote(kitchen.shopping, id);
+		const previousNote = (
+			(editingShoppingNoteId === id ? editingShoppingNoteSnapshot?.note : undefined) ??
+			item.note ??
+			''
+		).trim();
+		const cleared = clearShoppingItemNote(kitchen.shopping, id);
 		clearEditingShoppingNoteState();
+		if (cleared && previousNote) {
+			notify(`Note cleared for ${item.name}.`, () => {
+				const current = kitchen.shopping.find((entry) => entry.id === id);
+				if (!current) return;
+				if (editingShoppingNoteId === id) clearEditingShoppingNoteState();
+				normalizeShoppingItem(current, {
+					name: current.name,
+					quantity: current.quantity,
+					unit: current.unit,
+					note: previousNote
+				});
+			});
+		}
 		await tick();
 		focusFirstMatching(shoppingFocusSelectors(id, 'note'), activeFocusDoc());
 	}
@@ -1020,6 +1038,11 @@
 									aria-label={noteLabels?.noteSave}>Save</button
 								><button
 									type="button"
+									class="text-button shopping-note-cancel"
+									aria-label={noteLabels?.noteCancel}
+									onclick={() => void cancelEditingShoppingNote(item)}>Cancel</button
+								><button
+									type="button"
 									class="text-button shopping-note-clear"
 									aria-label={noteLabels?.noteClear}
 									onclick={() => void clearShoppingNote(item)}>Clear</button
@@ -1391,9 +1414,12 @@
 		color: var(--green);
 		font-weight: 600;
 	}
+	.shopping-note-cancel,
 	.shopping-note-clear {
 		color: var(--muted);
 	}
+	.shopping-note-cancel:hover,
+	.shopping-note-cancel:focus-visible,
 	.shopping-note-clear:hover,
 	.shopping-note-clear:focus-visible {
 		color: var(--ink);
@@ -1496,6 +1522,11 @@
 		.shopping-note-input {
 			flex: 1 1 100%;
 			font-size: 16px;
+		}
+		.shopping-note-save,
+		.shopping-note-cancel,
+		.shopping-note-clear {
+			min-height: 44px;
 		}
 		.shopping-source-select {
 			flex: 1 1 0;

@@ -722,13 +722,19 @@ test('switchShoppingNoteDraft, commitShoppingNoteDraft, and clearShoppingItemNot
 	assert.equal('note' in items[1], false);
 	assert.equal(listEditorsMod.clearShoppingItemNote(items, 'missing-id'), false);
 
-	// 3. ShoppingView note form also omits blur auto-commits so Save, Clear, and Escape remain explicit
+	// 3. ShoppingView note form renders Save, Cancel, and Clear in order and omits blur auto-commits so Save, Cancel, Clear, and Escape remain explicit
 	const shoppingViewSource = readRepoFile('src/lib/components/ShoppingView.svelte');
 	const noteFormStart = shoppingViewSource.indexOf('class="shopping-note-form"');
 	const noteFormEnd = shoppingViewSource.indexOf('</form>', noteFormStart);
 	assert.notEqual(noteFormStart, -1);
 	assert.notEqual(noteFormEnd, -1);
-	assert.equal(shoppingViewSource.slice(noteFormStart, noteFormEnd).includes('onblur'), false);
+	const noteFormMarkup = shoppingViewSource.slice(noteFormStart, noteFormEnd);
+	assert.equal(noteFormMarkup.includes('onblur'), false);
+	const saveIdx = noteFormMarkup.indexOf('shopping-note-save');
+	const cancelIdx = noteFormMarkup.indexOf('shopping-note-cancel');
+	const clearIdx = noteFormMarkup.indexOf('shopping-note-clear');
+	assert.ok(saveIdx !== -1 && cancelIdx !== -1 && clearIdx !== -1);
+	assert.ok(saveIdx < cancelIdx && cancelIdx < clearIdx);
 });
 
 test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selector, sorted rows, and Reset search zero-match empty state', () => {
