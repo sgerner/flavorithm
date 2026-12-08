@@ -4815,6 +4815,80 @@ export function deleteRecipe(state: AppState, recipeId: string, now: Date = new 
 	return refreshMealPlanScopes(nextBase, scopesToRefresh, safeNow);
 }
 
+/** Delete multiple recipes, their meals, ratings, and recipe shopping scopes, then refresh affected meal-plan scopes once. */
+export function deleteRecipes(
+	state: AppState,
+	recipeIds: Iterable<string>,
+	now: Date = new Date()
+): { state: AppState; deletedCount: number; impactedMealCount: number } {
+	const requestedIds = new Set(recipeIds);
+	if (requestedIds.size === 0) {
+		return { state, deletedCount: 0, impactedMealCount: 0 };
+	}
+	const deletedIds = new Set(
+		state.recipes.filter((recipe) => requestedIds.has(recipe.id)).map((recipe) => recipe.id)
+	);
+	if (deletedIds.size === 0) {
+		return { state, deletedCount: 0, impactedMealCount: 0 };
+	}
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const impactedMeals = state.meals.filter((meal) =>
+		Boolean(meal.recipeId && deletedIds.has(meal.recipeId))
+	);
+	const impactedDates = impactedMeals.filter((meal) => !meal.completedAt).map((meal) => meal.date);
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, impactedDates, {
+		meals: state.meals,
+		now: safeNow
+	});
+	const recipes = state.recipes.filter((recipe) => !deletedIds.has(recipe.id));
+	const meals = state.meals.filter((meal) => !meal.recipeId || !deletedIds.has(meal.recipeId));
+	let shopping = state.shopping;
+	let dismissedShopping = state.dismissedShopping;
+	for (const recipeId of deletedIds) {
+		const scopeKey = `recipe:${recipeId}`;
+		shopping = reconcileShoppingList(
+			shopping,
+			[],
+			scopeKey,
+			dismissedKeysForScope(dismissedShopping, scopeKey),
+			{ resetEdits: true }
+		);
+		dismissedShopping = clearScopeDismissals(dismissedShopping, scopeKey);
+	}
+	let preferences = state.preferences;
+	if (state.preferences.ratings) {
+		let ratingsChanged = false;
+		const ratings = { ...state.preferences.ratings };
+		for (const recipeId of deletedIds) {
+			if (recipeId in ratings) {
+				delete ratings[recipeId];
+				ratingsChanged = true;
+			}
+		}
+		if (ratingsChanged) {
+			preferences = withPreferencesRatings(state.preferences, ratings);
+		}
+	}
+	const { dismissedShopping: _prevDismissed, ...restState } = state;
+	const nextBase: AppState = {
+		...restState,
+		recipes,
+		meals,
+		shopping,
+		...(dismissedShopping ? { dismissedShopping } : {}),
+		preferences
+	};
+	const nextState =
+		impactedDates.length === 0
+			? nextBase
+			: refreshMealPlanScopes(nextBase, scopesToRefresh, safeNow);
+	return {
+		state: nextState,
+		deletedCount: deletedIds.size,
+		impactedMealCount: impactedMeals.length
+	};
+}
+
 /**
  * Add or update a meal (preserving completion metadata on already-cooked meals, clamping
  * leftover updates, and stripping completion fields on uncompleted meals) and refresh both

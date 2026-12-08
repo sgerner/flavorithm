@@ -1,8 +1,16 @@
 import {
+	CUT_ATTRIBUTE_PREP_WORDS,
 	extractTrailingCategoryBracket,
 	isBracketOnlySegment,
 	lookupUnitInfo,
 	parseIngredientLine,
+	PREP_ADVERBS,
+	SHARED_PREP_VERBS,
+	SHARED_UNIT_MODIFIER_PREFIXES,
+	SIZE_ADJECTIVE_UNITS,
+	SIZED_CONTAINER_BASES,
+	UNICODE_VULGAR_FRACTIONS,
+	UNIT_MODIFIER_ADVERBS,
 	unitInfo
 } from './domain.ts';
 import {
@@ -42,33 +50,14 @@ const MAX_NOTE_LENGTH = 300;
 const DEFAULT_TIME_MINUTES = 30;
 const DEFAULT_SERVINGS = 4;
 
-const VULGAR_FRACTIONS: Record<string, string> = {
-	'½': '1/2',
-	'⅓': '1/3',
-	'⅔': '2/3',
-	'¼': '1/4',
-	'¾': '3/4',
-	'⅕': '1/5',
-	'⅖': '2/5',
-	'⅗': '3/5',
-	'⅘': '4/5',
-	'⅙': '1/6',
-	'⅚': '5/6',
-	'⅐': '1/7',
-	'⅛': '1/8',
-	'⅜': '3/8',
-	'⅝': '5/8',
-	'⅞': '7/8',
-	'⅑': '1/9',
-	'⅒': '1/10'
-};
-
-const VULGAR_FRACTION_PATTERNS = Object.entries(VULGAR_FRACTIONS).map(([glyph, ascii]) => ({
-	afterDigitRe: new RegExp(`(\\d)\\s*${glyph}`, 'g'),
-	afterDigitReplacement: `$1 ${ascii}`,
-	bareRe: new RegExp(glyph, 'g'),
-	ascii
-}));
+const VULGAR_FRACTION_PATTERNS = Object.entries(UNICODE_VULGAR_FRACTIONS).map(
+	([glyph, { ascii }]) => ({
+		afterDigitRe: new RegExp(`(\\d)\\s*${glyph}`, 'g'),
+		afterDigitReplacement: `$1 ${ascii}`,
+		bareRe: new RegExp(glyph, 'g'),
+		ascii
+	})
+);
 
 const SUPERSCRIPT_DIGITS: Record<string, string> = {
 	'⁰': '0',
@@ -260,38 +249,33 @@ const MULTI_WORD_UNIT_PATTERNS = MULTI_WORD_UNITS.map((phrase) => {
 	};
 });
 
-const SIZE_ADJECTIVE_UNITS = new Set(['small', 'medium', 'large']);
-const UNIT_MODIFIER_ADVERBS = new Set(['firmly', 'lightly', 'loosely', 'tightly']);
 const UNIT_MODIFIER_PREFIXES = new Set([
-	'heaping',
-	'heaped',
-	'rounded',
-	'scant',
-	'level',
+	...SHARED_UNIT_MODIFIER_PREFIXES,
 	'flat',
-	'generous',
-	'packed',
 	'thick',
 	'thin',
 	'fresh',
 	'whole'
 ]);
 
-const PACKAGE_CONTAINER_UNITS = new Set([
-	'can',
-	'jar',
-	'bottle',
-	'package',
-	'pouch',
-	'bag',
-	'box',
-	'carton',
-	'tub',
-	'container'
-]);
+const PACKAGE_CONTAINER_UNITS = new Set(
+	[...SIZED_CONTAINER_BASES]
+		.map((base) => lookupUnitInfo(base)?.display)
+		.filter((display): display is string => Boolean(display))
+);
 
-const MEASURED_CONTAINER_PREFIX_RE =
-	/^(?:cans?|tins?|packages?|pkgs?|packets?|packs?|pouches|pouch|bags?|sticks?|boxes|box|jars?|bottles?|cartons?|tubs?|containers?|blocks?)\b\.?(?:\s+of\b)?(?:\s+([\s\S]*))?$/i;
+const MEASURED_CONTAINER_PREFIX_WORDS = [
+	...SIZED_CONTAINER_BASES,
+	'stick',
+	'sticks',
+	'block',
+	'blocks'
+].sort((a, b) => b.length - a.length);
+
+const MEASURED_CONTAINER_PREFIX_RE = new RegExp(
+	`^(?:${MEASURED_CONTAINER_PREFIX_WORDS.join('|')})\\b\\.?(?:\\s+of\\b)?(?:\\s+([\\s\\S]*))?$`,
+	'i'
+);
 
 const NUMBER_WORDS: Record<string, number> = {
 	one: 1,
@@ -307,93 +291,6 @@ const NUMBER_WORDS: Record<string, number> = {
 	eleven: 11,
 	twelve: 12
 };
-
-const PREP_ADVERBS = new Set([
-	'finely',
-	'roughly',
-	'coarsely',
-	'thinly',
-	'thickly',
-	'freshly',
-	'lightly',
-	'well',
-	'very',
-	'gently',
-	'firmly',
-	'tightly',
-	'loosely',
-	'generously',
-	'slightly'
-]);
-
-const PREP_MODIFIER_WORDS = new Set([
-	'chopped',
-	'diced',
-	'minced',
-	'sliced',
-	'grated',
-	'shredded',
-	'crushed',
-	'peeled',
-	'seeded',
-	'cored',
-	'halved',
-	'quartered',
-	'cubed',
-	'julienned',
-	'torn',
-	'trimmed',
-	'rinsed',
-	'drained',
-	'pressed',
-	'melted',
-	'softened',
-	'beaten',
-	'whisked',
-	'sifted',
-	'toasted',
-	'roasted',
-	'warmed',
-	'cooled',
-	'chilled',
-	'thawed',
-	'divided',
-	'optional',
-	'mashed',
-	'crumbled',
-	'pitted',
-	'stemmed',
-	'deveined',
-	'zested',
-	'juiced',
-	'packed',
-	'unpacked',
-	'leveled',
-	'heaping',
-	'scant',
-	'squeezed',
-	'scrubbed',
-	'washed',
-	'dried',
-	'patted',
-	'blanched',
-	'cooked',
-	'uncooked',
-	'steamed',
-	'boiled',
-	'simmered',
-	'browned',
-	'crisped',
-	'scalded',
-	'lukewarm',
-	'cold',
-	'hot',
-	'warm',
-	'frozen',
-	'defrosted',
-	'separated',
-	'reserved'
-]);
 
 const PREP_MODIFIER_PREFIXES = [
 	'to taste',
@@ -1458,8 +1355,23 @@ function isPrepModifierSegment(segment: string): boolean {
 	for (const prefix of PREP_MODIFIER_PREFIXES) {
 		if (rest === prefix.trim() || rest.startsWith(prefix)) return true;
 	}
-	const headWord = words[idx].replace(/[^a-z]/g, '');
-	return PREP_MODIFIER_WORDS.has(headWord);
+	const sanitizePrepToken = (word: string): string =>
+		word.replace(/[^a-z-]/g, '').replace(/^-+|-+$/g, '');
+	const headWord = sanitizePrepToken(words[idx]);
+	if (SHARED_PREP_VERBS.has(headWord)) return true;
+	if (!CUT_ATTRIBUTE_PREP_WORDS.has(headWord)) return false;
+	return words.slice(idx).every((word) => {
+		if (word === '&') return true;
+		const token = sanitizePrepToken(word);
+		return (
+			Boolean(token) &&
+			(SHARED_PREP_VERBS.has(token) ||
+				CUT_ATTRIBUTE_PREP_WORDS.has(token) ||
+				PREP_ADVERBS.has(token) ||
+				token === 'and' ||
+				token === 'or')
+		);
+	});
 }
 
 function splitTrailingInlineNote(value: string): { namePart: string; notePart?: string } {

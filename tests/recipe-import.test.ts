@@ -7213,3 +7213,57 @@ test('importRecipeFromUrl preserves structured sourceName across JSON-LD, @graph
 	);
 	assert.equal(adaptedDraft.recipe.sourceName, 'J. Kenji López-Alt · Serious Eats');
 });
+
+test('parseRecipeIngredientLine stays in parity with domain shared lexicons for prep verbs, cut attributes, hyphenated verbs, and sized containers', () => {
+	const cases: Array<{
+		line: string;
+		expected: { name: string; quantity: number; unit: string; note?: string };
+	}> = [
+		{
+			line: '2 cloves garlic, smashed',
+			expected: { name: 'garlic', quantity: 2, unit: 'clove', note: 'smashed' }
+		},
+		{
+			line: '1 lb chicken breast, boneless, skinless',
+			expected: { name: 'chicken breast', quantity: 1, unit: 'lb', note: 'boneless, skinless' }
+		},
+		{
+			line: '1 lb boneless, skinless chicken breasts, cut into bite-sized pieces',
+			expected: {
+				name: 'boneless, skinless chicken breasts',
+				quantity: 1,
+				unit: 'lb',
+				note: 'cut into bite-sized pieces'
+			}
+		},
+		{
+			line: '1 cup walnuts, pressed',
+			expected: { name: 'walnuts', quantity: 1, unit: 'cup', note: 'pressed' }
+		},
+		{
+			line: '2 tbsp butter, browned',
+			expected: { name: 'butter', quantity: 2, unit: 'tbsp', note: 'browned' }
+		},
+		{
+			line: '1 cup spinach, tightly packed',
+			expected: { name: 'spinach', quantity: 1, unit: 'cup', note: 'tightly packed' }
+		},
+		{
+			line: '1 tin (14 oz) tomatoes',
+			expected: { name: 'tomatoes', quantity: 1, unit: 'can (14 oz)' }
+		},
+		{
+			line: '2 eggs, hard-boiled',
+			expected: { name: 'eggs', quantity: 2, unit: 'each', note: 'hard-boiled' }
+		},
+		{
+			line: '2 eggs, soft-boiled',
+			expected: { name: 'eggs', quantity: 2, unit: 'each', note: 'soft-boiled' }
+		}
+	];
+
+	for (const { line, expected } of cases) {
+		const parsed = parseRecipeIngredientLine(line);
+		assert.deepEqual(parsed.ingredient, expected, `mismatch for "${line}"`);
+	}
+});

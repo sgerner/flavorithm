@@ -1,15 +1,29 @@
 import { COVER_PATH, formatRecipeQuantity, hasZeroNutrition, MAX_RECIPES } from '#lib/domain.ts';
-import { evaluateRecipeConflicts, hasActiveDietaryRestrictions } from '#lib/discovery.ts';
+import {
+	COOKING_TIME_OPTIONS,
+	COOKING_TIME_VALUES,
+	evaluateRecipeConflicts,
+	hasActiveDietaryRestrictions,
+	type CookingTimeOption
+} from '#lib/discovery.ts';
 import { validateRecipeDraftFields } from '#lib/form-validation.ts';
 import { prefersReducedMotion } from '#lib/motion.ts';
 import {
 	applyRecipeRating,
+	formatRecentCookDates,
+	formatRecipeCookDetailSummary,
+	formatRecipeCookMeta,
+	formatRelativeCookDate,
 	formatScaledIngredientQuantity,
+	formatShortCookDate,
 	groupRecipeIngredients,
 	groupRecipeSteps,
 	isValidServings,
 	resolveServingsFallback,
-	scaleIngredientQuantity
+	scaleIngredientQuantity,
+	type RecipeCookHistoryEntry,
+	type RecipeCookHistoryIndex,
+	type RecipeCookSummary
 } from '#lib/recipe-detail.ts';
 import {
 	applyBatchRecipeTagChanges,
@@ -47,12 +61,17 @@ import {
 	type RecipeDraftBaseline
 } from '#lib/recipe-draft.ts';
 import type { PickerOption } from '#lib/search-picker.ts';
-import type { Preferences, Recipe } from '#lib/types.ts';
+import type { Meal, Preferences, Recipe } from '#lib/types.ts';
 
 export {
 	applyBatchRecipeTagChanges,
 	canonicalizeRecipeTagList,
 	collectHouseholdRecipeTags,
+	formatRecentCookDates,
+	formatRecipeCookDetailSummary,
+	formatRecipeCookMeta,
+	formatRelativeCookDate,
+	formatShortCookDate,
 	hasZeroNutrition,
 	MAX_PINNED_TAG_LENGTH,
 	MAX_PINNED_TAGS,
@@ -62,23 +81,176 @@ export {
 	normalizePinnedTags,
 	normalizeRecipeTagLabel,
 	normalizeRecipeTagMatchKey,
-	resolveCanonicalRecipeTag
+	resolveCanonicalRecipeTag,
+	type RecipeCookHistoryEntry,
+	type RecipeCookHistoryIndex,
+	type RecipeCookSummary
 };
 export const DEFAULT_RECIPE_FILTER = 'For you';
 export const PANTRY_RECIPE_FILTER = 'From my pantry';
+export const QUICK_AND_EASY_FILTER = 'Quick & easy';
+export const QUICK_AND_EASY_MAX_TIME: CookingTimeOption = 30;
+export const RECIPE_PRESET_FILTERS = ['Plant-powered', 'Comfort food', 'High protein'] as const;
+export type RecipePresetFilter = (typeof RECIPE_PRESET_FILTERS)[number];
+export type RecipeRatingFilter = 'any' | 'unrated' | '3+' | '4+' | '5';
+
+export const RECIPE_RATING_FILTER_OPTIONS: ReadonlyArray<{
+	id: RecipeRatingFilter;
+	label: string;
+	shortLabel: string;
+}> = [
+	{ id: 'any', label: 'Rating: Any', shortLabel: 'Any' },
+	{ id: 'unrated', label: 'Rating: Unrated', shortLabel: 'Unrated' },
+	{ id: '3+', label: 'Rating: 3+ stars', shortLabel: '3+ stars' },
+	{ id: '4+', label: 'Rating: 4+ stars', shortLabel: '4+ stars' },
+	{ id: '5', label: 'Rating: 5 stars', shortLabel: '5 stars' }
+];
+
+export const RECIPE_MAX_TIME_OPTIONS: ReadonlyArray<{
+	value: CookingTimeOption;
+	label: string;
+	shortLabel: string;
+}> = COOKING_TIME_OPTIONS.map((option) => ({
+	value: option.value,
+	label: `Max time: <= ${option.shortLabel}`,
+	shortLabel: `<= ${option.shortLabel}`
+}));
+
+export function isRecipePresetFilter(value: string): value is RecipePresetFilter {
+	return (RECIPE_PRESET_FILTERS as readonly string[]).includes(value);
+}
+
+export function isRecipeRatingFilter(value: string): value is RecipeRatingFilter {
+	return (
+		value === 'any' || value === 'unrated' || value === '3+' || value === '4+' || value === '5'
+	);
+}
+
+export function isRecipeMaxTimeOption(value: number): value is CookingTimeOption {
+	return (COOKING_TIME_VALUES as readonly number[]).includes(value);
+}
+
+export function toggleRecipePresetFilter(
+	presets: readonly RecipePresetFilter[],
+	preset: RecipePresetFilter
+): RecipePresetFilter[] {
+	const active = new Set(presets);
+	if (active.has(preset)) active.delete(preset);
+	else active.add(preset);
+	return RECIPE_PRESET_FILTERS.filter((entry) => active.has(entry));
+}
+
+export function formatRecipeRatingFilterLabel(ratingFilter: RecipeRatingFilter): string {
+	return (
+		RECIPE_RATING_FILTER_OPTIONS.find((option) => option.id === ratingFilter)?.shortLabel ?? ''
+	);
+}
+
+export function formatRecipeMaxTimeLabel(maxTime: CookingTimeOption): string {
+	return `<= ${maxTime} min`;
+}
+
 export const COPY_RECIPE_SUFFIX = ' (Copy)';
 const MAX_RECIPE_TITLE_LENGTH = 200;
+const RECENT_COOK_HISTORY_LIMIT = 5;
+
+const cookHistoryCache = new WeakMap<readonly Meal[], RecipeCookHistoryIndex>();
+
+function compareCookEntriesDesc(a: RecipeCookHistoryEntry, b: RecipeCookHistoryEntry): number {
+	return (
+		b.completedTime - a.completedTime ||
+		b.completedAt.localeCompare(a.completedAt) ||
+		b.mealId.localeCompare(a.mealId)
+	);
+}
+
+export function buildRecipeCookHistoryIndex(meals: readonly Meal[]): RecipeCookHistoryIndex {
+	const cached = cookHistoryCache.get(meals);
+	if (cached) return cached;
+
+	const index = new Map<string, RecipeCookSummary>();
+	for (const meal of meals) {
+		const recipeId = typeof meal.recipeId === 'string' ? meal.recipeId : '';
+		if (!recipeId.trim()) continue;
+		const completedAt = typeof meal.completedAt === 'string' ? meal.completedAt.trim() : '';
+		if (!completedAt) continue;
+		const completedTime = Date.parse(completedAt);
+		if (!Number.isFinite(completedTime)) continue;
+
+		const entry: RecipeCookHistoryEntry = {
+			mealId: meal.id,
+			completedAt,
+			completedTime,
+			date: meal.date,
+			slot: meal.slot,
+			...(typeof meal.servings === 'number' && Number.isFinite(meal.servings)
+				? { servings: meal.servings }
+				: {})
+		};
+
+		const existing = index.get(recipeId);
+		if (!existing) {
+			index.set(recipeId, {
+				recipeId,
+				cookCount: 1,
+				lastCookedAt: completedAt,
+				lastCookedTime: completedTime,
+				recentMeals: [entry]
+			});
+			continue;
+		}
+
+		existing.cookCount += 1;
+		if (
+			completedTime > existing.lastCookedTime ||
+			(completedTime === existing.lastCookedTime && completedAt > existing.lastCookedAt)
+		) {
+			existing.lastCookedAt = completedAt;
+			existing.lastCookedTime = completedTime;
+		}
+
+		// Insert into bounded top-K newest entries in O(1) time (K = RECENT_COOK_HISTORY_LIMIT)
+		const recent = existing.recentMeals;
+		let insertAt = recent.length;
+		for (let i = 0; i < recent.length; i += 1) {
+			if (compareCookEntriesDesc(entry, recent[i]!) < 0) {
+				insertAt = i;
+				break;
+			}
+		}
+		if (insertAt < RECENT_COOK_HISTORY_LIMIT) {
+			recent.splice(insertAt, 0, entry);
+			if (recent.length > RECENT_COOK_HISTORY_LIMIT) {
+				recent.length = RECENT_COOK_HISTORY_LIMIT;
+			}
+		}
+	}
+
+	cookHistoryCache.set(meals, index);
+	return index;
+}
 
 export type RecipeView = 'discover' | 'saved';
 
-export type RecipeSortMode = 'recommended' | 'title' | 'time' | 'rating' | 'recent';
+export type RecipeSortMode =
+	| 'recommended'
+	| 'title'
+	| 'time'
+	| 'rating'
+	| 'recent'
+	| 'recently-cooked'
+	| 'longest-since-cooked'
+	| 'most-cooked';
 
 export const RECIPE_SORT_OPTIONS: ReadonlyArray<{ id: RecipeSortMode; label: string }> = [
 	{ id: 'recommended', label: 'Recommended' },
 	{ id: 'title', label: 'Title (A-Z)' },
 	{ id: 'time', label: 'Cooking time' },
 	{ id: 'rating', label: 'Highest rated' },
-	{ id: 'recent', label: 'Recently added' }
+	{ id: 'recent', label: 'Recently added' },
+	{ id: 'recently-cooked', label: 'Recently cooked' },
+	{ id: 'longest-since-cooked', label: 'Longest since cooked' },
+	{ id: 'most-cooked', label: 'Most cooked' }
 ];
 
 export type RecipeViewSortState = Record<RecipeView, RecipeSortMode>;
@@ -92,6 +264,8 @@ export function createRecipeSortState(): RecipeViewSortState {
 	return { ...DEFAULT_VIEW_SORT };
 }
 
+export type RecipeCookStatusFilter = 'all' | 'cooked' | 'never-cooked';
+
 export type RecipeFilterState = {
 	filter: string;
 	query: string;
@@ -99,6 +273,11 @@ export type RecipeFilterState = {
 	tags: string[];
 	cuisine: string;
 	hideConflictingRecipes?: boolean;
+	ratingFilter?: RecipeRatingFilter;
+	maxTime?: CookingTimeOption | null;
+	pantryOnly?: boolean;
+	presets?: RecipePresetFilter[];
+	cookStatus?: RecipeCookStatusFilter;
 };
 
 export type RecipeFacetOption = {
@@ -146,13 +325,31 @@ export function normalizeRecipeFacetKey(value: string): string {
 
 export function hasActiveRecipeFilters(
 	state: Pick<RecipeFilterState, 'filter' | 'query' | 'showHiddenRecipes'> &
-		Partial<Pick<RecipeFilterState, 'tags' | 'cuisine' | 'hideConflictingRecipes'>>
+		Partial<
+			Pick<
+				RecipeFilterState,
+				| 'tags'
+				| 'cuisine'
+				| 'hideConflictingRecipes'
+				| 'ratingFilter'
+				| 'maxTime'
+				| 'pantryOnly'
+				| 'presets'
+				| 'cookStatus'
+			>
+		>
 ): boolean {
 	return (
 		state.filter !== DEFAULT_RECIPE_FILTER ||
 		state.query.length > 0 ||
 		state.showHiddenRecipes ||
 		Boolean(state.hideConflictingRecipes) ||
+		(state.ratingFilter !== undefined && state.ratingFilter !== 'any') ||
+		state.maxTime != null ||
+		Boolean(state.pantryOnly) ||
+		(state.presets?.length ?? 0) > 0 ||
+		state.cookStatus === 'cooked' ||
+		state.cookStatus === 'never-cooked' ||
 		(state.tags?.some((tag) => normalizeRecipeFacetKey(tag).length > 0) ?? false) ||
 		normalizeRecipeFacetKey(state.cuisine ?? '').length > 0
 	);
@@ -164,7 +361,11 @@ export function resetRecipeFilterState(): RecipeFilterState {
 		query: '',
 		showHiddenRecipes: false,
 		tags: [],
-		cuisine: ''
+		cuisine: '',
+		ratingFilter: 'any',
+		maxTime: null,
+		pantryOnly: false,
+		presets: []
 	};
 }
 
@@ -465,7 +666,7 @@ export type RecipeBadgeTransitionInput = {
 export type RecipeBadgeTransitionResult = {
 	view: RecipeView;
 	crossedViews: boolean;
-	state: Required<RecipeFilterState>;
+	state: Required<Omit<RecipeFilterState, 'cookStatus'>> & Pick<RecipeFilterState, 'cookStatus'>;
 };
 
 export function applyRecipeBadgeFilter(
@@ -492,7 +693,14 @@ export function applyRecipeBadgeFilter(
 			showHiddenRecipes,
 			tags,
 			cuisine,
-			hideConflictingRecipes: crossedViews ? false : Boolean(input.state.hideConflictingRecipes)
+			hideConflictingRecipes: crossedViews ? false : Boolean(input.state.hideConflictingRecipes),
+			ratingFilter: crossedViews ? 'any' : (input.state.ratingFilter ?? 'any'),
+			maxTime: crossedViews ? null : (input.state.maxTime ?? null),
+			pantryOnly: crossedViews ? false : Boolean(input.state.pantryOnly),
+			presets: crossedViews ? [] : [...(input.state.presets ?? [])],
+			...(input.state.cookStatus !== undefined
+				? { cookStatus: crossedViews ? 'all' : input.state.cookStatus }
+				: {})
 		}
 	};
 }
@@ -517,6 +725,40 @@ export function toggleSavedRecipe(
 		recipes: recipes.map((item, i) => (i === index ? updated : item)),
 		saved: false
 	};
+}
+
+export function unsaveRecipes(
+	recipes: Recipe[],
+	recipeIds: Iterable<string>
+): { recipes: Recipe[]; updatedCount: number } {
+	const targetIds = new Set(recipeIds);
+	if (targetIds.size === 0) return { recipes, updatedCount: 0 };
+	let updatedCount = 0;
+	const nextRecipes = recipes.map((item) => {
+		if (!targetIds.has(item.id) || !item.saved) return item;
+		updatedCount += 1;
+		const { sampleSaved: _sampleSaved, ...rest } = item;
+		return { ...rest, saved: false };
+	});
+	if (updatedCount === 0) return { recipes, updatedCount: 0 };
+	return { recipes: nextRecipes, updatedCount };
+}
+
+export function setRecipesHidden(
+	recipes: Recipe[],
+	recipeIds: Iterable<string>,
+	hidden: boolean
+): { recipes: Recipe[]; updatedCount: number } {
+	const targetIds = new Set(recipeIds);
+	if (targetIds.size === 0) return { recipes, updatedCount: 0 };
+	let updatedCount = 0;
+	const nextRecipes = recipes.map((item) => {
+		if (!targetIds.has(item.id) || Boolean(item.hidden) === hidden) return item;
+		updatedCount += 1;
+		return { ...item, hidden };
+	});
+	if (updatedCount === 0) return { recipes, updatedCount: 0 };
+	return { recipes: nextRecipes, updatedCount };
 }
 
 export function toggleRecipeTagFilter(tags: string[], rawTag: string, toggle = true): string[] {
@@ -760,6 +1002,14 @@ export function applySingleRecipeTags(
 	};
 }
 
+function matchesRecipeRatingFilter(rating: number, ratingFilter: RecipeRatingFilter): boolean {
+	if (ratingFilter === 'any') return true;
+	if (ratingFilter === 'unrated') return rating === 0;
+	if (ratingFilter === '3+') return rating >= 3;
+	if (ratingFilter === '4+') return rating >= 4;
+	return rating === 5;
+}
+
 function normalizeActiveFacetFilters(
 	facets: Partial<Pick<RecipeFilterState, 'tags' | 'cuisine'>>
 ): { activeCuisineKey: string; activeTagKeys: string[] } {
@@ -800,14 +1050,39 @@ export function filterRecipes(
 	recipes: Recipe[],
 	view: RecipeView,
 	state: Pick<RecipeFilterState, 'filter' | 'query' | 'showHiddenRecipes'> &
-		Partial<Pick<RecipeFilterState, 'tags' | 'cuisine' | 'hideConflictingRecipes'>>,
+		Partial<
+			Pick<
+				RecipeFilterState,
+				| 'tags'
+				| 'cuisine'
+				| 'hideConflictingRecipes'
+				| 'ratingFilter'
+				| 'maxTime'
+				| 'pantryOnly'
+				| 'presets'
+				| 'cookStatus'
+			>
+		>,
 	options?: {
 		hasConflict?: (recipe: Recipe) => boolean;
 		matchPantry?: (recipes: Recipe[]) => Recipe[];
+		preferences?: Preferences;
+		cookHistory?: RecipeCookHistoryIndex;
 	}
 ): Recipe[] {
 	const search = state.query.trim().toLowerCase();
 	const { activeCuisineKey, activeTagKeys } = normalizeActiveFacetFilters(state);
+	const ratingFilter = state.ratingFilter ?? 'any';
+	const legacyQuickCap = state.filter === QUICK_AND_EASY_FILTER ? QUICK_AND_EASY_MAX_TIME : null;
+	const effectiveMaxTime =
+		state.maxTime != null && legacyQuickCap != null
+			? Math.min(state.maxTime, legacyQuickCap)
+			: (state.maxTime ?? legacyQuickCap);
+	const activePresets = new Set<RecipePresetFilter>(state.presets ?? []);
+	if (isRecipePresetFilter(state.filter)) {
+		activePresets.add(state.filter);
+	}
+	const pantryActive = Boolean(state.pantryOnly) || state.filter === PANTRY_RECIPE_FILTER;
 
 	const matched = visibleRecipesForView(recipes, view, state.showHiddenRecipes).filter((recipe) => {
 		if (search && !matchesRecipeSearch(recipe, search)) {
@@ -816,21 +1091,34 @@ export function filterRecipes(
 		if (!matchesRecipeFacets(recipe, activeCuisineKey, activeTagKeys)) {
 			return false;
 		}
-		if (state.filter === 'Quick & easy' && recipeHandsOnTime(recipe) > 30) return false;
+		if (effectiveMaxTime != null && recipeHandsOnTime(recipe) > effectiveMaxTime) {
+			return false;
+		}
 		if (
-			state.filter === 'Plant-powered' &&
+			ratingFilter !== 'any' &&
+			!matchesRecipeRatingFilter(effectiveRecipeRating(recipe, options?.preferences), ratingFilter)
+		) {
+			return false;
+		}
+		if (
+			activePresets.has('Plant-powered') &&
 			!recipe.tags.some((tag) => /vegetarian|vegan|plant/i.test(tag))
 		) {
 			return false;
 		}
-		if (state.filter === 'Comfort food' && !recipe.tags.some((tag) => /comfort/i.test(tag))) {
+		if (activePresets.has('Comfort food') && !recipe.tags.some((tag) => /comfort/i.test(tag))) {
 			return false;
 		}
 		if (
-			state.filter === 'High protein' &&
+			activePresets.has('High protein') &&
 			(recipe.nutritionStale || recipe.nutrition.protein < 25)
 		) {
 			return false;
+		}
+		if (state.cookStatus === 'cooked') {
+			if ((options?.cookHistory?.get(recipe.id)?.cookCount ?? 0) <= 0) return false;
+		} else if (state.cookStatus === 'never-cooked') {
+			if ((options?.cookHistory?.get(recipe.id)?.cookCount ?? 0) > 0) return false;
 		}
 		if (state.hideConflictingRecipes && options?.hasConflict?.(recipe)) {
 			return false;
@@ -838,14 +1126,14 @@ export function filterRecipes(
 		return true;
 	});
 
-	if (state.filter === PANTRY_RECIPE_FILTER && options?.matchPantry) {
+	if (pantryActive && options?.matchPantry) {
 		const pantryIds = new Set(options.matchPantry(matched).map((item) => item.id));
 		return matched.filter((item) => pantryIds.has(item.id));
 	}
 	return matched;
 }
 
-function effectiveRecipeRating(recipe: Recipe, preferences?: Preferences): number {
+export function effectiveRecipeRating(recipe: Recipe, preferences?: Preferences): number {
 	const value = preferences?.ratings?.[recipe.id] ?? recipe.rating;
 	return typeof value === 'number' && Number.isFinite(value) && value >= 1 && value <= 5
 		? value
@@ -862,25 +1150,32 @@ export function sortRecipes(
 	options?: {
 		preferences?: Preferences;
 		rank?: (items: Recipe[]) => Recipe[];
+		cookHistory?: RecipeCookHistoryIndex;
 	}
 ): Recipe[] {
 	if (sort === 'recommended' && options?.rank) {
 		return options.rank(recipes);
 	}
 	const preferences = options?.preferences;
+	const cookHistory = options?.cookHistory;
 	const checkConflicts = Boolean(preferences && hasActiveDietaryRestrictions(preferences));
 	if ((sort === 'recent' || sort === 'recommended') && !checkConflicts) {
 		return [...recipes];
 	}
-	const indexed = recipes.map((recipe, index) => ({
-		recipe,
-		index,
-		handsOn: sort === 'time' ? recipeHandsOnTime(recipe) : 0,
-		conflict:
-			checkConflicts && preferences && evaluateRecipeConflicts(recipe, preferences).hasConflict
-				? 1
-				: 0
-	}));
+	const indexed = recipes.map((recipe, index) => {
+		const summary = cookHistory?.get(recipe.id);
+		return {
+			recipe,
+			index,
+			handsOn: sort === 'time' ? recipeHandsOnTime(recipe) : 0,
+			cookCount: summary?.cookCount ?? 0,
+			lastCookedTime: summary ? summary.lastCookedTime : null,
+			conflict:
+				checkConflicts && preferences && evaluateRecipeConflicts(recipe, preferences).hasConflict
+					? 1
+					: 0
+		};
+	});
 	if (sort === 'recent' || sort === 'recommended') {
 		return indexed
 			.sort((a, b) => a.conflict - b.conflict || a.index - b.index)
@@ -901,6 +1196,47 @@ export function sortRecipes(
 					a.conflict - b.conflict ||
 					a.handsOn - b.handsOn ||
 					a.recipe.time - b.recipe.time ||
+					compareRecipeTitles(a.recipe, b.recipe) ||
+					a.index - b.index
+			)
+			.map(({ recipe }) => recipe);
+	}
+	if (sort === 'recently-cooked') {
+		return indexed
+			.sort((a, b) => {
+				if (a.conflict !== b.conflict) return a.conflict - b.conflict;
+				const aCooked = a.lastCookedTime !== null ? 0 : 1;
+				const bCooked = b.lastCookedTime !== null ? 0 : 1;
+				if (aCooked !== bCooked) return aCooked - bCooked;
+				if (a.lastCookedTime !== null && b.lastCookedTime !== null) {
+					const diff = b.lastCookedTime - a.lastCookedTime;
+					if (diff !== 0) return diff;
+				}
+				return compareRecipeTitles(a.recipe, b.recipe) || a.index - b.index;
+			})
+			.map(({ recipe }) => recipe);
+	}
+	if (sort === 'longest-since-cooked') {
+		return indexed
+			.sort((a, b) => {
+				if (a.conflict !== b.conflict) return a.conflict - b.conflict;
+				const aNever = a.lastCookedTime === null ? 0 : 1;
+				const bNever = b.lastCookedTime === null ? 0 : 1;
+				if (aNever !== bNever) return aNever - bNever;
+				if (a.lastCookedTime !== null && b.lastCookedTime !== null) {
+					const diff = a.lastCookedTime - b.lastCookedTime;
+					if (diff !== 0) return diff;
+				}
+				return compareRecipeTitles(a.recipe, b.recipe) || a.index - b.index;
+			})
+			.map(({ recipe }) => recipe);
+	}
+	if (sort === 'most-cooked') {
+		return indexed
+			.sort(
+				(a, b) =>
+					a.conflict - b.conflict ||
+					b.cookCount - a.cookCount ||
 					compareRecipeTitles(a.recipe, b.recipe) ||
 					a.index - b.index
 			)

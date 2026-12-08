@@ -15,6 +15,7 @@ test('shared and mobile .flavor-dialog rules reserve scroll-padding-bottom above
 	const rules = parseCssRules(css, { normalizeParenWhitespace: true });
 	const expectedScrollPadding =
 		'calc(5.5rem + env(safe-area-inset-bottom) + var(--toast-clearance, 0px))';
+	const expectedModalTopScrollPadding = 'var(--modal-top-clearance, 0px)';
 
 	const baseDialog = rules.find(
 		(rule) =>
@@ -22,12 +23,14 @@ test('shared and mobile .flavor-dialog rules reserve scroll-padding-bottom above
 	);
 	assert.ok(baseDialog, 'Expected scrollable base .flavor-dialog rule');
 	assert.equal(baseDialog.declarations.get('overflow'), 'auto');
+	assert.equal(baseDialog.declarations.get('scroll-padding-top'), expectedModalTopScrollPadding);
 	assert.equal(baseDialog.declarations.get('scroll-padding-bottom'), expectedScrollPadding);
 
 	const captureDialog = rules.find(
 		(rule) => rule.media === null && rule.selector === '.flavor-dialog.capture-dialog'
 	);
 	assert.ok(captureDialog, 'Expected .flavor-dialog.capture-dialog rule');
+	assert.equal(captureDialog.declarations.get('scroll-padding-top'), expectedModalTopScrollPadding);
 	assert.equal(captureDialog.declarations.get('scroll-padding-bottom'), expectedScrollPadding);
 
 	const mobileDialog = rules.find(
@@ -37,6 +40,7 @@ test('shared and mobile .flavor-dialog rules reserve scroll-padding-bottom above
 			rule.declarations.has('overscroll-behavior')
 	);
 	assert.ok(mobileDialog, 'Expected mobile @media (max-width: 650px) .flavor-dialog rule');
+	assert.equal(mobileDialog.declarations.get('scroll-padding-top'), expectedModalTopScrollPadding);
 	assert.equal(mobileDialog.declarations.get('scroll-padding-bottom'), expectedScrollPadding);
 
 	const shortDialog = rules.find(
@@ -46,12 +50,20 @@ test('shared and mobile .flavor-dialog rules reserve scroll-padding-bottom above
 			rule.declarations.has('overscroll-behavior')
 	);
 	assert.ok(shortDialog, 'Expected short-height @media (max-height: 500px) .flavor-dialog rule');
+	assert.equal(shortDialog.declarations.get('scroll-padding-top'), expectedModalTopScrollPadding);
 	assert.equal(shortDialog.declarations.get('scroll-padding-bottom'), expectedScrollPadding);
 
 	for (const rule of rules) {
 		if (!rule.selector.includes('.flavor-dialog')) continue;
 		if (rule.declarations.has('scroll-padding')) {
 			assert.fail(`Unexpected scroll-padding shorthand override on "${rule.selector}"`);
+		}
+		if (rule.declarations.has('scroll-padding-top')) {
+			assert.equal(
+				rule.declarations.get('scroll-padding-top'),
+				expectedModalTopScrollPadding,
+				`Expected consistent scroll-padding-top on "${rule.selector}"`
+			);
 		}
 		if (rule.declarations.has('scroll-padding-bottom')) {
 			assert.equal(
@@ -99,6 +111,7 @@ test('shared and mobile .flavor-dialog rules reserve scroll-padding-bottom above
 	);
 	assert.ok(recipeDialog, 'Expected base .recipe-dialog rule');
 	assert.equal(recipeDialog.declarations.get('padding-bottom'), 'var(--toast-clearance, 0px)');
+	assert.equal(recipeDialog.declarations.get('scroll-padding-top'), expectedModalTopScrollPadding);
 	assert.equal(
 		recipeDialog.declarations.get('scroll-padding-bottom'),
 		'var(--toast-clearance, 0px)'
@@ -292,21 +305,30 @@ test('html scroll-padding-bottom and .main-content padding-bottom clear fixed .t
 			rule.declarations.has('scroll-padding-bottom')
 	);
 	assert.ok(baseHtml, 'Expected base html rule with scroll-padding-bottom');
-	assert.equal(baseHtml.declarations.get('scroll-padding-top'), '90px');
+	assert.equal(
+		baseHtml.declarations.get('scroll-padding-top'),
+		'calc(var(--topbar-clearance, 90px) + var(--page-voice-clearance, 0px))'
+	);
 	assert.equal(baseHtml.declarations.get('scroll-padding-bottom'), expectedToastClearance);
 
 	const tabletHtml = rules.find(
 		(rule) => rule.media === '@media (max-width: 900px)' && rule.selector === 'html'
 	);
 	assert.ok(tabletHtml, 'Expected @media (max-width: 900px) html rule');
-	assert.equal(tabletHtml.declarations.get('scroll-padding-top'), '77px');
+	assert.equal(
+		tabletHtml.declarations.get('scroll-padding-top'),
+		'calc(var(--topbar-clearance, 77px) + var(--page-voice-clearance, 0px))'
+	);
 	assert.equal(tabletHtml.declarations.has('scroll-padding-bottom'), false);
 
 	const mobileHtml = rules.find(
 		(rule) => rule.media === '@media (max-width: 650px)' && rule.selector === 'html'
 	);
 	assert.ok(mobileHtml, 'Expected @media (max-width: 650px) html rule');
-	assert.equal(mobileHtml.declarations.get('scroll-padding-top'), '74px');
+	assert.equal(
+		mobileHtml.declarations.get('scroll-padding-top'),
+		'calc(var(--topbar-clearance, 74px) + var(--page-voice-clearance, 0px))'
+	);
 	assert.equal(mobileHtml.declarations.has('scroll-padding-block'), false);
 	assert.equal(mobileHtml.declarations.has('scroll-padding-bottom'), false);
 
@@ -319,7 +341,10 @@ test('html scroll-padding-bottom and .main-content padding-bottom clear fixed .t
 		shortLandscapeHtml,
 		'Expected @media (max-height: 500px) and (orientation: landscape) html rule'
 	);
-	assert.equal(shortLandscapeHtml.declarations.get('scroll-padding-top'), '66px');
+	assert.equal(
+		shortLandscapeHtml.declarations.get('scroll-padding-top'),
+		'calc(var(--topbar-clearance, 66px) + var(--page-voice-clearance, 0px))'
+	);
 	assert.equal(shortLandscapeHtml.declarations.has('scroll-padding-bottom'), false);
 
 	for (const rule of rules) {
@@ -497,5 +522,31 @@ test('html scroll-padding-bottom and .main-content padding-bottom clear fixed .t
 		statusRegionSvelte,
 		/<div[\s\S]*?class="toast"[\s\S]*?use:trackToastClearance=\{visibleToast\.message\}/,
 		'Expected div.toast in StatusRegion.svelte to attach use:trackToastClearance for wrapped multi-line toasts'
+	);
+	assert.match(
+		pageSvelte,
+		/<header[\s\S]*?class="topbar"[\s\S]*?use:trackStickyTopClearance=\{\{[\s\S]*?property:\s*'--topbar-clearance'[\s\S]*?heightProperty:\s*'--topbar-height'/,
+		'Expected header.topbar in +page.svelte to attach use:trackStickyTopClearance for --topbar-clearance and --topbar-height'
+	);
+	const voiceBannerSvelte = readFileSync('src/lib/components/VoiceSessionBanner.svelte', 'utf8');
+	assert.match(
+		voiceBannerSvelte,
+		/class="voice-session"[\s\S]*?use:trackStickyTopClearance=\{voiceClearanceOptions\}/,
+		'Expected recording .voice-session in VoiceSessionBanner.svelte to attach use:trackStickyTopClearance'
+	);
+	assert.match(
+		voiceBannerSvelte,
+		/class="voice-session voice-recovery"[\s\S]*?use:trackStickyTopClearance=\{voiceClearanceOptions\}/,
+		'Expected recovery .voice-session in VoiceSessionBanner.svelte to attach use:trackStickyTopClearance'
+	);
+	assert.match(
+		voiceBannerSvelte,
+		/\.voice-session\s*\{[\s\S]*?top:\s*var\(--topbar-height,\s*0px\);/,
+		'Expected page-level .voice-session to offset sticky top by var(--topbar-height, 0px)'
+	);
+	assert.match(
+		voiceBannerSvelte,
+		/:global\(\[data-modal-dialog\]\)\s*\.voice-session\s*\{[\s\S]*?top:\s*0;/,
+		'Expected modal-level .voice-session to keep sticky top: 0 inside [data-modal-dialog]'
 	);
 });
