@@ -1036,16 +1036,24 @@
 		border: 1px solid var(--line);
 		font-size: 14px;
 	}
+	.nutrition-diff-row > b {
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
 	.nutrition-diff-values {
+		min-width: 0;
 		color: var(--ink);
 		font-variant-numeric: tabular-nums;
-		white-space: nowrap;
+		white-space: normal;
+		overflow-wrap: anywhere;
 	}
 	.nutrition-diff-delta {
+		min-width: 0;
 		color: var(--muted);
 		font-size: 13px;
 		font-variant-numeric: tabular-nums;
-		white-space: nowrap;
+		white-space: normal;
+		overflow-wrap: anywhere;
 		text-align: right;
 	}
 	.nutrition-diff-actions {
@@ -1087,6 +1095,19 @@
 		flex: 0 0 auto;
 	}
 	@media (max-width: 650px) {
+		.nutrition-diff-row {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: baseline;
+			justify-content: space-between;
+			gap: 4px 10px;
+		}
+		.nutrition-diff-row > b {
+			flex: 1 0 100%;
+		}
+		.nutrition-diff-delta {
+			text-align: left;
+		}
 		.nutrition-cancel-button {
 			flex: 1 1 100%;
 		}
