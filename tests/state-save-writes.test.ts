@@ -17,6 +17,8 @@ const stateRoute = await import('../src/routes/api/state/+server.ts');
 const { handle } = await import('../src/hooks.server.ts');
 const { applyRecipeRating } = await import('../src/lib/recipe-detail.ts');
 const { syncPendingKitchenJournal } = await import('../src/lib/offline-sync.ts');
+const { appStateSchema, preferencesSchema, validateKitchenState, validateKitchenStateInPlace } =
+	await import('../src/lib/state-schema.ts');
 
 const appOrigin = 'https://kitchen.example.test';
 
@@ -676,4 +678,153 @@ test('PUT /api/state persists restock baselines, shopping categories, and scoped
 	const loaded = backend.getState(user)!;
 	assert.deepEqual(loaded.pantry, payload.pantry);
 	assert.deepEqual(loaded.shopping, payload.shopping);
+});
+
+test('PUT /api/state validates once in place, skips preferences re-parse and pre-412 serialization, and preserves 400-before-412 precedence', async () => {
+	const { user } = await backend.registerUser(
+		'Prevalidated Chef',
+		'prevalidated-chef@example.test',
+		'a very secure prevalidated password'
+	);
+	const initialState = backend.getState(user)!;
+	let etag = backend.getStateEtag(user);
+
+	// 1. validateKitchenStateInPlace returns canonical objects without cloning, while validateKitchenState clones.
+	const canonicalInput = structuredClone(initialState);
+	assert.equal(validateKitchenStateInPlace(canonicalInput), canonicalInput);
+	const clonedOutput = validateKitchenState(canonicalInput);
+	assert.ok(clonedOutput);
+	assert.notEqual(clonedOutput, canonicalInput);
+
+	// 2. Normal PUT /api/state validates appStateSchema once and skips preferencesSchema.safeParse.
+	const nextState = structuredClone(initialState);
+	nextState.preferences.dark = !initialState.preferences.dark;
+	const originalAppSafeParse = appStateSchema.safeParse;
+	const originalPrefsSafeParse = preferencesSchema.safeParse;
+	let appSafeParseCalls = 0;
+	let prefsSafeParseCalls = 0;
+	appStateSchema.safeParse = ((...args: Parameters<typeof originalAppSafeParse>) => {
+		appSafeParseCalls += 1;
+		return originalAppSafeParse.apply(appStateSchema, args);
+	}) as typeof appStateSchema.safeParse;
+	preferencesSchema.safeParse = ((...args: Parameters<typeof originalPrefsSafeParse>) => {
+		prefsSafeParseCalls += 1;
+		return originalPrefsSafeParse.apply(preferencesSchema, args);
+	}) as typeof preferencesSchema.safeParse;
+	try {
+		const { result: okRes, prepared } = await countPreparedStatements(() =>
+			putStateDirect(user, nextState, { ifMatch: etag })
+		);
+		assert.equal(okRes.status, 200);
+		assert.equal(prepared.length, 3);
+		assert.equal(appSafeParseCalls, 1, 'normal PUT /api/state must validate state only once');
+		assert.equal(
+			prefsSafeParseCalls,
+			0,
+			'normal PUT /api/state must skip redundant preferencesSchema.safeParse'
+		);
+		etag = okRes.headers.get('etag')!;
+	} finally {
+		appStateSchema.safeParse = originalAppSafeParse;
+		preferencesSchema.safeParse = originalPrefsSafeParse;
+	}
+
+	// 3. Invalid body.state with stale or missing If-Match returns HTTP 400 before touching SQLite.
+	const invalidState = {
+		...structuredClone(nextState),
+		pantry: 'not-an-array'
+	} as unknown as AppState;
+	for (const headers of [{ ifMatch: '"stale-etag"' }, {}]) {
+		const { result: badRes, prepared } = await countPreparedStatements(() =>
+			putStateDirect(user, invalidState, headers)
+		);
+		assert.equal(badRes.status, 400);
+		assert.equal(prepared.length, 0, 'invalid state must fail 400 before opening a DB transaction');
+	}
+
+	// 4. Valid body.state with stale If-Match returns HTTP 412 without mapping sharedRecipes or calling JSON.stringify on state.
+	const conflictState = structuredClone(nextState);
+	conflictState.preferences.maxTime = 60;
+	const conflictRequestBody = JSON.stringify({ state: conflictState });
+	const originalJsonStringify = JSON.stringify;
+	const originalAppSafeParse2 = appStateSchema.safeParse;
+	const originalPrefsSafeParse2 = preferencesSchema.safeParse;
+	let conflictAppCalls = 0;
+	let conflictPrefsCalls = 0;
+	let kitchenStringifyCalls = 0;
+	appStateSchema.safeParse = ((...args: Parameters<typeof originalAppSafeParse2>) => {
+		conflictAppCalls += 1;
+		return originalAppSafeParse2.apply(appStateSchema, args);
+	}) as typeof appStateSchema.safeParse;
+	preferencesSchema.safeParse = ((...args: Parameters<typeof originalPrefsSafeParse2>) => {
+		conflictPrefsCalls += 1;
+		return originalPrefsSafeParse2.apply(preferencesSchema, args);
+	}) as typeof preferencesSchema.safeParse;
+	JSON.stringify = ((value: unknown, ...rest: unknown[]) => {
+		if (value && typeof value === 'object' && ('recipes' in value || 'diet' in value)) {
+			kitchenStringifyCalls += 1;
+		}
+		return originalJsonStringify(value, ...(rest as [never, never]));
+	}) as typeof JSON.stringify;
+	try {
+		const { result: conflictRes, prepared } = await countPreparedStatements(() =>
+			stateRoute.PUT({
+				locals: { user },
+				request: new Request(`${appOrigin}/api/state`, {
+					method: 'PUT',
+					headers: {
+						origin: appOrigin,
+						'content-type': 'application/json',
+						'if-match': '"stale-etag"'
+					},
+					body: conflictRequestBody
+				})
+			} as never)
+		);
+		assert.equal(conflictRes.status, 412);
+		assert.equal(prepared.length, 1, 'stale 412 conflict must only run readStateVersions');
+		assert.equal(conflictAppCalls, 1, 'stale 412 conflict must validate state only once');
+		assert.equal(conflictPrefsCalls, 0, 'stale 412 conflict must skip preferencesSchema.safeParse');
+		assert.equal(
+			kitchenStringifyCalls,
+			0,
+			'stale 412 conflict must skip JSON.stringify of shared and personal payloads'
+		);
+	} finally {
+		JSON.stringify = originalJsonStringify;
+		appStateSchema.safeParse = originalAppSafeParse2;
+		preferencesSchema.safeParse = originalPrefsSafeParse2;
+	}
+
+	// 5. Single-use prevalidated token: mutating and re-saving the same object re-validates on the second call.
+	const reusable = structuredClone(nextState);
+	const prevalidated = backend.validateAppStateForSave(reusable);
+	assert.equal(prevalidated, reusable);
+	const firstDirect = backend.saveStateWithEtag(user, prevalidated!, {
+		ifMatch: etag,
+		ifNoneMatch: null
+	});
+	etag = firstDirect.etag;
+
+	const originalAppSafeParse3 = appStateSchema.safeParse;
+	let secondSaveAppCalls = 0;
+	appStateSchema.safeParse = ((...args: Parameters<typeof originalAppSafeParse3>) => {
+		secondSaveAppCalls += 1;
+		return originalAppSafeParse3.apply(appStateSchema, args);
+	}) as typeof appStateSchema.safeParse;
+	try {
+		prevalidated!.preferences.theme = '  cerberus  ';
+		const secondDirect = backend.saveStateWithEtag(user, prevalidated!, {
+			ifMatch: etag,
+			ifNoneMatch: null
+		});
+		assert.equal(
+			secondSaveAppCalls,
+			1,
+			'reusing an already-consumed prevalidated object must re-validate on subsequent save'
+		);
+		assert.equal(secondDirect.state.preferences.theme, 'cerberus');
+	} finally {
+		appStateSchema.safeParse = originalAppSafeParse3;
+	}
 });
