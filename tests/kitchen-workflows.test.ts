@@ -37,6 +37,7 @@ import {
 	addDaysToCalendarKey,
 	addPantryItems,
 	affectedMealPlanScopes,
+	applyShoppingAttributionCheckedState,
 	backfillSampleData,
 	canonicalizePantryCategory,
 	canReopenMeal,
@@ -57,6 +58,7 @@ import {
 	deleteRecipe,
 	deleteShoppingItem,
 	deriveShoppingItemAttribution,
+	deriveShoppingItemBaseAttribution,
 	expiryStatus,
 	extractIngredientCategoryTag,
 	filterPantryItems,
@@ -114,6 +116,7 @@ import {
 	type ShoppingDishLink,
 	type ShoppingFilter,
 	type ShoppingItemAttribution,
+	type ShoppingSort,
 	type ShoppingSourceScopeOption
 } from '../src/lib/kitchen-workflows.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
@@ -11969,4 +11972,312 @@ test('sortShoppingItems supports unpurchased-first, case-insensitive name, raw o
 		}).map((item) => item.id),
 		['z-open', 'a-checked', 'm-checked', 'b-open']
 	);
+});
+
+test('createShoppingAttributionIndex scans completed meals once across 12 scopes and base attribution + checked suppression matches deriveShoppingItemAttribution byte-for-byte', () => {
+	const recipes = [
+		recipe({
+			id: 'r-pasta',
+			title: 'Lemon Pasta',
+			ingredients: [
+				{ name: 'lemon', quantity: 2, unit: 'each', note: 'zested and juiced' },
+				{ name: 'butter', quantity: 2, unit: 'tbsp', note: 'unsalted' }
+			]
+		}),
+		recipe({
+			id: 'r-soup',
+			title: 'Herb Soup',
+			ingredients: [
+				{ name: 'butter', quantity: 1, unit: 'tbsp', note: 'softened' },
+				{ name: 'broth', quantity: 4, unit: 'cup' }
+			]
+		})
+	];
+	const recipesById = new Map(recipes.map((entry) => [entry.id, entry]));
+
+	// 1,000 meals: 900 completed historical meals (instrumented with getter) + 100 active meals across 12 week scopes
+	let completedAtReads = 0;
+	const meals: Meal[] = [];
+	for (let i = 0; i < 900; i += 1) {
+		const month = String((i % 11) + 1).padStart(2, '0');
+		const day = String((i % 28) + 1).padStart(2, '0');
+		const completedMeal: Meal = {
+			id: `m-done-${i}`,
+			date: `2025-${month}-${day}`,
+			slot: 'Dinner',
+			recipeId: recipes[i % recipes.length]!.id,
+			servings: 2
+		};
+		Object.defineProperty(completedMeal, 'completedAt', {
+			enumerable: true,
+			get() {
+				completedAtReads += 1;
+				return `2025-${month}-${day}T19:00:00Z`;
+			}
+		});
+		meals.push(completedMeal);
+	}
+	const scopes: string[] = [];
+	for (let w = 0; w < 12; w += 1) {
+		const d = new Date(Date.UTC(2026, 0, 5 + w * 7, 12, 0, 0));
+		scopes.push(`week:${d.toISOString().slice(0, 10)}`);
+	}
+	for (let i = 0; i < 100; i += 1) {
+		const scopeIdx = i % scopes.length;
+		const d = new Date(Date.UTC(2026, 0, 5 + scopeIdx * 7 + (i % 7), 12, 0, 0));
+		meals.push({
+			id: `m-active-${i}`,
+			date: d.toISOString().slice(0, 10),
+			slot: 'Dinner',
+			recipeId: recipes[i % recipes.length]!.id,
+			servings: 2
+		});
+	}
+
+	let checkedReads = 0;
+	const shoppingItems: ShoppingItem[] = scopes.map((scopeKey, idx) => {
+		const item = shopping(`s-wk-${idx}`, 'butter', 3, 'tbsp', idx % 2 === 0, scopeKey);
+		Object.defineProperty(item, 'checked', {
+			enumerable: true,
+			get() {
+				checkedReads += 1;
+				return idx % 2 === 0;
+			}
+		});
+		return item;
+	});
+	shoppingItems.push(
+		shopping('s-rec-open', 'lemon', 2, 'each', false, 'recipe:r-pasta'),
+		shopping('s-rec-done', 'lemon', 2, 'each', true, 'recipe:r-pasta'),
+		shopping('s-rec-missing', 'salt', 1, 'tsp', false, 'recipe:missing'),
+		shopping('s-manual', 'milk', 1, 'L', false),
+		shopping('s-invalid-scope', 'oil', 1, 'tbsp', false, 'week:invalid')
+	);
+
+	const index = createShoppingAttributionIndex(shoppingItems, recipesById, meals);
+	assert.equal(index.size, 13);
+	// Completed meals were scanned exactly once (900 reads), not 12 times (10,800 reads)
+	assert.equal(completedAtReads, 900);
+	// createShoppingAttributionIndex never reads item.checked
+	assert.equal(checkedReads, 0);
+
+	// Base attribution + applyShoppingAttributionCheckedState matches deriveShoppingItemAttribution byte-for-byte
+	for (const item of shoppingItems) {
+		for (const checked of [false, true]) {
+			const candidate = { ...item, checked };
+			const expected = deriveShoppingItemAttribution(candidate, recipesById, meals, index);
+			const base = deriveShoppingItemBaseAttribution(candidate, recipesById, meals, index);
+			const actual = applyShoppingAttributionCheckedState(base, checked);
+			assert.deepEqual(actual, expected);
+			assert.equal('qualifier' in actual, 'qualifier' in expected);
+		}
+	}
+});
+
+test('+page.svelte toggling item.checked does not recompute shoppingAttributionIndex, base attribution, static row labels, or note labels', async () => {
+	const hookedSource = injectScriptHook(
+		readRepoFile('src/routes/+page.svelte'),
+		`
+	(globalThis as any).__onTogglePerfInit?.({
+		get kitchen() { return kitchen; },
+		set kitchen(value: AppState) { kitchen = value; },
+		get shoppingFilter() { return shoppingFilter; },
+		set shoppingFilter(value: ShoppingFilter) { shoppingFilter = value; },
+		get shoppingSort() { return shoppingSort; },
+		set shoppingSort(value: ShoppingSort) { shoppingSort = value; },
+		get shoppingAttributionIndex() { return shoppingAttributionIndex; },
+		get shoppingStaticRowLabelMap() { return shoppingStaticRowLabelMap; },
+		get shoppingCheckLabelMap() { return shoppingCheckLabelMap; },
+		get shoppingNoteLabelMap() { return shoppingNoteLabelMap; },
+		get visibleShoppingRows() { return visibleShoppingRows; },
+		toggleShoppingChecked
+	});
+`,
+		'src/routes/+page.svelte'
+	);
+	const clientScriptJs = compileSvelteClientScript(hookedSource, 'src/routes/+page.svelte');
+	const workflowsMod = await import('../src/lib/kitchen-workflows.ts');
+	const ariaMod = await import('../src/lib/aria-labels.ts');
+
+	const counts = {
+		createIndex: 0,
+		baseAttribution: 0,
+		staticRowLabels: 0,
+		noteLabels: 0,
+		resolveCheckLabels: 0
+	};
+
+	const modMap = createPageModulePreset({
+		svelte,
+		'svelte/animate': svelteAnimate,
+		'#lib/motion.ts': { ...defaultMotionStub, prefersReducedMotion: () => true },
+		'#lib/kitchen-workflows.ts': {
+			...workflowsMod,
+			createShoppingAttributionIndex: (
+				...args: Parameters<typeof workflowsMod.createShoppingAttributionIndex>
+			) => {
+				counts.createIndex += 1;
+				return workflowsMod.createShoppingAttributionIndex(...args);
+			},
+			deriveShoppingItemBaseAttribution: (
+				...args: Parameters<typeof workflowsMod.deriveShoppingItemBaseAttribution>
+			) => {
+				counts.baseAttribution += 1;
+				return workflowsMod.deriveShoppingItemBaseAttribution(...args);
+			}
+		},
+		'#lib/aria-labels.ts': {
+			...ariaMod,
+			shoppingStaticRowLabels: (...args: Parameters<typeof ariaMod.shoppingStaticRowLabels>) => {
+				counts.staticRowLabels += 1;
+				return ariaMod.shoppingStaticRowLabels(...args);
+			},
+			shoppingNoteLabels: (...args: Parameters<typeof ariaMod.shoppingNoteLabels>) => {
+				counts.noteLabels += 1;
+				return ariaMod.shoppingNoteLabels(...args);
+			},
+			resolveShoppingCheckLabels: (
+				...args: Parameters<typeof ariaMod.resolveShoppingCheckLabels>
+			) => {
+				counts.resolveCheckLabels += 1;
+				return ariaMod.resolveShoppingCheckLabels(...args);
+			}
+		}
+	});
+
+	type TogglePerfApi = {
+		kitchen: AppState;
+		shoppingFilter: ShoppingFilter;
+		shoppingSort: ShoppingSort;
+		readonly shoppingAttributionIndex: ReturnType<
+			typeof workflowsMod.createShoppingAttributionIndex
+		>;
+		readonly shoppingStaticRowLabelMap: ReturnType<typeof ariaMod.shoppingStaticRowLabels>;
+		readonly shoppingCheckLabelMap: ReturnType<typeof ariaMod.resolveShoppingCheckLabels>;
+		readonly shoppingNoteLabelMap: ReturnType<typeof ariaMod.shoppingNoteLabels>;
+		readonly visibleShoppingRows: Array<{
+			item: ShoppingItem;
+			attribution: ReturnType<typeof workflowsMod.deriveShoppingItemAttribution>;
+			dishes: Array<{ id: string; title: string; ariaLabel: string }>;
+		}>;
+		toggleShoppingChecked: (item: ShoppingItem) => void;
+	};
+
+	let api!: TogglePerfApi;
+	const Component = loadSvelteClientComponent(clientScriptJs, {
+		allowlist: modMap,
+		globals: {
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			Promise,
+			URL,
+			Response,
+			Request,
+			AbortController,
+			AbortSignal,
+			crypto,
+			console,
+			setTimeout,
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			structuredClone,
+			__onTogglePerfInit: (exposed: TogglePerfApi) => {
+				api = exposed;
+			},
+			localStorage: makeMemoryStorage(),
+			sessionStorage: makeMemoryStorage(),
+			window: { location: { assign: () => {}, reload: () => {} } },
+			navigator: { onLine: true },
+			fetch: async () => new Response(JSON.stringify({}), { status: 200 })
+		},
+		label: 'shopping toggle perf client'
+	});
+
+	const cleanup = svelteClient.effect_root(() => {
+		Component({}, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+	});
+
+	try {
+		const pasta = recipe({
+			id: 'r-pasta',
+			title: 'Lemon Pasta',
+			ingredients: [{ name: 'butter', quantity: 2, unit: 'tbsp', note: 'unsalted' }]
+		});
+		api.kitchen = {
+			...api.kitchen,
+			recipes: [pasta],
+			meals: [{ id: 'm-1', date: '2026-12-08', slot: 'Dinner', recipeId: pasta.id, servings: 2 }],
+			shopping: [
+				shopping('s-1', 'butter', 2, 'tbsp', false, 'week:2026-12-07'),
+				shopping('s-2', 'butter', 2, 'tbsp', false, 'week:2026-12-07'),
+				shopping('s-3', 'milk', 1, 'L', false)
+			]
+		};
+		api.shoppingFilter = 'all';
+		api.shoppingSort = 'order';
+
+		// Prime all derived computations
+		const initialIndex = api.shoppingAttributionIndex;
+		const initialStatic = api.shoppingStaticRowLabelMap;
+		const initialNotes = api.shoppingNoteLabelMap;
+		assert.equal(api.visibleShoppingRows.length, 3);
+		assert.equal(
+			api.shoppingCheckLabelMap.get('s-2'),
+			'Mark butter purchased, Meal plan · Dec 7 to 13, 2 tbsp (2)'
+		);
+		assert.equal(api.visibleShoppingRows[1]?.dishes[0]?.ariaLabel, 'Lemon Pasta, for butter (2)');
+
+		const baseline = { ...counts };
+
+		// Toggle first duplicate in 'all' view ('order' sort)
+		api.toggleShoppingChecked(api.kitchen.shopping[0]!);
+
+		// Re-read all derived values
+		assert.equal(api.shoppingAttributionIndex, initialIndex);
+		assert.equal(api.shoppingStaticRowLabelMap, initialStatic);
+		assert.equal(api.shoppingNoteLabelMap, initialNotes);
+		assert.equal(
+			api.shoppingCheckLabelMap.get('s-1'),
+			'Mark butter needed, Meal plan · Dec 7 to 13, 2 tbsp'
+		);
+		assert.equal(
+			api.shoppingCheckLabelMap.get('s-2'),
+			'Mark butter purchased, Meal plan · Dec 7 to 13, 2 tbsp'
+		);
+		// Checked meal-plan row drops dishes & qualifier; surviving duplicate dish ordinal updates
+		assert.equal(api.visibleShoppingRows[0]?.dishes.length, 0);
+		assert.equal('qualifier' in api.visibleShoppingRows[0]!.attribution, false);
+		assert.equal(api.visibleShoppingRows[1]?.dishes[0]?.ariaLabel, 'Lemon Pasta, for butter');
+
+		assert.equal(counts.createIndex, baseline.createIndex);
+		assert.equal(counts.baseAttribution, baseline.baseAttribution);
+		assert.equal(counts.staticRowLabels, baseline.staticRowLabels);
+		assert.equal(counts.noteLabels, baseline.noteLabels);
+		assert.equal(counts.resolveCheckLabels, baseline.resolveCheckLabels + 1);
+
+		// Toggle in 'unpurchased' view: attribution index and base attribution still do not recompute
+		api.shoppingFilter = 'unpurchased';
+		assert.equal(api.visibleShoppingRows.length, 2);
+		const unpurchasedBaseline = { ...counts };
+		api.toggleShoppingChecked(api.kitchen.shopping[1]!);
+		assert.equal(api.visibleShoppingRows.length, 1);
+		assert.equal(api.shoppingAttributionIndex, initialIndex);
+		assert.equal(counts.createIndex, unpurchasedBaseline.createIndex);
+		assert.equal(counts.baseAttribution, unpurchasedBaseline.baseAttribution);
+	} finally {
+		cleanup();
+	}
 });

@@ -1750,16 +1750,13 @@ function buildRecipeScopeBucketMap(
 	return byBucket;
 }
 
-function buildMealPlanScopeBucketMap(
-	scope: MealPlanScope,
-	recipesById: ReadonlyMap<
-		string,
-		Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
-	>,
-	meals: readonly Meal[]
-): Map<string, ShoppingAttributionBucket> {
-	const activeMeals: Array<{ meal: Meal & { recipeId: string; servings: number }; index: number }> =
-		[];
+type IndexedActiveRecipeMeal = {
+	meal: Meal & { recipeId: string; servings: number };
+	index: number;
+};
+
+function collectActiveRecipeMeals(meals: readonly Meal[]): IndexedActiveRecipeMeal[] {
+	const activeMeals: IndexedActiveRecipeMeal[] = [];
 	for (let index = 0; index < meals.length; index += 1) {
 		const meal = meals[index];
 		if (
@@ -1767,8 +1764,7 @@ function buildMealPlanScopeBucketMap(
 			!meal.recipeId ||
 			typeof meal.servings !== 'number' ||
 			!Number.isFinite(meal.servings) ||
-			!(meal.servings > 0) ||
-			!scopeCoversDate(scope, meal.date)
+			!(meal.servings > 0)
 		) {
 			continue;
 		}
@@ -1777,9 +1773,27 @@ function buildMealPlanScopeBucketMap(
 			index
 		});
 	}
-	if (activeMeals.length === 0) return new Map();
-
 	activeMeals.sort((a, b) => a.meal.date.localeCompare(b.meal.date) || a.index - b.index);
+	return activeMeals;
+}
+
+function buildMealPlanScopeBucketMap(
+	scope: MealPlanScope,
+	recipesById: ReadonlyMap<
+		string,
+		Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
+	>,
+	meals: readonly Meal[],
+	preFilteredActiveMeals?: readonly IndexedActiveRecipeMeal[]
+): Map<string, ShoppingAttributionBucket> {
+	const candidates = preFilteredActiveMeals ?? collectActiveRecipeMeals(meals);
+	const activeMeals: IndexedActiveRecipeMeal[] = [];
+	for (let index = 0; index < candidates.length; index += 1) {
+		const entry = candidates[index]!;
+		if (!scopeCoversDate(scope, entry.meal.date)) continue;
+		activeMeals.push(entry);
+	}
+	if (activeMeals.length === 0) return new Map();
 
 	const servingsByRecipeId = new Map<string, number | null>();
 	const mealIdByRecipeId = new Map<string, string | null>();
@@ -1845,9 +1859,9 @@ function buildMealPlanScopeBucketMap(
 	return byBucket;
 }
 
-/** Pre-index recipe and meal-plan buckets across checked and unchecked rows so attribution and search run in O(1) per row. */
+/** Pre-index recipe and meal-plan buckets across all distinct source scopes so attribution and search run in O(1) per row without depending on checked state. */
 export function createShoppingAttributionIndex(
-	shopping: readonly Pick<ShoppingItem, 'checked' | 'sourceKey'>[],
+	shopping: readonly Pick<ShoppingItem, 'sourceKey'>[],
 	recipesById: ReadonlyMap<
 		string,
 		Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
@@ -1855,6 +1869,7 @@ export function createShoppingAttributionIndex(
 	meals: readonly Meal[]
 ): ShoppingAttributionIndex {
 	const index = new Map<string, ReadonlyMap<string, ShoppingAttributionBucket>>();
+	let activeRecipeMeals: IndexedActiveRecipeMeal[] | undefined;
 	for (const item of shopping) {
 		if (!item.sourceKey) continue;
 		if (item.sourceKey.startsWith('recipe:')) {
@@ -1867,20 +1882,24 @@ export function createShoppingAttributionIndex(
 		}
 		const scope = parseMealPlanScope(item.sourceKey);
 		if (!scope || index.has(scope.sourceKey)) continue;
-		index.set(scope.sourceKey, buildMealPlanScopeBucketMap(scope, recipesById, meals));
+		activeRecipeMeals ??= collectActiveRecipeMeals(meals);
+		index.set(
+			scope.sourceKey,
+			buildMealPlanScopeBucketMap(scope, recipesById, meals, activeRecipeMeals)
+		);
 	}
 	return index;
 }
 
-/** Derive render-time recipe or meal-plan dish attribution and live recipe qualifiers without schema changes. */
-export function deriveShoppingItemAttribution(
-	item: Pick<ShoppingItem, 'name' | 'quantity' | 'unit' | 'checked' | 'sourceKey'>,
+function deriveShoppingItemBaseAttributionInternal(
+	item: Pick<ShoppingItem, 'name' | 'quantity' | 'unit' | 'sourceKey'>,
 	recipesById: ReadonlyMap<
 		string,
 		Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
 	>,
 	meals: readonly Meal[],
-	index?: ShoppingAttributionIndex
+	index: ShoppingAttributionIndex | undefined,
+	skipBucketLookup: boolean
 ): ShoppingItemAttribution {
 	const sourceKey = item.sourceKey;
 	if (!sourceKey) {
@@ -1892,7 +1911,7 @@ export function deriveShoppingItemAttribution(
 			const title = recipe.title.trim() || 'Recipe';
 			let qualifier: string | undefined;
 			if (
-				!item.checked &&
+				!skipBucketLookup &&
 				item.name.trim() &&
 				Number.isFinite(item.quantity) &&
 				item.quantity > 0
@@ -1918,7 +1937,7 @@ export function deriveShoppingItemAttribution(
 		const dateLabel = formatMealPlanScopeDateLabel(scope);
 		const fallbackLabel = `Meal plan · ${dateLabel}`;
 		if (
-			item.checked ||
+			skipBucketLookup ||
 			!item.name.trim() ||
 			!Number.isFinite(item.quantity) ||
 			!(item.quantity > 0)
@@ -1971,6 +1990,61 @@ export function deriveShoppingItemAttribution(
 		};
 	}
 	return { kind: 'manual', label: 'Added by you', dishes: [] };
+}
+
+/** Derive checked-invariant base attribution (parsed scope, date label, dishes, and qualifier) so checked toggles can reuse bucket lookups. */
+export function deriveShoppingItemBaseAttribution(
+	item: Pick<ShoppingItem, 'name' | 'quantity' | 'unit' | 'sourceKey'>,
+	recipesById: ReadonlyMap<
+		string,
+		Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
+	>,
+	meals: readonly Meal[],
+	index?: ShoppingAttributionIndex
+): ShoppingItemAttribution {
+	return deriveShoppingItemBaseAttributionInternal(item, recipesById, meals, index, false);
+}
+
+/** Apply checked-state suppression to a cached base shopping attribution without reparsing scopes or formatting dates. */
+export function applyShoppingAttributionCheckedState(
+	base: ShoppingItemAttribution,
+	checked: boolean
+): ShoppingItemAttribution {
+	if (!checked || base.kind === 'manual') return base;
+	if (base.kind === 'recipe') {
+		if (!base.qualifier) return base;
+		return {
+			kind: 'recipe',
+			sourceKey: base.sourceKey,
+			label: base.label,
+			dishes: base.dishes
+		};
+	}
+	if (base.dishes.length === 0 && !base.qualifier) return base;
+	return {
+		kind: 'meal-plan',
+		sourceKey: base.sourceKey,
+		scopeKind: base.scopeKind,
+		dateLabel: base.dateLabel,
+		label: base.dateLabel ? `Meal plan · ${base.dateLabel}` : 'Meal plan',
+		dishes: []
+	};
+}
+
+/** Derive render-time recipe or meal-plan dish attribution and live recipe qualifiers without schema changes. */
+export function deriveShoppingItemAttribution(
+	item: Pick<ShoppingItem, 'name' | 'quantity' | 'unit' | 'checked' | 'sourceKey'>,
+	recipesById: ReadonlyMap<
+		string,
+		Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
+	>,
+	meals: readonly Meal[],
+	index?: ShoppingAttributionIndex
+): ShoppingItemAttribution {
+	return applyShoppingAttributionCheckedState(
+		deriveShoppingItemBaseAttributionInternal(item, recipesById, meals, index, item.checked),
+		item.checked
+	);
 }
 
 /** Build compact source-scope selector options from the active shopping list and live recipe map. */
@@ -2117,13 +2191,7 @@ export function formatShoppingExportText(
 	const meals = options?.meals ?? [];
 	const attributionIndex =
 		options?.attributionIndex ??
-		(recipesById
-			? createShoppingAttributionIndex(
-					items.map((item) => ({ checked: item.checked, sourceKey: item.sourceKey })),
-					recipesById,
-					meals
-				)
-			: undefined);
+		(recipesById ? createShoppingAttributionIndex(items, recipesById, meals) : undefined);
 	return items
 		.map((item) => {
 			const base = `${item.checked ? '✓' : '☐'} ${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''} ${item.name}`;

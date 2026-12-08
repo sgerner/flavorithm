@@ -22,18 +22,22 @@
 	import {
 		createLabelDisambiguator,
 		prefixSafeLabel,
+		prepareShoppingCheckLabels,
+		resolveShoppingCheckLabels,
 		shoppingNoteLabels,
-		shoppingRowLabels,
+		shoppingStaticRowLabels,
 		type ShoppingNoteLabels,
-		type ShoppingRowLabels
+		type ShoppingRowLabels,
+		type ShoppingStaticRowLabels
 	} from '#lib/aria-labels.ts';
 	import { formatRecipeQuantity } from '#lib/domain.ts';
 	import {
+		applyShoppingAttributionCheckedState,
 		countRemainingShoppingItems,
 		createShoppingAttributionIndex,
 		deleteShoppingItem,
 		deriveMealPlanScopeBarState,
-		deriveShoppingItemAttribution,
+		deriveShoppingItemBaseAttribution,
 		filterShoppingItems,
 		MAX_SHOPPING_RANGE_DAYS,
 		normalizeShoppingItem,
@@ -44,6 +48,7 @@
 		sortShoppingItems,
 		validateShoppingDateRange,
 		type MealPlanScopeBarState,
+		type ShoppingAttributionIndex,
 		type ShoppingDishLink,
 		type ShoppingFilter,
 		type ShoppingItemAttribution,
@@ -88,7 +93,10 @@
 		sourceOptions = [],
 		activeSourceOption,
 		rowLabels: rowLabelsInput,
+		staticRowLabels: staticRowLabelsInput,
+		checkLabels: checkLabelsInput,
 		noteLabels: noteLabelsInput,
+		attributionIndex: attributionIndexInput,
 		visibleShoppingRows,
 		scopedShoppingItems,
 		scopedRemainingCount: scopedRemainingCountInput,
@@ -151,7 +159,10 @@
 		sourceOptions?: ShoppingSourceScopeOption[];
 		activeSourceOption?: ShoppingSourceScopeOption;
 		rowLabels?: ReadonlyMap<string, ShoppingRowLabels>;
+		staticRowLabels?: ReadonlyMap<string, ShoppingStaticRowLabels>;
+		checkLabels?: ReadonlyMap<string, string>;
 		noteLabels?: ReadonlyMap<string, ShoppingNoteLabels>;
+		attributionIndex?: ShoppingAttributionIndex;
 		visibleShoppingRows?: Array<{
 			item: AppState['shopping'][number];
 			attribution: ShoppingItemAttribution;
@@ -219,7 +230,8 @@
 	);
 	let recipesById = $derived(new Map(kitchen.recipes.map((recipe) => [recipe.id, recipe])));
 	let attributionIndex = $derived(
-		createShoppingAttributionIndex(kitchen.shopping, recipesById, kitchen.meals)
+		attributionIndexInput ??
+			createShoppingAttributionIndex(kitchen.shopping, recipesById, kitchen.meals)
 	);
 	let activePinnedIds = $derived([editingShoppingId, editingShoppingNoteId].filter(Boolean));
 	let hasShoppingQuery = $derived(shoppingQuery.trim().length > 0);
@@ -239,50 +251,87 @@
 	let visibleShopping = $derived(
 		visibleShoppingRows ? visibleShoppingRows.map((row) => row.item) : computedVisibleShopping
 	);
-	let visibleRows = $derived.by(() => {
-		if (visibleShoppingRows) return visibleShoppingRows;
-		const nextDishLabel = createLabelDisambiguator();
-		return computedVisibleShopping.map((item) => {
-			const attribution = deriveShoppingItemAttribution(
+	let baseRowMetaById = $derived.by(() => {
+		const map = new Map<
+			string,
+			{
+				attribution: ShoppingItemAttribution;
+				baseDishLabels: string[];
+			}
+		>();
+		for (const item of kitchen.shopping) {
+			const attribution = deriveShoppingItemBaseAttribution(
 				item,
 				recipesById,
 				kitchen.meals,
 				attributionIndex
 			);
+			map.set(item.id, {
+				attribution,
+				baseDishLabels: attribution.dishes.map((dish) =>
+					prefixSafeLabel(dish.title, undefined, `for ${item.name}`)
+				)
+			});
+		}
+		return map;
+	});
+	let visibleRows = $derived.by(() => {
+		if (visibleShoppingRows) return visibleShoppingRows;
+		const nextDishLabel = createLabelDisambiguator({ normalized: true });
+		return computedVisibleShopping.map((item) => {
+			const cached = baseRowMetaById.get(item.id);
+			const baseAttribution =
+				cached?.attribution ??
+				deriveShoppingItemBaseAttribution(item, recipesById, kitchen.meals, attributionIndex);
+			const attribution = applyShoppingAttributionCheckedState(baseAttribution, item.checked);
 			const isEditing = editingShoppingId === item.id && editingShoppingDraft?.id === item.id;
-			const dishes = isEditing
-				? []
-				: attribution.dishes.map((dish) => ({
-						...dish,
-						ariaLabel: nextDishLabel(prefixSafeLabel(dish.title, undefined, `for ${item.name}`))
-					}));
+			const dishes =
+				isEditing || attribution.dishes.length === 0
+					? []
+					: attribution.dishes.map((dish, dishIndex) => ({
+							...dish,
+							ariaLabel: nextDishLabel(
+								cached?.baseDishLabels[dishIndex] ??
+									prefixSafeLabel(dish.title, undefined, `for ${item.name}`)
+							)
+						}));
 			return { item, attribution, dishes };
 		});
 	});
-	let shoppingLabels = $derived(
-		rowLabelsInput ??
-			shoppingRowLabels(
-				visibleRows.map(({ item }) => ({
-					id: item.id,
-					name: item.name,
-					source: shoppingSourceLabel(item.sourceKey),
-					quantity: formatRecipeQuantity(item.quantity),
-					unit: item.unit,
-					checked: item.checked,
-					editing: editingShoppingId === item.id && editingShoppingDraft?.id === item.id
-				}))
-			)
+	let staticLabelInputs = $derived(
+		visibleShopping.map((item) => ({
+			id: item.id,
+			name: item.name,
+			source: shoppingSourceLabel(item.sourceKey),
+			quantity: formatRecipeQuantity(item.quantity),
+			unit: item.unit,
+			editing: editingShoppingId === item.id && editingShoppingDraft?.id === item.id
+		}))
 	);
+	let computedStaticRowLabels = $derived(shoppingStaticRowLabels(staticLabelInputs));
+	let computedCheckLabelEntries = $derived(prepareShoppingCheckLabels(staticLabelInputs));
+	let computedCheckLabels = $derived(
+		resolveShoppingCheckLabels(computedCheckLabelEntries, (_id, index) =>
+			Boolean(visibleShopping[index]?.checked)
+		)
+	);
+	let shoppingStaticLabels = $derived(
+		staticRowLabelsInput ?? rowLabelsInput ?? computedStaticRowLabels
+	);
+	let shoppingCheckLabelMap = $derived.by((): ReadonlyMap<string, string> | undefined => {
+		if (checkLabelsInput) return checkLabelsInput;
+		if (rowLabelsInput) return undefined;
+		return computedCheckLabels;
+	});
 	let shoppingNoteLabelMap = $derived(
 		noteLabelsInput ??
 			shoppingNoteLabels(
-				visibleRows.map(({ item }) => ({
+				visibleShopping.map((item) => ({
 					id: item.id,
 					name: item.name,
 					source: shoppingSourceLabel(item.sourceKey),
 					quantity: formatRecipeQuantity(item.quantity),
 					unit: item.unit,
-					checked: item.checked,
 					hasNote: Boolean(item.note),
 					editing: editingShoppingId === item.id && editingShoppingDraft?.id === item.id,
 					editingNote: editingShoppingNoteId === item.id && editingShoppingNoteDraft?.id === item.id
@@ -853,7 +902,9 @@
 			><button type="submit" class="text-button">Add</button>
 		</form>
 		{#each visibleRows as row (row.item.id)}{@const item = row.item}{@const labels =
-				shoppingLabels.get(item.id)}{@const noteLabels = shoppingNoteLabelMap.get(
+				shoppingStaticLabels.get(item.id)}{@const checkLabel = shoppingCheckLabelMap
+				? shoppingCheckLabelMap.get(item.id)
+				: rowLabelsInput?.get(item.id)?.check}{@const noteLabels = shoppingNoteLabelMap.get(
 				item.id
 			)}{@const isEditingNote =
 				editingShoppingNoteId === item.id && editingShoppingNoteDraft?.id === item.id}
@@ -873,7 +924,7 @@
 					class="check-box"
 					class:checked={item.checked}
 					data-shopping-check={item.id}
-					aria-label={labels?.check}
+					aria-label={checkLabel}
 					use:focusHandoff={{
 						row: '.shopping-row',
 						target: '.check-box',

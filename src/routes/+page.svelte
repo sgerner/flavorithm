@@ -210,6 +210,7 @@
 		addedNonExpiredPantryItem,
 		addPantryItems,
 		affectedMealPlanScopes,
+		applyShoppingAttributionCheckedState,
 		backfillSampleData,
 		CANONICAL_PANTRY_CATEGORIES,
 		clearOverlappingMealScopeDismissals,
@@ -228,7 +229,7 @@
 		deleteShoppingItem,
 		deleteShoppingRow,
 		deriveMealPlanScopeBarState,
-		deriveShoppingItemAttribution,
+		deriveShoppingItemBaseAttribution,
 		expiryStatus,
 		filterPantryItems,
 		filterShoppingItems,
@@ -411,7 +412,10 @@
 		createLabelDisambiguator,
 		normalizeLabelPart,
 		prefixSafeLabel,
-		shoppingRowLabels
+		prepareShoppingCheckLabels,
+		resolveShoppingCheckLabels,
+		shoppingNoteLabels,
+		shoppingStaticRowLabels
 	} from '#lib/aria-labels.ts';
 	import {
 		bookmarkLabel,
@@ -3444,35 +3448,85 @@
 			{ pinnedRow: pinnedShoppingRow }
 		)
 	);
-	let shoppingRowLabelMap = $derived(
-		shoppingRowLabels(
+	let shoppingStaticLabelInputs = $derived(
+		visibleShopping.map((item) => ({
+			id: item.id,
+			name: item.name,
+			source: shoppingSourceLabel(item.sourceKey),
+			quantity: formatRecipeQuantity(item.quantity),
+			unit: item.unit,
+			editing: editingShoppingId === item.id && editingShoppingDraft?.id === item.id
+		}))
+	);
+	let shoppingStaticRowLabelMap = $derived(shoppingStaticRowLabels(shoppingStaticLabelInputs));
+	let shoppingCheckLabelEntries = $derived(prepareShoppingCheckLabels(shoppingStaticLabelInputs));
+	let shoppingCheckLabelMap = $derived(
+		resolveShoppingCheckLabels(shoppingCheckLabelEntries, (_id, index) =>
+			Boolean(visibleShopping[index]?.checked)
+		)
+	);
+	let shoppingNoteLabelMap = $derived(
+		shoppingNoteLabels(
 			visibleShopping.map((item) => ({
 				id: item.id,
 				name: item.name,
 				source: shoppingSourceLabel(item.sourceKey),
 				quantity: formatRecipeQuantity(item.quantity),
 				unit: item.unit,
-				checked: item.checked,
-				editing: editingShoppingId === item.id && editingShoppingDraft?.id === item.id
+				hasNote: Boolean(item.note),
+				editing: editingShoppingId === item.id && editingShoppingDraft?.id === item.id,
+				editingNote: editingShoppingNoteId === item.id && editingShoppingNoteDraft?.id === item.id
 			}))
 		)
 	);
-	let visibleShoppingRows = $derived.by(() => {
-		const nextDishLabel = createLabelDisambiguator();
-		return visibleShopping.map((item) => {
-			const attribution = deriveShoppingItemAttribution(
+	let shoppingBaseRowMetaById = $derived.by(() => {
+		const map = new Map<
+			string,
+			{
+				attribution: ReturnType<typeof deriveShoppingItemBaseAttribution>;
+				baseDishLabels: string[];
+			}
+		>();
+		for (const item of kitchen.shopping) {
+			const attribution = deriveShoppingItemBaseAttribution(
 				item,
 				recipesById,
 				kitchen.meals,
 				shoppingAttributionIndex
 			);
+			map.set(item.id, {
+				attribution,
+				baseDishLabels: attribution.dishes.map((dish) =>
+					prefixSafeLabel(dish.title, undefined, `for ${item.name}`)
+				)
+			});
+		}
+		return map;
+	});
+	let visibleShoppingRows = $derived.by(() => {
+		const nextDishLabel = createLabelDisambiguator({ normalized: true });
+		return visibleShopping.map((item) => {
+			const cached = shoppingBaseRowMetaById.get(item.id);
+			const baseAttribution =
+				cached?.attribution ??
+				deriveShoppingItemBaseAttribution(
+					item,
+					recipesById,
+					kitchen.meals,
+					shoppingAttributionIndex
+				);
+			const attribution = applyShoppingAttributionCheckedState(baseAttribution, item.checked);
 			const isEditing = editingShoppingId === item.id && editingShoppingDraft?.id === item.id;
-			const dishes = isEditing
-				? []
-				: attribution.dishes.map((dish) => ({
-						...dish,
-						ariaLabel: nextDishLabel(prefixSafeLabel(dish.title, undefined, `for ${item.name}`))
-					}));
+			const dishes =
+				isEditing || attribution.dishes.length === 0
+					? []
+					: attribution.dishes.map((dish, dishIndex) => ({
+							...dish,
+							ariaLabel: nextDishLabel(
+								cached?.baseDishLabels[dishIndex] ??
+									prefixSafeLabel(dish.title, undefined, `for ${item.name}`)
+							)
+						}));
 			return {
 				item,
 				attribution,
@@ -13602,7 +13656,10 @@
 						bind:shoppingSourceFilter
 						sourceOptions={shoppingSourceOptions}
 						activeSourceOption={activeShoppingScopeOption}
-						rowLabels={shoppingRowLabelMap}
+						staticRowLabels={shoppingStaticRowLabelMap}
+						checkLabels={shoppingCheckLabelMap}
+						noteLabels={shoppingNoteLabelMap}
+						attributionIndex={shoppingAttributionIndex}
 						{visibleShoppingRows}
 						{scopedShoppingItems}
 						{scopedRemainingCount}

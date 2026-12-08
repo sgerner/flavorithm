@@ -7,7 +7,12 @@ import {
 	disambiguateLabels,
 	normalizeLabelPart,
 	prefixSafeLabel,
+	prepareShoppingCheckLabels,
+	resolveShoppingCheckLabels,
+	shoppingCheckLabels,
+	shoppingNoteLabels,
 	shoppingRowLabels,
+	shoppingStaticRowLabels,
 	startsWithVisibleLabel
 } from '../src/lib/aria-labels.ts';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
@@ -405,6 +410,105 @@ test('shoppingRowLabels disambiguates multi-scope rows, ordinals, checked state,
 	assert.equal(editingMode.get('rng')?.toggle, 'Spinach, Meal plan, 2 cup');
 	assert.equal(editingMode.get('rng')?.edit, 'Edit Spinach, Meal plan, 2 cup');
 	assert.equal(editingMode.get('rng')?.remove, 'Remove Spinach, Meal plan, 2 cup (2)');
+});
+
+test('shoppingStaticRowLabels, prepareShoppingCheckLabels, and resolveShoppingCheckLabels match shoppingRowLabels byte-for-byte across duplicates, literal ordinals, edit mode, and checked toggles', () => {
+	const baseRows = [
+		{
+			id: 'dup-1',
+			name: 'Spinach',
+			source: 'Meal plan',
+			quantity: '2',
+			unit: 'cup',
+			editing: false
+		},
+		{
+			id: 'dup-2',
+			name: 'Spinach',
+			source: 'Meal plan',
+			quantity: '2',
+			unit: 'cup',
+			editing: false
+		},
+		{
+			id: 'lit-2',
+			name: 'Spinach',
+			source: 'Meal plan',
+			quantity: '2',
+			unit: 'cup (2)',
+			editing: false
+		},
+		{
+			id: 'dup-3',
+			name: 'Spinach',
+			source: 'Meal plan',
+			quantity: '2',
+			unit: 'cup',
+			editing: true
+		},
+		{ id: 'blank', name: '   ', source: 'Added by you', quantity: '1', unit: '', editing: false }
+	];
+	const staticLabels = shoppingStaticRowLabels(baseRows);
+	const checkEntries = prepareShoppingCheckLabels(baseRows);
+
+	// Verify equivalence across multiple checked bitmasks without recomputing staticLabels or checkEntries
+	const states: boolean[][] = [
+		[false, false, false, false, false],
+		[true, false, false, false, false],
+		[true, true, false, false, true],
+		[false, true, true, true, false]
+	];
+	for (const checkedFlags of states) {
+		const fullInput = baseRows.map((row, index) => ({ ...row, checked: checkedFlags[index]! }));
+		const expected = shoppingRowLabels(fullInput);
+		const resolvedChecks = resolveShoppingCheckLabels(
+			checkEntries,
+			(_id, index) => checkedFlags[index]!
+		);
+		const directChecks = shoppingCheckLabels(fullInput);
+
+		for (const row of fullInput) {
+			assert.deepEqual(
+				{ ...staticLabels.get(row.id)!, check: resolvedChecks.get(row.id)! },
+				expected.get(row.id)
+			);
+			assert.equal(directChecks.get(row.id), expected.get(row.id)?.check);
+		}
+	}
+
+	// Toggling one of two identical unchecked duplicates updates check ordinals cleanly
+	const twoDups = [
+		{ id: 'a', name: 'Milk', source: 'Added by you', quantity: '1', unit: 'L' },
+		{ id: 'b', name: 'Milk', source: 'Added by you', quantity: '1', unit: 'L' }
+	];
+	const entries = prepareShoppingCheckLabels(twoDups);
+	const bothUnchecked = resolveShoppingCheckLabels(entries, () => false);
+	assert.equal(bothUnchecked.get('a'), 'Mark Milk purchased, Added by you, 1 L');
+	assert.equal(bothUnchecked.get('b'), 'Mark Milk purchased, Added by you, 1 L (2)');
+
+	const firstChecked = resolveShoppingCheckLabels(entries, (id) => id === 'a');
+	assert.equal(firstChecked.get('a'), 'Mark Milk needed, Added by you, 1 L');
+	assert.equal(firstChecked.get('b'), 'Mark Milk purchased, Added by you, 1 L');
+
+	// shoppingNoteLabels never reads a checked property
+	let checkedReads = 0;
+	const guardedRow = {
+		id: 'note-1',
+		name: 'Garlic',
+		source: 'Added by you',
+		quantity: '2',
+		unit: 'clove',
+		hasNote: true,
+		editing: false,
+		editingNote: false,
+		get checked() {
+			checkedReads += 1;
+			return false;
+		}
+	};
+	const noteMap = shoppingNoteLabels([guardedRow]);
+	assert.equal(checkedReads, 0);
+	assert.equal(noteMap.get('note-1')?.noteToggle, 'Edit note Garlic, Added by you, 2 clove');
 });
 
 test('RecipeEditor and RecipeImport expose unique prefix-safe section and row Add buttons', () => {

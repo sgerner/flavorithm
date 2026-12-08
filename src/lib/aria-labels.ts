@@ -62,11 +62,14 @@ export function prefixSafeLabel(
  * when sibling accessible names collide, matching `ButlerChat.svelte` while preserving
  * the leading visible label prefix.
  */
-export function createLabelDisambiguator(): (label: string) => string {
+export function createLabelDisambiguator(options?: {
+	normalized?: boolean;
+}): (label: string) => string {
 	const counts = new Map<string, number>();
 	const used = new Set<string>();
+	const skipNormalize = Boolean(options?.normalized);
 	return (label: string): string => {
-		const base = normalizeLabelPart(label);
+		const base = skipNormalize ? label : normalizeLabelPart(label);
 		if (!base) return '';
 		let next = (counts.get(base) ?? 0) + 1;
 		let candidate = next === 1 ? base : `${base} (${next})`;
@@ -109,38 +112,61 @@ export interface ShoppingRowLabels {
 	editUnit: string;
 }
 
+export type ShoppingStaticRowLabelInput = Omit<ShoppingRowLabelInput, 'checked'>;
+
+export type ShoppingStaticRowLabels = Omit<ShoppingRowLabels, 'check'>;
+
+export interface ShoppingCheckLabelEntry {
+	id: string;
+	purchased: string;
+	needed: string;
+}
+
+export interface ShoppingCheckLabelInput {
+	id: string;
+	name?: string | null;
+	source?: string | null;
+	quantity?: string | null;
+	unit?: string | null;
+	checked?: boolean;
+}
+
+function normalizeShoppingRowLabelParts(
+	row: Pick<ShoppingStaticRowLabelInput, 'name' | 'source' | 'quantity' | 'unit'>
+): { name: string; source: string; amount: string } {
+	const name = normalizeLabelPart(row.name) || 'shopping item';
+	const source = normalizeLabelPart(row.source);
+	const cleanQuantity = normalizeLabelPart(row.quantity);
+	const cleanUnit = normalizeLabelPart(row.unit);
+	const amount =
+		cleanQuantity && cleanUnit ? `${cleanQuantity} ${cleanUnit}` : cleanQuantity || cleanUnit;
+	return { name, source, amount };
+}
+
 /**
- * Builds disambiguated, prefix-safe ARIA labels for visible shopping rows using source and
- * formatted quantity qualifiers, skipping hidden read-only `toggle` and `edit` controls when a
- * row is in inline edit mode so sibling ordinals do not shift.
+ * Builds checked-invariant, disambiguated, prefix-safe ARIA labels for visible shopping rows
+ * (`group`, `toggle`, `edit`, `remove`, `editName`, `editQuantity`, `editUnit`), skipping hidden
+ * read-only `toggle` and `edit` controls when a row is in inline edit mode so sibling ordinals
+ * do not shift.
  */
-export function shoppingRowLabels(
-	rows: ReadonlyArray<ShoppingRowLabelInput>
-): Map<string, ShoppingRowLabels> {
+export function shoppingStaticRowLabels(
+	rows: ReadonlyArray<ShoppingStaticRowLabelInput>
+): Map<string, ShoppingStaticRowLabels> {
 	const disambiguateGroup = createLabelDisambiguator();
-	const disambiguateCheck = createLabelDisambiguator();
 	const disambiguateToggle = createLabelDisambiguator();
 	const disambiguateEdit = createLabelDisambiguator();
 	const disambiguateRemove = createLabelDisambiguator();
 	const disambiguateEditName = createLabelDisambiguator();
 	const disambiguateEditQuantity = createLabelDisambiguator();
 	const disambiguateEditUnit = createLabelDisambiguator();
-	const map = new Map<string, ShoppingRowLabels>();
+	const map = new Map<string, ShoppingStaticRowLabels>();
 
 	for (const row of rows) {
-		const name = normalizeLabelPart(row.name) || 'shopping item';
-		const source = normalizeLabelPart(row.source);
-		const cleanQuantity = normalizeLabelPart(row.quantity);
-		const cleanUnit = normalizeLabelPart(row.unit);
-		const amount =
-			cleanQuantity && cleanUnit ? `${cleanQuantity} ${cleanUnit}` : cleanQuantity || cleanUnit;
+		const { name, source, amount } = normalizeShoppingRowLabelParts(row);
 		const editing = Boolean(row.editing);
 
 		map.set(row.id, {
 			group: disambiguateGroup(prefixSafeLabel(name, undefined, source, amount)),
-			check: disambiguateCheck(
-				prefixSafeLabel('Mark', `${name} ${row.checked ? 'needed' : 'purchased'}`, source, amount)
-			),
 			toggle: editing
 				? undefined
 				: disambiguateToggle(prefixSafeLabel(name, undefined, source, amount)),
@@ -155,7 +181,90 @@ export function shoppingRowLabels(
 	return map;
 }
 
-export interface ShoppingNoteLabelInput extends ShoppingRowLabelInput {
+/**
+ * Precomputes checked-invariant `Mark <name> purchased/needed` base checkbox labels for visible
+ * shopping rows so checked toggles only disambiguate checkbox labels without re-normalizing text.
+ */
+export function prepareShoppingCheckLabels(
+	rows: ReadonlyArray<ShoppingStaticRowLabelInput>
+): ShoppingCheckLabelEntry[] {
+	return rows.map((row) => {
+		const { name, source, amount } = normalizeShoppingRowLabelParts(row);
+		return {
+			id: row.id,
+			purchased: prefixSafeLabel('Mark', `${name} purchased`, source, amount),
+			needed: prefixSafeLabel('Mark', `${name} needed`, source, amount)
+		};
+	});
+}
+
+/**
+ * Disambiguates precomputed checkbox labels in order using duplicate-signature tracking so
+ * toggling one duplicate item keeps every visible checkbox accessible name unique and prefix-safe.
+ */
+export function resolveShoppingCheckLabels(
+	entries: readonly ShoppingCheckLabelEntry[],
+	isChecked: (id: string, index: number) => boolean
+): Map<string, string> {
+	const counts = new Map<string, number>();
+	const used = new Set<string>();
+	const map = new Map<string, string>();
+	for (let index = 0; index < entries.length; index += 1) {
+		const entry = entries[index]!;
+		const base = isChecked(entry.id, index) ? entry.needed : entry.purchased;
+		if (!base) {
+			map.set(entry.id, '');
+			continue;
+		}
+		let next = (counts.get(base) ?? 0) + 1;
+		let candidate = next === 1 ? base : `${base} (${next})`;
+		while (used.has(candidate)) {
+			next += 1;
+			candidate = `${base} (${next})`;
+		}
+		counts.set(base, next);
+		used.add(candidate);
+		map.set(entry.id, candidate);
+	}
+	return map;
+}
+
+/**
+ * Builds disambiguated, prefix-safe checkbox ARIA labels (`Mark <name> purchased/needed`) for
+ * visible shopping rows.
+ */
+export function shoppingCheckLabels(
+	rows: ReadonlyArray<ShoppingCheckLabelInput>
+): Map<string, string> {
+	return resolveShoppingCheckLabels(prepareShoppingCheckLabels(rows), (_id, index) =>
+		Boolean(rows[index]?.checked)
+	);
+}
+
+/**
+ * Builds disambiguated, prefix-safe ARIA labels for visible shopping rows using source and
+ * formatted quantity qualifiers, skipping hidden read-only `toggle` and `edit` controls when a
+ * row is in inline edit mode so sibling ordinals do not shift.
+ */
+export function shoppingRowLabels(
+	rows: ReadonlyArray<ShoppingRowLabelInput>
+): Map<string, ShoppingRowLabels> {
+	const staticLabels = shoppingStaticRowLabels(rows);
+	const checkLabels = shoppingCheckLabels(rows);
+	const map = new Map<string, ShoppingRowLabels>();
+
+	for (const row of rows) {
+		const base = staticLabels.get(row.id)!;
+		map.set(row.id, {
+			...base,
+			check: checkLabels.get(row.id) ?? ''
+		});
+	}
+
+	return map;
+}
+
+export interface ShoppingNoteLabelInput extends ShoppingStaticRowLabelInput {
 	hasNote?: boolean;
 	editingNote?: boolean;
 }
