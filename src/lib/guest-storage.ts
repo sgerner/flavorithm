@@ -725,22 +725,32 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 function sanitizeDismissedShopping(value: unknown): AppState['dismissedShopping'] {
 	if (!isRecord(value)) return undefined;
 	const scopes: Record<string, Record<string, boolean>> = {};
+	let scopeCount = 0;
 	for (const [rawScope, rawEntries] of Object.entries(value)) {
-		if (Object.keys(scopes).length >= 200) break;
+		if (scopeCount >= 200) break;
 		const scope = rawScope.trim().slice(0, 200);
 		if (!scope || !isRecord(rawEntries)) continue;
 		const entries: Record<string, boolean> = {};
+		let entryCount = 0;
 		for (const [rawKey, dismissed] of Object.entries(rawEntries)) {
-			if (Object.keys(entries).length >= 1_000) break;
+			if (entryCount >= 1_000) break;
 			const key = rawKey.trim().slice(0, 260);
 			if (!key || dismissed !== true) continue;
+			const hadKey = Object.hasOwn(entries, key);
 			entries[key] = true;
+			if (!hadKey && Object.hasOwn(entries, key)) {
+				entryCount += 1;
+			}
 		}
-		if (Object.keys(entries).length > 0) {
+		if (entryCount > 0) {
+			const hadScope = Object.hasOwn(scopes, scope);
 			scopes[scope] = entries;
+			if (!hadScope && Object.hasOwn(scopes, scope)) {
+				scopeCount += 1;
+			}
 		}
 	}
-	return Object.keys(scopes).length > 0 ? scopes : undefined;
+	return scopeCount > 0 ? scopes : undefined;
 }
 
 /** Clamp a guest or client kitchen snapshot to match server persistence bounds. */
