@@ -62,6 +62,7 @@
 	import {
 		classifyAuthServerError,
 		describeBy,
+		fieldAria,
 		focusFirstInvalid,
 		MAX_MEAL_NOTE_LENGTH,
 		validatePantryDraft,
@@ -76,6 +77,7 @@
 		validatePassword,
 		validatePlannedServings,
 		validateRegistrationName,
+		validateStagedScanItem,
 		validateThinkingBudget
 	} from '#lib/form-validation.ts';
 	import FormField from '#lib/components/FormField.svelte';
@@ -301,6 +303,7 @@
 		commitShoppingDraft,
 		commitShoppingNoteDraft,
 		createPantryDraft,
+		formatPinnedQuickAddNotice,
 		pantryFocusSelectors,
 		resolveNextSurvivingRowId,
 		shoppingFocusSelectors,
@@ -1440,6 +1443,7 @@
 		clearEditingShoppingState();
 		shoppingFilter = 'all';
 		shoppingSourceFilter = 'all';
+		recentlyAddedShoppingIds = [];
 		trackedScopes = [];
 		trackedRecipeScopes = [];
 		householdName = '';
@@ -1754,16 +1758,6 @@
 	let pantryInput = $state('');
 	let pantryExpires = $state('');
 	let stagedScanItems = $state<StagedPantryItem[]>([]);
-	let hasStagedScanItems = $derived(
-		stagedScanItems.some(
-			(item) =>
-				Boolean(item.name.trim()) &&
-				item.quantity !== null &&
-				item.quantity !== '' &&
-				Number.isFinite(Number(item.quantity)) &&
-				Number(item.quantity) > 0
-		)
-	);
 	let authMode = $state('register');
 	let name = $state('');
 	let email = $state('');
@@ -2160,12 +2154,25 @@
 	let shoppingQuery = $state('');
 	let shoppingSort = $state<ShoppingSort>('unpurchased-first');
 	let pinnedShoppingRow = $state<{ id: string; index: number } | null>(null);
+	let recentlyAddedShoppingIds = $state<string[]>([]);
 	$effect(() => {
 		const next = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 		if (shoppingFilter !== next) shoppingFilter = next;
 		const nextSource = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
 		if (shoppingSourceFilter !== nextSource) shoppingSourceFilter = nextSource;
 		if (kitchen.shopping.length === 0 && shoppingQuery) shoppingQuery = '';
+		if (recentlyAddedShoppingIds.length > 0) {
+			const existingIds = new Set(kitchen.shopping.map((entry) => entry.id));
+			const nextPinned = recentlyAddedShoppingIds.filter((id) => existingIds.has(id));
+			if (nextPinned.length !== recentlyAddedShoppingIds.length) {
+				recentlyAddedShoppingIds = nextPinned;
+			}
+		}
+	});
+	$effect(() => {
+		if (page !== 'shopping' && recentlyAddedShoppingIds.length > 0) {
+			recentlyAddedShoppingIds = [];
+		}
 	});
 	let shoppingText = $state('');
 	let editingShoppingId = $state('');
@@ -2246,8 +2253,15 @@
 			? validateLeftoverServings(leftoverServings, effectiveCookMaxServings)
 			: ''
 	);
+	let stagedScanErrors = $derived(
+		formSubmitted && modal === 'pantry'
+			? new Map(stagedScanItems.map((item) => [item.id, validateStagedScanItem(item)]))
+			: new Map<string, ReturnType<typeof validateStagedScanItem>>()
+	);
 	let pantryFieldError = $derived(
-		formSubmitted && modal === 'pantry' && !hasStagedScanItems
+		formSubmitted &&
+			modal === 'pantry' &&
+			(stagedScanItems.length === 0 || Boolean(pantryInput.trim()))
 			? validatePantryInput(pantryInput)
 			: ''
 	);
@@ -3438,7 +3452,8 @@
 				recipesById,
 				meals: kitchen.meals,
 				attributionIndex: shoppingAttributionIndex,
-				pinnedIds: activeShoppingPinnedIds
+				pinnedIds: activeShoppingPinnedIds,
+				alwaysVisibleIds: recentlyAddedShoppingIds
 			}),
 			shoppingSort,
 			{ pinnedRow: pinnedShoppingRow }
@@ -3845,6 +3860,13 @@
 		)
 			clearEditingShoppingNoteState();
 		if (!editingShoppingId && !editingShoppingNoteId) pinnedShoppingRow = null;
+		if (recentlyAddedShoppingIds.length > 0) {
+			const existingIds = new Set(kitchen.shopping.map((entry) => entry.id));
+			const nextPinned = recentlyAddedShoppingIds.filter((id) => existingIds.has(id));
+			if (nextPinned.length !== recentlyAddedShoppingIds.length) {
+				recentlyAddedShoppingIds = nextPinned;
+			}
+		}
 		shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 		shoppingSourceFilter = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
 		if (kitchen.shopping.length === 0 && shoppingQuery) shoppingQuery = '';
@@ -3983,8 +4005,26 @@
 	async function clearEditingShoppingNote(item: AppState['shopping'][number]) {
 		if (!requireActiveHouseholdSession()) return;
 		const id = item.id;
-		clearShoppingItemNote(kitchen.shopping, id);
+		const previousNote = (
+			(editingShoppingNoteId === id ? editingShoppingNoteSnapshot?.note : undefined) ??
+			item.note ??
+			''
+		).trim();
+		const cleared = clearShoppingItemNote(kitchen.shopping, id);
 		clearEditingShoppingNoteState();
+		if (cleared && previousNote) {
+			notify(`Note cleared for ${item.name}.`, () => {
+				const current = kitchen.shopping.find((entry) => entry.id === id);
+				if (!current) return;
+				if (editingShoppingNoteId === id) clearEditingShoppingNoteState();
+				normalizeShoppingItem(current, {
+					name: current.name,
+					quantity: current.quantity,
+					unit: current.unit,
+					note: previousNote
+				});
+			});
+		}
 		await focusShoppingNoteButton(id);
 	}
 	async function cancelEditingShoppingNote() {
@@ -4030,7 +4070,8 @@
 				recipesById,
 				meals: kitchen.meals,
 				attributionIndex: shoppingAttributionIndex,
-				pinnedIds: [editingShoppingId, editingShoppingNoteId].filter(Boolean)
+				pinnedIds: [editingShoppingId, editingShoppingNoteId].filter(Boolean),
+				alwaysVisibleIds: recentlyAddedShoppingIds
 			}),
 			shoppingSort,
 			{ pinnedRow: pinnedShoppingRow }
@@ -5223,6 +5264,9 @@
 		if (page === 'planner' && id !== 'planner') {
 			recordCalendarScroll();
 		}
+		if (page === 'shopping' && id !== 'shopping' && recentlyAddedShoppingIds.length > 0) {
+			recentlyAddedShoppingIds = [];
+		}
 		const hadInlineDraft = Boolean(pantryDraft || editingShoppingId);
 		commitInlineEdits();
 		if (hadInlineDraft && !pantryDraft) {
@@ -5250,23 +5294,32 @@
 			scanBusy ||
 			voiceBlocking ||
 			busy ||
-			(voiceBusy && !pantryInput.trim() && !stagedScanFile && !hasStagedScanItems)
+			(voiceBusy && !pantryInput.trim() && !stagedScanFile && !stagedScanItems.length)
 		) {
 			return;
 		}
 		if (voiceBusy) voiceController.stopForInteraction();
-		if (stagedScanFile && (stagedScanUntried || (!pantryInput.trim() && !hasStagedScanItems))) {
+		if (stagedScanFile && (stagedScanUntried || (!pantryInput.trim() && !stagedScanItems.length))) {
 			await scanPantryPhoto(stagedScanFile);
 			return;
 		}
 		const boundedInput = pantryInput.slice(0, 20_000);
+		const hasManualInput = Boolean(pantryInput.trim());
 		const trimmedBatchExpires = pantryExpires.trim();
 		const batchExpires = normalizePantryExpiryDate(trimmedBatchExpires);
 		const { items: parsedManual, rejectedCount: rejectedManual } =
 			parseIngredientBatch(boundedInput);
+		const hasInvalidStagedScanItem = stagedScanItems.some((item) => {
+			const rowError = validateStagedScanItem(item);
+			return Boolean(rowError.name || rowError.quantity);
+		});
+		const hasInvalidManualInput =
+			(stagedScanItems.length === 0 || hasManualInput) &&
+			(!parsedManual.length || Boolean(validatePantryInput(boundedInput)));
 		if (
 			(trimmedBatchExpires && !batchExpires) ||
-			(!hasStagedScanItems && (!parsedManual.length || validatePantryInput(boundedInput)))
+			hasInvalidStagedScanItem ||
+			hasInvalidManualInput
 		) {
 			formSubmitted = true;
 			await tick();
@@ -5351,12 +5404,29 @@
 				openModal('');
 			},
 			afterUndo: () => {
-				if (!pantryInput.trim()) pantryInput = boundedInput;
+				if (statusOwner !== savedOwner) return;
+				const restoredManual = !pantryInput.trim() && Boolean(boundedInput.trim());
+				const restoredStaged = !stagedScanItems.length && previousStagedScanItems.length > 0;
+				if (restoredManual) pantryInput = boundedInput;
 				if (!pantryExpires.trim()) pantryExpires = previousPantryExpires;
-				if (!stagedScanItems.length) stagedScanItems = previousStagedScanItems;
-				if (previousStagedScanFile && !stagedScanFile && statusOwner === savedOwner) {
+				if (restoredStaged) stagedScanItems = previousStagedScanItems;
+				if (previousStagedScanFile && !stagedScanFile) {
 					stagedScanFile = previousStagedScanFile;
 					stagedScanUntried = false;
+				}
+				if (restoredStaged || restoredManual) {
+					if (
+						shouldOpenPantryOnScanSuccess({
+							modal,
+							hasOverlay: Boolean(selected || editingRecipe || butlerOpen),
+							hasUndoToast: false
+						})
+					) {
+						scanReviewOwner = '';
+						openModal('pantry');
+					} else {
+						scanReviewOwner = savedOwner;
+					}
 				}
 			},
 			staleMessage: 'Your pantry changed again. Review the current quantities before editing.'
@@ -8506,6 +8576,9 @@
 				clearEditingShoppingNoteState();
 			}
 		}
+		if (resolved !== shoppingSourceFilter && recentlyAddedShoppingIds.length > 0) {
+			recentlyAddedShoppingIds = [];
+		}
 		shoppingSourceFilter = resolved;
 		announceShoppingFilter();
 	}
@@ -8591,16 +8664,46 @@
 		} else {
 			kitchen.shopping.splice(firstCheckedIndex, 0, ...accepted);
 		}
+		const visibleAcceptedIds = new Set(
+			filterShoppingItems(accepted, shoppingFilter, shoppingSourceFilter, {
+				query: shoppingQuery,
+				recipesById,
+				meals: kitchen.meals,
+				attributionIndex: shoppingAttributionIndex
+			}).map((item) => item.id)
+		);
+		const hiddenAccepted = accepted.filter((item) => !visibleAcceptedIds.has(item.id));
+		if (hiddenAccepted.length > 0) {
+			const mergedPinned = new Set(recentlyAddedShoppingIds);
+			for (const item of hiddenAccepted) mergedPinned.add(item.id);
+			recentlyAddedShoppingIds = [...mergedPinned];
+		}
 		shoppingText = '';
 		voiceController.resetShoppingDraft();
-		if (accepted.length < additions.length) {
+		const capped = accepted.length < additions.length;
+		if (hiddenAccepted.length > 0) {
+			const sourceLabel =
+				shoppingSourceFilter !== 'all'
+					? activeShoppingScopeOption?.shortLabel || shoppingSourceLabel(shoppingSourceFilter)
+					: undefined;
+			notify(
+				formatPinnedQuickAddNotice(hiddenAccepted, {
+					query: shoppingQuery,
+					sourceLabel,
+					capped
+				})
+			);
+		} else if (capped) {
 			notify('Your shopping list can hold up to 1,000 items.');
 		}
 	}
-	function movePurchasedToPantry() {
+	function movePurchasedToPantry(selectedIds?: Iterable<string>) {
 		if (!requireActiveHouseholdSession()) return;
 		commitInlineEdits();
-		const checked = kitchen.shopping.filter((i) => i.checked);
+		const selection = selectedIds ? new Set(selectedIds) : undefined;
+		const checked = kitchen.shopping.filter(
+			(i) => i.checked && (!selection || selection.has(i.id))
+		);
 		if (!checked.length) {
 			notify('Mark items purchased first to move them to your pantry.');
 			return;
@@ -8616,7 +8719,7 @@
 		}
 		applyPantryShoppingMutation({
 			mutate: (previous) => {
-				const updated = movePurchasesToPantry(previous, currentCalendarNow());
+				const updated = movePurchasesToPantry(previous, currentCalendarNow(), undefined, selection);
 				return {
 					pantry: updated.pantry,
 					shopping: updated.shopping,
@@ -9013,13 +9116,14 @@
 			notify('Plan a meal in this date range first to build a shopping list.');
 			return;
 		}
-		shoppingRangeOpen = false;
+		const wasOnShopping = page === 'shopping';
 		shoppingFor(
 			kitchen.recipes.filter((r) => meals.some((m) => m.recipeId === r.id)),
 			meals,
 			validated.sourceKey,
 			now
 		);
+		closeShoppingRangePicker(wasOnShopping);
 	}
 	function openRecipePicker(slotTarget?: { date: string; slot: string }) {
 		if (!requireActiveHouseholdSession()) return;
@@ -10460,7 +10564,7 @@
 		const candidate = node as { closest?: (selector: string) => unknown };
 		return (
 			typeof candidate.closest === 'function' &&
-			Boolean(candidate.closest('#planner-shopping-range'))
+			Boolean(candidate.closest('#planner-shopping-range, #shopping-scope-range'))
 		);
 	}
 	function isFocusInShoppingRange(eventTarget?: unknown): boolean {
@@ -10539,6 +10643,7 @@
 			mobileNav,
 			shoppingVoiceActive: page === 'shopping' && voice.target === 'shopping' && voiceBusy,
 			shoppingEditActive: page === 'shopping' && Boolean(editingShoppingId),
+			shoppingNoteEditActive: page === 'shopping' && Boolean(editingShoppingNoteId),
 			pantryDraft,
 			plannedRecipeId,
 			recipeToDeleteId,
@@ -10599,6 +10704,9 @@
 		} else if (result.dismissed === 'shoppingEdit') {
 			e.preventDefault?.();
 			void cancelEditingShoppingItem();
+		} else if (result.dismissed === 'shoppingNoteEdit') {
+			e.preventDefault?.();
+			void cancelEditingShoppingNote();
 		} else if (result.dismissed === 'pantryDraft') {
 			e.preventDefault?.();
 			void cancelPantryEdit();
@@ -13591,6 +13699,7 @@
 						bind:shoppingQuery
 						bind:shoppingSort
 						bind:pinnedShoppingRow
+						bind:recentlyAddedShoppingIds
 						bind:shoppingText
 						bind:shoppingMicButton
 						bind:editingShoppingId
@@ -13641,6 +13750,7 @@
 						scopeRangeError={shoppingRangeError}
 						scopeRangeMealCount={shoppingRangeMealCount}
 						bind:scopeRangeToggleEl={shoppingRangeToggleEl}
+						bind:scopeRangeFormEl={shoppingRangeFormEl}
 						activeScopePreset={activeScopeBarPreset}
 						onToggleScopePicker={() => toggleShoppingRangePicker()}
 						onCloseScopePicker={(restoreFocus) => closeShoppingRangePicker(restoreFocus)}
@@ -13958,13 +14068,21 @@
 							>
 						</div>
 						<div class="staged-scan-list">
-							{#each stagedScanItems as item (item.id)}<div class="staged-scan-row">
+							{#each stagedScanItems as item, i (item.id)}{@const rowError = stagedScanErrors.get(
+									item.id
+								)}{@const nameAria = fieldAria(`staged-scan-${i}-name`, {
+									error: rowError?.name
+								})}{@const qtyAria = fieldAria(`staged-scan-${i}-quantity`, {
+									error: rowError?.quantity
+								})}
+								<div class="staged-scan-row">
 									<input
 										class="staged-scan-name"
 										aria-label="Scanned ingredient name"
 										bind:value={item.name}
 										maxlength="100"
 										onblur={() => normalizeStagedScanItem(item)}
+										{...nameAria.props}
 									/><input
 										class="staged-scan-qty"
 										aria-label={`Quantity of ${item.name || 'ingredient'}`}
@@ -13974,6 +14092,7 @@
 										step="any"
 										bind:value={item.quantity}
 										onblur={() => normalizeStagedScanItem(item)}
+										{...qtyAria.props}
 									/><input
 										class="staged-scan-unit"
 										aria-label={`Unit for ${item.name || 'ingredient'}`}
@@ -14004,6 +14123,19 @@
 											prefixSafeLabel('Remove', normalizeLabelPart(item.name) || 'ingredient')}
 										onclick={() => removeStagedScanItem(item.id)}><X size={16} /></button
 									>
+									{#if rowError?.name}<p
+											class="error field-error"
+											id={nameAria.errorId}
+											role="alert"
+										>
+											{rowError.name}
+										</p>{/if}{#if rowError?.quantity}<p
+											class="error field-error"
+											id={qtyAria.errorId}
+											role="alert"
+										>
+											{rowError.quantity}
+										</p>{/if}
 								</div>{/each}
 						</div>
 					</div>{/if}
@@ -14103,7 +14235,10 @@
 					><button
 						type="submit"
 						class="primary"
-						disabled={voiceBusy && !pantryInput.trim() && !stagedScanFile && !hasStagedScanItems}
+						disabled={voiceBusy &&
+							!pantryInput.trim() &&
+							!stagedScanFile &&
+							!stagedScanItems.length}
 						use:busyAction={scanBusy || voiceBlocking || busy}
 						>{ACTION_LABELS.addIngredients} <ArrowRight size={17} aria-hidden="true" /></button
 					>
@@ -16292,6 +16427,10 @@
 	}
 	.staged-scan-qty {
 		text-align: right;
+	}
+	.staged-scan-row .field-error {
+		grid-column: 1 / -1;
+		margin: 0;
 	}
 	@media (max-width: 650px) {
 		.staged-scan-row {

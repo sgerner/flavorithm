@@ -7,6 +7,7 @@ import {
 	disambiguateLabels,
 	normalizeLabelPart,
 	prefixSafeLabel,
+	shoppingNoteLabels,
 	shoppingRowLabels,
 	startsWithVisibleLabel
 } from '../src/lib/aria-labels.ts';
@@ -1471,4 +1472,45 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 		savedNotes.map((el) => visibleText(el)),
 		['Kerrygold foil block', 'lactose-free']
 	);
+
+	// 8. shoppingNoteLabels generates prefix-safe, disambiguated noteSave, noteCancel, and noteClear only when editingNote is true
+	const noteLabelMap = shoppingNoteLabels([
+		{
+			id: 'row-1',
+			name: 'milk',
+			source: 'Manual',
+			quantity: '1',
+			unit: 'L',
+			hasNote: true,
+			editingNote: true
+		},
+		{
+			id: 'row-2',
+			name: 'milk',
+			source: 'Manual',
+			quantity: '1',
+			unit: 'L',
+			hasNote: true,
+			editingNote: true
+		},
+		{
+			id: 'row-3',
+			name: 'milk',
+			source: 'Manual',
+			quantity: '1',
+			unit: 'L',
+			hasNote: false,
+			editingNote: false
+		}
+	]);
+	const row1Labels = noteLabelMap.get('row-1')!;
+	const row2Labels = noteLabelMap.get('row-2')!;
+	const row3Labels = noteLabelMap.get('row-3')!;
+	assert.equal(row1Labels.noteCancel, 'Cancel note for milk, Manual, 1 L');
+	assert.equal(startsWithVisibleLabel(row1Labels.noteCancel!, 'Cancel'), true);
+	assert.equal(row2Labels.noteCancel, 'Cancel note for milk, Manual, 1 L (2)');
+	assert.equal(startsWithVisibleLabel(row2Labels.noteCancel!, 'Cancel'), true);
+	assert.equal(row3Labels.noteCancel, undefined);
+	assert.equal(row3Labels.noteSave, undefined);
+	assert.equal(row3Labels.noteClear, undefined);
 });

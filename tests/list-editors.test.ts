@@ -29,6 +29,7 @@ import {
 	switchPantryDraft,
 	switchShoppingDraft
 } from '../src/lib/list-editors.ts';
+import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import type { AppState, Ingredient, ShoppingItem, User } from '../src/lib/types.ts';
 import {
@@ -231,7 +232,8 @@ test('ShoppingView SSR renders text fraction quantity input, Cancel button, and 
 			'#lib/focus.ts': focusMod,
 			'#lib/kitchen-workflows.ts': workflowsMod,
 			'#lib/list-editors.ts': listEditorsMod,
-			'#lib/motion.ts': defaultMotionStub
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/planner.ts': plannerMod
 		},
 		{},
 		'ShoppingView.svelte'
@@ -722,13 +724,19 @@ test('switchShoppingNoteDraft, commitShoppingNoteDraft, and clearShoppingItemNot
 	assert.equal('note' in items[1], false);
 	assert.equal(listEditorsMod.clearShoppingItemNote(items, 'missing-id'), false);
 
-	// 3. ShoppingView note form also omits blur auto-commits so Save, Clear, and Escape remain explicit
+	// 3. ShoppingView note form renders Save, Cancel, and Clear in order and omits blur auto-commits so Save, Cancel, Clear, and Escape remain explicit
 	const shoppingViewSource = readRepoFile('src/lib/components/ShoppingView.svelte');
 	const noteFormStart = shoppingViewSource.indexOf('class="shopping-note-form"');
 	const noteFormEnd = shoppingViewSource.indexOf('</form>', noteFormStart);
 	assert.notEqual(noteFormStart, -1);
 	assert.notEqual(noteFormEnd, -1);
-	assert.equal(shoppingViewSource.slice(noteFormStart, noteFormEnd).includes('onblur'), false);
+	const noteFormMarkup = shoppingViewSource.slice(noteFormStart, noteFormEnd);
+	assert.equal(noteFormMarkup.includes('onblur'), false);
+	const saveIdx = noteFormMarkup.indexOf('shopping-note-save');
+	const cancelIdx = noteFormMarkup.indexOf('shopping-note-cancel');
+	const clearIdx = noteFormMarkup.indexOf('shopping-note-clear');
+	assert.ok(saveIdx !== -1 && cancelIdx !== -1 && clearIdx !== -1);
+	assert.ok(saveIdx < cancelIdx && cancelIdx < clearIdx);
 });
 
 test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selector, sorted rows, and Reset search zero-match empty state', () => {
@@ -752,7 +760,8 @@ test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selec
 			'#lib/focus.ts': focusMod,
 			'#lib/kitchen-workflows.ts': workflowsMod,
 			'#lib/list-editors.ts': listEditorsMod,
-			'#lib/motion.ts': defaultMotionStub
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/planner.ts': plannerMod
 		},
 		{},
 		'ShoppingView.svelte'
@@ -816,7 +825,8 @@ test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selec
 		'expected unpurchased garlic to render before checked garlic powder'
 	);
 
-	// 2. Zero-match query renders .filtered-shopping-empty with Reset search instead of .shopping-complete
+	// 2. Zero-match query renders .filtered-shopping-empty with Reset all filters instead of .shopping-complete,
+	//    and keeps the pantry transfer button visible with explicit global count
 	const zeroMatchHtml = render(ShoppingViewServer, {
 		props: {
 			kitchen,
@@ -832,9 +842,91 @@ test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selec
 	}).body;
 
 	assert.match(zeroMatchHtml, /class="empty-state filtered-shopping-empty"/);
-	assert.match(zeroMatchHtml, /data-shopping-reset-search[^>]*>Reset search<\/button>/);
+	assert.match(zeroMatchHtml, /data-shopping-reset-search[^>]*>Reset all filters<\/button>/);
+	assert.equal(zeroMatchHtml.includes('data-shopping-clear-search'), false);
+	assert.match(
+		zeroMatchHtml,
+		/class="text-button shopping-transfer"[^>]*>Put all 1 purchased item in my pantry/
+	);
 	assert.equal(zeroMatchHtml.includes('shopping-complete'), false);
 	assert.equal(zeroMatchHtml.includes('All '), false);
+
+	// 2b. Zero-match query combined with additional filters renders both Reset all filters and Clear search
+	const multiFilterEmptyHtml = render(ShoppingViewServer, {
+		props: {
+			kitchen,
+			shoppingQuery: 'saffron',
+			shoppingFilter: 'unpurchased',
+			shoppingSourceFilter: 'recipe:soup',
+			activeSourceOption: {
+				key: 'recipe:soup',
+				optionLabel: 'Recipe · Soup (0)',
+				shortLabel: 'Recipe · Soup',
+				count: 0,
+				uncheckedCount: 0,
+				checkedCount: 0,
+				clearable: false
+			},
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			notify: () => {},
+			onExportList: () => {},
+			onDictateShopping: () => {},
+			onMovePurchasedToPantry: () => {},
+			onBrowseRecipes: () => {}
+		}
+	}).body;
+
+	assert.match(
+		multiFilterEmptyHtml,
+		/Active filters: search "saffron" · Hide purchased · Recipe · Soup\. /
+	);
+	assert.match(multiFilterEmptyHtml, /data-shopping-reset-search[^>]*>Reset all filters<\/button>/);
+	assert.match(multiFilterEmptyHtml, /data-shopping-clear-search[^>]*>Clear search<\/button>/);
+
+	// 2c. Active search with visible checked item scopes the transfer button label to matching count
+	assert.match(
+		matchedHtml,
+		/class="text-button shopping-transfer"[^>]*>Put 1 matching purchased item in my pantry/
+	);
+
+	// 2d. Pinned recentlyAddedShoppingIds renders manual item even when search and source filter would hide it
+	const pinnedKitchen = dataMod.createInitialState();
+	pinnedKitchen.shopping = [
+		{
+			id: 'spinach-1',
+			name: 'spinach',
+			quantity: 1,
+			unit: 'bunch',
+			checked: false,
+			sourceKey: 'recipe:pasta'
+		},
+		{
+			id: 'basil-1',
+			name: 'basil',
+			quantity: 1,
+			unit: 'bunch',
+			checked: false
+		}
+	];
+	const pinnedHtml = render(ShoppingViewServer, {
+		props: {
+			kitchen: pinnedKitchen,
+			shoppingQuery: 'spinach',
+			shoppingSourceFilter: 'recipe:pasta',
+			recentlyAddedShoppingIds: ['basil-1'],
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			notify: () => {},
+			onExportList: () => {},
+			onDictateShopping: () => {},
+			onMovePurchasedToPantry: () => {},
+			onBrowseRecipes: () => {}
+		}
+	}).body;
+
+	assert.match(pinnedHtml, /data-shopping-check="basil-1"/);
+	assert.match(pinnedHtml, /data-shopping-check="spinach-1"/);
 
 	// 3. Blank query with all items purchased under Hide purchased renders .shopping-complete
 	const allPurchasedKitchen = dataMod.createInitialState();
@@ -858,4 +950,38 @@ test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selec
 
 	assert.match(completeHtml, /class="shopping-complete"/);
 	assert.equal(completeHtml.includes('filtered-shopping-empty'), false);
+});
+
+test('addQuickShoppingItems returns accepted IDs and formatPinnedQuickAddNotice describes active filters in one sentence', () => {
+	const shopping: ShoppingItem[] = [
+		{ id: 'checked-1', name: 'milk', quantity: 1, unit: 'L', checked: true }
+	];
+	const emptyResult = listEditorsMod.addQuickShoppingItems(shopping, '   ', false);
+	assert.equal(emptyResult.cleared, false);
+	assert.deepEqual(emptyResult.addedIds, []);
+
+	const added = listEditorsMod.addQuickShoppingItems(shopping, '2 bunches basil', false);
+	assert.equal(added.cleared, true);
+	assert.equal(added.addedIds.length, 1);
+	assert.equal(shopping[0].id, added.addedIds[0]);
+	assert.equal(shopping[0].name, 'basil');
+	assert.equal(shopping[0].sourceKey, undefined);
+
+	assert.equal(
+		listEditorsMod.formatPinnedQuickAddNotice([{ name: 'basil' }], { query: 'spinach' }),
+		'Added basil — pinned while filtering by "spinach".'
+	);
+	assert.equal(
+		listEditorsMod.formatPinnedQuickAddNotice([{ name: 'basil' }], {
+			sourceLabel: 'Recipe · Tomato pasta'
+		}),
+		'Added basil — pinned while viewing Recipe · Tomato pasta.'
+	);
+	assert.equal(
+		listEditorsMod.formatPinnedQuickAddNotice([{ name: 'basil' }, { name: 'cilantro' }], {
+			query: 'spinach',
+			sourceLabel: 'Recipe · Tomato pasta'
+		}),
+		'Added 2 items — pinned while filtering by "spinach" in Recipe · Tomato pasta.'
+	);
 });

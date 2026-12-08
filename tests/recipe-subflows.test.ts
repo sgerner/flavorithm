@@ -629,6 +629,7 @@ test('layered Escape ignores defaultPrevented and dismisses modal, editingRecipe
 		mobileNav: true,
 		shoppingVoiceActive: true,
 		shoppingEditActive: true,
+		shoppingNoteEditActive: true,
 		pantryDraft: pantryEdit
 	});
 
@@ -707,20 +708,28 @@ test('layered Escape ignores defaultPrevented and dismisses modal, editingRecipe
 	assert.equal(state.shoppingEditActive, true);
 	assert.equal(state.pantryDraft, pantryEdit);
 
-	// 7th Escape dismisses shoppingEditActive before pantryDraft.
+	// 7th Escape dismisses shoppingEditActive before shoppingNoteEditActive and pantryDraft.
 	step = dismissEscapeLayer({ key: 'Escape' }, state);
 	assert.equal(step.dismissed, 'shoppingEdit');
 	state = step.state;
 	assert.equal(state.shoppingEditActive, false);
+	assert.equal(state.shoppingNoteEditActive, true);
 	assert.equal(state.pantryDraft, pantryEdit);
 
-	// 8th Escape dismisses pantryDraft.
+	// 8th Escape dismisses shoppingNoteEditActive before pantryDraft.
+	step = dismissEscapeLayer({ key: 'Escape' }, state);
+	assert.equal(step.dismissed, 'shoppingNoteEdit');
+	state = step.state;
+	assert.equal(state.shoppingNoteEditActive, false);
+	assert.equal(state.pantryDraft, pantryEdit);
+
+	// 9th Escape dismisses pantryDraft.
 	step = dismissEscapeLayer({ key: 'Escape' }, state);
 	assert.equal(step.dismissed, 'pantryDraft');
 	state = step.state;
 	assert.equal(state.pantryDraft, null);
 
-	// 9th Escape with nothing open is a no-op.
+	// 10th Escape with nothing open is a no-op.
 	step = dismissEscapeLayer({ key: 'Escape' }, state);
 	assert.equal(step.dismissed, 'none');
 });

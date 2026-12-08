@@ -109,7 +109,7 @@ export function focusFirstInvalid(container: ParentNode | null | undefined): HTM
 		details = details.parentElement?.closest?.('details') ?? null;
 	}
 	const row = target.closest?.(
-		'.field, .search-picker, .draft-ingredient, .draft-step'
+		'.field, .search-picker, .draft-ingredient, .draft-step, .staged-scan-row'
 	) as HTMLElement | null;
 	(row ?? target).scrollIntoView?.({ block: 'nearest' });
 	target.focus({ preventScroll: true });
@@ -373,6 +373,37 @@ export function validatePantryDraft(draft: {
 				Number.isNaN(parsedExpiry.getTime()) ||
 				parsedExpiry.toISOString().slice(0, 10) !== expiry)
 				? 'Enter a valid best-before date.'
+				: ''
+	};
+}
+
+export type StagedScanItemErrors = {
+	name: string;
+	quantity: string;
+};
+
+export function validateStagedScanItem(item: {
+	name: string;
+	quantity: number | string | null | undefined;
+}): StagedScanItemErrors {
+	const name = (item.name ?? '').trim();
+	const rawQuantity = item.quantity;
+	const hasQuantity =
+		rawQuantity !== null &&
+		rawQuantity !== undefined &&
+		!(typeof rawQuantity === 'string' && rawQuantity.trim() === '');
+	const quantity = hasQuantity ? Number(rawQuantity) : Number.NaN;
+	return {
+		name: !name
+			? 'Enter an ingredient name.'
+			: name.length > 100
+				? 'Use 100 characters or fewer.'
+				: '',
+		quantity:
+			!Number.isFinite(quantity) ||
+			quantity < MIN_INGREDIENT_QUANTITY ||
+			quantity > MAX_INGREDIENT_QUANTITY
+				? 'Enter a quantity from 0.000001 to 1,000,000.'
 				: ''
 	};
 }
