@@ -1572,11 +1572,16 @@
 	}
 	@media (pointer: coarse) {
 		.shopping-scope-expand,
-		.shopping-scope-picker-toggle {
+		.shopping-scope-picker-toggle,
+		.shopping-note-save,
+		.shopping-note-cancel,
+		.shopping-note-clear {
 			min-height: 44px;
 		}
 		.shopping-search input,
-		.shopping-sort-select {
+		.shopping-sort-select,
+		.shopping-note-input,
+		.shopping-source-select {
 			min-height: 44px;
 			font-size: 16px;
 		}

@@ -183,6 +183,39 @@ test('@media (pointer: coarse) enforces 16px text on inputs and 44x44px hit boxe
 			`Expected >= 44px coarse-pointer min-height on "${selector}"`
 		);
 	}
+	for (const selector of ['.shopping-note-input', '.shopping-source-select']) {
+		const baseDecls = mergedMediaDeclarations(shoppingRules, null, selector);
+		assert.equal(
+			baseDecls.get('font-size'),
+			'13px',
+			`Expected 13px fine-pointer font-size on "${selector}"`
+		);
+		const coarseDecls = mergedMediaDeclarations(
+			shoppingRules,
+			'@media (pointer: coarse)',
+			selector
+		);
+		assert.equal(
+			coarseDecls.get('font-size'),
+			'16px',
+			`Expected 16px coarse-pointer font-size on "${selector}"`
+		);
+		assert.ok(
+			parsePx(coarseDecls.get('min-height')) >= 44,
+			`Expected >= 44px coarse-pointer min-height on "${selector}"`
+		);
+	}
+	for (const selector of ['.shopping-note-save', '.shopping-note-cancel', '.shopping-note-clear']) {
+		const coarseDecls = mergedMediaDeclarations(
+			shoppingRules,
+			'@media (pointer: coarse)',
+			selector
+		);
+		assert.ok(
+			parsePx(coarseDecls.get('min-height')) >= 44,
+			`Expected >= 44px coarse-pointer min-height on "${selector}"`
+		);
+	}
 
 	// Ensure @media (pointer: coarse) appears after the last @media (max-width: 650px) rule in src/app.css
 	let lastMaxWidth650Index = -1;
