@@ -83,6 +83,7 @@ export type RecipeHtmlParserOptions = {
 	requireSameOriginCanonical: boolean;
 	validateHttpsUrl: (value: string, maxLength?: number) => string | undefined;
 	onJsonLdParse?: () => void;
+	onRawTextCollectorFlush?: (collector: 'jsonLd' | 'title', partCount: number) => void;
 };
 
 export type RecipeHtmlStreamParser = {
@@ -96,6 +97,41 @@ type HtmlTextBuffer = {
 	pendingSpace: boolean;
 	newlineCount: number;
 };
+
+type RawTextCollector = {
+	parts: string[];
+	pendingParts: string[];
+};
+
+const RAW_TEXT_PARTS_PER_BATCH = 256;
+
+function createRawTextCollector(): RawTextCollector {
+	return { parts: [], pendingParts: [] };
+}
+
+function appendRawTextPart(
+	collector: RawTextCollector,
+	text: string,
+	name: 'jsonLd' | 'title',
+	onFlush?: (collector: 'jsonLd' | 'title', partCount: number) => void
+): void {
+	collector.pendingParts.push(text);
+	if (collector.pendingParts.length < RAW_TEXT_PARTS_PER_BATCH) return;
+	const partCount = collector.pendingParts.length;
+	collector.parts.push(collector.pendingParts.join(''));
+	collector.pendingParts.length = 0;
+	onFlush?.(name, partCount);
+}
+
+function takeRawText(collector: RawTextCollector): string {
+	if (collector.pendingParts.length > 0) {
+		collector.parts.push(collector.pendingParts.join(''));
+	}
+	const rawText = collector.parts.join('');
+	collector.parts.length = 0;
+	collector.pendingParts.length = 0;
+	return rawText;
+}
 
 type MicrodataScope = {
 	record: Record<string, unknown>;
@@ -788,7 +824,8 @@ export function createRecipeHtmlStreamParser(
 		validateCanonicalUrl,
 		requireSameOriginCanonical,
 		validateHttpsUrl,
-		onJsonLdParse
+		onJsonLdParse,
+		onRawTextCollectorFlush
 	} = options;
 
 	// Tokenizer state
@@ -830,7 +867,7 @@ export function createRecipeHtmlStreamParser(
 	// Collector 3: <title> and <h1>
 	let docTitle = '';
 	let capturingTitle = false;
-	let titleRawParts: string[] = [];
+	let titleRawParts = createRawTextCollector();
 	let h1Depth = 0;
 	let seenH1 = false;
 	const h1Buffer = createHtmlTextBuffer();
@@ -839,7 +876,7 @@ export function createRecipeHtmlStreamParser(
 	const jsonLdRecords: unknown[] = [];
 	let scriptCount = 0;
 	let inJsonLdScript = false;
-	let jsonLdParts: string[] = [];
+	let jsonLdParts = createRawTextCollector();
 
 	// Collector 5: Microdata (disabled until first itemscope is seen)
 	let microdataActive = false;
@@ -1001,9 +1038,8 @@ export function createRecipeHtmlStreamParser(
 	const flushJsonLdScript = () => {
 		if (!inJsonLdScript) return;
 		inJsonLdScript = false;
-		if (jsonLdParts.length === 0) return;
-		const raw = jsonLdParts.length === 1 ? jsonLdParts[0] : jsonLdParts.join('');
-		jsonLdParts = [];
+		if (jsonLdParts.parts.length === 0 && jsonLdParts.pendingParts.length === 0) return;
+		const raw = takeRawText(jsonLdParts);
 		const source = trimJsonLdSource(raw);
 		onJsonLdParse?.();
 		try {
@@ -1016,9 +1052,8 @@ export function createRecipeHtmlStreamParser(
 	const flushTitleRaw = () => {
 		if (!capturingTitle) return;
 		capturingTitle = false;
-		if (titleRawParts.length === 0) return;
-		const raw = titleRawParts.length === 1 ? titleRawParts[0] : titleRawParts.join('');
-		titleRawParts = [];
+		if (titleRawParts.parts.length === 0 && titleRawParts.pendingParts.length === 0) return;
+		const raw = takeRawText(titleRawParts);
 		if (!docTitle) {
 			docTitle = decodeHtmlEntities(raw).replace(/\s+/g, ' ').trim();
 		}
@@ -1055,11 +1090,15 @@ export function createRecipeHtmlStreamParser(
 	const dispatchRawText = (tag: string, rawText: string) => {
 		if (!rawText) return;
 		if (tag === 'script') {
-			if (inJsonLdScript) jsonLdParts.push(rawText);
+			if (inJsonLdScript) {
+				appendRawTextPart(jsonLdParts, rawText, 'jsonLd', onRawTextCollectorFlush);
+			}
 			return;
 		}
 		if (tag === 'title') {
-			if (capturingTitle) titleRawParts.push(rawText);
+			if (capturingTitle) {
+				appendRawTextPart(titleRawParts, rawText, 'title', onRawTextCollectorFlush);
+			}
 			if (needsMicrodataText()) {
 				appendMicrodataText(decodeHtmlEntities(rawText));
 			}
@@ -1349,7 +1388,7 @@ export function createRecipeHtmlStreamParser(
 						.trim()
 						.toLowerCase();
 					inJsonLdScript = type === 'application/ld+json';
-					jsonLdParts = [];
+					jsonLdParts = createRawTextCollector();
 				} else {
 					inJsonLdScript = false;
 				}
@@ -1362,7 +1401,7 @@ export function createRecipeHtmlStreamParser(
 				flushTitleRaw();
 			} else if (!selfClosing && !docTitle && !isMicrodataIgnored()) {
 				capturingTitle = true;
-				titleRawParts = [];
+				titleRawParts = createRawTextCollector();
 			}
 		}
 

@@ -3404,6 +3404,8 @@ export type RecipeUrlImportFallback = {
 
 const DECODE_CHUNK_BYTES = 131_072;
 const CHARSET_SNIFF_BYTES = 1_024;
+const MAX_PARSER_BATCH_CHARS = 8_192;
+const MAX_PARSER_BATCH_PARTS = 256;
 
 function createHtmlTextDecoder(charset: string): TextDecoder {
 	try {
@@ -3413,15 +3415,48 @@ function createHtmlTextDecoder(charset: string): TextDecoder {
 	}
 }
 
+type DecodedTextBatcher = {
+	push(text: string): void;
+	flush(): void;
+};
+
+function createDecodedTextBatcher(parser: RecipeHtmlStreamParser): DecodedTextBatcher {
+	let parts: string[] = [];
+	let length = 0;
+
+	const flush = () => {
+		if (parts.length === 0) return;
+		parser.write(parts.length === 1 ? parts[0] : parts.join(''));
+		parts = [];
+		length = 0;
+	};
+
+	return {
+		push(text) {
+			let offset = 0;
+			while (offset < text.length) {
+				const partLength = Math.min(MAX_PARSER_BATCH_CHARS - length, text.length - offset);
+				parts.push(text.slice(offset, offset + partLength));
+				length += partLength;
+				offset += partLength;
+				if (length >= MAX_PARSER_BATCH_CHARS || parts.length >= MAX_PARSER_BATCH_PARTS) {
+					flush();
+				}
+			}
+		},
+		flush
+	};
+}
+
 function feedDecodedBytes(
 	bytes: Uint8Array,
 	decoder: TextDecoder,
-	parser: RecipeHtmlStreamParser,
+	batcher: DecodedTextBatcher,
 	stream: boolean
 ): void {
 	if (bytes.byteLength <= DECODE_CHUNK_BYTES) {
 		const decoded = decoder.decode(bytes, { stream });
-		if (decoded) parser.write(decoded);
+		if (decoded) batcher.push(decoded);
 		return;
 	}
 	for (let offset = 0; offset < bytes.byteLength; offset += DECODE_CHUNK_BYTES) {
@@ -3430,7 +3465,7 @@ function feedDecodedBytes(
 		const decoded = decoder.decode(bytes.subarray(offset, end), {
 			stream: stream || !isLastSlice
 		});
-		if (decoded) parser.write(decoded);
+		if (decoded) batcher.push(decoded);
 	}
 }
 
@@ -3446,6 +3481,7 @@ async function decodeRecipePageHtml(
 		requireSameOriginCanonical: true,
 		validateHttpsUrl: safeHttpsUrl
 	});
+	const batcher = createDecodedTextBatcher(parser);
 
 	if (!response.body) {
 		let rawBytes: Uint8Array;
@@ -3459,7 +3495,8 @@ async function decodeRecipePageHtml(
 			throw new AIRequestError('Recipe page is larger than 1 MB.', 413);
 		}
 		const decoder = createHtmlTextDecoder(extractHtmlCharset(rawBytes, contentType));
-		feedDecodedBytes(rawBytes, decoder, parser, false);
+		feedDecodedBytes(rawBytes, decoder, batcher, false);
+		batcher.flush();
 		return parser.end();
 	}
 
@@ -3485,7 +3522,7 @@ async function decodeRecipePageHtml(
 		}
 		decoder = createHtmlTextDecoder(extractHtmlCharset(sniffBytes, contentType));
 		if (sniffBytes.byteLength > 0) {
-			feedDecodedBytes(sniffBytes, decoder, parser, !isFinal);
+			feedDecodedBytes(sniffBytes, decoder, batcher, !isFinal);
 		}
 		headChunks.length = 0;
 	};
@@ -3515,7 +3552,7 @@ async function decodeRecipePageHtml(
 					initDecoderAndFlushHead(false);
 				}
 			} else {
-				feedDecodedBytes(chunk, decoder, parser, true);
+				feedDecodedBytes(chunk, decoder, batcher, true);
 			}
 		}
 		assertRequestActive(requestSignal);
@@ -3523,8 +3560,9 @@ async function decodeRecipePageHtml(
 			initDecoderAndFlushHead(true);
 		} else {
 			const tail = decoder.decode();
-			if (tail) parser.write(tail);
+			if (tail) batcher.push(tail);
 		}
+		batcher.flush();
 		return parser.end();
 	} catch (error) {
 		await reader.cancel().catch(() => undefined);

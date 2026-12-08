@@ -729,7 +729,7 @@ function sanitizeDismissedShopping(value: unknown): AppState['dismissedShopping'
 	for (const [rawScope, rawEntries] of Object.entries(value)) {
 		if (scopeCount >= 200) break;
 		const scope = rawScope.trim().slice(0, 200);
-		if (!scope || !isRecord(rawEntries)) continue;
+		if (!scope || scope === '__proto__' || !isRecord(rawEntries)) continue;
 		const entries: Record<string, boolean> = {};
 		let entryCount = 0;
 		for (const [rawKey, dismissed] of Object.entries(rawEntries)) {

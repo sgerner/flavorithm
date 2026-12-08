@@ -1753,6 +1753,7 @@ test('sanitizeKitchenState handles colliding dismissedShopping keys, colliding s
 	assert.equal(Object.keys(sanitized.dismissedShopping).length, 200);
 	assert.deepEqual(sanitized.dismissedShopping['week-1'], { newItem: true });
 	assert.deepEqual(sanitized.dismissedShopping[sharedScopePrefix], { second: true });
+	assert.equal(Object.getPrototypeOf(sanitized.dismissedShopping), Object.prototype);
 	assert.equal(Object.hasOwn(sanitized.dismissedShopping, '__proto__'), false);
 	assert.equal(Object.hasOwn(sanitized.dismissedShopping, 'toString'), true);
 	assert.equal(Object.hasOwn(sanitized.dismissedShopping, 'constructor'), true);

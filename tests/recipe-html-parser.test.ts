@@ -123,6 +123,67 @@ test('createRecipeHtmlStreamParser produces identical results across single-chun
 	assert.ok(!full.bodyText.includes('Home'));
 });
 
+test('raw-text collectors bound tiny parser chunks and preserve exact title and JSON-LD text', () => {
+	const title = 'One character at a time '.repeat(40).trim();
+	const record = {
+		'@type': 'Article',
+		headline: 'Tiny chunks',
+		description: 'Description preserved exactly. '.repeat(80)
+	};
+	const html = `<html><head><title>${title}</title><script type="application/ld+json">${JSON.stringify(record)}</script></head><body><p>Readable body.</p></body></html>`;
+	const flushCounts: Record<'jsonLd' | 'title', number[]> = { jsonLd: [], title: [] };
+	const parsed = parseInChunks(
+		html,
+		1,
+		defaultParserOptions('https://recipes.example.com/tiny-chunks', {
+			onRawTextCollectorFlush: (collector, partCount) => flushCounts[collector].push(partCount)
+		})
+	);
+
+	assert.equal(parsed.pageTitles[0], title);
+	assert.deepEqual(parsed.jsonLdRecords, [record]);
+	for (const collector of ['jsonLd', 'title'] as const) {
+		assert.ok(
+			flushCounts[collector].length > 0,
+			`${collector} collector should flush bounded batches`
+		);
+		assert.ok(flushCounts[collector].every((partCount) => partCount <= 256));
+	}
+});
+
+test('importRecipeFromUrl parses one-byte response chunks with exact structured output', async () => {
+	const structuredJson = JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'Recipe',
+		name: 'One Byte Stew',
+		description: 'One-byte chunking '.repeat(500),
+		recipeYield: '3 servings',
+		recipeIngredient: ['2 cups beans', '1 cup broth'],
+		recipeInstructions: ['Simmer until tender.']
+	});
+	const html = `<html><head><title>One Byte Stew</title><script type="application/ld+json">${structuredJson}</script></head><body></body></html>`;
+	const bytes = new TextEncoder().encode(html);
+	const result = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/one-byte-stew' },
+		async () =>
+			new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						for (let offset = 0; offset < bytes.length; offset += 1) {
+							controller.enqueue(bytes.subarray(offset, offset + 1));
+						}
+						controller.close();
+					}
+				}),
+				{ status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } }
+			)
+	);
+
+	assert.equal(result.recipe.title, 'One Byte Stew');
+	assert.equal(result.recipe.ingredients.length, 2);
+	assert.deepEqual(result.recipe.steps, ['Simmer until tender.']);
+});
+
 test('importRecipeFromUrl parses JSON-LD at most once on structured hits with adjustments and on fallback pages with JSON-LD captions', async () => {
 	const originalJsonParse = JSON.parse;
 
