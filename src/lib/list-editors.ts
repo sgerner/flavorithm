@@ -2,6 +2,7 @@ import { escapeSelectorValue } from './focus.ts';
 import {
 	CANONICAL_PANTRY_CATEGORIES,
 	countRemainingShoppingItems,
+	defaultRestockQuantity,
 	expiryStatus,
 	filterShoppingItems,
 	formatMealPlanScopeDateLabel,
@@ -13,6 +14,7 @@ import {
 	resolvePantryRestockBaseline,
 	resolveShoppingFilter,
 	resolveShoppingRecipeScope,
+	roundPantryQuantity,
 	snapshotShoppingItem,
 	sortShoppingItems,
 	type ExpiryStatus,
@@ -131,6 +133,70 @@ export function applyPantryDraft(pantry: readonly Ingredient[], draft: PantryDra
 		};
 		if (normalized.expires) updated.expires = normalized.expires;
 		else delete updated.expires;
+		if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
+		else delete updated.restockQuantity;
+		return updated;
+	});
+}
+
+/**
+ * Adjust a pantry item's quantity by `delta`, clamping to `[0, MAX_SHOPPING_QUANTITY]`,
+ * promoting sample ingredients on change, and preserving `restockQuantity` when reaching `0`.
+ */
+export function adjustPantryItemQuantity(
+	pantry: readonly Ingredient[],
+	itemId: string,
+	delta: number
+): Ingredient[] {
+	if (!Number.isFinite(delta) || delta === 0) return [...pantry];
+	return pantry.map((item) => {
+		if (item.id !== itemId) return item;
+		const currentQuantity = Number.isFinite(item.quantity) && item.quantity > 0 ? item.quantity : 0;
+		const nextQuantity = roundPantryQuantity(
+			Math.min(MAX_SHOPPING_QUANTITY, Math.max(0, currentQuantity + delta))
+		);
+		if (nextQuantity === item.quantity) return item;
+		const restockQuantity = resolvePantryRestockBaseline(
+			{ name: item.name, quantity: nextQuantity, unit: item.unit },
+			item
+		);
+		const updated: Ingredient = {
+			...promoteSampleIngredient(item),
+			quantity: nextQuantity
+		};
+		if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
+		else delete updated.restockQuantity;
+		return updated;
+	});
+}
+
+/**
+ * Toggle a pantry item between in-stock and out-of-stock (`0`), preserving `restockQuantity`
+ * when depleting and restoring it (or falling back to `defaultRestockQuantity`) when refilling.
+ */
+export function togglePantryItemStock(pantry: readonly Ingredient[], itemId: string): Ingredient[] {
+	return pantry.map((item) => {
+		if (item.id !== itemId) return item;
+		const depleted = Number.isFinite(item.quantity) && item.quantity <= 0;
+		const nextQuantity = depleted
+			? (resolvePantryRestockBaseline(
+					{
+						name: item.name,
+						quantity: 0,
+						unit: item.unit,
+						restockQuantity: item.restockQuantity
+					},
+					item
+				) ?? defaultRestockQuantity(item.unit))
+			: 0;
+		const restockQuantity = resolvePantryRestockBaseline(
+			{ name: item.name, quantity: nextQuantity, unit: item.unit },
+			item
+		);
+		const updated: Ingredient = {
+			...promoteSampleIngredient(item),
+			quantity: nextQuantity
+		};
 		if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
 		else delete updated.restockQuantity;
 		return updated;
@@ -417,9 +483,11 @@ export function resolveNextSurvivingRowId(
 	return null;
 }
 
+export type PantryFocusKind = 'edit' | 'restock' | 'remove' | 'dec' | 'inc' | 'stock-toggle';
+
 export function pantryFocusSelectors(
 	nextRowId: string | null,
-	kind: 'edit' | 'restock' | 'remove' = 'edit'
+	kind: PantryFocusKind = 'edit'
 ): string[] {
 	const fallbacks = ['[data-pantry-reset-filters]', '[data-pantry-add]'];
 	if (!nextRowId) return fallbacks;
@@ -430,6 +498,45 @@ export function pantryFocusSelectors(
 			`.pantry-row:not([inert]) [data-pantry-edit="${escaped}"]`,
 			`.pantry-row:not([inert]) [data-pantry-remove="${escaped}"]`,
 			`[data-pantry-restock="${escaped}"]`,
+			`[data-pantry-edit="${escaped}"]`,
+			`[data-pantry-remove="${escaped}"]`,
+			...fallbacks
+		];
+	}
+	if (kind === 'dec') {
+		return [
+			`.pantry-row:not([inert]) [data-pantry-dec="${escaped}"]`,
+			`.pantry-row:not([inert]) [data-pantry-inc="${escaped}"]`,
+			`.pantry-row:not([inert]) [data-pantry-stock-toggle="${escaped}"]`,
+			`.pantry-row:not([inert]) [data-pantry-edit="${escaped}"]`,
+			`.pantry-row:not([inert]) [data-pantry-remove="${escaped}"]`,
+			`[data-pantry-dec="${escaped}"]`,
+			`[data-pantry-inc="${escaped}"]`,
+			`[data-pantry-stock-toggle="${escaped}"]`,
+			`[data-pantry-edit="${escaped}"]`,
+			`[data-pantry-remove="${escaped}"]`,
+			...fallbacks
+		];
+	}
+	if (kind === 'inc') {
+		return [
+			`.pantry-row:not([inert]) [data-pantry-inc="${escaped}"]`,
+			`.pantry-row:not([inert]) [data-pantry-stock-toggle="${escaped}"]`,
+			`.pantry-row:not([inert]) [data-pantry-edit="${escaped}"]`,
+			`.pantry-row:not([inert]) [data-pantry-remove="${escaped}"]`,
+			`[data-pantry-inc="${escaped}"]`,
+			`[data-pantry-stock-toggle="${escaped}"]`,
+			`[data-pantry-edit="${escaped}"]`,
+			`[data-pantry-remove="${escaped}"]`,
+			...fallbacks
+		];
+	}
+	if (kind === 'stock-toggle') {
+		return [
+			`.pantry-row:not([inert]) [data-pantry-stock-toggle="${escaped}"]`,
+			`.pantry-row:not([inert]) [data-pantry-edit="${escaped}"]`,
+			`.pantry-row:not([inert]) [data-pantry-remove="${escaped}"]`,
+			`[data-pantry-stock-toggle="${escaped}"]`,
 			`[data-pantry-edit="${escaped}"]`,
 			`[data-pantry-remove="${escaped}"]`,
 			...fallbacks

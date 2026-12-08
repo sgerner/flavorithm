@@ -57,6 +57,7 @@ import {
 	deleteRecipe,
 	deleteShoppingItem,
 	deriveShoppingItemAttribution,
+	discardExpiredPantryItems,
 	expiryStatus,
 	extractIngredientCategoryTag,
 	filterPantryItems,
@@ -91,6 +92,7 @@ import {
 	resolveShoppingRecipeScope,
 	resolveShoppingSourceFilter,
 	restockDepletedPantryItems,
+	restockExpiredPantryItems,
 	restoreShoppingItem,
 	retireCheckedShoppingItems,
 	revertShoppingItem,
@@ -12298,5 +12300,240 @@ test('movePurchasesToPantry with selectedIds moves only matching checked items a
 			{ id: 's-onion', checked: false },
 			{ id: 's-manual-checked', checked: true }
 		]
+	);
+});
+
+test('restockExpiredPantryItems handles single and bulk restock, deduplication, fresh sibling coverage, and MAX_SHOPPING_ITEMS overflow', () => {
+	const now = new Date(2026, 11, 8, 12);
+	let seq = 0;
+	const createId = () => `exp-shop-${++seq}`;
+
+	const initialPantry: Ingredient[] = [
+		{
+			id: 'exp-yogurt',
+			name: 'Greek yogurt',
+			quantity: 1,
+			unit: 'tub',
+			category: 'Dairy & eggs',
+			expires: '2026-12-03',
+			restockQuantity: 2
+		},
+		{
+			id: 'exp-spinach',
+			name: 'Baby spinach',
+			quantity: 2,
+			unit: 'bag',
+			category: 'Produce',
+			expires: '2026-12-04'
+		},
+		{
+			id: 'exp-milk-old',
+			name: 'Whole milk',
+			quantity: 1,
+			unit: 'carton',
+			category: 'Dairy & eggs',
+			expires: '2026-12-01'
+		},
+		{
+			id: 'fresh-milk-new',
+			name: 'Whole milk',
+			quantity: 1,
+			unit: 'carton',
+			category: 'Dairy & eggs',
+			expires: '2026-12-20'
+		},
+		{
+			id: 'exp-garlic',
+			name: 'Garlic',
+			quantity: 3,
+			unit: 'clove',
+			category: 'Produce',
+			expires: '2026-12-02'
+		},
+		{
+			id: 'exp-broth',
+			name: 'Chicken broth',
+			quantity: 4,
+			unit: 'cup',
+			category: 'Canned goods',
+			expires: '2026-12-01'
+		},
+		{
+			id: 'soon-lemon',
+			name: 'Lemon',
+			quantity: 2,
+			unit: 'piece',
+			category: 'Produce',
+			expires: '2026-12-09'
+		},
+		{
+			id: 'depleted-expired',
+			name: 'Heavy cream',
+			quantity: 0,
+			unit: 'cup',
+			category: 'Dairy & eggs',
+			expires: '2026-12-01'
+		}
+	];
+	const initialShopping: ShoppingItem[] = [
+		{
+			id: 'shop-garlic',
+			name: 'Garlic',
+			quantity: 1,
+			unit: 'clove',
+			checked: false
+		},
+		{
+			id: 'shop-broth-scoped',
+			name: 'Chicken broth',
+			quantity: 2,
+			unit: 'cup',
+			checked: false,
+			sourceKey: 'week:2026-12-07'
+		}
+	];
+
+	// 1. Single-row expired restock uses restockQuantity (2 tub) and leaves other expired lots alone
+	const single = restockExpiredPantryItems(
+		initialPantry,
+		initialShopping,
+		['exp-yogurt'],
+		createId,
+		now
+	);
+	assert.equal(single.restockedCount, 1);
+	assert.equal(single.addedCount, 1);
+	assert.equal(
+		single.pantry.some((item) => item.id === 'exp-yogurt'),
+		false
+	);
+	assert.equal(
+		single.pantry.some((item) => item.id === 'exp-spinach'),
+		true
+	);
+	const addedYogurt = single.shopping.find((item) => item.name === 'Greek yogurt');
+	assert.ok(addedYogurt);
+	assert.equal(addedYogurt.quantity, 2);
+	assert.equal(addedYogurt.unit, 'tub');
+	assert.equal(addedYogurt.category, 'Dairy & eggs');
+
+	// 2. Bulk expired restock:
+	// - exp-spinach -> added with lot quantity (2 bag)
+	// - exp-milk-old -> removed without duplicating shopping entry because fresh-milk-new is in stock
+	// - exp-garlic -> deduplicated against existing unchecked manual shopping item (not duplicated)
+	// - exp-broth -> raises scoped shopping floor to 4 cup without duplicating
+	// - soon-lemon, fresh-milk-new, depleted-expired -> untouched
+	const bulk = restockExpiredPantryItems(single.pantry, single.shopping, undefined, createId, now);
+	assert.equal(bulk.restockedCount, 4);
+	assert.equal(bulk.addedCount, 1);
+	assert.deepEqual(
+		bulk.pantry.map((item) => item.id),
+		['fresh-milk-new', 'soon-lemon', 'depleted-expired']
+	);
+	assert.equal(
+		bulk.shopping.some((item) => item.name === 'Whole milk'),
+		false
+	);
+	assert.equal(bulk.shopping.filter((item) => item.name === 'Garlic').length, 1);
+	const addedSpinach = bulk.shopping.find((item) => item.name === 'Baby spinach');
+	assert.ok(addedSpinach);
+	assert.equal(addedSpinach.quantity, 2);
+	assert.equal(addedSpinach.unit, 'bag');
+	const scopedBroth = bulk.shopping.find((item) => item.id === 'shop-broth-scoped');
+	assert.equal(scopedBroth?.quantity, 4);
+	assert.equal(scopedBroth?.restockQuantity, 4);
+
+	// 3. MAX_SHOPPING_ITEMS overflow keeps overflow expired lots in pantry instead of dropping them
+	const fullShopping: ShoppingItem[] = Array.from({ length: 999 }, (_, index) => ({
+		id: `full-${index}`,
+		name: `Existing item ${index}`,
+		quantity: 1,
+		unit: 'piece',
+		checked: false
+	}));
+	const overflowPantry: Ingredient[] = [
+		{
+			id: 'exp-1',
+			name: 'Expired alpha',
+			quantity: 1,
+			unit: 'piece',
+			category: 'Produce',
+			expires: '2026-12-01'
+		},
+		{
+			id: 'exp-2',
+			name: 'Expired beta',
+			quantity: 1,
+			unit: 'piece',
+			category: 'Produce',
+			expires: '2026-12-02'
+		}
+	];
+	const capped = restockExpiredPantryItems(overflowPantry, fullShopping, undefined, createId, now);
+	assert.equal(capped.restockedCount, 1);
+	assert.equal(capped.addedCount, 1);
+	assert.equal(capped.shopping.length, 1_000);
+	assert.deepEqual(
+		capped.pantry.map((item) => item.id),
+		['exp-2']
+	);
+});
+
+test('discardExpiredPantryItems removes selected or all expired in-stock lots while preserving fresh, soon, and depleted rows', () => {
+	const now = new Date(2026, 11, 8, 12);
+	const pantryList: Ingredient[] = [
+		{
+			id: 'exp-1',
+			name: 'Greek yogurt',
+			quantity: 1,
+			unit: 'tub',
+			category: 'Dairy & eggs',
+			expires: '2026-12-03'
+		},
+		{
+			id: 'exp-2',
+			name: 'Baby spinach',
+			quantity: 1,
+			unit: 'bag',
+			category: 'Produce',
+			expires: '2026-12-04'
+		},
+		{
+			id: 'fresh-1',
+			name: 'Chickpeas',
+			quantity: 2,
+			unit: 'can',
+			category: 'Canned goods'
+		},
+		{
+			id: 'soon-1',
+			name: 'Cilantro',
+			quantity: 1,
+			unit: 'bunch',
+			category: 'Produce',
+			expires: '2026-12-09'
+		},
+		{
+			id: 'depleted-past',
+			name: 'Cream',
+			quantity: 0,
+			unit: 'cup',
+			category: 'Dairy & eggs',
+			expires: '2026-12-01'
+		}
+	];
+
+	const single = discardExpiredPantryItems(pantryList, ['exp-1'], now);
+	assert.equal(single.discardedCount, 1);
+	assert.deepEqual(
+		single.pantry.map((item) => item.id),
+		['exp-2', 'fresh-1', 'soon-1', 'depleted-past']
+	);
+
+	const bulk = discardExpiredPantryItems(pantryList, undefined, now);
+	assert.equal(bulk.discardedCount, 2);
+	assert.deepEqual(
+		bulk.pantry.map((item) => item.id),
+		['fresh-1', 'soon-1', 'depleted-past']
 	);
 });

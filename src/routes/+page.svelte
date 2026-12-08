@@ -245,6 +245,7 @@
 		deleteShoppingRow,
 		deriveMealPlanScopeBarState,
 		deriveShoppingItemAttribution,
+		discardExpiredPantryItems,
 		expiryStatus,
 		filterPantryItems,
 		filterShoppingItems,
@@ -280,6 +281,7 @@
 		resolveShoppingFilter,
 		resolveShoppingSourceFilter,
 		restockDepletedPantryItems,
+		restockExpiredPantryItems,
 		restoreShoppingRow,
 		retireCheckedShoppingItems,
 		retireOtherMealPlanScopes,
@@ -312,6 +314,7 @@
 		type StagedPantryItem
 	} from '#lib/kitchen-workflows.ts';
 	import {
+		adjustPantryItemQuantity,
 		applyPantryDraft,
 		clearShoppingItemNote,
 		commitShoppingDraft,
@@ -324,6 +327,8 @@
 		shoppingSourceLabel as formatShoppingSourceLabel,
 		switchShoppingDraft,
 		switchShoppingNoteDraft,
+		togglePantryItemStock,
+		type PantryFocusKind,
 		type ShoppingDraftWithId,
 		type ShoppingNoteDraft
 	} from '#lib/list-editors.ts';
@@ -3592,7 +3597,7 @@
 			activeFocusDoc()
 		);
 	}
-	async function focusPantryEditButton(id: string | null, kind: 'edit' | 'restock' = 'edit') {
+	async function focusPantryEditButton(id: string | null, kind: PantryFocusKind = 'edit') {
 		await tick();
 		focusFirstMatching(pantryFocusSelectors(id, kind), activeFocusDoc());
 	}
@@ -3647,6 +3652,67 @@
 		const nextRowId = resolveNextSurvivingRowId(previousIds, editedId, survivingIds);
 		await focusPantryEditButton(nextRowId);
 		return true;
+	}
+	async function applyPantryQuickUpdate(
+		item: AppState['pantry'][number],
+		updater: (pantry: AppState['pantry']) => AppState['pantry'],
+		focusKind: PantryFocusKind
+	) {
+		if (!requireActiveHouseholdSession()) return;
+		if (pantryDraft && pantryDraft.id !== item.id) {
+			if (!(await savePantryEdit(false))) return;
+		} else if (pantryDraft?.id === item.id) {
+			pantryDraft = null;
+			pantryEditSubmitted = false;
+		}
+		const previousItem = kitchen.pantry.find((entry) => entry.id === item.id);
+		if (!previousItem) return;
+		const preEditMealScopes = activeMealPlanScopes(kitchen.shopping);
+		const preEditRecipeIds = activeRecipeScopeIds(kitchen.shopping, kitchen.recipes);
+		const previousIds = visiblePantry.map((entry) => entry.id);
+		const nextPantry = updater(kitchen.pantry);
+		const savedItem = nextPantry.find((entry) => entry.id === item.id);
+		if (savedItem === previousItem) return;
+		const now = currentCalendarNow();
+		kitchen.pantry = nextPantry;
+		if (savedItem) {
+			const added = addedNonExpiredPantryItem(previousItem, savedItem, now);
+			if (added) {
+				kitchen.shopping = retireCheckedShoppingItems(kitchen.shopping, [added], now);
+			}
+		}
+		const retired = refreshActiveScopes(preEditMealScopes, preEditRecipeIds);
+		notifyRetiredCustomized(retired);
+		const survivingIds = sortPantryItems(
+			filterPantryItems(
+				nextPantry,
+				{
+					query: pantryQuery,
+					category: pantryCategory,
+					expiry: pantryFilter,
+					stock: pantryStock
+				},
+				now
+			),
+			pantrySort
+		).map((entry) => entry.id);
+		if (!survivingIds.length) announcePantryFilter();
+		const nextRowId = resolveNextSurvivingRowId(previousIds, item.id, survivingIds);
+		await focusPantryEditButton(nextRowId, focusKind);
+	}
+	async function adjustPantryQuantity(item: AppState['pantry'][number], delta: number) {
+		await applyPantryQuickUpdate(
+			item,
+			(pantry) => adjustPantryItemQuantity(pantry, item.id, delta),
+			delta < 0 ? 'dec' : 'inc'
+		);
+	}
+	async function togglePantryStock(item: AppState['pantry'][number]) {
+		await applyPantryQuickUpdate(
+			item,
+			(pantry) => togglePantryItemStock(pantry, item.id),
+			'stock-toggle'
+		);
 	}
 	function handlePantryInputKeydown(event: KeyboardEvent) {
 		if (event.key === 'Escape') {
@@ -10526,6 +10592,126 @@
 			}
 		}
 	}
+	async function restockExpiredPantryItemsHandler(selectedIds?: string[]) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		const now = currentCalendarNow();
+		const previousVisibleIds = page === 'pantry' ? visiblePantry.map((entry) => entry.id) : [];
+		const targetId =
+			selectedIds?.[0] ??
+			kitchen.pantry.find(
+				(item) =>
+					previousVisibleIds.includes(item.id) &&
+					Number.isFinite(item.quantity) &&
+					item.quantity > 0 &&
+					expiryStatus(item.expires, now) === 'expired'
+			)?.id ??
+			'';
+		const applied = applyPantryShoppingMutation({
+			refreshScopes: true,
+			mutate: (previous) => {
+				const result = restockExpiredPantryItems(
+					previous.pantry,
+					previous.shopping,
+					selectedIds,
+					undefined,
+					now
+				);
+				if (!result.restockedCount) return null;
+				const singleName =
+					selectedIds?.length === 1
+						? previous.pantry.find((item) => item.id === selectedIds[0])?.name
+						: undefined;
+				const message = singleName
+					? result.addedCount
+						? `Discarded ${singleName} and added to your shopping list.`
+						: `Discarded ${singleName}; already on your shopping list.`
+					: result.addedCount
+						? `Discarded ${result.restockedCount} expired item${result.restockedCount === 1 ? '' : 's'} and added ${result.addedCount} to your shopping list.`
+						: `Discarded ${result.restockedCount} expired item${result.restockedCount === 1 ? '' : 's'}; already covered.`;
+				return { pantry: result.pantry, shopping: result.shopping, message };
+			},
+			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+		});
+		if (!applied) return;
+		if (page === 'pantry') {
+			const survivingIds = sortPantryItems(
+				filterPantryItems(
+					kitchen.pantry,
+					{
+						query: pantryQuery,
+						category: pantryCategory,
+						expiry: pantryFilter,
+						stock: pantryStock
+					},
+					now
+				),
+				pantrySort
+			).map((entry) => entry.id);
+			if (!survivingIds.length) announcePantryFilter();
+			const nextRowId = resolveNextSurvivingRowId(previousVisibleIds, targetId, survivingIds);
+			await tick();
+			const doc = activeFocusDoc();
+			if (selectedIds?.length || hasLostFocus(doc)) {
+				focusFirstMatching(pantryFocusSelectors(nextRowId, 'restock'), doc);
+			}
+		}
+	}
+	async function discardExpiredPantryItemsHandler(selectedIds?: string[]) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		const now = currentCalendarNow();
+		const previousVisibleIds = page === 'pantry' ? visiblePantry.map((entry) => entry.id) : [];
+		const targetId =
+			selectedIds?.[0] ??
+			kitchen.pantry.find(
+				(item) =>
+					previousVisibleIds.includes(item.id) &&
+					Number.isFinite(item.quantity) &&
+					item.quantity > 0 &&
+					expiryStatus(item.expires, now) === 'expired'
+			)?.id ??
+			'';
+		const applied = applyPantryShoppingMutation({
+			refreshScopes: true,
+			mutate: (previous) => {
+				const result = discardExpiredPantryItems(previous.pantry, selectedIds, now);
+				if (!result.discardedCount) return null;
+				const singleName =
+					selectedIds?.length === 1
+						? previous.pantry.find((item) => item.id === selectedIds[0])?.name
+						: undefined;
+				const message = singleName
+					? `Discarded expired ${singleName}.`
+					: `Discarded ${result.discardedCount} expired item${result.discardedCount === 1 ? '' : 's'}.`;
+				return { pantry: result.pantry, shopping: previous.shopping, message };
+			},
+			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+		});
+		if (!applied) return;
+		if (page === 'pantry') {
+			const survivingIds = sortPantryItems(
+				filterPantryItems(
+					kitchen.pantry,
+					{
+						query: pantryQuery,
+						category: pantryCategory,
+						expiry: pantryFilter,
+						stock: pantryStock
+					},
+					now
+				),
+				pantrySort
+			).map((entry) => entry.id);
+			if (!survivingIds.length) announcePantryFilter();
+			const nextRowId = resolveNextSurvivingRowId(previousVisibleIds, targetId, survivingIds);
+			await tick();
+			const doc = activeFocusDoc();
+			if (selectedIds?.length || hasLostFocus(doc)) {
+				focusFirstMatching(pantryFocusSelectors(nextRowId, 'edit'), doc);
+			}
+		}
+	}
 	function useFirstIngredients(items: AppState['pantry']) {
 		commitInlineEdits();
 		const targetIds = new Set(items.map((item) => item.id));
@@ -14542,6 +14728,8 @@
 						onAnnounceFilter={announcePantryFilter}
 						onAddIngredients={() => openModal('pantry')}
 						onRestock={restockPantryItems}
+						onRestockExpired={restockExpiredPantryItemsHandler}
+						onDiscardExpired={discardExpiredPantryItemsHandler}
 						onRemoveItem={removePantryItem}
 						onClearDepleted={clearDepletedPantryItems}
 						onFreshKitchen={freshKitchen}
@@ -14553,6 +14741,8 @@
 						onStartEdit={startPantryEdit}
 						onSaveEdit={savePantryEdit}
 						onCancelEdit={cancelPantryEdit}
+						onAdjustQuantity={adjustPantryQuantity}
+						onToggleStock={togglePantryStock}
 					/>
 				{:else if page === 'planner'}
 					{@const todayKey = dateKey(new Date())}
