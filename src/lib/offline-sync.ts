@@ -2240,9 +2240,6 @@ export function cloneKitchenValue<T>(value: T): T {
 	}
 }
 
-export const cloneJsonValue = cloneKitchenValue;
-export { cloneKitchenValue as cloneSnapshot };
-
 const collectionIndexCache = new WeakMap<
 	readonly unknown[],
 	Map<string, Record<string, unknown>> | null
@@ -5402,8 +5399,7 @@ function composeDeltaPair(
 	secondBase: AppState,
 	secondLocal: AppState,
 	prefer?: 'local' | 'remote',
-	deletedOfflinePaths?: Set<string>,
-	cloneResult = true
+	deletedOfflinePaths?: Set<string>
 ): { base: AppState; local: AppState; conflicts: DetailedConflict[] } {
 	const conflicts: DetailedConflict[] = [];
 	let cachedLocalsDiffer: boolean | undefined;
@@ -5562,22 +5558,22 @@ function composeDeltaPair(
 
 	if (equal(secondLocal, secondBase)) {
 		return {
-			base: cloneResult ? cloneKitchenValue(firstBase) : firstBase,
-			local: cloneResult ? cloneKitchenValue(firstLocal) : firstLocal,
+			base: firstBase,
+			local: firstLocal,
 			conflicts: []
 		};
 	}
 	if (!deletedOfflinePaths?.size && equal(firstLocal, firstBase)) {
 		return {
-			base: cloneResult ? cloneKitchenValue(secondBase) : secondBase,
-			local: cloneResult ? cloneKitchenValue(secondLocal) : secondLocal,
+			base: secondBase,
+			local: secondLocal,
 			conflicts: []
 		};
 	}
 	if (!deletedOfflinePaths && equal(secondBase, firstLocal)) {
 		return {
-			base: cloneResult ? cloneKitchenValue(firstBase) : firstBase,
-			local: cloneResult ? cloneKitchenValue(secondLocal) : secondLocal,
+			base: firstBase,
+			local: secondLocal,
 			conflicts: []
 		};
 	}
@@ -5627,20 +5623,17 @@ function composeDeltaPair(
 		'kitchen',
 		[]
 	);
-	const rawComposedBase = composed.base as AppState;
+	const base = composed.base as AppState;
 	const rawComposedLocal = composed.local as AppState;
-	const base = cloneResult ? (cloneKitchenValue(rawComposedBase) as AppState) : rawComposedBase;
-	const local = cloneResult
-		? (cloneKitchenValue(rawComposedLocal) as AppState)
-		: {
-				...rawComposedLocal,
-				pantry: rawComposedLocal.pantry.slice(),
-				recipes: validatedImmutableRecipes.has(rawComposedLocal.recipes)
-					? rawComposedLocal.recipes
-					: rawComposedLocal.recipes.slice(),
-				meals: rawComposedLocal.meals.slice(),
-				shopping: rawComposedLocal.shopping.slice()
-			};
+	const local: AppState = {
+		...rawComposedLocal,
+		pantry: rawComposedLocal.pantry.slice(),
+		recipes: validatedImmutableRecipes.has(rawComposedLocal.recipes)
+			? rawComposedLocal.recipes
+			: rawComposedLocal.recipes.slice(),
+		meals: rawComposedLocal.meals.slice(),
+		shopping: rawComposedLocal.shopping.slice()
+	};
 	reconcileOrphanedMeals(local, secondLocal, firstLocal, conflicts, prefer);
 	if (canDecomposeConcurrentMealDeductions && sharedMealBase) {
 		local.meals = normalizeMergedMeals(local.meals);
@@ -5667,7 +5660,7 @@ function composeDeltaPair(
 function composePendingKitchenJournalDetailed(
 	records: PendingJournalRecord[],
 	prefer?: 'local' | 'remote',
-	cloneSingle: boolean | 'sync' = true
+	cloneSingle = false
 ): {
 	ordered: PendingJournalRecord[];
 	base: AppState;
@@ -5680,21 +5673,15 @@ function composePendingKitchenJournalDetailed(
 	if (orderedCanonical.length === 1) {
 		return {
 			ordered,
-			base:
-				cloneSingle === 'sync'
-					? cloneKitchenStateForSync(orderedCanonical[0].pending.base)
-					: cloneSingle
-						? cloneKitchenValue(orderedCanonical[0].pending.base)
-						: orderedCanonical[0].pending.base,
-			local:
-				cloneSingle === 'sync'
-					? cloneKitchenStateForSync(
-							orderedCanonical[0].pending.local,
-							orderedCanonical[0].pending.base
-						)
-					: cloneSingle
-						? cloneKitchenValue(orderedCanonical[0].pending.local)
-						: orderedCanonical[0].pending.local,
+			base: cloneSingle
+				? cloneKitchenStateForSync(orderedCanonical[0].pending.base)
+				: orderedCanonical[0].pending.base,
+			local: cloneSingle
+				? cloneKitchenStateForSync(
+						orderedCanonical[0].pending.local,
+						orderedCanonical[0].pending.base
+					)
+				: orderedCanonical[0].pending.local,
 			conflicts: []
 		};
 	}
@@ -5711,20 +5698,17 @@ function composePendingKitchenJournalDetailed(
 			record.pending.base,
 			record.pending.local,
 			prefer,
-			deletedOfflinePaths,
-			isLastStep && cloneSingle === true
+			deletedOfflinePaths
 		);
-		effectiveBase =
-			isLastStep && cloneSingle === 'sync' ? cloneKitchenStateForSync(step.base) : step.base;
+		effectiveBase = isLastStep && cloneSingle ? cloneKitchenStateForSync(step.base) : step.base;
 		effectiveLocal =
-			isLastStep && cloneSingle === 'sync'
-				? cloneKitchenStateForSync(step.local, effectiveBase)
-				: step.local;
+			isLastStep && cloneSingle ? cloneKitchenStateForSync(step.local, effectiveBase) : step.local;
 		rawConflicts.push(...step.conflicts);
 	}
 	return { ordered, base: effectiveBase, local: effectiveLocal, conflicts: rawConflicts };
 }
 
+/** Compose ordered journal records into a single (effectiveBase, effectiveLocal) delta for sync. */
 export function composePendingKitchenJournalForSync(
 	records: PendingJournalRecord[],
 	prefer?: 'local' | 'remote'
@@ -5734,38 +5718,7 @@ export function composePendingKitchenJournalForSync(
 	local: AppState;
 	conflicts: SyncConflict[];
 } | null {
-	const composed = composePendingKitchenJournalDetailed(records, prefer, 'sync');
-	if (!composed) return null;
-	const conflicts: SyncConflict[] = [];
-	for (const conflict of composed.conflicts) {
-		const entry: SyncConflict = {
-			path: conflict.path,
-			local: conflict.local,
-			remote: conflict.remote
-		};
-		const existingIndex = conflicts.findIndex((item) => item.path === conflict.path);
-		if (existingIndex >= 0) conflicts[existingIndex] = entry;
-		else conflicts.push(entry);
-	}
-	return {
-		ordered: composed.ordered,
-		base: composed.base,
-		local: composed.local,
-		conflicts
-	};
-}
-
-/** Compose ordered journal records into a single (effectiveBase, effectiveLocal) delta. */
-export function composePendingKitchenJournal(
-	records: PendingJournalRecord[],
-	prefer?: 'local' | 'remote'
-): {
-	ordered: PendingJournalRecord[];
-	base: AppState;
-	local: AppState;
-	conflicts: SyncConflict[];
-} | null {
-	const composed = composePendingKitchenJournalDetailed(records, prefer);
+	const composed = composePendingKitchenJournalDetailed(records, prefer, true);
 	if (!composed) return null;
 	const conflicts: SyncConflict[] = [];
 	for (const conflict of composed.conflicts) {
