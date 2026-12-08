@@ -480,8 +480,8 @@ class MockElement extends MockNode {
 	};
 	private _hidden = false;
 	private _inert = false;
+	private _disabled = false;
 	open = false;
-	disabled = false;
 	selected = false;
 	scrollTop = 0;
 	offsetParent: object | null = {};
@@ -507,6 +507,16 @@ class MockElement extends MockNode {
 
 	get id(): string {
 		return this.attributes.get('id') ?? '';
+	}
+
+	get disabled(): boolean {
+		return this._disabled;
+	}
+
+	set disabled(value: boolean) {
+		this._disabled = Boolean(value);
+		if (this._disabled) this.attributes.set('disabled', '');
+		else this.attributes.delete('disabled');
 	}
 
 	set id(value: string) {
@@ -781,9 +791,14 @@ class MockElement extends MockNode {
 	setAttribute(name: string, value: string) {
 		const prevHad = this.attributes.has(name);
 		const prevVal = this.attributes.get(name);
+		if (name === 'disabled' && (value as unknown) === false) {
+			this.attributes.delete('disabled');
+			this._disabled = false;
+			return;
+		}
 		this.attributes.set(name, String(value));
 		if (name === 'open') this.open = true;
-		if (name === 'disabled') this.disabled = true;
+		if (name === 'disabled') this._disabled = true;
 		if (name === 'hidden') this._hidden = true;
 		if (name === 'inert') {
 			this._inert = true;
@@ -3903,5 +3918,179 @@ test(
 			(globalThis as any).fetch = prevFetch;
 			await unmount(instance);
 		}
+	})
+);
+
+test(
+	'RecipeDetail ToggleButton handoff moves focus to adjacent detail-tag-option or #recipe-detail-tag-query when recipe-only tags unmount',
+	withMockDOM(async (doc) => {
+		const detailRoot = doc.el('div');
+		doc.body.append(detailRoot);
+
+		const sampleRecipe: Recipe = {
+			id: 'tag-handoff-detail',
+			title: 'Herb Flatbread',
+			description: 'Quick skillet bread.',
+			image: '/covers/flatbread.jpg',
+			time: 20,
+			servings: 4,
+			difficulty: 'Easy',
+			cuisine: 'Mediterranean',
+			saved: true,
+			tags: ['rare-one', 'rare-two'],
+			ingredients: [{ name: 'Flour', quantity: 200, unit: 'g' }],
+			steps: ['Mix and cook.'],
+			nutrition: {
+				calories: 220,
+				fat: 4,
+				saturatedFat: 1,
+				sodium: 300,
+				carbs: 38,
+				fiber: 2,
+				sugar: 1,
+				protein: 7
+			}
+		};
+
+		const detailProps = svelteInternalClient.proxy({
+			recipe: sampleRecipe,
+			householdTags: [] as string[],
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			edit: () => {},
+			remove: () => {},
+			onUpdateTags: (nextTags: string[]) => {
+				detailProps.recipe = { ...detailProps.recipe, tags: nextTags };
+			},
+			busy: false,
+			completedSteps: [] as number[]
+		});
+
+		const instance = mount(RecipeDetail, {
+			target: detailRoot as unknown as Element,
+			props: detailProps
+		});
+
+		try {
+			flushSync();
+			await flushMicrotasks();
+
+			const editTagsBtn = detailRoot.querySelector('.edit-recipe-tags-button')!;
+			editTagsBtn.dispatchEvent({ type: 'click', bubbles: true });
+			flushSync();
+			await flushMicrotasks();
+
+			const options = detailRoot.querySelectorAll('.detail-tag-option');
+			assert.equal(options.length, 2);
+			const firstOption = options[0];
+			const secondOption = options[1];
+
+			// Removing first recipe-only tag hands focus to the adjacent tag option
+			firstOption.focus();
+			assert.equal(
+				doc.activeElement === firstOption,
+				true,
+				`firstOption.focus failed: connected=${firstOption.isConnected} disabled=${firstOption.disabled} attrDisabled=${firstOption.getAttribute('disabled')} inertOrHidden=${Boolean(firstOption.closest('[inert], [hidden]'))}`
+			);
+			firstOption.dispatchEvent({ type: 'click', bubbles: true });
+			flushSync();
+			await flushMicrotasks();
+			assert.equal(
+				doc.activeElement === secondOption,
+				true,
+				`expected secondOption, got ${doc.activeElement?.tagName}#${doc.activeElement?.id}.${doc.activeElement?.className} (firstConnected=${firstOption.isConnected}, secondConnected=${secondOption.isConnected})`
+			);
+
+			// Removing the last remaining recipe-only tag falls back to #recipe-detail-tag-query
+			secondOption.dispatchEvent({ type: 'click', bubbles: true });
+			flushSync();
+			await flushMicrotasks();
+			const queryInput = detailRoot.querySelector('#recipe-detail-tag-query')!;
+			assert.equal(doc.activeElement === queryInput, true);
+		} finally {
+			await unmount(instance);
+		}
+	})
+);
+
+test(
+	'focusHandoff keeps focus off document.body for draft-tag-chip groups and batch-select-visible',
+	withMockDOM(async (doc) => {
+		const main = doc.el('main', { id: 'kitchen-content', tabindex: '-1' });
+
+		// 1. Draft tag chips group (matching RecipeEditor / RecipeImport options)
+		const field = doc.el('div', { class: 'field' });
+		const tagsInput = doc.el('input', { id: 'editor-tags' });
+		const assist = doc.el('div', { class: 'draft-tag-assist' });
+		const chipsGroup = doc.el('div', { class: 'draft-tag-chips' });
+		const chipA = doc.el('button', { class: 'draft-tag-chip applied', type: 'button' });
+		const chipB = doc.el('button', { class: 'draft-tag-chip applied', type: 'button' });
+		chipsGroup.append(chipA, chipB);
+		assist.append(chipsGroup);
+		field.append(tagsInput, assist);
+
+		// 2. Batch actions bar (matching +page.svelte .batch-select-visible options)
+		const batchActions = doc.el('div', { class: 'batch-recipe-actions' });
+		const selectVisibleBtn = doc.el('button', {
+			class: 'text-button batch-select-visible',
+			type: 'button'
+		});
+		const editTagsBtn = doc.el('button', {
+			class: 'secondary batch-edit-tags-button',
+			type: 'button'
+		});
+		const cancelSelectionBtn = doc.el('button', {
+			class: 'text-button batch-cancel-selection',
+			type: 'button'
+		});
+		batchActions.append(selectVisibleBtn, editTagsBtn, cancelSelectionBtn);
+
+		main.append(field, batchActions);
+		doc.body.append(main);
+
+		const handoffA = focusHandoff(chipA as unknown as HTMLElement, {
+			row: '.draft-tag-chip',
+			target: '.draft-tag-chip',
+			within: '.draft-tag-assist',
+			fallback: '#editor-tags'
+		});
+		const handoffB = focusHandoff(chipB as unknown as HTMLElement, {
+			row: '.draft-tag-chip',
+			target: '.draft-tag-chip',
+			within: '.draft-tag-assist',
+			fallback: '#editor-tags'
+		});
+		const handoffSelectVisible = focusHandoff(selectVisibleBtn as unknown as HTMLElement, {
+			within: '.batch-recipe-actions',
+			target: '.batch-edit-tags-button',
+			fallback: '.batch-cancel-selection'
+		});
+
+		// Removing chipA moves focus to neighbor chipB
+		chipA.focus();
+		chipA.dispatchEvent({ type: 'click', bubbles: true });
+		chipA.remove();
+		handoffA.destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, chipB);
+
+		// Removing last chipB falls back to #editor-tags
+		chipB.dispatchEvent({ type: 'click', bubbles: true });
+		chipB.remove();
+		handoffB.destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, tagsInput);
+
+		// Unmounting .batch-select-visible moves focus to .batch-edit-tags-button
+		selectVisibleBtn.focus();
+		selectVisibleBtn.dispatchEvent({ type: 'click', bubbles: true });
+		selectVisibleBtn.remove();
+		handoffSelectVisible.destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, editTagsBtn);
 	})
 );

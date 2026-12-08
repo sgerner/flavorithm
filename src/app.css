@@ -931,6 +931,22 @@ main {
 	display: grid;
 	gap: 12px;
 }
+.batch-tag-popover-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+.batch-tag-popover-title {
+	font-size: 14px;
+	font-weight: 700;
+	color: var(--ink);
+}
+.batch-tag-popover-close {
+	flex-shrink: 0;
+	min-width: 44px;
+	min-height: 44px;
+}
 .batch-tag-search-box {
 	display: flex;
 	align-items: center;

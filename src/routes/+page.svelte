@@ -2790,6 +2790,32 @@
 	let selectRecipesButton = $state<HTMLButtonElement | null>(null);
 	let batchEditTagsButton = $state<HTMLButtonElement | null>(null);
 	let batchTagSearchInput = $state<HTMLInputElement | null>(null);
+	let batchTagMenuAnchor = $state<HTMLDivElement | null>(null);
+	function closeBatchTagMenu(restoreFocus = false) {
+		batchTagMenuOpen = false;
+		batchTagQuery = '';
+		if (restoreFocus) {
+			batchEditTagsButton?.focus({ preventScroll: true });
+		}
+	}
+	$effect(() => {
+		if (!batchTagMenuOpen || typeof document === 'undefined') return;
+		const onDocumentPointerDown = (event: PointerEvent) => {
+			const target = event.target as
+				(Node & { closest?: (selector: string) => Element | null }) | null;
+			if (
+				target &&
+				(batchTagMenuAnchor?.contains?.(target) || target.closest?.('.batch-tag-menu-anchor'))
+			) {
+				return;
+			}
+			closeBatchTagMenu(false);
+		};
+		document.addEventListener('pointerdown', onDocumentPointerDown);
+		return () => {
+			document.removeEventListener('pointerdown', onDocumentPointerDown);
+		};
+	});
 	$effect(() => {
 		if (page !== 'saved') {
 			if (selectingRecipes || batchTagMenuOpen) {
@@ -12906,10 +12932,15 @@
 									{#if recipes.length > 0 && recipes.some((item) => item.saved && !selectedBatchRecipeIds[item.id])}<button
 											type="button"
 											class="text-button batch-select-visible"
+											use:focusHandoff={{
+												within: '.batch-recipe-actions',
+												target: '.batch-edit-tags-button',
+												fallback: '.batch-cancel-selection'
+											}}
 											onclick={selectAllVisibleSavedRecipes}
 											>Select visible ({recipes.filter((item) => item.saved).length})</button
 										>{/if}
-									<div class="batch-tag-menu-anchor">
+									<div class="batch-tag-menu-anchor" bind:this={batchTagMenuAnchor}>
 										<button
 											bind:this={batchEditTagsButton}
 											type="button"
@@ -12927,6 +12958,16 @@
 												role="region"
 												aria-label="Batch edit tags"
 											>
+												<div class="batch-tag-popover-header">
+													<span class="batch-tag-popover-title">Edit tags</span>
+													<button
+														type="button"
+														class="icon-button batch-tag-popover-close"
+														aria-label="Close batch tag editor"
+														onclick={() => closeBatchTagMenu(true)}
+														><X size={18} aria-hidden="true" /></button
+													>
+												</div>
 												<label class="visually-hidden" for="batch-tag-search"
 													>Search or add canonical tag</label
 												>
