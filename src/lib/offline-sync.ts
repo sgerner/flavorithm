@@ -578,6 +578,62 @@ export function clearDetachedHouseholdRecovery(
 	writeDetachedIndex(storage, user.id, remainingHouseholds);
 }
 
+/**
+ * Restore previously snapshotted detached household recovery entries for `user.id` into storage
+ * without overwriting newer concurrent detachments for the same household.
+ */
+export function restoreDetachedHouseholdRecovery(
+	storage: StorageLike,
+	user: Pick<User, 'id'>,
+	entries: readonly DetachedHouseholdRecovery[]
+): DetachedHouseholdRecovery[] {
+	const restored: DetachedHouseholdRecovery[] = [];
+	const existingHouseholds = new Set(
+		readDetachedHouseholdRecovery(storage, user).map((entry) => entry.householdId)
+	);
+	for (const entry of entries) {
+		if (
+			!entry ||
+			entry.userId !== user.id ||
+			typeof entry.householdId !== 'string' ||
+			!entry.householdId
+		) {
+			continue;
+		}
+		if (
+			!entry.pending &&
+			(!entry.records || entry.records.length === 0) &&
+			(!entry.quarantined || entry.quarantined.length === 0)
+		) {
+			continue;
+		}
+		const targetKey = detachedRecoveryKey({ id: user.id, householdId: entry.householdId });
+		let existing: DetachedHouseholdRecovery | null = null;
+		try {
+			const raw = storage.getItem(targetKey);
+			existing = raw ? parseDetachedRecoveryRaw(raw, user.id, entry.householdId) : null;
+		} catch {
+			existing = null;
+		}
+		if (existing && existing.detachedAt >= entry.detachedAt) {
+			existingHouseholds.add(entry.householdId);
+			continue;
+		}
+		const cloned = cloneKitchenValue(entry);
+		try {
+			storage.setItem(targetKey, JSON.stringify(cloned));
+			existingHouseholds.add(entry.householdId);
+			restored.push(cloned);
+		} catch {
+			// Ignore blocked or read-only storage errors during restore.
+		}
+	}
+	if (restored.length > 0) {
+		writeDetachedIndex(storage, user.id, [...existingHouseholds]);
+	}
+	return restored;
+}
+
 function readStoredConfirmedForDetach(
 	storage: StorageLike,
 	user: Pick<User, 'id' | 'householdId'>

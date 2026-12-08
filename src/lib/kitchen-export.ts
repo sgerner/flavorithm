@@ -1411,32 +1411,90 @@ export function countReferencedBackupCovers(
 	return count;
 }
 
-export function formatBackupReplacePreview(
-	backup: Pick<Extract<ParsedKitchenBackup, { ok: true }>, 'state' | 'covers' | 'exportedAt'>
-): string {
+export type BackupReplacePreview = {
+	primaryCounts: BackupImportItemCounts & { covers: number };
+	detachedCounts: BackupImportItemCounts;
+	detachedHouseholdCount: number;
+	hasDetachedItems: boolean;
+	exportedDate: string | null;
+	primarySummary: string;
+	detachedSummary: string | null;
+};
+
+export function buildBackupReplacePreview(
+	backup: Pick<
+		Extract<ParsedKitchenBackup, { ok: true }>,
+		'state' | 'covers' | 'exportedAt' | 'detachedHouseholds'
+	>,
+	now = new Date()
+): BackupReplacePreview {
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const coverCount = countReferencedBackupCovers(backup.state, backup.covers);
-	const parts = [pluralizeCount(backup.state.recipes.length, 'recipe')];
+	const primaryCounts: BackupImportItemCounts & { covers: number } = {
+		recipes: backup.state.recipes.length,
+		covers: coverCount,
+		pantry: backup.state.pantry.length,
+		meals: backup.state.meals.length,
+		shopping: backup.state.shopping.length
+	};
+	const parts = [pluralizeCount(primaryCounts.recipes, 'recipe')];
 	if (coverCount > 0) {
 		parts.push(pluralizeCount(coverCount, 'cover photo'));
 	}
-	parts.push(pluralizeCount(backup.state.pantry.length, 'pantry item'));
-	parts.push(pluralizeCount(backup.state.meals.length, 'planned meal'));
-	if (backup.state.shopping.length > 0) {
-		parts.push(pluralizeCount(backup.state.shopping.length, 'shopping item'));
+	parts.push(pluralizeCount(primaryCounts.pantry, 'pantry item'));
+	parts.push(pluralizeCount(primaryCounts.meals, 'planned meal'));
+	if (primaryCounts.shopping > 0) {
+		parts.push(pluralizeCount(primaryCounts.shopping, 'shopping item'));
 	}
-	const list = `${parts.slice(0, -1).join(', ')}, and ${parts[parts.length - 1]}`;
+	const list = formatCountList(parts);
+	let exportedDate: string | null = null;
 	let exportedSuffix = '';
 	const parsedDate = Date.parse(backup.exportedAt);
 	if (Number.isFinite(parsedDate)) {
-		const formattedDate = new Intl.DateTimeFormat('en-US', {
+		exportedDate = new Intl.DateTimeFormat('en-US', {
 			month: 'short',
 			day: 'numeric',
 			year: 'numeric',
 			timeZone: 'UTC'
 		}).format(new Date(parsedDate));
-		exportedSuffix = ` (exported ${formattedDate})`;
+		exportedSuffix = ` (exported ${exportedDate})`;
 	}
-	return `Archive contents: ${list}${exportedSuffix}.`;
+	const primarySummary = `Archive contents: ${list}${exportedSuffix}.`;
+	const detachedHouseholds = backup.detachedHouseholds;
+	const folded = foldDetachedHouseholdsIntoState(backup.state, detachedHouseholds, safeNow);
+	const detachedCounts = folded.recoveredCounts;
+	const detachedParts: string[] = [];
+	if (detachedCounts.recipes > 0) {
+		detachedParts.push(pluralizeCount(detachedCounts.recipes, 'recipe'));
+	}
+	if (detachedCounts.pantry > 0) {
+		detachedParts.push(pluralizeCount(detachedCounts.pantry, 'pantry item'));
+	}
+	if (detachedCounts.meals > 0) {
+		detachedParts.push(pluralizeCount(detachedCounts.meals, 'planned meal'));
+	}
+	if (detachedCounts.shopping > 0) {
+		detachedParts.push(pluralizeCount(detachedCounts.shopping, 'shopping item'));
+	}
+	const hasDetachedItems = detachedParts.length > 0;
+	const detachedSummary = hasDetachedItems
+		? `Also folds in ${formatCountList(detachedParts)} from previous household recovery data.`
+		: null;
+	return {
+		primaryCounts,
+		detachedCounts,
+		detachedHouseholdCount: detachedHouseholds?.length ?? 0,
+		hasDetachedItems,
+		exportedDate,
+		primarySummary,
+		detachedSummary
+	};
+}
+
+export function formatBackupReplacePreview(
+	backup: Pick<Extract<ParsedKitchenBackup, { ok: true }>, 'state' | 'covers' | 'exportedAt'>
+): string {
+	return buildBackupReplacePreview(backup).primarySummary;
 }
 
 export function formatBackupImportSummary(
