@@ -48,6 +48,7 @@
 		clearPersistedCachedCovers,
 		collectReferencedCoverIds,
 		getCachedCovers,
+		isValidCoverId,
 		putCachedCovers
 	} from '#lib/cover-cache.ts';
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
@@ -65,7 +66,6 @@
 	import {
 		classifyAuthServerError,
 		describeBy,
-		fieldAria,
 		focusFirstInvalid,
 		MAX_MEAL_NOTE_LENGTH,
 		validatePantryDraft,
@@ -80,7 +80,6 @@
 		validatePassword,
 		validatePlannedServings,
 		validateRegistrationName,
-		validateStagedScanItem,
 		validateThinkingBudget
 	} from '#lib/form-validation.ts';
 	import FormField from '#lib/components/FormField.svelte';
@@ -306,7 +305,6 @@
 		commitShoppingDraft,
 		commitShoppingNoteDraft,
 		createPantryDraft,
-		formatPinnedQuickAddNotice,
 		pantryFocusSelectors,
 		resolveNextSurvivingRowId,
 		shoppingFocusSelectors,
@@ -563,7 +561,13 @@
 	import {
 		createKitchenPersistence,
 		createKitchenSync,
-		DEFAULT_SYNC_COALESCE_MS
+		DEFAULT_SYNC_COALESCE_MS,
+		enqueueCoverUploadIds,
+		pruneUnreferencedCoverUploadQueue,
+		readCoverUploadQueue,
+		recordCoverUploadFailure,
+		removeCoverUploadIds,
+		type CoverUploadQueue
 	} from '#lib/client-sync.ts';
 	import type { SyncConflict } from '#lib/offline-sync.ts';
 	import {
@@ -638,7 +642,9 @@
 	let coverRestoreActive = $state(false);
 	let coverRestoreTotal = $state(0);
 	let coverRestoreUploaded = $state(0);
+	let coverPendingIds = $state<string[]>([]);
 	let coverRestoreFailedIds = $state<string[]>([]);
+	let coverRestoreMissingIds = $state<string[]>([]);
 	let coverRestoreError = $state('');
 	let coverRestoreAbortController: AbortController | null = null;
 	let coverRestoreRunId = 0;
@@ -648,14 +654,33 @@
 	} | null>(null);
 	function abortCoverRestore(resetState = true, options?: { clearCache?: boolean }) {
 		const hadRestoreState = coverRestoreActive || coverRestoreFailedIds.length > 0;
+	function applyCoverQueueState(queue: CoverUploadQueue) {
+		coverPendingIds = queue.ids;
+		coverRestoreFailedIds = queue.failedIds;
+		coverRestoreMissingIds = queue.missingIds;
+		coverRestoreError = queue.error;
+	}
+	function hydrateCoverQueueForUser(targetUser: Pick<User, 'id' | 'householdId'> | null) {
+		if (!targetUser?.id || !targetUser?.householdId) {
+			coverPendingIds = [];
+			coverRestoreFailedIds = [];
+			coverRestoreMissingIds = [];
+			coverRestoreError = '';
+			return;
+		}
+		applyCoverQueueState(readCoverUploadQueue(safeBrowserStorage('localStorage'), targetUser));
+	}
+	function abortCoverRestore(resetState = true) {
 		coverRestoreRunId += 1;
 		coverRestoreAbortController?.abort();
 		coverRestoreAbortController = null;
+		coverRestoreActive = false;
 		if (resetState) {
-			coverRestoreActive = false;
 			coverRestoreTotal = 0;
 			coverRestoreUploaded = 0;
+			coverPendingIds = [];
 			coverRestoreFailedIds = [];
+			coverRestoreMissingIds = [];
 			coverRestoreError = '';
 			if (options?.clearCache ?? hadRestoreState) {
 				clearMemoryCachedCovers();
@@ -1450,7 +1475,6 @@
 		clearEditingShoppingState();
 		shoppingFilter = 'all';
 		shoppingSourceFilter = 'all';
-		recentlyAddedShoppingIds = [];
 		trackedScopes = [];
 		trackedRecipeScopes = [];
 		householdName = '';
@@ -1773,6 +1797,16 @@
 	let pantryInput = $state('');
 	let pantryExpires = $state('');
 	let stagedScanItems = $state<StagedPantryItem[]>([]);
+	let hasStagedScanItems = $derived(
+		stagedScanItems.some(
+			(item) =>
+				Boolean(item.name.trim()) &&
+				item.quantity !== null &&
+				item.quantity !== '' &&
+				Number.isFinite(Number(item.quantity)) &&
+				Number(item.quantity) > 0
+		)
+	);
 	let authMode = $state('register');
 	let name = $state('');
 	let email = $state('');
@@ -2169,25 +2203,12 @@
 	let shoppingQuery = $state('');
 	let shoppingSort = $state<ShoppingSort>('unpurchased-first');
 	let pinnedShoppingRow = $state<{ id: string; index: number } | null>(null);
-	let recentlyAddedShoppingIds = $state<string[]>([]);
 	$effect(() => {
 		const next = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 		if (shoppingFilter !== next) shoppingFilter = next;
 		const nextSource = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
 		if (shoppingSourceFilter !== nextSource) shoppingSourceFilter = nextSource;
 		if (kitchen.shopping.length === 0 && shoppingQuery) shoppingQuery = '';
-		if (recentlyAddedShoppingIds.length > 0) {
-			const existingIds = new Set(kitchen.shopping.map((entry) => entry.id));
-			const nextPinned = recentlyAddedShoppingIds.filter((id) => existingIds.has(id));
-			if (nextPinned.length !== recentlyAddedShoppingIds.length) {
-				recentlyAddedShoppingIds = nextPinned;
-			}
-		}
-	});
-	$effect(() => {
-		if (page !== 'shopping' && recentlyAddedShoppingIds.length > 0) {
-			recentlyAddedShoppingIds = [];
-		}
 	});
 	let shoppingText = $state('');
 	let editingShoppingId = $state('');
@@ -2268,15 +2289,8 @@
 			? validateLeftoverServings(leftoverServings, effectiveCookMaxServings)
 			: ''
 	);
-	let stagedScanErrors = $derived(
-		formSubmitted && modal === 'pantry'
-			? new Map(stagedScanItems.map((item) => [item.id, validateStagedScanItem(item)]))
-			: new Map<string, ReturnType<typeof validateStagedScanItem>>()
-	);
 	let pantryFieldError = $derived(
-		formSubmitted &&
-			modal === 'pantry' &&
-			(stagedScanItems.length === 0 || Boolean(pantryInput.trim()))
+		formSubmitted && modal === 'pantry' && !hasStagedScanItems
 			? validatePantryInput(pantryInput)
 			: ''
 	);
@@ -2566,6 +2580,7 @@
 			clearPendingAIState();
 			clearAIConnectionState();
 			clearHouseholdViewState();
+			abortCoverRestore(true);
 			resetPantryFilters();
 			if (!preserveRoster) {
 				members = [];
@@ -3469,8 +3484,7 @@
 				recipesById,
 				meals: kitchen.meals,
 				attributionIndex: shoppingAttributionIndex,
-				pinnedIds: activeShoppingPinnedIds,
-				alwaysVisibleIds: recentlyAddedShoppingIds
+				pinnedIds: activeShoppingPinnedIds
 			}),
 			shoppingSort,
 			{ pinnedRow: pinnedShoppingRow }
@@ -3674,15 +3688,20 @@
 	function syncStatusOwner(resetState = false) {
 		if (resetState) statusStore.reset();
 		statusStore.setOwner(statusOwner);
+		hydrateCoverQueueForUser(user);
 	}
 	$effect.pre(() => {
 		statusStore.setOwner(statusOwner);
+		if (!lastPantryOwner && user) {
+			hydrateCoverQueueForUser(user);
+		}
 		if (lastPantryOwner && lastPantryOwner !== statusOwner) {
 			resetQuickPlannerServingsState();
 			if (lastPantryOwner !== 'guest:') {
 				if (scanBusy || stagedScanFile) cancelScan(true);
 				cancelGenerate(true);
 				cancelNutrition(true);
+				abortCoverRestore(true);
 				const preservingVoicePantry =
 					!user &&
 					!managedAuth &&
@@ -3695,6 +3714,7 @@
 					if (modal === 'pantry') openModal('');
 				}
 			}
+			hydrateCoverQueueForUser(user);
 			scanReviewOwner = '';
 		}
 		lastPantryOwner = statusOwner;
@@ -3877,13 +3897,6 @@
 		)
 			clearEditingShoppingNoteState();
 		if (!editingShoppingId && !editingShoppingNoteId) pinnedShoppingRow = null;
-		if (recentlyAddedShoppingIds.length > 0) {
-			const existingIds = new Set(kitchen.shopping.map((entry) => entry.id));
-			const nextPinned = recentlyAddedShoppingIds.filter((id) => existingIds.has(id));
-			if (nextPinned.length !== recentlyAddedShoppingIds.length) {
-				recentlyAddedShoppingIds = nextPinned;
-			}
-		}
 		shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 		shoppingSourceFilter = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
 		if (kitchen.shopping.length === 0 && shoppingQuery) shoppingQuery = '';
@@ -4022,26 +4035,8 @@
 	async function clearEditingShoppingNote(item: AppState['shopping'][number]) {
 		if (!requireActiveHouseholdSession()) return;
 		const id = item.id;
-		const previousNote = (
-			(editingShoppingNoteId === id ? editingShoppingNoteSnapshot?.note : undefined) ??
-			item.note ??
-			''
-		).trim();
-		const cleared = clearShoppingItemNote(kitchen.shopping, id);
+		clearShoppingItemNote(kitchen.shopping, id);
 		clearEditingShoppingNoteState();
-		if (cleared && previousNote) {
-			notify(`Note cleared for ${item.name}.`, () => {
-				const current = kitchen.shopping.find((entry) => entry.id === id);
-				if (!current) return;
-				if (editingShoppingNoteId === id) clearEditingShoppingNoteState();
-				normalizeShoppingItem(current, {
-					name: current.name,
-					quantity: current.quantity,
-					unit: current.unit,
-					note: previousNote
-				});
-			});
-		}
 		await focusShoppingNoteButton(id);
 	}
 	async function cancelEditingShoppingNote() {
@@ -4087,8 +4082,7 @@
 				recipesById,
 				meals: kitchen.meals,
 				attributionIndex: shoppingAttributionIndex,
-				pinnedIds: [editingShoppingId, editingShoppingNoteId].filter(Boolean),
-				alwaysVisibleIds: recentlyAddedShoppingIds
+				pinnedIds: [editingShoppingId, editingShoppingNoteId].filter(Boolean)
 			}),
 			shoppingSort,
 			{ pinnedRow: pinnedShoppingRow }
@@ -4218,13 +4212,14 @@
 		});
 	}
 	let identityMismatchSeq = 0;
-	function handleIdentityMismatch(showNotice = true) {
+	function handleIdentityMismatch(showNotice = true, options?: { skipCoverDrain?: boolean }) {
 		identityMismatchSeq += 1;
 		syncing = false;
 		clearTimeout(saveTimer);
 		abortCoverRestore(true);
 		void clearCachedCovers();
 		void reconnectKitchen();
+		void reconnectKitchen(options);
 		if (showNotice) {
 			notify('Your household changed in another tab. Checking for updates.');
 		}
@@ -4765,6 +4760,9 @@
 						if (!returnFromChatGPT && online && hasPendingKitchenSync()) {
 							await retrySync();
 						}
+						if (!returnFromChatGPT && online && !sessionExpired && user?.id === owner) {
+							void drainQueuedCovers();
+						}
 						if (!returnFromChatGPT && attempt === connectionAttempt && user?.id === owner) {
 							void loadModelCatalog();
 						}
@@ -4965,6 +4963,7 @@
 		window.addEventListener('pageshow', restoreSyncLease);
 		document.addEventListener('visibilitychange', refreshSyncLease);
 		return () => {
+			abortCoverRestore(false);
 			unbindLifecycle();
 			cancelIdleWarmup();
 			mobileMedia?.removeEventListener('change', syncMobileViewport);
@@ -5007,11 +5006,26 @@
 		shoppingFilter = resolveShoppingFilter(sanitized.shopping, shoppingFilter);
 		shoppingSourceFilter = resolveShoppingSourceFilter(sanitized.shopping, shoppingSourceFilter);
 	}
-	async function retrySync(prefer?: 'local' | 'remote', expectedEtag?: string | null) {
+	async function retrySync(
+		prefer?: 'local' | 'remote',
+		expectedEtag?: string | null,
+		options?: { skipCoverDrain?: boolean }
+	) {
 		kitchenPersistence?.flush();
 		if (!online || !user || sessionExpired || !kitchenSync) return;
+		const mismatchSeqBeforeSync = identityMismatchSeq;
 		try {
 			await kitchenSync.sync(prefer, prefer ? (expectedEtag ?? reviewedEtag) : undefined);
+			if (
+				!options?.skipCoverDrain &&
+				identityMismatchSeq === mismatchSeqBeforeSync &&
+				online &&
+				user &&
+				!sessionExpired &&
+				!unhydratedReadOnly
+			) {
+				void drainQueuedCovers();
+			}
 		} catch (e) {
 			syncErrors = (e as Error).message;
 			if (
@@ -5024,7 +5038,7 @@
 				return;
 		}
 	}
-	async function reconnectKitchen() {
+	async function reconnectKitchen(options?: { skipCoverDrain?: boolean }) {
 		const previousUserId = user?.id ?? null;
 		const previousHouseholdId = user?.householdId ?? null;
 		kitchenPersistence?.flush();
@@ -5050,7 +5064,8 @@
 					kitchenLoaded = true;
 					showStarter = false;
 				},
-				retrySync: () => retrySync()
+				retrySync: () =>
+					retrySync(undefined, undefined, { skipCoverDrain: options?.skipCoverDrain })
 			});
 			if (user && (user.id !== previousUserId || user.householdId !== previousHouseholdId)) {
 				if (modal === 'delete' && user.id !== previousUserId) {
@@ -5066,6 +5081,18 @@
 					error = '';
 					void refreshHousehold().catch(() => {});
 				}
+			}
+			const identityChanged = Boolean(
+				user && (user.id !== previousUserId || user.householdId !== previousHouseholdId)
+			);
+			if (
+				(!options?.skipCoverDrain || identityChanged) &&
+				user &&
+				online &&
+				!sessionExpired &&
+				!unhydratedReadOnly
+			) {
+				void drainQueuedCovers();
 			}
 		} catch (e) {
 			kitchenSync?.failLoad((e as Error).message);
@@ -5178,6 +5205,9 @@
 		}
 		kitchenSync.flushDeferredRevalidation();
 		await revalidateKitchen({ force: true });
+		if (user && online && !sessionExpired && !unhydratedReadOnly) {
+			void drainQueuedCovers();
+		}
 	}
 	function exportPendingChanges() {
 		kitchenPersistence?.flush();
@@ -5291,9 +5321,6 @@
 		if (page === 'planner' && id !== 'planner') {
 			recordCalendarScroll();
 		}
-		if (page === 'shopping' && id !== 'shopping' && recentlyAddedShoppingIds.length > 0) {
-			recentlyAddedShoppingIds = [];
-		}
 		const hadInlineDraft = Boolean(pantryDraft || editingShoppingId);
 		commitInlineEdits();
 		if (hadInlineDraft && !pantryDraft) {
@@ -5321,32 +5348,23 @@
 			scanBusy ||
 			voiceBlocking ||
 			busy ||
-			(voiceBusy && !pantryInput.trim() && !stagedScanFile && !stagedScanItems.length)
+			(voiceBusy && !pantryInput.trim() && !stagedScanFile && !hasStagedScanItems)
 		) {
 			return;
 		}
 		if (voiceBusy) voiceController.stopForInteraction();
-		if (stagedScanFile && (stagedScanUntried || (!pantryInput.trim() && !stagedScanItems.length))) {
+		if (stagedScanFile && (stagedScanUntried || (!pantryInput.trim() && !hasStagedScanItems))) {
 			await scanPantryPhoto(stagedScanFile);
 			return;
 		}
 		const boundedInput = pantryInput.slice(0, 20_000);
-		const hasManualInput = Boolean(pantryInput.trim());
 		const trimmedBatchExpires = pantryExpires.trim();
 		const batchExpires = normalizePantryExpiryDate(trimmedBatchExpires);
 		const { items: parsedManual, rejectedCount: rejectedManual } =
 			parseIngredientBatch(boundedInput);
-		const hasInvalidStagedScanItem = stagedScanItems.some((item) => {
-			const rowError = validateStagedScanItem(item);
-			return Boolean(rowError.name || rowError.quantity);
-		});
-		const hasInvalidManualInput =
-			(stagedScanItems.length === 0 || hasManualInput) &&
-			(!parsedManual.length || Boolean(validatePantryInput(boundedInput)));
 		if (
 			(trimmedBatchExpires && !batchExpires) ||
-			hasInvalidStagedScanItem ||
-			hasInvalidManualInput
+			(!hasStagedScanItems && (!parsedManual.length || validatePantryInput(boundedInput)))
 		) {
 			formSubmitted = true;
 			await tick();
@@ -5431,29 +5449,12 @@
 				openModal('');
 			},
 			afterUndo: () => {
-				if (statusOwner !== savedOwner) return;
-				const restoredManual = !pantryInput.trim() && Boolean(boundedInput.trim());
-				const restoredStaged = !stagedScanItems.length && previousStagedScanItems.length > 0;
-				if (restoredManual) pantryInput = boundedInput;
+				if (!pantryInput.trim()) pantryInput = boundedInput;
 				if (!pantryExpires.trim()) pantryExpires = previousPantryExpires;
-				if (restoredStaged) stagedScanItems = previousStagedScanItems;
-				if (previousStagedScanFile && !stagedScanFile) {
+				if (!stagedScanItems.length) stagedScanItems = previousStagedScanItems;
+				if (previousStagedScanFile && !stagedScanFile && statusOwner === savedOwner) {
 					stagedScanFile = previousStagedScanFile;
 					stagedScanUntried = false;
-				}
-				if (restoredStaged || restoredManual) {
-					if (
-						shouldOpenPantryOnScanSuccess({
-							modal,
-							hasOverlay: Boolean(selected || editingRecipe || butlerOpen),
-							hasUndoToast: false
-						})
-					) {
-						scanReviewOwner = '';
-						openModal('pantry');
-					} else {
-						scanReviewOwner = savedOwner;
-					}
 				}
 			},
 			staleMessage: 'Your pantry changed again. Review the current quantities before editing.'
@@ -5636,13 +5637,7 @@
 			});
 			syncing = false;
 			if (stateLoaded) {
-				if (
-					authMode === 'register' &&
-					guestKitchen &&
-					!trimmedInviteCode &&
-					online &&
-					(typeof navigator === 'undefined' || navigator.onLine)
-				) {
+				if (authMode === 'register' && guestKitchen && !trimmedInviteCode) {
 					const promotedCoverIds = collectReferencedCoverIds(kitchen);
 					if (promotedCoverIds.length > 0) {
 						void getCachedCovers(promotedCoverIds).then((cached) => {
@@ -5656,6 +5651,17 @@
 								void uploadStagedCovers(ids, cached);
 							} else {
 								void clearCachedCovers();
+								const storage = safeBrowserStorage('localStorage');
+								const updatedQueue = enqueueCoverUploadIds(storage, authenticatedUser, ids);
+								applyCoverQueueState(updatedQueue);
+								if (
+									online &&
+									(typeof navigator === 'undefined' || navigator.onLine) &&
+									!sessionExpired &&
+									!unhydratedReadOnly
+								) {
+									void uploadStagedCovers(updatedQueue.ids, cached);
+								}
 							}
 						});
 					} else {
@@ -8612,9 +8618,6 @@
 				clearEditingShoppingNoteState();
 			}
 		}
-		if (resolved !== shoppingSourceFilter && recentlyAddedShoppingIds.length > 0) {
-			recentlyAddedShoppingIds = [];
-		}
 		shoppingSourceFilter = resolved;
 		announceShoppingFilter();
 	}
@@ -8700,46 +8703,16 @@
 		} else {
 			kitchen.shopping.splice(firstCheckedIndex, 0, ...accepted);
 		}
-		const visibleAcceptedIds = new Set(
-			filterShoppingItems(accepted, shoppingFilter, shoppingSourceFilter, {
-				query: shoppingQuery,
-				recipesById,
-				meals: kitchen.meals,
-				attributionIndex: shoppingAttributionIndex
-			}).map((item) => item.id)
-		);
-		const hiddenAccepted = accepted.filter((item) => !visibleAcceptedIds.has(item.id));
-		if (hiddenAccepted.length > 0) {
-			const mergedPinned = new Set(recentlyAddedShoppingIds);
-			for (const item of hiddenAccepted) mergedPinned.add(item.id);
-			recentlyAddedShoppingIds = [...mergedPinned];
-		}
 		shoppingText = '';
 		voiceController.resetShoppingDraft();
-		const capped = accepted.length < additions.length;
-		if (hiddenAccepted.length > 0) {
-			const sourceLabel =
-				shoppingSourceFilter !== 'all'
-					? activeShoppingScopeOption?.shortLabel || shoppingSourceLabel(shoppingSourceFilter)
-					: undefined;
-			notify(
-				formatPinnedQuickAddNotice(hiddenAccepted, {
-					query: shoppingQuery,
-					sourceLabel,
-					capped
-				})
-			);
-		} else if (capped) {
+		if (accepted.length < additions.length) {
 			notify('Your shopping list can hold up to 1,000 items.');
 		}
 	}
-	function movePurchasedToPantry(selectedIds?: Iterable<string>) {
+	function movePurchasedToPantry() {
 		if (!requireActiveHouseholdSession()) return;
 		commitInlineEdits();
-		const selection = selectedIds ? new Set(selectedIds) : undefined;
-		const checked = kitchen.shopping.filter(
-			(i) => i.checked && (!selection || selection.has(i.id))
-		);
+		const checked = kitchen.shopping.filter((i) => i.checked);
 		if (!checked.length) {
 			notify('Mark items purchased first to move them to your pantry.');
 			return;
@@ -8755,7 +8728,7 @@
 		}
 		applyPantryShoppingMutation({
 			mutate: (previous) => {
-				const updated = movePurchasesToPantry(previous, currentCalendarNow(), undefined, selection);
+				const updated = movePurchasesToPantry(previous, currentCalendarNow());
 				return {
 					pantry: updated.pantry,
 					shopping: updated.shopping,
@@ -9152,14 +9125,13 @@
 			notify('Plan a meal in this date range first to build a shopping list.');
 			return;
 		}
-		const wasOnShopping = page === 'shopping';
+		shoppingRangeOpen = false;
 		shoppingFor(
 			kitchen.recipes.filter((r) => meals.some((m) => m.recipeId === r.id)),
 			meals,
 			validated.sourceKey,
 			now
 		);
-		closeShoppingRangePicker(wasOnShopping);
 	}
 	function openRecipePicker(slotTarget?: { date: string; slot: string }) {
 		if (!requireActiveHouseholdSession()) return;
@@ -10167,6 +10139,7 @@
 					rosterApplied = true;
 				},
 				adoptBundledTransition: ({ user: nextUser, state, etag }) => {
+					abortCoverRestore(true);
 					user = nextUser;
 					clearSessionExpired();
 					syncEditable = false;
@@ -10602,7 +10575,7 @@
 		const candidate = node as { closest?: (selector: string) => unknown };
 		return (
 			typeof candidate.closest === 'function' &&
-			Boolean(candidate.closest('#planner-shopping-range, #shopping-scope-range'))
+			Boolean(candidate.closest('#planner-shopping-range'))
 		);
 	}
 	function isFocusInShoppingRange(eventTarget?: unknown): boolean {
@@ -10681,7 +10654,6 @@
 			mobileNav,
 			shoppingVoiceActive: page === 'shopping' && voice.target === 'shopping' && voiceBusy,
 			shoppingEditActive: page === 'shopping' && Boolean(editingShoppingId),
-			shoppingNoteEditActive: page === 'shopping' && Boolean(editingShoppingNoteId),
 			pantryDraft,
 			plannedRecipeId,
 			recipeToDeleteId,
@@ -10742,9 +10714,6 @@
 		} else if (result.dismissed === 'shoppingEdit') {
 			e.preventDefault?.();
 			void cancelEditingShoppingItem();
-		} else if (result.dismissed === 'shoppingNoteEdit') {
-			e.preventDefault?.();
-			void cancelEditingShoppingNote();
 		} else if (result.dismissed === 'pantryDraft') {
 			e.preventDefault?.();
 			void cancelPantryEdit();
@@ -11351,11 +11320,58 @@
 			void retrySync();
 		}
 	}
+	async function drainQueuedCovers(options?: { includeMissing?: boolean }) {
+		if (
+			!online ||
+			(typeof navigator !== 'undefined' && !navigator.onLine) ||
+			!user ||
+			sessionExpired ||
+			unhydratedReadOnly ||
+			coverRestoreActive
+		) {
+			return;
+		}
+		const activeUser = $state.snapshot(user) as User;
+		const storage = safeBrowserStorage('localStorage');
+		let queue = readCoverUploadQueue(storage, activeUser);
+		if (queue.ids.length === 0) {
+			applyCoverQueueState(queue);
+			return;
+		}
+		if (kitchenLoaded && (syncReady || hasPendingKitchenSync())) {
+			queue = pruneUnreferencedCoverUploadQueue(
+				storage,
+				activeUser,
+				collectReferencedCoverIds(kitchen)
+			);
+		}
+		applyCoverQueueState(queue);
+		const missingSet = new Set(queue.missingIds);
+		const toUpload = options?.includeMissing
+			? queue.ids
+			: queue.ids.filter((id) => !missingSet.has(id));
+		if (toUpload.length === 0) return;
+		await uploadStagedCovers(toUpload);
+	}
 	async function uploadStagedCovers(coverIds: string[], prefetchedCovers?: Record<string, string>) {
-		const uniqueIds = Array.from(new Set(coverIds));
-		if (uniqueIds.length === 0) return;
+		const validInputIds = Array.from(new Set(coverIds.filter((id) => isValidCoverId(id))));
+		if (validInputIds.length === 0) return;
 		const activeUser = user ? ($state.snapshot(user) as User) : null;
 		if (!activeUser || sessionExpired || unhydratedReadOnly) return;
+
+		const storage = safeBrowserStorage('localStorage');
+		const enqueued = enqueueCoverUploadIds(storage, activeUser, validInputIds);
+		const missingSet = new Set(enqueued.missingIds);
+		const uniqueIds = Array.from(
+			new Set([
+				...validInputIds,
+				...enqueued.ids.filter((id) => !missingSet.has(id) && !validInputIds.includes(id))
+			])
+		);
+		if (uniqueIds.length === 0) {
+			applyCoverQueueState(enqueued);
+			return;
+		}
 
 		abortCoverRestore(false);
 		const runId = ++coverRestoreRunId;
@@ -11364,7 +11380,9 @@
 		coverRestoreActive = true;
 		coverRestoreTotal = uniqueIds.length;
 		coverRestoreUploaded = 0;
+		coverPendingIds = enqueued.ids;
 		coverRestoreFailedIds = [];
+		coverRestoreMissingIds = enqueued.missingIds;
 		coverRestoreError = '';
 
 		const coverMap: Record<string, string> = { ...(prefetchedCovers ?? {}) };
@@ -11376,8 +11394,11 @@
 		if (controller.signal.aborted || runId !== coverRestoreRunId) return;
 
 		const queue = [...uniqueIds];
+		const succeeded = new Set<string>();
 		const failed: string[] = [];
+		const missing: string[] = [];
 		let lastError = '';
+		let hitIdentityMismatch = false;
 		const workerCount = Math.min(3, queue.length);
 
 		const runWorker = async () => {
@@ -11388,8 +11409,12 @@
 				const base64 = coverMap[id];
 				const bytes = base64 ? base64ToBytes(base64) : null;
 				if (!bytes) {
+					missing.push(id);
 					failed.push(id);
-					if (!lastError) lastError = 'Cached cover photo data was unavailable.';
+					if (!lastError) {
+						lastError =
+							'Cached cover photo data was unavailable. Re-import the backup or dismiss this notice.';
+					}
 					continue;
 				}
 				try {
@@ -11400,8 +11425,16 @@
 						signal: controller.signal,
 						fetchImpl: fetch
 					});
-					if (runId === coverRestoreRunId && !controller.signal.aborted) {
+					succeeded.add(id);
+					const nextQueue = removeCoverUploadIds(storage, activeUser, [id]);
+					if (
+						runId === coverRestoreRunId &&
+						!controller.signal.aborted &&
+						user?.id === activeUser.id &&
+						user?.householdId === activeUser.householdId
+					) {
 						coverRestoreUploaded += 1;
+						coverPendingIds = nextQueue.ids;
 					}
 				} catch (cause) {
 					if (
@@ -11420,10 +11453,16 @@
 					const code =
 						cause && typeof cause === 'object' ? (cause as { code?: unknown }).code : undefined;
 					if (isIdentityMismatch(status, code)) {
-						handleIdentityMismatch(false);
-						failed.push(id);
+						hitIdentityMismatch = true;
 						lastError = (cause as Error).message || IDENTITY_MISMATCH_MESSAGE;
+						const remainingIds = uniqueIds.filter((candidate) => !succeeded.has(candidate));
+						recordCoverUploadFailure(storage, activeUser, {
+							failedIds: remainingIds,
+							missingIds: missing,
+							error: lastError
+						});
 						controller.abort();
+						handleIdentityMismatch(false, { skipCoverDrain: true });
 						return;
 					}
 					failed.push(id);
@@ -11440,12 +11479,44 @@
 		coverRestoreError = failed.length > 0 ? lastError : '';
 		if (failed.length === 0) {
 			clearMemoryCachedCovers();
+		const sameOwner = user?.id === activeUser.id && user?.householdId === activeUser.householdId;
+		if (hitIdentityMismatch) {
+			if (sameOwner) {
+				applyCoverQueueState(readCoverUploadQueue(storage, activeUser));
+			}
+			return;
+		}
+		if (failed.length > 0 || missing.length > 0) {
+			const nextQueue = recordCoverUploadFailure(storage, activeUser, {
+				failedIds: failed,
+				missingIds: missing,
+				error: lastError
+			});
+			if (sameOwner) {
+				applyCoverQueueState(nextQueue);
+			}
+			return;
+		}
+		if (sameOwner) {
+			applyCoverQueueState(readCoverUploadQueue(storage, activeUser));
 		}
 	}
 	function retryMissingCovers() {
-		if (coverRestoreActive || coverRestoreFailedIds.length === 0) return;
+		if (coverRestoreActive) return;
+		const idsToRetry =
+			coverRestoreFailedIds.length > 0 ? [...coverRestoreFailedIds] : [...coverPendingIds];
+		if (idsToRetry.length === 0) return;
 		if (!requireActiveHouseholdSession()) return;
-		void uploadStagedCovers([...coverRestoreFailedIds]);
+		void uploadStagedCovers(idsToRetry);
+	}
+	function dismissMissingCovers() {
+		if (coverRestoreActive || coverRestoreMissingIds.length === 0 || !user) return;
+		const nextQueue = removeCoverUploadIds(
+			safeBrowserStorage('localStorage'),
+			user,
+			coverRestoreMissingIds
+		);
+		applyCoverQueueState(nextQueue);
 	}
 	function applyValidatedBackupImport(
 		mode: KitchenBackupImportMode,
@@ -11479,12 +11550,12 @@
 		}
 		pendingBackupReplace = null;
 		backupImportError = '';
-		abortCoverRestore(true);
+		abortCoverRestore(false);
 		const stagedCovers: Record<string, string> = {};
 		if (parsedBackup.covers) {
 			for (const id of collectReferencedCoverIds(prepared.state)) {
 				const base64 = parsedBackup.covers[id];
-				if (typeof base64 === 'string' && base64.length > 0) {
+				if (isValidCoverId(id) && typeof base64 === 'string' && base64.length > 0) {
 					stagedCovers[id] = base64;
 				}
 			}
@@ -11495,6 +11566,21 @@
 			void putCachedCovers(stagedCovers, { persist: isGuestBackupStaging });
 		}
 		replaceKitchen(structuredClone(prepared.state));
+		const previouslyQueuedCoverIds = user
+			? new Set(readCoverUploadQueue(storage, user).ids)
+			: new Set<string>();
+		const newlyQueuedCoverIds = stagedCoverIds.filter((id) => !previouslyQueuedCoverIds.has(id));
+		if (user) {
+			if (mode === 'replace') {
+				pruneUnreferencedCoverUploadQueue(storage, user, collectReferencedCoverIds(prepared.state));
+			}
+			if (stagedCoverIds.length > 0) {
+				applyCoverQueueState(enqueueCoverUploadIds(storage, user, stagedCoverIds));
+			} else {
+				hydrateCoverQueueForUser(user);
+			}
+		}
+		replaceKitchen(prepared.state);
 		resetPantryFilters();
 		shoppingFilter = resolveShoppingFilter(prepared.state.shopping, shoppingFilter);
 		shoppingSourceFilter = resolveShoppingSourceFilter(
@@ -11523,6 +11609,7 @@
 		notify(prepared.summary, () => {
 			if (!requireActiveHouseholdSession()) return;
 			abortCoverRestore(true, { clearCache: Boolean(user) });
+			abortCoverRestore(false);
 			commitInlineEdits();
 			clearEditingShoppingState();
 			pantryDraft = null;
@@ -11545,6 +11632,22 @@
 				showStarter = true;
 				if (previousStartedFlag === null) storage?.removeItem('flavorithm-started');
 				else storage?.setItem('flavorithm-started', previousStartedFlag);
+			}
+			if (user) {
+				const undoStorage = safeBrowserStorage('localStorage');
+				if (newlyQueuedCoverIds.length > 0) {
+					removeCoverUploadIds(undoStorage, user, newlyQueuedCoverIds);
+				}
+				coverRestoreTotal = 0;
+				coverRestoreUploaded = 0;
+				const revertedQueue = pruneUnreferencedCoverUploadQueue(
+					undoStorage,
+					user,
+					collectReferencedCoverIds(reverted)
+				);
+				applyCoverQueueState(revertedQueue);
+			} else {
+				abortCoverRestore(true);
 			}
 			persistImportedKitchenNow();
 			backupImportNotice = '';
@@ -12474,6 +12577,15 @@
 						quarantined={quarantinedSync}
 						{detachedRecovery}
 						{discardRecovery}
+						coverPendingCount={coverPendingIds.length}
+						coverUploading={coverRestoreActive}
+						coverUploadedCount={coverRestoreUploaded}
+						coverTotalCount={coverRestoreTotal}
+						coverFailedCount={coverRestoreFailedIds.length}
+						coverMissingCount={coverRestoreMissingIds.length}
+						coverError={coverRestoreError}
+						retryCovers={retryMissingCovers}
+						{dismissMissingCovers}
 						syncNow={() => {
 							void syncKitchenNow();
 						}}
@@ -13730,7 +13842,6 @@
 						bind:shoppingQuery
 						bind:shoppingSort
 						bind:pinnedShoppingRow
-						bind:recentlyAddedShoppingIds
 						bind:shoppingText
 						bind:shoppingMicButton
 						bind:editingShoppingId
@@ -13781,7 +13892,6 @@
 						scopeRangeError={shoppingRangeError}
 						scopeRangeMealCount={shoppingRangeMealCount}
 						bind:scopeRangeToggleEl={shoppingRangeToggleEl}
-						bind:scopeRangeFormEl={shoppingRangeFormEl}
 						activeScopePreset={activeScopeBarPreset}
 						onToggleScopePicker={() => toggleShoppingRangePicker()}
 						onCloseScopePicker={(restoreFocus) => closeShoppingRangePicker(restoreFocus)}
@@ -14099,21 +14209,13 @@
 							>
 						</div>
 						<div class="staged-scan-list">
-							{#each stagedScanItems as item, i (item.id)}{@const rowError = stagedScanErrors.get(
-									item.id
-								)}{@const nameAria = fieldAria(`staged-scan-${i}-name`, {
-									error: rowError?.name
-								})}{@const qtyAria = fieldAria(`staged-scan-${i}-quantity`, {
-									error: rowError?.quantity
-								})}
-								<div class="staged-scan-row">
+							{#each stagedScanItems as item (item.id)}<div class="staged-scan-row">
 									<input
 										class="staged-scan-name"
 										aria-label="Scanned ingredient name"
 										bind:value={item.name}
 										maxlength="100"
 										onblur={() => normalizeStagedScanItem(item)}
-										{...nameAria.props}
 									/><input
 										class="staged-scan-qty"
 										aria-label={`Quantity of ${item.name || 'ingredient'}`}
@@ -14123,7 +14225,6 @@
 										step="any"
 										bind:value={item.quantity}
 										onblur={() => normalizeStagedScanItem(item)}
-										{...qtyAria.props}
 									/><input
 										class="staged-scan-unit"
 										aria-label={`Unit for ${item.name || 'ingredient'}`}
@@ -14154,19 +14255,6 @@
 											prefixSafeLabel('Remove', normalizeLabelPart(item.name) || 'ingredient')}
 										onclick={() => removeStagedScanItem(item.id)}><X size={16} /></button
 									>
-									{#if rowError?.name}<p
-											class="error field-error"
-											id={nameAria.errorId}
-											role="alert"
-										>
-											{rowError.name}
-										</p>{/if}{#if rowError?.quantity}<p
-											class="error field-error"
-											id={qtyAria.errorId}
-											role="alert"
-										>
-											{rowError.quantity}
-										</p>{/if}
 								</div>{/each}
 						</div>
 					</div>{/if}
@@ -14266,10 +14354,7 @@
 					><button
 						type="submit"
 						class="primary"
-						disabled={voiceBusy &&
-							!pantryInput.trim() &&
-							!stagedScanFile &&
-							!stagedScanItems.length}
+						disabled={voiceBusy && !pantryInput.trim() && !stagedScanFile && !hasStagedScanItems}
 						use:busyAction={scanBusy || voiceBlocking || busy}
 						>{ACTION_LABELS.addIngredients} <ArrowRight size={17} aria-hidden="true" /></button
 					>
@@ -14988,6 +15073,19 @@
 						<button type="button" class="secondary small" onclick={retryMissingCovers}
 							>Retry missing covers</button
 						>
+						{#if coverRestoreMissingIds.length > 0}
+							<button type="button" class="secondary small" onclick={dismissMissingCovers}
+								>Dismiss</button
+							>
+						{/if}
+					</div>
+				{:else if coverPendingIds.length > 0}
+					<div class="backup-cover-progress" role="status">
+						<div class="backup-cover-progress-copy">
+							{coverPendingIds.length === 1
+								? '1 cover photo waiting to upload.'
+								: `${coverPendingIds.length} cover photos waiting to upload.`}
+						</div>
 					</div>
 				{/if}
 				{#if backupImportNotice && $statusStore.toast?.id === backupImportToastId}
@@ -16458,10 +16556,6 @@
 	}
 	.staged-scan-qty {
 		text-align: right;
-	}
-	.staged-scan-row .field-error {
-		grid-column: 1 / -1;
-		margin: 0;
 	}
 	@media (max-width: 650px) {
 		.staged-scan-row {

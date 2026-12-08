@@ -10,7 +10,11 @@ process.env.FLAVORITHM_DB_PATH = ':memory:';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
 import { exportKitchenArchive, type ParsedKitchenBackup } from '../src/lib/kitchen-export.ts';
 import {
+	coverUploadQueueStorageKey,
 	detachHouseholdStorage,
+	enqueueCoverUploadIds,
+	purgeHouseholdStorage,
+	readCoverUploadQueue,
 	readDetachedHouseholdRecovery,
 	writePendingJournal
 } from '../src/lib/offline-sync.ts';
@@ -58,9 +62,21 @@ type BackupPageApi = {
 	coverRestoreActive: boolean;
 	coverRestoreTotal: number;
 	coverRestoreUploaded: number;
+	coverPendingIds: string[];
 	coverRestoreFailedIds: string[];
+	coverRestoreMissingIds: string[];
 	coverRestoreError: string;
 	retryMissingCovers: () => void;
+	dismissMissingCovers: () => void;
+	reconnectKitchen: () => Promise<void>;
+	retrySync: () => Promise<void>;
+	syncKitchenNow: () => Promise<void>;
+	clearManagedIdentity: () => void;
+	authMode: 'login' | 'register';
+	name: string;
+	email: string;
+	password: string;
+	authenticate: (event?: Event) => Promise<void>;
 	pendingBackupReplace: {
 		filename: string;
 		backup: Extract<ParsedKitchenBackup, { ok: true }>;
@@ -117,11 +133,29 @@ const pageHookBody = `{
 	set coverRestoreTotal(value: number) { coverRestoreTotal = value; },
 	get coverRestoreUploaded() { return coverRestoreUploaded; },
 	set coverRestoreUploaded(value: number) { coverRestoreUploaded = value; },
+	get coverPendingIds() { return coverPendingIds; },
+	set coverPendingIds(value: string[]) { coverPendingIds = value; },
 	get coverRestoreFailedIds() { return coverRestoreFailedIds; },
 	set coverRestoreFailedIds(value: string[]) { coverRestoreFailedIds = value; },
+	get coverRestoreMissingIds() { return coverRestoreMissingIds; },
+	set coverRestoreMissingIds(value: string[]) { coverRestoreMissingIds = value; },
 	get coverRestoreError() { return coverRestoreError; },
 	set coverRestoreError(value: string) { coverRestoreError = value; },
 	retryMissingCovers,
+	dismissMissingCovers,
+	reconnectKitchen,
+	retrySync,
+	syncKitchenNow,
+	clearManagedIdentity,
+	get authMode() { return authMode; },
+	set authMode(value: 'login' | 'register') { authMode = value; },
+	get name() { return name; },
+	set name(value: string) { name = value; },
+	get email() { return email; },
+	set email(value: string) { email = value; },
+	get password() { return password; },
+	set password(value: string) { password = value; },
+	authenticate,
 	get pendingBackupReplace() { return pendingBackupReplace; },
 	set pendingBackupReplace(value: any) { pendingBackupReplace = value; },
 	get pantryDraft() { return pantryDraft; },
@@ -318,6 +352,7 @@ function flushAsync(ms = 25): Promise<void> {
 
 async function mountBackupPageHarness(options: {
 	seedLocalStorage?: Record<string, string>;
+	initialOnline?: boolean;
 	fetchImpl: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 }) {
 	statusStore.reset();
@@ -418,6 +453,7 @@ async function mountBackupPageHarness(options: {
 	});
 
 	let api!: BackupPageApi;
+	const navigatorStub = { onLine: options.initialOnline ?? true };
 	const globals: Record<string, unknown> = {
 		__onBackupPageInit: (captured: BackupPageApi) => {
 			api = captured;
@@ -426,7 +462,7 @@ async function mountBackupPageHarness(options: {
 		document: documentStub,
 		localStorage,
 		sessionStorage,
-		navigator: { onLine: true },
+		navigator: navigatorStub,
 		fetch: options.fetchImpl,
 		URL: urlWithBlobs,
 		URLSearchParams,
@@ -493,6 +529,7 @@ async function mountBackupPageHarness(options: {
 		api,
 		localStore,
 		localStorage,
+		navigatorStub,
 		downloads,
 		cleanup: () => {
 			for (const fn of cleanups) fn();
@@ -1381,6 +1418,230 @@ test('handleReplaceBackupInput followed by confirmBackupReplace validates once a
 					user: null,
 					state: null,
 					etag: null,
+test('offline backup import persists durable cover queue across reload, hydrates SyncStatus without flashing Kitchen saved, and drains automatically on reconnect', async () => {
+	const { clearMemoryCoverCacheForTests, putCachedCovers } =
+		await import('../src/lib/cover-cache.ts');
+	clearMemoryCoverCacheForTests();
+	const signedInUser: User = {
+		id: 'cook-offline-cover',
+		name: 'Casey',
+		email: 'casey@example.test',
+		householdId: 'home-offline-cover'
+	};
+	const coverIds = ['11'.repeat(32), '22'.repeat(32)];
+	const sampleJpegBase64 = Buffer.from([
+		0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0xff, 0xd9
+	]).toString('base64');
+	const covers: Record<string, string> = {
+		[coverIds[0]]: sampleJpegBase64,
+		[coverIds[1]]: sampleJpegBase64
+	};
+	let serverState = createNewUserState();
+	const backupState = createNewUserState();
+	backupState.recipes = coverIds.map((id, idx) => ({
+		...makeRecipe(`offline-cov-${idx}`, `Offline Cover Dish ${idx}`),
+		image: `/api/recipe-covers/${id}`
+	}));
+	const archiveJson = JSON.stringify({
+		exportedAt: '2026-12-01T12:00:00.000Z',
+		source: 'account',
+		hasPendingChanges: false,
+		user: signedInUser,
+		state: backupState,
+		covers
+	});
+
+	// 1. Mount online, then go offline and import backup with embedded covers.
+	const firstHarness = await mountBackupPageHarness({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			const method = (init?.method || 'GET').toUpperCase();
+			if (url.startsWith('/api/auth')) {
+				return Response.json({
+					user: signedInUser,
+					state: serverState,
+					etag: '"etag-off-1"',
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+				return Response.json({ connected: false, accounts: [], providers: [] });
+			}
+			throw new Error(`Unexpected fetch while offline: ${method} ${url}`);
+		}
+	});
+
+	let persistedStorage: Record<string, string> = {};
+	try {
+		await flushAsync(40);
+		firstHarness.navigatorStub.onLine = false;
+		firstHarness.api.online = false;
+
+		await firstHarness.api.handleMergeBackupInput(
+			makeFileInputEvent('flavorithm-kitchen.json', archiveJson)
+		);
+		await flushAsync(40);
+
+		const queueAfterOfflineImport = readCoverUploadQueue(firstHarness.localStorage, signedInUser);
+		assert.deepEqual(queueAfterOfflineImport.ids, coverIds);
+		assert.deepEqual(Array.from(firstHarness.api.coverPendingIds), coverIds);
+		assert.equal(firstHarness.api.coverRestoreActive, false);
+		persistedStorage = Object.fromEntries(firstHarness.localStore.entries());
+	} finally {
+		firstHarness.cleanup();
+	}
+
+	// 2. Verify SyncStatus SSR never displays "Kitchen saved" while covers are pending offline,
+	//    uploading, or failed, and renders progress + Retry covers.
+	const offlineSyncHtml = renderPageSsr((ssrApi) => {
+		ssrApi.user = signedInUser;
+		ssrApi.online = false;
+		ssrApi.syncReady = true;
+		ssrApi.coverPendingIds = [...coverIds];
+	});
+	assert.doesNotMatch(offlineSyncHtml, /Kitchen saved/);
+	assert.match(offlineSyncHtml, /2 cover photos pending on this device/);
+
+	const uploadingSyncHtml = renderPageSsr((ssrApi) => {
+		ssrApi.user = signedInUser;
+		ssrApi.online = true;
+		ssrApi.syncReady = true;
+		ssrApi.coverPendingIds = [...coverIds];
+		ssrApi.coverRestoreActive = true;
+		ssrApi.coverRestoreUploaded = 1;
+		ssrApi.coverRestoreTotal = 2;
+	});
+	assert.doesNotMatch(uploadingSyncHtml, /Kitchen saved/);
+	assert.match(uploadingSyncHtml, /Uploading cover photos \(1 of 2\)/);
+
+	const failedSyncHtml = renderPageSsr((ssrApi) => {
+		ssrApi.user = signedInUser;
+		ssrApi.online = true;
+		ssrApi.syncReady = true;
+		ssrApi.coverPendingIds = [coverIds[1]];
+		ssrApi.coverRestoreFailedIds = [coverIds[1]];
+		ssrApi.coverRestoreError = 'Temporary server error.';
+	});
+	assert.doesNotMatch(failedSyncHtml, /Kitchen saved/);
+	assert.match(failedSyncHtml, /1 cover photo could not be uploaded\./);
+	assert.match(failedSyncHtml, />Retry covers<\/button>/);
+
+	// 3. Reload page while still offline, verify durable queue hydrates synchronously,
+	//    then go online and reconnect to drain all queued covers automatically.
+	await putCachedCovers(covers);
+	const uploadedIds: string[] = [];
+	const reloadedHarness = await mountBackupPageHarness({
+		seedLocalStorage: persistedStorage,
+		initialOnline: false,
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			const method = (init?.method || 'GET').toUpperCase();
+			if (!reloadedHarness.navigatorStub.onLine) {
+				throw new TypeError('Failed to fetch');
+			}
+			if (url.startsWith('/api/auth')) {
+				return Response.json({
+					user: signedInUser,
+					state: serverState,
+					etag: '"etag-off-1"',
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url === '/api/state' && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: serverState,
+						userId: signedInUser.id,
+						householdId: signedInUser.householdId
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json', etag: '"etag-off-1"' } }
+				);
+			}
+			if (url === '/api/state' && method === 'PUT') {
+				const parsed = JSON.parse(String(init?.body || '{}')) as { state: AppState };
+				serverState = parsed.state;
+				return new Response(JSON.stringify({ state: serverState }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"etag-off-2"' }
+				});
+			}
+			if (url === '/api/recipe-covers' && method === 'POST') {
+				const coverId = new Headers(init?.headers).get('x-flavorithm-cover-id') ?? '';
+				uploadedIds.push(coverId);
+				return Response.json({ image: `/api/recipe-covers/${coverId}` });
+			}
+			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+				return Response.json({ connected: false, accounts: [], providers: [] });
+			}
+			throw new Error(`Unexpected fetch on reload: ${method} ${url}`);
+		}
+	});
+
+	try {
+		await flushAsync(40);
+		assert.deepEqual(Array.from(reloadedHarness.api.coverPendingIds), coverIds);
+		assert.equal(uploadedIds.length, 0);
+
+		reloadedHarness.navigatorStub.onLine = true;
+		reloadedHarness.api.online = true;
+		await reloadedHarness.api.reconnectKitchen();
+		await flushAsync(100);
+
+		assert.deepEqual([...uploadedIds].sort(), [...coverIds].sort());
+		assert.deepEqual(Array.from(reloadedHarness.api.coverPendingIds), []);
+		assert.deepEqual(Array.from(reloadedHarness.api.coverRestoreFailedIds), []);
+		assert.equal(
+			reloadedHarness.localStorage.getItem(coverUploadQueueStorageKey(signedInUser)),
+			null
+		);
+	} finally {
+		reloadedHarness.cleanup();
+		clearMemoryCoverCacheForTests();
+	}
+});
+
+test('guest-to-account promotion enqueues covers durably, retains failed cover across reload, and retries via Retry covers', async () => {
+	const { clearMemoryCoverCacheForTests, putCachedCovers } =
+		await import('../src/lib/cover-cache.ts');
+	clearMemoryCoverCacheForTests();
+	const coverId = '33'.repeat(32);
+	const sampleJpegBase64 = Buffer.from([
+		0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0xff, 0xd9
+	]).toString('base64');
+	await putCachedCovers({ [coverId]: sampleJpegBase64 });
+
+	const guestKitchen = createInitialState();
+	guestKitchen.recipes = [
+		{
+			...makeRecipe('guest-promoted', 'Guest Promoted Tart'),
+			image: `/api/recipe-covers/${coverId}`
+		}
+	];
+	const promotedUser: User = {
+		id: 'cook-guest-promo',
+		name: 'Taylor',
+		email: 'taylor@example.test',
+		householdId: 'home-guest-promo'
+	};
+	let serverState = createNewUserState();
+	let failCoverUpload = true;
+	const uploadAttempts: string[] = [];
+
+	const harness = await mountBackupPageHarness({
+		seedLocalStorage: {
+			'flavorithm-started': 'yes',
+			'flavorithm-guest-kitchen': JSON.stringify(guestKitchen)
+		},
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			const method = (init?.method || 'GET').toUpperCase();
+			if (url.startsWith('/api/auth') && method === 'GET') {
+				return Response.json({
+					user: null,
 					authMode: 'local',
 					loginUrl: null,
 					logoutUrl: null
@@ -1445,5 +1706,526 @@ test('handleReplaceBackupInput followed by confirmBackupReplace validates once a
 	} finally {
 		appStateSchema.safeParse = originalSafeParse;
 		harness.cleanup();
+			if (url === '/api/auth' && method === 'POST') {
+				return Response.json({ user: promotedUser });
+			}
+			if (url === '/api/state' && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: serverState,
+						userId: promotedUser.id,
+						householdId: promotedUser.householdId
+					}),
+					{
+						status: 200,
+						headers: { 'content-type': 'application/json', etag: '"etag-promo-0"' }
+					}
+				);
+			}
+			if (url === '/api/state' && method === 'PUT') {
+				const parsed = JSON.parse(String(init?.body || '{}')) as { state: AppState };
+				serverState = parsed.state;
+				return new Response(JSON.stringify({ state: serverState }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"etag-promo-1"' }
+				});
+			}
+			if (url === '/api/recipe-covers' && method === 'POST') {
+				const cid = new Headers(init?.headers).get('x-flavorithm-cover-id') ?? '';
+				uploadAttempts.push(cid);
+				if (failCoverUpload) {
+					return Response.json({ error: 'Cover storage busy' }, { status: 503 });
+				}
+				return Response.json({ image: `/api/recipe-covers/${cid}` });
+			}
+			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+				return Response.json({ connected: false, accounts: [], providers: [] });
+			}
+			throw new Error(`Unexpected fetch during promotion: ${method} ${url}`);
+		}
+	});
+
+	let persistedAfterFailure: Record<string, string> = {};
+	try {
+		await flushAsync(40);
+		harness.api.authMode = 'register';
+		harness.api.name = 'Taylor';
+		harness.api.email = 'taylor@example.test';
+		harness.api.password = 'secret-passphrase-123';
+		await harness.api.authenticate();
+		await flushAsync(100);
+
+		assert.deepEqual(uploadAttempts, [coverId]);
+		assert.deepEqual(Array.from(harness.api.coverPendingIds), [coverId]);
+		assert.deepEqual(Array.from(harness.api.coverRestoreFailedIds), [coverId]);
+		assert.match(harness.api.coverRestoreError, /Cover storage busy/);
+		persistedAfterFailure = Object.fromEntries(harness.localStore.entries());
+	} finally {
+		harness.cleanup();
+	}
+
+	// Reload while server still returns 503 once, verify failed ID survives reload, then click Retry covers to succeed.
+	let allowSuccess = false;
+	const retryHarness = await mountBackupPageHarness({
+		seedLocalStorage: persistedAfterFailure,
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			const method = (init?.method || 'GET').toUpperCase();
+			if (url.startsWith('/api/auth')) {
+				return Response.json({
+					user: promotedUser,
+					state: serverState,
+					etag: '"etag-promo-1"',
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url === '/api/recipe-covers' && method === 'POST') {
+				const cid = new Headers(init?.headers).get('x-flavorithm-cover-id') ?? '';
+				if (!allowSuccess) {
+					return Response.json({ error: 'Still busy' }, { status: 503 });
+				}
+				return Response.json({ image: `/api/recipe-covers/${cid}` });
+			}
+			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+				return Response.json({ connected: false, accounts: [], providers: [] });
+			}
+			throw new Error(`Unexpected fetch on retry reload: ${method} ${url}`);
+		}
+	});
+
+	try {
+		await flushAsync(100);
+		assert.deepEqual(Array.from(retryHarness.api.coverPendingIds), [coverId]);
+		assert.deepEqual(Array.from(retryHarness.api.coverRestoreFailedIds), [coverId]);
+
+		allowSuccess = true;
+		retryHarness.api.retryMissingCovers();
+		await flushAsync(100);
+
+		assert.deepEqual(Array.from(retryHarness.api.coverPendingIds), []);
+		assert.deepEqual(Array.from(retryHarness.api.coverRestoreFailedIds), []);
+		assert.equal(retryHarness.localStorage.getItem(coverUploadQueueStorageKey(promotedUser)), null);
+	} finally {
+		retryHarness.cleanup();
+		clearMemoryCoverCacheForTests();
+	}
+});
+
+test('409 identity mismatch during uploadStagedCovers retains every unattempted and in-flight cover ID in the durable queue', async () => {
+	const { clearMemoryCoverCacheForTests } = await import('../src/lib/cover-cache.ts');
+	clearMemoryCoverCacheForTests();
+	const signedInUser: User = {
+		id: 'cook-409-covers',
+		name: 'Devon',
+		email: 'devon@example.test',
+		householdId: 'home-409-a'
+	};
+	const coverIds = ['44'.repeat(32), '55'.repeat(32), '66'.repeat(32), '77'.repeat(32)];
+	const sampleJpegBase64 = Buffer.from([
+		0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0xff, 0xd9
+	]).toString('base64');
+	const covers = Object.fromEntries(coverIds.map((id) => [id, sampleJpegBase64]));
+	const backupState = createNewUserState();
+	backupState.recipes = coverIds.map((id, idx) => ({
+		...makeRecipe(`cov-409-${idx}`, `Mismatch Dish ${idx}`),
+		image: `/api/recipe-covers/${id}`
+	}));
+	const archiveJson = JSON.stringify({
+		exportedAt: '2026-12-01T12:00:00.000Z',
+		source: 'account',
+		hasPendingChanges: false,
+		user: signedInUser,
+		state: backupState,
+		covers
+	});
+
+	let serverState = createNewUserState();
+	const pendingResolvers: Array<() => void> = [];
+	const harness = await mountBackupPageHarness({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			const method = (init?.method || 'GET').toUpperCase();
+			if (url.startsWith('/api/auth')) {
+				return Response.json({
+					user: signedInUser,
+					state: serverState,
+					etag: '"etag-409-1"',
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url === '/api/state' && method === 'PUT') {
+				const parsed = JSON.parse(String(init?.body || '{}')) as { state: AppState };
+				serverState = parsed.state;
+				return new Response(JSON.stringify({ state: serverState }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"etag-409-2"' }
+				});
+			}
+			if (url === '/api/state' && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: serverState,
+						userId: signedInUser.id,
+						householdId: signedInUser.householdId
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json', etag: '"etag-409-2"' } }
+				);
+			}
+			if (url === '/api/recipe-covers' && method === 'POST') {
+				const coverId = new Headers(init?.headers).get('x-flavorithm-cover-id') ?? '';
+				if (coverId === coverIds[0]) {
+					return Response.json(
+						{ code: 'identity_mismatch', error: 'Your household changed in another tab.' },
+						{ status: 409 }
+					);
+				}
+				// Keep concurrent workers in-flight until aborted by the 409 handler.
+				await new Promise<void>((resolve, reject) => {
+					const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+					if (init?.signal?.aborted) {
+						onAbort();
+						return;
+					}
+					init?.signal?.addEventListener('abort', onAbort, { once: true });
+					pendingResolvers.push(() => {
+						init?.signal?.removeEventListener('abort', onAbort);
+						reject(new DOMException('Aborted', 'AbortError'));
+					});
+				});
+				return Response.json({ image: `/api/recipe-covers/${coverId}` });
+			}
+			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+				return Response.json({ connected: false, accounts: [], providers: [] });
+			}
+			throw new Error(`Unexpected fetch in 409 test: ${method} ${url}`);
+		}
+	});
+
+	try {
+		await flushAsync(40);
+		await harness.api.handleMergeBackupInput(
+			makeFileInputEvent('flavorithm-kitchen.json', archiveJson)
+		);
+		await flushAsync(100);
+
+		const retained = readCoverUploadQueue(harness.localStorage, signedInUser);
+		assert.deepEqual([...retained.ids].sort(), [...coverIds].sort());
+		assert.deepEqual([...retained.failedIds].sort(), [...coverIds].sort());
+	} finally {
+		harness.cleanup();
+		for (const release of pendingResolvers) release();
+		clearMemoryCoverCacheForTests();
+	}
+});
+
+test('clearManagedIdentity aborts in-flight cover uploads, purgeHouseholdStorage deletes cover queue, and Undo removes unreferenced covers', async () => {
+	const { clearMemoryCoverCacheForTests } = await import('../src/lib/cover-cache.ts');
+	clearMemoryCoverCacheForTests();
+	const signedInUser: User = {
+		id: 'cook-cleanup-covers',
+		name: 'Avery',
+		email: 'avery@example.test',
+		householdId: 'home-cleanup'
+	};
+	const existingCoverId = '88'.repeat(32);
+	const importedCoverId = '99'.repeat(32);
+	const sampleJpegBase64 = Buffer.from([
+		0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0xff, 0xd9
+	]).toString('base64');
+
+	// 1. purgeHouseholdStorage removes the household cover queue key.
+	const { storage: purgeStore } = makeEnumerableStorage();
+	enqueueCoverUploadIds(purgeStore, signedInUser, [existingCoverId, importedCoverId]);
+	assert.ok(purgeStore.getItem(coverUploadQueueStorageKey(signedInUser)));
+	purgeHouseholdStorage(purgeStore, signedInUser);
+	assert.equal(purgeStore.getItem(coverUploadQueueStorageKey(signedInUser)), null);
+
+	// 2. Undo removes unreferenced cover IDs while retaining previously queued referenced cover IDs,
+	//    and clearManagedIdentity aborts in-flight uploads cleanly.
+	let serverState = createNewUserState();
+	serverState.recipes = [
+		{
+			...makeRecipe('existing-rec', 'Existing Dish'),
+			image: `/api/recipe-covers/${existingCoverId}`
+		}
+	];
+	const backupState = createNewUserState();
+	backupState.recipes = [
+		{
+			...makeRecipe('imported-rec', 'Imported Dish'),
+			image: `/api/recipe-covers/${importedCoverId}`
+		}
+	];
+	const archiveJson = JSON.stringify({
+		exportedAt: '2026-12-01T12:00:00.000Z',
+		source: 'account',
+		hasPendingChanges: false,
+		user: signedInUser,
+		state: backupState,
+		covers: { [importedCoverId]: sampleJpegBase64 }
+	});
+
+	const abortedSignals: boolean[] = [];
+	const harness = await mountBackupPageHarness({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			const method = (init?.method || 'GET').toUpperCase();
+			if (url.startsWith('/api/auth')) {
+				return Response.json({
+					user: signedInUser,
+					state: serverState,
+					etag: '"etag-clean-1"',
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url === '/api/state' && method === 'PUT') {
+				const parsed = JSON.parse(String(init?.body || '{}')) as { state: AppState };
+				serverState = parsed.state;
+				return new Response(JSON.stringify({ state: serverState }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"etag-clean-2"' }
+				});
+			}
+			if (url === '/api/recipe-covers' && method === 'POST') {
+				await new Promise<void>((_, reject) => {
+					const onAbort = () => {
+						abortedSignals.push(true);
+						reject(new DOMException('Aborted', 'AbortError'));
+					};
+					if (init?.signal?.aborted) {
+						onAbort();
+						return;
+					}
+					init?.signal?.addEventListener('abort', onAbort, { once: true });
+				});
+				return Response.json({ image: `/api/recipe-covers/${importedCoverId}` });
+			}
+			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+				return Response.json({ connected: false, accounts: [], providers: [] });
+			}
+			throw new Error(`Unexpected fetch in cleanup test: ${method} ${url}`);
+		}
+	});
+
+	try {
+		await flushAsync(40);
+		// Seed a previously queued cover offline, then import another offline and Undo.
+		harness.navigatorStub.onLine = false;
+		harness.api.online = false;
+		enqueueCoverUploadIds(harness.localStorage, signedInUser, [existingCoverId]);
+
+		await harness.api.handleMergeBackupInput(
+			makeFileInputEvent('flavorithm-kitchen.json', archiveJson)
+		);
+		await flushAsync(20);
+		assert.deepEqual(readCoverUploadQueue(harness.localStorage, signedInUser).ids, [
+			existingCoverId,
+			importedCoverId
+		]);
+
+		assert.equal(runToastUndo(), true);
+		await flushAsync(20);
+		assert.deepEqual(readCoverUploadQueue(harness.localStorage, signedInUser).ids, [
+			existingCoverId
+		]);
+
+		// Go online, start an in-flight upload, and verify clearManagedIdentity aborts it.
+		harness.navigatorStub.onLine = true;
+		harness.api.online = true;
+		await harness.api.handleMergeBackupInput(
+			makeFileInputEvent('flavorithm-kitchen.json', archiveJson)
+		);
+		await flushAsync(30);
+		assert.equal(harness.api.coverRestoreActive, true);
+
+		harness.api.clearManagedIdentity();
+		await flushAsync(30);
+		assert.equal(harness.api.coverRestoreActive, false);
+		assert.ok(
+			abortedSignals.length > 0,
+			'expected clearManagedIdentity to abort active cover upload'
+		);
+	} finally {
+		harness.cleanup();
+		clearMemoryCoverCacheForTests();
+	}
+});
+
+test('missing IndexedDB cover bytes surface a clear error, avoid infinite reconnect loops, and allow dismissal', async () => {
+	const { clearMemoryCoverCacheForTests } = await import('../src/lib/cover-cache.ts');
+	clearMemoryCoverCacheForTests();
+	const signedInUser: User = {
+		id: 'cook-missing-idb',
+		name: 'Riley',
+		email: 'riley@example.test',
+		householdId: 'home-missing-idb'
+	};
+	const missingCoverId = 'aa'.repeat(32);
+	const serverState = createNewUserState();
+	serverState.recipes = [
+		{
+			...makeRecipe('missing-rec', 'Missing Cover Dish'),
+			image: `/api/recipe-covers/${missingCoverId}`
+		}
+	];
+	const { store: seedStore, storage: seedStorage } = makeEnumerableStorage();
+	enqueueCoverUploadIds(seedStorage, signedInUser, [missingCoverId]);
+
+	let uploadCalls = 0;
+	const harness = await mountBackupPageHarness({
+		seedLocalStorage: Object.fromEntries(seedStore.entries()),
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			const method = (init?.method || 'GET').toUpperCase();
+			if (url.startsWith('/api/auth')) {
+				return Response.json({
+					user: signedInUser,
+					state: serverState,
+					etag: '"etag-miss-1"',
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url === '/api/state' && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						state: serverState,
+						userId: signedInUser.id,
+						householdId: signedInUser.householdId
+					}),
+					{ status: 200, headers: { 'content-type': 'application/json', etag: '"etag-miss-1"' } }
+				);
+			}
+			if (url === '/api/recipe-covers' && method === 'POST') {
+				uploadCalls += 1;
+				return Response.json({ image: `/api/recipe-covers/${missingCoverId}` });
+			}
+			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+				return Response.json({ connected: false, accounts: [], providers: [] });
+			}
+			throw new Error(`Unexpected fetch in missing-bytes test: ${method} ${url}`);
+		}
+	});
+
+	try {
+		await flushAsync(80);
+		assert.equal(uploadCalls, 0);
+		assert.deepEqual(Array.from(harness.api.coverRestoreMissingIds), [missingCoverId]);
+		assert.match(harness.api.coverRestoreError, /Cached cover photo data was unavailable/);
+
+		// Reconnecting again must not infinite-loop on missing bytes.
+		await harness.api.reconnectKitchen();
+		await flushAsync(50);
+		assert.equal(harness.api.coverRestoreActive, false);
+		assert.deepEqual(Array.from(harness.api.coverRestoreMissingIds), [missingCoverId]);
+
+		// Dismissing clears the missing cover from the durable queue.
+		harness.api.dismissMissingCovers();
+		assert.deepEqual(Array.from(harness.api.coverPendingIds), []);
+		assert.deepEqual(Array.from(harness.api.coverRestoreMissingIds), []);
+		assert.equal(harness.localStorage.getItem(coverUploadQueueStorageKey(signedInUser)), null);
+	} finally {
+		harness.cleanup();
+		clearMemoryCoverCacheForTests();
+	}
+});
+
+test('cover-cache pruneOverflow protects queued cover IDs from LRU eviction above 50 MB', async () => {
+	const { clearMemoryCoverCacheForTests, getCachedCover, putCachedCover } =
+		await import('../src/lib/cover-cache.ts');
+	clearMemoryCoverCacheForTests();
+
+	const protectedId = 'bb'.repeat(32);
+	const evictableId = 'cc'.repeat(32);
+	const newestId = 'dd'.repeat(32);
+	const sampleJpegBase64 = Buffer.from([
+		0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0xff, 0xd9
+	]).toString('base64');
+
+	// Minimal in-memory IndexedDB mock with oversized byteLength records to trigger pruneOverflow.
+	const records = new Map<
+		string,
+		{ id: string; base64: string; byteLength: number; updatedAt: number }
+	>([
+		[
+			protectedId,
+			{ id: protectedId, base64: sampleJpegBase64, byteLength: 30_000_000, updatedAt: 100 }
+		],
+		[
+			evictableId,
+			{ id: evictableId, base64: sampleJpegBase64, byteLength: 30_000_000, updatedAt: 200 }
+		]
+	]);
+
+	const makeRequest = <T>(result: T) => {
+		const req: Record<string, unknown> = { result };
+		queueMicrotask(() => {
+			if (typeof req.onsuccess === 'function') (req.onsuccess as () => void)();
+		});
+		return req as unknown as IDBRequest<T>;
+	};
+	const fakeDb = {
+		objectStoreNames: { contains: () => true },
+		transaction: () => {
+			const tx: Record<string, unknown> = {
+				objectStore: () => ({
+					getAll: () => makeRequest(Array.from(records.values())),
+					get: (id: string) => makeRequest(records.get(id)),
+					put: (rec: { id: string; base64: string; byteLength: number; updatedAt: number }) => {
+						records.set(rec.id, rec);
+						return makeRequest(rec.id);
+					},
+					delete: (id: string) => {
+						records.delete(id);
+						return makeRequest(undefined);
+					}
+				})
+			};
+			queueMicrotask(() => {
+				if (typeof tx.oncomplete === 'function') (tx.oncomplete as () => void)();
+			});
+			return tx as unknown as IDBTransaction;
+		}
+	};
+	const fakeIdb = {
+		open: () => makeRequest(fakeDb)
+	};
+
+	const { storage: testLocalStorage } = makeEnumerableStorage();
+	enqueueCoverUploadIds(testLocalStorage, { id: 'cook-lru', householdId: 'home-lru' }, [
+		protectedId
+	]);
+
+	const previousIdb = (globalThis as Record<string, unknown>).indexedDB;
+	const previousLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+	(globalThis as Record<string, unknown>).indexedDB = fakeIdb;
+	(globalThis as Record<string, unknown>).localStorage = testLocalStorage;
+
+	try {
+		await putCachedCover(newestId, sampleJpegBase64);
+		await flushAsync(20);
+		assert.equal(
+			records.has(protectedId),
+			true,
+			'queued cover must be protected from LRU eviction'
+		);
+		assert.equal(records.has(evictableId), false, 'unprotected older cover should be evicted');
+		assert.equal(await getCachedCover(protectedId), sampleJpegBase64);
+	} finally {
+		if (previousIdb === undefined) delete (globalThis as Record<string, unknown>).indexedDB;
+		else (globalThis as Record<string, unknown>).indexedDB = previousIdb;
+		if (previousLocalStorage === undefined) {
+			delete (globalThis as Record<string, unknown>).localStorage;
+		} else {
+			(globalThis as Record<string, unknown>).localStorage = previousLocalStorage;
+		}
+		clearMemoryCoverCacheForTests();
 	}
 });
