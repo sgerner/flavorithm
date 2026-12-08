@@ -757,42 +757,6 @@ export function buildPinnedTagPills(
 	});
 }
 
-export function buildRecipeTagPickerOptions(
-	availableTags: readonly string[],
-	selectedTags: readonly string[],
-	options?: { maxTags?: number }
-): PickerOption[] {
-	const maxTags = options?.maxTags ?? MAX_RECIPE_UI_TAGS;
-	const merged = canonicalizeRecipeTagList([...selectedTags, ...availableTags]);
-	const selectedKeys = new Set(
-		selectedTags
-			.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeFacetKey(tag))
-			.filter(Boolean)
-	);
-	const atCap = selectedKeys.size >= maxTags;
-	return merged
-		.sort((a, b) => {
-			const aSel = selectedKeys.has(normalizeRecipeTagMatchKey(a) || a.toLowerCase()) ? 0 : 1;
-			const bSel = selectedKeys.has(normalizeRecipeTagMatchKey(b) || b.toLowerCase()) ? 0 : 1;
-			return aSel - bSel || a.localeCompare(b, undefined, { sensitivity: 'base' });
-		})
-		.map((label) => {
-			const matchKey = normalizeRecipeTagMatchKey(label) || label.toLowerCase();
-			const selected = selectedKeys.has(matchKey);
-			return {
-				id: `tag:${label}`,
-				label,
-				detail: selected
-					? 'Applied · click to remove'
-					: atCap
-						? `Limit ${maxTags} tags`
-						: 'Household tag',
-				searchText: `${label} ${matchKey}`,
-				selected
-			};
-		});
-}
-
 export type BatchTagSelectionState = 'all' | 'some' | 'none';
 
 export type BatchTagSummaryOption = {
