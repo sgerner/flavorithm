@@ -893,7 +893,8 @@ main {
 .batch-tag-menu-anchor {
 	position: relative;
 }
-.batch-edit-tags-button {
+.batch-edit-tags-button,
+.batch-action-button {
 	display: inline-flex;
 	align-items: center;
 	gap: 6px;
@@ -910,6 +911,15 @@ main {
 	border: 2px solid var(--chip-active-border);
 	font-weight: 700;
 	padding: 7px 12px;
+}
+.batch-delete-button {
+	color: var(--danger-ink);
+	border-color: var(--danger-ink);
+}
+.batch-delete-button:hover:not(:disabled) {
+	background: var(--danger-fill);
+	color: var(--on-danger-fill);
+	border-color: var(--danger-fill);
 }
 .batch-select-visible,
 .batch-cancel-selection {
@@ -5424,6 +5434,7 @@ textarea[aria-invalid='true'] {
 
 	.pin-filter-tag,
 	.batch-edit-tags-button,
+	.batch-action-button,
 	.batch-tag-chip,
 	.batch-add-new-tag,
 	.batch-apply-tags,

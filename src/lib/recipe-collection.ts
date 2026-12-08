@@ -519,6 +519,40 @@ export function toggleSavedRecipe(
 	};
 }
 
+export function unsaveRecipes(
+	recipes: Recipe[],
+	recipeIds: Iterable<string>
+): { recipes: Recipe[]; updatedCount: number } {
+	const targetIds = new Set(recipeIds);
+	if (targetIds.size === 0) return { recipes, updatedCount: 0 };
+	let updatedCount = 0;
+	const nextRecipes = recipes.map((item) => {
+		if (!targetIds.has(item.id) || !item.saved) return item;
+		updatedCount += 1;
+		const { sampleSaved: _sampleSaved, ...rest } = item;
+		return { ...rest, saved: false };
+	});
+	if (updatedCount === 0) return { recipes, updatedCount: 0 };
+	return { recipes: nextRecipes, updatedCount };
+}
+
+export function setRecipesHidden(
+	recipes: Recipe[],
+	recipeIds: Iterable<string>,
+	hidden: boolean
+): { recipes: Recipe[]; updatedCount: number } {
+	const targetIds = new Set(recipeIds);
+	if (targetIds.size === 0) return { recipes, updatedCount: 0 };
+	let updatedCount = 0;
+	const nextRecipes = recipes.map((item) => {
+		if (!targetIds.has(item.id) || Boolean(item.hidden) === hidden) return item;
+		updatedCount += 1;
+		return { ...item, hidden };
+	});
+	if (updatedCount === 0) return { recipes, updatedCount: 0 };
+	return { recipes: nextRecipes, updatedCount };
+}
+
 export function toggleRecipeTagFilter(tags: string[], rawTag: string, toggle = true): string[] {
 	const label = normalizeRecipeFacetLabel(rawTag);
 	if (!label) return [...tags];
