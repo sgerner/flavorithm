@@ -12325,3 +12325,128 @@ test('planner recipe detail binds non-today scheduled meals, disambiguates same-
 		statusMod.resetStatus();
 	}
 });
+
+test('shopping scope bar aligns #shopping-scope-range validation, Escape priority, focus restoration, and expand focusHandoff', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const saturdayNow = new Date('2026-10-24T12:00:00Z');
+		const stew = {
+			...makeRecipe('r-scope-stew', 'Autumn Stew'),
+			servings: 2,
+			ingredients: [{ name: 'carrot', quantity: 2, unit: 'each' }]
+		};
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [stew],
+			meals: [
+				{ id: 'm-scope-1', date: '2026-10-24', slot: 'Dinner', recipeId: stew.id, servings: 2 },
+				{ id: 'm-scope-2', date: '2026-10-28', slot: 'Dinner', recipeId: stew.id, servings: 2 }
+			]
+		};
+
+		let toggleFocusCalls = 0;
+		let togglePreventScroll: boolean | undefined;
+		api.setShoppingRangeToggleEl({
+			focus: (opts?: FocusOptions) => {
+				toggleFocusCalls++;
+				togglePreventScroll = opts?.preventScroll;
+			}
+		} as unknown as HTMLButtonElement);
+
+		// 1. Escape inside #shopping-scope-range closes the picker and preserves an active Undo toast
+		api.page = 'shopping';
+		api.shoppingRangeStart = '2026-10-24';
+		api.shoppingRangeEnd = '2026-10-28';
+		api.shoppingRangeOpen = true;
+		api.setShoppingRangeFormEl(undefined);
+		api.notify('Item removed from list.', () => {}, 'Undo');
+		assert.equal(api.toast, 'Item removed from list.');
+
+		const mockScopeEndInput = {
+			id: 'shopping-scope-end',
+			closest: (selector: string) =>
+				selector.includes('#shopping-scope-range') ? { id: 'shopping-scope-range' } : null
+		};
+		api.handleWindowKeydown({
+			key: 'Escape',
+			defaultPrevented: false,
+			target: mockScopeEndInput,
+			preventDefault: () => {}
+		} as unknown as KeyboardEvent);
+		assert.equal(api.shoppingRangeOpen, false);
+		assert.equal(api.toast, 'Item removed from list.');
+		assert.equal(toggleFocusCalls, 1);
+		assert.equal(togglePreventScroll, true);
+
+		// Escape outside #shopping-scope-range still dismisses the Undo toast first
+		api.shoppingRangeOpen = true;
+		api.handleWindowKeydown({
+			key: 'Escape',
+			defaultPrevented: false,
+			target: { closest: () => null },
+			preventDefault: () => {}
+		} as unknown as KeyboardEvent);
+		assert.equal(api.toast, '');
+		assert.equal(api.shoppingRangeOpen, true);
+		assert.equal(toggleFocusCalls, 1);
+
+		// 2. Valid submitShoppingRange on Shopping closes picker and restores focus to shoppingRangeToggleEl
+		toggleFocusCalls = 0;
+		togglePreventScroll = undefined;
+		api.page = 'shopping';
+		api.shoppingRangeOpen = true;
+		api.shoppingRangeStart = '2026-10-24';
+		api.shoppingRangeEnd = '2026-10-28';
+		await api.submitShoppingRange(undefined, saturdayNow);
+		assert.equal(api.page, 'shopping');
+		assert.equal(api.shoppingRangeOpen, false);
+		assert.equal(toggleFocusCalls, 1);
+		assert.equal(togglePreventScroll, true);
+
+		// 3. Valid submitShoppingRange on Planner navigates to Shopping without focusing the Planner toggle
+		toggleFocusCalls = 0;
+		api.page = 'planner';
+		api.shoppingRangeOpen = true;
+		api.shoppingRangeStart = '2026-10-24';
+		api.shoppingRangeEnd = '2026-10-28';
+		await api.submitShoppingRange(undefined, saturdayNow);
+		assert.equal(api.page, 'shopping');
+		assert.equal(api.shoppingRangeOpen, false);
+		assert.equal(toggleFocusCalls, 0);
+	} finally {
+		harness.dispose();
+		statusMod.resetStatus();
+	}
+
+	// 4. SSR per-field aria-invalid and max date bound on #shopping-scope-range
+	const { html: endOnlyInvalidHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.page = 'shopping';
+		ssrApi.shoppingRangeOpen = true;
+		ssrApi.shoppingRangeStart = '2026-10-01';
+		ssrApi.shoppingRangeEnd = '2026-11-01';
+	});
+	assert.doesNotMatch(endOnlyInvalidHtml, /id="shopping-scope-start"[^>]*aria-invalid="true"/);
+	assert.match(endOnlyInvalidHtml, /id="shopping-scope-end"[^>]*aria-invalid="true"/);
+	assert.match(endOnlyInvalidHtml, /id="shopping-scope-end"[^>]*max="2026-10-31"/);
+
+	const { html: emptyStartHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.page = 'shopping';
+		ssrApi.shoppingRangeOpen = true;
+		ssrApi.shoppingRangeStart = '';
+		ssrApi.shoppingRangeEnd = '2026-10-25';
+	});
+	assert.match(emptyStartHtml, /id="shopping-scope-start"[^>]*aria-invalid="true"/);
+	assert.doesNotMatch(emptyStartHtml, /id="shopping-scope-end"[^>]*aria-invalid="true"/);
+	assert.doesNotMatch(emptyStartHtml, /id="shopping-scope-end"[^>]*\bmax=/);
+
+	// 5. ShoppingView wires scopeRangeFormEl binding and focusHandoff on .shopping-scope-expand
+	const shoppingViewSrc = readFileSync('src/lib/components/ShoppingView.svelte', 'utf8');
+	const pageSrc = readFileSync('src/routes/+page.svelte', 'utf8');
+	assert.match(shoppingViewSrc, /id="shopping-scope-range"[\s\S]*?bind:this=\{scopeRangeFormEl\}/);
+	assert.match(pageSrc, /bind:scopeRangeFormEl=\{shoppingRangeFormEl\}/);
+	assert.match(
+		shoppingViewSrc,
+		/data-shopping-scope-expand[\s\S]*?use:focusHandoff=\{\{[\s\S]*?target:\s*'\.shopping-scope-picker-toggle'[\s\S]*?fallback:\s*'#kitchen-content'/
+	);
+});

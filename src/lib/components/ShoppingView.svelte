@@ -67,6 +67,7 @@
 		type ShoppingNoteDraft
 	} from '#lib/list-editors.ts';
 	import { fadeMotion, motionDuration, revealMotion } from '#lib/motion.ts';
+	import { maxPlannerShoppingEndDate, plannerShoppingRangeInvalidFields } from '#lib/planner.ts';
 	import type { AppState } from '#lib/types.ts';
 
 	let {
@@ -125,6 +126,7 @@
 		scopeRangeError = '',
 		scopeRangeMealCount = 0,
 		scopeRangeToggleEl = $bindable<HTMLButtonElement | undefined>(undefined),
+		scopeRangeFormEl = $bindable<HTMLFormElement | undefined>(undefined),
 		activeScopePreset = '',
 		onToggleScopePicker,
 		onCloseScopePicker,
@@ -195,6 +197,7 @@
 		scopeRangeError?: string;
 		scopeRangeMealCount?: number;
 		scopeRangeToggleEl?: HTMLButtonElement | undefined;
+		scopeRangeFormEl?: HTMLFormElement | undefined;
 		activeScopePreset?: '' | 'upcoming' | 'next7' | 'visibleWeek';
 		onToggleScopePicker?: () => void;
 		onCloseScopePicker?: (restoreFocus?: boolean) => void;
@@ -309,6 +312,10 @@
 	let scopeRangeInvalid = $derived(
 		Boolean(scopeRangeError || (scopeRangeCheck && !scopeRangeCheck.ok))
 	);
+	let scopeRangeFieldErrors = $derived(
+		plannerShoppingRangeInvalidFields(scopeRangeStart, scopeRangeEnd, Boolean(scopeRangeError))
+	);
+	let scopeRangeEndMax = $derived(maxPlannerShoppingEndDate(scopeRangeStart));
 
 	function selectSource(sourceKey: string) {
 		if (onSelectSource) onSelectSource(sourceKey);
@@ -717,6 +724,11 @@
 							type="button"
 							class="text-button shopping-scope-expand"
 							data-shopping-scope-expand
+							use:focusHandoff={{
+								within: '.shopping-scope-bar',
+								target: '.shopping-scope-picker-toggle',
+								fallback: '#kitchen-content'
+							}}
 							onclick={() => onExpandScopeRange()}
 							>Include {scopeBar.expansion.outsideMealCount}
 							{scopeBar.expansion.outsideMealCount === 1 ? 'meal' : 'meals'} ({scopeBar.expansion
@@ -741,6 +753,7 @@
 					id="shopping-scope-range"
 					class="shopping-range-panel shopping-scope-range-panel"
 					aria-label="Meal plan shopping dates"
+					bind:this={scopeRangeFormEl}
 					novalidate
 					onsubmit={(e) => onSubmitScopeRange(e)}
 					in:revealMotion={{ y: -6, duration: 180 }}
@@ -774,7 +787,7 @@
 								id="shopping-scope-start"
 								type="date"
 								bind:value={scopeRangeStart}
-								aria-invalid={scopeRangeInvalid ? 'true' : undefined}
+								aria-invalid={scopeRangeFieldErrors.startInvalid ? 'true' : undefined}
 								aria-describedby="shopping-scope-feedback"
 								oninput={() => onScopeDateInput?.()}
 							/>
@@ -785,8 +798,9 @@
 								id="shopping-scope-end"
 								type="date"
 								min={scopeRangeStart || undefined}
+								max={scopeRangeEndMax}
 								bind:value={scopeRangeEnd}
-								aria-invalid={scopeRangeInvalid ? 'true' : undefined}
+								aria-invalid={scopeRangeFieldErrors.endInvalid ? 'true' : undefined}
 								aria-describedby="shopping-scope-feedback"
 								oninput={() => onScopeDateInput?.()}
 							/>
@@ -1526,6 +1540,10 @@
 		}
 	}
 	@media (pointer: coarse) {
+		.shopping-scope-expand,
+		.shopping-scope-picker-toggle {
+			min-height: 44px;
+		}
 		.shopping-search input,
 		.shopping-sort-select {
 			min-height: 44px;

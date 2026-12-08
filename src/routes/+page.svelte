@@ -9013,13 +9013,14 @@
 			notify('Plan a meal in this date range first to build a shopping list.');
 			return;
 		}
-		shoppingRangeOpen = false;
+		const wasOnShopping = page === 'shopping';
 		shoppingFor(
 			kitchen.recipes.filter((r) => meals.some((m) => m.recipeId === r.id)),
 			meals,
 			validated.sourceKey,
 			now
 		);
+		closeShoppingRangePicker(wasOnShopping);
 	}
 	function openRecipePicker(slotTarget?: { date: string; slot: string }) {
 		if (!requireActiveHouseholdSession()) return;
@@ -10460,7 +10461,7 @@
 		const candidate = node as { closest?: (selector: string) => unknown };
 		return (
 			typeof candidate.closest === 'function' &&
-			Boolean(candidate.closest('#planner-shopping-range'))
+			Boolean(candidate.closest('#planner-shopping-range, #shopping-scope-range'))
 		);
 	}
 	function isFocusInShoppingRange(eventTarget?: unknown): boolean {
@@ -13641,6 +13642,7 @@
 						scopeRangeError={shoppingRangeError}
 						scopeRangeMealCount={shoppingRangeMealCount}
 						bind:scopeRangeToggleEl={shoppingRangeToggleEl}
+						bind:scopeRangeFormEl={shoppingRangeFormEl}
 						activeScopePreset={activeScopeBarPreset}
 						onToggleScopePicker={() => toggleShoppingRangePicker()}
 						onCloseScopePicker={(restoreFocus) => closeShoppingRangePicker(restoreFocus)}

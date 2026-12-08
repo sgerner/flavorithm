@@ -29,6 +29,7 @@ import {
 	switchPantryDraft,
 	switchShoppingDraft
 } from '../src/lib/list-editors.ts';
+import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import type { AppState, Ingredient, ShoppingItem, User } from '../src/lib/types.ts';
 import {
@@ -231,7 +232,8 @@ test('ShoppingView SSR renders text fraction quantity input, Cancel button, and 
 			'#lib/focus.ts': focusMod,
 			'#lib/kitchen-workflows.ts': workflowsMod,
 			'#lib/list-editors.ts': listEditorsMod,
-			'#lib/motion.ts': defaultMotionStub
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/planner.ts': plannerMod
 		},
 		{},
 		'ShoppingView.svelte'
@@ -752,7 +754,8 @@ test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selec
 			'#lib/focus.ts': focusMod,
 			'#lib/kitchen-workflows.ts': workflowsMod,
 			'#lib/list-editors.ts': listEditorsMod,
-			'#lib/motion.ts': defaultMotionStub
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/planner.ts': plannerMod
 		},
 		{},
 		'ShoppingView.svelte'
