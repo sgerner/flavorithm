@@ -607,6 +607,7 @@ function assertAuthHtmlError(
 	assert.equal(response.headers.get('content-type'), 'text/html; charset=utf-8');
 	assert.equal(response.headers.get('cache-control'), 'no-store');
 	assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+	assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
 	assert.match(response.headers.get('content-security-policy') ?? '', /default-src 'none'/);
 	assert.match(response.headers.get('content-security-policy') ?? '', /frame-ancestors 'none'/);
 	assert.match(body, /^<!doctype html><html lang="en">/i);
@@ -669,6 +670,7 @@ test('/auth/meta, /auth/login, /auth/callback, and /auth/logout work across loca
 	assert.equal(localLogout.response.status, 303);
 	assert.equal(localLogout.response.headers.get('location'), `${appOrigin}/`);
 	assert.equal(localLogout.response.headers.get('cache-control'), 'no-store');
+	assert.equal(localLogout.response.headers.get('referrer-policy'), 'no-referrer');
 	assert.equal(backend.getUserFromSession(localAccount.token), null);
 	assert.ok(localLogoutJar.deleteCalls.includes('flavorithm_session'));
 
@@ -791,6 +793,7 @@ test('/auth/meta, /auth/login, /auth/callback, and /auth/logout work across loca
 		});
 		assert.equal(oidcLogin.response.status, 302);
 		assert.equal(oidcLogin.response.headers.get('cache-control'), 'no-store');
+		assert.equal(oidcLogin.response.headers.get('referrer-policy'), 'no-referrer');
 		lastAuthorizeUrl = new URL(oidcLogin.response.headers.get('location')!);
 		assert.equal(lastAuthorizeUrl.origin, 'https://idp.example.test');
 		const state = lastAuthorizeUrl.searchParams.get('state')!;
@@ -816,6 +819,7 @@ test('/auth/meta, /auth/login, /auth/callback, and /auth/logout work across loca
 		assert.equal(completeCallback.response.status, 303);
 		assert.equal(completeCallback.response.headers.get('location'), `${appOrigin}/pantry`);
 		assert.equal(completeCallback.response.headers.get('cache-control'), 'no-store');
+		assert.equal(completeCallback.response.headers.get('referrer-policy'), 'no-referrer');
 		const oidcSessionToken = oidcJar.values.get('flavorithm_session');
 		assert.ok(oidcSessionToken);
 		assert.ok(backend.getUserFromOidcSession(oidcSessionToken, oidcIssuer, oidcClientId));
@@ -849,6 +853,7 @@ test('/auth/meta, /auth/login, /auth/callback, and /auth/logout work across loca
 		});
 		assert.equal(oidcLogout.response.status, 303);
 		assert.equal(oidcLogout.response.headers.get('cache-control'), 'no-store');
+		assert.equal(oidcLogout.response.headers.get('referrer-policy'), 'no-referrer');
 		const logoutLocation = new URL(oidcLogout.response.headers.get('location')!);
 		assert.equal(logoutLocation.origin, 'https://idp.example.test');
 		assert.equal(logoutLocation.pathname, '/logout');
@@ -931,6 +936,7 @@ test('/auth/meta, /auth/login, /auth/callback, and /auth/logout work across loca
 	assert.equal(proxyLogout.response.status, 303);
 	assert.equal(proxyLogout.response.headers.get('location'), gatewayLogoutUrl);
 	assert.equal(proxyLogout.response.headers.get('cache-control'), 'no-store');
+	assert.equal(proxyLogout.response.headers.get('referrer-policy'), 'no-referrer');
 	assert.equal(backend.getSessionBinding(bindingToken), null);
 	assert.ok(proxySessionJar.deleteCalls.includes('flavorithm_session'));
 });

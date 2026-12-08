@@ -977,6 +977,13 @@ test('CI workflow runs unprefixed host smoke checks after npm run build and pres
 			typeof step.run === 'string' &&
 			/FLAVORITHM_SMOKE_URL=http:\/\/127\.0\.0\.1:5188[\s\S]*?npm run test:sso/.test(step.run)
 	);
+	const containerOidcIndex = findStepIndex(
+		(step) =>
+			typeof step.run === 'string' &&
+			/FLAVORITHM_AUTH_MODE=oidc[\s\S]*?FLAVORITHM_SMOKE_URL=http:\/\/127\.0\.0\.1:5189[\s\S]*?npm run test:sso/.test(
+				step.run
+			)
+	);
 
 	assert.notEqual(buildIndex, -1, 'expected npm run build step in ci.yml');
 	assert.equal(
@@ -1003,6 +1010,10 @@ test('CI workflow runs unprefixed host smoke checks after npm run build and pres
 		containerSsoIndex > containerSmokeIndex,
 		'container SSO smoke must run after container HTTP smoke'
 	);
+	assert.ok(
+		containerOidcIndex > containerSsoIndex,
+		'container OIDC smoke must run after container proxy SSO smoke'
+	);
 
 	for (const [label, stepIndex] of [
 		['host HTTP smoke', hostSmokeIndex],
@@ -1024,16 +1035,16 @@ test('CI workflow runs unprefixed host smoke checks after npm run build and pres
 	}
 
 	assert.ok(
-		(workflow.match(/--read-only/g) ?? []).length >= 3,
-		'CI readiness, HTTP smoke, and SSO smoke must all run in --read-only containers'
+		(workflow.match(/--read-only/g) ?? []).length >= 4,
+		'CI readiness, HTTP smoke, proxy SSO smoke, and OIDC SSO smoke must all run in --read-only containers'
 	);
 	assert.ok(
-		(workflow.match(/--cap-drop ALL/g) ?? []).length >= 3,
-		'CI readiness, HTTP smoke, and SSO smoke must all drop Linux capabilities'
+		(workflow.match(/--cap-drop ALL/g) ?? []).length >= 4,
+		'CI readiness, HTTP smoke, proxy SSO smoke, and OIDC SSO smoke must all drop Linux capabilities'
 	);
 	assert.ok(
-		(workflow.match(/--security-opt no-new-privileges:true/g) ?? []).length >= 3,
-		'CI readiness, HTTP smoke, and SSO smoke must all enforce no-new-privileges'
+		(workflow.match(/--security-opt no-new-privileges:true/g) ?? []).length >= 4,
+		'CI readiness, HTTP smoke, proxy SSO smoke, and OIDC SSO smoke must all enforce no-new-privileges'
 	);
 
 	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
@@ -1125,7 +1136,7 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 				/COMMIT_SHA:\s*\$\{\{\s*needs\.gate\.outputs\.commit_sha\s*\}\}/g
 			) ?? []
 		).length,
-		5
+		6
 	);
 	assert.equal(
 		(publishStepsSection.match(/GHCR_TOKEN:\s*\$\{\{\s*secrets\.GITHUB_TOKEN\s*\}\}/g) ?? [])
@@ -1138,18 +1149,18 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 
 	assert.equal(
 		(publishStepsSection.match(/--read-only/g) ?? []).length,
-		3,
-		'readiness, HTTP smoke, and SSO smoke must all run in --read-only containers'
+		4,
+		'readiness, HTTP smoke, proxy SSO smoke, and OIDC SSO smoke must all run in --read-only containers'
 	);
 	assert.equal(
 		(publishStepsSection.match(/--cap-drop ALL/g) ?? []).length,
-		3,
-		'readiness, HTTP smoke, and SSO smoke must all drop Linux capabilities'
+		4,
+		'readiness, HTTP smoke, proxy SSO smoke, and OIDC SSO smoke must all drop Linux capabilities'
 	);
 	assert.equal(
 		(publishStepsSection.match(/--security-opt no-new-privileges:true/g) ?? []).length,
-		3,
-		'readiness, HTTP smoke, and SSO smoke must all enforce no-new-privileges'
+		4,
+		'readiness, HTTP smoke, proxy SSO smoke, and OIDC SSO smoke must all enforce no-new-privileges'
 	);
 	assert.match(
 		publishStepsSection,
@@ -1163,6 +1174,10 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 		publishStepsSection,
 		/FLAVORITHM_SMOKE_URL=http:\/\/127\.0\.0\.1:5188[\s\S]*?npm run test:sso/
 	);
+	assert.match(
+		publishStepsSection,
+		/FLAVORITHM_AUTH_MODE=oidc[\s\S]*?FLAVORITHM_SMOKE_URL=http:\/\/127\.0\.0\.1:5189[\s\S]*?npm run test:sso/
+	);
 	assert.match(publishStepsSection, /--password-stdin/);
 	assert.match(
 		publishStepsSection,
@@ -1174,13 +1189,15 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 	const buildIndex = publishStepsSection.indexOf('docker build ');
 	const readinessIndex = publishStepsSection.indexOf('npm run readiness');
 	const smokeIndex = publishStepsSection.indexOf('npm run test:smoke');
-	const ssoIndex = publishStepsSection.indexOf('npm run test:sso');
+	const ssoIndex = publishStepsSection.indexOf('FLAVORITHM_SMOKE_URL=http://127.0.0.1:5188');
+	const oidcIndex = publishStepsSection.indexOf('FLAVORITHM_SMOKE_URL=http://127.0.0.1:5189');
 	const loginIndex = publishStepsSection.indexOf('docker login ghcr.io');
 	const pushIndex = publishStepsSection.indexOf('docker push ');
 	assert.ok(buildIndex !== -1 && readinessIndex > buildIndex, 'readiness must run after build');
 	assert.ok(smokeIndex > readinessIndex, 'HTTP smoke test must run after readiness');
-	assert.ok(ssoIndex > smokeIndex, 'SSO smoke test must run after HTTP smoke test');
-	assert.ok(loginIndex > ssoIndex, 'GHCR login must run only after all container checks pass');
+	assert.ok(ssoIndex > smokeIndex, 'SSO proxy smoke test must run after HTTP smoke test');
+	assert.ok(oidcIndex > ssoIndex, 'SSO OIDC smoke test must run after SSO proxy smoke test');
+	assert.ok(loginIndex > oidcIndex, 'GHCR login must run only after all container checks pass');
 	assert.ok(pushIndex > loginIndex, 'GHCR push must run after GHCR login');
 
 	const extractIfExpression = (section: string): string => {

@@ -118,7 +118,9 @@ function withSecurityHeaders(
 ): Response {
 	response.headers.set('X-Content-Type-Options', 'nosniff');
 	response.headers.set('X-Frame-Options', 'DENY');
-	response.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+	if (!response.headers.has('Referrer-Policy')) {
+		response.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+	}
 	response.headers.set('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
 	response.headers.set('Cross-Origin-Resource-Policy', 'same-origin');
 	response.headers.set('X-Flavorithm-Auth-Mode', authMode);
