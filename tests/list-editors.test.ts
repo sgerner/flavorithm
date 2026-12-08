@@ -19,15 +19,18 @@ import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
 import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
 import * as listEditorsMod from '../src/lib/list-editors.ts';
 import {
+	adjustPantryItemQuantity,
 	applyPantryDraft,
 	buildPantryExpiryOptions,
 	commitShoppingDraft,
+	MAX_SHOPPING_QUANTITY,
 	MIN_SHOPPING_QUANTITY,
 	pantryFocusSelectors,
 	resolveNextSurvivingRowId,
 	shoppingFocusSelectors,
 	switchPantryDraft,
-	switchShoppingDraft
+	switchShoppingDraft,
+	togglePantryItemStock
 } from '../src/lib/list-editors.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
@@ -983,5 +986,193 @@ test('addQuickShoppingItems returns accepted IDs and formatPinnedQuickAddNotice 
 			sourceLabel: 'Recipe · Tomato pasta'
 		}),
 		'Added 2 items — pinned while filtering by "spinach" in Recipe · Tomato pasta.'
+	);
+});
+
+test('adjustPantryItemQuantity and togglePantryItemStock clamp quantities, preserve restock baselines, and promote samples', () => {
+	const initial: Ingredient[] = [
+		{
+			id: 'chickpeas',
+			name: 'Chickpeas',
+			quantity: 2,
+			unit: 'can',
+			category: 'Canned goods',
+			sample: true
+		},
+		{
+			id: 'butter',
+			name: 'Butter',
+			quantity: 0.5,
+			unit: 'lb',
+			category: 'Dairy & eggs',
+			sample: true
+		},
+		{
+			id: 'flour',
+			name: 'Flour',
+			quantity: 0,
+			unit: 'g',
+			category: 'Baking',
+			sample: true
+		}
+	];
+
+	// Decrementing a positive integer updates quantity, baseline, and promotes sample
+	const dec1 = adjustPantryItemQuantity(initial, 'chickpeas', -1);
+	assert.equal(dec1[0]?.quantity, 1);
+	assert.equal(dec1[0]?.restockQuantity, 1);
+	assert.equal(dec1[0]?.sample, undefined);
+	assert.equal(dec1[1]?.sample, true);
+
+	// Decrementing a fractional quantity (0.5) clamps to 0 and preserves 0.5 restock baseline
+	const decFrac = adjustPantryItemQuantity(dec1, 'butter', -1);
+	assert.equal(decFrac[1]?.quantity, 0);
+	assert.equal(decFrac[1]?.restockQuantity, 0.5);
+	assert.equal(decFrac[1]?.sample, undefined);
+
+	// Decrementing an already-depleted item is a no-op and preserves sample flag
+	const decZero = adjustPantryItemQuantity(decFrac, 'flour', -1);
+	assert.equal(decZero[2], decFrac[2]);
+	assert.equal(decZero[2]?.quantity, 0);
+	assert.equal(decZero[2]?.sample, true);
+
+	// Incrementing clamps to MAX_SHOPPING_QUANTITY
+	const maxList = adjustPantryItemQuantity(
+		[{ id: 'bulk', name: 'Rice', quantity: MAX_SHOPPING_QUANTITY, unit: 'g', category: 'Grains' }],
+		'bulk',
+		1
+	);
+	assert.equal(maxList[0]?.quantity, MAX_SHOPPING_QUANTITY);
+
+	// Toggling an in-stock item out of stock sets quantity to 0 and preserves restockQuantity
+	const toggledOut = togglePantryItemStock(dec1, 'chickpeas');
+	assert.equal(toggledOut[0]?.quantity, 0);
+	assert.equal(toggledOut[0]?.restockQuantity, 1);
+
+	// Toggling a depleted item with a restockQuantity baseline restores it
+	const toggledBack = togglePantryItemStock(decFrac, 'butter');
+	assert.equal(toggledBack[1]?.quantity, 0.5);
+	assert.equal(toggledBack[1]?.restockQuantity, 0.5);
+
+	// Toggling a depleted item without a prior baseline falls back to unit-aware defaultRestockQuantity
+	const toggledDefault = togglePantryItemStock(decZero, 'flour');
+	assert.equal(toggledDefault[2]?.quantity, workflowsMod.defaultRestockQuantity('g'));
+	assert.equal(toggledDefault[2]?.quantity, 500);
+	assert.equal(toggledDefault[2]?.restockQuantity, 500);
+	assert.equal(toggledDefault[2]?.sample, undefined);
+});
+
+test('pantryFocusSelectors supports dec, inc, and stock-toggle and PantryView SSR renders inline steppers and stock toggles', () => {
+	const decSelectors = pantryFocusSelectors('row-1', 'dec');
+	assert.equal(decSelectors[0], '.pantry-row:not([inert]) [data-pantry-dec="row-1"]');
+	assert.equal(decSelectors[1], '.pantry-row:not([inert]) [data-pantry-inc="row-1"]');
+	assert.equal(decSelectors[2], '.pantry-row:not([inert]) [data-pantry-stock-toggle="row-1"]');
+
+	const incSelectors = pantryFocusSelectors('row-1', 'inc');
+	assert.equal(incSelectors[0], '.pantry-row:not([inert]) [data-pantry-inc="row-1"]');
+	assert.equal(incSelectors[1], '.pantry-row:not([inert]) [data-pantry-stock-toggle="row-1"]');
+
+	const toggleSelectors = pantryFocusSelectors('row-1', 'stock-toggle');
+	assert.equal(toggleSelectors[0], '.pantry-row:not([inert]) [data-pantry-stock-toggle="row-1"]');
+	assert.equal(toggleSelectors[1], '.pantry-row:not([inert]) [data-pantry-edit="row-1"]');
+
+	const ToggleButtonServer = componentModule(
+		loadSvelteServerComponent(
+			compileSvelteServer(
+				readRepoFile('src/lib/components/ToggleButton.svelte'),
+				'src/lib/components/ToggleButton.svelte'
+			),
+			{ svelte },
+			{},
+			'ToggleButton.svelte'
+		)
+	);
+	const DisclosureButtonServer = componentModule(
+		loadSvelteServerComponent(
+			compileSvelteServer(
+				readRepoFile('src/lib/components/DisclosureButton.svelte'),
+				'src/lib/components/DisclosureButton.svelte'
+			),
+			{ svelte },
+			{},
+			'DisclosureButton.svelte'
+		)
+	);
+	const PantryViewServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/PantryView.svelte'),
+			'src/lib/components/PantryView.svelte'
+		),
+		{
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/aria-labels.ts': ariaLabelsMod,
+			'#lib/components/DisclosureButton.svelte': DisclosureButtonServer,
+			'#lib/components/ToggleButton.svelte': ToggleButtonServer,
+			'#lib/domain.ts': domainMod,
+			'#lib/focus.ts': focusMod,
+			'#lib/form-validation.ts': formValidationMod,
+			'#lib/kitchen-workflows.ts': workflowsMod,
+			'#lib/list-editors.ts': listEditorsMod,
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/recipe-collection.ts': recipeCollectionMod
+		},
+		{},
+		'PantryView.svelte'
+	);
+
+	const html = render(PantryViewServer, {
+		props: {
+			pantry: [
+				{
+					id: 'beans-in',
+					name: 'Chickpeas',
+					quantity: 1,
+					unit: 'can',
+					category: 'Canned goods'
+				},
+				{
+					id: 'eggs-out',
+					name: 'Eggs',
+					quantity: 0,
+					unit: 'dozen',
+					restockQuantity: 1,
+					category: 'Dairy & eggs'
+				}
+			],
+			hasSampleRecords: false,
+			scanBusy: false,
+			busy: false,
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			onAddIngredients: () => {},
+			onRestock: () => {},
+			onFreshKitchen: () => {},
+			onScanClick: () => {},
+			onDictate: () => {},
+			onCancelScan: () => {},
+			onUseFirst: () => {},
+			onCookFromPantry: () => {}
+		}
+	}).body;
+
+	assert.match(
+		html,
+		/data-pantry-dec="beans-in"[^>]*aria-label="Decrease quantity Chickpeas, 1 can"/
+	);
+	assert.match(
+		html,
+		/data-pantry-inc="beans-in"[^>]*aria-label="Increase quantity Chickpeas, 1 can"/
+	);
+	assert.match(
+		html,
+		/data-pantry-stock-toggle="beans-in"[^>]*aria-pressed="true"[^>]*aria-label="In stock Chickpeas, 1 can"[^>]*>In stock<\/button>/
+	);
+	assert.match(html, /data-pantry-dec="eggs-out"[^>]*disabled/);
+	assert.match(
+		html,
+		/data-pantry-stock-toggle="eggs-out"[^>]*aria-pressed="false"[^>]*aria-label="Out of stock Eggs, 0 dozen"[^>]*>Out of stock<\/button>/
 	);
 });

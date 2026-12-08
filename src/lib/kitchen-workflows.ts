@@ -225,7 +225,7 @@ const DEFAULT_RESTOCK_BY_UNIT: Record<string, number> = {
 	tbsp: 4
 };
 
-function defaultRestockQuantity(unit: string | UnitInfo): number {
+export function defaultRestockQuantity(unit: string | UnitInfo): number {
 	const parsedUnit = typeof unit === 'string' ? unitInfo(unit) : unit;
 	return DEFAULT_RESTOCK_BY_UNIT[parsedUnit.display] ?? 1;
 }

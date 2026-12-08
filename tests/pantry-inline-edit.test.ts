@@ -4,7 +4,7 @@ import * as svelte from 'svelte';
 import * as svelteAnimate from 'svelte/animate';
 import * as dataMod from '../src/lib/data.ts';
 import * as domainMod from '../src/lib/domain.ts';
-import type { PantryDraft } from '../src/lib/kitchen-workflows.ts';
+import type { PantryDraft, PantryStockFilter } from '../src/lib/kitchen-workflows.ts';
 import type { AppState, Recipe } from '../src/lib/types.ts';
 import {
 	compileSvelteClientScript,
@@ -33,6 +33,8 @@ const hookedPageSource = injectScriptHook(
 		set pantryQuery(value: string) { pantryQuery = value; },
 		get pantryCategory() { return pantryCategory; },
 		set pantryCategory(value: string) { pantryCategory = value; },
+		get pantryStock() { return pantryStock; },
+		set pantryStock(value: PantryStockFilter) { pantryStock = value; },
 		get pantryCategories() { return pantryCategories; },
 		get pantryDraft() { return pantryDraft; },
 		set pantryDraft(value: PantryDraft | null) { pantryDraft = value; },
@@ -42,6 +44,8 @@ const hookedPageSource = injectScriptHook(
 		startPantryEdit,
 		savePantryEdit,
 		cancelPantryEdit,
+		adjustPantryQuantity,
+		togglePantryStock,
 		removePantryItem,
 		clearDepletedPantryItems,
 		shoppingFor,
@@ -60,6 +64,7 @@ type PantryTestApi = {
 	readonly availablePantryNames: Set<string>;
 	pantryQuery: string;
 	pantryCategory: string;
+	pantryStock: PantryStockFilter;
 	readonly pantryCategories: Array<{ key: string; label: string; count: number }>;
 	pantryDraft: PantryDraft | null;
 	readonly pantryCategoryOverflow: { left: boolean; right: boolean };
@@ -68,6 +73,8 @@ type PantryTestApi = {
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
 	savePantryEdit: (restoreFocus?: boolean) => Promise<boolean>;
 	cancelPantryEdit: () => Promise<void>;
+	adjustPantryQuantity: (item: AppState['pantry'][number], delta: number) => Promise<void>;
+	togglePantryStock: (item: AppState['pantry'][number]) => Promise<void>;
 	removePantryItem: (item: AppState['pantry'][number]) => void;
 	clearDepletedPantryItems: () => void;
 	shoppingFor: (
@@ -569,6 +576,111 @@ test('inline pantry edits, lot deletions, and depleted clears retire checked row
 				.filter((item) => item.sourceKey === 'range:2025-05-12..2025-05-15')
 				.map((item) => item.id),
 			['hist-range-checked']
+		);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('inline pantry steppers and stock toggle commit active drafts, sync shopping scopes, and hand off focus when filters hide a row', async () => {
+	const harness = createPantryHarness();
+	try {
+		const { api, focusedSelectors } = harness;
+		const risotto: Recipe = {
+			...structuredClone(dataMod.seedRecipes[0]!),
+			id: 'risotto',
+			title: 'Mushroom Risotto',
+			servings: 2,
+			ingredients: [{ name: 'arborio rice', quantity: 2, unit: 'cup' }],
+			saved: true
+		};
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [risotto],
+			pantry: [
+				{
+					id: 'p-rice',
+					name: 'arborio rice',
+					quantity: 0.5,
+					unit: 'cup',
+					category: 'Grains',
+					sample: true
+				},
+				{
+					id: 'p-broth',
+					name: 'broth',
+					quantity: 2,
+					unit: 'cup',
+					category: 'Grains',
+					sample: true
+				}
+			],
+			shopping: [
+				{
+					id: 'checked-rec-rice',
+					name: 'arborio rice',
+					quantity: 1,
+					unit: 'cup',
+					checked: true,
+					sourceKey: 'recipe:risotto'
+				},
+				{
+					id: 'unchecked-rec-rice',
+					name: 'arborio rice',
+					quantity: 0.5,
+					unit: 'cup',
+					checked: false,
+					sourceKey: 'recipe:risotto'
+				}
+			]
+		};
+		api.page = 'pantry';
+		api.pantryStock = 'in-stock';
+
+		// Open draft on broth, then step rice up by +1: broth draft auto-commits and rice promotes + retires checked shopping row
+		await api.startPantryEdit(api.kitchen.pantry[1]!);
+		api.pantryDraft!.quantity = 3;
+		await api.adjustPantryQuantity(api.kitchen.pantry[0]!, 1);
+
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-broth')?.quantity, 3);
+		const riceAfterInc = api.kitchen.pantry.find((item) => item.id === 'p-rice')!;
+		assert.equal(riceAfterInc.quantity, 1.5);
+		assert.equal(riceAfterInc.restockQuantity, 1.5);
+		assert.equal(riceAfterInc.sample, undefined);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.id === 'checked-rec-rice'),
+			false
+		);
+
+		// Toggle rice out of stock while `In stock` filter is active: preserves 1.5 baseline, restores shopping deficit, and focuses surviving broth row
+		focusedSelectors.length = 0;
+		await api.togglePantryStock(riceAfterInc);
+		const riceOut = api.kitchen.pantry.find((item) => item.id === 'p-rice')!;
+		assert.equal(riceOut.quantity, 0);
+		assert.equal(riceOut.restockQuantity, 1.5);
+		assert.equal(
+			api.kitchen.shopping.find(
+				(item) =>
+					item.sourceKey === 'recipe:risotto' && item.name === 'arborio rice' && !item.checked
+			)?.quantity,
+			2
+		);
+		assert.ok(
+			focusedSelectors.includes('.pantry-row:not([inert]) [data-pantry-stock-toggle="p-broth"]'),
+			`expected focus handoff to surviving broth row, got: ${JSON.stringify(focusedSelectors)}`
+		);
+
+		// Toggle rice back in stock: restores saved 1.5 baseline
+		api.pantryStock = 'out-of-stock';
+		focusedSelectors.length = 0;
+		await api.togglePantryStock(riceOut);
+		const riceRestored = api.kitchen.pantry.find((item) => item.id === 'p-rice')!;
+		assert.equal(riceRestored.quantity, 1.5);
+		assert.equal(riceRestored.restockQuantity, 1.5);
+		assert.ok(
+			focusedSelectors.includes('[data-pantry-reset-filters]'),
+			`expected empty-filter fallback focus when last out-of-stock row is refilled, got: ${JSON.stringify(focusedSelectors)}`
 		);
 	} finally {
 		harness.dispose();

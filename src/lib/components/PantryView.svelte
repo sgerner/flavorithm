@@ -6,6 +6,7 @@
 		Carrot,
 		ChevronDown,
 		Mic,
+		Minus,
 		Plus,
 		Search,
 		ShoppingBasket,
@@ -35,6 +36,7 @@
 		type PantryStockFilter
 	} from '#lib/kitchen-workflows.ts';
 	import {
+		adjustPantryItemQuantity,
 		applyPantryDraft,
 		buildPantryCategorySuggestions,
 		buildPantryExpiryOptions,
@@ -44,7 +46,9 @@
 		ingredientEmoji,
 		PANTRY_SORT_OPTIONS,
 		pantryFocusSelectors,
-		resolveNextSurvivingRowId
+		resolveNextSurvivingRowId,
+		togglePantryItemStock,
+		type PantryFocusKind
 	} from '#lib/list-editors.ts';
 	import { fadeMotion, motionDuration, revealMotion } from '#lib/motion.ts';
 	import { measureFilterTabsOverflow } from '#lib/recipe-collection.ts';
@@ -82,7 +86,9 @@
 		onCookFromPantry,
 		onStartEdit,
 		onSaveEdit,
-		onCancelEdit
+		onCancelEdit,
+		onAdjustQuantity,
+		onToggleStock
 	}: {
 		pantry: AppState['pantry'];
 		pantryDraft?: PantryDraft | null;
@@ -117,6 +123,8 @@
 		onStartEdit?: (item: AppState['pantry'][number]) => void | Promise<void>;
 		onSaveEdit?: (restoreFocus?: boolean) => boolean | void | Promise<boolean | void>;
 		onCancelEdit?: () => void | Promise<void>;
+		onAdjustQuantity?: (item: AppState['pantry'][number], delta: number) => void | Promise<void>;
+		onToggleStock?: (item: AppState['pantry'][number]) => void | Promise<void>;
 	} = $props();
 
 	let pantryEditErrors = $derived(
@@ -145,11 +153,22 @@
 	let pantryRowLabels = $derived.by(() => {
 		const disambiguateUseFirst = createLabelDisambiguator();
 		const disambiguateRestock = createLabelDisambiguator();
+		const disambiguateDec = createLabelDisambiguator();
+		const disambiguateInc = createLabelDisambiguator();
+		const disambiguateStockToggle = createLabelDisambiguator();
 		const disambiguateEdit = createLabelDisambiguator();
 		const disambiguateRemove = createLabelDisambiguator();
 		const map = new Map<
 			string,
-			{ useFirst?: string; restock?: string; edit?: string; remove: string }
+			{
+				useFirst?: string;
+				restock?: string;
+				dec?: string;
+				inc?: string;
+				stockToggle?: string;
+				edit?: string;
+				remove: string;
+			}
 		>();
 		const orderedItems = shouldGroupPantry
 			? groupedPantry.flatMap((group) => group.items)
@@ -170,6 +189,17 @@
 						: undefined,
 				restock:
 					!editing && depleted ? disambiguateRestock(prefixSafeLabel('Restock', name)) : undefined,
+				dec: !editing
+					? disambiguateDec(prefixSafeLabel('Decrease quantity', name, lotQualifier))
+					: undefined,
+				inc: !editing
+					? disambiguateInc(prefixSafeLabel('Increase quantity', name, lotQualifier))
+					: undefined,
+				stockToggle: !editing
+					? disambiguateStockToggle(
+							prefixSafeLabel(depleted ? 'Out of stock' : 'In stock', name, lotQualifier)
+						)
+					: undefined,
 				edit: !editing ? disambiguateEdit(prefixSafeLabel('Edit', name)) : undefined,
 				remove: disambiguateRemove(prefixSafeLabel('Remove', name))
 			});
@@ -324,6 +354,54 @@
 			await tick();
 			focusFirstMatching(pantryFocusSelectors(editedId, 'edit'), activeFocusDoc());
 		}
+	}
+
+	async function applyLocalQuickUpdate(
+		item: AppState['pantry'][number],
+		updater: (items: AppState['pantry']) => AppState['pantry'],
+		focusKind: PantryFocusKind
+	) {
+		if (pantryDraft && pantryDraft.id !== item.id) {
+			if (!(await savePantryEdit(false))) return;
+		} else if (pantryDraft?.id === item.id) {
+			pantryDraft = null;
+			pantryEditSubmitted = false;
+		}
+		const previousIds = visiblePantry.map((entry) => entry.id);
+		const previousItem = pantry.find((entry) => entry.id === item.id);
+		const nextPantry = updater(pantry);
+		const updatedItem = nextPantry.find((entry) => entry.id === item.id);
+		if (updatedItem === previousItem) return;
+		pantry = nextPantry;
+		const survivingIds = computeSurvivingIds(nextPantry);
+		if (!survivingIds.length) onAnnounceFilter?.();
+		const nextRowId = resolveNextSurvivingRowId(previousIds, item.id, survivingIds);
+		await tick();
+		focusFirstMatching(pantryFocusSelectors(nextRowId, focusKind), activeFocusDoc());
+	}
+
+	async function adjustPantryQuantity(item: AppState['pantry'][number], delta: number) {
+		if (onAdjustQuantity) {
+			await onAdjustQuantity(item, delta);
+			return;
+		}
+		await applyLocalQuickUpdate(
+			item,
+			(items) => adjustPantryItemQuantity(items, item.id, delta),
+			delta < 0 ? 'dec' : 'inc'
+		);
+	}
+
+	async function togglePantryStock(item: AppState['pantry'][number]) {
+		if (onToggleStock) {
+			await onToggleStock(item);
+			return;
+		}
+		await applyLocalQuickUpdate(
+			item,
+			(items) => togglePantryItemStock(items, item.id),
+			'stock-toggle'
+		);
 	}
 
 	function handlePantryInputKeydown(event: KeyboardEvent) {
@@ -625,9 +703,28 @@
 						>{/if}</span
 				></span
 			>
-		</span><span class="pantry-amount"
-			>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}</span
-		><span class="pantry-expiry"
+		</span>
+		<div class="pantry-amount-stepper">
+			<button
+				type="button"
+				class="pantry-step-button"
+				data-pantry-dec={item.id}
+				disabled={depleted}
+				aria-label={rowLabels?.dec ?? prefixSafeLabel('Decrease quantity', item.name)}
+				onclick={() => void adjustPantryQuantity(item, -1)}
+				><Minus size={14} aria-hidden="true" /></button
+			><span class="pantry-amount" class:depleted
+				>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}</span
+			><button
+				type="button"
+				class="pantry-step-button"
+				data-pantry-inc={item.id}
+				aria-label={rowLabels?.inc ?? prefixSafeLabel('Increase quantity', item.name)}
+				onclick={() => void adjustPantryQuantity(item, 1)}
+				><Plus size={14} aria-hidden="true" /></button
+			>
+		</div>
+		<span class="pantry-expiry"
 			><small
 				class="expiry-badge"
 				class:depleted
@@ -638,6 +735,22 @@
 		>
 		<div class="pantry-row-actions" role="group" aria-labelledby={`pantry-item-${itemDomId}`}>
 			<button
+				type="button"
+				class="pantry-stock-toggle"
+				class:in-stock={!depleted}
+				class:out-of-stock={depleted}
+				data-pantry-stock-toggle={item.id}
+				aria-pressed={!depleted}
+				aria-label={rowLabels?.stockToggle ??
+					prefixSafeLabel(depleted ? 'Out of stock' : 'In stock', item.name)}
+				use:focusHandoff={{
+					row: '.pantry-row',
+					target: '.pantry-stock-toggle, .pantry-edit-button',
+					fallback: pantryEditFallback
+				}}
+				onclick={() => void togglePantryStock(item)}
+				>{depleted ? 'Out of stock' : 'In stock'}</button
+			><button
 				type="button"
 				class="text-button pantry-edit-button"
 				data-pantry-edit={item.id}
@@ -1102,9 +1215,42 @@
 		font-size: 12px;
 		line-height: 1.35;
 	}
+	.pantry-amount-stepper {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		min-width: 0;
+	}
+	.pantry-step-button {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 28px;
+		height: 28px;
+		padding: 0;
+		flex-shrink: 0;
+		border: 1px solid var(--control-border);
+		background: var(--surface);
+		color: var(--ink);
+		cursor: pointer;
+	}
+	.pantry-step-button:hover:not(:disabled) {
+		background: var(--wash);
+	}
+	.pantry-step-button:disabled {
+		border-color: var(--line);
+		background: var(--wash);
+		color: var(--muted);
+		opacity: 0.55;
+		cursor: not-allowed;
+	}
 	.pantry-amount {
 		font-weight: 500;
 		overflow-wrap: anywhere;
+		white-space: nowrap;
+	}
+	.pantry-amount.depleted {
+		color: var(--muted);
 	}
 	.pantry-expiry {
 		display: flex;
@@ -1141,7 +1287,32 @@
 		display: flex;
 		align-items: center;
 		justify-content: flex-end;
-		gap: 4px;
+		gap: 8px;
+	}
+	.pantry-stock-toggle {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		padding: 4px 10px;
+		font-size: 12px;
+		font-weight: 500;
+		line-height: 1.35;
+		white-space: nowrap;
+		border: 1px solid var(--control-border);
+		background: var(--surface);
+		color: var(--ink);
+		cursor: pointer;
+	}
+	.pantry-stock-toggle.in-stock {
+		border-color: color-mix(in srgb, var(--green) 42%, var(--line));
+		background: color-mix(in srgb, var(--green) 12%, var(--surface));
+		color: var(--green);
+	}
+	.pantry-stock-toggle.in-stock:hover {
+		background: color-mix(in srgb, var(--green) 18%, var(--surface));
+	}
+	.pantry-stock-toggle.out-of-stock:hover {
+		background: var(--wash);
 	}
 	.pantry-edit-button {
 		padding: 6px 8px;
@@ -1277,9 +1448,17 @@
 			align-items: center;
 			gap: 3px 7px;
 		}
+		.pantry-amount-stepper {
+			gap: 6px;
+		}
+		.pantry-step-button {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
+		}
 		.pantry-amount {
 			font-size: 13px;
-			color: var(--ink);
 			white-space: nowrap;
 		}
 		.pantry-expiry {
@@ -1288,11 +1467,6 @@
 			flex-wrap: wrap;
 			gap: 5px;
 		}
-		.pantry-expiry::before {
-			content: '·';
-			color: var(--muted);
-			font-size: 12px;
-		}
 		.use-first,
 		.restock-item {
 			min-height: 44px;
@@ -1300,7 +1474,14 @@
 			padding: 6px 4px;
 		}
 		.pantry-row-actions {
-			gap: 2px;
+			gap: 6px;
+			flex-wrap: wrap;
+		}
+		.pantry-stock-toggle {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 8px 12px;
+			font-size: 13px;
 		}
 		.pantry-edit-button,
 		.pantry-done-button,
@@ -1345,6 +1526,17 @@
 		.pantry-search input {
 			font-size: 16px;
 		}
+		.pantry-step-button {
+			width: 44px;
+			min-width: 44px;
+			height: 44px;
+			min-height: 44px;
+		}
+		.pantry-stock-toggle {
+			min-width: 44px;
+			min-height: 44px;
+			padding: 8px 12px;
+		}
 		.use-first,
 		.restock-item {
 			min-height: 44px;
@@ -1378,6 +1570,13 @@
 		}
 		.pantry-section-count {
 			border: 1px solid CanvasText;
+		}
+		.pantry-step-button,
+		.pantry-stock-toggle {
+			border: 1px solid ButtonText;
+		}
+		.pantry-stock-toggle.in-stock {
+			border: 2px solid Highlight;
 		}
 	}
 </style>
