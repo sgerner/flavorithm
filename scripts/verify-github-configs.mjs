@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isScalar, parseDocument } from 'yaml';
+import { SUPPORTED_SHELLS, validateShellScript } from './verify-shell-scripts.mjs';
 
 const DEFAULT_ROOT_DIR = fileURLToPath(new URL('..', import.meta.url));
 
@@ -568,6 +569,33 @@ function validateStepRunNpmCommands(source, sCtx) {
 }
 
 /**
+ * @param {unknown} value
+ * @param {string} ctx
+ * @returns {'bash' | 'sh'}
+ */
+function parseSupportedShell(value, ctx) {
+	check(
+		isNonEmptyString(value) && SUPPORTED_SHELLS.has(value.trim()),
+		`${ctx}: shell must be 'bash' or 'sh' (got '${String(value)}').`
+	);
+	return /** @type {'bash' | 'sh'} */ (value.trim());
+}
+
+/**
+ * @param {unknown} defaults
+ * @param {string} ctx
+ * @returns {'bash' | 'sh' | undefined}
+ */
+function resolveDefaultsShell(defaults, ctx) {
+	if (defaults === undefined) return undefined;
+	check(isPlainObject(defaults), `${ctx}: defaults must be a mapping.`);
+	if (defaults.run === undefined) return undefined;
+	check(isPlainObject(defaults.run), `${ctx}: defaults.run must be a mapping.`);
+	if (defaults.run.shell === undefined) return undefined;
+	return parseSupportedShell(defaults.run.shell, `${ctx}.defaults.run.shell`);
+}
+
+/**
  * Validate a GitHub Actions workflow YAML document for syntax, schedule cron syntax,
  * and Flavorithm's CI security policies.
  *
@@ -627,6 +655,8 @@ export function validateWorkflowYaml(
 		`${label}: top-level concurrency must specify 'group' and 'cancel-in-progress'.`
 	);
 
+	const workflowDefaultShell = resolveDefaultsShell(workflow.defaults, label);
+
 	const jobs = workflow.jobs;
 	check(isPlainObject(jobs) && Object.keys(jobs).length > 0, `${label}: jobs cannot be empty.`);
 
@@ -636,6 +666,7 @@ export function validateWorkflowYaml(
 	for (const [jobId, job] of Object.entries(jobs)) {
 		const jCtx = `${label} jobs.${jobId}`;
 		check(isPlainObject(job), `${jCtx}: job must be a mapping.`);
+		const jobDefaultShell = resolveDefaultsShell(job.defaults, jCtx);
 		check(
 			isValidRunsOn(job['runs-on']),
 			`${jCtx}: runs-on must be a non-empty runner string, label array, or group/labels mapping.`
@@ -700,6 +731,7 @@ export function validateWorkflowYaml(
 			check(hasUses !== hasRun, `${sCtx}: step must define either 'uses' or 'run', not both.`);
 
 			if (hasUses) {
+				check(step.shell === undefined, `${sCtx}: 'shell' is not allowed on a 'uses' step.`);
 				check(isNonEmptyString(step.uses), `${sCtx}: uses must be a non-empty string.`);
 				const spec = step.uses.trim();
 				if (spec.startsWith('./')) {
@@ -766,12 +798,17 @@ export function validateWorkflowYaml(
 					);
 				}
 			} else {
+				const stepShell =
+					step.shell !== undefined
+						? parseSupportedShell(step.shell, `${sCtx}.shell`)
+						: (jobDefaultShell ?? workflowDefaultShell ?? 'bash');
 				check(isNonEmptyString(step.run), `${sCtx}: run must be a non-empty string.`);
 				check(
 					!step.run.includes('${{'),
 					`${sCtx}: run script must not inline '\${{' expressions; bind dynamic values via step env.`
 				);
 				validateStepRunNpmCommands(step.run, sCtx);
+				validateShellScript(step.run, { shell: stepShell, label: sCtx });
 			}
 		}
 

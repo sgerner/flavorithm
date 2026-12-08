@@ -930,8 +930,9 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	assert.equal(editingPantryNames.includes('Remove Baby spinach (2)'), true);
 
 	// 3. Cooked history (same-day collisions, conditional leftovers, rated vs unrated) & .calendar-meal-actions guardrail
-	const completedIsoA = '2026-10-15T18:00:00.000Z';
-	const completedIsoB = '2026-10-15T12:00:00.000Z';
+	const completedIsoA = new Date(2026, 9, 15, 18, 0, 0).toISOString();
+	const completedIsoB = new Date(2026, 9, 15, 12, 0, 0).toISOString();
+	const completedIsoC = new Date(2026, 9, 15, 9, 0, 0).toISOString();
 	const expectedHistoryDate = new Intl.DateTimeFormat('en', {
 		weekday: 'short',
 		month: 'short',
@@ -991,7 +992,7 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 				slot: 'Unscheduled',
 				recipeId: 'r-risotto',
 				servings: 3,
-				completedAt: '2026-10-15T09:00:00.000Z'
+				completedAt: completedIsoC
 			}
 		];
 		api.kitchen = state;
@@ -1110,9 +1111,9 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	assert.equal(searchDialogNames.includes('Import recipe Crispy Tofu Bowl (2)'), true);
 
 	// 5. Household modal with members and invitations (including same-minute disambiguation)
-	const inviteTsA = Date.UTC(2026, 11, 5, 14, 0, 5);
-	const inviteTsA2 = Date.UTC(2026, 11, 5, 14, 0, 45);
-	const inviteTsB = Date.UTC(2026, 11, 5, 18, 0, 0);
+	const inviteTsA = new Date(2026, 11, 5, 14, 0, 5).getTime();
+	const inviteTsA2 = new Date(2026, 11, 5, 14, 0, 45).getTime();
+	const inviteTsB = new Date(2026, 11, 5, 18, 0, 0).getTime();
 	const formatInviteTs = (ts: number) =>
 		new Intl.DateTimeFormat('en', {
 			month: 'short',

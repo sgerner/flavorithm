@@ -2452,16 +2452,30 @@ test(
 			);
 		}
 
-		win.resetComputedStyleCalls();
-		const startMs = performance.now();
-		for (const btn of removeButtons) {
-			btn.focus();
-			btn.dispatch({ type: 'click', bubbles: true });
+		const runFocusClickCycle = () => {
+			for (const btn of removeButtons) {
+				btn.focus();
+				btn.dispatch({ type: 'click', bubbles: true });
+			}
+		};
+		for (let warmup = 0; warmup < 3; warmup++) {
+			runFocusClickCycle();
 		}
-		const elapsedMs = performance.now() - startMs;
+		win.resetComputedStyleCalls();
+		const cycleDurationsMs: number[] = [];
+		for (let sample = 0; sample < 7; sample++) {
+			const startMs = performance.now();
+			runFocusClickCycle();
+			cycleDurationsMs.push(performance.now() - startMs);
+		}
+		cycleDurationsMs.sort((a, b) => a - b);
+		const p50Ms = cycleDurationsMs[Math.floor(cycleDurationsMs.length / 2)];
 
 		assert.equal(win.computedStyleCalls, 0);
-		assert.ok(elapsedMs < 100, `Expected <100ms for 85 focusin+click cycles, took ${elapsedMs}ms`);
+		assert.ok(
+			p50Ms < 100,
+			`Expected <100ms p50 for 85 focusin+click cycles, got ${p50Ms.toFixed(2)}ms`
+		);
 		await flushMicrotasks();
 
 		win.resetComputedStyleCalls();

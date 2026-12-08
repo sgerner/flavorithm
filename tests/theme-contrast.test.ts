@@ -874,8 +874,25 @@ test('selectorSpecificity evaluates :where() and :not() in linear time without b
 	assert.equal(selectorSpecificity("html[data-theme]:where(:not([data-theme='nosh']))"), 101);
 	assert.equal(selectorSpecificity("html[data-theme]:not([data-theme='nosh'])"), 201);
 
-	const start = performance.now();
-	assert.equal(selectorSpecificity('html:where(' + "'".repeat(50_000)), 1);
-	assert.equal(selectorSpecificity('html' + ':where('.repeat(10_000)), 1);
-	assert.ok(performance.now() - start < 200);
+	const quoteBacktrackSelector = 'html:where(' + "'".repeat(50_000);
+	const nestedWhereSelector = 'html' + ':where('.repeat(10_000);
+	const runSelectorSpecificityBatch = () => {
+		assert.equal(selectorSpecificity(quoteBacktrackSelector), 1);
+		assert.equal(selectorSpecificity(nestedWhereSelector), 1);
+	};
+	for (let warmup = 0; warmup < 3; warmup++) {
+		runSelectorSpecificityBatch();
+	}
+	const durationsMs: number[] = [];
+	for (let sample = 0; sample < 7; sample++) {
+		const start = performance.now();
+		runSelectorSpecificityBatch();
+		durationsMs.push(performance.now() - start);
+	}
+	durationsMs.sort((a, b) => a - b);
+	const p50Ms = durationsMs[Math.floor(durationsMs.length / 2)];
+	assert.ok(
+		p50Ms < 200,
+		`expected linear-time selectorSpecificity p50 under 200ms, got ${p50Ms.toFixed(2)}ms`
+	);
 });

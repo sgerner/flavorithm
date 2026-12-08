@@ -45,7 +45,8 @@ export const GET: RequestHandler = async ({ cookies, locals }) => {
 		status: 303,
 		headers: {
 			Location: `${getConfiguredPublicOrigin() ?? '/'}${getConfiguredPublicOrigin() ? '/' : ''}`,
-			'Cache-Control': 'no-store'
+			'Cache-Control': 'no-store',
+			'Referrer-Policy': 'no-referrer'
 		}
 	});
 };
