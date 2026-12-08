@@ -1744,7 +1744,7 @@ function collectImportedValueNames(stmt) {
 	/** @type {string[]} */
 	const names = [];
 	const clause = stmt.importClause;
-	if (!clause || clause.isTypeOnly) return names;
+	if (!clause || clause.phaseModifier === ts.SyntaxKind.TypeKeyword) return names;
 	if (clause.name) {
 		names.push(clause.name.text);
 	}
@@ -1814,7 +1814,7 @@ function collectProjectedComponentNames(sourceFiles) {
 				ts.isStringLiteral(stmt.moduleSpecifier) &&
 				stmt.moduleSpecifier.text.endsWith('.svelte') &&
 				stmt.importClause &&
-				!stmt.importClause.isTypeOnly &&
+				stmt.importClause.phaseModifier !== ts.SyntaxKind.TypeKeyword &&
 				stmt.importClause.name
 			) {
 				names.add(stmt.importClause.name.text);
