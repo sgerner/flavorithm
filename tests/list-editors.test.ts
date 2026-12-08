@@ -31,6 +31,7 @@ import {
 } from '../src/lib/list-editors.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import type { AppState, Ingredient, ShoppingItem, User } from '../src/lib/types.ts';
+import { extractSvelteStyle, parseCssRules, splitTopLevelSelectors } from './helpers/css-rules.ts';
 import {
 	compileSvelteClientScript,
 	compileSvelteServer,
@@ -722,13 +723,96 @@ test('switchShoppingNoteDraft, commitShoppingNoteDraft, and clearShoppingItemNot
 	assert.equal('note' in items[1], false);
 	assert.equal(listEditorsMod.clearShoppingItemNote(items, 'missing-id'), false);
 
-	// 3. ShoppingView note form also omits blur auto-commits so Save, Clear, and Escape remain explicit
+	// 3. ShoppingView note form omits blur auto-commits, renders Cancel, binds Escape on the form,
+	//    and enforces 16px coarse-pointer sizing while keeping desktop fine-pointer 13px sizing
 	const shoppingViewSource = readRepoFile('src/lib/components/ShoppingView.svelte');
 	const noteFormStart = shoppingViewSource.indexOf('class="shopping-note-form"');
 	const noteFormEnd = shoppingViewSource.indexOf('</form>', noteFormStart);
 	assert.notEqual(noteFormStart, -1);
 	assert.notEqual(noteFormEnd, -1);
-	assert.equal(shoppingViewSource.slice(noteFormStart, noteFormEnd).includes('onblur'), false);
+	const noteFormMarkup = shoppingViewSource.slice(noteFormStart, noteFormEnd);
+	assert.equal(noteFormMarkup.includes('onblur'), false);
+	const noteInputStart = noteFormMarkup.indexOf('<input');
+	assert.notEqual(noteInputStart, -1);
+	const formOpeningTag = noteFormMarkup.slice(0, noteInputStart);
+	const formBody = noteFormMarkup.slice(noteInputStart);
+	assert.match(formOpeningTag, /onkeydown=\{/);
+	assert.match(formOpeningTag, /e\.key === 'Escape'/);
+	assert.match(formOpeningTag, /cancelEditingShoppingNote\(item\)/);
+	assert.equal(formBody.includes('onkeydown'), false);
+	assert.match(
+		formBody,
+		/<button[^>]*type="button"[^>]*class="text-button shopping-note-cancel"[^>]*aria-label=\{noteLabels\?\.noteCancel\}[^>]*onclick=\{\(\) => void cancelEditingShoppingNote\(item\)\}>Cancel<\/button/
+	);
+
+	// 4. shoppingNoteLabels produces prefix-safe, disambiguated noteCancel labels only in note-edit mode
+	const noteLabelMap = ariaLabelsMod.shoppingNoteLabels([
+		{
+			id: 'row-1',
+			name: 'Butter',
+			source: 'Meal plan',
+			quantity: '2',
+			unit: 'tbsp',
+			checked: false,
+			hasNote: true,
+			editingNote: true
+		},
+		{
+			id: 'row-2',
+			name: 'Butter',
+			source: 'Meal plan',
+			quantity: '2',
+			unit: 'tbsp',
+			checked: false,
+			hasNote: true,
+			editingNote: false
+		},
+		{
+			id: 'row-3',
+			name: 'Butter',
+			source: 'Meal plan',
+			quantity: '2',
+			unit: 'tbsp',
+			checked: false,
+			hasNote: true,
+			editing: true,
+			editingNote: true
+		}
+	]);
+	assert.equal(noteLabelMap.get('row-1')?.noteCancel, 'Cancel note for Butter, Meal plan, 2 tbsp');
+	assert.equal(
+		ariaLabelsMod.startsWithVisibleLabel(noteLabelMap.get('row-1')!.noteCancel!, 'Cancel'),
+		true
+	);
+	assert.equal(noteLabelMap.get('row-2')?.noteCancel, undefined);
+	assert.equal(noteLabelMap.get('row-3')?.noteCancel, undefined);
+
+	// 5. Coarse-pointer media query sets 16px on .shopping-note-input and .shopping-source-select
+	//    while base desktop styles remain 13px
+	const shoppingRules = parseCssRules(extractSvelteStyle(shoppingViewSource));
+	const baseNoteInput = shoppingRules.find(
+		(rule) =>
+			rule.media === null && splitTopLevelSelectors(rule.selector).includes('.shopping-note-input')
+	);
+	const baseSourceSelect = shoppingRules.find(
+		(rule) =>
+			rule.media === null &&
+			splitTopLevelSelectors(rule.selector).includes('.shopping-source-select')
+	);
+	assert.equal(baseNoteInput?.declarations.get('font-size'), '13px');
+	assert.equal(baseSourceSelect?.declarations.get('font-size'), '13px');
+	for (const selector of ['.shopping-note-input', '.shopping-source-select']) {
+		const coarseRule = shoppingRules.find(
+			(rule) =>
+				rule.media === '@media (pointer: coarse)' &&
+				splitTopLevelSelectors(rule.selector).includes(selector)
+		);
+		assert.equal(
+			coarseRule?.declarations.get('font-size'),
+			'16px',
+			`Expected 16px font-size on "${selector}" under @media (pointer: coarse)`
+		);
+	}
 });
 
 test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selector, sorted rows, and Reset search zero-match empty state', () => {
@@ -858,4 +942,34 @@ test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selec
 
 	assert.match(completeHtml, /class="shopping-complete"/);
 	assert.equal(completeHtml.includes('filtered-shopping-empty'), false);
+
+	// 4. Editing a shopper note renders Save, Cancel, and Clear buttons with prefix-safe ARIA labels
+	const noteEditingHtml = render(ShoppingViewServer, {
+		props: {
+			kitchen,
+			editingShoppingNoteId: 'garlic-cloves',
+			editingShoppingNoteDraft: { id: 'garlic-cloves', note: 'Check firm organic bulbs' },
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			notify: () => {},
+			onExportList: () => {},
+			onDictateShopping: () => {},
+			onMovePurchasedToPantry: () => {},
+			onBrowseRecipes: () => {}
+		}
+	}).body;
+
+	assert.match(noteEditingHtml, /class="shopping-note-form[^"]*"/);
+	assert.match(
+		noteEditingHtml,
+		/<button[^>]*type="submit"[^>]*class="text-button shopping-note-save[^"]*"[^>]*aria-label="Save note for garlic, Added by you, 5 cloves"[^>]*>Save<\/button>/
+	);
+	assert.match(
+		noteEditingHtml,
+		/<button[^>]*type="button"[^>]*class="text-button shopping-note-cancel[^"]*"[^>]*aria-label="Cancel note for garlic, Added by you, 5 cloves"[^>]*>Cancel<\/button>/
+	);
+	assert.match(
+		noteEditingHtml,
+		/<button[^>]*type="button"[^>]*class="text-button shopping-note-clear[^"]*"[^>]*aria-label="Clear note for garlic, Added by you, 5 cloves"[^>]*>Clear<\/button>/
+	);
 });

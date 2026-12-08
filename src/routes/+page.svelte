@@ -10539,6 +10539,7 @@
 			mobileNav,
 			shoppingVoiceActive: page === 'shopping' && voice.target === 'shopping' && voiceBusy,
 			shoppingEditActive: page === 'shopping' && Boolean(editingShoppingId),
+			shoppingNoteEditActive: page === 'shopping' && Boolean(editingShoppingNoteId),
 			pantryDraft,
 			plannedRecipeId,
 			recipeToDeleteId,
@@ -10599,6 +10600,9 @@
 		} else if (result.dismissed === 'shoppingEdit') {
 			e.preventDefault?.();
 			void cancelEditingShoppingItem();
+		} else if (result.dismissed === 'shoppingNoteEdit') {
+			e.preventDefault?.();
+			void cancelEditingShoppingNote();
 		} else if (result.dismissed === 'pantryDraft') {
 			e.preventDefault?.();
 			void cancelPantryEdit();

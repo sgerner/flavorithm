@@ -983,12 +983,20 @@
 							class="shopping-name"
 							aria-label={labels?.toggle}
 							onclick={() => void toggleShoppingItemChecked(item)}>{item.name}</button
-						>{#if isEditingNote}<form
+						>{#if isEditingNote}<!-- svelte-ignore a11y_no_noninteractive_element_interactions (Escape cancels note editing from any control in the form.) -->
+							<form
 								class="shopping-note-form"
 								novalidate
 								onsubmit={(e) => {
 									e.preventDefault();
 									void finishEditingShoppingNote(item);
+								}}
+								onkeydown={(e) => {
+									if (e.key === 'Escape') {
+										e.preventDefault();
+										e.stopPropagation();
+										void cancelEditingShoppingNote(item);
+									}
 								}}
 							>
 								<label class="visually-hidden" for={`shopping-note-${item.id}`}
@@ -1007,17 +1015,15 @@
 											if (editingShoppingNoteDraft) editingShoppingNoteDraft.note = value;
 										}
 									}
-									onkeydown={(e) => {
-										if (e.key === 'Escape') {
-											e.preventDefault();
-											e.stopPropagation();
-											void cancelEditingShoppingNote(item);
-										}
-									}}
 								/><button
 									type="submit"
 									class="text-button shopping-note-save"
 									aria-label={noteLabels?.noteSave}>Save</button
+								><button
+									type="button"
+									class="text-button shopping-note-cancel"
+									aria-label={noteLabels?.noteCancel}
+									onclick={() => void cancelEditingShoppingNote(item)}>Cancel</button
 								><button
 									type="button"
 									class="text-button shopping-note-clear"
@@ -1391,9 +1397,12 @@
 		color: var(--green);
 		font-weight: 600;
 	}
+	.shopping-note-cancel,
 	.shopping-note-clear {
 		color: var(--muted);
 	}
+	.shopping-note-cancel:hover,
+	.shopping-note-cancel:focus-visible,
 	.shopping-note-clear:hover,
 	.shopping-note-clear:focus-visible {
 		color: var(--ink);
@@ -1527,7 +1536,9 @@
 	}
 	@media (pointer: coarse) {
 		.shopping-search input,
-		.shopping-sort-select {
+		.shopping-sort-select,
+		.shopping-note-input,
+		.shopping-source-select {
 			min-height: 44px;
 			font-size: 16px;
 		}
