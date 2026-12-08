@@ -733,6 +733,80 @@ export function normalizeRecipeTagMatchKey(rawValue: string): string {
 	return tokens.join(' ');
 }
 
+type CanonicalTagIndex = {
+	exactByLower: Map<string, string>;
+	variantByMatchKey: Map<string, string>;
+};
+
+function buildCanonicalTagIndex(existingTags: Iterable<string>): CanonicalTagIndex {
+	const exactByLower = new Map<string, string>();
+	const variantByMatchKey = new Map<string, string>();
+	for (const candidateRaw of existingTags) {
+		if (typeof candidateRaw !== 'string') continue;
+		const candidate = normalizeRecipeTagLabel(candidateRaw);
+		if (!candidate) continue;
+		const lower = candidate.toLowerCase();
+		if (!exactByLower.has(lower)) {
+			exactByLower.set(lower, candidate);
+		}
+		const matchKey = normalizeRecipeTagMatchKey(candidate);
+		if (matchKey && !variantByMatchKey.has(matchKey)) {
+			variantByMatchKey.set(matchKey, candidate);
+		}
+	}
+	return { exactByLower, variantByMatchKey };
+}
+
+function resolveCanonicalRecipeTagFromIndex(rawTag: string, index?: CanonicalTagIndex): string {
+	const label = normalizeRecipeTagLabel(rawTag);
+	if (!label) return '';
+	if (!index) return label;
+	const matchKey = normalizeRecipeTagMatchKey(label);
+	if (!matchKey) return label;
+	return (
+		index.exactByLower.get(label.toLowerCase()) ?? index.variantByMatchKey.get(matchKey) ?? label
+	);
+}
+
+function resolveCanonicalRecipeTagFromIndexes(
+	rawTag: string,
+	primaryIndex: CanonicalTagIndex,
+	fallbackIndex: CanonicalTagIndex
+): string {
+	const label = normalizeRecipeTagLabel(rawTag);
+	if (!label) return '';
+	const matchKey = normalizeRecipeTagMatchKey(label);
+	if (!matchKey) return label;
+	const exactLower = label.toLowerCase();
+	return (
+		primaryIndex.exactByLower.get(exactLower) ??
+		fallbackIndex.exactByLower.get(exactLower) ??
+		primaryIndex.variantByMatchKey.get(matchKey) ??
+		fallbackIndex.variantByMatchKey.get(matchKey) ??
+		label
+	);
+}
+
+function canonicalizeRecipeTagListWithResolver(
+	rawTags: Iterable<string>,
+	resolveTag: (raw: string) => string,
+	maxCount?: number
+): string[] {
+	const seen = new Set<string>();
+	const result: string[] = [];
+	for (const raw of rawTags) {
+		if (typeof raw !== 'string') continue;
+		const resolved = resolveTag(raw);
+		if (!resolved) continue;
+		const key = normalizeRecipeTagMatchKey(resolved) || resolved.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		result.push(resolved);
+		if (maxCount !== undefined && result.length >= maxCount) break;
+	}
+	return result;
+}
+
 export function resolveCanonicalRecipeTag(rawTag: string, existingTags?: Iterable<string>): string {
 	const label = normalizeRecipeTagLabel(rawTag);
 	if (!label) return '';
@@ -760,20 +834,12 @@ export function canonicalizeRecipeTagList(
 	existingTags?: Iterable<string>,
 	maxCount?: number
 ): string[] {
-	const existingList = existingTags ? Array.from(existingTags) : undefined;
-	const seen = new Set<string>();
-	const result: string[] = [];
-	for (const raw of rawTags) {
-		if (typeof raw !== 'string') continue;
-		const resolved = resolveCanonicalRecipeTag(raw, existingList);
-		if (!resolved) continue;
-		const key = normalizeRecipeTagMatchKey(resolved) || resolved.toLowerCase();
-		if (seen.has(key)) continue;
-		seen.add(key);
-		result.push(resolved);
-		if (maxCount !== undefined && result.length >= maxCount) break;
-	}
-	return result;
+	const index = existingTags ? buildCanonicalTagIndex(existingTags) : undefined;
+	return canonicalizeRecipeTagListWithResolver(
+		rawTags,
+		(raw) => resolveCanonicalRecipeTagFromIndex(raw, index),
+		maxCount
+	);
 }
 
 export const MAX_DRAFT_UI_TAGS = 30;
@@ -805,29 +871,34 @@ export function buildDraftTagPickerOptions(
 			.filter(Boolean)
 	);
 	const atCap = selectedKeys.size >= maxTags;
-	return merged
-		.sort((a, b) => {
-			const aSel = selectedKeys.has(normalizeRecipeTagMatchKey(a) || a.toLowerCase()) ? 0 : 1;
-			const bSel = selectedKeys.has(normalizeRecipeTagMatchKey(b) || b.toLowerCase()) ? 0 : 1;
-			return aSel - bSel || a.localeCompare(b, undefined, { sensitivity: 'base' });
-		})
-		.map((label) => {
-			const matchKey = normalizeRecipeTagMatchKey(label) || label.toLowerCase();
-			const selected = selectedKeys.has(matchKey);
-			const disabled = !selected && atCap;
-			return {
-				id: `tag:${label}`,
-				label,
-				detail: selected
-					? 'Applied · select to remove'
-					: disabled
-						? `Limit ${maxTags} tags`
-						: 'Household tag',
-				searchText: `${label} ${matchKey}`,
-				selected,
-				...(disabled ? { disabled: true } : {})
-			};
-		});
+	const decorated = merged.map((label) => {
+		const matchKey = normalizeRecipeTagMatchKey(label) || label.toLowerCase();
+		return {
+			label,
+			matchKey,
+			selected: selectedKeys.has(matchKey)
+		};
+	});
+	decorated.sort(
+		(a, b) =>
+			(a.selected ? 0 : 1) - (b.selected ? 0 : 1) ||
+			a.label.localeCompare(b.label, undefined, { sensitivity: 'base' })
+	);
+	return decorated.map(({ label, matchKey, selected }) => {
+		const disabled = !selected && atCap;
+		return {
+			id: `tag:${label}`,
+			label,
+			detail: selected
+				? 'Applied · select to remove'
+				: disabled
+					? `Limit ${maxTags} tags`
+					: 'Household tag',
+			searchText: `${label} ${matchKey}`,
+			selected,
+			...(disabled ? { disabled: true } : {})
+		};
+	});
 }
 
 export function toggleDraftTagList(
@@ -836,11 +907,15 @@ export function toggleDraftTagList(
 	existingTags?: Iterable<string>,
 	maxTags = MAX_DRAFT_UI_TAGS
 ): string[] {
-	const existingList = [...(existingTags ?? []), ...currentTags];
-	const normalizedCurrent = canonicalizeRecipeTagList(currentTags, existingList, maxTags);
-	const candidate = resolveCanonicalRecipeTag(
+	const existingIndex = buildCanonicalTagIndex([...(existingTags ?? []), ...currentTags]);
+	const normalizedCurrent = canonicalizeRecipeTagListWithResolver(
+		currentTags,
+		(raw) => resolveCanonicalRecipeTagFromIndex(raw, existingIndex),
+		maxTags
+	);
+	const candidate = resolveCanonicalRecipeTagFromIndex(
 		normalizeRecipeTagLabel(rawTag).slice(0, MAX_DRAFT_TAG_LENGTH),
-		existingList
+		existingIndex
 	);
 	if (!candidate) return normalizedCurrent;
 	const targetKey = normalizeRecipeTagMatchKey(candidate) || candidate.toLowerCase();
@@ -866,14 +941,23 @@ export function listSuggestedDraftTags(
 			.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeTagLabel(tag).toLowerCase())
 			.filter(Boolean)
 	);
-	const canonicalAvailable = canonicalizeRecipeTagList(availableTags, availableTags).sort((a, b) =>
-		a.localeCompare(b, undefined, { sensitivity: 'base' })
-	);
+	const availableIndex = buildCanonicalTagIndex(availableTags);
+	const seen = new Set<string>();
+	const canonicalEntries: { tag: string; key: string }[] = [];
+	for (const raw of availableTags) {
+		if (typeof raw !== 'string') continue;
+		const resolved = resolveCanonicalRecipeTagFromIndex(raw, availableIndex);
+		if (!resolved) continue;
+		const key = normalizeRecipeTagMatchKey(resolved) || resolved.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		canonicalEntries.push({ tag: resolved, key });
+	}
+	canonicalEntries.sort((a, b) => a.tag.localeCompare(b.tag, undefined, { sensitivity: 'base' }));
 	const suggestions: string[] = [];
-	for (const tag of canonicalAvailable) {
-		const key = normalizeRecipeTagMatchKey(tag) || tag.toLowerCase();
-		if (selectedKeys.has(key)) continue;
-		suggestions.push(tag);
+	for (const entry of canonicalEntries) {
+		if (selectedKeys.has(entry.key)) continue;
+		suggestions.push(entry.tag);
 		if (suggestions.length >= limit) break;
 	}
 	return suggestions;
@@ -939,15 +1023,15 @@ export function normalizePinnedTags(
 	existingTags?: Iterable<string>
 ): string[] | undefined {
 	if (!Array.isArray(rawTags)) return undefined;
-	const existingList = existingTags ? Array.from(existingTags) : undefined;
+	const existingIndex = existingTags ? buildCanonicalTagIndex(existingTags) : undefined;
 	const seen = new Set<string>();
 	const normalized: string[] = [];
 	for (const entry of rawTags) {
 		if (typeof entry !== 'string') continue;
 		const trimmed = normalizeRecipeTagLabel(entry);
 		if (!trimmed || trimmed.length > MAX_PINNED_TAG_LENGTH) continue;
-		const resolvedCandidate = existingList
-			? resolveCanonicalRecipeTag(trimmed, existingList)
+		const resolvedCandidate = existingIndex
+			? resolveCanonicalRecipeTagFromIndex(trimmed, existingIndex)
 			: trimmed;
 		const resolved =
 			resolvedCandidate.length >= 1 && resolvedCandidate.length <= MAX_PINNED_TAG_LENGTH
@@ -982,11 +1066,12 @@ export function applyBatchRecipeTagChanges(
 	const existingList = existingTags
 		? Array.from(existingTags)
 		: collectHouseholdRecipeTags(recipes);
-	const canonicalAdditions = canonicalizeRecipeTagList(
+	const householdIndex = buildCanonicalTagIndex(existingList);
+	const canonicalAdditions = canonicalizeRecipeTagListWithResolver(
 		(delta.addTags ?? [])
 			.map((tag) => normalizeRecipeTagLabel(tag))
 			.filter((tag) => tag.length >= 1 && tag.length <= MAX_RECIPE_TAG_LENGTH),
-		existingList,
+		(raw) => resolveCanonicalRecipeTagFromIndex(raw, householdIndex),
 		maxTags
 	);
 	const removeKeys = new Set(
@@ -1007,9 +1092,10 @@ export function applyBatchRecipeTagChanges(
 			const key = normalizeRecipeTagMatchKey(tag) || normalizeRecipeTagLabel(tag).toLowerCase();
 			return Boolean(key) && !removeKeys.has(key);
 		});
-		const mergedTags = canonicalizeRecipeTagList(
+		const retainedIndex = buildCanonicalTagIndex(retained);
+		const mergedTags = canonicalizeRecipeTagListWithResolver(
 			[...retained, ...canonicalAdditions],
-			[...retained, ...existingList],
+			(raw) => resolveCanonicalRecipeTagFromIndexes(raw, retainedIndex, householdIndex),
 			Math.min(100, Math.max(maxTags, retained.length))
 		);
 		if (sameStringList(recipe.tags ?? [], mergedTags)) return recipe;
