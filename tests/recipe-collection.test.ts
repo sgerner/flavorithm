@@ -2055,6 +2055,8 @@ test('canonical tag variant matching unifies singular, plural, and hyphen/space 
 		household
 	);
 	assert.equal(batchApplied.updatedCount, 2);
+	assert.equal(batchApplied.cappedRecipeCount, 0);
+	assert.equal(batchApplied.skippedTagCount, 0);
 	assert.deepEqual(batchApplied.recipes.find((r) => r.id === 'r-1')?.tags, [
 		'dessert',
 		'meal-prep'
@@ -2064,6 +2066,114 @@ test('canonical tag variant matching unifies singular, plural, and hyphen/space 
 		'dessert',
 		'meal-prep'
 	]);
+});
+
+test('applyBatchRecipeTagChanges reports cappedRecipeCount and skippedTagCount accurately at MAX_RECIPE_UI_TAGS', async () => {
+	const { applyBatchRecipeTagChanges, MAX_RECIPE_UI_TAGS } =
+		await import('#lib/recipe-collection.ts');
+
+	const fullTags = Array.from({ length: MAX_RECIPE_UI_TAGS }, (_, idx) => `tag-${idx + 1}`);
+	const nearFullTags = fullTags.slice(0, MAX_RECIPE_UI_TAGS - 1);
+	const fullRecipe: Recipe = { ...recipe('r-full'), saved: true, tags: [...fullTags] };
+	const nearFullRecipe: Recipe = { ...recipe('r-near'), saved: true, tags: [...nearFullTags] };
+	const roomyRecipe: Recipe = { ...recipe('r-roomy'), saved: true, tags: ['quick'] };
+
+	// Empty selection returns zero cap metadata
+	const emptyResult = applyBatchRecipeTagChanges([fullRecipe], [], { addTags: ['alpha'] });
+	assert.equal(emptyResult.updatedCount, 0);
+	assert.equal(emptyResult.cappedRecipeCount, 0);
+	assert.equal(emptyResult.skippedTagCount, 0);
+
+	// Recipe already at 30 tags: updatedCount is 0, cappedRecipeCount is 1, skippedTagCount is 2
+	const allCapped = applyBatchRecipeTagChanges([fullRecipe], ['r-full'], {
+		addTags: ['alpha', 'beta']
+	});
+	assert.equal(allCapped.updatedCount, 0);
+	assert.equal(allCapped.cappedRecipeCount, 1);
+	assert.equal(allCapped.skippedTagCount, 2);
+	assert.equal(allCapped.recipes[0]?.tags?.length, MAX_RECIPE_UI_TAGS);
+
+	// Mixed batch: full (2 skipped), near-full (1 added, 1 skipped), roomy (2 added, 0 skipped)
+	const mixed = applyBatchRecipeTagChanges(
+		[fullRecipe, nearFullRecipe, roomyRecipe],
+		['r-full', 'r-near', 'r-roomy'],
+		{ addTags: ['alpha', 'beta'] }
+	);
+	assert.equal(mixed.updatedCount, 2);
+	assert.equal(mixed.cappedRecipeCount, 2);
+	assert.equal(mixed.skippedTagCount, 3);
+	assert.equal(mixed.recipes.find((r) => r.id === 'r-near')?.tags?.length, MAX_RECIPE_UI_TAGS);
+	assert.ok(mixed.recipes.find((r) => r.id === 'r-near')?.tags?.includes('alpha'));
+	assert.equal(mixed.recipes.find((r) => r.id === 'r-near')?.tags?.includes('beta'), false);
+	assert.deepEqual(mixed.recipes.find((r) => r.id === 'r-roomy')?.tags, ['quick', 'alpha', 'beta']);
+
+	// Adding a tag already present on a 30-tag recipe is deduplicated, not counted as skipped
+	const duplicateAtCap = applyBatchRecipeTagChanges([fullRecipe], ['r-full'], {
+		addTags: ['tag-1']
+	});
+	assert.equal(duplicateAtCap.updatedCount, 0);
+	assert.equal(duplicateAtCap.cappedRecipeCount, 0);
+	assert.equal(duplicateAtCap.skippedTagCount, 0);
+
+	// Removing one tag while adding one new tag on a 30-tag recipe fits without capping
+	const swapAtCap = applyBatchRecipeTagChanges([fullRecipe], ['r-full'], {
+		addTags: ['alpha'],
+		removeTags: ['tag-1']
+	});
+	assert.equal(swapAtCap.updatedCount, 1);
+	assert.equal(swapAtCap.cappedRecipeCount, 0);
+	assert.equal(swapAtCap.skippedTagCount, 0);
+	assert.equal(swapAtCap.recipes[0]?.tags?.length, MAX_RECIPE_UI_TAGS);
+	assert.ok(swapAtCap.recipes[0]?.tags?.includes('alpha'));
+	assert.equal(swapAtCap.recipes[0]?.tags?.includes('tag-1'), false);
+});
+
+test('reconcileBatchTagDraft preserves overrides, prunes matching initialState, and syncs custom tags', async () => {
+	const { reconcileBatchTagDraft, summarizeBatchRecipeTagSelection } =
+		await import('#lib/recipe-collection.ts');
+
+	const r1: Recipe = { ...recipe('r-1'), saved: true, tags: ['dinner'] };
+	const r2: Recipe = { ...recipe('r-2'), saved: true, tags: ['dinner', 'quick'] };
+	const r3: Recipe = { ...recipe('r-3'), saved: true, tags: ['quick'] };
+	const household = ['dinner', 'quick', 'vegan'];
+
+	// User selected r1+r2, set quick->all, vegan->all, and added custom tag meal-prep->all
+	const draftStates = {
+		quick: 'all' as const,
+		vegan: 'all' as const,
+		'meal prep': 'all' as const
+	};
+	const customAdded = ['meal-prep', 'unused-custom'];
+
+	// Expanding selection to r1+r2+r3 preserves all three overrides and drops unused custom tag
+	const expandedSummary = summarizeBatchRecipeTagSelection(
+		[r1, r2, r3],
+		new Set(['r-1', 'r-2', 'r-3']),
+		[...household, ...customAdded]
+	);
+	const afterExpand = reconcileBatchTagDraft(expandedSummary, draftStates, customAdded);
+	assert.deepEqual(afterExpand.draftStates, {
+		quick: 'all',
+		vegan: 'all',
+		'meal prep': 'all'
+	});
+	assert.deepEqual(afterExpand.customAddedTags, ['meal-prep']);
+
+	// Narrowing selection to r2+r3 makes quick initialState='all', so quick is pruned while vegan & meal-prep stay
+	const narrowedSummary = summarizeBatchRecipeTagSelection([r1, r2, r3], new Set(['r-2', 'r-3']), [
+		...household,
+		...afterExpand.customAddedTags
+	]);
+	const afterNarrow = reconcileBatchTagDraft(
+		narrowedSummary,
+		afterExpand.draftStates,
+		afterExpand.customAddedTags
+	);
+	assert.deepEqual(afterNarrow.draftStates, {
+		vegan: 'all',
+		'meal prep': 'all'
+	});
+	assert.deepEqual(afterNarrow.customAddedTags, ['meal-prep']);
 });
 
 test('cloneRecipe deep-copies stepSections and upsertRecipe strips undefined stepSections', () => {

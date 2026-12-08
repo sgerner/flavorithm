@@ -420,4 +420,8 @@ test('portrait, household, and settings controls reach 44x44px minimums', () => 
 	const batchPopoverClose = mergedMediaDeclarations(appRules, null, '.batch-tag-popover-close');
 	assert.ok(parsePx(batchPopoverClose.get('min-width')) >= 44);
 	assert.ok(parsePx(batchPopoverClose.get('min-height')) >= 44);
+
+	const batchClearChanges = mergedMediaDeclarations(appRules, null, '.batch-clear-changes');
+	assert.ok(parsePx(batchClearChanges.get('min-width')) >= 44);
+	assert.ok(parsePx(batchClearChanges.get('min-height')) >= 44);
 });

@@ -1628,9 +1628,35 @@ test('canonical tag helpers scale linearly at 500 and 1,000 household tags', () 
 		assert.equal(pickerOptions.filter((opt) => opt.selected).length, 14);
 		assert.equal(suggestions.length, 10);
 		assert.equal(batch.updatedCount, 50);
+		assert.equal(batch.cappedRecipeCount, 0);
+		assert.equal(batch.skippedTagCount, 0);
 		assert.ok(
 			elapsedMs < 500,
 			`expected indexed canonical tag operations for ${tagCount} household tags to finish in <500ms, took ${elapsedMs.toFixed(1)}ms`
 		);
 	}
+
+	// Pre-indexed batch tag updates still report accurate cappedRecipeCount/skippedTagCount and retained-vs-household precedence
+	const bigHousehold = Array.from({ length: 1000 }, (_, idx) => `Household-${idx}`);
+	bigHousehold.push('Dessert', 'Quick Meal');
+	const fullRetained = ['desserts', ...Array.from({ length: 29 }, (_, idx) => `household-${idx}`)];
+	const cappedRecipe = sampleDraft({ id: 'indexed-cap', tags: fullRetained });
+	const roomyRecipe = sampleDraft({ id: 'indexed-roomy', tags: ['household-0'] });
+	const combinedCap = applyBatchRecipeTagChanges(
+		[cappedRecipe, roomyRecipe],
+		['indexed-cap', 'indexed-roomy'],
+		{ addTags: ['dessert', 'quick-meals', 'extra-new'] },
+		bigHousehold
+	);
+	assert.equal(combinedCap.updatedCount, 1);
+	assert.equal(combinedCap.cappedRecipeCount, 1);
+	assert.equal(combinedCap.skippedTagCount, 2);
+	// 'dessert' was deduplicated against retained 'desserts' (not counted as skipped)
+	assert.equal(combinedCap.recipes[0]?.tags?.[0], 'desserts');
+	assert.deepEqual(combinedCap.recipes[1]?.tags, [
+		'household-0',
+		'Dessert',
+		'Quick Meal',
+		'extra-new'
+	]);
 });

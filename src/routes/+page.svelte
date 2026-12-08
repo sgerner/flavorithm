@@ -365,6 +365,7 @@
 		isRecipeTagActive,
 		MAX_PINNED_TAGS,
 		MAX_RECIPE_TAG_LENGTH,
+		MAX_RECIPE_UI_TAGS,
 		MAX_RECIPES,
 		measureFilterTabsOverflow,
 		normalizeRecipeFacetKey,
@@ -374,6 +375,7 @@
 		rateRecipeById,
 		RECIPE_SORT_OPTIONS,
 		recipeShareFilename,
+		reconcileBatchTagDraft,
 		removeRecipeTagFilter,
 		resetRecipeFilterState,
 		resolveCanonicalRecipeTag,
@@ -2840,11 +2842,7 @@
 				}
 			}
 			selectedBatchRecipeIds = next;
-			if (!Object.keys(next).length) {
-				batchTagMenuOpen = false;
-				batchTagDraftStates = {};
-				batchCustomAddedTags = [];
-			}
+			reconcileBatchTagDraftForSelection(next);
 		}
 	});
 	let selectedBatchRecipes = $derived(
@@ -2903,6 +2901,32 @@
 			hasChanges: addTags.length > 0 || removeTags.length > 0
 		};
 	});
+	let batchPendingEditCount = $derived(
+		batchPendingChanges.addTags.length + batchPendingChanges.removeTags.length
+	);
+	let batchTagCapPreview = $derived.by(() => {
+		if (!batchTagMenuOpen || !selectedBatchCount || !batchPendingChanges.addTags.length) {
+			return { cappedRecipeCount: 0, skippedTagCount: 0 };
+		}
+		const preview = applyBatchRecipeTagChanges(
+			selectedBatchRecipes,
+			selectedBatchIdSet,
+			{
+				addTags: batchPendingChanges.addTags,
+				removeTags: batchPendingChanges.removeTags
+			},
+			[...householdTags, ...batchCustomAddedTags]
+		);
+		return {
+			cappedRecipeCount: preview.cappedRecipeCount,
+			skippedTagCount: preview.skippedTagCount
+		};
+	});
+	let batchAlreadyAtCapCount = $derived(
+		batchTagMenuOpen && selectedBatchCount > 0
+			? selectedBatchRecipes.filter((item) => (item.tags?.length ?? 0) >= MAX_RECIPE_UI_TAGS).length
+			: 0
+	);
 	function toggleTagFilterFromPill(tag: string) {
 		selectedTags = toggleRecipeTagFilter(selectedTags, tag);
 		announceRecipeFilter(false);
@@ -2972,6 +2996,35 @@
 		batchTagDraftStates = {};
 		batchCustomAddedTags = [];
 	}
+	function reconcileBatchTagDraftForSelection(nextSelectedIds: Record<string, boolean>) {
+		const nextIdSet = new Set(
+			kitchen.recipes
+				.filter((item) => item.saved && nextSelectedIds[item.id])
+				.map((item) => item.id)
+		);
+		if (nextIdSet.size === 0) {
+			batchTagMenuOpen = false;
+			batchTagQuery = '';
+			batchTagDraftStates = {};
+			batchCustomAddedTags = [];
+			return;
+		}
+		const nextSummary = summarizeBatchRecipeTagSelection(kitchen.recipes, nextIdSet, [
+			...householdTags,
+			...batchCustomAddedTags
+		]);
+		const reconciled = reconcileBatchTagDraft(
+			nextSummary,
+			batchTagDraftStates,
+			batchCustomAddedTags
+		);
+		batchTagDraftStates = reconciled.draftStates;
+		batchCustomAddedTags = reconciled.customAddedTags;
+	}
+	function clearBatchTagDraftChanges() {
+		batchTagDraftStates = {};
+		batchCustomAddedTags = [];
+	}
 	function toggleBatchRecipeSelection(recipeId: string) {
 		const next = { ...selectedBatchRecipeIds };
 		if (next[recipeId]) {
@@ -2980,10 +3033,7 @@
 			next[recipeId] = true;
 		}
 		selectedBatchRecipeIds = next;
-		batchTagDraftStates = {};
-		if (!Object.keys(next).length) {
-			batchTagMenuOpen = false;
-		}
+		reconcileBatchTagDraftForSelection(next);
 	}
 	function selectAllVisibleSavedRecipes() {
 		const next: Record<string, boolean> = { ...selectedBatchRecipeIds };
@@ -2991,7 +3041,17 @@
 			if (item.saved) next[item.id] = true;
 		}
 		selectedBatchRecipeIds = next;
-		batchTagDraftStates = {};
+		reconcileBatchTagDraftForSelection(next);
+	}
+	function dropHiddenBatchRecipes() {
+		const next: Record<string, boolean> = {};
+		for (const item of selectedBatchRecipes) {
+			if (visibleBatchRecipeIdSet.has(item.id)) {
+				next[item.id] = true;
+			}
+		}
+		selectedBatchRecipeIds = next;
+		reconcileBatchTagDraftForSelection(next);
 	}
 	async function openOrToggleBatchTagMenu() {
 		if (!selectedBatchCount) return;
@@ -3070,14 +3130,26 @@
 			[...householdTags, ...batchCustomAddedTags]
 		);
 		if (!applied.updatedCount) {
-			batchTagMenuOpen = false;
+			closeBatchTagMenu(true);
+			if (applied.cappedRecipeCount > 0) {
+				const capped = applied.cappedRecipeCount;
+				notify(
+					`No tags added — ${capped} ${capped === 1 ? 'recipe is' : 'recipes are'} already at the ${MAX_RECIPE_UI_TAGS}-tag limit.`
+				);
+			}
 			return;
 		}
 		kitchen.recipes = applied.recipes;
 		const appliedKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
 		const count = applied.updatedCount;
+		const capped = applied.cappedRecipeCount;
+		const skipped = applied.skippedTagCount;
+		const summaryMessage =
+			capped > 0
+				? `Updated tags on ${count} ${count === 1 ? 'recipe' : 'recipes'}. ${capped} ${capped === 1 ? 'recipe' : 'recipes'} hit the ${MAX_RECIPE_UI_TAGS}-tag limit (${skipped} ${skipped === 1 ? 'tag' : 'tags'} skipped).`
+				: `Updated tags on ${count} ${count === 1 ? 'recipe' : 'recipes'}.`;
 		cancelBatchRecipeSelection(true);
-		notify(`Updated tags on ${count} ${count === 1 ? 'recipe' : 'recipes'}.`, () => {
+		notify(summaryMessage, () => {
 			const currentKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
 			const reverted = mergeKitchenUndo(appliedKitchen, previousKitchen, currentKitchen);
 			if (!reverted) {
@@ -3127,6 +3199,12 @@
 			preferences: kitchen.preferences
 		});
 	});
+	let visibleBatchRecipeIdSet = $derived(
+		new Set(recipes.filter((item) => item.saved).map((item) => item.id))
+	);
+	let hiddenSelectedBatchCount = $derived(
+		selectedBatchRecipes.filter((item) => !visibleBatchRecipeIdSet.has(item.id)).length
+	);
 	let expandedCardTagIds = $state<Record<string, boolean>>({});
 	function toggleCardTagExpansion(recipeId: string) {
 		if (expandedCardTagIds[recipeId]) {
@@ -10755,9 +10833,7 @@
 			void cancelPantryEdit();
 		} else if (page === 'saved' && batchTagMenuOpen) {
 			e.preventDefault?.();
-			batchTagMenuOpen = false;
-			batchTagQuery = '';
-			batchEditTagsButton?.focus({ preventScroll: true });
+			closeBatchTagMenu(true);
 		} else if (page === 'saved' && selectingRecipes && !activeToast?.undo) {
 			e.preventDefault?.();
 			cancelBatchRecipeSelection(true);
@@ -12927,8 +13003,21 @@
 											? `${selectedBatchCount} saved ${selectedBatchCount === 1 ? 'recipe' : 'recipes'} selected`
 											: 'Select saved recipes below to edit tags in batch'}</strong
 									>
+									{#if hiddenSelectedBatchCount > 0}<span class="batch-hidden-note"
+											>· {hiddenSelectedBatchCount} hidden by filters</span
+										>{/if}
 								</div>
 								<div class="batch-recipe-actions">
+									{#if hiddenSelectedBatchCount > 0}<button
+											type="button"
+											class="text-button batch-drop-hidden"
+											use:focusHandoff={{
+												within: '.batch-recipe-actions',
+												target: '.batch-edit-tags-button',
+												fallback: '.batch-cancel-selection'
+											}}
+											onclick={dropHiddenBatchRecipes}>Drop hidden</button
+										>{/if}
 									{#if recipes.length > 0 && recipes.some((item) => item.saved && !selectedBatchRecipeIds[item.id])}<button
 											type="button"
 											class="text-button batch-select-visible"
@@ -12950,7 +13039,11 @@
 											aria-expanded={batchTagMenuOpen}
 											aria-controls={batchTagMenuOpen ? 'batch-tag-popover' : undefined}
 											onclick={() => void openOrToggleBatchTagMenu()}
-											><Tag size={15} aria-hidden="true" />Edit tags</button
+											><Tag size={15} aria-hidden="true" />Edit tags{#if batchPendingEditCount > 0}<span
+													class="batch-pending-badge"
+													aria-label={`${batchPendingEditCount} pending ${batchPendingEditCount === 1 ? 'change' : 'changes'}`}
+													>{batchPendingEditCount}</span
+												>{/if}</button
 										>
 										{#if batchTagMenuOpen && selectedBatchCount > 0}<div
 												id="batch-tag-popover"
@@ -12969,7 +13062,7 @@
 													>
 												</div>
 												<label class="visually-hidden" for="batch-tag-search"
-													>Search or add canonical tag</label
+													>Search or add tags</label
 												>
 												<div class="batch-tag-search-box">
 													<Search size={15} aria-hidden="true" /><input
@@ -12978,7 +13071,7 @@
 														type="text"
 														maxlength={MAX_RECIPE_TAG_LENGTH}
 														bind:value={batchTagQuery}
-														placeholder="Search or add canonical tag…"
+														placeholder="Search household tags or type a new tag…"
 														onkeydown={handleBatchTagQueryKeydown}
 													/>
 												</div>
@@ -13018,13 +13111,53 @@
 													</div>{:else if !batchNewTagCandidate}<p class="muted batch-tag-empty">
 														Type a tag name above to add a tag.
 													</p>{/if}
+												{#if batchPendingChanges.hasChanges}<div class="batch-pending-row">
+														<span class="batch-pending-summary"
+															>{batchPendingEditCount} pending {batchPendingEditCount === 1
+																? 'change'
+																: 'changes'}</span
+														>
+														<button
+															type="button"
+															class="text-button batch-clear-changes"
+															use:focusHandoff={{
+																within: '#batch-tag-popover',
+																target: '#batch-tag-search',
+																fallback: '.batch-tag-chip'
+															}}
+															onclick={clearBatchTagDraftChanges}>Clear changes</button
+														>
+													</div>{/if}
+												{#if batchTagCapPreview.cappedRecipeCount > 0}<p
+														class="batch-tag-cap-notice"
+														role="status"
+													>
+														{batchTagCapPreview.cappedRecipeCount} selected
+														{batchTagCapPreview.cappedRecipeCount === 1
+															? 'recipe will hit'
+															: 'recipes will hit'} the {MAX_RECIPE_UI_TAGS}-tag limit —
+														{batchTagCapPreview.skippedTagCount}
+														{batchTagCapPreview.skippedTagCount === 1
+															? 'tag addition'
+															: 'tag additions'} will be skipped.
+													</p>{:else if batchAlreadyAtCapCount > 0}<p
+														class="batch-tag-cap-notice"
+														role="status"
+													>
+														{batchAlreadyAtCapCount} selected
+														{batchAlreadyAtCapCount === 1 ? 'recipe is' : 'recipes are'} at the {MAX_RECIPE_UI_TAGS}-tag
+														limit.
+													</p>{/if}
 												<button
 													type="button"
 													class="primary batch-apply-tags"
 													disabled={!batchPendingChanges.hasChanges}
 													onclick={applyBatchTagDraft}
 													>Apply to {selectedBatchCount}
-													{selectedBatchCount === 1 ? 'recipe' : 'recipes'}</button
+													{selectedBatchCount === 1
+														? 'recipe'
+														: 'recipes'}{#if hiddenSelectedBatchCount > 0}{' '}({hiddenSelectedBatchCount}
+														hidden){/if}</button
 												>
 											</div>{/if}
 									</div>

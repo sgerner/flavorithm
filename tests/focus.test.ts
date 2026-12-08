@@ -4094,3 +4094,102 @@ test(
 		assert.equal(doc.activeElement, editTagsBtn);
 	})
 );
+
+test(
+	'focusHandoff keeps focus off document.body for .batch-drop-hidden and .batch-clear-changes',
+	withMockDOM(async (doc) => {
+		const main = doc.el('main', { id: 'kitchen-content', tabindex: '-1' });
+
+		// 1. Batch actions bar with .batch-drop-hidden -> .batch-edit-tags-button or fallback .batch-cancel-selection
+		const batchActions = doc.el('div', { class: 'batch-recipe-actions' });
+		const dropHiddenBtn = doc.el('button', {
+			class: 'text-button batch-drop-hidden',
+			type: 'button'
+		});
+		const editTagsBtn = doc.el('button', {
+			class: 'secondary batch-edit-tags-button',
+			type: 'button'
+		});
+		const cancelSelectionBtn = doc.el('button', {
+			class: 'text-button batch-cancel-selection',
+			type: 'button'
+		});
+		batchActions.append(dropHiddenBtn, editTagsBtn, cancelSelectionBtn);
+
+		// 2. Batch tag popover with .batch-clear-changes -> #batch-tag-search or fallback .batch-tag-chip
+		const popover = doc.el('div', { id: 'batch-tag-popover', class: 'batch-tag-popover' });
+		const searchInput = doc.el('input', { id: 'batch-tag-search', type: 'text' });
+		const tagChip = doc.el('button', { class: 'batch-tag-chip', type: 'button' });
+		const clearChangesBtn = doc.el('button', {
+			class: 'text-button batch-clear-changes',
+			type: 'button'
+		});
+		popover.append(searchInput, tagChip, clearChangesBtn);
+
+		main.append(batchActions, popover);
+		doc.body.append(main);
+
+		const handoffDropEnabled = focusHandoff(dropHiddenBtn as unknown as HTMLElement, {
+			within: '.batch-recipe-actions',
+			target: '.batch-edit-tags-button',
+			fallback: '.batch-cancel-selection'
+		});
+		dropHiddenBtn.focus();
+		dropHiddenBtn.dispatchEvent({ type: 'click', bubbles: true });
+		dropHiddenBtn.remove();
+		handoffDropEnabled.destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, editTagsBtn);
+
+		// When dropping hidden recipes leaves zero selected recipes, Edit tags is disabled -> falls back to Cancel selection
+		const dropHiddenBtnEmpty = doc.el('button', {
+			class: 'text-button batch-drop-hidden',
+			type: 'button'
+		});
+		batchActions.append(dropHiddenBtnEmpty);
+		const handoffDropDisabled = focusHandoff(dropHiddenBtnEmpty as unknown as HTMLElement, {
+			within: '.batch-recipe-actions',
+			target: '.batch-edit-tags-button',
+			fallback: '.batch-cancel-selection'
+		});
+		dropHiddenBtnEmpty.focus();
+		dropHiddenBtnEmpty.dispatchEvent({ type: 'click', bubbles: true });
+		editTagsBtn.disabled = true;
+		dropHiddenBtnEmpty.remove();
+		handoffDropDisabled.destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, cancelSelectionBtn);
+
+		// Clearing pending changes inside #batch-tag-popover hands focus to #batch-tag-search
+		const handoffClearToSearch = focusHandoff(clearChangesBtn as unknown as HTMLElement, {
+			within: '#batch-tag-popover',
+			target: '#batch-tag-search',
+			fallback: '.batch-tag-chip'
+		});
+		clearChangesBtn.focus();
+		clearChangesBtn.dispatchEvent({ type: 'click', bubbles: true });
+		clearChangesBtn.remove();
+		handoffClearToSearch.destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, searchInput);
+
+		// If #batch-tag-search is disabled/unavailable, fallback focuses .batch-tag-chip
+		const clearChangesBtnFallback = doc.el('button', {
+			class: 'text-button batch-clear-changes',
+			type: 'button'
+		});
+		popover.append(clearChangesBtnFallback);
+		const handoffClearToChip = focusHandoff(clearChangesBtnFallback as unknown as HTMLElement, {
+			within: '#batch-tag-popover',
+			target: '#batch-tag-search',
+			fallback: '.batch-tag-chip'
+		});
+		clearChangesBtnFallback.focus();
+		clearChangesBtnFallback.dispatchEvent({ type: 'click', bubbles: true });
+		searchInput.disabled = true;
+		clearChangesBtnFallback.remove();
+		handoffClearToChip.destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement, tagChip);
+	})
+);
