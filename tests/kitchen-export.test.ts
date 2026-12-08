@@ -2469,7 +2469,12 @@ test('backup merge rejects unique menus beyond the saved-menu limit', () => {
 	}));
 	const backupState = createNewUserState();
 	backupState.menus = [
-		{ id: 'backup-menu-overflow', name: 'Backup Menu', days: 1, items: [{ dayOffset: 0, slot: 'Dinner', note: 'Pasta' }] }
+		{
+			id: 'backup-menu-overflow',
+			name: 'Backup Menu',
+			days: 1,
+			items: [{ dayOffset: 0, slot: 'Dinner', note: 'Pasta' }]
+		}
 	];
 
 	const prepared = prepareKitchenBackupImport({

@@ -1711,10 +1711,8 @@ export function saveStateWithEtag(
 				? 1
 				: snapshot.preferences_version + (Number(preferencesResult.changes) > 0 ? 1 : 0);
 		db.exec('COMMIT');
-		const savedCanonical =
-			!hasMenus && canonical.menus !== undefined
-				? (({ menus: _emptyMenus, ...rest }) => rest)(canonical)
-				: canonical;
+		const savedCanonical = { ...canonical };
+		if (!hasMenus) delete savedCanonical.menus;
 		return {
 			state: { ...savedCanonical, preferences: personalPreferences },
 			etag: formatStateEtag(user.householdId, user.id, nextHouseholdVersion, nextPreferencesVersion)
