@@ -189,9 +189,12 @@
 		BookOpen,
 		Pencil,
 		Trash2,
+		BookmarkX,
 		Check,
 		ChevronLeft,
 		ChevronRight,
+		Eye,
+		EyeOff,
 		LogOut,
 		Download,
 		Upload,
@@ -255,6 +258,7 @@
 		restoreDeletedMeal,
 		restoreReopenedMeal,
 		deleteRecipe,
+		deleteRecipes,
 		deleteShoppingItem,
 		deleteShoppingRow,
 		deriveMealPlanScopeBarState,
@@ -427,12 +431,14 @@
 		resolveRecipeCardTags,
 		resolveRecipeFacetPickerDisplay,
 		scrollActiveFilterTab,
+		setRecipesHidden,
 		sharePlainText,
 		sortRecipes,
 		summarizeBatchRecipeTagSelection,
 		togglePinnedRecipeTag,
 		toggleRecipePresetFilter,
 		toggleSavedRecipe,
+		unsaveRecipes,
 		type BatchTagSelectionState,
 		type RecipeCookStatusFilter,
 		type RecipeFilterState,
@@ -1364,6 +1370,7 @@
 		recover: 'Recover your account',
 		reset: 'Reset password',
 		deleteRecipe: 'Delete recipe',
+		deleteBatchRecipes: 'Delete selected recipes',
 		editMeal: 'Edit planned meal',
 		cookMeal: 'Complete cooking',
 		plan: 'Plan a meal',
@@ -1771,6 +1778,7 @@
 		editingRecipeBaseline = null;
 		editingRecipeMode = cleared.editingRecipeMode;
 		recipeToDeleteId = cleared.recipeToDeleteId;
+		batchDeleteRecipeIds = [];
 		plannedRecipeId = cleared.plannedRecipeId;
 		resetMealDialogState();
 	}
@@ -1821,6 +1829,13 @@
 		if (recipeToDeleteId && !byId.has(recipeToDeleteId)) {
 			recipeToDeleteId = null;
 			if (modal === 'deleteRecipe') openModal('');
+		}
+		if (batchDeleteRecipeIds.length) {
+			const surviving = batchDeleteRecipeIds.filter((id) => byId.has(id));
+			if (surviving.length !== batchDeleteRecipeIds.length) {
+				batchDeleteRecipeIds = surviving;
+			}
+			if (!surviving.length && modal === 'deleteBatchRecipes') openModal('');
 		}
 		if (plannedRecipeId && !byId.has(plannedRecipeId)) {
 			plannedRecipeId = null;
@@ -2149,6 +2164,7 @@
 	let editingRecipeMode = $state<'create' | 'edit'>('edit');
 	let recipeEditor = $state<RecipeEditorType>();
 	let recipeToDeleteId = $state<string | null>(null);
+	let batchDeleteRecipeIds = $state<string[]>([]);
 	let plannedRecipeId = $state<string | null>(null);
 	let pantryInput = $state('');
 	let pantryExpires = $state('');
@@ -3278,6 +3294,9 @@
 	);
 	let selectedBatchIdSet = $derived(new Set(selectedBatchRecipes.map((item) => item.id)));
 	let selectedBatchCount = $derived(selectedBatchRecipes.length);
+	let allSelectedBatchHidden = $derived(
+		selectedBatchCount > 0 && selectedBatchRecipes.every((item) => Boolean(item.hidden))
+	);
 	let batchTagBaselineSummary = $derived(
 		summarizeBatchRecipeTagSelection(kitchen.recipes, selectedBatchIdSet, [
 			...householdTags,
@@ -3586,6 +3605,60 @@
 			}
 			replaceKitchen(reverted);
 		});
+	}
+	function applyBatchUnsave() {
+		if (!requireActiveHouseholdSession() || !selectedBatchCount) return;
+		closeBatchTagMenu(false);
+		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const targetIds = selectedBatchRecipes.map((item) => item.id);
+		const applied = unsaveRecipes(kitchen.recipes, targetIds);
+		if (!applied.updatedCount) return;
+		kitchen.recipes = applied.recipes;
+		const appliedKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const count = applied.updatedCount;
+		cancelBatchRecipeSelection(true);
+		notify(`Removed ${count} ${count === 1 ? 'recipe' : 'recipes'} from your collection.`, () => {
+			const currentKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+			const reverted = mergeKitchenUndo(appliedKitchen, previousKitchen, currentKitchen);
+			if (!reverted) {
+				notify('Your kitchen changed again. Review the current values before editing.');
+				return;
+			}
+			replaceKitchen(reverted);
+		});
+	}
+	function applyBatchHidden() {
+		if (!requireActiveHouseholdSession() || !selectedBatchCount) return;
+		closeBatchTagMenu(false);
+		const nextHidden = !allSelectedBatchHidden;
+		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const targetIds = selectedBatchRecipes.map((item) => item.id);
+		const applied = setRecipesHidden(kitchen.recipes, targetIds, nextHidden);
+		if (!applied.updatedCount) return;
+		kitchen.recipes = applied.recipes;
+		const appliedKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const count = applied.updatedCount;
+		cancelBatchRecipeSelection(true);
+		notify(
+			nextHidden
+				? `Hid ${count} ${count === 1 ? 'recipe' : 'recipes'}. Show hidden recipes to find ${count === 1 ? 'it' : 'them'} again.`
+				: `Restored ${count} ${count === 1 ? 'recipe' : 'recipes'} to your recipe list.`,
+			() => {
+				const currentKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+				const reverted = mergeKitchenUndo(appliedKitchen, previousKitchen, currentKitchen);
+				if (!reverted) {
+					notify('Your kitchen changed again. Review the current values before editing.');
+					return;
+				}
+				replaceKitchen(reverted);
+			}
+		);
+	}
+	function openBatchDeleteModal() {
+		if (!requireActiveHouseholdSession() || !selectedBatchCount) return;
+		closeBatchTagMenu(false);
+		batchDeleteRecipeIds = selectedBatchRecipes.map((item) => item.id);
+		openModal('deleteBatchRecipes');
 	}
 	let facetPickerValue = $derived(facetPickerDisplay.value);
 	let facetPickerFallback = $derived(facetPickerDisplay.fallback);
@@ -4110,6 +4183,17 @@
 	let recipeToDelete = $derived(
 		recipeToDeleteId ? (recipesById.get(recipeToDeleteId) ?? null) : null
 	);
+	let batchDeleteRecipes = $derived(
+		batchDeleteRecipeIds
+			.map((id) => recipesById.get(id))
+			.filter((item): item is Recipe => Boolean(item))
+	);
+	let batchDeleteImpactedMealCount = $derived.by(() => {
+		if (!batchDeleteRecipes.length) return 0;
+		const idSet = new Set(batchDeleteRecipes.map((item) => item.id));
+		return kitchen.meals.filter((meal) => Boolean(meal.recipeId && idSet.has(meal.recipeId)))
+			.length;
+	});
 	let plannedRecipe = $derived(plannedRecipeId ? (recipesById.get(plannedRecipeId) ?? null) : null);
 	let editingLiveRecipe = $derived(
 		editingRecipe && editingRecipeMode === 'edit'
@@ -4127,6 +4211,13 @@
 		if (recipeToDeleteId && !recipesById.has(recipeToDeleteId)) {
 			recipeToDeleteId = null;
 			if (modal === 'deleteRecipe') openModal('');
+		}
+		if (batchDeleteRecipeIds.length) {
+			const surviving = batchDeleteRecipeIds.filter((id) => recipesById.has(id));
+			if (surviving.length !== batchDeleteRecipeIds.length) {
+				batchDeleteRecipeIds = surviving;
+			}
+			if (!surviving.length && modal === 'deleteBatchRecipes') openModal('');
 		}
 		if (plannedRecipeId && !recipesById.has(plannedRecipeId)) {
 			plannedRecipeId = null;
@@ -4393,6 +4484,7 @@
 			}
 			if (modal === 'plan') plannedRecipeId = null;
 			if (modal === 'deleteRecipe') recipeToDeleteId = null;
+			if (modal === 'deleteBatchRecipes') batchDeleteRecipeIds = [];
 			if (modal === 'removeMember') memberToRemove = null;
 			if (modal === 'generate') resetGenerateDraft();
 			if (modal === 'household') clearActiveInvite();
@@ -9577,6 +9669,46 @@
 			`${recipe.title} deleted, along with ${impactedMealCount} planned meal${impactedMealCount === 1 ? '' : 's'}.`
 		);
 	}
+	function confirmDeleteBatchRecipes() {
+		if (!requireActiveHouseholdSession()) return;
+		const targetIds = batchDeleteRecipeIds.filter((id) => recipesById.has(id));
+		batchDeleteRecipeIds = [];
+		if (!targetIds.length) {
+			openModal('');
+			return;
+		}
+		const deletedIdSet = new Set(targetIds);
+		if (nutritionRecipeId && deletedIdSet.has(nutritionRecipeId)) cancelNutrition();
+		if (pinnedButlerRecipeId && deletedIdSet.has(pinnedButlerRecipeId)) {
+			clearPinnedButlerRecipe();
+		}
+		for (const deletedId of deletedIdSet) {
+			clearCookingSession(deletedId);
+		}
+		const closingSelected = Boolean(selectedId && deletedIdSet.has(selectedId));
+		trackedRecipeScopes = trackedRecipeScopes.filter((entry) => !deletedIdSet.has(entry));
+		const {
+			state: nextKitchen,
+			deletedCount,
+			impactedMealCount
+		} = deleteRecipes(kitchen, targetIds);
+		kitchen = nextKitchen;
+		pruneCoverUploadQueueForKitchen(kitchen);
+		syncTrackedScopesWithActiveShopping();
+		pruneEditingShoppingState();
+		if (closingSelected) {
+			detailReturnFocus = null;
+			selectedId = null;
+			selectedMealId = null;
+			selectedMealServings = undefined;
+			selectedDetailTab = 'recipe';
+		}
+		openModal('');
+		cancelBatchRecipeSelection(true);
+		notify(
+			`Deleted ${deletedCount} ${deletedCount === 1 ? 'recipe' : 'recipes'}, along with ${impactedMealCount} planned meal${impactedMealCount === 1 ? '' : 's'}.`
+		);
+	}
 	function selectShoppingSourceFilter(nextSource: string) {
 		const resolved = resolveShoppingSourceFilter(kitchen.shopping, nextSource);
 		if (editingShoppingId) {
@@ -11860,6 +11992,7 @@
 		editingMealId = next.editingMealId;
 		cookingMealId = next.cookingMealId;
 		recipeToDeleteId = next.recipeToDeleteId;
+		if (closingModal === 'deleteBatchRecipes') batchDeleteRecipeIds = [];
 		memberToRemove = next.memberToRemove;
 		inviteCode = next.inviteCode;
 		currentInviteId = next.currentInviteId;
@@ -14841,7 +14974,7 @@
 									<strong
 										>{selectedBatchCount > 0
 											? `${selectedBatchCount} saved ${selectedBatchCount === 1 ? 'recipe' : 'recipes'} selected`
-											: 'Select saved recipes below to edit tags in batch'}</strong
+											: 'Select saved recipes below to edit tags, unsave, hide, or delete in batch'}</strong
 									>
 									{#if hiddenSelectedBatchCount > 0}<span class="batch-hidden-note"
 											>· {hiddenSelectedBatchCount} hidden by filters</span
@@ -15001,6 +15134,30 @@
 												>
 											</div>{/if}
 									</div>
+									<button
+										type="button"
+										class="secondary batch-action-button"
+										disabled={selectedBatchCount === 0}
+										onclick={applyBatchUnsave}
+										><BookmarkX size={15} aria-hidden="true" />Unsave</button
+									>
+									<button
+										type="button"
+										class="secondary batch-action-button"
+										disabled={selectedBatchCount === 0}
+										onclick={applyBatchHidden}
+										>{#if allSelectedBatchHidden}<Eye
+												size={15}
+												aria-hidden="true"
+											/>Restore{:else}<EyeOff size={15} aria-hidden="true" />Hide{/if}</button
+									>
+									<button
+										type="button"
+										class="secondary batch-action-button batch-delete-button"
+										disabled={selectedBatchCount === 0}
+										onclick={openBatchDeleteModal}
+										><Trash2 size={15} aria-hidden="true" />Delete</button
+									>
 									<button
 										type="button"
 										class="text-button batch-cancel-selection"
@@ -17472,6 +17629,28 @@
 			<div class="dialog-actions">
 				<button class="secondary" onclick={closeDialog}>Keep recipe</button>
 				<button class="primary danger-action" onclick={confirmDeleteRecipe}>Delete recipe</button>
+			</div>
+		{:else if modal === 'deleteBatchRecipes'}<span class="dialog-spark">✳</span>
+			<h2>
+				Delete {batchDeleteRecipes.length} saved
+				{batchDeleteRecipes.length === 1 ? 'recipe' : 'recipes'}?
+			</h2>
+			<p class="muted">
+				{batchDeleteRecipes.length === 1
+					? `${batchDeleteRecipes[0]?.title} will be removed from your collection.`
+					: `${batchDeleteRecipes.length} saved recipes will be removed from your collection.`}
+				This also removes {batchDeleteImpactedMealCount} planned or cooked meal
+				{batchDeleteImpactedMealCount === 1 ? 'entry' : 'entries'} and your personal
+				{batchDeleteRecipes.length === 1 ? 'rating' : 'ratings'}.
+			</p>
+			<div class="dialog-actions">
+				<button class="secondary" onclick={closeDialog}
+					>Keep {batchDeleteRecipes.length === 1 ? 'recipe' : 'recipes'}</button
+				>
+				<button class="primary danger-action" onclick={confirmDeleteBatchRecipes}
+					>Delete {batchDeleteRecipes.length}
+					{batchDeleteRecipes.length === 1 ? 'recipe' : 'recipes'}</button
+				>
 			</div>
 		{:else if modal === 'editMeal'}
 			{@const editingMeal = kitchen.meals.find((meal) => meal.id === editingMealId)}

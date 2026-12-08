@@ -66,12 +66,14 @@ import {
 	recipeSourceSearchText,
 	resetRecipeFilterState,
 	scrollActiveFilterTab,
+	setRecipesHidden,
 	sharePlainText,
 	sortRecipes,
 	toggleRecipeCuisineFilter,
 	toggleRecipePresetFilter,
 	toggleRecipeTagFilter,
 	toggleSavedRecipe,
+	unsaveRecipes,
 	validateDuplicateRecipeScaling,
 	visibleRecipesForView
 } from '#lib/recipe-collection.ts';
@@ -3104,6 +3106,87 @@ test('cook history formatters produce compact card metadata and detail summaries
 		/^Cooked 2 times · Last cooked 4 days ago \(Dec 4\)$/
 	);
 	assert.equal(formatRecentCookDates(summary.recentMeals, now), 'Dec 4, Nov 17');
+});
+
+test('unsaveRecipes unsaves multiple selected saved recipes and strips sampleSaved in place', () => {
+	const initial: Recipe[] = [
+		{ ...recipe('sample-saved'), saved: true, sampleSaved: true },
+		{ ...recipe('user-saved'), saved: true },
+		{ ...recipe('already-unsaved'), saved: false },
+		{ ...recipe('keep-saved'), saved: true, sampleSaved: true }
+	];
+
+	const empty = unsaveRecipes(initial, []);
+	assert.equal(empty.updatedCount, 0);
+	assert.equal(empty.recipes, initial);
+
+	const noMatch = unsaveRecipes(initial, ['already-unsaved', 'missing']);
+	assert.equal(noMatch.updatedCount, 0);
+	assert.equal(noMatch.recipes, initial);
+
+	const unsaved = unsaveRecipes(initial, [
+		'sample-saved',
+		'user-saved',
+		'already-unsaved',
+		'missing'
+	]);
+	assert.equal(unsaved.updatedCount, 2);
+	assert.deepEqual(
+		unsaved.recipes.map((item) => item.id),
+		['sample-saved', 'user-saved', 'already-unsaved', 'keep-saved']
+	);
+	assert.equal(unsaved.recipes[0]?.saved, false);
+	assert.equal('sampleSaved' in unsaved.recipes[0]!, false);
+	assert.equal(unsaved.recipes[1]?.saved, false);
+	assert.equal(unsaved.recipes[3]?.saved, true);
+	assert.equal(unsaved.recipes[3]?.sampleSaved, true);
+	assert.ok(validateKitchenState({ ...createNewUserState(), recipes: unsaved.recipes }));
+});
+
+test('setRecipesHidden hides mixed selections and restores all-hidden selections with accurate counts', () => {
+	const initial: Recipe[] = [
+		{ ...recipe('visible-a'), saved: true, hidden: false },
+		{ ...recipe('already-hidden'), saved: true, hidden: true },
+		{ ...recipe('visible-b'), saved: true },
+		{ ...recipe('untouched'), saved: true, hidden: false }
+	];
+
+	const hiddenResult = setRecipesHidden(
+		initial,
+		['visible-a', 'already-hidden', 'visible-b', 'missing'],
+		true
+	);
+	assert.equal(hiddenResult.updatedCount, 2);
+	assert.deepEqual(
+		hiddenResult.recipes.map((item) => ({ id: item.id, hidden: Boolean(item.hidden) })),
+		[
+			{ id: 'visible-a', hidden: true },
+			{ id: 'already-hidden', hidden: true },
+			{ id: 'visible-b', hidden: true },
+			{ id: 'untouched', hidden: false }
+		]
+	);
+
+	const noopHide = setRecipesHidden(hiddenResult.recipes, ['visible-a', 'already-hidden'], true);
+	assert.equal(noopHide.updatedCount, 0);
+	assert.equal(noopHide.recipes, hiddenResult.recipes);
+
+	const restoredResult = setRecipesHidden(
+		hiddenResult.recipes,
+		['visible-a', 'already-hidden', 'visible-b'],
+		false
+	);
+	assert.equal(restoredResult.updatedCount, 3);
+	assert.deepEqual(
+		restoredResult.recipes.map((item) => ({ id: item.id, hidden: Boolean(item.hidden) })),
+		[
+			{ id: 'visible-a', hidden: false },
+			{ id: 'already-hidden', hidden: false },
+			{ id: 'visible-b', hidden: false },
+			{ id: 'untouched', hidden: false }
+		]
+	);
+	assert.ok(validateKitchenState({ ...createNewUserState(), recipes: restoredResult.recipes }));
 });
 
 test('filterRecipesByFacets filters by normalized cuisine and tags without altering order', () => {

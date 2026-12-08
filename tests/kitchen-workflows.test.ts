@@ -55,6 +55,7 @@ import {
 	restoreDeletedMeal,
 	restoreReopenedMeal,
 	deleteRecipe,
+	deleteRecipes,
 	deleteShoppingItem,
 	deriveShoppingItemAttribution,
 	discardExpiredPantryItems,
@@ -12536,4 +12537,227 @@ test('discardExpiredPantryItems removes selected or all expired in-stock lots wh
 		bulk.pantry.map((item) => item.id),
 		['fresh-1', 'soon-1', 'depleted-past']
 	);
+});
+
+test('deleteRecipes removes multiple recipes, meals, ratings, recipe shopping scopes, and refreshes meal-plan scopes once', () => {
+	const now = new Date('2026-10-20T12:00:00Z');
+	const week1Scope = 'week:2026-10-19';
+	const week2Scope = 'week:2026-10-26';
+	const soupRecipe: Recipe = {
+		id: 'soup',
+		title: 'Tomato Soup',
+		description: 'Warm soup',
+		image: '',
+		time: 20,
+		servings: 2,
+		difficulty: 'Easy',
+		cuisine: 'American',
+		tags: ['Warm'],
+		ingredients: [{ name: 'tomatoes', quantity: 4, unit: 'piece' }],
+		steps: ['Simmer'],
+		nutrition: {
+			calories: 250,
+			fat: 8,
+			saturatedFat: 2,
+			sodium: 400,
+			carbs: 30,
+			fiber: 4,
+			sugar: 8,
+			protein: 8
+		},
+		saved: true,
+		rating: 5
+	};
+	const tacosRecipe: Recipe = {
+		id: 'tacos',
+		title: 'Black Bean Tacos',
+		description: 'Crispy tacos',
+		image: '',
+		time: 25,
+		servings: 2,
+		difficulty: 'Easy',
+		cuisine: 'Mexican',
+		tags: ['Quick'],
+		ingredients: [{ name: 'black beans', quantity: 1, unit: 'can' }],
+		steps: ['Assemble'],
+		nutrition: {
+			calories: 420,
+			fat: 14,
+			saturatedFat: 3,
+			sodium: 520,
+			carbs: 54,
+			fiber: 10,
+			sugar: 4,
+			protein: 16
+		},
+		saved: true,
+		rating: 4
+	};
+	const pastaRecipe: Recipe = {
+		id: 'pasta',
+		title: 'Garlic Pasta',
+		description: 'Simple pasta',
+		image: '',
+		time: 15,
+		servings: 2,
+		difficulty: 'Easy',
+		cuisine: 'Italian',
+		tags: ['Quick'],
+		ingredients: [{ name: 'spaghetti', quantity: 200, unit: 'g' }],
+		steps: ['Boil'],
+		nutrition: {
+			calories: 500,
+			fat: 12,
+			saturatedFat: 2,
+			sodium: 300,
+			carbs: 80,
+			fiber: 4,
+			sugar: 3,
+			protein: 15
+		},
+		saved: true,
+		rating: 5
+	};
+
+	const baseState: AppState = {
+		...createNewUserState(),
+		recipes: [soupRecipe, tacosRecipe, pastaRecipe],
+		meals: [
+			{
+				id: 'm-soup-planned',
+				date: '2026-10-20',
+				slot: 'Lunch',
+				recipeId: 'soup',
+				servings: 2
+			},
+			{
+				id: 'm-soup-cooked',
+				date: '2026-10-18',
+				slot: 'Dinner',
+				recipeId: 'soup',
+				servings: 2,
+				completedAt: '2026-10-18T19:00:00Z'
+			},
+			{
+				id: 'm-tacos-planned',
+				date: '2026-10-27',
+				slot: 'Dinner',
+				recipeId: 'tacos',
+				servings: 2
+			},
+			{
+				id: 'm-pasta-planned',
+				date: '2026-10-21',
+				slot: 'Dinner',
+				recipeId: 'pasta',
+				servings: 2
+			}
+		],
+		preferences: {
+			...createNewUserState().preferences,
+			ratings: {
+				soup: 5,
+				tacos: 4,
+				pasta: 5
+			}
+		},
+		shopping: [
+			{
+				id: 'shop-recipe-soup',
+				name: 'tomatoes',
+				quantity: 4,
+				unit: 'piece',
+				checked: false,
+				category: 'Produce',
+				sourceKey: 'recipe:soup'
+			},
+			{
+				id: 'shop-recipe-tacos',
+				name: 'black beans',
+				quantity: 1,
+				unit: 'can',
+				checked: false,
+				category: 'Canned goods',
+				sourceKey: 'recipe:tacos'
+			},
+			{
+				id: 'shop-recipe-pasta',
+				name: 'spaghetti',
+				quantity: 200,
+				unit: 'g',
+				checked: false,
+				category: 'Grains',
+				sourceKey: 'recipe:pasta'
+			},
+			{
+				id: 'shop-w1-tomatoes',
+				name: 'tomatoes',
+				quantity: 4,
+				unit: 'piece',
+				checked: false,
+				category: 'Produce',
+				sourceKey: week1Scope
+			},
+			{
+				id: 'shop-w1-pasta',
+				name: 'spaghetti',
+				quantity: 200,
+				unit: 'g',
+				checked: false,
+				category: 'Grains',
+				sourceKey: week1Scope
+			},
+			{
+				id: 'shop-w2-beans',
+				name: 'black beans',
+				quantity: 1,
+				unit: 'can',
+				checked: false,
+				category: 'Canned goods',
+				sourceKey: week2Scope
+			},
+			{
+				id: 'shop-manual',
+				name: 'olive oil',
+				quantity: 1,
+				unit: 'bottle',
+				checked: false,
+				category: 'Oils & condiments'
+			}
+		],
+		dismissedShopping: {
+			'recipe:soup': { 'produce|tomatoes|piece': true },
+			'recipe:tacos': { 'canned goods|black beans|can': true },
+			'recipe:pasta': { 'grains|spaghetti|g': true }
+		}
+	};
+
+	const emptyResult = deleteRecipes(baseState, ['missing'], now);
+	assert.equal(emptyResult.state, baseState);
+	assert.equal(emptyResult.deletedCount, 0);
+	assert.equal(emptyResult.impactedMealCount, 0);
+
+	const result = deleteRecipes(baseState, ['soup', 'tacos', 'missing'], now);
+	assert.equal(result.deletedCount, 2);
+	assert.equal(result.impactedMealCount, 3);
+	assert.deepEqual(
+		result.state.recipes.map((item) => item.id),
+		['pasta']
+	);
+	assert.deepEqual(
+		result.state.meals.map((meal) => meal.id),
+		['m-pasta-planned']
+	);
+	assert.deepEqual(result.state.preferences.ratings, { pasta: 5 });
+	assert.deepEqual(
+		result.state.shopping.map((item) => ({ name: item.name, sourceKey: item.sourceKey })),
+		[
+			{ name: 'spaghetti', sourceKey: 'recipe:pasta' },
+			{ name: 'olive oil', sourceKey: undefined },
+			{ name: 'spaghetti', sourceKey: week1Scope }
+		]
+	);
+	assert.deepEqual(result.state.dismissedShopping, {
+		'recipe:pasta': { 'grains|spaghetti|g': true }
+	});
 });
