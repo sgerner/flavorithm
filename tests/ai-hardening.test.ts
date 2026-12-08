@@ -947,7 +947,7 @@ test('/api/ai parses AIRequestSchema and parseDataImage once across personal, Ho
 		);
 		let signalReads = 0;
 		const proxiedRequest = new Proxy(baseEvent.request, {
-			get(target, prop, receiver) {
+			get(target, prop) {
 				if (prop === 'signal') {
 					signalReads += 1;
 					// Reads: 1 = route entry, 2 = readLimitedBody chunk loop, 3 = parseAIRequest, 4 = Host AI override check

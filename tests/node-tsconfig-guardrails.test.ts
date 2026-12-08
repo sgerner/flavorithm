@@ -141,11 +141,37 @@ test('package.json scripts.check runs isolated server and script tsconfigs and r
 
 	const rootTsconfig = JSON.parse(readFileSync('tsconfig.json', 'utf8')) as {
 		exclude?: string[];
+		compilerOptions?: Record<string, unknown>;
 	};
 	assert.ok(
 		rootTsconfig.exclude?.includes('src/node-globals.d.ts'),
 		'Expected tsconfig.json exclude to contain src/node-globals.d.ts so browser modules keep DOM Storage types'
 	);
+	const serviceWorkerTsconfig = JSON.parse(
+		readFileSync('tsconfig.service-worker.json', 'utf8')
+	) as {
+		compilerOptions?: Record<string, unknown>;
+	};
+	for (const [name, config] of [
+		['tsconfig.json', rootTsconfig],
+		['tsconfig.service-worker.json', serviceWorkerTsconfig]
+	] as const) {
+		assert.equal(
+			config.compilerOptions?.noUnusedLocals,
+			true,
+			`Expected ${name} compilerOptions.noUnusedLocals to be true`
+		);
+		assert.equal(
+			config.compilerOptions?.noUnusedParameters,
+			true,
+			`Expected ${name} compilerOptions.noUnusedParameters to be true`
+		);
+		assert.equal(
+			config.compilerOptions?.noImplicitOverride,
+			true,
+			`Expected ${name} compilerOptions.noImplicitOverride to be true`
+		);
+	}
 });
 
 test('tsconfig.scripts.json and tsconfig.server.json pass with zero diagnostics and preserve Node Navigator', () => {
@@ -244,4 +270,59 @@ test('tsconfig.server.json rejects window, document, and localStorage methods in
 	assert.match(formatted, /Cannot find name 'document'/);
 	assert.match(formatted, /Property 'getItem' does not exist on type 'Storage'/);
 	assert.match(formatted, /Property 'setItem' does not exist on type 'Storage'/);
+});
+
+test('tsconfig.server.json and tsconfig.scripts.json inherit noUnusedLocals, noUnusedParameters, and noImplicitOverride', () => {
+	const serverProbeRel = 'src/lib/server/strict-checks-probe.ts';
+	const serverResult = typecheckNodeConfig(
+		'tsconfig.server.json',
+		{
+			[serverProbeRel]: [
+				'class BaseProbe {',
+				'\tlabel() {',
+				"\t\treturn 'base';",
+				'\t}',
+				'}',
+				'export class ChildProbe extends BaseProbe {',
+				'\tlabel() {',
+				"\t\treturn 'child';",
+				'\t}',
+				'}',
+				'export function strictProbe(unusedParam: string) {',
+				'\tconst unusedLocal = 1;',
+				"\treturn 'ok';",
+				'}'
+			].join('\n')
+		},
+		serverProbeRel
+	);
+
+	const serverDiagnostics = serverResult.diagnostics.filter(
+		(diag) => diag.file && resolve(diag.file.fileName) === resolve(serverProbeRel)
+	);
+	const serverFormatted = ts.formatDiagnostics(serverDiagnostics, formatHost);
+	assert.match(serverFormatted, /'unusedLocal' is declared but its value is never read/);
+	assert.match(serverFormatted, /'unusedParam' is declared but its value is never read/);
+	assert.match(serverFormatted, /must have an 'override' modifier/);
+
+	const scriptProbeRel = 'scripts/nested/strict-checks-probe.mjs';
+	const scriptResult = typecheckNodeConfig(
+		'tsconfig.scripts.json',
+		{
+			[scriptProbeRel]: [
+				'export function strictScriptProbe(unusedParam) {',
+				'\tconst unusedLocal = 1;',
+				"\treturn 'ok';",
+				'}'
+			].join('\n')
+		},
+		scriptProbeRel
+	);
+
+	const scriptDiagnostics = scriptResult.diagnostics.filter(
+		(diag) => diag.file && resolve(diag.file.fileName) === resolve(scriptProbeRel)
+	);
+	const scriptFormatted = ts.formatDiagnostics(scriptDiagnostics, formatHost);
+	assert.match(scriptFormatted, /'unusedLocal' is declared but its value is never read/);
+	assert.match(scriptFormatted, /'unusedParam' is declared but its value is never read/);
 });

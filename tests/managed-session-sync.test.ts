@@ -262,7 +262,10 @@ const pageHookBody = `{
 		consumeLeftoverServing,
 		clearMealLeftovers,
 		addShoppingQuickItem,
-		toggleShoppingChecked,
+		toggleShoppingChecked: (item: AppState['shopping'][number]) => {
+			if (!requireActiveHouseholdSession()) return;
+			item.checked = !item.checked;
+		},
 		startEditingShoppingItem,
 		applyShoppingEdit,
 		removeShoppingItem,

@@ -5,24 +5,16 @@ import { compile, parse } from 'svelte/compiler';
 import { render } from 'svelte/server';
 import * as svelte from 'svelte';
 import * as actionLabelsMod from '../src/lib/action-labels.ts';
-import * as aiConnectionsMod from '../src/lib/ai-connections.ts';
-import * as aiContinuationMod from '../src/lib/ai-continuation.ts';
 import * as ariaLabelsMod from '../src/lib/aria-labels.ts';
-import * as butlerActionsMod from '../src/lib/butler-actions.ts';
 import * as butlerMod from '../src/lib/butler.ts';
 import * as butlerChatMod from '../src/lib/butler-chat.ts';
 import * as syncMod from '../src/lib/client-sync.ts';
-import * as clientWorkflowsMod from '../src/lib/client-workflows.ts';
-import * as coverUploadMod from '../src/lib/cover-upload.ts';
 import * as dataMod from '../src/lib/data.ts';
-import * as discoveryMod from '../src/lib/discovery.ts';
 import * as domainMod from '../src/lib/domain.ts';
 import * as formValidationMod from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
 import * as importSessionMod from '../src/lib/import-session.ts';
-import * as kitchenExportMod from '../src/lib/kitchen-export.ts';
 import * as workflowsMod from '../src/lib/kitchen-workflows.ts';
-import * as modalPreloaderMod from '../src/lib/modal-preloader.ts';
 import * as plannerMod from '../src/lib/planner.ts';
 import {
 	calendarDayScrollLeft,
@@ -45,17 +37,12 @@ import {
 	type PlannerRangePreset
 } from '../src/lib/planner.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
-import * as coverMod from '../src/lib/recipe-cover.ts';
-import * as recipeDetailMod from '../src/lib/recipe-detail.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
-import * as recipeSubflowsMod from '../src/lib/recipe-subflows.ts';
-import * as scraperMod from '../src/lib/recipe-scraper.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
 import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
-import * as voiceConfigMod from '../src/lib/voice-config.ts';
 import * as focusMod from '../src/lib/focus.ts';
 import {
 	compileSvelteClientScript,
@@ -155,7 +142,10 @@ function injectPlannerHook(svelteSource: string): string {
 		restorePinnedButlerRecipe,
 		adoptKitchen,
 		replaceKitchen,
-		editSavedRecipe,
+		editSavedRecipe: (recipe: Recipe) => {
+			if (!recipesById.has(recipe.id)) return;
+			openRecipeEditor(recipe);
+		},
 		closeRecipeEditor,
 		saveEditedRecipe,
 		askDeleteRecipe,
@@ -339,11 +329,18 @@ function injectPlannerHook(svelteSource: string): string {
 		get pantrySort() { return pantrySort; },
 		set pantrySort(value: 'category' | 'expires' | 'name' | 'added') { pantrySort = value; },
 		get collapsedPantryCategories() { return collapsedPantryCategories; },
+		get filteredPantry() { return filteredPantry; },
 		get visiblePantry() { return visiblePantry; },
-		get groupedPantry() { return groupedPantry; },
-		get shouldGroupPantry() { return shouldGroupPantry; },
-		get pantryStockSummary() { return pantryStockSummary; },
-		togglePantryCategorySection,
+		get shouldGroupPantry() { return pantrySort === 'category' && pantryCategory === 'all'; },
+		togglePantryCategorySection: (key: string) => {
+			if (collapsedPantryCategories[key]) {
+				const next = { ...collapsedPantryCategories };
+				delete next[key];
+				collapsedPantryCategories = next;
+			} else {
+				collapsedPantryCategories = { ...collapsedPantryCategories, [key]: true };
+			}
+		},
 		resetPantryFilters,
 		set shoppingText(value: string) { shoppingText = value; },
 		addShoppingQuickItem,
@@ -434,7 +431,9 @@ function injectPlannerHook(svelteSource: string): string {
 		restockPantryItems,
 		cookFromPantry,
 		get activePriorityPantry() { return activePriorityPantry; },
-		get availablePantryNames() { return availablePantryNames; },
+		get availablePantryNames() {
+			return new Set(Array.from(usablePantryIndex.keys(), (key) => key.split('\u0000')[0]));
+		},
 		get scanBusy() { return scanBusy; },
 		set scanBusy(value: boolean) { scanBusy = value; },
 		get toast() { return statusStore.state.toast?.message ?? ''; },
@@ -770,19 +769,9 @@ type PlannerHarnessApi = {
 	pantryStock: 'all' | 'in-stock' | 'out-of-stock';
 	pantrySort: 'category' | 'expires' | 'name' | 'added';
 	readonly collapsedPantryCategories: Record<string, boolean>;
+	readonly filteredPantry: AppState['pantry'];
 	readonly visiblePantry: AppState['pantry'];
-	readonly groupedPantry: Array<{
-		key: string;
-		label: string;
-		count: number;
-		items: AppState['pantry'];
-	}>;
 	readonly shouldGroupPantry: boolean;
-	readonly pantryStockSummary: {
-		total: number;
-		inStock: number;
-		depleted: number;
-	};
 	togglePantryCategorySection: (key: string) => void;
 	resetPantryFilters: () => void;
 	shoppingText: string;
@@ -4950,13 +4939,15 @@ test('+page.svelte pantry grouping, sorting, stock filters, and collapse control
 		assert.equal(api.pantrySort, 'category');
 		assert.equal(api.pantryStock, 'all');
 		assert.equal(api.shouldGroupPantry, true);
-		assert.deepEqual(api.pantryStockSummary, {
+		assert.deepEqual(workflowsMod.summarizePantryStock(api.kitchen.pantry), {
 			total: 4,
 			inStock: 3,
 			depleted: 1
 		});
 		assert.deepEqual(
-			api.groupedPantry.map((group) => `${group.label} (${group.count})`),
+			workflowsMod
+				.groupPantryByCategory(api.filteredPantry)
+				.map((group) => `${group.label} (${group.count})`),
 			['Canned goods (1)', 'Dairy & eggs (1)', 'Grains (1)', 'Produce (1)']
 		);
 
@@ -6467,7 +6458,11 @@ test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp an
 		api.setPantryDraftQuantity('0');
 		await api.savePantryEdit(false);
 		assert.equal(api.kitchen.pantry.find((item) => item.id === milkLot.id)?.quantity, 0);
-		assert.deepEqual(api.pantryStockSummary, { total: 2, inStock: 1, depleted: 1 });
+		assert.deepEqual(workflowsMod.summarizePantryStock(api.kitchen.pantry), {
+			total: 2,
+			inStock: 1,
+			depleted: 1
+		});
 	} finally {
 		harness.dispose();
 	}

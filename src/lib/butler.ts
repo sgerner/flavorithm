@@ -29,7 +29,6 @@ import {
 	findPantryMergeDestination,
 	formatRangeScopeKey,
 	MAX_MEALS,
-	mealPlanScopesIntersect,
 	normalizeName,
 	pantryAffectedMealPlanScopes,
 	parseMealPlanScope,

@@ -55,7 +55,7 @@ const ACCESS_TOKEN_EARLY_REFRESH_MS = 90_000;
 export const REFRESH_FAILURE_COOLDOWN_MS = 10_000;
 
 export class ChatGPTOAuthError extends ApiError {
-	readonly code: string;
+	override readonly code: string;
 	readonly providerErrorCode?: string;
 	readonly credentialEnvelope?: string;
 

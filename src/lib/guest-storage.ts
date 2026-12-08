@@ -3,13 +3,7 @@ import { createInitialState, defaultPreferences, themes } from './data.ts';
 import { backfillSampleData } from './kitchen-workflows.ts';
 import { readPendingJournal } from './offline-sync.ts';
 import { COVER_PATH, MAX_RECIPES } from './domain.ts';
-import {
-	isHttpsUrl,
-	MAX_RECIPE_SOURCE_URL_LENGTH,
-	normalizePinnedTags,
-	normalizeRecipeTagLabel,
-	normalizeRecipeTagMatchKey
-} from './recipe-draft.ts';
+import { isHttpsUrl, MAX_RECIPE_SOURCE_URL_LENGTH, normalizePinnedTags } from './recipe-draft.ts';
 import type {
 	AppState,
 	Ingredient,

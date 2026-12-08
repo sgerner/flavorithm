@@ -8,11 +8,6 @@ import {
 	singularizeWord,
 	type PantryLotIndex
 } from './domain.ts';
-import {
-	convertCompatibleQuantity,
-	expiryStatus,
-	normalizeIngredientName
-} from './kitchen-workflows.ts';
 import { recipeHandsOnTime } from './recipe-draft.ts';
 
 export const DIET_OPTIONS = [

@@ -87,7 +87,7 @@
 		scanIngredientsLabel
 	} from '#lib/action-labels.ts';
 	import DialogCloseButton from '#lib/components/DialogCloseButton.svelte';
-	import { revealMotion, fadeMotion, motionDuration, prefersReducedMotion } from '#lib/motion.ts';
+	import { revealMotion, motionDuration, prefersReducedMotion } from '#lib/motion.ts';
 	import {
 		calendarDayScrollLeft,
 		captureCookUndoSnapshot,
@@ -165,7 +165,6 @@
 		LogOut,
 		Download,
 		Upload,
-		Copy,
 		Share2,
 		Leaf,
 		SlidersHorizontal,
@@ -178,7 +177,7 @@
 		Tag,
 		Minus
 	} from '@lucide/svelte';
-	import type { AppState, Meal, Preferences, Recipe, User } from '#lib/types.ts';
+	import type { AppState, Meal, Recipe, User } from '#lib/types.ts';
 	import { createInitialState, createNewUserState } from '#lib/data.ts';
 	import {
 		AISetupRedirectError,
@@ -200,7 +199,6 @@
 	import {
 		buildShoppingList,
 		formatRecipeQuantity,
-		normalizeName,
 		parseIngredientBatch,
 		preferenceSummary
 	} from '#lib/domain.ts';
@@ -211,9 +209,7 @@
 		addPantryItems,
 		affectedMealPlanScopes,
 		backfillSampleData,
-		CANONICAL_PANTRY_CATEGORIES,
 		clearOverlappingMealScopeDismissals,
-		clearScopeDismissals,
 		canReopenMeal,
 		completeMeal,
 		completeRecipe,
@@ -225,7 +221,6 @@
 		restoreDeletedMeal,
 		restoreReopenedMeal,
 		deleteRecipe,
-		deleteShoppingItem,
 		deleteShoppingRow,
 		deriveMealPlanScopeBarState,
 		deriveShoppingItemAttribution,
@@ -235,7 +230,6 @@
 		formatRangeScopeKey,
 		formatShoppingExportText,
 		gatePantryIntake,
-		groupPantryByCategory,
 		hasSampleData,
 		indexUsablePantry,
 		listPantryCategories,
@@ -247,17 +241,12 @@
 		mealPlanScopesOverlap,
 		movePurchasesToPantry,
 		msUntilNextLocalMidnight,
-		normalizePantryDraft,
 		normalizePantryExpiryDate,
 		parseMealPlanScope,
 		normalizeShoppingItem,
 		normalizeStagedScanDraft,
-		promoteSampleIngredient,
 		recipeForEdit,
-		recipeNeedsNutritionRefresh,
 		reconcileShoppingList,
-		refreshMealPlanScope,
-		reconcileSavedRecipe,
 		refreshMealPlanScopes,
 		refreshRecipeShopping,
 		resolvePlannerDefaultShoppingWindow,
@@ -272,16 +261,12 @@
 		savePlannedMealChanges,
 		scaleWeekPlannedMeals,
 		schedulePlannedMeal,
-		scopeCoversDate,
-		setShoppingItemChecked,
 		shopForScope,
 		shopMealPlanScope,
 		shoppingDismissalLimitMessage,
-		snapshotShoppingItem,
 		sortPantryItems,
 		sortShoppingItems,
 		stageScannedIngredients,
-		summarizePantryStock,
 		upsertMeal,
 		validateShoppingDateRange,
 		weekStartForDate,
@@ -290,7 +275,6 @@
 		type PantryStockFilter,
 		type ShoppingDishLink,
 		type ShoppingFilter,
-		type ShoppingItemDraft,
 		type ShoppingItemSnapshot,
 		type ShoppingSort,
 		type StagedPantryItem
@@ -361,7 +345,6 @@
 		isRecipeTagActive,
 		MAX_PINNED_TAGS,
 		MAX_RECIPE_TAG_LENGTH,
-		MAX_RECIPES,
 		measureFilterTabsOverflow,
 		normalizeRecipeFacetKey,
 		normalizeRecipeTagLabel,
@@ -373,7 +356,6 @@
 		removeRecipeTagFilter,
 		resetRecipeFilterState,
 		resolveCanonicalRecipeTag,
-		resolveRecipeBrowseView,
 		resolveRecipeCardTags,
 		resolveRecipeFacetPickerDisplay,
 		scrollActiveFilterTab,
@@ -384,7 +366,6 @@
 		toggleSavedRecipe,
 		type BatchTagSelectionState,
 		type RecipeFilterState,
-		toggleRecipeCuisineFilter,
 		toggleRecipeTagFilter,
 		visibleRecipesForView,
 		type RecipeEditorSaveResult,
@@ -440,10 +421,8 @@
 	import SyncStatus from '#lib/components/SyncStatus.svelte';
 	import StatusRegion from '#lib/components/StatusRegion.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
-	import AIConnection from '#lib/components/AIConnection.svelte';
 	import PantryView from '#lib/components/PantryView.svelte';
 	import ShoppingView from '#lib/components/ShoppingView.svelte';
-	import VoiceSettings from '#lib/components/VoiceSettings.svelte';
 	import VoiceSessionBanner from '#lib/components/VoiceSessionBanner.svelte';
 	import {
 		announce,
@@ -459,14 +438,10 @@
 		notifyStatus,
 		runToastUndo,
 		setStatusDomEnv,
-		statusStore,
-		trackToastClearance
+		statusStore
 	} from '#lib/status.ts';
 	import {
 		captureVoiceContinuation,
-		isVoiceTargetActive,
-		planVoiceRetry,
-		planVoiceStart,
 		resolveClosedVoiceContinuation,
 		resolveVoicePostAuth,
 		type VoiceContinuation,
@@ -572,7 +547,6 @@
 		applyApprovedNutrition,
 		applyGeneratedBatchSave,
 		applyImportedRecipeSave,
-		canAppendImportTranscript,
 		emptyGeneratedBatch,
 		emptyImportSession,
 		hasUnsavedImportContent,
@@ -589,7 +563,6 @@
 	import { createModalPreloader, scheduleIdleWarmup } from '#lib/modal-preloader.ts';
 	import {
 		createDraftBaseline,
-		isValidNutrition,
 		isValidServings,
 		MAX_SERVINGS,
 		type RecipeDraftBaseline
@@ -833,9 +806,6 @@
 		applyRecipeFilterState(resetRecipeFilterState());
 		announceRecipeFilter(false);
 	}
-	function ensureRecipeBrowseView(fallbackView: RecipeView = 'discover') {
-		page = resolveRecipeBrowseView(page, fallbackView);
-	}
 	function selectFacetOption(optionId: string) {
 		const next = applyRecipeFacetOption(facetPickerOptions, optionId, {
 			tags: selectedTags,
@@ -920,9 +890,6 @@
 	function clearCuisineFilter() {
 		selectedCuisine = '';
 		announceRecipeFilter(false);
-	}
-	function isTagActive(tag: string): boolean {
-		return isRecipeTagActive(selectedTags, tag);
 	}
 	function isCuisineActive(cuisine: string): boolean {
 		return isRecipeCuisineActive(selectedCuisine, cuisine);
@@ -1114,7 +1081,6 @@
 		(typeof import('#lib/components/AIConnection.svelte'))['default'] | null
 	>(null);
 	type VoiceCaptureConstructor = (typeof import('#lib/voice-capture.ts'))['VoiceCapture'];
-	let VoiceCaptureClass: VoiceCaptureConstructor | null = null;
 	let modalErrors = $state<Record<LazyModalKey, string>>({
 		recipeDetail: '',
 		recipeEditor: '',
@@ -1166,10 +1132,7 @@
 		butlerChatHelpers: () => import('#lib/butler-chat.ts'),
 		butlerCommands: () => import('#lib/butler.ts'),
 		voiceCapture: (): Promise<VoiceCaptureConstructor> =>
-			import('#lib/voice-capture.ts').then((m) => {
-				VoiceCaptureClass = m.VoiceCapture;
-				return m.VoiceCapture;
-			})
+			import('#lib/voice-capture.ts').then((m) => m.VoiceCapture)
 	});
 	const warmModal = (key: Parameters<typeof modalPreloader.warm>[0]) => {
 		modalPreloader.warm(key, typeof navigator !== 'undefined' ? navigator : null);
@@ -2661,14 +2624,6 @@
 		const expiry = expiryStatus(item.expires, currentCalendarNow());
 		return expiry !== 'expired' && !(Boolean(item.expires?.trim()) && expiry === 'unknown');
 	}
-	let availablePantryNames = $derived(
-		new Set(
-			kitchen.pantry
-				.filter(isStockedPantryLot)
-				.map((item) => normalizeName(item.name))
-				.filter(Boolean)
-		)
-	);
 	let activePriorityPantry = $derived.by(() => {
 		if (!priorityPantryIds.length) return [];
 		return kitchen.pantry.filter(
@@ -3138,7 +3093,6 @@
 		return map;
 	});
 	let usablePantryIndex = $derived(indexUsablePantry(kitchen.pantry, currentCalendarNow()));
-	let pantryStockSummary = $derived(summarizePantryStock(kitchen.pantry));
 	let filteredPantry = $derived(
 		filterPantryItems(
 			kitchen.pantry,
@@ -3152,19 +3106,8 @@
 		)
 	);
 	let visiblePantry = $derived(sortPantryItems(filteredPantry, pantrySort));
-	let shouldGroupPantry = $derived(pantrySort === 'category' && pantryCategory === 'all');
-	let groupedPantry = $derived(shouldGroupPantry ? groupPantryByCategory(filteredPantry) : []);
 
 	let pantryCategories = $derived(listPantryCategories(kitchen.pantry, pantryCategory));
-	function togglePantryCategorySection(key: string) {
-		if (collapsedPantryCategories[key]) {
-			const next = { ...collapsedPantryCategories };
-			delete next[key];
-			collapsedPantryCategories = next;
-		} else {
-			collapsedPantryCategories = { ...collapsedPantryCategories, [key]: true };
-		}
-	}
 	let pantryCategoryTabs = $state<HTMLDivElement | null>(null);
 	let pantryCategoryOverflow = $state(measureFilterTabsOverflow(null));
 	function setPantryCategoryOverflow(next: { left: boolean; right: boolean }) {
@@ -3269,16 +3212,6 @@
 		const nextRowId = resolveNextSurvivingRowId(previousIds, editedId, survivingIds);
 		await focusPantryEditButton(nextRowId);
 		return true;
-	}
-	function handlePantryInputKeydown(event: KeyboardEvent) {
-		if (event.key === 'Escape') {
-			event.preventDefault();
-			event.stopPropagation();
-			void cancelPantryEdit();
-		} else if (event.key === 'Enter') {
-			event.preventDefault();
-			void savePantryEdit();
-		}
 	}
 	function removePantryItem(item: AppState['pantry'][number]) {
 		if (!requireActiveHouseholdSession()) return;
@@ -3787,18 +3720,6 @@
 		scanReviewOwner = '';
 		if (statusStore.state.toast?.actionLabel === 'Review ingredients') {
 			dismissToast();
-		}
-	}
-	function toggleShoppingChecked(item: AppState['shopping'][number]) {
-		if (!requireActiveHouseholdSession()) return;
-		setShoppingItemChecked(item);
-		if (shoppingFilter === 'unpurchased' && item.checked && editingShoppingId === item.id) {
-			applyShoppingEdit(item);
-			clearEditingShoppingState();
-		}
-		if (shoppingFilter === 'unpurchased' && item.checked && editingShoppingNoteId === item.id) {
-			applyShoppingNoteEdit(item);
-			clearEditingShoppingNoteState();
 		}
 	}
 	function applyShoppingEdit(item: AppState['shopping'][number]) {
@@ -7918,10 +7839,6 @@
 		editingRecipeBaseline = null;
 		startRecipeEditor(draft, 'edit');
 	}
-	function editSavedRecipe(recipe: Recipe) {
-		if (!recipesById.has(recipe.id)) return;
-		openRecipeEditor(recipe);
-	}
 	function saveEditedRecipe(updated: Recipe, options?: RecipeMergeOptions): RecipeEditorSaveResult {
 		if (!requireActiveHouseholdSession()) {
 			return { status: 'error', error: HOUSEHOLD_LOCKED_EDIT_MESSAGE };
@@ -8294,38 +8211,7 @@
 			`${count} edited shopping ${count === 1 ? 'item was' : 'items were'} cleared because ${count === 1 ? 'it is' : 'they are'} now covered.`
 		);
 	}
-	function refreshSingleMealPlanScope(rawScopeKey: string): number {
-		const parsed = parseMealPlanScope(rawScopeKey);
-		if (!parsed) return 0;
-		const scopeKey = parsed.sourceKey;
-		const hadUncheckedBefore = kitchen.shopping.some(
-			(item) => item.sourceKey === scopeKey && !item.checked
-		);
-		const hasUncompletedMeals = kitchen.meals.some(
-			(meal) => !meal.completedAt && scopeCoversDate(parsed, meal.date)
-		);
-		const customizedBefore = new Set(
-			kitchen.shopping
-				.filter((item) => item.sourceKey === scopeKey && !item.checked && item.customized)
-				.map((item) => item.id)
-		);
-		const next = refreshMealPlanScope(kitchen, scopeKey, currentCalendarNow(), {
-			activeScopes: trackedScopes
-		});
-		if (
-			hadUncheckedBefore ||
-			hasUncompletedMeals ||
-			next.shopping.some((item) => item.sourceKey === scopeKey && !item.checked)
-		) {
-			trackMealPlanScope(scopeKey);
-		}
-		if (next === kitchen) return 0;
-		kitchen.shopping = next.shopping;
-		pruneEditingShoppingState();
-		return countRetiredIds(customizedBefore, next.shopping);
-	}
 	function refreshSingleRecipeScope(recipeId: string): number {
-		const now = currentCalendarNow();
 		if (!recipeId || !recipesById.has(recipeId)) {
 			if (trackedRecipeScopes.includes(recipeId)) {
 				trackedRecipeScopes = trackedRecipeScopes.filter((id) => id !== recipeId);
@@ -8625,21 +8511,6 @@
 			},
 			refreshScopes: true,
 			staleMessage: 'Your kitchen changed again. Review the current values before editing.'
-		});
-	}
-	function hasOverlappingMealPlanUnchecked(
-		shopping: AppState['shopping'],
-		sourceKey: string
-	): boolean {
-		const target = parseMealPlanScope(sourceKey);
-		if (!target) {
-			return shopping.some((item) => item.sourceKey === sourceKey && !item.checked);
-		}
-		return shopping.some((item) => {
-			if (item.checked) return false;
-			if (item.sourceKey === target.sourceKey) return true;
-			const other = parseMealPlanScope(item.sourceKey);
-			return Boolean(other && mealPlanScopesOverlap(target, other));
 		});
 	}
 	function shoppingFor(
@@ -9849,16 +9720,6 @@
 			await refreshHousehold();
 			notify('Invite ready. Share it with someone you cook with.');
 		});
-	}
-	function askRevokeInvite(inviteId: string) {
-		if (!canManageHousehold || householdBusy) return;
-		if (!householdInvites.some((invite) => invite.inviteId === inviteId)) return;
-		confirmingInviteId = inviteId;
-		error = '';
-	}
-	function cancelRevokeInvite() {
-		if (householdBusy) return;
-		confirmingInviteId = '';
 	}
 	function copyHouseholdInvite() {
 		if (!inviteCode) return;

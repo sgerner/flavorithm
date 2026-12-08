@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyButlerCommands } from '../src/lib/butler.ts';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
 import { createInitialState, createNewUserState } from '../src/lib/data.ts';
 import { buildShoppingList } from '../src/lib/domain.ts';
@@ -16,7 +15,6 @@ import {
 	upsertMeal
 } from '../src/lib/kitchen-workflows.ts';
 import {
-	canonicalEqual,
 	captureJournalWriterRefs,
 	clearPendingJournalRecords,
 	cloneSnapshot,
