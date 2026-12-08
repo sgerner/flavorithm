@@ -2092,6 +2092,12 @@
 								type="button"
 								class="draft-tag-chip applied"
 								aria-label={formatRemoveDraftTagLabel(tag)}
+								use:focusHandoff={{
+									row: '.draft-tag-chip',
+									target: '.draft-tag-chip',
+									within: '.draft-tag-assist',
+									fallback: '#import-tags'
+								}}
 								onclick={() => toggleImportTag(tag)}
 								><span>{tag}</span><X size={13} aria-hidden="true" /></button
 							>{/each}
@@ -2106,6 +2112,12 @@
 								class="draft-tag-chip suggestion"
 								disabled={parsedImportTags.length >= MAX_DRAFT_UI_TAGS}
 								aria-label={formatAddDraftTagLabel(tag)}
+								use:focusHandoff={{
+									row: '.draft-tag-chip',
+									target: '.draft-tag-chip',
+									within: '.draft-tag-assist',
+									fallback: '#import-tags'
+								}}
 								onclick={() => toggleImportTag(tag)}
 								><Plus size={13} aria-hidden="true" /><span>{tag}</span></button
 							>{/each}

@@ -1071,6 +1071,12 @@
 									type="button"
 									class="draft-tag-chip applied"
 									aria-label={formatRemoveDraftTagLabel(tag)}
+									use:focusHandoff={{
+										row: '.draft-tag-chip',
+										target: '.draft-tag-chip',
+										within: '.draft-tag-assist',
+										fallback: '#editor-tags'
+									}}
 									onclick={() => toggleEditorTag(tag)}
 									><span>{tag}</span><X size={13} aria-hidden="true" /></button
 								>{/each}
@@ -1085,6 +1091,12 @@
 									class="draft-tag-chip suggestion"
 									disabled={parsedEditorTags.length >= MAX_DRAFT_UI_TAGS}
 									aria-label={formatAddDraftTagLabel(tag)}
+									use:focusHandoff={{
+										row: '.draft-tag-chip',
+										target: '.draft-tag-chip',
+										within: '.draft-tag-assist',
+										fallback: '#editor-tags'
+									}}
 									onclick={() => toggleEditorTag(tag)}
 									><Plus size={13} aria-hidden="true" /><span>{tag}</span></button
 								>{/each}
