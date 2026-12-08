@@ -12,6 +12,7 @@
 	} from '#lib/recipe-draft.ts';
 	import { tick, untrack } from 'svelte';
 	import { busyAction, focusHandoff, type FocusTrapOptions } from '#lib/focus.ts';
+	import type { ResumeFocusTarget } from '#lib/cooking-session.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
 	import { describeBy, fieldAria, validatePlannedServings } from '#lib/form-validation.ts';
 	import StatusRegion from '#lib/components/StatusRegion.svelte';
@@ -90,6 +91,10 @@
 		applyNutrition,
 		discardNutrition,
 		initialServings,
+		hasCustomServings = false,
+		initialNutritionMode = 'serving',
+		initialScrollTop = 0,
+		resumeFocusTarget = null,
 		scheduledMeal = null,
 		onreopen,
 		focusRating = false,
@@ -126,6 +131,10 @@
 		applyNutrition?: () => void;
 		discardNutrition?: () => void;
 		initialServings?: number;
+		hasCustomServings?: boolean;
+		initialNutritionMode?: NutritionMode;
+		initialScrollTop?: number;
+		resumeFocusTarget?: ResumeFocusTarget;
 		scheduledMeal?: {
 			label: string;
 			cookedLabel?: string;
@@ -140,7 +149,11 @@
 		completedSteps?: number[];
 		tab?: RecipeTab;
 	} = $props();
-	let nutritionMode = $state<NutritionMode>('serving');
+	let nutritionMode = $state<NutritionMode>(untrack(() => initialNutritionMode));
+	let dialogEl = $state<HTMLElement | null>(null);
+	let currentScrollTop = $state<number>(untrack(() => Math.max(0, Math.round(initialScrollTop))));
+	let customServingsTouched = $state<boolean>(untrack(() => hasCustomServings));
+	let baselineServings = untrack(() => initialServings ?? recipe.servings);
 	let cancelHandler = $derived(cancelNutrition ?? oncancel);
 	let completed = $derived(
 		completedSteps.filter(
@@ -172,12 +185,19 @@
 			if (recipeChanged) {
 				editingTags = false;
 				tagQuery = '';
+				nutritionMode = initialNutritionMode;
+				currentScrollTop = Math.max(0, Math.round(initialScrollTop));
+				customServingsTouched = hasCustomServings;
 			}
 			const nextServings = initialServings ?? recipe.servings;
+			baselineServings = nextServings;
 			servingCount = nextServings;
 			lastValidServings = resolveServingsFallback(nextServings, recipe.servings);
 		} else if (isValidServings(servingCount)) {
 			lastValidServings = servingCount;
+			if (servingCount !== baselineServings) {
+				customServingsTouched = true;
+			}
 		}
 	});
 	let servingsError = $derived(validatePlannedServings(servingCount));
@@ -208,6 +228,19 @@
 		const next = stepServings(servingCount, delta, lastValidServings);
 		servingCount = next;
 		lastValidServings = next;
+		customServingsTouched = true;
+	}
+
+	export function getSessionSnapshot() {
+		const liveScrollTop = dialogEl ? dialogEl.scrollTop : currentScrollTop;
+		return {
+			servingCount: activeServings,
+			customServings: customServingsTouched ? activeServings : undefined,
+			nutritionMode,
+			tab,
+			scrollTop: Math.max(0, Math.round(liveScrollTop)),
+			completedSteps: [...completed]
+		};
 	}
 
 	function handleTabKeydown(event: KeyboardEvent) {
@@ -352,6 +385,11 @@
 	label={recipe.title}
 	{returnFocus}
 	{fallbackFocus}
+	{initialScrollTop}
+	bind:dialogElement={dialogEl}
+	onscroll={(top) => {
+		currentScrollTop = Math.max(0, Math.round(top));
+	}}
 	onclose={close}
 	onescape={handleEscape}
 >
@@ -448,6 +486,12 @@
 								class={{ 'detail-tag-option': true, active: selected }}
 								pressed={selected}
 								disabled={!selected && !canAddMoreTags}
+								handoff={{
+									row: '.detail-tag-option',
+									target: '.detail-tag-option',
+									within: '#recipe-detail-tags-editor',
+									fallback: '#recipe-detail-tag-query'
+								}}
 								onclick={() => commitTagToggle(tag, false)}
 								>{#if selected}<Check size={14} aria-hidden="true" />{:else}<Plus
 										size={14}
@@ -524,6 +568,9 @@
 			><button
 				type="button"
 				class="secondary recipe-manage-button"
+				data-dialog-initial-focus={!focusRating && resumeFocusTarget === 'ask-basil'
+					? 'prevent-scroll'
+					: undefined}
 				onclick={() => onaskbasil?.(activeServings)}
 				><MessageSquare size={17} aria-hidden="true" /> Ask Basil</button
 			><button
@@ -1148,6 +1195,12 @@
 		font-size: 13px;
 		line-height: 1.6;
 		color: var(--muted);
+	}
+	@media (pointer: coarse) {
+		.detail-tag-search-row input {
+			min-height: 44px;
+			font-size: 16px;
+		}
 	}
 	@media (forced-colors: active) {
 		.conflict-banner,

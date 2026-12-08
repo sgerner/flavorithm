@@ -42,11 +42,25 @@
 		uploadCoverBlob
 	} from '#lib/cover-upload.ts';
 	import {
+		STAGED_COVER_PIN_MS,
 		base64ToBytes,
+		clearCachedCovers,
+		clearCachedCoversExcept,
+		clearMemoryCachedCovers,
 		collectReferencedCoverIds,
 		getCachedCovers,
-		putCachedCovers
+		isValidCoverId,
+		putCachedCovers,
+		unpinCachedCovers,
+		deleteCachedCover,
+		deletePersistedCachedCovers
 	} from '#lib/cover-cache.ts';
+	import {
+		buildCoverSyncIssues,
+		createCoverManifestTracker,
+		fetchMissingCoverIds,
+		UNAVAILABLE_LOCAL_COVER_REASON
+	} from '#lib/cover-sync.ts';
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
@@ -231,6 +245,7 @@
 		deleteShoppingRow,
 		deriveMealPlanScopeBarState,
 		deriveShoppingItemAttribution,
+		discardExpiredPantryItems,
 		expiryStatus,
 		filterPantryItems,
 		filterShoppingItems,
@@ -266,6 +281,7 @@
 		resolveShoppingFilter,
 		resolveShoppingSourceFilter,
 		restockDepletedPantryItems,
+		restockExpiredPantryItems,
 		restoreShoppingRow,
 		retireCheckedShoppingItems,
 		retireOtherMealPlanScopes,
@@ -298,6 +314,7 @@
 		type StagedPantryItem
 	} from '#lib/kitchen-workflows.ts';
 	import {
+		adjustPantryItemQuantity,
 		applyPantryDraft,
 		clearShoppingItemNote,
 		commitShoppingDraft,
@@ -310,6 +327,8 @@
 		shoppingSourceLabel as formatShoppingSourceLabel,
 		switchShoppingDraft,
 		switchShoppingNoteDraft,
+		togglePantryItemStock,
+		type PantryFocusKind,
 		type ShoppingDraftWithId,
 		type ShoppingNoteDraft
 	} from '#lib/list-editors.ts';
@@ -353,6 +372,7 @@
 		DEFAULT_CARD_TAG_LIMIT,
 		DEFAULT_RECIPE_FILTER,
 		filterRecipes,
+		filterRecipesByFacets,
 		finalizeManualRecipe,
 		formatRecipeShareText,
 		hasActiveRecipeFilters,
@@ -364,6 +384,7 @@
 		isRecipeTagActive,
 		MAX_PINNED_TAGS,
 		MAX_RECIPE_TAG_LENGTH,
+		MAX_RECIPE_UI_TAGS,
 		MAX_RECIPES,
 		measureFilterTabsOverflow,
 		normalizeRecipeFacetKey,
@@ -373,6 +394,7 @@
 		rateRecipeById,
 		RECIPE_SORT_OPTIONS,
 		recipeShareFilename,
+		reconcileBatchTagDraft,
 		removeRecipeTagFilter,
 		resetRecipeFilterState,
 		resolveCanonicalRecipeTag,
@@ -404,6 +426,8 @@
 		dismissEscapeLayer,
 		isRecipeDetailInert,
 		pickRecipeForPlan,
+		resolveClosedRecipeDetail,
+		type DetailReturnDialog,
 		type ParentModal
 	} from '#lib/recipe-subflows.ts';
 	import ModalDialog from '#lib/components/ModalDialog.svelte';
@@ -419,8 +443,22 @@
 	import {
 		bookmarkLabel,
 		formatCompactRecipeTime,
-		parseNutritionEstimate
+		groupRecipeIngredients,
+		groupRecipeSteps,
+		parseNutritionEstimate,
+		recipeDetailTimeBadges,
+		type NutritionMode
 	} from '#lib/recipe-detail.ts';
+	import {
+		cloneCookingSession,
+		isCookingSessionActive,
+		pickLatestActiveCookingSession,
+		reconcileCompletedSteps,
+		resolveCookingSessionServings,
+		type ActiveCookingBarMatch,
+		type ActiveCookingSession,
+		type ResumeFocusTarget
+	} from '#lib/cooking-session.ts';
 	import SearchPicker from '#lib/components/SearchPicker.svelte';
 	import { filterPickerOptions } from '#lib/search-picker.ts';
 	import BasilAvatar from '#lib/components/BasilAvatar.svelte';
@@ -502,7 +540,9 @@
 		type ConnectionPollHandle
 	} from '#lib/ai-connections.ts';
 	import {
+		buildManagedLoginUrl,
 		canonicalEqual,
+		clearSessionImportClip,
 		clearSessionResetToken,
 		consumeHostAIDefaultNotice,
 		createAccountCatalogCache,
@@ -513,7 +553,10 @@
 		hasKitchenUndoDelta,
 		isConnectivityLogoutError,
 		mergeKitchenUndo,
+		persistSessionImportClip,
+		readSessionImportClip,
 		reconcileChatGPTPreferences,
+		resolveInitialImportClip,
 		resolveInitialResetToken,
 		runConcurrentModelCatalog,
 		runHouseholdTransition,
@@ -542,8 +585,8 @@
 	} from '#lib/guest-storage.ts';
 	import {
 		MAX_BACKUP_FILE_BYTES,
+		buildBackupReplacePreview,
 		exportKitchenArchive,
-		formatBackupReplacePreview,
 		isPopulatedKitchenState,
 		parseKitchenBackupJson,
 		prepareKitchenBackupImport,
@@ -560,9 +603,15 @@
 	import {
 		createKitchenPersistence,
 		createKitchenSync,
-		DEFAULT_SYNC_COALESCE_MS
+		DEFAULT_SYNC_COALESCE_MS,
+		enqueueCoverUploadIds,
+		pruneUnreferencedCoverUploadQueue,
+		readCoverUploadQueue,
+		recordCoverUploadFailure,
+		removeCoverUploadIds,
+		type CoverUploadQueue
 	} from '#lib/client-sync.ts';
-	import type { SyncConflict } from '#lib/offline-sync.ts';
+	import type { DetachedHouseholdRecovery, SyncConflict } from '#lib/offline-sync.ts';
 	import {
 		containsEmbeddedUrlScheme,
 		extractRecipeUrlFromText,
@@ -579,15 +628,18 @@
 		emptyGeneratedBatch,
 		emptyImportSession,
 		hasUnsavedImportContent,
+		INCOMING_IMPORT_QUERY_PARAMS,
 		invalidateImportSessionUndo,
 		isReviewingGeneratedBatch,
 		isReviewingImportDraft,
 		registerImportSessionUndo,
 		replaceImportSessionWithUrl,
 		type ImportSession,
+		type IncomingImportClip,
 		stageGeneratedRecipes,
 		toggleGeneratedCandidate,
-		type GeneratedRecipeBatch
+		type GeneratedRecipeBatch,
+		type NutritionRefreshSnapshot
 	} from '#lib/import-session.ts';
 	import { createModalPreloader, scheduleIdleWarmup } from '#lib/modal-preloader.ts';
 	import {
@@ -626,6 +678,29 @@
 	let syncErrors = $state('');
 	let quarantinedSync = $state(false);
 	let detachedRecovery = $state(false);
+	let detachedRecoveryEntries = $state<DetachedHouseholdRecovery[]>([]);
+	let detachedRecoveryUndoSeq = 0;
+	let pendingDetachedRecoveryUndo: {
+		id: number;
+		userId: string;
+		householdId: string;
+		owner: string;
+		toastId: number;
+		entries: DetachedHouseholdRecovery[];
+	} | null = null;
+	function clearDetachedRecoveryUndo() {
+		pendingDetachedRecoveryUndo = null;
+	}
+	function syncDetachedRecoveryState(targetUser: Pick<User, 'id'> | null = user) {
+		if (!targetUser || !kitchenSync) {
+			detachedRecoveryEntries = [];
+			detachedRecovery = false;
+			return;
+		}
+		const entries = kitchenSync.detachedRecovery(targetUser);
+		detachedRecoveryEntries = entries;
+		detachedRecovery = entries.length > 0;
+	}
 	let mergeBackupInput = $state<HTMLInputElement | null>(null);
 	let replaceBackupInput = $state<HTMLInputElement | null>(null);
 	let backupBusy = $state(false);
@@ -635,24 +710,81 @@
 	let coverRestoreActive = $state(false);
 	let coverRestoreTotal = $state(0);
 	let coverRestoreUploaded = $state(0);
+	let coverPendingIds = $state<string[]>([]);
 	let coverRestoreFailedIds = $state<string[]>([]);
+	let coverRestoreMissingIds = $state<string[]>([]);
+	let coverRestoreFailureReasons = $state<Record<string, string>>({});
+	let coverRestoreUnavailableIds = $state<string[]>([]);
 	let coverRestoreError = $state('');
 	let coverRestoreAbortController: AbortController | null = null;
 	let coverRestoreRunId = 0;
+	let coverReconcileAbortController: AbortController | null = null;
+	let coverReconcileRunId = 0;
+	const coverManifestTracker = createCoverManifestTracker();
+	let coverSyncIssues = $derived(
+		buildCoverSyncIssues(kitchen.recipes, coverRestoreFailureReasons, coverRestoreUnavailableIds)
+	);
 	let pendingBackupReplace = $state<{
 		filename: string;
 		backup: Extract<ParsedKitchenBackup, { ok: true }>;
 	} | null>(null);
-	function abortCoverRestore(resetState = true) {
+	function applyCoverQueueState(queue: CoverUploadQueue) {
+		coverPendingIds = queue.ids;
+		coverRestoreFailedIds = queue.failedIds;
+		coverRestoreMissingIds = queue.missingIds;
+		const missing = new Set(queue.missingIds);
+		coverRestoreFailureReasons = Object.fromEntries(
+			queue.failedIds
+				.filter((id) => !missing.has(id))
+				.map((id) => [id, queue.error || 'Could not upload the cover photo.'])
+		);
+		coverRestoreUnavailableIds = Array.from(
+			new Set([
+				...queue.missingIds,
+				...(user ? coverManifestTracker.getUnavailableIds(user.householdId) : [])
+			])
+		);
+		coverRestoreError = queue.error;
+	}
+	function hydrateCoverQueueForUser(targetUser: Pick<User, 'id' | 'householdId'> | null) {
+		if (!targetUser?.id || !targetUser?.householdId) {
+			coverPendingIds = [];
+			coverRestoreFailedIds = [];
+			coverRestoreMissingIds = [];
+			coverRestoreError = '';
+			return;
+		}
+		applyCoverQueueState(readCoverUploadQueue(safeBrowserStorage('localStorage'), targetUser));
+	}
+	function clearCoverUploadQueueForUser(targetUser: Pick<User, 'id' | 'householdId'> | null) {
+		if (!targetUser?.id || !targetUser.householdId) return;
+		const storage = safeBrowserStorage('localStorage');
+		const queue = readCoverUploadQueue(storage, targetUser);
+		if (queue.ids.length > 0) removeCoverUploadIds(storage, targetUser, queue.ids);
+	}
+	function abortCoverRestore(resetState = true, options?: { clearCache?: boolean }) {
+		const hadRestoreState = coverRestoreActive || coverRestoreFailedIds.length > 0;
 		coverRestoreRunId += 1;
 		coverRestoreAbortController?.abort();
 		coverRestoreAbortController = null;
+		coverRestoreActive = false;
 		if (resetState) {
+			coverReconcileRunId += 1;
+			coverReconcileAbortController?.abort();
+			coverReconcileAbortController = null;
+			coverManifestTracker.reset();
 			coverRestoreActive = false;
 			coverRestoreTotal = 0;
 			coverRestoreUploaded = 0;
+			coverPendingIds = [];
 			coverRestoreFailedIds = [];
+			coverRestoreMissingIds = [];
+			coverRestoreFailureReasons = {};
+			coverRestoreUnavailableIds = [];
 			coverRestoreError = '';
+			if (options?.clearCache ?? hadRestoreState) {
+				clearMemoryCachedCovers();
+			}
 		}
 	}
 	function resetBackupImportDialogState(clearNotice = true) {
@@ -894,6 +1026,7 @@
 					: isRecipeTagActive(next.state.tags, value)
 						? `tag:${normalizeRecipeFacetKey(value)}`
 						: null;
+			detailReturnDialog = '';
 			closeRecipeDetail();
 		}
 		announceRecipeFilter(false);
@@ -1038,7 +1171,11 @@
 	}
 	let generatedBatch = $state<GeneratedRecipeBatch>(emptyGeneratedBatch());
 	let generateReviewHeading = $state<HTMLHeadingElement>();
-	let pendingNutrition = $state<{ recipeId: string; nutrition: Recipe['nutrition'] } | null>(null);
+	let pendingNutrition = $state<{
+		recipeId: string;
+		nutrition: Recipe['nutrition'];
+		requested: NutritionRefreshSnapshot;
+	} | null>(null);
 	function cancelGenerate(clearBatch: boolean | Event = false) {
 		if (generateWorkflow.cancel() && modal === 'generate') error = '';
 		if (clearBatch === true) generatedBatch = emptyGeneratedBatch();
@@ -1288,14 +1425,19 @@
 		) {
 			nutritionWorkflow.cancel();
 		}
-		const stagedRecipeId = pendingNutrition?.recipeId;
-		if (
-			stagedRecipeId &&
-			(!selected ||
-				selected.id !== stagedRecipeId ||
-				!kitchen.recipes.some((recipe) => recipe.id === stagedRecipeId))
-		) {
-			pendingNutrition = null;
+		const staged = pendingNutrition;
+		if (staged) {
+			const liveRecipe = kitchen.recipes.find((recipe) => recipe.id === staged.recipeId);
+			if (
+				!selected ||
+				selected.id !== staged.recipeId ||
+				!liveRecipe ||
+				(staged.requested &&
+					!applyNutritionRefresh([liveRecipe], staged.recipeId, staged.requested, staged.nutrition)
+						?.applied)
+			) {
+				pendingNutrition = null;
+			}
 		}
 	});
 	const cuisineChoices = [
@@ -1320,23 +1462,73 @@
 		id: string | null,
 		servings?: number,
 		tab: 'recipe' | 'nutrition' = 'recipe',
-		mealId?: string | null
+		mealId?: string | null,
+		options?: {
+			restoreSession?: boolean;
+			resumeFocusTarget?: ResumeFocusTarget;
+			skipSnapshot?: boolean;
+		}
 	) {
+		if (!options?.skipSnapshot && selected && selected.id !== id) {
+			snapshotCurrentCookingSession(null);
+		}
 		if (id) {
 			detailBadgeClosing = false;
 			pendingBadgeChipKey = null;
 		}
+		detailReturnDialog = '';
 		if (id && !selected) detailReturnFocus = activeFocusedElement();
 		else if (!id) detailReturnFocus = null;
 		if (id) void loadModal('recipeDetail');
-		selectedMealServings = id ? servings : undefined;
-		selectedMealId = id ? (mealId ?? null) : null;
-		selectedDetailTab = id ? tab : 'recipe';
+		if (id) {
+			const session = cookingSessions[sessionKeyForRecipe(id)];
+			const activeSession = isCookingSessionActive(session) ? session : undefined;
+			const targetRecipe = recipesById.get(id);
+			const restoredSession = options?.restoreSession ? session : activeSession;
+			const resolvedServings =
+				restoredSession?.customServings !== undefined
+					? restoredSession.customServings
+					: targetRecipe
+						? servings !== undefined
+							? resolveCookingSessionServings(restoredSession, servings, targetRecipe.servings)
+							: undefined
+						: servings;
+			selectedMealServings = resolvedServings;
+			selectedMealId =
+				mealId !== undefined
+					? mealId
+					: options?.restoreSession &&
+						  session?.mealId &&
+						  kitchen.meals.some((m) => m.id === session.mealId && m.recipeId === id)
+						? session.mealId
+						: null;
+			selectedDetailHasCustomServings = restoredSession?.customServings !== undefined;
+			selectedDetailNutritionMode = restoredSession?.nutritionMode ?? 'serving';
+			selectedDetailScrollTop = options?.restoreSession ? (session?.scrollTop ?? 0) : 0;
+			selectedDetailResumeFocusTarget = options?.resumeFocusTarget ?? null;
+			selectedDetailTab = options?.restoreSession ? (session?.tab ?? tab) : tab;
+		} else {
+			selectedMealServings = undefined;
+			selectedMealId = null;
+			selectedDetailHasCustomServings = false;
+			selectedDetailNutritionMode = 'serving';
+			selectedDetailScrollTop = 0;
+			selectedDetailResumeFocusTarget = null;
+			selectedDetailTab = 'recipe';
+		}
 		selectedId = id;
 	}
 	function closeRecipeDetail() {
+		const returnTarget = detailReturnFocus;
+		const next = resolveClosedRecipeDetail(detailReturnDialog, searchResults.length > 0);
+		detailReturnDialog = next.detailReturnDialog;
 		cancelNutrition(true);
 		openRecipeDetail(null);
+		if (next.modal === 'search') {
+			resumeDialog = '';
+			error = '';
+			openModal('search', returnTarget);
+		}
 	}
 	function startRecipeEditor(draft: Recipe, mode: 'create' | 'edit') {
 		void loadModal('recipeEditor');
@@ -1371,6 +1563,9 @@
 	) {
 		const trigger =
 			eventOrTrigger && 'focus' in eventOrTrigger ? eventOrTrigger : activeFocusedElement();
+		if (generatedBatch.reviewing) {
+			generatedBatch.reviewing = false;
+		}
 		syncGenerateDraft(overrides);
 		formSubmitted = false;
 		error = '';
@@ -1381,7 +1576,9 @@
 		const trigger =
 			eventOrTrigger && 'focus' in eventOrTrigger ? eventOrTrigger : activeFocusedElement();
 		if (installationAuthMode === 'oidc') {
-			window.location.assign(providerLoginUrl ?? '/auth/login');
+			window.location.assign(
+				buildManagedLoginUrl(providerLoginUrl ?? '/auth/login', window.location.href)
+			);
 			return;
 		}
 		if (installationAuthMode === 'proxy') {
@@ -1413,9 +1610,14 @@
 		if (!preserveSelected) {
 			cancelNutrition(true);
 			detailReturnFocus = null;
+			detailReturnDialog = cleared.detailReturnDialog;
 			selectedId = cleared.selectedId;
 			selectedMealId = cleared.selectedMealId;
 			selectedMealServings = cleared.selectedMealServings;
+			selectedDetailHasCustomServings = false;
+			selectedDetailNutritionMode = 'serving';
+			selectedDetailScrollTop = 0;
+			selectedDetailResumeFocusTarget = null;
 			selectedDetailTab = 'recipe';
 			focusCookedRecipeRating = false;
 			clearPinnedButlerRecipe();
@@ -1431,6 +1633,10 @@
 	}
 	function clearHouseholdViewState(preserveSelected = false) {
 		resetRecipeSubflows(preserveSelected);
+		if (!preserveSelected) {
+			cookingSessions = {};
+			cookingSteps = {};
+		}
 		resetQuickPlannerServingsState();
 		butlerOpen = false;
 		weekOffset = 0;
@@ -1483,6 +1689,15 @@
 		if (pinnedButlerRecipeId && !byId.has(pinnedButlerRecipeId)) {
 			clearPinnedButlerRecipe();
 		}
+		const prefix = ownerSessionPrefix();
+		for (const key of Object.keys(cookingSessions)) {
+			if (!key.startsWith(prefix)) continue;
+			const recipeId = key.slice(prefix.length);
+			if (!byId.has(recipeId)) {
+				removeCookingSessionEntry(key);
+				delete cookingSteps[key];
+			}
+		}
 	}
 	function syncTrackedScopesFromKitchen(state: Pick<AppState, 'shopping' | 'recipes' | 'meals'>) {
 		trackedScopes = activeMealPlanScopes(state.shopping, {
@@ -1491,7 +1706,23 @@
 		});
 		trackedRecipeScopes = activeRecipeScopeIds(state.shopping, state.recipes);
 	}
+	function pruneCoverUploadQueueForKitchen(state: Pick<AppState, 'recipes'>) {
+		if (!user || !kitchenLoaded || !syncReady) return;
+		const storage = safeBrowserStorage('localStorage');
+		const previousQueue = readCoverUploadQueue(storage, user);
+		const nextQueue = pruneUnreferencedCoverUploadQueue(
+			storage,
+			user,
+			collectReferencedCoverIds(state)
+		);
+		const retainedIds = new Set(nextQueue.ids);
+		const prunedIds = previousQueue.ids.filter((id) => !retainedIds.has(id));
+		if (prunedIds.length === 0) return;
+		void deletePersistedCachedCovers(prunedIds);
+		applyCoverQueueState(nextQueue);
+	}
 	function replaceKitchen(nextKitchen: AppState) {
+		pruneCoverUploadQueueForKitchen(nextKitchen);
 		syncTrackedScopesFromKitchen(nextKitchen);
 		kitchen = nextKitchen;
 		pruneEditingShoppingState();
@@ -1507,6 +1738,7 @@
 		} catch {}
 	}
 	function clearManagedIdentity() {
+		clearCoverUploadQueueForUser(user);
 		clearTimeout(saveTimer);
 		kitchenPersistence?.cancel();
 		cancelAllAIWorkflows();
@@ -1523,6 +1755,10 @@
 		kitchenSync?.clearContext();
 		quarantinedSync = false;
 		detachedRecovery = false;
+		abortCoverRestore(true);
+		void clearCachedCovers();
+		detachedRecoveryEntries = [];
+		clearDetachedRecoveryUndo();
 		resetBackupImportDialogState();
 		user = null;
 		sessionExpired = false;
@@ -1562,8 +1798,11 @@
 	}
 	function renewManagedSession(error: unknown) {
 		if (!navigator.onLine || (error as { status?: number })?.status !== 401) return;
-		if (installationAuthMode === 'oidc') window.location.assign('/auth/login');
-		else if (installationAuthMode === 'proxy') window.location.reload();
+		if (installationAuthMode === 'oidc') {
+			window.location.assign(
+				buildManagedLoginUrl(providerLoginUrl ?? '/auth/login', window.location.href)
+			);
+		} else if (installationAuthMode === 'proxy') window.location.reload();
 	}
 	function startSessionRenewal() {
 		if (user && !sessionExpired) {
@@ -1572,7 +1811,9 @@
 		}
 		if (installationAuthMode === 'oidc') {
 			clearManagedIdentity();
-			window.location.assign(providerLoginUrl ?? '/auth/login');
+			window.location.assign(
+				buildManagedLoginUrl(providerLoginUrl ?? '/auth/login', window.location.href)
+			);
 			return;
 		}
 		if (installationAuthMode === 'proxy') {
@@ -1591,9 +1832,11 @@
 		modal = 'auth';
 	}
 	function markSessionExpired(
-		message = 'Your session expired. Sign in again to sync edits saved on this device.'
+		message = 'Your session expired. Sign in again to sync edits saved on this device.',
+		options?: { preserveCoverQueue?: boolean }
 	) {
 		if (!user || sessionExpired) return;
+		if (!options?.preserveCoverQueue) clearCoverUploadQueueForUser(user);
 		dismissToast();
 		kitchenPersistence?.flush();
 		if (syncEditable && shouldStageHouseholdKitchen({ user, sessionExpired })) {
@@ -1613,6 +1856,9 @@
 		resumeDialog = '';
 		clearOnlineSearchState();
 		clearHouseholdViewState();
+		abortCoverRestore(true, { clearCache: !options?.preserveCoverQueue });
+		if (options?.preserveCoverQueue) hydrateCoverQueueForUser(user);
+		else void clearCachedCovers();
 		if (modal && !['auth', 'recover', 'reset', 'settings'].includes(modal)) {
 			openModal('');
 			error = '';
@@ -1629,6 +1875,8 @@
 		sessionExpiryNotified = false;
 	}
 	function restoreGuestSession(options: { preserveLastAccount?: boolean } = {}) {
+		clearCoverUploadQueueForUser(user);
+		abortCoverRestore(true);
 		cancelAllAIWorkflows();
 		clearTimeout(saveTimer);
 		kitchenPersistence?.cancel();
@@ -1637,11 +1885,14 @@
 			storage,
 			preserveLastAccount: options.preserveLastAccount,
 			clearAIConnectionState,
-			clearSyncContext: () => kitchenSync?.clearContext()
+			clearSyncContext: () => kitchenSync?.clearContext(),
+			clearCachedCovers: () => clearCachedCovers()
 		});
 		clearSessionExpired();
 		quarantinedSync = false;
 		detachedRecovery = false;
+		detachedRecoveryEntries = [];
+		clearDetachedRecoveryUndo();
 		abortCoverRestore(true);
 		resetBackupImportDialogState();
 		user = null;
@@ -1743,6 +1994,7 @@
 	}
 
 	let detailReturnFocus = $state.raw<HTMLElement | null>(null);
+	let detailReturnDialog = $state<DetailReturnDialog>('');
 	let editorReturnFocus = $state.raw<HTMLElement | null>(null);
 	let modalReturnFocus = $state.raw<HTMLElement | null>(null);
 	let selectedId = $state<string | null>(null);
@@ -2054,6 +2306,7 @@
 		hasSearchedOnline = false;
 		importFromSearch = false;
 		autoStartImport = false;
+		detailReturnDialog = '';
 	}
 	let savedRecipes = $derived(kitchen.recipes.filter((recipe) => recipe.saved));
 	let searchResultMatches = $derived(
@@ -2519,6 +2772,10 @@
 			!(modeChanged && managedAuth)
 		);
 		if (changedIdentity) {
+			clearCoverUploadQueueForUser(previousUser);
+			const retainedCoverIds = nextUser
+				? readCoverUploadQueue(safeBrowserStorage('localStorage'), nextUser).ids
+				: [];
 			const preserveRoster = Boolean(
 				options?.preserveHouseholdRoster &&
 				nextUser &&
@@ -2532,6 +2789,8 @@
 			cancelAllAIWorkflows();
 			stagedScanItems = [];
 			kitchenSync?.clearContext();
+			abortCoverRestore(true, { clearCache: retainedCoverIds.length === 0 });
+			void clearCachedCoversExcept(retainedCoverIds);
 			if (!preserveVoiceRecovery) {
 				if (sameAccountHouseholdSwitch) {
 					voiceController.clearSession(false);
@@ -2689,11 +2948,20 @@
 			(item) => priorityPantryIds.includes(item.id) && isStockedPantryLot(item)
 		);
 	});
+	let usablePantryIndex = $derived(indexUsablePantry(kitchen.pantry, currentCalendarNow()));
+	let pantryMatchIndex = $derived(
+		activePriorityPantry.length
+			? indexUsablePantry(activePriorityPantry, currentCalendarNow())
+			: usablePantryIndex
+	);
 	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
 	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
 
-	let facetScopedRecipes = $derived.by(() => {
-		const nonFacetMatched = filterRecipes(
+	let nonFacetMatched = $derived.by(() => {
+		const conflictPrefs = shouldHideConflicts
+			? { diet: kitchen.preferences.diet, allergies: kitchen.preferences.allergies }
+			: undefined;
+		return filterRecipes(
 			kitchen.recipes,
 			activeView,
 			{
@@ -2702,52 +2970,50 @@
 				showHiddenRecipes,
 				hideConflictingRecipes: shouldHideConflicts
 			},
-			{
-				hasConflict: (recipe) => evaluateRecipeConflicts(recipe, kitchen.preferences).hasConflict
-			}
+			conflictPrefs
+				? {
+						hasConflict: (recipe) => evaluateRecipeConflicts(recipe, conflictPrefs).hasConflict
+					}
+				: undefined
 		);
-		if (filter !== PANTRY_FILTER) return nonFacetMatched;
-		const pantryMatched = rankPantryRecipes(
-			nonFacetMatched,
-			kitchen.pantry,
-			kitchen.preferences,
-			activePriorityPantry.length ? activePriorityPantry : undefined
-		);
-		const pantryIds = new Set(pantryMatched.map((item) => item.id));
-		return nonFacetMatched.filter((item) => pantryIds.has(item.id));
 	});
-	let baseFilteredRecipes = $derived.by(() =>
-		filterRecipes(
-			kitchen.recipes,
-			activeView,
-			{
-				filter,
-				query,
-				showHiddenRecipes,
-				tags: selectedTags,
-				cuisine: selectedCuisine,
-				hideConflictingRecipes: shouldHideConflicts
-			},
-			{
-				hasConflict: (recipe) => evaluateRecipeConflicts(recipe, kitchen.preferences).hasConflict
-			}
-		)
+	let baseFilteredRecipes = $derived(
+		filterRecipesByFacets(nonFacetMatched, {
+			tags: selectedTags,
+			cuisine: selectedCuisine
+		})
+	);
+	let facetScopedRecipes = $derived.by(() => {
+		if (filter !== PANTRY_FILTER) return nonFacetMatched;
+		if (!pantryMatchIndex.size) return [];
+		const now = currentCalendarNow();
+		return nonFacetMatched.filter(
+			(recipe) => matchRecipePantry(recipe, pantryMatchIndex, now).available > 0
+		);
+	});
+	let matchingRecipes = $derived(
+		filter === PANTRY_FILTER
+			? filterRecipesByFacets(facetScopedRecipes, {
+					tags: selectedTags,
+					cuisine: selectedCuisine
+				})
+			: baseFilteredRecipes
 	);
 	let rankedPantryMatches = $derived(
-		filter === PANTRY_FILTER
+		filter === PANTRY_FILTER && activeSort === 'recommended'
 			? rankPantryRecipes(
 					baseFilteredRecipes,
 					kitchen.pantry,
 					kitchen.preferences,
-					activePriorityPantry.length ? activePriorityPantry : undefined
+					activePriorityPantry.length ? activePriorityPantry : undefined,
+					currentCalendarNow(),
+					{
+						pantryIndex: usablePantryIndex,
+						matchIndex: pantryMatchIndex
+					}
 				)
 			: []
 	);
-	let matchingRecipes = $derived.by(() => {
-		if (filter !== PANTRY_FILTER) return baseFilteredRecipes;
-		const pantryIds = new Set(rankedPantryMatches.map((item) => item.id));
-		return baseFilteredRecipes.filter((item) => pantryIds.has(item.id));
-	});
 	let facetPickerOptions = $derived(
 		buildRecipeFacetPickerOptions(facetScopedRecipes, {
 			tags: selectedTags,
@@ -2782,6 +3048,32 @@
 	let selectRecipesButton = $state<HTMLButtonElement | null>(null);
 	let batchEditTagsButton = $state<HTMLButtonElement | null>(null);
 	let batchTagSearchInput = $state<HTMLInputElement | null>(null);
+	let batchTagMenuAnchor = $state<HTMLDivElement | null>(null);
+	function closeBatchTagMenu(restoreFocus = false) {
+		batchTagMenuOpen = false;
+		batchTagQuery = '';
+		if (restoreFocus) {
+			batchEditTagsButton?.focus({ preventScroll: true });
+		}
+	}
+	$effect(() => {
+		if (!batchTagMenuOpen || typeof document === 'undefined') return;
+		const onDocumentPointerDown = (event: PointerEvent) => {
+			const target = event.target as
+				(Node & { closest?: (selector: string) => Element | null }) | null;
+			if (
+				target &&
+				(batchTagMenuAnchor?.contains?.(target) || target.closest?.('.batch-tag-menu-anchor'))
+			) {
+				return;
+			}
+			closeBatchTagMenu(false);
+		};
+		document.addEventListener('pointerdown', onDocumentPointerDown);
+		return () => {
+			document.removeEventListener('pointerdown', onDocumentPointerDown);
+		};
+	});
 	$effect(() => {
 		if (page !== 'saved') {
 			if (selectingRecipes || batchTagMenuOpen) {
@@ -2806,11 +3098,7 @@
 				}
 			}
 			selectedBatchRecipeIds = next;
-			if (!Object.keys(next).length) {
-				batchTagMenuOpen = false;
-				batchTagDraftStates = {};
-				batchCustomAddedTags = [];
-			}
+			reconcileBatchTagDraftForSelection(next);
 		}
 	});
 	let selectedBatchRecipes = $derived(
@@ -2869,6 +3157,32 @@
 			hasChanges: addTags.length > 0 || removeTags.length > 0
 		};
 	});
+	let batchPendingEditCount = $derived(
+		batchPendingChanges.addTags.length + batchPendingChanges.removeTags.length
+	);
+	let batchTagCapPreview = $derived.by(() => {
+		if (!batchTagMenuOpen || !selectedBatchCount || !batchPendingChanges.addTags.length) {
+			return { cappedRecipeCount: 0, skippedTagCount: 0 };
+		}
+		const preview = applyBatchRecipeTagChanges(
+			selectedBatchRecipes,
+			selectedBatchIdSet,
+			{
+				addTags: batchPendingChanges.addTags,
+				removeTags: batchPendingChanges.removeTags
+			},
+			[...householdTags, ...batchCustomAddedTags]
+		);
+		return {
+			cappedRecipeCount: preview.cappedRecipeCount,
+			skippedTagCount: preview.skippedTagCount
+		};
+	});
+	let batchAlreadyAtCapCount = $derived(
+		batchTagMenuOpen && selectedBatchCount > 0
+			? selectedBatchRecipes.filter((item) => (item.tags?.length ?? 0) >= MAX_RECIPE_UI_TAGS).length
+			: 0
+	);
 	function toggleTagFilterFromPill(tag: string) {
 		selectedTags = toggleRecipeTagFilter(selectedTags, tag);
 		announceRecipeFilter(false);
@@ -2938,6 +3252,35 @@
 		batchTagDraftStates = {};
 		batchCustomAddedTags = [];
 	}
+	function reconcileBatchTagDraftForSelection(nextSelectedIds: Record<string, boolean>) {
+		const nextIdSet = new Set(
+			kitchen.recipes
+				.filter((item) => item.saved && nextSelectedIds[item.id])
+				.map((item) => item.id)
+		);
+		if (nextIdSet.size === 0) {
+			batchTagMenuOpen = false;
+			batchTagQuery = '';
+			batchTagDraftStates = {};
+			batchCustomAddedTags = [];
+			return;
+		}
+		const nextSummary = summarizeBatchRecipeTagSelection(kitchen.recipes, nextIdSet, [
+			...householdTags,
+			...batchCustomAddedTags
+		]);
+		const reconciled = reconcileBatchTagDraft(
+			nextSummary,
+			batchTagDraftStates,
+			batchCustomAddedTags
+		);
+		batchTagDraftStates = reconciled.draftStates;
+		batchCustomAddedTags = reconciled.customAddedTags;
+	}
+	function clearBatchTagDraftChanges() {
+		batchTagDraftStates = {};
+		batchCustomAddedTags = [];
+	}
 	function toggleBatchRecipeSelection(recipeId: string) {
 		const next = { ...selectedBatchRecipeIds };
 		if (next[recipeId]) {
@@ -2946,10 +3289,7 @@
 			next[recipeId] = true;
 		}
 		selectedBatchRecipeIds = next;
-		batchTagDraftStates = {};
-		if (!Object.keys(next).length) {
-			batchTagMenuOpen = false;
-		}
+		reconcileBatchTagDraftForSelection(next);
 	}
 	function selectAllVisibleSavedRecipes() {
 		const next: Record<string, boolean> = { ...selectedBatchRecipeIds };
@@ -2957,7 +3297,17 @@
 			if (item.saved) next[item.id] = true;
 		}
 		selectedBatchRecipeIds = next;
-		batchTagDraftStates = {};
+		reconcileBatchTagDraftForSelection(next);
+	}
+	function dropHiddenBatchRecipes() {
+		const next: Record<string, boolean> = {};
+		for (const item of selectedBatchRecipes) {
+			if (visibleBatchRecipeIdSet.has(item.id)) {
+				next[item.id] = true;
+			}
+		}
+		selectedBatchRecipeIds = next;
+		reconcileBatchTagDraftForSelection(next);
 	}
 	async function openOrToggleBatchTagMenu() {
 		if (!selectedBatchCount) return;
@@ -3036,14 +3386,26 @@
 			[...householdTags, ...batchCustomAddedTags]
 		);
 		if (!applied.updatedCount) {
-			batchTagMenuOpen = false;
+			closeBatchTagMenu(true);
+			if (applied.cappedRecipeCount > 0) {
+				const capped = applied.cappedRecipeCount;
+				notify(
+					`No tags added — ${capped} ${capped === 1 ? 'recipe is' : 'recipes are'} already at the ${MAX_RECIPE_UI_TAGS}-tag limit.`
+				);
+			}
 			return;
 		}
 		kitchen.recipes = applied.recipes;
 		const appliedKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
 		const count = applied.updatedCount;
+		const capped = applied.cappedRecipeCount;
+		const skipped = applied.skippedTagCount;
+		const summaryMessage =
+			capped > 0
+				? `Updated tags on ${count} ${count === 1 ? 'recipe' : 'recipes'}. ${capped} ${capped === 1 ? 'recipe' : 'recipes'} hit the ${MAX_RECIPE_UI_TAGS}-tag limit (${skipped} ${skipped === 1 ? 'tag' : 'tags'} skipped).`
+				: `Updated tags on ${count} ${count === 1 ? 'recipe' : 'recipes'}.`;
 		cancelBatchRecipeSelection(true);
-		notify(`Updated tags on ${count} ${count === 1 ? 'recipe' : 'recipes'}.`, () => {
+		notify(summaryMessage, () => {
 			const currentKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
 			const reverted = mergeKitchenUndo(appliedKitchen, previousKitchen, currentKitchen);
 			if (!reverted) {
@@ -3069,7 +3431,8 @@
 	});
 	let rankedPickerRecipes = $derived(
 		rankRecipes(pickerMatchingRecipes, kitchen.pantry, kitchen.preferences, currentCalendarNow(), {
-			includeConflicts: true
+			includeConflicts: true,
+			pantryIndex: usablePantryIndex
 		})
 	);
 	let recipes = $derived.by(() => {
@@ -3083,7 +3446,8 @@
 				kitchen.preferences,
 				currentCalendarNow(),
 				{
-					includeConflicts: true
+					includeConflicts: true,
+					pantryIndex: usablePantryIndex
 				}
 			);
 		}
@@ -3091,6 +3455,12 @@
 			preferences: kitchen.preferences
 		});
 	});
+	let visibleBatchRecipeIdSet = $derived(
+		new Set(recipes.filter((item) => item.saved).map((item) => item.id))
+	);
+	let hiddenSelectedBatchCount = $derived(
+		selectedBatchRecipes.filter((item) => !visibleBatchRecipeIdSet.has(item.id)).length
+	);
 	let expandedCardTagIds = $state<Record<string, boolean>>({});
 	function toggleCardTagExpansion(recipeId: string) {
 		if (expandedCardTagIds[recipeId]) {
@@ -3151,7 +3521,6 @@
 		}
 		return map;
 	});
-	let usablePantryIndex = $derived(indexUsablePantry(kitchen.pantry, currentCalendarNow()));
 	let pantryStockSummary = $derived(summarizePantryStock(kitchen.pantry));
 	let filteredPantry = $derived(
 		filterPantryItems(
@@ -3228,7 +3597,7 @@
 			activeFocusDoc()
 		);
 	}
-	async function focusPantryEditButton(id: string | null, kind: 'edit' | 'restock' = 'edit') {
+	async function focusPantryEditButton(id: string | null, kind: PantryFocusKind = 'edit') {
 		await tick();
 		focusFirstMatching(pantryFocusSelectors(id, kind), activeFocusDoc());
 	}
@@ -3283,6 +3652,67 @@
 		const nextRowId = resolveNextSurvivingRowId(previousIds, editedId, survivingIds);
 		await focusPantryEditButton(nextRowId);
 		return true;
+	}
+	async function applyPantryQuickUpdate(
+		item: AppState['pantry'][number],
+		updater: (pantry: AppState['pantry']) => AppState['pantry'],
+		focusKind: PantryFocusKind
+	) {
+		if (!requireActiveHouseholdSession()) return;
+		if (pantryDraft && pantryDraft.id !== item.id) {
+			if (!(await savePantryEdit(false))) return;
+		} else if (pantryDraft?.id === item.id) {
+			pantryDraft = null;
+			pantryEditSubmitted = false;
+		}
+		const previousItem = kitchen.pantry.find((entry) => entry.id === item.id);
+		if (!previousItem) return;
+		const preEditMealScopes = activeMealPlanScopes(kitchen.shopping);
+		const preEditRecipeIds = activeRecipeScopeIds(kitchen.shopping, kitchen.recipes);
+		const previousIds = visiblePantry.map((entry) => entry.id);
+		const nextPantry = updater(kitchen.pantry);
+		const savedItem = nextPantry.find((entry) => entry.id === item.id);
+		if (savedItem === previousItem) return;
+		const now = currentCalendarNow();
+		kitchen.pantry = nextPantry;
+		if (savedItem) {
+			const added = addedNonExpiredPantryItem(previousItem, savedItem, now);
+			if (added) {
+				kitchen.shopping = retireCheckedShoppingItems(kitchen.shopping, [added], now);
+			}
+		}
+		const retired = refreshActiveScopes(preEditMealScopes, preEditRecipeIds);
+		notifyRetiredCustomized(retired);
+		const survivingIds = sortPantryItems(
+			filterPantryItems(
+				nextPantry,
+				{
+					query: pantryQuery,
+					category: pantryCategory,
+					expiry: pantryFilter,
+					stock: pantryStock
+				},
+				now
+			),
+			pantrySort
+		).map((entry) => entry.id);
+		if (!survivingIds.length) announcePantryFilter();
+		const nextRowId = resolveNextSurvivingRowId(previousIds, item.id, survivingIds);
+		await focusPantryEditButton(nextRowId, focusKind);
+	}
+	async function adjustPantryQuantity(item: AppState['pantry'][number], delta: number) {
+		await applyPantryQuickUpdate(
+			item,
+			(pantry) => adjustPantryItemQuantity(pantry, item.id, delta),
+			delta < 0 ? 'dec' : 'inc'
+		);
+	}
+	async function togglePantryStock(item: AppState['pantry'][number]) {
+		await applyPantryQuickUpdate(
+			item,
+			(pantry) => togglePantryItemStock(pantry, item.id),
+			'stock-toggle'
+		);
 	}
 	function handlePantryInputKeydown(event: KeyboardEvent) {
 		if (event.key === 'Escape') {
@@ -3452,8 +3882,7 @@
 				recipesById,
 				meals: kitchen.meals,
 				attributionIndex: shoppingAttributionIndex,
-				pinnedIds: activeShoppingPinnedIds,
-				alwaysVisibleIds: recentlyAddedShoppingIds
+				pinnedIds: activeShoppingPinnedIds
 			}),
 			shoppingSort,
 			{ pinnedRow: pinnedShoppingRow }
@@ -3657,15 +4086,20 @@
 	function syncStatusOwner(resetState = false) {
 		if (resetState) statusStore.reset();
 		statusStore.setOwner(statusOwner);
+		hydrateCoverQueueForUser(user);
 	}
 	$effect.pre(() => {
 		statusStore.setOwner(statusOwner);
+		if (!lastPantryOwner && user) {
+			hydrateCoverQueueForUser(user);
+		}
 		if (lastPantryOwner && lastPantryOwner !== statusOwner) {
 			resetQuickPlannerServingsState();
 			if (lastPantryOwner !== 'guest:') {
 				if (scanBusy || stagedScanFile) cancelScan(true);
 				cancelGenerate(true);
 				cancelNutrition(true);
+				abortCoverRestore(true);
 				const preservingVoicePantry =
 					!user &&
 					!managedAuth &&
@@ -3678,9 +4112,23 @@
 					if (modal === 'pantry') openModal('');
 				}
 			}
+			hydrateCoverQueueForUser(user);
 			scanReviewOwner = '';
 		}
 		lastPantryOwner = statusOwner;
+	});
+	$effect(() => {
+		const currentToastId = $statusStore.toast?.id ?? null;
+		if (
+			pendingDetachedRecoveryUndo &&
+			(currentToastId !== pendingDetachedRecoveryUndo.toastId ||
+				statusOwner !== pendingDetachedRecoveryUndo.owner ||
+				!user ||
+				user.id !== pendingDetachedRecoveryUndo.userId ||
+				user.householdId !== pendingDetachedRecoveryUndo.householdId)
+		) {
+			clearDetachedRecoveryUndo();
+		}
 	});
 	function notify(
 		message: string,
@@ -3733,6 +4181,9 @@
 		if (modal && modal !== 'pantry') {
 			if (modal === 'generate') {
 				const wasGenerating = generateWorkflow.cancel();
+				if (generatedBatch.reviewing) {
+					generatedBatch.reviewing = false;
+				}
 				if (!wasGenerating && generatedBatch.candidates.length === 0) {
 					prompt = '';
 				}
@@ -4070,8 +4521,7 @@
 				recipesById,
 				meals: kitchen.meals,
 				attributionIndex: shoppingAttributionIndex,
-				pinnedIds: [editingShoppingId, editingShoppingNoteId].filter(Boolean),
-				alwaysVisibleIds: recentlyAddedShoppingIds
+				pinnedIds: [editingShoppingId, editingShoppingNoteId].filter(Boolean)
 			}),
 			shoppingSort,
 			{ pinnedRow: pinnedShoppingRow }
@@ -4201,11 +4651,14 @@
 		});
 	}
 	let identityMismatchSeq = 0;
-	function handleIdentityMismatch(showNotice = true) {
+	function handleIdentityMismatch(showNotice = true, options?: { skipCoverDrain?: boolean }) {
 		identityMismatchSeq += 1;
 		syncing = false;
 		clearTimeout(saveTimer);
-		void reconnectKitchen();
+		clearCoverUploadQueueForUser(user);
+		abortCoverRestore(true);
+		void clearCachedCovers();
+		void reconnectKitchen(options);
 		if (showNotice) {
 			notify('Your household changed in another tab. Checking for updates.');
 		}
@@ -4487,7 +4940,7 @@
 				syncErrors = status.error;
 				syncEditable = status.ready || status.pending || Boolean(kitchenSync?.canEdit());
 				quarantinedSync = Boolean(kitchenSync?.quarantined().length);
-				detachedRecovery = Boolean(user && kitchenSync?.hasDetachedRecovery(user));
+				syncDetachedRecoveryState(user);
 			},
 			transport: (owner) => ({
 				identity: { userId: owner.id, householdId: owner.householdId },
@@ -4639,12 +5092,30 @@
 			authMode = 'login';
 			if (resolvedReset.openResetModal) modal = 'reset';
 		}
-		if (returnFromChatGPT || reset || verificationToken) {
+		const resolvedImportClip = resolveInitialImportClip({
+			searchParams: pageUrl.searchParams,
+			sessionStorage: safeBrowserStorage('sessionStorage')
+		});
+		if (returnFromChatGPT || reset || verificationToken || resolvedImportClip.hadQueryParams) {
 			pageUrl.searchParams.delete('chatgpt');
 			pageUrl.searchParams.delete('reset');
 			pageUrl.searchParams.delete('verify');
+			for (const param of INCOMING_IMPORT_QUERY_PARAMS) {
+				pageUrl.searchParams.delete(param);
+			}
 			window.history.replaceState({}, '', `${pageUrl.pathname}${pageUrl.search}${pageUrl.hash}`);
 		}
+		const resumePendingImportClipAfterHydration = (allowUrlClips: boolean) => {
+			if (returnFromChatGPT || resolvedReset.openResetModal || householdLocked) return;
+			const storage = safeBrowserStorage('sessionStorage');
+			const pendingClip = readSessionImportClip(storage) ?? resolvedImportClip.clip;
+			if (!pendingClip) return;
+			if (!allowUrlClips && pendingClip.url) return;
+			if (user || !pendingClip.url) {
+				clearSessionImportClip(storage);
+			}
+			applyIncomingImportClip(pendingClip, { autoCapture: true });
+		};
 		request('/api/auth?hydrate=1')
 			.then(async (data) => {
 				updateAuthMetadata(data);
@@ -4686,10 +5157,13 @@
 							kitchenLoaded = true;
 							kitchenSync?.restore(expiredUser);
 							markSessionExpired();
-						} else restoreGuestSession();
+						} else {
+							restoreGuestSession();
+						}
 					}
 					syncing = false;
 				} else {
+					void clearCachedCoversExcept(readCoverUploadQueue(browserLocalStorage, nextUser).ids);
 					if (!managedAuth) {
 						kitchenPersistence?.flush({ allowBeforeGuestReady: true });
 					}
@@ -4741,6 +5215,9 @@
 						}
 						if (!returnFromChatGPT && attempt === connectionAttempt && user?.id === owner) {
 							void loadModelCatalog();
+							if (online && !sessionExpired && !unhydratedReadOnly) {
+								void reconcileMissingCovers();
+							}
 						}
 					} catch (stateError) {
 						syncing = false;
@@ -4767,6 +5244,9 @@
 						notify('That verification link is invalid or expired. Sign in and request a new one.');
 					}
 				}
+				if (nextUser || (!managedAuth && !sessionExpired)) {
+					resumePendingImportClipAfterHydration(true);
+				}
 			})
 			.catch((error) => {
 				if (managedAuth) {
@@ -4790,8 +5270,9 @@
 						kitchenLoaded = true;
 						kitchenSync?.restore(expiredUser);
 						if (online) kitchenSync?.failLoad((error as Error).message);
-						markSessionExpired((error as Error).message);
+						markSessionExpired((error as Error).message, { preserveCoverQueue: true });
 					} else if (cachedUser) {
+						void clearCachedCovers();
 						kitchenPersistence?.cancel();
 						clearHouseholdViewState();
 						kitchen = createNewUserState();
@@ -4809,6 +5290,9 @@
 						? 'Your organization session could not be confirmed. Reconnect to continue.'
 						: 'Working locally. Pending edits will retry when you reconnect.'
 				);
+				if (!managedAuth && !sessionExpired) {
+					resumePendingImportClipAfterHydration(false);
+				}
 			})
 			.finally(() => {
 				guestPersistenceReady = true;
@@ -4938,6 +5422,7 @@
 		window.addEventListener('pageshow', restoreSyncLease);
 		document.addEventListener('visibilitychange', refreshSyncLease);
 		return () => {
+			abortCoverRestore(false);
 			unbindLifecycle();
 			cancelIdleWarmup();
 			mobileMedia?.removeEventListener('change', syncMobileViewport);
@@ -4980,11 +5465,26 @@
 		shoppingFilter = resolveShoppingFilter(sanitized.shopping, shoppingFilter);
 		shoppingSourceFilter = resolveShoppingSourceFilter(sanitized.shopping, shoppingSourceFilter);
 	}
-	async function retrySync(prefer?: 'local' | 'remote', expectedEtag?: string | null) {
+	async function retrySync(
+		prefer?: 'local' | 'remote',
+		expectedEtag?: string | null,
+		options?: { skipCoverDrain?: boolean }
+	) {
 		kitchenPersistence?.flush();
 		if (!online || !user || sessionExpired || !kitchenSync) return;
+		const mismatchSeqBeforeSync = identityMismatchSeq;
 		try {
 			await kitchenSync.sync(prefer, prefer ? (expectedEtag ?? reviewedEtag) : undefined);
+			if (
+				!options?.skipCoverDrain &&
+				identityMismatchSeq === mismatchSeqBeforeSync &&
+				online &&
+				user &&
+				!sessionExpired &&
+				!unhydratedReadOnly
+			) {
+				void reconcileMissingCovers();
+			}
 		} catch (e) {
 			syncErrors = (e as Error).message;
 			if (
@@ -4997,7 +5497,7 @@
 				return;
 		}
 	}
-	async function reconnectKitchen() {
+	async function reconnectKitchen(options?: { skipCoverDrain?: boolean }) {
 		const previousUserId = user?.id ?? null;
 		const previousHouseholdId = user?.householdId ?? null;
 		kitchenPersistence?.flush();
@@ -5023,9 +5523,11 @@
 					kitchenLoaded = true;
 					showStarter = false;
 				},
-				retrySync: () => retrySync()
+				retrySync: () =>
+					retrySync(undefined, undefined, { skipCoverDrain: options?.skipCoverDrain })
 			});
 			if (user && (user.id !== previousUserId || user.householdId !== previousHouseholdId)) {
+				abortCoverRestore(true);
 				if (modal === 'delete' && user.id !== previousUserId) {
 					modal = '';
 					error = '';
@@ -5039,6 +5541,18 @@
 					error = '';
 					void refreshHousehold().catch(() => {});
 				}
+			}
+			const identityChanged = Boolean(
+				user && (user.id !== previousUserId || user.householdId !== previousHouseholdId)
+			);
+			if (
+				(!options?.skipCoverDrain || identityChanged) &&
+				user &&
+				online &&
+				!sessionExpired &&
+				!unhydratedReadOnly
+			) {
+				void reconcileMissingCovers({ force: true });
 			}
 		} catch (e) {
 			kitchenSync?.failLoad((e as Error).message);
@@ -5109,6 +5623,9 @@
 		if (force) revalidatingSync = true;
 		try {
 			await kitchenSync.revalidate({ force });
+			if (online && user && !sessionExpired && !unhydratedReadOnly) {
+				void reconcileMissingCovers({ force });
+			}
 		} catch (e) {
 			const status = (e as { status?: number })?.status;
 			if (status === 409) {
@@ -5151,6 +5668,9 @@
 		}
 		kitchenSync.flushDeferredRevalidation();
 		await revalidateKitchen({ force: true });
+		if (user && online && !sessionExpired && !unhydratedReadOnly) {
+			void reconcileMissingCovers({ force: true });
+		}
 	}
 	function exportPendingChanges() {
 		kitchenPersistence?.flush();
@@ -5159,9 +5679,48 @@
 	function discardRecovery() {
 		if (!requireActiveHouseholdSession()) return;
 		if (!user || !kitchenSync) return;
-		kitchenSync.discardDetachedRecovery(undefined, user);
-		detachedRecovery = Boolean(user && kitchenSync.hasDetachedRecovery(user));
-		notify('Previous household recovery data discarded.');
+		const ownerUser = $state.snapshot(user) as User;
+		const ownerKey = statusOwner;
+		const entries = kitchenSync.detachedRecovery(ownerUser).map((entry) => structuredClone(entry));
+		clearDetachedRecoveryUndo();
+		kitchenSync.discardDetachedRecovery(undefined, ownerUser);
+		syncDetachedRecoveryState(ownerUser);
+		if (!entries.length) {
+			notify('Previous household recovery data discarded.');
+			return;
+		}
+		const undoId = ++detachedRecoveryUndoSeq;
+		notify('Previous household recovery data discarded.', () => {
+			const snapshot = pendingDetachedRecoveryUndo;
+			clearDetachedRecoveryUndo();
+			if (
+				!snapshot ||
+				snapshot.id !== undoId ||
+				!kitchenSync ||
+				!user ||
+				user.id !== snapshot.userId ||
+				user.householdId !== snapshot.householdId ||
+				statusOwner !== snapshot.owner
+			) {
+				return;
+			}
+			const restored = kitchenSync.restoreDetachedRecovery(snapshot.entries, user);
+			syncDetachedRecoveryState(user);
+			if (restored.length > 0) {
+				notify('Previous household recovery data restored.');
+			}
+		});
+		const currentToastId = statusStore.state.toast?.id ?? null;
+		if (currentToastId !== null) {
+			pendingDetachedRecoveryUndo = {
+				id: undoId,
+				userId: ownerUser.id,
+				householdId: ownerUser.householdId,
+				owner: ownerKey,
+				toastId: currentToastId,
+				entries
+			};
+		}
 	}
 	function scheduleAutoSyncIfReady() {
 		scheduleSyncRetry();
@@ -5264,15 +5823,13 @@
 		if (page === 'planner' && id !== 'planner') {
 			recordCalendarScroll();
 		}
-		if (page === 'shopping' && id !== 'shopping' && recentlyAddedShoppingIds.length > 0) {
-			recentlyAddedShoppingIds = [];
-		}
 		const hadInlineDraft = Boolean(pantryDraft || editingShoppingId);
 		commitInlineEdits();
 		if (hadInlineDraft && !pantryDraft) {
 			kitchenPersistence?.persist();
 		}
 		page = id;
+		detailReturnDialog = '';
 		mobileNav = false;
 		if ((id === 'discover' || id === 'saved') && recipes.length === 0) {
 			announceRecipeFilter(false);
@@ -5524,6 +6081,15 @@
 					}),
 				onAuthenticated: (nextUser, initialKitchen, newAccountBaseline) => {
 					kitchenPersistence?.cancel();
+					const preserveGuestStaging = Boolean(
+						authMode === 'register' && !trimmedInviteCode && (!previousUser || guestKitchenOnExpiry)
+					);
+					const retainedCoverIds = preserveGuestStaging
+						? collectReferencedCoverIds(initialKitchen)
+						: readCoverUploadQueue(safeBrowserStorage('localStorage'), nextUser).ids;
+					clearCoverUploadQueueForUser(previousUser);
+					abortCoverRestore(true, { clearCache: retainedCoverIds.length === 0 });
+					void clearCachedCoversExcept(retainedCoverIds);
 					const nextOwner = `${nextUser.id}:${nextUser.householdId}`;
 					if (previousOwner !== nextOwner && pendingAIContinuation?.kind !== 'scan' && scanBusy) {
 						cancelScan(true);
@@ -5531,7 +6097,6 @@
 					if (previousOwner !== nextOwner) {
 						cancelGenerate(true);
 						cancelNutrition(true);
-						abortCoverRestore(true);
 					}
 					if (
 						(scanReviewOwner && scanReviewOwner !== nextOwner) ||
@@ -5609,14 +6174,8 @@
 			});
 			syncing = false;
 			if (stateLoaded) {
-				if (
-					authMode === 'register' &&
-					guestKitchen &&
-					!trimmedInviteCode &&
-					online &&
-					(typeof navigator === 'undefined' || navigator.onLine)
-				) {
-					const promotedCoverIds = collectReferencedCoverIds(kitchen);
+				if (authMode === 'register' && guestKitchen && !trimmedInviteCode) {
+					const promotedCoverIds = collectReferencedCoverIds(guestKitchen);
 					if (promotedCoverIds.length > 0) {
 						void getCachedCovers(promotedCoverIds).then((cached) => {
 							const ids = Object.keys(cached);
@@ -5625,18 +6184,34 @@
 								user?.id === authenticatedUser.id &&
 								user?.householdId === authenticatedUser.householdId
 							) {
-								void uploadStagedCovers(ids, cached);
+								const storage = safeBrowserStorage('localStorage');
+								const updatedQueue = enqueueCoverUploadIds(storage, authenticatedUser, ids);
+								applyCoverQueueState(updatedQueue);
+								void uploadStagedCovers(updatedQueue.ids, cached);
 							}
 						});
 					}
+				}
+				if (
+					online &&
+					(typeof navigator === 'undefined' || navigator.onLine) &&
+					user?.id === authenticatedUser.id &&
+					user?.householdId === authenticatedUser.householdId &&
+					!(authMode === 'register' && guestKitchen && !trimmedInviteCode)
+				) {
+					void reconcileMissingCovers({ force: authMode === 'register' });
 				}
 				await refreshConnections().catch(() =>
 					notify('Your ChatGPT connection could not be checked. Open Settings to reconnect.')
 				);
 				void loadModelCatalog();
+			} else {
+				void clearCachedCovers();
 			}
 			const nextStep = resolvePostSetupAction(pendingAIContinuation, isAIReady());
 			const voiceNextStep = resolveVoicePostAuth(pendingVoiceContinuation);
+			const pendingImportStorage = safeBrowserStorage('sessionStorage');
+			const pendingImportClip = readSessionImportClip(pendingImportStorage);
 			if (nextStep === 'settings') {
 				await openSettings(true);
 			} else if (nextStep === 'resume') {
@@ -5649,10 +6224,18 @@
 				pendingVoiceContinuation = voiceNextStep.continuation;
 				resumeDialog = '';
 				restoreVoiceSurface(voiceNextStep.surface);
+			} else if (pendingImportClip) {
+				clearSessionImportClip(pendingImportStorage);
+				resumeDialog = '';
+				applyIncomingImportClip(pendingImportClip, { autoCapture: true });
 			} else if (resumeDialog) {
 				const target = resumeDialog;
 				resumeDialog = '';
-				openModal(target);
+				if (target === 'import' && importSession.url.trim()) {
+					openImport(undefined, { autoCapture: true });
+				} else {
+					openModal(target);
+				}
 				if (target === 'household') {
 					await runHouseholdMutation(refreshHousehold);
 				}
@@ -5710,6 +6293,7 @@
 				}
 				notify('Signing out. The latest edits may still be syncing.');
 			}
+			clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 			clearManagedIdentity();
 			window.location.assign(providerLogoutUrl);
 			return;
@@ -5730,6 +6314,7 @@
 					kitchenSync?.discardPending?.(departingUser);
 				}
 				if (online) await request('/api/auth', { action: 'logout' }).catch(() => {});
+				clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 				restoreGuestSession();
 				openModal('');
 				notify(
@@ -5768,6 +6353,7 @@
 			if (discardUnsynced && departingUser) {
 				kitchenSync?.discardPending?.(departingUser);
 			}
+			clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 			restoreGuestSession();
 			openModal('');
 			notify(
@@ -6926,10 +7512,139 @@
 		});
 	});
 	let cookingSteps = $state<Record<string, number[]>>({});
+	let cookingSessions = $state<Record<string, ActiveCookingSession>>({});
+	let selectedDetailNutritionMode = $state<NutritionMode>('serving');
+	let selectedDetailScrollTop = $state<number>(0);
+	let selectedDetailResumeFocusTarget = $state<ResumeFocusTarget>(null);
+	let selectedDetailHasCustomServings = $state<boolean>(false);
 	let focusCookedRecipeRating = $state(false);
 	$effect.pre(() => {
 		if (!selected) focusCookedRecipeRating = false;
 	});
+	function ownerSessionPrefix() {
+		return `${user?.id ?? 'guest'}:${user?.householdId ?? ''}:`;
+	}
+	function sessionKeyForRecipe(recipeId: string) {
+		return `${ownerSessionPrefix()}${recipeId}`;
+	}
+	function setCookingSessionEntry(key: string, session: ActiveCookingSession) {
+		cookingSessions = { ...cookingSessions, [key]: session };
+	}
+	function removeCookingSessionEntry(key: string) {
+		if (!(key in cookingSessions)) return;
+		const next = { ...cookingSessions };
+		delete next[key];
+		cookingSessions = next;
+	}
+	function clearCookingSession(recipeId: string) {
+		const key = sessionKeyForRecipe(recipeId);
+		removeCookingSessionEntry(key);
+		delete cookingSteps[key];
+	}
+	function snapshotCurrentCookingSession(
+		resumeFocusTarget: ResumeFocusTarget = null,
+		explicitServings?: number
+	) {
+		const current = selected;
+		if (!current) return;
+		const key = sessionKeyForRecipe(current.id);
+		const existing = cookingSessions[key];
+		const snap = recipeDetail?.getSessionSnapshot?.();
+		const completedSteps = [
+			...(snap?.completedSteps ?? existing?.completedSteps ?? cookingSteps[key] ?? [])
+		].filter((step) => Number.isInteger(step) && step >= 0 && step < current.steps.length);
+		const baselineServings = selectedMeal?.servings ?? current.servings;
+		const customServings =
+			snap !== undefined
+				? snap.customServings
+				: explicitServings !== undefined && explicitServings !== baselineServings
+					? explicitServings
+					: selectedDetailHasCustomServings
+						? (selectedMealServings ?? existing?.customServings)
+						: existing?.customServings;
+		const nutritionMode = snap?.nutritionMode ?? selectedDetailNutritionMode;
+		const tab = snap?.tab ?? selectedDetailTab;
+		const scrollTop = snap?.scrollTop ?? selectedDetailScrollTop;
+		const nextSession: ActiveCookingSession = {
+			recipeId: current.id,
+			completedSteps,
+			...(customServings !== undefined ? { customServings } : {}),
+			nutritionMode,
+			tab,
+			scrollTop,
+			resumeFocusTarget,
+			mealId: selectedMealId,
+			updatedAt: Date.now()
+		};
+		if (
+			isCookingSessionActive(nextSession) ||
+			resumeFocusTarget === 'ask-basil' ||
+			scrollTop > 0 ||
+			nutritionMode !== 'serving' ||
+			tab !== 'recipe'
+		) {
+			setCookingSessionEntry(key, nextSession);
+			const prevSteps = cookingSteps[key];
+			const stepsChanged =
+				!prevSteps ||
+				prevSteps.length !== completedSteps.length ||
+				prevSteps.some((step, idx) => step !== completedSteps[idx]);
+			if (stepsChanged) {
+				cookingSteps[key] = [...completedSteps];
+			}
+		} else {
+			removeCookingSessionEntry(key);
+		}
+	}
+	let activeCookingBarSession = $derived.by(() => {
+		if (selected || householdLocked) return null;
+		return pickLatestActiveCookingSession(cookingSessions, ownerSessionPrefix(), recipesById);
+	});
+	function resumeCookingSession(match: ActiveCookingBarMatch) {
+		if (!requireActiveHouseholdSession()) return;
+		const mealId =
+			match.session.mealId &&
+			kitchen.meals.some((m) => m.id === match.session.mealId && m.recipeId === match.recipe.id)
+				? match.session.mealId
+				: null;
+		openRecipeDetail(match.recipe.id, match.session.customServings, match.session.tab, mealId, {
+			restoreSession: true,
+			resumeFocusTarget: null
+		});
+	}
+	function dismissCookingSession(match: ActiveCookingBarMatch) {
+		removeCookingSessionEntry(match.key);
+		delete cookingSteps[match.key];
+	}
+	function reconcileCookingSessionSteps(
+		recipeId: string,
+		previousSteps: readonly string[],
+		nextSteps: readonly string[]
+	) {
+		const key = sessionKeyForRecipe(recipeId);
+		const existingSession = cookingSessions[key];
+		const currentSteps = existingSession?.completedSteps ?? cookingSteps[key];
+		if (!existingSession && (!currentSteps || currentSteps.length === 0)) return;
+		const remapped = reconcileCompletedSteps(previousSteps, nextSteps, currentSteps ?? []);
+		if (cookingSteps[key] !== undefined || remapped.length > 0) {
+			cookingSteps[key] = remapped;
+		}
+		if (existingSession) {
+			const updatedSession: ActiveCookingSession = {
+				...existingSession,
+				completedSteps: remapped
+			};
+			if (
+				isCookingSessionActive(updatedSession) ||
+				selectedId === recipeId ||
+				pinnedButlerRecipeId === recipeId
+			) {
+				setCookingSessionEntry(key, updatedSession);
+			} else {
+				removeCookingSessionEntry(key);
+			}
+		}
+	}
 	function openCookedRecipe(recipe: Recipe, servings: number, focusRating: boolean) {
 		if (!requireActiveHouseholdSession()) return;
 		openRecipeDetail(recipe.id, servings);
@@ -6980,6 +7695,24 @@
 	let activeButlerRecipe = $derived(
 		pinnedButlerRecipeId ? (recipesById.get(pinnedButlerRecipeId) ?? null) : null
 	);
+	let activeButlerMeal = $derived.by(() => {
+		if (!activeButlerRecipe || !resumeSelectedMealId) return null;
+		const meal = kitchen.meals.find((item) => item.id === resumeSelectedMealId);
+		if (!meal || meal.recipeId !== activeButlerRecipe.id) return null;
+		return meal;
+	});
+	let activeButlerMealSummary = $derived.by(() => {
+		if (!activeButlerMeal) return undefined;
+		const scheduled = formatScheduledMealContext(
+			activeButlerMeal.date,
+			activeButlerMeal.slot,
+			undefined,
+			dateKey(currentCalendarNow())
+		);
+		if (!activeButlerMeal.completedAt) return scheduled;
+		const cookedDate = formatCompletedDate(activeButlerMeal.completedAt, cookedBadgeFormatter, '');
+		return `${scheduled} · ${cookedDate ? `Cooked ${cookedDate}` : 'Cooked'}`;
+	});
 	function clearPinnedButlerRecipe() {
 		pinnedButlerRecipeId = undefined;
 		resumeSelectedMealId = null;
@@ -7006,6 +7739,8 @@
 	}
 	function askBasilFromRecipe(recipe: Recipe, servings: number) {
 		cancelNutrition(true);
+		detailReturnDialog = '';
+		snapshotCurrentCookingSession('ask-basil', servings);
 		pinnedButlerRecipeId = recipe.id;
 		resumeSelectedMealId = selectedMealId;
 		resumeSelectedServings = servings;
@@ -7014,6 +7749,10 @@
 		resumeSelectedDetailTab = selectedDetailTab;
 		selectedMealId = null;
 		selectedMealServings = undefined;
+		selectedDetailHasCustomServings = false;
+		selectedDetailNutritionMode = 'serving';
+		selectedDetailScrollTop = 0;
+		selectedDetailResumeFocusTarget = null;
 		selectedDetailTab = 'recipe';
 		selectedId = null;
 		reopenBasil();
@@ -7033,21 +7772,45 @@
 			if (!selectedId) detailReturnFocus = null;
 			return;
 		}
+		const savedSession = cookingSessions[sessionKeyForRecipe(recipe.id)];
 		selectedMealId =
 			targetMealId && kitchen.meals.some((m) => m.id === targetMealId && m.recipeId === recipe.id)
 				? targetMealId
 				: null;
-		selectedMealServings = resolveRestoredButlerServings(
-			recipe,
-			targetServings,
-			baseServings,
-			fromMeal
-		);
-		selectedDetailTab = targetTab;
+		selectedMealServings =
+			savedSession?.customServings !== undefined
+				? savedSession.customServings
+				: resolveRestoredButlerServings(recipe, targetServings, baseServings, fromMeal);
+		selectedDetailHasCustomServings = savedSession?.customServings !== undefined;
+		selectedDetailNutritionMode = savedSession?.nutritionMode ?? 'serving';
+		selectedDetailScrollTop = savedSession?.scrollTop ?? 0;
+		selectedDetailResumeFocusTarget = savedSession?.resumeFocusTarget ?? 'ask-basil';
+		selectedDetailTab = savedSession?.tab ?? targetTab;
 		selectedId = recipe.id;
 	}
-	function sessionKeyForRecipe(recipeId: string) {
-		return `${user?.id ?? 'guest'}:${user?.householdId ?? ''}:${recipeId}`;
+	function openAppliedButlerRecipe(recipeId: string) {
+		const recipe = recipesById.get(recipeId);
+		const wasPinnedSameRecipe = recipeId === pinnedButlerRecipeId;
+		const savedMealId = resumeSelectedMealId;
+		const savedServings = resumeSelectedServings;
+		const savedBaseServings = pinnedButlerBaseServings;
+		const savedFromMeal = pinnedButlerFromMeal;
+		clearPinnedButlerRecipe();
+		butlerOpen = false;
+		if (!recipe) return;
+		generateWorkflow.cancel();
+		searchWorkflow.cancel();
+		openModal('');
+		const restoredServings = wasPinnedSameRecipe
+			? resolveRestoredButlerServings(recipe, savedServings, savedBaseServings, savedFromMeal)
+			: undefined;
+		const restoredMealId =
+			wasPinnedSameRecipe &&
+			savedMealId &&
+			kitchen.meals.some((m) => m.id === savedMealId && m.recipeId === recipe.id)
+				? savedMealId
+				: null;
+		openRecipeDetail(recipe.id, restoredServings, 'recipe', restoredMealId);
 	}
 	let cookingSessionKey = $derived(sessionKeyForRecipe(selected?.id ?? ''));
 	$effect(() => {
@@ -7080,7 +7843,9 @@
 		}
 		commitInlineEdits();
 		const continuationRecipeId = selected?.id ?? activeButlerRecipe?.id;
-		const continuationMealId = selected ? selectedMealId : resumeSelectedMealId;
+		const continuationMealId = selected
+			? (selectedMeal?.id ?? null)
+			: (activeButlerMeal?.id ?? null);
 		const continuationServings = selected ? selectedMealServings : resumeSelectedServings;
 		const continuationBaseServings = selected ? selected.servings : pinnedButlerBaseServings;
 		const continuationFromMeal = selected
@@ -7103,8 +7868,13 @@
 		};
 		const handoffButlerToSetup = () => {
 			clearPinnedButlerRecipe();
+			detailReturnDialog = '';
 			selectedMealId = null;
 			selectedMealServings = undefined;
+			selectedDetailHasCustomServings = false;
+			selectedDetailNutritionMode = 'serving';
+			selectedDetailScrollTop = 0;
+			selectedDetailResumeFocusTarget = null;
 			selectedDetailTab = 'recipe';
 			selectedId = null;
 			void butlerChat?.close({ restoreRecipe: false });
@@ -7136,6 +7906,11 @@
 		const { diet, allergies, maxTime, complexity, cuisines, theme, dark } = kitchen.preferences;
 		const contextRecipe =
 			selected ?? (editingRecipeMode === 'edit' ? editingRecipe : null) ?? activeButlerRecipe;
+		const contextMeal = selected
+			? selectedMeal
+			: editingRecipeMode === 'edit' && editingRecipe
+				? null
+				: activeButlerMeal;
 		const rawContextServings = selected
 			? (selectedMealServings ?? selected.servings)
 			: editingRecipeMode === 'edit' && editingRecipe
@@ -7171,6 +7946,7 @@
 			availableThemes: themes,
 			recipeDrafts,
 			selectedRecipeId: contextRecipe?.id,
+			selectedMealId: contextMeal?.id,
 			selectedRecipeServings,
 			selectedRecipeCompletedSteps,
 			userName: user?.name?.trim().slice(0, 80),
@@ -7220,7 +7996,29 @@
 			);
 		}
 		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const ownerPrefix = ownerSessionPrefix();
+		const previousCookingSessionsSnapshot = new Map<string, ActiveCookingSession | undefined>();
+		const previousCookingStepsSnapshot = new Map<string, number[] | undefined>();
+		const snapshotRecipeSessionForUndo = (recipeId: string) => {
+			const key = `${ownerPrefix}${recipeId}`;
+			if (previousCookingSessionsSnapshot.has(key)) return;
+			previousCookingSessionsSnapshot.set(key, cloneCookingSession(cookingSessions[key]));
+			previousCookingStepsSnapshot.set(key, cookingSteps[key] ? [...cookingSteps[key]] : undefined);
+		};
 		const result = applyButlerCommands(JSON.parse(JSON.stringify(previousKitchen)), commands);
+		for (const nextRecipe of result.state.recipes) {
+			const prevRecipe = previousKitchen.recipes.find((item) => item.id === nextRecipe.id);
+			if (prevRecipe && JSON.stringify(prevRecipe.steps) !== JSON.stringify(nextRecipe.steps)) {
+				snapshotRecipeSessionForUndo(nextRecipe.id);
+				reconcileCookingSessionSteps(nextRecipe.id, prevRecipe.steps, nextRecipe.steps);
+			}
+		}
+		for (const effect of result.effects) {
+			if (effect.type === 'cooking-session.clear') {
+				snapshotRecipeSessionForUndo(effect.recipeId);
+				clearCookingSession(effect.recipeId);
+			}
+		}
 		replaceKitchen(result.state);
 		const commandAppliedState = JSON.parse(JSON.stringify(kitchen)) as AppState;
 		if (pantryDraft) {
@@ -7263,14 +8061,27 @@
 				const recipe = kitchen.recipes.find((recipe) => recipe.id === effect.id);
 				if (recipe && effect.mode === 'edit') openRecipeEditor(recipe);
 				else if (recipe && effect.mode === 'cook') {
-					const todaysMeal = kitchen.meals.find(
-						(item) =>
-							item.recipeId === recipe.id && !item.completedAt && item.date === dateKey(new Date())
-					);
+					const boundMeal =
+						wasPinnedSameRecipe && savedMealId
+							? kitchen.meals.find(
+									(item) =>
+										item.id === savedMealId && item.recipeId === recipe.id && !item.completedAt
+								)
+							: undefined;
+					const todaysMeal = boundMeal
+						? undefined
+						: kitchen.meals.find(
+								(item) =>
+									item.recipeId === recipe.id &&
+									!item.completedAt &&
+									item.date === dateKey(new Date())
+							);
 					const meal =
+						boundMeal ??
 						todaysMeal ??
 						kitchen.meals.find((item) => item.recipeId === recipe.id && !item.completedAt);
-					if (todaysMeal) openRecipeCookDialog(recipe, todaysMeal.servings);
+					if (boundMeal) openCookDialog(boundMeal);
+					else if (todaysMeal) openRecipeCookDialog(recipe, todaysMeal.servings);
 					else if (meal) openCookDialog(meal);
 					else
 						openRecipeCookDialog(
@@ -7291,16 +8102,18 @@
 								)
 							: undefined;
 					if (recipe) {
-						if (!selected && !wasPinnedSameRecipe) detailReturnFocus = activeFocusedElement();
-						selectedMealId =
+						const restoredMealId =
 							wasPinnedSameRecipe &&
 							savedMealId &&
 							kitchen.meals.some((m) => m.id === savedMealId && m.recipeId === recipe.id)
 								? savedMealId
 								: null;
-						selectedMealServings = restoredServings;
-						selectedDetailTab = 'recipe';
-						selectedId = recipe.id;
+						const returnFocus =
+							!selected && !wasPinnedSameRecipe ? activeFocusedElement() : detailReturnFocus;
+						openRecipeDetail(recipe.id, restoredServings, 'recipe', restoredMealId, {
+							skipSnapshot: true
+						});
+						detailReturnFocus = returnFocus;
 					} else {
 						openRecipeDetail(null);
 					}
@@ -7400,8 +8213,20 @@
 				if (cleanup.closeModal) openModal('');
 				const sessionPrefix = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}:`;
 				for (const recipeId of cleanup.revertedRecipeIds) {
-					if (!previousKitchen.recipes.some((item) => item.id === recipeId))
+					if (!previousKitchen.recipes.some((item) => item.id === recipeId)) {
+						delete cookingSessions[`${sessionPrefix}${recipeId}`];
 						delete cookingSteps[`${sessionPrefix}${recipeId}`];
+					}
+				}
+				if (sessionPrefix === ownerPrefix) {
+					for (const [key, prevSession] of previousCookingSessionsSnapshot) {
+						if (prevSession) setCookingSessionEntry(key, cloneCookingSession(prevSession)!);
+						else removeCookingSessionEntry(key);
+					}
+					for (const [key, prevSteps] of previousCookingStepsSnapshot) {
+						if (prevSteps) cookingSteps[key] = [...prevSteps];
+						else delete cookingSteps[key];
+					}
 				}
 				onUndo?.();
 			});
@@ -7583,6 +8408,14 @@
 					allergies: generateAllergies
 				}
 			: baselineDraft;
+		const effectivePreferences = mergeGeneratePreferences(
+			$state.snapshot(kitchen.preferences),
+			activeDraft
+		);
+		const batchPreferences = {
+			diet: effectivePreferences.diet,
+			allergies: effectivePreferences.allergies
+		};
 		const guestFilters = captureGenerateGuestFilters(activeDraft, baselineDraft);
 		const continuation: PendingAIContinuation = {
 			kind: 'generate',
@@ -7629,8 +8462,7 @@
 			if (!incoming.length) {
 				throw new Error('The AI provider did not return any recipes to review.');
 			}
-			generatedBatch = stageGeneratedRecipes(incoming);
-			applyRecipeFilterState(resetRecipeFilterState());
+			generatedBatch = stageGeneratedRecipes(incoming, batchPreferences);
 			notify('Recipes generated.');
 			if (pendingAIContinuation?.kind === 'generate') pendingAIContinuation = null;
 			await tick();
@@ -7659,6 +8491,7 @@
 		error = '';
 	}
 	function saveGeneratedBatch() {
+		if (!requireActiveHouseholdSession()) return;
 		error = '';
 		let applied: ReturnType<typeof applyGeneratedBatchSave>;
 		try {
@@ -7671,6 +8504,16 @@
 			error = (e as Error).message;
 			return;
 		}
+		const previousFilterState: RecipeFilterState = {
+			filter,
+			query,
+			showHiddenRecipes,
+			tags: [...selectedTags],
+			cuisine: selectedCuisine,
+			hideConflictingRecipes
+		};
+		const previousPriorityPantryIds = [...priorityPantryIds];
+		const previousLastActivePill = lastActivePill;
 		const savedDraft = generateDraftReady
 			? {
 					maxTime: generateMaxTime,
@@ -7679,6 +8522,7 @@
 				}
 			: null;
 		kitchen.recipes = applied.nextRecipes;
+		applyRecipeFilterState(resetRecipeFilterState());
 		generatedBatch = applied.nextBatch;
 		prompt = '';
 		if (pendingAIContinuation?.kind === 'generate') pendingAIContinuation = null;
@@ -7704,6 +8548,9 @@
 				if (editingRecipeMode === 'edit' && editingRecipe && savedIds.has(editingRecipe.id)) {
 					closeRecipeEditor();
 				}
+				applyRecipeFilterState(previousFilterState);
+				priorityPantryIds = previousPriorityPantryIds;
+				lastActivePill = previousLastActivePill;
 				generatedBatch = rolledBack.batch;
 				prompt = rolledBack.prompt;
 				if (savedDraft) {
@@ -7957,6 +8804,7 @@
 		cancelGenerate(false);
 		searchWorkflow.cancel();
 		cancelNutrition(true);
+		detailReturnDialog = '';
 		const source = kitchen.recipes.find((item) => item.id === recipe.id) ?? recipe;
 		const existingIds = new Set(kitchen.recipes.map((item) => item.id));
 		let nextId = crypto.randomUUID();
@@ -7981,6 +8829,7 @@
 		generateWorkflow.cancel();
 		searchWorkflow.cancel();
 		cancelNutrition(true);
+		detailReturnDialog = '';
 		openModal('');
 		if (selectedId && selectedId !== recipe.id) openRecipeDetail(null);
 		clearPinnedButlerRecipe();
@@ -8045,6 +8894,9 @@
 			}
 			const returnTarget = editorReturnFocus;
 			kitchen = upsertEditedRecipe(kitchen, { ...result.recipe, saved: true });
+			if (previous) {
+				reconcileCookingSessionSteps(result.recipe.id, previous.steps, result.recipe.steps);
+			}
 			refreshActiveScopes();
 			pruneEditingShoppingState();
 			const retired = countRetiredIds(customizedBefore, kitchen.shopping);
@@ -8073,6 +8925,7 @@
 		const next = beginDeleteSavedRecipe(kitchen.recipes, selectedId, recipe.id);
 		if (!next) return;
 		cancelNutrition();
+		detailReturnDialog = '';
 		selectedId = next.selectedId;
 		recipeToDeleteId = next.recipeToDeleteId;
 		openModal(next.modal);
@@ -8254,6 +9107,7 @@
 		shoppingRangeError = '';
 	}
 	function stepWeek(delta: number, now: Date = new Date()) {
+		if (weekServingsOpen) closeWeekServingsPicker();
 		weekOffset += delta;
 		syncShoppingRangeToVisibleWeek(now);
 		if (weekOffset === 0) {
@@ -8267,6 +9121,7 @@
 	}
 	function showCurrentWeek(nowOrEvent?: Date | Event) {
 		const now = nowOrEvent instanceof Date ? nowOrEvent : new Date();
+		if (weekServingsOpen) closeWeekServingsPicker();
 		weekOffset = 0;
 		syncShoppingRangeToVisibleWeek(now);
 		void scrollCalendarToDate(dateKey(now), true);
@@ -8528,10 +9383,12 @@
 			return;
 		}
 		if (pinnedButlerRecipeId === recipe.id) clearPinnedButlerRecipe();
+		clearCookingSession(recipe.id);
 		const impactedMealCount = kitchen.meals.filter((meal) => meal.recipeId === recipe.id).length;
 		const closingSelected = selectedId === recipe.id;
 		trackedRecipeScopes = trackedRecipeScopes.filter((entry) => entry !== recipe.id);
 		kitchen = deleteRecipe(kitchen, recipe.id);
+		pruneCoverUploadQueueForKitchen(kitchen);
 		syncTrackedScopesWithActiveShopping();
 		pruneEditingShoppingState();
 		if (closingSelected) {
@@ -8979,7 +9836,7 @@
 			return;
 		}
 		if (scaled.status === 'unchanged') {
-			weekServingsOpen = false;
+			closeWeekServingsPicker(true);
 			notify(
 				`Planned meals this week are already set to ${targetServings} ${targetServings === 1 ? 'serving' : 'servings'}.`
 			);
@@ -8999,7 +9856,7 @@
 		pruneEditingShoppingState();
 		const retired = countRetiredIds(customizedBefore, kitchen.shopping);
 		const appliedKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
-		weekServingsOpen = false;
+		closeWeekServingsPicker(true);
 		const mealWord = scaled.updatedCount === 1 ? 'meal' : 'meals';
 		const servingWord = targetServings === 1 ? 'serving' : 'servings';
 		notify(
@@ -9204,11 +10061,17 @@
 		if (!requireActiveHouseholdSession()) return;
 		if (pickingForSlot && mealDate && isMealSlot(mealSlot)) {
 			if (pickerServingsError) {
+				(
+					pickerServingsInputEl?.closest?.('.picker-servings-bar') ?? pickerServingsInputEl
+				)?.scrollIntoView?.({ block: 'nearest' });
 				pickerServingsInputEl?.focus({ preventScroll: true });
 				return;
 			}
 			if (sessionPickerServings !== null && !isValidQuickPlannerServings(sessionPickerServings)) {
 				pickerServingsError = validateQuickPlannerServings(sessionPickerServings);
+				(
+					pickerServingsInputEl?.closest?.('.picker-servings-bar') ?? pickerServingsInputEl
+				)?.scrollIntoView?.({ block: 'nearest' });
 				pickerServingsInputEl?.focus({ preventScroll: true });
 				return;
 			}
@@ -9282,6 +10145,7 @@
 		}
 		const trigger = activeFocusedElement();
 		cancelNutrition();
+		detailReturnDialog = '';
 		const nextDate = initialDate || resolveDefaultPlannerDate();
 		resetMealDialogState();
 		const next = beginPlanRecipe(selectedId, current, servings, nextDate);
@@ -9471,6 +10335,7 @@
 		if (!requireActiveHouseholdSession()) return;
 		const trigger = activeFocusedElement();
 		cancelNutrition();
+		detailReturnDialog = '';
 		const normalizedServings = isValidServings(servings)
 			? servings
 			: Math.min(MAX_SERVINGS, Math.max(1, Math.round(recipe.servings || 1)));
@@ -9619,7 +10484,13 @@
 		const cookUndoSnapshot = captureCookUndoSnapshot(beforeCook, kitchen, mealToComplete?.id);
 		pruneEditingShoppingState();
 		const retired = countRetiredIds(customizedBefore, kitchen.shopping);
-		cookingSteps[sessionKeyForRecipe(recipeId)] = [];
+		const cookSessionKey = sessionKeyForRecipe(recipeId);
+		const previousCookSession = cloneCookingSession(cookingSessions[cookSessionKey]);
+		const previousCookSteps = cookingSteps[cookSessionKey]
+			? [...cookingSteps[cookSessionKey]]
+			: undefined;
+		removeCookingSessionEntry(cookSessionKey);
+		cookingSteps[cookSessionKey] = [];
 		resetMealDialogState();
 		openModal('');
 		const recipe = recipesById.get(recipeId);
@@ -9631,10 +10502,14 @@
 					? selectedMealId
 					: null;
 			selectedMealServings = targetServings;
+			selectedDetailHasCustomServings = false;
+			selectedDetailNutritionMode = 'serving';
+			selectedDetailScrollTop = 0;
+			selectedDetailResumeFocusTarget = null;
 			selectedDetailTab = 'recipe';
 			selectedId = recipe.id;
 		} else {
-			openRecipeDetail(null);
+			openRecipeDetail(null, undefined, 'recipe', undefined, { skipSnapshot: true });
 		}
 		notify(
 			recipe
@@ -9647,6 +10522,18 @@
 							kitchen = restored;
 							syncTrackedScopesFromKitchen(restored);
 							pruneEditingShoppingState();
+							if (sessionKeyForRecipe(recipeId) === cookSessionKey) {
+								if (previousCookSession) {
+									setCookingSessionEntry(cookSessionKey, cloneCookingSession(previousCookSession)!);
+								} else {
+									removeCookingSessionEntry(cookSessionKey);
+								}
+								if (previousCookSteps) {
+									cookingSteps[cookSessionKey] = [...previousCookSteps];
+								} else {
+									delete cookingSteps[cookSessionKey];
+								}
+							}
 						} else {
 							notify(KITCHEN_CHANGED_MESSAGE);
 						}
@@ -9705,6 +10592,126 @@
 			}
 		}
 	}
+	async function restockExpiredPantryItemsHandler(selectedIds?: string[]) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		const now = currentCalendarNow();
+		const previousVisibleIds = page === 'pantry' ? visiblePantry.map((entry) => entry.id) : [];
+		const targetId =
+			selectedIds?.[0] ??
+			kitchen.pantry.find(
+				(item) =>
+					previousVisibleIds.includes(item.id) &&
+					Number.isFinite(item.quantity) &&
+					item.quantity > 0 &&
+					expiryStatus(item.expires, now) === 'expired'
+			)?.id ??
+			'';
+		const applied = applyPantryShoppingMutation({
+			refreshScopes: true,
+			mutate: (previous) => {
+				const result = restockExpiredPantryItems(
+					previous.pantry,
+					previous.shopping,
+					selectedIds,
+					undefined,
+					now
+				);
+				if (!result.restockedCount) return null;
+				const singleName =
+					selectedIds?.length === 1
+						? previous.pantry.find((item) => item.id === selectedIds[0])?.name
+						: undefined;
+				const message = singleName
+					? result.addedCount
+						? `Discarded ${singleName} and added to your shopping list.`
+						: `Discarded ${singleName}; already on your shopping list.`
+					: result.addedCount
+						? `Discarded ${result.restockedCount} expired item${result.restockedCount === 1 ? '' : 's'} and added ${result.addedCount} to your shopping list.`
+						: `Discarded ${result.restockedCount} expired item${result.restockedCount === 1 ? '' : 's'}; already covered.`;
+				return { pantry: result.pantry, shopping: result.shopping, message };
+			},
+			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+		});
+		if (!applied) return;
+		if (page === 'pantry') {
+			const survivingIds = sortPantryItems(
+				filterPantryItems(
+					kitchen.pantry,
+					{
+						query: pantryQuery,
+						category: pantryCategory,
+						expiry: pantryFilter,
+						stock: pantryStock
+					},
+					now
+				),
+				pantrySort
+			).map((entry) => entry.id);
+			if (!survivingIds.length) announcePantryFilter();
+			const nextRowId = resolveNextSurvivingRowId(previousVisibleIds, targetId, survivingIds);
+			await tick();
+			const doc = activeFocusDoc();
+			if (selectedIds?.length || hasLostFocus(doc)) {
+				focusFirstMatching(pantryFocusSelectors(nextRowId, 'restock'), doc);
+			}
+		}
+	}
+	async function discardExpiredPantryItemsHandler(selectedIds?: string[]) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		const now = currentCalendarNow();
+		const previousVisibleIds = page === 'pantry' ? visiblePantry.map((entry) => entry.id) : [];
+		const targetId =
+			selectedIds?.[0] ??
+			kitchen.pantry.find(
+				(item) =>
+					previousVisibleIds.includes(item.id) &&
+					Number.isFinite(item.quantity) &&
+					item.quantity > 0 &&
+					expiryStatus(item.expires, now) === 'expired'
+			)?.id ??
+			'';
+		const applied = applyPantryShoppingMutation({
+			refreshScopes: true,
+			mutate: (previous) => {
+				const result = discardExpiredPantryItems(previous.pantry, selectedIds, now);
+				if (!result.discardedCount) return null;
+				const singleName =
+					selectedIds?.length === 1
+						? previous.pantry.find((item) => item.id === selectedIds[0])?.name
+						: undefined;
+				const message = singleName
+					? `Discarded expired ${singleName}.`
+					: `Discarded ${result.discardedCount} expired item${result.discardedCount === 1 ? '' : 's'}.`;
+				return { pantry: result.pantry, shopping: previous.shopping, message };
+			},
+			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+		});
+		if (!applied) return;
+		if (page === 'pantry') {
+			const survivingIds = sortPantryItems(
+				filterPantryItems(
+					kitchen.pantry,
+					{
+						query: pantryQuery,
+						category: pantryCategory,
+						expiry: pantryFilter,
+						stock: pantryStock
+					},
+					now
+				),
+				pantrySort
+			).map((entry) => entry.id);
+			if (!survivingIds.length) announcePantryFilter();
+			const nextRowId = resolveNextSurvivingRowId(previousVisibleIds, targetId, survivingIds);
+			await tick();
+			const doc = activeFocusDoc();
+			if (selectedIds?.length || hasLostFocus(doc)) {
+				focusFirstMatching(pantryFocusSelectors(nextRowId, 'edit'), doc);
+			}
+		}
+	}
 	function useFirstIngredients(items: AppState['pantry']) {
 		commitInlineEdits();
 		const targetIds = new Set(items.map((item) => item.id));
@@ -9720,6 +10727,7 @@
 		if (!targets.length) return;
 		const names = targets.map((item) => item.name.trim());
 		prompt = buildUseFirstPrompt(names);
+		if (generatedBatch.reviewing) generatedBatch.reviewing = false;
 		priorityPantryIds = targets.map((item) => item.id);
 		query = '';
 		selectedTags = [];
@@ -9735,6 +10743,7 @@
 			.filter((item) => isStockedPantryLot(item) && item.name.trim())
 			.map((item) => item.name.trim());
 		prompt = buildCookFromPantryPrompt(stockedNames);
+		if (generatedBatch.reviewing) generatedBatch.reviewing = false;
 		priorityPantryIds = [];
 		query = '';
 		selectedTags = [];
@@ -10101,6 +11110,8 @@
 					statusStore.reset();
 					options?.beforeClearContext?.();
 					kitchenSync?.clearContext();
+					abortCoverRestore(true);
+					void clearCachedCovers();
 					voiceController.clearSession(false);
 					voiceController.resetShoppingDraft();
 					pantryInput = '';
@@ -10129,6 +11140,7 @@
 					rosterApplied = true;
 				},
 				adoptBundledTransition: ({ user: nextUser, state, etag }) => {
+					abortCoverRestore(true);
 					user = nextUser;
 					clearSessionExpired();
 					syncEditable = false;
@@ -10299,7 +11311,19 @@
 			const updated = applyNutritionRefresh(kitchen.recipes, targetId, requested, parsed);
 			if (!updated) return;
 			if (updated.applied) {
-				pendingNutrition = { recipeId: targetId, nutrition: parsed };
+				const requestedSnapshot: NutritionRefreshSnapshot = {
+					servings: requested.servings,
+					ingredients: requested.ingredients.map((item) => ({ ...item })),
+					nutrition: { ...requested.nutrition },
+					...(requested.nutritionStale !== undefined
+						? { nutritionStale: requested.nutritionStale }
+						: {})
+				};
+				pendingNutrition = {
+					recipeId: targetId,
+					nutrition: parsed,
+					requested: requestedSnapshot
+				};
 				if (pendingAIContinuation?.kind === 'nutrition') pendingAIContinuation = null;
 			} else {
 				if (updated.recipes !== kitchen.recipes) kitchen.recipes = updated.recipes;
@@ -10328,13 +11352,27 @@
 		pendingNutrition = null;
 	}
 	function applyStagedNutrition() {
+		if (!requireActiveHouseholdSession()) return;
 		if (!pendingNutrition) return;
-		const { recipeId, nutrition } = $state.snapshot(pendingNutrition);
+		const { recipeId, nutrition, requested } = $state.snapshot(pendingNutrition);
 		let applied: ReturnType<typeof applyApprovedNutrition>;
 		try {
-			applied = applyApprovedNutrition($state.snapshot(kitchen), recipeId, nutrition);
+			applied = applyApprovedNutrition($state.snapshot(kitchen), recipeId, nutrition, requested);
 		} catch (e) {
-			notify((e as Error).message);
+			const staleError = e as Error & {
+				reason?: 'quantities-changed' | 'nutrition-changed';
+				nextRecipes?: Recipe[];
+			};
+			if (staleError.reason) {
+				pendingNutrition = null;
+				if (staleError.reason === 'quantities-changed' && staleError.nextRecipes) {
+					const liveRecipe = kitchen.recipes.find((item) => item.id === recipeId);
+					if (liveRecipe && liveRecipe.nutritionStale !== true) {
+						kitchen.recipes = staleError.nextRecipes;
+					}
+				}
+			}
+			notify(staleError.message);
 			return;
 		}
 		kitchen.recipes = applied.nextRecipes;
@@ -10349,7 +11387,8 @@
 			if (selectedId === recipeId && kitchen.recipes.some((item) => item.id === recipeId)) {
 				pendingNutrition = {
 					recipeId,
-					nutrition: { ...rolledBack.nutrition }
+					nutrition: { ...rolledBack.nutrition },
+					requested
 				};
 			}
 		});
@@ -10408,6 +11447,9 @@
 		}
 		if (closingModal === 'generate') {
 			const wasGenerating = generateWorkflow.cancel();
+			if (generatedBatch.reviewing) {
+				generatedBatch.reviewing = false;
+			}
 			if (!wasGenerating && generatedBatch.candidates.length === 0) {
 				prompt = '';
 			}
@@ -10712,9 +11754,7 @@
 			void cancelPantryEdit();
 		} else if (page === 'saved' && batchTagMenuOpen) {
 			e.preventDefault?.();
-			batchTagMenuOpen = false;
-			batchTagQuery = '';
-			batchEditTagsButton?.focus({ preventScroll: true });
+			closeBatchTagMenu(true);
 		} else if (page === 'saved' && selectingRecipes && !activeToast?.undo) {
 			e.preventDefault?.();
 			cancelBatchRecipeSelection(true);
@@ -10765,6 +11805,7 @@
 		searchedQuery = '';
 		searchResults = [];
 		hasSearchedOnline = false;
+		detailReturnDialog = '';
 		error = '';
 	}
 	function returnFromImportToSearch() {
@@ -10795,49 +11836,54 @@
 		mobileNav = false;
 		openModal('import');
 	}
-	function openSavedRecipe(recipeId: string) {
+	function openSavedRecipe(
+		recipeId: string,
+		options?: { returnToSearch?: boolean; resetImportSession?: boolean }
+	) {
 		const target = recipesById.get(recipeId);
 		if (!target) return;
-		if (voice.target === 'import') voiceController.stopForInteraction();
+		const resetImport = Boolean(options?.resetImportSession);
+		let replacedImport: ReturnType<typeof replaceImportSessionWithUrl> | null = null;
+		let replacedSession: ImportSession | null = null;
+		let replacedOwner = '';
+		if (resetImport) {
+			voiceController.clearImportAudio();
+			importFromSearch = false;
+			autoStartImport = false;
+			replacedOwner = statusOwner;
+			invalidateImportSessionUndo(importSession);
+			replacedImport = replaceImportSessionWithUrl($state.snapshot(importSession), '', {
+				owner: replacedOwner
+			});
+			importSession = replacedImport.session;
+			replacedSession = importSession;
+			if (replacedImport.previous) {
+				registerImportSessionUndo(replacedSession, replacedImport);
+			}
+		} else if (voice.target === 'import') {
+			voiceController.stopForInteraction();
+		}
 		const returnTarget = modalReturnFocus;
 		resumeDialog = '';
 		error = '';
 		openModal('');
-		void loadModal('recipeDetail');
-		detailBadgeClosing = false;
-		pendingBadgeChipKey = null;
+		openRecipeDetail(target.id, undefined, 'recipe', null);
 		detailReturnFocus = returnTarget;
-		selectedMealServings = undefined;
-		selectedDetailTab = 'recipe';
-		selectedId = target.id;
-	}
-	function importRecipe(url: string) {
-		if (!requireActiveHouseholdSession()) return;
-		if (voice.target === 'import') voiceController.clearImportAudio();
-		voiceController.clearImportAudio();
-		const launchedFromSearch = modal === 'search' || searchResults.length > 0;
-		const replacedOwner = statusOwner;
-		invalidateImportSessionUndo(importSession);
-		const replaced = replaceImportSessionWithUrl($state.snapshot(importSession), url, {
-			owner: replacedOwner
-		});
-		importSession = replaced.session;
-		const replacedSession = importSession;
-		if (replaced.previous) {
-			registerImportSessionUndo(replacedSession, replaced);
-		}
-		openImport(undefined, { fromSearch: launchedFromSearch, autoCapture: true });
-		if (replaced.previous) {
-			notify('Recipe link loaded. Undo to restore your previous import.', () => {
+		detailReturnDialog = options?.returnToSearch && searchResults.length > 0 ? 'search' : '';
+		if (replacedImport?.previous && replacedSession) {
+			const undoReplacement = replacedImport;
+			const expectedSession = replacedSession;
+			const expectedOwner = replacedOwner;
+			notify('Opened saved recipe. Undo to restore your previous import.', () => {
 				if (
-					statusOwner !== replacedOwner ||
-					importSession !== replacedSession ||
+					statusOwner !== expectedOwner ||
+					importSession !== expectedSession ||
 					recipeImport?.hasUnappliedInput?.()
 				) {
 					notify('Your import changed again. Review the current input before continuing.');
 					return;
 				}
-				const rolledBack = replaced.rollback($state.snapshot(importSession), {
+				const rolledBack = undoReplacement.rollback($state.snapshot(importSession), {
 					currentOwner: statusOwner
 				});
 				if (!rolledBack.ok) {
@@ -10847,12 +11893,78 @@
 				voiceController.clearImportAudio();
 				importFromSearch = false;
 				autoStartImport = false;
+				detailReturnDialog = '';
+				cancelNutrition(true);
+				openRecipeDetail(null);
 				importSession = rolledBack.session;
 				resumeDialog = '';
 				error = '';
 				openModal('import');
 			});
 		}
+	}
+	function applyIncomingImportClip(
+		clip: IncomingImportClip,
+		options?: { fromSearch?: boolean; autoCapture?: boolean }
+	) {
+		if (!requireActiveHouseholdSession()) return;
+		if (voice.target === 'import') voiceController.clearImportAudio();
+		voiceController.clearImportAudio();
+		const launchedFromSearch = Boolean(
+			options?.fromSearch && (modal === 'search' || searchResults.length > 0)
+		);
+		const replacedOwner = statusOwner;
+		invalidateImportSessionUndo(importSession);
+		const replaced = replaceImportSessionWithUrl($state.snapshot(importSession), clip.url, {
+			owner: replacedOwner,
+			text: clip.text
+		});
+		importSession = replaced.session;
+		const replacedSession = importSession;
+		if (replaced.previous) {
+			registerImportSessionUndo(replacedSession, replaced);
+		}
+		openImport(undefined, {
+			fromSearch: launchedFromSearch,
+			autoCapture: options?.autoCapture ?? true
+		});
+		if (replaced.previous) {
+			notify(
+				clip.url
+					? 'Recipe link loaded. Undo to restore your previous import.'
+					: 'Recipe loaded. Undo to restore your previous import.',
+				() => {
+					if (
+						statusOwner !== replacedOwner ||
+						importSession !== replacedSession ||
+						recipeImport?.hasUnappliedInput?.()
+					) {
+						notify('Your import changed again. Review the current input before continuing.');
+						return;
+					}
+					const rolledBack = replaced.rollback($state.snapshot(importSession), {
+						currentOwner: statusOwner
+					});
+					if (!rolledBack.ok) {
+						notify('Your import changed again. Review the current input before continuing.');
+						return;
+					}
+					voiceController.clearImportAudio();
+					importFromSearch = false;
+					autoStartImport = false;
+					importSession = rolledBack.session;
+					resumeDialog = '';
+					error = '';
+					openModal('import');
+				}
+			);
+		}
+	}
+	function importRecipe(url: string) {
+		applyIncomingImportClip(
+			{ url, text: '' },
+			{ fromSearch: modal === 'search' || searchResults.length > 0, autoCapture: true }
+		);
 	}
 	function openImportAISettings() {
 		autoStartImport = false;
@@ -10912,13 +12024,17 @@
 			: '';
 		if (targetUrl) {
 			if (!user) {
+				persistSessionImportClip(safeBrowserStorage('sessionStorage'), {
+					url: targetUrl,
+					text: importNotes
+				});
+				resumeDialog = 'import';
 				openAuthentication();
 				notify(
 					managedAuth
 						? 'Sign in through your organization to import recipes.'
 						: 'Create an account or sign in to import recipes.'
 				);
-				resumeDialog = 'import';
 				return null;
 			}
 			const useHost = Boolean(chatGPT.host && !kitchen.preferences.usePersonalAI);
@@ -10959,6 +12075,7 @@
 					signal
 				);
 				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+				clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 				return imported;
 			} catch (err) {
 				if (useHost && isHostAIFallbackError(err)) {
@@ -10998,6 +12115,7 @@
 			const localDraft = parseStructuredRecipeText(trimmedPrompt);
 			if (localDraft) {
 				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+				clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 				return localDraft;
 			}
 		}
@@ -11314,10 +12432,24 @@
 		}
 	}
 	async function uploadStagedCovers(coverIds: string[], prefetchedCovers?: Record<string, string>) {
-		const uniqueIds = Array.from(new Set(coverIds));
-		if (uniqueIds.length === 0) return;
+		const validInputIds = Array.from(new Set(coverIds.filter((id) => isValidCoverId(id))));
+		if (validInputIds.length === 0) return;
 		const activeUser = user ? ($state.snapshot(user) as User) : null;
 		if (!activeUser || sessionExpired || unhydratedReadOnly) return;
+
+		const storage = safeBrowserStorage('localStorage');
+		const enqueued = enqueueCoverUploadIds(storage, activeUser, validInputIds);
+		const missingSet = new Set(enqueued.missingIds);
+		const uniqueIds = Array.from(
+			new Set([
+				...validInputIds,
+				...enqueued.ids.filter((id) => !missingSet.has(id) && !validInputIds.includes(id))
+			])
+		);
+		if (uniqueIds.length === 0) {
+			applyCoverQueueState(enqueued);
+			return;
+		}
 
 		abortCoverRestore(false);
 		const runId = ++coverRestoreRunId;
@@ -11326,7 +12458,9 @@
 		coverRestoreActive = true;
 		coverRestoreTotal = uniqueIds.length;
 		coverRestoreUploaded = 0;
+		coverPendingIds = enqueued.ids;
 		coverRestoreFailedIds = [];
+		coverRestoreMissingIds = enqueued.missingIds;
 		coverRestoreError = '';
 
 		const coverMap: Record<string, string> = { ...(prefetchedCovers ?? {}) };
@@ -11338,8 +12472,13 @@
 		if (controller.signal.aborted || runId !== coverRestoreRunId) return;
 
 		const queue = [...uniqueIds];
+		const succeeded = new Set<string>();
 		const failed: string[] = [];
+		const missing: string[] = [];
+		const failedReasons: Record<string, string> = {};
+		const unavailable: string[] = [];
 		let lastError = '';
+		let hitIdentityMismatch = false;
 		const workerCount = Math.min(3, queue.length);
 
 		const runWorker = async () => {
@@ -11350,8 +12489,13 @@
 				const base64 = coverMap[id];
 				const bytes = base64 ? base64ToBytes(base64) : null;
 				if (!bytes) {
+					missing.push(id);
 					failed.push(id);
-					if (!lastError) lastError = 'Cached cover photo data was unavailable.';
+					if (!lastError) {
+						lastError =
+							'Cached cover photo data was unavailable. Re-import the backup or dismiss this notice.';
+					}
+					unavailable.push(id);
 					continue;
 				}
 				try {
@@ -11362,8 +12506,19 @@
 						signal: controller.signal,
 						fetchImpl: fetch
 					});
-					if (runId === coverRestoreRunId && !controller.signal.aborted) {
+					succeeded.add(id);
+					const nextQueue = removeCoverUploadIds(storage, activeUser, [id]);
+					await deleteCachedCover(id);
+					if (
+						runId === coverRestoreRunId &&
+						!controller.signal.aborted &&
+						user?.id === activeUser.id &&
+						user?.householdId === activeUser.householdId
+					) {
+						coverManifestTracker.markVerified(activeUser.householdId, [id]);
+						void unpinCachedCovers([id]);
 						coverRestoreUploaded += 1;
+						coverPendingIds = nextQueue.ids;
 					}
 				} catch (cause) {
 					if (
@@ -11382,29 +12537,267 @@
 					const code =
 						cause && typeof cause === 'object' ? (cause as { code?: unknown }).code : undefined;
 					if (isIdentityMismatch(status, code)) {
-						handleIdentityMismatch(false);
-						failed.push(id);
+						hitIdentityMismatch = true;
 						lastError = (cause as Error).message || IDENTITY_MISMATCH_MESSAGE;
+						const remainingIds = uniqueIds.filter((candidate) => !succeeded.has(candidate));
+						recordCoverUploadFailure(storage, activeUser, {
+							failedIds: remainingIds,
+							missingIds: missing,
+							error: lastError
+						});
 						controller.abort();
+						handleIdentityMismatch(false, { skipCoverDrain: true });
 						return;
 					}
+					const reason = (cause as Error)?.message || 'Could not upload a cover photo.';
 					failed.push(id);
-					lastError = (cause as Error)?.message || 'Could not upload a cover photo.';
+					failedReasons[id] = reason;
+					lastError = reason;
 				}
 			}
 		};
 
 		await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 		if (runId !== coverRestoreRunId) return;
+		if (unavailable.length > 0) {
+			coverManifestTracker.markUnavailable(activeUser.householdId, unavailable);
+		}
 		coverRestoreActive = false;
 		coverRestoreAbortController = null;
 		coverRestoreFailedIds = failed;
+		coverRestoreFailureReasons = failedReasons;
+		coverRestoreUnavailableIds = coverManifestTracker.getUnavailableIds(activeUser.householdId);
 		coverRestoreError = failed.length > 0 ? lastError : '';
+		const sameOwner = user?.id === activeUser.id && user?.householdId === activeUser.householdId;
+		if (hitIdentityMismatch) {
+			if (sameOwner) {
+				applyCoverQueueState(readCoverUploadQueue(storage, activeUser));
+			}
+			return;
+		}
+		if (failed.length > 0 || missing.length > 0) {
+			const nextQueue = recordCoverUploadFailure(storage, activeUser, {
+				failedIds: failed,
+				missingIds: missing,
+				error: lastError
+			});
+			if (sameOwner) {
+				applyCoverQueueState(nextQueue);
+			}
+			return;
+		}
+		if (sameOwner) {
+			applyCoverQueueState(readCoverUploadQueue(storage, activeUser));
+		}
+	}
+	async function reconcileMissingCovers(options?: {
+		force?: boolean;
+		prefetchedCovers?: Record<string, string>;
+	}) {
+		const activeUser = user ? ($state.snapshot(user) as User) : null;
+		if (
+			!activeUser ||
+			!online ||
+			(typeof navigator !== 'undefined' && !navigator.onLine) ||
+			sessionExpired ||
+			unhydratedReadOnly
+		) {
+			return;
+		}
+		const referencedIds = collectReferencedCoverIds(kitchen);
+		const storage = safeBrowserStorage('localStorage');
+		const queuedIds = readCoverUploadQueue(storage, activeUser).ids;
+		const queue = pruneUnreferencedCoverUploadQueue(storage, activeUser, referencedIds);
+		const retainedIds = new Set(queue.ids);
+		const prunedIds = queuedIds.filter((id) => !retainedIds.has(id));
+		if (prunedIds.length > 0) void deletePersistedCachedCovers(prunedIds);
+		applyCoverQueueState(queue);
+		if (referencedIds.length === 0) {
+			coverRestoreFailedIds = [];
+			coverRestoreFailureReasons = {};
+			coverRestoreUnavailableIds = [];
+			coverRestoreError = '';
+			return;
+		}
+		const force = Boolean(options?.force);
+		if (coverRestoreActive && !force && !options?.prefetchedCovers) return;
+		const idsToCheck = coverManifestTracker.getUncheckedIds(activeUser.householdId, referencedIds, {
+			force
+		});
+		if (idsToCheck.length === 0) return;
+
+		const runId = ++coverReconcileRunId;
+		coverReconcileAbortController?.abort();
+		const controller = new AbortController();
+		coverReconcileAbortController = controller;
+
+		let missingIds: string[];
+		try {
+			missingIds = await fetchMissingCoverIds(idsToCheck, {
+				headers: identityHeaders(activeUser),
+				signal: controller.signal,
+				fetchImpl: fetch
+			});
+		} catch (cause) {
+			if (
+				isCoverUploadAbortError(cause) ||
+				controller.signal.aborted ||
+				runId !== coverReconcileRunId
+			) {
+				return;
+			}
+			const status =
+				cause &&
+				typeof cause === 'object' &&
+				typeof (cause as { status?: unknown }).status === 'number'
+					? (cause as { status: number }).status
+					: 0;
+			const code =
+				cause && typeof cause === 'object' ? (cause as { code?: unknown }).code : undefined;
+			if (isIdentityMismatch(status, code)) {
+				handleIdentityMismatch(false);
+				return;
+			}
+			handleSessionExpiryFailure(
+				status,
+				{ code, error: (cause as Error)?.message },
+				(cause as Error)?.message
+			);
+			return;
+		} finally {
+			if (coverReconcileAbortController === controller) {
+				coverReconcileAbortController = null;
+			}
+		}
+
+		if (
+			runId !== coverReconcileRunId ||
+			!user ||
+			user.id !== activeUser.id ||
+			user.householdId !== activeUser.householdId
+		) {
+			return;
+		}
+
+		const missingSet = new Set(missingIds);
+		const presentIds = idsToCheck.filter((id) => !missingSet.has(id));
+		const stillMissingIds = missingIds.filter((id) => !presentIds.includes(id));
+		if (stillMissingIds.length > 0) {
+			coverManifestTracker.markMissing(activeUser.householdId, stillMissingIds);
+		}
+		if (presentIds.length > 0) {
+			coverManifestTracker.markVerified(activeUser.householdId, presentIds);
+			void unpinCachedCovers(presentIds);
+			const queueBeforeReconcile = readCoverUploadQueue(
+				safeBrowserStorage('localStorage'),
+				activeUser
+			);
+			const queuedPresentIds = presentIds.filter((id) => queueBeforeReconcile.ids.includes(id));
+			if (queuedPresentIds.length > 0) {
+				const reconciledQueue = removeCoverUploadIds(
+					safeBrowserStorage('localStorage'),
+					activeUser,
+					queuedPresentIds
+				);
+				applyCoverQueueState(reconciledQueue);
+				void deletePersistedCachedCovers(queuedPresentIds);
+			}
+			const presentSet = new Set(presentIds);
+			if (coverRestoreFailedIds.some((id) => presentSet.has(id))) {
+				const remainingFailed = coverRestoreFailedIds.filter((id) => !presentSet.has(id));
+				const remainingReasons: Record<string, string> = {};
+				for (const id of remainingFailed) {
+					if (coverRestoreFailureReasons[id]) {
+						remainingReasons[id] = coverRestoreFailureReasons[id];
+					}
+				}
+				coverRestoreFailedIds = remainingFailed;
+				coverRestoreFailureReasons = remainingReasons;
+				if (remainingFailed.length === 0) coverRestoreError = '';
+			}
+		}
+
+		if (missingIds.length === 0) {
+			coverRestoreUnavailableIds = coverManifestTracker.getUnavailableIds(activeUser.householdId);
+			return;
+		}
+
+		const coverMap: Record<string, string> = {};
+		if (options?.prefetchedCovers) {
+			for (const id of missingIds) {
+				const value = options.prefetchedCovers[id];
+				if (typeof value === 'string' && value.length > 0) {
+					coverMap[id] = value;
+				}
+			}
+		}
+		const missingFromPrefetch = missingIds.filter((id) => !coverMap[id]);
+		if (missingFromPrefetch.length > 0) {
+			const cached = await getCachedCovers(missingFromPrefetch);
+			Object.assign(coverMap, cached);
+		}
+		if (
+			runId !== coverReconcileRunId ||
+			!user ||
+			user.id !== activeUser.id ||
+			user.householdId !== activeUser.householdId
+		) {
+			return;
+		}
+
+		const uploadableIds: string[] = [];
+		const unavailableIds: string[] = [];
+		for (const id of missingIds) {
+			if (coverMap[id]) {
+				uploadableIds.push(id);
+			} else {
+				unavailableIds.push(id);
+			}
+		}
+
+		if (unavailableIds.length > 0) {
+			coverManifestTracker.markUnavailable(activeUser.householdId, unavailableIds);
+			const queueWithUnavailable = recordCoverUploadFailure(storage, activeUser, {
+				failedIds: [],
+				missingIds: unavailableIds,
+				error: UNAVAILABLE_LOCAL_COVER_REASON
+			});
+			applyCoverQueueState(queueWithUnavailable);
+		}
+		coverRestoreUnavailableIds = coverManifestTracker.getUnavailableIds(activeUser.householdId);
+
+		if (uploadableIds.length > 0) {
+			await uploadStagedCovers(uploadableIds, coverMap);
+		}
 	}
 	function retryMissingCovers() {
-		if (coverRestoreActive || coverRestoreFailedIds.length === 0) return;
+		if (coverRestoreActive) return;
+		const missingSet = new Set(coverRestoreMissingIds);
+		const failedIds = coverRestoreFailedIds.filter((id) => !missingSet.has(id));
+		const idsToRetry =
+			failedIds.length > 0 ? failedIds : coverPendingIds.filter((id) => !missingSet.has(id));
+		if (idsToRetry.length === 0) return;
 		if (!requireActiveHouseholdSession()) return;
-		void uploadStagedCovers([...coverRestoreFailedIds]);
+		void uploadStagedCovers(idsToRetry);
+	}
+	function dismissMissingCovers() {
+		if (coverRestoreActive || coverRestoreMissingIds.length === 0 || !user) return;
+		const nextQueue = removeCoverUploadIds(
+			safeBrowserStorage('localStorage'),
+			user,
+			coverRestoreMissingIds
+		);
+		coverManifestTracker.clearUnavailable(user.householdId, coverRestoreMissingIds);
+		void deletePersistedCachedCovers(coverRestoreMissingIds);
+		applyCoverQueueState(nextQueue);
+		if (!requireActiveHouseholdSession()) return;
+		if (coverRestoreFailedIds.length > 0) {
+			void uploadStagedCovers([...coverRestoreFailedIds]);
+			return;
+		}
+		if (coverSyncIssues.some((issue) => issue.retryable)) {
+			void reconcileMissingCovers({ force: true });
+		}
 	}
 	function applyValidatedBackupImport(
 		mode: KitchenBackupImportMode,
@@ -11438,21 +12831,49 @@
 		}
 		pendingBackupReplace = null;
 		backupImportError = '';
-		abortCoverRestore(true);
+		abortCoverRestore(false);
 		const stagedCovers: Record<string, string> = {};
 		if (parsedBackup.covers) {
 			for (const id of collectReferencedCoverIds(prepared.state)) {
 				const base64 = parsedBackup.covers[id];
-				if (typeof base64 === 'string' && base64.length > 0) {
+				if (isValidCoverId(id) && typeof base64 === 'string' && base64.length > 0) {
 					stagedCovers[id] = base64;
 				}
 			}
 		}
 		const stagedCoverIds = Object.keys(stagedCovers);
-		if (stagedCoverIds.length > 0) {
-			void putCachedCovers(stagedCovers);
+		const isGuestBackupStaging = !user && !managedAuth;
+		const previouslyQueuedCoverIds = user ? readCoverUploadQueue(storage, user).ids : [];
+		let newlyQueuedCoverIds: string[] = [];
+		if (user) {
+			if (mode === 'replace') {
+				const pruned = pruneUnreferencedCoverUploadQueue(
+					storage,
+					user,
+					collectReferencedCoverIds(prepared.state)
+				);
+				const retained = new Set(pruned.ids);
+				void deletePersistedCachedCovers(
+					previouslyQueuedCoverIds.filter((id) => !retained.has(id))
+				);
+			}
+			if (stagedCoverIds.length > 0) {
+				const queue = enqueueCoverUploadIds(storage, user, stagedCoverIds);
+				applyCoverQueueState(queue);
+				const previous = new Set(previouslyQueuedCoverIds);
+				newlyQueuedCoverIds = stagedCoverIds.filter((id) => !previous.has(id));
+			} else {
+				hydrateCoverQueueForUser(user);
+			}
 		}
-		replaceKitchen(prepared.state);
+		if (stagedCoverIds.length > 0) {
+			if (user) coverManifestTracker.clearUnavailable(user.householdId, stagedCoverIds);
+			void putCachedCovers(stagedCovers, {
+				persist: Boolean(user) || isGuestBackupStaging,
+				pinnedUntil: Date.now() + STAGED_COVER_PIN_MS
+			});
+		}
+		replaceKitchen(structuredClone(prepared.state));
 		resetPantryFilters();
 		shoppingFilter = resolveShoppingFilter(prepared.state.shopping, shoppingFilter);
 		shoppingSourceFilter = resolveShoppingSourceFilter(
@@ -11468,19 +12889,22 @@
 		}
 		persistImportedKitchenNow();
 		if (
-			stagedCoverIds.length > 0 &&
 			user &&
 			online &&
 			(typeof navigator === 'undefined' || navigator.onLine) &&
 			!sessionExpired &&
 			!unhydratedReadOnly
 		) {
-			void uploadStagedCovers(stagedCoverIds, stagedCovers);
+			if (stagedCoverIds.length > 0) {
+				void uploadStagedCovers(stagedCoverIds, stagedCovers);
+			} else {
+				void reconcileMissingCovers();
+			}
 		}
-		const appliedKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+		const appliedKitchen = prepared.state;
 		notify(prepared.summary, () => {
 			if (!requireActiveHouseholdSession()) return;
-			abortCoverRestore(true);
+			abortCoverRestore(true, { clearCache: Boolean(user) });
 			commitInlineEdits();
 			clearEditingShoppingState();
 			pantryDraft = null;
@@ -11503,6 +12927,26 @@
 				showStarter = true;
 				if (previousStartedFlag === null) storage?.removeItem('flavorithm-started');
 				else storage?.setItem('flavorithm-started', previousStartedFlag);
+			}
+			if (user) {
+				const undoStorage = safeBrowserStorage('localStorage');
+				const queuedBeforeUndo = readCoverUploadQueue(undoStorage, user).ids;
+				if (newlyQueuedCoverIds.length > 0) {
+					removeCoverUploadIds(undoStorage, user, newlyQueuedCoverIds);
+					void deletePersistedCachedCovers(newlyQueuedCoverIds);
+				}
+				coverRestoreTotal = 0;
+				coverRestoreUploaded = 0;
+				const revertedQueue = pruneUnreferencedCoverUploadQueue(
+					undoStorage,
+					user,
+					collectReferencedCoverIds(reverted)
+				);
+				const retained = new Set(revertedQueue.ids);
+				void deletePersistedCachedCovers(queuedBeforeUndo.filter((id) => !retained.has(id)));
+				applyCoverQueueState(revertedQueue);
+			} else {
+				abortCoverRestore(true);
 			}
 			persistImportedKitchenNow();
 			backupImportNotice = '';
@@ -11558,17 +13002,6 @@
 				return;
 			}
 			const filename = file.name || 'flavorithm-kitchen.json';
-			const precheck = prepareKitchenBackupImport({
-				mode: 'replace',
-				currentState: sanitizeKitchenState($state.snapshot(kitchen) as AppState),
-				backupState: loaded.backup.state,
-				detachedHouseholds: loaded.backup.detachedHouseholds,
-				filename
-			});
-			if (!precheck.ok) {
-				backupImportError = precheck.error;
-				return;
-			}
 			const permissionError = await verifyReplaceHouseholdPermission();
 			if (permissionError) {
 				backupImportError = permissionError;
@@ -11661,6 +13094,7 @@
 					// Ignore blocked browser storage when clearing account keys.
 				}
 			}
+			clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 			restoreGuestSession();
 			confirmingInviteId = '';
 			stagedScanFile = null;
@@ -12172,21 +13606,13 @@
 				activeRecipeCompletedSteps={activeButlerRecipe
 					? (cookingSteps[sessionKeyForRecipe(activeButlerRecipe.id)] ?? [])
 					: undefined}
+				activeMealSummary={activeButlerMealSummary}
 				onreturn={() => {
 					if (butlerChat?.close) void butlerChat.close();
 					else closeBasilFallback();
 				}}
 				onclearcontext={clearPinnedButlerRecipe}
-				onopenrecipe={(recipeId) => {
-					const recipe = recipesById.get(recipeId);
-					if (!recipe) return;
-					clearPinnedButlerRecipe();
-					butlerOpen = false;
-					generateWorkflow.cancel();
-					searchWorkflow.cancel();
-					openModal('');
-					openRecipeDetail(recipe.id);
-				}}
+				onopenrecipe={openAppliedButlerRecipe}
 				onclose={restorePinnedButlerRecipe}
 				owner={`${user?.id ?? 'guest'}:${user?.householdId ?? ''}`}
 				request={askButler}
@@ -12425,6 +13851,45 @@
 				</div>
 			</header>
 			<div class="main-content">
+				{#if activeCookingBarSession}{@const cookingServings = resolveCookingSessionServings(
+						activeCookingBarSession.session,
+						undefined,
+						activeCookingBarSession.recipe.servings
+					)}{@const totalSteps = activeCookingBarSession.recipe.steps.length}{@const doneSteps =
+						activeCookingBarSession.session.completedSteps.length}
+					<div
+						class="cooking-resume-bar"
+						role="region"
+						aria-label="Active cooking session"
+						in:revealMotion
+					>
+						<div class="cooking-resume-copy">
+							<span class="cooking-resume-title"
+								><strong>Cooking</strong> · {activeCookingBarSession.recipe.title}</span
+							>
+							<span class="cooking-resume-meta"
+								>{cookingServings}
+								{cookingServings === 1 ? 'serving' : 'servings'}{#if totalSteps > 0}{' '}· {doneSteps}/{totalSteps}
+									{totalSteps === 1 ? 'step' : 'steps'}{/if}</span
+							>
+						</div>
+						<div class="cooking-resume-actions">
+							<button
+								type="button"
+								class="primary cooking-resume-button"
+								onclick={() => resumeCookingSession(activeCookingBarSession!)}>Resume</button
+							><button
+								type="button"
+								class="secondary cooking-dismiss-button"
+								aria-label={prefixSafeLabel(
+									'Dismiss',
+									`active cooking session for ${normalizeLabelPart(activeCookingBarSession.recipe.title) || 'recipe'}`
+								)}
+								use:focusHandoff={{ fallback: '#kitchen-content' }}
+								onclick={() => dismissCookingSession(activeCookingBarSession!)}>Dismiss</button
+							>
+						</div>
+					</div>{/if}
 				{#if user}<SyncStatus
 						sessionExpired={householdLocked}
 						{kitchen}
@@ -12442,7 +13907,10 @@
 								: '')}
 						quarantined={quarantinedSync}
 						{detachedRecovery}
+						{detachedRecoveryEntries}
 						{discardRecovery}
+						coverPendingCount={coverPendingIds.length}
+						{dismissMissingCovers}
 						syncNow={() => {
 							void syncKitchenNow();
 						}}
@@ -12453,6 +13921,10 @@
 							void retrySync(choice, reviewedEtag);
 						}}
 						exportPending={exportPendingChanges}
+						coverSyncActive={coverRestoreActive}
+						coverSyncUploaded={coverRestoreUploaded}
+						coverSyncTotal={coverRestoreTotal}
+						coverIssues={coverSyncIssues}
 					/>{/if}
 				{#if showStarter && hasSampleRecords}<div class="starter-note">
 						<span><Sparkles size={14} /> Sample kitchen</span><button
@@ -12884,15 +14356,33 @@
 											? `${selectedBatchCount} saved ${selectedBatchCount === 1 ? 'recipe' : 'recipes'} selected`
 											: 'Select saved recipes below to edit tags in batch'}</strong
 									>
+									{#if hiddenSelectedBatchCount > 0}<span class="batch-hidden-note"
+											>· {hiddenSelectedBatchCount} hidden by filters</span
+										>{/if}
 								</div>
 								<div class="batch-recipe-actions">
+									{#if hiddenSelectedBatchCount > 0}<button
+											type="button"
+											class="text-button batch-drop-hidden"
+											use:focusHandoff={{
+												within: '.batch-recipe-actions',
+												target: '.batch-edit-tags-button',
+												fallback: '.batch-cancel-selection'
+											}}
+											onclick={dropHiddenBatchRecipes}>Drop hidden</button
+										>{/if}
 									{#if recipes.length > 0 && recipes.some((item) => item.saved && !selectedBatchRecipeIds[item.id])}<button
 											type="button"
 											class="text-button batch-select-visible"
+											use:focusHandoff={{
+												within: '.batch-recipe-actions',
+												target: '.batch-edit-tags-button',
+												fallback: '.batch-cancel-selection'
+											}}
 											onclick={selectAllVisibleSavedRecipes}
 											>Select visible ({recipes.filter((item) => item.saved).length})</button
 										>{/if}
-									<div class="batch-tag-menu-anchor">
+									<div class="batch-tag-menu-anchor" bind:this={batchTagMenuAnchor}>
 										<button
 											bind:this={batchEditTagsButton}
 											type="button"
@@ -12902,7 +14392,11 @@
 											aria-expanded={batchTagMenuOpen}
 											aria-controls={batchTagMenuOpen ? 'batch-tag-popover' : undefined}
 											onclick={() => void openOrToggleBatchTagMenu()}
-											><Tag size={15} aria-hidden="true" />Edit tags</button
+											><Tag size={15} aria-hidden="true" />Edit tags{#if batchPendingEditCount > 0}<span
+													class="batch-pending-badge"
+													aria-label={`${batchPendingEditCount} pending ${batchPendingEditCount === 1 ? 'change' : 'changes'}`}
+													>{batchPendingEditCount}</span
+												>{/if}</button
 										>
 										{#if batchTagMenuOpen && selectedBatchCount > 0}<div
 												id="batch-tag-popover"
@@ -12910,8 +14404,18 @@
 												role="region"
 												aria-label="Batch edit tags"
 											>
+												<div class="batch-tag-popover-header">
+													<span class="batch-tag-popover-title">Edit tags</span>
+													<button
+														type="button"
+														class="icon-button batch-tag-popover-close"
+														aria-label="Close batch tag editor"
+														onclick={() => closeBatchTagMenu(true)}
+														><X size={18} aria-hidden="true" /></button
+													>
+												</div>
 												<label class="visually-hidden" for="batch-tag-search"
-													>Search or add canonical tag</label
+													>Search or add tags</label
 												>
 												<div class="batch-tag-search-box">
 													<Search size={15} aria-hidden="true" /><input
@@ -12920,7 +14424,7 @@
 														type="text"
 														maxlength={MAX_RECIPE_TAG_LENGTH}
 														bind:value={batchTagQuery}
-														placeholder="Search or add canonical tag…"
+														placeholder="Search household tags or type a new tag…"
 														onkeydown={handleBatchTagQueryKeydown}
 													/>
 												</div>
@@ -12960,13 +14464,53 @@
 													</div>{:else if !batchNewTagCandidate}<p class="muted batch-tag-empty">
 														Type a tag name above to add a tag.
 													</p>{/if}
+												{#if batchPendingChanges.hasChanges}<div class="batch-pending-row">
+														<span class="batch-pending-summary"
+															>{batchPendingEditCount} pending {batchPendingEditCount === 1
+																? 'change'
+																: 'changes'}</span
+														>
+														<button
+															type="button"
+															class="text-button batch-clear-changes"
+															use:focusHandoff={{
+																within: '#batch-tag-popover',
+																target: '#batch-tag-search',
+																fallback: '.batch-tag-chip'
+															}}
+															onclick={clearBatchTagDraftChanges}>Clear changes</button
+														>
+													</div>{/if}
+												{#if batchTagCapPreview.cappedRecipeCount > 0}<p
+														class="batch-tag-cap-notice"
+														role="status"
+													>
+														{batchTagCapPreview.cappedRecipeCount} selected
+														{batchTagCapPreview.cappedRecipeCount === 1
+															? 'recipe will hit'
+															: 'recipes will hit'} the {MAX_RECIPE_UI_TAGS}-tag limit —
+														{batchTagCapPreview.skippedTagCount}
+														{batchTagCapPreview.skippedTagCount === 1
+															? 'tag addition'
+															: 'tag additions'} will be skipped.
+													</p>{:else if batchAlreadyAtCapCount > 0}<p
+														class="batch-tag-cap-notice"
+														role="status"
+													>
+														{batchAlreadyAtCapCount} selected
+														{batchAlreadyAtCapCount === 1 ? 'recipe is' : 'recipes are'} at the {MAX_RECIPE_UI_TAGS}-tag
+														limit.
+													</p>{/if}
 												<button
 													type="button"
 													class="primary batch-apply-tags"
 													disabled={!batchPendingChanges.hasChanges}
 													onclick={applyBatchTagDraft}
 													>Apply to {selectedBatchCount}
-													{selectedBatchCount === 1 ? 'recipe' : 'recipes'}</button
+													{selectedBatchCount === 1
+														? 'recipe'
+														: 'recipes'}{#if hiddenSelectedBatchCount > 0}{' '}({hiddenSelectedBatchCount}
+														hidden){/if}</button
 												>
 											</div>{/if}
 									</div>
@@ -13184,6 +14728,8 @@
 						onAnnounceFilter={announcePantryFilter}
 						onAddIngredients={() => openModal('pantry')}
 						onRestock={restockPantryItems}
+						onRestockExpired={restockExpiredPantryItemsHandler}
+						onDiscardExpired={discardExpiredPantryItemsHandler}
 						onRemoveItem={removePantryItem}
 						onClearDepleted={clearDepletedPantryItems}
 						onFreshKitchen={freshKitchen}
@@ -13195,6 +14741,8 @@
 						onStartEdit={startPantryEdit}
 						onSaveEdit={savePantryEdit}
 						onCancelEdit={cancelPantryEdit}
+						onAdjustQuantity={adjustPantryQuantity}
+						onToggleStock={togglePantryStock}
 					/>
 				{:else if page === 'planner'}
 					{@const todayKey = dateKey(new Date())}
@@ -13779,6 +15327,10 @@
 				{householdTags}
 				onUpdateTags={(nextTags) => updateRecipeTagsInline(selected!, nextTags)}
 				initialServings={selectedMealServings ?? selected.servings}
+				hasCustomServings={selectedDetailHasCustomServings}
+				initialNutritionMode={selectedDetailNutritionMode}
+				initialScrollTop={selectedDetailScrollTop}
+				resumeFocusTarget={selectedDetailResumeFocusTarget}
 				scheduledMeal={selectedMealDetail}
 				onreopen={selectedMeal && canReopenMeal(selectedMeal)
 					? () => reopenCookedMeal(selectedMeal!)
@@ -13791,6 +15343,13 @@
 					() => cookingSteps[cookingSessionKey] ?? [],
 					(steps) => {
 						cookingSteps[cookingSessionKey] = steps;
+						if (cookingSessions[cookingSessionKey]) {
+							setCookingSessionEntry(cookingSessionKey, {
+								...cookingSessions[cookingSessionKey],
+								completedSteps: [...steps],
+								updatedAt: Date.now()
+							});
+						}
 					}
 				}
 				close={closeRecipeDetail}
@@ -13944,7 +15503,7 @@
 					{scanBusy}
 					{householdTags}
 					{savedRecipes}
-					{openSavedRecipe}
+					openSavedRecipe={(recipeId) => openSavedRecipe(recipeId, { resetImportSession: true })}
 					signedIn={Boolean(user)}
 					canUploadCover={Boolean(user) && online}
 					close={closeDialog}
@@ -13955,6 +15514,7 @@
 					onbacktosearch={importFromSearch && searchResults.length > 0
 						? returnFromImportToSearch
 						: undefined}
+					onclearclip={() => clearSessionImportClip(safeBrowserStorage('sessionStorage'))}
 				/>{:else}<span class="dialog-spark">✳</span>
 				<h2 id="recipe-import-title">Import recipe</h2>
 				{@render lazyStatus(
@@ -14449,7 +16009,11 @@
 					</div>
 					<div class="generated-candidates">
 						{#each generatedBatch.candidates as candidate, index (candidate.id)}{@const checkboxId = `generated-recipe-${index}`}{@const checked =
-								generatedBatch.selectedIds.includes(candidate.id)}
+								generatedBatch.selectedIds.includes(candidate.id)}{@const conflict =
+								evaluateRecipeConflicts(
+									candidate,
+									generatedBatch.preferences ?? kitchen.preferences
+								)}{@const zeroNutrition = hasZeroNutrition(candidate.nutrition)}
 							<article class="generated-candidate" class:unselected={!checked}>
 								<div class="generated-candidate-top">
 									<div>
@@ -14477,10 +16041,46 @@
 										/><span>{checked ? 'Selected' : 'Select'}</span></label
 									>
 								</div>
+								{#if conflict.hasConflict}<div
+										class="conflict-banner"
+										role="region"
+										aria-label="Dietary and allergen guidance"
+									>
+										<div class="conflict-banner-header">
+											<span class="conflict-banner-badge">{conflict.badge}</span>
+											<strong>{conflict.summary}</strong>
+										</div>
+										<p>
+											Checks ingredients and tags only — recipe steps and notes are not scanned.
+											Culinary guidance only, not medical certification (especially for imported or
+											AI-generated recipes); always verify every ingredient, substitution, and
+											package label before cooking.
+										</p>
+									</div>{/if}
 								<div class="detail-meta">
-									<span><Clock size={15} aria-hidden="true" />{candidate.time} min</span><span
+									{#each recipeDetailTimeBadges(candidate) as badge}<span
+											><Clock size={15} aria-hidden="true" />{badge}</span
+										>{/each}<span
 										><Users size={15} aria-hidden="true" />{candidate.servings} servings</span
 									>
+								</div>
+								<div
+									class="generated-nutrition-bar"
+									class:is-zero={zeroNutrition}
+									aria-label="Per-serving nutrition estimate"
+								>
+									{#if zeroNutrition}
+										<span class="generated-nutrition-label">Nutrition not estimated</span>
+										<span class="generated-nutrition-values"
+											>All per-serving values are 0 — refresh after saving</span
+										>
+									{:else}
+										<span class="generated-nutrition-label">Est. per serving</span>
+										<span class="generated-nutrition-values"
+											>{candidate.nutrition.calories} kcal · {candidate.nutrition.protein}g protein
+											· {candidate.nutrition.carbs}g carbs · {candidate.nutrition.fat}g fat</span
+										>
+									{/if}
 								</div>
 								{#if candidate.tags.length}<ul class="recipe-tags">
 										{#each candidate.tags as tag}<li class="recipe-badge">{tag}</li>{/each}
@@ -14488,18 +16088,41 @@
 								<div class="generated-candidate-columns">
 									<div>
 										<h4>Ingredients</h4>
-										<ul class="generated-ingredients">
-											{#each candidate.ingredients as item}<li>
-													<span>{formatRecipeQuantity(item.quantity)} {item.unit}</span>
-													{item.name}
-												</li>{/each}
-										</ul>
+										{#each groupRecipeIngredients(candidate.ingredients) as group}
+											{#if group.heading}<h5 class="generated-section-subheading">
+													{group.heading}
+												</h5>{/if}
+											<ul class="generated-ingredients">
+												{#each group.items as item, itemIdx}{@const idx =
+														group.startIndex + itemIdx}{@const reasons =
+														conflict.ingredientReasons[idx]}
+													<li class:conflict-ingredient={Boolean(reasons)}>
+														<span class="generated-ingredient-qty"
+															>{formatRecipeQuantity(item.quantity)} {item.unit}</span
+														>
+														<div class="generated-ingredient-body">
+															<span class="generated-ingredient-name"
+																>{item.name}{#if reasons?.length}<small
+																		class="ingredient-conflict-tag">{reasons.join(', ')}</small
+																	>{/if}</span
+															>{#if item.note}{' '}<small class="generated-ingredient-note"
+																	>{item.note}</small
+																>{/if}
+														</div>
+													</li>{/each}
+											</ul>
+										{/each}
 									</div>
 									<div>
 										<h4>Steps</h4>
-										<ol class="generated-steps">
-											{#each candidate.steps as step}<li>{step}</li>{/each}
-										</ol>
+										{#each groupRecipeSteps(candidate.steps, candidate.stepSections) as group}
+											{#if group.heading}<h5 class="generated-section-subheading">
+													{group.heading}
+												</h5>{/if}
+											<ol class="generated-steps" start={group.startIndex + 1}>
+												{#each group.steps as entry}<li>{entry.text}</li>{/each}
+											</ol>
+										{/each}
 									</div>
 								</div>
 							</article>{/each}
@@ -14905,13 +16528,21 @@
 						{backupImportError}
 					</p>{/if}
 				{#if pendingBackupReplace}
+					{@const replacePreview = buildBackupReplacePreview(pendingBackupReplace.backup)}
 					<div class="unsynced-exit-confirm backup-replace-confirm" role="alert">
 						<p class="backup-replace-title">
 							Replace your current kitchen with <b>{pendingBackupReplace.filename}</b>?
 						</p>
-						<p class="backup-replace-summary">
-							{formatBackupReplacePreview(pendingBackupReplace.backup)}
-						</p>
+						<div class="backup-replace-preview">
+							<p class="backup-replace-summary">
+								{replacePreview.primarySummary}
+							</p>
+							{#if replacePreview.detachedSummary}
+								<p class="backup-replace-detached">
+									{replacePreview.detachedSummary}
+								</p>
+							{/if}
+						</div>
 						<p class="backup-replace-warning">
 							Existing recipes, cover photos, pantry items, planned meals, shopping items, and
 							preferences will be overwritten. You can undo right after importing.
@@ -14929,34 +16560,6 @@
 								onclick={cancelBackupReplace}>Cancel</button
 							>
 						</div>
-					</div>
-				{/if}
-				{#if coverRestoreActive && coverRestoreTotal > 0}
-					<div class="backup-cover-progress" role="status">
-						<div class="backup-cover-progress-copy">
-							Restoring cover photos ({coverRestoreUploaded} of {coverRestoreTotal})…
-						</div>
-						<progress
-							class="backup-cover-progress-bar"
-							value={coverRestoreUploaded}
-							max={coverRestoreTotal}
-							aria-label="Cover photo restore progress"
-						></progress>
-					</div>
-				{:else if coverRestoreFailedIds.length > 0}
-					<div class="backup-cover-retry" role="alert">
-						<span class="backup-status-copy">
-							<span>
-								{coverRestoreFailedIds.length === 1
-									? '1 cover photo could not be uploaded.'
-									: `${coverRestoreFailedIds.length} cover photos could not be uploaded.`}
-								{#if coverRestoreError}
-									{coverRestoreError}{/if}
-							</span>
-						</span>
-						<button type="button" class="secondary small" onclick={retryMissingCovers}
-							>Retry missing covers</button
-						>
 					</div>
 				{/if}
 				{#if backupImportNotice && $statusStore.toast?.id === backupImportToastId}
@@ -15638,7 +17241,7 @@
 								onpointerenter={() => warmModal('recipeDetail')}
 								onfocusin={() => warmModal('recipeDetail')}
 								onclick={() => {
-									if (!searchBusy) openSavedRecipe(savedMatch.recipe.id);
+									if (!searchBusy) openSavedRecipe(savedMatch.recipe.id, { returnToSearch: true });
 								}}><Bookmark size={16} aria-hidden="true" /> Open saved</button
 							>{:else}<button
 								type="button"
@@ -15669,6 +17272,63 @@
 	</ModalDialog>{/if}
 
 <style>
+	.cooking-resume-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		flex-wrap: nowrap;
+		padding: 8px 12px;
+		margin: 0 0 12px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+		border-left: 3px solid var(--green);
+		font-size: 13px;
+	}
+	.cooking-resume-copy {
+		display: flex;
+		flex-direction: column;
+		gap: 1px;
+		min-width: 0;
+		flex: 1 1 auto;
+	}
+	.cooking-resume-title {
+		display: block;
+		min-width: 0;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		color: var(--ink);
+		font-size: 13px;
+		line-height: 1.3;
+	}
+	.cooking-resume-meta {
+		display: block;
+		min-width: 0;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		color: var(--muted);
+		font-size: 12px;
+		line-height: 1.3;
+	}
+	.cooking-resume-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		flex-shrink: 0;
+	}
+	.cooking-resume-button,
+	.cooking-dismiss-button {
+		min-width: 44px;
+		min-height: 44px;
+		padding: 0 12px;
+		font-size: 13px;
+		white-space: nowrap;
+	}
+	.cooking-dismiss-button {
+		background: var(--surface);
+	}
 	.scan-status {
 		display: flex;
 		align-items: center;
@@ -16577,12 +18237,13 @@
 	.generated-candidate {
 		padding: 16px;
 		background: var(--wash);
-		border: 1px solid var(--line);
+		border: 1px solid var(--control-border);
 		display: grid;
 		gap: 10px;
 	}
 	.generated-candidate.unselected {
-		opacity: 0.72;
+		background: var(--paper);
+		border: 1px dashed var(--control-border);
 	}
 	.generated-candidate-top {
 		display: flex;
@@ -16620,6 +18281,11 @@
 		cursor: pointer;
 		white-space: nowrap;
 	}
+	.generated-candidate:not(.unselected) .generated-select-toggle {
+		background: var(--chip-active-bg);
+		border-color: var(--chip-active-border);
+		color: var(--ink);
+	}
 	.generated-select-toggle input {
 		width: 18px;
 		height: 18px;
@@ -16649,9 +18315,118 @@
 		list-style: none;
 		padding-left: 0;
 	}
-	.generated-ingredients span {
+	.generated-ingredients li {
+		display: flex;
+		align-items: baseline;
+		gap: 8px;
+		padding: 2px 0;
+	}
+	.generated-ingredients li.conflict-ingredient {
+		padding: 4px 8px;
+		background: var(--danger-surface);
+		border-left: 2px solid var(--danger-ink);
+	}
+	.generated-ingredients li.conflict-ingredient .generated-ingredient-qty,
+	.generated-ingredients li.conflict-ingredient .generated-ingredient-note {
+		color: var(--ink);
+	}
+	.generated-ingredient-qty {
 		color: var(--muted);
 		font-variant-numeric: tabular-nums;
+		white-space: nowrap;
+	}
+	.generated-ingredient-body {
+		min-width: 0;
+		flex: 1 1 auto;
+	}
+	.generated-ingredient-name {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 6px;
+		color: var(--ink);
+	}
+	.generated-ingredient-note {
+		color: var(--muted);
+		font-size: 13px;
+	}
+	.generated-section-subheading {
+		margin: 10px 0 4px;
+		font-size: 12px;
+		font-weight: 700;
+		letter-spacing: 0.4px;
+		text-transform: uppercase;
+		color: var(--muted);
+	}
+	.generated-candidate-columns h4 + .generated-section-subheading {
+		margin-top: 2px;
+	}
+	.generated-nutrition-bar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 6px 10px;
+		padding: 8px 10px;
+		background: var(--surface);
+		border: 1px solid var(--line);
+		font-size: 13px;
+		font-variant-numeric: tabular-nums;
+	}
+	.generated-nutrition-bar.is-zero {
+		border-style: dashed;
+	}
+	.generated-nutrition-label {
+		font-size: 11px;
+		font-weight: 700;
+		letter-spacing: 0.5px;
+		text-transform: uppercase;
+		color: var(--muted);
+	}
+	.generated-nutrition-values {
+		color: var(--ink);
+	}
+	.generated-candidate .conflict-banner {
+		padding: 12px 14px;
+		margin: 0;
+		background: var(--danger-surface);
+		border-left: 3px solid var(--danger-ink);
+		color: var(--danger-ink);
+		font-size: 14px;
+	}
+	.generated-candidate .conflict-banner-header {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px;
+		margin-bottom: 6px;
+	}
+	.generated-candidate .conflict-banner-badge {
+		padding: 2px 7px;
+		background: var(--danger-fill);
+		color: var(--on-danger-fill);
+		font-size: 11px;
+		font-weight: 700;
+		letter-spacing: 0.6px;
+		text-transform: uppercase;
+	}
+	.generated-candidate .conflict-banner p {
+		margin: 0;
+		font-size: 13px;
+		line-height: 1.5;
+	}
+	.generated-candidate .ingredient-conflict-tag {
+		padding: 1px 6px;
+		background: var(--danger-fill);
+		color: var(--on-danger-fill);
+		font-size: 12px;
+		font-weight: 600;
+	}
+	@media (forced-colors: active) {
+		.generated-candidate .conflict-banner,
+		.generated-candidate .conflict-banner-badge,
+		.generated-candidate .ingredient-conflict-tag {
+			border: 1px solid CanvasText;
+		}
 	}
 	.backup-import-help {
 		margin: 10px 0 0;
@@ -16666,8 +18441,22 @@
 		margin: 0;
 		font-weight: 600;
 	}
-	.backup-replace-summary {
+	.backup-replace-preview {
+		display: grid;
+		gap: 6px;
 		margin: 6px 0 0;
+	}
+	.backup-replace-summary {
+		margin: 0;
+		font-size: 13px;
+		color: var(--ink);
+	}
+	.backup-replace-detached {
+		margin: 0;
+		padding: 8px 10px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+		border-left: 3px solid var(--accent);
 		font-size: 13px;
 		color: var(--ink);
 	}
@@ -16733,8 +18522,18 @@
 	}
 	@media (forced-colors: active) {
 		.card-conflict-warning,
-		.conflict-pill {
+		.conflict-pill,
+		.generated-candidate {
 			border: 1px solid CanvasText;
+		}
+		.generated-candidate.unselected {
+			border-style: dashed;
+		}
+		.generated-candidate:not(.unselected) .generated-select-toggle {
+			background: Highlight;
+			color: HighlightText;
+			border: 1px solid Highlight;
+			forced-color-adjust: none;
 		}
 	}
 	.picker-slot-subtitle {
@@ -16936,6 +18735,83 @@
 		.picker-servings-controls {
 			width: 100%;
 			justify-content: space-between;
+		}
+	}
+	@media (max-height: 500px) and (orientation: landscape) {
+		:global(.main-content:has(.week-servings-panel)) {
+			padding-top: 8px;
+			padding-bottom: max(
+				calc(11.5rem + env(safe-area-inset-bottom)),
+				calc(10.5rem + var(--toast-clearance, 0px))
+			);
+		}
+		:global(.main-content:has(.week-servings-panel) .starter-note) {
+			display: none;
+		}
+		:global(.main-content:has(.week-servings-panel) .page-heading) {
+			margin-bottom: 6px;
+		}
+		:global(.main-content:has(.week-servings-panel) .page-heading > div) {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: baseline;
+			gap: 2px 12px;
+		}
+		:global(.main-content:has(.week-servings-panel) .page-heading p) {
+			margin-top: 0;
+			font-size: 13px;
+		}
+		:global(.main-content:has(.week-servings-panel) .calendar-toolbar) {
+			margin: 6px 0;
+		}
+		.week-servings-panel {
+			position: fixed;
+			left: 0;
+			right: 0;
+			bottom: 0;
+			z-index: 60;
+			margin: 0;
+			gap: 5px;
+			max-height: min(68dvh, calc(100dvh - 58px));
+			overflow-y: auto;
+			overscroll-behavior: contain;
+			padding: 6px max(16px, env(safe-area-inset-right))
+				calc(max(6px, env(safe-area-inset-bottom)) + var(--toast-clearance, 0px))
+				max(16px, env(safe-area-inset-left));
+			border-width: 1px 0 0;
+			background: var(--paper);
+			box-shadow: 0 -10px 32px #0002;
+		}
+		.week-servings-presets {
+			flex-wrap: nowrap;
+			overflow-x: auto;
+			overflow-y: hidden;
+			overscroll-behavior-x: contain;
+			scrollbar-width: none;
+			-webkit-overflow-scrolling: touch;
+			gap: 6px;
+		}
+		.week-servings-presets::-webkit-scrollbar {
+			display: none;
+		}
+		.week-servings-presets button {
+			flex: 0 0 auto;
+			white-space: nowrap;
+			padding: 6px 10px;
+		}
+		.week-servings-fields {
+			gap: 8px 12px;
+		}
+		.week-servings-field {
+			gap: 2px;
+		}
+		.week-servings-actions {
+			flex-wrap: nowrap;
+			gap: 8px;
+		}
+		.week-servings-summary {
+			font-size: 12px;
+			line-height: 1.3;
 		}
 	}
 	@media (pointer: coarse) {

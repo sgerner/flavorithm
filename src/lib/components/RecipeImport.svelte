@@ -7,7 +7,9 @@
 	import {
 		ArrowDown,
 		ArrowUp,
+		Bookmark,
 		Camera,
+		Copy,
 		Mic,
 		Plus,
 		Settings,
@@ -35,7 +37,9 @@
 	} from '#lib/form-validation.ts';
 	import {
 		applyPreparedImportDraft,
+		buildImportBookmarkletHref,
 		clearImportSourceInPlace,
+		clearSessionImportClip,
 		emptyImportSession,
 		isReviewingImportDraft,
 		MAX_IMPORT_ADJUSTMENTS_LENGTH,
@@ -60,6 +64,8 @@
 		formatAutoSyncedTotalTimeHelp,
 		formatDraftQuantityInput,
 		formatRemoveDraftTagLabel,
+		hasIngredientsOrServingsChanged,
+		hasNutritionChanged,
 		insertDraftItem,
 		insertDraftStep,
 		isPublicHttpsUrl,
@@ -116,7 +122,9 @@
 		close,
 		autoCapture = false,
 		onconsumeautocapture,
-		onbacktosearch
+		onbacktosearch,
+		onclearclip,
+		bookmarkletOrigin = typeof window !== 'undefined' ? (window.location?.origin ?? '') : ''
 	}: {
 		session: ImportSession;
 		visionSupported?: boolean;
@@ -146,19 +154,63 @@
 		autoCapture?: boolean;
 		onconsumeautocapture?: () => void;
 		onbacktosearch?: () => void;
+		onclearclip?: () => void;
+		bookmarkletOrigin?: string;
 	} = $props();
-	type ImportFooterConfirmation = 'discard' | 'close' | 'offline-cover' | null;
+	type ImportFooterConfirmation = 'discard' | 'close' | 'offline-cover' | 'open-saved' | null;
 	const STANDALONE_LINK_PATTERN = /^[a-z][a-z0-9+.-]*:\/\/\S+$/i;
 	let busy = $state(false);
 	let reading = $state(false);
 	let uploadingCover = $state(false);
 	let confirmingAction = $state<ImportFooterConfirmation>(null);
+	let pendingOpenSavedRecipeId = $state<string | null>(null);
 	let retryAvailable = $state(false);
 	let needsAISettings = $state(false);
 	let error = $state('');
 	let dropUrlError = $state('');
 	let captureSubmitted = $state(false);
 	let draftSubmitted = $state(false);
+	let bookmarkletHref = $derived(buildImportBookmarkletHref(bookmarkletOrigin));
+	let bookmarkletStatus = $state('');
+	let bookmarkletCopied = $state(false);
+	let bookmarkletStatusTimer: ReturnType<typeof setTimeout> | undefined;
+	function setBookmarkletFeedback(message: string, copied: boolean) {
+		clearTimeout(bookmarkletStatusTimer);
+		bookmarkletStatus = message;
+		bookmarkletCopied = copied;
+		bookmarkletStatusTimer = setTimeout(() => {
+			if (!alive) return;
+			bookmarkletCopied = false;
+		}, 3000);
+	}
+	async function copyBookmarklet(fromLinkClick = false) {
+		if (!bookmarkletHref) return;
+		const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
+		if (clipboard && typeof clipboard.writeText === 'function') {
+			try {
+				await clipboard.writeText(bookmarkletHref);
+				if (!alive) return;
+				setBookmarkletFeedback(
+					fromLinkClick
+						? 'Bookmarklet copied. Drag Save to Flavorithm to your bookmarks bar or paste it as a new bookmark URL.'
+						: 'Bookmarklet copied. Create a new bookmark and paste it as the URL.',
+					true
+				);
+				return;
+			} catch {
+				// Fall through to usage guidance when clipboard access is blocked.
+			}
+		}
+		if (!alive) return;
+		setBookmarkletFeedback(
+			'Drag Save to Flavorithm to your bookmarks bar, or right-click it and copy the link address to add a bookmark.',
+			false
+		);
+	}
+	function handleBookmarkletClick(event: MouseEvent) {
+		event.preventDefault();
+		void copyBookmarklet(true);
+	}
 	if (untrack(() => session.draft !== null && session.baseline === null)) {
 		session.baseline = untrack(() => createDraftBaseline(session.draft!));
 	}
@@ -363,6 +415,24 @@
 		}
 		return false;
 	}
+	function hasUnappliedOpenSavedWork(): boolean {
+		if (hasUnappliedInput()) return true;
+		if (!isReviewingImportDraft(session)) {
+			const trimmedText = session.text.trim();
+			if (trimmedText && trimmedText !== standaloneTextLink) return true;
+			if (session.adjustments?.trim()) return true;
+			if (session.photo) return true;
+			if (session.draft !== null) return true;
+		} else if (session.draft && session.baseline) {
+			if (
+				hasIngredientsOrServingsChanged(session.draft, session.baseline) ||
+				hasNutritionChanged(session.draft.nutrition, session.baseline.nutrition)
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
 	$effect(() => {
 		if (confirmingAction === 'close' && !hasUnappliedInput()) {
 			confirmingAction = null;
@@ -370,9 +440,40 @@
 		if (confirmingAction === 'offline-cover' && !offlinePhotoCoverBlocked) {
 			confirmingAction = null;
 		}
+		if (
+			confirmingAction === 'open-saved' &&
+			(!pendingOpenSavedRecipeId || !hasUnappliedOpenSavedWork())
+		) {
+			confirmingAction = null;
+			pendingOpenSavedRecipeId = null;
+		}
 	});
+	async function requestOpenSavedRecipe(recipeId: string) {
+		if (!openSavedRecipe || busy || reading || voiceBlocking || uploadingCover) return;
+		if (!hasUnappliedOpenSavedWork()) {
+			confirmingAction = null;
+			pendingOpenSavedRecipeId = null;
+			openSavedRecipe(recipeId);
+			return;
+		}
+		pendingOpenSavedRecipeId = recipeId;
+		confirmingAction = 'open-saved';
+		await tick();
+		if (!alive) return;
+		keepEditingButton?.scrollIntoView({ block: 'nearest' });
+		keepEditingButton?.focus({ preventScroll: true });
+	}
+	function confirmOpenSavedRecipe() {
+		if (busy || reading || voiceBlocking || uploadingCover) return;
+		const targetId = pendingOpenSavedRecipeId;
+		confirmingAction = null;
+		pendingOpenSavedRecipeId = null;
+		if (!targetId) return;
+		openSavedRecipe?.(targetId);
+	}
 	async function requestDiscard() {
 		if (voiceBlocking || uploadingCover) return;
+		pendingOpenSavedRecipeId = null;
 		confirmingAction = 'discard';
 		await tick();
 		if (!alive) return;
@@ -380,6 +481,7 @@
 		keepEditingButton?.focus({ preventScroll: true });
 	}
 	export async function requestClose() {
+		pendingOpenSavedRecipeId = null;
 		if (!hasUnappliedInput()) {
 			confirmingAction = null;
 			close?.();
@@ -390,6 +492,17 @@
 		if (!alive) return;
 		keepEditingButton?.scrollIntoView({ block: 'nearest' });
 		keepEditingButton?.focus({ preventScroll: true });
+	}
+	function clearPendingClip() {
+		if (onclearclip) {
+			onclearclip();
+			return;
+		}
+		try {
+			clearSessionImportClip(typeof window !== 'undefined' ? window.sessionStorage : null);
+		} catch {
+			// Ignore blocked or unavailable sessionStorage.
+		}
 	}
 	function confirmClose() {
 		if (uploadingCover) {
@@ -405,11 +518,14 @@
 			busy = false;
 		}
 		confirmingAction = null;
+		pendingOpenSavedRecipeId = null;
+		clearPendingClip();
 		close?.();
 	}
 	async function keepEditing() {
 		const previous = confirmingAction;
 		confirmingAction = null;
+		pendingOpenSavedRecipeId = null;
 		await tick();
 		if (!alive) return;
 		if (previous === 'discard') {
@@ -432,6 +548,7 @@
 	}
 	async function keepOfflineDraft() {
 		confirmingAction = null;
+		pendingOpenSavedRecipeId = null;
 		await tick();
 		if (!alive) return;
 		saveSubmitButton?.focus({ preventScroll: true });
@@ -446,6 +563,10 @@
 		if (event?.repeat) return;
 		if (confirmingAction === 'offline-cover') {
 			void keepOfflineDraft();
+			return;
+		}
+		if (confirmingAction === 'open-saved') {
+			void keepEditing();
 			return;
 		}
 		if (confirmingAction === 'discard') {
@@ -817,6 +938,7 @@
 		abortCoverUpload();
 		busy = false;
 		confirmingAction = null;
+		pendingOpenSavedRecipeId = null;
 		captureSubmitted = false;
 		draftSubmitted = false;
 		moreDetailsOpen = shouldOpenDraftMoreDetails(nextSession, canUploadCover || signedIn);
@@ -851,6 +973,7 @@
 	});
 	onDestroy(() => {
 		alive = false;
+		clearTimeout(bookmarkletStatusTimer);
 		captureGeneration++;
 		controller?.abort();
 		controller = undefined;
@@ -877,6 +1000,7 @@
 		activeDraftUndo?.invalidate();
 		activeDraftUndo = null;
 		clearImportSourceInPlace(session);
+		clearPendingClip();
 		visionBlocked = false;
 		error = '';
 		needsAISettings = false;
@@ -896,6 +1020,7 @@
 		activeDraftUndo?.invalidate();
 		activeDraftUndo = null;
 		session = emptyImportSession();
+		clearPendingClip();
 		visionBlocked = false;
 		error = '';
 		needsAISettings = false;
@@ -1410,6 +1535,10 @@
 		bind:this={captureFormEl}
 		onsubmit={prepare}
 		oninput={() => {
+			if (confirmingAction === 'open-saved') {
+				confirmingAction = null;
+				pendingOpenSavedRecipeId = null;
+			}
 			if (error) error = '';
 		}}
 	>
@@ -1471,7 +1600,8 @@
 						<button
 							class="secondary"
 							type="button"
-							onclick={() => openSavedRecipe(captureDuplicateMatch.recipe.id)}
+							use:busyAction={busy || reading || voiceBlocking || uploadingCover}
+							onclick={() => void requestOpenSavedRecipe(captureDuplicateMatch.recipe.id)}
 							>Open saved recipe</button
 						>
 					{/if}
@@ -1649,6 +1779,34 @@
 			Structured recipe text and recipe links work without AI; unstructured pages, rough notes, and
 			photos require a connected model. You’ll review quantities and steps before saving.
 		</p>
+		{#if bookmarkletHref}
+			<section class="bookmarklet-footer" aria-label="Clip from your browser">
+				<div class="bookmarklet-copy">
+					<p class="bookmarklet-title">Clip from your browser</p>
+					<p class="bookmarklet-detail">
+						Drag this button to your bookmarks bar, or copy it to create a mobile bookmark for
+						1-click recipe clipping.
+					</p>
+				</div>
+				<div class="bookmarklet-actions">
+					<a
+						class="secondary bookmarklet-link"
+						href={bookmarkletHref}
+						draggable="true"
+						onclick={handleBookmarkletClick}
+						><Bookmark size={16} aria-hidden="true" />Save to Flavorithm</a
+					>
+					<button class="secondary" type="button" onclick={() => void copyBookmarklet(false)}
+						><Copy size={16} aria-hidden="true" />{bookmarkletCopied
+							? 'Copied bookmarklet'
+							: 'Copy bookmarklet'}</button
+					>
+				</div>
+				{#if bookmarkletStatus}
+					<p class="bookmarklet-status" role="status">{bookmarkletStatus}</p>
+				{/if}
+			</section>
+		{/if}
 		{#if confirmingAction === 'close'}
 			<div class="draft-footer confirming-discard">
 				<p class="discard-prompt" role="status">Cancel import and close?</p>
@@ -1661,6 +1819,26 @@
 					>
 					<button class="primary danger-button" type="button" onclick={confirmClose}
 						>Discard changes</button
+					>
+				</div>
+			</div>
+		{:else if confirmingAction === 'open-saved'}
+			<div class="draft-footer confirming-discard">
+				<p class="discard-prompt" role="status">
+					Discard unapplied import changes and open saved recipe?
+				</p>
+				<div class="draft-footer-actions">
+					<button
+						class="secondary"
+						type="button"
+						bind:this={keepEditingButton}
+						onclick={() => void keepEditing()}>Keep editing</button
+					>
+					<button
+						class="primary danger-button"
+						type="button"
+						use:busyAction={busy || reading || voiceBlocking || uploadingCover}
+						onclick={confirmOpenSavedRecipe}>Open saved recipe</button
 					>
 				</div>
 			</div>
@@ -1679,11 +1857,17 @@
 		bind:this={draftFormEl}
 		onsubmit={saveDraft}
 		oninput={() => {
-			if (confirmingAction) confirmingAction = null;
+			if (confirmingAction) {
+				confirmingAction = null;
+				pendingOpenSavedRecipeId = null;
+			}
 			if (error) error = '';
 		}}
 		onchange={() => {
-			if (confirmingAction) confirmingAction = null;
+			if (confirmingAction) {
+				confirmingAction = null;
+				pendingOpenSavedRecipeId = null;
+			}
 			if (error) error = '';
 		}}
 		in:revealMotion
@@ -1704,7 +1888,9 @@
 					<button
 						class="secondary"
 						type="button"
-						onclick={() => openSavedRecipe(draftDuplicateMatch.recipe.id)}>Open saved recipe</button
+						use:busyAction={busy || reading || voiceBlocking || uploadingCover}
+						onclick={() => void requestOpenSavedRecipe(draftDuplicateMatch.recipe.id)}
+						>Open saved recipe</button
 					>
 				{/if}
 			</section>
@@ -2092,6 +2278,12 @@
 								type="button"
 								class="draft-tag-chip applied"
 								aria-label={formatRemoveDraftTagLabel(tag)}
+								use:focusHandoff={{
+									row: '.draft-tag-chip',
+									target: '.draft-tag-chip',
+									within: '.draft-tag-assist',
+									fallback: '#import-tags'
+								}}
 								onclick={() => toggleImportTag(tag)}
 								><span>{tag}</span><X size={13} aria-hidden="true" /></button
 							>{/each}
@@ -2106,6 +2298,12 @@
 								class="draft-tag-chip suggestion"
 								disabled={parsedImportTags.length >= MAX_DRAFT_UI_TAGS}
 								aria-label={formatAddDraftTagLabel(tag)}
+								use:focusHandoff={{
+									row: '.draft-tag-chip',
+									target: '.draft-tag-chip',
+									within: '.draft-tag-assist',
+									fallback: '#import-tags'
+								}}
 								onclick={() => toggleImportTag(tag)}
 								><Plus size={13} aria-hidden="true" /><span>{tag}</span></button
 							>{/each}
@@ -2328,6 +2526,24 @@
 						>Discard changes</button
 					>
 				</div>
+			{:else if confirmingAction === 'open-saved'}
+				<p class="discard-prompt" role="status">
+					Discard unapplied draft changes and open saved recipe?
+				</p>
+				<div class="draft-footer-actions">
+					<button
+						class="secondary"
+						type="button"
+						bind:this={keepEditingButton}
+						onclick={() => void keepEditing()}>Keep editing</button
+					>
+					<button
+						class="primary danger-button"
+						type="button"
+						use:busyAction={busy || reading || voiceBlocking || uploadingCover}
+						onclick={confirmOpenSavedRecipe}>Open saved recipe</button
+					>
+				</div>
 			{:else}
 				{#if uploadingCover}
 					<button
@@ -2431,5 +2647,52 @@
 		padding: 8px 12px;
 		font-size: 14px;
 		background: var(--surface);
+	}
+	.bookmarklet-footer {
+		margin-top: 16px;
+		padding-top: 14px;
+		border-top: 1px solid var(--line);
+		display: grid;
+		gap: 10px;
+	}
+	.bookmarklet-copy {
+		display: grid;
+		gap: 2px;
+	}
+	.bookmarklet-title {
+		margin: 0;
+		font-size: 14px;
+		font-weight: 600;
+		color: var(--ink);
+	}
+	.bookmarklet-detail {
+		margin: 0;
+		font-size: 13px;
+		line-height: 1.45;
+		color: var(--muted);
+	}
+	.bookmarklet-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		align-items: center;
+	}
+	.bookmarklet-actions .secondary {
+		min-height: 44px;
+		padding: 8px 12px;
+		font-size: 14px;
+	}
+	.bookmarklet-link {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		text-decoration: none;
+		cursor: grab;
+	}
+	.bookmarklet-status {
+		margin: 0;
+		font-size: 13px;
+		line-height: 1.45;
+		color: var(--muted);
 	}
 </style>

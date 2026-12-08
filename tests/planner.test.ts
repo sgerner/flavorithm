@@ -849,7 +849,11 @@ type PlannerHarnessApi = {
 	applyStagedNutrition: () => void;
 	cancelNutrition: () => void;
 	readonly generatedBatch: importSessionMod.GeneratedRecipeBatch;
-	readonly pendingNutrition: { recipeId: string; nutrition: Recipe['nutrition'] } | null;
+	readonly pendingNutrition: {
+		recipeId: string;
+		nutrition: Recipe['nutrition'];
+		requested: importSessionMod.NutritionRefreshSnapshot;
+	} | null;
 	internetSearch: (event?: SubmitEvent) => Promise<void>;
 	cancelSearch: () => void;
 	openImport: (text?: string) => void;
@@ -9269,6 +9273,21 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 		assert.equal(api.error, '');
 		assert.equal(api.modal, 'generate');
 		assert.equal(api.page, 'saved');
+		assert.equal(api.query, 'leftover-query');
+		assert.equal(api.filter, 'Quick & easy');
+		assert.equal(api.hideConflictingRecipes, true);
+		assert.equal(api.showHiddenRecipes, true);
+		assert.equal(api.selectedCuisine, 'Mediterranean');
+		assert.deepEqual([...api.selectedTags], ['stew']);
+		assert.deepEqual([...api.priorityPantryIds], ['p-1']);
+		assert.deepEqual(
+			api.kitchen.recipes.map((recipe) => recipe.id),
+			['r-mid', 'r-old', 'r-conflict']
+		);
+
+		api.saveGeneratedBatch();
+		svelteClient.flush();
+		assert.equal(api.modal, '');
 		assert.equal(api.query, '');
 		assert.equal(api.filter, 'For you');
 		assert.equal(api.hideConflictingRecipes, false);
@@ -9276,10 +9295,6 @@ test('browse helpers consolidate bookmark recency, detail badge toggles, cross-v
 		assert.equal(api.selectedCuisine, '');
 		assert.deepEqual([...api.selectedTags], []);
 		assert.deepEqual([...api.priorityPantryIds], []);
-		assert.deepEqual(
-			api.kitchen.recipes.map((recipe) => recipe.id),
-			['r-mid', 'r-old', 'r-conflict']
-		);
 	} finally {
 		harness.dispose();
 	}
@@ -11450,6 +11465,7 @@ test('Choose a recipe remembers session-scoped 1..24 servings across calendar + 
 		assert.equal(api.kitchen.meals[2]?.servings, 4);
 
 		// 3. Out-of-range manual entry blocks scheduling and focuses #picker-session-servings
+		// First verify optional chaining works when closest/scrollIntoView are absent on minimal DOM mocks
 		let pickerInputFocusCount = 0;
 		api.setPickerServingsInputEl({
 			focus: () => {
@@ -11462,6 +11478,34 @@ test('Choose a recipe remembers session-scoped 1..24 servings across calendar + 
 		api.choosePickedRecipe(r1);
 		assert.equal(api.kitchen.meals.length, 3);
 		assert.equal(pickerInputFocusCount, 1);
+
+		// Verify .picker-servings-bar is scrolled into view with { block: 'nearest' } before focus({ preventScroll: true })
+		const pickerEvents: string[] = [];
+		const mockPickerBar = {
+			scrollIntoView: (opts?: ScrollIntoViewOptions) => {
+				pickerEvents.push(`bar-scroll:${opts?.block}`);
+			}
+		};
+		api.setPickerServingsInputEl({
+			closest: (sel: string) => (sel === '.picker-servings-bar' ? mockPickerBar : null),
+			scrollIntoView: (opts?: ScrollIntoViewOptions) => {
+				pickerEvents.push(`input-scroll:${opts?.block}`);
+			},
+			focus: (opts?: FocusOptions) => {
+				pickerEvents.push(`focus:${opts?.preventScroll}`);
+			}
+		} as unknown as HTMLInputElement);
+		api.choosePickedRecipe(r1);
+		assert.deepEqual(pickerEvents, ['bar-scroll:nearest', 'focus:true']);
+
+		// Also verify the sessionPickerServings invalid guard (when pickerServingsError was cleared)
+		pickerEvents.length = 0;
+		api.resetSessionPickerServings();
+		api.sessionPickerServings = 99;
+		api.choosePickedRecipe(r1);
+		assert.match(api.pickerServingsError, /1 to 24/);
+		assert.deepEqual(pickerEvents, ['bar-scroll:nearest', 'focus:true']);
+		assert.equal(api.kitchen.meals.length, 3);
 
 		// Stepper clamps cleanly to [1, 24] and clears error
 		api.setSessionPickerServings('24');
@@ -11714,6 +11758,57 @@ test('Set week servings popover batch-updates visible week meals, reconciles sho
 		assert.equal(api.toast, 'Meal updated.');
 		assert.equal(toggleFocused, 1);
 		assert.equal(togglePreventScroll, true);
+
+		// 7. Submitting updated and unchanged week servings restores focus to Set week servings toggle button
+		toggleFocused = 0;
+		togglePreventScroll = undefined;
+		api.toggleWeekServingsPicker();
+		api.applyWeekServingsPreset(4);
+		await api.submitWeekServings();
+		assert.equal(api.weekServingsOpen, false);
+		assert.equal(toggleFocused, 1);
+		assert.equal(togglePreventScroll, true);
+
+		// Re-submitting the same servings (unchanged) closes the popover and restores focus
+		toggleFocused = 0;
+		togglePreventScroll = undefined;
+		api.toggleWeekServingsPicker();
+		api.applyWeekServingsPreset(4);
+		await api.submitWeekServings();
+		assert.equal(api.weekServingsOpen, false);
+		assert.match(api.toast, /already set to 4 servings/);
+		assert.equal(toggleFocused, 1);
+		assert.equal(togglePreventScroll, true);
+
+		// 8. Week navigation closes an open week servings popover and clears stale errors without stealing focus
+		toggleFocused = 0;
+		api.toggleWeekServingsPicker();
+		api.weekServingsDraft = 30;
+		await api.submitWeekServings();
+		assert.equal(api.weekServingsOpen, true);
+		assert.match(api.weekServingsError, /1 to 24/);
+		api.stepWeek(1);
+		assert.equal(api.weekServingsOpen, false);
+		assert.equal(api.weekServingsError, '');
+		assert.equal(toggleFocused, 0);
+
+		// On a week with no uncompleted meals, submitting no-meals keeps the popover open
+		api.stepWeek(1);
+		api.toggleWeekServingsPicker();
+		api.applyWeekServingsPreset(4);
+		await api.submitWeekServings();
+		assert.equal(api.weekServingsOpen, true);
+		assert.match(api.toast, /Plan a meal in this week first/);
+		assert.equal(toggleFocused, 0);
+
+		// showCurrentWeek closes the open popover and clears any stale error without stealing focus
+		api.weekServingsDraft = 30;
+		await api.submitWeekServings();
+		assert.match(api.weekServingsError, /1 to 24/);
+		api.showCurrentWeek();
+		assert.equal(api.weekServingsOpen, false);
+		assert.equal(api.weekServingsError, '');
+		assert.equal(toggleFocused, 0);
 	} finally {
 		harness.dispose();
 	}

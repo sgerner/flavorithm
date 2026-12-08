@@ -14,6 +14,7 @@ import {
 	dismissEscapeLayer,
 	isRecipeDetailInert,
 	pickRecipeForPlan,
+	resolveClosedRecipeDetail,
 	resolveSelectedRecipe,
 	type EscapeLayerState,
 	type ParentModal
@@ -606,10 +607,25 @@ test('settings, onboarding, resumeDialog, and identity reset helpers preserve or
 		selectedId: null,
 		selectedMealId: null,
 		selectedMealServings: undefined,
+		detailReturnDialog: '',
 		editingRecipe: null,
 		editingRecipeMode: 'edit',
 		recipeToDeleteId: null,
 		plannedRecipeId: null
+	});
+
+	// Closing RecipeDetail restores search only when return target is 'search' and results exist.
+	assert.deepEqual(resolveClosedRecipeDetail('search', true), {
+		detailReturnDialog: '',
+		modal: 'search'
+	});
+	assert.deepEqual(resolveClosedRecipeDetail('search', false), {
+		detailReturnDialog: '',
+		modal: ''
+	});
+	assert.deepEqual(resolveClosedRecipeDetail('', true), {
+		detailReturnDialog: '',
+		modal: ''
 	});
 });
 

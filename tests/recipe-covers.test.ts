@@ -6,15 +6,29 @@ import sharp from 'sharp';
 import { compile, parse, type AST } from 'svelte/compiler';
 import { recipeCover, recipeImageError, recipePlaceholder } from '../src/lib/recipe-cover.ts';
 import { COVER_PATH, MAX_COVER_BYTES } from '../src/lib/cover-upload.ts';
-import { clearMemoryCoverCacheForTests, putCachedCoverBytes } from '../src/lib/cover-cache.ts';
+import {
+	STAGED_COVER_PIN_MS,
+	clearMemoryCoverCacheForTests,
+	putCachedCover,
+	putCachedCoverBytes,
+	unpinCachedCovers
+} from '../src/lib/cover-cache.ts';
+import {
+	UNAVAILABLE_LOCAL_COVER_REASON,
+	buildCoverSyncIssues,
+	createCoverManifestTracker,
+	fetchMissingCoverIds
+} from '../src/lib/cover-sync.ts';
+import { MAX_RECIPES } from '../src/lib/domain.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 process.env.FLAVORITHM_AUTH_MODE = 'local';
 const backend = await import('../src/lib/server/db.ts');
 const { handle } = await import('../src/hooks.server.ts');
-const { storeCover, readCover, readCoversForState, restoreVerifiedCover } =
+const { storeCover, readCover, readCoversForState, restoreVerifiedCover, findMissingCoverIds } =
 	await import('../src/lib/server/recipe-covers.ts');
 const upload = await import('../src/routes/api/recipe-covers/+server.ts');
+const missingEndpoint = await import('../src/routes/api/recipe-covers/missing/+server.ts');
 const download = await import('../src/routes/api/recipe-covers/[id]/+server.ts');
 
 test('covers are validated, resized, deduplicated, household private, and survive state validation', async () => {
@@ -946,4 +960,293 @@ test('recipeCover resolves cached cover bytes as a base64 JPEG data URL before S
 	} finally {
 		clearMemoryCoverCacheForTests();
 	}
+});
+
+test('POST /api/recipe-covers/missing returns only unstored household IDs and enforces auth, origin, bounds, and identity preconditions', async () => {
+	const { user } = await backend.registerUser(
+		'Manifest owner',
+		'manifest-owner@example.com',
+		'secure manifest password'
+	);
+	const { user: other } = await backend.registerUser(
+		'Manifest other',
+		'manifest-other@example.com',
+		'another manifest password'
+	);
+
+	const storedBytes = await sharp({
+		create: { width: 12, height: 12, channels: 3, background: '#114488' }
+	})
+		.jpeg()
+		.toBuffer();
+	const storedPath = await storeCover(user.householdId, storedBytes, user.id);
+	const storedId = storedPath.split('/').at(-1)!;
+	const otherBytes = await sharp({
+		create: { width: 12, height: 12, channels: 3, background: '#884411' }
+	})
+		.jpeg()
+		.toBuffer();
+	const otherPath = await storeCover(other.householdId, otherBytes, other.id);
+	const otherId = otherPath.split('/').at(-1)!;
+	const missingId = 'c'.repeat(64);
+
+	const callMissing = (
+		body: unknown,
+		options?: {
+			localsUser?: typeof user | null;
+			origin?: string;
+			headers?: Record<string, string>;
+		}
+	) =>
+		missingEndpoint.POST({
+			locals: { user: options?.localsUser === undefined ? user : options.localsUser },
+			url: new URL('http://localhost/api/recipe-covers/missing'),
+			request: new Request('http://localhost/api/recipe-covers/missing', {
+				method: 'POST',
+				headers: {
+					Origin: options?.origin ?? 'http://localhost',
+					'Content-Type': 'application/json',
+					...(options?.headers ?? {})
+				},
+				body: JSON.stringify(body)
+			})
+		} as never);
+
+	// Stored ID in user's household is omitted; other household's ID and unstored ID are returned.
+	const okRes = await callMissing(
+		{ ids: [storedId, otherId, missingId, missingId] },
+		{
+			headers: {
+				'X-Flavorithm-User-Id': user.id,
+				'X-Flavorithm-Household-Id': user.householdId
+			}
+		}
+	);
+	assert.equal(okRes.status, 200);
+	assert.deepEqual(await okRes.json(), { missing: [otherId, missingId] });
+
+	// Empty array returns empty missing array.
+	const emptyRes = await callMissing({ ids: [] });
+	assert.equal(emptyRes.status, 200);
+	assert.deepEqual(await emptyRes.json(), { missing: [] });
+
+	// Rejects invalid cover IDs, non-array payload, and > MAX_RECIPES IDs.
+	assert.equal((await callMissing({ ids: ['not-hex'] })).status, 400);
+	assert.equal((await callMissing({ ids: 'not-an-array' })).status, 400);
+	const tooMany = Array.from({ length: MAX_RECIPES + 1 }, (_, i) =>
+		i.toString(16).padStart(64, '0')
+	);
+	assert.equal((await callMissing({ ids: tooMany })).status, 400);
+	const oversizedRes = await callMissing({ ids: ['x'.repeat(65 * 1024)] });
+	assert.equal(oversizedRes.status, 413);
+
+	// Enforces origin, auth, and household identity preconditions (409).
+	assert.equal(
+		(await callMissing({ ids: [missingId] }, { origin: 'https://evil.example' })).status,
+		403
+	);
+	assert.equal((await callMissing({ ids: [missingId] }, { localsUser: null })).status, 401);
+	const mismatchRes = await callMissing(
+		{ ids: [missingId] },
+		{
+			headers: {
+				'X-Flavorithm-User-Id': user.id,
+				'X-Flavorithm-Household-Id': other.householdId
+			}
+		}
+	);
+	assert.equal(mismatchRes.status, 409);
+	assert.equal((await mismatchRes.json()).code, 'identity_mismatch');
+
+	// Direct helper returns expected missing subset.
+	assert.deepEqual(findMissingCoverIds(user.householdId, [storedId, missingId], user.id), [
+		missingId
+	]);
+});
+
+test('cover-cache pruneOverflow preserves active pinnedUntil staged covers while evicting unpinned and expired entries', async () => {
+	clearMemoryCoverCacheForTests();
+	const originalIndexedDB = (globalThis as { indexedDB?: unknown }).indexedDB;
+	const records = new Map<string, Record<string, unknown>>();
+
+	const makeRequest = <T>(result: T) => {
+		const req: { result: T; onsuccess?: () => void; onerror?: () => void } = { result };
+		queueMicrotask(() => req.onsuccess?.());
+		return req;
+	};
+
+	const mockDb = {
+		objectStoreNames: { contains: () => true },
+		createObjectStore: () => ({}),
+		transaction: () => {
+			const tx: {
+				oncomplete?: () => void;
+				onerror?: () => void;
+				onabort?: () => void;
+				objectStore: () => unknown;
+			} = {
+				objectStore: () => ({
+					get: (id: string) => makeRequest(records.get(id)),
+					getAll: () => makeRequest(Array.from(records.values())),
+					put: (rec: Record<string, unknown>) => {
+						records.set(String(rec.id), { ...rec });
+						return makeRequest(rec.id);
+					},
+					delete: (id: string) => {
+						records.delete(id);
+						return makeRequest(undefined);
+					},
+					clear: () => {
+						records.clear();
+						return makeRequest(undefined);
+					}
+				})
+			};
+			setTimeout(() => tx.oncomplete?.(), 0);
+			return tx;
+		}
+	};
+
+	(globalThis as { indexedDB?: unknown }).indexedDB = {
+		open: () => {
+			const req: {
+				result: unknown;
+				onupgradeneeded?: () => void;
+				onsuccess?: () => void;
+				onerror?: () => void;
+				onblocked?: () => void;
+			} = { result: mockDb };
+			queueMicrotask(() => req.onsuccess?.());
+			return req;
+		}
+	};
+
+	try {
+		const tinyJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+		const pinnedId = '1'.repeat(64);
+		const expiredPinId = '2'.repeat(64);
+		const unpinnedId = '3'.repeat(64);
+		const triggerId = '4'.repeat(64);
+
+		// Seed oversized records (> 50 MB total) directly so pruneOverflow triggers on next put.
+		records.set(pinnedId, {
+			id: pinnedId,
+			base64: tinyJpeg,
+			byteLength: 30_000_000,
+			updatedAt: 100,
+			pinnedUntil: Date.now() + STAGED_COVER_PIN_MS
+		});
+		records.set(expiredPinId, {
+			id: expiredPinId,
+			base64: tinyJpeg,
+			byteLength: 25_000_000,
+			updatedAt: 200,
+			pinnedUntil: Date.now() - 1000
+		});
+		records.set(unpinnedId, {
+			id: unpinnedId,
+			base64: tinyJpeg,
+			byteLength: 25_000_000,
+			updatedAt: 300
+		});
+
+		await putCachedCover(triggerId, tinyJpeg, {
+			persist: true,
+			pinnedUntil: Date.now() + STAGED_COVER_PIN_MS
+		});
+		await new Promise((resolve) => setTimeout(resolve, 20));
+
+		// Pinned covers survive even though pinnedId has the oldest updatedAt; expired & unpinned are evicted.
+		assert.equal(records.has(pinnedId), true);
+		assert.equal(records.has(triggerId), true);
+		assert.equal(records.has(expiredPinId), false);
+		assert.equal(records.has(unpinnedId), false);
+
+		// unpinCachedCovers clears pinnedUntil on confirmed covers.
+		await unpinCachedCovers([pinnedId]);
+		assert.equal(records.get(pinnedId)?.pinnedUntil, undefined);
+	} finally {
+		if (originalIndexedDB === undefined) {
+			delete (globalThis as { indexedDB?: unknown }).indexedDB;
+		} else {
+			(globalThis as { indexedDB?: unknown }).indexedDB = originalIndexedDB;
+		}
+		clearMemoryCoverCacheForTests();
+	}
+});
+
+test('cover-sync tracker caches checked, verified, and unavailable IDs per household, caps at MAX_RECIPES, and maps per-recipe issues', async () => {
+	const tracker = createCoverManifestTracker();
+	const idA = 'a'.repeat(64);
+	const idB = 'b'.repeat(64);
+	const idC = 'c'.repeat(64);
+
+	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB]), [idA, idB]);
+	tracker.markVerified('hh-1', [idA]);
+	tracker.markUnavailable('hh-1', [idB]);
+
+	// Repeated polls skip both verified and unavailable IDs (preventing infinite retry loops).
+	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB]), []);
+	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC]), [idC]);
+	tracker.markMissing('hh-1', [idC]);
+	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC]), []);
+	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC], { force: true }), [
+		idA,
+		idB,
+		idC
+	]);
+	// Switching households resets the cache.
+	assert.deepEqual(tracker.getUncheckedIds('hh-2', [idA, idB]), [idA, idB]);
+
+	// fetchMissingCoverIds caps payload at MAX_RECIPES.
+	let sentIdsCount = 0;
+	const manyIds = Array.from({ length: MAX_RECIPES + 15 }, (_, i) =>
+		i.toString(16).padStart(64, '0')
+	);
+	const missing = await fetchMissingCoverIds(manyIds, {
+		fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+			const parsed = JSON.parse(String(init?.body || '{}')) as { ids: string[] };
+			sentIdsCount = parsed.ids.length;
+			return Response.json({ missing: [manyIds[0]] });
+		}) as typeof fetch
+	});
+	assert.equal(sentIdsCount, MAX_RECIPES);
+	assert.deepEqual(missing, [manyIds[0]]);
+	await assert.rejects(
+		fetchMissingCoverIds([manyIds[0]], {
+			fetchImpl: (async () => Response.json({})) as typeof fetch
+		}),
+		/invalid cover manifest/i
+	);
+	await assert.rejects(
+		fetchMissingCoverIds([manyIds[0]], {
+			fetchImpl: (async () => Response.json({ missing: [manyIds[0], 7] })) as typeof fetch
+		}),
+		/invalid cover manifest/i
+	);
+
+	// buildCoverSyncIssues maps failed and unavailable covers to recipe titles.
+	const issues = buildCoverSyncIssues(
+		[
+			{ title: 'Lemon Pasta', image: `/api/recipe-covers/${idA}` },
+			{ title: 'Roasted Carrots', image: `/api/recipe-covers/${idB}` }
+		],
+		{ [idA]: 'This household has reached its cover photo storage limit.' },
+		[idB]
+	);
+	assert.equal(issues.length, 2);
+	assert.deepEqual(issues[0], {
+		coverId: idA,
+		recipeTitles: ['Lemon Pasta'],
+		reason: 'This household has reached its cover photo storage limit.',
+		kind: 'upload-failed',
+		retryable: true
+	});
+	assert.deepEqual(issues[1], {
+		coverId: idB,
+		recipeTitles: ['Roasted Carrots'],
+		reason: UNAVAILABLE_LOCAL_COVER_REASON,
+		kind: 'missing-local',
+		retryable: false
+	});
 });

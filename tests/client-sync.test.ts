@@ -8759,3 +8759,137 @@ test('six 30-second foreground ticks synchronize two idle household devices whil
 		dispose();
 	}
 });
+
+test('restoreDetachedHouseholdRecovery and restoreDetachedRecovery restore snapshots without overwriting newer detachments or mismatched users', async () => {
+	const {
+		createKitchenSync: createSync,
+		detachHouseholdStorage: detachStorage,
+		readDetachedHouseholdRecovery: readDetached,
+		restoreDetachedHouseholdRecovery: restoreDetached
+	} = await import('../src/lib/client-sync.ts');
+	const storage = memoryStorage();
+	const currentUser: User = {
+		id: 'u-restore',
+		name: 'Alex',
+		email: 'alex@example.com',
+		householdId: 'home-current',
+		householdName: 'Current Home'
+	};
+	const oldHome: User = { ...currentUser, householdId: 'home-old' };
+	const otherUser: User = {
+		id: 'u-other',
+		name: 'Sam',
+		email: 'sam@example.com',
+		householdId: 'home-other',
+		householdName: 'Other Home'
+	};
+
+	const oldState = createNewUserState();
+	oldState.pantry.push({
+		id: 'p-old-1',
+		name: 'Cardamom',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Spices'
+	});
+	const detached = detachStorage(storage, oldHome, {
+		now: 1000,
+		baseline: { state: createNewUserState(), etag: '"etag-old-1"' },
+		memoryRecords: [
+			{
+				writerId: 'w-old',
+				pending: {
+					userId: oldHome.id,
+					householdId: oldHome.householdId,
+					base: createNewUserState(),
+					local: oldState,
+					etag: '"etag-old-1"',
+					updatedAt: 1000
+				},
+				keys: []
+			}
+		]
+	});
+	assert.ok(detached);
+
+	let activeUser: User = currentUser;
+	let state = createNewUserState();
+	let statusCount = 0;
+	const client = createSync({
+		storage,
+		getUser: () => activeUser,
+		getState: () => state,
+		setState: (next) => {
+			state = structuredClone(next);
+		},
+		onStatus: () => {
+			statusCount += 1;
+		},
+		transport: () => ({
+			identity: { userId: activeUser.id, householdId: activeUser.householdId },
+			get: async () => ({
+				state: createNewUserState(),
+				etag: '"etag-cur"',
+				userId: activeUser.id,
+				householdId: activeUser.householdId
+			}),
+			put: async (next) => ({ state: next, etag: '"etag-cur-2"' })
+		})
+	});
+	client.initialize(currentUser, createNewUserState(), '"etag-cur"');
+
+	// Discard and restore via client.restoreDetachedRecovery
+	const snapshot = client.detachedRecovery(currentUser);
+	assert.equal(snapshot.length, 1);
+	client.discardDetachedRecovery(undefined, currentUser);
+	assert.equal(client.hasDetachedRecovery(currentUser), false);
+	assert.equal(readDetached(storage, currentUser).length, 0);
+
+	const beforeStatus = statusCount;
+	const restored = client.restoreDetachedRecovery(snapshot, currentUser);
+	assert.equal(restored.length, 1);
+	assert.equal(client.hasDetachedRecovery(currentUser), true);
+	assert.equal(readDetached(storage, currentUser).length, 1);
+	assert.equal(readDetached(storage, currentUser)[0]?.householdId, 'home-old');
+	assert.ok(statusCount > beforeStatus);
+
+	// Newer concurrent detachment must NOT be overwritten by an older snapshot
+	const newerState = createNewUserState();
+	newerState.pantry.push({
+		id: 'p-newer-1',
+		name: 'Saffron',
+		quantity: 2,
+		unit: 'g',
+		category: 'Spices'
+	});
+	detachStorage(storage, oldHome, {
+		now: 2000,
+		baseline: { state: createNewUserState(), etag: '"etag-old-2"' },
+		memoryRecords: [
+			{
+				writerId: 'w-old-new',
+				pending: {
+					userId: oldHome.id,
+					householdId: oldHome.householdId,
+					base: createNewUserState(),
+					local: newerState,
+					etag: '"etag-old-2"',
+					updatedAt: 2000
+				},
+				keys: []
+			}
+		]
+	});
+	assert.equal(restoreDetached(storage, currentUser, snapshot).length, 0);
+	assert.equal(client.restoreDetachedRecovery(snapshot, currentUser).length, 0);
+	assert.equal(readDetached(storage, currentUser)[0]?.detachedAt, 2000);
+
+	// Mismatched active user cannot restore another user's snapshot
+	client.discardDetachedRecovery(undefined, currentUser);
+	activeUser = otherUser;
+	client.initialize(otherUser, createNewUserState(), '"etag-other"');
+	assert.equal(client.restoreDetachedRecovery(snapshot, currentUser).length, 0);
+	assert.equal(client.restoreDetachedRecovery(snapshot, otherUser).length, 0);
+	assert.equal(readDetached(storage, currentUser).length, 0);
+	assert.equal(readDetached(storage, otherUser).length, 0);
+});

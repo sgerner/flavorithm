@@ -650,6 +650,17 @@ function injectContinuationHook(svelteSource: string): string {
 		set resumeDialog(value: ResumeDialog) { resumeDialog = value; },
 		get query() { return query; },
 		set query(value: string) { query = value; },
+		get filter() { return filter; },
+		set filter(value: string) { filter = value; },
+		get selectedTags() { return selectedTags; },
+		set selectedTags(value: string[]) { selectedTags = value; },
+		get selectedCuisine() { return selectedCuisine; },
+		set selectedCuisine(value: string) { selectedCuisine = value; },
+		get priorityPantryIds() { return priorityPantryIds; },
+		set priorityPantryIds(value: string[]) { priorityPantryIds = value; },
+		get sessionExpired() { return sessionExpired; },
+		set sessionExpired(value: boolean) { sessionExpired = value; },
+		get householdLocked() { return householdLocked; },
 		get searchQuery() { return searchQuery; },
 		set searchQuery(value: string) { searchQuery = value; },
 		get searchedQuery() { return searchedQuery; },
@@ -886,6 +897,12 @@ type PageContinuationApi = {
 	importSession: importSessionMod.ImportSession;
 	resumeDialog: ResumeDialog;
 	query: string;
+	filter: string;
+	selectedTags: string[];
+	selectedCuisine: string;
+	priorityPantryIds: string[];
+	sessionExpired: boolean;
+	readonly householdLocked: boolean;
 	searchQuery: string;
 	searchedQuery: string;
 	searchResults: { title: string; url: string; description: string }[];
@@ -931,7 +948,11 @@ type PageContinuationApi = {
 	readonly toastActionLabel: string;
 	readonly editingShoppingId: string;
 	generatedBatch: importSessionMod.GeneratedRecipeBatch;
-	pendingNutrition: { recipeId: string; nutrition: Recipe['nutrition'] } | null;
+	pendingNutrition: {
+		recipeId: string;
+		nutrition: Recipe['nutrition'];
+		requested: importSessionMod.NutritionRefreshSnapshot;
+	} | null;
 	busy: boolean;
 	readonly generateBusy: boolean;
 	readonly nutritionBusy: boolean;
@@ -2311,7 +2332,13 @@ test('refreshNutrition validates flat NutritionSchema, stages diff for captured 
 		assert.equal(api.nutritionBusy, false);
 		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingNutrition)), {
 			recipeId: 'pasta-1',
-			nutrition: flatNutritionResponse
+			nutrition: flatNutritionResponse,
+			requested: {
+				servings: api.kitchen.recipes[0]!.servings,
+				ingredients: JSON.parse(JSON.stringify(api.kitchen.recipes[0]!.ingredients)),
+				nutrition: originalPastaNutrition,
+				nutritionStale: true
+			}
 		});
 		assert.deepEqual(JSON.parse(JSON.stringify(api.selected?.nutrition)), originalPastaNutrition);
 		assert.equal(api.selected?.nutritionStale, true);
@@ -2338,7 +2365,13 @@ test('refreshNutrition validates flat NutritionSchema, stages diff for captured 
 		assert.deepEqual(JSON.parse(JSON.stringify(api.selected?.nutrition)), originalPastaNutrition);
 		assert.deepEqual(JSON.parse(JSON.stringify(api.pendingNutrition)), {
 			recipeId: 'pasta-1',
-			nutrition: flatNutritionResponse
+			nutrition: flatNutritionResponse,
+			requested: {
+				servings: api.kitchen.recipes[0]!.servings,
+				ingredients: JSON.parse(JSON.stringify(api.kitchen.recipes[0]!.ingredients)),
+				nutrition: originalPastaNutrition,
+				nutritionStale: true
+			}
 		});
 
 		// Apply again, mutate kitchen before Undo, and verify conservative stale-snapshot guard
@@ -4376,6 +4409,11 @@ test('dismissing Generate preserves saved preferences and submitting carries the
 		await api.generate();
 		assert.equal(api.modal, 'generate');
 		assert.equal(api.generatedBatch.reviewing, true);
+		assert.deepEqual(api.generatedBatch.selectedIds, []);
+		api.generatedBatch.selectedIds = importSessionMod.toggleGeneratedCandidate(
+			api.generatedBatch.selectedIds,
+			api.generatedBatch.candidates[0]!.id
+		);
 		api.saveGeneratedBatch();
 		assert.equal(api.modal, '');
 		assert.equal(aiPayloads.length, 2);
@@ -7184,6 +7222,221 @@ test('pantry dialogs forward manual batch and per-row scanned Best before dates,
 		await api.addIngredients();
 		assert.equal(api.pantryExpiresError, 'Enter a valid best-before date.');
 		assert.equal(api.kitchen.pantry.length, 1);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('generated review omits conflicting candidates, preserves Discover filters on stage/discard/close, resets reviewing on close/pantry shortcut, and enforces session lock and nutrition staleness guards', async () => {
+	const safeCandidate: Recipe = {
+		...makeRecipe('gen-safe', 'Roasted Chickpea Salad'),
+		prepTime: 10,
+		cookTime: 20,
+		time: 30,
+		saved: false,
+		ingredients: [
+			{
+				name: 'chickpeas',
+				quantity: 1,
+				unit: 'can',
+				section: 'Salad',
+				note: 'drained and patted dry'
+			},
+			{ name: 'lemon juice', quantity: 2, unit: 'tbsp', section: 'Dressing' }
+		],
+		steps: ['Roast chickpeas until crisp.', 'Whisk lemon juice and toss.'],
+		stepSections: ['Salad', 'Dressing']
+	};
+	const peanutCandidate: Recipe = {
+		...makeRecipe('gen-peanut', 'Spicy Peanut Noodles'),
+		prepTime: 15,
+		cookTime: 10,
+		time: 25,
+		saved: false,
+		ingredients: [
+			{ name: 'rice noodles', quantity: 200, unit: 'g' },
+			{ name: 'peanut butter', quantity: 3, unit: 'tbsp', note: 'creamy' }
+		]
+	};
+	const freshNutrition: Recipe['nutrition'] = {
+		calories: 510,
+		fat: 14,
+		saturatedFat: 2,
+		sodium: 420,
+		carbs: 64,
+		fiber: 10,
+		sugar: 6,
+		protein: 24
+	};
+
+	const harness = createReactivePage({
+		fetchImpl: async (input, init) => {
+			const url = String(input);
+			if (url.endsWith('/api/ai')) {
+				const body = JSON.parse(String(init?.body ?? '{}'));
+				if (body.action === 'generate') {
+					return new Response(JSON.stringify({ recipes: [safeCandidate, peanutCandidate] }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+				if (body.action === 'nutrition') {
+					return new Response(JSON.stringify(freshNutrition), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					});
+				}
+			}
+			return new Response(
+				JSON.stringify({
+					ok: true,
+					providers: [],
+					accounts: [],
+					configured: false,
+					mode: 'unavailable'
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		const existing = makeRecipe('existing-1', 'Existing Soup');
+		existing.nutritionStale = true;
+		api.user = { ...userA };
+		api.apiKey = 'sk-test';
+		api.kitchen.preferences.provider = 'openai';
+		api.kitchen.preferences.model = 'gpt-4o-mini';
+		api.kitchen.preferences.diet = 'none';
+		api.kitchen.preferences.allergies = 'peanuts';
+		api.kitchen.recipes = [existing];
+		api.kitchen.pantry = [
+			{ id: 'p-spinach', name: 'spinach', quantity: 200, unit: 'g', category: 'Produce' }
+		];
+
+		// Set active Discover filters before opening Generate
+		api.page = 'discover';
+		api.query = 'lentil';
+		api.filter = 'Use pantry';
+		api.selectedTags = ['Quick'];
+		api.selectedCuisine = 'Mediterranean';
+
+		api.openGenerate();
+		api.prompt = 'weeknight bowls';
+		await api.generate();
+
+		// 1. Conflicting candidate is unchecked by default while conflict-free candidate is checked.
+		assert.equal(api.generatedBatch.reviewing, true);
+		assert.deepEqual(api.generatedBatch.selectedIds, ['gen-safe']);
+		assert.deepEqual(api.generatedBatch.preferences, { diet: 'none', allergies: 'peanuts' });
+
+		// 2. Staging does NOT wipe Discover filters.
+		assert.equal(api.query, 'lentil');
+		assert.equal(api.filter, 'Use pantry');
+		assert.deepEqual([...api.selectedTags], ['Quick']);
+		assert.equal(api.selectedCuisine, 'Mediterranean');
+
+		// 3. Closing the modal during review clears reviewing=false while keeping candidates and filters intact.
+		api.closeDialog();
+		assert.equal(api.modal, '');
+		assert.equal(api.generatedBatch.reviewing, false);
+		assert.equal(api.generatedBatch.candidates.length, 2);
+		assert.equal(api.query, 'lentil');
+		assert.equal(api.filter, 'Use pantry');
+
+		// 4. Triggering a pantry shortcut and reopening Generate opens the prompt form (reviewing=false) while keeping candidates available.
+		api.cookFromPantry();
+		api.openGenerate();
+		assert.equal(api.modal, 'generate');
+		assert.equal(api.generatedBatch.reviewing, false);
+		assert.equal(api.generatedBatch.candidates.length, 2);
+		assert.match(api.prompt, /spinach/i);
+
+		// Restore Discover filters and return to reviewing candidates
+		api.query = 'lentil';
+		api.filter = 'Use pantry';
+		api.selectedTags = ['Quick'];
+		api.selectedCuisine = 'Mediterranean';
+		api.generatedBatch.reviewing = true;
+
+		// 5. householdLocked blocks saveGeneratedBatch without mutating recipes or filters.
+		api.sessionExpired = true;
+		assert.equal(api.householdLocked, true);
+		api.saveGeneratedBatch();
+		assert.equal(api.modal, 'auth');
+		assert.deepEqual(
+			api.kitchen.recipes.map((r) => r.id),
+			['existing-1']
+		);
+		assert.equal(api.query, 'lentil');
+		assert.equal(api.generatedBatch.candidates.length, 2);
+
+		// Unlock, save generated batch -> Discover filters reset; Undo restores recipes AND prior filters.
+		api.sessionExpired = false;
+		api.modal = 'generate';
+		api.generatedBatch.reviewing = true;
+		api.saveGeneratedBatch();
+		assert.equal(api.modal, '');
+		assert.deepEqual(
+			api.kitchen.recipes.map((r) => r.id),
+			['gen-safe', 'existing-1']
+		);
+		assert.equal(api.query, '');
+		assert.equal(api.filter, 'For you');
+		assert.deepEqual([...api.selectedTags], []);
+		assert.equal(api.selectedCuisine, '');
+
+		assert.ok(api.toastUndo);
+		api.toastUndo!();
+		assert.deepEqual(
+			api.kitchen.recipes.map((r) => r.id),
+			['existing-1']
+		);
+		assert.equal(api.query, 'lentil');
+		assert.equal(api.filter, 'Use pantry');
+		assert.deepEqual([...api.selectedTags], ['Quick']);
+		assert.equal(api.selectedCuisine, 'Mediterranean');
+
+		// Discard leaves Discover filters intact.
+		api.discardGeneratedBatch();
+		assert.equal(api.generatedBatch.candidates.length, 0);
+		assert.equal(api.query, 'lentil');
+		assert.equal(api.filter, 'Use pantry');
+
+		// 6. applyStagedNutrition blocks when householdLocked is true, clears reactively on live divergence, and rejects stale writes.
+		api.closeDialog();
+		api.selected = api.kitchen.recipes[0]!;
+		await api.refreshNutrition();
+		assert.ok(api.pendingNutrition);
+		assert.equal(api.pendingNutrition?.recipeId, 'existing-1');
+
+		api.sessionExpired = true;
+		api.applyStagedNutrition();
+		assert.equal(api.modal, 'auth');
+		assert.equal(api.kitchen.recipes[0]?.nutrition.calories, existing.nutrition.calories);
+		assert.ok(api.pendingNutrition);
+
+		// Unlock and simulate an in-place sync modifying servings before approval (without flushing effect first)
+		api.sessionExpired = false;
+		api.modal = '';
+		api.kitchen.recipes[0]!.servings = 8;
+		api.applyStagedNutrition();
+		assert.equal(api.pendingNutrition, null);
+		assert.equal(api.kitchen.recipes[0]?.nutrition.calories, existing.nutrition.calories);
+		assert.match(api.toastMessage, /Ingredients or servings changed/);
+
+		// Re-stage and verify reactive $effect clears pendingNutrition when live nutrition changes via sync
+		await api.refreshNutrition();
+		await svelte.tick();
+		assert.ok(api.pendingNutrition);
+		api.kitchen.recipes = api.kitchen.recipes.map((recipe) =>
+			recipe.id === 'existing-1'
+				? { ...recipe, nutrition: { ...recipe.nutrition, calories: 777 } }
+				: recipe
+		);
+		await svelte.tick();
+		assert.equal(api.pendingNutrition, null);
 	} finally {
 		harness.dispose();
 	}

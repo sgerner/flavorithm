@@ -80,10 +80,219 @@ const detachedRecoveryKey = (user: Pick<User, 'id' | 'householdId'>) =>
 	`${detachedRecoveryPrefix(user.id)}${encodeURIComponent(user.householdId)}`;
 const detachedRecoveryIndexKey = (userId: string) =>
 	`flavorithm-detached-recovery-index:v1:${encodeURIComponent(userId)}:list`;
+export const COVER_UPLOAD_QUEUE_PREFIX = 'flavorithm-cover-upload-queue:v1:';
+export const coverUploadQueueStorageKey = (user: Pick<User, 'id' | 'householdId'>) =>
+	`${COVER_UPLOAD_QUEUE_PREFIX}${encodeURIComponent(user.id)}:${encodeURIComponent(user.householdId)}`;
+const COVER_QUEUE_ID_PATTERN = /^[a-f0-9]{64}$/;
+const MAX_COVER_QUEUE_ERROR_LENGTH = 500;
 export const MAX_PENDING_JOURNAL_ENTRIES = 64;
 export const MAX_QUARANTINED_JOURNAL_ENTRIES = 8;
 
-/** Purge cached confirmed baselines, pending journals, and quarantined entries for a household. */
+export type CoverUploadQueue = {
+	ids: string[];
+	failedIds: string[];
+	missingIds: string[];
+	error: string;
+	updatedAt: number;
+};
+
+function sanitizeCoverQueueIds(values: unknown): string[] {
+	if (!Array.isArray(values)) return [];
+	const seen = new Set<string>();
+	const result: string[] = [];
+	for (const entry of values) {
+		if (typeof entry !== 'string' || !COVER_QUEUE_ID_PATTERN.test(entry) || seen.has(entry)) {
+			continue;
+		}
+		seen.add(entry);
+		result.push(entry);
+	}
+	return result;
+}
+
+function emptyCoverUploadQueue(): CoverUploadQueue {
+	return { ids: [], failedIds: [], missingIds: [], error: '', updatedAt: 0 };
+}
+
+function normalizeCoverUploadQueue(candidate: Partial<CoverUploadQueue>): CoverUploadQueue {
+	const ids = sanitizeCoverQueueIds(candidate.ids);
+	const idSet = new Set(ids);
+	const failedIds = sanitizeCoverQueueIds(candidate.failedIds).filter((id) => idSet.has(id));
+	const missingIds = sanitizeCoverQueueIds(candidate.missingIds).filter((id) => idSet.has(id));
+	for (const id of missingIds) {
+		if (!failedIds.includes(id)) failedIds.push(id);
+	}
+	const rawError = typeof candidate.error === 'string' ? candidate.error.trim() : '';
+	const error =
+		failedIds.length > 0 || missingIds.length > 0
+			? rawError.slice(0, MAX_COVER_QUEUE_ERROR_LENGTH)
+			: '';
+	const updatedAt =
+		typeof candidate.updatedAt === 'number' && Number.isFinite(candidate.updatedAt)
+			? candidate.updatedAt
+			: 0;
+	return { ids, failedIds, missingIds, error, updatedAt };
+}
+
+export function readCoverUploadQueue(
+	storage: Pick<StorageLike, 'getItem'> | null | undefined,
+	user: Pick<User, 'id' | 'householdId'> | null | undefined
+): CoverUploadQueue {
+	if (!storage || !user?.id || !user?.householdId) return emptyCoverUploadQueue();
+	try {
+		const raw = storage.getItem(coverUploadQueueStorageKey(user));
+		if (!raw) return emptyCoverUploadQueue();
+		const parsed = JSON.parse(raw);
+		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+			return emptyCoverUploadQueue();
+		}
+		return normalizeCoverUploadQueue(parsed as Partial<CoverUploadQueue>);
+	} catch {
+		return emptyCoverUploadQueue();
+	}
+}
+
+export function writeCoverUploadQueue(
+	storage: Pick<StorageLike, 'setItem' | 'removeItem'> | null | undefined,
+	user: Pick<User, 'id' | 'householdId'> | null | undefined,
+	queue: Partial<CoverUploadQueue>
+): CoverUploadQueue {
+	const normalized = normalizeCoverUploadQueue(queue);
+	if (!storage || !user?.id || !user?.householdId) return normalized;
+	const storageKey = coverUploadQueueStorageKey(user);
+	try {
+		if (normalized.ids.length === 0) {
+			storage.removeItem(storageKey);
+		} else {
+			storage.setItem(storageKey, JSON.stringify(normalized));
+		}
+	} catch {
+		// Ignore quota or restricted storage errors.
+	}
+	return normalized;
+}
+
+export function enqueueCoverUploadIds(
+	storage: Pick<StorageLike, 'getItem' | 'setItem' | 'removeItem'> | null | undefined,
+	user: Pick<User, 'id' | 'householdId'> | null | undefined,
+	coverIds: Iterable<string>,
+	now = Date.now()
+): CoverUploadQueue {
+	const current = readCoverUploadQueue(storage, user);
+	const incoming = sanitizeCoverQueueIds(Array.from(coverIds));
+	if (incoming.length === 0) return current;
+	const incomingSet = new Set(incoming);
+	const mergedIds = sanitizeCoverQueueIds([...current.ids, ...incoming]);
+	const remainingFailed = current.failedIds.filter((id) => !incomingSet.has(id));
+	const remainingMissing = current.missingIds.filter((id) => !incomingSet.has(id));
+	return writeCoverUploadQueue(storage, user, {
+		ids: mergedIds,
+		failedIds: remainingFailed,
+		missingIds: remainingMissing,
+		error: remainingFailed.length > 0 || remainingMissing.length > 0 ? current.error : '',
+		updatedAt: now
+	});
+}
+
+export function removeCoverUploadIds(
+	storage: Pick<StorageLike, 'getItem' | 'setItem' | 'removeItem'> | null | undefined,
+	user: Pick<User, 'id' | 'householdId'> | null | undefined,
+	coverIds: Iterable<string>,
+	now = Date.now()
+): CoverUploadQueue {
+	const current = readCoverUploadQueue(storage, user);
+	const removeSet = new Set(sanitizeCoverQueueIds(Array.from(coverIds)));
+	if (removeSet.size === 0 || current.ids.length === 0) return current;
+	const ids = current.ids.filter((id) => !removeSet.has(id));
+	const failedIds = current.failedIds.filter((id) => !removeSet.has(id));
+	const missingIds = current.missingIds.filter((id) => !removeSet.has(id));
+	return writeCoverUploadQueue(storage, user, {
+		ids,
+		failedIds,
+		missingIds,
+		error: failedIds.length > 0 || missingIds.length > 0 ? current.error : '',
+		updatedAt: ids.length > 0 ? now : 0
+	});
+}
+
+export function recordCoverUploadFailure(
+	storage: Pick<StorageLike, 'getItem' | 'setItem' | 'removeItem'> | null | undefined,
+	user: Pick<User, 'id' | 'householdId'> | null | undefined,
+	options: {
+		failedIds: Iterable<string>;
+		missingIds?: Iterable<string>;
+		error: string;
+		now?: number;
+	}
+): CoverUploadQueue {
+	const current = readCoverUploadQueue(storage, user);
+	const nextFailed = sanitizeCoverQueueIds(Array.from(options.failedIds));
+	const nextMissing = sanitizeCoverQueueIds(Array.from(options.missingIds ?? []));
+	const ids = sanitizeCoverQueueIds([...current.ids, ...nextFailed, ...nextMissing]);
+	const failedIds = sanitizeCoverQueueIds([...current.failedIds, ...nextFailed, ...nextMissing]);
+	const missingIds = sanitizeCoverQueueIds([...current.missingIds, ...nextMissing]);
+	return writeCoverUploadQueue(storage, user, {
+		ids,
+		failedIds,
+		missingIds,
+		error: options.error || current.error,
+		updatedAt: options.now ?? Date.now()
+	});
+}
+
+export function pruneUnreferencedCoverUploadQueue(
+	storage: Pick<StorageLike, 'getItem' | 'setItem' | 'removeItem'> | null | undefined,
+	user: Pick<User, 'id' | 'householdId'> | null | undefined,
+	referencedIds: Iterable<string>,
+	now = Date.now()
+): CoverUploadQueue {
+	const current = readCoverUploadQueue(storage, user);
+	if (current.ids.length === 0) return current;
+	const referencedSet = new Set(sanitizeCoverQueueIds(Array.from(referencedIds)));
+	const ids = current.ids.filter((id) => referencedSet.has(id));
+	if (ids.length === current.ids.length) return current;
+	const idSet = new Set(ids);
+	const failedIds = current.failedIds.filter((id) => idSet.has(id));
+	const missingIds = current.missingIds.filter((id) => idSet.has(id));
+	return writeCoverUploadQueue(storage, user, {
+		ids,
+		failedIds,
+		missingIds,
+		error: failedIds.length > 0 || missingIds.length > 0 ? current.error : '',
+		updatedAt: ids.length > 0 ? now : 0
+	});
+}
+
+export function listAllQueuedCoverIds(
+	storage: Pick<StorageLike, 'getItem' | 'key' | 'length'> | null | undefined
+): Set<string> {
+	const protectedIds = new Set<string>();
+	if (!storage || typeof storage.length !== 'number' || typeof storage.key !== 'function') {
+		return protectedIds;
+	}
+	try {
+		for (let index = 0; index < storage.length; index += 1) {
+			const storageKey = storage.key(index);
+			if (!storageKey || !storageKey.startsWith(COVER_UPLOAD_QUEUE_PREFIX)) continue;
+			const raw = storage.getItem(storageKey);
+			if (!raw) continue;
+			try {
+				const parsed = JSON.parse(raw);
+				if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+				for (const id of sanitizeCoverQueueIds((parsed as Partial<CoverUploadQueue>).ids)) {
+					protectedIds.add(id);
+				}
+			} catch {
+				// Ignore malformed queue entries while scanning.
+			}
+		}
+	} catch {
+		// Best-effort enumeration in restricted environments.
+	}
+	return protectedIds;
+}
+
+/** Purge cached confirmed baselines, pending journals, quarantined entries, and cover upload queues for a household. */
 export function purgeHouseholdStorage(
 	storage: StorageLike,
 	user: Pick<User, 'id' | 'householdId'>
@@ -98,6 +307,7 @@ export function purgeHouseholdStorage(
 	const keysToRemove = new Set<string>([
 		confirmedStorageKey(user),
 		syncLineageStorageKey(user),
+		coverUploadQueueStorageKey(user),
 		key(user),
 		`${qPrefix}legacy-main`
 	]);
@@ -366,6 +576,62 @@ export function clearDetachedHouseholdRecovery(
 		}
 	}
 	writeDetachedIndex(storage, user.id, remainingHouseholds);
+}
+
+/**
+ * Restore previously snapshotted detached household recovery entries for `user.id` into storage
+ * without overwriting newer concurrent detachments for the same household.
+ */
+export function restoreDetachedHouseholdRecovery(
+	storage: StorageLike,
+	user: Pick<User, 'id'>,
+	entries: readonly DetachedHouseholdRecovery[]
+): DetachedHouseholdRecovery[] {
+	const restored: DetachedHouseholdRecovery[] = [];
+	const existingHouseholds = new Set(
+		readDetachedHouseholdRecovery(storage, user).map((entry) => entry.householdId)
+	);
+	for (const entry of entries) {
+		if (
+			!entry ||
+			entry.userId !== user.id ||
+			typeof entry.householdId !== 'string' ||
+			!entry.householdId
+		) {
+			continue;
+		}
+		if (
+			!entry.pending &&
+			(!entry.records || entry.records.length === 0) &&
+			(!entry.quarantined || entry.quarantined.length === 0)
+		) {
+			continue;
+		}
+		const targetKey = detachedRecoveryKey({ id: user.id, householdId: entry.householdId });
+		let existing: DetachedHouseholdRecovery | null = null;
+		try {
+			const raw = storage.getItem(targetKey);
+			existing = raw ? parseDetachedRecoveryRaw(raw, user.id, entry.householdId) : null;
+		} catch {
+			existing = null;
+		}
+		if (existing && existing.detachedAt >= entry.detachedAt) {
+			existingHouseholds.add(entry.householdId);
+			continue;
+		}
+		const cloned = cloneKitchenValue(entry);
+		try {
+			storage.setItem(targetKey, JSON.stringify(cloned));
+			existingHouseholds.add(entry.householdId);
+			restored.push(cloned);
+		} catch {
+			// Ignore blocked or read-only storage errors during restore.
+		}
+	}
+	if (restored.length > 0) {
+		writeDetachedIndex(storage, user.id, [...existingHouseholds]);
+	}
+	return restored;
 }
 
 function readStoredConfirmedForDetach(
@@ -2239,9 +2505,6 @@ export function cloneKitchenValue<T>(value: T): T {
 		throw error;
 	}
 }
-
-export const cloneJsonValue = cloneKitchenValue;
-export { cloneKitchenValue as cloneSnapshot };
 
 const collectionIndexCache = new WeakMap<
 	readonly unknown[],
@@ -5402,8 +5665,7 @@ function composeDeltaPair(
 	secondBase: AppState,
 	secondLocal: AppState,
 	prefer?: 'local' | 'remote',
-	deletedOfflinePaths?: Set<string>,
-	cloneResult = true
+	deletedOfflinePaths?: Set<string>
 ): { base: AppState; local: AppState; conflicts: DetailedConflict[] } {
 	const conflicts: DetailedConflict[] = [];
 	let cachedLocalsDiffer: boolean | undefined;
@@ -5562,22 +5824,22 @@ function composeDeltaPair(
 
 	if (equal(secondLocal, secondBase)) {
 		return {
-			base: cloneResult ? cloneKitchenValue(firstBase) : firstBase,
-			local: cloneResult ? cloneKitchenValue(firstLocal) : firstLocal,
+			base: firstBase,
+			local: firstLocal,
 			conflicts: []
 		};
 	}
 	if (!deletedOfflinePaths?.size && equal(firstLocal, firstBase)) {
 		return {
-			base: cloneResult ? cloneKitchenValue(secondBase) : secondBase,
-			local: cloneResult ? cloneKitchenValue(secondLocal) : secondLocal,
+			base: secondBase,
+			local: secondLocal,
 			conflicts: []
 		};
 	}
 	if (!deletedOfflinePaths && equal(secondBase, firstLocal)) {
 		return {
-			base: cloneResult ? cloneKitchenValue(firstBase) : firstBase,
-			local: cloneResult ? cloneKitchenValue(secondLocal) : secondLocal,
+			base: firstBase,
+			local: secondLocal,
 			conflicts: []
 		};
 	}
@@ -5627,20 +5889,17 @@ function composeDeltaPair(
 		'kitchen',
 		[]
 	);
-	const rawComposedBase = composed.base as AppState;
+	const base = composed.base as AppState;
 	const rawComposedLocal = composed.local as AppState;
-	const base = cloneResult ? (cloneKitchenValue(rawComposedBase) as AppState) : rawComposedBase;
-	const local = cloneResult
-		? (cloneKitchenValue(rawComposedLocal) as AppState)
-		: {
-				...rawComposedLocal,
-				pantry: rawComposedLocal.pantry.slice(),
-				recipes: validatedImmutableRecipes.has(rawComposedLocal.recipes)
-					? rawComposedLocal.recipes
-					: rawComposedLocal.recipes.slice(),
-				meals: rawComposedLocal.meals.slice(),
-				shopping: rawComposedLocal.shopping.slice()
-			};
+	const local: AppState = {
+		...rawComposedLocal,
+		pantry: rawComposedLocal.pantry.slice(),
+		recipes: validatedImmutableRecipes.has(rawComposedLocal.recipes)
+			? rawComposedLocal.recipes
+			: rawComposedLocal.recipes.slice(),
+		meals: rawComposedLocal.meals.slice(),
+		shopping: rawComposedLocal.shopping.slice()
+	};
 	reconcileOrphanedMeals(local, secondLocal, firstLocal, conflicts, prefer);
 	if (canDecomposeConcurrentMealDeductions && sharedMealBase) {
 		local.meals = normalizeMergedMeals(local.meals);
@@ -5667,7 +5926,7 @@ function composeDeltaPair(
 function composePendingKitchenJournalDetailed(
 	records: PendingJournalRecord[],
 	prefer?: 'local' | 'remote',
-	cloneSingle: boolean | 'sync' = true
+	cloneSingle = false
 ): {
 	ordered: PendingJournalRecord[];
 	base: AppState;
@@ -5680,21 +5939,15 @@ function composePendingKitchenJournalDetailed(
 	if (orderedCanonical.length === 1) {
 		return {
 			ordered,
-			base:
-				cloneSingle === 'sync'
-					? cloneKitchenStateForSync(orderedCanonical[0].pending.base)
-					: cloneSingle
-						? cloneKitchenValue(orderedCanonical[0].pending.base)
-						: orderedCanonical[0].pending.base,
-			local:
-				cloneSingle === 'sync'
-					? cloneKitchenStateForSync(
-							orderedCanonical[0].pending.local,
-							orderedCanonical[0].pending.base
-						)
-					: cloneSingle
-						? cloneKitchenValue(orderedCanonical[0].pending.local)
-						: orderedCanonical[0].pending.local,
+			base: cloneSingle
+				? cloneKitchenStateForSync(orderedCanonical[0].pending.base)
+				: orderedCanonical[0].pending.base,
+			local: cloneSingle
+				? cloneKitchenStateForSync(
+						orderedCanonical[0].pending.local,
+						orderedCanonical[0].pending.base
+					)
+				: orderedCanonical[0].pending.local,
 			conflicts: []
 		};
 	}
@@ -5711,20 +5964,17 @@ function composePendingKitchenJournalDetailed(
 			record.pending.base,
 			record.pending.local,
 			prefer,
-			deletedOfflinePaths,
-			isLastStep && cloneSingle === true
+			deletedOfflinePaths
 		);
-		effectiveBase =
-			isLastStep && cloneSingle === 'sync' ? cloneKitchenStateForSync(step.base) : step.base;
+		effectiveBase = isLastStep && cloneSingle ? cloneKitchenStateForSync(step.base) : step.base;
 		effectiveLocal =
-			isLastStep && cloneSingle === 'sync'
-				? cloneKitchenStateForSync(step.local, effectiveBase)
-				: step.local;
+			isLastStep && cloneSingle ? cloneKitchenStateForSync(step.local, effectiveBase) : step.local;
 		rawConflicts.push(...step.conflicts);
 	}
 	return { ordered, base: effectiveBase, local: effectiveLocal, conflicts: rawConflicts };
 }
 
+/** Compose ordered journal records into a single (effectiveBase, effectiveLocal) delta for sync. */
 export function composePendingKitchenJournalForSync(
 	records: PendingJournalRecord[],
 	prefer?: 'local' | 'remote'
@@ -5734,38 +5984,7 @@ export function composePendingKitchenJournalForSync(
 	local: AppState;
 	conflicts: SyncConflict[];
 } | null {
-	const composed = composePendingKitchenJournalDetailed(records, prefer, 'sync');
-	if (!composed) return null;
-	const conflicts: SyncConflict[] = [];
-	for (const conflict of composed.conflicts) {
-		const entry: SyncConflict = {
-			path: conflict.path,
-			local: conflict.local,
-			remote: conflict.remote
-		};
-		const existingIndex = conflicts.findIndex((item) => item.path === conflict.path);
-		if (existingIndex >= 0) conflicts[existingIndex] = entry;
-		else conflicts.push(entry);
-	}
-	return {
-		ordered: composed.ordered,
-		base: composed.base,
-		local: composed.local,
-		conflicts
-	};
-}
-
-/** Compose ordered journal records into a single (effectiveBase, effectiveLocal) delta. */
-export function composePendingKitchenJournal(
-	records: PendingJournalRecord[],
-	prefer?: 'local' | 'remote'
-): {
-	ordered: PendingJournalRecord[];
-	base: AppState;
-	local: AppState;
-	conflicts: SyncConflict[];
-} | null {
-	const composed = composePendingKitchenJournalDetailed(records, prefer);
+	const composed = composePendingKitchenJournalDetailed(records, prefer, true);
 	if (!composed) return null;
 	const conflicts: SyncConflict[] = [];
 	for (const conflict of composed.conflicts) {

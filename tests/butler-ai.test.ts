@@ -1574,3 +1574,39 @@ test('butler chat wire schema preserves additionalProperties: false across all 1
 	assert.match(actions[0].summary, /lactose-free/);
 	assert.match(actions[0].details[0] ?? '', /lactose-free/);
 });
+
+test('butler chat prompt documents selectedMealId as the active scheduled meal for meal commands and cook-mode recipe.open', async () => {
+	const { createInitialState } = await import('../src/lib/data.ts');
+	const kitchen = createInitialState();
+	const meal = kitchen.meals[0]!;
+	const recipe = kitchen.recipes.find((entry) => entry.id === meal.recipeId) ?? kitchen.recipes[0]!;
+
+	await runAIRequest(
+		{
+			...request,
+			messages: [{ role: 'user', content: 'Let us cook this meal now.' }],
+			context: JSON.stringify({
+				...kitchen,
+				selectedRecipeId: recipe.id,
+				selectedMealId: meal.id,
+				today: '2026-12-07'
+			})
+		},
+		provider(
+			{
+				reply: 'Right away. I have prepared the cooking view for your review.',
+				commands: [{ type: 'recipe.open', id: recipe.id, mode: 'cook' }]
+			},
+			(body) => {
+				const system = String(body.messages[0].content);
+				assert.match(system, /When selectedMealId is set in context/);
+				assert.match(system, /"this meal"/);
+				assert.match(
+					system,
+					/meal\.complete, meal\.upsert, meal\.delete, meal\.reopen, and cook-mode recipe\.open/
+				);
+				assert.match(String(body.messages[1].content), new RegExp(`"selectedMealId":"${meal.id}"`));
+			}
+		)
+	);
+});

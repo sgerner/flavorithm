@@ -12,8 +12,11 @@ import {
 	type ImportSession
 } from '#lib/import-session.ts';
 import {
+	applyBatchRecipeTagChanges,
 	applyPastedIngredientLines,
 	applyPastedSteps,
+	buildDraftTagPickerOptions,
+	canonicalizeRecipeTagList,
 	createDraftBaseline,
 	createDraftTimeSyncState,
 	describeInvalidControl,
@@ -32,18 +35,21 @@ import {
 	isPublicIpAddress,
 	isValidNutrition,
 	isValidServings,
+	listSuggestedDraftTags,
 	MAX_DRAFT_INGREDIENTS,
 	MAX_DRAFT_STEPS,
 	MAX_SERVINGS,
 	MAX_SHOPPING_QUANTITY,
 	moveDraftItem,
 	moveDraftStep,
+	normalizePinnedTags,
 	normalizeRecipeSourceUrl,
 	NUTRITION_FIELDS,
 	openClosedImportNotes,
 	formatCompactRecipeTime,
 	parseDraftIngredientLines,
 	parseDraftIngredientQuantity,
+	parseDraftTags,
 	parseHttpsUrl,
 	parsePastedSteps,
 	recipeDetailTimeBadges,
@@ -52,8 +58,10 @@ import {
 	reconcileMergedStepSections,
 	recordManualDraftTotalTime,
 	removeDraftStep,
+	resolveCanonicalRecipeTag,
 	setDraftStepSection,
 	shouldOpenDraftNutrition,
+	toggleDraftTagList,
 	validateHttpsUrl,
 	syncDraftTimeFromSubTimes,
 	validateRecipeDraft
@@ -1230,13 +1238,40 @@ test('hasRecipeEditorChanges and validateRecipeDraft handle sourceName and sourc
 	}
 });
 
-test('normalizeRecipeSourceUrl strips hashes, trailing slashes, and tracking params on public HTTPS URLs', () => {
+test('normalizeRecipeSourceUrl strips hashes, trailing slashes, tracking params, and a single leading www. on public HTTPS URLs', () => {
 	assert.equal(
 		normalizeRecipeSourceUrl(
 			'HTTPS://Recipes.Example.COM/tomato-butter-beans/?utm_source=newsletter&UTM_MEDIUM=email&fbclid=abc123&gclid=xyz&servings=4&page=2#recipe-card'
 		),
 		'https://recipes.example.com/tomato-butter-beans?page=2&servings=4'
 	);
+	assert.equal(
+		normalizeRecipeSourceUrl('https://www.example.com/tomato-butter-beans/'),
+		'https://example.com/tomato-butter-beans'
+	);
+	assert.equal(
+		normalizeRecipeSourceUrl('HTTPS://WWW.Example.COM:443/tomato-butter-beans/?utm_source=test'),
+		'https://example.com/tomato-butter-beans'
+	);
+	assert.equal(
+		normalizeRecipeSourceUrl(
+			'https://www.example.com:8443/tomato-butter-beans/?b=2&utm_campaign=fall&a=1#steps'
+		),
+		'https://example.com:8443/tomato-butter-beans?a=1&b=2'
+	);
+	assert.equal(
+		normalizeRecipeSourceUrl('https://www.www.example.com/recipe'),
+		'https://www.example.com/recipe'
+	);
+	assert.equal(
+		normalizeRecipeSourceUrl('https://m.example.com/recipe'),
+		'https://m.example.com/recipe'
+	);
+	assert.equal(
+		normalizeRecipeSourceUrl('https://cooking.nytimes.com/recipes/123'),
+		'https://cooking.nytimes.com/recipes/123'
+	);
+	assert.equal(normalizeRecipeSourceUrl('https://www.com/recipe'), 'https://www.com/recipe');
 	assert.equal(
 		normalizeRecipeSourceUrl('https://recipes.example.com/tomato-butter-beans///'),
 		'https://recipes.example.com/tomato-butter-beans'
@@ -1246,6 +1281,7 @@ test('normalizeRecipeSourceUrl strips hashes, trailing slashes, and tracking par
 		'https://recipes.example.com'
 	);
 	assert.equal(normalizeRecipeSourceUrl('http://recipes.example.com/tomato-butter-beans'), null);
+	assert.equal(normalizeRecipeSourceUrl('http://www.example.com/tomato-butter-beans'), null);
 	assert.equal(normalizeRecipeSourceUrl('https://localhost/recipe'), null);
 	assert.equal(normalizeRecipeSourceUrl('https://127.0.0.1/recipe'), null);
 	assert.equal(normalizeRecipeSourceUrl('https://user:pass@recipes.example.com/recipe'), null);
@@ -1261,6 +1297,12 @@ test('findMatchingSavedRecipe matches saved recipes by normalized URL or title a
 		source: 'https://recipes.example.com/tomato-butter-beans/',
 		saved: true
 	});
+	const savedWwwUrlRecipe = sampleDraft({
+		id: 'saved-www-soup',
+		title: 'Golden Lentil Soup',
+		source: 'https://www.example.com/golden-lentil-soup',
+		saved: true
+	});
 	const savedTitleRecipe = sampleDraft({
 		id: 'saved-chili',
 		title: 'Weeknight Smoky Black Bean Chili',
@@ -1273,13 +1315,33 @@ test('findMatchingSavedRecipe matches saved recipes by normalized URL or title a
 		source: 'https://recipes.example.com/lemon-garlic-pasta',
 		saved: false
 	});
-	const recipes = [unsavedSeedRecipe, savedUrlRecipe, savedTitleRecipe];
+	const recipes = [unsavedSeedRecipe, savedUrlRecipe, savedWwwUrlRecipe, savedTitleRecipe];
 
 	// Matches saved URL ignoring hash, trailing slash, and tracking parameters
 	const byUrl = findMatchingSavedRecipe(recipes, {
 		url: 'https://recipes.example.com/tomato-butter-beans?utm_source=ig&fbclid=999#steps'
 	});
 	assert.deepEqual(byUrl, { recipe: savedUrlRecipe, matchedBy: 'url' });
+
+	// Matches www. and apex URLs symmetrically while keeping non-www subdomains distinct
+	assert.deepEqual(
+		findMatchingSavedRecipe(recipes, {
+			url: 'https://www.recipes.example.com/tomato-butter-beans'
+		}),
+		{ recipe: savedUrlRecipe, matchedBy: 'url' }
+	);
+	assert.deepEqual(
+		findMatchingSavedRecipe(recipes, {
+			url: 'https://example.com/golden-lentil-soup/'
+		}),
+		{ recipe: savedWwwUrlRecipe, matchedBy: 'url' }
+	);
+	assert.equal(
+		findMatchingSavedRecipe(recipes, {
+			url: 'https://m.example.com/golden-lentil-soup'
+		}),
+		null
+	);
 
 	// Prefers URL match when URL and title point to different saved recipes
 	const urlPriority = findMatchingSavedRecipe(recipes, {
@@ -1493,4 +1555,162 @@ test('reconcileMergedRecipeDurations, reconcileMergedStepSections, and draft tot
 	quickDraft.prepTime = 10;
 	quickSync.hasCustomHigherTotal = syncDraftTimeFromSubTimes(quickDraft, quickSync);
 	assert.equal(quickDraft.time, 75);
+});
+
+test('pre-indexed canonical tag lookups preserve exact-over-variant precedence, first-match tie breaking, separator-only tags, non-string filtering, and batch retained-vs-household precedence', () => {
+	// Exact case-insensitive match beats earlier stem variant
+	const variantBeforeExact = ['desserts', 'Dessert', 'high-protein', 'High Protein'];
+	assert.equal(resolveCanonicalRecipeTag('dessert', variantBeforeExact), 'Dessert');
+	assert.deepEqual(canonicalizeRecipeTagList(['dessert', 'high_protein'], variantBeforeExact), [
+		'Dessert',
+		'high-protein'
+	]);
+	assert.deepEqual(parseDraftTags('dessert, DESSERTS, high protein', variantBeforeExact), [
+		'Dessert',
+		'High Protein'
+	]);
+	assert.deepEqual(normalizePinnedTags(['dessert', 'high_protein'], variantBeforeExact), [
+		'Dessert',
+		'high-protein'
+	]);
+	assert.deepEqual(toggleDraftTagList([], 'dessert', variantBeforeExact), ['Dessert']);
+
+	// First-seen tie-breaking for both exact lowercase and variant match keys
+	const tieBreakExisting = ['Dessert', 'dessert', 'high-protein', 'high protein'];
+	assert.deepEqual(canonicalizeRecipeTagList(['DESSERT', 'high_protein'], tieBreakExisting), [
+		'Dessert',
+		'high-protein'
+	]);
+
+	// Separator-only tags return normalized label unchanged when match key is empty
+	assert.equal(resolveCanonicalRecipeTag('  ---  ', ['dessert', '---']), '---');
+	assert.deepEqual(canonicalizeRecipeTagList(['  ---  ', '---', '___', 'dessert'], ['Dessert']), [
+		'---',
+		'___',
+		'Dessert'
+	]);
+	const separatorPicker = buildDraftTagPickerOptions(['---', 'Dessert'], ['---']);
+	assert.deepEqual(
+		separatorPicker.map((opt) => ({ label: opt.label, selected: opt.selected })),
+		[
+			{ label: '---', selected: true },
+			{ label: 'Dessert', selected: false }
+		]
+	);
+	assert.deepEqual(listSuggestedDraftTags(['---', 'Dessert', 'Quick'], ['---']), [
+		'Dessert',
+		'Quick'
+	]);
+
+	// Non-string and empty entries in rawTags and existingTags are ignored safely
+	const mixedExisting = [
+		null as unknown as string,
+		undefined as unknown as string,
+		42 as unknown as string,
+		'   ',
+		'Weeknight Dinner'
+	];
+	const mixedRaw = [
+		null as unknown as string,
+		123 as unknown as string,
+		'   ',
+		'weeknight-dinners',
+		'Fresh'
+	];
+	assert.deepEqual(canonicalizeRecipeTagList(mixedRaw, mixedExisting), [
+		'Weeknight Dinner',
+		'Fresh'
+	]);
+	assert.deepEqual(normalizePinnedTags(mixedRaw, mixedExisting), ['Weeknight Dinner', 'Fresh']);
+
+	// applyBatchRecipeTagChanges preserves two-tier retained-vs-household precedence
+	const r1 = sampleDraft({ id: 'batch-1', tags: ['desserts', 'high-protein'] });
+	const r2 = sampleDraft({ id: 'batch-2', tags: ['weeknight'] });
+	const household = ['Dessert', 'High Protein', 'meal-prep'];
+	const batchResult = applyBatchRecipeTagChanges(
+		[r1, r2],
+		['batch-1', 'batch-2'],
+		{ addTags: ['dessert', 'meal prep'], removeTags: [] },
+		household
+	);
+	assert.equal(batchResult.updatedCount, 2);
+	// r1 keeps its retained labels ('desserts', 'high-protein') and resolves new addition via household ('meal-prep')
+	assert.deepEqual(batchResult.recipes[0]?.tags, ['desserts', 'high-protein', 'meal-prep']);
+	// r2 resolves both additions via household ('Dessert', 'meal-prep')
+	assert.deepEqual(batchResult.recipes[1]?.tags, ['weeknight', 'Dessert', 'meal-prep']);
+
+	// Retained exact match beats household exact match, while household exact beats retained variant when resolving additions
+	const r3 = sampleDraft({ id: 'batch-3', tags: ['  dessert  '] });
+	const r3Applied = applyBatchRecipeTagChanges([r3], ['batch-3'], { addTags: ['quick-meals'] }, [
+		'Dessert',
+		'Quick Meal'
+	]);
+	assert.equal(r3Applied.updatedCount, 1);
+	assert.deepEqual(r3Applied.recipes[0]?.tags, ['dessert', 'Quick Meal']);
+});
+
+test('canonical tag helpers scale linearly at 500 and 1,000 household tags', () => {
+	for (const tagCount of [500, 1000]) {
+		const householdTags = Array.from({ length: tagCount }, (_, idx) => `household-tag-${idx}`);
+		const tagsText = `${householdTags.slice(0, 12).join(', ')}, household tag 15, brand-new-tag`;
+		const recipes = Array.from({ length: 50 }, (_, idx) =>
+			sampleDraft({
+				id: `scale-recipe-${idx}`,
+				tags: Array.from(
+					{ length: 10 },
+					(_, t) => householdTags[(idx * 7 + t) % householdTags.length]!
+				)
+			})
+		);
+		const targetIds = recipes.map((r) => r.id);
+
+		const start = performance.now();
+		const parsed = parseDraftTags(tagsText, householdTags);
+		const pickerOptions = buildDraftTagPickerOptions(householdTags, parsed);
+		const suggestions = listSuggestedDraftTags(householdTags, parsed, 10);
+		const batch = applyBatchRecipeTagChanges(
+			recipes,
+			targetIds,
+			{ addTags: ['household tag 1', 'batch-added-tag'], removeTags: ['household-tag-0'] },
+			householdTags
+		);
+		const elapsedMs = performance.now() - start;
+
+		assert.equal(parsed.length, 14);
+		assert.equal(parsed[12], 'household-tag-15');
+		assert.equal(pickerOptions.length, tagCount + 1);
+		assert.equal(pickerOptions.filter((opt) => opt.selected).length, 14);
+		assert.equal(suggestions.length, 10);
+		assert.equal(batch.updatedCount, 50);
+		assert.equal(batch.cappedRecipeCount, 0);
+		assert.equal(batch.skippedTagCount, 0);
+		assert.ok(
+			elapsedMs < 500,
+			`expected indexed canonical tag operations for ${tagCount} household tags to finish in <500ms, took ${elapsedMs.toFixed(1)}ms`
+		);
+	}
+
+	// Pre-indexed batch tag updates still report accurate cappedRecipeCount/skippedTagCount and retained-vs-household precedence
+	const bigHousehold = Array.from({ length: 1000 }, (_, idx) => `Household-${idx}`);
+	bigHousehold.push('Dessert', 'Quick Meal');
+	const fullRetained = ['desserts', ...Array.from({ length: 29 }, (_, idx) => `household-${idx}`)];
+	const cappedRecipe = sampleDraft({ id: 'indexed-cap', tags: fullRetained });
+	const roomyRecipe = sampleDraft({ id: 'indexed-roomy', tags: ['household-0'] });
+	const combinedCap = applyBatchRecipeTagChanges(
+		[cappedRecipe, roomyRecipe],
+		['indexed-cap', 'indexed-roomy'],
+		{ addTags: ['dessert', 'quick-meals', 'extra-new'] },
+		bigHousehold
+	);
+	assert.equal(combinedCap.updatedCount, 1);
+	assert.equal(combinedCap.cappedRecipeCount, 1);
+	assert.equal(combinedCap.skippedTagCount, 2);
+	// 'dessert' was deduplicated against retained 'desserts' (not counted as skipped)
+	assert.equal(combinedCap.recipes[0]?.tags?.[0], 'desserts');
+	assert.deepEqual(combinedCap.recipes[1]?.tags, [
+		'household-0',
+		'Dessert',
+		'Quick Meal',
+		'extra-new'
+	]);
 });
