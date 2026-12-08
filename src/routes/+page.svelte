@@ -16768,12 +16768,13 @@
 	.generated-candidate {
 		padding: 16px;
 		background: var(--wash);
-		border: 1px solid var(--line);
+		border: 1px solid var(--control-border);
 		display: grid;
 		gap: 10px;
 	}
 	.generated-candidate.unselected {
-		opacity: 0.72;
+		background: var(--paper);
+		border: 1px dashed var(--control-border);
 	}
 	.generated-candidate-top {
 		display: flex;
@@ -16810,6 +16811,11 @@
 		font-weight: 600;
 		cursor: pointer;
 		white-space: nowrap;
+	}
+	.generated-candidate:not(.unselected) .generated-select-toggle {
+		background: var(--chip-active-bg);
+		border-color: var(--chip-active-border);
+		color: var(--ink);
 	}
 	.generated-select-toggle input {
 		width: 18px;
@@ -16924,8 +16930,18 @@
 	}
 	@media (forced-colors: active) {
 		.card-conflict-warning,
-		.conflict-pill {
+		.conflict-pill,
+		.generated-candidate {
 			border: 1px solid CanvasText;
+		}
+		.generated-candidate.unselected {
+			border-style: dashed;
+		}
+		.generated-candidate:not(.unselected) .generated-select-toggle {
+			background: Highlight;
+			color: HighlightText;
+			border: 1px solid Highlight;
+			forced-color-adjust: none;
 		}
 	}
 	.picker-slot-subtitle {
