@@ -764,17 +764,27 @@ function sanitizeDismissedShopping(value: unknown): AppState['dismissedShopping'
 	return scopeCount > 0 ? scopes : undefined;
 }
 
-const SANITIZED_KITCHEN_STATES = new WeakSet<AppState>();
+const SANITIZED_KITCHEN_SNAPSHOTS = new WeakMap<AppState, string>();
+
+function kitchenStateFingerprint(value: AppState): string | null {
+	try {
+		return JSON.stringify(value);
+	} catch {
+		return null;
+	}
+}
 
 export function isSanitizedKitchenState(value: AppState): boolean {
-	return SANITIZED_KITCHEN_STATES.has(value);
+	const fingerprint = kitchenStateFingerprint(value);
+	return fingerprint !== null && SANITIZED_KITCHEN_SNAPSHOTS.get(value) === fingerprint;
 }
 
 /** Clamp a guest or client kitchen snapshot to match server persistence bounds. */
 export function sanitizeKitchenState(value: unknown): AppState {
 	if (!isRecord(value)) {
 		const initial = createInitialState();
-		SANITIZED_KITCHEN_STATES.add(initial);
+		const fingerprint = kitchenStateFingerprint(initial);
+		if (fingerprint !== null) SANITIZED_KITCHEN_SNAPSHOTS.set(initial, fingerprint);
 		return initial;
 	}
 	const defaults = createInitialState();
@@ -787,6 +797,7 @@ export function sanitizeKitchenState(value: unknown): AppState {
 		...(dismissedShopping !== undefined ? { dismissedShopping } : {}),
 		preferences: sanitizePreferences(value.preferences, defaultPreferences)
 	};
-	SANITIZED_KITCHEN_STATES.add(sanitized);
+	const fingerprint = kitchenStateFingerprint(sanitized);
+	if (fingerprint !== null) SANITIZED_KITCHEN_SNAPSHOTS.set(sanitized, fingerprint);
 	return sanitized;
 }

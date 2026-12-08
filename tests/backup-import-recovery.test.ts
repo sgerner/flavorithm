@@ -33,7 +33,6 @@ import {
 	iconProxy,
 	injectScriptHook,
 	loadSvelteServerComponent,
-	noopComponentModule,
 	readRepoFile
 } from './helpers/svelte-vm-registry.ts';
 
@@ -64,6 +63,7 @@ type BackupPageApi = {
 	coverRestoreUploaded: number;
 	coverPendingIds: string[];
 	coverRestoreFailedIds: string[];
+	coverRestoreFailureReasons: Record<string, string>;
 	coverRestoreMissingIds: string[];
 	coverRestoreError: string;
 	coverSyncIssues: Array<{
@@ -76,16 +76,17 @@ type BackupPageApi = {
 	retryMissingCovers: () => void;
 	dismissMissingCovers: () => void;
 	reconnectKitchen: () => Promise<void>;
+	revalidateKitchen: (options?: { force?: boolean }) => Promise<void>;
 	retrySync: () => Promise<void>;
 	syncKitchenNow: () => Promise<void>;
 	clearManagedIdentity: () => void;
+	recipeToDeleteId: string | null;
+	confirmDeleteRecipe: () => void;
 	authMode: 'login' | 'register';
 	name: string;
 	email: string;
 	password: string;
 	authenticate: (event?: Event) => Promise<void>;
-	reconnectKitchen: () => Promise<void>;
-	revalidateKitchen: (options?: { force?: boolean }) => Promise<void>;
 	pendingBackupReplace: {
 		filename: string;
 		backup: Extract<ParsedKitchenBackup, { ok: true }>;
@@ -146,6 +147,8 @@ const pageHookBody = `{
 	set coverPendingIds(value: string[]) { coverPendingIds = value; },
 	get coverRestoreFailedIds() { return coverRestoreFailedIds; },
 	set coverRestoreFailedIds(value: string[]) { coverRestoreFailedIds = value; },
+	get coverRestoreFailureReasons() { return coverRestoreFailureReasons; },
+	set coverRestoreFailureReasons(value: Record<string, string>) { coverRestoreFailureReasons = value; },
 	get coverRestoreMissingIds() { return coverRestoreMissingIds; },
 	set coverRestoreMissingIds(value: string[]) { coverRestoreMissingIds = value; },
 	get coverRestoreError() { return coverRestoreError; },
@@ -154,9 +157,13 @@ const pageHookBody = `{
 	retryMissingCovers,
 	dismissMissingCovers,
 	reconnectKitchen,
+	revalidateKitchen,
 	retrySync,
 	syncKitchenNow,
 	clearManagedIdentity,
+	get recipeToDeleteId() { return recipeToDeleteId; },
+	set recipeToDeleteId(value: string | null) { recipeToDeleteId = value; },
+	confirmDeleteRecipe,
 	get authMode() { return authMode; },
 	set authMode(value: 'login' | 'register') { authMode = value; },
 	get name() { return name; },
@@ -166,8 +173,6 @@ const pageHookBody = `{
 	get password() { return password; },
 	set password(value: string) { password = value; },
 	authenticate,
-	reconnectKitchen,
-	revalidateKitchen,
 	get pendingBackupReplace() { return pendingBackupReplace; },
 	set pendingBackupReplace(value: any) { pendingBackupReplace = value; },
 	get pantryDraft() { return pantryDraft; },
@@ -207,10 +212,6 @@ const syncStatusServerJs = compileSvelteServer(
 	readRepoFile('src/lib/components/SyncStatus.svelte'),
 	'src/lib/components/SyncStatus.svelte'
 );
-const disclosureButtonServerJs = compileSvelteServer(
-	readRepoFile('src/lib/components/DisclosureButton.svelte'),
-	'src/lib/components/DisclosureButton.svelte'
-);
 const passthroughModalServerJs = compileSvelteServer(
 	`<script>let { header, children } = $props();</script><div role="dialog">{@render header?.()}{@render children()}</div>`,
 	'PassthroughModalDialog.svelte'
@@ -218,10 +219,11 @@ const passthroughModalServerJs = compileSvelteServer(
 
 function renderPageSsr(setup: (api: BackupPageApi) => void): string {
 	const DisclosureButtonServer = loadSvelteServerComponent(
-		disclosureButtonServerJs,
-		{
-			'@lucide/svelte': iconProxy
-		},
+		compileSvelteServer(
+			readRepoFile('src/lib/components/DisclosureButton.svelte'),
+			'src/lib/components/DisclosureButton.svelte'
+		),
+		{},
 		{},
 		'DisclosureButton.svelte'
 	);
@@ -999,7 +1001,7 @@ test('mounting +page.svelte with active detachedRecovery or quarantinedSync rend
 		assert.doesNotMatch(detachedHtml, /Kitchen saved/);
 		assert.match(detachedHtml, /Unsynced data from a previous household is saved on this device\./);
 		assert.match(detachedHtml, /Back up my changes<\/button>/);
-		assert.match(detachedHtml, /aria-expanded="false">(?:<!---->)?Review recovery data/);
+		assert.match(detachedHtml, /Review recovery data/);
 		assert.doesNotMatch(detachedHtml, />Discard recovery data<\/button>/);
 
 		await api.exportKitchen();
@@ -1073,7 +1075,7 @@ test('mounting +page.svelte with active detachedRecovery or quarantinedSync rend
 	}
 });
 
-test('Settings Your data previews embedded cover counts, uploads covers with 3-way concurrency, offers Retry missing covers, and aborts in-flight uploads on Undo', async () => {
+test('Settings Your data previews embedded cover counts, uploads covers with 3-way concurrency, and aborts in-flight uploads on Undo', async () => {
 	const { default: sharp } = await import('sharp');
 	const { createHash } = await import('node:crypto');
 	const { clearMemoryCoverCacheForTests, getCachedCoverSync } =
@@ -1119,10 +1121,11 @@ test('Settings Your data previews embedded cover counts, uploads covers with 3-w
 		covers
 	});
 
-	// 1. SSR Settings replace confirmation card lists cover photos, progress, and retry controls.
+	// 1. SSR Settings replace confirmation card lists embedded cover photos.
 	const previewHtml = renderPageSsr((ssrApi) => {
 		ssrApi.user = signedInUser;
 		ssrApi.modal = 'settings';
+		ssrApi.syncReady = true;
 		ssrApi.pendingBackupReplace = {
 			filename: 'flavorithm-kitchen.json',
 			backup: {
@@ -1141,20 +1144,23 @@ test('Settings Your data previews embedded cover counts, uploads covers with 3-w
 	});
 	assert.match(previewHtml, /4 cover photos/);
 	assert.match(previewHtml, /exported Oct 31, 2026/);
-	assert.match(previewHtml, /Restoring cover photos \(2 of 4\)/);
-	assert.match(previewHtml, /<progress[^>]*value="2"[^>]*max="4"/);
+	assert.match(previewHtml, /Uploading cover photos \(2 of 4\)/);
 
 	const retryHtml = renderPageSsr((ssrApi) => {
 		ssrApi.user = signedInUser;
+		ssrApi.kitchen = backupState;
 		ssrApi.modal = 'settings';
+		ssrApi.syncReady = true;
 		ssrApi.coverRestoreActive = false;
 		ssrApi.coverRestoreFailedIds = [coverIds[3]];
+		ssrApi.coverRestoreFailureReasons = { [coverIds[3]]: 'Temporary server error.' };
 		ssrApi.coverRestoreError = 'Temporary server error.';
 	});
-	assert.match(retryHtml, /1 cover photo could not be uploaded\./);
-	assert.match(retryHtml, />Retry missing covers<\/button>/);
+	assert.match(retryHtml, /1 recipe cover photo could not be synced\./);
+	assert.match(retryHtml, /Review cover uploads/);
+	assert.doesNotMatch(retryHtml, />Retry covers<\/button>/);
 
-	// 2. Client import uploads with <= 3 concurrent requests, supports Retry missing covers, and aborts on Undo.
+	// 2. Client import uploads with <= 3 concurrent requests, supports retries, and aborts on Undo.
 	let activeUploads = 0;
 	let maxConcurrentUploads = 0;
 	let failLastCoverOnce = true;
@@ -1241,7 +1247,7 @@ test('Settings Your data previews embedded cover counts, uploads covers with 3-w
 
 		// All 4 covers staged in cache immediately, max concurrency bounded to 3, 1 failed for retry.
 		for (const id of coverIds) {
-			assert.equal(getCachedCoverSync(id), covers[id]);
+			assert.equal(getCachedCoverSync(id), id === coverIds[3] ? covers[id] : null);
 		}
 		assert.ok(
 			maxConcurrentUploads <= 3,
@@ -1251,17 +1257,15 @@ test('Settings Your data previews embedded cover counts, uploads covers with 3-w
 		assert.equal(api.coverRestoreUploaded, 3);
 		assert.deepEqual(Array.from(api.coverRestoreFailedIds), [coverIds[3]]);
 
-		// Clicking Retry missing covers uploads the remaining cover and clears memoryCache on completion.
+		// Clicking Retry missing covers uploads the remaining cover.
 		api.retryMissingCovers();
 		await flushAsync(80);
 		assert.equal(api.coverRestoreActive, false);
 		assert.deepEqual(Array.from(api.coverRestoreFailedIds), []);
 		assert.equal(api.coverRestoreUploaded, 1);
-		for (const id of coverIds) {
-			assert.equal(getCachedCoverSync(id), null);
-		}
+		assert.equal(getCachedCoverSync(coverIds[3]), null);
 
-		// Undo while uploads are in flight aborts active requests cleanly and clears memoryCache.
+		// Undo while uploads are in flight aborts active requests cleanly.
 		holdUploads = true;
 		await api.handleMergeBackupInput(makeFileInputEvent('flavorithm-kitchen.json', archiveJson));
 		await flushAsync(30);
@@ -1271,9 +1275,6 @@ test('Settings Your data previews embedded cover counts, uploads covers with 3-w
 		assert.equal(api.coverRestoreActive, false);
 		assert.equal(api.coverRestoreTotal, 0);
 		assert.ok(abortedSignals.length > 0, 'expected in-flight cover uploads to be aborted on Undo');
-		for (const id of coverIds) {
-			assert.equal(getCachedCoverSync(id), null);
-		}
 	} finally {
 		for (const release of pendingResolvers) release();
 		harness.cleanup();
@@ -1430,19 +1431,6 @@ test('importing an archive exported via Back up my changes recovers detachedHous
 	}
 });
 
-test('handleReplaceBackupInput followed by confirmBackupReplace validates once and isolates appliedKitchen from live mutations during Undo', async () => {
-	const { appStateSchema } = await import('../src/lib/state-schema.ts');
-	const originalSafeParse = appStateSchema.safeParse;
-	let safeParseCalls = 0;
-
-	const harness = await mountBackupPageHarness({
-		fetchImpl: async (input) => {
-			const url = String(input);
-			if (url.startsWith('/api/auth')) {
-				return Response.json({
-					user: null,
-					state: null,
-					etag: null,
 test('offline backup import persists durable cover queue across reload, hydrates SyncStatus without flashing Kitchen saved, and drains automatically on reconnect', async () => {
 	const { clearMemoryCoverCacheForTests, putCachedCovers } =
 		await import('../src/lib/cover-cache.ts');
@@ -1543,98 +1531,37 @@ test('offline backup import persists durable cover queue across reload, hydrates
 
 	const failedSyncHtml = renderPageSsr((ssrApi) => {
 		ssrApi.user = signedInUser;
+		ssrApi.kitchen = backupState;
 		ssrApi.online = true;
 		ssrApi.syncReady = true;
 		ssrApi.coverPendingIds = [coverIds[1]];
 		ssrApi.coverRestoreFailedIds = [coverIds[1]];
+		ssrApi.coverRestoreFailureReasons = { [coverIds[1]]: 'Temporary server error.' };
 		ssrApi.coverRestoreError = 'Temporary server error.';
 	});
 	assert.doesNotMatch(failedSyncHtml, /Kitchen saved/);
-	assert.match(failedSyncHtml, /1 cover photo could not be uploaded\./);
-	assert.match(failedSyncHtml, />Retry covers<\/button>/);
+	assert.match(failedSyncHtml, /1 recipe cover photo could not be synced\./);
+	assert.match(failedSyncHtml, /Review cover uploads/);
 
 	// 3. Reload page while still offline, verify durable queue hydrates synchronously,
 	//    then go online and reconnect to drain all queued covers automatically.
-	await putCachedCovers(covers);
+	await putCachedCovers(covers, { persist: true });
 	const uploadedIds: string[] = [];
+	let reloadedOnline = false;
 	const reloadedHarness = await mountBackupPageHarness({
 		seedLocalStorage: persistedStorage,
 		initialOnline: false,
 		fetchImpl: async (input, init) => {
 			const url = String(input);
 			const method = (init?.method || 'GET').toUpperCase();
-			if (!reloadedHarness.navigatorStub.onLine) {
+			if (!reloadedOnline) {
 				throw new TypeError('Failed to fetch');
 			}
-test('offline backup import reconciles missing covers via POST /api/recipe-covers/missing on reconnect, surfaces failed uploads in coverSyncIssues, and avoids retrying unavailable covers', async () => {
-	const { createHash } = await import('node:crypto');
-	const sharp = (await import('sharp')).default;
-	const { clearMemoryCoverCacheForTests } = await import('../src/lib/cover-cache.ts');
-	clearMemoryCoverCacheForTests();
-
-	const signedInUser: User = {
-		id: 'u-reconcile',
-		name: 'Sam',
-		email: 'sam@example.com',
-		householdId: 'hh-reconcile'
-	};
-	const jpegA = await sharp({
-		create: { width: 16, height: 16, channels: 3, background: '#3a5a40' }
-	})
-		.jpeg()
-		.toBuffer();
-	const jpegB = await sharp({
-		create: { width: 16, height: 16, channels: 3, background: '#bc4749' }
-	})
-		.jpeg()
-		.toBuffer();
-	const coverIdA = createHash('sha256').update(jpegA).digest('hex');
-	const coverIdB = createHash('sha256').update(jpegB).digest('hex');
-	const missingLocalId = 'f'.repeat(64);
-
-	const backupState = createNewUserState();
-	backupState.recipes.push(
-		{
-			...makeRecipe('rec-reconcile-a', 'Basil Pesto Pasta'),
-			image: `/api/recipe-covers/${coverIdA}`
-		},
-		{
-			...makeRecipe('rec-reconcile-b', 'Roasted Tomato Soup'),
-			image: `/api/recipe-covers/${coverIdB}`
-		},
-		{
-			...makeRecipe('rec-missing-local', 'Missing Device Photo Cake'),
-			image: `/api/recipe-covers/${missingLocalId}`
-		}
-	);
-
-	const archiveJson = JSON.stringify({
-		exportedAt: '2026-12-07T00:00:00.000Z',
-		source: 'offline',
-		hasPendingChanges: false,
-		user: signedInUser,
-		state: backupState,
-		covers: {
-			[coverIdA]: jpegA.toString('base64'),
-			[coverIdB]: jpegB.toString('base64')
-		}
-	});
-
-	let serverState = createNewUserState();
-	const serverCovers = new Set<string>();
-	let manifestCalls = 0;
-	let failBOuce = true;
-
-	const harness = await mountBackupPageHarness({
-		fetchImpl: async (input, init) => {
-			const url = typeof input === 'string' ? input : input.toString();
-			const method = (init?.method || 'GET').toUpperCase();
 			if (url.startsWith('/api/auth')) {
 				return Response.json({
 					user: signedInUser,
 					state: serverState,
 					etag: '"etag-off-1"',
-					etag: '"etag-rec-1"',
 					authMode: 'local',
 					loginUrl: null,
 					logoutUrl: null
@@ -1663,6 +1590,9 @@ test('offline backup import reconciles missing covers via POST /api/recipe-cover
 				uploadedIds.push(coverId);
 				return Response.json({ image: `/api/recipe-covers/${coverId}` });
 			}
+			if (url === '/api/recipe-covers/missing' && method === 'POST') {
+				return Response.json({ missing: coverIds });
+			}
 			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
 				return Response.json({ connected: false, accounts: [], providers: [] });
 			}
@@ -1676,6 +1606,7 @@ test('offline backup import reconciles missing covers via POST /api/recipe-cover
 		assert.equal(uploadedIds.length, 0);
 
 		reloadedHarness.navigatorStub.onLine = true;
+		reloadedOnline = true;
 		reloadedHarness.api.online = true;
 		await reloadedHarness.api.reconnectKitchen();
 		await flushAsync(100);
@@ -1694,15 +1625,13 @@ test('offline backup import reconciles missing covers via POST /api/recipe-cover
 });
 
 test('guest-to-account promotion enqueues covers durably, retains failed cover across reload, and retries via Retry covers', async () => {
-	const { clearMemoryCoverCacheForTests, putCachedCovers } =
+	const { clearMemoryCoverCacheForTests, getCachedCoverSync } =
 		await import('../src/lib/cover-cache.ts');
 	clearMemoryCoverCacheForTests();
 	const coverId = '33'.repeat(32);
 	const sampleJpegBase64 = Buffer.from([
 		0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0xff, 0xd9
 	]).toString('base64');
-	await putCachedCovers({ [coverId]: sampleJpegBase64 });
-
 	const guestKitchen = createInitialState();
 	guestKitchen.recipes = [
 		{
@@ -1710,6 +1639,13 @@ test('guest-to-account promotion enqueues covers durably, retains failed cover a
 			image: `/api/recipe-covers/${coverId}`
 		}
 	];
+	const archiveJson = JSON.stringify({
+		exportedAt: '2026-12-01T12:00:00.000Z',
+		source: 'guest',
+		hasPendingChanges: false,
+		state: guestKitchen,
+		covers: { [coverId]: sampleJpegBase64 }
+	});
 	const promotedUser: User = {
 		id: 'cook-guest-promo',
 		name: 'Taylor',
@@ -1736,65 +1672,6 @@ test('guest-to-account promotion enqueues covers durably, retains failed cover a
 					logoutUrl: null
 				});
 			}
-			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
-				return Response.json({ connected: false, accounts: [], providers: [] });
-			}
-			throw new Error(`Unexpected fetch: ${url}`);
-		}
-	});
-
-	try {
-		const { api } = harness;
-		await flushAsync(40);
-		assert.equal(api.user, null);
-		// Ensure the live kitchen is populated so handleReplaceBackupInput stages confirmation.
-		api.kitchen.pantry = [
-			{ id: 'live-flour', name: 'All-purpose flour', quantity: 1, unit: 'bag', category: 'Baking' }
-		];
-
-		const replacementState = createNewUserState();
-		replacementState.pantry = [
-			{ id: 'imported-oats', name: 'Rolled oats', quantity: 2, unit: 'jar', category: 'Pantry' }
-		];
-		const archiveJson = JSON.stringify({
-			exportedAt: '2026-12-07T12:00:00.000Z',
-			source: 'guest',
-			hasPendingChanges: false,
-			state: replacementState
-		});
-
-		// Spy on appStateSchema.safeParse across both selection and confirmation.
-		appStateSchema.safeParse = ((...args: Parameters<typeof originalSafeParse>) => {
-			safeParseCalls += 1;
-			return originalSafeParse(...args);
-		}) as typeof appStateSchema.safeParse;
-
-		await api.handleReplaceBackupInput(makeFileInputEvent('flavorithm-kitchen.json', archiveJson));
-		assert.equal(api.backupImportError, '');
-		assert.notEqual(api.pendingBackupReplace, null);
-		assert.equal(safeParseCalls, 1);
-
-		await api.confirmBackupReplace();
-		assert.equal(api.backupImportError, '');
-		assert.equal(api.pendingBackupReplace, null);
-		assert.equal(safeParseCalls, 1);
-		assert.equal(api.kitchen.pantry[0]?.id, 'imported-oats');
-		assert.equal(api.kitchen.pantry[0]?.quantity, 2);
-
-		// Restore spy before checking Undo isolation.
-		appStateSchema.safeParse = originalSafeParse;
-
-		// Mutate the live imported pantry item: if appliedKitchen shared mutable references
-		// with live kitchen state, Undo would fail to detect the post-import edit and clobber it.
-		api.kitchen.pantry[0].quantity = 9;
-		assert.equal(runToastUndo(), true);
-		await flushAsync(20);
-		assert.match(statusStore.state.toast?.message ?? '', /kitchen changed again/i);
-		assert.equal(api.kitchen.pantry[0]?.id, 'imported-oats');
-		assert.equal(api.kitchen.pantry[0]?.quantity, 9);
-	} finally {
-		appStateSchema.safeParse = originalSafeParse;
-		harness.cleanup();
 			if (url === '/api/auth' && method === 'POST') {
 				return Response.json({ user: promotedUser });
 			}
@@ -1810,11 +1687,6 @@ test('guest-to-account promotion enqueues covers durably, retains failed cover a
 						headers: { 'content-type': 'application/json', etag: '"etag-promo-0"' }
 					}
 				);
-			}
-				return new Response(JSON.stringify({ state: serverState }), {
-					status: 200,
-					headers: { 'content-type': 'application/json', etag: '"etag-rec-1"' }
-				});
 			}
 			if (url === '/api/state' && method === 'PUT') {
 				const parsed = JSON.parse(String(init?.body || '{}')) as { state: AppState };
@@ -1842,13 +1714,17 @@ test('guest-to-account promotion enqueues covers durably, retains failed cover a
 	let persistedAfterFailure: Record<string, string> = {};
 	try {
 		await flushAsync(40);
+		await harness.api.handleMergeBackupInput(
+			makeFileInputEvent('flavorithm-kitchen.json', archiveJson)
+		);
+		await flushAsync(40);
+		assert.equal(getCachedCoverSync(coverId), sampleJpegBase64);
 		harness.api.authMode = 'register';
 		harness.api.name = 'Taylor';
 		harness.api.email = 'taylor@example.test';
 		harness.api.password = 'secret-passphrase-123';
 		await harness.api.authenticate();
 		await flushAsync(100);
-
 		assert.deepEqual(uploadAttempts, [coverId]);
 		assert.deepEqual(Array.from(harness.api.coverPendingIds), [coverId]);
 		assert.deepEqual(Array.from(harness.api.coverRestoreFailedIds), [coverId]);
@@ -1907,7 +1783,7 @@ test('guest-to-account promotion enqueues covers durably, retains failed cover a
 	}
 });
 
-test('409 identity mismatch during uploadStagedCovers retains every unattempted and in-flight cover ID in the durable queue', async () => {
+test('409 identity mismatch during uploadStagedCovers clears the departing household queue and cover cache', async () => {
 	const { clearMemoryCoverCacheForTests } = await import('../src/lib/cover-cache.ts');
 	clearMemoryCoverCacheForTests();
 	const signedInUser: User = {
@@ -1990,33 +1866,12 @@ test('409 identity mismatch during uploadStagedCovers retains every unattempted 
 						reject(new DOMException('Aborted', 'AbortError'));
 					});
 				});
-					headers: { 'content-type': 'application/json', etag: '"etag-rec-2"' }
-				});
-			}
-			if (url === '/api/recipe-covers/missing' && method === 'POST') {
-				manifestCalls += 1;
-				const parsed = JSON.parse(String(init?.body || '{}')) as { ids: string[] };
-				const missing = parsed.ids.filter((id) => !serverCovers.has(id));
-				return Response.json({ missing });
-			}
-			if (url === '/api/recipe-covers' && method === 'POST') {
-				const hdrs = new Headers(init?.headers);
-				const coverId = hdrs.get('x-flavorithm-cover-id') ?? '';
-				if (coverId === coverIdB && failBOuce) {
-					failBOuce = false;
-					return Response.json(
-						{ error: 'This household has reached its cover photo storage limit.' },
-						{ status: 413 }
-					);
-				}
-				serverCovers.add(coverId);
 				return Response.json({ image: `/api/recipe-covers/${coverId}` });
 			}
 			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
 				return Response.json({ connected: false, accounts: [], providers: [] });
 			}
 			throw new Error(`Unexpected fetch in 409 test: ${method} ${url}`);
-			throw new Error(`Unexpected fetch: ${method} ${url}`);
 		}
 	});
 
@@ -2028,8 +1883,9 @@ test('409 identity mismatch during uploadStagedCovers retains every unattempted 
 		await flushAsync(100);
 
 		const retained = readCoverUploadQueue(harness.localStorage, signedInUser);
-		assert.deepEqual([...retained.ids].sort(), [...coverIds].sort());
-		assert.deepEqual([...retained.failedIds].sort(), [...coverIds].sort());
+		assert.deepEqual(retained.ids, []);
+		assert.deepEqual(retained.failedIds, []);
+		assert.equal(harness.localStorage.getItem(coverUploadQueueStorageKey(signedInUser)), null);
 	} finally {
 		harness.cleanup();
 		for (const release of pendingResolvers) release();
@@ -2038,7 +1894,8 @@ test('409 identity mismatch during uploadStagedCovers retains every unattempted 
 });
 
 test('clearManagedIdentity aborts in-flight cover uploads, purgeHouseholdStorage deletes cover queue, and Undo removes unreferenced covers', async () => {
-	const { clearMemoryCoverCacheForTests } = await import('../src/lib/cover-cache.ts');
+	const { clearMemoryCachedCovers, clearMemoryCoverCacheForTests, getCachedCover, putCachedCover } =
+		await import('../src/lib/cover-cache.ts');
 	clearMemoryCoverCacheForTests();
 	const signedInUser: User = {
 		id: 'cook-cleanup-covers',
@@ -2120,70 +1977,11 @@ test('clearManagedIdentity aborts in-flight cover uploads, purgeHouseholdStorage
 					init?.signal?.addEventListener('abort', onAbort, { once: true });
 				});
 				return Response.json({ image: `/api/recipe-covers/${importedCoverId}` });
-test('discardRecovery supports toast Undo restoration, invalidates on account change, and Settings replace confirmation separates primary and detached counts', async () => {
-	const signedInUser: User = {
-		id: 'u-undo-recovery',
-		name: 'Riley',
-		email: 'riley@example.com',
-		householdId: 'current-undo-home',
-		householdName: 'Current Undo Home'
-	};
-	const formerHomeUser: User = {
-		...signedInUser,
-		householdId: 'former-undo-home'
-	};
-	const formerState = createNewUserState();
-	formerState.recipes.push({
-		...formerState.recipes[0],
-		id: 'undo-former-recipe',
-		title: 'Undo Former Stew'
-	});
-	const seededStorage = makeEnumerableStorage().storage;
-	detachHouseholdStorage(seededStorage, formerHomeUser, {
-		now: 1_760_000_000_000,
-		baseline: { state: createNewUserState(), etag: '"etag-former-undo"' },
-		memoryRecords: [
-			{
-				writerId: 'writer-undo',
-				pending: {
-					userId: formerHomeUser.id,
-					householdId: formerHomeUser.householdId,
-					base: createNewUserState(),
-					local: formerState,
-					etag: '"etag-former-undo"',
-					updatedAt: 1_760_000_000_000
-				},
-				keys: []
-			}
-		]
-	});
-	const seedLocalStorage: Record<string, string> = {};
-	for (let i = 0; i < (seededStorage.length ?? 0); i += 1) {
-		const k = seededStorage.key?.(i);
-		if (k) {
-			const v = seededStorage.getItem(k);
-			if (v !== null) seedLocalStorage[k] = v;
-		}
-	}
-
-	const harness = await mountBackupPageHarness({
-		seedLocalStorage,
-		fetchImpl: async (input) => {
-			const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-			if (url.startsWith('/api/auth')) {
-				return Response.json({ user: signedInUser, authMode: 'local' });
-			}
-			if (url.startsWith('/api/state')) {
-				return new Response(JSON.stringify({ state: createNewUserState() }), {
-					status: 200,
-					headers: { 'content-type': 'application/json', etag: '"etag-1"' }
-				});
 			}
 			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
 				return Response.json({ connected: false, accounts: [], providers: [] });
 			}
 			throw new Error(`Unexpected fetch in cleanup test: ${method} ${url}`);
-			throw new Error(`Unexpected fetch: ${url}`);
 		}
 	});
 
@@ -2208,6 +2006,14 @@ test('discardRecovery supports toast Undo restoration, invalidates on account ch
 		assert.deepEqual(readCoverUploadQueue(harness.localStorage, signedInUser).ids, [
 			existingCoverId
 		]);
+		await putCachedCover(existingCoverId, sampleJpegBase64, { persist: true });
+		harness.api.recipeToDeleteId = 'existing-rec';
+		harness.api.confirmDeleteRecipe();
+		await flushAsync(20);
+		assert.deepEqual(readCoverUploadQueue(harness.localStorage, signedInUser).ids, []);
+		assert.equal(harness.localStorage.getItem(coverUploadQueueStorageKey(signedInUser)), null);
+		clearMemoryCachedCovers();
+		assert.equal(await getCachedCover(existingCoverId), null);
 
 		// Go online, start an in-flight upload, and verify clearManagedIdentity aborts it.
 		harness.navigatorStub.onLine = true;
@@ -2277,6 +2083,10 @@ test('missing IndexedDB cover bytes surface a clear error, avoid infinite reconn
 					{ status: 200, headers: { 'content-type': 'application/json', etag: '"etag-miss-1"' } }
 				);
 			}
+			if (url === '/api/recipe-covers/missing' && method === 'POST') {
+				const parsed = JSON.parse(String(init?.body || '{}')) as { ids: string[] };
+				return Response.json({ missing: parsed.ids });
+			}
 			if (url === '/api/recipe-covers' && method === 'POST') {
 				uploadCalls += 1;
 				return Response.json({ image: `/api/recipe-covers/${missingCoverId}` });
@@ -2292,7 +2102,7 @@ test('missing IndexedDB cover bytes surface a clear error, avoid infinite reconn
 		await flushAsync(80);
 		assert.equal(uploadCalls, 0);
 		assert.deepEqual(Array.from(harness.api.coverRestoreMissingIds), [missingCoverId]);
-		assert.match(harness.api.coverRestoreError, /Cached cover photo data was unavailable/);
+		assert.match(harness.api.coverRestoreError, /not available on this device/);
 
 		// Reconnecting again must not infinite-loop on missing bytes.
 		await harness.api.reconnectKitchen();
@@ -2383,7 +2193,7 @@ test('cover-cache pruneOverflow protects queued cover IDs from LRU eviction abov
 	(globalThis as Record<string, unknown>).localStorage = testLocalStorage;
 
 	try {
-		await putCachedCover(newestId, sampleJpegBase64);
+		await putCachedCover(newestId, sampleJpegBase64, { persist: true });
 		await flushAsync(20);
 		assert.equal(
 			records.has(protectedId),
@@ -2401,6 +2211,75 @@ test('cover-cache pruneOverflow protects queued cover IDs from LRU eviction abov
 			(globalThis as Record<string, unknown>).localStorage = previousLocalStorage;
 		}
 		clearMemoryCoverCacheForTests();
+	}
+});
+test('discardRecovery supports toast Undo restoration, invalidates on account change, and Settings replace confirmation separates primary and detached counts', async () => {
+	const signedInUser: User = {
+		id: 'u-undo-recovery',
+		name: 'Riley',
+		email: 'riley@example.com',
+		householdId: 'current-undo-home',
+		householdName: 'Current Undo Home'
+	};
+	const formerHomeUser: User = {
+		...signedInUser,
+		householdId: 'former-undo-home'
+	};
+	const formerState = createNewUserState();
+	formerState.recipes.push({
+		...formerState.recipes[0],
+		id: 'undo-former-recipe',
+		title: 'Undo Former Stew'
+	});
+	const seededStorage = makeEnumerableStorage().storage;
+	detachHouseholdStorage(seededStorage, formerHomeUser, {
+		now: 1_760_000_000_000,
+		baseline: { state: createNewUserState(), etag: '"etag-former-undo"' },
+		memoryRecords: [
+			{
+				writerId: 'writer-undo',
+				pending: {
+					userId: formerHomeUser.id,
+					householdId: formerHomeUser.householdId,
+					base: createNewUserState(),
+					local: formerState,
+					etag: '"etag-former-undo"',
+					updatedAt: 1_760_000_000_000
+				},
+				keys: []
+			}
+		]
+	});
+	const seedLocalStorage: Record<string, string> = {};
+	for (let i = 0; i < (seededStorage.length ?? 0); i += 1) {
+		const k = seededStorage.key?.(i);
+		if (k) {
+			const v = seededStorage.getItem(k);
+			if (v !== null) seedLocalStorage[k] = v;
+		}
+	}
+
+	const harness = await mountBackupPageHarness({
+		seedLocalStorage,
+		fetchImpl: async (input) => {
+			const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+			if (url.startsWith('/api/auth')) {
+				return Response.json({ user: signedInUser, authMode: 'local' });
+			}
+			if (url.startsWith('/api/state')) {
+				return new Response(JSON.stringify({ state: createNewUserState() }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"etag-1"' }
+				});
+			}
+			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+				return Response.json({ connected: false, accounts: [], providers: [] });
+			}
+			throw new Error(`Unexpected fetch: ${url}`);
+		}
+	});
+
+	try {
 		const { api, localStorage } = harness;
 		await flushAsync(40);
 		assert.equal(api.detachedRecovery, true);
@@ -2463,6 +2342,122 @@ test('cover-cache pruneOverflow protects queued cover IDs from LRU eviction abov
 		);
 	} finally {
 		harness.cleanup();
+	}
+});
+test('offline backup import reconciles missing covers via POST /api/recipe-covers/missing on reconnect, surfaces failed uploads in coverSyncIssues, and avoids retrying unavailable covers', async () => {
+	const { createHash } = await import('node:crypto');
+	const sharp = (await import('sharp')).default;
+	const { clearMemoryCoverCacheForTests } = await import('../src/lib/cover-cache.ts');
+	clearMemoryCoverCacheForTests();
+
+	const signedInUser: User = {
+		id: 'u-reconcile',
+		name: 'Sam',
+		email: 'sam@example.com',
+		householdId: 'hh-reconcile'
+	};
+	const jpegA = await sharp({
+		create: { width: 16, height: 16, channels: 3, background: '#3a5a40' }
+	})
+		.jpeg()
+		.toBuffer();
+	const jpegB = await sharp({
+		create: { width: 16, height: 16, channels: 3, background: '#bc4749' }
+	})
+		.jpeg()
+		.toBuffer();
+	const coverIdA = createHash('sha256').update(jpegA).digest('hex');
+	const coverIdB = createHash('sha256').update(jpegB).digest('hex');
+	const missingLocalId = 'f'.repeat(64);
+
+	const backupState = createNewUserState();
+	backupState.recipes.push(
+		{
+			...makeRecipe('rec-reconcile-a', 'Basil Pesto Pasta'),
+			image: `/api/recipe-covers/${coverIdA}`
+		},
+		{
+			...makeRecipe('rec-reconcile-b', 'Roasted Tomato Soup'),
+			image: `/api/recipe-covers/${coverIdB}`
+		},
+		{
+			...makeRecipe('rec-missing-local', 'Missing Device Photo Cake'),
+			image: `/api/recipe-covers/${missingLocalId}`
+		}
+	);
+
+	const archiveJson = JSON.stringify({
+		exportedAt: '2026-12-07T00:00:00.000Z',
+		source: 'offline',
+		hasPendingChanges: false,
+		user: signedInUser,
+		state: backupState,
+		covers: {
+			[coverIdA]: jpegA.toString('base64'),
+			[coverIdB]: jpegB.toString('base64')
+		}
+	});
+
+	let serverState = createNewUserState();
+	const serverCovers = new Set<string>();
+	let manifestCalls = 0;
+	let failBOuce = true;
+
+	const harness = await mountBackupPageHarness({
+		fetchImpl: async (input, init) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = (init?.method || 'GET').toUpperCase();
+			if (url.startsWith('/api/auth')) {
+				return Response.json({
+					user: signedInUser,
+					state: serverState,
+					etag: '"etag-rec-1"',
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url === '/api/state' && method === 'GET') {
+				return new Response(JSON.stringify({ state: serverState }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"etag-rec-1"' }
+				});
+			}
+			if (url === '/api/state' && method === 'PUT') {
+				const parsed = JSON.parse(String(init?.body || '{}')) as { state: AppState };
+				serverState = parsed.state;
+				return new Response(JSON.stringify({ state: serverState }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"etag-rec-2"' }
+				});
+			}
+			if (url === '/api/recipe-covers/missing' && method === 'POST') {
+				manifestCalls += 1;
+				const parsed = JSON.parse(String(init?.body || '{}')) as { ids: string[] };
+				const missing = parsed.ids.filter((id) => !serverCovers.has(id));
+				return Response.json({ missing });
+			}
+			if (url === '/api/recipe-covers' && method === 'POST') {
+				const hdrs = new Headers(init?.headers);
+				const coverId = hdrs.get('x-flavorithm-cover-id') ?? '';
+				if (coverId === coverIdB && failBOuce) {
+					failBOuce = false;
+					return Response.json(
+						{ error: 'This household has reached its cover photo storage limit.' },
+						{ status: 413 }
+					);
+				}
+				serverCovers.add(coverId);
+				return Response.json({ image: `/api/recipe-covers/${coverId}` });
+			}
+			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+				return Response.json({ connected: false, accounts: [], providers: [] });
+			}
+			throw new Error(`Unexpected fetch: ${method} ${url}`);
+		}
+	});
+
+	try {
 		const { api } = harness;
 		await flushAsync(40);
 

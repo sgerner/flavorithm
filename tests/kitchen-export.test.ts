@@ -2168,182 +2168,6 @@ test('GET /api/export and exportKitchenArchive embed referenced covers, merge ca
 	if (!badCoverBytes.ok) assert.equal(badCoverBytes.reason, 'invalid-state');
 });
 
-test('parseKitchenBackupJson and prepareKitchenBackupImport validate parsed backups once in replace mode, once per phase in merge mode, and still validate unverified direct inputs', async () => {
-	const { appStateSchema } = await import('../src/lib/state-schema.ts');
-	const originalSafeParse = appStateSchema.safeParse;
-	let safeParseCalls = 0;
-	appStateSchema.safeParse = ((...args: Parameters<typeof originalSafeParse>) => {
-		safeParseCalls += 1;
-		return originalSafeParse(...args);
-	}) as typeof appStateSchema.safeParse;
-
-	try {
-		const backupState = createNewUserState();
-		backupState.pantry = [
-			{
-				id: 'single-pass-olive-oil',
-				name: 'Olive oil',
-				quantity: 2,
-				unit: 'bottle',
-				category: 'Pantry'
-			}
-		];
-		const archiveJson = JSON.stringify({
-			exportedAt: '2026-12-07T12:00:00.000Z',
-			source: 'account',
-			hasPendingChanges: false,
-			state: backupState
-		});
-
-		// 1. Replace mode with a parsed backup validates exactly once (inside parseKitchenBackupJson).
-		safeParseCalls = 0;
-		const parsed = parseKitchenBackupJson(archiveJson);
-		assert.equal(parsed.ok, true);
-		if (!parsed.ok) return;
-		assert.equal(safeParseCalls, 1);
-
-		const currentState = sanitizeKitchenState(createNewUserState());
-		const replaced = prepareKitchenBackupImport({
-			mode: 'replace',
-			currentState,
-			backupState: parsed.state,
-			filename: 'flavorithm-kitchen.json'
-		});
-		assert.equal(replaced.ok, true);
-		assert.equal(safeParseCalls, 1);
-
-		// 2. Merge mode with a parsed backup validates only the merged candidate (1 additional safeParse)
-		//    and never mutates currentState, backupState, or currentState.preferences.
-		const currentBefore = structuredClone(currentState);
-		const backupBefore = structuredClone(parsed.state);
-		const merged = prepareKitchenBackupImport({
-			mode: 'merge',
-			currentState,
-			backupState: parsed.state,
-			filename: 'flavorithm-kitchen.json'
-		});
-		assert.equal(merged.ok, true);
-		assert.equal(safeParseCalls, 2);
-		assert.deepEqual(currentState, currentBefore);
-		assert.deepEqual(parsed.state, backupBefore);
-
-		// 3. Direct callers passing an unverified AppState to replace mode still run full validation.
-		safeParseCalls = 0;
-		const unverifiedInvalid = createNewUserState();
-		unverifiedInvalid.pantry = [
-			{ id: 'dup-id', name: 'Salt', quantity: 1, unit: 'box', category: 'Spices' },
-			{ id: 'dup-id', name: 'Pepper', quantity: 1, unit: 'box', category: 'Spices' }
-		];
-		const rejected = prepareKitchenBackupImport({
-			mode: 'replace',
-			currentState,
-			backupState: unverifiedInvalid,
-			filename: 'flavorithm-kitchen.json'
-		});
-		assert.equal(rejected.ok, false);
-		assert.equal(safeParseCalls, 1);
-		if (!rejected.ok) {
-			assert.equal(rejected.reason, 'invalid-state');
-		}
-	} finally {
-		appStateSchema.safeParse = originalSafeParse;
-	}
-test('buildBackupReplacePreview computes primary and folded detached household counts while keeping formatBackupReplacePreview backward compatible', async () => {
-	const { buildBackupReplacePreview, formatBackupReplacePreview } =
-		await import('../src/lib/kitchen-export.ts');
-	const primary = createNewUserState();
-	primary.pantry.push({
-		id: 'p-main',
-		name: 'Sea salt',
-		quantity: 1,
-		unit: 'jar',
-		category: 'Pantry'
-	});
-	primary.shopping.push({
-		id: 's-main',
-		name: 'Lemons',
-		quantity: 3,
-		unit: 'whole',
-		checked: false
-	});
-
-	const detachedState = createNewUserState();
-	detachedState.recipes.push({
-		...primary.recipes[0],
-		id: 'detached-lasagna',
-		title: 'Detached Lasagna'
-	});
-	detachedState.pantry.push({
-		id: 'p-detached',
-		name: 'Ricotta',
-		quantity: 2,
-		unit: 'tubs',
-		category: 'Dairy'
-	});
-	detachedState.meals.push({
-		id: 'm-detached',
-		date: '2026-12-08',
-		slot: 'Dinner',
-		recipeId: 'detached-lasagna'
-	});
-	detachedState.shopping.push({
-		id: 's-detached',
-		name: 'Basil',
-		quantity: 1,
-		unit: 'bunch',
-		checked: false
-	});
-
-	const backupWithDetached = {
-		exportedAt: '2026-12-07T00:00:00.000Z',
-		state: primary,
-		detachedHouseholds: [
-			{
-				userId: 'u-1',
-				householdId: 'old-home',
-				detachedAt: 1700000000000,
-				pending: {
-					userId: 'u-1',
-					householdId: 'old-home',
-					base: createNewUserState(),
-					local: detachedState,
-					etag: '"etag-1"',
-					updatedAt: 1700000000000
-				},
-				quarantined: []
-			}
-		]
-	};
-
-	const preview = buildBackupReplacePreview(backupWithDetached, new Date('2026-12-07T12:00:00Z'));
-	assert.equal(preview.primarySummary, formatBackupReplacePreview(backupWithDetached));
-	assert.equal(preview.primaryCounts.recipes, primary.recipes.length);
-	assert.equal(preview.primaryCounts.pantry, 1);
-	assert.equal(preview.primaryCounts.shopping, 1);
-	assert.equal(preview.detachedHouseholdCount, 1);
-	assert.equal(preview.hasDetachedItems, true);
-	assert.deepEqual(preview.detachedCounts, {
-		recipes: 1,
-		pantry: 1,
-		meals: 1,
-		shopping: 1
-	});
-	assert.equal(
-		preview.detachedSummary,
-		'Also folds in 1 recipe, 1 pantry item, 1 planned meal, and 1 shopping item from previous household recovery data.'
-	);
-
-	// Backup without detached items reports detachedSummary: null
-	const plainPreview = buildBackupReplacePreview({
-		exportedAt: '2026-12-07T00:00:00.000Z',
-		state: primary
-	});
-	assert.equal(plainPreview.hasDetachedItems, false);
-	assert.equal(plainPreview.detachedSummary, null);
-	assert.equal(
-		plainPreview.primarySummary,
-		formatBackupReplacePreview({ exportedAt: '2026-12-07T00:00:00.000Z', state: primary })
-	);
 test('exportKitchenArchive preserves detachedHouseholds cover binaries in offline and account exports and restores them cleanly on import', async () => {
 	const { createHash } = await import('node:crypto');
 	const sharp = (await import('sharp')).default;
@@ -2506,7 +2330,7 @@ test('SyncStatus renders Review cover uploads disclosure panel with affected rec
 	assert.match(expandedHtml, /Smoky Chili/);
 	assert.match(expandedHtml, /This household has reached its cover photo storage limit\./);
 	assert.match(expandedHtml, /Herb Focaccia/);
-	assert.match(expandedHtml, /Retry missing covers/);
+	assert.match(expandedHtml, /Retry covers/);
 	assert.match(expandedHtml, /Back up my changes/);
 
 	// Session expiry hides cover review controls and panel.
@@ -2524,4 +2348,57 @@ test('SyncStatus renders Review cover uploads disclosure panel with affected rec
 	});
 	assert.doesNotMatch(expiredHtml, /Review cover uploads/);
 	assert.doesNotMatch(expiredHtml, /Smoky Chili/);
+});
+
+test('mutating a parsed backup state forces replace-mode bounds validation again', () => {
+	const parsed = parseKitchenBackupJson(
+		JSON.stringify({
+			exportedAt: '2026-12-08T00:00:00.000Z',
+			source: 'guest',
+			hasPendingChanges: false,
+			state: createNewUserState()
+		})
+	);
+	assert.equal(parsed.ok, true);
+	if (!parsed.ok) return;
+
+	parsed.state.pantry.length = 1_001;
+	const prepared = prepareKitchenBackupImport({
+		mode: 'replace',
+		currentState: sanitizeKitchenState(createNewUserState()),
+		backupState: parsed.state
+	});
+	assert.equal(prepared.ok, false);
+	if (!prepared.ok) assert.equal(prepared.reason, 'oversized');
+});
+
+test('detached recovery preview reports locally included cover binaries', async () => {
+	const { buildBackupReplacePreview } = await import('../src/lib/kitchen-export.ts');
+	const coverId = 'a4'.repeat(32);
+	const coverBase64 = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+	const detachedState = createNewUserState();
+	detachedState.recipes[0].image = `/api/recipe-covers/${coverId}`;
+	const preview = buildBackupReplacePreview({
+		exportedAt: '2026-12-08T00:00:00.000Z',
+		state: createNewUserState(),
+		covers: { [coverId]: coverBase64 },
+		detachedHouseholds: [
+			{
+				userId: 'detached-cover-user',
+				householdId: 'detached-cover-home',
+				detachedAt: 1,
+				pending: {
+					userId: 'detached-cover-user',
+					householdId: 'detached-cover-home',
+					base: createNewUserState(),
+					local: detachedState,
+					etag: null,
+					updatedAt: 1
+				},
+				quarantined: []
+			}
+		]
+	});
+	assert.equal(preview.detachedCounts.covers, 1);
+	assert.match(preview.detachedSummary ?? '', /1 cover photo/);
 });

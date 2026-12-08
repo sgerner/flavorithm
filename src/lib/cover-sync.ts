@@ -67,15 +67,19 @@ export async function fetchMissingCoverIds(
 		});
 	}
 
-	if (!payload || !Array.isArray(payload.missing)) {
-		return [];
+	if (
+		!payload ||
+		!Array.isArray(payload.missing) ||
+		payload.missing.some((id) => typeof id !== 'string')
+	) {
+		throw new Error('The server returned an invalid cover manifest. Try syncing again.');
 	}
 
 	const allowed = new Set(uniqueIds);
 	const missing: string[] = [];
 	const seenMissing = new Set<string>();
 	for (const id of payload.missing) {
-		if (typeof id === 'string' && allowed.has(id) && !seenMissing.has(id)) {
+		if (allowed.has(id) && !seenMissing.has(id)) {
 			seenMissing.add(id);
 			missing.push(id);
 		}
@@ -138,12 +142,14 @@ export function buildCoverSyncIssues(
 export function createCoverManifestTracker() {
 	let activeHouseholdId: string | null = null;
 	const verifiedIds = new Set<string>();
+	const checkedIds = new Set<string>();
 	const unavailableIds = new Set<string>();
 
 	function ensureHousehold(householdId: string) {
 		if (activeHouseholdId !== householdId) {
 			activeHouseholdId = householdId;
 			verifiedIds.clear();
+			checkedIds.clear();
 			unavailableIds.clear();
 		}
 	}
@@ -152,6 +158,7 @@ export function createCoverManifestTracker() {
 		reset() {
 			activeHouseholdId = null;
 			verifiedIds.clear();
+			checkedIds.clear();
 			unavailableIds.clear();
 		},
 		getUncheckedIds(
@@ -165,7 +172,7 @@ export function createCoverManifestTracker() {
 			for (const id of referencedIds) {
 				if (!isValidCoverId(id) || seen.has(id)) continue;
 				seen.add(id);
-				if (options?.force || (!verifiedIds.has(id) && !unavailableIds.has(id))) {
+				if (options?.force || !checkedIds.has(id)) {
 					capped.push(id);
 					if (capped.length >= MAX_RECIPES) break;
 				}
@@ -176,6 +183,7 @@ export function createCoverManifestTracker() {
 			ensureHousehold(householdId);
 			for (const id of ids) {
 				if (isValidCoverId(id)) {
+					checkedIds.add(id);
 					verifiedIds.add(id);
 					unavailableIds.delete(id);
 				}
@@ -185,8 +193,19 @@ export function createCoverManifestTracker() {
 			ensureHousehold(householdId);
 			for (const id of ids) {
 				if (isValidCoverId(id)) {
+					checkedIds.add(id);
 					verifiedIds.delete(id);
 					unavailableIds.add(id);
+				}
+			}
+		},
+		markMissing(householdId: string, ids: readonly string[]) {
+			ensureHousehold(householdId);
+			for (const id of ids) {
+				if (isValidCoverId(id)) {
+					checkedIds.add(id);
+					verifiedIds.delete(id);
+					unavailableIds.delete(id);
 				}
 			}
 		},

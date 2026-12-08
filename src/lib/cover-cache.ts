@@ -19,10 +19,6 @@ type CachedCoverRecord = {
 	pinnedUntil?: number;
 };
 
-export type PutCachedCoverOptions = {
-	pinnedUntil?: number;
-};
-
 type IdbRequestLike<T = unknown> = {
 	result: T;
 	onsuccess: ((event?: unknown) => void) | null;
@@ -61,7 +57,19 @@ type IdbFactoryLike = {
 	open(name: string, version?: number): IdbOpenRequestLike;
 };
 
+type CoverCacheStorageLike = {
+	getItem(key: string): string | null;
+	key(index: number): string | null;
+	readonly length: number;
+};
+
+export type PutCachedCoverOptions = {
+	persist?: boolean;
+	pinnedUntil?: number;
+};
+
 const memoryCache = new Map<string, string>();
+const inFlightFetches = new Map<string, Promise<boolean>>();
 let dbPromise: Promise<IdbDatabaseLike | null> | null = null;
 
 export function isValidCoverId(id: string): boolean {
@@ -148,18 +156,14 @@ export function coverBase64ToDataUrl(base64: string): string {
 	return `data:image/jpeg;base64,${base64}`;
 }
 
-function getIndexedDbFactory(): IdbFactoryLike | null {
-	const idb = (globalThis as { indexedDB?: IdbFactoryLike }).indexedDB;
-	return idb && typeof idb.open === 'function' ? idb : null;
-}
-
 export function hasIndexedDbCoverCache(): boolean {
-	return getIndexedDbFactory() !== null;
+	const idb = (globalThis as { indexedDB?: IdbFactoryLike }).indexedDB;
+	return Boolean(idb && typeof idb.open === 'function');
 }
 
 function openCoverCacheDb(): Promise<IdbDatabaseLike | null> {
-	const idb = getIndexedDbFactory();
-	if (!idb) return Promise.resolve(null);
+	const idb = (globalThis as { indexedDB?: IdbFactoryLike }).indexedDB;
+	if (!idb || typeof idb.open !== 'function') return Promise.resolve(null);
 	if (dbPromise) return dbPromise;
 	dbPromise = new Promise<IdbDatabaseLike | null>((resolve) => {
 		try {
@@ -209,27 +213,11 @@ function waitForTransaction(tx: IdbTransactionLike): Promise<boolean> {
 	});
 }
 
-async function pruneOverflow(db: IdbDatabaseLike): Promise<void> {
-function getProtectedQueuedCoverIds(): Set<string> {
-	try {
-		const storage = (
-			globalThis as {
-				localStorage?: {
-					getItem(key: string): string | null;
-					key?(index: number): string | null;
-					readonly length?: number;
-				};
-			}
-		).localStorage;
-		return listAllQueuedCoverIds(storage);
-	} catch {
-		return new Set<string>();
-	}
 function normalizePinnedUntil(value: number | undefined): number | undefined {
 	return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
-async function pruneOverflow(db: IDBDatabase): Promise<void> {
+async function pruneOverflow(db: IdbDatabaseLike): Promise<void> {
 	try {
 		const tx = db.transaction(COVER_CACHE_STORE_NAME, 'readwrite');
 		const store = tx.objectStore(COVER_CACHE_STORE_NAME);
@@ -241,8 +229,6 @@ async function pruneOverflow(db: IDBDatabase): Promise<void> {
 		}
 		if (totalBytes <= MAX_CACHED_COVER_TOTAL_BYTES) return;
 		const protectedIds = getProtectedQueuedCoverIds();
-		all.sort((a, b) => (a.updatedAt ?? 0) - (b.updatedAt ?? 0));
-		for (const item of all) {
 		const now = Date.now();
 		const evictable = all
 			.filter((item) => !(typeof item.pinnedUntil === 'number' && item.pinnedUntil > now))
@@ -257,6 +243,16 @@ async function pruneOverflow(db: IDBDatabase): Promise<void> {
 		await waitForTransaction(tx);
 	} catch {
 		// Best-effort pruning; ignore quota/transaction errors.
+	}
+}
+
+function getProtectedQueuedCoverIds(): Set<string> {
+	try {
+		const storage = (globalThis as unknown as { localStorage?: CoverCacheStorageLike })
+			.localStorage;
+		return listAllQueuedCoverIds(storage);
+	} catch {
+		return new Set<string>();
 	}
 }
 
@@ -326,7 +322,6 @@ export async function getCachedCovers(ids: readonly string[]): Promise<Record<st
 export async function putCachedCover(
 	id: string,
 	base64: string,
-	options?: { persist?: boolean }
 	options?: PutCachedCoverOptions
 ): Promise<boolean> {
 	if (!isValidCoverId(id)) return false;
@@ -361,7 +356,6 @@ export async function putCachedCover(
 export async function putCachedCoverBytes(
 	id: string,
 	bytes: Uint8Array,
-	options?: { persist?: boolean }
 	options?: PutCachedCoverOptions
 ): Promise<boolean> {
 	if (!isValidCoverId(id) || !isValidCoverBytes(bytes)) return false;
@@ -370,7 +364,6 @@ export async function putCachedCoverBytes(
 
 export async function putCachedCovers(
 	covers: Record<string, string>,
-	options?: { persist?: boolean }
 	options?: PutCachedCoverOptions
 ): Promise<number> {
 	const entries: CachedCoverRecord[] = [];
@@ -453,6 +446,24 @@ export async function deleteCachedCover(id: string): Promise<void> {
 	}
 }
 
+/** Delete staged bytes while keeping any live-session memory copy available. */
+export async function deletePersistedCachedCover(id: string): Promise<void> {
+	if (!isValidCoverId(id)) return;
+	const db = await openCoverCacheDb();
+	if (!db) return;
+	try {
+		const tx = db.transaction(COVER_CACHE_STORE_NAME, 'readwrite');
+		tx.objectStore(COVER_CACHE_STORE_NAME).delete(id);
+		await waitForTransaction(tx);
+	} catch {
+		// Ignore IndexedDB delete errors.
+	}
+}
+
+export async function deletePersistedCachedCovers(ids: readonly string[]): Promise<void> {
+	await Promise.all(ids.map((id) => deletePersistedCachedCover(id)));
+}
+
 export function clearMemoryCachedCovers(): void {
 	memoryCache.clear();
 }
@@ -470,11 +481,74 @@ export async function clearPersistedCachedCovers(): Promise<void> {
 }
 
 export async function clearCachedCovers(): Promise<void> {
-	memoryCache.clear();
+	clearMemoryCachedCovers();
+	inFlightFetches.clear();
 	await clearPersistedCachedCovers();
+}
+
+export async function clearCachedCoversExcept(ids: readonly string[]): Promise<void> {
+	const retainedIds = new Set(ids.filter((id) => isValidCoverId(id)));
+	for (const id of memoryCache.keys()) {
+		if (!retainedIds.has(id)) memoryCache.delete(id);
+	}
+	inFlightFetches.clear();
+	const db = await openCoverCacheDb();
+	if (!db) return;
+	try {
+		const tx = db.transaction(COVER_CACHE_STORE_NAME, 'readwrite');
+		const store = tx.objectStore(COVER_CACHE_STORE_NAME);
+		const records = (await runIdbRequest(store.getAll())) as CachedCoverRecord[] | undefined;
+		if (Array.isArray(records)) {
+			for (const record of records) {
+				if (!retainedIds.has(record.id)) store.delete(record.id);
+			}
+		}
+		await waitForTransaction(tx);
+	} catch {
+		// Ignore IndexedDB errors in restricted browsers.
+	}
 }
 
 export function clearMemoryCoverCacheForTests(): void {
 	memoryCache.clear();
+	inFlightFetches.clear();
 	dbPromise = null;
+}
+
+/** Fetch an authenticated cover into the session memory cache without persisting server bytes. */
+export async function cacheCoverFromUrl(
+	id: string,
+	options?: { fetchImpl?: typeof fetch; signal?: AbortSignal }
+): Promise<boolean> {
+	if (!isValidCoverId(id)) return false;
+	if (memoryCache.has(id)) return true;
+	const existing = await getCachedCover(id);
+	if (existing) return true;
+	const fetchFn = options?.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
+	if (!fetchFn) return false;
+
+	const pending = inFlightFetches.get(id);
+	if (pending) return pending;
+
+	const task = (async () => {
+		try {
+			const response = await fetchFn(`${COVER_PATH_PREFIX}${id}`, {
+				credentials: 'same-origin',
+				signal: options?.signal
+			});
+			if (!response.ok) return false;
+			const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+			if (contentType && !contentType.startsWith('image/jpeg')) return false;
+			const bytes = new Uint8Array(await response.arrayBuffer());
+			if (!isValidCoverBytes(bytes)) return false;
+			return await putCachedCoverBytes(id, bytes);
+		} catch {
+			return false;
+		} finally {
+			inFlightFetches.delete(id);
+		}
+	})();
+
+	inFlightFetches.set(id, task);
+	return task;
 }

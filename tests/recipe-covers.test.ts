@@ -1037,6 +1037,8 @@ test('POST /api/recipe-covers/missing returns only unstored household IDs and en
 		i.toString(16).padStart(64, '0')
 	);
 	assert.equal((await callMissing({ ids: tooMany })).status, 400);
+	const oversizedRes = await callMissing({ ids: ['x'.repeat(65 * 1024)] });
+	assert.equal(oversizedRes.status, 413);
 
 	// Enforces origin, auth, and household identity preconditions (409).
 	assert.equal(
@@ -1148,7 +1150,10 @@ test('cover-cache pruneOverflow preserves active pinnedUntil staged covers while
 			updatedAt: 300
 		});
 
-		await putCachedCover(triggerId, tinyJpeg, { pinnedUntil: Date.now() + STAGED_COVER_PIN_MS });
+		await putCachedCover(triggerId, tinyJpeg, {
+			persist: true,
+			pinnedUntil: Date.now() + STAGED_COVER_PIN_MS
+		});
 		await new Promise((resolve) => setTimeout(resolve, 20));
 
 		// Pinned covers survive even though pinnedId has the oldest updatedAt; expired & unpinned are evicted.
@@ -1170,7 +1175,7 @@ test('cover-cache pruneOverflow preserves active pinnedUntil staged covers while
 	}
 });
 
-test('cover-sync tracker caches verified and unavailable IDs per household, caps at MAX_RECIPES, and maps per-recipe issues', async () => {
+test('cover-sync tracker caches checked, verified, and unavailable IDs per household, caps at MAX_RECIPES, and maps per-recipe issues', async () => {
 	const tracker = createCoverManifestTracker();
 	const idA = 'a'.repeat(64);
 	const idB = 'b'.repeat(64);
@@ -1183,6 +1188,13 @@ test('cover-sync tracker caches verified and unavailable IDs per household, caps
 	// Repeated polls skip both verified and unavailable IDs (preventing infinite retry loops).
 	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB]), []);
 	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC]), [idC]);
+	tracker.markMissing('hh-1', [idC]);
+	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC]), []);
+	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC], { force: true }), [
+		idA,
+		idB,
+		idC
+	]);
 	// Switching households resets the cache.
 	assert.deepEqual(tracker.getUncheckedIds('hh-2', [idA, idB]), [idA, idB]);
 
@@ -1200,6 +1212,18 @@ test('cover-sync tracker caches verified and unavailable IDs per household, caps
 	});
 	assert.equal(sentIdsCount, MAX_RECIPES);
 	assert.deepEqual(missing, [manyIds[0]]);
+	await assert.rejects(
+		fetchMissingCoverIds([manyIds[0]], {
+			fetchImpl: (async () => Response.json({})) as typeof fetch
+		}),
+		/invalid cover manifest/i
+	);
+	await assert.rejects(
+		fetchMissingCoverIds([manyIds[0]], {
+			fetchImpl: (async () => Response.json({ missing: [manyIds[0], 7] })) as typeof fetch
+		}),
+		/invalid cover manifest/i
+	);
 
 	// buildCoverSyncIssues maps failed and unavailable covers to recipe titles.
 	const issues = buildCoverSyncIssues(

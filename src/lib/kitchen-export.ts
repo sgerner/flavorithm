@@ -1152,7 +1152,15 @@ const SERVER_EXPORT_KEYS = new Set(['exportedAt', 'user', 'state', 'covers']);
 
 const WORST_CASE_IDENTITY_TOKEN = 'x'.repeat(100);
 const utf8Encoder = new TextEncoder();
-const VALIDATED_BACKUP_STATES = new WeakSet<AppState>();
+const VALIDATED_BACKUP_SNAPSHOTS = new WeakMap<AppState, string>();
+
+function backupStateFingerprint(state: AppState): string | null {
+	try {
+		return JSON.stringify(state);
+	} catch {
+		return null;
+	}
+}
 
 const STARTER_RECIPES_BY_ID: ReadonlyMap<string, Recipe> = new Map(
 	createNewUserState().recipes.map((recipe) => [recipe.id, structuredClone(recipe)])
@@ -1395,7 +1403,8 @@ export function parseKitchenBackupJson(rawJson: string): ParsedKitchenBackup {
 		format === 'kitchen-archive' ? sanitizeParsedQuarantinedEntries(parsed.quarantined) : [];
 	const detachedHouseholds =
 		format === 'kitchen-archive' ? sanitizeParsedDetachedHouseholds(parsed.detachedHouseholds) : [];
-	VALIDATED_BACKUP_STATES.add(stateValidation.state);
+	const fingerprint = backupStateFingerprint(stateValidation.state);
+	if (fingerprint !== null) VALIDATED_BACKUP_SNAPSHOTS.set(stateValidation.state, fingerprint);
 	return {
 		ok: true,
 		format,
@@ -1447,7 +1456,7 @@ export function countReferencedBackupCovers(
 
 export type BackupReplacePreview = {
 	primaryCounts: BackupImportItemCounts & { covers: number };
-	detachedCounts: BackupImportItemCounts;
+	detachedCounts: BackupImportItemCounts & { covers: number };
 	detachedHouseholdCount: number;
 	hasDetachedItems: boolean;
 	exportedDate: string | null;
@@ -1496,7 +1505,17 @@ export function buildBackupReplacePreview(
 	const primarySummary = `Archive contents: ${list}${exportedSuffix}.`;
 	const detachedHouseholds = backup.detachedHouseholds;
 	const folded = foldDetachedHouseholdsIntoState(backup.state, detachedHouseholds, safeNow);
-	const detachedCounts = folded.recoveredCounts;
+	const detachedCoverIds = new Set<string>();
+	for (const entry of detachedHouseholds ?? []) {
+		const state = reconstructDetachedHouseholdState(entry);
+		if (!state) continue;
+		for (const id of collectReferencedCoverIds(state)) {
+			if (typeof backup.covers?.[id] === 'string' && backup.covers[id].length > 0) {
+				detachedCoverIds.add(id);
+			}
+		}
+	}
+	const detachedCounts = { ...folded.recoveredCounts, covers: detachedCoverIds.size };
 	const detachedParts: string[] = [];
 	if (detachedCounts.recipes > 0) {
 		detachedParts.push(pluralizeCount(detachedCounts.recipes, 'recipe'));
@@ -1509,6 +1528,9 @@ export function buildBackupReplacePreview(
 	}
 	if (detachedCounts.shopping > 0) {
 		detachedParts.push(pluralizeCount(detachedCounts.shopping, 'shopping item'));
+	}
+	if (detachedCounts.covers > 0) {
+		detachedParts.push(pluralizeCount(detachedCounts.covers, 'cover photo'));
 	}
 	const hasDetachedItems = detachedParts.length > 0;
 	const detachedSummary = hasDetachedItems
@@ -1777,9 +1799,11 @@ export function prepareKitchenBackupImport(options: {
 }): PreparedKitchenBackupImport {
 	const { mode, currentState, backupState, detachedHouseholds, filename } = options;
 	const safeNow = options.now && Number.isFinite(options.now.getTime()) ? options.now : new Date();
-	const validatedBackup = VALIDATED_BACKUP_STATES.has(backupState)
-		? { ok: true as const, state: backupState }
-		: validateStateBoundsAndSchema(backupState, 'backup');
+	const backupFingerprint = backupStateFingerprint(backupState);
+	const validatedBackup =
+		backupFingerprint !== null && VALIDATED_BACKUP_SNAPSHOTS.get(backupState) === backupFingerprint
+			? { ok: true as const, state: backupState }
+			: validateStateBoundsAndSchema(backupState, 'backup');
 	if (!validatedBackup.ok) return validatedBackup;
 
 	if (mode === 'replace') {
