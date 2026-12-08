@@ -497,12 +497,30 @@ export function exportNoticeForSource(
 	}
 }
 
+function collectExportReferencedCoverIds(
+	state: Pick<AppState, 'recipes'>,
+	detachedHouseholds?: readonly DetachedHouseholdRecovery[]
+): string[] {
+	const seen = new Set<string>(collectReferencedCoverIds(state));
+	if (Array.isArray(detachedHouseholds)) {
+		for (const entry of detachedHouseholds) {
+			const detachedState = reconstructDetachedHouseholdState(entry);
+			if (!detachedState) continue;
+			for (const id of collectReferencedCoverIds(detachedState)) {
+				seen.add(id);
+			}
+		}
+	}
+	return Array.from(seen);
+}
+
 function sanitizeExportCovers(
 	rawCovers: unknown,
-	state: Pick<AppState, 'recipes'>
+	state: Pick<AppState, 'recipes'>,
+	detachedHouseholds?: readonly DetachedHouseholdRecovery[]
 ): Record<string, string> {
 	if (!isRecordObject(rawCovers)) return {};
-	const referencedIds = new Set(collectReferencedCoverIds(state));
+	const referencedIds = new Set(collectExportReferencedCoverIds(state, detachedHouseholds));
 	if (referencedIds.size === 0) return {};
 	const sanitized: Record<string, string> = {};
 	for (const id of referencedIds) {
@@ -517,11 +535,12 @@ function sanitizeExportCovers(
 async function resolveExportCovers(
 	state: Pick<AppState, 'recipes'>,
 	options: Pick<KitchenExportOptions, 'readCachedCovers'>,
-	serverCovers?: Record<string, string> | null
+	serverCovers?: Record<string, string> | null,
+	detachedHouseholds?: readonly DetachedHouseholdRecovery[]
 ): Promise<Record<string, string>> {
-	const referencedIds = collectReferencedCoverIds(state);
+	const referencedIds = collectExportReferencedCoverIds(state, detachedHouseholds);
 	if (referencedIds.length === 0) return {};
-	const merged = sanitizeExportCovers(serverCovers, state);
+	const merged = sanitizeExportCovers(serverCovers, state, detachedHouseholds);
 	const missingIds = referencedIds.filter((id) => !(id in merged));
 	if (missingIds.length === 0) return merged;
 	const reader = options.readCachedCovers ?? getCachedCovers;
@@ -547,13 +566,13 @@ export function serializeKitchenExport(
 ): KitchenExportResult {
 	const sanitizedUser = sanitizeExportUser(envelope.user);
 	const sanitizedState = sanitizeKitchenState(envelope.state);
-	const sanitizedCovers = sanitizeExportCovers(envelope.covers, sanitizedState);
 	const sanitizedDetached =
 		sanitizedUser && Array.isArray(envelope.detachedHouseholds)
 			? envelope.detachedHouseholds
 					.map((entry) => sanitizeDetachedHouseholdEntry(entry, sanitizedUser.id))
 					.filter((entry): entry is DetachedHouseholdRecovery => entry !== null)
 			: [];
+	const sanitizedCovers = sanitizeExportCovers(envelope.covers, sanitizedState, sanitizedDetached);
 	const normalized: KitchenExportEnvelope = {
 		exportedAt: envelope.exportedAt,
 		source: envelope.source,
@@ -813,7 +832,12 @@ export async function exportKitchenArchive(
 		if (!canExportLocalFallback) {
 			throw new KitchenExportError('offline', unhydratedExportMessage('offline'));
 		}
-		const offlineCovers = await resolveExportCovers(resolved.state, options);
+		const offlineCovers = await resolveExportCovers(
+			resolved.state,
+			options,
+			undefined,
+			detachedEntries
+		);
 		return serializeKitchenExport(
 			{
 				exportedAt,
@@ -911,7 +935,12 @@ export async function exportKitchenArchive(
 				)
 			: serverState;
 
-		const mergedCovers = await resolveExportCovers(mergedState, options, serverPayload.covers);
+		const mergedCovers = await resolveExportCovers(
+			mergedState,
+			options,
+			serverPayload.covers,
+			detachedEntries
+		);
 		return serializeKitchenExport({
 			exportedAt,
 			source: 'account',
@@ -927,7 +956,12 @@ export async function exportKitchenArchive(
 		if (!canExportLocalFallback) {
 			throw new KitchenExportError(fallbackReason, unhydratedExportMessage(fallbackReason));
 		}
-		const fallbackCovers = await resolveExportCovers(resolved.state, options);
+		const fallbackCovers = await resolveExportCovers(
+			resolved.state,
+			options,
+			undefined,
+			detachedEntries
+		);
 		return serializeKitchenExport(
 			{
 				exportedAt,

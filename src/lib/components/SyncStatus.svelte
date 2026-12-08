@@ -3,6 +3,7 @@
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import { revealMotion } from '#lib/motion.ts';
 	import DisclosureButton from '#lib/components/DisclosureButton.svelte';
+	import type { CoverSyncIssue } from '#lib/cover-sync.ts';
 	import type { AppState } from '#lib/types.ts';
 	import type { SyncConflict } from '#lib/offline-sync.ts';
 	let {
@@ -24,7 +25,12 @@
 		discardRecovery,
 		detachedRecovery = false,
 		quarantined = false,
-		error = ''
+		error = '',
+		coverSyncActive = false,
+		coverSyncUploaded = 0,
+		coverSyncTotal = 0,
+		coverIssues = [],
+		retryCovers
 	}: {
 		kitchen: AppState;
 		online: boolean;
@@ -45,9 +51,17 @@
 		detachedRecovery?: boolean;
 		quarantined?: boolean;
 		error?: string;
+		coverSyncActive?: boolean;
+		coverSyncUploaded?: number;
+		coverSyncTotal?: number;
+		coverIssues?: CoverSyncIssue[];
+		retryCovers?: () => void;
 	} = $props();
-	const reviewPanelId = $props.id();
+	const uid = $props.id();
+	const reviewPanelId = `${uid}-review`;
+	const coverReviewPanelId = `${uid}-cover-review`;
 	let review = $state(false);
+	let coverReview = $state(false);
 	let saved = $derived(
 		online &&
 			ready &&
@@ -57,12 +71,16 @@
 			!revalidating &&
 			!conflicts.length &&
 			!error &&
-			!detachedRecovery
+			!detachedRecovery &&
+			!coverSyncActive &&
+			coverIssues.length === 0
 	);
 	let busySyncing = $derived(syncing || revalidating);
 	let showSyncNow = $derived(
 		ready && !sessionExpired && !detachedRecovery && !conflicts.length && !error
 	);
+	let hasRetryableCoverIssues = $derived(coverIssues.some((issue) => issue.retryable));
+	let coverReviewOpen = $derived(!sessionExpired && coverReview && coverIssues.length > 0);
 	let lastCheckedCopy = $derived.by(() => {
 		if (lastCheckedAt === null || lastCheckedAt === undefined) return '';
 		const referenceNow =
@@ -219,10 +237,20 @@
 							: 'Kitchen storage or sync needs attention. No pending changes are queued.'}</span
 				>
 			{:else if !ready}<span>Kitchen sync has not finished. Retry sync to load your kitchen.</span>
-			{:else}<span
+			{:else if detachedRecovery}<span
 					>Unsynced data from a previous household is saved on this device. Back it up or discard it
 					when ready.</span
-				>{/if}
+				>
+			{:else if coverSyncActive && coverSyncTotal > 0}<RefreshCw
+					size={18}
+					aria-hidden="true"
+				/><span>Syncing recipe cover photos ({coverSyncUploaded} of {coverSyncTotal})…</span>
+			{:else if coverIssues.length > 0}<span
+					>{coverIssues.length === 1
+						? '1 recipe cover photo could not be synced.'
+						: `${coverIssues.length} recipe cover photos could not be synced.`}</span
+				>
+			{:else}<span>Kitchen saved</span>{/if}
 		</div>
 		{#if lastCheckedCopy}
 			<span class="sync-last-checked muted">· {lastCheckedCopy}</span>
@@ -256,13 +284,21 @@
 				onclick={retry}>Retry sync</button
 			>
 		{/if}
+		{#if !sessionExpired && coverIssues.length > 0}
+			<DisclosureButton
+				class="secondary"
+				expanded={coverReviewOpen}
+				controls={coverReviewOpen ? coverReviewPanelId : undefined}
+				onclick={() => (coverReview = !coverReview)}>Review cover uploads</DisclosureButton
+			>
+		{/if}
 		{#if error && (!sessionExpired || error !== 'Authentication required')}<p
 				class="error"
 				role="alert"
 			>
 				{error}
 			</p>{/if}
-		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (Boolean(error) && (ready || error !== 'Could not load your kitchen.')) || error.includes('quarantined')) && !reviewOpen}
+		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (Boolean(error) && (ready || error !== 'Could not load your kitchen.')) || error.includes('quarantined')) && !reviewOpen && !coverReviewOpen}
 			<button class="secondary" type="button" onclick={exportPending}
 				><Download size={16} /> Back up my changes</button
 			>
@@ -271,6 +307,46 @@
 			<button class="secondary" type="button" onclick={discardRecovery}
 				>Discard recovery data</button
 			>
+		{/if}
+		{#if coverReviewOpen}
+			<div id={coverReviewPanelId} class="sync-review">
+				<p>
+					Your recipes are saved, but these cover photos still need attention before they appear on
+					other devices.
+				</p>
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable cover issue list needs keyboard focus.) -->
+				<div
+					class="sync-review-list"
+					tabindex="0"
+					role="region"
+					aria-label="Cover photo upload issues"
+				>
+					<ul>
+						{#each coverIssues as issue (issue.coverId)}
+							<li>
+								<strong>{issue.recipeTitles.join(', ')}</strong>
+								<div>{issue.reason}</div>
+							</li>
+						{/each}
+					</ul>
+				</div>
+				<div class="sync-actions">
+					<button class="secondary" type="button" onclick={exportPending}
+						><Download size={16} /> Back up my changes</button
+					>
+					{#if retryCovers}
+						<button
+							class="primary"
+							type="button"
+							disabled={!online || coverSyncActive || !hasRetryableCoverIssues}
+							use:busyAction={coverSyncActive}
+							onclick={() => {
+								if (online && !coverSyncActive && hasRetryableCoverIssues) retryCovers();
+							}}>Retry missing covers</button
+						>
+					{/if}
+				</div>
+			</div>
 		{/if}
 		{#if reviewOpen}
 			<div id={reviewPanelId} class="sync-review">

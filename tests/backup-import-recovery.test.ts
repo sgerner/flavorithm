@@ -60,7 +60,16 @@ type BackupPageApi = {
 	coverRestoreUploaded: number;
 	coverRestoreFailedIds: string[];
 	coverRestoreError: string;
+	coverSyncIssues: Array<{
+		coverId: string;
+		recipeTitles: string[];
+		reason: string;
+		kind: 'upload-failed' | 'missing-local';
+		retryable: boolean;
+	}>;
 	retryMissingCovers: () => void;
+	reconnectKitchen: () => Promise<void>;
+	revalidateKitchen: (options?: { force?: boolean }) => Promise<void>;
 	pendingBackupReplace: {
 		filename: string;
 		backup: Extract<ParsedKitchenBackup, { ok: true }>;
@@ -121,7 +130,10 @@ const pageHookBody = `{
 	set coverRestoreFailedIds(value: string[]) { coverRestoreFailedIds = value; },
 	get coverRestoreError() { return coverRestoreError; },
 	set coverRestoreError(value: string) { coverRestoreError = value; },
+	get coverSyncIssues() { return coverSyncIssues; },
 	retryMissingCovers,
+	reconnectKitchen,
+	revalidateKitchen,
 	get pendingBackupReplace() { return pendingBackupReplace; },
 	set pendingBackupReplace(value: any) { pendingBackupReplace = value; },
 	get pantryDraft() { return pantryDraft; },
@@ -1359,5 +1371,172 @@ test('importing an archive exported via Back up my changes recovers detachedHous
 		);
 	} finally {
 		harness.cleanup();
+	}
+});
+
+test('offline backup import reconciles missing covers via POST /api/recipe-covers/missing on reconnect, surfaces failed uploads in coverSyncIssues, and avoids retrying unavailable covers', async () => {
+	const { createHash } = await import('node:crypto');
+	const sharp = (await import('sharp')).default;
+	const { clearMemoryCoverCacheForTests } = await import('../src/lib/cover-cache.ts');
+	clearMemoryCoverCacheForTests();
+
+	const signedInUser: User = {
+		id: 'u-reconcile',
+		name: 'Sam',
+		email: 'sam@example.com',
+		householdId: 'hh-reconcile'
+	};
+	const jpegA = await sharp({
+		create: { width: 16, height: 16, channels: 3, background: '#3a5a40' }
+	})
+		.jpeg()
+		.toBuffer();
+	const jpegB = await sharp({
+		create: { width: 16, height: 16, channels: 3, background: '#bc4749' }
+	})
+		.jpeg()
+		.toBuffer();
+	const coverIdA = createHash('sha256').update(jpegA).digest('hex');
+	const coverIdB = createHash('sha256').update(jpegB).digest('hex');
+	const missingLocalId = 'f'.repeat(64);
+
+	const backupState = createNewUserState();
+	backupState.recipes.push(
+		{
+			...makeRecipe('rec-reconcile-a', 'Basil Pesto Pasta'),
+			image: `/api/recipe-covers/${coverIdA}`
+		},
+		{
+			...makeRecipe('rec-reconcile-b', 'Roasted Tomato Soup'),
+			image: `/api/recipe-covers/${coverIdB}`
+		},
+		{
+			...makeRecipe('rec-missing-local', 'Missing Device Photo Cake'),
+			image: `/api/recipe-covers/${missingLocalId}`
+		}
+	);
+
+	const archiveJson = JSON.stringify({
+		exportedAt: '2026-12-07T00:00:00.000Z',
+		source: 'offline',
+		hasPendingChanges: false,
+		user: signedInUser,
+		state: backupState,
+		covers: {
+			[coverIdA]: jpegA.toString('base64'),
+			[coverIdB]: jpegB.toString('base64')
+		}
+	});
+
+	let serverState = createNewUserState();
+	const serverCovers = new Set<string>();
+	let manifestCalls = 0;
+	let failBOuce = true;
+
+	const harness = await mountBackupPageHarness({
+		fetchImpl: async (input, init) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = (init?.method || 'GET').toUpperCase();
+			if (url.startsWith('/api/auth')) {
+				return Response.json({
+					user: signedInUser,
+					state: serverState,
+					etag: '"etag-rec-1"',
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null
+				});
+			}
+			if (url === '/api/state' && method === 'GET') {
+				return new Response(JSON.stringify({ state: serverState }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"etag-rec-1"' }
+				});
+			}
+			if (url === '/api/state' && method === 'PUT') {
+				const parsed = JSON.parse(String(init?.body || '{}')) as { state: AppState };
+				serverState = parsed.state;
+				return new Response(JSON.stringify({ state: serverState }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"etag-rec-2"' }
+				});
+			}
+			if (url === '/api/recipe-covers/missing' && method === 'POST') {
+				manifestCalls += 1;
+				const parsed = JSON.parse(String(init?.body || '{}')) as { ids: string[] };
+				const missing = parsed.ids.filter((id) => !serverCovers.has(id));
+				return Response.json({ missing });
+			}
+			if (url === '/api/recipe-covers' && method === 'POST') {
+				const hdrs = new Headers(init?.headers);
+				const coverId = hdrs.get('x-flavorithm-cover-id') ?? '';
+				if (coverId === coverIdB && failBOuce) {
+					failBOuce = false;
+					return Response.json(
+						{ error: 'This household has reached its cover photo storage limit.' },
+						{ status: 413 }
+					);
+				}
+				serverCovers.add(coverId);
+				return Response.json({ image: `/api/recipe-covers/${coverId}` });
+			}
+			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+				return Response.json({ connected: false, accounts: [], providers: [] });
+			}
+			throw new Error(`Unexpected fetch: ${method} ${url}`);
+		}
+	});
+
+	try {
+		const { api } = harness;
+		await flushAsync(40);
+
+		// 1. Go offline and import backup: no cover uploads or manifest calls while offline.
+		api.online = false;
+		await api.handleMergeBackupInput(makeFileInputEvent('flavorithm-kitchen.json', archiveJson));
+		await flushAsync(40);
+		assert.equal(manifestCalls, 0);
+		assert.equal(serverCovers.size, 0);
+
+		// 2. Reconnect online: manifest check runs, uploads coverIdA, records coverIdB failure and missingLocalId unavailable.
+		api.online = true;
+		await api.reconnectKitchen();
+		await flushAsync(80);
+		assert.ok(manifestCalls >= 1);
+		assert.equal(serverCovers.has(coverIdA), true);
+		assert.equal(serverCovers.has(coverIdB), false);
+
+		const issuesAfterReconnect = api.coverSyncIssues;
+		const failedIssue = issuesAfterReconnect.find(
+			(i: { coverId: string }) => i.coverId === coverIdB
+		);
+		const missingLocalIssue = issuesAfterReconnect.find(
+			(i: { coverId: string }) => i.coverId === missingLocalId
+		);
+		assert.ok(failedIssue);
+		assert.deepEqual(failedIssue.recipeTitles, ['Roasted Tomato Soup']);
+		assert.equal(failedIssue.reason, 'This household has reached its cover photo storage limit.');
+		assert.equal(failedIssue.retryable, true);
+		assert.ok(missingLocalIssue);
+		assert.deepEqual(missingLocalIssue.recipeTitles, ['Missing Device Photo Cake']);
+		assert.equal(missingLocalIssue.retryable, false);
+
+		// 3. Repeated non-forced revalidateKitchen polls do NOT trigger redundant manifest checks.
+		const manifestCallsBeforePoll = manifestCalls;
+		await api.revalidateKitchen();
+		await flushAsync(40);
+		assert.equal(manifestCalls, manifestCallsBeforePoll);
+
+		// 4. Retry missing covers uploads coverIdB cleanly and removes it from coverSyncIssues.
+		api.retryMissingCovers();
+		await flushAsync(60);
+		assert.equal(serverCovers.has(coverIdB), true);
+		assert.equal(
+			api.coverSyncIssues.some((i: { coverId: string }) => i.coverId === coverIdB),
+			false
+		);
+	} finally {
+		harness.cleanup();
+		clearMemoryCoverCacheForTests();
 	}
 });
