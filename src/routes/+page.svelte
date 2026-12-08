@@ -6910,6 +6910,24 @@
 	let activeButlerRecipe = $derived(
 		pinnedButlerRecipeId ? (recipesById.get(pinnedButlerRecipeId) ?? null) : null
 	);
+	let activeButlerMeal = $derived.by(() => {
+		if (!activeButlerRecipe || !resumeSelectedMealId) return null;
+		const meal = kitchen.meals.find((item) => item.id === resumeSelectedMealId);
+		if (!meal || meal.recipeId !== activeButlerRecipe.id) return null;
+		return meal;
+	});
+	let activeButlerMealSummary = $derived.by(() => {
+		if (!activeButlerMeal) return undefined;
+		const scheduled = formatScheduledMealContext(
+			activeButlerMeal.date,
+			activeButlerMeal.slot,
+			undefined,
+			dateKey(currentCalendarNow())
+		);
+		if (!activeButlerMeal.completedAt) return scheduled;
+		const cookedDate = formatCompletedDate(activeButlerMeal.completedAt, cookedBadgeFormatter, '');
+		return `${scheduled} · ${cookedDate ? `Cooked ${cookedDate}` : 'Cooked'}`;
+	});
 	function clearPinnedButlerRecipe() {
 		pinnedButlerRecipeId = undefined;
 		resumeSelectedMealId = null;
@@ -6976,6 +6994,30 @@
 		selectedDetailTab = targetTab;
 		selectedId = recipe.id;
 	}
+	function openAppliedButlerRecipe(recipeId: string) {
+		const recipe = recipesById.get(recipeId);
+		const wasPinnedSameRecipe = recipeId === pinnedButlerRecipeId;
+		const savedMealId = resumeSelectedMealId;
+		const savedServings = resumeSelectedServings;
+		const savedBaseServings = pinnedButlerBaseServings;
+		const savedFromMeal = pinnedButlerFromMeal;
+		clearPinnedButlerRecipe();
+		butlerOpen = false;
+		if (!recipe) return;
+		generateWorkflow.cancel();
+		searchWorkflow.cancel();
+		openModal('');
+		const restoredServings = wasPinnedSameRecipe
+			? resolveRestoredButlerServings(recipe, savedServings, savedBaseServings, savedFromMeal)
+			: undefined;
+		const restoredMealId =
+			wasPinnedSameRecipe &&
+			savedMealId &&
+			kitchen.meals.some((m) => m.id === savedMealId && m.recipeId === recipe.id)
+				? savedMealId
+				: null;
+		openRecipeDetail(recipe.id, restoredServings, 'recipe', restoredMealId);
+	}
 	function sessionKeyForRecipe(recipeId: string) {
 		return `${user?.id ?? 'guest'}:${user?.householdId ?? ''}:${recipeId}`;
 	}
@@ -7010,7 +7052,9 @@
 		}
 		commitInlineEdits();
 		const continuationRecipeId = selected?.id ?? activeButlerRecipe?.id;
-		const continuationMealId = selected ? selectedMealId : resumeSelectedMealId;
+		const continuationMealId = selected
+			? (selectedMeal?.id ?? null)
+			: (activeButlerMeal?.id ?? null);
 		const continuationServings = selected ? selectedMealServings : resumeSelectedServings;
 		const continuationBaseServings = selected ? selected.servings : pinnedButlerBaseServings;
 		const continuationFromMeal = selected
@@ -7066,6 +7110,11 @@
 		const { diet, allergies, maxTime, complexity, cuisines, theme, dark } = kitchen.preferences;
 		const contextRecipe =
 			selected ?? (editingRecipeMode === 'edit' ? editingRecipe : null) ?? activeButlerRecipe;
+		const contextMeal = selected
+			? selectedMeal
+			: editingRecipeMode === 'edit' && editingRecipe
+				? null
+				: activeButlerMeal;
 		const rawContextServings = selected
 			? (selectedMealServings ?? selected.servings)
 			: editingRecipeMode === 'edit' && editingRecipe
@@ -7101,6 +7150,7 @@
 			availableThemes: themes,
 			recipeDrafts,
 			selectedRecipeId: contextRecipe?.id,
+			selectedMealId: contextMeal?.id,
 			selectedRecipeServings,
 			selectedRecipeCompletedSteps,
 			userName: user?.name?.trim().slice(0, 80),
@@ -7193,14 +7243,27 @@
 				const recipe = kitchen.recipes.find((recipe) => recipe.id === effect.id);
 				if (recipe && effect.mode === 'edit') openRecipeEditor(recipe);
 				else if (recipe && effect.mode === 'cook') {
-					const todaysMeal = kitchen.meals.find(
-						(item) =>
-							item.recipeId === recipe.id && !item.completedAt && item.date === dateKey(new Date())
-					);
+					const boundMeal =
+						wasPinnedSameRecipe && savedMealId
+							? kitchen.meals.find(
+									(item) =>
+										item.id === savedMealId && item.recipeId === recipe.id && !item.completedAt
+								)
+							: undefined;
+					const todaysMeal = boundMeal
+						? undefined
+						: kitchen.meals.find(
+								(item) =>
+									item.recipeId === recipe.id &&
+									!item.completedAt &&
+									item.date === dateKey(new Date())
+							);
 					const meal =
+						boundMeal ??
 						todaysMeal ??
 						kitchen.meals.find((item) => item.recipeId === recipe.id && !item.completedAt);
-					if (todaysMeal) openRecipeCookDialog(recipe, todaysMeal.servings);
+					if (boundMeal) openCookDialog(boundMeal);
+					else if (todaysMeal) openRecipeCookDialog(recipe, todaysMeal.servings);
 					else if (meal) openCookDialog(meal);
 					else
 						openRecipeCookDialog(
@@ -12064,21 +12127,13 @@
 				activeRecipeCompletedSteps={activeButlerRecipe
 					? (cookingSteps[sessionKeyForRecipe(activeButlerRecipe.id)] ?? [])
 					: undefined}
+				activeMealSummary={activeButlerMealSummary}
 				onreturn={() => {
 					if (butlerChat?.close) void butlerChat.close();
 					else closeBasilFallback();
 				}}
 				onclearcontext={clearPinnedButlerRecipe}
-				onopenrecipe={(recipeId) => {
-					const recipe = recipesById.get(recipeId);
-					if (!recipe) return;
-					clearPinnedButlerRecipe();
-					butlerOpen = false;
-					generateWorkflow.cancel();
-					searchWorkflow.cancel();
-					openModal('');
-					openRecipeDetail(recipe.id);
-				}}
+				onopenrecipe={openAppliedButlerRecipe}
 				onclose={restorePinnedButlerRecipe}
 				owner={`${user?.id ?? 'guest'}:${user?.householdId ?? ''}`}
 				request={askButler}

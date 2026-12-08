@@ -6535,3 +6535,415 @@ test('Ask Basil [meal.reopen, meal.upsert, meal.complete] batch scales a cooked 
 	assert.equal(asNote.meals[0]?.completedAt, undefined);
 	assert.equal(asNote.meals[0]?.pantryDeductions, undefined);
 });
+
+test('ButlerChat .butler-context-bar renders bound scheduled meal date, slot, and cooked state without extra controls', async () => {
+	const svelte = await import('svelte');
+	const { render } = await import('svelte/server');
+	const {
+		compileSvelteServer,
+		componentModule,
+		createSvelteRuntimeShims,
+		defaultFocusStub,
+		iconProxy,
+		loadSvelteServerComponent,
+		noopComponentModule,
+		readRepoFile
+	} = await import('./helpers/svelte-vm-registry.ts');
+
+	const baseAllowlist = {
+		...createSvelteRuntimeShims('server'),
+		svelte,
+		'@lucide/svelte': iconProxy,
+		'#lib/focus.ts': defaultFocusStub,
+		'#lib/action-labels.ts': await import('../src/lib/action-labels.ts'),
+		'#lib/ai-continuation.ts': await import('../src/lib/ai-continuation.ts'),
+		'#lib/butler-chat.ts': await import('../src/lib/butler-chat.ts'),
+		'./BasilAvatar.svelte': noopComponentModule,
+		'./ChatMarkdown.svelte': noopComponentModule,
+		'./StatusRegion.svelte': noopComponentModule
+	};
+	const loadServer = (relPath: string, extra: Record<string, unknown> = {}) =>
+		loadSvelteServerComponent(
+			compileSvelteServer(readRepoFile(relPath), relPath),
+			{ ...baseAllowlist, ...extra },
+			{},
+			relPath
+		);
+	const DialogCloseButtonServer = loadServer('src/lib/components/DialogCloseButton.svelte');
+	const ToggleButtonServer = loadServer('src/lib/components/ToggleButton.svelte');
+	const ButlerChatServer = loadServer('src/lib/components/ButlerChat.svelte', {
+		'#lib/components/DialogCloseButton.svelte': componentModule(DialogCloseButtonServer),
+		'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer)
+	});
+
+	const kitchen = createInitialState();
+	const recipe = {
+		...structuredClone(kitchen.recipes[0]!),
+		id: 'lemon-herb-chicken',
+		title: 'Lemon-Herb Chicken',
+		servings: 2,
+		steps: ['Season chicken.', 'Sear skin-side down.', 'Roast until golden.']
+	};
+
+	const scheduledHtml = render(ButlerChatServer, {
+		props: {
+			kitchen,
+			owner: 'user-1:house-1',
+			open: true,
+			activeRecipe: recipe,
+			activeRecipeServings: 4,
+			activeRecipeCompletedSteps: [0],
+			activeMealSummary: 'Scheduled · Tue, Dec 8 · Dinner',
+			request: async () => ({ reply: 'At once.', commands: [] }),
+			apply: () => snapshotButlerKitchen(kitchen)
+		}
+	}).body;
+
+	assert.match(
+		scheduledHtml,
+		/<span class="butler-context-meta[^"]*">Scheduled · Tue, Dec 8 · Dinner · 4 servings · 1 of 3 steps done<\/span>/
+	);
+	const contextCopyMatch = scheduledHtml.match(
+		/<div class="butler-context-copy[^"]*">([\s\S]*?)<\/div>/
+	);
+	assert.ok(contextCopyMatch);
+	assert.doesNotMatch(contextCopyMatch[1], /<button|<input|<select/);
+
+	const cookedHtml = render(ButlerChatServer, {
+		props: {
+			kitchen,
+			owner: 'user-1:house-1',
+			open: true,
+			activeRecipe: recipe,
+			activeRecipeServings: 4,
+			activeRecipeCompletedSteps: [],
+			activeMealSummary: 'Scheduled · Tue, Dec 8 · Dinner · Cooked Dec 8',
+			request: async () => ({ reply: 'At once.', commands: [] }),
+			apply: () => snapshotButlerKitchen(kitchen)
+		}
+	}).body;
+
+	assert.match(
+		cookedHtml,
+		/<span class="butler-context-meta[^"]*">Scheduled · Tue, Dec 8 · Dinner · Cooked Dec 8 · 4 servings · 0 of 3 steps done<\/span>/
+	);
+});
+
+test('+page.svelte propagates bound meal identity through askButler, cook handoffs, applied-card opens, and clears stale bindings', async () => {
+	const svelte = await import('svelte');
+	const statusMod = await import('../src/lib/status.ts');
+	const {
+		compileSvelteClientScript,
+		createPageModulePreset,
+		injectScriptHook,
+		loadSvelteClientComponent,
+		makeMemoryStorage,
+		readRepoFile,
+		svelteClient
+	} = await import('./helpers/svelte-vm-registry.ts');
+
+	const hookedPageSource = injectScriptHook(
+		readRepoFile('src/routes/+page.svelte'),
+		`
+	(globalThis as any).__onBoundMealButlerInit?.({
+		get kitchen() { return kitchen; },
+		set kitchen(v: typeof kitchen) { kitchen = v; },
+		get user() { return user; },
+		set user(v: typeof user) { user = v; },
+		get modal() { return modal; },
+		set modal(v: string) { modal = v; },
+		get apiKey() { return apiKey; },
+		set apiKey(v: string) { apiKey = v; },
+		get selected() { return selected; },
+		get selectedMealId() { return selectedMealId; },
+		get selectedMealServings() { return selectedMealServings; },
+		get cookingMealId() { return cookingMealId; },
+		get cookingRecipeId() { return cookingRecipeId; },
+		get cookingServings() { return cookingServings; },
+		get plannedCookMealId() { return plannedCookMealId; },
+		get butlerOpen() { return butlerOpen; },
+		set butlerOpen(v: boolean) { butlerOpen = v; },
+		get pinnedButlerRecipeId() { return pinnedButlerRecipeId; },
+		get resumeSelectedMealId() { return resumeSelectedMealId; },
+		get activeButlerMeal() { return activeButlerMeal; },
+		get activeButlerMealSummary() { return activeButlerMealSummary; },
+		setButlerChat(v: any) { butlerChat = v; },
+		openRecipeDetail,
+		askBasilFromRecipe,
+		openAppliedButlerRecipe,
+		askButler,
+		applyButler
+	});
+`,
+		'src/routes/+page.svelte'
+	);
+
+	const clientScriptJs = compileSvelteClientScript(hookedPageSource, 'src/routes/+page.svelte');
+	const aiPayloads: Array<Record<string, any>> = [];
+	const closeCalls: Array<{ restoreRecipe?: boolean } | undefined> = [];
+	let api: any;
+	const storage = makeMemoryStorage();
+
+	const PageClient = loadSvelteClientComponent(clientScriptJs, {
+		allowlist: createPageModulePreset({ svelte }),
+		globals: {
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			DOMException,
+			AbortController,
+			Response,
+			Request,
+			crypto,
+			console,
+			setTimeout,
+			clearTimeout,
+			setInterval,
+			clearInterval,
+			CSS: { escape: (value: string) => value },
+			document: {
+				activeElement: null,
+				documentElement: {
+					dataset: {},
+					style: { setProperty() {} }
+				},
+				getElementById: () => null,
+				querySelector: () => null,
+				addEventListener() {},
+				removeEventListener() {}
+			},
+			window: {
+				innerWidth: 1280,
+				location: { assign: () => {}, reload: () => {} },
+				matchMedia: () => ({
+					matches: false,
+					addEventListener() {},
+					removeEventListener() {}
+				}),
+				addEventListener() {},
+				removeEventListener() {},
+				scrollTo() {}
+			},
+			navigator: { onLine: true },
+			localStorage: storage,
+			sessionStorage: storage,
+			fetch: async (input: string | URL, init?: RequestInit) => {
+				const url = String(input);
+				if (url.endsWith('/api/ai')) {
+					const payload = JSON.parse(String(init?.body ?? '{}'));
+					aiPayloads.push(payload);
+					return new Response(JSON.stringify({ reply: 'Very good.', commands: [] }), {
+						status: 200,
+						headers: { 'Content-Type': 'application/json' }
+					});
+				}
+				if (url.startsWith('/api/auth')) {
+					return new Response(
+						JSON.stringify({ ok: true, user: api?.user ?? null, authMode: 'local' }),
+						{
+							status: 200,
+							headers: { 'Content-Type': 'application/json' }
+						}
+					);
+				}
+				if (url.endsWith('/api/state')) {
+					return new Response(JSON.stringify({ state: api?.kitchen ?? null }), {
+						status: 200,
+						headers: { 'Content-Type': 'application/json' }
+					});
+				}
+				return new Response(
+					JSON.stringify({
+						ok: true,
+						providers: [],
+						accounts: [],
+						configured: false,
+						mode: 'unavailable'
+					}),
+					{
+						status: 200,
+						headers: { 'Content-Type': 'application/json' }
+					}
+				);
+			},
+			__onBoundMealButlerInit(exposed: any) {
+				api = exposed;
+			}
+		}
+	});
+
+	const dispose = svelteClient.effect_root(() => {
+		PageClient(null, { data: { authMode: 'local', loginUrl: null, logoutUrl: null } });
+	});
+
+	try {
+		const initial = createInitialState();
+		const chicken: Recipe = {
+			...structuredClone(initial.recipes[0]!),
+			id: 'lemon-herb-chicken',
+			title: 'Lemon-Herb Chicken',
+			servings: 2,
+			steps: ['Season chicken.', 'Roast until golden.']
+		};
+		const soup: Recipe = {
+			...structuredClone(initial.recipes[1]!),
+			id: 'tomato-soup',
+			title: 'Tomato Soup',
+			servings: 2
+		};
+		const today = new Date().toISOString().slice(0, 10);
+		const futureDate = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
+
+		api.user = {
+			id: 'u1',
+			name: 'Sam',
+			email: 'sam@example.com',
+			householdId: 'h1',
+			role: 'owner'
+		};
+		api.apiKey = 'sk-test-bound-meal';
+		api.setButlerChat({
+			close: async (options?: { restoreRecipe?: boolean }) => {
+				closeCalls.push(options);
+			},
+			reopen: async () => {}
+		});
+		api.kitchen = {
+			...structuredClone(initial),
+			recipes: [chicken, soup],
+			meals: [
+				{
+					id: 'meal-today-lunch',
+					date: today,
+					slot: 'Lunch',
+					recipeId: chicken.id,
+					servings: 2
+				},
+				{
+					id: 'meal-future-dinner',
+					date: futureDate,
+					slot: 'Dinner',
+					recipeId: chicken.id,
+					servings: 4
+				}
+			]
+		};
+
+		// 1. Opening Basil from Tuesday's planned meal includes selectedMealId in askButler and formats activeButlerMealSummary
+		api.openRecipeDetail(chicken.id, 4, 'recipe', 'meal-future-dinner');
+		api.askBasilFromRecipe(chicken, 4);
+		assert.equal(api.activeButlerMeal?.id, 'meal-future-dinner');
+		assert.match(api.activeButlerMealSummary ?? '', /^Scheduled · .+ · Dinner$/);
+		await api.askButler('Adjust the marinade for this meal.', []);
+		const firstContext = JSON.parse(aiPayloads[0].context);
+		assert.equal(firstContext.selectedRecipeId, chicken.id);
+		assert.equal(firstContext.selectedMealId, 'meal-future-dinner');
+		assert.equal(firstContext.selectedRecipeServings, 4);
+
+		// 2. recipe.open (mode: cook) with duplicate uncompleted meals targets bound savedMealId via openCookDialog
+		await api.applyButler(
+			[{ type: 'recipe.open', id: chicken.id, mode: 'cook' }],
+			snapshotButlerKitchen(api.kitchen)
+		);
+		assert.equal(api.modal, 'cookMeal');
+		assert.equal(api.cookingMealId, 'meal-future-dinner');
+		assert.equal(api.cookingRecipeId, chicken.id);
+		assert.equal(api.cookingServings, 4);
+		api.modal = '';
+
+		// 3. Applied recipe.upsert card -> Open recipe for the same pinned recipe preserves mealId and scaled servings
+		api.openRecipeDetail(chicken.id, 4, 'recipe', 'meal-future-dinner');
+		api.askBasilFromRecipe(chicken, 4);
+		const dairyFreeChicken: Recipe = {
+			...chicken,
+			tags: [...chicken.tags, 'Dairy-Free']
+		};
+		await api.applyButler(
+			[{ type: 'recipe.upsert', recipe: dairyFreeChicken }],
+			snapshotButlerKitchen(api.kitchen)
+		);
+		api.openAppliedButlerRecipe(chicken.id);
+		assert.equal(api.selected?.id, chicken.id);
+		assert.equal(api.selectedMealId, 'meal-future-dinner');
+		assert.equal(api.selectedMealServings, 4);
+
+		// 4. Opening a different recipe from an applied card clears the previous meal binding
+		api.askBasilFromRecipe(dairyFreeChicken, 4);
+		api.openAppliedButlerRecipe(soup.id);
+		assert.equal(api.selected?.id, soup.id);
+		assert.equal(api.selectedMealId, null);
+		assert.equal(api.selectedMealServings, undefined);
+
+		// 5. Completing the bound meal reflects Cooked in activeButlerMealSummary and falls back safely in cook mode
+		api.openRecipeDetail(chicken.id, 4, 'recipe', 'meal-future-dinner');
+		api.askBasilFromRecipe(chicken, 4);
+		await api.applyButler(
+			[{ type: 'meal.complete', id: 'meal-future-dinner', deductPantry: false }],
+			snapshotButlerKitchen(api.kitchen)
+		);
+		assert.match(api.activeButlerMealSummary ?? '', /Cooked/);
+		await api.applyButler(
+			[{ type: 'recipe.open', id: chicken.id, mode: 'cook' }],
+			snapshotButlerKitchen(api.kitchen)
+		);
+		assert.equal(api.modal, 'cookMeal');
+		assert.equal(api.cookingMealId, '');
+		assert.equal(api.plannedCookMealId, 'meal-today-lunch');
+		api.modal = '';
+
+		// 6. Reassigning the bound meal to another recipe automatically clears selectedMealId and activeButlerMealSummary
+		api.openRecipeDetail(chicken.id, 2, 'recipe', 'meal-today-lunch');
+		api.askBasilFromRecipe(chicken, 2);
+		assert.equal(api.activeButlerMeal?.id, 'meal-today-lunch');
+		await api.applyButler(
+			[
+				{
+					type: 'meal.upsert',
+					meal: {
+						id: 'meal-today-lunch',
+						date: today,
+						slot: 'Lunch',
+						recipeId: soup.id,
+						servings: 2
+					}
+				}
+			],
+			snapshotButlerKitchen(api.kitchen)
+		);
+		assert.equal(api.activeButlerMeal, null);
+		assert.equal(api.activeButlerMealSummary, undefined);
+		await api.askButler('What should I cook instead?', []);
+		const afterReassignContext = JSON.parse(aiPayloads[1].context);
+		assert.equal(afterReassignContext.selectedRecipeId, chicken.id);
+		assert.equal(afterReassignContext.selectedMealId, undefined);
+
+		// 7. Deleting the bound meal also clears selectedMealId from askButler context and hides activeButlerMealSummary
+		api.openRecipeDetail(soup.id, 2, 'recipe', 'meal-today-lunch');
+		api.askBasilFromRecipe(soup, 2);
+		assert.equal(api.activeButlerMeal?.id, 'meal-today-lunch');
+		await api.applyButler(
+			[{ type: 'meal.delete', id: 'meal-today-lunch' }],
+			snapshotButlerKitchen(api.kitchen)
+		);
+		assert.equal(api.activeButlerMeal, null);
+		assert.equal(api.activeButlerMealSummary, undefined);
+		await api.askButler('Suggest a backup lunch.', []);
+		const afterDeleteContext = JSON.parse(aiPayloads[2].context);
+		assert.equal(afterDeleteContext.selectedRecipeId, soup.id);
+		assert.equal(afterDeleteContext.selectedMealId, undefined);
+	} finally {
+		dispose();
+		statusMod.resetStatus();
+	}
+});
