@@ -31,6 +31,7 @@ import {
 	orderPendingJournalRecords,
 	purgeHouseholdStorage,
 	readDetachedHouseholdRecovery,
+	restoreDetachedHouseholdRecovery,
 	peekValidatedPendingSlot,
 	type PendingSlotCache,
 	readPendingJournalForSync,
@@ -56,6 +57,7 @@ export {
 	detachOtherHouseholdsForUser,
 	purgeHouseholdStorage,
 	readDetachedHouseholdRecovery,
+	restoreDetachedHouseholdRecovery,
 	type DetachedHouseholdRecovery
 };
 type StorageLike = {
@@ -4078,6 +4080,60 @@ export function createKitchenSync(options: {
 		clearDetachedRecovery(householdIds, undefined, targetUser);
 	}
 
+	function restoreDetachedRecovery(
+		entries: readonly DetachedHouseholdRecovery[],
+		targetUser?: Pick<User, 'id'> | null
+	): DetachedHouseholdRecovery[] {
+		const currentUser = active && isActive(active) ? active.user : options.getUser();
+		const owner = targetUser !== undefined ? targetUser : currentUser;
+		if (!owner?.id) return [];
+		if (currentUser?.id && currentUser.id !== owner.id) return [];
+		if (active && isActive(active) && active.identity.userId !== owner.id) return [];
+		const memBucket = memoryDetachedRecoveries.get(owner.id);
+		const storedByHousehold = new Map(
+			readDetachedHouseholdRecovery(options.storage, owner).map((entry) => [
+				entry.householdId,
+				entry
+			])
+		);
+		const candidates: DetachedHouseholdRecovery[] = [];
+		for (const entry of entries) {
+			if (
+				!entry ||
+				entry.userId !== owner.id ||
+				typeof entry.householdId !== 'string' ||
+				!entry.householdId
+			) {
+				continue;
+			}
+			if (
+				!entry.pending &&
+				(!entry.records || entry.records.length === 0) &&
+				(!entry.quarantined || entry.quarantined.length === 0)
+			) {
+				continue;
+			}
+			const existingStored = storedByHousehold.get(entry.householdId);
+			if (existingStored && existingStored.detachedAt >= entry.detachedAt) {
+				continue;
+			}
+			const existingMem = memBucket?.get(entry.householdId);
+			if (existingMem && existingMem.entry.detachedAt >= entry.detachedAt) {
+				continue;
+			}
+			candidates.push(clone(entry));
+		}
+		if (!candidates.length) return [];
+		restoreDetachedHouseholdRecovery(options.storage, owner, candidates);
+		for (const candidate of candidates) {
+			recordDetachedInMemory(candidate);
+		}
+		if (active && isActive(active) && active.identity.userId === owner.id) {
+			emitStatus(active);
+		}
+		return candidates;
+	}
+
 	function quarantined(): QuarantinedJournalEntry[] {
 		if (!active || !isActive(active)) return [];
 		return readQuarantinedJournal(options.storage, active.user);
@@ -4225,6 +4281,7 @@ export function createKitchenSync(options: {
 		hasDetachedRecovery,
 		clearDetachedRecovery,
 		discardDetachedRecovery,
+		restoreDetachedRecovery,
 		exportBackup,
 		canEdit,
 		hasConfirmedBaseline,

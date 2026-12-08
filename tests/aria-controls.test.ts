@@ -536,6 +536,163 @@ test('SyncStatus renders DisclosureButton synchronized to reviewOpen without dup
 	assert.equal(queryAll(resolvedDoc, (el) => hasClass(el, 'sync-review')).length, 0);
 });
 
+test('SyncStatus renders Review recovery data disclosure panel mutually exclusive with conflict review and unblocked offline', () => {
+	const syncSource = readRepoFile('src/lib/components/SyncStatus.svelte');
+	const hookedSyncSource = injectScriptHook(
+		syncSource,
+		`\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; }, setRecoveryReview: (v: boolean) => { recoveryReview = v; } });`,
+		'SyncStatus.svelte'
+	);
+	const syncServerJs = compileServerComponent(hookedSyncSource, 'SyncStatus.svelte');
+	const sampleConflict: SyncConflict = {
+		path: 'kitchen.preferences.diet',
+		local: 'Vegetarian',
+		remote: 'Mediterranean'
+	};
+	const emptyKitchen = dataMod.createInitialState();
+	const recoveryKitchen = dataMod.createNewUserState();
+	recoveryKitchen.pantry.push({
+		id: 'p-rec',
+		name: 'Olive oil',
+		quantity: 1,
+		unit: 'bottle',
+		category: 'Pantry'
+	});
+	recoveryKitchen.shopping.push({
+		id: 's-rec',
+		name: 'Garlic',
+		quantity: 2,
+		unit: 'cloves',
+		checked: false
+	});
+	const detachedEntries = [
+		{
+			userId: 'user-1',
+			householdId: 'old-home',
+			detachedAt: 1700000000000,
+			pending: {
+				userId: 'user-1',
+				householdId: 'old-home',
+				base: dataMod.createNewUserState(),
+				local: recoveryKitchen,
+				etag: '"etag-old"',
+				updatedAt: 1700000000000
+			},
+			quarantined: []
+		}
+	];
+
+	const renderRecoverySync = (opts: {
+		online?: boolean;
+		conflicts?: SyncConflict[];
+		initialReview?: boolean;
+		initialRecoveryReview?: boolean;
+	}) => {
+		const SyncStatusServer = loadServerComponent(
+			syncServerJs,
+			{
+				...baseModMap,
+				'#lib/components/DisclosureButton.svelte': componentModule(DisclosureButtonServer)
+			},
+			{
+				__onSyncStatusInit: (api: {
+					setReview: (v: boolean) => void;
+					setRecoveryReview: (v: boolean) => void;
+				}) => {
+					if (opts.initialReview !== undefined) api.setReview(opts.initialReview);
+					if (opts.initialRecoveryReview !== undefined) {
+						api.setRecoveryReview(opts.initialRecoveryReview);
+					}
+				}
+			}
+		);
+		const html = render(SyncStatusServer, {
+			props: {
+				kitchen: emptyKitchen,
+				online: opts.online ?? true,
+				ready: true,
+				pending: false,
+				syncing: false,
+				conflicts: opts.conflicts ?? [],
+				detachedRecovery: true,
+				detachedRecoveryEntries: detachedEntries,
+				discardRecovery: () => {},
+				retry: () => {},
+				resolve: () => {},
+				exportPending: () => {}
+			}
+		}).body;
+		return { html, doc: parseHtml(html) };
+	};
+
+	// Collapsed: top row has Back up my changes + Review recovery data, never bare Discard recovery data
+	const collapsed = renderRecoverySync({ initialRecoveryReview: false });
+	const collapsedIds = assertUniqueIds(collapsed.doc);
+	const collapsedBtns = queryAll(collapsed.doc, (el) => el.tag === 'button');
+	const reviewRecoveryBtn = collapsedBtns.find(
+		(btn) => accessibleName(btn, collapsedIds) === 'Review recovery data'
+	);
+	assert.ok(reviewRecoveryBtn, 'collapsed banner should render Review recovery data disclosure');
+	assert.equal(reviewRecoveryBtn.attrs.get('aria-expanded'), 'false');
+	assert.equal(reviewRecoveryBtn.attrs.has('aria-controls'), false);
+	assert.equal(
+		collapsedBtns.some((btn) => accessibleName(btn, collapsedIds) === 'Back up my changes'),
+		true
+	);
+	assert.equal(
+		collapsedBtns.some((btn) => accessibleName(btn, collapsedIds) === 'Discard recovery data'),
+		false,
+		'collapsed top row must never render bare Discard recovery data button'
+	);
+
+	// Expanded offline: aria-expanded="true", aria-controls resolves, summary shown, actions enabled offline
+	const expandedOffline = renderRecoverySync({ online: false, initialRecoveryReview: true });
+	const expandedIds = assertUniqueIds(expandedOffline.doc);
+	const expandedBtns = queryAll(expandedOffline.doc, (el) => el.tag === 'button');
+	const openBtn = expandedBtns.find(
+		(btn) => accessibleName(btn, expandedIds) === 'Review recovery data'
+	);
+	assert.ok(openBtn);
+	assert.equal(openBtn.attrs.get('aria-expanded'), 'true');
+	const recoveryControlsId = openBtn.attrs.get('aria-controls');
+	assert.ok(recoveryControlsId);
+	const recoveryPanel = expandedIds.get(recoveryControlsId);
+	assert.ok(recoveryPanel);
+	assert.equal(hasClass(recoveryPanel, 'sync-recovery-review'), true);
+	assert.match(expandedOffline.html, /1 previous household saved on this device/);
+	assert.match(expandedOffline.html, /1 pantry item/);
+	assert.match(expandedOffline.html, /1 shopping item/);
+
+	const backupBtn = expandedBtns.find(
+		(btn) => accessibleName(btn, expandedIds) === 'Back up my changes'
+	);
+	const discardBtn = expandedBtns.find(
+		(btn) => accessibleName(btn, expandedIds) === 'Discard recovery data'
+	);
+	assert.ok(backupBtn);
+	assert.ok(discardBtn);
+	assert.equal(hasClass(discardBtn, 'danger-button'), true);
+	assert.equal(backupBtn.attrs.has('disabled'), false, 'backup must stay enabled offline');
+	assert.equal(discardBtn.attrs.has('disabled'), false, 'discard must stay enabled offline');
+
+	// Mutual exclusivity: when both conflict review and recovery review are requested, only one drawer opens
+	const mutuallyExclusive = renderRecoverySync({
+		conflicts: [sampleConflict],
+		initialReview: true,
+		initialRecoveryReview: true
+	});
+	assertUniqueIds(mutuallyExclusive.doc);
+	assert.equal(
+		queryAll(mutuallyExclusive.doc, (el) => hasClass(el, 'sync-review')).length,
+		1,
+		'conflict and recovery drawers must be mutually exclusive'
+	);
+	assert.equal(
+		queryAll(mutuallyExclusive.doc, (el) => hasClass(el, 'sync-recovery-review')).length,
+		0
+	);
+});
+
 test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pantry labels, and distinct dark-mode toggle names', () => {
 	const hookedPageSource = injectScriptHook(
 		readRepoFile('src/routes/+page.svelte'),

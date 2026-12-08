@@ -161,18 +161,30 @@ const syncStatusServerJs = compileSvelteServer(
 	readRepoFile('src/lib/components/SyncStatus.svelte'),
 	'src/lib/components/SyncStatus.svelte'
 );
+const disclosureButtonServerJs = compileSvelteServer(
+	readRepoFile('src/lib/components/DisclosureButton.svelte'),
+	'src/lib/components/DisclosureButton.svelte'
+);
 const passthroughModalServerJs = compileSvelteServer(
 	`<script>let { header, children } = $props();</script><div role="dialog">{@render header?.()}{@render children()}</div>`,
 	'PassthroughModalDialog.svelte'
 );
 
 function renderPageSsr(setup: (api: BackupPageApi) => void): string {
+	const DisclosureButtonServer = loadSvelteServerComponent(
+		disclosureButtonServerJs,
+		{
+			'@lucide/svelte': iconProxy
+		},
+		{},
+		'DisclosureButton.svelte'
+	);
 	const SyncStatusServer = loadSvelteServerComponent(
 		syncStatusServerJs,
 		{
 			'@lucide/svelte': iconProxy,
 			'#lib/focus.ts': defaultFocusStub,
-			'#lib/components/DisclosureButton.svelte': noopComponentModule
+			'#lib/components/DisclosureButton.svelte': componentModule(DisclosureButtonServer)
 		},
 		{ Map, Object, Array, String, Boolean, RegExp },
 		'SyncStatus.svelte'
@@ -938,7 +950,8 @@ test('mounting +page.svelte with active detachedRecovery or quarantinedSync rend
 		assert.doesNotMatch(detachedHtml, /Kitchen saved/);
 		assert.match(detachedHtml, /Unsynced data from a previous household is saved on this device\./);
 		assert.match(detachedHtml, /Back up my changes<\/button>/);
-		assert.match(detachedHtml, />Discard recovery data<\/button>/);
+		assert.match(detachedHtml, /aria-expanded="false">(?:<!---->)?Review recovery data/);
+		assert.doesNotMatch(detachedHtml, />Discard recovery data<\/button>/);
 
 		await api.exportKitchen();
 		await flushAsync(20);
@@ -1356,6 +1369,138 @@ test('importing an archive exported via Back up my changes recovers detachedHous
 		assert.equal(
 			api.kitchen.shopping.some((s) => s.id === 'former-shop-1'),
 			false
+		);
+	} finally {
+		harness.cleanup();
+	}
+});
+
+test('discardRecovery supports toast Undo restoration, invalidates on account change, and Settings replace confirmation separates primary and detached counts', async () => {
+	const signedInUser: User = {
+		id: 'u-undo-recovery',
+		name: 'Riley',
+		email: 'riley@example.com',
+		householdId: 'current-undo-home',
+		householdName: 'Current Undo Home'
+	};
+	const formerHomeUser: User = {
+		...signedInUser,
+		householdId: 'former-undo-home'
+	};
+	const formerState = createNewUserState();
+	formerState.recipes.push({
+		...formerState.recipes[0],
+		id: 'undo-former-recipe',
+		title: 'Undo Former Stew'
+	});
+	const seededStorage = makeEnumerableStorage().storage;
+	detachHouseholdStorage(seededStorage, formerHomeUser, {
+		now: 1_760_000_000_000,
+		baseline: { state: createNewUserState(), etag: '"etag-former-undo"' },
+		memoryRecords: [
+			{
+				writerId: 'writer-undo',
+				pending: {
+					userId: formerHomeUser.id,
+					householdId: formerHomeUser.householdId,
+					base: createNewUserState(),
+					local: formerState,
+					etag: '"etag-former-undo"',
+					updatedAt: 1_760_000_000_000
+				},
+				keys: []
+			}
+		]
+	});
+	const seedLocalStorage: Record<string, string> = {};
+	for (let i = 0; i < (seededStorage.length ?? 0); i += 1) {
+		const k = seededStorage.key?.(i);
+		if (k) {
+			const v = seededStorage.getItem(k);
+			if (v !== null) seedLocalStorage[k] = v;
+		}
+	}
+
+	const harness = await mountBackupPageHarness({
+		seedLocalStorage,
+		fetchImpl: async (input) => {
+			const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+			if (url.startsWith('/api/auth')) {
+				return Response.json({ user: signedInUser, authMode: 'local' });
+			}
+			if (url.startsWith('/api/state')) {
+				return new Response(JSON.stringify({ state: createNewUserState() }), {
+					status: 200,
+					headers: { 'content-type': 'application/json', etag: '"etag-1"' }
+				});
+			}
+			if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+				return Response.json({ connected: false, accounts: [], providers: [] });
+			}
+			throw new Error(`Unexpected fetch: ${url}`);
+		}
+	});
+
+	try {
+		const { api, localStorage } = harness;
+		await flushAsync(40);
+		assert.equal(api.detachedRecovery, true);
+		assert.equal(readDetachedHouseholdRecovery(localStorage, signedInUser).length, 1);
+
+		// 1. Discard clears storage and detachedRecovery, and Undo restores them cleanly.
+		api.discardRecovery();
+		assert.equal(api.detachedRecovery, false);
+		assert.equal(readDetachedHouseholdRecovery(localStorage, signedInUser).length, 0);
+		assert.equal(statusStore.state.toast?.message, 'Previous household recovery data discarded.');
+		assert.equal(typeof statusStore.state.toast?.undo, 'function');
+
+		assert.equal(runToastUndo(), true);
+		await flushAsync(20);
+		assert.equal(api.detachedRecovery, true);
+		const restoredEntries = readDetachedHouseholdRecovery(localStorage, signedInUser);
+		assert.equal(restoredEntries.length, 1);
+		assert.equal(restoredEntries[0]?.householdId, 'former-undo-home');
+		assert.equal(statusStore.state.toast?.message, 'Previous household recovery data restored.');
+
+		// 2. Switching user invalidates any pending discard undo callback so stale data cannot be restored.
+		api.discardRecovery();
+		assert.equal(api.detachedRecovery, false);
+		const staleUndo = statusStore.state.toast?.undo;
+		assert.equal(typeof staleUndo, 'function');
+		api.user = {
+			...signedInUser,
+			id: 'other-user-id',
+			email: 'other@example.com',
+			householdId: 'other-home'
+		};
+		await flushAsync(20);
+		staleUndo?.();
+		assert.equal(readDetachedHouseholdRecovery(localStorage, signedInUser).length, 0);
+		assert.equal(readDetachedHouseholdRecovery(localStorage, { id: 'other-user-id' }).length, 0);
+
+		// 3. Settings replace confirmation banner renders separate primary and detached preview rows.
+		const replaceConfirmHtml = renderPageSsr((ssrApi) => {
+			ssrApi.user = signedInUser;
+			ssrApi.modal = 'settings';
+			ssrApi.pendingBackupReplace = {
+				filename: 'flavorithm-kitchen.json',
+				backup: {
+					ok: true,
+					format: 'kitchen-archive',
+					source: 'account',
+					hasPendingChanges: true,
+					exportedAt: '2026-12-07T00:00:00.000Z',
+					state: createNewUserState(),
+					detachedHouseholds: restoredEntries
+				}
+			};
+		});
+		assert.match(replaceConfirmHtml, /class="backup-replace-summary\b/);
+		assert.match(replaceConfirmHtml, /Archive contents:/);
+		assert.match(replaceConfirmHtml, /class="backup-replace-detached\b/);
+		assert.match(
+			replaceConfirmHtml,
+			/Also folds in 1 recipe from previous household recovery data\./
 		);
 	} finally {
 		harness.cleanup();

@@ -4,7 +4,7 @@
 	import { revealMotion } from '#lib/motion.ts';
 	import DisclosureButton from '#lib/components/DisclosureButton.svelte';
 	import type { AppState } from '#lib/types.ts';
-	import type { SyncConflict } from '#lib/offline-sync.ts';
+	import type { DetachedHouseholdRecovery, SyncConflict } from '#lib/offline-sync.ts';
 	let {
 		kitchen,
 		online,
@@ -23,6 +23,7 @@
 		signIn,
 		discardRecovery,
 		detachedRecovery = false,
+		detachedRecoveryEntries = [],
 		quarantined = false,
 		error = ''
 	}: {
@@ -43,11 +44,16 @@
 		signIn?: () => void;
 		discardRecovery?: () => void;
 		detachedRecovery?: boolean;
+		detachedRecoveryEntries?: DetachedHouseholdRecovery[];
 		quarantined?: boolean;
 		error?: string;
 	} = $props();
-	const reviewPanelId = $props.id();
+	const panelIdBase = $props.id();
+	const reviewPanelId = `${panelIdBase}-conflicts`;
+	const recoveryPanelId = `${panelIdBase}-recovery`;
 	let review = $state(false);
+	let recoveryReview = $state(false);
+	let hasDiscardRecovery = $derived(Boolean(discardRecovery));
 	let saved = $derived(
 		online &&
 			ready &&
@@ -78,6 +84,55 @@
 		return `Checked ${elapsedDays}d ago`;
 	});
 	let reviewOpen = $derived(!sessionExpired && review && conflicts.length > 0);
+	let recoveryReviewOpen = $derived(
+		!sessionExpired && recoveryReview && detachedRecovery && !reviewOpen
+	);
+	let detachedSummary = $derived.by(() => {
+		let recipes = 0;
+		let pantry = 0;
+		let meals = 0;
+		let shopping = 0;
+		let quarantinedCount = 0;
+		for (const entry of detachedRecoveryEntries) {
+			const state = entry.pending?.local ?? entry.records?.[entry.records.length - 1]?.local;
+			if (state) {
+				recipes += state.recipes?.length ?? 0;
+				pantry += state.pantry?.length ?? 0;
+				meals += state.meals?.length ?? 0;
+				shopping += state.shopping?.length ?? 0;
+			}
+			quarantinedCount += entry.quarantined?.length ?? 0;
+		}
+		const parts: string[] = [];
+		if (recipes > 0) parts.push(`${recipes} ${recipes === 1 ? 'recipe' : 'recipes'}`);
+		if (pantry > 0) parts.push(`${pantry} ${pantry === 1 ? 'pantry item' : 'pantry items'}`);
+		if (meals > 0) parts.push(`${meals} ${meals === 1 ? 'planned meal' : 'planned meals'}`);
+		if (shopping > 0) {
+			parts.push(`${shopping} ${shopping === 1 ? 'shopping item' : 'shopping items'}`);
+		}
+		if (quarantinedCount > 0) {
+			parts.push(
+				`${quarantinedCount} ${
+					quarantinedCount === 1 ? 'quarantined journal entry' : 'quarantined journal entries'
+				}`
+			);
+		}
+		const itemSummary =
+			parts.length <= 1
+				? (parts[0] ?? '')
+				: parts.length === 2
+					? `${parts[0]} and ${parts[1]}`
+					: `${parts.slice(0, -1).join(', ')}, and ${parts[parts.length - 1]}`;
+		return {
+			householdCount: detachedRecoveryEntries.length,
+			recipes,
+			pantry,
+			meals,
+			shopping,
+			quarantinedCount,
+			itemSummary
+		};
+	});
 	let conflictLabels = $derived.by(() => {
 		const counts = new Map<string, number>();
 		return conflicts.map((conflict) => {
@@ -247,7 +302,10 @@
 				class="secondary"
 				expanded={reviewOpen}
 				controls={reviewOpen ? reviewPanelId : undefined}
-				onclick={() => (review = !review)}>Review changes</DisclosureButton
+				onclick={() => {
+					review = !review;
+					if (review) recoveryReview = false;
+				}}>Review changes</DisclosureButton
 			>
 		{:else if !showSyncNow && online && !busySyncing && (!ready || pending || Boolean(error))}<button
 				class="secondary"
@@ -262,14 +320,20 @@
 			>
 				{error}
 			</p>{/if}
-		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (Boolean(error) && (ready || error !== 'Could not load your kitchen.')) || error.includes('quarantined')) && !reviewOpen}
+		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (Boolean(error) && (ready || error !== 'Could not load your kitchen.')) || error.includes('quarantined')) && !reviewOpen && !recoveryReviewOpen}
 			<button class="secondary" type="button" onclick={exportPending}
 				><Download size={16} /> Back up my changes</button
 			>
 		{/if}
-		{#if !sessionExpired && detachedRecovery && discardRecovery && !reviewOpen}
-			<button class="secondary" type="button" onclick={discardRecovery}
-				>Discard recovery data</button
+		{#if !sessionExpired && detachedRecovery}
+			<DisclosureButton
+				class="secondary"
+				expanded={recoveryReviewOpen}
+				controls={recoveryReviewOpen ? recoveryPanelId : undefined}
+				onclick={() => {
+					recoveryReview = !recoveryReview;
+					if (recoveryReview) review = false;
+				}}>Review recovery data</DisclosureButton
 			>
 		{/if}
 		{#if reviewOpen}
@@ -339,6 +403,41 @@
 				</div>
 			</div>
 		{/if}
+		{#if recoveryReviewOpen}
+			<div id={recoveryPanelId} class="sync-review sync-recovery-review">
+				<p>
+					Unsynced changes from a previous household are still saved on this device. Back them up
+					before discarding, or discard them if you no longer need them.
+				</p>
+				<p class="sync-recovery-summary">
+					{#if detachedSummary.householdCount > 0}
+						<strong
+							>{detachedSummary.householdCount === 1
+								? '1 previous household saved on this device'
+								: `${detachedSummary.householdCount} previous households saved on this device`}</strong
+						>{#if detachedSummary.itemSummary}: {detachedSummary.itemSummary}.{/if}
+					{:else}
+						Saved recovery data from a previous household is stored on this device.
+					{/if}
+				</p>
+				<div class="sync-actions">
+					<button class="secondary" type="button" onclick={exportPending}
+						><Download size={16} /> Back up my changes</button
+					>
+					{#if hasDiscardRecovery}
+						<button
+							class="primary danger-button"
+							type="button"
+							use:focusHandoff={{ fallback: '#kitchen-content' }}
+							onclick={() => {
+								recoveryReview = false;
+								discardRecovery?.();
+							}}>Discard recovery data</button
+						>
+					{/if}
+				</div>
+			</div>
+		{/if}
 	{/if}
 </section>
 
@@ -389,6 +488,9 @@
 	.sync-review {
 		flex-basis: 100%;
 		font-size: 1rem;
+	}
+	.sync-recovery-summary {
+		margin-block: 0.5rem 0.75rem;
 	}
 	.sync-review-list {
 		max-height: 20rem;

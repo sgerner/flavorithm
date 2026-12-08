@@ -539,8 +539,8 @@
 	} from '#lib/guest-storage.ts';
 	import {
 		MAX_BACKUP_FILE_BYTES,
+		buildBackupReplacePreview,
 		exportKitchenArchive,
-		formatBackupReplacePreview,
 		isPopulatedKitchenState,
 		parseKitchenBackupJson,
 		prepareKitchenBackupImport,
@@ -559,7 +559,7 @@
 		createKitchenSync,
 		DEFAULT_SYNC_COALESCE_MS
 	} from '#lib/client-sync.ts';
-	import type { SyncConflict } from '#lib/offline-sync.ts';
+	import type { DetachedHouseholdRecovery, SyncConflict } from '#lib/offline-sync.ts';
 	import {
 		containsEmbeddedUrlScheme,
 		extractRecipeUrlFromText,
@@ -623,6 +623,29 @@
 	let syncErrors = $state('');
 	let quarantinedSync = $state(false);
 	let detachedRecovery = $state(false);
+	let detachedRecoveryEntries = $state<DetachedHouseholdRecovery[]>([]);
+	let detachedRecoveryUndoSeq = 0;
+	let pendingDetachedRecoveryUndo: {
+		id: number;
+		userId: string;
+		householdId: string;
+		owner: string;
+		toastId: number;
+		entries: DetachedHouseholdRecovery[];
+	} | null = null;
+	function clearDetachedRecoveryUndo() {
+		pendingDetachedRecoveryUndo = null;
+	}
+	function syncDetachedRecoveryState(targetUser: Pick<User, 'id'> | null = user) {
+		if (!targetUser || !kitchenSync) {
+			detachedRecoveryEntries = [];
+			detachedRecovery = false;
+			return;
+		}
+		const entries = kitchenSync.detachedRecovery(targetUser);
+		detachedRecoveryEntries = entries;
+		detachedRecovery = entries.length > 0;
+	}
 	let mergeBackupInput = $state<HTMLInputElement | null>(null);
 	let replaceBackupInput = $state<HTMLInputElement | null>(null);
 	let backupBusy = $state(false);
@@ -1519,6 +1542,8 @@
 		kitchenSync?.clearContext();
 		quarantinedSync = false;
 		detachedRecovery = false;
+		detachedRecoveryEntries = [];
+		clearDetachedRecoveryUndo();
 		resetBackupImportDialogState();
 		user = null;
 		sessionExpired = false;
@@ -1638,6 +1663,8 @@
 		clearSessionExpired();
 		quarantinedSync = false;
 		detachedRecovery = false;
+		detachedRecoveryEntries = [];
+		clearDetachedRecoveryUndo();
 		abortCoverRestore(true);
 		resetBackupImportDialogState();
 		user = null;
@@ -3667,6 +3694,19 @@
 		}
 		lastPantryOwner = statusOwner;
 	});
+	$effect(() => {
+		const currentToastId = $statusStore.toast?.id ?? null;
+		if (
+			pendingDetachedRecoveryUndo &&
+			(currentToastId !== pendingDetachedRecoveryUndo.toastId ||
+				statusOwner !== pendingDetachedRecoveryUndo.owner ||
+				!user ||
+				user.id !== pendingDetachedRecoveryUndo.userId ||
+				user.householdId !== pendingDetachedRecoveryUndo.householdId)
+		) {
+			clearDetachedRecoveryUndo();
+		}
+	});
 	function notify(
 		message: string,
 		undo?: () => void,
@@ -4446,7 +4486,7 @@
 				syncErrors = status.error;
 				syncEditable = status.ready || status.pending || Boolean(kitchenSync?.canEdit());
 				quarantinedSync = Boolean(kitchenSync?.quarantined().length);
-				detachedRecovery = Boolean(user && kitchenSync?.hasDetachedRecovery(user));
+				syncDetachedRecoveryState(user);
 			},
 			transport: (owner) => ({
 				identity: { userId: owner.id, householdId: owner.householdId },
@@ -5118,9 +5158,48 @@
 	function discardRecovery() {
 		if (!requireActiveHouseholdSession()) return;
 		if (!user || !kitchenSync) return;
-		kitchenSync.discardDetachedRecovery(undefined, user);
-		detachedRecovery = Boolean(user && kitchenSync.hasDetachedRecovery(user));
-		notify('Previous household recovery data discarded.');
+		const ownerUser = $state.snapshot(user) as User;
+		const ownerKey = statusOwner;
+		const entries = kitchenSync.detachedRecovery(ownerUser).map((entry) => structuredClone(entry));
+		clearDetachedRecoveryUndo();
+		kitchenSync.discardDetachedRecovery(undefined, ownerUser);
+		syncDetachedRecoveryState(ownerUser);
+		if (!entries.length) {
+			notify('Previous household recovery data discarded.');
+			return;
+		}
+		const undoId = ++detachedRecoveryUndoSeq;
+		notify('Previous household recovery data discarded.', () => {
+			const snapshot = pendingDetachedRecoveryUndo;
+			clearDetachedRecoveryUndo();
+			if (
+				!snapshot ||
+				snapshot.id !== undoId ||
+				!kitchenSync ||
+				!user ||
+				user.id !== snapshot.userId ||
+				user.householdId !== snapshot.householdId ||
+				statusOwner !== snapshot.owner
+			) {
+				return;
+			}
+			const restored = kitchenSync.restoreDetachedRecovery(snapshot.entries, user);
+			syncDetachedRecoveryState(user);
+			if (restored.length > 0) {
+				notify('Previous household recovery data restored.');
+			}
+		});
+		const currentToastId = statusStore.state.toast?.id ?? null;
+		if (currentToastId !== null) {
+			pendingDetachedRecoveryUndo = {
+				id: undoId,
+				userId: ownerUser.id,
+				householdId: ownerUser.householdId,
+				owner: ownerKey,
+				toastId: currentToastId,
+				entries
+			};
+		}
 	}
 	function scheduleAutoSyncIfReady() {
 		scheduleSyncRetry();
@@ -12334,6 +12413,7 @@
 								: '')}
 						quarantined={quarantinedSync}
 						{detachedRecovery}
+						{detachedRecoveryEntries}
 						{discardRecovery}
 						syncNow={() => {
 							void syncKitchenNow();
@@ -14770,13 +14850,21 @@
 						{backupImportError}
 					</p>{/if}
 				{#if pendingBackupReplace}
+					{@const replacePreview = buildBackupReplacePreview(pendingBackupReplace.backup)}
 					<div class="unsynced-exit-confirm backup-replace-confirm" role="alert">
 						<p class="backup-replace-title">
 							Replace your current kitchen with <b>{pendingBackupReplace.filename}</b>?
 						</p>
-						<p class="backup-replace-summary">
-							{formatBackupReplacePreview(pendingBackupReplace.backup)}
-						</p>
+						<div class="backup-replace-preview">
+							<p class="backup-replace-summary">
+								{replacePreview.primarySummary}
+							</p>
+							{#if replacePreview.detachedSummary}
+								<p class="backup-replace-detached">
+									{replacePreview.detachedSummary}
+								</p>
+							{/if}
+						</div>
 						<p class="backup-replace-warning">
 							Existing recipes, cover photos, pantry items, planned meals, shopping items, and
 							preferences will be overwritten. You can undo right after importing.
@@ -16527,8 +16615,22 @@
 		margin: 0;
 		font-weight: 600;
 	}
-	.backup-replace-summary {
+	.backup-replace-preview {
+		display: grid;
+		gap: 6px;
 		margin: 6px 0 0;
+	}
+	.backup-replace-summary {
+		margin: 0;
+		font-size: 13px;
+		color: var(--ink);
+	}
+	.backup-replace-detached {
+		margin: 0;
+		padding: 8px 10px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+		border-left: 3px solid var(--accent);
 		font-size: 13px;
 		color: var(--ink);
 	}

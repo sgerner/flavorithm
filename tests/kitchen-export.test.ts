@@ -2129,3 +2129,101 @@ test('GET /api/export and exportKitchenArchive embed referenced covers, merge ca
 	assert.equal(badCoverBytes.ok, false);
 	if (!badCoverBytes.ok) assert.equal(badCoverBytes.reason, 'invalid-state');
 });
+
+test('buildBackupReplacePreview computes primary and folded detached household counts while keeping formatBackupReplacePreview backward compatible', async () => {
+	const { buildBackupReplacePreview, formatBackupReplacePreview } =
+		await import('../src/lib/kitchen-export.ts');
+	const primary = createNewUserState();
+	primary.pantry.push({
+		id: 'p-main',
+		name: 'Sea salt',
+		quantity: 1,
+		unit: 'jar',
+		category: 'Pantry'
+	});
+	primary.shopping.push({
+		id: 's-main',
+		name: 'Lemons',
+		quantity: 3,
+		unit: 'whole',
+		checked: false
+	});
+
+	const detachedState = createNewUserState();
+	detachedState.recipes.push({
+		...primary.recipes[0],
+		id: 'detached-lasagna',
+		title: 'Detached Lasagna'
+	});
+	detachedState.pantry.push({
+		id: 'p-detached',
+		name: 'Ricotta',
+		quantity: 2,
+		unit: 'tubs',
+		category: 'Dairy'
+	});
+	detachedState.meals.push({
+		id: 'm-detached',
+		date: '2026-12-08',
+		slot: 'Dinner',
+		recipeId: 'detached-lasagna'
+	});
+	detachedState.shopping.push({
+		id: 's-detached',
+		name: 'Basil',
+		quantity: 1,
+		unit: 'bunch',
+		checked: false
+	});
+
+	const backupWithDetached = {
+		exportedAt: '2026-12-07T00:00:00.000Z',
+		state: primary,
+		detachedHouseholds: [
+			{
+				userId: 'u-1',
+				householdId: 'old-home',
+				detachedAt: 1700000000000,
+				pending: {
+					userId: 'u-1',
+					householdId: 'old-home',
+					base: createNewUserState(),
+					local: detachedState,
+					etag: '"etag-1"',
+					updatedAt: 1700000000000
+				},
+				quarantined: []
+			}
+		]
+	};
+
+	const preview = buildBackupReplacePreview(backupWithDetached, new Date('2026-12-07T12:00:00Z'));
+	assert.equal(preview.primarySummary, formatBackupReplacePreview(backupWithDetached));
+	assert.equal(preview.primaryCounts.recipes, primary.recipes.length);
+	assert.equal(preview.primaryCounts.pantry, 1);
+	assert.equal(preview.primaryCounts.shopping, 1);
+	assert.equal(preview.detachedHouseholdCount, 1);
+	assert.equal(preview.hasDetachedItems, true);
+	assert.deepEqual(preview.detachedCounts, {
+		recipes: 1,
+		pantry: 1,
+		meals: 1,
+		shopping: 1
+	});
+	assert.equal(
+		preview.detachedSummary,
+		'Also folds in 1 recipe, 1 pantry item, 1 planned meal, and 1 shopping item from previous household recovery data.'
+	);
+
+	// Backup without detached items reports detachedSummary: null
+	const plainPreview = buildBackupReplacePreview({
+		exportedAt: '2026-12-07T00:00:00.000Z',
+		state: primary
+	});
+	assert.equal(plainPreview.hasDetachedItems, false);
+	assert.equal(plainPreview.detachedSummary, null);
+	assert.equal(
+		plainPreview.primarySummary,
+		formatBackupReplacePreview({ exportedAt: '2026-12-07T00:00:00.000Z', state: primary })
+	);
+});
