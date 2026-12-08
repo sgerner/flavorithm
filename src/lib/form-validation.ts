@@ -109,7 +109,7 @@ export function focusFirstInvalid(container: ParentNode | null | undefined): HTM
 		details = details.parentElement?.closest?.('details') ?? null;
 	}
 	const row = target.closest?.(
-		'.field, .search-picker, .draft-ingredient, .draft-step'
+		'.field, .search-picker, .picker-servings-bar, .draft-ingredient, .draft-step'
 	) as HTMLElement | null;
 	(row ?? target).scrollIntoView?.({ block: 'nearest' });
 	target.focus({ preventScroll: true });
