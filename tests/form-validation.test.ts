@@ -32,6 +32,7 @@ import {
 	validateRecipeDraftFields,
 	validateRecipeLink,
 	validateRegistrationName,
+	validateStagedScanItem,
 	validateThinkingBudget
 } from '../src/lib/form-validation.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
@@ -971,6 +972,67 @@ test('focusFirstInvalid expands closed ancestor details disclosures, scrolls the
 	assert.equal(outerDetails.open, true);
 	assert.equal(scrolledBlock, 'nearest');
 	assert.deepEqual(focusedOptions, { preventScroll: true });
+
+	let stagedScrolledBlock: ScrollLogicalPosition | undefined;
+	const stagedRow = {
+		scrollIntoView: (opts?: ScrollIntoViewOptions) => {
+			stagedScrolledBlock = opts?.block;
+		}
+	};
+	const invalidStagedInput = {
+		closest: (selector: string) => (selector.includes('.staged-scan-row') ? stagedRow : null),
+		scrollIntoView: () => {},
+		focus: () => {}
+	} as unknown as HTMLElement;
+	assert.equal(
+		focusFirstInvalid({ querySelector: () => invalidStagedInput } as unknown as ParentNode),
+		invalidStagedInput
+	);
+	assert.equal(stagedScrolledBlock, 'nearest');
+});
+
+test('validateStagedScanItem enforces trimmed names up to 100 chars and finite quantities from 0.000001 to 1,000,000', () => {
+	assert.deepEqual(validateStagedScanItem({ name: '  Baby spinach  ', quantity: 2 }), {
+		name: '',
+		quantity: ''
+	});
+	assert.deepEqual(validateStagedScanItem({ name: 'a'.repeat(100), quantity: 0.000001 }), {
+		name: '',
+		quantity: ''
+	});
+	assert.deepEqual(validateStagedScanItem({ name: 'Flour', quantity: 1_000_000 }), {
+		name: '',
+		quantity: ''
+	});
+	assert.deepEqual(validateStagedScanItem({ name: 'Milk', quantity: '2.5' }), {
+		name: '',
+		quantity: ''
+	});
+
+	assert.match(validateStagedScanItem({ name: '   ', quantity: 1 }).name, /ingredient name/i);
+	assert.match(
+		validateStagedScanItem({ name: 'a'.repeat(101), quantity: 1 }).name,
+		/100 characters/i
+	);
+
+	for (const badQty of [
+		null,
+		undefined,
+		'',
+		'   ',
+		0,
+		-2,
+		0.0000001,
+		1_000_000.01,
+		Number.NaN,
+		Infinity,
+		'abc'
+	]) {
+		assert.match(
+			validateStagedScanItem({ name: 'Eggs', quantity: badQty }).quantity,
+			/0\.000001 to 1,000,000/
+		);
+	}
 });
 
 // --- SSR compilation & DOM/ARIA resolution helpers ---
@@ -2309,6 +2371,8 @@ const pageHookCode = `
 		set resetToken(value: string) { resetToken = value; },
 		get pantryInput() { return pantryInput; },
 		set pantryInput(value: string) { pantryInput = value; },
+		get stagedScanItems() { return stagedScanItems; },
+		set stagedScanItems(value: Array<{ id: string; name: string; quantity: number | string | null; unit: string; category: string; expires?: string }>) { stagedScanItems = value; },
 		get joinCode() { return joinCode; },
 		set joinCode(value: string) { joinCode = value; },
 		get inviteCode() { return inviteCode; },
@@ -2452,6 +2516,14 @@ type PageFormApi = {
 	prompt: string;
 	resetToken: string;
 	pantryInput: string;
+	stagedScanItems: Array<{
+		id: string;
+		name: string;
+		quantity: number | string | null;
+		unit: string;
+		category: string;
+		expires?: string;
+	}>;
 	joinCode: string;
 	inviteCode: string;
 	canManageHousehold: boolean;
@@ -2586,6 +2658,67 @@ test('rendered +page.svelte modals resolve aria-describedby and keep unique IDs 
 	assert.equal(
 		getTagById(pantryTags, 'pantry-ingredients')?.attrs['aria-describedby'],
 		'pantry-ingredients-help pantry-ingredients-error'
+	);
+
+	const stagedOnlyInvalidHtml = renderPageModal((api) => {
+		api.modal = 'pantry';
+		api.pantryInput = '';
+		api.stagedScanItems = [
+			{ id: 'scan-1', name: '  ', quantity: 0, unit: 'each', category: 'Produce', expires: '' }
+		];
+		api.formSubmitted = true;
+	});
+	const stagedOnlyTags = assertValidRenderedAccessibility(
+		stagedOnlyInvalidHtml,
+		'+page pantry staged scan invalid with empty manual input'
+	);
+	assert.equal(getTagById(stagedOnlyTags, 'staged-scan-0-name')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(stagedOnlyTags, 'staged-scan-0-name')?.attrs['aria-describedby'],
+		'staged-scan-0-name-error'
+	);
+	assert.equal(getTagById(stagedOnlyTags, 'staged-scan-0-name-error')?.attrs.role, 'alert');
+	assert.equal(getTagById(stagedOnlyTags, 'staged-scan-0-quantity')?.attrs['aria-invalid'], 'true');
+	assert.equal(
+		getTagById(stagedOnlyTags, 'staged-scan-0-quantity')?.attrs['aria-describedby'],
+		'staged-scan-0-quantity-error'
+	);
+	assert.equal(getTagById(stagedOnlyTags, 'staged-scan-0-quantity-error')?.attrs.role, 'alert');
+	assert.equal(getTagById(stagedOnlyTags, 'pantry-ingredients')?.attrs['aria-invalid'], 'false');
+	assert.equal(getTagById(stagedOnlyTags, 'pantry-ingredients-error'), undefined);
+
+	const stagedAndManualInvalidHtml = renderPageModal((api) => {
+		api.modal = 'pantry';
+		api.pantryInput = '0 g flour';
+		api.stagedScanItems = [
+			{ id: 'scan-1', name: 'Eggs', quantity: 6, unit: 'each', category: 'Dairy', expires: '' },
+			{ id: 'scan-2', name: 'Milk', quantity: -1, unit: 'L', category: 'Dairy', expires: '' }
+		];
+		api.formSubmitted = true;
+	});
+	const stagedAndManualTags = assertValidRenderedAccessibility(
+		stagedAndManualInvalidHtml,
+		'+page pantry mixed staged and manual invalid'
+	);
+	assert.equal(
+		getTagById(stagedAndManualTags, 'staged-scan-0-name')?.attrs['aria-invalid'],
+		'false'
+	);
+	assert.equal(
+		getTagById(stagedAndManualTags, 'staged-scan-0-quantity')?.attrs['aria-invalid'],
+		'false'
+	);
+	assert.equal(
+		getTagById(stagedAndManualTags, 'staged-scan-1-name')?.attrs['aria-invalid'],
+		'false'
+	);
+	assert.equal(
+		getTagById(stagedAndManualTags, 'staged-scan-1-quantity')?.attrs['aria-invalid'],
+		'true'
+	);
+	assert.equal(
+		getTagById(stagedAndManualTags, 'pantry-ingredients')?.attrs['aria-invalid'],
+		'true'
 	);
 
 	let renderedTodayKey = '';
