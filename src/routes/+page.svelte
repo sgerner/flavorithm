@@ -42,6 +42,7 @@
 		uploadCoverBlob
 	} from '#lib/cover-upload.ts';
 	import {
+		STAGED_COVER_PIN_MS,
 		base64ToBytes,
 		clearCachedCovers,
 		clearMemoryCachedCovers,
@@ -50,7 +51,14 @@
 		getCachedCovers,
 		isValidCoverId,
 		putCachedCovers
+		putCachedCovers,
+		unpinCachedCovers
 	} from '#lib/cover-cache.ts';
+	import {
+		buildCoverSyncIssues,
+		createCoverManifestTracker,
+		fetchMissingCoverIds
+	} from '#lib/cover-sync.ts';
 	import { recipeCover, recipePlaceholder } from '#lib/recipe-cover.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import type { PageData } from './$types';
@@ -668,9 +676,17 @@
 	let coverPendingIds = $state<string[]>([]);
 	let coverRestoreFailedIds = $state<string[]>([]);
 	let coverRestoreMissingIds = $state<string[]>([]);
+	let coverRestoreFailureReasons = $state<Record<string, string>>({});
+	let coverRestoreUnavailableIds = $state<string[]>([]);
 	let coverRestoreError = $state('');
 	let coverRestoreAbortController: AbortController | null = null;
 	let coverRestoreRunId = 0;
+	let coverReconcileAbortController: AbortController | null = null;
+	let coverReconcileRunId = 0;
+	const coverManifestTracker = createCoverManifestTracker();
+	let coverSyncIssues = $derived(
+		buildCoverSyncIssues(kitchen.recipes, coverRestoreFailureReasons, coverRestoreUnavailableIds)
+	);
 	let pendingBackupReplace = $state<{
 		filename: string;
 		backup: Extract<ParsedKitchenBackup, { ok: true }>;
@@ -699,11 +715,18 @@
 		coverRestoreAbortController = null;
 		coverRestoreActive = false;
 		if (resetState) {
+			coverReconcileRunId += 1;
+			coverReconcileAbortController?.abort();
+			coverReconcileAbortController = null;
+			coverManifestTracker.reset();
+			coverRestoreActive = false;
 			coverRestoreTotal = 0;
 			coverRestoreUploaded = 0;
 			coverPendingIds = [];
 			coverRestoreFailedIds = [];
 			coverRestoreMissingIds = [];
+			coverRestoreFailureReasons = {};
+			coverRestoreUnavailableIds = [];
 			coverRestoreError = '';
 			if (options?.clearCache ?? hadRestoreState) {
 				clearMemoryCachedCovers();
@@ -4805,6 +4828,9 @@
 						}
 						if (!returnFromChatGPT && attempt === connectionAttempt && user?.id === owner) {
 							void loadModelCatalog();
+							if (online && !sessionExpired && !unhydratedReadOnly) {
+								void reconcileMissingCovers();
+							}
 						}
 					} catch (stateError) {
 						syncing = false;
@@ -5065,6 +5091,8 @@
 				!unhydratedReadOnly
 			) {
 				void drainQueuedCovers();
+			if (online && user && !sessionExpired && !unhydratedReadOnly) {
+				void reconcileMissingCovers();
 			}
 		} catch (e) {
 			syncErrors = (e as Error).message;
@@ -5108,6 +5136,7 @@
 					retrySync(undefined, undefined, { skipCoverDrain: options?.skipCoverDrain })
 			});
 			if (user && (user.id !== previousUserId || user.householdId !== previousHouseholdId)) {
+				abortCoverRestore(true);
 				if (modal === 'delete' && user.id !== previousUserId) {
 					modal = '';
 					error = '';
@@ -5133,6 +5162,8 @@
 				!unhydratedReadOnly
 			) {
 				void drainQueuedCovers();
+			if (online && user && !sessionExpired && !unhydratedReadOnly) {
+				void reconcileMissingCovers({ force: true });
 			}
 		} catch (e) {
 			kitchenSync?.failLoad((e as Error).message);
@@ -5203,6 +5234,9 @@
 		if (force) revalidatingSync = true;
 		try {
 			await kitchenSync.revalidate({ force });
+			if (online && user && !sessionExpired && !unhydratedReadOnly) {
+				void reconcileMissingCovers({ force });
+			}
 		} catch (e) {
 			const status = (e as { status?: number })?.status;
 			if (status === 409) {
@@ -5748,6 +5782,13 @@
 					}
 				} else {
 					void clearCachedCovers();
+				if (
+					online &&
+					(typeof navigator === 'undefined' || navigator.onLine) &&
+					user?.id === authenticatedUser.id &&
+					user?.householdId === authenticatedUser.householdId
+				) {
+					void reconcileMissingCovers({ force: authMode === 'register' });
 				}
 				await refreshConnections().catch(() =>
 					notify('Your ChatGPT connection could not be checked. Open Settings to reconnect.')
@@ -11476,6 +11517,8 @@
 		const succeeded = new Set<string>();
 		const failed: string[] = [];
 		const missing: string[] = [];
+		const failedReasons: Record<string, string> = {};
+		const unavailable: string[] = [];
 		let lastError = '';
 		let hitIdentityMismatch = false;
 		const workerCount = Math.min(3, queue.length);
@@ -11494,6 +11537,7 @@
 						lastError =
 							'Cached cover photo data was unavailable. Re-import the backup or dismiss this notice.';
 					}
+					unavailable.push(id);
 					continue;
 				}
 				try {
@@ -11512,6 +11556,9 @@
 						user?.id === activeUser.id &&
 						user?.householdId === activeUser.householdId
 					) {
+					coverManifestTracker.markVerified(activeUser.householdId, [id]);
+					void unpinCachedCovers([id]);
+					if (runId === coverRestoreRunId && !controller.signal.aborted) {
 						coverRestoreUploaded += 1;
 						coverPendingIds = nextQueue.ids;
 					}
@@ -11540,21 +11587,33 @@
 							missingIds: missing,
 							error: lastError
 						});
+						handleIdentityMismatch(false);
+						const mismatchReason = (cause as Error).message || IDENTITY_MISMATCH_MESSAGE;
+						failed.push(id);
+						failedReasons[id] = mismatchReason;
+						lastError = mismatchReason;
 						controller.abort();
 						handleIdentityMismatch(false, { skipCoverDrain: true });
 						return;
 					}
+					const reason = (cause as Error)?.message || 'Could not upload a cover photo.';
 					failed.push(id);
-					lastError = (cause as Error)?.message || 'Could not upload a cover photo.';
+					failedReasons[id] = reason;
+					lastError = reason;
 				}
 			}
 		};
 
 		await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 		if (runId !== coverRestoreRunId) return;
+		if (unavailable.length > 0) {
+			coverManifestTracker.markUnavailable(activeUser.householdId, unavailable);
+		}
 		coverRestoreActive = false;
 		coverRestoreAbortController = null;
 		coverRestoreFailedIds = failed;
+		coverRestoreFailureReasons = failedReasons;
+		coverRestoreUnavailableIds = coverManifestTracker.getUnavailableIds(activeUser.householdId);
 		coverRestoreError = failed.length > 0 ? lastError : '';
 		if (failed.length === 0) {
 			clearMemoryCachedCovers();
@@ -11580,6 +11639,159 @@
 			applyCoverQueueState(readCoverUploadQueue(storage, activeUser));
 		}
 	}
+	async function reconcileMissingCovers(options?: {
+		force?: boolean;
+		prefetchedCovers?: Record<string, string>;
+	}) {
+		const activeUser = user ? ($state.snapshot(user) as User) : null;
+		if (
+			!activeUser ||
+			!online ||
+			(typeof navigator !== 'undefined' && !navigator.onLine) ||
+			sessionExpired ||
+			unhydratedReadOnly
+		) {
+			return;
+		}
+		const referencedIds = collectReferencedCoverIds(kitchen);
+		if (referencedIds.length === 0) {
+			coverRestoreFailedIds = [];
+			coverRestoreFailureReasons = {};
+			coverRestoreUnavailableIds = [];
+			coverRestoreError = '';
+			return;
+		}
+		const force = Boolean(options?.force);
+		if (coverRestoreActive && !force && !options?.prefetchedCovers) return;
+		const failedSet = force ? null : new Set(coverRestoreFailedIds);
+		const candidateIds = failedSet
+			? referencedIds.filter((id) => !failedSet.has(id))
+			: referencedIds;
+		const idsToCheck = coverManifestTracker.getUncheckedIds(activeUser.householdId, candidateIds, {
+			force
+		});
+		if (idsToCheck.length === 0) return;
+
+		const runId = ++coverReconcileRunId;
+		coverReconcileAbortController?.abort();
+		const controller = new AbortController();
+		coverReconcileAbortController = controller;
+
+		let missingIds: string[];
+		try {
+			missingIds = await fetchMissingCoverIds(idsToCheck, {
+				headers: identityHeaders(activeUser),
+				signal: controller.signal,
+				fetchImpl: fetch
+			});
+		} catch (cause) {
+			if (
+				isCoverUploadAbortError(cause) ||
+				controller.signal.aborted ||
+				runId !== coverReconcileRunId
+			) {
+				return;
+			}
+			const status =
+				cause &&
+				typeof cause === 'object' &&
+				typeof (cause as { status?: unknown }).status === 'number'
+					? (cause as { status: number }).status
+					: 0;
+			const code =
+				cause && typeof cause === 'object' ? (cause as { code?: unknown }).code : undefined;
+			if (isIdentityMismatch(status, code)) {
+				handleIdentityMismatch(false);
+				return;
+			}
+			handleSessionExpiryFailure(
+				status,
+				{ code, error: (cause as Error)?.message },
+				(cause as Error)?.message
+			);
+			return;
+		} finally {
+			if (coverReconcileAbortController === controller) {
+				coverReconcileAbortController = null;
+			}
+		}
+
+		if (
+			runId !== coverReconcileRunId ||
+			!user ||
+			user.id !== activeUser.id ||
+			user.householdId !== activeUser.householdId
+		) {
+			return;
+		}
+
+		const missingSet = new Set(missingIds);
+		const presentIds = idsToCheck.filter((id) => !missingSet.has(id));
+		if (presentIds.length > 0) {
+			coverManifestTracker.markVerified(activeUser.householdId, presentIds);
+			void unpinCachedCovers(presentIds);
+			const presentSet = new Set(presentIds);
+			if (coverRestoreFailedIds.some((id) => presentSet.has(id))) {
+				const remainingFailed = coverRestoreFailedIds.filter((id) => !presentSet.has(id));
+				const remainingReasons: Record<string, string> = {};
+				for (const id of remainingFailed) {
+					if (coverRestoreFailureReasons[id]) {
+						remainingReasons[id] = coverRestoreFailureReasons[id];
+					}
+				}
+				coverRestoreFailedIds = remainingFailed;
+				coverRestoreFailureReasons = remainingReasons;
+				if (remainingFailed.length === 0) coverRestoreError = '';
+			}
+		}
+
+		if (missingIds.length === 0) {
+			coverRestoreUnavailableIds = coverManifestTracker.getUnavailableIds(activeUser.householdId);
+			return;
+		}
+
+		const coverMap: Record<string, string> = {};
+		if (options?.prefetchedCovers) {
+			for (const id of missingIds) {
+				const value = options.prefetchedCovers[id];
+				if (typeof value === 'string' && value.length > 0) {
+					coverMap[id] = value;
+				}
+			}
+		}
+		const missingFromPrefetch = missingIds.filter((id) => !coverMap[id]);
+		if (missingFromPrefetch.length > 0) {
+			const cached = await getCachedCovers(missingFromPrefetch);
+			Object.assign(coverMap, cached);
+		}
+		if (
+			runId !== coverReconcileRunId ||
+			!user ||
+			user.id !== activeUser.id ||
+			user.householdId !== activeUser.householdId
+		) {
+			return;
+		}
+
+		const uploadableIds: string[] = [];
+		const unavailableIds: string[] = [];
+		for (const id of missingIds) {
+			if (coverMap[id]) {
+				uploadableIds.push(id);
+			} else {
+				unavailableIds.push(id);
+			}
+		}
+
+		if (unavailableIds.length > 0) {
+			coverManifestTracker.markUnavailable(activeUser.householdId, unavailableIds);
+		}
+		coverRestoreUnavailableIds = coverManifestTracker.getUnavailableIds(activeUser.householdId);
+
+		if (uploadableIds.length > 0) {
+			await uploadStagedCovers(uploadableIds, coverMap);
+		}
+	}
 	function retryMissingCovers() {
 		if (coverRestoreActive) return;
 		const idsToRetry =
@@ -11596,6 +11808,14 @@
 			coverRestoreMissingIds
 		);
 		applyCoverQueueState(nextQueue);
+		if (!requireActiveHouseholdSession()) return;
+		if (coverRestoreFailedIds.length > 0) {
+			void uploadStagedCovers([...coverRestoreFailedIds]);
+			return;
+		}
+		if (coverSyncIssues.some((issue) => issue.retryable)) {
+			void reconcileMissingCovers({ force: true });
+		}
 	}
 	function applyValidatedBackupImport(
 		mode: KitchenBackupImportMode,
@@ -11657,6 +11877,9 @@
 				applyCoverQueueState(enqueueCoverUploadIds(storage, user, stagedCoverIds));
 			} else {
 				hydrateCoverQueueForUser(user);
+			void putCachedCovers(stagedCovers, { pinnedUntil: Date.now() + STAGED_COVER_PIN_MS });
+			if (user) {
+				coverManifestTracker.clearUnavailable(user.householdId, stagedCoverIds);
 			}
 		}
 		replaceKitchen(prepared.state);
@@ -11675,14 +11898,17 @@
 		}
 		persistImportedKitchenNow();
 		if (
-			stagedCoverIds.length > 0 &&
 			user &&
 			online &&
 			(typeof navigator === 'undefined' || navigator.onLine) &&
 			!sessionExpired &&
 			!unhydratedReadOnly
 		) {
-			void uploadStagedCovers(stagedCoverIds, stagedCovers);
+			if (stagedCoverIds.length > 0) {
+				void uploadStagedCovers(stagedCoverIds, stagedCovers);
+			} else {
+				void reconcileMissingCovers();
+			}
 		}
 		const appliedKitchen = prepared.state;
 		notify(prepared.summary, () => {
@@ -12676,6 +12902,11 @@
 							void retrySync(choice, reviewedEtag);
 						}}
 						exportPending={exportPendingChanges}
+						coverSyncActive={coverRestoreActive}
+						coverSyncUploaded={coverRestoreUploaded}
+						coverSyncTotal={coverRestoreTotal}
+						coverIssues={coverSyncIssues}
+						retryCovers={retryMissingCovers}
 					/>{/if}
 				{#if showStarter && hasSampleRecords}<div class="starter-note">
 						<span><Sparkles size={14} /> Sample kitchen</span><button
