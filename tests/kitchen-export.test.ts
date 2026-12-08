@@ -2129,3 +2129,85 @@ test('GET /api/export and exportKitchenArchive embed referenced covers, merge ca
 	assert.equal(badCoverBytes.ok, false);
 	if (!badCoverBytes.ok) assert.equal(badCoverBytes.reason, 'invalid-state');
 });
+
+test('parseKitchenBackupJson and prepareKitchenBackupImport validate parsed backups once in replace mode, once per phase in merge mode, and still validate unverified direct inputs', async () => {
+	const { appStateSchema } = await import('../src/lib/state-schema.ts');
+	const originalSafeParse = appStateSchema.safeParse;
+	let safeParseCalls = 0;
+	appStateSchema.safeParse = ((...args: Parameters<typeof originalSafeParse>) => {
+		safeParseCalls += 1;
+		return originalSafeParse(...args);
+	}) as typeof appStateSchema.safeParse;
+
+	try {
+		const backupState = createNewUserState();
+		backupState.pantry = [
+			{
+				id: 'single-pass-olive-oil',
+				name: 'Olive oil',
+				quantity: 2,
+				unit: 'bottle',
+				category: 'Pantry'
+			}
+		];
+		const archiveJson = JSON.stringify({
+			exportedAt: '2026-12-07T12:00:00.000Z',
+			source: 'account',
+			hasPendingChanges: false,
+			state: backupState
+		});
+
+		// 1. Replace mode with a parsed backup validates exactly once (inside parseKitchenBackupJson).
+		safeParseCalls = 0;
+		const parsed = parseKitchenBackupJson(archiveJson);
+		assert.equal(parsed.ok, true);
+		if (!parsed.ok) return;
+		assert.equal(safeParseCalls, 1);
+
+		const currentState = sanitizeKitchenState(createNewUserState());
+		const replaced = prepareKitchenBackupImport({
+			mode: 'replace',
+			currentState,
+			backupState: parsed.state,
+			filename: 'flavorithm-kitchen.json'
+		});
+		assert.equal(replaced.ok, true);
+		assert.equal(safeParseCalls, 1);
+
+		// 2. Merge mode with a parsed backup validates only the merged candidate (1 additional safeParse)
+		//    and never mutates currentState, backupState, or currentState.preferences.
+		const currentBefore = structuredClone(currentState);
+		const backupBefore = structuredClone(parsed.state);
+		const merged = prepareKitchenBackupImport({
+			mode: 'merge',
+			currentState,
+			backupState: parsed.state,
+			filename: 'flavorithm-kitchen.json'
+		});
+		assert.equal(merged.ok, true);
+		assert.equal(safeParseCalls, 2);
+		assert.deepEqual(currentState, currentBefore);
+		assert.deepEqual(parsed.state, backupBefore);
+
+		// 3. Direct callers passing an unverified AppState to replace mode still run full validation.
+		safeParseCalls = 0;
+		const unverifiedInvalid = createNewUserState();
+		unverifiedInvalid.pantry = [
+			{ id: 'dup-id', name: 'Salt', quantity: 1, unit: 'box', category: 'Spices' },
+			{ id: 'dup-id', name: 'Pepper', quantity: 1, unit: 'box', category: 'Spices' }
+		];
+		const rejected = prepareKitchenBackupImport({
+			mode: 'replace',
+			currentState,
+			backupState: unverifiedInvalid,
+			filename: 'flavorithm-kitchen.json'
+		});
+		assert.equal(rejected.ok, false);
+		assert.equal(safeParseCalls, 1);
+		if (!rejected.ok) {
+			assert.equal(rejected.reason, 'invalid-state');
+		}
+	} finally {
+		appStateSchema.safeParse = originalSafeParse;
+	}
+});

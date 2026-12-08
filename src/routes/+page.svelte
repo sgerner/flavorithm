@@ -11494,7 +11494,7 @@
 		if (stagedCoverIds.length > 0) {
 			void putCachedCovers(stagedCovers, { persist: isGuestBackupStaging });
 		}
-		replaceKitchen(prepared.state);
+		replaceKitchen(structuredClone(prepared.state));
 		resetPantryFilters();
 		shoppingFilter = resolveShoppingFilter(prepared.state.shopping, shoppingFilter);
 		shoppingSourceFilter = resolveShoppingSourceFilter(
@@ -11519,7 +11519,7 @@
 		) {
 			void uploadStagedCovers(stagedCoverIds, stagedCovers);
 		}
-		const appliedKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+		const appliedKitchen = prepared.state;
 		notify(prepared.summary, () => {
 			if (!requireActiveHouseholdSession()) return;
 			abortCoverRestore(true, { clearCache: Boolean(user) });
@@ -11600,17 +11600,6 @@
 				return;
 			}
 			const filename = file.name || 'flavorithm-kitchen.json';
-			const precheck = prepareKitchenBackupImport({
-				mode: 'replace',
-				currentState: sanitizeKitchenState($state.snapshot(kitchen) as AppState),
-				backupState: loaded.backup.state,
-				detachedHouseholds: loaded.backup.detachedHouseholds,
-				filename
-			});
-			if (!precheck.ok) {
-				backupImportError = precheck.error;
-				return;
-			}
 			const permissionError = await verifyReplaceHouseholdPermission();
 			if (permissionError) {
 				backupImportError = permissionError;
