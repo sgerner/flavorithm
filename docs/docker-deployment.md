@@ -217,13 +217,26 @@ and deploys only after the latest `push` runs on `main` for both `CI`
 (`.github/workflows/ci.yml`) and `Security` (`.github/workflows/security.yml`)
 complete with `success` on the non-fork repository. It then fetches and checks
 out the verified commit, validates Compose syntax with
-`docker compose config --quiet`, rebuilds `flavorithm:local`, and atomically
+`docker compose config --quiet`, rebuilds `flavorithm:local` (retrying
+transient registry, network, rate-limit, and timeout errors with bounded
+exponential backoff configured via `FLAVORITHM_UPDATE_BUILD_MAX_RETRIES`,
+`FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS`,
+`FLAVORITHM_UPDATE_BUILD_MAX_RETRY_DELAY_SECONDS`, and
+`FLAVORITHM_UPDATE_BUILD_MAX_TOTAL_RETRY_DELAY_SECONDS`, while redacting
+configured secrets from failed build output on `stderr`), and atomically
 writes both the deployed SHA and image ID to `deployed-state` (clearing
 `rollback-pending` and tagging `flavorithm:rollback` non-fatally) only after a
 `running` `flavorithm` container passes its `healthy` check (stopping polling
 immediately on `unhealthy`, `exited`, or `dead` terminal states), re-executing
-its isolated runtime copy if `deploy/skynet/update.sh` changed. If Compose
-validation, image build, or the health check fails, it resets `/app` to the
+its isolated runtime copy if `deploy/skynet/update.sh` changed. If transient
+image build retries are exhausted, it resets `/app` to the deployed SHA,
+verifies Compose config and that `flavorithm` remains `healthy`, clears
+`rollback-pending` without recreating the healthy container or recording
+`failed-sha`, and retries on the next poll (falling back to rollback without
+recording `failed-sha` if the reset, Compose check, or health check fails, or
+clearing `rollback-pending` without resetting `/app` when no valid deployed SHA
+exists yet). If Compose validation, a deterministic or permanent image build
+error (`401`/`403`/`404`), or the health check fails, it resets `/app` to the
 deployed SHA before retagging `flavorithm:rollback` to `flavorithm:local`,
 captures up to 60 redacted container log lines from `flavorithm` to `stderr`,
 recreates `flavorithm`, verifies recovery health, and records `failed-sha` to

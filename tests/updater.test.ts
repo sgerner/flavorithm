@@ -135,6 +135,9 @@ interface DockerSimState {
 	imageInspectSequenceMap?: Record<string, ContainerInspectSnapshot[]>;
 	nextBuildImage: string;
 	failBuild: boolean;
+	failBuildCount?: number;
+	failBuildStderr?: string;
+	failBuildExitCode?: number;
 	failUpCount: number;
 	failRollbackHealthCount: number;
 	failRollbackTag: boolean;
@@ -375,9 +378,19 @@ if (args[0] === 'compose') {
 		process.exit(0);
 	}
 	if (args.includes('build')) {
+		const buildStderr =
+			typeof state.failBuildStderr === 'string' ? state.failBuildStderr : 'docker build failed\\n';
+		const buildExitCode =
+			typeof state.failBuildExitCode === 'number' ? state.failBuildExitCode : 1;
 		if (state.failBuild) {
-			process.stderr.write('docker build failed\\n');
-			process.exit(1);
+			process.stderr.write(buildStderr);
+			process.exit(buildExitCode);
+		}
+		if (state.failBuildCount > 0) {
+			state.failBuildCount -= 1;
+			saveState();
+			process.stderr.write(buildStderr);
+			process.exit(buildExitCode);
 		}
 		state.tags['flavorithm:local'] = state.nextBuildImage;
 		saveState();
@@ -2424,5 +2437,324 @@ test('captures last 60 redacted crash log lines to stderr right before rollback 
 		);
 	} finally {
 		await h.cleanup();
+	}
+});
+
+test('retries transient image build errors within the same poll and redacts configured secrets from failed build stderr under isolated tools', async () => {
+	const h = await createHarness();
+	try {
+		const nextImage = 'sha256:3030303030303030303030303030303030303030303030303030303030303030';
+		const ghToken = 'tok-build-gh-secret';
+		const proxySecret = 'ref-build-proxy-secret';
+		writeFileSync(
+			join(h.appDir, '.env'),
+			`ORIGIN=https://eat.flavorithm.test\nFLAVORITHM_PROXY_SHARED_SECRET=${proxySecret}\n`
+		);
+
+		h.writeDockerState({
+			nextBuildImage: nextImage,
+			failBuildCount: 2,
+			failBuildStderr: `ERROR: failed to solve: 503 Service Unavailable while pulling registry token=${ghToken} proxy=${proxySecret}\n`
+		});
+
+		const candidateSha = h.commitAndPush(
+			{ 'version.txt': 'v2-transient-retry\n' },
+			'Transient retry'
+		);
+		h.passWorkflowGates(candidateSha);
+		h.clearDockerLog();
+
+		const res = await h.runUpdater({
+			useIsolatedTools: true,
+			env: {
+				FLAVORITHM_GITHUB_TOKEN: ghToken,
+				FLAVORITHM_UPDATE_BUILD_MAX_RETRIES: '3',
+				FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '0',
+				FLAVORITHM_UPDATE_BUILD_MAX_RETRY_DELAY_SECONDS: '0',
+				FLAVORITHM_UPDATE_BUILD_MAX_TOTAL_RETRY_DELAY_SECONDS: '0'
+			}
+		});
+		assert.equal(res.code, 0, res.stderr);
+		assert.match(
+			res.stdout,
+			/Image build failed transiently \(exit 1\); retrying in 0s \(retry 1\/3\)/
+		);
+		assert.match(
+			res.stdout,
+			/Image build failed transiently \(exit 1\); retrying in 0s \(retry 2\/3\)/
+		);
+		assert.match(res.stdout, /Flavorithm updated successfully/);
+
+		assert.equal(res.stderr.includes(ghToken), false, 'Expected FLAVORITHM_GITHUB_TOKEN redacted');
+		assert.equal(
+			res.stderr.includes(proxySecret),
+			false,
+			'Expected FLAVORITHM_PROXY_SHARED_SECRET redacted'
+		);
+		assert.match(res.stderr, /token=\[redacted\] proxy=\[redacted\]/);
+
+		assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), candidateSha);
+		assert.deepEqual(h.readDeployedState(), { sha: candidateSha, image: nextImage });
+		assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
+		assert.equal(existsSync(join(h.stateDir, 'rollback-pending')), false);
+
+		const entries = h
+			.readDockerLog()
+			.map((line) => JSON.parse(line) as { args: string[]; appHead: string });
+		const buildCalls = entries.filter((e) => e.args[0] === 'compose' && e.args.includes('build'));
+		assert.equal(buildCalls.length, 3, 'Expected 2 failed build attempts plus 1 successful retry');
+		for (const call of buildCalls) {
+			assert.equal(call.args.includes('--pull'), true);
+			assert.equal(call.args.includes('flavorithm'), true);
+		}
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test('resets /app without recreating healthy container or recording failed-sha when transient build retries are exhausted, then recovers on next poll', async () => {
+	const h = await createHarness();
+	try {
+		const { sha: initialSha, image: initialImage } = h.readDeployedState();
+		const nextImage = 'sha256:4040404040404040404040404040404040404040404040404040404040404040';
+
+		h.writeDockerState({
+			nextBuildImage: nextImage,
+			failBuild: true,
+			failBuildStderr:
+				'ERROR: toomanyrequests: HTTP 429 Too Many Requests from registry-1.docker.io\n'
+		});
+
+		const candidateSha = h.commitAndPush(
+			{ 'version.txt': 'v2-multi-poll\n' },
+			'Multi-poll recovery'
+		);
+		h.passWorkflowGates(candidateSha);
+		h.clearDockerLog();
+
+		const poll1 = await h.runUpdater({
+			useIsolatedTools: true,
+			env: {
+				FLAVORITHM_UPDATE_BUILD_MAX_RETRIES: '1',
+				FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '0',
+				FLAVORITHM_UPDATE_BUILD_MAX_RETRY_DELAY_SECONDS: '0',
+				FLAVORITHM_UPDATE_BUILD_MAX_TOTAL_RETRY_DELAY_SECONDS: '0'
+			}
+		});
+		assert.equal(poll1.code, 0, poll1.stderr);
+		assert.match(poll1.stdout, /Image build failed transiently after 2 attempts/);
+		assert.match(poll1.stdout, /keeping healthy container running and retrying/);
+
+		assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), initialSha);
+		assert.deepEqual(h.readDeployedState(), { sha: initialSha, image: initialImage });
+		assert.equal(
+			existsSync(join(h.stateDir, 'failed-sha')),
+			false,
+			'Must not record failed-sha on exhausted transient build errors'
+		);
+		assert.equal(
+			existsSync(join(h.stateDir, 'rollback-pending')),
+			false,
+			'Must clear rollback-pending after clean /app reset'
+		);
+
+		const poll1Entries = h
+			.readDockerLog()
+			.map((line) => JSON.parse(line) as { args: string[]; appHead: string });
+		const poll1Builds = poll1Entries.filter(
+			(e) => e.args[0] === 'compose' && e.args.includes('build')
+		);
+		const poll1Ups = poll1Entries.filter((e) => e.args[0] === 'compose' && e.args.includes('up'));
+		assert.equal(poll1Builds.length, 2, 'Expected initial attempt + 1 retry');
+		assert.equal(
+			poll1Ups.length,
+			0,
+			'Must not recreate already-healthy container on transient build failure'
+		);
+
+		// Poll 2: upstream registry recovers
+		h.writeDockerState({ failBuild: false });
+		h.clearDockerLog();
+		const poll2 = await h.runUpdater({
+			useIsolatedTools: true,
+			env: {
+				FLAVORITHM_UPDATE_BUILD_MAX_RETRIES: '1',
+				FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '0'
+			}
+		});
+		assert.equal(poll2.code, 0, poll2.stderr);
+		assert.match(poll2.stdout, /Flavorithm updated successfully/);
+		assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), candidateSha);
+		assert.deepEqual(h.readDeployedState(), { sha: candidateSha, image: nextImage });
+		assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test('treats timeout exit codes 124 and 143 as transient, falls back to rollback when container is unhealthy, and clears rollback-pending when deployed_sha is empty', async () => {
+	const h = await createHarness();
+	try {
+		const { sha: initialSha, image: initialImage } = h.readDeployedState();
+		const candidateSha = h.commitAndPush({ 'version.txt': 'v2-timeout-cases\n' }, 'Timeout cases');
+		h.passWorkflowGates(candidateSha);
+
+		// Part A: GNU (124) and BusyBox (143) timeout exit codes with empty stderr are transient
+		for (const timeoutExitCode of [124, 143] as const) {
+			h.writeDockerState({
+				failBuild: true,
+				failBuildStderr: '',
+				failBuildExitCode: timeoutExitCode,
+				containerStatus: 'running',
+				containerHealth: 'healthy'
+			});
+			h.clearDockerLog();
+			const res = await h.runUpdater({
+				useIsolatedTools: true,
+				env: {
+					FLAVORITHM_UPDATE_BUILD_MAX_RETRIES: '1',
+					FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '0'
+				}
+			});
+			assert.equal(res.code, 0, res.stderr);
+			assert.match(res.stdout, new RegExp(`exit ${timeoutExitCode}`));
+			assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), initialSha);
+			assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
+			assert.equal(existsSync(join(h.stateDir, 'rollback-pending')), false);
+			const entries = h
+				.readDockerLog()
+				.map((line) => JSON.parse(line) as { args: string[]; appHead: string });
+			assert.equal(
+				entries.filter((e) => e.args[0] === 'compose' && e.args.includes('build')).length,
+				2,
+				`Expected retry on timeout exit ${timeoutExitCode}`
+			);
+			assert.equal(
+				entries.filter((e) => e.args[0] === 'compose' && e.args.includes('up')).length,
+				0,
+				`Expected no container recreation when healthy on timeout exit ${timeoutExitCode}`
+			);
+		}
+
+		// Part B: If container is not healthy after exhausted transient retries, fall back to rollback_to_deployed "" without writing failed-sha
+		h.writeDockerState({
+			failBuild: true,
+			failBuildStderr: 'npm error code ECONNRESET\n',
+			failBuildExitCode: 1,
+			containerStatus: 'running',
+			containerHealth: 'unhealthy'
+		});
+		h.clearDockerLog();
+		const unhealthyRes = await h.runUpdater({
+			useIsolatedTools: true,
+			env: {
+				FLAVORITHM_UPDATE_BUILD_MAX_RETRIES: '0',
+				FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '0'
+			}
+		});
+		assert.equal(unhealthyRes.code, 0, unhealthyRes.stderr);
+		assert.match(unhealthyRes.stdout, /not healthy.*falling back to rollback/);
+		assert.match(unhealthyRes.stdout, /Rollback to .* succeeded/);
+		assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), initialSha);
+		assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
+		assert.equal(existsSync(join(h.stateDir, 'rollback-pending')), false);
+		assert.equal(h.readDockerState().containerHealth, 'healthy');
+		assert.equal(h.readDockerState().containerImage, initialImage);
+
+		// Part C: When deployed_sha is empty, remove rollback-pending without resetting /app or writing failed-sha
+		rmSync(join(h.stateDir, 'deployed-state'), { force: true });
+		h.writeDockerState({
+			failBuild: true,
+			failBuildStderr: 'ERROR: 502 Bad Gateway\n',
+			failBuildExitCode: 1
+		});
+		const noDeployedRes = await h.runUpdater({
+			useIsolatedTools: true,
+			env: {
+				FLAVORITHM_UPDATE_BUILD_MAX_RETRIES: '0',
+				FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '0'
+			}
+		});
+		assert.equal(noDeployedRes.code, 0, noDeployedRes.stderr);
+		assert.match(noDeployedRes.stdout, /no valid deployed SHA; clearing pending rollback marker/);
+		assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), candidateSha);
+		assert.equal(existsSync(join(h.stateDir, 'rollback-pending')), false);
+		assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test('records failed-sha immediately without retrying on deterministic build errors, permanent 401/403/404 errors, and hex digests containing 429 or 5xx', async () => {
+	const cases = [
+		{
+			label: 'default deterministic failBuild',
+			stderr: undefined
+		},
+		{
+			label: 'permanent 401 unauthorized',
+			stderr: 'ERROR: failed to authorize: 401 Unauthorized\n'
+		},
+		{
+			label: 'permanent 403 forbidden',
+			stderr: 'ERROR: 403 Forbidden: pull access denied for flavorithm\n'
+		},
+		{
+			label: 'permanent 404 not found',
+			stderr: 'npm error 404 Not Found - GET https://registry.npmjs.org/missing-pkg\n'
+		},
+		{
+			label: 'hex digest containing 429 and 503',
+			stderr:
+				'ERROR: failed to solve: digest sha256:503429abcdef0123456789502429abcdef0123456789abcdef0123456789abcd compilation failed\n'
+		}
+	] as const;
+
+	for (const testCase of cases) {
+		const h = await createHarness();
+		try {
+			const { sha: initialSha, image: initialImage } = h.readDeployedState();
+			const brokenSha = h.commitAndPush(
+				{ 'version.txt': `broken-${testCase.label}\n` },
+				`Broken build: ${testCase.label}`
+			);
+			h.passWorkflowGates(brokenSha);
+			h.writeDockerState({
+				failBuild: true,
+				failBuildStderr: testCase.stderr
+			});
+			h.clearDockerLog();
+
+			const res = await h.runUpdater({
+				useIsolatedTools: true,
+				env: {
+					FLAVORITHM_UPDATE_BUILD_MAX_RETRIES: '3',
+					FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '0'
+				}
+			});
+			assert.equal(res.code, 0, `${testCase.label}: ${res.stderr}`);
+			assert.match(res.stdout, /aborting without retry/);
+			assert.match(res.stdout, /Rollback to .* succeeded/);
+			assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), initialSha);
+			assert.deepEqual(h.readDeployedState(), { sha: initialSha, image: initialImage });
+			assert.equal(
+				readFileSync(join(h.stateDir, 'failed-sha'), 'utf8').trim(),
+				brokenSha,
+				`${testCase.label}: expected failed-sha to be recorded`
+			);
+			assert.equal(existsSync(join(h.stateDir, 'rollback-pending')), false);
+
+			const entries = h
+				.readDockerLog()
+				.map((line) => JSON.parse(line) as { args: string[]; appHead: string });
+			const buildCalls = entries.filter((e) => e.args[0] === 'compose' && e.args.includes('build'));
+			assert.equal(
+				buildCalls.length,
+				1,
+				`${testCase.label}: must not retry non-transient build error`
+			);
+		} finally {
+			await h.cleanup();
+		}
 	}
 });

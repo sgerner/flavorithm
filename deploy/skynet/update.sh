@@ -75,6 +75,18 @@ health_max_attempts="${FLAVORITHM_HEALTH_MAX_ATTEMPTS:-36}"
 health_interval="${FLAVORITHM_HEALTH_INTERVAL_SECONDS:-5}"
 max_polls="${FLAVORITHM_UPDATE_MAX_POLLS:-0}"
 
+parse_nonneg_int() {
+	case "$1" in
+		'' | *[!0-9]*) printf '%s' "$2" ;;
+		*) printf '%s' "$1" ;;
+	esac
+}
+
+build_max_retries="$(parse_nonneg_int "${FLAVORITHM_UPDATE_BUILD_MAX_RETRIES:-3}" 3)"
+build_retry_base_delay="$(parse_nonneg_int "${FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS:-1}" 1)"
+build_max_retry_delay="$(parse_nonneg_int "${FLAVORITHM_UPDATE_BUILD_MAX_RETRY_DELAY_SECONDS:-60}" 60)"
+build_max_total_retry_delay="$(parse_nonneg_int "${FLAVORITHM_UPDATE_BUILD_MAX_TOTAL_RETRY_DELAY_SECONDS:-180}" 180)"
+
 log() { printf '%s\n' "[flavorithm-updater] $*"; }
 
 is_valid_sha() {
@@ -378,8 +390,8 @@ redact_literal_in_logs() {
 	redacted_logs="$out"
 }
 
-capture_redacted_container_logs() {
-	redacted_logs="$(docker logs --tail 60 flavorithm 2>&1 || true)"
+redact_and_print_stderr() {
+	redacted_logs="$1"
 	[ -n "$redacted_logs" ] || return 0
 
 	cr="$(printf '\r')"
@@ -430,6 +442,104 @@ capture_redacted_container_logs() {
 	if [ -n "$redacted_logs" ]; then
 		printf '%s\n' "$redacted_logs" >&2
 	fi
+}
+
+capture_redacted_container_logs() {
+	container_logs="$(docker logs --tail 60 flavorithm 2>&1 || true)"
+	redact_and_print_stderr "$container_logs"
+}
+
+is_permanent_build_error() {
+	[ -n "$1" ] || return 1
+	printf '%s\n' "$1" | tr '[:upper:]' '[:lower:]' | awk '
+		/(^|[^0-9a-z._-])(401|403|404)([^0-9a-z._-]|$)/ ||
+		/(^|[^0-9a-z])e(401|403|404)([^0-9a-z]|$)/ ||
+		/(^|[^a-z])(unauthorized|forbidden|pull access denied|access denied|authentication required|manifest unknown)([^a-z]|$)/ {
+			found = 1
+			exit 0
+		}
+		END { exit(found ? 0 : 1) }
+	'
+}
+
+is_transient_build_error() {
+	transient_status="$1"
+	transient_output="$2"
+	if [ "$transient_status" -eq 124 ] || [ "$transient_status" -eq 143 ]; then
+		return 0
+	fi
+	[ -n "$transient_output" ] || return 1
+	printf '%s\n' "$transient_output" | tr '[:upper:]' '[:lower:]' | awk '
+		/(^|[^0-9a-z._-])(429|5[0-9][0-9])([^0-9a-z._-]|$)/ ||
+		/(^|[^0-9a-z])e(429|5[0-9][0-9])([^0-9a-z]|$)/ ||
+		/(toomanyrequests|too many requests|rate limit|ratelimit)/ ||
+		/(^|[^a-z0-9_])(econnreset|econnrefused|etimedout|eai_again|enotfound|ehostunreach|enetunreach|epipe|esockettimedout)([^a-z0-9_]|$)/ ||
+		/(connection reset|connection refused|connection timed out|operation timed out|i\/o timeout|tls handshake timeout|context deadline exceeded|request timeout|client\.timeout|timed out|temporary failure in name resolution|no such host|network is unreachable|reset by peer|broken pipe|socket hang up|fetch failed|service unavailable|bad gateway|gateway timeout|internal server error|temporarily unavailable|server misbehaving|proxyconnect|http2:|tls:)/ {
+			found = 1
+			exit 0
+		}
+		END { exit(found ? 0 : 1) }
+	'
+}
+
+build_with_retries() {
+	build_remaining_sleep="$build_max_total_retry_delay"
+	build_attempt=0
+	while :; do
+		build_status=0
+		build_output="$(run_compose build --pull flavorithm 2>&1)" || build_status=$?
+
+		if [ "$build_status" -eq 0 ]; then
+			return 0
+		fi
+
+		redact_and_print_stderr "$build_output"
+
+		if is_permanent_build_error "$build_output"; then
+			log "Image build failed with a permanent error (exit $build_status); aborting without retry."
+			return 1
+		fi
+
+		if ! is_transient_build_error "$build_status" "$build_output"; then
+			log "Image build failed with a non-transient error (exit $build_status); aborting without retry."
+			return 1
+		fi
+
+		if [ "$build_attempt" -ge "$build_max_retries" ]; then
+			log "Image build failed transiently after $((build_attempt + 1)) attempts (exit $build_status)."
+			return 2
+		fi
+
+		build_shift_exp="$build_attempt"
+		if [ "$build_shift_exp" -gt 16 ]; then
+			build_shift_exp=16
+		fi
+		build_mult=1
+		build_mult_idx=0
+		while [ "$build_mult_idx" -lt "$build_shift_exp" ]; do
+			build_mult=$((build_mult * 2))
+			build_mult_idx=$((build_mult_idx + 1))
+		done
+		build_raw_delay=$((build_retry_base_delay * build_mult))
+		build_capped_delay="$build_raw_delay"
+		if [ "$build_capped_delay" -gt "$build_max_retry_delay" ]; then
+			build_capped_delay="$build_max_retry_delay"
+		fi
+		if [ "$build_capped_delay" -gt 0 ] && [ "$build_remaining_sleep" -le 0 ]; then
+			log "Image build transient retry delay budget exhausted after $((build_attempt + 1)) attempts (exit $build_status)."
+			return 2
+		fi
+		build_delay="$build_capped_delay"
+		if [ "$build_delay" -gt "$build_remaining_sleep" ]; then
+			build_delay="$build_remaining_sleep"
+		fi
+		build_remaining_sleep=$((build_remaining_sleep - build_delay))
+		build_attempt=$((build_attempt + 1))
+		log "Image build failed transiently (exit $build_status); retrying in ${build_delay}s (retry $build_attempt/$build_max_retries)."
+		if [ "$build_delay" -gt 0 ]; then
+			sleep "$build_delay"
+		fi
+	done
 }
 
 ensure_rollback_image() {
@@ -668,6 +778,46 @@ rollback_to_deployed() {
 	return 0
 }
 
+recover_from_transient_build_failure() {
+	transient_candidate="$1"
+	load_deployed_state
+	if ! is_valid_sha "$deployed_sha"; then
+		log "Transient build failure for $transient_candidate with no valid deployed SHA; clearing pending rollback marker and retrying in ${interval}s."
+		rm -f "$rollback_pending_file"
+		return 0
+	fi
+
+	log "Transient build failure for $transient_candidate; resetting /app to $deployed_sha without blacklisting."
+	if ! timeout "$timeout_seconds" git -C "$app_dir" -c safe.directory="$app_dir" reset --hard "$deployed_sha"; then
+		log "Git reset to $deployed_sha failed after transient build error; falling back to rollback."
+		if ! rollback_to_deployed ""; then
+			log "Rollback failed after transient build recovery error; retrying recovery in ${interval}s."
+		fi
+		return 0
+	fi
+
+	if ! run_compose config --quiet; then
+		log "Compose config validation failed after resetting /app to $deployed_sha; falling back to rollback."
+		if ! rollback_to_deployed ""; then
+			log "Rollback failed after transient build recovery error; retrying recovery in ${interval}s."
+		fi
+		return 0
+	fi
+
+	transient_container_state="$(inspect_container_health)"
+	if [ "$transient_container_state" != healthy ]; then
+		log "Flavorithm container is not healthy (state=${transient_container_state:-unknown}) after transient build failure; falling back to rollback."
+		if ! rollback_to_deployed ""; then
+			log "Rollback failed after transient build recovery error; retrying recovery in ${interval}s."
+		fi
+		return 0
+	fi
+
+	rm -f "$rollback_pending_file"
+	log "Reset /app to $deployed_sha after transient build failure; keeping healthy container running and retrying $transient_candidate in ${interval}s."
+	return 0
+}
+
 poll_once() {
 	load_deployed_state
 	if [ -f "$rollback_pending_file" ] && ! is_valid_sha "$deployed_sha"; then
@@ -744,9 +894,33 @@ poll_once() {
 		return 0
 	fi
 
-	if run_compose config --quiet && \
-		run_compose build --pull flavorithm && \
-		run_compose up -d --no-deps flavorithm && \
+	if ! run_compose config --quiet; then
+		log "Compose validation, build, or health check failed for $remote_sha; rolling back."
+		write_state_file "$rollback_pending_file" "$remote_sha"
+		if ! rollback_to_deployed "$remote_sha"; then
+			log "Rollback failed; retrying recovery in ${interval}s."
+		fi
+		return 0
+	fi
+
+	build_result=0
+	build_with_retries || build_result=$?
+
+	if [ "$build_result" -eq 2 ]; then
+		recover_from_transient_build_failure "$remote_sha"
+		return 0
+	fi
+
+	if [ "$build_result" -ne 0 ]; then
+		log "Compose validation, build, or health check failed for $remote_sha; rolling back."
+		write_state_file "$rollback_pending_file" "$remote_sha"
+		if ! rollback_to_deployed "$remote_sha"; then
+			log "Rollback failed; retrying recovery in ${interval}s."
+		fi
+		return 0
+	fi
+
+	if run_compose up -d --no-deps flavorithm && \
 		wait_until_healthy; then
 		healthy_image="$(inspect_container_image)"
 		write_deployed_state "$build_sha" "$healthy_image"
