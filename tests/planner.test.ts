@@ -1489,6 +1489,8 @@ test('planner partitions 1,000 meals and 250 recipes in one meal pass with slot 
 		}
 	});
 
+	const nov16LocalNoonIso = new Date(2026, 10, 16, 12, 0, 0).toISOString();
+
 	const { html, api } = renderPlannerHtml((planner) => {
 		const weekDays = planner.week.map((day) => planner.dateKey(day));
 		const baseMeals: Meal[] = [
@@ -1505,7 +1507,7 @@ test('planner partitions 1,000 meals and 250 recipes in one meal pass with slot 
 				slot: 'Breakfast',
 				recipeId: 'r-2',
 				servings: 3,
-				completedAt: '2026-11-16T08:30:00.000Z'
+				completedAt: nov16LocalNoonIso
 			},
 			{
 				id: 'slot-d1',
@@ -1571,6 +1573,50 @@ test('planner partitions 1,000 meals and 250 recipes in one meal pass with slot 
 	assert.match(html, />998 meals</);
 	assert.equal((html.match(/class="cooked-history-row[\s"]/g) ?? []).length, 20);
 	assert.match(html, />Show more<\/button>/);
+});
+
+test('planner formats completed meal badges in the active local timezone across UTC midnight', () => {
+	const earlyUtcIso = '2026-11-16T00:30:00.000Z';
+	const lateUtcIso = '2026-11-16T23:30:00.000Z';
+	const badgeFormatter = new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric' });
+	const expectedEarlyBadge = `Cooked ${badgeFormatter.format(Date.parse(earlyUtcIso))}`;
+	const expectedLateBadge = `Cooked ${badgeFormatter.format(Date.parse(lateUtcIso))}`;
+
+	const recipes = [makeRecipe('r-early', 'Early Toast'), makeRecipe('r-late', 'Late Ramen')];
+	const { html } = renderPlannerHtml((planner) => {
+		const weekDays = planner.week.map((day) => planner.dateKey(day));
+		planner.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes,
+			meals: [
+				{
+					id: 'utc-midnight-early',
+					date: weekDays[0],
+					slot: 'Breakfast',
+					recipeId: 'r-early',
+					servings: 1,
+					completedAt: earlyUtcIso
+				},
+				{
+					id: 'utc-midnight-late',
+					date: weekDays[1],
+					slot: 'Dinner',
+					recipeId: 'r-late',
+					servings: 2,
+					completedAt: lateUtcIso
+				}
+			]
+		};
+	});
+
+	assert.ok(
+		html.includes(expectedEarlyBadge),
+		`expected early UTC timestamp badge '${expectedEarlyBadge}' in planner HTML`
+	);
+	assert.ok(
+		html.includes(expectedLateBadge),
+		`expected late UTC timestamp badge '${expectedLateBadge}' in planner HTML`
+	);
 });
 
 test('completedMeals sorts descending, skips missing recipes before slicing, and guards malformed completedAt values', () => {

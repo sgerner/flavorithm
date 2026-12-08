@@ -1907,6 +1907,89 @@ test('verify-github-configs validates live Dependabot and workflow YAML offline 
 	assert.match(checkStepLine, /\.github\/workflows\/\*\.yml/);
 });
 
+function collectTestFiles(dir: string, prefix = 'tests'): string[] {
+	const files: string[] = [];
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const relPath = `${prefix}/${entry.name}`;
+		const fullPath = join(dir, entry.name);
+		if (entry.isDirectory()) {
+			files.push(...collectTestFiles(fullPath, relPath));
+		} else if (entry.isFile() && entry.name.endsWith('.test.ts')) {
+			files.push(relPath);
+		}
+	}
+	return files.sort();
+}
+
+test('CI workflow runs baseline tests in UTC and date-sensitive suites across Pacific/Honolulu, Asia/Tokyo, and Pacific/Kiritimati', () => {
+	const ciDoc = validateWorkflowYaml(
+		readFileSync(ciWorkflowPath, 'utf8'),
+		'.github/workflows/ci.yml'
+	);
+	const jobs = ciDoc.jobs as Record<
+		string,
+		{ steps?: Array<{ name?: string; env?: Record<string, string>; run?: string }> }
+	>;
+	assert.deepEqual(Object.keys(jobs), ['verify'], 'Expected CI workflow to keep one verify job');
+
+	const steps = jobs.verify?.steps ?? [];
+	const baselineTestStep = steps.find(
+		(step) =>
+			(step.run ?? '').trim() === 'npm test' || /\bTZ=UTC\s+npm\s+test\b/.test(step.run ?? '')
+	);
+	assert.ok(baselineTestStep, 'Expected baseline npm test step in CI verify job');
+	const pinsUtc =
+		baselineTestStep.env?.TZ === 'UTC' ||
+		/\bTZ=UTC\s+npm\s+test\b/.test(baselineTestStep.run ?? '');
+	assert.equal(pinsUtc, true, 'Expected baseline npm test step in CI to pin TZ=UTC');
+
+	const nonUtcStep = steps.find(
+		(step) =>
+			(step.run ?? '').includes('npm test --') &&
+			(step.run ?? '').includes('Pacific/Honolulu') &&
+			(step.run ?? '').includes('Asia/Tokyo') &&
+			(step.run ?? '').includes('Pacific/Kiritimati')
+	);
+	assert.ok(
+		nonUtcStep,
+		'Expected CI verify job to run targeted npm test -- step across Pacific/Honolulu, Asia/Tokyo, and Pacific/Kiritimati'
+	);
+
+	const nonUtcRun = nonUtcStep.run ?? '';
+	const dateSensitivePattern =
+		/\b(?:Intl\.DateTimeFormat|toLocaleDateString|expiryStatus|parseCalendarDate)\b/;
+	const metaTestFiles = new Set(['tests/publish-gates.test.ts', 'tests/runner/run-tests.test.ts']);
+	const dateSensitiveSuites = collectTestFiles(resolve('tests')).filter((relPath) => {
+		if (metaTestFiles.has(relPath)) return false;
+		return dateSensitivePattern.test(readFileSync(resolve(relPath), 'utf8'));
+	});
+	assert.ok(
+		dateSensitiveSuites.length > 0,
+		'Expected to discover date-sensitive test suites under tests/'
+	);
+	for (const suite of dateSensitiveSuites) {
+		assert.ok(
+			nonUtcRun.includes(suite),
+			`Expected non-UTC CI timezone step to cover date-sensitive suite '${suite}'`
+		);
+	}
+
+	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
+	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
+	for (const requiredTz of [
+		'TZ=UTC',
+		'TZ=Pacific/Honolulu',
+		'TZ=Asia/Tokyo',
+		'TZ=Pacific/Kiritimati'
+	]) {
+		assert.ok(agentsDoc.includes(requiredTz), `Expected AGENTS.md to document ${requiredTz}`);
+		assert.ok(
+			automationDoc.includes(requiredTz),
+			`Expected docs/github-automation.md to document ${requiredTz}`
+		);
+	}
+});
+
 test('schedule validator enforces field-specific POSIX cron ranges, step bounds, and calendar dates', () => {
 	for (const validCron of [
 		'23 14 * * 1',
