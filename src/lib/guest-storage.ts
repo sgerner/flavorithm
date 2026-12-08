@@ -1,4 +1,5 @@
 import { HOST_CONNECTION_ID } from './ai-connections.ts';
+import { clearCachedCovers } from './cover-cache.ts';
 import { createInitialState, defaultPreferences, themes } from './data.ts';
 import { backfillSampleData } from './kitchen-workflows.ts';
 import { readPendingJournal } from './offline-sync.ts';
@@ -141,8 +142,10 @@ export function restoreGuestKitchen(storage: StorageLike): {
 export function teardownToGuestKitchen(options: {
 	storage: StorageLike;
 	preserveLastAccount?: boolean;
+	preserveCachedCovers?: boolean;
 	clearSyncContext?: () => void;
 	clearAIConnectionState?: () => void;
+	clearCachedCovers?: () => void | Promise<void>;
 }): {
 	kitchen: AppState;
 	showStarter: boolean;
@@ -150,6 +153,14 @@ export function teardownToGuestKitchen(options: {
 	const guest = restoreGuestKitchen(options.storage);
 	options.clearAIConnectionState?.();
 	options.clearSyncContext?.();
+	if (!options.preserveCachedCovers) {
+		const clearCovers = options.clearCachedCovers ?? clearCachedCovers;
+		try {
+			void Promise.resolve(clearCovers()).catch(() => {});
+		} catch {
+			// Restricted storage or IndexedDB failures must not block guest teardown.
+		}
+	}
 	if (!options.preserveLastAccount) {
 		try {
 			options.storage.removeItem('flavorithm-last-account');

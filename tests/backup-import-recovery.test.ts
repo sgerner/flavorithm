@@ -1189,14 +1189,17 @@ test('Settings Your data previews embedded cover counts, uploads covers with 3-w
 		assert.equal(api.coverRestoreUploaded, 3);
 		assert.deepEqual(Array.from(api.coverRestoreFailedIds), [coverIds[3]]);
 
-		// Clicking Retry missing covers uploads the remaining cover.
+		// Clicking Retry missing covers uploads the remaining cover and clears memoryCache on completion.
 		api.retryMissingCovers();
 		await flushAsync(80);
 		assert.equal(api.coverRestoreActive, false);
 		assert.deepEqual(Array.from(api.coverRestoreFailedIds), []);
 		assert.equal(api.coverRestoreUploaded, 1);
+		for (const id of coverIds) {
+			assert.equal(getCachedCoverSync(id), null);
+		}
 
-		// Undo while uploads are in flight aborts active requests cleanly.
+		// Undo while uploads are in flight aborts active requests cleanly and clears memoryCache.
 		holdUploads = true;
 		await api.handleMergeBackupInput(makeFileInputEvent('flavorithm-kitchen.json', archiveJson));
 		await flushAsync(30);
@@ -1206,6 +1209,9 @@ test('Settings Your data previews embedded cover counts, uploads covers with 3-w
 		assert.equal(api.coverRestoreActive, false);
 		assert.equal(api.coverRestoreTotal, 0);
 		assert.ok(abortedSignals.length > 0, 'expected in-flight cover uploads to be aborted on Undo');
+		for (const id of coverIds) {
+			assert.equal(getCachedCoverSync(id), null);
+		}
 	} finally {
 		for (const release of pendingResolvers) release();
 		harness.cleanup();

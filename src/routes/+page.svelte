@@ -43,6 +43,9 @@
 	} from '#lib/cover-upload.ts';
 	import {
 		base64ToBytes,
+		clearCachedCovers,
+		clearMemoryCachedCovers,
+		clearPersistedCachedCovers,
 		collectReferencedCoverIds,
 		getCachedCovers,
 		putCachedCovers
@@ -643,7 +646,8 @@
 		filename: string;
 		backup: Extract<ParsedKitchenBackup, { ok: true }>;
 	} | null>(null);
-	function abortCoverRestore(resetState = true) {
+	function abortCoverRestore(resetState = true, options?: { clearCache?: boolean }) {
+		const hadRestoreState = coverRestoreActive || coverRestoreFailedIds.length > 0;
 		coverRestoreRunId += 1;
 		coverRestoreAbortController?.abort();
 		coverRestoreAbortController = null;
@@ -653,6 +657,9 @@
 			coverRestoreUploaded = 0;
 			coverRestoreFailedIds = [];
 			coverRestoreError = '';
+			if (options?.clearCache ?? hadRestoreState) {
+				clearMemoryCachedCovers();
+			}
 		}
 	}
 	function resetBackupImportDialogState(clearNotice = true) {
@@ -1523,6 +1530,8 @@
 		kitchenSync?.clearContext();
 		quarantinedSync = false;
 		detachedRecovery = false;
+		abortCoverRestore(true);
+		void clearCachedCovers();
 		resetBackupImportDialogState();
 		user = null;
 		sessionExpired = false;
@@ -1613,6 +1622,8 @@
 		resumeDialog = '';
 		clearOnlineSearchState();
 		clearHouseholdViewState();
+		abortCoverRestore(true);
+		void clearCachedCovers();
 		if (modal && !['auth', 'recover', 'reset', 'settings'].includes(modal)) {
 			openModal('');
 			error = '';
@@ -1628,7 +1639,9 @@
 		sessionExpired = false;
 		sessionExpiryNotified = false;
 	}
-	function restoreGuestSession(options: { preserveLastAccount?: boolean } = {}) {
+	function restoreGuestSession(
+		options: { preserveLastAccount?: boolean; preserveCachedCovers?: boolean } = {}
+	) {
 		cancelAllAIWorkflows();
 		clearTimeout(saveTimer);
 		kitchenPersistence?.cancel();
@@ -1636,8 +1649,10 @@
 		const guest = teardownToGuestKitchen({
 			storage,
 			preserveLastAccount: options.preserveLastAccount,
+			preserveCachedCovers: options.preserveCachedCovers,
 			clearAIConnectionState,
-			clearSyncContext: () => kitchenSync?.clearContext()
+			clearSyncContext: () => kitchenSync?.clearContext(),
+			clearCachedCovers: () => clearCachedCovers()
 		});
 		clearSessionExpired();
 		quarantinedSync = false;
@@ -2532,6 +2547,8 @@
 			cancelAllAIWorkflows();
 			stagedScanItems = [];
 			kitchenSync?.clearContext();
+			abortCoverRestore(true);
+			void clearCachedCovers();
 			if (!preserveVoiceRecovery) {
 				if (sameAccountHouseholdSwitch) {
 					voiceController.clearSession(false);
@@ -4205,6 +4222,8 @@
 		identityMismatchSeq += 1;
 		syncing = false;
 		clearTimeout(saveTimer);
+		abortCoverRestore(true);
+		void clearCachedCovers();
 		void reconnectKitchen();
 		if (showNotice) {
 			notify('Your household changed in another tab. Checking for updates.');
@@ -4686,10 +4705,17 @@
 							kitchenLoaded = true;
 							kitchenSync?.restore(expiredUser);
 							markSessionExpired();
-						} else restoreGuestSession();
+						} else {
+							let hadCachedAccount = false;
+							try {
+								hadCachedAccount = Boolean(store?.getItem('flavorithm-last-account'));
+							} catch {}
+							restoreGuestSession({ preserveCachedCovers: !hadCachedAccount && !user });
+						}
 					}
 					syncing = false;
 				} else {
+					void clearCachedCovers();
 					if (!managedAuth) {
 						kitchenPersistence?.flush({ allowBeforeGuestReady: true });
 					}
@@ -4792,6 +4818,7 @@
 						if (online) kitchenSync?.failLoad((error as Error).message);
 						markSessionExpired((error as Error).message);
 					} else if (cachedUser) {
+						void clearCachedCovers();
 						kitchenPersistence?.cancel();
 						clearHouseholdViewState();
 						kitchen = createNewUserState();
@@ -4801,7 +4828,7 @@
 						showStarter = false;
 						kitchenLoaded = true;
 						kitchenSync?.restore(cachedUser);
-					} else restoreGuestSession();
+					} else restoreGuestSession({ preserveCachedCovers: !user });
 				}
 				syncing = false;
 				notify(
@@ -5625,15 +5652,24 @@
 								user?.id === authenticatedUser.id &&
 								user?.householdId === authenticatedUser.householdId
 							) {
+								void clearPersistedCachedCovers();
 								void uploadStagedCovers(ids, cached);
+							} else {
+								void clearCachedCovers();
 							}
 						});
+					} else {
+						void clearCachedCovers();
 					}
+				} else {
+					void clearCachedCovers();
 				}
 				await refreshConnections().catch(() =>
 					notify('Your ChatGPT connection could not be checked. Open Settings to reconnect.')
 				);
 				void loadModelCatalog();
+			} else {
+				void clearCachedCovers();
 			}
 			const nextStep = resolvePostSetupAction(pendingAIContinuation, isAIReady());
 			const voiceNextStep = resolveVoicePostAuth(pendingVoiceContinuation);
@@ -10101,6 +10137,8 @@
 					statusStore.reset();
 					options?.beforeClearContext?.();
 					kitchenSync?.clearContext();
+					abortCoverRestore(true);
+					void clearCachedCovers();
 					voiceController.clearSession(false);
 					voiceController.resetShoppingDraft();
 					pantryInput = '';
@@ -11400,6 +11438,9 @@
 		coverRestoreAbortController = null;
 		coverRestoreFailedIds = failed;
 		coverRestoreError = failed.length > 0 ? lastError : '';
+		if (failed.length === 0) {
+			clearMemoryCachedCovers();
+		}
 	}
 	function retryMissingCovers() {
 		if (coverRestoreActive || coverRestoreFailedIds.length === 0) return;
@@ -11449,8 +11490,9 @@
 			}
 		}
 		const stagedCoverIds = Object.keys(stagedCovers);
+		const isGuestBackupStaging = !user && !managedAuth;
 		if (stagedCoverIds.length > 0) {
-			void putCachedCovers(stagedCovers);
+			void putCachedCovers(stagedCovers, { persist: isGuestBackupStaging });
 		}
 		replaceKitchen(prepared.state);
 		resetPantryFilters();
@@ -11480,7 +11522,7 @@
 		const appliedKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
 		notify(prepared.summary, () => {
 			if (!requireActiveHouseholdSession()) return;
-			abortCoverRestore(true);
+			abortCoverRestore(true, { clearCache: Boolean(user) });
 			commitInlineEdits();
 			clearEditingShoppingState();
 			pantryDraft = null;
