@@ -1926,6 +1926,7 @@ test('verify-github-configs validates live Dependabot and workflow YAML offline 
 		dependencies?: Record<string, string>;
 		devDependencies?: Record<string, string>;
 	};
+	assert.match(pkg.scripts?.check ?? '', /\bnode scripts\/verify-shell-scripts\.mjs\b/);
 	assert.match(pkg.scripts?.check ?? '', /\bnode scripts\/verify-github-configs\.mjs\b/);
 	assert.equal(pkg.scripts?.test, 'node scripts/run-tests.mjs');
 	assert.match(pkg.devDependencies?.yaml ?? '', /^\^2\.9\./);
@@ -1934,8 +1935,14 @@ test('verify-github-configs validates live Dependabot and workflow YAML offline 
 	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
 	const checkStepLine =
 		agentsDoc.split(/\r?\n/).find((line) => line.startsWith('2. `npm run check`')) ?? '';
+	assert.match(checkStepLine, /\.husky\/pre-commit/);
+	assert.match(checkStepLine, /scripts\/verify-shell-scripts\.mjs/);
 	assert.match(checkStepLine, /\.github\/dependabot\.yml/);
 	assert.match(checkStepLine, /\.github\/workflows\/\*\.yml/);
+
+	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
+	assert.match(automationDoc, /\.husky\/pre-commit/);
+	assert.match(automationDoc, /deploy\/skynet\/\*\.sh/);
 });
 
 function collectTestFiles(dir: string, prefix = 'tests'): string[] {
@@ -2600,6 +2607,61 @@ test('workflow validator enforces YAML validity, repo CI security policies, and 
 				'        uses: ./.github/actions/../../outside'
 			),
 			expectedError: /local action.*without '\.\.' traversal/
+		},
+		{
+			label: 'invalid shell syntax in step.run',
+			yaml: liveCi.replace(
+				'        run: npm test',
+				'        run: |\n          if [ -n "$HOME" ; then\n            npm test\n'
+			),
+			expectedError: /'bash -n' syntax check failed/
+		},
+		{
+			label: 'step.shell set on uses step',
+			yaml: liveCi.replace(
+				'      - name: Check out source\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+				'      - name: Check out source\n        shell: bash\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1'
+			),
+			expectedError: /'shell' is not allowed on a 'uses' step/
+		},
+		{
+			label: 'unsupported step.shell value',
+			yaml: liveCi.replace('        run: npm test', '        shell: pwsh\n        run: npm test'),
+			expectedError: /shell must be 'bash' or 'sh'/
+		},
+		{
+			label: 'unsupported workflow defaults.run.shell value',
+			yaml: `${liveCi}\ndefaults:\n  run:\n    shell: zsh\n`,
+			expectedError: /defaults\.run\.shell: shell must be 'bash' or 'sh'/
+		},
+		{
+			label: 'incompatible step.shell: sh on Bash-only container.yml step',
+			yaml: liveContainer.replace(
+				'      - name: Build verified commit\n',
+				'      - name: Build verified commit\n        shell: sh\n'
+			),
+			expectedError: /non-POSIX shell syntax.*case modification/i
+		},
+		{
+			label: 'incompatible job.defaults.run.shell: sh on Bash-only container.yml publish job',
+			yaml: liveContainer.replace(
+				'    runs-on: ubuntu-24.04\n    timeout-minutes: 20',
+				'    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n    defaults:\n      run:\n        shell: sh'
+			),
+			expectedError: /non-POSIX shell syntax.*case modification/i
+		},
+		{
+			label: 'incompatible workflow.defaults.run.shell: sh on Bash-only container.yml',
+			yaml: `${liveContainer}\ndefaults:\n  run:\n    shell: sh\n`,
+			expectedError: /non-POSIX shell syntax.*case modification/i
+		},
+		{
+			label: 'Bashism inside embedded #!/bin/sh heredoc in ci.yml',
+			yaml: liveCi.replace(
+				'          #!/bin/sh\n          set -eu\n',
+				'          #!/bin/sh\n          set -euo pipefail\n'
+			),
+			expectedError: /heredoc <<EOF.*pipefail/i
 		}
 	];
 
