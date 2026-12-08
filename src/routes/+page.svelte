@@ -416,8 +416,19 @@
 	import {
 		bookmarkLabel,
 		formatCompactRecipeTime,
-		parseNutritionEstimate
+		parseNutritionEstimate,
+		type NutritionMode
 	} from '#lib/recipe-detail.ts';
+	import {
+		cloneCookingSession,
+		isCookingSessionActive,
+		pickLatestActiveCookingSession,
+		reconcileCompletedSteps,
+		resolveCookingSessionServings,
+		type ActiveCookingBarMatch,
+		type ActiveCookingSession,
+		type ResumeFocusTarget
+	} from '#lib/cooking-session.ts';
 	import SearchPicker from '#lib/components/SearchPicker.svelte';
 	import { filterPickerOptions } from '#lib/search-picker.ts';
 	import BasilAvatar from '#lib/components/BasilAvatar.svelte';
@@ -1317,8 +1328,16 @@
 		id: string | null,
 		servings?: number,
 		tab: 'recipe' | 'nutrition' = 'recipe',
-		mealId?: string | null
+		mealId?: string | null,
+		options?: {
+			restoreSession?: boolean;
+			resumeFocusTarget?: ResumeFocusTarget;
+			skipSnapshot?: boolean;
+		}
 	) {
+		if (!options?.skipSnapshot && selected && selected.id !== id) {
+			snapshotCurrentCookingSession(null);
+		}
 		if (id) {
 			detailBadgeClosing = false;
 			pendingBadgeChipKey = null;
@@ -1326,9 +1345,42 @@
 		if (id && !selected) detailReturnFocus = activeFocusedElement();
 		else if (!id) detailReturnFocus = null;
 		if (id) void loadModal('recipeDetail');
-		selectedMealServings = id ? servings : undefined;
-		selectedMealId = id ? (mealId ?? null) : null;
-		selectedDetailTab = id ? tab : 'recipe';
+		if (id) {
+			const session = cookingSessions[sessionKeyForRecipe(id)];
+			const activeSession = isCookingSessionActive(session) ? session : undefined;
+			const targetRecipe = recipesById.get(id);
+			const restoredSession = options?.restoreSession ? session : activeSession;
+			const resolvedServings =
+				restoredSession?.customServings !== undefined
+					? restoredSession.customServings
+					: targetRecipe
+						? servings !== undefined
+							? resolveCookingSessionServings(restoredSession, servings, targetRecipe.servings)
+							: undefined
+						: servings;
+			selectedMealServings = resolvedServings;
+			selectedMealId =
+				mealId !== undefined
+					? mealId
+					: options?.restoreSession &&
+						  session?.mealId &&
+						  kitchen.meals.some((m) => m.id === session.mealId && m.recipeId === id)
+						? session.mealId
+						: null;
+			selectedDetailHasCustomServings = restoredSession?.customServings !== undefined;
+			selectedDetailNutritionMode = restoredSession?.nutritionMode ?? 'serving';
+			selectedDetailScrollTop = options?.restoreSession ? (session?.scrollTop ?? 0) : 0;
+			selectedDetailResumeFocusTarget = options?.resumeFocusTarget ?? null;
+			selectedDetailTab = options?.restoreSession ? (session?.tab ?? tab) : tab;
+		} else {
+			selectedMealServings = undefined;
+			selectedMealId = null;
+			selectedDetailHasCustomServings = false;
+			selectedDetailNutritionMode = 'serving';
+			selectedDetailScrollTop = 0;
+			selectedDetailResumeFocusTarget = null;
+			selectedDetailTab = 'recipe';
+		}
 		selectedId = id;
 	}
 	function closeRecipeDetail() {
@@ -1413,6 +1465,10 @@
 			selectedId = cleared.selectedId;
 			selectedMealId = cleared.selectedMealId;
 			selectedMealServings = cleared.selectedMealServings;
+			selectedDetailHasCustomServings = false;
+			selectedDetailNutritionMode = 'serving';
+			selectedDetailScrollTop = 0;
+			selectedDetailResumeFocusTarget = null;
 			selectedDetailTab = 'recipe';
 			focusCookedRecipeRating = false;
 			clearPinnedButlerRecipe();
@@ -1428,6 +1484,10 @@
 	}
 	function clearHouseholdViewState(preserveSelected = false) {
 		resetRecipeSubflows(preserveSelected);
+		if (!preserveSelected) {
+			cookingSessions = {};
+			cookingSteps = {};
+		}
 		resetQuickPlannerServingsState();
 		butlerOpen = false;
 		weekOffset = 0;
@@ -1478,6 +1538,15 @@
 		}
 		if (pinnedButlerRecipeId && !byId.has(pinnedButlerRecipeId)) {
 			clearPinnedButlerRecipe();
+		}
+		const prefix = ownerSessionPrefix();
+		for (const key of Object.keys(cookingSessions)) {
+			if (!key.startsWith(prefix)) continue;
+			const recipeId = key.slice(prefix.length);
+			if (!byId.has(recipeId)) {
+				removeCookingSessionEntry(key);
+				delete cookingSteps[key];
+			}
 		}
 	}
 	function syncTrackedScopesFromKitchen(state: Pick<AppState, 'shopping' | 'recipes' | 'meals'>) {
@@ -6856,10 +6925,135 @@
 		});
 	});
 	let cookingSteps = $state<Record<string, number[]>>({});
+	let cookingSessions = $state<Record<string, ActiveCookingSession>>({});
+	let selectedDetailNutritionMode = $state<NutritionMode>('serving');
+	let selectedDetailScrollTop = $state<number>(0);
+	let selectedDetailResumeFocusTarget = $state<ResumeFocusTarget>(null);
+	let selectedDetailHasCustomServings = $state<boolean>(false);
 	let focusCookedRecipeRating = $state(false);
 	$effect.pre(() => {
 		if (!selected) focusCookedRecipeRating = false;
 	});
+	function ownerSessionPrefix() {
+		return `${user?.id ?? 'guest'}:${user?.householdId ?? ''}:`;
+	}
+	function sessionKeyForRecipe(recipeId: string) {
+		return `${ownerSessionPrefix()}${recipeId}`;
+	}
+	function setCookingSessionEntry(key: string, session: ActiveCookingSession) {
+		cookingSessions = { ...cookingSessions, [key]: session };
+	}
+	function removeCookingSessionEntry(key: string) {
+		if (!(key in cookingSessions)) return;
+		const next = { ...cookingSessions };
+		delete next[key];
+		cookingSessions = next;
+	}
+	function clearCookingSession(recipeId: string) {
+		const key = sessionKeyForRecipe(recipeId);
+		removeCookingSessionEntry(key);
+		delete cookingSteps[key];
+	}
+	function snapshotCurrentCookingSession(
+		resumeFocusTarget: ResumeFocusTarget = null,
+		explicitServings?: number
+	) {
+		const current = selected;
+		if (!current) return;
+		const key = sessionKeyForRecipe(current.id);
+		const existing = cookingSessions[key];
+		const snap = recipeDetail?.getSessionSnapshot?.();
+		const completedSteps = [
+			...(snap?.completedSteps ?? existing?.completedSteps ?? cookingSteps[key] ?? [])
+		].filter((step) => Number.isInteger(step) && step >= 0 && step < current.steps.length);
+		const baselineServings = selectedMeal?.servings ?? current.servings;
+		const customServings =
+			snap !== undefined
+				? snap.customServings
+				: explicitServings !== undefined && explicitServings !== baselineServings
+					? explicitServings
+					: selectedDetailHasCustomServings
+						? (selectedMealServings ?? existing?.customServings)
+						: existing?.customServings;
+		const nutritionMode = snap?.nutritionMode ?? selectedDetailNutritionMode;
+		const tab = snap?.tab ?? selectedDetailTab;
+		const scrollTop = snap?.scrollTop ?? selectedDetailScrollTop;
+		const nextSession: ActiveCookingSession = {
+			recipeId: current.id,
+			completedSteps,
+			...(customServings !== undefined ? { customServings } : {}),
+			nutritionMode,
+			tab,
+			scrollTop,
+			resumeFocusTarget,
+			mealId: selectedMealId,
+			updatedAt: Date.now()
+		};
+		if (
+			isCookingSessionActive(nextSession) ||
+			resumeFocusTarget === 'ask-basil' ||
+			scrollTop > 0 ||
+			nutritionMode !== 'serving' ||
+			tab !== 'recipe'
+		) {
+			setCookingSessionEntry(key, nextSession);
+			const prevSteps = cookingSteps[key];
+			const stepsChanged =
+				!prevSteps ||
+				prevSteps.length !== completedSteps.length ||
+				prevSteps.some((step, idx) => step !== completedSteps[idx]);
+			if (stepsChanged) {
+				cookingSteps[key] = [...completedSteps];
+			}
+		} else {
+			removeCookingSessionEntry(key);
+		}
+	}
+	let activeCookingBarSession = $derived.by(() => {
+		if (selected || householdLocked) return null;
+		return pickLatestActiveCookingSession(cookingSessions, ownerSessionPrefix(), recipesById);
+	});
+	function resumeCookingSession(match: ActiveCookingBarMatch) {
+		if (!requireActiveHouseholdSession()) return;
+		const mealId =
+			match.session.mealId &&
+			kitchen.meals.some((m) => m.id === match.session.mealId && m.recipeId === match.recipe.id)
+				? match.session.mealId
+				: null;
+		openRecipeDetail(match.recipe.id, match.session.customServings, match.session.tab, mealId, {
+			restoreSession: true,
+			resumeFocusTarget: null
+		});
+	}
+	function dismissCookingSession(match: ActiveCookingBarMatch) {
+		removeCookingSessionEntry(match.key);
+		delete cookingSteps[match.key];
+	}
+	function reconcileCookingSessionSteps(
+		recipeId: string,
+		previousSteps: readonly string[],
+		nextSteps: readonly string[]
+	) {
+		const key = sessionKeyForRecipe(recipeId);
+		const existingSession = cookingSessions[key];
+		const currentSteps = existingSession?.completedSteps ?? cookingSteps[key];
+		if (!existingSession && (!currentSteps || currentSteps.length === 0)) return;
+		const remapped = reconcileCompletedSteps(previousSteps, nextSteps, currentSteps ?? []);
+		if (cookingSteps[key] !== undefined || remapped.length > 0) {
+			cookingSteps[key] = remapped;
+		}
+		if (existingSession) {
+			const updatedSession: ActiveCookingSession = {
+				...existingSession,
+				completedSteps: remapped
+			};
+			if (isCookingSessionActive(updatedSession) || selectedId === recipeId) {
+				setCookingSessionEntry(key, updatedSession);
+			} else {
+				removeCookingSessionEntry(key);
+			}
+		}
+	}
 	function openCookedRecipe(recipe: Recipe, servings: number, focusRating: boolean) {
 		if (!requireActiveHouseholdSession()) return;
 		openRecipeDetail(recipe.id, servings);
@@ -6936,6 +7130,7 @@
 	}
 	function askBasilFromRecipe(recipe: Recipe, servings: number) {
 		cancelNutrition(true);
+		snapshotCurrentCookingSession('ask-basil', servings);
 		pinnedButlerRecipeId = recipe.id;
 		resumeSelectedMealId = selectedMealId;
 		resumeSelectedServings = servings;
@@ -6944,6 +7139,10 @@
 		resumeSelectedDetailTab = selectedDetailTab;
 		selectedMealId = null;
 		selectedMealServings = undefined;
+		selectedDetailHasCustomServings = false;
+		selectedDetailNutritionMode = 'serving';
+		selectedDetailScrollTop = 0;
+		selectedDetailResumeFocusTarget = null;
 		selectedDetailTab = 'recipe';
 		selectedId = null;
 		reopenBasil();
@@ -6963,21 +7162,21 @@
 			if (!selectedId) detailReturnFocus = null;
 			return;
 		}
+		const savedSession = cookingSessions[sessionKeyForRecipe(recipe.id)];
 		selectedMealId =
 			targetMealId && kitchen.meals.some((m) => m.id === targetMealId && m.recipeId === recipe.id)
 				? targetMealId
 				: null;
-		selectedMealServings = resolveRestoredButlerServings(
-			recipe,
-			targetServings,
-			baseServings,
-			fromMeal
-		);
-		selectedDetailTab = targetTab;
+		selectedMealServings =
+			savedSession?.customServings !== undefined
+				? savedSession.customServings
+				: resolveRestoredButlerServings(recipe, targetServings, baseServings, fromMeal);
+		selectedDetailHasCustomServings = savedSession?.customServings !== undefined;
+		selectedDetailNutritionMode = savedSession?.nutritionMode ?? 'serving';
+		selectedDetailScrollTop = savedSession?.scrollTop ?? 0;
+		selectedDetailResumeFocusTarget = savedSession?.resumeFocusTarget ?? 'ask-basil';
+		selectedDetailTab = savedSession?.tab ?? targetTab;
 		selectedId = recipe.id;
-	}
-	function sessionKeyForRecipe(recipeId: string) {
-		return `${user?.id ?? 'guest'}:${user?.householdId ?? ''}:${recipeId}`;
 	}
 	let cookingSessionKey = $derived(sessionKeyForRecipe(selected?.id ?? ''));
 	$effect(() => {
@@ -7150,7 +7349,29 @@
 			);
 		}
 		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const ownerPrefix = ownerSessionPrefix();
+		const previousCookingSessionsSnapshot = new Map<string, ActiveCookingSession | undefined>();
+		const previousCookingStepsSnapshot = new Map<string, number[] | undefined>();
+		const snapshotRecipeSessionForUndo = (recipeId: string) => {
+			const key = `${ownerPrefix}${recipeId}`;
+			if (previousCookingSessionsSnapshot.has(key)) return;
+			previousCookingSessionsSnapshot.set(key, cloneCookingSession(cookingSessions[key]));
+			previousCookingStepsSnapshot.set(key, cookingSteps[key] ? [...cookingSteps[key]] : undefined);
+		};
 		const result = applyButlerCommands(JSON.parse(JSON.stringify(previousKitchen)), commands);
+		for (const nextRecipe of result.state.recipes) {
+			const prevRecipe = previousKitchen.recipes.find((item) => item.id === nextRecipe.id);
+			if (prevRecipe && JSON.stringify(prevRecipe.steps) !== JSON.stringify(nextRecipe.steps)) {
+				snapshotRecipeSessionForUndo(nextRecipe.id);
+				reconcileCookingSessionSteps(nextRecipe.id, prevRecipe.steps, nextRecipe.steps);
+			}
+		}
+		for (const effect of result.effects) {
+			if (effect.type === 'cooking-session.clear') {
+				snapshotRecipeSessionForUndo(effect.recipeId);
+				clearCookingSession(effect.recipeId);
+			}
+		}
 		replaceKitchen(result.state);
 		const commandAppliedState = JSON.parse(JSON.stringify(kitchen)) as AppState;
 		if (pantryDraft) {
@@ -7330,8 +7551,20 @@
 				if (cleanup.closeModal) openModal('');
 				const sessionPrefix = `${user?.id ?? 'guest'}:${user?.householdId ?? ''}:`;
 				for (const recipeId of cleanup.revertedRecipeIds) {
-					if (!previousKitchen.recipes.some((item) => item.id === recipeId))
+					if (!previousKitchen.recipes.some((item) => item.id === recipeId)) {
+						delete cookingSessions[`${sessionPrefix}${recipeId}`];
 						delete cookingSteps[`${sessionPrefix}${recipeId}`];
+					}
+				}
+				if (sessionPrefix === ownerPrefix) {
+					for (const [key, prevSession] of previousCookingSessionsSnapshot) {
+						if (prevSession) setCookingSessionEntry(key, cloneCookingSession(prevSession)!);
+						else removeCookingSessionEntry(key);
+					}
+					for (const [key, prevSteps] of previousCookingStepsSnapshot) {
+						if (prevSteps) cookingSteps[key] = [...prevSteps];
+						else delete cookingSteps[key];
+					}
 				}
 				onUndo?.();
 			});
@@ -7975,6 +8208,9 @@
 			}
 			const returnTarget = editorReturnFocus;
 			kitchen = upsertEditedRecipe(kitchen, { ...result.recipe, saved: true });
+			if (previous) {
+				reconcileCookingSessionSteps(result.recipe.id, previous.steps, result.recipe.steps);
+			}
 			refreshActiveScopes();
 			pruneEditingShoppingState();
 			const retired = countRetiredIds(customizedBefore, kitchen.shopping);
@@ -8458,6 +8694,7 @@
 			return;
 		}
 		if (pinnedButlerRecipeId === recipe.id) clearPinnedButlerRecipe();
+		clearCookingSession(recipe.id);
 		const impactedMealCount = kitchen.meals.filter((meal) => meal.recipeId === recipe.id).length;
 		const closingSelected = selectedId === recipe.id;
 		trackedRecipeScopes = trackedRecipeScopes.filter((entry) => entry !== recipe.id);
@@ -9515,7 +9752,13 @@
 		const cookUndoSnapshot = captureCookUndoSnapshot(beforeCook, kitchen, mealToComplete?.id);
 		pruneEditingShoppingState();
 		const retired = countRetiredIds(customizedBefore, kitchen.shopping);
-		cookingSteps[sessionKeyForRecipe(recipeId)] = [];
+		const cookSessionKey = sessionKeyForRecipe(recipeId);
+		const previousCookSession = cloneCookingSession(cookingSessions[cookSessionKey]);
+		const previousCookSteps = cookingSteps[cookSessionKey]
+			? [...cookingSteps[cookSessionKey]]
+			: undefined;
+		removeCookingSessionEntry(cookSessionKey);
+		cookingSteps[cookSessionKey] = [];
 		resetMealDialogState();
 		openModal('');
 		const recipe = recipesById.get(recipeId);
@@ -9527,10 +9770,14 @@
 					? selectedMealId
 					: null;
 			selectedMealServings = targetServings;
+			selectedDetailHasCustomServings = false;
+			selectedDetailNutritionMode = 'serving';
+			selectedDetailScrollTop = 0;
+			selectedDetailResumeFocusTarget = null;
 			selectedDetailTab = 'recipe';
 			selectedId = recipe.id;
 		} else {
-			openRecipeDetail(null);
+			openRecipeDetail(null, undefined, 'recipe', undefined, { skipSnapshot: true });
 		}
 		notify(
 			recipe
@@ -9543,6 +9790,18 @@
 							kitchen = restored;
 							syncTrackedScopesFromKitchen(restored);
 							pruneEditingShoppingState();
+							if (sessionKeyForRecipe(recipeId) === cookSessionKey) {
+								if (previousCookSession) {
+									setCookingSessionEntry(cookSessionKey, cloneCookingSession(previousCookSession)!);
+								} else {
+									removeCookingSessionEntry(cookSessionKey);
+								}
+								if (previousCookSteps) {
+									cookingSteps[cookSessionKey] = [...previousCookSteps];
+								} else {
+									delete cookingSteps[cookSessionKey];
+								}
+							}
 						} else {
 							notify(KITCHEN_CHANGED_MESSAGE);
 						}
@@ -12317,6 +12576,45 @@
 				</div>
 			</header>
 			<div class="main-content">
+				{#if activeCookingBarSession}{@const cookingServings = resolveCookingSessionServings(
+						activeCookingBarSession.session,
+						undefined,
+						activeCookingBarSession.recipe.servings
+					)}{@const totalSteps = activeCookingBarSession.recipe.steps.length}{@const doneSteps =
+						activeCookingBarSession.session.completedSteps.length}
+					<div
+						class="cooking-resume-bar"
+						role="region"
+						aria-label="Active cooking session"
+						in:revealMotion
+					>
+						<div class="cooking-resume-copy">
+							<span class="cooking-resume-title"
+								><strong>Cooking</strong> · {activeCookingBarSession.recipe.title}</span
+							>
+							<span class="cooking-resume-meta"
+								>{cookingServings}
+								{cookingServings === 1 ? 'serving' : 'servings'}{#if totalSteps > 0}{' '}· {doneSteps}/{totalSteps}
+									{totalSteps === 1 ? 'step' : 'steps'}{/if}</span
+							>
+						</div>
+						<div class="cooking-resume-actions">
+							<button
+								type="button"
+								class="primary cooking-resume-button"
+								onclick={() => resumeCookingSession(activeCookingBarSession!)}>Resume</button
+							><button
+								type="button"
+								class="secondary cooking-dismiss-button"
+								aria-label={prefixSafeLabel(
+									'Dismiss',
+									`active cooking session for ${normalizeLabelPart(activeCookingBarSession.recipe.title) || 'recipe'}`
+								)}
+								use:focusHandoff={{ fallback: '#kitchen-content' }}
+								onclick={() => dismissCookingSession(activeCookingBarSession!)}>Dismiss</button
+							>
+						</div>
+					</div>{/if}
 				{#if user}<SyncStatus
 						sessionExpired={householdLocked}
 						{kitchen}
@@ -13669,6 +13967,10 @@
 				{householdTags}
 				onUpdateTags={(nextTags) => updateRecipeTagsInline(selected!, nextTags)}
 				initialServings={selectedMealServings ?? selected.servings}
+				hasCustomServings={selectedDetailHasCustomServings}
+				initialNutritionMode={selectedDetailNutritionMode}
+				initialScrollTop={selectedDetailScrollTop}
+				resumeFocusTarget={selectedDetailResumeFocusTarget}
 				scheduledMeal={selectedMealDetail}
 				onreopen={selectedMeal && canReopenMeal(selectedMeal)
 					? () => reopenCookedMeal(selectedMeal!)
@@ -13681,6 +13983,13 @@
 					() => cookingSteps[cookingSessionKey] ?? [],
 					(steps) => {
 						cookingSteps[cookingSessionKey] = steps;
+						if (cookingSessions[cookingSessionKey]) {
+							setCookingSessionEntry(cookingSessionKey, {
+								...cookingSessions[cookingSessionKey],
+								completedSteps: [...steps],
+								updatedAt: Date.now()
+							});
+						}
 					}
 				}
 				close={closeRecipeDetail}
@@ -15534,6 +15843,63 @@
 	</ModalDialog>{/if}
 
 <style>
+	.cooking-resume-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		flex-wrap: nowrap;
+		padding: 8px 12px;
+		margin: 0 0 12px;
+		background: var(--wash);
+		border: 1px solid var(--line);
+		border-left: 3px solid var(--green);
+		font-size: 13px;
+	}
+	.cooking-resume-copy {
+		display: flex;
+		flex-direction: column;
+		gap: 1px;
+		min-width: 0;
+		flex: 1 1 auto;
+	}
+	.cooking-resume-title {
+		display: block;
+		min-width: 0;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		color: var(--ink);
+		font-size: 13px;
+		line-height: 1.3;
+	}
+	.cooking-resume-meta {
+		display: block;
+		min-width: 0;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		color: var(--muted);
+		font-size: 12px;
+		line-height: 1.3;
+	}
+	.cooking-resume-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		flex-shrink: 0;
+	}
+	.cooking-resume-button,
+	.cooking-dismiss-button {
+		min-width: 44px;
+		min-height: 44px;
+		padding: 0 12px;
+		font-size: 13px;
+		white-space: nowrap;
+	}
+	.cooking-dismiss-button {
+		background: var(--surface);
+	}
 	.scan-status {
 		display: flex;
 		align-items: center;

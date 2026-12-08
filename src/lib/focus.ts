@@ -315,7 +315,9 @@ export function focusTrap(node: HTMLElement, param?: FocusTrapOptions | boolean)
 			const preferred = controls.find((control) =>
 				control.hasAttribute('data-dialog-initial-focus')
 			);
-			(preferred || controls[0] || node).focus({ preventScroll: !preferred });
+			const preventScroll =
+				!preferred || preferred.getAttribute('data-dialog-initial-focus') === 'prevent-scroll';
+			(preferred || controls[0] || node).focus({ preventScroll });
 			return node.contains(document.activeElement);
 		};
 		queueMicrotask(() => {

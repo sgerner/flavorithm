@@ -533,10 +533,17 @@ export const ButlerResponseSchema = z.object({
 	commands: z.array(ButlerCommandSchema).max(50)
 });
 export type ButlerCommand = z.infer<typeof ButlerCommandSchema>;
-export type ButlerEffect = Extract<
-	ButlerCommand,
-	{ type: 'navigate' | 'recipe.open' | 'recipe.duplicate' | 'recipe.share' | 'ui' }
->;
+export type ButlerSessionClearEffect = {
+	type: 'cooking-session.clear';
+	recipeId: string;
+	reason: 'recipe.complete' | 'meal.complete' | 'recipe.delete';
+};
+export type ButlerEffect =
+	| Extract<
+			ButlerCommand,
+			{ type: 'navigate' | 'recipe.open' | 'recipe.duplicate' | 'recipe.share' | 'ui' }
+	  >
+	| ButlerSessionClearEffect;
 
 function upsert<T extends { id: string }>(items: T[], item: T): T[] {
 	return items.some((value) => value.id === item.id)
@@ -956,6 +963,11 @@ export function applyButlerCommands(
 				generatedRecipeScopeServings.delete(command.id);
 				pendingBatchRatings.delete(command.id);
 				state = deleteRecipe(state, command.id, safeNow);
+				effects.push({
+					type: 'cooking-session.clear',
+					recipeId: command.id,
+					reason: 'recipe.delete'
+				});
 				pruneExplicitDeletedShopping();
 				recordShoppingScopes(state);
 				break;
@@ -1007,6 +1019,11 @@ export function applyButlerCommands(
 					)
 				);
 				pruneExplicitDeletedShopping();
+				effects.push({
+					type: 'cooking-session.clear',
+					recipeId: command.id,
+					reason: 'recipe.complete'
+				});
 				break;
 			case 'pantry.upsert': {
 				recordShoppingScopes(state);
@@ -1138,6 +1155,13 @@ export function applyButlerCommands(
 						)
 				);
 				pruneExplicitDeletedShopping();
+				if (targetMeal?.recipeId) {
+					effects.push({
+						type: 'cooking-session.clear',
+						recipeId: targetMeal.recipeId,
+						reason: 'meal.complete'
+					});
+				}
 				break;
 			}
 			case 'shopping.upsert': {
