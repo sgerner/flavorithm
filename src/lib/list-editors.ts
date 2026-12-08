@@ -30,7 +30,7 @@ import {
 } from './kitchen-workflows.ts';
 import { MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
 import type { Ingredient, Recipe, ShoppingItem } from './types.ts';
-import { parseQuickShoppingItems } from './voice-capture.ts';
+import { parseQuickShoppingItems } from './voice-config.ts';
 
 export {
 	countRemainingShoppingItems,
