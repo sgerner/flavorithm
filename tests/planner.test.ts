@@ -12576,3 +12576,177 @@ test('shopping scope bar aligns #shopping-scope-range validation, Escape priorit
 		/data-shopping-scope-expand[\s\S]*?use:focusHandoff=\{\{[\s\S]*?target:\s*'\.shopping-scope-picker-toggle'[\s\S]*?fallback:\s*'#kitchen-content'/
 	);
 });
+
+test('reusable menus capture visible week, apply with keep/replace/guards, and undo with shopping refresh', () => {
+	const baseState = dataMod.createNewUserState();
+	const recipeA = baseState.recipes[0]!;
+	const recipeB = baseState.recipes[1]!;
+
+	const weekStart = '2026-12-07';
+	const sourceMeals = [
+		{ id: 'src-1', date: '2026-12-07', slot: 'Dinner', recipeId: recipeA.id, servings: 4 },
+		{ id: 'src-2', date: '2026-12-09', slot: 'Lunch', note: 'Leftovers' },
+		{ id: 'src-3', date: '2026-12-10', slot: 'Dinner', recipeId: recipeB.id, servings: 2 },
+		{
+			id: 'src-unsched',
+			date: '2026-12-08',
+			slot: 'Unscheduled',
+			recipeId: recipeA.id,
+			servings: 2
+		}
+	];
+
+	const captured = plannerMod.captureWeekAsMenu({
+		id: 'menu-weeknights',
+		name: '  Weeknight Favorites  ',
+		weekStart,
+		meals: sourceMeals,
+		recipes: baseState.recipes
+	});
+	assert.equal(captured.ok, true);
+	if (!captured.ok) return;
+	assert.equal(captured.menu.name, 'Weeknight Favorites');
+	assert.equal(captured.menu.days, 3);
+	assert.equal(captured.menu.items.length, 3);
+	assert.deepEqual(
+		captured.menu.items.map((item) => [item.dayOffset, item.slot, item.recipeId ?? item.note]),
+		[
+			[0, 'Dinner', recipeA.id],
+			[2, 'Lunch', 'Leftovers'],
+			[3, 'Dinner', recipeB.id]
+		]
+	);
+
+	// Save, rename, and delete menu helpers
+	const saved = plannerMod.saveMenuToState(baseState, captured.menu);
+	assert.equal(saved.ok, true);
+	if (!saved.ok) return;
+	assert.equal(saved.state.menus?.length, 1);
+
+	const renamed = plannerMod.renameMenuInState(saved.state, 'menu-weeknights', 'Fall Rotation');
+	assert.equal(renamed.ok, true);
+	if (!renamed.ok) return;
+	assert.equal(renamed.state.menus?.[0]?.name, 'Fall Rotation');
+
+	const deleted = plannerMod.deleteMenuFromState(renamed.state, 'menu-weeknights');
+	assert.equal('menus' in deleted, false);
+
+	// Apply with keep mode vs replace mode and active shopping scope refresh
+	const targetWeekStart = '2026-12-14';
+	const existingMeal = {
+		id: 'existing-mon-dinner',
+		date: '2026-12-14',
+		slot: 'Dinner',
+		recipeId: recipeB.id,
+		servings: 2
+	};
+	const stateWithExisting = workflowsMod.refreshMealPlanScopes(
+		{
+			...saved.state,
+			meals: [existingMeal],
+			shopping: [
+				{
+					id: 'seed-scope',
+					name: 'Placeholder',
+					quantity: 1,
+					unit: 'piece',
+					checked: false,
+					sourceKey: `week:${targetWeekStart}`
+				}
+			]
+		},
+		[`week:${targetWeekStart}`],
+		new Date('2026-12-08T12:00:00Z')
+	);
+
+	let idSeq = 0;
+	const keepResult = plannerMod.applyMenuToState(stateWithExisting, {
+		menu: captured.menu,
+		startDate: targetWeekStart,
+		mode: 'keep',
+		todayKey: '2026-12-08',
+		now: new Date('2026-12-08T12:00:00Z'),
+		createId: () => `applied-keep-${++idSeq}`
+	});
+	assert.equal(keepResult.ok, true);
+	if (!keepResult.ok) return;
+	assert.equal(keepResult.addedCount, 3);
+	assert.equal(keepResult.replacedCount, 0);
+	assert.equal(keepResult.state.meals.length, 4);
+	assert.ok(keepResult.state.meals.some((m) => m.id === existingMeal.id));
+
+	// Undo restores exact prior meals array and refreshes shopping scope
+	const undone = plannerMod.undoAppliedMenu(
+		keepResult.state,
+		keepResult.undoSnapshot,
+		new Date('2026-12-08T12:00:00Z')
+	);
+	assert.ok(undone);
+	assert.deepEqual(undone.meals, stateWithExisting.meals);
+
+	// Replace mode replaces colliding uncompleted slot
+	const replaceResult = plannerMod.applyMenuToState(stateWithExisting, {
+		menu: captured.menu,
+		startDate: targetWeekStart,
+		mode: 'replace',
+		todayKey: '2026-12-08',
+		now: new Date('2026-12-08T12:00:00Z'),
+		createId: () => `applied-replace-${++idSeq}`
+	});
+	assert.equal(replaceResult.ok, true);
+	if (!replaceResult.ok) return;
+	assert.equal(replaceResult.addedCount, 3);
+	assert.equal(replaceResult.replacedCount, 1);
+	assert.equal(replaceResult.state.meals.length, 3);
+	assert.equal(
+		replaceResult.state.meals.some((m) => m.id === existingMeal.id),
+		false
+	);
+
+	// Skips missing/deleted recipes while applying remaining entries
+	const stateMissingRecipe = {
+		...saved.state,
+		recipes: saved.state.recipes.filter((r) => r.id !== recipeB.id)
+	};
+	const missingResult = plannerMod.applyMenuToState(stateMissingRecipe, {
+		menu: captured.menu,
+		startDate: targetWeekStart,
+		mode: 'keep',
+		todayKey: '2026-12-08',
+		now: new Date('2026-12-08T12:00:00Z'),
+		createId: () => `applied-missing-${++idSeq}`
+	});
+	assert.equal(missingResult.ok, true);
+	if (!missingResult.ok) return;
+	assert.equal(missingResult.addedCount, 2);
+	assert.equal(missingResult.skippedMissingRecipes, 1);
+
+	// Skips past dates before todayKey unless allowPastDates is true
+	const partialPastResult = plannerMod.applyMenuToState(saved.state, {
+		menu: captured.menu,
+		startDate: '2026-12-07',
+		mode: 'keep',
+		todayKey: '2026-12-08',
+		now: new Date('2026-12-08T12:00:00Z'),
+		createId: () => `applied-past-${++idSeq}`
+	});
+	assert.equal(partialPastResult.ok, true);
+	if (!partialPastResult.ok) return;
+	assert.equal(partialPastResult.skippedPastDates, 1);
+	assert.equal(partialPastResult.addedCount, 2);
+	assert.ok(partialPastResult.state.meals.every((m) => m.date >= '2026-12-08'));
+
+	// Rejects when applying would exceed MAX_MEALS before mutating state
+	const capacityResult = plannerMod.applyMenuToState(stateWithExisting, {
+		menu: captured.menu,
+		startDate: targetWeekStart,
+		mode: 'keep',
+		todayKey: '2026-12-08',
+		createId: () => `applied-cap-${++idSeq}`,
+		maxMeals: 3
+	});
+	assert.equal(capacityResult.ok, false);
+	if (capacityResult.ok) return;
+	assert.equal(capacityResult.reason, 'capacity');
+	assert.equal(capacityResult.error, plannerMod.MEAL_STORAGE_LIMIT_MESSAGE);
+});

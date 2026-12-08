@@ -41,6 +41,7 @@ const exportRoute = await import('../src/routes/api/export/+server.ts');
 
 import type { SyncConflict } from '../src/lib/offline-sync.ts';
 import type { AppState, User } from '../src/lib/types.ts';
+import { MAX_MENUS } from '../src/lib/state-schema.ts';
 
 const hookedSyncStatusSource = injectScriptHook(
 	readRepoFile('src/lib/components/SyncStatus.svelte'),
@@ -2401,4 +2402,84 @@ test('detached recovery preview reports locally included cover binaries', async 
 	});
 	assert.equal(preview.detachedCounts.covers, 1);
 	assert.match(preview.detachedSummary ?? '', /1 cover photo/);
+});
+
+test('menus round-trip through JSON backup export and merge/replace import', async () => {
+	const base = createNewUserState();
+	const stateWithMenu = {
+		...base,
+		menus: [
+			{
+				id: 'menu-backup-1',
+				name: 'Holiday Prep',
+				days: 2,
+				items: [
+					{ dayOffset: 0, slot: 'Dinner', recipeId: base.recipes[0]!.id, servings: 4 },
+					{ dayOffset: 1, slot: 'Lunch', note: 'Leftovers' }
+				]
+			}
+		]
+	};
+	const exported = await exportKitchenArchive({ state: stateWithMenu, user: null });
+	const parsed = parseKitchenBackupJson(exported.json);
+	assert.equal(parsed.ok, true);
+	if (!parsed.ok) return;
+	assert.deepEqual(parsed.state.menus, stateWithMenu.menus);
+
+	const replaced = prepareKitchenBackupImport({
+		mode: 'replace',
+		currentState: base,
+		backupState: parsed.state
+	});
+	assert.equal(replaced.ok, true);
+	if (!replaced.ok) return;
+	assert.deepEqual(replaced.state.menus, stateWithMenu.menus);
+
+	const liveWithExisting = {
+		...base,
+		menus: [
+			{
+				id: 'menu-live-1',
+				name: 'Live Menu',
+				days: 1,
+				items: [{ dayOffset: 0, slot: 'Breakfast', note: 'Oatmeal' }]
+			}
+		]
+	};
+	const merged = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState: liveWithExisting,
+		backupState: parsed.state
+	});
+	assert.equal(merged.ok, true);
+	if (!merged.ok) return;
+	assert.deepEqual(
+		merged.state.menus?.map((m) => m.id),
+		['menu-live-1', 'menu-backup-1']
+	);
+});
+
+test('backup merge rejects unique menus beyond the saved-menu limit', () => {
+	const currentState = createNewUserState();
+	currentState.menus = Array.from({ length: MAX_MENUS }, (_, index) => ({
+		id: `live-menu-${index}`,
+		name: `Live Menu ${index}`,
+		days: 1,
+		items: [{ dayOffset: 0, slot: 'Dinner', note: 'Soup' }]
+	}));
+	const backupState = createNewUserState();
+	backupState.menus = [
+		{ id: 'backup-menu-overflow', name: 'Backup Menu', days: 1, items: [{ dayOffset: 0, slot: 'Dinner', note: 'Pasta' }] }
+	];
+
+	const prepared = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState,
+		backupState
+	});
+	assert.equal(prepared.ok, false);
+	if (!prepared.ok) {
+		assert.equal(prepared.reason, 'oversized');
+		assert.match(prepared.error, /51 saved menus.*50-menu limit/i);
+	}
 });

@@ -11,6 +11,8 @@ import type {
 	AppState,
 	Ingredient,
 	Meal,
+	MealMenu,
+	MenuEntry,
 	PantryDeduction,
 	Preferences,
 	Recipe,
@@ -300,6 +302,41 @@ const rawRetiredShoppingItemSchema = rawShoppingItemSchema.extend({
 });
 
 export const MAX_MEAL_NOTE_LENGTH = 200;
+export const MAX_MENUS = 50;
+export const MAX_MENU_ITEMS = 42;
+export const MAX_MENU_NAME_LENGTH = 100;
+
+const rawMenuEntrySchema = z
+	.object({
+		dayOffset: z.number().int().min(0).max(6),
+		slot: z.string().trim().min(1).max(100),
+		recipeId: z.string().min(1).max(100).optional(),
+		servings: z.number().int().min(1).max(10_000).optional(),
+		note: z.string().trim().min(1).max(MAX_MEAL_NOTE_LENGTH).optional()
+	})
+	.superRefine((entry, ctx) => {
+		if (!entry.recipeId && !entry.note) {
+			ctx.addIssue({
+				code: 'custom',
+				path: ['note'],
+				message: 'Menu entry requires a recipe or note.'
+			});
+		}
+		if (entry.recipeId !== undefined && entry.servings === undefined) {
+			ctx.addIssue({
+				code: 'custom',
+				path: ['servings'],
+				message: 'Recipe menu entries require whole-number servings.'
+			});
+		}
+	});
+
+const rawMenuSchema = z.object({
+	id: z.string().min(1).max(100),
+	name: z.string().trim().min(1).max(MAX_MENU_NAME_LENGTH),
+	days: z.number().int().min(1).max(7),
+	items: z.array(rawMenuEntrySchema).min(1).max(MAX_MENU_ITEMS)
+});
 
 const rawMealSchema = z
 	.object({
@@ -349,7 +386,7 @@ const rawMealSchema = z
 
 function reportDuplicateEntityIds(
 	items: ReadonlyArray<{ id: string }>,
-	collection: 'pantry' | 'recipes' | 'meals' | 'shopping',
+	collection: 'pantry' | 'recipes' | 'meals' | 'shopping' | 'menus',
 	ctx: z.RefinementCtx
 ): void {
 	const seen = new Set<string>();
@@ -380,6 +417,7 @@ export const appStateSchema = z
 				Object.values(scopes).every((entries) => Object.keys(entries).length <= 1_000)
 			)
 			.optional(),
+		menus: z.array(rawMenuSchema).max(MAX_MENUS).optional(),
 		preferences: preferencesSchema
 	})
 	.superRefine((raw, ctx) => {
@@ -387,6 +425,9 @@ export const appStateSchema = z
 		reportDuplicateEntityIds(raw.recipes, 'recipes', ctx);
 		reportDuplicateEntityIds(raw.meals, 'meals', ctx);
 		reportDuplicateEntityIds(raw.shopping, 'shopping', ctx);
+		if (raw.menus) {
+			reportDuplicateEntityIds(raw.menus, 'menus', ctx);
+		}
 	})
 	.transform((raw): AppState => {
 		const pantry: Ingredient[] = raw.pantry.map((item) => {
@@ -473,6 +514,21 @@ export const appStateSchema = z
 
 		const shopping: ShoppingItem[] = raw.shopping.map((item) => normalizeRawShoppingItem(item));
 
+		const menus: MealMenu[] | undefined = raw.menus
+			? raw.menus.map((menu) => ({
+					id: menu.id,
+					name: menu.name,
+					days: normalizeZero(menu.days),
+					items: menu.items.map((entry) => ({
+						dayOffset: normalizeZero(entry.dayOffset),
+						slot: entry.slot,
+						...(entry.recipeId !== undefined ? { recipeId: entry.recipeId } : {}),
+						...(entry.servings !== undefined ? { servings: normalizeZero(entry.servings) } : {}),
+						...(entry.note !== undefined ? { note: entry.note } : {})
+					}))
+				}))
+			: undefined;
+
 		return {
 			pantry,
 			recipes,
@@ -488,6 +544,7 @@ export const appStateSchema = z
 						)
 					}
 				: {}),
+			...(menus !== undefined ? { menus } : {}),
 			preferences: raw.preferences
 		};
 	});
@@ -639,7 +696,10 @@ function hasUniqueEntityIds(items: ReadonlyArray<{ id: string }>): boolean {
 }
 
 const ROOT_KEYS = ['pantry', 'recipes', 'meals', 'shopping', 'preferences'] as const;
-const ROOT_OPT = ['dismissedShopping'] as const;
+const ROOT_OPT = ['dismissedShopping', 'menus'] as const;
+const MENU_REQ = ['id', 'name', 'days', 'items'] as const;
+const MENU_ITEM_REQ = ['dayOffset', 'slot'] as const;
+const MENU_ITEM_OPT = ['recipeId', 'servings', 'note'] as const;
 const PANTRY_REQ = ['id', 'name', 'quantity', 'unit', 'category'] as const;
 const PANTRY_OPT = ['expires', 'sample', 'restockQuantity'] as const;
 const RECIPE_REQ = [
@@ -762,6 +822,10 @@ type _StateSchemaKeyParity = [
 	AssertTrue<AssertExactKeys<OptionalKeysOf<PantryDeduction>, (typeof EMPTY_KEYS)[number]>>,
 	AssertTrue<AssertExactKeys<RequiredKeysOf<ShoppingItem>, (typeof SHOPPING_REQ)[number]>>,
 	AssertTrue<AssertExactKeys<OptionalKeysOf<ShoppingItem>, (typeof SHOPPING_OPT)[number]>>,
+	AssertTrue<AssertExactKeys<RequiredKeysOf<MealMenu>, (typeof MENU_REQ)[number]>>,
+	AssertTrue<AssertExactKeys<OptionalKeysOf<MealMenu>, (typeof EMPTY_KEYS)[number]>>,
+	AssertTrue<AssertExactKeys<RequiredKeysOf<MenuEntry>, (typeof MENU_ITEM_REQ)[number]>>,
+	AssertTrue<AssertExactKeys<OptionalKeysOf<MenuEntry>, (typeof MENU_ITEM_OPT)[number]>>,
 	AssertTrue<AssertExactKeys<RequiredKeysOf<Preferences>, (typeof PREFS_REQ)[number]>>,
 	AssertTrue<AssertExactKeys<OptionalKeysOf<Preferences>, (typeof PREFS_OPT)[number]>>,
 	AssertTrue<
@@ -1022,6 +1086,45 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 	}
 	if (!hasUniqueEntityIds(value.shopping as ReadonlyArray<{ id: string }>)) return false;
 
+	if (value.menus !== undefined) {
+		if (!Array.isArray(value.menus) || value.menus.length > MAX_MENUS) return false;
+		for (let i = 0; i < value.menus.length; i += 1) {
+			const menu = value.menus[i];
+			if (
+				!isPlainObject(menu) ||
+				!hasExactOptionalKeys(menu, MENU_REQ, EMPTY_KEYS, cleanProto) ||
+				!isBoundedString(menu.id, 1, 100) ||
+				!isAlreadyTrimmedString(menu.name, 1, MAX_MENU_NAME_LENGTH) ||
+				!isCanonicalNumber(menu.days, 1, 7) ||
+				!Number.isInteger(menu.days) ||
+				!Array.isArray(menu.items) ||
+				menu.items.length < 1 ||
+				menu.items.length > MAX_MENU_ITEMS
+			) {
+				return false;
+			}
+			for (let j = 0; j < menu.items.length; j += 1) {
+				const entry = menu.items[j];
+				if (
+					!isPlainObject(entry) ||
+					!hasExactOptionalKeys(entry, MENU_ITEM_REQ, MENU_ITEM_OPT, cleanProto) ||
+					!isCanonicalNumber(entry.dayOffset, 0, 6) ||
+					!Number.isInteger(entry.dayOffset) ||
+					!isAlreadyTrimmedString(entry.slot, 1, 100) ||
+					(entry.recipeId === undefined && entry.note === undefined) ||
+					(entry.recipeId !== undefined && !isBoundedString(entry.recipeId, 1, 100)) ||
+					(entry.recipeId !== undefined && entry.servings === undefined) ||
+					(entry.servings !== undefined &&
+						(!isCanonicalNumber(entry.servings, 1, 10_000) || !Number.isInteger(entry.servings))) ||
+					(entry.note !== undefined && !isAlreadyTrimmedString(entry.note, 1, MAX_MEAL_NOTE_LENGTH))
+				) {
+					return false;
+				}
+			}
+		}
+		if (!hasUniqueEntityIds(value.menus as ReadonlyArray<{ id: string }>)) return false;
+	}
+
 	const prefs = value.preferences;
 	if (
 		!isPlainObject(prefs) ||
@@ -1224,6 +1327,22 @@ function cloneNormalizedState(state: AppState): AppState {
 							{ ...entries }
 						])
 					)
+				}
+			: {}),
+		...(state.menus !== undefined
+			? {
+					menus: state.menus.map((menu) => ({
+						id: menu.id,
+						name: menu.name,
+						days: menu.days,
+						items: menu.items.map((entry) => ({
+							dayOffset: entry.dayOffset,
+							slot: entry.slot,
+							...(entry.recipeId !== undefined ? { recipeId: entry.recipeId } : {}),
+							...(entry.servings !== undefined ? { servings: entry.servings } : {}),
+							...(entry.note !== undefined ? { note: entry.note } : {})
+						}))
+					}))
 				}
 			: {}),
 		preferences: {
