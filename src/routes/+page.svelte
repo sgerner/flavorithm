@@ -2522,6 +2522,7 @@
 	let plannedCookMealId = $state('');
 	let plannedCookMealDate = $state('');
 	let plannedCookMealSlot = $state('');
+	let plannedCookMealNote = $state('');
 	let completeTodaysPlan = $state(false);
 	let deductPantry = $state(false);
 	let leftoverServings = $state<number | null>(0);
@@ -7885,6 +7886,7 @@
 			? formatCompletedDate(selectedMeal.completedAt, cookedBadgeFormatter, '')
 			: '';
 		const reopenable = canReopenMeal(selectedMeal);
+		const note = selectedMeal.note?.trim() || undefined;
 		return {
 			label: formatScheduledMealContext(
 				selectedMeal.date,
@@ -7892,6 +7894,7 @@
 				selectedMeal.servings,
 				dateKey(currentCalendarNow())
 			),
+			note,
 			cookedLabel: selectedMeal.completedAt
 				? cookedDate
 					? `Cooked ${cookedDate}`
@@ -8417,6 +8420,7 @@
 					plannedCookMealId = '';
 					plannedCookMealDate = '';
 					plannedCookMealSlot = '';
+					plannedCookMealNote = '';
 					completeTodaysPlan = false;
 				}
 				if (cleanup.clearEditingMeal) editingMealId = '';
@@ -9401,6 +9405,7 @@
 		plannedCookMealId = '';
 		plannedCookMealDate = '';
 		plannedCookMealSlot = '';
+		plannedCookMealNote = '';
 		completeTodaysPlan = false;
 		deductPantry = false;
 		leftoverServings = 0;
@@ -10734,6 +10739,7 @@
 		plannedCookMealId = plannedMeal?.id ?? '';
 		plannedCookMealDate = plannedMeal?.date ?? '';
 		plannedCookMealSlot = plannedMeal?.slot ?? '';
+		plannedCookMealNote = plannedMeal?.note?.trim() ?? '';
 		completeTodaysPlan = Boolean(plannedMeal);
 		deductPantry = false;
 		leftoverServings = 0;
@@ -17650,6 +17656,17 @@
 							cookTodayKey
 						)
 					: ''}
+			{@const plannedCookMeal =
+				!cookingMeal && plannedCookMealId
+					? kitchen.meals.find((meal) => meal.id === plannedCookMealId)
+					: undefined}
+			{@const cookScheduledNote = cookingMeal
+				? (cookingMeal.note?.trim() ?? '')
+				: completeTodaysPlan
+					? plannedCookMeal
+						? (plannedCookMeal.note?.trim() ?? '')
+						: plannedCookMealNote.trim()
+					: ''}
 			{@const plannedCookOptionLabel = formatPlannedCookOptionLabel(
 				plannedCookMealSlot,
 				plannedCookMealDate,
@@ -17659,6 +17676,9 @@
 			<p class="muted">{cookingRecipe?.title}</p>
 			{#if cookScheduledContext}<p class="muted cook-scheduled-context">
 					{cookScheduledContext}
+				</p>{/if}
+			{#if cookScheduledContext && cookScheduledNote}<p class="cook-scheduled-note">
+					{cookScheduledNote}
 				</p>{/if}
 			<form novalidate bind:this={dialogFormEl} onsubmit={markMealCooked}>
 				<FormField
@@ -18538,6 +18558,17 @@
 	.cook-scheduled-context {
 		margin: -10px 0 18px;
 		font-size: 13px;
+	}
+	.cook-scheduled-context:has(+ .cook-scheduled-note) {
+		margin-bottom: 6px;
+	}
+	.cook-scheduled-note {
+		margin: 0 0 18px;
+		font-size: 13px;
+		line-height: 1.45;
+		color: var(--ink);
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 	.cook-option {
 		display: flex;
