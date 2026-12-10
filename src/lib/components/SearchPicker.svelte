@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { tick } from 'svelte';
-	import { Search, Check, ChevronDown } from '@lucide/svelte';
+	import { BookOpen, Search, Check, ChevronDown, Trash2 } from '@lucide/svelte';
 	import { revealMotion } from '#lib/motion.ts';
 	import { fieldAria } from '#lib/form-validation.ts';
 	import {
@@ -27,13 +27,16 @@
 		disabled = false,
 		compact = false,
 		queryMode = false,
+		icon = 'search',
+		selectedPrefix = '',
 		emptyMessage = 'No matches. Try another provider or model name.',
 		describedBy,
 		error = '',
 		errorId: externalErrorId,
 		invalid = false,
 		alert = false,
-		onselect
+		onselect,
+		onremove
 	}: {
 		id?: string;
 		label: string;
@@ -44,6 +47,8 @@
 		disabled?: boolean;
 		compact?: boolean;
 		queryMode?: boolean;
+		icon?: 'search' | 'book';
+		selectedPrefix?: string;
 		emptyMessage?: string;
 		describedBy?: string;
 		error?: string;
@@ -51,10 +56,12 @@
 		invalid?: boolean;
 		alert?: boolean;
 		onselect: (id: string) => void;
+		onremove?: (id: string) => void;
 	} = $props();
 	const fallbackId = $props.id();
 	let id = $derived(propId || fallbackId);
 	let hasError = $derived(Boolean(error.trim()));
+	let hasRemoveHandler = $derived(Boolean(onremove));
 	let aria = $derived(
 		fieldAria(id, {
 			helpIds: [describedBy],
@@ -108,6 +115,21 @@
 			else open = true;
 			return;
 		}
+		if (
+			(event.key === 'Delete' || (event.key === 'Backspace' && (!filtering || !query))) &&
+			open &&
+			hasRemoveHandler &&
+			active >= 0 &&
+			visible[active]?.removable &&
+			!visible[active]?.disabled
+		) {
+			event.preventDefault();
+			const targetId = visible[active].id;
+			const nextCount = visible.length - 1;
+			onremove?.(targetId);
+			active = nextCount > 0 ? Math.min(active, nextCount - 1) : -1;
+			return;
+		}
 		if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
 		event.preventDefault();
 		open = true;
@@ -123,7 +145,10 @@
 <div class="search-picker" class:compact>
 	<label id={aria.labelId} for={aria.id} class:visually-hidden={compact}>{label}</label>
 	<div class="search-control" class:open class:invalid={aria.invalid}>
-		<Search size={18} aria-hidden="true" />
+		{#if icon === 'book'}<BookOpen size={16} aria-hidden="true" />{:else}<Search
+				size={18}
+				aria-hidden="true"
+			/>{/if}
 		<input
 			bind:this={inputEl}
 			{...aria.props}
@@ -132,7 +157,15 @@
 			aria-expanded={open && !disabled}
 			aria-controls={open && !disabled ? `${id}-list` : undefined}
 			aria-activedescendant={activeOptionId(id, open, disabled, visible, active)}
-			value={resolvePickerValue({ options, value, fallback, query, filtering, queryMode })}
+			value={resolvePickerValue({
+				options,
+				value,
+				fallback,
+				query,
+				filtering,
+				queryMode,
+				selectedPrefix
+			})}
 			placeholder={resolvePickerPlaceholder({ placeholder, options, value, fallback, queryMode })}
 			{disabled}
 			autocomplete="off"
@@ -177,23 +210,56 @@
 			>
 				{#each visible as option, index (option.id)}
 					{@const isSelected = option.selected ?? value === option.id}
-					<button
-						type="button"
-						id={`${id}-option-${index}`}
-						role="option"
-						aria-selected={isSelected}
-						aria-disabled={option.disabled || undefined}
-						tabindex="-1"
-						class:highlighted={active === index}
-						class:unavailable={option.disabled}
-						onpointerdown={(event) => event.preventDefault()}
-						onclick={() => choose(option)}
-					>
-						<span
-							><b>{option.label}</b>{#if option.detail}<small>{option.detail}</small>{/if}</span
+					{#if hasRemoveHandler && option.removable}
+						<div class="picker-option-row" class:highlighted={active === index}>
+							<button
+								type="button"
+								id={`${id}-option-${index}`}
+								role="option"
+								aria-selected={isSelected}
+								aria-disabled={option.disabled || undefined}
+								tabindex="-1"
+								class="picker-option-select"
+								class:highlighted={active === index}
+								class:unavailable={option.disabled}
+								onpointerdown={(event) => event.preventDefault()}
+								onclick={() => choose(option)}
+							>
+								<span
+									><b>{option.label}</b>{#if option.detail}<small>{option.detail}</small>{/if}</span
+								>
+								{#if isSelected}<Check size={17} aria-hidden="true" />{/if}
+							</button>
+							<button
+								type="button"
+								class="picker-option-remove"
+								tabindex="-1"
+								aria-label={option.removeLabel || `Remove ${option.label}`}
+								onpointerdown={(event) => event.preventDefault()}
+								onclick={() => onremove?.(option.id)}
+							>
+								<Trash2 size={15} aria-hidden="true" />
+							</button>
+						</div>
+					{:else}
+						<button
+							type="button"
+							id={`${id}-option-${index}`}
+							role="option"
+							aria-selected={isSelected}
+							aria-disabled={option.disabled || undefined}
+							tabindex="-1"
+							class:highlighted={active === index}
+							class:unavailable={option.disabled}
+							onpointerdown={(event) => event.preventDefault()}
+							onclick={() => choose(option)}
 						>
-						{#if isSelected}<Check size={17} aria-hidden="true" />{/if}
-					</button>
+							<span
+								><b>{option.label}</b>{#if option.detail}<small>{option.detail}</small>{/if}</span
+							>
+							{#if isSelected}<Check size={17} aria-hidden="true" />{/if}
+						</button>
+					{/if}
 				{/each}
 			</div>
 			{#if !matches.length}<p role="status">{emptyMessage}</p>
@@ -348,6 +414,35 @@
 	}
 	button:last-child {
 		border-bottom: 0;
+	}
+	.picker-option-row {
+		display: flex;
+		align-items: stretch;
+		border-bottom: 1px solid var(--line);
+	}
+	.picker-option-row:last-child {
+		border-bottom: 0;
+	}
+	.picker-option-row .picker-option-select {
+		flex: 1 1 auto;
+		min-width: 0;
+		border-bottom: 0;
+	}
+	.picker-option-remove {
+		flex: 0 0 auto;
+		width: 44px;
+		min-width: 44px;
+		min-height: 44px;
+		padding: 0;
+		justify-content: center;
+		border-bottom: 0;
+		border-left: 1px solid var(--line);
+		color: var(--muted);
+		background: transparent;
+	}
+	.picker-option-remove:hover {
+		background: var(--wash);
+		color: var(--ink);
 	}
 	button:hover,
 	button[aria-selected='true'] {

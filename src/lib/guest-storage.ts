@@ -4,7 +4,12 @@ import { createInitialState, defaultPreferences, themes } from './data.ts';
 import { backfillSampleData } from './kitchen-workflows.ts';
 import { readPendingJournal } from './offline-sync.ts';
 import { COVER_PATH, MAX_RECIPES } from './domain.ts';
-import { isHttpsUrl, MAX_RECIPE_SOURCE_URL_LENGTH, normalizePinnedTags } from './recipe-draft.ts';
+import {
+	isHttpsUrl,
+	MAX_RECIPE_SOURCE_URL_LENGTH,
+	normalizePinnedTags,
+	normalizeSavedRecipeFilters
+} from './recipe-draft.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -661,6 +666,7 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 				.slice(0, 8)
 		: undefined;
 	const pinnedTags = normalizePinnedTags(value.pinnedTags);
+	const savedFilters = normalizeSavedRecipeFilters(value.savedFilters);
 	const onboardingStatus =
 		value.onboardingStatus === 'completed' || value.onboardingStatus === 'skipped'
 			? value.onboardingStatus
@@ -723,6 +729,7 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 		complexity,
 		...(cuisines !== undefined ? { cuisines } : {}),
 		...(pinnedTags !== undefined ? { pinnedTags } : {}),
+		...(savedFilters !== undefined ? { savedFilters } : {}),
 		...(onboardingStatus !== undefined ? { onboardingStatus } : {}),
 		theme,
 		dark,

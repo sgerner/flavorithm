@@ -403,7 +403,15 @@ test('SearchPicker.svelte selects resolved input after single-value pick and Esc
 			filtering,
 			query,
 			active,
-			resolvedValue: resolvePickerValue({ options, value, fallback, query, filtering, queryMode }),
+			resolvedValue: resolvePickerValue({
+				options,
+				value,
+				fallback,
+				query,
+				filtering,
+				queryMode,
+				selectedPrefix
+			}),
 			resolvedPlaceholder: resolvePickerPlaceholder({ placeholder, options, value, fallback, queryMode })
 		})
 	});\n</script>`;
@@ -547,6 +555,50 @@ test('SearchPicker.svelte selects resolved input after single-value pick and Esc
 		await new Promise((resolve) => setImmediate(resolve));
 		assert.equal(selectCount, 0, 'queryMode does not call select() after picking');
 		assert.equal(mockInput.value, '', 'queryMode clears transient DOM input value after picking');
+
+		// 3. selectedPrefix and keyboard Delete removal for Cookbooks picker
+		assert.equal(
+			resolvePickerValue({
+				options: [{ id: 'sf-1', label: 'Weeknight 30m', removable: true }],
+				value: 'sf-1',
+				selectedPrefix: 'Cookbooks: '
+			}),
+			'Cookbooks: Weeknight 30m'
+		);
+		const removedIds: string[] = [];
+		let cookbookOpts: PickerOption[] = [
+			{ id: 'sf-1', label: 'Weeknight 30m', detail: '6 recipes', removable: true },
+			{ id: 'sf-2', label: 'High protein vegetarian', detail: '4 recipes', removable: true }
+		];
+		const cookbookApi = mountPicker({
+			label: 'Cookbooks',
+			placeholder: 'Cookbooks',
+			icon: 'book',
+			selectedPrefix: 'Cookbooks: ',
+			get options() {
+				return cookbookOpts;
+			},
+			value: 'sf-1',
+			onselect: () => {},
+			onremove: (id: string) => {
+				removedIds.push(id);
+				cookbookOpts = cookbookOpts.filter((item) => item.id !== id);
+			}
+		});
+		assert.equal(cookbookApi.getState().resolvedValue, 'Cookbooks: Weeknight 30m');
+		cookbookApi.focusInput(mockInput);
+		(svelteInternalClient as any).flush();
+		await cookbookApi.keyboard({
+			key: 'ArrowDown',
+			preventDefault: () => {},
+			stopPropagation: () => {}
+		});
+		await cookbookApi.keyboard({
+			key: 'Delete',
+			preventDefault: () => {},
+			stopPropagation: () => {}
+		});
+		assert.deepEqual(removedIds, ['sf-1']);
 	} finally {
 		for (const dispose of disposes) dispose();
 	}

@@ -88,6 +88,19 @@ export type ShoppingItem = {
 	restockUnit?: string;
 	restockSample?: boolean;
 };
+export type SavedRecipeFilter = {
+	id: string;
+	name: string;
+	query?: string;
+	tags?: string[];
+	cuisine?: string;
+	ratingFilter?: 'any' | 'unrated' | '3+' | '4+' | '5';
+	maxTime?: 15 | 30 | 45 | 60 | 120 | null;
+	pantryOnly?: boolean;
+	presets?: Array<'Plant-powered' | 'Comfort food' | 'High protein'>;
+	cookStatus?: 'all' | 'cooked' | 'never-cooked';
+	hideConflictingRecipes?: boolean;
+};
 export type Preferences = {
 	diet: string;
 	allergies: string;
@@ -95,6 +108,7 @@ export type Preferences = {
 	complexity: string;
 	cuisines?: string[];
 	pinnedTags?: string[];
+	savedFilters?: SavedRecipeFilter[];
 	onboardingStatus?: 'completed' | 'skipped';
 	theme: string;
 	dark: boolean;

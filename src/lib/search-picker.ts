@@ -6,6 +6,8 @@ export type PickerOption = {
 	disabled?: boolean;
 	searchOnly?: boolean;
 	selected?: boolean;
+	removable?: boolean;
+	removeLabel?: string;
 };
 
 export type PickerState = {
@@ -49,7 +51,8 @@ export function resolvePickerValue({
 	fallback = '',
 	query = '',
 	filtering = false,
-	queryMode = false
+	queryMode = false,
+	selectedPrefix = ''
 }: {
 	options: PickerOption[];
 	value?: string;
@@ -57,10 +60,12 @@ export function resolvePickerValue({
 	query?: string;
 	filtering?: boolean;
 	queryMode?: boolean;
+	selectedPrefix?: string;
 }): string {
 	if (filtering) return query;
 	if (queryMode || !value) return '';
-	return options.find((option) => option.id === value)?.label || fallback;
+	const resolved = options.find((option) => option.id === value)?.label || fallback;
+	return resolved && selectedPrefix ? `${selectedPrefix}${resolved}` : resolved;
 }
 
 export function resolvePickerPlaceholder({
