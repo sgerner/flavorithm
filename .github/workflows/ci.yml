@@ -439,3 +439,7 @@ jobs:
           grep -Fq 'compose -p flavorithm -f /app/compose.yml -f /app/deploy/skynet/compose.override.yml config --quiet' "$work_dir/mock-state/docker.log"
           grep -Fq 'compose -p flavorithm -f /app/compose.yml -f /app/deploy/skynet/compose.override.yml build --pull flavorithm' "$work_dir/mock-state/docker.log"
           grep -Fq 'compose -p flavorithm -f /app/compose.yml -f /app/deploy/skynet/compose.override.yml up -d --no-deps flavorithm' "$work_dir/mock-state/docker.log"
+      - name: Run headless browser verification suite
+        run: npm run test:browser
+      - name: Run headless voice browser verification suite
+        run: npm run test:voice-browser
