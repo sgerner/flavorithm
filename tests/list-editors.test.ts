@@ -273,11 +273,19 @@ test('ShoppingView SSR renders text fraction quantity input, Cancel button, and 
 			},
 			voiceBusy: false,
 			commitInlineEdits: () => {},
-			notify: () => {},
 			onExportList: () => {},
 			onDictateShopping: () => {},
 			onMovePurchasedToPantry: () => {},
-			onBrowseRecipes: () => {}
+			onBrowseRecipes: () => {},
+			onAddQuickItem: () => {},
+			onRemoveItem: () => {},
+			onStartEdit: () => {},
+			onFinishEdit: () => {},
+			onCancelEdit: () => {},
+			onStartEditNote: () => {},
+			onFinishEditNote: () => {},
+			onClearNote: () => {},
+			onCancelEditNote: () => {}
 		}
 	}).body;
 
@@ -356,15 +364,22 @@ test('PantryView SSR renders inline name input, search-clear button, and scrolla
 			scanBusy: false,
 			busy: false,
 			voiceBusy: false,
-			commitInlineEdits: () => {},
 			onAddIngredients: () => {},
 			onRestock: () => {},
+			onRemoveItem: () => {},
+			onClearDepleted: () => {},
+			onResetFilters: () => {},
 			onFreshKitchen: () => {},
 			onScanClick: () => {},
 			onDictate: () => {},
 			onCancelScan: () => {},
 			onUseFirst: () => {},
-			onCookFromPantry: () => {}
+			onCookFromPantry: () => {},
+			onStartEdit: () => {},
+			onSaveEdit: () => {},
+			onCancelEdit: () => {},
+			onAdjustQuantity: () => {},
+			onToggleStock: () => {}
 		}
 	}).body;
 
@@ -376,15 +391,22 @@ test('PantryView SSR renders inline name input, search-clear button, and scrolla
 			scanBusy: false,
 			busy: false,
 			voiceBusy: false,
-			commitInlineEdits: () => {},
 			onAddIngredients: () => {},
 			onRestock: () => {},
+			onRemoveItem: () => {},
+			onClearDepleted: () => {},
+			onResetFilters: () => {},
 			onFreshKitchen: () => {},
 			onScanClick: () => {},
 			onDictate: () => {},
 			onCancelScan: () => {},
 			onUseFirst: () => {},
-			onCookFromPantry: () => {}
+			onCookFromPantry: () => {},
+			onStartEdit: () => {},
+			onSaveEdit: () => {},
+			onCancelEdit: () => {},
+			onAdjustQuantity: () => {},
+			onToggleStock: () => {}
 		}
 	}).body;
 
@@ -424,15 +446,22 @@ test('PantryView SSR renders inline name input, search-clear button, and scrolla
 			scanBusy: false,
 			busy: false,
 			voiceBusy: false,
-			commitInlineEdits: () => {},
 			onAddIngredients: () => {},
 			onRestock: () => {},
+			onRemoveItem: () => {},
+			onClearDepleted: () => {},
+			onResetFilters: () => {},
 			onFreshKitchen: () => {},
 			onScanClick: () => {},
 			onDictate: () => {},
 			onCancelScan: () => {},
 			onUseFirst: () => {},
-			onCookFromPantry: () => {}
+			onCookFromPantry: () => {},
+			onStartEdit: () => {},
+			onSaveEdit: () => {},
+			onCancelEdit: () => {},
+			onAdjustQuantity: () => {},
+			onToggleStock: () => {}
 		}
 	}).body;
 	assert.match(errorHtml, /id="pantry-name-beans-1"[^>]*aria-invalid="true"/);
@@ -804,11 +833,19 @@ test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selec
 			shoppingSort: 'unpurchased-first',
 			voiceBusy: false,
 			commitInlineEdits: () => {},
-			notify: () => {},
 			onExportList: () => {},
 			onDictateShopping: () => {},
 			onMovePurchasedToPantry: () => {},
-			onBrowseRecipes: () => {}
+			onBrowseRecipes: () => {},
+			onAddQuickItem: () => {},
+			onRemoveItem: () => {},
+			onStartEdit: () => {},
+			onFinishEdit: () => {},
+			onCancelEdit: () => {},
+			onStartEditNote: () => {},
+			onFinishEditNote: () => {},
+			onClearNote: () => {},
+			onCancelEditNote: () => {}
 		}
 	}).body;
 
@@ -836,11 +873,19 @@ test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selec
 			shoppingQuery: 'saffron',
 			voiceBusy: false,
 			commitInlineEdits: () => {},
-			notify: () => {},
 			onExportList: () => {},
 			onDictateShopping: () => {},
 			onMovePurchasedToPantry: () => {},
-			onBrowseRecipes: () => {}
+			onBrowseRecipes: () => {},
+			onAddQuickItem: () => {},
+			onRemoveItem: () => {},
+			onStartEdit: () => {},
+			onFinishEdit: () => {},
+			onCancelEdit: () => {},
+			onStartEditNote: () => {},
+			onFinishEditNote: () => {},
+			onClearNote: () => {},
+			onCancelEditNote: () => {}
 		}
 	}).body;
 
@@ -872,11 +917,19 @@ test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selec
 			},
 			voiceBusy: false,
 			commitInlineEdits: () => {},
-			notify: () => {},
 			onExportList: () => {},
 			onDictateShopping: () => {},
 			onMovePurchasedToPantry: () => {},
-			onBrowseRecipes: () => {}
+			onBrowseRecipes: () => {},
+			onAddQuickItem: () => {},
+			onRemoveItem: () => {},
+			onStartEdit: () => {},
+			onFinishEdit: () => {},
+			onCancelEdit: () => {},
+			onStartEditNote: () => {},
+			onFinishEditNote: () => {},
+			onClearNote: () => {},
+			onCancelEditNote: () => {}
 		}
 	}).body;
 
@@ -920,11 +973,19 @@ test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selec
 			recentlyAddedShoppingIds: ['basil-1'],
 			voiceBusy: false,
 			commitInlineEdits: () => {},
-			notify: () => {},
 			onExportList: () => {},
 			onDictateShopping: () => {},
 			onMovePurchasedToPantry: () => {},
-			onBrowseRecipes: () => {}
+			onBrowseRecipes: () => {},
+			onAddQuickItem: () => {},
+			onRemoveItem: () => {},
+			onStartEdit: () => {},
+			onFinishEdit: () => {},
+			onCancelEdit: () => {},
+			onStartEditNote: () => {},
+			onFinishEditNote: () => {},
+			onClearNote: () => {},
+			onCancelEditNote: () => {}
 		}
 	}).body;
 
@@ -943,11 +1004,19 @@ test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selec
 			shoppingQuery: '',
 			voiceBusy: false,
 			commitInlineEdits: () => {},
-			notify: () => {},
 			onExportList: () => {},
 			onDictateShopping: () => {},
 			onMovePurchasedToPantry: () => {},
-			onBrowseRecipes: () => {}
+			onBrowseRecipes: () => {},
+			onAddQuickItem: () => {},
+			onRemoveItem: () => {},
+			onStartEdit: () => {},
+			onFinishEdit: () => {},
+			onCancelEdit: () => {},
+			onStartEditNote: () => {},
+			onFinishEditNote: () => {},
+			onClearNote: () => {},
+			onCancelEditNote: () => {}
 		}
 	}).body;
 
@@ -1146,15 +1215,22 @@ test('pantryFocusSelectors supports dec, inc, and stock-toggle and PantryView SS
 			scanBusy: false,
 			busy: false,
 			voiceBusy: false,
-			commitInlineEdits: () => {},
 			onAddIngredients: () => {},
 			onRestock: () => {},
+			onRemoveItem: () => {},
+			onClearDepleted: () => {},
+			onResetFilters: () => {},
 			onFreshKitchen: () => {},
 			onScanClick: () => {},
 			onDictate: () => {},
 			onCancelScan: () => {},
 			onUseFirst: () => {},
-			onCookFromPantry: () => {}
+			onCookFromPantry: () => {},
+			onStartEdit: () => {},
+			onSaveEdit: () => {},
+			onCancelEdit: () => {},
+			onAdjustQuantity: () => {},
+			onToggleStock: () => {}
 		}
 	}).body;
 
