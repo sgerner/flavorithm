@@ -1489,6 +1489,13 @@ span.cuisine-badge {
 	margin-left: auto;
 	font-size: 14px;
 }
+.recipe-meta .pantry-match.ready {
+	color: var(--green);
+	font-weight: 500;
+}
+.recipe-meta .pantry-match.partial {
+	color: var(--muted);
+}
 .browse-link {
 	display: flex;
 	margin: 32px auto 0;

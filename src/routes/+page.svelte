@@ -232,8 +232,11 @@
 	import {
 		buildShoppingList,
 		formatRecipeQuantity,
+		matchesPantryReadiness,
 		parseIngredientBatch,
-		preferenceSummary
+		preferenceSummary,
+		type PantryReadinessFilter,
+		type RecipePantryMatch
 	} from '#lib/domain.ts';
 	import {
 		activeMealPlanScopes,
@@ -397,8 +400,10 @@
 		measureFilterTabsOverflow,
 		normalizeRecipeFacetKey,
 		normalizeRecipeTagLabel,
+		formatPantryReadinessLabel,
 		normalizeRecipeTagMatchKey,
 		observeFilterTabsOverflow,
+		PANTRY_READINESS_OPTIONS,
 		QUICK_AND_EASY_FILTER,
 		QUICK_AND_EASY_MAX_TIME,
 		rateRecipeById,
@@ -903,6 +908,7 @@
 	let ratingFilter = $state<RecipeRatingFilter>('any');
 	let maxTime = $state<CookingTimeOption | null>(null);
 	let pantryOnly = $state(false);
+	let pantryReadiness = $state<PantryReadinessFilter>('any');
 	let selectedPresets = $state<RecipePresetFilter[]>([]);
 	let priorityPantryIds = $state<string[]>([]);
 	let query = $state('');
@@ -942,6 +948,7 @@
 			ratingFilter,
 			maxTime,
 			pantryOnly,
+			pantryReadiness,
 			presets: selectedPresets,
 			cookStatus
 		})
@@ -1002,6 +1009,7 @@
 		ratingFilter = next.ratingFilter ?? 'any';
 		maxTime = next.maxTime ?? null;
 		pantryOnly = Boolean(next.pantryOnly);
+		pantryReadiness = next.pantryReadiness ?? 'any';
 		selectedPresets = [...(next.presets ?? [])];
 		cookStatus = next.cookStatus ?? 'all';
 	}
@@ -1013,6 +1021,7 @@
 		lastActivePill = DEFAULT_RECIPE_FILTER;
 		priorityPantryIds = [];
 		pantryOnly = false;
+		pantryReadiness = 'any';
 		maxTime = null;
 		selectedPresets = [];
 		cookStatus = 'all';
@@ -1024,7 +1033,10 @@
 		lastActivePill = nextActive ? PANTRY_FILTER : DEFAULT_RECIPE_FILTER;
 		pantryOnly = nextActive;
 		if (filter === PANTRY_FILTER) filter = DEFAULT_RECIPE_FILTER;
-		if (!nextActive) priorityPantryIds = [];
+		if (!nextActive) {
+			priorityPantryIds = [];
+			pantryReadiness = 'any';
+		}
 		announceRecipeFilter(false);
 	}
 	function toggleQuickAndEasyFilter() {
@@ -1045,8 +1057,18 @@
 	}
 	function clearPantryFilter() {
 		pantryOnly = false;
+		pantryReadiness = 'any';
 		if (filter === PANTRY_FILTER) filter = DEFAULT_RECIPE_FILTER;
 		priorityPantryIds = [];
+		announceRecipeFilter(false);
+	}
+	function setPantryReadiness(next: PantryReadinessFilter) {
+		if (pantryReadiness === next) return;
+		pantryReadiness = next;
+		announceRecipeFilter(false);
+	}
+	function clearPantryReadinessFilter() {
+		pantryReadiness = 'any';
 		announceRecipeFilter(false);
 	}
 	function clearMaxTimeFilter() {
@@ -1090,6 +1112,7 @@
 				ratingFilter,
 				maxTime,
 				pantryOnly,
+				pantryReadiness,
 				presets: selectedPresets,
 				cookStatus
 			},
@@ -1116,6 +1139,7 @@
 		ratingFilter = next.state.ratingFilter;
 		maxTime = next.state.maxTime;
 		pantryOnly = next.state.pantryOnly;
+		pantryReadiness = next.state.pantryReadiness;
 		selectedPresets = next.state.presets;
 		cookStatus = next.state.cookStatus ?? 'all';
 		if (closingDetail) {
@@ -3079,6 +3103,23 @@
 			? indexUsablePantry(activePriorityPantry, currentCalendarNow())
 			: usablePantryIndex
 	);
+	let usablePantryMatches = $derived.by(() => {
+		const now = currentCalendarNow();
+		const matches = new Map<string, RecipePantryMatch>();
+		for (const recipe of kitchen.recipes) {
+			matches.set(recipe.id, matchRecipePantry(recipe, usablePantryIndex, now));
+		}
+		return matches;
+	});
+	let priorityPantryMatches = $derived.by(() => {
+		if (!activePriorityPantry.length) return usablePantryMatches;
+		const now = currentCalendarNow();
+		const matches = new Map<string, RecipePantryMatch>();
+		for (const recipe of kitchen.recipes) {
+			matches.set(recipe.id, matchRecipePantry(recipe, pantryMatchIndex, now));
+		}
+		return matches;
+	});
 	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
 	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
 	let recipeCookHistory = $derived(buildRecipeCookHistoryIndex(kitchen.meals));
@@ -3127,10 +3168,26 @@
 	let facetScopedRecipes = $derived.by(() => {
 		if (!isPantryFilterActive) return nonFacetMatched;
 		if (!pantryMatchIndex.size) return [];
-		const now = currentCalendarNow();
-		return nonFacetMatched.filter(
-			(recipe) => matchRecipePantry(recipe, pantryMatchIndex, now).available > 0
-		);
+		return nonFacetMatched.filter((recipe) => {
+			const targetMatch = priorityPantryMatches.get(recipe.id);
+			if (!targetMatch || targetMatch.available <= 0) return false;
+			const pantryMatch = usablePantryMatches.get(recipe.id);
+			return Boolean(pantryMatch && matchesPantryReadiness(pantryMatch, pantryReadiness));
+		});
+	});
+	let pantryReadinessCounts = $derived.by(() => {
+		const counts: Record<PantryReadinessFilter, number> = { ready: 0, almost: 0, any: 0 };
+		if (!isPantryFilterActive || !pantryMatchIndex.size) return counts;
+		for (const recipe of baseFilteredRecipes) {
+			const targetMatch = priorityPantryMatches.get(recipe.id);
+			if (!targetMatch || targetMatch.available <= 0) continue;
+			const pantryMatch = usablePantryMatches.get(recipe.id);
+			if (!pantryMatch) continue;
+			if (matchesPantryReadiness(pantryMatch, 'any')) counts.any += 1;
+			if (matchesPantryReadiness(pantryMatch, 'almost')) counts.almost += 1;
+			if (matchesPantryReadiness(pantryMatch, 'ready')) counts.ready += 1;
+		}
+		return counts;
 	});
 	let matchingRecipes = $derived(
 		isPantryFilterActive
@@ -3150,7 +3207,10 @@
 					currentCalendarNow(),
 					{
 						pantryIndex: usablePantryIndex,
-						matchIndex: pantryMatchIndex
+						matchIndex: pantryMatchIndex,
+						pantryReadiness,
+						pantryMatches: usablePantryMatches,
+						targetMatches: priorityPantryMatches
 					}
 				)
 			: []
@@ -3645,7 +3705,8 @@
 				currentCalendarNow(),
 				{
 					includeConflicts: true,
-					pantryIndex: usablePantryIndex
+					pantryIndex: usablePantryIndex,
+					pantryMatches: usablePantryMatches
 				}
 			);
 		}
@@ -11114,6 +11175,7 @@
 		selectedPresets = [];
 		cookStatus = 'all';
 		pantryOnly = true;
+		pantryReadiness = 'any';
 		lastActivePill = PANTRY_FILTER;
 		filter = DEFAULT_RECIPE_FILTER;
 		navigate('discover');
@@ -11135,6 +11197,7 @@
 		selectedPresets = [];
 		cookStatus = 'all';
 		pantryOnly = true;
+		pantryReadiness = 'any';
 		lastActivePill = PANTRY_FILTER;
 		filter = DEFAULT_RECIPE_FILTER;
 		navigate('discover');
@@ -14726,6 +14789,21 @@
 										onclick={clearPantryFilter}
 										><span>{PANTRY_FILTER}</span><X size={14} aria-hidden="true" /></button
 									>{/if}
+								{#if isPantryFilterActive && pantryReadiness !== 'any'}{@const readinessLabel =
+										formatPantryReadinessLabel(pantryReadiness)}<button
+										type="button"
+										class="active-filter-chip"
+										data-facet-chip={`pantry-readiness:${pantryReadiness}`}
+										aria-label={`${readinessLabel}, remove filter`}
+										use:focusHandoff={{
+											row: '.active-filter-chip',
+											target: '.active-filter-chip',
+											fallback:
+												'.pantry-readiness-group button, .recipe-facet-picker input, .filter-tabs button.active, .search-box input'
+										}}
+										onclick={clearPantryReadinessFilter}
+										><span>{readinessLabel}</span><X size={14} aria-hidden="true" /></button
+									>{/if}
 								{#if maxTime !== null}{@const timeLabel = formatRecipeMaxTimeLabel(maxTime)}<button
 										type="button"
 										class="active-filter-chip"
@@ -14847,15 +14925,29 @@
 							</div>{/if}
 						{#if isPantryFilterActive}
 							<div class="discover-pantry-bar">
-								<span>
+								<div class="discover-pantry-lead">
+									<div
+										class="pantry-readiness-group"
+										role="group"
+										aria-label="Pantry readiness filter"
+									>
+										{#each PANTRY_READINESS_OPTIONS as option (option.value)}<button
+												type="button"
+												class="pantry-readiness-button"
+												class:active={pantryReadiness === option.value}
+												aria-pressed={pantryReadiness === option.value}
+												onclick={() => setPantryReadiness(option.value)}
+												>{option.label} ({pantryReadinessCounts[option.value]})</button
+											>{/each}
+									</div>
 									{#if activePriorityPantry.length}
-										Prioritizing expiring ingredients: <b
-											>{activePriorityPantry.map((item) => item.name).join(', ')}</b
-										>
-									{:else}
-										Showing local recipes matching your stocked pantry ingredients.
+										<span class="discover-pantry-priority">
+											Prioritizing expiring ingredients: <b
+												>{activePriorityPantry.map((item) => item.name).join(', ')}</b
+											>
+										</span>
 									{/if}
-								</span>
+								</div>
 								<div class="discover-pantry-actions">
 									{#if activePriorityPantry.length}<button
 											class="text-button"
@@ -15083,10 +15175,14 @@
 							{#each recipes as recipe, i (recipe.id)}{@const conflict = evaluateRecipeConflicts(
 									recipe,
 									kitchen.preferences
-								)}{@const cardLabels = recipeCardLabels.get(recipe.id)}{@const tagDisplay =
-									resolveRecipeCardTags(recipe.tags, selectedTags, {
+								)}{@const cardLabels = recipeCardLabels.get(recipe.id)}{@const pantryMatch =
+									usablePantryMatches.get(recipe.id)}{@const tagDisplay = resolveRecipeCardTags(
+									recipe.tags,
+									selectedTags,
+									{
 										expanded: Boolean(expandedCardTagIds[recipe.id])
-									})}{@const tagListId = `recipe-tags-${i}`}
+									}
+								)}{@const tagListId = `recipe-tags-${i}`}
 								<article
 									class="recipe-card"
 									class:batch-selected={page === 'saved' &&
@@ -15199,10 +15295,16 @@
 													recipeCookHistory.get(recipe.id),
 													currentCalendarNow()
 												)}</span
-											><span class="pantry-match"
-												><Leaf size={13} />{matchRecipePantry(recipe, usablePantryIndex)
-													.matchedCount} in your pantry</span
-											>
+											>{#if pantryMatch && pantryMatch.totalRequired > 0}<span
+													class="pantry-match"
+													class:ready={pantryMatch.missingCount === 0}
+													class:partial={pantryMatch.missingCount > 0}
+													><Leaf
+														size={13}
+														aria-hidden="true"
+													/>{#if pantryMatch.missingCount === 0}Ready to cook{:else}Missing {pantryMatch.missingCount}
+														of {pantryMatch.totalRequired}{/if}</span
+												>{/if}
 										</div>
 									</div>
 								</article>{/each}
@@ -15227,15 +15329,41 @@
 									</h2>
 									<p>
 										{page === 'saved'
-											? 'Your current search or filters hid your saved recipes.'
+											? isPantryFilterActive && pantryReadiness === 'ready'
+												? 'None of your saved recipes are ready to cook with your current pantry stock.'
+												: isPantryFilterActive && pantryReadiness === 'almost'
+													? 'None of your saved recipes are within 1–2 missing ingredients.'
+													: 'Your current search or filters hid your saved recipes.'
 											: isPantryFilterActive
-												? 'No local recipes match those pantry ingredients yet. Reset filters or generate with AI.'
+												? pantryReadiness === 'ready'
+													? 'No local recipes are ready to cook with your current pantry stock. Try Missing 1-2, Any match, or generate with AI.'
+													: pantryReadiness === 'almost'
+														? 'No local recipes are within 1–2 missing ingredients. Try Any match, reset filters, or generate with AI.'
+														: 'No local recipes match those pantry ingredients yet. Reset filters or generate with AI.'
 												: 'No recipes match your current search or filters.'}
 									</p>
 									<div class="empty-state-actions">
-										{#if capabilities.recipeSearch}<button
+										{#if isPantryFilterActive && pantryReadiness === 'ready' && pantryReadinessCounts.almost > 0}<button
 												type="button"
 												class="primary"
+												onclick={() => setPantryReadiness('almost')}
+												>Show Missing 1-2 ({pantryReadinessCounts.almost})</button
+											>{/if}
+										{#if isPantryFilterActive && pantryReadiness !== 'any' && pantryReadinessCounts.any > 0}<button
+												type="button"
+												class={pantryReadiness === 'almost' || pantryReadinessCounts.almost === 0
+													? 'primary'
+													: 'secondary'}
+												onclick={() => setPantryReadiness('any')}
+												>Show Any match ({pantryReadinessCounts.any})</button
+											>{/if}
+										{#if capabilities.recipeSearch}<button
+												type="button"
+												class={isPantryFilterActive &&
+												pantryReadiness !== 'any' &&
+												(pantryReadinessCounts.almost > 0 || pantryReadinessCounts.any > 0)
+													? 'secondary'
+													: 'primary'}
 												onclick={() => openOnlineSearch(query.trim())}
 												><Search size={17} aria-hidden="true" />Find recipes online</button
 											>{/if}
@@ -18255,6 +18383,51 @@
 		color: var(--ink);
 		font-size: 13px;
 		line-height: 1.5;
+	}
+	.discover-pantry-lead {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 12px;
+		min-width: 0;
+	}
+	.discover-pantry-priority {
+		font-size: 13.5px;
+		color: var(--ink);
+	}
+	.pantry-readiness-group {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: stretch;
+	}
+	.pantry-readiness-button {
+		min-height: 44px;
+		min-width: 44px;
+		padding: 8px 14px;
+		border: 1px solid var(--control-border);
+		background: var(--surface);
+		color: var(--ink);
+		font-size: 13.5px;
+		font-weight: 500;
+		line-height: 1.2;
+		white-space: nowrap;
+		transition:
+			background-color 140ms ease,
+			color 140ms ease,
+			border-color 140ms ease;
+	}
+	.pantry-readiness-button + .pantry-readiness-button {
+		margin-left: -1px;
+	}
+	.pantry-readiness-button:hover:not(.active) {
+		background: var(--chip-active-bg);
+	}
+	.pantry-readiness-button.active {
+		position: relative;
+		z-index: 1;
+		background: var(--green);
+		border-color: var(--green);
+		color: var(--on-green);
 	}
 	.discover-pantry-actions {
 		display: flex;
