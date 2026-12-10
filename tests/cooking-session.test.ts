@@ -7,6 +7,7 @@ import {
 	pickLatestActiveCookingSession,
 	reconcileCompletedSteps,
 	resolveCookingSessionServings,
+	resolveLinkedCookingMeal,
 	type ActiveCookingSession
 } from '../src/lib/cooking-session.ts';
 import { createInitialState } from '../src/lib/data.ts';
@@ -189,6 +190,49 @@ test('resolveCookingSessionServings and pickLatestActiveCookingSession enforce m
 	assert.equal(pickedGuest, null);
 });
 
+test('resolveLinkedCookingMeal matches session.mealId and recipe.id and integrates with resolveCookingSessionServings', () => {
+	const meals = [
+		{ id: 'meal-a', date: '2026-10-23', slot: 'Dinner', recipeId: 'recipe-1', servings: 2 },
+		{ id: 'meal-b', date: '2026-10-24', slot: 'Lunch', recipeId: 'recipe-2', servings: 5 }
+	];
+	const untouchedSession: ActiveCookingSession = {
+		recipeId: 'recipe-1',
+		completedSteps: [0, 1],
+		nutritionMode: 'serving',
+		tab: 'recipe',
+		scrollTop: 0,
+		resumeFocusTarget: null,
+		mealId: 'meal-a',
+		updatedAt: 100
+	};
+
+	const linked = resolveLinkedCookingMeal(untouchedSession, 'recipe-1', meals);
+	assert.equal(linked?.id, 'meal-a');
+	assert.equal(resolveCookingSessionServings(untouchedSession, linked?.servings, 4), 2);
+
+	// Custom serving override takes precedence over linked meal servings
+	const customSession: ActiveCookingSession = {
+		...untouchedSession,
+		customServings: 6
+	};
+	assert.equal(resolveCookingSessionServings(customSession, linked?.servings, 4), 6);
+
+	// Edited meal servings propagate to untouched session
+	const editedMeals = [{ ...meals[0], servings: 3 }, meals[1]];
+	const editedLinked = resolveLinkedCookingMeal(untouchedSession, 'recipe-1', editedMeals);
+	assert.equal(resolveCookingSessionServings(untouchedSession, editedLinked?.servings, 4), 3);
+
+	// Mismatched recipeId, missing mealId, or deleted meal returns undefined and falls back to recipe.servings
+	assert.equal(resolveLinkedCookingMeal(untouchedSession, 'recipe-2', meals), undefined);
+	assert.equal(
+		resolveLinkedCookingMeal({ ...untouchedSession, mealId: null }, 'recipe-1', meals),
+		undefined
+	);
+	const deletedLinked = resolveLinkedCookingMeal(untouchedSession, 'recipe-1', [meals[1]]);
+	assert.equal(resolveCookingSessionServings(untouchedSession, deletedLinked?.servings, 4), 4);
+	assert.equal(deletedLinked, undefined);
+});
+
 test('focusTrap honors data-dialog-initial-focus="prevent-scroll" without breaking default scrolling focus', async () => {
 	class MockEl {
 		tagName: string;
@@ -309,6 +353,8 @@ test('+page.svelte in-memory cooking session snapshot, resume bar, Ask Basil res
 		set user(v: typeof user) { user = v; },
 		get selected() { return selected; },
 		get selectedId() { return selectedId; },
+		get selectedMealId() { return selectedMealId; },
+		get selectedMealDetail() { return selectedMealDetail; },
 		get selectedMealServings() { return selectedMealServings; },
 		get selectedDetailHasCustomServings() { return selectedDetailHasCustomServings; },
 		get selectedDetailNutritionMode() { return selectedDetailNutritionMode; },
@@ -325,6 +371,7 @@ test('+page.svelte in-memory cooking session snapshot, resume bar, Ask Basil res
 		get activeCookingBarSession() { return activeCookingBarSession; },
 		get cookingSessions() { return cookingSessions; },
 		get cookingSteps() { return cookingSteps; },
+		get toast() { return statusStore.state.toast; },
 		runToastUndo: () => statusStore.runToastUndo(),
 		setRecipeDetail(v: any) { recipeDetail = v; },
 		setButlerChat(v: any) { butlerChat = v; },
@@ -682,6 +729,314 @@ test('+page.svelte in-memory cooking session snapshot, resume bar, Ask Basil res
 		assert.equal(api.selectedDetailNutritionMode, 'serving');
 		assert.equal(api.selectedDetailScrollTop, 0);
 		assert.equal(api.selectedDetailResumeFocusTarget, null);
+	} finally {
+		cleanup();
+	}
+});
+
+test('+page.svelte resolves linked meal servings on resume and restores dismissed cooking session via Undo toast', async () => {
+	const hookedPageSource = injectScriptHook(
+		readRepoFile('src/routes/+page.svelte'),
+		`
+	(globalThis as any).__onCookingMealUndoInit?.({
+		get kitchen() { return kitchen; },
+		set kitchen(v: typeof kitchen) { kitchen = v; },
+		get user() { return user; },
+		set user(v: typeof user) { user = v; },
+		get selected() { return selected; },
+		get selectedMealId() { return selectedMealId; },
+		get selectedMealDetail() { return selectedMealDetail; },
+		get selectedMealServings() { return selectedMealServings; },
+		get selectedDetailHasCustomServings() { return selectedDetailHasCustomServings; },
+		get selectedDetailNutritionMode() { return selectedDetailNutritionMode; },
+		get selectedDetailScrollTop() { return selectedDetailScrollTop; },
+		get selectedDetailTab() { return selectedDetailTab; },
+		get activeCookingBarSession() { return activeCookingBarSession; },
+		get cookingSessions() { return cookingSessions; },
+		get cookingSteps() { return cookingSteps; },
+		get toast() { return statusStore.state.toast; },
+		runToastUndo: () => statusStore.runToastUndo(),
+		setRecipeDetail(v: any) { recipeDetail = v; },
+		openRecipeDetail,
+		closeRecipeDetail,
+		resumeCookingSession,
+		dismissCookingSession,
+		sessionKeyForRecipe
+	});
+`,
+		'src/routes/+page.svelte'
+	);
+
+	const clientScriptJs = compileSvelteClientScript(hookedPageSource, 'src/routes/+page.svelte');
+	const localStore = makeMemoryStorage();
+	const sessionStore = makeMemoryStorage();
+	let api: any;
+
+	const PageClient = loadSvelteClientComponent(clientScriptJs, {
+		allowlist: createPageModulePreset({ svelte }),
+		globals: {
+			Date,
+			Intl,
+			Map,
+			Set,
+			Number,
+			String,
+			Boolean,
+			Array,
+			Object,
+			Math,
+			JSON,
+			RegExp,
+			Error,
+			RangeError,
+			DOMException,
+			AbortController,
+			CSS: { escape: (value: string) => value },
+			crypto: { randomUUID: () => 'uuid-cooking-meal-undo' },
+			localStorage: localStore,
+			sessionStorage: sessionStore,
+			window: {
+				localStorage: localStore,
+				sessionStorage: sessionStore,
+				matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+				addEventListener() {},
+				removeEventListener() {},
+				location: { href: 'http://localhost/', pathname: '/', search: '', hash: '' },
+				history: { replaceState() {} },
+				scrollTo() {}
+			},
+			document: {
+				documentElement: {
+					dataset: {},
+					classList: { toggle() {}, add() {}, remove() {} },
+					style: { setProperty() {} }
+				},
+				body: { style: {} },
+				activeElement: null,
+				title: '',
+				querySelector: () => null,
+				getElementById: () => null,
+				addEventListener() {},
+				removeEventListener() {}
+			},
+			navigator: { onLine: true },
+			setTimeout,
+			clearTimeout,
+			queueMicrotask,
+			fetch: async () => new Response('{}', { status: 200 }),
+			__onCookingMealUndoInit(hooks: any) {
+				api = hooks;
+			}
+		}
+	});
+
+	const cleanup = svelteClient.effect_root(() => {
+		PageClient({}, { data: {} });
+	});
+
+	try {
+		assert.ok(api, 'expected +page.svelte hooks');
+		const initial = createInitialState();
+		const recipe = {
+			...structuredClone(initial.recipes[0]),
+			title: 'Lemon Herb Pasta',
+			servings: 4,
+			steps: ['Boil water', 'Cook pasta', 'Whisk sauce', 'Serve']
+		};
+		initial.recipes = [recipe];
+		initial.meals = [
+			{ id: 'meal-dinner', date: '2026-10-23', slot: 'Dinner', recipeId: recipe.id, servings: 2 }
+		];
+		api.user = { id: 'u1', householdId: 'h1', name: 'Cook', email: 'cook@example.com' };
+		api.kitchen = initial;
+		const key = api.sessionKeyForRecipe(recipe.id);
+
+		// 1. Untouched scheduled meal: check steps without scaling, close, verify bar & resume servings match meal.servings (2)
+		api.openRecipeDetail(recipe.id, 2, 'recipe', 'meal-dinner');
+		assert.equal(api.selectedMealServings, 2);
+		assert.equal(api.selectedMealId, 'meal-dinner');
+		api.setRecipeDetail({
+			getSessionSnapshot: () => ({
+				servingCount: 2,
+				customServings: undefined,
+				nutritionMode: 'serving',
+				tab: 'recipe',
+				scrollTop: 320,
+				completedSteps: [0, 1]
+			})
+		});
+		api.closeRecipeDetail();
+		assert.ok(api.activeCookingBarSession);
+		assert.equal(api.activeCookingBarSession.session.customServings, undefined);
+		assert.equal(api.activeCookingBarSession.session.mealId, 'meal-dinner');
+		const linkedBeforeEdit = resolveLinkedCookingMeal(
+			api.activeCookingBarSession.session,
+			api.activeCookingBarSession.recipe.id,
+			api.kitchen.meals
+		);
+		assert.equal(
+			resolveCookingSessionServings(
+				api.activeCookingBarSession.session,
+				linkedBeforeEdit?.servings,
+				api.activeCookingBarSession.recipe.servings
+			),
+			2
+		);
+
+		api.resumeCookingSession(api.activeCookingBarSession);
+		assert.equal(api.selected?.id, recipe.id);
+		assert.equal(api.selectedMealServings, 2);
+		assert.equal(api.selectedMealId, 'meal-dinner');
+		assert.equal(api.selectedDetailHasCustomServings, false);
+		assert.ok(api.selectedMealDetail?.label.includes('2 servings'));
+		assert.equal(api.selectedDetailScrollTop, 320);
+
+		// 2. Editing planned servings from 2 -> 3 in Meal Planner updates untouched session bar & resume
+		api.closeRecipeDetail();
+		api.kitchen = {
+			...api.kitchen,
+			meals: [{ ...api.kitchen.meals[0], servings: 3 }]
+		};
+		const linkedAfterEdit = resolveLinkedCookingMeal(
+			api.activeCookingBarSession.session,
+			api.activeCookingBarSession.recipe.id,
+			api.kitchen.meals
+		);
+		assert.equal(
+			resolveCookingSessionServings(
+				api.activeCookingBarSession.session,
+				linkedAfterEdit?.servings,
+				api.activeCookingBarSession.recipe.servings
+			),
+			3
+		);
+		api.resumeCookingSession(api.activeCookingBarSession);
+		assert.equal(api.selectedMealServings, 3);
+		assert.equal(api.selectedDetailHasCustomServings, false);
+
+		// 3. Scaling servings to 6 sets customServings and takes precedence without mutating meal.servings
+		api.setRecipeDetail({
+			getSessionSnapshot: () => ({
+				servingCount: 6,
+				customServings: 6,
+				nutritionMode: 'scaled',
+				tab: 'nutrition',
+				scrollTop: 740,
+				completedSteps: [0, 1]
+			})
+		});
+		api.closeRecipeDetail();
+		assert.equal(api.kitchen.meals[0].servings, 3);
+		assert.equal(api.activeCookingBarSession.session.customServings, 6);
+		assert.equal(
+			resolveCookingSessionServings(
+				api.activeCookingBarSession.session,
+				resolveLinkedCookingMeal(
+					api.activeCookingBarSession.session,
+					api.activeCookingBarSession.recipe.id,
+					api.kitchen.meals
+				)?.servings,
+				api.activeCookingBarSession.recipe.servings
+			),
+			6
+		);
+		api.resumeCookingSession(api.activeCookingBarSession);
+		assert.equal(api.selectedMealServings, 6);
+		assert.equal(api.selectedDetailHasCustomServings, true);
+		api.closeRecipeDetail();
+
+		// 4. Dismiss emits an Undo toast and Undo restores the exact session snapshot and cookingSteps
+		api.dismissCookingSession(api.activeCookingBarSession);
+		assert.equal(api.activeCookingBarSession, null);
+		assert.equal(api.cookingSessions[key], undefined);
+		assert.equal(api.cookingSteps[key], undefined);
+		assert.ok(api.toast, 'expected undo toast after dismissing cooking session');
+		assert.ok(
+			api.toast.message.includes('Lemon Herb Pasta'),
+			`expected toast message to name recipe, got: ${api.toast.message}`
+		);
+		assert.equal(api.toast.actionLabel, 'Undo');
+
+		assert.equal(api.runToastUndo(), true, 'expected Undo toast action to run');
+		assert.ok(api.activeCookingBarSession, 'expected cooking bar restored on Undo');
+		const restoredSession = api.cookingSessions[key] as ActiveCookingSession | undefined;
+		assert.equal(restoredSession?.customServings, 6);
+		assert.equal(restoredSession?.scrollTop, 740);
+		assert.equal(restoredSession?.nutritionMode, 'scaled');
+		assert.equal(restoredSession?.tab, 'nutrition');
+		assert.equal(restoredSession?.mealId, 'meal-dinner');
+		assert.deepEqual([...(restoredSession?.completedSteps ?? [])], [0, 1]);
+		assert.deepEqual([...(api.cookingSteps[key] ?? [])], [0, 1]);
+
+		// 5. Deleting the scheduled meal falls back to recipe.servings and clears mealId on resume
+		api.resumeCookingSession(api.activeCookingBarSession);
+		api.setRecipeDetail({
+			getSessionSnapshot: () => ({
+				servingCount: 3,
+				customServings: undefined,
+				nutritionMode: 'serving',
+				tab: 'recipe',
+				scrollTop: 120,
+				completedSteps: [0]
+			})
+		});
+		api.closeRecipeDetail();
+		api.kitchen = { ...api.kitchen, meals: [] };
+		assert.equal(
+			resolveLinkedCookingMeal(
+				api.activeCookingBarSession.session,
+				api.activeCookingBarSession.recipe.id,
+				api.kitchen.meals
+			),
+			undefined
+		);
+		assert.equal(
+			resolveCookingSessionServings(
+				api.activeCookingBarSession.session,
+				undefined,
+				api.activeCookingBarSession.recipe.servings
+			),
+			4
+		);
+		api.resumeCookingSession(api.activeCookingBarSession);
+		assert.equal(api.selectedMealId, null);
+		assert.equal(api.selectedMealServings, undefined);
+		api.closeRecipeDetail();
+
+		// 6. Undo guard prevents stale restoration after switching households
+		api.dismissCookingSession(api.activeCookingBarSession);
+		assert.equal(api.activeCookingBarSession, null);
+		api.user = { id: 'u1', householdId: 'h2', name: 'Cook', email: 'cook@example.com' };
+		api.runToastUndo();
+		assert.equal(api.cookingSessions[key], undefined);
+		assert.equal(api.cookingSteps[key], undefined);
+		assert.equal(api.activeCookingBarSession, null);
+
+		// 7. Undo guard prevents stale restoration after deleting the recipe
+		api.user = { id: 'u1', householdId: 'h1', name: 'Cook', email: 'cook@example.com' };
+		api.openRecipeDetail(recipe.id);
+		api.setRecipeDetail({
+			getSessionSnapshot: () => ({
+				servingCount: 4,
+				customServings: undefined,
+				nutritionMode: 'serving',
+				tab: 'recipe',
+				scrollTop: 80,
+				completedSteps: [0]
+			})
+		});
+		api.closeRecipeDetail();
+		assert.ok(api.activeCookingBarSession);
+		api.dismissCookingSession(api.activeCookingBarSession);
+		api.kitchen = { ...api.kitchen, recipes: [] };
+		api.runToastUndo();
+		assert.equal(api.cookingSessions[key], undefined);
+		assert.equal(api.cookingSteps[key], undefined);
+		assert.equal(api.activeCookingBarSession, null);
+
+		// Verify in-memory rule: nothing persisted to storage
+		assert.equal(localStore.length, 0);
+		assert.equal(sessionStore.length, 0);
 	} finally {
 		cleanup();
 	}

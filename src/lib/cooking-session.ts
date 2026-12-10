@@ -1,5 +1,5 @@
 import type { NutritionMode, RecipeTab } from './recipe-detail.ts';
-import type { Recipe } from './types.ts';
+import type { Meal, Recipe } from './types.ts';
 
 export type ResumeFocusTarget = 'ask-basil' | null;
 
@@ -127,6 +127,15 @@ export function reconcileCompletedSteps(
 export function isCookingSessionActive(session: ActiveCookingSession | undefined): boolean {
 	if (!session) return false;
 	return session.completedSteps.length > 0 || session.customServings !== undefined;
+}
+
+export function resolveLinkedCookingMeal(
+	session: Pick<ActiveCookingSession, 'mealId'> | undefined,
+	recipeId: string,
+	meals: readonly Meal[]
+): Meal | undefined {
+	if (!session?.mealId) return undefined;
+	return meals.find((meal) => meal.id === session.mealId && meal.recipeId === recipeId);
 }
 
 export function resolveCookingSessionServings(

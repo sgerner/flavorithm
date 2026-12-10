@@ -472,6 +472,7 @@
 		pickLatestActiveCookingSession,
 		reconcileCompletedSteps,
 		resolveCookingSessionServings,
+		resolveLinkedCookingMeal,
 		type ActiveCookingBarMatch,
 		type ActiveCookingSession,
 		type ResumeFocusTarget
@@ -1607,10 +1608,8 @@
 			selectedMealId =
 				mealId !== undefined
 					? mealId
-					: options?.restoreSession &&
-						  session?.mealId &&
-						  kitchen.meals.some((m) => m.id === session.mealId && m.recipeId === id)
-						? session.mealId
+					: options?.restoreSession
+						? (resolveLinkedCookingMeal(session, id, kitchen.meals)?.id ?? null)
 						: null;
 			selectedDetailHasCustomServings = restoredSession?.customServings !== undefined;
 			selectedDetailNutritionMode = restoredSession?.nutritionMode ?? 'serving';
@@ -7817,19 +7816,38 @@
 	});
 	function resumeCookingSession(match: ActiveCookingBarMatch) {
 		if (!requireActiveHouseholdSession()) return;
-		const mealId =
-			match.session.mealId &&
-			kitchen.meals.some((m) => m.id === match.session.mealId && m.recipeId === match.recipe.id)
-				? match.session.mealId
-				: null;
-		openRecipeDetail(match.recipe.id, match.session.customServings, match.session.tab, mealId, {
-			restoreSession: true,
-			resumeFocusTarget: null
-		});
+		const linkedMeal = resolveLinkedCookingMeal(match.session, match.recipe.id, kitchen.meals);
+		const mealId = linkedMeal?.id ?? null;
+		openRecipeDetail(
+			match.recipe.id,
+			match.session.customServings ?? linkedMeal?.servings,
+			match.session.tab,
+			mealId,
+			{
+				restoreSession: true,
+				resumeFocusTarget: null
+			}
+		);
 	}
 	function dismissCookingSession(match: ActiveCookingBarMatch) {
+		const previousSession = cloneCookingSession(cookingSessions[match.key]);
+		const previousSteps = cookingSteps[match.key] ? [...cookingSteps[match.key]] : undefined;
 		removeCookingSessionEntry(match.key);
 		delete cookingSteps[match.key];
+		if (!previousSession && !previousSteps) return;
+		const recipeId = match.recipe.id;
+		const recipeLabel = match.recipe.title.trim() || 'recipe';
+		notify(`Dismissed cooking session for ${recipeLabel}.`, () => {
+			if (sessionKeyForRecipe(recipeId) !== match.key || !recipesById.has(recipeId)) return;
+			if (previousSession) {
+				setCookingSessionEntry(match.key, cloneCookingSession(previousSession)!);
+			}
+			if (previousSteps) {
+				cookingSteps[match.key] = [...previousSteps];
+			} else {
+				delete cookingSteps[match.key];
+			}
+		});
 	}
 	function reconcileCookingSessionSteps(
 		recipeId: string,
@@ -14256,9 +14274,13 @@
 				</div>
 			</header>
 			<div class="main-content">
-				{#if activeCookingBarSession}{@const cookingServings = resolveCookingSessionServings(
+				{#if activeCookingBarSession}{@const linkedMeal = resolveLinkedCookingMeal(
 						activeCookingBarSession.session,
-						undefined,
+						activeCookingBarSession.recipe.id,
+						kitchen.meals
+					)}{@const cookingServings = resolveCookingSessionServings(
+						activeCookingBarSession.session,
+						linkedMeal?.servings,
 						activeCookingBarSession.recipe.servings
 					)}{@const totalSteps = activeCookingBarSession.recipe.steps.length}{@const doneSteps =
 						activeCookingBarSession.session.completedSteps.length}
