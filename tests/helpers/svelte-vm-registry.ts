@@ -484,9 +484,11 @@ export const PAGE_MODULE_SPECIFIERS = [
 	'#lib/components/RecipeEditor.svelte',
 	'#lib/components/RecipeImport.svelte',
 	'#lib/components/SearchPicker.svelte',
+	'#lib/components/SegmentedRadioGroup.svelte',
 	'#lib/components/ShoppingView.svelte',
 	'#lib/components/StatusRegion.svelte',
 	'#lib/components/SyncStatus.svelte',
+	'#lib/components/TabList.svelte',
 	'#lib/components/ToggleButton.svelte',
 	'#lib/components/VoiceSessionBanner.svelte',
 	'#lib/components/VoiceSettings.svelte'
@@ -556,9 +558,11 @@ export function createPageModulePreset(
 			emptyImportSession: importSessionMod.emptyImportSession
 		}),
 		'#lib/components/SearchPicker.svelte': noopComponentModule,
+		'#lib/components/SegmentedRadioGroup.svelte': noopComponentModule,
 		'#lib/components/ShoppingView.svelte': noopComponentModule,
 		'#lib/components/StatusRegion.svelte': noopComponentModule,
 		'#lib/components/SyncStatus.svelte': noopComponentModule,
+		'#lib/components/TabList.svelte': noopComponentModule,
 		'#lib/components/ToggleButton.svelte': noopComponentModule,
 		'#lib/components/VoiceSessionBanner.svelte': noopComponentModule,
 		'#lib/components/VoiceSettings.svelte': noopComponentModule,

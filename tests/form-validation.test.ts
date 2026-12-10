@@ -2536,6 +2536,8 @@ const pageSsrCompiled = compileServerModule('src/routes/+page.svelte', hookedPag
 	'#lib/components/BasilAvatar.svelte': { default: noopComponent },
 	'#lib/components/ToggleButton.svelte': noopComponent,
 	'#lib/components/DisclosureButton.svelte': noopComponent,
+	'#lib/components/SegmentedRadioGroup.svelte': { __esModule: true, default: noopComponent },
+	'#lib/components/TabList.svelte': { __esModule: true, default: noopComponent },
 	'#lib/components/RecipeDetail.svelte': { __esModule: true, default: noopComponent },
 	'#lib/components/SearchPicker.svelte': searchPickerSsrMod,
 	'#lib/components/ButlerChat.svelte': { __esModule: true, default: noopComponent },

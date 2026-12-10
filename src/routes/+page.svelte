@@ -114,7 +114,7 @@
 		DEFAULT_WEEK_SERVINGS,
 		defaultPlannerMealDate,
 		defaultPlannerShoppingRange,
-		deleteMenuFromState,
+		deleteMenuWithUndo,
 		formatMealPlanIcs,
 		formatMealPlanShareText,
 		formatPickerSlotSubtitle,
@@ -153,6 +153,7 @@
 		syncPlannerShoppingRange,
 		undoAppliedMenu,
 		undoCookCompletion,
+		undoDeletedMenu,
 		undoEditedMeal,
 		undoScheduledMeal,
 		validateCookCompletionForm,
@@ -455,6 +456,7 @@
 		createLabelDisambiguator,
 		normalizeLabelPart,
 		prefixSafeLabel,
+		savedMenuRowLabels,
 		shoppingRowLabels
 	} from '#lib/aria-labels.ts';
 	import {
@@ -497,6 +499,8 @@
 	} from '#lib/butler-chat.ts';
 	import SyncStatus from '#lib/components/SyncStatus.svelte';
 	import StatusRegion from '#lib/components/StatusRegion.svelte';
+	import SegmentedRadioGroup from '#lib/components/SegmentedRadioGroup.svelte';
+	import TabList from '#lib/components/TabList.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import PantryView from '#lib/components/PantryView.svelte';
 	import ShoppingView from '#lib/components/ShoppingView.svelte';
@@ -10177,11 +10181,31 @@
 		cancelRenameMenu();
 		notify(`Renamed menu to “${renamed.menu.name}”.`);
 	}
+	const MENU_APPLY_MODE_OPTIONS = [
+		{ value: 'keep', label: 'Keep existing' },
+		{ value: 'replace', label: 'Replace slots' }
+	] as const;
 	function deleteSavedMenu(menu: MealMenu) {
 		if (!requireActiveHouseholdSession()) return;
-		kitchen = deleteMenuFromState(kitchen, menu.id);
+		const deleted = deleteMenuWithUndo(kitchen, menu.id);
+		kitchen = deleted.state;
 		if (renamingMenuId === menu.id) cancelRenameMenu();
-		notify(`Deleted menu “${menu.name}”.`);
+		const undoSnapshot = deleted.undoSnapshot;
+		notify(
+			`Deleted menu “${menu.name}”.`,
+			undoSnapshot
+				? () => {
+						if (!requireActiveHouseholdSession()) return;
+						const restored = undoDeletedMenu(kitchen, undoSnapshot);
+						if (!restored.ok) {
+							notify(restored.error);
+							return;
+						}
+						kitchen = restored.state;
+						notify(`Restored menu “${restored.menu.name}”.`);
+					}
+				: undefined
+		);
 	}
 	function applySavedMenu(
 		menu: MealMenu,
@@ -15405,6 +15429,7 @@
 							menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : visibleWeekStart}
 						{@const applyButtonLabel =
 							effectiveMenuStart === visibleWeekStart ? 'Apply to week' : 'Apply menu'}
+						{@const menuRowLabels = savedMenuRowLabels(savedMenus, applyButtonLabel)}
 						<section
 							id="planner-menus-panel"
 							class="menus-panel"
@@ -15454,28 +15479,16 @@
 									<div class="menus-list-header">
 										<h3 class="menus-zone-heading">Saved menus</h3>
 										<div class="menus-list-header-actions">
-											<div class="menus-segmented" role="radiogroup" aria-label="Apply menu mode">
-												<button
-													type="button"
-													role="radio"
-													aria-checked={menuApplyMode === 'keep'}
-													class:active={menuApplyMode === 'keep'}
-													onclick={() => {
-														menuApplyMode = 'keep';
-														menuApplyError = '';
-													}}>Keep existing</button
-												>
-												<button
-													type="button"
-													role="radio"
-													aria-checked={menuApplyMode === 'replace'}
-													class:active={menuApplyMode === 'replace'}
-													onclick={() => {
-														menuApplyMode = 'replace';
-														menuApplyError = '';
-													}}>Replace slots</button
-												>
-											</div>
+											<SegmentedRadioGroup
+												class="menus-segmented"
+												label="Apply menu mode"
+												options={MENU_APPLY_MODE_OPTIONS}
+												value={menuApplyMode}
+												onChange={(next) => {
+													menuApplyMode = next as MenuApplyConflictMode;
+													menuApplyError = '';
+												}}
+											/>
 											<button
 												type="button"
 												class="text-button"
@@ -15514,6 +15527,7 @@
 									{#if savedMenus.length > 0}
 										<div class="menus-saved-list">
 											{#each savedMenus as menu (menu.id)}
+												{@const rowLabels = menuRowLabels.get(menu.id)}
 												<div class="menus-saved-row">
 													{#if renamingMenuId === menu.id}
 														<form
@@ -15523,7 +15537,8 @@
 														>
 															<input
 																type="text"
-																aria-label={`New name for ${menu.name}`}
+																aria-label={rowLabels?.renameInput ??
+																	prefixSafeLabel('New name for', menu.name)}
 																maxlength={MAX_MENU_NAME_LENGTH}
 																bind:value={renameMenuDraft}
 																aria-invalid={renameMenuError ? 'true' : undefined}
@@ -15552,19 +15567,27 @@
 															<button
 																type="button"
 																class="secondary menus-apply-btn"
+																aria-label={rowLabels?.apply ??
+																	prefixSafeLabel(applyButtonLabel, menu.name)}
 																onclick={() => applySavedMenu(menu)}>{applyButtonLabel}</button
 															>
 															<button
 																type="button"
 																class="icon-button menus-icon-btn"
-																aria-label={`Rename ${menu.name}`}
+																aria-label={rowLabels?.rename ??
+																	prefixSafeLabel('Rename', menu.name)}
 																onclick={() => startRenameMenu(menu)}
 																><Pencil size={15} aria-hidden="true" /></button
 															>
 															<button
 																type="button"
 																class="icon-button menus-icon-btn menus-delete-btn"
-																aria-label={`Delete ${menu.name}`}
+																aria-label={rowLabels?.delete ??
+																	prefixSafeLabel('Delete', menu.name)}
+																use:focusHandoff={{
+																	row: '.menus-saved-row',
+																	fallback: '#menu-name-input'
+																}}
 																onclick={() => deleteSavedMenu(menu)}
 																><Trash2 size={15} aria-hidden="true" /></button
 															>
@@ -17786,53 +17809,49 @@
 			{@const pickerMenuStartDate = mealDate || resolveDefaultPlannerDate()}
 			<h2>Choose a recipe</h2>
 			{#if pickerSavedMenus.length > 0}
-				<div class="picker-mode-tabs" role="tablist" aria-label="Planner picker mode">
-					<button
-						type="button"
-						role="tab"
-						aria-selected={pickerTab === 'recipes'}
-						class:active={pickerTab === 'recipes'}
-						onclick={() => {
-							pickerTab = 'recipes';
-						}}>Recipes</button
-					>
-					<button
-						type="button"
-						role="tab"
-						aria-selected={pickerTab === 'menus'}
-						class:active={pickerTab === 'menus'}
-						onclick={() => {
-							pickerTab = 'menus';
-						}}>Saved menus ({pickerSavedMenus.length})</button
-					>
-				</div>
+				<TabList
+					class="picker-mode-tabs"
+					label="Planner picker mode"
+					value={pickerTab}
+					tabs={[
+						{
+							value: 'recipes',
+							label: 'Recipes',
+							id: 'picker-tab-recipes',
+							controls: 'picker-panel-recipes'
+						},
+						{
+							value: 'menus',
+							label: `Saved menus (${pickerSavedMenus.length})`,
+							id: 'picker-tab-menus',
+							controls: 'picker-panel-menus'
+						}
+					]}
+					onSelect={(next) => {
+						pickerTab = next as 'recipes' | 'menus';
+					}}
+				/>
 			{/if}
 			{#if pickerTab === 'menus' && pickerSavedMenus.length > 0}
-				<div class="picker-menus-panel" role="tabpanel">
+				<div
+					id="picker-panel-menus"
+					class="picker-menus-panel"
+					role="tabpanel"
+					aria-labelledby="picker-tab-menus"
+				>
 					<div class="picker-menus-header">
 						<p class="muted">
 							Insert a saved menu starting on <b>{formatPlannedMealDate(pickerMenuStartDate)}</b>.
 						</p>
-						<div class="menus-segmented" role="radiogroup" aria-label="Apply menu mode">
-							<button
-								type="button"
-								role="radio"
-								aria-checked={menuApplyMode === 'keep'}
-								class:active={menuApplyMode === 'keep'}
-								onclick={() => {
-									menuApplyMode = 'keep';
-								}}>Keep existing</button
-							>
-							<button
-								type="button"
-								role="radio"
-								aria-checked={menuApplyMode === 'replace'}
-								class:active={menuApplyMode === 'replace'}
-								onclick={() => {
-									menuApplyMode = 'replace';
-								}}>Replace slots</button
-							>
-						</div>
+						<SegmentedRadioGroup
+							class="menus-segmented"
+							label="Apply menu mode"
+							options={MENU_APPLY_MODE_OPTIONS}
+							value={menuApplyMode}
+							onChange={(next) => {
+								menuApplyMode = next as MenuApplyConflictMode;
+							}}
+						/>
 					</div>
 					<div class="picker-menus-list">
 						{#each pickerSavedMenus as menu (menu.id)}
@@ -17859,140 +17878,154 @@
 					</div>
 				</div>
 			{:else}
-				{#if pickingForSlot && mealDate && isMealSlot(mealSlot)}
-					<p class="muted picker-slot-subtitle">{formatPickerSlotSubtitle(mealSlot, mealDate)}</p>
-					<div class="picker-servings-bar" role="group" aria-label="Servings for planned meals">
-						<div class="picker-servings-main">
-							<label class="picker-servings-label" for="picker-session-servings"
-								>Servings for planned meals</label
-							>
-							<div class="picker-servings-controls">
-								<div class="servings-stepper">
+				{#snippet pickerRecipesContent()}
+					{#if pickingForSlot && mealDate && isMealSlot(mealSlot)}
+						<p class="muted picker-slot-subtitle">{formatPickerSlotSubtitle(mealSlot, mealDate)}</p>
+						<div class="picker-servings-bar" role="group" aria-label="Servings for planned meals">
+							<div class="picker-servings-main">
+								<label class="picker-servings-label" for="picker-session-servings"
+									>Servings for planned meals</label
+								>
+								<div class="picker-servings-controls">
+									<div class="servings-stepper">
+										<button
+											type="button"
+											class="stepper-btn"
+											aria-label="Decrease planned servings"
+											disabled={!pickerServingsError &&
+												sessionPickerServings !== null &&
+												sessionPickerServings <= MIN_QUICK_PLANNER_SERVINGS}
+											onclick={() => stepSessionPickerServings(-1)}>−</button
+										>
+										<input
+											id="picker-session-servings"
+											class="stepper-input"
+											type="number"
+											inputmode="numeric"
+											min={MIN_QUICK_PLANNER_SERVINGS}
+											max={MAX_QUICK_PLANNER_SERVINGS}
+											step="1"
+											placeholder="Auto"
+											value={pickerServingsDraft}
+											aria-invalid={pickerServingsError ? 'true' : undefined}
+											aria-describedby={pickerServingsError
+												? 'picker-session-servings-error'
+												: 'picker-session-servings-hint'}
+											bind:this={pickerServingsInputEl}
+											oninput={(e) => setSessionPickerServings(e.currentTarget.value)}
+										/>
+										<button
+											type="button"
+											class="stepper-btn"
+											aria-label="Increase planned servings"
+											disabled={!pickerServingsError &&
+												sessionPickerServings !== null &&
+												sessionPickerServings >= MAX_QUICK_PLANNER_SERVINGS}
+											onclick={() => stepSessionPickerServings(1)}>+</button
+										>
+									</div>
 									<button
 										type="button"
-										class="stepper-btn"
-										aria-label="Decrease planned servings"
-										disabled={!pickerServingsError &&
-											sessionPickerServings !== null &&
-											sessionPickerServings <= MIN_QUICK_PLANNER_SERVINGS}
-										onclick={() => stepSessionPickerServings(-1)}>−</button
-									>
-									<input
-										id="picker-session-servings"
-										class="stepper-input"
-										type="number"
-										inputmode="numeric"
-										min={MIN_QUICK_PLANNER_SERVINGS}
-										max={MAX_QUICK_PLANNER_SERVINGS}
-										step="1"
-										placeholder="Auto"
-										value={pickerServingsDraft}
-										aria-invalid={pickerServingsError ? 'true' : undefined}
-										aria-describedby={pickerServingsError
-											? 'picker-session-servings-error'
-											: 'picker-session-servings-hint'}
-										bind:this={pickerServingsInputEl}
-										oninput={(e) => setSessionPickerServings(e.currentTarget.value)}
-									/>
-									<button
-										type="button"
-										class="stepper-btn"
-										aria-label="Increase planned servings"
-										disabled={!pickerServingsError &&
-											sessionPickerServings !== null &&
-											sessionPickerServings >= MAX_QUICK_PLANNER_SERVINGS}
-										onclick={() => stepSessionPickerServings(1)}>+</button
+										class="text-button picker-servings-reset"
+										disabled={sessionPickerServings === null && !pickerServingsDraft}
+										onclick={resetSessionPickerServings}>Use recipe default</button
 									>
 								</div>
-								<button
-									type="button"
-									class="text-button picker-servings-reset"
-									disabled={sessionPickerServings === null && !pickerServingsDraft}
-									onclick={resetSessionPickerServings}>Use recipe default</button
-								>
 							</div>
+							{#if pickerServingsError}
+								<p
+									id="picker-session-servings-error"
+									class="error picker-servings-feedback"
+									role="alert"
+								>
+									{pickerServingsError}
+								</p>
+							{:else}
+								<span id="picker-session-servings-hint" class="visually-hidden"
+									>{sessionPickerServings === null
+										? 'Using each recipe default yield.'
+										: `Remembering ${sessionPickerServings} ${sessionPickerServings === 1 ? 'serving' : 'servings'} across slot picks in this session.`}</span
+								>
+							{/if}
 						</div>
-						{#if pickerServingsError}
-							<p
-								id="picker-session-servings-error"
-								class="error picker-servings-feedback"
-								role="alert"
-							>
-								{pickerServingsError}
-							</p>
-						{:else}
-							<span id="picker-session-servings-hint" class="visually-hidden"
-								>{sessionPickerServings === null
-									? 'Using each recipe default yield.'
-									: `Remembering ${sessionPickerServings} ${sessionPickerServings === 1 ? 'serving' : 'servings'} across slot picks in this session.`}</span
-							>
-						{/if}
-					</div>
-				{/if}
-				<form class="picker-note-form" novalidate bind:this={dialogFormEl} onsubmit={addPickerNote}>
-					<FormField
-						id="picker-query"
-						label="Search recipes or add a note"
-						help="Filter saved recipes or schedule a quick note such as Thai takeout."
-						error={pickerNoteError}
-						alert
+					{/if}
+					<form
+						class="picker-note-form"
+						novalidate
+						bind:this={dialogFormEl}
+						onsubmit={addPickerNote}
 					>
-						{#snippet children(field)}
-							<input
-								type="text"
-								maxlength={MAX_MEAL_NOTE_LENGTH}
-								placeholder="Search recipes or type a note…"
-								bind:value={pickerQuery}
-								{...field}
-							/>
-						{/snippet}
-					</FormField>
-					{#if trimmedPickerNote}<button type="submit" class="picker-note-action"
-							><span
-								><b
-									>{pickingForSlot
-										? `Add note “${trimmedPickerNote}”`
-										: `Schedule note “${trimmedPickerNote}”`}</b
-								><small
-									>{pickingForSlot
-										? `${mealSlot} · ${mealDate} · No shopping items`
-										: 'Choose date and meal slot · No shopping items'}</small
-								></span
-							><Plus size={17} /></button
-						>{/if}
-				</form>
-				{#if rankedPickerRecipes.length}<div class="pick-list">
-						{#each rankedPickerRecipes as recipe}{@const conflict = evaluateRecipeConflicts(
-								recipe,
-								kitchen.preferences
-							)}<button
-								type="button"
-								use:recipeCover={recipe}
-								onclick={() => choosePickedRecipe(recipe)}
-								><img
-									src={recipe.image || recipePlaceholder(recipe)}
-									alt=""
-									width="75"
-									height="60"
-									loading="lazy"
-									decoding="async"
-								/><span
-									><b>{recipe.title}</b><small
-										>{formatCompactRecipeTime(recipe)} · {recipe.cuisine}{pickingForSlot
-											? ` · Recipe yields ${recipe.servings}`
-											: ''} · {formatRecipeCookMeta(
-											recipeCookHistory.get(recipe.id),
-											currentCalendarNow()
-										)}</small
-									>{#if conflict.hasConflict}<small class="picker-conflict-warning"
-											><span class="conflict-pill">{conflict.badge}</span>
-											{conflict.summary} · Check labels</small
-										>{/if}</span
+						<FormField
+							id="picker-query"
+							label="Search recipes or add a note"
+							help="Filter saved recipes or schedule a quick note such as Thai takeout."
+							error={pickerNoteError}
+							alert
+						>
+							{#snippet children(field)}
+								<input
+									type="text"
+									maxlength={MAX_MEAL_NOTE_LENGTH}
+									placeholder="Search recipes or type a note…"
+									bind:value={pickerQuery}
+									{...field}
+								/>
+							{/snippet}
+						</FormField>
+						{#if trimmedPickerNote}<button type="submit" class="picker-note-action"
+								><span
+									><b
+										>{pickingForSlot
+											? `Add note “${trimmedPickerNote}”`
+											: `Schedule note “${trimmedPickerNote}”`}</b
+									><small
+										>{pickingForSlot
+											? `${mealSlot} · ${mealDate} · No shopping items`
+											: 'Choose date and meal slot · No shopping items'}</small
+									></span
 								><Plus size={17} /></button
-							>{/each}
-					</div>{:else if trimmedPickerNote}<p class="picker-empty-hint">
-						No matching recipes. Press Enter or select the note button above to schedule “{trimmedPickerNote}”.
-					</p>{/if}
+							>{/if}
+					</form>
+					{#if rankedPickerRecipes.length}<div class="pick-list">
+							{#each rankedPickerRecipes as recipe}{@const conflict = evaluateRecipeConflicts(
+									recipe,
+									kitchen.preferences
+								)}<button
+									type="button"
+									use:recipeCover={recipe}
+									onclick={() => choosePickedRecipe(recipe)}
+									><img
+										src={recipe.image || recipePlaceholder(recipe)}
+										alt=""
+										width="75"
+										height="60"
+										loading="lazy"
+										decoding="async"
+									/><span
+										><b>{recipe.title}</b><small
+											>{formatCompactRecipeTime(recipe)} · {recipe.cuisine}{pickingForSlot
+												? ` · Recipe yields ${recipe.servings}`
+												: ''} · {formatRecipeCookMeta(
+												recipeCookHistory.get(recipe.id),
+												currentCalendarNow()
+											)}</small
+										>{#if conflict.hasConflict}<small class="picker-conflict-warning"
+												><span class="conflict-pill">{conflict.badge}</span>
+												{conflict.summary} · Check labels</small
+											>{/if}</span
+									><Plus size={17} /></button
+								>{/each}
+						</div>{:else if trimmedPickerNote}<p class="picker-empty-hint">
+							No matching recipes. Press Enter or select the note button above to schedule “{trimmedPickerNote}”.
+						</p>{/if}
+				{/snippet}
+				{#if pickerSavedMenus.length > 0}
+					<div id="picker-panel-recipes" role="tabpanel" aria-labelledby="picker-tab-recipes">
+						{@render pickerRecipesContent()}
+					</div>
+				{:else}
+					{@render pickerRecipesContent()}
+				{/if}
 			{/if}
 		{:else if modal === 'taste'}<span class="dialog-spark">✷</span>
 			<h2>Recipe preferences</h2>
@@ -19630,14 +19663,14 @@
 		flex-wrap: wrap;
 		gap: 10px;
 	}
-	.menus-segmented {
+	:global(.menus-segmented) {
 		display: inline-flex;
 		padding: 2px;
 		border: 1px solid var(--control-border);
 		background: var(--wash);
 		gap: 2px;
 	}
-	.menus-segmented button {
+	:global(.menus-segmented button) {
 		padding: 5px 10px;
 		border: 1px solid transparent;
 		background: transparent;
@@ -19646,7 +19679,7 @@
 		font-weight: 600;
 		cursor: pointer;
 	}
-	.menus-segmented button.active {
+	:global(.menus-segmented button.active) {
 		background: var(--surface);
 		border-color: var(--chip-active-border);
 		color: var(--ink);
@@ -19731,14 +19764,14 @@
 		flex: 1 1 160px;
 		min-width: 0;
 	}
-	.picker-mode-tabs {
+	:global(.picker-mode-tabs) {
 		display: flex;
 		gap: 8px;
 		margin: 0 0 14px;
 		border-bottom: 1px solid var(--line);
 		padding-bottom: 10px;
 	}
-	.picker-mode-tabs button {
+	:global(.picker-mode-tabs button) {
 		padding: 7px 14px;
 		border: 1px solid var(--control-border);
 		background: var(--surface);
@@ -19747,7 +19780,7 @@
 		font-weight: 600;
 		cursor: pointer;
 	}
-	.picker-mode-tabs button.active {
+	:global(.picker-mode-tabs button.active) {
 		background: var(--chip-active-bg);
 		border-color: var(--chip-active-border);
 		color: var(--ink);

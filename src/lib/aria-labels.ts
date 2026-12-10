@@ -219,3 +219,43 @@ export function shoppingNoteLabels(
 
 	return map;
 }
+
+export interface SavedMenuRowLabelInput {
+	id: string;
+	name?: string | null;
+}
+
+export interface SavedMenuRowLabels {
+	apply: string;
+	rename: string;
+	delete: string;
+	renameInput: string;
+}
+
+/**
+ * Builds disambiguated, prefix-safe ARIA labels for saved menu rows in `#planner-menus-panel`,
+ * ensuring every apply button starts with the exact visible `applyButtonLabel` followed by the
+ * menu name (WCAG 2.2 SC 2.4.6, SC 2.5.3 / G208, and SC 4.1.2 / ARIA14).
+ */
+export function savedMenuRowLabels(
+	rows: ReadonlyArray<SavedMenuRowLabelInput>,
+	applyButtonLabel: string
+): Map<string, SavedMenuRowLabels> {
+	const disambiguateApply = createLabelDisambiguator();
+	const disambiguateRename = createLabelDisambiguator();
+	const disambiguateDelete = createLabelDisambiguator();
+	const disambiguateRenameInput = createLabelDisambiguator();
+	const map = new Map<string, SavedMenuRowLabels>();
+
+	for (const row of rows) {
+		const name = normalizeLabelPart(row.name) || 'saved menu';
+		map.set(row.id, {
+			apply: disambiguateApply(prefixSafeLabel(applyButtonLabel, name)),
+			rename: disambiguateRename(prefixSafeLabel('Rename', name)),
+			delete: disambiguateDelete(prefixSafeLabel('Delete', name)),
+			renameInput: disambiguateRenameInput(prefixSafeLabel('New name for', name))
+		});
+	}
+
+	return map;
+}
