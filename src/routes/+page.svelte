@@ -188,7 +188,7 @@
 		Bookmark,
 		BookOpen,
 		Pencil,
-		Trash2,
+		Trash,
 		BookmarkX,
 		Check,
 		ChevronLeft,
@@ -15070,7 +15070,7 @@
 										class="secondary batch-action-button batch-delete-button"
 										disabled={selectedBatchCount === 0}
 										onclick={openBatchDeleteModal}
-										><Trash2 size={15} aria-hidden="true" />Delete</button
+										><Trash size={15} aria-hidden="true" />Delete</button
 									>
 									<button
 										type="button"
@@ -15566,7 +15566,7 @@
 																class="icon-button menus-icon-btn menus-delete-btn"
 																aria-label={`Delete ${menu.name}`}
 																onclick={() => deleteSavedMenu(menu)}
-																><Trash2 size={15} aria-hidden="true" /></button
+																><Trash size={15} aria-hidden="true" /></button
 															>
 														</div>
 													{/if}
