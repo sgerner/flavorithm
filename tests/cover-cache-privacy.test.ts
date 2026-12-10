@@ -17,6 +17,7 @@ import {
 import { recipeCover } from '../src/lib/recipe-cover.ts';
 import { uploadCoverBlob } from '../src/lib/cover-upload.ts';
 import { createNewUserState } from '../src/lib/data.ts';
+import { enqueueCoverUploadIds, readCoverUploadQueue } from '../src/lib/offline-sync.ts';
 import { statusStore } from '../src/lib/status.ts';
 import type { AppState, Recipe, User } from '../src/lib/types.ts';
 import {
@@ -245,13 +246,22 @@ type CoverPageApi = {
 	deletePassword: string;
 	joinCode: string;
 	sessionExpired: boolean;
+	online: boolean;
 	coverRestoreActive: boolean;
+	coverPendingIds: string[];
 	coverRestoreFailedIds: string[];
 	logout: () => Promise<void>;
 	deleteAccount: (event: SubmitEvent) => Promise<void>;
 	leaveHousehold: () => Promise<void>;
 	join: (event?: SubmitEvent | boolean) => Promise<void>;
 	authenticate: (event?: SubmitEvent | { confirmInviteReplace?: boolean }) => Promise<void>;
+	refreshAuth: () => Promise<unknown>;
+	retrySync: () => Promise<void>;
+	reconnectKitchen: () => Promise<void>;
+	uploadStagedCovers: (
+		coverIds: string[],
+		prefetchedCovers?: Record<string, string>
+	) => Promise<void>;
 	handleSessionExpiryFailure: (status: number, data: unknown, message?: string) => boolean;
 	handleIdentityMismatch: (showNotice?: boolean) => void;
 	clearManagedIdentity: () => void;
@@ -277,13 +287,20 @@ const pageHookBody = `{
 	get joinCode() { return joinCode; },
 	set joinCode(value: string) { joinCode = value; },
 	get sessionExpired() { return sessionExpired; },
+	get online() { return online; },
+	set online(value: boolean) { online = value; },
 	get coverRestoreActive() { return coverRestoreActive; },
+	get coverPendingIds() { return coverPendingIds; },
 	get coverRestoreFailedIds() { return coverRestoreFailedIds; },
 	logout,
 	deleteAccount,
 	leaveHousehold,
 	join,
 	authenticate,
+	refreshAuth,
+	retrySync,
+	reconnectKitchen,
+	uploadStagedCovers,
 	handleSessionExpiryFailure,
 	handleIdentityMismatch,
 	clearManagedIdentity,
@@ -304,10 +321,12 @@ const hookedClientJs = compileSvelteClientScript(
 async function mountPageHarness(options: {
 	fetchImpl: typeof fetch;
 	storageSeed?: Record<string, string>;
+	initialOnline?: boolean;
 }) {
 	statusStore.reset();
 	const local = makeStorage(options.storageSeed);
 	const session = makeStorage();
+	const navigatorStub = { onLine: options.initialOnline ?? true };
 	const mountCallbacks: Array<() => void | (() => void)> = [];
 	const destroyCallbacks: Array<() => void> = [];
 	const cleanups: Array<() => void> = [];
@@ -336,7 +355,7 @@ async function mountPageHarness(options: {
 		history: { replaceState() {} },
 		localStorage: local.storage,
 		sessionStorage: session.storage,
-		navigator: { onLine: true },
+		navigator: navigatorStub,
 		matchMedia: () => ({
 			matches: false,
 			addEventListener() {},
@@ -384,7 +403,7 @@ async function mountPageHarness(options: {
 		document: fakeDocument,
 		localStorage: local.storage,
 		sessionStorage: session.storage,
-		navigator: { onLine: true },
+		navigator: navigatorStub,
 		fetch: options.fetchImpl,
 		URL,
 		URLSearchParams,
@@ -448,6 +467,7 @@ async function mountPageHarness(options: {
 	return {
 		api: capturedApi as CoverPageApi,
 		local,
+		navigatorStub,
 		cleanup() {
 			for (const fn of cleanups) {
 				try {
@@ -852,6 +872,295 @@ test('all session teardown and household transition handlers clear memoryCache a
 			await seedBothCaches();
 			harness.api.restoreGuestSession();
 			await assertBothCleared('restoreGuestSession');
+		} finally {
+			harness.cleanup();
+		}
+	});
+});
+
+test('offline reload with only queued covers preserves IndexedDB blobs and drains after re-authentication', async () => {
+	const fake = createFakeIndexedDb();
+	const queuedCover = await makeJpegCover('#c94a38');
+	const staleCover = await makeJpegCover('#333333');
+	const signedInUser: User = {
+		id: 'cook-offline-cover-only',
+		name: 'Morgan',
+		email: 'morgan@example.test',
+		householdId: 'home-offline-cover-only'
+	};
+	const serverState = createNewUserState();
+	serverState.recipes = [makeRecipe('r-offline-cover', queuedCover.path)];
+
+	const seed = makeStorage({
+		'flavorithm-last-account': JSON.stringify(signedInUser)
+	});
+	enqueueCoverUploadIds(seed.storage, signedInUser, [queuedCover.id]);
+
+	await withFakeIndexedDb(fake, async () => {
+		await putCachedCovers(
+			{ [queuedCover.id]: queuedCover.base64, [staleCover.id]: staleCover.base64 },
+			{ persist: true }
+		);
+		let onlineMode = false;
+		const uploadedIds: string[] = [];
+
+		const harness = await mountPageHarness({
+			storageSeed: Object.fromEntries(seed.map.entries()),
+			initialOnline: false,
+			fetchImpl: async (input, init) => {
+				const url = String(input);
+				const method = init?.method ?? 'GET';
+				if (!onlineMode) {
+					throw new TypeError('Failed to fetch');
+				}
+				if (url === '/api/auth' && method === 'POST') {
+					return Response.json({ user: signedInUser });
+				}
+				if (url === '/api/state' && method === 'GET') {
+					return new Response(
+						JSON.stringify({
+							state: serverState,
+							userId: signedInUser.id,
+							householdId: signedInUser.householdId
+						}),
+						{
+							status: 200,
+							headers: { 'content-type': 'application/json', etag: '"etag-off-cover-1"' }
+						}
+					);
+				}
+				if (url === '/api/recipe-covers/missing' && method === 'POST') {
+					return Response.json({
+						missing: uploadedIds.includes(queuedCover.id) ? [] : [queuedCover.id]
+					});
+				}
+				if (url === '/api/recipe-covers' && method === 'POST') {
+					const coverId = new Headers(init?.headers).get('x-flavorithm-cover-id') ?? '';
+					uploadedIds.push(coverId);
+					return Response.json({ image: `/api/recipe-covers/${coverId}` });
+				}
+				if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+					return Response.json({ connected: false, accounts: [], providers: [] });
+				}
+				return Response.json({});
+			}
+		});
+
+		try {
+			await flushAsync(60);
+			assert.equal(harness.api.user?.id, signedInUser.id);
+			assert.equal(harness.api.sessionExpired, true);
+			assert.deepEqual(Array.from(harness.api.coverPendingIds), [queuedCover.id]);
+			assert.equal(
+				fake.store.has(queuedCover.id),
+				true,
+				'queued cover blob must survive offline reload'
+			);
+			assert.equal(
+				fake.store.has(staleCover.id),
+				false,
+				'unqueued stale cover blob should be purged'
+			);
+
+			// Reconnect and re-authenticate -> queued cover drains automatically.
+			onlineMode = true;
+			harness.navigatorStub.onLine = true;
+			harness.api.online = true;
+			harness.api.authMode = 'login';
+			harness.api.email = signedInUser.email;
+			harness.api.password = 'valid password 123';
+			await harness.api.authenticate({ preventDefault() {} } as unknown as SubmitEvent);
+			await flushAsync(80);
+
+			assert.equal(harness.api.sessionExpired, false);
+			assert.deepEqual(uploadedIds, [queuedCover.id]);
+			assert.deepEqual(Array.from(harness.api.coverPendingIds), []);
+			assert.equal(fake.store.has(queuedCover.id), false);
+		} finally {
+			harness.cleanup();
+		}
+	});
+});
+
+test('HTTP 401 session expiry during /api/auth, /api/state, and uploadStagedCovers preserves queued IndexedDB blobs and drains after re-authentication', async () => {
+	const fake = createFakeIndexedDb();
+	const coverA = await makeJpegCover('#b45309');
+	const coverB = await makeJpegCover('#15803d');
+	const coverC = await makeJpegCover('#1d4ed8');
+	const coverD = await makeJpegCover('#7c3aed');
+	const signedInUser: User = {
+		id: 'cook-401-covers',
+		name: 'Jordan',
+		email: 'jordan@example.test',
+		householdId: 'home-401-covers'
+	};
+	const serverState = createNewUserState();
+	serverState.recipes = [
+		makeRecipe('r-401-a', coverA.path),
+		makeRecipe('r-401-b', coverB.path),
+		makeRecipe('r-401-c', coverC.path),
+		makeRecipe('r-401-d', coverD.path)
+	];
+
+	await withFakeIndexedDb(fake, async () => {
+		let authExpired = false;
+		let stateExpired = false;
+		let uploadExpired = false;
+		const serverPresent = new Set<string>([coverA.id, coverB.id, coverC.id, coverD.id]);
+		const uploadedIds = new Set<string>();
+		let uploadRequestsDuring401 = 0;
+
+		const harness = await mountPageHarness({
+			fetchImpl: async (input, init) => {
+				const url = String(input);
+				const method = init?.method ?? 'GET';
+				if (url.startsWith('/api/auth') && method === 'GET') {
+					return Response.json({
+						user: authExpired ? null : signedInUser,
+						state: authExpired ? undefined : serverState,
+						etag: '"etag-401-1"',
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null
+					});
+				}
+				if (url === '/api/auth' && method === 'POST') {
+					authExpired = false;
+					stateExpired = false;
+					uploadExpired = false;
+					return Response.json({ user: signedInUser });
+				}
+				if (url === '/api/state') {
+					if (stateExpired) {
+						return Response.json(
+							{ error: 'Authentication required', code: 'session_expired' },
+							{ status: 401 }
+						);
+					}
+					return new Response(
+						JSON.stringify({
+							state: serverState,
+							userId: signedInUser.id,
+							householdId: signedInUser.householdId
+						}),
+						{
+							status: 200,
+							headers: { 'content-type': 'application/json', etag: '"etag-401-1"' }
+						}
+					);
+				}
+				if (url === '/api/recipe-covers/missing' && method === 'POST') {
+					const parsed = JSON.parse(String(init?.body || '{}')) as { ids: string[] };
+					return Response.json({ missing: parsed.ids.filter((id) => !serverPresent.has(id)) });
+				}
+				if (url === '/api/recipe-covers' && method === 'POST') {
+					const coverId = new Headers(init?.headers).get('x-flavorithm-cover-id') ?? '';
+					if (uploadExpired) {
+						uploadRequestsDuring401 += 1;
+						return Response.json(
+							{ error: 'Authentication required', code: 'session_expired' },
+							{ status: 401 }
+						);
+					}
+					serverPresent.add(coverId);
+					uploadedIds.add(coverId);
+					return Response.json({ image: `/api/recipe-covers/${coverId}` });
+				}
+				if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+					return Response.json({ connected: false, accounts: [], providers: [] });
+				}
+				return Response.json({});
+			}
+		});
+
+		try {
+			await flushAsync(40);
+			assert.equal(harness.api.user?.id, signedInUser.id);
+
+			// 1. /api/auth expiry (refreshAuth returns user: null) preserves queued cover + IndexedDB blob.
+			serverPresent.delete(coverA.id);
+			await putCachedCover(coverA.id, coverA.base64, { persist: true });
+			enqueueCoverUploadIds(harness.local.storage, signedInUser, [coverA.id]);
+			authExpired = true;
+			await harness.api.refreshAuth();
+			await flushAsync(40);
+			assert.equal(harness.api.sessionExpired, true);
+			assert.deepEqual(readCoverUploadQueue(harness.local.storage, signedInUser).ids, [coverA.id]);
+			assert.equal(fake.store.has(coverA.id), true);
+
+			// Re-authenticate -> drains coverA.
+			harness.api.authMode = 'login';
+			harness.api.email = signedInUser.email;
+			harness.api.password = 'valid password 123';
+			await harness.api.authenticate({ preventDefault() {} } as unknown as SubmitEvent);
+			await flushAsync(80);
+			assert.equal(harness.api.sessionExpired, false);
+			assert.equal(uploadedIds.has(coverA.id), true);
+			assert.equal(fake.store.has(coverA.id), false);
+
+			// 2. /api/state 401 expiry preserves queued coverB + IndexedDB blob.
+			serverPresent.delete(coverB.id);
+			await putCachedCover(coverB.id, coverB.base64, { persist: true });
+			enqueueCoverUploadIds(harness.local.storage, signedInUser, [coverB.id]);
+			stateExpired = true;
+			harness.api.kitchen = {
+				...harness.api.kitchen,
+				pantry: [
+					...harness.api.kitchen.pantry,
+					{ id: 'p-401-state', name: 'Sea salt', quantity: 1, unit: 'tsp', category: 'Spices' }
+				]
+			};
+			await flushAsync(20);
+			await harness.api.retrySync();
+			await flushAsync(40);
+			assert.equal(harness.api.sessionExpired, true);
+			assert.deepEqual(readCoverUploadQueue(harness.local.storage, signedInUser).ids, [coverB.id]);
+			assert.equal(fake.store.has(coverB.id), true);
+
+			// Re-authenticate -> drains coverB.
+			harness.api.authMode = 'login';
+			harness.api.email = signedInUser.email;
+			harness.api.password = 'valid password 123';
+			await harness.api.authenticate({ preventDefault() {} } as unknown as SubmitEvent);
+			await flushAsync(80);
+			assert.equal(harness.api.sessionExpired, false);
+			assert.equal(uploadedIds.has(coverB.id), true);
+			assert.equal(fake.store.has(coverB.id), false);
+
+			// 3. uploadStagedCovers 401 expiry routes through handleSessionExpiryFailure,
+			//    aborts remaining workers, retains unsent cover IDs + IndexedDB blobs, and drains after re-auth.
+			serverPresent.delete(coverC.id);
+			serverPresent.delete(coverD.id);
+			await putCachedCovers(
+				{ [coverC.id]: coverC.base64, [coverD.id]: coverD.base64 },
+				{ persist: true }
+			);
+			uploadExpired = true;
+			await harness.api.uploadStagedCovers([coverC.id, coverD.id]);
+			await flushAsync(40);
+			assert.ok(uploadRequestsDuring401 >= 1);
+			assert.equal(harness.api.sessionExpired, true);
+			assert.deepEqual(readCoverUploadQueue(harness.local.storage, signedInUser).ids, [
+				coverC.id,
+				coverD.id
+			]);
+			assert.deepEqual(Array.from(harness.api.coverPendingIds), [coverC.id, coverD.id]);
+			assert.deepEqual(Array.from(harness.api.coverRestoreFailedIds), []);
+			assert.equal(fake.store.has(coverC.id), true);
+			assert.equal(fake.store.has(coverD.id), true);
+
+			// Re-authenticate -> drains coverC and coverD.
+			harness.api.authMode = 'login';
+			harness.api.email = signedInUser.email;
+			harness.api.password = 'valid password 123';
+			await harness.api.authenticate({ preventDefault() {} } as unknown as SubmitEvent);
+			await flushAsync(80);
+			assert.equal(harness.api.sessionExpired, false);
+			assert.equal(uploadedIds.has(coverC.id), true);
+			assert.equal(uploadedIds.has(coverD.id), true);
+			assert.deepEqual(Array.from(harness.api.coverPendingIds), []);
+			assert.equal(fake.store.has(coverC.id), false);
+			assert.equal(fake.store.has(coverD.id), false);
 		} finally {
 			harness.cleanup();
 		}

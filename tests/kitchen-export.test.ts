@@ -70,6 +70,7 @@ function renderSyncStatusHtml(props: {
 	coverSyncActive?: boolean;
 	coverSyncUploaded?: number;
 	coverSyncTotal?: number;
+	coverPendingCount?: number;
 	coverIssues?: Array<{
 		coverId: string;
 		recipeTitles: string[];
@@ -2334,7 +2335,7 @@ test('SyncStatus renders Review cover uploads disclosure panel with affected rec
 	assert.match(expandedHtml, /Retry covers/);
 	assert.match(expandedHtml, /Back up my changes/);
 
-	// Session expiry hides cover review controls and panel.
+	// Session expiry hides cover review controls and panel, and reports queued covers when present.
 	const expiredHtml = renderSyncStatusHtml({
 		kitchen,
 		online: true,
@@ -2344,11 +2345,108 @@ test('SyncStatus renders Review cover uploads disclosure panel with affected rec
 		conflicts: [],
 		sessionExpired: true,
 		coverReview: true,
+		coverPendingCount: 2,
 		coverIssues: issues,
 		retryCovers: () => {}
 	});
+	assert.match(
+		expiredHtml,
+		/Session expired · Sign in again to sync · 2 cover photos pending on this device/
+	);
 	assert.doesNotMatch(expiredHtml, /Review cover uploads/);
 	assert.doesNotMatch(expiredHtml, /Smoky Chili/);
+
+	// Cover review panel reflects pending recipe state when pending is true and omits failure copy when coverIssues is empty.
+	const pendingWithIssuesHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: true,
+		syncing: false,
+		conflicts: [],
+		coverReview: true,
+		coverPendingCount: 1,
+		coverIssues: issues,
+		retryCovers: () => {}
+	});
+	assert.match(
+		pendingWithIssuesHtml,
+		/1 cover photo is queued on this device and will retry when connected\./
+	);
+	assert.match(
+		pendingWithIssuesHtml,
+		/Your recipe changes are still pending on this device, and these cover photos need attention before they appear on other devices\./
+	);
+	assert.doesNotMatch(pendingWithIssuesHtml, /Your recipes are saved/);
+
+	const pendingNoIssuesHtml = renderSyncStatusHtml({
+		kitchen,
+		online: false,
+		ready: true,
+		pending: true,
+		syncing: false,
+		conflicts: [],
+		coverReview: true,
+		coverPendingCount: 2,
+		coverIssues: [],
+		retryCovers: () => {}
+	});
+	assert.match(pendingNoIssuesHtml, /Your recipe changes are still pending on this device\./);
+	assert.doesNotMatch(pendingNoIssuesHtml, /still need attention/);
+	assert.doesNotMatch(pendingNoIssuesHtml, /Your recipes are saved/);
+
+	const savedNoIssuesHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		coverReview: true,
+		coverPendingCount: 1,
+		coverIssues: [],
+		retryCovers: () => {}
+	});
+	assert.match(
+		savedNoIssuesHtml,
+		/1 cover photo is queued on this device and will retry when connected\./
+	);
+	assert.doesNotMatch(savedNoIssuesHtml, /still need attention/);
+	assert.doesNotMatch(savedNoIssuesHtml, /Your recipes are saved/);
+
+	// Retry controls remain reachable when error is active (enabled online, disabled while offline or syncing).
+	const errorOnlineHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		error: 'Temporary sync failure'
+	});
+	assert.match(errorOnlineHtml, />Retry sync<\/button>/);
+
+	const errorOfflineHtml = renderSyncStatusHtml({
+		kitchen,
+		online: false,
+		ready: true,
+		pending: true,
+		syncing: false,
+		conflicts: [],
+		error: 'Temporary sync failure'
+	});
+	assert.match(errorOfflineHtml, /<button[^>]*disabled[^>]*>Retry sync<\/button>/);
+
+	const errorSyncingHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: true,
+		syncing: true,
+		conflicts: [],
+		error: 'Temporary sync failure'
+	});
+	assert.match(errorSyncingHtml, /<button[^>]*disabled[^>]*>Retry sync<\/button>/);
 });
 
 test('mutating a parsed backup state forces replace-mode bounds validation again', () => {
