@@ -499,3 +499,58 @@ test('recipe-html-parser enforces 50-script limit, 500-microdata-scope limit, 20
 	);
 	assert.equal(latinResult.recipe.title, 'Café Tart');
 });
+
+test('decodeHtmlEntities and parseRecipeHtml decode culinary entities, reject NUL code points, and preserve tags and whitespace', () => {
+	assert.equal(
+		decodeHtmlEntities(
+			'9&Prime; &times; 13&Prime; pan &mdash; Chef&rsquo;s 1&frac12; cups at 350&deg;F (5&prime; rest)'
+		),
+		'9″ × 13″ pan — Chef’s 1½ cups at 350°F (5′ rest)'
+	);
+	assert.equal(
+		decodeHtmlEntities('Keep &#0; and &#x0; and &#x110000; and &unknown; literal'),
+		'Keep &#0; and &#x0; and &#x110000; and &unknown; literal'
+	);
+	assert.equal(
+		decodeHtmlEntities('<p>Use 1 < 2 &amp; 3&frac12; cups</p>\n  <span>Line 2</span>'),
+		'<p>Use 1 < 2 & 3½ cups</p>\n  <span>Line 2</span>'
+	);
+
+	const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+	<title>Chef&rsquo;s Tart &mdash; 9&Prime; &times; 13&Prime;</title>
+	<meta property="og:title" content="Chef&rsquo;s Tart &mdash; 350&deg;F">
+	<meta property="og:description" content="Bake at 350&deg;F&#10;Use 1&frac12; cups &#0; &#x0;">
+</head>
+<body>
+	<main>
+		<article>
+			<p>Bake in a 9&Prime; &times; 13&Prime; pan at 350&deg;F with 1&frac12; cups milk &#0; &#x0;.</p>
+			<div itemscope itemtype="https://schema.org/Recipe">
+				<span itemprop="name">Chef&rsquo;s Tart &mdash; Classic</span>
+				<ul>
+					<li itemprop="recipeIngredient">1&frac12; cups milk &times; 2</li>
+				</ul>
+				<p itemprop="recipeInstructions">Bake at 350&deg;F in a 9&Prime; pan &#0; &#x0;.</p>
+			</div>
+		</article>
+	</main>
+</body>
+</html>`;
+
+	const parsed = parseRecipeHtml(html, defaultParserOptions('https://recipes.example.com/tart'));
+
+	assert.deepEqual(parsed.pageTitles, ['Chef’s Tart — 9″ × 13″']);
+	assert.equal(parsed.metaTitle, 'Chef’s Tart — 350°F');
+	assert.equal(parsed.metaCaption, 'Bake at 350°F\nUse 1½ cups &#0; &#x0;');
+	assert.ok(
+		parsed.bodyText.includes('Bake in a 9″ × 13″ pan at 350°F with 1½ cups milk &#0; &#x0;.')
+	);
+	assert.equal(parsed.microdataRecipeCandidates.length, 1);
+	assert.equal(parsed.microdataRecipeCandidates[0].name, 'Chef’s Tart — Classic');
+	assert.deepEqual(parsed.microdataRecipeCandidates[0].recipeIngredient, ['1½ cups milk × 2']);
+	assert.deepEqual(parsed.microdataRecipeCandidates[0].recipeInstructions, [
+		'Bake at 350°F in a 9″ pan &#0; &#x0;.'
+	]);
+});

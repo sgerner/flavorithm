@@ -906,9 +906,9 @@ function stripHtmlTagsLinearly(input: string): string {
 	return out;
 }
 
-export function decodeRecipeText(value: string): string {
-	const withoutTags = stripHtmlTagsLinearly(value.replace(/<br\s*\/?>/gi, '\n'));
-	return withoutTags.replace(/&(#x[\da-f]+|#\d+|[a-z0-9]+);/gi, (full, rawEntity: string) => {
+export function decodeHtmlEntities(text: string): string {
+	if (!text.includes('&')) return text;
+	return text.replace(/&(#x[\da-f]+|#\d+|[a-z0-9]+);/gi, (full, rawEntity: string) => {
 		if (rawEntity === 'Prime') return '″';
 		const entity = rawEntity.toLowerCase();
 		if (Object.hasOwn(NAMED_HTML_ENTITIES, entity)) {
@@ -924,6 +924,11 @@ export function decodeRecipeText(value: string): string {
 		}
 		return full;
 	});
+}
+
+export function decodeRecipeText(value: string): string {
+	const withoutTags = stripHtmlTagsLinearly(value.replace(/<br\s*\/?>/gi, '\n'));
+	return decodeHtmlEntities(withoutTags);
 }
 
 function safeCodePoint(code: number): string | undefined {
