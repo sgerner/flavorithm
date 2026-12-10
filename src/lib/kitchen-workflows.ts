@@ -5825,6 +5825,182 @@ export function scaleWeekPlannedMeals(
 	};
 }
 
+type ClearPlannedMealsRangeResult =
+	| {
+			status: 'cleared';
+			state: AppState;
+			removedCount: number;
+			removedMealCount: number;
+			removedNoteCount: number;
+			mutatedDates: string[];
+	  }
+	| {
+			status: 'no-meals';
+			state: AppState;
+			removedCount: 0;
+			removedMealCount: 0;
+			removedNoteCount: 0;
+			mutatedDates: [];
+	  };
+
+function clearPlannedMealsInRange(
+	state: AppState,
+	startDate: string,
+	endDate: string,
+	now: Date = new Date(),
+	options?: RefreshMealPlanOptions
+): ClearPlannedMealsRangeResult {
+	let removedMealCount = 0;
+	let removedNoteCount = 0;
+	const mutatedDateSet = new Set<string>();
+	const nextMeals: Meal[] = [];
+
+	for (const meal of state.meals) {
+		const date = typeof meal.date === 'string' ? meal.date.trim() : '';
+		const slot = typeof meal.slot === 'string' ? meal.slot.trim() : '';
+		const hasRecipe = Boolean(typeof meal.recipeId === 'string' && meal.recipeId.trim());
+		const hasNote = Boolean(typeof meal.note === 'string' && meal.note.trim());
+		const isClearable =
+			!meal.completedAt &&
+			Boolean(slot) &&
+			slot.toLowerCase() !== 'unscheduled' &&
+			(hasRecipe || hasNote) &&
+			isExactCalendarKey(date) &&
+			date >= startDate &&
+			date <= endDate;
+		if (!isClearable) {
+			nextMeals.push(meal);
+			continue;
+		}
+		if (hasRecipe) removedMealCount += 1;
+		else removedNoteCount += 1;
+		mutatedDateSet.add(date);
+	}
+
+	const removedCount = removedMealCount + removedNoteCount;
+	if (removedCount === 0) {
+		return {
+			status: 'no-meals',
+			state,
+			removedCount: 0,
+			removedMealCount: 0,
+			removedNoteCount: 0,
+			mutatedDates: []
+		};
+	}
+
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const mutatedDates = [...mutatedDateSet];
+	const scopesToRefresh = affectedMealPlanScopes(state.shopping, mutatedDates, {
+		meals: state.meals,
+		now: safeNow
+	});
+	const nextState = refreshMealPlanScopes(
+		{ ...state, meals: nextMeals },
+		scopesToRefresh,
+		safeNow,
+		options
+	);
+	return {
+		status: 'cleared',
+		state: nextState,
+		removedCount,
+		removedMealCount,
+		removedNoteCount,
+		mutatedDates
+	};
+}
+
+/**
+ * Remove all uncompleted scheduled meals and planned notes within a Monday–Sunday week
+ * while preserving cooked meals and `'Unscheduled'` logs, then reconcile covering
+ * meal-plan shopping scopes.
+ */
+export function clearWeekPlannedMeals(
+	state: AppState,
+	input: {
+		weekStart: string;
+		weekEnd?: string;
+	},
+	now: Date = new Date(),
+	options?: RefreshMealPlanOptions
+):
+	| ClearPlannedMealsRangeResult
+	| {
+			status: 'invalid-week';
+			state: AppState;
+			removedCount: 0;
+			removedMealCount: 0;
+			removedNoteCount: 0;
+			mutatedDates: [];
+	  } {
+	const startDate = typeof input.weekStart === 'string' ? input.weekStart.trim() : '';
+	if (!isExactCalendarKey(startDate) || weekStartForDate(startDate) !== startDate) {
+		return {
+			status: 'invalid-week',
+			state,
+			removedCount: 0,
+			removedMealCount: 0,
+			removedNoteCount: 0,
+			mutatedDates: []
+		};
+	}
+	const expectedEnd = addDaysToCalendarKey(startDate, 6);
+	const endDate =
+		input.weekEnd !== undefined
+			? typeof input.weekEnd === 'string'
+				? input.weekEnd.trim()
+				: ''
+			: expectedEnd;
+	if (!expectedEnd || endDate !== expectedEnd) {
+		return {
+			status: 'invalid-week',
+			state,
+			removedCount: 0,
+			removedMealCount: 0,
+			removedNoteCount: 0,
+			mutatedDates: []
+		};
+	}
+	return clearPlannedMealsInRange(state, startDate, endDate, now, options);
+}
+
+/**
+ * Remove all uncompleted scheduled meals and planned notes on a single calendar date
+ * while preserving cooked meals and `'Unscheduled'` logs, then reconcile covering
+ * meal-plan shopping scopes.
+ */
+export function clearDayPlannedMeals(
+	state: AppState,
+	input: {
+		date: string;
+	},
+	now: Date = new Date(),
+	options?: RefreshMealPlanOptions
+):
+	| ClearPlannedMealsRangeResult
+	| {
+			status: 'invalid-date';
+			state: AppState;
+			removedCount: 0;
+			removedMealCount: 0;
+			removedNoteCount: 0;
+			mutatedDates: [];
+	  } {
+	const targetDate = typeof input.date === 'string' ? input.date.trim() : '';
+	if (!isExactCalendarKey(targetDate)) {
+		return {
+			status: 'invalid-date',
+			state,
+			removedCount: 0,
+			removedMealCount: 0,
+			removedNoteCount: 0,
+			mutatedDates: []
+		};
+	}
+	return clearPlannedMealsInRange(state, targetDate, targetDate, now, options);
+}
+
 export function cookPlannedMeal(
 	state: AppState,
 	input: {
