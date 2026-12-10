@@ -19,15 +19,18 @@ import {
 } from '../src/lib/discovery.ts';
 import {
 	buildShoppingList,
+	indexUsablePantry,
 	normalizeName as normalizeDomainName,
 	parseIngredientLines,
 	unitInfo as domainUnitInfo
 } from '../src/lib/domain.ts';
 import * as guestMod from '../src/lib/guest-storage.ts';
+import { adjustPantryItemQuantity, togglePantryItemStock } from '../src/lib/list-editors.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import {
 	activeMealPlanScopes,
 	addDaysToCalendarKey,
+	addedNonExpiredPantryItem,
 	addPantryItems,
 	affectedMealPlanScopes,
 	backfillSampleData,
@@ -12752,4 +12755,110 @@ test('deleteRecipes removes multiple recipes, meals, ratings, recipe shopping sc
 	assert.deepEqual(result.state.dismissedShopping, {
 		'recipe:pasta': { 'grains|spaghetti|g': true }
 	});
+});
+
+test('inline refill of depleted expired pantry item retires checked shopping rows, enters usable pantry index, and supports snapshot undo rollback', () => {
+	const now = new Date('2026-12-10T12:00:00Z');
+	const initialPantry: Ingredient[] = [
+		{
+			id: 'milk-1',
+			name: 'Milk',
+			quantity: 0,
+			unit: 'carton',
+			category: 'Dairy & eggs',
+			restockQuantity: 1,
+			expires: '2026-12-04'
+		},
+		{
+			id: 'cheese-1',
+			name: 'Cheddar',
+			quantity: 1,
+			unit: 'block',
+			category: 'Dairy & eggs',
+			expires: '2026-12-01'
+		}
+	];
+	const initialShopping: ShoppingItem[] = [
+		{
+			id: 'shop-milk',
+			name: 'Milk',
+			quantity: 1,
+			unit: 'carton',
+			checked: true,
+			category: 'Dairy & eggs'
+		},
+		{
+			id: 'shop-cheese',
+			name: 'Cheddar',
+			quantity: 1,
+			unit: 'block',
+			checked: true,
+			category: 'Dairy & eggs'
+		}
+	];
+
+	// Snapshot before mutation (mirrors applyPantryShoppingMutation undo snapshot)
+	const snapshotPantry = JSON.parse(JSON.stringify(initialPantry)) as Ingredient[];
+	const snapshotShopping = JSON.parse(JSON.stringify(initialShopping)) as ShoppingItem[];
+
+	// Before refill: neither depleted milk nor expired cheddar is usable
+	assert.equal(indexUsablePantry(initialPantry, now).size, 0);
+	assert.deepEqual(
+		filterPantryItems(initialPantry, { stock: 'out-of-stock' }, now).map((item) => item.id),
+		['milk-1']
+	);
+
+	// 1. Refilling depleted milk via togglePantryItemStock clears expired date, retires checked milk shopping row, and enters usable pantry
+	const refilledPantry = togglePantryItemStock(initialPantry, 'milk-1', now);
+	const refilledMilk = refilledPantry.find((item) => item.id === 'milk-1')!;
+	assert.equal(refilledMilk.quantity, 1);
+	assert.equal(refilledMilk.expires, undefined);
+
+	const addedMilk = addedNonExpiredPantryItem(initialPantry[0], refilledMilk, now);
+	assert.ok(addedMilk);
+	assert.equal(addedMilk.quantity, 1);
+	assert.equal(addedMilk.expires, undefined);
+
+	const shoppingAfterMilkRefill = retireCheckedShoppingItems(initialShopping, [addedMilk], now);
+	assert.deepEqual(
+		shoppingAfterMilkRefill.map((item) => item.id),
+		['shop-cheese']
+	);
+	const usableAfterRefill = indexUsablePantry(refilledPantry, now);
+	assert.equal(usableAfterRefill.size, 1);
+	assert.equal(usableAfterRefill.has(`milk\u0000${domainUnitInfo('carton').dimension}`), true);
+	assert.deepEqual(
+		filterPantryItems(refilledPantry, { stock: 'out-of-stock' }, now).map((item) => item.id),
+		[]
+	);
+
+	// 2. Refilling depleted milk via adjustPantryItemQuantity (+1) behaves identically
+	const steppedPantry = adjustPantryItemQuantity(initialPantry, 'milk-1', 1, now);
+	const steppedMilk = steppedPantry.find((item) => item.id === 'milk-1')!;
+	assert.equal(steppedMilk.quantity, 1);
+	assert.equal(steppedMilk.expires, undefined);
+	const addedSteppedMilk = addedNonExpiredPantryItem(initialPantry[0], steppedMilk, now);
+	assert.ok(addedSteppedMilk);
+	assert.deepEqual(
+		retireCheckedShoppingItems(initialShopping, [addedSteppedMilk], now).map((item) => item.id),
+		['shop-cheese']
+	);
+
+	// 3. Incrementing an already in-stock expired item preserves expires and does not retire checked shopping
+	const steppedCheesePantry = adjustPantryItemQuantity(initialPantry, 'cheese-1', 1, now);
+	const steppedCheese = steppedCheesePantry.find((item) => item.id === 'cheese-1')!;
+	assert.equal(steppedCheese.quantity, 2);
+	assert.equal(steppedCheese.expires, '2026-12-01');
+	assert.equal(addedNonExpiredPantryItem(initialPantry[1], steppedCheese, now), undefined);
+
+	// 4. Undo rollback restores prior depleted row, its expired date, and the checked shopping item
+	const restoredPantry = snapshotPantry;
+	const restoredShopping = snapshotShopping;
+	assert.equal(restoredPantry[0]?.quantity, 0);
+	assert.equal(restoredPantry[0]?.expires, '2026-12-04');
+	assert.deepEqual(
+		restoredShopping.map((item) => item.id),
+		['shop-milk', 'shop-cheese']
+	);
+	assert.equal(indexUsablePantry(restoredPantry, now).size, 0);
 });

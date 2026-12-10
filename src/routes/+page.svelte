@@ -3848,9 +3848,47 @@
 		await focusPantryEditButton(nextRowId);
 		return true;
 	}
+	function buildPantryQuickUpdateMessage(
+		previousItem: AppState['pantry'][number],
+		savedItem: AppState['pantry'][number],
+		details: {
+			clearedExpiredDate: boolean;
+			retiredCheckedShopping: boolean;
+			removedFromFilter: boolean;
+		}
+	): string {
+		if (
+			!details.clearedExpiredDate &&
+			!details.retiredCheckedShopping &&
+			!details.removedFromFilter
+		) {
+			return '';
+		}
+		const wasDepleted = !Number.isFinite(previousItem.quantity) || previousItem.quantity <= 0;
+		const isNowDepleted = !Number.isFinite(savedItem.quantity) || savedItem.quantity <= 0;
+		if (wasDepleted && !isNowDepleted) {
+			if (details.clearedExpiredDate && details.retiredCheckedShopping) {
+				return `Refilled ${savedItem.name}, cleared expired date, and updated your shopping list.`;
+			}
+			if (details.clearedExpiredDate) {
+				return `Refilled ${savedItem.name} and cleared its expired date.`;
+			}
+			if (details.retiredCheckedShopping) {
+				return `Refilled ${savedItem.name} and updated your shopping list.`;
+			}
+			return `Refilled ${savedItem.name}.`;
+		}
+		if (!wasDepleted && isNowDepleted) {
+			return `Marked ${savedItem.name} out of stock.`;
+		}
+		if (details.retiredCheckedShopping) {
+			return `Updated ${savedItem.name} and your shopping list.`;
+		}
+		return `Updated ${savedItem.name}.`;
+	}
 	async function applyPantryQuickUpdate(
 		item: AppState['pantry'][number],
-		updater: (pantry: AppState['pantry']) => AppState['pantry'],
+		updater: (pantry: AppState['pantry'], now: Date) => AppState['pantry'],
 		focusKind: PantryFocusKind
 	) {
 		if (!requireActiveHouseholdSession()) return;
@@ -3860,37 +3898,59 @@
 			pantryDraft = null;
 			pantryEditSubmitted = false;
 		}
-		const previousItem = kitchen.pantry.find((entry) => entry.id === item.id);
-		if (!previousItem) return;
 		const preEditMealScopes = activeMealPlanScopes(kitchen.shopping);
 		const preEditRecipeIds = activeRecipeScopeIds(kitchen.shopping, kitchen.recipes);
 		const previousIds = visiblePantry.map((entry) => entry.id);
-		const nextPantry = updater(kitchen.pantry);
-		const savedItem = nextPantry.find((entry) => entry.id === item.id);
-		if (savedItem === previousItem) return;
 		const now = currentCalendarNow();
-		kitchen.pantry = nextPantry;
-		if (savedItem) {
-			const added = addedNonExpiredPantryItem(previousItem, savedItem, now);
-			if (added) {
-				kitchen.shopping = retireCheckedShoppingItems(kitchen.shopping, [added], now);
+		let survivingIds: string[] = [];
+		const applied = applyPantryShoppingMutation({
+			refreshScopes: true,
+			extraScopes: preEditMealScopes,
+			extraRecipeIds: preEditRecipeIds,
+			staleMessage: 'Your kitchen changed again. Review the current items before editing.',
+			mutate: (previous) => {
+				const previousItem = previous.pantry.find((entry) => entry.id === item.id);
+				if (!previousItem) return null;
+				const nextPantry = updater(previous.pantry, now);
+				const savedItem = nextPantry.find((entry) => entry.id === item.id);
+				if (!savedItem || savedItem === previousItem) return null;
+				const added = addedNonExpiredPantryItem(previousItem, savedItem, now);
+				const nextShopping = added
+					? retireCheckedShoppingItems(previous.shopping, [added], now)
+					: previous.shopping.map((entry) => ({ ...entry }));
+				const clearedExpiredDate = Boolean(previousItem.expires && !savedItem.expires);
+				const retiredCheckedShopping =
+					nextShopping.length !== previous.shopping.length ||
+					nextShopping.some((entry, index) => {
+						const prior = previous.shopping[index];
+						return !prior || prior.id !== entry.id || prior.quantity !== entry.quantity;
+					});
+				survivingIds = sortPantryItems(
+					filterPantryItems(
+						nextPantry,
+						{
+							query: pantryQuery,
+							category: pantryCategory,
+							expiry: pantryFilter,
+							stock: pantryStock
+						},
+						now
+					),
+					pantrySort
+				).map((entry) => entry.id);
+				const removedFromFilter = previousIds.includes(item.id) && !survivingIds.includes(item.id);
+				return {
+					pantry: nextPantry,
+					shopping: nextShopping,
+					message: buildPantryQuickUpdateMessage(previousItem, savedItem, {
+						clearedExpiredDate,
+						retiredCheckedShopping,
+						removedFromFilter
+					})
+				};
 			}
-		}
-		const retired = refreshActiveScopes(preEditMealScopes, preEditRecipeIds);
-		notifyRetiredCustomized(retired);
-		const survivingIds = sortPantryItems(
-			filterPantryItems(
-				nextPantry,
-				{
-					query: pantryQuery,
-					category: pantryCategory,
-					expiry: pantryFilter,
-					stock: pantryStock
-				},
-				now
-			),
-			pantrySort
-		).map((entry) => entry.id);
+		});
+		if (!applied) return;
 		if (!survivingIds.length) announcePantryFilter();
 		const nextRowId = resolveNextSurvivingRowId(previousIds, item.id, survivingIds);
 		await focusPantryEditButton(nextRowId, focusKind);
@@ -3898,14 +3958,14 @@
 	async function adjustPantryQuantity(item: AppState['pantry'][number], delta: number) {
 		await applyPantryQuickUpdate(
 			item,
-			(pantry) => adjustPantryItemQuantity(pantry, item.id, delta),
+			(pantry, now) => adjustPantryItemQuantity(pantry, item.id, delta, now),
 			delta < 0 ? 'dec' : 'inc'
 		);
 	}
 	async function togglePantryStock(item: AppState['pantry'][number]) {
 		await applyPantryQuickUpdate(
 			item,
-			(pantry) => togglePantryItemStock(pantry, item.id),
+			(pantry, now) => togglePantryItemStock(pantry, item.id, now),
 			'stock-toggle'
 		);
 	}
@@ -4540,10 +4600,12 @@
 		mutate: (previous: AppState) => {
 			pantry: AppState['pantry'];
 			shopping: AppState['shopping'];
-			message: string;
+			message?: string;
 		} | null;
 		staleMessage: string;
 		refreshScopes?: boolean;
+		extraScopes?: Iterable<string>;
+		extraRecipeIds?: Iterable<string>;
 		afterApply?: () => void;
 		afterUndo?: () => void;
 	}): boolean {
@@ -4561,29 +4623,38 @@
 		if (!outcome) return false;
 		kitchen.pantry = outcome.pantry;
 		kitchen.shopping = outcome.shopping;
-		const retired = options.refreshScopes ? refreshActiveScopes() : 0;
+		const retired = options.refreshScopes
+			? refreshActiveScopes(options.extraScopes, options.extraRecipeIds)
+			: 0;
 		pruneEditingShoppingState();
 		const appliedPantry = JSON.stringify(kitchen.pantry);
 		const appliedShopping = JSON.stringify(kitchen.shopping);
 		const appliedDismissed = JSON.stringify(kitchen.dismissedShopping ?? null);
 		options.afterApply?.();
-		notify(`${outcome.message}${retiredCustomizedClause(retired)}`, () => {
-			if (
-				JSON.stringify(kitchen.pantry) === appliedPantry &&
-				JSON.stringify(kitchen.shopping) === appliedShopping &&
-				JSON.stringify(kitchen.dismissedShopping ?? null) === appliedDismissed
-			) {
-				kitchen.pantry = previousPantry;
-				kitchen.shopping = previousShopping;
-				setDismissedShopping(previousDismissed);
-				trackedScopes = previousTrackedScopes;
-				trackedRecipeScopes = previousTrackedRecipeScopes;
-				options.afterUndo?.();
-				pruneEditingShoppingState();
-			} else {
-				notify(options.staleMessage);
-			}
-		});
+		const toastMessage = outcome.message
+			? `${outcome.message}${retiredCustomizedClause(retired)}`
+			: retired > 0
+				? `${retired} edited shopping ${retired === 1 ? 'item was' : 'items were'} cleared because ${retired === 1 ? 'it is' : 'they are'} now covered.`
+				: '';
+		if (toastMessage) {
+			notify(toastMessage, () => {
+				if (
+					JSON.stringify(kitchen.pantry) === appliedPantry &&
+					JSON.stringify(kitchen.shopping) === appliedShopping &&
+					JSON.stringify(kitchen.dismissedShopping ?? null) === appliedDismissed
+				) {
+					kitchen.pantry = previousPantry;
+					kitchen.shopping = previousShopping;
+					setDismissedShopping(previousDismissed);
+					trackedScopes = previousTrackedScopes;
+					trackedRecipeScopes = previousTrackedRecipeScopes;
+					options.afterUndo?.();
+					pruneEditingShoppingState();
+				} else {
+					notify(options.staleMessage);
+				}
+			});
+		}
 		return true;
 	}
 	async function startEditingShoppingItem(

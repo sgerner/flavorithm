@@ -400,7 +400,7 @@
 		}
 		await applyLocalQuickUpdate(
 			item,
-			(items) => adjustPantryItemQuantity(items, item.id, delta),
+			(items) => adjustPantryItemQuantity(items, item.id, delta, now),
 			delta < 0 ? 'dec' : 'inc'
 		);
 	}
@@ -412,7 +412,7 @@
 		}
 		await applyLocalQuickUpdate(
 			item,
-			(items) => togglePantryItemStock(items, item.id),
+			(items) => togglePantryItemStock(items, item.id, now),
 			'stock-toggle'
 		);
 	}
