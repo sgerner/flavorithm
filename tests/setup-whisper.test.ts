@@ -523,16 +523,33 @@ test('verify-shell-scripts validates live hooks and POSIX scripts, rejects Bashi
 			[
 				'#!/bin/sh',
 				'set -eu',
-				'# Comments mentioning [[ (( local source function pipefail <<< &> |& ${var,,} are ignored',
-				"jq_filter='if [[ .a ]] then (( .b )) else local source function ${var,,} <<< &> |& end'",
+				'# Comments mentioning [[ (( local source function declare typeset shopt pipefail <<< &> |& ${var,,} are ignored',
+				"jq_filter='if [[ .a ]] then (( .b )) else local source function declare typeset shopt ${var,,} <<< &> |& end'",
+				'awk_filter=\'$1 == "ok" { print $2 }\'',
 				'raw_state="$(docker inspect --format \'{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}\' "$1" 2>/dev/null || true)"',
 				'docker tag flavorithm:rollback flavorithm:local',
-				'printf "%s\\n" local source function pipefail',
+				'printf "%s\\n" local source function declare typeset shopt pipefail ==',
 				'n=$((1 + 2))',
 				'trimmed="${raw_state%%|*}"',
 				'fallback="${trimmed:-default}"',
+				'if [ "$fallback" = "default" ] && test "$fallback" = "default" && [ "$fallback" != "==" ]; then',
+				'  printf "%s\\n" ok',
+				'fi',
+				'case_out="$(case "$fallback" in (a|b) printf "%s" ab ;; esac)"',
+				'subshell_out="$( (printf "%s" sub); printf "%s" "$case_out" )"',
+				'bt_out=`printf "%s" "$subshell_out"`',
+				'bt_quoted="`printf \'%s\' \\"$bt_out\\"`"',
 				"cat <<'EOF'",
-				'Non-shell heredoc with [[ ]] (( x++ )) local source function ${var,,} <<< &> |&',
+				'Single-quoted heredoc with [[ ]] (( x++ )) local declare typeset shopt ${var,,} $(local x=1) `local x=1` <<< &> |&',
+				'EOF',
+				'cat <<"EOF"',
+				'Double-quoted heredoc with ${var,,} $(local x=1) `local x=1`',
+				'EOF',
+				'cat <<\\EOF',
+				'Backslash-quoted heredoc with ${var,,} $(local x=1) `local x=1`',
+				'EOF',
+				'cat <<EOF',
+				'Unquoted heredoc with valid ${fallback:-ok} and escaped \\${var,,} \\$(local x=1) \\`local x=1\\`',
 				'EOF',
 				''
 			].join('\n'),
@@ -616,6 +633,71 @@ test('verify-shell-scripts validates live hooks and POSIX scripts, rejects Bashi
 			label: 'local keyword in command position',
 			script: '#!/bin/sh\ngreet() {\n  local name="world"\n  echo "$name"\n}\n',
 			expectedError: /'local' is not POSIX/
+		},
+		{
+			label: 'declare builtin in command position',
+			script: '#!/bin/sh\ndeclare -r x=1\n',
+			expectedError: /'declare' is not POSIX/
+		},
+		{
+			label: 'typeset builtin in command position',
+			script: '#!/bin/sh\ntypeset x=1\n',
+			expectedError: /'typeset' is not POSIX/
+		},
+		{
+			label: 'shopt builtin in command position',
+			script: '#!/bin/sh\nshopt -s nullglob\n',
+			expectedError: /'shopt' is not POSIX/
+		},
+		{
+			label: 'bracket test equality operator ==',
+			script: '#!/bin/sh\nif [ "$a" == "$b" ]; then echo ok; fi\n',
+			expectedError: /test equality operator '==' is not POSIX/
+		},
+		{
+			label: 'test command equality operator ==',
+			script: '#!/bin/sh\nif test "$a" == "$b"; then echo ok; fi\n',
+			expectedError: /test equality operator '==' is not POSIX/
+		},
+		{
+			label: 'Bashism inside case arm within double-quoted $(...)',
+			script: '#!/bin/sh\nout="$(case "$x" in a) echo "${var,,}" ;; esac)"\n',
+			expectedError: /case modification/i
+		},
+		{
+			label: 'Bashism after optional-paren case inside $(...)',
+			script: '#!/bin/sh\nout="$(case "$x" in (a|b) echo ok ;; esac; local y=1)"\n',
+			expectedError: /'local' is not POSIX/
+		},
+		{
+			label: 'Bashism after nested subshell inside $(...)',
+			script: '#!/bin/sh\nout="$( (echo ok); echo "${var,,}" )"\n',
+			expectedError: /case modification/i
+		},
+		{
+			label: 'Bashism inside backtick substitution',
+			script: '#!/bin/sh\nout=`local y=1; echo "$y"`\n',
+			expectedError: /'local' is not POSIX/
+		},
+		{
+			label: 'Bashism inside double-quoted backtick substitution',
+			script: '#!/bin/sh\nout="`echo \\${var,,}`"\n',
+			expectedError: /case modification/i
+		},
+		{
+			label: 'parameter expansion Bashism inside unquoted heredoc',
+			script: '#!/bin/sh\ncat <<EOF\n${var,,}\nEOF\n',
+			expectedError: /case modification/i
+		},
+		{
+			label: 'command substitution Bashism inside unquoted heredoc',
+			script: '#!/bin/sh\ncat <<-EOF\n\t$(local y=1)\n\tEOF\n',
+			expectedError: /'local' is not POSIX/
+		},
+		{
+			label: 'backtick Bashism inside unquoted heredoc',
+			script: '#!/bin/sh\ncat <<EOF\n`shopt -s nullglob`\nEOF\n',
+			expectedError: /'shopt' is not POSIX/
 		}
 	];
 

@@ -27,6 +27,7 @@ const DEFAULT_ROOT_DIR = fileURLToPath(new URL('..', import.meta.url));
  * @typedef {object} PendingHeredoc
  * @property {string} delimiter
  * @property {boolean} stripTabs
+ * @property {boolean} isQuoted
  * @property {number} startLine
  */
 
@@ -34,12 +35,22 @@ const DEFAULT_ROOT_DIR = fileURLToPath(new URL('..', import.meta.url));
  * @typedef {object} CollectedHeredoc
  * @property {string} delimiter
  * @property {string} body
+ * @property {boolean} isQuoted
  * @property {number} startLine
  */
 
+/** @typedef {'word' | 'in' | 'patternStart' | 'pattern' | 'body'} CaseParseState */
+
 export const SUPPORTED_SHELLS = new Set(['bash', 'sh']);
 
-const POSIX_DISALLOWED_KEYWORDS = new Set(['function', 'source', 'local']);
+const POSIX_DISALLOWED_KEYWORDS = new Set([
+	'function',
+	'source',
+	'local',
+	'declare',
+	'typeset',
+	'shopt'
+]);
 const COMMAND_PREFIX_KEYWORDS = new Set([
 	'if',
 	'then',
@@ -157,7 +168,7 @@ function parseShebangShell(firstLine) {
 /**
  * @param {string} source
  * @param {number} startIndex
- * @returns {{ delimiter: string; nextIndex: number }}
+ * @returns {{ delimiter: string; isQuoted: boolean; nextIndex: number }}
  */
 function readHeredocDelimiter(source, startIndex) {
 	const len = source.length;
@@ -165,10 +176,12 @@ function readHeredocDelimiter(source, startIndex) {
 	while (i < len && (source[i] === ' ' || source[i] === '\t')) i += 1;
 
 	let delimiter = '';
+	let isQuoted = false;
 	while (i < len) {
 		const ch = source[i] ?? '';
 		if (SHELL_METACHARS.has(ch)) break;
 		if (ch === "'") {
+			isQuoted = true;
 			i += 1;
 			while (i < len && source[i] !== "'") {
 				delimiter += source[i];
@@ -178,6 +191,7 @@ function readHeredocDelimiter(source, startIndex) {
 			continue;
 		}
 		if (ch === '"') {
+			isQuoted = true;
 			i += 1;
 			while (i < len && source[i] !== '"') {
 				if (source[i] === '\\' && i + 1 < len) {
@@ -190,6 +204,7 @@ function readHeredocDelimiter(source, startIndex) {
 			continue;
 		}
 		if (ch === '\\' && i + 1 < len) {
+			isQuoted = true;
 			i += 1;
 			delimiter += source[i];
 			i += 1;
@@ -198,7 +213,7 @@ function readHeredocDelimiter(source, startIndex) {
 		delimiter += ch;
 		i += 1;
 	}
-	return { delimiter, nextIndex: i };
+	return { delimiter, isQuoted, nextIndex: i };
 }
 
 /**
@@ -206,13 +221,19 @@ function readHeredocDelimiter(source, startIndex) {
  * and extracts heredoc bodies so embedded `#!/bin/sh` scripts inside `bash` can be validated.
  *
  * @param {string} source
- * @param {{ isPosix: boolean; label: string; heredocs: CollectedHeredoc[] }} ctx
+ * @param {{
+ *   isPosix: boolean;
+ *   label: string;
+ *   heredocs: CollectedHeredoc[];
+ *   lineOffset?: number;
+ *   mode?: 'commands' | 'unquoted-heredoc';
+ * }} ctx
  * @returns {void}
  */
 function scanShellSource(source, ctx) {
 	const len = source.length;
 	let i = 0;
-	let line = 1;
+	let line = 1 + (ctx.lineOffset ?? 0);
 	/** @type {PendingHeredoc[]} */
 	const pendingHeredocs = [];
 
@@ -267,8 +288,18 @@ function scanShellSource(source, ctx) {
 			ctx.heredocs.push({
 				delimiter: spec.delimiter,
 				body,
+				isQuoted: spec.isQuoted,
 				startLine: spec.startLine
 			});
+			if (ctx.isPosix && !spec.isQuoted && body.length > 0) {
+				scanShellSource(body, {
+					isPosix: true,
+					label: ctx.label,
+					heredocs: ctx.heredocs,
+					lineOffset: spec.startLine - 1,
+					mode: 'unquoted-heredoc'
+				});
+			}
 		}
 	};
 
@@ -327,6 +358,10 @@ function scanShellSource(source, ctx) {
 				}
 				continue;
 			}
+			if (ch === '`') {
+				scanBacktickSubstitution();
+				continue;
+			}
 			if (ch === '(') {
 				depth += 1;
 			} else if (ch === ')') {
@@ -338,18 +373,48 @@ function scanShellSource(source, ctx) {
 		}
 	};
 
-	const scanBacktickSubstitution = () => {
+	/**
+	 * @param {boolean} [inDoubleQuotes]
+	 */
+	const scanBacktickSubstitution = (inDoubleQuotes = false) => {
+		const startLine = line;
 		i += 1; // opening `
+		let inner = '';
 		while (i < len) {
-			const ch = source[i];
+			const ch = source[i] ?? '';
 			if (ch === '\\' && i + 1 < len) {
-				if (source[i + 1] === '\n') line += 1;
+				const next = source[i + 1] ?? '';
+				if (next === '\n') {
+					line += 1;
+					inner += '\\\n';
+				} else if (
+					next === '$' ||
+					next === '`' ||
+					next === '\\' ||
+					(inDoubleQuotes && next === '"')
+				) {
+					inner += next;
+				} else {
+					inner += `\\${next}`;
+				}
 				i += 2;
 				continue;
 			}
+			if (ch === '`') {
+				i += 1;
+				break;
+			}
 			if (ch === '\n') line += 1;
+			inner += ch;
 			i += 1;
-			if (ch === '`') return;
+		}
+		if (inner.length > 0) {
+			scanShellSource(inner, {
+				isPosix: ctx.isPosix,
+				label: ctx.label,
+				heredocs: ctx.heredocs,
+				lineOffset: startLine - 1
+			});
 		}
 	};
 
@@ -486,6 +551,35 @@ function scanShellSource(source, ctx) {
 				continue;
 			}
 			if (ch === '`') {
+				scanBacktickSubstitution(true);
+				continue;
+			}
+			if (ch === '\n') line += 1;
+			i += 1;
+		}
+	};
+
+	const scanUnquotedHeredoc = () => {
+		while (i < len) {
+			const ch = source[i];
+			if (ch === '\\' && i + 1 < len) {
+				if (source[i + 1] === '\n') line += 1;
+				i += 2;
+				continue;
+			}
+			if (ch === '$' && source[i + 1] === '{') {
+				scanParamExpansion();
+				continue;
+			}
+			if (ch === '$' && source[i + 1] === '(') {
+				if (source[i + 2] === '(') {
+					skipArithmeticExpansion();
+				} else {
+					scanCommandSubstitution();
+				}
+				continue;
+			}
+			if (ch === '`') {
 				scanBacktickSubstitution();
 				continue;
 			}
@@ -500,8 +594,18 @@ function scanShellSource(source, ctx) {
 	const scanCommands = (stopAtCloseParen) => {
 		let cmdPos = true;
 		let inSetCommand = false;
+		/** @type {'[' | 'test' | null} */
+		let testCommandKind = null;
 		let expectRedirectTarget = false;
 		let prevWordWasOptionO = false;
+		let subshellDepth = 0;
+		/** @type {CaseParseState[]} */
+		const caseStack = [];
+
+		/**
+		 * @returns {CaseParseState | undefined}
+		 */
+		const currentCaseState = () => caseStack[caseStack.length - 1];
 
 		while (i < len) {
 			const ch = source[i] ?? '';
@@ -519,6 +623,7 @@ function scanShellSource(source, ctx) {
 				consumePendingHeredocs();
 				cmdPos = true;
 				inSetCommand = false;
+				testCommandKind = null;
 				expectRedirectTarget = false;
 				prevWordWasOptionO = false;
 				continue;
@@ -530,33 +635,62 @@ function scanShellSource(source, ctx) {
 				continue;
 			}
 
-			// Closing paren of command substitution or subshell
+			// Closing paren of case pattern, subshell, or command substitution
 			if (ch === ')') {
 				i += 1;
+				const caseState = currentCaseState();
+				if (caseState === 'patternStart' || caseState === 'pattern') {
+					caseStack[caseStack.length - 1] = 'body';
+					cmdPos = true;
+					inSetCommand = false;
+					testCommandKind = null;
+					expectRedirectTarget = false;
+					prevWordWasOptionO = false;
+					continue;
+				}
+				if (subshellDepth > 0) {
+					subshellDepth -= 1;
+					cmdPos = true;
+					inSetCommand = false;
+					testCommandKind = null;
+					expectRedirectTarget = false;
+					prevWordWasOptionO = false;
+					continue;
+				}
 				if (stopAtCloseParen) return;
 				cmdPos = true;
 				inSetCommand = false;
+				testCommandKind = null;
 				expectRedirectTarget = false;
 				prevWordWasOptionO = false;
 				continue;
 			}
 
-			// Arithmetic command (( vs subshell (
+			// Optional leading '(' in case pattern, arithmetic command ((, or subshell (
 			if (ch === '(') {
+				if (currentCaseState() === 'patternStart') {
+					caseStack[caseStack.length - 1] = 'pattern';
+					i += 1;
+					continue;
+				}
 				if (source[i + 1] === '(') {
 					if (ctx.isPosix) {
 						failPosix("arithmetic command '(( ... ))' is not POSIX", line);
 					}
 					i += 2;
+					subshellDepth += 2;
 					cmdPos = true;
 					inSetCommand = false;
+					testCommandKind = null;
 					expectRedirectTarget = false;
 					prevWordWasOptionO = false;
 					continue;
 				}
 				i += 1;
+				subshellDepth += 1;
 				cmdPos = true;
 				inSetCommand = false;
+				testCommandKind = null;
 				expectRedirectTarget = false;
 				prevWordWasOptionO = false;
 				continue;
@@ -564,9 +698,14 @@ function scanShellSource(source, ctx) {
 
 			// Semicolon / ;;
 			if (ch === ';') {
-				i += source[i + 1] === ';' ? 2 : 1;
+				const isDoubleSemi = source[i + 1] === ';';
+				i += isDoubleSemi ? 2 : 1;
+				if (isDoubleSemi && currentCaseState() === 'body') {
+					caseStack[caseStack.length - 1] = 'patternStart';
+				}
 				cmdPos = true;
 				inSetCommand = false;
+				testCommandKind = null;
 				expectRedirectTarget = false;
 				prevWordWasOptionO = false;
 				continue;
@@ -584,8 +723,14 @@ function scanShellSource(source, ctx) {
 				} else {
 					i += 1;
 				}
+				const caseState = currentCaseState();
+				if (caseState === 'patternStart' || caseState === 'pattern') {
+					caseStack[caseStack.length - 1] = 'pattern';
+					continue;
+				}
 				cmdPos = true;
 				inSetCommand = false;
+				testCommandKind = null;
 				expectRedirectTarget = false;
 				prevWordWasOptionO = false;
 				continue;
@@ -605,6 +750,7 @@ function scanShellSource(source, ctx) {
 				i += source[i + 1] === '&' ? 2 : 1;
 				cmdPos = true;
 				inSetCommand = false;
+				testCommandKind = null;
 				expectRedirectTarget = false;
 				prevWordWasOptionO = false;
 				continue;
@@ -624,12 +770,13 @@ function scanShellSource(source, ctx) {
 					}
 					const stripTabs = source[i + 2] === '-';
 					i += stripTabs ? 3 : 2;
-					const { delimiter, nextIndex } = readHeredocDelimiter(source, i);
+					const { delimiter, isQuoted, nextIndex } = readHeredocDelimiter(source, i);
 					i = nextIndex;
 					if (delimiter.length > 0) {
 						pendingHeredocs.push({
 							delimiter,
 							stripTabs,
+							isQuoted,
 							startLine: line + 1
 						});
 					}
@@ -740,6 +887,39 @@ function scanShellSource(source, ctx) {
 				continue;
 			}
 
+			const caseState = currentCaseState();
+			if (caseState === 'word') {
+				caseStack[caseStack.length - 1] = 'in';
+				cmdPos = false;
+				prevWordWasOptionO = false;
+				continue;
+			}
+			if (caseState === 'in') {
+				if (isPlain && plainWord === 'in') {
+					caseStack[caseStack.length - 1] = 'patternStart';
+				}
+				cmdPos = false;
+				prevWordWasOptionO = false;
+				continue;
+			}
+			if (caseState === 'patternStart') {
+				if (isPlain && plainWord === 'esac') {
+					caseStack.pop();
+					cmdPos = false;
+					prevWordWasOptionO = false;
+					continue;
+				}
+				caseStack[caseStack.length - 1] = 'pattern';
+				cmdPos = false;
+				prevWordWasOptionO = false;
+				continue;
+			}
+			if (caseState === 'pattern') {
+				cmdPos = false;
+				prevWordWasOptionO = false;
+				continue;
+			}
+
 			if (isPlain && plainWord === '[[') {
 				if (ctx.isPosix) {
 					failPosix("extended test '[[' is not POSIX", wordStartLine);
@@ -751,11 +931,29 @@ function scanShellSource(source, ctx) {
 
 			if (cmdPos) {
 				if (isPlain) {
+					if (plainWord === 'case') {
+						caseStack.push('word');
+						cmdPos = false;
+						prevWordWasOptionO = false;
+						continue;
+					}
+					if (plainWord === 'esac' && caseState === 'body') {
+						caseStack.pop();
+						cmdPos = false;
+						prevWordWasOptionO = false;
+						continue;
+					}
 					if (ctx.isPosix && POSIX_DISALLOWED_KEYWORDS.has(plainWord) && source[i] !== ')') {
 						failPosix(`'${plainWord}' is not POSIX in command position`, wordStartLine);
 					}
 					if (plainWord === 'set') {
 						inSetCommand = true;
+						cmdPos = false;
+						prevWordWasOptionO = false;
+						continue;
+					}
+					if (plainWord === '[' || plainWord === 'test') {
+						testCommandKind = plainWord;
 						cmdPos = false;
 						prevWordWasOptionO = false;
 						continue;
@@ -771,13 +969,23 @@ function scanShellSource(source, ctx) {
 				continue;
 			}
 
-			// Argument position checks (e.g., set -o pipefail / set -euo pipefail)
-			if (ctx.isPosix && isPlain) {
-				if (
-					(inSetCommand || prevWordWasOptionO) &&
-					(plainWord === 'pipefail' || plainWord === '-opipefail' || plainWord === '+opipefail')
-				) {
-					failPosix("'pipefail' shell option is not POSIX", wordStartLine);
+			// Argument position checks (e.g., set -o pipefail / [ == ] / test ==)
+			if (isPlain) {
+				if (testCommandKind === '[' && plainWord === ']') {
+					testCommandKind = null;
+					prevWordWasOptionO = false;
+					continue;
+				}
+				if (ctx.isPosix) {
+					if (testCommandKind !== null && plainWord === '==') {
+						failPosix("test equality operator '==' is not POSIX (use '=')", wordStartLine);
+					}
+					if (
+						(inSetCommand || prevWordWasOptionO) &&
+						(plainWord === 'pipefail' || plainWord === '-opipefail' || plainWord === '+opipefail')
+					) {
+						failPosix("'pipefail' shell option is not POSIX", wordStartLine);
+					}
 				}
 			}
 			prevWordWasOptionO =
@@ -794,7 +1002,11 @@ function scanShellSource(source, ctx) {
 		scanCommands(true);
 	};
 
-	scanCommands(false);
+	if (ctx.mode === 'unquoted-heredoc') {
+		scanUnquotedHeredoc();
+	} else {
+		scanCommands(false);
+	}
 }
 
 /**
