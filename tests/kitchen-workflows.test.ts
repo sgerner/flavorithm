@@ -64,6 +64,7 @@ import {
 	hasSampleData,
 	inferIngredientCategory,
 	isClearableShoppingScope,
+	isPantryItemLowStock,
 	listPantryCategories,
 	listShoppingSourceScopes,
 	MANUAL_SHOPPING_SCOPE,
@@ -4648,6 +4649,7 @@ test('filterPantryItems stock filter and summarizePantryStock separate active an
 	assert.deepEqual(summarizePantryStock(items), {
 		total: 4,
 		inStock: 2,
+		lowStock: 0,
 		depleted: 2
 	});
 	assert.deepEqual(
@@ -12752,4 +12754,181 @@ test('deleteRecipes removes multiple recipes, meals, ratings, recipe shopping sc
 	assert.deepEqual(result.state.dismissedShopping, {
 		'recipe:pasta': { 'grains|spaghetti|g': true }
 	});
+});
+
+test('isPantryItemLowStock, summarizePantryStock, and filterPantryItems classify low-stock separately from depleted items', () => {
+	const now = new Date(2026, 11, 10, 12, 0);
+	const pantry: Ingredient[] = [
+		{
+			id: 'chickpeas',
+			name: 'chickpeas',
+			quantity: 1,
+			unit: 'can (15 oz)',
+			category: 'Canned goods',
+			minQuantity: 3
+		},
+		{
+			id: 'eggs',
+			name: 'eggs',
+			quantity: 4,
+			unit: 'large',
+			category: 'Dairy & eggs',
+			minQuantity: 6
+		},
+		{
+			id: 'oats',
+			name: 'oats',
+			quantity: 2,
+			unit: 'cup',
+			category: 'Grains',
+			minQuantity: 2
+		},
+		{
+			id: 'olive-oil',
+			name: 'olive oil',
+			quantity: 1,
+			unit: 'bottle',
+			category: 'Oils & condiments'
+		},
+		{
+			id: 'flour',
+			name: 'flour',
+			quantity: 0,
+			unit: 'kg',
+			category: 'Grains',
+			minQuantity: 1
+		}
+	];
+
+	assert.equal(isPantryItemLowStock(pantry[0]!), true);
+	assert.equal(isPantryItemLowStock(pantry[1]!), true);
+	assert.equal(isPantryItemLowStock(pantry[2]!), false);
+	assert.equal(isPantryItemLowStock(pantry[3]!), false);
+	assert.equal(isPantryItemLowStock(pantry[4]!), false);
+
+	assert.deepEqual(summarizePantryStock(pantry), {
+		total: 5,
+		inStock: 4,
+		lowStock: 2,
+		depleted: 1
+	});
+
+	assert.deepEqual(
+		filterPantryItems(pantry, { stock: 'low-stock' }, now).map((item) => item.id),
+		['chickpeas', 'eggs']
+	);
+	assert.deepEqual(
+		filterPantryItems(pantry, { stock: 'in-stock' }, now).map((item) => item.id),
+		['chickpeas', 'eggs', 'oats', 'olive-oil']
+	);
+	assert.deepEqual(
+		filterPantryItems(pantry, { stock: 'out-of-stock' }, now).map((item) => item.id),
+		['flour']
+	);
+});
+
+test('restockLowStockPantryItems queues shortage without removing pantry lots and deduplicates compatible unchecked shopping items', () => {
+	const pantry: Ingredient[] = [
+		{
+			id: 'chickpeas',
+			name: 'chickpeas',
+			quantity: 1,
+			unit: 'can',
+			category: 'Canned goods',
+			minQuantity: 3
+		},
+		{
+			id: 'eggs',
+			name: 'eggs',
+			quantity: 4,
+			unit: 'large',
+			category: 'Dairy & eggs',
+			minQuantity: 6
+		},
+		{
+			id: 'rice',
+			name: 'rice',
+			quantity: 200,
+			unit: 'g',
+			category: 'Grains',
+			minQuantity: 500
+		},
+		{
+			id: 'flour',
+			name: 'flour',
+			quantity: 0,
+			unit: 'kg',
+			category: 'Grains',
+			minQuantity: 2
+		},
+		{
+			id: 'oats',
+			name: 'oats',
+			quantity: 3,
+			unit: 'cup',
+			category: 'Grains',
+			minQuantity: 2
+		}
+	];
+
+	const existingShopping: ShoppingItem[] = [
+		{
+			id: 'shop-eggs',
+			name: 'eggs',
+			quantity: 6,
+			unit: 'large',
+			checked: false,
+			category: 'Dairy & eggs'
+		},
+		{
+			id: 'shop-rice-scoped',
+			name: 'rice',
+			quantity: 100,
+			unit: 'g',
+			checked: false,
+			sourceKey: 'recipe:stir-fry'
+		}
+	];
+
+	let seq = 1;
+	const single = workflowsMod.restockLowStockPantryItems(
+		pantry,
+		existingShopping,
+		['chickpeas'],
+		() => `low-${seq++}`
+	);
+	assert.equal(single.restockedCount, 1);
+	assert.equal(single.addedCount, 1);
+	// Pantry lot remains completely intact
+	assert.deepEqual(single.pantry, pantry);
+	const addedChickpeas = single.shopping.find((item) => item.name === 'chickpeas');
+	assert.ok(addedChickpeas);
+	assert.equal(addedChickpeas.quantity, 2);
+	assert.equal(addedChickpeas.unit, 'can');
+	assert.equal(addedChickpeas.category, 'Canned goods');
+
+	// Bulk restock across all low-stock items
+	const bulk = workflowsMod.restockLowStockPantryItems(
+		pantry,
+		existingShopping,
+		undefined,
+		() => `bulk-${seq++}`
+	);
+	assert.equal(bulk.restockedCount, 3);
+	assert.equal(bulk.addedCount, 1); // chickpeas added; eggs deduped; rice raised scoped floor
+	assert.deepEqual(bulk.pantry, pantry);
+	assert.equal(bulk.shopping.filter((item) => item.name === 'eggs').length, 1);
+	assert.equal(bulk.shopping.find((item) => item.name === 'chickpeas')?.quantity, 2);
+	const scopedRice = bulk.shopping.find((item) => item.id === 'shop-rice-scoped');
+	assert.equal(scopedRice?.quantity, 300);
+	assert.equal(scopedRice?.restockQuantity, 300);
+	// Depleted flour and well-stocked oats are not added
+	assert.equal(
+		bulk.shopping.some((item) => item.name === 'flour'),
+		false
+	);
+	assert.equal(
+		bulk.shopping.some((item) => item.name === 'oats'),
+		false
+	);
 });

@@ -890,7 +890,8 @@ test('sanitizeKitchenState and validateAppState preserve shopping categories, sa
 				quantity: 0,
 				unit: 'g',
 				category: 'Grains',
-				restockQuantity: 500
+				restockQuantity: 500,
+				minQuantity: 250
 			},
 			{
 				id: 'p-bad-baseline',
@@ -898,7 +899,8 @@ test('sanitizeKitchenState and validateAppState preserve shopping categories, sa
 				quantity: 0,
 				unit: 'tsp',
 				category: 'Spices',
-				restockQuantity: 0
+				restockQuantity: 0,
+				minQuantity: -2
 			}
 		],
 		shopping: [
@@ -946,9 +948,11 @@ test('sanitizeKitchenState and validateAppState preserve shopping categories, sa
 		quantity: 0,
 		unit: 'g',
 		category: 'Grains',
-		restockQuantity: 500
+		restockQuantity: 500,
+		minQuantity: 250
 	});
 	assert.equal('restockQuantity' in validated.pantry[1]!, false);
+	assert.equal('minQuantity' in validated.pantry[1]!, false);
 	assert.deepEqual(validated.shopping[0], {
 		id: 's-beans',
 		name: 'chickpeas',

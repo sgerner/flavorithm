@@ -28,6 +28,7 @@
 		expiryStatus,
 		filterPantryItems,
 		groupPantryByCategory,
+		isPantryItemLowStock,
 		listPantryCategories,
 		sortPantryItems,
 		summarizePantryStock,
@@ -77,6 +78,7 @@
 		onAnnounceFilter,
 		onAddIngredients,
 		onRestock,
+		onRestockLowStock,
 		onRestockExpired,
 		onDiscardExpired,
 		onRemoveItem,
@@ -114,6 +116,7 @@
 		onAnnounceFilter?: (debounced?: boolean) => void;
 		onAddIngredients: () => void;
 		onRestock: (selectedIds?: string[]) => void | Promise<void>;
+		onRestockLowStock?: (selectedIds?: string[]) => void | Promise<void>;
 		onRestockExpired?: (selectedIds?: string[]) => void | Promise<void>;
 		onDiscardExpired?: (selectedIds?: string[]) => void | Promise<void>;
 		onRemoveItem?: (item: AppState['pantry'][number]) => void | Promise<void>;
@@ -183,6 +186,7 @@
 			const name = normalizeLabelPart(item.name) || 'ingredient';
 			const editing = pantryDraft?.id === item.id;
 			const depleted = Number.isFinite(item.quantity) && item.quantity <= 0;
+			const lowStock = isPantryItemLowStock(item);
 			const expiry = expiryStatus(item.expires, now);
 			const expiresText = item.expires?.trim();
 			const amountText =
@@ -194,7 +198,9 @@
 						? disambiguateUseFirst(prefixSafeLabel('Use first', name, lotQualifier))
 						: undefined,
 				restock:
-					!editing && depleted ? disambiguateRestock(prefixSafeLabel('Restock', name)) : undefined,
+					!editing && (depleted || (lowStock && expiry !== 'expired'))
+						? disambiguateRestock(prefixSafeLabel('Restock', name))
+						: undefined,
 				discardRestock:
 					!editing && !depleted && expiry === 'expired' && item.quantity > 0
 						? disambiguateDiscardRestock(prefixSafeLabel('Discard & restock', name, lotQualifier))
@@ -500,8 +506,8 @@
 {#snippet pantryRowContent(item: AppState['pantry'][number])}
 	{@const expiry = expiryStatus(item.expires, now)}{@const itemDomId = encodeURIComponent(
 		item.id
-	)}{@const depleted = Number.isFinite(item.quantity) && item.quantity <= 0}{@const rowLabels =
-		pantryRowLabels.get(item.id)}
+	)}{@const depleted = Number.isFinite(item.quantity) && item.quantity <= 0}{@const lowStock =
+		isPantryItemLowStock(item)}{@const rowLabels = pantryRowLabels.get(item.id)}
 	{#if pantryDraft?.id === item.id}<form
 			class="pantry-edit-form"
 			bind:this={pantryEditForm}
@@ -597,6 +603,37 @@
 					/>{#if pantryEditErrors?.unit}<small
 							class="field-error"
 							id={`pantry-unit-${itemDomId}-error`}>{pantryEditErrors.unit}</small
+						>{/if}
+				</div>
+				<div class="pantry-field">
+					<label class="pantry-field-label" for={`pantry-min-stock-${itemDomId}`}
+						><span>Min stock</span><span class="visually-hidden">{` for ${item.name}`}</span></label
+					><input
+						{...fieldAria(`pantry-min-stock-${itemDomId}`, {
+							error: pantryEditErrors?.minQuantity
+						}).props}
+						type="text"
+						inputmode="decimal"
+						maxlength="20"
+						placeholder="Optional"
+						bind:value={
+							() =>
+								pantryDraft?.minQuantity === null || pantryDraft?.minQuantity === undefined
+									? ''
+									: String(pantryDraft.minQuantity),
+							(value) => {
+								if (pantryDraft) pantryDraft.minQuantity = value;
+							}
+						}
+						use:focusHandoff={{
+							row: '.pantry-row',
+							target: '.pantry-edit-button',
+							fallback: pantryEditFallback
+						}}
+						onkeydown={handlePantryInputKeydown}
+					/>{#if pantryEditErrors?.minQuantity}<small
+							class="field-error"
+							id={`pantry-min-stock-${itemDomId}-error`}>{pantryEditErrors.minQuantity}</small
 						>{/if}
 				</div>
 				<div class="pantry-field">
@@ -716,48 +753,73 @@
 							}}
 							onclick={() => void onRestockExpired?.([item.id])}
 							><ShoppingBasket size={14} aria-hidden="true" />Discard &amp; restock</button
-						>{:else if expiry === 'soon' && item.quantity > 0}<button
-							type="button"
-							class="text-button use-first"
-							aria-label={rowLabels?.useFirst ?? prefixSafeLabel('Use first', item.name)}
-							use:focusHandoff={{
-								target: '.discover-pantry-bar button, .filter-tabs button.active',
-								fallback: '#kitchen-content'
-							}}
-							onclick={() => onUseFirst([item])}
-							><Sparkles size={14} aria-hidden="true" />Use first</button
-						>{/if}</span
+						>{:else}{#if lowStock}<button
+								type="button"
+								class="text-button restock-item"
+								data-pantry-restock={item.id}
+								aria-label={rowLabels?.restock ?? prefixSafeLabel('Restock', item.name)}
+								use:focusHandoff={{
+									row: '.pantry-row',
+									target: '.restock-item, .pantry-edit-button',
+									fallback: pantryRestockFallback
+								}}
+								onclick={() => void onRestockLowStock?.([item.id])}
+								><ShoppingBasket size={14} aria-hidden="true" />Restock</button
+							>{/if}{#if expiry === 'soon' && item.quantity > 0}<button
+								type="button"
+								class="text-button use-first"
+								aria-label={rowLabels?.useFirst ?? prefixSafeLabel('Use first', item.name)}
+								use:focusHandoff={{
+									target: '.discover-pantry-bar button, .filter-tabs button.active',
+									fallback: '#kitchen-content'
+								}}
+								onclick={() => onUseFirst([item])}
+								><Sparkles size={14} aria-hidden="true" />Use first</button
+							>{/if}{/if}</span
 				></span
 			>
 		</span>
-		<div class="pantry-amount-stepper">
-			<button
-				type="button"
-				class="pantry-step-button"
-				data-pantry-dec={item.id}
-				disabled={depleted}
-				aria-label={rowLabels?.dec ?? prefixSafeLabel('Decrease quantity', item.name)}
-				onclick={() => void adjustPantryQuantity(item, -1)}
-				><Minus size={14} aria-hidden="true" /></button
-			><span class="pantry-amount" class:depleted
-				>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}</span
-			><button
-				type="button"
-				class="pantry-step-button"
-				data-pantry-inc={item.id}
-				aria-label={rowLabels?.inc ?? prefixSafeLabel('Increase quantity', item.name)}
-				onclick={() => void adjustPantryQuantity(item, 1)}
-				><Plus size={14} aria-hidden="true" /></button
-			>
+		<div class="pantry-amount-cell">
+			<div class="pantry-amount-stepper">
+				<button
+					type="button"
+					class="pantry-step-button"
+					data-pantry-dec={item.id}
+					disabled={depleted}
+					aria-label={rowLabels?.dec ?? prefixSafeLabel('Decrease quantity', item.name)}
+					onclick={() => void adjustPantryQuantity(item, -1)}
+					><Minus size={14} aria-hidden="true" /></button
+				><span class="pantry-amount" class:depleted
+					>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}</span
+				><button
+					type="button"
+					class="pantry-step-button"
+					data-pantry-inc={item.id}
+					aria-label={rowLabels?.inc ?? prefixSafeLabel('Increase quantity', item.name)}
+					onclick={() => void adjustPantryQuantity(item, 1)}
+					><Plus size={14} aria-hidden="true" /></button
+				>
+			</div>
+			{#if item.minQuantity !== undefined && Number.isFinite(item.minQuantity) && item.minQuantity > 0}<small
+					class="pantry-min-hint"
+					>Min {formatRecipeQuantity(item.minQuantity)}{item.unit ? ` ${item.unit}` : ''}</small
+				>{/if}
 		</div>
 		<span class="pantry-expiry"
-			><small
-				class="expiry-badge"
-				class:depleted
-				class:expired={!depleted && expiry === 'expired'}
-				class:soon={!depleted && expiry === 'soon'}
-				>{depleted ? 'Depleted' : expiryBadgeLabel(expiry)}</small
-			>{#if item.expires}<small class="pantry-date">{item.expires}</small>{/if}</span
+			>{#if depleted}<small class="expiry-badge depleted">Depleted</small>{#if item.expires}<small
+						class="pantry-date">{item.expires}</small
+					>{/if}{:else if lowStock}<small class="expiry-badge low-stock">Low stock</small
+				>{#if expiry === 'expired' || expiry === 'soon'}<small
+						class="expiry-badge"
+						class:expired={expiry === 'expired'}
+						class:soon={expiry === 'soon'}>{expiryBadgeLabel(expiry)}</small
+					>{/if}{#if item.expires}<small class="pantry-date">{item.expires}</small>{:else}<small
+						class="pantry-date">No date</small
+					>{/if}{:else}<small
+					class="expiry-badge"
+					class:expired={expiry === 'expired'}
+					class:soon={expiry === 'soon'}>{expiryBadgeLabel(expiry)}</small
+				>{#if item.expires}<small class="pantry-date">{item.expires}</small>{/if}{/if}</span
 		>
 		<div class="pantry-row-actions" role="group" aria-labelledby={`pantry-item-${itemDomId}`}>
 			<button
@@ -816,11 +878,21 @@
 			><span><b>{pantryStockSummary.inStock}</b> in stock</span><span
 				class="pantry-summary-divider"
 				aria-hidden="true">·</span
-			><span><b>{pantryStockSummary.depleted}</b> depleted</span>{#if expiredInStockCount > 0}<span
-					class="pantry-summary-divider"
-					aria-hidden="true">·</span
+			><span class="low-stock-count" class:has-low-stock={pantryStockSummary.lowStock > 0}
+				><b>{pantryStockSummary.lowStock}</b> low stock</span
+			><span class="pantry-summary-divider" aria-hidden="true">·</span><span
+				><b>{pantryStockSummary.depleted}</b> depleted</span
+			>{#if expiredInStockCount > 0}<span class="pantry-summary-divider" aria-hidden="true">·</span
 				><span><b>{expiredInStockCount}</b> expired</span>{/if}</span
-		>{#if pantryStockSummary.depleted > 0}<span class="depleted-actions"
+		>{#if pantryStockSummary.lowStock > 0}<span class="low-stock-actions"
+				><button
+					type="button"
+					class="text-button restock-low-stock"
+					use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
+					onclick={() => void onRestockLowStock?.()}
+					><ShoppingBasket size={16} aria-hidden="true" />Restock low stock</button
+				></span
+			>{/if}{#if pantryStockSummary.depleted > 0}<span class="depleted-actions"
 				><button
 					class="text-button restock-depleted"
 					use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
@@ -1152,6 +1224,9 @@
 	.pantry-summary-divider {
 		color: var(--muted);
 	}
+	.low-stock-count.has-low-stock b {
+		color: var(--warning-ink);
+	}
 	.pantry-summary-meta > button {
 		min-height: 44px;
 		min-width: 44px;
@@ -1257,11 +1332,23 @@
 		font-size: 12px;
 		line-height: 1.35;
 	}
+	.pantry-amount-cell {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 3px;
+		min-width: 0;
+	}
 	.pantry-amount-stepper {
 		display: inline-flex;
 		align-items: center;
 		gap: 8px;
 		min-width: 0;
+	}
+	.pantry-min-hint {
+		font-size: 12px;
+		color: var(--muted);
+		line-height: 1.3;
 	}
 	.pantry-step-button {
 		display: inline-flex;
@@ -1315,6 +1402,7 @@
 		padding: 6px 0;
 		font-size: 13px;
 	}
+	.low-stock-actions,
 	.depleted-actions,
 	.expired-actions {
 		display: flex;
@@ -1322,6 +1410,7 @@
 		align-items: center;
 		gap: 14px;
 	}
+	.low-stock-actions button,
 	.depleted-actions button,
 	.expired-actions button {
 		min-height: 44px;
@@ -1408,10 +1497,9 @@
 	}
 	.pantry-edit-fields {
 		display: grid;
-		grid-template-columns: minmax(90px, 0.8fr) minmax(100px, 1fr) minmax(130px, 1.2fr) minmax(
-				140px,
-				1.2fr
-			);
+		grid-template-columns:
+			minmax(80px, 0.8fr) minmax(90px, 0.9fr) minmax(90px, 0.85fr) minmax(120px, 1.15fr)
+			minmax(135px, 1.15fr);
 		gap: 10px;
 	}
 	.pantry-field {

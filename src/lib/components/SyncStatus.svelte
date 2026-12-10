@@ -167,6 +167,7 @@
 			unit: 'Unit',
 			category: 'Category',
 			restockQuantity: 'Restock amount',
+			minQuantity: 'Min stock',
 			recipeId: 'Recipe',
 			note: 'Note',
 			completedAt: 'Cooking status',

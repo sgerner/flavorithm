@@ -204,7 +204,8 @@ const pantry = z.object({
 	category: z.string().trim().min(1).max(100),
 	expires: z.union([date, z.literal('')]).optional(),
 	sample: z.boolean().optional(),
-	restockQuantity: z.number().positive().max(1000000).optional()
+	restockQuantity: z.number().positive().max(1000000).optional(),
+	minQuantity: z.number().positive().max(1000000).optional()
 });
 const meal = z
 	.object({

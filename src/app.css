@@ -6003,6 +6003,12 @@ textarea[aria-invalid='true'] {
 	color: var(--warning-ink);
 	font-weight: 600;
 }
+.expiry-badge.low-stock {
+	background: var(--warning-surface);
+	color: var(--warning-ink);
+	border: 1px solid color-mix(in srgb, var(--warning-ink) 32%, transparent);
+	font-weight: 600;
+}
 .expiry-badge.expired {
 	background: var(--danger-surface);
 	color: var(--danger-ink);

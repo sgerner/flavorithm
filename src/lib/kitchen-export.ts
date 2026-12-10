@@ -1680,6 +1680,21 @@ function mergeBackupIntoLiveKitchenDetailed(
 					if (!destination.category?.trim() && item.category?.trim()) {
 						destination.category = item.category;
 					}
+					if (
+						destination.minQuantity === undefined &&
+						item.minQuantity !== undefined &&
+						Number.isFinite(item.minQuantity) &&
+						item.minQuantity > 0
+					) {
+						const convertedMin = convertCompatibleQuantity(
+							item.minQuantity,
+							item.unit,
+							destination.unit
+						);
+						if (convertedMin !== undefined && convertedMin > 0) {
+							destination.minQuantity = Math.min(1_000_000, roundPantryQuantity(convertedMin));
+						}
+					}
 					addedCounts.pantry += 1;
 					continue;
 				}

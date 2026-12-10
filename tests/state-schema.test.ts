@@ -70,7 +70,8 @@ function buildFullNormalizedState(): AppState {
 				category: 'Grains',
 				expires: '2027-06-01',
 				sample: false,
-				restockQuantity: 1000
+				restockQuantity: 1000,
+				minQuantity: 250
 			}
 		],
 		recipes: [
@@ -366,4 +367,44 @@ test('menus schema validates optional menus, fast-path parity, duplicate ids, an
 		]
 	};
 	assert.equal(appStateSchema.safeParse(missingServings).success, false);
+});
+
+test('pantry minQuantity validates positive finite values up to 1,000,000 and rejects invalid values across schema and fast-path checks', () => {
+	const base = buildFullNormalizedState();
+	assert.equal(isStrictlyNormalizedKitchenState(base), true);
+	const parsed = appStateSchema.safeParse(base);
+	assert.equal(parsed.success, true);
+	assert.equal(parsed.data.pantry[0]?.minQuantity, 250);
+
+	// Boundary value 1,000,000 is valid
+	const maxValid = {
+		...base,
+		pantry: [{ ...base.pantry[0]!, minQuantity: 1_000_000 }]
+	};
+	assert.equal(isStrictlyNormalizedKitchenState(maxValid), true);
+	assert.equal(appStateSchema.safeParse(maxValid).success, true);
+
+	// Invalid values: 0, negative, NaN, Infinity, > 1_000_000
+	for (const badValue of [0, -0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1_000_001]) {
+		const invalid = {
+			...base,
+			pantry: [{ ...base.pantry[0]!, minQuantity: badValue }]
+		};
+		assert.equal(
+			isStrictlyNormalizedKitchenState(invalid),
+			false,
+			`fast-path should reject minQuantity=${String(badValue)}`
+		);
+		assert.equal(
+			appStateSchema.safeParse(invalid).success,
+			false,
+			`appStateSchema should reject minQuantity=${String(badValue)}`
+		);
+	}
+
+	// Omitting minQuantity remains strictly valid
+	const withoutMin = structuredClone(base);
+	delete withoutMin.pantry[0]!.minQuantity;
+	assert.equal(isStrictlyNormalizedKitchenState(withoutMin), true);
+	assert.equal(appStateSchema.safeParse(withoutMin).success, true);
 });

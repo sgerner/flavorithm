@@ -289,6 +289,7 @@
 		resolveShoppingSourceFilter,
 		restockDepletedPantryItems,
 		restockExpiredPantryItems,
+		restockLowStockPantryItems,
 		restoreShoppingRow,
 		retireCheckedShoppingItems,
 		retireOtherMealPlanScopes,
@@ -10969,6 +10970,30 @@
 			}
 		}
 	}
+	async function restockLowStockPantryItemsHandler(selectedIds?: string[]) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		const applied = applyPantryShoppingMutation({
+			mutate: (previous) => {
+				const result = restockLowStockPantryItems(previous.pantry, previous.shopping, selectedIds);
+				if (!result.restockedCount) return null;
+				const singleName =
+					selectedIds?.length === 1
+						? previous.pantry.find((item) => item.id === selectedIds[0])?.name
+						: undefined;
+				const message = singleName
+					? result.addedCount
+						? `${singleName} added to your shopping list.`
+						: `${singleName} is already on your shopping list.`
+					: result.addedCount
+						? `${result.addedCount} low-stock item${result.addedCount === 1 ? '' : 's'} added to your shopping list.`
+						: 'Low-stock items are already on your shopping list.';
+				return { pantry: result.pantry, shopping: result.shopping, message };
+			},
+			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+		});
+		if (!applied) return;
+	}
 	async function restockExpiredPantryItemsHandler(selectedIds?: string[]) {
 		if (!requireActiveHouseholdSession()) return;
 		commitInlineEdits();
@@ -15291,6 +15316,7 @@
 						onAnnounceFilter={announcePantryFilter}
 						onAddIngredients={() => openModal('pantry')}
 						onRestock={restockPantryItems}
+						onRestockLowStock={restockLowStockPantryItemsHandler}
 						onRestockExpired={restockExpiredPantryItemsHandler}
 						onDiscardExpired={discardExpiredPantryItemsHandler}
 						onRemoveItem={removePantryItem}

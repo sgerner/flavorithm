@@ -349,10 +349,16 @@ export function validatePantryDraft(draft: {
 	unit: string;
 	category: string;
 	expires: string;
+	minQuantity?: number | string | null | undefined;
 }) {
 	const name = draft.name.trim();
 	const quantity =
 		draft.quantity == null || String(draft.quantity).trim() === '' ? 0 : Number(draft.quantity);
+	const hasMinQuantity =
+		draft.minQuantity !== null &&
+		draft.minQuantity !== undefined &&
+		!(typeof draft.minQuantity === 'string' && draft.minQuantity.trim() === '');
+	const minQuantity = hasMinQuantity ? Number(draft.minQuantity) : undefined;
 	const expiry = draft.expires.trim();
 	const parsedExpiry = new Date(`${expiry}T00:00:00Z`);
 	return {
@@ -373,6 +379,13 @@ export function validatePantryDraft(draft: {
 				Number.isNaN(parsedExpiry.getTime()) ||
 				parsedExpiry.toISOString().slice(0, 10) !== expiry)
 				? 'Enter a valid best-before date.'
+				: '',
+		minQuantity:
+			hasMinQuantity &&
+			(!Number.isFinite(minQuantity) ||
+				(minQuantity as number) <= 0 ||
+				(minQuantity as number) > MAX_INGREDIENT_QUANTITY)
+				? 'Enter a minimum stock greater than 0 up to 1,000,000.'
 				: ''
 	};
 }

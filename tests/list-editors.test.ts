@@ -1176,3 +1176,169 @@ test('pantryFocusSelectors supports dec, inc, and stock-toggle and PantryView SS
 		/data-pantry-stock-toggle="eggs-out"[^>]*aria-pressed="false"[^>]*aria-label="Out of stock Eggs, 0 dozen"[^>]*>Out of stock<\/button>/
 	);
 });
+
+test('buildPantryStockOptions, createPantryDraft, applyPantryDraft, and validatePantryDraft support optional positive minQuantity and clearing removes the key', async () => {
+	const { validatePantryDraft } = await import('../src/lib/form-validation.ts');
+	const { isStrictlyNormalizedKitchenState } = await import('../src/lib/state-schema.ts');
+	const { createNewUserState } = await import('../src/lib/data.ts');
+
+	const options = listEditorsMod.buildPantryStockOptions({
+		total: 7,
+		inStock: 7,
+		lowStock: 2,
+		depleted: 0
+	});
+	assert.deepEqual(options, [
+		{ id: 'all', label: 'All stock', count: 7 },
+		{ id: 'in-stock', label: 'In stock', count: 7 },
+		{ id: 'low-stock', label: 'Low stock', count: 2 },
+		{ id: 'out-of-stock', label: 'Out of stock', count: 0 }
+	]);
+
+	const pantry: Ingredient[] = [
+		{
+			id: 'chickpeas',
+			name: 'chickpeas',
+			quantity: 1,
+			unit: 'can',
+			category: 'Canned goods'
+		}
+	];
+
+	// Set minQuantity via draft
+	const draft = listEditorsMod.createPantryDraft(pantry[0]!);
+	assert.equal(draft.minQuantity, '');
+	const withMin = applyPantryDraft(pantry, { ...draft, minQuantity: '3' });
+	assert.equal(withMin[0]?.minQuantity, 3);
+
+	// Edit minQuantity
+	const editDraft = listEditorsMod.createPantryDraft(withMin[0]!);
+	assert.equal(editDraft.minQuantity, '3');
+	const editedMin = applyPantryDraft(withMin, { ...editDraft, minQuantity: '5' });
+	assert.equal(editedMin[0]?.minQuantity, 5);
+
+	// Clear minQuantity removes key so strict state schema passes
+	const clearedMin = applyPantryDraft(editedMin, { ...editDraft, minQuantity: '' });
+	assert.equal('minQuantity' in clearedMin[0]!, false);
+	assert.equal(
+		isStrictlyNormalizedKitchenState({
+			...createNewUserState(),
+			pantry: clearedMin
+		}),
+		true
+	);
+
+	// Validation accepts blank and positive up to 1,000,000, rejects <= 0, non-numeric, and > 1,000,000
+	const baseDraft = {
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can',
+		category: 'Canned goods',
+		expires: ''
+	};
+	assert.equal(validatePantryDraft({ ...baseDraft, minQuantity: '' }).minQuantity, '');
+	assert.equal(validatePantryDraft({ ...baseDraft, minQuantity: '3' }).minQuantity, '');
+	assert.equal(validatePantryDraft({ ...baseDraft, minQuantity: '1000000' }).minQuantity, '');
+	assert.notEqual(validatePantryDraft({ ...baseDraft, minQuantity: '0' }).minQuantity, '');
+	assert.notEqual(validatePantryDraft({ ...baseDraft, minQuantity: '-2' }).minQuantity, '');
+	assert.notEqual(validatePantryDraft({ ...baseDraft, minQuantity: 'abc' }).minQuantity, '');
+	assert.notEqual(validatePantryDraft({ ...baseDraft, minQuantity: '1000001' }).minQuantity, '');
+
+	// PantryView SSR renders low-stock summary, Restock low stock, Low stock filter pill, badge, Min hint, row Restock, and inline Min stock input
+	const ToggleButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/ToggleButton.svelte'),
+			'src/lib/components/ToggleButton.svelte'
+		),
+		{ svelte, '#lib/focus.ts': focusMod },
+		{},
+		'ToggleButton.svelte'
+	);
+	const DisclosureButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/DisclosureButton.svelte'),
+			'src/lib/components/DisclosureButton.svelte'
+		),
+		{ svelte },
+		{},
+		'DisclosureButton.svelte'
+	);
+	const PantryViewServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/PantryView.svelte'),
+			'src/lib/components/PantryView.svelte'
+		),
+		{
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/aria-labels.ts': ariaLabelsMod,
+			'#lib/components/DisclosureButton.svelte': DisclosureButtonServer,
+			'#lib/components/ToggleButton.svelte': ToggleButtonServer,
+			'#lib/domain.ts': domainMod,
+			'#lib/focus.ts': focusMod,
+			'#lib/form-validation.ts': formValidationMod,
+			'#lib/kitchen-workflows.ts': workflowsMod,
+			'#lib/list-editors.ts': listEditorsMod,
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/recipe-collection.ts': recipeCollectionMod
+		},
+		{},
+		'PantryView.svelte'
+	);
+
+	const html = render(PantryViewServer, {
+		props: {
+			pantry: [
+				{
+					id: 'chickpeas',
+					name: 'chickpeas',
+					quantity: 1,
+					unit: 'can',
+					category: 'Canned goods',
+					minQuantity: 3
+				},
+				{
+					id: 'eggs',
+					name: 'eggs',
+					quantity: 4,
+					unit: 'large',
+					category: 'Dairy & eggs',
+					minQuantity: 6
+				}
+			],
+			pantryDraft: {
+				id: 'eggs',
+				name: 'eggs',
+				quantity: 4,
+				unit: 'large',
+				category: 'Dairy & eggs',
+				expires: '',
+				minQuantity: '6'
+			},
+			hasSampleRecords: false,
+			scanBusy: false,
+			busy: false,
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			onAddIngredients: () => {},
+			onRestock: () => {},
+			onRestockLowStock: () => {},
+			onFreshKitchen: () => {},
+			onScanClick: () => {},
+			onDictate: () => {},
+			onCancelScan: () => {},
+			onUseFirst: () => {},
+			onCookFromPantry: () => {}
+		}
+	}).body;
+
+	assert.match(html, /<b[^>]*>2<\/b> low stock/);
+	assert.match(html, /Restock low stock/);
+	assert.match(html, /<span>Low stock<\/span>/);
+	assert.match(html, /class="expiry-badge low-stock"[^>]*>Low stock<\/small>/);
+	assert.match(html, /class="pantry-min-hint[^"]*"[^>]*>Min 3 can<\/small>/);
+	assert.match(html, /data-pantry-restock="chickpeas"[^>]*>.*Restock<\/button>/);
+	assert.match(html, /for="pantry-min-stock-eggs"[^>]*><span>Min stock<\/span>/);
+});
