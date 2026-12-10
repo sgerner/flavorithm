@@ -3028,3 +3028,51 @@ test('parseIngredientLine handles shared prep lexicons, adverbs, cut attributes,
 		assert.equal(parsed.unit, expected.unit, `unit mismatch for "${line}"`);
 	}
 });
+
+test('matchRecipePantry skips lot-consumption allocations while preserving match parity and consumeRecipeFromPantry tracking', () => {
+	const now = new Date('2026-10-19T12:00:00Z');
+	const splitRecipe = recipe({
+		id: 'split-olive-oil',
+		title: 'Garlicky Greens',
+		servings: 2,
+		ingredients: [
+			{ name: 'olive oil', quantity: 2, unit: 'tbsp' },
+			{ name: 'olive oil', quantity: 2, unit: 'tbsp' },
+			{ name: 'spinach', quantity: 2, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' },
+			{ name: 'salt', quantity: 0, unit: 'tsp' }
+		]
+	});
+
+	// Empty pantry short-circuits matchRecipePantry while consumeRecipeFromPantry still tracks uncovered demand.
+	const emptyIndex = indexUsablePantry([], now);
+	assert.deepEqual(matchRecipePantry(splitRecipe, emptyIndex, now), {
+		matchedCount: 0,
+		available: 0,
+		expiring: 0
+	});
+	const emptyConsume = consumeRecipeFromPantry([], splitRecipe, 2, now);
+	assert.equal(emptyConsume.pantry.length, 0);
+	assert.equal(emptyConsume.uncoveredByBucket.size, 3);
+
+	const pantryLots = [pantry('olive oil', 3, 'tbsp'), pantry('spinach', 2, 'cup', '2026-10-20')];
+	const pantryIndex = indexUsablePantry(pantryLots, now);
+	const fromArray = matchRecipePantry(splitRecipe, pantryLots, now);
+	const fromIndex = matchRecipePantry(splitRecipe, pantryIndex, now);
+
+	assert.deepEqual(fromIndex, fromArray);
+	// 3 buckets (olive oil: 3/4, spinach: 1/1 expiring, garlic: 0/1); olive oil matches both split lines + spinach = 3 lines.
+	assert.equal(fromIndex.matchedCount, 3);
+	assert.ok(Math.abs(fromIndex.available - (0.75 + 1 + 0) / 3) < 1e-9);
+	assert.ok(Math.abs(fromIndex.expiring - 1 / 3) < 1e-9);
+
+	const consumed = consumeRecipeFromPantry(pantryLots, splitRecipe, 2, now);
+	assert.deepEqual(
+		consumed.pantry.map((item) => ({ name: item.name, quantity: item.quantity })),
+		[
+			{ name: 'olive oil', quantity: 0 },
+			{ name: 'spinach', quantity: 0 }
+		]
+	);
+	assert.equal(consumed.uncoveredByBucket.size, 2);
+});

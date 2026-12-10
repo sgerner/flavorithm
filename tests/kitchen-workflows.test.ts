@@ -19,6 +19,7 @@ import {
 } from '../src/lib/discovery.ts';
 import {
 	buildShoppingList,
+	indexUsablePantry,
 	normalizeName as normalizeDomainName,
 	parseIngredientLines,
 	unitInfo as domainUnitInfo
@@ -12752,4 +12753,163 @@ test('deleteRecipes removes multiple recipes, meals, ratings, recipe shopping sc
 	assert.deepEqual(result.state.dismissedShopping, {
 		'recipe:pasta': { 'grains|spaghetti|g': true }
 	});
+});
+
+test('rankPantryRecipes deduplicates pantryScores when matchIndex === pantryIndex and reuses cached lookup maps with bit-for-bit parity', () => {
+	const now = new Date('2026-10-22T12:00:00Z');
+	const prefs = preferences({
+		cuisines: ['Italian', 'Mediterranean'],
+		complexity: 'Easy',
+		diet: 'vegetarian',
+		allergies: 'peanuts'
+	});
+	const pantryItems = [
+		pantry('lentils', 2, 'cup', '2026-10-23'),
+		pantry('spinach', 3, 'cup', '2026-10-24'),
+		pantry('olive oil', 4, 'tbsp')
+	];
+	const priorityItems = [pantryItems[1]];
+	const candidates = [
+		recipe({
+			id: 'rec-lentil-soup',
+			title: 'Lentil Soup',
+			cuisine: 'Mediterranean',
+			difficulty: 'Easy',
+			rating: 5,
+			tags: ['vegetarian', 'weeknight'],
+			ingredients: [
+				{ name: 'lentils', quantity: 1, unit: 'cup' },
+				{ name: 'olive oil', quantity: 1, unit: 'tbsp' }
+			]
+		}),
+		recipe({
+			id: 'rec-spinach-pasta',
+			title: 'Spinach Pasta',
+			cuisine: 'Italian',
+			difficulty: 'Easy',
+			rating: 4,
+			tags: ['quick'],
+			ingredients: [{ name: 'spinach', quantity: 2, unit: 'cup' }]
+		}),
+		recipe({
+			id: 'rec-peanut-spinach',
+			title: 'Peanut Spinach Bowl',
+			cuisine: 'Thai',
+			difficulty: 'Moderate',
+			tags: ['spicy'],
+			ingredients: [
+				{ name: 'spinach', quantity: 1, unit: 'cup' },
+				{ name: 'peanuts', quantity: 2, unit: 'tbsp' }
+			]
+		}),
+		recipe({
+			id: 'rec-unmatched',
+			title: 'Mushroom Risotto',
+			cuisine: 'Italian',
+			difficulty: 'Moderate',
+			tags: ['comfort'],
+			ingredients: [{ name: 'arborio rice', quantity: 1, unit: 'cup' }]
+		})
+	];
+
+	function createCountingIndex(source: ReturnType<typeof indexUsablePantry>) {
+		let getCalls = 0;
+		const counting = new Map(source);
+		const origGet = counting.get.bind(counting);
+		counting.get = (key: string) => {
+			getCalls += 1;
+			return origGet(key);
+		};
+		return {
+			index: counting,
+			getCalls: () => getCalls,
+			reset: () => {
+				getCalls = 0;
+			}
+		};
+	}
+
+	const basePantryIndex = indexUsablePantry(pantryItems, now);
+	const basePriorityIndex = indexUsablePantry(priorityItems, now);
+
+	// 1. When matchIndex === pantryIndex without cached maps, rankPantryRecipes invokes matchRecipePantry once per recipe (not twice).
+	const singleRecipe = [candidates[1]]; // 1 ingredient: spinach
+	const singleCounter = createCountingIndex(basePantryIndex);
+	rankPantryRecipes(singleRecipe, pantryItems, prefs, undefined, now, {
+		pantryIndex: singleCounter.index,
+		matchIndex: singleCounter.index
+	});
+	assert.equal(singleCounter.getCalls(), 1);
+
+	// 2. When pantryMatches and targetPantryMatches are supplied, rankPantryRecipes and rankRecipes do zero pantry lookups.
+	const pantryMatches = new Map(
+		candidates.map((item) => [item.id, matchRecipePantry(item, basePantryIndex, now)])
+	);
+	const priorityMatches = new Map(
+		candidates.map((item) => [item.id, matchRecipePantry(item, basePriorityIndex, now)])
+	);
+	const compiled = discoveryMod.compileConflictPreferences(prefs);
+	const conflictReports = new Map(
+		candidates.map((item) => [
+			item.id,
+			discoveryMod.evaluateRecipeConflictsWithCompiled(item, compiled)
+		])
+	);
+
+	const pantryCounter = createCountingIndex(basePantryIndex);
+	const priorityCounter = createCountingIndex(basePriorityIndex);
+
+	const uncachedPantry = rankPantryRecipes(candidates, pantryItems, prefs, undefined, now, {
+		pantryIndex: basePantryIndex,
+		matchIndex: basePantryIndex
+	});
+	const cachedPantry = rankPantryRecipes(candidates, pantryItems, prefs, undefined, now, {
+		pantryIndex: pantryCounter.index,
+		matchIndex: pantryCounter.index,
+		pantryMatches,
+		targetPantryMatches: pantryMatches,
+		conflictReports
+	});
+	assert.equal(pantryCounter.getCalls(), 0);
+	assert.deepEqual(
+		cachedPantry.map((item) => item.id),
+		uncachedPantry.map((item) => item.id)
+	);
+
+	const uncachedPriority = rankPantryRecipes(candidates, pantryItems, prefs, priorityItems, now, {
+		pantryIndex: basePantryIndex,
+		matchIndex: basePriorityIndex
+	});
+	const cachedPriority = rankPantryRecipes(candidates, pantryItems, prefs, priorityItems, now, {
+		pantryIndex: pantryCounter.index,
+		matchIndex: priorityCounter.index,
+		pantryMatches,
+		targetPantryMatches: priorityMatches,
+		conflictReports
+	});
+	assert.equal(pantryCounter.getCalls(), 0);
+	assert.equal(priorityCounter.getCalls(), 0);
+	assert.deepEqual(
+		cachedPriority.map((item) => item.id),
+		uncachedPriority.map((item) => item.id)
+	);
+
+	for (const includeConflicts of [false, true]) {
+		pantryCounter.reset();
+		const uncachedRanked = rankRecipes(candidates, pantryItems, prefs, now, {
+			includeConflicts,
+			pantryIndex: basePantryIndex
+		});
+		const cachedRanked = rankRecipes(candidates, pantryItems, prefs, now, {
+			includeConflicts,
+			pantryIndex: pantryCounter.index,
+			pantryMatches,
+			conflictReports
+		});
+		assert.equal(pantryCounter.getCalls(), 0);
+		assert.deepEqual(
+			cachedRanked.map((item) => item.id),
+			uncachedRanked.map((item) => item.id)
+		);
+	}
 });

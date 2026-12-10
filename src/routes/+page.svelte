@@ -310,6 +310,7 @@
 		type PantryDraft,
 		type PantrySort,
 		type PantryStockFilter,
+		type RecipePantryMatch,
 		type ShoppingDishLink,
 		type ShoppingFilter,
 		type ShoppingItemSnapshot,
@@ -341,9 +342,11 @@
 		COOKING_TIME_VALUES,
 		DIET_OPTIONS,
 		MAX_ALLERGIES_LENGTH,
+		compileConflictPreferences,
 		createGenerateDraft,
 		dietLabel,
 		evaluateRecipeConflicts,
+		evaluateRecipeConflictsWithCompiled,
 		formatSavedPreferencesSummary,
 		hasActiveDiet,
 		hasActiveDietaryRestrictions,
@@ -356,7 +359,8 @@
 		rankPantryRecipes,
 		rankRecipes,
 		type CookingTimeOption,
-		type DietValue
+		type DietValue,
+		type RecipeConflictReport
 	} from '#lib/discovery.ts';
 	import {
 		applyBatchRecipeTagChanges,
@@ -3079,22 +3083,48 @@
 			? indexUsablePantry(activePriorityPantry, currentCalendarNow())
 			: usablePantryIndex
 	);
+	let recipePantryMatches = $derived.by(() => {
+		const now = currentCalendarNow();
+		const matches = new Map<string, RecipePantryMatch>();
+		for (const recipe of kitchen.recipes) {
+			matches.set(recipe.id, matchRecipePantry(recipe, usablePantryIndex, now));
+		}
+		return matches;
+	});
+	let targetPantryMatches = $derived.by(() => {
+		if (pantryMatchIndex === usablePantryIndex) return recipePantryMatches;
+		const now = currentCalendarNow();
+		const matches = new Map<string, RecipePantryMatch>();
+		for (const recipe of kitchen.recipes) {
+			matches.set(recipe.id, matchRecipePantry(recipe, pantryMatchIndex, now));
+		}
+		return matches;
+	});
+	let recipeConflictReports = $derived.by(() => {
+		const compiled = compileConflictPreferences(kitchen.preferences);
+		const reports = new Map<string, RecipeConflictReport>();
+		for (const recipe of kitchen.recipes) {
+			reports.set(recipe.id, evaluateRecipeConflictsWithCompiled(recipe, compiled));
+		}
+		return reports;
+	});
 	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
 	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
 	let recipeCookHistory = $derived(buildRecipeCookHistoryIndex(kitchen.meals));
 
 	let nonFacetMatched = $derived.by(() => {
-		const conflictPrefs = shouldHideConflicts
-			? { diet: kitchen.preferences.diet, allergies: kitchen.preferences.allergies }
-			: undefined;
+		const conflictReports = shouldHideConflicts ? recipeConflictReports : undefined;
 		const cookHistory = cookStatus !== 'all' ? recipeCookHistory : undefined;
 		const options =
-			conflictPrefs || cookHistory || ratingFilter !== 'any'
+			conflictReports || cookHistory || ratingFilter !== 'any'
 				? {
-						...(conflictPrefs
+						...(conflictReports
 							? {
 									hasConflict: (recipe: Recipe) =>
-										evaluateRecipeConflicts(recipe, conflictPrefs).hasConflict
+										(
+											conflictReports.get(recipe.id) ??
+											evaluateRecipeConflicts(recipe, kitchen.preferences)
+										).hasConflict
 								}
 							: {}),
 						...(ratingFilter !== 'any' ? { preferences: kitchen.preferences } : {}),
@@ -3127,9 +3157,13 @@
 	let facetScopedRecipes = $derived.by(() => {
 		if (!isPantryFilterActive) return nonFacetMatched;
 		if (!pantryMatchIndex.size) return [];
-		const now = currentCalendarNow();
+		const matches = targetPantryMatches;
 		return nonFacetMatched.filter(
-			(recipe) => matchRecipePantry(recipe, pantryMatchIndex, now).available > 0
+			(recipe) =>
+				(
+					matches.get(recipe.id) ??
+					matchRecipePantry(recipe, pantryMatchIndex, currentCalendarNow())
+				).available > 0
 		);
 	});
 	let matchingRecipes = $derived(
@@ -3150,7 +3184,10 @@
 					currentCalendarNow(),
 					{
 						pantryIndex: usablePantryIndex,
-						matchIndex: pantryMatchIndex
+						matchIndex: pantryMatchIndex,
+						pantryMatches: recipePantryMatches,
+						targetPantryMatches,
+						conflictReports: recipeConflictReports
 					}
 				)
 			: []
@@ -3630,7 +3667,9 @@
 	let rankedPickerRecipes = $derived(
 		rankRecipes(pickerMatchingRecipes, kitchen.pantry, kitchen.preferences, currentCalendarNow(), {
 			includeConflicts: true,
-			pantryIndex: usablePantryIndex
+			pantryIndex: usablePantryIndex,
+			pantryMatches: recipePantryMatches,
+			conflictReports: recipeConflictReports
 		})
 	);
 	let recipes = $derived.by(() => {
@@ -3645,7 +3684,9 @@
 				currentCalendarNow(),
 				{
 					includeConflicts: true,
-					pantryIndex: usablePantryIndex
+					pantryIndex: usablePantryIndex,
+					pantryMatches: recipePantryMatches,
+					conflictReports: recipeConflictReports
 				}
 			);
 		}
@@ -15080,13 +15121,18 @@
 								</div>
 							</div>{/if}
 						<div class="recipe-grid">
-							{#each recipes as recipe, i (recipe.id)}{@const conflict = evaluateRecipeConflicts(
-									recipe,
-									kitchen.preferences
-								)}{@const cardLabels = recipeCardLabels.get(recipe.id)}{@const tagDisplay =
-									resolveRecipeCardTags(recipe.tags, selectedTags, {
+							{#each recipes as recipe, i (recipe.id)}{@const conflict =
+									recipeConflictReports.get(recipe.id) ??
+									evaluateRecipeConflicts(recipe, kitchen.preferences)}{@const pantryMatch =
+									recipePantryMatches.get(recipe.id) ??
+									matchRecipePantry(recipe, usablePantryIndex)}{@const cardLabels =
+									recipeCardLabels.get(recipe.id)}{@const tagDisplay = resolveRecipeCardTags(
+									recipe.tags,
+									selectedTags,
+									{
 										expanded: Boolean(expandedCardTagIds[recipe.id])
-									})}{@const tagListId = `recipe-tags-${i}`}
+									}
+								)}{@const tagListId = `recipe-tags-${i}`}
 								<article
 									class="recipe-card"
 									class:batch-selected={page === 'saved' &&
@@ -15200,8 +15246,7 @@
 													currentCalendarNow()
 												)}</span
 											><span class="pantry-match"
-												><Leaf size={13} />{matchRecipePantry(recipe, usablePantryIndex)
-													.matchedCount} in your pantry</span
+												><Leaf size={13} />{pantryMatch.matchedCount} in your pantry</span
 											>
 										</div>
 									</div>

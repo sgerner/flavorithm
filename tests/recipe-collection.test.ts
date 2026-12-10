@@ -3474,3 +3474,64 @@ test('staged browse pipeline matches baseline across filters, facets, conflicts,
 		}
 	}
 });
+
+test('matchesRecipeSearch caches normalized search text in WeakMap across repeated queries and resolveRecipeCardTags handles Set-based matching', () => {
+	let sourceReads = 0;
+	const base = {
+		...recipe('cached-search-recipe'),
+		title: 'Crème Brûlée Tart',
+		cuisine: 'French',
+		tags: ['dessert', 'make-ahead'],
+		sourceName: 'J. Kenji López-Alt'
+	};
+	Object.defineProperty(base, 'source', {
+		enumerable: true,
+		configurable: true,
+		get() {
+			sourceReads += 1;
+			return 'https://www.seriouseats.com/recipes/creme-brulee-tart';
+		}
+	});
+
+	assert.equal(matchesRecipeSearch(base, 'seriouseats'), true);
+	assert.equal(sourceReads, 1);
+	assert.equal(matchesRecipeSearch(base, 'lopez'), true);
+	assert.equal(matchesRecipeSearch(base, 'creme brulee'), true);
+	assert.equal(matchesRecipeSearch(base, 'nonexistent'), false);
+	assert.equal(
+		sourceReads,
+		1,
+		'expected repeated queries on unchanged recipe reference to hit WeakMap cache without re-reading source'
+	);
+
+	const updatedRef = { ...base, title: 'Lemon Posset', source: 'https://example.com/lemon-posset' };
+	assert.equal(matchesRecipeSearch(updatedRef, 'lemon posset'), true);
+	assert.equal(matchesRecipeSearch(updatedRef, 'seriouseats'), false);
+
+	// Set-based resolveRecipeCardTags preserves empty activeTags fast-path and variant matching.
+	const noActive = resolveRecipeCardTags(['quick', 'soup', 'vegan', 'comfort', 'spicy'], []);
+	assert.deepEqual(
+		noActive.visible.map((entry) => ({ tag: entry.tag, active: entry.active })),
+		[
+			{ tag: 'quick', active: false },
+			{ tag: 'soup', active: false },
+			{ tag: 'vegan', active: false },
+			{ tag: 'comfort', active: false }
+		]
+	);
+	assert.equal(noActive.hiddenCount, 1);
+
+	const activeNormalized = resolveRecipeCardTags(
+		['quick', 'soups', 'vegan', 'comfort', 'weeknight-dinner'],
+		['  SOUP ', 'Weeknight Dinner', '']
+	);
+	assert.deepEqual(
+		activeNormalized.visible.map((entry) => ({ tag: entry.tag, active: entry.active })),
+		[
+			{ tag: 'soups', active: true },
+			{ tag: 'weeknight-dinner', active: true },
+			{ tag: 'quick', active: false },
+			{ tag: 'vegan', active: false }
+		]
+	);
+});

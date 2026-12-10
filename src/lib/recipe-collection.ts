@@ -554,16 +554,23 @@ export function resolveRecipeCardTags(
 	options?: { expanded?: boolean; limit?: number }
 ): RecipeCardTagDisplay {
 	const limit = Math.max(1, Math.trunc(options?.limit ?? DEFAULT_CARD_TAG_LIMIT));
+	const activeTagKeys = new Set<string>();
+	for (const entry of activeTags) {
+		const key = normalizeRecipeTagMatchKey(entry) || normalizeRecipeFacetKey(entry);
+		if (key) activeTagKeys.add(key);
+	}
 	const activeEntries: RecipeCardTagEntry[] = [];
 	const inactiveEntries: RecipeCardTagEntry[] = [];
 	for (let index = 0; index < tags.length; index += 1) {
 		const tag = tags[index]!;
-		const active = isRecipeTagActive(activeTags, tag);
+		const tagKey =
+			activeTagKeys.size > 0 ? normalizeRecipeTagMatchKey(tag) || normalizeRecipeFacetKey(tag) : '';
+		const active = Boolean(tagKey && activeTagKeys.has(tagKey));
 		const entry: RecipeCardTagEntry = { tag, index, active };
 		if (active) activeEntries.push(entry);
 		else inactiveEntries.push(entry);
 	}
-	const ordered = [...activeEntries, ...inactiveEntries];
+	const ordered = activeEntries.length ? [...activeEntries, ...inactiveEntries] : inactiveEntries;
 	const hasOverflow = ordered.length > limit;
 	const expanded = hasOverflow && Boolean(options?.expanded);
 	const visible = !hasOverflow || expanded ? ordered : ordered.slice(0, limit);
@@ -1736,10 +1743,10 @@ function normalizeRecipeSearchText(value: string): string {
 		.toLowerCase();
 }
 
-export function matchesRecipeSearch(recipe: Recipe, query: string): boolean {
-	const needle = normalizeRecipeSearchText(query.trim());
-	if (!needle) return true;
-	const haystack = normalizeRecipeSearchText(
+const recipeSearchTextCache = new WeakMap<Recipe, string>();
+
+function buildRecipeSearchText(recipe: Recipe): string {
+	return normalizeRecipeSearchText(
 		[
 			recipe.title,
 			recipe.cuisine,
@@ -1750,6 +1757,16 @@ export function matchesRecipeSearch(recipe: Recipe, query: string): boolean {
 			.filter(Boolean)
 			.join(' ')
 	);
+}
+
+export function matchesRecipeSearch(recipe: Recipe, query: string): boolean {
+	const needle = normalizeRecipeSearchText(query.trim());
+	if (!needle) return true;
+	let haystack = recipeSearchTextCache.get(recipe);
+	if (haystack === undefined) {
+		haystack = buildRecipeSearchText(recipe);
+		recipeSearchTextCache.set(recipe, haystack);
+	}
 	return haystack.includes(needle);
 }
 
