@@ -852,7 +852,7 @@ test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selec
 		/class="text-button shopping-transfer"[^>]*>Put all 1 purchased item in my pantry/
 	);
 	assert.equal(zeroMatchHtml.includes('shopping-complete'), false);
-	assert.equal(zeroMatchHtml.includes('All '), false);
+	assert.doesNotMatch(zeroMatchHtml, /All \d+ items? purchased/);
 
 	// 2b. Zero-match query combined with additional filters renders both Reset all filters and Clear search
 	const multiFilterEmptyHtml = render(ShoppingViewServer, {
@@ -1175,4 +1175,79 @@ test('pantryFocusSelectors supports dec, inc, and stock-toggle and PantryView SS
 		html,
 		/data-pantry-stock-toggle="eggs-out"[^>]*aria-pressed="false"[^>]*aria-label="Out of stock Eggs, 0 dozen"[^>]*>Out of stock<\/button>/
 	);
+});
+
+test('addQuickShoppingItems attaches normalized store and ShoppingView SSR renders store rail, badges, and store-scoped transfer', () => {
+	const shopping: AppState['shopping'] = [];
+	const quickRes = listEditorsMod.addQuickShoppingItems(
+		shopping,
+		'2 bags rolled oats',
+		false,
+		'  Costco  '
+	);
+	assert.equal(quickRes.cleared, true);
+	assert.equal(shopping.length, 1);
+	assert.equal(shopping[0]?.store, 'Costco');
+
+	const switched = listEditorsMod.switchShoppingDraft(shopping, '', null, shopping[0]!);
+	assert.equal(switched.draft.store, 'Costco');
+
+	const ShoppingViewServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/ShoppingView.svelte'),
+			'src/lib/components/ShoppingView.svelte'
+		),
+		{
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'@lucide/svelte': iconProxy,
+			'#lib/aria-labels.ts': ariaLabelsMod,
+			'#lib/domain.ts': domainMod,
+			'#lib/focus.ts': focusMod,
+			'#lib/kitchen-workflows.ts': workflowsMod,
+			'#lib/list-editors.ts': listEditorsMod,
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/planner.ts': plannerMod
+		},
+		{},
+		'ShoppingView.svelte'
+	);
+
+	const kitchen = dataMod.createInitialState();
+	kitchen.shopping = [
+		{ id: 'c1', name: 'Olive oil', quantity: 1, unit: 'bottle', checked: false, store: 'Costco' },
+		{ id: 'c2', name: 'Greek yogurt', quantity: 1, unit: 'tub', checked: true, store: 'costco' },
+		{
+			id: 'tj1',
+			name: 'Sourdough',
+			quantity: 1,
+			unit: 'loaf',
+			checked: false,
+			store: "Trader Joe's"
+		},
+		{ id: 'u1', name: 'Lemons', quantity: 3, unit: 'piece', checked: false }
+	];
+
+	const html = render(ShoppingViewServer, {
+		props: {
+			kitchen,
+			shoppingStoreFilter: 'costco',
+			quickAddStore: 'Costco',
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			notify: () => {},
+			onExportList: () => {},
+			onDictateShopping: () => {},
+			onMovePurchasedToPantry: () => {},
+			onBrowseRecipes: () => {}
+		}
+	}).body;
+
+	assert.match(html, /class="shopping-store-rail[^"]*"[^>]*aria-label="Store filters"/);
+	assert.match(html, /data-shopping-store-option="all"[^>]*>[\s\S]*?All stores[\s\S]*?4/);
+	assert.match(html, /aria-current="true"[^>]*data-shopping-store-option="costco"/);
+	assert.match(html, /1 of 2 purchased/);
+	assert.match(html, /data-shopping-store-badge="c1"[^>]*>Costco<\/span>/);
+	assert.equal(html.includes('Sourdough'), false);
+	assert.match(html, /Put 1 purchased item from Costco in my pantry/);
 });

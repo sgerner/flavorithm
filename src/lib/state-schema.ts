@@ -282,6 +282,7 @@ const rawShoppingItemSchema = z.object({
 	unit: z.string().max(40),
 	checked: z.boolean(),
 	note: z.string().max(200).optional(),
+	store: z.string().max(80).optional(),
 	category: z.string().max(100).optional(),
 	sourceKey: z.string().max(200).optional(),
 	requirementKey: z
@@ -452,6 +453,7 @@ export const appStateSchema = z
 			item: z.infer<typeof rawShoppingItemSchema>
 		): ShoppingItem => {
 			const note = item.note?.trim() || undefined;
+			const store = item.store?.trim() || undefined;
 			const category = item.category?.trim() || undefined;
 			const sourceKey = item.sourceKey?.trim() ? item.sourceKey : undefined;
 			const restockQuantity =
@@ -466,6 +468,7 @@ export const appStateSchema = z
 				unit: item.unit.trim() || 'piece',
 				checked: item.checked,
 				...(note !== undefined ? { note } : {}),
+				...(store !== undefined ? { store } : {}),
 				...(category !== undefined ? { category } : {}),
 				...(sourceKey !== undefined ? { sourceKey } : {}),
 				...(item.sample !== undefined ? { sample: item.sample } : {}),
@@ -757,6 +760,7 @@ const DED_REQ = ['pantryId', 'name', 'quantity', 'unit'] as const;
 const SHOPPING_REQ = ['id', 'name', 'quantity', 'unit', 'checked'] as const;
 const SHOPPING_OPT = [
 	'note',
+	'store',
 	'category',
 	'sourceKey',
 	'requirementKey',
@@ -852,6 +856,7 @@ function isFastNormalizedShoppingItem(item: unknown, cleanProto: boolean): item 
 		!isAlreadyTrimmedString(item.unit, 1, 40) ||
 		typeof item.checked !== 'boolean' ||
 		(item.note !== undefined && !isAlreadyTrimmedString(item.note, 1, 200)) ||
+		(item.store !== undefined && !isAlreadyTrimmedString(item.store, 1, 80)) ||
 		(item.category !== undefined && !isAlreadyTrimmedString(item.category, 1, 100)) ||
 		(item.sourceKey !== undefined &&
 			!(isBoundedString(item.sourceKey, 1, 200) && item.sourceKey.trim().length > 0)) ||
@@ -1225,6 +1230,7 @@ function cloneNormalizedShoppingItem(item: ShoppingItem): ShoppingItem {
 		unit: item.unit,
 		checked: item.checked,
 		...(item.note !== undefined ? { note: item.note } : {}),
+		...(item.store !== undefined ? { store: item.store } : {}),
 		...(item.category !== undefined ? { category: item.category } : {}),
 		...(item.sourceKey !== undefined ? { sourceKey: item.sourceKey } : {}),
 		...(item.sample !== undefined ? { sample: item.sample } : {}),

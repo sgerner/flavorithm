@@ -107,6 +107,7 @@ export interface ShoppingRowLabels {
 	editName: string;
 	editQuantity: string;
 	editUnit: string;
+	editStore: string;
 }
 
 /**
@@ -125,6 +126,7 @@ export function shoppingRowLabels(
 	const disambiguateEditName = createLabelDisambiguator();
 	const disambiguateEditQuantity = createLabelDisambiguator();
 	const disambiguateEditUnit = createLabelDisambiguator();
+	const disambiguateEditStore = createLabelDisambiguator();
 	const map = new Map<string, ShoppingRowLabels>();
 
 	for (const row of rows) {
@@ -148,7 +150,8 @@ export function shoppingRowLabels(
 			remove: disambiguateRemove(prefixSafeLabel('Remove', name, source, amount)),
 			editName: disambiguateEditName(prefixSafeLabel('Item name for', name, source, amount)),
 			editQuantity: disambiguateEditQuantity(prefixSafeLabel('Quantity of', name, source, amount)),
-			editUnit: disambiguateEditUnit(prefixSafeLabel('Unit for', name, source, amount))
+			editUnit: disambiguateEditUnit(prefixSafeLabel('Unit for', name, source, amount)),
+			editStore: disambiguateEditStore(prefixSafeLabel('Store for', name, source, amount))
 		});
 	}
 

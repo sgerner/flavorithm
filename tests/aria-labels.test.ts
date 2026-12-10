@@ -317,7 +317,8 @@ test('shoppingRowLabels disambiguates multi-scope rows, ordinals, checked state,
 		remove: 'Remove Spinach, Meal plan, 2 cup',
 		editName: 'Item name for Spinach, Meal plan, 2 cup',
 		editQuantity: 'Quantity of Spinach, Meal plan, 2 cup',
-		editUnit: 'Unit for Spinach, Meal plan, 2 cup'
+		editUnit: 'Unit for Spinach, Meal plan, 2 cup',
+		editStore: 'Store for Spinach, Meal plan, 2 cup'
 	});
 
 	assert.deepEqual(multiScope.get('rng'), {
@@ -328,7 +329,8 @@ test('shoppingRowLabels disambiguates multi-scope rows, ordinals, checked state,
 		remove: 'Remove Spinach, Meal plan, 2 cup (2)',
 		editName: 'Item name for Spinach, Meal plan, 2 cup (2)',
 		editQuantity: 'Quantity of Spinach, Meal plan, 2 cup (2)',
-		editUnit: 'Unit for Spinach, Meal plan, 2 cup (2)'
+		editUnit: 'Unit for Spinach, Meal plan, 2 cup (2)',
+		editStore: 'Store for Spinach, Meal plan, 2 cup (2)'
 	});
 
 	assert.deepEqual(multiScope.get('rec'), {
@@ -339,7 +341,8 @@ test('shoppingRowLabels disambiguates multi-scope rows, ordinals, checked state,
 		remove: 'Remove Spinach, Recipe, 150 g',
 		editName: 'Item name for Spinach, Recipe, 150 g',
 		editQuantity: 'Quantity of Spinach, Recipe, 150 g',
-		editUnit: 'Unit for Spinach, Recipe, 150 g'
+		editUnit: 'Unit for Spinach, Recipe, 150 g',
+		editStore: 'Store for Spinach, Recipe, 150 g'
 	});
 
 	// Unitless quantity omits trailing space
@@ -351,7 +354,8 @@ test('shoppingRowLabels disambiguates multi-scope rows, ordinals, checked state,
 		remove: 'Remove Spinach, Added by you, 3',
 		editName: 'Item name for Spinach, Added by you, 3',
 		editQuantity: 'Quantity of Spinach, Added by you, 3',
-		editUnit: 'Unit for Spinach, Added by you, 3'
+		editUnit: 'Unit for Spinach, Added by you, 3',
+		editStore: 'Store for Spinach, Added by you, 3'
 	});
 
 	// Blank name falls back to "shopping item"
@@ -363,7 +367,8 @@ test('shoppingRowLabels disambiguates multi-scope rows, ordinals, checked state,
 		remove: 'Remove shopping item, Added by you, 1',
 		editName: 'Item name for shopping item, Added by you, 1',
 		editQuantity: 'Quantity of shopping item, Added by you, 1',
-		editUnit: 'Unit for shopping item, Added by you, 1'
+		editUnit: 'Unit for shopping item, Added by you, 1',
+		editStore: 'Store for shopping item, Added by you, 1'
 	});
 
 	// WCAG 2.2 SC 2.5.3 / Technique G208 prefix checks on visible-text controls
@@ -376,6 +381,7 @@ test('shoppingRowLabels disambiguates multi-scope rows, ordinals, checked state,
 	assert.equal(startsWithVisibleLabel(wkLabels.editName, 'Item'), true);
 	assert.equal(startsWithVisibleLabel(wkLabels.editQuantity, 'Quantity'), true);
 	assert.equal(startsWithVisibleLabel(wkLabels.editUnit, 'Unit'), true);
+	assert.equal(startsWithVisibleLabel(wkLabels.editStore, 'Store'), true);
 
 	// Edit mode skips toggle and edit disambiguators so hidden controls do not shift sibling ordinals
 	const editingMode = shoppingRowLabels([

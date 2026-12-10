@@ -153,15 +153,31 @@ function specificCategory(category?: string): string | undefined {
 	return trimmed && trimmed.toLowerCase() !== 'pantry' ? trimmed : undefined;
 }
 
+export const MAX_SHOPPING_STORE_LENGTH = 80;
+export const UNASSIGNED_SHOPPING_STORE = '__unassigned__';
+
 function normalizeShoppingNote(note: string | undefined): string | undefined {
 	if (typeof note !== 'string') return undefined;
 	const trimmed = note.trim().slice(0, 200).trim();
 	return trimmed || undefined;
 }
 
+/** Trim and clamp an optional shopping store label to 1..80 characters. */
+export function normalizeShoppingStore(store: string | null | undefined): string | undefined {
+	if (typeof store !== 'string') return undefined;
+	const trimmed = store.trim().slice(0, MAX_SHOPPING_STORE_LENGTH).trim();
+	return trimmed || undefined;
+}
+
+/** Return the case-insensitive canonical key for a shopping store label. */
+export function normalizeShoppingStoreKey(store: string | null | undefined): string {
+	return normalizeShoppingStore(store)?.toLowerCase() ?? '';
+}
+
 /** Normalize a shopping item into canonical property order without undefined keys. */
 export function toCanonicalShoppingItem(item: ShoppingItem): ShoppingItem {
 	const note = normalizeShoppingNote(item.note);
+	const store = normalizeShoppingStore(item.store);
 	const category = item.category?.trim() ? item.category.trim().slice(0, 100) : undefined;
 	const sourceKey = item.sourceKey?.trim() ? item.sourceKey.trim().slice(0, 200) : undefined;
 	const restockQuantity =
@@ -194,6 +210,7 @@ export function toCanonicalShoppingItem(item: ShoppingItem): ShoppingItem {
 		unit: item.unit,
 		checked: item.checked,
 		...(note !== undefined ? { note } : {}),
+		...(store !== undefined ? { store } : {}),
 		...(category !== undefined ? { category } : {}),
 		...(sourceKey !== undefined ? { sourceKey } : {}),
 		...(item.sample !== undefined ? { sample: item.sample } : {}),
@@ -917,16 +934,27 @@ export function reconcileShoppingList(
 
 	const existingUncheckedIds = new Map<string, string>();
 	const existingUncheckedNotes = new Map<string, string>();
+	const existingUncheckedStores = new Map<string, string>();
 	const recordUncheckedNote = (item: ShoppingItem) => {
-		const existingNote = normalizeShoppingNote(item.note);
-		if (!existingNote) return;
 		const origKey = item.requirementKey
 			? normalizeLegacyBucketKey(item.requirementKey)
 			: bucketKey(item.name, item.unit);
-		if (!existingUncheckedNotes.has(origKey)) existingUncheckedNotes.set(origKey, existingNote);
 		const currentKey = bucketKey(item.name, item.unit);
-		if (!existingUncheckedNotes.has(currentKey)) {
-			existingUncheckedNotes.set(currentKey, existingNote);
+		const existingNote = normalizeShoppingNote(item.note);
+		if (existingNote) {
+			if (!existingUncheckedNotes.has(origKey)) existingUncheckedNotes.set(origKey, existingNote);
+			if (!existingUncheckedNotes.has(currentKey)) {
+				existingUncheckedNotes.set(currentKey, existingNote);
+			}
+		}
+		const existingStore = normalizeShoppingStore(item.store);
+		if (existingStore) {
+			if (!existingUncheckedStores.has(origKey)) {
+				existingUncheckedStores.set(origKey, existingStore);
+			}
+			if (!existingUncheckedStores.has(currentKey)) {
+				existingUncheckedStores.set(currentKey, existingStore);
+			}
 		}
 	};
 	const retained: ShoppingItem[] = [];
@@ -1089,6 +1117,10 @@ export function reconcileShoppingList(
 			normalizeShoppingNote(bucket.item.note) ?? existingUncheckedNotes.get(key);
 		if (preservedNote) nextRow.note = preservedNote;
 		else delete nextRow.note;
+		const preservedStore =
+			normalizeShoppingStore(bucket.item.store) ?? existingUncheckedStores.get(key);
+		if (preservedStore) nextRow.store = preservedStore;
+		else delete nextRow.store;
 		if (cat) nextRow.category = cat;
 		else delete nextRow.category;
 		if (floor && uncoveredFloorQty >= MIN_SHOPPING_QUANTITY) {
@@ -1149,6 +1181,10 @@ export function reconcileShoppingList(
 			if (!normalizeShoppingNote(existingUnscoped.note) && floorNote) {
 				existingUnscoped.note = floorNote;
 			}
+			const floorStore = existingUncheckedStores.get(key);
+			if (!normalizeShoppingStore(existingUnscoped.store) && floorStore) {
+				existingUnscoped.store = floorStore;
+			}
 			if (existingUnscoped.sample && !floor.sample) {
 				delete existingUnscoped.sample;
 			}
@@ -1196,6 +1232,7 @@ export type ShoppingItemSnapshot = Pick<
 	| 'quantity'
 	| 'unit'
 	| 'note'
+	| 'store'
 	| 'category'
 	| 'sample'
 	| 'restockQuantity'
@@ -1211,6 +1248,7 @@ export interface ShoppingItemDraft {
 	quantity: number | string | null;
 	unit: string;
 	note?: string;
+	store?: string;
 }
 
 export const MIN_SHOPPING_QUANTITY = 0.000001;
@@ -1224,11 +1262,14 @@ export function normalizeShoppingItem(
 	const prevQuantity = item.quantity;
 	const prevUnit = item.unit;
 	const prevNote = normalizeShoppingNote(item.note);
+	const prevStore = normalizeShoppingStore(item.store);
 	const wasCustomized = Boolean(item.customized);
 	const fallbackName = item.name.trim().slice(0, 200) || 'Shopping item';
 	const name = (draft ? draft.name : item.name).trim().slice(0, 200) || fallbackName;
 	const unit = (draft ? draft.unit : item.unit).trim().slice(0, 40) || 'piece';
 	const note = draft && draft.note !== undefined ? normalizeShoppingNote(draft.note) : prevNote;
+	const store =
+		draft && draft.store !== undefined ? normalizeShoppingStore(draft.store) : prevStore;
 	const rawQuantity: unknown = draft ? draft.quantity : item.quantity;
 	const parsed =
 		typeof rawQuantity === 'number' ||
@@ -1251,10 +1292,11 @@ export function normalizeShoppingItem(
 			: fallbackQuantity;
 	const changed = name !== prevName || quantity !== prevQuantity || unit !== prevUnit;
 	const noteChanged = note !== prevNote;
+	const storeChanged = store !== prevStore;
 
 	let sample = item.sample;
 	let restockSample = item.restockSample;
-	if (draft && (changed || noteChanged)) {
+	if (draft && (changed || noteChanged || storeChanged)) {
 		sample = undefined;
 		if (restockSample === true) restockSample = undefined;
 	}
@@ -1287,6 +1329,7 @@ export function normalizeShoppingItem(
 		unit,
 		checked: item.checked,
 		note,
+		store,
 		category: item.category,
 		sourceKey: item.sourceKey,
 		sample,
@@ -1305,6 +1348,10 @@ export function normalizeShoppingItem(
 			if (note !== undefined) draft.note = note;
 			else delete draft.note;
 		}
+		if (draft.store !== undefined) {
+			if (store !== undefined) draft.store = store;
+			else delete draft.store;
+		}
 	}
 	return item;
 }
@@ -1322,11 +1369,13 @@ export function setShoppingItemChecked(item: ShoppingItem, checked = !item.check
 /** Capture editable fields and provenance before inline editing begins. */
 export function snapshotShoppingItem(item: ShoppingItem): ShoppingItemSnapshot {
 	const note = normalizeShoppingNote(item.note);
+	const store = normalizeShoppingStore(item.store);
 	return {
 		name: item.name,
 		quantity: item.quantity,
 		unit: item.unit,
 		...(note !== undefined ? { note } : {}),
+		...(store !== undefined ? { store } : {}),
 		...(item.category !== undefined ? { category: item.category } : {}),
 		...(item.sample !== undefined ? { sample: item.sample } : {}),
 		...(item.restockQuantity !== undefined ? { restockQuantity: item.restockQuantity } : {}),
@@ -1360,6 +1409,7 @@ export function revertShoppingItem(
 		unit,
 		checked: item.checked,
 		note: snapshot.note,
+		store: snapshot.store,
 		category: snapshot.category,
 		sourceKey: item.sourceKey,
 		sample: snapshot.sample,
@@ -1447,6 +1497,7 @@ export type ShoppingSort = 'unpurchased-first' | 'name' | 'order';
 
 export type FilterShoppingOptions = {
 	query?: string;
+	storeFilter?: string;
 	recipesById?: ReadonlyMap<
 		string,
 		Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
@@ -1476,6 +1527,7 @@ function shoppingItemMatchesQuery(
 ): boolean {
 	if (normalizeShoppingSearchText(item.name).includes(normalizedQuery)) return true;
 	if (item.note && normalizeShoppingSearchText(item.note).includes(normalizedQuery)) return true;
+	if (item.store && normalizeShoppingSearchText(item.store).includes(normalizedQuery)) return true;
 	const sourceKey = item.sourceKey;
 	if (!sourceKey) return false;
 	if (sourceKey.startsWith('recipe:')) {
@@ -1513,7 +1565,7 @@ function shoppingItemMatchesQuery(
 	return false;
 }
 
-/** Filter shopping rows according to purchase status, source scope, and optional search query. */
+/** Filter shopping rows according to purchase status, source scope, store bucket, and optional search query. */
 export function filterShoppingItems(
 	shopping: ShoppingItem[],
 	filter: ShoppingFilter,
@@ -1521,6 +1573,11 @@ export function filterShoppingItems(
 	options?: FilterShoppingOptions
 ): ShoppingItem[] {
 	const normalizedSource = sourceFilter.trim() || 'all';
+	const rawStoreFilter = options?.storeFilter?.trim() || 'all';
+	const normalizedStore =
+		rawStoreFilter === 'all' || rawStoreFilter === UNASSIGNED_SHOPPING_STORE
+			? rawStoreFilter
+			: normalizeShoppingStoreKey(rawStoreFilter) || 'all';
 	const normalizedQuery = normalizeShoppingSearchText(options?.query);
 	const alwaysVisibleSet = new Set<string>();
 	if (options?.alwaysVisibleIds) {
@@ -1528,7 +1585,12 @@ export function filterShoppingItems(
 			if (id) alwaysVisibleSet.add(id);
 		}
 	}
-	if (normalizedSource === 'all' && filter === 'all' && !normalizedQuery) {
+	if (
+		normalizedSource === 'all' &&
+		normalizedStore === 'all' &&
+		filter === 'all' &&
+		!normalizedQuery
+	) {
 		return shopping;
 	}
 
@@ -1546,16 +1608,28 @@ export function filterShoppingItems(
 				? !item.sourceKey
 				: item.sourceKey === normalizedSource;
 
+	const matchesStore = (item: ShoppingItem): boolean =>
+		normalizedStore === 'all'
+			? true
+			: normalizedStore === UNASSIGNED_SHOPPING_STORE
+				? !normalizeShoppingStore(item.store)
+				: normalizeShoppingStoreKey(item.store) === normalizedStore;
+
 	const matchesStatus = (item: ShoppingItem): boolean =>
 		filter === 'unpurchased' ? !item.checked : true;
 
 	if (!normalizedQuery) {
 		if (alwaysVisibleSet.size === 0) {
-			const bySource = normalizedSource === 'all' ? shopping : shopping.filter(matchesSource);
-			return filter === 'unpurchased' ? bySource.filter((item) => !item.checked) : bySource;
+			const byScope =
+				normalizedSource === 'all' && normalizedStore === 'all'
+					? shopping
+					: shopping.filter((item) => matchesSource(item) && matchesStore(item));
+			return filter === 'unpurchased' ? byScope.filter((item) => !item.checked) : byScope;
 		}
 		return shopping.filter(
-			(item) => alwaysVisibleSet.has(item.id) || (matchesSource(item) && matchesStatus(item))
+			(item) =>
+				alwaysVisibleSet.has(item.id) ||
+				(matchesSource(item) && matchesStore(item) && matchesStatus(item))
 		);
 	}
 
@@ -1567,7 +1641,7 @@ export function filterShoppingItems(
 
 	return shopping.filter((item) => {
 		if (alwaysVisibleSet.has(item.id)) return true;
-		if (!matchesSource(item) || !matchesStatus(item)) return false;
+		if (!matchesSource(item) || !matchesStore(item) || !matchesStatus(item)) return false;
 		return (
 			pinnedSet.has(item.id) ||
 			shoppingItemMatchesQuery(item, normalizedQuery, options?.recipesById, attributionIndex)
@@ -1638,6 +1712,84 @@ export function resolveShoppingSourceFilter(
 		return shopping.some((item) => !item.sourceKey) ? MANUAL_SHOPPING_SCOPE : 'all';
 	}
 	return shopping.some((item) => item.sourceKey === normalized) ? normalized : 'all';
+}
+
+export type ShoppingStoreOption = {
+	key: string;
+	label: string;
+	count: number;
+	remainingCount: number;
+};
+
+/** Derive dynamic case-insensitive store buckets (`All stores`, distinct stores, and `Unassigned`) from shopping items. */
+export function listShoppingStores(
+	shopping: readonly Pick<ShoppingItem, 'checked' | 'store'>[]
+): ShoppingStoreOption[] {
+	const allRemaining = countRemainingShoppingItems(shopping);
+	const options: ShoppingStoreOption[] = [
+		{
+			key: 'all',
+			label: 'All stores',
+			count: shopping.length,
+			remainingCount: allRemaining
+		}
+	];
+	if (shopping.length === 0) return options;
+
+	const buckets = new Map<string, ShoppingStoreOption>();
+	let unassignedCount = 0;
+	let unassignedRemaining = 0;
+
+	for (const item of shopping) {
+		const storeLabel = normalizeShoppingStore(item.store);
+		if (!storeLabel) {
+			unassignedCount += 1;
+			if (!item.checked) unassignedRemaining += 1;
+			continue;
+		}
+		const key = storeLabel.toLowerCase();
+		const existing = buckets.get(key);
+		if (existing) {
+			existing.count += 1;
+			if (!item.checked) existing.remainingCount += 1;
+		} else {
+			buckets.set(key, {
+				key,
+				label: storeLabel,
+				count: 1,
+				remainingCount: item.checked ? 0 : 1
+			});
+		}
+	}
+
+	const sortedStores = [...buckets.values()].sort((a, b) => comparePantryText(a.label, b.label));
+	options.push(...sortedStores);
+	if (unassignedCount > 0) {
+		options.push({
+			key: UNASSIGNED_SHOPPING_STORE,
+			label: 'Unassigned',
+			count: unassignedCount,
+			remainingCount: unassignedRemaining
+		});
+	}
+	return options;
+}
+
+/** Reset the shopping store filter to 'all' whenever the shopping list or selected store bucket is empty. */
+export function resolveShoppingStoreFilter(
+	shopping: readonly Pick<ShoppingItem, 'store'>[],
+	storeFilter: string
+): string {
+	const trimmed = storeFilter.trim();
+	if (!trimmed || trimmed === 'all' || shopping.length === 0) return 'all';
+	if (trimmed === UNASSIGNED_SHOPPING_STORE) {
+		return shopping.some((item) => !normalizeShoppingStore(item.store))
+			? UNASSIGNED_SHOPPING_STORE
+			: 'all';
+	}
+	const key = normalizeShoppingStoreKey(trimmed);
+	if (!key) return 'all';
+	return shopping.some((item) => normalizeShoppingStoreKey(item.store) === key) ? key : 'all';
 }
 
 /** Resolve a `recipe:<id>` shopping scope key against a live `recipesById` lookup map. */
@@ -2802,6 +2954,7 @@ function shoppingScopeRowsEqual(
 			a.unit !== b.unit ||
 			a.checked !== b.checked ||
 			a.note !== b.note ||
+			a.store !== b.store ||
 			a.sourceKey !== b.sourceKey ||
 			Boolean(a.customized) !== Boolean(b.customized) ||
 			a.requirementKey !== b.requirementKey ||

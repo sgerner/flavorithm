@@ -9,6 +9,7 @@ import {
 	MIN_SHOPPING_QUANTITY,
 	normalizePantryDraft,
 	normalizeShoppingItem,
+	normalizeShoppingStore,
 	parseMealPlanScope,
 	promoteSampleIngredient,
 	resolvePantryRestockBaseline,
@@ -276,13 +277,17 @@ export function countPurchasedItems(shopping: readonly ShoppingItem[]): number {
 export function addQuickShoppingItems(
 	shopping: ShoppingItem[],
 	rawText: string,
-	splitVoiceInput: boolean
+	splitVoiceInput: boolean,
+	store?: string
 ): { cleared: boolean; addedIds: string[]; notice?: string } {
 	const raw = rawText.trim();
 	if (!raw) return { cleared: false, addedIds: [] };
 	const parsed = parseQuickShoppingItems(raw, { split: splitVoiceInput });
 	if (parsed.error) return { cleared: false, addedIds: [], notice: parsed.error };
-	const additions = parsed.items;
+	const normalizedStore = normalizeShoppingStore(store);
+	const additions = normalizedStore
+		? parsed.items.map((item) => ({ ...item, store: normalizedStore }))
+		: parsed.items;
 	if (!additions.length) return { cleared: false, addedIds: [] };
 	if (shopping.length >= 1_000) {
 		return {
@@ -314,6 +319,7 @@ export function formatPinnedQuickAddNotice(
 	options?: {
 		query?: string;
 		sourceLabel?: string;
+		storeLabel?: string;
 		capped?: boolean;
 	}
 ): string {
@@ -321,15 +327,18 @@ export function formatPinnedQuickAddNotice(
 	const subject = count === 1 ? addedItems[0]?.name.trim() || 'item' : `${count} items`;
 	const trimmedQuery = options?.query?.trim() ?? '';
 	const sourceLabel = options?.sourceLabel?.trim() ?? '';
+	const storeLabel = options?.storeLabel?.trim() ?? '';
+	const scopeLabel =
+		storeLabel && sourceLabel ? `${storeLabel} · ${sourceLabel}` : storeLabel || sourceLabel;
 	const capNote = options?.capped ? ' (1,000-item limit reached)' : '';
-	if (trimmedQuery && sourceLabel) {
-		return `Added ${subject}${capNote} — pinned while filtering by "${trimmedQuery}" in ${sourceLabel}.`;
+	if (trimmedQuery && scopeLabel) {
+		return `Added ${subject}${capNote} — pinned while filtering by "${trimmedQuery}" in ${scopeLabel}.`;
 	}
 	if (trimmedQuery) {
 		return `Added ${subject}${capNote} — pinned while filtering by "${trimmedQuery}".`;
 	}
-	if (sourceLabel) {
-		return `Added ${subject}${capNote} — pinned while viewing ${sourceLabel}.`;
+	if (scopeLabel) {
+		return `Added ${subject}${capNote} — pinned while viewing ${scopeLabel}.`;
 	}
 	return `Added ${subject}${capNote} — pinned while filters are active.`;
 }
@@ -394,7 +403,8 @@ export function switchShoppingDraft(
 			id: nextItem.id,
 			name: nextItem.name,
 			quantity: nextItem.quantity,
-			unit: nextItem.unit
+			unit: nextItem.unit,
+			store: nextItem.store ?? ''
 		}
 	};
 }
