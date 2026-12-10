@@ -10097,7 +10097,7 @@
 		renameMenuError = '';
 		if (restoreFocus) menusToggleEl?.focus({ preventScroll: true });
 	}
-	function toggleMenusPanel() {
+	function toggleMenusPanel(now: Date = new Date()) {
 		if (menusPanelOpen) {
 			closeMenusPanel();
 			return;
@@ -10114,7 +10114,10 @@
 		renameMenuDraft = '';
 		renameMenuError = '';
 		if (!menuStartDateTouched) {
-			menuStartDateDraft = visibleWeekStart;
+			menuStartDateDraft = defaultPlannerMealDate({
+				weekStart: visibleWeekStart,
+				todayKey: dateKey(now)
+			});
 		}
 		menusPanelOpen = true;
 	}
@@ -10195,9 +10198,13 @@
 		if (!requireActiveHouseholdSession()) return;
 		const safeNow = options?.now ?? new Date();
 		const todayKey = dateKey(safeNow);
+		const defaultMenuStart = defaultPlannerMealDate({
+			weekStart: visibleWeekStart,
+			todayKey
+		});
 		const targetStart = (
 			options?.startDate ??
-			(menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : visibleWeekStart)
+			(menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : defaultMenuStart)
 		).trim();
 		const mode = options?.mode ?? menuApplyMode;
 		commitInlineEdits();
@@ -10363,6 +10370,7 @@
 		const trigger = activeFocusedElement();
 		resetMealDialogState();
 		pickerTab = 'recipes';
+		menuApplyError = '';
 		cancelNutrition();
 		openRecipeDetail(null);
 		if (slotTarget) {
@@ -15401,10 +15409,14 @@
 					</div>
 					{#if menusPanelOpen}
 						{@const savedMenus = kitchen.menus ?? []}
+						{@const defaultMenuStart = defaultPlannerMealDate({
+							weekStart: visibleWeekStart,
+							todayKey
+						})}
 						{@const effectiveMenuStart =
-							menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : visibleWeekStart}
+							menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : defaultMenuStart}
 						{@const applyButtonLabel =
-							effectiveMenuStart === visibleWeekStart ? 'Apply to week' : 'Apply menu'}
+							effectiveMenuStart === defaultMenuStart ? 'Apply to week' : 'Apply menu'}
 						<section
 							id="planner-menus-panel"
 							class="menus-panel"
@@ -15496,15 +15508,18 @@
 												menuApplyError = '';
 											}}
 										/>
-										{#if menuStartDateTouched && effectiveMenuStart !== visibleWeekStart}
+										{#if menuStartDateTouched && effectiveMenuStart !== defaultMenuStart}
 											<button
 												type="button"
 												class="text-button"
 												onclick={() => {
-													menuStartDateDraft = visibleWeekStart;
+													menuStartDateDraft = defaultMenuStart;
 													menuStartDateTouched = false;
 													menuApplyError = '';
-												}}>Use visible week</button
+												}}
+												>{defaultMenuStart === visibleWeekStart
+													? 'Use visible week'
+													: 'Use today'}</button
 											>
 										{/if}
 									</div>
@@ -17794,6 +17809,7 @@
 						class:active={pickerTab === 'recipes'}
 						onclick={() => {
 							pickerTab = 'recipes';
+							menuApplyError = '';
 						}}>Recipes</button
 					>
 					<button
@@ -17803,6 +17819,7 @@
 						class:active={pickerTab === 'menus'}
 						onclick={() => {
 							pickerTab = 'menus';
+							menuApplyError = '';
 						}}>Saved menus ({pickerSavedMenus.length})</button
 					>
 				</div>
@@ -17821,6 +17838,7 @@
 								class:active={menuApplyMode === 'keep'}
 								onclick={() => {
 									menuApplyMode = 'keep';
+									menuApplyError = '';
 								}}>Keep existing</button
 							>
 							<button
@@ -17830,10 +17848,14 @@
 								class:active={menuApplyMode === 'replace'}
 								onclick={() => {
 									menuApplyMode = 'replace';
+									menuApplyError = '';
 								}}>Replace slots</button
 							>
 						</div>
 					</div>
+					{#if menuApplyError}
+						<p class="error" role="alert">{menuApplyError}</p>
+					{/if}
 					<div class="picker-menus-list">
 						{#each pickerSavedMenus as menu (menu.id)}
 							<button
