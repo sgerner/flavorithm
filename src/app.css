@@ -1890,6 +1890,7 @@ span.cuisine-badge {
 .shopping-filters .filter-count,
 .stock-filters .filter-count,
 .expiry-filters .filter-count,
+.pantry-locations .filter-count,
 .pantry-categories .filter-count {
 	min-width: 22px;
 	padding: 2px 5px;

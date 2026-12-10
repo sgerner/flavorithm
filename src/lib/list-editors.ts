@@ -1,6 +1,7 @@
 import { escapeSelectorValue } from './focus.ts';
 import {
 	CANONICAL_PANTRY_CATEGORIES,
+	CANONICAL_PANTRY_LOCATIONS,
 	countRemainingShoppingItems,
 	defaultRestockQuantity,
 	expiryStatus,
@@ -17,9 +18,11 @@ import {
 	roundPantryQuantity,
 	snapshotShoppingItem,
 	sortShoppingItems,
+	UNASSIGNED_PANTRY_LOCATION_KEY,
 	type ExpiryStatus,
 	type PantryCategoryOption,
 	type PantryDraft,
+	type PantryLocationOption,
 	type PantrySort,
 	type PantryStockFilter,
 	type PantryStockSummary,
@@ -44,9 +47,11 @@ export {
 };
 
 export const DEFAULT_PANTRY_CATEGORY_SUGGESTIONS = CANONICAL_PANTRY_CATEGORIES;
+export const DEFAULT_PANTRY_LOCATION_SUGGESTIONS = CANONICAL_PANTRY_LOCATIONS;
 
 export const PANTRY_SORT_OPTIONS: ReadonlyArray<{ id: PantrySort; label: string }> = [
 	{ id: 'category', label: 'Category sections' },
+	{ id: 'location', label: 'Location sections' },
 	{ id: 'expires', label: 'Best before' },
 	{ id: 'name', label: 'Name A to Z' },
 	{ id: 'added', label: 'Date added' }
@@ -93,6 +98,7 @@ export function createPantryDraft(item: Ingredient): PantryDraft {
 		quantity: item.quantity,
 		unit: item.unit,
 		category: item.category.trim() || 'Pantry',
+		location: item.location?.trim() ?? '',
 		expires: item.expires ?? ''
 	};
 }
@@ -111,12 +117,15 @@ export function applyPantryDraft(pantry: readonly Ingredient[], draft: PantryDra
 		});
 		const resolvedName = normalized.name ?? item.name;
 		const currentCategory = item.category.trim() || 'Pantry';
+		const currentLocation = item.location?.trim().slice(0, 100).trim() || undefined;
+		const resolvedLocation = draft.location !== undefined ? normalized.location : currentLocation;
 		const currentExpires = item.expires?.trim().slice(0, 50) || undefined;
 		const changed =
 			item.name !== resolvedName ||
 			item.quantity !== normalized.quantity ||
 			item.unit !== normalized.unit ||
 			currentCategory !== normalized.category ||
+			currentLocation !== resolvedLocation ||
 			currentExpires !== normalized.expires;
 		if (!changed) return item;
 		const restockQuantity = resolvePantryRestockBaseline(
@@ -131,6 +140,8 @@ export function applyPantryDraft(pantry: readonly Ingredient[], draft: PantryDra
 			unit: normalized.unit,
 			category: normalized.category
 		};
+		if (resolvedLocation) updated.location = resolvedLocation;
+		else delete updated.location;
 		if (normalized.expires) updated.expires = normalized.expires;
 		else delete updated.expires;
 		if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
@@ -226,6 +237,20 @@ export function buildPantryCategorySuggestions(
 	categories: readonly PantryCategoryOption[]
 ): string[] {
 	return [...DEFAULT_PANTRY_CATEGORY_SUGGESTIONS, ...categories.map((entry) => entry.label)].filter(
+		(label, index, all) =>
+			all.findIndex((candidate) => candidate.toLowerCase() === label.toLowerCase()) === index
+	);
+}
+
+export function buildPantryLocationSuggestions(
+	locations: readonly PantryLocationOption[]
+): string[] {
+	return [
+		...DEFAULT_PANTRY_LOCATION_SUGGESTIONS,
+		...locations
+			.filter((entry) => entry.key !== UNASSIGNED_PANTRY_LOCATION_KEY)
+			.map((entry) => entry.label)
+	].filter(
 		(label, index, all) =>
 			all.findIndex((candidate) => candidate.toLowerCase() === label.toLowerCase()) === index
 	);

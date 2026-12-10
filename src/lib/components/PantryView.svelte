@@ -28,9 +28,12 @@
 		expiryStatus,
 		filterPantryItems,
 		groupPantryByCategory,
+		groupPantryByLocation,
 		listPantryCategories,
+		listPantryLocations,
 		sortPantryItems,
 		summarizePantryStock,
+		UNASSIGNED_PANTRY_LOCATION_KEY,
 		type PantryDraft,
 		type PantrySort,
 		type PantryStockFilter
@@ -40,6 +43,7 @@
 		applyPantryDraft,
 		buildPantryCategorySuggestions,
 		buildPantryExpiryOptions,
+		buildPantryLocationSuggestions,
 		buildPantryStockOptions,
 		createPantryDraft,
 		expiryBadgeLabel,
@@ -64,9 +68,13 @@
 		pantrySort = $bindable<PantrySort>('category'),
 		pantryQuery = $bindable(''),
 		pantryCategory = $bindable('all'),
+		pantryLocation = $bindable('all'),
 		collapsedPantryCategories = $bindable<Record<string, boolean>>({}),
+		collapsedPantryLocations = $bindable<Record<string, boolean>>({}),
 		pantryCategoryTabs = $bindable<HTMLDivElement | null>(null),
 		pantryCategoryOverflow = $bindable(measureFilterTabsOverflow(null)),
+		pantryLocationTabs = $bindable<HTMLDivElement | null>(null),
+		pantryLocationOverflow = $bindable(measureFilterTabsOverflow(null)),
 		now = new Date(),
 		hasSampleRecords,
 		scanBusy,
@@ -74,6 +82,7 @@
 		voiceBusy,
 		commitInlineEdits,
 		onSyncCategoryOverflow,
+		onSyncLocationOverflow,
 		onAnnounceFilter,
 		onAddIngredients,
 		onRestock,
@@ -101,9 +110,13 @@
 		pantrySort?: PantrySort;
 		pantryQuery?: string;
 		pantryCategory?: string;
+		pantryLocation?: string;
 		collapsedPantryCategories?: Record<string, boolean>;
+		collapsedPantryLocations?: Record<string, boolean>;
 		pantryCategoryTabs?: HTMLDivElement | null;
 		pantryCategoryOverflow?: { left: boolean; right: boolean };
+		pantryLocationTabs?: HTMLDivElement | null;
+		pantryLocationOverflow?: { left: boolean; right: boolean };
 		now?: Date;
 		hasSampleRecords: boolean;
 		scanBusy: boolean;
@@ -111,6 +124,7 @@
 		voiceBusy: boolean;
 		commitInlineEdits: () => void;
 		onSyncCategoryOverflow?: () => void;
+		onSyncLocationOverflow?: () => void;
 		onAnnounceFilter?: (debounced?: boolean) => void;
 		onAddIngredients: () => void;
 		onRestock: (selectedIds?: string[]) => void | Promise<void>;
@@ -145,6 +159,7 @@
 			{
 				query: pantryQuery,
 				category: pantryCategory,
+				location: pantryLocation,
 				expiry: pantryFilter,
 				stock: pantryStock
 			},
@@ -152,8 +167,16 @@
 		)
 	);
 	let visiblePantry = $derived(sortPantryItems(filteredPantry, pantrySort));
-	let shouldGroupPantry = $derived(pantrySort === 'category' && pantryCategory === 'all');
-	let groupedPantry = $derived(shouldGroupPantry ? groupPantryByCategory(filteredPantry) : []);
+	let shouldGroupByCategory = $derived(pantrySort === 'category' && pantryCategory === 'all');
+	let shouldGroupByLocation = $derived(pantrySort === 'location' && pantryLocation === 'all');
+	let shouldGroupPantry = $derived(shouldGroupByCategory || shouldGroupByLocation);
+	let groupedPantry = $derived(
+		shouldGroupByCategory
+			? groupPantryByCategory(filteredPantry)
+			: shouldGroupByLocation
+				? groupPantryByLocation(filteredPantry)
+				: []
+	);
 	let pantryRowLabels = $derived.by(() => {
 		const disambiguateUseFirst = createLabelDisambiguator();
 		const disambiguateRestock = createLabelDisambiguator();
@@ -218,6 +241,8 @@
 	});
 	let pantryCategories = $derived(listPantryCategories(pantry, pantryCategory));
 	let pantryCategorySuggestions = $derived(buildPantryCategorySuggestions(pantryCategories));
+	let pantryLocations = $derived(listPantryLocations(pantry, pantryLocation));
+	let pantryLocationSuggestions = $derived(buildPantryLocationSuggestions(pantryLocations));
 	let expiryOptions = $derived(buildPantryExpiryOptions(pantry, now));
 	let expiredInStockCount = $derived(
 		expiryOptions.find((option) => option.id === 'expired')?.count ?? 0
@@ -233,12 +258,30 @@
 		}
 	}
 
+	function togglePantryLocationSection(key: string) {
+		if (collapsedPantryLocations[key]) {
+			const next = { ...collapsedPantryLocations };
+			delete next[key];
+			collapsedPantryLocations = next;
+		} else {
+			collapsedPantryLocations = { ...collapsedPantryLocations, [key]: true };
+		}
+	}
+
 	function handleCategoryScroll() {
 		if (onSyncCategoryOverflow) {
 			onSyncCategoryOverflow();
 			return;
 		}
 		pantryCategoryOverflow = measureFilterTabsOverflow(pantryCategoryTabs);
+	}
+
+	function handleLocationScroll() {
+		if (onSyncLocationOverflow) {
+			onSyncLocationOverflow();
+			return;
+		}
+		pantryLocationOverflow = measureFilterTabsOverflow(pantryLocationTabs);
 	}
 
 	function activeFocusDoc() {
@@ -292,6 +335,7 @@
 				{
 					query: pantryQuery,
 					category: pantryCategory,
+					location: pantryLocation,
 					expiry: pantryFilter,
 					stock: pantryStock
 				},
@@ -345,6 +389,13 @@
 			const next = { ...collapsedPantryCategories };
 			delete next[savedCategoryKey];
 			collapsedPantryCategories = next;
+		}
+		const savedLocationKey =
+			savedItem?.location?.trim().toLowerCase() || UNASSIGNED_PANTRY_LOCATION_KEY;
+		if (savedLocationKey && collapsedPantryLocations[savedLocationKey]) {
+			const next = { ...collapsedPantryLocations };
+			delete next[savedLocationKey];
+			collapsedPantryLocations = next;
 		}
 		if (!restoreFocus) return true;
 		const survivingIds = computeSurvivingIds(nextPantry);
@@ -490,10 +541,12 @@
 	function resetPantryFilters() {
 		pantryQuery = '';
 		pantryCategory = 'all';
+		pantryLocation = 'all';
 		pantryFilter = 'all';
 		pantryStock = 'all';
 		pantrySort = 'category';
 		collapsedPantryCategories = {};
+		collapsedPantryLocations = {};
 	}
 </script>
 
@@ -627,6 +680,35 @@
 						>{/if}
 				</div>
 				<div class="pantry-field">
+					<label class="pantry-field-label" for={`pantry-location-${itemDomId}`}
+						><span>Storage location</span><span class="visually-hidden">{` for ${item.name}`}</span
+						></label
+					><input
+						{...fieldAria(`pantry-location-${itemDomId}`, {
+							error: pantryEditErrors?.location
+						}).props}
+						type="text"
+						maxlength="100"
+						list="pantry-location-suggestions"
+						placeholder="Optional"
+						bind:value={
+							() => pantryDraft?.location ?? '',
+							(value) => {
+								if (pantryDraft) pantryDraft.location = value;
+							}
+						}
+						use:focusHandoff={{
+							row: '.pantry-row',
+							target: '.pantry-edit-button',
+							fallback: pantryEditFallback
+						}}
+						onkeydown={handlePantryInputKeydown}
+					/>{#if pantryEditErrors?.location}<small
+							class="field-error"
+							id={`pantry-location-${itemDomId}-error`}>{pantryEditErrors.location}</small
+						>{/if}
+				</div>
+				<div class="pantry-field">
 					<label class="pantry-field-label" for={`pantry-expiry-${itemDomId}`}
 						><span>Best before</span><span class="visually-hidden">{` for ${item.name}`}</span
 						></label
@@ -692,7 +774,8 @@
 					>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
 				><span class="ingredient-tags"
 					><span class="category-badge">{item.category.trim() || 'Pantry'}</span
-					>{#if depleted}<button
+					>{#if item.location?.trim()}<span class="location-badge">{item.location.trim()}</span
+						>{/if}{#if depleted}<button
 							type="button"
 							class="text-button restock-item"
 							data-pantry-restock={item.id}
@@ -937,6 +1020,44 @@
 				>{/each}
 		</div>
 	</div>
+	{#if pantryLocations.length}<div
+			class="filter-tabs-scroll"
+			class:can-scroll-left={pantryLocationOverflow.left}
+			class:can-scroll-right={pantryLocationOverflow.right}
+		>
+			<div
+				class="filter-tabs pantry-locations"
+				role="group"
+				aria-label="Filter pantry by storage location"
+				bind:this={pantryLocationTabs}
+				onscroll={handleLocationScroll}
+			>
+				<ToggleButton
+					data-location="all"
+					class={{ active: pantryLocation === 'all' }}
+					pressed={pantryLocation === 'all'}
+					onclick={() => {
+						pantryLocation = 'all';
+						onAnnounceFilter?.();
+					}}>All locations</ToggleButton
+				>{#each pantryLocations as location (location.key)}<ToggleButton
+						data-location={location.key}
+						class={{ active: pantryLocation.toLowerCase() === location.key }}
+						pressed={pantryLocation.toLowerCase() === location.key}
+						onclick={() => {
+							pantryLocation =
+								pantryLocation.toLowerCase() === location.key ? 'all' : location.label;
+							onAnnounceFilter?.();
+						}}
+						><span>{location.label}</span><span class="visually-hidden">{', '}</span><span
+							class="filter-count"
+							>{location.count}<span class="visually-hidden"
+								>{` ${location.count === 1 ? 'item' : 'items'}`}</span
+							></span
+						></ToggleButton
+					>{/each}
+			</div>
+		</div>{/if}
 	{#if pantryCategories.length}<div
 			class="filter-tabs-scroll"
 			class:can-scroll-left={pantryCategoryOverflow.left}
@@ -979,6 +1100,8 @@
 <div class="pantry-table">
 	{#if pantryDraft}<datalist id="pantry-category-suggestions">
 			{#each pantryCategorySuggestions as suggestion}<option value={suggestion}></option>{/each}
+		</datalist><datalist id="pantry-location-suggestions">
+			{#each pantryLocationSuggestions as suggestion}<option value={suggestion}></option>{/each}
 		</datalist>{/if}
 	{#if visiblePantry.length}<div class="table-head" aria-hidden="true">
 			<span>INGREDIENT</span><span>AMOUNT</span><span>BEST BEFORE</span><span></span>
@@ -986,16 +1109,22 @@
 		{#if shouldGroupPantry}<div class="pantry-sections">
 				{#each groupedPantry as group (group.key)}{@const hasEditingItem = group.items.some(
 						(entry) => pantryDraft?.id === entry.id
-					)}{@const isExpanded =
-						!collapsedPantryCategories[group.key] ||
-						hasEditingItem}{@const groupPanelId = `pantry-group-${encodeURIComponent(group.key)}`}
+					)}{@const isCollapsed = shouldGroupByLocation
+						? Boolean(collapsedPantryLocations[group.key])
+						: Boolean(collapsedPantryCategories[group.key])}{@const isExpanded =
+						!isCollapsed || hasEditingItem}{@const groupPanelId = shouldGroupByLocation
+						? `pantry-location-group-${encodeURIComponent(group.key)}`
+						: `pantry-group-${encodeURIComponent(group.key)}`}
 					<section class="pantry-category-section">
 						<h2 class="pantry-section-heading">
 							<DisclosureButton
 								class="pantry-section-toggle"
 								expanded={isExpanded}
 								controls={isExpanded ? groupPanelId : undefined}
-								onclick={() => togglePantryCategorySection(group.key)}
+								onclick={() =>
+									shouldGroupByLocation
+										? togglePantryLocationSection(group.key)
+										: togglePantryCategorySection(group.key)}
 							>
 								<span class="pantry-section-title">{group.label}</span><span class="visually-hidden"
 									>{', '}</span
@@ -1048,7 +1177,7 @@
 	</div>{:else if !visiblePantry.length}<div class="empty-state filtered-pantry-empty">
 		<Carrot size={34} />
 		<h2>No matching ingredients</h2>
-		<p>Try another search, stock, category, or expiry filter.</p>
+		<p>Try another search, stock, location, category, or expiry filter.</p>
 		<button
 			type="button"
 			class="secondary"
@@ -1101,11 +1230,13 @@
 		font-size: 14px;
 		padding: 9px 10px;
 	}
-	.pantry-categories {
+	.pantry-categories,
+	.pantry-locations {
 		position: relative;
 		padding-bottom: 4px;
 	}
-	.pantry-categories :global(button) {
+	.pantry-categories :global(button),
+	.pantry-locations :global(button) {
 		min-width: 44px;
 		min-height: 44px;
 		justify-content: center;
@@ -1248,7 +1379,8 @@
 		flex-wrap: wrap;
 		gap: 6px 8px;
 	}
-	.category-badge {
+	.category-badge,
+	.location-badge {
 		display: inline-flex;
 		align-items: center;
 		padding: 2px 7px;
@@ -1408,10 +1540,9 @@
 	}
 	.pantry-edit-fields {
 		display: grid;
-		grid-template-columns: minmax(90px, 0.8fr) minmax(100px, 1fr) minmax(130px, 1.2fr) minmax(
-				140px,
-				1.2fr
-			);
+		grid-template-columns:
+			minmax(80px, 0.7fr) minmax(90px, 0.9fr) minmax(120px, 1.15fr) minmax(120px, 1.15fr)
+			minmax(135px, 1.15fr);
 		gap: 10px;
 	}
 	.pantry-field {

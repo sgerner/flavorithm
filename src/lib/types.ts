@@ -6,6 +6,7 @@ export type Ingredient = {
 	quantity: number;
 	unit: string;
 	category: string;
+	location?: string;
 	expires?: string;
 	sample?: boolean;
 	restockQuantity?: number;

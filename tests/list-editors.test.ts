@@ -1176,3 +1176,216 @@ test('pantryFocusSelectors supports dec, inc, and stock-toggle and PantryView SS
 		/data-pantry-stock-toggle="eggs-out"[^>]*aria-pressed="false"[^>]*aria-label="Out of stock Eggs, 0 dozen"[^>]*>Out of stock<\/button>/
 	);
 });
+
+test('applyPantryDraft, createPantryDraft, validatePantryDraft, and buildPantryLocationSuggestions handle storage locations', () => {
+	assert.equal(
+		listEditorsMod.PANTRY_SORT_OPTIONS.some(
+			(option) => option.id === 'location' && option.label === 'Location sections'
+		),
+		true
+	);
+
+	const initial: Ingredient[] = [
+		{
+			id: 'chickpeas-1',
+			name: 'chickpeas',
+			quantity: 1,
+			unit: 'can (15 oz)',
+			category: 'Canned goods',
+			sample: true
+		},
+		{
+			id: 'yogurt-1',
+			name: 'Greek yogurt',
+			quantity: 1,
+			unit: 'tub',
+			category: 'Dairy & eggs',
+			location: 'Fridge'
+		}
+	];
+
+	const untaggedDraft = listEditorsMod.createPantryDraft(initial[0]);
+	assert.equal(untaggedDraft.location, '');
+	const taggedDraft = listEditorsMod.createPantryDraft(initial[1]);
+	assert.equal(taggedDraft.location, 'Fridge');
+
+	// Assigning a canonical alias normalizes and promotes sample rows.
+	const assigned = applyPantryDraft(initial, { ...untaggedDraft, location: '  cupboard ' });
+	assert.equal(assigned[0].location, 'Pantry');
+	assert.equal(assigned[0].sample, undefined);
+
+	// Custom locations are trimmed and preserved.
+	const custom = applyPantryDraft(assigned, {
+		...listEditorsMod.createPantryDraft(assigned[0]),
+		location: '  Basement   shelf  '
+	});
+	assert.equal(custom[0].location, 'Basement shelf');
+
+	// Clearing location removes the key so strict schema validation passes.
+	const cleared = applyPantryDraft(custom, {
+		...listEditorsMod.createPantryDraft(custom[0]),
+		location: '   '
+	});
+	assert.equal('location' in cleared[0], false);
+
+	// Validation rejects >100 character locations.
+	const invalid = formValidationMod.validatePantryDraft({
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can',
+		category: 'Canned goods',
+		location: 'L'.repeat(101),
+		expires: ''
+	});
+	assert.equal(invalid.location, 'Use 100 characters or fewer.');
+
+	const suggestions = listEditorsMod.buildPantryLocationSuggestions([
+		{ key: 'fridge', label: 'Fridge', count: 1 },
+		{ key: 'basement shelf', label: 'Basement shelf', count: 1 },
+		{ key: 'unassigned', label: 'Unassigned', count: 2 }
+	]);
+	assert.deepEqual(suggestions, [
+		'Fridge',
+		'Freezer',
+		'Pantry',
+		'Countertop',
+		'Spice rack',
+		'Basement shelf'
+	]);
+});
+
+test('PantryView SSR renders location filter tabs, row location badges, inline Storage location input, and collapsible location sections', () => {
+	const ToggleButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/ToggleButton.svelte'),
+			'src/lib/components/ToggleButton.svelte'
+		),
+		{ '#lib/focus.ts': focusMod },
+		{},
+		'ToggleButton.svelte'
+	);
+	const DisclosureButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/DisclosureButton.svelte'),
+			'src/lib/components/DisclosureButton.svelte'
+		),
+		{},
+		{},
+		'DisclosureButton.svelte'
+	);
+	const PantryViewServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/PantryView.svelte'),
+			'src/lib/components/PantryView.svelte'
+		),
+		{
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/aria-labels.ts': ariaLabelsMod,
+			'#lib/domain.ts': domainMod,
+			'#lib/focus.ts': focusMod,
+			'#lib/form-validation.ts': formValidationMod,
+			'#lib/kitchen-workflows.ts': workflowsMod,
+			'#lib/list-editors.ts': listEditorsMod,
+			'#lib/recipe-collection.ts': recipeCollectionMod,
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/components/DisclosureButton.svelte': componentModule(DisclosureButtonServer),
+			'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer)
+		},
+		{},
+		'PantryView.svelte'
+	);
+
+	const pantry: Ingredient[] = [
+		{
+			id: 'chickpeas-1',
+			name: 'chickpeas',
+			quantity: 1,
+			unit: 'can',
+			category: 'Canned goods',
+			location: 'Pantry'
+		},
+		{
+			id: 'yogurt-1',
+			name: 'Greek yogurt',
+			quantity: 1,
+			unit: 'tub',
+			category: 'Dairy & eggs',
+			location: 'Fridge'
+		},
+		{
+			id: 'salt-1',
+			name: 'Sea salt',
+			quantity: 1,
+			unit: 'box',
+			category: 'Spices'
+		}
+	];
+
+	const baseProps = {
+		pantry,
+		hasSampleRecords: false,
+		scanBusy: false,
+		busy: false,
+		voiceBusy: false,
+		commitInlineEdits: () => {},
+		onAddIngredients: () => {},
+		onRestock: () => {},
+		onFreshKitchen: () => {},
+		onScanClick: () => {},
+		onDictate: () => {},
+		onCancelScan: () => {},
+		onUseFirst: () => {},
+		onCookFromPantry: () => {}
+	};
+
+	const groupedHtml = render(PantryViewServer, {
+		props: {
+			...baseProps,
+			pantrySort: 'location' as const,
+			pantryDraft: listEditorsMod.createPantryDraft(pantry[0])
+		}
+	}).body;
+
+	assert.match(groupedHtml, /aria-label="Filter pantry by storage location"/);
+	assert.match(
+		groupedHtml,
+		/data-location="all"[^>]*aria-pressed="true"[^>]*>(?:<!---->)?All locations/
+	);
+	assert.match(groupedHtml, /data-location="fridge"/);
+	assert.match(groupedHtml, /data-location="pantry"/);
+	assert.match(groupedHtml, /data-location="unassigned"/);
+	assert.match(groupedHtml, /id="pantry-location-group-fridge"/);
+	assert.match(groupedHtml, /id="pantry-location-group-pantry"/);
+	assert.match(groupedHtml, /id="pantry-location-group-unassigned"/);
+	assert.match(groupedHtml, /class="location-badge[^"]*">Fridge<\/span>/);
+	assert.match(
+		groupedHtml,
+		/id="pantry-location-chickpeas-1"[^>]*list="pantry-location-suggestions"/
+	);
+	assert.match(groupedHtml, /<datalist id="pantry-location-suggestions">/);
+	assert.match(groupedHtml, /<option value="Countertop"><\/option>/);
+
+	const filteredFridgeHtml = render(PantryViewServer, {
+		props: {
+			...baseProps,
+			pantryLocation: 'Fridge'
+		}
+	}).body;
+	assert.match(filteredFridgeHtml, /data-location="fridge"[^>]*aria-pressed="true"/);
+	assert.match(filteredFridgeHtml, /Greek yogurt/);
+	assert.doesNotMatch(filteredFridgeHtml, /chickpeas/);
+	assert.doesNotMatch(filteredFridgeHtml, /Sea salt/);
+
+	const filteredUnassignedHtml = render(PantryViewServer, {
+		props: {
+			...baseProps,
+			pantryLocation: 'Unassigned'
+		}
+	}).body;
+	assert.match(filteredUnassignedHtml, /data-location="unassigned"[^>]*aria-pressed="true"/);
+	assert.match(filteredUnassignedHtml, /Sea salt/);
+	assert.doesNotMatch(filteredUnassignedHtml, /Greek yogurt/);
+});

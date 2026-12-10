@@ -999,7 +999,7 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 	assert.equal(accessibleName(editFieldsGroup, editIds), 'Olive oil');
 
 	const editInputs = queryAll(editFieldsGroup, (el) => el.tag === 'input');
-	assert.equal(editInputs.length, 4);
+	assert.equal(editInputs.length, 5);
 
 	const labelsByFor = new Map<string, HtmlElement[]>();
 	for (const label of queryAll(pantryEditDoc, (el) => el.tag === 'label')) {
@@ -1028,6 +1028,11 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 		{ type: 'number', visibleLabel: 'Amount', accessibleLabel: 'Amount of Olive oil' },
 		{ type: 'text', visibleLabel: 'Unit', accessibleLabel: 'Unit for Olive oil' },
 		{ type: 'text', visibleLabel: 'Category', accessibleLabel: 'Category for Olive oil' },
+		{
+			type: 'text',
+			visibleLabel: 'Storage location',
+			accessibleLabel: 'Storage location for Olive oil'
+		},
 		{ type: 'date', visibleLabel: 'Best before', accessibleLabel: 'Best before for Olive oil' }
 	]);
 
