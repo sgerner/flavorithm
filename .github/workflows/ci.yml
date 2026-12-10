@@ -395,7 +395,9 @@ jobs:
               --tmpfs /tmp:rw,noexec,nosuid,size=32m,mode=1777 \
               --cap-drop ALL \
               --cap-add CHOWN \
+              --cap-add DAC_READ_SEARCH \
               --cap-add SETGID \
+              --cap-add SETPCAP \
               --cap-add SETUID \
               --security-opt no-new-privileges:true \
               -w /app \
