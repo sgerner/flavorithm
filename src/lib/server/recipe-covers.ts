@@ -15,6 +15,20 @@ db.exec(`CREATE TABLE IF NOT EXISTS recipe_covers (
  id TEXT NOT NULL, bytes BLOB NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (household_id, id)
 )`);
 
+function assertLiveHouseholdMembership(householdId: string, userId?: string): void {
+	if (userId !== undefined) {
+		const member = db.prepare('SELECT household_id FROM users WHERE id = ?').get(userId) as
+			{ household_id: string } | undefined;
+		if (!member || member.household_id !== householdId) {
+			throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
+		}
+	}
+	const household = db.prepare('SELECT 1 FROM households WHERE id = ?').get(householdId);
+	if (!household) {
+		throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
+	}
+}
+
 function insertCoverBytes(
 	householdId: string,
 	id: string,
@@ -24,17 +38,7 @@ function insertCoverBytes(
 	const now = Date.now();
 	db.exec('BEGIN IMMEDIATE');
 	try {
-		if (userId !== undefined) {
-			const member = db.prepare('SELECT household_id FROM users WHERE id = ?').get(userId) as
-				{ household_id: string } | undefined;
-			if (!member || member.household_id !== householdId) {
-				throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
-			}
-		}
-		const household = db.prepare('SELECT 1 FROM households WHERE id = ?').get(householdId);
-		if (!household) {
-			throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
-		}
+		assertLiveHouseholdMembership(householdId, userId);
 		// Keep recent drafts; reclaim older photos only when no saved recipe references them.
 		db.prepare(
 			`DELETE FROM recipe_covers WHERE household_id = ? AND created_at < ? AND NOT EXISTS (
@@ -114,6 +118,13 @@ export async function restoreVerifiedCover(
 	if (actualId !== normalizedId) {
 		throw new ApiError(400, 'Cover photo checksum does not match its identifier.');
 	}
+	assertLiveHouseholdMembership(householdId, userId);
+	const existing = db
+		.prepare('SELECT 1 FROM recipe_covers WHERE household_id = ? AND id = ?')
+		.get(householdId, normalizedId);
+	if (existing) {
+		return `${COVER_PATH_PREFIX}${normalizedId}`;
+	}
 	try {
 		const image = sharp(bytes, { limitInputPixels: 40_000_000, failOn: 'warning' });
 		const metadata = await image.metadata();
@@ -166,17 +177,7 @@ export function findMissingCoverIds(
 			uniqueIds.push(raw);
 		}
 	}
-	if (userId !== undefined) {
-		const member = db.prepare('SELECT household_id FROM users WHERE id = ?').get(userId) as
-			{ household_id: string } | undefined;
-		if (!member || member.household_id !== householdId) {
-			throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
-		}
-	}
-	const household = db.prepare('SELECT 1 FROM households WHERE id = ?').get(householdId);
-	if (!household) {
-		throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
-	}
+	assertLiveHouseholdMembership(householdId, userId);
 	if (uniqueIds.length === 0) return [];
 	const placeholders = uniqueIds.map(() => '?').join(', ');
 	const rows = db
