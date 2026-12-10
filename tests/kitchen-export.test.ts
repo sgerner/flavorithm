@@ -39,13 +39,13 @@ const {
 const backend = await import('../src/lib/server/db.ts');
 const exportRoute = await import('../src/routes/api/export/+server.ts');
 
-import type { SyncConflict } from '../src/lib/offline-sync.ts';
+import type { DetachedHouseholdRecovery, SyncConflict } from '../src/lib/offline-sync.ts';
 import type { AppState, User } from '../src/lib/types.ts';
 import { MAX_MENUS } from '../src/lib/state-schema.ts';
 
 const hookedSyncStatusSource = injectScriptHook(
 	readRepoFile('src/lib/components/SyncStatus.svelte'),
-	`\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; }, setCoverReview: (v: boolean) => { coverReview = v; } });`,
+	`\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; }, setCoverReview: (v: boolean) => { coverReview = v; }, setRecoveryReview: (v: boolean) => { recoveryReview = v; } });`,
 	'src/lib/components/SyncStatus.svelte'
 );
 const syncStatusServerJs = compileSvelteServer(
@@ -63,6 +63,9 @@ function renderSyncStatusHtml(props: {
 	error?: string;
 	review?: boolean;
 	coverReview?: boolean;
+	recoveryReview?: boolean;
+	detachedRecovery?: boolean;
+	detachedRecoveryEntries?: DetachedHouseholdRecovery[];
 	lastCheckedAt?: number | null;
 	revalidating?: boolean;
 	now?: number;
@@ -113,18 +116,26 @@ function renderSyncStatusHtml(props: {
 			Array,
 			String,
 			Boolean,
+			Number,
 			RegExp,
 			__onSyncStatusInit: (api: {
 				setReview: (v: boolean) => void;
 				setCoverReview: (v: boolean) => void;
+				setRecoveryReview: (v: boolean) => void;
 			}) => {
 				if (props.review) api.setReview(true);
 				if (props.coverReview) api.setCoverReview(true);
+				if (props.recoveryReview) api.setRecoveryReview(true);
 			}
 		},
 		'SyncStatus.svelte'
 	);
-	const { review: _review, coverReview: _coverReview, ...componentProps } = props;
+	const {
+		review: _review,
+		coverReview: _coverReview,
+		recoveryReview: _recoveryReview,
+		...componentProps
+	} = props;
 	return render(SyncStatusServer, {
 		props: {
 			...componentProps,
@@ -2487,4 +2498,373 @@ test('backup merge rejects unique menus beyond the saved-menu limit', () => {
 		assert.equal(prepared.reason, 'oversized');
 		assert.match(prepared.error, /51 saved menus.*50-menu limit/i);
 	}
+});
+
+test('SyncStatus labels saved menu conflicts and formats MealMenu and MenuEntry values cleanly', () => {
+	const kitchen = createNewUserState();
+	kitchen.recipes = [
+		{
+			...createInitialState().recipes[0],
+			id: 'rec-pasta',
+			title: 'Lemon Pasta'
+		}
+	];
+	kitchen.menus = [
+		{
+			id: 'menu-1',
+			name: 'Holiday Prep',
+			days: 2,
+			items: [
+				{ dayOffset: 0, slot: 'Dinner', recipeId: 'rec-pasta', servings: 4 },
+				{ dayOffset: 1, slot: 'Lunch', note: 'Leftovers' }
+			]
+		}
+	];
+
+	const html = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: true,
+		syncing: false,
+		review: true,
+		conflicts: [
+			{
+				path: 'kitchen.menus',
+				local: kitchen.menus,
+				remote: []
+			},
+			{
+				path: 'kitchen.menus[menu-1]',
+				local: kitchen.menus[0],
+				remote: {
+					id: 'menu-1',
+					name: 'Holiday Prep',
+					days: 3,
+					items: [{ dayOffset: 0, slot: 'Dinner', recipeId: 'missing-recipe', servings: 2 }]
+				}
+			},
+			{
+				path: 'kitchen.menus[menu-1].name',
+				local: 'Holiday Prep',
+				remote: 'Festive Week'
+			},
+			{
+				path: 'kitchen.menus[menu-1].days',
+				local: 2,
+				remote: 3
+			},
+			{
+				path: 'kitchen.menus[menu-1].items',
+				local: [{ dayOffset: 0, slot: 'Dinner', recipeId: 'rec-pasta', servings: 4 }],
+				remote: [{ dayOffset: 1, slot: 'Lunch', note: 'Leftovers' }]
+			},
+			{
+				path: 'kitchen.menus[menu-1].items.0.dayOffset',
+				local: 0,
+				remote: 1
+			},
+			{
+				path: 'kitchen.menus[deleted-menu].name',
+				local: 'Old Menu',
+				remote: undefined
+			}
+		]
+	});
+
+	assert.match(html, /<strong>Saved menus<\/strong>/);
+	assert.match(html, /<strong>Holiday Prep · Saved menu<\/strong>/);
+	assert.match(html, /<strong>Holiday Prep · Name<\/strong>/);
+	assert.match(html, /<strong>Holiday Prep · Days<\/strong>/);
+	assert.match(html, /<strong>Holiday Prep · Menu items<\/strong>/);
+	assert.match(html, /<strong>Holiday Prep · Menu items · 0 · Day<\/strong>/);
+	assert.match(html, /<strong>Removed menu · Name<\/strong>/);
+	assert.doesNotMatch(html, /Kitchen preferences/);
+	assert.match(
+		html,
+		/Holiday Prep · 2 days · Day 1 Dinner · Lemon Pasta · 4 servings; Day 2 Lunch · Leftovers/
+	);
+	assert.match(html, /Holiday Prep · 3 days · Day 1 Dinner · Removed recipe · 2 servings/);
+	assert.doesNotMatch(html, /\bdayOffset:/);
+	assert.doesNotMatch(html, /\brecipeId:/);
+});
+
+test('SyncStatus handles deleted menu conflict when kitchen.menus is undefined', () => {
+	const kitchen = createNewUserState();
+	delete kitchen.menus;
+
+	const html = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: true,
+		syncing: false,
+		review: true,
+		conflicts: [{ path: 'kitchen.menus[gone-menu]', local: undefined, remote: undefined }]
+	});
+
+	assert.match(html, /<strong>Removed menu · Saved menu<\/strong>/);
+	assert.doesNotMatch(html, /Kitchen preferences/);
+});
+
+test('SyncStatus detached recovery summary includes saved menus only when non-empty', () => {
+	const kitchen = createNewUserState();
+	const stateWithOneMenu = createNewUserState();
+	stateWithOneMenu.menus = [
+		{
+			id: 'det-menu-1',
+			name: 'Weeknight',
+			days: 1,
+			items: [{ dayOffset: 0, slot: 'Dinner', note: 'Tacos' }]
+		}
+	];
+	const stateWithTwoMenus = createNewUserState();
+	stateWithTwoMenus.menus = [
+		...stateWithOneMenu.menus,
+		{
+			id: 'det-menu-2',
+			name: 'Weekend',
+			days: 2,
+			items: [{ dayOffset: 0, slot: 'Breakfast', note: 'Pancakes' }]
+		}
+	];
+	const stateWithoutMenus = createNewUserState();
+	delete stateWithoutMenus.menus;
+
+	const makeEntry = (householdId: string, local: AppState): DetachedHouseholdRecovery => ({
+		userId: 'u-det',
+		householdId,
+		detachedAt: 1000,
+		pending: {
+			userId: 'u-det',
+			householdId,
+			base: createNewUserState(),
+			local,
+			etag: null,
+			updatedAt: 1000
+		},
+		quarantined: []
+	});
+
+	const oneMenuHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		detachedRecovery: true,
+		recoveryReview: true,
+		detachedRecoveryEntries: [makeEntry('hh-1', stateWithOneMenu)]
+	});
+	assert.match(oneMenuHtml, /1 saved menu/);
+
+	const twoMenusHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		detachedRecovery: true,
+		recoveryReview: true,
+		detachedRecoveryEntries: [makeEntry('hh-2', stateWithTwoMenus)]
+	});
+	assert.match(twoMenusHtml, /2 saved menus/);
+
+	const zeroMenusHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		detachedRecovery: true,
+		recoveryReview: true,
+		detachedRecoveryEntries: [makeEntry('hh-3', stateWithoutMenus)]
+	});
+	assert.doesNotMatch(zeroMenusHtml, /saved menu/);
+});
+
+test('backup preview, import summaries, and detached fold track saved menus when present and omit when empty', async () => {
+	const { buildBackupReplacePreview, formatBackupImportSummary } =
+		await import('../src/lib/kitchen-export.ts');
+	const emptyState = createNewUserState();
+	const emptyPreview = buildBackupReplacePreview({
+		exportedAt: '2026-12-08T00:00:00.000Z',
+		state: emptyState
+	});
+	assert.equal(emptyPreview.primaryCounts.menus, 0);
+	assert.equal(emptyPreview.detachedCounts.menus, 0);
+	assert.doesNotMatch(emptyPreview.primarySummary, /saved menu/);
+	assert.equal(emptyPreview.detachedSummary, null);
+
+	const primaryState = createNewUserState();
+	primaryState.menus = [
+		{
+			id: 'menu-primary-1',
+			name: 'Primary Menu',
+			days: 2,
+			items: [{ dayOffset: 0, slot: 'Dinner', note: 'Curry' }]
+		}
+	];
+	const detachedState = createNewUserState();
+	detachedState.menus = [
+		{
+			id: 'menu-detached-1',
+			name: 'Detached Menu 1',
+			days: 1,
+			items: [{ dayOffset: 0, slot: 'Lunch', note: 'Salad' }]
+		},
+		{
+			id: 'menu-detached-2',
+			name: 'Detached Menu 2',
+			days: 1,
+			items: [{ dayOffset: 0, slot: 'Dinner', note: 'Soup' }]
+		}
+	];
+	const detachedEntries: DetachedHouseholdRecovery[] = [
+		{
+			userId: 'u-menus',
+			householdId: 'hh-old',
+			detachedAt: 2000,
+			pending: {
+				userId: 'u-menus',
+				householdId: 'hh-old',
+				base: createNewUserState(),
+				local: detachedState,
+				etag: null,
+				updatedAt: 2000
+			},
+			quarantined: []
+		}
+	];
+
+	const preview = buildBackupReplacePreview({
+		exportedAt: '2026-12-08T00:00:00.000Z',
+		state: primaryState,
+		detachedHouseholds: detachedEntries
+	});
+	assert.equal(preview.primaryCounts.menus, 1);
+	assert.equal(preview.detachedCounts.menus, 2);
+	assert.match(preview.primarySummary, /1 saved menu/);
+	assert.match(
+		preview.detachedSummary ?? '',
+		/Also folds in 2 saved menus from previous household recovery data\./
+	);
+
+	assert.doesNotMatch(formatBackupImportSummary('merge', emptyState), /saved menu/);
+	assert.match(
+		formatBackupImportSummary('replace', primaryState, 'kitchen.json', { menus: 2 }),
+		/1 saved menu.*Recovered 2 saved menus from detached household data\./
+	);
+
+	const preparedReplace = prepareKitchenBackupImport({
+		mode: 'replace',
+		currentState: createNewUserState(),
+		backupState: primaryState,
+		detachedHouseholds: detachedEntries,
+		filename: 'menus-backup.json'
+	});
+	assert.equal(preparedReplace.ok, true);
+	if (preparedReplace.ok) {
+		assert.match(preparedReplace.summary, /1 saved menu/);
+		assert.match(preparedReplace.summary, /Recovered 2 saved menus from detached household data\./);
+	}
+
+	const preparedMerge = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState: createNewUserState(),
+		backupState: primaryState,
+		detachedHouseholds: detachedEntries,
+		filename: 'menus-backup.json'
+	});
+	assert.equal(preparedMerge.ok, true);
+	if (preparedMerge.ok) {
+		assert.match(preparedMerge.summary, /Merged .*1 saved menu/);
+		assert.match(preparedMerge.summary, /Recovered 2 saved menus from detached household data\./);
+	}
+});
+
+test('HouseholdDialogs confirmJoin modal warns that saved menus will be replaced across all branches', async () => {
+	const ariaLabels = await import('../src/lib/aria-labels.ts');
+	const householdDialogsJs = compileSvelteServer(
+		readRepoFile('src/lib/components/HouseholdDialogs.svelte'),
+		'src/lib/components/HouseholdDialogs.svelte'
+	);
+	const HouseholdDialogsServer = loadSvelteServerComponent(
+		householdDialogsJs,
+		{
+			'@lucide/svelte': iconProxy,
+			'#lib/aria-labels.ts': ariaLabels,
+			'#lib/focus.ts': defaultFocusStub,
+			'./FormField.svelte': noopComponentModule
+		},
+		{ Intl, Object, Array, String, Boolean },
+		'HouseholdDialogs.svelte'
+	);
+
+	const baseProps = {
+		modal: 'confirmJoin' as const,
+		user: {
+			id: 'u-join',
+			name: 'Alex',
+			email: 'alex@example.com',
+			householdId: 'hh-self'
+		},
+		online: true,
+		householdName: 'My Kitchen',
+		householdNameInput: 'My Kitchen',
+		householdNameError: '',
+		members: [],
+		invites: [],
+		copiedInvite: '',
+		joinCode: 'JOIN-CODE',
+		joinCodeError: '',
+		householdBusy: false,
+		error: '',
+		pendingUnsyncedExit: null,
+		onRenameHousehold: () => {},
+		onHouseholdNameInput: () => {},
+		onCreateInvite: () => {},
+		onCopyInvite: () => {},
+		onRevokeInvite: () => {},
+		onStartJoin: () => {},
+		onJoinCodeInput: () => {},
+		onConfirmJoin: () => {},
+		onDiscardAndConfirmJoin: () => {},
+		onOpenLeave: () => {},
+		onLeaveHousehold: () => {},
+		onDiscardAndLeave: () => {},
+		onCancelUnsyncedExit: () => {},
+		onExportKitchen: () => {},
+		onClose: () => {}
+	};
+
+	const withOwnerHtml = render(HouseholdDialogsServer, {
+		props: {
+			...baseProps,
+			targetHouseholdName: 'Family Kitchen',
+			targetOwnerName: 'Jordan'
+		}
+	}).body;
+	assert.match(withOwnerHtml, /Family Kitchen.*Jordan.*saved menus, and shopping list/s);
+
+	const withNameOnlyHtml = render(HouseholdDialogsServer, {
+		props: {
+			...baseProps,
+			targetHouseholdName: 'Family Kitchen',
+			targetOwnerName: ''
+		}
+	}).body;
+	assert.match(withNameOnlyHtml, /Family Kitchen.*saved menus, and shopping list/s);
+
+	const genericHtml = render(HouseholdDialogsServer, {
+		props: {
+			...baseProps,
+			targetHouseholdName: '',
+			targetOwnerName: ''
+		}
+	}).body;
+	assert.match(genericHtml, /Joining this household.*saved menus, and shopping list/s);
 });
