@@ -208,7 +208,8 @@
 		RefreshCw,
 		Pin,
 		Tag,
-		Minus
+		Minus,
+		Shuffle
 	} from '@lucide/svelte';
 	import type { AppState, Meal, MealMenu, Recipe, User } from '#lib/types.ts';
 	import { createInitialState, createNewUserState } from '#lib/data.ts';
@@ -399,6 +400,7 @@
 		normalizeRecipeTagLabel,
 		normalizeRecipeTagMatchKey,
 		observeFilterTabsOverflow,
+		pickRandomRecipe,
 		QUICK_AND_EASY_FILTER,
 		QUICK_AND_EASY_MAX_TIME,
 		rateRecipeById,
@@ -914,6 +916,8 @@
 	let selectedCuisine = $state('');
 	let sortByView = $state<RecipeViewSortState>(createRecipeSortState());
 	let lastActivePill = $state<string>(DEFAULT_RECIPE_FILTER);
+	let lastRandomRecipeId = $state<string | null>(null);
+	let lastRandomPlannerRecipeId = $state<string | null>(null);
 	let filterTabs = $state<HTMLDivElement | null>(null);
 	let filterOverflow = $state(measureFilterTabsOverflow(null));
 	let hasDietaryRestrictions = $derived(hasActiveDietaryRestrictions(kitchen.preferences));
@@ -1567,6 +1571,12 @@
 		if (nextModal === 'import') void loadModal('recipeImport');
 		else if (nextModal === 'settings') void loadSettingsModules();
 		modal = nextModal;
+	}
+	function pickRandomVisibleRecipe() {
+		const picked = pickRandomRecipe(recipes, { excludeId: lastRandomRecipeId });
+		if (!picked) return;
+		lastRandomRecipeId = picked.id;
+		openRecipeDetail(picked.id);
 	}
 	function openRecipeDetail(
 		id: string | null,
@@ -10434,6 +10444,14 @@
 		formSubmitted = false;
 		openModal('plan');
 	}
+	function pickRandomPlannerRecipe() {
+		const picked = pickRandomRecipe(rankedPickerRecipes, {
+			excludeId: lastRandomPlannerRecipeId
+		});
+		if (!picked) return;
+		lastRandomPlannerRecipeId = picked.id;
+		choosePickedRecipe(picked);
+	}
 	function choosePickedRecipe(recipe: Recipe) {
 		if (!requireActiveHouseholdSession()) return;
 		if (pickingForSlot && mealDate && isMealSlot(mealSlot)) {
@@ -14705,6 +14723,15 @@
 											>{/each}
 									</select>
 								</div>
+								<button
+									type="button"
+									class="secondary recipe-random-button"
+									disabled={recipes.length === 0}
+									onclick={pickRandomVisibleRecipe}
+								>
+									<Shuffle size={16} aria-hidden="true" />
+									Pick random
+								</button>
 							</div>
 						</div>
 						{#if activeRecipeFilters}<div
@@ -17961,7 +17988,15 @@
 							><Plus size={17} /></button
 						>{/if}
 				</form>
-				{#if rankedPickerRecipes.length}<div class="pick-list">
+				{#if rankedPickerRecipes.length}<button
+						type="button"
+						class="secondary picker-random-action"
+						onclick={pickRandomPlannerRecipe}
+					>
+						<Shuffle size={16} aria-hidden="true" />
+						Pick random recipe
+					</button>
+					<div class="pick-list">
 						{#each rankedPickerRecipes as recipe}{@const conflict = evaluateRecipeConflicts(
 								recipe,
 								kitchen.preferences
