@@ -71,6 +71,7 @@ import {
 	movePurchasesToPantry,
 	normalizeIngredientName,
 	normalizePantryDraft,
+	pantryQuantityStep,
 	parseMealPlanScope,
 	promoteSampleBookmark,
 	promoteSampleIngredient,
@@ -6201,6 +6202,58 @@ test('resolvePantryRestockBaseline updates positive stock and converts compatibl
 		),
 		750
 	);
+});
+
+test('pantryQuantityStep resolves deterministic unit steps and protects fractional 1-step lots', () => {
+	// 0.25 step units (including plural/alias forms)
+	for (const unit of [
+		'cup',
+		'cups',
+		'lb',
+		'pounds',
+		'kg',
+		'kilograms',
+		'l',
+		'liters',
+		'qt',
+		'quarts',
+		'gal',
+		'gallons'
+	]) {
+		assert.equal(pantryQuantityStep(unit, 2), 0.25, `expected 0.25 for ${unit}`);
+		assert.equal(pantryQuantityStep(unit, 0.5), 0.25, `expected 0.25 for fractional ${unit}`);
+	}
+
+	// 0.5 step units
+	for (const unit of ['tbsp', 'tablespoons', 'tsp', 'teaspoons']) {
+		assert.equal(pantryQuantityStep(unit, 2), 0.5, `expected 0.5 for ${unit}`);
+		assert.equal(pantryQuantityStep(unit, 0.5), 0.5, `expected 0.5 for fractional ${unit}`);
+	}
+
+	// Bulk metric units
+	for (const unit of ['g', 'grams', 'ml', 'milliliters']) {
+		assert.equal(pantryQuantityStep(unit, 500), 50, `expected 50 for ${unit}`);
+		assert.equal(pantryQuantityStep(unit, 0.5), 50, `expected 50 for ${unit} below 1`);
+	}
+	assert.equal(pantryQuantityStep('mg', 1000), 100);
+	assert.equal(pantryQuantityStep('milligrams', 250), 100);
+
+	// 1-step units (oz, fl oz, discrete, custom, empty)
+	for (const unit of ['oz', 'fl oz', 'whole', 'head', 'can', 'can (15 oz)', 'each', '']) {
+		assert.equal(pantryQuantityStep(unit, 4), 1, `expected 1 for ${unit} at quantity 4`);
+		assert.equal(pantryQuantityStep(unit, 1), 1, `expected 1 for ${unit} at quantity 1`);
+		assert.equal(pantryQuantityStep(unit, 0), 1, `expected 1 for ${unit} at quantity 0`);
+		assert.equal(
+			pantryQuantityStep(unit, 0.5),
+			0.25,
+			`expected 0.25 fallback for fractional ${unit} below 1`
+		);
+		assert.equal(pantryQuantityStep(unit, 0.25), 0.25, `expected 0.25 fallback for 0.25 ${unit}`);
+	}
+
+	// Accepts pre-parsed UnitInfo objects
+	assert.equal(pantryQuantityStep(domainUnitInfo('cups'), 0.5), 0.25);
+	assert.equal(pantryQuantityStep(domainUnitInfo('grams'), 500), 50);
 });
 
 test('upsertRecipe preserves omitted metadata on existing recipes without inventing defaults and clears zero ratings', () => {

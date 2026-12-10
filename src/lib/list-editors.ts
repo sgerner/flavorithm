@@ -141,7 +141,8 @@ export function applyPantryDraft(pantry: readonly Ingredient[], draft: PantryDra
 
 /**
  * Adjust a pantry item's quantity by `delta`, clamping to `[0, MAX_SHOPPING_QUANTITY]`,
- * promoting sample ingredients on change, and preserving `restockQuantity` when reaching `0`.
+ * promoting sample ingredients on change, and preserving a monotonic high-water `restockQuantity`
+ * baseline across decrements and partial refills.
  */
 export function adjustPantryItemQuantity(
 	pantry: readonly Ingredient[],
@@ -156,10 +157,18 @@ export function adjustPantryItemQuantity(
 			Math.min(MAX_SHOPPING_QUANTITY, Math.max(0, currentQuantity + delta))
 		);
 		if (nextQuantity === item.quantity) return item;
-		const restockQuantity = resolvePantryRestockBaseline(
-			{ name: item.name, quantity: nextQuantity, unit: item.unit },
-			item
-		);
+		const existingRestock =
+			item.restockQuantity !== undefined &&
+			Number.isFinite(item.restockQuantity) &&
+			item.restockQuantity > 0
+				? item.restockQuantity
+				: 0;
+		const rawBaseline =
+			delta < 0
+				? Math.max(existingRestock, currentQuantity)
+				: Math.max(existingRestock, nextQuantity);
+		const clampedBaseline = roundPantryQuantity(Math.min(MAX_SHOPPING_QUANTITY, rawBaseline));
+		const restockQuantity = clampedBaseline > 0 ? clampedBaseline : undefined;
 		const updated: Ingredient = {
 			...promoteSampleIngredient(item),
 			quantity: nextQuantity

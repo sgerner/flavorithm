@@ -223,9 +223,43 @@ const DEFAULT_RESTOCK_BY_UNIT: Record<string, number> = {
 	tbsp: 4
 };
 
+const PANTRY_STEP_BY_UNIT: Record<string, number> = {
+	cup: 0.25,
+	lb: 0.25,
+	kg: 0.25,
+	l: 0.25,
+	qt: 0.25,
+	gal: 0.25,
+	tbsp: 0.5,
+	tsp: 0.5,
+	g: 50,
+	ml: 50,
+	mg: 100
+};
+
 export function defaultRestockQuantity(unit: string | UnitInfo): number {
 	const parsedUnit = typeof unit === 'string' ? unitInfo(unit) : unit;
 	return DEFAULT_RESTOCK_BY_UNIT[parsedUnit.display] ?? 1;
+}
+
+/**
+ * Resolve a deterministic inline pantry stepper increment for `unit` and current `quantity`.
+ * Uses unit-appropriate step sizes and falls back to `0.25` for `1`-step units currently holding
+ * a positive fractional quantity below `1` so a single decrement does not clamp straight to `0`.
+ */
+export function pantryQuantityStep(unit: string | UnitInfo, quantity?: number): number {
+	const parsedUnit = typeof unit === 'string' ? unitInfo(unit) : unit;
+	const baseStep = PANTRY_STEP_BY_UNIT[parsedUnit.display] ?? 1;
+	if (
+		baseStep === 1 &&
+		quantity !== undefined &&
+		Number.isFinite(quantity) &&
+		quantity > 0 &&
+		quantity < 1
+	) {
+		return 0.25;
+	}
+	return baseStep;
 }
 
 /**
