@@ -272,7 +272,9 @@ const rawPantryDeductionSchema = z.object({
 	pantryId: z.string().min(1).max(100),
 	name: trimmedNonEmptyString(200),
 	quantity: z.number().min(0).max(1_000_000),
-	unit: z.string().max(40)
+	unit: z.string().max(40),
+	category: z.string().max(100).optional(),
+	expires: z.string().max(50).optional()
 });
 
 const rawShoppingItemSchema = z.object({
@@ -484,12 +486,18 @@ export const appStateSchema = z
 			const completedAt = meal.completedAt?.trim() || undefined;
 			const pantryDeductions: PantryDeduction[] | undefined =
 				completedAt !== undefined && meal.pantryDeductions?.length
-					? meal.pantryDeductions.map((ded) => ({
-							pantryId: ded.pantryId,
-							name: ded.name.trim(),
-							quantity: normalizeZero(ded.quantity),
-							unit: ded.unit
-						}))
+					? meal.pantryDeductions.map((ded) => {
+							const category = ded.category?.trim() || undefined;
+							const expires = ded.expires?.trim() || undefined;
+							return {
+								pantryId: ded.pantryId,
+								name: ded.name.trim(),
+								quantity: normalizeZero(ded.quantity),
+								unit: ded.unit,
+								...(category !== undefined ? { category } : {}),
+								...(expires !== undefined ? { expires } : {})
+							};
+						})
 					: undefined;
 			const retiredShopping: ShoppingItem[] | undefined =
 				completedAt !== undefined && meal.retiredShopping?.length
@@ -754,6 +762,7 @@ const MEAL_OPT = [
 	'sample'
 ] as const;
 const DED_REQ = ['pantryId', 'name', 'quantity', 'unit'] as const;
+const DED_OPT = ['category', 'expires'] as const;
 const SHOPPING_REQ = ['id', 'name', 'quantity', 'unit', 'checked'] as const;
 const SHOPPING_OPT = [
 	'note',
@@ -819,7 +828,7 @@ export type _StateSchemaKeyParity = [
 	AssertTrue<AssertExactKeys<RequiredKeysOf<Meal>, (typeof MEAL_REQ)[number]>>,
 	AssertTrue<AssertExactKeys<OptionalKeysOf<Meal>, (typeof MEAL_OPT)[number]>>,
 	AssertTrue<AssertExactKeys<RequiredKeysOf<PantryDeduction>, (typeof DED_REQ)[number]>>,
-	AssertTrue<AssertExactKeys<OptionalKeysOf<PantryDeduction>, (typeof EMPTY_KEYS)[number]>>,
+	AssertTrue<AssertExactKeys<OptionalKeysOf<PantryDeduction>, (typeof DED_OPT)[number]>>,
 	AssertTrue<AssertExactKeys<RequiredKeysOf<ShoppingItem>, (typeof SHOPPING_REQ)[number]>>,
 	AssertTrue<AssertExactKeys<OptionalKeysOf<ShoppingItem>, (typeof SHOPPING_OPT)[number]>>,
 	AssertTrue<AssertExactKeys<RequiredKeysOf<MealMenu>, (typeof MENU_REQ)[number]>>,
@@ -1043,11 +1052,13 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 				const ded = meal.pantryDeductions[j];
 				if (
 					!isPlainObject(ded) ||
-					!hasExactOptionalKeys(ded, DED_REQ, EMPTY_KEYS, cleanProto) ||
+					!hasExactOptionalKeys(ded, DED_REQ, DED_OPT, cleanProto) ||
 					!isBoundedString(ded.pantryId, 1, 100) ||
 					!isAlreadyTrimmedString(ded.name, 1, 200) ||
 					!isCanonicalNumber(ded.quantity, 0, 1_000_000) ||
-					!isBoundedString(ded.unit, 0, 40)
+					!isBoundedString(ded.unit, 0, 40) ||
+					(ded.category !== undefined && !isAlreadyTrimmedString(ded.category, 1, 100)) ||
+					(ded.expires !== undefined && !isAlreadyTrimmedString(ded.expires, 1, 50))
 				) {
 					return false;
 				}
@@ -1307,7 +1318,9 @@ function cloneNormalizedState(state: AppState): AppState {
 							pantryId: ded.pantryId,
 							name: ded.name,
 							quantity: ded.quantity,
-							unit: ded.unit
+							unit: ded.unit,
+							...(ded.category !== undefined ? { category: ded.category } : {}),
+							...(ded.expires !== undefined ? { expires: ded.expires } : {})
 						}))
 					}
 				: {}),

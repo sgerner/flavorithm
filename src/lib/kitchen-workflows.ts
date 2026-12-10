@@ -3480,30 +3480,120 @@ function retireCheckedByScopeBudget(
 	return retireCheckedByScopeBudgetDetailed(shopping, budgetForScope).shopping;
 }
 
+export type RetireCheckedShoppingContext = {
+	meals?: readonly Meal[];
+	recipes?: readonly Recipe[];
+};
+
 /**
  * Retire matching checked shopping rows in place up to the added non-expired pantry
  * quantities, sharing one pooled meal-plan budget across `week:*` and `range:*` scopes
  * (prioritizing active scopes ahead of historical checked-only scopes) while keeping
  * standalone `recipe:<id>` scopes and manual unscoped rows independent.
+ *
+ * For `week:*` and `range:*` scopes, dated additions are only eligible if they expire on
+ * or after an uncompleted planned meal needing that ingredient in the scope (or on or after
+ * `scope.endDate` when meal context is omitted). Note: when a single scope holds both an
+ * earlier and a later meal for the same ingredient, this boolean date filter can still
+ * over-retire quantities above the earlier meal's requirement.
  */
 export function retireCheckedShoppingItems(
 	shopping: ShoppingItem[],
 	additions: Array<Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'expires'>>,
-	now: Date = new Date()
+	now: Date = new Date(),
+	context?: RetireCheckedShoppingContext
 ): ShoppingItem[] {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const addedByBucket = new Map<string, number>();
+	const mealPlanLotsByBucket = new Map<
+		string,
+		Array<{ remainingBase: number; expiryOrdinal?: number }>
+	>();
 	for (const item of additions) {
 		if (!Number.isFinite(item.quantity) || !(item.quantity > 0) || !item.unit.trim()) continue;
 		const status = expiryStatus(item.expires, safeNow);
 		if (status === 'expired' || (Boolean(item.expires?.trim()) && status === 'unknown')) continue;
 		const normalizedName = normalizeName(item.name);
 		if (!normalizedName) continue;
+		const rawExpires = item.expires?.trim();
+		let expiryOrdinal: number | undefined;
+		if (rawExpires) {
+			const parsedExpiry = parseCalendarDate(rawExpires);
+			if (!parsedExpiry) continue;
+			expiryOrdinal = dateOrdinal(parsedExpiry);
+		}
 		const unit = unitInfo(item.unit);
 		const key = bucketKey(item.name, item.unit);
-		addedByBucket.set(key, (addedByBucket.get(key) ?? 0) + item.quantity * unit.factor);
+		const quantityBase = item.quantity * unit.factor;
+		addedByBucket.set(key, (addedByBucket.get(key) ?? 0) + quantityBase);
+		const lots = mealPlanLotsByBucket.get(key) ?? [];
+		lots.push({ remainingBase: quantityBase, expiryOrdinal });
+		mealPlanLotsByBucket.set(key, lots);
 	}
 	if (addedByBucket.size === 0) return shopping.map((item) => ({ ...item }));
+
+	for (const lots of mealPlanLotsByBucket.values()) {
+		lots.sort(
+			(a, b) =>
+				(a.expiryOrdinal ?? Number.MAX_SAFE_INTEGER) - (b.expiryOrdinal ?? Number.MAX_SAFE_INTEGER)
+		);
+	}
+
+	const hasMealContext = context?.meals !== undefined && context?.recipes !== undefined;
+	const recipesById = hasMealContext
+		? new Map(context.recipes!.map((recipe) => [recipe.id, recipe]))
+		: undefined;
+	const earliestMealOrdinalByScope = new Map<string, Map<string, number>>();
+	const scopeEndOrdinalCache = new Map<string, number | undefined>();
+
+	const getEarliestMealOrdinal = (scope: MealPlanScope, key: string): number | undefined => {
+		let scopeMap = earliestMealOrdinalByScope.get(scope.sourceKey);
+		if (!scopeMap) {
+			scopeMap = new Map<string, number>();
+			for (const meal of context?.meals ?? []) {
+				if (meal.completedAt || !meal.recipeId) continue;
+				const mealDate = meal.date.trim();
+				if (!scopeCoversDate(scope, mealDate)) continue;
+				const parsedMealDate = parseCalendarDate(mealDate);
+				if (!parsedMealDate) continue;
+				const mealOrdinal = dateOrdinal(parsedMealDate);
+				const recipe = recipesById?.get(meal.recipeId);
+				if (!recipe) continue;
+				for (const ing of recipe.ingredients) {
+					if (!Number.isFinite(ing.quantity) || !(ing.quantity > 0) || !ing.unit.trim()) continue;
+					const ingKey = bucketKey(ing.name, ing.unit);
+					const prev = scopeMap.get(ingKey);
+					if (prev === undefined || mealOrdinal < prev) {
+						scopeMap.set(ingKey, mealOrdinal);
+					}
+				}
+			}
+			earliestMealOrdinalByScope.set(scope.sourceKey, scopeMap);
+		}
+		return scopeMap.get(key);
+	};
+
+	const getScopeEndOrdinal = (scope: MealPlanScope): number | undefined => {
+		if (!scopeEndOrdinalCache.has(scope.sourceKey)) {
+			const parsedEnd = parseCalendarDate(scope.endDate);
+			scopeEndOrdinalCache.set(scope.sourceKey, parsedEnd ? dateOrdinal(parsedEnd) : undefined);
+		}
+		return scopeEndOrdinalCache.get(scope.sourceKey);
+	};
+
+	const isLotEligibleForScope = (
+		lot: { remainingBase: number; expiryOrdinal?: number },
+		scope: MealPlanScope,
+		key: string
+	): boolean => {
+		if (lot.expiryOrdinal === undefined) return true;
+		if (hasMealContext) {
+			const earliest = getEarliestMealOrdinal(scope, key);
+			return earliest !== undefined && lot.expiryOrdinal >= earliest;
+		}
+		const scopeEndOrdinal = getScopeEndOrdinal(scope);
+		return scopeEndOrdinal !== undefined && lot.expiryOrdinal >= scopeEndOrdinal;
+	};
 
 	const todayKey = localCalendarKey(safeNow);
 	const uncheckedScopeKeys = new Set<string>();
@@ -3511,7 +3601,6 @@ export function retireCheckedShoppingItems(
 		if (!item.checked && item.sourceKey) uncheckedScopeKeys.add(item.sourceKey);
 	}
 
-	const mealPlanBudget = new Map(addedByBucket);
 	const budgetsByScope = new Map<string, Map<string, number>>();
 	const indexed = shopping.map((item, index) => {
 		const scope = parseMealPlanScope(item.sourceKey);
@@ -3526,8 +3615,54 @@ export function retireCheckedShoppingItems(
 	];
 	const retiredEntries: Array<{ index: number; item: ShoppingItem }> = [];
 	for (const entry of prioritized) {
+		if (!entry.item.checked) {
+			retiredEntries.push({ index: entry.index, item: { ...entry.item } });
+			continue;
+		}
+		const scope = parseMealPlanScope(entry.item.sourceKey);
+		if (scope) {
+			const currentKey = bucketKey(entry.item.name, entry.item.unit);
+			const provKey = entry.item.requirementKey
+				? normalizeLegacyBucketKey(entry.item.requirementKey)
+				: undefined;
+			const candidateKeys =
+				provKey && provKey !== currentKey ? [currentKey, provKey] : [currentKey];
+			const eligibleBudget = new Map<string, number>();
+			const initialEligible = new Map<string, number>();
+			for (const key of candidateKeys) {
+				const lots = mealPlanLotsByBucket.get(key);
+				if (!lots) continue;
+				let eligibleSum = 0;
+				for (const lot of lots) {
+					if (lot.remainingBase > 0 && isLotEligibleForScope(lot, scope, key)) {
+						eligibleSum += lot.remainingBase;
+					}
+				}
+				if (eligibleSum > 0) {
+					eligibleBudget.set(key, eligibleSum);
+					initialEligible.set(key, eligibleSum);
+				}
+			}
+			const [surviving] = retireCheckedByScopeBudget([entry.item], () => eligibleBudget);
+			for (const [key, initial] of initialEligible) {
+				let used = initial - (eligibleBudget.get(key) ?? 0);
+				if (!(used > 0)) continue;
+				const lots = mealPlanLotsByBucket.get(key);
+				if (!lots) continue;
+				for (const lot of lots) {
+					if (!(used > 0)) break;
+					if (!(lot.remainingBase > 0) || !isLotEligibleForScope(lot, scope, key)) continue;
+					const taken = Math.min(used, lot.remainingBase);
+					lot.remainingBase -= taken;
+					used -= taken;
+				}
+			}
+			if (surviving) {
+				retiredEntries.push({ index: entry.index, item: surviving });
+			}
+			continue;
+		}
 		const [surviving] = retireCheckedByScopeBudget([entry.item], (scopeKey) => {
-			if (parseMealPlanScope(scopeKey)) return mealPlanBudget;
 			let budget = budgetsByScope.get(scopeKey);
 			if (!budget) {
 				budget = new Map(addedByBucket);
@@ -3559,6 +3694,23 @@ export function findPantryMergeDestination(
 	const key = bucketKey(name, unit);
 	return pantry.find(
 		(item) => isMergeablePantryLot(item) && bucketKey(item.name, item.unit) === key
+	);
+}
+
+function findDatedPantryMergeDestination(
+	pantry: readonly Ingredient[],
+	name: string,
+	unit: string,
+	expires: string
+): Ingredient | undefined {
+	const trimmedExpires = expires.trim();
+	if (!name.trim() || !unit.trim() || !trimmedExpires) return undefined;
+	const key = bucketKey(name, unit);
+	return pantry.find(
+		(item) =>
+			!item.sample &&
+			item.expires?.trim() === trimmedExpires &&
+			bucketKey(item.name, item.unit) === key
 	);
 }
 
@@ -3678,13 +3830,18 @@ export function mergePantryAdditions(
 			category: string;
 		}
 	>();
-	const datedAdditions: Array<{
-		name: string;
-		unit: ReturnType<typeof unitInfo>;
-		quantityBase: number;
-		category: string;
-		expires: string;
-	}> = [];
+	const datedBuckets = new Map<
+		string,
+		{
+			key: string;
+			rawUnit: string;
+			name: string;
+			unit: ReturnType<typeof unitInfo>;
+			quantityBase: number;
+			category: string;
+			expires: string;
+		}
+	>();
 	for (const item of additions) {
 		const tagged = extractIngredientCategoryTag(item.name);
 		const trimmedName = tagged.name.trim().slice(0, 200);
@@ -3706,17 +3863,25 @@ export function mergePantryAdditions(
 			category: item.category
 		});
 		const expires = item.expires?.trim().slice(0, 50);
+		const key = bucketKey(trimmedName, trimmedUnit);
 		if (expires) {
-			datedAdditions.push({
+			const datedKey = `${key}\u0000${expires}`;
+			const bucket = datedBuckets.get(datedKey) ?? {
+				key,
+				rawUnit: trimmedUnit,
 				name: trimmedName,
 				unit,
-				quantityBase: quantity * unit.factor,
+				quantityBase: 0,
 				category,
 				expires
-			});
+			};
+			bucket.quantityBase += quantity * unit.factor;
+			if (!specificCategory(bucket.category) && Boolean(specificCategory(category))) {
+				bucket.category = category;
+			}
+			datedBuckets.set(datedKey, bucket);
 			continue;
 		}
-		const key = bucketKey(trimmedName, trimmedUnit);
 		const bucket = buckets.get(key) ?? {
 			rawUnit: trimmedUnit,
 			name: trimmedName,
@@ -3809,20 +3974,77 @@ export function mergePantryAdditions(
 		});
 	}
 
-	for (const item of datedAdditions) {
-		if (result.length >= MAX_PANTRY_ITEMS) break;
+	for (const bucket of datedBuckets.values()) {
 		const quantity = Math.min(
 			MAX_SHOPPING_QUANTITY,
-			roundPantryQuantity(item.quantityBase / item.unit.factor)
+			roundPantryQuantity(bucket.quantityBase / bucket.unit.factor)
 		);
 		if (quantity < MIN_SHOPPING_QUANTITY) continue;
+
+		const destination = findDatedPantryMergeDestination(
+			result,
+			bucket.name,
+			bucket.rawUnit,
+			bucket.expires
+		);
+		let inheritedCategory = specificCategory(bucket.category);
+		if (!inheritedCategory) {
+			for (const item of result) {
+				if (bucketKey(item.name, item.unit) !== bucket.key) continue;
+				if (Number.isFinite(item.quantity) && item.quantity <= 0) {
+					const cat = specificCategory(item.category);
+					if (cat) {
+						inheritedCategory = cat;
+						break;
+					}
+				}
+			}
+			if (!inheritedCategory) {
+				for (const item of result) {
+					if (bucketKey(item.name, item.unit) !== bucket.key) continue;
+					const cat = specificCategory(item.category);
+					if (cat) {
+						inheritedCategory = cat;
+						break;
+					}
+				}
+			}
+		}
+
+		result = result.filter((item) => {
+			if (item === destination) return true;
+			if (bucketKey(item.name, item.unit) !== bucket.key) return true;
+			return !(Number.isFinite(item.quantity) && item.quantity <= 0);
+		});
+
+		if (destination) {
+			const baseline = Number.isFinite(destination.quantity)
+				? Math.max(0, destination.quantity)
+				: 0;
+			destination.quantity = Math.min(
+				MAX_SHOPPING_QUANTITY,
+				roundPantryQuantity(baseline + bucket.quantityBase / unitInfo(destination.unit).factor)
+			);
+			if (destination.quantity > 0) {
+				destination.restockQuantity = destination.quantity;
+			}
+			if (!destination.category?.trim()) {
+				destination.category = (inheritedCategory ?? bucket.category) || 'Pantry';
+			} else if (baseline <= 0 && !specificCategory(destination.category) && inheritedCategory) {
+				destination.category = inheritedCategory;
+			}
+			continue;
+		}
+		if (result.length >= MAX_PANTRY_ITEMS) continue;
+
 		result.push({
 			id: allocateId(),
-			name: item.name,
+			name: bucket.name,
 			quantity,
-			unit: item.unit.display.slice(0, 40),
-			category: item.category.slice(0, 100) || 'Pantry',
-			expires: item.expires
+			unit: bucket.unit.display.slice(0, 40),
+			category: (inheritedCategory ?? bucket.category)?.slice(0, 100) || 'Pantry',
+			expires: bucket.expires,
+			restockQuantity: quantity
 		});
 	}
 
@@ -3926,7 +4148,10 @@ export function addPantryItems(
 		scopes.push(...pantryAffectedMealPlanScopes(state.shopping, state.meals));
 	const recipeIds = activeRecipeScopeIds(state.shopping, state.recipes);
 	const pantry = mergePantryAdditions(state.pantry, accepted, createId);
-	const shopping = retireCheckedShoppingItems(state.shopping, accepted, safeNow);
+	const shopping = retireCheckedShoppingItems(state.shopping, accepted, safeNow, {
+		meals: state.meals,
+		recipes: state.recipes
+	});
 	const refreshedMeals = refreshMealPlanScopes({ ...state, pantry, shopping }, scopes, safeNow);
 	return refreshActiveRecipeScopes(refreshedMeals, recipeIds, safeNow);
 }
@@ -4241,11 +4466,15 @@ function consumePantryDetailed(
 		if (!before || !after) continue;
 		const deducted = roundPantryQuantity(before.quantity - after.quantity);
 		if (Number.isFinite(deducted) && deducted > 0) {
+			const category = before.category.trim().slice(0, 100);
+			const expires = before.expires?.trim().slice(0, 50);
 			deductions.push({
 				pantryId: before.id,
 				name: before.name,
 				quantity: deducted,
-				unit: before.unit
+				unit: before.unit,
+				...(category ? { category } : {}),
+				...(expires ? { expires } : {})
 			});
 		}
 	}
@@ -5097,6 +5326,8 @@ export function creditPantryDeductions(
 		if (!normalizedDeductionName) continue;
 		const clampedQty = roundPantryQuantity(Math.min(MAX_SHOPPING_QUANTITY, deduction.quantity));
 		if (!(clampedQty > 0)) continue;
+		const deductionCategory = deduction.category?.trim().slice(0, 100) || undefined;
+		const deductionExpires = deduction.expires?.trim().slice(0, 50) || undefined;
 
 		const directLot = nextPantry.find((lot) => lot.id === deduction.pantryId);
 		if (directLot && normalizeName(directLot.name) === normalizedDeductionName) {
@@ -5114,17 +5345,22 @@ export function creditPantryDeductions(
 				name: trimmedName,
 				quantity: clampedQty,
 				unit: trimmedUnit,
-				category: resolveTransferredPantryCategory(nextPantry, {
-					name: trimmedName,
-					unit: trimmedUnit
-				}),
+				category:
+					deductionCategory ??
+					resolveTransferredPantryCategory(nextPantry, {
+						name: trimmedName,
+						unit: trimmedUnit
+					}),
+				...(deductionExpires !== undefined ? { expires: deductionExpires } : {}),
 				restockQuantity: clampedQty
 			});
 			changed = true;
 			continue;
 		}
 
-		const mergeDest = findPantryMergeDestination(nextPantry, trimmedName, trimmedUnit);
+		const mergeDest = deductionExpires
+			? findDatedPantryMergeDestination(nextPantry, trimmedName, trimmedUnit, deductionExpires)
+			: findPantryMergeDestination(nextPantry, trimmedName, trimmedUnit);
 		if (mergeDest) {
 			const converted = convertCompatibleQuantity(clampedQty, trimmedUnit, mergeDest.unit);
 			if (converted !== undefined && Number.isFinite(converted) && converted > 0) {
@@ -5140,10 +5376,13 @@ export function creditPantryDeductions(
 				name: trimmedName,
 				quantity: clampedQty,
 				unit: trimmedUnit,
-				category: resolveTransferredPantryCategory(nextPantry, {
-					name: trimmedName,
-					unit: trimmedUnit
-				}),
+				category:
+					deductionCategory ??
+					resolveTransferredPantryCategory(nextPantry, {
+						name: trimmedName,
+						unit: trimmedUnit
+					}),
+				...(deductionExpires !== undefined ? { expires: deductionExpires } : {}),
 				restockQuantity: clampedQty
 			});
 			changed = true;
