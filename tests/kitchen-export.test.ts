@@ -45,7 +45,7 @@ import { MAX_MENUS } from '../src/lib/state-schema.ts';
 
 const hookedSyncStatusSource = injectScriptHook(
 	readRepoFile('src/lib/components/SyncStatus.svelte'),
-	`\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; }, setCoverReview: (v: boolean) => { coverReview = v; } });`,
+	`\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; }, setCoverReview: (v: boolean) => { coverReview = v; }, setRecoveryReview: (v: boolean) => { recoveryReview = v; } });`,
 	'src/lib/components/SyncStatus.svelte'
 );
 const syncStatusServerJs = compileSvelteServer(
@@ -63,6 +63,22 @@ function renderSyncStatusHtml(props: {
 	error?: string;
 	review?: boolean;
 	coverReview?: boolean;
+	recoveryReview?: boolean;
+	detachedRecovery?: boolean;
+	detachedRecoveryEntries?: Array<{
+		userId: string;
+		householdId: string;
+		detachedAt: number;
+		pending?: {
+			userId: string;
+			householdId: string;
+			base: AppState;
+			local: AppState;
+			etag: string | null;
+			updatedAt: number;
+		};
+		quarantined?: Array<unknown>;
+	}>;
 	lastCheckedAt?: number | null;
 	revalidating?: boolean;
 	now?: number;
@@ -117,14 +133,21 @@ function renderSyncStatusHtml(props: {
 			__onSyncStatusInit: (api: {
 				setReview: (v: boolean) => void;
 				setCoverReview: (v: boolean) => void;
+				setRecoveryReview: (v: boolean) => void;
 			}) => {
 				if (props.review) api.setReview(true);
 				if (props.coverReview) api.setCoverReview(true);
+				if (props.recoveryReview) api.setRecoveryReview(true);
 			}
 		},
 		'SyncStatus.svelte'
 	);
-	const { review: _review, coverReview: _coverReview, ...componentProps } = props;
+	const {
+		review: _review,
+		coverReview: _coverReview,
+		recoveryReview: _recoveryReview,
+		...componentProps
+	} = props;
 	return render(SyncStatusServer, {
 		props: {
 			...componentProps,
@@ -2487,4 +2510,93 @@ test('backup merge rejects unique menus beyond the saved-menu limit', () => {
 		assert.equal(prepared.reason, 'oversized');
 		assert.match(prepared.error, /51 saved menus.*50-menu limit/i);
 	}
+});
+
+test('SyncStatus labels saved menu conflicts accurately and includes saved menus in detachedSummary', () => {
+	const kitchen = createNewUserState();
+	kitchen.menus = [
+		{
+			id: 'weeknight',
+			name: 'Weeknight Favorites',
+			days: 3,
+			items: [{ dayOffset: 0, slot: 'Dinner', note: 'Pasta night' }]
+		}
+	];
+
+	const conflictHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: true,
+		syncing: false,
+		review: true,
+		conflicts: [
+			{
+				path: 'kitchen.menus[weeknight].name',
+				local: 'Quick Weeknight Dinners',
+				remote: 'Weeknight Favorites'
+			},
+			{ path: 'kitchen.menus[weeknight].days', local: 5, remote: 3 },
+			{
+				path: 'kitchen.menus[weeknight].items',
+				local: [{ dayOffset: 0, slot: 'Dinner', note: 'Tacos' }],
+				remote: [{ dayOffset: 0, slot: 'Dinner', note: 'Pasta night' }]
+			},
+			{
+				path: 'kitchen.menus',
+				local: kitchen.menus,
+				remote: kitchen.menus
+			}
+		]
+	});
+
+	assert.match(conflictHtml, /<strong>Weeknight Favorites · Name<\/strong>/);
+	assert.match(conflictHtml, /<strong>Weeknight Favorites · Days<\/strong>/);
+	assert.match(conflictHtml, /<strong>Weeknight Favorites · Meals<\/strong>/);
+	assert.match(conflictHtml, /<strong>Saved menus<\/strong>/);
+	assert.doesNotMatch(conflictHtml, /Kitchen preferences/);
+
+	const recoveryState = createNewUserState();
+	recoveryState.menus = [
+		{
+			id: 'rec-menu-1',
+			name: 'Summer BBQ',
+			days: 2,
+			items: [{ dayOffset: 0, slot: 'Dinner', note: 'Grilled veggies' }]
+		},
+		{
+			id: 'rec-menu-2',
+			name: 'Cozy Soups',
+			days: 2,
+			items: [{ dayOffset: 0, slot: 'Lunch', note: 'Tomato soup' }]
+		}
+	];
+	const recoveryHtml = renderSyncStatusHtml({
+		kitchen: createNewUserState(),
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		detachedRecovery: true,
+		recoveryReview: true,
+		detachedRecoveryEntries: [
+			{
+				userId: 'u-1',
+				householdId: 'h-old',
+				detachedAt: 1700000000000,
+				pending: {
+					userId: 'u-1',
+					householdId: 'h-old',
+					base: createNewUserState(),
+					local: recoveryState,
+					etag: '"e-old"',
+					updatedAt: 1700000000000
+				},
+				quarantined: []
+			}
+		]
+	});
+
+	assert.match(recoveryHtml, /2 saved menus/);
 });

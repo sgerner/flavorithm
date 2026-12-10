@@ -115,6 +115,7 @@
 		let pantry = 0;
 		let meals = 0;
 		let shopping = 0;
+		let menus = 0;
 		let quarantinedCount = 0;
 		for (const entry of detachedRecoveryEntries) {
 			const state = entry.pending?.local ?? entry.records?.[entry.records.length - 1]?.local;
@@ -123,6 +124,7 @@
 				pantry += state.pantry?.length ?? 0;
 				meals += state.meals?.length ?? 0;
 				shopping += state.shopping?.length ?? 0;
+				menus += state.menus?.length ?? 0;
 			}
 			quarantinedCount += entry.quarantined?.length ?? 0;
 		}
@@ -131,6 +133,7 @@
 		if (pantry) parts.push(`${pantry} ${pantry === 1 ? 'pantry item' : 'pantry items'}`);
 		if (meals) parts.push(`${meals} ${meals === 1 ? 'planned meal' : 'planned meals'}`);
 		if (shopping) parts.push(`${shopping} ${shopping === 1 ? 'shopping item' : 'shopping items'}`);
+		if (menus) parts.push(`${menus} ${menus === 1 ? 'saved menu' : 'saved menus'}`);
 		if (quarantinedCount) {
 			parts.push(
 				`${quarantinedCount} ${quarantinedCount === 1 ? 'quarantined entry' : 'quarantined entries'}`
@@ -151,9 +154,8 @@
 		});
 	});
 	function describe(path: string): string {
-		const match = /^kitchen\.(recipes|pantry|shopping|meals)(?:\[([^\]]+)\])?(?:\.(.*))?$/.exec(
-			path
-		);
+		const match =
+			/^kitchen\.(recipes|pantry|shopping|meals|menus)(?:\[([^\]]+)\])?(?:\.(.*))?$/.exec(path);
 		const names: Record<string, string> = {
 			maxTime: 'Cooking time',
 			time: 'Total time',
@@ -172,6 +174,9 @@
 			completedAt: 'Cooking status',
 			leftoverServings: 'Leftovers',
 			title: 'Title',
+			name: 'Name',
+			days: 'Days',
+			items: 'Meals',
 			ingredients: 'Ingredients',
 			steps: 'Instructions',
 			stepSections: 'Step sections',
@@ -190,15 +195,16 @@
 			ratings: 'Ratings'
 		};
 		if (match) {
-			const group = match[1] as 'recipes' | 'pantry' | 'shopping' | 'meals';
+			const group = match[1] as 'recipes' | 'pantry' | 'shopping' | 'meals' | 'menus';
 			if (!match[2])
 				return {
 					recipes: 'Recipes',
 					pantry: 'Pantry',
 					shopping: 'Shopping list',
-					meals: 'Meal plan'
+					meals: 'Meal plan',
+					menus: 'Saved menus'
 				}[group];
-			const item = kitchen[group].find((entry) => entry.id === match[2]);
+			const item = (kitchen[group] ?? []).find((entry) => entry.id === match[2]);
 			const name =
 				item && 'title' in item
 					? item.title
