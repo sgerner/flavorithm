@@ -326,6 +326,7 @@
 		formatPinnedQuickAddNotice,
 		pantryFocusSelectors,
 		resolveNextSurvivingRowId,
+		createShoppingItemFromSuggestion,
 		shoppingFocusSelectors,
 		shoppingSourceLabel as formatShoppingSourceLabel,
 		switchShoppingDraft,
@@ -333,7 +334,8 @@
 		togglePantryItemStock,
 		type PantryFocusKind,
 		type ShoppingDraftWithId,
-		type ShoppingNoteDraft
+		type ShoppingNoteDraft,
+		type ShoppingQuickAddSelection
 	} from '#lib/list-editors.ts';
 	import {
 		COMPLEXITY_VALUES,
@@ -9721,18 +9723,26 @@
 			clearEditingShoppingNoteState();
 		}
 	}
-	function addShoppingQuickItem() {
+	function addShoppingQuickItem(selection?: ShoppingQuickAddSelection) {
 		if (!requireActiveHouseholdSession()) return;
-		const raw = shoppingText.trim();
-		if (!raw) return;
-		voiceController.stopForInteraction();
-		const parsed = voiceController.parseShoppingQuickAdd(raw);
-		if (parsed.error) {
-			notify(parsed.error);
-			return;
+		let additions: AppState['shopping'];
+		if (selection) {
+			voiceController.stopForInteraction();
+			const item = createShoppingItemFromSuggestion(selection);
+			if (!item) return;
+			additions = [item];
+		} else {
+			const raw = shoppingText.trim();
+			if (!raw) return;
+			voiceController.stopForInteraction();
+			const parsed = voiceController.parseShoppingQuickAdd(raw);
+			if (parsed.error) {
+				notify(parsed.error);
+				return;
+			}
+			additions = parsed.items;
+			if (!additions.length) return;
 		}
-		const additions = parsed.items;
-		if (!additions.length) return;
 		if (kitchen.shopping.length >= 1_000) {
 			notify('Your shopping list can hold up to 1,000 items.');
 			return;
