@@ -49,7 +49,6 @@ const REQUIRED_DEPENDABOT_TARGETS = [
 const DIGITS_PATTERN = /^\d+$/;
 const PINNED_ACTION_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@([0-9a-f]{40})$/;
 const ACTION_VERSION_COMMENT_PATTERN = /^\s*v\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?\s*$/;
-const SHELL_WRAP_CHARS = new Set(['(', ')', '"', "'"]);
 const NPM_VALUE_FLAGS = new Set([
 	'-C',
 	'--prefix',
@@ -266,6 +265,17 @@ function isMinorAndPatchOnly(updateTypes) {
 }
 
 /**
+ * @param {unknown} updateTypes
+ * @returns {boolean}
+ */
+function isAllowedNpmUpdateTypes(updateTypes) {
+	return (
+		isNonEmptyStringArray(updateTypes) &&
+		updateTypes.every((type) => type === 'minor' || type === 'patch')
+	);
+}
+
+/**
  * @param {unknown} patterns
  * @returns {boolean}
  */
@@ -287,18 +297,6 @@ function trimSlashes(value) {
 	while (start < end && value[start] === '/') start += 1;
 	while (end > start && value[end - 1] === '/') end -= 1;
 	return value.slice(start, end);
-}
-
-/**
- * @param {string} token
- * @returns {string}
- */
-function unwrapShellToken(token) {
-	let start = 0;
-	let end = token.length;
-	while (start < end && SHELL_WRAP_CHARS.has(token[start] ?? '')) start += 1;
-	while (end > start && SHELL_WRAP_CHARS.has(token[end - 1] ?? '')) end -= 1;
-	return token.slice(start, end);
 }
 
 /**
@@ -457,8 +455,8 @@ export function validateDependabotYaml(source, label = '.github/dependabot.yml',
 				if (name === 'formatters' || name === 'compatible-updates') continue;
 				check(isPlainObject(group), `${ctx}: groups.${name} must be an object.`);
 				check(
-					!Array.isArray(group['update-types']) || !group['update-types'].includes('major'),
-					`${ctx}: npm group '${name}' must not bundle major updates.`
+					isAllowedNpmUpdateTypes(group['update-types']),
+					`${ctx}: npm group '${name}' must restrict update-types to a non-empty subset of [minor, patch].`
 				);
 				const excludes = isNonEmptyStringArray(group['exclude-patterns'])
 					? group['exclude-patterns']
@@ -509,27 +507,419 @@ function isValidRunsOn(runsOn) {
 }
 
 /**
+ * @typedef {object} ShellCommandSegment
+ * @property {string} segment
+ * @property {string[]} tokens
+ */
+
+/**
+ * Linear-time, quote-aware shell scanner that splits command segments and tokens
+ * while stripping only unquoted comments and descending into command substitutions.
+ *
+ * @param {string} source
+ * @param {number} startIndex
+ * @param {boolean} stopAtCloseParen
+ * @param {ShellCommandSegment[]} segments
+ * @returns {number}
+ */
+function scanShellRange(source, startIndex, stopAtCloseParen, segments) {
+	const len = source.length;
+	let i = startIndex;
+	let segmentStart = startIndex;
+	/** @type {string[]} */
+	let currentTokens = [];
+	let currentToken = '';
+	let hasToken = false;
+	let parenDepth = 0;
+
+	const flushToken = () => {
+		if (!hasToken) return;
+		currentTokens.push(currentToken);
+		currentToken = '';
+		hasToken = false;
+	};
+
+	/**
+	 * @param {number} endIndex
+	 */
+	const flushSegment = (endIndex) => {
+		flushToken();
+		if (currentTokens.length > 0) {
+			const segment = source.slice(segmentStart, endIndex).trim();
+			segments.push({
+				segment: segment.length > 0 ? segment : currentTokens.join(' '),
+				tokens: currentTokens
+			});
+			currentTokens = [];
+		}
+	};
+
+	/**
+	 * @param {boolean} inDoubleQuotes
+	 * @returns {string}
+	 */
+	const consumeBacktickSubstitution = (inDoubleQuotes) => {
+		i += 1; // opening `
+		let inner = '';
+		while (i < len) {
+			const ch = source[i] ?? '';
+			if (ch === '\\' && i + 1 < len) {
+				const next = source[i + 1] ?? '';
+				if (next === '\n') {
+					i += 2;
+					continue;
+				}
+				if (next === '\r' && source[i + 2] === '\n') {
+					i += 3;
+					continue;
+				}
+				if (next === '$' || next === '`' || next === '\\' || (inDoubleQuotes && next === '"')) {
+					inner += next;
+				} else {
+					inner += `\\${next}`;
+				}
+				i += 2;
+				continue;
+			}
+			i += 1;
+			if (ch === '`') break;
+			inner += ch;
+		}
+		scanShellRange(inner, 0, false, segments);
+		return `\`${inner}\``;
+	};
+
+	/**
+	 * @returns {string}
+	 */
+	const consumeArithmeticExpansion = () => {
+		const start = i;
+		i += 3; // $((
+		let depth = 2;
+		while (i < len && depth > 0) {
+			const ch = source[i] ?? '';
+			if (ch === '\\' && i + 1 < len) {
+				i += 2;
+				continue;
+			}
+			if (ch === "'") {
+				i += 1;
+				while (i < len && source[i] !== "'") i += 1;
+				if (i < len) i += 1;
+				continue;
+			}
+			if (ch === '"') {
+				consumeDoubleQuoted();
+				continue;
+			}
+			if (ch === '$' && source[i + 1] === '(') {
+				if (source[i + 2] === '(') {
+					consumeArithmeticExpansion();
+				} else {
+					i = scanShellRange(source, i + 2, true, segments);
+				}
+				continue;
+			}
+			if (ch === '`') {
+				consumeBacktickSubstitution(false);
+				continue;
+			}
+			if (ch === '(') {
+				depth += 1;
+			} else if (ch === ')') {
+				depth -= 1;
+			}
+			i += 1;
+		}
+		return source.slice(start, i);
+	};
+
+	/**
+	 * @returns {string}
+	 */
+	const consumeParamExpansion = () => {
+		const start = i;
+		i += 2; // ${
+		let depth = 1;
+		while (i < len && depth > 0) {
+			const ch = source[i] ?? '';
+			if (ch === '\\' && i + 1 < len) {
+				i += 2;
+				continue;
+			}
+			if (ch === "'") {
+				i += 1;
+				while (i < len && source[i] !== "'") i += 1;
+				if (i < len) i += 1;
+				continue;
+			}
+			if (ch === '"') {
+				consumeDoubleQuoted();
+				continue;
+			}
+			if (ch === '$' && source[i + 1] === '{') {
+				depth += 1;
+				i += 2;
+				continue;
+			}
+			if (ch === '$' && source[i + 1] === '(') {
+				if (source[i + 2] === '(') {
+					consumeArithmeticExpansion();
+				} else {
+					i = scanShellRange(source, i + 2, true, segments);
+				}
+				continue;
+			}
+			if (ch === '`') {
+				consumeBacktickSubstitution(false);
+				continue;
+			}
+			if (ch === '}') {
+				depth -= 1;
+			}
+			i += 1;
+		}
+		return source.slice(start, i);
+	};
+
+	/**
+	 * @returns {string}
+	 */
+	const consumeDoubleQuoted = () => {
+		i += 1; // opening "
+		let text = '';
+		while (i < len) {
+			const ch = source[i] ?? '';
+			if (ch === '"') {
+				i += 1;
+				break;
+			}
+			if (ch === '\\' && i + 1 < len) {
+				const next = source[i + 1] ?? '';
+				if (next === '\n') {
+					i += 2;
+					continue;
+				}
+				if (next === '\r' && source[i + 2] === '\n') {
+					i += 3;
+					continue;
+				}
+				if (next === '"' || next === '\\' || next === '$' || next === '`') {
+					text += next;
+				} else {
+					text += `\\${next}`;
+				}
+				i += 2;
+				continue;
+			}
+			if (ch === '$' && source[i + 1] === '(') {
+				if (source[i + 2] === '(') {
+					text += consumeArithmeticExpansion();
+				} else {
+					const subStart = i;
+					i = scanShellRange(source, i + 2, true, segments);
+					text += source.slice(subStart, i);
+				}
+				continue;
+			}
+			if (ch === '$' && source[i + 1] === '{') {
+				text += consumeParamExpansion();
+				continue;
+			}
+			if (ch === '`') {
+				text += consumeBacktickSubstitution(true);
+				continue;
+			}
+			text += ch;
+			i += 1;
+		}
+		return text;
+	};
+
+	while (i < len) {
+		const ch = source[i] ?? '';
+
+		if (ch === ' ' || ch === '\t' || ch === '\r') {
+			flushToken();
+			i += 1;
+			continue;
+		}
+
+		if (ch === '\n') {
+			flushSegment(i);
+			i += 1;
+			segmentStart = i;
+			continue;
+		}
+
+		if (ch === '#' && !hasToken) {
+			flushSegment(i);
+			while (i < len && source[i] !== '\n') i += 1;
+			if (i < len && source[i] === '\n') i += 1;
+			segmentStart = i;
+			continue;
+		}
+
+		if (ch === '\\') {
+			if (i + 1 < len) {
+				const next = source[i + 1] ?? '';
+				if (next === '\n') {
+					i += 2;
+					continue;
+				}
+				if (next === '\r' && source[i + 2] === '\n') {
+					i += 3;
+					continue;
+				}
+				currentToken += next;
+				hasToken = true;
+				i += 2;
+				continue;
+			}
+			currentToken += '\\';
+			hasToken = true;
+			i += 1;
+			continue;
+		}
+
+		if (ch === "'") {
+			hasToken = true;
+			i += 1;
+			while (i < len && source[i] !== "'") {
+				currentToken += source[i] ?? '';
+				i += 1;
+			}
+			if (i < len && source[i] === "'") i += 1;
+			continue;
+		}
+
+		if (ch === '$' && source[i + 1] === "'") {
+			hasToken = true;
+			i += 2;
+			while (i < len) {
+				const innerCh = source[i] ?? '';
+				if (innerCh === '\\' && i + 1 < len) {
+					currentToken += source[i + 1] ?? '';
+					i += 2;
+					continue;
+				}
+				i += 1;
+				if (innerCh === "'") break;
+				currentToken += innerCh;
+			}
+			continue;
+		}
+
+		if (ch === '"') {
+			hasToken = true;
+			currentToken += consumeDoubleQuoted();
+			continue;
+		}
+
+		if (ch === '$' && source[i + 1] === '(') {
+			hasToken = true;
+			if (source[i + 2] === '(') {
+				currentToken += consumeArithmeticExpansion();
+			} else {
+				const subStart = i;
+				i = scanShellRange(source, i + 2, true, segments);
+				currentToken += source.slice(subStart, i);
+			}
+			continue;
+		}
+
+		if (ch === '$' && source[i + 1] === '{') {
+			hasToken = true;
+			currentToken += consumeParamExpansion();
+			continue;
+		}
+
+		if (ch === '`') {
+			hasToken = true;
+			currentToken += consumeBacktickSubstitution(false);
+			continue;
+		}
+
+		if (ch === ';') {
+			flushSegment(i);
+			i += 1;
+			segmentStart = i;
+			continue;
+		}
+
+		if (ch === '|') {
+			flushSegment(i);
+			i += source[i + 1] === '|' ? 2 : 1;
+			segmentStart = i;
+			continue;
+		}
+
+		if (ch === '&') {
+			if (source[i + 1] === '&') {
+				flushSegment(i);
+				i += 2;
+				segmentStart = i;
+				continue;
+			}
+			const prev = i > 0 ? (source[i - 1] ?? '') : '';
+			const next = source[i + 1] ?? '';
+			if (prev !== '>' && prev !== '<' && next !== '>') {
+				flushSegment(i);
+				i += 1;
+				segmentStart = i;
+				continue;
+			}
+		}
+
+		if (ch === '(') {
+			if (stopAtCloseParen) parenDepth += 1;
+			flushSegment(i);
+			i += 1;
+			segmentStart = i;
+			continue;
+		}
+
+		if (ch === ')') {
+			if (stopAtCloseParen && parenDepth === 0) {
+				flushSegment(i);
+				return i + 1;
+			}
+			if (stopAtCloseParen) parenDepth -= 1;
+			flushSegment(i);
+			i += 1;
+			segmentStart = i;
+			continue;
+		}
+
+		currentToken += ch;
+		hasToken = true;
+		i += 1;
+	}
+
+	flushSegment(i);
+	return i;
+}
+
+/**
+ * @param {string} source
+ * @returns {ShellCommandSegment[]}
+ */
+function scanShellCommandSegments(source) {
+	/** @type {ShellCommandSegment[]} */
+	const segments = [];
+	scanShellRange(source, 0, false, segments);
+	return segments;
+}
+
+/**
  * @param {string} source
  * @param {string} sCtx
  * @returns {void}
  */
 function validateStepRunNpmCommands(source, sCtx) {
-	const segments = source
-		.split(/\r?\n/)
-		.filter((line) => !/^\s*#/.test(line))
-		.join('\n')
-		.replace(/\\\r?\n[ \t]*/g, ' ')
-		.split(/\n|&&|\|\||;|\||\$\(|`/)
-		.map((s) => s.trim())
-		.filter((s) => s.length > 0);
+	const segments = scanShellCommandSegments(source);
 
-	for (const segment of segments) {
-		const rawTokens = segment.split(/\s+/);
-		const commentIndex = rawTokens.findIndex((token) => token.startsWith('#'));
-		const tokens = (commentIndex === -1 ? rawTokens : rawTokens.slice(0, commentIndex))
-			.map(unwrapShellToken)
-			.filter((token) => token.length > 0);
-
+	for (const { segment, tokens } of segments) {
 		for (let i = 0; i < tokens.length; i += 1) {
 			const token = tokens[i] ?? '';
 			if (token !== 'npm' && !token.endsWith('/npm')) continue;
@@ -537,6 +927,7 @@ function validateStepRunNpmCommands(source, sCtx) {
 			let subcommand = '';
 			for (let j = i + 1; j < tokens.length; j += 1) {
 				const arg = tokens[j] ?? '';
+				if (arg === '--') break;
 				if (NPM_VALUE_FLAGS.has(arg)) {
 					j += 1;
 					continue;
@@ -554,13 +945,46 @@ function validateStepRunNpmCommands(source, sCtx) {
 			);
 
 			if (NPM_CI_SUBCOMMANDS.has(subcommand)) {
-				const ciArgs = tokens.slice(i + 1);
-				const hasIgnoreScripts =
-					(ciArgs.includes('--ignore-scripts') || ciArgs.includes('--ignore-scripts=true')) &&
-					!ciArgs.includes('--ignore-scripts=false') &&
-					!ciArgs.includes('--foreground-scripts');
+				let hasIgnoreScripts = false;
+				let hasDisallowedScriptsFlag = false;
+				for (let j = i + 1; j < tokens.length; j += 1) {
+					const arg = tokens[j] ?? '';
+					if (arg === '--') break;
+					if (NPM_VALUE_FLAGS.has(arg)) {
+						j += 1;
+						continue;
+					}
+					if (arg === '--ignore-scripts') {
+						hasIgnoreScripts = true;
+						continue;
+					}
+					if (arg.startsWith('--ignore-scripts=')) {
+						const value = arg.slice('--ignore-scripts='.length).toLowerCase();
+						if (value === 'true') {
+							hasIgnoreScripts = true;
+						} else {
+							hasDisallowedScriptsFlag = true;
+						}
+						continue;
+					}
+					if (arg === '--no-ignore-scripts' || arg.startsWith('--no-ignore-scripts=')) {
+						hasDisallowedScriptsFlag = true;
+						continue;
+					}
+					if (arg === '--foreground-scripts') {
+						hasDisallowedScriptsFlag = true;
+						continue;
+					}
+					if (arg.startsWith('--foreground-scripts=')) {
+						const value = arg.slice('--foreground-scripts='.length).toLowerCase();
+						if (value !== 'false') {
+							hasDisallowedScriptsFlag = true;
+						}
+						continue;
+					}
+				}
 				check(
-					hasIgnoreScripts,
+					hasIgnoreScripts && !hasDisallowedScriptsFlag,
 					`${sCtx}: npm ci command must include '--ignore-scripts' (got '${segment}').`
 				);
 			}
@@ -734,6 +1158,7 @@ export function validateWorkflowYaml(
 				check(step.shell === undefined, `${sCtx}: 'shell' is not allowed on a 'uses' step.`);
 				check(isNonEmptyString(step.uses), `${sCtx}: uses must be a non-empty string.`);
 				const spec = step.uses.trim();
+				const normalizedSpec = spec.toLowerCase();
 				if (spec.startsWith('./')) {
 					check(
 						!spec.includes('@'),
@@ -780,18 +1205,18 @@ export function validateWorkflowYaml(
 						Boolean(shaMatch) && ACTION_VERSION_COMMENT_PATTERN.test(comment),
 						`${sCtx}: external action '${spec}' must pin a 40-char lowercase commit SHA with a '# vX.Y.Z' comment.`
 					);
-					if (spec.startsWith('github/codeql-action/') && shaMatch?.[1]) {
+					if (normalizedSpec.startsWith('github/codeql-action/') && shaMatch?.[1]) {
 						codeqlShas.add(shaMatch[1]);
 					}
 				}
 				const withInputs = isPlainObject(step.with) ? step.with : null;
-				if (spec.startsWith('actions/checkout@')) {
+				if (normalizedSpec.startsWith('actions/checkout@')) {
 					check(
 						withInputs?.['persist-credentials'] === false,
 						`${sCtx}: actions/checkout must set with.persist-credentials: false.`
 					);
 				}
-				if (spec.startsWith('actions/setup-node@')) {
+				if (normalizedSpec.startsWith('actions/setup-node@')) {
 					check(
 						String(withInputs?.['node-version'] ?? '') === '24',
 						`${sCtx}: actions/setup-node must set with.node-version: 24.`
