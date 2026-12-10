@@ -344,6 +344,7 @@
 		createGenerateDraft,
 		dietLabel,
 		evaluateRecipeConflicts,
+		evaluateRecipeConflictsMap,
 		formatSavedPreferencesSummary,
 		hasActiveDiet,
 		hasActiveDietaryRestrictions,
@@ -391,6 +392,7 @@
 		isRecipeMaxTimeOption,
 		isRecipeRatingFilter,
 		isRecipeTagActive,
+		matchesRecipeSearch,
 		MAX_PINNED_TAGS,
 		MAX_RECIPE_TAG_LENGTH,
 		MAX_RECIPE_UI_TAGS,
@@ -3615,24 +3617,22 @@
 	}
 	let facetPickerValue = $derived(facetPickerDisplay.value);
 	let facetPickerFallback = $derived(facetPickerDisplay.fallback);
-	let pickerMatchingRecipes = $derived.by(() => {
-		const visible = visiblePlannerRecipes(kitchen.recipes);
-		if (!pickerQuery.trim()) return visible;
-		return filterRecipes(visible, 'discover', {
-			filter: DEFAULT_RECIPE_FILTER,
-			query: pickerQuery,
-			showHiddenRecipes: true,
-			tags: [],
-			cuisine: '',
-			hideConflictingRecipes: false
-		});
-	});
-	let rankedPickerRecipes = $derived(
-		rankRecipes(pickerMatchingRecipes, kitchen.pantry, kitchen.preferences, currentCalendarNow(), {
+	let pickerVisibleRecipes = $derived(visiblePlannerRecipes(kitchen.recipes));
+	let pickerConflictReports = $derived(
+		evaluateRecipeConflictsMap(pickerVisibleRecipes, kitchen.preferences)
+	);
+	let pickerBaseRecipes = $derived(
+		rankRecipes(pickerVisibleRecipes, kitchen.pantry, kitchen.preferences, currentCalendarNow(), {
 			includeConflicts: true,
-			pantryIndex: usablePantryIndex
+			pantryIndex: usablePantryIndex,
+			conflictReports: pickerConflictReports
 		})
 	);
+	let rankedPickerRecipes = $derived.by(() => {
+		const query = pickerQuery.trim();
+		if (!query) return pickerBaseRecipes;
+		return pickerBaseRecipes.filter((recipe) => matchesRecipeSearch(recipe, query));
+	});
 	let recipes = $derived.by(() => {
 		if (isPantryFilterActive && activeSort === 'recommended') {
 			return rankedPantryMatches;
@@ -17962,10 +17962,8 @@
 						>{/if}
 				</form>
 				{#if rankedPickerRecipes.length}<div class="pick-list">
-						{#each rankedPickerRecipes as recipe}{@const conflict = evaluateRecipeConflicts(
-								recipe,
-								kitchen.preferences
-							)}<button
+						{#each rankedPickerRecipes as recipe (recipe.id)}{@const conflict =
+								pickerConflictReports.get(recipe.id)}<button
 								type="button"
 								use:recipeCover={recipe}
 								onclick={() => choosePickedRecipe(recipe)}
@@ -17984,7 +17982,7 @@
 											recipeCookHistory.get(recipe.id),
 											currentCalendarNow()
 										)}</small
-									>{#if conflict.hasConflict}<small class="picker-conflict-warning"
+									>{#if conflict?.hasConflict}<small class="picker-conflict-warning"
 											><span class="conflict-pill">{conflict.badge}</span>
 											{conflict.summary} · Check labels</small
 										>{/if}</span

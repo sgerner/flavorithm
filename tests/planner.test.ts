@@ -36,6 +36,7 @@ import {
 	weekOffsetFromStarts,
 	type PlannerRangePreset
 } from '../src/lib/planner.ts';
+import * as discoveryMod from '../src/lib/discovery.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
@@ -1063,7 +1064,7 @@ function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
 function renderPlannerHtml(
 	setup: (api: PlannerHarnessApi) => void,
 	customDate?: unknown,
-	options?: { withFormField?: boolean }
+	options?: { withFormField?: boolean; moduleOverrides?: Record<string, unknown> }
 ) {
 	statusMod.resetStatus();
 	const modMap = createModuleMap('server');
@@ -1071,6 +1072,9 @@ function renderPlannerHtml(
 	modMap['#lib/components/ShoppingView.svelte'] = componentModule(shoppingViewServer);
 	if (options?.withFormField) {
 		modMap['#lib/components/FormField.svelte'] = formFieldModule;
+	}
+	if (options?.moduleOverrides) {
+		Object.assign(modMap, options.moduleOverrides);
 	}
 	let captured!: PlannerHarnessApi;
 	const PageServer = loadSvelteServerComponent(
@@ -1129,8 +1133,12 @@ function createReactivePlanner(options?: {
 	mobileViewport?: boolean;
 	querySelector?: (selector: string) => unknown;
 	customDate?: unknown;
+	moduleOverrides?: Record<string, unknown>;
 }) {
 	const modMap = createModuleMap('client-script');
+	if (options?.moduleOverrides) {
+		Object.assign(modMap, options.moduleOverrides);
+	}
 	let api!: PlannerHarnessApi;
 	const assignedUrls: string[] = [];
 	const popups: Array<{ location: { href: string }; closed: boolean; close: () => void }> = [];
@@ -12759,4 +12767,209 @@ test('reusable menus capture visible week, apply with keep/replace/guards, and u
 	if (capacityResult.ok) return;
 	assert.equal(capacityResult.reason, 'capacity');
 	assert.equal(capacityResult.error, plannerMod.MEAL_STORAGE_LIMIT_MESSAGE);
+});
+
+test('pickerQuery filters pre-ranked pickerBaseRecipes with zero rankRecipes or evaluateRecipeConflicts calls and refreshes on kitchen changes', () => {
+	const chili = {
+		...makeRecipe('r-chili', 'Smoky Chili'),
+		cuisine: 'Mexican',
+		tags: ['Weeknight', 'Spicy'],
+		source: 'https://seriouseats.example/smoky-chili',
+		sourceName: 'Serious Eats',
+		ingredients: [{ name: 'black beans', quantity: 2, unit: 'can' }]
+	};
+	const cremeBrulee = {
+		...makeRecipe('r-creme', 'Crème Brûlée'),
+		cuisine: 'French',
+		tags: ['Dessert'],
+		ingredients: [{ name: 'heavy cream', quantity: 2, unit: 'cup' }]
+	};
+	const peanutNoodles = {
+		...makeRecipe('r-peanut', 'Peanut Sesame Noodles'),
+		cuisine: 'Thai',
+		tags: ['Weeknight', 'Quick'],
+		ingredients: [
+			{ name: 'peanut butter', quantity: 3, unit: 'tbsp' },
+			{ name: 'rice noodles', quantity: 8, unit: 'oz' }
+		]
+	};
+	const hiddenRecipe = {
+		...makeRecipe('r-hidden', 'Hidden Chili'),
+		hidden: true
+	};
+
+	let rankCalls = 0;
+	let conflictCalls = 0;
+	let conflictMapCalls = 0;
+	const instrumentedDiscovery = {
+		...discoveryMod,
+		rankRecipes: (...args: Parameters<typeof discoveryMod.rankRecipes>) => {
+			rankCalls += 1;
+			return discoveryMod.rankRecipes(...args);
+		},
+		evaluateRecipeConflicts: (...args: Parameters<typeof discoveryMod.evaluateRecipeConflicts>) => {
+			conflictCalls += 1;
+			return discoveryMod.evaluateRecipeConflicts(...args);
+		},
+		evaluateRecipeConflictsMap: (
+			...args: Parameters<typeof discoveryMod.evaluateRecipeConflictsMap>
+		) => {
+			conflictMapCalls += 1;
+			return discoveryMod.evaluateRecipeConflictsMap(...args);
+		}
+	};
+
+	const harness = createReactivePlanner({
+		moduleOverrides: { '#lib/discovery.ts': instrumentedDiscovery }
+	});
+	try {
+		const { api } = harness;
+		api.page = 'planner';
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [chili, cremeBrulee, peanutNoodles, hiddenRecipe],
+			pantry: [
+				{ id: 'p-beans', name: 'black beans', quantity: 4, unit: 'can', category: 'Pantry' }
+			],
+			preferences: {
+				...dataMod.createNewUserState().preferences,
+				allergies: 'peanuts'
+			},
+			meals: [],
+			shopping: []
+		};
+		api.openRecipePicker();
+
+		// Initial read computes pickerConflictReports and pickerBaseRecipes once.
+		rankCalls = 0;
+		conflictCalls = 0;
+		conflictMapCalls = 0;
+		const initialIds = Array.from(api.rankedPickerRecipes, (r) => r.id);
+		assert.deepEqual(initialIds, ['r-chili', 'r-creme', 'r-peanut']);
+		assert.equal(rankCalls, 1);
+		assert.equal(conflictMapCalls, 1);
+		assert.equal(conflictCalls, 0);
+
+		// Typing queries filters pickerBaseRecipes with zero ranking or conflict calls.
+		const queries: Array<[string, string[]]> = [
+			['c', ['r-chili', 'r-creme', 'r-peanut']],
+			['chili', ['r-chili']],
+			['creme', ['r-creme']],
+			['weeknight', ['r-chili', 'r-peanut']],
+			['seriouseats', ['r-chili']],
+			['Thai takeout', []],
+			['   ', ['r-chili', 'r-creme', 'r-peanut']],
+			['', ['r-chili', 'r-creme', 'r-peanut']]
+		];
+		for (const [query, expectedIds] of queries) {
+			api.pickerQuery = query;
+			assert.deepEqual(
+				Array.from(api.rankedPickerRecipes, (r) => r.id),
+				expectedIds,
+				`unexpected picker results for query "${query}"`
+			);
+		}
+		assert.equal(rankCalls, 1, 'typing in pickerQuery must not call rankRecipes');
+		assert.equal(conflictCalls, 0, 'typing in pickerQuery must not call evaluateRecipeConflicts');
+		assert.equal(
+			conflictMapCalls,
+			1,
+			'typing in pickerQuery must not recompute evaluateRecipeConflictsMap'
+		);
+
+		// Updating pantry refreshes pickerBaseRecipes without recomputing conflict reports.
+		api.kitchen.pantry = [
+			{ id: 'p-cream', name: 'heavy cream', quantity: 4, unit: 'cup', category: 'Dairy' }
+		];
+		const afterPantryIds = Array.from(api.rankedPickerRecipes, (r) => r.id);
+		assert.equal(afterPantryIds[0], 'r-creme');
+		assert.equal(rankCalls, 2);
+		assert.equal(conflictMapCalls, 1);
+		assert.equal(conflictCalls, 0);
+
+		// Updating preferences refreshes both conflict reports and base ranking once.
+		api.kitchen.preferences = {
+			...api.kitchen.preferences,
+			allergies: ''
+		};
+		assert.equal(api.rankedPickerRecipes.length, 3);
+		assert.equal(rankCalls, 3);
+		assert.equal(conflictMapCalls, 2);
+		assert.equal(conflictCalls, 0);
+
+		// Updating recipes refreshes both conflict reports and base ranking once.
+		api.kitchen.recipes = [chili, cremeBrulee];
+		assert.deepEqual(Array.from(api.rankedPickerRecipes, (r) => r.id).sort(), [
+			'r-chili',
+			'r-creme'
+		]);
+		assert.equal(rankCalls, 4);
+		assert.equal(conflictMapCalls, 3);
+		assert.equal(conflictCalls, 0);
+	} finally {
+		harness.dispose();
+	}
+
+	// SSR pickRecipe renders conflict badge and summary from cached pickerConflictReports
+	// without invoking per-card evaluateRecipeConflicts.
+	let ssrConflictCalls = 0;
+	let ssrConflictMapCalls = 0;
+	const expectedConflict = discoveryMod.evaluateRecipeConflicts(peanutNoodles, {
+		diet: 'none',
+		allergies: 'peanuts'
+	});
+	const { html } = renderPlannerHtml(
+		(planner) => {
+			planner.page = 'planner';
+			planner.kitchen = {
+				...dataMod.createNewUserState(),
+				recipes: [chili, peanutNoodles, hiddenRecipe],
+				preferences: {
+					...dataMod.createNewUserState().preferences,
+					allergies: 'peanuts'
+				},
+				meals: [],
+				shopping: []
+			};
+			planner.openRecipePicker();
+		},
+		undefined,
+		{
+			withFormField: true,
+			moduleOverrides: {
+				'#lib/discovery.ts': {
+					...discoveryMod,
+					evaluateRecipeConflicts: (
+						...args: Parameters<typeof discoveryMod.evaluateRecipeConflicts>
+					) => {
+						ssrConflictCalls += 1;
+						return discoveryMod.evaluateRecipeConflicts(...args);
+					},
+					evaluateRecipeConflictsMap: (
+						...args: Parameters<typeof discoveryMod.evaluateRecipeConflictsMap>
+					) => {
+						ssrConflictMapCalls += 1;
+						return discoveryMod.evaluateRecipeConflictsMap(...args);
+					}
+				}
+			}
+		}
+	);
+	assert.equal(ssrConflictCalls, 0, 'picker modal should read cached conflict reports per card');
+	assert.equal(ssrConflictMapCalls, 1, 'picker modal should compute conflict map once');
+	assert.match(html, /class="pick-list\b/);
+	assert.match(
+		html,
+		new RegExp(`<span class="conflict-pill\\b[^"]*">${expectedConflict.badge}</span>`)
+	);
+	assert.ok(
+		html.includes(`${expectedConflict.summary} · Check labels`),
+		'expected cached conflict summary in picker modal HTML'
+	);
+	assert.doesNotMatch(html, /Hidden Chili/);
+	assert.match(
+		rawPageSource,
+		/\{#each rankedPickerRecipes as recipe \(recipe\.id\)\}/,
+		'picker list must be keyed by recipe.id'
+	);
 });
