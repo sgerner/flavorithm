@@ -976,7 +976,13 @@
 			</div>
 		</div>{/if}
 </div>
-<div class="pantry-table">
+<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable pantry table needs keyboard focus at tablet widths.) -->
+<div
+	class="pantry-table"
+	role={visiblePantry.length ? 'region' : undefined}
+	aria-label={visiblePantry.length ? 'Pantry ingredients table' : undefined}
+	tabindex={visiblePantry.length ? 0 : undefined}
+>
 	{#if pantryDraft}<datalist id="pantry-category-suggestions">
 			{#each pantryCategorySuggestions as suggestion}<option value={suggestion}></option>{/each}
 		</datalist>{/if}
@@ -1331,6 +1337,7 @@
 		display: flex;
 		align-items: center;
 		justify-content: flex-end;
+		flex-wrap: wrap;
 		gap: 8px;
 	}
 	.pantry-stock-toggle {
