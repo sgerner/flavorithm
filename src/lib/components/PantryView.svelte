@@ -4,6 +4,7 @@
 	import {
 		Camera,
 		Carrot,
+		Check,
 		ChevronDown,
 		Mic,
 		Minus,
@@ -11,6 +12,7 @@
 		Search,
 		ShoppingBasket,
 		Sparkles,
+		SquareCheck,
 		X
 	} from '@lucide/svelte';
 	import { ACTION_LABELS, scanIngredientsLabel } from '#lib/action-labels.ts';
@@ -25,10 +27,13 @@
 	import { busyAction, focusFirstMatching, focusHandoff, hasLostFocus } from '#lib/focus.ts';
 	import { fieldAria, focusFirstInvalid, validatePantryDraft } from '#lib/form-validation.ts';
 	import {
+		deletePantryItems,
 		expiryStatus,
 		filterPantryItems,
 		groupPantryByCategory,
 		listPantryCategories,
+		recategorizePantryItems,
+		setPantryItemsStock,
 		sortPantryItems,
 		summarizePantryStock,
 		type PantryDraft,
@@ -67,6 +72,9 @@
 		collapsedPantryCategories = $bindable<Record<string, boolean>>({}),
 		pantryCategoryTabs = $bindable<HTMLDivElement | null>(null),
 		pantryCategoryOverflow = $bindable(measureFilterTabsOverflow(null)),
+		selectingPantry = $bindable(false),
+		selectedPantryIds = $bindable<Record<string, boolean>>({}),
+		batchPantryCategoryMenuOpen = $bindable(false),
 		now = new Date(),
 		hasSampleRecords,
 		scanBusy,
@@ -79,6 +87,10 @@
 		onRestock,
 		onRestockExpired,
 		onDiscardExpired,
+		onBatchRestock,
+		onBatchRecategorize,
+		onBatchSetStock,
+		onBatchDelete,
 		onRemoveItem,
 		onClearDepleted,
 		onFreshKitchen,
@@ -104,6 +116,9 @@
 		collapsedPantryCategories?: Record<string, boolean>;
 		pantryCategoryTabs?: HTMLDivElement | null;
 		pantryCategoryOverflow?: { left: boolean; right: boolean };
+		selectingPantry?: boolean;
+		selectedPantryIds?: Record<string, boolean>;
+		batchPantryCategoryMenuOpen?: boolean;
 		now?: Date;
 		hasSampleRecords: boolean;
 		scanBusy: boolean;
@@ -116,6 +131,10 @@
 		onRestock: (selectedIds?: string[]) => void | Promise<void>;
 		onRestockExpired?: (selectedIds?: string[]) => void | Promise<void>;
 		onDiscardExpired?: (selectedIds?: string[]) => void | Promise<void>;
+		onBatchRestock?: (selectedIds: string[]) => void | Promise<void>;
+		onBatchRecategorize?: (selectedIds: string[], category: string) => void | Promise<void>;
+		onBatchSetStock?: (selectedIds: string[], inStock: boolean) => void | Promise<void>;
+		onBatchDelete?: (selectedIds: string[]) => void | Promise<void>;
 		onRemoveItem?: (item: AppState['pantry'][number]) => void | Promise<void>;
 		onClearDepleted?: () => void | Promise<void>;
 		onFreshKitchen: () => void;
@@ -155,6 +174,7 @@
 	let shouldGroupPantry = $derived(pantrySort === 'category' && pantryCategory === 'all');
 	let groupedPantry = $derived(shouldGroupPantry ? groupPantryByCategory(filteredPantry) : []);
 	let pantryRowLabels = $derived.by(() => {
+		const disambiguateSelect = createLabelDisambiguator();
 		const disambiguateUseFirst = createLabelDisambiguator();
 		const disambiguateRestock = createLabelDisambiguator();
 		const disambiguateDiscardRestock = createLabelDisambiguator();
@@ -166,6 +186,7 @@
 		const map = new Map<
 			string,
 			{
+				select?: string;
 				useFirst?: string;
 				restock?: string;
 				discardRestock?: string;
@@ -189,6 +210,9 @@
 				`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`.trim();
 			const lotQualifier = expiresText ? `expires ${expiresText}` : amountText || undefined;
 			map.set(item.id, {
+				select: !editing
+					? disambiguateSelect(prefixSafeLabel('Select', name, lotQualifier))
+					: undefined,
 				useFirst:
 					!editing && !depleted && expiry === 'soon' && item.quantity > 0
 						? disambiguateUseFirst(prefixSafeLabel('Use first', name, lotQualifier))
@@ -222,6 +246,255 @@
 	let expiredInStockCount = $derived(
 		expiryOptions.find((option) => option.id === 'expired')?.count ?? 0
 	);
+
+	let batchCategoryQuery = $state('');
+	let selectPantryButton = $state<HTMLButtonElement | null>(null);
+	let batchMoveCategoryButton = $state<HTMLButtonElement | null>(null);
+	let batchCategoryInput = $state<HTMLInputElement | null>(null);
+	let batchCategoryMenuAnchor = $state<HTMLDivElement | null>(null);
+
+	let visiblePantryIdSet = $derived(new Set(visiblePantry.map((item) => item.id)));
+	let selectedPantryItems = $derived(pantry.filter((item) => Boolean(selectedPantryIds[item.id])));
+	let selectedPantryCount = $derived(selectedPantryItems.length);
+	let hiddenSelectedPantryCount = $derived(
+		selectedPantryItems.filter((item) => !visiblePantryIdSet.has(item.id)).length
+	);
+	let allSelectedOutOfStock = $derived(
+		selectedPantryCount > 0 &&
+			selectedPantryItems.every((item) => Number.isFinite(item.quantity) && item.quantity <= 0)
+	);
+	let filteredCategorySuggestions = $derived.by(() => {
+		const trimmed = batchCategoryQuery.trim().toLowerCase();
+		if (!trimmed) return pantryCategorySuggestions;
+		return pantryCategorySuggestions.filter((label) => label.toLowerCase().includes(trimmed));
+	});
+	let customCategoryCandidate = $derived.by(() => {
+		const cleaned = batchCategoryQuery.trim().slice(0, 100);
+		if (!cleaned) return '';
+		if (pantryCategorySuggestions.some((label) => label.toLowerCase() === cleaned.toLowerCase())) {
+			return '';
+		}
+		return cleaned;
+	});
+
+	$effect(() => {
+		const validIds = new Set(pantry.map((item) => item.id));
+		const currentKeys = Object.keys(selectedPantryIds);
+		if (currentKeys.some((id) => !validIds.has(id) || !selectedPantryIds[id])) {
+			const next: Record<string, boolean> = {};
+			for (const id of currentKeys) {
+				if (validIds.has(id) && selectedPantryIds[id]) next[id] = true;
+			}
+			selectedPantryIds = next;
+		}
+		if (pantry.length === 0 && (selectingPantry || batchPantryCategoryMenuOpen)) {
+			selectingPantry = false;
+			batchPantryCategoryMenuOpen = false;
+			batchCategoryQuery = '';
+		}
+	});
+
+	$effect(() => {
+		if (selectedPantryCount === 0 && batchPantryCategoryMenuOpen) {
+			batchPantryCategoryMenuOpen = false;
+			batchCategoryQuery = '';
+		}
+	});
+
+	$effect(() => {
+		if (!batchPantryCategoryMenuOpen || typeof document === 'undefined') return;
+		const onDocumentPointerDown = (event: PointerEvent) => {
+			const target = event.target as
+				(Node & { closest?: (selector: string) => Element | null }) | null;
+			if (
+				target &&
+				(batchCategoryMenuAnchor?.contains?.(target) ||
+					target.closest?.('.batch-category-menu-anchor'))
+			) {
+				return;
+			}
+			closeBatchCategoryMenu(false);
+		};
+		document.addEventListener('pointerdown', onDocumentPointerDown);
+		return () => {
+			document.removeEventListener('pointerdown', onDocumentPointerDown);
+		};
+	});
+
+	function closeBatchCategoryMenu(restoreFocus = false) {
+		batchPantryCategoryMenuOpen = false;
+		batchCategoryQuery = '';
+		if (restoreFocus) {
+			batchMoveCategoryButton?.focus({ preventScroll: true });
+		}
+	}
+
+	function cancelPantrySelection(restoreFocus = false) {
+		selectingPantry = false;
+		batchPantryCategoryMenuOpen = false;
+		batchCategoryQuery = '';
+		selectedPantryIds = {};
+		if (restoreFocus) {
+			void tick().then(() => selectPantryButton?.focus({ preventScroll: true }));
+		}
+	}
+
+	async function toggleSelectingPantry() {
+		if (selectingPantry) {
+			cancelPantrySelection(false);
+			return;
+		}
+		if (pantryDraft) {
+			if (!(await savePantryEdit(false))) return;
+		} else {
+			commitInlineEdits();
+		}
+		selectingPantry = true;
+		batchPantryCategoryMenuOpen = false;
+		batchCategoryQuery = '';
+		selectedPantryIds = {};
+	}
+
+	function togglePantryItemSelection(id: string) {
+		if (selectedPantryIds[id]) {
+			const next = { ...selectedPantryIds };
+			delete next[id];
+			selectedPantryIds = next;
+		} else {
+			selectedPantryIds = { ...selectedPantryIds, [id]: true };
+		}
+	}
+
+	function selectAllVisiblePantry() {
+		const next = { ...selectedPantryIds };
+		for (const item of visiblePantry) {
+			next[item.id] = true;
+		}
+		selectedPantryIds = next;
+	}
+
+	function dropHiddenPantrySelection() {
+		const next: Record<string, boolean> = {};
+		for (const item of visiblePantry) {
+			if (selectedPantryIds[item.id]) next[item.id] = true;
+		}
+		selectedPantryIds = next;
+	}
+
+	async function openOrToggleBatchCategoryMenu() {
+		if (selectedPantryCount === 0) return;
+		if (batchPantryCategoryMenuOpen) {
+			closeBatchCategoryMenu(false);
+			return;
+		}
+		batchPantryCategoryMenuOpen = true;
+		batchCategoryQuery = '';
+		await tick();
+		batchCategoryInput?.focus({ preventScroll: true });
+	}
+
+	async function ensureDraftCommittedForBatch(): Promise<boolean> {
+		if (pantryDraft) {
+			return await savePantryEdit(false);
+		}
+		commitInlineEdits();
+		return true;
+	}
+
+	function currentSelectedPantryIdList(): string[] {
+		return selectedPantryItems.map((item) => item.id);
+	}
+
+	async function runBatchRestock() {
+		const ids = currentSelectedPantryIdList();
+		if (!ids.length) return;
+		if (!(await ensureDraftCommittedForBatch())) return;
+		if (onBatchRestock) {
+			await onBatchRestock(ids);
+		} else {
+			await onRestock(ids);
+		}
+	}
+
+	async function runBatchRecategorize(category: string) {
+		const ids = currentSelectedPantryIdList();
+		const normalized = category.trim().slice(0, 100);
+		if (!ids.length || !normalized) return;
+		if (!(await ensureDraftCommittedForBatch())) return;
+		closeBatchCategoryMenu(true);
+		const targetKey = normalized.toLowerCase();
+		if (collapsedPantryCategories[targetKey]) {
+			const next = { ...collapsedPantryCategories };
+			delete next[targetKey];
+			collapsedPantryCategories = next;
+		}
+		if (onBatchRecategorize) {
+			await onBatchRecategorize(ids, normalized);
+			return;
+		}
+		const result = recategorizePantryItems(pantry, ids, normalized);
+		if (result.updatedCount > 0) {
+			pantry = result.pantry;
+		}
+	}
+
+	function handleBatchCategoryKeydown(event: KeyboardEvent) {
+		if (event.key === 'Escape') {
+			event.preventDefault();
+			event.stopPropagation();
+			closeBatchCategoryMenu(true);
+		} else if (event.key === 'Enter') {
+			event.preventDefault();
+			const trimmed = batchCategoryQuery.trim().slice(0, 100);
+			if (trimmed) {
+				const exact = pantryCategorySuggestions.find(
+					(label) => label.toLowerCase() === trimmed.toLowerCase()
+				);
+				void runBatchRecategorize(exact ?? trimmed);
+			}
+		}
+	}
+
+	async function runBatchSetStock() {
+		const ids = currentSelectedPantryIdList();
+		if (!ids.length) return;
+		if (!(await ensureDraftCommittedForBatch())) return;
+		const nextInStock = allSelectedOutOfStock;
+		if (onBatchSetStock) {
+			await onBatchSetStock(ids, nextInStock);
+			return;
+		}
+		const result = setPantryItemsStock(pantry, ids, nextInStock);
+		if (result.updatedCount > 0) {
+			pantry = result.pantry;
+		}
+	}
+
+	async function runBatchDelete() {
+		const ids = currentSelectedPantryIdList();
+		if (!ids.length) return;
+		if (!(await ensureDraftCommittedForBatch())) return;
+		closeBatchCategoryMenu(false);
+		const previousIds = visiblePantry.map((entry) => entry.id);
+		const selectedSet = new Set(ids);
+		const targetId = previousIds.find((id) => selectedSet.has(id)) ?? ids[0] ?? '';
+		if (onBatchDelete) {
+			await onBatchDelete(ids);
+			return;
+		}
+		const result = deletePantryItems(pantry, ids);
+		if (!result.deletedCount) return;
+		pantry = result.pantry;
+		selectedPantryIds = {};
+		const survivingIds = computeSurvivingIds(result.pantry);
+		if (!survivingIds.length) onAnnounceFilter?.();
+		const nextRowId = resolveNextSurvivingRowId(previousIds, targetId, survivingIds);
+		await tick();
+		focusFirstMatching(
+			pantryFocusSelectors(nextRowId, selectingPantry ? 'select' : 'edit'),
+			activeFocusDoc()
+		);
+	}
 
 	function togglePantryCategorySection(key: string) {
 		if (collapsedPantryCategories[key]) {
@@ -684,7 +957,17 @@
 					onclick={() => void removePantryItem(item)}><X size={16} aria-hidden="true" /></button
 				>
 			</div>
-		</form>{:else}<span class="pantry-ingredient">
+		</form>{:else}{#if selectingPantry}<label class="pantry-select-cell"
+				><input
+					type="checkbox"
+					data-pantry-select={item.id}
+					checked={Boolean(selectedPantryIds[item.id])}
+					aria-label={rowLabels?.select ?? prefixSafeLabel('Select', item.name)}
+					onchange={() => togglePantryItemSelection(item.id)}
+				/><span class="pantry-select-box" aria-hidden="true"
+					>{#if selectedPantryIds[item.id]}<Check size={13} />{/if}</span
+				></label
+			>{/if}<span class="pantry-ingredient">
 			<span class="ingredient-symbol" aria-hidden="true">{ingredientEmoji(item.name)}</span><span
 				class="ingredient-meta"
 				><span class="ingredient-title-line"
@@ -867,7 +1150,16 @@
 			onclick={() => {
 				if (!scanBusy && !busy && !voiceBusy) onDictate();
 			}}><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
-		>
+		>{#if pantry.length > 0}<button
+				bind:this={selectPantryButton}
+				class="secondary select-pantry-button"
+				class:active={selectingPantry}
+				type="button"
+				data-pantry-select-toggle
+				aria-pressed={selectingPantry}
+				onclick={() => void toggleSelectingPantry()}
+				><SquareCheck size={17} aria-hidden="true" /> Select</button
+			>{/if}
 	</div>
 </div>
 <div class="pantry-controls">
@@ -976,12 +1268,147 @@
 			</div>
 		</div>{/if}
 </div>
-<div class="pantry-table">
+{#if selectingPantry}<div
+		class="batch-pantry-bar"
+		role="region"
+		aria-label="Batch pantry selection"
+	>
+		<div class="batch-pantry-summary">
+			<span class="batch-count-badge" aria-hidden="true">{selectedPantryCount}</span>
+			<strong
+				>{selectedPantryCount > 0
+					? `${selectedPantryCount} pantry ${selectedPantryCount === 1 ? 'item' : 'items'} selected`
+					: 'Select pantry items below to add to shopping, move category, change stock, or delete'}</strong
+			>
+			{#if hiddenSelectedPantryCount > 0}<span class="batch-hidden-note"
+					>· {hiddenSelectedPantryCount} hidden by filters</span
+				>{/if}
+		</div>
+		<div class="batch-pantry-actions">
+			{#if hiddenSelectedPantryCount > 0}<button
+					type="button"
+					class="text-button batch-drop-hidden"
+					use:focusHandoff={{
+						within: '.batch-pantry-actions',
+						target: '.batch-action-button',
+						fallback: '.batch-cancel-selection'
+					}}
+					onclick={dropHiddenPantrySelection}>Drop hidden</button
+				>{/if}
+			{#if visiblePantry.length > 0 && visiblePantry.some((item) => !selectedPantryIds[item.id])}<button
+					type="button"
+					class="text-button batch-select-visible"
+					use:focusHandoff={{
+						within: '.batch-pantry-actions',
+						target: '.batch-action-button',
+						fallback: '.batch-cancel-selection'
+					}}
+					onclick={selectAllVisiblePantry}>Select visible ({visiblePantry.length})</button
+				>{/if}
+			<button
+				type="button"
+				class="secondary batch-action-button"
+				disabled={selectedPantryCount === 0}
+				onclick={() => void runBatchRestock()}>Add to shopping</button
+			>
+			<div class="batch-category-menu-anchor" bind:this={batchCategoryMenuAnchor}>
+				<button
+					bind:this={batchMoveCategoryButton}
+					type="button"
+					class="secondary batch-action-button batch-move-category-button"
+					class:active={batchPantryCategoryMenuOpen}
+					disabled={selectedPantryCount === 0}
+					aria-expanded={batchPantryCategoryMenuOpen}
+					aria-controls={batchPantryCategoryMenuOpen && selectedPantryCount > 0
+						? 'batch-pantry-category-popover'
+						: undefined}
+					onclick={() => void openOrToggleBatchCategoryMenu()}>Move category</button
+				>
+				{#if batchPantryCategoryMenuOpen && selectedPantryCount > 0}<div
+						id="batch-pantry-category-popover"
+						class="batch-tag-popover batch-category-popover"
+						role="region"
+						aria-label="Move selected pantry items to category"
+					>
+						<div class="batch-tag-popover-header">
+							<span class="batch-tag-popover-title">Move category</span>
+							<button
+								type="button"
+								class="icon-button batch-tag-popover-close"
+								aria-label="Close move category menu"
+								onclick={() => closeBatchCategoryMenu(true)}
+								><X size={18} aria-hidden="true" /></button
+							>
+						</div>
+						<label class="visually-hidden" for="batch-pantry-category-input"
+							>Search or enter a category</label
+						>
+						<div class="batch-tag-search-box">
+							<Search size={15} aria-hidden="true" /><input
+								bind:this={batchCategoryInput}
+								id="batch-pantry-category-input"
+								type="text"
+								maxlength="100"
+								bind:value={batchCategoryQuery}
+								placeholder="Search or enter a category…"
+								onkeydown={handleBatchCategoryKeydown}
+							/>
+						</div>
+						{#if customCategoryCandidate}<button
+								type="button"
+								class="secondary batch-add-new-tag"
+								onclick={() => void runBatchRecategorize(customCategoryCandidate)}
+								><Plus size={14} aria-hidden="true" />Move to "{customCategoryCandidate}"</button
+							>{/if}
+						<div class="batch-tag-section-label">Categories</div>
+						{#if filteredCategorySuggestions.length > 0}<div
+								class="batch-tag-chips"
+								role="group"
+								aria-label="Pantry category suggestions"
+							>
+								{#each filteredCategorySuggestions as suggestion (suggestion)}<button
+										type="button"
+										class="batch-tag-chip"
+										onclick={() => void runBatchRecategorize(suggestion)}
+										><span>{suggestion}</span></button
+									>{/each}
+							</div>{:else if !customCategoryCandidate}<p class="muted batch-tag-empty">
+								Type a category name above to move selected items.
+							</p>{/if}
+					</div>{/if}
+			</div>
+			<button
+				type="button"
+				class="secondary batch-action-button"
+				disabled={selectedPantryCount === 0}
+				onclick={() => void runBatchSetStock()}
+				>{allSelectedOutOfStock ? 'Mark in stock' : 'Mark out of stock'}</button
+			>
+			<button
+				type="button"
+				class="secondary batch-action-button batch-delete-button"
+				disabled={selectedPantryCount === 0}
+				onclick={() => void runBatchDelete()}>Delete</button
+			>
+			<button
+				type="button"
+				class="text-button batch-cancel-selection"
+				onclick={() => cancelPantrySelection(true)}>Cancel selection</button
+			>
+		</div>
+	</div>{/if}
+<div class="pantry-table" class:selecting={selectingPantry}>
 	{#if pantryDraft}<datalist id="pantry-category-suggestions">
 			{#each pantryCategorySuggestions as suggestion}<option value={suggestion}></option>{/each}
 		</datalist>{/if}
-	{#if visiblePantry.length}<div class="table-head" aria-hidden="true">
-			<span>INGREDIENT</span><span>AMOUNT</span><span>BEST BEFORE</span><span></span>
+	{#if visiblePantry.length}<div
+			class="table-head"
+			class:selecting={selectingPantry}
+			aria-hidden="true"
+		>
+			{#if selectingPantry}<span></span>{/if}<span>INGREDIENT</span><span>AMOUNT</span><span
+				>BEST BEFORE</span
+			><span></span>
 		</div>
 		{#if shouldGroupPantry}<div class="pantry-sections">
 				{#each groupedPantry as group (group.key)}{@const hasEditingItem = group.items.some(
@@ -1018,6 +1445,8 @@
 							>
 								{#each group.items as item (item.id)}<div
 										class="pantry-row"
+										class:selecting={selectingPantry}
+										class:batch-selected={selectingPantry && Boolean(selectedPantryIds[item.id])}
 										class:editing={pantryDraft?.id === item.id}
 										role="listitem"
 										animate:flip={{ duration: motionDuration(200) }}
@@ -1031,6 +1460,8 @@
 			</div>{:else}<div class="pantry-list" role="list" aria-label="Pantry ingredients">
 				{#each visiblePantry as item (item.id)}<div
 						class="pantry-row"
+						class:selecting={selectingPantry}
+						class:batch-selected={selectingPantry && Boolean(selectedPantryIds[item.id])}
 						class:editing={pantryDraft?.id === item.id}
 						role="listitem"
 						animate:flip={{ duration: motionDuration(200) }}

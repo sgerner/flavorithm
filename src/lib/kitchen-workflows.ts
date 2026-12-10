@@ -3964,7 +3964,8 @@ function restockPantryLots(
 	matchesLot: (item: Ingredient, safeNow: Date) => boolean,
 	selectedIds?: Iterable<string>,
 	createId: () => string = () => globalThis.crypto.randomUUID(),
-	now: Date = new Date()
+	now: Date = new Date(),
+	keepMatchedInPantry = false
 ): { pantry: Ingredient[]; shopping: ShoppingItem[]; restockedCount: number; addedCount: number } {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const selection = selectedIds ? new Set(selectedIds) : undefined;
@@ -4001,6 +4002,9 @@ function restockPantryLots(
 		if (!isSelected || !matchesLot(item, safeNow) || !name) {
 			nextPantry.push({ ...item });
 			continue;
+		}
+		if (keepMatchedInPantry) {
+			nextPantry.push({ ...item });
 		}
 
 		const unit = item.unit.trim().slice(0, 40) || 'piece';
@@ -4119,7 +4123,9 @@ function restockPantryLots(
 			uncheckedShopping.length + checkedShopping.length + addedShopping.length >=
 			MAX_SHOPPING_ITEMS
 		) {
-			nextPantry.push({ ...item });
+			if (!keepMatchedInPantry) {
+				nextPantry.push({ ...item });
+			}
 			continue;
 		}
 		const baseId = createId();
@@ -4214,6 +4220,118 @@ export function discardExpiredPantryItems(
 		nextPantry.push({ ...item });
 	}
 	return { pantry: nextPantry, discardedCount };
+}
+
+/** Add arbitrary selected pantry items to the shopping list without duplicating compatible unchecked entries, keeping selected items in the pantry. */
+export function restockSelectedPantryItems(
+	pantry: Ingredient[],
+	shopping: ShoppingItem[],
+	selectedIds: Iterable<string>,
+	createId: () => string = () => globalThis.crypto.randomUUID(),
+	now: Date = new Date()
+): { pantry: Ingredient[]; shopping: ShoppingItem[]; restockedCount: number; addedCount: number } {
+	const selection = new Set(selectedIds);
+	if (selection.size === 0) {
+		return {
+			pantry: pantry.map((item) => ({ ...item })),
+			shopping: shopping.map((item) => ({ ...item })),
+			restockedCount: 0,
+			addedCount: 0
+		};
+	}
+	return restockPantryLots(pantry, shopping, () => true, selection, createId, now, true);
+}
+
+/** Move selected pantry items to a normalized category (trimmed, max 100 chars). */
+export function recategorizePantryItems(
+	pantry: Ingredient[],
+	selectedIds: Iterable<string>,
+	category: string
+): { pantry: Ingredient[]; updatedCount: number } {
+	const normalizedCategory = category.trim().slice(0, 100);
+	const selection = new Set(selectedIds);
+	if (!normalizedCategory || selection.size === 0) {
+		return { pantry: pantry.map((item) => ({ ...item })), updatedCount: 0 };
+	}
+	let updatedCount = 0;
+	const nextPantry = pantry.map((item) => {
+		if (!selection.has(item.id)) return { ...item };
+		const currentCategory = item.category.trim();
+		if (currentCategory === normalizedCategory && item.category === normalizedCategory) {
+			return { ...item };
+		}
+		updatedCount++;
+		return {
+			...promoteSampleIngredient(item),
+			category: normalizedCategory
+		};
+	});
+	return { pantry: nextPantry, updatedCount };
+}
+
+/** Mark selected pantry items in stock or out of stock while preserving restockQuantity baselines. */
+export function setPantryItemsStock(
+	pantry: Ingredient[],
+	selectedIds: Iterable<string>,
+	inStock: boolean
+): { pantry: Ingredient[]; updatedCount: number } {
+	const selection = new Set(selectedIds);
+	if (selection.size === 0) {
+		return { pantry: pantry.map((item) => ({ ...item })), updatedCount: 0 };
+	}
+	let updatedCount = 0;
+	const nextPantry = pantry.map((item) => {
+		if (!selection.has(item.id)) return { ...item };
+		const depleted = Number.isFinite(item.quantity) && item.quantity <= 0;
+		if (inStock ? !depleted : depleted) {
+			return { ...item };
+		}
+		const nextQuantity = inStock
+			? (resolvePantryRestockBaseline(
+					{
+						name: item.name,
+						quantity: 0,
+						unit: item.unit,
+						restockQuantity: item.restockQuantity
+					},
+					item
+				) ?? defaultRestockQuantity(item.unit))
+			: 0;
+		const restockQuantity = resolvePantryRestockBaseline(
+			{ name: item.name, quantity: nextQuantity, unit: item.unit },
+			item
+		);
+		const updated: Ingredient = {
+			...promoteSampleIngredient(item),
+			quantity: nextQuantity
+		};
+		if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
+		else delete updated.restockQuantity;
+		updatedCount++;
+		return updated;
+	});
+	return { pantry: nextPantry, updatedCount };
+}
+
+/** Delete arbitrary selected pantry items. */
+export function deletePantryItems(
+	pantry: Ingredient[],
+	selectedIds: Iterable<string>
+): { pantry: Ingredient[]; deletedCount: number } {
+	const selection = new Set(selectedIds);
+	if (selection.size === 0) {
+		return { pantry: pantry.map((item) => ({ ...item })), deletedCount: 0 };
+	}
+	const nextPantry: Ingredient[] = [];
+	let deletedCount = 0;
+	for (const item of pantry) {
+		if (selection.has(item.id)) {
+			deletedCount++;
+			continue;
+		}
+		nextPantry.push({ ...item });
+	}
+	return { pantry: nextPantry, deletedCount };
 }
 
 function recipeForMeal(state: AppState, meal: Meal): Recipe | undefined {

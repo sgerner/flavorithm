@@ -44,6 +44,7 @@ import {
 	countRemainingShoppingItems,
 	createShoppingAttributionIndex,
 	deleteMeal,
+	deletePantryItems,
 	reopenMeal,
 	restoreDeletedMeal,
 	restoreReopenedMeal,
@@ -73,6 +74,9 @@ import {
 	normalizePantryDraft,
 	parseMealPlanScope,
 	promoteSampleBookmark,
+	recategorizePantryItems,
+	restockSelectedPantryItems,
+	setPantryItemsStock,
 	promoteSampleIngredient,
 	promoteSampleMeal,
 	normalizeShoppingItem,
@@ -12528,6 +12532,194 @@ test('discardExpiredPantryItems removes selected or all expired in-stock lots wh
 	assert.deepEqual(
 		bulk.pantry.map((item) => item.id),
 		['fresh-1', 'soon-1', 'depleted-past']
+	);
+});
+
+test('restockSelectedPantryItems deduplicates compatible shopping entries and keeps selected items in pantry', () => {
+	const now = new Date(2026, 11, 8, 12);
+	const pantryList: Ingredient[] = [
+		{
+			id: 'p-chickpeas',
+			name: 'chickpeas',
+			quantity: 2,
+			unit: 'can',
+			category: 'Canned goods',
+			sample: true
+		},
+		{
+			id: 'p-yogurt',
+			name: 'Greek yogurt',
+			quantity: 500,
+			unit: 'g',
+			category: 'Dairy & eggs'
+		},
+		{
+			id: 'p-rice-depleted',
+			name: 'brown rice',
+			quantity: 0,
+			restockQuantity: 1,
+			unit: 'kg',
+			category: 'Grains'
+		},
+		{
+			id: 'p-milk-a',
+			name: 'milk',
+			quantity: 250,
+			unit: 'ml',
+			category: 'Dairy & eggs'
+		},
+		{
+			id: 'p-milk-b',
+			name: 'milk',
+			quantity: 1,
+			unit: 'l',
+			category: 'Dairy & eggs'
+		}
+	];
+	const existingShopping: ShoppingItem[] = [
+		{
+			id: 'shop-yogurt',
+			name: 'Greek yogurt',
+			quantity: 200,
+			unit: 'g',
+			checked: false
+		},
+		{
+			id: 'shop-scoped-rice',
+			name: 'brown rice',
+			quantity: 0.5,
+			unit: 'kg',
+			checked: false,
+			sourceKey: 'week:2026-12-07'
+		}
+	];
+
+	const empty = restockSelectedPantryItems(pantryList, existingShopping, [], () => 'unused', now);
+	assert.equal(empty.restockedCount, 0);
+	assert.equal(empty.addedCount, 0);
+	assert.equal(empty.pantry.length, pantryList.length);
+	assert.equal(empty.shopping.length, existingShopping.length);
+
+	let seq = 0;
+	const result = restockSelectedPantryItems(
+		pantryList,
+		existingShopping,
+		['p-chickpeas', 'p-yogurt', 'p-rice-depleted', 'p-milk-a', 'p-milk-b'],
+		() => `gen-${++seq}`,
+		now
+	);
+	assert.equal(result.restockedCount, 5);
+	assert.equal(result.addedCount, 2);
+	// All selected items (including in-stock and depleted) remain in the pantry
+	assert.deepEqual(
+		result.pantry.map((item) => item.id),
+		['p-chickpeas', 'p-yogurt', 'p-rice-depleted', 'p-milk-a', 'p-milk-b']
+	);
+	// Chickpeas added once, milk deduplicated across 250 ml and 1 l (max 1000 ml = 1 l)
+	const addedChickpeas = result.shopping.find((item) => item.name === 'chickpeas');
+	assert.equal(addedChickpeas?.quantity, 2);
+	assert.equal(addedChickpeas?.unit, 'can');
+	assert.equal(addedChickpeas?.sample, true);
+	const addedMilk = result.shopping.filter((item) => item.name === 'milk');
+	assert.equal(addedMilk.length, 1);
+	assert.equal(addedMilk[0]?.quantity, 1000);
+	assert.equal(addedMilk[0]?.unit, 'ml');
+	// Existing unscoped Greek yogurt is deduplicated without adding a duplicate row, and gets category backfilled
+	const yogurtRows = result.shopping.filter((item) => item.name === 'Greek yogurt');
+	assert.equal(yogurtRows.length, 1);
+	assert.equal(yogurtRows[0]?.category, 'Dairy & eggs');
+	// Scoped brown rice gets its restock floor raised to 1 kg
+	const riceRow = result.shopping.find((item) => item.id === 'shop-scoped-rice');
+	assert.equal(riceRow?.quantity, 1);
+	assert.equal(riceRow?.restockQuantity, 1);
+});
+
+test('recategorizePantryItems normalizes to trimmed 100-char categories and promotes sample rows', () => {
+	const pantryList: Ingredient[] = [
+		{
+			id: 'p-1',
+			name: 'chickpeas',
+			quantity: 1,
+			unit: 'can',
+			category: 'Canned goods',
+			sample: true
+		},
+		{
+			id: 'p-2',
+			name: 'oats',
+			quantity: 500,
+			unit: 'g',
+			category: 'Grains'
+		}
+	];
+	const blank = recategorizePantryItems(pantryList, ['p-1'], '   ');
+	assert.equal(blank.updatedCount, 0);
+
+	const longCategory = `  ${'A'.repeat(120)}  `;
+	const moved = recategorizePantryItems(pantryList, ['p-1', 'p-2'], longCategory);
+	assert.equal(moved.updatedCount, 2);
+	assert.equal(moved.pantry[0]?.category.length, 100);
+	assert.equal(moved.pantry[0]?.sample, undefined);
+	assert.equal(moved.pantry[1]?.category, 'A'.repeat(100));
+
+	const same = recategorizePantryItems(moved.pantry, ['p-2'], 'A'.repeat(100));
+	assert.equal(same.updatedCount, 0);
+});
+
+test('setPantryItemsStock preserves restockQuantity baselines when marking out of stock and restores them when marking in stock', () => {
+	const pantryList: Ingredient[] = [
+		{
+			id: 'p-1',
+			name: 'Greek yogurt',
+			quantity: 500,
+			unit: 'g',
+			category: 'Dairy & eggs',
+			sample: true
+		},
+		{
+			id: 'p-2',
+			name: 'brown rice',
+			quantity: 0,
+			restockQuantity: 2,
+			unit: 'kg',
+			category: 'Grains'
+		},
+		{
+			id: 'p-3',
+			name: 'olive oil',
+			quantity: 0,
+			unit: 'tbsp',
+			category: 'Oils'
+		}
+	];
+
+	const markedOut = setPantryItemsStock(pantryList, ['p-1', 'p-2'], false);
+	assert.equal(markedOut.updatedCount, 1);
+	assert.equal(markedOut.pantry[0]?.quantity, 0);
+	assert.equal(markedOut.pantry[0]?.restockQuantity, 500);
+	assert.equal(markedOut.pantry[0]?.sample, undefined);
+	assert.equal(markedOut.pantry[1]?.quantity, 0);
+
+	const markedIn = setPantryItemsStock(markedOut.pantry, ['p-1', 'p-2', 'p-3'], true);
+	assert.equal(markedIn.updatedCount, 3);
+	assert.equal(markedIn.pantry[0]?.quantity, 500);
+	assert.equal(markedIn.pantry[0]?.restockQuantity, 500);
+	assert.equal(markedIn.pantry[1]?.quantity, 2);
+	assert.equal(markedIn.pantry[1]?.restockQuantity, 2);
+	assert.ok((markedIn.pantry[2]?.quantity ?? 0) > 0);
+});
+
+test('deletePantryItems removes only selected ids and reports deletedCount', () => {
+	const pantryList: Ingredient[] = [
+		{ id: 'p-1', name: 'chickpeas', quantity: 1, unit: 'can', category: 'Canned goods' },
+		{ id: 'p-2', name: 'Greek yogurt', quantity: 500, unit: 'g', category: 'Dairy & eggs' },
+		{ id: 'p-3', name: 'brown rice', quantity: 1, unit: 'kg', category: 'Grains' }
+	];
+	const result = deletePantryItems(pantryList, ['p-1', 'p-3', 'missing']);
+	assert.equal(result.deletedCount, 2);
+	assert.deepEqual(
+		result.pantry.map((item) => item.id),
+		['p-2']
 	);
 });
 

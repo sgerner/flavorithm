@@ -53,6 +53,12 @@ const hookedPageSource = injectScriptHook(
 		get pantryDraft() { return pantryDraft; },
 		set pantryDraft(value: PantryDraft | null) { pantryDraft = value; },
 		get pantryCategoryOverflow() { return pantryCategoryOverflow; },
+		get selectingPantry() { return selectingPantry; },
+		set selectingPantry(value: boolean) { selectingPantry = value; },
+		get selectedPantryIds() { return selectedPantryIds; },
+		set selectedPantryIds(value: Record<string, boolean>) { selectedPantryIds = value; },
+		get batchPantryCategoryMenuOpen() { return batchPantryCategoryMenuOpen; },
+		set batchPantryCategoryMenuOpen(value: boolean) { batchPantryCategoryMenuOpen = value; },
 		setPantryCategoryTabs: (el: HTMLDivElement | null) => { pantryCategoryTabs = el; },
 		syncPantryCategoryOverflow,
 		startPantryEdit,
@@ -64,6 +70,11 @@ const hookedPageSource = injectScriptHook(
 		clearDepletedPantryItems,
 		restockExpiredPantryItemsHandler,
 		discardExpiredPantryItemsHandler,
+		batchRestockPantryItems,
+		batchRecategorizePantryItems,
+		batchSetPantryItemsStock,
+		batchDeletePantryItems,
+		handleWindowKeydown,
 		get toast() { return statusStore.state.toast; },
 		shoppingFor,
 		handlePantryInputKeydown: (event: KeyboardEvent) => {
@@ -94,6 +105,9 @@ type PantryTestApi = {
 	readonly pantryCategories: Array<{ key: string; label: string; count: number }>;
 	pantryDraft: PantryDraft | null;
 	readonly pantryCategoryOverflow: { left: boolean; right: boolean };
+	selectingPantry: boolean;
+	selectedPantryIds: Record<string, boolean>;
+	batchPantryCategoryMenuOpen: boolean;
 	setPantryCategoryTabs: (el: HTMLDivElement | null) => void;
 	syncPantryCategoryOverflow: () => void;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
@@ -105,6 +119,11 @@ type PantryTestApi = {
 	clearDepletedPantryItems: () => void;
 	restockExpiredPantryItemsHandler: (selectedIds?: string[]) => Promise<void>;
 	discardExpiredPantryItemsHandler: (selectedIds?: string[]) => Promise<void>;
+	batchRestockPantryItems: (selectedIds: string[]) => Promise<void>;
+	batchRecategorizePantryItems: (selectedIds: string[], category: string) => Promise<void>;
+	batchSetPantryItemsStock: (selectedIds: string[], inStock: boolean) => Promise<void>;
+	batchDeletePantryItems: (selectedIds: string[]) => Promise<void>;
+	handleWindowKeydown: (event: KeyboardEvent) => void;
 	readonly toast: { message: string; undo?: () => void } | null;
 	shoppingFor: (
 		items: Recipe[],
@@ -1005,4 +1024,229 @@ test('stepping or toggling an expired pantry item to zero removes it from expire
 	} finally {
 		harness.dispose();
 	}
+});
+
+test('pantry batch handlers restock, recategorize, toggle stock, delete with undo and focus handoff, and clear selection on Escape or route change', async () => {
+	const harness = createPantryHarness();
+	try {
+		const { api, focusedSelectors } = harness;
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: [
+				{
+					id: 'p-chickpeas',
+					name: 'chickpeas',
+					quantity: 1,
+					unit: 'can',
+					category: 'Canned goods',
+					sample: true
+				},
+				{
+					id: 'p-yogurt',
+					name: 'Greek yogurt',
+					quantity: 500,
+					unit: 'g',
+					category: 'Dairy & eggs'
+				},
+				{
+					id: 'p-rice',
+					name: 'brown rice',
+					quantity: 1,
+					unit: 'kg',
+					category: 'Grains'
+				}
+			]
+		};
+		api.page = 'pantry';
+		api.selectingPantry = true;
+		api.selectedPantryIds = { 'p-chickpeas': true, 'p-yogurt': true };
+
+		// Commit active inline draft before running a batch action
+		await api.startPantryEdit(api.kitchen.pantry[2]!);
+		api.pantryDraft!.quantity = 2;
+		await api.batchRestockPantryItems(['p-chickpeas', 'p-yogurt']);
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-rice')?.quantity, 2);
+		// Selected in-stock items stay in pantry and are added to shopping list
+		assert.equal(api.kitchen.pantry.length, 3);
+		assert.equal(api.kitchen.shopping.length, 2);
+		assert.match(api.toast?.message ?? '', /Added 2 pantry items to your shopping list/);
+		api.toast?.undo?.();
+		assert.equal(api.kitchen.shopping.length, 0);
+
+		// Batch recategorize with undo
+		await api.batchRecategorizePantryItems(['p-chickpeas', 'p-yogurt'], '  Staples  ');
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-chickpeas')?.category, 'Staples');
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-yogurt')?.category, 'Staples');
+		api.toast?.undo?.();
+		assert.equal(
+			api.kitchen.pantry.find((item) => item.id === 'p-chickpeas')?.category,
+			'Canned goods'
+		);
+
+		// Batch mark out of stock preserves restockQuantity and supports undo
+		await api.batchSetPantryItemsStock(['p-yogurt'], false);
+		const depletedYogurt = api.kitchen.pantry.find((item) => item.id === 'p-yogurt');
+		assert.equal(depletedYogurt?.quantity, 0);
+		assert.equal(depletedYogurt?.restockQuantity, 500);
+		await api.batchSetPantryItemsStock(['p-yogurt'], true);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-yogurt')?.quantity, 500);
+
+		// Batch delete prunes deleted IDs from selection and hands focus to next surviving row
+		focusedSelectors.length = 0;
+		await api.batchDeletePantryItems(['p-chickpeas', 'p-yogurt']);
+		assert.deepEqual(
+			api.kitchen.pantry.map((item) => item.id),
+			['p-rice']
+		);
+		assert.deepEqual(Object.keys(api.selectedPantryIds), []);
+		assert.ok(
+			focusedSelectors.includes('.pantry-row:not([inert]) [data-pantry-select="p-rice"]'),
+			`expected focus handoff to surviving row checkbox, got: ${JSON.stringify(focusedSelectors)}`
+		);
+
+		// Undo restores deleted rows
+		api.toast?.undo?.();
+		assert.equal(api.kitchen.pantry.length, 3);
+
+		// Escape closes category popover first, then exits selection mode when no undo toast is active
+		api.selectingPantry = true;
+		api.selectedPantryIds = { 'p-chickpeas': true };
+		api.batchPantryCategoryMenuOpen = true;
+		focusedSelectors.length = 0;
+		api.handleWindowKeydown({ key: 'Escape', preventDefault: () => {} } as KeyboardEvent);
+		assert.equal(api.batchPantryCategoryMenuOpen, false);
+		assert.equal(api.selectingPantry, true);
+
+		// Next Escape dismisses active undo toast if present, then exits selection mode
+		if (api.toast?.undo) {
+			api.handleWindowKeydown({ key: 'Escape', preventDefault: () => {} } as KeyboardEvent);
+		}
+		api.handleWindowKeydown({ key: 'Escape', preventDefault: () => {} } as KeyboardEvent);
+		assert.equal(api.selectingPantry, false);
+		assert.deepEqual(Object.keys(api.selectedPantryIds), []);
+
+		// Route change clears selection state
+		api.selectingPantry = true;
+		api.selectedPantryIds = { 'p-rice': true };
+		api.page = 'shopping';
+		await svelte.tick();
+		assert.equal(api.selectingPantry, false);
+		assert.deepEqual(Object.keys(api.selectedPantryIds), []);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('PantryView SSR renders multi-select toggle, batch bar, hidden-filter notice, category popover, and disambiguated row checkboxes', () => {
+	const ToggleButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/ToggleButton.svelte'),
+			'src/lib/components/ToggleButton.svelte'
+		),
+		{ '#lib/focus.ts': focusMod },
+		{},
+		'ToggleButton.svelte'
+	);
+	const DisclosureButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/DisclosureButton.svelte'),
+			'src/lib/components/DisclosureButton.svelte'
+		),
+		{},
+		{},
+		'DisclosureButton.svelte'
+	);
+	const PantryViewServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/PantryView.svelte'),
+			'src/lib/components/PantryView.svelte'
+		),
+		{
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/aria-labels.ts': ariaLabelsMod,
+			'#lib/components/DisclosureButton.svelte': componentModule(DisclosureButtonServer),
+			'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer),
+			'#lib/domain.ts': domainMod,
+			'#lib/focus.ts': focusMod,
+			'#lib/form-validation.ts': formValidationMod,
+			'#lib/kitchen-workflows.ts': workflowsMod,
+			'#lib/list-editors.ts': listEditorsMod,
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/recipe-collection.ts': recipeCollectionMod
+		},
+		{},
+		'PantryView.svelte'
+	);
+	const now = new Date(2026, 11, 8, 12);
+	const html = render(PantryViewServer, {
+		props: {
+			pantry: [
+				{
+					id: 'milk-1',
+					name: 'Milk',
+					quantity: 1,
+					unit: 'l',
+					category: 'Dairy & eggs',
+					expires: '2026-12-10'
+				},
+				{
+					id: 'milk-2',
+					name: 'Milk',
+					quantity: 2,
+					unit: 'l',
+					category: 'Dairy & eggs',
+					expires: '2026-12-15'
+				},
+				{
+					id: 'rice-1',
+					name: 'Brown rice',
+					quantity: 1,
+					unit: 'kg',
+					category: 'Grains'
+				}
+			],
+			pantryCategory: 'Dairy & eggs',
+			selectingPantry: true,
+			selectedPantryIds: { 'milk-1': true, 'rice-1': true },
+			batchPantryCategoryMenuOpen: true,
+			now,
+			hasSampleRecords: false,
+			scanBusy: false,
+			busy: false,
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			onAddIngredients: () => {},
+			onRestock: () => {},
+			onFreshKitchen: () => {},
+			onScanClick: () => {},
+			onDictate: () => {},
+			onUseFirst: () => {},
+			onCookFromPantry: () => {}
+		}
+	}).body;
+
+	assert.match(html, /data-pantry-select-toggle[^>]*aria-pressed="true"/);
+	assert.match(html, /class="batch-pantry-bar"/);
+	assert.match(html, /2 pantry items selected/);
+	assert.match(html, /1 hidden by filters/);
+	assert.match(html, /Drop hidden<\/button>/);
+	assert.match(html, /Select visible \(2\)<\/button>/);
+	assert.match(html, /Add to shopping<\/button>/);
+	assert.match(html, /Move category<\/button>/);
+	assert.match(html, /id="batch-pantry-category-popover"/);
+	assert.match(html, /Mark out of stock<\/button>/);
+	assert.match(html, /Delete<\/button>/);
+	assert.match(html, /Cancel selection<\/button>/);
+	assert.match(
+		html,
+		/data-pantry-select="milk-1"[^>]*aria-label="Select Milk, expires 2026-12-10"/
+	);
+	assert.match(
+		html,
+		/data-pantry-select="milk-2"[^>]*aria-label="Select Milk, expires 2026-12-15"/
+	);
 });
