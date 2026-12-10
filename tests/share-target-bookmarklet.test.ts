@@ -6,6 +6,7 @@ import {
 	buildManagedLoginUrl,
 	clearSessionImportClip,
 	PENDING_IMPORT_CLIP_SESSION_KEY,
+	PENDING_IMPORT_CLIP_TTL_MS,
 	persistSessionImportClip,
 	readSessionImportClip,
 	resolveInitialImportClip
@@ -300,6 +301,44 @@ test('sessionStorage import clip continuation and buildManagedLoginUrl preserve 
 	// Rejects empty clip
 	assert.equal(persistSessionImportClip(sessionStorage, { url: '', text: '' }), false);
 
+	// Persists savedAt timestamp and expires clips older than 15 minutes, removing stale keys
+	const baseNow = 1_700_000_000_000;
+	assert.equal(
+		persistSessionImportClip(
+			sessionStorage,
+			{ url: 'https://example.com/fresh', text: 'Fresh pasta' },
+			baseNow
+		),
+		true
+	);
+	const rawStored = JSON.parse(sessionStorage.getItem(PENDING_IMPORT_CLIP_SESSION_KEY) ?? '{}') as {
+		url?: string;
+		text?: string;
+		savedAt?: number;
+	};
+	assert.equal(rawStored.savedAt, baseNow);
+	assert.deepEqual(readSessionImportClip(sessionStorage, baseNow + PENDING_IMPORT_CLIP_TTL_MS), {
+		url: 'https://example.com/fresh',
+		text: 'Fresh pasta'
+	});
+	assert.equal(
+		readSessionImportClip(sessionStorage, baseNow + PENDING_IMPORT_CLIP_TTL_MS + 1),
+		null
+	);
+	assert.equal(
+		sessionStorage.getItem(PENDING_IMPORT_CLIP_SESSION_KEY),
+		null,
+		'expired clip should be removed from sessionStorage'
+	);
+
+	// Rejects and clears legacy entries missing savedAt
+	sessionStorage.setItem(
+		PENDING_IMPORT_CLIP_SESSION_KEY,
+		JSON.stringify({ url: 'https://example.com/legacy', text: 'Legacy' })
+	);
+	assert.equal(readSessionImportClip(sessionStorage, baseNow), null);
+	assert.equal(sessionStorage.getItem(PENDING_IMPORT_CLIP_SESSION_KEY), null);
+
 	// buildManagedLoginUrl preserves /auth/login at root / and passes returnTo for non-root paths
 	assert.equal(buildManagedLoginUrl('/auth/login', 'https://kitchen.example.test/'), '/auth/login');
 	assert.equal(
@@ -356,7 +395,8 @@ test('RecipeImport.svelte cancels in-page bookmarklet navigation and copies book
 			getBookmarkletCopied: () => bookmarkletCopied,
 			clearSource,
 			discardDraft,
-			confirmClose
+			confirmClose,
+			requestClose
 		};`,
 		'src/lib/components/RecipeImport.svelte'
 	);
@@ -410,6 +450,7 @@ test('RecipeImport.svelte cancels in-page bookmarklet navigation and copies book
 				clearSource: () => void;
 				discardDraft: () => void;
 				confirmClose: () => void;
+				requestClose: () => Promise<void>;
 		  }
 		| undefined;
 
@@ -434,14 +475,14 @@ test('RecipeImport.svelte cancels in-page bookmarklet navigation and copies book
 		assert.equal(activeHook.getBookmarkletCopied(), true);
 		assert.match(activeHook.getBookmarkletStatus(), /Bookmarklet copied/);
 
-		// clearSource, discardDraft, and confirmClose clear any stored sessionStorage clip
-		for (const action of ['clearSource', 'discardDraft', 'confirmClose'] as const) {
+		// clearSource, discardDraft, confirmClose, and requestClose (without unapplied input) clear any stored sessionStorage clip
+		for (const action of ['clearSource', 'discardDraft', 'confirmClose', 'requestClose'] as const) {
 			persistSessionImportClip(sessionStorage, {
 				url: 'https://example.com/shared-clip',
 				text: 'Shared clip'
 			});
 			assert.ok(readSessionImportClip(sessionStorage));
-			activeHook[action]();
+			await activeHook[action]();
 			assert.equal(
 				readSessionImportClip(sessionStorage),
 				null,
@@ -449,7 +490,7 @@ test('RecipeImport.svelte cancels in-page bookmarklet navigation and copies book
 			);
 		}
 
-		// When onclearclip is supplied (as in +page.svelte), clearSource/discardDraft/confirmClose delegate to it
+		// When onclearclip is supplied (as in +page.svelte), clearSource/discardDraft/confirmClose/requestClose delegate to it
 		let onclearclipCalls = 0;
 		const disposeWithCallback = svelteClient.effect_root(() => {
 			Component(null, {
@@ -467,7 +508,8 @@ test('RecipeImport.svelte cancels in-page bookmarklet navigation and copies book
 			hookWithCallback.clearSource();
 			hookWithCallback.discardDraft();
 			hookWithCallback.confirmClose();
-			assert.equal(onclearclipCalls, 3);
+			await hookWithCallback.requestClose();
+			assert.equal(onclearclipCalls, 4);
 		} finally {
 			disposeWithCallback();
 		}
@@ -483,13 +525,22 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 		`globalThis.__shareTargetPageApi = {
 			getModal: () => modal,
 			getImportSession: () => importSession,
+			setImportSession: (next: ImportSession) => {
+				importSession = next;
+			},
 			getAutoStartImport: () => autoStartImport,
+			setResumeDialog: (next: typeof resumeDialog) => {
+				resumeDialog = next;
+			},
 			setCredentials: (nextEmail: string, nextPassword: string) => {
 				authMode = 'login';
 				email = nextEmail;
 				password = nextPassword;
 			},
+			closeDialog,
+			openAuthentication,
 			captureImport,
+			saveImportedRecipe,
 			authenticate,
 			logout,
 			applyIncomingImportClip,
@@ -501,12 +552,13 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 
 	const mountPage = (options: {
 		href: string;
-		authMode: 'local' | 'oidc';
+		authMode: 'local' | 'oidc' | 'proxy';
 		sessionStorage: ReturnType<typeof makeMemoryStorage>;
 		fetchImpl: (url: string, init?: RequestInit) => Promise<Response>;
 	}) => {
 		const replacedUrls: string[] = [];
 		const assignedUrls: string[] = [];
+		let reloadCount = 0;
 		let onMountCb: (() => void) | null = null;
 		let capturedSandbox: Record<string, unknown> = {};
 
@@ -516,7 +568,9 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 				href: options.href,
 				origin: new URL(options.href).origin,
 				assign: (url: string) => assignedUrls.push(url),
-				reload: () => {}
+				reload: () => {
+					reloadCount += 1;
+				}
 			},
 			history: {
 				replaceState: (_state: unknown, _title: string, url: string) => {
@@ -597,12 +651,17 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 		const api = capturedSandbox.__shareTargetPageApi as {
 			getModal: () => string;
 			getImportSession: () => ImportSession;
+			setImportSession: (next: ImportSession) => void;
 			getAutoStartImport: () => boolean;
+			setResumeDialog: (next: string) => void;
 			setCredentials: (email: string, password: string) => void;
+			closeDialog: () => void;
+			openAuthentication: () => void;
 			captureImport: (
 				input: { url?: string; prompt: string; adjustments?: string; image?: string },
 				signal: AbortSignal
 			) => Promise<unknown>;
+			saveImportedRecipe: (recipe: unknown) => void;
 			authenticate: () => Promise<void>;
 			logout: () => Promise<void>;
 			applyIncomingImportClip: (clip: { url: string; text: string }) => void;
@@ -612,7 +671,7 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 		assert.ok(onMountCb);
 		assert.ok(api);
 		(onMountCb as () => void)();
-		return { api, replacedUrls, assignedUrls, dispose };
+		return { api, replacedUrls, assignedUrls, getReloadCount: () => reloadCount, dispose };
 	};
 
 	const flushAsync = async () => {
@@ -684,20 +743,26 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 	assert.equal(guestMount.api.getImportSession().url, 'https://example.com/recipe');
 	assert.equal(guestMount.api.getImportSession().text, 'Pasta');
 	assert.equal(guestMount.api.getAutoStartImport(), true);
+	assert.equal(
+		readSessionImportClip(guestSessionStorage),
+		null,
+		'hydration should consume and clear sessionStorage clip for local guest sessions'
+	);
 
-	// Guest captureImport prompts auth and preserves clip in sessionStorage
+	// Guest captureImport prompts auth and keeps clip in memory (not sessionStorage)
 	const captureResult = await guestMount.api.captureImport(
 		{ url: 'https://example.com/recipe', prompt: 'Pasta' },
 		new AbortController().signal
 	);
 	assert.equal(captureResult, null);
 	assert.equal(guestMount.api.getModal(), 'auth');
-	assert.deepEqual(readSessionImportClip(guestSessionStorage), {
-		url: 'https://example.com/recipe',
-		text: 'Pasta'
-	});
+	assert.equal(
+		readSessionImportClip(guestSessionStorage),
+		null,
+		'local guest captureImport should not persist clip to sessionStorage'
+	);
 
-	// Completing local sign-in resumes import modal with autoStartImport = true and clears sessionStorage
+	// Completing local sign-in resumes import modal from in-memory importSession with autoStartImport = true
 	guestMount.api.setCredentials('alex@example.test', 'correct-horse-battery');
 	await guestMount.api.authenticate();
 	await flushAsync();
@@ -799,7 +864,306 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 	assert.equal(oidcSecondMount.api.getImportSession().url, 'https://example.com/oidc-pasta');
 	assert.equal(oidcSecondMount.api.getImportSession().text, 'OIDC Pasta');
 	assert.equal(readSessionImportClip(oidcSessionStorage), null);
+
+	// Scenario C: Guest opens clipped URL, closes modal without typing, and reloads -> does not reopen modal or replay link
+	const abandonedSessionStorage = makeMemoryStorage();
+	const localFetch = async (url: string, init?: RequestInit) => {
+		const method = (init?.method ?? 'GET').toUpperCase();
+		if (url.startsWith('/api/auth') && method === 'GET') {
+			return new Response(JSON.stringify({ authMode: 'local', user: null, capabilities: {} }), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}
+		if (url === '/api/auth' && method === 'POST') {
+			return new Response(
+				JSON.stringify({
+					user: {
+						id: 'u-2',
+						householdId: 'h-2',
+						name: 'Sam Cook',
+						email: 'sam@example.test',
+						emailVerified: true
+					},
+					state: null
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } }
+			);
+		}
+		if (url === '/api/state') {
+			return new Response(JSON.stringify({ state: null }), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json', etag: '"v1"' }
+			});
+		}
+		if (url === '/api/connections/chatgpt') {
+			return new Response(JSON.stringify({ host: null, accounts: [] }), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}
+		if (url === '/api/household') {
+			return new Response(JSON.stringify({ household: { id: 'h-2', name: 'Home', members: [] } }), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}
+		return new Response(JSON.stringify({ providers: [] }), {
+			status: 200,
+			headers: { 'Content-Type': 'application/json' }
+		});
+	};
+	const abandonedFirstMount = mountPage({
+		href: 'https://kitchen.example.test/?url=https%3A%2F%2Fexample.com%2Fabandoned&title=Abandoned',
+		authMode: 'local',
+		sessionStorage: abandonedSessionStorage,
+		fetchImpl: localFetch
+	});
+	await flushAsync();
+	assert.equal(abandonedFirstMount.api.getModal(), 'import');
+	assert.equal(readSessionImportClip(abandonedSessionStorage), null);
+	abandonedFirstMount.api.closeDialog();
+	assert.equal(abandonedFirstMount.api.getModal(), '');
+
+	const abandonedReloadMount = mountPage({
+		href: 'https://kitchen.example.test/',
+		authMode: 'local',
+		sessionStorage: abandonedSessionStorage,
+		fetchImpl: localFetch
+	});
+	await flushAsync();
+	assert.equal(abandonedReloadMount.api.getModal(), '');
+	assert.equal(abandonedReloadMount.api.getImportSession().url, '');
+
+	// Scenario D: Guest edits clipped URL/text before local sign-in -> sign-in resumes edited content
+	const editedSessionStorage = makeMemoryStorage();
+	const editedMount = mountPage({
+		href: 'https://kitchen.example.test/?url=https%3A%2F%2Fexample.com%2Foriginal&title=Original',
+		authMode: 'local',
+		sessionStorage: editedSessionStorage,
+		fetchImpl: localFetch
+	});
+	await flushAsync();
+	assert.equal(editedMount.api.getImportSession().url, 'https://example.com/original');
+	editedMount.api.setImportSession({
+		...editedMount.api.getImportSession(),
+		url: 'https://example.com/edited-pasta',
+		text: 'Make it extra garlicky'
+	});
+	await editedMount.api.captureImport(
+		{ url: 'https://example.com/edited-pasta', prompt: 'Make it extra garlicky' },
+		new AbortController().signal
+	);
+	assert.equal(editedMount.api.getModal(), 'auth');
+	editedMount.api.setCredentials('sam@example.test', 'correct-horse-battery');
+	await editedMount.api.authenticate();
+	await flushAsync();
+	assert.equal(editedMount.api.getModal(), 'import');
+	assert.equal(editedMount.api.getAutoStartImport(), true);
+	assert.equal(editedMount.api.getImportSession().url, 'https://example.com/edited-pasta');
+	assert.equal(editedMount.api.getImportSession().text, 'Make it extra garlicky');
+
+	// Scenario E: Guest closes clipped modal and signs in from Household -> resumes Household even if stale sessionStorage clip exists
+	const householdSessionStorage = makeMemoryStorage();
+	const householdMount = mountPage({
+		href: 'https://kitchen.example.test/?url=https%3A%2F%2Fexample.com%2Fabandoned-two&title=Abandoned',
+		authMode: 'local',
+		sessionStorage: householdSessionStorage,
+		fetchImpl: localFetch
+	});
+	await flushAsync();
+	householdMount.api.closeDialog();
+	persistSessionImportClip(householdSessionStorage, {
+		url: 'https://example.com/stale-clip',
+		text: 'Stale'
+	});
+	householdMount.api.setResumeDialog('household');
+	householdMount.api.openAuthentication();
+	householdMount.api.setCredentials('sam@example.test', 'correct-horse-battery');
+	await householdMount.api.authenticate();
+	await flushAsync();
+	assert.equal(householdMount.api.getModal(), 'household');
+	assert.equal(readSessionImportClip(householdSessionStorage), null);
+
+	// Scenario F: Host AI personal fallback, ai('capture'), and saveImportedRecipe all clear PENDING_IMPORT_CLIP_SESSION_KEY
+	const cleanupSessionStorage = makeMemoryStorage();
+	let recipeImportCalls = 0;
+	const cleanupMount = mountPage({
+		href: 'https://kitchen.example.test/',
+		authMode: 'local',
+		sessionStorage: cleanupSessionStorage,
+		fetchImpl: async (url, init) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url.startsWith('/api/auth') && method === 'GET') {
+				return new Response(
+					JSON.stringify({
+						authMode: 'local',
+						user: {
+							id: 'u-3',
+							householdId: 'h-3',
+							name: 'Taylor Chef',
+							email: 'taylor@example.test',
+							emailVerified: true
+						},
+						capabilities: {}
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (url === '/api/state') {
+				return new Response(
+					JSON.stringify({
+						state: {
+							preferences: {
+								provider: 'chatgpt',
+								chatgptAccountId: 'acct-1',
+								model: 'gpt-5',
+								usePersonalAI: false
+							}
+						}
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json', etag: '"v1"' } }
+				);
+			}
+			if (url === '/api/connections/chatgpt') {
+				return new Response(
+					JSON.stringify({
+						host: { model: 'gpt-5-mini' },
+						accounts: [{ id: 'acct-1', connected: true, planEnabled: true }]
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (url === '/api/recipe-import' && method === 'POST') {
+				recipeImportCalls += 1;
+				if (recipeImportCalls === 1) {
+					return new Response(
+						JSON.stringify({ code: 'host_ai_unavailable', error: 'Host AI quota reached' }),
+						{ status: 503, headers: { 'Content-Type': 'application/json' } }
+					);
+				}
+				return new Response(
+					JSON.stringify({
+						recipe: {
+							id: 'rec-fallback',
+							title: 'Fallback Pasta',
+							servings: 2,
+							time: 20,
+							ingredients: [{ name: 'pasta', quantity: 200, unit: 'g' }],
+							steps: ['Boil pasta.'],
+							tags: []
+						}
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (url === '/api/ai' && method === 'POST') {
+				return new Response(
+					JSON.stringify({
+						recipe: {
+							id: 'rec-ai',
+							title: 'AI Soup',
+							servings: 2,
+							time: 25,
+							ingredients: [{ name: 'tomato', quantity: 4, unit: '' }],
+							steps: ['Simmer tomatoes.'],
+							tags: []
+						}
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			return new Response(JSON.stringify({ providers: [] }), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}
+	});
+	await flushAsync();
+	persistSessionImportClip(cleanupSessionStorage, {
+		url: 'https://example.com/fallback-recipe',
+		text: 'Fallback'
+	});
+	const fallbackImported = await cleanupMount.api.captureImport(
+		{ url: 'https://example.com/fallback-recipe', prompt: '' },
+		new AbortController().signal
+	);
+	assert.ok(fallbackImported);
+	assert.equal(recipeImportCalls, 2);
+	assert.equal(
+		readSessionImportClip(cleanupSessionStorage),
+		null,
+		'Host AI personal fallback success should clear sessionStorage clip'
+	);
+
+	persistSessionImportClip(cleanupSessionStorage, {
+		url: 'https://example.com/ai-capture',
+		text: 'AI capture'
+	});
+	const aiCaptured = await cleanupMount.api.captureImport(
+		{ prompt: 'Make a quick tomato soup with basil' },
+		new AbortController().signal
+	);
+	assert.ok(aiCaptured);
+	assert.equal(
+		readSessionImportClip(cleanupSessionStorage),
+		null,
+		'ai("capture") success should clear sessionStorage clip'
+	);
+
+	persistSessionImportClip(cleanupSessionStorage, {
+		url: 'https://example.com/save-recipe',
+		text: 'Save'
+	});
+	cleanupMount.api.saveImportedRecipe({
+		id: 'rec-saved',
+		title: 'Saved Pasta',
+		servings: 2,
+		time: 15,
+		ingredients: [{ name: 'pasta', quantity: 200, unit: 'g' }],
+		steps: ['Cook pasta.'],
+		tags: []
+	});
+	assert.equal(
+		readSessionImportClip(cleanupSessionStorage),
+		null,
+		'saveImportedRecipe should clear sessionStorage clip'
+	);
+
+	// Scenario G: Proxy auth captureImport persists clip before full-page reload
+	const proxySessionStorage = makeMemoryStorage();
+	const proxyMount = mountPage({
+		href: 'https://kitchen.example.test/',
+		authMode: 'proxy',
+		sessionStorage: proxySessionStorage,
+		fetchImpl: async () =>
+			new Response(
+				JSON.stringify({
+					authMode: 'proxy',
+					user: null,
+					capabilities: {}
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } }
+			)
+	});
+	await flushAsync();
+	await proxyMount.api.captureImport(
+		{ url: 'https://example.com/proxy-soup', prompt: 'Proxy Soup' },
+		new AbortController().signal
+	);
+	assert.ok(proxyMount.getReloadCount() >= 1);
+	assert.deepEqual(readSessionImportClip(proxySessionStorage), {
+		url: 'https://example.com/proxy-soup',
+		text: 'Proxy Soup'
+	});
+
 	guestMount.dispose();
 	oidcFirstMount.dispose();
 	oidcSecondMount.dispose();
+	abandonedFirstMount.dispose();
+	abandonedReloadMount.dispose();
+	editedMount.dispose();
+	householdMount.dispose();
+	cleanupMount.dispose();
+	proxyMount.dispose();
 });

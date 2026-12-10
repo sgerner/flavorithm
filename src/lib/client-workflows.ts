@@ -1076,38 +1076,65 @@ export function resolveInitialResetToken(options: {
 
 export { clearSessionImportClip, PENDING_IMPORT_CLIP_SESSION_KEY };
 
+export const PENDING_IMPORT_CLIP_TTL_MS = 15 * 60 * 1000;
+
+type ImportClipReadStorage = Pick<Storage, 'getItem'> & Partial<Pick<Storage, 'removeItem'>>;
+
+function clearInvalidImportClip(sessionStorage: ImportClipReadStorage): void {
+	if (typeof sessionStorage.removeItem === 'function') {
+		clearSessionImportClip(sessionStorage as Pick<Storage, 'removeItem'>);
+	}
+}
+
 /** Store a pending external recipe clip in tab-scoped sessionStorage only (never localStorage). */
 export function persistSessionImportClip(
 	sessionStorage: Pick<Storage, 'setItem'> | null | undefined,
-	clip: IncomingImportClip
+	clip: IncomingImportClip,
+	now: number = Date.now()
 ): boolean {
 	if (!sessionStorage) return false;
 	const url = clip.url.trim();
 	const text = clip.text.trim().slice(0, MAX_IMPORT_TEXT_LENGTH);
 	if ((!url && !text) || url.length > MAX_IMPORT_URL_LENGTH) return false;
+	const savedAt = Number.isFinite(now) ? now : Date.now();
 	try {
-		sessionStorage.setItem(PENDING_IMPORT_CLIP_SESSION_KEY, JSON.stringify({ url, text }));
+		sessionStorage.setItem(PENDING_IMPORT_CLIP_SESSION_KEY, JSON.stringify({ url, text, savedAt }));
 		return true;
 	} catch {
 		return false;
 	}
 }
 
-/** Read a pending external recipe clip from tab-scoped sessionStorage if valid. */
+/** Read a pending external recipe clip from tab-scoped sessionStorage if valid and unexpired. */
 export function readSessionImportClip(
-	sessionStorage: Pick<Storage, 'getItem'> | null | undefined
+	sessionStorage: ImportClipReadStorage | null | undefined,
+	now: number = Date.now()
 ): IncomingImportClip | null {
 	if (!sessionStorage) return null;
 	try {
 		const raw = sessionStorage.getItem(PENDING_IMPORT_CLIP_SESSION_KEY);
 		if (!raw) return null;
-		const parsed = JSON.parse(raw) as { url?: unknown; text?: unknown };
+		const parsed = JSON.parse(raw) as { url?: unknown; text?: unknown; savedAt?: unknown };
+		const savedAt = typeof parsed?.savedAt === 'number' ? parsed.savedAt : Number.NaN;
+		const currentTime = Number.isFinite(now) ? now : Date.now();
+		if (
+			!Number.isFinite(savedAt) ||
+			savedAt > currentTime + PENDING_IMPORT_CLIP_TTL_MS ||
+			currentTime - savedAt > PENDING_IMPORT_CLIP_TTL_MS
+		) {
+			clearInvalidImportClip(sessionStorage);
+			return null;
+		}
 		const url = typeof parsed?.url === 'string' ? parsed.url.trim() : '';
 		const text =
 			typeof parsed?.text === 'string' ? parsed.text.trim().slice(0, MAX_IMPORT_TEXT_LENGTH) : '';
-		if ((!url && !text) || url.length > MAX_IMPORT_URL_LENGTH) return null;
+		if ((!url && !text) || url.length > MAX_IMPORT_URL_LENGTH) {
+			clearInvalidImportClip(sessionStorage);
+			return null;
+		}
 		return { url, text };
 	} catch {
+		clearInvalidImportClip(sessionStorage);
 		return null;
 	}
 }
@@ -1119,16 +1146,17 @@ export function readSessionImportClip(
 export function resolveInitialImportClip(options: {
 	searchParams: URLSearchParams;
 	sessionStorage?: ResetTokenSessionStorage | null;
+	now?: number;
 }): { clip: IncomingImportClip | null; fromQuery: boolean; hadQueryParams: boolean } {
 	const hadQueryParams = INCOMING_IMPORT_QUERY_PARAMS.some((param) =>
 		options.searchParams.has(param)
 	);
 	const incoming = hadQueryParams ? parseIncomingImportParams(options.searchParams) : null;
 	if (incoming) {
-		persistSessionImportClip(options.sessionStorage, incoming);
+		persistSessionImportClip(options.sessionStorage, incoming, options.now);
 		return { clip: incoming, fromQuery: true, hadQueryParams };
 	}
-	const stored = readSessionImportClip(options.sessionStorage);
+	const stored = readSessionImportClip(options.sessionStorage, options.now);
 	return { clip: stored, fromQuery: false, hadQueryParams };
 }
 

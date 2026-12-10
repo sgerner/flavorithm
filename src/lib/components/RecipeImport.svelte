@@ -484,6 +484,7 @@
 		pendingOpenSavedRecipeId = null;
 		if (!hasUnappliedInput()) {
 			confirmingAction = null;
+			clearPendingClip();
 			close?.();
 			return;
 		}
@@ -1069,6 +1070,7 @@
 				targetSession.photo = photo;
 				targetSession.photoName = file.name || 'recipe-photo.jpg';
 				delete targetSession.skipPhotoCover;
+				clearPendingClip();
 			}
 		} catch (e) {
 			if (
@@ -1124,6 +1126,7 @@
 		if (dropped.url) {
 			stopVoice?.();
 			session.url = dropped.url;
+			clearPendingClip();
 			dropUrlError = '';
 			error = '';
 			captureSubmitted = false;
@@ -1144,6 +1147,7 @@
 			if (!linkError) {
 				stopVoice?.();
 				session.url = trimmedText;
+				clearPendingClip();
 				dropUrlError = '';
 				error = '';
 				captureSubmitted = false;
@@ -1160,6 +1164,7 @@
 			stopVoice?.();
 			error = '';
 			session.text = [session.text, text].filter(Boolean).join('\n').slice(0, 20_000);
+			clearPendingClip();
 		}
 	}
 	async function prepare(event: SubmitEvent) {
@@ -1574,6 +1579,7 @@
 						spellcheck="false"
 						bind:value={session.url}
 						oninput={() => {
+							clearPendingClip();
 							onedit?.();
 							dropUrlError = '';
 							if (error) error = '';
@@ -1620,6 +1626,7 @@
 					<textarea
 						bind:value={session.text}
 						oninput={() => {
+							clearPendingClip();
 							onedit?.();
 							if (error) error = '';
 						}}
@@ -1641,6 +1648,7 @@
 						value={session.adjustments ?? ''}
 						oninput={(e) => {
 							session.adjustments = e.currentTarget.value;
+							clearPendingClip();
 							onedit?.();
 							if (error) error = '';
 						}}
@@ -1699,6 +1707,7 @@
 							session.photo = '';
 							session.photoName = '';
 							delete session.skipPhotoCover;
+							clearPendingClip();
 						}}><X size={18} /></button
 					>
 				</div>{/if}
