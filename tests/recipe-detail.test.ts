@@ -30,6 +30,7 @@ import {
 	MAX_RECIPE_SERVINGS,
 	MIN_RECIPE_SERVINGS,
 	NUTRITION_COMPARISON_ROWS,
+	SERVING_MULTIPLIERS,
 	applyRecipeRating,
 	bookmarkLabel,
 	clampServings,
@@ -49,6 +50,7 @@ import {
 	resolveServingsFallback,
 	scaleIngredientQuantity,
 	scaleNutritionValue,
+	scaleServingsByMultiplier,
 	starRatingLabel,
 	stepServings,
 	toggleRecipeRating
@@ -101,20 +103,28 @@ function samplePreferences(overrides: Partial<Preferences> = {}): Preferences {
 	};
 }
 
-test('serving steppers clamp between 1 and MAX_SERVINGS and fall back cleanly on blank or fractional input', () => {
+test('serving steppers clamp between 0.25 and MAX_SERVINGS and preserve fractional values', () => {
+	assert.equal(MIN_RECIPE_SERVINGS, 0.25);
 	assert.equal(MAX_RECIPE_SERVINGS, MAX_SERVINGS);
+	assert.deepEqual(SERVING_MULTIPLIERS, [0.5, 1, 1.5, 2]);
+	assert.equal(isValidServings(0.25), true);
+	assert.equal(isValidServings(0.5), true);
 	assert.equal(isValidServings(1), true);
+	assert.equal(isValidServings(1.5), true);
+	assert.equal(isValidServings(2.5), true);
 	assert.equal(isValidServings(24), true);
 	assert.equal(isValidServings(25), true);
 	assert.equal(isValidServings(MAX_SERVINGS), true);
 	assert.equal(isValidServings(0), false);
+	assert.equal(isValidServings(-1), false);
+	assert.equal(isValidServings(0.24), false);
 	assert.equal(isValidServings(MAX_SERVINGS + 1), false);
-	assert.equal(isValidServings(2.5), false);
 	assert.equal(isValidServings(null), false);
 	assert.equal(isValidServings(undefined), false);
 	assert.equal(isValidServings(Number.NaN), false);
+	assert.equal(isValidServings(Number.POSITIVE_INFINITY), false);
 
-	assert.equal(stepServings(MIN_RECIPE_SERVINGS, -1, 4), 1);
+	assert.equal(stepServings(MIN_RECIPE_SERVINGS, -1, 4), 0.25);
 	assert.equal(stepServings(MAX_RECIPE_SERVINGS, 1, 4), MAX_SERVINGS);
 	assert.equal(stepServings(4, 1, 4), 5);
 	assert.equal(stepServings(4, -1, 4), 3);
@@ -122,15 +132,34 @@ test('serving steppers clamp between 1 and MAX_SERVINGS and fall back cleanly on
 	// Blank input falls back to lastValidServings
 	assert.equal(stepServings(null, 1, 4), 5);
 	assert.equal(stepServings(undefined, -1, 4), 3);
-	assert.equal(stepServings(null, -1, 1), 1);
+	assert.equal(stepServings(null, -1, 1), 0.25);
 	assert.equal(stepServings(undefined, 1, MAX_SERVINGS), MAX_SERVINGS);
 
-	// Out-of-range and fractional input clamp into 1..MAX_SERVINGS
+	// Fractional values increment/decrement without snapping to whole numbers
+	assert.equal(stepServings(1.5, 1, 2), 2.5);
+	assert.equal(stepServings(1.5, -1, 2), 0.5);
+	assert.equal(stepServings(0.5, -1, 2), 0.25);
+	assert.equal(stepServings(2.4, 1, 2), 3.4);
+	assert.equal(stepServings(2.4, -1, 2), 1.4);
+
+	// Out-of-range values clamp into MIN_RECIPE_SERVINGS..MAX_SERVINGS
 	assert.equal(stepServings(0, 1, 2), 1);
 	assert.equal(stepServings(MAX_SERVINGS + 50, -1, 2), MAX_SERVINGS);
-	assert.equal(stepServings(2.4, 1, 2), 3);
-	assert.equal(stepServings(2.4, -1, 2), 2);
-	assert.equal(clampServings(Number.NaN), 1);
+	assert.equal(clampServings(Number.NaN), 0.25);
+	assert.equal(clampServings(0.1), 0.25);
+	assert.equal(clampServings(1.555), 1.56);
+	assert.equal(clampServings(1.554), 1.55);
+	assert.equal(clampServings(MAX_SERVINGS + 10), MAX_SERVINGS);
+
+	// Multiplier presets scale odd, single, and boundary yields cleanly
+	assert.equal(scaleServingsByMultiplier(1, 0.5), 0.5);
+	assert.equal(scaleServingsByMultiplier(3, 0.5), 1.5);
+	assert.equal(scaleServingsByMultiplier(3, 1.5), 4.5);
+	assert.equal(scaleServingsByMultiplier(2, 2), 4);
+	assert.equal(scaleServingsByMultiplier(0.25, 0.5), 0.25);
+	assert.equal(scaleServingsByMultiplier(MAX_SERVINGS, 2), MAX_SERVINGS);
+	assert.equal(scaleServingsByMultiplier(3, 0), 3);
+	assert.equal(scaleServingsByMultiplier(3, Number.NaN), 3);
 });
 
 test('transient blank servings keep scaled ingredients and nutrition stable via lastValidServings', () => {
@@ -183,6 +212,13 @@ test('nutrition multiplier and labels scale for serving, scaled, and whole-recip
 	assert.equal(nutritionAmountHeading('scaled', 1), 'Amount per 1 serving');
 	assert.equal(nutritionAmountHeading('scaled', 5), 'Amount per 5 servings');
 	assert.equal(nutritionAmountHeading('recipe', 5), 'Amount per recipe');
+
+	// Fractional scaled servings scale nutrition and labels accurately
+	assert.equal(nutritionMultiplierFor('scaled', 3, 1.5), 1.5);
+	assert.equal(scaleNutritionValue(recipe.nutrition.calories, 1.5), 630);
+	assert.equal(scaleNutritionValue(recipe.nutrition.calories, 0.5), 210);
+	assert.equal(nutritionServingSizeLabel('scaled', 1.5), '1.5 servings');
+	assert.equal(nutritionAmountHeading('scaled', 0.5), 'Amount per 0.5 servings');
 });
 
 test('tab, bookmark, and rating radiogroup helpers support ARIA labels and keyboard navigation', () => {
@@ -834,4 +870,67 @@ test('RecipeDetail renders per-recipe cook count, last-cooked date, and recent c
 	}).body;
 	assert.match(cookedHtml, /class="detail-cook-history"[\s\S]*?Cooked 3 times · Last cooked/);
 	assert.match(cookedHtml, /class="detail-recent-cooks"[\s\S]*?Recent: Dec 4, Nov 20/);
+});
+
+test('RecipeDetail renders decimal servings input, multiplier presets, and keeps actions enabled for fractional servings', () => {
+	const componentAllowlist = {
+		...createPageModulePreset({}, { mode: 'server' }),
+		'#lib/components/ModalDialog.svelte': componentModule(
+			loadSvelteServerComponent(
+				compileSvelteServer(
+					readRepoFile('src/lib/components/ModalDialog.svelte'),
+					'ModalDialog.svelte'
+				),
+				{
+					...createPageModulePreset({}, { mode: 'server' }),
+					'#lib/components/DialogCloseButton.svelte': noopComponentModule
+				},
+				{},
+				'ModalDialog.svelte'
+			)
+		),
+		'#lib/components/StatusRegion.svelte': noopComponentModule,
+		'#lib/components/ToggleButton.svelte': noopComponentModule
+	};
+	const RecipeDetailServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/RecipeDetail.svelte'),
+			'RecipeDetail.svelte'
+		),
+		componentAllowlist,
+		{},
+		'RecipeDetail.svelte'
+	);
+
+	const html = render(RecipeDetailServer, {
+		props: {
+			recipe: sampleRecipe({ servings: 3 }),
+			initialServings: 1.5,
+			hasCustomServings: true,
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {},
+			busy: false
+		}
+	}).body;
+
+	assert.match(html, /inputmode="decimal"/);
+	assert.match(html, /min="0\.25"/);
+	assert.match(html, /step="any"/);
+	assert.match(html, /0\.25–10,000 servings or pick a multiplier/);
+	assert.match(html, /aria-pressed="true"[^>]*aria-label="Scale recipe by 0\.5×"[^>]*>0\.5×/);
+	assert.match(html, /aria-pressed="false"[^>]*aria-label="Scale recipe by 1×"[^>]*>1×/);
+	assert.match(html, /aria-pressed="false"[^>]*aria-label="Scale recipe by 1\.5×"[^>]*>1\.5×/);
+	assert.match(html, /aria-pressed="false"[^>]*aria-label="Scale recipe by 2×"[^>]*>2×/);
+	assert.doesNotMatch(html, /class="error"[^>]*role="alert"/);
+	assert.doesNotMatch(
+		html,
+		/<button[^>]*disabled[^>]*>[\s\S]*?(?:Mark cooked|Plan a meal|Shopping list|Share|Duplicate)/
+	);
 });

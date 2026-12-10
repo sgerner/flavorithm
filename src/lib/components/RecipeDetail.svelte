@@ -20,8 +20,10 @@
 	import { evaluateRecipeConflicts, normalizeDiet, parseAllergies } from '#lib/discovery.ts';
 	import { fadeMotion, revealMotion } from '#lib/motion.ts';
 	import {
+		MIN_RECIPE_SERVINGS,
 		NUTRITION_COMPARISON_ROWS,
 		RATING_STARS,
+		SERVING_MULTIPLIERS,
 		bookmarkLabel,
 		cleanRecipeSourceName,
 		formatNutritionDelta,
@@ -42,6 +44,7 @@
 		resolveServingsFallback,
 		safeRecipeSourceUrl,
 		scaleNutritionValue,
+		scaleServingsByMultiplier,
 		starRatingLabel,
 		stepServings,
 		toggleRecipeRating,
@@ -235,6 +238,17 @@
 		servingCount = next;
 		lastValidServings = next;
 		customServingsTouched = true;
+	}
+
+	function applyMultiplier(multiplier: number) {
+		const next = scaleServingsByMultiplier(recipe.servings, multiplier);
+		servingCount = next;
+		lastValidServings = next;
+		customServingsTouched = true;
+	}
+
+	function isMultiplierActive(multiplier: number): boolean {
+		return validServings && servingCount === scaleServingsByMultiplier(recipe.servings, multiplier);
 	}
 
 	export function getSessionSnapshot() {
@@ -600,8 +614,8 @@
 			<button class="text-button recipe-manage-button" onclick={remove}>Delete</button>
 		</div>
 		<p class="field-help" id="servings-help">
-			Enter 1–{MAX_SERVINGS.toLocaleString('en-US')} whole servings to scale ingredients, cook, plan,
-			shop, share, or duplicate.
+			Enter {MIN_RECIPE_SERVINGS}–{MAX_SERVINGS.toLocaleString('en-US')} servings or pick a multiplier
+			to scale ingredients, cook, plan, shop, share, or duplicate.
 		</p>
 		{#if servingsError}<p class="error" id={servingsAria.errorId} role="alert">
 				{servingsError}
@@ -657,24 +671,37 @@
 				<div>
 					<div class="section-line">
 						<h3>Ingredients</h3>
-						<div class="servings" role="group" aria-label="Adjust servings">
-							<label for={servingsAria.id}>Servings</label><button
-								type="button"
-								aria-label="Decrease servings"
-								onclick={() => adjustServings(-1)}>-</button
-							><input
-								type="number"
-								inputmode="numeric"
-								min="1"
-								max={MAX_SERVINGS}
-								step="1"
-								bind:value={servingCount}
-								{...servingsAria.props}
-							/><button
-								type="button"
-								aria-label="Increase servings"
-								onclick={() => adjustServings(1)}>+</button
-							>
+						<div class="servings-controls">
+							<div class="servings" role="group" aria-label="Adjust servings">
+								<label for={servingsAria.id}>Servings</label><button
+									type="button"
+									aria-label="Decrease servings"
+									onclick={() => adjustServings(-1)}>-</button
+								><input
+									type="number"
+									inputmode="decimal"
+									min={MIN_RECIPE_SERVINGS}
+									max={MAX_SERVINGS}
+									step="any"
+									bind:value={servingCount}
+									{...servingsAria.props}
+								/><button
+									type="button"
+									aria-label="Increase servings"
+									onclick={() => adjustServings(1)}>+</button
+								>
+							</div>
+							<div class="servings-multipliers" role="group" aria-label="Servings multipliers">
+								{#each SERVING_MULTIPLIERS as multiplier}{@const active =
+										isMultiplierActive(multiplier)}<button
+										type="button"
+										class="servings-multiplier-button"
+										class:active
+										aria-pressed={active}
+										aria-label={`Scale recipe by ${multiplier}×`}
+										onclick={() => applyMultiplier(multiplier)}>{multiplier}×</button
+									>{/each}
+							</div>
 						</div>
 					</div>
 					{#each groupRecipeIngredients(recipe.ingredients) as group}
@@ -1053,6 +1080,40 @@
 		padding-inline: 12px;
 		white-space: nowrap;
 	}
+	.servings-controls {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-end;
+		gap: 6px;
+	}
+	.servings-multipliers {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: flex-end;
+		gap: 6px;
+	}
+	.servings-multiplier-button {
+		min-width: 44px;
+		min-height: 36px;
+		padding: 4px 10px;
+		border: 1px solid var(--control-border);
+		background: var(--surface);
+		color: var(--ink);
+		font-size: 13px;
+		font-weight: 500;
+		line-height: 1;
+		font-variant-numeric: tabular-nums;
+	}
+	.servings-multiplier-button:hover {
+		background: var(--wash);
+	}
+	.servings-multiplier-button.active {
+		background: var(--chip-active-bg);
+		color: var(--ink);
+		border: 2px solid var(--chip-active-border);
+		font-weight: 700;
+		padding: 3px 9px;
+	}
 	.servings input {
 		width: 76px;
 	}
@@ -1154,6 +1215,12 @@
 		flex: 0 0 auto;
 	}
 	@media (max-width: 650px) {
+		.servings-controls {
+			align-items: flex-start;
+		}
+		.servings-multipliers {
+			justify-content: flex-start;
+		}
 		.nutrition-diff-row {
 			display: flex;
 			flex-wrap: wrap;
@@ -1233,6 +1300,9 @@
 		.detail-tag-search-row input {
 			min-height: 44px;
 			font-size: 16px;
+		}
+		.servings-multiplier-button {
+			min-height: 44px;
 		}
 	}
 	@media (forced-colors: active) {

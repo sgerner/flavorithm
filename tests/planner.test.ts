@@ -9754,7 +9754,7 @@ test('calendar openCookDialog unlocks #cook-servings, updates meal.servings befo
 		api.cookingServings = 0;
 		await api.markMealCooked();
 		assert.equal(api.formSubmitted, true);
-		assert.match(api.cookingServingsError, /1 to 10,000/);
+		assert.match(api.cookingServingsError, /0\.25 to 10,000/);
 		assert.equal(focusedInvalid, 1);
 		assert.equal(api.modal, 'cookMeal');
 

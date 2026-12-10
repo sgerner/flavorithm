@@ -6,6 +6,7 @@ import {
 	isValidServings,
 	MAX_RECIPE_SOURCE_NAME_LENGTH,
 	MAX_SERVINGS,
+	MIN_SERVINGS,
 	isValidNutrition,
 	recipeDetailTimeBadges,
 	recipeHandsOnTime
@@ -57,8 +58,9 @@ export function formatNutritionDelta(current: number, estimated: number, unit = 
 	return `${diff > 0 ? '+' : ''}${diff}${unit}`;
 }
 
-export const MIN_RECIPE_SERVINGS = 1;
+export const MIN_RECIPE_SERVINGS = MIN_SERVINGS;
 export const MAX_RECIPE_SERVINGS = MAX_SERVINGS;
+export const SERVING_MULTIPLIERS = [0.5, 1, 1.5, 2] as const;
 
 export const RECIPE_TABS = ['recipe', 'nutrition'] as const;
 export type RecipeTab = (typeof RECIPE_TABS)[number];
@@ -69,7 +71,17 @@ export const RATING_STARS = [1, 2, 3, 4, 5] as const;
 
 export function clampServings(value: number): number {
 	if (!Number.isFinite(value)) return MIN_RECIPE_SERVINGS;
-	return Math.min(MAX_RECIPE_SERVINGS, Math.max(MIN_RECIPE_SERVINGS, Math.round(value)));
+	const rounded = Math.round(value * 100) / 100;
+	return Math.min(MAX_RECIPE_SERVINGS, Math.max(MIN_RECIPE_SERVINGS, rounded));
+}
+
+export function scaleServingsByMultiplier(recipeServings: number, multiplier: number): number {
+	const baseline =
+		Number.isFinite(recipeServings) && recipeServings > 0 ? recipeServings : MIN_RECIPE_SERVINGS;
+	if (!Number.isFinite(multiplier) || multiplier <= 0) {
+		return clampServings(baseline);
+	}
+	return clampServings(baseline * multiplier);
 }
 
 export function resolveServingsFallback(
@@ -102,10 +114,6 @@ export function stepServings(
 		return clampServings(current + delta);
 	}
 	if (typeof current === 'number' && Number.isFinite(current)) {
-		if (!Number.isInteger(current)) {
-			const base = delta > 0 ? Math.floor(current) : Math.ceil(current);
-			return clampServings(base + delta);
-		}
 		return clampServings(current + delta);
 	}
 	return clampServings(lastValidServings + delta);

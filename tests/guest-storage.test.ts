@@ -399,7 +399,7 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 	assert.equal(sanitized.recipes[0].title, 'Untitled recipe');
 	assert.equal(sanitized.recipes[0].image, '');
 	assert.equal(sanitized.recipes[0].time, 0);
-	assert.equal(sanitized.recipes[0].servings, 1);
+	assert.equal(sanitized.recipes[0].servings, 0.25);
 	assert.equal(sanitized.recipes[0].nutrition.calories, 0);
 	assert.equal(sanitized.recipes[0].nutrition.fat, 0);
 	assert.equal(sanitized.recipes[0].nutrition.sodium, 1_000_000);
@@ -792,7 +792,7 @@ test('sanitizeKitchenState preserves and clamps optional integer prepTime and co
 	assert.equal(combinedOverflow.time, 100_000);
 });
 
-test('sanitizeKitchenState enforces integer servings, trims blank pantry categories, and canonicalizes ratings key order', () => {
+test('sanitizeKitchenState preserves fractional servings, trims blank pantry categories, and canonicalizes ratings key order', () => {
 	const raw = createInitialState();
 	raw.recipes[0] = { ...raw.recipes[0], servings: 2.6, provenance: 'manual' };
 	raw.meals[0] = { ...raw.meals[0], servings: 3.4 };
@@ -812,11 +812,9 @@ test('sanitizeKitchenState enforces integer servings, trims blank pantry categor
 	const sanitizedA = sanitizeKitchenState(stateA);
 	const sanitizedB = sanitizeKitchenState(stateB);
 
-	assert.equal(sanitizedA.recipes[0].servings, 3);
-	assert.equal(Number.isInteger(sanitizedA.recipes[0].servings), true);
+	assert.equal(sanitizedA.recipes[0].servings, 2.6);
 	assert.equal(sanitizedA.recipes[0].provenance, 'manual');
-	assert.equal(sanitizedA.meals[0].servings, 3);
-	assert.equal(Number.isInteger(sanitizedA.meals[0].servings), true);
+	assert.equal(sanitizedA.meals[0].servings, 3.4);
 	const salt = sanitizedA.pantry.find((item) => item.id === 'whitespace-category');
 	assert.equal(salt?.unit, 'piece');
 	assert.equal(salt?.category, 'Pantry');
@@ -830,18 +828,36 @@ test('sanitizeKitchenState enforces integer servings, trims blank pantry categor
 		...fractionalRecipeServings.recipes[0]!,
 		servings: 2.5
 	};
-	assert.equal(validateAppState(fractionalRecipeServings), null);
-	assert.equal(isKitchenState(fractionalRecipeServings), false);
-	assert.equal(isStrictlyNormalizedKitchenState(fractionalRecipeServings), false);
+	assert.ok(validateAppState(fractionalRecipeServings));
+	assert.equal(isKitchenState(fractionalRecipeServings), true);
+	assert.equal(isStrictlyNormalizedKitchenState(fractionalRecipeServings), true);
+
+	const outOfRangeRecipeServings = structuredClone(sanitizedA);
+	outOfRangeRecipeServings.recipes[0] = {
+		...outOfRangeRecipeServings.recipes[0]!,
+		servings: 0.1
+	};
+	assert.equal(validateAppState(outOfRangeRecipeServings), null);
+	assert.equal(isKitchenState(outOfRangeRecipeServings), false);
+	assert.equal(isStrictlyNormalizedKitchenState(outOfRangeRecipeServings), false);
 
 	const fractionalMealServings = structuredClone(sanitizedA);
 	fractionalMealServings.meals[0] = {
 		...fractionalMealServings.meals[0]!,
 		servings: 1.5
 	};
-	assert.equal(validateAppState(fractionalMealServings), null);
-	assert.equal(isKitchenState(fractionalMealServings), false);
-	assert.equal(isStrictlyNormalizedKitchenState(fractionalMealServings), false);
+	assert.ok(validateAppState(fractionalMealServings));
+	assert.equal(isKitchenState(fractionalMealServings), true);
+	assert.equal(isStrictlyNormalizedKitchenState(fractionalMealServings), true);
+
+	const outOfRangeMealServings = structuredClone(sanitizedA);
+	outOfRangeMealServings.meals[0] = {
+		...outOfRangeMealServings.meals[0]!,
+		servings: 0.2
+	};
+	assert.equal(validateAppState(outOfRangeMealServings), null);
+	assert.equal(isKitchenState(outOfRangeMealServings), false);
+	assert.equal(isStrictlyNormalizedKitchenState(outOfRangeMealServings), false);
 });
 
 test('sanitizeKitchenState preserves valid sourceName and public HTTPS source URLs while clamping or omitting invalid values', () => {
