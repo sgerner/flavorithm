@@ -914,6 +914,133 @@ test('readCoversForState and restoreVerifiedCover preserve verbatim SHA-256 JPEG
 	);
 });
 
+test('readCoversForState batches multi-cover SQLite reads, preserves household scoping and deduplication, and handles edge cases', async () => {
+	const { user: primary } = await backend.registerUser(
+		'Batch Cover Owner',
+		'batch-cover-owner@example.com',
+		'secure batch cover password'
+	);
+	const { user: other } = await backend.registerUser(
+		'Other Batch Cover Owner',
+		'other-batch-cover-owner@example.com',
+		'secure other batch cover password'
+	);
+
+	const jpegA = await sharp({
+		create: { width: 40, height: 30, channels: 3, background: '#a14d2e' }
+	})
+		.jpeg()
+		.toBuffer();
+	const jpegB = await sharp({
+		create: { width: 30, height: 40, channels: 3, background: '#2e6f5e' }
+	})
+		.jpeg()
+		.toBuffer();
+	const jpegUnreferenced = await sharp({
+		create: { width: 20, height: 20, channels: 3, background: '#4a4a8a' }
+	})
+		.jpeg()
+		.toBuffer();
+	const jpegOther = await sharp({
+		create: { width: 24, height: 24, channels: 3, background: '#8a6f2e' }
+	})
+		.jpeg()
+		.toBuffer();
+
+	const pathA = await storeCover(primary.householdId, jpegA, primary.id);
+	const pathB = await storeCover(primary.householdId, jpegB, primary.id);
+	const pathUnreferenced = await storeCover(primary.householdId, jpegUnreferenced, primary.id);
+	const pathOther = await storeCover(other.householdId, jpegOther, other.id);
+
+	const idA = pathA.split('/').at(-1)!;
+	const idB = pathB.split('/').at(-1)!;
+	const idUnreferenced = pathUnreferenced.split('/').at(-1)!;
+	const idOther = pathOther.split('/').at(-1)!;
+	const idMissing = 'a'.repeat(64);
+	const idEmpty = '0'.repeat(64);
+	const idOversized = '1'.repeat(64);
+
+	const expectedBase64A = Buffer.from(readCover(primary.householdId, idA)!).toString('base64');
+	const expectedBase64B = Buffer.from(readCover(primary.householdId, idB)!).toString('base64');
+
+	// Insert synthetic empty and oversized blobs to verify size guards.
+	const db = backend.getDatabase();
+	const now = Date.now();
+	db.prepare(
+		'INSERT INTO recipe_covers (household_id, id, bytes, created_at) VALUES (?, ?, ?, ?)'
+	).run(primary.householdId, idEmpty, new Uint8Array(0), now);
+	db.prepare(
+		'INSERT INTO recipe_covers (household_id, id, bytes, created_at) VALUES (?, ?, ?, ?)'
+	).run(primary.householdId, idOversized, new Uint8Array(MAX_COVER_BYTES + 1), now);
+
+	let coverQueries = 0;
+	const origPrepare = db.prepare.bind(db);
+	db.prepare = ((sql: string) => {
+		if (sql.includes('recipe_covers')) coverQueries += 1;
+		return origPrepare(sql);
+	}) as typeof db.prepare;
+
+	try {
+		// Null, undefined, empty, and non-cover states should return {} without querying SQLite.
+		assert.deepEqual(readCoversForState(primary.householdId, null), {});
+		assert.deepEqual(readCoversForState(primary.householdId, undefined), {});
+		assert.deepEqual(readCoversForState(primary.householdId, { recipes: [] }), {});
+		assert.deepEqual(
+			readCoversForState(primary.householdId, {
+				recipes: [
+					{ image: '' },
+					{ image: '/other.svg' },
+					{ image: '/api/recipe-covers/not-a-valid-hash' }
+				] as never
+			}),
+			{}
+		);
+		assert.equal(coverQueries, 0);
+
+		// Multi-cover state with duplicates, missing, other-household, empty, and oversized covers
+		// executes a single batched query and returns identical base64 strings.
+		const multiState = {
+			recipes: [
+				{ image: pathA },
+				{ image: pathB },
+				{ image: pathA }, // duplicate
+				{ image: `/api/recipe-covers/${idMissing}` },
+				{ image: pathOther }, // other household
+				{ image: `/api/recipe-covers/${idEmpty}` },
+				{ image: `/api/recipe-covers/${idOversized}` },
+				{ image: '/other.svg' }
+			]
+		} as never;
+
+		const exported = readCoversForState(primary.householdId, multiState);
+		assert.equal(coverQueries, 1);
+		assert.deepEqual(Object.keys(exported).sort(), [idA, idB].sort());
+		assert.equal(exported[idA], expectedBase64A);
+		assert.equal(exported[idB], expectedBase64B);
+		assert.equal(exported[idUnreferenced], undefined);
+		assert.equal(exported[idOther], undefined);
+		assert.equal(exported[idMissing], undefined);
+		assert.equal(exported[idEmpty], undefined);
+		assert.equal(exported[idOversized], undefined);
+
+		// Synthetic state with >500 unique cover IDs chunks into multiple batched queries.
+		coverQueries = 0;
+		const syntheticRecipes = Array.from({ length: 501 }, (_, idx) => ({
+			image: `/api/recipe-covers/${(idx + 1).toString(16).padStart(64, '0')}`
+		}));
+		syntheticRecipes[0] = { image: pathA };
+		syntheticRecipes[500] = { image: pathB };
+		const chunked = readCoversForState(primary.householdId, {
+			recipes: syntheticRecipes
+		} as never);
+		assert.equal(coverQueries, 2);
+		assert.equal(chunked[idA], expectedBase64A);
+		assert.equal(chunked[idB], expectedBase64B);
+	} finally {
+		db.prepare = origPrepare;
+	}
+});
+
 test('recipeCover resolves cached cover bytes as a base64 JPEG data URL before SVG fallback', async () => {
 	clearMemoryCoverCacheForTests();
 	try {
