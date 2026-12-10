@@ -9342,6 +9342,14 @@
 		void scrollCalendarToDate(dateKey(now), true);
 		announcePlannerWeek();
 	}
+	function jumpToDate(targetDate: string, now: Date = new Date()) {
+		if (!weekStartForDate(targetDate)) return;
+		if (weekServingsOpen) closeWeekServingsPicker();
+		weekOffset = weekOffsetForDate(targetDate, now);
+		syncShoppingRangeToVisibleWeek(now);
+		void scrollCalendarToDate(targetDate, true);
+		announcePlannerWeek();
+	}
 	function readVisibleCalendarDate(): string | undefined {
 		if (
 			page !== 'planner' ||
@@ -15332,6 +15340,20 @@
 								aria-current={weekOffset === 0 ? 'date' : undefined}
 								onclick={showCurrentWeek}>This week</button
 							>
+							<input
+								type="date"
+								class="calendar-date-jump"
+								aria-label="Jump to date"
+								value={visibleWeekStart}
+								onchange={(event) => {
+									const nextDate = event.currentTarget.value;
+									if (!weekStartForDate(nextDate)) {
+										event.currentTarget.value = visibleWeekStart;
+										return;
+									}
+									jumpToDate(nextDate);
+								}}
+							/>
 						</div>
 						<span class="calendar-shop-actions">
 							<button

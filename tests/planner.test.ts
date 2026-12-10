@@ -168,6 +168,7 @@ function injectPlannerHook(svelteSource: string): string {
 		saveMealChanges,
 		stepWeek,
 		showCurrentWeek,
+		jumpToDate,
 		navigate,
 		clearHouseholdViewState,
 		recordCalendarScroll,
@@ -671,6 +672,7 @@ type PlannerHarnessApi = {
 	saveMealChanges: (event?: SubmitEvent) => Promise<void>;
 	stepWeek: (delta: number, now?: Date) => void;
 	showCurrentWeek: (nowOrEvent?: Date | Event) => void;
+	jumpToDate: (targetDate: string, now?: Date) => void;
 	navigate: (id: string) => void;
 	clearHouseholdViewState: (preserveSelected?: boolean) => void;
 	recordCalendarScroll: () => void;
@@ -7033,6 +7035,114 @@ test('This week button SSR renders aria-current="date" and active class only whe
 	}).html;
 	assert.doesNotMatch(nextHtml, /aria-current="date"/);
 	assert.match(nextHtml, /<button[^>]*class="text-button"[^>]*>This week<\/button>/);
+});
+
+test('jumpToDate navigates across future, past, and current weeks, ignores invalid input, syncs shopping range, and scrolls mobile viewports', async () => {
+	const flushEffects = () => new Promise<void>((resolve) => setImmediate(resolve));
+	const harness = createReactivePlanner({ mobileViewport: true });
+	try {
+		const { api } = harness;
+		api.kitchen = dataMod.createNewUserState();
+		api.page = 'planner';
+		await svelte.tick();
+
+		const today = new Date();
+		const thisWeekDates = api.week.map((day) => api.dateKey(day));
+		const thisMonday = thisWeekDates[0];
+		const thisThursday = thisWeekDates[3];
+
+		// Compute target dates relative to the current week so the test is deterministic on any date.
+		const addDays = (iso: string, days: number) => {
+			const d = new Date(`${iso}T12:00:00`);
+			d.setDate(d.getDate() + days);
+			return api.dateKey(d);
+		};
+		const futureWednesday = addDays(thisMonday, 21 + 2); // +3 weeks, Wednesday
+		const futureMonday = addDays(thisMonday, 21);
+		const futureSunday = addDays(thisMonday, 21 + 6);
+		const pastFriday = addDays(thisMonday, -14 + 4); // -2 weeks, Friday
+		const pastMonday = addDays(thisMonday, -14);
+
+		// Open week servings picker to verify jumpToDate closes it.
+		api.toggleWeekServingsPicker();
+		assert.equal(api.weekServingsOpen, true);
+
+		// 1. Jump to a mid-week date 3 weeks in the future: aligns to Monday, closes servings picker, syncs shopping range, scrolls mobile to Wednesday.
+		const futureWeekDates = Array.from({ length: 7 }, (_, i) => addDays(futureMonday, i));
+		const futureGrid = createMockMobileCalendarGrid(futureWeekDates, 0);
+		api.setCalendarGridForTest(futureGrid);
+
+		api.jumpToDate(futureWednesday, today);
+		assert.equal(api.weekOffset, 3);
+		assert.equal(api.weekServingsOpen, false);
+		assert.equal(api.dateKey(api.week[0]), futureMonday);
+		assert.equal(api.shoppingRangeStart, futureMonday);
+		assert.equal(api.shoppingRangeEnd, futureSunday);
+		assert.equal(api.shoppingRangePreset, 'visibleWeek');
+		await flushEffects();
+		// Wednesday is index 2 -> 2 * 348 = 696px
+		assert.equal(futureGrid.scrollLeft, 2 * 348);
+
+		// 2. Empty, partial, and invalid date inputs leave weekOffset and shopping range unchanged.
+		for (const bad of ['', '   ', '2026-12', '2026-02-30', 'not-a-date']) {
+			api.jumpToDate(bad, today);
+			assert.equal(api.weekOffset, 3);
+			assert.equal(api.shoppingRangeStart, futureMonday);
+			assert.equal(api.shoppingRangeEnd, futureSunday);
+		}
+
+		// 3. Jump to a past mid-week date (-2 weeks, Friday): aligns to past Monday, clamps past shopping preset to today, scrolls mobile to Friday.
+		const pastWeekDates = Array.from({ length: 7 }, (_, i) => addDays(pastMonday, i));
+		const pastGrid = createMockMobileCalendarGrid(pastWeekDates, 0);
+		api.setCalendarGridForTest(pastGrid);
+
+		const todayKey = api.dateKey(today);
+		api.jumpToDate(pastFriday, today);
+		assert.equal(api.weekOffset, -2);
+		assert.equal(api.dateKey(api.week[0]), pastMonday);
+		assert.equal(api.shoppingRangeStart, todayKey);
+		assert.equal(api.shoppingRangeEnd, todayKey);
+		await flushEffects();
+		// Friday is index 4 -> 4 * 348 = 1392px
+		assert.equal(pastGrid.scrollLeft, 4 * 348);
+
+		// 4. Jump back to a mid-week date in the current week (Thursday): resets weekOffset to 0 and scrolls mobile to Thursday.
+		const currentGrid = createMockMobileCalendarGrid(thisWeekDates, 0);
+		api.setCalendarGridForTest(currentGrid);
+
+		api.jumpToDate(thisThursday, today);
+		assert.equal(api.weekOffset, 0);
+		assert.equal(api.dateKey(api.week[0]), thisMonday);
+		await flushEffects();
+		// Thursday is index 3 -> 3 * 348 = 1044px
+		assert.equal(currentGrid.scrollLeft, 3 * 348);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('Jump to date input SSR renders with accessible label and visibleWeekStart value', () => {
+	const current = renderPlannerHtml((api) => {
+		api.weekOffset = 0;
+	});
+	const currentMonday = current.api.dateKey(current.api.week[0]);
+	assert.match(
+		current.html,
+		new RegExp(
+			`<input[^>]*type="date"[^>]*class="calendar-date-jump"[^>]*aria-label="Jump to date"[^>]*value="${currentMonday}"`
+		)
+	);
+
+	const next = renderPlannerHtml((api) => {
+		api.weekOffset = 2;
+	});
+	const nextMonday = next.api.dateKey(next.api.week[0]);
+	assert.match(
+		next.html,
+		new RegExp(
+			`<input[^>]*type="date"[^>]*class="calendar-date-jump"[^>]*aria-label="Jump to date"[^>]*value="${nextMonday}"`
+		)
+	);
 });
 
 test('addMeal and saveMealChanges support recipe swaps, min date guards, shopping reconciliation, and snapshot-guarded Undo', async () => {
