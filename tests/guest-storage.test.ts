@@ -5,6 +5,7 @@ import { createInitialState, createNewUserState, defaultPreferences } from '../s
 import { buildShoppingList } from '../src/lib/domain.ts';
 import { writePendingJournal } from '../src/lib/offline-sync.ts';
 import {
+	classifyLocalStartupAuthFailure,
 	clearGuestData,
 	clearGuestKitchen,
 	HOUSEHOLD_LOCKED_EDIT_MESSAGE,
@@ -227,6 +228,42 @@ test('restoreExpiredSessionAccount only restores cached accounts that have unsyn
 		writeId: 'w-1'
 	});
 	assert.deepEqual(restoreExpiredSessionAccount(storage), user);
+});
+
+test('classifyLocalStartupAuthFailure treats only confirmed HTTP 401 errors as session expiry', () => {
+	assert.equal(
+		classifyLocalStartupAuthFailure(Object.assign(new Error('Session expired'), { status: 401 })),
+		'session_expired'
+	);
+	assert.equal(classifyLocalStartupAuthFailure({ status: 401 }), 'session_expired');
+
+	// Offline/network errors and non-401 HTTP failures recover the cached local account unlocked.
+	assert.equal(classifyLocalStartupAuthFailure(new TypeError('Failed to fetch')), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure(new Error('Network offline')), 'recover_cached');
+	assert.equal(
+		classifyLocalStartupAuthFailure(Object.assign(new Error('Bad Gateway'), { status: 502 })),
+		'recover_cached'
+	);
+	assert.equal(
+		classifyLocalStartupAuthFailure(
+			Object.assign(new Error('Service Unavailable'), { status: 503 })
+		),
+		'recover_cached'
+	);
+	assert.equal(
+		classifyLocalStartupAuthFailure(Object.assign(new Error('Too Many Requests'), { status: 429 })),
+		'recover_cached'
+	);
+	assert.equal(
+		classifyLocalStartupAuthFailure(Object.assign(new Error('Forbidden'), { status: 403 })),
+		'recover_cached'
+	);
+	assert.equal(classifyLocalStartupAuthFailure({ status: 0 }), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure({ status: '401' }), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure(null), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure(undefined), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure('401'), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure([401]), 'recover_cached');
 });
 
 test('clearGuestKitchen and clearGuestData remove only guest keys and tolerate storage errors', () => {
