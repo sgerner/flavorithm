@@ -2638,10 +2638,19 @@
 			? validateLeftoverServings(leftoverServings, effectiveCookMaxServings)
 			: ''
 	);
+	function validateStagedScanExpiry(expires?: string): string {
+		const trimmed = (expires ?? '').trim();
+		return trimmed && !normalizePantryExpiryDate(trimmed) ? 'Enter a valid best-before date.' : '';
+	}
 	let stagedScanErrors = $derived(
 		formSubmitted && modal === 'pantry'
 			? new Map(stagedScanItems.map((item) => [item.id, validateStagedScanItem(item)]))
 			: new Map<string, ReturnType<typeof validateStagedScanItem>>()
+	);
+	let stagedScanExpiryErrors = $derived(
+		formSubmitted && modal === 'pantry'
+			? new Map(stagedScanItems.map((item) => [item.id, validateStagedScanExpiry(item.expires)]))
+			: new Map<string, string>()
 	);
 	let pantryFieldError = $derived(
 		formSubmitted &&
@@ -2653,6 +2662,7 @@
 	let pantryExpiresError = $derived(
 		formSubmitted &&
 			modal === 'pantry' &&
+			(stagedScanItems.length === 0 || Boolean(pantryInput.trim())) &&
 			Boolean(pantryExpires.trim()) &&
 			!normalizePantryExpiryDate(pantryExpires)
 			? 'Enter a valid best-before date.'
@@ -6077,13 +6087,14 @@
 		}
 		const boundedInput = pantryInput.slice(0, 20_000);
 		const hasManualInput = Boolean(pantryInput.trim());
-		const trimmedBatchExpires = pantryExpires.trim();
+		const validatesBatchExpires = stagedScanItems.length === 0 || hasManualInput;
+		const trimmedBatchExpires = validatesBatchExpires ? pantryExpires.trim() : '';
 		const batchExpires = normalizePantryExpiryDate(trimmedBatchExpires);
 		const { items: parsedManual, rejectedCount: rejectedManual } =
 			parseIngredientBatch(boundedInput);
 		const hasInvalidStagedScanItem = stagedScanItems.some((item) => {
 			const rowError = validateStagedScanItem(item);
-			return Boolean(rowError.name || rowError.quantity);
+			return Boolean(rowError.name || rowError.quantity || validateStagedScanExpiry(item.expires));
 		});
 		const hasInvalidManualInput =
 			(stagedScanItems.length === 0 || hasManualInput) &&
@@ -16384,56 +16395,91 @@
 								}}>Clear scanned</button
 							>
 						</div>
+						<div class="staged-scan-columns" aria-hidden="true">
+							<span>Ingredient</span>
+							<span>Qty</span>
+							<span>Unit</span>
+							<span>Category</span>
+							<span>Best before</span>
+							<span></span>
+						</div>
 						<div class="staged-scan-list">
 							{#each stagedScanItems as item, i (item.id)}{@const rowError = stagedScanErrors.get(
 									item.id
-								)}{@const nameAria = fieldAria(`staged-scan-${i}-name`, {
-									error: rowError?.name
-								})}{@const qtyAria = fieldAria(`staged-scan-${i}-quantity`, {
+								)}{@const expiresError =
+									stagedScanExpiryErrors.get(item.id) ?? ''}{@const nameAria = fieldAria(
+									`staged-scan-${i}-name`,
+									{
+										error: rowError?.name
+									}
+								)}{@const qtyAria = fieldAria(`staged-scan-${i}-quantity`, {
 									error: rowError?.quantity
+								})}{@const expiresAria = fieldAria(`staged-scan-${i}-expires`, {
+									error: expiresError
 								})}
 								<div class="staged-scan-row">
-									<input
-										class="staged-scan-name"
-										aria-label="Scanned ingredient name"
-										bind:value={item.name}
-										maxlength="100"
-										onblur={() => normalizeStagedScanItem(item)}
-										{...nameAria.props}
-									/><input
-										class="staged-scan-qty"
-										aria-label={`Quantity of ${item.name || 'ingredient'}`}
-										type="number"
-										min="0.01"
-										max="1000000"
-										step="any"
-										bind:value={item.quantity}
-										onblur={() => normalizeStagedScanItem(item)}
-										{...qtyAria.props}
-									/><input
-										class="staged-scan-unit"
-										aria-label={`Unit for ${item.name || 'ingredient'}`}
-										bind:value={item.unit}
-										maxlength="40"
-										onblur={() => normalizeStagedScanItem(item)}
-									/><input
-										class="staged-scan-category"
-										aria-label={`Category for ${item.name || 'ingredient'}`}
-										bind:value={item.category}
-										maxlength="60"
-										onblur={() => normalizeStagedScanItem(item)}
-									/><input
-										class="staged-scan-expires"
-										type="date"
-										aria-label={`Best before for ${item.name || 'ingredient'}`}
-										bind:value={
-											() => item.expires ?? '',
-											(value) => {
-												item.expires = value;
+									<div class="staged-scan-field staged-scan-field-name">
+										<span class="staged-scan-field-label" aria-hidden="true">Ingredient</span>
+										<input
+											class="staged-scan-name"
+											aria-label="Scanned ingredient name"
+											bind:value={item.name}
+											maxlength="100"
+											onblur={() => normalizeStagedScanItem(item)}
+											{...nameAria.props}
+										/>
+									</div>
+									<div class="staged-scan-field">
+										<span class="staged-scan-field-label" aria-hidden="true">Qty</span>
+										<input
+											class="staged-scan-qty"
+											aria-label={`Quantity of ${item.name || 'ingredient'}`}
+											type="number"
+											min="0.01"
+											max="1000000"
+											step="any"
+											bind:value={item.quantity}
+											onblur={() => normalizeStagedScanItem(item)}
+											{...qtyAria.props}
+										/>
+									</div>
+									<div class="staged-scan-field">
+										<span class="staged-scan-field-label" aria-hidden="true">Unit</span>
+										<input
+											class="staged-scan-unit"
+											aria-label={`Unit for ${item.name || 'ingredient'}`}
+											bind:value={item.unit}
+											maxlength="40"
+											onblur={() => normalizeStagedScanItem(item)}
+										/>
+									</div>
+									<div class="staged-scan-field staged-scan-field-category">
+										<span class="staged-scan-field-label" aria-hidden="true">Category</span>
+										<input
+											class="staged-scan-category"
+											aria-label={`Category for ${item.name || 'ingredient'}`}
+											bind:value={item.category}
+											maxlength="60"
+											onblur={() => normalizeStagedScanItem(item)}
+										/>
+									</div>
+									<div class="staged-scan-field staged-scan-field-expires">
+										<span class="staged-scan-field-label" aria-hidden="true">Best before</span>
+										<input
+											class="staged-scan-expires"
+											type="date"
+											aria-label={`Best before for ${item.name || 'ingredient'}`}
+											bind:value={
+												() => item.expires ?? '',
+												(value) => {
+													item.expires = value;
+												}
 											}
-										}
-										onblur={() => normalizeStagedScanItem(item)}
-									/><button
+											onblur={() => normalizeStagedScanItem(item)}
+											{...expiresAria.props}
+										/>
+									</div>
+									<button
 										type="button"
 										class="icon-button"
 										aria-label={stagedScanLabels.get(item.id) ??
@@ -16452,6 +16498,12 @@
 											role="alert"
 										>
 											{rowError.quantity}
+										</p>{/if}{#if expiresError}<p
+											class="error field-error"
+											id={expiresAria.errorId}
+											role="alert"
+										>
+											{expiresError}
 										</p>{/if}
 								</div>{/each}
 						</div>
@@ -16473,19 +16525,21 @@
 							{...field}></textarea>
 					{/snippet}
 				</FormField>
-				<FormField
-					id="pantry-expires"
-					label="Best before (optional)"
-					help={stagedScanItems.length > 0
-						? 'Applies to additional ingredients entered above.'
-						: 'Applies this best-before date to all ingredients added in this batch.'}
-					error={pantryExpiresError}
-					alert
-				>
-					{#snippet children(field)}
-						<input type="date" bind:value={pantryExpires} {...field} />
-					{/snippet}
-				</FormField>
+				{#if stagedScanItems.length === 0 || Boolean(pantryInput.trim())}
+					<FormField
+						id="pantry-expires"
+						label="Best before (optional)"
+						help={stagedScanItems.length > 0
+							? 'Applies to additional ingredients entered above.'
+							: 'Applies this best-before date to all ingredients added in this batch.'}
+						error={pantryExpiresError}
+						alert
+					>
+						{#snippet children(field)}
+							<input type="date" bind:value={pantryExpires} {...field} />
+						{/snippet}
+					</FormField>
+				{/if}
 				{#if stagedScanFile}<div class="staged-scan" role="status">
 						<div class="staged-scan-preview">
 							{#if stagedScanPreview}<img
@@ -18926,6 +18980,16 @@
 		font-size: 14px;
 		font-weight: 600;
 	}
+	.staged-scan-columns {
+		display: grid;
+		grid-template-columns: minmax(0, 1.5fr) 66px 76px minmax(0, 1fr) minmax(134px, 1.1fr) 44px;
+		gap: 8px;
+		margin-bottom: 4px;
+		font-size: 11px;
+		font-weight: 600;
+		color: var(--muted);
+		letter-spacing: 0.02em;
+	}
 	.staged-scan-list {
 		display: flex;
 		flex-direction: column;
@@ -18937,7 +19001,21 @@
 		align-items: center;
 		gap: 8px;
 	}
+	.staged-scan-field {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		min-width: 0;
+	}
+	.staged-scan-field-label {
+		display: none;
+		font-size: 11px;
+		font-weight: 600;
+		color: var(--muted);
+		letter-spacing: 0.02em;
+	}
 	.staged-scan-row input {
+		width: 100%;
 		min-width: 0;
 		padding: 8px 10px;
 		background: var(--paper);
@@ -18952,17 +19030,24 @@
 		margin: 0;
 	}
 	@media (max-width: 650px) {
+		.staged-scan-columns {
+			display: none;
+		}
+		.staged-scan-field-label {
+			display: block;
+		}
 		.staged-scan-row {
 			grid-template-columns: 72px 76px minmax(0, 1fr) 44px;
+			align-items: end;
 		}
-		.staged-scan-name {
+		.staged-scan-field-name {
 			grid-column: 1 / -1;
 		}
-		.staged-scan-category {
+		.staged-scan-field-category {
 			grid-column: 3 / -1;
 			min-width: 0;
 		}
-		.staged-scan-expires {
+		.staged-scan-field-expires {
 			grid-column: 1 / -2;
 		}
 	}
