@@ -15,7 +15,6 @@ import {
 	expiryStatus,
 	extractIngredientCategoryTag,
 	formatRecipeQuantity,
-	hasZeroNutrition,
 	inferIngredientCategory,
 	normalizeName,
 	parseCalendarDate,
@@ -26,9 +25,11 @@ import {
 	type UnitInfo
 } from './domain.ts';
 import {
+	hasNutritionChanged,
 	isValidServings,
 	MAX_SHOPPING_QUANTITY,
-	parseDraftIngredientQuantity
+	parseDraftIngredientQuantity,
+	resolveRecipeNutritionStale
 } from './recipe-draft.ts';
 import { applyRecipeRating } from './recipe-detail.ts';
 import { seedPantry, seedRecipes } from './data.ts';
@@ -4591,17 +4592,6 @@ export function recipeForEdit(state: AppState, recipeId: string): Recipe | null 
 	return target ? cloneRecipe(target) : null;
 }
 
-const NUTRITION_KEYS: (keyof Recipe['nutrition'])[] = [
-	'calories',
-	'fat',
-	'saturatedFat',
-	'sodium',
-	'carbs',
-	'fiber',
-	'sugar',
-	'protein'
-];
-
 function withPreferencesRatings(
 	preferences: Preferences,
 	ratings: Record<string, number> | undefined
@@ -4687,7 +4677,7 @@ export function upsertRecipe(
 	state: AppState,
 	recipe: Recipe,
 	now: Date = new Date(),
-	options?: { replaceSource?: boolean }
+	options?: { replaceSource?: boolean; preserveNutritionStale?: boolean }
 ): AppState {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const previous = state.recipes.find((item) => item.id === recipe.id);
@@ -4724,19 +4714,20 @@ export function upsertRecipe(
 		if (trimmedSourceName) updated.sourceName = trimmedSourceName;
 		else delete updated.sourceName;
 	}
-	const nutritionNeedsRefresh = recipeNeedsNutritionRefresh(previous, updated);
-	const nutritionChanged = Boolean(
-		previous && NUTRITION_KEYS.some((key) => previous.nutrition[key] !== updated.nutrition[key])
-	);
-	const zeroNutrition = hasZeroNutrition(updated.nutrition);
-	if (nutritionNeedsRefresh) {
-		updated.nutritionStale = true;
-	} else if (updated.provenance === 'manual' && zeroNutrition) {
-		updated.nutritionStale = true;
-	} else if (nutritionChanged && !zeroNutrition) {
-		updated.nutritionStale = false;
-	} else if (previous?.nutritionStale) {
-		updated.nutritionStale = true;
+	if (!options?.preserveNutritionStale) {
+		const quantitiesChanged = recipeNeedsNutritionRefresh(previous, updated);
+		const nutritionChanged = Boolean(
+			previous && hasNutritionChanged(updated.nutrition, previous.nutrition)
+		);
+		const nutritionStale = resolveRecipeNutritionStale({
+			nutrition: updated.nutrition,
+			provenance: updated.provenance,
+			previousStale: previous?.nutritionStale ?? updated.nutritionStale,
+			quantitiesChanged,
+			nutritionChanged
+		});
+		if (nutritionStale !== undefined) updated.nutritionStale = nutritionStale;
+		else delete updated.nutritionStale;
 	}
 	let preferences = state.preferences;
 	if (recipe.rating !== undefined) {
@@ -4769,9 +4760,13 @@ export function upsertRecipe(
 export function saveEditedRecipe(
 	state: AppState,
 	updated: Recipe,
-	now: Date = new Date()
+	now: Date = new Date(),
+	options?: { preserveNutritionStale?: boolean }
 ): AppState {
-	return upsertRecipe(state, { ...updated, saved: true }, now, { replaceSource: true });
+	return upsertRecipe(state, { ...updated, saved: true }, now, {
+		replaceSource: true,
+		...(options?.preserveNutritionStale ? { preserveNutritionStale: true } : {})
+	});
 }
 
 /** Delete a recipe, its scheduled/completed meals, rating, and recipe shopping scope, then refresh meal-plan scopes. */

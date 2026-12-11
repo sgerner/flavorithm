@@ -1,6 +1,7 @@
 import { prefixSafeLabel } from '#lib/aria-labels.ts';
 import {
 	COVER_PATH,
+	hasZeroNutrition,
 	parseIngredientLine,
 	parseIngredientLines,
 	splitIngredientSegments,
@@ -2013,6 +2014,35 @@ export function hasNutritionChanged(
 	baselineNutrition: Recipe['nutrition']
 ): boolean {
 	return NUTRITION_FIELDS.some(([key]) => nutrition[key] !== baselineNutrition[key]);
+}
+
+export interface ResolveRecipeNutritionStaleInput {
+	nutrition: Recipe['nutrition'];
+	provenance?: Recipe['provenance'];
+	previousStale?: boolean;
+	quantitiesChanged: boolean;
+	nutritionChanged: boolean;
+	quantitiesMismatchNutritionSource?: boolean;
+}
+
+export function resolveRecipeNutritionStale(
+	input: ResolveRecipeNutritionStaleInput
+): boolean | undefined {
+	if (hasZeroNutrition(input.nutrition)) {
+		if (
+			input.provenance === 'manual' ||
+			input.nutritionChanged ||
+			input.quantitiesChanged ||
+			input.quantitiesMismatchNutritionSource
+		) {
+			return true;
+		}
+		return input.previousStale;
+	}
+	if (input.quantitiesMismatchNutritionSource) return true;
+	if (input.nutritionChanged) return false;
+	if (input.quantitiesChanged) return true;
+	return input.previousStale;
 }
 
 export function isDraftNutritionStale(
