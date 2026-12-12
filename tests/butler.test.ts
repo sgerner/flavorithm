@@ -269,6 +269,11 @@ test('ButlerResponseSchema produces expected JSON Schema and rejects non-finite 
 		minLength: 1,
 		maxLength: 100
 	});
+	assert.deepEqual(pantryUpsert.properties.item.properties.minQuantity, {
+		type: 'number',
+		exclusiveMinimum: 0,
+		maximum: 1000000
+	});
 
 	const mealUpsert = variants.find((item) => item.properties.type.const === 'meal.upsert')!;
 	assert.deepEqual(mealUpsert.properties.meal.properties.servings, {
@@ -7022,4 +7027,163 @@ test('+page.svelte propagates bound meal identity through askButler, cook handof
 		dispose();
 		statusMod.resetStatus();
 	}
+});
+
+test('pantry.upsert supports explicit minQuantity, preserves existing minQuantity when omitted, and keeps thresholds across merges and new items', () => {
+	// Command schema rejects non-positive or out-of-range minQuantity values
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'pantry.upsert',
+			item: {
+				id: 'p-bad-zero',
+				name: 'Milk',
+				quantity: 1,
+				unit: 'l',
+				category: 'Dairy',
+				minQuantity: 0
+			}
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'pantry.upsert',
+			item: {
+				id: 'p-bad-neg',
+				name: 'Milk',
+				quantity: 1,
+				unit: 'l',
+				category: 'Dairy',
+				minQuantity: -2
+			}
+		}).success,
+		false
+	);
+	assert.equal(
+		ButlerCommandSchema.safeParse({
+			type: 'pantry.upsert',
+			item: {
+				id: 'p-bad-high',
+				name: 'Milk',
+				quantity: 1,
+				unit: 'l',
+				category: 'Dairy',
+				minQuantity: 1_000_001
+			}
+		}).success,
+		false
+	);
+
+	const initial = createNewUserState();
+	initial.pantry = [
+		{
+			id: 'p-milk',
+			name: 'Milk',
+			quantity: 2,
+			unit: 'l',
+			category: 'Dairy',
+			minQuantity: 3
+		},
+		{
+			id: 'p-flour',
+			name: 'Flour',
+			quantity: 500,
+			unit: 'g',
+			category: 'Baking',
+			minQuantity: 1000
+		}
+	];
+
+	// 1. Omitting minQuantity on an existing ID preserves the saved threshold
+	const omitCmd = ButlerCommandSchema.parse({
+		type: 'pantry.upsert',
+		item: {
+			id: 'p-milk',
+			name: 'Milk',
+			quantity: 1,
+			unit: 'l',
+			category: 'Dairy'
+		}
+	});
+	const afterOmit = applyButlerCommands(initial, [omitCmd]).state;
+	assert.equal(afterOmit.pantry.find((item) => item.id === 'p-milk')?.quantity, 1);
+	assert.equal(afterOmit.pantry.find((item) => item.id === 'p-milk')?.minQuantity, 3);
+
+	// 2. Omitting minQuantity while changing to a compatible unit converts and preserves it
+	const unitConvertCmd = ButlerCommandSchema.parse({
+		type: 'pantry.upsert',
+		item: {
+			id: 'p-milk',
+			name: 'Milk',
+			quantity: 500,
+			unit: 'ml',
+			category: 'Dairy'
+		}
+	});
+	const afterUnitConvert = applyButlerCommands(afterOmit, [unitConvertCmd]).state;
+	assert.equal(afterUnitConvert.pantry.find((item) => item.id === 'p-milk')?.minQuantity, 3000);
+
+	// 3. Explicit minQuantity on an existing ID is parsed without stripping and updates the threshold
+	const explicitUpdateCmd = ButlerCommandSchema.parse({
+		type: 'pantry.upsert',
+		item: {
+			id: 'p-milk',
+			name: 'Milk',
+			quantity: 2,
+			unit: 'l',
+			category: 'Dairy',
+			minQuantity: 4
+		}
+	});
+	assert.equal(explicitUpdateCmd.type === 'pantry.upsert' && explicitUpdateCmd.item.minQuantity, 4);
+	const afterExplicitUpdate = applyButlerCommands(afterUnitConvert, [explicitUpdateCmd]).state;
+	assert.equal(afterExplicitUpdate.pantry.find((item) => item.id === 'p-milk')?.minQuantity, 4);
+
+	// 4. Creating a brand-new undated pantry item with explicit minQuantity retains it
+	const createNewCmd = ButlerCommandSchema.parse({
+		type: 'pantry.upsert',
+		item: {
+			id: 'p-oats',
+			name: 'Rolled Oats',
+			quantity: 2,
+			unit: 'cups',
+			category: 'Grains',
+			minQuantity: 5
+		}
+	});
+	const afterCreate = applyButlerCommands(afterExplicitUpdate, [createNewCmd]).state;
+	assert.equal(afterCreate.pantry.find((item) => item.id === 'p-oats')?.minQuantity, 5);
+
+	// 5. Merging a new undated upsert into an existing compatible lot preserves destination minQuantity when omitted
+	const mergeOmitCmd = ButlerCommandSchema.parse({
+		type: 'pantry.upsert',
+		item: {
+			id: 'p-flour-more',
+			name: 'Flour',
+			quantity: 250,
+			unit: 'g',
+			category: 'Baking'
+		}
+	});
+	const afterMergeOmit = applyButlerCommands(afterCreate, [mergeOmitCmd]).state;
+	const flourAfterMergeOmit = afterMergeOmit.pantry.find((item) => item.id === 'p-flour');
+	assert.equal(flourAfterMergeOmit?.quantity, 750);
+	assert.equal(flourAfterMergeOmit?.minQuantity, 1000);
+
+	// 6. Merging with an explicit minQuantity updates (and converts) the destination threshold
+	const mergeExplicitCmd = ButlerCommandSchema.parse({
+		type: 'pantry.upsert',
+		item: {
+			id: 'p-flour-kg',
+			name: 'Flour',
+			quantity: 0.5,
+			unit: 'kg',
+			category: 'Baking',
+			minQuantity: 1.5
+		}
+	});
+	const afterMergeExplicit = applyButlerCommands(afterMergeOmit, [mergeExplicitCmd]).state;
+	const flourAfterMergeExplicit = afterMergeExplicit.pantry.find((item) => item.id === 'p-flour');
+	assert.equal(flourAfterMergeExplicit?.quantity, 1250);
+	assert.equal(flourAfterMergeExplicit?.minQuantity, 1500);
 });

@@ -166,6 +166,7 @@
 			quantity: 'Quantity',
 			unit: 'Unit',
 			category: 'Category',
+			minQuantity: 'Minimum stock',
 			restockQuantity: 'Restock amount',
 			recipeId: 'Recipe',
 			note: 'Note',

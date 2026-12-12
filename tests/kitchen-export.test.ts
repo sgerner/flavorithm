@@ -936,6 +936,33 @@ test('SyncStatus labels concurrent recipe time, prepTime, and cookTime edits dis
 	assert.match(html, />Cooking time</);
 });
 
+test('SyncStatus labels pantry minQuantity conflicts with a human-readable Minimum stock label', () => {
+	const kitchen = createNewUserState();
+	kitchen.pantry = [
+		{
+			id: 'p-oat-milk',
+			name: 'Oat Milk',
+			quantity: 1,
+			unit: 'l',
+			category: 'Dairy',
+			minQuantity: 2
+		}
+	];
+
+	const html = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: true,
+		syncing: false,
+		review: true,
+		conflicts: [{ path: 'kitchen.pantry[p-oat-milk].minQuantity', local: 2, remote: 3 }]
+	});
+
+	assert.match(html, /Oat Milk · Minimum stock/);
+	assert.doesNotMatch(html, /Oat Milk · minQuantity/);
+});
+
 test('SyncStatus preserves full stored precision for scalar and object quantity conflicts even when values round to the same display quantity', () => {
 	assert.equal(formatRecipeQuantity(1.001), '1');
 	assert.equal(formatRecipeQuantity(1.004), '1');
