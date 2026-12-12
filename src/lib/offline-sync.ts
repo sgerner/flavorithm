@@ -1255,6 +1255,15 @@ function cloneShallowNormalizedState(
 			...(state.preferences.pinnedTags !== undefined
 				? { pinnedTags: state.preferences.pinnedTags.slice() }
 				: {}),
+			...(state.preferences.savedFilters !== undefined
+				? {
+						savedFilters: state.preferences.savedFilters.map((entry) => ({
+							...entry,
+							...(entry.tags !== undefined ? { tags: entry.tags.slice() } : {}),
+							...(entry.presets !== undefined ? { presets: entry.presets.slice() } : {})
+						}))
+					}
+				: {}),
 			...(state.preferences.reasoning !== undefined
 				? { reasoning: { ...state.preferences.reasoning } }
 				: {}),
