@@ -2415,6 +2415,16 @@ test('workflow validator enforces YAML validity, repo CI security policies, and 
 		)
 	);
 
+	assert.doesNotThrow(() =>
+		validateWorkflowYaml(
+			liveCi.replace(
+				'        run: npm ci --ignore-scripts',
+				'        run: |\n          echo "$(case "${RUNNER_OS:-Linux}" in Linux) npm ci --ignore-scripts;; esac)"'
+			),
+			'.github/workflows/ci.yml'
+		)
+	);
+
 	const rejectedWorkflowMutations: Array<{
 		label: string;
 		yaml: string;
@@ -2565,6 +2575,46 @@ test('workflow validator enforces YAML validity, repo CI security policies, and 
 				'run: echo "$(npm install)" && npm ci --ignore-scripts'
 			),
 			expectedError: /'npm install' is prohibited/
+		},
+		{
+			label: 'case pattern inside command substitution hiding npm ci without --ignore-scripts',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(case "$x" in x) npm ci;; esac)"'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'case pattern with optional leading paren and alternation inside command substitution',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(case "$x" in (x|y) npm ci;; esac)"'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'case clause without trailing ;; before esac inside command substitution',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(case "$x" in x) npm ci; esac)"'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'case fallthrough terminator ;& inside command substitution hiding npm install',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(case "$x" in a) echo ok;& b) npm install;; esac)"'
+			),
+			expectedError: /'npm install' is prohibited/
+		},
+		{
+			label: 'nested case statements inside command substitution hiding npm ci',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(case "$x" in x) case "$y" in y) npm ci;; esac;; esac)"'
+			),
+			expectedError: /--ignore-scripts/
 		},
 		{
 			label: 'backtick command substitution hiding npm install',

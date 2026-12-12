@@ -513,6 +513,26 @@ function isValidRunsOn(runsOn) {
  */
 
 /**
+ * @typedef {object} ShellCaseFrame
+ * @property {'expectWord' | 'expectIn' | 'expectPattern' | 'inBody'} state
+ * @property {number} parenDepth
+ * @property {boolean} hasLeadingParen
+ * @property {boolean} patternHasTokens
+ * @property {number} patternParenDepth
+ */
+
+const SHELL_COMMAND_PREFIX_KEYWORDS = new Set([
+	'if',
+	'then',
+	'elif',
+	'else',
+	'do',
+	'{',
+	'!',
+	'time'
+]);
+
+/**
  * Linear-time, quote-aware shell scanner that splits command segments and tokens
  * while stripping only unquoted comments and descending into command substitutions.
  *
@@ -530,13 +550,79 @@ function scanShellRange(source, startIndex, stopAtCloseParen, segments) {
 	let currentTokens = [];
 	let currentToken = '';
 	let hasToken = false;
+	let currentTokenQuoted = false;
+	let commandPosition = true;
 	let parenDepth = 0;
+	/** @type {ShellCaseFrame[]} */
+	const caseStack = [];
+
+	/**
+	 * @param {ShellCaseFrame} frame
+	 */
+	const resetCasePattern = (frame) => {
+		frame.state = 'expectPattern';
+		frame.hasLeadingParen = false;
+		frame.patternHasTokens = false;
+		frame.patternParenDepth = 0;
+	};
 
 	const flushToken = () => {
 		if (!hasToken) return;
-		currentTokens.push(currentToken);
+		const token = currentToken;
+		const wasQuoted = currentTokenQuoted;
 		currentToken = '';
 		hasToken = false;
+		currentTokenQuoted = false;
+
+		const topCase = caseStack[caseStack.length - 1];
+		if (topCase && topCase.parenDepth === parenDepth) {
+			if (topCase.state === 'expectWord') {
+				topCase.state = 'expectIn';
+				return;
+			}
+			if (topCase.state === 'expectIn') {
+				if (!wasQuoted && token === 'in') {
+					resetCasePattern(topCase);
+					return;
+				}
+				caseStack.pop();
+			} else if (topCase.state === 'expectPattern') {
+				if (
+					!wasQuoted &&
+					token === 'esac' &&
+					!topCase.hasLeadingParen &&
+					!topCase.patternHasTokens
+				) {
+					caseStack.pop();
+					return;
+				}
+				topCase.patternHasTokens = true;
+				return;
+			} else if (topCase.state === 'inBody') {
+				if (!wasQuoted && token === 'esac' && currentTokens.length === 0) {
+					caseStack.pop();
+					return;
+				}
+			}
+		}
+
+		if (commandPosition) {
+			if (!wasQuoted && token === 'case') {
+				caseStack.push({
+					state: 'expectWord',
+					parenDepth,
+					hasLeadingParen: false,
+					patternHasTokens: false,
+					patternParenDepth: 0
+				});
+				return;
+			}
+			if (wasQuoted || !SHELL_COMMAND_PREFIX_KEYWORDS.has(token)) {
+				commandPosition = false;
+			}
+		}
+
+		currentTokens.push(token);
 	};
 
 	/**
@@ -552,6 +638,7 @@ function scanShellRange(source, startIndex, stopAtCloseParen, segments) {
 			});
 			currentTokens = [];
 		}
+		commandPosition = true;
 	};
 
 	/**
@@ -773,17 +860,20 @@ function scanShellRange(source, startIndex, stopAtCloseParen, segments) {
 				}
 				currentToken += next;
 				hasToken = true;
+				currentTokenQuoted = true;
 				i += 2;
 				continue;
 			}
 			currentToken += '\\';
 			hasToken = true;
+			currentTokenQuoted = true;
 			i += 1;
 			continue;
 		}
 
 		if (ch === "'") {
 			hasToken = true;
+			currentTokenQuoted = true;
 			i += 1;
 			while (i < len && source[i] !== "'") {
 				currentToken += source[i] ?? '';
@@ -795,6 +885,7 @@ function scanShellRange(source, startIndex, stopAtCloseParen, segments) {
 
 		if (ch === '$' && source[i + 1] === "'") {
 			hasToken = true;
+			currentTokenQuoted = true;
 			i += 2;
 			while (i < len) {
 				const innerCh = source[i] ?? '';
@@ -812,6 +903,7 @@ function scanShellRange(source, startIndex, stopAtCloseParen, segments) {
 
 		if (ch === '"') {
 			hasToken = true;
+			currentTokenQuoted = true;
 			currentToken += consumeDoubleQuoted();
 			continue;
 		}
@@ -841,6 +933,24 @@ function scanShellRange(source, startIndex, stopAtCloseParen, segments) {
 		}
 
 		if (ch === ';') {
+			flushToken();
+			const topCase = caseStack[caseStack.length - 1];
+			if (topCase && topCase.state === 'inBody' && topCase.parenDepth === parenDepth) {
+				if (source[i + 1] === ';' && source[i + 2] === '&') {
+					flushSegment(i);
+					i += 3;
+					segmentStart = i;
+					resetCasePattern(topCase);
+					continue;
+				}
+				if (source[i + 1] === ';' || source[i + 1] === '&') {
+					flushSegment(i);
+					i += 2;
+					segmentStart = i;
+					resetCasePattern(topCase);
+					continue;
+				}
+			}
 			flushSegment(i);
 			i += 1;
 			segmentStart = i;
@@ -848,6 +958,13 @@ function scanShellRange(source, startIndex, stopAtCloseParen, segments) {
 		}
 
 		if (ch === '|') {
+			flushToken();
+			const topCase = caseStack[caseStack.length - 1];
+			if (topCase && topCase.state === 'expectPattern' && topCase.parenDepth === parenDepth) {
+				topCase.patternHasTokens = true;
+				i += 1;
+				continue;
+			}
 			flushSegment(i);
 			i += source[i + 1] === '|' ? 2 : 1;
 			segmentStart = i;
@@ -872,7 +989,25 @@ function scanShellRange(source, startIndex, stopAtCloseParen, segments) {
 		}
 
 		if (ch === '(') {
-			if (stopAtCloseParen) parenDepth += 1;
+			const topCase = caseStack[caseStack.length - 1];
+			if (topCase && topCase.state === 'expectPattern' && topCase.parenDepth === parenDepth) {
+				if (
+					!topCase.hasLeadingParen &&
+					!topCase.patternHasTokens &&
+					!hasToken &&
+					topCase.patternParenDepth === 0
+				) {
+					topCase.hasLeadingParen = true;
+					i += 1;
+					continue;
+				}
+				topCase.patternParenDepth += 1;
+				currentToken += '(';
+				hasToken = true;
+				i += 1;
+				continue;
+			}
+			parenDepth += 1;
 			flushSegment(i);
 			i += 1;
 			segmentStart = i;
@@ -880,11 +1015,38 @@ function scanShellRange(source, startIndex, stopAtCloseParen, segments) {
 		}
 
 		if (ch === ')') {
+			const topCase = caseStack[caseStack.length - 1];
+			if (
+				topCase &&
+				topCase.state === 'expectPattern' &&
+				topCase.parenDepth === parenDepth &&
+				topCase.patternParenDepth > 0
+			) {
+				topCase.patternParenDepth -= 1;
+				currentToken += ')';
+				hasToken = true;
+				i += 1;
+				continue;
+			}
+			flushToken();
+			const activeCase = caseStack[caseStack.length - 1];
+			if (
+				activeCase &&
+				activeCase.state === 'expectPattern' &&
+				activeCase.parenDepth === parenDepth
+			) {
+				activeCase.state = 'inBody';
+				currentTokens = [];
+				commandPosition = true;
+				i += 1;
+				segmentStart = i;
+				continue;
+			}
 			if (stopAtCloseParen && parenDepth === 0) {
 				flushSegment(i);
 				return i + 1;
 			}
-			if (stopAtCloseParen) parenDepth -= 1;
+			if (parenDepth > 0) parenDepth -= 1;
 			flushSegment(i);
 			i += 1;
 			segmentStart = i;
