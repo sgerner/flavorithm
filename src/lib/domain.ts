@@ -2227,7 +2227,7 @@ export function matchesPantryReadiness(
 		return match.totalRequired > 0 && match.missingCount === 0;
 	}
 	if (readiness === 'almost') {
-		return match.available > 0 && match.missingCount <= 2;
+		return match.available > 0 && match.missingCount >= 1 && match.missingCount <= 2;
 	}
 	return match.available > 0;
 }

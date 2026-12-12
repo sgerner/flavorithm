@@ -3080,7 +3080,7 @@ test('matchRecipePantry reports accurate totalRequired, coveredCount, and missin
 	assert.equal(fullMatch.missingCount, 0);
 	assert.equal(fullMatch.available, 1);
 	assert.equal(matchesPantryReadiness(fullMatch, 'ready'), true);
-	assert.equal(matchesPantryReadiness(fullMatch, 'almost'), true);
+	assert.equal(matchesPantryReadiness(fullMatch, 'almost'), false);
 	assert.equal(matchesPantryReadiness(fullMatch, 'any'), true);
 
 	// Empty recipe has zero required ingredients and is never ready
@@ -3092,4 +3092,79 @@ test('matchRecipePantry reports accurate totalRequired, coveredCount, and missin
 	assert.equal(matchesPantryReadiness(emptyMatch, 'ready'), false);
 	assert.equal(matchesPantryReadiness(emptyMatch, 'almost'), false);
 	assert.equal(matchesPantryReadiness(emptyMatch, 'any'), false);
+});
+
+test('matchesPantryReadiness excludes ready recipes from Missing 1-2 and requires pantry availability', () => {
+	const now = new Date(2026, 9, 22, 12);
+	const testRecipe = recipe({
+		id: 'readiness-regression-recipe',
+		servings: 2,
+		ingredients: [
+			{ name: 'pasta', quantity: 8, unit: 'oz' },
+			{ name: 'olive oil', quantity: 2, unit: 'tbsp' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' },
+			{ name: 'parmesan', quantity: 0.5, unit: 'cup' }
+		]
+	});
+
+	// 0 missing (ready): matches 'ready' and 'any', NOT 'almost'
+	const readyMatch = matchRecipePantry(
+		testRecipe,
+		[
+			pantry('pasta', 8, 'oz'),
+			pantry('olive oil', 2, 'tbsp'),
+			pantry('garlic', 2, 'clove'),
+			pantry('parmesan', 0.5, 'cup')
+		],
+		now
+	);
+	assert.equal(readyMatch.missingCount, 0);
+	assert.equal(matchesPantryReadiness(readyMatch, 'ready'), true);
+	assert.equal(matchesPantryReadiness(readyMatch, 'almost'), false);
+	assert.equal(matchesPantryReadiness(readyMatch, 'any'), true);
+
+	// 1 missing with available > 0: matches 'almost' and 'any', NOT 'ready'
+	const oneMissingMatch = matchRecipePantry(
+		testRecipe,
+		[pantry('pasta', 8, 'oz'), pantry('olive oil', 2, 'tbsp'), pantry('garlic', 2, 'clove')],
+		now
+	);
+	assert.equal(oneMissingMatch.missingCount, 1);
+	assert.equal(matchesPantryReadiness(oneMissingMatch, 'ready'), false);
+	assert.equal(matchesPantryReadiness(oneMissingMatch, 'almost'), true);
+	assert.equal(matchesPantryReadiness(oneMissingMatch, 'any'), true);
+
+	// 2 missing with available > 0: matches 'almost' and 'any', NOT 'ready'
+	const twoMissingMatch = matchRecipePantry(
+		testRecipe,
+		[pantry('pasta', 8, 'oz'), pantry('olive oil', 2, 'tbsp')],
+		now
+	);
+	assert.equal(twoMissingMatch.missingCount, 2);
+	assert.equal(matchesPantryReadiness(twoMissingMatch, 'ready'), false);
+	assert.equal(matchesPantryReadiness(twoMissingMatch, 'almost'), true);
+	assert.equal(matchesPantryReadiness(twoMissingMatch, 'any'), true);
+
+	// 3 missing with available > 0: matches 'any' only
+	const threeMissingMatch = matchRecipePantry(testRecipe, [pantry('pasta', 8, 'oz')], now);
+	assert.equal(threeMissingMatch.missingCount, 3);
+	assert.equal(matchesPantryReadiness(threeMissingMatch, 'ready'), false);
+	assert.equal(matchesPantryReadiness(threeMissingMatch, 'almost'), false);
+	assert.equal(matchesPantryReadiness(threeMissingMatch, 'any'), true);
+
+	// 2 missing with available === 0 (no pantry match at all): matches none
+	const twoIngredientRecipe = recipe({
+		id: 'two-ingredient-no-match',
+		servings: 2,
+		ingredients: [
+			{ name: 'orzo', quantity: 1, unit: 'cup' },
+			{ name: 'feta', quantity: 0.5, unit: 'cup' }
+		]
+	});
+	const unavailableMatch = matchRecipePantry(twoIngredientRecipe, [pantry('pasta', 8, 'oz')], now);
+	assert.equal(unavailableMatch.missingCount, 2);
+	assert.equal(unavailableMatch.available, 0);
+	assert.equal(matchesPantryReadiness(unavailableMatch, 'ready'), false);
+	assert.equal(matchesPantryReadiness(unavailableMatch, 'almost'), false);
+	assert.equal(matchesPantryReadiness(unavailableMatch, 'any'), false);
 });

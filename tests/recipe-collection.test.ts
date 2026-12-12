@@ -3503,6 +3503,15 @@ test('rankPantryRecipes filters by pantryReadiness threshold and reuses memoized
 			{ name: 'olive oil', quantity: 1, unit: 'tbsp' }
 		]
 	};
+	const oneMissingDish: Recipe = {
+		...recipe('one-missing-dish'),
+		ingredients: [
+			{ name: 'spinach', quantity: 2, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' },
+			{ name: 'olive oil', quantity: 1, unit: 'tbsp' },
+			{ name: 'feta', quantity: 0.5, unit: 'cup' }
+		]
+	};
 	const almostDish: Recipe = {
 		...recipe('almost-dish'),
 		ingredients: [
@@ -3522,12 +3531,19 @@ test('rankPantryRecipes filters by pantryReadiness threshold and reuses memoized
 			{ name: 'rice', quantity: 1, unit: 'cup' }
 		]
 	};
+	const noMatchSmallDish: Recipe = {
+		...recipe('no-match-small-dish'),
+		ingredients: [
+			{ name: 'orzo', quantity: 1, unit: 'cup' },
+			{ name: 'feta', quantity: 0.5, unit: 'cup' }
+		]
+	};
 	const emptyDish: Recipe = {
 		...recipe('empty-dish'),
 		ingredients: []
 	};
 
-	const corpus = [readyDish, almostDish, farDish, emptyDish];
+	const corpus = [readyDish, oneMissingDish, almostDish, farDish, noMatchSmallDish, emptyDish];
 	const usableIndex = indexUsablePantry(pantry, now);
 	const memoizedMatches = new Map(
 		corpus.map((item) => [item.id, matchRecipePantry(item, usableIndex, now)])
@@ -3546,7 +3562,7 @@ test('rankPantryRecipes filters by pantryReadiness threshold and reuses memoized
 		['ready-dish']
 	);
 
-	// Missing 1-2 returns recipes with available > 0 and missingCount <= 2
+	// Missing 1-2 returns only recipes with available > 0 and 1 <= missingCount <= 2 (excluding ready recipes)
 	const almostRanked = rankPantryRecipes(corpus, pantry, preferences, undefined, now, {
 		pantryIndex: usableIndex,
 		matchIndex: usableIndex,
@@ -3556,7 +3572,7 @@ test('rankPantryRecipes filters by pantryReadiness threshold and reuses memoized
 	});
 	assert.deepEqual(
 		almostRanked.map((item) => item.id),
-		['ready-dish', 'almost-dish']
+		['one-missing-dish', 'almost-dish']
 	);
 
 	// Any match returns all recipes with available > 0
@@ -3569,7 +3585,7 @@ test('rankPantryRecipes filters by pantryReadiness threshold and reuses memoized
 	});
 	assert.deepEqual(
 		anyRanked.map((item) => item.id),
-		['ready-dish', 'almost-dish', 'far-dish']
+		['ready-dish', 'one-missing-dish', 'almost-dish', 'far-dish']
 	);
 
 	// Targeted expiring ingredient respects full-pantry readiness thresholds
@@ -3592,10 +3608,20 @@ test('rankPantryRecipes filters by pantryReadiness threshold and reuses memoized
 		rankPantryRecipes(corpus, pantry, preferences, expiringTarget, now, {
 			pantryIndex: usableIndex,
 			matchIndex: targetIndex,
+			pantryReadiness: 'almost',
+			pantryMatches: memoizedMatches,
+			targetMatches
+		}).map((item) => item.id),
+		['one-missing-dish', 'almost-dish']
+	);
+	assert.deepEqual(
+		rankPantryRecipes(corpus, pantry, preferences, expiringTarget, now, {
+			pantryIndex: usableIndex,
+			matchIndex: targetIndex,
 			pantryReadiness: 'any',
 			pantryMatches: memoizedMatches,
 			targetMatches
 		}).map((item) => item.id),
-		['ready-dish', 'almost-dish', 'far-dish']
+		['ready-dish', 'one-missing-dish', 'almost-dish', 'far-dish']
 	);
 });
