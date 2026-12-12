@@ -12995,7 +12995,7 @@ test('deleteRecipes removes multiple recipes, meals, ratings, recipe shopping sc
 });
 
 test('inline refill of depleted expired pantry item retires checked shopping rows, enters usable pantry index, and supports snapshot undo rollback', () => {
-	const now = new Date('2026-12-10T12:00:00Z');
+	const now = new Date(2026, 11, 10, 12, 0, 0);
 	const initialPantry: Ingredient[] = [
 		{
 			id: 'milk-1',

@@ -1074,7 +1074,7 @@ test('adjustPantryItemQuantity and togglePantryItemStock clamp quantities, prese
 });
 
 test('adjustPantryItemQuantity and togglePantryItemStock clear expired dates on 0-to-positive refill while preserving non-expired dates, positive-stock dates, and monotonic restock baselines', () => {
-	const now = new Date('2026-12-10T12:00:00Z');
+	const now = new Date(2026, 11, 10, 12, 0, 0);
 	const initial: Ingredient[] = [
 		{
 			id: 'milk-depleted-expired',
