@@ -29,8 +29,11 @@
 		filterPantryItems,
 		groupPantryByCategory,
 		listPantryCategories,
+		pantryQuantityStep,
 		sortPantryItems,
 		summarizePantryStock,
+		type PantryCategoryGroup,
+		type PantryCategoryOption,
 		type PantryDraft,
 		type PantrySort,
 		type PantryStockFilter
@@ -67,6 +70,10 @@
 		collapsedPantryCategories = $bindable<Record<string, boolean>>({}),
 		pantryCategoryTabs = $bindable<HTMLDivElement | null>(null),
 		pantryCategoryOverflow = $bindable(measureFilterTabsOverflow(null)),
+		filteredPantry: providedFilteredPantry,
+		groupedPantry: providedGroupedPantry,
+		visiblePantry: providedVisiblePantry,
+		pantryCategories: providedPantryCategories,
 		now = new Date(),
 		hasSampleRecords,
 		scanBusy,
@@ -104,6 +111,10 @@
 		collapsedPantryCategories?: Record<string, boolean>;
 		pantryCategoryTabs?: HTMLDivElement | null;
 		pantryCategoryOverflow?: { left: boolean; right: boolean };
+		filteredPantry?: AppState['pantry'];
+		groupedPantry?: PantryCategoryGroup[];
+		visiblePantry?: AppState['pantry'];
+		pantryCategories?: PantryCategoryOption[];
 		now?: Date;
 		hasSampleRecords: boolean;
 		scanBusy: boolean;
@@ -140,20 +151,28 @@
 	let pantryStockSummary = $derived(summarizePantryStock(pantry));
 	let stockOptions = $derived(buildPantryStockOptions(pantryStockSummary));
 	let filteredPantry = $derived(
-		filterPantryItems(
-			pantry,
-			{
-				query: pantryQuery,
-				category: pantryCategory,
-				expiry: pantryFilter,
-				stock: pantryStock
-			},
-			now
-		)
+		providedFilteredPantry ??
+			filterPantryItems(
+				pantry,
+				{
+					query: pantryQuery,
+					category: pantryCategory,
+					expiry: pantryFilter,
+					stock: pantryStock
+				},
+				now
+			)
 	);
-	let visiblePantry = $derived(sortPantryItems(filteredPantry, pantrySort));
 	let shouldGroupPantry = $derived(pantrySort === 'category' && pantryCategory === 'all');
-	let groupedPantry = $derived(shouldGroupPantry ? groupPantryByCategory(filteredPantry) : []);
+	let groupedPantry = $derived(
+		providedGroupedPantry ?? (shouldGroupPantry ? groupPantryByCategory(filteredPantry) : [])
+	);
+	let visiblePantry = $derived(
+		providedVisiblePantry ??
+			(shouldGroupPantry
+				? groupedPantry.flatMap((group) => group.items)
+				: sortPantryItems(filteredPantry, pantrySort))
+	);
 	let pantryRowLabels = $derived.by(() => {
 		const disambiguateUseFirst = createLabelDisambiguator();
 		const disambiguateRestock = createLabelDisambiguator();
@@ -188,6 +207,10 @@
 			const amountText =
 				`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`.trim();
 			const lotQualifier = expiresText ? `expires ${expiresText}` : amountText || undefined;
+			const step = pantryQuantityStep(item.unit, item.quantity);
+			const unitText = normalizeLabelPart(item.unit);
+			const stepText = `${formatRecipeQuantity(step)}${unitText ? ` ${unitText}` : ''}`;
+			const stepQualifier = lotQualifier && lotQualifier !== stepText ? lotQualifier : undefined;
 			map.set(item.id, {
 				useFirst:
 					!editing && !depleted && expiry === 'soon' && item.quantity > 0
@@ -200,10 +223,10 @@
 						? disambiguateDiscardRestock(prefixSafeLabel('Discard & restock', name, lotQualifier))
 						: undefined,
 				dec: !editing
-					? disambiguateDec(prefixSafeLabel('Decrease quantity', name, lotQualifier))
+					? disambiguateDec(prefixSafeLabel('Decrease', `${name} by ${stepText}`, stepQualifier))
 					: undefined,
 				inc: !editing
-					? disambiguateInc(prefixSafeLabel('Increase quantity', name, lotQualifier))
+					? disambiguateInc(prefixSafeLabel('Increase', `${name} by ${stepText}`, stepQualifier))
 					: undefined,
 				stockToggle: !editing
 					? disambiguateStockToggle(
@@ -216,7 +239,9 @@
 		}
 		return map;
 	});
-	let pantryCategories = $derived(listPantryCategories(pantry, pantryCategory));
+	let pantryCategories = $derived(
+		providedPantryCategories ?? listPantryCategories(pantry, pantryCategory)
+	);
 	let pantryCategorySuggestions = $derived(buildPantryCategorySuggestions(pantryCategories));
 	let expiryOptions = $derived(buildPantryExpiryOptions(pantry, now));
 	let expiredInStockCount = $derived(
@@ -501,7 +526,16 @@
 	{@const expiry = expiryStatus(item.expires, now)}{@const itemDomId = encodeURIComponent(
 		item.id
 	)}{@const depleted = Number.isFinite(item.quantity) && item.quantity <= 0}{@const rowLabels =
-		pantryRowLabels.get(item.id)}
+		pantryRowLabels.get(item.id)}{@const step = pantryQuantityStep(
+		item.unit,
+		item.quantity
+	)}{@const unitText = normalizeLabelPart(
+		item.unit
+	)}{@const stepText = `${formatRecipeQuantity(step)}${unitText ? ` ${unitText}` : ''}`}{@const fallbackName =
+		normalizeLabelPart(item.name) || 'ingredient'}{@const decLabel =
+		rowLabels?.dec ??
+		prefixSafeLabel('Decrease', `${fallbackName} by ${stepText}`)}{@const incLabel =
+		rowLabels?.inc ?? prefixSafeLabel('Increase', `${fallbackName} by ${stepText}`)}
 	{#if pantryDraft?.id === item.id}<form
 			class="pantry-edit-form"
 			bind:this={pantryEditForm}
@@ -736,8 +770,9 @@
 				class="pantry-step-button"
 				data-pantry-dec={item.id}
 				disabled={depleted}
-				aria-label={rowLabels?.dec ?? prefixSafeLabel('Decrease quantity', item.name)}
-				onclick={() => void adjustPantryQuantity(item, -1)}
+				aria-label={decLabel}
+				title={decLabel}
+				onclick={() => void adjustPantryQuantity(item, -step)}
 				><Minus size={14} aria-hidden="true" /></button
 			><span class="pantry-amount" class:depleted
 				>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}</span
@@ -745,8 +780,9 @@
 				type="button"
 				class="pantry-step-button"
 				data-pantry-inc={item.id}
-				aria-label={rowLabels?.inc ?? prefixSafeLabel('Increase quantity', item.name)}
-				onclick={() => void adjustPantryQuantity(item, 1)}
+				aria-label={incLabel}
+				title={incLabel}
+				onclick={() => void adjustPantryQuantity(item, step)}
 				><Plus size={14} aria-hidden="true" /></button
 			>
 		</div>
@@ -976,11 +1012,17 @@
 			</div>
 		</div>{/if}
 </div>
-<div class="pantry-table">
+<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable pantry table needs keyboard focus at tablet widths.) -->
+<div
+	class="pantry-table"
+	role={visiblePantry.length ? 'region' : undefined}
+	aria-label={visiblePantry.length ? 'Pantry ingredients table' : undefined}
+	tabindex={visiblePantry.length ? 0 : undefined}
+>
 	{#if pantryDraft}<datalist id="pantry-category-suggestions">
 			{#each pantryCategorySuggestions as suggestion}<option value={suggestion}></option>{/each}
 		</datalist>{/if}
-	{#if visiblePantry.length}<div class="table-head" aria-hidden="true">
+	{#if filteredPantry.length}<div class="table-head" aria-hidden="true">
 			<span>INGREDIENT</span><span>AMOUNT</span><span>BEST BEFORE</span><span></span>
 		</div>
 		{#if shouldGroupPantry}<div class="pantry-sections">
@@ -1045,7 +1087,7 @@
 		<Carrot size={40} />
 		<h2>No ingredients yet</h2>
 		<p>Add a few things from your fridge to get started.</p>
-	</div>{:else if !visiblePantry.length}<div class="empty-state filtered-pantry-empty">
+	</div>{:else if !filteredPantry.length}<div class="empty-state filtered-pantry-empty">
 		<Carrot size={34} />
 		<h2>No matching ingredients</h2>
 		<p>Try another search, stock, category, or expiry filter.</p>
@@ -1331,6 +1373,7 @@
 		display: flex;
 		align-items: center;
 		justify-content: flex-end;
+		flex-wrap: wrap;
 		gap: 8px;
 	}
 	.pantry-stock-toggle {
@@ -1348,12 +1391,13 @@
 		cursor: pointer;
 	}
 	.pantry-stock-toggle.in-stock {
-		border-color: color-mix(in srgb, var(--green) 42%, var(--line));
-		background: color-mix(in srgb, var(--green) 12%, var(--surface));
-		color: var(--green);
+		border-color: var(--chip-active-border);
+		background: var(--chip-active-bg);
+		color: var(--ink);
+		font-weight: 600;
 	}
 	.pantry-stock-toggle.in-stock:hover {
-		background: color-mix(in srgb, var(--green) 18%, var(--surface));
+		background: var(--wash);
 	}
 	.pantry-stock-toggle.out-of-stock:hover {
 		background: var(--wash);

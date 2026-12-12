@@ -39,22 +39,7 @@ jobs:
           TZ: UTC
         run: npm test
       - name: Run date-sensitive tests across non-UTC timezones
-        run: |
-          for tz in Pacific/Honolulu Asia/Tokyo Pacific/Kiritimati; do
-            echo "Running date-sensitive tests under TZ=$tz"
-            TZ="$tz" npm test -- \
-              tests/aria-controls.test.ts \
-              tests/aria-labels.test.ts \
-              tests/butler-actions.test.ts \
-              tests/butler.test.ts \
-              tests/cli-reset-and-exits.test.ts \
-              tests/client-workflows.test.ts \
-              tests/domain.test.ts \
-              tests/kitchen-export.test.ts \
-              tests/kitchen-workflows.test.ts \
-              tests/planner.test.ts \
-              tests/recipe-import.test.ts
-          done
+        run: npm run test:tz
       - name: Build production app
         run: npm run build
       - name: Smoke-test production server
@@ -395,7 +380,9 @@ jobs:
               --tmpfs /tmp:rw,noexec,nosuid,size=32m,mode=1777 \
               --cap-drop ALL \
               --cap-add CHOWN \
+              --cap-add DAC_READ_SEARCH \
               --cap-add SETGID \
+              --cap-add SETPCAP \
               --cap-add SETUID \
               --security-opt no-new-privileges:true \
               -w /app \

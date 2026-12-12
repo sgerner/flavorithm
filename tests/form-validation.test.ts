@@ -147,19 +147,28 @@ test('meal, leftover, pantry, invite, thinking budget, and auth validators enfor
 		/200 characters or fewer/
 	);
 
+	assert.equal(validatePlannedServings(0.25), '');
+	assert.equal(validatePlannedServings(0.5), '');
 	assert.equal(validatePlannedServings(1), '');
+	assert.equal(validatePlannedServings(1.5), '');
+	assert.equal(validatePlannedServings(2.5), '');
 	assert.equal(validatePlannedServings(24), '');
 	assert.equal(validatePlannedServings(10_000), '');
-	assert.match(validatePlannedServings(0), /1 to 10,000/);
-	assert.match(validatePlannedServings(10_001), /1 to 10,000/);
-	assert.match(validatePlannedServings(2.5), /1 to 10,000/);
-	assert.match(validatePlannedServings(null), /1 to 10,000/);
+	assert.match(validatePlannedServings(0), /0\.25 to 10,000/);
+	assert.match(validatePlannedServings(0.24), /0\.25 to 10,000/);
+	assert.match(validatePlannedServings(-1), /0\.25 to 10,000/);
+	assert.match(validatePlannedServings(10_001), /0\.25 to 10,000/);
+	assert.match(validatePlannedServings(Number.NaN), /0\.25 to 10,000/);
+	assert.match(validatePlannedServings(null), /0\.25 to 10,000/);
 
 	assert.equal(validateLeftoverServings(0, 4), '');
+	assert.equal(validateLeftoverServings(1.5, 4), '');
+	assert.equal(validateLeftoverServings(0.5, 1.5), '');
+	assert.equal(validateLeftoverServings(1.5, 1.5), '');
 	assert.equal(validateLeftoverServings(4, 4), '');
 	assert.match(validateLeftoverServings(-1, 4), /0 to 4/);
 	assert.match(validateLeftoverServings(5, 4), /0 to 4/);
-	assert.match(validateLeftoverServings(1.5, 4), /0 to 4/);
+	assert.match(validateLeftoverServings(2, 1.5), /0 to 1\.5/);
 
 	assert.equal(validateRecipeLink(''), '');
 	assert.equal(validateRecipeLink('https://example.com/recipe'), '');
@@ -411,19 +420,22 @@ test('meal, leftover, pantry, invite, and auth validators enforce exact bounds',
 	assert.match(validateMealDate(''), /Choose a date/);
 	assert.match(validateMealDate('not-a-date'), /Choose a date/);
 
+	assert.equal(validatePlannedServings(0.25), '');
 	assert.equal(validatePlannedServings(1), '');
+	assert.equal(validatePlannedServings(2.5), '');
 	assert.equal(validatePlannedServings(24), '');
 	assert.equal(validatePlannedServings(10_000), '');
-	assert.match(validatePlannedServings(0), /1 to 10,000/);
-	assert.match(validatePlannedServings(10_001), /1 to 10,000/);
-	assert.match(validatePlannedServings(2.5), /1 to 10,000/);
-	assert.match(validatePlannedServings(null), /1 to 10,000/);
+	assert.match(validatePlannedServings(0), /0\.25 to 10,000/);
+	assert.match(validatePlannedServings(0.1), /0\.25 to 10,000/);
+	assert.match(validatePlannedServings(10_001), /0\.25 to 10,000/);
+	assert.match(validatePlannedServings(null), /0\.25 to 10,000/);
 
 	assert.equal(validateLeftoverServings(0, 4), '');
+	assert.equal(validateLeftoverServings(1.5, 4), '');
 	assert.equal(validateLeftoverServings(4, 4), '');
 	assert.match(validateLeftoverServings(-1, 4), /0 to 4/);
 	assert.match(validateLeftoverServings(5, 4), /0 to 4/);
-	assert.match(validateLeftoverServings(1.5, 4), /0 to 4/);
+	assert.match(validateLeftoverServings(2, 1.5), /0 to 1\.5/);
 
 	assert.equal(validateRecipeLink(''), '');
 	assert.equal(validateRecipeLink('https://example.com/recipe'), '');

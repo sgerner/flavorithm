@@ -2,9 +2,15 @@ import { HOST_CONNECTION_ID } from './ai-connections.ts';
 import { clearCachedCovers } from './cover-cache.ts';
 import { createInitialState, defaultPreferences, themes } from './data.ts';
 import { backfillSampleData } from './kitchen-workflows.ts';
-import { readPendingJournal } from './offline-sync.ts';
+import { readCoverUploadQueue, readPendingJournal } from './offline-sync.ts';
 import { COVER_PATH, MAX_RECIPES } from './domain.ts';
-import { isHttpsUrl, MAX_RECIPE_SOURCE_URL_LENGTH, normalizePinnedTags } from './recipe-draft.ts';
+import {
+	isHttpsUrl,
+	MAX_RECIPE_SOURCE_URL_LENGTH,
+	MAX_SERVINGS,
+	MIN_SERVINGS,
+	normalizePinnedTags
+} from './recipe-draft.ts';
 import type {
 	AppState,
 	Ingredient,
@@ -200,12 +206,14 @@ export function readCachedAccount(storage: StorageLike): User | null {
 	}
 }
 
-/** Restore the last local account in expired-session mode when unsynced journal deltas exist. */
+/** Restore the last local account in expired-session mode when unsynced journal deltas or queued cover uploads exist. */
 export function restoreExpiredSessionAccount(storage: StorageLike): User | null {
 	const cached = readCachedAccount(storage);
 	if (!cached) return null;
 	const journal = readPendingJournal(storage, cached);
-	return journal.records.length > 0 ? cached : null;
+	if (journal.records.length > 0) return cached;
+	const coverQueue = readCoverUploadQueue(storage, cached);
+	return coverQueue.ids.length > 0 ? cached : null;
 }
 
 export const SESSION_EXPIRED_CODE = 'session_expired';
@@ -235,6 +243,13 @@ export function isLocalSessionExpiredResponse(options: {
 		isRecord(options.data) &&
 		options.data.code === SESSION_EXPIRED_CODE
 	);
+}
+
+export type LocalStartupAuthFailure = 'session_expired' | 'recover_cached';
+
+/** Classify startup /api/auth?hydrate=1 failures in local auth mode before locking a cached household. */
+export function classifyLocalStartupAuthFailure(error: unknown): LocalStartupAuthFailure {
+	return isRecord(error) && error.status === 401 ? 'session_expired' : 'recover_cached';
 }
 
 export function shouldScheduleAutoSync(options: {
@@ -384,7 +399,8 @@ function sanitizeRecipes(value: unknown, fallback: Recipe[]): Recipe[] {
 			rawCookTime !== undefined ? Math.min(100_000 - (prepTime ?? 0), rawCookTime) : undefined;
 		const combinedSubTimes = (prepTime ?? 0) + (cookTime ?? 0);
 		const time = Math.max(clampNumber(raw.time, 0, 100_000, 0), combinedSubTimes);
-		const servings = Math.round(clampNumber(raw.servings, 1, 10_000, 2));
+		const servings =
+			Math.round(clampNumber(raw.servings, MIN_SERVINGS, MAX_SERVINGS, 2) * 100) / 100;
 		const difficulty = clampString(raw.difficulty, 80);
 		const cuisine = clampString(raw.cuisine, 100);
 		const tags = Array.isArray(raw.tags)
@@ -510,9 +526,9 @@ function sanitizeMeals(value: unknown, fallback: Meal[]): Meal[] {
 		const parsedServings = parseFiniteNumber(raw.servings);
 		const servings =
 			recipeId !== undefined
-				? Math.round(clampNumber(raw.servings, 1, 10_000, 2))
+				? Math.round(clampNumber(raw.servings, MIN_SERVINGS, MAX_SERVINGS, 2) * 100) / 100
 				: parsedServings !== undefined
-					? Math.round(Math.min(10_000, Math.max(1, parsedServings)))
+					? Math.round(Math.min(MAX_SERVINGS, Math.max(MIN_SERVINGS, parsedServings)) * 100) / 100
 					: undefined;
 		const completedAt =
 			recipeId !== undefined && typeof raw.completedAt === 'string' && raw.completedAt.trim()
@@ -814,11 +830,8 @@ function sanitizeMenus(value: unknown): MealMenu[] | undefined {
 					: undefined;
 			const rawServings = parseFiniteNumber(rawItem.servings);
 			const servings =
-				rawServings !== undefined &&
-				Number.isInteger(rawServings) &&
-				rawServings >= 1 &&
-				rawServings <= 10_000
-					? rawServings
+				rawServings !== undefined && rawServings >= MIN_SERVINGS && rawServings <= MAX_SERVINGS
+					? Math.round(rawServings * 100) / 100
 					: undefined;
 			if (recipeId !== undefined) {
 				if (servings === undefined) continue;

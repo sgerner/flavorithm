@@ -176,6 +176,7 @@ const pageHookBody = `{
 		set kitchenLoaded(value: boolean) { kitchenLoaded = value; },
 		get online() { return online; },
 		get syncReady() { return syncReady; },
+		get syncEditable() { return syncEditable; },
 		get pendingSync() { return pendingSync; },
 		get sendingSync() { return sendingSync; },
 		get syncErrors() { return syncErrors; },
@@ -225,6 +226,7 @@ const pageHookBody = `{
 		retrySync,
 		startSessionRenewal,
 		authenticate,
+		logout,
 		exportKitchen,
 		exportPendingChanges,
 		exportList,
@@ -578,6 +580,7 @@ type ManagedPageApi = {
 	kitchenLoaded: boolean;
 	readonly online: boolean;
 	readonly syncReady: boolean;
+	readonly syncEditable: boolean;
 	readonly pendingSync: boolean;
 	readonly sendingSync: boolean;
 	readonly syncErrors: string;
@@ -619,6 +622,7 @@ type ManagedPageApi = {
 	retrySync: (prefer?: 'local' | 'remote', expectedEtag?: string | null) => Promise<void>;
 	startSessionRenewal: () => void;
 	authenticate: (event: SubmitEvent) => Promise<void>;
+	logout: (eventOrOptions?: Event | { discardUnsynced?: boolean }) => Promise<void>;
 	exportKitchen: () => Promise<void>;
 	exportPendingChanges: () => void;
 	exportList: () => Promise<void>;
@@ -707,6 +711,7 @@ async function mountManagedHarness(options: {
 	authMode: 'oidc' | 'proxy' | 'local';
 	loginUrl?: string | null;
 	logoutUrl?: string | null;
+	initialOnline?: boolean;
 	seedLocalStorage?: Record<string, string>;
 	blockStorage?: boolean;
 	fetchImpl: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -719,7 +724,7 @@ async function mountManagedHarness(options: {
 	const windowListeners = new Map<string, Set<EventListener>>();
 	const assignedUrls: string[] = [];
 	let reloadCount = 0;
-	let navigatorOnline = true;
+	let navigatorOnline = options.initialOnline ?? true;
 	const downloads: Array<{ filename: string; text: string }> = [];
 	const blobContents = new Map<string, string>();
 
@@ -2864,5 +2869,293 @@ test('confirmed expiry blocks all household edits and exports until the same ide
 		assert.ok(oidcExport.state.shopping.some((item: { id: string }) => item.id === 'oidc-capers'));
 	} finally {
 		oidcHarness.dispose();
+	}
+});
+
+function seedLocalPendingKitchen(user: User, baseState: AppState, localState: AppState) {
+	const { store, storage } = makeEnumerableStorage();
+	storage.setItem('flavorithm-last-account', JSON.stringify(user));
+	offlineMod.writePendingJournal(storage, {
+		userId: user.id,
+		householdId: user.householdId,
+		base: baseState,
+		local: localState,
+		etag: '"etag-local-1"',
+		createdAt: 1_000,
+		updatedAt: 1_200,
+		writerId: 'tab-offline',
+		writeId: 'write-offline-1'
+	});
+	return Object.fromEntries(store);
+}
+
+const localUserAda: User = {
+	id: 'local-ada',
+	name: 'Ada Local',
+	email: 'ada@local.test',
+	householdId: 'house-local-ada',
+	emailVerified: true
+};
+
+test('local auth offline reload with pending edits stays unlocked, allows export and offline logout protection, and syncs on valid reconnect', async () => {
+	const baseState = dataMod.createNewUserState();
+	baseState.pantry = [
+		{ id: 'p-flour', name: 'Flour', quantity: 2, unit: 'kg', category: 'Pantry' }
+	];
+	const pendingState = structuredClone(baseState);
+	pendingState.pantry.push({
+		id: 'p-offline-basil',
+		name: 'Fresh basil',
+		quantity: 1,
+		unit: 'bunch',
+		category: 'Produce'
+	});
+
+	let serverState = structuredClone(baseState);
+	serverState.shopping = [
+		{
+			id: 's-remote-lemons',
+			name: 'Lemons',
+			quantity: 4,
+			unit: 'whole',
+			category: 'Produce',
+			checked: false
+		}
+	];
+	let serverEtag = '"etag-local-2"';
+	let offline = true;
+
+	const harness = await mountManagedHarness({
+		authMode: 'local',
+		initialOnline: false,
+		seedLocalStorage: seedLocalPendingKitchen(localUserAda, baseState, pendingState),
+		fetchImpl: async (input, init) => {
+			if (offline) throw new TypeError('Failed to fetch');
+			const url =
+				typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
+			if (url.includes('/api/auth')) {
+				return Response.json({
+					user: localUserAda,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null,
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				});
+			}
+			if (url.endsWith('/api/connections/chatgpt')) {
+				return Response.json({ configured: false, mode: 'unavailable', accounts: [] });
+			}
+			if (url.endsWith('/api/state') && (!init?.method || init.method === 'GET')) {
+				return Response.json(
+					{
+						state: serverState,
+						userId: localUserAda.id,
+						householdId: localUserAda.householdId
+					},
+					{ headers: { ETag: serverEtag } }
+				);
+			}
+			if (url.endsWith('/api/state') && init?.method === 'PUT') {
+				if (new Headers(init.headers).get('If-Match') !== serverEtag) {
+					return Response.json({ error: 'Precondition failed' }, { status: 412 });
+				}
+				const body = JSON.parse(String(init.body));
+				assert.equal(body.expectedUserId, localUserAda.id);
+				assert.equal(body.expectedHouseholdId, localUserAda.householdId);
+				serverState = guestMod.sanitizeKitchenState(body.state);
+				serverEtag = '"etag-local-3"';
+				return Response.json({ state: serverState }, { headers: { ETag: serverEtag } });
+			}
+			throw new Error(`Unexpected local offline-reload request: ${url}`);
+		}
+	});
+
+	try {
+		const { page, localStore, downloads } = harness;
+		assert.equal(page.online, false);
+		assert.equal(page.user?.id, localUserAda.id);
+		assert.equal(page.sessionExpired, false);
+		assert.equal(page.householdLocked, false);
+		assert.equal(page.syncEditable, true);
+		assert.equal(page.pendingSync, true);
+		assert.equal(page.toast, 'Working locally. Pending edits will retry when you reconnect.');
+		assert.ok(
+			page.kitchen.pantry.some((item) => item.id === 'p-offline-basil'),
+			'pending pantry edit is restored into unlocked kitchen'
+		);
+
+		const offlineBanner = harness.renderSyncBanner();
+		assert.match(offlineBanner, /Offline · Changes pending on this device/);
+		assert.match(offlineBanner, /Back up my changes/);
+
+		// Backup export works while offline instead of failing with HOUSEHOLD_LOCKED_EXPORT_MESSAGE.
+		await page.exportKitchen();
+		assert.equal(downloads.length, 1);
+		assert.notEqual(page.toast, guestMod.HOUSEHOLD_LOCKED_EXPORT_MESSAGE);
+		const exported = JSON.parse(downloads[0].text);
+		assert.ok(
+			exported.state.pantry.some((item: { id: string }) => item.id === 'p-offline-basil'),
+			'offline export includes pending household edit'
+		);
+
+		// Offline logout protection keeps the user signed in and retains flavorithm-last-account.
+		await page.logout({ discardUnsynced: true });
+		assert.equal(page.user?.id, localUserAda.id);
+		assert.equal(localStore.has('flavorithm-last-account'), true);
+		assert.equal(page.sessionExpired, false);
+		assert.equal(page.householdLocked, false);
+
+		// Reconnecting online with a valid session syncs pending edits cleanly.
+		offline = false;
+		harness.setOnline(true);
+		await flushMicrotasks();
+		await flushMicrotasks();
+
+		assert.equal(page.online, true);
+		assert.equal(page.sessionExpired, false);
+		assert.equal(page.householdLocked, false);
+		assert.equal(page.pendingSync, false);
+		assert.equal(page.syncReady, true);
+		assert.ok(serverState.pantry.some((item) => item.id === 'p-offline-basil'));
+		assert.ok(page.kitchen.shopping.some((item) => item.id === 's-remote-lemons'));
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('local auth reconnect after offline reload locks the kitchen and preserves pending edits when /api/auth returns user: null', async () => {
+	const baseState = dataMod.createNewUserState();
+	const pendingState = structuredClone(baseState);
+	pendingState.pantry = [
+		{ id: 'p-expired-save', name: 'Saffron', quantity: 1, unit: 'pinch', category: 'Spices' }
+	];
+	let offline = true;
+
+	const harness = await mountManagedHarness({
+		authMode: 'local',
+		initialOnline: false,
+		seedLocalStorage: seedLocalPendingKitchen(localUserAda, baseState, pendingState),
+		fetchImpl: async (input) => {
+			if (offline) throw new TypeError('Failed to fetch');
+			const url =
+				typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
+			if (url.includes('/api/auth')) {
+				return Response.json({
+					user: null,
+					authMode: 'local',
+					loginUrl: null,
+					logoutUrl: null,
+					capabilities: { emailDelivery: false, recipeSearch: false }
+				});
+			}
+			throw new Error(`Unexpected request on expired reconnect: ${url}`);
+		}
+	});
+
+	try {
+		const { page, localStore } = harness;
+		assert.equal(page.sessionExpired, false);
+		assert.equal(page.householdLocked, false);
+		assert.equal(page.syncEditable, true);
+
+		offline = false;
+		harness.setOnline(true);
+		await flushMicrotasks();
+		await flushMicrotasks();
+
+		assert.equal(page.sessionExpired, true);
+		assert.equal(page.householdLocked, true);
+		assert.equal(page.pendingSync, true);
+		assert.equal(page.toast, guestMod.SESSION_EXPIRED_MESSAGE);
+		assert.ok(
+			[...localStore.keys()].some((key) =>
+				key.startsWith(
+					`flavorithm-pending-journal:v1:${encodeURIComponent(localUserAda.id)}:${encodeURIComponent(localUserAda.householdId)}:`
+				)
+			),
+			'pending edits remain preserved in localStorage until sign-in'
+		);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('local auth online HTTP 503 startup failure with pending edits keeps kitchen unlocked, reports load error in SyncStatus, and allows export', async () => {
+	const baseState = dataMod.createNewUserState();
+	const pendingState = structuredClone(baseState);
+	pendingState.pantry = [
+		{ id: 'p-503-thyme', name: 'Thyme', quantity: 2, unit: 'sprig', category: 'Produce' }
+	];
+
+	const harness = await mountManagedHarness({
+		authMode: 'local',
+		initialOnline: true,
+		seedLocalStorage: seedLocalPendingKitchen(localUserAda, baseState, pendingState),
+		fetchImpl: async (input) => {
+			const url =
+				typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
+			if (url.includes('/api/auth?hydrate=1')) {
+				return Response.json({ error: 'Database temporarily unavailable' }, { status: 503 });
+			}
+			throw new Error(`Unexpected request in 503 startup test: ${url}`);
+		}
+	});
+
+	try {
+		const { page, downloads } = harness;
+		assert.equal(page.online, true);
+		assert.equal(page.user?.id, localUserAda.id);
+		assert.equal(page.sessionExpired, false);
+		assert.equal(page.householdLocked, false);
+		assert.equal(page.syncEditable, true);
+		assert.equal(page.pendingSync, true);
+		assert.equal(page.syncBannerError, 'Database temporarily unavailable');
+		assert.match(harness.renderSyncBanner(), /Database temporarily unavailable/);
+
+		await page.exportKitchen();
+		assert.equal(downloads.length, 1);
+		const exported = JSON.parse(downloads[0].text);
+		assert.ok(exported.state.pantry.some((item: { id: string }) => item.id === 'p-503-thyme'));
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('local auth confirmed HTTP 401 startup failure with pending edits locks the kitchen and shows only SESSION_EXPIRED_MESSAGE', async () => {
+	const baseState = dataMod.createNewUserState();
+	const pendingState = structuredClone(baseState);
+	pendingState.pantry = [
+		{ id: 'p-401-mint', name: 'Mint', quantity: 1, unit: 'bunch', category: 'Produce' }
+	];
+
+	const harness = await mountManagedHarness({
+		authMode: 'local',
+		initialOnline: true,
+		seedLocalStorage: seedLocalPendingKitchen(localUserAda, baseState, pendingState),
+		fetchImpl: async (input) => {
+			const url =
+				typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
+			if (url.includes('/api/auth?hydrate=1')) {
+				return Response.json(
+					{ error: 'Authentication required', code: guestMod.SESSION_EXPIRED_CODE },
+					{ status: 401 }
+				);
+			}
+			throw new Error(`Unexpected request in 401 startup test: ${url}`);
+		}
+	});
+
+	try {
+		const { page, downloads } = harness;
+		assert.equal(page.user?.id, localUserAda.id);
+		assert.equal(page.sessionExpired, true);
+		assert.equal(page.householdLocked, true);
+		assert.equal(page.pendingSync, true);
+		assert.equal(page.toast, guestMod.SESSION_EXPIRED_MESSAGE);
+
+		await page.exportKitchen();
+		assert.equal(downloads.length, 0);
+	} finally {
+		harness.dispose();
 	}
 });
