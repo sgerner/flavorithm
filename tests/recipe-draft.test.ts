@@ -43,6 +43,7 @@ import {
 	moveDraftItem,
 	moveDraftStep,
 	normalizePinnedTags,
+	resolveRecipeNutritionStale,
 	normalizeRecipeSourceUrl,
 	NUTRITION_FIELDS,
 	openClosedImportNotes,
@@ -337,6 +338,88 @@ test('manual nutrition overrides keep nutritionStale false even when quantities 
 	assert.equal(result.recipe.nutritionStale, false);
 	assert.equal(result.recipe.nutrition.calories, 380);
 	assert.equal(result.recipe.nutrition.protein, 22);
+});
+
+test('resolveRecipeNutritionStale handles combined edits, zero macros, untouched fixtures, and mismatched macro sources', () => {
+	const zeroNutrition = {
+		calories: 0,
+		fat: 0,
+		saturatedFat: 0,
+		sodium: 0,
+		carbs: 0,
+		fiber: 0,
+		sugar: 0,
+		protein: 0
+	};
+	const nonZeroNutrition = {
+		...zeroNutrition,
+		calories: 480,
+		protein: 32
+	};
+
+	// Combined quantity + non-zero macro update clears staleness when quantities match macro source.
+	assert.equal(
+		resolveRecipeNutritionStale({
+			nutrition: nonZeroNutrition,
+			previousStale: true,
+			quantitiesChanged: true,
+			nutritionChanged: true
+		}),
+		false
+	);
+
+	// Quantity-only edit marks nutrition stale.
+	assert.equal(
+		resolveRecipeNutritionStale({
+			nutrition: nonZeroNutrition,
+			previousStale: false,
+			quantitiesChanged: true,
+			nutritionChanged: false
+		}),
+		true
+	);
+
+	// Concurrent household quantity mismatch keeps nutrition stale even when non-zero macros changed.
+	assert.equal(
+		resolveRecipeNutritionStale({
+			nutrition: nonZeroNutrition,
+			previousStale: false,
+			quantitiesChanged: false,
+			nutritionChanged: true,
+			quantitiesMismatchNutritionSource: true
+		}),
+		true
+	);
+
+	// All-zero macros mark stale when manual or when macros were cleared, while preserving undefined on untouched non-manual fixtures.
+	assert.equal(
+		resolveRecipeNutritionStale({
+			nutrition: zeroNutrition,
+			provenance: 'manual',
+			quantitiesChanged: false,
+			nutritionChanged: false
+		}),
+		true
+	);
+	assert.equal(
+		resolveRecipeNutritionStale({
+			nutrition: zeroNutrition,
+			provenance: 'web-import',
+			quantitiesChanged: false,
+			nutritionChanged: true
+		}),
+		true
+	);
+	assert.equal(
+		resolveRecipeNutritionStale({
+			nutrition: zeroNutrition,
+			provenance: 'web-import',
+			previousStale: undefined,
+			quantitiesChanged: false,
+			nutritionChanged: false
+		}),
+		undefined
+	);
 });
 
 test('shouldOpenDraftNutrition opens disclosure for stale or invalid drafts and preserves partial-macro staleness until manually edited', () => {

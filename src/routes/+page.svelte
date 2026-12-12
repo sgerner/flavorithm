@@ -9182,7 +9182,9 @@
 				return { status: 'conflict', conflicts: result.conflicts };
 			}
 			const returnTarget = editorReturnFocus;
-			kitchen = upsertEditedRecipe(kitchen, { ...result.recipe, saved: true });
+			kitchen = upsertEditedRecipe(kitchen, { ...result.recipe, saved: true }, undefined, {
+				preserveNutritionStale: true
+			});
 			if (previous) {
 				reconcileCookingSessionSteps(result.recipe.id, previous.steps, result.recipe.steps);
 			}

@@ -195,6 +195,23 @@ test('editing an open saved recipe preserves selectedId on cancel and updates sa
 			?.nutritionStale,
 		false
 	);
+
+	// Combined quantity and non-zero macro edits clear nutritionStale and nutritionNeedsRefresh.
+	const combinedRescaleAndMacros = applyEditedRecipe(rescaled.recipes, rescaled.selectedId, {
+		...rescaled.saved!,
+		servings: 8,
+		ingredients: [
+			...rescaled.saved!.ingredients,
+			{ name: 'chicken breast', quantity: 400, unit: 'g' }
+		],
+		nutrition: { ...rescaled.saved!.nutrition, calories: 580, protein: 35 }
+	});
+	assert.equal(combinedRescaleAndMacros.nutritionNeedsRefresh, false);
+	assert.equal(
+		resolveSelectedRecipe(combinedRescaleAndMacros.recipes, combinedRescaleAndMacros.selectedId)
+			?.nutritionStale,
+		false
+	);
 });
 
 test('Basil edit subflow with selectedId === null keeps selectedId null on cancel and promotes saved or unsaved recipes on save', () => {

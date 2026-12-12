@@ -2700,6 +2700,54 @@ test('editing a recipe refreshes scheduled weeks and existing recipe scopes inde
 	assert.equal(withoutRecipeScope.shopping.length, 0);
 	assert.equal(recipeNeedsNutritionRefresh(pasta, { ...pasta, title: 'Renamed' }), false);
 	assert.equal(recipeNeedsNutritionRefresh(pasta, { ...pasta, servings: 4 }), true);
+
+	// Updating quantities alongside non-zero nutrition clears nutritionStale.
+	const combinedUpsert = upsertRecipe(
+		state({ recipes: [{ ...pasta, nutritionStale: true }] }),
+		{
+			...pasta,
+			servings: 4,
+			nutrition: { ...pasta.nutrition, calories: 610, protein: 26 }
+		},
+		now
+	);
+	assert.equal(combinedUpsert.recipes[0].nutritionStale, false);
+
+	// preserveNutritionStale keeps pre-computed staleness from 3-way merge intact.
+	const preservedStale = saveEditedRecipe(
+		state({ recipes: [pasta] }),
+		{
+			...pasta,
+			nutrition: { ...pasta.nutrition, calories: 610, protein: 26 },
+			nutritionStale: true
+		},
+		now,
+		{ preserveNutritionStale: true }
+	);
+	assert.equal(preservedStale.recipes[0].nutritionStale, true);
+
+	// Untouched zero-macro non-manual fixtures keep nutritionStale undefined.
+	const zeroNonManual = recipe({
+		id: 'zero-fixture',
+		provenance: 'web-import',
+		nutrition: {
+			calories: 0,
+			fat: 0,
+			saturatedFat: 0,
+			sodium: 0,
+			carbs: 0,
+			fiber: 0,
+			sugar: 0,
+			protein: 0
+		}
+	});
+	delete zeroNonManual.nutritionStale;
+	const untouchedZero = upsertRecipe(
+		state({ recipes: [zeroNonManual] }),
+		{ ...zeroNonManual, title: 'Renamed Zero Fixture' },
+		now
+	);
+	assert.equal(untouchedZero.recipes[0].nutritionStale, undefined);
 });
 
 test('unsaved recipes open for manual editing and save cleanly to the collection', () => {
