@@ -21,7 +21,7 @@ import { mergeKitchenStates } from '#lib/offline-sync.ts';
 import { groupRecipeIngredients, groupRecipeSteps } from '#lib/recipe-detail.ts';
 import { AIRequestSchema } from '#lib/server/ai.ts';
 import { validateKitchenState } from '#lib/state-schema.ts';
-import type { Meal, Recipe } from '#lib/types.ts';
+import type { Ingredient, Meal, Preferences, Recipe } from '#lib/types.ts';
 import {
 	applyEditedRecipe,
 	applyNutritionRefresh,
@@ -118,6 +118,7 @@ test('recipe filter helpers detect active filters and reset to defaults', () => 
 		ratingFilter: 'any',
 		maxTime: null,
 		pantryOnly: false,
+		pantryReadiness: 'any',
 		presets: []
 	});
 	assert.equal(hasActiveRecipeFilters(defaults), false);
@@ -1785,6 +1786,7 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 		ratingFilter: 'any',
 		maxTime: null,
 		pantryOnly: false,
+		pantryReadiness: 'any',
 		presets: []
 	});
 
@@ -1801,6 +1803,7 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 			ratingFilter: '4+',
 			maxTime: 30,
 			pantryOnly: true,
+			pantryReadiness: 'ready',
 			presets: ['Plant-powered']
 		},
 		kind: 'tag',
@@ -1820,6 +1823,7 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 		ratingFilter: 'any',
 		maxTime: null,
 		pantryOnly: false,
+		pantryReadiness: 'any',
 		presets: []
 	});
 
@@ -3574,6 +3578,153 @@ test('staged browse pipeline matches baseline across filters, facets, conflicts,
 			}
 		}
 	}
+});
+
+test('rankPantryRecipes filters by pantryReadiness threshold and reuses memoized pantryMatches across full and expiring stock', () => {
+	const now = new Date(2026, 9, 22, 12);
+	const preferences: Preferences = createInitialState().preferences;
+	const pantry: Ingredient[] = [
+		{
+			id: 'p-spinach',
+			name: 'spinach',
+			quantity: 4,
+			unit: 'cup',
+			category: 'Produce',
+			expires: '2026-10-23'
+		},
+		{ id: 'p-garlic', name: 'garlic', quantity: 6, unit: 'clove', category: 'Produce' },
+		{ id: 'p-oil', name: 'olive oil', quantity: 6, unit: 'tbsp', category: 'Pantry' },
+		{ id: 'p-lemon', name: 'lemon', quantity: 2, unit: 'each', category: 'Produce' }
+	];
+	const readyDish: Recipe = {
+		...recipe('ready-dish'),
+		ingredients: [
+			{ name: 'spinach', quantity: 2, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' },
+			{ name: 'olive oil', quantity: 1, unit: 'tbsp' }
+		]
+	};
+	const oneMissingDish: Recipe = {
+		...recipe('one-missing-dish'),
+		ingredients: [
+			{ name: 'spinach', quantity: 2, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' },
+			{ name: 'olive oil', quantity: 1, unit: 'tbsp' },
+			{ name: 'feta', quantity: 0.5, unit: 'cup' }
+		]
+	};
+	const almostDish: Recipe = {
+		...recipe('almost-dish'),
+		ingredients: [
+			{ name: 'spinach', quantity: 2, unit: 'cup' },
+			{ name: 'olive oil', quantity: 1, unit: 'tbsp' },
+			{ name: 'orzo', quantity: 1, unit: 'cup' },
+			{ name: 'feta', quantity: 0.5, unit: 'cup' }
+		]
+	};
+	const farDish: Recipe = {
+		...recipe('far-dish'),
+		ingredients: [
+			{ name: 'spinach', quantity: 1, unit: 'cup' },
+			{ name: 'coconut milk', quantity: 1, unit: 'cup' },
+			{ name: 'curry paste', quantity: 2, unit: 'tbsp' },
+			{ name: 'tofu', quantity: 14, unit: 'oz' },
+			{ name: 'rice', quantity: 1, unit: 'cup' }
+		]
+	};
+	const noMatchSmallDish: Recipe = {
+		...recipe('no-match-small-dish'),
+		ingredients: [
+			{ name: 'orzo', quantity: 1, unit: 'cup' },
+			{ name: 'feta', quantity: 0.5, unit: 'cup' }
+		]
+	};
+	const emptyDish: Recipe = {
+		...recipe('empty-dish'),
+		ingredients: []
+	};
+
+	const corpus = [readyDish, oneMissingDish, almostDish, farDish, noMatchSmallDish, emptyDish];
+	const usableIndex = indexUsablePantry(pantry, now);
+	const memoizedMatches = new Map(
+		corpus.map((item) => [item.id, matchRecipePantry(item, usableIndex, now)])
+	);
+
+	// Ready now returns only recipes with totalRequired > 0 and missingCount === 0
+	const readyRanked = rankPantryRecipes(corpus, pantry, preferences, undefined, now, {
+		pantryIndex: usableIndex,
+		matchIndex: usableIndex,
+		pantryReadiness: 'ready',
+		pantryMatches: memoizedMatches,
+		targetMatches: memoizedMatches
+	});
+	assert.deepEqual(
+		readyRanked.map((item) => item.id),
+		['ready-dish']
+	);
+
+	// Missing 1-2 returns only recipes with available > 0 and 1 <= missingCount <= 2 (excluding ready recipes)
+	const almostRanked = rankPantryRecipes(corpus, pantry, preferences, undefined, now, {
+		pantryIndex: usableIndex,
+		matchIndex: usableIndex,
+		pantryReadiness: 'almost',
+		pantryMatches: memoizedMatches,
+		targetMatches: memoizedMatches
+	});
+	assert.deepEqual(
+		almostRanked.map((item) => item.id),
+		['one-missing-dish', 'almost-dish']
+	);
+
+	// Any match returns all recipes with available > 0
+	const anyRanked = rankPantryRecipes(corpus, pantry, preferences, undefined, now, {
+		pantryIndex: usableIndex,
+		matchIndex: usableIndex,
+		pantryReadiness: 'any',
+		pantryMatches: memoizedMatches,
+		targetMatches: memoizedMatches
+	});
+	assert.deepEqual(
+		anyRanked.map((item) => item.id),
+		['ready-dish', 'one-missing-dish', 'almost-dish', 'far-dish']
+	);
+
+	// Targeted expiring ingredient respects full-pantry readiness thresholds
+	const expiringTarget = [pantry[0]!];
+	const targetIndex = indexUsablePantry(expiringTarget, now);
+	const targetMatches = new Map(
+		corpus.map((item) => [item.id, matchRecipePantry(item, targetIndex, now)])
+	);
+	assert.deepEqual(
+		rankPantryRecipes(corpus, pantry, preferences, expiringTarget, now, {
+			pantryIndex: usableIndex,
+			matchIndex: targetIndex,
+			pantryReadiness: 'ready',
+			pantryMatches: memoizedMatches,
+			targetMatches
+		}).map((item) => item.id),
+		['ready-dish']
+	);
+	assert.deepEqual(
+		rankPantryRecipes(corpus, pantry, preferences, expiringTarget, now, {
+			pantryIndex: usableIndex,
+			matchIndex: targetIndex,
+			pantryReadiness: 'almost',
+			pantryMatches: memoizedMatches,
+			targetMatches
+		}).map((item) => item.id),
+		['one-missing-dish', 'almost-dish']
+	);
+	assert.deepEqual(
+		rankPantryRecipes(corpus, pantry, preferences, expiringTarget, now, {
+			pantryIndex: usableIndex,
+			matchIndex: targetIndex,
+			pantryReadiness: 'any',
+			pantryMatches: memoizedMatches,
+			targetMatches
+		}).map((item) => item.id),
+		['ready-dish', 'one-missing-dish', 'almost-dish', 'far-dish']
+	);
 });
 
 test('pickRandomRecipe handles empty lists, single items, deterministic random seeds, and excludeId', () => {
