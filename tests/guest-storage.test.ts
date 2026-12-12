@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
 import { createInitialState, createNewUserState, defaultPreferences } from '../src/lib/data.ts';
 import { buildShoppingList } from '../src/lib/domain.ts';
-import { writePendingJournal } from '../src/lib/offline-sync.ts';
+import {
+	enqueueCoverUploadIds,
+	readPendingJournal,
+	writePendingJournal
+} from '../src/lib/offline-sync.ts';
 import {
 	clearGuestData,
 	clearGuestKitchen,
@@ -226,6 +230,22 @@ test('restoreExpiredSessionAccount only restores cached accounts that have unsyn
 		writerId: 'tab-1',
 		writeId: 'w-1'
 	});
+	assert.deepEqual(restoreExpiredSessionAccount(storage), user);
+});
+
+test('restoreExpiredSessionAccount restores cached account when pending journal is empty and cover upload queue has queued IDs', () => {
+	const user: User = {
+		id: 'user-cover-only',
+		householdId: 'home-cover-only',
+		name: 'Ada',
+		email: 'ada-covers@example.test'
+	};
+	const values = new Map<string, string>([['flavorithm-last-account', JSON.stringify(user)]]);
+	const storage = memoryStorage(values);
+	assert.equal(restoreExpiredSessionAccount(storage), null);
+
+	enqueueCoverUploadIds(storage, user, ['a'.repeat(64)]);
+	assert.equal(readPendingJournal(storage, user).records.length, 0);
 	assert.deepEqual(restoreExpiredSessionAccount(storage), user);
 });
 
