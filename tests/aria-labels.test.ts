@@ -7,6 +7,7 @@ import {
 	disambiguateLabels,
 	normalizeLabelPart,
 	prefixSafeLabel,
+	savedMenuRowLabels,
 	shoppingNoteLabels,
 	shoppingRowLabels,
 	startsWithVisibleLabel
@@ -1513,4 +1514,34 @@ test('+page.svelte renders unique prefix-safe button names across recipe cards, 
 	assert.equal(row3Labels.noteCancel, undefined);
 	assert.equal(row3Labels.noteSave, undefined);
 	assert.equal(row3Labels.noteClear, undefined);
+});
+
+test('savedMenuRowLabels builds prefix-safe and disambiguated apply, rename, and delete labels', () => {
+	const weekLabels = savedMenuRowLabels(
+		[
+			{ id: 'm1', name: 'Weeknight Favorites' },
+			{ id: 'm2', name: 'Weeknight   Favorites' },
+			{ id: 'm3', name: '   ' }
+		],
+		'Apply to week'
+	);
+
+	assert.equal(weekLabels.get('m1')?.apply, 'Apply to week Weeknight Favorites');
+	assert.equal(weekLabels.get('m2')?.apply, 'Apply to week Weeknight Favorites (2)');
+	assert.equal(weekLabels.get('m3')?.apply, 'Apply to week saved menu');
+
+	assert.equal(weekLabels.get('m1')?.rename, 'Rename Weeknight Favorites');
+	assert.equal(weekLabels.get('m2')?.rename, 'Rename Weeknight Favorites (2)');
+	assert.equal(weekLabels.get('m1')?.delete, 'Delete Weeknight Favorites');
+	assert.equal(weekLabels.get('m2')?.delete, 'Delete Weeknight Favorites (2)');
+	assert.equal(weekLabels.get('m1')?.renameInput, 'New name for Weeknight Favorites');
+	assert.equal(weekLabels.get('m2')?.renameInput, 'New name for Weeknight Favorites (2)');
+
+	for (const labels of weekLabels.values()) {
+		assert.equal(startsWithVisibleLabel(labels.apply, 'Apply to week'), true);
+	}
+
+	const customDateLabels = savedMenuRowLabels([{ id: 'm1', name: 'Holiday Prep' }], 'Apply menu');
+	assert.equal(customDateLabels.get('m1')?.apply, 'Apply menu Holiday Prep');
+	assert.equal(startsWithVisibleLabel(customDateLabels.get('m1')!.apply, 'Apply menu'), true);
 });
