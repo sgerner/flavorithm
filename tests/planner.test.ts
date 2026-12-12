@@ -13057,6 +13057,39 @@ test('pickerQuery filters pre-ranked pickerBaseRecipes with zero rankRecipes or 
 		assert.equal(rankCalls, 4);
 		assert.equal(conflictMapCalls, 3);
 		assert.equal(conflictCalls, 0);
+
+		// Jump-to-date (#416) and random planner picker (#418) work against filtered
+		// pre-ranked pickerBaseRecipes without triggering extra ranking or conflict calls.
+		const targetDate = new Date();
+		targetDate.setDate(targetDate.getDate() + 14);
+		const targetKey = api.dateKey(targetDate);
+		api.jumpToDate(targetKey);
+		api.openRecipePicker({ date: targetKey, slot: 'Dinner' });
+		api.pickerQuery = 'chili';
+		assert.deepEqual(
+			Array.from(api.rankedPickerRecipes, (r) => r.id),
+			['r-chili']
+		);
+		api.pickRandomPlannerRecipe();
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(api.kitchen.meals[0]?.date, targetKey);
+		assert.equal(api.kitchen.meals[0]?.slot, 'Dinner');
+		assert.equal(api.kitchen.meals[0]?.recipeId, 'r-chili');
+		assert.equal(
+			rankCalls,
+			4,
+			'jumpToDate and pickRandomPlannerRecipe must not trigger extra rankRecipes calls'
+		);
+		assert.equal(
+			conflictCalls,
+			0,
+			'jumpToDate and pickRandomPlannerRecipe must not call evaluateRecipeConflicts'
+		);
+		assert.equal(
+			conflictMapCalls,
+			3,
+			'jumpToDate and pickRandomPlannerRecipe must not recompute evaluateRecipeConflictsMap'
+		);
 	} finally {
 		harness.dispose();
 	}
