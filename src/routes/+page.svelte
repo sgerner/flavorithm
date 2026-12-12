@@ -71,7 +71,8 @@
 		focusFirstMatching,
 		focusHandoff,
 		focusTrap,
-		hasLostFocus
+		hasLostFocus,
+		isFocusableElement
 	} from '#lib/focus.ts';
 	import {
 		classifyAuthServerError,
@@ -234,8 +235,11 @@
 	import {
 		buildShoppingList,
 		formatRecipeQuantity,
+		matchesPantryReadiness,
 		parseIngredientBatch,
-		preferenceSummary
+		preferenceSummary,
+		type PantryReadinessFilter,
+		type RecipePantryMatch
 	} from '#lib/domain.ts';
 	import {
 		activeMealPlanScopes,
@@ -329,6 +333,7 @@
 		formatPinnedQuickAddNotice,
 		pantryFocusSelectors,
 		resolveNextSurvivingRowId,
+		createShoppingItemFromSuggestion,
 		shoppingFocusSelectors,
 		shoppingSourceLabel as formatShoppingSourceLabel,
 		switchShoppingDraft,
@@ -336,7 +341,8 @@
 		togglePantryItemStock,
 		type PantryFocusKind,
 		type ShoppingDraftWithId,
-		type ShoppingNoteDraft
+		type ShoppingNoteDraft,
+		type ShoppingQuickAddSelection
 	} from '#lib/list-editors.ts';
 	import {
 		COMPLEXITY_VALUES,
@@ -408,9 +414,11 @@
 		measureFilterTabsOverflow,
 		normalizeRecipeFacetKey,
 		normalizeRecipeTagLabel,
+		formatPantryReadinessLabel,
 		normalizeRecipeTagMatchKey,
 		normalizeSavedFilterName,
 		observeFilterTabsOverflow,
+		PANTRY_READINESS_OPTIONS,
 		pickRandomRecipe,
 		QUICK_AND_EASY_FILTER,
 		QUICK_AND_EASY_MAX_TIME,
@@ -919,6 +927,7 @@
 	let ratingFilter = $state<RecipeRatingFilter>('any');
 	let maxTime = $state<CookingTimeOption | null>(null);
 	let pantryOnly = $state(false);
+	let pantryReadiness = $state<PantryReadinessFilter>('any');
 	let selectedPresets = $state<RecipePresetFilter[]>([]);
 	let priorityPantryIds = $state<string[]>([]);
 	let query = $state('');
@@ -960,6 +969,7 @@
 			ratingFilter,
 			maxTime,
 			pantryOnly,
+			pantryReadiness,
 			presets: selectedPresets,
 			cookStatus
 		})
@@ -1020,6 +1030,7 @@
 		ratingFilter = next.ratingFilter ?? 'any';
 		maxTime = next.maxTime ?? null;
 		pantryOnly = Boolean(next.pantryOnly);
+		pantryReadiness = next.pantryReadiness ?? 'any';
 		selectedPresets = [...(next.presets ?? [])];
 		cookStatus = next.cookStatus ?? 'all';
 	}
@@ -1031,6 +1042,7 @@
 		lastActivePill = DEFAULT_RECIPE_FILTER;
 		priorityPantryIds = [];
 		pantryOnly = false;
+		pantryReadiness = 'any';
 		maxTime = null;
 		selectedPresets = [];
 		cookStatus = 'all';
@@ -1042,7 +1054,10 @@
 		lastActivePill = nextActive ? PANTRY_FILTER : DEFAULT_RECIPE_FILTER;
 		pantryOnly = nextActive;
 		if (filter === PANTRY_FILTER) filter = DEFAULT_RECIPE_FILTER;
-		if (!nextActive) priorityPantryIds = [];
+		if (!nextActive) {
+			priorityPantryIds = [];
+			pantryReadiness = 'any';
+		}
 		announceRecipeFilter(false);
 	}
 	function toggleQuickAndEasyFilter() {
@@ -1063,8 +1078,18 @@
 	}
 	function clearPantryFilter() {
 		pantryOnly = false;
+		pantryReadiness = 'any';
 		if (filter === PANTRY_FILTER) filter = DEFAULT_RECIPE_FILTER;
 		priorityPantryIds = [];
+		announceRecipeFilter(false);
+	}
+	function setPantryReadiness(next: PantryReadinessFilter) {
+		if (pantryReadiness === next) return;
+		pantryReadiness = next;
+		announceRecipeFilter(false);
+	}
+	function clearPantryReadinessFilter() {
+		pantryReadiness = 'any';
 		announceRecipeFilter(false);
 	}
 	function clearMaxTimeFilter() {
@@ -1108,6 +1133,7 @@
 				ratingFilter,
 				maxTime,
 				pantryOnly,
+				pantryReadiness,
 				presets: selectedPresets,
 				cookStatus
 			},
@@ -1134,6 +1160,7 @@
 		ratingFilter = next.state.ratingFilter;
 		maxTime = next.state.maxTime;
 		pantryOnly = next.state.pantryOnly;
+		pantryReadiness = next.state.pantryReadiness;
 		selectedPresets = next.state.presets;
 		cookStatus = next.state.cookStatus ?? 'all';
 		if (closingDetail) {
@@ -2559,6 +2586,7 @@
 	let plannedCookMealId = $state('');
 	let plannedCookMealDate = $state('');
 	let plannedCookMealSlot = $state('');
+	let plannedCookMealNote = $state('');
 	let completeTodaysPlan = $state(false);
 	let deductPantry = $state(false);
 	let leftoverServings = $state<number | null>(0);
@@ -2675,10 +2703,19 @@
 			? validateLeftoverServings(leftoverServings, effectiveCookMaxServings)
 			: ''
 	);
+	function validateStagedScanExpiry(expires?: string): string {
+		const trimmed = (expires ?? '').trim();
+		return trimmed && !normalizePantryExpiryDate(trimmed) ? 'Enter a valid best-before date.' : '';
+	}
 	let stagedScanErrors = $derived(
 		formSubmitted && modal === 'pantry'
 			? new Map(stagedScanItems.map((item) => [item.id, validateStagedScanItem(item)]))
 			: new Map<string, ReturnType<typeof validateStagedScanItem>>()
+	);
+	let stagedScanExpiryErrors = $derived(
+		formSubmitted && modal === 'pantry'
+			? new Map(stagedScanItems.map((item) => [item.id, validateStagedScanExpiry(item.expires)]))
+			: new Map<string, string>()
 	);
 	let pantryFieldError = $derived(
 		formSubmitted &&
@@ -2690,6 +2727,7 @@
 	let pantryExpiresError = $derived(
 		formSubmitted &&
 			modal === 'pantry' &&
+			(stagedScanItems.length === 0 || Boolean(pantryInput.trim())) &&
 			Boolean(pantryExpires.trim()) &&
 			!normalizePantryExpiryDate(pantryExpires)
 			? 'Enter a valid best-before date.'
@@ -3116,6 +3154,23 @@
 			? indexUsablePantry(activePriorityPantry, currentCalendarNow())
 			: usablePantryIndex
 	);
+	let usablePantryMatches = $derived.by(() => {
+		const now = currentCalendarNow();
+		const matches = new Map<string, RecipePantryMatch>();
+		for (const recipe of kitchen.recipes) {
+			matches.set(recipe.id, matchRecipePantry(recipe, usablePantryIndex, now));
+		}
+		return matches;
+	});
+	let priorityPantryMatches = $derived.by(() => {
+		if (!activePriorityPantry.length) return usablePantryMatches;
+		const now = currentCalendarNow();
+		const matches = new Map<string, RecipePantryMatch>();
+		for (const recipe of kitchen.recipes) {
+			matches.set(recipe.id, matchRecipePantry(recipe, pantryMatchIndex, now));
+		}
+		return matches;
+	});
 	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
 	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
 	let recipeCookHistory = $derived(buildRecipeCookHistoryIndex(kitchen.meals));
@@ -3164,10 +3219,26 @@
 	let facetScopedRecipes = $derived.by(() => {
 		if (!isPantryFilterActive) return nonFacetMatched;
 		if (!pantryMatchIndex.size) return [];
-		const now = currentCalendarNow();
-		return nonFacetMatched.filter(
-			(recipe) => matchRecipePantry(recipe, pantryMatchIndex, now).available > 0
-		);
+		return nonFacetMatched.filter((recipe) => {
+			const targetMatch = priorityPantryMatches.get(recipe.id);
+			if (!targetMatch || targetMatch.available <= 0) return false;
+			const pantryMatch = usablePantryMatches.get(recipe.id);
+			return Boolean(pantryMatch && matchesPantryReadiness(pantryMatch, pantryReadiness));
+		});
+	});
+	let pantryReadinessCounts = $derived.by(() => {
+		const counts: Record<PantryReadinessFilter, number> = { ready: 0, almost: 0, any: 0 };
+		if (!isPantryFilterActive || !pantryMatchIndex.size) return counts;
+		for (const recipe of baseFilteredRecipes) {
+			const targetMatch = priorityPantryMatches.get(recipe.id);
+			if (!targetMatch || targetMatch.available <= 0) continue;
+			const pantryMatch = usablePantryMatches.get(recipe.id);
+			if (!pantryMatch) continue;
+			if (matchesPantryReadiness(pantryMatch, 'any')) counts.any += 1;
+			if (matchesPantryReadiness(pantryMatch, 'almost')) counts.almost += 1;
+			if (matchesPantryReadiness(pantryMatch, 'ready')) counts.ready += 1;
+		}
+		return counts;
 	});
 	let matchingRecipes = $derived(
 		isPantryFilterActive
@@ -3187,7 +3258,10 @@
 					currentCalendarNow(),
 					{
 						pantryIndex: usablePantryIndex,
-						matchIndex: pantryMatchIndex
+						matchIndex: pantryMatchIndex,
+						pantryReadiness,
+						pantryMatches: usablePantryMatches,
+						targetMatches: priorityPantryMatches
 					}
 				)
 			: []
@@ -3595,7 +3669,16 @@
 		batchTagDraftStates = {};
 		batchCustomAddedTags = [];
 		if (restoreFocus) {
-			void tick().then(() => selectRecipesButton?.focus({ preventScroll: true }));
+			void tick().then(() => {
+				if (isFocusableElement(selectRecipesButton)) {
+					selectRecipesButton.focus({ preventScroll: true });
+					return;
+				}
+				focusFirstMatching(
+					['.empty-state button', '.recipe-actions button', '#kitchen-content'],
+					activeFocusDoc()
+				);
+			});
 		}
 	}
 	function toggleSelectingRecipes() {
@@ -3859,7 +3942,8 @@
 				currentCalendarNow(),
 				{
 					includeConflicts: true,
-					pantryIndex: usablePantryIndex
+					pantryIndex: usablePantryIndex,
+					pantryMatches: usablePantryMatches
 				}
 			);
 		}
@@ -4041,7 +4125,10 @@
 		if (savedItem) {
 			const added = addedNonExpiredPantryItem(previousItem, savedItem, now);
 			if (added) {
-				kitchen.shopping = retireCheckedShoppingItems(kitchen.shopping, [added], now);
+				kitchen.shopping = retireCheckedShoppingItems(kitchen.shopping, [added], now, {
+					meals: kitchen.meals,
+					recipes: kitchen.recipes
+				});
 			}
 		}
 		const savedCategoryKey = (savedItem?.category.trim() || 'Pantry').toLowerCase();
@@ -4085,7 +4172,10 @@
 		if (savedItem) {
 			const added = addedNonExpiredPantryItem(previousItem, savedItem, now);
 			if (added) {
-				kitchen.shopping = retireCheckedShoppingItems(kitchen.shopping, [added], now);
+				kitchen.shopping = retireCheckedShoppingItems(kitchen.shopping, [added], now, {
+					meals: kitchen.meals,
+					recipes: kitchen.recipes
+				});
 			}
 		}
 		const retired = refreshActiveScopes(preEditMealScopes, preEditRecipeIds);
@@ -4336,6 +4426,9 @@
 		batchDeleteRecipeIds
 			.map((id) => recipesById.get(id))
 			.filter((item): item is Recipe => Boolean(item))
+	);
+	let batchDeleteHiddenCount = $derived(
+		batchDeleteRecipes.filter((item) => !visibleBatchRecipeIdSet.has(item.id)).length
 	);
 	let batchDeleteImpactedMealCount = $derived.by(() => {
 		if (!batchDeleteRecipes.length) return 0;
@@ -6289,13 +6382,14 @@
 		}
 		const boundedInput = pantryInput.slice(0, 20_000);
 		const hasManualInput = Boolean(pantryInput.trim());
-		const trimmedBatchExpires = pantryExpires.trim();
+		const validatesBatchExpires = stagedScanItems.length === 0 || hasManualInput;
+		const trimmedBatchExpires = validatesBatchExpires ? pantryExpires.trim() : '';
 		const batchExpires = normalizePantryExpiryDate(trimmedBatchExpires);
 		const { items: parsedManual, rejectedCount: rejectedManual } =
 			parseIngredientBatch(boundedInput);
 		const hasInvalidStagedScanItem = stagedScanItems.some((item) => {
 			const rowError = validateStagedScanItem(item);
-			return Boolean(rowError.name || rowError.quantity);
+			return Boolean(rowError.name || rowError.quantity || validateStagedScanExpiry(item.expires));
 		});
 		const hasInvalidManualInput =
 			(stagedScanItems.length === 0 || hasManualInput) &&
@@ -8054,8 +8148,32 @@
 		);
 	}
 	function dismissCookingSession(match: ActiveCookingBarMatch) {
+		const previousSession = cloneCookingSession(cookingSessions[match.key]);
+		const previousSteps = cookingSteps[match.key] ? [...cookingSteps[match.key]] : undefined;
 		removeCookingSessionEntry(match.key);
 		delete cookingSteps[match.key];
+		if (!previousSession && !previousSteps) return;
+		const recipeId = match.recipe.id;
+		const recipeLabel = match.recipe.title.trim() || 'recipe';
+		notify(`Dismissed cooking session for ${recipeLabel}.`, () => {
+			if (
+				sessionKeyForRecipe(recipeId) !== match.key ||
+				!recipesById.has(recipeId) ||
+				selectedId === recipeId ||
+				cookingSessions[match.key] !== undefined ||
+				cookingSteps[match.key] !== undefined
+			) {
+				return;
+			}
+			if (previousSession) {
+				setCookingSessionEntry(match.key, cloneCookingSession(previousSession)!);
+			}
+			if (previousSteps) {
+				cookingSteps[match.key] = [...previousSteps];
+			} else {
+				delete cookingSteps[match.key];
+			}
+		});
 	}
 	function reconcileCookingSessionSteps(
 		recipeId: string,
@@ -8111,6 +8229,7 @@
 			? formatCompletedDate(selectedMeal.completedAt, cookedBadgeFormatter, '')
 			: '';
 		const reopenable = canReopenMeal(selectedMeal);
+		const note = selectedMeal.note?.trim() || undefined;
 		return {
 			label: formatScheduledMealContext(
 				selectedMeal.date,
@@ -8118,6 +8237,7 @@
 				selectedMeal.servings,
 				dateKey(currentCalendarNow())
 			),
+			note,
 			cookedLabel: selectedMeal.completedAt
 				? cookedDate
 					? `Cooked ${cookedDate}`
@@ -8654,6 +8774,7 @@
 					plannedCookMealId = '';
 					plannedCookMealDate = '';
 					plannedCookMealSlot = '';
+					plannedCookMealNote = '';
 					completeTodaysPlan = false;
 				}
 				if (cleanup.clearEditingMeal) editingMealId = '';
@@ -9345,7 +9466,9 @@
 				return { status: 'conflict', conflicts: result.conflicts };
 			}
 			const returnTarget = editorReturnFocus;
-			kitchen = upsertEditedRecipe(kitchen, { ...result.recipe, saved: true });
+			kitchen = upsertEditedRecipe(kitchen, { ...result.recipe, saved: true }, undefined, {
+				preserveNutritionStale: true
+			});
 			if (previous) {
 				reconcileCookingSessionSteps(result.recipe.id, previous.steps, result.recipe.steps);
 			}
@@ -9646,6 +9769,7 @@
 		plannedCookMealId = '';
 		plannedCookMealDate = '';
 		plannedCookMealSlot = '';
+		plannedCookMealNote = '';
 		completeTodaysPlan = false;
 		deductPantry = false;
 		leftoverServings = 0;
@@ -9966,18 +10090,26 @@
 			clearEditingShoppingNoteState();
 		}
 	}
-	function addShoppingQuickItem() {
+	function addShoppingQuickItem(selection?: ShoppingQuickAddSelection) {
 		if (!requireActiveHouseholdSession()) return;
-		const raw = shoppingText.trim();
-		if (!raw) return;
-		voiceController.stopForInteraction();
-		const parsed = voiceController.parseShoppingQuickAdd(raw);
-		if (parsed.error) {
-			notify(parsed.error);
-			return;
+		let additions: AppState['shopping'];
+		if (selection) {
+			voiceController.stopForInteraction();
+			const item = createShoppingItemFromSuggestion(selection);
+			if (!item) return;
+			additions = [item];
+		} else {
+			const raw = shoppingText.trim();
+			if (!raw) return;
+			voiceController.stopForInteraction();
+			const parsed = voiceController.parseShoppingQuickAdd(raw);
+			if (parsed.error) {
+				notify(parsed.error);
+				return;
+			}
+			additions = parsed.items;
+			if (!additions.length) return;
 		}
-		const additions = parsed.items;
-		if (!additions.length) return;
 		if (kitchen.shopping.length >= 1_000) {
 			notify('Your shopping list can hold up to 1,000 items.');
 			return;
@@ -11016,6 +11148,7 @@
 		plannedCookMealId = plannedMeal?.id ?? '';
 		plannedCookMealDate = plannedMeal?.date ?? '';
 		plannedCookMealSlot = plannedMeal?.slot ?? '';
+		plannedCookMealNote = plannedMeal?.note?.trim() ?? '';
 		completeTodaysPlan = Boolean(plannedMeal);
 		deductPantry = false;
 		leftoverServings = 0;
@@ -11364,6 +11497,7 @@
 		selectedPresets = [];
 		cookStatus = 'all';
 		pantryOnly = true;
+		pantryReadiness = 'any';
 		lastActivePill = PANTRY_FILTER;
 		filter = DEFAULT_RECIPE_FILTER;
 		navigate('discover');
@@ -11385,6 +11519,7 @@
 		selectedPresets = [];
 		cookStatus = 'all';
 		pantryOnly = true;
+		pantryReadiness = 'any';
 		lastActivePill = PANTRY_FILTER;
 		filter = DEFAULT_RECIPE_FILTER;
 		navigate('discover');
@@ -15058,6 +15193,21 @@
 										onclick={clearPantryFilter}
 										><span>{PANTRY_FILTER}</span><X size={14} aria-hidden="true" /></button
 									>{/if}
+								{#if isPantryFilterActive && pantryReadiness !== 'any'}{@const readinessLabel =
+										formatPantryReadinessLabel(pantryReadiness)}<button
+										type="button"
+										class="active-filter-chip"
+										data-facet-chip={`pantry-readiness:${pantryReadiness}`}
+										aria-label={`${readinessLabel}, remove filter`}
+										use:focusHandoff={{
+											row: '.active-filter-chip',
+											target: '.active-filter-chip',
+											fallback:
+												'.pantry-readiness-group button, .recipe-facet-picker input, .filter-tabs button.active, .search-box input'
+										}}
+										onclick={clearPantryReadinessFilter}
+										><span>{readinessLabel}</span><X size={14} aria-hidden="true" /></button
+									>{/if}
 								{#if maxTime !== null}{@const timeLabel = formatRecipeMaxTimeLabel(maxTime)}<button
 										type="button"
 										class="active-filter-chip"
@@ -15238,15 +15388,29 @@
 							</div>{/if}
 						{#if isPantryFilterActive}
 							<div class="discover-pantry-bar">
-								<span>
+								<div class="discover-pantry-lead">
+									<div
+										class="pantry-readiness-group"
+										role="group"
+										aria-label="Pantry readiness filter"
+									>
+										{#each PANTRY_READINESS_OPTIONS as option (option.value)}<button
+												type="button"
+												class="pantry-readiness-button"
+												class:active={pantryReadiness === option.value}
+												aria-pressed={pantryReadiness === option.value}
+												onclick={() => setPantryReadiness(option.value)}
+												>{option.label} ({pantryReadinessCounts[option.value]})</button
+											>{/each}
+									</div>
 									{#if activePriorityPantry.length}
-										Prioritizing expiring ingredients: <b
-											>{activePriorityPantry.map((item) => item.name).join(', ')}</b
-										>
-									{:else}
-										Showing local recipes matching your stocked pantry ingredients.
+										<span class="discover-pantry-priority">
+											Prioritizing expiring ingredients: <b
+												>{activePriorityPantry.map((item) => item.name).join(', ')}</b
+											>
+										</span>
 									{/if}
-								</span>
+								</div>
 								<div class="discover-pantry-actions">
 									{#if activePriorityPantry.length}<button
 											class="text-button"
@@ -15281,21 +15445,26 @@
 											? `${selectedBatchCount} saved ${selectedBatchCount === 1 ? 'recipe' : 'recipes'} selected`
 											: 'Select saved recipes below to edit tags, unsave, hide, or delete in batch'}</strong
 									>
-									{#if hiddenSelectedBatchCount > 0}<span class="batch-hidden-note"
-											>· {hiddenSelectedBatchCount} hidden by filters</span
-										>{/if}
 								</div>
-								<div class="batch-recipe-actions">
-									{#if hiddenSelectedBatchCount > 0}<button
+								{#if hiddenSelectedBatchCount > 0}<div class="batch-hidden-warning" role="status">
+										<span
+											>Includes {hiddenSelectedBatchCount}
+											{hiddenSelectedBatchCount === 1 ? 'recipe' : 'recipes'} hidden by active filters
+											— batch actions apply to
+											{hiddenSelectedBatchCount === 1 ? 'it' : 'them'} too.</span
+										>
+										<button
 											type="button"
 											class="text-button batch-drop-hidden"
 											use:focusHandoff={{
-												within: '.batch-recipe-actions',
+												within: '.batch-recipe-bar',
 												target: '.batch-edit-tags-button',
 												fallback: '.batch-cancel-selection'
 											}}
 											onclick={dropHiddenBatchRecipes}>Drop hidden</button
-										>{/if}
+										>
+									</div>{/if}
+								<div class="batch-recipe-actions">
 									{#if recipes.length > 0 && recipes.some((item) => item.saved && !selectedBatchRecipeIds[item.id])}<button
 											type="button"
 											class="text-button batch-select-visible"
@@ -15444,7 +15613,10 @@
 										class="secondary batch-action-button"
 										disabled={selectedBatchCount === 0}
 										onclick={applyBatchUnsave}
-										><BookmarkX size={15} aria-hidden="true" />Unsave</button
+										><BookmarkX
+											size={15}
+											aria-hidden="true"
+										/>Unsave{#if selectedBatchCount > 0}{' '}({selectedBatchCount}){/if}</button
 									>
 									<button
 										type="button"
@@ -15454,14 +15626,20 @@
 										>{#if allSelectedBatchHidden}<Eye
 												size={15}
 												aria-hidden="true"
-											/>Restore{:else}<EyeOff size={15} aria-hidden="true" />Hide{/if}</button
+											/>Restore{:else}<EyeOff
+												size={15}
+												aria-hidden="true"
+											/>Hide{/if}{#if selectedBatchCount > 0}{' '}({selectedBatchCount}){/if}</button
 									>
 									<button
 										type="button"
 										class="secondary batch-action-button batch-delete-button"
 										disabled={selectedBatchCount === 0}
 										onclick={openBatchDeleteModal}
-										><Trash size={15} aria-hidden="true" />Delete</button
+										><Trash
+											size={15}
+											aria-hidden="true"
+										/>Delete{#if selectedBatchCount > 0}{' '}({selectedBatchCount}){/if}</button
 									>
 									<button
 										type="button"
@@ -15474,10 +15652,14 @@
 							{#each recipes as recipe, i (recipe.id)}{@const conflict = evaluateRecipeConflicts(
 									recipe,
 									kitchen.preferences
-								)}{@const cardLabels = recipeCardLabels.get(recipe.id)}{@const tagDisplay =
-									resolveRecipeCardTags(recipe.tags, selectedTags, {
+								)}{@const cardLabels = recipeCardLabels.get(recipe.id)}{@const pantryMatch =
+									usablePantryMatches.get(recipe.id)}{@const tagDisplay = resolveRecipeCardTags(
+									recipe.tags,
+									selectedTags,
+									{
 										expanded: Boolean(expandedCardTagIds[recipe.id])
-									})}{@const tagListId = `recipe-tags-${i}`}
+									}
+								)}{@const tagListId = `recipe-tags-${i}`}
 								<article
 									class="recipe-card"
 									class:batch-selected={page === 'saved' &&
@@ -15509,14 +15691,17 @@
 												/><span class="select-recipe-box" aria-hidden="true"
 													>{#if selectedBatchRecipeIds[recipe.id]}<Check size={14} />{/if}</span
 												></label
-											>{/if}<button
-											class:saved={recipe.saved}
-											class="save-recipe"
-											onclick={() => saveRecipe(recipe)}
-											aria-label={cardLabels?.save ??
-												prefixSafeLabel(bookmarkLabel(recipe.saved), recipe.title)}
-											><Bookmark size={18} fill={recipe.saved ? 'currentColor' : 'none'} /></button
-										>
+											>{/if}{#if !(page === 'saved' && selectingRecipes)}<button
+												class:saved={recipe.saved}
+												class="save-recipe"
+												onclick={() => saveRecipe(recipe)}
+												aria-label={cardLabels?.save ??
+													prefixSafeLabel(bookmarkLabel(recipe.saved), recipe.title)}
+												><Bookmark
+													size={18}
+													fill={recipe.saved ? 'currentColor' : 'none'}
+												/></button
+											>{/if}
 									</div>
 									<div class="recipe-info">
 										<div class="recipe-kicker">
@@ -15590,10 +15775,16 @@
 													recipeCookHistory.get(recipe.id),
 													currentCalendarNow()
 												)}</span
-											><span class="pantry-match"
-												><Leaf size={13} />{matchRecipePantry(recipe, usablePantryIndex)
-													.matchedCount} in your pantry</span
-											>
+											>{#if pantryMatch && pantryMatch.totalRequired > 0}<span
+													class="pantry-match"
+													class:ready={pantryMatch.missingCount === 0}
+													class:partial={pantryMatch.missingCount > 0}
+													><Leaf
+														size={13}
+														aria-hidden="true"
+													/>{#if pantryMatch.missingCount === 0}Ready to cook{:else}Missing {pantryMatch.missingCount}
+														of {pantryMatch.totalRequired}{/if}</span
+												>{/if}
 										</div>
 									</div>
 								</article>{/each}
@@ -15618,15 +15809,41 @@
 									</h2>
 									<p>
 										{page === 'saved'
-											? 'Your current search or filters hid your saved recipes.'
+											? isPantryFilterActive && pantryReadiness === 'ready'
+												? 'None of your saved recipes are ready to cook with your current pantry stock.'
+												: isPantryFilterActive && pantryReadiness === 'almost'
+													? 'None of your saved recipes are within 1–2 missing ingredients.'
+													: 'Your current search or filters hid your saved recipes.'
 											: isPantryFilterActive
-												? 'No local recipes match those pantry ingredients yet. Reset filters or generate with AI.'
+												? pantryReadiness === 'ready'
+													? 'No local recipes are ready to cook with your current pantry stock. Try Missing 1-2, Any match, or generate with AI.'
+													: pantryReadiness === 'almost'
+														? 'No local recipes are within 1–2 missing ingredients. Try Any match, reset filters, or generate with AI.'
+														: 'No local recipes match those pantry ingredients yet. Reset filters or generate with AI.'
 												: 'No recipes match your current search or filters.'}
 									</p>
 									<div class="empty-state-actions">
-										{#if capabilities.recipeSearch}<button
+										{#if isPantryFilterActive && pantryReadiness === 'ready' && pantryReadinessCounts.almost > 0}<button
 												type="button"
 												class="primary"
+												onclick={() => setPantryReadiness('almost')}
+												>Show Missing 1-2 ({pantryReadinessCounts.almost})</button
+											>{/if}
+										{#if isPantryFilterActive && pantryReadiness !== 'any' && pantryReadinessCounts.any > 0}<button
+												type="button"
+												class={pantryReadiness === 'almost' || pantryReadinessCounts.almost === 0
+													? 'primary'
+													: 'secondary'}
+												onclick={() => setPantryReadiness('any')}
+												>Show Any match ({pantryReadinessCounts.any})</button
+											>{/if}
+										{#if capabilities.recipeSearch}<button
+												type="button"
+												class={isPantryFilterActive &&
+												pantryReadiness !== 'any' &&
+												(pantryReadinessCounts.almost > 0 || pantryReadinessCounts.any > 0)
+													? 'secondary'
+													: 'primary'}
 												onclick={() => openOnlineSearch(query.trim())}
 												><Search size={17} aria-hidden="true" />Find recipes online</button
 											>{/if}
@@ -16831,56 +17048,91 @@
 								}}>Clear scanned</button
 							>
 						</div>
+						<div class="staged-scan-columns" aria-hidden="true">
+							<span>Ingredient</span>
+							<span>Qty</span>
+							<span>Unit</span>
+							<span>Category</span>
+							<span>Best before</span>
+							<span></span>
+						</div>
 						<div class="staged-scan-list">
 							{#each stagedScanItems as item, i (item.id)}{@const rowError = stagedScanErrors.get(
 									item.id
-								)}{@const nameAria = fieldAria(`staged-scan-${i}-name`, {
-									error: rowError?.name
-								})}{@const qtyAria = fieldAria(`staged-scan-${i}-quantity`, {
+								)}{@const expiresError =
+									stagedScanExpiryErrors.get(item.id) ?? ''}{@const nameAria = fieldAria(
+									`staged-scan-${i}-name`,
+									{
+										error: rowError?.name
+									}
+								)}{@const qtyAria = fieldAria(`staged-scan-${i}-quantity`, {
 									error: rowError?.quantity
+								})}{@const expiresAria = fieldAria(`staged-scan-${i}-expires`, {
+									error: expiresError
 								})}
 								<div class="staged-scan-row">
-									<input
-										class="staged-scan-name"
-										aria-label="Scanned ingredient name"
-										bind:value={item.name}
-										maxlength="100"
-										onblur={() => normalizeStagedScanItem(item)}
-										{...nameAria.props}
-									/><input
-										class="staged-scan-qty"
-										aria-label={`Quantity of ${item.name || 'ingredient'}`}
-										type="number"
-										min="0.01"
-										max="1000000"
-										step="any"
-										bind:value={item.quantity}
-										onblur={() => normalizeStagedScanItem(item)}
-										{...qtyAria.props}
-									/><input
-										class="staged-scan-unit"
-										aria-label={`Unit for ${item.name || 'ingredient'}`}
-										bind:value={item.unit}
-										maxlength="40"
-										onblur={() => normalizeStagedScanItem(item)}
-									/><input
-										class="staged-scan-category"
-										aria-label={`Category for ${item.name || 'ingredient'}`}
-										bind:value={item.category}
-										maxlength="60"
-										onblur={() => normalizeStagedScanItem(item)}
-									/><input
-										class="staged-scan-expires"
-										type="date"
-										aria-label={`Best before for ${item.name || 'ingredient'}`}
-										bind:value={
-											() => item.expires ?? '',
-											(value) => {
-												item.expires = value;
+									<div class="staged-scan-field staged-scan-field-name">
+										<span class="staged-scan-field-label" aria-hidden="true">Ingredient</span>
+										<input
+											class="staged-scan-name"
+											aria-label="Scanned ingredient name"
+											bind:value={item.name}
+											maxlength="100"
+											onblur={() => normalizeStagedScanItem(item)}
+											{...nameAria.props}
+										/>
+									</div>
+									<div class="staged-scan-field">
+										<span class="staged-scan-field-label" aria-hidden="true">Qty</span>
+										<input
+											class="staged-scan-qty"
+											aria-label={`Quantity of ${item.name || 'ingredient'}`}
+											type="number"
+											min="0.01"
+											max="1000000"
+											step="any"
+											bind:value={item.quantity}
+											onblur={() => normalizeStagedScanItem(item)}
+											{...qtyAria.props}
+										/>
+									</div>
+									<div class="staged-scan-field">
+										<span class="staged-scan-field-label" aria-hidden="true">Unit</span>
+										<input
+											class="staged-scan-unit"
+											aria-label={`Unit for ${item.name || 'ingredient'}`}
+											bind:value={item.unit}
+											maxlength="40"
+											onblur={() => normalizeStagedScanItem(item)}
+										/>
+									</div>
+									<div class="staged-scan-field staged-scan-field-category">
+										<span class="staged-scan-field-label" aria-hidden="true">Category</span>
+										<input
+											class="staged-scan-category"
+											aria-label={`Category for ${item.name || 'ingredient'}`}
+											bind:value={item.category}
+											maxlength="60"
+											onblur={() => normalizeStagedScanItem(item)}
+										/>
+									</div>
+									<div class="staged-scan-field staged-scan-field-expires">
+										<span class="staged-scan-field-label" aria-hidden="true">Best before</span>
+										<input
+											class="staged-scan-expires"
+											type="date"
+											aria-label={`Best before for ${item.name || 'ingredient'}`}
+											bind:value={
+												() => item.expires ?? '',
+												(value) => {
+													item.expires = value;
+												}
 											}
-										}
-										onblur={() => normalizeStagedScanItem(item)}
-									/><button
+											onblur={() => normalizeStagedScanItem(item)}
+											{...expiresAria.props}
+										/>
+									</div>
+									<button
 										type="button"
 										class="icon-button"
 										aria-label={stagedScanLabels.get(item.id) ??
@@ -16899,6 +17151,12 @@
 											role="alert"
 										>
 											{rowError.quantity}
+										</p>{/if}{#if expiresError}<p
+											class="error field-error"
+											id={expiresAria.errorId}
+											role="alert"
+										>
+											{expiresError}
 										</p>{/if}
 								</div>{/each}
 						</div>
@@ -16920,19 +17178,21 @@
 							{...field}></textarea>
 					{/snippet}
 				</FormField>
-				<FormField
-					id="pantry-expires"
-					label="Best before (optional)"
-					help={stagedScanItems.length > 0
-						? 'Applies to additional ingredients entered above.'
-						: 'Applies this best-before date to all ingredients added in this batch.'}
-					error={pantryExpiresError}
-					alert
-				>
-					{#snippet children(field)}
-						<input type="date" bind:value={pantryExpires} {...field} />
-					{/snippet}
-				</FormField>
+				{#if stagedScanItems.length === 0 || Boolean(pantryInput.trim())}
+					<FormField
+						id="pantry-expires"
+						label="Best before (optional)"
+						help={stagedScanItems.length > 0
+							? 'Applies to additional ingredients entered above.'
+							: 'Applies this best-before date to all ingredients added in this batch.'}
+						error={pantryExpiresError}
+						alert
+					>
+						{#snippet children(field)}
+							<input type="date" bind:value={pantryExpires} {...field} />
+						{/snippet}
+					</FormField>
+				{/if}
 				{#if stagedScanFile}<div class="staged-scan" role="status">
 						<div class="staged-scan-preview">
 							{#if stagedScanPreview}<img
@@ -18002,8 +18262,23 @@
 					: `${batchDeleteRecipes.length} saved recipes will be removed from your collection.`}
 				This also removes {batchDeleteImpactedMealCount} planned or cooked meal
 				{batchDeleteImpactedMealCount === 1 ? 'entry' : 'entries'} and your personal
-				{batchDeleteRecipes.length === 1 ? 'rating' : 'ratings'}.
+				{batchDeleteRecipes.length === 1 ? 'rating' : 'ratings'}. This action cannot be undone.
 			</p>
+			{#if batchDeleteRecipes.length > 0}<ul
+					class="batch-delete-list"
+					aria-label="Recipes to delete"
+				>
+					{#each batchDeleteRecipes.slice(0, 5) as target (target.id)}<li>{target.title}</li>{/each}
+					{#if batchDeleteRecipes.length > 5}<li class="batch-delete-more">
+							+{batchDeleteRecipes.length - 5} more
+							{batchDeleteRecipes.length - 5 === 1 ? 'recipe' : 'recipes'}
+						</li>{/if}
+				</ul>{/if}
+			{#if batchDeleteHiddenCount > 0}<p class="batch-delete-hidden-warning" role="status">
+					Includes {batchDeleteHiddenCount}
+					{batchDeleteHiddenCount === 1 ? 'recipe' : 'recipes'} hidden by active filters. Permanent deletion
+					cannot be undone.
+				</p>{/if}
 			<div class="dialog-actions">
 				<button class="secondary" onclick={closeDialog}
 					>Keep {batchDeleteRecipes.length === 1 ? 'recipe' : 'recipes'}</button
@@ -18097,6 +18372,17 @@
 							cookTodayKey
 						)
 					: ''}
+			{@const plannedCookMeal =
+				!cookingMeal && plannedCookMealId
+					? kitchen.meals.find((meal) => meal.id === plannedCookMealId)
+					: undefined}
+			{@const cookScheduledNote = cookingMeal
+				? (cookingMeal.note?.trim() ?? '')
+				: completeTodaysPlan
+					? plannedCookMeal
+						? (plannedCookMeal.note?.trim() ?? '')
+						: plannedCookMealNote.trim()
+					: ''}
 			{@const plannedCookOptionLabel = formatPlannedCookOptionLabel(
 				plannedCookMealSlot,
 				plannedCookMealDate,
@@ -18106,6 +18392,9 @@
 			<p class="muted">{cookingRecipe?.title}</p>
 			{#if cookScheduledContext}<p class="muted cook-scheduled-context">
 					{cookScheduledContext}
+				</p>{/if}
+			{#if cookScheduledContext && cookScheduledNote}<p class="cook-scheduled-note">
+					{cookScheduledNote}
 				</p>{/if}
 			<form novalidate bind:this={dialogFormEl} onsubmit={markMealCooked}>
 				<FormField
@@ -18591,7 +18880,7 @@
 		align-items: center;
 		justify-content: space-between;
 		gap: 10px;
-		flex-wrap: nowrap;
+		flex-wrap: wrap;
 		padding: 8px 12px;
 		margin: 0 0 12px;
 		background: var(--wash);
@@ -18604,14 +18893,12 @@
 		flex-direction: column;
 		gap: 1px;
 		min-width: 0;
-		flex: 1 1 auto;
+		flex: 1 1 160px;
 	}
 	.cooking-resume-title {
 		display: block;
 		min-width: 0;
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
+		overflow-wrap: anywhere;
 		color: var(--ink);
 		font-size: 13px;
 		line-height: 1.3;
@@ -18619,9 +18906,7 @@
 	.cooking-resume-meta {
 		display: block;
 		min-width: 0;
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
+		overflow-wrap: anywhere;
 		color: var(--muted);
 		font-size: 12px;
 		line-height: 1.3;
@@ -18629,8 +18914,10 @@
 	.cooking-resume-actions {
 		display: inline-flex;
 		align-items: center;
+		flex-wrap: wrap;
 		gap: 6px;
 		flex-shrink: 0;
+		max-width: 100%;
 	}
 	.cooking-resume-button,
 	.cooking-dismiss-button {
@@ -18710,6 +18997,51 @@
 		color: var(--ink);
 		font-size: 13px;
 		line-height: 1.5;
+	}
+	.discover-pantry-lead {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 12px;
+		min-width: 0;
+	}
+	.discover-pantry-priority {
+		font-size: 13.5px;
+		color: var(--ink);
+	}
+	.pantry-readiness-group {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: stretch;
+	}
+	.pantry-readiness-button {
+		min-height: 44px;
+		min-width: 44px;
+		padding: 8px 14px;
+		border: 1px solid var(--control-border);
+		background: var(--surface);
+		color: var(--ink);
+		font-size: 13.5px;
+		font-weight: 500;
+		line-height: 1.2;
+		white-space: nowrap;
+		transition:
+			background-color 140ms ease,
+			color 140ms ease,
+			border-color 140ms ease;
+	}
+	.pantry-readiness-button + .pantry-readiness-button {
+		margin-left: -1px;
+	}
+	.pantry-readiness-button:hover:not(.active) {
+		background: var(--chip-active-bg);
+	}
+	.pantry-readiness-button.active {
+		position: relative;
+		z-index: 1;
+		background: var(--green);
+		border-color: var(--green);
+		color: var(--on-green);
 	}
 	.discover-pantry-actions {
 		display: flex;
@@ -18993,6 +19325,17 @@
 	.cook-scheduled-context {
 		margin: -10px 0 18px;
 		font-size: 13px;
+	}
+	.cook-scheduled-context:has(+ .cook-scheduled-note) {
+		margin-bottom: 6px;
+	}
+	.cook-scheduled-note {
+		margin: 0 0 18px;
+		font-size: 13px;
+		line-height: 1.45;
+		color: var(--ink);
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 	.cook-option {
 		display: flex;
@@ -19348,6 +19691,16 @@
 		font-size: 14px;
 		font-weight: 600;
 	}
+	.staged-scan-columns {
+		display: grid;
+		grid-template-columns: minmax(0, 1.5fr) 66px 76px minmax(0, 1fr) minmax(134px, 1.1fr) 44px;
+		gap: 8px;
+		margin-bottom: 4px;
+		font-size: 11px;
+		font-weight: 600;
+		color: var(--muted);
+		letter-spacing: 0.02em;
+	}
 	.staged-scan-list {
 		display: flex;
 		flex-direction: column;
@@ -19359,7 +19712,21 @@
 		align-items: center;
 		gap: 8px;
 	}
+	.staged-scan-field {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		min-width: 0;
+	}
+	.staged-scan-field-label {
+		display: none;
+		font-size: 11px;
+		font-weight: 600;
+		color: var(--muted);
+		letter-spacing: 0.02em;
+	}
 	.staged-scan-row input {
+		width: 100%;
 		min-width: 0;
 		padding: 8px 10px;
 		background: var(--paper);
@@ -19374,17 +19741,24 @@
 		margin: 0;
 	}
 	@media (max-width: 650px) {
+		.staged-scan-columns {
+			display: none;
+		}
+		.staged-scan-field-label {
+			display: block;
+		}
 		.staged-scan-row {
 			grid-template-columns: 72px 76px minmax(0, 1fr) 44px;
+			align-items: end;
 		}
-		.staged-scan-name {
+		.staged-scan-field-name {
 			grid-column: 1 / -1;
 		}
-		.staged-scan-category {
+		.staged-scan-field-category {
 			grid-column: 3 / -1;
 			min-width: 0;
 		}
-		.staged-scan-expires {
+		.staged-scan-field-expires {
 			grid-column: 1 / -2;
 		}
 	}
@@ -19971,6 +20345,7 @@
 	.menus-save-zone {
 		display: grid;
 		gap: 10px;
+		min-width: 0;
 		padding-right: 24px;
 		border-right: 1px solid var(--line);
 	}
@@ -19990,14 +20365,16 @@
 	.menus-save-controls {
 		display: flex;
 		align-items: stretch;
+		flex-wrap: wrap;
 		gap: 8px;
 	}
 	.menus-save-controls input {
-		flex: 1 1 auto;
+		flex: 1 1 150px;
 		min-width: 0;
 	}
 	.menus-save-controls .primary {
 		flex: 0 0 auto;
+		max-width: 100%;
 		white-space: nowrap;
 	}
 	.menus-zone-caption {
@@ -20024,6 +20401,8 @@
 	}
 	.menus-segmented {
 		display: inline-flex;
+		flex-wrap: wrap;
+		max-width: 100%;
 		padding: 2px;
 		border: 1px solid var(--control-border);
 		background: var(--wash);
@@ -20057,6 +20436,7 @@
 	}
 	.menus-start-date-row input[type='date'] {
 		width: auto;
+		max-width: 100%;
 		min-height: 34px;
 		padding: 4px 8px;
 		font-size: 13px;
@@ -20069,18 +20449,20 @@
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 12px;
+		flex-wrap: wrap;
+		gap: 8px 12px;
 		padding: 8px 12px;
 		border: 1px solid var(--line);
 		background: var(--wash);
 		min-width: 0;
 	}
 	.menus-saved-info {
+		flex: 1 1 110px;
 		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		white-space: normal;
+		overflow-wrap: anywhere;
 		font-size: 13px;
+		line-height: 1.35;
 		color: var(--ink);
 	}
 	.menus-saved-name {
@@ -20092,8 +20474,10 @@
 	.menus-saved-actions {
 		display: flex;
 		align-items: center;
+		flex-wrap: wrap;
 		gap: 4px;
 		flex: 0 0 auto;
+		max-width: 100%;
 	}
 	.menus-apply-btn {
 		padding: 6px 10px;
@@ -20189,9 +20573,9 @@
 		background: var(--wash);
 		border-color: var(--control-border);
 	}
-	@media (max-width: 820px) {
+	@media (max-width: 900px) {
 		.menus-panel-grid {
-			grid-template-columns: 1fr;
+			grid-template-columns: minmax(0, 1fr);
 		}
 		.menus-save-zone {
 			padding-right: 0;
@@ -20201,6 +20585,26 @@
 		}
 	}
 	@media (max-width: 650px) {
+		.menus-panel {
+			padding: 14px;
+		}
+		.menus-save-controls input,
+		.menus-save-controls .primary,
+		.menus-segmented button,
+		.menus-panel .text-button,
+		.menus-start-date-row input[type='date'],
+		.menus-apply-btn {
+			min-height: 44px;
+		}
+		.menus-panel .text-button {
+			min-width: 44px;
+		}
+		.menus-icon-btn {
+			width: 44px;
+			height: 44px;
+			min-width: 44px;
+			min-height: 44px;
+		}
 		:global(.main-content:has(.week-servings-panel)) {
 			padding-bottom: max(
 				calc(15.5rem + env(safe-area-inset-bottom)),

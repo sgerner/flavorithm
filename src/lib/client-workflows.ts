@@ -677,13 +677,14 @@ const baselineNewUserKitchen = sanitizeKitchenState(createNewUserState());
 
 /**
  * Return true when a guest kitchen contains user-added or edited pantry items, recipes, meals,
- * or shopping list entries beyond untouched starter sample data.
+ * shopping list entries, or saved menus beyond untouched starter sample data.
  */
 export function hasGuestKitchenEdits(kitchen: AppState, now?: Date): boolean {
 	const cleaned = clearSampleData(sanitizeKitchenState(JSON.parse(JSON.stringify(kitchen))), now);
 	if (cleaned.pantry.length > 0) return true;
 	if (cleaned.meals.length > 0) return true;
 	if (cleaned.shopping.length > 0) return true;
+	if ((cleaned.menus?.length ?? 0) > 0) return true;
 	if (cleaned.dismissedShopping && Object.keys(cleaned.dismissedShopping).length > 0) return true;
 	const normalizeRecipes = (recipes: AppState['recipes']) =>
 		recipes.map(({ rating: _rating, ...recipe }) => recipe);

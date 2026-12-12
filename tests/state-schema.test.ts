@@ -532,6 +532,93 @@ test('savedFilters schema validates, normalizes, enforces fast-path parity, and 
 	assert.equal(isStrictlyNormalizedKitchenState(blankId), false);
 });
 
+test('PantryDeduction accepts legacy fixtures and preserves optional category and expires across schema and guest-storage', async () => {
+	const { sanitizeKitchenState } = await import('../src/lib/guest-storage.ts');
+	const base = buildFullNormalizedState();
+
+	// 1. Legacy fixture without category/expires remains strictly normalized
+	assert.equal(isStrictlyNormalizedKitchenState(base), true);
+	assert.equal(appStateSchema.safeParse(base).success, true);
+
+	// 2. Updated fixture with category and expires validates on both fast path and Zod path
+	const withMeta: AppState = {
+		...base,
+		meals: [
+			{
+				...base.meals[0]!,
+				pantryDeductions: [
+					{
+						pantryId: 'p-1',
+						name: 'Chicken',
+						quantity: 500,
+						unit: 'g',
+						category: 'Meat',
+						expires: '2026-12-09'
+					}
+				]
+			}
+		]
+	};
+	assert.equal(isStrictlyNormalizedKitchenState(withMeta), true);
+	const parsed = appStateSchema.safeParse(withMeta);
+	assert.equal(parsed.success, true);
+	assert.deepEqual(parsed.data?.meals[0]?.pantryDeductions, withMeta.meals[0]?.pantryDeductions);
+
+	// 3. Whitespace-padded category/expires trim cleanly and blank values are omitted
+	const padded = {
+		...base,
+		meals: [
+			{
+				...base.meals[0]!,
+				pantryDeductions: [
+					{
+						pantryId: 'p-1',
+						name: 'Chicken',
+						quantity: 500,
+						unit: 'g',
+						category: '  Meat  ',
+						expires: '  2026-12-09  '
+					},
+					{
+						pantryId: 'p-2',
+						name: 'Salt',
+						quantity: 5,
+						unit: 'g',
+						category: '   ',
+						expires: ''
+					}
+				]
+			}
+		]
+	};
+	assert.equal(isStrictlyNormalizedKitchenState(padded), false);
+	const validatedPadded = validateKitchenState(padded);
+	assert.ok(validatedPadded);
+	assert.deepEqual(validatedPadded.meals[0]?.pantryDeductions, [
+		{
+			pantryId: 'p-1',
+			name: 'Chicken',
+			quantity: 500,
+			unit: 'g',
+			category: 'Meat',
+			expires: '2026-12-09'
+		},
+		{
+			pantryId: 'p-2',
+			name: 'Salt',
+			quantity: 5,
+			unit: 'g'
+		}
+	]);
+
+	// 4. guest-storage sanitizer preserves category and expires
+	const sanitized = sanitizeKitchenState(padded);
+	assert.deepEqual(
+		sanitized.meals[0]?.pantryDeductions,
+		validatedPadded.meals[0]?.pantryDeductions
+	);
+});
+
 test('appStateSchema and validateKitchenState accept fractional servings from 0.25 to 10,000 and reject out-of-range values', () => {
 	const base = buildFullNormalizedState();
 	const recipe = {

@@ -1,4 +1,10 @@
-import { COVER_PATH, formatRecipeQuantity, hasZeroNutrition, MAX_RECIPES } from '#lib/domain.ts';
+import {
+	COVER_PATH,
+	formatRecipeQuantity,
+	hasZeroNutrition,
+	MAX_RECIPES,
+	type PantryReadinessFilter
+} from '#lib/domain.ts';
 import {
 	COOKING_TIME_OPTIONS,
 	COOKING_TIME_VALUES,
@@ -30,6 +36,7 @@ import {
 	canonicalizeRecipeTagList,
 	clampSubTimesWithinMax,
 	collectHouseholdRecipeTags,
+	hasIngredientsOrServingsChanged,
 	isDraftNutritionStale,
 	isHttpsUrl,
 	isValidNutrition,
@@ -61,6 +68,7 @@ import {
 	reconcileMergedRecipeDurations,
 	reconcileMergedStepSections,
 	resolveCanonicalRecipeTag,
+	resolveRecipeNutritionStale,
 	normalizeDraftIngredients,
 	normalizeDraftStepsAndSections,
 	type RecipeDraftBaseline
@@ -276,6 +284,23 @@ export function createRecipeSortState(): RecipeViewSortState {
 
 export type RecipeCookStatusFilter = 'all' | 'cooked' | 'never-cooked';
 
+export type { PantryReadinessFilter };
+
+export const PANTRY_READINESS_OPTIONS: readonly {
+	value: PantryReadinessFilter;
+	label: string;
+}[] = [
+	{ value: 'ready', label: 'Ready now' },
+	{ value: 'almost', label: 'Missing 1-2' },
+	{ value: 'any', label: 'Any match' }
+];
+
+export function formatPantryReadinessLabel(readiness: PantryReadinessFilter): string {
+	if (readiness === 'ready') return 'Ready now';
+	if (readiness === 'almost') return 'Missing 1-2';
+	return 'Any match';
+}
+
 export type RecipeFilterState = {
 	filter: string;
 	query: string;
@@ -286,6 +311,7 @@ export type RecipeFilterState = {
 	ratingFilter?: RecipeRatingFilter;
 	maxTime?: CookingTimeOption | null;
 	pantryOnly?: boolean;
+	pantryReadiness?: PantryReadinessFilter;
 	presets?: RecipePresetFilter[];
 	cookStatus?: RecipeCookStatusFilter;
 };
@@ -344,6 +370,7 @@ export function hasActiveRecipeFilters(
 				| 'ratingFilter'
 				| 'maxTime'
 				| 'pantryOnly'
+				| 'pantryReadiness'
 				| 'presets'
 				| 'cookStatus'
 			>
@@ -375,6 +402,7 @@ export function resetRecipeFilterState(): RecipeFilterState {
 		ratingFilter: 'any',
 		maxTime: null,
 		pantryOnly: false,
+		pantryReadiness: 'any',
 		presets: []
 	};
 }
@@ -707,6 +735,7 @@ export function applyRecipeBadgeFilter(
 			ratingFilter: crossedViews ? 'any' : (input.state.ratingFilter ?? 'any'),
 			maxTime: crossedViews ? null : (input.state.maxTime ?? null),
 			pantryOnly: crossedViews ? false : Boolean(input.state.pantryOnly),
+			pantryReadiness: crossedViews ? 'any' : (input.state.pantryReadiness ?? 'any'),
 			presets: crossedViews ? [] : [...(input.state.presets ?? [])],
 			...(input.state.cookStatus !== undefined
 				? { cookStatus: crossedViews ? 'all' : input.state.cookStatus }
@@ -1268,6 +1297,7 @@ export function filterRecipes(
 				| 'ratingFilter'
 				| 'maxTime'
 				| 'pantryOnly'
+				| 'pantryReadiness'
 				| 'presets'
 				| 'cookStatus'
 			>
@@ -2194,21 +2224,21 @@ export function mergeEditedRecipe(
 	const draftCookTime = normalizeOptionalMinutes(draft.cookTime);
 
 	if (!live) {
-		const nutritionNeedsRefresh =
-			base.servings !== draft.servings || !equal(base.ingredients, draft.ingredients);
+		const quantitiesChanged = hasIngredientsOrServingsChanged(draft, base);
 		const nutritionChanged = !equal(base.nutrition, draft.nutrition);
 		const zeroNutrition = hasZeroNutrition(draft.nutrition);
 		const provenance =
 			base.provenance === 'manual' || draft.provenance === 'manual'
 				? 'manual'
 				: (draft.provenance ?? base.provenance);
-		const nutritionStale = nutritionNeedsRefresh
-			? true
-			: provenance === 'manual' && zeroNutrition
-				? true
-				: nutritionChanged && !zeroNutrition
-					? false
-					: base.nutritionStale;
+		const nutritionStale = resolveRecipeNutritionStale({
+			nutrition: draft.nutrition,
+			provenance,
+			previousStale: base.nutritionStale,
+			quantitiesChanged,
+			nutritionChanged
+		});
+		const nutritionNeedsRefresh = Boolean(nutritionStale) && !zeroNutrition;
 		const {
 			prepTime: _basePrepTime,
 			cookTime: _baseCookTime,
@@ -2480,25 +2510,38 @@ export function mergeEditedRecipe(
 		);
 	}
 
-	const changedFromLive = live.servings !== servings || !equal(live.ingredients, ingredients);
+	const changedFromLive = hasIngredientsOrServingsChanged({ servings, ingredients }, live);
 	const changedFromBaseWithoutNewNutrition =
-		(base.servings !== servings || !equal(base.ingredients, ingredients)) &&
+		hasIngredientsOrServingsChanged({ servings, ingredients }, base) &&
 		equal(nutrition, base.nutrition);
-	const nutritionNeedsRefresh = changedFromLive || changedFromBaseWithoutNewNutrition;
-	const nutritionChanged =
-		!equal(live.nutrition, nutrition) || !equal(base.nutrition, draft.nutrition);
+	const quantitiesChanged = changedFromLive || changedFromBaseWithoutNewNutrition;
+	const draftContributedNutrition = !equal(live.nutrition, nutrition);
+	const liveContributedNutrition = !equal(draft.nutrition, nutrition);
+	const mergedMatchesDraftQuantities = !hasIngredientsOrServingsChanged(
+		{ servings, ingredients },
+		draft
+	);
+	const mergedMatchesLiveQuantities = !hasIngredientsOrServingsChanged(
+		{ servings, ingredients },
+		live
+	);
+	const quantitiesMismatchNutritionSource =
+		(draftContributedNutrition && !mergedMatchesDraftQuantities) ||
+		(liveContributedNutrition && !mergedMatchesLiveQuantities);
 	const zeroNutrition = hasZeroNutrition(nutrition);
 	const provenance =
 		live.provenance === 'manual' || base.provenance === 'manual' || draft.provenance === 'manual'
 			? 'manual'
 			: (live.provenance ?? draft.provenance ?? base.provenance);
-	const nutritionStale = nutritionNeedsRefresh
-		? true
-		: provenance === 'manual' && zeroNutrition
-			? true
-			: nutritionChanged && !zeroNutrition
-				? false
-				: live.nutritionStale;
+	const nutritionStale = resolveRecipeNutritionStale({
+		nutrition,
+		provenance,
+		previousStale: live.nutritionStale,
+		quantitiesChanged,
+		nutritionChanged: draftContributedNutrition,
+		quantitiesMismatchNutritionSource
+	});
+	const nutritionNeedsRefresh = Boolean(nutritionStale) && !zeroNutrition;
 
 	const merged: Recipe = cloneRecipe({
 		...live,
@@ -2538,7 +2581,7 @@ export function mergeEditedRecipe(
 			status: 'unsaved',
 			recipe: merged,
 			conflicts,
-			nutritionNeedsRefresh: Boolean(nutritionStale)
+			nutritionNeedsRefresh
 		};
 	}
 
@@ -2547,7 +2590,7 @@ export function mergeEditedRecipe(
 			status: 'conflict',
 			recipe: merged,
 			conflicts,
-			nutritionNeedsRefresh: Boolean(nutritionStale)
+			nutritionNeedsRefresh
 		};
 	}
 
@@ -2555,7 +2598,7 @@ export function mergeEditedRecipe(
 		status: 'merged',
 		recipe: merged,
 		conflicts: [],
-		nutritionNeedsRefresh: Boolean(nutritionStale)
+		nutritionNeedsRefresh
 	};
 }
 

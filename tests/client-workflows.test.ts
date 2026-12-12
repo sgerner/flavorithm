@@ -2171,6 +2171,17 @@ test('hasGuestKitchenEdits detects any guest pantry, recipe, meal, or shopping c
 		checked: false
 	});
 	assert.equal(hasGuestKitchenEdits(shoppingEdit), true);
+
+	const menuEdit = createInitialState();
+	menuEdit.menus = [
+		{
+			id: 'guest-menu',
+			name: 'Weeknight Favorites',
+			days: 2,
+			items: [{ dayOffset: 0, slot: 'Dinner', note: 'Pasta night' }]
+		}
+	];
+	assert.equal(hasGuestKitchenEdits(menuEdit), true);
 });
 
 test('runLocalAuthenticateWorkflow with inviteCode skips staging guest edits, preserves guest storage on 400 failure, and adopts shared household state on success', async () => {
