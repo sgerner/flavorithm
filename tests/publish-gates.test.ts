@@ -2924,7 +2924,10 @@ test('Dockerfile pins a single shared base stage by exact version and sha256 dig
 	assert.match(pkg.scripts?.check ?? '', /\bnode scripts\/verify-container-pins\.mjs\b/);
 
 	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
-	assert.match(agentsDoc, /`npm run check`/);
+	const checkStepLine =
+		agentsDoc.split(/\r?\n/).find((line) => line.startsWith('2. `npm run check`')) ?? '';
+	assert.match(checkStepLine, /scripts\/verify-container-pins\.mjs/);
+	assert.match(checkStepLine, /`Dockerfile`/);
 
 	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
 	assert.match(automationDoc, /scripts\/verify-container-pins\.mjs/);
