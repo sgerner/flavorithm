@@ -382,6 +382,66 @@ export function hasActiveRecipeFilters(
 	);
 }
 
+export function countActiveSecondaryRecipeFilters(state: {
+	tags: readonly string[];
+	cuisine: string;
+	maxTime: CookingTimeOption | null;
+	ratingFilter: RecipeRatingFilter;
+	sort: RecipeSortMode;
+	view: RecipeView;
+}): number {
+	let count = 0;
+	count += state.tags.filter((tag) => normalizeRecipeFacetKey(tag).length > 0).length;
+	if (normalizeRecipeFacetKey(state.cuisine).length > 0) count += 1;
+	if (state.maxTime !== null) count += 1;
+	if (state.ratingFilter !== 'any') count += 1;
+	if (state.sort !== DEFAULT_VIEW_SORT[state.view]) count += 1;
+	return count;
+}
+
+export function resolveActiveFilterTabKey(state: {
+	preferred: string | null;
+	filter: string;
+	pantryOnly: boolean;
+	quickAndEasy: boolean;
+	presets: readonly RecipePresetFilter[];
+	cookStatus: RecipeCookStatusFilter;
+	hideConflictingRecipes: boolean;
+	showHiddenRecipes: boolean;
+	pantryFilterKey?: string;
+}): string {
+	const pantryKey = state.pantryFilterKey ?? 'From my pantry';
+	const isKeyActive = (key: string) =>
+		key === 'hide-conflicts'
+			? state.hideConflictingRecipes
+			: key === 'hidden'
+				? state.showHiddenRecipes
+				: key === pantryKey
+					? state.pantryOnly
+					: key === QUICK_AND_EASY_FILTER
+						? state.quickAndEasy
+						: key === 'cooked'
+							? state.cookStatus === 'cooked'
+							: key === 'never-cooked'
+								? state.cookStatus === 'never-cooked'
+								: state.presets.some((preset) => preset === key) || state.filter === key;
+	if (
+		state.preferred &&
+		state.preferred !== DEFAULT_RECIPE_FILTER &&
+		isKeyActive(state.preferred)
+	) {
+		return state.preferred;
+	}
+	if (state.pantryOnly) return pantryKey;
+	if (state.quickAndEasy) return QUICK_AND_EASY_FILTER;
+	if (state.presets.length > 0) return state.presets[0]!;
+	if (state.filter !== DEFAULT_RECIPE_FILTER) return state.filter;
+	if (state.cookStatus !== 'all') return state.cookStatus;
+	if (state.hideConflictingRecipes) return 'hide-conflicts';
+	if (state.showHiddenRecipes) return 'hidden';
+	return DEFAULT_RECIPE_FILTER;
+}
+
 export function resetRecipeFilterState(): RecipeFilterState {
 	return {
 		filter: DEFAULT_RECIPE_FILTER,
@@ -712,11 +772,14 @@ export function applyRecipeBadgeFilter(
 		input.kind === 'cuisine'
 			? toggleRecipeCuisineFilter(input.state.cuisine, input.value, true)
 			: input.state.cuisine;
+	const nextFilter = crossedViews ? DEFAULT_RECIPE_FILTER : input.state.filter;
+	const nextPantryOnly = crossedViews ? false : Boolean(input.state.pantryOnly);
+	const nextPantryActive = nextPantryOnly || nextFilter === PANTRY_RECIPE_FILTER;
 	return {
 		view,
 		crossedViews,
 		state: {
-			filter: crossedViews ? DEFAULT_RECIPE_FILTER : input.state.filter,
+			filter: nextFilter,
 			query: crossedViews ? '' : input.state.query,
 			showHiddenRecipes,
 			tags,
@@ -724,8 +787,8 @@ export function applyRecipeBadgeFilter(
 			hideConflictingRecipes: crossedViews ? false : Boolean(input.state.hideConflictingRecipes),
 			ratingFilter: crossedViews ? 'any' : (input.state.ratingFilter ?? 'any'),
 			maxTime: crossedViews ? null : (input.state.maxTime ?? null),
-			pantryOnly: crossedViews ? false : Boolean(input.state.pantryOnly),
-			pantryReadiness: crossedViews ? 'any' : (input.state.pantryReadiness ?? 'any'),
+			pantryOnly: nextPantryOnly,
+			pantryReadiness: nextPantryActive ? (input.state.pantryReadiness ?? 'any') : 'any',
 			presets: crossedViews ? [] : [...(input.state.presets ?? [])],
 			...(input.state.cookStatus !== undefined
 				? { cookStatus: crossedViews ? 'all' : input.state.cookStatus }

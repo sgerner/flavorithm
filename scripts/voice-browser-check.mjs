@@ -396,18 +396,23 @@ try {
 		'signed-in profile name',
 		`document.querySelector('.profile-button b')?.textContent?.trim() === 'Voice Tester'`
 	);
-	// Dismiss post-registration onboarding dialog if open.
-	await pause(150);
-	const hasOnboarding = await cdp.evalValue(`
-		Boolean([...document.querySelectorAll('.flavor-dialog:not([inert]) button')].find((b) => (b.textContent || '').includes('Maybe later')))
-	`);
-	if (hasOnboarding) {
-		await cdp.evalValue(`window.__voiceCheck.clickButtonText('.flavor-dialog', 'Maybe later')`);
-		await cdp.waitFor(
-			'onboarding dialog closed',
-			`!document.querySelector('.flavor-dialog:not([inert])')`
-		);
-	}
+	// Dismiss any post-registration onboarding dialog and wait until aside .bottom-nav is interactive.
+	await cdp.waitFor(
+		'post-registration sidebar ready',
+		`(() => {
+			const maybeLater = [...document.querySelectorAll('.flavor-dialog:not([inert]) button')].find(
+				(b) => (b.textContent || '').includes('Maybe later')
+			);
+			if (maybeLater) {
+				maybeLater.click();
+				return false;
+			}
+			const nav = document.querySelector('aside .bottom-nav');
+			return Boolean(
+				nav && !nav.closest('[inert]') && !document.querySelector('.flavor-dialog:not([inert])')
+			);
+		})()`
+	);
 
 	// Open Settings and select Local Whisper, verifying localAvailable probe succeeded.
 	await cdp.evalValue(
@@ -598,9 +603,20 @@ try {
 	`);
 	await pause(280);
 	await cdp.captureScreenshot('02-shopping-parsed-items.png');
-	await cdp.evalValue(
-		`window.__voiceCheck.clickButtonText('main', 'Put purchased items in my pantry')`
-	);
+	await cdp.evalValue(`
+		(() => {
+			const transferBtn = [...document.querySelectorAll('main button')].find(
+				(b) =>
+					!b.closest('[inert]') &&
+					/Put \\d+ purchased items? in my pantry/.test(
+						(b.textContent || '').replace(/\\s+/g, ' ').trim()
+					)
+			);
+			if (!transferBtn) throw new Error('Missing dynamic purchased transfer button in main');
+			transferBtn.click();
+			return true;
+		})()
+	`);
 	await pause(150);
 
 	await cdp.evalValue(`window.__voiceCheck.clickButtonText('aside nav', 'My pantry')`);
