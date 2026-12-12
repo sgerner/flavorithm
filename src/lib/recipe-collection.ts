@@ -1,4 +1,10 @@
-import { COVER_PATH, formatRecipeQuantity, hasZeroNutrition, MAX_RECIPES } from '#lib/domain.ts';
+import {
+	COVER_PATH,
+	formatRecipeQuantity,
+	hasZeroNutrition,
+	MAX_RECIPES,
+	type PantryReadinessFilter
+} from '#lib/domain.ts';
 import {
 	COOKING_TIME_OPTIONS,
 	COOKING_TIME_VALUES,
@@ -266,6 +272,8 @@ export function createRecipeSortState(): RecipeViewSortState {
 
 export type RecipeCookStatusFilter = 'all' | 'cooked' | 'never-cooked';
 
+export type { PantryReadinessFilter };
+
 export type RecipeFilterState = {
 	filter: string;
 	query: string;
@@ -276,6 +284,7 @@ export type RecipeFilterState = {
 	ratingFilter?: RecipeRatingFilter;
 	maxTime?: CookingTimeOption | null;
 	pantryOnly?: boolean;
+	pantryReadiness?: PantryReadinessFilter;
 	presets?: RecipePresetFilter[];
 	cookStatus?: RecipeCookStatusFilter;
 };
@@ -334,6 +343,7 @@ export function hasActiveRecipeFilters(
 				| 'ratingFilter'
 				| 'maxTime'
 				| 'pantryOnly'
+				| 'pantryReadiness'
 				| 'presets'
 				| 'cookStatus'
 			>
@@ -425,6 +435,7 @@ export function resetRecipeFilterState(): RecipeFilterState {
 		ratingFilter: 'any',
 		maxTime: null,
 		pantryOnly: false,
+		pantryReadiness: 'any',
 		presets: []
 	};
 }
@@ -744,11 +755,14 @@ export function applyRecipeBadgeFilter(
 		input.kind === 'cuisine'
 			? toggleRecipeCuisineFilter(input.state.cuisine, input.value, true)
 			: input.state.cuisine;
+	const nextFilter = crossedViews ? DEFAULT_RECIPE_FILTER : input.state.filter;
+	const nextPantryOnly = crossedViews ? false : Boolean(input.state.pantryOnly);
+	const nextPantryActive = nextPantryOnly || nextFilter === PANTRY_RECIPE_FILTER;
 	return {
 		view,
 		crossedViews,
 		state: {
-			filter: crossedViews ? DEFAULT_RECIPE_FILTER : input.state.filter,
+			filter: nextFilter,
 			query: crossedViews ? '' : input.state.query,
 			showHiddenRecipes,
 			tags,
@@ -756,7 +770,8 @@ export function applyRecipeBadgeFilter(
 			hideConflictingRecipes: crossedViews ? false : Boolean(input.state.hideConflictingRecipes),
 			ratingFilter: crossedViews ? 'any' : (input.state.ratingFilter ?? 'any'),
 			maxTime: crossedViews ? null : (input.state.maxTime ?? null),
-			pantryOnly: crossedViews ? false : Boolean(input.state.pantryOnly),
+			pantryOnly: nextPantryOnly,
+			pantryReadiness: nextPantryActive ? (input.state.pantryReadiness ?? 'any') : 'any',
 			presets: crossedViews ? [] : [...(input.state.presets ?? [])],
 			...(input.state.cookStatus !== undefined
 				? { cookStatus: crossedViews ? 'all' : input.state.cookStatus }
@@ -1119,6 +1134,7 @@ export function filterRecipes(
 				| 'ratingFilter'
 				| 'maxTime'
 				| 'pantryOnly'
+				| 'pantryReadiness'
 				| 'presets'
 				| 'cookStatus'
 			>

@@ -2208,6 +2208,8 @@ export type IndexedPantryLot = {
 
 export type PantryLotIndex = Map<string, IndexedPantryLot[]>;
 
+export type PantryReadinessFilter = 'ready' | 'almost' | 'any';
+
 export type RecipePantryMatch = {
 	matchedCount: number;
 	available: number;

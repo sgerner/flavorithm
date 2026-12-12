@@ -236,7 +236,8 @@
 		buildShoppingList,
 		formatRecipeQuantity,
 		parseIngredientBatch,
-		preferenceSummary
+		preferenceSummary,
+		type PantryReadinessFilter
 	} from '#lib/domain.ts';
 	import {
 		activeMealPlanScopes,
@@ -912,6 +913,7 @@
 	let ratingFilter = $state<RecipeRatingFilter>('any');
 	let maxTime = $state<CookingTimeOption | null>(null);
 	let pantryOnly = $state(false);
+	let pantryReadiness = $state<PantryReadinessFilter>('any');
 	let selectedPresets = $state<RecipePresetFilter[]>([]);
 	let priorityPantryIds = $state<string[]>([]);
 	let query = $state('');
@@ -951,6 +953,7 @@
 	);
 	let isForYouActive = $derived(
 		!isPantryFilterActive &&
+			pantryReadiness === 'any' &&
 			maxTime === null &&
 			ratingFilter === 'any' &&
 			selectedPresets.length === 0 &&
@@ -968,6 +971,7 @@
 			ratingFilter,
 			maxTime,
 			pantryOnly,
+			pantryReadiness,
 			presets: selectedPresets,
 			cookStatus
 		})
@@ -1026,13 +1030,16 @@
 		hideConflictingRecipes = Boolean(next.hideConflictingRecipes);
 		ratingFilter = next.ratingFilter ?? 'any';
 		maxTime = next.maxTime ?? null;
-		pantryOnly = Boolean(next.pantryOnly);
+		const nextPantryOnly = Boolean(next.pantryOnly);
+		const nextPantryActive = nextPantryOnly || next.filter === PANTRY_FILTER;
+		pantryOnly = nextPantryOnly;
+		pantryReadiness = nextPantryActive ? (next.pantryReadiness ?? 'any') : 'any';
 		selectedPresets = [...(next.presets ?? [])];
 		cookStatus = next.cookStatus ?? 'all';
 		const nextTarget = resolveActiveFilterTabKey({
 			preferred: null,
 			filter: next.filter,
-			pantryOnly: Boolean(next.pantryOnly) || next.filter === PANTRY_FILTER,
+			pantryOnly: nextPantryActive,
 			quickAndEasy:
 				(next.maxTime ?? null) === QUICK_AND_EASY_MAX_TIME || next.filter === QUICK_AND_EASY_FILTER,
 			presets: next.presets ?? [],
@@ -1051,6 +1058,7 @@
 	function selectForYouFilter() {
 		priorityPantryIds = [];
 		pantryOnly = false;
+		pantryReadiness = 'any';
 		maxTime = null;
 		ratingFilter = 'any';
 		selectedPresets = [];
@@ -1063,7 +1071,10 @@
 		const nextActive = !isPantryFilterActive;
 		pantryOnly = nextActive;
 		if (filter === PANTRY_FILTER) filter = DEFAULT_RECIPE_FILTER;
-		if (!nextActive) priorityPantryIds = [];
+		if (!nextActive) {
+			priorityPantryIds = [];
+			pantryReadiness = 'any';
+		}
 		if (nextActive) {
 			requestFilterTabScroll(PANTRY_FILTER);
 		} else {
@@ -1097,6 +1108,7 @@
 	}
 	function clearPantryFilter() {
 		pantryOnly = false;
+		pantryReadiness = 'any';
 		if (filter === PANTRY_FILTER) filter = DEFAULT_RECIPE_FILTER;
 		priorityPantryIds = [];
 		announceRecipeFilter(false);
@@ -1142,6 +1154,7 @@
 				ratingFilter,
 				maxTime,
 				pantryOnly,
+				pantryReadiness,
 				presets: selectedPresets,
 				cookStatus
 			},
@@ -1168,6 +1181,7 @@
 		ratingFilter = next.state.ratingFilter;
 		maxTime = next.state.maxTime;
 		pantryOnly = next.state.pantryOnly;
+		pantryReadiness = next.state.pantryReadiness;
 		selectedPresets = next.state.presets;
 		cookStatus = next.state.cookStatus ?? 'all';
 		if (closingDetail) {
@@ -11217,6 +11231,7 @@
 		selectedPresets = [];
 		cookStatus = 'all';
 		pantryOnly = true;
+		pantryReadiness = 'any';
 		requestFilterTabScroll(PANTRY_FILTER);
 		filter = DEFAULT_RECIPE_FILTER;
 		navigate('discover');
@@ -11238,6 +11253,7 @@
 		selectedPresets = [];
 		cookStatus = 'all';
 		pantryOnly = true;
+		pantryReadiness = 'any';
 		requestFilterTabScroll(PANTRY_FILTER);
 		filter = DEFAULT_RECIPE_FILTER;
 		navigate('discover');

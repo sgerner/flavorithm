@@ -120,6 +120,13 @@ test('+page.svelte syncs For you with ratingFilter and avoids scrolling .filter-
 			set ratingFilter(v) { ratingFilter = v; },
 			get cookStatus() { return cookStatus; },
 			set cookStatus(v) { cookStatus = v; },
+			get pantryOnly() { return pantryOnly; },
+			set pantryOnly(v) { pantryOnly = v; },
+			get pantryReadiness() { return pantryReadiness; },
+			set pantryReadiness(v) { pantryReadiness = v; },
+			get filter() { return filter; },
+			set filter(v) { filter = v; },
+			get isPantryFilterActive() { return isPantryFilterActive; },
 			get isForYouActive() { return isForYouActive; },
 			get activeSecondaryFilterCount() { return activeSecondaryFilterCount; },
 			get mobileFiltersOpen() { return mobileFiltersOpen; },
@@ -130,7 +137,10 @@ test('+page.svelte syncs For you with ratingFilter and avoids scrolling .filter-
 			setPantryTabs(el) { pantryCategoryTabs = el; },
 			selectForYouFilter,
 			resetRecipeFilters,
+			applyRecipeFilterState,
 			togglePantryFilter,
+			clearPantryFilter,
+			applyRecipeBadge,
 			toggleCooked() {
 				const nextActive = cookStatus !== 'cooked';
 				cookStatus = nextActive ? 'cooked' : 'all';
@@ -239,16 +249,118 @@ test('+page.svelte syncs For you with ratingFilter and avoids scrolling .filter-
 		assert.equal(api.cookStatus, 'all');
 		assert.deepEqual(scrollCalls, []);
 
-		// 5. Toggling From my pantry ON scrolls, toggling OFF does NOT scroll
+		// 5. Toggling From my pantry ON scrolls, toggling OFF clears pantryReadiness and does NOT scroll
 		scrollCalls.length = 0;
 		api.togglePantryFilter();
 		await flushAll();
+		assert.equal(api.pantryOnly, true);
+		assert.equal(api.pantryReadiness, 'any');
 		assert.deepEqual(scrollCalls, [{ datasetKey: 'filter', targetKey: 'From my pantry' }]);
+
+		api.pantryReadiness = 'ready';
+		await flushAll();
+		assert.equal(api.pantryReadiness, 'ready');
 
 		scrollCalls.length = 0;
 		api.togglePantryFilter();
 		await flushAll();
+		assert.equal(api.pantryOnly, false);
+		assert.equal(api.pantryReadiness, 'any');
 		assert.deepEqual(scrollCalls, []);
+
+		// 5b. clearPantryFilter clears pantryReadiness when Pantry is deactivated
+		api.togglePantryFilter();
+		api.pantryReadiness = 'almost';
+		await flushAll();
+		assert.equal(api.isPantryFilterActive, true);
+		assert.equal(api.pantryReadiness, 'almost');
+
+		api.clearPantryFilter();
+		await flushAll();
+		assert.equal(api.isPantryFilterActive, false);
+		assert.equal(api.pantryReadiness, 'any');
+
+		// 5c. selectForYouFilter clears pantryReadiness alongside pantryOnly and ratingFilter
+		api.togglePantryFilter();
+		api.pantryReadiness = 'ready';
+		api.ratingFilter = '4+';
+		await flushAll();
+		assert.equal(api.isForYouActive, false);
+
+		scrollCalls.length = 0;
+		api.selectForYouFilter();
+		await flushAll();
+		assert.equal(api.pantryOnly, false);
+		assert.equal(api.pantryReadiness, 'any');
+		assert.equal(api.ratingFilter, 'any');
+		assert.equal(api.isForYouActive, true);
+		assert.deepEqual(scrollCalls, [{ datasetKey: 'filter', targetKey: DEFAULT_RECIPE_FILTER }]);
+
+		// 5d. applyRecipeFilterState applies readiness when Pantry is active, resets when omitted or reset, and strips latent readiness when Pantry is inactive
+		api.applyRecipeFilterState({
+			...recipeCollectionMod.resetRecipeFilterState(),
+			pantryOnly: true,
+			pantryReadiness: 'ready'
+		});
+		await flushAll();
+		assert.equal(api.pantryOnly, true);
+		assert.equal(api.pantryReadiness, 'ready');
+
+		api.applyRecipeFilterState({
+			...recipeCollectionMod.resetRecipeFilterState(),
+			filter: 'From my pantry',
+			pantryReadiness: 'almost'
+		});
+		await flushAll();
+		assert.equal(api.isPantryFilterActive, true);
+		assert.equal(api.pantryReadiness, 'almost');
+
+		// Latent readiness with Pantry inactive must be cleared to 'any'
+		api.applyRecipeFilterState({
+			...recipeCollectionMod.resetRecipeFilterState(),
+			pantryOnly: false,
+			pantryReadiness: 'ready'
+		});
+		await flushAll();
+		assert.equal(api.isPantryFilterActive, false);
+		assert.equal(api.pantryReadiness, 'any');
+		assert.equal(api.isForYouActive, true);
+
+		// Omitting pantryReadiness while Pantry is active resets to 'any'
+		api.applyRecipeFilterState({
+			...recipeCollectionMod.resetRecipeFilterState(),
+			pantryOnly: true,
+			pantryReadiness: 'ready'
+		});
+		await flushAll();
+		assert.equal(api.pantryReadiness, 'ready');
+		api.applyRecipeFilterState({
+			filter: DEFAULT_RECIPE_FILTER,
+			query: '',
+			showHiddenRecipes: false,
+			tags: [],
+			cuisine: '',
+			pantryOnly: true
+		});
+		await flushAll();
+		assert.equal(api.pantryOnly, true);
+		assert.equal(api.pantryReadiness, 'any');
+
+		// 5e. applyRecipeBadge preserves readiness when Pantry is active in browse view and clears it on cross-view transition
+		api.pantryReadiness = 'almost';
+		await flushAll();
+		api.applyRecipeBadge('tag', 'quick', false);
+		await flushAll();
+		assert.equal(api.pantryOnly, true);
+		assert.equal(api.pantryReadiness, 'almost');
+
+		api.page = 'planner';
+		await flushAll();
+		api.applyRecipeBadge('tag', 'pasta', false);
+		await flushAll();
+		assert.equal(api.page, 'discover');
+		assert.equal(api.pantryOnly, false);
+		assert.equal(api.pantryReadiness, 'any');
 
 		// 6. Explicit For you selection scrolls back to For you
 		scrollCalls.length = 0;
@@ -256,10 +368,15 @@ test('+page.svelte syncs For you with ratingFilter and avoids scrolling .filter-
 		await flushAll();
 		assert.deepEqual(scrollCalls, [{ datasetKey: 'filter', targetKey: DEFAULT_RECIPE_FILTER }]);
 
-		// 7. Reset filters scrolls back to For you
+		// 7. Reset filters clears pantryReadiness and scrolls back to For you
+		api.togglePantryFilter();
+		api.pantryReadiness = 'ready';
+		await flushAll();
 		scrollCalls.length = 0;
 		api.resetRecipeFilters();
 		await flushAll();
+		assert.equal(api.pantryOnly, false);
+		assert.equal(api.pantryReadiness, 'any');
 		assert.deepEqual(scrollCalls, [{ datasetKey: 'filter', targetKey: DEFAULT_RECIPE_FILTER }]);
 
 		// 8. View change to saved scrolls filter strip
