@@ -13164,6 +13164,259 @@ test('rankPantryRecipes deduplicates pantryScores when matchIndex === pantryInde
 	}
 });
 
+test('clearWeekPlannedMeals removes uncompleted scheduled meals and notes, preserves cooked and Unscheduled entries, reconciles shopping scopes, and handles invalid or empty ranges', () => {
+	const now = new Date('2026-11-30T12:00:00.000Z');
+	const pasta = recipe({
+		id: 'pasta',
+		title: 'Lemon Pasta',
+		servings: 2,
+		ingredients: [{ name: 'spaghetti', quantity: 200, unit: 'g' }]
+	});
+	const tacos = recipe({
+		id: 'tacos',
+		title: 'Black Bean Tacos',
+		servings: 2,
+		ingredients: [{ name: 'black beans', quantity: 1, unit: 'can' }]
+	});
+
+	let current = state({
+		recipes: [pasta, tacos],
+		pantry: [],
+		meals: [
+			{
+				id: 'm-mon-pasta',
+				date: '2026-11-30',
+				slot: 'Dinner',
+				recipeId: 'pasta',
+				servings: 2
+			},
+			{
+				id: 'm-wed-note',
+				date: '2026-12-02',
+				slot: 'Lunch',
+				note: 'Leftovers'
+			},
+			{
+				id: 'm-thu-cooked',
+				date: '2026-12-03',
+				slot: 'Dinner',
+				recipeId: 'tacos',
+				servings: 2,
+				completedAt: '2026-12-03T19:00:00.000Z'
+			},
+			{
+				id: 'm-fri-unscheduled',
+				date: '2026-12-04',
+				slot: 'Unscheduled',
+				recipeId: 'tacos',
+				servings: 2,
+				completedAt: '2026-12-04T15:00:00.000Z'
+			},
+			{
+				id: 'm-next-week',
+				date: '2026-12-07',
+				slot: 'Dinner',
+				recipeId: 'tacos',
+				servings: 2
+			}
+		],
+		shopping: []
+	});
+
+	current = workflowsMod.shopMealPlanScope(current, 'week:2026-11-30', now).state;
+	assert.equal(
+		current.shopping.some((i) => i.sourceKey === 'week:2026-11-30' && i.name === 'spaghetti'),
+		true
+	);
+
+	// Reject non-Monday weekStart and mismatched weekEnd
+	assert.equal(
+		workflowsMod.clearWeekPlannedMeals(current, { weekStart: '2026-12-01' }, now).status,
+		'invalid-week'
+	);
+	assert.equal(
+		workflowsMod.clearWeekPlannedMeals(
+			current,
+			{ weekStart: '2026-11-30', weekEnd: '2026-12-05' },
+			now
+		).status,
+		'invalid-week'
+	);
+
+	const cleared = workflowsMod.clearWeekPlannedMeals(
+		current,
+		{ weekStart: '2026-11-30', weekEnd: '2026-12-06' },
+		now
+	);
+	assert.equal(cleared.status, 'cleared');
+	assert.equal(cleared.removedCount, 2);
+	assert.equal(cleared.removedMealCount, 1);
+	assert.equal(cleared.removedNoteCount, 1);
+	assert.deepEqual(cleared.mutatedDates, ['2026-11-30', '2026-12-02']);
+	assert.deepEqual(
+		cleared.state.meals.map((meal) => meal.id),
+		['m-thu-cooked', 'm-fri-unscheduled', 'm-next-week']
+	);
+
+	// Active week scope retired its removed spaghetti item
+	assert.equal(
+		cleared.state.shopping.some((i) => i.sourceKey === 'week:2026-11-30'),
+		false
+	);
+
+	// Also reconciles active custom range:* scopes covering both this week and next week
+	const withRange = workflowsMod.shopMealPlanScope(
+		{ ...current, shopping: [] },
+		'range:2026-11-30..2026-12-07',
+		now
+	).state;
+	assert.equal(
+		withRange.shopping.some(
+			(i) => i.sourceKey === 'range:2026-11-30..2026-12-07' && i.name === 'spaghetti'
+		),
+		true
+	);
+	const clearedRange = workflowsMod.clearWeekPlannedMeals(
+		withRange,
+		{ weekStart: '2026-11-30', weekEnd: '2026-12-06' },
+		now
+	);
+	assert.equal(clearedRange.status, 'cleared');
+	assert.equal(
+		clearedRange.state.shopping.some(
+			(i) => i.sourceKey === 'range:2026-11-30..2026-12-07' && i.name === 'spaghetti'
+		),
+		false
+	);
+	assert.equal(
+		clearedRange.state.shopping.some(
+			(i) => i.sourceKey === 'range:2026-11-30..2026-12-07' && i.name === 'black beans'
+		),
+		true
+	);
+
+	// Re-clearing a week with only cooked and Unscheduled entries is a no-op
+	const noop = workflowsMod.clearWeekPlannedMeals(
+		cleared.state,
+		{ weekStart: '2026-11-30', weekEnd: '2026-12-06' },
+		now
+	);
+	assert.equal(noop.status, 'no-meals');
+	assert.equal(noop.state, cleared.state);
+});
+
+test('clearDayPlannedMeals removes only uncompleted scheduled meals and notes for that day, preserves cooked and other days, and reconciles shopping scopes', () => {
+	const now = new Date('2026-12-01T12:00:00.000Z');
+	const pasta = recipe({
+		id: 'pasta',
+		title: 'Lemon Pasta',
+		servings: 2,
+		ingredients: [{ name: 'spaghetti', quantity: 200, unit: 'g' }]
+	});
+	const tacos = recipe({
+		id: 'tacos',
+		title: 'Black Bean Tacos',
+		servings: 2,
+		ingredients: [{ name: 'black beans', quantity: 1, unit: 'can' }]
+	});
+
+	let current = state({
+		recipes: [pasta, tacos],
+		pantry: [],
+		meals: [
+			{
+				id: 'm-tue-pasta',
+				date: '2026-12-01',
+				slot: 'Lunch',
+				recipeId: 'pasta',
+				servings: 2
+			},
+			{
+				id: 'm-tue-note',
+				date: '2026-12-01',
+				slot: 'Dinner',
+				note: 'Pizza night'
+			},
+			{
+				id: 'm-tue-cooked',
+				date: '2026-12-01',
+				slot: 'Breakfast',
+				recipeId: 'pasta',
+				servings: 2,
+				completedAt: '2026-12-01T08:30:00.000Z'
+			},
+			{
+				id: 'm-tue-unscheduled',
+				date: '2026-12-01',
+				slot: 'Unscheduled',
+				recipeId: 'pasta',
+				servings: 2,
+				completedAt: '2026-12-01T10:00:00.000Z'
+			},
+			{
+				id: 'm-wed-tacos',
+				date: '2026-12-02',
+				slot: 'Dinner',
+				recipeId: 'tacos',
+				servings: 2
+			}
+		],
+		shopping: []
+	});
+
+	current = workflowsMod.shopMealPlanScope(current, 'week:2026-11-30', now).state;
+	assert.equal(
+		current.shopping.some((i) => i.sourceKey === 'week:2026-11-30' && i.name === 'spaghetti'),
+		true
+	);
+	assert.equal(
+		current.shopping.some((i) => i.sourceKey === 'week:2026-11-30' && i.name === 'black beans'),
+		true
+	);
+
+	// Invalid date returns invalid-date
+	assert.equal(
+		workflowsMod.clearDayPlannedMeals(current, { date: '2026-02-30' }, now).status,
+		'invalid-date'
+	);
+
+	const cleared = workflowsMod.clearDayPlannedMeals(current, { date: '2026-12-01' }, now);
+	assert.equal(cleared.status, 'cleared');
+	assert.equal(cleared.removedCount, 2);
+	assert.equal(cleared.removedMealCount, 1);
+	assert.equal(cleared.removedNoteCount, 1);
+	assert.deepEqual(cleared.mutatedDates, ['2026-12-01']);
+	assert.deepEqual(
+		cleared.state.meals.map((meal) => meal.id),
+		['m-tue-cooked', 'm-tue-unscheduled', 'm-wed-tacos']
+	);
+
+	// Shopping list refreshed: Tuesday's spaghetti removed, Wednesday's black beans retained
+	assert.equal(
+		cleared.state.shopping.some((i) => i.sourceKey === 'week:2026-11-30' && i.name === 'spaghetti'),
+		false
+	);
+	assert.equal(
+		cleared.state.shopping.some(
+			(i) => i.sourceKey === 'week:2026-11-30' && i.name === 'black beans'
+		),
+		true
+	);
+
+	// Re-clearing Tuesday (only cooked + Unscheduled left) and clearing an empty day are no-ops
+	const noopCookedOnly = workflowsMod.clearDayPlannedMeals(
+		cleared.state,
+		{ date: '2026-12-01' },
+		now
+	);
+	assert.equal(noopCookedOnly.status, 'no-meals');
+	assert.equal(noopCookedOnly.state, cleared.state);
+
+	const noopEmpty = workflowsMod.clearDayPlannedMeals(cleared.state, { date: '2026-12-05' }, now);
+	assert.equal(noopEmpty.status, 'no-meals');
+	assert.equal(noopEmpty.state, cleared.state);
+});
+
 test('retireCheckedShoppingItems and addPantryItems guard dated additions by planned meal date or scope.endDate fallback', () => {
 	const now = new Date('2026-12-08T12:00:00Z');
 	const weekScope = 'week:2026-12-07'; // 2026-12-07..2026-12-13

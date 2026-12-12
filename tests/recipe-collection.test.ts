@@ -1827,6 +1827,33 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 		presets: []
 	});
 
+	// Within a browse view, applyRecipeBadgeFilter preserves pantryReadiness when Pantry is active and clears latent readiness when Pantry is inactive
+	const sameViewPantryActive = applyRecipeBadgeFilter({
+		page: 'discover',
+		state: {
+			...resetRecipeFilterState(),
+			pantryOnly: true,
+			pantryReadiness: 'almost'
+		},
+		kind: 'tag',
+		value: 'quick'
+	});
+	assert.equal(sameViewPantryActive.state.pantryOnly, true);
+	assert.equal(sameViewPantryActive.state.pantryReadiness, 'almost');
+
+	const sameViewLatentReadiness = applyRecipeBadgeFilter({
+		page: 'discover',
+		state: {
+			...resetRecipeFilterState(),
+			pantryOnly: false,
+			pantryReadiness: 'ready'
+		},
+		kind: 'tag',
+		value: 'quick'
+	});
+	assert.equal(sameViewLatentReadiness.state.pantryOnly, false);
+	assert.equal(sameViewLatentReadiness.state.pantryReadiness, 'any');
+
 	// Bookmarking promotes newly saved recipes to index 0 (removing sampleSaved) while unbookmarking updates in place
 	const initialCollection = [
 		{ ...recipe('first'), saved: true, sampleSaved: true },
