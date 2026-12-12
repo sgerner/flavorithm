@@ -62,7 +62,7 @@
 		ArrowUpRight,
 		ChefHat,
 		Check,
-		History,
+		RotateCcwClock,
 		MessageSquare,
 		Plus,
 		Tag
@@ -430,7 +430,9 @@
 				>{/each}<span><Users size={16} />{recipe.servings} servings</span
 			>{#if recipe.difficulty}<span><ChefHat size={16} />{recipe.difficulty}</span>{/if}<span
 				class="detail-cook-history"
-				><History size={16} aria-hidden="true" />{formatRecipeCookDetailSummary(cookSummary)}</span
+				><RotateCcwClock size={16} aria-hidden="true" />{formatRecipeCookDetailSummary(
+					cookSummary
+				)}</span
 			>{#if cookSummary && cookSummary.recentMeals.length > 1}{@const recentDates =
 					formatRecentCookDates(cookSummary.recentMeals)}{#if recentDates}<span
 						class="detail-recent-cooks">Recent: {recentDates}</span
