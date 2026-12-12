@@ -2987,6 +2987,8 @@ type MealPantryDeductionDelta = {
 	pantryId: string;
 	name: string;
 	unit: string;
+	category?: string;
+	expires?: string;
 	baseQuantity: number;
 	targetQuantity: number;
 	delta: number;
@@ -3056,6 +3058,8 @@ function computeMealPantryDeductionDeltas(
 					pantryId,
 					name: primaryBase.name,
 					unit: primaryBase.unit,
+					...(primaryBase.category !== undefined ? { category: primaryBase.category } : {}),
+					...(primaryBase.expires !== undefined ? { expires: primaryBase.expires } : {}),
 					baseQuantity: baseQty,
 					targetQuantity: 0,
 					delta: -baseQty
@@ -3066,6 +3070,8 @@ function computeMealPantryDeductionDeltas(
 					pantryId,
 					name: primaryTarget.name,
 					unit: primaryTarget.unit,
+					...(primaryTarget.category !== undefined ? { category: primaryTarget.category } : {}),
+					...(primaryTarget.expires !== undefined ? { expires: primaryTarget.expires } : {}),
 					baseQuantity: 0,
 					targetQuantity: targetQty,
 					delta: targetQty
@@ -3091,6 +3097,8 @@ function computeMealPantryDeductionDeltas(
 			pantryId,
 			name: ref.name,
 			unit: ref.unit,
+			...(ref.category !== undefined ? { category: ref.category } : {}),
+			...(ref.expires !== undefined ? { expires: ref.expires } : {}),
 			baseQuantity,
 			targetQuantity,
 			delta
@@ -3913,7 +3921,9 @@ function reconcileMealPantryDeductions(
 						pantryId: entry.pantryId,
 						name: entry.name,
 						quantity: creditQty,
-						unit: entry.unit
+						unit: entry.unit,
+						...(entry.category !== undefined ? { category: entry.category } : {}),
+						...(entry.expires !== undefined ? { expires: entry.expires } : {})
 					}
 				]);
 				if (credited !== resultPantry) {
@@ -3977,7 +3987,9 @@ function reconcileMealPantryDeductions(
 				pantryId: entry.pantryId,
 				name: entry.name,
 				quantity: entry.delta,
-				unit: entry.unit
+				unit: entry.unit,
+				...(entry.category !== undefined ? { category: entry.category } : {}),
+				...(entry.expires !== undefined ? { expires: entry.expires } : {})
 			});
 			if (entry.baseQuantity > 0) {
 				let perMealBase = baseDeductionsByMealAndLot.get(meal.id);
@@ -3989,7 +4001,9 @@ function reconcileMealPantryDeductions(
 					pantryId: entry.pantryId,
 					name: entry.name,
 					quantity: entry.baseQuantity,
-					unit: entry.unit
+					unit: entry.unit,
+					...(entry.category !== undefined ? { category: entry.category } : {}),
+					...(entry.expires !== undefined ? { expires: entry.expires } : {})
 				});
 			}
 			if (!seenPantryIds.has(entry.pantryId)) {

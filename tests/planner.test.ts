@@ -605,6 +605,7 @@ type PlannerHarnessApi = {
 	readonly selectedMeal: Meal | null;
 	readonly selectedMealDetail: {
 		label: string;
+		note?: string;
 		cookedLabel?: string;
 		canReopen?: boolean;
 		reopenLabel?: string;
@@ -12912,6 +12913,466 @@ test('reusable menus capture visible week, apply with keep/replace/guards, and u
 	if (capacityResult.ok) return;
 	assert.equal(capacityResult.reason, 'capacity');
 	assert.equal(capacityResult.error, plannerMod.MEAL_STORAGE_LIMIT_MESSAGE);
+});
+
+test('scheduled meal notes render in RecipeDetail and Mark meal cooked, hide when completeTodaysPlan is unchecked, and Reopen hands off focus inside .recipe-dialog', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const today = api.dateKey(new Date());
+		const tomorrow = api.dateKey(new Date(Date.now() + 86_400_000));
+		const chicken = {
+			...api.kitchen.recipes[0]!,
+			id: 'rec-note-chicken',
+			title: 'Herb Roast Chicken',
+			servings: 4
+		};
+		const longReminder =
+			'  Marinate overnight with lemon zest and serve alongside https://example.com/very-long-prep-checklist-without-spaces-for-390px-viewport  ';
+		const trimmedReminder = longReminder.trim();
+		const notedTomorrowDinner: Meal = {
+			id: 'meal-noted-tomorrow',
+			date: tomorrow,
+			slot: 'Dinner',
+			recipeId: chicken.id,
+			servings: 2,
+			note: longReminder
+		};
+		const blankNoteMeal: Meal = {
+			id: 'meal-blank-note',
+			date: tomorrow,
+			slot: 'Lunch',
+			recipeId: chicken.id,
+			servings: 2,
+			note: '   '
+		};
+		const unnotedMeal: Meal = {
+			id: 'meal-unnoted',
+			date: today,
+			slot: 'Lunch',
+			recipeId: chicken.id,
+			servings: 2
+		};
+		const baseKitchen: AppState = {
+			...api.kitchen,
+			recipes: [chicken],
+			meals: [notedTomorrowDinner, blankNoteMeal, unnotedMeal]
+		};
+		api.kitchen = baseKitchen;
+
+		// 1. selectedMealDetail exposes trimmed note when non-empty and omits it when blank/unset
+		api.openRecipeDetail(
+			chicken.id,
+			notedTomorrowDinner.servings,
+			'recipe',
+			notedTomorrowDinner.id
+		);
+		assert.equal(api.selectedMealDetail?.note, trimmedReminder);
+		assert.equal(
+			api.selectedMealDetail?.label,
+			plannerMod.formatScheduledMealContext(tomorrow, 'Dinner', 2, today)
+		);
+		assert.equal(api.selectedMealDetail?.label.includes(trimmedReminder), false);
+
+		api.openRecipeDetail(chicken.id, blankNoteMeal.servings, 'recipe', blankNoteMeal.id);
+		assert.equal(api.selectedMealDetail?.note, undefined);
+
+		api.openRecipeDetail(chicken.id, unnotedMeal.servings, 'recipe', unnotedMeal.id);
+		assert.equal(api.selectedMealDetail?.note, undefined);
+
+		// 2. RecipeDetail.svelte renders .detail-scheduled-note only when scheduledMeal.note has text
+		const recipeDetailSrc = readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8');
+		const baseDetailMods: Record<string, unknown> = {
+			svelte,
+			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/discovery.ts': await import('../src/lib/discovery.ts'),
+			'#lib/focus.ts': focusMod,
+			'#lib/form-validation.ts': formValidationMod,
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/recipe-cover.ts': await import('../src/lib/recipe-cover.ts'),
+			'#lib/recipe-draft.ts': recipeDraftMod,
+			'#lib/recipe-detail.ts': await import('../src/lib/recipe-detail.ts'),
+			'#lib/components/ModalDialog.svelte': componentModule(
+				loadSvelteServerComponent(
+					compileSvelteServer(
+						readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'),
+						'ModalDialog.svelte'
+					),
+					{
+						svelte,
+						'@lucide/svelte': iconProxy,
+						'#lib/action-labels.ts': actionLabelsMod,
+						'#lib/focus.ts': focusMod,
+						'#lib/motion.ts': defaultMotionStub,
+						'#lib/components/DialogCloseButton.svelte': noopComponentModule
+					},
+					{},
+					'ModalDialog.svelte'
+				)
+			),
+			'#lib/components/StatusRegion.svelte': noopComponentModule,
+			'#lib/components/ToggleButton.svelte': noopComponentModule
+		};
+		const RecipeDetailServer = loadSvelteServerComponent(
+			compileSvelteServer(recipeDetailSrc, 'RecipeDetail.svelte'),
+			baseDetailMods,
+			{},
+			'RecipeDetail.svelte'
+		);
+		const commonDetailProps = {
+			recipe: chicken,
+			saved: true,
+			busy: false,
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {}
+		};
+		const detailWithNoteHtml = render(RecipeDetailServer, {
+			props: {
+				...commonDetailProps,
+				scheduledMeal: {
+					label: plannerMod.formatScheduledMealContext(tomorrow, 'Dinner', 2, today),
+					note: longReminder
+				}
+			}
+		}).body;
+		assert.match(detailWithNoteHtml, /class="detail-scheduled-note[^"]*"/);
+		assert.ok(detailWithNoteHtml.includes(trimmedReminder));
+
+		const detailWhitespaceNoteHtml = render(RecipeDetailServer, {
+			props: {
+				...commonDetailProps,
+				scheduledMeal: {
+					label: plannerMod.formatScheduledMealContext(tomorrow, 'Lunch', 2, today),
+					note: '   '
+				}
+			}
+		}).body;
+		assert.doesNotMatch(detailWhitespaceNoteHtml, /detail-scheduled-note/);
+
+		const detailNoNoteHtml = render(RecipeDetailServer, {
+			props: {
+				...commonDetailProps,
+				scheduledMeal: {
+					label: plannerMod.formatScheduledMealContext(today, 'Lunch', 2, today)
+				}
+			}
+		}).body;
+		assert.doesNotMatch(detailNoNoteHtml, /detail-scheduled-note/);
+
+		// 3. Mark meal cooked renders .cook-scheduled-note for planner card (openCookDialog)
+		const cardCookWithNote = renderPlannerHtml((planner) => {
+			planner.kitchen = JSON.parse(JSON.stringify(baseKitchen));
+			planner.openCookDialog(notedTomorrowDinner);
+		}).html;
+		const cardContextIdx = cardCookWithNote.indexOf('cook-scheduled-context');
+		const cardNoteIdx = cardCookWithNote.indexOf('cook-scheduled-note');
+		assert.ok(cardContextIdx !== -1 && cardNoteIdx > cardContextIdx);
+		assert.ok(cardCookWithNote.includes(trimmedReminder));
+
+		const cardCookBlankNote = renderPlannerHtml((planner) => {
+			planner.kitchen = JSON.parse(JSON.stringify(baseKitchen));
+			planner.openCookDialog(blankNoteMeal);
+		}).html;
+		assert.equal(cardCookBlankNote.includes('cook-scheduled-note'), false);
+
+		// 4. Mark meal cooked renders .cook-scheduled-note for RecipeDetail (openRecipeCookDialog)
+		// and hides it when completeTodaysPlan is unchecked or no scheduled meal is bound
+		const detailCookWithNote = renderPlannerHtml((planner) => {
+			planner.kitchen = JSON.parse(JSON.stringify(baseKitchen));
+			planner.openRecipeDetail(
+				chicken.id,
+				notedTomorrowDinner.servings,
+				'recipe',
+				notedTomorrowDinner.id
+			);
+			planner.openRecipeCookDialog(chicken, notedTomorrowDinner.servings);
+		}).html;
+		const detailContextIdx = detailCookWithNote.indexOf('cook-scheduled-context');
+		const detailNoteIdx = detailCookWithNote.indexOf('cook-scheduled-note');
+		assert.ok(detailContextIdx !== -1 && detailNoteIdx > detailContextIdx);
+		assert.ok(detailCookWithNote.includes(trimmedReminder));
+
+		const detailCookUnchecked = renderPlannerHtml((planner) => {
+			planner.kitchen = JSON.parse(JSON.stringify(baseKitchen));
+			planner.openRecipeDetail(
+				chicken.id,
+				notedTomorrowDinner.servings,
+				'recipe',
+				notedTomorrowDinner.id
+			);
+			planner.openRecipeCookDialog(chicken, notedTomorrowDinner.servings);
+			planner.setCompleteTodaysPlan(false);
+		}).html;
+		const uncheckedModalHtml = detailCookUnchecked.slice(
+			detailCookUnchecked.indexOf('Mark meal cooked')
+		);
+		assert.equal(uncheckedModalHtml.includes('cook-scheduled-note'), false);
+		assert.equal(uncheckedModalHtml.includes(trimmedReminder), false);
+
+		const detailCookRechecked = renderPlannerHtml((planner) => {
+			planner.kitchen = JSON.parse(JSON.stringify(baseKitchen));
+			planner.openRecipeDetail(
+				chicken.id,
+				notedTomorrowDinner.servings,
+				'recipe',
+				notedTomorrowDinner.id
+			);
+			planner.openRecipeCookDialog(chicken, notedTomorrowDinner.servings);
+			planner.setCompleteTodaysPlan(false);
+			planner.setCompleteTodaysPlan(true);
+		}).html;
+		assert.ok(detailCookRechecked.includes('cook-scheduled-note'));
+		assert.ok(detailCookRechecked.includes(trimmedReminder));
+
+		const unscheduledCook = renderPlannerHtml((planner) => {
+			planner.kitchen = {
+				...JSON.parse(JSON.stringify(baseKitchen)),
+				meals: []
+			};
+			planner.openRecipeDetail(chicken.id);
+			planner.openRecipeCookDialog(chicken, chicken.servings);
+		}).html;
+		assert.equal(unscheduledCook.includes('cook-scheduled-context'), false);
+		assert.equal(unscheduledCook.includes('cook-scheduled-note'), false);
+
+		// 5. CSS guardrails: long-note wrapping, min-width: 0, and 44px touch target on .detail-reopen-button
+		const pageSrc = readFileSync('src/routes/+page.svelte', 'utf8');
+		assert.match(
+			recipeDetailSrc,
+			/\.detail-scheduled-note\s*\{[\s\S]*?min-width:\s*0;[\s\S]*?overflow-wrap:\s*anywhere;/
+		);
+		assert.match(
+			recipeDetailSrc,
+			/\.detail-reopen-button\s*\{[\s\S]*?min-width:\s*44px;[\s\S]*?min-height:\s*44px;/
+		);
+		assert.match(
+			pageSrc,
+			/\.cook-scheduled-note\s*\{[\s\S]*?min-width:\s*0;[\s\S]*?overflow-wrap:\s*anywhere;/
+		);
+
+		// 6. RecipeDetail wires use:focusHandoff on .detail-reopen-button and hands focus cleanly inside .recipe-dialog
+		assert.match(
+			recipeDetailSrc,
+			/class="secondary detail-reopen-button"[\s\S]*?use:focusHandoff=\{\{[\s\S]*?within:\s*'\.recipe-dialog'[\s\S]*?target:\s*'\.detail-actions button\.primary'[\s\S]*?fallback:\s*'\.close-detail'/
+		);
+
+		type MockNode = {
+			tagName: string;
+			className: string;
+			disabled: boolean;
+			isConnected: boolean;
+			parentElement: MockNode | null;
+			children: MockNode[];
+			listeners: Map<string, Array<(event: unknown) => void>>;
+			attributes: Map<string, string>;
+			append: (...kids: MockNode[]) => void;
+			remove: () => void;
+			focus: () => void;
+			contains: (other: unknown) => boolean;
+			matches: (selector: string) => boolean;
+			closest: (selector: string) => MockNode | null;
+			querySelector: (selector: string) => MockNode | null;
+			querySelectorAll: (selector: string) => MockNode[];
+			addEventListener: (type: string, fn: (event: unknown) => void) => void;
+			removeEventListener: (type: string, fn: (event: unknown) => void) => void;
+			dispatchEvent: (event: { type: string }) => void;
+			hasAttribute: (name: string) => boolean;
+			getAttribute: (name: string) => string | null;
+			getClientRects: () => Array<{ width: number; height: number }>;
+		};
+		const prevDocument = (globalThis as { document?: unknown }).document;
+		const prevWindow = (globalThis as { window?: unknown }).window;
+		const mockDoc: { activeElement: MockNode | null; body: MockNode; documentElement: MockNode } = {
+			activeElement: null,
+			body: null as unknown as MockNode,
+			documentElement: null as unknown as MockNode
+		};
+		const matchesSimple = (el: MockNode, sel: string): boolean => {
+			const trimmed = sel.trim();
+			if (trimmed === '[role="dialog"]') return el.getAttribute('role') === 'dialog';
+			if (trimmed === '[hidden]' || trimmed === '[inert]')
+				return el.hasAttribute(trimmed.slice(1, -1));
+			if (trimmed === 'main') return el.tagName === 'MAIN';
+			if (trimmed.includes(' ')) {
+				const parts = trimmed.split(/\s+/);
+				if (!matchesSimple(el, parts[parts.length - 1]!)) return false;
+				let cur = el.parentElement;
+				for (let i = parts.length - 2; i >= 0; i--) {
+					while (cur && !matchesSimple(cur, parts[i]!)) cur = cur.parentElement;
+					if (!cur) return false;
+					cur = cur.parentElement;
+				}
+				return true;
+			}
+			const dotParts = trimmed.split('.');
+			const tag = dotParts[0];
+			if (tag && el.tagName !== tag.toUpperCase()) return false;
+			const classes = el.className.split(/\s+/).filter(Boolean);
+			for (let i = 1; i < dotParts.length; i++) {
+				if (!classes.includes(dotParts[i]!)) return false;
+			}
+			return true;
+		};
+		const makeNode = (
+			tag: string,
+			className = '',
+			attrs: Record<string, string> = {}
+		): MockNode => {
+			const node: MockNode = {
+				tagName: tag.toUpperCase(),
+				className,
+				disabled: false,
+				isConnected: true,
+				parentElement: null,
+				children: [],
+				listeners: new Map(),
+				attributes: new Map(Object.entries(attrs)),
+				append(...kids: MockNode[]) {
+					for (const kid of kids) {
+						kid.parentElement = node;
+						kid.isConnected = node.isConnected;
+						node.children.push(kid);
+					}
+				},
+				remove() {
+					if (node.parentElement) {
+						const idx = node.parentElement.children.indexOf(node);
+						if (idx !== -1) node.parentElement.children.splice(idx, 1);
+						node.parentElement = null;
+					}
+					node.isConnected = false;
+					if (mockDoc.activeElement === node) mockDoc.activeElement = mockDoc.body;
+				},
+				focus() {
+					if (node.disabled || !node.isConnected) return;
+					mockDoc.activeElement = node;
+					node.dispatchEvent({ type: 'focusin' });
+				},
+				contains(other: unknown) {
+					let cur = other as MockNode | null;
+					while (cur) {
+						if (cur === node) return true;
+						cur = cur.parentElement;
+					}
+					return false;
+				},
+				matches(selector: string) {
+					return selector.split(',').some((part) => matchesSimple(node, part));
+				},
+				closest(selector: string) {
+					let cur: MockNode | null = node;
+					while (cur) {
+						if (cur.matches(selector)) return cur;
+						cur = cur.parentElement;
+					}
+					return null;
+				},
+				querySelector(selector: string) {
+					return node.querySelectorAll(selector)[0] ?? null;
+				},
+				querySelectorAll(selector: string) {
+					const out: MockNode[] = [];
+					const walk = (parent: MockNode) => {
+						for (const child of parent.children) {
+							if (child.matches(selector)) out.push(child);
+							walk(child);
+						}
+					};
+					walk(node);
+					return out;
+				},
+				addEventListener(type: string, fn: (event: unknown) => void) {
+					const list = node.listeners.get(type) ?? [];
+					list.push(fn);
+					node.listeners.set(type, list);
+				},
+				removeEventListener(type: string, fn: (event: unknown) => void) {
+					const list = node.listeners.get(type);
+					if (!list) return;
+					const idx = list.indexOf(fn);
+					if (idx !== -1) list.splice(idx, 1);
+				},
+				dispatchEvent(event: { type: string }) {
+					for (const fn of [...(node.listeners.get(event.type) ?? [])]) fn(event);
+				},
+				hasAttribute(name: string) {
+					if (name === 'disabled') return node.disabled;
+					return node.attributes.has(name);
+				},
+				getAttribute(name: string) {
+					return node.attributes.get(name) ?? null;
+				},
+				getClientRects() {
+					return node.isConnected ? [{ width: 44, height: 44 }] : [];
+				}
+			};
+			return node;
+		};
+		try {
+			mockDoc.body = makeNode('body');
+			mockDoc.documentElement = makeNode('html');
+			(globalThis as { document?: unknown }).document = mockDoc;
+			(globalThis as { window?: unknown }).window = {
+				getComputedStyle: () => ({ display: 'block', visibility: 'visible' })
+			};
+
+			const dialog = makeNode('div', 'recipe-dialog', { role: 'dialog' });
+			const closeBtn = makeNode('button', 'icon-button close-detail');
+			const strip = makeNode('div', 'detail-scheduled-strip');
+			const reopenBtn = makeNode('button', 'secondary detail-reopen-button');
+			const actions = makeNode('div', 'detail-actions');
+			const markCookedBtn = makeNode('button', 'primary');
+			strip.append(reopenBtn);
+			actions.append(markCookedBtn);
+			dialog.append(closeBtn, strip, actions);
+			mockDoc.body.append(dialog);
+
+			// Enabled primary button receives focus when Reopen unmounts
+			const handoff = focusMod.focusHandoff(reopenBtn as unknown as HTMLElement, {
+				within: '.recipe-dialog',
+				target: '.detail-actions button.primary',
+				fallback: '.close-detail'
+			});
+			reopenBtn.focus();
+			reopenBtn.dispatchEvent({ type: 'click' });
+			reopenBtn.remove();
+			handoff.destroy();
+			await Promise.resolve();
+			await Promise.resolve();
+			assert.equal(mockDoc.activeElement, markCookedBtn);
+
+			// Disabled primary button falls back to .close-detail instead of document.body
+			const reopenBtn2 = makeNode('button', 'secondary detail-reopen-button');
+			strip.append(reopenBtn2);
+			markCookedBtn.disabled = true;
+			const handoff2 = focusMod.focusHandoff(reopenBtn2 as unknown as HTMLElement, {
+				within: '.recipe-dialog',
+				target: '.detail-actions button.primary',
+				fallback: '.close-detail'
+			});
+			reopenBtn2.focus();
+			reopenBtn2.dispatchEvent({ type: 'click' });
+			reopenBtn2.remove();
+			handoff2.destroy();
+			await Promise.resolve();
+			await Promise.resolve();
+			assert.equal(mockDoc.activeElement, closeBtn);
+		} finally {
+			(globalThis as { document?: unknown }).document = prevDocument;
+			(globalThis as { window?: unknown }).window = prevWindow;
+		}
+	} finally {
+		harness.dispose();
+		statusMod.resetStatus();
+	}
 });
 
 test('toolbar and planner random recipe pickers cycle selections, guard empty lists, and preserve choosePickedRecipe undo and validation', () => {

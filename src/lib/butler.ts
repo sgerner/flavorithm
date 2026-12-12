@@ -1109,7 +1109,11 @@ export function applyButlerCommands(
 					? withPrioritizedCheckedShopping(
 							state.shopping,
 							deferredDeleteIds,
-							(reordered) => retireCheckedShoppingItems(reordered, [added], safeNow),
+							(reordered) =>
+								retireCheckedShoppingItems(reordered, [added], safeNow, {
+									meals: state.meals,
+									recipes: state.recipes
+								}),
 							(items) => items,
 							(_items, restored) => restored
 						)

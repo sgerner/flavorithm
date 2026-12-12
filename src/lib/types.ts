@@ -58,6 +58,8 @@ export type PantryDeduction = {
 	name: string;
 	quantity: number;
 	unit: string;
+	category?: string;
+	expires?: string;
 };
 export type Meal = {
 	id: string;
