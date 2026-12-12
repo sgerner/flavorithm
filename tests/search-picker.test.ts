@@ -403,7 +403,15 @@ test('SearchPicker.svelte selects resolved input after single-value pick and Esc
 			filtering,
 			query,
 			active,
-			resolvedValue: resolvePickerValue({ options, value, fallback, query, filtering, queryMode }),
+			resolvedValue: resolvePickerValue({
+				options,
+				value,
+				fallback,
+				query,
+				filtering,
+				queryMode,
+				selectedPrefix
+			}),
 			resolvedPlaceholder: resolvePickerPlaceholder({ placeholder, options, value, fallback, queryMode })
 		})
 	});\n</script>`;
@@ -547,6 +555,120 @@ test('SearchPicker.svelte selects resolved input after single-value pick and Esc
 		await new Promise((resolve) => setImmediate(resolve));
 		assert.equal(selectCount, 0, 'queryMode does not call select() after picking');
 		assert.equal(mockInput.value, '', 'queryMode clears transient DOM input value after picking');
+
+		// 3. selectedPrefix and keyboard Delete removal for Cookbooks picker
+		assert.equal(
+			resolvePickerValue({
+				options: [{ id: 'sf-1', label: 'Weeknight 30m', removable: true }],
+				value: 'sf-1',
+				selectedPrefix: 'Cookbooks: '
+			}),
+			'Cookbooks: Weeknight 30m'
+		);
+		const removedIds: string[] = [];
+		let cookbookOpts: PickerOption[] = [
+			{ id: 'sf-1', label: 'Weeknight 30m', detail: '6 recipes', removable: true },
+			{ id: 'sf-2', label: 'High protein vegetarian', detail: '4 recipes', removable: true }
+		];
+		const cookbookApi = mountPicker({
+			label: 'Cookbooks',
+			placeholder: 'Cookbooks',
+			icon: 'book',
+			selectedPrefix: 'Cookbooks: ',
+			get options() {
+				return cookbookOpts;
+			},
+			value: 'sf-1',
+			onselect: () => {},
+			onremove: (id: string) => {
+				removedIds.push(id);
+				cookbookOpts = cookbookOpts.filter((item) => item.id !== id);
+			}
+		});
+		assert.equal(cookbookApi.getState().resolvedValue, 'Cookbooks: Weeknight 30m');
+		cookbookApi.focusInput(mockInput);
+		(svelteInternalClient as any).flush();
+
+		// Editing a nonempty filter query must NOT remove the highlighted option on Delete or Backspace
+		cookbookApi.typeInput('week');
+		(svelteInternalClient as any).flush();
+		await cookbookApi.keyboard({
+			key: 'ArrowDown',
+			preventDefault: () => {},
+			stopPropagation: () => {}
+		});
+		let prevented = false;
+		await cookbookApi.keyboard({
+			key: 'Delete',
+			preventDefault: () => {
+				prevented = true;
+			},
+			stopPropagation: () => {}
+		});
+		assert.equal(
+			prevented,
+			false,
+			'Delete while editing a nonempty filter query should not preventDefault'
+		);
+		assert.deepEqual(
+			removedIds,
+			[],
+			'Delete while editing a nonempty filter query must not remove the active cookbook'
+		);
+		await cookbookApi.keyboard({
+			key: 'Backspace',
+			preventDefault: () => {
+				prevented = true;
+			},
+			stopPropagation: () => {}
+		});
+		assert.equal(
+			prevented,
+			false,
+			'Backspace while editing a nonempty filter query should not preventDefault'
+		);
+		assert.deepEqual(
+			removedIds,
+			[],
+			'Backspace while editing a nonempty filter query must not remove the active cookbook'
+		);
+
+		// Clearing the filter query allows Delete to remove the highlighted cookbook
+		cookbookApi.typeInput('');
+		(svelteInternalClient as any).flush();
+		await cookbookApi.keyboard({
+			key: 'ArrowDown',
+			preventDefault: () => {},
+			stopPropagation: () => {}
+		});
+		await cookbookApi.keyboard({
+			key: 'Delete',
+			preventDefault: () => {
+				prevented = true;
+			},
+			stopPropagation: () => {}
+		});
+		assert.equal(prevented, true, 'Delete with empty query should preventDefault');
+		assert.deepEqual(removedIds, ['sf-1']);
+
+		// Re-focusing without typing also allows Backspace to remove the highlighted cookbook
+		prevented = false;
+		cookbookApi.focusInput(mockInput);
+		(svelteInternalClient as any).flush();
+		await cookbookApi.keyboard({
+			key: 'ArrowDown',
+			preventDefault: () => {},
+			stopPropagation: () => {}
+		});
+		await cookbookApi.keyboard({
+			key: 'Backspace',
+			preventDefault: () => {
+				prevented = true;
+			},
+			stopPropagation: () => {}
+		});
+		assert.equal(prevented, true, 'Backspace when not filtering should preventDefault');
+		assert.deepEqual(removedIds, ['sf-1', 'sf-2']);
 	} finally {
 		for (const dispose of disposes) dispose();
 	}
