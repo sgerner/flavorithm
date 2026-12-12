@@ -1135,6 +1135,14 @@ test('+page.svelte renders unique ids, valid aria-labelledby groups, explicit pa
 			dataName: undefined,
 			dataQuantity: undefined,
 			dataUnit: 'avocado#week'
+		},
+		{
+			type: 'text',
+			visibleLabel: 'Store',
+			accessibleLabel: 'Store for Avocado',
+			dataName: undefined,
+			dataQuantity: undefined,
+			dataUnit: undefined
 		}
 	]);
 

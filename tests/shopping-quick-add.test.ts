@@ -358,6 +358,25 @@ test('addQuickShoppingItems preserves canonical suggestion name, unit, category,
 	assert.equal(shopping[0].category, 'Dairy & eggs');
 	assert.equal(shopping[1].id, 'checked-1');
 
+	// Suggestion selection with store tag attaches normalized store
+	const storedSuggestionResult = addQuickShoppingItems(
+		shopping,
+		'1 butter',
+		false,
+		{
+			name: 'Butter',
+			quantity: 1,
+			unit: 'lb',
+			category: 'Dairy & eggs'
+		},
+		'  Costco  '
+	);
+	assert.equal(storedSuggestionResult.cleared, true);
+	assert.equal(storedSuggestionResult.addedIds.length, 1);
+	const storedButter = shopping.find((item) => item.id === storedSuggestionResult.addedIds[0]);
+	assert.equal(storedButter?.name, 'Butter');
+	assert.equal(storedButter?.store, 'Costco');
+
 	// Voice dictation multi-item parsing continues to work unchanged
 	const voiceResult = addQuickShoppingItems(shopping, '2 lemons, 1 lb pasta', true);
 	assert.equal(voiceResult.cleared, true);

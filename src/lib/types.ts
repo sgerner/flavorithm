@@ -80,6 +80,7 @@ export type ShoppingItem = {
 	unit: string;
 	checked: boolean;
 	note?: string;
+	store?: string;
 	category?: string;
 	sourceKey?: string;
 	requirementKey?: string;
