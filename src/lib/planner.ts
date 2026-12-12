@@ -1213,6 +1213,36 @@ export function deleteMenuFromState(state: AppState, menuId: string): AppState {
 	return { ...state, menus: nextMenus };
 }
 
+/** Restore a deleted saved menu into AppState at its prior index while enforcing MAX_MENUS. */
+export function restoreMenuToState(
+	state: AppState,
+	menu: MealMenu,
+	index?: number
+): { ok: true; state: AppState } | { ok: false; error: string } {
+	const existing = state.menus ?? [];
+	if (existing.some((item) => item.id === menu.id)) {
+		return { ok: true, state };
+	}
+	const clonedMenu: MealMenu = {
+		...menu,
+		items: menu.items.map((item) => ({ ...item }))
+	};
+	const saved = saveMenuToState(state, clonedMenu);
+	if (!saved.ok) return saved;
+	if (index === undefined || !Number.isInteger(index) || index < 0 || index >= existing.length) {
+		return saved;
+	}
+	const nextMenus = existing.slice();
+	nextMenus.splice(index, 0, clonedMenu);
+	return {
+		ok: true,
+		state: {
+			...state,
+			menus: nextMenus
+		}
+	};
+}
+
 /** Check whether applying a menu fits within MAX_MEALS after accounting for any replaced meals. */
 export function hasMenuApplyCapacity(
 	currentMealCount: number,

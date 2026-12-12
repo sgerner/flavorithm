@@ -138,6 +138,8 @@ function injectPlannerHook(svelteSource: string): string {
 		mealSlotKey,
 		formatCompletedDate,
 		openRecipeDetail,
+		pickRandomVisibleRecipe,
+		get lastRandomRecipeId() { return lastRandomRecipeId; },
 		openShoppingAttributionRecipe,
 		restorePinnedButlerRecipe,
 		adoptKitchen,
@@ -154,6 +156,7 @@ function injectPlannerHook(svelteSource: string): string {
 		get pickerQuery() { return pickerQuery; },
 		set pickerQuery(value: string) { pickerQuery = value; },
 		addPickerNote,
+		pickRandomPlannerRecipe,
 		choosePickedRecipe,
 		planRecipe,
 		addMeal,
@@ -168,6 +171,7 @@ function injectPlannerHook(svelteSource: string): string {
 		saveMealChanges,
 		stepWeek,
 		showCurrentWeek,
+		jumpToDate,
 		navigate,
 		clearHouseholdViewState,
 		recordCalendarScroll,
@@ -654,6 +658,8 @@ type PlannerHarnessApi = {
 		tab?: 'recipe' | 'nutrition',
 		mealId?: string | null
 	) => void;
+	pickRandomVisibleRecipe: () => void;
+	readonly lastRandomRecipeId: string | null;
 	openShoppingAttributionRecipe: (dish: workflowsMod.ShoppingDishLink) => void;
 	restorePinnedButlerRecipe: () => void;
 	adoptKitchen: (state: AppState) => void;
@@ -671,6 +677,7 @@ type PlannerHarnessApi = {
 	openRecipePicker: (slotTarget?: { date: string; slot: string }) => void;
 	pickerQuery: string;
 	addPickerNote: (event?: SubmitEvent) => Promise<void>;
+	pickRandomPlannerRecipe: () => void;
 	choosePickedRecipe: (recipe: Recipe) => void;
 	planRecipe: (recipe: Recipe, servings?: number, initialDate?: string) => void;
 	addMeal: (event?: SubmitEvent) => Promise<void>;
@@ -685,6 +692,7 @@ type PlannerHarnessApi = {
 	saveMealChanges: (event?: SubmitEvent) => Promise<void>;
 	stepWeek: (delta: number, now?: Date) => void;
 	showCurrentWeek: (nowOrEvent?: Date | Event) => void;
+	jumpToDate: (targetDate: string, now?: Date) => void;
 	navigate: (id: string) => void;
 	clearHouseholdViewState: (preserveSelected?: boolean) => void;
 	recordCalendarScroll: () => void;
@@ -7065,6 +7073,114 @@ test('This week button SSR renders aria-current="date" and active class only whe
 	assert.match(nextHtml, /<button[^>]*class="text-button"[^>]*>This week<\/button>/);
 });
 
+test('jumpToDate navigates across future, past, and current weeks, ignores invalid input, syncs shopping range, and scrolls mobile viewports', async () => {
+	const flushEffects = () => new Promise<void>((resolve) => setImmediate(resolve));
+	const harness = createReactivePlanner({ mobileViewport: true });
+	try {
+		const { api } = harness;
+		api.kitchen = dataMod.createNewUserState();
+		api.page = 'planner';
+		await svelte.tick();
+
+		const today = new Date();
+		const thisWeekDates = api.week.map((day) => api.dateKey(day));
+		const thisMonday = thisWeekDates[0];
+		const thisThursday = thisWeekDates[3];
+
+		// Compute target dates relative to the current week so the test is deterministic on any date.
+		const addDays = (iso: string, days: number) => {
+			const d = new Date(`${iso}T12:00:00`);
+			d.setDate(d.getDate() + days);
+			return api.dateKey(d);
+		};
+		const futureWednesday = addDays(thisMonday, 21 + 2); // +3 weeks, Wednesday
+		const futureMonday = addDays(thisMonday, 21);
+		const futureSunday = addDays(thisMonday, 21 + 6);
+		const pastFriday = addDays(thisMonday, -14 + 4); // -2 weeks, Friday
+		const pastMonday = addDays(thisMonday, -14);
+
+		// Open week servings picker to verify jumpToDate closes it.
+		api.toggleWeekServingsPicker();
+		assert.equal(api.weekServingsOpen, true);
+
+		// 1. Jump to a mid-week date 3 weeks in the future: aligns to Monday, closes servings picker, syncs shopping range, scrolls mobile to Wednesday.
+		const futureWeekDates = Array.from({ length: 7 }, (_, i) => addDays(futureMonday, i));
+		const futureGrid = createMockMobileCalendarGrid(futureWeekDates, 0);
+		api.setCalendarGridForTest(futureGrid);
+
+		api.jumpToDate(futureWednesday, today);
+		assert.equal(api.weekOffset, 3);
+		assert.equal(api.weekServingsOpen, false);
+		assert.equal(api.dateKey(api.week[0]), futureMonday);
+		assert.equal(api.shoppingRangeStart, futureMonday);
+		assert.equal(api.shoppingRangeEnd, futureSunday);
+		assert.equal(api.shoppingRangePreset, 'visibleWeek');
+		await flushEffects();
+		// Wednesday is index 2 -> 2 * 348 = 696px
+		assert.equal(futureGrid.scrollLeft, 2 * 348);
+
+		// 2. Empty, partial, and invalid date inputs leave weekOffset and shopping range unchanged.
+		for (const bad of ['', '   ', '2026-12', '2026-02-30', 'not-a-date']) {
+			api.jumpToDate(bad, today);
+			assert.equal(api.weekOffset, 3);
+			assert.equal(api.shoppingRangeStart, futureMonday);
+			assert.equal(api.shoppingRangeEnd, futureSunday);
+		}
+
+		// 3. Jump to a past mid-week date (-2 weeks, Friday): aligns to past Monday, clamps past shopping preset to today, scrolls mobile to Friday.
+		const pastWeekDates = Array.from({ length: 7 }, (_, i) => addDays(pastMonday, i));
+		const pastGrid = createMockMobileCalendarGrid(pastWeekDates, 0);
+		api.setCalendarGridForTest(pastGrid);
+
+		const todayKey = api.dateKey(today);
+		api.jumpToDate(pastFriday, today);
+		assert.equal(api.weekOffset, -2);
+		assert.equal(api.dateKey(api.week[0]), pastMonday);
+		assert.equal(api.shoppingRangeStart, todayKey);
+		assert.equal(api.shoppingRangeEnd, todayKey);
+		await flushEffects();
+		// Friday is index 4 -> 4 * 348 = 1392px
+		assert.equal(pastGrid.scrollLeft, 4 * 348);
+
+		// 4. Jump back to a mid-week date in the current week (Thursday): resets weekOffset to 0 and scrolls mobile to Thursday.
+		const currentGrid = createMockMobileCalendarGrid(thisWeekDates, 0);
+		api.setCalendarGridForTest(currentGrid);
+
+		api.jumpToDate(thisThursday, today);
+		assert.equal(api.weekOffset, 0);
+		assert.equal(api.dateKey(api.week[0]), thisMonday);
+		await flushEffects();
+		// Thursday is index 3 -> 3 * 348 = 1044px
+		assert.equal(currentGrid.scrollLeft, 3 * 348);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('Jump to date input SSR renders with accessible label and visibleWeekStart value', () => {
+	const current = renderPlannerHtml((api) => {
+		api.weekOffset = 0;
+	});
+	const currentMonday = current.api.dateKey(current.api.week[0]);
+	assert.match(
+		current.html,
+		new RegExp(
+			`<input[^>]*type="date"[^>]*class="calendar-date-jump"[^>]*aria-label="Jump to date"[^>]*value="${currentMonday}"`
+		)
+	);
+
+	const next = renderPlannerHtml((api) => {
+		api.weekOffset = 2;
+	});
+	const nextMonday = next.api.dateKey(next.api.week[0]);
+	assert.match(
+		next.html,
+		new RegExp(
+			`<input[^>]*type="date"[^>]*class="calendar-date-jump"[^>]*aria-label="Jump to date"[^>]*value="${nextMonday}"`
+		)
+	);
+});
+
 test('addMeal and saveMealChanges support recipe swaps, min date guards, shopping reconciliation, and snapshot-guarded Undo', async () => {
 	const flushEffects = () => new Promise<void>((resolve) => setImmediate(resolve));
 	const harness = createReactivePlanner();
@@ -9784,7 +9900,7 @@ test('calendar openCookDialog unlocks #cook-servings, updates meal.servings befo
 		api.cookingServings = 0;
 		await api.markMealCooked();
 		assert.equal(api.formSubmitted, true);
-		assert.match(api.cookingServingsError, /1 to 10,000/);
+		assert.match(api.cookingServingsError, /0\.25 to 10,000/);
 		assert.equal(focusedInvalid, 1);
 		assert.equal(api.modal, 'cookMeal');
 
@@ -12671,6 +12787,41 @@ test('reusable menus capture visible week, apply with keep/replace/guards, and u
 	const deleted = plannerMod.deleteMenuFromState(renamed.state, 'menu-weeknights');
 	assert.equal('menus' in deleted, false);
 
+	// Restore deleted menu preserves original index, idempotency, and MAX_MENUS capacity
+	const secondMenu = { ...captured.menu, id: 'menu-second', name: 'Sunday Prep' };
+	const twoMenusState = plannerMod.saveMenuToState(renamed.state, secondMenu);
+	assert.equal(twoMenusState.ok, true);
+	if (!twoMenusState.ok) return;
+	const afterFirstDeleted = plannerMod.deleteMenuFromState(twoMenusState.state, 'menu-weeknights');
+	assert.deepEqual(
+		afterFirstDeleted.menus?.map((m) => m.id),
+		['menu-second']
+	);
+	const restoredFirst = plannerMod.restoreMenuToState(afterFirstDeleted, renamed.menu, 0);
+	assert.equal(restoredFirst.ok, true);
+	if (!restoredFirst.ok) return;
+	assert.deepEqual(
+		restoredFirst.state.menus?.map((m) => m.id),
+		['menu-weeknights', 'menu-second']
+	);
+	// Idempotent when menu id is already present
+	const restoredAgain = plannerMod.restoreMenuToState(restoredFirst.state, renamed.menu, 0);
+	assert.equal(restoredAgain.ok, true);
+	if (!restoredAgain.ok) return;
+	assert.equal(restoredAgain.state.menus?.length, 2);
+	// Enforces MAX_MENUS if another household member filled capacity before Undo
+	const fullMenus = Array.from({ length: plannerMod.MAX_MENUS }, (_, i) => ({
+		...captured.menu,
+		id: `menu-cap-${i}`,
+		name: `Menu ${i}`
+	}));
+	const atCapacityRestore = plannerMod.restoreMenuToState(
+		{ ...baseState, menus: fullMenus },
+		renamed.menu,
+		0
+	);
+	assert.equal(atCapacityRestore.ok, false);
+
 	// Apply with keep mode vs replace mode and active shopping scope refresh
 	const targetWeekStart = '2026-12-14';
 	const existingMeal = {
@@ -13000,4 +13151,108 @@ test('menus panel clamps mid-week default start date to todayKey and pickRecipe 
 		pickerErrorHtml,
 		/<div class="picker-menus-panel\b[^"]*"[^>]*>[\s\S]*?<p class="error" role="alert">Your meal plan reached the kitchen storage limit\. Remove some meals to make room first\.<\/p>/
 	);
+});
+
+test('toolbar and planner random recipe pickers cycle selections, guard empty lists, and preserve choosePickedRecipe undo and validation', () => {
+	// 1. SSR renders the toolbar Pick random button (enabled when recipes exist, disabled when empty).
+	const { html: withRecipesHtml } = renderPlannerHtml((api) => {
+		api.page = 'discover';
+	});
+	assert.match(withRecipesHtml, /class="secondary recipe-random-button"[^>]*>.*Pick random/s);
+	assert.doesNotMatch(withRecipesHtml, /class="secondary recipe-random-button"[^>]*disabled=/);
+
+	const { html: emptyRecipesHtml } = renderPlannerHtml((api) => {
+		api.page = 'discover';
+		api.kitchen = { ...dataMod.createNewUserState(), recipes: [], meals: [] };
+	});
+	assert.match(emptyRecipesHtml, /class="secondary recipe-random-button"[^>]*disabled=""/);
+
+	// 2. SSR renders Pick random recipe in pickRecipe modal only on recipes tab when rankedPickerRecipes is non-empty.
+	const { html: pickerWithRecipesHtml } = renderPlannerHtml((api) => {
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [makeRecipe('r-a', 'Pasta Primavera'), makeRecipe('r-b', 'Lemon Soup')],
+			meals: []
+		};
+		api.openRecipePicker({ date: '2026-12-15', slot: 'Dinner' });
+	});
+	assert.match(
+		pickerWithRecipesHtml,
+		/class="secondary picker-random-action"[^>]*>.*Pick random recipe/s
+	);
+
+	const { html: pickerEmptyHtml } = renderPlannerHtml((api) => {
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [makeRecipe('r-a', 'Pasta Primavera')],
+			meals: []
+		};
+		api.openRecipePicker({ date: '2026-12-15', slot: 'Dinner' });
+		api.pickerQuery = 'nonexistent-query-xyz';
+	});
+	assert.doesNotMatch(pickerEmptyHtml, /picker-random-action/);
+
+	// 3. Reactive toolbar and planner random pickers handle cycling, empty guards, and undo via choosePickedRecipe.
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const r1 = makeRecipe('r-rand-1', 'Garlic Noodles');
+		const r2 = makeRecipe('r-rand-2', 'Roasted Squash');
+		const tomorrowDate = new Date();
+		tomorrowDate.setDate(tomorrowDate.getDate() + 1);
+		const tomorrowKey = api.dateKey(tomorrowDate);
+		const yesterdayDate = new Date();
+		yesterdayDate.setDate(yesterdayDate.getDate() - 1);
+		const yesterdayKey = api.dateKey(yesterdayDate);
+
+		// Empty recipes -> toolbar random pick is a no-op.
+		api.kitchen = { ...dataMod.createNewUserState(), recipes: [], meals: [] };
+		api.pickRandomVisibleRecipe();
+		assert.equal(api.selectedId, null);
+
+		// Two recipes -> repeat toolbar clicks cycle to the other recipe.
+		api.kitchen = { ...dataMod.createNewUserState(), recipes: [r1, r2], meals: [] };
+		api.pickRandomVisibleRecipe();
+		const firstPicked = api.selectedId;
+		assert.ok(firstPicked === r1.id || firstPicked === r2.id);
+		assert.equal(api.lastRandomRecipeId, firstPicked);
+
+		api.pickRandomVisibleRecipe();
+		const secondPicked = api.selectedId;
+		assert.ok(secondPicked === r1.id || secondPicked === r2.id);
+		assert.notEqual(secondPicked, firstPicked);
+
+		// Planner empty-list guard when pickerQuery matches nothing.
+		api.openRecipePicker({ date: tomorrowKey, slot: 'Dinner' });
+		api.pickerQuery = 'definitely-no-match';
+		assert.equal(api.rankedPickerRecipes.length, 0);
+		api.pickRandomPlannerRecipe();
+		assert.equal(api.kitchen.meals.length, 0);
+		assert.equal(api.modal, 'pickRecipe');
+
+		// Planner random pick schedules a matching recipe through choosePickedRecipe and supports Undo.
+		api.pickerQuery = '';
+		assert.equal(api.rankedPickerRecipes.length, 2);
+		api.pickRandomPlannerRecipe();
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(api.modal, '');
+		const scheduledMeal = api.kitchen.meals[0]!;
+		assert.ok(scheduledMeal.recipeId === r1.id || scheduledMeal.recipeId === r2.id);
+		assert.equal(scheduledMeal.date, tomorrowKey);
+		assert.equal(scheduledMeal.slot, 'Dinner');
+		assert.equal(typeof api.toastUndo, 'function');
+
+		// Undo removes the randomly scheduled meal.
+		api.toastUndo?.();
+		assert.equal(api.kitchen.meals.length, 0);
+
+		// Past-date validation in choosePickedRecipe still blocks random planner selection.
+		api.openRecipePicker({ date: yesterdayKey, slot: 'Lunch' });
+		api.pickRandomPlannerRecipe();
+		assert.equal(api.kitchen.meals.length, 0);
+		assert.equal(api.modal, 'pickRecipe');
+		assert.equal(api.toast, 'Choose today or a later date for this meal.');
+	} finally {
+		harness.dispose();
+	}
 });

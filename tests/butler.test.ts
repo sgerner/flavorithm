@@ -523,6 +523,21 @@ test('recipe edits preserve nutrition staleness and synchronize ratings', () => 
 	assert.equal(result.state.recipes.find((item) => item.id === recipe.id)?.nutritionStale, true);
 	assert.equal(result.state.preferences.ratings?.[recipe.id], 4);
 });
+test('Basil recipe.upsert clears nutritionStale when quantities and non-zero macros update together', () => {
+	const current = createInitialState();
+	const adapted = structuredClone(current.recipes[0]);
+	adapted.servings += 2;
+	adapted.ingredients.push({ name: 'chickpeas', quantity: 1, unit: 'can' });
+	adapted.nutrition = {
+		...adapted.nutrition,
+		calories: adapted.nutrition.calories + 120,
+		protein: Math.max(adapted.nutrition.protein + 10, 28)
+	};
+	const result = applyButlerCommands(current, [{ type: 'recipe.upsert', recipe: adapted }]);
+	const updated = result.state.recipes.find((item) => item.id === adapted.id);
+	assert.equal(updated?.nutritionStale, false);
+	assert.equal(updated?.nutrition.protein, adapted.nutrition.protein);
+});
 test('storage overflow and fractional serving proposals fail atomically', () => {
 	const current = createInitialState();
 	current.pantry = Array.from({ length: 1000 }, (_, index) => ({
@@ -6658,6 +6673,11 @@ test('+page.svelte propagates bound meal identity through askButler, cook handof
 		get selected() { return selected; },
 		get selectedMealId() { return selectedMealId; },
 		get selectedMealServings() { return selectedMealServings; },
+		get selectedDetailHasCustomServings() { return selectedDetailHasCustomServings; },
+		get selectedDetailNutritionMode() { return selectedDetailNutritionMode; },
+		get selectedDetailScrollTop() { return selectedDetailScrollTop; },
+		get selectedDetailResumeFocusTarget() { return selectedDetailResumeFocusTarget; },
+		get selectedDetailTab() { return selectedDetailTab; },
 		get cookingMealId() { return cookingMealId; },
 		get cookingRecipeId() { return cookingRecipeId; },
 		get cookingServings() { return cookingServings; },
@@ -6668,6 +6688,7 @@ test('+page.svelte propagates bound meal identity through askButler, cook handof
 		get resumeSelectedMealId() { return resumeSelectedMealId; },
 		get activeButlerMeal() { return activeButlerMeal; },
 		get activeButlerMealSummary() { return activeButlerMealSummary; },
+		setRecipeDetail(v: any) { recipeDetail = v; },
 		setButlerChat(v: any) { butlerChat = v; },
 		openRecipeDetail,
 		askBasilFromRecipe,
@@ -6944,6 +6965,74 @@ test('+page.svelte propagates bound meal identity through askButler, cook handof
 		const afterDeleteContext = JSON.parse(aiPayloads[2].context);
 		assert.equal(afterDeleteContext.selectedRecipeId, soup.id);
 		assert.equal(afterDeleteContext.selectedMealId, undefined);
+
+		// 8. Reopening the pinned recipe via openAppliedButlerRecipe or recipe.open restores scroll, tab, nutrition mode, and meal binding without ask-basil focus
+		api.kitchen = {
+			...api.kitchen,
+			meals: [
+				{
+					id: 'meal-pinned-restore',
+					date: futureDate,
+					slot: 'Dinner',
+					recipeId: chicken.id,
+					servings: 4
+				}
+			]
+		};
+		api.openRecipeDetail(chicken.id, 4, 'recipe', 'meal-pinned-restore');
+		api.setRecipeDetail({
+			getSessionSnapshot: () => ({
+				servingCount: 4,
+				customServings: undefined,
+				nutritionMode: 'scaled',
+				tab: 'nutrition',
+				scrollTop: 740,
+				completedSteps: [0]
+			})
+		});
+		api.askBasilFromRecipe(chicken, 4);
+		api.openAppliedButlerRecipe(chicken.id);
+		assert.equal(api.selected?.id, chicken.id);
+		assert.equal(api.selectedDetailScrollTop, 740);
+		assert.equal(api.selectedDetailTab, 'nutrition');
+		assert.equal(api.selectedDetailNutritionMode, 'scaled');
+		assert.equal(api.selectedMealId, 'meal-pinned-restore');
+		assert.equal(api.selectedMealServings, 4);
+		assert.equal(api.selectedDetailResumeFocusTarget, null);
+
+		api.askBasilFromRecipe(chicken, 4);
+		await api.applyButler(
+			[{ type: 'recipe.open', id: chicken.id }],
+			snapshotButlerKitchen(api.kitchen)
+		);
+		assert.equal(api.selected?.id, chicken.id);
+		assert.equal(api.selectedDetailScrollTop, 740);
+		assert.equal(api.selectedDetailTab, 'nutrition');
+		assert.equal(api.selectedDetailNutritionMode, 'scaled');
+		assert.equal(api.selectedMealId, 'meal-pinned-restore');
+		assert.equal(api.selectedMealServings, 4);
+		assert.equal(api.selectedDetailResumeFocusTarget, null);
+
+		// 9. Opening a different recipe via openAppliedButlerRecipe or recipe.open resets scroll, tab, and meal binding
+		api.askBasilFromRecipe(chicken, 4);
+		api.openAppliedButlerRecipe(soup.id);
+		assert.equal(api.selected?.id, soup.id);
+		assert.equal(api.selectedDetailScrollTop, 0);
+		assert.equal(api.selectedDetailTab, 'recipe');
+		assert.equal(api.selectedMealId, null);
+		assert.equal(api.selectedDetailResumeFocusTarget, null);
+
+		api.openRecipeDetail(chicken.id, 4, 'recipe', 'meal-pinned-restore');
+		api.askBasilFromRecipe(chicken, 4);
+		await api.applyButler(
+			[{ type: 'recipe.open', id: soup.id }],
+			snapshotButlerKitchen(api.kitchen)
+		);
+		assert.equal(api.selected?.id, soup.id);
+		assert.equal(api.selectedDetailScrollTop, 0);
+		assert.equal(api.selectedDetailTab, 'recipe');
+		assert.equal(api.selectedMealId, null);
+		assert.equal(api.selectedDetailResumeFocusTarget, null);
 	} finally {
 		dispose();
 		statusMod.resetStatus();

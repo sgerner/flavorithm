@@ -3,8 +3,13 @@ import assert from 'node:assert/strict';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
 import { createInitialState, createNewUserState, defaultPreferences } from '../src/lib/data.ts';
 import { buildShoppingList } from '../src/lib/domain.ts';
-import { writePendingJournal } from '../src/lib/offline-sync.ts';
 import {
+	enqueueCoverUploadIds,
+	readPendingJournal,
+	writePendingJournal
+} from '../src/lib/offline-sync.ts';
+import {
+	classifyLocalStartupAuthFailure,
 	clearGuestData,
 	clearGuestKitchen,
 	HOUSEHOLD_LOCKED_EDIT_MESSAGE,
@@ -229,6 +234,58 @@ test('restoreExpiredSessionAccount only restores cached accounts that have unsyn
 	assert.deepEqual(restoreExpiredSessionAccount(storage), user);
 });
 
+test('classifyLocalStartupAuthFailure treats only confirmed HTTP 401 errors as session expiry', () => {
+	assert.equal(
+		classifyLocalStartupAuthFailure(Object.assign(new Error('Session expired'), { status: 401 })),
+		'session_expired'
+	);
+	assert.equal(classifyLocalStartupAuthFailure({ status: 401 }), 'session_expired');
+
+	// Offline/network errors and non-401 HTTP failures recover the cached local account unlocked.
+	assert.equal(classifyLocalStartupAuthFailure(new TypeError('Failed to fetch')), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure(new Error('Network offline')), 'recover_cached');
+	assert.equal(
+		classifyLocalStartupAuthFailure(Object.assign(new Error('Bad Gateway'), { status: 502 })),
+		'recover_cached'
+	);
+	assert.equal(
+		classifyLocalStartupAuthFailure(
+			Object.assign(new Error('Service Unavailable'), { status: 503 })
+		),
+		'recover_cached'
+	);
+	assert.equal(
+		classifyLocalStartupAuthFailure(Object.assign(new Error('Too Many Requests'), { status: 429 })),
+		'recover_cached'
+	);
+	assert.equal(
+		classifyLocalStartupAuthFailure(Object.assign(new Error('Forbidden'), { status: 403 })),
+		'recover_cached'
+	);
+	assert.equal(classifyLocalStartupAuthFailure({ status: 0 }), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure({ status: '401' }), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure(null), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure(undefined), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure('401'), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure([401]), 'recover_cached');
+});
+
+test('restoreExpiredSessionAccount restores cached account when pending journal is empty and cover upload queue has queued IDs', () => {
+	const user: User = {
+		id: 'user-cover-only',
+		householdId: 'home-cover-only',
+		name: 'Ada',
+		email: 'ada-covers@example.test'
+	};
+	const values = new Map<string, string>([['flavorithm-last-account', JSON.stringify(user)]]);
+	const storage = memoryStorage(values);
+	assert.equal(restoreExpiredSessionAccount(storage), null);
+
+	enqueueCoverUploadIds(storage, user, ['a'.repeat(64)]);
+	assert.equal(readPendingJournal(storage, user).records.length, 0);
+	assert.deepEqual(restoreExpiredSessionAccount(storage), user);
+});
+
 test('clearGuestKitchen and clearGuestData remove only guest keys and tolerate storage errors', () => {
 	const values = new Map([
 		['flavorithm-guest-kitchen', '{"pantry":["eggs"]}'],
@@ -399,7 +456,7 @@ test('sanitizeKitchenState preserves valid states and clamps corrupt guest field
 	assert.equal(sanitized.recipes[0].title, 'Untitled recipe');
 	assert.equal(sanitized.recipes[0].image, '');
 	assert.equal(sanitized.recipes[0].time, 0);
-	assert.equal(sanitized.recipes[0].servings, 1);
+	assert.equal(sanitized.recipes[0].servings, 0.25);
 	assert.equal(sanitized.recipes[0].nutrition.calories, 0);
 	assert.equal(sanitized.recipes[0].nutrition.fat, 0);
 	assert.equal(sanitized.recipes[0].nutrition.sodium, 1_000_000);
@@ -792,7 +849,7 @@ test('sanitizeKitchenState preserves and clamps optional integer prepTime and co
 	assert.equal(combinedOverflow.time, 100_000);
 });
 
-test('sanitizeKitchenState enforces integer servings, trims blank pantry categories, and canonicalizes ratings key order', () => {
+test('sanitizeKitchenState preserves fractional servings, trims blank pantry categories, and canonicalizes ratings key order', () => {
 	const raw = createInitialState();
 	raw.recipes[0] = { ...raw.recipes[0], servings: 2.6, provenance: 'manual' };
 	raw.meals[0] = { ...raw.meals[0], servings: 3.4 };
@@ -812,11 +869,9 @@ test('sanitizeKitchenState enforces integer servings, trims blank pantry categor
 	const sanitizedA = sanitizeKitchenState(stateA);
 	const sanitizedB = sanitizeKitchenState(stateB);
 
-	assert.equal(sanitizedA.recipes[0].servings, 3);
-	assert.equal(Number.isInteger(sanitizedA.recipes[0].servings), true);
+	assert.equal(sanitizedA.recipes[0].servings, 2.6);
 	assert.equal(sanitizedA.recipes[0].provenance, 'manual');
-	assert.equal(sanitizedA.meals[0].servings, 3);
-	assert.equal(Number.isInteger(sanitizedA.meals[0].servings), true);
+	assert.equal(sanitizedA.meals[0].servings, 3.4);
 	const salt = sanitizedA.pantry.find((item) => item.id === 'whitespace-category');
 	assert.equal(salt?.unit, 'piece');
 	assert.equal(salt?.category, 'Pantry');
@@ -830,18 +885,36 @@ test('sanitizeKitchenState enforces integer servings, trims blank pantry categor
 		...fractionalRecipeServings.recipes[0]!,
 		servings: 2.5
 	};
-	assert.equal(validateAppState(fractionalRecipeServings), null);
-	assert.equal(isKitchenState(fractionalRecipeServings), false);
-	assert.equal(isStrictlyNormalizedKitchenState(fractionalRecipeServings), false);
+	assert.ok(validateAppState(fractionalRecipeServings));
+	assert.equal(isKitchenState(fractionalRecipeServings), true);
+	assert.equal(isStrictlyNormalizedKitchenState(fractionalRecipeServings), true);
+
+	const outOfRangeRecipeServings = structuredClone(sanitizedA);
+	outOfRangeRecipeServings.recipes[0] = {
+		...outOfRangeRecipeServings.recipes[0]!,
+		servings: 0.1
+	};
+	assert.equal(validateAppState(outOfRangeRecipeServings), null);
+	assert.equal(isKitchenState(outOfRangeRecipeServings), false);
+	assert.equal(isStrictlyNormalizedKitchenState(outOfRangeRecipeServings), false);
 
 	const fractionalMealServings = structuredClone(sanitizedA);
 	fractionalMealServings.meals[0] = {
 		...fractionalMealServings.meals[0]!,
 		servings: 1.5
 	};
-	assert.equal(validateAppState(fractionalMealServings), null);
-	assert.equal(isKitchenState(fractionalMealServings), false);
-	assert.equal(isStrictlyNormalizedKitchenState(fractionalMealServings), false);
+	assert.ok(validateAppState(fractionalMealServings));
+	assert.equal(isKitchenState(fractionalMealServings), true);
+	assert.equal(isStrictlyNormalizedKitchenState(fractionalMealServings), true);
+
+	const outOfRangeMealServings = structuredClone(sanitizedA);
+	outOfRangeMealServings.meals[0] = {
+		...outOfRangeMealServings.meals[0]!,
+		servings: 0.2
+	};
+	assert.equal(validateAppState(outOfRangeMealServings), null);
+	assert.equal(isKitchenState(outOfRangeMealServings), false);
+	assert.equal(isStrictlyNormalizedKitchenState(outOfRangeMealServings), false);
 });
 
 test('sanitizeKitchenState preserves valid sourceName and public HTTPS source URLs while clamping or omitting invalid values', () => {
