@@ -18,6 +18,11 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import {
+	discoverTimezoneTestFiles,
+	EXCLUDED_TEST_FILES,
+	NON_UTC_TIMEZONES
+} from '../scripts/run-timezone-tests.mjs';
+import {
 	validateComposePins,
 	validateDockerfilePins,
 	verifyContainerPins
@@ -1962,20 +1967,6 @@ test('verify-github-configs validates live Dependabot and workflow YAML offline 
 	assert.match(automationDoc, /deploy\/skynet\/\*\.sh/);
 });
 
-function collectTestFiles(dir: string, prefix = 'tests'): string[] {
-	const files: string[] = [];
-	for (const entry of readdirSync(dir, { withFileTypes: true })) {
-		const relPath = `${prefix}/${entry.name}`;
-		const fullPath = join(dir, entry.name);
-		if (entry.isDirectory()) {
-			files.push(...collectTestFiles(fullPath, relPath));
-		} else if (entry.isFile() && entry.name.endsWith('.test.ts')) {
-			files.push(relPath);
-		}
-	}
-	return files.sort();
-}
-
 test('CI workflow runs baseline tests in UTC and date-sensitive suites across Pacific/Honolulu, Asia/Tokyo, and Pacific/Kiritimati', () => {
 	const ciDoc = validateWorkflowYaml(
 		readFileSync(ciWorkflowPath, 'utf8'),
@@ -1998,49 +1989,74 @@ test('CI workflow runs baseline tests in UTC and date-sensitive suites across Pa
 		/\bTZ=UTC\s+npm\s+test\b/.test(baselineTestStep.run ?? '');
 	assert.equal(pinsUtc, true, 'Expected baseline npm test step in CI to pin TZ=UTC');
 
-	const nonUtcStep = steps.find(
-		(step) =>
-			(step.run ?? '').includes('npm test --') &&
-			(step.run ?? '').includes('Pacific/Honolulu') &&
-			(step.run ?? '').includes('Asia/Tokyo') &&
-			(step.run ?? '').includes('Pacific/Kiritimati')
-	);
-	assert.ok(
-		nonUtcStep,
-		'Expected CI verify job to run targeted npm test -- step across Pacific/Honolulu, Asia/Tokyo, and Pacific/Kiritimati'
+	const nonUtcStep = steps.find((step) => /\bnpm\s+run\s+test:tz\b/.test(step.run ?? ''));
+	assert.ok(nonUtcStep, 'Expected CI verify job to run npm run test:tz for non-UTC timezones');
+
+	const packageJson = JSON.parse(readFileSync(packageJsonPath, 'utf8')) as {
+		scripts?: Record<string, string>;
+	};
+	assert.equal(
+		packageJson.scripts?.['test:tz'],
+		'node scripts/run-timezone-tests.mjs',
+		'Expected package.json to wire test:tz to scripts/run-timezone-tests.mjs'
 	);
 
-	const nonUtcRun = nonUtcStep.run ?? '';
-	const dateSensitivePattern =
-		/\b(?:Intl\.DateTimeFormat|toLocaleDateString|expiryStatus|parseCalendarDate)\b/;
-	const metaTestFiles = new Set(['tests/publish-gates.test.ts', 'tests/runner/run-tests.test.ts']);
-	const dateSensitiveSuites = collectTestFiles(resolve('tests')).filter((relPath) => {
-		if (metaTestFiles.has(relPath)) return false;
-		return dateSensitivePattern.test(readFileSync(resolve(relPath), 'utf8'));
-	});
-	assert.ok(
-		dateSensitiveSuites.length > 0,
-		'Expected to discover date-sensitive test suites under tests/'
+	assert.deepEqual(
+		[...NON_UTC_TIMEZONES],
+		['Pacific/Honolulu', 'Asia/Tokyo', 'Pacific/Kiritimati'],
+		'Expected scripts/run-timezone-tests.mjs to test Pacific/Honolulu, Asia/Tokyo, and Pacific/Kiritimati'
 	);
-	for (const suite of dateSensitiveSuites) {
+
+	const discoveredSuites = discoverTimezoneTestFiles();
+	assert.ok(
+		discoveredSuites.length > 0,
+		'Expected dynamic timezone runner to discover date-sensitive test suites under tests/'
+	);
+	for (const excluded of EXCLUDED_TEST_FILES) {
+		assert.equal(
+			discoveredSuites.includes(excluded),
+			false,
+			`Expected dynamic timezone runner to exclude meta-test '${excluded}'`
+		);
+	}
+
+	const requiredDateSensitiveSuites = [
+		'tests/aria-controls.test.ts',
+		'tests/aria-labels.test.ts',
+		'tests/butler-actions.test.ts',
+		'tests/butler.test.ts',
+		'tests/cli-reset-and-exits.test.ts',
+		'tests/client-workflows.test.ts',
+		'tests/domain.test.ts',
+		'tests/form-validation.test.ts',
+		'tests/kitchen-export.test.ts',
+		'tests/kitchen-workflows.test.ts',
+		'tests/pantry-inline-edit.test.ts',
+		'tests/planner.test.ts',
+		'tests/recipe-collection.test.ts',
+		'tests/recipe-detail.test.ts',
+		'tests/recipe-import.test.ts'
+	];
+	for (const suite of requiredDateSensitiveSuites) {
 		assert.ok(
-			nonUtcRun.includes(suite),
-			`Expected non-UTC CI timezone step to cover date-sensitive suite '${suite}'`
+			discoveredSuites.includes(suite),
+			`Expected dynamic timezone runner to discover date-sensitive suite '${suite}'`
 		);
 	}
 
 	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
 	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
-	for (const requiredTz of [
+	for (const requiredToken of [
+		'npm run test:tz',
 		'TZ=UTC',
 		'TZ=Pacific/Honolulu',
 		'TZ=Asia/Tokyo',
 		'TZ=Pacific/Kiritimati'
 	]) {
-		assert.ok(agentsDoc.includes(requiredTz), `Expected AGENTS.md to document ${requiredTz}`);
+		assert.ok(agentsDoc.includes(requiredToken), `Expected AGENTS.md to document ${requiredToken}`);
 		assert.ok(
-			automationDoc.includes(requiredTz),
-			`Expected docs/github-automation.md to document ${requiredTz}`
+			automationDoc.includes(requiredToken),
+			`Expected docs/github-automation.md to document ${requiredToken}`
 		);
 	}
 });
