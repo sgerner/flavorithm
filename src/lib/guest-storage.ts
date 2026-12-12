@@ -332,6 +332,8 @@ function sanitizePantry(value: unknown, fallback: Ingredient[]): Ingredient[] {
 		const unit = (typeof raw.unit === 'string' ? raw.unit.trim().slice(0, 40) : '') || 'piece';
 		const category =
 			typeof raw.category === 'string' ? raw.category.trim().slice(0, 100) || 'Pantry' : 'Pantry';
+		const location =
+			typeof raw.location === 'string' ? raw.location.trim().slice(0, 100).trim() : '';
 		const expires = typeof raw.expires === 'string' ? raw.expires.trim().slice(0, 50) : '';
 		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
 		const parsedRestock = parseFiniteNumber(raw.restockQuantity);
@@ -339,15 +341,22 @@ function sanitizePantry(value: unknown, fallback: Ingredient[]): Ingredient[] {
 			parsedRestock !== undefined && parsedRestock > 0
 				? Math.min(1_000_000, parsedRestock)
 				: undefined;
+		const parsedMinQuantity = parseFiniteNumber(raw.minQuantity);
+		const minQuantity =
+			parsedMinQuantity !== undefined && parsedMinQuantity > 0
+				? Math.min(1_000_000, parsedMinQuantity)
+				: undefined;
 		result.push({
 			id,
 			name,
 			quantity,
 			unit,
 			category,
+			...(location ? { location } : {}),
 			...(expires ? { expires } : {}),
 			...(sample !== undefined ? { sample } : {}),
-			...(restockQuantity !== undefined ? { restockQuantity } : {})
+			...(restockQuantity !== undefined ? { restockQuantity } : {}),
+			...(minQuantity !== undefined ? { minQuantity } : {})
 		});
 	}
 	return result;
@@ -505,9 +514,18 @@ function sanitizePantryDeduction(value: unknown): PantryDeduction | null {
 		typeof value.category === 'string' && value.category.trim()
 			? value.category.trim().slice(0, 100)
 			: undefined;
+	const location =
+		typeof value.location === 'string' && value.location.trim()
+			? value.location.trim().slice(0, 100)
+			: undefined;
 	const expires =
 		typeof value.expires === 'string' && value.expires.trim()
 			? value.expires.trim().slice(0, 50)
+			: undefined;
+	const parsedMinQuantity = parseFiniteNumber(value.minQuantity);
+	const minQuantity =
+		parsedMinQuantity !== undefined && parsedMinQuantity > 0
+			? Math.min(1_000_000, parsedMinQuantity)
 			: undefined;
 	return {
 		pantryId,
@@ -515,7 +533,9 @@ function sanitizePantryDeduction(value: unknown): PantryDeduction | null {
 		quantity: clampNumber(value.quantity, 0, 1_000_000, 0),
 		unit: clampString(value.unit, 40),
 		...(category !== undefined ? { category } : {}),
-		...(expires !== undefined ? { expires } : {})
+		...(location !== undefined ? { location } : {}),
+		...(expires !== undefined ? { expires } : {}),
+		...(minQuantity !== undefined ? { minQuantity } : {})
 	};
 }
 

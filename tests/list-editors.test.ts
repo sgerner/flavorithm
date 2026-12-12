@@ -897,7 +897,7 @@ test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selec
 		/class="text-button shopping-transfer"[^>]*>Put all 1 purchased item in my pantry/
 	);
 	assert.equal(zeroMatchHtml.includes('shopping-complete'), false);
-	assert.equal(zeroMatchHtml.includes('All '), false);
+	assert.doesNotMatch(zeroMatchHtml, /All \d+ items? purchased/);
 
 	// 2b. Zero-match query combined with additional filters renders both Reset all filters and Clear search
 	const multiFilterEmptyHtml = render(ShoppingViewServer, {
@@ -1142,6 +1142,110 @@ test('adjustPantryItemQuantity and togglePantryItemStock clamp quantities, prese
 	assert.equal(toggledDefault[2]?.sample, undefined);
 });
 
+test('adjustPantryItemQuantity and togglePantryItemStock clear expired dates on 0-to-positive refill while preserving non-expired dates, positive-stock dates, and monotonic restock baselines', () => {
+	const now = new Date(2026, 11, 10, 12, 0, 0);
+	const initial: Ingredient[] = [
+		{
+			id: 'milk-depleted-expired',
+			name: 'Milk',
+			quantity: 0,
+			unit: 'carton',
+			category: 'Dairy & eggs',
+			restockQuantity: 2,
+			expires: '2026-12-05'
+		},
+		{
+			id: 'yogurt-depleted-future',
+			name: 'Yogurt',
+			quantity: 0,
+			unit: 'tub',
+			category: 'Dairy & eggs',
+			restockQuantity: 1,
+			expires: '2026-12-15'
+		},
+		{
+			id: 'cream-depleted-today',
+			name: 'Heavy cream',
+			quantity: 0,
+			unit: 'cup',
+			category: 'Dairy & eggs',
+			restockQuantity: 1,
+			expires: '2026-12-10'
+		},
+		{
+			id: 'cheese-instock-expired',
+			name: 'Cheddar',
+			quantity: 1,
+			unit: 'block',
+			category: 'Dairy & eggs',
+			expires: '2026-12-01'
+		},
+		{
+			id: 'broth-depleted-expired-cup',
+			name: 'Broth',
+			quantity: 0,
+			unit: 'cup',
+			category: 'Soups & stocks',
+			restockQuantity: 2,
+			expires: '2026-12-01'
+		}
+	];
+
+	// 0 -> >0 via plus stepper clears past expires date while preserving monotonic restockQuantity
+	const incExpired = adjustPantryItemQuantity(initial, 'milk-depleted-expired', 1, now);
+	assert.equal(incExpired[0]?.quantity, 1);
+	assert.equal(incExpired[0]?.restockQuantity, 2);
+	assert.equal('expires' in (incExpired[0] ?? {}), false);
+	assert.equal(incExpired[0]?.expires, undefined);
+
+	// 0 -> >0 via unit-aware fractional step (0.25 cup) clears past expires date and preserves baseline
+	const incExpiredCup = adjustPantryItemQuantity(
+		initial,
+		'broth-depleted-expired-cup',
+		workflowsMod.pantryQuantityStep('cup', 0),
+		now
+	);
+	assert.equal(incExpiredCup[4]?.quantity, 0.25);
+	assert.equal(incExpiredCup[4]?.restockQuantity, 2);
+	assert.equal('expires' in (incExpiredCup[4] ?? {}), false);
+	assert.equal(incExpiredCup[4]?.expires, undefined);
+
+	// 0 -> >0 via stock toggle clears past expires date and restores restockQuantity
+	const toggleExpired = togglePantryItemStock(initial, 'milk-depleted-expired', now);
+	assert.equal(toggleExpired[0]?.quantity, 2);
+	assert.equal(toggleExpired[0]?.restockQuantity, 2);
+	assert.equal('expires' in (toggleExpired[0] ?? {}), false);
+	assert.equal(toggleExpired[0]?.expires, undefined);
+
+	// 0 -> >0 with future expires date preserves expires for both helpers
+	const incFuture = adjustPantryItemQuantity(initial, 'yogurt-depleted-future', 1, now);
+	assert.equal(incFuture[1]?.quantity, 1);
+	assert.equal(incFuture[1]?.expires, '2026-12-15');
+
+	const toggleFuture = togglePantryItemStock(initial, 'yogurt-depleted-future', now);
+	assert.equal(toggleFuture[1]?.quantity, 1);
+	assert.equal(toggleFuture[1]?.expires, '2026-12-15');
+
+	// 0 -> >0 with today's expires date (status 'soon', not 'expired') preserves expires
+	const toggleToday = togglePantryItemStock(initial, 'cream-depleted-today', now);
+	assert.equal(toggleToday[2]?.quantity, 1);
+	assert.equal(toggleToday[2]?.expires, '2026-12-10');
+
+	// >0 -> >0 increment on an already in-stock expired item preserves expires
+	const incAlreadyInStock = adjustPantryItemQuantity(initial, 'cheese-instock-expired', 1, now);
+	assert.equal(incAlreadyInStock[3]?.quantity, 2);
+	assert.equal(incAlreadyInStock[3]?.expires, '2026-12-01');
+
+	// >0 -> 0 depletion via stepper and stock toggle preserves expires
+	const decToZero = adjustPantryItemQuantity(initial, 'cheese-instock-expired', -1, now);
+	assert.equal(decToZero[3]?.quantity, 0);
+	assert.equal(decToZero[3]?.expires, '2026-12-01');
+
+	const toggleToZero = togglePantryItemStock(initial, 'cheese-instock-expired', now);
+	assert.equal(toggleToZero[3]?.quantity, 0);
+	assert.equal(toggleToZero[3]?.expires, '2026-12-01');
+});
+
 test('unit-aware inline stepping preserves monotonic baselines across starter staples, bulk items, restock, and explicit edits', () => {
 	let pantry: Ingredient[] = [
 		{ id: 'oil', name: 'olive oil', quantity: 0.5, unit: 'cup', category: 'Oils & condiments' },
@@ -1372,5 +1476,379 @@ test('pantryFocusSelectors supports dec, inc, and stock-toggle and PantryView SS
 	assert.match(
 		html,
 		/data-pantry-stock-toggle="eggs-out"[^>]*aria-pressed="false"[^>]*aria-label="Out of stock Eggs, 0 dozen"[^>]*>Out of stock<\/button>/
+	);
+});
+
+test('addQuickShoppingItems attaches normalized store and ShoppingView SSR renders store rail, badges, and store-scoped transfer', () => {
+	const shopping: AppState['shopping'] = [];
+	const quickRes = listEditorsMod.addQuickShoppingItems(
+		shopping,
+		'2 bags rolled oats',
+		false,
+		'  Costco  '
+	);
+	assert.equal(quickRes.cleared, true);
+	assert.equal(shopping.length, 1);
+	assert.equal(shopping[0]?.store, 'Costco');
+
+	const switched = listEditorsMod.switchShoppingDraft(shopping, '', null, shopping[0]!);
+	assert.equal(switched.draft.store, 'Costco');
+
+	const ShoppingViewServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/ShoppingView.svelte'),
+			'src/lib/components/ShoppingView.svelte'
+		),
+		{
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'@lucide/svelte': iconProxy,
+			'#lib/aria-labels.ts': ariaLabelsMod,
+			'#lib/domain.ts': domainMod,
+			'#lib/focus.ts': focusMod,
+			'#lib/kitchen-workflows.ts': workflowsMod,
+			'#lib/list-editors.ts': listEditorsMod,
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/planner.ts': plannerMod
+		},
+		{},
+		'ShoppingView.svelte'
+	);
+
+	const kitchen = dataMod.createInitialState();
+	kitchen.shopping = [
+		{ id: 'c1', name: 'Olive oil', quantity: 1, unit: 'bottle', checked: false, store: 'Costco' },
+		{ id: 'c2', name: 'Greek yogurt', quantity: 1, unit: 'tub', checked: true, store: 'costco' },
+		{
+			id: 'tj1',
+			name: 'Sourdough',
+			quantity: 1,
+			unit: 'loaf',
+			checked: false,
+			store: "Trader Joe's"
+		},
+		{ id: 'u1', name: 'Lemons', quantity: 3, unit: 'piece', checked: false }
+	];
+
+	const html = render(ShoppingViewServer, {
+		props: {
+			kitchen,
+			shoppingStoreFilter: 'costco',
+			quickAddStore: 'Costco',
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			onExportList: () => {},
+			onDictateShopping: () => {},
+			onMovePurchasedToPantry: () => {},
+			onBrowseRecipes: () => {},
+			onAddQuickItem: () => {},
+			onRemoveItem: () => {},
+			onStartEdit: () => {},
+			onFinishEdit: () => {},
+			onCancelEdit: () => {},
+			onStartEditNote: () => {},
+			onFinishEditNote: () => {},
+			onClearNote: () => {},
+			onCancelEditNote: () => {}
+		}
+	}).body;
+
+	assert.match(html, /class="shopping-store-rail[^"]*"[^>]*aria-label="Store filters"/);
+	assert.match(html, /data-shopping-store-option="all"[^>]*>[\s\S]*?All stores[\s\S]*?4/);
+	assert.match(html, /aria-current="true"[^>]*data-shopping-store-option="costco"/);
+	assert.match(html, /1 of 2 purchased/);
+	assert.match(html, /data-shopping-store-badge="c1"[^>]*>Costco<\/span>/);
+	assert.equal(html.includes('Sourdough'), false);
+	assert.match(html, /Put 1 purchased item from Costco in my pantry/);
+});
+test('applyPantryDraft, createPantryDraft, validatePantryDraft, and buildPantryLocationSuggestions handle storage locations', () => {
+	assert.equal(
+		listEditorsMod.PANTRY_SORT_OPTIONS.some(
+			(option) => option.id === 'location' && option.label === 'Location sections'
+		),
+		true
+	);
+
+	const initial: Ingredient[] = [
+		{
+			id: 'chickpeas-1',
+			name: 'chickpeas',
+			quantity: 1,
+			unit: 'can (15 oz)',
+			category: 'Canned goods',
+			sample: true
+		},
+		{
+			id: 'yogurt-1',
+			name: 'Greek yogurt',
+			quantity: 1,
+			unit: 'tub',
+			category: 'Dairy & eggs',
+			location: 'Fridge'
+		}
+	];
+
+	const untaggedDraft = listEditorsMod.createPantryDraft(initial[0]);
+	assert.equal(untaggedDraft.location, '');
+	const taggedDraft = listEditorsMod.createPantryDraft(initial[1]);
+	assert.equal(taggedDraft.location, 'Fridge');
+
+	// Assigning a canonical alias normalizes and promotes sample rows.
+	const assigned = applyPantryDraft(initial, { ...untaggedDraft, location: '  cupboard ' });
+	assert.equal(assigned[0].location, 'Pantry');
+	assert.equal(assigned[0].sample, undefined);
+
+	// Custom locations are trimmed and preserved.
+	const custom = applyPantryDraft(assigned, {
+		...listEditorsMod.createPantryDraft(assigned[0]),
+		location: '  Basement   shelf  '
+	});
+	assert.equal(custom[0].location, 'Basement shelf');
+
+	// Clearing location removes the key so strict schema validation passes.
+	const cleared = applyPantryDraft(custom, {
+		...listEditorsMod.createPantryDraft(custom[0]),
+		location: '   '
+	});
+	assert.equal('location' in cleared[0], false);
+
+	// Validation rejects >100 character locations.
+	const invalid = formValidationMod.validatePantryDraft({
+		name: 'chickpeas',
+		quantity: 1,
+		unit: 'can',
+		category: 'Canned goods',
+		location: 'L'.repeat(101),
+		expires: ''
+	});
+	assert.equal(invalid.location, 'Use 100 characters or fewer.');
+
+	const suggestions = listEditorsMod.buildPantryLocationSuggestions([
+		{ key: 'fridge', label: 'Fridge', count: 1 },
+		{ key: 'basement shelf', label: 'Basement shelf', count: 1 },
+		{ key: 'unassigned', label: 'Unassigned', count: 2 }
+	]);
+	assert.deepEqual(suggestions, [
+		'Fridge',
+		'Freezer',
+		'Pantry',
+		'Countertop',
+		'Spice rack',
+		'Basement shelf'
+	]);
+});
+
+test('PantryView SSR renders location filter tabs, row location badges, inline Storage location input, and collapsible location sections', () => {
+	const ToggleButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/ToggleButton.svelte'),
+			'src/lib/components/ToggleButton.svelte'
+		),
+		{ '#lib/focus.ts': focusMod },
+		{},
+		'ToggleButton.svelte'
+	);
+	const DisclosureButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/DisclosureButton.svelte'),
+			'src/lib/components/DisclosureButton.svelte'
+		),
+		{},
+		{},
+		'DisclosureButton.svelte'
+	);
+	const PantryViewServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/PantryView.svelte'),
+			'src/lib/components/PantryView.svelte'
+		),
+		{
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/aria-labels.ts': ariaLabelsMod,
+			'#lib/domain.ts': domainMod,
+			'#lib/focus.ts': focusMod,
+			'#lib/form-validation.ts': formValidationMod,
+			'#lib/kitchen-workflows.ts': workflowsMod,
+			'#lib/list-editors.ts': listEditorsMod,
+			'#lib/recipe-collection.ts': recipeCollectionMod,
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/components/DisclosureButton.svelte': componentModule(DisclosureButtonServer),
+			'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer)
+		},
+		{},
+		'PantryView.svelte'
+	);
+
+	const pantry: Ingredient[] = [
+		{
+			id: 'chickpeas-1',
+			name: 'chickpeas',
+			quantity: 1,
+			unit: 'can',
+			category: 'Canned goods',
+			location: 'Pantry'
+		},
+		{
+			id: 'yogurt-1',
+			name: 'Greek yogurt',
+			quantity: 1,
+			unit: 'tub',
+			category: 'Dairy & eggs',
+			location: 'Fridge'
+		},
+		{
+			id: 'salt-1',
+			name: 'Sea salt',
+			quantity: 1,
+			unit: 'box',
+			category: 'Spices'
+		}
+	];
+
+	const baseProps = {
+		pantry,
+		hasSampleRecords: false,
+		scanBusy: false,
+		busy: false,
+		voiceBusy: false,
+		commitInlineEdits: () => {},
+		onAddIngredients: () => {},
+		onRestock: () => {},
+		onFreshKitchen: () => {},
+		onScanClick: () => {},
+		onDictate: () => {},
+		onCancelScan: () => {},
+		onUseFirst: () => {},
+		onCookFromPantry: () => {}
+	};
+
+	const groupedHtml = render(PantryViewServer, {
+		props: {
+			...baseProps,
+			pantrySort: 'location' as const,
+			pantryDraft: listEditorsMod.createPantryDraft(pantry[0])
+		}
+	}).body;
+
+	assert.match(groupedHtml, /aria-label="Filter pantry by storage location"/);
+	assert.match(
+		groupedHtml,
+		/data-location="all"[^>]*aria-pressed="true"[^>]*>(?:<!---->)?All locations/
+	);
+	assert.match(groupedHtml, /data-location="fridge"/);
+	assert.match(groupedHtml, /data-location="pantry"/);
+	assert.match(groupedHtml, /data-location="unassigned"/);
+	assert.match(groupedHtml, /id="pantry-location-group-fridge"/);
+	assert.match(groupedHtml, /id="pantry-location-group-pantry"/);
+	assert.match(groupedHtml, /id="pantry-location-group-unassigned"/);
+	assert.match(groupedHtml, /class="location-badge[^"]*">Fridge<\/span>/);
+	assert.match(
+		groupedHtml,
+		/id="pantry-location-chickpeas-1"[^>]*list="pantry-location-suggestions"/
+	);
+	assert.match(groupedHtml, /<datalist id="pantry-location-suggestions">/);
+	assert.match(groupedHtml, /<option value="Countertop"><\/option>/);
+
+	const filteredFridgeHtml = render(PantryViewServer, {
+		props: {
+			...baseProps,
+			pantryLocation: 'Fridge'
+		}
+	}).body;
+	assert.match(filteredFridgeHtml, /data-location="fridge"[^>]*aria-pressed="true"/);
+	assert.match(filteredFridgeHtml, /Greek yogurt/);
+	assert.doesNotMatch(filteredFridgeHtml, /chickpeas/);
+	assert.doesNotMatch(filteredFridgeHtml, /Sea salt/);
+
+	const filteredUnassignedHtml = render(PantryViewServer, {
+		props: {
+			...baseProps,
+			pantryLocation: 'Unassigned'
+		}
+	}).body;
+	assert.match(filteredUnassignedHtml, /data-location="unassigned"[^>]*aria-pressed="true"/);
+	assert.match(filteredUnassignedHtml, /Sea salt/);
+	assert.doesNotMatch(filteredUnassignedHtml, /Greek yogurt/);
+});
+test('buildPantryStockOptions includes Low stock and createPantryDraft/applyPantryDraft/validatePantryDraft manage minQuantity', () => {
+	assert.deepEqual(
+		listEditorsMod.buildPantryStockOptions({ total: 5, inStock: 4, lowStock: 2, depleted: 1 }),
+		[
+			{ id: 'all', label: 'All stock', count: 5 },
+			{ id: 'in-stock', label: 'In stock', count: 4 },
+			{ id: 'low-stock', label: 'Low stock', count: 2 },
+			{ id: 'out-of-stock', label: 'Out of stock', count: 1 }
+		]
+	);
+
+	const baseItem = {
+		id: 'oil-1',
+		name: 'Olive oil',
+		quantity: 200,
+		unit: 'ml',
+		category: 'Oils & condiments'
+	};
+	const initialDraft = listEditorsMod.createPantryDraft(baseItem);
+	assert.equal(initialDraft.minQuantity, null);
+
+	// Setting a valid minQuantity saves it on the pantry item
+	const withMin = listEditorsMod.applyPantryDraft([baseItem], {
+		...initialDraft,
+		minQuantity: '500'
+	});
+	assert.equal(withMin[0]?.minQuantity, 500);
+
+	// Clearing minQuantity omits the property completely
+	const clearedDraft = listEditorsMod.createPantryDraft(withMin[0]!);
+	assert.equal(clearedDraft.minQuantity, 500);
+	const cleared = listEditorsMod.applyPantryDraft(withMin, {
+		...clearedDraft,
+		minQuantity: ''
+	});
+	assert.equal('minQuantity' in (cleared[0] ?? {}), false);
+
+	// Validation allows blank and positive values up to 1,000,000, rejects <= 0 or > 1,000,000
+	assert.equal(
+		formValidationMod.validatePantryDraft({
+			...initialDraft,
+			name: 'Olive oil',
+			minQuantity: ''
+		}).minQuantity,
+		''
+	);
+	assert.equal(
+		formValidationMod.validatePantryDraft({
+			...initialDraft,
+			name: 'Olive oil',
+			minQuantity: 500
+		}).minQuantity,
+		''
+	);
+	assert.match(
+		formValidationMod.validatePantryDraft({
+			...initialDraft,
+			name: 'Olive oil',
+			minQuantity: 0
+		}).minQuantity,
+		/greater than 0/
+	);
+	assert.match(
+		formValidationMod.validatePantryDraft({
+			...initialDraft,
+			name: 'Olive oil',
+			minQuantity: -5
+		}).minQuantity,
+		/greater than 0/
+	);
+	assert.match(
+		formValidationMod.validatePantryDraft({
+			...initialDraft,
+			name: 'Olive oil',
+			minQuantity: 1_000_001
+		}).minQuantity,
+		/1,000,000/
 	);
 });

@@ -10,6 +10,8 @@ import type {
 import {
 	buildScopedShoppingLists,
 	buildShoppingList,
+	CANONICAL_PANTRY_LOCATIONS,
+	canonicalizePantryLocation,
 	consumeRecipeFromPantry,
 	dateOrdinal,
 	expiryStatus,
@@ -36,7 +38,9 @@ import { seedPantry, seedRecipes } from './data.ts';
 export {
 	buildScopedShoppingLists,
 	CANONICAL_PANTRY_CATEGORIES,
+	CANONICAL_PANTRY_LOCATIONS,
 	canonicalizePantryCategory,
+	canonicalizePantryLocation,
 	consumeRecipeFromPantry,
 	deductRecipeFromPantry,
 	expiryStatus,
@@ -154,15 +158,31 @@ function specificCategory(category?: string): string | undefined {
 	return trimmed && trimmed.toLowerCase() !== 'pantry' ? trimmed : undefined;
 }
 
+export const MAX_SHOPPING_STORE_LENGTH = 80;
+export const UNASSIGNED_SHOPPING_STORE = '__unassigned__';
+
 function normalizeShoppingNote(note: string | undefined): string | undefined {
 	if (typeof note !== 'string') return undefined;
 	const trimmed = note.trim().slice(0, 200).trim();
 	return trimmed || undefined;
 }
 
+/** Trim and clamp an optional shopping store label to 1..80 characters. */
+export function normalizeShoppingStore(store: string | null | undefined): string | undefined {
+	if (typeof store !== 'string') return undefined;
+	const trimmed = store.trim().slice(0, MAX_SHOPPING_STORE_LENGTH).trim();
+	return trimmed || undefined;
+}
+
+/** Return the case-insensitive canonical key for a shopping store label. */
+export function normalizeShoppingStoreKey(store: string | null | undefined): string {
+	return normalizeShoppingStore(store)?.toLowerCase() ?? '';
+}
+
 /** Normalize a shopping item into canonical property order without undefined keys. */
 export function toCanonicalShoppingItem(item: ShoppingItem): ShoppingItem {
 	const note = normalizeShoppingNote(item.note);
+	const store = normalizeShoppingStore(item.store);
 	const category = item.category?.trim() ? item.category.trim().slice(0, 100) : undefined;
 	const sourceKey = item.sourceKey?.trim() ? item.sourceKey.trim().slice(0, 200) : undefined;
 	const restockQuantity =
@@ -195,6 +215,7 @@ export function toCanonicalShoppingItem(item: ShoppingItem): ShoppingItem {
 		unit: item.unit,
 		checked: item.checked,
 		...(note !== undefined ? { note } : {}),
+		...(store !== undefined ? { store } : {}),
 		...(category !== undefined ? { category } : {}),
 		...(sourceKey !== undefined ? { sourceKey } : {}),
 		...(item.sample !== undefined ? { sample: item.sample } : {}),
@@ -510,16 +531,21 @@ export function clearScopeDismissals(
 	return Object.keys(nextScopes).length > 0 ? nextScopes : undefined;
 }
 
-export type PantrySort = 'category' | 'expires' | 'name' | 'added';
-export type PantryStockFilter = 'all' | 'in-stock' | 'out-of-stock';
+export type PantrySort = 'category' | 'location' | 'expires' | 'name' | 'added';
+export type PantryStockFilter = 'all' | 'in-stock' | 'low-stock' | 'out-of-stock';
+
+export const UNASSIGNED_PANTRY_LOCATION_KEY = 'unassigned';
+export const UNASSIGNED_PANTRY_LOCATION_LABEL = 'Unassigned';
 
 export type PantryDraft = {
 	id: string;
 	name?: string;
 	fallbackQuantity?: number;
 	quantity: number | string | null;
+	minQuantity?: number | string | null;
 	unit: string;
 	category: string;
+	location?: string;
 	expires: string;
 };
 
@@ -541,43 +567,91 @@ export type PantryCategoryGroup = {
 	items: Ingredient[];
 };
 
+export type PantryLocationOption = {
+	key: string;
+	label: string;
+	count: number;
+};
+
+export type PantryLocationGroup = {
+	key: string;
+	label: string;
+	count: number;
+	items: Ingredient[];
+};
+
 export type PantryStockSummary = {
 	total: number;
 	inStock: number;
+	lowStock: number;
 	depleted: number;
 };
+
+export function isPantryItemLowStock(item: Ingredient, now: Date = new Date()): boolean {
+	if (!Number.isFinite(item.quantity) || item.quantity <= 0) return false;
+	if (
+		item.minQuantity === undefined ||
+		!Number.isFinite(item.minQuantity) ||
+		item.minQuantity <= 0
+	) {
+		return false;
+	}
+	if (expiryStatus(item.expires, now) === 'expired') return false;
+	return item.quantity < item.minQuantity;
+}
 
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name: string;
+		location?: string | null;
 		fallbackQuantity?: number;
+		minQuantity?: number | string | null;
 	},
 	fallback?: PantryDraftFallback | string
-): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'expires'>;
+): Pick<
+	Ingredient,
+	'name' | 'quantity' | 'unit' | 'category' | 'location' | 'expires' | 'minQuantity'
+>;
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name?: string | null;
+		location?: string | null;
 		fallbackQuantity?: number;
+		minQuantity?: number | string | null;
 	},
 	fallback: string | { name: string; quantity?: number }
-): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'expires'>;
+): Pick<
+	Ingredient,
+	'name' | 'quantity' | 'unit' | 'category' | 'location' | 'expires' | 'minQuantity'
+>;
 export function normalizePantryDraft(
-	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'>
-): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'>;
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
+		location?: string | null;
+		minQuantity?: number | string | null;
+	}
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'location' | 'expires' | 'minQuantity'>;
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name?: string | null;
+		location?: string | null;
 		fallbackQuantity?: number;
+		minQuantity?: number | string | null;
 	},
 	fallback?: PantryDraftFallback | string
-): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string };
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'location' | 'expires' | 'minQuantity'> & {
+	name?: string;
+};
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name?: string | null;
+		location?: string | null;
 		fallbackQuantity?: number;
+		minQuantity?: number | string | null;
 	},
 	fallback?: PantryDraftFallback | string
-): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string } {
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'location' | 'expires' | 'minQuantity'> & {
+	name?: string;
+} {
 	const fallbackObj: PantryDraftFallback | undefined =
 		typeof fallback === 'string' ? { name: fallback } : fallback;
 	const rawFallbackQuantity = fallbackObj?.quantity ?? draft.fallbackQuantity;
@@ -596,8 +670,20 @@ export function normalizePantryDraft(
 		? Math.max(0, Math.min(parsedQuantity, 1_000_000))
 		: defaultQuantity;
 	const quantity = Object.is(clampedQuantity, -0) ? 0 : clampedQuantity;
+	const parsedMinQuantity =
+		draft.minQuantity === null ||
+		draft.minQuantity === undefined ||
+		(typeof draft.minQuantity === 'string' && draft.minQuantity.trim() === '')
+			? Number.NaN
+			: Number(draft.minQuantity);
+	const minQuantity =
+		Number.isFinite(parsedMinQuantity) && parsedMinQuantity > 0
+			? Math.min(parsedMinQuantity, 1_000_000)
+			: undefined;
 	const unit = (draft.unit ?? '').trim().slice(0, 40) || 'piece';
 	const category = (draft.category ?? '').trim().slice(0, 100) || 'Pantry';
+	const location =
+		typeof draft.location === 'string' ? canonicalizePantryLocation(draft.location) : undefined;
 	const expires = (draft.expires ?? '').trim().slice(0, 50) || undefined;
 	const hasName = draft.name !== undefined || fallbackObj?.name !== undefined;
 	const fallbackName = (fallbackObj?.name ?? '').trim().slice(0, 200).trim();
@@ -609,18 +695,28 @@ export function normalizePantryDraft(
 		quantity,
 		unit,
 		category,
-		...(expires ? { expires } : {})
+		...(location ? { location } : {}),
+		...(expires ? { expires } : {}),
+		...(minQuantity !== undefined ? { minQuantity } : {})
 	};
 }
 
-export function summarizePantryStock(pantry: Ingredient[]): PantryStockSummary {
+export function summarizePantryStock(
+	pantry: Ingredient[],
+	now: Date = new Date()
+): PantryStockSummary {
 	let inStock = 0;
+	let lowStock = 0;
 	let depleted = 0;
 	for (const item of pantry) {
-		if (Number.isFinite(item.quantity) && item.quantity > 0) inStock += 1;
-		else depleted += 1;
+		if (Number.isFinite(item.quantity) && item.quantity > 0) {
+			inStock += 1;
+			if (isPantryItemLowStock(item, now)) lowStock += 1;
+		} else {
+			depleted += 1;
+		}
 	}
-	return { total: pantry.length, inStock, depleted };
+	return { total: pantry.length, inStock, lowStock, depleted };
 }
 
 export function listPantryCategories(
@@ -643,19 +739,87 @@ export function listPantryCategories(
 	return Array.from(byKey.values()).sort((a, b) => pantryDefaultCollator.compare(a.label, b.label));
 }
 
+const canonicalLocationOrder = new Map<string, number>(
+	CANONICAL_PANTRY_LOCATIONS.map((label, index) => [label.toLowerCase(), index])
+);
+
+function comparePantryLocationLabels(a: string, b: string): number {
+	const rankA = canonicalLocationOrder.get(a.toLowerCase());
+	const rankB = canonicalLocationOrder.get(b.toLowerCase());
+	if (rankA !== undefined && rankB !== undefined) return rankA - rankB;
+	if (rankA !== undefined) return -1;
+	if (rankB !== undefined) return 1;
+	return comparePantryText(a, b);
+}
+
+export function listPantryLocations(
+	pantry: Ingredient[],
+	activeLocation = 'all'
+): PantryLocationOption[] {
+	const byKey = new Map<string, PantryLocationOption>();
+	let unassignedCount = 0;
+	for (const item of pantry) {
+		const label = item.location?.trim();
+		if (!label) {
+			unassignedCount += 1;
+			continue;
+		}
+		const key = label.toLowerCase();
+		if (key === UNASSIGNED_PANTRY_LOCATION_KEY) {
+			unassignedCount += 1;
+			continue;
+		}
+		const existing = byKey.get(key);
+		if (existing) existing.count += 1;
+		else byKey.set(key, { key, label, count: 1 });
+	}
+	const activeTrimmed = activeLocation.trim();
+	const activeKey = activeTrimmed.toLowerCase();
+	if (
+		activeTrimmed &&
+		activeKey !== 'all' &&
+		activeKey !== UNASSIGNED_PANTRY_LOCATION_KEY &&
+		!byKey.has(activeKey)
+	) {
+		byKey.set(activeKey, { key: activeKey, label: activeTrimmed, count: 0 });
+	}
+	const options = Array.from(byKey.values()).sort((a, b) =>
+		comparePantryLocationLabels(a.label, b.label)
+	);
+	if (pantry.length > 0 || activeKey === UNASSIGNED_PANTRY_LOCATION_KEY) {
+		options.push({
+			key: UNASSIGNED_PANTRY_LOCATION_KEY,
+			label: UNASSIGNED_PANTRY_LOCATION_LABEL,
+			count: unassignedCount
+		});
+	}
+	return options;
+}
+
 export function filterPantryItems(
 	pantry: Ingredient[],
-	filters: { query?: string; category?: string; expiry?: string; stock?: string },
+	filters: {
+		query?: string;
+		category?: string;
+		location?: string;
+		expiry?: string;
+		stock?: string;
+	},
 	now: Date = new Date()
 ): Ingredient[] {
 	const search = (filters.query ?? '').trim().toLowerCase();
 	const selectedCategory = (filters.category ?? 'all').trim().toLowerCase() || 'all';
+	const selectedLocation = (filters.location ?? 'all').trim().toLowerCase() || 'all';
 	const selectedExpiry = (filters.expiry ?? 'all').trim().toLowerCase() || 'all';
 	const selectedStock = (filters.stock ?? 'all').trim().toLowerCase() || 'all';
 	return pantry.filter((item) => {
 		const itemCategory = item.category?.trim() || 'Pantry';
+		const itemLocation = item.location?.trim() || '';
 		const isInStock = Number.isFinite(item.quantity) && item.quantity > 0;
 		if (selectedStock === 'in-stock' && !isInStock) {
+			return false;
+		}
+		if (selectedStock === 'low-stock' && !isPantryItemLowStock(item, now)) {
 			return false;
 		}
 		if ((selectedStock === 'out-of-stock' || selectedStock === 'depleted') && isInStock) {
@@ -670,7 +834,17 @@ export function filterPantryItems(
 		if (selectedCategory !== 'all' && itemCategory.toLowerCase() !== selectedCategory) {
 			return false;
 		}
-		if (search && !`${item.name} ${itemCategory} ${item.unit}`.toLowerCase().includes(search)) {
+		if (selectedLocation === UNASSIGNED_PANTRY_LOCATION_KEY) {
+			if (itemLocation && itemLocation.toLowerCase() !== UNASSIGNED_PANTRY_LOCATION_KEY) {
+				return false;
+			}
+		} else if (selectedLocation !== 'all' && itemLocation.toLowerCase() !== selectedLocation) {
+			return false;
+		}
+		if (
+			search &&
+			!`${item.name} ${itemCategory} ${itemLocation} ${item.unit}`.toLowerCase().includes(search)
+		) {
 			return false;
 		}
 		return true;
@@ -740,10 +914,88 @@ export function groupPantryByCategory(pantry: Ingredient[]): PantryCategoryGroup
 		});
 }
 
+export function groupPantryByLocation(pantry: Ingredient[]): PantryLocationGroup[] {
+	const byKey = new Map<
+		string,
+		{
+			key: string;
+			label: string;
+			entries: Array<{
+				item: Ingredient;
+				index: number;
+				expiryOrdinal: number;
+				trimmedName: string;
+			}>;
+		}
+	>();
+	const unassignedEntries: Array<{
+		item: Ingredient;
+		index: number;
+		expiryOrdinal: number;
+		trimmedName: string;
+	}> = [];
+	pantry.forEach((item, index) => {
+		const label = item.location?.trim() || '';
+		const expiryOrdinal = pantryExpiryOrdinal(item.expires);
+		const trimmedName = item.name.trim();
+		if (!label || label.toLowerCase() === UNASSIGNED_PANTRY_LOCATION_KEY) {
+			unassignedEntries.push({ item, index, expiryOrdinal, trimmedName });
+			return;
+		}
+		const key = label.toLowerCase();
+		const existing = byKey.get(key);
+		if (existing) {
+			existing.entries.push({ item, index, expiryOrdinal, trimmedName });
+		} else {
+			byKey.set(key, { key, label, entries: [{ item, index, expiryOrdinal, trimmedName }] });
+		}
+	});
+	const sortEntries = (
+		entries: Array<{
+			item: Ingredient;
+			index: number;
+			expiryOrdinal: number;
+			trimmedName: string;
+		}>
+	) =>
+		[...entries]
+			.sort(
+				(a, b) =>
+					comparePantryText(a.trimmedName, b.trimmedName) ||
+					a.expiryOrdinal - b.expiryOrdinal ||
+					a.index - b.index
+			)
+			.map((entry) => entry.item);
+	const groups: PantryLocationGroup[] = Array.from(byKey.values())
+		.sort((a, b) => comparePantryLocationLabels(a.label, b.label))
+		.map((group) => {
+			const items = sortEntries(group.entries);
+			return {
+				key: group.key,
+				label: group.label,
+				count: items.length,
+				items
+			};
+		});
+	if (unassignedEntries.length > 0) {
+		const items = sortEntries(unassignedEntries);
+		groups.push({
+			key: UNASSIGNED_PANTRY_LOCATION_KEY,
+			label: UNASSIGNED_PANTRY_LOCATION_LABEL,
+			count: items.length,
+			items
+		});
+	}
+	return groups;
+}
+
 export function sortPantryItems(pantry: Ingredient[], sort: PantrySort = 'category'): Ingredient[] {
 	if (sort === 'added') return [...pantry];
 	if (sort === 'category') {
 		return groupPantryByCategory(pantry).flatMap((group) => group.items);
+	}
+	if (sort === 'location') {
+		return groupPantryByLocation(pantry).flatMap((group) => group.items);
 	}
 	const indexed = pantry.map((item, index) => ({
 		item,
@@ -991,16 +1243,27 @@ export function reconcileShoppingList(
 
 	const existingUncheckedIds = new Map<string, string>();
 	const existingUncheckedNotes = new Map<string, string>();
+	const existingUncheckedStores = new Map<string, string>();
 	const recordUncheckedNote = (item: ShoppingItem) => {
-		const existingNote = normalizeShoppingNote(item.note);
-		if (!existingNote) return;
 		const origKey = item.requirementKey
 			? normalizeLegacyBucketKey(item.requirementKey)
 			: bucketKey(item.name, item.unit);
-		if (!existingUncheckedNotes.has(origKey)) existingUncheckedNotes.set(origKey, existingNote);
 		const currentKey = bucketKey(item.name, item.unit);
-		if (!existingUncheckedNotes.has(currentKey)) {
-			existingUncheckedNotes.set(currentKey, existingNote);
+		const existingNote = normalizeShoppingNote(item.note);
+		if (existingNote) {
+			if (!existingUncheckedNotes.has(origKey)) existingUncheckedNotes.set(origKey, existingNote);
+			if (!existingUncheckedNotes.has(currentKey)) {
+				existingUncheckedNotes.set(currentKey, existingNote);
+			}
+		}
+		const existingStore = normalizeShoppingStore(item.store);
+		if (existingStore) {
+			if (!existingUncheckedStores.has(origKey)) {
+				existingUncheckedStores.set(origKey, existingStore);
+			}
+			if (!existingUncheckedStores.has(currentKey)) {
+				existingUncheckedStores.set(currentKey, existingStore);
+			}
 		}
 	};
 	const retained: ShoppingItem[] = [];
@@ -1163,6 +1426,10 @@ export function reconcileShoppingList(
 			normalizeShoppingNote(bucket.item.note) ?? existingUncheckedNotes.get(key);
 		if (preservedNote) nextRow.note = preservedNote;
 		else delete nextRow.note;
+		const preservedStore =
+			normalizeShoppingStore(bucket.item.store) ?? existingUncheckedStores.get(key);
+		if (preservedStore) nextRow.store = preservedStore;
+		else delete nextRow.store;
 		if (cat) nextRow.category = cat;
 		else delete nextRow.category;
 		if (floor && uncoveredFloorQty >= MIN_SHOPPING_QUANTITY) {
@@ -1223,6 +1490,10 @@ export function reconcileShoppingList(
 			if (!normalizeShoppingNote(existingUnscoped.note) && floorNote) {
 				existingUnscoped.note = floorNote;
 			}
+			const floorStore = existingUncheckedStores.get(key);
+			if (!normalizeShoppingStore(existingUnscoped.store) && floorStore) {
+				existingUnscoped.store = floorStore;
+			}
 			if (existingUnscoped.sample && !floor.sample) {
 				delete existingUnscoped.sample;
 			}
@@ -1270,6 +1541,7 @@ export type ShoppingItemSnapshot = Pick<
 	| 'quantity'
 	| 'unit'
 	| 'note'
+	| 'store'
 	| 'category'
 	| 'sample'
 	| 'restockQuantity'
@@ -1285,6 +1557,7 @@ export interface ShoppingItemDraft {
 	quantity: number | string | null;
 	unit: string;
 	note?: string;
+	store?: string;
 }
 
 export const MIN_SHOPPING_QUANTITY = 0.000001;
@@ -1298,11 +1571,14 @@ export function normalizeShoppingItem(
 	const prevQuantity = item.quantity;
 	const prevUnit = item.unit;
 	const prevNote = normalizeShoppingNote(item.note);
+	const prevStore = normalizeShoppingStore(item.store);
 	const wasCustomized = Boolean(item.customized);
 	const fallbackName = item.name.trim().slice(0, 200) || 'Shopping item';
 	const name = (draft ? draft.name : item.name).trim().slice(0, 200) || fallbackName;
 	const unit = (draft ? draft.unit : item.unit).trim().slice(0, 40) || 'piece';
 	const note = draft && draft.note !== undefined ? normalizeShoppingNote(draft.note) : prevNote;
+	const store =
+		draft && draft.store !== undefined ? normalizeShoppingStore(draft.store) : prevStore;
 	const rawQuantity: unknown = draft ? draft.quantity : item.quantity;
 	const parsed =
 		typeof rawQuantity === 'number' ||
@@ -1325,10 +1601,11 @@ export function normalizeShoppingItem(
 			: fallbackQuantity;
 	const changed = name !== prevName || quantity !== prevQuantity || unit !== prevUnit;
 	const noteChanged = note !== prevNote;
+	const storeChanged = store !== prevStore;
 
 	let sample = item.sample;
 	let restockSample = item.restockSample;
-	if (draft && (changed || noteChanged)) {
+	if (draft && (changed || noteChanged || storeChanged)) {
 		sample = undefined;
 		if (restockSample === true) restockSample = undefined;
 	}
@@ -1361,6 +1638,7 @@ export function normalizeShoppingItem(
 		unit,
 		checked: item.checked,
 		note,
+		store,
 		category: item.category,
 		sourceKey: item.sourceKey,
 		sample,
@@ -1379,6 +1657,10 @@ export function normalizeShoppingItem(
 			if (note !== undefined) draft.note = note;
 			else delete draft.note;
 		}
+		if (draft.store !== undefined) {
+			if (store !== undefined) draft.store = store;
+			else delete draft.store;
+		}
 	}
 	return item;
 }
@@ -1396,11 +1678,13 @@ export function setShoppingItemChecked(item: ShoppingItem, checked = !item.check
 /** Capture editable fields and provenance before inline editing begins. */
 export function snapshotShoppingItem(item: ShoppingItem): ShoppingItemSnapshot {
 	const note = normalizeShoppingNote(item.note);
+	const store = normalizeShoppingStore(item.store);
 	return {
 		name: item.name,
 		quantity: item.quantity,
 		unit: item.unit,
 		...(note !== undefined ? { note } : {}),
+		...(store !== undefined ? { store } : {}),
 		...(item.category !== undefined ? { category: item.category } : {}),
 		...(item.sample !== undefined ? { sample: item.sample } : {}),
 		...(item.restockQuantity !== undefined ? { restockQuantity: item.restockQuantity } : {}),
@@ -1434,6 +1718,7 @@ export function revertShoppingItem(
 		unit,
 		checked: item.checked,
 		note: snapshot.note,
+		store: snapshot.store,
 		category: snapshot.category,
 		sourceKey: item.sourceKey,
 		sample: snapshot.sample,
@@ -1521,6 +1806,7 @@ export type ShoppingSort = 'unpurchased-first' | 'name' | 'order';
 
 export type FilterShoppingOptions = {
 	query?: string;
+	storeFilter?: string;
 	recipesById?: ReadonlyMap<
 		string,
 		Pick<Recipe, 'id' | 'title'> & Partial<Pick<Recipe, 'ingredients'>>
@@ -1550,6 +1836,7 @@ function shoppingItemMatchesQuery(
 ): boolean {
 	if (normalizeShoppingSearchText(item.name).includes(normalizedQuery)) return true;
 	if (item.note && normalizeShoppingSearchText(item.note).includes(normalizedQuery)) return true;
+	if (item.store && normalizeShoppingSearchText(item.store).includes(normalizedQuery)) return true;
 	const sourceKey = item.sourceKey;
 	if (!sourceKey) return false;
 	if (sourceKey.startsWith('recipe:')) {
@@ -1587,7 +1874,7 @@ function shoppingItemMatchesQuery(
 	return false;
 }
 
-/** Filter shopping rows according to purchase status, source scope, and optional search query. */
+/** Filter shopping rows according to purchase status, source scope, store bucket, and optional search query. */
 export function filterShoppingItems(
 	shopping: ShoppingItem[],
 	filter: ShoppingFilter,
@@ -1595,6 +1882,11 @@ export function filterShoppingItems(
 	options?: FilterShoppingOptions
 ): ShoppingItem[] {
 	const normalizedSource = sourceFilter.trim() || 'all';
+	const rawStoreFilter = options?.storeFilter?.trim() || 'all';
+	const normalizedStore =
+		rawStoreFilter === 'all' || rawStoreFilter === UNASSIGNED_SHOPPING_STORE
+			? rawStoreFilter
+			: normalizeShoppingStoreKey(rawStoreFilter) || 'all';
 	const normalizedQuery = normalizeShoppingSearchText(options?.query);
 	const alwaysVisibleSet = new Set<string>();
 	if (options?.alwaysVisibleIds) {
@@ -1602,7 +1894,12 @@ export function filterShoppingItems(
 			if (id) alwaysVisibleSet.add(id);
 		}
 	}
-	if (normalizedSource === 'all' && filter === 'all' && !normalizedQuery) {
+	if (
+		normalizedSource === 'all' &&
+		normalizedStore === 'all' &&
+		filter === 'all' &&
+		!normalizedQuery
+	) {
 		return shopping;
 	}
 
@@ -1620,16 +1917,28 @@ export function filterShoppingItems(
 				? !item.sourceKey
 				: item.sourceKey === normalizedSource;
 
+	const matchesStore = (item: ShoppingItem): boolean =>
+		normalizedStore === 'all'
+			? true
+			: normalizedStore === UNASSIGNED_SHOPPING_STORE
+				? !normalizeShoppingStore(item.store)
+				: normalizeShoppingStoreKey(item.store) === normalizedStore;
+
 	const matchesStatus = (item: ShoppingItem): boolean =>
 		filter === 'unpurchased' ? !item.checked : true;
 
 	if (!normalizedQuery) {
 		if (alwaysVisibleSet.size === 0) {
-			const bySource = normalizedSource === 'all' ? shopping : shopping.filter(matchesSource);
-			return filter === 'unpurchased' ? bySource.filter((item) => !item.checked) : bySource;
+			const byScope =
+				normalizedSource === 'all' && normalizedStore === 'all'
+					? shopping
+					: shopping.filter((item) => matchesSource(item) && matchesStore(item));
+			return filter === 'unpurchased' ? byScope.filter((item) => !item.checked) : byScope;
 		}
 		return shopping.filter(
-			(item) => alwaysVisibleSet.has(item.id) || (matchesSource(item) && matchesStatus(item))
+			(item) =>
+				alwaysVisibleSet.has(item.id) ||
+				(matchesSource(item) && matchesStore(item) && matchesStatus(item))
 		);
 	}
 
@@ -1641,7 +1950,7 @@ export function filterShoppingItems(
 
 	return shopping.filter((item) => {
 		if (alwaysVisibleSet.has(item.id)) return true;
-		if (!matchesSource(item) || !matchesStatus(item)) return false;
+		if (!matchesSource(item) || !matchesStore(item) || !matchesStatus(item)) return false;
 		return (
 			pinnedSet.has(item.id) ||
 			shoppingItemMatchesQuery(item, normalizedQuery, options?.recipesById, attributionIndex)
@@ -1716,6 +2025,84 @@ export function resolveShoppingSourceFilter(
 		return shopping.some((item) => !item.sourceKey) ? MANUAL_SHOPPING_SCOPE : 'all';
 	}
 	return shopping.some((item) => item.sourceKey === normalized) ? normalized : 'all';
+}
+
+export type ShoppingStoreOption = {
+	key: string;
+	label: string;
+	count: number;
+	remainingCount: number;
+};
+
+/** Derive dynamic case-insensitive store buckets (`All stores`, distinct stores, and `Unassigned`) from shopping items. */
+export function listShoppingStores(
+	shopping: readonly Pick<ShoppingItem, 'checked' | 'store'>[]
+): ShoppingStoreOption[] {
+	const allRemaining = countRemainingShoppingItems(shopping);
+	const options: ShoppingStoreOption[] = [
+		{
+			key: 'all',
+			label: 'All stores',
+			count: shopping.length,
+			remainingCount: allRemaining
+		}
+	];
+	if (shopping.length === 0) return options;
+
+	const buckets = new Map<string, ShoppingStoreOption>();
+	let unassignedCount = 0;
+	let unassignedRemaining = 0;
+
+	for (const item of shopping) {
+		const storeLabel = normalizeShoppingStore(item.store);
+		if (!storeLabel) {
+			unassignedCount += 1;
+			if (!item.checked) unassignedRemaining += 1;
+			continue;
+		}
+		const key = storeLabel.toLowerCase();
+		const existing = buckets.get(key);
+		if (existing) {
+			existing.count += 1;
+			if (!item.checked) existing.remainingCount += 1;
+		} else {
+			buckets.set(key, {
+				key,
+				label: storeLabel,
+				count: 1,
+				remainingCount: item.checked ? 0 : 1
+			});
+		}
+	}
+
+	const sortedStores = [...buckets.values()].sort((a, b) => comparePantryText(a.label, b.label));
+	options.push(...sortedStores);
+	if (unassignedCount > 0) {
+		options.push({
+			key: UNASSIGNED_SHOPPING_STORE,
+			label: 'Unassigned',
+			count: unassignedCount,
+			remainingCount: unassignedRemaining
+		});
+	}
+	return options;
+}
+
+/** Reset the shopping store filter to 'all' whenever the shopping list or selected store bucket is empty. */
+export function resolveShoppingStoreFilter(
+	shopping: readonly Pick<ShoppingItem, 'store'>[],
+	storeFilter: string
+): string {
+	const trimmed = storeFilter.trim();
+	if (!trimmed || trimmed === 'all' || shopping.length === 0) return 'all';
+	if (trimmed === UNASSIGNED_SHOPPING_STORE) {
+		return shopping.some((item) => !normalizeShoppingStore(item.store))
+			? UNASSIGNED_SHOPPING_STORE
+			: 'all';
+	}
+	const key = normalizeShoppingStoreKey(trimmed);
+	if (!key) return 'all';
+	return shopping.some((item) => normalizeShoppingStoreKey(item.store) === key) ? key : 'all';
 }
 
 /** Resolve a `recipe:<id>` shopping scope key against a live `recipesById` lookup map. */
@@ -2880,6 +3267,7 @@ function shoppingScopeRowsEqual(
 			a.unit !== b.unit ||
 			a.checked !== b.checked ||
 			a.note !== b.note ||
+			a.store !== b.store ||
 			a.sourceKey !== b.sourceKey ||
 			Boolean(a.customized) !== Boolean(b.customized) ||
 			a.requirementKey !== b.requirementKey ||
@@ -4400,10 +4788,34 @@ function restockPantryLots(
 	matchesLot: (item: Ingredient, safeNow: Date) => boolean,
 	selectedIds?: Iterable<string>,
 	createId: () => string = () => globalThis.crypto.randomUUID(),
-	now: Date = new Date()
-): { pantry: Ingredient[]; shopping: ShoppingItem[]; restockedCount: number; addedCount: number } {
+	now: Date = new Date(),
+	options?: {
+		keepMatchedLots?: boolean;
+		skipStockedBuckets?: boolean;
+		raiseUnscopedQuantity?: boolean;
+		resolveQuantity?: (item: Ingredient, lotUnit: UnitInfo) => number;
+		targetStore?: string;
+	}
+): {
+	pantry: Ingredient[];
+	shopping: ShoppingItem[];
+	restockedCount: number;
+	addedCount: number;
+	updatedCount: number;
+} {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const keepMatchedLots = options?.keepMatchedLots ?? false;
+	const skipStockedBuckets = options?.skipStockedBuckets ?? true;
+	const raiseUnscopedQuantity = options?.raiseUnscopedQuantity ?? false;
 	const selection = selectedIds ? new Set(selectedIds) : undefined;
+	const storeFilter = options?.targetStore?.trim();
+	const filterByStore = Boolean(storeFilter && storeFilter !== 'all');
+	const targetStoreKey =
+		storeFilter === UNASSIGNED_SHOPPING_STORE ? '' : normalizeShoppingStoreKey(storeFilter);
+	const normalizedTargetStore =
+		filterByStore && storeFilter !== UNASSIGNED_SHOPPING_STORE
+			? normalizeShoppingStore(storeFilter)
+			: undefined;
 	const nextPantry: Ingredient[] = [];
 	const uncheckedShopping = shopping.filter((item) => !item.checked).map((item) => ({ ...item }));
 	const checkedShopping = shopping.filter((item) => item.checked).map((item) => ({ ...item }));
@@ -4413,11 +4825,14 @@ function restockPantryLots(
 	const stockedBuckets = new Set<string>();
 	const checkedBuckets = new Set<string>();
 	if (!selection) {
-		for (const lot of pantry) {
-			if (!lot.name.trim() || !Number.isFinite(lot.quantity) || !(lot.quantity > 0)) continue;
-			const status = expiryStatus(lot.expires, safeNow);
-			if (status === 'expired' || (Boolean(lot.expires?.trim()) && status === 'unknown')) continue;
-			stockedBuckets.add(bucketKey(lot.name, lot.unit.trim() || 'piece'));
+		if (skipStockedBuckets) {
+			for (const lot of pantry) {
+				if (!lot.name.trim() || !Number.isFinite(lot.quantity) || !(lot.quantity > 0)) continue;
+				const status = expiryStatus(lot.expires, safeNow);
+				if (status === 'expired' || (Boolean(lot.expires?.trim()) && status === 'unknown'))
+					continue;
+				stockedBuckets.add(bucketKey(lot.name, lot.unit.trim() || 'piece'));
+			}
 		}
 		for (const entry of checkedShopping) {
 			if (!entry.name.trim() || !Number.isFinite(entry.quantity) || !(entry.quantity > 0)) continue;
@@ -4431,12 +4846,16 @@ function restockPantryLots(
 
 	let restockedCount = 0;
 	let addedCount = 0;
+	let updatedCount = 0;
 	for (const item of pantry) {
 		const isSelected = !selection || selection.has(item.id);
 		const name = item.name.trim().slice(0, 200);
 		if (!isSelected || !matchesLot(item, safeNow) || !name) {
 			nextPantry.push({ ...item });
 			continue;
+		}
+		if (keepMatchedLots) {
+			nextPantry.push({ ...item });
 		}
 
 		const unit = item.unit.trim().slice(0, 40) || 'piece';
@@ -4453,6 +4872,9 @@ function restockPantryLots(
 			scopedUncheckedByBucket = new Map();
 			for (const entry of uncheckedShopping) {
 				if (!entry.name.trim()) continue;
+				if (filterByStore && normalizeShoppingStoreKey(entry.store) !== targetStoreKey) {
+					continue;
+				}
 				const targetMap = entry.sourceKey ? scopedUncheckedByBucket : unscopedUncheckedByBucket;
 				const entryUnit = unitInfo(entry.unit.trim() || 'piece');
 				const entryKey = bucketKeyForUnit(entry.name, entryUnit);
@@ -4462,18 +4884,24 @@ function restockPantryLots(
 			}
 		}
 
-		const rawQuantity =
-			item.restockQuantity !== undefined &&
-			Number.isFinite(item.restockQuantity) &&
-			item.restockQuantity > 0
-				? item.restockQuantity
-				: Number.isFinite(item.quantity) && item.quantity > 0
-					? item.quantity
-					: undefined;
-		const quantity =
-			rawQuantity !== undefined
-				? roundShoppingQuantity(Math.min(MAX_SHOPPING_QUANTITY, rawQuantity))
-				: defaultRestockQuantity(lotUnit);
+		const quantity = options?.resolveQuantity
+			? options.resolveQuantity(item, lotUnit)
+			: (() => {
+					const rawQuantity =
+						item.restockQuantity !== undefined &&
+						Number.isFinite(item.restockQuantity) &&
+						item.restockQuantity > 0
+							? item.restockQuantity
+							: Number.isFinite(item.quantity) && item.quantity > 0
+								? item.quantity
+								: undefined;
+					return rawQuantity !== undefined
+						? roundShoppingQuantity(Math.min(MAX_SHOPPING_QUANTITY, rawQuantity))
+						: defaultRestockQuantity(lotUnit);
+				})();
+		if (!Number.isFinite(quantity) || !(quantity > 0)) {
+			continue;
+		}
 		const category = specificCategory(item.category);
 		const isSample = Boolean(item.sample);
 
@@ -4501,6 +4929,17 @@ function restockPantryLots(
 		const existingUnscopedEntry = unscopedUncheckedByBucket.get(key);
 		if (existingUnscopedEntry) {
 			const existingUnscoped = existingUnscopedEntry.item;
+			if (raiseUnscopedQuantity) {
+				const incomingBase = quantity * lotUnit.factor;
+				const targetUnit = existingUnscopedEntry.unitInfo;
+				const incomingInTargetUnit = roundShoppingQuantity(
+					Math.min(MAX_SHOPPING_QUANTITY, incomingBase / targetUnit.factor)
+				);
+				if (incomingInTargetUnit > existingUnscoped.quantity) {
+					existingUnscoped.quantity = incomingInTargetUnit;
+					updatedCount++;
+				}
+			}
 			if (!specificCategory(existingUnscoped.category) && category) {
 				existingUnscoped.category = category;
 			}
@@ -4537,6 +4976,7 @@ function restockPantryLots(
 			);
 			if (floorInScopedUnit > existingScoped.quantity) {
 				existingScoped.quantity = floorInScopedUnit;
+				updatedCount++;
 			}
 			if (!specificCategory(existingScoped.category) && category) {
 				existingScoped.category = category;
@@ -4555,7 +4995,9 @@ function restockPantryLots(
 			uncheckedShopping.length + checkedShopping.length + addedShopping.length >=
 			MAX_SHOPPING_ITEMS
 		) {
-			nextPantry.push({ ...item });
+			if (!keepMatchedLots) {
+				nextPantry.push({ ...item });
+			}
 			continue;
 		}
 		const baseId = createId();
@@ -4569,6 +5011,7 @@ function restockPantryLots(
 			quantity,
 			unit,
 			checked: false,
+			...(normalizedTargetStore ? { store: normalizedTargetStore } : {}),
 			...(category ? { category } : {}),
 			...(isSample ? { sample: true } : {})
 		};
@@ -4584,7 +5027,8 @@ function restockPantryLots(
 		pantry: nextPantry,
 		shopping: [...uncheckedShopping, ...addedShopping, ...checkedShopping],
 		restockedCount,
-		addedCount
+		addedCount,
+		updatedCount
 	};
 }
 
@@ -4596,7 +5040,12 @@ export function restockDepletedPantryItems(
 	createId: () => string = () => globalThis.crypto.randomUUID(),
 	now: Date = new Date()
 ): { pantry: Ingredient[]; shopping: ShoppingItem[]; restockedCount: number; addedCount: number } {
-	return restockPantryLots(
+	const {
+		pantry: nextPantry,
+		shopping: nextShopping,
+		restockedCount,
+		addedCount
+	} = restockPantryLots(
 		pantry,
 		shopping,
 		(item) => Number.isFinite(item.quantity) && item.quantity <= 0,
@@ -4604,6 +5053,7 @@ export function restockDepletedPantryItems(
 		createId,
 		now
 	);
+	return { pantry: nextPantry, shopping: nextShopping, restockedCount, addedCount };
 }
 
 /** Move selected or all expired in-stock pantry items into the shopping list without duplicating compatible unchecked entries. */
@@ -4614,7 +5064,12 @@ export function restockExpiredPantryItems(
 	createId: () => string = () => globalThis.crypto.randomUUID(),
 	now: Date = new Date()
 ): { pantry: Ingredient[]; shopping: ShoppingItem[]; restockedCount: number; addedCount: number } {
-	return restockPantryLots(
+	const {
+		pantry: nextPantry,
+		shopping: nextShopping,
+		restockedCount,
+		addedCount
+	} = restockPantryLots(
 		pantry,
 		shopping,
 		(item, safeNow) =>
@@ -4624,6 +5079,40 @@ export function restockExpiredPantryItems(
 		selectedIds,
 		createId,
 		now
+	);
+	return { pantry: nextPantry, shopping: nextShopping, restockedCount, addedCount };
+}
+
+/** Add shortages for selected or all low-stock in-stock pantry items to the shopping list while leaving pantry lots intact. */
+export function restockLowStockPantryItems(
+	pantry: Ingredient[],
+	shopping: ShoppingItem[],
+	selectedIds?: Iterable<string>,
+	createId: () => string = () => globalThis.crypto.randomUUID(),
+	now: Date = new Date()
+): {
+	pantry: Ingredient[];
+	shopping: ShoppingItem[];
+	restockedCount: number;
+	addedCount: number;
+	updatedCount: number;
+} {
+	return restockPantryLots(
+		pantry,
+		shopping,
+		(item, safeNow) => isPantryItemLowStock(item, safeNow),
+		selectedIds,
+		createId,
+		now,
+		{
+			keepMatchedLots: true,
+			skipStockedBuckets: false,
+			raiseUnscopedQuantity: true,
+			resolveQuantity: (item) =>
+				roundShoppingQuantity(
+					Math.min(MAX_SHOPPING_QUANTITY, (item.minQuantity ?? 0) - item.quantity)
+				)
+		}
 	);
 }
 
@@ -4652,6 +5141,133 @@ export function discardExpiredPantryItems(
 	return { pantry: nextPantry, discardedCount };
 }
 
+/** Add arbitrary selected pantry items to the shopping list without duplicating compatible unchecked entries, keeping selected items in the pantry. */
+export function restockSelectedPantryItems(
+	pantry: Ingredient[],
+	shopping: ShoppingItem[],
+	selectedIds: Iterable<string>,
+	createId: () => string = () => globalThis.crypto.randomUUID(),
+	now: Date = new Date(),
+	targetStore?: string
+): { pantry: Ingredient[]; shopping: ShoppingItem[]; restockedCount: number; addedCount: number } {
+	const selection = new Set(selectedIds);
+	if (selection.size === 0) {
+		return {
+			pantry: pantry.map((item) => ({ ...item })),
+			shopping: shopping.map((item) => ({ ...item })),
+			restockedCount: 0,
+			addedCount: 0
+		};
+	}
+	const {
+		pantry: nextPantry,
+		shopping: nextShopping,
+		restockedCount,
+		addedCount
+	} = restockPantryLots(pantry, shopping, () => true, selection, createId, now, {
+		keepMatchedLots: true,
+		targetStore
+	});
+	return { pantry: nextPantry, shopping: nextShopping, restockedCount, addedCount };
+}
+
+/** Move selected pantry items to a normalized category (trimmed, max 100 chars). */
+export function recategorizePantryItems(
+	pantry: Ingredient[],
+	selectedIds: Iterable<string>,
+	category: string
+): { pantry: Ingredient[]; updatedCount: number } {
+	const normalizedCategory = category.trim().slice(0, 100);
+	const selection = new Set(selectedIds);
+	if (!normalizedCategory || selection.size === 0) {
+		return { pantry: pantry.map((item) => ({ ...item })), updatedCount: 0 };
+	}
+	let updatedCount = 0;
+	const nextPantry = pantry.map((item) => {
+		if (!selection.has(item.id)) return { ...item };
+		const currentCategory = item.category.trim();
+		if (currentCategory === normalizedCategory && item.category === normalizedCategory) {
+			return { ...item };
+		}
+		updatedCount++;
+		return {
+			...promoteSampleIngredient(item),
+			category: normalizedCategory
+		};
+	});
+	return { pantry: nextPantry, updatedCount };
+}
+
+/** Mark selected pantry items in stock or out of stock while preserving restockQuantity baselines. */
+export function setPantryItemsStock(
+	pantry: Ingredient[],
+	selectedIds: Iterable<string>,
+	inStock: boolean,
+	now: Date = new Date()
+): { pantry: Ingredient[]; updatedCount: number } {
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const selection = new Set(selectedIds);
+	if (selection.size === 0) {
+		return { pantry: pantry.map((item) => ({ ...item })), updatedCount: 0 };
+	}
+	let updatedCount = 0;
+	const nextPantry = pantry.map((item) => {
+		if (!selection.has(item.id)) return { ...item };
+		const depleted = Number.isFinite(item.quantity) && item.quantity <= 0;
+		if (inStock ? !depleted : depleted) {
+			return { ...item };
+		}
+		const nextQuantity = inStock
+			? (resolvePantryRestockBaseline(
+					{
+						name: item.name,
+						quantity: 0,
+						unit: item.unit,
+						restockQuantity: item.restockQuantity
+					},
+					item
+				) ?? defaultRestockQuantity(item.unit))
+			: 0;
+		const restockQuantity = resolvePantryRestockBaseline(
+			{ name: item.name, quantity: nextQuantity, unit: item.unit },
+			item
+		);
+		const updated: Ingredient = {
+			...promoteSampleIngredient(item),
+			quantity: nextQuantity
+		};
+		if (inStock && nextQuantity > 0 && expiryStatus(item.expires, safeNow) === 'expired') {
+			delete updated.expires;
+		}
+		if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
+		else delete updated.restockQuantity;
+		updatedCount++;
+		return updated;
+	});
+	return { pantry: nextPantry, updatedCount };
+}
+
+/** Delete arbitrary selected pantry items. */
+export function deletePantryItems(
+	pantry: Ingredient[],
+	selectedIds: Iterable<string>
+): { pantry: Ingredient[]; deletedCount: number } {
+	const selection = new Set(selectedIds);
+	if (selection.size === 0) {
+		return { pantry: pantry.map((item) => ({ ...item })), deletedCount: 0 };
+	}
+	const nextPantry: Ingredient[] = [];
+	let deletedCount = 0;
+	for (const item of pantry) {
+		if (selection.has(item.id)) {
+			deletedCount++;
+			continue;
+		}
+		nextPantry.push({ ...item });
+	}
+	return { pantry: nextPantry, deletedCount };
+}
+
 function recipeForMeal(state: AppState, meal: Meal): Recipe | undefined {
 	if (!meal.recipeId) return undefined;
 	return state.recipes.find((recipe) => recipe.id === meal.recipeId);
@@ -4678,6 +5294,7 @@ function consumePantryDetailed(
 		const deducted = roundPantryQuantity(before.quantity - after.quantity);
 		if (Number.isFinite(deducted) && deducted > 0) {
 			const category = before.category.trim().slice(0, 100);
+			const location = canonicalizePantryLocation(before.location);
 			const expires = before.expires?.trim().slice(0, 50);
 			deductions.push({
 				pantryId: before.id,
@@ -4685,7 +5302,9 @@ function consumePantryDetailed(
 				quantity: deducted,
 				unit: before.unit,
 				...(category ? { category } : {}),
-				...(expires ? { expires } : {})
+				...(location ? { location } : {}),
+				...(expires ? { expires } : {}),
+				...(before.minQuantity !== undefined ? { minQuantity: before.minQuantity } : {})
 			});
 		}
 	}
@@ -5532,6 +6151,7 @@ export function creditPantryDeductions(
 		const clampedQty = roundPantryQuantity(Math.min(MAX_SHOPPING_QUANTITY, deduction.quantity));
 		if (!(clampedQty > 0)) continue;
 		const deductionCategory = deduction.category?.trim().slice(0, 100) || undefined;
+		const deductionLocation = canonicalizePantryLocation(deduction.location);
 		const deductionExpires = deduction.expires?.trim().slice(0, 50) || undefined;
 
 		const directLot = nextPantry.find((lot) => lot.id === deduction.pantryId);
@@ -5556,7 +6176,13 @@ export function creditPantryDeductions(
 						name: trimmedName,
 						unit: trimmedUnit
 					}),
+				...(deductionLocation !== undefined ? { location: deductionLocation } : {}),
 				...(deductionExpires !== undefined ? { expires: deductionExpires } : {}),
+				...(deduction.minQuantity !== undefined &&
+				Number.isFinite(deduction.minQuantity) &&
+				deduction.minQuantity > 0
+					? { minQuantity: Math.min(1_000_000, deduction.minQuantity) }
+					: {}),
 				restockQuantity: clampedQty
 			});
 			changed = true;
@@ -5587,7 +6213,13 @@ export function creditPantryDeductions(
 						name: trimmedName,
 						unit: trimmedUnit
 					}),
+				...(deductionLocation !== undefined ? { location: deductionLocation } : {}),
 				...(deductionExpires !== undefined ? { expires: deductionExpires } : {}),
+				...(deduction.minQuantity !== undefined &&
+				Number.isFinite(deduction.minQuantity) &&
+				deduction.minQuantity > 0
+					? { minQuantity: Math.min(1_000_000, deduction.minQuantity) }
+					: {}),
 				restockQuantity: clampedQty
 			});
 			changed = true;

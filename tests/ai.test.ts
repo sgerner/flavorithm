@@ -970,7 +970,7 @@ test('capture autodetects a standalone recipe URL and falls back to bounded read
 	assert.equal(result.recipe.provenance, 'web-import');
 });
 
-test('capture fallback preserves unknown named HTML entities in recipe text', async () => {
+test('capture fallback decodes culinary HTML entities and preserves unknown named HTML entities in recipe text', async () => {
 	let observedPrompt = '';
 	const pageHtml = `<main><h1>Cr&egrave;me pasta</h1>
 		<p>Ingredients: &frac12; cup flour and Cr&egrave;me fra&icirc;che.</p>
@@ -994,7 +994,7 @@ test('capture fallback preserves unknown named HTML entities in recipe text', as
 	);
 
 	assert.match(observedPrompt, /Cr&egrave;me pasta/);
-	assert.match(observedPrompt, /&frac12; cup flour/);
+	assert.match(observedPrompt, /½ cup flour/);
 	assert.match(observedPrompt, /Cr&egrave;me fra&icirc;che/);
 });
 

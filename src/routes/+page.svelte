@@ -257,6 +257,7 @@
 		countRemainingShoppingItems,
 		createShoppingAttributionIndex,
 		deleteMeal,
+		deletePantryItems,
 		reopenMeal,
 		restoreDeletedMeal,
 		restoreReopenedMeal,
@@ -273,10 +274,14 @@
 		formatShoppingExportText,
 		gatePantryIntake,
 		groupPantryByCategory,
+		groupPantryByLocation,
 		hasSampleData,
 		indexUsablePantry,
+		isPantryItemLowStock,
 		listPantryCategories,
+		listPantryLocations,
 		listShoppingSourceScopes,
+		listShoppingStores,
 		matchRecipePantry,
 		MAX_MEALS,
 		MAX_SHOPPING_RANGE_DAYS,
@@ -287,20 +292,26 @@
 		normalizePantryExpiryDate,
 		parseMealPlanScope,
 		normalizeShoppingItem,
+		normalizeShoppingStore,
 		normalizeStagedScanDraft,
 		recipeForEdit,
+		recategorizePantryItems,
 		reconcileShoppingList,
 		refreshMealPlanScopes,
 		refreshRecipeShopping,
 		resolvePlannerDefaultShoppingWindow,
 		resolveShoppingFilter,
 		resolveShoppingSourceFilter,
+		resolveShoppingStoreFilter,
 		restockDepletedPantryItems,
 		restockExpiredPantryItems,
+		restockLowStockPantryItems,
+		restockSelectedPantryItems,
 		restoreShoppingRow,
 		retireCheckedShoppingItems,
 		retireOtherMealPlanScopes,
 		revertShoppingItem,
+		setPantryItemsStock,
 		clearDayPlannedMeals,
 		clearWeekPlannedMeals,
 		saveEditedRecipe as upsertEditedRecipe,
@@ -314,6 +325,8 @@
 		sortShoppingItems,
 		stageScannedIngredients,
 		setShoppingItemChecked,
+		UNASSIGNED_SHOPPING_STORE,
+		UNASSIGNED_PANTRY_LOCATION_KEY,
 		upsertMeal,
 		validateShoppingDateRange,
 		weekStartForDate,
@@ -329,6 +342,7 @@
 	import {
 		adjustPantryItemQuantity,
 		applyPantryDraft,
+		buildPantryQuickUpdateMessage,
 		clearShoppingItemNote,
 		commitShoppingDraft,
 		commitShoppingNoteDraft,
@@ -1007,7 +1021,7 @@
 	function bindFilterTabsStrip(options: {
 		getContainer: () => HTMLDivElement | null;
 		getTargetKey: () => string | null;
-		datasetKey: 'filter' | 'category';
+		datasetKey: 'filter' | 'category' | 'location';
 		syncOverflow: () => void;
 		resetOverflow: () => void;
 	}) {
@@ -1866,6 +1880,8 @@
 		clearEditingShoppingState();
 		shoppingFilter = 'all';
 		shoppingSourceFilter = 'all';
+		shoppingStoreFilter = 'all';
+		shoppingQuickStore = '';
 		recentlyAddedShoppingIds = [];
 		trackedScopes = [];
 		trackedRecipeScopes = [];
@@ -2648,12 +2664,16 @@
 	let pantrySort = $state<PantrySort>('category');
 	let pantryQuery = $state('');
 	let pantryCategory = $state('all');
+	let pantryLocation = $state('all');
 	let collapsedPantryCategories = $state<Record<string, boolean>>({});
+	let collapsedPantryLocations = $state<Record<string, boolean>>({});
 	let pantryDraft = $state<PantryDraft | null>(null);
 	let pantryEditSubmitted = $state(false);
 	let pantryEditForm = $state<HTMLFormElement>();
 	let shoppingFilter = $state<ShoppingFilter>('all');
 	let shoppingSourceFilter = $state('all');
+	let shoppingStoreFilter = $state('all');
+	let shoppingQuickStore = $state('');
 	let shoppingQuery = $state('');
 	let shoppingSort = $state<ShoppingSort>('unpurchased-first');
 	let pinnedShoppingRow = $state<{ id: string; index: number } | null>(null);
@@ -2661,7 +2681,9 @@
 	$effect(() => {
 		const next = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
 		if (shoppingFilter !== next) shoppingFilter = next;
-		const nextSource = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
+		const nextStore = resolveShoppingStoreFilter(kitchen.shopping, shoppingStoreFilter);
+		if (shoppingStoreFilter !== nextStore) shoppingStoreFilter = nextStore;
+		const nextSource = resolveShoppingSourceFilter(storeScopedShoppingItems, shoppingSourceFilter);
 		if (shoppingSourceFilter !== nextSource) shoppingSourceFilter = nextSource;
 		if (kitchen.shopping.length === 0 && shoppingQuery) shoppingQuery = '';
 		if (recentlyAddedShoppingIds.length > 0) {
@@ -3544,6 +3566,43 @@
 	});
 	let selectingRecipes = $state(false);
 	let selectedBatchRecipeIds = $state<Record<string, boolean>>({});
+	let selectingPantry = $state(false);
+	let selectedPantryIds = $state<Record<string, boolean>>({});
+	let batchPantryCategoryMenuOpen = $state(false);
+	function closePantryCategoryMenu(restoreFocus = false) {
+		batchPantryCategoryMenuOpen = false;
+		if (restoreFocus) {
+			void tick().then(() => {
+				focusFirstMatching(['.batch-move-category-button'], activeFocusDoc());
+			});
+		}
+	}
+	function cancelPantrySelection(restoreFocus = false) {
+		selectingPantry = false;
+		batchPantryCategoryMenuOpen = false;
+		selectedPantryIds = {};
+		if (restoreFocus) {
+			void tick().then(() => {
+				focusFirstMatching(
+					['.pantry-summary [data-pantry-select-toggle]', '.pantry-summary button'],
+					activeFocusDoc()
+				);
+			});
+		}
+	}
+	$effect(() => {
+		if (page !== 'pantry') {
+			if (
+				selectingPantry ||
+				batchPantryCategoryMenuOpen ||
+				Object.keys(selectedPantryIds).length > 0
+			) {
+				selectingPantry = false;
+				batchPantryCategoryMenuOpen = false;
+				selectedPantryIds = {};
+			}
+		}
+	});
 	let batchTagMenuOpen = $state(false);
 	let batchTagQuery = $state('');
 	let batchTagDraftStates = $state<Record<string, BatchTagSelectionState>>({});
@@ -4095,20 +4154,30 @@
 			{
 				query: pantryQuery,
 				category: pantryCategory,
+				location: pantryLocation,
 				expiry: pantryFilter,
 				stock: pantryStock
 			},
 			currentCalendarNow()
 		)
 	);
-	let shouldGroupPantry = $derived(pantrySort === 'category' && pantryCategory === 'all');
-	let groupedPantry = $derived(shouldGroupPantry ? groupPantryByCategory(filteredPantry) : []);
+	let shouldGroupByCategory = $derived(pantrySort === 'category' && pantryCategory === 'all');
+	let shouldGroupByLocation = $derived(pantrySort === 'location' && pantryLocation === 'all');
+	let shouldGroupPantry = $derived(shouldGroupByCategory || shouldGroupByLocation);
+	let groupedPantry = $derived(
+		shouldGroupByCategory
+			? groupPantryByCategory(filteredPantry)
+			: shouldGroupByLocation
+				? groupPantryByLocation(filteredPantry)
+				: []
+	);
 	let visiblePantry = $derived(
 		shouldGroupPantry
 			? groupedPantry.flatMap((group) => group.items)
 			: sortPantryItems(filteredPantry, pantrySort)
 	);
 	let pantryCategories = $derived(listPantryCategories(kitchen.pantry, pantryCategory));
+	let pantryLocations = $derived(listPantryLocations(kitchen.pantry, pantryLocation));
 	function togglePantryCategorySection(key: string) {
 		if (collapsedPantryCategories[key]) {
 			const next = { ...collapsedPantryCategories };
@@ -4142,6 +4211,32 @@
 		syncOverflow: syncPantryCategoryOverflow,
 		resetOverflow: () => {
 			setPantryCategoryOverflow(measureFilterTabsOverflow(null));
+		}
+	});
+	let pantryLocationTabs = $state<HTMLDivElement | null>(null);
+	let pantryLocationOverflow = $state(measureFilterTabsOverflow(null));
+	function setPantryLocationOverflow(next: { left: boolean; right: boolean }) {
+		if (pantryLocationOverflow.left !== next.left || pantryLocationOverflow.right !== next.right) {
+			pantryLocationOverflow = next;
+		}
+	}
+	function syncPantryLocationOverflow() {
+		setPantryLocationOverflow(measureFilterTabsOverflow(pantryLocationTabs));
+	}
+	bindFilterTabsStrip({
+		getContainer: () => pantryLocationTabs,
+		getTargetKey: () => {
+			const currentPage = page;
+			const currentLocation = pantryLocation;
+			const locations = pantryLocations;
+			if (currentPage !== 'pantry') return null;
+			void locations.length;
+			return currentLocation.trim().toLowerCase() || 'all';
+		},
+		datasetKey: 'location',
+		syncOverflow: syncPantryLocationOverflow,
+		resetOverflow: () => {
+			setPantryLocationOverflow(measureFilterTabsOverflow(null));
 		}
 	});
 	$effect(() => {
@@ -4208,6 +4303,13 @@
 			delete next[savedCategoryKey];
 			collapsedPantryCategories = next;
 		}
+		const savedLocationKey =
+			savedItem?.location?.trim().toLowerCase() || UNASSIGNED_PANTRY_LOCATION_KEY;
+		if (savedLocationKey && collapsedPantryLocations[savedLocationKey]) {
+			const next = { ...collapsedPantryLocations };
+			delete next[savedLocationKey];
+			collapsedPantryLocations = next;
+		}
 		const retired = refreshActiveScopes(preEditMealScopes, preEditRecipeIds);
 		if (restoreFocus && !visiblePantry.length) announcePantryFilter();
 		notifyRetiredCustomized(retired);
@@ -4220,7 +4322,7 @@
 	}
 	async function applyPantryQuickUpdate(
 		item: AppState['pantry'][number],
-		updater: (pantry: AppState['pantry']) => AppState['pantry'],
+		updater: (pantry: AppState['pantry'], now: Date) => AppState['pantry'],
 		focusKind: PantryFocusKind
 	) {
 		if (!requireActiveHouseholdSession()) return;
@@ -4230,27 +4332,63 @@
 			pantryDraft = null;
 			pantryEditSubmitted = false;
 		}
-		const previousItem = kitchen.pantry.find((entry) => entry.id === item.id);
-		if (!previousItem) return;
 		const preEditMealScopes = activeMealPlanScopes(kitchen.shopping);
 		const preEditRecipeIds = activeRecipeScopeIds(kitchen.shopping, kitchen.recipes);
 		const previousIds = visiblePantry.map((entry) => entry.id);
-		const nextPantry = updater(kitchen.pantry);
-		const savedItem = nextPantry.find((entry) => entry.id === item.id);
-		if (savedItem === previousItem) return;
 		const now = currentCalendarNow();
-		kitchen.pantry = nextPantry;
-		if (savedItem) {
-			const added = addedNonExpiredPantryItem(previousItem, savedItem, now);
-			if (added) {
-				kitchen.shopping = retireCheckedShoppingItems(kitchen.shopping, [added], now, {
-					meals: kitchen.meals,
-					recipes: kitchen.recipes
-				});
+		const applied = applyPantryShoppingMutation({
+			refreshScopes: true,
+			extraScopes: preEditMealScopes,
+			extraRecipeIds: preEditRecipeIds,
+			mutate: (previous) => {
+				const previousItem = previous.pantry.find((entry) => entry.id === item.id);
+				if (!previousItem) return null;
+				const nextPantry = updater(previous.pantry, now);
+				const savedItem = nextPantry.find((entry) => entry.id === item.id);
+				if (!savedItem || savedItem === previousItem) return null;
+				const added = addedNonExpiredPantryItem(previousItem, savedItem, now);
+				const nextShopping = added
+					? retireCheckedShoppingItems(previous.shopping, [added], now, {
+							meals: previous.meals,
+							recipes: previous.recipes
+						})
+					: previous.shopping.map((entry) => ({ ...entry }));
+				const clearedExpiredDate = Boolean(previousItem.expires && !savedItem.expires);
+				const retiredCheckedShopping =
+					Boolean(added) &&
+					(nextShopping.length !== previous.shopping.length ||
+						nextShopping.some(
+							(entry, index) =>
+								entry.id !== previous.shopping[index]?.id ||
+								entry.quantity !== previous.shopping[index]?.quantity
+						));
+				const removedFromFilter =
+					previousIds.includes(item.id) &&
+					!filterPantryItems(
+						[savedItem],
+						{
+							query: pantryQuery,
+							category: pantryCategory,
+							location: pantryLocation,
+							expiry: pantryFilter,
+							stock: pantryStock
+						},
+						now
+					).length;
+				return {
+					pantry: nextPantry,
+					shopping: nextShopping,
+					message: buildPantryQuickUpdateMessage(
+						previousItem,
+						savedItem,
+						clearedExpiredDate,
+						retiredCheckedShopping,
+						removedFromFilter
+					)
+				};
 			}
-		}
-		const retired = refreshActiveScopes(preEditMealScopes, preEditRecipeIds);
-		notifyRetiredCustomized(retired);
+		});
+		if (!applied) return;
 		const survivingIds = visiblePantry.map((entry) => entry.id);
 		if (!survivingIds.length) announcePantryFilter();
 		const nextRowId = resolveNextSurvivingRowId(previousIds, item.id, survivingIds);
@@ -4259,14 +4397,14 @@
 	async function adjustPantryQuantity(item: AppState['pantry'][number], delta: number) {
 		await applyPantryQuickUpdate(
 			item,
-			(pantry) => adjustPantryItemQuantity(pantry, item.id, delta),
+			(pantry, now) => adjustPantryItemQuantity(pantry, item.id, delta, now),
 			delta < 0 ? 'dec' : 'inc'
 		);
 	}
 	async function togglePantryStock(item: AppState['pantry'][number]) {
 		await applyPantryQuickUpdate(
 			item,
-			(pantry) => togglePantryItemStock(pantry, item.id),
+			(pantry, now) => togglePantryItemStock(pantry, item.id, now),
 			'stock-toggle'
 		);
 	}
@@ -4306,10 +4444,12 @@
 	function resetPantryFilters() {
 		pantryQuery = '';
 		pantryCategory = 'all';
+		pantryLocation = 'all';
 		pantryFilter = 'all';
 		pantryStock = 'all';
 		pantrySort = 'category';
 		collapsedPantryCategories = {};
+		collapsedPantryLocations = {};
 	}
 	function currentRecipeStatus() {
 		const hasSavedRecipes = kitchen.recipes.some(
@@ -4323,7 +4463,9 @@
 	}
 	function currentPantryStatus() {
 		const hasSearchOrCategory =
-			pantryQuery.trim().length > 0 || pantryCategory.trim().toLowerCase() !== 'all';
+			pantryQuery.trim().length > 0 ||
+			pantryCategory.trim().toLowerCase() !== 'all' ||
+			pantryLocation.trim().toLowerCase() !== 'all';
 		return formatPantryStatus(
 			visiblePantry.length,
 			kitchen.pantry.length,
@@ -4337,20 +4479,35 @@
 	}
 	let remainingShoppingCount = $derived(countRemainingShoppingItems(kitchen.shopping));
 	let checkedCount = $derived(kitchen.shopping.length - remainingShoppingCount);
+	let shoppingStoreOptions = $derived(listShoppingStores(kitchen.shopping));
+	let activeShoppingStoreOption = $derived(
+		shoppingStoreOptions.find((option) => option.key === shoppingStoreFilter) ??
+			shoppingStoreOptions[0]
+	);
+	let storeScopedShoppingItems = $derived(
+		filterShoppingItems(kitchen.shopping, 'all', 'all', { storeFilter: shoppingStoreFilter })
+	);
 	let scopedShoppingItems = $derived(
-		filterShoppingItems(kitchen.shopping, 'all', shoppingSourceFilter)
+		filterShoppingItems(kitchen.shopping, 'all', shoppingSourceFilter, {
+			storeFilter: shoppingStoreFilter
+		})
 	);
 	let scopedRemainingCount = $derived(countRemainingShoppingItems(scopedShoppingItems));
 	let scopedCheckedCount = $derived(scopedShoppingItems.length - scopedRemainingCount);
 	function currentShoppingStatus(): string {
+		const storeLabel = shoppingStoreFilter !== 'all' ? activeShoppingStoreOption?.label : undefined;
 		const sourceLabel =
 			shoppingSourceFilter !== 'all' ? activeShoppingScopeOption?.shortLabel : undefined;
+		const combinedScope =
+			storeLabel && sourceLabel ? `${storeLabel} · ${sourceLabel}` : storeLabel || sourceLabel;
 		return formatShoppingStatus(
 			visibleShopping.length,
 			kitchen.shopping.length,
-			shoppingSourceFilter !== 'all' ? scopedCheckedCount : checkedCount,
+			shoppingSourceFilter !== 'all' || shoppingStoreFilter !== 'all'
+				? scopedCheckedCount
+				: checkedCount,
 			shoppingFilter,
-			sourceLabel,
+			combinedScope,
 			Boolean(shoppingQuery.trim())
 		);
 	}
@@ -4426,7 +4583,9 @@
 	function shoppingSourceLabel(sourceKey?: string): string {
 		return formatShoppingSourceLabel(sourceKey, recipesById);
 	}
-	let shoppingSourceOptions = $derived(listShoppingSourceScopes(kitchen.shopping, recipesById));
+	let shoppingSourceOptions = $derived(
+		listShoppingSourceScopes(storeScopedShoppingItems, recipesById)
+	);
 	let activeShoppingScopeOption = $derived(
 		shoppingSourceOptions.find((option) => option.key === shoppingSourceFilter) ??
 			shoppingSourceOptions[0]
@@ -4441,10 +4600,12 @@
 		sortShoppingItems(
 			filterShoppingItems(kitchen.shopping, shoppingFilter, shoppingSourceFilter, {
 				query: shoppingQuery,
+				storeFilter: shoppingStoreFilter,
 				recipesById,
 				meals: kitchen.meals,
 				attributionIndex: shoppingAttributionIndex,
-				pinnedIds: activeShoppingPinnedIds
+				pinnedIds: activeShoppingPinnedIds,
+				alwaysVisibleIds: recentlyAddedShoppingIds
 			}),
 			shoppingSort,
 			{ pinnedRow: pinnedShoppingRow }
@@ -4903,6 +5064,7 @@
 			}
 		}
 		shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
+		shoppingStoreFilter = resolveShoppingStoreFilter(kitchen.shopping, shoppingStoreFilter);
 		shoppingSourceFilter = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
 		if (kitchen.shopping.length === 0 && shoppingQuery) shoppingQuery = '';
 	}
@@ -4910,10 +5072,12 @@
 		mutate: (previous: AppState) => {
 			pantry: AppState['pantry'];
 			shopping: AppState['shopping'];
-			message: string;
+			message?: string;
 		} | null;
-		staleMessage: string;
+		staleMessage?: string;
 		refreshScopes?: boolean;
+		extraScopes?: Iterable<string>;
+		extraRecipeIds?: Iterable<string>;
 		afterApply?: () => void;
 		afterUndo?: () => void;
 	}): boolean {
@@ -4931,34 +5095,40 @@
 		if (!outcome) return false;
 		kitchen.pantry = outcome.pantry;
 		kitchen.shopping = outcome.shopping;
-		const retired = options.refreshScopes ? refreshActiveScopes() : 0;
+		const retired = options.refreshScopes
+			? refreshActiveScopes(options.extraScopes, options.extraRecipeIds)
+			: 0;
 		pruneEditingShoppingState();
-		const appliedPantry = JSON.stringify(kitchen.pantry);
-		const appliedShopping = JSON.stringify(kitchen.shopping);
-		const appliedDismissed = JSON.stringify(kitchen.dismissedShopping ?? null);
 		options.afterApply?.();
-		notify(`${outcome.message}${retiredCustomizedClause(retired)}`, () => {
-			if (
-				JSON.stringify(kitchen.pantry) === appliedPantry &&
-				JSON.stringify(kitchen.shopping) === appliedShopping &&
-				JSON.stringify(kitchen.dismissedShopping ?? null) === appliedDismissed
-			) {
-				kitchen.pantry = previousPantry;
-				kitchen.shopping = previousShopping;
-				setDismissedShopping(previousDismissed);
-				trackedScopes = previousTrackedScopes;
-				trackedRecipeScopes = previousTrackedRecipeScopes;
-				options.afterUndo?.();
-				pruneEditingShoppingState();
-			} else {
-				notify(options.staleMessage);
-			}
-		});
+		const toastMessage = outcome.message
+			? `${outcome.message}${retiredCustomizedClause(retired)}`
+			: retiredCustomizedMessage(retired);
+		if (toastMessage) {
+			const snapshot = () =>
+				JSON.stringify([kitchen.pantry, kitchen.shopping, kitchen.dismissedShopping ?? null]);
+			const appliedSnapshot = snapshot();
+			notify(toastMessage, () => {
+				if (snapshot() === appliedSnapshot) {
+					kitchen.pantry = previousPantry;
+					kitchen.shopping = previousShopping;
+					setDismissedShopping(previousDismissed);
+					trackedScopes = previousTrackedScopes;
+					trackedRecipeScopes = previousTrackedRecipeScopes;
+					options.afterUndo?.();
+					pruneEditingShoppingState();
+				} else {
+					notify(
+						options.staleMessage ??
+							'Your kitchen changed again. Review the current items before editing.'
+					);
+				}
+			});
+		}
 		return true;
 	}
 	async function startEditingShoppingItem(
 		item: AppState['shopping'][number],
-		field: 'name' | 'quantity' | 'unit' = 'quantity'
+		field: 'name' | 'quantity' | 'unit' | 'store' = 'quantity'
 	) {
 		if (!requireActiveHouseholdSession()) return;
 		capturePinnedShoppingRow(item.id);
@@ -5102,6 +5272,7 @@
 		const survivingIds = sortShoppingItems(
 			filterShoppingItems(kitchen.shopping, shoppingFilter, shoppingSourceFilter, {
 				query: shoppingQuery,
+				storeFilter: shoppingStoreFilter,
 				recipesById,
 				meals: kitchen.meals,
 				attributionIndex: shoppingAttributionIndex,
@@ -6060,6 +6231,7 @@
 			markKitchenClean();
 		}
 		shoppingFilter = resolveShoppingFilter(sanitized.shopping, shoppingFilter);
+		shoppingStoreFilter = resolveShoppingStoreFilter(sanitized.shopping, shoppingStoreFilter);
 		shoppingSourceFilter = resolveShoppingSourceFilter(sanitized.shopping, shoppingSourceFilter);
 	}
 	async function retrySync(
@@ -6396,6 +6568,7 @@
 				pantryDraft = null;
 				resetPantryFilters();
 				shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
+				shoppingStoreFilter = resolveShoppingStoreFilter(kitchen.shopping, shoppingStoreFilter);
 				shoppingSourceFilter = resolveShoppingSourceFilter(kitchen.shopping, shoppingSourceFilter);
 			},
 			onUndoRestore: (restored) => {
@@ -9869,11 +10042,14 @@
 			? ` · ${count} covered edited shopping ${count === 1 ? 'item' : 'items'} cleared`
 			: '';
 	}
+	function retiredCustomizedMessage(count: number) {
+		return count > 0
+			? `${count} edited shopping ${count === 1 ? 'item was' : 'items were'} cleared because ${count === 1 ? 'it is' : 'they are'} now covered.`
+			: '';
+	}
 	function notifyRetiredCustomized(count: number) {
-		if (count <= 0) return;
-		notify(
-			`${count} edited shopping ${count === 1 ? 'item was' : 'items were'} cleared because ${count === 1 ? 'it is' : 'they are'} now covered.`
-		);
+		const message = retiredCustomizedMessage(count);
+		if (message) notify(message);
 	}
 	function refreshSingleRecipeScope(recipeId: string): number {
 		if (!recipeId || !recipesById.has(recipeId)) {
@@ -10068,40 +10244,52 @@
 			`Deleted ${deletedCount} ${deletedCount === 1 ? 'recipe' : 'recipes'}, along with ${impactedMealCount} planned meal${impactedMealCount === 1 ? '' : 's'}.`
 		);
 	}
+	function commitHiddenShoppingEdits(nextSource: string, nextStore: string) {
+		const isVisible = (id: string) =>
+			filterShoppingItems(kitchen.shopping, shoppingFilter, nextSource, {
+				query: shoppingQuery,
+				storeFilter: nextStore,
+				recipesById,
+				meals: kitchen.meals,
+				attributionIndex: shoppingAttributionIndex,
+				pinnedIds: [id]
+			}).some((entry) => entry.id === id);
+		if (editingShoppingId && !isVisible(editingShoppingId)) {
+			const active = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
+			if (active) applyShoppingEdit(active);
+			clearEditingShoppingState();
+		}
+		if (editingShoppingNoteId && !isVisible(editingShoppingNoteId)) {
+			const activeNote = kitchen.shopping.find((entry) => entry.id === editingShoppingNoteId);
+			if (activeNote) applyShoppingNoteEdit(activeNote);
+			clearEditingShoppingNoteState();
+		}
+	}
 	function selectShoppingSourceFilter(nextSource: string) {
-		const resolved = resolveShoppingSourceFilter(kitchen.shopping, nextSource);
-		if (editingShoppingId) {
-			const stillVisible = filterShoppingItems(kitchen.shopping, shoppingFilter, resolved, {
-				query: shoppingQuery,
-				recipesById,
-				meals: kitchen.meals,
-				attributionIndex: shoppingAttributionIndex,
-				pinnedIds: [editingShoppingId]
-			}).some((entry) => entry.id === editingShoppingId);
-			if (!stillVisible) {
-				const active = kitchen.shopping.find((entry) => entry.id === editingShoppingId);
-				if (active) applyShoppingEdit(active);
-				clearEditingShoppingState();
-			}
-		}
-		if (editingShoppingNoteId) {
-			const stillVisible = filterShoppingItems(kitchen.shopping, shoppingFilter, resolved, {
-				query: shoppingQuery,
-				recipesById,
-				meals: kitchen.meals,
-				attributionIndex: shoppingAttributionIndex,
-				pinnedIds: [editingShoppingNoteId]
-			}).some((entry) => entry.id === editingShoppingNoteId);
-			if (!stillVisible) {
-				const activeNote = kitchen.shopping.find((entry) => entry.id === editingShoppingNoteId);
-				if (activeNote) applyShoppingNoteEdit(activeNote);
-				clearEditingShoppingNoteState();
-			}
-		}
+		const resolved = resolveShoppingSourceFilter(storeScopedShoppingItems, nextSource);
+		commitHiddenShoppingEdits(resolved, shoppingStoreFilter);
 		if (resolved !== shoppingSourceFilter && recentlyAddedShoppingIds.length > 0) {
 			recentlyAddedShoppingIds = [];
 		}
 		shoppingSourceFilter = resolved;
+		announceShoppingFilter();
+	}
+	function selectShoppingStoreFilter(nextStore: string) {
+		const resolved = resolveShoppingStoreFilter(kitchen.shopping, nextStore);
+		const nextStoreItems = filterShoppingItems(kitchen.shopping, 'all', 'all', {
+			storeFilter: resolved
+		});
+		const nextSource = resolveShoppingSourceFilter(nextStoreItems, shoppingSourceFilter);
+		commitHiddenShoppingEdits(nextSource, resolved);
+		if (resolved !== shoppingStoreFilter && recentlyAddedShoppingIds.length > 0) {
+			recentlyAddedShoppingIds = [];
+		}
+		shoppingStoreFilter = resolved;
+		shoppingSourceFilter = nextSource;
+		shoppingQuickStore =
+			resolved === 'all' || resolved === UNASSIGNED_SHOPPING_STORE
+				? ''
+				: (shoppingStoreOptions.find((option) => option.key === resolved)?.label ?? '');
 		announceShoppingFilter();
 	}
 	function clearActiveShoppingScope() {
@@ -10187,7 +10375,10 @@
 			return;
 		}
 		const available = 1_000 - kitchen.shopping.length;
-		const accepted = additions.slice(0, available);
+		const normalizedQuickStore = normalizeShoppingStore(shoppingQuickStore);
+		const accepted = additions
+			.slice(0, available)
+			.map((item) => (normalizedQuickStore ? { ...item, store: normalizedQuickStore } : item));
 		const firstCheckedIndex = kitchen.shopping.findIndex((item) => item.checked);
 		if (firstCheckedIndex === -1) {
 			kitchen.shopping.push(...accepted);
@@ -10197,6 +10388,7 @@
 		const visibleAcceptedIds = new Set(
 			filterShoppingItems(accepted, shoppingFilter, shoppingSourceFilter, {
 				query: shoppingQuery,
+				storeFilter: shoppingStoreFilter,
 				recipesById,
 				meals: kitchen.meals,
 				attributionIndex: shoppingAttributionIndex
@@ -10216,10 +10408,13 @@
 				shoppingSourceFilter !== 'all'
 					? activeShoppingScopeOption?.shortLabel || shoppingSourceLabel(shoppingSourceFilter)
 					: undefined;
+			const storeLabel =
+				shoppingStoreFilter !== 'all' ? activeShoppingStoreOption?.label : undefined;
 			notify(
 				formatPinnedQuickAddNotice(hiddenAccepted, {
 					query: shoppingQuery,
 					sourceLabel,
+					storeLabel,
 					capped
 				})
 			);
@@ -11535,8 +11730,7 @@
 						? `${result.addedCount} depleted item${result.addedCount === 1 ? '' : 's'} added to your shopping list.`
 						: 'Depleted items are already on your shopping list.';
 				return { pantry: result.pantry, shopping: result.shopping, message };
-			},
-			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+			}
 		});
 		if (!applied) return;
 		if (page === 'pantry') {
@@ -11587,13 +11781,77 @@
 						? `Discarded ${result.restockedCount} expired item${result.restockedCount === 1 ? '' : 's'} and added ${result.addedCount} to your shopping list.`
 						: `Discarded ${result.restockedCount} expired item${result.restockedCount === 1 ? '' : 's'}; already covered.`;
 				return { pantry: result.pantry, shopping: result.shopping, message };
-			},
-			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+			}
 		});
 		if (!applied) return;
 		if (page === 'pantry') {
 			const survivingIds = visiblePantry.map((entry) => entry.id);
 			if (!survivingIds.length) announcePantryFilter();
+			const nextRowId = resolveNextSurvivingRowId(previousVisibleIds, targetId, survivingIds);
+			await tick();
+			const doc = activeFocusDoc();
+			if (selectedIds?.length || hasLostFocus(doc)) {
+				focusFirstMatching(pantryFocusSelectors(nextRowId, 'restock'), doc);
+			}
+		}
+	}
+	async function restockLowStockPantryItemsHandler(selectedIds?: string[]) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		const now = currentCalendarNow();
+		const previousVisibleIds = page === 'pantry' ? visiblePantry.map((entry) => entry.id) : [];
+		const targetId =
+			selectedIds?.[0] ??
+			kitchen.pantry.find(
+				(item) => previousVisibleIds.includes(item.id) && isPantryItemLowStock(item, now)
+			)?.id ??
+			'';
+		const applied = applyPantryShoppingMutation({
+			mutate: (previous) => {
+				const result = restockLowStockPantryItems(
+					previous.pantry,
+					previous.shopping,
+					selectedIds,
+					undefined,
+					now
+				);
+				if (!result.restockedCount) return null;
+				const singleName =
+					selectedIds?.length === 1
+						? previous.pantry.find((item) => item.id === selectedIds[0])?.name
+						: undefined;
+				const message = singleName
+					? result.addedCount
+						? `${singleName} added to your shopping list.`
+						: result.updatedCount
+							? `Updated ${singleName} on your shopping list.`
+							: `${singleName} is already on your shopping list.`
+					: result.addedCount && result.updatedCount
+						? `Added ${result.addedCount} and updated ${result.updatedCount} low-stock item${result.updatedCount === 1 ? '' : 's'} on your shopping list.`
+						: result.addedCount
+							? `${result.addedCount} low-stock item${result.addedCount === 1 ? '' : 's'} added to your shopping list.`
+							: result.updatedCount
+								? `Updated ${result.updatedCount} low-stock item${result.updatedCount === 1 ? '' : 's'} on your shopping list.`
+								: 'Low-stock items are already covered on your shopping list.';
+				return { pantry: result.pantry, shopping: result.shopping, message };
+			},
+			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+		});
+		if (!applied) return;
+		if (page === 'pantry') {
+			const survivingIds = sortPantryItems(
+				filterPantryItems(
+					kitchen.pantry,
+					{
+						query: pantryQuery,
+						category: pantryCategory,
+						expiry: pantryFilter,
+						stock: pantryStock
+					},
+					now
+				),
+				pantrySort
+			).map((entry) => entry.id);
 			const nextRowId = resolveNextSurvivingRowId(previousVisibleIds, targetId, survivingIds);
 			await tick();
 			const doc = activeFocusDoc();
@@ -11630,8 +11888,7 @@
 					? `Discarded expired ${singleName}.`
 					: `Discarded ${result.discardedCount} expired item${result.discardedCount === 1 ? '' : 's'}.`;
 				return { pantry: result.pantry, shopping: previous.shopping, message };
-			},
-			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+			}
 		});
 		if (!applied) return;
 		if (page === 'pantry') {
@@ -11643,6 +11900,111 @@
 			if (selectedIds?.length || hasLostFocus(doc)) {
 				focusFirstMatching(pantryFocusSelectors(nextRowId, 'edit'), doc);
 			}
+		}
+	}
+	async function batchRestockPantryItems(selectedIds: string[]) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		if (!selectedIds.length) return;
+		const now = currentCalendarNow();
+		const targetStore =
+			shoppingStoreFilter === 'all'
+				? undefined
+				: shoppingStoreFilter === UNASSIGNED_SHOPPING_STORE
+					? UNASSIGNED_SHOPPING_STORE
+					: shoppingStoreOptions.find((option) => option.key === shoppingStoreFilter)?.label;
+		applyPantryShoppingMutation({
+			mutate: (previous) => {
+				const result = restockSelectedPantryItems(
+					previous.pantry,
+					previous.shopping,
+					selectedIds,
+					undefined,
+					now,
+					targetStore
+				);
+				if (!result.restockedCount) return null;
+				const message = result.addedCount
+					? `Added ${result.addedCount} pantry item${result.addedCount === 1 ? '' : 's'} to your shopping list.`
+					: result.restockedCount === 1
+						? 'Selected pantry item is already on your shopping list.'
+						: 'Selected pantry items are already on your shopping list.';
+				return { pantry: result.pantry, shopping: result.shopping, message };
+			},
+			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+		});
+	}
+	async function batchRecategorizePantryItems(selectedIds: string[], category: string) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		const normalized = category.trim().slice(0, 100);
+		if (!selectedIds.length || !normalized) return;
+		const applied = applyPantryShoppingMutation({
+			mutate: (previous) => {
+				const result = recategorizePantryItems(previous.pantry, selectedIds, normalized);
+				if (!result.updatedCount) return null;
+				const message = `Moved ${result.updatedCount} pantry item${result.updatedCount === 1 ? '' : 's'} to ${normalized}.`;
+				return { pantry: result.pantry, shopping: previous.shopping, message };
+			},
+			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+		});
+		if (!applied) return;
+		const targetKey = normalized.toLowerCase();
+		if (collapsedPantryCategories[targetKey]) {
+			const next = { ...collapsedPantryCategories };
+			delete next[targetKey];
+			collapsedPantryCategories = next;
+		}
+	}
+	async function batchSetPantryItemsStock(selectedIds: string[], inStock: boolean) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		if (!selectedIds.length) return;
+		const now = currentCalendarNow();
+		applyPantryShoppingMutation({
+			refreshScopes: true,
+			mutate: (previous) => {
+				const result = setPantryItemsStock(previous.pantry, selectedIds, inStock, now);
+				if (!result.updatedCount) return null;
+				const message = `Marked ${result.updatedCount} pantry item${result.updatedCount === 1 ? '' : 's'} ${inStock ? 'in stock' : 'out of stock'}.`;
+				return { pantry: result.pantry, shopping: previous.shopping, message };
+			},
+			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+		});
+	}
+	async function batchDeletePantryItems(selectedIds: string[]) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		if (!selectedIds.length) return;
+		const previousVisibleIds = page === 'pantry' ? visiblePantry.map((entry) => entry.id) : [];
+		const selectedSet = new Set(selectedIds);
+		const targetId = previousVisibleIds.find((id) => selectedSet.has(id)) ?? selectedIds[0] ?? '';
+		const applied = applyPantryShoppingMutation({
+			refreshScopes: true,
+			mutate: (previous) => {
+				const result = deletePantryItems(previous.pantry, selectedIds);
+				if (!result.deletedCount) return null;
+				const message = `Removed ${result.deletedCount} pantry item${result.deletedCount === 1 ? '' : 's'}.`;
+				return { pantry: result.pantry, shopping: previous.shopping, message };
+			},
+			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+		});
+		if (!applied) return;
+		const nextSelected: Record<string, boolean> = {};
+		for (const id of Object.keys(selectedPantryIds)) {
+			if (!selectedSet.has(id) && selectedPantryIds[id]) nextSelected[id] = true;
+		}
+		selectedPantryIds = nextSelected;
+		batchPantryCategoryMenuOpen = false;
+		if (page === 'pantry') {
+			const survivingIds = visiblePantry.map((entry) => entry.id);
+			if (!survivingIds.length) announcePantryFilter();
+			const nextRowId = resolveNextSurvivingRowId(previousVisibleIds, targetId, survivingIds);
+			await tick();
+			focusFirstMatching(
+				pantryFocusSelectors(nextRowId, selectingPantry ? 'select' : 'edit'),
+				activeFocusDoc()
+			);
 		}
 	}
 	function useFirstIngredients(items: AppState['pantry']) {
@@ -12739,6 +13101,12 @@
 		} else if (page === 'saved' && selectingRecipes && !activeToast?.undo) {
 			e.preventDefault?.();
 			cancelBatchRecipeSelection(true);
+		} else if (page === 'pantry' && batchPantryCategoryMenuOpen) {
+			e.preventDefault?.();
+			closePantryCategoryMenu(true);
+		} else if (page === 'pantry' && selectingPantry && !activeToast?.undo) {
+			e.preventDefault?.();
+			cancelPantrySelection(true);
 		} else if (
 			activeToast?.undo &&
 			!(
@@ -13884,6 +14252,7 @@
 		replaceKitchen(structuredClone(prepared.state));
 		resetPantryFilters();
 		shoppingFilter = resolveShoppingFilter(prepared.state.shopping, shoppingFilter);
+		shoppingStoreFilter = resolveShoppingStoreFilter(prepared.state.shopping, shoppingStoreFilter);
 		shoppingSourceFilter = resolveShoppingSourceFilter(
 			prepared.state.shopping,
 			shoppingSourceFilter
@@ -13927,6 +14296,7 @@
 			replaceKitchen(reverted);
 			resetPantryFilters();
 			shoppingFilter = resolveShoppingFilter(reverted.shopping, shoppingFilter);
+			shoppingStoreFilter = resolveShoppingStoreFilter(reverted.shopping, shoppingStoreFilter);
 			shoppingSourceFilter = resolveShoppingSourceFilter(reverted.shopping, shoppingSourceFilter);
 			if (mode === 'replace') {
 				snapshotSettingsInitialState();
@@ -14368,8 +14738,12 @@
 			meals: kitchen.meals,
 			attributionIndex: shoppingAttributionIndex
 		});
+		const shareTitle =
+			shoppingStoreFilter !== 'all' && activeShoppingStoreOption
+				? `Shopping list — ${activeShoppingStoreOption.label}`
+				: 'Shopping list';
 		const outcome = await sharePlainText(
-			{ title: 'Shopping list', text, filename: 'flavorithm-shopping.txt' },
+			{ title: shareTitle, text, filename: 'flavorithm-shopping.txt' },
 			{ navigator: typeof navigator !== 'undefined' ? navigator : undefined, download }
 		);
 		if (outcome === 'copied') notify('Shopping list copied.');
@@ -16249,24 +16623,38 @@
 						bind:pantrySort
 						bind:pantryQuery
 						bind:pantryCategory
+						bind:pantryLocation
 						bind:collapsedPantryCategories
+						bind:collapsedPantryLocations
 						bind:pantryCategoryTabs
 						bind:pantryCategoryOverflow
+						bind:selectingPantry
+						bind:selectedPantryIds
+						bind:batchPantryCategoryMenuOpen
+						bind:pantryLocationTabs
+						bind:pantryLocationOverflow
 						{filteredPantry}
 						{groupedPantry}
 						{visiblePantry}
 						{pantryCategories}
+						{pantryLocations}
 						{hasSampleRecords}
 						{scanBusy}
 						{busy}
 						{voiceBusy}
 						now={currentCalendarNow()}
 						onSyncCategoryOverflow={syncPantryCategoryOverflow}
+						onSyncLocationOverflow={syncPantryLocationOverflow}
 						onAnnounceFilter={announcePantryFilter}
 						onAddIngredients={() => openModal('pantry')}
 						onRestock={restockPantryItems}
+						onRestockLowStock={restockLowStockPantryItemsHandler}
 						onRestockExpired={restockExpiredPantryItemsHandler}
 						onDiscardExpired={discardExpiredPantryItemsHandler}
+						onBatchRestock={batchRestockPantryItems}
+						onBatchRecategorize={batchRecategorizePantryItems}
+						onBatchSetStock={batchSetPantryItemsStock}
+						onBatchDelete={batchDeletePantryItems}
 						onRemoveItem={removePantryItem}
 						onClearDepleted={clearDepletedPantryItems}
 						onResetFilters={resetPantryFilters}
@@ -17132,8 +17520,12 @@
 						bind:editingShoppingNoteDraft
 						bind:editingShoppingNoteSnapshot
 						bind:shoppingSourceFilter
+						bind:shoppingStoreFilter
+						bind:quickAddStore={shoppingQuickStore}
 						sourceOptions={shoppingSourceOptions}
 						activeSourceOption={activeShoppingScopeOption}
+						storeOptions={shoppingStoreOptions}
+						activeStoreOption={activeShoppingStoreOption}
 						rowLabels={shoppingRowLabelMap}
 						{visibleShoppingRows}
 						{scopedShoppingItems}
@@ -17163,6 +17555,7 @@
 						onClearNote={clearEditingShoppingNote}
 						onCancelEditNote={cancelEditingShoppingNote}
 						onSelectSource={selectShoppingSourceFilter}
+						onSelectStore={selectShoppingStoreFilter}
 						onClearScope={clearActiveShoppingScope}
 						onOpenAttributionRecipe={openShoppingAttributionRecipe}
 						scopeBar={mealPlanScopeBar}

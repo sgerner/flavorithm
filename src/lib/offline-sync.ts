@@ -3016,7 +3016,9 @@ type MealPantryDeductionDelta = {
 	name: string;
 	unit: string;
 	category?: string;
+	location?: string;
 	expires?: string;
+	minQuantity?: number;
 	baseQuantity: number;
 	targetQuantity: number;
 	delta: number;
@@ -3087,7 +3089,11 @@ function computeMealPantryDeductionDeltas(
 					name: primaryBase.name,
 					unit: primaryBase.unit,
 					...(primaryBase.category !== undefined ? { category: primaryBase.category } : {}),
+					...(primaryBase.location !== undefined ? { location: primaryBase.location } : {}),
 					...(primaryBase.expires !== undefined ? { expires: primaryBase.expires } : {}),
+					...(primaryBase.minQuantity !== undefined
+						? { minQuantity: primaryBase.minQuantity }
+						: {}),
 					baseQuantity: baseQty,
 					targetQuantity: 0,
 					delta: -baseQty
@@ -3099,7 +3105,11 @@ function computeMealPantryDeductionDeltas(
 					name: primaryTarget.name,
 					unit: primaryTarget.unit,
 					...(primaryTarget.category !== undefined ? { category: primaryTarget.category } : {}),
+					...(primaryTarget.location !== undefined ? { location: primaryTarget.location } : {}),
 					...(primaryTarget.expires !== undefined ? { expires: primaryTarget.expires } : {}),
+					...(primaryTarget.minQuantity !== undefined
+						? { minQuantity: primaryTarget.minQuantity }
+						: {}),
 					baseQuantity: 0,
 					targetQuantity: targetQty,
 					delta: targetQty
@@ -3126,7 +3136,9 @@ function computeMealPantryDeductionDeltas(
 			name: ref.name,
 			unit: ref.unit,
 			...(ref.category !== undefined ? { category: ref.category } : {}),
+			...(ref.location !== undefined ? { location: ref.location } : {}),
 			...(ref.expires !== undefined ? { expires: ref.expires } : {}),
+			...(ref.minQuantity !== undefined ? { minQuantity: ref.minQuantity } : {}),
 			baseQuantity,
 			targetQuantity,
 			delta
@@ -3951,7 +3963,9 @@ function reconcileMealPantryDeductions(
 						quantity: creditQty,
 						unit: entry.unit,
 						...(entry.category !== undefined ? { category: entry.category } : {}),
-						...(entry.expires !== undefined ? { expires: entry.expires } : {})
+						...(entry.location !== undefined ? { location: entry.location } : {}),
+						...(entry.expires !== undefined ? { expires: entry.expires } : {}),
+						...(entry.minQuantity !== undefined ? { minQuantity: entry.minQuantity } : {})
 					}
 				]);
 				if (credited !== resultPantry) {
@@ -3965,7 +3979,10 @@ function reconcileMealPantryDeductions(
 						normalizeDeductionName(creditingPost.name) === normalizeDeductionName(recreated.name)
 					) {
 						if (creditingPost.category) recreated.category = creditingPost.category;
+						if (creditingPost.location !== undefined) recreated.location = creditingPost.location;
 						if (creditingPost.expires !== undefined) recreated.expires = creditingPost.expires;
+						if (creditingPost.minQuantity !== undefined)
+							recreated.minQuantity = creditingPost.minQuantity;
 					}
 				}
 			} else if (
@@ -4015,7 +4032,9 @@ function reconcileMealPantryDeductions(
 				quantity: entry.delta,
 				unit: entry.unit,
 				...(entry.category !== undefined ? { category: entry.category } : {}),
-				...(entry.expires !== undefined ? { expires: entry.expires } : {})
+				...(entry.location !== undefined ? { location: entry.location } : {}),
+				...(entry.expires !== undefined ? { expires: entry.expires } : {}),
+				...(entry.minQuantity !== undefined ? { minQuantity: entry.minQuantity } : {})
 			});
 			if (entry.baseQuantity > 0) {
 				let perMealBase = baseDeductionsByMealAndLot.get(meal.id);
@@ -4029,7 +4048,9 @@ function reconcileMealPantryDeductions(
 					quantity: entry.baseQuantity,
 					unit: entry.unit,
 					...(entry.category !== undefined ? { category: entry.category } : {}),
-					...(entry.expires !== undefined ? { expires: entry.expires } : {})
+					...(entry.location !== undefined ? { location: entry.location } : {}),
+					...(entry.expires !== undefined ? { expires: entry.expires } : {}),
+					...(entry.minQuantity !== undefined ? { minQuantity: entry.minQuantity } : {})
 				});
 			}
 			if (!seenPantryIds.has(entry.pantryId)) {

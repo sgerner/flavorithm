@@ -204,6 +204,7 @@ const pantry = z.object({
 	category: z.string().trim().min(1).max(100),
 	expires: z.union([date, z.literal('')]).optional(),
 	sample: z.boolean().optional(),
+	minQuantity: z.number().positive().max(1000000).optional(),
 	restockQuantity: z.number().positive().max(1000000).optional()
 });
 const meal = z
@@ -566,12 +567,42 @@ export function resolvePantryUpsertTargetId(
 	return findPantryMergeDestination(pantryItems, item.name, item.unit)?.id ?? item.id;
 }
 
+function convertPantryMinQuantity(
+	minQuantity: number,
+	fromUnit: string,
+	toUnit: string
+): number | undefined {
+	if (!Number.isFinite(minQuantity) || minQuantity <= 0) return undefined;
+	if (fromUnit.trim() === toUnit.trim()) {
+		return Math.min(1_000_000, Math.round(minQuantity * 1_000_000) / 1_000_000);
+	}
+	const converted = convertCompatibleQuantity(minQuantity, fromUnit, toUnit);
+	if (converted !== undefined && Number.isFinite(converted) && converted > 0) {
+		const clamped = Math.min(1_000_000, Math.round(converted * 1_000_000) / 1_000_000);
+		return clamped > 0 ? clamped : undefined;
+	}
+	return undefined;
+}
+
+function applyExplicitMinQuantityToDestination(
+	items: Ingredient[],
+	destination: Ingredient,
+	item: Ingredient
+): Ingredient[] {
+	if (item.minQuantity === undefined) return items;
+	const converted = convertPantryMinQuantity(item.minQuantity, item.unit, destination.unit);
+	if (converted === undefined) return items;
+	return items.map((entry) =>
+		entry.id === destination.id ? { ...entry, minQuantity: converted } : entry
+	);
+}
+
 export function upsertPantryItem(pantryItems: Ingredient[], item: Ingredient): Ingredient[] {
 	if (pantryItems.some((value) => value.id === item.id)) return upsert(pantryItems, item);
 	if (item.expires?.trim() || !item.unit.trim()) return [...pantryItems, item];
 	const destination = findPantryMergeDestination(pantryItems, item.name, item.unit);
 	if (item.quantity === 0) {
-		if (destination) return pantryItems;
+		if (destination) return applyExplicitMinQuantityToDestination(pantryItems, destination, item);
 		return [...pantryItems, item];
 	}
 	const createdItem = {
@@ -582,9 +613,17 @@ export function upsertPantryItem(pantryItems: Ingredient[], item: Ingredient): I
 		checked: true,
 		category: item.category
 	};
-	const withExplicitExpires = (items: Ingredient[]) =>
-		item.expires !== undefined
-			? items.map((entry) => (entry.id === item.id ? { ...entry, expires: item.expires } : entry))
+	const withExplicitFields = (items: Ingredient[]) =>
+		item.expires !== undefined || item.minQuantity !== undefined
+			? items.map((entry) =>
+					entry.id === item.id
+						? {
+								...entry,
+								...(item.expires !== undefined ? { expires: item.expires } : {}),
+								...(item.minQuantity !== undefined ? { minQuantity: item.minQuantity } : {})
+							}
+						: entry
+				)
 			: items;
 	if (destination) {
 		const unit = unitInfo(item.unit);
@@ -596,15 +635,19 @@ export function upsertPantryItem(pantryItems: Ingredient[], item: Ingredient): I
 		if (merged > 1_000_000) {
 			throw new Error('This proposal exceeds the kitchen storage limit. Please make room first.');
 		}
-		return transferPurchasedItemsToPantry(pantryItems, [createdItem], () => item.id);
+		return applyExplicitMinQuantityToDestination(
+			transferPurchasedItemsToPantry(pantryItems, [createdItem], () => item.id),
+			destination,
+			item
+		);
 	}
 	if (pantryItems.length >= 1_000) {
 		return [
 			...pantryItems,
-			...withExplicitExpires(transferPurchasedItemsToPantry([], [createdItem], () => item.id))
+			...withExplicitFields(transferPurchasedItemsToPantry([], [createdItem], () => item.id))
 		];
 	}
-	return withExplicitExpires(
+	return withExplicitFields(
 		transferPurchasedItemsToPantry(pantryItems, [createdItem], () => item.id)
 	);
 }
@@ -1029,9 +1072,24 @@ export function applyButlerCommands(
 				const previousById = state.pantry.find((item) => item.id === command.item.id);
 				const rawPromoted = promoteSampleIngredient(command.item);
 				const restockQuantity = resolvePantryRestockBaseline(rawPromoted, previousById);
-				const { restockQuantity: _prevRestock, ...promotedBase } = rawPromoted;
+				const {
+					restockQuantity: _prevRestock,
+					minQuantity: rawMinQuantity,
+					...promotedBase
+				} = rawPromoted;
+				const minQuantity =
+					rawMinQuantity !== undefined
+						? rawMinQuantity
+						: previousById?.minQuantity !== undefined
+							? (convertPantryMinQuantity(
+									previousById.minQuantity,
+									previousById.unit,
+									promotedBase.unit
+								) ?? previousById.minQuantity)
+							: undefined;
 				const promoted: Ingredient = {
 					...promotedBase,
+					...(minQuantity !== undefined ? { minQuantity } : {}),
 					...(restockQuantity !== undefined ? { restockQuantity } : {})
 				};
 				const added = addedNonExpiredPantryItem(previousById, promoted, safeNow);
