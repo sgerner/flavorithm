@@ -46,15 +46,19 @@ broken `sha-<commit>` tag. Once verified, `publish` authenticates with
 `--password-stdin`, logs out of `ghcr.io` on `EXIT`, retries transient
 `docker login ghcr.io` and `docker push` errors up to three times with bounded
 exponential backoff, and fails immediately on permanent `401`, `403`, or
-`denied` errors. Job conditionals skip the gate runner on failed, fork,
-pull-request, scheduled, and manual CI or Security `workflow_run` events, so
-non-push CI and Security runs cannot trigger publication. To recover a missed
+`denied` errors. Top-level concurrency routes ineligible runs (failed, fork,
+pull-request, scheduled, manual CI or Security `workflow_run` events, and
+non-`main` or empty-SHA dispatches) into isolated per-run concurrency groups so
+skipped runs cannot cancel or evict queued `main` releases, and job conditionals
+skip the gate runner on those events as defense in depth so non-push CI and
+Security runs cannot trigger publication. To recover a missed
 `main` release, `Publish container` can be dispatched manually on `main` with a
 full 40-character `commit_sha`; the gate verifies that the commit is on `main`
 (`identical` or `behind`), has passing CI and Security `push` runs on `main`,
 and does not already exist in GHCR before exporting the verified SHA to
-`publish`. Per-commit concurrency and commit tags avoid duplicate pushes or a
-delayed run overwriting a newer release tag. The workflow uses the built-in
+`publish`. Per-commit concurrency for qualifying runs and commit tags avoid
+duplicate pushes or a delayed run overwriting a newer release tag. The workflow
+uses the built-in
 GITHUB_TOKEN, so no registry password needs to be configured. Package visibility
 and access are controlled separately in GitHub Packages; publishing does not
 make a package public.
