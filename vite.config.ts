@@ -25,6 +25,11 @@ const DYNAMIC_IMPORT_WARNING_IGNORE_MESSAGES = ['Unsupported expression', 'stati
 type BuildConfigWithRolldown = {
 	rolldownOptions?: {
 		onwarn?: BundlerOnWarn;
+		output?: {
+			codeSplitting?: {
+				groups?: Array<{ name: string; test: RegExp | string; priority?: number }>;
+			};
+		};
 	};
 };
 
@@ -125,21 +130,23 @@ export default defineConfig(({ command }) => ({
 		}),
 		failOnBundlerWarnings(command)
 	],
-	build: { chunkSizeWarningLimit: 600 },
-	environments: {
-		client: {
-			build: {
-				rolldownOptions: {
-					output: {
-						codeSplitting: {
-							groups: [
-								{
-									name: 'pantry-view',
-									test: /[\\/]src[\\/]lib[\\/]components[\\/]PantryView\.svelte$/
-								}
-							]
+	build: {
+		chunkSizeWarningLimit: 600,
+		rolldownOptions: {
+			output: {
+				codeSplitting: {
+					groups: [
+						{
+							name: 'shopping-view',
+							test: /src[\\/]lib[\\/]components[\\/]ShoppingView\.svelte/,
+							priority: 10
+						},
+						{
+							name: 'pantry-view',
+							test: /[\\/]src[\\/]lib[\\/]components[\\/]PantryView\.svelte$/,
+							priority: 10
 						}
-					}
+					]
 				}
 			}
 		}
