@@ -329,6 +329,7 @@
 	import {
 		adjustPantryItemQuantity,
 		applyPantryDraft,
+		buildPantryQuickUpdateMessage,
 		clearShoppingItemNote,
 		commitShoppingDraft,
 		commitShoppingNoteDraft,
@@ -353,9 +354,11 @@
 		COOKING_TIME_VALUES,
 		DIET_OPTIONS,
 		MAX_ALLERGIES_LENGTH,
+		compileConflictPreferences,
 		createGenerateDraft,
 		dietLabel,
 		evaluateRecipeConflicts,
+		evaluateRecipeConflictsWithCompiled,
 		formatSavedPreferencesSummary,
 		hasActiveDiet,
 		hasActiveDietaryRestrictions,
@@ -368,7 +371,8 @@
 		rankPantryRecipes,
 		rankRecipes,
 		type CookingTimeOption,
-		type DietValue
+		type DietValue,
+		type RecipeConflictReport
 	} from '#lib/discovery.ts';
 	import {
 		applyBatchRecipeTagChanges,
@@ -3219,6 +3223,14 @@
 		}
 		return matches;
 	});
+	let recipeConflictReports = $derived.by(() => {
+		const compiled = compileConflictPreferences(kitchen.preferences);
+		const reports = new Map<string, RecipeConflictReport>();
+		for (const recipe of kitchen.recipes) {
+			reports.set(recipe.id, evaluateRecipeConflictsWithCompiled(recipe, compiled));
+		}
+		return reports;
+	});
 	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
 	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
 	let activeSecondaryFilterCount = $derived(
@@ -3234,17 +3246,18 @@
 	let recipeCookHistory = $derived(buildRecipeCookHistoryIndex(kitchen.meals));
 
 	let nonFacetMatched = $derived.by(() => {
-		const conflictPrefs = shouldHideConflicts
-			? { diet: kitchen.preferences.diet, allergies: kitchen.preferences.allergies }
-			: undefined;
+		const conflictReports = shouldHideConflicts ? recipeConflictReports : undefined;
 		const cookHistory = cookStatus !== 'all' ? recipeCookHistory : undefined;
 		const options =
-			conflictPrefs || cookHistory || ratingFilter !== 'any'
+			conflictReports || cookHistory || ratingFilter !== 'any'
 				? {
-						...(conflictPrefs
+						...(conflictReports
 							? {
 									hasConflict: (recipe: Recipe) =>
-										evaluateRecipeConflicts(recipe, conflictPrefs).hasConflict
+										(
+											conflictReports.get(recipe.id) ??
+											evaluateRecipeConflicts(recipe, kitchen.preferences)
+										).hasConflict
 								}
 							: {}),
 						...(ratingFilter !== 'any' ? { preferences: kitchen.preferences } : {}),
@@ -3319,7 +3332,8 @@
 						matchIndex: pantryMatchIndex,
 						pantryReadiness,
 						pantryMatches: usablePantryMatches,
-						targetMatches: priorityPantryMatches
+						targetMatches: priorityPantryMatches,
+						conflictReports: recipeConflictReports
 					}
 				)
 			: []
@@ -3374,19 +3388,25 @@
 	let activeSavedFilterId = $derived(activeSavedFilter?.id ?? null);
 	let savedFilterCounts = $derived.by(() => {
 		if (page !== 'saved' || !savedFilters.length) return new Map<string, number>();
-		const conflictPrefs = hasDietaryRestrictions ? kitchen.preferences : undefined;
+		const conflictReports = hasDietaryRestrictions ? recipeConflictReports : undefined;
 		return buildSavedFilterCounts(kitchen.recipes, savedFilters, {
-			...(conflictPrefs
+			...(conflictReports
 				? {
 						hasConflict: (recipe: Recipe) =>
-							evaluateRecipeConflicts(recipe, conflictPrefs).hasConflict
+							(
+								conflictReports.get(recipe.id) ??
+								evaluateRecipeConflicts(recipe, kitchen.preferences)
+							).hasConflict
 					}
 				: {}),
 			matchPantry: (list: Recipe[]) => {
 				if (!pantryMatchIndex.size) return [];
-				const now = currentCalendarNow();
 				return list.filter(
-					(recipe) => matchRecipePantry(recipe, pantryMatchIndex, now).available > 0
+					(recipe) =>
+						(
+							priorityPantryMatches.get(recipe.id) ??
+							matchRecipePantry(recipe, pantryMatchIndex, currentCalendarNow())
+						).available > 0
 				);
 			},
 			preferences: kitchen.preferences,
@@ -3985,7 +4005,9 @@
 	let rankedPickerRecipes = $derived(
 		rankRecipes(pickerMatchingRecipes, kitchen.pantry, kitchen.preferences, currentCalendarNow(), {
 			includeConflicts: true,
-			pantryIndex: usablePantryIndex
+			pantryIndex: usablePantryIndex,
+			pantryMatches: usablePantryMatches,
+			conflictReports: recipeConflictReports
 		})
 	);
 	let recipes = $derived.by(() => {
@@ -4001,7 +4023,8 @@
 				{
 					includeConflicts: true,
 					pantryIndex: usablePantryIndex,
-					pantryMatches: usablePantryMatches
+					pantryMatches: usablePantryMatches,
+					conflictReports: recipeConflictReports
 				}
 			);
 		}
@@ -4204,32 +4227,6 @@
 		const nextRowId = resolveNextSurvivingRowId(previousIds, editedId, survivingIds);
 		await focusPantryEditButton(nextRowId);
 		return true;
-	}
-	function buildPantryQuickUpdateMessage(
-		previousItem: AppState['pantry'][number],
-		savedItem: AppState['pantry'][number],
-		clearedExpiredDate: boolean,
-		retiredCheckedShopping: boolean,
-		removedFromFilter: boolean
-	): string {
-		if (!clearedExpiredDate && !retiredCheckedShopping && !removedFromFilter) return '';
-		const wasDepleted = !Number.isFinite(previousItem.quantity) || previousItem.quantity <= 0;
-		const isNowDepleted = !Number.isFinite(savedItem.quantity) || savedItem.quantity <= 0;
-		const { name } = savedItem;
-		if (wasDepleted && !isNowDepleted) {
-			if (clearedExpiredDate && retiredCheckedShopping) {
-				return `Refilled ${name}, cleared expired date, and updated your shopping list.`;
-			}
-			return `Refilled ${name}${
-				clearedExpiredDate
-					? ' and cleared its expired date'
-					: retiredCheckedShopping
-						? ' and updated your shopping list'
-						: ''
-			}.`;
-		}
-		if (!wasDepleted && isNowDepleted) return `Marked ${name} out of stock.`;
-		return `Updated ${name}${retiredCheckedShopping ? ' and your shopping list' : ''}.`;
 	}
 	async function applyPantryQuickUpdate(
 		item: AppState['pantry'][number],
@@ -4990,15 +4987,11 @@
 			? `${outcome.message}${retiredCustomizedClause(retired)}`
 			: retiredCustomizedMessage(retired);
 		if (toastMessage) {
-			const appliedPantry = JSON.stringify(kitchen.pantry);
-			const appliedShopping = JSON.stringify(kitchen.shopping);
-			const appliedDismissed = JSON.stringify(kitchen.dismissedShopping ?? null);
+			const snapshot = () =>
+				JSON.stringify([kitchen.pantry, kitchen.shopping, kitchen.dismissedShopping ?? null]);
+			const appliedSnapshot = snapshot();
 			notify(toastMessage, () => {
-				if (
-					JSON.stringify(kitchen.pantry) === appliedPantry &&
-					JSON.stringify(kitchen.shopping) === appliedShopping &&
-					JSON.stringify(kitchen.dismissedShopping ?? null) === appliedDismissed
-				) {
+				if (snapshot() === appliedSnapshot) {
 					kitchen.pantry = previousPantry;
 					kitchen.shopping = previousShopping;
 					setDismissedShopping(previousDismissed);
@@ -15945,17 +15938,14 @@
 								</div>
 							</div>{/if}
 						<div class="recipe-grid">
-							{#each recipes as recipe, i (recipe.id)}{@const conflict = evaluateRecipeConflicts(
-									recipe,
-									kitchen.preferences
-								)}{@const cardLabels = recipeCardLabels.get(recipe.id)}{@const pantryMatch =
-									usablePantryMatches.get(recipe.id)}{@const tagDisplay = resolveRecipeCardTags(
-									recipe.tags,
-									selectedTags,
-									{
-										expanded: Boolean(expandedCardTagIds[recipe.id])
-									}
-								)}{@const tagListId = `recipe-tags-${i}`}
+							{#each recipes as recipe, i (recipe.id)}{@const conflict =
+									recipeConflictReports.get(recipe.id) ??
+									evaluateRecipeConflicts(recipe, kitchen.preferences)}{@const cardLabels =
+									recipeCardLabels.get(recipe.id)}{@const pantryMatch = usablePantryMatches.get(
+									recipe.id
+								)}{@const tagDisplay = resolveRecipeCardTags(recipe.tags, selectedTags, {
+									expanded: Boolean(expandedCardTagIds[recipe.id])
+								})}{@const tagListId = `recipe-tags-${i}`}
 								<article
 									class="recipe-card"
 									class:batch-selected={page === 'saved' &&

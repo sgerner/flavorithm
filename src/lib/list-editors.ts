@@ -236,6 +236,37 @@ export function togglePantryItemStock(
 }
 
 /**
+ * Build an undoable toast message for an inline pantry quantity/stock update when it clears
+ * a past expiry date, retires checked shopping rows, or removes the row from the active filter.
+ */
+export function buildPantryQuickUpdateMessage(
+	previousItem: Ingredient,
+	savedItem: Ingredient,
+	clearedExpiredDate: boolean,
+	retiredCheckedShopping: boolean,
+	removedFromFilter: boolean
+): string {
+	if (!clearedExpiredDate && !retiredCheckedShopping && !removedFromFilter) return '';
+	const wasDepleted = !Number.isFinite(previousItem.quantity) || previousItem.quantity <= 0;
+	const isNowDepleted = !Number.isFinite(savedItem.quantity) || savedItem.quantity <= 0;
+	const { name } = savedItem;
+	if (wasDepleted && !isNowDepleted) {
+		if (clearedExpiredDate && retiredCheckedShopping) {
+			return `Refilled ${name}, cleared expired date, and updated your shopping list.`;
+		}
+		return `Refilled ${name}${
+			clearedExpiredDate
+				? ' and cleared its expired date'
+				: retiredCheckedShopping
+					? ' and updated your shopping list'
+					: ''
+		}.`;
+	}
+	if (!wasDepleted && isNowDepleted) return `Marked ${name} out of stock.`;
+	return `Updated ${name}${retiredCheckedShopping ? ' and your shopping list' : ''}.`;
+}
+
+/**
  * Auto-save any active pantry draft for a different row before opening `nextItem` for editing.
  */
 export function switchPantryDraft(
