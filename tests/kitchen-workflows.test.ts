@@ -74,6 +74,7 @@ import {
 	movePurchasesToPantry,
 	normalizeIngredientName,
 	normalizePantryDraft,
+	pantryQuantityStep,
 	parseMealPlanScope,
 	promoteSampleBookmark,
 	promoteSampleIngredient,
@@ -2703,6 +2704,54 @@ test('editing a recipe refreshes scheduled weeks and existing recipe scopes inde
 	assert.equal(withoutRecipeScope.shopping.length, 0);
 	assert.equal(recipeNeedsNutritionRefresh(pasta, { ...pasta, title: 'Renamed' }), false);
 	assert.equal(recipeNeedsNutritionRefresh(pasta, { ...pasta, servings: 4 }), true);
+
+	// Updating quantities alongside non-zero nutrition clears nutritionStale.
+	const combinedUpsert = upsertRecipe(
+		state({ recipes: [{ ...pasta, nutritionStale: true }] }),
+		{
+			...pasta,
+			servings: 4,
+			nutrition: { ...pasta.nutrition, calories: 610, protein: 26 }
+		},
+		now
+	);
+	assert.equal(combinedUpsert.recipes[0].nutritionStale, false);
+
+	// preserveNutritionStale keeps pre-computed staleness from 3-way merge intact.
+	const preservedStale = saveEditedRecipe(
+		state({ recipes: [pasta] }),
+		{
+			...pasta,
+			nutrition: { ...pasta.nutrition, calories: 610, protein: 26 },
+			nutritionStale: true
+		},
+		now,
+		{ preserveNutritionStale: true }
+	);
+	assert.equal(preservedStale.recipes[0].nutritionStale, true);
+
+	// Untouched zero-macro non-manual fixtures keep nutritionStale undefined.
+	const zeroNonManual = recipe({
+		id: 'zero-fixture',
+		provenance: 'web-import',
+		nutrition: {
+			calories: 0,
+			fat: 0,
+			saturatedFat: 0,
+			sodium: 0,
+			carbs: 0,
+			fiber: 0,
+			sugar: 0,
+			protein: 0
+		}
+	});
+	delete zeroNonManual.nutritionStale;
+	const untouchedZero = upsertRecipe(
+		state({ recipes: [zeroNonManual] }),
+		{ ...zeroNonManual, title: 'Renamed Zero Fixture' },
+		now
+	);
+	assert.equal(untouchedZero.recipes[0].nutritionStale, undefined);
 });
 
 test('unsaved recipes open for manual editing and save cleanly to the collection', () => {
@@ -3123,8 +3172,13 @@ test('registration cleanup strips untouched sample items, validates schemas, and
 	const fractionalMealState = createInitialState();
 	fractionalMealState.meals[0].servings = 1.5;
 	fractionalMealState.meals[0].leftoverServings = 0;
-	assert.equal(stateSchemaMod.isKitchenState(fractionalMealState), false);
-	assert.equal(validateAppState(fractionalMealState), null);
+	assert.equal(stateSchemaMod.isKitchenState(fractionalMealState), true);
+	assert.ok(validateAppState(fractionalMealState));
+	const tooLowMealState = createInitialState();
+	tooLowMealState.meals[0].servings = 0.1;
+	tooLowMealState.meals[0].leftoverServings = 0;
+	assert.equal(stateSchemaMod.isKitchenState(tooLowMealState), false);
+	assert.equal(validateAppState(tooLowMealState), null);
 	assert.equal(
 		ButlerCommandSchema.safeParse({
 			type: 'meal.upsert',
@@ -4923,6 +4977,7 @@ type ShoppingHarnessApi = {
 	modal: string;
 	scanBusy: boolean;
 	pantryInput: string;
+	pantryExpires: string;
 	stagedScanItems: Array<{
 		id: string;
 		name: string;
@@ -4933,7 +4988,9 @@ type ShoppingHarnessApi = {
 	}>;
 	formSubmitted: boolean;
 	readonly stagedScanErrors: Map<string, { name: string; quantity: string }>;
+	readonly stagedScanExpiryErrors: Map<string, string>;
 	readonly pantryFieldError: string;
+	readonly pantryExpiresError: string;
 	scanReviewOwner: string;
 	readonly scanReviewReady: boolean;
 	butlerOpen: boolean;
@@ -5005,12 +5062,16 @@ function createShoppingPageHarness() {
 		set scanBusy(value: boolean) { scanBusy = value; },
 		get pantryInput() { return pantryInput; },
 		set pantryInput(value: string) { pantryInput = value; },
+		get pantryExpires() { return pantryExpires; },
+		set pantryExpires(value: string) { pantryExpires = value; },
 		get stagedScanItems() { return stagedScanItems; },
 		set stagedScanItems(value: StagedPantryItem[]) { stagedScanItems = value; },
 		get formSubmitted() { return formSubmitted; },
 		set formSubmitted(value: boolean) { formSubmitted = value; },
 		get stagedScanErrors() { return stagedScanErrors; },
+		get stagedScanExpiryErrors() { return stagedScanExpiryErrors; },
 		get pantryFieldError() { return pantryFieldError; },
+		get pantryExpiresError() { return pantryExpiresError; },
 		get scanReviewOwner() { return scanReviewOwner; },
 		set scanReviewOwner(value: string) { scanReviewOwner = value; },
 		get scanReviewReady() { return scanReviewReady; },
@@ -6295,6 +6356,58 @@ test('resolvePantryRestockBaseline updates positive stock and converts compatibl
 		),
 		750
 	);
+});
+
+test('pantryQuantityStep resolves deterministic unit steps and protects fractional 1-step lots', () => {
+	// 0.25 step units (including plural/alias forms)
+	for (const unit of [
+		'cup',
+		'cups',
+		'lb',
+		'pounds',
+		'kg',
+		'kilograms',
+		'l',
+		'liters',
+		'qt',
+		'quarts',
+		'gal',
+		'gallons'
+	]) {
+		assert.equal(pantryQuantityStep(unit, 2), 0.25, `expected 0.25 for ${unit}`);
+		assert.equal(pantryQuantityStep(unit, 0.5), 0.25, `expected 0.25 for fractional ${unit}`);
+	}
+
+	// 0.5 step units
+	for (const unit of ['tbsp', 'tablespoons', 'tsp', 'teaspoons']) {
+		assert.equal(pantryQuantityStep(unit, 2), 0.5, `expected 0.5 for ${unit}`);
+		assert.equal(pantryQuantityStep(unit, 0.5), 0.5, `expected 0.5 for fractional ${unit}`);
+	}
+
+	// Bulk metric units
+	for (const unit of ['g', 'grams', 'ml', 'milliliters']) {
+		assert.equal(pantryQuantityStep(unit, 500), 50, `expected 50 for ${unit}`);
+		assert.equal(pantryQuantityStep(unit, 0.5), 50, `expected 50 for ${unit} below 1`);
+	}
+	assert.equal(pantryQuantityStep('mg', 1000), 100);
+	assert.equal(pantryQuantityStep('milligrams', 250), 100);
+
+	// 1-step units (oz, fl oz, discrete, custom, empty)
+	for (const unit of ['oz', 'fl oz', 'whole', 'head', 'can', 'can (15 oz)', 'each', '']) {
+		assert.equal(pantryQuantityStep(unit, 4), 1, `expected 1 for ${unit} at quantity 4`);
+		assert.equal(pantryQuantityStep(unit, 1), 1, `expected 1 for ${unit} at quantity 1`);
+		assert.equal(pantryQuantityStep(unit, 0), 1, `expected 1 for ${unit} at quantity 0`);
+		assert.equal(
+			pantryQuantityStep(unit, 0.5),
+			0.25,
+			`expected 0.25 fallback for fractional ${unit} below 1`
+		);
+		assert.equal(pantryQuantityStep(unit, 0.25), 0.25, `expected 0.25 fallback for 0.25 ${unit}`);
+	}
+
+	// Accepts pre-parsed UnitInfo objects
+	assert.equal(pantryQuantityStep(domainUnitInfo('cups'), 0.5), 0.25);
+	assert.equal(pantryQuantityStep(domainUnitInfo('grams'), 500), 50);
 });
 
 test('upsertRecipe preserves omitted metadata on existing recipes without inventing defaults and clears zero ratings', () => {
@@ -8684,11 +8797,21 @@ test('normalizeStagedScanDraft leaves empty quantities null on blur instead of c
 		quantity: '   ',
 		unit: 'can',
 		category: 'Canned goods',
-		expires: '2026-02-30'
+		expires: ' 2026-02-30 '
 	});
 	assert.equal(clearedString.name, '');
 	assert.equal(clearedString.quantity, null);
-	assert.equal(clearedString.expires, '');
+	assert.equal(clearedString.expires, '2026-02-30');
+
+	const whitespaceExpiry = normalizeStagedScanDraft({
+		id: 'scan-blank-expiry',
+		name: 'oats',
+		quantity: 1,
+		unit: 'bag',
+		category: 'Grains',
+		expires: '   '
+	});
+	assert.equal(whitespaceExpiry.expires, '');
 
 	const boundedPositive = normalizeStagedScanDraft({
 		id: 'scan-valid',
@@ -9831,7 +9954,29 @@ test('+page.svelte addIngredients blocks invalid staged scan rows, falls back wh
 		assert.equal(api.stagedScanErrors.size, 0);
 		assert.match(api.pantryFieldError, /at least one ingredient/i);
 
-		// Valid staged rows submit cleanly and undo reopens the pantry modal when no overlay is open
+		// Invalid per-row best-before date blocks submission with an inline expiry error
+		api.stagedScanItems = [
+			{
+				id: 'scan-bad-expiry',
+				name: 'Yogurt',
+				quantity: 1,
+				unit: 'tub',
+				category: 'Dairy',
+				expires: '2026-02-30'
+			}
+		];
+		await api.addIngredients();
+		assert.equal(api.formSubmitted, true);
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(
+			api.stagedScanExpiryErrors.get('scan-bad-expiry'),
+			'Enter a valid best-before date.'
+		);
+
+		// Stale invalid hidden batch expiry does not block a scan-only submit when manual input is empty
+		api.pantryInput = '';
+		api.pantryExpires = '2026-02-30';
 		api.stagedScanItems = [
 			{
 				id: 'scan-valid-1',
@@ -9842,6 +9987,7 @@ test('+page.svelte addIngredients blocks invalid staged scan rows, falls back wh
 				expires: ''
 			}
 		];
+		assert.equal(api.pantryExpiresError, '');
 		await api.addIngredients();
 		assert.equal(api.modal, '');
 		assert.equal(api.stagedScanItems.length, 0);
