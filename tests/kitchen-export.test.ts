@@ -163,6 +163,15 @@ test('guest export builds a complete envelope from client state without network 
 		unit: 'bunch',
 		category: 'Produce'
 	});
+	guestState.preferences.savedFilters = [
+		{
+			id: 'sf-weeknight',
+			name: 'Weeknight 30m',
+			tags: ['Weeknight'],
+			ratingFilter: '4+',
+			maxTime: 30
+		}
+	];
 	const storage = memoryStorage();
 	let networkCalls = 0;
 
@@ -193,6 +202,21 @@ test('guest export builds a complete envelope from client state without network 
 		(parsed.state as AppState).pantry.some((item) => item.id === 'fresh-basil'),
 		true
 	);
+	assert.deepEqual((parsed.state as AppState).preferences.savedFilters, [
+		{
+			id: 'sf-weeknight',
+			name: 'Weeknight 30m',
+			tags: ['Weeknight'],
+			ratingFilter: '4+',
+			maxTime: 30
+		}
+	]);
+	const restored = parseKitchenBackupJson(result.json);
+	assert.equal(restored.ok, true);
+	if (restored.ok) {
+		assert.deepEqual(restored.state.preferences.savedFilters, guestState.preferences.savedFilters);
+		assert.equal('savedFilters' in restored.state, false);
+	}
 });
 
 test('export serializer strips transient AI and voice API keys while keeping legitimate preferences', () => {

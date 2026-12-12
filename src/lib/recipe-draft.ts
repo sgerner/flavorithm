@@ -984,8 +984,135 @@ export function formatAddDraftTagLabel(tag: string): string {
 
 export const MAX_PINNED_TAGS = 24;
 export const MAX_PINNED_TAG_LENGTH = 60;
+export const MAX_SAVED_FILTERS = 20;
+export const MAX_SAVED_FILTER_NAME_LENGTH = 60;
+export const MAX_SAVED_FILTER_QUERY_LENGTH = 200;
+export const MAX_SAVED_FILTER_TAGS = 12;
+export const MAX_SAVED_FILTER_CUISINE_LENGTH = 80;
+export const SAVED_FILTER_PRESETS = ['Plant-powered', 'Comfort food', 'High protein'] as const;
+export const SAVED_FILTER_RATINGS = ['any', 'unrated', '3+', '4+', '5'] as const;
+export const SAVED_FILTER_COOK_STATUSES = ['all', 'cooked', 'never-cooked'] as const;
+export const SAVED_FILTER_MAX_TIMES = [15, 30, 45, 60, 120] as const;
 export const MAX_RECIPE_UI_TAGS = MAX_DRAFT_UI_TAGS;
 export const MAX_RECIPE_TAG_LENGTH = MAX_DRAFT_TAG_LENGTH;
+
+export function normalizeSavedFilterName(raw: string): string {
+	return raw.trim().replace(/\s+/g, ' ');
+}
+
+export function normalizeSavedRecipeFilter(
+	raw: unknown
+): import('#lib/types.ts').SavedRecipeFilter | null {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+	const candidate = raw as Record<string, unknown>;
+	if (typeof candidate.id !== 'string') return null;
+	const id = candidate.id;
+	if (id.length < 1 || id.length > 100 || !id.trim()) return null;
+	if (typeof candidate.name !== 'string') return null;
+	const name = normalizeSavedFilterName(candidate.name);
+	if (!name || name.length > MAX_SAVED_FILTER_NAME_LENGTH) return null;
+
+	const query =
+		typeof candidate.query === 'string'
+			? candidate.query.trim().slice(0, MAX_SAVED_FILTER_QUERY_LENGTH) || undefined
+			: undefined;
+
+	let tags: string[] | undefined;
+	if (Array.isArray(candidate.tags)) {
+		const seen = new Set<string>();
+		const nextTags: string[] = [];
+		for (const rawTag of candidate.tags) {
+			if (typeof rawTag !== 'string') continue;
+			const label = normalizeRecipeTagLabel(rawTag);
+			if (!label || label.length > MAX_PINNED_TAG_LENGTH) continue;
+			const matchKey = normalizeRecipeTagMatchKey(label) || label.toLowerCase();
+			if (seen.has(matchKey)) continue;
+			seen.add(matchKey);
+			nextTags.push(label);
+			if (nextTags.length >= MAX_SAVED_FILTER_TAGS) break;
+		}
+		if (nextTags.length > 0) tags = nextTags;
+	}
+
+	const cuisine =
+		typeof candidate.cuisine === 'string'
+			? normalizeSavedFilterName(candidate.cuisine).slice(0, MAX_SAVED_FILTER_CUISINE_LENGTH) ||
+				undefined
+			: undefined;
+
+	const ratingFilter =
+		typeof candidate.ratingFilter === 'string' &&
+		(SAVED_FILTER_RATINGS as readonly string[]).includes(candidate.ratingFilter) &&
+		candidate.ratingFilter !== 'any'
+			? (candidate.ratingFilter as NonNullable<
+					import('#lib/types.ts').SavedRecipeFilter['ratingFilter']
+				>)
+			: undefined;
+
+	const maxTime =
+		typeof candidate.maxTime === 'number' &&
+		(SAVED_FILTER_MAX_TIMES as readonly number[]).includes(candidate.maxTime)
+			? (candidate.maxTime as NonNullable<import('#lib/types.ts').SavedRecipeFilter['maxTime']>)
+			: undefined;
+
+	const pantryOnly = candidate.pantryOnly === true ? true : undefined;
+
+	let presets: NonNullable<import('#lib/types.ts').SavedRecipeFilter['presets']> | undefined;
+	if (Array.isArray(candidate.presets)) {
+		const present = new Set<string>();
+		for (const entry of candidate.presets) {
+			if (
+				typeof entry === 'string' &&
+				(SAVED_FILTER_PRESETS as readonly string[]).includes(entry)
+			) {
+				present.add(entry);
+			}
+		}
+		const ordered = SAVED_FILTER_PRESETS.filter((preset) => present.has(preset));
+		if (ordered.length > 0) presets = ordered;
+	}
+
+	const cookStatus =
+		typeof candidate.cookStatus === 'string' &&
+		(SAVED_FILTER_COOK_STATUSES as readonly string[]).includes(candidate.cookStatus) &&
+		candidate.cookStatus !== 'all'
+			? (candidate.cookStatus as NonNullable<
+					import('#lib/types.ts').SavedRecipeFilter['cookStatus']
+				>)
+			: undefined;
+
+	const hideConflictingRecipes = candidate.hideConflictingRecipes === true ? true : undefined;
+
+	return {
+		id,
+		name,
+		...(query !== undefined ? { query } : {}),
+		...(tags !== undefined ? { tags } : {}),
+		...(cuisine !== undefined ? { cuisine } : {}),
+		...(ratingFilter !== undefined ? { ratingFilter } : {}),
+		...(maxTime !== undefined ? { maxTime } : {}),
+		...(pantryOnly !== undefined ? { pantryOnly } : {}),
+		...(presets !== undefined ? { presets } : {}),
+		...(cookStatus !== undefined ? { cookStatus } : {}),
+		...(hideConflictingRecipes !== undefined ? { hideConflictingRecipes } : {})
+	};
+}
+
+export function normalizeSavedRecipeFilters(
+	rawFilters: unknown
+): import('#lib/types.ts').SavedRecipeFilter[] | undefined {
+	if (!Array.isArray(rawFilters)) return undefined;
+	const seenIds = new Set<string>();
+	const normalized: import('#lib/types.ts').SavedRecipeFilter[] = [];
+	for (const entry of rawFilters) {
+		const item = normalizeSavedRecipeFilter(entry);
+		if (!item || seenIds.has(item.id)) continue;
+		seenIds.add(item.id);
+		normalized.push(item);
+		if (normalized.length >= MAX_SAVED_FILTERS) break;
+	}
+	return normalized.length > 0 ? normalized : undefined;
+}
 
 export function prefersCanonicalTagLabel(currentLabel: string, candidateLabel: string): boolean {
 	const currentLower = currentLabel.toLowerCase();

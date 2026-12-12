@@ -5,9 +5,21 @@ import {
 	MAX_SERVINGS,
 	MIN_SERVINGS,
 	isHttpsUrl,
+	MAX_PINNED_TAG_LENGTH,
+	MAX_SAVED_FILTER_CUISINE_LENGTH,
+	MAX_SAVED_FILTER_NAME_LENGTH,
+	MAX_SAVED_FILTER_QUERY_LENGTH,
+	MAX_SAVED_FILTER_TAGS,
+	MAX_SAVED_FILTERS,
 	normalizePinnedTags,
 	normalizeRecipeTagLabel,
-	normalizeRecipeTagMatchKey
+	normalizeRecipeTagMatchKey,
+	normalizeSavedFilterName,
+	normalizeSavedRecipeFilters,
+	SAVED_FILTER_COOK_STATUSES,
+	SAVED_FILTER_MAX_TIMES,
+	SAVED_FILTER_PRESETS,
+	SAVED_FILTER_RATINGS
 } from '#lib/recipe-draft.ts';
 import type {
 	AppState,
@@ -19,6 +31,7 @@ import type {
 	Preferences,
 	Recipe,
 	RecipeIngredient,
+	SavedRecipeFilter,
 	ShoppingItem
 } from '#lib/types.ts';
 
@@ -183,6 +196,29 @@ function normalizeRecipe(raw: z.output<typeof rawRecipeSchema>): Recipe {
 
 export const recipeSchema = rawRecipeSchema.transform((recipe) => normalizeRecipe(recipe));
 
+const rawSavedRecipeFilterSchema = z.object({
+	id: z
+		.string()
+		.min(1)
+		.max(100)
+		.refine((value) => value.trim().length > 0, 'Saved filter id must not be blank'),
+	name: z.string().trim().min(1).max(MAX_SAVED_FILTER_NAME_LENGTH),
+	query: z.string().max(MAX_SAVED_FILTER_QUERY_LENGTH).optional(),
+	tags: z
+		.array(z.string().trim().min(1).max(MAX_PINNED_TAG_LENGTH))
+		.max(MAX_SAVED_FILTER_TAGS)
+		.optional(),
+	cuisine: z.string().trim().max(MAX_SAVED_FILTER_CUISINE_LENGTH).optional(),
+	ratingFilter: z.enum(SAVED_FILTER_RATINGS).optional(),
+	maxTime: z
+		.union([z.literal(15), z.literal(30), z.literal(45), z.literal(60), z.literal(120), z.null()])
+		.optional(),
+	pantryOnly: z.boolean().optional(),
+	presets: z.array(z.enum(SAVED_FILTER_PRESETS)).max(SAVED_FILTER_PRESETS.length).optional(),
+	cookStatus: z.enum(SAVED_FILTER_COOK_STATUSES).optional(),
+	hideConflictingRecipes: z.boolean().optional()
+});
+
 export const preferencesSchema = z
 	.object({
 		diet: z.string().max(200),
@@ -191,6 +227,14 @@ export const preferencesSchema = z
 		complexity: z.string().max(100),
 		cuisines: z.array(z.string().trim().min(1).max(80)).max(8).optional(),
 		pinnedTags: z.array(z.string().trim().min(1).max(60)).max(24).optional(),
+		savedFilters: z
+			.array(rawSavedRecipeFilterSchema)
+			.max(MAX_SAVED_FILTERS)
+			.refine(
+				(items) => new Set(items.map((item) => item.id)).size === items.length,
+				'Duplicate saved filter id'
+			)
+			.optional(),
 		onboardingStatus: z.enum(['completed', 'skipped']).optional(),
 		theme: z.string().max(100),
 		dark: z.boolean(),
@@ -239,6 +283,7 @@ export const preferencesSchema = z
 		}
 
 		const pinnedTags = normalizePinnedTags(raw.pinnedTags);
+		const savedFilters = normalizeSavedRecipeFilters(raw.savedFilters);
 
 		return {
 			diet: raw.diet,
@@ -247,6 +292,7 @@ export const preferencesSchema = z
 			complexity: raw.complexity,
 			...(raw.cuisines !== undefined ? { cuisines: raw.cuisines } : {}),
 			...(pinnedTags !== undefined ? { pinnedTags } : {}),
+			...(savedFilters !== undefined ? { savedFilters } : {}),
 			...(raw.onboardingStatus !== undefined ? { onboardingStatus: raw.onboardingStatus } : {}),
 			theme,
 			dark: raw.dark,
@@ -795,11 +841,24 @@ const PREFS_REQ = [
 const PREFS_OPT = [
 	'cuisines',
 	'pinnedTags',
+	'savedFilters',
 	'onboardingStatus',
 	'reasoning',
 	'chatgptAccountId',
 	'usePersonalAI',
 	'ratings'
+] as const;
+const SAVED_FILTER_REQ = ['id', 'name'] as const;
+const SAVED_FILTER_OPT = [
+	'query',
+	'tags',
+	'cuisine',
+	'ratingFilter',
+	'maxTime',
+	'pantryOnly',
+	'presets',
+	'cookStatus',
+	'hideConflictingRecipes'
 ] as const;
 const REASONING_OPT = ['effort', 'enabled', 'budgetTokens'] as const;
 const EMPTY_KEYS = [] as const;
@@ -843,6 +902,8 @@ export type _StateSchemaKeyParity = [
 	AssertTrue<AssertExactKeys<OptionalKeysOf<MenuEntry>, (typeof MENU_ITEM_OPT)[number]>>,
 	AssertTrue<AssertExactKeys<RequiredKeysOf<Preferences>, (typeof PREFS_REQ)[number]>>,
 	AssertTrue<AssertExactKeys<OptionalKeysOf<Preferences>, (typeof PREFS_OPT)[number]>>,
+	AssertTrue<AssertExactKeys<RequiredKeysOf<SavedRecipeFilter>, (typeof SAVED_FILTER_REQ)[number]>>,
+	AssertTrue<AssertExactKeys<OptionalKeysOf<SavedRecipeFilter>, (typeof SAVED_FILTER_OPT)[number]>>,
 	AssertTrue<
 		AssertExactKeys<
 			RequiredKeysOf<NonNullable<Preferences['reasoning']>>,
@@ -1190,6 +1251,88 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			seenKeys.add(key);
 		}
 	}
+	if (prefs.savedFilters !== undefined) {
+		if (
+			!Array.isArray(prefs.savedFilters) ||
+			prefs.savedFilters.length === 0 ||
+			prefs.savedFilters.length > MAX_SAVED_FILTERS
+		) {
+			return false;
+		}
+		for (let i = 0; i < prefs.savedFilters.length; i += 1) {
+			const entry = prefs.savedFilters[i];
+			if (
+				!isPlainObject(entry) ||
+				!hasExactOptionalKeys(entry, SAVED_FILTER_REQ, SAVED_FILTER_OPT, cleanProto) ||
+				!isBoundedString(entry.id, 1, 100) ||
+				entry.id.trim().length === 0 ||
+				!isAlreadyTrimmedString(entry.name, 1, MAX_SAVED_FILTER_NAME_LENGTH) ||
+				normalizeSavedFilterName(entry.name) !== entry.name ||
+				(entry.query !== undefined &&
+					!isAlreadyTrimmedString(entry.query, 1, MAX_SAVED_FILTER_QUERY_LENGTH)) ||
+				(entry.cuisine !== undefined &&
+					(!isAlreadyTrimmedString(entry.cuisine, 1, MAX_SAVED_FILTER_CUISINE_LENGTH) ||
+						normalizeSavedFilterName(entry.cuisine) !== entry.cuisine)) ||
+				(entry.ratingFilter !== undefined &&
+					entry.ratingFilter !== 'unrated' &&
+					entry.ratingFilter !== '3+' &&
+					entry.ratingFilter !== '4+' &&
+					entry.ratingFilter !== '5') ||
+				(entry.maxTime !== undefined &&
+					(typeof entry.maxTime !== 'number' ||
+						!(SAVED_FILTER_MAX_TIMES as readonly number[]).includes(entry.maxTime))) ||
+				(entry.pantryOnly !== undefined && entry.pantryOnly !== true) ||
+				(entry.cookStatus !== undefined &&
+					entry.cookStatus !== 'cooked' &&
+					entry.cookStatus !== 'never-cooked') ||
+				(entry.hideConflictingRecipes !== undefined && entry.hideConflictingRecipes !== true)
+			) {
+				return false;
+			}
+			if (entry.tags !== undefined) {
+				if (
+					!Array.isArray(entry.tags) ||
+					entry.tags.length === 0 ||
+					entry.tags.length > MAX_SAVED_FILTER_TAGS
+				) {
+					return false;
+				}
+				const seenTagKeys = new Set<string>();
+				for (let j = 0; j < entry.tags.length; j += 1) {
+					const tag = entry.tags[j];
+					if (
+						!isAlreadyTrimmedString(tag, 1, MAX_PINNED_TAG_LENGTH) ||
+						normalizeRecipeTagLabel(tag) !== tag
+					) {
+						return false;
+					}
+					const tagKey = normalizeRecipeTagMatchKey(tag) || tag.toLowerCase();
+					if (seenTagKeys.has(tagKey)) return false;
+					seenTagKeys.add(tagKey);
+				}
+			}
+			if (entry.presets !== undefined) {
+				if (
+					!Array.isArray(entry.presets) ||
+					entry.presets.length === 0 ||
+					entry.presets.length > SAVED_FILTER_PRESETS.length
+				) {
+					return false;
+				}
+				let prevIdx = -1;
+				for (let j = 0; j < entry.presets.length; j += 1) {
+					const preset = entry.presets[j];
+					if (typeof preset !== 'string') return false;
+					const idx = (SAVED_FILTER_PRESETS as readonly string[]).indexOf(preset);
+					if (idx < 0 || idx <= prevIdx) return false;
+					prevIdx = idx;
+				}
+			}
+		}
+		if (!hasUniqueEntityIds(prefs.savedFilters as ReadonlyArray<{ id: string }>)) {
+			return false;
+		}
+	}
 	if (prefs.reasoning !== undefined) {
 		const r = prefs.reasoning;
 		if (
@@ -1376,6 +1519,15 @@ function cloneNormalizedState(state: AppState): AppState {
 				: {}),
 			...(state.preferences.pinnedTags !== undefined
 				? { pinnedTags: state.preferences.pinnedTags.slice() }
+				: {}),
+			...(state.preferences.savedFilters !== undefined
+				? {
+						savedFilters: state.preferences.savedFilters.map((entry) => ({
+							...entry,
+							...(entry.tags !== undefined ? { tags: entry.tags.slice() } : {}),
+							...(entry.presets !== undefined ? { presets: entry.presets.slice() } : {})
+						}))
+					}
 				: {}),
 			...(state.preferences.onboardingStatus !== undefined
 				? { onboardingStatus: state.preferences.onboardingStatus }

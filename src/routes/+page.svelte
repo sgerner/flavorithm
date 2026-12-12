@@ -382,14 +382,20 @@
 		buildPinnedTagPills,
 		buildRecipeCookHistoryIndex,
 		buildRecipeFacetPickerOptions,
+		buildSavedFilterCounts,
+		buildSavedFilterPickerOptions,
+		buildSavedFilterPills,
 		collectHouseholdRecipeTags,
 		cloneRecipe,
+		countActiveFilterCriteria,
 		countActiveSecondaryRecipeFilters,
 		createBlankRecipe,
 		createDuplicateRecipeDraft,
 		createRecipeSortState,
+		createSavedRecipeFilterFromState,
 		DEFAULT_CARD_TAG_LIMIT,
 		DEFAULT_RECIPE_FILTER,
+		doesRecipeFilterStateMatchSavedFilter,
 		filterRecipes,
 		filterRecipesByFacets,
 		finalizeManualRecipe,
@@ -409,11 +415,14 @@
 		MAX_PINNED_TAGS,
 		MAX_RECIPE_TAG_LENGTH,
 		MAX_RECIPE_UI_TAGS,
+		MAX_SAVED_FILTER_NAME_LENGTH,
+		MAX_SAVED_FILTERS,
 		measureFilterTabsOverflow,
 		normalizeRecipeFacetKey,
 		normalizeRecipeTagLabel,
 		formatPantryReadinessLabel,
 		normalizeRecipeTagMatchKey,
+		normalizeSavedFilterName,
 		observeFilterTabsOverflow,
 		PANTRY_READINESS_OPTIONS,
 		pickRandomRecipe,
@@ -432,6 +441,7 @@
 		resolveCanonicalRecipeTag,
 		resolveRecipeCardTags,
 		resolveRecipeFacetPickerDisplay,
+		savedFilterToRecipeFilterState,
 		scrollActiveFilterTab,
 		setRecipesHidden,
 		sharePlainText,
@@ -3341,6 +3351,183 @@
 	let savedPinnedTagPills = $derived(
 		buildPinnedTagPills(savedCollectionRecipes, kitchen.preferences.pinnedTags, selectedTags)
 	);
+	let savedFilters = $derived(kitchen.preferences.savedFilters ?? []);
+	let currentRecipeFilterState = $derived<RecipeFilterState>({
+		filter,
+		query,
+		showHiddenRecipes,
+		tags: selectedTags,
+		cuisine: selectedCuisine,
+		hideConflictingRecipes: shouldHideConflicts,
+		ratingFilter,
+		maxTime,
+		pantryOnly,
+		presets: selectedPresets,
+		cookStatus
+	});
+	let activeFilterCriteriaCount = $derived(countActiveFilterCriteria(currentRecipeFilterState));
+	let activeSavedFilter = $derived(
+		page === 'saved'
+			? (savedFilters.find((preset) =>
+					doesRecipeFilterStateMatchSavedFilter(currentRecipeFilterState, preset)
+				) ?? null)
+			: null
+	);
+	let activeSavedFilterId = $derived(activeSavedFilter?.id ?? null);
+	let savedFilterCounts = $derived.by(() => {
+		if (page !== 'saved' || !savedFilters.length) return new Map<string, number>();
+		const conflictPrefs = hasDietaryRestrictions ? kitchen.preferences : undefined;
+		return buildSavedFilterCounts(kitchen.recipes, savedFilters, {
+			...(conflictPrefs
+				? {
+						hasConflict: (recipe: Recipe) =>
+							evaluateRecipeConflicts(recipe, conflictPrefs).hasConflict
+					}
+				: {}),
+			matchPantry: (list: Recipe[]) => {
+				if (!pantryMatchIndex.size) return [];
+				const now = currentCalendarNow();
+				return list.filter(
+					(recipe) => matchRecipePantry(recipe, pantryMatchIndex, now).available > 0
+				);
+			},
+			preferences: kitchen.preferences,
+			cookHistory: recipeCookHistory,
+			showHiddenRecipes
+		});
+	});
+	let savedFilterPickerOptions = $derived(
+		buildSavedFilterPickerOptions(savedFilters, savedFilterCounts, activeSavedFilterId)
+	);
+	let savedFilterPills = $derived(
+		buildSavedFilterPills(savedFilters, savedFilterCounts, activeSavedFilterId)
+	);
+	let saveFilterOpen = $state(false);
+	let saveFilterName = $state('');
+	let saveFilterError = $state('');
+	let saveFilterButton = $state<HTMLButtonElement | null>(null);
+	let saveFilterNameInput = $state<HTMLInputElement | null>(null);
+	let saveFilterAnchor = $state<HTMLDivElement | null>(null);
+	function closeSaveFilterPopover(restoreFocus = false) {
+		saveFilterOpen = false;
+		saveFilterError = '';
+		if (restoreFocus) {
+			saveFilterButton?.focus({ preventScroll: true });
+		}
+	}
+	async function toggleSaveFilterPopover() {
+		if (saveFilterOpen) {
+			closeSaveFilterPopover(true);
+			return;
+		}
+		saveFilterName = activeSavedFilter?.name ?? '';
+		saveFilterError = '';
+		saveFilterOpen = true;
+		await tick();
+		saveFilterNameInput?.focus({ preventScroll: true });
+		saveFilterNameInput?.select?.();
+	}
+	function handleSaveFilterSubmit(event: SubmitEvent) {
+		event.preventDefault();
+		if (!requireActiveHouseholdSession()) return;
+		const normalizedName = normalizeSavedFilterName(saveFilterName);
+		if (!normalizedName) {
+			saveFilterError = 'Enter a cookbook name.';
+			saveFilterNameInput?.focus({ preventScroll: true });
+			return;
+		}
+		if (normalizedName.length > MAX_SAVED_FILTER_NAME_LENGTH) {
+			saveFilterError = `Keep cookbook names under ${MAX_SAVED_FILTER_NAME_LENGTH} characters.`;
+			saveFilterNameInput?.focus({ preventScroll: true });
+			return;
+		}
+		const existing = kitchen.preferences.savedFilters ?? [];
+		if (existing.length >= MAX_SAVED_FILTERS) {
+			saveFilterError = `Save up to ${MAX_SAVED_FILTERS} cookbooks. Delete one first.`;
+			return;
+		}
+		if (existing.some((entry) => entry.name.toLowerCase() === normalizedName.toLowerCase())) {
+			saveFilterError = 'A cookbook with that name already exists.';
+			saveFilterNameInput?.focus({ preventScroll: true });
+			return;
+		}
+		const existingIds = new Set(existing.map((entry) => entry.id));
+		let nextId = crypto.randomUUID();
+		while (existingIds.has(nextId)) nextId = crypto.randomUUID();
+		const created = createSavedRecipeFilterFromState(
+			normalizedName,
+			currentRecipeFilterState,
+			nextId
+		);
+		if (!created) {
+			saveFilterError = 'Enter a cookbook name.';
+			return;
+		}
+		kitchen.preferences.savedFilters = [...existing, created];
+		saveFilterName = '';
+		closeSaveFilterPopover(true);
+		notify(`Saved cookbook "${created.name}".`);
+	}
+	function handleSelectSavedFilter(id: string) {
+		const preset = savedFilters.find((entry) => entry.id === id);
+		if (!preset) return;
+		applyRecipeFilterState(savedFilterToRecipeFilterState(preset, { showHiddenRecipes }));
+		announceRecipeFilter(false);
+	}
+	function handleToggleSavedFilterPill(id: string) {
+		if (activeSavedFilterId === id) {
+			resetRecipeFilters();
+			return;
+		}
+		handleSelectSavedFilter(id);
+	}
+	function handleDeleteSavedFilter(id: string) {
+		if (!requireActiveHouseholdSession()) return;
+		const existing = kitchen.preferences.savedFilters ?? [];
+		const target = existing.find((entry) => entry.id === id);
+		if (!target) return;
+		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const next = existing.filter((entry) => entry.id !== id);
+		if (next.length > 0) {
+			kitchen.preferences.savedFilters = next;
+		} else {
+			delete kitchen.preferences.savedFilters;
+		}
+		const appliedKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		notify(`Deleted cookbook "${target.name}".`, () => {
+			const currentKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+			const reverted = mergeKitchenUndo(appliedKitchen, previousKitchen, currentKitchen);
+			if (!reverted) {
+				notify('Your kitchen changed again. Review the current values before editing.');
+				return;
+			}
+			replaceKitchen(reverted);
+		});
+	}
+	$effect(() => {
+		if (!saveFilterOpen || typeof document === 'undefined') return;
+		const onDocumentPointerDown = (event: PointerEvent) => {
+			const target = event.target as
+				(Node & { closest?: (selector: string) => Element | null }) | null;
+			if (
+				target &&
+				(saveFilterAnchor?.contains?.(target) || target.closest?.('.save-filter-popover-anchor'))
+			) {
+				return;
+			}
+			closeSaveFilterPopover(false);
+		};
+		document.addEventListener('pointerdown', onDocumentPointerDown);
+		return () => {
+			document.removeEventListener('pointerdown', onDocumentPointerDown);
+		};
+	});
+	$effect(() => {
+		if ((page !== 'saved' || !activeRecipeFilters) && saveFilterOpen) {
+			saveFilterOpen = false;
+			saveFilterError = '';
+		}
+	});
 	let selectingRecipes = $state(false);
 	let selectedBatchRecipeIds = $state<Record<string, boolean>>({});
 	let batchTagMenuOpen = $state(false);
@@ -12595,6 +12782,9 @@
 		} else if (result.dismissed === 'menusPanel') {
 			e.preventDefault?.();
 			closeMenusPanel(true);
+		} else if (page === 'saved' && saveFilterOpen) {
+			e.preventDefault?.();
+			closeSaveFilterPopover(true);
 		} else if (page === 'saved' && batchTagMenuOpen) {
 			e.preventDefault?.();
 			closeBatchTagMenu(true);
@@ -15042,7 +15232,15 @@
 										onclick={togglePantryFilter}
 										><Carrot size={14} aria-hidden="true" />{PANTRY_FILTER}</ToggleButton
 									>
-									{#if page === 'saved'}{#each savedPinnedTagPills as pill (pill.key)}<ToggleButton
+									{#if page === 'saved'}{#each savedFilterPills as pill (pill.id)}<ToggleButton
+												data-saved-filter={pill.id}
+												class={{ active: pill.active, 'saved-filter-pill': true }}
+												pressed={pill.active}
+												onclick={() => handleToggleSavedFilterPill(pill.id)}
+												><BookOpen size={13} aria-hidden="true" /><span>{pill.name}</span><span
+													class="pinned-pill-count">({pill.count})</span
+												></ToggleButton
+											>{/each}{#each savedPinnedTagPills as pill (pill.key)}<ToggleButton
 												data-pinned-tag={pill.label}
 												class={{ active: pill.active, 'pinned-tag-pill': true }}
 												pressed={pill.active}
@@ -15186,6 +15384,23 @@
 											onselect={selectFacetOption}
 										/>
 									</div>
+									{#if page === 'saved'}<div class="recipe-cookbook-picker">
+											<SearchPicker
+												compact
+												icon="book"
+												selectedPrefix="Cookbooks: "
+												label="Cookbooks"
+												placeholder="Cookbooks"
+												emptyMessage={savedFilters.length
+													? 'No matching cookbooks.'
+													: 'No saved cookbooks yet. Filter recipes and click Save filter.'}
+												options={savedFilterPickerOptions}
+												value={activeSavedFilterId ?? ''}
+												fallback={activeSavedFilter?.name ?? ''}
+												onselect={handleSelectSavedFilter}
+												onremove={handleDeleteSavedFilter}
+											/>
+										</div>{/if}
 									<div class="recipe-filter-select">
 										<label class="visually-hidden" for="recipe-max-time-select">Max time</label
 										><select
@@ -15390,6 +15605,65 @@
 												></button
 											>{/if}</span
 									>{/each}
+								{#if page === 'saved'}<div
+										class="save-filter-popover-anchor"
+										bind:this={saveFilterAnchor}
+									>
+										<button
+											type="button"
+											class="save-filter-trigger"
+											bind:this={saveFilterButton}
+											aria-expanded={saveFilterOpen}
+											aria-haspopup="dialog"
+											aria-controls={saveFilterOpen ? 'save-filter-popover' : undefined}
+											onclick={toggleSaveFilterPopover}>Save filter</button
+										>{#if saveFilterOpen}<div
+												id="save-filter-popover"
+												class="save-filter-popover"
+												role="dialog"
+												aria-label="Save filter as cookbook"
+											>
+												<form class="save-filter-form" onsubmit={handleSaveFilterSubmit}>
+													<label for="save-filter-name-input">Cookbook name</label>
+													<input
+														id="save-filter-name-input"
+														type="text"
+														maxlength={MAX_SAVED_FILTER_NAME_LENGTH}
+														placeholder="e.g. Weeknight 30m"
+														bind:this={saveFilterNameInput}
+														bind:value={saveFilterName}
+														aria-invalid={Boolean(saveFilterError)}
+														aria-describedby={saveFilterError
+															? 'save-filter-error'
+															: 'save-filter-summary'}
+														oninput={() => {
+															if (saveFilterError) saveFilterError = '';
+														}}
+													/>
+													<p id="save-filter-summary" class="save-filter-summary">
+														{activeFilterCriteriaCount}
+														{activeFilterCriteriaCount === 1 ? 'active filter' : 'active filters'} ·
+														{recipes.length}
+														{recipes.length === 1 ? 'matching recipe' : 'matching recipes'}
+													</p>
+													{#if saveFilterError}<p
+															id="save-filter-error"
+															class="error field-error"
+															role="alert"
+														>
+															{saveFilterError}
+														</p>{/if}
+													<div class="save-filter-actions">
+														<button type="submit" class="primary save-filter-submit">Save</button>
+														<button
+															type="button"
+															class="text-button save-filter-cancel"
+															onclick={() => closeSaveFilterPopover(true)}>Cancel</button
+														>
+													</div>
+												</form>
+											</div>{/if}
+									</div>{/if}
 								<button
 									type="button"
 									class="text-button clear-facet-filters"
