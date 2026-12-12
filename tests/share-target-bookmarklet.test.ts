@@ -627,8 +627,17 @@ test('RecipeImport.svelte cancels in-page bookmarklet navigation and copies book
 
 test('+page.svelte strips incoming share params, preserves pending clip across guest local sign-in and OIDC redirect, and clears on logout', async () => {
 	const rawPageSource = readRepoFile('src/routes/+page.svelte');
+	const hydrateRequestAnchor = "\t\trequest('/api/auth?hydrate=1')";
+	assert.ok(
+		rawPageSource.includes(hydrateRequestAnchor),
+		'expected hydration auth request anchor in +page.svelte'
+	);
+	const pageSourceWithResumeHook = rawPageSource.replace(
+		hydrateRequestAnchor,
+		`\t\tglobalThis.__resumePendingImportClipAfterHydration = resumePendingImportClipAfterHydration;\n${hydrateRequestAnchor}`
+	);
 	const hookedPageSource = injectScriptHook(
-		rawPageSource,
+		pageSourceWithResumeHook,
 		`globalThis.__shareTargetPageApi = {
 			getModal: () => modal,
 			getImportSession: () => importSession,
@@ -785,7 +794,17 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 		assert.ok(onMountCb);
 		assert.ok(api);
 		(onMountCb as () => void)();
-		return { api, replacedUrls, assignedUrls, getReloadCalls: () => reloadCalls, dispose };
+		const resumePendingImportClipAfterHydration =
+			capturedSandbox.__resumePendingImportClipAfterHydration as
+				((allowUrlClips: boolean) => void) | undefined;
+		assert.ok(resumePendingImportClipAfterHydration);
+		return {
+			api: { ...api, resumePendingImportClipAfterHydration },
+			replacedUrls,
+			assignedUrls,
+			getReloadCalls: () => reloadCalls,
+			dispose
+		};
 	};
 
 	const flushAsync = async () => {
@@ -1336,6 +1355,83 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 		url: 'https://example.com/proxy-soup',
 		text: 'Proxy Soup'
 	});
+
+	// Scenario H: Direct regression test for resumePendingImportClipAfterHydration guard
+	// (if (user || !managedAuth || !pendingClip.url) clearSessionImportClip(storage))
+	const guardOidcStorage = makeMemoryStorage();
+	const guardOidcMount = mountPage({
+		href: 'https://kitchen.example.test/',
+		authMode: 'oidc',
+		sessionStorage: guardOidcStorage,
+		fetchImpl: async () =>
+			new Response(
+				JSON.stringify({
+					authMode: 'oidc',
+					loginUrl: '/auth/login',
+					logoutUrl: '/auth/logout',
+					user: null,
+					capabilities: {}
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } }
+			)
+	});
+	await flushAsync();
+	persistSessionImportClip(guardOidcStorage, {
+		url: 'https://example.com/managed-guard-oidc',
+		text: ''
+	});
+	guardOidcMount.api.resumePendingImportClipAfterHydration(true);
+	assert.deepEqual(
+		readSessionImportClip(guardOidcStorage),
+		{ url: 'https://example.com/managed-guard-oidc', text: '' },
+		'unauthenticated OIDC URL clip must remain in sessionStorage if resumePendingImportClipAfterHydration is called'
+	);
+
+	// Non-URL text clip is cleared even when managedAuth is true and user is null
+	persistSessionImportClip(guardOidcStorage, {
+		url: '',
+		text: 'Text-only recipe notes'
+	});
+	guardOidcMount.api.resumePendingImportClipAfterHydration(true);
+	assert.equal(
+		readSessionImportClip(guardOidcStorage),
+		null,
+		'non-URL clip should be cleared by resumePendingImportClipAfterHydration even for unauthenticated managedAuth'
+	);
+
+	// Unauthenticated proxy URL clip is also preserved if resumePendingImportClipAfterHydration is called directly
+	proxyMount.api.resumePendingImportClipAfterHydration(true);
+	assert.deepEqual(
+		readSessionImportClip(proxySessionStorage),
+		{ url: 'https://example.com/proxy-soup', text: 'Proxy Soup' },
+		'unauthenticated proxy URL clip must remain in sessionStorage if resumePendingImportClipAfterHydration is called'
+	);
+
+	// Authenticated managedAuth URL clip is cleared
+	persistSessionImportClip(oidcSessionStorage, {
+		url: 'https://example.com/managed-signed-in',
+		text: ''
+	});
+	oidcSecondMount.api.resumePendingImportClipAfterHydration(true);
+	assert.equal(
+		readSessionImportClip(oidcSessionStorage),
+		null,
+		'authenticated managedAuth URL clip should be cleared by resumePendingImportClipAfterHydration'
+	);
+
+	// Unauthenticated local guest URL clip is cleared
+	persistSessionImportClip(abandonedSessionStorage, {
+		url: 'https://example.com/local-guest-guard',
+		text: ''
+	});
+	abandonedReloadMount.api.resumePendingImportClipAfterHydration(true);
+	assert.equal(
+		readSessionImportClip(abandonedSessionStorage),
+		null,
+		'unauthenticated local guest URL clip should be cleared by resumePendingImportClipAfterHydration'
+	);
+
+	guardOidcMount.dispose();
 	guestMount.dispose();
 	oidcFirstMount.dispose();
 	oidcSecondMount.dispose();

@@ -5351,7 +5351,9 @@
 			const pendingClip = readSessionImportClip(storage) ?? resolvedImportClip.clip;
 			if (!pendingClip) return;
 			if (!allowUrlClips && pendingClip.url) return;
-			clearSessionImportClip(storage);
+			if (user || !managedAuth || !pendingClip.url) {
+				clearSessionImportClip(storage);
+			}
 			applyIncomingImportClip(pendingClip, { autoCapture: true });
 		};
 		request('/api/auth?hydrate=1')
