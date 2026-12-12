@@ -16,7 +16,24 @@ permissions:
   contents: read
 
 concurrency:
-  group: publish-container-${{ github.event.workflow_run.head_sha || github.event.inputs.commit_sha }}
+  group: >-
+    publish-container-${{
+      (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.fork == false &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_sha
+      ) || (
+        github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/main' &&
+        github.event.inputs.commit_sha != null &&
+        github.event.inputs.commit_sha != '' &&
+        github.event.inputs.commit_sha
+      ) || format('ignored-{0}', github.run_id)
+    }}
   cancel-in-progress: false
 
 jobs:
@@ -50,7 +67,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: Verify CI, Security, and registry gates
@@ -95,7 +112,7 @@ jobs:
           ref: ${{ needs.gate.outputs.commit_sha }}
           persist-credentials: false
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm

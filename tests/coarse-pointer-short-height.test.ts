@@ -425,3 +425,93 @@ test('portrait, household, and settings controls reach 44x44px minimums', () => 
 	assert.ok(parsePx(batchClearChanges.get('min-width')) >= 44);
 	assert.ok(parsePx(batchClearChanges.get('min-height')) >= 44);
 });
+
+test('menus panel docks as mobile bottom sheet and enforces 44px/16px coarse-pointer targets', () => {
+	const pageRules = parseCssRules(
+		extractSvelteStyle(readFileSync('src/routes/+page.svelte', 'utf8'))
+	);
+
+	// Portrait bottom-sheet docking and clearance
+	const portraitMenusPanel = mergedMediaDeclarations(
+		pageRules,
+		'@media (max-width: 650px)',
+		'.menus-panel'
+	);
+	assert.equal(portraitMenusPanel.get('position'), 'fixed');
+	assert.equal(portraitMenusPanel.get('bottom'), '0');
+	assert.ok(portraitMenusPanel.get('padding')?.includes('var(--toast-clearance, 0px)'));
+	const portraitMainClearance = mergedMediaDeclarations(
+		pageRules,
+		'@media (max-width: 650px)',
+		':global(.main-content:has(.menus-panel))'
+	);
+	assert.ok(portraitMainClearance.get('padding-bottom')?.includes('var(--toast-clearance, 0px)'));
+
+	// Narrow-viewport vertical stacking of saved menu rows
+	const portraitSavedRow = mergedMediaDeclarations(
+		pageRules,
+		'@media (max-width: 650px)',
+		'.menus-saved-row'
+	);
+	assert.equal(portraitSavedRow.get('flex-direction'), 'column');
+	const portraitSavedInfo = mergedMediaDeclarations(
+		pageRules,
+		'@media (max-width: 650px)',
+		'.menus-saved-info'
+	);
+	assert.equal(portraitSavedInfo.get('white-space'), 'normal');
+
+	// Short-landscape bottom-sheet docking and clearance
+	const landscapeMedia = '@media (max-height: 500px) and (orientation: landscape)';
+	const landscapeMenusPanel = mergedMediaDeclarations(pageRules, landscapeMedia, '.menus-panel');
+	assert.equal(landscapeMenusPanel.get('position'), 'fixed');
+	assert.equal(landscapeMenusPanel.get('bottom'), '0');
+	assert.ok(landscapeMenusPanel.get('padding')?.includes('var(--toast-clearance, 0px)'));
+	const landscapeMainClearance = mergedMediaDeclarations(
+		pageRules,
+		landscapeMedia,
+		':global(.main-content:has(.menus-panel))'
+	);
+	assert.ok(landscapeMainClearance.get('padding-bottom')?.includes('var(--toast-clearance, 0px)'));
+
+	// Coarse-pointer 44px hit targets and 16px inputs
+	const coarseIconBtn = mergedMediaDeclarations(
+		pageRules,
+		'@media (pointer: coarse)',
+		'.menus-icon-btn'
+	);
+	assert.ok(parsePx(coarseIconBtn.get('width')) >= 44);
+	assert.ok(parsePx(coarseIconBtn.get('height')) >= 44);
+	assert.ok(parsePx(coarseIconBtn.get('min-width')) >= 44);
+	assert.ok(parsePx(coarseIconBtn.get('min-height')) >= 44);
+
+	for (const selector of [
+		'.menus-apply-btn',
+		'.menus-segmented button',
+		'.picker-mode-tabs button',
+		'.picker-menus-list .picker-menu-item'
+	]) {
+		const decls = mergedMediaDeclarations(pageRules, '@media (pointer: coarse)', selector);
+		assert.ok(
+			parsePx(decls.get('min-height')) >= 44,
+			`Expected >= 44px coarse-pointer min-height on "${selector}"`
+		);
+	}
+
+	for (const selector of [
+		'.menus-save-controls input',
+		'.menus-rename-form input',
+		".menus-start-date-row input[type='date']"
+	]) {
+		const decls = mergedMediaDeclarations(pageRules, '@media (pointer: coarse)', selector);
+		assert.ok(
+			parsePx(decls.get('min-height')) >= 44,
+			`Expected >= 44px coarse-pointer min-height on "${selector}"`
+		);
+		assert.equal(
+			decls.get('font-size'),
+			'16px',
+			`Expected 16px coarse-pointer font-size on "${selector}"`
+		);
+	}
+});
